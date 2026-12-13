@@ -85,7 +85,11 @@ Enter the absolute path to your workspace, then select a recent thread or enter 
 
 Click **更早** (Older) or **更晚** (Newer) to browse history. The window keeps up to three pages in memory at a time. Enter a run ID for a read-only view of that turn's output as of the time you opened the thread. Click **返回当前流** (Return to live output) to resume following.
 
-Switching threads, clicking **新建草稿** (New draft) or closing the window leaves the active turn running. Use the [TUI](docs/wiki/usage.md#tui-操作) to start or cancel turns, confirm handoffs, review approvals and answer questions.
+Open a workspace, type a task and press `Ctrl+Enter` to [start a thread or send the next turn](docs/wiki/installation.md#新建线程与发送下一轮). The window keeps drafts and next-turn settings in memory for each workspace and thread. You can draft while a turn runs. Send it manually once the turn ends.
+
+With `turn_selection`, you can enter a full `provider/model` under **下一轮选择** (Next turn settings). Switching backends or changing a Codex or Claude instance or model also requires `turn_handoff`. In that case, `Ctrl+Enter` opens a [handoff preview](docs/wiki/installation.md#预览与确认交接). If you edit the summary, click **重新准备** (Prepare again). Review it and click **确认交接并发送** (Confirm and send). Check delivery under **交接详情** (Handoff details). ACP does not support handoffs.
+
+Switching threads, clicking **新建草稿** (New draft) or closing the window leaves the active turn running. [Confirming cancellation](docs/wiki/installation.md#取消与结果核实) targets the entire active turn even when viewing older output. If the outcome of a send or cancellation is unknown, verify it before trying again. Use the [TUI](docs/wiki/usage.md#tui-操作) to review approvals and answer questions.
 
 ## Quick start
 

@@ -654,10 +654,10 @@ Tauri 2 仅授权 Windows `main` 窗口内的本地页面使用下列 14 个类�
 | 连接与根线程查询 | `connection_state`、`list_roots`、`root_view` | 查看握手、列出最近线程、按工作区与树 ID 打开首屏 |
 | 树订阅 | `subscribe_open`、`subscribe_applied`、`unsubscribe` | 跟随轮次、父子任务与人工待项状态，实时显示根回复、思考和工具记录 |
 | 根输出历史 | `root_history` | [双向翻页、按轮次 ID 只读查看和返回当前流](installation.md#阅读根输出与历史) |
-| 轮次控制与交接 | `start_turn`、`cancel_run`、`prepare_handoff`、`get_turn_handoff` | 仅桥提供 |
+| 轮次控制与交接 | `start_turn`、`cancel_run`、`prepare_handoff`、`get_turn_handoff` | [新建与续轮](installation.md#新建线程与发送下一轮)、[整轮取消](installation.md#取消与结果核实)、[交接预览、确认及只读查询](installation.md#预览与确认交接) |
 | 审批与提问 | `get_interaction`、`answer_approval`、`answer_question` | 仅桥提供。窗口只列待项类型、编号和任务 ID |
 
-[线程视图](installation.md#查看线程与任务树)按本次协商结果启用[最近线程列表](#工作区根列表查询)。按 ID 打开只需必选能力。Core 通过[首屏查询](#根线程首屏查询)核实工作区归属。窗口按 `task_id` 和 `parent_task_id` 展开任务树，新轮开始时重置树和待项。切换工作区、树或返回空白草稿时，窗口忽略旧视图的迟到结果，用 `subscribe_open` 返回的逻辑 ID 退订。[任务状态更新](../../desktop/ui/src/projection.ts) · [任务树与待项](../../desktop/ui/src/tree.ts)
+[线程视图](installation.md#查看线程与任务树)按本次协商结果启用[最近线程列表](#工作区根列表查询)。按 ID 打开只需必选能力。Core 通过[首屏查询](#根线程首屏查询)核实工作区归属。窗口按 `task_id` 和 `parent_task_id` 展开任务树，新轮开始时重置树和待项。切换工作区、树或返回新线程草稿时，窗口忽略旧视图的迟到结果，用 `subscribe_open` 返回的逻辑 ID 退订。[任务状态更新](../../desktop/ui/src/projection.ts) · [任务树与待项](../../desktop/ui/src/tree.ts)
 
 窗口先登记 `subscription_frame` 回调，再从已应用的 `root_view.head_seq` 订阅。事件按树序号连续应用，用本帧的 `subscription_id` 和 `event.seq` 调用 `subscribe_applied` 确认。收到快照时，用桥附带的 `root_view` 重建视图，只确认 `snapshot_seq`。若后续事件已被首屏覆盖，或重放时已在窗口展示，仍逐帧确认，不重复展示。序号以十进制字符串传递，用 `BigInt` 比较。传输中断后，桥可在同一 Core 实例上换用新的订阅 ID，从最后确认的序号续订。实例变化时旧订阅结束，窗口重新核对能力和所选树的首屏。[窗口订阅](../../desktop/ui/src/session.ts) · [帧类型](../../desktop/ui/src/types.ts)
 
@@ -665,7 +665,13 @@ Tauri 2 仅授权 Windows `main` 窗口内的本地页面使用下列 14 个类�
 
 默认跨轮读取。“更早”和“更晚”分别使用 `next_before_seq` 和 `next_after_seq`。即使整页没有可见记录，仍按物理游标和 `has_more` 续查。最多保留 3 页历史，同时只请求 1 页。已有 3 页时，插入新页会从另一端移除一页。实时输出单独保留有界的尾部。窗口按事件序号保留阅读位置和折叠状态，将正文、思考和工具记录按纯文本显示。每条工具事件独立展示，`ask_user` 只显示阶段和工具名。[历史分页与实时记录](../../desktop/ui/src/history.ts) · [输出区控件](../../desktop/ui/index.html)
 
-启动轮次、取消轮次、应答审批和回答问题若因断连丢失回执，桥只在同一实例且能力仍满足时用原请求 ID 和参数重取一次。无法确认时返回带原请求 ID 的 `run_unresolved`。[Rust 桥](../../desktop/src-tauri/src/bridge.rs) · [连接与路由](../../desktop/src-tauri/src/client.rs)
+窗口按工作区路径和树 ID 在内存中保存草稿及下一轮选择。新建时 `start_turn` 省略 `session_id`，续轮传当前树 ID。未填写的选择字段省略，显式选择要求 `turn_selection`。运行中只暂存草稿。启动回执只清除提交后未再编辑的字段，续轮状态由订阅更新。[草稿与发送](../../desktop/ui/src/composer.ts) · [选择与准入](../../desktop/ui/src/turn.ts)
+
+已有线程须追上订阅边界才能续轮、准备交接或取消。取消确认绑定当前实例、视图、树 ID 和活动轮次 ID，确认后才调用 `cancel_run`。回执成功只表示已请求取消。按旧轮次 ID 查阅输出或交接详情均不改变操作目标。切换视图、断线和关窗不会触发取消。[窗口订阅与恢复](../../desktop/ui/src/session.ts)
+
+窗口按[根轮交接条件](#根轮交接与后端切换)调用只读的 `prepare_handoff`，编辑正文后须重新准备。确认时复核实例、工作区、树、轮次、源绑定、目标选择、任务输入和 `base_seq`，再按[交接请求](#轮次交接请求)向 `start_turn` 提交确认。两步都需要 `turn_selection` 和 `turn_handoff`。窗口在 `handoff.applied` 后切换绑定。`get_turn_handoff` 只需 `turn_handoff`，按树和轮次 ID 查询，普通轮返回空记录。[预览与详情](../../desktop/ui/src/handoff.ts) · [桥接能力检查](../../desktop/src-tauri/src/wire.rs)
+
+启动轮次、取消轮次、应答审批和回答问题若因断连丢失回执，桥只在同一实例且能力仍满足时用原请求 ID 和参数重取一次。无法确认时返回带原请求 ID 的 `run_unresolved`。窗口不自行重发，发送结果未知时暂停该草稿的提交，取消结果未知时阻止再次取消同一轮。[Rust 桥](../../desktop/src-tauri/src/bridge.rs) · [连接与路由](../../desktop/src-tauri/src/client.rs)
 
 [配置管理](#配置目录与管理命令)、[实例检查与元数据刷新](#实例检查与元数据刷新)、[诊断日志](#诊断日志查询与订阅)、[工作区与会话管理](#工作区与会话管理)和[任务历史与取消](#任务历史与取消)均由 Core IPC 提供，桌面桥和窗口未接入。
 

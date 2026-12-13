@@ -1,3 +1,4 @@
+import { createComposer } from "./composer";
 import { RootOutput } from "./output";
 import { ThreadSession } from "./session";
 import { renderTree, showState } from "./tree";
@@ -33,6 +34,7 @@ function message(id: string, text: string) {
 
 const session = new ThreadSession(render);
 const output = new RootOutput(session);
+const updateComposer = createComposer(session);
 const workspace = element<HTMLInputElement>("workspace");
 const treeInput = element<HTMLInputElement>("tree-input");
 const workspaceForm = element<HTMLFormElement>("workspace-form");
@@ -100,7 +102,7 @@ function renderNavigation() {
   workspaceForm.querySelector("button")!.disabled = connection.status !== "connected";
   treeForm.querySelector("button")!.disabled = !ready;
   refresh.disabled = !canList;
-  newThread.disabled = !workspace || !(root || loading || session.notice);
+  newThread.disabled = !workspace || !(session.selectedTree || loading || session.notice);
 
   const result = session.roots;
   if (list !== result) {
@@ -126,9 +128,12 @@ function renderEmpty() {
   if (session.loading) {
     element("empty-title").textContent = "正在读取…";
     element("empty-hint").textContent = session.workspace;
+  } else if (session.selectedTree) {
+    element("empty-title").textContent = "暂时无法读取线程";
+    element("empty-hint").textContent = `请重新打开线程 ${session.selectedTree}，或选择“新建草稿”开始其他任务。`;
   } else if (session.workspace) {
     element("empty-title").textContent = "空白草稿";
-    element("empty-hint").textContent = "尚未创建任务树。可选择已有线程，或输入树 ID 打开。";
+    element("empty-hint").textContent = "发送后将创建新线程。也可以在左侧打开已有线程。";
   } else {
     element("empty-title").textContent = "打开工作区";
     element("empty-hint").textContent = "输入项目目录的绝对路径，查看最近线程和任务进度。";
@@ -172,6 +177,7 @@ function render(event?: TreeEvent) {
   }
   if (root) renderThread(root);
   output.render(event);
+  updateComposer();
   previous = root;
 }
 

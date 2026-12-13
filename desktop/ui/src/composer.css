@@ -1,0 +1,83 @@
+.composer {
+  max-width: 72rem;
+  margin: 1.25rem auto 0;
+  padding-top: 0.875rem;
+  border-top: 1px solid var(--line);
+  background: var(--surface);
+}
+
+.composer > * + * { margin-top: 0.625rem; }
+.composer details > .hint { margin-top: 0.5rem; }
+main:has(> .composer.blank:not([hidden])) #empty { min-height: 40%; }
+.composer .line { flex-wrap: wrap; }
+.composer .primary { margin-left: auto; }
+.composer .cancel { color: var(--error); }
+.composer .choices {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr));
+  gap: 0.625rem;
+  align-items: end;
+  margin-top: 0.625rem;
+}
+.composer label { margin: 0; font-size: 0.8125rem; }
+.composer label > * { display: block; width: 100%; margin-top: 0.25rem; font-weight: 400; }
+.composer select, .composer textarea {
+  color: inherit;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 0.5rem;
+  font: inherit;
+  padding: 0.375rem 0.625rem;
+}
+.composer select { min-height: 2.125rem; font-weight: 400; }
+.composer textarea {
+  display: block;
+  width: 100%;
+  min-height: 4rem;
+  resize: vertical;
+  padding: 0.625rem 0.75rem;
+}
+.composer textarea::placeholder, .composer .hint { color: var(--muted); }
+.composer p { font-size: 0.8125rem; white-space: pre-wrap; unicode-bidi: plaintext; }
+.composer .feedback { color: var(--warn); }
+.composer .sent, .composer .feedback { overflow: auto; max-height: 12rem; }
+.composer .sent { margin-top: 0.5rem; }
+.composer dialog {
+  width: min(27rem, 100% - 2rem);
+  padding: 1.25rem;
+  border: 1px solid var(--line);
+  border-radius: 0.75rem;
+  color: inherit;
+  background: var(--surface);
+}
+.composer dialog::backdrop { background: #0a1b375c; }
+.composer dialog p { color: var(--muted); }
+.composer dialog .line { margin-top: 1.25rem; justify-content: end; }
+
+.composer .handoff {
+  width: min(48rem, 100% - 2rem);
+  max-height: calc(100vh - 2rem);
+  margin: auto;
+  overflow: auto;
+}
+.composer .handoff > .line:first-child {
+  margin-top: 0;
+  justify-content: space-between;
+}
+.handoff > * + *, .handoff .bindings + p { margin-top: 0.75rem; }
+.handoff form input { flex-basis: 16rem; }
+.handoff .bindings {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 18rem), 1fr));
+  gap: 0.75rem;
+}
+.handoff .bindings section {
+  padding: 0.75rem;
+  border-radius: 0.5rem;
+  background: var(--side);
+}
+.handoff dd { unicode-bidi: plaintext; white-space: pre-wrap; }
+.composer .handoff .feedback { color: var(--warn); }
+.composer .handoff .sent { color: inherit; }
+.composer .handoff textarea { font: inherit; font-weight: 400; }
+.composer > .line .quiet { max-width: 100%; }

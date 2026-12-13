@@ -32,7 +32,8 @@ export class ThreadSession {
   workspace = "";
   roots: ListRootsResult | null = null;
   generation = 0;
-  notice = "";
+  private message = "";
+  private lastRun = "";
 
   private observer?: Channel<ConnectionState>;
   private instance = "";
@@ -47,6 +48,17 @@ export class ThreadSession {
 
   get loading(): boolean { return this.opening || !!this.listing; }
   get subscribed(): boolean { return this.connection.status === "connected" && this.following; }
+  get selectedTree(): string { return this.tree; }
+  get caughtUp(): boolean {
+    return this.subscribed && !this.stream!.snapshot
+      && BigInt(this.root!.head_seq) >= BigInt(this.stream!.wire!.boundary.head_seq);
+  }
+  get notice(): string {
+    if (this.root || this.opening || !this.lastRun) return this.message;
+    return [this.message, `跟随中断，上次核实的树 ID ${this.tree} · 轮次 ID ${this.lastRun}。请在其他端核实后接管。`]
+      .filter(Boolean).join("\n");
+  }
+  private set notice(value: string) { this.message = value; }
   get root(): RootView | null { return this.projection?.view ?? null; }
   get admission(): ReadonlyMap<string, Sequence> { return this.projection?.admission ?? new Map(); }
 
@@ -95,7 +107,7 @@ export class ThreadSession {
       this.roots = null;
     }
     if (changed || (!this.stream && !this.opening)) {
-      if (this.tree) void this.openTree(this.tree);
+      if (this.tree) void this.open(this.tree, "");
       else if (changed) this.reset();
     }
     if (this.workspace && !this.roots && !this.listing && capabilities.includes("list_roots")) {
@@ -150,11 +162,12 @@ export class ThreadSession {
     await this.open(id);
   }
 
-  private async open(tree_id: string, recovery = "") {
-    this.reset(tree_id);
+  private async open(tree_id: string, recovery?: string) {
+    // Only automatic recovery retains the last verified IDs, never the projection.
+    this.reset(tree_id, recovery !== undefined);
     const generation = this.generation;
     this.opening = true;
-    this.notice = recovery;
+    this.notice = recovery ?? "";
     this.onChange();
     try {
       if (recovery) {
@@ -269,7 +282,8 @@ export class ThreadSession {
     this.onChange();
   }
 
-  private reset(tree = "") {
+  private reset(tree = "", recovering = true) {
+    this.lastRun = tree && recovering ? this.root?.run_id ?? this.lastRun : "";
     this.generation++;
     if (this.stream?.logical) retire(this.stream.logical);
     this.stream = null;
