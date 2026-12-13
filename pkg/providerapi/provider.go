@@ -23,8 +23,9 @@ const (
 )
 
 type Message struct {
-	Role    Role   `json:"role"`
-	Content string `json:"content"`
+	Role    Role           `json:"role"`
+	Content string         `json:"content"`
+	Blocks  []MessageBlock `json:"blocks,omitempty"`
 	// Thinking is optional model reasoning/scratchpad (not sent back as user-visible
 	// content unless the UI chooses to show it). Provider-neutral; may be empty.
 	Thinking   string     `json:"thinking,omitempty"`
@@ -128,6 +129,10 @@ type CompletionRequest struct {
 	MaxOutputTokens int64            `json:"max_output_tokens,omitempty"`
 	Temperature     *float64         `json:"temperature,omitempty"`
 	ReasoningEffort string           `json:"reasoning_effort,omitempty"`
+	// ReadMedia is scoped to this call. Only the final request encoder may use it.
+	ReadMedia func(context.Context, MediaRef) ([]byte, error) `json:"-"`
+	// WriteImage requests one generated image and receives its validated WebP bytes.
+	WriteImage func(context.Context, []byte) error `json:"-"`
 }
 
 type TokenCount int64
