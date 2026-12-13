@@ -259,10 +259,12 @@ func assertRejectedCodexPrefixes(t *testing.T, f codexTaskFixture, start localip
 					}
 					switch test.name {
 					case "admission before rules receipt":
+						rec.Input.Ref.AdmissionSeq = seq + 1
 						violation = true
 					case "waiting with two children":
 						rec.TaskID = session.NewID()
 						rec.Selection.BackendRef = rec.TaskID
+						rec.Input.Ref.TaskID, rec.Input.Ref.AdmissionSeq = rec.TaskID, seq+2
 						extra = &rec
 					}
 				case taskStateRecord:
@@ -274,6 +276,10 @@ func assertRejectedCodexPrefixes(t *testing.T, f codexTaskFixture, start localip
 						record, violation = rec, true
 					}
 				case outputRecord:
+					// Usage can race admission and also requires the omitted receipt.
+					if test.name == "admission before rules receipt" && rec.Event.TaskID == parent && rec.Event.Type == "usage" {
+						continue
+					}
 					if rec.Event.TaskID == parent && rec.Event.Type == "task_end" && rec.Event.State == driver.TaskCompleted {
 						switch test.name {
 						case "successful child with failure text":

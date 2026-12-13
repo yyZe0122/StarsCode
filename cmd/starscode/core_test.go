@@ -131,7 +131,6 @@ func TestCoreServeSubprocess(t *testing.T) {
 			{"empty", append(serve, "--config-dir="), "absolute directory"},
 			{"relative existing directory", append(serve, "--config-dir", filepath.Base(dir)), "absolute directory"},
 			{"nonexistent directory", append(serve, "--config-dir", filepath.Join(dir, "missing")), "starscode config validate"},
-			{"uninitialized directory", append(serve, "--config-dir", filepath.Dir(dir)), "starscode config validate"},
 			{"ordinary file", append(serve, "--config-dir", filepath.Join(dir, providerconfig.Filename)), "agent.json"},
 			{"extra position", append(serve, "--config-dir", dir, "extra"), coreServeUsage},
 			{"unknown flag", append(serve, "--other", "--config-dir", dir), "flag provided but not defined"},
@@ -158,6 +157,87 @@ func TestCoreServeSubprocess(t *testing.T) {
 			t.Fatalf("invalid arguments opened an endpoint at STARSCODE_HOME: %v", err)
 		}
 	})
+}
+
+func TestCoreServeSetupPreflight(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "new home")
+	t.Setenv("STARSCODE_HOME", dir)
+	for _, phase := range []string{"missing home", "missing files"} {
+		ep, err := serveEndpoint(dir)
+		coreTestCheck(t, err)
+		if entries, err := os.ReadDir(ep.ConfigDir()); err != nil || len(entries) != 0 {
+			t.Fatalf("%s seeded files: %v %v", phase, entries, err)
+		}
+		if err := requireCoreConfig(dir); err == nil || !strings.Contains(err.Error(), coreConfigHint) {
+			t.Fatalf("launch preflight = %v", err)
+		}
+	}
+	local := filepath.Join(dir, providerconfig.LocalFilename)
+	coreTestCheck(t, os.WriteFile(filepath.Join(dir, providerconfig.Filename), []byte(`{"model":"c/m","provider":{"c":{"driver":"codex","executable":"codex"}}}`), 0600))
+	coreTestCheck(t, os.WriteFile(local, []byte("{"), 0600))
+	_, err := serveEndpoint(dir)
+	coreTestCheck(t, err)
+	coreTestCheck(t, os.Remove(local))
+	coreTestCheck(t, os.Mkdir(local, 0700))
+	if _, err := serveEndpoint(dir); !errors.Is(err, providerconfig.ErrUnsafe) {
+		t.Fatalf("directory leaf = %v", err)
+	}
+	coreTestCheck(t, os.Remove(local))
+	t.Run("dangling local", func(t *testing.T) {
+		if err := os.Symlink(filepath.Join(dir, "absent"), local); err != nil {
+			t.Skip(err)
+		}
+		if _, err := serveEndpoint(dir); !errors.Is(err, providerconfig.ErrUnsafe) {
+			t.Fatalf("dangling local = %v", err)
+		}
+	})
+}
+
+func TestCoreServeAcceptsSetupConnections(t *testing.T) {
+	for _, state := range []string{"missing", "invalid"} {
+		t.Run(state, func(t *testing.T) {
+			dir := t.TempDir()
+			t.Setenv("STARSCODE_HOME", dir)
+			if state == "invalid" {
+				coreTestCheck(t, os.WriteFile(filepath.Join(dir, providerconfig.LocalFilename), []byte("{"), 0600))
+				coreTestCheck(t, os.WriteFile(filepath.Join(dir, providerconfig.Filename), []byte(`{"model":"c/m","provider":{"c":{"driver":"codex","executable":"codex"}}}`), 0600))
+			}
+			ep, err := endpoint.Resolve(dir)
+			coreTestCheck(t, err)
+			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+			defer cancel()
+			done := make(chan error, 1)
+			conn, err := endpoint.DialOrLaunch(ctx, ep, func(context.Context) error {
+				go func() { done <- runCore(ctx, []string{"serve", "--config-dir", dir}) }()
+				return nil
+			})
+			coreTestCheck(t, err)
+			peer, err := localipc.NewClient(conn, localipc.Hello{Major: 1, Minor: 7, Capabilities: []string{localipc.ConfigManage}})
+			coreTestCheck(t, err)
+			defer peer.Close()
+			coreTestCheck(t, peer.Send("read", localipc.ConfigGet, localipc.ConfigGetParams{}))
+			reply, err := peer.Read()
+			coreTestCheck(t, err)
+			view := reply.(localipc.Result).Value.(localipc.ConfigGetResult).Config
+			if view.State != state || view.RuntimeRevision != nil || state == "invalid" && (view.ActiveFile == nil || *view.ActiveFile != providerconfig.LocalFilename || view.Diagnostic == nil) {
+				t.Fatalf("cold view = %+v", view)
+			}
+			coreTestCheck(t, peer.Send("turn", "start_turn", localipc.StartTurnParams{Workspace: t.TempDir(), Input: "try"}))
+			reply, err = peer.Read()
+			coreTestCheck(t, err)
+			if reply != (localipc.Error{RequestID: "turn", Code: "config_error"}) {
+				t.Fatalf("unexpected turn response: %v", reply)
+			}
+			coreTestCheck(t, peer.Close())
+			cancel()
+			coreTestCheck(t, <-done)
+			entries, err := os.ReadDir(dir)
+			coreTestCheck(t, err)
+			if state == "missing" && len(entries) != 0 || state == "invalid" && len(entries) != 2 {
+				t.Fatal("setup wrote files")
+			}
+		})
+	}
 }
 
 func TestCoreConnectionDoesNotLaunchOnEndpointRejection(t *testing.T) {

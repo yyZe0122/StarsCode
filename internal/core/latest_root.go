@@ -5,6 +5,7 @@ import (
 	"errors"
 	"path/filepath"
 
+	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
 	"github.com/yyZe0122/starscode/v2/internal/session"
 )
@@ -43,13 +44,9 @@ func (c *Core) scanWorkspaceRoots(ctx context.Context, workspace string, scan fu
 		if event.Type != runStarted {
 			return false, nil
 		}
-		value, err := decodeTreeRecord(event)
+		record, err := decodeFirstRoot(event, c.history)
 		if err != nil {
 			return false, err
-		}
-		record := value.(startRecord)
-		if !record.validIdentity() || !filepath.IsAbs(record.Workspace) {
-			return false, errors.New("invalid root start identity")
 		}
 		return record.WorkspaceID == id && workspaceMatches(record.Workspace, info, id), nil
 	})
@@ -63,4 +60,43 @@ func (c *Core) scanWorkspaceRoots(ctx context.Context, workspace string, scan fu
 		return commandError(errStorage, err)
 	}
 	return nil
+}
+
+// Workspace scans inspect only the first start. A present root selection
+// must already identify its backend.
+func decodeFirstRoot(event session.TreeEvent, history v2DriverRules) (startRecord, error) {
+	value, err := decodeTreeRecord(event)
+	if err != nil {
+		return startRecord{}, err
+	}
+	start := value.(startRecord)
+	if !start.validIdentity() || !filepath.IsAbs(start.Workspace) {
+		return startRecord{}, errors.New("invalid root start identity")
+	}
+	if start.Handoff != nil || start.Selection != (selectionRecord{}) && !history[start.Selection.Driver].validReference(start.Selection.BackendRef) {
+		return startRecord{}, errors.New("invalid initial root binding")
+	}
+	// The scan callback has no directory ID. A workflow admission also
+	// identifies an official root whose user input was withheld.
+	var treeID string
+	if start.Selection.Driver == driver.NativeID {
+		treeID = start.Selection.BackendRef
+	} else if start.Input != nil && start.Input.Ref != nil {
+		treeID = start.Input.Ref.TreeID
+	} else if start.WorkflowAttempt != nil {
+		treeID = start.WorkflowAttempt.Call.TreeID
+	}
+	// Check the complete binding even if the profile was removed from only
+	// one side of the start. Older records keep their original scan rules.
+	if start.Profile != (profileRecord{}) || start.Rules.mentionsProfile() || start.hasWorkflowHeader() || start.WorkflowAttempt != nil ||
+		start.Media != nil || start.SeedPortID != "" || start.OutputModality != "" {
+		if _, err := emptyTree(treeID).project(event.Seq, start, history); err != nil {
+			return startRecord{}, err
+		}
+		return start, nil
+	}
+	if err := start.checkRootInput(treeID, event.Seq); err != nil {
+		return startRecord{}, err
+	}
+	return start, nil
 }

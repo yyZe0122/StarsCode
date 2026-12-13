@@ -1,0 +1,96 @@
+package core
+
+import (
+	"regexp"
+	"strings"
+	"unicode"
+	"unicode/utf8"
+
+	"github.com/yyZe0122/starscode/v2/internal/driver"
+)
+
+type v2UsageRule uint8
+
+const (
+	v2UntrackedUsage v2UsageRule = iota
+	v2AdditiveUsage
+	v2InterruptedUsage
+	v2NoUsage
+)
+
+type v2DriverRule struct {
+	name               string
+	official           bool
+	reclaim            bool // Non-official handles with a published reclamation record.
+	canBeChild         bool
+	hostTasks          bool
+	handoff            bool
+	requireInteraction bool
+	approvalOnly       bool
+	usage              v2UsageRule
+	profile            acpProfileRecord
+	validRef           func(string) bool
+	checkSelection     func(driver.Selection) error
+}
+
+const (
+	v2ACPDriver   = "acp"
+	v2KimiProfile = "kimi-code"
+)
+
+type v2DriverRules map[string]v2DriverRule
+
+var v2OfficialRef = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
+
+// These rules describe published v2 records. They are independent of the
+// runtime registry, the supported launch profiles and the current capabilities.
+var publishedV2DriverRules = v2DriverRules{
+	driver.NativeID: {
+		name: "Native", canBeChild: true, hostTasks: true, handoff: true, validRef: idPattern.MatchString,
+	},
+	"codex": {
+		name: "Codex", official: true, canBeChild: true, hostTasks: true, handoff: true,
+		validRef: v2OfficialRef.MatchString, checkSelection: checkV2OfficialSelection, usage: v2AdditiveUsage,
+	},
+	"claude": {
+		name: "Claude Code", official: true, canBeChild: true, hostTasks: true, handoff: true, requireInteraction: true,
+		validRef: v2OfficialRef.MatchString, checkSelection: checkV2OfficialSelection, usage: v2InterruptedUsage,
+	},
+	v2ACPDriver: {
+		name: "ACP", official: true, requireInteraction: true, approvalOnly: true, usage: v2NoUsage,
+		profile: acpProfileRecord{Name: v2KimiProfile, Version: "2.9.1"},
+		validRef: func(ref string) bool {
+			return ref != "" && len(ref) <= 4<<10 && utf8.ValidString(ref) && !strings.ContainsFunc(ref, unicode.IsControl)
+		},
+		checkSelection: func(s driver.Selection) error {
+			if s.Permission != driver.MutatingEffects {
+				return driver.PermissionUnsupported
+			}
+			return checkV2OfficialSelection(s)
+		},
+	},
+}
+
+func checkV2OfficialSelection(s driver.Selection) error {
+	if s.RequestedMode != driver.Agent || s.Mode != driver.Agent || s.Role == driver.RoleExplore {
+		return driver.StrictPlanUnsupported
+	}
+	if s.Permission != driver.MutatingEffects && s.Permission != driver.AllEffects {
+		return driver.PermissionUnsupported
+	}
+	return nil
+}
+
+func (r v2DriverRule) recordsReclaim() bool {
+	return r.official || r.reclaim
+}
+
+func (r v2DriverRule) validReference(ref string) bool {
+	if ref == "" || !utf8.ValidString(ref) {
+		return false
+	}
+	if r.validRef != nil {
+		return r.validRef(ref)
+	}
+	return driver.SelectionValue(ref)
+}

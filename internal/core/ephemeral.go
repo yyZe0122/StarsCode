@@ -4,6 +4,7 @@ import (
 	"context"
 	"net"
 
+	"github.com/yyZe0122/starscode/v2/internal/localipc"
 	"github.com/yyZe0122/starscode/v2/internal/session"
 )
 
@@ -12,7 +13,7 @@ type EphemeralOptions struct {
 	EnableNativeAskUser bool
 }
 
-// StartEphemeral hosts one connection over a pipe. Closing the connection or
+// StartEphemeral returns the main pipe. Closing that connection or
 // cancelling ctx shuts down the Core. Close also waits for bounded cleanup.
 func StartEphemeral(ctx context.Context, configDir string) (*Core, net.Conn, error) {
 	return StartEphemeralWithOptions(ctx, configDir, EphemeralOptions{})
@@ -23,7 +24,7 @@ func StartEphemeralWithOptions(ctx context.Context, configDir string, opts Ephem
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err
 	}
-	drivers, err := registerDrivers(nil)
+	drivers, err := newDriverRegistry(builtinDriverAdapters()...)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -43,4 +44,31 @@ func StartEphemeralWithOptions(ctx context.Context, configDir string, opts Ephem
 		c.serve(server)
 	}()
 	return c, client, nil
+}
+
+// DialEphemeralLogs opens a separate pipe for this Core's diagnostic stream.
+// ctx controls setup only. Closing the pipe leaves the main connection running.
+func (c *Core) DialEphemeralLogs(ctx context.Context) (net.Conn, error) {
+	if !c.ephemeral {
+		return nil, localipc.CommandError("unsupported_command")
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if c.closing {
+		return nil, errClosing
+	}
+	server, client := net.Pipe()
+	c.conns[server] = struct{}{}
+	c.beginLocked()
+	go func() {
+		defer c.endActivity()
+		_ = c.server.ServeLogs(server)
+		c.mu.Lock()
+		delete(c.conns, server)
+		c.mu.Unlock()
+	}()
+	return client, nil
 }

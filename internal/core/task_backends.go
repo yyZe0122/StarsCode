@@ -1,100 +1,152 @@
 package core
 
 import (
+	"context"
 	"errors"
 	"time"
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
-	"github.com/yyZe0122/starscode/v2/internal/driver/acp"
-	"github.com/yyZe0122/starscode/v2/internal/driver/claude"
-	"github.com/yyZe0122/starscode/v2/internal/driver/codex"
 	"github.com/yyZe0122/starscode/v2/internal/platform/proctree"
 )
 
-func (c *Core) runOfficialChild(call *scheduledCall, node *AdmittedNode, prompt string, opts driver.TurnOptions, finish *finishRecord) (_ string, err error) {
-	selected := node.Selection
-	if selected.Driver == acp.ID {
-		return "", driver.PermissionUnsupported
-	}
-	snapshot, err := c.loadSnapshot()
+func (c *Core) runBoundChild(child childDispatch, node *AdmittedNode, work driver.TaskWork, opts driver.TurnOptions, finish *finishRecord) (_ string, handle driver.Handle, err error) {
+	call := child.call
+	selected, adapter := node.Selection, call.adapter
+	official := adapter.kind == officialDriver
+	rules, err := c.resolveProfileRules(node.Workspace, selected, adapter.kind, child.profileRef, child.initialPrompt)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
-	instance, err := snapshot.OfficialInstance(selected.Driver, selected.Provider)
-	if err != nil {
-		return "", err
-	}
-	rules, err := c.resolveTurnRules(node.Workspace, selected)
-	if err != nil {
-		return "", err
-	}
-	_, model, _ := driver.SplitModelRef(selected.Model)
-	spec := driver.TurnSpec{Workspace: node.Workspace, Selection: selected, ModelID: model, Rules: rules,
-		TaskRegistered: selected.Permission&driver.Task != 0}
-	backend := c.officialDriver(instance)
-	var handle driver.Handle
+	spec := driver.TurnSpec{Workspace: node.Workspace, Selection: selected, ModelID: call.binding.modelID, Rules: rules,
+		TaskRegistered: official && selected.Permission&driver.Task != 0}
 	t := call.run.tree
-	if !c.canExecute(call) {
-		return "", interactionCancellation(call)
-	}
-	if selected.BackendRef == "" {
-		handle, err = backend.Open(call.ctx, spec)
-	} else {
+	var saved *rootBackend
+	if !child.create {
 		t.mu.Lock()
 		binding := t.state.nodes[node.TaskID]
-		spec.PriorUsage = binding.usage
-		spec.TaskRegistered = binding.selection.Permission&driver.Task != 0
 		t.mu.Unlock()
+		saved = &rootBackend{permission: binding.selection.Permission, usage: binding.usage}
+		spec.PriorUsage = saved.usage
+		spec.TaskRegistered = official && saved.permission&driver.Task != 0
+	}
+	if !c.canExecute(call) {
+		return "", nil, interactionCancellation(call)
+	}
+	backend, err := call.binding.bind(nil, selected.BackendRef, saved)
+	if err != nil {
+		return "", nil, err
+	}
+	if saved == nil {
+		handle, err = backend.Open(call.ctx, spec)
+	} else {
 		handle, err = backend.Resume(call.ctx, selected.BackendRef, spec)
 	}
+	var reclaim *proctree.CleanupError
+	if handle != nil {
+		defer func() {
+			cleanup, stop := proctree.TeardownContext(call.ctx, time.Now().Add(closeGrace))
+			defer stop()
+			if closeErr := c.closeDriverHandle(cleanup, handle, adapter.id, finish, reclaim); closeErr != nil {
+				err = errors.Join(err, closeErr)
+			}
+		}()
+	}
 	if err != nil {
-		var reclaim *proctree.CleanupError
-		if errors.As(err, &reclaim) {
+		reclaim = c.driverStartCleanup(handle, adapter.id, err)
+		if reclaim != nil {
 			c.recordShutdownError(reclaim)
 		}
-		return "", err
+		return "", handle, err
 	}
-	defer func() {
-		cleanup, stop := proctree.TeardownContext(call.ctx, time.Now().Add(closeGrace))
-		defer stop()
-		closeErr := handle.Close(cleanup)
-		switch h := handle.(type) {
-		case *codex.Handle:
-			finish.ReclaimScope = h.ReclaimScope()
-		case *claude.Handle:
-			finish.ReclaimScope = h.ReclaimScope()
-			finish.Usage = h.InterruptedUsage()
-		}
-		var reclaim *proctree.CleanupError
-		if errors.As(closeErr, &reclaim) {
-			finish.ReclaimError = boundedTurnError(reclaim)
-		}
-		c.recordShutdownError(closeErr)
-		err = errors.Join(err, closeErr)
-	}()
 	boundRef := selected.BackendRef
 	selected.BackendRef = handle.Ref()
-	if !validBackendReference(selected) || boundRef != "" && selected.BackendRef != boundRef {
-		return "", driver.BindingMismatch
+	if !adapter.validRef(selected.BackendRef) || boundRef != "" && selected.BackendRef != boundRef {
+		return "", handle, driver.BindingMismatch
 	}
-	t.mu.Lock()
-	if t.state.backendRefUsed(node.TaskID, selected) {
+	if official {
+		t.mu.Lock()
+		if t.state.backendRefUsed(node.TaskID, selected) {
+			t.mu.Unlock()
+			return "", handle, driver.BindingMismatch
+		}
+		opts.RulesApplied, err = c.commitChildStart(call, selected, rules.Summary())
 		t.mu.Unlock()
-		return "", driver.BindingMismatch
+		if err != nil {
+			return "", handle, err
+		}
+		node.Selection = selected
 	}
-	opts.RulesApplied, err = c.commitChildStart(call, selected, rules.Summary())
-	t.mu.Unlock()
-	if err != nil {
-		return "", err
-	}
-	node.Selection = selected
 	if !c.canExecute(call) {
-		return "", interactionCancellation(call)
+		return "", handle, interactionCancellation(call)
 	}
-	return handle.RunTurn(call.ctx, prompt, opts)
+	reply, err := handle.RunTurn(call.ctx, work.Prompt, opts)
+	return reply, handle, err
 }
 
-func (c *Core) runNativeChild(call *scheduledCall, node AdmittedNode, work driver.TaskWork, opts driver.TurnOptions) (string, error) {
+// Without a handle, startup is the only source of reclamation evidence.
+// Otherwise let Close report once, retaining this evidence as a fallback.
+func (c *Core) driverStartCleanup(handle driver.Handle, id string, err error) *proctree.CleanupError {
+	var cleanup *proctree.CleanupError
+	if errors.As(err, &cleanup) && handle == nil {
+		c.recordReclaim(id, cleanup.Result.Scope, true)
+	}
+	return cleanup
+}
+
+func (c *Core) closeHandle(ctx context.Context, handle driver.Handle, id string, finish *finishRecord) error {
+	return c.closeDriverHandle(ctx, handle, id, finish, nil)
+}
+
+func (c *Core) closeDriverHandle(ctx context.Context, handle driver.Handle, id string, finish *finishRecord, startup *proctree.CleanupError) error {
+	err := handle.Close(ctx)
+	var cleanup *proctree.CleanupError
+	errors.As(err, &cleanup)
+	var scope string
+	recorded := false
+	if reporter, ok := handle.(driver.ReclaimReporter); ok {
+		scope = reporter.ReclaimScope()
+		rule := c.history[id]
+		if finish != nil && rule.recordsReclaim() {
+			finish.ReclaimScope = scope
+			if cleanup != nil {
+				finish.ReclaimError = boundedTurnError(cleanup)
+			} else if !rule.official || scope != proctree.Tree {
+				finish.ReclaimError = boundedTurnError(err)
+			}
+			recorded = true
+		}
+	}
+	// Close may return an unrelated stream error even with a confirmed tree.
+	switch {
+	case scope != "":
+		c.recordReclaim(id, scope, cleanup != nil)
+	case cleanup != nil:
+		c.recordReclaim(id, cleanup.Result.Scope, true)
+	case startup != nil:
+		c.recordReclaim(id, startup.Result.Scope, true)
+	}
+	if finish != nil && !recorded && err != nil {
+		// A generic v2 binding has no reclamation fields. Preserve its
+		// cleanup failure for the host without forging an official record.
+		c.mu.Lock()
+		c.shutdownErr = errors.Join(c.shutdownErr, err)
+		c.mu.Unlock()
+		return err
+	}
+	c.recordShutdownError(err)
+	return err
+}
+
+func collectInterruptedUsage(handle driver.Handle, adapter driverAdapter, finish *finishRecord) {
+	if finish.BackendInterrupted && adapter.interruptedUsage {
+		if reporter, ok := handle.(driver.InterruptedUsageReporter); ok {
+			finish.Usage = reporter.InterruptedUsage()
+		}
+	}
+}
+
+func (c *Core) runNativeChild(child childDispatch, node AdmittedNode, work driver.TaskWork, opts driver.TurnOptions) (string, error) {
+	call := child.call
 	r := call.run
 	w := r.engine
 	if w == nil {
@@ -107,13 +159,16 @@ func (c *Core) runNativeChild(call *scheduledCall, node AdmittedNode, work drive
 			return "", err
 		}
 	}
-	if err := c.narrowNativeDuration(call, &node); err != nil {
+	if err := c.narrowChildDuration(call, &node); err != nil {
 		return "", err
 	}
-	return w.engine.RunHostedTask(call.ctx, node, work.Prompt, work.Spec.TaskID == "", opts)
+	if child.planet != nil && call.parent.adapter.kind == nativeDriver {
+		return work.RunWorkflow(call.ctx, node, work.Prompt, child.create, opts)
+	}
+	return w.engine.RunHostedTask(call.ctx, node, work.Prompt, child.create, opts)
 }
 
-func (c *Core) narrowNativeDuration(call *scheduledCall, node *AdmittedNode) error {
+func (c *Core) narrowChildDuration(call *scheduledCall, node *AdmittedNode) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	at := time.Now()

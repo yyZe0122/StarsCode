@@ -293,9 +293,10 @@ func TestCoreEndpointStartupAndReacquire(t *testing.T) {
 	if got := callWire(t, client, "new", "start_turn", localipc.StartTurnParams{Workspace: t.TempDir(), Input: "hello"}); got != (localipc.Error{RequestID: "new", Code: "config_error"}) {
 		t.Fatalf("missing provider config = %#v", got)
 	}
-	if got, err := os.ReadDir(config); err != nil || len(got) != 0 || calls.Load() != 0 {
+	if got, err := os.ReadDir(config); err != nil || len(got) != 1 || got[0].Name() != "platform" || !got[0].IsDir() || calls.Load() != 0 {
 		t.Fatalf("lazy startup wrote config or opened Engine: files=%v, err=%v, opens=%d", got, err, calls.Load())
 	}
+	requireOnlyDiagnosticStorage(t, config)
 	_ = client.Close()
 	if err := winner.Close(); err != nil {
 		t.Fatal(err)

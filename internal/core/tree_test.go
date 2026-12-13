@@ -48,13 +48,13 @@ func TestTreeRequiresOneWorkspaceIdentity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	state.apply(view, first)
+	state.apply(view, first, nil)
 	finish := finishRecord{RunID: first.RunID, State: completed}
 	view, err = state.project(2, finish, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	state.apply(view, finish)
+	state.apply(view, finish, nil)
 	next := startRecord{RunID: session.NewID(), InstanceID: session.NewID(), Workspace: dir, WorkspaceID: otherID}
 	if _, err := state.project(3, next, nil); err == nil {
 		t.Fatal("continuation accepted a different workspace identity at the same path")
@@ -183,9 +183,9 @@ func TestCorePublishesOnlyConfirmedAppend(t *testing.T) {
 				}
 				for _, row := range rows[:wantHead] {
 					event, ok := readWire(t, peer).(localipc.Event)
-					if !ok || event.Event.TreeID != target || event.Event.Seq != row.Seq || event.Event.At != row.At ||
-						event.Event.Type != row.Type || !bytes.Equal(event.Event.Payload, row.Payload) {
-						t.Fatalf("IPC event %+v differs from committed row %+v", event, row)
+					if !ok || event.SubscriptionID != "sub" || event.Event.TreeID != target || event.Event.Seq != row.Seq || event.Event.At != row.At ||
+						event.Event.Type != row.Type || !bytes.Equal(event.Event.Payload, expectedTreePayload(t, row)) {
+						t.Fatalf("IPC event differs from committed row %d", row.Seq)
 					}
 				}
 				wantConfirm := 1
@@ -307,9 +307,9 @@ func TestReplayRequiresConfirmedDirectorySync(t *testing.T) {
 		}
 		for _, row := range rows[3:] {
 			got, ok := readWire(t, live).(localipc.Event)
-			if !ok || got.Event.Seq != row.Seq || got.Event.Type != row.Type || got.Event.At != row.At ||
-				!bytes.Equal(got.Event.Payload, row.Payload) {
-				t.Fatalf("confirmed incremental event = %+v, disk row = %+v", got, row)
+			if !ok || got.SubscriptionID != "initial" || got.Event.TreeID != run.TreeID || got.Event.Seq != row.Seq ||
+				got.Event.Type != row.Type || got.Event.At != row.At || !bytes.Equal(got.Event.Payload, expectedTreePayload(t, row)) {
+				t.Fatalf("confirmed incremental event differs from committed row %d", row.Seq)
 			}
 		}
 	})

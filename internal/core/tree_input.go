@@ -1,0 +1,184 @@
+package core
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+
+	"github.com/yyZe0122/starscode/v2/internal/session"
+	"github.com/yyZe0122/starscode/v2/internal/workflow"
+)
+
+const (
+	inputVersion = 1
+
+	inputUser       = "user"
+	inputDelegation = "delegation"
+
+	inputRecorded   = "recorded"
+	inputTruncated  = "truncated"
+	inputWithheld   = "withheld"
+	inputUnrecorded = "unrecorded"
+)
+
+type inputRecord struct {
+	Kind  string                `json:"kind"`
+	State string                `json:"state"`
+	Ref   *session.TreeInputRef `json:"ref,omitempty"`
+
+	body *session.TreeInput // only for the admission's AppendEvent
+}
+
+func inputWithBody(kind, state string, body session.TreeInput) *inputRecord {
+	ref := body.Ref()
+	return &inputRecord{Kind: kind, State: state, Ref: &ref, body: &body}
+}
+
+func (in *inputRecord) UnmarshalJSON(raw []byte) error {
+	var record inputRecord
+	var ref json.RawMessage
+	if err := decodeRecordFields(raw, map[string]any{
+		"kind": &record.Kind, "state": &record.State,
+	}, map[string]any{"ref": &ref}); err != nil {
+		return err
+	}
+	if ref != nil {
+		var r session.TreeInputRef
+		if err := decodeRecordFields(ref, map[string]any{
+			"tree_id": &r.TreeID, "run_id": &r.RunID, "task_id": &r.TaskID,
+			"admission_seq": &r.AdmissionSeq, "bytes": &r.Bytes, "sha256": &r.SHA256,
+		}, nil); err != nil {
+			return err
+		}
+		record.Ref = &r
+	}
+	*in = record
+	return nil
+}
+
+func (r startRecord) checkRootInput(treeID string, seq int64) error {
+	call := ParentRef{TreeID: treeID, RunID: r.RunID, TaskID: treeID, Seq: seq}
+	// The workspace index also checks the directory ID here, even for
+	// official roots whose user input was withheld.
+	if a := r.WorkflowAttempt; a != nil && a.Call != recordWorkflowCall(call) {
+		return errors.New("invalid workflow root call binding")
+	}
+	if r.WorkflowControl != nil && (seq == 1 || r.WorkflowAttempt == nil) {
+		return errors.New("workflow control requires a successor admission")
+	}
+	if seq > 1 && r.WorkflowAttempt != nil && (r.Input == nil || r.Input.State != inputUnrecorded) {
+		return errors.New("workflow successor cannot archive control input")
+	}
+	return r.Input.check(r.InputVersion, inputUser, call)
+}
+
+// Replay checks the committed description without opening private input files.
+func (in *inputRecord) check(version int, kind string, admission ParentRef) error {
+	if version == 0 && in == nil {
+		return nil
+	}
+	if version != inputVersion || in == nil || in.Kind != kind {
+		return errors.New("invalid committed input version or source")
+	}
+	switch in.State {
+	case inputWithheld, inputUnrecorded:
+		if in.Ref != nil {
+			return errors.New("unexpected committed input reference")
+		}
+		return nil
+	case inputTruncated:
+		if kind != inputDelegation {
+			return errors.New("truncated root input")
+		}
+	case inputRecorded:
+	default:
+		return errors.New("invalid committed input state")
+	}
+	r := in.Ref
+	if r == nil || !r.Valid() || r.TreeID != admission.TreeID || r.RunID != admission.RunID ||
+		r.TaskID != admission.TaskID || r.AdmissionSeq != admission.Seq {
+		return errors.New("invalid committed input binding")
+	}
+	return nil
+}
+
+func (in *inputRecord) appendContext(ctx context.Context) (context.Context, error) {
+	if in == nil || in.Ref == nil && in.body == nil {
+		return ctx, nil
+	}
+	if in.Ref == nil || in.body == nil || *in.Ref != in.body.Ref() {
+		return nil, errors.New("input body does not match admission reference")
+	}
+	return session.WithTreeInput(ctx, *in.body), nil
+}
+
+// Only the public copy is sized and published. Keep the original bytes for
+// storage and confirmation, including when replay catches up a seeded tree.
+func checkedTreePayload(view treeProjection, typ string, record any, raw json.RawMessage) (json.RawMessage, *inputRecord, error) {
+	var input *inputRecord
+	var expected string
+	var encode bool
+	switch row := record.(type) {
+	case renameRecord:
+		expected = rootRenamed
+		raw = json.RawMessage(`{}`)
+	case startRecord:
+		expected, encode = runStarted, row.WorkflowAttempt != nil || row.WorkflowControl != nil || row.Media != nil || row.SeedPortID != "" || row.OutputModality != ""
+		input = row.Input
+		row.Media, row.SeedPortID, row.OutputModality = nil, "", ""
+		row.InputVersion, row.Input = 0, nil
+		row.WorkflowVersion, row.WorkflowRef, row.WorkflowDigest = 0, workflow.Ref{}, ""
+		row.WorkflowGraph, row.WorkflowAttempt, row.WorkflowControl = nil, nil, nil
+		record = row
+	case taskAdmissionRecord:
+		expected, encode = taskAdmitted, row.WorkflowAttempt != nil || row.Media != nil
+		input = row.Input
+		row.Input, row.WorkflowAttempt, row.Media = nil, nil, nil
+		record = row
+	case outputRecord:
+		expected, encode = driverOutput, row.Outputs != nil || row.Review != "" || row.Media != nil
+		row.Outputs, row.Review, row.Media = nil, "", nil
+		record = row
+	case interactionRequestRecord:
+		expected, encode = interactionRequested, row.Gate != nil
+		row.Gate = nil
+		record = row
+	case finishRecord:
+		expected, encode = runFinished, row.NeedsDecision != nil || row.WorkflowResolution != nil || row.Media != nil
+		row.NeedsDecision, row.WorkflowResolution, row.Media = nil, nil, nil
+		record = row
+	case workflowSeedRecord:
+		expected, raw = workflowSeeded, json.RawMessage(`{}`)
+	case workflowReworkRecord:
+		expected, raw = workflowReworked, json.RawMessage(`{}`)
+	case workflowCompleteRecord:
+		expected, raw = workflowCompleteRequested, json.RawMessage(`{}`)
+	case workflowTerminatedRecord:
+		expected, raw = workflowTerminated, json.RawMessage(`{}`)
+	case taskStateRecord:
+		expected = taskState
+	case taskCancelRecord:
+		expected = taskCancel
+	case interactionAnswerRecord:
+		expected = interactionAnswered
+	case rulesReceiptRecord:
+		expected = rulesApplied
+	case handoffReceiptRecord:
+		expected = handoffApplied
+	case worktreeAllocationRecord:
+		expected = worktreeAllocated
+	default:
+		return nil, nil, errors.New("unknown tree record")
+	}
+	if typ != expected {
+		return nil, nil, errors.New("unexpected tree event type")
+	}
+	if input != nil || encode {
+		public, err := json.Marshal(record)
+		if err != nil {
+			return nil, nil, err
+		}
+		raw = public
+	}
+	return raw, input, checkFrames(view.TreeView, typ, raw)
+}

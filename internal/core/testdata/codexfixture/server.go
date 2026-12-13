@@ -614,6 +614,9 @@ func (f *fakeCodexServer) startTurn(msg fakeCodexRPC, input string) error {
 		return f.runHostTurn(turn)
 	}
 	switch f.setup.Behavior {
+	case "workflow":
+		f.hostTurn = true
+		return f.runWorkflow(input)
 	case "hold":
 		return f.announce("item/agentMessage/delta", map[string]any{"itemId": "ready", "delta": "ready"})
 	case "gate-rules":

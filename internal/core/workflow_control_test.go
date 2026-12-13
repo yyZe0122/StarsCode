@@ -1,0 +1,197 @@
+package core
+
+import (
+	"context"
+	"errors"
+	"maps"
+	"strings"
+	"testing"
+
+	"github.com/yyZe0122/starscode/v2/internal/driver"
+	"github.com/yyZe0122/starscode/v2/internal/localipc"
+	"github.com/yyZe0122/starscode/v2/internal/session"
+	"github.com/yyZe0122/starscode/v2/internal/workflow"
+)
+
+func TestWorkflowControlRetry(t *testing.T) {
+	config, dir := t.TempDir(), t.TempDir()
+	writeCoreConfigTask(t, config, "https://example.invalid", true)
+	save := workflowForCore(t, config, treeProfileTemplate(workflow.Star, ""), treeProfileTemplate(workflow.Planet, ""))
+	w := &save.Workflow
+	w.Nodes, w.Edges, w.TerminalIDs = w.Nodes[1:], w.Edges[:1], []string{"planet"}
+	w.Limits = workflow.Limits{MaxTotalAttempts: 2, DefaultNodeRetries: 1}
+	log, store := historyDiskLog(t, config), session.NewMemory()
+	c, _, calls := startTaskTreeCore(t, config, log, store)
+	saved, err := c.WorkflowSave(t.Context(), save)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref := workflow.Ref{Scope: save.Scope, WorkflowID: save.WorkflowID, Revision: saved.WorkflowWrite.Revision}
+	run, err := c.WorkflowStart(localipc.WorkflowStartParams{Workspace: dir, Ref: ref, Input: "start"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	step := func(root driverCall, retry bool) {
+		t.Helper()
+		a := driver.WorkflowAction{Action: "step", StateSeq: root.tasks.Parent.Seq, NodeID: "planet"}
+		out, err := root.tasks.Dispatch(root.ctx, []driver.TaskWork{{Workflow: &a,
+			RunWorkflow: func(_ context.Context, _ AdmittedNode, prompt string, create bool, opts driver.TurnOptions) (string, error) {
+				if create == retry || strings.Contains(prompt, "SENSITIVE") != retry {
+					t.Error("wrong child binding or control input")
+				}
+				if _, err := opts.TaskStarted(opts.TaskRules.Summary()); err != nil {
+					return "", err
+				}
+				if !retry {
+					return "", errors.New("failed first attempt")
+				}
+				return `{"outputs":[]}`, nil
+			},
+		}})
+		if err != nil || len(out) != 1 || (out[0].Err == nil) != retry || strings.Contains(out[0].Text, "SENSITIVE") {
+			t.Fatalf("step: %+v, %v", out, err)
+		}
+	}
+	first := <-calls
+	step(first, false)
+	close(first.finish)
+	waitTaskLease(t, c, run)
+	if err := c.Close(); err != nil {
+		t.Fatal(err)
+	}
+	r := c.trees[run.TreeID].state.workflow
+	c, _, calls = startTaskTreeCore(t, config, log, store)
+	tree := c.tree(run.TreeID)
+	defer c.releaseTree(tree)
+	p := localipc.WorkflowDecideParams{Workspace: dir, TreeID: run.TreeID, PendingID: r.PendingID(), ExpectedStateSeq: r.StateSeq, Action: "continue"}
+	requireCode(t, c.WorkflowDecide(p), errWorkflowDecisionConflict)
+	p.Action = "amend"
+	p.Args = localipc.WorkflowDecisionArgs{MaxTotalAttempts: new(4), NodeID: "planet", Model: "test/model", Input: "SENSITIVE"}
+	requireCode(t, c.WorkflowDecide(p), "binding_mismatch")
+	if got := tree.state.workflow; got.HeadSeq != r.HeadSeq || got.TotalAttempts != 2 || got.PendingID() != p.PendingID {
+		t.Fatal("refusal changed the decision or spent attempts")
+	}
+	p.Args.Model = ""
+	if err := c.WorkflowDecide(p); err != nil {
+		t.Fatal(err)
+	}
+	second := <-calls
+	defer close(second.finish)
+	requireCode(t, c.WorkflowDecide(p), errWorkflowDecisionConflict)
+	if strings.Contains(second.request.Input, "SENSITIVE") || second.tasks.Parent.Seq != r.HeadSeq+1 {
+		t.Fatal("private child input or separate decision row reached the supervisor")
+	}
+	step(second, true)
+	next := tree.state.workflow
+	n := next.Nodes["planet"]
+	if next.TotalAttempts != 4 || n.Retries != 1 || !n.Valid || next.NextOverride("planet") != (workflow.AttemptOverride{}) {
+		t.Fatal("retry did not consume exactly one override and one child attempt")
+	}
+	requireAdmissionInput(t, log, second.tasks.Parent, inputUnrecorded, "")
+	requireAdmissionInput(t, log, ParentRef{TreeID: run.TreeID, RunID: n.RunID, TaskID: n.TaskID, Seq: n.AdmissionSeq}, inputUnrecorded, "")
+	complete := driver.WorkflowAction{Action: "complete", StateSeq: next.StateSeq}
+	out := dispatchTaskResults(second.tasks, second.ctx, []driver.TaskWork{{Workflow: &complete}})
+	second.finish <- nil
+	waitTaskLease(t, c, run)
+	if len(out) != 1 || out[0].Err != nil || !tree.state.workflow.Completed {
+		t.Fatal("the final funded attempt failed to complete the workflow")
+	}
+}
+
+func TestWorkflowControlModelAndTerminate(t *testing.T) {
+	config, dir := t.TempDir(), t.TempDir()
+	writeSelectionConfig(t, config, `{"model":"test/model","provider":{"test":{"protocol":"openai-chat","options":{"baseURL":"https://example.invalid"},"models":{"model":{},"next":{}}}},"chat":{"skills":{"enabled":false},"web":{"enabled":false},"compaction":{"enabled":false}},"mcp":{"enabled":false}}`)
+	w := workflowForCore(t, config, treeProfileTemplate(workflow.Star, ""), treeProfileTemplate(workflow.Planet, "")).Workflow
+	raw, err := w.MarshalJSON()
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeCoreRule(t, config, "workflows/workflow-draft.json", string(raw))
+	ref, err := w.Ref(driver.GlobalScope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	home, work := indexFiles(t, config), indexFiles(t, dir)
+	c, conn, err := StartEphemeralWithOptions(t.Context(), config, EphemeralOptions{EnableNativeAskUser: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	defer conn.Close()
+	calls := make(chan driverCall, 1)
+	c.factory = registryTestEngine(calls)
+	run, err := c.WorkflowStart(localipc.WorkflowStartParams{Workspace: dir, Ref: ref, Input: "start"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tree := c.tree(run.TreeID)
+	defer c.releaseTree(tree)
+	finish := func(private bool, model string) localipc.WorkflowDecideParams {
+		t.Helper()
+		call := <-calls
+		close(call.finish)
+		waitTaskLease(t, c, run)
+		r := tree.state.workflow
+		if strings.Contains(call.request.Input, "SENSITIVE") != private || tree.state.selection.Model != model {
+			t.Fatal("supervisor model or input applied to the wrong attempt")
+		}
+		requireAdmissionInput(t, c.log.(*session.TreeLog), call.tasks.Parent, inputUnrecorded, "")
+		return localipc.WorkflowDecideParams{Workspace: dir, TreeID: run.TreeID, PendingID: r.PendingID(), ExpectedStateSeq: r.StateSeq}
+	}
+	close((<-calls).finish)
+	waitTaskLease(t, c, run)
+	r := tree.state.workflow
+	p := localipc.WorkflowDecideParams{Workspace: dir, TreeID: run.TreeID, PendingID: r.PendingID(), ExpectedStateSeq: r.StateSeq, Action: "amend",
+		Args: localipc.WorkflowDecisionArgs{NodeID: "star", Model: "test/missing", Input: "SENSITIVE"}}
+	requireCode(t, c.WorkflowDecide(p), "unknown_model")
+	p.Args.Model = "test/next"
+	peer, err := localipc.NewClient(conn, localipc.Hello{Major: 1, Minor: 7, Capabilities: []string{localipc.WorkflowsControl}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer peer.Close()
+	for range 2 {
+		resultWire[localipc.Empty](t, callWire(t, peer, "same", localipc.WorkflowDecide, p), "same")
+	}
+	p = finish(true, p.Args.Model)
+	p.Action, p.Args.NodeID = "redirect", "planet"
+	if err := c.WorkflowDecide(p); err != nil {
+		t.Fatal(err)
+	}
+	p = finish(false, "test/model")
+	p.Action = "terminate"
+	if err := c.WorkflowDecide(p); err != nil {
+		t.Fatal(err)
+	}
+	requireCode(t, c.WorkflowDecide(p), errWorkflowDecisionConflict)
+	if !tree.state.workflow.Terminated || tree.state.workflow.TotalAttempts != 3 || len(calls) != 0 ||
+		!maps.Equal(home, indexFiles(t, config)) || !maps.Equal(work, indexFiles(t, dir)) {
+		t.Fatal("termination ran another turn or ephemeral control wrote files")
+	}
+}
+
+func TestWorkflowControlResolveRun(t *testing.T) {
+	id, log := session.NewID(), session.NewMemoryTreeLog()
+	root, _, _ := workflowTreeFixture(t, id)
+	appendSelectionTestRow(t, log, id, 0, runStarted, root)
+	c := startTestCore(t, t.TempDir(), newTestListener(), log, noACPBackend(t))
+	_, err := c.Status(localipc.RunParams{TreeID: id, RunID: root.RunID})
+	requireCode(t, err, errRunUnresolved)
+	tree := c.tree(id)
+	defer c.releaseTree(tree)
+	r := tree.state.workflow
+	p := localipc.WorkflowResolveRunParams{Workspace: root.Workspace, TreeID: id, RunID: root.RunID,
+		PendingID: r.LostPendingID(root.InstanceID), ExpectedStateSeq: r.StateSeq, State: failed}
+	requireCode(t, c.WorkflowResolveRun(p), errWorkflowDecisionConflict)
+	p.Confirmed = true
+	results := make(chan error, 2)
+	for range 2 {
+		go func() { results <- c.WorkflowResolveRun(p) }()
+	}
+	a, b := <-results, <-results
+	if (a == nil) == (b == nil) || !errors.Is(errors.Join(a, b), errWorkflowDecisionConflict) ||
+		tree.state.workflow.PendingID() == "" || tree.state.view.Seq != 2 || c.snapshot != nil {
+		t.Fatalf("resolution race: %v, %v", a, b)
+	}
+	requireStatus(t, c, localipc.RunParams{TreeID: id, RunID: root.RunID}, failed)
+}

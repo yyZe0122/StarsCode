@@ -171,7 +171,11 @@ func TestRootViewHandoffFollowsCommittedDelivery(t *testing.T) {
 		l := newTestListener()
 		c, err := start(t.Context(), config, startOptions{
 			listen: l.listen, log: session.NewMemoryTreeLog(),
-			drivers: []driverRegistration{{"ledger", rootViewHandoffDriver{sourceDriver}}, {"target", rootViewHandoffDriver{targetDriver}}},
+			drivers: []driverAdapter{testAdapter("ledger", rootViewHandoffDriver{sourceDriver}), testAdapter("target", rootViewHandoffDriver{targetDriver})},
+			history: v2DriverRules{
+				"ledger": {canBeChild: true, hostTasks: true, handoff: true},
+				"target": {canBeChild: true, hostTasks: true, handoff: true},
+			},
 		})
 		if err != nil {
 			t.Fatal(err)

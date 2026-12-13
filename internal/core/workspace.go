@@ -11,6 +11,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/yyZe0122/starscode/v2/internal/agent"
+	"github.com/yyZe0122/starscode/v2/internal/diagnostics"
 	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/driver/native"
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
@@ -174,6 +175,7 @@ func (c *Core) workspace(path string, info os.FileInfo, id string) (*workspace, 
 	entry.err = err
 	close(entry.ready)
 	c.mu.Unlock()
+	c.recordWorkspaceResult(diagnostics.WorkspaceOpen, err)
 	if err != nil && engine != nil {
 		c.recordShutdownError(engine.CloseBy(deadline))
 	}
@@ -185,7 +187,12 @@ func (c *Core) openWorkspace(path string) (workspaceEngine, error) {
 	if err != nil {
 		return nil, err
 	}
-	options := agent.OpenOptions{Snapshot: snapshot, Ephemeral: c.ephemeral}
+	options := agent.OpenOptions{
+		Snapshot: snapshot, Ephemeral: c.ephemeral, ObserveScan: c.recordScan,
+		ObserveReclaim: func(scope string, cleanupFailed bool) {
+			c.recordReclaim(driver.NativeID, scope, cleanupFailed)
+		},
+	}
 	if !options.Ephemeral {
 		options.SessionDir = filepath.Join(c.configDir, "platform", "v2", "native-sessions")
 	}
@@ -196,21 +203,46 @@ func (c *Core) openWorkspace(path string) (workspaceEngine, error) {
 	return engine, nil
 }
 
-func (c *Core) loadSnapshot() (*providerconfig.Snapshot, error) {
+func (c *Core) loadSnapshot() (_ *providerconfig.Snapshot, resultErr error) {
 	c.configMu.Lock()
-	defer c.configMu.Unlock()
+	attempted := false
+	defer func() {
+		c.configMu.Unlock()
+		if attempted {
+			c.recordWorkspaceResult(diagnostics.SnapshotLoad, resultErr)
+		}
+	}()
 	if c.life.Err() != nil {
 		return nil, errClosing
 	}
 	if c.snapshot == nil {
-		snapshot, err := providerconfig.LoadSnapshot(c.configDir)
+		attempted = true
+		inputs, err := c.readConfigInputs()
 		if err != nil {
-			return nil, commandError("config_error", err)
+			return nil, localipc.CommandError("config_error")
+		}
+		snapshot, err := inputs.Snapshot()
+		if err != nil {
+			return nil, localipc.CommandError("config_error")
 		}
 		c.snapshot = snapshot
+		c.runtimeRevision = inputs.Revision(c.configKey[:])
 		c.mu.Lock()
 		c.slotLimit = snapshot.Chat.TaskConcurrency()
 		c.mu.Unlock()
 	}
 	return c.snapshot, nil
+}
+
+func (c *Core) recordWorkspaceResult(op diagnostics.Operation, err error) {
+	level, result := diagnostics.Info, diagnostics.OK
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		level, result = diagnostics.Warn, diagnostics.DeadlineExceeded
+	case err == errClosing || errors.Is(err, context.Canceled):
+		level, result = diagnostics.Warn, diagnostics.Cancelled
+	case err != nil:
+		level, result = diagnostics.Error, diagnostics.Failed
+	}
+	c.recordDiagnostic(level, op, result, diagnostics.Fields{})
 }

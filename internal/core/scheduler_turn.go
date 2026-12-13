@@ -7,18 +7,20 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/yyZe0122/starscode/v2/internal/diagnostics"
 	"github.com/yyZe0122/starscode/v2/internal/driver"
-	"github.com/yyZe0122/starscode/v2/internal/driver/acp"
-	"github.com/yyZe0122/starscode/v2/internal/driver/claude"
-	"github.com/yyZe0122/starscode/v2/internal/driver/codex"
-	"github.com/yyZe0122/starscode/v2/internal/platform/proctree"
+	"github.com/yyZe0122/starscode/v2/internal/session"
+	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
-func (c *Core) startScheduled(r *turn, seq int64, at time.Time, budget budgetRecord, handle driver.Handle, input, driverID string, handoff *driver.Handoff) {
+func (c *Core) startScheduled(r *turn, seq int64, at time.Time, budget budgetRecord, handle driver.Handle, input string, adapter driverAdapter, handoff *driver.Handoff) {
 	ready := make(chan struct{})
 	c.mu.Lock()
 	r.calls = make(map[string]*scheduledCall)
-	root := c.newCallLocked(r, driver.ParentRef{TreeID: r.tree.id, RunID: r.id, TaskID: r.tree.id, Seq: seq}, nil, at, budget)
+	root := c.newCallLocked(r, driver.ParentRef{TreeID: r.tree.id, RunID: r.id, TaskID: r.tree.id, Seq: seq}, nil, at, budget, adapter)
+	if r.tree.state.calls[root.ref.TaskID].generateImage {
+		root.image = new(imageGeneration)
+	}
 	r.root, root.launched = root, true
 	c.turns[r] = struct{}{}
 	if c.closing {
@@ -28,18 +30,26 @@ func (c *Core) startScheduled(r *turn, seq int64, at time.Time, budget budgetRec
 		c.grantSlotsLocked()
 	}
 	c.mu.Unlock()
-	go c.runScheduledRoot(root, ready, handle, input, driverID, handoff)
+	go c.runScheduledRoot(root, ready, handle, input, handoff)
 }
 
-func (c *Core) runScheduledRoot(root *scheduledCall, ready <-chan struct{}, handle driver.Handle, input, driverID string, handoff *driver.Handoff) {
+func (c *Core) runScheduledRoot(root *scheduledCall, ready <-chan struct{}, handle driver.Handle, input string, handoff *driver.Handoff) {
 	defer c.endActivity()
 	r, t := root.run, root.run.tree
 	var runErr error
 	if c.waitSlot(root, ready) {
 		runErr = c.markRunning(root)
+		if runErr == nil && r.workflowProfiles != nil {
+			t.mu.Lock()
+			projection := t.state.workflow
+			t.mu.Unlock()
+			input, runErr = workflowRootInput(projection, input)
+		}
 		if runErr == nil && c.canExecute(root) {
 			opts := c.turnOptions(root)
-			if driverID == driver.NativeID || isOfficialDriver(driverID) || handoff != nil {
+			opts.Media = r.rootInputMedia
+			opts.ReadMedia = c.mediaReader(root, r.rootMedia...)
+			if root.adapter.kind != inProcessDriver || handoff != nil {
 				opts.RulesApplied = c.ruleReceipt(root, root.ref.Seq)
 			}
 			if handoff != nil {
@@ -49,49 +59,45 @@ func (c *Core) runScheduledRoot(root *scheduledCall, ready <-chan struct{}, hand
 			_, runErr = handle.RunTurn(root.ctx, input, opts)
 		}
 	}
+	var generated *providerapi.MediaRef
+	if root.image != nil {
+		generated, runErr = c.finishImage(root, runErr)
+	}
 	state, runErr, interrupted := c.sealAndWaitForChildren(root, runErr)
 	finish := finishRecord{RunID: r.id, BackendInterrupted: interrupted}
-	closeErr := handle.Close(root.cleanup)
-	if closeErr != nil {
-		c.recordShutdownError(closeErr)
-		if state == completed {
-			state = failed
-		}
+	closeErr := c.closeHandle(root.cleanup, handle, root.adapter.id, &finish)
+	if closeErr != nil && state == completed {
+		state = failed
 	}
-	switch h := handle.(type) {
-	case *codex.Handle:
-		finish.ReclaimScope = h.ReclaimScope()
-	case *claude.Handle:
-		finish.ReclaimScope = h.ReclaimScope()
-		if interrupted {
-			finish.Usage = h.InterruptedUsage()
-		}
-	case *acp.Handle:
-		finish.ReclaimScope = h.ReclaimScope()
-	}
-	if finish.ReclaimScope != "" {
-		var reclaimErr *proctree.CleanupError
-		if errors.As(closeErr, &reclaimErr) {
-			finish.ReclaimError = boundedTurnError(reclaimErr)
-		}
+	collectInterruptedUsage(handle, root.adapter, &finish)
+	if root.adapter.kind == officialDriver {
 		if runErr == nil {
 			runErr = context.Cause(root.ctx)
-			// Claude Close can also return a stream failure.
-			if closeErr != nil && closeErr != reclaimErr {
+			// Close can also report a stream failure.
+			if closeErr != nil && finish.ReclaimError != boundedTurnError(closeErr) {
 				runErr = closeErr
 			}
 		}
 		finish.Error = boundedTurnError(runErr)
+		if r.workflowProfiles != nil {
+			// Backend errors can quote the supervisor's private input.
+			if finish.Error != "" {
+				finish.Error = "workflow_turn_failed"
+			}
+			if finish.ReclaimError != "" {
+				finish.ReclaimError = "reclaim_failed"
+			}
+		}
 	}
 	if handoff != nil {
 		finish.Error = handoffFinishError(runErr)
 	}
 
 	t.mu.Lock()
-	defer t.mu.Unlock()
 	c.writeCancellations(t, r)
 	c.finishDormantChildren(root)
-	if t.problem == nil {
+	finishErr := t.problem
+	if finishErr == nil {
 		if state == completed && t.state.calls[root.ref.TaskID].state != running {
 			state = failed
 		}
@@ -100,22 +106,32 @@ func (c *Core) runScheduledRoot(root *scheduledCall, ready <-chan struct{}, hand
 			finish.Error = string(driver.HandoffUnconfirmed)
 		}
 		finish.State = state
-		err := c.commitWithConfirmation(root.cleanup, root.cleanup, t, runFinished, finish)
-		if err == errAppendDeadline {
-			c.recordShutdownError(err)
-		} else if err != nil {
-			c.stopTree(t, err)
+		if state == completed {
+			finish.Media = generated
+		}
+		_, finishErr = c.commitCleanup(root, runFinished, finish)
+		if finishErr == errAppendDeadline {
+			c.recordShutdownError(finishErr)
+		} else if finishErr != nil {
+			c.stopTree(t, finishErr)
 		}
 	}
+	root.image.release()
+	c.recordTurnDiagnostic(diagnostics.TurnFinish, r, turnFinishResult(state, root.reason, finishErr))
 	if t.problem != nil && !t.problemRecorded && c.recordShutdownError(t.problem) {
 		t.problemRecorded = true
 	}
 	c.mu.Lock()
+	resume := finishErr == nil && !c.closing && t.lease.Load() == r && c.canResumeWorkflow(t.state, r.id)
 	c.retireCallLocked(root)
 	delete(c.turns, r)
 	t.lease.Store(nil)
 	c.grantSlotsLocked()
 	c.mu.Unlock()
+	t.mu.Unlock()
+	if resume {
+		c.continueWorkflow(r)
+	}
 }
 
 const maxTurnErrorBytes = 1024
@@ -170,7 +186,8 @@ func (c *Core) turnOptions(call *scheduledCall) driver.TurnOptions {
 			return c.commitChildStart(call, t.state.calls[ref.TaskID].selection, summary)
 		},
 		Tasks: driver.TaskHooks{
-			Parent: ref,
+			Parent:       ref,
+			WorkflowStar: call.parent == nil && r.workflowProfiles != nil,
 			BindMeter: func(meter driver.BudgetMeter) {
 				t.mu.Lock()
 				defer t.mu.Unlock()
@@ -207,8 +224,7 @@ func (c *Core) turnOptions(call *scheduledCall) driver.TurnOptions {
 				c.expireCallLocked(call, signal.At)
 				if !call.retired {
 					reason := cancelFailure
-					if errors.Is(signal.Cause, codex.ErrInterrupted) || errors.Is(signal.Cause, claude.ErrInterrupted) ||
-						errors.Is(signal.Cause, acp.ErrInterrupted) {
+					if cause := call.adapter.interrupted; cause != nil && errors.Is(signal.Cause, cause) {
 						reason = cancelBackendInterrupted
 					}
 					c.cancelCallLocked(call, reason, signal)
@@ -216,6 +232,9 @@ func (c *Core) turnOptions(call *scheduledCall) driver.TurnOptions {
 				}
 			},
 		},
+	}
+	if call.image != nil {
+		c.requestImage(call, &opts)
 	}
 	if c.bindInteractions != nil {
 		c.bindInteractions(call, &opts)
@@ -255,6 +274,9 @@ func (c *Core) emit(call *scheduledCall, event driver.Event) {
 	if !c.canExecute(call) {
 		return
 	}
+	if call.adapter.kind == nativeDriver && (privateQuestionEvent(event) || c.withholdTaskArguments(event)) {
+		event.Text = ""
+	}
 	record := outputRecord{RunID: ref.RunID, Event: event}
 	if call.parent != nil {
 		record.Event.TaskID = ref.TaskID
@@ -262,12 +284,19 @@ func (c *Core) emit(call *scheduledCall, event driver.Event) {
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if t.state.calls[ref.TaskID].selection.Driver == driver.NativeID && privateQuestionEvent(event) {
-		record.Event.Text = ""
-	}
-	if t.state.checkTaskOutput(record) == nil {
+	if t.state.checkTaskOutput(record, c.history) == nil {
 		_ = c.commitRunning(call, driverOutput, record)
 	}
+}
+
+// Native emits raw arguments before tool validation and child admission.
+// Only display them when the executor's parser identifies a safe prompt.
+func (c *Core) withholdTaskArguments(event driver.Event) bool {
+	if event.Type != "tool_start" || event.Tool != "task" {
+		return false
+	}
+	args, err := driver.ParseTaskArguments([]byte(event.Text))
+	return err != nil || c.shouldWithholdInput(args.Prompt)
 }
 
 func (c *Core) ruleReceipt(call *scheduledCall, startSeq int64) driver.RuleReceipt {
@@ -328,6 +357,11 @@ type childDispatch struct {
 	call  *scheduledCall
 	node  AdmittedNode
 	ready chan struct{}
+	// Kept only for this dispatch, outside the persistent node and scheduler.
+	create        bool
+	planet        *workflowPlanet
+	profileRef    driver.ProfileRef
+	initialPrompt string
 }
 
 type childCompletion struct {
@@ -336,6 +370,18 @@ type childCompletion struct {
 }
 
 func (c *Core) dispatchBatch(ctx context.Context, parent *scheduledCall, batch []driver.TaskWork) ([]driver.TaskResult, error) {
+	if parent.run.workflowProfiles != nil {
+		return c.dispatchWorkflow(ctx, parent, batch)
+	}
+	for i := range batch {
+		if batch[i].Workflow != nil {
+			return rejectWorkflowBatch(batch)
+		}
+	}
+	return c.dispatchChildren(ctx, parent, batch)
+}
+
+func (c *Core) dispatchChildren(ctx context.Context, parent *scheduledCall, batch []driver.TaskWork) ([]driver.TaskResult, error) {
 	t, r := parent.run.tree, parent.run
 	results := make([]driver.TaskResult, len(batch))
 	settled := make(chan childCompletion, len(batch))
@@ -347,25 +393,24 @@ func (c *Core) dispatchBatch(ctx context.Context, parent *scheduledCall, batch [
 			settled <- childCompletion{index: i}
 			continue
 		}
-		if work.Run == nil && work.Prompt == "" {
+		if work.Workflow == nil && work.Run == nil && work.Prompt == "" {
 			settled <- childCompletion{i, driver.TaskResult{Err: driver.InvalidSelection}}
 			continue
 		}
-		node, err := c.admitLocked(t, r, parent.ref, work.Spec, ctx, work.Deadline)
+		child, err := c.admitLocked(t, r, parent.ref, work, ctx)
 		if err != nil {
 			settled <- childCompletion{i, driver.TaskResult{Err: err}}
 			continue
 		}
-		c.mu.Lock()
-		call := r.calls[node.TaskID]
-		c.mu.Unlock()
-		call.settle = func(out driver.TaskResult) {
+		node := child.node
+		child.call.settle = func(out driver.TaskResult) {
 			if out.Node.TaskID == "" {
 				out.Node = node
 			}
 			settled <- childCompletion{i, out}
 		}
-		children = append(children, childDispatch{i, call, node, make(chan struct{})})
+		child.index, child.ready = i, make(chan struct{})
+		children = append(children, child)
 		seqs = append(seqs, node.Seq)
 	}
 	var resume chan struct{}
@@ -422,38 +467,73 @@ func (c *Core) runScheduledChild(child childDispatch, work driver.TaskWork, batc
 	call := child.call
 	out := driver.TaskResult{Node: child.node, Err: batchErr}
 	var finish finishRecord
+	var handle driver.Handle
 	if out.Err == nil && c.waitSlot(call, child.ready) {
 		out.Err = c.bindTaskWorkspace(call, &out.Node)
-		driverID := out.Node.Selection.Driver
-		if out.Err == nil && driverID != driver.NativeID && !isOfficialDriver(driverID) {
+		if out.Err == nil && child.planet != nil {
+			if child.planet.generateImage {
+				call.image = new(imageGeneration)
+			}
+			work.Prompt, out.Err = c.workflowPlanetPrompt(call.ctx, call.ref.TreeID, child.planet)
+		}
+		if out.Err == nil && call.adapter.kind == inProcessDriver {
 			out.Err = c.markRunning(call)
+		}
+		var taskRules *driver.RuleBundle
+		if out.Err == nil && call.adapter.kind == nativeDriver && child.profileRef != (driver.ProfileRef{}) && c.canExecute(call) {
+			var rules driver.RuleBundle
+			rules, out.Err = c.resolveProfileRules(out.Node.Workspace, out.Node.Selection, nativeDriver, child.profileRef, child.initialPrompt)
+			taskRules = &rules
 		}
 		if out.Err == nil && c.canExecute(call) {
 			out.Executed = true
 			opts := c.turnOptions(call)
+			opts.TaskRules = taskRules
+			if child.planet != nil {
+				opts.WorkflowPlanet = true
+				if child.planet.media != nil {
+					opts.Media = new(*child.planet.media)
+					opts.ReadMedia = c.mediaReader(call, *opts.Media)
+				}
+			}
 			switch {
-			case isOfficialDriver(driverID):
-				out.Text, out.Err = c.runOfficialChild(call, &out.Node, work.Prompt, opts, &finish)
-			case driverID == driver.NativeID && work.Run != nil:
+			case call.adapter.reuseTaskRun && work.Run != nil:
 				node := out.Node
-				if out.Err = c.narrowNativeDuration(call, &node); out.Err == nil {
+				if out.Err = c.narrowChildDuration(call, &node); out.Err == nil {
 					out.Text, out.Err = work.Run(call.ctx, node, opts)
 				}
-			case work.Run != nil:
-				out.Text, out.Err = work.Run(call.ctx, out.Node, opts)
+			case call.adapter.kind == nativeDriver:
+				out.Text, out.Err = c.runNativeChild(child, out.Node, work, opts)
 			default:
-				out.Text, out.Err = c.runNativeChild(call, out.Node, work, opts)
+				out.Text, handle, out.Err = c.runBoundChild(child, &out.Node, work, opts, &finish)
 			}
 		}
 	}
 	t := call.run.tree
+	var publication outputRecord
+	if child.planet != nil {
+		if call.image != nil {
+			publication.Media, out.Err = c.finishImage(call, out.Err)
+		}
+		if out.Err == nil {
+			out.Err = c.stagePlanetResult(call, child.planet, out.Text, &publication)
+		} else if errors.Is(out.Err, errStorage) {
+			// The encoder hides the underlying error from errors.As.
+			out.Err = errStorage
+		}
+		out.Text = ""
+		if finish.ReclaimError != "" {
+			finish.ReclaimError = "reclaim_failed"
+		}
+	}
 	state, err, interrupted := c.sealAndWaitForChildren(call, out.Err)
 	out.Err, finish.BackendInterrupted = err, interrupted
+	collectInterruptedUsage(handle, call.adapter, &finish)
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	c.writeCancellations(t, call.run)
 	c.finishDormantChildren(call)
-	c.finishChild(call, state, out, finish)
+	c.finishChildResult(call, state, out, finish, publication)
 }
 
 func (c *Core) sealAndWaitForChildren(call *scheduledCall, err error) (string, error, bool) {
@@ -524,8 +604,22 @@ func (c *Core) dormantChildren(r *turn, parent *scheduledCall) []*scheduledCall 
 // Only subtree cancellation can hand off a known uncommitted row to a parent.
 // Respect any earlier cutoff on the branch while walking the parent chain.
 func (c *Core) commitCleanup(call *scheduledCall, typ string, row any) (expired bool, err error) {
+	t := call.run.tree
+	var media *providerapi.MediaRef
+	switch result := row.(type) {
+	case finishRecord:
+		media = result.Media
+	case outputRecord:
+		media = result.Media
+	}
 	for owner := call; owner != nil; owner = owner.parent {
-		err = c.commitWithConfirmation(owner.cleanup, owner.cleanup, call.run.tree, typ, row)
+		var preserve bool
+		preserve, err = c.commitTreeRecord(owner.cleanup, t, typ, row, func(event session.TreeEvent) (session.TreeEvent, error) {
+			return c.confirmTreeEvent(owner.cleanup, t, event)
+		})
+		if preserve && media != nil && !media.IsVideo() {
+			call.image.claim.Seal()
+		}
 		if err != errAppendDeadline {
 			return expired, err
 		}
@@ -542,9 +636,15 @@ func (c *Core) commitCleanup(call *scheduledCall, typ string, row any) (expired 
 	return expired, err
 }
 
-// finishChild runs with the tree lock held after the executor has returned.
+// Dormant admissions never have a publication.
 func (c *Core) finishChild(call *scheduledCall, state string, out driver.TaskResult, finish finishRecord) {
+	c.finishChildResult(call, state, out, finish, outputRecord{})
+}
+
+// The tree lock covers the terminal event and any publication it carries.
+func (c *Core) finishChildResult(call *scheduledCall, state string, out driver.TaskResult, finish finishRecord, publication outputRecord) {
 	t, ref := call.run.tree, call.ref
+	planet := t.state.workflow != nil
 	if cause := context.Cause(call.ctx); cause != nil && !errors.Is(out.Err, cause) {
 		out.Err = errors.Join(out.Err, cause)
 	}
@@ -557,17 +657,25 @@ func (c *Core) finishChild(call *scheduledCall, state string, out driver.TaskRes
 				state = failed
 				out.Err = errors.New("parent finished before reacquiring its slot")
 			}
-			event := driver.Event{Type: "task_end", TaskID: ref.TaskID, State: driver.TaskTerminal(state), Text: state}
-			if finish.BackendInterrupted {
-				event.Usage = finish.Usage
-			}
-			if out.Err != nil {
-				event.Text = boundedTurnError(out.Err)
-			}
-			typ, record = driverOutput, outputRecord{
-				RunID: ref.RunID, Event: event, AdmissionSeq: &ref.Seq,
+			end := outputRecord{
+				RunID: ref.RunID, AdmissionSeq: &ref.Seq,
 				ReclaimScope: finish.ReclaimScope, ReclaimError: finish.ReclaimError, BackendInterrupted: finish.BackendInterrupted,
 			}
+			if planet && state == completed {
+				if t.state.cancelledScope(ref.TaskID) {
+					state, out.Err = cancelled, context.Canceled
+				} else {
+					end.Outputs, end.Review, end.Media = publication.Outputs, publication.Review, publication.Media
+				}
+			}
+			end.Event = driver.Event{Type: "task_end", TaskID: ref.TaskID, State: driver.TaskTerminal(state), Text: state}
+			if finish.BackendInterrupted {
+				end.Event.Usage = finish.Usage
+			}
+			if out.Err != nil && !planet {
+				end.Event.Text = boundedTurnError(out.Err)
+			}
+			typ, record = driverOutput, end
 		} else {
 			if state == completed {
 				state = failed
@@ -593,6 +701,7 @@ func (c *Core) finishChild(call *scheduledCall, state string, out driver.TaskRes
 			}
 		}
 	}
+	call.image.release()
 	if t.problem != nil {
 		out.Err = errors.Join(out.Err, t.problem)
 	}

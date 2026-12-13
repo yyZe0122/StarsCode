@@ -1,114 +1,27 @@
 package core
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
-	"slices"
 	"strings"
 
+	"github.com/yyZe0122/starscode/v2/internal/agentprofile"
 	"github.com/yyZe0122/starscode/v2/internal/driver"
-	"github.com/yyZe0122/starscode/v2/internal/driver/acp"
-	"github.com/yyZe0122/starscode/v2/internal/driver/claude"
-	"github.com/yyZe0122/starscode/v2/internal/driver/codex"
-	"github.com/yyZe0122/starscode/v2/internal/driver/native"
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
 	"github.com/yyZe0122/starscode/v2/internal/platform/agentenv"
 	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
+	"github.com/yyZe0122/starscode/v2/internal/workflow"
 )
 
-type driverRegistration struct {
-	id      string
-	backend driver.Driver
-}
-
-type registeredDriver struct {
-	capabilities driver.Capabilities
-	bind         func(native.Engine) driver.Driver
-}
-
-func registerDrivers(extra []driverRegistration) (map[string]registeredDriver, error) {
-	registered := map[string]registeredDriver{
-		driver.NativeID: {
-			capabilities: (native.Driver{}).Describe(),
-			bind:         func(engine native.Engine) driver.Driver { return native.NewDriver(engine) },
-		},
-		codex.ID:  {capabilities: (codex.Driver{}).Describe()},
-		claude.ID: {capabilities: (claude.Driver{}).Describe()},
-		acp.ID:    {capabilities: (acp.Driver{}).Describe()},
-	}
-	for _, entry := range extra {
-		if _, exists := registered[entry.id]; exists {
-			return nil, fmt.Errorf("duplicate driver %q", entry.id)
-		}
-		if !driver.SelectionValue(entry.id) || entry.backend == nil {
-			return nil, errors.New("driver registration requires an ID and a backend")
-		}
-		caps := entry.backend.Describe()
-		caps.Modes = slices.Clone(caps.Modes)
-		registered[entry.id] = registeredDriver{capabilities: caps, bind: func(native.Engine) driver.Driver { return entry.backend }}
-	}
-	return registered, nil
-}
-
 type rootChoice struct {
-	spec       driver.TurnSpec
-	adapter    registeredDriver
-	resolved   *providerconfig.Resolved
-	official   driver.Driver
-	acpProfile *acpProfileRecord
-	limits     treeLimits
-	budget     budgetRecord
-}
-
-func isOfficialDriver(id string) bool {
-	return id == codex.ID || id == claude.ID || id == acp.ID
-}
-
-func officialName(id string) string {
-	switch id {
-	case acp.ID:
-		return "ACP"
-	case claude.ID:
-		return "Claude Code"
-	default:
-		return "Codex"
-	}
-}
-
-func checkOfficialSelection(s driver.Selection) error {
-	switch s.Driver {
-	case acp.ID:
-		return acp.CheckSelection(s)
-	case claude.ID:
-		return claude.CheckSelection(s)
-	default:
-		return codex.CheckSelection(s)
-	}
-}
-
-func (c *Core) officialDriver(instance providerconfig.OfficialInstance) driver.Driver {
-	config, ephemeral := c.configDir, !c.log.Persistent()
-	switch instance.Driver() {
-	case acp.ID:
-		return acp.NewDriver(instance, config, ephemeral)
-	case claude.ID:
-		return claude.NewDriver(instance, config, ephemeral)
-	default:
-		return codex.NewDriver(instance, config, ephemeral, c.codexPolicy)
-	}
-}
-
-func (choice rootChoice) backend(w *workspace) (driver.Driver, error) {
-	if isOfficialDriver(choice.spec.Selection.Driver) {
-		return choice.official, nil
-	}
-	if choice.spec.Selection.Driver == driver.NativeID {
-		if err := w.engine.PrepareModel(*choice.resolved); err != nil {
-			return nil, err
-		}
-		return choice.adapter.bind(w.engine), nil
-	}
-	return choice.adapter.bind(nil), nil
+	spec     driver.TurnSpec
+	adapter  driverAdapter
+	binding  driverBinding
+	limits   treeLimits
+	budget   budgetRecord
+	profile  profileRecord
+	template *agentprofile.ProfileV1
 }
 
 func checkRootSelection(p localipc.StartTurnParams) error {
@@ -129,9 +42,45 @@ func checkRootSelection(p localipc.StartTurnParams) error {
 }
 
 func (c *Core) chooseRoot(params localipc.StartTurnParams, workspace string, previous driver.Selection, limit *driver.Permission, limits treeLimits, handoff bool) (rootChoice, error) {
-	resuming := previous.Driver != "" && !handoff
+	if params.ProfileRef != nil {
+		if previous.Driver != "" {
+			return rootChoice{}, selectionFailure(driver.BindingMismatch)
+		}
+		ref := *params.ProfileRef
+		p, err := c.resolveProfile(c.life, workspace, ref)
+		if err != nil {
+			return rootChoice{}, err
+		}
+		snapshot, err := c.loadSnapshot()
+		if err != nil {
+			return rootChoice{}, err
+		}
+		choice, err := c.chooseProfileRoot(snapshot, workspace, ref, p, params, nil)
+		if err != nil {
+			return rootChoice{}, err
+		}
+		if err := c.frozenProfiles.Freeze(ref, p); err != nil {
+			return rootChoice{}, errStorage
+		}
+		return choice, nil
+	}
+	return c.admitRoot(nil, params, workspace, rootCandidate{selection: previous, limit: limit, limits: limits}, handoff)
+}
+
+type rootCandidate struct {
+	selection driver.Selection
+	limit     *driver.Permission
+	limits    treeLimits
+	profile   profileRecord
+	template  *agentprofile.ProfileV1
+	star      *workflow.Node
+}
+
+func (c *Core) admitRoot(snapshot *providerconfig.Snapshot, params localipc.StartTurnParams, workspace string, base rootCandidate, handoff bool) (rootChoice, error) {
+	previous := base.selection
+	resuming := previous.BackendRef != "" && !handoff
 	selected := previous
-	if previous.Driver == "" {
+	if selected.Driver == "" {
 		selected = driver.Selection{Driver: driver.NativeID, Role: driver.RoleGeneral, RequestedMode: driver.Agent}
 	}
 	if handoff {
@@ -143,22 +92,33 @@ func (c *Core) chooseRoot(params localipc.StartTurnParams, workspace string, pre
 	if params.Role != nil {
 		selected.Role = *params.Role
 	}
-	if (resuming && selected.Driver != previous.Driver) || (previous.Driver != "" && selected.Role != previous.Role) {
-		return rootChoice{}, selectionFailure(driver.BindingMismatch)
-	}
-	adapter, known := c.drivers[selected.Driver]
-	if !known {
-		return rootChoice{}, selectionFailure(driver.UnknownDriver)
-	}
-	if c.ephemeral && isOfficialDriver(selected.Driver) {
-		return rootChoice{}, selectionFailure(fmt.Errorf("%w: %s requires a persistent Core", providerconfig.ConfigError, officialName(selected.Driver)))
-	}
 	if params.Mode != nil {
 		selected.RequestedMode = driver.Mode(*params.Mode)
 	}
-	snapshot, err := c.loadSnapshot()
-	if err != nil {
-		return rootChoice{}, err
+	if params.Model != nil {
+		selected.Model = *params.Model
+	}
+	if base.profile != (profileRecord{}) && (selected.RequestedMode != base.profile.Mode ||
+		!handoff && (selected.Driver != previous.Driver || selected.Model != previous.Model ||
+			params.Provider != nil && *params.Provider != previous.Provider)) {
+		return rootChoice{}, selectionFailure(driver.BindingMismatch)
+	}
+	if (resuming && selected.Driver != previous.Driver) || (previous.Driver != "" && selected.Role != previous.Role) {
+		return rootChoice{}, selectionFailure(driver.BindingMismatch)
+	}
+	adapter, known := c.drivers.lookup(selected.Driver)
+	if !known {
+		return rootChoice{}, selectionFailure(driver.UnknownDriver)
+	}
+	if c.ephemeral && adapter.kind == officialDriver {
+		return rootChoice{}, selectionFailure(fmt.Errorf("%w: %s requires a persistent Core", providerconfig.ConfigError, adapter.name))
+	}
+	if snapshot == nil {
+		var err error
+		snapshot, err = c.loadSnapshot()
+		if err != nil {
+			return rootChoice{}, err
+		}
 	}
 	if !snapshot.HasRole(selected.Role) {
 		return rootChoice{}, selectionFailure(driver.UnknownRole)
@@ -166,122 +126,102 @@ func (c *Core) chooseRoot(params localipc.StartTurnParams, workspace string, pre
 	if selected.Role == driver.RoleWeb {
 		return rootChoice{}, selectionFailure(driver.InvalidSelection)
 	}
-	ref := selected.Model
-	if ref == "" {
-		ref = snapshot.Main
+	if selected.Model == "" {
+		selected.Model = snapshot.Main
 	}
-	if params.Model != nil {
-		ref = *params.Model
+	var bound driver.Selection
+	if resuming {
+		bound = previous
 	}
-	if resuming && (selected.Driver == claude.ID || selected.Driver == acp.ID) &&
-		(ref != previous.Model || params.Provider != nil && *params.Provider != previous.Provider) {
-		return rootChoice{}, selectionFailure(driver.BindingMismatch)
+	if err := adapter.checkRootRef(bound, selected.Model, params.Provider); err != nil {
+		return rootChoice{}, selectionFailure(err)
 	}
-	if params.Provider != nil {
-		prefix, _, _ := strings.Cut(ref, "/")
-		if *params.Provider != strings.TrimSpace(prefix) {
-			return rootChoice{}, selectionFailure(driver.InvalidSelection)
-		}
-	}
-	if resuming && selected.Driver == codex.ID && ref != previous.Model {
-		return rootChoice{}, selectionFailure(driver.BindingMismatch)
-	}
+	limits := base.limits
 	if limits == (treeLimits{}) {
 		limits.MaxDepth, limits.MaxTreeNodes = snapshot.Chat.TaskLimits()
 	}
 	requested := providerconfig.EffectPermissions(snapshot.Chat, snapshot.MCP)
-	if limits.MaxDepth == 0 || !adapter.capabilities.HostTasks {
+	if limits.MaxDepth == 0 || !adapter.caps.HostTasks {
 		requested &^= driver.Task
 	}
-	if resuming && isOfficialDriver(selected.Driver) && previous.Permission&driver.Task == 0 {
+	if resuming && adapter.kind == officialDriver && previous.Permission&driver.Task == 0 {
 		requested &^= driver.Task
 	}
-	selected, err = selected.Admit(adapter.capabilities, driver.Admission{
-		Ancestor: driver.AllEffects, Requested: requested,
-		NodeLimit: limit, Resume: resuming, ApprovalBridge: c.bindInteractions != nil,
+	ancestor := driver.AllEffects
+	if base.profile != (profileRecord{}) {
+		ancestor = base.profile.PermissionCeiling
+	}
+	selected, err := selected.Admit(adapter.caps, driver.Admission{
+		Ancestor: ancestor, Requested: requested,
+		NodeLimit: base.limit, Resume: resuming, ApprovalBridge: c.bindInteractions != nil,
 	})
 	if err != nil {
 		return rootChoice{}, selectionFailure(err)
 	}
-	choice := rootChoice{adapter: adapter, limits: limits, budget: budgetRecord{
+	choice := rootChoice{adapter: adapter, limits: limits, profile: base.profile, template: base.template, budget: budgetRecord{
 		Steps: snapshot.Chat.MaxIterations, LimitedSteps: snapshot.Chat.MaxIterations > 0, Duration: snapshot.Chat.MaxDuration,
 	}}
-	var modelID string
-	if isOfficialDriver(selected.Driver) {
-		if err := checkOfficialSelection(selected); err != nil {
+	if adapter.checkSelection != nil {
+		if err := adapter.checkSelection(selected); err != nil {
 			return rootChoice{}, selectionFailure(err)
 		}
-		if resuming && selected.Permission != previous.Permission {
-			return rootChoice{}, selectionFailure(driver.PermissionUnsupported)
-		}
-		switch selected.Driver {
-		case codex.ID:
-			if choice.budget.LimitedSteps {
-				return rootChoice{}, selectionFailure(codex.LimitedSteps)
-			}
-		case claude.ID:
-			if choice.budget.LimitedSteps {
-				return rootChoice{}, selectionFailure(claude.LimitedSteps)
-			}
-			if !c.log.Persistent() {
-				return rootChoice{}, selectionFailure(fmt.Errorf("%w: Claude Code requires persistent authentication", providerconfig.ConfigError))
-			}
-		case acp.ID:
-			if choice.budget.LimitedSteps {
-				return rootChoice{}, selectionFailure(acp.LimitedSteps)
-			}
-			if !c.log.Persistent() {
-				return rootChoice{}, selectionFailure(fmt.Errorf("%w: ACP requires persistent authentication; ephemeral turns are unsupported", providerconfig.ConfigError))
-			}
-		}
-		provider, model, ok := driver.SplitModelRef(ref)
-		if !ok || selected.Driver == claude.ID && !claude.ValidModelID(model) {
-			return rootChoice{}, selectionFailure(driver.InvalidSelection)
-		}
-		instance, err := snapshot.OfficialInstance(selected.Driver, provider)
-		if err != nil {
-			return rootChoice{}, selectionFailure(err)
-		}
-		if selected.Driver == acp.ID {
-			profile, ok := agentenv.DescribeACPProfile(instance.ACPProfile())
-			if !ok {
-				return rootChoice{}, selectionFailure(fmt.Errorf("%w: provider[%q].acp_profile: ACP has no verified authentication directory mapping", providerconfig.ConfigError, provider))
-			}
-			choice.acpProfile = &acpProfileRecord{Name: profile.Name, Version: profile.Version}
-		}
-		selected.Model, selected.Provider, modelID = ref, provider, model
-		choice.official = c.officialDriver(instance)
-	} else {
-		resolved, err := snapshot.Resolve(ref)
-		if err != nil {
-			return rootChoice{}, selectionFailure(err)
-		}
-		selected.Model, selected.Provider, modelID = resolved.SelectionRef, resolved.ProviderID, resolved.ModelID
-		if resuming && selected.Driver != driver.NativeID && selected.Model != previous.Model {
-			return rootChoice{}, selectionFailure(driver.BindingMismatch)
-		}
-		choice.resolved = resolved
 	}
-	rules, err := c.resolveTurnRules(workspace, selected)
+	if resuming && adapter.kind == officialDriver && selected.Permission != previous.Permission {
+		return rootChoice{}, selectionFailure(driver.PermissionUnsupported)
+	}
+	if choice.budget.LimitedSteps && adapter.limitedSteps != nil {
+		return rootChoice{}, selectionFailure(adapter.limitedSteps)
+	}
+	if adapter.kind == officialDriver && !c.log.Persistent() {
+		return rootChoice{}, selectionFailure(persistentDriverError(adapter.name))
+	}
+	choice.binding, err = adapter.prepare(c, snapshot, selected)
 	if err != nil {
 		return rootChoice{}, selectionFailure(err)
 	}
-	choice.spec = driver.TurnSpec{Workspace: workspace, Selection: selected, ModelID: modelID, Rules: rules,
-		TaskRegistered: isOfficialDriver(selected.Driver) && selected.Permission&driver.Task != 0}
+	selected = choice.binding.selection
+	if resuming && (adapter.kind == inProcessDriver || base.profile != (profileRecord{})) && selected.Model != previous.Model {
+		return rootChoice{}, selectionFailure(driver.BindingMismatch)
+	}
+	if base.star != nil {
+		err = c.checkWorkflowMedia(snapshot, selected, base.template, *base.star)
+	} else {
+		input := agentprofile.Text
+		if params.Attachments != nil {
+			// Only the owner of the staged reference can supply its modality.
+			// Admission rechecks it together with the pending Native replay.
+			input = ""
+		}
+		err = c.checkTurnModalities(snapshot, selected, base.template, nil, input, cmp.Or(params.OutputModality, agentprofile.Text))
+	}
+	if err != nil {
+		return rootChoice{}, selectionFailure(err)
+	}
+	var prompt string
+	if base.template != nil {
+		prompt = base.template.InitialPrompt
+	}
+	rules, err := c.resolveProfileRules(workspace, selected, adapter.kind, base.profile.Ref, prompt)
+	if err != nil {
+		return rootChoice{}, selectionFailure(err)
+	}
+	if p := choice.binding.profile; p != nil && rules.Text != "" {
+		product, _ := agentenv.DescribeACPProfile(p.Name)
+		if !product.Capabilities.SystemPromptAppend {
+			return rootChoice{}, selectionFailure(driver.RulesError)
+		}
+	}
+	choice.spec = driver.TurnSpec{Workspace: workspace, Selection: selected, ModelID: choice.binding.modelID, Rules: rules,
+		TaskRegistered: adapter.kind == officialDriver && selected.Permission&driver.Task != 0}
 	return choice, nil
 }
 
-func (c *Core) resolveTurnRules(workspace string, selected driver.Selection) (driver.RuleBundle, error) {
-	rules, err := providerconfig.ResolveRules(c.configDir, workspace, selected)
-	if err != nil {
-		return driver.RuleBundle{}, err
-	}
-	if isOfficialDriver(selected.Driver) && rules.Text == "" {
-		summary := rules.Summary()
-		summary.Delivery.State = driver.RulesEmpty
-		rules = driver.NewRuleBundle("", summary)
-	}
-	return rules, nil
+func persistentDriverError(name string) error {
+	return fmt.Errorf("%w: %s requires persistent authentication; ephemeral turns are unsupported", providerconfig.ConfigError, name)
+}
+
+func (c *Core) resolveTurnRules(workspace string, selected driver.Selection, kind driverKind) (driver.RuleBundle, error) {
+	return c.resolveProfileRules(workspace, selected, kind, driver.ProfileRef{}, "")
 }
 
 func selectionFailure(err error) error {

@@ -65,6 +65,11 @@ func (c *Core) runWorktreeGit(ctx context.Context, checkout *scheduledCall, dir 
 		work := proctree.WithTeardownContextSource(ctx, func() context.Context { return owner })
 		return proctree.TeardownContext(work, cutoff)
 	})
+	var termination proctree.Termination
+	defer func() {
+		c.recordReclaim("", termination.Scope, termination.Err != nil)
+		c.recordGitDiagnostic(turnDiagnosticResult(err))
+	}()
 	p, err := proctree.StartTrackedWithCleanup(cmd, func() context.Context {
 		limit, _ := cleanup()
 		return limit
@@ -97,7 +102,6 @@ func (c *Core) runWorktreeGit(ctx context.Context, checkout *scheduledCall, dir 
 			}
 		}()
 	}
-	var termination proctree.Termination
 	if checkout == nil && ctx.Err() != nil {
 		termination = terminateProbe()
 	} else {

@@ -35,12 +35,13 @@ func startTaskTreeCore(t *testing.T, config string, log treeLog, store *session.
 	l := newTestListener()
 	calls := make(chan driverCall, 3)
 	host := &countingDriver{caps: driver.Capabilities{
-		Modes: []driver.Mode{driver.Agent, driver.Plan}, Effects: driver.AllEffects, StrictPlan: true, HostTasks: true, NativeResume: true,
+		Modes: []driver.Mode{driver.Agent, driver.Plan}, Effects: driver.AllEffects, StrictPlan: true, CanBeChild: true, HostTasks: true, NativeResume: true,
 	}}
-	weak := &countingDriver{caps: driver.Capabilities{Modes: []driver.Mode{driver.Agent, driver.Plan}, Effects: driver.AllEffects}}
+	weak := &countingDriver{caps: driver.Capabilities{Modes: []driver.Mode{driver.Agent, driver.Plan}, Effects: driver.AllEffects, CanBeChild: true}}
 	c, err := start(t.Context(), config, startOptions{
 		listen: l.listen, log: log, idleFor: 48 * time.Hour,
-		drivers: []driverRegistration{{"host", host}, {"weak", weak}},
+		drivers: []driverAdapter{callbackTestAdapter("host", host), testAdapter("weak", weak)},
+		history: v2DriverRules{"host": {canBeChild: true, hostTasks: true}, "weak": {canBeChild: true}},
 		factory: func(_ context.Context, _, dir string, _ agent.OpenOptions) (workspaceEngine, error) {
 			return &testEngine{dir: dir, store: store, run: controlledRunner(calls), close: func(time.Time) error { return nil }}, nil
 		},

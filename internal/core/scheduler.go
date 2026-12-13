@@ -17,6 +17,8 @@ type scheduledCall struct {
 	run      *turn
 	ref      driver.ParentRef
 	parent   *scheduledCall
+	adapter  driverAdapter
+	binding  driverBinding
 	ctx      *workContext
 	cancel   context.CancelCauseFunc
 	cleanup  *callCleanup
@@ -26,6 +28,7 @@ type scheduledCall struct {
 	wait     *interactionWait        // writes hold both locks; either lock allows reads
 	clock    driver.InteractionClock // protected by turnTree.mu
 	meter    driver.BudgetMeter      // protected by turnTree.mu
+	image    *imageGeneration        // one invocation's private output
 
 	resume            chan struct{}
 	grantedAt         time.Time
@@ -101,12 +104,12 @@ func (ctx *callCleanup) tightenLocked(deadline time.Time) {
 	}
 }
 
-func (c *Core) newCallLocked(r *turn, ref driver.ParentRef, parent *scheduledCall, at time.Time, budget budgetRecord) *scheduledCall {
+func (c *Core) newCallLocked(r *turn, ref driver.ParentRef, parent *scheduledCall, at time.Time, budget budgetRecord, adapter driverAdapter) *scheduledCall {
 	cleanup := &callCleanup{core: c, done: make(chan struct{})}
 	base := proctree.WithTeardownContextSource(context.Background(), func() context.Context { return cleanup })
 	work, cancel := context.WithCancelCause(base)
 	call := &scheduledCall{
-		run: r, ref: ref, parent: parent, ctx: &workContext{Context: work, deadline: budget.Deadline}, cancel: cancel,
+		run: r, ref: ref, parent: parent, adapter: adapter, ctx: &workContext{Context: work, deadline: budget.Deadline}, cancel: cancel,
 		cleanup: cleanup, done: make(chan struct{}),
 		effectiveDeadline: at.Add(budget.Duration),
 	}

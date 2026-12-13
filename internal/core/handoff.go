@@ -5,12 +5,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
+	"strings"
 	"unicode/utf8"
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
-	"github.com/yyZe0122/starscode/v2/internal/driver/codex"
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
-	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
 )
 
 func (c *Core) PrepareHandoff(params localipc.PrepareHandoffParams) (localipc.PrepareHandoffResult, error) {
@@ -63,6 +62,9 @@ func (c *Core) PrepareHandoff(params localipc.PrepareHandoffParams) (localipc.Pr
 	} else {
 		body = *params.Body
 	}
+	if notice := state.handoffMediaNotice(); !strings.HasPrefix(body, notice) && strings.TrimSpace(body) != "" {
+		body = notice + body
+	}
 	payload, err := driver.NewHandoff(body)
 	if err != nil {
 		return result, selectionFailure(err)
@@ -72,39 +74,50 @@ func (c *Core) PrepareHandoff(params localipc.PrepareHandoffParams) (localipc.Pr
 }
 
 func (c *Core) chooseHandoff(state *treeState, params localipc.StartTurnParams) (rootChoice, error) {
-	if !state.handoffBoundary() || params.Driver == nil || params.Model == nil {
+	if state.workflow != nil || !state.handoffBoundary() || params.Driver == nil || params.Model == nil {
 		return rootChoice{}, selectionFailure(driver.InvalidHandoff)
 	}
 	if err := checkRootSelection(params); err != nil {
 		return rootChoice{}, selectionFailure(err)
 	}
-	adapter, known := c.drivers[*params.Driver]
-	if !known {
+	targetAdapter, targetKnown := c.drivers.lookup(*params.Driver)
+	sourceAdapter, sourceKnown := c.drivers.lookup(state.selection.Driver)
+	if !targetKnown || !sourceKnown {
 		return rootChoice{}, selectionFailure(driver.UnknownDriver)
 	}
-	if !supportsHandoff(adapter) || !supportsHandoff(c.drivers[state.selection.Driver]) {
+	if !supportsHandoff(targetAdapter) || !supportsHandoff(sourceAdapter) {
 		return rootChoice{}, selectionFailure(driver.HandoffUnsupported)
 	}
-	choice, err := c.chooseRoot(params, state.workspace, state.selection, state.rootPermissionLimit(), state.limits, true)
+	choice, err := c.chooseExistingRoot(state, params, state.selection, state.limits, true)
 	if err != nil {
 		return rootChoice{}, err
 	}
-	target := choice.spec.Selection
-	if !switchesBackend(state.selection, target) {
+	if !switchesBackend(state.selection, choice.spec.Selection, targetAdapter.kind == nativeDriver) {
 		return rootChoice{}, selectionFailure(driver.BindingMismatch)
-	}
-	if target.Driver == codex.ID && !c.log.Persistent() {
-		return rootChoice{}, selectionFailure(fmt.Errorf("%w: Codex requires persistent authentication; ephemeral turns are unsupported", providerconfig.ConfigError))
 	}
 	return choice, nil
 }
 
-func supportsHandoff(adapter registeredDriver) bool {
-	return adapter.capabilities.SupportsHandoff && adapter.capabilities.NativeResume
+func supportsHandoff(adapter driverAdapter) bool {
+	return adapter.caps.SupportsHandoff && adapter.caps.NativeResume
 }
 
-func switchesBackend(source, target driver.Selection) bool {
-	return source.Driver != target.Driver || (target.Driver != driver.NativeID && source.Model != target.Model)
+func switchesBackend(source, target driver.Selection, native bool) bool {
+	return source.Driver != target.Driver || (!native && source.Model != target.Model)
+}
+
+// This prefix is part of the confirmed body even when the user replaces
+// the draft. Recheck it on start independently of the client-supplied hash.
+func (s *treeState) handoffMediaNotice() string {
+	var image, video string
+	for _, ref := range s.rootMedia(s.selection) {
+		if ref.IsVideo() {
+			video = "原视频未转交\n"
+		} else {
+			image = "原图未转交\n"
+		}
+	}
+	return image + video
 }
 
 func (s *treeState) handoffDraft() string {

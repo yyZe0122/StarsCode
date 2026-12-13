@@ -41,11 +41,8 @@ func runCore(ctx context.Context, args []string) error {
 	if configDir == "" || flags.NArg() != 0 {
 		return errors.New(coreServeUsage)
 	}
-	ep, err := resolveCoreEndpoint(configDir)
+	ep, err := serveEndpoint(configDir)
 	if err != nil {
-		return err
-	}
-	if err := requireCoreConfig(ep.ConfigDir()); err != nil {
 		return err
 	}
 	c, err := core.Start(ctx, ep.ConfigDir())
@@ -58,6 +55,35 @@ func runCore(ctx context.Context, args []string) error {
 	stop := context.AfterFunc(ctx, func() { _ = c.Close() })
 	defer stop()
 	return c.Wait()
+}
+
+// Only the host-selected home may be created for first setup. Clients which
+// launch Core on demand still run their existing readable-file preflight.
+func serveEndpoint(configDir string) (endpoint.Endpoint, error) {
+	if _, err := os.Lstat(configDir); errors.Is(err, os.ErrNotExist) {
+		home, err := homeDir()
+		if err != nil {
+			return endpoint.Endpoint{}, err
+		}
+		if filepath.Clean(configDir) != filepath.Clean(home) {
+			return endpoint.Endpoint{}, fmt.Errorf("configuration directory not found. %s", coreConfigHint)
+		}
+		if err := providerconfig.CreateHome(filepath.Clean(configDir)); err != nil {
+			return endpoint.Endpoint{}, err
+		}
+	}
+	ep, err := resolveCoreEndpoint(configDir)
+	if err != nil {
+		return endpoint.Endpoint{}, err
+	}
+	file, err := providerconfig.OpenActive(ep.ConfigDir())
+	if err != nil {
+		return endpoint.Endpoint{}, err
+	}
+	if file != nil {
+		err = file.Close()
+	}
+	return ep, err
 }
 
 func launchCore(ctx context.Context, configDir string, executable func() (string, error)) (*os.Process, error) {

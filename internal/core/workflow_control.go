@@ -1,0 +1,98 @@
+package core
+
+import (
+	"context"
+	"crypto/sha256"
+	"errors"
+	"fmt"
+	"strings"
+	"unicode/utf8"
+
+	"github.com/yyZe0122/starscode/v2/internal/localipc"
+	"github.com/yyZe0122/starscode/v2/internal/session"
+	"github.com/yyZe0122/starscode/v2/internal/workflow"
+)
+
+const errWorkflowDecisionConflict = localipc.CommandError("workflow_decision_conflict")
+
+func (c *Core) WorkflowDecide(p localipc.WorkflowDecideParams) error {
+	a := p.Args
+	control := workflow.Control{
+		PendingID: p.PendingID, ExpectedStateSeq: p.ExpectedStateSeq, Action: p.Action,
+		NodeID: a.NodeID, EdgeID: a.EdgeID, ReviewSeq: a.ReviewSeq,
+		MaxTotalAttempts: a.MaxTotalAttempts, MaxRetries: a.MaxRetries, MaxReworks: a.MaxReworks, Model: a.Model,
+	}
+	if a.Input != "" {
+		if len(a.Input) > workflow.MaxPublicationBytes || !utf8.ValidString(a.Input) || strings.TrimSpace(a.Input) == "" {
+			return localipc.CommandError("invalid_input")
+		}
+		control.InputSHA256 = fmt.Sprintf("%x", sha256.Sum256([]byte(a.Input)))
+		control.InputBytes = len(a.Input)
+	}
+	if p.Action == "terminate" {
+		return c.commitWorkflowEnd(p.Workspace, p.TreeID, workflowTerminatedRecord{Control: control})
+	}
+	_, err := c.startTurn(localipc.StartTurnParams{Workspace: p.Workspace, SessionID: &p.TreeID},
+		&workflowTurn{control: &control, controlInput: a.Input})
+	return workflowControlResult(err)
+}
+
+func workflowControlResult(err error) error {
+	switch {
+	case errors.Is(err, errRunBusy), errors.Is(err, errRunUnresolved):
+		return errWorkflowDecisionConflict
+	case errors.Is(err, errWorkspaceMismatch), errors.Is(err, errUnsupportedTree):
+		return errNotFound
+	case err == context.Canceled:
+		return errClosing
+	}
+	return err
+}
+
+func (c *Core) WorkflowResolveRun(p localipc.WorkflowResolveRunParams) error {
+	return c.commitWorkflowEnd(p.Workspace, p.TreeID, finishRecord{
+		RunID: p.RunID, State: p.State, WorkflowResolution: &workflow.Resolution{
+			PendingID: p.PendingID, ExpectedStateSeq: p.ExpectedStateSeq, Confirmed: p.Confirmed, Terminate: p.Terminate,
+		},
+	})
+}
+
+// Neither terminal command acquires a run lease or opens an execution backend.
+// Recheck the confirmed head under the same lock as the single append.
+func (c *Core) commitWorkflowEnd(workspace, treeID string, row any) error {
+	err := c.withSessionTree(workspace, treeID, func(t *turnTree, w sessionWorkspace) error {
+		if s := t.state; s != nil && s.view.Seq != 0 && !w.matches(s.workspace, s.workspaceID) {
+			return errNotFound
+		}
+		if t.problem != nil {
+			return t.problem
+		}
+		s, err := c.syncTree(c.life, t, w.matches)
+		if err != nil {
+			return err
+		}
+		if s.workflow == nil {
+			return errNotFound
+		}
+		typ := workflowTerminated
+		if finish, ok := row.(finishRecord); ok {
+			if s.instance == c.instance || s.active != finish.RunID {
+				return errWorkflowDecisionConflict
+			}
+			typ = runFinished
+		}
+		if _, err := s.projectWorkflow(s.view.Seq+1, row); err != nil {
+			return errWorkflowDecisionConflict
+		}
+		return c.commit(c.life, t, typ, row)
+	})
+	return workflowControlResult(err)
+}
+
+// The dot keeps the private input outside the namespace of declared ports.
+func workflowControlInput(treeID, nodeID string, attempt int, digest string, size int) session.TreeArtifactRef {
+	return session.TreeArtifactRef{
+		TreeID: treeID, NodeID: nodeID, AttemptNo: attempt,
+		PortID: "control.input", SHA256: digest, Bytes: size,
+	}
+}

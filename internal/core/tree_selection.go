@@ -8,8 +8,8 @@ import (
 	"io"
 	"slices"
 
+	"github.com/yyZe0122/starscode/v2/internal/agentprofile"
 	"github.com/yyZe0122/starscode/v2/internal/driver"
-	"github.com/yyZe0122/starscode/v2/internal/driver/acp"
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
 )
 
@@ -29,9 +29,11 @@ func (s *selectionRecord) UnmarshalJSON(raw []byte) error {
 	if err := json.Unmarshal(ref, &s.BackendRef); err != nil {
 		return err
 	}
-	if s.Driver == acp.ID && !losslessACPRef(ref, s.BackendRef) {
-		return errors.New("invalid Unicode in committed ACP reference")
+	if !losslessBackendRef(ref, s.BackendRef) {
+		return errors.New("invalid Unicode in committed backend reference")
 	}
+	// Only the enclosing event and its historical rule can decide whether
+	// this is an unbound admission or a confirmed backend reference.
 	return validateRecordedSelection(driver.Selection(*s))
 }
 
@@ -80,12 +82,8 @@ func decodeRecordFields(raw []byte, required, optional map[string]any) error {
 
 func validateRecordedSelection(s driver.Selection) error {
 	provider, _, ok := driver.SplitModelRef(s.Model)
-	validRef := driver.SelectionValue(s.BackendRef)
-	if s.Driver == acp.ID {
-		validRef = acp.ValidSessionID(s.BackendRef)
-	}
 	if !ok || provider != s.Provider || !driver.SelectionValue(s.Driver) ||
-		!driver.ValidRole(s.Role) || (!validRef && !(isOfficialDriver(s.Driver) && s.BackendRef == "")) ||
+		!driver.ValidRole(s.Role) ||
 		!s.RequestedMode.Valid() || !s.Mode.Valid() || s.Permission&^driver.AllEffects != 0 {
 		return errors.New("invalid committed selection")
 	}
@@ -96,11 +94,14 @@ func validateRecordedSelection(s driver.Selection) error {
 	return nil
 }
 
-func (s *treeState) checkRootSelection(row startRecord, drivers map[string]registeredDriver) error {
+func (s *treeState) checkRootSelection(row startRecord, history v2DriverRules) error {
 	next := driver.Selection(row.Selection)
 	previous := s.selection
+	if s.view.Seq != 0 && row.Profile != s.rootProfile {
+		return errors.New("committed root profile changed")
+	}
 	if next == (driver.Selection{}) {
-		if previous.Driver != "" || row.Handoff != nil {
+		if previous.Driver != "" || row.Handoff != nil || row.Profile != (profileRecord{}) {
 			return errors.New("committed root selection disappeared")
 		}
 		return nil // Older Core records predate selection.
@@ -108,33 +109,59 @@ func (s *treeState) checkRootSelection(row startRecord, drivers map[string]regis
 	if err := validateRecordedSelection(next); err != nil {
 		return err
 	}
-	if !validBackendReference(next) || next.Role == driver.RoleWeb || (next.Mode != next.RequestedMode && next.Role != driver.RoleExplore) ||
+	rule, known := history[next.Driver]
+	if p := row.Profile; p != (profileRecord{}) {
+		if !known || p.Kind != agentprofile.Star || p.Worktree != agentprofile.Inherit || row.WorktreeVersion != worktreeVersion {
+			return errors.New("invalid committed root profile binding")
+		}
+		if err := p.checkSelection(next, s.firstRoot, driver.AllEffects); err != nil {
+			return err
+		}
+	} else if next.Mode != next.RequestedMode && next.Role != driver.RoleExplore {
+		return errors.New("invalid committed root mode")
+	}
+	if !rule.validReference(next.BackendRef) || next.Role == driver.RoleWeb ||
 		(next.Driver == driver.NativeID && previous.Driver == "" && next.BackendRef != s.view.TreeID) ||
 		(s.workspace != "" && previous.Driver == "" && next.Driver != driver.NativeID) {
 		return errors.New("invalid committed root binding")
 	}
-	if isOfficialDriver(next.Driver) && checkOfficialSelection(next) != nil {
-		return errors.New("invalid committed official root permissions")
+	if known && !rule.hostTasks && next.Permission&driver.Task != 0 ||
+		rule.checkSelection != nil && rule.checkSelection(next) != nil {
+		return errors.New("invalid committed root permissions")
 	}
 	if limit := s.rootPermissionLimit(); limit != nil && next.Permission&^*limit != 0 {
 		return errors.New("committed explore root exceeded its permission ceiling")
 	}
 	if row.Handoff != nil {
-		return s.checkHandoffStart(row, next, drivers)
+		return s.checkHandoffStart(row, next, history)
+	}
+	model := previous.Model
+	if s.workflow != nil {
+		// A model amendment belongs to one supervisor attempt. Ordinary
+		// successors return to the first admitted model on the same backend.
+		model = s.firstRoot.Model
+		if control := row.WorkflowControl; control != nil {
+			if err := s.checkWorkflowControlModel(*control); err != nil {
+				return err
+			}
+			if control.Model != "" && control.NodeID == s.workflow.Graph.StarID() {
+				model = control.Model
+			}
+		}
 	}
 	if previous.Driver != "" && (identityOf(previous) != identityOf(next) || previous.Role != next.Role ||
-		(previous.Driver != driver.NativeID && previous.Model != next.Model)) {
+		((previous.Driver != driver.NativeID || row.Profile != (profileRecord{})) && model != next.Model)) {
 		return errors.New("committed root binding changed")
 	}
-	if isOfficialDriver(next.Driver) && previous.Driver != "" && next.Permission != s.rootBackends[identityOf(next)].permission {
-		return fmt.Errorf("committed %s root changed its registered tool permissions", officialName(next.Driver))
+	if rule.official && previous.Driver != "" && next.Permission != s.rootBackends[identityOf(next)].permission {
+		return fmt.Errorf("committed %s root changed its registered tool permissions", rule.name)
 	}
 	return nil
 }
 
-func (s *treeState) checkTaskOutput(row outputRecord) error {
+func (s *treeState) checkTaskOutput(row outputRecord, history v2DriverRules) error {
 	if s.schedulerVersion != 0 {
-		return s.checkScheduledOutput(row)
+		return s.checkScheduledOutput(row, history)
 	}
 	if row.Event.State != "" {
 		return errors.New("unexpected terminal state in legacy task output")

@@ -41,7 +41,7 @@ func startRootViewReader(t *testing.T, config string, log *session.TreeLog, conf
 	backend := &latestRootDriver{}
 	var engines, appends atomic.Int32
 	c, err := start(t.Context(), config, startOptions{
-		listen: listener.listen, drivers: []driverRegistration{{"blocked", backend}},
+		listen: listener.listen, drivers: []driverAdapter{testAdapter("blocked", backend)},
 		log: logHook{TreeLog: log, confirm: confirm, append: func(context.Context, string, int64, string, json.RawMessage) (session.TreeEvent, error) {
 			appends.Add(1)
 			return session.TreeEvent{}, errors.New("root_view attempted an append")

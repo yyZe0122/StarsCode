@@ -502,9 +502,11 @@ func TestWorkspaceRejectsInvalidCredentialsAndDoesNotWriteTemplates(t *testing.T
 	_, err := c.StartTurn(params)
 	requireCode(t, err, "config_error")
 	entries, err := os.ReadDir(config)
-	if err != nil || len(entries) != 1 || entries[0].Name() != providerconfig.Filename || calls.Load() != 0 {
+	if err != nil || len(entries) != 2 || entries[0].Name() != providerconfig.Filename ||
+		entries[1].Name() != "platform" || !entries[1].IsDir() || calls.Load() != 0 {
 		t.Fatalf("invalid credentials touched config or opened an Engine: %v, %v, %d", entries, err, calls.Load())
 	}
+	requireOnlyDiagnosticStorage(t, config)
 	if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, raw) {
 		t.Fatalf("config bytes changed: %q, %v", got, err)
 	}

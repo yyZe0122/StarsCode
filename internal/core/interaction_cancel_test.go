@@ -184,7 +184,7 @@ func TestInteractionOneRootMarkerClosesAllPendingKinds(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			view, err := state.project(row.Seq, record, c.drivers)
+			view, err := state.project(row.Seq, record, c.history)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -194,7 +194,7 @@ func TestInteractionOneRootMarkerClosesAllPendingKinds(t *testing.T) {
 					t.Fatalf("one marker projected pending state from %v to %v", state.view.Pending, view.Pending)
 				}
 			}
-			state.apply(view, record)
+			state.apply(view, record, c.history)
 		}
 		if markers != 1 {
 			t.Fatalf("wrote %d cancellation markers", markers)

@@ -9,6 +9,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/yyZe0122/starscode/v2/internal/core/testdata"
 )
 
 const fixtureTaskCall = "item/tool/call"
@@ -56,11 +58,22 @@ func (f *fakeCodexServer) setTaskRegistration(raw json.RawMessage) error {
 	schema := tool.InputSchema
 	if tool.Type != "function" || tool.Name != "task" || tool.Description == "" || tool.Namespace != nil ||
 		tool.DeferLoading == nil || *tool.DeferLoading || schema.Type != "object" ||
-		schema.AdditionalProperties == nil || *schema.AdditionalProperties || !slices.Equal(schema.Required, []string{"prompt"}) ||
-		len(schema.Properties) != 6 || schema.Properties["prompt"].MinLength != 1 {
+		schema.AdditionalProperties == nil || *schema.AdditionalProperties {
 		return errors.New("invalid registered task schema")
 	}
-	for name, kind := range map[string]string{"prompt": "string", "kind": "string", "model": "string", "task_id": "string", "independent": "boolean", "worktree": "boolean"} {
+	properties := map[string]string{"prompt": "string", "kind": "string", "model": "string", "task_id": "string", "independent": "boolean", "worktree": "boolean", "profile_ref": "object"}
+	if f.setup.Behavior == "workflow" {
+		if !slices.Equal(schema.Required, []string{"action"}) {
+			return errors.New("workflow task must require action")
+		}
+		properties = map[string]string{"action": "string", "state_seq": "string", "after_id": "string", "node_id": "string", "task_id": "string", "edge_id": "string", "review_seq": "string", "outputs": "array"}
+	} else if !slices.Equal(schema.Required, []string{"prompt"}) || schema.Properties["prompt"].MinLength != 1 {
+		return errors.New("ordinary task must require prompt")
+	}
+	if len(schema.Properties) != len(properties) {
+		return errors.New("invalid task schema property count")
+	}
+	for name, kind := range properties {
 		if schema.Properties[name].Type != kind {
 			return fmt.Errorf("invalid task schema property %s", name)
 		}
@@ -100,7 +113,7 @@ func (f *fakeCodexServer) finishHostItem(callID string) error {
 	}})
 }
 
-func (f *fakeCodexServer) receiveHostResponse(req fixtureRequest, call HostCall) error {
+func (f *fakeCodexServer) receiveHostResponse(req fixtureRequest, call HostCall, supervisor *testdata.Supervisor) error {
 	reply, err := f.receive()
 	if err != nil {
 		return err
@@ -120,15 +133,39 @@ func (f *fakeCodexServer) receiveHostResponse(req fixtureRequest, call HostCall)
 		string(content[0]["type"]) != `"inputText"` || json.Unmarshal(content[0]["text"], &text) != nil || len(text) > 64<<10 {
 		return errors.New("invalid task response shape")
 	}
-	var body map[string]string
-	if json.Unmarshal([]byte(text), &body) != nil || (call.Expect == "failure") != (body["error"] != "") ||
-		(call.Expect != "failure" && body["task_id"] == "") {
-		return errors.New("invalid task response content")
+	if supervisor != nil {
+		if err := supervisor.Advance(text); err != nil {
+			return err
+		}
+	} else {
+		var body map[string]string
+		if json.Unmarshal([]byte(text), &body) != nil || (call.Expect == "failure") != (body["error"] != "") ||
+			(call.Expect != "failure" && body["task_id"] == "") {
+			return errors.New("invalid task response content")
+		}
 	}
 	if err := f.recordInteractionReply(req, reply); err != nil {
 		return err
 	}
 	return f.finishHostItem(call.CallID)
+}
+
+func (f *fakeCodexServer) runWorkflow(input string) error {
+	var supervisor testdata.Supervisor
+	if err := supervisor.Advance(input); err != nil {
+		return err
+	}
+	for supervisor.Action != "" {
+		call := HostCall{ID: fmt.Sprintf("%q", supervisor.Action), CallID: "item-" + supervisor.Action, Arguments: supervisor.Arguments}
+		req, err := f.sendHostCall(call)
+		if err != nil {
+			return err
+		}
+		if err := f.receiveHostResponse(req, call, &supervisor); err != nil {
+			return err
+		}
+	}
+	return f.terminal("completed")
 }
 
 func (f *fakeCodexServer) hostApproval() (fixtureRequest, error) {
@@ -214,7 +251,7 @@ func (f *fakeCodexServer) runHostTurn(turn HostTurn) error {
 	case "withdraw", "queued-withdraw", "item-completed", "turn-completed", "eof", "overlong", "write-withdraw", "duplicate-rpc-writing":
 		return f.stopHostTurn(turn)
 	case "duplicate", "duplicate-rpc-queued":
-		return f.receiveHostResponse(requests[1], turn.Calls[1])
+		return f.receiveHostResponse(requests[1], turn.Calls[1], nil)
 	}
 	for i, req := range requests {
 		if i == 1 && turn.Behavior == "interleave" {
@@ -228,7 +265,7 @@ func (f *fakeCodexServer) runHostTurn(turn HostTurn) error {
 				}
 			}
 		}
-		if err := f.receiveHostResponse(req, turn.Calls[i]); err != nil || turn.Calls[i].Expect == "rpc error" {
+		if err := f.receiveHostResponse(req, turn.Calls[i], nil); err != nil || turn.Calls[i].Expect == "rpc error" {
 			return err
 		}
 	}

@@ -389,7 +389,7 @@ func TestClaudeStartCommitTimeoutSharesCleanupDeadline(t *testing.T) {
 			}
 			fixture := "close-deadline-fixture"
 			c, err := start(t.Context(), config, startOptions{listen: newTestListener().listen, log: log,
-				drivers: []driverRegistration{{id: fixture, backend: backend}},
+				drivers: []driverAdapter{testAdapter(fixture, backend)},
 			})
 			if err != nil {
 				t.Fatal(err)

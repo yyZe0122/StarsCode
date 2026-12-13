@@ -32,10 +32,12 @@ type interactionHandle struct {
 	d   *interactionDriver
 }
 
+var interactionHistory = v2DriverRules{"ledger": {canBeChild: true, hostTasks: true}}
+
 func (*interactionDriver) Describe() driver.Capabilities {
 	return driver.Capabilities{
 		Modes: []driver.Mode{driver.Agent, driver.Plan}, Effects: driver.AllEffects,
-		StrictPlan: true, HostTasks: true, NativeResume: true, NeedsApprovalBridge: true,
+		StrictPlan: true, CanBeChild: true, HostTasks: true, NativeResume: true, NeedsApprovalBridge: true,
 	}
 }
 
@@ -67,7 +69,8 @@ func startInteractionFixture(t *testing.T, config string, log treeLog) (*Core, *
 	l := newTestListener()
 	d := &interactionDriver{calls: make(chan interactionInvocation, 4)}
 	c, err := start(t.Context(), config, startOptions{
-		listen: l.listen, log: log, drivers: []driverRegistration{{"ledger", d}}, idleFor: 48 * time.Hour,
+		listen: l.listen, log: log, drivers: []driverAdapter{callbackTestAdapter("ledger", d)}, idleFor: 48 * time.Hour,
+		history:       interactionHistory,
 		worktreeTests: worktreeTestHooks{systemDirectories: worktreeTestDirectories},
 	})
 	if err != nil {
@@ -226,7 +229,17 @@ func TestInteractionApprovalRejectsUnavailableBridgeAndExcludedEffects(t *testin
 				if d.opened.Load() != 0 {
 					t.Fatal("missing bridge reached Driver.Open")
 				}
-				_, err = c.chooseChild(taskSpec("ledger", driver.Agent), driver.Selection{Mode: driver.Agent, Permission: driver.AllEffects}, taskNode{}, session.NewID(), false, false)
+				snapshot, err := c.loadSnapshot()
+				if err != nil {
+					t.Fatal(err)
+				}
+				req := taskSpec("ledger", driver.Agent)
+				parent := driver.Selection{Mode: driver.Agent, Permission: driver.AllEffects}
+				selected, adapter, err := c.selectChild(snapshot, req, parent, taskNode{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, err = c.chooseChild(snapshot, adapter, req, selected, parent, taskNode{}, session.NewID(), false, false)
 				if !errors.Is(err, driver.ApprovalUnavailable) {
 					t.Fatalf("missing child bridge = %v", err)
 				}

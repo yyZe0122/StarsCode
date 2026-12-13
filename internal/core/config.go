@@ -1,0 +1,153 @@
+package core
+
+import (
+	"errors"
+
+	"github.com/yyZe0122/starscode/v2/internal/diagnostics"
+	"github.com/yyZe0122/starscode/v2/internal/localipc"
+	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
+)
+
+// Never attach paths, parsed values or system errors to management receipts.
+func configFailure(err error) error {
+	for _, code := range []error{providerconfig.ErrConflict, providerconfig.ErrUnsafe, providerconfig.ErrExists,
+		providerconfig.ErrInvalid, providerconfig.ErrInUse, providerconfig.ErrCredential, providerconfig.ErrShared} {
+		if errors.Is(err, code) {
+			return localipc.CommandError(code.Error())
+		}
+	}
+	return localipc.CommandError("config_io_error")
+}
+
+func (c *Core) readConfigInputs() (providerconfig.Inputs, error) {
+	return providerconfig.ReadInputsWithObservers(c.configDir, c.recordCatalogInit, c.recordScan)
+}
+
+func (c *Core) configReceipt(in providerconfig.Inputs) localipc.ConfigWriteReceipt {
+	saved := in.Revision(c.configKey[:])
+	return localipc.ConfigWriteReceipt{SavedRevision: saved, RestartRequired: c.runtimeRevision != "" && c.runtimeRevision != saved}
+}
+
+func (c *Core) recordConfig(op diagnostics.Operation, err error, id diagnostics.ProviderID) {
+	if err == nil {
+		c.recordDiagnostic(diagnostics.Info, op, diagnostics.OK, diagnostics.Fields{ProviderID: id})
+		return
+	}
+	result := diagnostics.Failed
+	code, _ := err.(localipc.CommandError)
+	switch code {
+	case "config_invalid", "config_unsafe", "config_io_error", "config_conflict", "receipt_too_large",
+		"config_exists", "config_in_use", "credential_invalid", "credential_in_use", errClosing:
+		result = diagnostics.Result(code)
+	}
+	c.recordDiagnostic(diagnostics.Warn, op, result, diagnostics.Fields{})
+}
+
+func (c *Core) ConfigGet(p localipc.ConfigGetParams) (result localipc.ConfigGetResult, err error) {
+	defer func() {
+		var id diagnostics.ProviderID
+		if provider := result.Config.Provider; provider != nil && result.Config.State == "editable" {
+			id = c.hashProvider(provider.ID)
+		}
+		c.recordConfig(diagnostics.ConfigGet, err, id)
+	}()
+	if c.ephemeral {
+		return result, localipc.CommandError("unsupported_command")
+	}
+	c.configMu.Lock()
+	defer c.configMu.Unlock()
+	in, err := c.readConfigInputs()
+	if err != nil {
+		return result, configFailure(err)
+	}
+	receipt := c.configReceipt(in)
+	result.Config = localipc.ConfigView{Inspection: in.Inspect(p.ProviderID, p.ModelKey), SavedRevision: receipt.SavedRevision, RestartRequired: receipt.RestartRequired}
+	if c.runtimeRevision != "" {
+		result.Config.RuntimeRevision = new(c.runtimeRevision)
+	}
+	if in.Active != "" {
+		result.Config.ActiveFile = new(in.Active)
+	}
+	return result, nil
+}
+
+func (c *Core) saveConfig(expected string, init bool, edit func(providerconfig.Inputs) (providerconfig.Inputs, error)) (localipc.ConfigWriteResult, error) {
+	var result localipc.ConfigWriteResult
+	if c.ephemeral {
+		return result, localipc.CommandError("unsupported_command")
+	}
+	c.configMu.Lock()
+	defer c.configMu.Unlock()
+	if c.life.Err() != nil {
+		return result, errClosing
+	}
+	in, err := c.readConfigInputs()
+	if err != nil {
+		return result, configFailure(err)
+	}
+	if init && in.Active != "" {
+		return result, localipc.CommandError("config_exists")
+	}
+	if in.Revision(c.configKey[:]) != expected {
+		return result, localipc.CommandError("config_conflict")
+	}
+	next, err := edit(in)
+	if err != nil {
+		return result, configFailure(err)
+	}
+	result.ConfigWrite = c.configReceipt(next)
+	return result, nil
+}
+
+func (c *Core) ConfigApply(p localipc.ConfigApplyParams) (localipc.ConfigWriteResult, error) {
+	result, err := c.saveConfig(p.ExpectedRevision, false, func(in providerconfig.Inputs) (providerconfig.Inputs, error) {
+		return in.Apply(p.Ops)
+	})
+	var id diagnostics.ProviderID
+	if err == nil && len(p.Ops) == 1 {
+		switch p.Ops[0].Op {
+		case "put_provider", "delete_provider", "put_model", "delete_model":
+			id = c.hashProvider(p.Ops[0].ProviderID)
+		}
+	}
+	c.recordConfig(diagnostics.ConfigApply, err, id)
+	return result, err
+}
+
+// Initialization and credential writes validate the exact instance on success.
+func (c *Core) savedProvider(id string, err error) diagnostics.ProviderID {
+	if err != nil {
+		return diagnostics.ProviderID{}
+	}
+	return c.hashProvider(id)
+}
+
+func (c *Core) ConfigInit(p localipc.ConfigInitParams) (localipc.ConfigWriteResult, error) {
+	result, err := c.saveConfig(p.ExpectedRevision, true, func(in providerconfig.Inputs) (providerconfig.Inputs, error) {
+		return in.Init(p.Provider, p.Main)
+	})
+	c.recordConfig(diagnostics.ConfigInit, err, c.savedProvider(p.Provider.ID, err))
+	return result, err
+}
+
+func (c *Core) saveCredential(expected string, target providerconfig.CredentialTarget, key string, value *string) (localipc.ConfigWriteResult, error) {
+	return c.saveConfig(expected, false, func(in providerconfig.Inputs) (providerconfig.Inputs, error) {
+		next, err := in.Credential(target, key, value)
+		if err == nil {
+			c.savedCreds.Update(target, key, value)
+		}
+		return next, err
+	})
+}
+
+func (c *Core) CredentialSet(p localipc.CredentialSetParams) (localipc.ConfigWriteResult, error) {
+	result, err := c.saveCredential(p.ExpectedRevision, p.Target, p.Key, &p.Value)
+	c.recordConfig(diagnostics.CredentialSet, err, c.savedProvider(p.Target.ProviderID, err))
+	return result, err
+}
+
+func (c *Core) CredentialDelete(p localipc.CredentialDeleteParams) (localipc.ConfigWriteResult, error) {
+	result, err := c.saveCredential(p.ExpectedRevision, p.Target, p.Key, nil)
+	c.recordConfig(diagnostics.CredentialDelete, err, c.savedProvider(p.Target.ProviderID, err))
+	return result, err
+}

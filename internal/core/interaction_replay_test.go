@@ -249,7 +249,7 @@ func TestInteractionSameTaskReentryAndCoreGeneration(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		log := session.NewMemoryTreeLog()
 		hot, l, d := startInteractionFixture(t, config, log)
-		start, root := openInteractionRoot(t, hot, d, localipc.StartTurnParams{Workspace: dir})
+		started, root := openInteractionRoot(t, hot, d, localipc.StartTurnParams{Workspace: dir})
 		spec := taskSpec(driver.NativeID, driver.Agent)
 		first, stopFirst := startHostedCall(t, root.ctx, root.opts.Tasks, spec)
 		got := make(chan interactionOutcome, 2)
@@ -285,11 +285,18 @@ func TestInteractionSameTaskReentryAndCoreGeneration(t *testing.T) {
 		}
 
 		coldListener := newTestListener()
-		cold := startTestCore(t, config, coldListener, log, func(context.Context, string, string, agent.OpenOptions) (workspaceEngine, error) {
-			t.Error("cold query opened Engine")
-			return nil, errors.New("unexpected Engine open")
+		cold, err := start(t.Context(), config, startOptions{
+			listen: coldListener.listen, log: log, history: interactionHistory,
+			factory: func(context.Context, string, string, agent.OpenOptions) (workspaceEngine, error) {
+				t.Error("cold query opened Engine")
+				return nil, errors.New("unexpected Engine open")
+			},
 		})
-		if view := taskTreeView(t, cold, start.TreeID); !reflect.DeepEqual(view, taskTreeView(t, hot, start.TreeID)) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = cold.Close() })
+		if view := taskTreeView(t, cold, started.TreeID); !reflect.DeepEqual(view, taskTreeView(t, hot, started.TreeID)) {
 			t.Fatalf("cold and hot tree views differ: %+v", view)
 		}
 		rawServer, rawPeer := net.Pipe()
@@ -321,10 +328,10 @@ func TestInteractionSameTaskReentryAndCoreGeneration(t *testing.T) {
 		stopSecond()
 		root.finish <- struct{}{}
 		synctest.Wait()
-		requireStatus(t, hot, localipc.RunParams(start), completed)
-		requireStatus(t, cold, localipc.RunParams(start), completed)
+		requireStatus(t, hot, localipc.RunParams(started), completed)
+		requireStatus(t, cold, localipc.RunParams(started), completed)
 		hot.bindInteractions = nil
-		_, err = hot.StartTurn(localipc.StartTurnParams{Workspace: dir, Input: "resume", SessionID: &start.TreeID})
+		_, err = hot.StartTurn(localipc.StartTurnParams{Workspace: dir, Input: "resume", SessionID: &started.TreeID})
 		requireCode(t, err, "approval_unavailable")
 		if d.resumed.Load() != 0 {
 			t.Fatal("missing bridge reached Driver.Resume")

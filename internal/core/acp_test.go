@@ -164,7 +164,7 @@ func TestACPCoreHandoffBlockedInBothDirections(t *testing.T) {
 			treeID := session.NewID()
 			begin := acpJournalStart(t, config, workspace, treeID, edge.source)
 			finish := finishRecord{RunID: begin.RunID, State: completed}
-			if isOfficialDriver(edge.source) {
+			if publishedV2DriverRules[edge.source].official {
 				finish.ReclaimScope = proctree.Tree
 			}
 			for i, row := range []session.TreeEvent{

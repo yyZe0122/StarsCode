@@ -390,7 +390,7 @@ func TestCoreRegistersCodexAndKeepsNativeDefault(t *testing.T) {
 		t.Fatalf("unexpected production drivers: %v", c.drivers)
 	}
 	for _, id := range wantDrivers {
-		if _, ok := c.drivers[id]; !ok {
+		if _, ok := c.drivers.lookup(id); !ok {
 			t.Fatalf("missing production driver %q", id)
 		}
 	}
@@ -445,7 +445,7 @@ func TestDriverCapabilityRejectionsBeforeBackendLifecycle(t *testing.T) {
 	approval := &countingDriver{caps: driver.Capabilities{Modes: []driver.Mode{driver.Agent}, Effects: driver.AllEffects, NeedsApprovalBridge: true}}
 	noEffects := &countingDriver{caps: driver.Capabilities{Modes: []driver.Mode{driver.Agent}, Effects: driver.FileWrite}}
 	l := newTestListener()
-	c, err := start(t.Context(), config, startOptions{listen: l.listen, log: log, drivers: []driverRegistration{{"weak", weak}, {"approval", approval}, {"no_effects", noEffects}}})
+	c, err := start(t.Context(), config, startOptions{listen: l.listen, log: log, drivers: []driverAdapter{testAdapter("weak", weak), testAdapter("approval", approval), testAdapter("no_effects", noEffects)}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -502,8 +502,8 @@ func appendSelectionTestRow(t *testing.T, log *session.TreeLog, id string, seq i
 
 func TestDriverRegistrationRejectsDuplicateIDs(t *testing.T) {
 	d := &countingDriver{}
-	for _, entries := range [][]driverRegistration{{{driver.NativeID, d}}, {{"test", d}, {"test", d}}} {
-		if got, err := registerDrivers(entries); got != nil || err == nil || !strings.Contains(err.Error(), "duplicate driver") {
+	for _, entries := range [][]driverAdapter{{testAdapter(driver.NativeID, d)}, {testAdapter("test", d), testAdapter("test", d)}} {
+		if got, err := newDriverRegistry(append(builtinDriverAdapters(), entries...)...); got != nil || err == nil || !strings.Contains(err.Error(), "duplicate driver") {
 			t.Fatalf("duplicate driver registration = %v, %v", got, err)
 		}
 	}
@@ -531,7 +531,7 @@ func TestDriverHandleClosesOnceAcrossStartCommitOutcomes(t *testing.T) {
 					}
 					return row, err
 				}}
-				c, err := start(t.Context(), config, startOptions{listen: l.listen, log: hook, drivers: []driverRegistration{{"test", d}}})
+				c, err := start(t.Context(), config, startOptions{listen: l.listen, log: hook, drivers: []driverAdapter{testAdapter("test", d)}})
 				if err != nil {
 					t.Fatal(err)
 				}

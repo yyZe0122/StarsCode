@@ -52,7 +52,7 @@ func TestCoreInvalidRulesStopBeforeOpenAndResume(t *testing.T) {
 	backend := &countingDriver{caps: driver.Capabilities{Modes: []driver.Mode{driver.Agent}, Effects: driver.AllEffects, NativeResume: true}}
 	log, l := session.NewMemoryTreeLog(), newTestListener()
 	c, err := start(t.Context(), config, startOptions{
-		listen: l.listen, log: log, drivers: []driverRegistration{{id: "fixture", backend: backend}},
+		listen: l.listen, log: log, drivers: []driverAdapter{testAdapter("fixture", backend)},
 	})
 	if err != nil {
 		t.Fatal(err)

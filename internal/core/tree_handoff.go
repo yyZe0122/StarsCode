@@ -4,9 +4,6 @@ import (
 	"errors"
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
-	"github.com/yyZe0122/starscode/v2/internal/driver/acp"
-	"github.com/yyZe0122/starscode/v2/internal/driver/claude"
-	"github.com/yyZe0122/starscode/v2/internal/driver/codex"
 	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
@@ -82,15 +79,15 @@ func (s *treeState) handoffBoundary() bool {
 		s.selection.BackendRef != "" && s.limits != (treeLimits{})
 }
 
-func (s *treeState) checkHandoffStart(row startRecord, next driver.Selection, drivers map[string]registeredDriver) error {
+func (s *treeState) checkHandoffStart(row startRecord, next driver.Selection, history v2DriverRules) error {
 	h := *row.Handoff
 	if !s.handoffBoundary() || h.BaseSeq != s.view.Seq || h.Source != s.rootBinding() ||
 		h.Bytes < 1 || h.Bytes > driver.MaxHandoffBytes || !ruleHashPattern.MatchString(h.SHA256) ||
 		h.ConfirmationSHA256 != h.digest(row.InstanceID, s.view.TreeID, row.Workspace, row.WorkspaceID, next) {
 		return errors.New("handoff does not match the committed source and confirmation")
 	}
-	if next.Role != s.selection.Role || !switchesBackend(s.selection, next) || s.backendRefUsed("", next) ||
-		!supportsHandoff(drivers[next.Driver]) || !supportsHandoff(drivers[s.selection.Driver]) ||
+	if next.Role != s.selection.Role || !switchesBackend(s.selection, next, next.Driver == driver.NativeID) || s.backendRefUsed("", next) ||
+		!history[next.Driver].handoff || !history[s.selection.Driver].handoff ||
 		row.SchedulerVersion != schedulerVersion || row.Rules == nil {
 		return errors.New("invalid committed handoff target")
 	}
@@ -169,20 +166,5 @@ func (s *treeState) recordBackendUsage(id string, delta *providerapi.Usage) {
 		node := s.nodes[id]
 		node.usage = usage
 		s.nodes[id] = node
-	}
-}
-
-func validBackendReference(s driver.Selection) bool {
-	switch s.Driver {
-	case driver.NativeID:
-		return idPattern.MatchString(s.BackendRef)
-	case codex.ID:
-		return codex.ValidThreadID(s.BackendRef)
-	case claude.ID:
-		return claude.ValidSessionID(s.BackendRef)
-	case acp.ID:
-		return acp.ValidSessionID(s.BackendRef)
-	default:
-		return driver.SelectionValue(s.BackendRef)
 	}
 }

@@ -3,18 +3,24 @@ package core
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
+	"net/http"
 	"sync"
 	"time"
 
+	"github.com/yyZe0122/starscode/v2/internal/agentprofile"
+	"github.com/yyZe0122/starscode/v2/internal/diagnostics"
 	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
 	"github.com/yyZe0122/starscode/v2/internal/localipc/endpoint"
 	"github.com/yyZe0122/starscode/v2/internal/platform/proctree"
 	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
 	"github.com/yyZe0122/starscode/v2/internal/session"
+	"github.com/yyZe0122/starscode/v2/internal/workflow"
 )
 
 const (
@@ -26,21 +32,28 @@ const errClosing = localipc.CommandError("core_closing")
 
 // Core owns one IPC generation. The caller closes it on process shutdown.
 type Core struct {
-	endpoint         endpoint.Endpoint
-	listener         net.Listener
-	configDir        string
-	ephemeral        bool
-	instance         string
-	server           *localipc.Server
-	log              treeLog
-	factory          engineFactory
-	drivers          map[string]registeredDriver
-	idleFor          time.Duration
-	life             context.Context
-	cancel           context.CancelFunc
-	cutoff           *shutdownCutoff
-	bindInteractions func(*scheduledCall, *driver.TurnOptions)
-	codexPolicy      func(context.Context) error
+	endpoint          endpoint.Endpoint
+	listener          net.Listener
+	configDir         string
+	ephemeral         bool
+	frozenProfiles    *agentprofile.FrozenStore
+	workflowSnapshots *workflow.FrozenStore
+	media             *session.MediaStore
+	instance          string
+	server            *localipc.Server
+	log               treeLog
+	diag              *diagnostics.Log
+	hashProvider      func(string) diagnostics.ProviderID
+	factory           engineFactory
+	drivers           driverRegistry
+	history           v2DriverRules
+	idleFor           time.Duration
+	life              context.Context
+	cancel            context.CancelFunc
+	cutoff            *shutdownCutoff
+	bindInteractions  func(*scheduledCall, *driver.TurnOptions)
+	codexPolicy       func(context.Context) error
+	anonymousHTTP     http.RoundTripper
 
 	mu          sync.Mutex
 	closing     bool
@@ -55,13 +68,17 @@ type Core struct {
 	done        chan struct{}
 	closeErr    error
 	shutdownErr error
+	inspections []string
 	turns       map[*turn]struct{}
 	ready       []slotGrant
 	slots       int
 	slotLimit   int
 
-	configMu sync.Mutex
-	snapshot *providerconfig.Snapshot
+	configMu        sync.Mutex
+	snapshot        *providerconfig.Snapshot
+	savedCreds      providerconfig.SavedCredentials
+	configKey       [32]byte
+	runtimeRevision string
 
 	worktreeTests worktreeTestHooks
 }
@@ -95,10 +112,12 @@ type startOptions struct {
 	listen        func(context.Context, endpoint.Endpoint) (net.Listener, error)
 	log           treeLog
 	factory       engineFactory
-	drivers       []driverRegistration
+	drivers       []driverAdapter
+	history       v2DriverRules
 	idleFor       time.Duration
 	worktreeTests worktreeTestHooks
 	codexPolicy   func(context.Context) error
+	anonymousHTTP http.RoundTripper
 }
 
 // Start takes ownership of the endpoint. ctx applies only to startup.
@@ -107,7 +126,7 @@ func Start(ctx context.Context, configDir string) (*Core, error) {
 }
 
 func start(ctx context.Context, configDir string, options startOptions) (*Core, error) {
-	drivers, err := registerDrivers(options.drivers)
+	drivers, err := newDriverRegistry(append(builtinDriverAdapters(), options.drivers...)...)
 	if err != nil {
 		return nil, err
 	}
@@ -145,7 +164,7 @@ func start(ctx context.Context, configDir string, options startOptions) (*Core, 
 	return c, nil
 }
 
-func assembleCore(configDir string, drivers map[string]registeredDriver, options startOptions, ephemeral bool) (*Core, error) {
+func assembleCore(configDir string, drivers driverRegistry, options startOptions, ephemeral bool) (*Core, error) {
 	if options.factory == nil {
 		options.factory = openNative
 	}
@@ -155,14 +174,34 @@ func assembleCore(configDir string, drivers map[string]registeredDriver, options
 		conns: make(map[net.Conn]struct{}), trees: make(map[string]*turnTree),
 		turns:         make(map[*turn]struct{}),
 		worktreeTests: options.worktreeTests, codexPolicy: options.codexPolicy,
+		anonymousHTTP: options.anonymousHTTP,
+		hashProvider:  diagnostics.NewProviderHasher(),
 	}
-	if !ephemeral {
+	c.history = maps.Clone(publishedV2DriverRules)
+	maps.Copy(c.history, options.history)
+	if ephemeral {
+		c.media = session.NewMemoryMediaStore()
+	} else {
+		store, err := session.OpenMediaStore(configDir)
+		if err != nil {
+			return nil, err
+		}
+		c.media = store
 		c.bindInteractions = c.interactionOptions
 	}
-	server, err := localipc.NewServer(c.instance, []string{
+	rand.Read(c.configKey[:])
+	capabilities := []string{
 		"tree", localipc.TurnSelection, localipc.TurnRules, localipc.TurnDeadline, localipc.HumanInteractions, localipc.TurnHandoff,
-		localipc.LatestRoot, localipc.RootView, localipc.ListRoots, localipc.RootHistory,
-	}, c)
+		localipc.LatestRoot, localipc.RootView, localipc.ListRoots, localipc.RootHistory, localipc.ConfigCatalog, localipc.DiagnosticsLogs,
+		localipc.TaskCancel, localipc.WorkspaceIndex, localipc.TaskHistory, localipc.SessionManage, localipc.AgentProfilesRead, localipc.AgentProfilesUse,
+		localipc.WorkflowsRead, localipc.WorkflowsUse, localipc.WorkflowsRun, localipc.WorkflowsControl, localipc.WorkflowsView,
+		localipc.MediaAttachments, localipc.MediaRead, localipc.MediaOutput, localipc.MediaVideoInput,
+	}
+	if !ephemeral {
+		capabilities = append(capabilities, localipc.MediaExport, localipc.ConfigManage, localipc.AgentProfilesManage, localipc.WorkflowsManage,
+			localipc.ProviderProbe, localipc.ProviderModelsDiscover, localipc.ModelMetadataRefresh, localipc.OfficialCLICheck)
+	}
+	server, err := localipc.NewServer(c.instance, capabilities, c)
 	if err != nil {
 		return nil, err
 	}
@@ -170,6 +209,17 @@ func assembleCore(configDir string, drivers map[string]registeredDriver, options
 	c.cutoff = &shutdownCutoff{core: c, done: make(chan struct{})}
 	life := proctree.WithTeardownContextSource(context.Background(), func() context.Context { return c.cutoff })
 	c.life, c.cancel = context.WithCancel(life)
+	if ephemeral {
+		c.frozenProfiles = agentprofile.NewMemoryFrozenStore()
+		c.workflowSnapshots = workflow.NewMemoryFrozenStore()
+		c.diag = diagnostics.NewMemoryLog()
+	} else {
+		c.frozenProfiles = agentprofile.NewPersistentFrozenStore(c.configDir)
+		c.workflowSnapshots = workflow.NewPersistentFrozenStore(c.configDir)
+		// Storage failure disables diagnostics for this generation only.
+		c.diag, _ = diagnostics.OpenLog(c.configDir)
+	}
+	c.recordDiagnostic(diagnostics.Info, diagnostics.CoreStart, diagnostics.OK, diagnostics.Fields{})
 	return c, nil
 }
 
@@ -361,11 +411,12 @@ func (c *Core) shutdown(cause error, deadline time.Time, timer *time.Timer, conn
 		return c.server.WaitWrites(c.cutoff)
 	})
 	closeErr := collectShutdown(deadline, jobs, results, c.cutoff.Done())
-	timer.Stop()
 	c.mu.Lock()
 	c.closeErr = errors.Join(cause, closeErr, c.shutdownErr)
-	close(c.done)
 	c.mu.Unlock()
+	c.stopDiagnostics(c.closeErr)
+	timer.Stop()
+	close(c.done)
 }
 
 func collectShutdown(deadline time.Time, jobs int, results <-chan shutdownResult, cutoff <-chan struct{}) error {

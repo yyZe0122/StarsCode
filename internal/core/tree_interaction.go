@@ -6,9 +6,8 @@ import (
 	"strconv"
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
-	"github.com/yyZe0122/starscode/v2/internal/driver/acp"
-	"github.com/yyZe0122/starscode/v2/internal/driver/claude"
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
+	"github.com/yyZe0122/starscode/v2/internal/workflow"
 )
 
 const (
@@ -41,6 +40,7 @@ type interactionRequestRecord struct {
 	Effects     *driver.Permission `json:"effects,omitempty"`
 	OptionCount *int               `json:"option_count,omitempty"`
 	Multiple    *bool              `json:"multiple,omitempty"`
+	Gate        *workflow.Gate     `json:"workflow_gate,omitempty"`
 }
 
 type interactionAnswerRecord struct {
@@ -50,13 +50,13 @@ type interactionAnswerRecord struct {
 
 // interactionPath verifies the current invocation and the waiting batch that
 // owns each edge, then derives the lineage and effect ceiling from admissions.
-func (s *treeState) interactionPath(ref driver.ParentRef) ([]localipc.LineageEntry, driver.Permission, error) {
+func (s *treeState) interactionPath(ref driver.ParentRef, history v2DriverRules) ([]localipc.LineageEntry, driver.Permission, error) {
 	if ref.TreeID != s.view.TreeID || ref.RunID != s.active || s.active == "" || ref.Seq <= 0 ||
 		s.interactionVersion != interactionVersion || s.cancelledScope(ref.TaskID) || !s.handoffReady() {
 		return nil, 0, driver.TaskParentMismatch
 	}
 	driverID := s.calls[ref.TaskID].selection.Driver
-	if (driverID == claude.ID || driverID == acp.ID) && !s.rulesReady(ref.TaskID) {
+	if history[driverID].requireInteraction && !s.rulesReady(ref.TaskID) {
 		return nil, 0, driver.TaskParentMismatch
 	}
 	effects := driver.AllEffects
@@ -83,18 +83,18 @@ func (s *treeState) interactionPath(ref driver.ParentRef) ([]localipc.LineageEnt
 	return lineage, effects, nil
 }
 
-func (s *treeState) checkInteractionRecord(row interactionRecord) (driver.Permission, error) {
+func (s *treeState) checkInteractionRecord(row interactionRecord, history v2DriverRules) (driver.Permission, error) {
 	ref := driver.ParentRef{TreeID: s.view.TreeID, RunID: row.RunID, TaskID: row.TaskID, Seq: s.calls[row.TaskID].seq}
-	lineage, effects, err := s.interactionPath(ref)
+	lineage, effects, err := s.interactionPath(ref, history)
 	if err != nil || !slices.Equal(lineage, row.Lineage) {
 		return 0, errors.New("interaction lineage does not match the active invocation")
 	}
 	return effects, nil
 }
 
-func (s *treeState) projectInteractionRequest(view localipc.TreeView, row interactionRequestRecord) (localipc.TreeView, error) {
+func (s *treeState) projectInteractionRequest(view localipc.TreeView, row interactionRequestRecord, history v2DriverRules) (localipc.TreeView, error) {
 	var bad localipc.TreeView
-	effects, err := s.checkInteractionRecord(row.interactionRecord)
+	effects, err := s.checkInteractionRecord(row.interactionRecord, history)
 	if err != nil {
 		return bad, err
 	}
@@ -108,7 +108,7 @@ func (s *treeState) projectInteractionRequest(view localipc.TreeView, row intera
 			return bad, errors.New("invalid committed approval request")
 		}
 	case localipc.QuestionKind:
-		if call.selection.Driver == acp.ID || row.Effects != nil || row.OptionCount == nil || *row.OptionCount < 0 ||
+		if history[call.selection.Driver].approvalOnly || row.Effects != nil || row.OptionCount == nil || *row.OptionCount < 0 ||
 			*row.OptionCount > maxQuestionOptions || row.Multiple == nil {
 			return bad, errors.New("invalid committed question request")
 		}
@@ -122,9 +122,9 @@ func (s *treeState) projectInteractionRequest(view localipc.TreeView, row intera
 	return view, nil
 }
 
-func (s *treeState) projectInteractionAnswer(view localipc.TreeView, row interactionAnswerRecord) (localipc.TreeView, error) {
+func (s *treeState) projectInteractionAnswer(view localipc.TreeView, row interactionAnswerRecord, history v2DriverRules) (localipc.TreeView, error) {
 	var bad localipc.TreeView
-	if _, err := s.checkInteractionRecord(row.interactionRecord); err != nil {
+	if _, err := s.checkInteractionRecord(row.interactionRecord, history); err != nil {
 		return bad, err
 	}
 	call := s.calls[row.TaskID]

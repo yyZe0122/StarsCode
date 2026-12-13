@@ -8,8 +8,6 @@ import (
 	"unicode/utf8"
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
-	"github.com/yyZe0122/starscode/v2/internal/driver/acp"
-	"github.com/yyZe0122/starscode/v2/internal/platform/agentenv"
 )
 
 // A present object with both fields empty identifies generic ACP. A named
@@ -23,8 +21,8 @@ func (p *acpProfileRecord) UnmarshalJSON(raw []byte) error {
 	return decodeRecordFields(raw, map[string]any{"name": &p.Name, "version": &p.Version}, nil)
 }
 
-func (s *treeState) checkACPProfile(row startRecord) error {
-	if row.Selection.Driver != acp.ID {
+func (s *treeState) checkACPProfile(row startRecord, rule v2DriverRule) error {
+	if rule.profile.Name == "" {
 		if row.ACPProfile != nil {
 			return errors.New("unexpected ACP profile on a non-ACP start")
 		}
@@ -34,11 +32,8 @@ func (s *treeState) checkACPProfile(row startRecord) error {
 	if p == nil {
 		return errors.New("missing committed ACP profile")
 	}
-	if *p != (acpProfileRecord{}) {
-		profile, ok := agentenv.DescribeACPProfile(p.Name)
-		if !ok || p.Version != profile.Version {
-			return errors.New("invalid committed ACP profile or version")
-		}
+	if *p != (acpProfileRecord{}) && *p != rule.profile {
+		return errors.New("invalid committed ACP profile or version")
 	}
 	if bound, known := s.rootBackends[identityOf(driver.Selection(row.Selection))]; known && bound.acpProfile != *p {
 		return errors.New("committed ACP root changed its profile")
@@ -48,7 +43,7 @@ func (s *treeState) checkACPProfile(row startRecord) error {
 
 // encoding/json replaces malformed Unicode escapes, which could otherwise
 // cause distinct session IDs to decode to the same reference.
-func losslessACPRef(raw []byte, ref string) bool {
+func losslessBackendRef(raw []byte, ref string) bool {
 	if !utf8.Valid(raw) {
 		return false
 	}

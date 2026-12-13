@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"sync/atomic"
@@ -47,7 +46,7 @@ func TestListRootsUsesWorkspaceIdentityWithoutOpeningRuntime(t *testing.T) {
 	var engines atomic.Int32
 	listener := newTestListener()
 	c, err := start(t.Context(), config, startOptions{
-		listen: listener.listen, log: log, drivers: []driverRegistration{{"blocked", backend}},
+		listen: listener.listen, log: log, drivers: []driverAdapter{testAdapter("blocked", backend)},
 		factory: func(context.Context, string, string, agent.OpenOptions) (workspaceEngine, error) {
 			engines.Add(1)
 			return nil, errors.New("unexpected Engine factory call")
@@ -69,9 +68,7 @@ func TestListRootsUsesWorkspaceIdentityWithoutOpeningRuntime(t *testing.T) {
 	if list := query(alias); list.Roots == nil || len(list.Roots) != 0 || list.Partial || list.Truncated {
 		t.Fatalf("missing storage result = %+v", list)
 	}
-	if _, err := os.Stat(filepath.Join(config, "platform")); !errors.Is(err, fs.ErrNotExist) {
-		t.Fatalf("query touched absent storage: %v", err)
-	}
+	requireOnlyDiagnosticStorage(t, config)
 
 	root := session.NewID()
 	start := latestRootStart(t, workspace)

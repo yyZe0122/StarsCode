@@ -54,7 +54,7 @@ func (r *rulesRecord) UnmarshalJSON(raw []byte) error {
 		s := &r.Sources[i]
 		if err := decodeRecordFields(item, map[string]any{
 			"level": &s.Level, "file": &s.File, "merged_runes": &s.MergedRunes, "kept_runes": &s.KeptRunes,
-		}, nil); err != nil {
+		}, map[string]any{"profile_ref": &s.ProfileRef}); err != nil {
 			return fmt.Errorf("rules source %d: %w", i, err)
 		}
 	}
@@ -70,7 +70,24 @@ func (r *rulesRecord) UnmarshalJSON(raw []byte) error {
 	return decodeRecordFields(delivery, map[string]any{"method": &r.Delivery.Method, "state": &r.Delivery.State}, nil)
 }
 
-func (r *rulesRecord) validate(driverID string) error {
+func (r *rulesRecord) mentionsProfile() bool {
+	if r == nil {
+		return false
+	}
+	for _, src := range r.Sources {
+		if src.Level == driver.ProfileRules || src.ProfileRef != nil {
+			return true
+		}
+	}
+	for _, o := range r.Overrides {
+		if o.From == driver.ProfileRules || o.To == driver.ProfileRules {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *rulesRecord) validate(driverID string, ref driver.ProfileRef, history v2DriverRules) error {
 	if r.Sources == nil || r.Overrides == nil || !ruleHashPattern.MatchString(r.SHA256) {
 		return errors.New("invalid committed rules summary")
 	}
@@ -82,12 +99,15 @@ func (r *rulesRecord) validate(driverID string) error {
 	previous := -1
 	for _, source := range r.Sources {
 		priority := source.Level.Priority()
-		if priority <= previous || !validRuleFile(source.Level, source.File) || source.MergedRunes < 0 ||
+		if priority <= previous || !validRuleSource(source, ref) || source.MergedRunes < 0 ||
 			source.MergedRunes > driver.MaxRuleFileBytes {
 			return errors.New("invalid committed rules source")
 		}
 		previous = priority
 		seen[source.Level] = true
+	}
+	if !seen[driver.ProfileRules] && ref != (driver.ProfileRef{}) {
+		return errors.New("missing committed profile rules source")
 	}
 	lastOverride := make(map[string]driver.RuleLevel)
 	previous = -1
@@ -111,6 +131,9 @@ func (r *rulesRecord) validate(driverID string) error {
 		truncated = truncated || source.KeptRunes < source.MergedRunes
 		if source.KeptRunes > 0 {
 			wrapping += len("\n\n### \n") + len(source.Level)
+			if source.Level == driver.ProfileRules {
+				wrapping += len(providerconfig.ProfilePreambleSuffix)
+			}
 		}
 	}
 	kept := driver.MaxRuleRunes - remaining
@@ -122,7 +145,7 @@ func (r *rulesRecord) validate(driverID string) error {
 	if driverID == driver.NativeID {
 		delivery.Method = driver.NativeSystemPrompt
 	}
-	if kept == 0 && (driverID == driver.NativeID || isOfficialDriver(driverID)) {
+	if kept == 0 && (driverID == driver.NativeID || history[driverID].official) {
 		delivery.State = driver.RulesEmpty
 	}
 	if r.Delivery != delivery {
@@ -131,18 +154,25 @@ func (r *rulesRecord) validate(driverID string) error {
 	return nil
 }
 
-func validRuleFile(level driver.RuleLevel, file string) bool {
-	if level == driver.GlobalRules || level == driver.ProjectRules {
-		return file == providerconfig.AgentsFilename
+func validRuleSource(source driver.RuleSource, ref driver.ProfileRef) bool {
+	if source.Level == driver.ProfileRules {
+		return ref.Valid() && source.ProfileRef != nil && *source.ProfileRef == ref &&
+			source.File == "profile-"+ref.ProfileID+".json"
 	}
-	alias, prefix := strings.CutPrefix(file, "agents/")
+	if source.ProfileRef != nil {
+		return false
+	}
+	if source.Level == driver.GlobalRules || source.Level == driver.ProjectRules {
+		return source.File == providerconfig.AgentsFilename
+	}
+	alias, prefix := strings.CutPrefix(source.File, "agents/")
 	alias, suffix := strings.CutSuffix(alias, "/"+providerconfig.AgentsFilename)
 	return prefix && suffix && driver.ValidRuleAlias(alias)
 }
 
-func (s *treeState) checkRootRules(row startRecord) error {
+func (s *treeState) checkRootRules(row startRecord, history v2DriverRules) error {
 	if row.Rules == nil {
-		if s.recordedRules || isOfficialDriver(row.Selection.Driver) {
+		if s.recordedRules || row.Profile != (profileRecord{}) || history[row.Selection.Driver].official {
 			return errors.New("committed root rules disappeared")
 		}
 		return nil
@@ -150,7 +180,7 @@ func (s *treeState) checkRootRules(row startRecord) error {
 	if row.Selection.Driver == "" {
 		return errors.New("committed root rules require a selection")
 	}
-	return row.Rules.validate(row.Selection.Driver)
+	return row.Rules.validate(row.Selection.Driver, row.Profile.Ref, history)
 }
 
 func (s *treeState) nativeTaskStart(e driver.Event) bool {
@@ -159,19 +189,19 @@ func (s *treeState) nativeTaskStart(e driver.Event) bool {
 			s.schedulerVersion == 0 && (s.selection.Driver == "" || s.selection.Driver == driver.NativeID))
 }
 
-func (s *treeState) checkTaskRules(row outputRecord) error {
+func (s *treeState) checkTaskRules(row outputRecord, history v2DriverRules) error {
 	driverID := s.calls[row.Event.TaskID].selection.Driver
-	if row.Event.Type == "task_start" && isOfficialDriver(driverID) {
+	if row.Event.Type == "task_start" && history[driverID].official {
 		if row.Rules == nil {
-			return fmt.Errorf("missing committed %s child rules", officialName(driverID))
+			return fmt.Errorf("missing committed %s child rules", history[driverID].name)
 		}
-		return row.Rules.validate(driverID)
+		return row.Rules.validate(driverID, s.nodes[row.Event.TaskID].profile.Ref, history)
 	}
 	if s.nativeTaskStart(row.Event) && s.recordedRules {
 		if row.Rules == nil {
 			return errors.New("missing committed native task rules")
 		}
-		return row.Rules.validate(driver.NativeID)
+		return row.Rules.validate(driver.NativeID, s.nodes[row.Event.TaskID].profile.Ref, history)
 	}
 	if row.Rules != nil {
 		return errors.New("unexpected committed task rules")
@@ -187,7 +217,7 @@ func (s *treeState) checkRulesReceipt(row rulesReceiptRecord) error {
 		return errors.New("rules receipt requires a running task")
 	}
 	selected := s.calls[row.TaskID].selection
-	if s.rootBackends[identityOf(selected)].acpProfile.Name == providerconfig.KimiCodeACPProfile {
+	if s.rootBackends[identityOf(selected)].acpProfile.Name == v2KimiProfile {
 		return errors.New("kimi-code cannot acknowledge nonempty system rules")
 	}
 	method := driver.NativeSystemPrompt
@@ -221,7 +251,7 @@ func (s *treeState) rulesReady(taskID string) bool {
 			}
 			if taskID == s.view.TreeID {
 				bound := s.rootBackends[identityOf(s.calls[taskID].selection)]
-				if bound.acpProfile.Name == providerconfig.KimiCodeACPProfile && !bound.ruleFree {
+				if bound.acpProfile.Name == v2KimiProfile && !bound.ruleFree {
 					return false
 				}
 			}

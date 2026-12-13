@@ -5,10 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"io/fs"
-	"path/filepath"
 	"slices"
 	"strings"
 
+	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
 	"github.com/yyZe0122/starscode/v2/internal/session"
 )
@@ -24,8 +24,12 @@ func (c *Core) RootHistory(ctx context.Context, p localipc.RootHistoryParams) (l
 	}
 	defer c.endActivity()
 
+	enhanced := p.IncludeInput || p.IncludeMedia
 	_, info, workspaceID, err := resolveWorkspace(p.Workspace)
 	if err != nil {
+		if enhanced {
+			return localipc.RootHistoryResult{}, errInvalidWorkspace
+		}
 		return localipc.RootHistoryResult{}, commandError(errInvalidWorkspace, err)
 	}
 	ctx, cancel := context.WithCancelCause(ctx)
@@ -42,15 +46,55 @@ func (c *Core) RootHistory(ctx context.Context, p localipc.RootHistoryParams) (l
 	if cause := context.Cause(ctx); cause != nil {
 		return localipc.RootHistoryResult{}, cause
 	}
+	if enhanced && errors.Is(err, errStorage) {
+		return localipc.RootHistoryResult{}, errStorage
+	}
 	return result, err
 }
 
 func (c *Core) readRootHistory(ctx context.Context, p localipc.RootHistoryParams, matchWorkspace func(string, string) bool) (localipc.RootHistoryResult, error) {
-	low, high, err := c.rootHistoryBounds(ctx, p, matchWorkspace)
+	t := c.tree(p.TreeID)
+	defer c.releaseTree(t)
+	low, high, err := c.rootHistoryBounds(ctx, t, p, matchWorkspace)
 	if err != nil {
 		return localipc.RootHistoryResult{}, err
 	}
-	backward := p.AfterSeq == nil
+	rows, err := c.historyRows(ctx, p.TreeID, p.HeadSeq, low, high, p.AfterSeq == nil)
+	if err != nil {
+		return localipc.RootHistoryResult{}, commandError(errStorage, err)
+	}
+	result, err := packHistory(ctx, rows, low, high, p.AfterSeq == nil,
+		func(row session.TreeEvent) (localipc.RootHistoryRecord, bool, error) {
+			return c.projectRootHistory(ctx, p, row)
+		}, func(span historySpan, records []localipc.RootHistoryRecord) localipc.RootHistoryResult {
+			return localipc.RootHistoryResult{RootHistory: localipc.RootHistoryPage{
+				TreeID: p.TreeID, HeadSeq: p.HeadSeq, RunID: p.RunID, Records: records,
+				NextBeforeSeq: span.first, NextAfterSeq: span.last, HasMore: span.more,
+			}}
+		})
+	if check := t.checkHistoryRead(ctx); check != nil {
+		return localipc.RootHistoryResult{}, check
+	}
+	if err != nil {
+		return localipc.RootHistoryResult{}, commandError(errStorage, err)
+	}
+	return result, nil
+}
+
+// Readers keep their reference but release the tree lock during page and
+// input I/O. An append preserves the fixed prefix. A move invalidates it.
+func (t *turnTree) checkHistoryRead(ctx context.Context) error {
+	if !t.mu.lockUntil(ctx) {
+		return context.Cause(ctx)
+	}
+	defer t.mu.Unlock()
+	if !t.seeded {
+		return errNotFound
+	}
+	return nil
+}
+
+func (c *Core) historyRows(ctx context.Context, treeID string, head, low, high int64, backward bool) ([]session.TreeEvent, error) {
 	first, count := int64(1), 0
 	if low <= high {
 		count = int(min(high-low+1, localipc.RootHistoryPageEvents))
@@ -59,67 +103,22 @@ func (c *Core) readRootHistory(ctx context.Context, p localipc.RootHistoryParams
 			first = high - int64(count) + 1
 		}
 	}
-	rows, err := c.log.ReadPage(ctx, p.TreeID, p.HeadSeq, first, count)
-	if err != nil {
-		return localipc.RootHistoryResult{}, commandError(errStorage, err)
-	}
-	result, err := packRootHistory(ctx, p, rows, low, high)
-	if err != nil {
-		return localipc.RootHistoryResult{}, commandError(errStorage, err)
-	}
-	return result, nil
+	return c.log.ReadPage(ctx, treeID, head, first, count)
 }
 
 // Resolve the permitted range under the Core tree lock. Page I/O and framing
 // only need these sequence numbers, so they can run alongside live appends.
-func (c *Core) rootHistoryBounds(ctx context.Context, p localipc.RootHistoryParams, matchWorkspace func(string, string) bool) (int64, int64, error) {
+func (c *Core) rootHistoryBounds(ctx context.Context, t *turnTree, p localipc.RootHistoryParams, matchWorkspace func(string, string) bool) (int64, int64, error) {
 	if !idPattern.MatchString(p.TreeID) {
 		return 0, 0, errNotFound
 	}
-	t := c.tree(p.TreeID)
-	defer c.releaseTree(t)
 	if !t.mu.lockUntil(ctx) {
 		return 0, 0, context.Cause(ctx)
 	}
 	defer t.mu.Unlock()
-	if err := context.Cause(ctx); err != nil {
+	state, err := c.historyState(ctx, t, p.HeadSeq, matchWorkspace)
+	if err != nil {
 		return 0, 0, err
-	}
-
-	state := t.state
-	if state != nil && state.view.Seq != 0 {
-		// Every committed start after the first has the same workspace.
-		if !matchWorkspace(state.workspace, state.workspaceID) {
-			return 0, 0, errNotFound
-		}
-	} else if err := c.matchFirstHistoryEvent(ctx, t.id, matchWorkspace); err != nil {
-		return 0, 0, err
-	}
-	if t.problem != nil {
-		return 0, 0, t.problem
-	}
-	if state == nil || state.view.Seq == 0 || t.lease.Load() == nil && p.HeadSeq > state.view.Seq {
-		var err error
-		state, err = c.syncTree(ctx, t, nil)
-		if errors.Is(err, errUnsupportedTree) {
-			return 0, 0, errNotFound
-		}
-		if err != nil {
-			return 0, 0, err
-		}
-	}
-
-	if state.lastRun == "" {
-		return 0, 0, errNotFound
-	}
-	if state.active != "" {
-		lease := t.lease.Load()
-		if state.instance != c.instance || lease == nil || lease.id != state.active {
-			return 0, 0, errRunUnresolved
-		}
-	}
-	if state.selection.Driver == "" {
-		return 0, 0, errUnsupportedTree
 	}
 
 	low, high := int64(1), p.HeadSeq
@@ -139,22 +138,73 @@ func (c *Core) rootHistoryBounds(ctx context.Context, p localipc.RootHistoryPara
 	if low > p.HeadSeq {
 		return 0, 0, errNotFound
 	}
+	return historyRange(low, high, p.HeadSeq, p.BeforeSeq, p.AfterSeq)
+}
+
+// The caller holds t.mu. Verify the stored workspace before inspecting any
+// requested run, task, admission or cursor, including on a cold tree.
+func (c *Core) historyState(ctx context.Context, t *turnTree, head int64, matchWorkspace func(string, string) bool) (*treeState, error) {
+	if err := context.Cause(ctx); err != nil {
+		return nil, err
+	}
+	state := t.state
+	if state != nil && state.view.Seq != 0 {
+		// Every committed start after the first has the same workspace.
+		if !matchWorkspace(state.workspace, state.workspaceID) {
+			return nil, errNotFound
+		}
+	} else if err := c.matchFirstHistoryEvent(ctx, t.id, matchWorkspace); err != nil {
+		return nil, err
+	}
+	if t.problem != nil {
+		return nil, t.problem
+	}
+	if state == nil || state.view.Seq == 0 || t.lease.Load() == nil && head > state.view.Seq {
+		var err error
+		state, err = c.syncTree(ctx, t, nil)
+		if errors.Is(err, errUnsupportedTree) {
+			return nil, errNotFound
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	if state.lastRun == "" {
+		return nil, errNotFound
+	}
+	if state.active != "" {
+		lease := t.lease.Load()
+		if state.instance != c.instance || lease == nil || lease.id != state.active {
+			return nil, errRunUnresolved
+		}
+	}
+	if state.selection.Driver == "" {
+		return nil, errUnsupportedTree
+	}
+	if !c.server.BindHistoryTree(ctx, t.id) {
+		return nil, errNotFound
+	}
+	return state, nil
+}
+
+func historyRange(low, high, head int64, before, after *int64) (int64, int64, error) {
 	switch {
-	case p.BeforeSeq != nil && p.AfterSeq != nil:
+	case before != nil && after != nil:
 		return 0, 0, errInvalidHistoryCursor
-	case p.BeforeSeq != nil:
-		if *p.BeforeSeq < 0 || *p.BeforeSeq > p.HeadSeq {
+	case before != nil:
+		if *before < 0 || *before > head {
 			return 0, 0, errInvalidHistoryCursor
 		}
-		high = min(high, *p.BeforeSeq-1)
-	case p.AfterSeq != nil:
-		if *p.AfterSeq < 0 || *p.AfterSeq > p.HeadSeq {
+		high = min(high, *before-1)
+	case after != nil:
+		if *after < 0 || *after > head {
 			return 0, 0, errInvalidHistoryCursor
 		}
-		if *p.AfterSeq >= high {
+		if *after >= high {
 			high = 0
 		} else {
-			low = max(low, *p.AfterSeq+1)
+			low = max(low, *after+1)
 		}
 	}
 	return low, high, nil
@@ -171,13 +221,9 @@ func (c *Core) matchFirstHistoryEvent(ctx context.Context, treeID string, matchW
 	if first.Type != runStarted {
 		return errNotFound
 	}
-	record, err := decodeTreeRecord(first)
+	start, err := decodeFirstRoot(first, c.history)
 	if err != nil {
 		return commandError(errStorage, err)
-	}
-	start := record.(startRecord)
-	if !start.validIdentity() || !filepath.IsAbs(start.Workspace) {
-		return commandError(errStorage, errors.New("invalid root start identity"))
 	}
 	if !matchWorkspace(start.Workspace, start.WorkspaceID) {
 		return errNotFound
@@ -185,29 +231,35 @@ func (c *Core) matchFirstHistoryEvent(ctx context.Context, treeID string, matchW
 	return nil
 }
 
-func packRootHistory(ctx context.Context, p localipc.RootHistoryParams, rows []session.TreeEvent, low, high int64) (localipc.RootHistoryResult, error) {
-	var result localipc.RootHistoryResult
-	result.RootHistory = localipc.RootHistoryPage{TreeID: p.TreeID, HeadSeq: p.HeadSeq, RunID: p.RunID}
-	records := make([]localipc.RootHistoryRecord, 0, len(rows))
-	backward := p.AfterSeq == nil
+type historySpan struct {
+	first, last int64
+	more        bool
+}
+
+// Both projections cover physical rows, including rows hidden by a filter.
+func packHistory[R, V any](ctx context.Context, rows []session.TreeEvent, low, high int64, backward bool,
+	project func(session.TreeEvent) (R, bool, error), result func(historySpan, []R) V) (V, error) {
+	var zero V
+	var span historySpan
+	records := make([]R, 0, len(rows))
 	var recordsBytes int
 	for i := range rows {
 		if err := context.Cause(ctx); err != nil {
-			return localipc.RootHistoryResult{}, err
+			return zero, err
 		}
 		row := rows[i]
 		if backward {
 			row = rows[len(rows)-1-i]
 		}
-		record, visible, err := projectRootHistory(p.TreeID, row)
+		record, visible, err := project(row)
 		if err != nil {
-			return localipc.RootHistoryResult{}, err
+			return zero, err
 		}
 		var addedBytes int
 		if visible {
 			raw, err := json.Marshal(record)
 			if err != nil {
-				return localipc.RootHistoryResult{}, err
+				return zero, err
 			}
 			addedBytes = len(raw)
 			if len(records) != 0 {
@@ -215,30 +267,29 @@ func packRootHistory(ctx context.Context, p localipc.RootHistoryParams, rows []s
 			}
 		}
 
-		candidate := result
-		page := &candidate.RootHistory
+		candidate := span
 		if i == 0 {
-			page.NextBeforeSeq, page.NextAfterSeq = row.Seq, row.Seq
+			candidate.first, candidate.last = row.Seq, row.Seq
 		}
 		if backward {
-			page.NextBeforeSeq, page.HasMore = row.Seq, row.Seq > low
+			candidate.first, candidate.more = row.Seq, row.Seq > low
 		} else {
-			page.NextAfterSeq, page.HasMore = row.Seq, row.Seq < high
+			candidate.last, candidate.more = row.Seq, row.Seq < high
 		}
 		// The encoded envelope already contains the empty records array, its
 		// actual cursors, and the longest possible request ID. Use the JSON
 		// bytes of each record and separator to fill that array.
-		frame, err := historyFrame(candidate)
+		frame, err := historyFrame(result(candidate, nil))
 		if err != nil {
-			return localipc.RootHistoryResult{}, err
+			return zero, err
 		}
 		if len(frame)+recordsBytes+addedBytes > localipc.RootHistoryFrameBytes {
 			if i == 0 {
-				return localipc.RootHistoryResult{}, localipc.ErrFrameSize
+				return zero, localipc.ErrFrameSize
 			}
 			break
 		}
-		result = candidate
+		span = candidate
 		if visible {
 			records = append(records, record)
 			recordsBytes += addedBytes
@@ -247,18 +298,18 @@ func packRootHistory(ctx context.Context, p localipc.RootHistoryParams, rows []s
 	if backward {
 		slices.Reverse(records)
 	}
-	result.RootHistory.Records = records
-	if _, err := historyFrame(result); err != nil {
-		return localipc.RootHistoryResult{}, err
+	page := result(span, records)
+	if _, err := historyFrame(page); err != nil {
+		return zero, err
 	}
-	return result, nil
+	return page, nil
 }
 
-func historyFrame(result localipc.RootHistoryResult) ([]byte, error) {
+func historyFrame(result any) ([]byte, error) {
 	return localipc.EncodeFrame(localipc.Result{RequestID: longestHistoryRequestID, Value: result})
 }
 
-func projectRootHistory(treeID string, row session.TreeEvent) (localipc.RootHistoryRecord, bool, error) {
+func (c *Core) projectRootHistory(ctx context.Context, p localipc.RootHistoryParams, row session.TreeEvent) (localipc.RootHistoryRecord, bool, error) {
 	var display localipc.RootHistoryRecord
 	switch row.Type {
 	case runStarted, runFinished, driverOutput:
@@ -273,25 +324,39 @@ func projectRootHistory(treeID string, row session.TreeEvent) (localipc.RootHist
 	switch value := record.(type) {
 	case startRecord:
 		display.Type, display.RunID = row.Type, value.RunID
+		if p.IncludeInput {
+			display.Input, err = c.projectHistoryInput(ctx, p.TreeID, row.Seq, value)
+			if err != nil {
+				return display, false, err
+			}
+		}
 	case finishRecord:
 		display.Type, display.RunID, display.State = row.Type, value.RunID, value.State
+		if p.IncludeMedia && value.State == completed {
+			display.Media = value.Media
+		}
 	case outputRecord:
 		e := value.Event
-		if e.TaskID != "" && e.TaskID != treeID {
+		if e.TaskID != "" && e.TaskID != p.TreeID {
 			return display, false, nil
 		}
 		display.Type, display.RunID = e.Type, value.RunID
-		switch e.Type {
-		case "delta", "thinking", "assistant_end":
-			display.Text = e.Text
-		case "tool_start", "tool_progress", "tool_end":
-			display.Tool = e.Tool
-			if e.Tool != "ask_user" {
-				display.Text = e.Text
-			}
-		default:
-			return display, false, nil
-		}
+		var visible bool
+		display.Text, display.Tool, visible = c.historyDisplay(e, p.IncludeInput || p.IncludeMedia)
+		return display, visible, nil
 	}
 	return display, true, nil
+}
+
+func (c *Core) historyDisplay(e driver.Event, enhanced bool) (text, tool string, visible bool) {
+	switch e.Type {
+	case "delta", "thinking", "assistant_end":
+		return e.Text, "", true
+	case "tool_start", "tool_progress", "tool_end":
+		if e.Tool == "ask_user" || enhanced && c.withholdTaskArguments(e) {
+			return "", e.Tool, true
+		}
+		return e.Text, e.Tool, true
+	}
+	return "", "", false
 }

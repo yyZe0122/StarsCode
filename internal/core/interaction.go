@@ -9,6 +9,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/yyZe0122/starscode/v2/internal/diagnostics"
 	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
 )
@@ -41,29 +42,33 @@ func validInteractionText(text string, limit int) bool {
 }
 
 func (c *Core) interactionOptions(call *scheduledCall, opts *driver.TurnOptions) {
+	invalid := func(code localipc.CommandError) error {
+		c.recordInteractionDiagnostic(diagnostics.InteractionRequest, call.ref, diagnostics.Failed)
+		return code
+	}
 	opts.Approve = func(ctx context.Context, req driver.ApprovalRequest) (driver.ApprovalDecision, error) {
 		if req.Summary == "" || !validInteractionText(req.Summary, interactionTextLimit) {
-			return "", localipc.CommandError("invalid_approval")
+			return "", invalid("invalid_approval")
 		}
 		row := interactionRequestRecord{Effects: &req.Effects}
 		row.Kind = localipc.ApprovalKind
 		detail := localipc.InteractionDetail{Effects: new(uint8(req.Effects)), Summary: req.Summary}
-		decision, err := c.requestInteraction(ctx, call, row, detail)
+		decision, err := c.requestDriverInteraction(ctx, call, row, detail)
 		return driver.ApprovalDecision(decision), err
 	}
 	opts.Ask = func(ctx context.Context, req driver.Question) (string, error) {
 		if !validInteractionText(req.Question, interactionTextLimit) || strings.TrimSpace(req.Question) == "" || len(req.Options) > maxQuestionOptions {
-			return "", localipc.CommandError("invalid_question")
+			return "", invalid("invalid_question")
 		}
 		for _, option := range req.Options {
 			if !validInteractionText(option, interactionOptionLimit) {
-				return "", localipc.CommandError("invalid_question")
+				return "", invalid("invalid_question")
 			}
 		}
 		row := interactionRequestRecord{OptionCount: new(len(req.Options)), Multiple: &req.Multiple}
 		row.Kind = localipc.QuestionKind
 		detail := localipc.InteractionDetail{Question: req.Question, Options: slices.Clone(req.Options), Multiple: &req.Multiple}
-		return c.requestInteraction(ctx, call, row, detail)
+		return c.requestDriverInteraction(ctx, call, row, detail)
 	}
 	opts.Tasks.BindInteractionClock = func(clock driver.InteractionClock) {
 		t := call.run.tree
@@ -85,19 +90,35 @@ func (c *Core) interactionOptions(call *scheduledCall, opts *driver.TurnOptions)
 	}
 }
 
-func (c *Core) requestInteraction(ctx context.Context, call *scheduledCall, row interactionRequestRecord, detail localipc.InteractionDetail) (string, error) {
-	t, ref := call.run.tree, call.ref
+func (c *Core) requestDriverInteraction(ctx context.Context, call *scheduledCall, row interactionRequestRecord, detail localipc.InteractionDetail) (string, error) {
+	t := call.run.tree
 	if !t.mu.lockUntil(ctx) {
-		return "", context.Cause(ctx)
+		err := context.Cause(ctx)
+		c.recordInteractionDiagnostic(diagnostics.InteractionRequest, call.ref, turnDiagnosticResult(err))
+		return "", err
 	}
 	defer t.mu.Unlock()
+	return c.requestInteraction(ctx, call, row, detail)
+}
+
+// The caller holds the tree lock, so a gate's version check and request
+// share the same critical section. Release it while waiting for the human.
+func (c *Core) requestInteraction(ctx context.Context, call *scheduledCall, row interactionRequestRecord, detail localipc.InteractionDetail) (_ string, resultErr error) {
+	t, ref := call.run.tree, call.ref
+	// Cancellation during the wait cannot undo a confirmed request.
+	requested := false
+	defer func() {
+		if !requested && resultErr != nil {
+			c.recordInteractionDiagnostic(diagnostics.InteractionRequest, ref, turnDiagnosticResult(resultErr))
+		}
+	}()
 	if t.problem != nil {
 		return "", t.problem
 	}
 	if t.state.calls[ref.TaskID].state != running || call.wait != nil || t.lease.Load() != call.run {
 		return "", errInteractionNotPending
 	}
-	lineage, effects, err := t.state.interactionPath(ref)
+	lineage, effects, err := t.state.interactionPath(ref, c.history)
 	if err != nil {
 		return "", selectionFailure(err)
 	}
@@ -150,6 +171,8 @@ func (c *Core) requestInteraction(ctx context.Context, call *scheduledCall, row 
 	wait.detail = detail
 
 	at := time.Now()
+	requested = true
+	c.recordInteractionDiagnostic(diagnostics.InteractionRequest, ref, diagnostics.OK)
 	var pauseErr error
 	if call.clock != nil {
 		pauseErr = call.clock(ref, at, true)
@@ -268,6 +291,7 @@ func (c *Core) GetInteraction(p localipc.InteractionParams) (localipc.Interactio
 	err := c.withPendingInteraction(p, func(_ *scheduledCall, wait *interactionWait) error {
 		out.Interaction = wait.detail
 		out.Interaction.Lineage = slices.Clone(wait.detail.Lineage)
+		out.Interaction.Media = slices.Clone(wait.detail.Media)
 		out.Interaction.Options = slices.Clone(wait.detail.Options)
 		if wait.detail.Effects != nil {
 			out.Interaction.Effects = new(*wait.detail.Effects)
@@ -292,7 +316,10 @@ func (c *Core) AnswerQuestion(p localipc.QuestionParams) error {
 }
 
 func (c *Core) answerInteraction(p localipc.InteractionParams, answer string, decision *driver.ApprovalDecision) error {
-	return c.withPendingInteraction(p, func(call *scheduledCall, wait *interactionWait) error {
+	var ref driver.ParentRef
+	recorded := false
+	err := c.withPendingInteraction(p, func(call *scheduledCall, wait *interactionWait) error {
+		ref = call.ref
 		switch {
 		case decision != nil && !validDecision(*decision):
 			return localipc.CommandError("invalid_decision")
@@ -305,7 +332,11 @@ func (c *Core) answerInteraction(p localipc.InteractionParams, answer string, de
 			},
 			Decision: decision,
 		}
-		if err := c.commitWithConfirmation(call.ctx, call.cleanup, call.run.tree, interactionAnswered, row); err != nil {
+		err := c.commitWithConfirmation(call.ctx, call.cleanup, call.run.tree, interactionAnswered, row)
+		// Keep the append outcome before mapping cancellation to the IPC error.
+		c.recordInteractionDiagnostic(diagnostics.InteractionAnswer, ref, turnDiagnosticResult(err))
+		recorded = true
+		if err != nil {
 			if callAppendCanceled(call.ctx, err) {
 				return errInteractionNotPending
 			}
@@ -320,6 +351,10 @@ func (c *Core) answerInteraction(p localipc.InteractionParams, answer string, de
 		}
 		return nil
 	})
+	if !recorded {
+		c.recordInteractionDiagnostic(diagnostics.InteractionAnswer, ref, turnDiagnosticResult(err))
+	}
+	return err
 }
 
 func (c *Core) withPendingInteraction(p localipc.InteractionParams, run func(*scheduledCall, *interactionWait) error) error {
@@ -363,7 +398,7 @@ func (c *Core) withPendingInteraction(p localipc.InteractionParams, run func(*sc
 	if !allowed {
 		return errInteractionNotPending
 	}
-	lineage, _, err := s.interactionPath(call.ref)
+	lineage, _, err := s.interactionPath(call.ref, c.history)
 	if err != nil || call.wait.detail.InteractionParams != p || call.wait.detail.RunID != r.id ||
 		!slices.Equal(call.wait.detail.Lineage, lineage) {
 		return errInteractionNotPending

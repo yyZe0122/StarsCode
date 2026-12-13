@@ -157,7 +157,7 @@ func TestCoreManagedProcessesShareRunAndShutdownCutoff(t *testing.T) {
 			}
 			listener := newTestListener()
 			c, err := start(t.Context(), config, startOptions{
-				listen: listener.listen, log: session.NewMemoryTreeLog(), drivers: []driverRegistration{{"managed", backend}},
+				listen: listener.listen, log: session.NewMemoryTreeLog(), drivers: []driverAdapter{testAdapter("managed", backend)},
 			})
 			if err != nil {
 				t.Fatal(err)

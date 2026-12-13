@@ -96,7 +96,7 @@ func TestLatestRootIDUsesWorkspaceIdentityWithoutLoadingTree(t *testing.T) {
 	backend := &latestRootDriver{}
 	var engines atomic.Int32
 	c, err := start(t.Context(), config, startOptions{
-		listen: newTestListener().listen, log: log, drivers: []driverRegistration{{"blocked", backend}},
+		listen: newTestListener().listen, log: log, drivers: []driverAdapter{testAdapter("blocked", backend)},
 		factory: func(context.Context, string, string, agent.OpenOptions) (workspaceEngine, error) {
 			engines.Add(1)
 			return nil, errors.New("unexpected Engine factory call")
