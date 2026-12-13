@@ -77,7 +77,9 @@ Windows PowerShell：
 
 更新命令、安装目录和版本选择见[安装说明](docs/wiki/installation.md)。升级已有安装前，请先阅读[迁移说明](docs/wiki/installation.md#从旧版迁移)和对应版本的发布说明。
 
-**Windows 桌面开发版**目前只有[从源码构建的连接页](docs/wiki/installation.md#windows-桌面连接页)。将 `starscode.exe` 与 `starscode-desktop.exe` 放在同一目录，沿用已有的 `STARSCODE_HOME` 配置。窗口显示本机 Core 握手返回的 IPC 版本、实例 ID 和能力。成功连接后若 Core 退出，先用同一配置启动 TUI，再点“重新连接”。
+**Windows 桌面开发版**提供中文界面。[从源码构建](docs/wiki/installation.md#windows-桌面开发版)后，将 `starscode.exe` 与 `starscode-desktop.exe` 放在同一目录，沿用已有的 `STARSCODE_HOME` 配置。连接后点“本机 Core”查看 IPC 版本、实例 ID 和已协商能力。若 Core 随后退出，先用同一配置启动 TUI，再点“重新连接”。
+
+输入工作区绝对路径，从“最近线程”选择一项或手输树 ID，即可[查看任务树](docs/wiki/installation.md#查看线程与任务树)。窗口实时更新父子任务的状态和待处理的审批与提问，根回复只显示首屏节选。切换线程、点“新建草稿”或关窗都不会取消活动轮。需要浏览根输出与分页历史、发起或取消轮次、交接或处理待项时，请使用 [TUI](docs/wiki/usage.md#tui-操作)。
 
 ## 快速开始
 

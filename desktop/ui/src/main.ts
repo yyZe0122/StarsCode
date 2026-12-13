@@ -1,6 +1,6 @@
-import { Channel, isTauri } from "@tauri-apps/api/core";
-import { connection_state } from "./bridge";
-import type { BridgeError, Capability, ConnectionState } from "./types";
+import { ThreadSession } from "./session";
+import { renderTree, showState } from "./tree";
+import type { BridgeError, Capability, ConnectionState, ListRootsResult, RootSummary, RootView, TreeEvent } from "./types";
 
 const labels: Record<ConnectionState["status"], string> = {
   connecting: "正在连接",
@@ -20,78 +20,177 @@ const names: Record<Capability, string> = {
   turn_handoff: "轮次交接",
 };
 
-const status = document.querySelector<HTMLElement>("#status")!;
-const details = document.querySelector<HTMLElement>("#details")!;
-const version = document.querySelector<HTMLElement>("#version")!;
-const instance = document.querySelector<HTMLElement>("#instance")!;
-const capabilities = document.querySelector<HTMLUListElement>("#capabilities")!;
-const problem = document.querySelector<HTMLElement>("#problem")!;
-const retry = document.querySelector<HTMLButtonElement>("#retry")!;
-
-function describeError(reason: unknown): string {
-  if (reason instanceof Error) return reason.message;
-  if (typeof reason === "string") return reason;
-  if (reason && typeof reason === "object" && "code" in reason) {
-    const { code, detail, supported_major } = reason as BridgeError;
-    const hint = code === "not_running" ? "请先启动本机 Core，再重新连接。" : "";
-    const major = supported_major === undefined ? "" : `Core 支持的 IPC 主版本为 ${supported_major}。`;
-    return [hint || major, code, detail].filter(Boolean).join("\n");
-  }
-  return "无法获取本机 Core 的连接状态。";
+function element<T extends HTMLElement = HTMLElement>(id: string) {
+  return document.getElementById(id) as T;
 }
 
-function showStatus(state: ConnectionState["status"], message = "") {
-  status.dataset.state = state;
-  status.textContent = labels[state];
-  details.hidden = state !== "connected";
-  problem.hidden = !message;
-  problem.textContent = message;
-  retry.hidden = state !== "disconnected";
+function message(id: string, text: string) {
+  const target = element(id);
+  target.textContent = text;
+  target.hidden = !text;
 }
 
-function render(state: ConnectionState) {
-  if (state.status === "connected") {
-    const ack = state.negotiated;
-    version.textContent = `${ack.major}.${ack.minor}`;
-    instance.textContent = ack.instance_id;
-    capabilities.replaceChildren(...ack.capabilities.map((name) => {
-      const item = document.createElement("li");
-      const code = document.createElement("code");
-      code.textContent = name;
-      item.append(names[name], code);
-      return item;
-    }));
-  }
+const session = new ThreadSession(render);
+const workspace = element<HTMLInputElement>("workspace");
+const treeInput = element<HTMLInputElement>("tree-input");
+const workspaceForm = element<HTMLFormElement>("workspace-form");
+const treeForm = element<HTMLFormElement>("tree-form");
+const refresh = element<HTMLButtonElement>("refresh");
+const newThread = element<HTMLButtonElement>("new-thread");
+const retry = element<HTMLButtonElement>("retry");
+const roots = element("roots");
+let connection: ConnectionState | undefined;
+let list: ListRootsResult | null = null;
+let previous: RootView | null = null;
+
+function describeError({ code, detail, supported_major, request_id }: BridgeError) {
+  const hint = code === "not_running" ? "请先启动本机 Core，再重新连接。" : "";
+  const major = supported_major === undefined ? "" : `Core 支持的 IPC 主版本为 ${supported_major}。`;
+  return [hint || major, code, detail, request_id].filter(Boolean).join("\n");
+}
+
+function renderConnection(state: ConnectionState) {
+  const status = element("status");
+  status.dataset.state = state.status;
+  status.textContent = labels[state.status];
+  element<HTMLButtonElement>("connection").disabled = state.status !== "connected";
+  retry.hidden = state.status !== "disconnected";
   const error = state.status === "disconnected" && state.error;
-  showStatus(state.status, error ? describeError(error) : "");
+  message("problem", error ? describeError(error) : "");
+  if (state.status !== "connected") {
+    const details = element("details");
+    if (details.matches(":popover-open")) details.hidePopover();
+    return;
+  }
+  const ack = state.negotiated;
+  element("version").textContent = `${ack.major}.${ack.minor}`;
+  element("instance").textContent = ack.instance_id;
+  element("capabilities").replaceChildren(...ack.capabilities.map((name) => {
+    const item = document.createElement("li");
+    const code = document.createElement("code");
+    code.textContent = name;
+    item.append(names[name], code);
+    return item;
+  }));
 }
 
-let observer: Channel<ConnectionState> | undefined;
+function rootItem({ root_id, updated_at }: RootSummary) {
+  const item = document.createElement("li");
+  const button = document.createElement("button");
+  const id = document.createElement("code");
+  const time = document.createElement("time");
+  id.textContent = root_id;
+  time.dateTime = time.title = updated_at;
+  time.textContent = new Date(updated_at).toLocaleString("zh-CN", { hour12: false });
+  button.value = root_id;
+  button.onclick = () => void session.openTree(root_id);
+  button.append(id, time);
+  item.append(button);
+  return item;
+}
 
-async function connect() {
-  retry.disabled = true;
-  showStatus("connecting");
-  // Each native sender starts its own message sequence. Retire the old handler
-  // before retrying and let Tauri release the callback when the sender drops.
-  if (observer) observer.onmessage = () => {};
-  let receivedOutcome = false;
-  try {
-    if (!isTauri()) throw new Error("请在 StarsCode 桌面应用中打开此页。");
-    observer = new Channel<ConnectionState>((state) => {
-      // The initial idle state and connecting notification are provisional.
-      receivedOutcome ||= state.status === "connected" || state.status === "closed"
-        || (state.status === "disconnected" && state.error !== null);
-      render(state);
-    });
-    const snapshot = await connection_state({ connection_changed: observer });
-    // A disconnect can arrive before the initial command reply.
-    if (!receivedOutcome) render(snapshot);
-  } catch (error) {
-    if (!receivedOutcome) showStatus("disconnected", describeError(error));
-  } finally {
-    retry.disabled = false;
+function renderNavigation() {
+  const { connection, workspace, root, loading } = session;
+  const ready = connection.status === "connected" && !!workspace;
+  const canList = ready && connection.negotiated.capabilities.includes("list_roots");
+  const current = element("current-workspace");
+  current.textContent = current.title = workspace;
+  workspaceForm.querySelector("button")!.disabled = connection.status !== "connected";
+  treeForm.querySelector("button")!.disabled = !ready;
+  refresh.disabled = !canList;
+  newThread.disabled = !workspace || !(root || loading || session.notice);
+
+  const result = session.roots;
+  if (list !== result) {
+    list = result;
+    roots.replaceChildren(...(list?.roots.map(rootItem) ?? []));
+    element("count").textContent = list ? String(list.roots.length) : "";
+  }
+  roots.querySelectorAll("button").forEach((button) => {
+    button.disabled = !canList;
+    button.setAttribute("aria-current", String(button.value === root?.tree_id));
+  });
+  let info = "";
+  if (ready && !canList) info = "本次连接不支持列表，请按树 ID 打开。";
+  else if (list) {
+    if (!list.roots.length) info = "没有找到线程。";
+    if (list.truncated) info += "仅列出最近 50 个线程。";
+    if (list.partial) info += "部分记录无法读取。";
+  }
+  message("list-info", info);
+}
+
+function renderEmpty() {
+  if (session.loading) {
+    element("empty-title").textContent = "正在读取…";
+    element("empty-hint").textContent = session.workspace;
+  } else if (session.workspace) {
+    element("empty-title").textContent = "空白草稿";
+    element("empty-hint").textContent = "尚未创建任务树。可选择已有线程，或输入树 ID 打开。";
+  } else {
+    element("empty-title").textContent = "打开工作区";
+    element("empty-hint").textContent = "输入项目目录的绝对路径，查看最近线程和任务进度。";
   }
 }
 
-retry.addEventListener("click", connect);
-void connect();
+function renderThread(root: RootView) {
+  if (previous?.run_id !== root.run_id || previous.tree_id !== root.tree_id) {
+    document.querySelector("main")!.scrollTop = 0;
+    element("tree-id").textContent = root.tree_id;
+    element("run-id").textContent = root.run_id;
+  }
+  showState(element("run-state"), root.state);
+  if (root.selection !== previous?.selection) {
+    const selection = root.selection;
+    element("model").textContent = selection.model;
+    element("selection").textContent =
+      `后端 ${selection.driver} · 生效模式 ${selection.effective_mode} · 角色 ${selection.role}`;
+    element("provider").textContent = selection.provider;
+    element("mode").textContent = selection.requested_mode;
+    element("permission").textContent = String(selection.effective_permission);
+    element("backend").textContent = selection.backend_ref ?? "无";
+  }
+  renderTree(root, previous);
+  if (root.root_reply !== previous?.root_reply) {
+    element("output").hidden = !root.root_reply.text && !root.root_reply.truncated;
+    element("truncated").hidden = !root.root_reply.truncated;
+    element("reply").textContent = root.root_reply.text;
+  }
+}
+
+function render(event?: TreeEvent) {
+  const { root } = session;
+  if (!event) {
+    if (connection !== session.connection) {
+      connection = session.connection;
+      renderConnection(connection);
+    }
+    renderNavigation();
+    message("notice", session.notice);
+    element("empty").hidden = !!root;
+    element("thread").hidden = !root;
+    if (!root) renderEmpty();
+    element("stream").textContent = session.connection.status !== "connected" ? "跟随已暂停"
+      : session.subscribed ? "实时跟随任务状态" : session.loading ? "正在读取…" : "未订阅";
+  }
+  if (root) renderThread(root);
+  previous = root;
+}
+
+workspaceForm.onsubmit = (event) => {
+  event.preventDefault();
+  void session.openWorkspace(workspace.value);
+};
+treeForm.onsubmit = (event) => {
+  event.preventDefault();
+  void session.openTree(treeInput.value);
+};
+for (const id of ["tree-id", "run-id"]) {
+  const code = element(id);
+  code.onfocus = () => window.getSelection()?.selectAllChildren(code);
+}
+retry.onclick = () => void session.connect();
+newThread.onclick = () => session.newThread();
+refresh.onclick = () => void session.refreshRoots();
+window.addEventListener("pagehide", () => session.close());
+void session.connect();

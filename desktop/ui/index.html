@@ -3,39 +3,119 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>StarsCode · 本机 Core</title>
+    <title>StarsCode</title>
     <link rel="stylesheet" href="./src/style.css" />
     <script type="module" src="./src/main.ts"></script>
   </head>
   <body>
-    <main>
-      <header>
+    <header>
+      <div class="toolbar">
         <h1>
-          <svg aria-hidden="true" width="30" height="30" viewBox="0 0 32 32">
+          <svg aria-hidden="true" width="25" height="25" viewBox="0 0 32 32">
             <path fill="currentColor" d="M16 0C18 12 20 14 32 16C20 18 18 20 16 32C14 20 12 18 0 16C12 14 14 12 16 0Z"/>
           </svg>
-          StarsCode <span>本机 Core</span>
+          StarsCode
         </h1>
-        <p id="status" role="status" aria-atomic="true">正在连接</p>
-      </header>
-
-      <section id="details" aria-label="握手结果" hidden>
-        <dl>
-          <div>
-            <dt>IPC 版本</dt>
-            <dd><code id="version"></code></dd>
-          </div>
-          <div>
-            <dt>实例 ID</dt>
-            <dd><code id="instance"></code></dd>
-          </div>
+        <span id="current-workspace" aria-label="当前工作区"></span>
+        <button id="connection" popovertarget="details" title="查看握手详情" disabled>
+          本机 Core <span id="status" role="status">正在连接</span>
+        </button>
+        <button id="retry" hidden>重新连接</button>
+      </div>
+      <section id="details" popover aria-label="握手结果">
+        <dl class="fields">
+          <dt>IPC 版本</dt><dd><code id="version"></code></dd>
+          <dt>实例 ID</dt><dd><code id="instance"></code></dd>
         </dl>
         <h2>已协商能力</h2>
         <ul id="capabilities"></ul>
       </section>
-
       <p id="problem" role="alert" hidden></p>
-      <button id="retry" type="button" hidden>重新连接</button>
-    </main>
+      <p id="notice" role="status" hidden></p>
+    </header>
+
+    <div class="panes">
+      <aside aria-label="线程导航">
+        <form id="workspace-form" autocomplete="off">
+          <label for="workspace">工作区</label>
+          <div class="line">
+            <input id="workspace" placeholder="输入目录的绝对路径" spellcheck="false" required autofocus />
+            <button class="primary" aria-label="打开工作区" disabled>打开</button>
+          </div>
+        </form>
+        <button id="new-thread" disabled>
+          <svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16">
+            <path d="M8 2v12M2 8h12" fill="none" stroke="currentColor" stroke-width="1.5"/>
+          </svg>
+          新建草稿
+        </button>
+        <section class="recent" aria-labelledby="recent-title">
+          <div class="line">
+            <h2 id="recent-title">最近线程 <span id="count"></span></h2>
+            <button id="refresh" class="quiet" disabled>刷新</button>
+          </div>
+          <p id="list-info" hidden></p>
+          <ul id="roots"></ul>
+        </section>
+        <form id="tree-form" autocomplete="off">
+          <label for="tree-input">按树 ID 打开</label>
+          <div class="line">
+            <input id="tree-input" placeholder="32 位小写十六进制" spellcheck="false" required />
+            <button aria-label="按树 ID 打开线程" disabled>打开</button>
+          </div>
+        </form>
+      </aside>
+
+      <main>
+        <section id="empty">
+          <svg aria-hidden="true" viewBox="0 0 112 80" width="112" height="80" fill="none">
+            <ellipse cx="56" cy="40" rx="55" ry="17" transform="rotate(-25 56 40)" stroke="currentColor" opacity=".35"/>
+            <circle cx="56" cy="40" r="33" fill="currentColor" opacity=".065"/>
+            <path fill="currentColor" d="M56 14C59 34 62 37 82 40C62 43 59 46 56 66C53 46 50 43 30 40C50 37 53 34 56 14Z"/>
+            <circle cx="83" cy="12" r="3" fill="currentColor"/>
+            <circle cx="20" cy="68" r="2" fill="currentColor"/>
+          </svg>
+          <h2 id="empty-title"></h2>
+          <p id="empty-hint"></p>
+        </section>
+
+        <article id="thread" hidden>
+          <div class="line">
+            <h2>当前轮次</h2>
+            <span id="run-state" class="state"></span>
+            <span id="stream" role="status"></span>
+          </div>
+          <dl class="fields">
+            <dt>模型</dt><dd id="model"></dd>
+            <dt>树 ID</dt><dd><code id="tree-id" tabindex="0"></code></dd>
+            <dt>轮次 ID</dt><dd><code id="run-id" tabindex="0"></code></dd>
+          </dl>
+          <details id="binding">
+            <summary id="selection"></summary>
+            <dl class="fields">
+              <dt>提供方</dt><dd id="provider"></dd>
+              <dt>请求模式</dt><dd id="mode"></dd>
+              <dt>权限位</dt><dd id="permission"></dd>
+              <dt>后端引用</dt><dd><code id="backend"></code></dd>
+            </dl>
+          </details>
+
+          <section id="pending" hidden>
+            <h3>待处理 <span id="pending-count"></span></h3>
+            <ul id="items"></ul>
+          </section>
+          <div class="body">
+            <section>
+              <h3>任务树 <span id="task-count"></span></h3>
+              <ul id="tasks"></ul>
+            </section>
+            <section id="output" hidden>
+              <h3>根回复节选 <span id="truncated" hidden>已截断</span></h3>
+              <p id="reply"></p>
+            </section>
+          </div>
+        </article>
+      </main>
+    </div>
   </body>
 </html>

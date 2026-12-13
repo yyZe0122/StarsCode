@@ -1,0 +1,216 @@
+import type {
+  HandoffSelection, LineageEntry, Pending, RootView, RunState, Sequence, TreeEvent,
+} from "./types";
+
+// The bridge validates the envelope. Only these fields of the raw Core records
+// participate in the view. Numeric admission_seq / parent_seq can lose precision.
+interface RecordData extends Pending {
+  run_id: string;
+  parent_task_id: string;
+  state: string;
+  selection: HandoffSelection;
+  handoff?: { source: { selection: HandoffSelection } };
+  children: unknown[];
+  lineage: LineageEntry[];
+  event: { type: string; task_id?: string; state: string };
+}
+
+const projected = new Set([
+  "run.started", "run.finished", "task.admitted", "task.state", "task.cancel_requested",
+  "interaction.requested", "interaction.answered", "handoff.applied", "driver.event",
+]);
+
+function terminal(state: string): state is Exclude<RunState, "running"> {
+  return state === "completed" || state === "failed" || state === "cancelled";
+}
+
+export class ThreadProjection {
+  readonly admission = new Map<string, Sequence>();
+  private readonly cancelled = new Set<string>();
+  private readonly batches = new Map<string, Set<string>>();
+  private target?: HandoffSelection;
+  private ahead: RootView | null = null;
+
+  constructor(public view: RootView) {
+    this.admission.set(view.tree_id, view.start_seq);
+  }
+
+  private node(id: string) {
+    const node = this.view.tree_state.find((item) => item.task_id === id);
+    if (!node) throw new Error("事件引用了未知任务。");
+    return node;
+  }
+
+  private inCancelledScope(id: string): boolean {
+    while (id) {
+      if (this.cancelled.has(id)) return true;
+      id = this.node(id).parent_task_id;
+    }
+    return false;
+  }
+
+  // A call has only one active admission. If the batch covers all eligible
+  // children, their IDs are exact even when none of the JSON numbers are.
+  private batch(row: RecordData) {
+    const children = this.view.tree_state.filter((node) => node.parent_task_id === row.task_id
+      && node.state === "admitted" && !this.cancelled.has(node.task_id));
+    return children.length && children.length === row.children.length ? children : null;
+  }
+
+  needsView(event: TreeEvent): boolean {
+    if (this.ahead) return false;
+    const row = event.payload as RecordData;
+    if (event.type === "handoff.applied") return !this.target;
+    if (event.type === "task.state" && row.state === "waiting") return !this.batch(row);
+    const id = event.type === "driver.event" && row.event.type === "task_end" ? row.event.task_id
+      : event.type === "task.state" && terminal(row.state) ? row.task_id : "";
+    if (!id) return false;
+    const parent = this.node(id).parent_task_id;
+    return this.node(parent).state === "waiting" && !this.batches.has(parent)
+      && !this.inCancelledScope(parent) && !this.view.pending.some((p) => p.task_id === parent)
+      && !this.view.tree_state.some((node) => node.parent_task_id === parent && node.task_id !== id
+        && node.state !== "admitted" && !terminal(node.state));
+  }
+
+  apply(event: TreeEvent, check?: RootView) {
+    if (check) {
+      if (check.tree_id !== this.view.tree_id || check.run_id !== this.view.run_id
+        || BigInt(check.head_seq) < BigInt(event.seq)) throw new Error("任务状态已变化，正在重新打开线程。");
+      this.ahead = check;
+    }
+    this.view = { ...this.view, head_seq: event.seq };
+    if (projected.has(event.type)) this.project(event, event.payload as RecordData);
+    // A calibration can overtake output or other task events. Keep streaming
+    // through its head and correct only the task projection at that point.
+    if (this.ahead?.head_seq === event.seq) {
+      this.view.tree_state = this.ahead.tree_state;
+      this.view.pending = this.ahead.pending;
+      this.ahead = null;
+    }
+  }
+
+  private project(event: TreeEvent, row: RecordData) {
+    const root = this.view;
+    const { task_id, parent_task_id, run_id, state } = row;
+    if (event.type === "run.started") {
+      if (root.state === "running" || run_id === root.run_id || !/^[0-9a-f]{32}$/.test(run_id)
+        || !row.selection.driver) throw new Error("轮次起始事件无效。");
+      this.view = {
+        tree_id: root.tree_id, run_id, start_seq: event.seq, head_seq: event.seq, state: "running",
+        selection: row.selection, pending: [], root_reply: { text: "", truncated: false },
+        tree_state: [{ task_id: root.tree_id, parent_task_id: "", state: "queued" }],
+      };
+      this.admission.clear();
+      this.admission.set(root.tree_id, event.seq);
+      this.cancelled.clear();
+      this.batches.clear();
+      if (row.handoff) {
+        this.target = row.selection;
+        this.view.selection = row.handoff.source.selection;
+        this.view.handoff_state = "pending";
+      } else {
+        delete this.target;
+      }
+      return;
+    }
+    if (run_id !== root.run_id || root.state !== "running") throw new Error("事件与活动轮次不符。");
+    switch (event.type) {
+      case "run.finished":
+        if (!terminal(state)) throw new Error("轮次终态无效。");
+        root.state = state;
+        root.tree_state = root.tree_state.map((node) => terminal(node.state) ? node : { ...node, state });
+        root.pending = [];
+        if (root.handoff_state === "pending") root.handoff_state = "unconfirmed";
+        break;
+      case "handoff.applied":
+        if (root.handoff_state !== "pending" || task_id !== root.tree_id
+          || (!this.target && this.ahead?.handoff_state !== "applied")) throw new Error("交接回执与当前轮次不符。");
+        root.selection = this.target ?? this.ahead!.selection;
+        root.handoff_state = "applied";
+        break;
+      case "task.admitted": {
+        const prior = root.tree_state.find((node) => node.task_id === task_id);
+        if (!/^[0-9a-f]{32}$/.test(task_id) || this.node(parent_task_id).state !== "running"
+          || (prior && (prior.parent_task_id !== parent_task_id || !terminal(prior.state)))) {
+          throw new Error("子任务准入与当前任务树不符。");
+        }
+        this.admission.set(task_id, event.seq);
+        this.cancelled.delete(task_id);
+        const node = { task_id, parent_task_id, state: "admitted" };
+        root.tree_state = prior ? root.tree_state.map((item) => item === prior ? node : item)
+          : [...root.tree_state, node];
+        break;
+      }
+      case "task.state":
+        if (state === "waiting") {
+          const children = this.batch(row);
+          if (children) {
+            const ids = new Set(children.map((child) => child.task_id));
+            this.batches.set(task_id, ids);
+            root.tree_state = root.tree_state.map((item) => ids.has(item.task_id) ? { ...item, state: "queued" } : item);
+          }
+        }
+        this.setState(task_id, state);
+        break;
+      case "task.cancel_requested":
+        this.node(task_id);
+        this.cancelled.add(task_id);
+        root.pending = root.pending.filter((item) => !this.inCancelledScope(item.task_id));
+        break;
+      case "interaction.requested":
+      case "interaction.answered":
+        this.interaction(row, event.type === "interaction.requested");
+        break;
+      case "driver.event": {
+        const driver = row.event;
+        if (!driver.task_id || driver.task_id === root.tree_id) break;
+        if (driver.type === "task_start") this.setState(driver.task_id, "running");
+        if (driver.type === "task_end") {
+          if (!terminal(driver.state)) throw new Error("子任务终态无效。");
+          this.setState(driver.task_id, driver.state);
+        }
+        break;
+      }
+    }
+  }
+
+  private setState(id: string, state: string) {
+    const root = this.view;
+    const node = this.node(id);
+    if (terminal(node.state) || (!terminal(state) && !["waiting", "queued", "running"].includes(state))) {
+      throw new Error("任务状态转换无效。");
+    }
+    root.tree_state = root.tree_state.map((item) => item === node ? { ...node, state } : item);
+    if (state !== "waiting") this.batches.delete(id);
+    if (!terminal(state)) return;
+    const parent = node.parent_task_id;
+    const batch = this.batches.get(parent);
+    if (batch?.delete(id) && !batch.size && !this.inCancelledScope(parent)) this.setState(parent, "queued");
+  }
+
+  private interaction(row: RecordData, requested: boolean) {
+    const { task_id, kind, id } = row;
+    const root = this.view;
+    const pending = root.pending.find((p) => p.task_id === task_id);
+    if ((kind !== "approval" && kind !== "question") || this.inCancelledScope(task_id)
+      || (requested ? pending || id !== root.head_seq : pending?.id !== id || pending.kind !== kind)) {
+      throw new Error("人工待项与当前任务不符。");
+    }
+    let parent = "";
+    let previous = 0n;
+    for (const { task_id: task, admission_seq } of row.lineage) {
+      const known = this.admission.get(task);
+      if (this.node(task).parent_task_id !== parent || typeof admission_seq !== "string"
+        || !/^[1-9]\d*$/.test(admission_seq) || BigInt(admission_seq) <= previous
+        || BigInt(admission_seq) >= BigInt(id) || (known && admission_seq !== known)) {
+        throw new Error("人工待项的任务谱系无效。");
+      }
+      this.admission.set(task, admission_seq);
+      parent = task;
+      previous = BigInt(admission_seq);
+    }
+    if (parent !== task_id) throw new Error("人工待项的任务谱系不完整。");
+    root.pending = requested ? [...root.pending, { task_id, kind, id }] : root.pending.filter((p) => p !== pending);
+    this.setState(task_id, requested ? "waiting" : "queued");
+  }
+}

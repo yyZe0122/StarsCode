@@ -47,9 +47,9 @@ starscode version
 
 源码：[Makefile](../../Makefile)、[dev.ps1](../../scripts/dev.ps1)。
 
-### Windows 桌面连接页
+### Windows 桌面开发版
 
-桌面开发版仅提供本机 Core 连接页。除 Go 1.26+ 外，还需 Rust（MSVC 工具链）、Visual Studio C++ 构建工具、Windows SDK、Node.js（`^20.19.0 || >=22.12.0`）和 npm。运行窗口需要 WebView2 Runtime。在仓库根目录打开 PowerShell，使用项目本地 Tauri 2 CLI 构建。以下命令不生成安装包。
+中文桌面窗口可连接本机 Core，查看已有线程并跟随任务进度。除 Go 1.26+ 外，还需 Rust（MSVC 工具链）、Visual Studio C++ 构建工具、Windows SDK、Node.js（`^20.19.0 || >=22.12.0`）和 npm。运行窗口需要 WebView2 Runtime。在仓库根目录打开 PowerShell，使用项目本地 Tauri 2 CLI 构建。以下命令不生成安装包。
 
 ```powershell
 Push-Location desktop
@@ -67,9 +67,24 @@ go build -trimpath -o desktop/src-tauri/target/release/starscode.exe ./cmd/stars
 
 在输出目录运行 `.\starscode-desktop.exe`。浏览器直接打开 HTML 无法连接 Core。
 
-- **首次连接**时，窗口先连接已有的本机 Core。仅在管道不存在时才尝试启动同目录的 `starscode.exe`。握手成功后显示 IPC 版本、实例 ID 和已协商能力。握手不检查模型凭据，也不调用模型。
-- **连接失败或断开**时，窗口显示“未连接”和错误信息。首次握手成功前，点“重新连接”仍可按需启动 Core。成功后，同一页面只重连已有端点。若提示 `not_running`，先用同一配置运行 `.\starscode.exe tui`，再点“重新连接”查看新的握手结果。
-- **关闭窗口**会释放连接和订阅，Core 中的活动轮次继续运行。
+- **首次连接**时，窗口先连接已有的本机 Core。仅在管道不存在时才尝试启动同目录的 `starscode.exe`。握手成功后点顶部“本机 Core”查看 IPC 版本、实例 ID 和已协商能力。握手不检查模型凭据，也不调用模型。
+- **跟随中断**时，窗口暂停更新。传输断开后，桌面桥会尝试重连。同一 Core 实例可从上次确认的位置继续跟随，实例 ID 变化时窗口会重新读取所选线程。
+- **显示“未连接”**时，查看错误信息，点“重新连接”重试。首次握手成功前仍可按需启动 Core。成功后，同一页面只重连已有端点。若提示 `not_running`，先用同一配置运行 `.\starscode.exe tui`，再点“重新连接”。
+
+#### 查看线程与任务树
+
+1. 在“工作区”输入已有项目目录的绝对路径，点“打开”。顶部显示当前工作区。
+2. 从“最近线程”点选一项，或在“按树 ID 打开”中输入 32 位小写十六进制树 ID，点“打开”。Core 会核对工作区归属，目录不匹配时返回 `not_found`。
+
+“最近线程”按最近活动时间排列，最多显示 50 个线程的树 ID 和更新时间。列表截断或部分记录无法读取时，窗口会分别提示。点“刷新”可重查列表。未协商到 `list_roots` 或目标不在列表中时，仍可手输树 ID。
+
+“当前轮次”显示活动轮，空闲时显示最近已提交的一轮。可查看完整树 ID、轮次 ID、状态和模型，展开后端信息可核对模式、角色和权限。显示“实时跟随任务状态”后，任务树按父子层级更新排队、运行、等待和结束状态。折叠分支后，“待处理”仍会列出待审批或待回答的编号和所属任务 ID。
+
+“根回复节选”只显示读取首屏时已有的正文开头，最多 8 KiB，超出时标注“已截断”。窗口不实时追加回复，也不显示思考、工具记录或分页历史。重新打开线程可读取更新后的节选。
+
+切换工作区或线程会停止跟随原树。“新建草稿”只回到当前工作区的空白页，不能输入或发送，也不会创建任务树。关闭窗口会释放连接和订阅。这些操作和断线都不会请求取消 Core 中的活动轮。
+
+要查看根输出和历史、发起或取消轮次、交接、审批或回答问题，请在同一工作区使用相同的 `STARSCODE_HOME`，运行 `starscode tui --session T` 打开该树，按 `F6` 可处理待项。也可用 `starscode attach T R` 在终端跟随该轮。将 `T`、`R` 分别替换为窗口中的树 ID、轮次 ID。[TUI 操作](usage.md#tui-操作) · [持久轮次](usage.md#持久轮次)
 
 [前端构建](../../desktop/ui/package.json) · [Tauri 配置](../../desktop/src-tauri/tauri.conf.json) · [Windows 桌面桥](architecture.md#windows-桌面桥)
 

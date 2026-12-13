@@ -77,7 +77,9 @@ Windows PowerShell:
 
 See [installation](docs/wiki/installation.md) for updates, install locations and version selection. Before upgrading an existing installation, read the [migration instructions](docs/wiki/installation.md#从旧版迁移) and the version's release notes.
 
-**Windows desktop preview** — The [source build](docs/wiki/installation.md#windows-桌面连接页) currently provides a connection page only. Keep `starscode.exe` next to `starscode-desktop.exe` and use your existing `STARSCODE_HOME` configuration. The window shows the IPC version, instance ID and capabilities negotiated with the local Core. If Core exits after a successful connection, start the TUI with the same configuration, then click **重新连接** (Reconnect).
+**Windows desktop preview** — [Build the Chinese-language app from source](docs/wiki/installation.md#windows-桌面开发版). Keep `starscode.exe` next to `starscode-desktop.exe` and use your existing `STARSCODE_HOME` configuration. Once connected, click **本机 Core** (Local Core) to see the IPC version, instance ID and negotiated capabilities. If Core then exits, start the TUI with the same configuration and click **重新连接** (Reconnect).
+
+Enter the absolute path to your workspace, then select a recent thread or enter its tree ID to [view the task tree](docs/wiki/installation.md#查看线程与任务树). The window tracks parent and child task states, pending approvals and questions in real time. It shows only an excerpt of the root reply from the initial view. Switching threads, clicking **新建草稿** (New draft) or closing the window leaves the active turn running. Use the [TUI](docs/wiki/usage.md#tui-操作) to browse root output and history, start or cancel turns, confirm handoffs and respond to requests.
 
 ## Quick start
 

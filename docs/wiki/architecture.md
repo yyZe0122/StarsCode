@@ -645,18 +645,25 @@ Windows 首个管道实例决定独占监听权。监听器先创建并登记后
 
 ### Windows 桌面桥
 
-[桌面开发版](installation.md#windows-桌面连接页)的 TypeScript [连接页](../../desktop/ui/src/main.ts)只调用 `connection_state`，通过 `connection_changed` 接收状态。Rust 在发送 `hello` 前核对管道所有者、DACL 和服务端进程令牌。身份校验失败时停止连接，不启动新进程。每次连接都按[能力表](#本机-ipc-线协议)协商 IPC 1.7，以本次 `hello_ack` 为准。`latest_root` 仅显示协商结果。[端点与启动](../../desktop/src-tauri/src/endpoint.rs) · [握手校验](../../desktop/src-tauri/src/wire.rs)
+[桌面开发版](installation.md#windows-桌面开发版)的 TypeScript [主窗口](../../desktop/ui/src/main.ts)调用 `connection_state`，通过 `connection_changed` 接收状态。Rust 在发送 `hello` 前核对管道所有者、DACL 和服务端进程令牌。身份校验失败时停止连接，不启动新进程。每次连接都按[能力表](#本机-ipc-线协议)协商 IPC 1.7，以本次 `hello_ack` 为准。`latest_root` 仅显示协商结果，没有对应的桌面命令。[端点与启动](../../desktop/src-tauri/src/endpoint.rs) · [握手校验](../../desktop/src-tauri/src/wire.rs)
 
 Tauri 2 仅授权 Windows `main` 窗口内的本地页面使用下列 14 个类型化应用命令。远程页面无授权。桥不开放通用 Shell、文件或环境变量读写、配置原文、管道句柄或任意 IPC 方法转发。轮次执行、审批与存储由 Go Core 负责。[原生窗口与命令注册](../../desktop/src-tauri/src/desktop.rs) · [命令清单](../../desktop/src-tauri/build.rs) · [窗口权限](../../desktop/src-tauri/capabilities/main.json) · [TypeScript 接口](../../desktop/ui/src/bridge.ts)
 
-| 桥接用途 | 命令 |
-| --- | --- |
-| 连接与根线程查询 | `connection_state`、`list_roots`、`root_view`、`root_history` |
-| 树订阅 | `subscribe_open`、`subscribe_applied`、`unsubscribe` |
-| 轮次控制与交接 | `start_turn`、`cancel_run`、`prepare_handoff`、`get_turn_handoff` |
-| 审批与提问 | `get_interaction`、`answer_approval`、`answer_question` |
+| 桥接用途 | 命令 | 当前窗口 |
+| --- | --- | --- |
+| 连接与根线程查询 | `connection_state`、`list_roots`、`root_view` | 查看握手、列出最近线程、按工作区与树 ID 打开首屏 |
+| 树订阅 | `subscribe_open`、`subscribe_applied`、`unsubscribe` | 跟随轮次、父子任务与人工待项状态 |
+| 根输出历史 | `root_history` | 仅桥提供。窗口只显示首屏的根回复节选 |
+| 轮次控制与交接 | `start_turn`、`cancel_run`、`prepare_handoff`、`get_turn_handoff` | 仅桥提供 |
+| 审批与提问 | `get_interaction`、`answer_approval`、`answer_question` | 仅桥提供。窗口只列待项类型、编号和任务 ID |
 
-订阅从已应用的 `root_view.head_seq` 开始。调用方须先应用 `subscription_frame` 中的事件或快照，再用 `subscribe_applied` 在桥内确认。传输中断后，同一 Core 实例可从最后确认的序号续订。实例变化时旧订阅结束。启动轮次、取消轮次、应答审批和回答问题若因断连丢失回执，桥只在同一实例且能力仍满足时用原请求 ID 和参数重取一次。无法确认时返回带原请求 ID 的 `run_unresolved`。[Rust 桥](../../desktop/src-tauri/src/bridge.rs) · [连接与路由](../../desktop/src-tauri/src/client.rs)
+[线程视图](installation.md#查看线程与任务树)按本次协商结果启用[最近线程列表](#工作区根列表查询)。按 ID 打开只需必选能力。Core 通过[首屏查询](#根线程首屏查询)核实工作区归属。窗口按 `task_id` 和 `parent_task_id` 展开任务树，新轮开始时重置树和待项。切换工作区、树或返回空白草稿时，窗口忽略旧视图的迟到结果，用 `subscribe_open` 返回的逻辑 ID 退订。[任务状态更新](../../desktop/ui/src/projection.ts) · [任务树与待项](../../desktop/ui/src/tree.ts)
+
+窗口先登记 `subscription_frame` 回调，再从已应用的 `root_view.head_seq` 订阅。事件按树序号连续应用，用本帧的 `subscription_id` 和 `event.seq` 调用 `subscribe_applied` 确认。收到快照时，用桥附带的 `root_view` 重建视图，只确认 `snapshot_seq`。若后续事件已被首屏覆盖，或重放时已在窗口展示，仍逐帧确认，不重复展示。序号以十进制字符串传递，用 `BigInt` 比较。传输中断后，桥可在同一 Core 实例上换用新的订阅 ID，从最后确认的序号续订。实例变化时旧订阅结束，窗口重新核对能力和所选树的首屏。[窗口订阅](../../desktop/ui/src/session.ts) · [帧类型](../../desktop/ui/src/types.ts)
+
+启动轮次、取消轮次、应答审批和回答问题若因断连丢失回执，桥只在同一实例且能力仍满足时用原请求 ID 和参数重取一次。无法确认时返回带原请求 ID 的 `run_unresolved`。[Rust 桥](../../desktop/src-tauri/src/bridge.rs) · [连接与路由](../../desktop/src-tauri/src/client.rs)
+
+[配置管理](#配置目录与管理命令)、[实例检查与元数据刷新](#实例检查与元数据刷新)、[诊断日志](#诊断日志查询与订阅)、[工作区与会话管理](#工作区与会话管理)和[任务历史与取消](#任务历史与取消)均由 Core IPC 提供，桌面桥和窗口未接入。
 
 ## Linux 与 macOS 本机 IPC 端点
 
