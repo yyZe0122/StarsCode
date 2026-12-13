@@ -1,0 +1,117 @@
+:root {
+  color-scheme: light dark;
+  font: 100%/1.5 "Segoe UI", "Microsoft YaHei UI", sans-serif;
+  --surface: #ffffff;
+  --line: #e3e6eb;
+  --muted: #576374;
+  --accent: #3058b0;
+  --ok: #087051;
+  --error: #b0392d;
+  color: #182332;
+  background: #f3f5f8;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --surface: #1a202a;
+    --line: #313b4b;
+    --muted: #b0bccc;
+    --accent: #9cbcff;
+    --ok: #64d7ac;
+    --error: #ffa99a;
+    color: #edf2fa;
+    background: #11161d;
+  }
+}
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  min-height: 100vh;
+  padding: clamp(0.75rem, 4vw, 2.5rem);
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  place-items: center;
+}
+
+main {
+  width: min(100%, 43rem);
+  padding: clamp(1.25rem, 4vw, 2.25rem);
+  border: 1px solid var(--line);
+  border-radius: 1rem;
+  background: var(--surface);
+  box-shadow: 0 6px 24px #14295308;
+  overflow-wrap: anywhere;
+}
+
+header, h1, #status, dl, li {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin: 0;
+}
+
+header, li { justify-content: space-between; }
+h1 { font-size: 1.25rem; font-weight: 650; }
+h1 svg { color: var(--accent); }
+h1 span, dt, h2, li code { color: var(--muted); }
+h1 span, dt, h2 { font-size: 0.875rem; font-weight: 500; }
+h1 span { margin-left: 0.25rem; }
+
+#status {
+  font-size: 0.9rem;
+  font-weight: 600;
+  color: var(--accent);
+}
+
+#status::before {
+  content: "";
+  width: 0.5rem;
+  height: 0.5rem;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+#status[data-state="connected"] { color: var(--ok); }
+#status[data-state="disconnected"], #status[data-state="closed"] { color: var(--error); }
+
+dl {
+  margin-block: 1.5rem;
+  padding-block: 1.25rem;
+  border-block: 1px solid var(--line);
+  gap: 1rem 3.5rem;
+}
+
+dl div { min-width: 0; }
+dd { margin: 0.25rem 0 0; }
+code { font: 0.95em/1.5 Consolas, monospace; }
+h2 { margin: 0 0 0.875rem; }
+
+ul {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 15rem), 1fr));
+  gap: 0.875rem 2rem;
+}
+
+li { font-size: 0.9rem; }
+#problem { white-space: pre-wrap; margin: 1.5rem 0 0; }
+
+button {
+  margin-top: 1.5rem;
+  min-height: 2.75rem;
+  padding: 0.5rem 1.25rem;
+  border-radius: 0.5rem;
+  border: 1px solid transparent;
+  font: inherit;
+  color: var(--surface);
+  background: var(--accent);
+  cursor: pointer;
+}
+
+button:hover { filter: brightness(0.92); }
+button:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
