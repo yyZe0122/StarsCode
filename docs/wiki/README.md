@@ -6,12 +6,12 @@
 
 | 页面 | 内容 |
 | --- | --- |
-| [安装与启动](installation.md) | 发布包、构建、[Windows 桌面开发版](installation.md#windows-桌面开发版)、[查看线程与任务树](installation.md#查看线程与任务树)、[处理审批与提问](installation.md#处理审批与提问)、[阅读根输出与历史](installation.md#阅读根输出与历史)、[新建与续轮](installation.md#新建线程与发送下一轮)、[取消与结果核实](installation.md#取消与结果核实)、[交接](installation.md#预览与确认交接)、安装目录、升级备份、配置迁移和首次配置 |
+| [安装与启动](installation.md) | Go 压缩包、[Windows x64 未签名桌面安装包](installation.md#windows-桌面安装包)、[手工升级与卸载](installation.md#手工升级与卸载)、[桌面配对构建](installation.md#windows-桌面开发版)、[查看线程与任务树](installation.md#查看线程与任务树)、[处理审批与提问](installation.md#处理审批与提问)、[阅读根输出与历史](installation.md#阅读根输出与历史)、[新建与续轮](installation.md#新建线程与发送下一轮)、[取消与结果核实](installation.md#取消与结果核实)、[交接](installation.md#预览与确认交接)、安装目录、升级备份、配置迁移和首次配置 |
 | [CLI 与 TUI](usage.md) | Core 入口、参数、v2 会话选择、快捷键、轮次接管与取消、事件输出 |
 | [配置与模型](configuration.md) | 配置字段、功能开关、启动校验、模型角色和 MCP |
 | [工具](tools.md) | 全部工具、参数、启用条件和模式限制 |
 | [规则、技能与模板](skills.md) | 规则路径、技能加载和 slash 模板 |
-| [架构与上下文](architecture.md) | 依赖方向、可选能力的拆卸范围、执行流程、子会话和压缩 |
+| [架构与上下文](architecture.md) | 依赖方向、[Windows 桌面桥与冷启动校验](architecture.md#windows-桌面桥)、可选能力的拆卸范围、执行流程、子会话和压缩 |
 | [Provider 协议](provider-protocols.md) | 协议、凭证快照、认证、路径和消息回放 |
 | [会话存储](database.md) | v2 任务树、Native 私有会话、临时存储和备份 |
 | [Wiki 使用与维护](wiki.md) | 离线阅读、本地预览和内容更新 |

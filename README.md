@@ -12,13 +12,13 @@ A coding agent written in Go. Explore a codebase, edit files and run commands th
 - **Your choice of model** — connect OpenAI-compatible Chat Completions, Responses, Anthropic Messages or Gemini services, including compatible local endpoints.
 - **Resumable turns** — Persistent TUI and CLI turns run in a local Core that starts on demand. Use the tree and run IDs to follow a turn from another terminal, or pass `--ephemeral` to keep the turn in memory until exit.
 - **Optional capabilities** — load file-based skills and MCP servers, delegate child tasks and search the web. Each capability can be disabled in configuration.
-- **One executable** — `starscode` runs on Windows, Linux and macOS; no separate service is needed.
+- **One Go executable** — `starscode` provides the CLI, TUI and on-demand Core on Windows, Linux and macOS. Windows x64 also has a Chinese-language desktop app.
 
 Conversation storage is local. Model calls and enabled web and MCP tools use the services you configure.
 
 ## Installation
 
-Prebuilt releases support Windows, Linux and macOS on amd64 and arm64. Go is only required when building from source.
+The following methods install the standalone Go executable on Windows, Linux and macOS for amd64 and arm64. Go is only required when building from source. For the graphical app, see [Windows desktop](#windows-desktop).
 
 **Windows — [Scoop](https://scoop.sh):**
 
@@ -77,7 +77,17 @@ Windows PowerShell:
 
 See [installation](docs/wiki/installation.md) for updates, install locations and version selection. Before upgrading an existing installation, read the [migration instructions](docs/wiki/installation.md#从旧版迁移) and the version's release notes.
 
-**Windows desktop preview** — [Build the Chinese-language app from source](docs/wiki/installation.md#windows-桌面开发版). Keep `starscode.exe` next to `starscode-desktop.exe` and use your existing `STARSCODE_HOME` configuration. Once connected, click **本机 Core** (Local Core) to see the IPC version, instance ID and negotiated capabilities. If Core then exits, start the TUI with the same configuration and click **重新连接** (Reconnect).
+### Windows desktop
+
+[Build the unsigned Windows x64 candidate](docs/wiki/installation.md#windows-桌面开发版) from source as `starscode-desktop_<Version>_windows_amd64_unsigned.exe`. Use a trusted source and check the SHA-256 printed by the packaging script. If a release includes the installer, compare it with that release's `checksums.txt`. A matching hash cannot authenticate the publisher.
+
+The [installer](docs/wiki/installation.md#windows-桌面安装包) reuses an existing WebView2 Runtime. If it is missing, setup asks before downloading Microsoft's online bootstrapper, verifying its Microsoft signature and installing the runtime. If offline or setup fails, restore connectivity or install the Evergreen WebView2 Runtime from Microsoft first, then rerun the full installer.
+
+Setup installs for the current user in `%LOCALAPPDATA%\Programs\StarsCode Desktop`. It leaves `PATH`, your configuration and any separate CLI installation alone. It starts neither the app nor Core. The app uses `STARSCODE_HOME`, which defaults to `%USERPROFILE%\.starscode`. For first use, run `.\starscode.exe config validate` in the installation directory, [complete your configuration](docs/wiki/installation.md#配置与启动) and open **StarsCode Desktop** from the Start menu.
+
+Before [upgrading or uninstalling](docs/wiki/installation.md#手工升级与卸载), resolve pending requests, let active turns finish, close the desktop app, TUI and CLI, and wait for Core to exit normally. Upgrade manually with the new full installer. If files are in use or replacement fails, fix the cause and rerun the full installer. Never replace one executable on its own. Uninstalling keeps your configuration, credentials and sessions.
+
+To start Core, the app requires the adjacent `starscode.exe` to match the SHA-256 embedded at build time. For an existing Core, it checks local identity and negotiates IPC 1.7 capabilities without checking the product version. Once connected, click **本机 Core** (Local Core) to see the IPC version, instance ID and negotiated capabilities. If Core then exits, start the TUI with the same configuration and click **重新连接** (Reconnect).
 
 Enter the absolute path to your workspace, then select a recent thread or enter its tree ID to [view the task tree](docs/wiki/installation.md#查看线程与任务树). The window tracks parent and child task states, pending approvals and questions in real time. It also streams the root task's replies, thinking and tool activity.
 

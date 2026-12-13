@@ -12,13 +12,13 @@
 - **自由选择模型**：支持 OpenAI 兼容 Chat Completions、Responses、Anthropic Messages 和 Gemini，也可连接兼容协议的本地服务。
 - **可接管的轮次**由按需启动的本机 Core 执行。TUI 和 CLI 的持久轮都可凭树 ID 和轮次 ID 在另一个终端继续跟随。`--ephemeral` 将轮次保留在进程内存中，退出即释放。
 - **可选功能**包括文件技能、MCP 服务、子任务和网页搜索，均可通过配置单独关闭。
-- **单个可执行文件**：`starscode` 支持 Windows、Linux 和 macOS，无需单独启动后台服务。
+- **单个 Go 程序** `starscode` 在 Windows、Linux 和 macOS 上提供 CLI、TUI 和按需启动的 Core。Windows x64 另有中文桌面窗口。
 
 会话数据保存在本地。模型调用以及启用的网页和 MCP 工具会访问所配置的服务。
 
 ## 安装
 
-发布包支持 Windows、Linux、macOS 的 amd64 和 arm64 架构；仅从源码构建时需要安装 Go。
+以下方式安装独立的 Go 程序，支持 Windows、Linux、macOS 的 amd64 和 arm64 架构。仅从源码构建时需要安装 Go。使用图形界面请看 [Windows 桌面版](#windows-桌面版)。
 
 **Windows — [Scoop](https://scoop.sh)：**
 
@@ -77,7 +77,17 @@ Windows PowerShell：
 
 更新命令、安装目录和版本选择见[安装说明](docs/wiki/installation.md)。升级已有安装前，请先阅读[迁移说明](docs/wiki/installation.md#从旧版迁移)和对应版本的发布说明。
 
-**Windows 桌面开发版**提供中文界面。[从源码构建](docs/wiki/installation.md#windows-桌面开发版)后，将 `starscode.exe` 与 `starscode-desktop.exe` 放在同一目录，沿用已有的 `STARSCODE_HOME` 配置。连接后点“本机 Core”查看 IPC 版本、实例 ID 和已协商能力。若 Core 随后退出，先用同一配置启动 TUI，再点“重新连接”。
+### Windows 桌面版
+
+当前可[从源码构建](docs/wiki/installation.md#windows-桌面开发版) **Windows x64 未签名候选包** `starscode-desktop_<Version>_windows_amd64_unsigned.exe`。请确认来源并核对打包脚本输出的 SHA-256。若某个 Release 提供桌面包，请核对同版本 `checksums.txt`。哈希不能证明发布者身份。
+
+[安装器](docs/wiki/installation.md#windows-桌面安装包)复用已有的 WebView2 Runtime。缺少时，经你确认才从微软在线下载并验证引导程序的签名，再安装运行时。断网或失败时，请恢复网络或先从微软安装 Evergreen WebView2 Runtime，再重跑完整安装包。
+
+安装器只为当前用户安装到 `%LOCALAPPDATA%\Programs\StarsCode Desktop`，不修改 `PATH` 或配置，不自动启动应用或 Core，可与独立 CLI 共存。沿用 `STARSCODE_HOME`（默认 `%USERPROFILE%\.starscode`）。首次使用时在安装目录执行 `.\starscode.exe config validate`，按[配置与启动](docs/wiki/installation.md#配置与启动)补齐配置后，从开始菜单打开 **StarsCode Desktop**。
+
+[手工升级或卸载](docs/wiki/installation.md#手工升级与卸载)前，先处理待项、让活动轮结束，退出桌面端、TUI 和 CLI，等待 Core 正常退出。升级请运行新版完整安装包。若文件占用或替换失败，请排除原因后重跑完整包，切勿单换程序。卸载保留配置、凭据和会话。
+
+桌面端冷启动 Core 时要求同目录的 `starscode.exe` 与构建时嵌入的 SHA-256 匹配。连接已有 Core 时只核验本机身份并协商 IPC 1.7 能力，不检查产品版本。连接后点“本机 Core”查看 IPC 版本、实例 ID 和已协商能力。若 Core 随后退出，先用同一配置启动 TUI，再点“重新连接”。
 
 输入工作区绝对路径，从“最近线程”选择一项或手输树 ID，即可[查看任务树](docs/wiki/installation.md#查看线程与任务树)。窗口实时更新父子任务状态、待处理的审批与提问，以及根任务的回复、思考和工具记录。
 

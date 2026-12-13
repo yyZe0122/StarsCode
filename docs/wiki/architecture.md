@@ -645,7 +645,13 @@ Windows 首个管道实例决定独占监听权。监听器先创建并登记后
 
 ### Windows 桌面桥
 
-[桌面开发版](installation.md#windows-桌面开发版)的 TypeScript [主窗口](../../desktop/ui/src/main.ts)调用 `connection_state`，通过 `connection_changed` 接收状态。Rust 在发送 `hello` 前核对管道所有者、DACL 和服务端进程令牌。身份校验失败时停止连接，不启动新进程。每次连接都按[能力表](#本机-ipc-线协议)协商 IPC 1.7，以本次 `hello_ack` 为准。`latest_root` 仅显示协商结果，没有对应的桌面命令。[端点与启动](../../desktop/src-tauri/src/endpoint.rs) · [握手校验](../../desktop/src-tauri/src/wire.rs)
+[Windows 桌面端](installation.md#windows-桌面安装包)的 TypeScript [主窗口](../../desktop/ui/src/main.ts)调用 `connection_state`，通过 `connection_changed` 接收状态。Rust 在发送 `hello` 前核对管道所有者、DACL 和服务端进程令牌。身份校验失败时停止连接，不启动新进程。每次连接都按[能力表](#本机-ipc-线协议)协商 IPC 1.7，以本次 `hello_ack` 为准。`latest_root` 仅显示协商结果，没有对应的桌面命令。已有 Core 即使由独立 CLI 启动，也只核验本机身份与协议能力，不比对产品版本或可执行文件哈希。[身份核验](../../desktop/src-tauri/src/endpoint/identity.rs) · [握手校验](../../desktop/src-tauri/src/wire.rs)
+
+[配对构建](../../scripts/build-desktop.ps1)从同一干净提交生成 Windows x64 的两个程序。脚本将版本、提交和提交时间写入 Go 程序，计算最终 `starscode.exe` 的 SHA-256，编译桌面程序时把这个摘要嵌入 Rust。嵌入窗口的前端产物限于 `index.html` 及其引用的本地 JS 和 CSS。[打包脚本](../../scripts/package-desktop.ps1)用 7-Zip 静态解包核对文件清单、程序架构、版本和配对摘要。哈希用于识别混装或文件变化，不能证明发布者身份。[桌面构建说明](installation.md#windows-桌面开发版)
+
+首次握手成功前，只有打开管道返回 `ERROR_FILE_NOT_FOUND` 才会触发冷启动。同一进程内同一端点共享一次尝试和 10 秒预算。管道忙时限时重拨，拒绝访问或身份不符直接失败。启动前只读检查配置，优先打开 `agent.local.json`，缺失时才尝试 `agent.json`，要求是可读普通文件。校验前后都重新拨号，其他客户端已启动 Core 时直接连接。[端点与启动](../../desktop/src-tauri/src/endpoint.rs)
+
+原生窗口从自身路径确定同目录的 `starscode.exe`。Rust 要求文件为普通文件且不是重解析点，读取并核对 SHA-256，保持禁止写入和删除共享的文件句柄直到创建进程。文件或内嵌摘要缺失、哈希不符时禁止拉起。没有前端指定路径、`PATH` 搜索、工作区查找或下载回退。校验通过才以独立进程组脱离终端运行 `starscode.exe core serve --config-dir <规范配置目录>`。首次握手成功后，同一页面断线恢复只拨已有端点。[窗口入口](../../desktop/src-tauri/src/desktop.rs) · [连接与恢复](../../desktop/src-tauri/src/bridge.rs)
 
 Tauri 2 仅授权 Windows `main` 窗口内的本地页面使用下列 14 个类型化应用命令。远程页面无授权。桥不开放通用 Shell、文件或环境变量读写、配置原文、管道句柄或任意 IPC 方法转发。轮次执行、审批与存储由 Go Core 负责。[原生窗口与命令注册](../../desktop/src-tauri/src/desktop.rs) · [命令清单](../../desktop/src-tauri/build.rs) · [窗口权限](../../desktop/src-tauri/capabilities/main.json) · [TypeScript 接口](../../desktop/ui/src/bridge.ts)
 

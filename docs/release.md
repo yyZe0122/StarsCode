@@ -2,9 +2,7 @@
 
 [scripts/publish-release.sh](../scripts/publish-release.sh) is the publishing entry point. The [PowerShell wrapper](../scripts/publish-release.ps1) delegates to it. The script locates its own checkout, uses the current OS account and never changes Git identity.
 
-Publishing uses **GitHub Actions**: the local command validates the committed release, creates an annotated tag and atomically pushes main plus that tag. The [Release workflow](../.github/workflows/release.yml) builds and uploads through the same script. Only the workflow uploads, so local and Actions publishers cannot race.
-
-This public repository uses the standard ubuntu-latest runner, whose execution is free for public repositories under [GitHub's current runner policy](https://docs.github.com/en/actions/reference/runners/github-hosted-runners). GoReleaser's open-source distribution is used. No paid runner or GoReleaser Pro feature is configured.
+The local command validates the committed release, creates an annotated tag if needed and atomically pushes `main` plus that tag. The [Release workflow](../.github/workflows/release.yml) builds the Windows desktop installer and six Go archives for one GitHub Release. Only the Ubuntu job publishes, using the same script and open-source GoReleaser.
 
 ## Prepare and publish
 
@@ -22,7 +20,9 @@ Describe the user-visible changes and any migration requirements.
 
 ## Assets
 
-Linux/macOS/Windows, amd64 and arm64: starscode archives and checksums.txt.
+Six CLI/TUI archives cover Linux, macOS and Windows on amd64 and arm64.
+The Windows x64 desktop installer is unsigned and installs for the current user.
+Use checksums.txt to verify all seven downloads.
 ~~~
 
 Windows needs Git for Windows, including Git Bash, and working Git push credentials. The PowerShell wrapper locates Git Bash even when Git was installed through Scoop. Normal publishing does not require local Go, make, GoReleaser, gh, administrator privileges or a manually supplied upload token.
@@ -53,17 +53,31 @@ Do not put [skip ci], [ci skip], [skip actions], [actions skip], [no ci] or skip
 | Format check and vet; no tests | make lint | ./scripts/dev.ps1 -Action lint |
 | Format check, vet and tests, when requested | make check | ./scripts/dev.ps1 -Action check |
 | Validate committed release inputs only | bash scripts/publish-release.sh vX.Y.Z --check | ./scripts/publish-release.ps1 vX.Y.Z -Check |
-| Build snapshot archives without publishing | bash scripts/publish-release.sh --snapshot-only | ./scripts/publish-release.ps1 -SnapshotOnly |
+| Build Go-only snapshot archives without publishing | bash scripts/publish-release.sh --snapshot-only | ./scripts/publish-release.ps1 -SnapshotOnly |
 
-Snapshot mode needs Go 1.26+ and GoReleaser v2. It accepts a dirty checkout, does not need versioned notes, and replaces the generated dist/ directory. Its version comes from the current Git state; omit the version argument. GORELEASER_PARALLELISM controls build parallelism and defaults to 1.
+Snapshot mode needs Go 1.26+ and GoReleaser v2. It accepts a dirty checkout, does not need versioned notes, and replaces the generated `dist/` directory. Omit the version argument to use the current Git state. `GORELEASER_PARALLELISM` defaults to 1. Snapshot checksums cover only the six Go archives. This mode neither builds nor requires a desktop installer.
 
-The Release workflow checks notes, dependency hashes, module consistency, formatting, vet, tests, script syntax and GoReleaser configuration before publishing. Its GoReleaser version is pinned in the workflow. General CI runs for branch pushes and pull requests; a tag uses the Release workflow instead of duplicating general CI.
+To build a local **unsigned Windows x64 candidate**, use a clean checkout with Git, Go 1.26+, Rust MSVC, the Visual Studio C++ build tools and Windows SDK, Node.js and npm. Put NSIS 3.13 (`makensis.exe`) and 7-Zip (`7z.exe`) on the build shell's `PATH`. Run these commands from the repository root in PowerShell.
+
+~~~powershell
+npm --prefix desktop/ui ci
+.\scripts\package-desktop.ps1
+~~~
+
+[Packaging](../scripts/package-desktop.ps1) calls the [paired build](../scripts/build-desktop.ps1) with the npm and Cargo lockfiles, then inspects the NSIS contents with 7-Zip without running the installer. It writes `desktop/src-tauri/target/installer/starscode-desktop_<Version>_windows_amd64_unsigned.exe` and prints its SHA-256. Without `-Tag`, the version is the desktop Cargo version followed by `-candidate.g` and the first 12 hex digits of the commit. For a tagged build, pass an existing tag pointing at `HEAD`. For example, `-Tag v1.2.3-rc.1` keeps the full `1.2.3-rc.1` version. A local build does not install or publish the app.
+
+## Release workflow
+
+Both jobs check the release inputs against the tag. General CI runs on branch pushes and pull requests.
+
+1. **Build on Windows** (`desktop`, `windows-latest`, `contents: read`). The job installs locked frontend dependencies with Node.js 24, selects stable x64 Rust MSVC and verifies the NSIS 3.13 archive digest. It runs `package-desktop.ps1 -Tag` with the workflow tag, checks the exact installer name and nonzero size, and uploads the installer as a workflow artifact. It passes the artifact ID and the installer's SHA-256 to the next job.
+2. **Publish on Ubuntu** (`release`, `ubuntu-latest`, `contents: write`). This job depends on `desktop`. It checks Go dependencies, module consistency, formatting, vet, tests, script syntax and the GoReleaser v2.18.3 configuration. It downloads the artifact by ID into `.cache/release-desktop/`, outside the `dist/` directory cleaned by GoReleaser, then calls `publish-release.sh` with the tag and `--ci-publish`. The script requires exactly one nonempty regular installer file with the expected name and Windows job digest. Missing, extra, misnamed or mismatched files stop publication.
 
 Coding agents must run or add tests only when explicitly requested. The workflow's configured checks do not authorize running tests locally.
 
 ## Assets and authentication
 
-GoReleaser builds only cmd/starscode with CGO_ENABLED=0:
+The eight expected Release assets are listed below. `VERSION` omits the leading `v` and retains any prerelease suffix.
 
 ~~~text
 starscode_VERSION_linux_amd64.tar.gz
@@ -72,14 +86,17 @@ starscode_VERSION_darwin_amd64.tar.gz
 starscode_VERSION_darwin_arm64.tar.gz
 starscode_VERSION_windows_amd64.zip
 starscode_VERSION_windows_arm64.zip
+starscode-desktop_VERSION_windows_amd64_unsigned.exe
 checksums.txt
 ~~~
 
-Each archive contains starscode (or starscode.exe), both READMEs, LICENSE, config example/schema and user installers. Snapshot/build output stays ignored under dist/ and bin/. Archives use an explicit file list so local configs, data, caches and private release plans are not packaged.
+[GoReleaser](../.goreleaser.yaml) builds `cmd/starscode` with `CGO_ENABLED=0`. Each Go archive contains `starscode` (or `starscode.exe`), both READMEs, LICENSE, the config example and schema, and user installers. The separate [NSIS installer](../packaging/windows/desktop.nsi) includes the paired x64 desktop and Go executables, LICENSE and setup components. It leaves `PATH` and user data intact. Users upgrade manually with the complete installer. [Installation and WebView2 requirements](wiki/installation.md#windows-桌面安装包)
+
+One `checksums.txt` lists exactly seven SHA-256 digests, one for each Go archive and one for the unsigned installer. Before creating the release, GoReleaser's header template compares the generated list with the Windows digest and the hashes of all six nonempty archives. A mismatch stops publication. Checksums verify file integrity and cannot authenticate the publisher.
 
 The workflow uses its automatic GITHUB_TOKEN with contents write permission for this repository's Release. Local Git push access is separate; a credential used to push workflow changes must also allow those changes.
 
-Homebrew Cask and Scoop updates are optional. To enable them, configure the repository's Actions secret PACKAGE_GITHUB_TOKEN with Contents write access to both yyZe0122/homebrew-tap and yyZe0122/scoop-bucket. Without that secret, GoReleaser skips those two uploads and still publishes the GitHub archives. It never reuses the repository-scoped GITHUB_TOKEN for other repositories. Tags with a prerelease suffix also skip package updates.
+Homebrew Cask and Scoop updates are optional and cover only the standalone Go executable. To enable them, configure the repository's Actions secret PACKAGE_GITHUB_TOKEN with Contents write access to both yyZe0122/homebrew-tap and yyZe0122/scoop-bucket. Without that secret, GoReleaser skips those two uploads and still publishes the GitHub Release assets. It never reuses the repository-scoped GITHUB_TOKEN for other repositories. Tags with a prerelease suffix also skip package updates.
 
 To configure automatic package updates:
 
@@ -90,13 +107,13 @@ To configure automatic package updates:
 
 The package files are Casks/starscode.rb in homebrew-tap and starscode.json in scoop-bucket. After a stable release, verify their version, asset URLs and hashes against that release's checksums.txt before announcing package-manager availability. Adding the secret alone does not update an already published package; do not rerun a completed release just to change package metadata.
 
-Plain vX.Y.Z tags publish as stable GitHub releases; tags with a prerelease suffix such as -rc.1 publish as prereleases. The script passes the exact versioned file as release notes and verifies the uploaded body and all seven nonempty assets. Installers verify SHA-256 before copying and preserve existing configuration; see [installation](wiki/installation.md).
+Plain `vX.Y.Z` tags publish as stable GitHub releases. Tags with a suffix such as `-rc.1` publish as prereleases. The script supplies the committed versioned notes as the release body. After publication it reads the body back, downloads and compares `checksums.txt` byte for byte, and checks that the release is no longer a draft. It requires exactly eight nonempty assets in the uploaded state and verifies their names and GitHub-reported SHA-256 digests, including the digest of `checksums.txt` itself.
 
 ## Failure and retry
 
 - A failed atomic push leaves the remote main and tag unchanged by that push. A new local tag may remain; after fixing access or branch divergence, retry only if it still points at the reviewed HEAD.
 - Once a remote tag exists, the script refuses to push it again. Open [Release workflow runs](https://github.com/yyZe0122/StarsCode/actions/workflows/release.yml) and rerun the failed job for that tag. Re-pushing an unchanged tag does not start another run.
 - Workflow retries use the code and notes at the original tag. Code changes need a new version. No force-tag or tag-deletion option is provided.
-- Release and package uploads are not one transaction. A failure may leave partial remote results; inspect the job and release before retrying. GitHub release immutability or other repository policies may prevent replacing published assets.
+- **A failed readback cannot retract a published release.** Release and package uploads are separate operations. Inspect the job, public release, assets and any package updates before retrying. A failed run can leave partial or already public results. GitHub release immutability or other repository policies may prevent replacing published assets.
 
 Keep personal plans, unpublished notes, temporary files and backups under .cache/. Existing local helpers there are not the supported publishing entry point. Never commit tokens or real configs. Root env, agent.json, .starscode/, .yunmengze/, sessions/ and legacy database files are ignored. Keep sanitized config examples under configs/.

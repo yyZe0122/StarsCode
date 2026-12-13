@@ -1,6 +1,6 @@
 # 安装与启动
 
-从 [Releases](https://github.com/yyZe0122/StarsCode/releases) 下载对应平台的包，核对同版本 `checksums.txt`，解压并把程序目录加入 `PATH`。以下发布包的入口是 `starscode`（Windows 为 `starscode.exe`）。
+使用中文桌面窗口请看 [Windows 桌面安装包](#windows-桌面安装包)。只需 CLI 和 TUI 时，从 [Releases](https://github.com/yyZe0122/StarsCode/releases) 下载下表中的 Go 压缩包，核对同版本 `checksums.txt`，解压并把程序目录加入 `PATH`。入口是 `starscode`（Windows 为 `starscode.exe`）。
 
 | 平台 | 架构 | 包名（VERSION 不含 v） |
 | --- | --- | --- |
@@ -34,7 +34,7 @@ starscode version
 
 ## 从源码构建
 
-需要 Go 1.26+，构建使用 `CGO_ENABLED=0`。在仓库根目录执行：
+单独构建 CLI、TUI 和 Core 需要 Go 1.26+，构建使用 `CGO_ENABLED=0`。桌面程序及其配套 Core 请按[桌面构建步骤](#windows-桌面开发版)一同生成。下表命令在仓库根目录执行。
 
 | 操作 | Linux / macOS（需要 make） | Windows PowerShell |
 | --- | --- | --- |
@@ -43,31 +43,66 @@ starscode version
 | 构建并安装 | `make install` | `./scripts/dev.ps1 -Action install` |
 | 卸载程序 | `make uninstall` | `./scripts/dev.ps1 -Action uninstall` |
 
-源码安装只提示 PATH。Unix 默认安装到 `~/.local/bin`，支持 `PREFIX` / `BINDIR`。Windows 支持 `-InstallDir` / `STARSCODE_INSTALL_DIR`，默认目录见下表。卸载保留配置目录及其中的会话数据。
+源码安装只提示 PATH。Unix 默认安装到 `~/.local/bin`，支持 `PREFIX` / `BINDIR`。Windows 支持 `-InstallDir` / `STARSCODE_INSTALL_DIR`，默认目录见[独立 Go 程序安装器](#下载发布包的安装器)。卸载保留配置目录及其中的会话数据。
 
 源码：[Makefile](../../Makefile)、[dev.ps1](../../scripts/dev.ps1)。
 
-### Windows 桌面开发版
+## Windows 桌面安装包
 
-中文桌面窗口可连接本机 Core，新建或续接线程、跟随任务进度、逐项审批和回答问题、请求取消整轮和确认交接。除 Go 1.26+ 外，还需 Rust（MSVC 工具链）、Visual Studio C++ 构建工具、Windows SDK、Node.js（`^20.19.0 || >=22.12.0`）和 npm。运行窗口需要 WebView2 Runtime。在仓库根目录打开 PowerShell，使用项目本地 Tauri 2 CLI 构建。以下命令不生成安装包。
+当前可[从源码生成](#windows-桌面开发版) **Windows x64（amd64）未签名候选包**，文件名为 `starscode-desktop_<Version>_windows_amd64_unsigned.exe`。只运行来源可信的完整安装包。在 PowerShell 中将下例文件名替换为实际文件名。使用本地候选包时，核对打包脚本输出的 SHA-256。若某个 Release 提供桌面包，核对该版本 `checksums.txt` 中的同名项。摘要不符就停止。哈希可以检查文件是否一致，不能证明发布者身份。
 
 ```powershell
-Push-Location desktop
-npm --prefix ui ci
-.\ui\node_modules\.bin\tauri.cmd build --no-bundle
-Pop-Location
-
-$env:CGO_ENABLED = '0'
-go build -trimpath -o desktop/src-tauri/target/release/starscode.exe ./cmd/starscode
+Get-FileHash -LiteralPath '.\安装包文件名.exe' -Algorithm SHA256
 ```
 
-默认输出目录为 `desktop/src-tauri/target/release/`。请将 `starscode-desktop.exe` 和 `starscode.exe` 放在一起，桌面程序不会从 `PATH` 查找 Core。
+1. 先处理待审批和待回答事项，让活动轮结束。退出桌面端、TUI 和 CLI，等待本机 Core 正常退出。关窗不会取消活动轮。持久 Core 连续空闲 60 秒后开始关停。[Core 生命周期](architecture.md#core-生命周期)
+2. 用当前用户运行 NSIS 安装包，确认版本和固定目录 `%LOCALAPPDATA%\Programs\StarsCode Desktop`。产品安装无需提权，不能改选目录。
+3. 已有 Microsoft Edge WebView2 Runtime 时直接复用。缺少时，确认后安装器才会从微软在线下载引导程序，验证微软签名，执行安装并重新检测。取消会中止安装。安装包不含离线运行时。断网、下载、验签、安装或复检失败时，请恢复网络或先通过微软官方渠道安装 Evergreen WebView2 Runtime，再重跑完整安装包。
+4. 安装器将 `starscode-desktop.exe` 和配套的 `starscode.exe` 放在一起，在当前用户的开始菜单创建 **StarsCode Desktop** 快捷方式。它不改 `PATH`，不写入配置，也不自动启动应用或 Core。独立 CLI 可在原目录共存，仍按原渠道更新。
 
-桌面程序使用已有的 `STARSCODE_HOME` 目录（默认 `~/.starscode`）。按需启动 Core 还要求目录中有可读的 `agent.local.json` 或 `agent.json`，前者优先。没有配置时，先在输出目录运行 `.\starscode.exe config validate` 并按[首次启动](#首次启动)说明完成配置。
+### 配置与启动
 
-在输出目录运行 `.\starscode-desktop.exe`。浏览器直接打开 HTML 无法连接 Core。
+桌面端使用已有的 `STARSCODE_HOME` 目录，默认是 `%USERPROFILE%\.starscode`。按需启动 Core 要求其中有可读的普通文件 `agent.local.json` 或 `agent.json`，前者优先。首次使用可在 PowerShell 运行随包程序创建缺失的模板，按[首次启动](#首次启动)补齐配置与密钥后再执行同一命令。
 
-- **首次连接**时，窗口先连接已有的本机 Core。仅在管道不存在时才尝试启动同目录的 `starscode.exe`。握手成功后点顶部“本机 Core”查看 IPC 版本、实例 ID 和已协商能力。握手不检查模型凭据，也不调用模型。
+```powershell
+& "$env:LOCALAPPDATA\Programs\StarsCode Desktop\starscode.exe" config validate
+```
+
+从开始菜单打开 **StarsCode Desktop**。如果只在当前 PowerShell 设置了 `$env:STARSCODE_HOME`，请在该终端执行 `& "$env:LOCALAPPDATA\Programs\StarsCode Desktop\starscode-desktop.exe"`，确保三端使用同一目录。下文示例中的 `.\starscode.exe` 从安装目录或配对构建的输出目录执行。[连接与操作](#桌面连接与操作)
+
+### 手工升级与卸载
+
+- **升级**前按上面的步骤退出三端，等待活动轮和 Core 正常结束，备份整个配置目录，再手工运行新版完整安装包。不要单换其中一个程序，也不要把独立 CLI 复制到桌面目录。
+- **安装或替换失败**时，安装器不会强杀进程。先别启动残留程序。检查文件占用、目录权限和可用空间。遇到目录、快捷方式或注册信息冲突时，先核对并保留已有文件。排除问题后重新运行完整安装包。
+- **卸载**前同样退出三端并等待 Core 正常结束。通过 Windows 的“已安装的应用”卸载 **StarsCode Desktop**，也可运行安装目录中的 `Uninstall.exe`。卸载仅移除本产品文件、开始菜单快捷方式和卸载注册项。配置、凭据、会话、其他文件、独立 CLI 和 WebView2 均保留。
+
+[NSIS 安装与卸载](../../packaging/windows/desktop.nsi) · [WebView2 引导](../../packaging/windows/webview2.ps1)
+
+### Windows 桌面开发版
+
+在 Windows x64 准备 Git、Go 1.26+、Rust 稳定版（`x86_64-pc-windows-msvc`）、Visual Studio C++ 构建工具、Windows SDK、Node.js（`^20.19.0 || >=22.12.0`）和 npm。制作安装包还需要将 NSIS 3.13 的 `makensis.exe` 和 7-Zip 的 `7z.exe` 加入构建环境的 `PATH`。
+
+在干净的 Git 仓库根目录打开 PowerShell。构建前后须保持同一提交，`git status` 不应列出改动或新文件，Git 也不能跟踪匹配忽略规则的文件。先按 [npm 锁文件](../../desktop/ui/package-lock.json) 安装前端依赖，再从下表选择一条命令。两个脚本都核对本地依赖版本，并按 [Cargo.lock](../../desktop/src-tauri/Cargo.lock) 使用 `cargo build --locked`。
+
+```powershell
+npm --prefix desktop/ui ci
+```
+
+| 目标 | PowerShell 命令 | 输出 |
+| --- | --- | --- |
+| 只构建配对程序 | `.\scripts\build-desktop.ps1` | `desktop/src-tauri/target/release/` 下的 `starscode.exe` 和 `starscode-desktop.exe` |
+| 构建配对程序并打包 | `.\scripts\package-desktop.ps1` | 在上述程序之外生成 `desktop/src-tauri/target/installer/starscode-desktop_<Version>_windows_amd64_unsigned.exe`，静态解包核对后输出安装包 SHA-256 |
+
+两条命令省略 `-Tag` 时，版本为 [Cargo.toml](../../desktop/src-tauri/Cargo.toml) 中的基础版本加 `-candidate.g` 和提交哈希的前 12 位。也可传入指向当前 `HEAD` 的已有标签，例如 `-Tag v1.2.3-rc.1` 对应 `1.2.3-rc.1`，只去掉开头的 `v`。
+
+直接运行开发版需要 WebView2 Runtime。在配对输出目录运行 `.\starscode.exe config validate`，按[首次启动](#首次启动)完成配置后运行 `.\starscode-desktop.exe`。单独编译桌面程序再手动放入 Go 程序无法补上构建时的配对信息。浏览器直接打开 HTML 无法连接 Core。
+
+[配对构建](../../scripts/build-desktop.ps1) · [桌面打包](../../scripts/package-desktop.ps1)
+
+### 桌面连接与操作
+
+- **已有 Core** 时，窗口核验本机管道与进程身份，协商 IPC 1.7 及能力，不比较运行中 Core 的产品版本或文件哈希。握手成功后点顶部“本机 Core”查看 IPC 版本、实例 ID 和已协商能力。握手不检查模型凭据，也不调用模型。
+- **冷启动**仅在首次连接阶段找不到管道时尝试。桌面端核对同目录 `starscode.exe` 的 SHA-256 与构建时嵌入的值。程序缺失、缺少配对信息或哈希不符时拒绝启动，不从 `PATH` 或工作区找替代品，也不下载 Core。请重装完整包或重新配对构建。
 - **跟随中断**时，窗口暂停更新。断线期间可以编辑草稿，不能发送、取消或应答待项。桌面桥会尝试重连，同一 Core 实例可从上次确认的位置继续跟随，实例 ID 变化时窗口会重新读取所选线程。若恢复失败，提示中的树 ID 和轮次 ID 是上次核实的值，请先在其他端核实当前状态。
 - **显示“未连接”**时，查看错误信息，点“重新连接”重试。首次握手成功前仍可按需启动 Core。成功后，同一页面只重连已有端点。若提示 `not_running`，先用同一配置运行 `.\starscode.exe tui`，再点“重新连接”。
 
@@ -144,7 +179,7 @@ go build -trimpath -o desktop/src-tauri/target/release/starscode.exe ./cmd/stars
 
 ## 下载发布包的安装器
 
-无需克隆仓库即可安装发布包。
+以下脚本只安装独立的 Go 程序，无需克隆仓库。桌面端请使用[完整安装包](#windows-桌面安装包)。
 
 Linux / macOS：
 
