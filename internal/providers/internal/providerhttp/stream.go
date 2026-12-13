@@ -58,7 +58,7 @@ func SSE(reader io.Reader, maximum int64, handle func(string, []byte) (bool, err
 		}
 	}
 	if err := scanner.Err(); err != nil {
-		return err
+		return bodyReadError(err)
 	}
 	if limited.N == 0 {
 		return errors.New("provider stream exceeds configured limit")
@@ -69,7 +69,7 @@ func SSE(reader io.Reader, maximum int64, handle func(string, []byte) (bool, err
 	return ErrStreamEOF
 }
 
-func StreamError(provider string, raw json.RawMessage) error {
+func StreamError(provider string, raw json.RawMessage, redact bool) error {
 	var detail struct {
 		Type    string `json:"type"`
 		Code    string `json:"code"`
@@ -91,7 +91,29 @@ func StreamError(provider string, raw json.RawMessage) error {
 	case detail.Type == "rate_limit_error" || detail.Code == "rate_limit_exceeded":
 		kind, retry = providerapi.ErrorRateLimited, true
 	}
-	return &providerapi.ProviderError{Provider: provider, Kind: kind, Retryable: retry, Err: errors.New(message)}
+	cause := errors.New(message)
+	if redact {
+		cause = RedactedDetail(cause, "provider stream failed")
+	}
+	return &providerapi.ProviderError{Provider: provider, Kind: kind, Retryable: retry, Err: cause}
+}
+
+// Finish reasons also become error text for incomplete turns and summaries.
+// Only project protocol constants. Callers still compare the original values.
+func FinishReason(reason string, redact bool) string {
+	if !redact {
+		return reason
+	}
+	switch reason {
+	case "", "stop", "tool_calls", "function_call", "length", "content_filter", "refusal",
+		"completed", "incomplete", "in_progress", "failed", "cancelled", "max_output_tokens",
+		"end_turn", "tool_use", "stop_sequence", "max_tokens", "model_context_window_exceeded", "pause_turn",
+		"STOP", "MAX_TOKENS", "SAFETY", "RECITATION", "MALFORMED_FUNCTION_CALL", "OTHER",
+		"BLOCKLIST", "PROHIBITED_CONTENT", "SPII", "LANGUAGE", "UNEXPECTED_TOOL_CALL":
+		return reason
+	default:
+		return "unknown"
+	}
 }
 
 func SetStream(body []byte) ([]byte, error) {

@@ -60,9 +60,13 @@ type Capabilities struct {
 	Effects             Permission
 	StrictPlan          bool
 	NeedsApprovalBridge bool
+	CanBeChild          bool
 	HostTasks           bool
 	NativeResume        bool
 	SupportsHandoff     bool
+	ImageInput          bool
+	ImageOutput         bool
+	VideoInput          bool
 }
 
 // Selection is the non-sensitive binding recorded for a committed turn.

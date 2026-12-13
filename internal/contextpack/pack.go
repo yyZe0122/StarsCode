@@ -53,10 +53,11 @@ func Pack(messages []providerapi.Message, opt PackOptions) PackResult {
 	}
 
 	out := RepairToolMessages(messages)
+	prefix := textPrefix(out)
 	var result PackResult
 
 	// L1: per-message body trim.
-	for i := range out {
+	for i := range prefix {
 		switch out[i].Role {
 		case providerapi.RoleTool:
 			before := out[i].Content
@@ -79,7 +80,7 @@ func Pack(messages []providerapi.Message, opt PackOptions) PackResult {
 	if opt.Budget.Known && result.EstimateTokens > opt.Budget.Tokens {
 		budget := opt.Budget.Tokens
 		// L2: clear older tool results if reclaim is worthwhile.
-		result.ClearedTools = clearOldToolResults(out, min(opt.ToolProtectTokens, budget/3), min(opt.ToolReclaimMin, budget/4))
+		result.ClearedTools = clearOldToolResults(prefix, min(opt.ToolProtectTokens, budget/3), min(opt.ToolReclaimMin, budget/4))
 		if result.ClearedTools > 0 {
 			result.EstimateTokens = EstimateMessages(out)
 		}
@@ -169,7 +170,7 @@ func dropOldestTurns(messages []providerapi.Message, budget, tokens int64, histo
 		start++
 	}
 	cut, dropped := start, 0
-	for tokens > budget && cut < len(messages) && messages[cut].Role == providerapi.RoleUser {
+	for tokens > budget && cut < len(messages) && messages[cut].Role == providerapi.RoleUser && messages[cut].Blocks == nil {
 		end := cut + 1
 		for end < len(messages) && messages[end].Role != providerapi.RoleUser {
 			end++

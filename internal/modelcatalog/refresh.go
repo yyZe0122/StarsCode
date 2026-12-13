@@ -1,10 +1,10 @@
 package modelcatalog
 
 import (
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 var errEmptyCatalog = errors.New("model catalog is empty")
@@ -28,92 +29,225 @@ var embedCount = sync.OnceValue(func() int {
 	return len(models)
 })
 
-// Init loads ConfigDir/cache/models.dev.json when it has at least as many
-// models as the embed, else embed. Network is never used here; Refresh is explicit.
-func Init(configDir string) {
+type CacheStatus uint8
+
+const (
+	CacheMissing CacheStatus = iota
+	CacheHit
+	CacheInvalid
+	CacheTooSmall
+	CacheReadFailed
+)
+
+// LoadObserver receives only the cache outcome and the number of entries
+// parsed from disk. It is never retained by the catalog.
+type LoadObserver func(status CacheStatus, count int)
+
+// Load reads one configuration directory's cache, falling back to the
+// embedded models. Refresh only affects subsequent loads.
+func Load(configDir string) Catalog {
+	return LoadWithObserver(configDir, nil)
+}
+
+// LoadWithObserver reports one cache attempt to the caller. Standalone
+// callers keep the original logging behavior when no observer is supplied.
+func LoadWithObserver(configDir string, observe LoadObserver) Catalog {
 	if strings.TrimSpace(configDir) == "" {
-		return
+		return Catalog{}
+	}
+	fallback := func(status CacheStatus) Catalog {
+		if observe != nil {
+			observe(status, 0)
+		}
+		return Catalog{}
 	}
 	file, err := os.Open(cachePath(configDir))
+	if errors.Is(err, os.ErrNotExist) {
+		return fallback(CacheMissing)
+	}
 	if err != nil {
-		return
+		return fallback(CacheReadFailed)
 	}
 	defer file.Close()
 	raw, err := io.ReadAll(io.LimitReader(file, maxCatalogBytes+1))
-	if err != nil || len(raw) == 0 || int64(len(raw)) > maxCatalogBytes {
-		return
+	if err != nil {
+		return fallback(CacheReadFailed)
+	}
+	if len(raw) == 0 || int64(len(raw)) > maxCatalogBytes {
+		return fallback(CacheInvalid)
+	}
+	if observe == nil {
+		observe = logLoad
 	}
 	c, err := parse(raw)
 	if err != nil || len(c.all) == 0 {
-		slog.Warn("model catalog cache ignored", "component", "modelcatalog", "operation", "init", "result", "warning", "error", err)
-		return
+		observe(CacheInvalid, 0)
+		return Catalog{}
 	}
-	embedN := embedCount()
-	if len(c.all) < embedN {
-		slog.Warn("model catalog cache older than embed, ignored", "component", "modelcatalog", "operation", "init", "result", "warning", "cache", len(c.all), "embed", embedN)
-		return
+	if len(c.all) < embedCount() {
+		observe(CacheTooSmall, len(c.all))
+		return Catalog{}
 	}
-	swap(c)
-	slog.Info("model catalog loaded from cache", "component", "modelcatalog", "operation", "init", "result", "succeeded", "models", len(c.all))
+	observe(CacheHit, len(c.all))
+	return Catalog{index: c}
 }
 
-// Refresh fetches models.json and writes ConfigDir/cache when the body parses.
-func Refresh(ctx context.Context, configDir string) error {
-	timeout := defaultRefreshTimeout
-	if deadline, ok := ctx.Deadline(); ok {
-		timeout = time.Until(deadline)
-		if timeout <= 0 {
-			return ctx.Err()
-		}
+func logLoad(status CacheStatus, count int) {
+	switch status {
+	case CacheInvalid:
+		slog.Warn("model catalog cache ignored", "component", "modelcatalog", "operation", "init", "result", "warning")
+	case CacheTooSmall:
+		slog.Warn("model catalog cache older than embed, ignored", "component", "modelcatalog", "operation", "init", "result", "warning", "cache", count, "embed", embedCount())
+	case CacheHit:
+		slog.Info("model catalog loaded from cache", "component", "modelcatalog", "operation", "init", "result", "succeeded", "models", count)
 	}
-	reqCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, SourceURL, nil)
+}
+
+type RefreshResult struct {
+	ModelCount   int    `json:"model_count"`
+	Cache        string `json:"cache"`
+	EffectiveFor string `json:"effective_for"`
+	Reason       string `json:"reason,omitempty"`
+}
+
+// RefreshError is a fixed code, never a transport, filesystem or decoder error.
+type RefreshError string
+
+func (e RefreshError) Error() string { return string(e) }
+
+func refreshFailure(err error, fallback RefreshError) RefreshError {
+	switch {
+	case errors.Is(err, context.Canceled):
+		return "cancelled"
+	case errors.Is(err, context.DeadlineExceeded), os.IsTimeout(err):
+		return "deadline_exceeded"
+	}
+	return fallback
+}
+
+// Refresh publishes metadata for subsequent snapshots. A nil transport uses
+// http.DefaultTransport. The caller's deadline covers the entire operation.
+func Refresh(ctx context.Context, configDir string, transport http.RoundTripper) (RefreshResult, error) {
+	if _, ok := ctx.Deadline(); !ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, defaultRefreshTimeout)
+		defer cancel()
+	}
+	if err := ctx.Err(); err != nil {
+		return RefreshResult{}, refreshFailure(err, "cancelled")
+	}
+	raw, count, err := downloadCatalog(ctx, transport)
+	if stopped := ctx.Err(); stopped != nil {
+		return RefreshResult{}, refreshFailure(stopped, "cancelled")
+	}
 	if err != nil {
-		return err
+		return RefreshResult{}, err
+	}
+	result := RefreshResult{ModelCount: count, Cache: "unchanged", EffectiveFor: "none"}
+	if count < embedCount() {
+		result.Reason = "catalog_too_small"
+		return result, nil
+	}
+	if err := writeCache(ctx, configDir, raw); err != nil {
+		if stopped := ctx.Err(); stopped != nil {
+			return RefreshResult{}, refreshFailure(stopped, "cancelled")
+		}
+		result.Reason = "cache_write_failed"
+		return result, nil
+	}
+	return RefreshResult{ModelCount: count, Cache: "stored", EffectiveFor: "next_snapshot"}, nil
+}
+
+func downloadCatalog(ctx context.Context, transport http.RoundTripper) ([]byte, int, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, SourceURL, nil)
+	if err != nil {
+		return nil, 0, RefreshError("remote_unavailable")
 	}
 	req.Header.Set("User-Agent", "StarsCode/0")
-	client := &http.Client{
-		Timeout: timeout,
-		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
-			return errors.New("redirects are disabled")
-		},
+	if transport == nil {
+		transport = http.DefaultTransport
 	}
-	resp, err := client.Do(req)
+	// A single anonymous exchange. Never parse or follow Location.
+	resp, err := transport.RoundTrip(req)
 	if err != nil {
-		return err
+		return nil, 0, refreshFailure(err, "remote_unavailable")
+	}
+	if resp.Body == nil {
+		resp.Body = http.NoBody
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("models.dev status %d", resp.StatusCode)
+	if err := ctx.Err(); err != nil {
+		return nil, 0, refreshFailure(err, "cancelled")
 	}
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxCatalogBytes+1))
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		return nil, 0, RefreshError("redirect_blocked")
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, 0, RefreshError("remote_unavailable")
+	}
+	body := io.Reader(resp.Body)
+	// The default transport normally decompresses gzip itself.
+	switch strings.ToLower(resp.Header.Get("Content-Encoding")) {
+	case "", "identity":
+	case "gzip":
+		z, err := gzip.NewReader(body)
+		if err != nil {
+			return nil, 0, refreshFailure(err, "response_invalid")
+		}
+		defer z.Close()
+		body = z
+	default:
+		return nil, 0, RefreshError("response_invalid")
+	}
+	raw, err := io.ReadAll(io.LimitReader(body, maxCatalogBytes+1))
+	if len(raw) > maxCatalogBytes {
+		return nil, 0, RefreshError("response_too_large")
+	}
 	if err != nil {
-		return err
+		return nil, 0, refreshFailure(err, "response_invalid")
 	}
-	if int64(len(raw)) > maxCatalogBytes {
-		return fmt.Errorf("models.dev body exceeds %d bytes", maxCatalogBytes)
+	count := downloadedModelCount(raw)
+	if count == 0 {
+		return nil, 0, RefreshError("response_invalid")
 	}
-	c, err := parse(raw)
-	if err != nil {
-		return err
+	return raw, count, nil
+}
+
+// Check the downloaded entries before publication without building a lookup
+// index. An explicit zero window is valid, but a missing window is not.
+func downloadedModelCount(raw []byte) int {
+	var models map[string]struct {
+		ID    string `json:"id"`
+		Limit struct {
+			Context *int64 `json:"context"`
+			Output  int64  `json:"output"`
+		} `json:"limit"`
 	}
-	if len(c.all) == 0 {
-		return errEmptyCatalog
+	if !utf8.Valid(raw) || json.Unmarshal(raw, &models) != nil {
+		return 0
 	}
-	if err := writeCache(configDir, raw); err != nil {
-		slog.Warn("model catalog cache write failed", "component", "modelcatalog", "operation", "refresh", "result", "warning", "error", err)
+	ids := make(map[string]bool, len(models))
+	hasWindow := false
+	for key, m := range models {
+		id := trimLower(m.ID)
+		if strings.TrimSpace(key) == "" || strings.TrimSpace(id) == "" ||
+			m.Limit.Context == nil || *m.Limit.Context < 0 || m.Limit.Output < 0 {
+			return 0
+		}
+		hasWindow = hasWindow || *m.Limit.Context > 0
+		ids[id] = true
 	}
-	swap(c)
-	slog.Info("model catalog refreshed", "component", "modelcatalog", "operation", "refresh", "result", "succeeded", "models", len(c.all))
-	return nil
+	if !hasWindow {
+		return 0
+	}
+	return len(ids)
 }
 
 func cachePath(configDir string) string {
 	return filepath.Join(configDir, CacheDirName, CacheFilename)
 }
 
-func writeCache(configDir string, raw []byte) error {
+func writeCache(ctx context.Context, configDir string, raw []byte) error {
 	if strings.TrimSpace(configDir) == "" {
 		return errors.New("config directory is required")
 	}
@@ -121,32 +255,25 @@ func writeCache(configDir string, raw []byte) error {
 	if err := os.MkdirAll(dir, 0o750); err != nil {
 		return err
 	}
-	path := filepath.Join(dir, CacheFilename)
+	path := cachePath(configDir)
 	tmp, err := os.CreateTemp(dir, ".models.dev-*.tmp")
 	if err != nil {
 		return err
 	}
-	tmpName := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpName)
-		}
-	}()
-	if _, err := tmp.Write(raw); err != nil {
-		_ = tmp.Close()
+	defer os.Remove(tmp.Name())
+	if _, err = tmp.Write(raw); err == nil {
+		err = tmp.Sync()
+	}
+	if closeErr := tmp.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
 		return err
 	}
-	if err := tmp.Chmod(0o600); err != nil {
-		_ = tmp.Close()
+	// Rename is the publication point. Never downgrade a completed replacement
+	// to a cancellation if the caller disconnects after this check.
+	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(tmpName, path); err != nil {
-		return err
-	}
-	cleanup = false
-	return nil
+	return os.Rename(tmp.Name(), path)
 }

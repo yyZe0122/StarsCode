@@ -1,0 +1,199 @@
+package providerconfig
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"net/url"
+	"strings"
+
+	"github.com/yyZe0122/starscode/v2/internal/driver"
+)
+
+// Only these fields may cross the management boundary. In particular neither
+// Provider nor Resolved is an editable projection.
+type ProviderView struct {
+	ID         string            `json:"id"`
+	Driver     string            `json:"driver,omitempty"`
+	Executable string            `json:"executable,omitempty"`
+	ACPProfile string            `json:"acp_profile,omitempty"`
+	Env        map[string]string `json:"env,omitempty"`
+	Type       string            `json:"type,omitempty"`
+	Protocol   string            `json:"protocol,omitempty"`
+	Options    *OptionsView      `json:"options,omitempty"`
+}
+
+type OptionsView struct {
+	BaseURL          string                    `json:"baseURL"`
+	CompletionPath   string                    `json:"completionPath,omitempty"`
+	URLRedacted      bool                      `json:"url_redacted"`
+	ResponseFormat   string                    `json:"responseFormat,omitempty"`
+	AnthropicVersion string                    `json:"anthropicVersion,omitempty"`
+	APIKey           CredentialView            `json:"apiKey"`
+	Headers          map[string]CredentialView `json:"headers,omitempty"`
+}
+
+type Diagnostic struct {
+	File   string `json:"file"`
+	Code   string `json:"code"`
+	Offset int64  `json:"offset,omitempty"`
+}
+
+type Inspection struct {
+	State      string            `json:"state"`
+	Main       string            `json:"main"`
+	Models     map[string]string `json:"models,omitempty"`
+	Provider   *ProviderView     `json:"provider,omitempty"`
+	Model      *Model            `json:"model,omitempty"`
+	Diagnostic *Diagnostic       `json:"diagnostic,omitempty"`
+}
+
+func displayURL(raw string) (string, bool) {
+	if raw == "" {
+		return "", false
+	}
+	parsed, err := url.Parse(raw)
+	if err != nil || strings.Contains(raw, "{file:") {
+		return "", true
+	}
+	if parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" || parsed.Opaque != "" {
+		if parsed.Hostname() != "" && (parsed.Scheme == "http" || parsed.Scheme == "https") {
+			return parsed.Scheme + "://" + parsed.Host, true
+		}
+		return "", true
+	}
+	return raw, false
+}
+
+func (in Inputs) Inspect(id, key string) Inspection {
+	if in.Active == "" {
+		return Inspection{State: "missing"}
+	}
+	doc, pos, err := decodeObject(in.config)
+	if err != nil {
+		code := "invalid_json"
+		if errors.Is(err, errDuplicate) {
+			code = "duplicate_key"
+		}
+		return Inspection{State: "invalid", Diagnostic: &Diagnostic{in.Active, code, pos}}
+	}
+	env, envErr := parseEnv(bytes.NewReader(in.env), EnvFilename)
+	f, err := in.checkedFile(doc, in.config, nil)
+	view := Inspection{State: "editable"}
+	if err != nil {
+		view.State = "invalid"
+		view.Diagnostic = &Diagnostic{File: in.Active, Code: "invalid_fields"}
+		// Keep uniquely addressable fields available while repairing a bad
+		// entry. Only a successfully decoded declaration can be projected.
+		f.Model, _ = doc["model"].(string)
+		f.Models = map[string]string{}
+		slots, _ := doc["models"].(Fields)
+		for role := range allowedModelRoles {
+			if ref, ok := slots[role].(string); ok {
+				f.Models[role] = ref
+			}
+		}
+		providers, _ := doc["provider"].(Fields)
+		if entry, ok := providers[id]; ok {
+			raw, _ := json.Marshal(Fields{id: entry})
+			_ = json.Unmarshal(raw, &f.Provider)
+		}
+	} else if envErr != nil {
+		view.State = "invalid"
+		view.Diagnostic = &Diagnostic{File: EnvFilename, Code: "invalid_env"}
+	}
+	view.Main, view.Models = f.Model, f.Models
+	p, ok := f.Provider[id]
+	if !ok || id == "" {
+		return view
+	}
+	provider := &ProviderView{ID: id, Driver: p.Driver, Executable: p.Executable, ACPProfile: p.ACPProfile, Env: p.Env, Type: p.Type, Protocol: p.Protocol}
+	view.Provider = provider
+	if p.Driver != "" {
+		return view
+	}
+	opts := p.Options
+	base, redacted := displayURL(opts.BaseURL)
+	path, masked := displayURL(opts.CompletionPath)
+	provider.Options = &OptionsView{BaseURL: base, CompletionPath: path, URLRedacted: redacted || masked,
+		ResponseFormat: opts.ResponseFormat, AnthropicVersion: opts.AnthropicVersion,
+		APIKey: credentialView(opts.APIKey, env), Headers: map[string]CredentialView{}}
+	for name, ref := range opts.Headers {
+		if headerName.MatchString(name) {
+			provider.Options.Headers[name] = credentialView(ref, env)
+		}
+	}
+	if m, ok := p.Models[key]; ok && key != "" {
+		view.Model = &m
+	}
+	return view
+}
+
+// CatalogData contains only identifiers, display names and static admission
+// inputs. It can be derived without loading an Engine or opening secret files.
+type CatalogData struct {
+	Main         string
+	Bindings     map[string]string
+	Instances    []CatalogInstance
+	Permissions  driver.Permission
+	Depth, Nodes int
+	LimitedSteps bool
+	Web          bool
+}
+
+type CatalogInstance struct {
+	ID, Driver, Profile string
+	Models              map[string]string
+	Manual              bool
+}
+
+func (in Inputs) Catalog() (CatalogData, error) {
+	if in.Active == "" {
+		return CatalogData{}, nil
+	}
+	doc, _, err := decodeObject(in.config)
+	if err != nil {
+		return CatalogData{}, ErrInvalid
+	}
+	file, err := in.checkedFile(doc, in.config, nil)
+	if err != nil {
+		return CatalogData{}, err
+	}
+	return catalogData(file), nil
+}
+
+func (s *Snapshot) Catalog() CatalogData { return catalogData(s.file) }
+
+func catalogData(f File) CatalogData {
+	var chat ChatConfig
+	var mcp MCPConfig
+	if f.Chat != nil {
+		chat = *f.Chat
+	}
+	if f.MCP != nil {
+		mcp = *f.MCP
+	}
+	depth, nodes := chat.TaskLimits()
+	data := CatalogData{Main: f.Model, Bindings: f.Models, Permissions: EffectPermissions(chat, mcp),
+		Depth: depth, Nodes: nodes, LimitedSteps: chat.MaxIterations > 0, Web: chat.WebEnabled()}
+	for id, p := range f.Provider {
+		inst := CatalogInstance{ID: id, Driver: p.Driver, Profile: p.ACPProfile, Manual: len(p.Models) == 0, Models: map[string]string{}}
+		if inst.Driver == "" {
+			inst.Driver = driver.NativeID
+		}
+		add := func(ref string) {
+			if model, ok := strings.CutPrefix(ref, id+"/"); ok {
+				inst.Models[model] = ""
+			}
+		}
+		add(f.Model)
+		for _, ref := range f.Models {
+			add(ref)
+		}
+		for k, m := range p.Models {
+			inst.Models[k] = m.Name
+		}
+		data.Instances = append(data.Instances, inst)
+	}
+	return data
+}

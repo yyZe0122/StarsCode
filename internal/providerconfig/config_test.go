@@ -68,8 +68,8 @@ func TestSnapshotUsesConfigDirLocalFirst(t *testing.T) {
 	}
 }
 
-func TestConfigDirectoryPreservesTrailingSpace(t *testing.T) {
-	const key = "STARSCODE_TEST_LITERAL_CONFIG"
+func writeModelCatalog(t *testing.T, dir, id string, limits modelcatalog.Limits) {
+	t.Helper()
 	embedded, err := os.ReadFile(filepath.Join("..", "modelcatalog", "data", "models.json"))
 	if err != nil {
 		t.Fatal(err)
@@ -78,22 +78,67 @@ func TestConfigDirectoryPreservesTrailingSpace(t *testing.T) {
 	if err := json.Unmarshal(embedded, &models); err != nil {
 		t.Fatal(err)
 	}
-	writeCatalog := func(t *testing.T, dir string, raw []byte) {
+	models[id] = json.RawMessage(fmt.Sprintf(`{"id":%q,"limit":{"context":%d,"output":%d}}`, id, limits.Context, limits.Output))
+	raw, err := json.Marshal(models)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cache := filepath.Join(dir, modelcatalog.CacheDirName)
+	if err := os.MkdirAll(cache, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cache, modelcatalog.CacheFilename), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestSnapshotCatalogAndCandidateValidationUseOwnRoot(t *testing.T) {
+	const model = "lab/snapshot-model"
+	const config = `{"model":"mapped/alias","provider":{
+		"mapped":{"options":{"baseURL":"https://example.invalid"},"models":{"alias":{"id":"lab/snapshot-model"}}},
+		"pass":{"options":{"baseURL":"https://example.invalid"}}}}`
+	a, b := managedHome(t), managedHome(t)
+	large := modelcatalog.Limits{Context: 80000, Output: 1200}
+	small := modelcatalog.Limits{Context: 20000, Output: 2400}
+	for dir, limits := range map[string]modelcatalog.Limits{a: large, b: small} {
+		managedFile(t, dir, Filename, config)
+		writeModelCatalog(t, dir, model, limits)
+	}
+	first, err := LoadSnapshot(a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := managedInputs(t, b).Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The edit is valid only against a's cached window, larger than both
+	// b's window and the default for an unknown model.
+	ops := []Operation{{Op: "put_model", ProviderID: "mapped", ModelKey: "alias", Fields: Fields{"maxTokens": 40000}}}
+	if _, err := managedInputs(t, a).Apply(ops); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := managedInputs(t, b).Apply(ops); err != ErrInvalid {
+		t.Fatalf("accepted an output larger than b's context: %v", err)
+	}
+	check := func(s *Snapshot, want modelcatalog.Limits) {
 		t.Helper()
-		cache := filepath.Join(dir, modelcatalog.CacheDirName)
-		if err := os.MkdirAll(cache, 0o700); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(cache, modelcatalog.CacheFilename), raw, 0o600); err != nil {
-			t.Fatal(err)
+		for _, ref := range []string{s.Main, "pass/" + model} {
+			got, err := s.Resolve(ref)
+			if err != nil || got.ModelID != model || got.ContextWindow != want.Context || got.MaxTokens != want.Output {
+				t.Fatalf("%s: got %+v, %v, want limits %+v", ref, got, err, want)
+			}
 		}
 	}
-	reset := t.TempDir()
-	writeCatalog(t, reset, embedded)
+	check(first, large)
+	check(second, small)
+}
+
+func TestConfigDirectoryPreservesTrailingSpace(t *testing.T) {
+	const key = "STARSCODE_TEST_LITERAL_CONFIG"
 	plainLimits, literalLimits := modelcatalog.Limits{Context: 12000, Output: 1200}, modelcatalog.Limits{Context: 24000, Output: 2400}
 	for _, sibling := range []string{"with_plain_sibling", "literal_only"} {
 		t.Run(sibling, func(t *testing.T) {
-			t.Cleanup(func() { modelcatalog.Init(reset) })
 			plain := filepath.Join(t.TempDir(), "cfg")
 			literal := plain + " "
 			if runtime.GOOS == "windows" {
@@ -114,12 +159,7 @@ func TestConfigDirectoryPreservesTrailingSpace(t *testing.T) {
 				write(filepath.Join(dir, EnvFilename), key+"="+suffix+"\n")
 				write(filepath.Join(dir, AgentsFilename), "Use "+suffix+" global rules.")
 				write(filepath.Join(dir, ".starscode", AgentsFilename), "Use "+suffix+" project rules.")
-				models["provider/literal"] = json.RawMessage(fmt.Sprintf(`{"id":"provider/literal","limit":{"context":%d,"output":%d}}`, limits.Context, limits.Output))
-				raw, err := json.Marshal(models)
-				if err != nil {
-					t.Fatal(err)
-				}
-				writeCatalog(t, dir, raw)
+				writeModelCatalog(t, dir, "provider/literal", limits)
 			}
 			if sibling == "with_plain_sibling" {
 				setup(plain, "plain", plainLimits)

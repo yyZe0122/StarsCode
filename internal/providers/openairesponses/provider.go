@@ -34,6 +34,7 @@ type Provider struct {
 	maxBodyBytes  int64
 	responsesPath string
 	headers       http.Header
+	redactErrors  bool
 }
 
 func New(config Config) (*Provider, error) {
@@ -70,52 +71,58 @@ func New(config Config) (*Provider, error) {
 	return &Provider{
 		name: name, baseURL: baseURL, apiKey: config.APIKey,
 		client: client, maxBodyBytes: maxBody, responsesPath: responsesPath, headers: headers,
+		redactErrors: providerhttp.RedactErrors(config.APIKey, headers, responsesPath),
 	}, nil
 }
 
 func (p *Provider) Complete(ctx context.Context, request providerapi.CompletionRequest) (providerapi.CompletionResponse, error) {
-	body, err := p.requestBody(request)
+	body, err := p.encodeRequest(ctx, request)
 	if err != nil {
 		return providerapi.CompletionResponse{}, providerhttp.Invalid(p.name, err)
+	}
+	if request.WriteImage != nil {
+		return p.generate(ctx, body, request.WriteImage)
 	}
 	response, err := p.do(ctx, http.MethodPost, p.responsesPath, body)
 	if err != nil {
 		return providerapi.CompletionResponse{}, err
 	}
 	defer response.Body.Close()
+	redact := p.redactErrors || providerhttp.HasMedia(request.Messages)
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		return providerapi.CompletionResponse{}, providerhttp.StatusError(p.name, response)
+		return providerapi.CompletionResponse{}, p.statusError(response, redact)
 	}
 	raw, err := providerhttp.ReadLimited(response.Body, p.maxBodyBytes)
 	if err != nil {
 		return providerapi.CompletionResponse{}, providerhttp.Protocol(p.name, err)
 	}
-	return p.decode(raw, request.Model, "", nil)
+	return p.decode(raw, request.Model, "", nil, redact)
 }
 
-func (p *Provider) decode(raw []byte, model, eventStatus string, streamed *streamedResponse) (providerapi.CompletionResponse, error) {
+func (p *Provider) decode(raw []byte, model, eventStatus string, streamed *streamedResponse, redact bool) (providerapi.CompletionResponse, error) {
 	var decoded responsesResponse
 	if err := json.Unmarshal(raw, &decoded); err != nil {
 		return providerapi.CompletionResponse{}, providerhttp.Protocol(p.name, err)
 	}
 	if eventStatus != "" {
 		if decoded.Status != "" && decoded.Status != eventStatus {
-			return providerapi.CompletionResponse{}, providerhttp.Protocol(p.name, fmt.Errorf("response status %q differs from event status %q", decoded.Status, eventStatus))
+			return providerapi.CompletionResponse{}, providerhttp.Protocol(p.name, fmt.Errorf("response status %q differs from event status %q",
+				providerhttp.FinishReason(decoded.Status, redact), eventStatus))
 		}
 		decoded.Status = eventStatus
 	}
-	if decoded.Status == "failed" {
-		return providerapi.CompletionResponse{}, providerhttp.StreamError(p.name, decoded.Error)
+	if decoded.Status == "failed" || len(decoded.Error) != 0 && string(decoded.Error) != "null" {
+		return providerapi.CompletionResponse{}, providerhttp.StreamError(p.name, decoded.Error, redact || containsMedia(decoded.Error))
 	}
-	result := providerapi.CompletionResponse{FinishReason: decoded.Status, Usage: usageFromResponses(decoded.Usage)}
+	result := providerapi.CompletionResponse{FinishReason: providerhttp.FinishReason(decoded.Status, redact), Usage: usageFromResponses(decoded.Usage)}
 	switch decoded.Status {
 	case "completed":
 		result.Outcome = providerapi.CompletionComplete
 	case "incomplete":
 		if reason := decoded.IncompleteDetails.Reason; reason != "" {
-			result.FinishReason = reason
+			result.FinishReason = providerhttp.FinishReason(reason, redact)
 		}
-		if result.FinishReason == "max_output_tokens" {
+		if decoded.IncompleteDetails.Reason == "max_output_tokens" {
 			result.Outcome = providerapi.CompletionTruncated
 		}
 	}
@@ -125,6 +132,9 @@ func (p *Provider) decode(raw []byte, model, eventStatus string, streamed *strea
 		incompleteItemReason = streamed.incompleteItemReason
 	}
 	for outputIndex, rawItem := range decoded.Output {
+		if containsMedia(rawItem) {
+			return providerapi.CompletionResponse{}, providerhttp.Protocol(p.name, errUnexpectedMedia)
+		}
 		var item struct {
 			Type      string                `json:"type"`
 			CallID    string                `json:"call_id"`
@@ -141,7 +151,7 @@ func (p *Provider) decode(raw []byte, model, eventStatus string, streamed *strea
 		}
 		incomplete := item.Status != "" && item.Status != "completed"
 		if incomplete && incompleteItemReason == "" && (item.Type == "message" || item.Type == "function_call") {
-			incompleteItemReason = item.Type + " status " + item.Status
+			incompleteItemReason = item.Type + " status " + providerhttp.FinishReason(item.Status, redact)
 		}
 		switch item.Type {
 		case "message":
@@ -211,7 +221,17 @@ func (p *Provider) decode(raw []byte, model, eventStatus string, streamed *strea
 }
 
 func (p *Provider) Stream(ctx context.Context, request providerapi.CompletionRequest, handler providerapi.StreamHandler) error {
-	body, err := p.requestBody(request)
+	if request.WriteImage != nil {
+		if handler == nil {
+			return providerhttp.Invalid(p.name, errors.New("stream handler is required"))
+		}
+		result, err := p.Complete(ctx, request)
+		if err != nil {
+			return err
+		}
+		return providerapi.EmitResponse(result, handler)
+	}
+	body, err := p.encodeRequest(ctx, request)
 	if err != nil {
 		return providerhttp.Invalid(p.name, err)
 	}
@@ -224,11 +244,12 @@ func (p *Provider) Stream(ctx context.Context, request providerapi.CompletionReq
 		return err
 	}
 	defer response.Body.Close()
+	redact := p.redactErrors || providerhttp.HasMedia(request.Messages)
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		return providerhttp.StatusError(p.name, response)
+		return p.statusError(response, redact)
 	}
 	streamed := streamedResponse{refusals: make(map[responsePartPosition]streamedRefusal)}
-	err = providerhttp.SSE(response.Body, p.maxBodyBytes, func(_ string, raw []byte) (bool, error) {
+	err = providerhttp.SSE(response.Body, p.maxBodyBytes, func(name string, raw []byte) (bool, error) {
 		var event struct {
 			Type         string              `json:"type"`
 			Delta        string              `json:"delta"`
@@ -246,6 +267,24 @@ func (p *Provider) Stream(ctx context.Context, request providerapi.CompletionReq
 		}
 		if err := json.Unmarshal(raw, &event); err != nil {
 			return false, providerhttp.Protocol(p.name, err)
+		}
+		// Response snapshots can echo ordinary tool schemas with properties
+		// named "image". Inspect their output items in decode instead.
+		if strings.HasPrefix(name, "response.image_generation_call.") {
+			return false, providerhttp.Protocol(p.name, errUnexpectedMedia)
+		}
+		switch event.Type {
+		case "response.created", "response.queued", "response.in_progress", "response.completed", "response.incomplete", "response.failed":
+		default:
+			if containsMedia(raw) {
+				return false, providerhttp.Protocol(p.name, errUnexpectedMedia)
+			}
+		}
+		if len(event.Error) != 0 && string(event.Error) != "null" {
+			return false, providerhttp.StreamError(p.name, event.Error, redact || containsMedia(event.Error))
+		}
+		if strings.TrimSpace(name) == "error" || event.Type == "error" {
+			return false, providerhttp.StreamError(p.name, raw, redact)
 		}
 		position := responsePartPosition{event.OutputIndex, event.ContentIndex}
 		switch event.Type {
@@ -273,7 +312,7 @@ func (p *Provider) Stream(ctx context.Context, request providerapi.CompletionReq
 			if status := item.Status; streamed.incompleteItemReason == "" &&
 				(item.Type == "function_call" || (done && item.Type == "message")) &&
 				status != "" && status != "completed" && (done || status != "in_progress") {
-				streamed.incompleteItemReason = item.Type + " status " + status
+				streamed.incompleteItemReason = item.Type + " status " + providerhttp.FinishReason(status, redact)
 			}
 			if item.Type == "message" {
 				for index, part := range item.Content {
@@ -296,19 +335,14 @@ func (p *Provider) Stream(ctx context.Context, request providerapi.CompletionReq
 				return false, handler(providerapi.StreamEvent{Type: providerapi.StreamThinking, ThinkingDelta: event.Delta})
 			}
 		case "response.completed", "response.incomplete":
-			result, err := p.decode(event.Response, request.Model, strings.TrimPrefix(event.Type, "response."), &streamed)
+			result, err := p.decode(event.Response, request.Model, strings.TrimPrefix(event.Type, "response."), &streamed, redact)
 			if err != nil {
 				return false, err
 			}
 			return true, providerapi.EmitResponse(result, handler)
 		case "response.failed":
-			_, err := p.decode(event.Response, request.Model, "failed", nil)
+			_, err := p.decode(event.Response, request.Model, "failed", nil, redact)
 			return false, err
-		case "error":
-			if len(event.Error) == 0 {
-				event.Error = raw
-			}
-			return false, providerhttp.StreamError(p.name, event.Error)
 		}
 		return false, nil
 	})
@@ -427,6 +461,10 @@ func refusalSuffix(seen, full string) string {
 }
 
 func (p *Provider) requestBody(request providerapi.CompletionRequest) ([]byte, error) {
+	return p.encodeRequest(nil, request)
+}
+
+func (p *Provider) encodeRequest(ctx context.Context, request providerapi.CompletionRequest) ([]byte, error) {
 	if strings.TrimSpace(request.Model) == "" || len(request.Messages) == 0 {
 		return nil, errors.New("model and at least one message are required")
 	}
@@ -438,12 +476,24 @@ func (p *Provider) requestBody(request providerapi.CompletionRequest) ([]byte, e
 		payload.Reasoning = &reasoningConfig{Effort: effort}
 	}
 	for index, message := range request.Messages {
+		imageURL, err := providerhttp.ImageURL(ctx, request, message)
+		if err != nil {
+			return nil, err
+		}
 		switch message.Role {
 		case providerapi.RoleSystem, providerapi.RoleUser:
 			if message.ToolCallID != "" || len(message.ToolCalls) > 0 {
 				return nil, fmt.Errorf("message %d cannot contain tool calls", index)
 			}
-			payload.Input = append(payload.Input, inputItem{Role: string(message.Role), Content: &message.Content})
+			var content any = message.Content
+			if imageURL != "" {
+				var parts []map[string]string
+				if text := message.Text(); text != "" {
+					parts = append(parts, map[string]string{"type": "input_text", "text": text})
+				}
+				content = append(parts, map[string]string{"type": "input_image", "image_url": imageURL})
+			}
+			payload.Input = append(payload.Input, inputItem{Role: string(message.Role), Content: content})
 		case providerapi.RoleAssistant:
 			if raw := message.ReplayFor(p.name+"/openai-responses", request.Model); raw != nil {
 				var items []json.RawMessage
@@ -451,6 +501,9 @@ func (p *Provider) requestBody(request providerapi.CompletionRequest) ([]byte, e
 					return nil, err
 				}
 				for _, item := range items {
+					if containsMedia(item) {
+						return nil, errUnexpectedMedia
+					}
 					payload.Input = append(payload.Input, item)
 				}
 				continue
@@ -458,8 +511,8 @@ func (p *Provider) requestBody(request providerapi.CompletionRequest) ([]byte, e
 			if message.ToolCallID != "" {
 				return nil, fmt.Errorf("assistant message %d cannot contain a tool call ID", index)
 			}
-			if message.Content != "" {
-				payload.Input = append(payload.Input, inputItem{Role: "assistant", Content: &message.Content})
+			if text := message.Text(); text != "" {
+				payload.Input = append(payload.Input, inputItem{Role: "assistant", Content: text})
 			}
 			for _, call := range message.ToolCalls {
 				if strings.TrimSpace(call.ID) == "" || strings.TrimSpace(call.Name) == "" || !json.Valid([]byte(call.Arguments)) {
@@ -467,7 +520,7 @@ func (p *Provider) requestBody(request providerapi.CompletionRequest) ([]byte, e
 				}
 				payload.Input = append(payload.Input, inputItem{Type: "function_call", CallID: call.ID, Name: call.Name, Arguments: call.Arguments})
 			}
-			if message.Content == "" && len(message.ToolCalls) == 0 {
+			if message.Blocks == nil && message.Content == "" && len(message.ToolCalls) == 0 {
 				return nil, fmt.Errorf("assistant message %d is empty", index)
 			}
 		case providerapi.RoleTool:
@@ -479,13 +532,22 @@ func (p *Provider) requestBody(request providerapi.CompletionRequest) ([]byte, e
 			return nil, fmt.Errorf("message %d has invalid role", index)
 		}
 	}
-	for index, tool := range request.Tools {
-		if strings.TrimSpace(tool.Name) == "" || !json.Valid(tool.InputSchema) {
-			return nil, fmt.Errorf("tool %d requires a name and valid input schema", index)
+	if len(payload.Input) == 0 {
+		return nil, errors.New("no replayable messages")
+	}
+	if request.WriteImage != nil {
+		payload.Include = nil
+		payload.Tools = []any{map[string]string{"type": "image_generation", "action": "generate", "output_format": "webp"}}
+		payload.ToolChoice = map[string]string{"type": "image_generation"}
+	} else {
+		for index, tool := range request.Tools {
+			if strings.TrimSpace(tool.Name) == "" || !json.Valid(tool.InputSchema) {
+				return nil, fmt.Errorf("tool %d requires a name and valid input schema", index)
+			}
+			payload.Tools = append(payload.Tools, responseTool{
+				Type: "function", Name: tool.Name, Description: tool.Description, Parameters: tool.InputSchema, Strict: false,
+			})
 		}
-		payload.Tools = append(payload.Tools, responseTool{
-			Type: "function", Name: tool.Name, Description: tool.Description, Parameters: tool.InputSchema, Strict: false,
-		})
 	}
 	if request.ResponseSchema != nil {
 		if strings.TrimSpace(request.ResponseSchema.Name) == "" || !json.Valid(request.ResponseSchema.Schema) {
@@ -535,15 +597,16 @@ func (p *Provider) newRequest(ctx context.Context, method, endpoint string, body
 }
 
 type responsesRequest struct {
-	Store           bool             `json:"store"`
-	Include         []string         `json:"include,omitempty"`
-	Model           string           `json:"model"`
-	Input           []any            `json:"input"`
-	Tools           []responseTool   `json:"tools,omitempty"`
-	Text            *responseText    `json:"text,omitempty"`
-	MaxOutputTokens int64            `json:"max_output_tokens,omitempty"`
-	Temperature     *float64         `json:"temperature,omitempty"`
-	Reasoning       *reasoningConfig `json:"reasoning,omitempty"`
+	Store           bool              `json:"store"`
+	Include         []string          `json:"include,omitempty"`
+	Model           string            `json:"model"`
+	Input           []any             `json:"input"`
+	Tools           []any             `json:"tools,omitempty"`
+	ToolChoice      map[string]string `json:"tool_choice,omitempty"`
+	Text            *responseText     `json:"text,omitempty"`
+	MaxOutputTokens int64             `json:"max_output_tokens,omitempty"`
+	Temperature     *float64          `json:"temperature,omitempty"`
+	Reasoning       *reasoningConfig  `json:"reasoning,omitempty"`
 }
 
 type reasoningConfig struct {
@@ -553,7 +616,7 @@ type reasoningConfig struct {
 type inputItem struct {
 	Type      string  `json:"type,omitempty"`
 	Role      string  `json:"role,omitempty"`
-	Content   *string `json:"content,omitempty"`
+	Content   any     `json:"content,omitempty"`
 	CallID    string  `json:"call_id,omitempty"`
 	Name      string  `json:"name,omitempty"`
 	Arguments string  `json:"arguments,omitempty"`

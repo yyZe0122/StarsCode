@@ -6,14 +6,18 @@ import (
 
 // Lookup returns catalog limits for a model query (selection model segment or wire id).
 // Miss or ambiguous match returns conservative defaults (32K context / 4K output).
-func Lookup(query string) Limits {
-	if lim, ok := lookup(current(), query); ok {
+func (c Catalog) Lookup(query string) Limits {
+	idx := c.index
+	if idx == nil {
+		idx = embedded()
+	}
+	if lim, ok := lookup(idx, query); ok {
 		return lim
 	}
 	return Limits{Context: DefaultContextWindow, Output: DefaultMaxOutput}
 }
 
-func lookup(c *catalog, query string) (Limits, bool) {
+func lookup(c *index, query string) (Limits, bool) {
 	if c == nil {
 		return Limits{}, false
 	}

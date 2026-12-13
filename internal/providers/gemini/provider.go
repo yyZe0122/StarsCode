@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"strings"
@@ -33,6 +34,7 @@ type Provider struct {
 	maxBodyBytes int64
 	generatePath string
 	headers      http.Header
+	redactErrors bool
 }
 
 func New(config Config) (*Provider, error) {
@@ -72,47 +74,107 @@ func New(config Config) (*Provider, error) {
 	return &Provider{
 		name: name, baseURL: baseURL, apiKey: config.APIKey,
 		client: client, maxBodyBytes: maxBody, generatePath: generatePath, headers: headers,
+		redactErrors: providerhttp.RedactErrors(config.APIKey, headers, generatePath),
 	}, nil
 }
 
 func (p *Provider) Complete(ctx context.Context, request providerapi.CompletionRequest) (providerapi.CompletionResponse, error) {
-	body, err := p.requestBody(request)
+	return p.generate(ctx, request, nil)
+}
+
+func (p *Provider) Stream(ctx context.Context, request providerapi.CompletionRequest, handler providerapi.StreamHandler) error {
+	if handler == nil {
+		return providerhttp.Invalid(p.name, errors.New("stream handler is required"))
+	}
+	_, err := p.generate(ctx, request, handler)
+	return err
+}
+
+// Keep error redaction and redirect policy local to this call.
+func (p Provider) generate(ctx context.Context, request providerapi.CompletionRequest, handler providerapi.StreamHandler) (_ providerapi.CompletionResponse, err error) {
+	var empty providerapi.CompletionResponse
+	payload, err := p.requestBody(request)
 	if err != nil {
-		return providerapi.CompletionResponse{}, providerhttp.Invalid(p.name, err)
+		return empty, providerhttp.Invalid(p.name, err)
 	}
 	endpoint := strings.ReplaceAll(p.generatePath, "{model}", url.PathEscape(request.Model))
-	response, err := p.do(ctx, http.MethodPost, endpoint, body)
+	if handler != nil {
+		if !strings.Contains(endpoint, ":generateContent") {
+			return empty, providerhttp.Invalid(p.name, errors.New("streaming completionPath must end with :generateContent"))
+		}
+		parsed, err := url.Parse(strings.Replace(endpoint, ":generateContent", ":streamGenerateContent", 1))
+		if err != nil {
+			return empty, err
+		}
+		query := parsed.Query()
+		query.Set("alt", "sse")
+		parsed.RawQuery = query.Encode()
+		endpoint = parsed.String()
+	}
+	body, err := payload.marshal(ctx, request)
 	if err != nil {
-		return providerapi.CompletionResponse{}, err
+		return empty, providerhttp.Invalid(p.name, err)
+	}
+	req, err := p.newRequest(ctx, http.MethodPost, endpoint, body)
+	if err != nil {
+		return empty, err
+	}
+	client := p.client
+	if len(payload.videos) != 0 {
+		p.redactErrors = true
+		req.GetBody = nil
+		once := *client
+		once.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		client = &once
+		defer func() { err = videoFailure(p.name, err) }()
+	}
+	response, err := client.Do(req)
+	if err != nil {
+		return empty, providerhttp.NetworkError(p.name, ctx, err)
 	}
 	defer response.Body.Close()
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		return providerapi.CompletionResponse{}, providerhttp.StatusError(p.name, response)
+		return empty, providerhttp.StatusError(p.name, response, p.redactErrors)
 	}
-	payload, err := providerhttp.ReadLimited(response.Body, p.maxBodyBytes)
+	if handler != nil {
+		return empty, p.readStream(response.Body, request.Model, payload.videos, handler)
+	}
+	raw, err := providerhttp.ReadLimited(response.Body, p.maxBodyBytes)
 	if err != nil {
-		return providerapi.CompletionResponse{}, providerhttp.Protocol(p.name, err)
+		return empty, providerhttp.Protocol(p.name, err)
 	}
-	return p.decode(payload, request.Model)
+	decoded, err := p.decodeFrame(raw, payload.videos)
+	if err != nil {
+		return empty, err
+	}
+	return p.decode(decoded, request.Model)
 }
-func (p *Provider) decode(raw []byte, model string) (providerapi.CompletionResponse, error) {
+
+func (p *Provider) decodeFrame(raw []byte, videos []videoInput) (generateResponse, error) {
 	var decoded generateResponse
 	if err := json.Unmarshal(raw, &decoded); err != nil {
-		return providerapi.CompletionResponse{}, providerhttp.Protocol(p.name, err)
+		return generateResponse{}, providerhttp.Protocol(p.name, err)
+	}
+	if err := rejectMedia(raw, videos); err != nil {
+		return generateResponse{}, providerhttp.Protocol(p.name, err)
 	}
 	if len(decoded.Error) > 0 && string(decoded.Error) != "null" {
-		return providerapi.CompletionResponse{}, providerhttp.StreamError(p.name, decoded.Error)
+		return generateResponse{}, providerhttp.StreamError(p.name, decoded.Error, p.redactErrors)
 	}
+	return decoded, nil
+}
+
+func (p *Provider) decode(decoded generateResponse, model string) (providerapi.CompletionResponse, error) {
 	result := providerapi.CompletionResponse{Usage: usageFromGemini(decoded.UsageMetadata)}
 	if reason := decoded.PromptFeedback.BlockReason; reason != "" {
-		result.FinishReason = reason
+		result.FinishReason = providerhttp.FinishReason(reason, p.redactErrors)
 		return result, nil
 	}
 	if len(decoded.Candidates) == 0 {
 		return providerapi.CompletionResponse{}, providerhttp.Protocol(p.name, errors.New("response has no candidates"))
 	}
 	candidate := decoded.Candidates[0]
-	result.FinishReason = candidate.FinishReason
+	result.FinishReason = providerhttp.FinishReason(candidate.FinishReason, p.redactErrors)
 	switch candidate.FinishReason {
 	case "STOP":
 		result.Outcome = providerapi.CompletionComplete
@@ -158,49 +220,23 @@ func (p *Provider) decode(raw []byte, model string) (providerapi.CompletionRespo
 	return result, nil
 }
 
-func (p *Provider) Stream(ctx context.Context, request providerapi.CompletionRequest, handler providerapi.StreamHandler) error {
-	body, err := p.requestBody(request)
-	if err != nil {
-		return providerhttp.Invalid(p.name, err)
-	}
-	endpoint := strings.ReplaceAll(p.generatePath, "{model}", url.PathEscape(request.Model))
-	if !strings.Contains(endpoint, ":generateContent") {
-		return providerhttp.Invalid(p.name, errors.New("streaming completionPath must end with :generateContent"))
-	}
-	endpoint = strings.Replace(endpoint, ":generateContent", ":streamGenerateContent", 1)
-	parsed, err := url.Parse(endpoint)
-	if err != nil {
-		return err
-	}
-	query := parsed.Query()
-	query.Set("alt", "sse")
-	parsed.RawQuery = query.Encode()
-	response, err := p.do(ctx, http.MethodPost, parsed.String(), body)
-	if err != nil {
-		return err
-	}
-	defer response.Body.Close()
-	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		return providerhttp.StatusError(p.name, response)
-	}
+func (p *Provider) readStream(body io.Reader, model string, videos []videoInput, handler providerapi.StreamHandler) error {
 	var all generateResponse
 	all.Candidates = append(all.Candidates, generateCandidate{})
-	err = providerhttp.SSE(response.Body, p.maxBodyBytes, func(_ string, raw []byte) (bool, error) {
-		var chunk generateResponse
-		if err := json.Unmarshal(raw, &chunk); err != nil {
-			return false, providerhttp.Protocol(p.name, err)
-		}
-		if len(chunk.Error) > 0 && string(chunk.Error) != "null" {
-			return false, providerhttp.StreamError(p.name, chunk.Error)
+	err := providerhttp.SSE(body, p.maxBodyBytes, func(_ string, raw []byte) (bool, error) {
+		chunk, err := p.decodeFrame(raw, videos)
+		if err != nil {
+			return false, err
 		}
 		if previous := all.Candidates[0].FinishReason; previous != "" {
 			for _, candidate := range chunk.Candidates {
 				if reason := candidate.FinishReason; reason != "" && reason != previous {
-					return false, providerhttp.Protocol(p.name, fmt.Errorf("conflicting finish reasons %q and %q", previous, reason))
+					return false, providerhttp.Protocol(p.name, fmt.Errorf("conflicting finish reasons %q and %q",
+						providerhttp.FinishReason(previous, p.redactErrors), providerhttp.FinishReason(reason, p.redactErrors)))
 				}
 			}
 			if len(chunk.Candidates) > 0 || chunk.PromptFeedback.BlockReason != "" {
-				return false, providerhttp.Protocol(p.name, fmt.Errorf("Gemini frame after finish reason %q", previous))
+				return false, providerhttp.Protocol(p.name, fmt.Errorf("Gemini frame after finish reason %q", providerhttp.FinishReason(previous, p.redactErrors)))
 			}
 		}
 		all.UsageMetadata.merge(chunk.UsageMetadata)
@@ -242,8 +278,7 @@ func (p *Provider) Stream(ctx context.Context, request providerapi.CompletionReq
 	if all.Candidates[0].FinishReason == "" && all.PromptFeedback.BlockReason == "" {
 		return providerhttp.Protocol(p.name, fmt.Errorf("incomplete Gemini stream: %w", err))
 	}
-	raw, _ := json.Marshal(all)
-	final, err := p.decode(raw, request.Model)
+	final, err := p.decode(all, model)
 	if err != nil {
 		return err
 	}
@@ -252,7 +287,7 @@ func (p *Provider) Stream(ctx context.Context, request providerapi.CompletionReq
 	return providerapi.EmitResponse(final, handler)
 }
 
-func (p *Provider) requestBody(request providerapi.CompletionRequest) ([]byte, error) {
+func (p *Provider) requestBody(request providerapi.CompletionRequest) (*generateRequest, error) {
 	if strings.TrimSpace(request.Model) == "" || len(request.Messages) == 0 {
 		return nil, errors.New("model and at least one message are required")
 	}
@@ -263,6 +298,19 @@ func (p *Provider) requestBody(request providerapi.CompletionRequest) ([]byte, e
 	toolNamesByID := make(map[string]string)
 	wireIDsByID := make(map[string]string)
 	for index, message := range request.Messages {
+		if message.Blocks != nil {
+			if err := message.Validate(); err != nil {
+				return nil, err
+			}
+			if message.Role == providerapi.RoleUser {
+				if err := payload.addVideo(message.Blocks); err != nil {
+					return nil, err
+				}
+				continue
+			}
+			// Assistant images are history only. Keep any accompanying text.
+			message.Content = message.Text()
+		}
 		switch message.Role {
 		case providerapi.RoleSystem:
 			if message.ToolCallID != "" || len(message.ToolCalls) > 0 {
@@ -301,6 +349,9 @@ func (p *Provider) requestBody(request providerapi.CompletionRequest) ([]byte, e
 				return nil, err
 			}
 			if len(replay) > 0 {
+				if err := rejectMedia(message.Replay.Data, nil); err != nil {
+					return nil, err
+				}
 				converted.Parts = replay
 				callIndex := 0
 				for _, rawPart := range converted.Parts {
@@ -373,19 +424,7 @@ func (p *Provider) requestBody(request providerapi.CompletionRequest) ([]byte, e
 		payload.GenerationConfig.ResponseMIMEType = "application/json"
 		payload.GenerationConfig.ResponseJSONSchema = request.ResponseSchema.Schema
 	}
-	return json.Marshal(payload)
-}
-
-func (p *Provider) do(ctx context.Context, method, endpoint string, body []byte) (*http.Response, error) {
-	request, err := p.newRequest(ctx, method, endpoint, body)
-	if err != nil {
-		return nil, err
-	}
-	response, err := p.client.Do(request)
-	if err != nil {
-		return nil, providerhttp.NetworkError(p.name, ctx, err)
-	}
-	return response, nil
+	return &payload, nil
 }
 
 func (p *Provider) newRequest(ctx context.Context, method, endpoint string, body []byte) (*http.Request, error) {
@@ -412,6 +451,7 @@ func (p *Provider) newRequest(ctx context.Context, method, endpoint string, body
 }
 
 type generateRequest struct {
+	videos            []videoInput
 	SystemInstruction *content          `json:"system_instruction,omitempty"`
 	Contents          []content         `json:"contents"`
 	Tools             []geminiTool      `json:"tools,omitempty"`

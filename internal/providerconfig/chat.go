@@ -53,7 +53,7 @@ var reservedChatCommandNames = map[string]struct{}{
 	"new": {}, "sessions": {}, "resume": {}, "model": {}, "skills": {}, "compact": {}, "mode": {}, "status": {}, "help": {}, "quit": {}, "q": {}, "exit": {},
 }
 
-func validateChatCommands(commands map[string]ChatCommandConfig) error {
+func validateChatCommands(commands map[string]ChatCommandConfig, observe injectscan.Observer) error {
 	if len(commands) == 0 {
 		return nil
 	}
@@ -78,10 +78,10 @@ func validateChatCommands(commands map[string]ChatCommandConfig) error {
 		if utf8.RuneCountInString(template) > MaxChatCommandTemplateRunes {
 			return fmt.Errorf("chat.commands %q: template exceeds %d runes", name, MaxChatCommandTemplateRunes)
 		}
-		if err := injectscan.Scan(template); err != nil {
+		if err := injectscan.ScanWithObserver(template, observe); err != nil {
 			return fmt.Errorf("chat.commands %q: template rejected: %w", name, err)
 		}
-		if err := injectscan.Scan(cmd.Description); err != nil {
+		if err := injectscan.ScanWithObserver(cmd.Description, observe); err != nil {
 			return fmt.Errorf("chat.commands %q: description rejected: %w", name, err)
 		}
 	}

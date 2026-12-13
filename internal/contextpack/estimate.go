@@ -56,7 +56,14 @@ func isCJKRune(r rune) bool {
 
 // EstimateMessage estimates one provider message (content + tool calls + thinking).
 func EstimateMessage(msg providerapi.Message) int64 {
-	n := PerMessageOverhead + EstimateText(msg.Content) + EstimateText(msg.Thinking)
+	n := PerMessageOverhead + EstimateText(msg.Text()) + EstimateText(msg.Thinking)
+	if ref, ok := msg.MediaRef(); ok && msg.Role == providerapi.RoleUser {
+		if ref.IsVideo() {
+			n += 512 + 512*((ref.DurationMS+999)/1000)
+		} else {
+			n += 1024
+		}
+	}
 	if msg.ToolCallID != "" {
 		n += EstimateText(msg.ToolCallID)
 	}
@@ -181,6 +188,16 @@ func defaultReserve(maxOutput int64) int64 {
 	return r
 }
 
+// Only the text prefix preceding the first replayable input may be reduced.
+func textPrefix(messages []providerapi.Message) []providerapi.Message {
+	for i, m := range messages {
+		if m.Role == providerapi.RoleUser && m.Blocks != nil {
+			return messages[:i]
+		}
+	}
+	return messages
+}
+
 // SplitTokenTail permits compaction inside a single long user turn. Cuts occur
 // only between complete assistant/tool batches; the newest batch is retained.
 func SplitTokenTail(messages []providerapi.Message, tailBudget int64) (head, tail []providerapi.Message) {
@@ -193,6 +210,7 @@ func SplitTokenTail(messages []providerapi.Message, tailBudget int64) (head, tai
 		cut--
 		size += EstimateMessage(messages[cut])
 	}
+	cut = len(textPrefix(messages[:cut]))
 	// A cut before a tool result must include its whole originating batch.
 	for cut > 0 && messages[cut].Role == providerapi.RoleTool {
 		cut--

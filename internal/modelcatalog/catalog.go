@@ -3,7 +3,7 @@ package modelcatalog
 import (
 	"bytes"
 	"encoding/json"
-	"sync/atomic"
+	"sync"
 )
 
 const (
@@ -15,11 +15,9 @@ const (
 	MinFoldedContains = 8
 	CacheFilename     = "models.dev.json"
 	CacheDirName      = "cache"
+	SourceURL         = "https://models.dev/models.json"
 	maxCatalogBytes   = 2 << 20
 )
-
-// SourceURL is the models.dev provider-agnostic catalog. Tests may override.
-var SourceURL = "https://models.dev/models.json"
 
 // Limits is context length and output cap from models.dev (or defaults).
 type Limits struct {
@@ -41,36 +39,24 @@ type entry struct {
 	limits Limits
 }
 
-type catalog struct {
+// Catalog is an immutable model index. Its zero value uses the embedded models.
+type Catalog struct {
+	index *index
+}
+
+type index struct {
 	byID      map[string]entry
 	bySegment map[string][]entry
 	byFolded  map[string][]entry
 	all       []entry
 }
 
-var loaded atomic.Pointer[catalog]
+var embedded = sync.OnceValue(func() *index {
+	c, _ := parse(embeddedModels)
+	return c
+})
 
-func current() *catalog {
-	if c := loaded.Load(); c != nil {
-		return c
-	}
-	c, err := parse(embeddedModels)
-	if err != nil {
-		c = &catalog{
-			byID:      map[string]entry{},
-			bySegment: map[string][]entry{},
-			byFolded:  map[string][]entry{},
-		}
-	}
-	loaded.CompareAndSwap(nil, c)
-	return loaded.Load()
-}
-
-func swap(c *catalog) {
-	loaded.Store(c)
-}
-
-func parse(raw []byte) (*catalog, error) {
+func parse(raw []byte) (*index, error) {
 	raw = bytes.TrimSpace(raw)
 	if len(raw) == 0 {
 		return nil, errEmptyCatalog
@@ -79,7 +65,7 @@ func parse(raw []byte) (*catalog, error) {
 	if err := json.Unmarshal(raw, &doc); err != nil {
 		return nil, err
 	}
-	c := &catalog{
+	c := &index{
 		byID:      make(map[string]entry, len(doc)),
 		bySegment: make(map[string][]entry, len(doc)),
 		byFolded:  make(map[string][]entry, len(doc)),

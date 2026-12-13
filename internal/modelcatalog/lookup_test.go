@@ -13,9 +13,6 @@ func TestLookupExactAndFolded(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	loaded.Store(c)
-	t.Cleanup(func() { loaded.Store(nil) })
-
 	tests := []struct {
 		q      string
 		want   int64
@@ -43,7 +40,7 @@ func TestLookupExactAndFolded(t *testing.T) {
 			t.Fatalf("%q output=%d want %d", test.q, lim.Output, test.want)
 		}
 	}
-	miss := Lookup("not-a-real-model")
+	miss := (Catalog{index: c}).Lookup("not-a-real-model")
 	if miss.Context != DefaultContextWindow || miss.Output != DefaultMaxOutput {
 		t.Fatalf("default = %+v", miss)
 	}
@@ -80,9 +77,7 @@ func TestLookupDatedSuffixOnly(t *testing.T) {
 }
 
 func TestLookupEmbeddedLimits(t *testing.T) {
-	loaded.Store(nil)
-	t.Cleanup(func() { loaded.Store(nil) })
-	if got := len(current().all); got != 361 || embedCount() != got {
+	if got := len(embedded().all); got != 361 || embedCount() != got {
 		t.Fatalf("embedded model count = %d, cached count = %d; want 361", got, embedCount())
 	}
 	for _, test := range []struct {
@@ -96,7 +91,7 @@ func TestLookupEmbeddedLimits(t *testing.T) {
 		{"trendyol/asure-12b", Limits{Context: 131_072, Output: 0}},
 		{"openai/gpt-image-1", Limits{Context: DefaultContextWindow, Output: DefaultMaxOutput}},
 	} {
-		if got := Lookup(test.query); got != test.want {
+		if got := (Catalog{}).Lookup(test.query); got != test.want {
 			t.Errorf("%s limits = %+v, want %+v", test.query, got, test.want)
 		}
 	}

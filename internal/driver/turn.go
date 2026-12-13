@@ -24,12 +24,20 @@ type TurnRequest struct {
 
 type TurnOptions struct {
 	Emit func(Event)
+	// Media is the admitted input. Only the final encoder may call ReadMedia,
+	// which is scoped to this invocation and its authorized history.
+	Media     *providerapi.MediaRef
+	ReadMedia func(context.Context, providerapi.MediaRef) ([]byte, error)
+	// WriteImage requests one generated image and stages it for this invocation.
+	WriteImage func(context.Context, []byte) (providerapi.MediaRef, error)
 	// Approve returns the decision for the operation that made this request.
 	Approve func(context.Context, ApprovalRequest) (ApprovalDecision, error)
 	// Ask returns the response to this invocation's question.
 	Ask            func(context.Context, Question) (string, error)
 	Tasks          TaskHooks
+	WorkflowPlanet bool // The host requires this invocation's complete final answer.
 	RulesApplied   RuleReceipt
+	TaskRules      *RuleBundle // Final Native child rules from the host, including an explicit empty bundle.
 	TaskStarted    func(RuleSummary) (RuleReceipt, error)
 	Handoff        *Handoff
 	HandoffApplied HandoffReceipt
@@ -71,6 +79,7 @@ type TurnSpec struct {
 	Rules          RuleBundle
 	PriorUsage     providerapi.Usage // committed usage of the bound thread before a resume
 	TaskRegistered bool              // confirmed initial tool registration on an official resume
+	WorkflowStar   bool              // host-selected task schema for the workflow root
 }
 
 // Handle is owned by the caller. Ref is a non-sensitive continuation ID.
@@ -80,9 +89,16 @@ type Handle interface {
 	Close(ctx context.Context) error
 }
 
+// ReclaimReporter reports the scope of process reclamation after Close.
+type ReclaimReporter interface{ ReclaimScope() string }
+
+// InterruptedUsageReporter reports usage from a confirmed backend interruption.
+type InterruptedUsageReporter interface{ InterruptedUsage() *providerapi.Usage }
+
 // TaskHooks are bound to one invocation, including each resumed child.
 type TaskHooks struct {
 	Parent               ParentRef
+	WorkflowStar         bool
 	BindMeter            func(BudgetMeter)
 	BindInteractionClock func(InteractionClock)
 	// Lookup verifies ownership for the active parent. An owned legacy Native

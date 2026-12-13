@@ -26,14 +26,17 @@ const (
 	GlobalProviderRules  RuleLevel = "global/provider"
 	GlobalModelRules     RuleLevel = "global/model"
 	GlobalRoleRules      RuleLevel = "global/role"
+	ProfileRules         RuleLevel = "profile"
 	ProjectRules         RuleLevel = "project"
 	ProjectProviderRules RuleLevel = "project/provider"
 	ProjectModelRules    RuleLevel = "project/model"
 	ProjectRoleRules     RuleLevel = "project/role"
 )
 
+// Ascending precedence. The profile level requires a matching node binding.
 var ruleLevels = [...]RuleLevel{
 	GlobalRules, GlobalProviderRules, GlobalModelRules, GlobalRoleRules,
+	ProfileRules,
 	ProjectRules, ProjectProviderRules, ProjectModelRules, ProjectRoleRules,
 }
 
@@ -60,6 +63,13 @@ func NewRuleBundle(text string, summary RuleSummary) RuleBundle {
 func (b RuleBundle) Summary() RuleSummary { return b.summary.Clone() }
 func (b RuleBundle) SHA256() string       { return b.summary.SHA256 }
 
+// HasProfile reports a bound profile even when none of its text survives.
+func (b RuleBundle) HasProfile() bool {
+	return slices.ContainsFunc(b.summary.Sources, func(source RuleSource) bool {
+		return source.Level == ProfileRules && source.ProfileRef != nil
+	})
+}
+
 type RuleSummary struct {
 	Sources   []RuleSource   `json:"sources"`
 	Overrides []RuleOverride `json:"overrides"`
@@ -71,15 +81,21 @@ type RuleSummary struct {
 
 func (s RuleSummary) Clone() RuleSummary {
 	s.Sources = slices.Clone(s.Sources)
+	for i, source := range s.Sources {
+		if source.ProfileRef != nil {
+			s.Sources[i].ProfileRef = new(*source.ProfileRef)
+		}
+	}
 	s.Overrides = slices.Clone(s.Overrides)
 	return s
 }
 
 type RuleSource struct {
-	Level       RuleLevel `json:"level"`
-	File        string    `json:"file"`
-	MergedRunes int       `json:"merged_runes"`
-	KeptRunes   int       `json:"kept_runes"`
+	Level       RuleLevel   `json:"level"`
+	File        string      `json:"file"`
+	ProfileRef  *ProfileRef `json:"profile_ref,omitempty"`
+	MergedRunes int         `json:"merged_runes"`
+	KeptRunes   int         `json:"kept_runes"`
 }
 
 type RuleOverride struct {

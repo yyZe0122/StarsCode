@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/yyZe0122/starscode/v2/internal/injectscan"
 )
 
 const (
@@ -211,7 +213,10 @@ func (c ChatConfig) WebSearchBackend() string {
 	return strings.ToLower(strings.TrimSpace(c.Web.Search))
 }
 func (c ChatConfig) validate() error {
-	if err := validateChatCommands(c.Commands); err != nil {
+	return c.validateWithObserver(nil)
+}
+func (c ChatConfig) validateWithObserver(observe injectscan.Observer) error {
+	if err := validateChatCommands(c.Commands, observe); err != nil {
 		return err
 	}
 	return c.validateWeb()

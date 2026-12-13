@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -131,20 +132,31 @@ func run(ctx context.Context, args []string, out, errOut io.Writer) error {
 		}
 		return nil
 	default: // models
-		if len(args) > 1 || len(args) == 1 && args[0] != "refresh" {
-			return errors.New("usage: starscode models [refresh]")
-		}
-		if len(args) == 1 {
-			if err = modelcatalog.Refresh(ctx, dir); err != nil {
-				return err
-			}
-		}
-		_, items, err := providerconfig.ListModelRefs(dir)
+		return runModels(ctx, dir, args, out, errOut, nil)
+	}
+}
+
+func runModels(ctx context.Context, dir string, args []string, out, errOut io.Writer, transport http.RoundTripper) error {
+	if len(args) > 1 || len(args) == 1 && args[0] != "refresh" {
+		return errors.New("usage: starscode models [refresh]")
+	}
+	if len(args) == 1 {
+		result, err := modelcatalog.Refresh(ctx, dir, transport)
 		if err != nil {
 			return err
 		}
-		return json.NewEncoder(out).Encode(items)
+		if result.Reason != "" {
+			fmt.Fprintln(errOut, "warning:", result.Reason)
+		}
 	}
+	_, items, err := providerconfig.ListModelRefs(dir)
+	if err != nil {
+		return providerconfig.ErrInvalid
+	}
+	if err := json.NewEncoder(out).Encode(items); err != nil {
+		return errors.New("output_failed")
+	}
+	return nil
 }
 
 func isTerminal(file *os.File) bool {

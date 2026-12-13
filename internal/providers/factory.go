@@ -27,6 +27,7 @@ func NewConfigured(config providerconfig.Resolved) (providerapi.Provider, error)
 	case providerconfig.ProtocolAnthropicMessages:
 		provider, err = anthropic.New(anthropic.Config{
 			Name: config.ProviderID, BaseURL: config.BaseURL, APIKey: config.APIKey,
+			Catalog:      config.Catalog,
 			MessagesPath: config.CompletionPath, AnthropicVersion: config.AnthropicVersion, Headers: config.Headers,
 		})
 	case providerconfig.ProtocolOpenAIResponses:

@@ -1,0 +1,445 @@
+package providerconfig
+
+import (
+	"encoding/json"
+	"net/url"
+	"regexp"
+	"slices"
+	"strings"
+
+	"github.com/yyZe0122/starscode/v2/internal/driver"
+	"github.com/yyZe0122/starscode/v2/internal/modelcatalog"
+)
+
+type NewProvider struct {
+	ID     string `json:"id"`
+	Fields Fields `json:"fields"`
+}
+
+type Operation struct {
+	Op         string  `json:"op"`
+	ProviderID string  `json:"provider_id,omitempty"`
+	ModelKey   string  `json:"model_key,omitempty"`
+	Fields     Fields  `json:"fields,omitzero"`
+	Slot       string  `json:"slot,omitempty"`
+	Ref        *string `json:"ref,omitempty"`
+}
+
+func (in Inputs) Init(provider NewProvider, main string) (Inputs, error) {
+	if in.Active != "" {
+		return in, ErrExists
+	}
+	id, _, ok := driver.SplitModelRef(main)
+	if !ok || id != provider.ID || !validPatch(provider.Fields, "provider") {
+		return in, ErrInvalid
+	}
+	entry := Fields{}
+	mergeFields(entry, provider.Fields, "provider")
+	return in.save(Fields{"model": main, "provider": Fields{id: entry}}, true, nil)
+}
+
+func (in Inputs) Apply(ops []Operation) (Inputs, error) {
+	doc, _, err := decodeObject(in.config)
+	if err != nil || len(ops) == 0 {
+		return in, ErrInvalid
+	}
+	providers := doc.object("provider")
+	refs := originalReferences(doc, providers)
+	for _, op := range ops {
+		id, key := op.ProviderID, op.ModelKey
+		if op.Op != "set_binding" && !validID(id) {
+			return in, ErrInvalid
+		}
+		switch op.Op {
+		case "put_provider":
+			if !validPatch(op.Fields, "provider") {
+				return in, ErrInvalid
+			}
+			mergeFields(providers.object(id), op.Fields, "provider")
+		case "delete_provider":
+			if _, ok := providers[id]; !ok {
+				return in, ErrInvalid
+			}
+			delete(providers, id)
+			refs.deleted[id] = true
+		case "put_model", "delete_model":
+			provider, ok := providers[id].(Fields)
+			if !ok || !driver.SelectionValue(key) {
+				return in, ErrInvalid
+			}
+			models := provider.object("models")
+			if op.Op == "put_model" {
+				if !validPatch(op.Fields, "model") {
+					return in, ErrInvalid
+				}
+				mergeFields(models.object(key), op.Fields, "model")
+			} else {
+				if _, ok := models[key]; !ok {
+					return in, ErrInvalid
+				}
+				delete(models, key)
+				refs.deleted[id+"/"+key] = true
+			}
+		case "set_binding":
+			if op.Ref == nil {
+				return in, ErrInvalid
+			}
+			if op.Slot == RoleMain {
+				if *op.Ref == "" {
+					return in, ErrInvalid
+				}
+				doc["model"] = *op.Ref
+			} else if _, ok := allowedModelRoles[op.Slot]; !ok {
+				return in, ErrInvalid
+			} else if *op.Ref == "" {
+				delete(doc.object("models"), op.Slot)
+			} else {
+				doc.object("models")[op.Slot] = *op.Ref
+			}
+		default:
+			return in, ErrInvalid
+		}
+	}
+	return in.save(doc, false, refs)
+}
+
+type catalogBinding struct {
+	ref, key string
+}
+
+type editReferences struct {
+	bound   map[string]catalogBinding
+	deleted map[string]bool
+}
+
+// Capture the explicit key each slot selects before any edits. Match
+// lookupModel's exact-first order without requiring a valid whole file.
+// A bad field elsewhere in the original document must remain repairable.
+func originalReferences(doc, providers Fields) *editReferences {
+	refs := &editReferences{bound: map[string]catalogBinding{}, deleted: map[string]bool{}}
+	record := func(role string, value any) {
+		ref, _ := value.(string)
+		id, key, ok := driver.SplitModelRef(ref)
+		if !ok {
+			return
+		}
+		p, _ := providers[id].(Fields)
+		models, _ := p["models"].(Fields)
+		if _, exact := models[key]; exact {
+			refs.bound[role] = catalogBinding{ref, key}
+		} else if _, alias := models[ref]; alias {
+			refs.bound[role] = catalogBinding{ref, ref}
+		}
+	}
+	record(RoleMain, doc["model"])
+	slots, _ := doc["models"].(Fields)
+	for role := range allowedModelRoles {
+		record(role, slots[role])
+	}
+	return refs
+}
+
+func (o Fields) object(key string) Fields {
+	child, ok := o[key].(Fields)
+	if !ok {
+		child = Fields{}
+		o[key] = child
+	}
+	return child
+}
+
+// Only change supplied fields, including individual headers and model limits.
+// An empty credential removes the reference, never the corresponding env entry.
+func mergeFields(dst, patch Fields, kind string) {
+	for k, v := range patch {
+		if sub, ok := v.(Fields); ok {
+			child := k
+			if kind == "models" {
+				child = "model"
+			}
+			mergeFields(dst.object(k), sub, child)
+		} else if v == "" && (kind == "headers" || kind == "options" && k == "apiKey" ||
+			kind == "model" && k == "responseFormat" ||
+			kind == "provider" && (k == "protocol" || k == "type" || k == "acp_profile")) {
+			delete(dst, k)
+		} else {
+			dst[k] = v
+		}
+	}
+}
+
+func (in Inputs) save(doc Fields, init bool, refs *editReferences) (Inputs, error) {
+	data, err := json.Marshal(doc)
+	if err != nil || len(data) > maxConfigBytes {
+		return in, ErrInvalid
+	}
+	if _, err = in.checkedFile(doc, data, refs); err != nil {
+		return in, err
+	}
+	name := in.Active
+	if init {
+		name = Filename
+	}
+	return in.publish(name, data, init)
+}
+
+func validID(id string) bool {
+	return driver.SelectionValue(id) && !strings.ContainsAny(id, "/\x00\r\n")
+}
+
+var headerName = regexp.MustCompile("^[!#$%&'*+.^_`|~0-9A-Za-z-]+$")
+
+// HTTP names are case-insensitive. Keep their original spelling for targeted
+// edits, and ignore exact-key removals only while validating a patch.
+func validHeaders(headers Fields, patch bool) bool {
+	seen := make(map[string]bool, len(headers))
+	for name, value := range headers {
+		s, ok := value.(string)
+		if !headerName.MatchString(name) || !ok || patch && !validReference(s) {
+			return false
+		}
+		if patch && s == "" {
+			continue
+		}
+		key := strings.ToLower(name)
+		if seen[key] {
+			return false
+		}
+		seen[key] = true
+	}
+	return true
+}
+
+func validPatch(fields Fields, kind string) bool {
+	if fields == nil {
+		return false
+	}
+	if kind == "headers" {
+		return validHeaders(fields, true)
+	}
+	for k, v := range fields {
+		child, object := v.(Fields)
+		if object {
+			switch {
+			case kind == "provider" && (k == "env" || k == "options" || k == "models"),
+				kind == "options" && k == "headers", kind == "model" && k == "limit":
+				if !validPatch(child, k) {
+					return false
+				}
+			case kind == "models":
+				if !driver.SelectionValue(k) || !validPatch(child, "model") {
+					return false
+				}
+			default:
+				return false
+			}
+			continue
+		}
+		s, isString := v.(string)
+		if v == nil || isString && strings.Contains(s, "{file:") {
+			return false
+		}
+		switch kind {
+		case "provider":
+			if !isString || !slices.Contains([]string{"driver", "executable", "acp_profile", "protocol", "type"}, k) {
+				return false
+			}
+		case "options":
+			if !isString {
+				return false
+			}
+			switch k {
+			case "apiKey":
+				if !validReference(s) {
+					return false
+				}
+			case "baseURL", "completionPath":
+				if _, redacted := displayURL(s); redacted {
+					return false
+				}
+			case "responseFormat", "anthropicVersion":
+			default:
+				return false
+			}
+		case "env":
+			if !isString || k != "LANG" && k != "LC_ALL" {
+				return false
+			}
+		case "model":
+			if !slices.Contains([]string{"name", "id", "temperature", "responseFormat", "maxTokens", "contextWindow",
+				"nativeCompaction", "reasoningEffort", "imageInput", "imageOutput", "videoInput"}, k) {
+				return false
+			}
+		case "limit":
+			if k != "output" && k != "context" {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// Validate the final object, including every optional slot, without resolving
+// credentials. This also allows a malformed field to be replaced in one edit.
+func (in Inputs) checkedFile(doc Fields, data []byte, refs *editReferences) (File, error) {
+	f, err := decodeConfig("", data)
+	if err != nil || validateModelRoles(f) != nil {
+		return File{}, ErrInvalid
+	}
+	for key := range doc {
+		if !slices.Contains([]string{"$schema", "provider", "model", "models", "roles", "chat", "mcp"}, key) {
+			return File{}, ErrInvalid
+		}
+		if doc[key] == nil && key != "chat" {
+			return File{}, ErrInvalid
+		}
+	}
+	providers, _ := doc["provider"].(Fields)
+	catalog := modelcatalog.LoadWithObserver(in.dir, in.observeCatalog)
+	for id, p := range f.Provider {
+		if !validID(id) {
+			return File{}, ErrInvalid
+		}
+		// decodeOfficial enforces the disjoint official schema.
+		if p.Driver != "" {
+			continue
+		}
+		entry, _ := providers[id].(Fields)
+		if !httpShape(entry) || !httpValid(p, id, catalog) {
+			return File{}, ErrInvalid
+		}
+	}
+	check := func(role, ref string) error {
+		id, key, ok := driver.SplitModelRef(ref)
+		if !ok {
+			return ErrInvalid
+		}
+		p, found := f.Provider[id]
+		if !found {
+			if refs != nil && refs.deleted[id] {
+				return ErrInUse
+			}
+			return ErrInvalid
+		}
+		if refs != nil {
+			// Neither an alias nor an empty pass-through catalog can take
+			// the place of a deleted entry still selected by a binding.
+			original := refs.bound[role]
+			if _, kept := p.Models[original.key]; original.ref == ref && !kept {
+				return ErrInUse
+			}
+			// A new binding cannot revive a removed key via pass-through.
+			_, exact := p.Models[key]
+			_, alias := p.Models[ref]
+			if !exact && !alias && (refs.deleted[ref] || refs.deleted[id+"/"+ref]) {
+				return ErrInUse
+			}
+		}
+		if role == RoleCompact && p.Driver != "" || role != RoleMain && p.Driver == ACPDriver {
+			return ErrInvalid
+		}
+		if _, ok := lookupModel(p.Models, id, key); !ok {
+			return ErrInvalid
+		}
+		return nil
+	}
+	if err := check(RoleMain, f.Model); err != nil {
+		return File{}, err
+	}
+	for role, ref := range f.Models {
+		if _, ok := allowedModelRoles[role]; !ok {
+			return File{}, ErrInvalid
+		}
+		if ref == "" {
+			continue
+		}
+		if err := check(role, ref); err != nil {
+			return File{}, err
+		}
+	}
+	if f.Chat != nil {
+		// An unexpanded search URL is checked on first successful load.
+		deferredURL := false
+		if f.Chat.WebSearchBackend() == WebSearchSearxNG {
+			raw := strings.TrimSpace(f.Chat.Web.SearxNGURL)
+			_, env := placeholder(raw, "env")
+			_, file := placeholder(raw, "file")
+			deferredURL = env || file
+		}
+		if validateChatCommands(f.Chat.Commands, in.observeScan) != nil || !deferredURL && f.Chat.validateWeb() != nil {
+			return File{}, ErrInvalid
+		}
+	}
+	if f.MCP != nil && f.MCP.validate() != nil {
+		return File{}, ErrInvalid
+	}
+	return f, nil
+}
+
+func httpShape(entry Fields) bool {
+	// Go's JSON decoder accepts case aliases and null scalar fields. Neither
+	// may bypass the exact-case credential and model boundaries.
+	for k, v := range entry {
+		switch k {
+		case "options":
+			opts, ok := v.(Fields)
+			if !ok {
+				return false
+			}
+			for k, v := range opts {
+				switch k {
+				case "headers":
+					headers, ok := v.(Fields)
+					if !ok || !validHeaders(headers, false) {
+						return false
+					}
+				case "apiKey", "completionPath", "responseFormat", "anthropicVersion", "baseURL":
+					if v == nil {
+						return false
+					}
+				default:
+					return false
+				}
+			}
+		case "models":
+			models, ok := v.(Fields)
+			if !ok || !validPatch(models, "models") {
+				return false
+			}
+			for _, raw := range models {
+				if format, set := raw.(Fields)["responseFormat"]; set && format != "auto" && format != "json_object" && format != "json_schema" {
+					return false
+				}
+			}
+		case "protocol":
+			if v != ProtocolOpenAIChat && v != ProtocolOpenAIResponses && v != ProtocolAnthropicMessages && v != ProtocolGeminiGenerate {
+				return false
+			}
+		case "type":
+			if v == nil {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func httpValid(p Provider, id string, catalog modelcatalog.Catalog) bool {
+	u, err := url.Parse(p.Options.BaseURL)
+	if err != nil || u.Hostname() == "" || u.Scheme != "http" && u.Scheme != "https" {
+		return false
+	}
+	if _, err := resolveProvider("", id, "default", p, Model{}, catalog); err != nil {
+		return false
+	}
+	for key, m := range p.Models {
+		if _, err := resolveProvider("", id, key, p, m, catalog); err != nil {
+			return false
+		}
+	}
+	return true
+}

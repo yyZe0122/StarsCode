@@ -1,6 +1,7 @@
 package providerconfig
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -118,7 +119,19 @@ func decodeConfigFile(path string) (File, error) {
 		return File{}, fmt.Errorf("open provider config %s: %w", path, err)
 	}
 	defer file.Close()
-	decoder := json.NewDecoder(io.LimitReader(file, 1<<20))
+	data, err := io.ReadAll(io.LimitReader(file, maxConfigBytes+1))
+	if err != nil {
+		return File{}, err
+	}
+	config, err := decodeConfig(path, data)
+	if err == nil {
+		_, _, err = decodeObject(data)
+	}
+	return config, err
+}
+
+func decodeConfig(path string, data []byte) (File, error) {
+	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.DisallowUnknownFields()
 	var config File
 	if err := decoder.Decode(&config); err != nil {
@@ -131,7 +144,7 @@ func decodeConfigFile(path string) (File, error) {
 }
 
 // resolveProvider consumes credentials already resolved by the config loader.
-func resolveProvider(path, providerID, modelID string, provider Provider, modelConfig Model) (Resolved, error) {
+func resolveProvider(path, providerID, modelID string, provider Provider, modelConfig Model, catalog modelcatalog.Catalog) (Resolved, error) {
 	protocol, err := resolveProtocol(provider.Protocol, provider.Type)
 	if err != nil {
 		return Resolved{}, fmt.Errorf("provider %q: %w", providerID, err)
@@ -156,7 +169,7 @@ func resolveProvider(path, providerID, modelID string, provider Provider, modelC
 	if modelConfig.Temperature != nil && (*modelConfig.Temperature < 0 || *modelConfig.Temperature > 2) {
 		return Resolved{}, fmt.Errorf("model %q temperature must be between 0 and 2", modelID)
 	}
-	if err := applyModelLimits(&modelConfig, modelID); err != nil {
+	if err := applyModelLimits(&modelConfig, modelID, catalog.Lookup(wireID)); err != nil {
 		return Resolved{}, err
 	}
 	reasoningEffort := strings.TrimSpace(modelConfig.ReasoningEffort)
@@ -167,7 +180,11 @@ func resolveProvider(path, providerID, modelID string, provider Provider, modelC
 		return Resolved{}, fmt.Errorf("model %q nativeCompaction requires openai-responses", modelID)
 	}
 	return Resolved{
+		Catalog:          catalog,
 		NativeCompaction: modelConfig.NativeCompaction,
+		ImageInput:       modelConfig.ImageInput,
+		ImageOutput:      modelConfig.ImageOutput,
+		VideoInput:       modelConfig.VideoInput,
 		Source:           path, SelectionRef: providerID + "/" + modelID,
 		ProviderID: providerID, Protocol: protocol, ModelID: wireID,
 		BaseURL: baseURL, APIKey: provider.Options.APIKey,
@@ -183,7 +200,7 @@ func resolveProvider(path, providerID, modelID string, provider Provider, modelC
 	}, nil
 }
 
-func applyModelLimits(modelConfig *Model, modelID string) error {
+func applyModelLimits(modelConfig *Model, modelID string, limits modelcatalog.Limits) error {
 	if modelConfig.MaxTokens < 0 {
 		return fmt.Errorf("model %q maxTokens must not be negative", modelID)
 	}
@@ -205,11 +222,6 @@ func applyModelLimits(modelConfig *Model, modelID string) error {
 		}
 	}
 
-	query := strings.TrimSpace(modelConfig.ID)
-	if query == "" {
-		query = modelID
-	}
-	limits := modelcatalog.Lookup(query)
 	if modelConfig.ContextWindow == 0 {
 		modelConfig.ContextWindow = limits.Context
 	}
@@ -294,6 +306,9 @@ func (c configValues) resolve(value string) (string, error) {
 		if value := strings.TrimSpace(c.env[envKey(inner)]); value != "" {
 			return value, nil
 		}
+		if !credentialKey.MatchString(inner) {
+			return "", errors.New("referenced environment variable is unavailable")
+		}
 		return "", fmt.Errorf("environment variable %s is unavailable", inner)
 	}
 	if inner, ok := placeholder(value, "file"); ok {
@@ -303,7 +318,15 @@ func (c configValues) resolve(value string) (string, error) {
 		}
 		content, err := os.ReadFile(filepath.Clean(path))
 		if err != nil {
-			return "", err
+			// PathError carries the private reference into the snapshot.
+			switch {
+			case errors.Is(err, os.ErrNotExist):
+				return "", fmt.Errorf("read referenced file: %w", os.ErrNotExist)
+			case errors.Is(err, os.ErrPermission):
+				return "", fmt.Errorf("read referenced file: %w", os.ErrPermission)
+			default:
+				return "", errors.New("cannot read referenced file")
+			}
 		}
 		resolved := strings.TrimSpace(string(content))
 		if resolved == "" {
@@ -315,6 +338,10 @@ func (c configValues) resolve(value string) (string, error) {
 }
 
 func (c configValues) resolveMap(values map[string]string) (map[string]string, error) {
+	return c.resolveMapWith(values, nil)
+}
+
+func (c configValues) resolveMapWith(values map[string]string, collect func(name, source, value string)) (map[string]string, error) {
 	if len(values) == 0 {
 		return nil, nil
 	}
@@ -327,6 +354,9 @@ func (c configValues) resolveMap(values map[string]string) (map[string]string, e
 		resolvedValue, err := c.resolve(value)
 		if err != nil {
 			return nil, fmt.Errorf("header %q: %w", name, err)
+		}
+		if collect != nil {
+			collect(name, value, resolvedValue)
 		}
 		resolved[name] = resolvedValue
 	}

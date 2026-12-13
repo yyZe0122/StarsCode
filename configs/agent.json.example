@@ -12,6 +12,9 @@
       "models": {
         "deepseek-chat": {
           "name": "DeepSeek Chat",
+          "imageInput": false,
+          "imageOutput": false,
+          "videoInput": false,
           "maxTokens": 4096
         }
       }

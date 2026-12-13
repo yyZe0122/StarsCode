@@ -16,6 +16,9 @@ import (
 
 // Compact returns the entire canonical window, never just its encrypted item.
 func (p *Provider) Compact(ctx context.Context, request providerapi.CompletionRequest, focus string) (*providerapi.Replay, providerapi.Usage, error) {
+	if request.WriteImage != nil || providerhttp.HasMedia(request.Messages) {
+		return nil, providerapi.Usage{}, errors.New("native compaction cannot include media")
+	}
 	raw, err := p.requestBody(request)
 	if err != nil {
 		return nil, providerapi.Usage{}, err
@@ -43,7 +46,7 @@ func (p *Provider) Compact(ctx context.Context, request providerapi.CompletionRe
 	}
 	defer response.Body.Close()
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		return nil, providerapi.Usage{}, providerhttp.StatusError(p.name, response)
+		return nil, providerapi.Usage{}, p.statusError(response, p.redactErrors)
 	}
 	raw, err = providerhttp.ReadLimited(response.Body, p.maxBodyBytes)
 	if err != nil {
@@ -59,6 +62,9 @@ func (p *Provider) Compact(ctx context.Context, request providerapi.CompletionRe
 		return nil, providerapi.Usage{}, providerhttp.Protocol(p.name, errors.New("compacted output must be a non-empty UTF-8 JSON array"))
 	}
 	for i, item := range items {
+		if containsMedia(item) {
+			return nil, providerapi.Usage{}, providerhttp.Protocol(p.name, errUnexpectedMedia)
+		}
 		var fields map[string]json.RawMessage
 		var itemType string
 		if json.Unmarshal(item, &fields) != nil || json.Unmarshal(fields["type"], &itemType) != nil || strings.TrimSpace(itemType) == "" {

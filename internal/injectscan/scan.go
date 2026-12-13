@@ -17,25 +17,55 @@ var ErrRejected = errors.New("injectscan: content rejected")
 // MaxScanRunes caps work per call (very large blobs still fail closed if dirty prefix).
 const MaxScanRunes = 200_000
 
+type Result uint8
+
+const (
+	Clean Result = iota
+	MarkerDetected
+	TextRejected
+)
+
+// Observer receives only the outcome, never the input or diagnostic text.
+type Observer func(Result)
+
 // Scan reports whether text is safe to store/inject as system-side instruction text.
 // Empty input is OK. Returns ErrRejected wrapped with a short reason on failure.
 func Scan(text string) error {
-	if text == "" {
-		return nil
-	}
-	if !utf8.ValidString(text) {
-		return fmt.Errorf("%w: invalid utf-8", ErrRejected)
-	}
-	if utf8.RuneCountInString(text) > MaxScanRunes {
-		return fmt.Errorf("%w: exceeds max scan runes", ErrRejected)
-	}
-	if err := scanInvisible(text); err != nil {
-		return err
-	}
-	if err := scanInjectionMarkers(text); err != nil {
+	return ScanWithObserver(text, nil)
+}
+
+// ScanWithObserver reports one result per call. Without an observer, marker
+// warnings retain the standalone logging behavior.
+func ScanWithObserver(text string, observe Observer) error {
+	result, err := scan(text)
+	if observe != nil {
+		observe(result)
+	} else if result == MarkerDetected {
 		slog.Warn("instruction text diagnostic", "component", "injectscan", "error", err)
 	}
+	if result == TextRejected {
+		return err
+	}
 	return nil
+}
+
+func scan(text string) (Result, error) {
+	if text == "" {
+		return Clean, nil
+	}
+	if !utf8.ValidString(text) {
+		return TextRejected, fmt.Errorf("%w: invalid utf-8", ErrRejected)
+	}
+	if utf8.RuneCountInString(text) > MaxScanRunes {
+		return TextRejected, fmt.Errorf("%w: exceeds max scan runes", ErrRejected)
+	}
+	if err := scanInvisible(text); err != nil {
+		return TextRejected, err
+	}
+	if err := scanInjectionMarkers(text); err != nil {
+		return MarkerDetected, err
+	}
+	return Clean, nil
 }
 
 func scanInvisible(text string) error {

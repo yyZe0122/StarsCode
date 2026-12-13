@@ -49,6 +49,7 @@ type Provider struct {
 	responseFormat  string
 	responseFormats sync.Map
 	headers         http.Header
+	redactErrors    bool
 }
 
 func New(config Config) (*Provider, error) {
@@ -96,11 +97,13 @@ func New(config Config) (*Provider, error) {
 		name: name, baseURL: parsed, apiKey: config.APIKey,
 		client: client, maxBodyBytes: maxBody,
 		completionPath: completionPath, responseFormat: responseFormat, headers: headers,
+		redactErrors: providerhttp.RedactErrors(config.APIKey, headers, completionPath),
 	}, nil
 }
 
 func (p *Provider) Complete(ctx context.Context, request providerapi.CompletionRequest) (providerapi.CompletionResponse, error) {
-	response, err := p.doCompletion(ctx, request, false)
+	redact := p.redactErrors || providerhttp.HasMedia(request.Messages)
+	response, err := p.doCompletion(ctx, request, false, redact)
 	if err != nil {
 		return providerapi.CompletionResponse{}, err
 	}
@@ -114,7 +117,7 @@ func (p *Provider) Complete(ctx context.Context, request providerapi.CompletionR
 		return providerapi.CompletionResponse{}, p.protocol(errors.New("invalid JSON response"))
 	}
 	if len(decoded.Error) > 0 && string(decoded.Error) != "null" {
-		return providerapi.CompletionResponse{}, providerhttp.StreamError(p.name, decoded.Error)
+		return providerapi.CompletionResponse{}, providerhttp.StreamError(p.name, decoded.Error, redact)
 	}
 	if len(decoded.Choices) == 0 {
 		return providerapi.CompletionResponse{}, p.protocol(errors.New("response has no choices"))
@@ -127,11 +130,14 @@ func (p *Provider) Complete(ctx context.Context, request providerapi.CompletionR
 	result := providerapi.CompletionResponse{Usage: usageFrom(decoded.Usage)}
 	if choice != nil {
 		result.Content, result.Thinking = choice.Message.Content, choice.Message.ReasoningContent
-		result.FinishReason = choice.FinishReason
+		result.FinishReason = providerhttp.FinishReason(choice.FinishReason, redact)
 	}
 	var blockedFallback, refused bool
 	var incompleteReason string
 	for _, candidate := range decoded.Choices {
+		if candidate.Message.hasInlineMedia() {
+			return providerapi.CompletionResponse{}, p.protocol(errors.New("unexpected media in chat output"))
+		}
 		blockedFallback = blockedFallback || len(candidate.Message.ToolCalls) > 0 || candidate.Message.FunctionCall != nil
 		if incompleteReason == "" {
 			incompleteReason = candidate.incompleteFinishReason()
@@ -151,7 +157,7 @@ func (p *Provider) Complete(ctx context.Context, request providerapi.CompletionR
 	}
 	result.Outcome = completionOutcome(choice.FinishReason, strings.TrimSpace(result.Content) != "" && !blockedFallback && incompleteReason == "")
 	if result.Outcome == providerapi.CompletionComplete && incompleteReason != "" {
-		result.FinishReason = incompleteReason
+		result.FinishReason = providerhttp.FinishReason(incompleteReason, redact)
 		result.Outcome = completionOutcome(incompleteReason, false)
 		return result, nil
 	}
@@ -196,7 +202,8 @@ func (p *Provider) Stream(ctx context.Context, request providerapi.CompletionReq
 	if handler == nil {
 		return p.invalid(errors.New("stream handler is required"))
 	}
-	response, err := p.doCompletion(ctx, request, true)
+	redact := p.redactErrors || providerhttp.HasMedia(request.Messages)
+	response, err := p.doCompletion(ctx, request, true, redact)
 	if err != nil {
 		return err
 	}
@@ -215,7 +222,7 @@ func (p *Provider) Stream(ctx context.Context, request providerapi.CompletionReq
 			outcome := completionOutcome(finishReason, hasText && !blockedFallback && incompleteReason == "")
 			if outcome == providerapi.CompletionComplete && incompleteReason != "" {
 				return true, handler(providerapi.StreamEvent{
-					Type: providerapi.StreamComplete, FinishReason: incompleteReason,
+					Type: providerapi.StreamComplete, FinishReason: providerhttp.FinishReason(incompleteReason, redact),
 					Outcome: completionOutcome(incompleteReason, false), Usage: &usage,
 				})
 			}
@@ -236,7 +243,8 @@ func (p *Provider) Stream(ctx context.Context, request providerapi.CompletionReq
 				completedCalls = append(completedCalls, toolCall)
 			}
 			return true, providerapi.EmitResponse(providerapi.CompletionResponse{
-				FinishReason: finishReason, Outcome: outcome, ToolCalls: completedCalls, Usage: usage, Replay: p.replay(request.Model, thinking),
+				FinishReason: providerhttp.FinishReason(finishReason, redact), Outcome: outcome,
+				ToolCalls: completedCalls, Usage: usage, Replay: p.replay(request.Model, thinking),
 			}, handler)
 		}
 		var chunk chatResponse
@@ -245,10 +253,10 @@ func (p *Provider) Stream(ctx context.Context, request providerapi.CompletionReq
 			return false, p.protocol(errors.New("invalid streaming JSON response"))
 		}
 		if len(chunk.Error) > 0 && string(chunk.Error) != "null" {
-			return false, providerhttp.StreamError(p.name, chunk.Error)
+			return false, providerhttp.StreamError(p.name, chunk.Error, redact)
 		}
 		if eventName == "error" {
-			return false, providerhttp.StreamError(p.name, raw)
+			return false, providerhttp.StreamError(p.name, raw, redact)
 		}
 		if next := usageFrom(chunk.Usage); next != (providerapi.Usage{}) {
 			usage = next
@@ -267,6 +275,9 @@ func (p *Provider) Stream(ctx context.Context, request providerapi.CompletionReq
 		}
 		var refusal string
 		for _, candidate := range chunk.Choices {
+			if candidate.Delta.hasInlineMedia() {
+				return false, p.protocol(errors.New("unexpected media in chat output"))
+			}
 			blockedFallback = blockedFallback || len(candidate.Delta.ToolCalls) > 0 || candidate.Delta.FunctionCall != nil
 			if incompleteReason == "" {
 				incompleteReason = candidate.incompleteFinishReason()
@@ -333,11 +344,12 @@ func (p *Provider) Stream(ctx context.Context, request providerapi.CompletionReq
 	}
 	return nil
 }
-func (p *Provider) doCompletion(ctx context.Context, request providerapi.CompletionRequest, stream bool) (*http.Response, error) {
+
+func (p *Provider) doCompletion(ctx context.Context, request providerapi.CompletionRequest, stream, redact bool) (*http.Response, error) {
 	format := p.responseFormatFor(request.Model)
 	fellBack := false
 	for {
-		body, err := p.requestBodyWithFormat(request, stream, format)
+		body, err := p.requestBodyWithFormat(ctx, request, stream, format)
 		if err != nil {
 			return nil, p.invalid(err)
 		}
@@ -351,7 +363,7 @@ func (p *Provider) doCompletion(ctx context.Context, request providerapi.Complet
 			}
 			return response, nil
 		}
-		statusErr := p.statusError(response)
+		statusErr := p.requestStatusError(response, redact)
 		_ = response.Body.Close()
 		if request.ResponseSchema == nil || format != ResponseFormatJSONSchema || !p.shouldFallbackToJSONObject(response.StatusCode, statusErr) {
 			return nil, statusErr
@@ -383,10 +395,10 @@ func (p *Provider) responseFormatFor(model string) string {
 }
 
 func (p *Provider) requestBody(request providerapi.CompletionRequest, stream bool) ([]byte, error) {
-	return p.requestBodyWithFormat(request, stream, p.responseFormatFor(request.Model))
+	return p.requestBodyWithFormat(nil, request, stream, p.responseFormatFor(request.Model))
 }
 
-func (p *Provider) requestBodyWithFormat(request providerapi.CompletionRequest, stream bool, format string) ([]byte, error) {
+func (p *Provider) requestBodyWithFormat(ctx context.Context, request providerapi.CompletionRequest, stream bool, format string) ([]byte, error) {
 	if strings.TrimSpace(request.Model) == "" || len(request.Messages) == 0 {
 		return nil, errors.New("model and at least one message are required")
 	}
@@ -406,7 +418,22 @@ func (p *Provider) requestBodyWithFormat(request providerapi.CompletionRequest, 
 		if len(message.ToolCalls) > 0 && message.Role != providerapi.RoleAssistant {
 			return nil, fmt.Errorf("non-assistant message %d cannot contain tool calls", i)
 		}
-		converted := chatMessage{Role: string(message.Role), Content: message.Content, ToolCallID: message.ToolCallID}
+		imageURL, err := providerhttp.ImageURL(ctx, request, message)
+		if err != nil {
+			return nil, err
+		}
+		text := message.Text()
+		if message.Blocks != nil && message.Role == providerapi.RoleAssistant && text == "" {
+			continue
+		}
+		converted := chatMessage{Role: string(message.Role), Content: text, ToolCallID: message.ToolCallID}
+		if imageURL != "" {
+			var parts []map[string]any
+			if text != "" {
+				parts = append(parts, map[string]any{"type": "text", "text": text})
+			}
+			converted.Content = append(parts, map[string]any{"type": "image_url", "image_url": map[string]string{"url": imageURL}})
+		}
 		if replay := message.ReplayFor(p.name+"/openai-chat", request.Model); len(replay) > 0 {
 			_ = json.Unmarshal(replay, &converted.ReasoningContent)
 		}
@@ -421,6 +448,9 @@ func (p *Provider) requestBodyWithFormat(request providerapi.CompletionRequest, 
 			})
 		}
 		messages = append(messages, converted)
+	}
+	if len(messages) == 0 {
+		return nil, errors.New("no replayable messages")
 	}
 	payload := chatRequest{
 		Model: request.Model, Messages: messages, Stream: stream,
@@ -507,6 +537,10 @@ func (p *Provider) protocol(err error) error {
 }
 
 func (p *Provider) statusError(response *http.Response) error {
+	return p.requestStatusError(response, p.redactErrors)
+}
+
+func (p *Provider) requestStatusError(response *http.Response, redact bool) error {
 	kind := providerapi.ErrorProtocol
 	retryable := false
 	switch response.StatusCode {
@@ -521,11 +555,20 @@ func (p *Provider) statusError(response *http.Response) error {
 			kind, retryable = providerapi.ErrorUnavailable, true
 		}
 	}
-	return &providerapi.ProviderError{
+	failure := &providerapi.ProviderError{
 		Provider: p.name, Kind: kind, StatusCode: response.StatusCode,
 		Retryable: retryable, RetryAfter: providerhttp.ParseRetryAfter(response.Header.Get("Retry-After")),
 		Err: providerStatusMessage(response.Body),
 	}
+	if redact {
+		// Classify the original envelope locally, including code and param.
+		detail := "provider rejected the request"
+		if p.shouldFallbackToJSONObject(response.StatusCode, failure) {
+			detail = "unsupported response_format"
+		}
+		failure.Err = providerhttp.RedactedDetail(failure.Err, detail)
+	}
+	return failure
 }
 
 func providerStatusMessage(body io.Reader) error {
@@ -609,7 +652,7 @@ type chatRequest struct {
 type chatMessage struct {
 	ReasoningContent string         `json:"reasoning_content,omitempty"`
 	Role             string         `json:"role"`
-	Content          string         `json:"content"`
+	Content          any            `json:"content"`
 	ToolCallID       string         `json:"tool_call_id,omitempty"`
 	ToolCalls        []chatToolCall `json:"tool_calls,omitempty"`
 }
@@ -713,6 +756,19 @@ type choiceMessage struct {
 		ID       string       `json:"id"`
 		Function chatFunction `json:"function"`
 	} `json:"tool_calls"`
+}
+
+func (m choiceMessage) hasInlineMedia() bool {
+	if providerhttp.HasInlineMedia(m.Content) || providerhttp.HasInlineMedia(m.ReasoningContent) ||
+		m.Refusal != nil && providerhttp.HasInlineMedia(*m.Refusal) {
+		return true
+	}
+	for _, call := range m.ToolCalls {
+		if providerhttp.HasInlineMedia(call.Function.Arguments) {
+			return true
+		}
+	}
+	return false
 }
 
 type tokenUsage struct {

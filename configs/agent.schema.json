@@ -103,6 +103,21 @@
                 "type": "boolean",
                 "default": false,
                 "description": "Opt in to the Responses /compact endpoint when supported by this service and model."
+              },
+              "imageInput": {
+                "type": "boolean",
+                "default": false,
+                "description": "Allow image input for this model with openai-chat or openai-responses."
+              },
+              "imageOutput": {
+                "type": "boolean",
+                "default": false,
+                "description": "Allow explicit image generation requests for this model with openai-responses."
+              },
+              "videoInput": {
+                "type": "boolean",
+                "default": false,
+                "description": "Allow video input for this model with gemini-generate-content."
               }
             }
           }

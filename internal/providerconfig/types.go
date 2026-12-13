@@ -4,6 +4,8 @@ package providerconfig
 import (
 	"slices"
 	"strings"
+
+	"github.com/yyZe0122/starscode/v2/internal/modelcatalog"
 )
 
 const (
@@ -109,6 +111,9 @@ type ProviderOptions struct {
 
 type Model struct {
 	NativeCompaction bool   `json:"nativeCompaction,omitempty"`
+	ImageInput       bool   `json:"imageInput,omitempty"`
+	ImageOutput      bool   `json:"imageOutput,omitempty"`
+	VideoInput       bool   `json:"videoInput,omitempty"`
 	Name             string `json:"name,omitempty"`
 	// ID is the wire/API model id sent to the provider (OpenCode model.id).
 	// When empty, the catalog key / selection model segment is used as the wire id.
@@ -131,7 +136,11 @@ type ModelLimit struct {
 }
 
 type Resolved struct {
+	Catalog          modelcatalog.Catalog `json:"-"`
 	NativeCompaction bool
+	ImageInput       bool
+	ImageOutput      bool
+	VideoInput       bool
 	Source           string
 	// SelectionRef is the full selection string providerID/modelID (modelID may contain '/').
 	SelectionRef string

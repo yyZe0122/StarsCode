@@ -3,11 +3,13 @@ package providerconfig
 import (
 	"errors"
 	"fmt"
+	"net/url"
 	"path/filepath"
 	"slices"
 	"strings"
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
+	"github.com/yyZe0122/starscode/v2/internal/injectscan"
 	"github.com/yyZe0122/starscode/v2/internal/modelcatalog"
 )
 
@@ -15,10 +17,12 @@ import (
 type Snapshot struct {
 	path           string
 	file           File
+	catalog        modelcatalog.Catalog
 	providerErrors map[string]error
 	resolutions    map[string]modelResolution
-	Chat           ChatConfig
-	MCP            MCPConfig
+	credentials    credentialValues
+	Chat           ChatConfig `json:"-"`
+	MCP            MCPConfig  `json:"-"`
 	Main           string
 	Roles          map[string]string
 	Models         []ModelRef
@@ -59,9 +63,14 @@ func loadSnapshot(path string, env map[string]string) (*Snapshot, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err = validateModelRoles(file); err != nil {
+	return buildSnapshot(path, file, env, nil, nil)
+}
+
+func buildSnapshot(path string, file File, env map[string]string, observeCatalog modelcatalog.LoadObserver, observeScan injectscan.Observer) (*Snapshot, error) {
+	if err := validateModelRoles(file); err != nil {
 		return nil, err
 	}
+	var err error
 	snapshot := &Snapshot{path: path, file: file, providerErrors: make(map[string]error), Main: strings.TrimSpace(file.Model), Roles: make(map[string]string)}
 	if snapshot.Main == "" {
 		return nil, errors.New("provider config model is required")
@@ -73,6 +82,7 @@ func loadSnapshot(path string, env map[string]string) (*Snapshot, error) {
 	}
 	base := filepath.Dir(path)
 	values := configValues{base, env}
+	snapshot.credentials = make(credentialValues)
 	for name, provider := range file.Provider {
 		if provider.Driver != "" {
 			continue
@@ -82,7 +92,9 @@ func loadSnapshot(path string, env map[string]string) (*Snapshot, error) {
 			snapshot.providerErrors[name] = fmt.Errorf("provider %s apiKey: %w", name, err)
 			continue
 		}
-		provider.Options.Headers, err = values.resolveMap(provider.Options.Headers)
+		// Even an unavailable optional provider can have known credentials.
+		snapshot.credentials.add(provider.Options.APIKey)
+		provider.Options.Headers, err = values.resolveMapWith(provider.Options.Headers, snapshot.credentials.header)
 		if err != nil {
 			snapshot.providerErrors[name] = fmt.Errorf("provider %s headers: %w", name, err)
 			continue
@@ -96,8 +108,11 @@ func loadSnapshot(path string, env map[string]string) (*Snapshot, error) {
 	if err = snapshot.Chat.resolveWeb(values); err != nil {
 		return nil, err
 	}
-	if err = snapshot.Chat.validate(); err != nil {
+	if err = snapshot.Chat.validateWithObserver(observeScan); err != nil {
 		return nil, err
+	}
+	if snapshot.Chat.WebEnabled() && snapshot.Chat.WebSearchBackend() == WebSearchTavily {
+		snapshot.credentials.add(snapshot.Chat.Web.TavilyKey)
 	}
 	if file.MCP != nil {
 		snapshot.MCP = *file.MCP
@@ -107,18 +122,33 @@ func loadSnapshot(path string, env map[string]string) (*Snapshot, error) {
 	}
 	if snapshot.MCP.IsEnabled() {
 		for name, server := range snapshot.MCP.Servers {
-			server.Env, err = values.resolveMap(server.Env)
+			// validate checked the transport and remote URL above. A stdio
+			// server may also declare a URL, but never sends its credentials.
+			if transport, _ := server.ResolvedType(); transport != MCPTypeStdio {
+				// Keep the exact escapes of a pasted URL as well as the password sent by HTTP.
+				_, authority, _ := strings.Cut(server.URL, "://")
+				if end := strings.IndexAny(authority, "/?#"); end >= 0 {
+					authority = authority[:end]
+				}
+				if at := strings.LastIndexByte(authority, '@'); at >= 0 {
+					_, raw, _ := strings.Cut(authority[:at], ":")
+					password, _ := url.PathUnescape(raw)
+					snapshot.credentials.add(raw)
+					snapshot.credentials.add(password)
+				}
+			}
+			server.Env, err = values.resolveMapWith(server.Env, snapshot.credentials.mcpEnv)
 			if err != nil {
 				return nil, fmt.Errorf("mcp %s env: %w", name, err)
 			}
-			server.Headers, err = values.resolveMap(server.Headers)
+			server.Headers, err = values.resolveMapWith(server.Headers, snapshot.credentials.header)
 			if err != nil {
 				return nil, fmt.Errorf("mcp %s headers: %w", name, err)
 			}
 			snapshot.MCP.Servers[name] = server
 		}
 	}
-	modelcatalog.Init(base)
+	snapshot.catalog = modelcatalog.LoadWithObserver(base, observeCatalog)
 	snapshot.Models = collectModelRefs(file)
 	snapshot.resolutions = make(map[string]modelResolution, len(snapshot.Models))
 	for i, model := range snapshot.Models {
@@ -236,7 +266,7 @@ func (s *Snapshot) resolve(ref string) (*Resolved, error) {
 	if err := s.providerErrors[provider]; err != nil {
 		return nil, fmt.Errorf("%w: %w", driver.ModelUnavailable, err)
 	}
-	resolved, err := resolveProvider(s.path, provider, model, configured, modelConfig)
+	resolved, err := resolveProvider(s.path, provider, model, configured, modelConfig, s.catalog)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", driver.ModelUnavailable, err)
 	}

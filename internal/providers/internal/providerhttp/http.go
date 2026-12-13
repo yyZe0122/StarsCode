@@ -2,6 +2,7 @@
 package providerhttp
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -71,16 +72,45 @@ func ApplyHeaders(request *http.Request, headers http.Header) {
 	}
 }
 
+// Any configured header or endpoint query may carry credentials. When present,
+// use local diagnostics to prevent remote echoes, including partial values.
+func RedactErrors(apiKey string, headers http.Header, endpoint string) bool {
+	return apiKey != "" || len(headers) != 0 || strings.Contains(endpoint, "?")
+}
+
+// Keep the signal used by compact-and-retry without wrapping the remote text.
+func RedactedDetail(detail error, fallback string) error {
+	if providerapi.IsContextOverflow(detail) {
+		fallback += " (context_length_exceeded)"
+	}
+	return errors.New(fallback)
+}
+
 func ReadLimited(reader io.Reader, maximum int64) ([]byte, error) {
 	limited := io.LimitReader(reader, maximum+1)
 	payload, err := io.ReadAll(limited)
 	if err != nil {
-		return nil, err
+		return nil, bodyReadError(err)
 	}
 	if int64(len(payload)) > maximum {
 		return nil, errors.New("provider response body exceeds configured limit")
 	}
 	return payload, nil
+}
+
+// A transport error can quote a malformed HTTP trailer. Only propagate
+// trusted sentinel errors needed for cancellation, limits and retries.
+func bodyReadError(err error) error {
+	for _, cause := range []error{context.Canceled, context.DeadlineExceeded, io.ErrUnexpectedEOF, bufio.ErrTooLong} {
+		if errors.Is(err, cause) {
+			return cause
+		}
+	}
+	var networkError net.Error
+	if errors.As(err, &networkError) && networkError.Timeout() {
+		return context.DeadlineExceeded
+	}
+	return errors.New("cannot read provider response")
 }
 
 func NetworkError(provider string, ctx context.Context, err error) error {
@@ -99,7 +129,7 @@ func NetworkError(provider string, ctx context.Context, err error) error {
 	}
 }
 
-func StatusError(provider string, response *http.Response) error {
+func StatusError(provider string, response *http.Response, redact bool) error {
 	kind := providerapi.ErrorProtocol
 	retryable := false
 	switch response.StatusCode {
@@ -135,9 +165,13 @@ func StatusError(provider string, response *http.Response) error {
 			message += " (" + string(details.Error.Code) + ")"
 		}
 	}
+	detail := errors.New(message)
+	if redact {
+		detail = RedactedDetail(detail, "provider rejected the request")
+	}
 	return &providerapi.ProviderError{
 		Provider: provider, Kind: kind, StatusCode: response.StatusCode, Retryable: retryable,
-		RetryAfter: ParseRetryAfter(response.Header.Get("Retry-After")), Err: errors.New(message),
+		RetryAfter: ParseRetryAfter(response.Header.Get("Retry-After")), Err: detail,
 	}
 }
 
@@ -146,6 +180,13 @@ func Invalid(provider string, err error) error {
 }
 
 func Protocol(provider string, err error) error {
+	// Decoder errors can include a value from the response.
+	switch problem := err.(type) {
+	case *json.SyntaxError:
+		err = fmt.Errorf("invalid JSON response at byte %d", problem.Offset)
+	case *json.UnmarshalTypeError:
+		err = fmt.Errorf("invalid response field type at byte %d", problem.Offset)
+	}
 	return &providerapi.ProviderError{Provider: provider, Kind: providerapi.ErrorProtocol, Retryable: true, Err: err}
 }
 

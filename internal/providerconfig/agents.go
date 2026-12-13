@@ -20,6 +20,9 @@ import (
 const AgentsPreamble = "The following user/project agent rules guide this reply. " +
 	"Follow the selected execution mode; plan remains read-only regardless of these instructions."
 
+// ProfilePreambleSuffix is part of the hashed text only when profile content survives merging and truncation.
+const ProfilePreambleSuffix = " Later sections take precedence when instructions conflict."
+
 const ruleIndexFile = "agents/index.json"
 
 type ruleDocument struct {
@@ -36,6 +39,31 @@ type ruleBlock struct {
 // ResolveRules reads the two rule scopes for an admitted selection. File edits
 // are observed when the next node starts, independent of the model snapshot.
 func ResolveRules(configDir, workspace string, selection driver.Selection) (driver.RuleBundle, error) {
+	return ResolveRulesWithObserver(configDir, workspace, selection, nil)
+}
+
+// ResolveRulesWithObserver reports each rule document's scan before merging.
+func ResolveRulesWithObserver(configDir, workspace string, selection driver.Selection, observe injectscan.Observer) (driver.RuleBundle, error) {
+	return resolveRules(configDir, workspace, selection, nil, "", observe)
+}
+
+// ValidateProfilePrompt checks the full initial prompt when reading or saving a profile.
+func ValidateProfilePrompt(text string, observe injectscan.Observer) error {
+	if _, err := parseRuleDocument(text, driver.RuleSource{Level: driver.ProfileRules}, observe); err != nil {
+		return ruleError(driver.ProfileRules, "initial_prompt", err)
+	}
+	return nil
+}
+
+// ResolveRulesWithProfile takes the host-verified reference and its matching initial prompt.
+func ResolveRulesWithProfile(configDir, workspace string, selection driver.Selection, ref driver.ProfileRef, initialPrompt string, observe injectscan.Observer) (driver.RuleBundle, error) {
+	if !ref.Valid() {
+		return driver.RuleBundle{}, driver.InvalidSelection
+	}
+	return resolveRules(configDir, workspace, selection, &ref, initialPrompt, observe)
+}
+
+func resolveRules(configDir, workspace string, selection driver.Selection, ref *driver.ProfileRef, initialPrompt string, observe injectscan.Observer) (driver.RuleBundle, error) {
 	var documents []ruleDocument
 	keys := [3]string{selection.Provider, selection.Model, selection.Role}
 	for _, scope := range []struct {
@@ -45,6 +73,14 @@ func ResolveRules(configDir, workspace string, selection driver.Selection) (driv
 		{configDir, [4]driver.RuleLevel{driver.GlobalRules, driver.GlobalProviderRules, driver.GlobalModelRules, driver.GlobalRoleRules}},
 		{workspace, [4]driver.RuleLevel{driver.ProjectRules, driver.ProjectProviderRules, driver.ProjectModelRules, driver.ProjectRoleRules}},
 	} {
+		if scope.levels[0] == driver.ProjectRules && ref != nil {
+			source := driver.RuleSource{Level: driver.ProfileRules, File: "profile-" + ref.ProfileID + ".json", ProfileRef: ref}
+			doc, err := parseRuleDocument(initialPrompt, source, observe)
+			if err != nil {
+				return driver.RuleBundle{}, ruleError(source.Level, source.File, err)
+			}
+			documents = append(documents, doc)
+		}
 		if scope.root == "" {
 			continue
 		}
@@ -61,7 +97,7 @@ func ResolveRules(configDir, workspace string, selection driver.Selection) (driv
 				continue
 			}
 		}
-		sources, err := readRuleScope(root, scope.levels, keys)
+		sources, err := readRuleScope(root, scope.levels, keys, observe)
 		if err != nil {
 			return driver.RuleBundle{}, err
 		}
@@ -70,7 +106,7 @@ func ResolveRules(configDir, workspace string, selection driver.Selection) (driv
 	return mergeRules(documents, selection.Driver)
 }
 
-func readRuleScope(root string, levels [4]driver.RuleLevel, keys [3]string) ([]ruleDocument, error) {
+func readRuleScope(root string, levels [4]driver.RuleLevel, keys [3]string, observe injectscan.Observer) ([]ruleDocument, error) {
 	var documents []ruleDocument
 	add := func(root, file string, level driver.RuleLevel, required bool) error {
 		text, found, err := readRuleFile(root, AgentsFilename)
@@ -81,7 +117,7 @@ func readRuleScope(root string, levels [4]driver.RuleLevel, keys [3]string) ([]r
 			return ruleError(level, file, err)
 		}
 		if found {
-			doc, err := parseRuleDocument(text, driver.RuleSource{Level: level, File: file})
+			doc, err := parseRuleDocument(text, driver.RuleSource{Level: level, File: file}, observe)
 			if err != nil {
 				return ruleError(level, file, err)
 			}
@@ -201,9 +237,9 @@ func readRuleFile(dir, name string) (string, bool, error) {
 	return strings.TrimPrefix(string(raw), "\ufeff"), true, nil
 }
 
-func parseRuleDocument(text string, source driver.RuleSource) (ruleDocument, error) {
+func parseRuleDocument(text string, source driver.RuleSource, observe injectscan.Observer) (ruleDocument, error) {
 	text = strings.ReplaceAll(text, "\r\n", "\n")
-	if err := injectscan.Scan(text); err != nil {
+	if err := injectscan.ScanWithObserver(text, observe); err != nil {
 		return ruleDocument{}, err
 	}
 	doc := ruleDocument{source: source, lines: strings.Split(text, "\n")}
@@ -262,6 +298,7 @@ func mergeRules(documents []ruleDocument, driverID string) (driver.RuleBundle, e
 	}
 	bodies := make([]string, len(documents))
 	remaining := driver.MaxRuleRunes
+	preamble := AgentsPreamble
 	for i := len(documents) - 1; i >= 0; i-- {
 		doc := documents[i]
 		var lines []string
@@ -277,6 +314,9 @@ func mergeRules(documents []ruleDocument, driverID string) (driver.RuleBundle, e
 		body := []rune(strings.TrimSpace(strings.Join(lines, "\n")))
 		source := doc.source
 		source.MergedRunes, source.KeptRunes = len(body), min(len(body), remaining)
+		if source.Level == driver.ProfileRules && source.KeptRunes > 0 {
+			preamble += ProfilePreambleSuffix
+		}
 		summary.Truncated = summary.Truncated || source.KeptRunes < source.MergedRunes
 		remaining -= source.KeptRunes
 		bodies[i], summary.Sources[i] = string(body[:source.KeptRunes]), source
@@ -285,7 +325,7 @@ func mergeRules(documents []ruleDocument, driverID string) (driver.RuleBundle, e
 	for i, body := range bodies {
 		if body != "" {
 			if text.Len() == 0 {
-				text.WriteString(AgentsPreamble)
+				text.WriteString(preamble)
 			}
 			text.WriteString("\n\n### " + string(summary.Sources[i].Level) + "\n" + body)
 		}

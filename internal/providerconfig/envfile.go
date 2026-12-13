@@ -3,6 +3,7 @@ package providerconfig
 import (
 	"bufio"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -29,26 +30,19 @@ func LoadEnvFile(path string) (map[string]string, error) {
 	}
 	defer f.Close()
 
-	scanner := bufio.NewScanner(f)
+	return parseEnv(f, path)
+}
+
+func parseEnv(r io.Reader, path string) (map[string]string, error) {
+	scanner := bufio.NewScanner(r)
 	// Allow long values (API keys).
 	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 	values := make(map[string]string)
 	lineNo := 0
 	for scanner.Scan() {
 		lineNo++
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-		if strings.HasPrefix(line, "export ") {
-			line = strings.TrimSpace(strings.TrimPrefix(line, "export "))
-		}
-		key, val, ok := strings.Cut(line, "=")
-		if !ok {
-			continue
-		}
-		key = strings.TrimSpace(key)
-		if key == "" || strings.ContainsAny(key, " \t") {
+		key, val := envEntry(scanner.Text())
+		if key == "" {
 			continue
 		}
 		val = strings.TrimSpace(val)
@@ -60,7 +54,6 @@ func LoadEnvFile(path string) (map[string]string, error) {
 		if strings.ContainsRune(key, 0) || strings.ContainsRune(val, 0) {
 			return nil, fmt.Errorf("invalid environment entry in %s:%d", path, lineNo)
 		}
-		key = envKey(key)
 		if strings.TrimSpace(values[key]) == "" {
 			values[key] = val
 		}
@@ -69,6 +62,20 @@ func LoadEnvFile(path string) (map[string]string, error) {
 		return nil, fmt.Errorf("read env file %s: %w", path, err)
 	}
 	return values, nil
+}
+
+func envEntry(line string) (string, string) {
+	line = strings.TrimSpace(line)
+	if strings.HasPrefix(line, "#") {
+		return "", ""
+	}
+	line = strings.TrimSpace(strings.TrimPrefix(line, "export "))
+	key, val, ok := strings.Cut(line, "=")
+	key = strings.TrimSpace(key)
+	if !ok || strings.ContainsAny(key, " \t") {
+		return "", ""
+	}
+	return envKey(key), val
 }
 
 // LoadEnvFromConfigDir loads ConfigDir/env if present.

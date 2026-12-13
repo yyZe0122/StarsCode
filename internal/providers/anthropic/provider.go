@@ -19,6 +19,7 @@ import (
 const defaultVersion = "2023-06-01"
 
 type Config struct {
+	Catalog          modelcatalog.Catalog
 	Name             string
 	BaseURL          string
 	APIKey           string
@@ -30,6 +31,7 @@ type Config struct {
 }
 
 type Provider struct {
+	catalog          modelcatalog.Catalog
 	name             string
 	baseURL          *url.URL
 	apiKey           string
@@ -38,6 +40,7 @@ type Provider struct {
 	messagesPath     string
 	anthropicVersion string
 	headers          http.Header
+	redactErrors     bool
 }
 
 func New(config Config) (*Provider, error) {
@@ -76,9 +79,11 @@ func New(config Config) (*Provider, error) {
 		return nil, err
 	}
 	return &Provider{
-		name: name, baseURL: baseURL, apiKey: config.APIKey,
+		catalog: config.Catalog,
+		name:    name, baseURL: baseURL, apiKey: config.APIKey,
 		client: client, maxBodyBytes: maxBody, messagesPath: messagesPath,
 		anthropicVersion: version, headers: headers,
+		redactErrors: providerhttp.RedactErrors(config.APIKey, headers, messagesPath),
 	}, nil
 }
 
@@ -93,7 +98,7 @@ func (p *Provider) Complete(ctx context.Context, request providerapi.CompletionR
 	}
 	defer response.Body.Close()
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		return providerapi.CompletionResponse{}, providerhttp.StatusError(p.name, response)
+		return providerapi.CompletionResponse{}, providerhttp.StatusError(p.name, response, p.redactErrors)
 	}
 	payload, err := providerhttp.ReadLimited(response.Body, p.maxBodyBytes)
 	if err != nil {
@@ -108,7 +113,8 @@ func (p *Provider) decode(raw []byte, model string) (providerapi.CompletionRespo
 		return providerapi.CompletionResponse{}, providerhttp.Protocol(p.name, err)
 	}
 	result := providerapi.CompletionResponse{
-		FinishReason: decoded.StopReason, Outcome: completionOutcome(decoded.StopReason), Usage: usageFromAnthropic(decoded.Usage),
+		FinishReason: providerhttp.FinishReason(decoded.StopReason, p.redactErrors),
+		Outcome:      completionOutcome(decoded.StopReason), Usage: usageFromAnthropic(decoded.Usage),
 	}
 	var blocks []json.RawMessage
 	for _, rawBlock := range decoded.Content {
@@ -168,7 +174,7 @@ func (p *Provider) Stream(ctx context.Context, request providerapi.CompletionReq
 	}
 	defer response.Body.Close()
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		return providerhttp.StatusError(p.name, response)
+		return providerhttp.StatusError(p.name, response, p.redactErrors)
 	}
 	type streamBlock struct {
 		content map[string]json.RawMessage
@@ -200,7 +206,7 @@ func (p *Provider) Stream(ctx context.Context, request providerapi.CompletionReq
 		switch event.Type {
 		case "content_block_start", "content_block_delta", "content_block_stop":
 			if result.StopReason != "" {
-				return false, providerhttp.Protocol(p.name, fmt.Errorf("%s after stop reason %q", event.Type, result.StopReason))
+				return false, providerhttp.Protocol(p.name, fmt.Errorf("%s after stop reason %q", event.Type, providerhttp.FinishReason(result.StopReason, p.redactErrors)))
 			}
 			if event.Index == nil {
 				return false, providerhttp.Protocol(p.name, fmt.Errorf("%s is missing index", event.Type))
@@ -261,7 +267,8 @@ func (p *Provider) Stream(ctx context.Context, request providerapi.CompletionReq
 			}
 			if reason := event.Delta.StopReason; reason != "" {
 				if result.StopReason != "" && result.StopReason != reason {
-					return false, providerhttp.Protocol(p.name, fmt.Errorf("conflicting stop reasons %q and %q", result.StopReason, reason))
+					return false, providerhttp.Protocol(p.name, fmt.Errorf("conflicting stop reasons %q and %q",
+						providerhttp.FinishReason(result.StopReason, p.redactErrors), providerhttp.FinishReason(reason, p.redactErrors)))
 				}
 				result.StopReason = reason
 			}
@@ -299,7 +306,7 @@ func (p *Provider) Stream(ctx context.Context, request providerapi.CompletionReq
 			final.Thinking = ""
 			return true, providerapi.EmitResponse(final, handler)
 		case "error":
-			return false, providerhttp.StreamError(p.name, event.Error)
+			return false, providerhttp.StreamError(p.name, event.Error, p.redactErrors)
 		}
 		return false, nil
 	})
@@ -318,7 +325,7 @@ func (p *Provider) requestBody(request providerapi.CompletionRequest) ([]byte, e
 	}
 	maxTokens := request.MaxOutputTokens
 	if maxTokens <= 0 {
-		maxTokens = modelcatalog.Lookup(request.Model).Output
+		maxTokens = p.catalog.Lookup(request.Model).Output
 		if maxTokens <= 0 {
 			maxTokens = modelcatalog.DefaultMaxOutput
 		}
