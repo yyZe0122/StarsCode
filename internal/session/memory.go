@@ -67,6 +67,7 @@ func cloneRecords(records []Record) []Record {
 }
 
 func cloneMessage(message providerapi.Message) providerapi.Message {
+	message.Blocks = slices.Clone(message.Blocks)
 	message.ToolCalls = slices.Clone(message.ToolCalls)
 	message.Replay = cloneReplay(message.Replay)
 	return message

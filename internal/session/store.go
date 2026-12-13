@@ -412,7 +412,7 @@ func (s *Store) PendingTailToolCalls(ctx context.Context, id string, after int64
 
 func titleFromMessage(title string, message providerapi.Message) string {
 	if title == "" && message.Role == providerapi.RoleUser {
-		runes := []rune(message.Content)
+		runes := []rune(message.Text())
 		return string(runes[:min(80, len(runes))])
 	}
 	return title

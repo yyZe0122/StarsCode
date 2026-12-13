@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
 	"sync"
 )
 
@@ -122,7 +121,7 @@ func (l *TreeLog) openPageSnapshot(ctx context.Context, id string) (*TreeReplay,
 		r.onDecode = l.onDecode
 		return r, nil
 	}
-	file, head, err := l.openTreeSnapshot(ctx, filepath.Join(l.dir, id), id)
+	file, head, err := l.openHistorySnapshot(ctx, id)
 	if err != nil {
 		return nil, err
 	}

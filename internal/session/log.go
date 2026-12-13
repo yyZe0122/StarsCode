@@ -104,8 +104,14 @@ func decodeEvent(line []byte) (logEvent, string, error) {
 	if !utf8.Valid(line) {
 		return event, "", errors.New("invalid UTF-8")
 	}
-	if err := json.Unmarshal(line, &envelope); err != nil {
-		return event, "", err
+	if err := decodeTreeObject(line, map[string]any{
+		"v": &envelope.Version, "crc": &envelope.CRC, "event": &envelope.Event,
+	}); err != nil {
+		var syntax *json.SyntaxError
+		if errors.As(err, &syntax) {
+			return event, "", syntax
+		}
+		return event, "", errors.New("invalid session event envelope")
 	}
 	if envelope.Version != formatVersion {
 		return event, "", fmt.Errorf("unsupported event format version %d", envelope.Version)
@@ -113,10 +119,27 @@ func decodeEvent(line []byte) (logEvent, string, error) {
 	if checksum(envelope.Event) != envelope.CRC {
 		return event, "", errors.New("event CRC32C mismatch")
 	}
-	if err := json.Unmarshal(envelope.Event, &event); err != nil {
-		return event, "", err
+	// A second message key must not overwrite the first before validation.
+	d := json.NewDecoder(bytes.NewReader(envelope.Event))
+	if tok, err := d.Token(); err != nil || tok != json.Delim('{') {
+		return event, "", errors.New("invalid session event")
+	}
+	tok, err := d.Token()
+	key, ok := tok.(string)
+	dst := map[string]any{
+		"create": &event.Create, "configure": &event.Configure,
+		"message": &event.Message, "summary": &event.Summary,
+	}[key]
+	if err != nil || !ok || dst == nil || d.Decode(dst) != nil || d.More() {
+		return event, "", errors.New("expected exactly one valid session event")
 	}
 	return event, envelope.CRC, event.validate()
+}
+
+func (m *logMessage) UnmarshalJSON(raw []byte) error {
+	return decodeTreeObject(raw, map[string]any{
+		"message_id": &m.ID, "message": &m.Message, "usage": &m.Usage, "created_at": &m.CreatedAt,
+	})
 }
 
 func (event logEvent) validate() error {
@@ -163,7 +186,10 @@ func (event logEvent) validatePayload() error {
 		}
 	case event.Message != nil:
 		message := event.Message.Message
-		if !validUTF8(string(message.Role), message.Content, message.Thinking, message.ToolCallID, event.Message.Usage.Cost.Currency) {
+		if err := message.Validate(); err != nil {
+			return err
+		}
+		if !validUTF8(string(message.Role), message.Thinking, message.ToolCallID, event.Message.Usage.Cost.Currency) {
 			return errors.New("invalid UTF-8 in message event")
 		}
 		for _, call := range message.ToolCalls {

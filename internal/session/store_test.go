@@ -538,7 +538,7 @@ func TestFileStoreReportsCorruptCompleteEvents(t *testing.T) {
 			store := openTestStore(t, filepath.Join(t.TempDir(), "sessions"))
 			item := createTestSession(t, store, Session{Workspace: "workspace"})
 			token := acquireTestTurn(t, store, item.ID)
-			appendTestRecord(t, store, item.ID, token, providerapi.Message{Role: providerapi.RoleUser}, providerapi.Usage{})
+			appendTestRecord(t, store, item.ID, token, providerapi.Message{Role: providerapi.RoleUser, Content: "prior"}, providerapi.Usage{})
 			path := filepath.Join(store.sessionDir(item.ID), logName)
 			offset := int64(len(readTestFile(t, path)))
 			line := test.line(t)

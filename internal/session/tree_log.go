@@ -117,10 +117,14 @@ func (l *TreeLog) AppendEvent(ctx context.Context, treeID string, expectedSeq in
 	if err := ioContextErr(ctx); err != nil {
 		return TreeEvent{}, err
 	}
-	if l.dir == "" {
-		return l.appendMemory(ctx, treeID, expectedSeq, typ, payload)
+	in, _ := ctx.Value(treeInputKey{}).(*TreeInput)
+	if in != nil && !in.ref.validForAppend(treeID, expectedSeq, typ) {
+		return TreeEvent{}, ErrInvalidTreeInput
 	}
-	return l.appendFile(ctx, treeID, expectedSeq, typ, payload)
+	if l.dir == "" {
+		return l.appendMemory(ctx, treeID, expectedSeq, typ, payload, in)
+	}
+	return l.appendFile(ctx, treeID, expectedSeq, typ, payload, in)
 }
 
 // ConfirmEvent checks the committed row and synchronizes its directory
@@ -176,7 +180,7 @@ func (l *TreeLog) OpenReplay(ctx context.Context, treeID string, afterSeq int64)
 // Partial reports that at least one corrupt tree could not be ruled out.
 func (l *TreeLog) LatestTreeID(ctx context.Context, matchFirst func(TreeEvent) (bool, error)) (id string, partial bool, err error) {
 	var best TreeSummary
-	corrupt, err := l.scanTreeTimes(ctx, matchFirst, func(candidate TreeSummary) {
+	partial, err = l.scanTreeTimes(ctx, matchFirst, func(candidate TreeSummary) {
 		if best.TreeID == "" || compareTreeActivity(candidate, best) < 0 {
 			best = candidate
 		}
@@ -184,10 +188,7 @@ func (l *TreeLog) LatestTreeID(ctx context.Context, matchFirst func(TreeEvent) (
 	if err != nil {
 		return "", false, err
 	}
-	if best.TreeID == "" && corrupt != nil {
-		return "", false, corrupt
-	}
-	return best.TreeID, corrupt != nil, nil
+	return best.TreeID, partial, nil
 }
 
 // TreeSummary reports a tree's last committed event time.
@@ -208,7 +209,7 @@ type TreeList struct {
 // Like LatestTreeID, it inspects only the first and last committed events.
 func (l *TreeLog) ListTrees(ctx context.Context, matchFirst func(TreeEvent) (bool, error)) (TreeList, error) {
 	list := TreeList{Trees: make([]TreeSummary, 0, maxListedTrees)}
-	corrupt, err := l.scanTreeTimes(ctx, matchFirst, func(candidate TreeSummary) {
+	partial, err := l.scanTreeTimes(ctx, matchFirst, func(candidate TreeSummary) {
 		if len(list.Trees) == maxListedTrees {
 			list.Truncated = true
 			last := len(list.Trees) - 1
@@ -223,10 +224,7 @@ func (l *TreeLog) ListTrees(ctx context.Context, matchFirst func(TreeEvent) (boo
 	if err != nil {
 		return TreeList{}, err
 	}
-	if len(list.Trees) == 0 && corrupt != nil {
-		return TreeList{}, corrupt
-	}
-	list.Partial = corrupt != nil
+	list.Partial = partial
 	return list, nil
 }
 
@@ -237,38 +235,65 @@ func compareTreeActivity(a, b TreeSummary) int {
 	return cmp.Compare(a.TreeID, b.TreeID)
 }
 
-func (l *TreeLog) scanTreeTimes(ctx context.Context, matchFirst func(TreeEvent) (bool, error), visit func(TreeSummary)) (corrupt, err error) {
+func (l *TreeLog) scanTreeTimes(ctx context.Context, matchFirst func(TreeEvent) (bool, error), visit func(TreeSummary)) (bool, error) {
+	return l.scanTreeHeads(ctx, func(_ string, first TreeEvent) (bool, error) {
+		return matchFirst(first)
+	}, func(summary TreeSummary, _ int64) { visit(summary) }, false)
+}
+
+// ScanTreeHeads visits every matching tree without ranking or limiting results.
+// For each tree matchFirst receives its actual ID and first committed event.
+// On a match, visit receives the last committed time and sequence from that
+// same snapshot before the next matchFirst. A rejected tree skips the tail.
+// A bad first record (matchFirst error) or corrupt boundary makes a nonempty
+// result partial and fails a scan with no healthy matches.
+func (l *TreeLog) ScanTreeHeads(ctx context.Context, matchFirst func(string, TreeEvent) (bool, error), visit func(TreeSummary, int64)) (partial bool, err error) {
+	return l.scanTreeHeads(ctx, matchFirst, visit, true)
+}
+
+type treeMatch func(string, TreeEvent) (bool, error)
+
+func (l *TreeLog) scanTreeHeads(ctx context.Context, matchFirst treeMatch, visit func(TreeSummary, int64), checkLinks bool) (bool, error) {
 	if err := ioContextErr(ctx); err != nil {
-		return nil, err
+		return false, err
 	}
-	consider := func(id, stamp string, err error) error {
+	var corrupt, err error
+	var found bool
+	consider := func(id string, last TreeEvent, err error) error {
 		if errors.Is(err, ErrTreeCorrupt) {
 			if corrupt == nil {
 				corrupt = err
 			}
 			return nil
 		}
-		if err == nil && stamp != "" {
-			at, _ := time.Parse(time.RFC3339Nano, stamp) // Already validated by decodeTreeEvent.
-			visit(TreeSummary{TreeID: id, UpdatedAt: at})
+		if err == nil && last.Seq != 0 {
+			at, _ := time.Parse(time.RFC3339Nano, last.At) // Already validated by decodeTreeEvent.
+			visit(TreeSummary{TreeID: id, UpdatedAt: at}, last.Seq)
+			found = true
 		}
 		return err
 	}
 	if l.dir == "" {
 		err = l.scanMemoryTrees(ctx, matchFirst, consider)
 	} else {
-		err = l.scanFileTrees(ctx, matchFirst, consider)
+		err = l.scanFileTrees(ctx, matchFirst, consider, checkLinks)
 	}
 	if err := ioContextErr(ctx); err != nil {
-		return nil, err
+		return false, err
 	}
-	return corrupt, err
+	if err != nil {
+		return false, err
+	}
+	if !found && corrupt != nil {
+		return false, corrupt
+	}
+	return corrupt != nil, nil
 }
 
-func matchTreeFirst(id string, line []byte, matchFirst func(TreeEvent) (bool, error)) (event TreeEvent, matched bool, err error) {
+func matchTreeFirst(id string, line []byte, matchFirst treeMatch) (event TreeEvent, matched bool, err error) {
 	event, err = decodeTreeEvent(line, 1)
 	if err == nil {
-		matched, err = matchFirst(event)
+		matched, err = matchFirst(id, event)
 	}
 	if err != nil {
 		err = treeCorrupt(id, 0, err)

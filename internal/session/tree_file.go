@@ -17,7 +17,7 @@ const treeCommitName = "commit.json"
 
 var errTreeAlreadyPublished = errors.New("tree was published by another writer")
 
-func (l *TreeLog) appendFile(ctx context.Context, id string, expected int64, typ string, payload json.RawMessage) (TreeEvent, error) {
+func (l *TreeLog) appendFile(ctx context.Context, id string, expected int64, typ string, payload json.RawMessage, in *TreeInput) (TreeEvent, error) {
 	dir := filepath.Join(l.dir, id)
 	file, head, err := l.openTreeSnapshot(ctx, dir, id)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -27,7 +27,7 @@ func (l *TreeLog) appendFile(ctx context.Context, id string, expected int64, typ
 		if expected != 0 {
 			return TreeEvent{}, treeSeqConflict(id, expected, 0)
 		}
-		event, createErr := l.createFileTree(ctx, dir, id, typ, payload)
+		event, createErr := l.createFileTree(ctx, dir, id, typ, payload, in)
 		if !errors.Is(createErr, errTreeAlreadyPublished) {
 			return event, createErr
 		}
@@ -82,11 +82,19 @@ func (l *TreeLog) appendFile(ctx context.Context, id string, expected int64, typ
 		if err != nil {
 			return TreeEvent{}, err
 		}
+		if in != nil {
+			if err := ioContextErr(ctx); err != nil {
+				return TreeEvent{}, err
+			}
+			if err := l.writeTreeInput(dir, *in); err != nil {
+				return TreeEvent{}, err
+			}
+		}
 		return l.commitTreeLine(ctx, dir, id, current, next, line, event)
 	}
 }
 
-func (l *TreeLog) createFileTree(ctx context.Context, dir, id, typ string, payload json.RawMessage) (TreeEvent, error) {
+func (l *TreeLog) createFileTree(ctx context.Context, dir, id, typ string, payload json.RawMessage, in *TreeInput) (TreeEvent, error) {
 	line, head, event, err := nextTreeCommit(treeHead{}, typ, payload)
 	if err != nil {
 		return TreeEvent{}, err
@@ -102,6 +110,14 @@ func (l *TreeLog) createFileTree(ctx context.Context, dir, id, typ string, paylo
 		return TreeEvent{}, err
 	}
 	defer os.RemoveAll(staged)
+	if in != nil {
+		if err := l.writeTreeInput(staged, *in); err != nil {
+			return TreeEvent{}, err
+		}
+		if err := ioContextErr(ctx); err != nil {
+			return TreeEvent{}, err
+		}
+	}
 	log, err := os.OpenFile(filepath.Join(staged, logName), os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
 	if err != nil {
 		return TreeEvent{}, err
@@ -216,8 +232,25 @@ func writeTreeFile(file *os.File, data []byte) error {
 	return errors.Join(writeSync(file, data, 0, file.Sync), file.Close())
 }
 
+// Direct reads bypass enumeration. Check the same storage boundary before
+// opening any lock, commit marker or log, even for an already indexed page.
+func (l *TreeLog) openHistorySnapshot(ctx context.Context, id string) (*os.File, treeHead, error) {
+	v2 := filepath.Dir(l.dir)
+	platform := filepath.Dir(v2)
+	for _, path := range []string{filepath.Dir(platform), platform, v2, l.dir} {
+		if err := checkTreeInputDir(path, false); err != nil {
+			return nil, treeHead{}, err
+		}
+	}
+	dir := filepath.Join(l.dir, id)
+	if err := checkTreeScanFiles(dir, id); err != nil {
+		return nil, treeHead{}, err
+	}
+	return l.openTreeSnapshot(ctx, dir, id)
+}
+
 func (l *TreeLog) replayFile(ctx context.Context, id string, after int64) (*TreeReplay, error) {
-	file, head, err := l.openTreeSnapshot(ctx, filepath.Join(l.dir, id), id)
+	file, head, err := l.openHistorySnapshot(ctx, id)
 	if err != nil {
 		return nil, err
 	}
@@ -232,7 +265,23 @@ func (l *TreeLog) replayFile(ctx context.Context, id string, after int64) (*Tree
 	return &TreeReplay{id: id, file: file, head: head, offset: offset, after: after}, nil
 }
 
-func (l *TreeLog) scanFileTrees(ctx context.Context, matchFirst func(TreeEvent) (bool, error), visit func(string, string, error) error) error {
+func (l *TreeLog) scanFileTrees(ctx context.Context, matchFirst treeMatch, visit func(string, TreeEvent, error) error, checkLinks bool) error {
+	if checkLinks {
+		v2 := filepath.Dir(l.dir)
+		platform := filepath.Dir(v2)
+		for _, path := range []string{filepath.Dir(platform), platform, v2, l.dir} {
+			err := checkTreeInputDir(path, false)
+			if errors.Is(err, fs.ErrNotExist) {
+				return nil
+			}
+			if errors.Is(err, ErrTreeCorrupt) {
+				return fmt.Errorf("cannot enumerate tree storage through unsafe directory %q", path)
+			}
+			if err != nil {
+				return err
+			}
+		}
+	}
 	root, err := os.Open(l.dir)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil
@@ -253,11 +302,16 @@ func (l *TreeLog) scanFileTrees(ctx context.Context, matchFirst func(TreeEvent) 
 		}
 		for _, entry := range entries {
 			id := entry.Name()
-			if !entry.IsDir() || !treeIDPattern.MatchString(id) {
+			// Windows may report junctions as ModeIrregular.
+			linked := checkLinks && entry.Type()&(os.ModeSymlink|os.ModeIrregular) != 0
+			if !treeIDPattern.MatchString(id) || !entry.IsDir() && !linked {
 				continue
 			}
-			at, err := l.fileTreeTime(ctx, id, matchFirst)
-			if err := visit(id, at, err); err != nil {
+			last, err := l.fileTreeTime(ctx, id, matchFirst, checkLinks)
+			if checkLinks && errors.Is(err, fs.ErrNotExist) {
+				continue // Removed after enumeration. Missing files within a tree are corruption.
+			}
+			if err := visit(id, last, err); err != nil {
 				return err
 			}
 		}
@@ -267,29 +321,35 @@ func (l *TreeLog) scanFileTrees(ctx context.Context, matchFirst func(TreeEvent) 
 	}
 }
 
-func (l *TreeLog) fileTreeTime(ctx context.Context, id string, matchFirst func(TreeEvent) (bool, error)) (string, error) {
-	file, head, err := l.openTreeSnapshot(ctx, filepath.Join(l.dir, id), id)
+func (l *TreeLog) fileTreeTime(ctx context.Context, id string, matchFirst treeMatch, checkLinks bool) (TreeEvent, error) {
+	dir := filepath.Join(l.dir, id)
+	if checkLinks {
+		if err := checkTreeScanFiles(dir, id); err != nil {
+			return TreeEvent{}, err
+		}
+	}
+	file, head, err := l.openTreeSnapshot(ctx, dir, id)
 	if err != nil {
-		return "", err
+		return TreeEvent{}, err
 	}
 	defer file.Close()
 	line, err := readTreeLine(newTreeLineReader(file, 0, head.End))
 	if err != nil {
-		return "", treeCorrupt(id, 0, err)
+		return TreeEvent{}, treeCorrupt(id, 0, err)
 	}
 	first, matched, err := matchTreeFirst(id, line, matchFirst)
 	if err != nil || !matched {
-		return "", err
+		return TreeEvent{}, err
 	}
 	firstEnd := int64(len(line))
 	if head.Seq == 1 {
 		if firstEnd != head.End {
-			return "", treeCorrupt(id, firstEnd, errors.New("single event does not end at committed offset"))
+			return TreeEvent{}, treeCorrupt(id, firstEnd, errors.New("single event does not end at committed offset"))
 		}
-		return first.At, nil
+		return first, nil
 	}
 	if firstEnd >= head.End {
-		return "", treeCorrupt(id, firstEnd, errors.New("missing committed last event"))
+		return TreeEvent{}, treeCorrupt(id, firstEnd, errors.New("missing committed last event"))
 	}
 
 	// Read at most one full line and its preceding LF, without crossing the
@@ -297,17 +357,43 @@ func (l *TreeLog) fileTreeTime(ctx context.Context, id string, matchFirst func(T
 	start := max(firstEnd-1, head.End-(treeMaxLineBytes+1))
 	window := make([]byte, head.End-start)
 	if _, err := file.ReadAt(window, start); err != nil {
-		return "", treeCorrupt(id, start, err)
+		return TreeEvent{}, treeCorrupt(id, start, err)
 	}
 	previous := bytes.LastIndexByte(window[:len(window)-1], '\n')
 	if previous < 0 {
-		return "", treeCorrupt(id, start, errors.New("no LF before the committed last event within the line limit"))
+		return TreeEvent{}, treeCorrupt(id, start, errors.New("no LF before the committed last event within the line limit"))
 	}
 	last, err := decodeTreeEvent(window[previous+1:], head.Seq)
 	if err != nil {
-		return "", treeCorrupt(id, start+int64(previous)+1, err)
+		return TreeEvent{}, treeCorrupt(id, start+int64(previous)+1, err)
 	}
-	return last.At, nil
+	return last, nil
+}
+
+// Check the directory before inspecting any children. The cross-workspace
+// scan must never open an external lock, marker or log through a static link.
+func checkTreeScanFiles(dir, id string) error {
+	if err := checkTreeInputDir(dir, false); err != nil {
+		if errors.Is(err, ErrTreeCorrupt) {
+			return treeCorrupt(id, 0, errors.New("unsafe tree directory"))
+		}
+		return err
+	}
+	for _, name := range []string{ioLockName, treeCommitName, logName} {
+		path := filepath.Join(dir, name)
+		ok, err := isSingleLinkRegularFile(path)
+		if err != nil {
+			err = &os.PathError{Op: "lstat", Path: path, Err: err}
+			if errors.Is(err, fs.ErrNotExist) {
+				return treeCorrupt(id, 0, err)
+			}
+			return err
+		}
+		if !ok {
+			return treeCorrupt(id, 0, fmt.Errorf("%s is not a single-link regular file", name))
+		}
+	}
+	return nil
 }
 
 func (l *TreeLog) openTreeSnapshot(ctx context.Context, dir, id string) (*os.File, treeHead, error) {
