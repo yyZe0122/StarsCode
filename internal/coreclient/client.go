@@ -199,7 +199,14 @@ func (c *Client) route(frame localipc.Frame) error {
 	case localipc.Result:
 		c.routeReply(f.RequestID, entry)
 	case localipc.Error:
+		// Graph subscriptions have no physical tree cursor. An error after
+		// their acknowledgement follows every already queued delta.
+		if sub := c.subscriptions[f.RequestID]; sub != nil && sub.cursor == nil && sub.hasBoundary {
+			return c.routeStream(f.RequestID, entry)
+		}
 		c.routeReply(f.RequestID, entry)
+	case localipc.WorkflowDeltaFrame:
+		return c.routeStream(f.SubscriptionID, entry)
 	case localipc.Event:
 		return c.routeStream(f.SubscriptionID, entry)
 	case localipc.Snapshot:

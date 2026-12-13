@@ -5,6 +5,8 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
+	"net"
+	"slices"
 
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
 )
@@ -32,6 +34,12 @@ func (c *Client) ListRoots(ctx context.Context, params localipc.ListRootsParams)
 
 func (c *Client) RootHistory(ctx context.Context, params localipc.RootHistoryParams) (localipc.RootHistoryResult, error) {
 	value, _, err := query[localipc.RootHistoryResult](ctx, c, localipc.RootHistory, params)
+	if err == nil && !value.Matches(params) {
+		return localipc.RootHistoryResult{}, localipc.Error{Code: "protocol_error"}
+	}
+	if params.IncludeInput || params.IncludeMedia {
+		return value, historyError(err)
+	}
 	return value, err
 }
 
@@ -42,6 +50,9 @@ func (c *Client) TurnRules(ctx context.Context, params localipc.TurnRulesParams)
 
 func (c *Client) GetInteraction(ctx context.Context, params localipc.InteractionParams) (localipc.InteractionResult, error) {
 	value, _, err := query[localipc.InteractionResult](ctx, c, localipc.GetInteraction, params)
+	if err != nil && slices.Contains(c.Negotiated().Capabilities, localipc.MediaRead) {
+		err = profileUseError(err)
+	}
 	return value, err
 }
 
@@ -90,13 +101,40 @@ func (c *Client) StartTurn(ctx context.Context, params localipc.StartTurnParams)
 	params.Role = copyOptional(params.Role)
 	params.TimeoutMS = copyOptional(params.TimeoutMS)
 	params.Handoff = copyOptional(params.Handoff)
-	return write[localipc.StartTurnResult](ctx, c, "start_turn", params)
+	params.ProfileRef = copyOptional(params.ProfileRef)
+	params.Attachments = copyOptional(params.Attachments)
+	v, next, err := write[localipc.StartTurnResult](ctx, c, "start_turn", params)
+	if params.ProfileRef != nil || params.NeedsMediaPrivacy(c.Negotiated().SupportsVideoInput()) {
+		err = profileUseError(err)
+	}
+	return v, next, err
 }
 
 // CancelRun returns the client carrying the successful receipt.
 func (c *Client) CancelRun(ctx context.Context, params localipc.RunParams) (*Client, error) {
 	_, next, err := write[localipc.Empty](ctx, c, "cancel_run", params)
 	return next, err
+}
+
+// CancelTask requests cancellation of one task admission. A successful receipt
+// confirms acceptance. Committed events determine the final state.
+func (c *Client) CancelTask(ctx context.Context, params localipc.CancelTaskParams) (*Client, error) {
+	_, next, err := write[localipc.Empty](ctx, c, localipc.CancelTask, params)
+	switch err {
+	case nil, context.Canceled, context.DeadlineExceeded, net.ErrClosed, ErrSlowConsumer:
+		return next, err
+	}
+	// Keep only the request ID and stable codes. Transport and peer diagnostics
+	// can include the workspace or other private request data.
+	problem, _ := err.(localipc.Error)
+	switch problem.Code {
+	case "not_found", "invalid_workspace", "core_closing", "storage_error",
+		"protocol_error", "unsupported_command", "instance_changed", "run_unresolved",
+		"request_id_conflict", "idempotency_full", "receipt_too_large", "invalid_result":
+	default:
+		problem.Code = "command_failed"
+	}
+	return nil, localipc.Error{RequestID: problem.RequestID, Code: problem.Code}
 }
 
 // AnswerApproval returns the client carrying the successful receipt.
@@ -129,7 +167,20 @@ func write[T any](ctx context.Context, c *Client, method string, params any) (T,
 		}
 		return value, c, nil
 	}
+	turn, _ := params.(localipc.StartTurnParams)
+	before := c.Negotiated()
+	videoUpload := method == localipc.MediaUploadBegin || method == localipc.MediaUploadChunk || method == localipc.MediaUploadCommit
+	privateWrite := videoUpload || method == localipc.MediaUpload || method == localipc.MediaExport || turn.NeedsMediaPrivacy(before.SupportsVideoInput()) ||
+		method == localipc.CancelTask || method == localipc.RenameRoot || method == localipc.DeleteRoot ||
+		method == localipc.ProfileSave || method == localipc.ProfileArchive || method == localipc.ProfileDelete ||
+		method == localipc.WorkflowSave || method == localipc.WorkflowArchive || method == localipc.WorkflowDelete || method == localipc.WorkflowStart ||
+		method == localipc.WorkflowDecide || method == localipc.WorkflowResolveRun ||
+		method == localipc.ConfigInit || method == localipc.ConfigApply || method == localipc.CredentialSet || method == localipc.CredentialDelete
 	unresolved := func(reason string) (T, *Client, error) {
+		if privateWrite {
+			// A transport may include request data in its error text.
+			return zero, nil, localipc.Error{RequestID: id, Code: "run_unresolved"}
+		}
 		return zero, nil, localipc.Error{RequestID: id, Code: "run_unresolved", Detail: method + " result is unknown: " + reason}
 	}
 	if c.redial == nil || !transportError(reply.err) || ctx.Err() != nil || c.ctx.Err() != nil || c.discarded.Err() != nil {
@@ -149,9 +200,20 @@ func write[T any](ctx context.Context, c *Client, method string, params any) (T,
 	if err != nil {
 		return unresolved(err.Error())
 	}
-	if next.Negotiated().InstanceID != c.Negotiated().InstanceID {
+	after := next.Negotiated()
+	if after.InstanceID != before.InstanceID {
 		_ = next.Close()
+		if privateWrite {
+			return zero, nil, localipc.Error{RequestID: id, Code: "instance_changed"}
+		}
 		return unresolved("the Core instance changed")
+	}
+	// An attachment or resumed session may include video. Do not change
+	// its negotiated permission when redialing for a receipt.
+	workflow, _ := params.(localipc.WorkflowStartParams)
+	if (turn.MayUseVideo() || workflow.SeedAttachment != nil) && before.SupportsVideoInput() != after.SupportsVideoInput() {
+		_ = next.Close()
+		return unresolved("media capabilities changed")
 	}
 	// Check the old connection before replay even if its cancellation callback
 	// has not run yet.

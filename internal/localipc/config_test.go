@@ -1,0 +1,135 @@
+package localipc
+
+import (
+	"bytes"
+	"fmt"
+	"net"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
+)
+
+type configTestHost struct{ fakeHost }
+
+func (h *configTestHost) ConfigCatalog(ConfigCatalogParams) (ConfigCatalogResult, error) {
+	h.calls.Add(1)
+	return ConfigCatalogResult{}, CommandError("config_invalid")
+}
+func (h *configTestHost) ConfigGet(ConfigGetParams) (ConfigGetResult, error) {
+	h.calls.Add(1)
+	return ConfigGetResult{}, CommandError("config_invalid")
+}
+func (h *configTestHost) write() (ConfigWriteResult, error) {
+	h.calls.Add(1)
+	return ConfigWriteResult{ConfigWrite: ConfigWriteReceipt{SavedRevision: strings.Repeat("a", 64)}}, nil
+}
+func (h *configTestHost) ConfigInit(ConfigInitParams) (ConfigWriteResult, error)   { return h.write() }
+func (h *configTestHost) ConfigApply(ConfigApplyParams) (ConfigWriteResult, error) { return h.write() }
+func (h *configTestHost) CredentialSet(CredentialSetParams) (ConfigWriteResult, error) {
+	return h.write()
+}
+func (h *configTestHost) CredentialDelete(CredentialDeleteParams) (ConfigWriteResult, error) {
+	return h.write()
+}
+
+func sendConfigRaw(t *testing.T, peer net.Conn, id, method, raw string) {
+	t.Helper()
+	body := fmt.Appendf(nil, `{"kind":"request","instance_id":%q,"method":%q,"request_id":"a","params":%s}`, id, method, raw)
+	writePeer(t, peer, framedPayload(body))
+}
+
+func TestConfigCapabilitiesBeforeDecoding(t *testing.T) {
+	both := []string{"tree", ConfigManage, ConfigCatalog}
+	for _, tc := range []struct {
+		name                string
+		minor               uint32
+		server, offer, want []string
+	}{
+		{"CLI", 6, both, both, []string{"tree"}},
+		{"TUI", 7, both, []string{"tree"}, []string{"tree"}},
+		{"older Core", 7, []string{"tree"}, both, []string{"tree"}},
+		{"catalog only", 7, []string{"tree", ConfigCatalog}, both, []string{ConfigCatalog, "tree"}},
+		{"manage only", 7, both, []string{"tree", ConfigManage}, []string{ConfigManage, "tree"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			host := &configTestHost{}
+			s := testServer(t, host, tc.server...)
+			peer, _ := startPeer(t, s, nil)
+			wire := &byteCountingConn{Conn: peer}
+			client, err := NewClient(wire, Hello{Major: 1, Minor: tc.minor, Capabilities: tc.offer})
+			if err != nil || !slices.Equal(client.Negotiated().Capabilities, tc.want) {
+				t.Fatalf("negotiation: %v", err)
+			}
+			for _, method := range []string{ConfigGet, ConfigCatalog, ConfigApply, ConfigInit, CredentialSet, CredentialDelete} {
+				if slices.Contains(tc.want, configCapability(method)) {
+					continue
+				}
+				n := wire.written
+				if err := client.Send("a", method, nil); err != (Error{RequestID: "a", Code: "unsupported_command"}) || n != wire.written {
+					t.Fatalf("ungated send: %v", err)
+				}
+				sendConfigRaw(t, peer, otherTree, method, "null")
+				mustError(t, readPeer(t, peer), "a", "instance_changed")
+				sendConfigRaw(t, peer, testInstance, method, "null")
+				mustError(t, readPeer(t, peer), "a", "unsupported_command")
+			}
+			if host.calls.Load() != 0 || len(s.writes) != 0 {
+				t.Fatal("unsupported command reached host")
+			}
+			sendClient(t, client, "a", methodPing, Empty{})
+			if got := mustClientRead(t, client); got != (Result{RequestID: "a", Value: Empty{}}) {
+				t.Fatal("existing command failed")
+			}
+		})
+	}
+}
+
+func TestConfigStrictShapesAndPrivateReceipts(t *testing.T) {
+	h := &configTestHost{}
+	s := testServer(t, h, ConfigCatalog, ConfigManage)
+	open := func() (*Client, net.Conn) {
+		peer, _ := startPeer(t, s, nil)
+		client, err := NewClient(peer, Hello{Major: 1, Minor: 7, Capabilities: []string{ConfigManage, ConfigCatalog}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return client, peer
+	}
+	for _, tc := range []struct{ method, raw string }{
+		{ConfigGet, `{"model_key":"x"}`}, {ConfigGet, `{"Provider_ID":"x"}`},
+		{ConfigCatalog, `{"view":"full"}`}, {ConfigCatalog, `{"view":"saved","view":"running"}`},
+		{ConfigApply, `{"expected_revision":"r","ops":[{"op":"drop_all"}]}`},
+		{ConfigApply, `{"expected_revision":"r","ops":[{"op":"put_model","provider_id":"p","model_key":"m","fields":{"id":"x","id":"y"}}]}`},
+		{ConfigInit, `{"expected_revision":"r","provider":{"id":"p","fields":{},"extra":1},"main":"p/m"}`},
+		{CredentialSet, `{"expected_revision":"r","target":{"field":"apiKey","provider_id":"p"},"key":"X","value":"\ud800"}`},
+		{CredentialDelete, `{"expected_revision":"r","target":{"field":"apiKey","provider_id":"p"},"key":"X","value":"secret"}`},
+	} {
+		_, peer := open()
+		sendConfigRaw(t, peer, otherTree, tc.method, tc.raw)
+		mustError(t, readPeer(t, peer), "a", "instance_changed")
+		sendConfigRaw(t, peer, testInstance, tc.method, tc.raw)
+		mustError(t, readPeer(t, peer), "", "protocol_error")
+	}
+	if h.calls.Load() != 0 || len(s.writes) != 0 {
+		t.Fatal("malformed config reached host")
+	}
+	p := CredentialSetParams{ExpectedRevision: "r", Target: providerconfig.CredentialTarget{ProviderID: "x", Field: "apiKey"}, Key: "KEY", Value: "secret-sentinel"}
+	id := strings.Repeat("a", 64)
+	for i := 0; i < 2; i++ {
+		client, _ := open()
+		sendClient(t, client, id, CredentialSet, p)
+		if _, ok := mustClientRead(t, client).(Result); !ok {
+			t.Fatal("missing credential receipt")
+		}
+	}
+	client, _ := open()
+	p.Value = "other"
+	sendClient(t, client, id, CredentialSet, p)
+	mustError(t, mustClientRead(t, client), id, "request_id_conflict")
+	r := s.writes[id]
+	if h.calls.Load() != 1 || len(r.bytes) > 1024 || bytes.Contains(r.bytes, []byte("secret-sentinel")) || r.detailedBytes != nil {
+		t.Fatal("duplicate execution or unsafe receipt")
+	}
+}

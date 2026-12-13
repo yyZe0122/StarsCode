@@ -1,0 +1,164 @@
+package localipc
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"os"
+	"strings"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/yyZe0122/starscode/v2/internal/workflow"
+)
+
+type workflowViewTestHost struct {
+	workflowControlTestHost
+	next func(context.Context) (WorkflowDelta, error)
+}
+
+func (h *workflowViewTestHost) WorkflowView(_ context.Context, p WorkflowViewParams) (WorkflowViewResult, error) {
+	h.calls.Add(1)
+	return WorkflowViewResult{WorkflowPage{TreeID: p.TreeID, HeadSeq: 9, StateSeq: 4,
+		Items: []WorkflowItem{{Key: "state", State: &WorkflowState{TotalAttempts: 1}}}}}, nil
+}
+
+func (h *workflowViewTestHost) WorkflowSubscribe(_ context.Context, p WorkflowSubscribeParams) (WorkflowStream, error) {
+	h.calls.Add(1)
+	if p.AfterStateSeq > 4 {
+		return nil, testRulesDetail{CommandError("cursor_ahead"), "private"}
+	}
+	return h, nil
+}
+
+func (h *workflowViewTestHost) Next(ctx context.Context) (WorkflowDelta, error) { return h.next(ctx) }
+
+func TestWorkflowViewGatesAndPages(t *testing.T) {
+	if _, err := NewServer(testInstance, []string{WorkflowsView}, &workflowControlTestHost{}); err == nil {
+		t.Fatal("control host granted graph access")
+	}
+	h := &workflowViewTestHost{}
+	s := testServer(t, h, WorkflowsView, WorkflowsControl, WorkflowsRun, DiagnosticsLogs, TurnRules)
+	for _, hello := range []Hello{{1, 6, []string{WorkflowsView}}, {1, 7, []string{WorkflowsRun, WorkflowsControl}}, {1, 7, []string{DiagnosticsLogs}}} {
+		peer, _ := startPeer(t, s, nil)
+		c, err := NewClient(peer, hello)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, method := range []string{WorkflowView, WorkflowSubscribe} {
+			mustError(t, c.Send("a", method, nil).(Error), "a", "unsupported_command")
+			sendConfigRaw(t, peer, otherTree, method, "null")
+			mustError(t, readPeer(t, peer), "a", "instance_changed")
+			sendConfigRaw(t, peer, testInstance, method, "null")
+			mustError(t, readPeer(t, peer), "a", "unsupported_command")
+		}
+	}
+	const common = `{"workspace":"/w","tree_id":"` + testTree + `",`
+	for _, tail := range []string{`"head_seq":"1"}`, `"after_key":"state"}`, `"head_seq":"1","after_key":"node/"}`, `"head_seq":"02","after_key":"graph"}`} {
+		if _, err := decodeWorkflowViewParams(WorkflowView, []byte(common+tail)); err == nil {
+			t.Fatal(tail)
+		}
+	}
+	c, _ := inspectionClient(t, s, WorkflowsView, TurnRules)
+	p := WorkflowViewParams{Workspace: "/w", TreeID: testTree, HeadSeq: 9, AfterKey: "node/n"}
+	sendClient(t, c, "p", WorkflowView, p)
+	if got := mustClientRead(t, c).(Result).Value.(WorkflowViewResult).WorkflowView; got.StateSeq != 4 || got.HeadSeq != 9 {
+		t.Fatal(got)
+	}
+	p.HeadSeq++
+	sendClient(t, c, "p", WorkflowView, p)
+	mustError(t, mustClientRead(t, c), "p", "invalid_result")
+	sendClient(t, c, "s", WorkflowSubscribe, WorkflowSubscribeParams{"/w", testTree, 7})
+	if e := mustError(t, mustClientRead(t, c), "s", "cursor_ahead"); e.Detail != "" || h.calls.Load() != 3 || len(s.writes) != 0 {
+		t.Fatal(e)
+	}
+}
+
+func graphTestDelta() WorkflowDelta {
+	return WorkflowDelta{TreeID: testTree, PrevStateSeq: 4, StateSeq: 9, Changes: []WorkflowItem{
+		{Key: "node/n", Node: &WorkflowNode{NodeID: "n", Status: workflow.NodeInvalidated, AttemptNo: 2, AdmissionSeq: 6}},
+		{Key: "pending", Deleted: true},
+	}}
+}
+
+func TestWorkflowViewDeltaCodec(t *testing.T) {
+	d := graphTestDelta()
+	d.StateSeq = 9007199254740993
+	raw := mustEncode(t, WorkflowDeltaFrame{largestSubscriptionID, d})
+	if n, err := WorkflowDeltaSize(d); err != nil || n != len(raw) || !bytes.Contains(raw, []byte(`"state_seq":"9007199254740993"`)) {
+		t.Fatal(n, err)
+	}
+	for _, pair := range [][2]string{{`"4"`, `"04"`}, {`"6"`, `6`}, {`"node/n"`, `"node/x"`}, {`"deleted":true`, `"deleted":true,"detail":"private"`}, {`"invalidated"`, `"invalidated","input":"private"`}} {
+		if _, err := decodeFrame(bytes.Replace(raw[frameHeaderSize:], []byte(pair[0]), []byte(pair[1]), 1)); err == nil {
+			t.Fatal(pair)
+		}
+	}
+	d.Changes[0].Node.NodeID = strings.Repeat("n", MaxPayloadBytes)
+	if _, err := WorkflowDeltaSize(d); !errors.Is(err, ErrFrameSize) {
+		t.Fatal(err)
+	}
+	h := &workflowViewTestHost{next: func(context.Context) (WorkflowDelta, error) { return d, nil }}
+	c, _ := inspectionClient(t, testServer(t, h, WorkflowsView), WorkflowsView)
+	sendClient(t, c, "s", WorkflowSubscribe, WorkflowSubscribeParams{"/w", testTree, 4})
+	if _, ok := mustClientRead(t, c).(Result); !ok {
+		t.Fatal("missing acknowledgement")
+	}
+	mustError(t, mustClientRead(t, c), "s", "cursor_expired")
+	mustPing(t, c)
+}
+
+func TestWorkflowStreamAckCancellationAndSlowPeer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		started, stopped := make(chan struct{}), make(chan struct{})
+		h := &workflowViewTestHost{next: func(ctx context.Context) (WorkflowDelta, error) {
+			close(started)
+			<-ctx.Done()
+			close(stopped)
+			return WorkflowDelta{}, ctx.Err()
+		}}
+		s := testServer(t, h, WorkflowsView)
+		c, _ := inspectionClient(t, s, WorkflowsView)
+		p := WorkflowSubscribeParams{"/w", testTree, 4}
+		sendClient(t, c, "s", WorkflowSubscribe, p)
+		synctest.Wait()
+		select {
+		case <-started:
+			t.Fatal("read before acknowledgement")
+		default:
+		}
+		if got := mustClientRead(t, c); got != (Result{"s", WorkflowSubscribeResult{WorkflowSubscription{"s", testTree, 4}}}) {
+			t.Fatal(got)
+		}
+		awaitValue(t, started)
+		sendClient(t, c, "u", methodUnsubscribe, UnsubscribeParams{"s"})
+		awaitValue(t, stopped)
+		if got := mustClientRead(t, c); got != (Result{"u", Empty{}}) {
+			t.Fatal(got)
+		}
+		mustPing(t, c)
+
+		started, stopped = make(chan struct{}), make(chan struct{})
+		closing, _ := inspectionClient(t, s, WorkflowsView)
+		sendClient(t, closing, "s", WorkflowSubscribe, p)
+		mustClientRead(t, closing)
+		awaitValue(t, started)
+		_ = closing.Close()
+		awaitValue(t, stopped)
+
+		h.next = func(context.Context) (WorkflowDelta, error) { return graphTestDelta(), nil }
+		peer, done := startPeer(t, s, nil)
+		slow, err := NewClient(peer, Hello{1, 7, []string{WorkflowsView}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sendClient(t, slow, "s", WorkflowSubscribe, p)
+		mustClientRead(t, slow)
+		synctest.Wait()
+		time.Sleep(frameTimeout + time.Millisecond)
+		if err := awaitValue(t, done); !errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatal(err)
+		}
+		mustPing(t, c)
+	})
+}

@@ -1,0 +1,161 @@
+package localipc
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"slices"
+	"strings"
+	"time"
+)
+
+const (
+	ProviderProbe          = "provider_probe"
+	ProviderModelsDiscover = "provider_models_discover"
+	ModelMetadataRefresh   = "model_metadata_refresh"
+	OfficialCLICheck       = "official_cli_check"
+)
+
+type providerProbeHost interface {
+	ProviderProbe(context.Context, ProviderProbeParams) (ProviderProbeResult, error)
+}
+
+type providerModelsDiscoverHost interface {
+	ProviderModelsDiscover(context.Context, ProviderModelsDiscoverParams) (ProviderModelsDiscoverResult, error)
+}
+
+type modelMetadataRefreshHost interface {
+	ModelMetadataRefresh(context.Context, ModelMetadataRefreshParams) (ModelMetadataRefreshResult, error)
+}
+
+type officialCLICheckHost interface {
+	OfficialCLICheck(context.Context, OfficialCLICheckParams) (OfficialCLICheckResult, error)
+}
+
+// Zero-valued optional fields are omitted on send. Decoding supplies the
+// effective scope and timeout before dispatching to the host.
+type ProviderProbeParams struct {
+	ProviderID       string `json:"provider_id"`
+	ExpectedRevision string `json:"expected_revision,omitempty"`
+	Scope            string `json:"scope,omitempty"`
+	TimeoutMS        int    `json:"timeout_ms,omitempty"`
+}
+
+type ProviderModelsDiscoverParams struct {
+	ProviderID       string `json:"provider_id"`
+	ExpectedRevision string `json:"expected_revision,omitempty"`
+	TimeoutMS        int    `json:"timeout_ms,omitempty"`
+}
+
+type ModelMetadataRefreshParams struct {
+	TimeoutMS int `json:"timeout_ms,omitempty"`
+}
+
+type OfficialCLICheckParams struct {
+	ProviderID       string `json:"provider_id"`
+	ExpectedRevision string `json:"expected_revision,omitempty"`
+	CheckUpstream    bool   `json:"check_upstream,omitempty"`
+	TimeoutMS        int    `json:"timeout_ms,omitempty"`
+}
+
+func inspectionMethod(method string) bool {
+	return method == ProviderProbe || method == ProviderModelsDiscover || method == ModelMetadataRefresh || method == OfficialCLICheck
+}
+
+var errInspectionParams = errors.New("localipc: invalid inspection parameters")
+
+func validInspectionProvider(id string) bool {
+	return id != "" && strings.TrimSpace(id) == id && !strings.ContainsAny(id, "/\x00\r\n")
+}
+
+func decodeInspectionParams(method string, raw json.RawMessage) (any, error) {
+	fields, err := parseObject(raw)
+	if err != nil || !pairedSurrogates(raw) {
+		return nil, errInspectionParams
+	}
+	var id, revision string
+	var upstream bool
+	scope, timeout := "local", 5000
+	optional := map[string]any{"timeout_ms": &timeout}
+	if method != ModelMetadataRefresh {
+		if fields.take("provider_id", &id) != nil || !validInspectionProvider(id) {
+			return nil, errInspectionParams
+		}
+		optional["expected_revision"] = &revision
+	}
+	switch method {
+	case ProviderProbe:
+		optional["scope"] = &scope
+	case OfficialCLICheck:
+		optional["check_upstream"] = &upstream
+	}
+	if fields.decode(nil, optional) != nil || timeout < 1 || timeout > 10000 ||
+		scope != "local" && scope != "remote" || fields["expected_revision"] != nil && strings.TrimSpace(revision) == "" {
+		return nil, errInspectionParams
+	}
+	switch method {
+	case ProviderProbe:
+		return ProviderProbeParams{ProviderID: id, ExpectedRevision: revision, Scope: scope, TimeoutMS: timeout}, nil
+	case ProviderModelsDiscover:
+		return ProviderModelsDiscoverParams{ProviderID: id, ExpectedRevision: revision, TimeoutMS: timeout}, nil
+	case ModelMetadataRefresh:
+		return ModelMetadataRefreshParams{TimeoutMS: timeout}, nil
+	case OfficialCLICheck:
+		return OfficialCLICheckParams{ProviderID: id, ExpectedRevision: revision, CheckUpstream: upstream, TimeoutMS: timeout}, nil
+	}
+	return nil, errInspectionParams
+}
+
+func (c *serverConn) dispatchInspection(ctx context.Context, req Request) error {
+	if !slices.Contains(c.capabilities, req.Method) {
+		c.reply(errorReply(req.RequestID, "unsupported_command"))
+		return nil
+	}
+	params, err := decodeInspectionParams(req.Method, req.Params.(json.RawMessage))
+	if err != nil {
+		return err
+	}
+	// Even a cache refresh is connection-scoped and has no replayable receipt.
+	c.readCommand(req.RequestID, func() (any, error) {
+		switch p := params.(type) {
+		case ProviderProbeParams:
+			return runInspection(ctx, p.TimeoutMS, p, c.server.probe.ProviderProbe)
+		case ProviderModelsDiscoverParams:
+			return runInspection(ctx, p.TimeoutMS, p, c.server.discover.ProviderModelsDiscover)
+		case ModelMetadataRefreshParams:
+			return runInspection(ctx, p.TimeoutMS, p, c.server.refresh.ModelMetadataRefresh)
+		case OfficialCLICheckParams:
+			return runInspection(ctx, p.TimeoutMS, p, c.server.checkCLI.OfficialCLICheck)
+		}
+		panic("localipc: unregistered inspection parameters")
+	})
+	return nil
+}
+
+func runInspection[P, R any](ctx context.Context, timeoutMS int, p P, run func(context.Context, P) (R, error)) (R, error) {
+	ctx, cancel := context.WithTimeout(ctx, time.Duration(timeoutMS)*time.Millisecond)
+	defer cancel()
+	result, err := run(ctx, p)
+	if err == nil {
+		// A completed cache publication stays successful even if cancellation races the reply.
+		return result, nil
+	}
+	// Never forward wrapped errors or DetailedError, even with turn_rules enabled.
+	var code CommandError
+	switch {
+	case errors.As(err, &code):
+		switch code {
+		case "inspection_busy", "core_closing", "cancelled", "unknown_provider", "config_conflict",
+			"config_io_error", "config_unsafe", "unsupported_command":
+			return result, code
+		}
+		if inspectionReason(string(code)) {
+			return result, code
+		}
+	case errors.Is(err, context.DeadlineExceeded):
+		return result, CommandError("deadline_exceeded")
+	case errors.Is(err, context.Canceled):
+		return result, CommandError("cancelled")
+	}
+	return result, CommandError("command_failed")
+}

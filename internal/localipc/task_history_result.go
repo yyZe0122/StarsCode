@@ -1,0 +1,195 @@
+package localipc
+
+import (
+	"encoding/json"
+	"errors"
+
+	"github.com/yyZe0122/starscode/v2/internal/driver"
+)
+
+type TaskHistoryResult struct {
+	TaskHistory TaskHistoryPage `json:"task_history"`
+}
+
+type TaskHistoryPage struct {
+	TreeID        string              `json:"tree_id"`
+	TaskID        string              `json:"task_id"`
+	HeadSeq       int64               `json:"head_seq,string"`
+	AdmissionSeq  *int64              `json:"admission_seq,string,omitempty"`
+	Records       []TaskHistoryRecord `json:"records"`
+	HasMore       bool                `json:"has_more"`
+	NextBeforeSeq int64               `json:"next_before_seq,string,omitempty"`
+	NextAfterSeq  int64               `json:"next_after_seq,string,omitempty"`
+}
+
+// AdmissionSeq always identifies the invocation of the page's task. On
+// child.admitted, Child identifies the direct child in the same RunID.
+type TaskHistoryRecord struct {
+	Seq          int64         `json:"seq,string"`
+	At           string        `json:"at"`
+	RunID        string        `json:"run_id"`
+	AdmissionSeq int64         `json:"admission_seq,string"`
+	Type         string        `json:"type"`
+	Input        *HistoryInput `json:"input,omitempty"`
+	Child        *LineageEntry `json:"child,omitempty"`
+	State        string        `json:"state,omitempty"`
+	Reason       string        `json:"reason,omitempty"`
+	Text         string        `json:"text,omitempty"`
+	Tool         string        `json:"tool,omitempty"`
+}
+
+var errTaskHistoryPage = errors.New("localipc: invalid task history page")
+
+func (p TaskHistoryPage) MarshalJSON() ([]byte, error) {
+	if p.Records == nil {
+		p.Records = []TaskHistoryRecord{}
+	}
+	type page TaskHistoryPage
+	return json.Marshal(page(p))
+}
+
+func (p *TaskHistoryPage) UnmarshalJSON(raw []byte) error {
+	o, err := parseObject(raw)
+	if err != nil {
+		return errTaskHistoryPage
+	}
+	var page TaskHistoryPage
+	var admission *wireSequence
+	if o.decode(map[string]any{
+		"tree_id": &page.TreeID, "task_id": &page.TaskID, "head_seq": (*wireSequence)(&page.HeadSeq),
+		"records": &page.Records, "has_more": &page.HasMore,
+	}, map[string]any{
+		"admission_seq": &admission, "next_before_seq": (*wireSequence)(&page.NextBeforeSeq),
+		"next_after_seq": (*wireSequence)(&page.NextAfterSeq),
+	}) != nil || o["next_before_seq"] != nil && page.NextBeforeSeq == 0 ||
+		o["next_after_seq"] != nil && page.NextAfterSeq == 0 {
+		return errTaskHistoryPage
+	}
+	page.AdmissionSeq = (*int64)(admission)
+	if err := page.validate(); err != nil {
+		return err
+	}
+	*p = page
+	return nil
+}
+
+func (r *TaskHistoryRecord) UnmarshalJSON(raw []byte) error {
+	o, err := parseObject(raw)
+	if err != nil {
+		return errTaskHistoryPage
+	}
+	*r = TaskHistoryRecord{}
+	if o.take("type", &r.Type) != nil {
+		return errTaskHistoryPage
+	}
+	required := map[string]any{
+		"seq": (*wireSequence)(&r.Seq), "at": &r.At, "run_id": &r.RunID,
+		"admission_seq": (*wireSequence)(&r.AdmissionSeq),
+	}
+	switch r.Type {
+	case "run.started", "task.admitted":
+		required["input"] = &r.Input
+	case "child.admitted":
+		required["child"] = &r.Child
+	case "run.finished", "task.state", "task_end":
+		required["state"] = &r.State
+	case "task.cancel_requested":
+		required["reason"] = &r.Reason
+	}
+	if o.decode(required, historyDisplayFields(r.Type, &r.Text, &r.Tool)) != nil {
+		return errTaskHistoryPage
+	}
+	return nil
+}
+
+func (p TaskHistoryPage) validate() error {
+	if !hexIDPattern.MatchString(p.TreeID) || !hexIDPattern.MatchString(p.TaskID) || p.HeadSeq < 1 ||
+		p.AdmissionSeq != nil && (*p.AdmissionSeq < 1 || *p.AdmissionSeq > p.HeadSeq) ||
+		!validHistoryRange(p.HeadSeq, p.NextBeforeSeq, p.NextAfterSeq, p.HasMore, len(p.Records)) {
+		return errTaskHistoryPage
+	}
+	var previous TaskHistoryRecord
+	for _, r := range p.Records {
+		if r.Seq < p.NextBeforeSeq || r.Seq > p.NextAfterSeq || r.Seq <= previous.Seq ||
+			!validTimestamp(r.At) || !hexIDPattern.MatchString(r.RunID) ||
+			r.AdmissionSeq < 1 || r.AdmissionSeq > r.Seq ||
+			p.AdmissionSeq != nil && r.AdmissionSeq != *p.AdmissionSeq {
+			return errTaskHistoryPage
+		}
+		// A node cannot have two concurrent calls. Within a page a change
+		// of invocation must start with the new admission itself.
+		if previous.Seq != 0 && r.AdmissionSeq != r.Seq &&
+			(r.AdmissionSeq != previous.AdmissionSeq || r.RunID != previous.RunID) {
+			return errTaskHistoryPage
+		}
+		if err := r.validateContent(p); err != nil {
+			return err
+		}
+		previous = r
+	}
+	return nil
+}
+
+func (r TaskHistoryRecord) validateContent(p TaskHistoryPage) error {
+	root := p.TaskID == p.TreeID
+	if r.AdmissionSeq == r.Seq {
+		if r.Input == nil || r.Child != nil || r.Text != "" || r.Tool != "" || r.State != "" || r.Reason != "" ||
+			root && (r.Type != "run.started" || r.Input.Kind != "user") ||
+			!root && (r.Type != "task.admitted" || r.Input.Kind != "delegation") {
+			return errTaskHistoryPage
+		}
+		return r.Input.validate()
+	}
+	if r.Input != nil || r.Child != nil && r.Type != "child.admitted" ||
+		r.Reason != "" && r.Type != "task.cancel_requested" ||
+		r.State != "" && r.Type != "task.state" && r.Type != "run.finished" && r.Type != "task_end" {
+		return errTaskHistoryPage
+	}
+	var valid bool
+	switch r.Type {
+	case "child.admitted":
+		valid = r.Child != nil && r.Child.AdmissionSeq == r.Seq && hexIDPattern.MatchString(r.Child.TaskID) &&
+			r.Child.TaskID != p.TaskID && r.Child.TaskID != p.TreeID
+	case "run.finished", "task_end":
+		valid = root == (r.Type == "run.finished") && driver.TaskTerminal(r.State).Valid()
+	case "task_start":
+		valid = !root
+	case "task.state":
+		valid = r.State == "running" || r.State == "waiting" || !root && (r.State == "failed" || r.State == "cancelled")
+	case "task.cancel_requested":
+		switch r.Reason {
+		case "cancel_run", "core_closing":
+			valid = root
+		case "cancel_subtree", "deadline", "failed", "backend_interrupted":
+			valid = true
+		}
+	default:
+		return validateHistoryDisplay(r.Type, r.Text, r.Tool)
+	}
+	if !valid || r.Text != "" || r.Tool != "" {
+		return errTaskHistoryPage
+	}
+	return nil
+}
+
+// Matches checks the requested node, invocation filter and exclusive cursors.
+func (v TaskHistoryResult) Matches(p TaskHistoryParams) bool {
+	page := v.TaskHistory
+	if page.TreeID != p.TreeID || page.TaskID != p.TaskID || page.HeadSeq != p.HeadSeq ||
+		p.BeforeSeq != nil && *p.BeforeSeq > p.HeadSeq ||
+		(page.AdmissionSeq == nil) != (p.AdmissionSeq == nil) ||
+		p.AdmissionSeq != nil && *page.AdmissionSeq != *p.AdmissionSeq {
+		return false
+	}
+	if page.NextBeforeSeq == 0 {
+		return p.BeforeSeq != nil && *p.BeforeSeq <= 1 || p.AfterSeq != nil && *p.AfterSeq == p.HeadSeq
+	}
+	if p.AfterSeq != nil {
+		return page.NextBeforeSeq-1 == *p.AfterSeq && page.HasMore == (page.NextAfterSeq < p.HeadSeq)
+	}
+	end := p.HeadSeq
+	if p.BeforeSeq != nil {
+		end = *p.BeforeSeq - 1
+	}
+	return page.NextAfterSeq == end && page.HasMore == (page.NextBeforeSeq > 1)
+}

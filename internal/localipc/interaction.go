@@ -6,6 +6,8 @@ import (
 	"strconv"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
 type unicodeText string
@@ -69,15 +71,21 @@ type InteractionResult struct {
 	Interaction InteractionDetail `json:"interaction"`
 }
 
+func (p InteractionParams) matches(value any) bool {
+	v, ok := value.(InteractionResult)
+	return ok && v.Interaction.InteractionParams == p
+}
+
 type InteractionDetail struct {
 	InteractionParams
-	RunID    string         `json:"run_id"`
-	Lineage  []LineageEntry `json:"lineage"`
-	Effects  *uint8         `json:"effects,omitempty"`
-	Summary  string         `json:"summary,omitempty"`
-	Question string         `json:"question,omitempty"`
-	Options  []string       `json:"options,omitempty"`
-	Multiple *bool          `json:"multiple,omitempty"`
+	RunID    string                 `json:"run_id"`
+	Lineage  []LineageEntry         `json:"lineage"`
+	Effects  *uint8                 `json:"effects,omitempty"`
+	Summary  string                 `json:"summary,omitempty"`
+	Media    []providerapi.MediaRef `json:"media,omitempty"`
+	Question string                 `json:"question,omitempty"`
+	Options  []string               `json:"options,omitempty"`
+	Multiple *bool                  `json:"multiple,omitempty"`
 }
 
 type LineageEntry struct {
@@ -124,6 +132,7 @@ func (d *InteractionDetail) UnmarshalJSON(raw []byte) error {
 	if err != nil {
 		return err
 	}
+	*d = InteractionDetail{}
 	if err := o.take("kind", &d.Kind); err != nil {
 		return err
 	}
@@ -132,9 +141,11 @@ func (d *InteractionDetail) UnmarshalJSON(raw []byte) error {
 		"run_id": &d.RunID, "lineage": &d.Lineage,
 	}
 	var optional map[string]any
+	var media []json.RawMessage
 	switch d.Kind {
 	case ApprovalKind:
 		required["effects"], required["summary"] = &d.Effects, &d.Summary
+		optional = map[string]any{"media": &media}
 	case QuestionKind:
 		required["question"], required["multiple"] = &d.Question, &d.Multiple
 		optional = map[string]any{"options": &d.Options}
@@ -148,6 +159,16 @@ func (d *InteractionDetail) UnmarshalJSON(raw []byte) error {
 		len(d.Lineage) == 0 || d.Lineage[0].TaskID != d.TreeID ||
 		d.Lineage[len(d.Lineage)-1].TaskID != d.TaskID || !validLabel(d.ID) {
 		return errors.New("localipc: invalid interaction identity")
+	}
+	if media != nil && len(media) == 0 {
+		return errMediaResult
+	}
+	for _, item := range media {
+		ref, err := decodeMediaRef(item)
+		if err != nil || ref.TreeID != d.TreeID {
+			return errMediaResult
+		}
+		d.Media = append(d.Media, ref)
 	}
 	return nil
 }

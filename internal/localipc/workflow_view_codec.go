@@ -1,0 +1,222 @@
+package localipc
+
+import (
+	"strconv"
+	"strings"
+
+	"github.com/yyZe0122/starscode/v2/internal/driver"
+	"github.com/yyZe0122/starscode/v2/internal/workflow"
+)
+
+func decodeWorkflowViewResult(v object, id string) (any, error) {
+	if len(v) != 1 {
+		return nil, errWorkflowResult
+	}
+	if raw := v["workflow_subscription"]; raw != nil {
+		var s WorkflowSubscription
+		o, err := parseObject(raw)
+		if err != nil || o.decode(map[string]any{
+			"subscription_id": &s.SubscriptionID, "tree_id": &s.TreeID, "after_state_seq": (*wireSequence)(&s.AfterStateSeq),
+		}, nil) != nil || s.SubscriptionID != id || !hexIDPattern.MatchString(s.TreeID) {
+			return nil, errWorkflowResult
+		}
+		return WorkflowSubscribeResult{s}, nil
+	}
+	var p WorkflowPage
+	o, err := parseObject(v[WorkflowView])
+	if err != nil || o.decode(map[string]any{
+		"tree_id": &p.TreeID, "head_seq": (*wireSequence)(&p.HeadSeq), "state_seq": (*wireSequence)(&p.StateSeq), "items": &p.Items,
+	}, map[string]any{"next_after_key": &p.NextAfterKey}) != nil ||
+		!hexIDPattern.MatchString(p.TreeID) || p.StateSeq == 0 || p.StateSeq > p.HeadSeq ||
+		!validWorkflowItems(p.Items, p.TreeID, p.StateSeq, false) || o["next_after_key"] != nil && p.NextAfterKey != p.Items[len(p.Items)-1].Key {
+		return nil, errWorkflowResult
+	}
+	return WorkflowViewResult{p}, nil
+}
+
+func decodeWorkflowDelta(o object) (Frame, error) {
+	var f WorkflowDeltaFrame
+	if o.decode(map[string]any{
+		"subscription_id": &f.SubscriptionID, "tree_id": &f.TreeID, "prev_state_seq": (*wireSequence)(&f.PrevStateSeq),
+		"state_seq": (*wireSequence)(&f.StateSeq), "changes": &f.Changes,
+	}, nil) != nil || !validRequestID(f.SubscriptionID) || !hexIDPattern.MatchString(f.TreeID) ||
+		f.StateSeq <= f.PrevStateSeq || !validWorkflowItems(f.Changes, f.TreeID, f.StateSeq, true) {
+		return nil, errWorkflowResult
+	}
+	return f, nil
+}
+
+func validWorkflowItems(items []WorkflowItem, treeID string, seq int64, delta bool) bool {
+	var last string
+	for _, item := range items {
+		if item.Key <= last || item.Deleted && !delta ||
+			item.Node != nil && (item.Node.AdmissionSeq > seq || item.Node.ReviewSeq > seq) ||
+			item.Edge != nil && item.Edge.ReviewSeq > seq || item.Pending != nil && item.Pending.ReviewSeq > seq {
+			return false
+		}
+		last = item.Key
+		n := item.Node
+		if n == nil || len(n.Outputs) == 0 {
+			continue
+		}
+		// A resumed star keeps the first seed. A planet publishes only
+		// from its current attempt and can only relay its input video.
+		if n.TaskID == treeID {
+			if n.OutputAttemptNo != 1 || len(n.Inputs) != 0 {
+				return false
+			}
+			continue
+		}
+		if n.OutputAttemptNo != n.AttemptNo {
+			return false
+		}
+		for _, out := range n.Outputs {
+			if !out.ValidVideoSource(n.Inputs) {
+				return false
+			}
+		}
+	}
+	return last != ""
+}
+
+// Decode exactly one public value selected by its stable key. Never accept a
+// runtime or an opaque operation payload in place of an item.
+func (i *WorkflowItem) UnmarshalJSON(raw []byte) error {
+	var v WorkflowItem
+	o, err := parseObject(raw)
+	if err != nil || o.take("key", &v.Key) != nil || len(o) != 1 || !validWorkflowKey(v.Key) {
+		return errWorkflowResult
+	}
+	switch {
+	case o["deleted"] != nil:
+		if v.Key == "graph" || v.Key == "state" || o.take("deleted", &v.Deleted) != nil || !v.Deleted {
+			return errWorkflowResult
+		}
+	case v.Key == "graph":
+		err = o.take("graph", &v.Graph)
+	case v.Key == "state":
+		err = o.take("state", &v.State)
+	case v.Key == "pending":
+		err = o.take("pending", &v.Pending)
+	case strings.HasPrefix(v.Key, "node/"):
+		if o.take("node", &v.Node) != nil || v.Key != "node/"+v.Node.NodeID {
+			return errWorkflowResult
+		}
+	case strings.HasPrefix(v.Key, "edge/"):
+		if o.take("edge", &v.Edge) != nil || v.Key != "edge/"+v.Edge.EdgeID {
+			return errWorkflowResult
+		}
+	}
+	if err != nil {
+		return errWorkflowResult
+	}
+	*i = v
+	return nil
+}
+
+func (s *WorkflowState) UnmarshalJSON(raw []byte) error {
+	o, err := parseObject(raw)
+	if err != nil || o.decode(map[string]any{
+		"total_attempts": &s.TotalAttempts, "remaining_attempts": &s.RemainingAttempts,
+		"can_seed": &s.CanSeed, "can_complete": &s.CanComplete, "complete_requested": &s.CompleteRequested,
+		"completed": &s.Completed, "terminated": &s.Terminated,
+	}, map[string]any{"run_id": &s.RunID, "in_flight": &s.InFlight}) != nil ||
+		o["run_id"] != nil && !hexIDPattern.MatchString(s.RunID) || o["in_flight"] != nil && !driver.ValidProfileID(s.InFlight) ||
+		s.TotalAttempts < 0 || s.TotalAttempts > 1024 || s.RemainingAttempts < 0 || s.RemainingAttempts > 1024-s.TotalAttempts ||
+		s.Completed && s.Terminated {
+		return errWorkflowResult
+	}
+	return nil
+}
+
+func (n *WorkflowNode) UnmarshalJSON(raw []byte) error {
+	o, err := parseObject(raw)
+	if err != nil || o.decode(map[string]any{
+		"node_id": &n.NodeID, "status": &n.Status, "valid": &n.Valid, "attempt_no": &n.AttemptNo,
+		"retries": &n.Retries, "remaining_retries": &n.RemainingRetries, "ready": &n.Ready, "unmet": &n.Unmet,
+		"cancel_requested": &n.CancelRequested,
+	}, map[string]any{
+		"run_id": &n.RunID, "task_id": &n.TaskID, "admission_seq": (*wireSequence)(&n.AdmissionSeq),
+		"interaction_id": &n.InteractionID, "review": &n.Review, "review_seq": (*wireSequence)(&n.ReviewSeq),
+		"inputs": &n.Inputs, "outputs": &n.Outputs, "output_attempt_no": &n.OutputAttemptNo,
+	}) != nil || o["run_id"] != nil && !hexIDPattern.MatchString(n.RunID) || o["task_id"] != nil && !hexIDPattern.MatchString(n.TaskID) ||
+		n.AttemptNo < 0 || n.AttemptNo > 1024 || n.Retries < 0 || n.Retries > 8 || n.RemainingRetries < 0 || n.RemainingRetries > 8-n.Retries ||
+		o["review"] != nil && n.Review != workflow.Approved && n.Review != workflow.ChangesRequested ||
+		n.OutputAttemptNo < 0 || n.OutputAttemptNo > n.AttemptNo || (len(n.Outputs) > 0) != (n.OutputAttemptNo > 0) {
+		return errWorkflowResult
+	}
+	switch n.Status {
+	case workflow.NodePending, workflow.NodeRunning, workflow.NodeWaiting, workflow.NodeCompleted, workflow.NodeFailed,
+		workflow.NodeCancelled, workflow.NodeInvalidated, workflow.Approved, workflow.ChangesRequested:
+	default:
+		return errWorkflowResult
+	}
+	if o["interaction_id"] != nil {
+		id, err := strconv.ParseInt(n.InteractionID, 10, 64)
+		if err != nil || id <= 0 || strconv.FormatInt(id, 10) != n.InteractionID {
+			return errWorkflowResult
+		}
+	}
+	// Only human gates pin inputs without an execution attempt.
+	inputs := workflow.PortBudget{GateInputs: n.AttemptNo == 0}
+	var outputs workflow.PortBudget
+	for _, in := range n.Inputs {
+		if !driver.ValidProfileID(in.NodeID) || in.AttemptNo < 1 || in.AttemptNo > 1024 ||
+			!driver.ValidProfileID(in.OutputPort) || !driver.ValidProfileID(in.InputPort) || !driver.ValidProfileID(in.TypeID) ||
+			!driver.ValidProfileRevision(in.SHA256) || !inputs.Add(in.Modality, in.Bytes) {
+			return errWorkflowResult
+		}
+	}
+	for _, out := range n.Outputs {
+		if !driver.ValidProfileID(out.PortID) || !driver.ValidProfileID(out.TypeID) || !driver.ValidProfileRevision(out.SHA256) ||
+			!outputs.Add(out.Modality, out.Bytes) {
+			return errWorkflowResult
+		}
+	}
+	return nil
+}
+
+func (e *WorkflowEdge) UnmarshalJSON(raw []byte) error {
+	o, err := parseObject(raw)
+	if err != nil || o.decode(map[string]any{
+		"edge_id": &e.EdgeID, "traversed": &e.Traversed, "reworks": &e.Reworks, "remaining_reworks": &e.RemainingReworks,
+	}, map[string]any{"review_seq": (*wireSequence)(&e.ReviewSeq)}) != nil ||
+		e.Reworks < 0 || e.Reworks > 8 || e.RemainingReworks < 0 || e.RemainingReworks > 8-e.Reworks {
+		return errWorkflowResult
+	}
+	return nil
+}
+
+func (p *WorkflowPending) UnmarshalJSON(raw []byte) error {
+	o, err := parseObject(raw)
+	if err != nil || o.decode(map[string]any{
+		"kind": &p.Kind, "pending_id": &p.PendingID, "run_id": &p.RunID, "actions": &p.Actions,
+	}, map[string]any{
+		"reason": &p.Reason, "node_id": &p.NodeID, "edge_id": &p.EdgeID, "attempt_no": &p.AttemptNo, "review_seq": (*wireSequence)(&p.ReviewSeq),
+	}) != nil || !hexIDPattern.MatchString(p.PendingID) || !hexIDPattern.MatchString(p.RunID) ||
+		o["node_id"] != nil && !driver.ValidProfileID(p.NodeID) || o["edge_id"] != nil && !driver.ValidProfileID(p.EdgeID) ||
+		p.AttemptNo < 0 || p.AttemptNo > 1024 || len(p.Actions) == 0 {
+		return errWorkflowResult
+	}
+	if p.Kind == "lost_run" && (p.Reason == "" || p.Reason == "lost_run" || p.Reason == "run_unresolved") &&
+		len(p.Actions) == 1 && p.Actions[0] == "resolve_run" {
+		return nil
+	}
+	if p.Kind != "needs_decision" {
+		return errWorkflowResult
+	}
+	switch p.Reason {
+	case workflow.TotalAttemptsExhausted, workflow.NodeRetriesExhausted, workflow.ReworksExhausted,
+		workflow.NoLegalNext, workflow.NoProgress, workflow.RunCancelled:
+	default:
+		return errWorkflowResult
+	}
+	seen := make(map[string]bool)
+	for _, action := range p.Actions {
+		if seen[action] || action != "continue" && action != "redirect" && action != "amend" && action != "terminate" {
+			return errWorkflowResult
+		}
+		seen[action] = true
+	}
+	return nil
+}

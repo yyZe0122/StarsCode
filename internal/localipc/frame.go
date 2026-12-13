@@ -29,7 +29,8 @@ var (
 	timePattern  = regexp.MustCompile(`^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,9})?Z$`)
 )
 
-// Frame is one of Hello, HelloAck, Request, Result, Error, Snapshot or Event.
+// Frame is one of Hello, HelloAck, Request, Result, Error, Snapshot, Event,
+// WorkflowDeltaFrame, LogEntry or LogGap.
 type Frame interface {
 	frameKind() string
 }
@@ -133,6 +134,18 @@ func EncodeFrame(frame Frame) ([]byte, error) {
 		if err := checkFrameStrings(m.RequestID, m.Code, m.Detail); err != nil {
 			return nil, err
 		}
+	case WorkflowDeltaFrame:
+		if err := checkFrameStrings(m.SubscriptionID, m.TreeID); err != nil {
+			return nil, err
+		}
+	case LogEntry:
+		if err := checkFrameStrings(m.SubscriptionID); err != nil {
+			return nil, err
+		}
+	case LogGap:
+		if err := checkFrameStrings(m.SubscriptionID, m.Code); err != nil {
+			return nil, err
+		}
 	default:
 		return nil, errors.New("localipc: expected a frame value")
 	}
@@ -185,9 +198,111 @@ func checkSnapshotText(m Snapshot) error {
 
 // Check outbound parameter types before JSON encoding can invoke a marshaler.
 func checkRequestParams(method string, params any) error {
+	if configCapability(method) != "" {
+		return checkConfigParams(method, params)
+	}
+	if profileCapability(method) != "" {
+		return checkProfileParams(method, params)
+	}
+	if workflowCapability(method) != "" {
+		return checkWorkflowParams(method, params)
+	}
 	switch method {
 	case methodPing:
 		return checkTypedRequestParams(params, func(Empty) error { return nil })
+	case MediaUpload:
+		return checkTypedRequestParams(params, checkMediaUpload)
+	case MediaUploadBegin:
+		return checkTypedRequestParams(params, func(p MediaUploadBeginParams) error {
+			return checkFrameStrings(p.Workspace, p.TreeID, p.MIME, p.SHA256)
+		})
+	case MediaUploadChunk:
+		return checkTypedRequestParams(params, func(p MediaUploadChunkParams) error {
+			if len(p.Data) > MaxMediaUploadChunkBytes {
+				return errMediaParams
+			}
+			return checkFrameStrings(p.Workspace, p.TreeID, p.UploadID)
+		})
+	case MediaUploadCommit:
+		return checkTypedRequestParams(params, func(p MediaUploadCommitParams) error {
+			return checkFrameStrings(p.Workspace, p.TreeID, p.UploadID)
+		})
+	case MediaStat:
+		return checkTypedRequestParams(params, func(p MediaStatParams) error {
+			return checkFrameStrings(p.Workspace, p.TreeID, p.MediaID)
+		})
+	case MediaRead:
+		return checkTypedRequestParams(params, func(p MediaReadParams) error {
+			return checkFrameStrings(p.Workspace, p.TreeID, p.MediaID)
+		})
+	case MediaExport:
+		return checkTypedRequestParams(params, func(p MediaExportParams) error {
+			return checkFrameStrings(p.Workspace, p.TreeID, p.MediaID, p.RelativePath)
+		})
+	case WorkflowView:
+		return checkTypedRequestParams(params, func(p WorkflowViewParams) error {
+			return checkFrameStrings(p.Workspace, p.TreeID, p.AfterKey)
+		})
+	case WorkflowSubscribe:
+		return checkTypedRequestParams(params, func(p WorkflowSubscribeParams) error {
+			return checkFrameStrings(p.Workspace, p.TreeID)
+		})
+	case WorkflowStart:
+		return checkTypedRequestParams(params, func(p WorkflowStartParams) error {
+			if a := p.SeedAttachment; a != nil {
+				if err := checkFrameStrings(a.PortID, a.MediaID); err != nil {
+					return err
+				}
+			}
+			return checkFrameStrings(p.Workspace, string(p.Ref.Scope), p.Ref.WorkflowID, p.Ref.Revision, p.Input)
+		})
+	case WorkflowDecide:
+		return checkTypedRequestParams(params, func(p WorkflowDecideParams) error {
+			a := p.Args
+			for _, limits := range []map[string]int{a.MaxRetries, a.MaxReworks} {
+				for id := range limits {
+					if !utf8.ValidString(id) {
+						return errFrameUTF8
+					}
+				}
+			}
+			return checkFrameStrings(p.Workspace, p.TreeID, p.PendingID, p.Action, a.NodeID, a.EdgeID, a.Model, a.Input)
+		})
+	case WorkflowResolveRun:
+		return checkTypedRequestParams(params, func(p WorkflowResolveRunParams) error {
+			return checkFrameStrings(p.Workspace, p.TreeID, p.RunID, p.PendingID, p.State)
+		})
+	case ProfilePreflight:
+		return checkTypedRequestParams(params, func(p ProfilePreflightParams) error {
+			if p.Parent != nil {
+				if err := checkFrameStrings(p.Parent.TreeID, p.Parent.RunID, p.Parent.TaskID); err != nil {
+					return err
+				}
+			}
+			return checkFrameStrings(p.Workspace, string(p.Ref.Scope), p.Ref.ProfileID, p.Ref.Revision)
+		})
+	case LogsQuery:
+		return checkTypedRequestParams(params, func(p LogsQueryParams) error { return p.checkText() })
+	case LogsSubscribe:
+		return checkTypedRequestParams(params, func(p LogsSubscribeParams) error { return p.checkText() })
+	case LogsUnsubscribe:
+		return checkTypedRequestParams(params, func(p LogsUnsubscribeParams) error {
+			return checkFrameStrings(p.SubscriptionID)
+		})
+	case ProviderProbe:
+		return checkTypedRequestParams(params, func(p ProviderProbeParams) error {
+			return checkFrameStrings(p.ProviderID, p.ExpectedRevision, p.Scope)
+		})
+	case ProviderModelsDiscover:
+		return checkTypedRequestParams(params, func(p ProviderModelsDiscoverParams) error {
+			return checkFrameStrings(p.ProviderID, p.ExpectedRevision)
+		})
+	case ModelMetadataRefresh:
+		return checkTypedRequestParams(params, func(ModelMetadataRefreshParams) error { return nil })
+	case OfficialCLICheck:
+		return checkTypedRequestParams(params, func(p OfficialCLICheckParams) error {
+			return checkFrameStrings(p.ProviderID, p.ExpectedRevision)
+		})
 	case LatestRoot:
 		return checkTypedRequestParams(params, func(p LatestRootParams) error { return checkFrameStrings(p.Workspace) })
 	case RootView:
@@ -196,13 +311,39 @@ func checkRequestParams(method string, params any) error {
 		})
 	case ListRoots:
 		return checkTypedRequestParams(params, func(p ListRootsParams) error { return checkFrameStrings(p.Workspace) })
+	case ListWorkspaces:
+		return checkTypedRequestParams(params, func(p ListWorkspacesParams) error { return checkFrameStrings(p.AfterKey) })
+	case ListSessions:
+		return checkTypedRequestParams(params, func(p ListSessionsParams) error {
+			return checkFrameStrings(p.Workspace, p.AfterID)
+		})
 	case RootHistory:
 		return checkTypedRequestParams(params, func(p RootHistoryParams) error {
 			return checkFrameStrings(p.Workspace, p.TreeID, p.RunID)
 		})
+	case TaskHistory:
+		return checkTypedRequestParams(params, func(p TaskHistoryParams) error {
+			return checkFrameStrings(p.Workspace, p.TreeID, p.TaskID)
+		})
+	case HistoryInputRead:
+		return checkTypedRequestParams(params, func(p HistoryInputReadParams) error {
+			return checkFrameStrings(p.Workspace, p.TreeID, p.RunID, p.TaskID)
+		})
 	case methodStatus, methodCancelRun, GetTurnHandoff:
 		return checkTypedRequestParams(params, func(p RunParams) error {
 			return checkFrameStrings(p.TreeID, p.RunID)
+		})
+	case CancelTask:
+		return checkTypedRequestParams(params, func(p CancelTaskParams) error {
+			return checkFrameStrings(p.Workspace, p.TreeID, p.RunID, p.TaskID)
+		})
+	case RenameRoot:
+		return checkTypedRequestParams(params, func(p RenameRootParams) error {
+			return checkFrameStrings(p.Workspace, p.TreeID, p.Title)
+		})
+	case DeleteRoot:
+		return checkTypedRequestParams(params, func(p DeleteRootParams) error {
+			return checkFrameStrings(p.Workspace, p.TreeID)
 		})
 	case PrepareHandoff:
 		return checkTypedRequestParams(params, func(p PrepareHandoffParams) error {
@@ -242,7 +383,15 @@ func checkRequestParams(method string, params any) error {
 					return err
 				}
 			}
-			return checkFrameStrings(p.Workspace, p.Input)
+			if r := p.ProfileRef; r != nil {
+				if err := checkFrameStrings(string(r.Scope), r.ProfileID, r.Revision); err != nil {
+					return err
+				}
+			}
+			if p.Attachments != nil && !utf8.ValidString(p.Attachments[0].MediaID) {
+				return errFrameUTF8
+			}
+			return checkFrameStrings(p.Workspace, p.Input, p.OutputModality)
 		})
 	case methodApproval:
 		return checkTypedRequestParams(params, func(p ApprovalParams) error {
@@ -286,6 +435,162 @@ func checkTypedRequestParams[T any](params any, check func(T) error) error {
 
 func checkResultValue(value any) error {
 	switch v := value.(type) {
+	case MediaUploadBeginResult:
+		return checkFrameStrings(v.UploadID)
+	case *MediaUploadBeginResult:
+		if v != nil {
+			return checkResultValue(*v)
+		}
+	case MediaUploadChunkResult:
+		return nil
+	case *MediaUploadChunkResult:
+		if v != nil {
+			return nil
+		}
+	case MediaUploadCommitResult:
+		return checkFrameStrings(v.MediaID, v.MIME, v.SHA256)
+	case *MediaUploadCommitResult:
+		if v != nil {
+			return checkResultValue(*v)
+		}
+	case MediaUploadResult:
+		return checkFrameStrings(v.MediaID, v.MIME, v.SHA256)
+	case *MediaUploadResult:
+		if v != nil {
+			return checkResultValue(*v)
+		}
+	case MediaStatResult:
+		return checkFrameStrings(v.WorkspaceKey, v.TreeID, v.State, v.MediaID, v.MIME, v.SHA256)
+	case *MediaStatResult:
+		if v != nil {
+			return checkResultValue(*v)
+		}
+	case MediaReadResult:
+		if len(v.Data) > MaxMediaReadBytes {
+			return errMediaResult
+		}
+		return checkFrameStrings(v.MediaID, v.MIME, v.SHA256)
+	case *MediaReadResult:
+		if v != nil {
+			return checkResultValue(*v)
+		}
+	case MediaExportResult:
+		return checkFrameStrings(v.MediaID, v.SHA256)
+	case *MediaExportResult:
+		if v != nil {
+			return checkResultValue(*v)
+		}
+	case LogsQueryResult:
+		if gap := v.LogsPage.Gap; gap != nil {
+			return checkFrameStrings(gap.Code)
+		}
+		return nil
+	case *LogsQueryResult:
+		if v != nil {
+			return checkResultValue(*v)
+		}
+	case LogsSubscribeResult:
+		return checkFrameStrings(v.LogsSubscription.SubscriptionID)
+	case *LogsSubscribeResult:
+		if v != nil {
+			return checkResultValue(*v)
+		}
+	case ProviderProbeResult:
+		r := v.ProviderProbe
+		return checkFrameStrings(r.ProviderID, r.SavedRevision, r.CheckedAt)
+	case *ProviderProbeResult:
+		if v != nil {
+			return checkResultValue(*v)
+		}
+	case ProviderModelsDiscoverResult:
+		r := v.ProviderModelsDiscover
+		if err := checkFrameStrings(r.IDs...); err != nil {
+			return err
+		}
+		return checkFrameStrings(r.ProviderID, r.SavedRevision, r.CheckedAt, r.State, r.Reason)
+	case *ProviderModelsDiscoverResult:
+		if v != nil {
+			return checkResultValue(*v)
+		}
+	case ModelMetadataRefreshResult:
+		r := v.ModelMetadataRefresh
+		return checkFrameStrings(r.CheckedAt, r.Cache, r.EffectiveFor, r.Reason)
+	case *ModelMetadataRefreshResult:
+		if v != nil {
+			return checkResultValue(*v)
+		}
+	case OfficialCLICheckResult:
+		r := v.OfficialCLICheck
+		return checkFrameStrings(r.ProviderID, r.SavedRevision, r.CheckedAt, r.Product, r.VerifiedVersion,
+			r.Compatibility, r.Local.State, r.Local.Version, r.Local.SHA256, r.Upstream.State, r.Upstream.Version, r.Upstream.Reason)
+	case *OfficialCLICheckResult:
+		if v != nil {
+			return checkResultValue(*v)
+		}
+	case ConfigCatalogResult, ConfigGetResult, ConfigWriteResult:
+		return nil // The complete typed payload is checked by decodeConfigResult.
+	case *ConfigCatalogResult:
+		if v != nil {
+			return checkResultValue(*v)
+		}
+	case *ConfigGetResult:
+		if v != nil {
+			return checkResultValue(*v)
+		}
+	case *ConfigWriteResult:
+		if v != nil {
+			return checkResultValue(*v)
+		}
+	case ProfilesListResult:
+		return v.validate()
+	case *ProfilesListResult:
+		if v != nil {
+			return v.validate()
+		}
+	case ProfileGetResult, ProfileWriteResult:
+		return nil // ProfileV1 checks its own text. The wire decoder verifies the revision and receipt.
+	case *ProfileGetResult:
+		if v != nil {
+			return checkResultValue(*v)
+		}
+	case *ProfileWriteResult:
+		if v != nil {
+			return checkResultValue(*v)
+		}
+	case ProfilePreflightResult:
+		return v.validate()
+	case *ProfilePreflightResult:
+		if v != nil {
+			return v.validate()
+		}
+	case WorkflowsListResult:
+		return v.validate()
+	case *WorkflowsListResult:
+		if v != nil {
+			return v.validate()
+		}
+	case WorkflowGetResult, WorkflowWriteResult, WorkflowPreflightResult, WorkflowViewResult, WorkflowSubscribeResult:
+		return nil // The strict workflow codec validates the complete result.
+	case *WorkflowViewResult:
+		if v != nil {
+			return checkResultValue(*v)
+		}
+	case *WorkflowSubscribeResult:
+		if v != nil {
+			return checkResultValue(*v)
+		}
+	case *WorkflowGetResult:
+		if v != nil {
+			return checkResultValue(*v)
+		}
+	case *WorkflowWriteResult:
+		if v != nil {
+			return checkResultValue(*v)
+		}
+	case *WorkflowPreflightResult:
+		if v != nil {
+			return checkResultValue(*v)
+		}
 	case Empty:
 		return nil
 	case *Empty:
@@ -322,9 +627,33 @@ func checkResultValue(value any) error {
 		if v != nil {
 			return checkResultValue(*v)
 		}
+	case ListWorkspacesResult:
+		return v.validate()
+	case *ListWorkspacesResult:
+		if v != nil {
+			return checkResultValue(*v)
+		}
+	case ListSessionsResult:
+		return v.validate()
+	case *ListSessionsResult:
+		if v != nil {
+			return checkResultValue(*v)
+		}
 	case RootHistoryResult:
 		return v.RootHistory.validate()
 	case *RootHistoryResult:
+		if v != nil {
+			return checkResultValue(*v)
+		}
+	case TaskHistoryResult:
+		return v.TaskHistory.validate()
+	case *TaskHistoryResult:
+		if v != nil {
+			return checkResultValue(*v)
+		}
+	case HistoryInputReadResult:
+		return v.validate()
+	case *HistoryInputReadResult:
 		if v != nil {
 			return checkResultValue(*v)
 		}
@@ -407,14 +736,18 @@ func validatePayload(payload []byte) error {
 }
 
 func decodeFrame(payload []byte) (Frame, error) {
-	return decodeWireFrame(payload, false)
+	return decodeWireFrame(payload, strictParams)
 }
 
 func decodeServerFrame(payload []byte) (Frame, error) {
-	return decodeWireFrame(payload, true)
+	return decodeWireFrame(payload, deferGatedParams)
 }
 
-func decodeWireFrame(payload []byte, deferGatedParams bool) (Frame, error) {
+func decodeLogsServerFrame(payload []byte) (Frame, error) {
+	return decodeWireFrame(payload, deferAllParams)
+}
+
+func decodeWireFrame(payload []byte, mode requestParamsMode) (Frame, error) {
 	if err := validatePayload(payload); err != nil {
 		return nil, err
 	}
@@ -426,19 +759,30 @@ func decodeWireFrame(payload []byte, deferGatedParams bool) (Frame, error) {
 	if err := fields.take("kind", &kind); err != nil {
 		return nil, err
 	}
+	frameBytes := len(payload) + frameHeaderSize
 	switch kind {
 	case "hello":
 		return decodeHello(fields)
 	case "hello_ack":
 		return decodeHelloAck(fields)
 	case "request":
-		return decodeRequest(fields, deferGatedParams)
+		return decodeRequest(fields, mode, frameBytes)
 	case "result":
-		return decodeResult(fields, len(payload)+frameHeaderSize)
+		return decodeResult(fields, frameBytes)
 	case "error":
-		return decodeError(fields)
+		return decodeError(fields, frameBytes)
+	case "log_entry", "log_gap":
+		if frameBytes > LogsFrameBytes {
+			return nil, ErrFrameSize
+		}
+		return decodeLogFrame(kind, fields)
 	case "snapshot":
 		return decodeSnapshot(fields)
+	case "workflow_delta":
+		if frameBytes > MaxPayloadBytes {
+			return nil, ErrFrameSize
+		}
+		return decodeWorkflowDelta(fields)
 	case "event":
 		return decodeEvent(fields)
 	default:

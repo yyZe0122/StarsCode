@@ -7,6 +7,7 @@ import (
 	"math"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"unicode/utf8"
 )
 
@@ -270,6 +271,7 @@ func prepareSnapshot(view TreeView) (routedFrame, error) {
 
 type tree struct {
 	mu          sync.Mutex
+	removed     atomic.Bool // set under mu, also read when reclaiming outbox space
 	head        int64
 	floor       int64
 	snapshot    routedFrame
@@ -294,6 +296,35 @@ func (s *Server) Seed(treeID string, headSeq int64, view TreeView) error {
 		return errors.New("localipc: tree already seeded")
 	}
 	return nil
+}
+
+// InvalidateTree serializes a storage move with publication, subscription and
+// the start of each stream frame. The host holds its tree lock across this call
+// and excludes Seed even for a cold tree, where there is no IPC state to lock.
+// Once moved, the host must also discard its cached state, even on error.
+func (s *Server) InvalidateTree(treeID string, move func() (moved bool, err error)) (bool, error) {
+	value, ok := s.trees.Load(treeID)
+	if !ok {
+		return move()
+	}
+	t := value.(*tree)
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	moved, err := move()
+	if moved {
+		t.removed.Store(true)
+		s.trees.CompareAndDelete(treeID, t)
+		t.head, t.floor = 0, 0
+		t.snapshot = routedFrame{}
+		t.history, t.historySize = nil, 0
+		for sub := range t.subscribers {
+			sub.conn.mu.Lock()
+			sub.conn.discardRemovedLocked()
+			sub.conn.mu.Unlock()
+		}
+		t.subscribers = nil
+	}
+	return moved, err
 }
 
 func committedView(treeID string, seq int64, view TreeView) (routedFrame, error) {
@@ -335,6 +366,9 @@ func (s *Server) Publish(treeID string, event TreeEvent, view TreeView) error {
 	t := value.(*tree)
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if t.removed.Load() {
+		return errors.New("localipc: tree not seeded")
+	}
 	if t.head == math.MaxInt64 || event.Seq != t.head+1 {
 		return errors.New("localipc: event is not the next tree sequence")
 	}
@@ -349,7 +383,7 @@ func (s *Server) Publish(treeID string, event TreeEvent, view TreeView) error {
 		t.floor++
 	}
 	for sub := range t.subscribers {
-		if !sub.conn.enqueueLive(sub.id, frame) {
+		if !sub.conn.enqueueLive(t, sub.id, frame) {
 			delete(t.subscribers, sub)
 		}
 	}
@@ -364,6 +398,9 @@ func (c *serverConn) subscribe(id string, params SubscribeParams) []byte {
 	t := value.(*tree)
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if t.removed.Load() {
+		return c.reply(errorReply(id, "tree_not_found"))
+	}
 	if params.AfterSeq > t.head {
 		return c.reply(errorReply(id, "cursor_ahead"))
 	}
@@ -377,7 +414,7 @@ func (c *serverConn) subscribe(id string, params SubscribeParams) []byte {
 		prefix = append(prefix, t.history[params.AfterSeq-t.floor:]...)
 	}
 	result := fixedFrame(Result{RequestID: id, Value: SubscribeResult{Mode: mode, HeadSeq: t.head}})
-	if c.enqueueControl(outbound{reply: result, id: id, prefix: prefix}) {
+	if c.enqueueControl(outbound{reply: result, tree: t, id: id, prefix: prefix}) {
 		t.subscribers[subscription{conn: c, id: id}] = struct{}{}
 		c.subscriptions[id] = t
 	}

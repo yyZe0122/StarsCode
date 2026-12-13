@@ -1,0 +1,50 @@
+package localipc
+
+import (
+	"context"
+	"slices"
+)
+
+type historyReply struct {
+	id          string
+	tree        *tree
+	removedCode string
+}
+
+type historyReplyKey struct{}
+
+// BindHistoryTree pins the generation used by this IPC read. Core calls it
+// under its tree lock after any cold Seed, before releasing the lock for I/O.
+// Direct host calls have no pending IPC reply.
+func (s *Server) BindHistoryTree(ctx context.Context, treeID string) bool {
+	h, ok := ctx.Value(historyReplyKey{}).(*historyReply)
+	if !ok {
+		return true
+	}
+	value, ok := s.trees.Load(treeID)
+	if ok {
+		h.tree = value.(*tree)
+	}
+	return ok
+}
+
+func (c *serverConn) readHistory(ctx context.Context, id, treeID string, run func(context.Context) (any, error)) {
+	c.readTreeReply(ctx, id, treeID, "not_found", run)
+}
+
+func (c *serverConn) readTreeReply(ctx context.Context, id, treeID, removedCode string, run func(context.Context) (any, error)) {
+	h := &historyReply{id: id, removedCode: removedCode}
+	ctx = context.WithValue(ctx, historyReplyKey{}, h)
+	c.readReply(id, h, func() (any, error) {
+		// A host with pre-seeded trees can use the original generation
+		// directly. Never look up a replacement after the host returns.
+		c.server.BindHistoryTree(ctx, treeID)
+		value, err := run(ctx)
+		// Standalone history hosts may have no trees. A server that can
+		// delete must have a binding even on a read-only connection.
+		if err == nil && h.tree == nil && slices.Contains(c.server.capabilities, SessionManage) {
+			return nil, CommandError(removedCode)
+		}
+		return value, err
+	})
+}
