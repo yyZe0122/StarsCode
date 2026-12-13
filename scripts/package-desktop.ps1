@@ -72,7 +72,7 @@ Assert-FileHash $desktop $pair.DesktopSHA256
 $out = Join-Path $root 'desktop\src-tauri\target\installer'
 $installer = Join-Path $out "starscode-desktop_${version}_windows_amd64_unsigned.exe"
 $scratch = Join-Path $out ([guid]::NewGuid().ToString('N'))
-$setup = Join-Path $scratch 'setup.exe'
+$setup = Join-Path $scratch ([IO.Path]::GetFileName($installer))
 $entries = @(
     '.install\starscode.exe', '.install\starscode-desktop.exe', '.install\LICENSE',
     '.install\Uninstall.exe', '$PLUGINSDIR\System.dll', '$PLUGINSDIR\webview2.ps1'
