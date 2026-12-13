@@ -89,3 +89,7 @@ Thumbs.db
 
 # Local Go caches
 /.cache/
+
+/desktop/src-tauri/target/
+/desktop/ui/node_modules/
+/desktop/ui/dist/

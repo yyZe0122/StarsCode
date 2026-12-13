@@ -1,0 +1,203 @@
+use super::*;
+use serde_json::{Value, json};
+use tokio::io::duplex;
+
+const INSTANCE: &str = "0123456789abcdef0123456789abcdef";
+const TREE: &str = "11111111111111111111111111111111";
+
+fn parse(value: &Value) -> BridgeResult<Frame> {
+    let bytes = encode(value)?;
+    decode(&bytes[4..])
+}
+
+fn event(payload: Value) -> Value {
+    json!({
+        "kind": "event", "subscription_id": "sub-1", "tree_id": TREE,
+        "event": {"seq": "9007199254740993", "at": "2026-01-02T03:04:05.123456789Z",
+            "type": "delta", "payload": payload},
+    })
+}
+
+#[tokio::test]
+async fn fragmented_header_and_coalesced_frames_keep_unicode_and_integer_precision() {
+    let (mut rx, mut tx) = duplex(4096);
+    let data = encode(&event(
+        json!({"text": "中文 😀", "value": 9007199254740993_u64}),
+    ))
+    .unwrap();
+    let reply = encode(&json!({"kind":"result","request_id":"a:1","value":{}})).unwrap();
+    let sender = async {
+        for part in data[..7].chunks(1) {
+            tx.write_all(part).await.unwrap();
+            tokio::task::yield_now().await;
+        }
+        tx.write_all(&[data[7..].to_vec(), reply].concat())
+            .await
+            .unwrap();
+    };
+    let reader = async {
+        let Frame::Event(id, _, event) = read_ready(&mut rx).await.unwrap() else {
+            panic!("event")
+        };
+        assert_eq!(id.as_str(), "sub-1");
+        assert_eq!(event.seq.get(), 9007199254740993);
+        assert_eq!(
+            serde_json::to_string(&event.seq).unwrap(),
+            "\"9007199254740993\""
+        );
+        assert!(event.payload.get().contains("中文 😀"));
+        assert!(event.payload.get().contains("9007199254740993"));
+        assert!(
+            matches!(read_ready(&mut rx).await.unwrap(), Frame::Result(id, _) if id.as_str() == "a:1")
+        );
+    };
+    tokio::join!(sender, reader);
+}
+
+#[test]
+fn payload_and_complete_history_frame_limits_are_distinct() {
+    let mut value = event(json!(""));
+    let fixed = encode(&value).unwrap().len() - 4;
+    value["event"]["payload"] = json!("x".repeat(MAX_PAYLOAD - fixed));
+    let valid = encode(&value).unwrap();
+    assert_eq!(valid.len(), MAX_PAYLOAD + 4);
+    assert!(matches!(decode(&valid[4..]), Ok(Frame::Event(..))));
+    value["event"]["payload"] = json!("x".repeat(MAX_PAYLOAD - fixed + 1));
+    assert!(encode(&value).is_err());
+
+    let mut history = json!({"kind":"result","request_id":"history","value":{"root_history":{
+        "tree_id":TREE,"head_seq":"1","has_more":false,"next_before_seq":"1","next_after_seq":"1",
+        "records":[{"seq":"1","at":"2026-01-02T03:04:05Z","run_id":INSTANCE,"type":"delta","text":""}]
+    }}});
+    let fixed = encode(&history).unwrap().len();
+    history["value"]["root_history"]["records"][0]["text"] = json!("x".repeat(MAX_PAYLOAD - fixed));
+    let valid = encode(&history).unwrap();
+    assert_eq!(valid.len(), MAX_PAYLOAD);
+    assert!(matches!(decode(&valid[4..]), Ok(Frame::Result(..))));
+    history["value"]["root_history"]["records"][0]["text"] =
+        json!("x".repeat(MAX_PAYLOAD - fixed + 1));
+    let oversized = encode(&history).unwrap();
+    assert_eq!(oversized.len(), MAX_PAYLOAD + 1);
+    assert!(decode(&oversized[4..]).is_err());
+}
+
+#[tokio::test]
+async fn zero_oversized_invalid_utf8_and_partial_length_or_body_fail() {
+    for bytes in [
+        0_u32.to_be_bytes().to_vec(),
+        ((MAX_PAYLOAD + 1) as u32).to_be_bytes().to_vec(),
+        vec![0, 0],
+        vec![0, 0, 0, 5, b'{', b'}'],
+        vec![0, 0, 0, 1, 0xff],
+    ] {
+        let (mut rx, mut tx) = duplex(16);
+        tx.write_all(&bytes).await.unwrap();
+        drop(tx);
+        assert!(read_ready(&mut rx).await.is_err());
+    }
+}
+
+#[test]
+fn fixed_fields_and_decimals_are_strict_even_when_nested() {
+    for malformed in [
+        r#"[]"#,
+        r#"{"Kind":"hello","major":1,"minor":7,"capabilities":[]}"#,
+        r#"{"kind":"hello","kind":"hello","major":1,"minor":7,"capabilities":[]}"#,
+        r#"{"kind":"hello","Major":1,"minor":7,"capabilities":[]}"#,
+        r#"{"kind":"hello","major":1,"minor":7,"capabilities":null}"#,
+        r#"{"kind":"hello","major":1,"minor":7,"capabilities":["tree","tree"]}"#,
+        r#"{"kind":"result","request_id":"x","value":{"roots":[],"roots":[],"truncated":false,"partial":false}}"#,
+        r#"{"kind":"result","request_id":"x","value":{"roots":[["11111111111111111111111111111111","2026-01-02T03:04:05Z"]],"truncated":false,"partial":false}}"#,
+        r#"{"kind":"result","request_id":"x","value":{"roots":[],"truncated":false,"partial":false,"other":0}}"#,
+        r#"{"kind":"error","request_id":"x","code":"command_failed","detail":null}"#,
+        r#"{"kind":"error","request_id":"x","code":"version_mismatch","supported_major":2}"#,
+    ] {
+        assert!(decode(malformed.as_bytes()).is_err(), "{malformed}");
+    }
+    let mut frame = event(json!([{"text": "原值"}]));
+    for bad_seq in [
+        json!("01"),
+        json!("+1"),
+        json!("-1"),
+        json!(1),
+        json!("9223372036854775808"),
+    ] {
+        frame["event"]["seq"] = bad_seq;
+        assert!(parse(&frame).is_err());
+    }
+    frame["event"]["seq"] = json!("9223372036854775807");
+    assert!(parse(&frame).is_ok());
+    let raw = serde_json::to_string(&frame).unwrap().replace(
+        r#"{"text":"原值"}"#,
+        r#"{"text":"原值","\u0074ext":"second"}"#,
+    );
+    assert!(decode(raw.as_bytes()).is_err());
+    frame["event"]["payload"] = Value::Null;
+    assert!(
+        matches!(parse(&frame), Ok(Frame::Event(_, _, event)) if event.payload.get() == "null")
+    );
+    frame["event"].as_object_mut().unwrap().remove("payload");
+    assert!(parse(&frame).is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn frame_deadlines_start_at_first_byte_and_bound_write_and_handshake() {
+    let (mut rx, mut tx) = duplex(4096);
+    let reader = tokio::spawn(async move { read_ready(&mut rx).await });
+    tokio::time::advance(Duration::from_secs(6)).await;
+    assert!(!reader.is_finished());
+    tx.write_all(&[0]).await.unwrap();
+    tokio::task::yield_now().await;
+    tokio::time::advance(FRAME_TIMEOUT).await;
+    assert_eq!(
+        reader.await.unwrap().err().unwrap().detail.as_deref(),
+        Some("IPC frame read timed out")
+    );
+
+    let (mut rx, _tx) = duplex(1);
+    let error = write_ready(&mut rx, &[1, 2]).await.unwrap_err();
+    assert_eq!(error.detail.as_deref(), Some("IPC frame write timed out"));
+
+    let (a, _b) = duplex(1);
+    let mut stream: Stream = Box::new(a);
+    let error = negotiate(&mut stream).await.unwrap_err();
+    assert_eq!(error.detail.as_deref(), Some("IPC handshake timed out"));
+}
+
+#[test]
+fn negotiated_capabilities_are_bounded_by_the_original_offer() {
+    for (major, minor, caps, expected) in [
+        (2, 7, vec!["tree", "root_view"], "version_mismatch"),
+        (1, 6, vec!["tree", "root_view"], "unsupported_command"),
+        (1, 7, vec!["root_view"], "unsupported_command"),
+        (
+            1,
+            7,
+            vec!["tree", "root_view", "turn_rules"],
+            "protocol_error",
+        ),
+        (1, 8, vec!["tree", "root_view"], "protocol_error"),
+    ] {
+        let Frame::HelloAck(ack) = parse(&json!({"kind":"hello_ack","major":major,"minor":minor,
+            "capabilities":caps,"instance_id":INSTANCE}))
+        .unwrap() else {
+            panic!("hello_ack")
+        };
+        assert_eq!(verify_ack(ack).unwrap_err().code, expected);
+    }
+    let hello = hello().unwrap();
+    let frame: Value = serde_json::from_slice(&hello[4..]).unwrap();
+    assert_eq!(
+        frame["capabilities"],
+        json!([
+            "human_interactions",
+            "latest_root",
+            "list_roots",
+            "root_history",
+            "root_view",
+            "tree",
+            "turn_handoff",
+            "turn_selection"
+        ])
+    );
+}
