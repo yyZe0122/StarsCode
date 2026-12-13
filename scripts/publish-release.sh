@@ -136,7 +136,7 @@ if [[ "$MODE" == dry-run ]]; then
   log "Repository: $ROOT"
   log "Version: $TAG; commit: $HEAD_COMMIT; notes: $NOTES"
   log "Plan: validate -> annotated tag -> atomic push of main + tag -> Release workflow."
-  log "Actions builds six archives + checksums.txt and verifies the release body/assets."
+  log "Actions builds six Go archives, the Windows x64 desktop installer and checksums.txt, then verifies the release body and assets."
   log "No local files, Git state or remote services were changed."
   exit "$BLOCKED"
 fi
@@ -150,7 +150,24 @@ if [[ "$MODE" == ci-publish ]]; then
   require go
   require goreleaser
   require gh
+  require sha256sum
+  require cmp
   [[ -n "${GITHUB_TOKEN:-}" ]] || die "the workflow must supply GITHUB_TOKEN."
+  version="${TAG#v}"
+  export DESKTOP_INSTALLER=".cache/release-desktop/starscode-desktop_${version}_windows_amd64_unsigned.exe"
+  desktop_files="$(find .cache/release-desktop -mindepth 1 -print)"
+  [[ "$desktop_files" == "$DESKTOP_INSTALLER" && -f "$DESKTOP_INSTALLER" && ! -L "$DESKTOP_INSTALLER" && -s "$DESKTOP_INSTALLER" ]] \
+    || die "expected only a nonempty $DESKTOP_INSTALLER from the Windows job."
+  [[ "${DESKTOP_SHA256:-}" =~ ^[0-9a-f]{64}$ ]] || die "missing or invalid Windows installer SHA-256."
+  printf '%s  %s\n' "$DESKTOP_SHA256" "$DESKTOP_INSTALLER" | sha256sum --check --strict - \
+    || die "Windows installer SHA-256 mismatch."
+
+  # GoReleaser sorts checksums by filename, with starscode-desktop before starscode_.
+  archives=(
+    "starscode_${version}"_{darwin,linux}_{amd64,arm64}.tar.gz
+    "starscode_${version}"_windows_{amd64,arm64}.zip
+  )
+  export GO_ARCHIVES="${archives[*]}"
   export GH_TOKEN="$GITHUB_TOKEN"
   export CGO_ENABLED=0
   export GORELEASER_CURRENT_TAG="$TAG"
@@ -163,14 +180,14 @@ if [[ "$MODE" == ci-publish ]]; then
   body="$(gh release view "$TAG" --repo "$REPOSITORY" --json body --jq .body)"
   expected="$(cat "$NOTES")"
   [[ "$body" == "$expected" ]] || die "published release body differs from $NOTES."
-  assets="$(gh release view "$TAG" --repo "$REPOSITORY" --json assets --jq '.assets[] | select(.size > 0) | .name')"
-  for platform in linux_amd64 linux_arm64 darwin_amd64 darwin_arm64 windows_amd64 windows_arm64; do
-    extension=tar.gz
-    [[ "$platform" != windows_* ]] || extension=zip
-    asset="starscode_${TAG#v}_${platform}.${extension}"
-    grep -Fxq "$asset" <<< "$assets" || die "release is missing a nonempty $asset."
-  done
-  grep -Fxq checksums.txt <<< "$assets" || die "release is missing nonempty checksums.txt."
+  gh release download "$TAG" --repo "$REPOSITORY" --pattern checksums.txt --output - | cmp - dist/checksums.txt \
+    || die "published checksums.txt differs from the verified manifest."
+  assets="$(gh release view "$TAG" --repo "$REPOSITORY" --json isDraft,assets --jq '
+    select(.isDraft == false and (.assets | length) == 8) |
+    .assets | sort_by(.name)[] | select(.state == "uploaded" and .size > 0) |
+    "\(.digest)  \(.name)"')"
+  expected="$(cd dist && (sha256sum checksums.txt && cat checksums.txt) | sed 's/^/sha256:/')"
+  [[ "$assets" == "$expected" ]] || die "expected eight nonempty published assets with matching names and SHA-256 digests."
   log "Published and verified https://github.com/$REPOSITORY/releases/tag/$TAG"
   exit 0
 fi

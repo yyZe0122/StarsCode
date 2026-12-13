@@ -6,15 +6,85 @@ on:
       - "v*"
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
+  desktop:
+    name: Build Windows x64 desktop installer
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      RUSTUP_TOOLCHAIN: stable-x86_64-pc-windows-msvc
+    outputs:
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
+      sha256: ${{ steps.package.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Validate release inputs
+        shell: bash
+        run: bash scripts/publish-release.sh "$GITHUB_REF_NAME" --check
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Install locked desktop dependencies
+        run: npm --prefix desktop/ui ci
+      - name: Set up Rust MSVC
+        run: rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal
+
+      - name: Package and hash the tagged installer
+        id: package
+        shell: pwsh
+        run: |
+          $zip = Join-Path $env:RUNNER_TEMP 'nsis-3.13.zip'
+          Invoke-WebRequest -Uri 'https://github.com/tauri-apps/binary-releases/releases/download/nsis-3.13/nsis-3.13.zip' -OutFile $zip
+          if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ne 'BA63DFFC4410EE89193E1CB5A41989991BD77C61068DA17E3156D136B7B0B3D8') {
+            throw 'NSIS 3.13 archive SHA-256 mismatch.'
+          }
+          Expand-Archive -LiteralPath $zip -DestinationPath $env:RUNNER_TEMP
+          $nsis = Get-Item -LiteralPath (Join-Path $env:RUNNER_TEMP 'nsis-3.13/makensis.exe')
+          $env:PATH = "$($nsis.DirectoryName);$env:ProgramFiles\7-Zip;$env:PATH"
+          Get-Command 7z.exe -CommandType Application -ErrorAction Stop
+
+          ./scripts/package-desktop.ps1 -Tag $env:GITHUB_REF_NAME
+          $version = $env:GITHUB_REF_NAME.Substring(1)
+          $name = "starscode-desktop_${version}_windows_amd64_unsigned.exe"
+          $path = "desktop/src-tauri/target/installer/$name"
+          $file = Get-Item -LiteralPath $path
+          if ($file.PSIsContainer -or $file.Name -cne $name -or $file.Length -eq 0) {
+            throw "Expected a nonempty $name."
+          }
+          $sha256 = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
+          "path=$path" >> $env:GITHUB_OUTPUT
+          "sha256=$sha256" >> $env:GITHUB_OUTPUT
+
+      - name: Upload the installer for the release job
+        id: upload
+        uses: actions/upload-artifact@v7
+        with:
+          name: desktop-windows-amd64-${{ github.run_attempt }}
+          path: ${{ steps.package.outputs.path }}
+          if-no-files-found: error
+          compression-level: 0
+
   release:
     name: Publish GitHub Release
+    needs: desktop
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
@@ -24,6 +94,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Validate release inputs
         run: bash scripts/publish-release.sh "$GITHUB_REF_NAME" --check
@@ -53,7 +124,7 @@ jobs:
         run: |
           $tokens = $null
           $errors = $null
-          foreach ($script in Get-ChildItem scripts, packaging/scripts -Filter *.ps1) {
+          foreach ($script in Get-ChildItem scripts, packaging/scripts, packaging/windows -Filter *.ps1) {
             [System.Management.Automation.Language.Parser]::ParseFile(
               $script.FullName, [ref]$tokens, [ref]$errors
             ) | Out-Null
@@ -73,9 +144,16 @@ jobs:
       - name: Validate GoReleaser config
         run: goreleaser check
 
+      - name: Download the installer outside GoReleaser's dist directory
+        uses: actions/download-artifact@v8
+        with:
+          artifact-ids: ${{ needs.desktop.outputs.artifact-id }}
+          path: .cache/release-desktop
+
       - name: Build, publish and verify release
         run: bash scripts/publish-release.sh "$GITHUB_REF_NAME" --ci-publish
         env:
+          DESKTOP_SHA256: ${{ needs.desktop.outputs.sha256 }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           # Optional; absent means GitHub assets only, without tap/bucket updates.
           PACKAGE_GITHUB_TOKEN: ${{ secrets.PACKAGE_GITHUB_TOKEN }}

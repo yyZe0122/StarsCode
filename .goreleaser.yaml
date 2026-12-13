@@ -48,19 +48,37 @@ archives:
       - src: configs/agent.schema.json
         dst: configs
         strip_parent: true
-      - src: packaging/scripts/*.sh
+      - src: packaging/scripts/install-user.sh
         dst: packaging/scripts
         strip_parent: true
-      - src: packaging/scripts/*.ps1
+      - src: packaging/scripts/uninstall.sh
+        dst: packaging/scripts
+        strip_parent: true
+      - src: packaging/scripts/install.ps1
         dst: packaging/scripts
         strip_parent: true
 
 checksum:
   name_template: checksums.txt
   algorithm: sha256
+  # The publishing script supplies one exact path. Snapshots stay Go-only.
+  extra_files: &desktop_installer
+    - glob: '{{ if not .IsSnapshot }}{{ .Env.DESKTOP_INSTALLER }}{{ end }}'
 
 release:
   name_template: "StarsCode v{{ .Version }}"
+  extra_files: *desktop_installer
+  # v2.18.3 renders this after refreshing checksums and before creating the draft.
+  # Emit no text on success. On mismatch, missingkey=error stops publication.
+  header: |-
+    {{- $expected := printf "%s  %s\n" .Env.DESKTOP_SHA256 (base .Env.DESKTOP_INSTALLER) -}}
+    {{- $emptySHA256 := "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" -}}
+    {{- range $name := split .Env.GO_ARCHIVES " " -}}
+      {{- $hash := sha256 (join "dist" $name) -}}
+      {{- if eq $hash $emptySHA256 }}{{ $.EmptyGoArchive }}{{ end -}}
+      {{- $expected = printf "%s%s  %s\n" $expected $hash $name -}}
+    {{- end -}}
+    {{- if ne .Checksums $expected }}{{ .InvalidReleaseChecksums }}{{ end -}}
   draft: false
   # Plain vX.Y.Z tags are stable; suffixes such as -rc.1 are prereleases.
   prerelease: auto
