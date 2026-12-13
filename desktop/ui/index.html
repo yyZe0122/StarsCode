@@ -5,6 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>StarsCode</title>
     <link rel="stylesheet" href="./src/style.css" />
+    <link rel="stylesheet" href="./src/output.css" />
     <script type="module" src="./src/main.ts"></script>
   </head>
   <body>
@@ -109,9 +110,24 @@
               <h3>任务树 <span id="task-count"></span></h3>
               <ul id="tasks"></ul>
             </section>
-            <section id="output" hidden>
-              <h3>根回复节选 <span id="truncated" hidden>已截断</span></h3>
-              <p id="reply"></p>
+            <section id="output" aria-labelledby="output-title">
+              <div class="line">
+                <h3 id="output-title">根输出</h3>
+                <button id="history-older" class="quiet" disabled>更早</button>
+                <button id="history-newer" class="quiet" disabled>更晚</button>
+                <button id="output-latest" class="quiet">回到底部</button>
+              </div>
+              <details id="history-search">
+                <summary>按轮次 ID 阅读</summary>
+                <form id="history-form" class="line" autocomplete="off">
+                  <input id="history-run" required spellcheck="false" aria-label="指定轮次 ID" placeholder="32 位小写十六进制轮次 ID" />
+                  <button disabled>只读查看</button>
+                </form>
+              </details>
+              <p id="history-scope" hidden>只读轮次 <code id="history-id"></code><br>仅显示打开线程时已提交的输出。任务树、待项和操作仍对应当前轮次。</p>
+              <div id="output-scroll" tabindex="0" role="region" aria-labelledby="output-title"
+                   aria-description="滚动至顶部后按 Page Up 加载更早历史，至底部后按 Page Down 加载更晚历史。"></div>
+              <p id="history-status" role="status"></p>
             </section>
           </div>
         </article>

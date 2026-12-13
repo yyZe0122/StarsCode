@@ -652,14 +652,18 @@ Tauri 2 仅授权 Windows `main` 窗口内的本地页面使用下列 14 个类�
 | 桥接用途 | 命令 | 当前窗口 |
 | --- | --- | --- |
 | 连接与根线程查询 | `connection_state`、`list_roots`、`root_view` | 查看握手、列出最近线程、按工作区与树 ID 打开首屏 |
-| 树订阅 | `subscribe_open`、`subscribe_applied`、`unsubscribe` | 跟随轮次、父子任务与人工待项状态 |
-| 根输出历史 | `root_history` | 仅桥提供。窗口只显示首屏的根回复节选 |
+| 树订阅 | `subscribe_open`、`subscribe_applied`、`unsubscribe` | 跟随轮次、父子任务与人工待项状态，实时显示根回复、思考和工具记录 |
+| 根输出历史 | `root_history` | [双向翻页、按轮次 ID 只读查看和返回当前流](installation.md#阅读根输出与历史) |
 | 轮次控制与交接 | `start_turn`、`cancel_run`、`prepare_handoff`、`get_turn_handoff` | 仅桥提供 |
 | 审批与提问 | `get_interaction`、`answer_approval`、`answer_question` | 仅桥提供。窗口只列待项类型、编号和任务 ID |
 
 [线程视图](installation.md#查看线程与任务树)按本次协商结果启用[最近线程列表](#工作区根列表查询)。按 ID 打开只需必选能力。Core 通过[首屏查询](#根线程首屏查询)核实工作区归属。窗口按 `task_id` 和 `parent_task_id` 展开任务树，新轮开始时重置树和待项。切换工作区、树或返回空白草稿时，窗口忽略旧视图的迟到结果，用 `subscribe_open` 返回的逻辑 ID 退订。[任务状态更新](../../desktop/ui/src/projection.ts) · [任务树与待项](../../desktop/ui/src/tree.ts)
 
 窗口先登记 `subscription_frame` 回调，再从已应用的 `root_view.head_seq` 订阅。事件按树序号连续应用，用本帧的 `subscription_id` 和 `event.seq` 调用 `subscribe_applied` 确认。收到快照时，用桥附带的 `root_view` 重建视图，只确认 `snapshot_seq`。若后续事件已被首屏覆盖，或重放时已在窗口展示，仍逐帧确认，不重复展示。序号以十进制字符串传递，用 `BigInt` 比较。传输中断后，桥可在同一 Core 实例上换用新的订阅 ID，从最后确认的序号续订。实例变化时旧订阅结束，窗口重新核对能力和所选树的首屏。[窗口订阅](../../desktop/ui/src/session.ts) · [帧类型](../../desktop/ui/src/types.ts)
+
+窗口用最多 8 KiB 的 `root_reply` 节选占位。订阅建立且具备 `root_history` 时，窗口异步读取[根线程历史](#根线程历史查询)，首个成功页替换节选。缺少能力或读取失败时保留已有内容和实时流。每次打开线程或用快照重建视图时，窗口固定该次首屏的 `head_seq` 为历史上界。后续事件进入实时流，翻页和按 `run_id` 只读查看都沿用这个上界。历史查询只更新输出区，不推进订阅游标，也不改变当前轮的任务树、绑定或待项。[根输出视图](../../desktop/ui/src/output.ts)
+
+默认跨轮读取。“更早”和“更晚”分别使用 `next_before_seq` 和 `next_after_seq`。即使整页没有可见记录，仍按物理游标和 `has_more` 续查。最多保留 3 页历史，同时只请求 1 页。已有 3 页时，插入新页会从另一端移除一页。实时输出单独保留有界的尾部。窗口按事件序号保留阅读位置和折叠状态，将正文、思考和工具记录按纯文本显示。每条工具事件独立展示，`ask_user` 只显示阶段和工具名。[历史分页与实时记录](../../desktop/ui/src/history.ts) · [输出区控件](../../desktop/ui/index.html)
 
 启动轮次、取消轮次、应答审批和回答问题若因断连丢失回执，桥只在同一实例且能力仍满足时用原请求 ID 和参数重取一次。无法确认时返回带原请求 ID 的 `run_unresolved`。[Rust 桥](../../desktop/src-tauri/src/bridge.rs) · [连接与路由](../../desktop/src-tauri/src/client.rs)
 

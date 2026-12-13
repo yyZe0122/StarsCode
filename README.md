@@ -79,7 +79,13 @@ See [installation](docs/wiki/installation.md) for updates, install locations and
 
 **Windows desktop preview** — [Build the Chinese-language app from source](docs/wiki/installation.md#windows-桌面开发版). Keep `starscode.exe` next to `starscode-desktop.exe` and use your existing `STARSCODE_HOME` configuration. Once connected, click **本机 Core** (Local Core) to see the IPC version, instance ID and negotiated capabilities. If Core then exits, start the TUI with the same configuration and click **重新连接** (Reconnect).
 
-Enter the absolute path to your workspace, then select a recent thread or enter its tree ID to [view the task tree](docs/wiki/installation.md#查看线程与任务树). The window tracks parent and child task states, pending approvals and questions in real time. It shows only an excerpt of the root reply from the initial view. Switching threads, clicking **新建草稿** (New draft) or closing the window leaves the active turn running. Use the [TUI](docs/wiki/usage.md#tui-操作) to browse root output and history, start or cancel turns, confirm handoffs and respond to requests.
+Enter the absolute path to your workspace, then select a recent thread or enter its tree ID to [view the task tree](docs/wiki/installation.md#查看线程与任务树). The window tracks parent and child task states, pending approvals and questions in real time. It also streams the root task's replies, thinking and tool activity.
+
+[根输出 (Root output)](docs/wiki/installation.md#阅读根输出与历史) starts with up to 8 KiB of reply text. If the connection supports `root_history`, the first history page replaces the excerpt once it loads. If the capability is unavailable or the first read fails, the excerpt stays visible and live output continues.
+
+Click **更早** (Older) or **更晚** (Newer) to browse history. The window keeps up to three pages in memory at a time. Enter a run ID for a read-only view of that turn's output as of the time you opened the thread. Click **返回当前流** (Return to live output) to resume following.
+
+Switching threads, clicking **新建草稿** (New draft) or closing the window leaves the active turn running. Use the [TUI](docs/wiki/usage.md#tui-操作) to start or cancel turns, confirm handoffs, review approvals and answer questions.
 
 ## Quick start
 

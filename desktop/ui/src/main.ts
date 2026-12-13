@@ -1,3 +1,4 @@
+import { RootOutput } from "./output";
 import { ThreadSession } from "./session";
 import { renderTree, showState } from "./tree";
 import type { BridgeError, Capability, ConnectionState, ListRootsResult, RootSummary, RootView, TreeEvent } from "./types";
@@ -31,6 +32,7 @@ function message(id: string, text: string) {
 }
 
 const session = new ThreadSession(render);
+const output = new RootOutput(session);
 const workspace = element<HTMLInputElement>("workspace");
 const treeInput = element<HTMLInputElement>("tree-input");
 const workspaceForm = element<HTMLFormElement>("workspace-form");
@@ -135,7 +137,7 @@ function renderEmpty() {
 
 function renderThread(root: RootView) {
   if (previous?.run_id !== root.run_id || previous.tree_id !== root.tree_id) {
-    document.querySelector("main")!.scrollTop = 0;
+    if (previous?.tree_id !== root.tree_id) document.querySelector("main")!.scrollTop = 0;
     element("tree-id").textContent = root.tree_id;
     element("run-id").textContent = root.run_id;
   }
@@ -151,11 +153,6 @@ function renderThread(root: RootView) {
     element("backend").textContent = selection.backend_ref ?? "无";
   }
   renderTree(root, previous);
-  if (root.root_reply !== previous?.root_reply) {
-    element("output").hidden = !root.root_reply.text && !root.root_reply.truncated;
-    element("truncated").hidden = !root.root_reply.truncated;
-    element("reply").textContent = root.root_reply.text;
-  }
 }
 
 function render(event?: TreeEvent) {
@@ -174,6 +171,7 @@ function render(event?: TreeEvent) {
       : session.subscribed ? "实时跟随任务状态" : session.loading ? "正在读取…" : "未订阅";
   }
   if (root) renderThread(root);
+  output.render(event);
   previous = root;
 }
 
