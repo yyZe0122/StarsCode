@@ -1,0 +1,42 @@
+{
+  "schema_version": 1,
+  "workflow_id": "draft-review-publish",
+  "display_name": "Draft, review and publish",
+  "state": "active",
+  "nodes": [
+    {
+      "node_id": "supervisor",
+      "kind": "star",
+      "profile_ref": {"scope": "global", "profile_id": "supervisor", "revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+      "layout": {"x": 0, "y": 0}
+    },
+    {
+      "node_id": "draft",
+      "kind": "planet",
+      "profile_ref": {"scope": "global", "profile_id": "writer", "revision": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},
+      "outputs": [{"port_id": "draft", "type_id": "article", "modality": "text"}],
+      "max_retries": 1
+    },
+    {
+      "node_id": "gate",
+      "kind": "human_gate",
+      "inputs": [{"port_id": "review", "type_id": "article", "modality": "text"}]
+    },
+    {
+      "node_id": "publish",
+      "kind": "planet",
+      "profile_ref": {"scope": "global", "profile_id": "publisher", "revision": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"},
+      "inputs": [{"port_id": "article", "type_id": "article", "modality": "text"}]
+    }
+  ],
+  "edges": [
+    {"edge_id": "assign-draft", "kind": "delegate", "from": "supervisor", "to": "draft"},
+    {"edge_id": "assign-publish", "kind": "delegate", "from": "supervisor", "to": "publish"},
+    {"edge_id": "present", "kind": "artifact", "from": "draft", "to": "gate", "output_port": "draft", "input_port": "review"},
+    {"edge_id": "release", "kind": "precedes", "from": "gate", "to": "publish"},
+    {"edge_id": "revise", "kind": "rework", "from": "gate", "to": "draft", "on": "changes_requested", "max_reworks": 2},
+    {"edge_id": "supply", "kind": "artifact", "from": "draft", "to": "publish", "output_port": "draft", "input_port": "article"}
+  ],
+  "terminal_ids": ["publish"],
+  "limits": {"default_node_retries": 0, "max_reworks_per_edge": 2, "max_total_attempts": 64}
+}

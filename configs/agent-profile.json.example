@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "profile_id": "code-review",
+  "display_name": "Code review",
+  "state": "active",
+  "kind": "planet",
+  "role": "reviewer",
+  "initial_prompt": "Review the proposed changes. Report concrete risks with file and line references.",
+  "binding": {"slot": "default"},
+  "mode": "plan",
+  "permission_ceiling": [],
+  "worktree": "inherit",
+  "input_modalities": ["text"],
+  "output_modalities": ["text"]
+}

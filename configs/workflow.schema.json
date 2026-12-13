@@ -1,0 +1,124 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "StarsCode workflow",
+  "description": "One UTF-8 object without repeated keys. The file and its normalized form must each fit in 128 KiB. The host determines the scope and revision and verifies the graph, effective budgets and pinned profiles.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "workflow_id", "display_name", "state", "nodes", "edges", "terminal_ids", "limits"],
+  "properties": {
+    "schema_version": {"const": 1},
+    "workflow_id": {"$ref": "#/$defs/id", "description": "Use the filename workflow-<workflow_id>.json."},
+    "display_name": {"type": "string", "pattern": "\\S"},
+    "state": {"enum": ["active", "archived"]},
+    "nodes": {
+      "type": "array",
+      "maxItems": 64,
+      "items": {"$ref": "#/$defs/node"},
+      "allOf": [
+        {"contains": {"properties": {"kind": {"const": "star"}}}, "minContains": 1, "maxContains": 1},
+        {"contains": {"properties": {"kind": {"const": "planet"}}}}
+      ]
+    },
+    "edges": {"type": "array", "minItems": 1, "maxItems": 256, "items": {"$ref": "#/$defs/edge"}},
+    "terminal_ids": {
+      "type": "array", "minItems": 1, "uniqueItems": true, "items": {"$ref": "#/$defs/id"},
+      "description": "Non-star sinks. Every required stage must reach at least one, possibly itself."
+    },
+    "limits": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["default_node_retries", "max_reworks_per_edge", "max_total_attempts"],
+      "properties": {
+        "default_node_retries": {"type": "integer", "minimum": 0, "maximum": 8, "default": 0},
+        "max_reworks_per_edge": {"type": "integer", "minimum": 0, "maximum": 8, "default": 2},
+        "max_total_attempts": {"type": "integer", "minimum": 1, "maximum": 1024, "default": 64}
+      }
+    }
+  },
+  "$defs": {
+    "id": {"type": "string", "pattern": "^[a-z][a-z0-9_-]{0,63}$"},
+    "profile_ref": {
+      "description": "Use the scope, ID and revision returned for the active profile. Replace all example references before saving.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["scope", "profile_id", "revision"],
+      "properties": {
+        "scope": {"enum": ["global", "workspace", "project"]},
+        "profile_id": {"$ref": "#/$defs/id"},
+        "revision": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+      }
+    },
+    "ports": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["port_id", "type_id", "modality"],
+        "properties": {
+          "port_id": {"$ref": "#/$defs/id"},
+          "type_id": {"$ref": "#/$defs/id"},
+          "modality": {"enum": ["text", "image", "video"]}
+        }
+      }
+    },
+    "node": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["node_id", "kind"],
+      "properties": {
+        "node_id": {"$ref": "#/$defs/id"},
+        "kind": {"enum": ["star", "planet", "human_gate"]},
+        "profile_ref": {"$ref": "#/$defs/profile_ref"},
+        "required": {"type": "boolean", "default": true},
+        "max_retries": {"type": "integer", "minimum": 0, "maximum": 8, "description": "Defaults to limits.default_node_retries."},
+        "inputs": {"$ref": "#/$defs/ports"},
+        "outputs": {"$ref": "#/$defs/ports"},
+        "layout": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["x", "y"],
+          "properties": {
+            "x": {"type": "integer", "minimum": -32768, "maximum": 32767},
+            "y": {"type": "integer", "minimum": -32768, "maximum": 32767}
+          }
+        }
+      },
+      "oneOf": [
+        {
+          "properties": {"kind": {"const": "star"}, "required": false, "max_retries": false, "inputs": {"maxItems": 0}},
+          "required": ["profile_ref"]
+        },
+        {"properties": {"kind": {"const": "planet"}}, "required": ["profile_ref"]},
+        {"properties": {"kind": {"const": "human_gate"}, "profile_ref": false, "max_retries": false, "outputs": {"maxItems": 0}}}
+      ]
+    },
+    "edge": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["edge_id", "kind", "from", "to"],
+      "properties": {
+        "edge_id": {"$ref": "#/$defs/id"},
+        "kind": {"enum": ["delegate", "precedes", "artifact", "rework"]},
+        "from": {"$ref": "#/$defs/id"},
+        "to": {"$ref": "#/$defs/id"},
+        "output_port": {"$ref": "#/$defs/id"},
+        "input_port": {"$ref": "#/$defs/id"},
+        "on": {"const": "changes_requested"},
+        "max_reworks": {"type": "integer", "minimum": 1, "maximum": 8, "description": "Must not exceed limits.max_reworks_per_edge."}
+      },
+      "oneOf": [
+        {
+          "properties": {"kind": {"enum": ["delegate", "precedes"]}, "output_port": false, "input_port": false, "on": false, "max_reworks": false}
+        },
+        {
+          "properties": {"kind": {"const": "artifact"}, "on": false, "max_reworks": false},
+          "required": ["output_port", "input_port"]
+        },
+        {
+          "properties": {"kind": {"const": "rework"}, "output_port": false, "input_port": false},
+          "required": ["on", "max_reworks"]
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,65 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "StarsCode agent profile",
+  "description": "One UTF-8 object without repeated keys. Both the file and its normalized JSON must fit in 128 KiB. The host determines the scope and computes the revision.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version", "profile_id", "display_name", "state", "kind", "role",
+    "initial_prompt", "binding", "mode", "permission_ceiling", "worktree"
+  ],
+  "properties": {
+    "schema_version": {"const": 1},
+    "profile_id": {"$ref": "#/$defs/identifier", "description": "Use the filename profile-<profile_id>.json."},
+    "display_name": {"type": "string", "pattern": "\\S"},
+    "state": {"enum": ["active", "archived"]},
+    "kind": {"enum": ["star", "planet"]},
+    "role": {"$ref": "#/$defs/identifier", "description": "A built-in or configured task role."},
+    "initial_prompt": {"type": "string"},
+    "binding": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["driver", "model"],
+          "properties": {
+            "driver": {"type": "string", "pattern": "^\\S(?:[\\s\\S]*\\S)?$"},
+            "model": {
+              "type": "string",
+              "pattern": "^[^\\s/](?:[^/]*[^\\s/])?/\\S(?:[\\s\\S]*\\S)?$",
+              "description": "Full instance/model reference. Only the first slash separates the instance from the model."
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["slot"],
+          "properties": {
+            "slot": {"const": "default", "description": "Use the main model for a star or the role's task model for a planet."}
+          }
+        }
+      ]
+    },
+    "mode": {"enum": ["plan", "agent"]},
+    "permission_ceiling": {
+      "description": "An empty list grants none of these effects.",
+      "type": "array",
+      "uniqueItems": true,
+      "items": {"enum": ["file_write", "mcp", "shell", "task"]}
+    },
+    "worktree": {"enum": ["inherit", "isolated"]},
+    "input_modalities": {"$ref": "#/$defs/modalities"},
+    "output_modalities": {"$ref": "#/$defs/modalities"}
+  },
+  "$defs": {
+    "identifier": {"type": "string", "pattern": "^[a-z][a-z0-9_-]{0,63}$"},
+    "modalities": {
+      "type": "array",
+      "default": ["text"],
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {"enum": ["text", "image", "video"]}
+    }
+  }
+}
