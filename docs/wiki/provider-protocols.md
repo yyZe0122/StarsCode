@@ -22,13 +22,54 @@ protocol 推荐使用上表规范名，与 JSON Schema 一致。运行时 protoc
 | Anthropic | `anthropic`、`anthropic-compatible`、`claude` |
 | Gemini | `gemini`、`google`、`google-generative-ai` |
 
+## 图片与短视频
+
+Native 按[所选模型的开关](configuration.md#http-provider)和实际协议处理媒体。Anthropic Messages、Codex、Claude 和 ACP 不接收这些媒体输入，也不能绘图。上传只在 Core 暂存。执行时适配器按本次授权取回并校验原件，流式和非流式调用使用相同的输入映射。
+
+| 协议 | 模型开关 | 请求内容 |
+| --- | --- | --- |
+| `openai-chat` | `imageInput` | 用户消息先放可选 `text`，再放 `image_url.url` |
+| `openai-responses` | `imageInput`、`imageOutput` | 输入为可选 `input_text` 后接 `input_image.image_url`。显式绘图使用 `image_generation` |
+| `gemini-generate-content` | `videoInput` | 可选文字后接 `inlineData`，含 `mimeType` 和原视频的标准 Base64。`videoMetadata` 指定 `fps=1`，`endOffset` 取核验时长 |
+
+**识图。** `image/png`、`image/jpeg`、`image/webp` 单张最多 512 KiB。Core 核对 MIME 和文件头魔数，不解码像素。两种 OpenAI 协议仅在编码请求时构造 `data:<mime>;base64,…`。服务拒图时不会去图重试。[图片校验](../../pkg/providerapi/media.go) · [图片编码](../../internal/providers/internal/providerhttp/image.go)
+
+**绘图。** 普通根轮显式指定 `output_modality="image"`，或由行星的图片输出端口触发。Responses 使用 `store=false`，只提供 `image_generation` 工具并强制选用它，指定 `action=generate` 和 `output_format=webp`。`Stream` 和 `Complete` 均只发一次非流式请求。顶层状态须为 `completed`，且恰有一个 `completed` 的 `image_generation_call`。严格解码 `result` 并核对格式及 WebP 魔数，成图仍限 512 KiB。拒绝、截断、部分图或多图均不发布。适配器返回随附文字和用量，图片单独交给 Core，绘图响应不写入 `Replay`。普通 Responses 调用和原生压缩会拒绝意外的图像块。[绘图响应](../../internal/providers/openairesponses/generation.go) · [输出校验](../../internal/providers/openairesponses/image.go)
+
+**视频理解。** 单个 MP4 或 WebM 最多 8 MiB、60 秒，须通过[容器检查](database.md#媒体副本)。不转码、不本地抽帧、不调用 Files API，也不生成视频。Gemini 含视频请求的**完整 UTF-8 JSON 最多 12 MiB**，包括全部历史视频的 Base64、转义文本、系统提示、工具和 Schema。编码前按空数据请求体加各视频 `4 × ceil(bytes / 3)` 预估，发送前复核实际长度，超限不发请求。收到媒体块或视频载荷回显时，在发出该帧增量或保存回放前拒绝。[视频编码与校验](../../internal/providers/gemini/video.go)
+
 ## 认证与装配
 
 [启动快照](../../internal/providerconfig/snapshot.go)一次解析 provider 的密钥和请求头，并记录解析错误；[工厂](../../internal/providers/factory.go)把已解析的 `APIKey` 和 headers 直接交给适配器。请求期间不再读取 env 或密钥文件，首次使用其他模型也沿用同一快照。主模型和已启用功能的角色依赖必须通过本地配置解析，其他受影响模型选择时返回原因；修改配置或密钥后需重启。
 
 Engine 启动时创建主模型适配器，其余按需创建并复用。`starscode config validate` 不创建适配器、不请求服务，因此不能确认远端认证、模型能力或服务兼容性。
 
-工厂依赖 providerconfig 的已解析配置，各适配器使用 providerapi 消息与协议类型，不依赖 tools。四种协议共用 providerhttp 的路径、请求头、有界读取、SSE 帧读取、网络错误分类和 Retry-After 解析。Chat 的服务错误诊断包含 param，用于 responseFormat 回退。Anthropic 查询 modelcatalog 作为输出预算的回退来源。
+工厂依赖 providerconfig 的已解析配置，各适配器使用 providerapi 消息与协议类型，不依赖 tools。四种协议共用 providerhttp 的路径、请求头、有界读取、SSE 帧读取、网络错误分类和 Retry-After 解析。Chat 在本地根据服务错误中的消息、错误码和 `param` 等信息判断是否回退响应格式。Anthropic 从运行快照绑定的[模型元数据](configuration.md#模型元数据)中获取备用输出上限。
+
+配置了 API 密钥、自定义请求头或带查询参数的请求路径时，适配器用本地诊断替换 HTTP 和流式错误中的服务端原文，未识别的结束原因显示为 `unknown`。错误仍保留可用的 HTTP 状态码、错误分类、重试信息和上下文超限标记。此处理只针对诊断信息，模型正常输出的正文保持原样。[错误处理](../../internal/providers/internal/providerhttp/http.go) · [流式错误与结束原因](../../internal/providers/internal/providerhttp/stream.go)
+
+## 实例探测与模型发现
+
+`provider_probe` 默认 `scope=local`，分别报告 `config`、`executable`、`network` 和 `auth`。每项都含 `state`（`ok`、`failed`、`unknown` 或 `unsupported`）和 `checked_at`，可另带原因码 `reason`。未执行的检查时间为 `null`。
+
+- HTTP 实例在本地校验已保存的地址、请求头及凭据引用。`executable` 为 `unsupported`，未联网时 `network` 和 `auth` 为 `unknown`。凭据引用无法解析时，`config` 为 `failed`，原因是 `credential_unavailable`，不发送请求。
+- 官方 Agent 实例只检查声明和程序位置。即使指定 `scope=remote`，网络和认证仍为 `unsupported`，不启动程序或验证登录。程序位置检查不判断[官方 CLI 版本](configuration.md#官方-cli-版本检查)。
+
+对 HTTP 实例，`scope=remote` 只读取模型列表首页，`provider_models_discover` 则按协议读取候选。两者都只用 GET 查询列表，不调用推理接口。请求沿用该实例的 `baseURL`、认证和合法覆盖头，保留基路径，末段已有对应的 `v1` 或 `v1beta` 时只拼一次。基址不得含用户信息、查询串或片段。禁止覆盖请求目标或方法，也禁止代理认证头。忽略 `completionPath`，不跟随重定向、`Link` 或响应中的下一页 URL。
+
+| HTTP 协议 | 列表路径与默认认证 | 提取与分页 |
+| --- | --- | --- |
+| OpenAI Chat 和 Responses | `/v1/models`，`Authorization: Bearer …` | 取 `data[].id`，只读一页。兼容服务提示还有下一页时标 `truncated` |
+| Anthropic Messages | `/v1/models?limit=100`，`x-api-key` 和 `anthropic-version` | 取 `data[].id`。仅在 `has_more=true` 时将 `last_id` 编码为同路径的 `after_id` |
+| Gemini Generate Content | `/v1beta/models?pageSize=100`，`x-goog-api-key` | 仅取 `supportedGenerationMethods` 含 `generateContent` 的 `models[].name`，去掉一个 `models/` 前缀。将 `nextPageToken` 编码为同路径的 `pageToken` |
+
+收到目标 HTTP 响应即可记为 `network.state=ok`，TLS 连接失败或代理返回 407 时为 `failed`。只有请求发往对应的官方 HTTPS 列表端点（`api.openai.com`、`api.anthropic.com`、`generativelanguage.googleapis.com` 的标准端口和路径），覆盖后的认证头符合协议且成功响应包含合法列表，才记 `auth.state=ok`。[请求与认证判定](../../internal/providers/model_list.go)
+
+401 表示认证失败（`failed`，`auth_required`）。匿名或兼容网关查询成功，或收到 403、429、5xx 时，认证仍为 `unknown`。404、405、501 的 `auth.reason` 为 `unsupported`。发现命令也用固定码报告错误，如 `forbidden`、`rate_limited`、`remote_unavailable` 和 `redirect_blocked`。
+
+每页解压后最多 512 KiB，一次发现最多读取 8 页，返回最多 512 个唯一 ID。过滤空值、含空白或控制字符的 ID、URL、超过 256 字节的 ID 和凭据回显。保留大小写和 `vendor/model` 等层级，按原值去重排序。缺少必需游标或游标循环返回 `response_invalid`，单页超限返回 `response_too_large`，失败不返回部分列表。
+
+完整结果为 `complete`，合法空表返回 `ids=[]`。受页数或数量限制未取完时为 `truncated`。若选择官方 Agent 实例，或列表接口返回 404、405、501，结果为 `unsupported`。发现结果仅供选择，列出某个 ID 无法证明模型可用或支持特定推理能力。[候选过滤与分页](../../internal/providers/discovery.go) · [保存模型](configuration.md#http-provider)
 
 ## 路径与请求参数
 
@@ -67,12 +108,12 @@ Responses 的终态事件与响应状态冲突时会报协议错误。`incomplet
 
 ## 原始状态、压缩与错误
 
-统一消息分别保存正文、可展示思考、工具调用和协议原始回传块。Responses 保留 reasoning 的 encrypted_content 与完整 output。Anthropic 保留 thinking、redacted_thinking 和 signature。Gemini 保留原始非空对象 part，包括 thoughtSignature 和未映射的扩展字段。Chat 保留兼容服务的 reasoning_content。回传要求 provider、协议和实际模型均匹配。无正文和工具调用的历史 assistant 记录只有当前模型可回放时才发送。Anthropic 只含空文本块的旧记录也会跳过。Gemini 按用量字段更新 token 计数，尾帧中省略的字段沿用前值。
+统一消息分别保存正文、可展示思考、工具调用和协议原始回传块。普通 Responses 回复保留 reasoning 的 encrypted_content 与完整 output。Anthropic 保留 thinking、redacted_thinking 和 signature。Gemini 保留通过媒体检查的原始非空对象 part，包括 thoughtSignature 和未映射的扩展字段。Chat 保留兼容服务的 reasoning_content。回传要求 provider、协议和实际模型均匹配。无正文和工具调用的历史 assistant 记录只有当前模型可回放时才发送。Anthropic 只含空文本块的旧记录也会跳过。Gemini 按用量字段更新 token 计数，尾帧中省略的字段沿用前值。
 
-Responses 使用 `store=false`。模型项显式设 `nativeCompaction=true` 时，按原调用顺序配对工具结果后请求对应的 `/responses/compact`。返回的 `output` 须为非空数组，每项须为含精确键名 `type` 的对象，类型值须为非空白字符串。任一元素无效都会使整窗返回协议错误。合法窗口保留未知类型、扩展字段、密文和原顺序，可用于同 provider、协议和实际模型的下一次请求。
+Responses 使用 `store=false`。模型项显式设 `nativeCompaction=true` 且待回放窗口不含媒体时，按原调用顺序配对工具结果后请求对应的 `/responses/compact`。返回的 `output` 须为非空数组，每项须为含精确键名 `type` 的对象，类型值须为非空白字符串。任一元素无效都会使整窗返回协议错误。合法窗口保留未知类型、扩展字段、密文和原顺序，可用于同 provider、协议和实际模型的下一次请求。
 
 切换 provider 或模型时使用最多 12,000 UTF-8 字节的文字备份。优先完整保留旧摘要与本次重点，剩余空间用于本批记录的可见摘录。必保文字放不下时改用通用摘要。完整原始对话仍保存在会话日志中。原生压缩默认关闭，支持情况取决于服务端。
 
-仅在尚未向前端交付任何事件时重试可恢复错误，最多额外两次；等待遵循 Retry-After，超过 30 秒则返回错误供用户后续处理。已输出的中断响应保存为部分文本，不重放已执行的工具。流必须收到协议终态才算完成；错误保留有界的服务诊断。
+绘图和含视频的请求一经发送或发送结果不明，本次尝试都不自动重发。禁用重定向重放、网络重试和溢出压缩后重试，也不会删掉视频降级。其他请求仅在尚未向前端交付任何事件时重试可恢复错误，最多额外两次。等待遵循 Retry-After，超过 30 秒则返回错误供用户后续处理。已输出的中断响应保存为部分文本，不重放已执行的工具。流必须收到协议终态才算完成。
 
 源码：[有界 SSE](../../internal/providers/internal/providerhttp/stream.go)、[原生压缩](../../internal/providers/openairesponses/compact.go)、[重试与工具调度](../../internal/agent/execution.go)。

@@ -1,6 +1,6 @@
 # StarsCode
 
-用 Go 编写的纯文本终端编程 Agent。通过交互式界面或命令行，理解项目、编辑文件并执行命令。
+用 Go 编写的编程 Agent。通过交互式界面或命令行，理解项目、编辑文件并执行命令。
 
 [English](README.md) · [使用文档](docs/wiki/README.md) · [下载发布包](https://github.com/yyZe0122/StarsCode/releases) · [参与贡献](CONTRIBUTING.md)
 
@@ -94,15 +94,23 @@ starscode run --ephemeral --mode plan "总结当前工作区的修改"
 starscode run --json "总结当前工作区的修改"
 ```
 
-使用 `starscode models` 列出主模型、按用途配置的模型和 provider 目录模型，不要求密钥齐全。
+用 `starscode models` 离线列出主模型、用途槽和 Provider 目录中的模型，无需备齐密钥。`starscode models refresh` 先匿名刷新公共模型限额缓存，再向 stdout 输出同一格式的本地列表。缓存告警写入 stderr。[模型列表与刷新](docs/wiki/usage.md#模型列表与刷新)
 
 ## 配置
 
 持久和临时 TUI、CLI 都通过 `STARSCODE_HOME` 选取配置目录。`--config-dir` 是内部 `core serve` 的专用参数。`agent.local.json` 优先于 `agent.json`。其他 provider 和模型可参照示例填写。[配置示例](configs/agent.json.example)
 
+本机 IPC 1.7 客户端可协商 `config_catalog`，分别查询已保存和运行中的脱敏模型目录。持久 Core 还提供 `config_manage`，支持首次初始化、修改 Provider、模型和用途绑定，以及单独保存本地 `env` 凭据。查询和保存都不会固定或替换运行快照。首次成功加载采用当时的文件，之后修改需重启 Core 生效。[本机配置管理](docs/wiki/configuration.md#本机配置管理)
+
+持久 Core 还提供四项独立协商的 [IPC 1.7 可选命令](docs/wiki/architecture.md#实例检查与元数据刷新)。`provider_probe` 默认在本地检查已保存的实例，`scope=remote` 才读取 HTTP 模型列表首页。`provider_models_discover` 只读获取远端候选，`model_metadata_refresh` 为下次快照刷新公共模型限额。`official_cli_check` 默认只查本机，显式启用上游查询才联网。TUI 和桌面端未接入这四项命令。
+
+凭据文件读取错误会隐藏路径。配置了密钥、自定义请求头或请求路径查询参数时，HTTP 适配器用本地诊断替换服务端错误原文，保留状态码和重试信息。[认证与错误处理](docs/wiki/provider-protocols.md#认证与装配)
+
 `provider.<id>` 也可声明官方编程 Agent 实例，填写 `driver`（`codex`、`claude` 或 `acp`）、`executable`，以及可选的 `env` 区域设置 `LANG` 和 `LC_ALL`。ACP 另通过 `acp_profile` 选择已验证的产品。宿主按实例推导私有认证目录 `<config>/platform/v2/auth/<driver>/<id>/`，按白名单构造最小子进程环境。`<config>/env` 载入私有查找表，宿主进程环境保持原样。官方实例装配拒绝 `--ephemeral`。[官方实例](docs/wiki/configuration.md#官方-agent-实例)
 
-生产 Driver 为 `native`（默认）、`codex`、`claude` 和 `acp`。Core 为每次 Codex 根轮或子任务调用使用本机官方 `codex-cli 0.171.0` 启动受管 stdio app-server，并绑定官方线程。Codex 要求持久化 `agent` 模式及文件修改、Shell 和 MCP 权限，声明 `StrictPlan=false` 和 `HostTasks=true`。新建和续接时，Driver 核验完整的 `workspaceWrite` 沙箱策略，包括可写范围仅限工作区、`networkAccess=false` 和临时目录排除项，同时核验 `untrusted` 审批策略、`user` 审批人、文件凭据存储、禁用内建多代理以及 MCP 审批和普通提问的功能开关。[Codex app-server 驱动](docs/wiki/architecture.md#codex-app-server-驱动)
+Core 在编译期注册四个 Driver，默认使用 Native。Native、Codex 和 Claude 都可承接子节点，并在当前调用获得 `Task` 权限时通过宿主派发。ACP 只接收根轮。[Driver 能力](docs/wiki/architecture.md#core-driver-注册与能力)
+
+Core 为每次 Codex 根轮或子任务调用使用本机官方 `codex-cli 0.171.0` 启动受管 stdio app-server，并绑定官方线程。Codex 要求持久化 `agent` 模式及文件修改、Shell 和 MCP 权限，声明 `StrictPlan=false` 和 `HostTasks=true`。新建和续接时，Driver 核验完整的 `workspaceWrite` 沙箱策略，包括可写范围仅限工作区、`networkAccess=false` 和临时目录排除项，同时核验 `untrusted` 审批策略、`user` 审批人、文件凭据存储、禁用内建多代理以及 MCP 审批和普通提问的功能开关。[Codex app-server 驱动](docs/wiki/architecture.md#codex-app-server-驱动)
 
 新建 Codex 线程有 `Task` 权限时，Driver 通过 `dynamicTools` 注册宿主 `task` 工具，经 `item/tool/call` 受理调用。原父节点用 StarsCode 的 `task_id` 续接子节点。Codex 续接使用已提交的官方线程 UUID，`thread/resume` 省略 `dynamicTools`。曾注册 `task` 的线程若当轮失去 `Task` 权限，Core 拒绝续接。首次未注册的线程续接后仍无该工具。[Codex 宿主子任务](docs/wiki/architecture.md#codex-宿主子任务)
 
@@ -114,7 +122,13 @@ Core 通过受管 stdio 运行 ACP v1 持久化 `agent` 根轮。将 `acp_profil
 
 StarsCode 对 Kimi Code 实际发出且归属当前轮次的权限请求逐项人工确认。Kimi Code 默认策略可直接放行部分只读 Shell 命令、满足条件的 POSIX Git 工作区内 `Write` 和 `Edit` 调用，以及内建 `Agent` 工具。StarsCode 无额外的 ACP 操作系统级沙箱。ACP 根轮拒绝交接与宿主任务派发。[ACP 原生审批](docs/wiki/architecture.md#acp-原生审批)
 
-`AGENTS.md` 运行规则分八级。先读全局 `<config>`，再读项目 `<workspace>/.starscode`，每个作用域依次应用默认文件、Provider 实例、完整模型引用和任务角色的规则。高优先级的同名块覆盖先前定义。每次根轮或子任务调用对最终规则文本计算 SHA-256。[运行规则](docs/wiki/skills.md#运行规则)
+本机 IPC 1.7 客户端可通过持久 Core 在全局、工作区和项目三层管理[角色模板](docs/wiki/configuration.md#角色模板)与[工作流模板](docs/wiki/configuration.md#工作流模板)。普通任务树用 `start_turn.profile_ref` 选择根模板，用宿主 `task.profile_ref` 选择子模板。节点首次准入时固定版本，续接沿用冻结副本。[模板接口与预检](docs/wiki/architecture.md#模板接口与预检)
+
+**图片与短视频**通过[本机 IPC 1.7](docs/wiki/architecture.md#会话媒体)接入 Native。Chat 和 Responses 可识图，Responses 可按请求生成单张 WebP，Gemini 可理解短视频。每轮最多新增一个附件。按[实际模型](docs/wiki/configuration.md#http-provider)分别开启 `imageInput`、`imageOutput`、`videoInput`，三项默认关闭。客户端可分片读取同树已提交的媒体，只有持久 Core 能把生成图导出到工作区新文件。CLI、TUI 和桌面端均无这些操作入口。
+
+**运行工作流**时，Go 客户端可先用 `workflow_preflight` 检查每个节点，再用 `workflow_start` 新建任务树。Core 一次冻结整张图和全部角色。恒星通过[宿主工具](docs/wiki/tools.md#工作流监督)逐步委派，行星可处理用户提供的图片或视频，按版本交付文本、生成图片或转交原视频，人工门可放行或退回返工。用返回的 `tree_id` 调用 `workflow_view` 和 `workflow_subscribe` 跟踪跨轮进度。持久 Core 重启后可用 `workflow_decide` 处理挂起决策。若旧轮失租，先核对外部效果，再用 `workflow_resolve_run` 裁决。临时 Core 退出即释放实例。CLI、TUI 和桌面端均无工作流启动、图查看或挂起决策入口。[工作流运行与控制](docs/wiki/architecture.md#工作流运行与控制)
+
+每次根轮或子任务调用都从全局和实际执行目录的 `.starscode` 读取 `AGENTS.md`，每层依次应用默认、Provider 实例、完整模型引用和任务角色规则。选用角色模板时，`initial_prompt` 插在两组规则之间。后面的同名块优先，Core 对最终文本计算 SHA-256。[运行规则](docs/wiki/skills.md#运行规则)
 
 Native 模型提示词中的技能目录只列有限数量的 ID 和描述，正文按需加载。TUI 中 `/skills` 的技能目录和 `chat.commands` 补全仅用于 Native。关闭文件技能后，运行规则和 Native 模板仍可用。[规则、技能与模板](docs/wiki/skills.md)
 
@@ -199,15 +213,21 @@ CLI 在 stderr 打印启动收据中的树 ID `T` 和轮次 ID `R`。持久模�
 
 Core TUI 协商 IPC 1.7，必需 `tree` 和 `root_view`，可选 `latest_root`、`list_roots`、`turn_selection`、`human_interactions`、`turn_handoff` 和 `root_history`。`run`、`attach`、`cancel` 和临时 CLI 使用 IPC 1.6，五项必需能力为 `tree`、`turn_selection`、`turn_rules`、`human_interactions` 和 `latest_root`。[本机 IPC 线协议](docs/wiki/architecture.md#本机-ipc-线协议) · [当前待办](docs/backlog/current.md)
 
-持久 TUI 和 CLI 会话都使用 `<config>/platform/v2/trees/` 下的树。`starscode paths` 输出中的 `sessions` 键指向该目录。Core 将 Native 模型上下文保存在 `<config>/platform/v2/native-sessions/` 下的私有 Store 中。[会话存储](docs/wiki/database.md)
+持久 TUI 和 CLI 会话都使用 `<config>/platform/v2/trees/` 下的树。`starscode paths` 输出中的 `sessions` 键指向该目录。Core 将 Native 模型上下文保存在 `<config>/platform/v2/native-sessions/` 下的私有 Store 中。已提交的 v2 轮次、交接和子任务按已发布的记录规则重放，移除 Driver 后仍可读取历史。[会话存储](docs/wiki/database.md)
 
 Core 支持本机 IPC 1.7，提供有界 JSON 帧、版本协商、幂等命令以及可恢复的树订阅。协商 `turn_deadline` 后可用可选的 `start_turn.timeout_ms`（1–86400000 毫秒）设置服务端墙钟截止。`turn_rules` 支持分页查询已提交的规则摘要和投递状态。[本机 IPC 线协议](docs/wiki/architecture.md#本机-ipc-线协议)
+
+本机 IPC 1.7 客户端可在独立连接上只协商 `diagnostics_logs`，分页查询和订阅 Core 的脱敏诊断日志。持久 Core 在 `<config>/platform/v2/logs/` 轮转文件，`--ephemeral` 只在内存中保留最近 1024 条。CLI、TUI 和桌面端均未提供查看入口。[诊断日志查询与订阅](docs/wiki/architecture.md#诊断日志查询与订阅)
 
 协商 `latest_root` 后，可按工作区绝对路径查询最近活跃的 v2 根线程。Core 按每棵匹配树末条已提交事件的时间选根，查询只读日志边界，无需打开后端会话。[最近根查询](docs/wiki/architecture.md#最近根查询)
 
 IPC 1.7 客户端可独立协商 `list_roots`，只读查询工作区最近活跃的最多 50 棵 v2 根树。每项包含根 ID 与末条已提交事件的时间，结果包含 `truncated` 和 `partial` 标志。[工作区根列表查询](docs/wiki/architecture.md#工作区根列表查询)
 
 协商 IPC 1.7 和 `root_view` 后，可按工作区与树 ID 查询 v2 根线程首屏。结果包含已提交轮次、生效绑定、任务状态、人工待项及最多 8 KiB 的根回复节选。Core 在返回冷树前确认提交边界，客户端可直接从 `head_seq` 订阅。[根线程首屏查询](docs/wiki/architecture.md#根线程首屏查询)
+
+持久和临时 Core 均提供四项可独立协商的 IPC 1.7 可选能力。Go 客户端可用 `workspace_index` 分页浏览工作区和带标题的会话，用 `session_manage` 改名或删除空闲会话，用 `task_history` 读取已记录的用户输入和历次任务调用，用 `task_cancel` 取消一次指定的子任务调用及其后代。CLI、TUI 和桌面端均未接入这四项能力。[工作区与会话管理](docs/wiki/architecture.md#工作区与会话管理) · [任务历史与取消](docs/wiki/architecture.md#任务历史与取消)
+
+持久 Core 将可展示的用户原文和委派指令保存在本地，重启后仍可读取。超长委派只保留前缀。首轮输入的开头可用作会话标题。默认根历史和普通树订阅不附带这些输入记录或标题。`--ephemeral` 只访问本实例的内存会话，退出即释放。[输入归档与隐私](docs/wiki/database.md#输入归档与隐私)
 
 协商 `turn_handoff` 和 `turn_selection` 的 Core 客户端可在同一棵任务树的空闲根轮边界切换 Native、Codex 或 Claude 后端。用 `prepare_handoff` 预览草稿或准备编辑后的正文，在下一次 `start_turn.handoff` 中确认，并用 `get_turn_handoff` 查询投递状态。目标打开新的后端会话，`handoff.applied` 提交后根绑定才切换。Core 在树日志中只记录交接元数据及 SHA-256 散列。[根轮交接与后端切换](docs/wiki/architecture.md#根轮交接与后端切换)
 

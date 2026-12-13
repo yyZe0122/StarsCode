@@ -2,7 +2,7 @@
 
 持久 TUI 和轮次 CLI 使用 `<config>/platform/v2/trees/` 下的任务树。Core 换代时从树日志重放运行状态与生效绑定。Core 的 Native Store 位于 `<config>/platform/v2/native-sessions/<sha256_hex(session_id)>/`，按绑定的私有会话 ID 恢复模型上下文。此目录名由完整会话 ID 的小写 SHA-256 得出。[Core 生命周期](architecture.md#core-生命周期)
 
-`starscode tui --session T` 按当前工作区打开 v2 根树视图并等待输入；`starscode run --session T "任务"` 则在该工作区的已有根树上直接发起新轮。TUI 的会话选择器显示工作区最近活跃的最多 50 棵根树。指定轮次可用 `/resume T R` 查看，或用 `starscode attach T R` 跟随。子会话由原父节点通过 `task_id` 续接。[CLI 与 TUI 使用说明](usage.md)
+`starscode tui --session T` 按当前工作区打开 v2 根树视图并等待输入；`starscode run --session T "任务"` 则在该工作区的普通根树上直接发起新轮。TUI 的会话选择器显示工作区最近活跃的最多 50 棵根树。指定轮次可用 `/resume T R` 查看，或用 `starscode attach T R` 跟随。子会话由原父节点通过 `task_id` 续接。[CLI 与 TUI 使用说明](usage.md)
 
 ## Native 会话文件
 
@@ -13,11 +13,23 @@
 | `turn.lock` | 会话运行和配置更新使用的互斥锁。 |
 | `io.lock` | 追加、截断和测量读取边界时短暂持有的锁。 |
 
-日志记录创建、配置、消息和摘要事件。每个会话的消息 ID 从 1 严格递增，消息保存正文、工具调用、提供方回放块与用量。空标题取首条非空用户正文的前 80 个 Unicode 码点。创建、配置和消息使用 UTC RFC3339Nano。追加消息和配置变更推进会话的更新时间。通用压缩记录文字摘要和锚点，原生压缩还保存完整回放窗口。摘要更新保留更新时间和原消息。
+日志记录创建、配置、消息和摘要事件。每个会话的消息 ID 从 1 严格递增，消息保存正文、工具调用、提供方回放块与用量。Native 私有会话的空标题取首条非空用户正文的前 80 个 Unicode 码点。v2 [会话列表标题](#工作区与会话标题)由 Core 单独生成。创建、配置和消息使用 UTC RFC3339Nano。追加消息和配置变更推进会话的更新时间。通用压缩记录文字摘要和锚点，原生压缩还保存完整回放窗口。摘要更新保留更新时间和原消息。
+
+## 媒体副本
+
+[图片和视频上传](architecture.md#会话媒体)进入当前 Core 的内存暂存区。图片核对 PNG、JPEG 或 WebP 魔数与声明 MIME。视频只解析容器元数据，不解码画面。`video/mp4` 须以带兼容品牌的 `ftyp` 开头，含视频轨、非空 `mdat` 和可用的影片时长。`video/webm` 须有 `DocType=webm` 的 EBML 头、视频轨和对应的非空数据块。时长须大于零且不超过 60 秒，`duration_ms` 向上取整。[MP4](../../internal/session/media_video_mp4.go) · [WebM](../../internal/session/media_video_webm.go)
+
+每代 Core 的视频上传预留、待认领图片和视频、绘图候选共用 **16 MiB、64 项**，超额返回 `media_quota_exceeded`。未完成上传从初始化起限 10 分钟，分片不续期。图片上传成功或视频提交成功后，须在 10 分钟内认领。同一暂存 ID 只能由一棵树认领。暂存不跨 Core 重启，重取回执不会恢复过期对象。[配额与认领](../../internal/session/media.go) · [视频提交](../../internal/session/media_video.go)
+
+持久 Core 先在 `<config>/platform/v2/media/<workspace_key>/<tree_id>/<media_id>` 原子发布不可变副本，再提交绑定记录并释放暂存额度。`workspace_key` 来自已核验的工作区身份。Unix 私有目录和文件权限分别为 `0700`、`0600`，Windows 使用当前用户 SID 的私有 DACL。临时 Core 只用内存，已绑定项也占上述配额，退出时释放，不提供导出。[副本读写](../../internal/session/media_file.go) · [Core 装配](../../internal/core/core.go)
+
+- 根输入和工作流种子随 `run.started` 绑定，行星在 `task.admitted` 固定输入。生成图须随根的成功 `run.finished` 或行星的成功 `task_end` 提交才可见。文件或 Native 私有消息单独存在不能授权读取。[输入绑定](../../internal/core/tree_media.go) · [输出绑定](../../internal/core/tree_media_output.go)
+- 带媒体的 Native 消息使用可选 `text` 块和一个 `image_ref` 或 `video_ref`，助手只可带生成图。引用含归属、ID、MIME、字节数、SHA-256 和视频时长。媒体原件、Base64 和 data URL 不写入会话历史、`Replay`、树事件、订阅或诊断。普通订阅也不附媒体引用。[消息格式](../../pkg/providerapi/media.go) · [订阅过滤](../../internal/core/tree_input.go)
+- 已绑定引用仅限原工作区和原树。跨树访问与未知 ID 均返回 `media_not_found`。冷历史只读提交元数据。执行、分片读取和导出核对完整副本，缺件或损坏返回 `storage_error`。[媒体查询](../../internal/core/media.go) · [分片读取](../../internal/core/media_read.go)
 
 ## 临时会话
 
-`starscode tui --ephemeral` 和 `starscode run --ephemeral` 各有一个进程内 Native Core，树日志和 Native Store 均在内存中。临时模式只读现有配置，不创建树目录、会话目录、端点锁或运行日志，退出时释放内存且无接管提示。临时 TUI 的 `/new`、`/sessions`、`/resume` 共用该实例。临时 TUI 启用根任务和子任务的 `ask_user`，临时 CLI 默认关闭。工作区工具权限由 `--mode` 控制。[内存树日志](../../internal/session/tree_memory.go) · [内存会话存储](../../internal/session/memory.go) · [临时 Core](../../internal/core/ephemeral.go)
+`starscode tui --ephemeral` 和 `starscode run --ephemeral` 各有一个进程内 Native Core，树日志和 Native Store 均在内存中。临时模式只读现有配置，不创建树目录、会话目录、端点锁或运行日志文件，退出时释放内存且无接管提示。临时 TUI 的 `/new`、`/sessions`、`/resume` 共用该实例。临时 TUI 启用根任务和子任务的 `ask_user`，临时 CLI 默认关闭。工作区工具权限由 `--mode` 控制。[内存树日志](../../internal/session/tree_memory.go) · [内存会话存储](../../internal/session/memory.go) · [临时 Core](../../internal/core/ephemeral.go)
 
 ## 写入、恢复与检查
 
@@ -39,6 +51,23 @@ Linux 和 macOS 使用 `flock`，Windows 使用 `LockFileEx`。同一会话的�
 
 主循环取得锁后，从摘要锚点之后倒查尾部工具批次，按原调用顺序为缺失 ID 补写 `outcome_unknown`。恢复中断后再次运行时继续补写剩余 ID。`outcome_unknown` 表示外部副作用未知。因前序保存失败而跳过的调用记录为 `not_executed`。日志保留实际追加顺序。常规模型请求和 Responses 原生压缩在请求视图中按原调用顺序配对工具结果。[请求视图](../../internal/contextpack/repair.go)
 
+## Core 诊断日志
+
+同一操作系统用户和规范化配置目录下的持久 Core 共用一份诊断历史，覆盖各工作区。诊断只记录[操作结果](architecture.md#core-诊断采集)，独立于任务树和 Native 会话的 `events.jsonl`。轮转和恢复都不改写这两类重放文件。
+
+- **持久模式**下，Core 取得端点所有权后，在 `<config>/platform/v2/logs/` 下持有独立的 `writer.lock`，按段写入 `diag-<首序号>.jsonl`。每段最多 4 MiB，含活动段最多 4 段。下一整行放不下时换段，达到段数上限时只删除最旧的自有封闭段。限额固定，无配置项。[文件与锁](../../internal/diagnostics/files.go) · [轮转](../../internal/diagnostics/store.go)
+- **访问权限**限当前用户。Linux 和 macOS 的日志目录为 `0700`，锁和日志文件为 `0600`。Windows 使用当前 SID 的私有 DACL。拒绝重定向路径、非普通文件和多重硬链接。[Unix 权限](../../internal/diagnostics/files_unix.go) · [Windows 权限](../../internal/diagnostics/files_windows.go)
+- **重启恢复**按序核验保留段，从最后一条完整合法记录续号。只截去活动段末尾未写完的一行。完整坏行、断号、权限或锁错误、读写及轮转失败会使本代诊断返回 `diagnostics_unavailable`，业务回执、树提交和 Core 关停结果不受影响。[Core 生命周期](../../internal/core/core.go)
+- **临时模式**只在当前实例的内存环形缓冲区中保留最近 1024 条记录，写满后覆盖最旧条目。`--ephemeral` 不探测持久日志目录，不创建日志文件或锁。持久模式也用相同容量的缓冲区推送本代新条目，历史查询从磁盘读取。[历史读取](../../internal/diagnostics/history.go)
+
+Core 用一个后台写入协程处理容量为 256 的队列。业务不等待日志写入、分页或推送。队列已满时丢弃新记录，仅增加本代累计计数 `ingress_dropped`，不占序号。整行写入成功或写入内存环后才发布序号。关停时只在 Core 共用的截止时间内等待排空。日志查询、推送和写入故障本身不再产生日志。[队列与发布](../../internal/diagnostics/log.go) · [诊断日志查询与订阅](architecture.md#诊断日志查询与订阅)
+
+每行是含 LF 最多 4 KiB 的 UTF-8 JSON。必有 `seq`、`at`、`level`、`component`、`operation` 和 `result`。`at` 使用 UTC RFC3339Nano，排序按从 1 递增的 `seq`。文件和 IPC 中的序号均为非负 `int64` 范围的十进制字符串，不带正负号或多余前导零。级别限 `debug`、`info`、`warn`、`error`。[记录格式](../../internal/diagnostics/entry.go) · [编解码](../../internal/diagnostics/codec.go)
+
+可选字段包括非负 `duration_ms`、宿主确认的 `instance_id`、`tree_id`、`run_id`、`task_id` 及脱敏的 `provider_id`。Core 用每代随机密钥对已解析的 Provider 标识计算 HMAC-SHA256，取前 16 字节转成 32 位小写十六进制，只能在同代关联。未知实例省略该字段。`attrs` 只允许非负 `count`、`http_status`（100–599）、`driver`（`native`、`codex`、`claude`、`acp`）及 `reclaim_scope`。
+
+记录入队和磁盘读回都按白名单校验。诊断中不含凭据、认证头、URL、路径、提示词、规则正文、审批与问答内容、工具参数和输出、媒体、原始标准流或底层错误文本。IPC 只发送重新编码的记录。
+
 ## v2 树事件日志
 
 内部 `session.TreeLog` 按树存储事件。持久 CLI 的 Core 用 `OpenTreeLog(configDir)` 打开 `<config>/platform/v2/trees/<tree_id>/`，构造和打开重放时均无需创建目录。临时 Core 用 `NewMemoryTreeLog()` 启用进程内存储。
@@ -48,6 +77,7 @@ Linux 和 macOS 使用 `flock`，Windows 使用 `LockFileEx`。同一会话的�
 | `events.jsonl` | 每行以 LF 结束，外层为 `{"v":2,"crc":"…","event":{"seq":1,"at":"…Z","type":"example","payload":null}}`。事件序号从 1 连续递增，时间使用以 Z 结尾的 UTC RFC3339Nano。 |
 | `commit.json` | 提交标记为 `{"v":2,"crc":"…","head":{"seq":N,"end":B}}`。已提交事件为序号 1 至 N，B 是第 N 行换行后的字节偏移。 |
 | `io.lock` | 固定的单树跨进程锁文件。Linux 和 macOS 使用 `flock`，Windows 使用 `LockFileEx`。 |
+| `inputs/` | 保存准入输入、工作流文本产物和改参输入的私有不可变副本。仅在有正文时创建。 |
 
 两个 CRC32C 都是八位小写十六进制，分别覆盖落盘的 `event` 或 `head` 的原始 JSON 值字节。固定字段区分大小写且各出现一次。树 ID 为 32 位小写十六进制字符串，事件类型匹配 `^[a-z][a-z0-9_.-]{0,63}$`。载荷须为一个 UTF-8 JSON 值，可以是 `null`。原始载荷和最终事件行各限 256 KiB，行长含 LF。
 
@@ -56,6 +86,45 @@ Linux 和 macOS 使用 `flock`，Windows 使用 `LockFileEx`。同一会话的�
 `OpenReplay` 在共享锁下读取提交标记并打开只读日志句柄，释放锁后流式校验已提交范围。缺树返回 `fs.ErrNotExist`。正式树缺文件、标记失效或已提交日志损坏时，返回树 ID 和字节偏移，保留文件原样。锁等待服从调用方的取消和截止时间，单次最多 3 秒。各树独立取锁。
 
 `OpenReplay` 从指定序号之后读取，允许游标从 0 至快照的提交序号。每次 `Next` 可请求 1 至 64 条，单页读取最多 16 MiB。后续追加只在更新的快照中可见。取消后保留原游标。内存后端同样校验事件并按预期序号提交，持有自己的载荷副本，打开和分页均为进程内操作。源码见[树事件日志](../../internal/session/tree_log.go)和[磁盘存储](../../internal/session/tree_file.go)。
+
+Core 在提交前和冷重放时使用同一套固定的 v2 记录规则，核验父边和权限、绑定引用、交接确认和收据顺序，以及已发布的 ACP profile 名称和版本。回放只使用已提交记录和这些规则。即使某个 Driver 已从运行时注册表移除，仍可通过 `status`、`get_turn_handoff`、`root_view` 和 `root_history` 查看已提交的树。记录违反 v2 规则时返回 `storage_error`，向已移除的绑定发起续轮时返回 `unknown_driver`。[v2 记录规则](../../internal/core/tree_driver_rules.go) · [树投影](../../internal/core/tree.go)
+
+### 输入归档与隐私
+
+新轮的 `run.started` 带 `input_version=1`。普通任务树的根 `input` 取原始 `start_turn.input`（`kind=user`），子任务的 `task.admitted.input` 取宿主派发的 `TaskWork.Prompt`（`kind=delegation`）。规则、交接摘要、审批决定、问答、原始工具参数和 Provider 请求均不作为输入来源。准入前取消不会产生可读输入。[根轮](../../internal/core/turn.go) · [子任务](../../internal/core/tree_tasks.go)
+
+| `input.state` | 可恢复的内容 |
+| --- | --- |
+| `recorded` | 完整原文。单份归档最多 1 MiB，合法的根输入不截断。 |
+| `truncated` | 超长委派只归档不超过 1 MiB 的完整 UTF-8 前缀，执行仍使用原指令。 |
+| `withheld` | 全文命中 Core 已知凭据、可识别的认证头、私钥或媒体 data URL，整段不归档。 |
+| `unrecorded` | 旧 v2 准入缺少输入记录，仅带附件且没有文字的根输入，或子节点没有委派指令。[工作流](#工作流实例与产物)的后续监督轮和行星调用也使用此状态。 |
+
+Core 在截断前检查全文。过滤仅覆盖已知凭据和可识别格式，后端仍按各自规则处理执行上下文。诊断日志不接收正文或标题。历史中的工具展示字段与输入分开，`ask_user` 不显示问答正文。Native 在提交 `task` 的 `tool_start` 前清空无法解析或含受限指令的参数，增强历史对旧记录也做这项检查。[输入准入](../../internal/core/input_admission.go) · [敏感内容识别](../../internal/core/input_privacy.go) · [工具事件](../../internal/core/scheduler_turn.go)
+
+持久 Core 将正文放在树内的 `inputs/`，Unix 目录和文件权限为 `0700` 和 `0600`，Windows 使用当前用户 SID 的私有 DACL。新树的正文随首行一并发布，已有树先发布正文再提交准入行。行内引用绑定树、轮次、节点、准入序号、字节数和 SHA-256。提交结果不明时只确认原候选行。临时 Core 的正文与树都只保存在本实例内存中。[私有文件](../../internal/session/tree_input.go) · [正文与提交](../../internal/session/tree_input_commit.go)
+
+只有已提交且归属匹配的准入记录允许[读取正文](architecture.md#任务历史与取消)。重放检查输入描述，长文本的历史页只给出来源、状态和长度。实际读取时核验完整正文，缺件、长度或摘要失配均返回 `storage_error`。私有文件引用和摘要不随输入返回。[读取与分片](../../internal/core/history_input.go)
+
+### 工作流实例与产物
+
+持久 Core 在首条 `run.started` 前，将规范化工作流和全部引用的角色模板去重后一起发布到私有 `<config>/platform/v2/workflow-snapshots/<sha256>.json`。副本含提示词，覆盖尚未执行的节点。编辑、归档或删除原模板不改变该实例。执行时所需的副本缺失或摘要不符会报 `storage_error`。临时 Core 的副本、树日志和产物仅驻内存。[整图冻结](../../internal/workflow/frozen.go) · [私有存储](../../internal/session/workflow_snapshots.go)
+
+首条 `run.started` 同时提交 `workflow_version=1`、模板引用、快照摘要、可重放的执行图和恒星首次尝试。每个执行节点的 `attempt_no` 从 1 跨轮递增。准入行将 `(workflow_node_id, attempt_no)` 与 `(tree_id, run_id, task_id, admission_seq)` 一一绑定，固定输入版本，确认后才调度。根的 `task_id` 等于 `tree_id`。热提交和冷重放共用同一套图校验，查询已确认历史无需读取模板、副本、产物正文或启动后端。[准入与投影](../../internal/core/tree_workflow.go)
+
+| 跨轮计数 | 增加一次的时机 |
+| --- | --- |
+| 总尝试 `max_total_attempts` | 每次恒星 `run.started` 或行星 `task.admitted`，含首次、失败重试和返工重跑 |
+| 行星重试 `max_retries` | 行星确认失败后再次准入。未指定上限时用 `default_node_retries` |
+| 回边返工 `max_reworks` | 选定回边并提交 `workflow.reworked`，消耗一次有效退回 |
+
+等待、重新获槽、准入被拒或重取回执都不扣额。最后一次已准入的调用仍可结算、过门并完成。例如总额为 2 时，恒星启动和行星首次失败已用完总额。若行星还有一次重试机会，人工把总额提高到 4 后，新恒星轮和行星重试各用一次，总尝试为 4、重试为 1、返工为 0。[计数规则](../../internal/workflow/runtime.go)
+
+恒星初始产物随 `workflow.seeded` 发布，行星产物和审阅随成功的 `task_end` 一起发布。人工门随 `interaction.requested` 绑定输入版本和交互 ID，`interaction.answered` 确认放行或退回。`workflow.complete_requested` 封住后续派发，恒星成功的 `run.finished` 才确认实例完成。熔断时 `run.finished` 同行记录 `needs_decision`，随后释放租约和执行槽。恢复时在新 `run.started` 同行消费待项，直接终止则提交 `workflow.terminated`。失租裁决随旧轮 `run.finished` 确认。[挂起决策与失租裁决](architecture.md#挂起决策与失租裁决)
+
+**正文与可见范围。** 首轮 `workflow_start.input` 按用户输入规则归档。后续恒星轮和行星调用的历史输入为 `unrecorded`。文本产物和改参输入由 Core 单独保存到树内 `inputs/`，按树、生产节点、尝试号、端口和 SHA-256 取回并校验字节数。图片和视频使用[媒体副本](#媒体副本)。下游只收到准入时固定的版本。改参输入使用独立的 `control.input` 标识，不能当作产物或普通历史输入读取。[不可变副本](../../internal/session/tree_artifact.go) · [产物交付](tools.md#工作流监督)
+
+图查询和增量只传执行元数据。普通树订阅保留连续序号，去掉图、尝试、产物及控制字段，工作流专用事件只发 `{}`。工具回显、图流和诊断不附带产物正文、改参输入或审批详情。恒星公开答复仍可见，实际执行的后端会收到本次所需正文。[事件过滤](../../internal/core/tree_input.go) · [输出处理](../../internal/core/tree_workflow.go)
 
 ### 最近树查询
 
@@ -66,6 +135,22 @@ Core 只将首条事件为 `run.started` 的 v2 树纳入最近根查询。它�
 缺失或空的树根目录正常返回无匹配。正式树缺文件、提交标记失效或用到的首末行损坏时，查询继续寻找健康匹配并按 IPC 约定报告损坏。查询全程只读。`OpenReplay` 和追加仍校验完整提交前缀。[提交与回放](../../internal/session/tree_file.go)
 
 `list_roots` 先用首条 `run.started` 核验根的工作区身份。有效首行已排除的树，其末行损坏不计入该工作区。列表的 `partial` 表示存在无法排除的坏树，`truncated` 表示健康匹配超过 50 棵。[列表协议](architecture.md#工作区根列表查询)
+
+### 工作区与会话标题
+
+持久 Core 的 `workspace_index` 只扫描当前用户、当前配置目录中的正式 v2 树，临时 Core 只扫描自己的内存树。每棵树从同一提交边界取首末行，按首行核验目录身份。别名合并，搬迁或原址重建导致身份失配的记录排除。`workspace_key` 是目录身份的 SHA-256。工作区统计全部已核实的根树，取其末条提交时间的最大值作为 `updated_at`。列表查询无需创建索引文件、加载配置、打开 Engine 或建立订阅。[索引扫描](../../internal/core/session_index.go) · [列表协议](architecture.md#工作区与会话管理)
+
+`list_sessions` 只为当前页取标题，仅协商 `workspace_index` 即可看到标题。默认将首轮可展示输入中的连续空白和控制符折叠为空格，取前 64 个 Unicode 码点。最后一次已确认的 `root.renamed` 覆盖默认标题。首轮无可展示文本且未改名，或标题命中敏感内容时，显示 `会话 <树 ID 前 8 位>`。生成标题所需的归档正文缺失或损坏时返回 `storage_error`。[标题生成](../../internal/core/workspace_index.go) · [改名记录](../../internal/core/tree_rename.go)
+
+### 会话删除
+
+`delete_root` 与起轮共用树锁和租约检查。Core 核实工作区、空闲根和基准树头，再比对各树历次已提交的 Native 绑定，包括交接和隔离子任务。按实际 `backend_ref` 的 SHA-256 定位 Native 会话，核对创建记录、角色、父节点和执行目录身份。绑定共享、归属不明或存储中存在不安全链接时，在移出前拒绝删除。[归属核验](../../internal/core/delete_ownership.go) · [Native 会话校验](../../internal/session/native_delete.go)
+
+持久 Core 将正式树目录原子移入私有待删除目录 `trees/.delete-<tree_id>/`。**移出即不可见**，列表不再列出该树，续轮、历史、输入读取和新订阅均无法重新打开它。Core 同时清除树投影、订阅快照和回放缓存。临时 Core 在原有内存 Store 中核验并移除对应树和独占会话。[删除入口](../../internal/core/session_delete.go) · [订阅失效](../../internal/localipc/subscription.go)
+
+物理清理仅覆盖该树及私有输入、已核实的独占 Native 会话，以及该工作区和树的 `media/<workspace_key>/<tree_id>/` 私有副本（如有）。其他树、用户导出文件、官方后端会话、worktree 工作副本及 Git 登记均保留。[清理范围](../../internal/session/tree_delete_files.go)
+
+移出后清理中断会返回 `delete_incomplete`，树保持不可见。Core 保留私有核验清单，重启后仍可用相同工作区、树 ID 和 `base_head_seq` 发起新的删除请求继续清理。全部清完才返回成功。同代复用原请求 ID 和参数只取回原回执，即使后续清理已成功，该回执也不会改变。[删除与恢复](../../internal/session/tree_delete.go) · [清单核验](../../internal/session/tree_delete_manifest.go)
 
 ### 首屏回放与确认
 
@@ -81,6 +166,10 @@ IPC 1.7 的可选能力 `root_history` 从已提交的 v2 树事件投影根历�
 
 ### 轮次绑定与规则记录
 
+使用[角色模板](configuration.md#角色模板)时，根在首次 `run.started`、子节点在首次 `task.admitted` 固定 `profile` 和解析后的选择。`profile` 只含 `ref`、`kind`、`role`、`mode`、`permission_ceiling` 和 `worktree`。树事件、订阅与诊断不附带模板正文。普通续接沿用冻结版本，即使模板已修改、归档或删除。显式交接只在 `handoff.applied` 后改变生效后端。[冻结字段](../../internal/core/tree_profile.go) · [子节点记录](../../internal/core/tree_tasks.go)
+
+普通任务树中，持久 Core 提交首次引用前将规范化模板存到私有 `<config>/platform/v2/profile-snapshots/<revision>.json`，临时 Core 只存内存。副本含提示词，续接时缺失或哈希不符返回 `storage_error`。冷历史查询只按已提交记录校验引用、权限、规则来源、覆盖链和回执，无需重读模板、冻结副本或打开后端。[副本校验](../../internal/agentprofile/frozen.go) · [私有存储](../../internal/session/profile_snapshots.go) · [重放校验](../../internal/core/tree_rules.go)
+
 Core 在根节点的 `run.started` 和子任务的 `driver.event`（`event.type` 为 `task_start`）载荷中写入非敏感 `selection`。它记录 `driver`、`provider`、`model`（完整引用）、`role`、`requested_mode`、`effective_mode`、`effective_permission`（数值掩码）和 `backend_ref`（续接标识）。[选择记录](../../internal/driver/selection.go)
 
 Codex 与 Claude 的宿主 `tree_id` 和子节点 `task_id` 由 Core 分配，`backend_ref` 分别保存独立的官方线程或会话 UUID。新建官方子节点的 `task.admitted` 中 `backend_ref` 为空字符串，随后用 `task_start` 确认实际 UUID 并将子调用投影为 `running`。续接沿用已提交的实例、模型、UUID 和工具权限，官方实例保存模型上下文。冷重放从树日志恢复绑定、用量、规则状态和终态，官方后端身份按 `(driver, provider, backend_ref)` 确定。[官方绑定](../../internal/core/tree_handoff.go) · [子节点起始校验](../../internal/core/tree_scheduler.go) · [冷重放](../../internal/core/tree.go)
@@ -91,11 +180,11 @@ ACP 同样使用宿主分配的 `tree_id`。`selection.backend_ref` 原样保存
 
 早期 Core（M1.3）记录可以整体缺少 `selection`。状态查询可直接重放旧树日志，首次实际续接从同工作区的 Native 私有根会话读取已存模式、模型和角色，并在新提交的 `run.started` 补齐选择。[旧根续接](../../internal/core/turn.go)
 
-当前 `run.started` 和子任务的 `driver.event`（`task_start`）在 `selection` 旁保存 `rules` 摘要，上限 64 KiB。`sources` 按层级记录 `level`、作用域内相对路径 `file`、合并后码点数 `merged_runes` 和保留码点数 `kept_runes`。`overrides` 按覆盖顺序记录 `name`、`from`、`to`、`cleared`。`truncated` 标记是否截断，`bytes` 和 `sha256` 取自最终规则文本，`delivery` 记录 `method` 与 `state`。树日志中的规则摘要只含这些字段。[摘要结构](../../internal/driver/rules.go)
+当前 `run.started` 和子任务的 `driver.event`（`task_start`）在 `selection` 旁保存 `rules` 摘要，上限 64 KiB。`sources` 按层级记录 `level`、作用域内相对路径 `file`、合并后码点数 `merged_runes` 和保留码点数 `kept_runes`。`profile` 来源另带 `profile_ref`，文件名为 `profile-<profile_id>.json`，即使正文全被覆盖或截断也保留来源。`overrides` 按覆盖顺序记录 `name`、`from`、`to`、`cleared`。`truncated` 标记是否截断，`bytes` 和 `sha256` 取自最终规则文本，`delivery` 记录 `method` 与 `state`。[摘要结构](../../internal/driver/rules.go)
 
 Native 的 `delivery.method` 为 `native_system_prompt`，Codex、Claude 和 ACP 为 `driver_input`。非空规则包的初始状态为 `prepared`，空包为 `empty`。非空包的 `rules.applied` 回执记录 `run_id`、`task_id`、`start_seq` 和 `sha256`。提交后，`turn_rules` 将该次起始记录的顶层 `state` 投影为 `applied`，摘要仍反映起始时的 `delivery`。官方轮次的普通输出与宿主任务准入要求规则就绪，Claude 的审批与提问及 ACP 审批也受此约束。[查询与回执校验](../../internal/core/tree_rules.go) · [输出校验](../../internal/core/tree.go) · [交互归属](../../internal/core/tree_interaction.go)
 
-`kimi-code@2.9.1` 的非空规则摘要保持 `prepared`，Core 拒绝该 profile 的 `rules.applied`。空包记录为 `empty`。只有当前绑定的所有已提交起始记录都为空包时，冷重放才可恢复空规则证明。即使非空规则轮未进入推理，只要起始记录已提交，之后的空包也无法恢复这份证明。[空规则证明](../../internal/core/tree_handoff.go) · [规则就绪校验](../../internal/core/tree_rules.go)
+`kimi-code@2.9.1` 在打开或续接前拒绝非空规则包，不提交本次起始记录。历史中已提交的非空摘要仍按 `prepared` 重放，不能确认 `rules.applied`。空包记录为 `empty`。只有同一绑定历次起始记录均为空包才可恢复空规则证明，后来的空包无法抵消已提交的非空记录。[打开前检查](../../internal/core/selection.go) · [空规则证明](../../internal/core/tree_handoff.go) · [规则就绪校验](../../internal/core/tree_rules.go)
 
 M1.3 的历史起始记录可同时缺少 `selection` 和 `rules`，M2.1 的历史记录带 `selection` 但没有 `rules`。两类记录均可冷重放，`turn_rules` 返回 `unrecorded` 状态。从首个带规则摘要的根轮起，根及其子任务的每条起始记录都须带完整摘要。
 
@@ -155,6 +244,6 @@ M1.3–M2.5 的已有树按各自的历史格式重放。旧代轮次缺少 `run
 
 ## 备份
 
-退出使用该配置目录的客户端并等待持久 Core 空闲退出后，复制整个配置目录，包括 `platform/v2/trees/`、`platform/v2/native-sessions/` 以及配置、规则和技能。将已有的 `sessions/`、`core.db` 一并备份。查看这些历史数据时使用对应的旧版程序。[配置迁移](installation.md#从旧版迁移)
+退出使用该配置目录的客户端并等待持久 Core 空闲退出后，复制整个配置目录，包括 `platform/v2/trees/`、`platform/v2/native-sessions/`、`platform/v2/media/`、`platform/v2/profile-snapshots/`、`platform/v2/workflow-snapshots/` 以及配置、模板、规则和技能。项目层模板在工作区的 `.starscode` 下，随项目单独备份。将已有的 `sessions/`、`core.db` 一并备份。查看这些历史数据时使用对应的旧版程序。[配置迁移](installation.md#从旧版迁移)
 
 源码入口 [会话 Store](../../internal/session/store.go)、[文件日志](../../internal/session/file.go)、[元数据缓存](../../internal/session/meta.go)、[会话锁](../../internal/agent/lease.go)。

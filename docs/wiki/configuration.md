@@ -5,10 +5,11 @@
 ## 加载与密钥
 
 - 持久和临时 TUI、轮次 CLI 都使用 `STARSCODE_HOME` 指定配置目录，默认 `~/.starscode`。相对路径基于启动目录。`--config-dir` 是内部 `core serve` 的专用参数。provider 配置只从配置目录加载。
-- 优先 `agent.local.json`，其次 `agent.json`，两者不合并。JSON 解码最多读取 1 MiB，拒绝未知字段和多个顶层值。
+- 优先 `agent.local.json`，其次 `agent.json`，两者不合并。配置文件最多 1 MiB，须为单个 UTF-8 JSON 对象，拒绝未知字段和重复键。
 - 可选 `<config>/env` 使用 `KEY=value`，支持行首注释、`export ` 和一层引号，不执行 shell 展开。文件内容解析为本次加载的私有查找表，宿主进程环境保持原样。解析 Native 的 Provider、MCP 和 Web 配置中的 `{env:NAME}` 时，优先采用非空进程环境值，其次查表。[env 文件加载](../../internal/providerconfig/envfile.go) · [引用解析](../../internal/providerconfig/resolve.go)
-- 用 `starscode config validate` 补齐缺失的配置模板。首次启动持久 Core 或建立临时 Core 时只读检查已有配置。缺少配置时，提示在目标 `STARSCODE_HOME` 执行 `starscode config validate`。[首次启动](installation.md#首次启动)
-- provider 的 `apiKey` / `headers`、MCP 的 `env` / `headers`、当前搜索后端的 `searxng_url` / `tavily_key` 支持整个值为 `{env:NAME}` 或 `{file:path}`。相对文件基于配置目录，不支持嵌入字符串，认证头的引用值应包含完整 `Bearer ...`。凭证校验分三个时点：进入 Core TUI 时只需已有可读配置文件（或直接连接已运行的 Core），即使主模型缺密钥也可进入界面查看根树；通过 `Ctrl+L` 或 `/model` 暂存选择时，缺凭证的可选 Native 模型仍可暂存合法引用；当 Core 实际加载快照或解析该模型时（如发起轮次或交接预览），主模型或已启用功能缺凭证会阻止快照加载，其他缺凭证模型则返回明确解析错误。
+- 用 `starscode config validate` 补齐缺失的配置模板。TUI 和轮次 CLI 拉起持久 Core 或建立临时 Core 时只读检查已有配置。首次设置客户端可连接尚无配置的持久 Core。[首次启动](installation.md#首次启动)
+- provider 的 `apiKey` / `headers`、MCP 的 `env` / `headers`、当前搜索后端的 `searxng_url` / `tavily_key` 支持整个值为 `{env:NAME}` 或 `{file:path}`。相对文件基于配置目录，不支持嵌入字符串，认证头的引用值应包含完整 `Bearer ...`。读取凭据文件失败时，诊断只说明文件不存在、权限不足等原因，省略文件路径。
+- 进入 Core TUI 时只需已有可读配置文件或能连接已运行的 Core，即使主模型缺密钥也可查看根树。通过 `Ctrl+L` 或 `/model` 暂存选择时，缺凭据的可选 Native 模型仍可暂存合法引用。Core 实际加载快照或解析模型时（如发起轮次或交接预览），主模型或已启用功能缺凭据会阻止快照加载，其他缺凭据模型则返回明确解析错误。
 - Core 在首次需要解析轮次选择的操作（包括发起轮次或交接预览 `prepare_handoff`）时读取 JSON、环境和密钥引用。读取成功后，同一代 Core 的 Engine 共用快照（即使该次交接预览最终放弃），其中也保存各模型不可用的原因。修改已加载的 JSON 或密钥后需重启 Core。禁用的 web / MCP 不解析专用密钥引用，未知 JSON 字段会报错。适配器按模型引用惰性创建。已启用的技能在每次运行开始发现，正文按需读取。[Core 生命周期](architecture.md#core-生命周期) · [文件技能](skills.md#文件技能)
 
 TUI 可先连接已有 Core。模型选择器和 Native 补全从同一配置目录只读加载本地候选，读取失败时仍可手输模型，并通过已有 Core 查看轮次、发送消息及应答已协商的待项。轮次配置由 Core 校验。[TUI 使用说明](usage.md#tui-操作)
@@ -18,6 +19,36 @@ TUI 可先连接已有 Core。模型选择器和 Native 补全从同一配置目
 `starscode config validate` 使用同一套启动快照规则。主模型和已启用功能依赖通过时返回成功，其他模型的不可用原因写入 stderr；这只确认本地配置解析，不验证远端认证或模型能力，也不逐个创建适配器。未使用模型的缺失凭证可以保留，但 JSON 结构错误、未知字段、非法任务角色名或模型用途槽引用格式错误仍会拒绝加载。
 
 运行快照在构建模型列表时解析模型引用，主模型与已启用模型用途槽的校验复用同一结果。离线 `starscode models` 使用模型引用列表，涵盖主模型、用途槽模型和 provider 目录模型，无需解析密钥。用途槽模型包括仅由用途槽引用的透传模型。 [ListModelRefs](../../internal/providerconfig/load.go)
+
+## 本机配置管理
+
+管理客户端用 `config_get` 查看当前文件、主模型、用途槽和所选条目。缺少主模型密钥仍可查看和编辑。文件缺失时状态为 `missing`，可编辑时为 `editable`。状态为 `invalid` 时，能明确定位的字段可通过替换修复。语法损坏或重复键会给出活动文件名和字节位置，请手动修复原件并刷新。Core 不会改写另一份配置。
+
+`config_get` 返回已保存配置的 `saved_revision` 和运行快照的 `runtime_revision`。首次成功加载前，后者为 `null`，`config_catalog(view=running)` 只预览当前文件，标记 `basis=prospective`。保存后可立即[检查实例](architecture.md#实例检查与元数据刷新)，检查使用已保存的声明和所选实例的凭据，不加载或替换运行快照。已有快照时，重启 Core 后轮次才会采用新设置。
+
+`config_init` 只在两份配置都不存在时创建 `agent.json`。`provider` 包含 `id` 和 `fields`，`main` 必须属于该实例。可仅声明官方实例，启动首轮时显式传对应的 `driver`。下面的初始化参数只绑定引用。
+
+```json
+{
+  "expected_revision": "<saved_revision>",
+  "provider": {
+    "id": "router",
+    "fields": {
+      "protocol": "openai-chat",
+      "options": {"baseURL": "https://example.invalid/v1", "apiKey": "{env:ROUTER_KEY}"}
+    }
+  },
+  "main": "router/vendor/model"
+}
+```
+
+`config_apply` 的 `ops` 按顺序编辑原始 JSON。`put_provider` 和 `put_model` 以 `provider_id` 选实例，模型操作还需 `model_key`，如 `vendor/model`。`fields` 采用对应的配置字段，省略保留。`delete_provider` 和 `delete_model` 使用相同定位字段。`set_binding` 使用 `slot` 和 `ref`，`main` 必填，`subagent`、`compact`、`web` 可用空字符串清除。删除官方声明保留认证目录。
+
+删除实例或显式模型时，须在同批中处理所有引用。主模型必须改绑，其他用途槽可以改绑或清空。Core 按编辑前各槽实际选中的目录项检查引用。例如，`router` 的目录同时有 `m` 和 `router/m` 时，绑定 `router/m` 优先选择 `m`。单独删除 `m` 会返回 `config_in_use`。删除目录中最后一个被引用的模型也受此限制。[编辑与引用保护](../../internal/providerconfig/edit.go)
+
+管理视图仅显示凭据来源、合法环境键名、本地设置状态和进程环境覆盖状态。带认证信息或查询参数的 URL 仅显示安全来源。`apiKey` 和具名 `headers` 只能保留、用空串清除或改绑 `{env:KEY}`。旧字面值与文件引用可原样保留。`credential_set` 和 `credential_delete` 只修改本地 `env`，目标为 `{"provider_id":"router","field":"apiKey"}` 或 `{"provider_id":"router","field":"headers","header":"Authorization"}`。目标必须已经引用同一个键，共用键须先解除其他引用。
+
+键名须匹配 `[A-Za-z_][A-Za-z0-9_]*`。仅 `credential_set.value` 接收非空 UTF-8 明文，拒绝回车、换行、NUL 和首尾空白。更新保留其他行，Windows 对目标键忽略大小写并合并重复项。删除只清除本地匹配行，非空进程变量仍优先。发布采用同目录私有临时文件，Unix 权限为 `0600`，Windows 使用当前用户 SID 独占的受保护 DACL。[凭据写入](../../internal/providerconfig/credentials.go) · [配置 IPC](architecture.md#配置目录与管理命令)
 
 ## 顶层与 provider
 
@@ -37,6 +68,8 @@ TUI 可先连接已有 Core。模型选择器和 Native 补全从同一配置目
 
 HTTP 条目必填 `options` 对象并在其中提供 `baseURL`。`type: "claude"` 表示 Anthropic Messages HTTP 协议。HTTP Provider 的模型目录为空时透传模型段，非空时必须命中目录。
 
+[远端模型发现](provider-protocols.md#实例探测与模型发现)只提供候选，不修改配置或当前选择。例如实例 `router` 返回 `vendor/model` 时，完整引用为 `router/vendor/model`。要保存目录项，另行调用 `config_apply`，把发现结果的 `saved_revision` 传给 `expected_revision`，在 `ops` 中加入 `{"op":"put_model","provider_id":"router","model_key":"vendor/model","fields":{}}`。更改默认模型可在同批加入 `set_binding`。
+
 | `provider.<id>` 字段 | 含义 / 默认值 |
 | --- | --- |
 | `protocol`、`type` | [协议及别名](provider-protocols.md)；默认 `openai-chat`，同时填写时必须等价 |
@@ -45,18 +78,23 @@ HTTP 条目必填 `options` 对象并在其中提供 `baseURL`。`type: "claude"
 | `options.completionPath` | 覆盖默认请求路径 |
 | `options.responseFormat` | 仅 Chat：`auto`（默认）、`json_schema`、`json_object` |
 | `options.anthropicVersion` | Anthropic 版本头，默认 `2023-06-01` |
-| `options.headers` | 自定义请求头，覆盖同名默认头 |
+| `options.headers` | 自定义请求头，覆盖同名默认头。配置管理按大小写不敏感的名称检查重复项，如 `Authorization` 和 `authorization` 不能并存。修复时按原拼写将多余的头设为空串 |
 | `models` | 以下模型目录项 |
 
 | `provider.<id>.models.<key>` 字段 | 含义 / 默认值 |
 | --- | --- |
 | `name`、`id` | 显示名、实际 API 模型 ID；id 省略时用引用的模型段 |
-| `responseFormat` | 覆盖 provider 的 Chat 格式设置 |
+| `responseFormat` | 覆盖 Provider 的 Chat 格式，可选 `auto`、`json_schema`、`json_object`。在 `config_apply` 中将模型级字段设为空串会移除该键，恢复继承 Provider 设置 |
 | `temperature` | 0–2，省略时不传 |
 | `maxTokens`、`limit.output` | 非负输出上限；maxTokens 为 0 才采用别名，均为 0 则取目录上限、16384 和窗口四分之一的最小值；目录无输出上限时用 4096 |
 | `contextWindow`、`limit.context` | 非负上下文窗口；contextWindow 为 0 才采用别名，均为 0 则查模型目录 |
 | `reasoningEffort` | 仅 Chat / Responses；取值由服务支持情况决定 |
 | `nativeCompaction` | 默认 false；仅 Responses，确认服务支持 `/responses/compact` 后设 true |
+| `imageInput` | 默认 `false`。允许 `openai-chat` 或 `openai-responses` 接收图片 |
+| `imageOutput` | 默认 `false`。允许 `openai-responses` 按请求生成图片 |
+| `videoInput` | 默认 `false`。允许 `gemini-generate-content` 接收短视频 |
+
+三项彼此独立。空目录透传模型名时三项均关闭。请在实际选中的模型键下启用服务支持的能力，例如给 Responses 模型添加 `{"imageInput":true,"imageOutput":true}`。远端发现和限额目录都不会开启媒体能力。绘图还需[显式请求](architecture.md#会话媒体)。[协议与限制](provider-protocols.md#图片与短视频) · [能力判定](../../internal/providerconfig/media.go)
 
 目录查询使用实际模型 ID，未命中时窗口回退为 32768 tokens；应按服务限制显式填写。窗口用于本地估算，不发送给 API。输出上限必须小于窗口；未知模型的默认值是保守预算，不代表服务实际能力。参数映射和结构化输出限制见[协议说明](provider-protocols.md)。
 
@@ -109,11 +147,26 @@ HTTP 条目必填 `options` 对象并在其中提供 `baseURL`。`type: "claude"
 
 在协商 `turn_selection` 的本机 IPC 连接上，将 `start_turn.driver` 设为 `acp`，`start_turn.model` 填写 `kimi-work/<模型 ID>`。模型引用只按第一个 `/` 拆分。若填写 `start_turn.provider`，须与引用的实例前缀一致。续轮以树 ID 作为 `session_id`，沿用同一实例和完整模型引用，改动任一绑定返回 `binding_mismatch`。CLI 使用 `starscode run --driver acp --model "kimi-work/<模型 ID>" "任务"` 通过本机 Core 发起 ACP 根轮。[根轮选择](../../internal/core/selection.go) · [本机 IPC 线协议](architecture.md#本机-ipc-线协议)
 
-轮次要求 `agent` 模式、Core 审批桥、`chat.max_iterations=0` 和恰为 `FileWrite | Shell | MCP` 的有效权限。`mcp.enabled` 须为 `true`，ACP 发送空的 `mcpServers`，无宿主任务 MCP 注册。当前 profile 要求本轮解析出的 StarsCode 规则为空，续接时还须有已提交的空规则证据。[ACP 模型与规则](architecture.md#acp-模型与规则) · [ACP 工具与审批](tools.md#acp-工具与审批)
+轮次要求 `agent` 模式、Core 审批桥、`chat.max_iterations=0` 和恰为 `FileWrite | Shell | MCP` 的有效权限。`mcp.enabled` 须为 `true`，ACP 发送空的 `mcpServers`，无宿主任务 MCP 注册。Kimi 在打开或续接前要求最终规则包为空，包括角色提示词。续接还须有同一绑定历次均为空包的证据。[ACP 模型与规则](architecture.md#acp-模型与规则) · [ACP 工具与审批](tools.md#acp-工具与审批)
+
+### 官方 CLI 版本检查
+
+`official_cli_check` 按已保存的 `driver` 和 `acp_profile` 确定产品，按 `executable` 定位安装。定位时检查受限 PATH、真实路径、工作区禁区及脚本解释器。检查不启动程序（包括 `--version`），不创建 HOME 或认证目录。`local.state` 可为 `detected`、`missing`、`unsafe`、`unknown` 或 `unsupported`。未指定 profile 的 ACP 和 HTTP 实例不支持版本检查。
+
+- Codex 和 Claude Code 只读取安装目录中的 `package.json`。包名必须分别为 `@openai/codex` 和 `@anthropic-ai/claude-code`，`bin` 中对应的命令须指向解析出的同一文件，版本须为三段数字。找到了程序却无法确认绑定或版本时返回 `unknown`。
+- Kimi Code 只读原生文件，比对当前系统和架构的 SHA-256。`local.sha256` 只报告 `match`、`mismatch`、`unsupported_platform` 或 `unknown`，仅匹配才确认版本。其他产品为 `not_applicable`。
+
+`verified_version` 是 StarsCode 已验证的版本，分别为 Codex `0.171.0`、Claude Code `2.1.332` 和 Kimi Code `2.9.1`。本机版本与它相同、不同或无法确认时，`compatibility` 分别为 `verified`、`unverified` 或 `unknown`。[本机版本证据](../../internal/platform/agentenv/inspection.go)
+
+默认 `check_upstream=false`，支持的产品返回 `upstream.state=not_checked`。显式设置 `check_upstream=true` 后只发一次匿名 HTTPS GET，最多 5 秒，解压后最多 1 MiB，不跟随重定向。Codex 和 Kimi Code 分别查询 GitHub 上 `openai/codex` 和 `MoonshotAI/kimi-code` 的最新正式发布，核对 `rust-v` 和 `@moonshot-ai/kimi-code@` 标签前缀。Claude Code 查询 npm 的 `@anthropic-ai/claude-code/latest` 并核对包名。
+
+查到稳定版时上游状态为 `available`，查询失败时为 `unknown` 并保留本机结果。整个操作取消或到期则返回命令错误。`update_available` 仅在本机和上游版本均可比较时按 SemVer 判断上游是否较新，否则为 `null`。更新提示不会触发下载或安装，也不改变 Driver 启动时的版本和权限要求。[上游查询与比较](../../internal/agentrelease/release.go)
 
 ## 模型角色
 
 顶层 `models` 按用途配置默认模型，值为 `provider/model`，空值视为未配置。主模型由顶层 `model` 指定，填写 `models.main` 会导致配置加载失败。
+
+保存配置时，Core 检查所有已绑定的用途槽，包括已关闭的功能。主模型可使用 Native、Codex、Claude 或 ACP。`subagent` 和 `web` 可使用 Native、Codex 或 Claude，`compact` 仅支持 Native。不支持的组合返回 `config_invalid`。
 
 | key | 用途 | 未配置时 |
 | --- | --- | --- |
@@ -123,13 +176,66 @@ HTTP 条目必填 `options` 对象并在其中提供 `baseURL`。`type: "claude"
 
 加载快照时解析已启用功能对应的用途槽凭证和模型设置。`models.subagent` 受 task 控制，`models.web` 需要 task 和 web 均启用，`models.compact` 受 `chat.compaction.enabled` 控制。未配置的用途槽按表回退。需要通用摘要时，配置的 compact 模型不可用会报错。
 
-新子会话显式指定的 `task.model` 优先于用途槽。续接子会话保留已绑定模型。网页搜索后端由 `chat.web.search` 控制。CLI / TUI 模型选择规则见[使用说明](usage.md)。
+未选角色模板的新子会话显式指定的 `task.model` 优先于用途槽。续接子会话保留已绑定模型。网页搜索后端由 `chat.web.search` 控制。CLI / TUI 模型选择规则见[使用说明](usage.md)。
 
 ## 任务角色
 
 顶层 `roles` 是可省略的字符串数组，例如 `"roles": ["reviewer"]`。名称区分大小写，须匹配 `^[a-z][a-z0-9_-]{0,63}$`。非法名称、重复条目以及使用内置保留名 `general`、`explore`、`web` 都会导致配置加载失败，Core 返回 `config_error`。[角色校验](../../internal/providerconfig/resolve.go)
 
-自定义任务角色可通过 Core 的 `start_turn.role` 或工具的 `task.kind` 选择，沿用所在节点的默认模型和权限计算。新根和新子任务默认 `general`，`explore` 始终只读。`web` 是子任务角色，需同时启用 task 和 web。[轮次准入](architecture.md#driver-生命周期与轮次准入) · [子任务工具](tools.md)
+自定义任务角色可通过 Core 的 `start_turn.role` 或工具的 `task.kind` 选择，沿用所在节点的默认模型和权限计算。未选模板和角色时默认 `general`，`explore` 始终只读。`web` 是子任务角色，需同时启用 task 和 web。[轮次准入](architecture.md#driver-生命周期与轮次准入) · [子任务工具](tools.md)
+
+## 模板作用域与版本
+
+角色模板和工作流模板分别存为 `profiles/profile-<profile_id>.json` 和 `workflows/workflow-<workflow_id>.json`。同 ID 选优先级最高的 `active` 完整文件，不合并字段。`archived` 只撤下所在层。[目录校验](../../internal/templatestore/files.go) · [模板接口与预检](architecture.md#模板接口与预检)
+
+| 作用域（从低到高） | 基础目录 | 适用范围 |
+| --- | --- | --- |
+| `global` | `<config>/` | 跨项目复用 |
+| `workspace` | `<config>/workspaces/<key>/` | 私有模板。`key` 是已核验目录身份的 SHA-256，同目录别名共用，不同检出分开 |
+| `project` | `<workspace>/.starscode/` | 可随项目共享。只放公开声明与提示词，勿放凭据、`{env:…}`、`{file:…}`、宿主路径、启动参数或 Provider 配置 |
+
+文件为单个 UTF-8 JSON 对象，`schema_version` 为 `1`，原文件和规范化结果各限 128 KiB，拒绝未知字段和重复键。ID 须匹配 `^[a-z][a-z0-9_-]{0,63}$`，模板 ID 与文件名一致。Core 从目录确定 `scope`，对规范化 JSON 计算小写 SHA-256 作为 `revision`，两者均不写入模板顶层。角色权限与模态排序，提示词的 CRLF 转为 LF。图按 ID 排序并补齐默认值，显示名、状态和布局也参与版本计算。模板路径拒绝链接、重定向及项目目标与私有配置目录重叠。[角色编码](../../internal/agentprofile/codec.go) · [图编码](../../internal/workflow/codec.go)
+
+## 角色模板
+
+[示例](../../configs/agent-profile.json.example)定义了只读审查子节点 `code-review`，使用前在 `roles` 声明 `reviewer`。引用格式为 `profile_ref={scope,profile_id,revision}`。根节点选恒星（`kind=star`），子节点选行星（`kind=planet`）。`role` 是任务角色和规则索引键，`initial_prompt` 参与[运行规则](skills.md#运行规则)合成。[角色 Schema](../../configs/agent-profile.schema.json)
+
+- `binding` 可填 `{"driver":"native","model":"router/vendor/chat"}`。只有第一个 `/` 分隔实例与模型。保存时按已保存配置核对实例和 Driver，执行时按运行快照解析。也可填 `{"slot":"default"}`，恒星取主模型，行星按[用途槽](#模型角色)回退到父模型。
+- `mode` 选 `plan` 或 `agent`。`permission_ceiling` 列出允许的 `file_write`、`shell`、`mcp`、`task`，`[]` 四项全禁。`worktree=inherit` 继承目录，`isolated` 仅供持久 Core 中可写的 Native 子节点。[权限与隔离](tools.md#技能问答与子任务)
+- `input_modalities` 和 `output_modalities` 各默认 `["text"]`。模板只能收窄模型能力。`profile_preflight` 和普通子任务按文本输入、文本输出检查。普通根轮按本次附件、待回放输入和请求的输出检查，工作流按实际端口检查。不支持所需模态时返回 `modality_unsupported`。[准入检查](../../internal/core/media_capabilities.go)
+- 项目覆盖最近的同名活动宿主模板时，须保留 `kind`、`role`、`binding` 和 `worktree`，模式与权限只可收窄。换绑请用新 ID 并显式选择。[覆盖校验](../../internal/agentprofile/resolve.go)
+
+## 工作流模板
+
+[示例](../../configs/workflow.json.example)将起草、人工审阅和发布连成一张图。**保存前请用实际活动角色的完整 `profile_ref` 替换三处示例引用，示例版本均为占位值。** 保存只认本层及更低层的有效角色，预检和启动按目标工作区全部三层核对。模板只定义图和上限，运行进度、用量和决策保存在实例中。[工作流 Schema](../../configs/workflow.schema.json) · [引用解析](../../internal/workflow/store.go)
+
+通过本机 IPC 取有效版本 `workflow_ref={scope,workflow_id,revision}`，可先用 `workflow_preflight` 检查，再用 `workflow_start` 启动。示例中 `draft` 交付 `article` 文本后，`gate` 才能审阅。放行后 `publish` 取得同一版稿件，退回后恒星可选 `revise` 让 `draft` 重写并重新过门。[工作流运行与控制](architecture.md#工作流运行与控制) · [产物格式](tools.md#工作流监督)
+
+每图最多 64 个节点、256 条边，节点 ID 和边 ID 各自唯一。恰有一个恒星、至少一个行星，两者均须引用同种类的角色。人工门 `human_gate` 表示需要人工决定，可收审阅输入，不能绑定角色、声明输出或自动重试。行星与人工门默认 `required=true`。
+
+| 边 | 校验与含义 |
+| --- | --- |
+| `delegate` | 每颗行星恰有一条来自恒星的委派边。示例中的发布节点即使获委派，也仍依赖审阅和稿件。 |
+| `precedes` | 指向行星或人工门，所有前置条件都要满足。 |
+| `artifact` | `output_port` 和 `input_port` 的 `type_id`、`modality` 须一致，且模态符合对应角色的输出与输入声明。每个输入恰有一个生产者。 |
+| `rework` | 行星或人工门只能退回 `precedes` 或 `artifact` 路径上的严格前驱行星。固定 `on=changes_requested`，同一对端点不重复，`max_reworks` 从 1 到每边上限。 |
+
+去掉返工边后图须无环，所有节点从恒星可达。`terminal_ids` 至少列出一个非恒星终点，不能重复，终点不能再有阶段或产物后继。每个必经阶段须能抵达某个终点或自身就是终点。
+
+`limits` 三项必填。默认重试数 `default_node_retries` 和单边返工上限 `max_reworks_per_edge` 各为 0–8，行星可用 `max_retries`（0–8）覆盖默认值。`max_total_attempts` 为 1–1024，至少覆盖恒星一次、各终点及其全部前置中的每颗行星各一次。项目覆盖最近的同名活动宿主图只可改显示名、布局或降低预算，不能替换角色引用、删门或提高节点和边的有效额度。[图与预算校验](../../internal/workflow/validate.go)
+
+### 媒体端口示例
+
+把下表中的字段分别合入角色模板和工作流节点，省略的模态字段沿用文本默认值。恒星保留 `task` 权限，三颗行星分别绑定开启对应能力的 Native 模型。角色更新后用新的 `profile_ref` 保存图。
+
+| 节点 | 角色字段 | 节点端口 |
+| --- | --- | --- |
+| 恒星 `supervisor` | `{"output_modalities":["text","video"]}` | `{"outputs":[{"port_id":"clip","type_id":"footage","modality":"video"}]}` |
+| 视频分析 `analyze` | `{"input_modalities":["text","video"]}` | `{"inputs":[{"port_id":"clip","type_id":"footage","modality":"video"}],"outputs":[{"port_id":"brief","type_id":"summary","modality":"text"}]}` |
+| 绘图 `draw` | `{"output_modalities":["text","image"]}` | `{"inputs":[{"port_id":"brief","type_id":"summary","modality":"text"}],"outputs":[{"port_id":"cover","type_id":"poster","modality":"image"}]}` |
+| 识图 `inspect` | `{"input_modalities":["text","image"]}` | `{"inputs":[{"port_id":"cover","type_id":"poster","modality":"image"}]}` |
+
+从恒星到每颗行星各连一条 `delegate` 边。用 `artifact` 边依次连接同名端口 `clip`、`brief`、`cover`，以 `inspect` 为终点。启动时另传 `seed_attachment`，其中 `port_id` 为 `clip`，`media_id` 取视频提交回执。恒星只转交视频，分析行星把文字摘要交给绘图行星，识图行星接收本次生成的图片。[端口要求](../../internal/workflow/execution.go) · [种子与交付](tools.md#工作流监督)
 
 ## chat
 
@@ -177,6 +283,12 @@ HTTP 条目必填 `options` 对象并在其中提供 `baseURL`。`type: "claude"
 
 ## 模型元数据
 
-启动从 `<config>/cache/models.dev.json` 或内嵌快照读取窗口等限制，不联网刷新。内嵌快照保留模型 ID、上下文窗口和输出上限，旧版全量缓存可继续使用。缓存须能解析、大小不超过 2 MiB、条目数不少于内嵌目录。`starscode models refresh` 显式下载并尝试保存缓存，不改 provider 模型配置、不验证密钥。`starscode models` 与启动快照共用模型引用收集，按 ID 去重排序。列出模型时无需密钥，也不加载完整启动快照。 [模型引用列表](../../internal/providerconfig/load.go)
+每份运行快照从自己的配置目录读取 `<config>/cache/models.dev.json`，不自动联网。缓存须可解析、大小不超过 2 MiB 且条目数不少于内嵌目录，否则使用内嵌目录。旧版全量缓存仍可读取。
+
+`model_metadata_refresh` 和独立的 [`starscode models refresh`](usage.md#模型列表与刷新) 都向 `https://models.dev/models.json` 发起匿名 GET，不携带 Provider 凭据，不跟随重定向。只接受 HTTP 200、解压后不超过 2 MiB 的 UTF-8 JSON 目录。每项的键和 `id` 须非空，`limit.context` 必填，上下文和输出上限均须在非负 `int64` 范围内，至少一项的上下文窗口须为正。`model_count` 按规范化后的 ID 去重计算。
+
+通过校验且数量达标后，先写入同目录临时文件、同步并关闭，再原子替换缓存。成功时 IPC 返回 `cache=stored`、`effective_for=next_snapshot`。去重后少于内嵌条目数或写入失败时，返回 `cache=unchanged`、`effective_for=none`，原因分别为 `catalog_too_small` 和 `cache_write_failed`。无效响应、超限或发布前取消也保留旧缓存。
+
+刷新不改 Provider 配置、凭据或配置版本。尚未成功加载快照的 Core 首次加载时读取当时的缓存。已加载的 Core 需重启才采用新限额，进行中的轮次、新打开的工作区、首次解析的透传模型及 Anthropic 输出上限回退都沿用原快照。[快照构造](../../internal/providerconfig/snapshot.go) · [Anthropic 请求](../../internal/providers/anthropic/provider.go)
 
 内嵌快照刷新脚本保留 `id`、`limit.context` 和 `limit.output`，校验模型 ID 和 `int64` 上限。最终目录至少有一个正上下文窗口才会原子替换快照。零窗口条目也会保留，查询未命中正窗口时回退默认值。 [刷新脚本](../../scripts/refresh-modelcatalog.sh) · [模型目录](../../internal/modelcatalog/) · [刷新运行时缓存](../../internal/modelcatalog/refresh.go)

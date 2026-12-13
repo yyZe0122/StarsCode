@@ -4,17 +4,19 @@
 
 ## 运行规则
 
-每次根轮或 Native 子任务调用启动时，先读全局 `<config>`，再读项目 `<workspace>/.starscode`。每个作用域依次应用默认 `AGENTS.md`、Provider 实例、完整模型引用和任务角色的规则，共八级，从低到高。项目默认级高于全局角色级。`<workspace>/AGENTS.md` 和父目录中的规则文件均不参与发现。
+每次根轮或子任务调用各合成一次规则包。全局 `<config>` 与项目 `<workspace>/.starscode` 各按默认 `AGENTS.md`、Provider 实例、完整模型引用、任务角色的顺序读取。选择[角色模板](configuration.md#角色模板)时，在全局角色之后、项目默认之前插入唯一的 `profile` 来源，正文取冻结的 `initial_prompt`。未选模板时仍按原八级合成，字节和哈希不变。
+
+新节点按任务树发起工作区选择模板，项目规则则取自节点实际执行的目录。隔离子节点和共享其目录的后代都读检出内的 `.starscode`。工作区根的 `AGENTS.md` 和父目录均不参与。重试、压缩和纠偏复用本次规则包，下次调用重新读取规则文件。[子节点选择](../../internal/core/profile_child.go) · [启动时合成](../../internal/core/scheduler_turn.go)
 
 同一作用域的 `agents/index.json` 用 `provider`、`model`、`role` 三个可选对象映射选择值，按键精确匹配并区分大小写。映射值是符合 `^rule-[a-z0-9][a-z0-9_-]{0,47}$` 的目录别名。例如在 `model` 下配置 `"router/vendor/chat": "rule-vendor-chat"`，匹配完整模型引用后读取同一作用域的 `agents/rule-vendor-chat/AGENTS.md`。缺少默认文件、索引或匹配项时跳过对应层级。初始化配置时会补齐缺失的 `<config>/AGENTS.md`。[索引 Schema](../../configs/agents-index.schema.json) · [索引示例](../../configs/agents-index.json.example)
 
 用独立行 `<!-- starscode:block <name> -->` 和 `<!-- starscode:end -->` 定义具名块。名称匹配 `^[a-z][a-z0-9_-]{0,63}$`。高优先级的同名块会覆盖低级定义，空白块会清除先前定义。普通行和胜出块的正文保留原顺序和位置。
 
-覆盖完成后，八级正文合计最多保留 16,000 个 Unicode 码点。超额时从高优先级开始保留各来源的正文前缀，输出仍按低到高排列。每次根轮或 Native 子任务调用对最终规则文本的 UTF-8 字节计算 SHA-256，包含规则前言和层级标题。空规则包取空串哈希。规则用于提示，工具权限由轮次准入与 Driver 的执行策略约束。[轮次准入](architecture.md#driver-生命周期与轮次准入)
+覆盖后正文合计最多保留 16,000 个 Unicode 码点。先从高到低为各来源保留前缀，再从低到高输出。只有 `profile` 正文仍有保留时，前言才追加 `Later sections take precedence when instructions conflict.`。SHA-256 覆盖含前言与层级标题的最终 UTF-8 字节，空包取空串哈希。规则不会扩大工具权限。[轮次准入](architecture.md#driver-生命周期与轮次准入)
 
-索引和单份 Markdown 各限 128 KiB，须为有效 UTF-8。索引格式错误、命中目标缺失或不可读、规则路径含符号链接或重定向、块标记无效或指令扫描拒收时，以 `rules_error` 阻断当前根轮或 Native 子任务调用。诊断包含规则层级、相对路径、原因和可用行号。
+索引和单份 Markdown 各限 128 KiB，须为有效 UTF-8。索引格式错误、命中目标缺失或不可读、规则路径含符号链接或重定向、块标记无效或指令扫描拒收时，以 `rules_error` 阻断调用。保存或读取角色模板时先扫描完整提示词并解析块，截断部分也会检查。仅告警的内容仍可使用。模板相关错误不回显提示词。[模板检查](../../internal/agentprofile/store.go)
 
-Native 将非空规则包放入 system 消息。Codex 禁用仓库规则自动发现，通过 `thread/inject_items` 投递当轮规则或清空声明。Claude 禁用外部设置来源自动发现，通过 `initialize.appendSystemPrompt` 投递当轮规则或空串。Core 确认非空包的 `rules.applied` 回执后才派发推理，客户端可查询规则摘要和投递状态。[Codex app-server 驱动](architecture.md#codex-app-server-驱动) · [Claude Code 官方 CLI 驱动](architecture.md#claude-code-官方-cli-驱动) · [规则回执](database.md#v2-树事件日志)
+Native 绑定角色模板时用中性的 StarsCode 身份，保留模式和工具限制。第一条 system 消息将非空规则放在技能目录之前。Codex 禁用仓库规则自动发现，通过 `thread/inject_items` 投递当轮规则或清空声明。Claude 禁用外部设置来源自动发现，通过 `initialize.appendSystemPrompt` 投递当轮规则或空串。Core 确认非空包的 `rules.applied` 回执后才派发推理。Kimi Code 2.9.1 在打开或续接前拒绝非空包。[Native 提示词](../../internal/agent/prompt.go) · [Codex app-server 驱动](architecture.md#codex-app-server-驱动) · [Claude Code 官方 CLI 驱动](architecture.md#claude-code-官方-cli-驱动) · [规则回执](database.md#轮次绑定与规则记录)
 
 ## 文件技能
 
@@ -58,4 +60,4 @@ Core TUI 的 `/skills` 面板和 `chat.commands` 模板补全面向 Native，按
 
 名称只含字母、数字、`_`、`-`，不能与内置命令重名；模板非空且最多 8000 字符。描述和模板经过指令扫描。输入 `/explain internal/agent` 即生成消息，不执行脚本。
 
-模板优先替换 `$ARGUMENTS`，其次替换 `$0`。没有占位符时，参数在一个空行后追加。TUI 先处理内置命令。Native 用首词查找配置模板，先精确匹配，再尝试忽略大小写。命中模板后始终使用其展开结果。模板未命中时，优先按首词查找技能。首词未命中技能时，匹配命令开头最长的技能 ID。技能 ID 可以含空格，ID 和参数之间用空格分隔。输入展开后为空白时提示 `message is required`。非空展开保留原字节。忙时输入保留为下一轮草稿，提交后才执行展开。
+模板优先替换 `$ARGUMENTS`，其次替换 `$0`。没有占位符时，参数在一个空行后追加。TUI 先处理内置命令。Native 用首词查找配置模板，先精确匹配，再尝试忽略大小写。命中模板后始终使用其展开结果。模板未命中时，优先按首词查找技能。首词未命中技能时，匹配命令开头最长的技能 ID。技能 ID 可以含空格，ID 和参数之间用空格分隔。输入展开后为空白且没有附件时提示 `message is required`。通过[本机 IPC](architecture.md#会话媒体)提交的附件独立于文字展开。非空展开保留原字节。忙时输入保留为下一轮草稿，提交后才执行展开。

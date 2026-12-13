@@ -103,6 +103,10 @@ StarsCode 默认使用 `~/.starscode`，可用 `STARSCODE_HOME` 指定配置目�
 
 持久 TUI 和轮次 CLI 连接同一 `STARSCODE_HOME` 对应的 Core，首次启动 Core 时只读检查已有配置。缺少配置时会提示执行 `starscode config validate`。`--config-dir` 是内部 `core serve` 的专用参数。[配置加载](configuration.md#加载与密钥)
 
+首次设置客户端可直接通过内部 `core serve` 入口启动持久 Core。若配置根尚不存在，该入口仅可创建宿主选定的 `STARSCODE_HOME` 或默认目录。两份 JSON 都不存在时可连接并通过 `config_init` 初始化，已有 `env` 保留，启动和查询均不补模板。若先保存 Provider 引用再录入凭据，第二步失败时，配置已保存，凭据未保存。刷新版本后可只重试凭据写入。[本机配置管理](configuration.md#本机配置管理)
+
+可读但损坏的 `agent.local.json` 仍遮盖 `agent.json`，可通过 `config_get` 读取诊断。遇到无权读取、目录冒充文件或悬空链接时，启动直接报错。尚无可加载配置时，依赖配置的轮次请求返回 `config_error`。
+
 已有 `agent.local.json` 或 `agent.json` 时，可用 `starscode tui --ephemeral` 或 `starscode run --ephemeral "任务"` 启动仅保留内存会话的 Native Core。临时模式读取现有配置，跳过运行数据和日志写入。退出时释放内存会话，且无接管提示。临时 TUI 启用 Native `ask_user`，临时 CLI 默认关闭。[命令用法](usage.md)
 
 技能、子任务、网页和 MCP 默认开启，关闭对应开关会保留已有会话。Core 在首次需要解析轮次选择的操作（包括发起轮次或交接预览）时加载并缓存快照，同时检查主模型及已启用功能所需的凭证。修改已加载的配置或密钥后需让 Core 退出并重新启动。MCP stdio 在启用并调用时需要对应服务程序。[配置说明](configuration.md)

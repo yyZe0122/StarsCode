@@ -69,7 +69,8 @@ HTTP 读取超限会返回明确错误，搜索响应必须完整。web_extract 
 | `skills_list` | 无 | 两者；skills 启用 | 列出技能 ID、描述和来源 |
 | `skill_view` | `id`；（`file_path`） | 两者；skills 启用 | 读取[技能正文或目录内文件](skills.md) |
 | `ask_user` | `question`（`options`、`multiple`） | 两者，Native 调用提供 `Ask` | 同步向用户提问，最多 12 个选项 |
-| `task` | 非空白 `prompt`（`kind`、`model`、`task_id`、`independent`、`worktree`） | 两者，需启用 task 且当前节点有 `Task` 权限 | 新建或续接子任务，默认 `kind=general` |
+| `task`（普通任务树） | 非空白 `prompt`（`profile_ref`、`kind`、`model`、`task_id`、`independent`、`worktree`） | 两者，需启用 task 且当前节点有 `Task` 权限 | 新建或续接子任务，未指定模板和角色时默认 `kind=general` |
+| `task`（工作流恒星） | `action` 和[对应参数](#工作流监督) | 两者，需宿主委派能力及 `Task` 权限 | 按冻结图监督执行，每次一个动作 |
 
 `ask_user` 是经 `Registry.Execute` 执行的只读工具。持久 Core 和临时 TUI 的内存 Core 为 Native 根轮及子任务绑定调用级 `Ask` 回调，临时 CLI 默认关闭该工具。Codex 和 Claude 的原生提问也使用调用级回调。问题用发起节点及其完整 `lineage` 登记到人工交互账本，发起调用让槽后等待应答。[Core 人工交互](architecture.md#core-人工交互) · [Native 问答装配](../../internal/agent/features.go) · [临时 Core](../../internal/core/ephemeral.go)
 
@@ -77,9 +78,11 @@ Core 路径的 `question` 须含非空白正文，最多 4 KiB。`options` 可�
 
 Core TUI 的 `F6` 面板显示根轮和子任务的审批或提问卡片及发起来源。用 `←` / `→` 切卡，`↑` / `↓` 选择决定、选项或手输答案行，Space 勾选多选项，Enter 提交。Esc 收起面板，持久 TUI 断开后可从另一客户端应答同一待项。让槽等待及重新获槽前只暂停发起调用的有效计时，墙钟截止继续计时。[TUI 快捷键](usage.md#快捷键与命令) · [卡片按键](../../internal/tui/core_interaction_keys.go)
 
-Core 中的 Native、Codex 和 Claude 父节点使用同一组 `task` 参数。有效权限含 `Task` 且当前深度小于 `max_depth` 的子节点可继续委派。Core 先提交准入，再在子节点获槽并绑定工作区后打开 Native 私有会话、Codex 官方线程或 Claude 官方会话。TUI 按 `F5` 可查看多级任务树。[Core 任务树准入](architecture.md#core-任务树准入) · [Native 子会话](../../internal/agent/feature_task.go)
+普通任务树中的 Native、Codex 和 Claude 父节点使用同一组 `task` 参数。有效权限含 `Task` 且当前深度小于 `max_depth` 的子节点可继续委派。Core 先提交准入，再在子节点获槽并绑定工作区后打开 Native 私有会话、Codex 官方线程或 Claude 官方会话。TUI 按 `F5` 可查看多级任务树。[Core 任务树准入](architecture.md#core-任务树准入) · [Native 子会话](../../internal/agent/feature_task.go)
 
-`worktree` 是可选布尔值。新建时省略或传 `false` 继承父任务的实际目录。Native、Codex 或 Claude 父节点可传 `true`，为 Native 子节点向持久化 Core 申请同级 worktree。首次分配要求父任务有 `Task` 且子节点的有效权限含 `FileWrite`。Native 的 `plan` 模式和 `explore` 角色可共享已有目录。Codex 和 Claude 子节点要求使用非隔离工作区。`--ephemeral` 对 `true` 返回 `worktree_requires_persistent_host`。续接时省略 `worktree` 沿用已绑定工作区，显式改变模式返回 `worktree_binding_mismatch`。[Core 同级 worktree](architecture.md#core-同级-worktree)
+三种宿主任务工具都可用 `profile_ref={scope,profile_id,revision}` 选择[行星模板](configuration.md#角色模板)。只使用显式提供的完整引用。模板的 `role` 决定 `task.kind`，绑定决定模型，`inherit` 或 `isolated` 决定目录。额外传的 `kind`、`model` 和 `worktree` 须与选择一致。用 `task_id` 续接时可省略引用，不能补绑或更换模板。Core 始终核验真实父调用的委派权。[参数解析](../../internal/driver/task.go) · [模板准入](../../internal/core/profile_child.go)
+
+`worktree` 是可选布尔值。未选模板的新子任务省略或传 `false` 时继承父任务的实际目录。Native、Codex 或 Claude 父节点可传 `true`，为 Native 子节点向持久化 Core 申请同级 worktree。首次分配要求父任务有 `Task` 且子节点的有效权限含 `FileWrite`。Native 的 `plan` 模式和 `explore` 角色可共享已有目录。隔离目录禁止嵌套申请，禁用 Shell 和 MCP。Codex 和 Claude 子节点要求使用非隔离工作区。`--ephemeral` 对 `true` 返回 `worktree_requires_persistent_host`。续接时省略 `worktree` 沿用已绑定工作区，显式改变模式返回 `worktree_binding_mismatch`。[Core 同级 worktree](architecture.md#core-同级-worktree)
 
 新子任务的 `kind` 可选 `general`、`explore` 或 `roles` 配置的自定义角色。`web` 的创建和续接均要求启用 web。`model` 使用完整 `provider/model` 引用，Core 按首个 `/` 前的实例选择 Driver。子任务权限受父轮和角色约束，`explore` 始终只读。[模型默认值与任务角色](configuration.md#模型角色) · [子节点模型选择](architecture.md#core-任务树准入)
 
@@ -92,6 +95,32 @@ Core 分配宿主 `task_id`，仅允许原父节点续接同树中没有活动�
 Native 可为目标独立且修改文件不重叠的任务设置 `independent=true`。连续的独立任务组成一批。Core 通过全局 FIFO 执行槽调度。Native 结果按声明顺序保存，整批结算后才继续后续工具。取消后优先保存已完成的真实结果，再为确定未执行的项补写 `not_executed`。收尾补写和文件会话 `io.lock` 等待使用运行树的截止时间。Codex 和 Claude 即使收到 `independent=true` 也按到达顺序逐项派发，每项在父节点重新获槽后回包。[宿主调度](architecture.md#core-执行槽调度) · [Native 工具执行](../../internal/agent/execution.go)
 
 源码见[装配入口](../../internal/agent/features.go)、[技能](../../internal/agent/feature_skills.go)和[子会话](../../internal/agent/feature_task.go)。
+
+## 工作流监督
+
+[工作流](architecture.md#工作流运行与控制)中只有恒星能委派。[Native 注册表](../../internal/agent/feature_task.go)和 [Codex 动态工具](../../internal/driver/codex/tasks.go)提供 `task`，[Claude SDK MCP](../../internal/driver/claude/mcp.go) 提供 `mcp__starscode__task`。三者共用同一套[动作参数](../../internal/driver/workflow_task.go)。每次只提交一个动作，不能混用普通委派参数。除 `state` 外都要带最新的 `state_seq`，序号用十进制字符串。
+
+| `action` | 参数与效果 |
+| --- | --- |
+| `state` | 读取就绪节点、可选回边、产物引用、剩余额度和未满足项。用 `next_after_id` 作下页的 `after_id`。 |
+| `seed` | 首轮恒星在 `can_seed=true` 时用 `outputs` 一次发布全部初始输出。图片或视频端口只填 `port_id`、`type_id` 和 `modality`，宿主绑定启动时指定的原件。 |
+| `step` | 用 `node_id` 推进就绪行星或人工门。续接行星也可用已绑定的 `task_id`，同时给出两个 ID 时必须匹配。 |
+| `rework` | 用 `edge_id` 和当前 `review_seq` 选择一条合法回边。每次退回只能消费一次。 |
+| `complete` | `can_complete=true` 时申请完成。所有终点、必经节点及其阶段和产物前置都须有效，且没有在途子调用或待答门。申请后停止派发，恒星正常收尾才确认完成。 |
+
+Core 在树锁内核对根租约、图版本、唯一委派边、全部 `precedes` 前置和 `artifact` 输入。恒星须具备 `HostTasks` 和 `Task`，行星须满足 `CanBeChild`、角色与祖先权限上限、深度、节点数、worktree 和执行预算。行星没有 `Task` 权限。续接沿用原父节点、角色、模型和目录绑定，错绑时拒绝。恒星收到更新的状态页，行星答复和审批详情不随工具结果返回。[监督派发](../../internal/core/workflow_supervisor.go) · [行星准入](../../internal/core/workflow_planet.go) · [权限收窄](../../internal/core/profile_child.go)
+
+**交付文本。** 行星用单个最终 JSON 对象交付全部文本端口和必需的 `review`。没有文本端口时给 `{"outputs":[]}`。仅生成图片且无需审阅决定时，可省略整个文字答复。例如[起草节点](configuration.md#工作流模板)可返回以下内容。
+
+```json
+{"outputs":[{"port_id":"draft","type_id":"article","modality":"text","text":"待审稿件"}]}
+```
+
+每个声明的文本端口恰好出现一次，`port_id`、`type_id` 和 `modality` 须匹配。`seed` 和行星输出均可将 `text` 换成 `path`，二者只能选一。文件须是生产者实际工作区或已核验 worktree 内的普通 UTF-8 文件，使用相对路径。拒绝 `..`、链接、目录联接、Git 管理区和宿主私有数据。每次发布和每次注入的文本产物正文各合计最多 128 KiB。下游读取[准入时锁定的副本](database.md#工作流实例与产物)，改写源文件不会改变已交付内容。[端口校验](../../internal/core/workflow_artifacts.go) · [文件读取](../../internal/core/workflow_artifacts_file.go)
+
+**交付媒体。** `step` 按产物边核验类型、模态及当前有效的生产节点、尝试号、输出端口和 SHA-256。同一版本可交给多个消费者。行星只接收本次准入的媒体，图片输出由宿主填入本次生成的 WebP，视频输出只能原样转交本次输入视频。模型不能用自报 ID、路径、URL 或摘要替代。媒体不占文本额度，仅客户端可请求预览和导出。[种子与产物](../../internal/core/workflow_artifacts.go) · [行星执行](../../internal/core/workflow_planet.go)
+
+**审阅与返工。** 有出向返工边的行星必须在最终对象顶层给出 `review`，取 `approved` 或 `changes_requested`，其他行星可省略。Core 不从流式片段或工具回显推断决定。人工门通过 `step` 发起 `effects=0` 的单次审批，摘要列出门和输入产物信息。协商 `human_interactions` 后，用 `get_interaction` 查询详情，再用 `answer_approval` 提交 `allow` 放行（`approved`）或 `deny` 退回（`changes_requested`）。另协商[媒体读取能力](architecture.md#会话媒体)可取得待审版本引用。预览不会作出决定，普通工具审批不能替代过门。返工获准后，目标及沿 `precedes`、`artifact` 可达的后继失去旧结果、产物和放行资格，即使新旧文件摘要相同也要重新准入、审阅和放行。独立分支保持有效。[门与返工](../../internal/workflow/runtime.go) · [人工交互](architecture.md#core-人工交互)
 
 ## ACP 工具与审批
 

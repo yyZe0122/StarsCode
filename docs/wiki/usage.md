@@ -10,13 +10,21 @@
 | `starscode run [参数] "任务"` | 在本机 Core 发起一轮并跟随输出 |
 | `starscode attach [--json] T R` | 跟随树 `T` 的活动轮 `R`，或直接报告该轮已提交的终态 |
 | `starscode cancel T R` | 显式请求取消指定轮次，受理后可用 `attach` 查看最终状态 |
-| `starscode models [refresh]` | JSON 列出主模型、角色模型及 provider 目录模型，去重后按 ID 排序；refresh 先刷新模型元数据缓存 |
+| `starscode models [refresh]` | 列出本地配置的模型。加 `refresh` 时先联网刷新公共模型限额缓存 |
 | `starscode config validate` | 补齐缺失模板，校验主模型与已启用功能依赖，报告其他模型不可用原因，检查在本地完成 |
 | `starscode paths` | 返回 JSON，`config` 是配置目录，`sessions` 是 `<config>/platform/v2/trees`，`workspace` 是当前工作目录 |
 | `starscode version` | 版本、提交、构建日期 |
 | `starscode help` / `starscode --help` / `starscode -h` | 帮助 |
 
 `config validate` 在本地校验配置。主模型和已启用功能依赖通过时返回成功，其他不可用模型的原因写入 stderr。此命令不验证远端凭证和模型能力，也不逐个实例化适配器。
+
+### 模型列表与刷新
+
+`starscode models` 离线读取主模型、用途槽和 Provider 目录中的模型引用，按 ID 去重、排序，以 JSON 写入 stdout。无需密钥或运行中的 Core。
+
+`starscode models refresh` 先匿名请求 [models.dev 公共目录](configuration.md#模型元数据)，再读取本地配置。stdout 仍只输出上述列表。目录过小或缓存写入失败时，stderr 分别提示 `warning: catalog_too_small` 或 `warning: cache_write_failed`，随后继续列出模型。下载或响应校验失败时，命令向 stderr 报错并退出，不输出列表。
+
+这两个 CLI 命令都不会查询 Provider 的远端模型列表。TUI 的 `/model` 使用本地候选，也支持手输。远端候选由 [Core IPC](architecture.md#实例检查与元数据刷新) 单独提供。
 
 ### 持久轮次
 
@@ -51,7 +59,7 @@ Native 任务文本可使用技能或模板，例如 `starscode run "/review 当
 
 ### 临时轮次
 
-`run --ephemeral` 使用当前进程内的 Native Core，将树事件和会话保存在内存中，并默认关闭 Native `ask_user`。它跳过配置模板、监听端点、锁文件、认证目录和运行日志的创建。官方 Driver 和独立 worktree 要求持久 Core。临时轮的工作区工具权限仍由 `--mode` 控制。CLI 退出、收到关闭信号或输出写入失败时关闭临时 Core，不输出接管或取消命令。[临时会话](database.md#临时会话)
+`run --ephemeral` 使用当前进程内的 Native Core，将树事件和会话保存在内存中，并默认关闭 Native `ask_user`。它跳过配置模板、监听端点、锁文件、认证目录和运行日志文件的创建。官方 Driver 和独立 worktree 要求持久 Core。临时轮的工作区工具权限仍由 `--mode` 控制。CLI 退出、收到关闭信号或输出写入失败时关闭临时 Core，不输出接管或取消命令。[临时会话](database.md#临时会话)
 
 ## TUI 操作
 
@@ -105,11 +113,29 @@ Native 任务文本可使用技能或模板，例如 `starscode run "/review 当
 
 持久模式下，`Ctrl+C`、`/quit` 和可捕获的关窗信号直接断开 TUI，活动轮继续运行。`/quit` 提交一次即可退出。`/new` 和切换树只离开当前视图。若退出时当前视图有已知活动轮且 stderr 可写，TUI 离开备用屏并恢复终端后，向 stderr 各输出一条带完整 `T R` 的 `starscode attach T R` 和 `starscode cancel T R`。使用同一个 `STARSCODE_HOME` 执行这些命令。空白页、终态轮和轮次身份未知时均无这两条提示。
 
-在运行视图中，Esc 优先关闭面板或补全候选。收起后按 Esc 发起取消确认，再按 Esc 或 Enter 发送一次当前轮取消请求。普通 TUI 将诊断追加到 `<config>/starscode.log`，启动错误输出到 stderr。[退出实现](../../cmd/starscode/tui.go) · [按键实现](../../internal/tui/core.go)
+在运行视图中，Esc 优先关闭面板或补全候选。收起后按 Esc 发起取消确认，再按 Esc 或 Enter 发送一次当前轮取消请求。[退出实现](../../cmd/starscode/tui.go) · [按键实现](../../internal/tui/core.go)
 
 ### 临时 TUI
 
-`starscode tui --ephemeral` 启动独立的内存 Core，显式为 Native 根任务和子任务启用 `ask_user`，可在 `F6` 卡片中应答。`/new`、`/sessions` 和 `/resume` 共用本进程的内存 Core。退出时一并释放内存状态，无接管或取消命令提示。临时 TUI 跳过运行数据和日志写入，包括 Bubble Tea 追踪和崩溃日志。可用 `--mode` 控制工作区工具权限。[临时会话](database.md#临时会话)
+`starscode tui --ephemeral` 启动独立的内存 Core，显式为 Native 根任务和子任务启用 `ask_user`，可在 `F6` 卡片中应答。`/new`、`/sessions` 和 `/resume` 共用本进程的内存 Core。退出时一并释放内存状态，无接管或取消命令提示。临时 TUI 不写运行数据和日志文件，包括 Bubble Tea 追踪和崩溃日志。可用 `--mode` 控制工作区工具权限。[临时会话](database.md#临时会话)
+
+## 会话管理与输入历史
+
+持久 Core 会在本地归档可展示的用户输入和委派指令，首轮输入还可能出现在会话标题中。请勿在任务里粘贴密钥。`--ephemeral` 只在本实例内存中保存会话，退出后无法恢复。[输入归档与隐私](database.md#输入归档与隐私)
+
+TUI 的 `/sessions` 按最近活动列出当前工作区的根树。`PgUp` 浏览默认根历史，不取回归档输入。`F5` 用于查看任务树。用 Esc 确认取消或执行 `starscode cancel T R` 时，取消范围是整轮。
+
+CLI、TUI 和桌面端没有附件上传、绘图、媒体预览或导出入口。若原 Native 会话需回放视频，纯文字追问也要用协商了视频能力的 [IPC 1.7 客户端](architecture.md#会话媒体)。跨后端交接只传确认过的文字。
+
+工作流实例可跨多个轮次。`--session` 和 `--continue` 不能向工作流树追加普通轮次，取消某一轮也不会终止整个实例。CLI、TUI 和桌面端均未接入工作流启动、图查看和挂起决策。使用 Go 客户端通过[本机 IPC](architecture.md#工作流运行与控制)操作，人工门仍走[审批接口](architecture.md#core-人工交互)。
+
+跨工作区浏览、查看会话标题、改名、删除、读取归档输入与历次任务、取消单次子任务调用均通过本机 IPC 和 Go 客户端提供。CLI、TUI 和桌面端均无对应入口。[工作区与会话管理](architecture.md#工作区与会话管理) · [任务历史与取消](architecture.md#任务历史与取消)
+
+## 诊断日志
+
+持久 TUI 将自身诊断追加到 `<config>/starscode.log`，启动错误写入 stderr。Core 在 `<config>/platform/v2/logs/` 单独保存[脱敏诊断日志](database.md#core-诊断日志)。使用 `--ephemeral` 时，Core 诊断只保留在当前进程的内存中，退出即释放。
+
+轮次 CLI（IPC 1.6）和 TUI（IPC 1.7）均不请求 `diagnostics_logs`。`run --json` 和 `attach --json` 的轮次事件不含诊断流。`starscode models refresh` [独立刷新缓存](#模型列表与刷新)，不经过 Core。查询和订阅诊断需使用[独立的本机 IPC 连接](architecture.md#诊断日志查询与订阅)，当前桌面端也未接入。
 
 ## JSON 事件
 
