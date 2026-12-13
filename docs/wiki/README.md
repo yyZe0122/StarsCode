@@ -6,7 +6,7 @@
 
 | 页面 | 内容 |
 | --- | --- |
-| [安装与启动](installation.md) | 发布包、构建、安装目录、升级备份、配置迁移和首次配置 |
+| [安装与启动](installation.md) | 发布包、构建、[Windows 桌面连接页](installation.md#windows-桌面连接页)、安装目录、升级备份、配置迁移和首次配置 |
 | [CLI 与 TUI](usage.md) | Core 入口、参数、v2 会话选择、快捷键、轮次接管与取消、事件输出 |
 | [配置与模型](configuration.md) | 配置字段、功能开关、启动校验、模型角色和 MCP |
 | [工具](tools.md) | 全部工具、参数、启用条件和模式限制 |

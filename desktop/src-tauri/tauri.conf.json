@@ -1,0 +1,34 @@
+{
+  "productName": "StarsCode",
+  "identifier": "com.github.yyze0122.starscode",
+  "build": {
+    "beforeBuildCommand": {
+      "cwd": "..",
+      "script": "npm --prefix ui run build"
+    },
+    "frontendDist": "../ui/dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "create": false,
+        "url": "index.html",
+        "title": "StarsCode",
+        "width": 800,
+        "height": 560,
+        "useHttpsScheme": true,
+        "devtools": false,
+        "dragDropEnabled": false
+      }
+    ],
+    "security": {
+      "capabilities": ["main"],
+      "csp": "default-src 'none'; script-src 'self'; style-src 'self'; connect-src https://ipc.localhost; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+    }
+  },
+  "bundle": {
+    "active": false,
+    "icon": ["icons/icon.ico"]
+  }
+}

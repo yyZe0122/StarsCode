@@ -330,7 +330,7 @@ Core 通过 `StartTrackedWithCleanup` 启动全部自有 Git 命令，包括探�
 
 | 客户端 | IPC 版本 | 必需能力 | 可选能力 |
 | --- | --- | --- | --- |
-| Core TUI（含临时 TUI） | 1.7 | `tree`、`root_view` | `latest_root`、`list_roots`、`turn_selection`、`human_interactions`、`turn_handoff`、`root_history` |
+| Core TUI（含临时 TUI）、[Windows 桌面桥](#windows-桌面桥) | 1.7 | `tree`、`root_view` | `latest_root`、`list_roots`、`turn_selection`、`human_interactions`、`turn_handoff`、`root_history` |
 | `run`、`attach`、`cancel` 及临时 CLI | 1.6 | `tree`、`turn_selection`、`turn_rules`、`human_interactions`、`latest_root` | — |
 
 `hello` 提交必需和可选能力的并集。主版本不符时返回 `version_mismatch`，次版本过低或缺少任一必需能力时返回 `unsupported_command`，握手失败后不发业务帧。缺少可选能力时，TUI 仍可观察根树和发送不带显式选择的轮次。缺少 `root_history` 时保留节选与实时订阅。其他可选操作缺少所需能力时在发帧前提示 `unsupported_command`。[TUI 握手](../../cmd/starscode/tui.go) · [CLI 握手](../../cmd/starscode/turn_ipc.go) · [握手校验](../../internal/coreclient/client.go)
@@ -642,6 +642,21 @@ TUI 以 `root_view` 返回的 `head_seq` 为历史树头，从该序号发起订
 Windows 首个管道实例决定独占监听权。监听器先创建并登记后继实例，再交付或关闭旧句柄。每个实例拒绝远程接入，DACL 仅允许当前用户，强制标签按当前完整性级别禁止向上写入。客户端打开后在同一句柄上核对所有者和 DACL。双方在交换协议数据前分别核对对端进程主令牌的用户 SID、完整性和提升状态。身份校验范围为本地账户和令牌属性，同一 SID、完整性和提升状态下的程序可具有相同身份。[命名管道](../../internal/localipc/endpoint/pipe_windows.go)
 
 `DialOrLaunch` 仅在端点缺席时协调启动，同一进程内的同键调用共享一次启动尝试及 10 秒预算。就绪后每个调用独立建立连接。连接支持独立的读写截止时间，取消等待以 Windows 返回的实际 I/O 结果为准。[启动协调](../../internal/localipc/endpoint/launch.go) · [连接与截止时间](../../internal/localipc/endpoint/conn_windows.go)
+
+### Windows 桌面桥
+
+[桌面开发版](installation.md#windows-桌面连接页)的 TypeScript [连接页](../../desktop/ui/src/main.ts)只调用 `connection_state`，通过 `connection_changed` 接收状态。Rust 在发送 `hello` 前核对管道所有者、DACL 和服务端进程令牌。身份校验失败时停止连接，不启动新进程。每次连接都按[能力表](#本机-ipc-线协议)协商 IPC 1.7，以本次 `hello_ack` 为准。`latest_root` 仅显示协商结果。[端点与启动](../../desktop/src-tauri/src/endpoint.rs) · [握手校验](../../desktop/src-tauri/src/wire.rs)
+
+Tauri 2 仅授权 Windows `main` 窗口内的本地页面使用下列 14 个类型化应用命令。远程页面无授权。桥不开放通用 Shell、文件或环境变量读写、配置原文、管道句柄或任意 IPC 方法转发。轮次执行、审批与存储由 Go Core 负责。[原生窗口与命令注册](../../desktop/src-tauri/src/desktop.rs) · [命令清单](../../desktop/src-tauri/build.rs) · [窗口权限](../../desktop/src-tauri/capabilities/main.json) · [TypeScript 接口](../../desktop/ui/src/bridge.ts)
+
+| 桥接用途 | 命令 |
+| --- | --- |
+| 连接与根线程查询 | `connection_state`、`list_roots`、`root_view`、`root_history` |
+| 树订阅 | `subscribe_open`、`subscribe_applied`、`unsubscribe` |
+| 轮次控制与交接 | `start_turn`、`cancel_run`、`prepare_handoff`、`get_turn_handoff` |
+| 审批与提问 | `get_interaction`、`answer_approval`、`answer_question` |
+
+订阅从已应用的 `root_view.head_seq` 开始。调用方须先应用 `subscription_frame` 中的事件或快照，再用 `subscribe_applied` 在桥内确认。传输中断后，同一 Core 实例可从最后确认的序号续订。实例变化时旧订阅结束。启动轮次、取消轮次、应答审批和回答问题若因断连丢失回执，桥只在同一实例且能力仍满足时用原请求 ID 和参数重取一次。无法确认时返回带原请求 ID 的 `run_unresolved`。[Rust 桥](../../desktop/src-tauri/src/bridge.rs) · [连接与路由](../../desktop/src-tauri/src/client.rs)
 
 ## Linux 与 macOS 本机 IPC 端点
 

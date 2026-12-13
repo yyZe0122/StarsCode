@@ -77,6 +77,8 @@ Windows PowerShell：
 
 更新命令、安装目录和版本选择见[安装说明](docs/wiki/installation.md)。升级已有安装前，请先阅读[迁移说明](docs/wiki/installation.md#从旧版迁移)和对应版本的发布说明。
 
+**Windows 桌面开发版**目前只有[从源码构建的连接页](docs/wiki/installation.md#windows-桌面连接页)。将 `starscode.exe` 与 `starscode-desktop.exe` 放在同一目录，沿用已有的 `STARSCODE_HOME` 配置。窗口显示本机 Core 握手返回的 IPC 版本、实例 ID 和能力。成功连接后若 Core 退出，先用同一配置启动 TUI，再点“重新连接”。
+
 ## 快速开始
 
 1. 运行 `starscode config validate`，在 `STARSCODE_HOME` 补齐缺失模板。默认目录为 `~/.starscode`，Windows 对应 `$env:USERPROFILE\.starscode`。
@@ -211,7 +213,7 @@ CLI 在 stderr 打印启动收据中的树 ID `T` 和轮次 ID `R`。持久模�
 - [架构](docs/wiki/architecture.md)、[Provider 适配](docs/wiki/provider-protocols.md)、[会话存储](docs/wiki/database.md)
 - [贡献指南](CONTRIBUTING.md)、[发布流程](docs/release.md)
 
-Core TUI 协商 IPC 1.7，必需 `tree` 和 `root_view`，可选 `latest_root`、`list_roots`、`turn_selection`、`human_interactions`、`turn_handoff` 和 `root_history`。`run`、`attach`、`cancel` 和临时 CLI 使用 IPC 1.6，五项必需能力为 `tree`、`turn_selection`、`turn_rules`、`human_interactions` 和 `latest_root`。[本机 IPC 线协议](docs/wiki/architecture.md#本机-ipc-线协议) · [当前待办](docs/backlog/current.md)
+Core TUI 和 [Windows 桌面桥](docs/wiki/architecture.md#windows-桌面桥)协商 IPC 1.7，必需 `tree` 和 `root_view`，可选 `latest_root`、`list_roots`、`turn_selection`、`human_interactions`、`turn_handoff` 和 `root_history`。`run`、`attach`、`cancel` 和临时 CLI 使用 IPC 1.6，五项必需能力为 `tree`、`turn_selection`、`turn_rules`、`human_interactions` 和 `latest_root`。[本机 IPC 线协议](docs/wiki/architecture.md#本机-ipc-线协议) · [当前待办](docs/backlog/current.md)
 
 持久 TUI 和 CLI 会话都使用 `<config>/platform/v2/trees/` 下的树。`starscode paths` 输出中的 `sessions` 键指向该目录。Core 将 Native 模型上下文保存在 `<config>/platform/v2/native-sessions/` 下的私有 Store 中。已提交的 v2 轮次、交接和子任务按已发布的记录规则重放，移除 Driver 后仍可读取历史。[会话存储](docs/wiki/database.md)
 

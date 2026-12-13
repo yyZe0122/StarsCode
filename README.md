@@ -77,6 +77,8 @@ Windows PowerShell:
 
 See [installation](docs/wiki/installation.md) for updates, install locations and version selection. Before upgrading an existing installation, read the [migration instructions](docs/wiki/installation.md#从旧版迁移) and the version's release notes.
 
+**Windows desktop preview** — The [source build](docs/wiki/installation.md#windows-桌面连接页) currently provides a connection page only. Keep `starscode.exe` next to `starscode-desktop.exe` and use your existing `STARSCODE_HOME` configuration. The window shows the IPC version, instance ID and capabilities negotiated with the local Core. If Core exits after a successful connection, start the TUI with the same configuration, then click **重新连接** (Reconnect).
+
 ## Quick start
 
 1. Run `starscode config validate` to create missing templates in `STARSCODE_HOME`, which defaults to `~/.starscode` (`$env:USERPROFILE\.starscode` on Windows).
@@ -211,7 +213,7 @@ Double-click `docs/wiki/index.html` to read the wiki offline, or run `start-wiki
 - [Architecture](docs/wiki/architecture.md), [provider adapters](docs/wiki/provider-protocols.md) and [session storage](docs/wiki/database.md)
 - [Contributing](CONTRIBUTING.md) and [release process](docs/release.md)
 
-The Core TUI negotiates IPC 1.7 with required `tree` and `root_view` capabilities. It requests `latest_root`, `list_roots`, `turn_selection`, `human_interactions`, `turn_handoff` and `root_history` as optional capabilities. `run`, `attach`, `cancel` and the ephemeral CLI use IPC 1.6 and require all five capabilities `tree`, `turn_selection`, `turn_rules`, `human_interactions` and `latest_root`. [Local IPC protocol](docs/wiki/architecture.md#本机-ipc-线协议) · [Current backlog](docs/backlog/current.md)
+The Core TUI and the [Windows desktop bridge](docs/wiki/architecture.md#windows-桌面桥) negotiate IPC 1.7 with required `tree` and `root_view` capabilities. They request `latest_root`, `list_roots`, `turn_selection`, `human_interactions`, `turn_handoff` and `root_history` as optional capabilities. `run`, `attach`, `cancel` and the ephemeral CLI use IPC 1.6 and require all five capabilities `tree`, `turn_selection`, `turn_rules`, `human_interactions` and `latest_root`. [Local IPC protocol](docs/wiki/architecture.md#本机-ipc-线协议) · [Current backlog](docs/backlog/current.md)
 
 Persistent CLI and TUI sessions use trees under `<config>/platform/v2/trees/`. The `sessions` key in `starscode paths` points to this directory. Core keeps Native model context in its private store under `<config>/platform/v2/native-sessions/`. Committed v2 runs, handoffs and child tasks replay using the published record rules, so their history remains readable when a driver is removed. [Session storage](docs/wiki/database.md)
 

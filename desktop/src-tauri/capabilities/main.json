@@ -1,0 +1,23 @@
+{
+  "identifier": "main",
+  "description": "Core IPC for the bundled StarsCode page in the Windows main window.",
+  "platforms": ["windows"],
+  "local": true,
+  "windows": ["main"],
+  "permissions": [
+    "allow-connection-state",
+    "allow-list-roots",
+    "allow-root-view",
+    "allow-root-history",
+    "allow-subscribe-open",
+    "allow-subscribe-applied",
+    "allow-unsubscribe",
+    "allow-start-turn",
+    "allow-cancel-run",
+    "allow-get-interaction",
+    "allow-answer-approval",
+    "allow-answer-question",
+    "allow-prepare-handoff",
+    "allow-get-turn-handoff"
+  ]
+}

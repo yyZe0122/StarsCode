@@ -3,6 +3,14 @@ name = "starscode-desktop-bridge"
 version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
+default-run = "starscode-desktop"
+
+[[bin]]
+name = "starscode-desktop"
+path = "src/main.rs"
+
+[target.'cfg(windows)'.build-dependencies]
+tauri-build = { version = "2", features = [] }
 
 [dependencies]
 getrandom = "0.4"
@@ -13,6 +21,7 @@ tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "
 
 [target.'cfg(windows)'.dependencies]
 sha2 = "0.11"
+tauri = { version = "2", default-features = false, features = ["wry"] }
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Globalization",

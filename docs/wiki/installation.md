@@ -1,6 +1,6 @@
 # 安装与启动
 
-从 [Releases](https://github.com/yyZe0122/StarsCode/releases) 下载对应平台的包，核对同版本 `checksums.txt`，解压并把程序目录加入 `PATH`。入口只有 `starscode`（Windows 为 `starscode.exe`）。
+从 [Releases](https://github.com/yyZe0122/StarsCode/releases) 下载对应平台的包，核对同版本 `checksums.txt`，解压并把程序目录加入 `PATH`。以下发布包的入口是 `starscode`（Windows 为 `starscode.exe`）。
 
 | 平台 | 架构 | 包名（VERSION 不含 v） |
 | --- | --- | --- |
@@ -46,6 +46,32 @@ starscode version
 源码安装只提示 PATH。Unix 默认安装到 `~/.local/bin`，支持 `PREFIX` / `BINDIR`。Windows 支持 `-InstallDir` / `STARSCODE_INSTALL_DIR`，默认目录见下表。卸载保留配置目录及其中的会话数据。
 
 源码：[Makefile](../../Makefile)、[dev.ps1](../../scripts/dev.ps1)。
+
+### Windows 桌面连接页
+
+桌面开发版仅提供本机 Core 连接页。除 Go 1.26+ 外，还需 Rust（MSVC 工具链）、Visual Studio C++ 构建工具、Windows SDK、Node.js（`^20.19.0 || >=22.12.0`）和 npm。运行窗口需要 WebView2 Runtime。在仓库根目录打开 PowerShell，使用项目本地 Tauri 2 CLI 构建。以下命令不生成安装包。
+
+```powershell
+Push-Location desktop
+npm --prefix ui ci
+.\ui\node_modules\.bin\tauri.cmd build --no-bundle
+Pop-Location
+
+$env:CGO_ENABLED = '0'
+go build -trimpath -o desktop/src-tauri/target/release/starscode.exe ./cmd/starscode
+```
+
+默认输出目录为 `desktop/src-tauri/target/release/`。请将 `starscode-desktop.exe` 和 `starscode.exe` 放在一起，桌面程序不会从 `PATH` 查找 Core。
+
+桌面程序使用已有的 `STARSCODE_HOME` 目录（默认 `~/.starscode`）。按需启动 Core 还要求目录中有可读的 `agent.local.json` 或 `agent.json`，前者优先。没有配置时，先在输出目录运行 `.\starscode.exe config validate` 并按[首次启动](#首次启动)说明完成配置。
+
+在输出目录运行 `.\starscode-desktop.exe`。浏览器直接打开 HTML 无法连接 Core。
+
+- **首次连接**时，窗口先连接已有的本机 Core。仅在管道不存在时才尝试启动同目录的 `starscode.exe`。握手成功后显示 IPC 版本、实例 ID 和已协商能力。握手不检查模型凭据，也不调用模型。
+- **连接失败或断开**时，窗口显示“未连接”和错误信息。首次握手成功前，点“重新连接”仍可按需启动 Core。成功后，同一页面只重连已有端点。若提示 `not_running`，先用同一配置运行 `.\starscode.exe tui`，再点“重新连接”查看新的握手结果。
+- **关闭窗口**会释放连接和订阅，Core 中的活动轮次继续运行。
+
+[前端构建](../../desktop/ui/package.json) · [Tauri 配置](../../desktop/src-tauri/tauri.conf.json) · [Windows 桌面桥](architecture.md#windows-桌面桥)
 
 ## 下载发布包的安装器
 
