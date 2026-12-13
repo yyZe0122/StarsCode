@@ -67,6 +67,17 @@ impl Bridge {
         ))
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_fixture_core(
+        config_dir: &str,
+        executable: &std::path::Path,
+        pair: &crate::endpoint::FixtureCorePair,
+    ) -> BridgeResult<Self> {
+        let mut endpoint = Endpoint::resolve(config_dir)?;
+        endpoint.fixture_pair = Some(pair.clone());
+        Ok(Self::with_endpoint(endpoint, executable.to_owned()))
+    }
+
     fn with_endpoint(endpoint: Endpoint, executable: PathBuf) -> Self {
         let (state, _) = watch::channel(ConnectionState::Disconnected { error: None });
         Self {

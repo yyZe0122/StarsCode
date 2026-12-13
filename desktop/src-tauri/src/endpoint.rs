@@ -6,7 +6,8 @@ mod tests;
 
 use std::collections::HashMap;
 use std::fs::File;
-use std::io;
+use std::io::{self, Read};
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::{AsRawHandle, OwnedHandle};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -22,7 +23,8 @@ use windows_sys::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_PIPE_BUSY, ERROR_PRIVILEGE_NOT_HELD,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    FILE_FLAG_OVERLAPPED, FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_TYPE_DISK, FILE_WRITE_DATA,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_OVERLAPPED,
+    FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_READ, FILE_TYPE_DISK, FILE_WRITE_DATA,
     GetFileType, OPEN_EXISTING, READ_CONTROL, SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT,
     SYNCHRONIZE,
 };
@@ -36,11 +38,20 @@ const PIPE_PREFIX: &str = r"\\.\pipe\starscode-core-v1-";
 const DIAL_BUDGET: Duration = Duration::from_secs(5);
 const STARTUP_BUDGET: Duration = Duration::from_secs(10);
 
+#[cfg(test)]
+#[derive(Clone)]
+pub(crate) struct FixtureCorePair {
+    pub(crate) directory: PathBuf,
+    pub(crate) sha256: String,
+}
+
 pub(crate) struct Endpoint {
     key: String,
     name: Vec<u16>,
     directory: PathBuf,
     identity: Identity,
+    #[cfg(test)]
+    pub(crate) fixture_pair: Option<FixtureCorePair>,
 }
 
 impl Endpoint {
@@ -93,6 +104,8 @@ impl Endpoint {
             name,
             directory: directory.into(),
             identity,
+            #[cfg(test)]
+            fixture_pair: None,
         })
     }
 
@@ -196,19 +209,32 @@ impl Endpoint {
             Err(err) => return Err(err),
         }
         let directory = self.directory.clone();
-        let config = tokio::task::spawn_blocking(move || require_config(&directory));
-        timeout_at(deadline, config)
+        let path = executable.to_owned();
+        #[cfg(test)]
+        let fixture_pair = self.fixture_pair.clone();
+        let preflight = tokio::task::spawn_blocking(move || {
+            require_config(&directory)?;
+            verify_core(
+                &path,
+                #[cfg(test)]
+                fixture_pair,
+            )
+            .map_err(|err| {
+                BridgeError::local("startup_failed", format!("{}: {err}", path.display()))
+            })
+        });
+        let verified = timeout_at(deadline, preflight)
             .await
             .map_err(|_| startup_timeout())?
-            .map_err(|err| BridgeError::local("startup_failed", err.to_string()))??;
+            .map_err(|err| BridgeError::local("startup_failed", err.to_string()))?;
 
-        // Another application can win while the configuration file is inspected.
+        // Another application can win while we inspect the config and hash Core.
         match self.dial_until(deadline).await {
             Ok(_) => return Ok(()),
             Err(err) if err.code == "not_running" => {}
             Err(err) => return Err(err),
         }
-        if let Err(err) = launch(executable, &self.directory) {
+        if let Err(err) = launch(executable, &self.directory, verified?) {
             return match self.dial_until(deadline).await {
                 Ok(_) => Ok(()),
                 Err(probe) if probe.code == "not_running" => Err(err),
@@ -276,17 +302,56 @@ fn require_config(directory: &Path) -> BridgeResult<()> {
     ))
 }
 
-fn launch(executable: &Path, directory: &Path) -> BridgeResult<()> {
-    if !executable.is_absolute()
-        || !executable
-            .file_name()
-            .is_some_and(|name| name.eq_ignore_ascii_case("starscode.exe"))
-    {
-        return Err(BridgeError::local(
-            "startup_failed",
-            "Core executable must be an absolute path to starscode.exe",
+fn verify_core(
+    executable: &Path,
+    #[cfg(test)] fixture_pair: Option<FixtureCorePair>,
+) -> io::Result<File> {
+    #[cfg(test)]
+    if let Some(pair) = fixture_pair {
+        return verify_paired_core(executable, &pair.directory, &pair.sha256);
+    }
+    let expected = option_env!("STARSCODE_CORE_SHA256")
+        .ok_or_else(|| io::Error::other("this desktop build has no paired Core SHA-256"))?;
+    let mut directory = std::env::current_exe()?;
+    directory.pop();
+    verify_paired_core(executable, &directory, expected)
+}
+
+fn verify_paired_core(executable: &Path, directory: &Path, expected: &str) -> io::Result<File> {
+    if executable != directory.join("starscode.exe") {
+        return Err(io::Error::other(
+            "Core must be next to the desktop executable",
         ));
     }
+
+    // Hold the checked file open without write/delete sharing through CreateProcess.
+    let mut file = File::options()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(executable)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(io::Error::other("Core must be a regular file"));
+    }
+    let mut hash = Sha256::new();
+    let mut buffer = [0; 64 * 1024];
+    loop {
+        let n = file.read(&mut buffer)?;
+        if n == 0 {
+            break;
+        }
+        hash.update(&buffer[..n]);
+    }
+    if lower_hex(&hash.finalize()) != expected {
+        return Err(io::Error::other(format!(
+            "Core SHA-256 mismatch, expected {expected} for this desktop build"
+        )));
+    }
+    Ok(file)
+}
+
+fn launch(executable: &Path, directory: &Path, _verified: File) -> BridgeResult<()> {
     Command::new(executable)
         .args(["core", "serve", "--config-dir"])
         .arg(directory)

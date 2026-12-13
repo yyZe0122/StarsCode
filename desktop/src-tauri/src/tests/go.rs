@@ -1,9 +1,11 @@
 use super::*;
+use crate::endpoint::FixtureCorePair;
 use crate::{
     ApprovalDecision, ApprovalParams, Capability, InteractionKind, InteractionParams,
     QuestionParams, RootHistoryParams, RootView, RunState, Sequence, SubscribeParams,
     SubscriptionFrame, SubscriptionMode,
 };
+use sha2::{Digest, Sha256};
 use std::fs;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::os::windows::process::CommandExt;
@@ -283,6 +285,10 @@ async fn verify_go_framing(
 async fn real_go_core_cold_election_framing_snapshot_history_and_write_receipts() {
     let build = tempfile::tempdir().unwrap();
     let executable = compile_go(build.path(), "starscode.exe", "./cmd/starscode");
+    let pair = FixtureCorePair {
+        directory: build.path().to_owned(),
+        sha256: wire::types::lower_hex(&Sha256::digest(fs::read(&executable).unwrap())),
+    };
     let config = Fixture::new();
     let workspace = Fixture::new();
     let provider = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
@@ -308,8 +314,8 @@ async fn real_go_core_cold_election_framing_snapshot_history_and_write_receipts(
         linked.status.success(),
         "create fixture junction: {linked:?}"
     );
-    let a = Bridge::with_config_directory(path, executable.clone()).unwrap();
-    let b = Bridge::with_config_directory(junction.to_str().unwrap(), executable.clone()).unwrap();
+    let a = Bridge::with_fixture_core(path, &executable, &pair).unwrap();
+    let b = Bridge::with_fixture_core(junction.to_str().unwrap(), &executable, &pair).unwrap();
     let competing_client = tokio::task::spawn_blocking({
         let executable = executable.clone();
         let config = junction.clone();
@@ -489,10 +495,10 @@ async fn real_go_core_cold_election_framing_snapshot_history_and_write_receipts(
     assert_eq!(listed.roots.len(), 1);
     assert_eq!(listed.roots[0].root_id, target.tree_id);
 
-    recover_real_approval(&executable).await;
+    recover_real_approval(&executable, &pair).await;
 }
 
-async fn recover_real_approval(executable: &Path) {
+async fn recover_real_approval(executable: &Path, pair: &FixtureCorePair) {
     // Go requires official driver installations and isolated auth roots to live
     // outside both Git and the system Temp directory. Use a disposable sibling
     // exactly as the Go Core's own native Codex fixture does.
@@ -533,7 +539,7 @@ async fn recover_real_approval(executable: &Path) {
 
     let config = config.to_str().unwrap();
     let endpoint = Endpoint::resolve(config).unwrap();
-    let bridge = Bridge::with_config_directory(config, executable.to_owned()).unwrap();
+    let bridge = Bridge::with_fixture_core(config, executable, pair).unwrap();
     within(bridge.connect()).await.unwrap();
     let _core = CoreProcess::verified(
         endpoint.dial().await.unwrap().fixture_server_pid(),
