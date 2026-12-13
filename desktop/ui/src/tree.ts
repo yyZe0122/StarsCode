@@ -1,4 +1,4 @@
-import type { Pending, RootView, TreeNode } from "./types";
+import type { RootView, TreeNode } from "./types";
 
 const states: Record<string, string> = {
   admitted: "已准入",
@@ -18,9 +18,6 @@ export function showState(element: HTMLElement, state: string) {
 
 const tasks = document.querySelector("#tasks")!;
 const taskCount = document.querySelector("#task-count")!;
-const pending = document.querySelector<HTMLElement>("#pending")!;
-const pendingCount = document.querySelector("#pending-count")!;
-const items = document.querySelector("#items")!;
 const branches = new Map<string, ReturnType<typeof addTask>>();
 
 function addTask(node: TreeNode) {
@@ -46,24 +43,10 @@ function addTask(node: TreeNode) {
   return { item, children, state };
 }
 
-function pendingItem(entry: Pending) {
-  const item = document.createElement("li");
-  const task = document.createElement("code");
-  task.textContent = entry.task_id;
-  item.append(entry.kind === "approval" ? "待审批" : "待回答", ` #${entry.id}`, task);
-  return item;
-}
-
 export function renderTree(root: RootView, previous: RootView | null) {
   if (root.run_id !== previous?.run_id || root.tree_id !== previous.tree_id) {
     branches.clear();
     tasks.replaceChildren();
-  }
-  // Pending items stay visible even when their ancestors are collapsed.
-  if (root.pending !== previous?.pending) {
-    pending.hidden = !root.pending.length;
-    pendingCount.textContent = String(root.pending.length);
-    items.replaceChildren(...root.pending.map(pendingItem));
   }
   if (root.tree_state === previous?.tree_state) return;
 

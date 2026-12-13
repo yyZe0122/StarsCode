@@ -1,0 +1,69 @@
+#thread #pending { color: inherit; }
+#pending > h3, #pending > p, #items li > button { color: var(--warn); }
+#pending > p { margin-bottom: 0.5rem; }
+#items li { display: block; }
+#items li > button {
+  width: 100%;
+  justify-content: flex-start;
+  flex-wrap: wrap;
+  text-align: left;
+  gap: 0.25rem 0.625rem;
+  border-color: transparent;
+  background: transparent;
+}
+#items li > button::before { content: "+"; font: 1rem Consolas, monospace; }
+#items li > button[aria-expanded="true"]::before { content: "−"; }
+#items li > button[aria-expanded="true"] { background: var(--tint); color: var(--accent); }
+#items li > button:disabled { opacity: 1; }
+#items li > button:disabled::before { content: none; }
+#items code { min-width: 0; }
+
+.interaction-body {
+  margin-block: 0.375rem 0.625rem;
+  padding: 0.875rem;
+  border-radius: 0.5rem;
+  background: var(--surface);
+}
+.interaction-body fieldset { min-width: 0; padding: 0; border: 0; margin: 0; }
+.interaction-body legend { padding: 0; font-weight: 600; }
+.interaction-body fieldset > * + *, .interaction-body > button { margin-top: 0.625rem; }
+.interaction-body p, .interaction-choice span, .interaction-receipt p {
+  white-space: pre-wrap;
+  unicode-bidi: plaintext;
+}
+.interaction-body [role="status"]:not(:empty) { color: var(--warn); margin-block: 0.375rem; }
+.interaction-body .interaction-path, .interaction-body .line span {
+  color: var(--muted);
+  font-size: 0.8125rem;
+}
+.interaction-text { border-left: 2px solid var(--line); padding-left: 0.75rem; }
+.interaction-body label { font-weight: 500; }
+.interaction-choice { display: flex; gap: 0.625rem; align-items: baseline; cursor: pointer; }
+.interaction-choice input {
+  flex: none;
+  margin: 0;
+  min-height: 0;
+  accent-color: var(--accent);
+}
+.interaction-body textarea {
+  display: block;
+  width: 100%;
+  resize: vertical;
+  min-height: 4rem;
+  padding: 0.5rem 0.625rem;
+  margin-top: 0.375rem;
+  color: inherit;
+  background: var(--surface);
+  font: inherit;
+  border: 1px solid var(--line);
+  border-radius: 0.5rem;
+}
+.interaction-receipt {
+  max-width: 72rem;
+  margin: 0 auto 1rem;
+  padding: 0.875rem 1rem;
+  border-radius: 0.625rem;
+  color: var(--warn);
+  background: var(--note);
+}
+.interaction-receipt button { margin-top: 0.625rem; }

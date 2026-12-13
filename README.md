@@ -89,7 +89,13 @@ Open a workspace, type a task and press `Ctrl+Enter` to [start a thread or send 
 
 With `turn_selection`, you can enter a full `provider/model` under **下一轮选择** (Next turn settings). Switching backends or changing a Codex or Claude instance or model also requires `turn_handoff`. In that case, `Ctrl+Enter` opens a [handoff preview](docs/wiki/installation.md#预览与确认交接). If you edit the summary, click **重新准备** (Prepare again). Review it and click **确认交接并发送** (Confirm and send). Check delivery under **交接详情** (Handoff details). ACP does not support handoffs.
 
-Switching threads, clicking **新建草稿** (New draft) or closing the window leaves the active turn running. [Confirming cancellation](docs/wiki/installation.md#取消与结果核实) targets the entire active turn even when viewing older output. If the outcome of a send or cancellation is unknown, verify it before trying again. Use the [TUI](docs/wiki/usage.md#tui-操作) to review approvals and answer questions.
+Switching threads, clicking **新建草稿** (New draft) or closing the window leaves the active turn running. [Confirming cancellation](docs/wiki/installation.md#取消与结果核实) targets the entire active turn even when viewing older output. If the outcome of a send or cancellation is unknown, verify it before trying again.
+
+Under **待处理** (Pending), [review approvals and answer questions](docs/wiki/installation.md#处理审批与提问) one at a time. These items belong to the active turn even while you read older output. Expand a card and check the item ID and task path. For approvals, review the summary and effects, then click **允许本次** (Allow once) or **拒绝** (Deny).
+
+For questions, select one or more options as indicated or type your own answer. Typed text takes precedence. Multiple selections are joined in the order shown, separated by a semicolon and a space. The final answer must be 1–8,192 bytes of UTF-8 text.
+
+Pending items are read-only while disconnected or without `human_interactions`. If another client answers first, the card disappears. If the outcome is unknown, keep the request ID and check whether the item is still pending. Use **重新核实** (Check again) if available. Avoid duplicate submissions.
 
 ## Quick start
 

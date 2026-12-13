@@ -1,4 +1,5 @@
 import { createComposer } from "./composer";
+import { createInteractions } from "./interactions";
 import { RootOutput } from "./output";
 import { ThreadSession } from "./session";
 import { renderTree, showState } from "./tree";
@@ -35,6 +36,7 @@ function message(id: string, text: string) {
 const session = new ThreadSession(render);
 const output = new RootOutput(session);
 const updateComposer = createComposer(session);
+const updateInteractions = createInteractions(session);
 const workspace = element<HTMLInputElement>("workspace");
 const treeInput = element<HTMLInputElement>("tree-input");
 const workspaceForm = element<HTMLFormElement>("workspace-form");
@@ -178,6 +180,7 @@ function render(event?: TreeEvent) {
   if (root) renderThread(root);
   output.render(event);
   updateComposer();
+  updateInteractions();
   previous = root;
 }
 
