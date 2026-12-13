@@ -54,11 +54,12 @@ func (e *Engine) skills(workspace string, worktree *os.Root) (*skillcatalog.Cata
 		var err error
 		project, err = env.FilePath(filepath.Join(".starscode", "skills"))
 		if err != nil {
-			catalog, diagnostics := skillcatalog.Discover(roots)
+			catalog, diagnostics := skillcatalog.DiscoverWithObserver(roots, e.observeScan)
 			return catalog, append(diagnostics, skillcatalog.Diagnostic{Path: ".starscode/skills", Err: err})
 		}
 	}
-	return skillcatalog.Discover(append(roots, skillcatalog.Root{Path: project, Source: skillcatalog.SourceProject}))
+	roots = append(roots, skillcatalog.Root{Path: project, Source: skillcatalog.SourceProject})
+	return skillcatalog.DiscoverWithObserver(roots, e.observeScan)
 }
 
 func expandSkill(catalog *skillcatalog.Catalog, command, id string) (string, error) {

@@ -1,6 +1,7 @@
 package agentenv
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -17,7 +18,28 @@ type executableFile struct {
 	shebang []string
 }
 
+// Keep the launch diagnostic unchanged, but distinguish an empty search
+// from an installation rejected by the executable checks.
+type noInstallation struct{ rejected bool }
+
+func (noInstallation) Error() string { return "no executable installation found on verified PATH" }
+
+func missingExecutable(err error) bool {
+	switch e := err.(type) {
+	case noInstallation:
+		return !e.rejected
+	case *os.PathError:
+		// Interpreter failures are wrapped and describe an existing script.
+		return errors.Is(e, os.ErrNotExist)
+	}
+	return false
+}
+
 func locateExecutable(program string, blocked []string, verifyNative func(string) error) (string, string, error) {
+	return locateExecutableContext(context.Background(), program, blocked, verifyNative)
+}
+
+func locateExecutableContext(ctx context.Context, program string, blocked []string, verifyNative func(string) error) (string, string, error) {
 	absolute := filepath.IsAbs(program)
 	var explicit executableFile
 	if absolute {
@@ -43,7 +65,11 @@ func locateExecutable(program string, blocked []string, verifyNative func(string
 	}
 	var directories []string
 	var candidates []pathCandidate
+	var lastErr error = noInstallation{}
 	for _, entry := range filepath.SplitList(startupPATH) {
+		if err := ctx.Err(); err != nil {
+			return "", "", err
+		}
 		if !filepath.IsAbs(entry) || forbiddenProgramPath(entry, blocked) != nil {
 			continue
 		}
@@ -58,6 +84,7 @@ func locateExecutable(program string, blocked []string, verifyNative func(string
 			candidate, err := checkExecutable(filepath.Join(real, program), blocked)
 			if err != nil && !errors.Is(err, os.ErrNotExist) {
 				// Keep a rejected candidate off the child's own search path too.
+				lastErr = noInstallation{rejected: true}
 				continue
 			}
 			if err == nil {
@@ -75,16 +102,18 @@ func locateExecutable(program string, blocked []string, verifyNative func(string
 			}
 			directories = append(directories, parent)
 		}
-		if err := explicit.checkInterpreter(directories, blocked); err != nil {
+		if err := explicit.checkInterpreter(ctx, directories, blocked); err != nil {
 			return "", "", err
 		}
 		return strings.Join(directories, string(os.PathListSeparator)), explicit.path, nil
 	}
 	// An env shebang must be checked after unusable installations have been
 	// removed from the PATH that the child will actually receive.
-	lastErr := errors.New("no executable installation found on verified PATH")
 	for _, candidate := range candidates {
-		if err := candidate.file.checkInterpreter(directories, blocked); err != nil {
+		if err := ctx.Err(); err != nil {
+			return "", "", err
+		}
+		if err := candidate.file.checkInterpreter(ctx, directories, blocked); err != nil {
 			lastErr = err
 			directories = slices.DeleteFunc(directories, func(dir string) bool { return dir == candidate.dir })
 			continue
@@ -128,7 +157,7 @@ func checkExecutable(path string, blocked []string) (executableFile, error) {
 	return executableFile{path: real, shebang: shebang}, nil
 }
 
-func (file executableFile) checkInterpreter(directories, blocked []string) error {
+func (file executableFile) checkInterpreter(ctx context.Context, directories, blocked []string) error {
 	if len(file.shebang) == 0 {
 		return nil
 	}
@@ -149,6 +178,9 @@ func (file executableFile) checkInterpreter(directories, blocked []string) error
 		return errors.New("env shebang requires a simple interpreter name, optionally preceded by -S")
 	}
 	for _, dir := range directories {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		_, err := checkNativeInterpreter(filepath.Join(dir, args[0]), blocked)
 		if errors.Is(err, os.ErrNotExist) {
 			continue

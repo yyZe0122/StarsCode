@@ -35,6 +35,7 @@ type streamFrame struct {
 	Subtype         string            `json:"subtype"`
 	IsError         *bool             `json:"is_error"`
 	TerminalReason  string            `json:"terminal_reason"`
+	Result          json.RawMessage   `json:"result"`
 	Usage           json.RawMessage   `json:"usage"`
 	PermissionMode  string            `json:"permissionMode"`
 	Tools           []string          `json:"tools"`
@@ -81,14 +82,14 @@ type hookCallback struct {
 	} `json:"input"`
 }
 
-func bindSession(work, startup context.Context, cmd *exec.Cmd, ref, cwd, source string, rules driver.RuleBundle, taskRegistered bool) (*Handle, error) {
+func bindSession(work, startup context.Context, cmd *exec.Cmd, ref, cwd, source string, rules driver.RuleBundle, taskRegistered, workflowStar bool) (*Handle, error) {
 	p, err := startManaged(cmd)
 	if err != nil {
 		return nil, err
 	}
 	h := newHandle(work, p, ref)
 	h.workspace, h.rules, h.resuming = cwd, rules, source == "resume"
-	h.taskRegistered = taskRegistered
+	h.taskRegistered, h.workflowStar = taskRegistered, workflowStar
 	frames, bound := make(chan streamFrame), make(chan struct{})
 	go h.readStdout(frames, bound)
 	if err := h.initialize(startup, frames, cwd, source); err != nil {

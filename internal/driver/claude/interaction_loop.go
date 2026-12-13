@@ -180,7 +180,7 @@ func (h *Handle) receiveTurn(ctx context.Context, turn *turnProjection, opts dri
 	}()
 	publish := turn.publish
 	emit := func(event driver.Event) {
-		if event.Type == "delta" {
+		if event.Type == "delta" && !turn.workflowPlanet {
 			turn.text.WriteString(event.Text)
 		}
 		if publish != nil {

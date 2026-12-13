@@ -26,7 +26,7 @@ func (h *Handle) mcpInteraction(ctx context.Context, turn *turnProjection, state
 		job.mcpID = m.ID
 		job.deadline = taskDeadline(frame.receivedAt, state.taskTimeout)
 	}
-	if reply := m.discoveryResponse(frame.RequestID); reply != nil {
+	if reply := m.discoveryResponse(frame.RequestID, h.workflowStar); reply != nil {
 		job.reply = reply
 		return job, nil
 	}
@@ -67,14 +67,13 @@ func (h *Handle) mcpInteraction(ctx context.Context, turn *turnProjection, state
 		job.reply = taskReply(frame.RequestID, m.ID, driver.TaskResult{Err: driver.PermissionUnsupported})
 		return job, nil
 	}
-	args, err := driver.ParseTaskArguments(rawArgs)
+	work, err := driver.ParseHostedTask(rawArgs, h.workflowStar)
 	if err != nil {
 		job.reply = taskReply(frame.RequestID, m.ID, driver.TaskResult{Err: driver.InvalidSelection})
 		return job, nil
 	}
-	job.task = &taskInvocation{id: m.ID, work: driver.TaskWork{
-		Spec: args.Spec(), Prompt: args.Prompt, Deadline: job.deadline,
-	}}
+	work.Deadline = job.deadline
+	job.task = &taskInvocation{id: m.ID, work: work}
 	return job, nil
 }
 

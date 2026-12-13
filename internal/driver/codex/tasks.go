@@ -17,10 +17,14 @@ const (
 )
 
 var taskToolDefinition = json.RawMessage(`[{"type":"function","name":"task","deferLoading":false,
-"description":"Delegate separable work to a StarsCode child. Set model to a full provider/model reference or omit it for the default. Use the returned task_id to continue that child.",
+"description":"Delegate separable work to a StarsCode child. Without a profile, set model to a full provider/model reference or omit it for the default. Use the returned task_id to continue that child.",
 "inputSchema":{"type":"object","required":["prompt"],"additionalProperties":false,"properties":{
 "prompt":{"type":"string","minLength":1,"pattern":"\\S"},"kind":{"type":"string"},"model":{"type":"string"},
+"profile_ref":` + driver.TaskProfileRefSchema + `,
 "task_id":{"type":"string"},"independent":{"type":"boolean"},"worktree":{"type":"boolean"}}}}]`)
+
+var workflowTaskToolDefinition = json.RawMessage(`[{"type":"function","name":"task","deferLoading":false,
+"description":"` + driver.WorkflowTaskDescription + `","inputSchema":` + driver.WorkflowTaskSchema + `}]`)
 
 func (h *Handle) taskInteraction(turn *turnProjection, req serverInteraction, tasks driver.TaskHooks) (serverInteraction, error) {
 	var call struct {
@@ -33,7 +37,8 @@ func (h *Handle) taskInteraction(turn *turnProjection, req serverInteraction, ta
 	if json.Unmarshal(req.message.Params, &call) != nil || call.Tool != "task" || call.CallID == "" {
 		return req, errUnsupportedRequest
 	}
-	if !h.taskRegistered || h.permission&driver.Task == 0 || tasks.Dispatch == nil || call.ThreadID != h.ref || call.TurnID != turn.turnID ||
+	if !h.taskRegistered || h.permission&driver.Task == 0 || tasks.Dispatch == nil || h.workflowStar != tasks.WorkflowStar ||
+		call.ThreadID != h.ref || call.TurnID != turn.turnID ||
 		!validItemID(call.CallID) || (call.Namespace != nil && string(call.Namespace) != "null") {
 		return req, errors.New("Codex sent an unauthorized or misbound task request")
 	}
@@ -43,13 +48,14 @@ func (h *Handle) taskInteraction(turn *turnProjection, req serverInteraction, ta
 	}
 	req.identity = requestIdentity{method: taskCall, item: call.CallID}
 	req.verify = func() bool { return !item.finished }
-	args, err := driver.ParseTaskArguments(call.Arguments)
+	work, err := driver.ParseHostedTask(call.Arguments, h.workflowStar)
 	if err == nil {
 		timeout := taskToolTimeout
 		if tasks.ToolTimeout > 0 {
 			timeout = min(timeout, tasks.ToolTimeout)
 		}
-		req.task = &driver.TaskWork{Spec: args.Spec(), Prompt: args.Prompt, Deadline: time.Now().Add(timeout)}
+		work.Deadline = time.Now().Add(timeout)
+		req.task = &work
 	}
 	return req, nil
 }

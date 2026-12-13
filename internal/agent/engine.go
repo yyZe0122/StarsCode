@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
+	"github.com/yyZe0122/starscode/v2/internal/injectscan"
 	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
 	"github.com/yyZe0122/starscode/v2/internal/providers"
 	"github.com/yyZe0122/starscode/v2/internal/session"
@@ -21,7 +22,10 @@ import (
 )
 
 type Engine struct {
-	snapshot     *providerconfig.Snapshot
+	snapshot       *providerconfig.Snapshot
+	observeScan    injectscan.Observer
+	observeReclaim func(scope string, cleanupFailed bool)
+
 	life         context.Context
 	cancel       context.CancelFunc
 	runs         map[*runLifetime]struct{}
@@ -65,6 +69,10 @@ type RunOptions struct {
 	Ask   func(context.Context, Question) (string, error)
 	Inbox <-chan string
 
+	Media          *providerapi.MediaRef
+	ReadMedia      func(context.Context, providerapi.MediaRef) ([]byte, error)
+	WriteImage     func(context.Context, []byte) (providerapi.MediaRef, error)
+	WorkflowPlanet bool
 	Selection      *driver.Selection
 	Tasks          driver.TaskHooks
 	Rules          *driver.RuleBundle
@@ -79,9 +87,13 @@ type RunOptions struct {
 }
 
 type OpenOptions struct {
-	Ephemeral  bool
-	Snapshot   *providerconfig.Snapshot
-	SessionDir string
+	Ephemeral   bool
+	Snapshot    *providerconfig.Snapshot
+	SessionDir  string
+	ObserveScan injectscan.Observer
+
+	// ObserveReclaim may run concurrently during shell or stdio MCP teardown and must not block.
+	ObserveReclaim func(scope string, cleanupFailed bool)
 }
 
 func (o RunOptions) emit(e Event) {
@@ -121,7 +133,12 @@ func Open(ctx context.Context, configDir, workspace string, options OpenOptions)
 			cancel()
 		}
 	}()
-	e := &Engine{Config: config, ConfigDir: dir, Workspace: workspace, Main: main, Roles: snapshot.Roles, taskRoles: snapshot.TaskRoles(), mcp: snapshot.MCP, providers: map[string]binding{}, snapshot: snapshot, life: life, cancel: cancel, mcpClients: map[string]*mcpConnection{}}
+	e := &Engine{
+		Config: config, ConfigDir: dir, Workspace: workspace, Main: main, Roles: snapshot.Roles,
+		taskRoles: snapshot.TaskRoles(), mcp: snapshot.MCP, providers: map[string]binding{},
+		snapshot: snapshot, observeScan: options.ObserveScan, observeReclaim: options.ObserveReclaim,
+		life: life, cancel: cancel, mcpClients: map[string]*mcpConnection{},
+	}
 	if options.Snapshot == nil {
 		if _, err := e.resolve(main); err != nil {
 			return nil, err
@@ -237,6 +254,10 @@ func (e *Engine) resolve(ref string) (binding, error) {
 		return binding{}, err
 	}
 	return e.bindModel(*resolved)
+}
+
+func (e *Engine) resolveRules(workspace string, selected driver.Selection) (driver.RuleBundle, error) {
+	return providerconfig.ResolveRulesWithObserver(e.ConfigDir, workspace, selected, e.observeScan)
 }
 
 // PrepareModel validates the chosen adapter locally and caches it for Run.

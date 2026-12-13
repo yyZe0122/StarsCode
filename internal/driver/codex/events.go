@@ -15,6 +15,7 @@ type itemNotice struct {
 	ID        string            `json:"id"`
 	Type      string            `json:"type"`
 	Text      string            `json:"text"`
+	Phase     json.RawMessage   `json:"phase"`
 	Summary   []string          `json:"summary"`
 	Status    string            `json:"status"`
 	Source    string            `json:"source"`
@@ -78,6 +79,9 @@ func (p *turnProjection) project(message rpcMessage) (bool, error) {
 	case "turn/completed":
 		switch n.Turn.Status {
 		case "completed":
+			if p.workflowPlanet && p.final == "" {
+				return true, errors.New("Codex turn lacks a complete final answer")
+			}
 			return true, nil
 		case "failed":
 			return true, errors.New("Codex turn failed")
@@ -128,6 +132,13 @@ func (p *turnProjection) item(id, kind string) (*projectedItem, error) {
 	if !exists {
 		item = &projectedItem{kind: kind}
 		p.items[id] = item
+		if p.workflowPlanet {
+			// Later work invalidates an earlier answer, even if the new message never completes.
+			p.final = ""
+			if kind == "agentMessage" {
+				p.finalItem = item
+			}
+		}
 		if name := toolName(kind); name != "" {
 			p.emit(driver.Event{Type: "tool_start", Tool: name})
 		}
@@ -149,6 +160,14 @@ func (p *turnProjection) lifecycle(n itemNotice, done bool) error {
 	if n.Type == "agentMessage" && len(n.Questions) != 0 {
 		item.silent = true
 	}
+	if item == p.finalItem {
+		// An explicit non-final phase at either boundary disqualifies this message.
+		switch string(n.Phase) {
+		case "", "null", `"final_answer"`:
+		default:
+			p.finalItem = nil
+		}
+	}
 	if !done {
 		return item.bindTargets(n)
 	}
@@ -158,6 +177,9 @@ func (p *turnProjection) lifecycle(n itemNotice, done bool) error {
 	case "agentMessage":
 		if !item.silent {
 			err = p.finishText(item, 0, n.Text)
+			if err == nil && item == p.finalItem {
+				p.final = n.Text
+			}
 		}
 	case "reasoning":
 		for index, text := range n.Summary {
@@ -248,7 +270,9 @@ func (p *turnProjection) finishText(item *projectedItem, index int, full string)
 
 func (p *turnProjection) emitItemText(kind, text string) {
 	if kind == "agentMessage" {
-		p.text.WriteString(text)
+		if !p.workflowPlanet {
+			p.text.WriteString(text)
+		}
 		p.emitText("delta", "", text)
 	} else {
 		p.emitText("thinking", "", text)

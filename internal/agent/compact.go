@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -43,7 +44,7 @@ func (e *Engine) Compact(ctx context.Context, id, focus string) (err error) {
 	if err != nil {
 		return err
 	}
-	_, err = e.compact(ctx, &s, token, records, focus, RunOptions{}, nil)
+	_, err = e.compact(ctx, &s, token, replayRecords(records, false, 0), focus, RunOptions{}, nil)
 	return err
 }
 
@@ -76,7 +77,9 @@ func (e *Engine) compactWithTail(ctx context.Context, s *session.Session, token 
 		return false, nil
 	}
 	var nativeErr error
-	if main.config.NativeCompaction {
+	// Native compaction replaces the entire window. Only a text summary can
+	// advance the anchor without consuming the first pending attachment.
+	if main.config.NativeCompaction && !slices.ContainsFunc(records, func(r session.Record) bool { return r.Message.Blocks != nil }) {
 		requestCtx, cancel := context.WithTimeout(ctx, compactionTimeout)
 		defer cancel()
 		summary, replay, err := e.compactNative(requestCtx, *s, records, main, focus, options, budget)

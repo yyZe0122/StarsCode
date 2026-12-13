@@ -106,6 +106,7 @@ type Handle struct {
 	ref                  string
 	workspace            string
 	taskRegistered       bool
+	workflowStar         bool
 	taskApprovalRequired bool
 	initTools            atomic.Pointer[reportedTools]
 	rules                driver.RuleBundle

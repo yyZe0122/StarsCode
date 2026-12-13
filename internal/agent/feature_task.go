@@ -20,6 +20,7 @@ func NativeCapabilities() driver.Capabilities {
 	return driver.Capabilities{
 		Modes: []driver.Mode{driver.Agent, driver.Plan}, Effects: driver.AllEffects,
 		StrictPlan: true, NativeResume: true,
+		ImageInput: true, ImageOutput: true, VideoInput: true,
 	}
 }
 
@@ -30,10 +31,46 @@ type hostedTaskPlan struct {
 	work   driver.TaskWork
 }
 
+func (p *hostedTaskPlan) ready() bool {
+	return p.work.Run != nil || p.work.Workflow != nil
+}
+
 type hostedTaskKey struct{}
 
 func (e *Engine) registerTask(r *tools.Registry, s session.Session, options RunOptions, budget *runBudget) {
 	if !e.Config.TaskEnabled() {
+		return
+	}
+	if options.Tasks.WorkflowStar {
+		if options.Tasks.Dispatch == nil {
+			return
+		}
+		r.Register(tools.Tool{
+			Name: "task", ReadOnly: true, RootOnly: true, Effects: driver.Task,
+			Description: driver.WorkflowTaskDescription, Schema: json.RawMessage(driver.WorkflowTaskSchema),
+			Handler: func(ctx context.Context, _ tools.Env, raw json.RawMessage) (any, error) {
+				plan, ok := ctx.Value(hostedTaskKey{}).(*hostedTaskPlan)
+				if !ok {
+					return nil, errors.New("hosted task requires a batch")
+				}
+				action, err := driver.ParseWorkflowAction(raw)
+				if err != nil {
+					return nil, err
+				}
+				plan.work.Workflow = action
+				plan.work.Deadline, _ = ctx.Deadline()
+				if action.Action == "step" {
+					plan.work.RunWorkflow = func(ctx context.Context, node driver.AdmittedNode, prompt string, create bool, turn driver.TurnOptions) (string, error) {
+						req := taskRequest{Prompt: prompt}
+						if !create {
+							req.ID = node.TaskID
+						}
+						return e.runHostedTask(ctx, plan.parent, s.Workspace, node, req, nil, options, turn, budget)
+					}
+				}
+				return tools.Result{}, nil
+			},
+		})
 		return
 	}
 	roles := []string{driver.RoleGeneral, driver.RoleExplore}
@@ -42,12 +79,15 @@ func (e *Engine) registerTask(r *tools.Registry, s session.Session, options RunO
 	}
 	roles = append(roles, e.taskRoles...)
 	roleEnum, _ := json.Marshal(roles)
-	schema := `{"prompt":{"type":"string"},"kind":{"type":"string","enum":` + string(roleEnum) + `},"model":{"type":"string","description":"Full provider/model reference for a new child"},"task_id":{"type":"string"},"independent":{"type":"boolean"},"worktree":{"type":"boolean","description":"Request a retained worktree for a new child in persistent Core. Omit when continuing a child to reuse its binding."}}`
 	hosted := options.Tasks.Dispatch != nil
+	profileProperty := ""
 	description := "Use a leaf child for substantial separable work. Explore is always read-only. Set independent=true only when there are no dependencies or overlapping write paths with siblings. At most two independent tasks run together. The parent integrates and verifies results. Supply the returned task_id to continue an existing child. Children inherit plan restrictions."
 	if hosted {
+		// Registry.Execute rejects undeclared arguments on the unhosted path.
+		profileProperty = `,"profile_ref":` + driver.TaskProfileRefSchema
 		description = "Delegate substantial separable work. Explore is always read-only. Set independent=true only when there are no dependencies or overlapping write paths with siblings. The parent integrates and verifies results. Supply the returned task_id to continue an existing child. Children inherit plan restrictions."
 	}
+	schema := `{"prompt":{"type":"string"},"kind":{"type":"string","enum":` + string(roleEnum) + `},"model":{"type":"string","description":"Full provider/model reference for a new child"},"task_id":{"type":"string"},"independent":{"type":"boolean"},"worktree":{"type":"boolean","description":"Request a retained worktree for a new child in persistent Core. Omit when continuing a child to reuse its binding."}` + profileProperty + `}`
 	r.Register(tools.Tool{Name: "task", ReadOnly: true, RootOnly: !hosted, Effects: driver.Task, Description: description, Schema: tools.Schema(schema, "prompt"), Handler: func(ctx context.Context, env tools.Env, raw json.RawMessage) (any, error) {
 		a, err := driver.ParseTaskArguments(raw)
 		if err != nil {
@@ -62,20 +102,22 @@ func (e *Engine) registerTask(r *tools.Registry, s session.Session, options RunO
 				return nil, errors.New("hosted task requires a batch")
 			}
 			spec := a.Spec()
-			if a.ID != "" && options.Tasks.Lookup != nil {
+			var rules *driver.RuleBundle
+			switch {
+			case a.ProfileRef != nil:
+				// Only the host can resolve a profile and check a resumed binding.
+			case a.ID != "" && options.Tasks.Lookup != nil:
 				if saved, owned := options.Tasks.Lookup(a.ID); owned && saved.Driver == "" {
 					spec.Selection, err = e.selectTask(ctx, s, env, options.Tasks, a)
 					if err != nil {
 						return nil, err
 					}
 				}
-			}
-			var rules *driver.RuleBundle
-			if a.ID == "" && options.worktree == nil && (a.Worktree == nil || !*a.Worktree) {
+			case a.ID == "" && options.worktree == nil && (a.Worktree == nil || !*a.Worktree):
 				// Preserve Native's early rule validation for an ordinary child.
 				// Core resolves the backend and validates the actual selection.
 				if selected, err := e.selectTask(ctx, s, env, driver.TaskHooks{}, a); err == nil {
-					resolved, err := providerconfig.ResolveRules(e.ConfigDir, s.Workspace, selected)
+					resolved, err := e.resolveRules(s.Workspace, selected)
 					if err != nil {
 						return nil, err
 					}
@@ -95,7 +137,7 @@ func (e *Engine) registerTask(r *tools.Registry, s session.Session, options RunO
 		if err != nil {
 			return nil, err
 		}
-		rules, err := providerconfig.ResolveRules(e.ConfigDir, s.Workspace, selection)
+		rules, err := e.resolveRules(s.Workspace, selection)
 		if err != nil {
 			return nil, err
 		}
@@ -144,7 +186,9 @@ func taskResult(node driver.AdmittedNode, text string, err error) tools.Result {
 		result["error"] = err.Error()
 	}
 	digestInput, _ := json.Marshal(result)
-	result["task_id"] = node.TaskID
+	if node.TaskID != "" {
+		result["task_id"] = node.TaskID
+	}
 	if node.WorktreeKey != "" {
 		result["worktree_key"] = node.WorktreeKey
 		result["base_commit"] = node.BaseCommit
@@ -203,8 +247,10 @@ func (e *Engine) runTaskSession(ctx context.Context, node driver.AdmittedNode, p
 		}
 		defer root.Close()
 	}
-	if rules == nil {
-		resolved, err := providerconfig.ResolveRules(e.ConfigDir, workspace, selected)
+	if turn.TaskRules != nil {
+		rules = turn.TaskRules
+	} else if rules == nil {
+		resolved, err := e.resolveRules(workspace, selected)
 		if err != nil {
 			return "", err
 		}
@@ -227,6 +273,7 @@ func (e *Engine) runTaskSession(ctx context.Context, node driver.AdmittedNode, p
 	}
 	options := RunOptions{
 		Selection: &selected, Rules: rules, Emit: turn.Emit, Tasks: turn.Tasks, taskParentID: node.ParentTaskID,
+		Media: turn.Media, ReadMedia: turn.ReadMedia, WriteImage: turn.WriteImage, WorkflowPlanet: turn.WorkflowPlanet,
 		taskWorkspace: workspace, worktree: root,
 		taskStart: func() (driver.RuleReceipt, error) { return turn.TaskStarted(rules.Summary()) },
 	}

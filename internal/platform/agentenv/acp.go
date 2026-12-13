@@ -1,6 +1,7 @@
 package agentenv
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -94,10 +95,19 @@ func officialKimiCodeSHA256(goos, goarch string) string {
 	}
 }
 
+var (
+	errKimiPlatform = errors.New("kimi-code has no verified executable for this platform")
+	errKimiMismatch = fmt.Errorf("SHA-256 does not match the official kimi-code %s executable", kimiCodeVersion)
+)
+
 func checkKimiCodeExecutable(path string) error {
+	return checkKimiCodeDigest(context.Background(), path)
+}
+
+func checkKimiCodeDigest(ctx context.Context, path string) error {
 	want := expectedKimiCodeSHA256(runtime.GOOS, runtime.GOARCH)
 	if want == "" {
-		return errors.New("kimi-code has no verified executable for this platform")
+		return errKimiPlatform
 	}
 	file, err := os.Open(path)
 	if err != nil {
@@ -105,11 +115,11 @@ func checkKimiCodeExecutable(path string) error {
 	}
 	defer file.Close()
 	digest := sha256.New()
-	if _, err := io.Copy(digest, file); err != nil {
+	if _, err := io.Copy(digest, inspectionReader{ctx, file}); err != nil {
 		return err
 	}
 	if hex.EncodeToString(digest.Sum(nil)) != want {
-		return fmt.Errorf("SHA-256 does not match the official kimi-code %s executable", kimiCodeVersion)
+		return errKimiMismatch
 	}
 	return nil
 }

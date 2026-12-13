@@ -63,7 +63,7 @@ func (d Driver) WithVerifiedRuleFreeRef(ref string) Driver {
 func (Driver) Describe() driver.Capabilities {
 	return driver.Capabilities{
 		Modes: []driver.Mode{driver.Agent}, Effects: driver.MutatingEffects,
-		NeedsApprovalBridge: true, NativeResume: true,
+		NeedsApprovalBridge: true, NativeResume: true, CanBeChild: false, HostTasks: false,
 	}
 }
 

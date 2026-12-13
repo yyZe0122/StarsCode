@@ -14,6 +14,7 @@ import (
 	"testing"
 
 	"github.com/yyZe0122/starscode/v2/internal/contextpack"
+	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
 	"github.com/yyZe0122/starscode/v2/internal/session"
 	"github.com/yyZe0122/starscode/v2/internal/tools"
@@ -704,7 +705,7 @@ data: {"type":"message_stop"}
 				}
 			}
 			catalog, _ := engine.Skills(s.Workspace)
-			system := systemMessages(s, catalog, 0, "", providerconfig.EffectPermissions(engine.Config, engine.mcp))
+			system := systemMessages(s, catalog, 0, &driver.RuleBundle{}, providerconfig.EffectPermissions(engine.Config, engine.mcp))
 			messages, historyStart := appendHistory(system, s, records, b.config)
 			if historyStart != 2 || len(messages) != 3 || messages[2].Role != providerapi.RoleUser {
 				t.Fatalf("request view includes empty assistant history: %+v", messages)

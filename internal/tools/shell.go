@@ -235,10 +235,10 @@ func runShell(parentCtx context.Context, e Env, raw json.RawMessage, maxOutput i
 	if err != nil {
 		return nil, err
 	}
-	return executeShell(ctx, cmd, reader, writer, e.Progress, maxOutput)
+	return executeShell(ctx, cmd, reader, writer, e, maxOutput)
 }
 
-func executeShell(ctx context.Context, cmd *exec.Cmd, reader io.ReadCloser, writer *os.File, progress func(string), maxOutput int) (JSONResult, error) {
+func executeShell(ctx context.Context, cmd *exec.Cmd, reader io.ReadCloser, writer *os.File, env Env, maxOutput int) (JSONResult, error) {
 	output := limitedOutput{digest: sha256.New()}
 	result := make(map[string]any)
 	cmd.Stdout, cmd.Stderr = writer, writer
@@ -261,7 +261,7 @@ func executeShell(ctx context.Context, cmd *exec.Cmd, reader io.ReadCloser, writ
 	progressCtx, stopProgress := context.WithCancel(ctx)
 	defer stopProgress()
 	var progressDone chan struct{}
-	if progress != nil {
+	if progress := env.Progress; progress != nil {
 		progressDone = make(chan struct{})
 		output.updates = make(chan struct{}, 1)
 		go func() {
@@ -283,7 +283,7 @@ func executeShell(ctx context.Context, cmd *exec.Cmd, reader io.ReadCloser, writ
 	forcedClose := false
 	if cause != nil {
 		setShellFailure(cause, result)
-		code, forcedClose = stopShell(ctx, process, reader, drained, deadline, result)
+		code, forcedClose = stopShell(ctx, process, reader, drained, deadline, result, env.ObserveReclaim)
 	} else {
 		state, waitErr := process.Wait()
 		if state != nil {
@@ -358,7 +358,7 @@ func waitForShell(ctx context.Context, exited, drained <-chan struct{}) (time.Ti
 	}
 }
 
-func stopShell(ctx context.Context, process *proctree.Process, reader io.Closer, drained <-chan struct{}, deadline time.Time, result map[string]any) (int, bool) {
+func stopShell(ctx context.Context, process *proctree.Process, reader io.Closer, drained <-chan struct{}, deadline time.Time, result map[string]any, observeReclaim func(string, bool)) (int, bool) {
 	ctx, cancel := proctree.TeardownContext(ctx, deadline)
 	defer cancel()
 	termination := process.TerminateContext(ctx)
@@ -396,6 +396,9 @@ func stopShell(ctx context.Context, process *proctree.Process, reader io.Closer,
 	default:
 		scope = proctree.Unconfirmed
 		cleanupErr = errors.Join(cleanupErr, errors.New("shell process wait exceeded the teardown deadline"))
+	}
+	if observeReclaim != nil {
+		observeReclaim(scope, cleanupErr != nil)
 	}
 	result["cleanup_scope"] = scope
 	if cleanupErr != nil {

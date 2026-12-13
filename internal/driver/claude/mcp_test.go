@@ -251,10 +251,10 @@ func TestClaudeHostTaskDiscoveryDuringBindingAndPolicyQuery(t *testing.T) {
 	tool, schema := tools.Tools[0], tools.Tools[0].InputSchema
 	if tool.Name != "task" || !tool.Meta["anthropic/alwaysLoad"] || schema.Type != "object" ||
 		!slices.Equal(schema.Required, []string{"prompt"}) || schema.AdditionalProperties == nil || *schema.AdditionalProperties ||
-		len(schema.Properties) != 6 {
+		len(schema.Properties) != 7 {
 		t.Fatal("unexpected task discovery schema")
 	}
-	for _, name := range []string{"prompt", "kind", "model", "task_id", "independent", "worktree"} {
+	for _, name := range []string{"prompt", "kind", "model", "task_id", "independent", "worktree", "profile_ref"} {
 		if schema.Properties[name] == nil {
 			t.Errorf("schema omits %s", name)
 		}

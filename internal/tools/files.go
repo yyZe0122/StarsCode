@@ -84,6 +84,10 @@ func atomicWrite(ctx context.Context, path string, b []byte, replace bool) (publ
 	} else if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
 		return false, err
 	}
+	return writeStagedFile(ctx, path, b, mode, replace)
+}
+
+func writeStagedFile(ctx context.Context, path string, b []byte, mode os.FileMode, replace bool) (published bool, err error) {
 	f, err := createStagedFile(filepath.Dir(path))
 	if err != nil {
 		return false, err

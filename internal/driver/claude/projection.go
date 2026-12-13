@@ -29,6 +29,8 @@ type contentBlock struct {
 type turnProjection struct {
 	publish        func(driver.Event)
 	text           strings.Builder
+	workflowPlanet bool
+	final          string
 	streamed       map[int][]byte // emitted text prefixes by content block index
 	tools          map[string]*toolCall
 	partialTools   map[int]*toolCall
@@ -281,6 +283,11 @@ func (p *turnProjection) finish(frame streamFrame) error {
 	switch frame.TerminalReason {
 	case "", "completed", "end_turn":
 		if frame.Subtype == "success" && !*frame.IsError {
+			// An assistant frame can contain just one stopped block. Only the
+			// successful result carries the invocation's complete answer.
+			if p.workflowPlanet && (json.Unmarshal(frame.Result, &p.final) != nil || p.final == "") {
+				return errors.New("Claude Code result lacks a complete final answer")
+			}
 			return nil
 		}
 	}

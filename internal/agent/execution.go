@@ -16,6 +16,20 @@ import (
 	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
+// Both transport retries and overflow retries would repeat a paid generation
+// or resend video, including video supplied by a previous user turn.
+func canRetryRequest(request providerapi.CompletionRequest) bool {
+	if request.WriteImage != nil {
+		return false
+	}
+	for _, message := range request.Messages {
+		if ref, ok := message.MediaRef(); ok && ref.IsVideo() {
+			return false
+		}
+	}
+	return true
+}
+
 func (e *Engine) stream(ctx context.Context, b binding, request providerapi.CompletionRequest, options RunOptions) (providerapi.CompletionResponse, providerapi.CompletionResponse, error) {
 	for attempt := 0; ; attempt++ {
 		if err := runExpiry(ctx); err != nil {
@@ -55,7 +69,7 @@ func (e *Engine) stream(ctx context.Context, b binding, request providerapi.Comp
 		}
 		var remote *providerapi.ProviderError
 		retryable := errors.As(err, &remote) && remote.Retryable || errors.Is(err, io.ErrUnexpectedEOF)
-		if emitted || attempt >= 2 || !retryable || runExpired(ctx) {
+		if emitted || attempt >= 2 || !retryable || runExpired(ctx) || !canRetryRequest(request) {
 			return providerapi.CompletionResponse{}, acc.Partial(), err
 		}
 		delay := time.Duration(1<<attempt) * time.Second
@@ -78,18 +92,24 @@ func (e *Engine) stream(ctx context.Context, b binding, request providerapi.Comp
 func (e *Engine) executeTools(ctx context.Context, id, token string, registry *tools.Registry, env tools.Env, calls []providerapi.ToolCall, options RunOptions) ([]tools.Result, error) {
 	results := make([]tools.Result, len(calls))
 	dispatched := make([]bool, len(calls))
+	emitTool := func(kind, name, text string) {
+		if options.Tasks.WorkflowStar && name == "task" {
+			text = ""
+		}
+		options.emit(Event{Type: kind, Tool: name, Text: text})
+	}
 	run := func(index int, plan *hostedTaskPlan) {
 		call := calls[index]
 		if runExpired(ctx) {
 			return
 		}
-		options.emit(Event{Type: "tool_start", Tool: call.Name, Text: call.Arguments})
+		emitTool("tool_start", call.Name, call.Arguments)
 		if runExpired(ctx) {
 			return
 		}
 		dispatched[index] = true
 		callEnv := env
-		callEnv.Progress = func(text string) { options.emit(Event{Type: "tool_progress", Tool: call.Name, Text: text}) }
+		callEnv.Progress = func(text string) { emitTool("tool_progress", call.Name, text) }
 		toolCtx := ctx
 		if plan != nil {
 			toolCtx = context.WithValue(ctx, hostedTaskKey{}, plan)
@@ -98,11 +118,11 @@ func (e *Engine) executeTools(ctx context.Context, id, token string, registry *t
 		if err != nil {
 			result = failedToolResult(err)
 		}
-		if plan != nil && plan.work.Run != nil {
+		if plan != nil && plan.ready() {
 			return
 		}
 		results[index] = result
-		options.emit(Event{Type: "tool_end", Tool: call.Name, Text: result.Text})
+		emitTool("tool_end", call.Name, result.Text)
 	}
 	var saveErr error
 	stopSaving := false
@@ -133,7 +153,7 @@ func (e *Engine) executeTools(ctx context.Context, id, token string, registry *t
 		if saveErr == nil && !runExpired(ctx) {
 			switch {
 			case options.Tasks.Dispatch != nil && calls[i].Name == "task":
-				if independentTask(calls[i]) {
+				if !options.Tasks.WorkflowStar && independentTask(calls[i]) {
 					for end < len(calls) && independentTask(calls[end]) {
 						end++
 					}
@@ -160,7 +180,7 @@ func (e *Engine) executeTools(ctx context.Context, id, token string, registry *t
 					plan := hostedTaskPlan{parent: ctx}
 					run(index, &plan)
 					item := &batch[index-i]
-					if plan.work.Run == nil {
+					if !plan.ready() {
 						item.ready = true
 						continue
 					}
@@ -171,6 +191,9 @@ func (e *Engine) executeTools(ctx context.Context, id, token string, registry *t
 							return
 						}
 						switch {
+						case plan.work.Workflow != nil && outcome.Text != "":
+							// A state page or gate decision has no child task ID.
+							results[index] = taskResult(outcome.Node, outcome.Text, outcome.Err)
 						case outcome.Node.TaskID == "" && outcome.Err != nil:
 							results[index] = failedToolResult(outcome.Err)
 						case outcome.Node.TaskID != "" && (outcome.Executed || !runExpired(ctx) ||
@@ -215,7 +238,7 @@ func (e *Engine) executeTools(ctx context.Context, id, token string, registry *t
 				mu.Unlock()
 				for _, index := range positions {
 					if dispatched[index] {
-						options.emit(Event{Type: "tool_end", Tool: calls[index].Name, Text: results[index].Text})
+						emitTool("tool_end", calls[index].Name, results[index].Text)
 					}
 				}
 				if dispatchErr != nil {

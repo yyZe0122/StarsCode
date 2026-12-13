@@ -6,6 +6,7 @@ import (
 	"math/big"
 	"strings"
 
+	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/version"
 )
 
@@ -17,10 +18,15 @@ const (
 )
 
 var taskMCPTools = json.RawMessage(`{"tools":[{"name":"task",
-"description":"Delegate separable work to a StarsCode child. Set model to a full provider/model reference or omit it for the default. Use the returned task_id to continue that child.",
+"description":"Delegate separable work to a StarsCode child. Without a profile, set model to a full provider/model reference or omit it for the default. Use the returned task_id to continue that child.",
 "inputSchema":{"type":"object","required":["prompt"],"additionalProperties":false,"properties":{
 "prompt":{"type":"string","minLength":1,"pattern":"\\S"},"kind":{"type":"string"},"model":{"type":"string"},
+"profile_ref":` + driver.TaskProfileRefSchema + `,
 "task_id":{"type":"string"},"independent":{"type":"boolean"},"worktree":{"type":"boolean"}}},
+"_meta":{"anthropic/alwaysLoad":true}}]}`)
+
+var workflowTaskMCPTools = json.RawMessage(`{"tools":[{"name":"task",
+"description":"` + driver.WorkflowTaskDescription + `","inputSchema":` + driver.WorkflowTaskSchema + `,
 "_meta":{"anthropic/alwaysLoad":true}}]}`)
 
 type reportedMCPServer struct {
@@ -127,7 +133,7 @@ type mcpError struct {
 	Message string `json:"message"`
 }
 
-func (r *mcpRequest) discoveryResponse(requestID string) any {
+func (r *mcpRequest) discoveryResponse(requestID string, workflowStar bool) any {
 	reply := mcpReply{JSONRPC: "2.0", ID: r.ID}
 	if r.invalid {
 		reply.Error = &mcpError{-32600, "Invalid Request"}
@@ -154,6 +160,9 @@ func (r *mcpRequest) discoveryResponse(requestID string) any {
 		}
 	case "tools/list":
 		reply.Result = taskMCPTools
+		if workflowStar {
+			reply.Result = workflowTaskMCPTools
+		}
 	case "notifications/initialized":
 		return controlResponse(requestID, struct{}{})
 	case mcpToolsCall:
@@ -169,7 +178,7 @@ func mcpResponse(id string, reply mcpReply) any {
 }
 
 func (h *Handle) replyBeforeTurn(ctx context.Context, frame streamFrame) error {
-	reply := frame.mcp.discoveryResponse(frame.RequestID)
+	reply := frame.mcp.discoveryResponse(frame.RequestID, h.workflowStar)
 	if reply == nil {
 		return errControlRequest
 	}

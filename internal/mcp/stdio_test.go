@@ -12,11 +12,96 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/yyZe0122/starscode/v2/internal/platform/proctree"
 )
+
+func TestStdioObserveReclaim(t *testing.T) {
+	for _, tc := range []struct {
+		mode, scope string
+		failed      bool
+	}{
+		{"not-started", "", false},
+		{"reject-init", proctree.Tree, false},
+		{"concurrent-close", proctree.Tree, false},
+		{"cancel-call", proctree.Tree, false},
+		{"blocked-drain", proctree.RootOnly, true},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
+			dir := t.TempDir()
+			ready := filepath.Join(dir, "ready")
+			config := stdioHelperConfig("stall-write", ready)
+			if tc.mode == "reject-init" {
+				config = stdioHelperConfig("reject-init", "")
+			}
+			config.Dir = dir
+			if tc.mode == "not-started" {
+				config.Command = filepath.Join(config.Dir, "missing")
+			}
+			var calls atomic.Int32
+			config.ObserveReclaim = func(scope string, failed bool) {
+				calls.Add(1)
+				if scope != tc.scope || failed != tc.failed {
+					t.Errorf("reclaim = (%q, %t), want (%q, %t)", scope, failed, tc.scope, tc.failed)
+				}
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			client, err := Start(ctx, config)
+			if client != nil {
+				t.Cleanup(func() { _ = client.Close() })
+			}
+			switch tc.mode {
+			case "not-started":
+				if client != nil || err == nil || calls.Load() != 0 {
+					t.Fatalf("start error=%v reclaim calls=%d", err, calls.Load())
+				}
+				return
+			case "reject-init":
+				if client != nil || err == nil || !strings.Contains(err.Error(), "initialize rejected") {
+					t.Fatalf("handshake error=%v", err)
+				}
+			default:
+				if client == nil || err != nil || calls.Load() != 0 {
+					t.Fatalf("start error=%v reclaim calls=%d", err, calls.Load())
+				}
+				awaitStdioReady(t, ready)
+				var wantCloseErr error
+				switch tc.mode {
+				case "cancel-call":
+					short, stop := context.WithTimeout(ctx, 100*time.Millisecond)
+					defer stop()
+					if _, err := client.ListTools(short); !errors.Is(err, context.DeadlineExceeded) || calls.Load() != 1 {
+						t.Fatalf("canceled RPC error=%v reclaim calls=%d", err, calls.Load())
+					}
+				case "blocked-drain":
+					// Keep the stdout reader slot occupied past the shared deadline.
+					client.slot <- struct{}{}
+					defer func() { <-client.slot }()
+					short, stop := context.WithTimeout(ctx, 1500*time.Millisecond)
+					defer stop()
+					wantCloseErr = context.DeadlineExceeded
+					if err := client.CloseContext(short); !errors.Is(err, wantCloseErr) {
+						t.Fatalf("blocked close = %v", err)
+					}
+				}
+				closed := make(chan error, 1)
+				go func() { closed <- client.Close() }()
+				for _, err := range []error{client.Close(), <-closed} {
+					if !errors.Is(err, wantCloseErr) {
+						t.Fatalf("close = %v", err)
+					}
+				}
+			}
+			if n := calls.Load(); n != 1 {
+				t.Fatalf("reclaim calls = %d", n)
+			}
+		})
+	}
+}
 
 func TestStdioHandshakeCancellation(t *testing.T) {
 	for _, deadline := range []bool{false, true} {
@@ -409,8 +494,10 @@ func serveStdioTestRequests(t *testing.T, mode, ready string) {
 				stallStdioServer(t, ready)
 			}
 			if mode == "reject-init" {
-				startStdioTestChild(t, ready)
-				awaitStdioReady(t, ready)
+				if ready != "" {
+					startStdioTestChild(t, ready)
+					awaitStdioReady(t, ready)
+				}
 				if err := output.Encode(map[string]any{
 					"jsonrpc": "2.0", "id": request.ID,
 					"error": map[string]any{"code": -32603, "message": "initialize rejected"},

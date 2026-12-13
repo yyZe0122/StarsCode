@@ -24,7 +24,7 @@ func (e *Engine) Run(ctx context.Context, id, input string, options RunOptions) 
 	if emit != nil {
 		options.Emit = func(event Event) { emitMu.Lock(); defer emitMu.Unlock(); emit(event) }
 	}
-	if strings.TrimSpace(input) == "" {
+	if options.Media == nil && strings.TrimSpace(input) == "" {
 		return "", errMessageRequired
 	}
 	ctx, finish, err := e.beginRun(ctx)
@@ -112,7 +112,7 @@ func (e *Engine) run(ctx context.Context, id, input string, options RunOptions, 
 		if role == "" {
 			role = driver.RoleGeneral
 		}
-		resolved, err := providerconfig.ResolveRules(e.ConfigDir, s.Workspace, driver.Selection{
+		resolved, err := e.resolveRules(s.Workspace, driver.Selection{
 			Driver: driver.NativeID, Provider: b.config.ProviderID, Model: b.config.SelectionRef, Role: role,
 		})
 		if err != nil {
@@ -139,28 +139,46 @@ func (e *Engine) run(ctx context.Context, id, input string, options RunOptions, 
 	if err != nil {
 		return "", err
 	}
-	if input == "" {
+	if input == "" && options.Media == nil {
 		return "", errMessageRequired
 	}
 	firstHandoff := options.Handoff != nil
 	if firstHandoff {
-		if s.ParentID != "" || options.HandoffApplied == nil || options.Handoff.Bytes() == 0 {
+		if options.Media != nil || s.ParentID != "" || options.HandoffApplied == nil || options.Handoff.Bytes() == 0 {
 			return "", driver.InvalidHandoff
 		}
 		input = options.Handoff.UserMessage(input)
+	}
+	user := providerapi.Message{Role: providerapi.RoleUser, Content: input}
+	if options.Media != nil {
+		user, err = providerapi.NewMediaMessage(providerapi.RoleUser, input, *options.Media)
+		if err != nil {
+			return "", err
+		}
 	}
 	if err := e.recoverToolResults(ctx, s, token); err != nil {
 		return "", err
 	}
 	registry := e.registry(s, options, catalog, budget)
-	if _, err = e.store.AppendWithLease(ctx, id, token, providerapi.Message{Role: providerapi.RoleUser, Content: input}, providerapi.Usage{}); err != nil {
+	inputID, err := e.store.AppendWithLease(ctx, id, token, user, providerapi.Usage{})
+	if err != nil {
 		return "", err
 	}
-	env := tools.Env{Workspace: s.Workspace, SessionID: id, ReadOnly: s.Mode == session.Plan, Child: s.ParentID != "", Permission: &permission, Worktree: options.worktree}
+	env := tools.Env{
+		Workspace: s.Workspace, SessionID: id, ReadOnly: s.Mode == session.Plan, Child: s.ParentID != "",
+		Permission: &permission, Worktree: options.worktree, ObserveReclaim: e.observeReclaim,
+	}
 	defs := registry.Definitions(env)
+	if options.WriteImage != nil {
+		defs = nil // The provider forces image generation as the only tool.
+	}
 	toolTokens := contextpack.EstimateTools(defs)
 	inputWindow := contextpack.UsableWindow(b.config.ContextWindow, b.config.MaxTokens, 0)
-	system := systemMessages(s, catalog, skillCatalogBudget(inputWindow, toolTokens), rules.Text, permission)
+	promptPermission := permission
+	if options.Tasks.WorkflowStar || options.WriteImage != nil {
+		promptPermission &^= driver.Task // Neither request offers ordinary delegation.
+	}
+	system := systemMessages(s, catalog, skillCatalogBudget(inputWindow, toolTokens), rules, promptPermission)
 	if options.worktree != nil {
 		system[1].Content += "\nThis task uses an isolated worktree. Use workspace-relative file paths. Shell and MCP are unavailable."
 	}
@@ -218,9 +236,9 @@ func (e *Engine) run(ctx context.Context, id, input string, options RunOptions, 
 		if err != nil {
 			return last, err
 		}
-		records = append(records, next...)
 		if len(next) > 0 {
 			after = next[len(next)-1].ID
+			records = append(records, replayRecords(next, options.WorkflowPlanet, inputID)...)
 		}
 		for len(records) > 0 && records[0].ID <= s.SummaryThrough {
 			records = records[1:]
@@ -262,6 +280,11 @@ func (e *Engine) run(ctx context.Context, id, input string, options RunOptions, 
 		}
 		request := providerapi.CompletionRequest{
 			Model: b.config.ModelID, Messages: packed.Messages, Tools: defs, MaxOutputTokens: b.config.MaxTokens,
+			ReadMedia: options.ReadMedia,
+		}
+		output := imageOutput{write: options.WriteImage}
+		if options.WriteImage != nil {
+			request.WriteImage = output.receive
 		}
 		if confirmRules != nil && rules.Text != "" {
 			if err := runExpiry(ctx); err != nil {
@@ -282,7 +305,8 @@ func (e *Engine) run(ctx context.Context, id, input string, options RunOptions, 
 		}
 		response, partial, streamErr := e.stream(ctx, b, request, options)
 		if streamErr != nil {
-			if !firstHandoff && partial.Content == "" && partial.Thinking == "" && !overflowAttempted && e.Config.CompactionEnabled() && providerapi.IsContextOverflow(streamErr) && !runExpired(ctx) {
+			if !firstHandoff && partial.Content == "" && partial.Thinking == "" && !overflowAttempted &&
+				e.Config.CompactionEnabled() && providerapi.IsContextOverflow(streamErr) && !runExpired(ctx) && canRetryRequest(request) {
 				overflowAttempted = true
 				tailBudget := compactionTailBudget(window, records)
 				changed, ce := e.compactWithTail(ctx, &s, token, records, b, tailBudget, "", options, budget)
@@ -331,8 +355,12 @@ func (e *Engine) run(ctx context.Context, id, input string, options RunOptions, 
 				terminalErr = fmt.Errorf("model did not complete normally (finish reason %q)", response.FinishReason)
 			}
 		}
-		if terminalErr == nil {
+		if terminalErr == nil && request.WriteImage != nil {
+			assistant, terminalErr = output.message(ctx, response)
+		} else if terminalErr == nil {
 			assistant.ToolCalls, assistant.Replay = response.ToolCalls, response.Replay
+		}
+		if terminalErr == nil {
 			e.recordPromptUsage(key, packed.EstimateTokens+toolTokens, response.Usage)
 		}
 		if terminalErr == nil || assistant.Content != "" || assistant.Thinking != "" || response.Usage != (providerapi.Usage{}) {
@@ -347,6 +375,10 @@ func (e *Engine) run(ctx context.Context, id, input string, options RunOptions, 
 		last = response.Content
 		if terminalErr != nil {
 			return last, terminalErr
+		}
+		if request.WriteImage != nil {
+			// A queued steering message must not trigger a second generation.
+			return last, runExpiry(ctx)
 		}
 		// A committed terminal response still needs its undispatched results
 		// when the deadline passed during the append.

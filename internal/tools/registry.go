@@ -26,6 +26,9 @@ type Env struct {
 	Permission *driver.Permission
 	Worktree   *os.Root
 	Progress   func(string)
+
+	// ObserveReclaim must not block. Only explicit shell teardown reports a result.
+	ObserveReclaim func(scope string, cleanupFailed bool)
 }
 
 // Result carries tool text and the pre-truncation outcome used for repeat detection.

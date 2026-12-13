@@ -88,7 +88,10 @@ func (e *Engine) mcpClient(ctx context.Context, id, name string, server provider
 	}
 	var connected mcp.Session
 	if kind == providerconfig.MCPTypeStdio {
-		connected, err = mcp.Start(connectCtx, mcp.ServerConfig{Name: name, Command: server.Command, Args: server.Args, Env: server.Env, Dir: workspace})
+		connected, err = mcp.Start(connectCtx, mcp.ServerConfig{
+			Name: name, Command: server.Command, Args: server.Args, Env: server.Env, Dir: workspace,
+			ObserveReclaim: e.observeReclaim,
+		})
 	} else {
 		connected, err = mcp.Dial(connectCtx, mcp.RemoteConfig{Name: name, URL: server.URL, Headers: server.Headers, Mode: kind})
 	}

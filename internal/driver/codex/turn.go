@@ -65,7 +65,7 @@ func (h *Handle) injectRules(ctx context.Context, opts driver.TurnOptions) error
 	return nil
 }
 
-func (h *Handle) RunTurn(ctx context.Context, input string, opts driver.TurnOptions) (_ string, err error) {
+func (h *Handle) RunTurn(ctx context.Context, input string, opts driver.TurnOptions) (text string, err error) {
 	if !h.ran.CompareAndSwap(false, true) {
 		return "", errors.New("Codex handle already ran a turn")
 	}
@@ -103,6 +103,9 @@ func (h *Handle) RunTurn(ctx context.Context, input string, opts driver.TurnOpti
 			case <-cleanup.Done():
 				err = errors.Join(err, errors.New("Codex interaction worker did not return before teardown cutoff"))
 			}
+		}
+		if opts.WorkflowPlanet && err != nil {
+			text = ""
 		}
 	}()
 	if err := h.injectRules(ctx, opts); err != nil {
@@ -186,10 +189,16 @@ func (h *Handle) RunTurn(ctx context.Context, input string, opts driver.TurnOpti
 	if emit == nil {
 		emit = func(driver.Event) {}
 	}
-	turn := turnProjection{threadID: h.ref, turnID: reply.Turn.ID, items: make(map[string]*projectedItem), total: h.usageBase, emit: emit}
+	turn := turnProjection{
+		threadID: h.ref, turnID: reply.Turn.ID, items: make(map[string]*projectedItem),
+		total: h.usageBase, emit: emit, workflowPlanet: opts.WorkflowPlanet,
+	}
 	jobs, answers, done := startInteractionWorker(work, opts)
 	workerDone = done
 	err = h.receiveTurn(work, &turn, pending, jobs, answers, opts.Tasks)
+	if opts.WorkflowPlanet {
+		return turn.final, err
+	}
 	return turn.text.String(), err
 }
 
@@ -241,4 +250,7 @@ type turnProjection struct {
 	total            tokenCounts
 	emit             func(driver.Event)
 	text             strings.Builder
+	workflowPlanet   bool
+	finalItem        *projectedItem
+	final            string
 }

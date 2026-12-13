@@ -106,6 +106,10 @@ func runTurn(in *bufio.Reader, mode, ref string, replay, taskRegistered bool) er
 		return runInteractions(in, ref, taskRegistered)
 	}
 	switch mode {
+	case "turn-workflow":
+		if err := runWorkflow(in, ref, user.Message.Content); err != nil {
+			return err
+		}
 	case "turn-hold":
 		if err := delta(ref, "", 0, "text_delta", "收到"); err != nil {
 			return err

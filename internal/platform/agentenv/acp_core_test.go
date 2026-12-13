@@ -631,14 +631,14 @@ func testACPRuleOrigins(t *testing.T, base, program string) {
 	writeACPJSON(t, scenarioPath, scenario)
 	global := filepath.Join(f.config, "AGENTS.md")
 	writeACPFile(t, global, "These global system rules require verified delivery.")
-	withRules := acpResult[localipc.StartTurnResult](t, callACPIPC(t, peer, "nonempty", "start_turn", f.params(nil)), "nonempty")
-	if finish := f.finish(t, peer, withRules, "failed"); !strings.Contains(finish.Error, "no verified system prompt delivery path") {
-		t.Fatalf("unexpected nonempty rules failure: %+v", finish)
+	before = acpTrace(t, f.work)
+	acpIPCError(t, callACPIPC(t, peer, "nonempty", "start_turn", f.params(nil)), "nonempty", "rules_error")
+	acpIPCError(t, callACPIPC(t, peer, "resume-with-rules", "start_turn", again), "resume-with-rules", "rules_error")
+	roots, err := cold.ListRoots(t.Context(), localipc.ListRootsParams{Workspace: f.work})
+	if err != nil || roots.Partial || len(roots.Roots) != 1 || roots.Roots[0].RootID != first.TreeID ||
+		len(acpJournal(t, f.log, first.TreeID)) != len(rows) || len(acpTrace(t, f.work)) != len(before) {
+		t.Fatalf("nonempty rules started an Agent or changed admission history: %+v, %v", roots, err)
 	}
-	requireACPRule(t, peer, withRules, driver.RulesPrepared)
-	dirty := acpResult[localipc.StartTurnResult](t, callACPIPC(t, peer, "resume-with-rules", "start_turn", again), "resume-with-rules")
-	f.finish(t, peer, dirty, "failed")
-	requireACPRule(t, peer, dirty, driver.RulesPrepared)
 	if err := cold.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -647,18 +647,12 @@ func testACPRuleOrigins(t *testing.T, base, program string) {
 	}
 	latest := f.start(t)
 	peer, _ = acpPeer(t, latest, 4, acpIPCCaps)
-	for _, tc := range []struct{ id, tree string }{
-		{"nonempty-first-start", withRules.TreeID}, {"nonempty-continuation", first.TreeID}, {"repeat-empty-after-failure", first.TreeID},
-	} {
-		beforeMethods := acpFixtureMethods(acpTrace(t, f.work))
-		next := acpResult[localipc.StartTurnResult](t, callACPIPC(t, peer, tc.id, "start_turn", f.params(&tc.tree)), tc.id)
-		if finish := f.finish(t, peer, next, "failed"); !strings.Contains(finish.Error, "rule provenance is unknown") {
-			t.Fatalf("%s lost nonempty history when restarting: %+v", tc.id, finish)
-		}
-		requireACPRule(t, peer, next, driver.RulesEmpty)
-		if got := acpFixtureMethods(acpTrace(t, f.work)); !slices.Equal(got, append(beforeMethods, "initialize", "session/resume")) {
-			t.Fatalf("%s reached a prompt with unverified rule origin: %v", tc.id, got)
-		}
+	next := acpResult[localipc.StartTurnResult](t, callACPIPC(t, peer, "resume-after-rejection", "start_turn", again), "resume-after-rejection")
+	f.finish(t, peer, next, "completed")
+	requireACPRule(t, peer, next, driver.RulesEmpty)
+	want = append(acpFixtureMethods(before), "initialize", "session/resume", "session/prompt")
+	if got := acpFixtureMethods(acpTrace(t, f.work)); next.TreeID != first.TreeID || !slices.Equal(got, want) {
+		t.Fatalf("empty-rule session did not resume after rejection: %+v, %v", next, got)
 	}
 }
 

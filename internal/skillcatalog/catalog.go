@@ -62,14 +62,21 @@ func (d Diagnostic) Error() string {
 }
 
 type Catalog struct {
-	byID  map[string]Skill
-	order []string
+	byID        map[string]Skill
+	order       []string
+	observeScan injectscan.Observer
 }
 
 // Discover scans <root>/<skill-id>/SKILL.md entries. Discovery reads only the
 // frontmatter needed for the catalog; skill bodies are loaded by Read.
 func Discover(roots []Root) (*Catalog, []Diagnostic) {
-	catalog := &Catalog{byID: make(map[string]Skill)}
+	return DiscoverWithObserver(roots, nil)
+}
+
+// DiscoverWithObserver reports scans during discovery and subsequent reads
+// through the returned catalog.
+func DiscoverWithObserver(roots []Root, observe injectscan.Observer) (*Catalog, []Diagnostic) {
+	catalog := &Catalog{byID: make(map[string]Skill), observeScan: observe}
 	var diagnostics []Diagnostic
 
 	for _, configured := range roots {
@@ -125,7 +132,7 @@ func Discover(roots []Root) (*Catalog, []Diagnostic) {
 				diagnostics = append(diagnostics, Diagnostic{Path: filePath, Err: errors.New("skill file is outside its root or is not regular")})
 				continue
 			}
-			metadata, err := readMetadata(filePath)
+			metadata, err := readMetadata(filePath, observe)
 			if err != nil {
 				diagnostics = append(diagnostics, Diagnostic{Path: filePath, Err: err})
 				continue
@@ -135,7 +142,7 @@ func Discover(roots []Root) (*Catalog, []Diagnostic) {
 				diagnostics = append(diagnostics, Diagnostic{Path: filePath, Err: fmt.Errorf("%w: invalid directory ID", ErrInvalidSkill)})
 				continue
 			}
-			if err := injectscan.Scan(id); err != nil {
+			if err := injectscan.ScanWithObserver(id, observe); err != nil {
 				diagnostics = append(diagnostics, Diagnostic{Path: filePath, Err: err})
 				continue
 			}
@@ -178,10 +185,10 @@ func (c *Catalog) Read(id string) ([]byte, error) {
 	if !ok {
 		return nil, fmt.Errorf("%w: %s", ErrSkillNotFound, strings.TrimSpace(id))
 	}
-	return readSkillBody(skill)
+	return readSkillBody(skill, c.observeScan)
 }
 
-func readSkillBody(skill Skill) ([]byte, error) {
+func readSkillBody(skill Skill, observe injectscan.Observer) ([]byte, error) {
 	info, err := os.Lstat(skill.FilePath)
 	if err != nil {
 		return nil, err
@@ -200,7 +207,7 @@ func readSkillBody(skill Skill) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := injectscan.Scan(body); err != nil {
+	if err := injectscan.ScanWithObserver(body, observe); err != nil {
 		return nil, fmt.Errorf("%w: skill %q body: %v", ErrInvalidSkill, skill.ID, err)
 	}
 	return []byte(body), nil
@@ -244,7 +251,7 @@ func (c *Catalog) ReadLinked(id, rel string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := injectscan.Scan(string(data)); err != nil {
+	if err := injectscan.ScanWithObserver(string(data), c.observeScan); err != nil {
 		return nil, fmt.Errorf("%w: skill %q file %q: %v", ErrInvalidSkill, skill.ID, slash, err)
 	}
 	return data, nil
@@ -291,7 +298,7 @@ type metadata struct {
 	description string
 }
 
-func readMetadata(filePath string) (metadata, error) {
+func readMetadata(filePath string, observe injectscan.Observer) (metadata, error) {
 	file, err := os.Open(filePath)
 	if err != nil {
 		return metadata{}, err
@@ -343,7 +350,7 @@ func readMetadata(filePath string) (metadata, error) {
 	if name == "" || description == "" {
 		return metadata{}, fmt.Errorf("%w: name and description are required", ErrInvalidSkill)
 	}
-	if err := injectscan.Scan(name + "\n" + description); err != nil {
+	if err := injectscan.ScanWithObserver(name+"\n"+description, observe); err != nil {
 		return metadata{}, fmt.Errorf("%w: metadata: %v", ErrInvalidSkill, err)
 	}
 	return metadata{name: name, description: description}, nil

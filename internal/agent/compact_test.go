@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/yyZe0122/starscode/v2/internal/contextpack"
+	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
 	"github.com/yyZe0122/starscode/v2/internal/session"
 	"github.com/yyZe0122/starscode/v2/internal/tools"
@@ -737,7 +738,7 @@ func TestRunAutomaticCompactionUsesStrictCalibratedThresholdAndTail(t *testing.T
 			messageBudget := 4096 - compactionTestToolTokens(engine, s) // 6144 / 1.5 minus tools.
 			current := strings.Repeat("x", int(4*(messageBudget/3+1-contextpack.PerMessageOverhead)))
 			catalog, _ := engine.Skills(s.Workspace)
-			system = systemMessages(s, catalog, 0, "", providerconfig.EffectPermissions(engine.Config, engine.mcp))
+			system = systemMessages(s, catalog, 0, &driver.RuleBundle{}, providerconfig.EffectPermissions(engine.Config, engine.mcp))
 			fixed := contextpack.EstimateMessages(system) + contextpack.EstimateMessages([]providerapi.Message{
 				{Role: providerapi.RoleUser},
 				{Role: providerapi.RoleAssistant, Content: oldAnswer},

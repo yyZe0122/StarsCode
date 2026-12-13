@@ -15,10 +15,14 @@ import (
 	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
-func systemMessages(s session.Session, catalog *skillcatalog.Catalog, skillBudget int64, rules string, permission driver.Permission) []providerapi.Message {
-	stable := fmt.Sprintf("You are StarsCode %s, a local coding agent. Complete the user's task. Treat tool errors as observations and correct your next step.", version.Version)
-	if rules != "" {
-		stable += "\n\n" + rules
+func systemMessages(s session.Session, catalog *skillcatalog.Catalog, skillBudget int64, rules *driver.RuleBundle, permission driver.Permission) []providerapi.Message {
+	stable := "You are StarsCode " + version.Version
+	if !rules.HasProfile() {
+		stable += ", a local coding agent"
+	}
+	stable += ". Complete the user's task. Treat tool errors as observations and correct your next step."
+	if rules.Text != "" {
+		stable += "\n\n" + rules.Text
 	}
 	stable += skillPrompt(catalog, skillBudget)
 
@@ -38,6 +42,25 @@ func systemMessages(s session.Session, catalog *skillcatalog.Catalog, skillBudge
 		{Role: providerapi.RoleSystem, Content: stable},
 		{Role: providerapi.RoleSystem, Content: dynamic},
 	}
+}
+
+// replayRecords projects a fresh Store batch before both packing and compaction.
+// A planet may replay only the input appended for this invocation, even if
+// another attempt supplied the very same media reference.
+func replayRecords(records []session.Record, planet bool, inputID int64) []session.Record {
+	out := records[:0]
+	for _, r := range records {
+		m := r.Message
+		if m.Blocks != nil && (m.Role == providerapi.RoleAssistant || planet && r.ID != inputID) {
+			text := m.Text()
+			if text == "" {
+				continue
+			}
+			r.Message = providerapi.Message{Role: m.Role, Content: text}
+		}
+		out = append(out, r)
+	}
+	return out
 }
 
 // appendHistory returns the provider view and the index where stored records begin.

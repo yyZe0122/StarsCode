@@ -143,13 +143,98 @@ func TestShellToolTimeoutKeepsFirstCause(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	result, err := executeShell(ctx, exec.Command(os.Args[0]), reader, writer, nil, 64000)
+	env := Env{ObserveReclaim: func(string, bool) { t.Error("reported cleanup before starting the process") }}
+	result, err := executeShell(ctx, shellTestCommand(t, "partial-output", "0"), reader, writer, env, 64000)
 	if err != nil {
 		t.Fatal(err)
 	}
 	body := result.Value.(map[string]any)
 	if !result.Failed || body["status"] != "tool_timeout" || body["error"] != errShellToolTimeout.Error() {
 		t.Fatalf("failed=%t, body=%+v", result.Failed, body)
+	}
+}
+
+func shellTestCommand(t *testing.T, mode, arg string) *exec.Cmd {
+	t.Helper()
+	cmd := exec.Command(os.Args[0], "-test.run=^TestShellProcessHelper$", "--", mode, arg)
+	cmd.Dir = t.TempDir()
+	return cmd
+}
+
+func TestShellObserveReclaim(t *testing.T) {
+	for _, tc := range []struct {
+		name, mode, arg string
+		wantCalls       int
+	}{
+		{"success", "partial-output", "0", 0},
+		{"nonzero", "partial-output", "7", 0},
+		{"cancel", "progress-output", "unused", 1},
+		{"no observer", "progress-output", "unused", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			reader, writer, err := proctree.OutputPipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			cmd := shellTestCommand(t, tc.mode, tc.arg)
+			calls := 0
+			env := Env{ObserveReclaim: func(scope string, failed bool) {
+				calls++
+				if scope != proctree.Tree || failed {
+					t.Errorf("reclaim = (%q, %t)", scope, failed)
+				}
+			}}
+			if tc.mode == "progress-output" {
+				env.Progress = func(string) { cancel() }
+			}
+			if tc.name == "no observer" {
+				env.ObserveReclaim = nil
+			}
+			result, err := executeShell(ctx, cmd, reader, writer, env, 64000)
+			if err != nil || calls != tc.wantCalls || result.Failed != (tc.name != "success") {
+				t.Fatalf("err=%v calls=%d result=%+v", err, calls, result.Value)
+			}
+			if env.Progress != nil && result.Value.(map[string]any)["status"] != "canceled" {
+				t.Fatalf("expected cancellation, got %+v", result.Value)
+			}
+		})
+	}
+}
+
+func TestShellDrainTimeoutDowngradesCleanupScope(t *testing.T) {
+	process, err := proctree.Start(shellTestCommand(t, "partial-output", "7"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer process.Release()
+	select {
+	case <-process.Done():
+	case <-time.After(time.Second):
+		t.Fatal("shell did not exit")
+	}
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	defer writer.Close()
+	body := make(map[string]any)
+	calls := 0
+	observe := func(scope string, failed bool) {
+		calls++
+		if scope != proctree.RootOnly || !failed {
+			t.Errorf("reclaim = (%q, %t)", scope, failed)
+		}
+	}
+	code, timedOut := stopShell(t.Context(), process, reader, make(chan struct{}), time.Now().Add(50*time.Millisecond), body, observe)
+	if calls != 1 {
+		t.Fatalf("reclaim calls = %d", calls)
+	}
+	if code != 7 || !timedOut || body["cleanup_scope"] != "root_only" ||
+		!strings.Contains(body["cleanup_error"].(string), "output drain") {
+		t.Fatalf("exit=%d timeout=%v body=%+v", code, timedOut, body)
 	}
 }
 
@@ -162,11 +247,11 @@ func TestShellReadErrorPreservesOutputAndExitCode(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			cmd := exec.Command(os.Args[0], "-test.run=^TestShellProcessHelper$", "--", "partial-output", strconv.Itoa(code))
+			cmd := shellTestCommand(t, "partial-output", strconv.Itoa(code))
 			broken := &shellReadError{ReadCloser: reader, remaining: len(output), err: readErr}
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
-			result, err := executeShell(ctx, cmd, broken, writer, nil, 64000)
+			result, err := executeShell(ctx, cmd, broken, writer, Env{}, 64000)
 			if err != nil {
 				t.Fatal(err)
 			}

@@ -23,6 +23,9 @@ type ServerConfig struct {
 	Args    []string
 	Env     map[string]string
 	Dir     string
+
+	// ObserveReclaim must not block. It runs once when stdio teardown finishes.
+	ObserveReclaim func(scope string, cleanupFailed bool)
 }
 
 // Client is one connected MCP server process (stdio).
@@ -36,6 +39,8 @@ type Client struct {
 	nextID        atomic.Int64
 	closing       closeState
 	stdoutPending atomic.Bool
+
+	observeReclaim func(scope string, cleanupFailed bool)
 }
 
 // Start launches the server and completes initialize + initialized.
@@ -97,6 +102,7 @@ func Start(ctx context.Context, config ServerConfig) (*Client, error) {
 	c := &Client{
 		name: name, process: process, stdin: stdin, stdout: messages,
 		output: stdout, slot: make(chan struct{}, 1),
+		observeReclaim: config.ObserveReclaim,
 	}
 	if err := c.initialize(ctx); err != nil {
 		if !c.closing.started.Load() {
@@ -155,6 +161,9 @@ func (c *Client) closeStdio(ctx context.Context) error {
 			}
 			termination.Err = errors.Join(termination.Err, err)
 		}
+	}
+	if c.observeReclaim != nil {
+		c.observeReclaim(termination.Scope, termination.Err != nil || waitErr != nil)
 	}
 	var killErr error
 	if termination.Err != nil {

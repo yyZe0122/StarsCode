@@ -48,7 +48,7 @@ func NewDriver(instance providerconfig.OfficialInstance, configDir string, ephem
 func (Driver) Describe() driver.Capabilities {
 	return driver.Capabilities{
 		Modes: []driver.Mode{driver.Agent}, Effects: driver.MutatingEffects | driver.Task,
-		HostTasks: true, NativeResume: true, NeedsApprovalBridge: true, SupportsHandoff: true,
+		CanBeChild: true, HostTasks: true, NativeResume: true, NeedsApprovalBridge: true, SupportsHandoff: true,
 	}
 }
 
@@ -94,7 +94,7 @@ func (d Driver) bind(ctx context.Context, ref string, spec driver.TurnSpec) (dri
 		return nil, err
 	}
 	taskRegistered := spec.Selection.Permission&driver.Task != 0
-	if spec.TaskRegistered && !taskRegistered {
+	if (spec.TaskRegistered || spec.WorkflowStar) && !taskRegistered {
 		return nil, driver.PermissionUnsupported
 	}
 	provider, model, ok := driver.SplitModelRef(spec.Selection.Model)
@@ -139,7 +139,7 @@ func (d Driver) bind(ctx context.Context, ref string, spec driver.TurnSpec) (dri
 		"--tools", launchTools(), "--disallowedTools", denied,
 		"--model", model, sessionFlag+ref,
 	)
-	h, err := bindSession(ctx, startup, launchCommand(launch, args...), ref, launch.Dir, source, spec.Rules, taskRegistered)
+	h, err := bindSession(ctx, startup, launchCommand(launch, args...), ref, launch.Dir, source, spec.Rules, taskRegistered, spec.WorkflowStar)
 	if err != nil {
 		return nil, err
 	}

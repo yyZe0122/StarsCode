@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"slices"
+
+	"github.com/yyZe0122/starscode/v2/internal/core/testdata"
 )
 
 func checkTaskRegistration(args []string, servers json.RawMessage) (bool, error) {
@@ -51,6 +53,50 @@ func exchangeMCP(in *bufio.Reader, outerID, method string, id, params any) error
 		}
 	} else if len(response) != 1 || len(response["mcp_response"]) == 0 {
 		return errors.New("fixture expected an inner MCP response")
+	}
+	return nil
+}
+
+func runWorkflow(in *bufio.Reader, ref, input string) error {
+	var supervisor testdata.Supervisor
+	if err := supervisor.Advance(input); err != nil {
+		return err
+	}
+	for supervisor.Action != "" {
+		id := supervisor.Action
+		tool := "toolu_" + id
+		if err := assistant(ref, "", map[string]any{
+			"type": "tool_use", "id": tool, "name": "mcp__starscode__task", "input": supervisor.Arguments,
+		}); err != nil {
+			return err
+		}
+		if err := sendMCP(id, "tools/call", id, map[string]any{
+			"name": "task", "arguments": supervisor.Arguments, "_meta": map[string]string{"claudecode/toolUseId": tool},
+		}); err != nil {
+			return err
+		}
+		frame, err := readInput(in)
+		if err != nil {
+			return err
+		}
+		var reply struct {
+			ID     string
+			Result struct {
+				Content []struct{ Type, Text string }
+				IsError bool
+			}
+		}
+		if frame.Type != "control_response" || frame.Response.RequestID != id || frame.Response.Subtype != "success" ||
+			json.Unmarshal(frame.Response.Response["mcp_response"], &reply) != nil || reply.ID != id ||
+			reply.Result.IsError || len(reply.Result.Content) != 1 || reply.Result.Content[0].Type != "text" {
+			return errors.New("invalid workflow MCP response")
+		}
+		if err := supervisor.Advance(reply.Result.Content[0].Text); err != nil {
+			return err
+		}
+		if err := turnFrame(ref, "", "user", toolResult(tool)); err != nil {
+			return err
+		}
 	}
 	return nil
 }

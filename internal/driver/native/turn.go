@@ -21,7 +21,10 @@ func NewTurnRunner(engine *agent.Engine) (driver.TurnRunner, error) {
 }
 
 func (r turnRunner) RunTurn(ctx context.Context, req driver.TurnRequest, opts driver.TurnOptions) (string, error) {
-	return r.run(ctx, req.SessionID, req.Input, agent.RunOptions{Emit: opts.Emit, Ask: nativeAsk(opts.Ask)})
+	return r.run(ctx, req.SessionID, req.Input, agent.RunOptions{
+		Emit: opts.Emit, Ask: nativeAsk(opts.Ask),
+		Media: opts.Media, ReadMedia: opts.ReadMedia, WriteImage: opts.WriteImage, WorkflowPlanet: opts.WorkflowPlanet,
+	})
 }
 
 func nativeAsk(ask func(context.Context, driver.Question) (string, error)) func(context.Context, agent.Question) (string, error) {
@@ -45,6 +48,7 @@ func NewDriver(engine Engine) Driver { return Driver{engine: engine} }
 
 func (Driver) Describe() driver.Capabilities {
 	caps := agent.NativeCapabilities()
+	caps.CanBeChild = true
 	caps.HostTasks = true
 	caps.SupportsHandoff = true
 	return caps
@@ -87,11 +91,12 @@ type turnHandle struct {
 func (h turnHandle) Ref() string { return h.selection.BackendRef }
 
 func (h turnHandle) RunTurn(ctx context.Context, input string, opts driver.TurnOptions) (string, error) {
-	if opts.Handoff != nil && !h.opened {
+	if opts.Handoff != nil && (!h.opened || opts.Media != nil) {
 		return "", driver.InvalidHandoff
 	}
 	return h.engine.Run(ctx, h.Ref(), input, agent.RunOptions{
 		Emit: opts.Emit, Ask: nativeAsk(opts.Ask), Selection: &h.selection, Tasks: opts.Tasks, Rules: &h.rules,
+		Media: opts.Media, ReadMedia: opts.ReadMedia, WriteImage: opts.WriteImage, WorkflowPlanet: opts.WorkflowPlanet,
 		RulesApplied: opts.RulesApplied, Handoff: opts.Handoff, HandoffApplied: opts.HandoffApplied,
 	})
 }

@@ -43,7 +43,7 @@ type receiptError struct {
 func (e receiptError) Error() string { return "Claude Code " + e.kind + " receipt commit failed" }
 func (e receiptError) Unwrap() error { return e.cause }
 
-func (h *Handle) RunTurn(ctx context.Context, input string, opts driver.TurnOptions) (_ string, err error) {
+func (h *Handle) RunTurn(ctx context.Context, input string, opts driver.TurnOptions) (text string, err error) {
 	if !h.ran.CompareAndSwap(false, true) {
 		return "", errors.New("Claude Code handle already ran a turn")
 	}
@@ -83,6 +83,9 @@ func (h *Handle) RunTurn(ctx context.Context, input string, opts driver.TurnOpti
 		if err == nil {
 			return
 		}
+		if opts.WorkflowPlanet {
+			text = ""
+		}
 		closeTurn()
 		var reclaim *proctree.CleanupError
 		if errors.As(closeErr, &reclaim) {
@@ -93,7 +96,7 @@ func (h *Handle) RunTurn(ctx context.Context, input string, opts driver.TurnOpti
 	if opts.Approve == nil || opts.Ask == nil {
 		return "", driver.ApprovalUnavailable
 	}
-	if h.taskRegistered && opts.Tasks.Dispatch == nil {
+	if h.workflowStar != opts.Tasks.WorkflowStar || h.taskRegistered && opts.Tasks.Dispatch == nil {
 		return "", driver.PermissionUnsupported
 	}
 	if opts.Handoff != nil {
@@ -138,7 +141,7 @@ func (h *Handle) RunTurn(ctx context.Context, input string, opts driver.TurnOpti
 	turn := turnProjection{
 		publish: opts.Emit, streamed: make(map[int][]byte),
 		tools: make(map[string]*toolCall), partialTools: make(map[int]*toolCall),
-		taskRegistered: h.taskRegistered,
+		taskRegistered: h.taskRegistered, workflowPlanet: opts.WorkflowPlanet,
 	}
 	err = h.receiveTurn(work, &turn, opts, func(reason error, action turnFailure) error {
 		sealOnce.Do(func() {
@@ -157,6 +160,9 @@ func (h *Handle) RunTurn(ctx context.Context, input string, opts driver.TurnOpti
 		})
 		return workError(work)
 	})
+	if opts.WorkflowPlanet {
+		return turn.final, err
+	}
 	return turn.text.String(), err
 }
 

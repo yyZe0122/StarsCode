@@ -59,7 +59,8 @@ func NewDriver(instance providerconfig.OfficialInstance, configDir string, ephem
 
 func (Driver) Describe() driver.Capabilities {
 	return driver.Capabilities{
-		Modes: []driver.Mode{driver.Agent}, Effects: driver.AllEffects, HostTasks: true, NativeResume: true, NeedsApprovalBridge: true,
+		Modes: []driver.Mode{driver.Agent}, Effects: driver.AllEffects, CanBeChild: true, HostTasks: true,
+		NativeResume: true, NeedsApprovalBridge: true,
 		SupportsHandoff: true,
 	}
 }
@@ -97,6 +98,9 @@ func (d Driver) Resume(ctx context.Context, backendRef string, spec driver.TurnS
 func (d Driver) bind(ctx context.Context, ref string, spec driver.TurnSpec) (_ driver.Handle, err error) {
 	if err := CheckSelection(spec.Selection); err != nil {
 		return nil, err
+	}
+	if spec.WorkflowStar && spec.Selection.Permission&driver.Task == 0 {
+		return nil, driver.PermissionUnsupported
 	}
 	provider, model, ok := driver.SplitModelRef(spec.Selection.Model)
 	if !ok || d.instance.Driver() != ID || provider != d.instance.ID() || provider != spec.Selection.Provider ||
@@ -151,7 +155,7 @@ func (d Driver) bind(ctx context.Context, ref string, spec driver.TurnSpec) (_ d
 		return nil, err
 	}
 	h := &Handle{rpc: rpc, ref: ref, workspace: launch.Dir, permission: spec.Selection.Permission, rules: spec.Rules,
-		resuming: ref != "", taskRegistered: spec.TaskRegistered}
+		resuming: ref != "", taskRegistered: spec.TaskRegistered, workflowStar: spec.WorkflowStar}
 	if !h.resuming {
 		h.taskRegistered = h.permission&driver.Task != 0
 	}
@@ -161,7 +165,7 @@ func (d Driver) bind(ctx context.Context, ref string, spec driver.TurnSpec) (_ d
 			Cached: spec.PriorUsage.CacheReadTokens, Write: spec.PriorUsage.CacheWriteTokens,
 		}
 	}
-	thread, err := rpc.bindThread(startup, ref, launch.Dir, model, h.taskRegistered, h.observeResumeUsage)
+	thread, err := rpc.bindThread(startup, ref, launch.Dir, model, h.taskRegistered, h.workflowStar, h.observeResumeUsage)
 	if err != nil {
 		return nil, err
 	}
@@ -355,7 +359,7 @@ func (s sandboxPolicy) workspaceOnly(cwd string) bool {
 	return err == nil && samePath(root, cwd) && samePath(resolved, cwd)
 }
 
-func (t *transport) bindThread(ctx context.Context, ref, cwd, model string, taskRegistered bool, onNotification func(rpcMessage) error) (string, error) {
+func (t *transport) bindThread(ctx context.Context, ref, cwd, model string, taskRegistered, workflowStar bool, onNotification func(rpcMessage) error) (string, error) {
 	method := "thread/start"
 	params := map[string]any{
 		"sandbox":        sandboxMode,
@@ -365,6 +369,9 @@ func (t *transport) bindThread(ctx context.Context, ref, cwd, model string, task
 		params["cwd"], params["model"] = cwd, model
 		if taskRegistered {
 			params["dynamicTools"] = taskToolDefinition
+			if workflowStar {
+				params["dynamicTools"] = workflowTaskToolDefinition
+			}
 		}
 	} else {
 		method = "thread/resume"
@@ -405,6 +412,7 @@ type Handle struct {
 	rules          driver.RuleBundle
 	resuming       bool
 	taskRegistered bool
+	workflowStar   bool
 	usageBase      tokenCounts
 	ran            atomic.Bool
 	active         atomic.Pointer[string]
