@@ -14,12 +14,14 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/yyZe0122/starscode/v2/internal/diagnostics"
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
 	"github.com/yyZe0122/starscode/v2/internal/localipc/endpoint"
 	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
@@ -40,6 +42,8 @@ func TestCoreServeSubprocess(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 		defer cancel()
 		dir := coreTestConfig(t)
+		config, err := os.ReadFile(filepath.Join(dir, providerconfig.Filename))
+		coreTestCheck(t, err)
 		cwd := filepath.Dir(dir)
 		alias := filepath.Base(dir) + string(filepath.Separator)
 		ep, err := endpoint.Resolve(dir)
@@ -105,10 +109,10 @@ func TestCoreServeSubprocess(t *testing.T) {
 		}
 		coreTestCheck(t, client.Close())
 
-		entries, err := os.ReadDir(dir)
-		coreTestCheck(t, err)
-		if len(entries) != 1 || entries[0].Name() != providerconfig.Filename {
-			t.Fatalf("core serve wrote configuration or workspace state: %v", entries)
+		assertCoreDir(t, dir, providerconfig.Filename, "platform/")
+		assertCoreDiagnostics(t, dir, instance)
+		if got, err := os.ReadFile(filepath.Join(dir, providerconfig.Filename)); err != nil || !bytes.Equal(got, config) {
+			t.Fatalf("core serve modified configuration: %v", err)
 		}
 	})
 
@@ -198,9 +202,10 @@ func TestCoreServeAcceptsSetupConnections(t *testing.T) {
 		t.Run(state, func(t *testing.T) {
 			dir := t.TempDir()
 			t.Setenv("STARSCODE_HOME", dir)
+			const config = `{"model":"c/m","provider":{"c":{"driver":"codex","executable":"codex"}}}`
 			if state == "invalid" {
 				coreTestCheck(t, os.WriteFile(filepath.Join(dir, providerconfig.LocalFilename), []byte("{"), 0600))
-				coreTestCheck(t, os.WriteFile(filepath.Join(dir, providerconfig.Filename), []byte(`{"model":"c/m","provider":{"c":{"driver":"codex","executable":"codex"}}}`), 0600))
+				coreTestCheck(t, os.WriteFile(filepath.Join(dir, providerconfig.Filename), []byte(config), 0600))
 			}
 			ep, err := endpoint.Resolve(dir)
 			coreTestCheck(t, err)
@@ -231,13 +236,88 @@ func TestCoreServeAcceptsSetupConnections(t *testing.T) {
 			coreTestCheck(t, peer.Close())
 			cancel()
 			coreTestCheck(t, <-done)
-			entries, err := os.ReadDir(dir)
-			coreTestCheck(t, err)
-			if state == "missing" && len(entries) != 0 || state == "invalid" && len(entries) != 2 {
-				t.Fatal("setup wrote files")
+			if state == "missing" {
+				assertCoreDir(t, dir, "platform/")
+			} else {
+				assertCoreDir(t, dir, providerconfig.Filename, providerconfig.LocalFilename, "platform/")
+				for name, want := range map[string]string{providerconfig.Filename: config, providerconfig.LocalFilename: "{"} {
+					if got, err := os.ReadFile(filepath.Join(dir, name)); err != nil || string(got) != want {
+						t.Fatalf("setup modified %s: %v", name, err)
+					}
+				}
 			}
+			assertCoreDiagnostics(t, dir, peer.Negotiated().InstanceID,
+				coreTestRecord{diagnostics.ConfigGet, diagnostics.OK},
+				coreTestRecord{diagnostics.SnapshotLoad, diagnostics.Failed},
+				coreTestRecord{diagnostics.TurnStart, diagnostics.Failed},
+				coreTestRecord{diagnostics.CoreStop, diagnostics.OK})
 		})
 	}
+}
+
+func assertCoreDir(t *testing.T, dir string, want ...string) {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	coreTestCheck(t, err)
+	var names []string
+	for _, entry := range entries {
+		name := entry.Name()
+		if entry.IsDir() {
+			name += "/"
+		} else if !entry.Type().IsRegular() {
+			t.Fatalf("unexpected file type in %s: %v", dir, entry)
+		}
+		names = append(names, name)
+	}
+	if !slices.Equal(names, want) {
+		t.Fatalf("entries in %s = %v, want %v", dir, names, want)
+	}
+}
+
+type coreTestRecord struct {
+	operation diagnostics.Operation
+	result    diagnostics.Result
+}
+
+// These fresh homes have a single persistent writer and no log rotation.
+func assertCoreDiagnostics(t *testing.T, home, instance string, afterStart ...coreTestRecord) []byte {
+	t.Helper()
+	platform := filepath.Join(home, "platform")
+	assertCoreDir(t, platform, "v2/")
+	assertCoreDir(t, filepath.Join(platform, "v2"), "logs/")
+	logs := filepath.Join(platform, "v2", "logs")
+	path := filepath.Join(logs, "diag-1.jsonl")
+	// Startup queues the first record without waiting for the disk writer.
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		info, err := os.Lstat(path)
+		if err == nil && info.Size() > 0 {
+			break
+		}
+		if err != nil && !errors.Is(err, os.ErrNotExist) || time.Now().After(deadline) {
+			t.Fatalf("waiting for the persistent Core start record: %v", err)
+		}
+		time.Sleep(time.Millisecond)
+	}
+	assertCoreDir(t, logs, "diag-1.jsonl", "writer.lock")
+	if info, err := os.Stat(filepath.Join(logs, "writer.lock")); err != nil || info.Size() != 0 {
+		t.Fatalf("expected an empty diagnostic lock: %v, %v", info, err)
+	}
+	data, err := os.ReadFile(path)
+	coreTestCheck(t, err)
+	want := append([]coreTestRecord{{diagnostics.CoreStart, diagnostics.OK}}, afterStart...)
+	var got []coreTestRecord
+	for line := range bytes.Lines(data) {
+		entry, err := diagnostics.DecodeLine(line)
+		if err != nil || entry.Seq != diagnostics.Sequence(len(got)+1) || entry.Fields != (diagnostics.Fields{InstanceID: instance}) {
+			t.Fatalf("unexpected persistent diagnostic at line %d: %+v, %v", len(got)+1, entry, err)
+		}
+		got = append(got, coreTestRecord{entry.Operation, entry.Result})
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("persistent diagnostics = %v, want %v", got, want)
+	}
+	return data
 }
 
 func TestCoreConnectionDoesNotLaunchOnEndpointRejection(t *testing.T) {

@@ -357,8 +357,10 @@ func TestCLIStatusPrefixPreservesOutputAndFailureAfterPeerClose(t *testing.T) {
 				{TaskID: fixtureTree, StartSeq: 1, State: localipc.RulesUnrecorded},
 			}})
 			sub := request("subscribe")
+			if sub.Params != (localipc.SubscribeParams{TreeID: fixtureTree, AfterSeq: 0}) {
+				t.Fatalf("subscription must include the root admission: %+v", sub.Params)
+			}
 			send(localipc.Result{RequestID: sub.RequestID, Value: localipc.SubscribeResult{Mode: "replay", HeadSeq: 1}})
-			status := request("status")
 			event := func(seq int64, kind string, body any) {
 				t.Helper()
 				payload, err := json.Marshal(body)
@@ -368,6 +370,11 @@ func TestCLIStatusPrefixPreservesOutputAndFailureAfterPeerClose(t *testing.T) {
 				send(localipc.Event{SubscriptionID: sub.RequestID, Event: localipc.TreeEvent{
 					TreeID: fixtureTree, Seq: seq, At: "2026-12-09T00:00:00Z", Type: kind, Payload: payload,
 				}})
+			}
+			event(1, "run.started", map[string]string{"run_id": fixtureRun})
+			status := request("status")
+			if status.Params != (localipc.RunParams{TreeID: fixtureTree, RunID: fixtureRun}) {
+				t.Fatalf("status target = %+v", status.Params)
 			}
 			const failure = "committed failure after the last delta"
 			event(2, "interaction.requested", map[string]string{
@@ -381,7 +388,8 @@ func TestCLIStatusPrefixPreservesOutputAndFailureAfterPeerClose(t *testing.T) {
 				send(localipc.Error{RequestID: status.RequestID, Code: code, Detail: "status unavailable"})
 			}
 			_ = peer.Close()
-			if err := waitForTurnExit(t, done); out.String() != "last output\n" || err == nil || err.Error() != failure {
+			wantReceipt := "tree_id=" + fixtureTree + " run_id=" + fixtureRun + "\n"
+			if err := waitForTurnExit(t, done); out.String() != "last output\n" || diagnostics.String() != wantReceipt || err == nil || err.Error() != failure {
 				t.Fatalf("stdout = %q, stderr = %q, error = %v", out.String(), diagnostics.String(), err)
 			}
 		})

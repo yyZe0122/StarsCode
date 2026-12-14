@@ -111,7 +111,7 @@ func TestEphemeralCoreConnectionsStayIsolatedWithPersistentCore(t *testing.T) {
 		startGatedProviderTurn(w)
 		<-r.Context().Done()
 	})
-	persistent := startPersistentRunTestCore(t, home)
+	persistent, checkFiles := startIdleRunTestCore(t, home, workspace)
 	ctx := fixtureTurnContext(t)
 	connector := defaultCoreConnector()
 	resolve, dialFirst, redial := connector.resolve, connector.dialOrLaunch, connector.dial
@@ -173,6 +173,7 @@ func TestEphemeralCoreConnectionsStayIsolatedWithPersistentCore(t *testing.T) {
 	if state, _, err := firstClient.Status(ctx, firstTarget); err != nil || state.State != "running" {
 		t.Fatalf("first ephemeral turn = %+v, %v", state, err)
 	}
+	checkFiles()
 	closeTestCoreConnection(t, first)
 	if _, _, err := firstClient.Status(ctx, firstTarget); !errors.Is(err, io.ErrClosedPipe) {
 		t.Fatalf("closed ephemeral connection still usable: %v", err)
@@ -189,7 +190,7 @@ func TestEphemeralCoreConnectionsStayIsolatedWithPersistentCore(t *testing.T) {
 		t.Fatalf("ephemeral endpoint calls: resolve=%d initial=%d redial=%d launch=%d", resolves.Load(), firstDials.Load(), redials.Load(), launches.Load())
 	}
 	closeTestCoreConnection(t, second)
-	assertEphemeralFiles(t, home, workspace)
+	checkFiles()
 }
 
 type failCoreHello struct {

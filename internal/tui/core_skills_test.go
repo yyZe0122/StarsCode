@@ -411,15 +411,31 @@ func TestCoreTUISlashPrecedenceAndNativeInput(t *testing.T) {
 	m.Update(tea.PasteMsg{Content: "  参数 "})
 	send("/code review  参数 ", "completed", "Use skill code review:\nNative file body\n\n 参数 ")
 
-	// The Core retains its runtime snapshot while the client can re-read metadata.
+	// The next turn uses the saved template on the same Native session.
 	tuiSkillsConfig(t, config, providerconfig.LocalFilename, provider.URL, "",
-		`{"commands":{"local-only":{"template":"wrong runtime expansion"}}}`)
-	tuiStep(t, m, tuiSelectionSlash(m, "/skills"))
-	tuiPress(m, tea.KeyEscape)
-	tuiSkillsDraft(m, "/local")
-	tuiViewContains(t, m, "/local-only · 自定义命令")
-	tuiPress(m, tea.KeyDown)
-	tuiPress(m, tea.KeyEnter)
+		`{"compaction":{"enabled":false},"task":{"enabled":false},"commands":{"local-only":{"template":"Saved template"}}}`)
+	completeLocal := func() {
+		t.Helper()
+		tuiStep(t, m, tuiSelectionSlash(m, "/skills"))
+		tuiPress(m, tea.KeyEscape)
+		tuiSkillsDraft(m, "/local")
+		tuiViewContains(t, m, "/local-only · 自定义命令")
+		tuiPress(m, tea.KeyDown)
+		tuiPress(m, tea.KeyEnter)
+	}
+	backend := m.binding.selection.BackendRef
+	completeLocal()
+	send("/local-only", "completed", "Saved template")
+	if backend == "" || m.binding.selection.BackendRef != backend {
+		t.Fatalf("Native session changed after saving a template: %q -> %q", backend, m.binding.selection.BackendRef)
+	}
+
+	// A completion can go stale before submission. Restore the original
+	// configuration after selection and require Native to reject the raw input.
+	completeLocal()
+	if err := os.Remove(filepath.Join(config, providerconfig.LocalFilename)); err != nil {
+		t.Fatal(err)
+	}
 
 	// The terminal IPC record has the failed state; check the exact error
 	// from the same Native implementation with the original snapshot.

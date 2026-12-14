@@ -101,7 +101,7 @@ func TestEphemeralTUIEnablesNativeQuestionsWithoutOpeningPersistentCore(t *testi
 	if err := os.WriteFile(cache, []byte("{"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	persistent := startPersistentRunTestCore(t, home)
+	persistent, checkStorage := startIdleRunTestCore(t, home, workspace, modelcatalog.CacheDirName+"/")
 	t.Setenv("TERM", "xterm-256color")
 	t.Setenv("TEA_TRACE", filepath.Join(workspace, "trace.log"))
 	t.Setenv("TEA_DEBUG", "true")
@@ -116,20 +116,10 @@ func TestEphemeralTUIEnablesNativeQuestionsWithoutOpeningPersistentCore(t *testi
 
 	checkFiles := func() {
 		t.Helper()
-		for dir, entries := range map[string][]string{home: {"agent.json", modelcatalog.CacheDirName}, cacheDir: {modelcatalog.CacheFilename}, workspace: nil} {
-			files, err := os.ReadDir(dir)
-			var names []string
-			for _, file := range files {
-				names = append(names, file.Name())
-			}
-			if err != nil || !slices.Equal(names, entries) {
-				t.Fatalf("temporary execution changed %q: %v, %v", dir, names, err)
-			}
-		}
-		for file, contents := range map[string]string{path: config, cache: "{"} {
-			if got, err := os.ReadFile(file); err != nil || string(got) != contents {
-				t.Fatalf("temporary execution modified %q: %v", file, err)
-			}
+		checkStorage()
+		assertCoreDir(t, cacheDir, modelcatalog.CacheFilename)
+		if got, err := os.ReadFile(cache); err != nil || string(got) != "{" {
+			t.Fatalf("temporary execution modified %q: %v", cache, err)
 		}
 	}
 

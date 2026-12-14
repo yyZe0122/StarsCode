@@ -318,14 +318,10 @@ data: [DONE]
 `)
 	})
 	path := filepath.Join(home, "agent.json")
-	config, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
 	if err := os.Chmod(path, 0o400); err != nil {
 		t.Fatal(err)
 	}
-	persistent := startPersistentRunTestCore(t, home)
+	persistent, checkFiles := startIdleRunTestCore(t, home, workspace)
 	var out, errOut bytes.Buffer
 	if err := runTurnCommand(t.Context(), "run", []string{"--ephemeral", "--mode", "plan", "objective"}, &out, &errOut, rejectPersistentCoreCalls(t).open); err != nil {
 		t.Fatalf("run = %v, stderr = %q", err, errOut.String())
@@ -333,22 +329,37 @@ data: [DONE]
 	if out.String() != "temporary answer\n" {
 		t.Fatalf("stdout = %q", out.String())
 	}
-	entries, err := os.ReadDir(home)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(entries) != 1 || entries[0].Name() != "agent.json" {
-		t.Fatalf("ephemeral run changed the config directory: %v", entries)
-	}
-	if contents, err := os.ReadFile(path); err != nil || !bytes.Equal(contents, config) {
-		t.Fatalf("reading original config after run: %q, %v", contents, err)
+	if info, err := os.Stat(path); err != nil || info.Mode().Perm()&0o222 != 0 {
+		t.Fatalf("configuration no longer read-only: %v, %v", info, err)
 	}
 	id := runReceipt(t, errOut.String())
 	if _, err := persistent.Status(id); err == nil || !strings.Contains(err.Error(), "not_found") {
 		t.Fatalf("persistent Core recognized the ephemeral turn: %v", err)
 	}
-	if entries, err := os.ReadDir(workspace); err != nil || len(entries) != 0 {
-		t.Fatalf("ephemeral run changed the workspace: %v, %v", entries, err)
+	checkFiles()
+}
+
+// The idle persistent Core is the only disk writer. Its startup record must
+// stay byte-for-byte unchanged during temporary runs and after they exit.
+func startIdleRunTestCore(t *testing.T, home, workspace string, extra ...string) (*core.Core, func()) {
+	t.Helper()
+	path := filepath.Join(home, "agent.json")
+	config, err := os.ReadFile(path)
+	coreTestCheck(t, err)
+	persistent := startPersistentRunTestCore(t, home)
+	start := assertCoreDiagnostics(t, home, persistent.InstanceID())
+	names := append([]string{"agent.json"}, extra...)
+	names = append(names, "platform/")
+	return persistent, func() {
+		t.Helper()
+		assertCoreDir(t, home, names...)
+		assertCoreDir(t, workspace)
+		if data, err := os.ReadFile(path); err != nil || !bytes.Equal(data, config) {
+			t.Fatalf("temporary execution modified agent.json: %v", err)
+		}
+		if data := assertCoreDiagnostics(t, home, persistent.InstanceID()); !bytes.Equal(data, start) {
+			t.Fatal("temporary execution modified persistent diagnostics")
+		}
 	}
 }
 
