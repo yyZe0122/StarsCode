@@ -553,6 +553,8 @@ func decodeResult(o object, frameBytes int) (Frame, error) {
 			return nil, ErrFrameSize
 		}
 		result.Value, err = decodeLogsResult(value, result.RequestID)
+	case value["model_rule"] != nil || value[ModelRulePreview] != nil || value["model_rule_saved"] != nil:
+		result.Value, err = decodeModelRuleResult(value, frameBytes)
 	case value["catalog"] != nil || value["config"] != nil || value["config_write"] != nil:
 		result.Value, err = decodeConfigResult(value, frameBytes)
 	case value["profiles"] != nil || value["profile"] != nil || value["profile_write"] != nil:
@@ -764,6 +766,9 @@ func (s *Server) registerWrite(req Request) (*receipt, string) {
 	key := signature(req)
 	var videoInput, antigravity, profileCandidates bool
 	switch p := req.Params.(type) {
+	case ModelRuleSaveParams:
+		profileCandidates = p.Draft.ProfileRef != nil && !p.Draft.NoProfileCandidates
+		antigravity = p.Draft.ProfileRef != nil && !p.Draft.NoAntigravity
 	case StartTurnParams:
 		videoInput = p.VideoInput && p.MayUseVideo()
 		profileCandidates = !p.NoProfileCandidates && p.MayUseProfileCandidates()
@@ -804,6 +809,8 @@ func (s *Server) registerWrite(req Request) (*receipt, string) {
 
 func executeWrite(host Host, req Request) (any, error) {
 	switch p := req.Params.(type) {
+	case ModelRuleSaveParams:
+		return host.(modelRulesHost).ModelRuleSave(p)
 	case MediaUploadBeginParams:
 		return p.mediaReply().checked(host.(mediaVideoHost).MediaUploadBegin(p))
 	case MediaUploadChunkParams:

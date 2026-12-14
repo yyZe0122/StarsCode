@@ -15,11 +15,11 @@ function key(ref: ProfileRef) {
 }
 
 function mismatch(node: WorkflowNode, profile: Declaration) {
-  if (node.kind !== profile.kind) return "角色种类与节点不符。";
-  if (profileUsesAntigravity(profile)) return "Antigravity CLI 仅支持普通文本对话，不能用于工作流。";
-  if (node.model !== undefined && profile.binding.slot !== "default") return "此角色已锁定模型，请先清除节点模型。";
-  if (node.inputs?.some(p => !profile.input_modalities.includes(p.modality))) return "角色不支持此节点的输入模态。";
-  if (node.outputs?.some(p => !profile.output_modalities.includes(p.modality))) return "角色不支持此节点的输出模态。";
+  if (node.kind !== profile.kind) return "模板种类与节点不符。";
+  if (profileUsesAntigravity(profile)) return "Antigravity CLI 仅支持普通文本对话，不能用于群星系统。";
+  if (node.model !== undefined && profile.binding.slot !== "default") return "此模板已锁定模型，请先清除节点模型。";
+  if (node.inputs?.some(p => !profile.input_modalities.includes(p.modality))) return "模板不支持此节点的输入模态。";
+  if (node.outputs?.some(p => !profile.output_modalities.includes(p.modality))) return "模板不支持此节点的输出模态。";
 }
 
 // An ID is safe to expose only after every participating layer has covered
@@ -59,7 +59,7 @@ export function createWorkflowProfilePicker(session: ThreadSession) {
     const valid = () => dialog.open && request.current() && connection === session.connection
       && workspace === session.workspace && connection.negotiated === ack;
     const header = element("header");
-    const title = layers[scope] + "工作流 · 选择" + (node.kind === "star" ? "恒星" : "行星");
+    const title = layers[scope] + "群星系统 · 选择" + (node.kind === "star" ? "恒星" : "行星");
     dialog.setAttribute("aria-label", title);
     const close = element("button", "取消", "quiet");
     header.append(element("h2", title), element("span", node.node_id), close);
@@ -76,7 +76,7 @@ export function createWorkflowProfilePicker(session: ThreadSession) {
     panel.append(nav, list, pages);
     const detail = element("section", "", "role-detail");
     detail.tabIndex = 0;
-    detail.setAttribute("aria-label", "角色详情");
+    detail.setAttribute("aria-label", "模板详情");
     const footer = element("footer");
     const status = element("span");
     status.setAttribute("role", "status");
@@ -84,11 +84,12 @@ export function createWorkflowProfilePicker(session: ThreadSession) {
     for (const button of [close, refresh, prev, next, choose]) button.type = "button";
     footer.append(status, choose);
     dialog.append(header, panel, detail, footer);
-    (request.trigger.closest("dialog") ?? document.body).append(dialog);
+    request.trigger.closest("dialog")!.append(dialog);
     function cancel() {
       dismiss = undefined;
       dialog.close();
       dialog.remove();
+      request.trigger.focus();
     }
     dismiss = cancel;
     close.onclick = cancel;
@@ -107,7 +108,7 @@ export function createWorkflowProfilePicker(session: ThreadSession) {
       const reader = begin();
       list.querySelector("[aria-current]")?.removeAttribute("aria-current");
       button.setAttribute("aria-current", "true");
-      detail.textContent = "正在核对角色版本…";
+      detail.textContent = "正在核对模板版本…";
       detail.focus();
       status.textContent = "";
       try {
@@ -118,7 +119,7 @@ export function createWorkflowProfilePicker(session: ThreadSession) {
         detail.replaceChildren(element("h3", profile.display_name, "profile-name"), profileDescription(item));
         detail.scrollTop = 0;
         const problem = mismatch(node, profile);
-        status.textContent = problem ?? "请核对来源、提示词与权限。绑定只修改此节点的角色引用。";
+        status.textContent = problem ?? "请核对来源、提示词与权限。绑定只修改此节点的模板引用。";
         if (problem) return;
         choose.disabled = false;
         choose.onclick = async () => {
@@ -150,7 +151,7 @@ export function createWorkflowProfilePicker(session: ThreadSession) {
       prev.disabled = next.disabled = true;
       list.replaceChildren();
       count.textContent = "正在读取…";
-      detail.textContent = "选择角色查看详情。仅列出本层及更低层中，同 ID 优先级最高的活动版本。";
+      detail.textContent = "选择模板查看详情。仅列出本层及更低层中，同 ID 优先级最高的活动版本。";
       status.textContent = "按节点种类及已声明的端口模态核对。";
       try {
         const page = await directory(reader, scope, cursors[index]);
@@ -160,7 +161,7 @@ export function createWorkflowProfilePicker(session: ThreadSession) {
         count.textContent = "第 " + (index + 1) + " 页 · " + page.rows.length + " 项";
         next.disabled = !page.next;
         next.onclick = () => void load(index + 1);
-        if (!page.rows.length) detail.textContent = page.next ? "本页没有活动角色，请继续翻页。" : "本页没有活动角色。";
+        if (!page.rows.length) detail.textContent = page.next ? "本页没有活动模板，请继续翻页。" : "本页没有活动模板。";
         for (const row of page.rows) {
           const li = element("li");
           const button = element("button", "", "quiet");
@@ -182,11 +183,11 @@ export function createWorkflowProfilePicker(session: ThreadSession) {
     }
 
     refresh.onclick = () => void load(0);
-    dialog.showModal();
+    dialog.show();
     if (ack.capabilities.includes("agent_profiles_read")) void load(0);
     else {
       refresh.disabled = prev.disabled = next.disabled = choose.disabled = true;
-      status.textContent = "本次连接不能读取角色，请取消选择。";
+      status.textContent = "本次连接不能读取模板，请取消选择。";
       close.focus();
     }
   }

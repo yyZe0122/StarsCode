@@ -76,7 +76,7 @@ function inRange(value: number, min: number, max: number) {
 // Only local form constraints. Core checks the complete graph, effective
 // budgets, project overrides and active profiles on save.
 function validate(graph: WorkflowV1, scope: ProfileScope): WorkflowDraftIssue | undefined {
-  if (!workflowId.test(graph.workflow_id)) return { field: "workflow_id", message: "工作流 ID " + idHint };
+  if (!workflowId.test(graph.workflow_id)) return { field: "workflow_id", message: "群星系统 ID " + idHint };
   if (!/\P{White_Space}/u.test(graph.display_name)) return { field: "display_name", message: "请填写显示名。" };
   const { limits, nodes, terminal_ids, edges } = graph;
   if (!inRange(limits.default_node_retries, 0, 8)) return { field: "default_node_retries", message: "默认重试须为 0–8 的整数。" };
@@ -94,10 +94,10 @@ function validate(graph: WorkflowV1, scope: ProfileScope): WorkflowDraftIssue | 
     if (!validNodeModel(node)) return { node, field: "model",
       message: kind === "human_gate" ? "人工门不能指定模型。" : "请使用完整的 实例/模型 引用，或恢复继承。" };
     if (kind === "human_gate") {
-      if (ref) return { node, field: "profile_ref", message: "人工门不能绑定角色。" };
+      if (ref) return { node, field: "profile_ref", message: "人工门不能绑定模板。" };
     } else if (!ref || !workflowId.test(ref.profile_id) || !/^[0-9a-f]{64}$/.test(ref.revision)
         || !(priority[ref.scope] <= priority[scope])) {
-      return { node, field: "profile_ref", message: "请选择本层或更低层的同类角色。" };
+      return { node, field: "profile_ref", message: "请选择本层或更低层的同类模板。" };
     }
     if (kind === "star" && node.required !== undefined) {
       return { node, field: "required", message: "恒星不能声明必经属性。" };
@@ -140,7 +140,7 @@ function validate(graph: WorkflowV1, scope: ProfileScope): WorkflowDraftIssue | 
   const canonical = JSON.stringify({ ...graph, nodes: normalized }).replace(/[<>&\u2028\u2029]/g, "\\u0000");
   const encoder = new TextEncoder();
   if (encoder.encode(raw).length > 128 * 1024 || encoder.encode(canonical).length > 128 * 1024) {
-    return { field: "workflow", message: "工作流原文和规范化内容均不能超过 128 KiB。" };
+    return { field: "workflow", message: "群星系统原文和规范化内容均不能超过 128 KiB。" };
   }
 }
 
@@ -180,7 +180,7 @@ export function createWorkflowDraft(scope: ProfileScope, saved?: WorkflowV1) {
     return () => listeners.delete(listener);
   }
   function check(): WorkflowDraftIssue | undefined {
-    if (fixedId !== undefined && graph.workflow_id !== fixedId) return { field: "workflow_id", message: "不能更改已有工作流的 ID。" };
+    if (fixedId !== undefined && graph.workflow_id !== fixedId) return { field: "workflow_id", message: "不能更改已有群星系统的 ID。" };
     return validate(graph, scope);
   }
   function read(show?: (issue: WorkflowDraftIssue) => void) {

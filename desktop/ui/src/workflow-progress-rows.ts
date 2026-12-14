@@ -58,9 +58,9 @@ function declaration(node: ExecutionNode, graph: ExecutionGraph) {
       && p.ref.revision === ref.revision)!;
     const scope = { global: "全局", workspace: "工作区", project: "项目" }[ref.scope];
     const binding = node.model ? "图中指定 " + node.model + (node.kind === "star" ? "（启动时可另选）" : "") : profile.default_slot
-      ? node.kind === "star" ? "启动时确定主模型" : "按用途回退到首次恒星模型" : "角色固定模型";
+      ? node.kind === "star" ? "启动时确定主模型" : "按用途回退到首次恒星模型" : "模板固定模型";
     const directory = profile.worktree === "inherit" ? "继承工作目录" : "独立工作树";
-    body.append(line(`${scope}角色 · ${ref.profile_id} · ${profile.role}`), element("code", ref.revision),
+    body.append(line(`${scope} · ${node.kind === "star" ? "恒星" : "行星"} · ${ref.profile_id} · ${profile.role}`), element("code", ref.revision),
       line(`${profile.mode} · 权限上限 ${profile.permission_ceiling} · ${directory} · ${binding}`));
   }
   if (node.kind === "planet") body.append(line(`初始重试上限 ${node.max_retries}`));

@@ -15,7 +15,7 @@ const layers = { global: "全局", workspace: "工作区", project: "项目" };
 export type ProfileAction = keyof typeof labels;
 
 interface Management extends WriteGuard {
-  panel: HTMLDialogElement;
+  panel: HTMLElement;
   session: ThreadSession;
   action: ProfileAction;
   workspace: string;
@@ -42,13 +42,13 @@ function target(workspace: string, scope: ProfileScope, profile_id: string, expe
 }
 
 function impact(action: ProfileAction, scope: ProfileScope, archived: boolean) {
-  const lower = scope === "global" ? "" : "下层同 ID 的活动角色可能重新生效，需重新选择。";
+  const lower = scope === "global" ? "" : "下层同 ID 的活动模板可能重新生效，需重新选择。";
   switch (action) {
-    case "delete": return "永久删除此层的角色文件，无法撤销。" + lower;
-    case "archive": return "仅撤下此层角色，保留文件，可稍后恢复。" + lower;
-    case "restore": return "将此归档版本恢复为启用状态，可能遮蔽下层同 ID 的角色。";
-    case "save": return archived ? "保存后仍为归档状态。需要启用时请单独恢复。" : "将替换此层角色的全部字段。";
-    case "create": return "仅在此层没有同 ID 文件时新建，已有角色不会被覆盖。";
+    case "delete": return "永久删除此层的模板文件，无法撤销。" + lower;
+    case "archive": return "仅撤下此层模板，保留文件，可稍后恢复。" + lower;
+    case "restore": return "将此归档版本恢复为启用状态，可能遮蔽下层同 ID 的模板。";
+    case "save": return archived ? "保存后仍为归档状态。需要启用时请单独恢复。" : "将替换此层模板的全部字段。";
+    case "create": return "仅在此层没有同 ID 文件时新建，已有模板不会被覆盖。";
   }
 }
 
@@ -123,11 +123,11 @@ export function openProfileManagement(options: Management) {
     const name = labels[action];
     const locked = !available();
     const pending = writing || review === "unknown" && !latest;
-    heading.textContent = discard ? "放弃未保存的角色草稿？" : review ? "核对角色版本"
-      : saved ? "角色操作已完成" : confirmed ? `确认${name}角色？` : `${layers[scope]}角色 · ${action === "save" ? "编辑" : name}`;
+    heading.textContent = discard ? "放弃未保存的模板草稿？" : review ? "核对模板版本"
+      : saved ? "模板操作已完成" : confirmed ? `确认${name}模板？` : `${layers[scope]}模板 · ${action === "save" ? "编辑" : name}`;
     identity.replaceChildren(element("dt", "工作区"), element("dd", workspace || "未打开项目"),
       element("dt", "物理层"), element("dd", layers[scope]));
-    if (id) identity.append(element("dt", "角色 ID"), element("dd", id),
+    if (id) identity.append(element("dt", "模板 ID"), element("dd", id),
       element("dt", "基准版本"), element("dd", revision));
     warning.hidden = !confirmed || !!review || !!saved;
     warning.textContent = impact(action, scope, item?.profile.state === "archived");
@@ -142,11 +142,11 @@ export function openProfileManagement(options: Management) {
       }
     }
     if (scope === "project" && (action === "create" || action === "save" || action === "restore")) {
-      warning.textContent += " 项目角色可随 Git 分享，勿写入凭据或本机配置。";
+      warning.textContent += " 项目模板可随 Git 分享，勿写入凭据或本机配置。";
     }
     status.textContent = writing ? `正在等待${name}回执…` : [message,
       locked && !saved ? "原连接或目录已变化。此处保留原目标，不能再提交，请返回目录重新打开。" : "",
-      review && !canCheck() ? "请在原工作区连接支持读取角色的 Core 后核实。" : "",
+      review && !canCheck() ? "请在原工作区连接支持读取模板的 Core 后核实。" : "",
     ].filter(Boolean).join(" ");
     status.hidden = !status.textContent;
     if (editor) {
@@ -205,7 +205,7 @@ export function openProfileManagement(options: Management) {
 
   function notify(focus: boolean) {
     const owner = `${workspace || "未打开项目"} · ${layers[scope]} · ${id}`;
-    options.suspend(`${owner}　${writing ? "正在等待角色操作回执…" : message}`, focus);
+    options.suspend(`${owner}　${writing ? "正在等待模板操作回执…" : message}`, focus);
   }
 
   function cancelDiscard() {
@@ -243,7 +243,7 @@ export function openProfileManagement(options: Management) {
     if (editor && !profile) return;
     if (profile && (usesProfileCandidates(profile) && !ack.capabilities.includes("profile_model_candidates")
       || profileUsesAntigravity(profile) && !ack.capabilities.includes("official_local_auth"))) {
-      message = "本次连接缺少写入此角色模型绑定的权限。请重新连接支持相应能力的 Core。";
+      message = "本次连接缺少写入此模板模型绑定的权限。请重新连接支持相应能力的 Core。";
       render();
       status.focus();
       return;
@@ -285,7 +285,7 @@ export function openProfileManagement(options: Management) {
         : await profile_save({ params: { ...params, profile: draft.profile! }, ack, current });
       if (!matches(receipt, draft.profile)) throw { code: "run_unresolved" };
       options.onWritten(receipt);
-      const summary = `${layers[scope]}角色 ${id} 已${labels[action]}。`;
+      const summary = `${layers[scope]}模板 ${id} 已${labels[action]}。`;
       saved = { profile_id: id, summary };
       // Only a verified receipt can outlive the original detail selection.
       if (options.sameDirectory() && draft.version === generation()) return finish();
@@ -295,11 +295,11 @@ export function openProfileManagement(options: Management) {
       const code = failure?.code;
       const request = failure?.request_id;
       const suffix = typeof request === "string" && /^[0-9a-f]{32}$/.test(request) ? ` 请求 ID ${request}` : "";
-      if (error === unavailableModel) message = "无法在已保存目录中确认所选模型，角色未提交。请重新打开目录核对。";
+      if (error === unavailableModel) message = "无法在已保存目录中确认所选模型，模板未提交。请重新打开目录核对。";
       else if (code === "write_not_submitted") message = "本次操作未提交，请核对目标后重新确认。";
       else if (code === "profile_conflict") {
         review = "conflict";
-        message = "角色版本冲突，未覆盖文件。请重读此层并对照原稿。" + suffix;
+        message = "模板版本冲突，未覆盖文件。请重读此层并对照原稿。" + suffix;
       } else if (code && rejected.has(code)) {
         message = "Core 已拒绝本次操作。" + problem(error);
       } else {
@@ -357,7 +357,7 @@ export function openProfileManagement(options: Management) {
       if (!current()) return;
       if ((error as BridgeError)?.code === "not_found") {
         latest = "absent";
-        comparison.append(element("p", "此层当前没有同 ID 的角色。"));
+        comparison.append(element("p", "此层当前没有同 ID 的模板。"));
       } else comparison.append(element("p", "未能核实。" + problem(error), "profile-error"));
     }
     checking = false;
@@ -392,8 +392,8 @@ export function openProfileManagement(options: Management) {
   }
 
   function resume() {
-    if (closed || dialog.open || !panel.open) return;
-    dialog.showModal();
+    if (closed || dialog.open || panel.hidden) return;
+    dialog.show();
     render();
     focusStart();
   }

@@ -29,8 +29,8 @@ export function createOfficialModels(provider: ProviderView, view: ConfigView,
     product: () => localProduct(provider.driver, provider.auth_mode), models: render,
   });
   fields.append(live.root, element("p", "勾选要保留的模型。移出目录会清除对应强度，主模型和其他绑定不变。", "setup-hint"),
-    list, label("添加其他模型 ID（不含实例前缀）", custom),
-    element("p", "最多 128 项。离线建议来自官方文档，不代表账号权限。切换主模型请返回目录点「编辑绑定」。", "setup-hint"));
+    list, label("手填模型 ID（不含实例前缀）", custom),
+    element("p", "最多 128 项。离线建议来自官方文档，不代表账号权限。切换主模型请保存后返回「已添加」，点模型旁的「设为默认」。", "setup-hint"));
   if (requested && !saved.includes(requested)) {
     if (bound.has(requested) || local.includes(requested)) checked.add(requested);
     else custom.value = requested;
@@ -55,7 +55,7 @@ export function createOfficialModels(provider: ProviderView, view: ConfigView,
         };
         entries.set(id, toggle);
         const role = prefix + id === view.main ? "主模型" : bound.has(id) ? "已绑定" : "";
-        const source = available.has(id) ? "程序返回" : saved.includes(id) || role ? "" : local.includes(id) ? "离线建议" : "草稿";
+        const source = available.has(id) ? "官方发现" : saved.includes(id) || role ? "" : local.includes(id) ? "离线建议" : "草稿";
         return modelLabel(model, toggle, [saved.includes(id) && "已添加", role, source].filter(Boolean).join(" · "));
       },
       change(id, value) {

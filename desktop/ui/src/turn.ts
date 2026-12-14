@@ -57,9 +57,9 @@ export function currentProfile(session: ThreadSession, profile: ProfileChoice) {
 export function modelHint(code?: string) {
   if (code === "session_binding_missing") return "此会话缺少连接身份摘要，历史仅供查看。请点「新对话」继续。";
   if (code === "session_connection_changed") return "会话已暂停。原连接已删除，或服务地址、实际模型、认证范围已变化。请恢复原连接或新建对话，不会自动重发。";
-  if (code === "credential_unavailable") return "凭据不可用。请在「设置 → 管理实例与模型」核对原连接的凭据，进程环境变量优先。";
-  if (code === "model_unavailable") return "模型不可用。请在「设置 → 管理实例与模型」核对模型和凭据。";
-  if (code === "profile_candidates_exhausted") return "这个角色的首选和备用模型都不可用。请在「角色」中核对候选顺序，并检查连接和凭据。";
+  if (code === "credential_unavailable") return "凭据不可用。请在「设置 → 管理已添加」核对原连接的凭据，进程环境变量优先。";
+  if (code === "model_unavailable") return "模型不可用。请在「设置 → 管理已添加」核对模型和凭据。";
+  if (code === "profile_candidates_exhausted") return "此模板的首选和备用模型都不可用。请在「恒星与行星」中核对候选顺序，并检查连接和凭据。";
   if (code === "config_error") return "配置检查未通过。请核对所选连接的密钥或登录方式，以及已启用功能的配置。";
   return "";
 }
@@ -75,9 +75,9 @@ export function writeError(error: unknown) {
 
 export function rootRoleError(requested?: string, current?: string) {
   if (!requested) return;
-  if (current && requested !== current) return "续轮须沿用当前根角色。";
+  if (current && requested !== current) return "续轮须沿用当前根任务职责。";
   if (requested === "web" || !/^[a-z][a-z0-9_-]{0,63}$/.test(requested)) {
-    return "请填写 general、explore 或有效的自定义根角色。";
+    return "请填写 general、explore 或有效的自定义根任务职责。";
   }
 }
 
@@ -97,7 +97,7 @@ export function unsupportedHandoff(source: string, target: string) {
 export function nextTurn(session: ThreadSession, draft: Draft, profiled: boolean,
   main?: TurnModel): StartTurnParams | HandoffRequest | string {
   const { connection, workspace, selectedTree, root } = session;
-  if (session.workflowTree) return "工作流由恒星监督，不能发送普通续轮、选择模型或交接。结束当前轮次不代表工作流已完成。";
+  if (session.workflowTree) return "群星系统由恒星监督，不能发送普通续轮、选择模型或交接。结束当前轮次不代表群星系统已完成。";
   if (!workspace || connection.status !== "connected") return "连接后才能发送。";
   if (selectedTree ? !session.caughtUp : session.loading) return "核实线程和工作区后才能发送。";
   if (draft.sending) return draft.attachment ? "正在核对附件并等待启动回执…" : "正在等待启动回执…";
@@ -109,8 +109,8 @@ export function nextTurn(session: ThreadSession, draft: Draft, profiled: boolean
   const params: StartTurnParams = { workspace, input: edits.input?.value ?? "" };
   if (attachment && !/\P{White_Space}/u.test(params.input)) params.input = "";
   if (profile) {
-    if (!currentProfile(session, profile)) return "角色选择已失效，请重新核对并选用，或清除角色。";
-    if (choices.some(key => edits[key])) return "角色模板与手动选择不能同时使用，请先清除选择。";
+    if (!currentProfile(session, profile)) return "恒星选择已失效，请重新核对并选用，或清除恒星。";
+    if (choices.some(key => edits[key])) return "恒星模板与手动选择不能同时使用，请先清除选择。";
     if (profile.driver === "antigravity") {
       const error = antigravityProblem(connection.negotiated);
       if (error) return error;
@@ -167,7 +167,7 @@ export function nextTurn(session: ThreadSession, draft: Draft, profiled: boolean
   if (attachment && driver !== "native") return videoMime(attachment.file.type)
     ? "短视频需要支持 videoInput 的 Native Gemini 模型。" : "图片需要支持 imageInput 的 Native Chat 或 Responses 模型。";
   if (profiled && source && (mode !== source.requested_mode || (!handoff && ref !== source.model))) {
-    return "此会话沿用冻结角色的请求模式，普通续轮须保留当前模型。请清除选择或新建对话。";
+    return "此会话沿用已绑定恒星的请求模式，普通续轮须保留当前模型。请清除选择或新建对话。";
   }
   const blocked = handoff && unsupportedHandoff(source.driver, driver);
   if (blocked) return blocked + "，请沿用原绑定或新建线程。";

@@ -77,10 +77,10 @@ export function createWorkflowModelPicker(session: ThreadSession, options: Optio
       && ack.capabilities.includes("workflow_model_selection");
     const ref = node.profile_ref;
     main = undefined;
-    inherited = running && node.model ? "继承图中恒星 " + node.model : "继承角色绑定";
+    inherited = running && node.model ? "继承图中恒星 " + node.model : "继承模板绑定";
     retry.hidden = true;
-    lock = !ref ? "请先绑定角色" : !ack.capabilities.includes("agent_profiles_read")
-      ? "缺少角色读取权限，无法核对绑定" : "正在核对角色…";
+    lock = !ref ? "请先绑定模板" : !ack.capabilities.includes("agent_profiles_read")
+      ? "缺少模板读取权限，无法核对绑定" : "正在核对模板…";
     render();
     if (!ref || !ack.capabilities.includes("agent_profiles_read")) return;
     try {
@@ -89,8 +89,8 @@ export function createWorkflowModelPicker(session: ThreadSession, options: Optio
       if (profile.state !== "active" || profile.kind !== node.kind) throw { code: "profile_conflict" };
       if (profile.binding.slot !== "default") {
         inherited = "";
-        lock = profileUsesAntigravity(profile) ? "角色绑定了 Antigravity CLI，不能用于工作流"
-          : "角色锁定 · " + profileModelLabels(profile).join(" → ");
+        lock = profileUsesAntigravity(profile) ? "模板绑定了 Antigravity CLI，不能用于群星系统"
+          : "模板锁定 · " + profileModelLabels(profile).join(" → ");
       } else {
         lock = allowed() ? "" : "缺少 workflow_model_selection 权限";
         if (node.kind === "planet") {
@@ -108,7 +108,7 @@ export function createWorkflowModelPicker(session: ThreadSession, options: Optio
       }
     } catch {
       if (!current()) return;
-      lock = "无法核对角色版本，暂不能换模";
+      lock = "无法核对模板版本，暂不能换模";
       retry.hidden = running;
     }
     render();
@@ -149,14 +149,17 @@ export function createWorkflowModelPicker(session: ThreadSession, options: Optio
     });
     const effect = running ? "仅影响本次恒星，启动时重新核对。" : "仅修改当前节点。";
     dialog.append(header, directory.root, element("div", effect
-      + "新增模型请先在设置保存。已启动的工作流保留原绑定。", "workflow-model-note"));
+      + "新增模型请先在设置保存。已启动的群星系统保留原绑定。", "workflow-model-note"));
     row.closest("dialog")!.append(dialog);
     dialog.onclose = () => {
       directory.close();
       dialog.remove();
-      if (menu === dialog) menu = undefined;
+      if (menu === dialog) {
+        menu = undefined;
+        if (document.activeElement === document.body) open.focus();
+      }
     };
-    dialog.showModal();
+    dialog.show();
     directory.search.focus();
     void directory.load();
   };

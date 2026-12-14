@@ -11,7 +11,7 @@ export function createProfilePicker(session: ThreadSession, panel: HTMLElement, 
   changed: () => void, watchProfile: WatchProfile, returnTo: HTMLElement) {
   const trigger = element("button", "", "quiet profile-trigger");
   trigger.setAttribute("aria-haspopup", "dialog");
-  const clear = element("button", "清除角色", "quiet profile-clear");
+  const clear = element("button", "清除恒星", "quiet profile-clear");
   let active: { valid: () => boolean; dismiss: () => void } | undefined;
 
   function update() {
@@ -23,11 +23,11 @@ export function createProfilePicker(session: ThreadSession, panel: HTMLElement, 
     clear.disabled = locked;
     trigger.classList.toggle("staged", !!profile);
     const stale = profile && !currentProfile(session, profile);
-    const text = profile ? `${stale ? "重选角色" : "角色"} · ${profile.label}` : "选择角色";
+    const text = profile ? `${stale ? "重选恒星" : "恒星"} · ${profile.label}` : "选择恒星";
     if (trigger.textContent !== text) trigger.textContent = text;
-    trigger.title = profile ? `${text}\n${profile.ref.revision}\n清除角色后可选择模型、手填或更改模式。`
-      : locked ? "核实发送结果后才能选择角色。"
-      : trigger.disabled ? "需要连接并支持角色读取、预检和轮次选择。" : "选择新对话的角色模板";
+    trigger.title = profile ? `${text}\n${profile.ref.revision}\n清除恒星后可选择模型、手填或更改模式。`
+      : locked ? "核实发送结果后才能选择恒星。"
+      : trigger.disabled ? "需要连接并支持恒星读取、预检和轮次选择。" : "选择新对话的恒星模板";
     if (active && !active.valid()) {
       active.dismiss();
       if (!trigger.hidden && trigger.disabled) {
@@ -54,12 +54,12 @@ export function createProfilePicker(session: ThreadSession, panel: HTMLElement, 
     const ack = negotiated;
 
     const dialog = element("dialog", "", "profile-picker");
-    dialog.setAttribute("aria-label", "选择新对话角色");
+    dialog.setAttribute("aria-label", "选择新对话恒星");
     const header = element("header");
     const path = element("span", workspace);
     path.title = workspace;
     const close = element("button", "关闭", "quiet");
-    header.append(element("h2", "选择角色"), path, close);
+    header.append(element("h2", "选择恒星"), path, close);
     const directory = element("section", "", "role-directory");
     const nav = element("nav");
     const count = element("span");
@@ -74,11 +74,11 @@ export function createProfilePicker(session: ThreadSession, panel: HTMLElement, 
     directory.append(nav, list, pages);
     const detail = element("section", "", "role-detail");
     detail.tabIndex = 0;
-    detail.setAttribute("aria-label", "角色详情与预检");
+    detail.setAttribute("aria-label", "恒星详情与预检");
     const footer = element("footer");
     const status = element("span");
     status.setAttribute("role", "status");
-    const choose = element("button", "选用此角色", "primary");
+    const choose = element("button", "选用此恒星", "primary");
     footer.append(status, choose);
     dialog.append(header, directory, detail, footer);
     panel.append(dialog);
@@ -170,8 +170,8 @@ export function createProfilePicker(session: ThreadSession, panel: HTMLElement, 
       prev.disabled = next.disabled = true;
       list.replaceChildren();
       list.scrollTop = 0;
-      detail.textContent = "选择有效角色，查看详情和预检结果。同名角色按项目、工作区、全局的顺序生效。";
-      status.textContent = "项目角色可能来自仓库，请核对初始提示词和权限。";
+      detail.textContent = "选择恒星，查看详情和预检结果。同名模板按项目、工作区、全局的顺序生效。";
+      status.textContent = "项目恒星可能来自仓库，请核对初始提示词和权限。";
       count.textContent = "正在读取…";
       const after = cursors[index];
       try {
@@ -181,7 +181,7 @@ export function createProfilePicker(session: ThreadSession, panel: HTMLElement, 
         if (page.truncated) cursors.push(page.next_after_id);
         count.textContent = `第 ${index + 1} 页 · ${page.profiles.length} 项`;
         list.append(...page.profiles.map(entry));
-        if (!page.profiles.length) detail.textContent = "本页没有有效角色。可在侧栏的“角色”中查看各层模板。";
+        if (!page.profiles.length) detail.textContent = "本页没有有效模板。可在侧栏的“恒星与行星”中管理各层模板。";
         next.disabled = !page.truncated;
         next.onclick = () => void load(index + 1);
       } catch (error) {

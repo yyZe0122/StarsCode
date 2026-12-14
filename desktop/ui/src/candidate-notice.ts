@@ -50,7 +50,7 @@ export function checkCandidatePages(first: Sequence, rows: ReturnType<typeof can
     if (!notice || seq === notice.admission_seq) continue;
     const prior = rows[i - 1];
     if (prior ? prior.run !== run || !prior.notice || !followsCandidate(prior.notice, notice)
-      : BigInt(notice.admission_seq) >= BigInt(first)) throw new Error("历史中的角色候选与调用不符。");
+      : BigInt(notice.admission_seq) >= BigInt(first)) throw new Error("历史中的模板候选与调用不符。");
   }
 }
 
@@ -60,7 +60,7 @@ export function candidateNotice({ steps }: CandidateNotice) {
   const box = element("div", "", "candidate-notice");
   box.setAttribute("role", "note");
   box.classList.toggle("exhausted", exhausted);
-  box.append(element("strong", exhausted ? "角色候选已耗尽" : rejectedAt < 0 ? "角色初选" : "角色候选切换"));
+  box.append(element("strong", exhausted ? "模板候选已耗尽" : rejectedAt < 0 ? "模板初选" : "模板候选切换"));
   // Earlier decisions have their own physical records. Show only this transition.
   for (let i = Math.max(rejectedAt, 0); i < steps.length; i++) {
     const step = steps[i];

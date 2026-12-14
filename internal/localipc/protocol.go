@@ -295,6 +295,9 @@ func NewServer(instanceID string, capabilities []string, host Host) (*Server, er
 		return nil, errors.New("localipc: workflows_control requires workflow decisions and run resolution")
 	}
 	catalog, hasCatalog := host.(configCatalogHost)
+	if _, ok := host.(modelRulesHost); slices.Contains(capabilities, ModelRules) && !ok {
+		return nil, errors.New("localipc: model_rules requires a model rule host")
+	}
 	manage, hasManage := host.(configManageHost)
 	if slices.Contains(capabilities, ConfigCatalog) && !hasCatalog || slices.Contains(capabilities, ConfigManage) && !hasManage {
 		return nil, errors.New("localipc: missing host for configuration capability")
@@ -441,7 +444,7 @@ func (s *Server) handshake(wire frameConn, logsOnly bool) (HelloAck, error) {
 			return name == TurnSelection && ack.Minor < 1 || name == TurnRules && ack.Minor < 2 ||
 				name == TurnDeadline && ack.Minor < 3 || name == HumanInteractions && ack.Minor < 4 ||
 				name == TurnHandoff && ack.Minor < 5 || name == LatestRoot && ack.Minor < 6 ||
-				(name == RootView || name == ListRoots || name == RootHistory || name == ConfigCatalog || name == ConfigManage ||
+				(name == RootView || name == ListRoots || name == RootHistory || name == ConfigCatalog || name == ConfigManage || name == ModelRules ||
 					inspectionMethod(name) || name == DiagnosticsLogs || name == TaskCancel || name == WorkspaceIndex || name == WorkspaceDiff || name == ModelFallbackNotice ||
 					name == TaskHistory || name == SessionManage || name == AgentProfilesRead || name == AgentProfilesManage ||
 					name == AgentProfilesUse || name == ProfileModelCandidates || name == WorkflowsRead || name == WorkflowsManage || name == WorkflowsUse ||
@@ -1333,7 +1336,7 @@ func NewClient(conn net.Conn, hello Hello) (_ *Client, err error) {
 		// An older peer may echo the name as an opaque capability.
 		if f.Minor < 7 {
 			f.Capabilities = slices.DeleteFunc(f.Capabilities, func(name string) bool {
-				return inspectionMethod(name) || name == DiagnosticsLogs || name == TaskCancel || name == WorkspaceIndex || name == WorkspaceDiff || name == TaskHistory || name == SessionManage ||
+				return inspectionMethod(name) || name == ModelRules || name == DiagnosticsLogs || name == TaskCancel || name == WorkspaceIndex || name == WorkspaceDiff || name == TaskHistory || name == SessionManage ||
 					name == AgentProfilesRead || name == AgentProfilesManage || name == AgentProfilesUse || name == ProfileModelCandidates ||
 					name == WorkflowsRead || name == WorkflowsManage || name == WorkflowsUse || name == WorkflowsRun || name == WorkflowsControl || name == WorkflowsView ||
 					name == WorkflowModelSelection || name == OfficialLocalAuth || name == ModelFallbackNotice || mediaCapabilityName(name)
@@ -1505,6 +1508,9 @@ func (c *Client) Send(id, method string, params any) error {
 	if err != nil {
 		return err
 	}
+	if p, ok := params.(interface{ ruleProfile() bool }); ok && p.ruleProfile() && !allowsRuleProfile(c.ack.Capabilities) {
+		return Error{RequestID: id, Code: "unsupported_command"}
+	}
 	if p, ok := params.(interface{ usesWorkflowModel() bool }); ok && p.usesWorkflowModel() &&
 		!slices.Contains(c.ack.Capabilities, WorkflowModelSelection) {
 		return Error{RequestID: id, Code: "unsupported_command"}
@@ -1514,7 +1520,9 @@ func (c *Client) Send(id, method string, params any) error {
 	}
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
-	if media != "" {
+	if configCapability(method) == ModelRules {
+		c.privateRequests.Store(id, params.(interface{ ruleReply() modelRuleReply }).ruleReply())
+	} else if media != "" {
 		c.privateRequests.Store(id, params.(interface{ mediaReply() mediaReply }).mediaReply())
 	} else if method == WorkspaceDiff {
 		c.privateRequests.Store(id, params.(interface{ diffReply() workspaceDiffReply }).diffReply())
@@ -1638,7 +1646,8 @@ func (c *Client) Read() (Frame, error) {
 				}
 			}
 			switch value := f.Value.(type) {
-			case ProfileGetResult, ProfilePreflightResult, WorkflowsListResult, WorkflowGetResult, WorkflowWriteResult, WorkflowPreflightResult,
+			case ModelRuleGetResult, ModelRulePreviewResult, ModelRuleSaveResult,
+				ProfileGetResult, ProfilePreflightResult, WorkflowsListResult, WorkflowGetResult, WorkflowWriteResult, WorkflowPreflightResult,
 				WorkflowViewResult, WorkflowSubscribeResult, MediaUploadResult, MediaUploadBeginResult, MediaUploadChunkResult,
 				MediaUploadCommitResult, MediaStatResult, MediaReadResult, MediaExportResult, WorkspaceDiffResult, TaskHistoryResult:
 				// Private replies belong to their outstanding requests.
@@ -1692,7 +1701,16 @@ func (c *Client) Read() (Frame, error) {
 			if _, ok := method.(TaskHistoryParams); ok {
 				method = TaskHistory
 			}
-			if _, ok := method.(workspaceDiffReply); ok {
+			if r, ok := method.(modelRuleReply); ok {
+				if r.method == ModelRuleSave && frameBytes > maxReceiptBytes {
+					return Error{RequestID: f.RequestID, Code: "protocol_error"}, nil
+				}
+				if f.Code == "config_conflict" {
+					f = Error{RequestID: f.RequestID, Code: f.Code}
+				} else {
+					f = SafeProfileUseError(f)
+				}
+			} else if _, ok := method.(workspaceDiffReply); ok {
 				if frameBytes+maxRequestID-len(f.RequestID) > MaxPayloadBytes {
 					return Error{RequestID: f.RequestID, Code: "protocol_error"}, nil
 				}

@@ -76,7 +76,7 @@ pre.diff-preview {
   overflow: auto;
   white-space: pre;
   tab-size: 4;
-  font: 0.8125rem/1.6 var(--mono);
+  font: 0.8125rem/var(--leading) var(--mono);
 }
 .diff-add { color: var(--ok); background: color-mix(in srgb, var(--ok) 10%, transparent); }
 .diff-remove { color: var(--error); background: color-mix(in srgb, var(--error) 10%, transparent); }

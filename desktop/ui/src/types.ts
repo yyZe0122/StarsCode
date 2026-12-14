@@ -30,6 +30,7 @@ export type Capability =
   | "profile_model_candidates"
   | "config_catalog"
   | "config_manage"
+  | "model_rules"
   | "human_interactions"
   | "latest_root"
   | "list_roots"

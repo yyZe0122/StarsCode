@@ -518,10 +518,53 @@ async fn workspace_diff(
     desktop.bridge()?.workspace_diff(&instance, &params).await
 }
 
-fn media_query<P: serde::de::DeserializeOwned>(request: Request<'_>) -> BridgeResult<(CoreId, P)> {
+fn private_query<P: serde::de::DeserializeOwned>(
+    request: Request<'_>,
+) -> BridgeResult<(CoreId, P)> {
     let (instance, params) = instance_query(request)?;
     let params = serde_json::from_str(&params).map_err(|_| invalid_write())?;
     Ok((instance, params))
+}
+
+#[tauri::command]
+async fn model_rule_get(
+    desktop: State<'_, Desktop>,
+    request: Request<'_>,
+) -> BridgeResult<ModelRuleView> {
+    let (instance, params) = private_query(request)?;
+    desktop.bridge()?.model_rule_get(&instance, params).await
+}
+
+#[tauri::command]
+async fn model_rule_preview(
+    desktop: State<'_, Desktop>,
+    request: Request<'_>,
+) -> BridgeResult<ModelRuleSummary> {
+    let (instance, params) = private_query(request)?;
+    desktop
+        .bridge()?
+        .model_rule_preview(&instance, params)
+        .await
+}
+
+#[tauri::command]
+async fn model_rule_save(
+    desktop: State<'_, Desktop>,
+    request: Request<'_>,
+) -> BridgeResult<WriteResponse<ModelRuleReceipt>> {
+    let bridge = desktop.bridge()?;
+    match write_submission::<String>(request)? {
+        WriteRequest::Prepare(instance) => bridge
+            .reserve_model_rule_save(&instance)
+            .map(WriteResponse::Prepared),
+        WriteRequest::Submit(write) => {
+            let params = serde_json::from_str(&write.params).map_err(|_| invalid_write())?;
+            bridge
+                .model_rule_save(write.ticket, params)
+                .await
+                .map(WriteResponse::Submitted)
+        }
+    }
 }
 
 #[tauri::command]
@@ -529,7 +572,7 @@ async fn media_stat(
     desktop: State<'_, Desktop>,
     request: Request<'_>,
 ) -> BridgeResult<MediaStatResult> {
-    let (instance, params) = media_query(request)?;
+    let (instance, params) = private_query(request)?;
     desktop.bridge()?.media_stat(&instance, params).await
 }
 
@@ -538,7 +581,7 @@ async fn media_read(
     desktop: State<'_, Desktop>,
     request: Request<'_>,
 ) -> BridgeResult<MediaReadResult> {
-    let (instance, params) = media_query(request)?;
+    let (instance, params) = private_query(request)?;
     desktop.bridge()?.media_read(&instance, params).await
 }
 
@@ -820,6 +863,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             history_input_read,
             config_catalog,
             config_get,
+            model_rule_get,
+            model_rule_preview,
+            model_rule_save,
             config_init,
             config_apply,
             credential_set,

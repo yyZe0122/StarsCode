@@ -1,19 +1,16 @@
 import { createComposer } from "./composer";
-import { createDiagnostics } from "./diagnostics";
+import { createControlCenter } from "./control-center";
 import { createInspector } from "./inspector";
 import { createInteractions } from "./interactions";
 import { createNavigation, projectName, shortId } from "./navigation";
 import { RootOutput } from "./output";
 import { MediaViewer } from "./media-view";
-import { createProfiles } from "./profiles";
 import { ThreadSession } from "./session";
 import { createSessionActions } from "./session-actions";
-import { createSettings } from "./settings";
 import { createTaskCancel } from "./task-cancel";
 import { createTaskHistory } from "./task-history";
 import { renderTree, showState } from "./tree";
 import type { BridgeError, Capability, ConnectionState, RootView, TreeEvent } from "./types";
-import { createWorkflows } from "./workflows";
 import { createWorkflowControls } from "./workflow-controls";
 import { createWorkflowProgress } from "./workflow-progress";
 import { createWorkflowStart } from "./workflow-start";
@@ -27,19 +24,20 @@ const labels: Record<ConnectionState["status"], string> = {
 };
 
 const names: Record<Capability, string> = {
-  agent_profiles_manage: "管理角色模板",
-  agent_profiles_read: "读取角色模板",
-  agent_profiles_use: "角色预检与选用",
-  profile_model_candidates: "角色首选、备用模型、推理强度与切换记录",
-  workflow_model_selection: "选择工作流节点和本次主模型",
-  workflows_control: "工作流挂起决策与失租裁决",
-  workflows_manage: "管理工作流模板",
-  workflows_read: "读取工作流模板",
-  workflows_run: "新建并运行工作流",
-  workflows_use: "工作流预检",
-  workflows_view: "查看和跟随工作流进度",
+  agent_profiles_manage: "管理恒星与行星模板",
+  agent_profiles_read: "读取恒星与行星模板",
+  agent_profiles_use: "恒星与行星预检、恒星选用",
+  profile_model_candidates: "恒星与行星首选、备用模型、推理强度与切换记录",
+  workflow_model_selection: "选择群星系统节点和本次主模型",
+  workflows_control: "群星系统挂起决策与失租裁决",
+  workflows_manage: "管理群星系统模板",
+  workflows_read: "读取群星系统模板",
+  workflows_run: "新建并运行群星系统",
+  workflows_use: "群星系统预检",
+  workflows_view: "查看和跟随群星进度",
   config_catalog: "配置与模型目录",
   config_manage: "配置管理",
+  model_rules: "管理与预览模型提示词",
   provider_probe: "提供方实例检查",
   provider_models_discover: "远端模型发现",
   preset_models_discover: "预置提供方模型发现",
@@ -55,7 +53,7 @@ const names: Record<Capability, string> = {
   list_roots: "根线程列表",
   media_attachments: "上传图片、查询归属和发送附件",
   media_video_input: "与 media_attachments 同时授权后支持短视频输入、种子和追问",
-  media_output: "图片生成与工作流行星绘图",
+  media_output: "图片生成与群星系统行星绘图",
   media_read: "读取生成图和已授权的待审图片、视频",
   media_export: "将生成图另存为工作区新文件",
   workspace_diff: "只读查看项目的 Git 改动",
@@ -94,10 +92,7 @@ const output = new RootOutput(session, media);
 const starts = createWorkflowStart(session, openTree);
 const composer = createComposer(session, starts.records, media.records);
 const interactions = createInteractions(session, media);
-const profiles = createProfiles(session, composer.watchProfile);
-const updateSettings = createSettings(composer.modelLinks, profiles.open, composer.refreshModels);
-const workflows = createWorkflows(session, starts);
-const diagnostics = createDiagnostics();
+const updateControlCenter = createControlCenter(session, composer, starts);
 const workspace = element<HTMLInputElement>("workspace");
 const treeInput = element<HTMLInputElement>("tree-input");
 const workspaceForm = element<HTMLFormElement>("workspace-form");
@@ -178,7 +173,6 @@ function describeError({ code, detail, supported_major, request_id }: BridgeErro
 }
 
 function renderConnection(state: ConnectionState) {
-  updateSettings(state);
   pickerError.hidden = true;
   picker.disabled = emptyPicker.disabled = openPath.disabled = state.status !== "connected";
   const status = element("status");
@@ -186,7 +180,6 @@ function renderConnection(state: ConnectionState) {
   status.textContent = labels[state.status];
   element<HTMLButtonElement>("connection").disabled = state.status !== "connected";
   retry.hidden = state.status !== "disconnected";
-  diagnostics.connectionChanged(state);
   const error = state.status === "disconnected" && state.error;
   message("problem", error ? describeError(error) : state.status === "disconnected" ? "已断开与本机 Core 的连接。" : "");
   if (state.status !== "connected") {
@@ -281,7 +274,7 @@ function renderThread(root: RootView) {
     active.title = `当前 · ${selection.driver} · ${selection.model} · 职责 ${selection.role}`;
     element("effective-mode").textContent = selection.effective_mode;
     element("selection").textContent =
-      `后端 ${selection.driver} · 生效模式 ${selection.effective_mode} · 角色 ${selection.role}`;
+      `后端 ${selection.driver} · 生效模式 ${selection.effective_mode} · 职责 ${selection.role}`;
     element("provider").textContent = selection.provider;
     element("mode").textContent = selection.requested_mode;
     element("permission").textContent = String(selection.effective_permission);
@@ -298,9 +291,8 @@ function render(event?: TreeEvent) {
       renderConnection(connection);
     }
     renderNavigation();
-    profiles.update();
     starts.update();
-    workflows.update();
+    updateControlCenter();
     message("notice", session.notice);
     inspect.hidden = element("run-state").hidden = element("context").hidden = !root;
     if (!root && previous) element<HTMLDetailsElement>("binding").open = false;

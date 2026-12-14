@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
 )
 
@@ -130,6 +131,8 @@ type ConfigWriteReceipt struct {
 
 func configCapability(method string) string {
 	switch method {
+	case ModelRuleGet, ModelRulePreview, ModelRuleSave:
+		return ModelRules
 	case ConfigCatalog:
 		return ConfigCatalog
 	case ConfigGet, ConfigApply, ConfigInit, CredentialSet, CredentialDelete:
@@ -215,13 +218,17 @@ func lacksOfficialAuth(capabilities []string, params any) bool {
 }
 
 func (c *serverConn) dispatchConfig(req Request, capability string) error {
-	if capability == ConfigCatalog && !c.catalog || capability == ConfigManage && !c.manage {
+	if capability == ConfigCatalog && !c.catalog || capability == ConfigManage && !c.manage ||
+		capability == ModelRules && !slices.Contains(c.capabilities, ModelRules) {
 		c.reply(errorReply(req.RequestID, "unsupported_command"))
 		return nil
 	}
 	params, err := decodeConfigParams(req.Method, req.Params.(json.RawMessage))
 	if err != nil {
 		return errConfigParams
+	}
+	if capability == ModelRules {
+		return c.dispatchModelRule(req, params)
 	}
 	if lacksOfficialAuth(c.capabilities, params) {
 		c.reply(errorReply(req.RequestID, "unsupported_command"))
@@ -250,6 +257,18 @@ func decodeConfigParams(method string, raw json.RawMessage) (any, error) {
 		return nil, errConfigParams
 	}
 	switch method {
+	case ModelRuleGet:
+		return decodeRuleTarget(raw)
+	case ModelRulePreview:
+		return decodeRuleDraft(raw)
+	case ModelRuleSave:
+		var p ModelRuleSaveParams
+		var draft json.RawMessage
+		if fields.decode(map[string]any{"draft": &draft, "preview_revision": &p.PreviewRevision}, nil) != nil || !driver.ValidProfileRevision(p.PreviewRevision) {
+			return nil, errConfigParams
+		}
+		p.Draft, err = decodeRuleDraft(draft)
+		return p, err
 	case ConfigCatalog:
 		var p ConfigCatalogParams
 		if err := fields.decode(map[string]any{"view": &p.View}, map[string]any{"cursor": &p.Cursor}); err != nil ||
@@ -345,6 +364,17 @@ func decodeConfigParams(method string, raw json.RawMessage) (any, error) {
 
 func checkConfigParams(method string, params any) error {
 	switch method {
+	case ModelRuleGet:
+		return checkTypedRequestParams(params, checkRuleTarget)
+	case ModelRulePreview:
+		return checkTypedRequestParams(params, checkRuleDraft)
+	case ModelRuleSave:
+		return checkTypedRequestParams(params, func(p ModelRuleSaveParams) error {
+			if err := checkRuleDraft(p.Draft); err != nil {
+				return err
+			}
+			return checkFrameStrings(p.PreviewRevision)
+		})
 	case ConfigCatalog:
 		return checkTypedRequestParams(params, func(p ConfigCatalogParams) error { return checkFrameStrings(p.View, p.Cursor) })
 	case ConfigGet:

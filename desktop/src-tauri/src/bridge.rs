@@ -327,6 +327,65 @@ impl Bridge {
         Ok(*view)
     }
 
+    async fn query_model_rule(&self, instance: &CoreId, command: Command) -> BridgeResult<Reply> {
+        let client = self.inner.current().map_err(model_rule_error)?;
+        if &client.negotiated.instance_id != instance {
+            return Err(model_rule_error(BridgeError::local("instance_changed", "")));
+        }
+        client.query(command).await.map_err(model_rule_error)
+    }
+
+    pub async fn model_rule_get(
+        &self,
+        instance: &CoreId,
+        params: ModelRuleTarget,
+    ) -> BridgeResult<ModelRuleView> {
+        let Reply::ModelRuleGet(view) = self
+            .query_model_rule(instance, Command::ModelRuleGet(params))
+            .await?
+        else {
+            unreachable!()
+        };
+        Ok(view)
+    }
+
+    pub async fn model_rule_preview(
+        &self,
+        instance: &CoreId,
+        params: ModelRuleDraft,
+    ) -> BridgeResult<ModelRuleSummary> {
+        let Reply::ModelRulePreview(summary) = self
+            .query_model_rule(instance, Command::ModelRulePreview(params))
+            .await?
+        else {
+            unreachable!()
+        };
+        Ok(summary)
+    }
+
+    pub fn reserve_model_rule_save(&self, instance: &CoreId) -> BridgeResult<RequestId> {
+        self.inner
+            .current()
+            .and_then(|client| {
+                client.reserve_write(Capability::ModelRules, "model_rule_save", instance)
+            })
+            .map_err(model_rule_error)
+    }
+
+    pub async fn model_rule_save(
+        &self,
+        ticket: RequestId,
+        params: ModelRuleSaveParams,
+    ) -> BridgeResult<ModelRuleReceipt> {
+        let Reply::ModelRuleSave(receipt) = self
+            .submit_write(ticket, Command::ModelRuleSave(params), model_rule_error)
+            .await?
+        else {
+            unreachable!()
+        };
+        Ok(receipt)
+    }
+
     pub fn reserve_config_write(
         &self,
         method: &'static str,
@@ -1084,7 +1143,10 @@ impl Bridge {
         };
         // Never replay plaintext, even if another caller reconnected to the same Core.
         if lost.code != "transport_error"
-            || matches!(request.command.as_ref(), Command::CredentialSet(_))
+            || matches!(
+                request.command.as_ref(),
+                Command::CredentialSet(_) | Command::ModelRuleSave(_)
+            )
         {
             return Err(unresolved(&lost));
         }

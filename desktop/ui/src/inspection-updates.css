@@ -6,7 +6,7 @@
   overflow-wrap: anywhere;
 }
 .inspection-updates h3 { margin: 0; }
-.inspection-updates bdi { white-space: pre-wrap; font: 0.8125rem/1.5 Consolas, monospace; }
+.inspection-updates bdi { white-space: pre-wrap; font: 0.8125rem/var(--leading) var(--mono); }
 .inspection-updates .line { flex-wrap: wrap; margin-top: 0.625rem; }
 .inspection-updates [aria-disabled="true"] { cursor: progress; opacity: 0.6; }
 .inspection-updates [role="status"]:empty, .metadata-refresh-receipts:empty { display: none; }

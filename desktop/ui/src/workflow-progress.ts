@@ -12,21 +12,21 @@ export interface WorkflowControls {
 }
 
 function outcome({ state, pending }: WorkflowSnapshot) {
-  if (state.completed) return "工作流已完成";
-  if (state.terminated) return "工作流已终止";
+  if (state.completed) return "群星系统已完成";
+  if (state.terminated) return "群星系统已终止";
   if (pending) return pending.kind === "lost_run" ? "等待失租裁决" : "等待人工决策";
   if (state.in_flight) return "正在处理 · " + state.in_flight;
   if (state.complete_requested) return "已请求完成，等待本轮结算";
   if (state.can_complete) return "已满足完成条件";
   if (state.can_seed) return "可发布首轮种子";
-  return state.run_id ? "恒星监督中" : "本轮已结束，工作流尚未结束";
+  return state.run_id ? "恒星监督中" : "本轮已结束，群星系统尚未结束";
 }
 
 function failure(error: WorkflowViewError) {
-  const text = error.code === "not_found" ? "未找到此工作流，请核对项目与树 ID。普通会话没有执行图。"
-    : error.code === "unsupported_command" ? "本次连接没有查看工作流进度的权限。"
+  const text = error.code === "not_found" ? "未找到此群星系统，请核对项目与树 ID。普通会话没有执行图。"
+    : error.code === "unsupported_command" ? "本次连接没有查看群星进度的权限。"
     : error.code === "cursor_expired" ? "进度记录有缺口，请重新核实。"
-    : "无法继续跟随工作流，请重新核实。";
+    : "无法继续跟随群星系统，请重新核实。";
   return [text, error.code, error.request_id && "请求 ID " + error.request_id].filter(Boolean).join(" · ");
 }
 
@@ -184,7 +184,7 @@ export function createWorkflowProgress(session: ThreadSession,
       if (!rows) {
         rows = createProgressRows(graph, visit);
         execution.replaceChildren(element("h3", `冻结执行图 · ${graph.nodes.length} 个节点 · ${graph.edges.length} 条边`),
-          element("p", "展开节点可查看依赖、尝试和产物版本。取消当前轮不会终止工作流。", "progress-note"), rows.list);
+          element("p", "展开节点可查看依赖、尝试和产物版本。取消当前轮不会终止群星系统。", "progress-note"), rows.list);
       }
     }
     sync(changed);
@@ -197,7 +197,7 @@ export function createWorkflowProgress(session: ThreadSession,
     const connected = session.connection.status === "connected";
     const active = connected && phase === "following";
     if (snapshot) setText(trigger, active && snapshot.pending
-      ? snapshot.pending.kind === "lost_run" ? "待裁决" : "待决策" : "工作流进度");
+      ? snapshot.pending.kind === "lost_run" ? "待裁决" : "待决策" : "群星进度");
     const readable = active && allowed("task_history") && snapshot?.pending?.kind !== "lost_run";
     const disabled = !allowed("workflows_view") || phase === "reading";
     if (disabled && document.activeElement === reload) dismiss.focus({ preventScroll: true });
@@ -227,7 +227,7 @@ export function createWorkflowProgress(session: ThreadSession,
     syncControls(undefined, true);
     clearGraph();
     trigger.setAttribute("aria-expanded", "false");
-    setText(trigger, session.workflowTree ? "工作流进度" : "核实工作流");
+    setText(trigger, session.workflowTree ? "群星进度" : "核实群星");
     panel.hidden = true;
     if (restore) trigger.focus();
   }
@@ -235,7 +235,7 @@ export function createWorkflowProgress(session: ThreadSession,
   function update() {
     const { selectedTree, workspace } = session;
     trigger.hidden = !workspace || !selectedTree;
-    if (!snapshot) setText(trigger, session.workflowTree ? "工作流进度" : "核实工作流");
+    if (!snapshot) setText(trigger, session.workflowTree ? "群星进度" : "核实群星");
     if (!stream) return;
     if (stream.workspace !== workspace || stream.tree_id !== selectedTree || session.isRemoved(selectedTree)
       || session.connection.status === "closed") return close();

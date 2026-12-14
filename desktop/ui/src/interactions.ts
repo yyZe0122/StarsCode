@@ -214,7 +214,7 @@ export function createInteractions(session: ThreadSession, viewer: MediaViewer) 
     }
     if (!source && media.some(item => !videoMime(item.ref.mime))
         && ack.capabilities.includes("workflows_view") && ack.capabilities.includes("media_export")) {
-      pictures.append(element("p", "可打开工作流进度核对来源。只有已核实的行星生成图可另存。"));
+      pictures.append(element("p", "可打开群星进度核对来源。只有已核实的行星生成图可另存。"));
     }
     card.body.querySelector(".interaction-content")!.append(pictures);
   }

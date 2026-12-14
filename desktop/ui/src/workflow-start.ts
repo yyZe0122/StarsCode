@@ -57,11 +57,11 @@ function describeGraph(graph: WorkflowV1, canAnswer: boolean, canDraw: boolean) 
     const ref = node.profile_ref;
     if (!ref) throw { code: "workflow_invalid" };
     const row = element("li", (node.kind === "star" ? "恒星 " : "行星 ") + node.node_id);
-    row.append(" · " + scopes[ref.scope] + "角色 " + ref.profile_id, element("code", ref.revision));
+    row.append(" · " + scopes[ref.scope] + "模板 " + ref.profile_id, element("code", ref.revision));
     if (node.model) row.append(element("code", "图中指定 " + node.model));
     roles.append(row);
     if (node.kind === "planet" && node.inputs?.some(port => port.modality === "video")) {
-      overview.append(element("p", node.node_id + " 接收视频，需要角色允许视频输入，且 Native Gemini 模型开启 videoInput。"));
+      overview.append(element("p", node.node_id + " 接收视频，需要模板允许视频输入，且 Native Gemini 模型开启 videoInput。"));
     }
     for (const port of node.outputs ?? []) {
       if (port.modality === "text") continue;
@@ -78,7 +78,7 @@ function describeGraph(graph: WorkflowV1, canAnswer: boolean, canDraw: boolean) 
       } else overview.append(element("p", name + " 只转交本次获准的输入视频。"));
     }
   }
-  overview.append(element("p", "将在此项目新建会话。角色权限和工作目录不变，启动时冻结图与角色。"));
+  overview.append(element("p", "将在此项目新建会话。恒星与行星的权限和工作目录不变，启动时冻结群星系统与各节点模板。"));
   if (gates.length) {
     overview.append(element("p", "人工门 · " + gates.join("、") + "。审批时允许表示放行，拒绝表示要求修改。"));
     if (!canAnswer) overview.append(element("p", "本窗口的待项只读，须由有审批权限的其他端处理。", "workflow-start-warning"));
@@ -101,12 +101,12 @@ function message(draft: StartDraft) {
     return "未投递。请核对连接、图版本和正文。转义后含请求字段的 JSON 载荷也不能超过 1 MiB。\n" + info;
   }
   const hint = modelHint(failure.code);
-  if (hint) return "工作流启动被拒绝。" + hint + "\n" + info;
+  if (hint) return "群星系统启动被拒绝。" + hint + "\n" + info;
   const conflict = failure.code === "workflow_conflict" || failure.code === "profile_conflict" || failure.code === "not_found";
-  return (conflict ? "上次启动时图或角色已失效，请刷新目录后重选。" : "上次启动被拒绝，请核对后重新打开启动面板。") + "\n" + info;
+  return (conflict ? "上次启动时图或模板已失效，请刷新目录后重选。" : "上次启动被拒绝，请核对后重新打开启动面板。") + "\n" + info;
 }
 
-function dialogFor(title: string) {
+function dialogFor(title: string, host: HTMLElement = document.body) {
   const dialog = element("dialog", "", "workflow-start");
   dialog.setAttribute("aria-label", title);
   const header = element("header", "", "line");
@@ -116,14 +116,14 @@ function dialogFor(title: string) {
   const body = element("div", "", "workflow-start-body");
   body.tabIndex = 0;
   dialog.append(header, body);
-  document.body.append(dialog);
+  host.append(dialog);
   dialog.onclose = () => dialog.remove();
   return { dialog, body };
 }
 
 export function createWorkflowStart(session: ThreadSession, openTree: (id: string) => void) {
   const drafts = new Map<string, StartDraft>();
-  const records = element("button", "工作流草稿与回执", "quiet");
+  const records = element("button", "群星草稿与回执", "quiet");
   records.setAttribute("aria-haspopup", "dialog");
   records.hidden = true;
   let history: { dialog: HTMLDialogElement; workspace: string; render(): void } | undefined;
@@ -146,7 +146,7 @@ export function createWorkflowStart(session: ThreadSession, openTree: (id: strin
     const items = entries();
     records.hidden = !items.length;
     const verify = items.some(d => d.failure && uncertain.has(d.failure.code));
-    records.textContent = verify ? "工作流启动待核实" : "工作流草稿与回执";
+    records.textContent = verify ? "群星启动待核实" : "群星草稿与回执";
   }
 
   function changed(draft?: StartDraft) {
@@ -168,9 +168,9 @@ export function createWorkflowStart(session: ThreadSession, openTree: (id: strin
   records.onclick = () => {
     if (history?.dialog.open || records.hidden) return;
     const { workspace } = session;
-    const { dialog, body } = dialogFor("本项目的工作流草稿与回执");
+    const { dialog, body } = dialogFor("本项目的群星草稿与回执");
     function render() {
-      body.replaceChildren(element("p", "仅保留在本窗口。返回工作流目录重选同一版本可继续编辑。"));
+      body.replaceChildren(element("p", "仅保留在本窗口。返回群星系统目录重选同一版本可继续编辑。"));
       for (const draft of entries()) {
         const section = element("section");
         section.append(target(draft));
@@ -182,7 +182,7 @@ export function createWorkflowStart(session: ThreadSession, openTree: (id: strin
         if (draft.input) {
           const copy = element("textarea");
           copy.readOnly = true;
-          copy.setAttribute("aria-label", "工作流启动草稿");
+          copy.setAttribute("aria-label", "群星系统启动草稿");
           copy.value = draft.input;
           section.append(copy);
         }
@@ -238,7 +238,7 @@ export function createWorkflowStart(session: ThreadSession, openTree: (id: strin
         || !workspace || item.saved.workflow.state !== "active" || item.saved.diagnostic) {
       launch.disabled = true;
       launch.title = !workspace ? "请先打开项目。" : item.saved.workflow.state !== "active" || item.saved.diagnostic
-        ? "请选择已启用且无诊断的有效工作流。" : "本次连接不支持工作流启动。";
+        ? "请选择已启用且无诊断的有效群星系统。" : "本次连接不支持群星系统启动。";
       return;
     }
     const ack = connection.negotiated;
@@ -262,7 +262,7 @@ export function createWorkflowStart(session: ThreadSession, openTree: (id: strin
       const draft: StartDraft = drafts.get(key) ?? { workspace, ref, input: "", edit: 0, pending: false, receipts: [] };
       drafts.set(key, draft);
       const generation = session.generation;
-      const { dialog, body } = dialogFor("运行工作流");
+      const { dialog, body } = dialogFor("运行群星系统", launch.closest<HTMLElement>("#workflows-panel")!);
       const current = () => active?.dialog === dialog && dialog.open && generation === session.generation
         && !session.deleteBlocked && selected() && editGeneration() === version;
       const checks = element("section", "正在核对当前项目的有效版本…");
@@ -336,9 +336,9 @@ export function createWorkflowStart(session: ThreadSession, openTree: (id: strin
         const problem = modelProblem || seedProblem || inputProblem(draft.input);
         send.disabled = !ready || checkedModel !== draft.mainModel || frozen || !!problem;
         const status = message(draft);
-        feedback.textContent = locked ? status + "\n请在对话区的「工作流启动待核实」中核实解锁。"
+        feedback.textContent = locked ? status + "\n请在对话区的「群星启动待核实」中核实解锁。"
           : !draft.pending && seedProblem && status && !status.includes(seedProblem) ? seedProblem + "\n" + status
-          : status || note || problem || (ready ? "确认后将新建工作流会话。" : "须先核对上方的启动条件。");
+          : status || note || problem || (ready ? "确认后将新建群星系统会话。" : "须先核对上方的启动条件。");
       }
       input.oninput = () => {
         if (!current()) return;
@@ -378,7 +378,7 @@ export function createWorkflowStart(session: ThreadSession, openTree: (id: strin
             const failure = error as BridgeError;
             const hint = mediaFailure(attachment, failure);
             if (draft.attachment === attachment || attachment.invalid && uncertain.has(failure.code)) {
-              draft.mediaError = attachment.invalid || ["附件未就绪，工作流未投递。", hint, failure.code, failure.request_id].filter(Boolean).join(" · ");
+              draft.mediaError = attachment.invalid || ["附件未就绪，群星系统未投递。", hint, failure.code, failure.request_id].filter(Boolean).join(" · ");
             }
             draft.pending = false;
             ready = true;
@@ -399,7 +399,7 @@ export function createWorkflowStart(session: ThreadSession, openTree: (id: strin
           if (attachment && draft.attachment === attachment && !uncertain.has(draft.failure.code)) {
             const hint = mediaFailure(attachment, draft.failure);
             if (attachment.invalid || hint) {
-              draft.mediaError = ["工作流启动被拒绝。", modelHint(draft.failure.code), hint || attachment.invalid, draft.failure.code, draft.failure.request_id].filter(Boolean).join(" · ");
+              draft.mediaError = ["群星系统启动被拒绝。", modelHint(draft.failure.code), hint || attachment.invalid, draft.failure.code, draft.failure.request_id].filter(Boolean).join(" · ");
             }
           }
           draft.pending = false;
@@ -420,7 +420,7 @@ export function createWorkflowStart(session: ThreadSession, openTree: (id: strin
         if (session.isRemoved(result.tree_id)) return changed(draft);
         draft.receipts.unshift({ ...result, request_id, mainModel: params.main_model });
         session.markWorkflowTree(result.tree_id);
-        note = "已启动，新草稿已保留。请在对话区查看「工作流草稿与回执」，再次启动须重新打开面板。";
+        note = "已启动，新草稿已保留。请在对话区查看「群星草稿与回执」，再次启动须重新打开面板。";
         changed(draft);
         if (session.workspace === workspace) session.refreshRoots();
         else void session.loadProjects();
@@ -434,9 +434,12 @@ export function createWorkflowStart(session: ThreadSession, openTree: (id: strin
       active = { dialog, draft, current, render };
       dialog.addEventListener("close", () => {
         model?.close();
-        if (active?.dialog === dialog) active = undefined;
+        if (active?.dialog === dialog) {
+          active = undefined;
+          if (document.activeElement === document.body) launch.focus();
+        }
       });
-      dialog.showModal();
+      dialog.show();
       body.focus();
       render();
       void verify();
@@ -499,7 +502,7 @@ export function createWorkflowStart(session: ThreadSession, openTree: (id: strin
               return item.locate(location);
             }));
             if (blocked) return;
-          } else checks.prepend(element("p", "未预检。本次连接不支持工作流预检，启动时由 Core 核实。", "workflow-start-warning"));
+          } else checks.prepend(element("p", "未预检。本次连接不支持群星系统预检，启动时由 Core 核实。", "workflow-start-warning"));
           checkedModel = choice;
           ready = true;
         } catch (error) {

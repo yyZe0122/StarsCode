@@ -146,7 +146,7 @@ export function mediaFailure(item: MediaDraft, error: BridgeError) {
     ? "视频或分片无效，请重选带视频轨、时长不超过 60 秒的 MP4 或 WebM。" : "图片无效，请重新选择。";
   if (error.code === "media_quota_exceeded") return "本代暂存已满（共用 16 MiB、64 项）。请等待未认领项过期后再试。";
   if (error.code === "modality_unsupported") return "请核对当前模型的 " + (video ? "videoInput" : "imageInput")
-    + "、角色输入模态及待回放的历史。图片和视频不能混用。";
+    + "、模板输入模态及待回放的历史。图片和视频不能混用。";
   return "";
 }
 

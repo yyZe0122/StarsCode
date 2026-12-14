@@ -65,13 +65,13 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
   settings.id = "turn-settings";
   settings.popover = "auto";
   settings.tabIndex = -1;
-  settings.setAttribute("aria-label", "模式、角色与完整绑定");
+  settings.setAttribute("aria-label", "模式、恒星与完整绑定");
   manual.popoverTargetElement = settings;
   manual.setAttribute("aria-controls", settings.id);
   const note = element("p", "", "hint");
   const fields = element("div", "", "choices");
   const reset = element("button", "清除选择", "quiet");
-  const labels = { driver: "后端", model: "完整模型引用", mode: "请求模式", provider: "实例 ID 校验", role: "根角色职责" };
+  const labels = { driver: "后端", model: "完整模型引用", mode: "请求模式", provider: "实例 ID 校验", role: "根任务职责" };
   const input = element("textarea");
   input.id = "draft";
   input.rows = 2;
@@ -128,7 +128,7 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
     if (picker.menu.matches(":popover-open")) picker.menu.hidePopover();
     if (choices.some(key => draft.edits[key])) {
       showSettings(true);
-      heading.textContent = "选用角色前请先清除选择";
+      heading.textContent = "选用恒星前请先清除选择";
       reset.focus();
       return;
     }
@@ -335,7 +335,7 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
     manual.hidden = workflowTree;
     picker.trigger.hidden = fields.hidden = reset.hidden = stagedRole;
     profileModel.hidden = !stagedRole;
-    if (!selected.length || !settings.matches(":popover-open")) heading.textContent = stagedRole ? "角色绑定" : "模式与绑定";
+    if (!selected.length || !settings.matches(":popover-open")) heading.textContent = stagedRole ? "恒星绑定" : "模式与绑定";
     const capable = connection.status !== "connected" || connection.negotiated.capabilities.includes("turn_selection");
     antigravity.disabled = connection.status !== "connected" || !!antigravityProblem(connection.negotiated);
     // Keep the confirmed draft copyable, but do not accept edits a late
@@ -377,7 +377,7 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
     }
     const role = controls.role.value || source?.role || (!selectedTree && "general");
     show(active, source ? `当前 · ${source.driver} · ${source.model} · 职责 ${source.role} · 生效模式 ${source.effective_mode}` : "");
-    show(planned, draft.profile ? `角色预检 · ${draft.profile.driver} · ${draft.profile.label}\n版本 ${draft.profile.ref.revision}`
+    show(planned, draft.profile ? `恒星预检 · ${draft.profile.driver} · ${draft.profile.label}\n版本 ${draft.profile.ref.revision}`
       : [prefix, driver, model, origin, role && "职责 " + role, controls.mode.value || mode].filter(Boolean).join(" · "));
     trigger.title = [active.textContent, planned.textContent, selection, !staged && main?.message].filter(Boolean).join("\n");
     trigger.setAttribute("aria-label", `选择下一轮模型，${trigger.title}`);
@@ -389,12 +389,12 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
     const access = !effective ? "权限待核实" : effective === "plan" ? "只读" : bits === undefined ? "代理模式"
       : (bits & 1) ? "可写入" : "受限代理";
     show(permission, (changed ? "下轮 · " : "") + access);
-    manual.title = [active.textContent, planned.textContent, bits !== undefined ? "权限位 " + bits : "", "模式、角色、手填模型与回执"].filter(Boolean).join("\n");
+    manual.title = [active.textContent, planned.textContent, bits !== undefined ? "权限位 " + bits : "", "模式、恒星、手填模型与回执"].filter(Boolean).join("\n");
     manual.setAttribute("aria-label", `${permission.textContent}，${manual.title}`);
     manual.classList.toggle("staged", changed || !!controls.role.value);
-    const inherited = profiled ? "此会话沿用冻结角色和请求模式，普通续轮不能换模型。切换后端需先交接。"
-      : selectedTree ? "留空沿用当前绑定，续轮不能更换根角色。" : "留空继承主模型及其后端，默认职责为 general。";
-    show(note, stagedRole ? "角色决定模型、模式和职责。清除角色后可手动选择。" : capable ? `${inherited}手填模型时请核对后端和实例。explore 始终只读。`
+    const inherited = profiled ? "此会话沿用已绑定恒星和请求模式，普通续轮不能换模型。切换后端需先交接。"
+      : selectedTree ? "留空沿用当前绑定，续轮不能更换根任务职责。" : "留空继承主模型及其后端，默认职责为 general。";
+    show(note, stagedRole ? "恒星决定模型、模式和职责。清除恒星后可手动选择。" : capable ? `${inherited}手填模型时请核对后端和实例。explore 始终只读。`
       : "本次连接不支持轮次选择，可清除已暂存的选择。");
 
     const result = draft.sent;
@@ -417,8 +417,8 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
     show(hint, typeof next === "string" ? (next === draft.error || drafting ? "" : next)
       : preview ? "先核对交接正文，确认后才会发送下一轮。"
       : (draft.profile?.driver ?? driver) === "antigravity" ? "Antigravity CLI 仅支持无额外系统规则的文本对话。需现场批准的操作默认拒绝，已有官方策略仍生效。"
-      : video ? "可只发视频或附问题。需 Native Gemini 开启 videoInput，角色须允许视频。最多 8 MiB、60 秒，追问时会回放原视频。"
-      : draft.attachment ? "可只发图片。发送时上传原图，需 Native Chat 或 Responses 模型开启 imageInput，角色也须允许图片。" : "");
+      : video ? "可只发视频或附问题。需 Native Gemini 开启 videoInput，恒星须允许视频。最多 8 MiB、60 秒，追问时会回放原视频。"
+      : draft.attachment ? "可只发图片。发送时上传原图，需 Native Chat 或 Responses 模型开启 imageInput，恒星也须允许图片。" : "");
     const delivery = root?.handoff_state === "unconfirmed" || root?.handoff_state === "pending" ? handoff.details.textContent : "";
     show(feedback, [draft.error, draft.cancelNotice, cancelMessage, delivery].filter(Boolean).join("\n"));
     check.hidden = !waiting && !draft.cancelNotice;
@@ -487,12 +487,12 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
         if (result.state === "allowed" && canSelect() && sameModel(profile, result.selection)
           && profile.effectiveMode === result.selection.effective_mode && profile.permission === result.selection.effective_permission) return true;
         profile.invalid = true;
-        owner.error = "角色的模型或准入条件已变化，草稿已保留。请重新预检并选用角色。"
+        owner.error = "恒星的模型或准入条件已变化，草稿已保留。请重新预检并选用恒星。"
           + (result.state === "blocked" ? " " + (modelHint(result.reason) || result.reason) : "");
       } catch (error) {
         if (!current()) return false;
         if (profileRejected((error as BridgeError)?.code)) profile.invalid = true;
-        owner.error = "无法复核角色，草稿已保留。" + profileProblem(error);
+        owner.error = "无法复核恒星，草稿已保留。" + profileProblem(error);
       }
       return false;
     }
@@ -608,7 +608,7 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
       }
       if ((profile?.driver ?? params.driver ?? root?.selection.driver) === "antigravity"
           && (error as BridgeError | null)?.code === "rules_error") {
-        owner.error = "Antigravity CLI 无法接收额外系统规则。请核对全局和项目的 AGENTS.md 及角色提示词。若需保留这些规则，请选择支持它们的模型。\n"
+        owner.error = "Antigravity CLI 无法接收额外系统规则。请核对全局和项目的 AGENTS.md 及恒星提示词。若需保留这些规则，请选择支持它们的模型。\n"
           + writeError(error).message;
         return;
       }
@@ -625,7 +625,7 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
         } else {
           if (profile && (code === "instance_changed" || profileRejected(code))) profile.invalid = true;
           const hint = attachment ? mediaFailure(attachment, failure) : code === "modality_unsupported"
-            ? "请核对模型、冻结角色和需要回放的历史附件。" : "";
+            ? "请核对模型、已绑定恒星和需要回放的历史附件。" : "";
           owner.error = [action + "被拒绝。", modelHint(code), hint || attachment?.invalid, info].filter(Boolean).join(" ");
         }
         return;
@@ -635,12 +635,12 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
         const code = failure?.code;
         if (failure?.code === "run_unresolved") {
           owner.unresolvedAt = generation;
-          owner.error = `角色首发结果未知，请刷新原项目的会话列表或在其他端核实，切勿重复发送。\nrun_unresolved · ${failure.request_id}`;
+          owner.error = `恒星首发结果未知，请刷新原项目的会话列表或在其他端核实，切勿重复发送。\nrun_unresolved · ${failure.request_id}`;
         } else if (code === "write_not_submitted") {
-          owner.error = "角色首发未投递。请核对当前连接、草稿及角色选择后再发送。";
+          owner.error = "恒星首发未投递。请核对当前连接、草稿及恒星选择后再发送。";
         } else {
           if (code === "instance_changed" || profileRejected(code)) profile.invalid = true;
-          owner.error = "角色首发被拒绝。" + profileProblem(error);
+          owner.error = "恒星首发被拒绝。" + profileProblem(error);
         }
         return;
       }

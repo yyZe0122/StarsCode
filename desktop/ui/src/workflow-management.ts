@@ -20,7 +20,7 @@ export type WorkflowCheck = (
 ) => Promise<void>;
 
 interface Management {
-  panel: HTMLDialogElement;
+  panel: HTMLElement;
   session: ThreadSession;
   workspace: string;
   scope: ProfileScope;
@@ -36,12 +36,12 @@ function impact(action: WorkflowAction, scope: ProfileScope, archived: boolean) 
   const lower = scope === "global" ? "" : "下层同 ID 的活动图可能重新生效，须重新选择。";
   const shadow = scope === "global" ? "上层同 ID 的活动图仍优先。" : "可能遮蔽下层同 ID 的活动图。";
   switch (action) {
-    case "archive": return "只撤下此层工作流，保留文件供恢复。" + lower;
-    case "delete": return "永久删除此层的工作流文件，无法撤销。" + lower;
+    case "archive": return "只撤下此层群星系统，保留文件供恢复。" + lower;
+    case "delete": return "永久删除此层的群星系统文件，无法撤销。" + lower;
     case "restore": return "重新启用此归档版本。" + shadow;
     case "create": return "仅在此层没有同 ID 文件时新建。" + shadow;
-    case "save": return archived ? "整份替换此层工作流，保存后仍为归档状态。"
-      : "整份替换此层工作流，包括角色引用、预算和布局。";
+    case "save": return archived ? "整份替换此层群星系统，保存后仍为归档状态。"
+      : "整份替换此层群星系统，包括模板引用、预算和布局。";
   }
 }
 
@@ -130,7 +130,7 @@ export function openWorkflowManagement(options: Management) {
 
   function editTitle() {
     const graph = draft!.graph;
-    heading.textContent = heading.title = graph.display_name || graph.workflow_id || "新工作流";
+    heading.textContent = heading.title = graph.display_name || graph.workflow_id || "新群星系统";
     const dirty = changed();
     version.textContent = [layers[scope], revision === "absent" ? "新建" : revision.slice(0, 12),
       graph.state === "archived" ? "已归档" : "", dirty ? "未保存" : ""].filter(Boolean).join(" · ");
@@ -167,18 +167,18 @@ export function openWorkflowManagement(options: Management) {
       return;
     }
     const reviewing = phase === "review" || phase === "unknown" || phase === "done";
-    heading.textContent = discard ? "放弃未保存的工作流？" : phase === "writing" ? "正在" + name + "…"
-      : reviewing ? "核对工作流" : "确认" + name + "工作流？";
+    heading.textContent = discard ? "放弃未保存的群星系统？" : phase === "writing" ? "正在" + name + "…"
+      : reviewing ? "核对群星系统" : "确认" + name + "群星系统？";
     heading.title = heading.textContent;
     const shownId = discard ? draft!.graph.workflow_id : id;
     version.textContent = `${layers[scope]} · ${shownId || "未命名"}`;
     version.title = revision;
     identity.replaceChildren(element("dt", "工作区"), element("dd", workspace || "未打开项目"),
-      element("dt", "物理层"), element("dd", layers[scope]), element("dt", "工作流 ID"), element("dd", shownId || "未填写"),
+      element("dt", "物理层"), element("dd", layers[scope]), element("dt", "群星系统 ID"), element("dd", shownId || "未填写"),
       element("dt", "基准版本"), element("dd", revision));
     if (phase === "unknown" || receipt) identity.append(element("dt", "原 Core 实例"), element("dd", grant.ack.instance_id));
     if (receipt) identity.append(element("dt", "回执版本"), element("dd", receipt.revision));
-    warning.textContent = discard ? "未保存的工作流及未确认的连线将丢失。"
+    warning.textContent = discard ? "未保存的群星系统及未确认的连线将丢失。"
       : reviewing || phase === "writing" ? message : impact(action, scope, saved?.workflow.state === "archived");
     if (phase === "confirm" && !discard) {
       if (proposal?.workflow?.nodes.some(node => node.model !== undefined)
@@ -187,7 +187,7 @@ export function openWorkflowManagement(options: Management) {
         button(editor ? "继续编辑" : "取消", back);
         return;
       }
-      if (scope === "project" && proposal?.workflow) warning.textContent += " 项目工作流可随 Git 分享，请勿写入凭据或宿主配置。";
+      if (scope === "project" && proposal?.workflow) warning.textContent += " 项目群星系统可随 Git 分享，请勿写入凭据或宿主配置。";
       if (proposal?.workflow) warning.textContent += " 下方为待提交的图，所列版本为写入前的基准。";
     }
     comparison.hidden = discard;
@@ -214,7 +214,7 @@ export function openWorkflowManagement(options: Management) {
       }
       if (!unnamed()) {
         button(verifying ? "正在重读…" : "重读原目标", verify).disabled = verifying || !readable();
-        if (!readable()) warning.textContent += " 请回到原工作区，连接支持读取工作流的 Core 后核实。";
+        if (!readable()) warning.textContent += " 请回到原工作区，连接支持读取群星系统的 Core 后核实。";
       }
       if (draft && !receipt && !options.authorize()) warning.textContent += " 继续编辑需要原工作区的管理权限。";
       if (saved && !receipt && latest && (latest.file === "absent" || latest.file.workflow.state !== saved.workflow.state)) {
@@ -364,7 +364,7 @@ export function openWorkflowManagement(options: Management) {
         : action === "delete" ? await workflow_delete({ params, ack, current })
         : await workflow_save({ params: { ...params, workflow: confirmed.workflow! }, ack, current });
       phase = "done";
-      message = `${layers[scope]}工作流 ${id} 已${name}。请从目录重新选择。`;
+      message = `${layers[scope]}群星系统 ${id} 已${name}。请从目录重新选择。`;
       comparison.replaceChildren();
     } catch (error) {
       const failure = error as BridgeError;
@@ -441,7 +441,7 @@ export function openWorkflowManagement(options: Management) {
     if (physical.status === "fulfilled") {
       const file = physical.value;
       latest = { file, grant: authorization };
-      if (file === "absent") comparison.prepend(element("p", "此层当前没有同 ID 的工作流。"));
+      if (file === "absent") comparison.prepend(element("p", "此层当前没有同 ID 的群星系统。"));
       else comparison.prepend(element("h3", "当前文件"), describe(file).body);
       if (receipt && (file === "absent" ? receipt.revision !== "absent"
         : file.revision !== receipt.revision || file.workflow.state !== receipt.state)) {
@@ -450,7 +450,7 @@ export function openWorkflowManagement(options: Management) {
     } else comparison.prepend(element("p", "未能核实原物理层。"), workflowProblem(physical.reason));
     if (effective?.status === "fulfilled") {
       const active = effective.value;
-      comparison.prepend(element("p", active === "absent" ? "当前没有同 ID 的有效工作流。"
+      comparison.prepend(element("p", active === "absent" ? "当前没有同 ID 的有效群星系统。"
         : `当前生效 · ${layers[active.scope]} · ${active.revision}`));
     } else if (effective) comparison.prepend("未能核实有效版本。", workflowProblem(effective.reason));
     if (dialog.open) {
@@ -474,7 +474,7 @@ export function openWorkflowManagement(options: Management) {
     comparison.replaceChildren();
     output.textContent = saved ? "保留了全部草稿字段，请手动合并。再次保存将整份替换刚核对的版本。"
       : file && file !== "absent" ? "此 ID 已有文件，请改用其他 ID 新建。"
-      : "已保留新建草稿。请核对工作流 ID 和图，重新确认新建。";
+      : "已保留新建草稿。请核对群星系统 ID 和图，重新确认新建。";
     show();
     editor!.refreshModel();
     editor!.focus();
@@ -506,12 +506,12 @@ export function openWorkflowManagement(options: Management) {
   }
 
   function resume() {
-    if (!panel.open || dialog.open) return;
-    dialog.showModal();
+    if (panel.hidden || dialog.open) return;
+    dialog.show();
     show();
     focusStart();
   }
-  dialog.showModal();
+  dialog.show();
   if (editor) {
     show();
     if (saved?.diagnostic) output.append(diagnostic(saved.diagnostic));

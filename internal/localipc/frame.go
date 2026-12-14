@@ -569,6 +569,10 @@ func checkResultValue(value any) error {
 		if v != nil {
 			return checkResultValue(*v)
 		}
+	case ModelRuleGetResult:
+		return checkFrameStrings(v.Rule.Model, v.Rule.Driver, v.Rule.Text)
+	case ModelRulePreviewResult, ModelRuleSaveResult:
+		return nil
 	case ConfigCatalogResult, ConfigGetResult, ConfigWriteResult:
 		return nil // The complete typed payload is checked by decodeConfigResult.
 	case *ConfigCatalogResult:

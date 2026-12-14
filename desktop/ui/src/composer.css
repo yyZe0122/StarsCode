@@ -45,7 +45,7 @@
   field-sizing: content;
   font: inherit;
   font-size: 0.9375rem;
-  line-height: 1.65;
+  line-height: var(--leading);
   color: inherit;
   padding: 0.0625rem 0.4375rem;
   margin-bottom: 0.375rem;

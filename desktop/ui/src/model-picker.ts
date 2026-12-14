@@ -35,7 +35,7 @@ function admission(item: CatalogItem, source: HandoffSelection | undefined, edit
   const roleError = rootRoleError(edits.role?.value, source?.role);
   if (roleError) blocks.push(roleError);
   if (profiled && source && !handoff && model && model !== source.model) {
-    blocks.push("冻结角色的普通续轮不能更换模型");
+    blocks.push("已绑定恒星的普通续轮不能更换模型");
   }
   if (handoff) {
     const blocked = unsupportedHandoff(source.driver, driver);
@@ -67,8 +67,8 @@ export function createModelPicker(session: ThreadSession, currentDraft: () => Dr
   let directory: ReturnType<typeof createModelDirectory> | undefined;
   const shortcuts = element("nav", "", "model-shortcuts");
   shortcuts.setAttribute("aria-label", "模型设置");
-  const add = element("button", "添加模型或连接", "quiet");
-  const manage = element("button", "管理实例与模型", "quiet");
+  const add = element("button", "添加模型", "quiet");
+  const manage = element("button", "管理已添加", "quiet");
   const state = element("span");
   shortcuts.append(add, manage, state);
   for (const button of [add, manage]) {
@@ -119,7 +119,7 @@ export function createModelPicker(session: ThreadSession, currentDraft: () => Dr
     const header = element("div", "", "model-header");
     const title = element("h3", selectedTree ? "选择下一轮模型" : "选择本次模型");
     const readOnly = connection.status === "connected" && !connection.negotiated.capabilities.includes("turn_selection");
-    const byHand = element("button", readOnly ? "查看或清除选择" : selectedTree ? "模式与手填" : "角色、模式与手填", "quiet");
+    const byHand = element("button", readOnly ? "查看或清除选择" : selectedTree ? "模式与手填" : "恒星、模式与手填", "quiet");
     byHand.onclick = () => {
       if (!valid()) return;
       menu.hidePopover();

@@ -200,6 +200,7 @@ async fn handshake(server: &mut NamedPipeServer, instance_id: &str, optional: &[
             "media_read",
             "media_video_input",
             "model_metadata_refresh",
+            "model_rules",
             "official_cli_check",
             "official_local_auth",
             "official_models_discover",

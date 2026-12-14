@@ -52,7 +52,8 @@ export function root_view({ params }: Params<Wire.RootViewParams>) {
   return invoke<Wire.RootView>("root_view", { params });
 }
 
-function readOnce<T>(method: "root_history" | "get_interaction" | "media_stat" | "media_read" | "workspace_diff",
+function readOnce<T>(method: "root_history" | "get_interaction" | "media_stat" | "media_read" | "workspace_diff"
+  | "model_rule_get" | "model_rule_preview",
   payload: { params: string; expected_instance?: Wire.CoreId }) {
   let sent = false;
   return invoke<T>(method, {
@@ -101,6 +102,39 @@ export function config_get({ params }: Params<Wire.ConfigGetParams>) {
   return invoke<Wire.ConfigView>("config_get", { params });
 }
 
+function ruleAllowed(ack: Wire.Negotiated, draft?: Wire.ModelRuleDraft) {
+  return ack.major === 1 && ack.minor === 7 && ack.capabilities.includes("model_rules")
+    && (!draft?.profile_ref || ack.capabilities.includes("agent_profiles_read") && ack.capabilities.includes("agent_profiles_use"));
+}
+
+export async function model_rule_get({ params, ack, current }: WriteParams<Wire.ModelRuleTarget>) {
+  if (!current() || !ruleAllowed(ack)) throw { code: "unsupported_command" };
+  const view = await readOnce<Wire.ModelRuleView>("model_rule_get", {
+    expected_instance: ack.instance_id, params: JSON.stringify(params),
+  });
+  if (!current() || view.model !== params.model || view.scope !== params.scope) throw { code: "invalid_result" };
+  return view;
+}
+
+export async function model_rule_preview({ params, ack, current }: WriteParams<Wire.ModelRuleDraft>) {
+  if (!current() || !ruleAllowed(ack, params)) throw { code: "unsupported_command" };
+  const summary = await readOnce<Wire.ModelRuleSummary>("model_rule_preview", {
+    expected_instance: ack.instance_id, params: JSON.stringify(params),
+  });
+  if (!current() || summary.expected_revision !== params.expected_revision) throw { code: "invalid_result" };
+  return summary;
+}
+
+export function model_rule_save(write: WriteParams<Wire.ModelRuleSaveParams>) {
+  return reservedWrite("model_rule_save", write);
+}
+
+function ruleReceipt(params: ReservedParams, value: unknown) {
+  return "preview_revision" in params && value !== null && typeof value === "object" && Object.keys(value).length === 2
+    && "preview_revision" in value && value.preview_revision === params.preview_revision
+    && "revision" in value && typeof value.revision === "string" && /^[0-9a-f]{64}$/.test(value.revision);
+}
+
 type ConfigWrites = {
   config_init: Wire.ConfigInitParams;
   config_apply: Wire.ConfigApplyParams;
@@ -109,6 +143,7 @@ type ConfigWrites = {
 };
 
 type ReservedWrites = ConfigWrites & {
+  model_rule_save: Wire.ModelRuleSaveParams;
   rename_root: Wire.RenameRootParams;
   delete_root: Wire.DeleteRootParams;
   cancel_task: Wire.CancelTaskParams;
@@ -132,6 +167,7 @@ type ReservedWrites = ConfigWrites & {
 type ReservedParams = ReservedWrites[keyof ReservedWrites];
 
 type TemplateReceipts = {
+  model_rule_save: Wire.ModelRuleReceipt;
   profile_save: Wire.ProfileSaveReceipt;
   profile_archive: Wire.ProfileArchiveReceipt;
   profile_delete: Wire.ProfileDeleteReceipt;
@@ -230,7 +266,7 @@ function invokeWriteOnce<T>(
   const request_id = "ticket" in payload ? payload.ticket : undefined;
   const start = method === "start_turn" || method === "workflow_start";
   const control = isWorkflowControl(method);
-  const strict = start || control || mediaWrite(method);
+  const strict = start || control || mediaWrite(method) || method === "model_rule_save";
   let pending: typeof payload | undefined = payload;
   let fallback = false;
   return invoke<T>(method, {
@@ -285,10 +321,12 @@ async function reservedWrite<M extends keyof ReservedWrites>(
   const workflow = isWorkflowWrite(method);
   const starting = method === "workflow_start";
   const control = isWorkflowControl(method);
-  const guarded = workflow || starting || control || method === "profile_save" || method === "profile_archive" || method === "profile_delete"
+  const rule = method === "model_rule_save";
+  const guarded = rule || workflow || starting || control || method === "profile_save" || method === "profile_archive" || method === "profile_delete"
     || method === "start_turn" || mediaWrite(method);
   const authorized = () => write.ack === ack && ack.instance_id === instance && ack.major === 1 && ack.minor === 7
-    && (control ? ack.capabilities.includes("workflows_control")
+    && (rule ? "draft" in params && ruleAllowed(ack, params.draft)
+      : control ? ack.capabilities.includes("workflows_control")
       : starting ? ack.capabilities.includes("workflows_run") && "requires_image_output" in params
         && mainModelAllowed(ack, params.params)
         && (!params.requires_image_output || ack.capabilities.includes("media_output"))
@@ -306,7 +344,7 @@ async function reservedWrite<M extends keyof ReservedWrites>(
   const snapshot = structuredClone(params);
   const ticket = await invokeWriteOnce<Wire.RequestId>(method, { prepare: instance });
   if (!current() || (guarded && (!authorized() || typeof ticket !== "string" || !/^[0-9a-f]{32}$/.test(ticket)))
-      || ((workflow || control || starting || method === "profile_save" || method === "start_turn" || mediaWrite(method))
+      || ((rule || workflow || control || starting || method === "profile_save" || method === "start_turn" || mediaWrite(method))
         && JSON.stringify(snapshot) !== JSON.stringify(write.params))) {
     throw notSubmitted;
   }
@@ -315,7 +353,7 @@ async function reservedWrite<M extends keyof ReservedWrites>(
   const result = invokeWriteOnce<Receipt>(method, { ticket, params: snapshot });
   if (!guarded) return result;
   return result.then((receipt) => {
-    if (workflow && !workflowReceipt(method, snapshot, receipt)) {
+    if (rule && !ruleReceipt(snapshot, receipt) || workflow && !workflowReceipt(method, snapshot, receipt)) {
       throw { code: "run_unresolved", request_id: ticket } satisfies Wire.BridgeError;
     }
     rememberTicket?.(ticket);
@@ -323,7 +361,7 @@ async function reservedWrite<M extends keyof ReservedWrites>(
   }, (error: unknown) => {
     const failure = error as Wire.BridgeError | null;
     if (failure?.code === "write_not_submitted" && failure.request_id === undefined) throw notSubmitted;
-    const codes = control ? workflowControlErrors : starting ? workflowStartErrors : workflow ? workflowWriteErrors
+    const codes = rule ? modelRuleErrors : control ? workflowControlErrors : starting ? workflowStartErrors : workflow ? workflowWriteErrors
       : method === "media_upload_chunk" || method === "media_upload_commit" ? mediaChunkOrCommitErrors
       : method === "media_upload" || method === "media_upload_begin" ? mediaUploadErrors : method === "media_export" ? mediaExportErrors
       : method === "start_turn" ? profileStartErrors : profileWriteErrors;
@@ -686,6 +724,7 @@ const localWriteErrors = new Set([
   "invalid_argument", "not_connected", "closed", "transport_error", "slow_consumer", "random_failed",
 ]);
 const profileWriteErrors = new Set<string>(profileWriteErrorCodes);
+const modelRuleErrors = new Set<string>([...profileStartErrorCodes, "config_conflict"]);
 const profileStartErrors = new Set<string>(profileStartErrorCodes);
 const mediaUploadErrors = new Set<string>(mediaUploadErrorCodes);
 const mediaChunkOrCommitErrors = new Set<string>(mediaChunkOrCommitErrorCodes);

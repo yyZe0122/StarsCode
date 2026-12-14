@@ -205,7 +205,7 @@ func assembleCore(configDir string, drivers driverRegistry, options startOptions
 		localipc.MediaAttachments, localipc.MediaRead, localipc.MediaOutput, localipc.MediaVideoInput,
 	}
 	if !ephemeral {
-		capabilities = append(capabilities, localipc.WorkspaceDiff, localipc.MediaExport, localipc.ConfigManage, localipc.OfficialLocalAuth, localipc.AgentProfilesManage, localipc.WorkflowsManage,
+		capabilities = append(capabilities, localipc.WorkspaceDiff, localipc.MediaExport, localipc.ConfigManage, localipc.ModelRules, localipc.OfficialLocalAuth, localipc.AgentProfilesManage, localipc.WorkflowsManage,
 			localipc.ProviderProbe, localipc.ProviderModelsDiscover, localipc.PresetModelsDiscover, localipc.ModelMetadataRefresh,
 			localipc.OfficialCLICheck, localipc.OfficialSetupCheck, localipc.OfficialModelsDiscover, localipc.ModelFallbackNotice)
 	}

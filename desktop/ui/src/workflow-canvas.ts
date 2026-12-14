@@ -74,7 +74,7 @@ export function createWorkflowCanvas(draft: WorkflowDraft, options: CanvasOption
   const viewport = element("div", "", "workflow-canvas");
   viewport.tabIndex = 0;
   viewport.setAttribute("role", "region");
-  viewport.setAttribute("aria-label", "工作流画布。选中节点后拖动或按方向键移动，按住 Shift 微调。");
+  viewport.setAttribute("aria-label", "群星系统画布。选中节点后拖动或按方向键移动，按住 Shift 微调。");
   const board = element("div", "", "workflow-board");
   const lines = svg("svg", { "aria-hidden": "true" });
   const empty = element("p", "在节点属性中添加恒星和行星，再用连线指定委派与依赖。", "workflow-canvas-empty");

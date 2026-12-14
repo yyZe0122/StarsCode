@@ -14,7 +14,7 @@ type Panel = "nodes" | "edges";
 export function createWorkflowGraphEditor(draft: WorkflowDraft, session: ThreadSession, current: () => boolean) {
   const { graph } = draft;
   const fields = element("fieldset", "", "workflow-graph-editor");
-  fields.setAttribute("aria-label", "编辑工作流");
+  fields.setAttribute("aria-label", "编辑群星系统");
   const toolbar = element("div", "", "workflow-graph-toolbar");
   const properties = element("button", "节点属性");
   const links = element("button");

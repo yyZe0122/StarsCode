@@ -14,7 +14,8 @@ export function createSettingsInspections(overview: HTMLElement, directory: HTML
   const hint = element("p", "", "setup-hint");
   directory.querySelector("legend")!.after(hint);
   // An unresolved refresh can arrive after its controls have been removed.
-  overview.before(metadataRefreshReceipts, root);
+  document.getElementById("setup-form")!.before(metadataRefreshReceipts);
+  overview.before(root);
   const targets = element("div", "", "inspection-targets");
   const clearTarget: (() => void)[] = [];
   let clearRefresh: (() => void) | undefined;

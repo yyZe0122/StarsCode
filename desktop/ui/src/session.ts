@@ -365,10 +365,10 @@ export class ThreadSession {
       if (this.stream) return this.recover(this.stream, describe(error));
       this.opening = false;
       const problem = error as BridgeError;
-      const verify = this.workflowTree ? "工作流进度" : "核实工作流";
+      const verify = this.workflowTree ? "群星进度" : "核实群星";
       this.notice = this.deleteBlocked ? "会话暂时不可读，请核实删除结果。"
         : problem?.code === "run_unresolved"
-          ? [`轮次状态未核实，若为工作流请从顶部点“${verify}”。`, problem.code, problem.request_id].filter(Boolean).join(" · ")
+          ? [`轮次状态未核实，若为群星系统请从顶部点“${verify}”。`, problem.code, problem.request_id].filter(Boolean).join(" · ")
         : describe(error);
       this.onChange();
     }
@@ -412,7 +412,7 @@ export class ThreadSession {
         this.onChange();
       } else {
         if (stream.snapshot || frame.tree_id !== this.tree) throw new Error("事件与当前订阅不符。");
-        if (frame.event.candidate && !this.candidateAccess) throw new Error("角色候选的查看权限已变化。");
+        if (frame.event.candidate && !this.candidateAccess) throw new Error("模板候选的查看权限已变化。");
         const projection = this.projection!;
         seq = frame.event.seq;
         const offset = BigInt(seq) - BigInt(projection.view.head_seq);

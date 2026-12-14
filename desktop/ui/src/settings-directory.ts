@@ -4,7 +4,7 @@ import { element } from "./turn";
 import type { BridgeError, CatalogItem, ConfigGetParams, ConfigView } from "./types";
 
 export function createSettingsDirectory(root: HTMLFieldSetElement, open: (params: ConfigGetParams, create: boolean) => void,
-  addModel: () => void) {
+  addModel: () => void, setMain: (model: string) => void) {
   const lookup = element("div", "", "line");
   const id = element("input");
   id.autocomplete = "off";
@@ -13,7 +13,7 @@ export function createSettingsDirectory(root: HTMLFieldSetElement, open: (params
   const go = element("button");
   const add = element("button", "添加模型", "primary");
   add.onclick = event => {
-    if (event.detail <= 1 && !root.disabled && current?.state === "editable") addModel();
+    if (event.detail <= 1 && !root.disabled && current !== "readonly" && current?.state === "editable") addModel();
   };
   lookup.append(id, go, add);
   const status = element("p", "", "setup-hint");
@@ -25,7 +25,7 @@ export function createSettingsDirectory(root: HTMLFieldSetElement, open: (params
   nav.append(previous, next);
   root.append(element("legend", "已添加的连接与模型"), lookup, status, list, nav);
 
-  let current: ConfigView | undefined;
+  let current: ConfigView | "readonly" | undefined;
   let generation = 0;
   let items: CatalogItem[] = [];
   let main = "";
@@ -34,7 +34,7 @@ export function createSettingsDirectory(root: HTMLFieldSetElement, open: (params
   const cursors: (string | undefined)[] = [undefined];
 
   function lookupId() {
-    if (!current || root.disabled) return;
+    if (!current || root.disabled || current === "readonly") return;
     const slash = id.value.indexOf("/");
     const provider_id = slash < 0 ? id.value : id.value.slice(0, slash);
     if (!provider_id || provider_id.trim() !== provider_id || /\p{Cc}/u.test(id.value)) {
@@ -55,6 +55,7 @@ export function createSettingsDirectory(root: HTMLFieldSetElement, open: (params
   // without a model entry. Only config_get identifies an existing model.
   function filter() {
     const query = id.value.toLowerCase();
+    const readOnly = current === "readonly";
     const rows = new Map<string, HTMLLIElement>();
     for (const item of items) {
       const { provider_id, driver, model, name } = item;
@@ -64,30 +65,38 @@ export function createSettingsDirectory(root: HTMLFieldSetElement, open: (params
       if (!row) {
         row = element("li");
         const button = element("button", "", "quiet");
-        button.append(element("bdi", provider_id), element("span", (driver === "native" ? "API" : driver) + " · 复用连接"));
+        const source = driver === "native" ? "API 直连" : "官方程序 · " + driver;
+        button.append(element("bdi", provider_id), element("span", source + (readOnly ? "" : " · 复用连接")));
+        button.disabled = readOnly;
         button.onclick = () => open({ provider_id }, false);
         row.append(button);
         rows.set(provider_id, row);
       }
       if (!model?.startsWith(provider_id + "/")) continue;
-      if (driver !== "native") {
-        const official = element("button", "", "quiet directory-model");
-        const source = model === main ? "主模型" : bindings.has(model) ? "已绑定" : "已添加";
-        official.append(element("bdi", model), element("span", "官方 · " + source));
-        official.onclick = () => open({ provider_id }, false);
-        row.append(official);
-        continue;
-      }
       const model_key = model.slice(provider_id.length + 1);
       if (!model_key) continue;
+      const line = element("div", "", "directory-entry");
       const edit = element("button", "", "quiet directory-model");
-      edit.append(element("bdi", model), element("span", item.manual ? "透传 · 可添加" : name || "模型"));
-      edit.onclick = () => open({ provider_id, model_key }, item.manual);
-      row.append(edit);
+      const label = model === main ? "默认主模型" : bindings.has(model) ? "已绑定"
+        : driver === "native" && item.manual ? "透传" : "已添加";
+      edit.disabled = readOnly;
+      edit.append(element("bdi", model), element("span", [name, label].filter(Boolean).join(" · ")));
+      edit.onclick = () => driver !== "native" ? open({ provider_id }, false) : open({ provider_id, model_key }, item.manual);
+      line.append(edit);
+      if (model !== main && !readOnly) {
+        const choose = element("button", "设为默认", "quiet default-model");
+        choose.setAttribute("aria-label", "设为默认主模型 · " + model);
+        choose.onclick = event => {
+          if (event.detail <= 1 && list.contains(choose) && !root.disabled) setMain(model);
+        };
+        line.append(choose);
+      }
+      row.append(line);
     }
     list.replaceChildren(...rows.values());
     list.scrollTop = 0;
-    status.textContent = `第 ${page + 1} 页 · ${rows.size ? rows.size + " 个连接" : "本页无匹配项"}。点连接选模型、修改设置或管理凭据。`;
+    status.textContent = `第 ${page + 1} 页 · ${rows.size ? rows.size + " 个连接" : "本页无匹配项"}。`
+      + (readOnly ? "当前仅可查看。" : "选择连接可管理账号和模型。临时选用请回到对话。");
   }
   id.oninput = () => {
     id.setCustomValidity("");
@@ -120,13 +129,14 @@ export function createSettingsDirectory(root: HTMLFieldSetElement, open: (params
     } catch (error) {
       if (token !== generation) return;
       if (!restarted && (error as BridgeError)?.code === "config_conflict") return load(0, true);
-      status.textContent = "目录读取失败，请刷新或手填实例 ID 或完整模型引用。";
+      status.textContent = current === "readonly" ? "目录读取失败，请重新打开。"
+        : "目录读取失败，请刷新或手填实例 ID 或完整模型引用。";
     }
   }
   previous.onclick = () => void load(page - 1);
   next.onclick = () => void load(page + 1);
 
-  return (view: ConfigView | undefined, catalog: boolean) => {
+  return (view: ConfigView | "readonly" | undefined, catalog: boolean) => {
     if (current === view) return;
     generation++;
     current = view;
@@ -136,6 +146,13 @@ export function createSettingsDirectory(root: HTMLFieldSetElement, open: (params
     nav.hidden = true;
     cursors.length = 1;
     if (!view) return;
+    go.hidden = false;
+    if (view === "readonly") {
+      go.hidden = add.hidden = true;
+      id.placeholder = "搜索本页连接或模型";
+      void load(0);
+      return;
+    }
     const editable = view.state === "editable";
     add.hidden = !editable;
     go.textContent = editable ? "打开或新建" : "打开";

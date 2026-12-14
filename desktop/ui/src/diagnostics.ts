@@ -99,26 +99,24 @@ function label(text: string, control: HTMLElement) {
 
 export function createDiagnostics() {
   const details = document.getElementById("details")!;
-  const connection = document.querySelector<HTMLButtonElement>("#connection")!;
   const reconnect = document.getElementById("retry")!;
   const trigger = element("button", "诊断日志", "quiet log-open");
   trigger.title = "打开时单独协商 diagnostics_logs 能力";
   trigger.setAttribute("aria-haspopup", "dialog");
   details.querySelector("h2")!.after(trigger);
 
-  const panel = element("dialog");
+  const panel = element("section");
+  panel.hidden = true;
   panel.id = "diagnostics-panel";
   panel.setAttribute("aria-label", "诊断日志");
-  trigger.setAttribute("aria-controls", panel.id);
+  trigger.setAttribute("aria-controls", "settings-panel");
   const header = element("header", "", "line");
-  const close = element("button", "关闭", "quiet");
   const scope = element("span");
-  header.append(element("h2", "诊断日志"), scope, close);
+  header.append(scope);
 
   const form = element("form");
   form.autocomplete = "off";
   const level = choices(logLevels);
-  level.autofocus = true;
   const component = choices(logComponents);
   const tree = element("input");
   tree.placeholder = "可选，32 位小写十六进制";
@@ -152,7 +150,7 @@ export function createDiagnostics() {
   const truncated = element("span", "本窗口仅保留最新 256 条实时记录", "log-warning");
   footer.append(snapshot, dropped, truncated);
   panel.append(header, form, tools, viewport, footer);
-  document.body.append(panel);
+  document.getElementById("settings-content")!.append(panel);
 
   const stream = new DiagnosticsStream(render);
 
@@ -268,29 +266,20 @@ export function createDiagnostics() {
     else if (change === "newer") viewport.scrollTop = 0;
   }
 
-  trigger.onclick = () => {
-    panel.showModal();
+  function open() {
+    panel.hidden = false;
     stream.open();
-  };
-  let returning = false;
+    level.focus();
+  }
   function dismiss() {
     stream.close();
-    panel.close();
+    panel.hidden = true;
     history.replaceChildren();
     tail.replaceChildren();
     retry.onclick = null;
     form.reset();
     tree.setCustomValidity("");
-    // Both toolbar buttons are unavailable during a main connection attempt.
-    returning = connection.disabled && reconnect.hidden;
-    const target = details.matches(":popover-open") ? trigger : reconnect.hidden ? connection : reconnect;
-    target.focus();
   }
-  close.onclick = dismiss;
-  panel.oncancel = event => {
-    event.preventDefault();
-    dismiss();
-  };
   tree.oninput = () => tree.setCustomValidity("");
   form.onsubmit = event => {
     event.preventDefault();
@@ -319,13 +308,9 @@ export function createDiagnostics() {
     }
   };
   return {
+    trigger, open, dismiss,
     connectionChanged(state: ConnectionState) {
       stream.connectionChanged(state);
-      if (state.status === "closed" && panel.open) dismiss();
-      if (returning && state.status !== "connecting") {
-        returning = false;
-        if (document.activeElement === document.body) (reconnect.hidden ? connection : reconnect).focus();
-      }
     },
   };
 }

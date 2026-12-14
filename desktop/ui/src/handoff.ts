@@ -19,7 +19,7 @@ function binding(title: string, selection: HandoffSelection) {
   const box = element("section");
   const fields = element("dl", "", "fields");
   for (const [label, value] of [
-    ["后端", selection.driver], ["提供方", selection.provider], ["模型", selection.model], ["角色", selection.role],
+    ["后端", selection.driver], ["提供方", selection.provider], ["模型", selection.model], ["职责", selection.role],
     ["请求模式", selection.requested_mode], ["生效模式", selection.effective_mode],
     ["权限位", String(selection.effective_permission)], ["后端引用", selection.backend_ref ?? "尚未创建"],
   ]) fields.append(element("dt", label), element("dd", value));

@@ -4,12 +4,12 @@ import { element } from "./turn";
 import type { ConfigOperation, ConfigSlot, ConfigView } from "./types";
 
 const names = {
-  main: "主模型", subagent: "子任务", compact: "上下文压缩", web: "网页任务",
+  main: "默认主模型", subagent: "子任务", compact: "上下文压缩", web: "网页任务",
 };
 
 type Deletion = Extract<ConfigOperation, { op: "delete_provider" | "delete_model" }>;
 
-export function bindingFields(root: HTMLElement, view: ConfigView, removed?: (ref: string) => boolean) {
+export function bindingFields(root: HTMLElement, view: ConfigView, removed?: (ref: string) => boolean, mainModel?: string) {
   const entries: { slot: ConfigSlot; field: HTMLInputElement }[] = [];
   const optional = element("details");
   optional.append(element("summary", "高级用途绑定"));
@@ -18,6 +18,7 @@ export function bindingFields(root: HTMLElement, view: ConfigView, removed?: (re
     if (removed && !removed(ref)) continue;
     const field = input(ref, slot === "main" ? "实例 ID/模型键" : "留空使用回退模型");
     field.required = slot === "main";
+    if (field.required && mainModel) field.value = mainModel;
     const group = label(names[slot] + (field.required ? " · 必填" : ""), field);
     if (removed) {
       const previous = element("span", "原绑定 · ", "setup-hint");
@@ -51,7 +52,9 @@ export function bindingFields(root: HTMLElement, view: ConfigView, removed?: (re
   };
 }
 
-export function createBindingEditor(view: ConfigView, deletion?: Deletion, alias?: string) {
+export function createBindingEditor(view: ConfigView, { deletion, alias, mainModel }: {
+  deletion?: Deletion; alias?: string | undefined; mainModel?: string | undefined;
+} = {}) {
   const model = deletion?.op === "delete_model";
   const target = model ? deletion.provider_id + "/" + deletion.model_key : deletion?.provider_id;
   const form = editorForm(!deletion ? "编辑用途绑定" : model ? "删除模型" : "删除实例", target);
@@ -63,11 +66,13 @@ export function createBindingEditor(view: ConfigView, deletion?: Deletion, alias
       element("h3", "受影响的绑定（含未启用的用途）"),
       element("p", "请逐项改绑，主模型以外也可清空。所有修改与删除将一起保存。", "setup-hint"));
   } else {
-    fields.append(element("p", "未启用的用途也会校验。清空可选项后，子任务和压缩沿用当前模型，网页任务优先沿用子任务模型。", "setup-hint"));
+    fields.append(element("p", "保存后仅影响新对话，已有会话保留原绑定。也可在「已添加」中点模型旁的「设为默认」。", "setup-hint"),
+      element("p", "未启用的用途也会校验。清空可选项后，子任务和压缩沿用当前模型，网页任务优先沿用子任务模型。", "setup-hint"));
   }
   const read = bindingFields(fields, view, deletion
     ? (ref) => model ? ref === target || ref === alias : ref.startsWith(deletion.provider_id + "/")
-    : undefined);
+    : undefined, mainModel);
+  if (mainModel) form.changed();
   const confirm = element("input");
   if (deletion) {
     confirm.type = "checkbox";

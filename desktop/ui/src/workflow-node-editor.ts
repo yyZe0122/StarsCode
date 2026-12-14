@@ -94,9 +94,9 @@ export function createWorkflowNodeEditor(draft: WorkflowDraft, options: Workflow
   issue.className = "quiet workflow-edit-issue";
   fields.append(heading, issue);
   if (scope === "project") fields.append(element("p",
-    "项目工作流可随 Git 分享，请勿填写凭据或宿主配置。覆盖同名活动图只能改显示名、布局或降低预算。", "workflow-edit-note"));
+    "项目群星系统可随 Git 分享，请勿填写凭据或宿主配置。覆盖同名活动图只能改显示名、布局或降低预算。", "workflow-edit-note"));
 
-  const header = group("工作流与预算");
+  const header = group("群星系统与预算");
   header.open = draft.creating;
   const id = identifier(graph.workflow_id);
   id.readOnly = !draft.creating;
@@ -125,7 +125,7 @@ export function createWorkflowNodeEditor(draft: WorkflowDraft, options: Workflow
   defaults.oninput = () => { limits.default_node_retries = Number(defaults.value); changed(); };
   reworks.oninput = () => { limits.max_reworks_per_edge = Number(reworks.value); changed(); };
   total.oninput = () => { limits.max_total_attempts = total.valueAsNumber; changed(); };
-  header.append(row(label(id.readOnly ? "工作流 ID · 只读" : "工作流 ID", id), label("显示名", name)),
+  header.append(row(label(id.readOnly ? "群星系统 ID · 只读" : "群星系统 ID", id), label("显示名", name)),
     row(label("默认重试", defaults), label("单边返工上限", reworks), label("总尝试上限", total)),
     element("p", "总尝试为 1–1024，至少覆盖恒星一次、各终点及其前置中的每颗行星各一次。"));
 
@@ -182,8 +182,8 @@ export function createWorkflowNodeEditor(draft: WorkflowDraft, options: Workflow
     dialog.append(element("h3", title), list, row(cancel, accept));
     dialog.oncancel = event => { event.preventDefault(); dismiss(); };
     confirmation = dialog;
-    fields.append(dialog);
-    dialog.showModal();
+    fields.closest("dialog")!.append(dialog);
+    dialog.show();
     cancel.focus();
   }
 
@@ -271,7 +271,7 @@ export function createWorkflowNodeEditor(draft: WorkflowDraft, options: Workflow
     const ref = node.profile_ref;
     if (node.kind === "human_gate" && !ref) return;
     const group = element("fieldset");
-    const legend = element("legend", "角色引用");
+    const legend = element("legend", "模板引用");
     group.append(legend);
     nodeFields.profile_ref = legend;
     if (ref) {
@@ -279,10 +279,10 @@ export function createWorkflowNodeEditor(draft: WorkflowDraft, options: Workflow
       version.tabIndex = 0;
       version.onfocus = () => window.getSelection()?.selectAllChildren(version);
       group.append(element("div", layers[ref.scope] + " · " + ref.profile_id), version);
-    } else group.append(element("p", "未绑定，请选择同种类的活动角色。"));
+    } else group.append(element("p", "未绑定，请选择同种类的活动模板。"));
     const actions = element("div", "", "workflow-edit-actions");
     if (node.kind !== "human_gate" && options.pickProfile) {
-      const pick = button(ref ? "重选角色" : "选择角色", () => {
+      const pick = button((ref ? "重选" : "选择") + (node.kind === "star" ? "恒星" : "行星"), () => {
         const version = draft.generation();
         const token = ++selection;
         const current = () => token === selection && draft.current(version) && selected === node
@@ -303,7 +303,7 @@ export function createWorkflowNodeEditor(draft: WorkflowDraft, options: Workflow
       nodeFields.profile_ref = pick;
       actions.append(pick);
     } else if (node.kind !== "human_gate") {
-      group.append(element("p", "本次连接不能选择角色。"));
+      group.append(element("p", "本次连接不能选择模板。"));
     }
     if (ref) {
       const clear = button("解除绑定", () => {
@@ -313,7 +313,7 @@ export function createWorkflowNodeEditor(draft: WorkflowDraft, options: Workflow
         focus(nodeFields.kind!);
       });
       if (node.kind === "human_gate") {
-        group.append(element("p", "人工门不能绑定角色。", "workflow-edit-note"));
+        group.append(element("p", "人工门不能绑定模板。", "workflow-edit-note"));
         nodeFields.profile_ref = clear;
       }
       actions.append(clear);
@@ -351,7 +351,7 @@ export function createWorkflowNodeEditor(draft: WorkflowDraft, options: Workflow
     });
     nodeFields.terminal_ids = terminal;
     properties.append(row(label("节点 ID", id), label("种类", kind)), row(terminal, button("移除节点…", () => remove(node))));
-    const kindHint = element("p", "更改种类前请先解除角色绑定并清除节点模型。");
+    const kindHint = element("p", "更改种类前请先解除模板绑定并清除节点模型。");
     kindHint.hidden = !kind.disabled;
     properties.append(kindHint);
     role(node);
@@ -428,7 +428,7 @@ export function createWorkflowNodeEditor(draft: WorkflowDraft, options: Workflow
   function update() {
     dismiss();
     const state = draft.creating ? "新建" : graph.state === "active" ? "已启用" : "已归档";
-    heading.textContent = layers[scope] + "工作流 · " + state + " · 格式 v1" + (draft.creating || draft.dirty() ? " · 未保存" : "");
+    heading.textContent = layers[scope] + "群星系统 · " + state + " · 格式 v1" + (draft.creating || draft.dirty() ? " · 未保存" : "");
     const problem = draft.check();
     issue.hidden = !problem;
     issue.textContent = problem ? (problem.node ? "节点 #" + (graph.nodes.indexOf(problem.node) + 1) + " · " : "") + problem.message : "";

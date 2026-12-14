@@ -170,7 +170,7 @@ interface EdgeOptions {
 export function createWorkflowEdges(draft: WorkflowDraft, options: EdgeOptions) {
   const { graph } = draft;
   const fields = element("section", "", "workflow-links");
-  fields.setAttribute("aria-label", "工作流连线");
+  fields.setAttribute("aria-label", "群星系统连线");
   const list = element("ul");
   const add = button("添加连线", () => begin());
   const form = element("div", "", "workflow-link-form");

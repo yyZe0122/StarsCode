@@ -56,7 +56,7 @@ export function validProgram(driver: OfficialDriver, executable: string) {
 }
 
 export function officialLogin(root: HTMLElement, connection: () => Negotiated | undefined, saved?: ProviderView) {
-  const label = element("label", "登录方式");
+  const label = element("label", "接入账号 · 登录范围");
   const mode = element("select");
   const local = new Option("本机官方登录", "local");
   const isolated = new Option("按实例隔离", "isolated");
@@ -121,7 +121,10 @@ export function createFirstSetup(form: HTMLFormElement, connection: () => Negoti
   buildHeaders: (root: HTMLElement) => (options: OptionsFields) => boolean | undefined) {
   const get = <T extends HTMLElement = HTMLElement>(name: string) => form.querySelector<T>("#setup-" + name)!;
   const input = (name: string) => get<HTMLInputElement>(name);
-  const provider = get<HTMLSelectElement>("provider");
+  const sources = get("sources");
+  const change = get<HTMLButtonElement>("change");
+  let provider = "";
+  let changing = false;
   const id = input("id");
   const main = input("main");
   const http = get<HTMLFieldSetElement>("http");
@@ -157,15 +160,47 @@ export function createFirstSetup(form: HTMLFormElement, connection: () => Negoti
   });
   location.before(live.root);
 
-  provider.add(new Option("请选择本机官方程序或 API", ""));
-  const direct = element("optgroup");
-  direct.label = "API 直连";
-  for (const [value, item] of Object.entries(presets)) direct.append(new Option(item.name, value));
-  direct.append(new Option("自定义 URL", "custom"));
-  const products = element("optgroup");
-  products.label = "本机官方程序";
-  for (const [value, name] of Object.entries(officialProducts)) products.append(new Option(name, value));
-  provider.append(products, direct);
+  function sourceGroup(title: string, hint: string, items: Record<string, string>) {
+    const section = element("section");
+    const buttons = element("div", "", "source-list");
+    for (const [value, name] of Object.entries(items)) {
+      const button = element("button", name);
+      button.type = "button";
+      button.onclick = event => {
+        if (!event.isTrusted || event.detail > 1 || !connection() || provider) return;
+        provider = value;
+        get("provider-name").textContent = title + " · " + name;
+        chooseProvider();
+        sources.dispatchEvent(new Event("input", { bubbles: true }));
+        (preset ? models.password : provider === "custom" ? protocol : login.mode.disabled ? change : login.mode).focus();
+        void live.update(true);
+      };
+      buttons.append(button);
+    }
+    section.append(element("h3", title), element("p", hint, "setup-hint"), buttons);
+    sources.append(section);
+  }
+  sourceGroup("本机官方程序", "先在官方程序登录。选择支持查询的程序后，会获取该程序的版本和模型，可能联网。", officialProducts);
+  sourceGroup("API 直连", "使用账号密钥接入服务，也可填写自定义地址。", {
+    ...Object.fromEntries(Object.entries(presets).map(([id, preset]) => [id, preset.name])),
+    custom: "自定义 URL",
+  });
+  function resetChange() {
+    changing = false;
+    change.textContent = "更换来源";
+  }
+  change.onclick = event => {
+    if (event.detail > 1 || !connection()) return;
+    if (!changing) {
+      changing = true;
+      change.textContent = "清空当前填写并更换";
+      return;
+    }
+    provider = "";
+    chooseProvider();
+    sources.dispatchEvent(new Event("input", { bubbles: true }));
+    sources.querySelector("button")!.focus();
+  };
 
   function automatic() {
     return preset && url.value === presets[preset].baseURL && protocol.value === presets[preset].protocol
@@ -191,8 +226,9 @@ export function createFirstSetup(form: HTMLFormElement, connection: () => Negoti
     const ref = id.value.trim() + "/" + segment;
     const noList = driver !== "native" && !!segment && local === false;
     const mainOnly = noList && initial && login.implicitIsolation();
-    save.textContent = provider.value && !bind && !segment ? "仅添加连接" : mainOnly ? "仅设为主模型" : "添加";
-    get("model-title").textContent = initial ? "主模型" : "模型";
+    if (!form.hidden) save.hidden = !provider;
+    save.textContent = !bind && !segment ? "仅添加连接" : mainOnly ? "仅设为主模型" : bind ? "添加并设为主模型" : "添加模型";
+    get("model-title").textContent = initial ? "选择默认主模型" : "选择模型";
     get("reference").classList.toggle("warning", noList);
     get("reference").textContent = mainOnly ? `本次连接只能将 ${ref} 设为主模型，无法保存官方模型目录。`
       : noList ? "本次连接不支持保存官方模型目录，请重新连接支持 official_local_auth 的 Core。"
@@ -210,7 +246,7 @@ export function createFirstSetup(form: HTMLFormElement, connection: () => Negoti
     // Never derive the whole key from a user-editable ID. Removed instances
     // can leave local values behind and Windows folds the case of env names.
     const suffix = Array.from(crypto.getRandomValues(new Uint32Array(2)), n => n.toString(16).padStart(8, "0")).join("");
-    generatedKey = "STARSCODE_" + provider.value.replaceAll("-", "_").toUpperCase() + "_" + suffix + "_API_KEY";
+    generatedKey = "STARSCODE_" + provider.replaceAll("-", "_").toUpperCase() + "_" + suffix + "_API_KEY";
     key.value = preset ? generatedKey : "";
     key.placeholder = "输入密钥时自动使用独立变量名";
   }
@@ -223,7 +259,11 @@ export function createFirstSetup(form: HTMLFormElement, connection: () => Negoti
   }
   function chooseProvider() {
     live.reset();
-    const value = provider.value;
+    const value = provider;
+    resetChange();
+    sources.hidden = !!value;
+    get("chosen").hidden = !value;
+    get("title").textContent = value ? "模型来源" : "选择接入方式";
     const product = Object.hasOwn(officialProducts, value) ? value as keyof typeof officialProducts : undefined;
     preset = Object.hasOwn(presets, value) ? value as PresetId : undefined;
     driver = !product ? "native" : product === "kimi-code" ? "acp" : product;
@@ -259,21 +299,20 @@ export function createFirstSetup(form: HTMLFormElement, connection: () => Negoti
   }
 
   form.onsubmit = event => event.preventDefault();
-  provider.onchange = chooseProvider;
   program.onblur = update;
   form.addEventListener("change", event => {
-    if (event.target !== provider && event.target !== login.mode && event.target !== program) return;
+    if (event.target !== login.mode && event.target !== program) return;
     update();
     if (event.isTrusted) void live.update(true);
   });
   form.oninput = event => {
-    dirty = true;
+    dirty = !!provider || !!requested;
     const field = event.target;
     form.querySelectorAll<HTMLInputElement | HTMLSelectElement>("input:invalid, select:invalid")
       .forEach(node => node.setCustomValidity(""));
     if (field === login.mode) live.reset(true);
     if (field === program) live.reset();
-    if (field === provider) return;
+    resetChange();
     if (field === protocol) showProtocol();
     if (field === id && key.value === generatedKey) newKey();
     if (driver === "native" && (field === id || field === protocol || field === url || field instanceof Element && options.contains(field))) {
@@ -344,7 +383,7 @@ export function createFirstSetup(form: HTMLFormElement, connection: () => Negoti
   }
 
   function read(expected_revision: string): ConfigInitParams | ConfigApplyParams | undefined {
-    if (!provider.value) return invalid(provider, "请选择模型来源。");
+    if (!provider) return;
     const name = id.value.trim();
     const bind = initial || main.checked;
     const segment = models.model();
@@ -361,8 +400,8 @@ export function createFirstSetup(form: HTMLFormElement, connection: () => Negoti
   }
 
   return {
-    read, focus: () => provider.focus(), dirty: () => dirty, update,
-    clear() { live.stop(); models.clear(); },
+    read, focus: () => (provider ? change : sources.querySelector("button")!).focus(), dirty: () => dirty, update,
+    clear() { resetChange(); live.stop(); models.clear(); },
     stop() { live.stop(); models.stop(); },
     hasSecret: () => !http.hidden && !!models.password.value,
     takeSecret() {
@@ -374,7 +413,7 @@ export function createFirstSetup(form: HTMLFormElement, connection: () => Negoti
       initial = first;
       requested = requestedId;
       dirty = !!requestedId;
-      provider.value = "";
+      provider = "";
       chooseProvider();
     },
     duplicate() {

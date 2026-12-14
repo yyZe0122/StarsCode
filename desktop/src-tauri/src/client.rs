@@ -79,6 +79,7 @@ impl Client {
             (Capability::MediaAttachments, "media_upload" | "start_turn")
             | (Capability::MediaOutput, "start_turn")
             | (Capability::MediaExport, "media_export")
+            | (Capability::ModelRules, "model_rule_save")
             | (Capability::SessionManage, "rename_root" | "delete_root")
             | (Capability::WorkflowsRun, "workflow_start")
             | (Capability::WorkflowsControl, "workflow_decide" | "workflow_resolve_run")
@@ -418,7 +419,10 @@ impl FrozenRequest {
         // A reserved write may only use the original ID consumed by take_write.
         if command.is_reserved_start(ack.supports_video_input())
             || command.is_video_upload()
-            || matches!(&command, Command::MediaUpload(_) | Command::MediaExport(_))
+            || matches!(
+                &command,
+                Command::MediaUpload(_) | Command::MediaExport(_) | Command::ModelRuleSave(_)
+            )
         {
             return Err(profile_use_error(BridgeError::invalid(
                 "write requires a ticket",
@@ -739,6 +743,7 @@ impl Router {
             // Error frames carry no method. Only the registered command can
             // decide whether an error actually settles this write.
             let private_error: Option<fn(&str) -> bool> = match waiter.command.as_ref() {
+                Command::ModelRuleSave(_) => Some(model_rule_receipt_error),
                 Command::MediaUpload(_) | Command::MediaUploadBegin(_) => {
                     Some(media_upload_receipt_error)
                 }
@@ -771,7 +776,11 @@ impl Router {
                         && err.supported_major.is_none()
                         && err.diagnostic.is_none() =>
                 {
-                    Err(profile_use_error(err.with_id(local_id)))
+                    if matches!(waiter.command.as_ref(), Command::ModelRuleSave(_)) {
+                        Err(model_rule_error(err.with_id(local_id)))
+                    } else {
+                        Err(profile_use_error(err.with_id(local_id)))
+                    }
                 }
                 _ if private_error.is_some() => Err(profile_use_error(
                     BridgeError::local("run_unresolved", "invalid write receipt").with_id(local_id),

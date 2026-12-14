@@ -1,6 +1,11 @@
 :root {
-  color-scheme: light dark;
-  font: 100%/1.5 "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", sans-serif;
+  color-scheme: light;
+  --ui-default: "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", sans-serif;
+  --ui: var(--ui-default);
+  --mono-default: "Cascadia Mono", Consolas, monospace;
+  --mono: var(--mono-default);
+  --leading: 1.7;
+  font: 100%/calc(var(--leading) - 0.2) var(--ui);
   --surface: #fff;
   --side: #f7f7f8;
   --line: #e6e5e9;
@@ -17,28 +22,26 @@
   --measure: 48rem;
   --editor: #fdfdfe;
   --task-width: clamp(20rem, 25vw, 26rem);
-  --mono: "Cascadia Mono", Consolas, monospace;
   color: #242329;
   background: var(--surface);
 }
 
-@media (prefers-color-scheme: dark) {
-  :root {
-    --surface: #111113;
-    --side: #17171a;
-    --editor: #1b1b1e;
-    --line: #303034;
-    --muted: #aaa8b1;
-    --hover: #26262b;
-    --accent: #bda7ff;
-    --on-accent: #21183b;
-    --tint: #302641;
-    --ok: #7bc7a5;
-    --warn: #efc584;
-    --note: #362e21;
-    --error: #ff9e97;
-    color: #f1f0f3;
-  }
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --surface: #111113;
+  --side: #17171a;
+  --editor: #1b1b1e;
+  --line: #303034;
+  --muted: #aaa8b1;
+  --hover: #26262b;
+  --accent: #bda7ff;
+  --on-accent: #21183b;
+  --tint: #302641;
+  --ok: #7bc7a5;
+  --warn: #efc584;
+  --note: #362e21;
+  --error: #ff9e97;
+  color: #f1f0f3;
 }
 
 * { box-sizing: border-box; }
@@ -54,7 +57,7 @@ body {
 }
 h1, h2, h3, label { font-weight: 600; }
 h2, h3 { font-size: inherit; }
-code { font: 0.8125rem/1.6 var(--mono); }
+code { font: 0.8125rem/var(--leading) var(--mono); }
 dt, time, summary, #stream, #empty-hint, #capabilities code {
   color: var(--muted);
   font-size: 0.8125rem;
@@ -255,7 +258,7 @@ h1 svg { color: var(--accent); }
 .nav-tools {
   grid-row: 6;
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: 1fr;
   gap: 0.125rem;
   padding-top: 0.4375rem;
   border-top: 1px solid var(--line);
@@ -404,7 +407,7 @@ body:has(#diff-panel[open]:not(:modal)) #details { right: calc(var(--task-width)
   background: var(--surface);
   scroll-margin-block: 0.625rem;
   font-size: 0.875rem;
-  line-height: 1.55;
+  line-height: var(--leading);
 }
 #task-card > summary {
   padding: 0.625rem 0.875rem;
@@ -535,6 +538,9 @@ body:has(#diff-panel[open]:not(:modal)) #details { right: calc(var(--task-width)
   .toolbar { padding-block: 0.25rem; }
   #empty { gap: 0.4375rem; padding-block: 0.5rem; }
   .empty-actions { margin-top: 0.5rem; }
+  .nav-tools { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .nav-tools button { padding-inline: 0.125rem; gap: 0.25rem; font-size: 0.75rem; }
+  .nav-tools button:not(#open-settings) svg { display: none; }
   .alerts, #interaction-receipts { max-height: 8vh; }
   main:has(#pending:not([hidden])) :is(.alerts, #interaction-receipts) { max-height: 7vh; }
 }

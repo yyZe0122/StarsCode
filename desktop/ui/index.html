@@ -91,18 +91,18 @@
         </form>
       </details>
       <nav class="nav-tools" aria-label="项目工具与设置">
-        <button id="open-profiles" class="quiet" aria-haspopup="dialog" aria-controls="profiles-panel" disabled>
+        <button id="open-profiles" class="quiet" aria-haspopup="dialog" aria-controls="settings-panel" disabled>
           <svg aria-hidden="true" viewBox="0 0 20 20">
             <circle cx="8" cy="6" r="3"/><path d="M2 17v-1a6 5 0 0 1 12 0v1M13 3a3 3 0 0 1 0 6m2 3q3 1 3 5"/>
           </svg>
-          角色
+          恒星与行星
         </button>
-        <button id="open-workflows" class="quiet" title="群星工作流" aria-haspopup="dialog" aria-controls="workflows-panel" disabled>
+        <button id="open-workflows" class="quiet" title="群星系统" aria-haspopup="dialog" aria-controls="settings-panel" disabled>
           <svg aria-hidden="true" viewBox="0 0 20 20">
             <rect x="2" y="2" width="6" height="6" rx="1.5"/><rect x="12" y="12" width="6" height="6" rx="1.5"/>
             <path d="M5 8v5a2 2 0 0 0 2 2h5m-3-3 3 3-3 3"/>
           </svg>
-          工作流
+          群星系统
         </button>
         <button id="open-settings" class="quiet" aria-haspopup="dialog" aria-controls="settings-panel">
           <svg aria-hidden="true" viewBox="0 0 20 20">
@@ -127,7 +127,7 @@
           </div>
         </div>
         <span id="run-state" class="state" hidden></span>
-        <button id="inspect-workflow" class="quiet" aria-controls="workflow-progress" aria-expanded="false" hidden>核实工作流</button>
+        <button id="inspect-workflow" class="quiet" aria-controls="workflow-progress" aria-expanded="false" hidden>核实群星</button>
         <button id="inspect" class="quiet" aria-controls="task-card" aria-expanded="false" title="定位当前轮任务树" hidden>
           <svg aria-hidden="true" viewBox="0 0 20 20"><rect x="2" y="3" width="16" height="14" rx="2"/><path d="M12 3v14M5 7h4M5 10h3"/></svg>
           任务 <span id="task-count"></span>
@@ -203,9 +203,9 @@
               </details>
               <section class="chat-card" hidden id="workflow-progress" aria-labelledby="workflow-progress-title">
                 <header class="line">
-                  <h2 id="workflow-progress-title">工作流进度</h2>
+                  <h2 id="workflow-progress-title">群星进度</h2>
                   <button id="workflow-refresh" class="quiet">重新核实</button>
-                  <button id="workflow-close" class="quiet icon" aria-label="关闭工作流进度" title="关闭工作流进度">
+                  <button id="workflow-close" class="quiet icon" aria-label="关闭群星进度" title="关闭群星进度">
                     <svg aria-hidden="true" viewBox="0 0 20 20"><path d="m5 5 10 10M15 5 5 15"/></svg>
                   </button>
                 </header>
@@ -275,241 +275,271 @@
       </section>
     </dialog>
 
-    <dialog id="profiles-panel" aria-labelledby="profiles-title">
-      <header class="line">
-        <button id="profiles-back" class="quiet icon" aria-label="返回设置" title="返回设置" hidden>
-          <svg aria-hidden="true" viewBox="0 0 20 20"><path d="M17 10H3m6-6-6 6 6 6"/></svg>
-        </button>
-        <h2 id="profiles-title">角色</h2>
-        <span id="profiles-workspace"></span>
-        <div id="profiles-scopes" role="radiogroup" aria-label="角色范围">
-          <label><input type="radio" name="profile-scope" value="" checked /><span>有效</span></label>
-          <label><input type="radio" name="profile-scope" value="global" /><span>全局</span></label>
-          <label><input type="radio" name="profile-scope" value="workspace" /><span>工作区</span></label>
-          <label><input type="radio" name="profile-scope" value="project" /><span>项目</span></label>
-        </div>
-        <button id="profiles-close" class="quiet icon" aria-label="关闭角色" title="关闭角色">
-          <svg aria-hidden="true" viewBox="0 0 20 20"><path d="m5 5 10 10M15 5 5 15"/></svg>
-        </button>
-      </header>
-      <div class="profiles-layout">
-        <section class="profiles-directory" aria-label="角色目录">
-          <div class="line">
-            <span id="profiles-page" role="status"></span>
-            <button id="profiles-refresh" class="quiet icon" aria-label="刷新角色目录" title="刷新角色目录">
-              <svg aria-hidden="true" viewBox="0 0 20 20"><path d="M17 3v5h-5M3 17v-5h5M3.6 7.3A7 7 0 0 1 17 8M16.4 12.7A7 7 0 0 1 3 12"/></svg>
-            </button>
-          </div>
-          <ul id="profiles-list" aria-label="本页角色"></ul>
-          <div class="line">
-            <button id="profiles-prev" class="quiet" disabled>上一页</button>
-            <button id="profiles-next" class="quiet" disabled>下一页</button>
-          </div>
-        </section>
-        <section id="profile-detail" tabindex="0" aria-label="角色详情与预检"></section>
-      </div>
-    </dialog>
-
-    <dialog id="workflows-panel" aria-labelledby="workflows-title">
-      <header class="line">
-        <button id="workflows-back" class="quiet icon" aria-label="返回工作流目录" title="返回工作流目录">
-          <svg aria-hidden="true" viewBox="0 0 20 20"><path d="M17 10H3m6-6-6 6 6 6"/></svg>
-        </button>
-        <h2 id="workflows-title">群星工作流</h2>
-        <span id="workflows-workspace"></span>
-        <div id="workflows-scopes" role="radiogroup" aria-label="工作流范围">
-          <label><input type="radio" name="workflow-scope" value="" checked /><span>有效</span></label>
-          <label><input type="radio" name="workflow-scope" value="global" /><span>全局</span></label>
-          <label><input type="radio" name="workflow-scope" value="workspace" /><span>工作区</span></label>
-          <label><input type="radio" name="workflow-scope" value="project" /><span>项目</span></label>
-        </div>
-        <button id="workflows-close" class="quiet icon" aria-label="关闭工作流" title="关闭工作流">
-          <svg aria-hidden="true" viewBox="0 0 20 20"><path d="m5 5 10 10M15 5 5 15"/></svg>
-        </button>
-      </header>
-      <p id="workflows-context"></p>
-      <div class="workflows-layout">
-        <section class="workflows-directory" aria-label="工作流目录">
-          <div class="line">
-            <span id="workflows-page" role="status"></span>
-            <button id="workflows-refresh" class="quiet icon" aria-label="刷新工作流目录" title="刷新工作流目录">
-              <svg aria-hidden="true" viewBox="0 0 20 20"><path d="M17 3v5h-5M3 17v-5h5M3.6 7.3A7 7 0 0 1 17 8M16.4 12.7A7 7 0 0 1 3 12"/></svg>
-            </button>
-          </div>
-          <ul id="workflows-list" aria-label="本页工作流"></ul>
-          <div class="line">
-            <button id="workflows-prev" class="quiet" disabled>上一页</button>
-            <button id="workflows-next" class="quiet" disabled>下一页</button>
-          </div>
-        </section>
-        <section id="workflow-detail" tabindex="0" aria-label="工作流详情与预检"></section>
-      </div>
-    </dialog>
-
     <dialog id="settings-panel" aria-labelledby="settings-title">
-      <header class="line">
-        <button id="settings-up" class="quiet icon" aria-label="返回设置" title="返回设置" hidden>
-          <svg aria-hidden="true" viewBox="0 0 20 20"><path d="M17 10H3m6-6-6 6 6 6"/></svg>
+      <nav id="settings-home" aria-label="设置分类">
+        <strong>设置</strong>
+        <h3>模型</h3>
+        <button id="settings-manage" class="quiet" aria-controls="settings-body">
+          <svg aria-hidden="true" viewBox="0 0 20 20"><path d="m2 6 8-4 8 4-8 4zM2 10l8 4 8-4M2 14l8 4 8-4"/></svg>
+          已添加
         </button>
-        <h2 id="settings-title" tabindex="-1" autofocus>设置</h2>
-        <button id="settings-back" class="quiet" aria-controls="settings-directory" hidden>已添加</button>
-        <button id="settings-close" class="quiet icon" aria-label="关闭设置" title="关闭设置">
-          <svg aria-hidden="true" viewBox="0 0 20 20"><path d="m5 5 10 10M15 5 5 15"/></svg>
-        </button>
-      </header>
-      <nav id="settings-home" aria-label="设置项目">
-        <p id="settings-provider-state" role="status"></p>
         <button id="settings-providers" class="quiet" aria-controls="settings-body">
           <svg aria-hidden="true" viewBox="0 0 20 20"><circle cx="10" cy="10" r="8"/><path d="M6 10h8m-4-4v8"/></svg>
-          <span>添加模型或连接<small>连接本机官方程序，或通过 API 直连</small></span>
+          添加模型
         </button>
-        <button id="settings-manage" class="quiet" aria-controls="settings-body">
-          <svg aria-hidden="true" viewBox="0 0 20 20"><path d="M3 5h14M3 10h14M3 15h14"/><path stroke-width="3.5" d="M7 5h.1m5 5h.1M7 15h.1"/></svg>
-          <span>管理实例与模型<small id="settings-manage-hint">复用已添加的连接，管理模型、凭据和主模型</small></span>
+        <p id="settings-provider-state" role="status"></p>
+        <button id="settings-prompts" class="quiet" aria-controls="prompts-page">
+          <svg aria-hidden="true" viewBox="0 0 20 20"><path d="M3 3h14v11H9l-5 4v-4H3zM7 7h6M7 10h4"/></svg>
+          模型提示词
         </button>
-        <button id="settings-profiles" class="quiet" aria-haspopup="dialog" aria-controls="profiles-panel" disabled>
-          <svg aria-hidden="true" viewBox="0 0 20 20"><circle cx="8" cy="6" r="3"/><path d="M2 17v-1a6 5 0 0 1 12 0v1M13 3a3 3 0 0 1 0 6m2 3q3 1 3 5"/></svg>
-          <span>管理角色<small>多个角色可共用同一实例。<span id="settings-profile-state"></span></small></span>
+        <h3>协作</h3>
+        <button id="settings-profiles" class="quiet" aria-controls="profiles-panel" disabled>
+          <svg aria-hidden="true" viewBox="0 0 20 20"><path d="m8 2 1.7 4.3L14 8l-4.3 1.7L8 14l-1.7-4.3L2 8l4.3-1.7z"/><circle cx="15" cy="15" r="2.5"/></svg>
+          恒星与行星
+        </button>
+        <button id="settings-workflows" class="quiet" aria-controls="workflows-panel" disabled>
+          <svg aria-hidden="true" viewBox="0 0 20 20"><circle cx="4" cy="14" r="2.5"/><circle cx="10" cy="5" r="2.5"/><circle cx="16" cy="13" r="2.5"/><path d="m5 12 4-5m2 0 4 4m-8 3 6-1"/></svg>
+          群星系统
+        </button>
+        <button id="settings-permissions" class="quiet" aria-controls="permissions-page">
+          <svg aria-hidden="true" viewBox="0 0 20 20"><path d="m10 2 7 2v5q0 6-7 9-7-3-7-9V4zM7 10l2 2 4-5"/></svg>
+          工具权限
+        </button>
+        <h3>应用</h3>
+        <button id="settings-appearance" class="quiet" aria-controls="appearance-page">
+          <svg aria-hidden="true" viewBox="0 0 20 20"><circle cx="10" cy="10" r="8"/><path d="M10 2v16a8 8 0 0 0 0-16Z" fill="currentColor"/></svg>
+          外观
+        </button>
+        <button id="settings-diagnostics" class="quiet" aria-controls="diagnostics-panel">
+          <svg aria-hidden="true" viewBox="0 0 20 20"><path d="M2 10h4l3-7 3 14 3-7h3"/></svg>
+          诊断日志
         </button>
         <button id="settings-about" class="quiet" aria-controls="about-page">
           <svg aria-hidden="true" viewBox="0 0 20 20"><circle cx="10" cy="10" r="8"/><path d="M10 9v5m0-8v.25"/></svg>
           关于
         </button>
       </nav>
-      <section id="about-page" aria-labelledby="settings-title" hidden>
-        <h3>项目地址</h3>
-        <code id="about-project-url" tabindex="0" title="按 Ctrl+C 复制">https://github.com/yyZe0122/YunmengZe-Agent</code>
-        <button id="about-star" class="primary" type="button" aria-describedby="about-star-hint">
-          <svg aria-hidden="true" viewBox="0 0 20 20"><path d="m10 1.5 2.6 5.4 6 .9-4.3 4.1 1 6-5.3-2.8-5.3 2.8 1-6L1.4 7.8l6-.9Z"/></svg>
-          给我 Star
-        </button>
-        <p id="about-star-hint">在浏览器中打开 GitHub 项目页，由你点击 Star。</p>
-        <p id="about-star-error" role="alert" hidden>未能打开浏览器，请复制上方项目地址。</p>
-      </section>
-      <div id="settings-body" tabindex="0" role="region" aria-labelledby="settings-title" hidden>
-        <div role="status">
-          <p id="settings-result" hidden></p>
-          <p id="settings-status" hidden></p>
-        </div>
-        <section id="settings-overview" aria-label="本机配置" hidden>
-          <p id="settings-diagnostic" hidden></p>
-          <div class="line settings-file">
-            活动文件 <code id="settings-file"></code>
-            <span id="settings-restart"></span>
-          </div>
-          <details id="settings-versions">
-            <summary>版本详情</summary>
-            <dl class="fields">
-              <dt>运行快照</dt><dd id="settings-runtime"></dd>
-              <dt>保存版本</dt><dd><code id="settings-saved-revision"></code></dd>
-              <dt>运行版本</dt><dd><code id="settings-runtime-revision"></code></dd>
-            </dl>
-          </details>
-          <fieldset id="settings-directory" hidden></fieldset>
-          <section id="settings-bindings" aria-labelledby="bindings-title">
-            <div class="line">
-              <h3 id="bindings-title">主模型</h3>
-              <bdi id="binding-main"></bdi>
-              <button id="settings-edit-bindings" class="quiet">编辑绑定</button>
+      <div id="settings-content">
+        <header class="line">
+          <h2 id="settings-title" tabindex="-1" autofocus>设置</h2>
+          <button id="settings-back" class="quiet" aria-controls="settings-directory" hidden>返回目录</button>
+          <button id="settings-close" class="quiet icon" aria-label="关闭设置" title="关闭设置 (Esc)">
+            <svg aria-hidden="true" viewBox="0 0 20 20"><path d="m5 5 10 10M15 5 5 15"/></svg>
+          </button>
+        </header>
+        <section id="appearance-page" class="settings-page" aria-labelledby="settings-title" hidden></section>
+        <section id="permissions-page" class="settings-page" aria-labelledby="settings-title" hidden>
+          <h3>当前轮次</h3>
+          <p id="settings-effective" role="status"></p>
+          <h3>权限上限</h3>
+          <p>恒星负责主任务，行星负责子任务。编辑各自的模板时，可限制写文件、Shell、MCP 和子任务权限。留空表示四项全禁。</p>
+          <p>最终权限由 Core 核定。只读模式下不能写文件、执行 Shell 命令或调用 MCP。需要确认的操作请在对话中审批。</p>
+          <button id="settings-ceiling">管理恒星与行星</button>
+          <p id="settings-profile-state"></p>
+        </section>
+        <div id="prompts-page" hidden></div>
+        <section hidden id="profiles-panel" aria-labelledby="settings-title">
+          <header class="line">
+            <span id="profiles-workspace"></span>
+            <div id="profiles-scopes" role="radiogroup" aria-label="恒星与行星范围">
+              <label><input type="radio" name="profile-scope" value="" checked /><span>有效</span></label>
+              <label><input type="radio" name="profile-scope" value="global" /><span>全局</span></label>
+              <label><input type="radio" name="profile-scope" value="workspace" /><span>工作区</span></label>
+              <label><input type="radio" name="profile-scope" value="project" /><span>项目</span></label>
             </div>
-            <details>
-              <summary>高级用途绑定</summary>
+          </header>
+          <div class="profiles-layout">
+            <section class="profiles-directory" aria-label="恒星与行星目录">
+              <div class="line">
+                <span id="profiles-page" role="status"></span>
+                <button id="profiles-refresh" class="quiet icon" aria-label="刷新恒星与行星目录" title="刷新恒星与行星目录">
+                  <svg aria-hidden="true" viewBox="0 0 20 20"><path d="M17 3v5h-5M3 17v-5h5M3.6 7.3A7 7 0 0 1 17 8M16.4 12.7A7 7 0 0 1 3 12"/></svg>
+                </button>
+              </div>
+              <ul id="profiles-list" aria-label="本页恒星与行星"></ul>
+              <div class="line">
+                <button id="profiles-prev" class="quiet" disabled>上一页</button>
+                <button id="profiles-next" class="quiet" disabled>下一页</button>
+              </div>
+            </section>
+            <section id="profile-detail" tabindex="0" aria-label="恒星与行星详情与预检"></section>
+          </div>
+        </section>
+
+        <section hidden id="workflows-panel" aria-labelledby="settings-title">
+          <header class="line">
+            <button id="workflows-back" class="quiet icon" aria-label="返回群星系统目录" title="返回群星系统目录">
+              <svg aria-hidden="true" viewBox="0 0 20 20"><path d="M17 10H3m6-6-6 6 6 6"/></svg>
+            </button>
+            <span id="workflows-workspace"></span>
+            <div id="workflows-scopes" role="radiogroup" aria-label="群星系统范围">
+              <label><input type="radio" name="workflow-scope" value="" checked /><span>有效</span></label>
+              <label><input type="radio" name="workflow-scope" value="global" /><span>全局</span></label>
+              <label><input type="radio" name="workflow-scope" value="workspace" /><span>工作区</span></label>
+              <label><input type="radio" name="workflow-scope" value="project" /><span>项目</span></label>
+            </div>
+          </header>
+          <p id="workflows-context"></p>
+          <div class="workflows-layout">
+            <section class="workflows-directory" aria-label="群星系统目录">
+              <div class="line">
+                <span id="workflows-page" role="status"></span>
+                <button id="workflows-refresh" class="quiet icon" aria-label="刷新群星系统目录" title="刷新群星系统目录">
+                  <svg aria-hidden="true" viewBox="0 0 20 20"><path d="M17 3v5h-5M3 17v-5h5M3.6 7.3A7 7 0 0 1 17 8M16.4 12.7A7 7 0 0 1 3 12"/></svg>
+                </button>
+              </div>
+              <ul id="workflows-list" aria-label="本页群星系统"></ul>
+              <div class="line">
+                <button id="workflows-prev" class="quiet" disabled>上一页</button>
+                <button id="workflows-next" class="quiet" disabled>下一页</button>
+              </div>
+            </section>
+            <section id="workflow-detail" tabindex="0" aria-label="群星系统详情与预检"></section>
+          </div>
+        </section>
+
+        <section id="about-page" class="settings-page" aria-labelledby="settings-title" hidden>
+          <strong>StarsCode</strong>
+          <p>在本机管理模型、对话和群星系统。</p>
+          <h3>项目地址</h3>
+          <code id="about-project-url" tabindex="0" title="按 Ctrl+C 复制">https://github.com/yyZe0122/YunmengZe-Agent</code>
+          <button id="about-star" class="primary" type="button" aria-describedby="about-star-hint">
+            <svg aria-hidden="true" viewBox="0 0 20 20"><path d="m10 1.5 2.6 5.4 6 .9-4.3 4.1 1 6-5.3-2.8-5.3 2.8 1-6L1.4 7.8l6-.9Z"/></svg>
+            给我 Star
+          </button>
+          <p id="about-star-hint">在浏览器中打开 GitHub 项目页，由你点击 Star。</p>
+          <p id="about-star-error" role="alert" hidden>未能打开浏览器，请复制上方项目地址。</p>
+        </section>
+        <div id="settings-body" tabindex="0" role="region" aria-labelledby="settings-title" hidden>
+          <div role="status">
+            <p id="settings-result" hidden></p>
+            <p id="settings-status" hidden></p>
+          </div>
+          <form id="setup-form" autocomplete="off" spellcheck="false" hidden>
+            <fieldset id="setup-fields">
+              <legend id="setup-title">选择接入方式</legend>
+              <div id="setup-sources"></div>
+              <div class="line" id="setup-chosen" hidden>
+                <strong id="setup-provider-name"></strong>
+                <button type="button" id="setup-change" class="quiet">更换来源</button>
+              </div>
+              <p class="setup-hint" id="setup-reuse" hidden>已有账号可从「已添加」复用。同一连接可添加多个模型，供不同恒星和行星使用。</p>
+              <p class="setup-hint" id="setup-endpoint"></p>
+              <fieldset id="setup-http" hidden disabled>
+                <div class="setup-row" id="setup-custom">
+                  <label>协议
+                    <select id="setup-protocol">
+                      <option value="openai-chat">OpenAI Chat Completions</option>
+                      <option value="openai-responses">OpenAI Responses</option>
+                      <option value="anthropic-messages">Anthropic Messages</option>
+                      <option value="gemini-generate-content">Gemini Generate Content</option>
+                    </select>
+                  </label>
+                  <label>API 基址<input id="setup-url" type="url" placeholder="服务的 HTTP(S) 地址" required /></label>
+                </div>
+                <label>接入账号 · API 密钥（可选）
+                  <input id="setup-password" type="password" autocomplete="new-password" aria-describedby="setup-key-hint" placeholder="留空可稍后设置" />
+                </label>
+                <p class="setup-hint" id="setup-key-hint"></p>
+                <div class="line setup-discovery">
+                  <button id="setup-retry" type="button" class="quiet" hidden>重新获取模型</button>
+                  <button id="setup-cancel" type="button" class="quiet" hidden>取消获取</button>
+                  <p class="setup-hint" id="setup-discovery" role="status"></p>
+                </div>
+              </fieldset>
+              <fieldset id="setup-official" hidden disabled>
+                <details id="setup-program">
+                  <summary>程序路径</summary>
+                  <label>本机可执行程序<input id="setup-executable" aria-describedby="setup-program-hint" required /></label>
+                  <p class="setup-hint" id="setup-program-hint"></p>
+                </details>
+                <div class="line setup-discovery" id="setup-check" hidden>
+                  <p class="setup-hint" role="status"></p>
+                  <button type="button" class="quiet">检查本机</button>
+                </div>
+                <p id="setup-first-turn"></p>
+              </fieldset>
+              <fieldset id="setup-selection" hidden disabled>
+                <div id="setup-model-fields">
+                  <label><span id="setup-model-title">主模型</span><select id="setup-models"></select></label>
+                  <label id="setup-manual" hidden><span id="setup-manual-title">手填模型名</span><input id="setup-model" placeholder="可包含 /，如 vendor/model" /></label>
+                  <p class="setup-hint" id="setup-source"></p>
+                  <div class="official-models" id="setup-live-models" hidden></div>
+                </div>
+                <label class="provider-replace" id="setup-main-label">同时设为新对话的默认主模型<input id="setup-main" type="checkbox" /></label>
+                <p class="setup-hint" id="setup-reference" aria-live="polite"></p>
+                <details id="setup-advanced">
+                  <summary>高级设置</summary>
+                  <label>实例 ID<input id="setup-id" placeholder="自定义提供方标识" required /></label>
+                  <fieldset id="setup-options">
+                    <label>API 密钥的环境变量名（可选）
+                      <input id="setup-key" placeholder="只填变量名" />
+                    </label>
+                    <p class="setup-hint">只填变量名，密钥请填在上方密码框。也可只绑定引用。</p>
+                    <div id="setup-headers"></div>
+                    <div class="setup-row">
+                      <label>请求路径<input id="setup-path" /></label>
+                      <label>响应格式
+                        <select id="setup-format">
+                          <option value="">自动</option>
+                          <option value="json_schema">json_schema</option>
+                          <option value="json_object">json_object</option>
+                        </select>
+                      </label>
+                    </div>
+                    <label>Anthropic 版本<input id="setup-version" placeholder="默认 2023-06-01" /></label>
+                  </fieldset>
+                  <fieldset id="setup-locales">
+                    <div class="setup-row">
+                      <label>LANG<input id="setup-lang" placeholder="如 zh_CN.UTF-8" /></label>
+                      <label>LC_ALL<input id="setup-lc" placeholder="如 C" /></label>
+                    </div>
+                    <p class="setup-hint">语言项只接受字面量或同名引用，如 {env:LANG}。</p>
+                  </fieldset>
+                </details>
+              </fieldset>
+            </fieldset>
+          </form>
+          <section id="settings-overview" aria-label="本机配置" hidden>
+            <p id="settings-diagnostic" hidden></p>
+            <div class="line settings-file">
+              活动文件 <code id="settings-file"></code>
+              <span id="settings-restart"></span>
+            </div>
+            <details id="settings-versions">
+              <summary>版本详情</summary>
               <dl class="fields">
-                <dt>子任务</dt><dd id="binding-subagent"></dd>
-                <dt>上下文压缩</dt><dd id="binding-compact"></dd>
-                <dt>网页任务</dt><dd id="binding-web"></dd>
+                <dt>运行快照</dt><dd id="settings-runtime"></dd>
+                <dt>保存版本</dt><dd><code id="settings-saved-revision"></code></dd>
+                <dt>运行版本</dt><dd><code id="settings-runtime-revision"></code></dd>
               </dl>
             </details>
+            <section id="settings-bindings" aria-labelledby="bindings-title">
+              <div class="line">
+                <h3 id="bindings-title">默认主模型</h3>
+                <bdi id="binding-main"></bdi>
+                <button id="settings-edit-bindings" class="quiet">更改默认与用途</button>
+              </div>
+              <details>
+                <summary>高级用途绑定</summary>
+                <dl class="fields">
+                  <dt>子任务</dt><dd id="binding-subagent"></dd>
+                  <dt>上下文压缩</dt><dd id="binding-compact"></dd>
+                  <dt>网页任务</dt><dd id="binding-web"></dd>
+                </dl>
+              </details>
+            </section>
+            <fieldset id="settings-directory" hidden></fieldset>
           </section>
-        </section>
-        <section id="settings-editor" hidden></section>
-        <form id="setup-form" method="dialog" autocomplete="off" spellcheck="false" hidden>
-          <fieldset id="setup-fields">
-            <legend id="setup-title">模型来源</legend>
-            <select id="setup-provider" aria-labelledby="setup-title" required></select>
-            <p class="setup-hint" id="setup-reuse" hidden>已有连接？点右上角的「已添加」复用连接或管理凭据。</p>
-            <p class="setup-hint" id="setup-endpoint"></p>
-            <fieldset id="setup-http" hidden disabled>
-              <div class="setup-row" id="setup-custom">
-                <label>协议
-                  <select id="setup-protocol">
-                    <option value="openai-chat">OpenAI Chat Completions</option>
-                    <option value="openai-responses">OpenAI Responses</option>
-                    <option value="anthropic-messages">Anthropic Messages</option>
-                    <option value="gemini-generate-content">Gemini Generate Content</option>
-                  </select>
-                </label>
-                <label>API 基址<input id="setup-url" type="url" placeholder="服务的 HTTP(S) 地址" required /></label>
-              </div>
-              <label>API 密钥（可选）
-                <input id="setup-password" type="password" autocomplete="new-password" aria-describedby="setup-key-hint" placeholder="留空可稍后设置" />
-              </label>
-              <p class="setup-hint" id="setup-key-hint"></p>
-              <div class="line setup-discovery">
-                <button id="setup-retry" type="button" class="quiet" hidden>重新获取模型</button>
-                <button id="setup-cancel" type="button" class="quiet" hidden>取消获取</button>
-                <p class="setup-hint" id="setup-discovery" role="status"></p>
-              </div>
-            </fieldset>
-            <fieldset id="setup-official" hidden disabled>
-              <details id="setup-program">
-                <summary>程序路径</summary>
-                <label>本机可执行程序<input id="setup-executable" aria-describedby="setup-program-hint" required /></label>
-                <p class="setup-hint" id="setup-program-hint"></p>
-              </details>
-              <div class="line setup-discovery" id="setup-check" hidden>
-                <p class="setup-hint" role="status"></p>
-                <button type="button" class="quiet">检查本机</button>
-              </div>
-              <p id="setup-first-turn"></p>
-            </fieldset>
-            <fieldset id="setup-selection" hidden disabled>
-              <div id="setup-model-fields">
-                <div class="official-models" id="setup-live-models" hidden></div>
-                <label><span id="setup-model-title">主模型</span><select id="setup-models"></select></label>
-                <label id="setup-manual" hidden><span id="setup-manual-title">手填模型名</span><input id="setup-model" placeholder="可包含 /，如 vendor/model" /></label>
-                <p class="setup-hint" id="setup-source"></p>
-              </div>
-              <label class="provider-replace" id="setup-main-label">同时设为主模型<input id="setup-main" type="checkbox" /></label>
-              <p class="setup-hint" id="setup-reference" aria-live="polite"></p>
-              <details id="setup-advanced">
-                <summary>高级设置</summary>
-                <label>实例 ID<input id="setup-id" placeholder="自定义提供方标识" required /></label>
-                <fieldset id="setup-options">
-                  <label>API 密钥的环境变量名（可选）
-                    <input id="setup-key" placeholder="只填变量名" />
-                  </label>
-                  <p class="setup-hint">只填变量名，密钥请填在上方密码框。也可只绑定引用。</p>
-                  <div id="setup-headers"></div>
-                  <div class="setup-row">
-                    <label>请求路径<input id="setup-path" /></label>
-                    <label>响应格式
-                      <select id="setup-format">
-                        <option value="">自动</option>
-                        <option value="json_schema">json_schema</option>
-                        <option value="json_object">json_object</option>
-                      </select>
-                    </label>
-                  </div>
-                  <label>Anthropic 版本<input id="setup-version" placeholder="默认 2023-06-01" /></label>
-                </fieldset>
-                <fieldset id="setup-locales">
-                  <div class="setup-row">
-                    <label>LANG<input id="setup-lang" placeholder="如 zh_CN.UTF-8" /></label>
-                    <label>LC_ALL<input id="setup-lc" placeholder="如 C" /></label>
-                  </div>
-                  <p class="setup-hint">语言项只接受字面量或同名引用，如 {env:LANG}。</p>
-                </fieldset>
-              </details>
-            </fieldset>
-          </fieldset>
-        </form>
+          <section id="settings-editor" hidden></section>
+        </div>
+        <footer class="line" id="settings-actions" hidden>
+          <button id="settings-refresh" class="quiet">刷新</button>
+          <span id="settings-draft" hidden></span>
+          <button id="settings-dismiss">关闭</button>
+          <button id="settings-save" class="primary" hidden>添加</button>
+        </footer>
       </div>
-      <footer class="line" id="settings-actions" hidden>
-        <button id="settings-refresh" class="quiet">刷新</button>
-        <button id="settings-dismiss">关闭</button>
-        <button id="settings-save" class="primary" hidden>添加</button>
-      </footer>
     </dialog>
   </body>
 </html>

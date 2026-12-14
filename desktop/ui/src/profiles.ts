@@ -36,20 +36,20 @@ const reasons: Record<ProfilePreflightResult["reason"], string> = {
   supported: "支持文本输入和输出",
   parent_required: "行星需要活动的父调用才能完成预检",
   worktree_checkout_required: "还需检出独立工作目录",
-  invalid_selection: "角色或模型选择无效",
+  invalid_selection: "模板或模型选择无效",
   unknown_driver: "后端未注册",
   unknown_provider: "找不到提供方实例",
   unknown_model: "模型未配置",
-  unknown_role: "任务角色未声明",
+  unknown_role: "任务职责未声明",
   model_unavailable: modelHint("model_unavailable"),
   profile_candidates_exhausted: modelHint("profile_candidates_exhausted"),
-  binding_mismatch: "角色绑定不匹配",
+  binding_mismatch: "模板绑定不匹配",
   permission_escalation: "请求超出了允许的权限",
   strict_plan_unsupported: "后端无法强制只读模式",
   permission_unsupported: "后端不支持所需权限",
   approval_unavailable: "审批通道不可用",
   resume_unsupported: "不支持续轮",
-  modality_unsupported: "角色或模型不支持本次文本输入和输出",
+  modality_unsupported: "模板或模型不支持本次文本输入和输出",
   task_parent_mismatch: "父调用不匹配",
   tree_depth_limit: "已达任务深度上限",
   tree_node_limit: "已达任务节点上限",
@@ -195,11 +195,11 @@ export function profileProblem(error: unknown) {
   const failure = error as BridgeError | null;
   const code = failure && safeCodes.has(failure.code) ? failure.code : "command_failed";
   const request = failure?.request_id;
-  const message = code === "profile_conflict" || code === "not_found" ? "角色版本已变化或不再可用，请刷新目录后重新选择。"
+  const message = code === "profile_conflict" || code === "not_found" ? "模板版本已变化或不再可用，请刷新目录后重新选择。"
     : code === "invalid_workspace" ? "请核对工作区路径。"
-    : code === "unsupported_command" ? "本次连接不支持此角色声明或操作，请重新连接支持相应能力的 Core。"
-    : code === "binding_mismatch" || code === "permission_escalation" ? "角色覆盖或绑定不符合限制。"
-    : modelHint(code) || "操作失败，请核对角色和连接后重试。";
+    : code === "unsupported_command" ? "本次连接不支持此模板声明或操作，请重新连接支持相应能力的 Core。"
+    : code === "binding_mismatch" || code === "permission_escalation" ? "模板覆盖或绑定不符合限制。"
+    : modelHint(code) || "操作失败，请核对模板和连接后重试。";
   return [message, code, request && /^[0-9a-f]{32}$/.test(request) ? request : ""].filter(Boolean).join(" · ");
 }
 
@@ -209,7 +209,7 @@ function source(row: ProfileSummary) {
   return `${layers[row.scope]} · ${state}`;
 }
 
-function effects(mask: number) {
+export function effects(mask: number) {
   const names = permissions.filter((_, i) => mask & (1 << i)).map(([, name]) => name);
   return `${mask} · ${names.join("、") || "四项全禁"}`;
 }
@@ -265,16 +265,16 @@ export function profileReport(result: ProfilePreflightResult, profile: ProfileV1
   }
   report.append(fields(...values));
   if (usesProfileCandidates(profile)) {
-    report.append(element("p", "这里只显示 Core 返回的文本预检结果。候选顺序和强度是角色声明，实际使用情况以执行记录为准。"));
+    report.append(element("p", "这里只显示 Core 返回的文本预检结果。候选顺序和强度是模板声明，实际使用情况以执行记录为准。"));
   }
   return report;
 }
 
 function preview(row: ProfileSummary, reader: ReturnType<typeof createProfileReader>, refresh: () => void) {
-  const hint = row.state === "archived" ? "已归档的角色不能预检。"
+  const hint = row.state === "archived" ? "已归档的模板不能预检。"
     : row.shadowed_by ? "此版本已被遮蔽，请在有效列表中核对当前版本。"
     : !reader.workspace ? "请先打开项目，再预检有效版本。"
-    : !reader.canPreflight() ? "本次连接不支持角色预检。" : "";
+    : !reader.canPreflight() ? "本次连接不支持模板预检。" : "";
   if (hint) return element("p", hint, "profile-hint");
 
   const area = element("div");
@@ -313,9 +313,8 @@ function byId<T extends HTMLElement = HTMLElement>(id: string) {
 export function createProfiles(session: ThreadSession, watchProfile: WatchProfile) {
   const entry = byId<HTMLButtonElement>("open-profiles");
   const settingsEntry = byId<HTMLButtonElement>("settings-profiles");
-  const panel = byId<HTMLDialogElement>("profiles-panel");
-  const back = byId<HTMLButtonElement>("profiles-back");
-  const close = byId<HTMLButtonElement>("profiles-close");
+  const panel = byId<HTMLElement>("profiles-panel");
+  const close = byId<HTMLButtonElement>("settings-close");
   const path = byId("profiles-workspace");
   const scopes = panel.querySelectorAll<HTMLInputElement>("input[name=profile-scope]");
   const page = byId("profiles-page");
@@ -344,18 +343,19 @@ export function createProfiles(session: ThreadSession, watchProfile: WatchProfil
   let inspected: ProfileSummary | undefined;
   let selected: (ProfileDetail & { workspace: string; current: () => boolean }) | undefined;
   let management: ReturnType<typeof openProfileManagement> | undefined;
-  let returnToSettings: (() => void) | undefined;
 
   function updateEntry() {
     const read = supports(session.connection, "agent_profiles_read");
     const write = supports(session.connection, "agent_profiles_manage");
     entry.disabled = !read && !write;
     entry.title = session.connection.status !== "connected" ? "请先连接本机 Core。"
-      : entry.disabled ? "本次连接不支持角色目录或管理。" : "角色模板";
+      : entry.disabled ? "本次连接不支持管理或查看恒星与行星。" : "恒星与行星模板";
     const focused = settingsEntry === document.activeElement;
     settingsEntry.disabled = entry.disabled && !management;
+    settingsEntry.title = entry.title;
+    byId<HTMLButtonElement>("settings-ceiling").disabled = settingsEntry.disabled;
     if (focused && settingsEntry.disabled) byId("settings-title").focus();
-    byId("settings-profile-state").textContent = management ? "有待核实的角色操作。"
+    byId("settings-profile-state").textContent = management ? "有待核实的模板操作。"
       : entry.disabled ? entry.title : !read ? "仅可新建。" : write ? ""
       : workspace && supports(session.connection, "agent_profiles_use") ? "可查看和预检。" : "仅可查看。";
   }
@@ -389,19 +389,19 @@ export function createProfiles(session: ThreadSession, watchProfile: WatchProfil
     announce(summary);
     if (!workspace || !supports(session.connection, "agent_profiles_read")) return;
     const token = pageEpoch;
-    const current = () => panel.open && token === pageEpoch && !management && !notice.hidden;
+    const current = () => !panel.hidden && token === pageEpoch && !management && !notice.hidden;
     const reader = createProfileReader(session, current, watchProfile(workspace));
     try {
       const { ref } = await reader.effective(id);
       if (reader.current()) announce(`${summary} 当前生效版本来自${layers[ref.scope]}层 · ${ref.revision.slice(0, 12)}。`);
     } catch (error) {
       if (reader.current()) announce(summary + ((error as BridgeError)?.code === "not_found"
-        ? " 当前没有同 ID 的有效角色。" : " 有效版本读取失败，请刷新有效列表。"));
+        ? " 当前没有同 ID 的有效模板。" : " 有效版本读取失败，请刷新有效列表。"));
     }
   }
 
   function manage(action: ProfileAction, trigger: HTMLButtonElement, item?: typeof selected) {
-    if (management || !panel.open || !scope || !canManage() || connection?.status !== "connected"
+    if (management || panel.hidden || !scope || !canManage() || connection?.status !== "connected"
       || connection !== session.connection || workspace !== session.workspace) return;
     if (action !== "create" && (!item || item !== selected || !item.current() || item.ref.scope !== scope
       || item.profile.profile_id !== item.ref.profile_id)) return;
@@ -411,7 +411,7 @@ export function createProfiles(session: ThreadSession, watchProfile: WatchProfil
     const target = workspace;
     const original = item && profileRef(item.ref);
     const watched = watchProfile(target);
-    const sameDirectory = () => panel.open && layer === scope && owner === connection && owner === session.connection
+    const sameDirectory = () => !panel.hidden && layer === scope && owner === connection && owner === session.connection
       && target === workspace && target === session.workspace && canManage();
     const current = () => sameDirectory() && token === epoch
       && (!item || (item === selected && item.current() && sameProfile(item.ref, original!)));
@@ -438,7 +438,7 @@ export function createProfiles(session: ThreadSession, watchProfile: WatchProfil
         updateEntry();
         controls();
         announce("");
-        if (!panel.open) return;
+        if (panel.hidden) return;
         if (result && sameDirectory()) void refreshed(result.profile_id, result.summary);
         else if (current()) {
           if (reload) refresh();
@@ -479,14 +479,14 @@ export function createProfiles(session: ThreadSession, watchProfile: WatchProfil
   }
 
   async function inspect(row: ProfileSummary, button: HTMLButtonElement) {
-    if (!panel.open || !list.contains(button)) return;
+    if (panel.hidden || !list.contains(button)) return;
     if (!management) announce("");
     const token = resetSelection(row);
-    const reader = createProfileReader(session, () => panel.open && token === epoch, watchProfile(workspace));
+    const reader = createProfileReader(session, () => !panel.hidden && token === epoch, watchProfile(workspace));
     list.querySelector("[aria-current]")?.removeAttribute("aria-current");
     button.setAttribute("aria-current", "true");
     detail.scrollTop = 0;
-    detail.replaceChildren(element("p", "正在读取角色详情…", "profile-hint"));
+    detail.replaceChildren(element("p", "正在读取模板详情…", "profile-hint"));
     detail.focus();
     try {
       const item = await reader.get(row, scope);
@@ -526,7 +526,7 @@ export function createProfiles(session: ThreadSession, watchProfile: WatchProfil
     controls();
     list.replaceChildren();
     list.scrollTop = detail.scrollTop = 0;
-    detail.replaceChildren(element("p", "选择角色查看详情", "profile-name"), element("p", hint, "profile-hint"));
+    detail.replaceChildren(element("p", "选择恒星或行星查看详情", "profile-name"), element("p", hint, "profile-hint"));
   }
 
   function listedButton(id: string) {
@@ -534,18 +534,18 @@ export function createProfiles(session: ThreadSession, watchProfile: WatchProfil
   }
 
   async function load(position: number, writtenId?: string) {
-    if (!panel.open) return;
+    if (panel.hidden) return;
     // Browsing another row retires its detail read, not a pending page refresh.
     const token = ++pageEpoch;
-    const reader = createProfileReader(session, () => panel.open && token === pageEpoch, watchProfile(workspace));
-    const hint = !workspace ? "打开项目后可查看工作区、项目和有效角色。"
-      : !scope && supports(session.connection, "agent_profiles_manage") ? "切到全局、工作区或项目，可新建和管理该层的角色。"
-      : scope === "project" ? "项目角色可随 Git 分享，请勿包含凭据或本机配置。"
-      : "同名角色优先使用项目层，其次为工作区和全局。归档只撤下所在层。";
+    const reader = createProfileReader(session, () => !panel.hidden && token === pageEpoch, watchProfile(workspace));
+    const hint = !workspace ? "打开项目后可查看工作区、项目和有效模板。"
+      : !scope && supports(session.connection, "agent_profiles_manage") ? "切换到全局、工作区或项目后，可新建恒星或行星。"
+      : scope === "project" ? "项目模板可随 Git 分享，请勿包含凭据或本机配置。"
+      : "同名模板优先使用项目层，其次为工作区和全局。归档只撤下所在层。";
     if (!writtenId) resetPage(position, reader.current(), hint);
     if (!reader.current()) {
       page.textContent = "目录不可用";
-      detail.textContent = canManage() ? "本次连接仅支持新建角色，不能读取或修改已有角色。" : entry.title;
+      detail.textContent = canManage() ? "本次连接仅支持新建模板，不能读取或修改已有模板。" : entry.title;
       return;
     }
     page.textContent = "正在读取…";
@@ -569,7 +569,10 @@ export function createProfiles(session: ThreadSession, watchProfile: WatchProfil
         detail.replaceChildren(element("p", profileProblem({ code: "profile_conflict" }), "profile-error"));
       }
       page.textContent = `第 ${index + 1} 页 · ${result.profiles.length} 项`;
-      if (!result.profiles.length) detail.replaceChildren(element("p", "本页没有角色。"), element("p", hint, "profile-hint"));
+      if (!result.profiles.length) detail.replaceChildren(
+        element("h3", "本页还没有恒星或行星"),
+        element("p", "恒星可以发起对话、分派任务，行星负责执行子任务。", "profile-hint"),
+        element("p", hint, "profile-hint"));
     } catch (error) {
       if (!reader.current()) return;
       page.textContent = `第 ${index + 1} 页读取失败`;
@@ -602,34 +605,20 @@ export function createProfiles(session: ThreadSession, watchProfile: WatchProfil
     refresh();
   }
 
-  function dismiss(goBack = false) {
-    const returning = returnToSettings;
-    returnToSettings = undefined;
+  function dismiss() {
     pageEpoch++;
     resetSelection();
-    panel.close();
+    panel.hidden = true;
     list.replaceChildren();
     detail.replaceChildren();
-    if (goBack && returning) returning();
-    else if (document.activeElement === document.body) (returning || entry.disabled ? byId("open-settings") : entry).focus();
   }
 
-  function open(onBack?: () => void) {
-    if ((entry.disabled && !management) || panel.open) return;
-    returnToSettings = onBack;
-    back.hidden = !onBack;
-    panel.showModal();
+  function open() {
+    panel.hidden = false;
     begin();
     if (management) resume.focus();
     else panel.querySelector<HTMLInputElement>("input:checked")!.focus();
   }
-  entry.onclick = () => open();
-  back.onclick = () => dismiss(true);
-  close.onclick = () => dismiss();
-  panel.oncancel = event => {
-    event.preventDefault();
-    dismiss(true);
-  };
   scopes.forEach(input => {
     input.onchange = () => {
       scope = (input.value || undefined) as ProfileScope | undefined;
@@ -654,9 +643,9 @@ export function createProfiles(session: ThreadSession, watchProfile: WatchProfil
     connection = session.connection;
     workspace = session.workspace;
     updateEntry();
-    if (panel.open) begin();
+    if (!panel.hidden) begin();
     management?.update();
   }
 
-  return { open, update, refresh, get scope() { return scope; }, get selected() { return selected; } };
+  return { open, dismiss, update, refresh, get scope() { return scope; }, get selected() { return selected; } };
 }

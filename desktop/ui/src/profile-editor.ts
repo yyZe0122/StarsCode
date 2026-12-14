@@ -210,17 +210,17 @@ export function createProfileEditor(scope: ProfileScope, saved: ProfileV1 | unde
     element("p", "后端可填 native、codex、claude、acp 或 antigravity。Antigravity CLI 仅支持 agent 文本根轮，须允许写文件、Shell 和 MCP，初始提示词和最终规则须为空。"), directory.root);
   if (extended) explicit.append(strength, effortHint);
   const status = !saved ? "新建" : state === "active" ? "已启用" : "已归档";
-  fields.append(element("legend", `${layers[scope]}角色 · ${status}`));
+  fields.append(element("legend", `${layers[scope]}模板 · ${status}`));
   if (scope === "project") fields.append(element("p",
-    "项目角色可随 Git 分享，勿填凭据、环境或文件引用、本机路径、启动参数及提供方配置。若下层有同 ID 的活动角色，须沿用其种类、职责、模型绑定和目录策略，模式与权限只能收窄。工作区层优先于全局层。"
+    "项目模板可随 Git 分享，勿填凭据、环境或文件引用、本机路径、启动参数及提供方配置。若下层有同 ID 的活动模板，须沿用其种类、职责、模型绑定和目录策略，模式与权限只能收窄。工作区层优先于全局层。"
       + (extended ? "模型、顺序和强度均须保持一致。" : ""),
     "profile-editor-warning"));
-  fields.append(row(label(saved ? "角色 ID · 只读" : "角色 ID", id), label("显示名", name.field)),
+  fields.append(row(label(saved ? "模板 ID · 只读" : "模板 ID", id), label("显示名", name.field)),
     row(label("种类", kind), label("职责", role)), customRole, label("初始提示词", prompt.field),
     row(label("请求模式", mode), label("工作目录", worktree)), ceiling.group,
     element("p", "不勾选即四项全禁。独立检出仅适用于可写的 Native 行星，并禁用 Shell 和 MCP。"),
     label("模型绑定", binding), fallback, explicit, row(inputs.group, outputs.group),
-    element("p", "输入和输出各至少选一项。保存不会选用角色，实际准入由 Core 核定。"));
+    element("p", "输入和输出各至少选一项。保存不会自动选用模板，实际准入由 Core 核定。"));
 
   let generation = 0;
   let closed = false;
@@ -343,7 +343,7 @@ export function createProfileEditor(scope: ProfileScope, saved: ProfileV1 | unde
     const profile_id = fixedId ?? id.value;
     const role = roleName();
     const format = "须以小写字母开头，只含小写字母、数字、下划线和连字符，最多 64 位。";
-    if (!identifier.test(profile_id)) return invalid(id, "角色 ID " + format);
+    if (!identifier.test(profile_id)) return invalid(id, "模板 ID " + format);
     if (!/\P{White_Space}/u.test(name.read())) return invalid(name.field, "请填写显示名。");
     if (!identifier.test(role)) return invalid(custom, "自定义职责" + format);
     const input_modalities = inputs.read();
@@ -391,7 +391,7 @@ export function createProfileEditor(scope: ProfileScope, saved: ProfileV1 | unde
     const encoder = new TextEncoder();
     const limit = 128 * 1024;
     if (encoder.encode(raw).length > limit || encoder.encode(normalized.replace(/[<>&\u2028\u2029]/g, "\\u0000")).length > limit) {
-      return invalid(prompt.field, "角色模板总大小不能超过 128 KiB，请缩短内容。");
+      return invalid(prompt.field, "恒星与行星模板总大小不能超过 128 KiB，请缩短内容。");
     }
     return profile;
   }

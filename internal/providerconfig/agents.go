@@ -44,7 +44,7 @@ func ResolveRules(configDir, workspace string, selection driver.Selection) (driv
 
 // ResolveRulesWithObserver reports each rule document's scan before merging.
 func ResolveRulesWithObserver(configDir, workspace string, selection driver.Selection, observe injectscan.Observer) (driver.RuleBundle, error) {
-	return resolveRules(configDir, workspace, selection, nil, "", observe)
+	return resolveRules(configDir, workspace, selection, nil, "", observe, nil)
 }
 
 // ValidateProfilePrompt checks the full initial prompt when reading or saving a profile.
@@ -60,10 +60,10 @@ func ResolveRulesWithProfile(configDir, workspace string, selection driver.Selec
 	if !ref.Valid() {
 		return driver.RuleBundle{}, driver.InvalidSelection
 	}
-	return resolveRules(configDir, workspace, selection, &ref, initialPrompt, observe)
+	return resolveRules(configDir, workspace, selection, &ref, initialPrompt, observe, nil)
 }
 
-func resolveRules(configDir, workspace string, selection driver.Selection, ref *driver.ProfileRef, initialPrompt string, observe injectscan.Observer) (driver.RuleBundle, error) {
+func resolveRules(configDir, workspace string, selection driver.Selection, ref *driver.ProfileRef, initialPrompt string, observe injectscan.Observer, draft *modelRulePreview) (driver.RuleBundle, error) {
 	var documents []ruleDocument
 	keys := [3]string{selection.Provider, selection.Model, selection.Role}
 	for _, scope := range []struct {
@@ -97,16 +97,19 @@ func resolveRules(configDir, workspace string, selection driver.Selection, ref *
 				continue
 			}
 		}
-		sources, err := readRuleScope(root, scope.levels, keys, observe)
+		sources, err := readRuleScope(root, scope.levels, keys, observe, draft)
 		if err != nil {
 			return driver.RuleBundle{}, err
 		}
 		documents = append(documents, sources...)
 	}
+	if draft != nil {
+		documents = draft.apply(documents)
+	}
 	return mergeRules(documents, selection.Driver)
 }
 
-func readRuleScope(root string, levels [4]driver.RuleLevel, keys [3]string, observe injectscan.Observer) ([]ruleDocument, error) {
+func readRuleScope(root string, levels [4]driver.RuleLevel, keys [3]string, observe injectscan.Observer, draft *modelRulePreview) ([]ruleDocument, error) {
 	var documents []ruleDocument
 	add := func(root, file string, level driver.RuleLevel, required bool) error {
 		text, found, err := readRuleFile(root, AgentsFilename)
@@ -117,7 +120,13 @@ func readRuleScope(root string, levels [4]driver.RuleLevel, keys [3]string, obse
 			return ruleError(level, file, err)
 		}
 		if found {
-			doc, err := parseRuleDocument(text, driver.RuleSource{Level: level, File: file}, observe)
+			if draft != nil {
+				draft.record(level, file, text)
+				if draft.document.source.Level == level {
+					return nil
+				}
+			}
+			doc, err := parseRuleDocument(ruleText(text), driver.RuleSource{Level: level, File: file}, observe)
 			if err != nil {
 				return ruleError(level, file, err)
 			}
@@ -142,11 +151,15 @@ func readRuleScope(root string, levels [4]driver.RuleLevel, keys [3]string, obse
 	if !found {
 		return documents, nil
 	}
-	aliases, err := matchRuleIndex(index, keys)
+	if draft != nil {
+		draft.record(levels[0], ruleIndexFile, index)
+	}
+	mapping, err := parseRuleIndex(ruleText(index))
 	if err != nil {
 		return nil, ruleError(levels[0], ruleIndexFile, err)
 	}
-	for i, alias := range aliases {
+	for i, name := range [...]string{"provider", "model", "role"} {
+		alias := mapping[name][keys[i]]
 		if alias == "" {
 			continue
 		}
@@ -185,8 +198,8 @@ func ruleComponent(parent, name string, directory bool) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if info.Mode()&os.ModeSymlink != 0 {
-		return "", errors.New("symbolic links are not allowed")
+	if redirected(info) {
+		return "", fmt.Errorf("%w: redirected paths are not allowed", ErrUnsafe)
 	}
 	if directory && !info.IsDir() {
 		return "", errors.New("expected a directory")
@@ -199,11 +212,14 @@ func ruleComponent(parent, name string, directory bool) (string, error) {
 		return "", err
 	}
 	if relative, err := filepath.Rel(path, real); err != nil || relative != "." {
-		return "", errors.New("redirected paths are not allowed")
+		return "", fmt.Errorf("%w: redirected paths are not allowed", ErrUnsafe)
 	}
 	return path, nil
 }
 
+func ruleText(raw string) string { return strings.TrimPrefix(raw, "\ufeff") }
+
+// Keep the original bytes, including a possible BOM, for edit revisions.
 func readRuleFile(dir, name string) (string, bool, error) {
 	path, err := ruleComponent(dir, name, false)
 	if err != nil || path == "" {
@@ -214,6 +230,9 @@ func readRuleFile(dir, name string) (string, bool, error) {
 		return "", false, err
 	}
 	defer file.Close()
+	if err := checkRuleFile(file); err != nil {
+		return "", false, err
+	}
 	raw, err := io.ReadAll(io.LimitReader(file, driver.MaxRuleFileBytes+1))
 	if err != nil {
 		return "", false, err
@@ -234,7 +253,7 @@ func readRuleFile(dir, name string) (string, bool, error) {
 			raw = raw[size:]
 		}
 	}
-	return strings.TrimPrefix(string(raw), "\ufeff"), true, nil
+	return string(raw), true, nil
 }
 
 func parseRuleDocument(text string, source driver.RuleSource, observe injectscan.Observer) (ruleDocument, error) {

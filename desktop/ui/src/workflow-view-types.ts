@@ -122,8 +122,8 @@ export const workflowResumeRejections = {
   model_unavailable: "原模型不可用，请核对模型和凭据",
   unknown_provider: "未找到原连接",
   unknown_model: "未找到原模型",
-  unknown_role: "未找到原任务角色",
-  permission_unsupported: "当前权限设置无法满足工作流要求",
+  unknown_role: "未找到原任务职责",
+  permission_unsupported: "当前权限设置无法满足群星系统要求",
   step_limit_unsupported: "后端不支持当前步数上限",
 };
 

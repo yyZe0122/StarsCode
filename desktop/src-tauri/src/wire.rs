@@ -86,6 +86,9 @@ pub(crate) enum Reply {
     HistoryInputRead(HistoryInputReadResult),
     ConfigCatalog(CatalogPage),
     ConfigGet(Box<ConfigView>),
+    ModelRuleGet(ModelRuleView),
+    ModelRulePreview(ModelRuleSummary),
+    ModelRuleSave(ModelRuleReceipt),
     ConfigWrite(ConfigWriteReceipt),
     ProviderProbe(ProviderProbeReport),
     ProviderModelsDiscover(ProviderModelsDiscoverReport),
@@ -161,6 +164,9 @@ pub(crate) enum Command {
     HistoryInputRead(HistoryInputReadParams),
     ConfigCatalog(ConfigCatalogParams),
     ConfigGet(ConfigGetParams),
+    ModelRuleGet(ModelRuleTarget),
+    ModelRulePreview(ModelRuleDraft),
+    ModelRuleSave(ModelRuleSaveParams),
     ConfigInit(Box<ConfigInitParams>),
     ConfigApply(ConfigApplyParams),
     CredentialSet(CredentialSetParams),
@@ -223,6 +229,9 @@ impl Command {
             Self::HistoryInputRead(_) => "history_input_read",
             Self::ConfigCatalog(_) => "config_catalog",
             Self::ConfigGet(_) => "config_get",
+            Self::ModelRuleGet(_) => "model_rule_get",
+            Self::ModelRulePreview(_) => "model_rule_preview",
+            Self::ModelRuleSave(_) => "model_rule_save",
             Self::ConfigInit(_) => "config_init",
             Self::ConfigApply(_) => "config_apply",
             Self::CredentialSet(_) => "credential_set",
@@ -378,6 +387,9 @@ impl Command {
             Self::RootHistory(_) => &[RootHistory],
             Self::TaskHistory(_) | Self::HistoryInputRead(_) => &[TaskHistory],
             Self::ConfigCatalog(_) => &[ConfigCatalog],
+            Self::ModelRulePreview(p) | Self::ModelRuleSave(ModelRuleSaveParams { draft: p, .. })
+                if p.profile_ref.is_some() => &[ModelRules, AgentProfilesRead, AgentProfilesUse],
+            Self::ModelRuleGet(_) | Self::ModelRulePreview(_) | Self::ModelRuleSave(_) => &[ModelRules],
             Self::ConfigInit(p) if p.provider.fields.model_efforts.is_some() => {
                 &[ConfigManage, OfficialModelsDiscover]
             }
@@ -475,6 +487,9 @@ impl Command {
                 Err(BridgeError::invalid("catalog cursor cannot be empty"))
             }
             Self::ConfigGet(params) => params.validate(),
+            Self::ModelRuleGet(target) => target.validate(),
+            Self::ModelRulePreview(draft) => draft.validate(),
+            Self::ModelRuleSave(params) => params.draft.validate(),
             Self::ConfigInit(params) => params.validate(),
             Self::ConfigApply(params) => params.validate(),
             Self::CredentialSet(params) => params.validate(),
@@ -563,6 +578,13 @@ impl Command {
             (Self::RootView(params), Reply::RootView(view)) => view.tree_id == params.tree_id,
             (Self::ConfigCatalog(params), Reply::ConfigCatalog(page)) => page.view == params.view,
             (Self::ConfigGet(params), Reply::ConfigGet(view)) => view.matches(params),
+            (Self::ModelRuleGet(target), Reply::ModelRuleGet(view)) => target.matches(view),
+            (Self::ModelRulePreview(draft), Reply::ModelRulePreview(summary)) => {
+                draft.matches(summary)
+            }
+            (Self::ModelRuleSave(params), Reply::ModelRuleSave(receipt)) => {
+                params.preview_revision == receipt.preview_revision
+            }
             (Self::ProviderProbe(params), Reply::ProviderProbe(report)) => report.matches(params),
             (Self::ProviderModelsDiscover(params), Reply::ProviderModelsDiscover(report)) => {
                 report.matches(params)
@@ -1074,6 +1096,9 @@ fn decode_command(
         "history_input_read" => Command::HistoryInputRead(decode_json(raw).map_err(history_error)?),
         "config_catalog" => Command::ConfigCatalog(decode_json(raw)?),
         "config_get" => Command::ConfigGet(decode_json(raw)?),
+        "model_rule_get" => Command::ModelRuleGet(decode_json(raw)?),
+        "model_rule_preview" => Command::ModelRulePreview(decode_json(raw)?),
+        "model_rule_save" => Command::ModelRuleSave(decode_json(raw)?),
         "config_init" => Command::ConfigInit(decode_config(raw)?),
         "config_apply" => Command::ConfigApply(decode_config(raw)?),
         "credential_set" => Command::CredentialSet(decode_config(raw)?),
@@ -1358,6 +1383,15 @@ fn decode_reply(raw: &RawValue, frame_size: usize, id: &RequestId) -> BridgeResu
             return Err(BridgeError::protocol("oversized empty receipt"));
         }
         Reply::Empty
+    } else if fields.0.contains_key("model_rule") {
+        Reply::ModelRuleGet(fields.take("model_rule")?)
+    } else if fields.0.contains_key("model_rule_preview") {
+        Reply::ModelRulePreview(fields.take("model_rule_preview")?)
+    } else if fields.0.contains_key("model_rule_saved") {
+        if frame_size > MAX_RECEIPT {
+            return Err(BridgeError::protocol("oversized model rule receipt"));
+        }
+        Reply::ModelRuleSave(fields.take("model_rule_saved")?)
     } else if let Some(report) = fields.0.remove("provider_probe") {
         Reply::ProviderProbe(inspection_report(&report, ProviderProbeReport::valid)?)
     } else if let Some(report) = fields.0.remove("provider_models_discover") {

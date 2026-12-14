@@ -71,7 +71,7 @@ export function setupModels(
         radio.checked = field.value === model.id;
         radio.oninput = () => select(model.id);
         radios.set(model.id, radio);
-        return modelLabel(model, radio, items.has(model.id) ? "程序返回" : efforts.has(model.id) ? "草稿" : "离线建议");
+        return modelLabel(model, radio, items.has(model.id) ? "官方发现" : efforts.has(model.id) ? "草稿" : "离线建议");
       },
       change(id, effort) {
         if (effort) efforts.set(id, effort);
@@ -96,7 +96,7 @@ export function setupModels(
       for (const id of values) node.append(new Option(id, id));
       choices.append(node);
     }
-    group("远端账号列表", ids);
+    group("账号发现", ids);
     group("离线建议 · " + source, local.filter(id => !ids.includes(id)));
     choices.add(manual);
     choices.value = previous;
@@ -162,6 +162,7 @@ export function setupModels(
     pending = controller;
     const current = () => pending === controller && connection() === ack && !document.hidden && !form.hidden && form.isConnected;
     retry.hidden = true;
+    retry.textContent = "重新获取模型";
     cancel.hidden = false;
     status.classList.remove("warning");
     status.textContent = "正在从 " + presets[preset].baseURL + " 获取账号模型…";
@@ -189,6 +190,8 @@ export function setupModels(
       populate([]);
     }
     password.setCustomValidity("");
+    retry.hidden = !preset || !password.value || !connection()?.capabilities.includes("preset_models_discover");
+    retry.textContent = "获取账号模型";
     changed();
   };
   password.onpaste = password.ondrop = (event: ClipboardEvent | DragEvent) => {

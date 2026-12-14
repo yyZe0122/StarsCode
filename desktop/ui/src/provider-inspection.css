@@ -8,7 +8,7 @@
 .provider-inspection h3 { margin: 0; }
 .settings-inspections .provider-inspection { flex: 1 0 100%; }
 .provider-inspection div h3 { margin-top: 0.75rem; }
-.provider-inspection bdi { white-space: pre-wrap; font: 0.8125rem/1.5 Consolas, monospace; }
+.provider-inspection bdi { white-space: pre-wrap; font: 0.8125rem/var(--leading) var(--mono); }
 .provider-inspection .line { flex-wrap: wrap; margin-top: 0.625rem; }
 .provider-inspection .line [aria-disabled="true"] { cursor: progress; opacity: 0.6; }
 .provider-inspection [role="status"]:empty { display: none; }

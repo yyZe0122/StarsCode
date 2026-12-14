@@ -243,6 +243,7 @@ pub enum Capability {
     MediaRead,
     MediaVideoInput,
     ModelMetadataRefresh,
+    ModelRules,
     OfficialCliCheck,
     OfficialLocalAuth,
     OfficialModelsDiscover,
@@ -287,6 +288,7 @@ impl Capability {
         Self::MediaRead,
         Self::MediaVideoInput,
         Self::ModelMetadataRefresh,
+        Self::ModelRules,
         Self::OfficialCliCheck,
         Self::OfficialLocalAuth,
         Self::OfficialModelsDiscover,
@@ -331,6 +333,7 @@ impl Capability {
             Self::MediaRead => "media_read",
             Self::MediaVideoInput => "media_video_input",
             Self::ModelMetadataRefresh => "model_metadata_refresh",
+            Self::ModelRules => "model_rules",
             Self::OfficialCliCheck => "official_cli_check",
             Self::OfficialLocalAuth => "official_local_auth",
             Self::OfficialModelsDiscover => "official_models_discover",
@@ -470,6 +473,8 @@ mod logs;
 pub use logs::*;
 mod media;
 pub use media::*;
+mod model_rules;
+pub use model_rules::*;
 mod profiles;
 pub use profiles::*;
 mod workflow_control;

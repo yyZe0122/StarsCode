@@ -104,7 +104,7 @@
   border-radius: 0.875rem 0.875rem 0.3125rem 0.875rem;
   background: color-mix(in srgb, var(--tint) 68%, var(--surface));
   font-size: 0.9375rem;
-  line-height: 1.7;
+  line-height: var(--leading);
 }
 #transcript > * + .output-user { margin-top: 1.625rem; }
 #output-scroll p.output-user, #output-scroll .output-user p {
@@ -151,7 +151,7 @@
   white-space: pre-wrap;
   unicode-bidi: plaintext;
   font-size: 0.9375rem;
-  line-height: 1.75;
+  line-height: var(--leading);
 }
 #transcript > .output-body + .output-body { margin-top: 0.25rem; }
 .output-body pre, .output-tools pre {
@@ -163,7 +163,7 @@
   border: 1px solid var(--line);
   border-radius: 0.625rem;
   background: var(--side);
-  font: 0.8125rem/1.65 var(--mono);
+  font: 0.8125rem/var(--leading) var(--mono);
   tab-size: 4;
   white-space: pre;
   unicode-bidi: plaintext;
@@ -178,7 +178,7 @@
   color: var(--warn);
   background: var(--note);
   font-size: 0.8125rem;
-  line-height: 1.6;
+  line-height: var(--leading);
   overflow-wrap: anywhere;
 }
 .model-fallback strong { display: inline-block; margin-inline-end: 0.5rem; }
@@ -196,7 +196,7 @@
 #output-scroll .output-end { font-size: 0.75rem; margin-top: 0.75rem; }
 #transcript summary {
   font-size: 0.8125rem;
-  line-height: 1.75;
+  line-height: var(--leading);
   unicode-bidi: plaintext;
 }
 #transcript summary { width: fit-content; max-width: 100%; }
@@ -239,7 +239,7 @@
 .output-body hr { border: none; border-top: 1px solid var(--line); margin: 0.875rem 0; }
 .output-body :not(pre) > code {
   padding: 0.125em 0.3125em;
-  font: 0.9em/1.5 var(--mono);
+  font: 0.9em/var(--leading) var(--mono);
   border-radius: 0.3125rem;
   background: var(--hover);
   white-space: break-spaces;

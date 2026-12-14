@@ -57,13 +57,13 @@ function nodeView(node: WorkflowNode, graph: WorkflowV1) {
   if (profile_ref) {
     const ref = element("div", `${layers[profile_ref.scope]} · ${profile_ref.profile_id}`);
     ref.append(revision(profile_ref.revision));
-    fields.profile_ref = field(list, "角色引用", ref);
+    fields.profile_ref = field(list, "模板引用", ref);
   } else if (node.kind !== "human_gate") {
-    fields.profile_ref = field(list, "角色引用", "未绑定");
+    fields.profile_ref = field(list, "模板引用", "未绑定");
   }
   if (node.kind !== "human_gate") {
     fields.model = field(list, "节点模型", node.model ?? (node.kind === "star"
-      ? "继承角色绑定或主模型" : "继承角色绑定或按用途回退到首次恒星模型"));
+      ? "继承模板绑定或主模型" : "继承模板绑定或按用途回退到首次恒星模型"));
   }
   if (required !== undefined) fields.required = field(list, "必经阶段", required ? "是" : "否");
   if (max_retries !== undefined) fields.max_retries = field(list, "重试上限", String(max_retries));

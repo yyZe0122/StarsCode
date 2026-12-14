@@ -1,3 +1,53 @@
+import type { ProfileRef } from "./profile-types";
+
+export interface ModelRuleTarget {
+  scope: "global" | "project";
+  workspace?: string;
+  model: string;
+}
+
+export interface ModelRuleView extends Pick<ModelRuleTarget, "scope" | "model"> {
+  driver: "native" | OfficialDriver;
+  revision: string;
+  text: string;
+  mapped: boolean;
+  shared: boolean;
+}
+
+export interface ModelRuleDraft {
+  target: ModelRuleTarget;
+  expected_revision: string;
+  text: string;
+  profile_ref?: ProfileRef;
+}
+
+export type RuleLevel = "global" | "global/provider" | "global/model" | "global/role" | "profile"
+  | "project" | "project/provider" | "project/model" | "project/role";
+
+export interface ModelRuleSummary {
+  expected_revision: string;
+  preview_revision: string;
+  role: string;
+  sources: { level: RuleLevel; file: string; merged_runes: number; kept_runes: number; profile_ref?: ProfileRef }[];
+  overrides: { name: string; from: RuleLevel; to: RuleLevel; cleared: boolean }[];
+  truncated: boolean;
+  bytes: number;
+  sha256: string;
+  warning: boolean;
+  empty_rules_required: boolean;
+  blocked: boolean;
+}
+
+export interface ModelRuleSaveParams {
+  draft: ModelRuleDraft;
+  preview_revision: string;
+}
+
+export interface ModelRuleReceipt {
+  preview_revision: string;
+  revision: string;
+}
+
 export type ConfigGetParams =
   | { provider_id?: never; model_key?: never }
   | { provider_id: string; model_key?: string };

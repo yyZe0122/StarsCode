@@ -95,14 +95,14 @@ export interface WorkflowPreflightResult {
 
 // The bridge and the report use the same closed set of rejection reasons.
 export const workflowBlockedReasons: Record<ProfileBlockedReason | "profile_conflict", string> = {
-  profile_conflict: "角色版本已失效或被遮蔽",
-  invalid_selection: "角色或模型选择无效",
+  profile_conflict: "模板版本已失效或被遮蔽",
+  invalid_selection: "模板或模型选择无效",
   unknown_driver: "后端未注册",
   unknown_provider: "未找到提供方实例",
   unknown_model: "未配置模型",
-  unknown_role: "未声明任务角色",
+  unknown_role: "未声明任务职责",
   model_unavailable: "模型不可用",
-  profile_candidates_exhausted: "角色的首选和备用模型都不可用，请核对模型、连接和凭据",
+  profile_candidates_exhausted: "模板的首选和备用模型都不可用，请核对模型、连接和凭据",
   binding_mismatch: "绑定不匹配",
   permission_escalation: "权限超出上限",
   strict_plan_unsupported: "后端不支持强制只读",

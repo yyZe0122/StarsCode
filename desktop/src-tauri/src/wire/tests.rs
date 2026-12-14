@@ -245,6 +245,7 @@ fn negotiated_capabilities_are_bounded_by_the_original_offer() {
             "media_read",
             "media_video_input",
             "model_metadata_refresh",
+            "model_rules",
             "official_cli_check",
             "official_local_auth",
             "official_models_discover",

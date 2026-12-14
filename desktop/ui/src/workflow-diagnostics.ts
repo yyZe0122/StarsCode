@@ -25,13 +25,13 @@ export function resolveWorkflowLocation(graph: WorkflowV1, target: WorkflowLocat
 }
 
 const issues: Record<WorkflowDiagnosticReason, string> = {
-  profile_conflict: "引用的角色版本已失效或被遮蔽",
-  "expected an active profile of the same kind": "需要同种类且已启用的角色",
-  "profile does not accept this modality": "角色不支持声明的输入模态",
-  "profile does not produce this modality": "角色不支持声明的输出模态",
+  profile_conflict: "引用的模板版本已失效或被遮蔽",
+  "expected an active profile of the same kind": "需要同种类且已启用的模板",
+  "profile does not accept this modality": "模板不支持声明的输入模态",
+  "profile does not produce this modality": "模板不支持声明的输出模态",
   "budget out of range": "额度超出范围",
   "duplicate node": "节点 ID 重复",
-  "only stars and planets require a profile": "恒星与行星必须绑定角色，人工门不能绑定",
+  "only stars and planets require a profile": "恒星与行星必须绑定模板，人工门不能绑定",
   "multiple stars": "只能有一颗恒星",
   "cannot declare required, retries or inputs": "恒星不能设置必经、重试或输入端口",
   "cannot declare retries or outputs": "人工门不能设置重试或输出端口",
@@ -83,9 +83,9 @@ const issues: Record<WorkflowDiagnosticReason, string> = {
 };
 
 export function diagnosticText(d: WorkflowDiagnostic) {
-  const where = d.node_id ? "节点 " + d.node_id : d.edge_id ? "连线 " + d.edge_id : "工作流";
+  const where = d.node_id ? "节点 " + d.node_id : d.edge_id ? "连线 " + d.edge_id : "群星系统";
   const hint = d.field === "model" && d.reason === "invalid reference" ? "请核对已保存目录中的实例与模型键"
-    : d.field === "model" && d.reason === "invalid value" ? "请核对角色固定绑定，或清除节点模型" : issues[d.reason];
+    : d.field === "model" && d.reason === "invalid value" ? "请核对模板固定绑定，或清除节点模型" : issues[d.reason];
   return `${where} · ${d.field} · ${hint}`;
 }
 
@@ -95,10 +95,10 @@ export function workflowProblem(error: unknown, render?: (d: WorkflowDiagnostic)
   const failure = error as BridgeError | undefined;
   const code = failure && codes.has(failure.code) ? failure.code : "command_failed";
   const message = code === "workflow_conflict" || code === "not_found" ? "版本已变化或不再生效，请刷新目录后重选。"
-    : code === "protocol_error" ? "无法核实返回的工作流数据，请刷新目录后重选。"
+    : code === "protocol_error" ? "无法核实返回的群星系统数据，请刷新目录后重选。"
     : code === "invalid_workspace" ? "请核对工作区路径。"
-    : code === "workflow_invalid" ? "工作流无效，可切换到具体层查看可读取的声明。"
-    : "操作失败，请核对工作流和连接后重试。";
+    : code === "workflow_invalid" ? "群星系统无效，可切换到具体层查看可读取的声明。"
+    : "操作失败，请核对群星系统和连接后重试。";
   const request = failure?.request_id;
   const id = request && /^[0-9a-f]{32}$/.test(request) ? request : "";
   const problem = element("div", [message, code, id].filter(Boolean).join(" · "), "workflow-error");
