@@ -129,6 +129,7 @@ export function createModelPrompts() {
   let ack: Negotiated | undefined;
   let workspace = "";
   let generation = 0;
+  let modelEdited = false;
   let target: ModelRuleTarget | undefined;
   let view: ModelRuleView | undefined;
   let latest: ModelRuleView | undefined;
@@ -205,21 +206,32 @@ export function createModelPrompts() {
   async function loadOptions(session: Negotiated, epoch: number) {
     const current = () => generation === epoch && ack === session;
     if (session.capabilities.includes("config_catalog")) {
-      try {
+      // A cursor is tied to one saved revision. Publish only a complete set.
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const choices = document.createDocumentFragment();
+        let main = "";
         let cursor: string | undefined;
-        do {
-          const page = await config_catalog({ params: { view: "saved", ...(cursor ? { cursor } : {}) } });
-          if (!current()) return;
-          for (const item of page.items) {
-            if (item.model) options.append(new Option(item.name || item.driver, item.model));
-            else if (item.manual) options.append(new Option("手填模型 · " + item.driver, item.provider_id + "/"));
-          }
-          if (!cursor && !model.value && !busy) model.value = page.main;
-          cursor = page.next_cursor;
+        try {
+          do {
+            const page = await config_catalog({ params: { view: "saved", ...(cursor ? { cursor } : {}) } });
+            if (!current()) return;
+            if (page.view !== "saved" || page.basis !== "saved") throw new Error();
+            if (!cursor) main = page.main;
+            for (const item of page.items) {
+              if (item.model) choices.append(new Option(item.name || item.driver, item.model));
+              else if (item.manual) choices.append(new Option("手填模型 · " + item.driver, item.provider_id + "/"));
+            }
+            cursor = page.next_cursor;
+          } while (cursor);
+          options.replaceChildren(choices);
+          if (!modelEdited && !model.value && !busy && !view) model.value = main;
           refresh();
-        } while (cursor);
-      } catch {
-        if (current()) catalogNote.textContent = "模型目录不可用，可手动填写完整模型引用。";
+        } catch (error) {
+          if (!current()) return;
+          if (!attempt && (error as BridgeError)?.code === "config_conflict") continue;
+          catalogNote.textContent = "模型目录不可用，可手动填写完整模型引用。";
+        }
+        break;
       }
     }
     if (!current() || !workspace || !session.capabilities.includes("agent_profiles_read")
@@ -263,6 +275,7 @@ export function createModelPrompts() {
       scope.value = "global";
       includeProject.checked = !!workspace;
       model.value = "";
+      modelEdited = false;
       message();
     }
     if (!online()) message(ack ? "当前 Core 未提供模型提示词功能。" : "请先连接 Core。", true);
@@ -364,7 +377,8 @@ export function createModelPrompts() {
   }
 
   model.onfocus = () => model.select();
-  model.oninput = scope.onchange = includeProject.onchange = refresh;
+  model.oninput = () => { modelEdited = true; refresh(); };
+  scope.onchange = includeProject.onchange = refresh;
   body.oninput = profile.onchange = () => {
     clearPreview();
     if (!verify) message();
