@@ -334,6 +334,7 @@ export function createInteractions(session: ThreadSession, viewer: MediaViewer) 
     state.write = "sending";
     card.toggle.focus({ preventScroll: true });
     refresh(card);
+    let failure: string | undefined;
     try {
       if ("decision" in response) {
         await answer_approval({ params: { tree_id, task_id, approval_id: id, decision: response.decision } });
@@ -350,10 +351,7 @@ export function createInteractions(session: ThreadSession, viewer: MediaViewer) 
       } else {
         delete state.write;
         if (code === "interaction_not_pending") state.retired = true;
-        else {
-          const target = cards.get(card.key);
-          if (target?.state === state) target.status.textContent = describe(error);
-        }
+        else failure = describe(error);
       }
     }
     // An answer can settle after a disconnect or A → B → A. Only the
@@ -363,6 +361,7 @@ export function createInteractions(session: ThreadSession, viewer: MediaViewer) 
     resizePending(() => {
       if (state.retired) expire(target);
       else if (state.write) discardDetails(target);
+      else if (failure) target.status.textContent = failure;
       render();
       return undefined;
     });
@@ -398,12 +397,12 @@ export function createInteractions(session: ThreadSession, viewer: MediaViewer) 
     try {
       const detail = await get_interaction({ params: { tree_id: session.selectedTree, task_id, kind, id } });
       if (!fresh()) return;
-      if (!valid(card, detail)) {
-        invalidate(card, t("待项身份或任务路径不符，请重新核实。", "Item identity or task path mismatch. Check again."));
-        return;
-      }
-      for (const entry of detail.lineage) learned.set(entry.task_id, entry.admission_seq);
       resizePending(() => {
+        if (!valid(card, detail)) {
+          invalidate(card, t("待项身份或任务路径不符，请重新核实。", "Item identity or task path mismatch. Check again."));
+          return undefined;
+        }
+        for (const entry of detail.lineage) learned.set(entry.task_id, entry.admission_seq);
         // Unknown answers require an explicit, successful read of this very item.
         delete state.write;
         delete card.query;
@@ -417,12 +416,16 @@ export function createInteractions(session: ThreadSession, viewer: MediaViewer) 
     } catch (error) {
       if (!fresh()) return;
       const code = (error as BridgeError)?.code;
-      if (code === "interaction_not_pending") {
-        resizePending(() => { expire(card); render(); return undefined; });
-      } else {
-        const hint = code === "run_unresolved" ? t("轮次状态未知，请重新核实。\n", "Turn status unknown. Check again.\n") : "";
-        invalidate(card, hint + describe(error));
-      }
+      resizePending(() => {
+        if (code === "interaction_not_pending") {
+          expire(card);
+          render();
+        } else {
+          const hint = code === "run_unresolved" ? t("轮次状态未知，请重新核实。\n", "Turn status unknown. Check again.\n") : "";
+          invalidate(card, hint + describe(error));
+        }
+        return undefined;
+      });
     } finally {
       delete state.reading;
       // A refreshed view may have waited for this old read to settle.

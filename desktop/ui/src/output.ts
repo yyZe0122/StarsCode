@@ -59,9 +59,15 @@ function following() {
 
 export function resizePending(change: () => HTMLElement | undefined) {
   const follow = following();
-  const top = viewport.getBoundingClientRect().top;
-  const anchor = follow ? undefined : document.activeElement?.closest("#items > li")
-    ?? Array.from(cards.querySelectorAll("#items > li")).find(row => row.getBoundingClientRect().bottom > top);
+  const { top, bottom } = viewport.getBoundingClientRect();
+  // Scrolling up to read the transcript leaves keyboard focus on the form.
+  const visible = (row: Element) => {
+    const rect = row.getBoundingClientRect();
+    return rect.height > 0 && rect.top < bottom && rect.bottom > top;
+  };
+  const focused = document.activeElement?.closest("#items > li");
+  const anchor = follow ? undefined : focused && visible(focused) ? focused
+    : Array.from(cards.querySelectorAll("#items > li")).find(visible);
   const before = anchor?.getBoundingClientRect().top;
   const first = change();
   if (follow && first?.isConnected) {
