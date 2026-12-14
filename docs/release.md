@@ -4,14 +4,6 @@
 
 The local command validates the committed release, creates an annotated tag if needed and atomically pushes `main` plus that tag. The [Release workflow](../.github/workflows/release.yml) builds the Windows desktop installer and six Go archives for one GitHub Release. Only the Ubuntu job publishes, using the same script and open-source GoReleaser.
 
-## Choose the two sources
-
-The tag on `main` selects the Windows GUI, its dedicated Go Core, the release configuration and the notes. The tag's [terminal lock](../packaging/terminal.sha) selects the independent CLI, TUI and terminal Core. Both builds use the tag version, including any prerelease suffix. Each Go executable embeds its own source commit and commit date.
-
-Before preparing a release, review the desired commit on `terminal`. Record its full 40-character lowercase Git SHA followed by one LF in `packaging/terminal.sha` and commit the lock on `main`. Keep the existing lock to ship the same terminal code again. The commit must be available in the local history and reachable from the terminal branch. A later branch tip never changes the selected source.
-
-Publish the reviewed `terminal` branch separately before pushing the release tag. The release command checks the remote tip's ancestry and only pushes `main` and the tag. If the remote tip is unknown locally, fetch the branch history first. The offline checks use the local terminal branch, or its remote-tracking ref if the local branch is absent. Actions requires the full `origin/terminal` history. Missing history, a malformed lock, a commit outside the branch or missing archive inputs block the release.
-
 ## Prepare and publish
 
 1. Review changes and commit by feature. The script does not stage, commit, stash, merge or force-push.
@@ -63,9 +55,7 @@ Do not put [skip ci], [ci skip], [skip actions], [actions skip], [no ci] or skip
 | Validate committed release inputs only | bash scripts/publish-release.sh vX.Y.Z --check | ./scripts/publish-release.ps1 vX.Y.Z -Check |
 | Build Go-only snapshot archives without publishing | bash scripts/publish-release.sh --snapshot-only | ./scripts/publish-release.ps1 -SnapshotOnly |
 
-Snapshot mode needs Go 1.26+ and GoReleaser v2. It accepts a dirty main checkout, reads the lock from `HEAD`, skips versioned notes and replaces the generated `dist/` directory. Omit the version argument. It creates a temporary detached worktree in `.cache/release-terminal/` at the locked commit and removes it on exit. The path must be unused. `GORELEASER_PARALLELISM` defaults to 1. Snapshot checksums cover only the six Go archives. This mode neither builds nor requires a desktop installer.
-
-On `main`, `make build` and `./scripts/dev.ps1 -Action build` compile the Windows x64 desktop Core alone to `bin/starscode-desktop-core.exe`. Use a checkout of `terminal` to build, install or uninstall the standalone terminal program from source.
+Snapshot mode needs Go 1.26+ and GoReleaser v2. It accepts a dirty checkout, does not need versioned notes, and replaces the generated `dist/` directory. Omit the version argument to use the current Git state. `GORELEASER_PARALLELISM` defaults to 1. Snapshot checksums cover only the six Go archives. This mode neither builds nor requires a desktop installer.
 
 To build a local **unsigned Windows x64 candidate**, use a clean checkout with Git, Go 1.26+, Rust MSVC, the Visual Studio C++ build tools and Windows SDK, Node.js and npm. Put NSIS 3.13 (`makensis.exe`) and 7-Zip (`7z.exe`) on the build shell's `PATH`. Run these commands from the repository root in PowerShell.
 
@@ -76,16 +66,12 @@ npm --prefix desktop/ui ci
 
 [Packaging](../scripts/package-desktop.ps1) calls the [paired build](../scripts/build-desktop.ps1) with the npm and Cargo lockfiles, then inspects the NSIS contents with 7-Zip without running the installer. It writes `desktop/src-tauri/target/installer/starscode-desktop_<Version>_windows_amd64_unsigned.exe` and prints its SHA-256. Without `-Tag`, the version is the desktop Cargo version followed by `-candidate.g` and the first 12 hex digits of the commit. For a tagged build, pass an existing tag pointing at `HEAD`. For example, `-Tag v1.2.3-rc.1` keeps the full `1.2.3-rc.1` version. A local build does not install or publish the app.
 
-The paired build verifies the Go entry point and clean VCS revision before embedding its SHA-256 into the GUI. The installed `starscode.exe` is [the dedicated desktop Core](../cmd/starscode-desktop-core/main_windows.go). It accepts only `--desktop-core` followed by the canonical directory derived from the desktop environment. It provides no CLI or TUI. On cold start the GUI verifies the adjacent binary against the embedded hash. Upgrades replace the complete pair.
-
-Desktop data uses `STARSCODE_DESKTOP_HOME` or `~/.starscode-desktop`. Terminal data uses `STARSCODE_HOME` or `~/.starscode`. The desktop rejects matching canonical roots and uses a separate named pipe. A terminal process cannot resume a desktop turn or answer its pending requests.
-
 ## Release workflow
 
 Both jobs check the release inputs against the tag. General CI runs on branch pushes and pull requests.
 
-1. **Build on Windows** (`desktop`, `windows-latest`, `contents: read`). The job installs locked frontend dependencies with Node.js 24, selects stable x64 Rust MSVC and verifies the NSIS 3.13 archive digest. It runs `package-desktop.ps1 -Tag` with the workflow tag, checks the exact installer name and nonzero size, and uploads the installer as a workflow artifact. It passes the artifact ID, source commit and installer's SHA-256 to the next job.
-2. **Publish on Ubuntu** (`release`, `ubuntu-latest`, `contents: write`). This job depends on `desktop`. It checks out the pinned terminal commit in a separate detached worktree at `.cache/release-terminal/`. Each checkout runs dependency verification, module consistency, formatting, vet and tests with its own Go module. The job checks script syntax and the tagged GoReleaser v2.18.3 configuration. It downloads the installer by ID into `.cache/release-desktop/`, outside the `dist/` directory cleaned by GoReleaser, then calls `publish-release.sh` with the tag and `--ci-publish`. The script requires a clean terminal worktree at the exact locked SHA, the same desktop commit in both jobs and exactly one nonempty regular installer with the expected name and digest.
+1. **Build on Windows** (`desktop`, `windows-latest`, `contents: read`). The job installs locked frontend dependencies with Node.js 24, selects stable x64 Rust MSVC and verifies the NSIS 3.13 archive digest. It runs `package-desktop.ps1 -Tag` with the workflow tag, checks the exact installer name and nonzero size, and uploads the installer as a workflow artifact. It passes the artifact ID and the installer's SHA-256 to the next job.
+2. **Publish on Ubuntu** (`release`, `ubuntu-latest`, `contents: write`). This job depends on `desktop`. It checks Go dependencies, module consistency, formatting, vet, tests, script syntax and the GoReleaser v2.18.3 configuration. It downloads the artifact by ID into `.cache/release-desktop/`, outside the `dist/` directory cleaned by GoReleaser, then calls `publish-release.sh` with the tag and `--ci-publish`. The script requires exactly one nonempty regular installer file with the expected name and Windows job digest. Missing, extra, misnamed or mismatched files stop publication.
 
 Coding agents must run or add tests only when explicitly requested. The workflow's configured checks do not authorize running tests locally.
 
@@ -104,7 +90,7 @@ starscode-desktop_VERSION_windows_amd64_unsigned.exe
 checksums.txt
 ~~~
 
-[GoReleaser](../.goreleaser.yaml) builds `cmd/starscode` inside the pinned terminal worktree with `CGO_ENABLED=0`, `GOWORK=off` and read-only modules. Each Go archive contains `starscode` (or `starscode.exe`), both READMEs, LICENSE, the config example and schema, and user installers from that same worktree. The separate [NSIS installer](../packaging/windows/desktop.nsi) includes the paired x64 desktop and Go executables, LICENSE and setup components from the release tag. It leaves `PATH` and user data intact. Users upgrade manually with the complete installer. [Installation and WebView2 requirements](wiki/installation.md#windows-桌面安装包)
+[GoReleaser](../.goreleaser.yaml) builds `cmd/starscode` with `CGO_ENABLED=0`. Each Go archive contains `starscode` (or `starscode.exe`), both READMEs, LICENSE, the config example and schema, and user installers. The separate [NSIS installer](../packaging/windows/desktop.nsi) includes the paired x64 desktop and Go executables, LICENSE and setup components. It leaves `PATH` and user data intact. Users upgrade manually with the complete installer. [Installation and WebView2 requirements](wiki/installation.md#windows-桌面安装包)
 
 One `checksums.txt` lists exactly seven SHA-256 digests, one for each Go archive and one for the unsigned installer. Before creating the release, GoReleaser's header template compares the generated list with the Windows digest and the hashes of all six nonempty archives. A mismatch stops publication. Checksums verify file integrity and cannot authenticate the publisher.
 
@@ -127,7 +113,7 @@ Plain `vX.Y.Z` tags publish as stable GitHub releases. Tags with a suffix such a
 
 - A failed atomic push leaves the remote main and tag unchanged by that push. A new local tag may remain; after fixing access or branch divergence, retry only if it still points at the reviewed HEAD.
 - Once a remote tag exists, the script refuses to push it again. Open [Release workflow runs](https://github.com/yyZe0122/StarsCode/actions/workflows/release.yml) and rerun the failed job for that tag. Re-pushing an unchanged tag does not start another run.
-- Workflow retries use the original tag's desktop code, notes and locked terminal SHA. Keep that commit reachable from `terminal`. Code or lock changes need a new version. No force-tag or tag-deletion option is provided.
+- Workflow retries use the code and notes at the original tag. Code changes need a new version. No force-tag or tag-deletion option is provided.
 - **A failed readback cannot retract a published release.** Release and package uploads are separate operations. Inspect the job, public release, assets and any package updates before retrying. A failed run can leave partial or already public results. GitHub release immutability or other repository policies may prevent replacing published assets.
 
 Keep personal plans, unpublished notes, temporary files and backups under .cache/. Existing local helpers there are not the supported publishing entry point. Never commit tokens or real configs. Root env, agent.json, .starscode/, .yunmengze/, sessions/ and legacy database files are ignored. Keep sanitized config examples under configs/.

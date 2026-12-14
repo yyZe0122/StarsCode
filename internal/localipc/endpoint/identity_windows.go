@@ -13,7 +13,6 @@ import (
 
 const (
 	pipePrefix        = `\\.\pipe\starscode-core-v1-`
-	desktopPipePrefix = `\\.\pipe\starscode-desktop-core-v1-`
 	extendedPrefix    = `\\?\`
 	volumeGUIDPrefix  = `\\?\Volume`
 	extendedUNCPrefix = `\\?\UNC\`
@@ -35,31 +34,6 @@ type endpointIdentity struct {
 type finalPathQuery func(windows.Handle, *uint16, uint32, uint32) (uint32, error)
 
 func resolve(configDir string) (Endpoint, error) {
-	return resolvePipe(configDir, pipePrefix)
-}
-
-// ResolveDesktop only accepts the home selected by the native host. The host
-// creates a missing directory with a private DACL before launching this Core.
-func ResolveDesktop() (Endpoint, error) {
-	home, err := productHome("STARSCODE_DESKTOP_HOME", ".starscode-desktop")
-	if err != nil {
-		return Endpoint{}, err
-	}
-	ep, err := resolvePipe(home, desktopPipePrefix)
-	if err != nil {
-		return Endpoint{}, err
-	}
-	terminal, err := ResolveTerminalHome()
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return Endpoint{}, fmt.Errorf("endpoint: terminal home: %w", err)
-	}
-	if terminal == ep.configDir {
-		return Endpoint{}, errors.New("endpoint: desktop and terminal homes must be different")
-	}
-	return ep, nil
-}
-
-func resolvePipe(configDir, prefix string) (Endpoint, error) {
 	canonical, err := canonicalDirectory(configDir, windows.GetFinalPathNameByHandle)
 	if err != nil {
 		return Endpoint{}, fmt.Errorf("endpoint: configuration directory: %w", err)
@@ -73,7 +47,7 @@ func resolvePipe(configDir, prefix string) (Endpoint, error) {
 		return Endpoint{}, fmt.Errorf("endpoint: local user SID: %w", err)
 	}
 	key := endpointKey(user, canonical)
-	return Endpoint{address: prefix + key, configDir: canonical, key: key, identity: identity}, nil
+	return Endpoint{address: pipePrefix + key, configDir: canonical, key: key, identity: identity}, nil
 }
 
 func canonicalDirectory(path string, query finalPathQuery) (string, error) {

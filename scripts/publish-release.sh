@@ -11,8 +11,6 @@ ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 REPOSITORY="yyZe0122/StarsCode"
 REMOTE="origin"
 BRANCH="main"
-TERMINAL_LOCK="packaging/terminal.sha"
-TERMINAL_DIR=".cache/release-terminal"
 TAG=""
 MODE="release"
 PARALLELISM="${GORELEASER_PARALLELISM:-1}"
@@ -20,50 +18,6 @@ PARALLELISM="${GORELEASER_PARALLELISM:-1}"
 log() { printf '==> %s\n' "$*"; }
 die() { printf 'error: %s\n' "$*" >&2; exit 1; }
 require() { command -v "$1" >/dev/null 2>&1 || die "$1 is required."; }
-BLOCKED=0
-block() { printf 'blocked: %s\n' "$*" >&2; BLOCKED=1; }
-
-# Branch tips prove membership only. All source and metadata come from the
-# exact commit recorded by the desktop release, including during retries.
-read_terminal_lock() {
-  local ref="refs/heads/terminal" path
-  TERMINAL_COMMIT="$(git show "HEAD:$TERMINAL_LOCK" 2>/dev/null || true)"
-  if [[ ! "$TERMINAL_COMMIT" =~ ^[0-9a-f]{40}$ ]] ||
-     ! git show "HEAD:$TERMINAL_LOCK" | cmp -s - <(printf '%s\n' "$TERMINAL_COMMIT"); then
-    block "$TERMINAL_LOCK must contain one committed full terminal SHA followed by LF."
-    return
-  fi
-  if [[ "$(git cat-file -t "$TERMINAL_COMMIT" 2>/dev/null)" != commit ]]; then
-    block "locked terminal commit $TERMINAL_COMMIT is unavailable."
-    return
-  fi
-  if [[ "${GITHUB_ACTIONS:-}" == true ]] || ! git show-ref --verify --quiet "$ref"; then
-    ref="refs/remotes/origin/terminal"
-  fi
-  git merge-base --is-ancestor "$TERMINAL_COMMIT" "$ref" 2>/dev/null ||
-    block "fetch terminal history and verify $TERMINAL_COMMIT belongs to $ref."
-  for path in go.mod go.sum cmd/starscode/main.go README.md README.zh.md LICENSE \
-      configs/agent.json.example configs/agent.schema.json \
-      packaging/scripts/{install-user.sh,uninstall.sh,install.ps1}; do
-    [[ "$(git ls-tree "$TERMINAL_COMMIT" -- "$path")" == 100???' blob '* ]] ||
-      block "missing regular file in locked terminal commit: $path."
-  done
-}
-
-use_terminal_checkout() {
-  [[ -e "$TERMINAL_DIR/.git" && ! -L "$TERMINAL_DIR" &&
-     "$(git -C "$TERMINAL_DIR" rev-parse --verify HEAD)" == "$TERMINAL_COMMIT" ]] ||
-    die "expected a separate checkout of $TERMINAL_COMMIT in $TERMINAL_DIR."
-  local changes ignored
-  changes="$(git -C "$TERMINAL_DIR" --no-optional-locks status --porcelain --untracked-files=all --ignored)"
-  ignored="$(git -C "$TERMINAL_DIR" ls-files --cached --ignored --exclude-standard)"
-  [[ -z "$changes" && -z "$ignored" ]] || die "terminal checkout contains modified, untracked or ignored files."
-  TERMINAL_TIMESTAMP="$(git show -s --format=%ct "$TERMINAL_COMMIT")"
-  TERMINAL_DATE="$(TZ=UTC git show -s --format=%cd --date=format-local:%Y-%m-%dT%H:%M:%SZ "$TERMINAL_COMMIT")"
-  export TERMINAL_COMMIT TERMINAL_TIMESTAMP TERMINAL_DATE
-  export GOWORK=off CGO_ENABLED=0
-  log "Building terminal sources from $TERMINAL_COMMIT."
-}
 
 usage() {
   cat <<'EOF'
@@ -76,7 +30,7 @@ One-command release through GitHub Actions. No root or local upload token needed
 
 Options (mutually exclusive):
   --dry-run        Show the plan and local blockers; no network or writes.
-  --check          Validate the repository, committed notes and terminal lock.
+  --check          Validate the committed release notes and repository only.
   --snapshot-only  Build local archives in dist/; no tag, push or upload.
   --ci-publish     Internal: build/upload from the Release tag workflow only.
   -h, --help       Show help.
@@ -110,18 +64,13 @@ git rev-parse --is-inside-work-tree >/dev/null
 [[ "$PARALLELISM" =~ ^[1-9][0-9]*$ ]] || die "GORELEASER_PARALLELISM must be positive."
 
 if [[ "$MODE" == snapshot-only ]]; then
-  [[ -z "$TAG" ]] || die "snapshot uses the committed terminal lock; omit the version."
+  [[ -z "$TAG" ]] || die "snapshot uses the current checkout; omit the version."
   if ! command -v go >/dev/null 2>&1 && [[ -d "$ROOT/.cache/toolchain/go/bin" ]]; then
     export PATH="$ROOT/.cache/toolchain/go/bin:$PATH"
   fi
   require go
   require goreleaser
-  read_terminal_lock
-  [[ "$BLOCKED" -eq 0 ]] || die "invalid terminal lock."
-  [[ ! -e "$TERMINAL_DIR" && ! -L "$TERMINAL_DIR" ]] || die "$TERMINAL_DIR is already in use."
-  git worktree add --detach "$TERMINAL_DIR" "$TERMINAL_COMMIT"
-  trap 'git worktree remove "$TERMINAL_DIR"' EXIT
-  use_terminal_checkout
+  export CGO_ENABLED=0
   export PACKAGE_GITHUB_TOKEN="${PACKAGE_GITHUB_TOKEN:-}"
   goreleaser check
   goreleaser release --snapshot --clean --parallelism "$PARALLELISM"
@@ -142,7 +91,8 @@ if [[ "$MODE" == ci-publish && "$CI_TAG" -ne 1 ]]; then
 fi
 
 # Collect all local blockers so a dry run is useful before notes are ready.
-read_terminal_lock
+BLOCKED=0
+block() { printf 'blocked: %s\n' "$*" >&2; BLOCKED=1; }
 branch="$(git symbolic-ref --quiet --short HEAD || true)"
 if [[ "$CI_TAG" -ne 1 && "$branch" != "$BRANCH" ]]; then
   block "release from main (current branch: ${branch:-detached HEAD})."
@@ -176,9 +126,6 @@ fi
 if [[ "$CI_TAG" -eq 1 && "$local_tag" != "$HEAD_COMMIT" ]]; then
   block "the workflow checkout must match $TAG."
 fi
-if [[ "$CI_TAG" -eq 1 && "${GITHUB_REPOSITORY:-}" != "$REPOSITORY" ]]; then
-  block "the workflow must run in $REPOSITORY."
-fi
 remote_url="$(git remote get-url --push --all "$REMOTE")"
 case "$remote_url" in
   "https://github.com/$REPOSITORY"|"https://github.com/$REPOSITORY.git"|"git@github.com:$REPOSITORY.git"|"ssh://git@github.com/$REPOSITORY.git") ;;
@@ -187,7 +134,7 @@ esac
 
 if [[ "$MODE" == dry-run ]]; then
   log "Repository: $ROOT"
-  log "Version: $TAG; desktop: $HEAD_COMMIT; terminal: $TERMINAL_COMMIT; notes: $NOTES"
+  log "Version: $TAG; commit: $HEAD_COMMIT; notes: $NOTES"
   log "Plan: validate -> annotated tag -> atomic push of main + tag -> Release workflow."
   log "Actions builds six Go archives, the Windows x64 desktop installer and checksums.txt, then verifies the release body and assets."
   log "No local files, Git state or remote services were changed."
@@ -206,8 +153,6 @@ if [[ "$MODE" == ci-publish ]]; then
   require sha256sum
   require cmp
   [[ -n "${GITHUB_TOKEN:-}" ]] || die "the workflow must supply GITHUB_TOKEN."
-  [[ "${DESKTOP_COMMIT:-}" == "$HEAD_COMMIT" ]] || die "Windows job commit differs from $TAG."
-  use_terminal_checkout
   version="${TAG#v}"
   export DESKTOP_INSTALLER=".cache/release-desktop/starscode-desktop_${version}_windows_amd64_unsigned.exe"
   desktop_files="$(find .cache/release-desktop -mindepth 1 -print)"
@@ -224,6 +169,7 @@ if [[ "$MODE" == ci-publish ]]; then
   )
   export GO_ARCHIVES="${archives[*]}"
   export GH_TOKEN="$GITHUB_TOKEN"
+  export CGO_ENABLED=0
   export GORELEASER_CURRENT_TAG="$TAG"
   # An absent cross-repository token skips only Homebrew/Scoop in GoReleaser.
   export PACKAGE_GITHUB_TOKEN="${PACKAGE_GITHUB_TOKEN:-}"
@@ -247,11 +193,6 @@ if [[ "$MODE" == ci-publish ]]; then
 fi
 
 # An unchanged remote tag push does not start another workflow.
-remote_terminal="$(git ls-remote --refs "$remote_url" refs/heads/terminal)"
-[[ "$remote_terminal" =~ ^([0-9a-f]{40})[[:space:]]refs/heads/terminal$ ]] ||
-  die "publish the reviewed terminal branch separately before releasing."
-git merge-base --is-ancestor "$TERMINAL_COMMIT" "${BASH_REMATCH[1]}" ||
-  die "fetch origin/terminal and ensure it contains $TERMINAL_COMMIT before releasing."
 remote_tag="$(git ls-remote --tags "$remote_url" "refs/tags/$TAG")"
 [[ -z "$remote_tag" ]] || die "remote $TAG already exists. Re-run its failed Release workflow, or use a new version for code changes."
 if [[ -z "$local_tag" ]]; then

@@ -129,23 +129,11 @@ func Start(ctx context.Context, configDir string) (*Core, error) {
 }
 
 func start(ctx context.Context, configDir string, options startOptions) (*Core, error) {
-	ep, err := endpoint.Resolve(configDir)
+	drivers, err := newDriverRegistry(append(builtinDriverAdapters(), options.drivers...)...)
 	if err != nil {
 		return nil, err
 	}
-	return startEndpoint(ctx, ep, options)
-}
-
-// StartOnEndpoint preserves the product namespace selected by the host.
-func StartOnEndpoint(ctx context.Context, ep endpoint.Endpoint) (*Core, error) {
-	if ep.ConfigDir() == "" {
-		return nil, errors.New("core: missing endpoint")
-	}
-	return startEndpoint(ctx, ep, startOptions{})
-}
-
-func startEndpoint(ctx context.Context, ep endpoint.Endpoint, options startOptions) (*Core, error) {
-	drivers, err := newDriverRegistry(append(builtinDriverAdapters(), options.drivers...)...)
+	ep, err := endpoint.Resolve(configDir)
 	if err != nil {
 		return nil, err
 	}

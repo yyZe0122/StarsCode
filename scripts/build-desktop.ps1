@@ -96,12 +96,7 @@ for (const tool of ['tsc', 'vite']) fs.accessSync('./desktop/ui/node_modules/.bi
     $pkg = 'github.com/yyZe0122/starscode/v2/internal/version'
     $ldflags = "-s -w -X $pkg.Version=$version -X $pkg.Commit=$commit -X $pkg.Date=$date"
     [void][IO.Directory]::CreateDirectory($release)
-    Invoke-DesktopTool go.exe build -mod=readonly -buildvcs=true -trimpath -ldflags $ldflags -o $core ./cmd/starscode-desktop-core | Out-Host
-    $info = @(Invoke-DesktopTool go.exe version -m $core)
-    if ($info -cnotcontains "`tpath`tgithub.com/yyZe0122/starscode/v2/cmd/starscode-desktop-core" -or
-        $info -cnotcontains "`tbuild`tvcs.revision=$commit" -or $info -cnotcontains "`tbuild`tvcs.modified=false") {
-        throw 'Expected the dedicated desktop Core from this clean commit.'
-    }
+    Invoke-DesktopTool go.exe build -mod=readonly -trimpath -ldflags $ldflags -o $core ./cmd/starscode | Out-Host
     $coreHash = (Get-FileHash -LiteralPath $core -Algorithm SHA256).Hash.ToLowerInvariant()
 
     # Build Tauri's release protocol directly so no beforeBuildCommand can replace the checked UI.
