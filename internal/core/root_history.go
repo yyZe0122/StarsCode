@@ -24,7 +24,7 @@ func (c *Core) RootHistory(ctx context.Context, p localipc.RootHistoryParams) (l
 	}
 	defer c.endActivity()
 
-	enhanced := p.IncludeInput || p.IncludeMedia
+	enhanced := p.IncludeInput || p.IncludeMedia || p.ProfileModelCandidates
 	_, info, workspaceID, err := resolveWorkspace(p.Workspace)
 	if err != nil {
 		if enhanced {
@@ -312,7 +312,7 @@ func historyFrame(result any) ([]byte, error) {
 func (c *Core) projectRootHistory(ctx context.Context, p localipc.RootHistoryParams, row session.TreeEvent) (localipc.RootHistoryRecord, bool, error) {
 	var display localipc.RootHistoryRecord
 	switch row.Type {
-	case runStarted, runFinished, driverOutput:
+	case runStarted, runFinished, driverOutput, candidateSwitched:
 	default:
 		return display, false, nil
 	}
@@ -330,6 +330,11 @@ func (c *Core) projectRootHistory(ctx context.Context, p localipc.RootHistoryPar
 				return display, false, err
 			}
 		}
+	case candidateSwitchRecord:
+		if !p.ProfileModelCandidates || value.TaskID != p.TreeID {
+			return display, false, nil
+		}
+		display.Type, display.RunID = row.Type, value.RunID
 	case finishRecord:
 		display.Type, display.RunID, display.State = row.Type, value.RunID, value.State
 		if p.IncludeMedia && value.State == completed {
@@ -342,14 +347,19 @@ func (c *Core) projectRootHistory(ctx context.Context, p localipc.RootHistoryPar
 		}
 		display.Type, display.RunID = e.Type, value.RunID
 		var visible bool
-		display.Text, display.Tool, visible = c.historyDisplay(e, p.IncludeInput || p.IncludeMedia)
+		display.Text, display.Tool, visible = c.historyDisplay(e, p.IncludeInput || p.IncludeMedia, p.ModelFallbackNotice)
 		return display, visible, nil
+	}
+	if p.ProfileModelCandidates {
+		display.Candidate = candidateNotice(p.TreeID, row.Seq, record)
 	}
 	return display, true, nil
 }
 
-func (c *Core) historyDisplay(e driver.Event, enhanced bool) (text, tool string, visible bool) {
+func (c *Core) historyDisplay(e driver.Event, enhanced, fallbackNotice bool) (text, tool string, visible bool) {
 	switch e.Type {
+	case driver.ModelFallback:
+		return e.Text, "", fallbackNotice && e.IsModelFallback()
 	case "delta", "thinking", "assistant_end":
 		return e.Text, "", true
 	case "tool_start", "tool_progress", "tool_end":

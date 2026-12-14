@@ -106,7 +106,7 @@ func (m *coreModel) setModelSelection(target *coreModelTarget) {
 
 func (m *coreModel) needsPersistentDriver(driverID string) bool {
 	return !m.cfg.Persistent && (driverID == providerconfig.CodexDriver ||
-		driverID == providerconfig.ClaudeDriver || driverID == providerconfig.ACPDriver)
+		driverID == providerconfig.ClaudeDriver || driverID == providerconfig.ACPDriver || driverID == providerconfig.AntigravityDriver)
 }
 
 func (m *coreModel) modeCommand(args []string) {

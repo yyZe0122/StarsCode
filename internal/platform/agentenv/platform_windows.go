@@ -63,7 +63,7 @@ func (p directoryPolicy) checkDirectoryDACL(path string, private, allowInherited
 	if !private {
 		return nil
 	}
-	sd, dacl, err := p.ownedDACL(handle)
+	sd, dacl, err := p.ownedDACL(handle, false)
 	if err != nil {
 		return err
 	}
@@ -105,7 +105,7 @@ func (p directoryPolicy) checkCredential(path string) error {
 	if info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY != 0 || info.NumberOfLinks != 1 {
 		return errors.New("expected an unlinked regular authentication file")
 	}
-	_, dacl, err := p.ownedDACL(handle)
+	_, dacl, err := p.ownedDACL(handle, false)
 	if err != nil {
 		return err
 	}
@@ -122,7 +122,57 @@ func (p directoryPolicy) checkCredential(path string) error {
 	return nil
 }
 
-func (p directoryPolicy) ownedDACL(handle windows.Handle) (*windows.SECURITY_DESCRIPTOR, *windows.ACL, error) {
+// Windows can create the user's profile directory as SYSTEM. Only that
+// OS-identified parent may have this owner, never a product's login data.
+func (p directoryPolicy) checkLocalHome(path string) error {
+	profile, err := windows.KnownFolderPath(windows.FOLDERID_Profile, windows.KF_FLAG_DEFAULT)
+	if err != nil || !strings.EqualFold(filepath.Clean(path), profile) {
+		return errors.New("cannot verify the current Windows user profile")
+	}
+	return p.checkLocalAccess(path, true, true)
+}
+
+func (p directoryPolicy) checkLocalEntry(path string, dir bool) error {
+	return p.checkLocalAccess(path, dir, false)
+}
+
+// A normal profile inherits access for SYSTEM and local administrators.
+func (p directoryPolicy) checkLocalAccess(path string, dir, profileHome bool) error {
+	handle, info, err := openDirectEntry(path, windows.FILE_READ_ATTRIBUTES|windows.READ_CONTROL)
+	if err != nil {
+		return err
+	}
+	defer windows.CloseHandle(handle)
+	if (info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY != 0) != dir || !dir && info.NumberOfLinks != 1 {
+		return errors.New("unexpected local authentication entry type or link")
+	}
+	_, acl, err := p.ownedDACL(handle, profileHome)
+	if err != nil {
+		return err
+	}
+	const deleteChild = 0x0040
+	const writes = windows.FILE_WRITE_DATA | windows.FILE_APPEND_DATA | windows.FILE_WRITE_EA | windows.FILE_WRITE_ATTRIBUTES |
+		deleteChild | windows.DELETE | windows.WRITE_DAC | windows.WRITE_OWNER | windows.GENERIC_WRITE | windows.GENERIC_ALL
+	for i := uint32(0); i < uint32(acl.AceCount); i++ {
+		var ace *windows.ACCESS_ALLOWED_ACE
+		if err := windows.GetAce(acl, i, &ace); err != nil {
+			return err
+		}
+		if ace.Header.AceFlags&windows.INHERIT_ONLY_ACE != 0 || ace.Header.AceType == windows.ACCESS_DENIED_ACE_TYPE {
+			continue
+		}
+		if ace.Header.AceType != windows.ACCESS_ALLOWED_ACE_TYPE {
+			return errors.New("unsupported local authentication access rule")
+		}
+		sid := (*windows.SID)(unsafe.Pointer(&ace.SidStart))
+		if ace.Mask&writes != 0 && !p.user.Equals(sid) && !sid.IsWellKnown(windows.WinLocalSystemSid) && !sid.IsWellKnown(windows.WinBuiltinAdministratorsSid) {
+			return errors.New("untrusted write access to local authentication entry")
+		}
+	}
+	return nil
+}
+
+func (p directoryPolicy) ownedDACL(handle windows.Handle, profileHome bool) (*windows.SECURITY_DESCRIPTOR, *windows.ACL, error) {
 	sd, err := windows.GetSecurityInfo(handle, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
 	if err != nil {
 		return nil, nil, err
@@ -131,7 +181,7 @@ func (p directoryPolicy) ownedDACL(handle windows.Handle) (*windows.SECURITY_DES
 	if err != nil {
 		return nil, nil, err
 	}
-	if owner == nil || !p.user.Equals(owner) {
+	if owner == nil || !p.user.Equals(owner) && !(profileHome && owner.IsWellKnown(windows.WinLocalSystemSid)) {
 		return nil, nil, errors.New("owner does not match the current user SID")
 	}
 	dacl, _, err := sd.DACL()

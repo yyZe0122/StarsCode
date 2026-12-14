@@ -12,18 +12,19 @@ import (
 )
 
 const (
-	ProtocolMajor     = 1
-	ProtocolMinor     = 7
-	TurnSelection     = "turn_selection"
-	TurnRules         = "turn_rules"
-	TurnDeadline      = "turn_deadline"
-	HumanInteractions = "human_interactions"
-	LatestRoot        = "latest_root"
-	RootView          = "root_view"
-	ListRoots         = "list_roots"
-	RootHistory       = "root_history"
-	frameTimeout      = 5 * time.Second
-	maxControlReplies = 32
+	ProtocolMajor       = 1
+	ProtocolMinor       = 7
+	TurnSelection       = "turn_selection"
+	TurnRules           = "turn_rules"
+	TurnDeadline        = "turn_deadline"
+	HumanInteractions   = "human_interactions"
+	LatestRoot          = "latest_root"
+	RootView            = "root_view"
+	ListRoots           = "list_roots"
+	RootHistory         = "root_history"
+	ModelFallbackNotice = "model_fallback_notice"
+	frameTimeout        = 5 * time.Second
+	maxControlReplies   = 32
 )
 
 var errSlowClient = errors.New("localipc: connection send queue is full")
@@ -79,6 +80,10 @@ func (h HelloAck) supportsRootHistory() bool {
 
 func (h HelloAck) supportsTaskHistory() bool {
 	return h.Minor >= 7 && slices.Contains(h.Capabilities, TaskHistory)
+}
+
+func (h HelloAck) SupportsModelFallbackNotice() bool {
+	return h.Minor >= 7 && slices.Contains(h.Capabilities, ModelFallbackNotice)
 }
 
 func (Hello) frameKind() string    { return "hello" }
@@ -181,8 +186,11 @@ type Server struct {
 	manage       configManageHost
 	probe        providerProbeHost
 	discover     providerModelsDiscoverHost
+	preset       presetModelsDiscoverHost
 	refresh      modelMetadataRefreshHost
 	checkCLI     officialCLICheckHost
+	checkSetup   officialSetupCheckHost
+	cliModels    officialModelsDiscoverHost
 	logs         logsHost
 	now          func() time.Time
 
@@ -238,6 +246,9 @@ func NewServer(instanceID string, capabilities []string, host Host) (*Server, er
 	if slices.Contains(capabilities, WorkspaceIndex) && !hasIndex {
 		return nil, errors.New("localipc: workspace_index requires workspace and session queries")
 	}
+	if _, ok := host.(workspaceDiffHost); slices.Contains(capabilities, WorkspaceDiff) && !ok {
+		return nil, errors.New("localipc: workspace_diff requires a workspace diff query host")
+	}
 	if _, ok := host.(taskCancelHost); slices.Contains(capabilities, TaskCancel) && !ok {
 		return nil, errors.New("localipc: task_cancel requires a cancellation host")
 	}
@@ -290,12 +301,18 @@ func NewServer(instanceID string, capabilities []string, host Host) (*Server, er
 	}
 	probe, _ := host.(providerProbeHost)
 	discover, _ := host.(providerModelsDiscoverHost)
+	preset, _ := host.(presetModelsDiscoverHost)
 	refresh, _ := host.(modelMetadataRefreshHost)
 	checkCLI, _ := host.(officialCLICheckHost)
+	checkSetup, _ := host.(officialSetupCheckHost)
+	officialModels, _ := host.(officialModelsDiscoverHost)
 	if slices.Contains(capabilities, ProviderProbe) && probe == nil ||
 		slices.Contains(capabilities, ProviderModelsDiscover) && discover == nil ||
+		slices.Contains(capabilities, PresetModelsDiscover) && preset == nil ||
 		slices.Contains(capabilities, ModelMetadataRefresh) && refresh == nil ||
-		slices.Contains(capabilities, OfficialCLICheck) && checkCLI == nil {
+		slices.Contains(capabilities, OfficialCLICheck) && checkCLI == nil ||
+		slices.Contains(capabilities, OfficialSetupCheck) && checkSetup == nil ||
+		slices.Contains(capabilities, OfficialModelsDiscover) && officialModels == nil {
 		return nil, errors.New("localipc: missing host for inspection capability")
 	}
 	logs, _ := host.(logsHost)
@@ -311,8 +328,8 @@ func NewServer(instanceID string, capabilities []string, host Host) (*Server, er
 	return &Server{
 		instanceID: instanceID, capabilities: capabilities, host: host, rules: rules, interactions: interactions,
 		handoffs: handoffs, latestRoot: latestRoot, rootView: rootView, listRoots: listRoots, rootHistory: rootHistory, now: time.Now,
-		catalog: catalog, manage: manage, probe: probe, discover: discover, refresh: refresh, checkCLI: checkCLI,
-		logs: logs, index: index, taskHistory: taskHistory, writes: make(map[string]*receipt),
+		catalog: catalog, manage: manage, probe: probe, discover: discover, preset: preset, refresh: refresh, checkCLI: checkCLI,
+		checkSetup: checkSetup, cliModels: officialModels, logs: logs, index: index, taskHistory: taskHistory, writes: make(map[string]*receipt),
 	}, nil
 }
 
@@ -393,8 +410,9 @@ func (s *Server) serve(conn net.Conn, logsOnly bool) error {
 		deadline: ack.supportsTurnDeadline(), interactions: ack.supportsHumanInteractions(), handoff: ack.supportsTurnHandoff(),
 		latestRoot: ack.supportsLatestRoot(), rootView: ack.supportsRootView(), listRoots: ack.supportsListRoots(),
 		rootHistory: ack.supportsRootHistory(), catalog: ack.supportsConfig(ConfigCatalog), manage: ack.supportsConfig(ConfigManage),
-		videoInput:    ack.SupportsVideoInput(),
-		subscriptions: make(map[string]*tree), requests: make(map[string]localReceipt),
+		profileCandidates: ack.SupportsProfileModelCandidates(),
+		videoInput:        ack.SupportsVideoInput(),
+		subscriptions:     make(map[string]*tree), requests: make(map[string]localReceipt),
 		wake: make(chan struct{}, 1), done: make(chan struct{}),
 	}
 	return c.serveReady()
@@ -424,10 +442,10 @@ func (s *Server) handshake(wire frameConn, logsOnly bool) (HelloAck, error) {
 				name == TurnDeadline && ack.Minor < 3 || name == HumanInteractions && ack.Minor < 4 ||
 				name == TurnHandoff && ack.Minor < 5 || name == LatestRoot && ack.Minor < 6 ||
 				(name == RootView || name == ListRoots || name == RootHistory || name == ConfigCatalog || name == ConfigManage ||
-					inspectionMethod(name) || name == DiagnosticsLogs || name == TaskCancel || name == WorkspaceIndex ||
+					inspectionMethod(name) || name == DiagnosticsLogs || name == TaskCancel || name == WorkspaceIndex || name == WorkspaceDiff || name == ModelFallbackNotice ||
 					name == TaskHistory || name == SessionManage || name == AgentProfilesRead || name == AgentProfilesManage ||
-					name == AgentProfilesUse || name == WorkflowsRead || name == WorkflowsManage || name == WorkflowsUse ||
-					name == WorkflowsRun || name == WorkflowsControl || name == WorkflowsView || mediaCapabilityName(name)) && ack.Minor < 7
+					name == AgentProfilesUse || name == ProfileModelCandidates || name == WorkflowsRead || name == WorkflowsManage || name == WorkflowsUse ||
+					name == WorkflowsRun || name == WorkflowsControl || name == WorkflowsView || name == WorkflowModelSelection || name == OfficialLocalAuth || mediaCapabilityName(name)) && ack.Minor < 7
 		})
 		if logsOnly && ack.logsMode() != logsDedicated {
 			return HelloAck{}, failHandshake(wire, deadline, Error{Code: "protocol_error"})
@@ -464,21 +482,22 @@ type outbound struct {
 }
 
 type serverConn struct {
-	server       *Server
-	wire         frameConn
-	capabilities []string
-	selection    bool
-	rules        bool
-	deadline     bool
-	interactions bool
-	handoff      bool
-	latestRoot   bool
-	rootView     bool
-	listRoots    bool
-	rootHistory  bool
-	catalog      bool
-	manage       bool
-	videoInput   bool
+	server            *Server
+	wire              frameConn
+	capabilities      []string
+	selection         bool
+	rules             bool
+	deadline          bool
+	interactions      bool
+	handoff           bool
+	latestRoot        bool
+	rootView          bool
+	listRoots         bool
+	rootHistory       bool
+	catalog           bool
+	manage            bool
+	videoInput        bool
+	profileCandidates bool
 
 	// Tree subscriptions belong to the reader. On a dedicated logs connection
 	// the writer owns both the stream and the local subscription receipts.
@@ -577,6 +596,7 @@ func (c *serverConn) dispatch(ctx context.Context, req Request) error {
 		req.Method == CancelTask && !slices.Contains(c.capabilities, TaskCancel) ||
 		sessionManageMethod(req.Method) && !slices.Contains(c.capabilities, SessionManage) ||
 		taskHistoryMethod(req.Method) && !slices.Contains(c.capabilities, TaskHistory) ||
+		req.Method == WorkspaceDiff && !slices.Contains(c.capabilities, WorkspaceDiff) ||
 		workspaceIndexMethod(req.Method) && !slices.Contains(c.capabilities, WorkspaceIndex) {
 		c.reply(errorReply(req.RequestID, "unsupported_command"))
 		return nil
@@ -596,6 +616,8 @@ func (c *serverConn) dispatch(ctx context.Context, req Request) error {
 		if err != nil {
 			return err
 		}
+		p.NoProfileCandidates = !c.profileCandidates
+		p.NoAntigravity = !slices.Contains(c.capabilities, OfficialLocalAuth)
 		c.readCommand(req.RequestID, func() (any, error) {
 			v, err := c.server.host.(profileUseHost).ProfilePreflight(ctx, p)
 			if err == nil && v.Ref != p.Ref {
@@ -648,22 +670,39 @@ func (c *serverConn) dispatch(ctx context.Context, req Request) error {
 		req.Params = params
 	}
 	if profiles != "" {
+		if req.Method == ProfileSave && !c.profileCandidates && hasProfileCandidateField(req.Params.(json.RawMessage)) {
+			c.reply(errorReply(req.RequestID, "unsupported_command"))
+			return nil
+		}
 		params, err := decodeProfileParams(req.Method, req.Params.(json.RawMessage))
 		if err != nil {
 			return err
 		}
 		if profiles == AgentProfilesRead {
 			c.readCommand(req.RequestID, func() (any, error) {
-				return readProfile(ctx, c.server.host.(profilesReadHost), req.RequestID, params)
+				return readProfile(ctx, c.server.host.(profilesReadHost), req.RequestID, params, c.profileCandidates)
 			})
 			return nil
+		}
+		if p, ok := params.(ProfileSaveParams); ok {
+			p.NoProfileCandidates = !c.profileCandidates
+			params = p
 		}
 		req.Params = params
 	}
 	if workflows != "" {
+		if (req.Method == WorkflowPreflight || req.Method == WorkflowSave) && !slices.Contains(c.capabilities, WorkflowModelSelection) &&
+			hasWorkflowModelField(req.Method, req.Params.(json.RawMessage)) {
+			c.reply(errorReply(req.RequestID, "unsupported_command"))
+			return nil
+		}
 		params, err := decodeWorkflowParams(req.Method, req.Params.(json.RawMessage))
 		if err != nil {
 			return err
+		}
+		if p, ok := params.(WorkflowPreflightParams); ok {
+			p.NoProfileCandidates = !c.profileCandidates
+			params = p
 		}
 		if workflows != WorkflowsManage {
 			c.readCommand(req.RequestID, func() (any, error) {
@@ -675,6 +714,9 @@ func (c *serverConn) dispatch(ctx context.Context, req Request) error {
 	}
 	if workspaceIndexMethod(req.Method) {
 		return c.dispatchWorkspaceIndex(ctx, req)
+	}
+	if req.Method == WorkspaceDiff {
+		return c.dispatchWorkspaceDiff(ctx, req)
 	}
 	if taskHistoryMethod(req.Method) {
 		return c.dispatchTaskHistory(ctx, req)
@@ -700,6 +742,10 @@ func (c *serverConn) dispatch(ctx context.Context, req Request) error {
 			return err
 		}
 		req.Params = params
+	}
+	if lacksOfficialAuth(c.capabilities, req.Params) {
+		c.reply(errorReply(req.RequestID, "unsupported_command"))
+		return nil
 	}
 	switch req.Method {
 	case methodPing:
@@ -785,12 +831,14 @@ func (c *serverConn) dispatch(ctx context.Context, req Request) error {
 		if err != nil {
 			return err
 		}
+		params.ModelFallbackNotice = slices.Contains(c.capabilities, ModelFallbackNotice)
+		params.ProfileModelCandidates = c.profileCandidates
 		c.readHistory(ctx, req.RequestID, params.TreeID, func(ctx context.Context) (any, error) {
 			result, err := c.server.rootHistory.RootHistory(ctx, params)
 			if err == nil && !result.Matches(params) {
 				return nil, CommandError("invalid_result")
 			}
-			if params.IncludeInput || params.IncludeMedia {
+			if params.IncludeInput || params.IncludeMedia || params.ProfileModelCandidates {
 				return result, historyError(err)
 			}
 			return result, err
@@ -821,8 +869,11 @@ func (c *serverConn) dispatch(ctx context.Context, req Request) error {
 			return v, profileUseError(err)
 		})
 	case PrepareHandoff:
+		p := req.Params.(PrepareHandoffParams)
+		p.NoProfileCandidates = !c.profileCandidates
+		p.NoAntigravity = !slices.Contains(c.capabilities, OfficialLocalAuth)
 		c.readCommand(req.RequestID, func() (any, error) {
-			return c.server.handoffs.PrepareHandoff(req.Params.(PrepareHandoffParams))
+			return c.server.handoffs.PrepareHandoff(p)
 		})
 	case GetTurnHandoff:
 		c.readCommand(req.RequestID, func() (any, error) {
@@ -837,11 +888,16 @@ func (c *serverConn) dispatch(ctx context.Context, req Request) error {
 				return nil
 			}
 			p.VideoInput = c.videoInput
+			p.NoProfileCandidates = !c.profileCandidates
+			// A candidate list can name another driver even on a turn that
+			// explicitly selects one, or in a later child admission.
+			p.NoAntigravity = (p.MayUseAntigravity() || c.profileCandidates) && (!c.selection || !slices.Contains(c.capabilities, OfficialLocalAuth))
 			req.Params = p
 		}
 		if req.Method == WorkflowStart {
 			fields, err := parseTurnFields(req.Params.(json.RawMessage))
-			if hasAttachments(fields) && !slices.Contains(c.capabilities, MediaAttachments) {
+			if hasAttachments(fields) && !slices.Contains(c.capabilities, MediaAttachments) ||
+				fields["main_model"] != nil && !slices.Contains(c.capabilities, WorkflowModelSelection) {
 				c.reply(errorReply(req.RequestID, "unsupported_command"))
 				return nil
 			}
@@ -854,12 +910,17 @@ func (c *serverConn) dispatch(ctx context.Context, req Request) error {
 			}
 			params.MediaOutput = slices.Contains(c.capabilities, MediaOutput)
 			params.VideoInput = c.videoInput
+			params.NoProfileCandidates = !c.profileCandidates
 			req.Params = params
 		}
 		if workflowControlMethod(req.Method) {
 			params, err := decodeWorkflowControlParams(req.Method, req.Params.(json.RawMessage))
 			if err != nil {
 				return err
+			}
+			if p, ok := params.(WorkflowDecideParams); ok && p.Action != "terminate" {
+				p.NoProfileCandidates = !c.profileCandidates
+				params = p
 			}
 			req.Params = params
 		}
@@ -1272,10 +1333,10 @@ func NewClient(conn net.Conn, hello Hello) (_ *Client, err error) {
 		// An older peer may echo the name as an opaque capability.
 		if f.Minor < 7 {
 			f.Capabilities = slices.DeleteFunc(f.Capabilities, func(name string) bool {
-				return name == DiagnosticsLogs || name == TaskCancel || name == WorkspaceIndex || name == TaskHistory || name == SessionManage ||
-					name == AgentProfilesRead || name == AgentProfilesManage || name == AgentProfilesUse ||
+				return inspectionMethod(name) || name == DiagnosticsLogs || name == TaskCancel || name == WorkspaceIndex || name == WorkspaceDiff || name == TaskHistory || name == SessionManage ||
+					name == AgentProfilesRead || name == AgentProfilesManage || name == AgentProfilesUse || name == ProfileModelCandidates ||
 					name == WorkflowsRead || name == WorkflowsManage || name == WorkflowsUse || name == WorkflowsRun || name == WorkflowsControl || name == WorkflowsView ||
-					mediaCapabilityName(name)
+					name == WorkflowModelSelection || name == OfficialLocalAuth || name == ModelFallbackNotice || mediaCapabilityName(name)
 			})
 		}
 		wire.logs = f.logsMode()
@@ -1307,13 +1368,14 @@ func (c *Client) Send(id, method string, params any) error {
 		method == CancelTask && (c.ack.Minor < 7 || !slices.Contains(c.ack.Capabilities, TaskCancel)) ||
 		sessionManageMethod(method) && (c.ack.Minor < 7 || !slices.Contains(c.ack.Capabilities, SessionManage)) ||
 		taskHistoryMethod(method) && !c.ack.supportsTaskHistory() ||
+		method == WorkspaceDiff && (c.ack.Minor < 7 || !slices.Contains(c.ack.Capabilities, WorkspaceDiff)) ||
 		workspaceIndexMethod(method) && (c.ack.Minor < 7 || !slices.Contains(c.ack.Capabilities, WorkspaceIndex)) {
 		return Error{RequestID: id, Code: "unsupported_command"}
 	}
 	if code := c.wire.logs.gate(method); code != "" {
 		return Error{RequestID: id, Code: code}
 	}
-	if inspectionMethod(method) && (c.ack.Minor < 7 || !slices.Contains(c.ack.Capabilities, method)) {
+	if inspectionMethod(method) && (c.ack.Minor < 7 || !allowsInspection(c.ack.Capabilities, method)) {
 		return Error{RequestID: id, Code: "unsupported_command"}
 	}
 	if capability := configCapability(method); capability != "" && !c.ack.supportsConfig(capability) {
@@ -1328,6 +1390,27 @@ func (c *Client) Send(id, method string, params any) error {
 	if method == ListRoots && !c.ack.supportsListRoots() {
 		return Error{RequestID: id, Code: "unsupported_command"}
 	}
+	var taskHistory TaskHistoryParams
+	if method == TaskHistory {
+		if err := checkTypedRequestParams(params, func(p TaskHistoryParams) error {
+			taskHistory = p
+			taskHistory.Workspace = ""
+			taskHistory.ModelFallbackNotice = c.ack.SupportsModelFallbackNotice()
+			taskHistory.ProfileModelCandidates = c.ack.SupportsProfileModelCandidates()
+			if p.AdmissionSeq != nil {
+				taskHistory.AdmissionSeq = new(*p.AdmissionSeq)
+			}
+			if p.BeforeSeq != nil {
+				taskHistory.BeforeSeq = new(*p.BeforeSeq)
+			}
+			if p.AfterSeq != nil {
+				taskHistory.AfterSeq = new(*p.AfterSeq)
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+	}
 	var history RootHistoryParams
 	if method == RootHistory {
 		if !c.ack.supportsRootHistory() {
@@ -1337,8 +1420,10 @@ func (c *Client) Send(id, method string, params any) error {
 			if p.IncludeInput && !c.ack.supportsTaskHistory() || p.IncludeMedia && !readMedia {
 				return Error{RequestID: id, Code: "unsupported_command"}
 			}
-			if p.IncludeInput || p.IncludeMedia {
+			if p.IncludeInput || p.IncludeMedia || c.ack.SupportsProfileModelCandidates() {
 				history = p
+				history.ModelFallbackNotice = c.ack.SupportsModelFallbackNotice()
+				history.ProfileModelCandidates = c.ack.SupportsProfileModelCandidates()
 				history.Workspace = ""
 				if p.BeforeSeq != nil {
 					history.BeforeSeq = new(*p.BeforeSeq)
@@ -1369,6 +1454,16 @@ func (c *Client) Send(id, method string, params any) error {
 	}
 	if handoffQuery(method) && (!c.ack.supportsTurnHandoff() || method == PrepareHandoff && !c.ack.supportsTurnSelection()) {
 		return Error{RequestID: id, Code: "unsupported_command"}
+	}
+	if method == ProfileSave && !c.ack.SupportsProfileModelCandidates() {
+		if err := checkTypedRequestParams(params, func(p ProfileSaveParams) error {
+			if p.Profile.UsesModelCandidates() {
+				return Error{RequestID: id, Code: "unsupported_command"}
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
 	}
 	var use profileUseReply
 	if method == ProfilePreflight {
@@ -1410,12 +1505,23 @@ func (c *Client) Send(id, method string, params any) error {
 	if err != nil {
 		return err
 	}
+	if p, ok := params.(interface{ usesWorkflowModel() bool }); ok && p.usesWorkflowModel() &&
+		!slices.Contains(c.ack.Capabilities, WorkflowModelSelection) {
+		return Error{RequestID: id, Code: "unsupported_command"}
+	}
+	if lacksOfficialAuth(c.ack.Capabilities, params) {
+		return Error{RequestID: id, Code: "unsupported_command"}
+	}
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
 	if media != "" {
 		c.privateRequests.Store(id, params.(interface{ mediaReply() mediaReply }).mediaReply())
-	} else if history.IncludeInput || history.IncludeMedia {
+	} else if method == WorkspaceDiff {
+		c.privateRequests.Store(id, params.(interface{ diffReply() workspaceDiffReply }).diffReply())
+	} else if history.IncludeInput || history.IncludeMedia || history.ProfileModelCandidates {
 		c.privateRequests.Store(id, history)
+	} else if method == TaskHistory {
+		c.privateRequests.Store(id, taskHistory)
 	} else if method == GetInteraction && readMedia {
 		c.privateRequests.Store(id, interaction)
 	} else if taskHistoryMethod(method) || sessionManageMethod(method) || method == WorkflowStart || workflowControlMethod(method) || mediaTurn {
@@ -1462,6 +1568,10 @@ func (c *Client) ListSessions(id string, params ListSessionsParams) error {
 	return c.Send(id, ListSessions, params)
 }
 
+func (c *Client) WorkspaceDiff(id string, params WorkspaceDiffParams) error {
+	return c.Send(id, WorkspaceDiff, params)
+}
+
 // RootHistory sends a read-only page query. Read returns its result or error.
 func (c *Client) RootHistory(id string, params RootHistoryParams) error {
 	return c.Send(id, RootHistory, params)
@@ -1505,6 +1615,9 @@ func (c *Client) Read() (Frame, error) {
 				if !want.matches(f.Value) || containsVideo(f.Value) && !c.ack.SupportsVideoInput() {
 					return Error{RequestID: f.RequestID, Code: "protocol_error"}, nil
 				}
+				if v, ok := f.Value.(ProfileGetResult); ok && !c.ack.SupportsProfileModelCandidates() && v.Profile.UsesModelCandidates() {
+					return Error{RequestID: f.RequestID, Code: "unsupported_command"}, nil
+				}
 				return f, nil
 			}
 			if method == WorkflowStart || method == methodStartTurn {
@@ -1527,19 +1640,15 @@ func (c *Client) Read() (Frame, error) {
 			switch value := f.Value.(type) {
 			case ProfileGetResult, ProfilePreflightResult, WorkflowsListResult, WorkflowGetResult, WorkflowWriteResult, WorkflowPreflightResult,
 				WorkflowViewResult, WorkflowSubscribeResult, MediaUploadResult, MediaUploadBeginResult, MediaUploadChunkResult,
-				MediaUploadCommitResult, MediaStatResult, MediaReadResult, MediaExportResult:
+				MediaUploadCommitResult, MediaStatResult, MediaReadResult, MediaExportResult, WorkspaceDiffResult, TaskHistoryResult:
 				// Private replies belong to their outstanding requests.
 				return Error{RequestID: f.RequestID, Code: "protocol_error"}, nil
-			case TaskHistoryResult:
-				if method == TaskHistory {
-					return f, nil
-				}
 			case HistoryInputReadResult:
 				if method == HistoryInputRead {
 					return f, nil
 				}
 			case RootHistoryResult:
-				if !dedicated && value.matchesOptions(false, false) {
+				if !dedicated && value.matchesOptions(false, false, c.ack.SupportsModelFallbackNotice(), false) {
 					return f, nil
 				}
 			case InteractionResult:
@@ -1557,7 +1666,13 @@ func (c *Client) Read() (Frame, error) {
 					return f, nil
 				}
 			}
-		case Snapshot, Event:
+		case Event:
+			allowed := c.ack.SupportsProfileModelCandidates() && slices.Contains(c.ack.Capabilities, "tree")
+			if !dedicated && (allowed || f.Event.Candidate == nil) &&
+				(!allowed || f.Event.Type != CandidateSwitched || f.Event.Candidate != nil) {
+				return frame, nil
+			}
+		case Snapshot:
 			if !dedicated {
 				return frame, nil
 			}
@@ -1574,7 +1689,15 @@ func (c *Client) Read() (Frame, error) {
 			if _, ok := method.(RootHistoryParams); ok {
 				method = RootHistory
 			}
-			if want, ok := method.(mediaReply); ok || method == methodStartTurn {
+			if _, ok := method.(TaskHistoryParams); ok {
+				method = TaskHistory
+			}
+			if _, ok := method.(workspaceDiffReply); ok {
+				if frameBytes+maxRequestID-len(f.RequestID) > MaxPayloadBytes {
+					return Error{RequestID: f.RequestID, Code: "protocol_error"}, nil
+				}
+				f = SafeWorkspaceDiffError(f)
+			} else if want, ok := method.(mediaReply); ok || method == methodStartTurn {
 				if want.method == MediaRead && frameBytes > MaxPayloadBytes ||
 					want.method != MediaRead && want.method != MediaStat && frameBytes > maxReceiptBytes {
 					return Error{RequestID: f.RequestID, Code: "protocol_error"}, nil

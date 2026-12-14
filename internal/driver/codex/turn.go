@@ -47,6 +47,11 @@ func (h *Handle) injectRules(ctx context.Context, opts driver.TurnOptions) error
 		}
 		content = []inputText{{"input_text", rulesReplace}, {"input_text", h.rules.Text}}
 	}
+	// Keep the rules in their own input_text. The turn header is refreshed
+	// even when clearing rules on a resumed thread with a frozen tool list.
+	if h.delegation != "" && opts.Tasks.Dispatch != nil && !opts.Tasks.WorkflowStar && !opts.WorkflowPlanet {
+		content[0].Text = h.delegation + "\n\n" + content[0].Text
+	}
 	receipt, err := h.rpc.call(ctx, "thread/inject_items", map[string]any{
 		"threadId": h.ref, "items": []injectedMessage{{Type: "message", Role: "developer", Content: content}},
 	}, h.observeResumeUsage, nil)
@@ -128,9 +133,13 @@ func (h *Handle) RunTurn(ctx context.Context, input string, opts driver.TurnOpti
 		startCtx, cancel = context.WithTimeout(ctx, startupWait)
 		defer cancel()
 	}
-	raw, err := h.rpc.call(startCtx, "turn/start", map[string]any{
+	params := map[string]any{
 		"threadId": h.ref, "input": []inputText{{Type: "text", Text: input}},
-	}, func(message rpcMessage) error {
+	}
+	if h.effort != "" {
+		params["effort"] = h.effort
+	}
+	raw, err := h.rpc.call(startCtx, "turn/start", params, func(message rpcMessage) error {
 		earlyStart := message.Method == "turn/started"
 		if !earlyStart && !projectedMethod(message.Method) && message.Method != requestResolved {
 			return nil

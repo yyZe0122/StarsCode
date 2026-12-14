@@ -78,7 +78,7 @@ func (p *modelConfiguredProvider) apply(request providerapi.CompletionRequest) p
 		value := *p.temperature
 		request.Temperature = &value
 	}
-	if strings.TrimSpace(request.ReasoningEffort) == "" {
+	if !request.ReasoningEffortSet && strings.TrimSpace(request.ReasoningEffort) == "" {
 		request.ReasoningEffort = p.reasoningEffort
 	}
 	return request

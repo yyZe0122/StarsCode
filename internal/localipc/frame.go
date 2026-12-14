@@ -254,7 +254,7 @@ func checkRequestParams(method string, params any) error {
 					return err
 				}
 			}
-			return checkFrameStrings(p.Workspace, string(p.Ref.Scope), p.Ref.WorkflowID, p.Ref.Revision, p.Input)
+			return checkFrameStrings(p.Workspace, string(p.Ref.Scope), p.Ref.WorkflowID, p.Ref.Revision, p.Input, p.MainModel)
 		})
 	case WorkflowDecide:
 		return checkTypedRequestParams(params, func(p WorkflowDecideParams) error {
@@ -297,11 +297,23 @@ func checkRequestParams(method string, params any) error {
 		return checkTypedRequestParams(params, func(p ProviderModelsDiscoverParams) error {
 			return checkFrameStrings(p.ProviderID, p.ExpectedRevision)
 		})
+	case PresetModelsDiscover:
+		return checkTypedRequestParams(params, func(p PresetModelsDiscoverParams) error {
+			return checkFrameStrings(p.PresetID, p.APIKey)
+		})
 	case ModelMetadataRefresh:
 		return checkTypedRequestParams(params, func(ModelMetadataRefreshParams) error { return nil })
 	case OfficialCLICheck:
 		return checkTypedRequestParams(params, func(p OfficialCLICheckParams) error {
 			return checkFrameStrings(p.ProviderID, p.ExpectedRevision)
+		})
+	case OfficialSetupCheck:
+		return checkTypedRequestParams(params, func(p OfficialSetupCheckParams) error {
+			return checkFrameStrings(p.Product)
+		})
+	case OfficialModelsDiscover:
+		return checkTypedRequestParams(params, func(p OfficialModelsDiscoverParams) error {
+			return checkFrameStrings(p.Product, p.InstallationID, p.ProviderID, p.ExpectedRevision)
 		})
 	case LatestRoot:
 		return checkTypedRequestParams(params, func(p LatestRootParams) error { return checkFrameStrings(p.Workspace) })
@@ -316,6 +328,10 @@ func checkRequestParams(method string, params any) error {
 	case ListSessions:
 		return checkTypedRequestParams(params, func(p ListSessionsParams) error {
 			return checkFrameStrings(p.Workspace, p.AfterID)
+		})
+	case WorkspaceDiff:
+		return checkTypedRequestParams(params, func(p WorkspaceDiffParams) error {
+			return checkFrameStrings(p.Workspace, p.EntryID)
 		})
 	case RootHistory:
 		return checkTypedRequestParams(params, func(p RootHistoryParams) error {
@@ -512,6 +528,16 @@ func checkResultValue(value any) error {
 		if v != nil {
 			return checkResultValue(*v)
 		}
+	case PresetModelsDiscoverResult:
+		r := v.PresetModelsDiscover
+		if err := checkFrameStrings(r.IDs...); err != nil {
+			return err
+		}
+		return checkFrameStrings(r.PresetID, r.CheckedAt, r.State, r.Reason)
+	case *PresetModelsDiscoverResult:
+		if v != nil {
+			return checkResultValue(*v)
+		}
 	case ModelMetadataRefreshResult:
 		r := v.ModelMetadataRefresh
 		return checkFrameStrings(r.CheckedAt, r.Cache, r.EffectiveFor, r.Reason)
@@ -524,6 +550,22 @@ func checkResultValue(value any) error {
 		return checkFrameStrings(r.ProviderID, r.SavedRevision, r.CheckedAt, r.Product, r.VerifiedVersion,
 			r.Compatibility, r.Local.State, r.Local.Version, r.Local.SHA256, r.Upstream.State, r.Upstream.Version, r.Upstream.Reason)
 	case *OfficialCLICheckResult:
+		if v != nil {
+			return checkResultValue(*v)
+		}
+	case OfficialSetupCheckResult:
+		r := v.OfficialSetupCheck
+		return checkFrameStrings(r.Product, r.CheckedAt, r.Local.State, r.Local.Version, r.Local.SHA256, r.VerifiedVersion, r.Policy)
+	case *OfficialSetupCheckResult:
+		if v != nil {
+			return checkResultValue(*v)
+		}
+	case OfficialModelsDiscoverResult:
+		if !v.OfficialModelsDiscover.Valid() {
+			return errInspectionResult
+		}
+		return nil
+	case *OfficialModelsDiscoverResult:
 		if v != nil {
 			return checkResultValue(*v)
 		}
@@ -636,6 +678,12 @@ func checkResultValue(value any) error {
 	case ListSessionsResult:
 		return v.validate()
 	case *ListSessionsResult:
+		if v != nil {
+			return checkResultValue(*v)
+		}
+	case WorkspaceDiffResult:
+		return v.WorkspaceDiff.validate()
+	case *WorkspaceDiffResult:
 		if v != nil {
 			return checkResultValue(*v)
 		}
@@ -784,7 +832,11 @@ func decodeWireFrame(payload []byte, mode requestParamsMode) (Frame, error) {
 		}
 		return decodeWorkflowDelta(fields)
 	case "event":
-		return decodeEvent(fields)
+		frame, err := decodeEvent(fields)
+		if event, ok := frame.(Event); ok && event.Event.Candidate != nil && frameBytes+maxRequestID-len(event.SubscriptionID) > MaxPayloadBytes {
+			return nil, ErrFrameSize
+		}
+		return frame, err
 	default:
 		return nil, fmt.Errorf("localipc: unknown frame kind %q", kind)
 	}

@@ -13,7 +13,7 @@ import (
 
 	"github.com/yyZe0122/starscode/v2/internal/diagnostics"
 	"github.com/yyZe0122/starscode/v2/internal/driver"
-	"github.com/yyZe0122/starscode/v2/internal/driver/claude"
+	"github.com/yyZe0122/starscode/v2/internal/driver/antigravity"
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
 	"github.com/yyZe0122/starscode/v2/internal/platform/agentenv"
 	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
@@ -22,12 +22,13 @@ import (
 func (c *Core) catalogSource(view string) (providerconfig.CatalogData, string, string, error) {
 	c.configMu.Lock()
 	defer c.configMu.Unlock()
-	if view == "running" && c.snapshot != nil {
-		return c.snapshot.Catalog(), "running", c.runtimeRevision, nil
-	}
 	in, err := c.readConfigInputs()
 	if err != nil {
 		return providerconfig.CatalogData{}, "", "", configFailure(err)
+	}
+	revision := in.Revision(c.configKey[:])
+	if view == "running" && c.runtimeRevision == revision && in.ReferencesCurrent(c.snapshot) {
+		return c.snapshot.Catalog(), "running", revision, nil
 	}
 	data, err := in.Catalog()
 	if err != nil {
@@ -37,7 +38,7 @@ func (c *Core) catalogSource(view string) (providerconfig.CatalogData, string, s
 	if view == "running" {
 		basis = "prospective"
 	}
-	return data, basis, in.Revision(c.configKey[:]), nil
+	return data, basis, revision, nil
 }
 
 func (c *Core) ConfigCatalog(p localipc.ConfigCatalogParams) (result localipc.ConfigCatalogResult, err error) {
@@ -105,7 +106,8 @@ func blocked(reason string) localipc.Capability {
 func (c *Core) catalogCapabilities(data providerconfig.CatalogData, inst providerconfig.CatalogInstance, key string) localipc.CatalogCapabilities {
 	a, known := c.drivers.lookup(inst.Driver)
 	caps := a.caps
-	var profileMissing, requiresEmptyRules bool
+	var profileMissing bool
+	requiresEmptyRules := inst.Driver == antigravity.ID
 	if inst.Driver == providerconfig.ACPDriver {
 		profile, ok := agentenv.DescribeACPProfile(inst.Profile)
 		profileMissing = !ok
@@ -146,7 +148,7 @@ func (c *Core) catalogCapabilities(data providerconfig.CatalogData, inst provide
 		if profileMissing {
 			return blocked("acp_profile_required")
 		}
-		if inst.Driver == claude.ID && key != "" && !claude.ValidModelID(key) {
+		if key != "" && !validDriverModelID(inst.Driver, key) {
 			return blocked("invalid_selection")
 		}
 		return localipc.Capability{State: "allowed", Reason: "supported"}
@@ -157,7 +159,9 @@ func (c *Core) catalogCapabilities(data providerconfig.CatalogData, inst provide
 	if requiresEmptyRules && root.State == "allowed" {
 		out.Root = localipc.Capability{State: "conditional", Reason: "empty_rules_required"}
 		out.Resume = out.Root
-		out.Resume.Conditions = []string{"verified_rule_free_session"}
+		if inst.Driver == providerconfig.ACPDriver {
+			out.Resume.Conditions = []string{"verified_rule_free_session"}
+		}
 	}
 	if !caps.NativeResume {
 		out.Resume = blocked("resume_unsupported")

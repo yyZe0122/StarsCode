@@ -34,14 +34,16 @@ func Check(ctx context.Context, product string, checkUpstream bool, transport ht
 	if err := ctx.Err(); err != nil {
 		return Upstream{}, err
 	}
-	var endpoint, tagPrefix string
+	var endpoint string
 	switch product {
 	case providerconfig.CodexDriver:
-		endpoint, tagPrefix = "https://api.github.com/repos/openai/codex/releases/latest", "rust-v"
+		endpoint = "https://api.github.com/repos/openai/codex/releases/latest"
 	case providerconfig.ClaudeDriver:
 		endpoint = "https://registry.npmjs.org/@anthropic-ai%2Fclaude-code/latest"
 	case providerconfig.KimiCodeACPProfile:
-		endpoint, tagPrefix = "https://api.github.com/repos/MoonshotAI/kimi-code/releases/latest", "@moonshot-ai/kimi-code@"
+		endpoint = "https://api.github.com/repos/MoonshotAI/kimi-code/releases/latest"
+	case providerconfig.AntigravityDriver:
+		endpoint = "https://api.github.com/repos/google-antigravity/antigravity-cli/releases/latest"
 	default:
 		return Upstream{State: "unsupported"}, nil
 	}
@@ -51,7 +53,7 @@ func Check(ctx context.Context, product string, checkUpstream bool, transport ht
 
 	requestCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	version, reason := fetch(requestCtx, endpoint, tagPrefix, transport)
+	version, reason := fetch(requestCtx, endpoint, product, transport)
 	if requestCtx.Err() != nil {
 		reason = "deadline_exceeded"
 	}
@@ -65,7 +67,7 @@ func Check(ctx context.Context, product string, checkUpstream bool, transport ht
 	return Upstream{State: "available", Version: version, CheckedAt: at}, nil
 }
 
-func fetch(ctx context.Context, endpoint, tagPrefix string, transport http.RoundTripper) (version, reason string) {
+func fetch(ctx context.Context, endpoint, product string, transport http.RoundTripper) (version, reason string) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return "", unavailable
@@ -121,7 +123,7 @@ func fetch(ctx context.Context, endpoint, tagPrefix string, transport http.Round
 	if err != nil {
 		return "", failure(err, invalidResponse)
 	}
-	return releaseVersion(raw, tagPrefix)
+	return releaseVersion(raw, product)
 }
 
 func failure(err error, fallback string) string {
@@ -131,18 +133,29 @@ func failure(err error, fallback string) string {
 	return fallback
 }
 
-func releaseVersion(raw []byte, tagPrefix string) (version, reason string) {
+func releaseVersion(raw []byte, product string) (version, reason string) {
 	// Use the strict object decoder so duplicate flags or tags cannot hide a mismatch.
 	var fields providerconfig.Fields
 	if fields.UnmarshalJSON(raw) != nil {
 		return "", invalidResponse
 	}
-	if tagPrefix == "" {
+	if product == providerconfig.ClaudeDriver {
 		if fields["name"] != "@anthropic-ai/claude-code" {
 			return "", invalidResponse
 		}
 		version, _ = fields["version"].(string)
 	} else {
+		var tagPrefix string
+		switch product {
+		case providerconfig.CodexDriver:
+			tagPrefix = "rust-v"
+		case providerconfig.KimiCodeACPProfile:
+			tagPrefix = "@moonshot-ai/kimi-code@"
+		case providerconfig.AntigravityDriver:
+			// The release tag is the bare version.
+		default:
+			return "", invalidResponse
+		}
 		tag, _ := fields["tag_name"].(string)
 		var ok bool
 		version, ok = strings.CutPrefix(tag, tagPrefix)

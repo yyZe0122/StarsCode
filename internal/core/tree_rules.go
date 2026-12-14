@@ -237,6 +237,16 @@ func (s *treeState) checkRulesReceipt(row rulesReceiptRecord) error {
 	return errors.New("rules receipt does not match an active, unapplied start")
 }
 
+func (s *treeState) endRuleStart(runID, taskID string) {
+	starts := s.ruleStarts[runID]
+	for i, start := range slices.Backward(starts) {
+		if start.taskID == taskID {
+			starts[i].ended = true
+			return
+		}
+	}
+}
+
 func (s *treeState) rulesReady(taskID string) bool {
 	for _, start := range slices.Backward(s.ruleStarts[s.active]) {
 		if start.taskID == taskID {

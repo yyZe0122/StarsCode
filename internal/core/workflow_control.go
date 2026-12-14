@@ -32,8 +32,9 @@ func (c *Core) WorkflowDecide(p localipc.WorkflowDecideParams) error {
 	if p.Action == "terminate" {
 		return c.commitWorkflowEnd(p.Workspace, p.TreeID, workflowTerminatedRecord{Control: control})
 	}
+	// A decision starts a new run under the deciding connection's grant.
 	_, err := c.startTurn(localipc.StartTurnParams{Workspace: p.Workspace, SessionID: &p.TreeID},
-		&workflowTurn{control: &control, controlInput: a.Input})
+		&workflowTurn{access: profileAccess{noCandidates: p.NoProfileCandidates, noAntigravity: true}, control: &control, controlInput: a.Input})
 	return workflowControlResult(err)
 }
 
@@ -74,6 +75,9 @@ func (c *Core) commitWorkflowEnd(workspace, treeID string, row any) error {
 		if s.workflow == nil {
 			return errNotFound
 		}
+		if s.rootEvidence().Identity == "" {
+			return errBindingMissing
+		}
 		typ := workflowTerminated
 		if finish, ok := row.(finishRecord); ok {
 			if s.instance == c.instance || s.active != finish.RunID {
@@ -83,6 +87,13 @@ func (c *Core) commitWorkflowEnd(workspace, treeID string, row any) error {
 		}
 		if _, err := s.projectWorkflow(s.view.Seq+1, row); err != nil {
 			return errWorkflowDecisionConflict
+		}
+		snapshot, _ := c.preflightSnapshot()
+		if snapshot == nil {
+			return localipc.CommandError("config_error")
+		}
+		if err := c.verifyRoot(snapshot, s); err != nil {
+			return err
 		}
 		return c.commit(c.life, t, typ, row)
 	})

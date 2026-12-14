@@ -22,7 +22,7 @@ func (c *Core) recordReclaim(id, scope string, cleanupFailed bool) {
 	}
 	attrs := diagnostics.Attrs{ReclaimScope: scope}
 	switch id {
-	case driver.NativeID, "codex", "claude", "acp":
+	case driver.NativeID, "codex", "claude", "acp", "antigravity":
 		attrs.Driver = id
 	}
 	level, result := diagnostics.Info, diagnostics.OK

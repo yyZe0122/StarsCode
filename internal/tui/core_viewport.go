@@ -61,6 +61,12 @@ func (m *coreModel) refreshOutputFrame() {
 	if m.truncated {
 		notices = append(notices, "事件历史已截断")
 	}
+	for _, candidate := range m.tasks.candidates {
+		if candidate.exhausted {
+			notices = append(notices, "子任务的角色候选模型已用尽 (profile_candidates_exhausted) · F5 查看详情")
+			break
+		}
+	}
 	if m.history.notice != "" {
 		notices = append(notices, cleanCoreText(m.history.notice))
 	}

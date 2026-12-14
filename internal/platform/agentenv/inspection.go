@@ -32,11 +32,16 @@ type LocalCLI struct {
 func (c LocalCLI) VerifiedVersion(claudeVersion string) string {
 	switch c.Product {
 	case providerconfig.CodexDriver:
+		if c.SHA256 == "match" && (c.Version == codexWindowsVersion || c.Version == codex1771Version) {
+			return c.Version
+		}
 		return CodexVersion
 	case providerconfig.ClaudeDriver:
 		return claudeVersion
 	case providerconfig.KimiCodeACPProfile:
 		return kimiCodeVersion
+	case providerconfig.AntigravityDriver:
+		return AntigravityVersion
 	}
 	return ""
 }
@@ -51,40 +56,72 @@ func ProbeExecutable(ctx context.Context, instance providerconfig.OfficialInstan
 	return probe, nil
 }
 
+type inspectionDirs struct {
+	config             string
+	system, workspaces []string
+}
+
+func inspectionDirectories(ctx context.Context, configDir string, workspaces []string) (inspectionDirs, error) {
+	var dirs inspectionDirs
+	var err error
+	if configDir != "" {
+		dirs.config, err = realDirectory(configDir)
+		if err != nil {
+			return dirs, err
+		}
+	}
+	dirs.system, err = resolvedSystemDirectories()
+	if err != nil {
+		return dirs, err
+	}
+	for _, workspace := range workspaces {
+		if err := ctx.Err(); err != nil {
+			return dirs, err
+		}
+		dir, err := realDirectory(workspace)
+		if err != nil {
+			return dirs, err
+		}
+		dirs.workspaces = append(dirs.workspaces, dir)
+	}
+	return dirs, nil
+}
+
+func (dirs inspectionDirs) blocked() []string {
+	blocked := append(dirs.system, dirs.workspaces...)
+	if dirs.config != "" {
+		blocked = append(blocked, filepath.Join(dirs.config, "platform", "v2", "auth"))
+	}
+	return blocked
+}
+
 func inspectLocation(ctx context.Context, instance providerconfig.OfficialInstance, configDir string, workspaces []string) (string, ExecutableProbe) {
-	var native func(string) error
 	switch instance.Driver() {
-	case providerconfig.CodexDriver, providerconfig.ClaudeDriver:
+	case providerconfig.CodexDriver, providerconfig.ClaudeDriver, providerconfig.AntigravityDriver:
 	case providerconfig.ACPDriver:
 		if instance.ACPProfile() != providerconfig.KimiCodeACPProfile {
 			return "", ExecutableProbe{"unsupported", "unsupported_profile"}
 		}
-		// Require a native image at lookup, leaving digest verification separate.
-		native = func(string) error { return nil }
 	default:
 		return "", ExecutableProbe{"unsupported", "unsupported_driver"}
 	}
 	unknown := ExecutableProbe{"unknown", "executable_unknown"}
-	if ctx.Err() != nil {
+	if ctx.Err() != nil || configDir == "" {
 		return "", unknown
 	}
-	config, err := realDirectory(configDir)
+	dirs, err := inspectionDirectories(ctx, configDir, workspaces)
 	if err != nil {
 		return "", unknown
 	}
-	blocked, err := resolvedSystemDirectories()
-	if err != nil {
-		return "", unknown
-	}
-	blocked = append(blocked, filepath.Join(config, "platform", "v2", "auth"))
-	for _, workspace := range workspaces {
-		dir, err := realDirectory(workspace)
-		if err != nil || ctx.Err() != nil {
+	blocked := dirs.blocked()
+	if instance.AuthMode() == "local" {
+		login, err := localProfile(instance)
+		if err != nil {
 			return "", unknown
 		}
-		blocked = append(blocked, dir)
+		blocked = append(blocked, login.root)
 	}
-	_, program, err := locateExecutableContext(ctx, instance.Executable(), blocked, native)
+	_, program, err := locateExecutable(ctx, instance, blocked, nil)
 	if err == nil {
 		return program, ExecutableProbe{State: "ok"}
 	}
@@ -102,12 +139,10 @@ func CheckLocalCLI(ctx context.Context, instance providerconfig.OfficialInstance
 	if err := ctx.Err(); err != nil {
 		return LocalCLI{}, err
 	}
-	local := LocalCLI{Product: instance.Driver(), State: probe.State, SHA256: "not_applicable", Reason: probe.Reason}
-	if local.Product == providerconfig.ACPDriver {
-		local.Product = instance.ACPProfile()
-		if local.Product == providerconfig.KimiCodeACPProfile {
-			local.SHA256 = "unknown"
-		}
+	local := LocalCLI{Product: officialProduct(instance), State: probe.State, SHA256: "not_applicable", Reason: probe.Reason}
+	reportDigest := local.Product == providerconfig.KimiCodeACPProfile || instance.AuthMode() == "local" && local.Product != ""
+	if reportDigest {
+		local.SHA256 = "unknown"
 	}
 	if probe.State != "ok" {
 		switch probe.Reason {
@@ -118,13 +153,14 @@ func CheckLocalCLI(ctx context.Context, instance providerconfig.OfficialInstance
 		}
 		return local, nil
 	}
-	if local.Product == providerconfig.KimiCodeACPProfile {
-		switch checkKimiCodeDigest(ctx, program) {
+	if reportDigest {
+		version, err := nativeVersion(ctx, local.Product, program)
+		switch err {
 		case nil:
-			local.State, local.Version, local.SHA256 = "detected", kimiCodeVersion, "match"
-		case errKimiMismatch:
+			local.State, local.Version, local.SHA256 = "detected", version, "match"
+		case errNativeMismatch:
 			local.State, local.SHA256, local.Reason = "unknown", "mismatch", "sha256_mismatch"
-		case errKimiPlatform:
+		case errNativePlatform:
 			local.State, local.SHA256, local.Reason = "unsupported", "unsupported_platform", "unsupported_platform"
 		default:
 			local.State, local.Reason = "unknown", "sha256_unknown"

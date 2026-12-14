@@ -206,7 +206,7 @@ func (m *coreModel) trimLiveOutput() {
 	end := first
 	for len(o.blocks)-end > 1 && (o.bytes > coreLiveTailBytes || len(o.blocks)-end > coreLiveTailBlocks) {
 		b := &o.blocks[end]
-		o.bytes -= len(b.tool) + len(b.text)
+		o.bytes -= len(b.tool) + len(b.text) + len(b.candidate)
 		if b.stream != nil {
 			o.bytes -= len(b.stream.raw) + b.stream.keptBytes
 		}

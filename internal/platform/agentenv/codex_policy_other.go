@@ -4,4 +4,4 @@ package agentenv
 
 import "context"
 
-func checkCodexManagedPreferences(context.Context) error { return nil }
+func checkCodexManagedPreferences(context.Context, func([]byte) error) error { return nil }

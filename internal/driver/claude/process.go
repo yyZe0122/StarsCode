@@ -216,10 +216,14 @@ func (h *Handle) readStdout(binding chan<- streamFrame, bound <-chan struct{}) {
 	r := bufio.NewReaderSize(h.process.Stdout, maxProtocolLine)
 	controlIDs := make(map[string]bool)
 	mcpIDs := make(map[[sha256.Size]byte]bool)
+	fallbacks := make(map[string]bool)
 	var turnStarted bool
 read:
 	for {
 		line, readErr := r.ReadSlice('\n')
+		// Decoding and dispatch may straddle delivery. A frame received
+		// before the input was written cannot become fresh while it waits.
+		userComplete := h.userComplete.Load()
 		receivedAt := time.Now()
 		handoffReady := h.handoffReady.Load()
 		frame, err := h.decodeFrame(line, readErr)
@@ -263,6 +267,7 @@ read:
 			continue
 		}
 		user := h.turnUser.Load()
+		fresh := user != nil && !h.resuming && !user.ClientComposed && userComplete
 		switch frame.Type {
 		case "control_request", "control_cancel_request":
 			if frame.Type == "control_cancel_request" && user != nil &&
@@ -273,7 +278,7 @@ read:
 				h.failStream(errControlRequest)
 				break read
 			}
-			if !turnStarted && (user == nil || h.resuming || user.ClientComposed || !h.userComplete.Load()) {
+			if !turnStarted && !fresh {
 				if frame.Type == "control_cancel_request" {
 					continue
 				}
@@ -291,7 +296,29 @@ read:
 				continue
 			}
 		case "system":
-			if !turnStarted || !frame.rootOf(h.ref) || frame.Subtype != "init" {
+			if !frame.rootOf(h.ref) {
+				continue
+			}
+			switch frame.Subtype {
+			case "init":
+				if !turnStarted {
+					continue
+				}
+			case "model_refusal_fallback":
+				// Like fresh output, a notice may precede a late echo. Never
+				// let a notice open the replay gate for resume or handoff.
+				if !turnStarted && !fresh ||
+					frame.IsReplay || !ValidSessionID(frame.UUID) || !frame.belongsToUser(user.UUID) ||
+					frame.UserUUID != "" && frame.UserUUID != user.UUID {
+					continue
+				}
+				scope := fallbackScope(line)
+				if scope == "" || fallbacks[scope] {
+					continue
+				}
+				fallbacks[scope] = true
+				frame = streamFrame{Type: "system", fallbackScope: scope}
+			default:
 				continue
 			}
 		case "stream_event", "assistant", "result", "user":
@@ -303,7 +330,7 @@ read:
 				switch {
 				case frame.replays(user):
 					turnStarted = true
-				case !h.resuming && !user.ClientComposed && h.userComplete.Load() && frame.Type != "user":
+				case fresh && frame.Type != "user":
 					// Fresh sessions can stream ahead of their replay.
 					turnStarted = true
 				case user.ClientComposed && frame.Type != "user":
@@ -354,6 +381,11 @@ func (h *Handle) decodeFrame(line []byte, err error) (frame streamFrame, _ error
 	case err != nil:
 		return frame, errors.New("could not read Claude Code stdout")
 	case !utf8.Valid(line) || json.Unmarshal(line, &frame) != nil || frame.Type == "":
+		// A type mismatch in optional notice metadata (e.g. uuid) is
+		// ignorable. Invalid JSON or UTF-8 never populates the envelope.
+		if frame.Type == "system" && frame.Subtype == "model_refusal_fallback" {
+			return streamFrame{Type: "system"}, nil
+		}
 		return frame, errors.New("invalid Claude Code stdout frame")
 	default:
 		return frame, nil

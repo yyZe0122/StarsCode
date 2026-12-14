@@ -10,10 +10,11 @@ import (
 )
 
 type coreTreeSync struct {
-	treeSeq int64 // last sequence affecting the task tree or pending items
-	needed  bool
-	query   *coreTreeQuery
-	ahead   *localipc.RootViewSnapshot
+	treeSeq   int64 // last sequence affecting the task tree or pending items
+	needed    bool
+	selection bool // a root switch needs the complete binding at or after treeSeq
+	query     *coreTreeQuery
+	ahead     *localipc.RootViewSnapshot
 }
 
 type coreTreeQuery struct {
@@ -69,7 +70,7 @@ func (m *coreModel) applyTreeReply(msg coreTreeReply) tea.Cmd {
 		return nil
 	}
 	root := msg.root
-	if root.TreeID != q.turn.TreeID || root.RunID != q.turn.RunID {
+	if root.TreeID != q.turn.TreeID || root.RunID != q.turn.RunID || s.selection && root.StartSeq != m.root.StartSeq {
 		s.needed = false
 		return nil
 	}
@@ -91,6 +92,13 @@ func (m *coreModel) applyTreeAtHead() bool {
 		return false
 	}
 	s.ahead, s.needed = nil, false
+	if s.selection {
+		m.root.Selection = root.Selection
+		if m.binding.runID == root.RunID {
+			m.binding.selection = root.Selection
+		}
+		s.selection = false
+	}
 	changed := !sameTaskEdges(m.root.TreeState, root.TreeState)
 	m.root.TreeState = root.TreeState
 	if changed {

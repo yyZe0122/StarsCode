@@ -200,7 +200,9 @@ func TestCLIHandshakeFreezesIPC16(t *testing.T) {
 				done <- runTurnCommand(ctx, "cancel", []string{fixtureTree, fixtureRun}, &out, io.Discard, open)
 			}()
 			frame, err := localipc.ReadFrame(peer)
-			wantHello := localipc.Hello{Major: 1, Minor: 6, Capabilities: wantCaps}
+			wantHello := localipc.Hello{Major: 1, Minor: 7, Capabilities: []string{
+				"human_interactions", "latest_root", "official_local_auth", "profile_model_candidates", "tree", "turn_rules", "turn_selection",
+			}}
 			if err != nil || !reflect.DeepEqual(frame, wantHello) {
 				t.Fatalf("CLI hello = %+v, %v, want %+v", frame, err, wantHello)
 			}
@@ -277,7 +279,8 @@ func TestCLIContinueUsesLatestRootWithoutSelectionOverrides(t *testing.T) {
 					if test.root.RootID != "" {
 						wantRoot = &test.root.RootID
 					}
-					want := localipc.StartTurnParams{Workspace: cwd, Input: "objective", SessionID: wantRoot}
+					// The peer grants neither profile candidates nor local auth for an implicit resume.
+					want := localipc.StartTurnParams{Workspace: cwd, Input: "objective", SessionID: wantRoot, NoAntigravity: wantRoot != nil, NoProfileCandidates: true}
 					if !reflect.DeepEqual(p, want) {
 						t.Errorf("start_turn params = %+v, want %+v", p, want)
 					}

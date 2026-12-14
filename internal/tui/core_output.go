@@ -27,6 +27,7 @@ type coreOutputBlock struct {
 	id               coreBlockID
 	lastSeq          int64
 	kind, tool, text string
+	candidate        string // plain text, separate from assistant content
 	sealed, expanded bool
 	dirty            bool
 	truncated        bool
@@ -140,27 +141,28 @@ func (m *coreModel) addReplyExcerpt() {
 }
 
 func (m *coreModel) addOutput(seq int64, kind, tool, text string, sealed bool) *coreOutputBlock {
+	return m.addBlock(seq, coreOutputBlock{kind: kind, tool: tool, text: text, sealed: sealed})
+}
+
+func (m *coreModel) addBlock(seq int64, b coreOutputBlock) *coreOutputBlock {
 	o := &m.output
-	streaming := kind == "delta" || kind == "thinking"
-	switch kind {
+	streaming := b.kind == "delta" || b.kind == "thinking"
+	switch b.kind {
 	case "run.started":
 		m.sealOutput()
-	case "tool_start", "tool_progress", "tool_end":
-		// Keep the dirty blocks contiguous when inserting a tool row.
+	case "tool_start", "tool_progress", "tool_end", driver.ModelFallback, localipc.CandidateSwitched:
+		// Keep the dirty blocks contiguous when inserting a non-streaming row.
 		if tail := o.tail(); tail != nil && tail.dirty {
 			m.paintTail()
 		}
 	}
-	b := coreOutputBlock{
-		id: coreBlockID{m.turnView().RunParams, seq}, lastSeq: seq,
-		kind: kind, tool: tool, text: text, sealed: sealed,
-	}
+	b.id, b.lastSeq = coreBlockID{m.turnView().RunParams, seq}, seq
 	if streaming {
 		b.stream = &coreTextStream{}
 	} else {
 		b.layout(m.width, &m.paintStats)
 	}
-	o.bytes += len(text) + len(tool)
+	o.bytes += len(b.text) + len(b.tool) + len(b.candidate)
 	o.blocks = append(o.blocks, b)
 	o.indexFrom(len(o.blocks) - 1)
 	if m.panelMode == coreOutputPanel && o.focus == (coreBlockID{}) && o.tail().foldable() {
@@ -234,6 +236,10 @@ func (m *coreModel) projectRootOutput(seq int64, event driver.Event) bool {
 	case "assistant_end":
 		m.sealOutput()
 		o.ended = true
+	case driver.ModelFallback:
+		if event.IsModelFallback() {
+			m.addOutput(seq, event.Type, "", event.Text, true)
+		}
 	case "tool_start", "tool_progress", "tool_end":
 		if event.Tool == "ask_user" {
 			event.Text = ""
@@ -389,6 +395,16 @@ func (b *coreOutputBlock) layout(width int, stats *corePaintStats) {
 	}
 	body := cleanCoreText(b.text)
 	switch b.kind {
+	case driver.ModelFallback:
+		switch b.text {
+		case "session":
+			body = "Claude Code 会话发生过模型回退。StarsCode 保留原模型选择。"
+		case "local":
+			body = "Claude Code 局部回复发生过模型回退。StarsCode 保留原模型选择。"
+		default:
+			b.lines = nil
+			return
+		}
 	case "excerpt":
 		body = "历史节选\n" + body
 		if b.truncated {
@@ -410,6 +426,12 @@ func (b *coreOutputBlock) layout(width int, stats *corePaintStats) {
 		body = "轮次 " + b.id.RunID
 	case "run.finished":
 		body = "轮次 · " + body
+	}
+	if b.candidate != "" {
+		if body != "" {
+			body += "\n"
+		}
+		body += b.candidate
 	}
 	b.lines = coreWrappedLines(body, width)
 }

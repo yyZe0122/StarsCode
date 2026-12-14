@@ -234,6 +234,10 @@ func (v workflowSnapshot) pending(a workflow.Actions, remaining int) *localipc.W
 		Kind: "needs_decision", PendingID: v.PendingID(), RunID: v.Nodes[v.Graph.StarID()].RunID,
 		Reason: d.Reason, NodeID: d.NodeID, EdgeID: d.EdgeID, AttemptNo: d.AttemptNo, ReviewSeq: d.ReviewSeq,
 	}
+	if workflow.IsResumeRejection(d.Reason) {
+		p.Actions = []string{"continue", "terminate"}
+		return p
+	}
 	control := workflow.Control{PendingID: p.PendingID, ExpectedStateSeq: v.StateSeq, Action: "continue"}
 	_, err := v.ControlAttempt(control)
 	if err == nil {

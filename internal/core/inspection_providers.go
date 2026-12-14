@@ -86,25 +86,55 @@ func (c *Core) ProviderModelsDiscover(ctx context.Context, p localipc.ProviderMo
 	if err != nil {
 		return result, i.providerFailure(err)
 	}
+	models, err := i.discoverModels(target.HTTP, &diag)
+	if err != nil {
+		return result, err
+	}
+	result.ProviderModelsDiscover = localipc.ProviderModelsDiscoverReport{
+		InspectionSource: i.providerSource(revision), State: models.State, IDs: models.IDs,
+	}
+	return result, nil
+}
+
+func (c *Core) PresetModelsDiscover(ctx context.Context, p localipc.PresetModelsDiscoverParams) (result localipc.PresetModelsDiscoverResult, err error) {
+	target, ok := providerconfig.ModelListPreset(p.PresetID)
+	if !ok || !providerconfig.ValidPresetAPIKey(p.APIKey) {
+		return result, localipc.CommandError("protocol_error")
+	}
+	var diag inspectionDiagnostic
+	i, err := c.beginInspection(ctx, "preset/"+p.PresetID, p.TimeoutMS)
+	defer func() { c.finishInspection(i, diagnostics.PresetModelsDiscover, diag, err) }()
+	if err != nil {
+		return result, err
+	}
+	target.APIKey = p.APIKey
+	models, err := i.discoverModels(&target, &diag)
+	if err != nil {
+		return result, err
+	}
+	result.PresetModelsDiscover = localipc.PresetModelsDiscoverReport{
+		PresetID: p.PresetID, CheckedAt: providerCheckedAt(), State: models.State, IDs: models.IDs,
+	}
+	return result, nil
+}
+
+func (i *inspection) discoverModels(target *providerconfig.Resolved, diag *inspectionDiagnostic) (providers.ModelDiscovery, error) {
 	models := providers.ModelDiscovery{State: "unsupported", IDs: []string{}}
-	if target.HTTP != nil {
-		list, err := providers.NewModelList(*target.HTTP, nil)
+	if target != nil {
+		list, err := providers.NewModelList(*target, nil)
 		if err != nil {
-			return result, i.providerFailure(err)
+			return providers.ModelDiscovery{}, i.providerFailure(err)
 		}
 		models, err = list.Discover(i.ctx)
 		if err != nil {
-			return result, i.providerFailure(err)
+			return providers.ModelDiscovery{}, i.providerFailure(err)
 		}
 	}
 	diag.result, diag.count = diagnostics.OK, new(int64(len(models.IDs)))
 	if models.State == "unsupported" {
 		diag.result = "unsupported"
 	}
-	result.ProviderModelsDiscover = localipc.ProviderModelsDiscoverReport{
-		InspectionSource: i.providerSource(revision), State: models.State, IDs: models.IDs,
-	}
-	return result, nil
+	return models, nil
 }
 
 func providerCheckedAt() string { return time.Now().UTC().Format(time.RFC3339Nano) }

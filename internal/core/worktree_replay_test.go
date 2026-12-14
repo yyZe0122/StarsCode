@@ -85,44 +85,53 @@ func TestWorktreeMixedHistoryRejectsCorruptProjectionAndDoesNotTouchGit(t *testi
 		t.Fatal(err)
 	}
 	store := nativeV2Store(t, config)
-	item, err := store.Create(t.Context(), session.Session{Workspace: path, Model: "test/model", Mode: session.Agent, Kind: driver.RoleGeneral})
+	oldRoot, err := store.Create(t.Context(), session.Session{Workspace: path, Model: "test/model", Mode: session.Agent, Kind: driver.RoleGeneral})
 	if err != nil {
 		t.Fatal(err)
 	}
 	legacyChild := session.NewID()
 	if _, err := store.CreateChild(t.Context(), legacyChild, session.Session{
-		ParentID: item.ID, Workspace: path, Model: "test/model", Mode: session.Agent, Kind: driver.RoleGeneral,
+		ParentID: oldRoot.ID, Workspace: path, Model: "test/model", Mode: session.Agent, Kind: driver.RoleGeneral,
 	}); err != nil {
 		t.Fatal(err)
 	}
 	unrecordedChild := session.NewID()
 	if _, err := store.CreateChild(t.Context(), unrecordedChild, session.Session{
-		ParentID: item.ID, Workspace: path, Model: "test/old-model", Mode: session.Plan, Kind: driver.RoleGeneral,
+		ParentID: oldRoot.ID, Workspace: path, Model: "test/old-model", Mode: session.Plan, Kind: driver.RoleGeneral,
 	}); err != nil {
 		t.Fatal(err)
 	}
 	log := worktreeFixtureLog(t, config)
-	oldRun := appendWorktreePrefix(t, log, item.ID, path, identity, unrecordedChild, legacyChild)
+	oldRun := appendWorktreePrefix(t, log, oldRoot.ID, path, identity, unrecordedChild, legacyChild)
+	var sharedChild, planChild string
+	boundReady := make(chan struct{})
 	server := worktreeProvider(t, func(w http.ResponseWriter, _ *http.Request, req selectionWireRequest, input string, last providerapi.Message) {
+		select {
+		case <-boundReady:
+		default:
+			t.Error("read-only history reached the provider")
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
 		if input == "upgrade" && last.Role == providerapi.RoleUser {
 			writeSelectionReply(w, "", worktreeTask("isolated", `{"prompt":"isolated","worktree":true,"independent":true}`),
-				worktreeTask("legacy", fmt.Sprintf(`{"prompt":"legacy","task_id":%q,"independent":true}`, legacyChild)),
-				worktreeTask("unrecorded", fmt.Sprintf(`{"prompt":"unrecorded","task_id":%q}`, unrecordedChild)))
+				worktreeTask("shared", fmt.Sprintf(`{"prompt":"shared","task_id":%q,"independent":true}`, sharedChild)),
+				worktreeTask("plan", fmt.Sprintf(`{"prompt":"plan","task_id":%q}`, planChild)))
 			return
 		}
 		if input == "isolated" && last.Role == providerapi.RoleUser {
-			writeSelectionReply(w, "", worktreeTask("wrong-parent", fmt.Sprintf(`{"prompt":"must not run","task_id":%q}`, unrecordedChild)))
+			writeSelectionReply(w, "", worktreeTask("wrong-parent", fmt.Sprintf(`{"prompt":"must not run","task_id":%q}`, planChild)))
 			return
 		}
-		if input == "legacy" && (!hasSchedulerTool(req, "shell") || !strings.Contains(req.Messages[1].Content, "Workspace: "+path)) {
-			t.Errorf("legacy child did not keep the shared execution context: %+v", req)
+		if input == "shared" && (!hasSchedulerTool(req, "shell") || !strings.Contains(req.Messages[1].Content, "Workspace: "+path)) {
+			t.Errorf("child did not keep the shared execution context: %+v", req)
 		}
-		if input == "unrecorded" && (hasSchedulerTool(req, "task") || hasSchedulerTool(req, "write") || hasSchedulerTool(req, "shell") ||
+		if input == "plan" && (hasSchedulerTool(req, "task") || hasSchedulerTool(req, "write") || hasSchedulerTool(req, "shell") ||
 			!strings.Contains(req.Messages[1].Content, "Workspace: "+path) || !strings.Contains(req.Messages[1].Content, "Model: test/old-model\nMode: plan.\nRole: general.")) {
-			t.Errorf("unrecorded legacy child did not restore its private session binding: %+v", req)
+			t.Errorf("plan child did not keep its model and permissions: %+v", req)
 		}
 		if input == "must not run" {
-			t.Error("a different parent resumed the unrecorded child")
+			t.Error("a different parent resumed the plan child")
 		}
 		writeSelectionReply(w, input+" done")
 	})
@@ -130,25 +139,59 @@ func TestWorktreeMixedHistoryRejectsCorruptProjectionAndDoesNotTouchGit(t *testi
 	configPath := filepath.Join(config, "agent.json")
 	writeWorktreeFixture(t, configPath, strings.Replace(worktreeFile(t, configPath), `"models":{"model":{}}`, `"models":{"model":{},"old-model":{}}`, 1))
 	c, l := startWorktreeFixtureCore(t, config, log, worktreeTestHooks{systemDirectories: worktreeTestDirectories})
-	requireStatus(t, c, localipc.RunParams{TreeID: item.ID, RunID: oldRun}, completed)
-	_, prefix, _ := worktreeProjection(t, c, item.ID)
-	if old := prefix[unrecordedChild]; old.parent != item.ID || !old.started || old.selection != (driver.Selection{}) {
+	requireStatus(t, c, localipc.RunParams{TreeID: oldRoot.ID, RunID: oldRun}, completed)
+	_, prefix, _ := worktreeProjection(t, c, oldRoot.ID)
+	if old := prefix[unrecordedChild]; old.parent != oldRoot.ID || !old.started || old.selection != (driver.Selection{}) {
 		t.Fatalf("M1.3 child fixture projected a recorded selection: %+v", old)
 	}
-	run := worktreeStart(t, c, repo, "upgrade", &item.ID)
+	before := readTree(t, log, oldRoot.ID)
+	_, err = c.StartTurn(localipc.StartTurnParams{Workspace: repo, Input: "upgrade", SessionID: &oldRoot.ID})
+	requireCode(t, err, errBindingMissing)
+	if c.snapshot != nil || len(c.workspaces) != 0 || !reflect.DeepEqual(before, readTree(t, log, oldRoot.ID)) {
+		t.Fatal("legacy history was rebound or initialized inference")
+	}
+
+	seed, _, calls := startTaskTreeCore(t, config, log, store)
+	bound, parent, finish := startTaskTreeRun(t, seed, calls, localipc.StartTurnParams{Workspace: repo})
+	seedChild := func(spec NodeSpec) string {
+		t.Helper()
+		child, stop := startHostedCall(t, parent.ctx, parent.tasks, spec)
+		defer stop()
+		s := child.node.Selection
+		if _, err := store.CreateChild(t.Context(), child.node.TaskID, session.Session{
+			ParentID: bound.TreeID, Workspace: path, Mode: session.Mode(s.Mode), Model: s.Model, Kind: s.Role,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return child.node.TaskID
+	}
+	shared := taskSpec(driver.NativeID, driver.Agent)
+	shared.Permission = new(driver.FileWrite | driver.Shell)
+	sharedChild = seedChild(shared)
+	plan := taskSpec(driver.NativeID, driver.Plan)
+	plan.Selection.Model, plan.Permission = "test/old-model", new(driver.Permission(0))
+	planChild = seedChild(plan)
+	finish()
+	waitTaskLease(t, seed, bound)
+	requireStatus(t, seed, localipc.RunParams(bound), completed)
+	if err := seed.Close(); err != nil {
+		t.Fatal(err)
+	}
+	close(boundReady)
+	run := worktreeStart(t, c, repo, "upgrade", &bound.TreeID)
 	awaitTurn(t, l, run, completed)
-	view, nodes, version := worktreeProjection(t, c, item.ID)
-	_, retained := worktreeRows(t, log, item.ID)
-	results := worktreeResults(t, store, item.ID)
-	if version != 1 || len(retained) != 1 || len(nodes) != 4 || nodes[legacyChild].worktreeOwner != "" ||
-		nodes[retained[0].TaskID].retained != retained[0] || nodes[unrecordedChild].selection.Permission != 0 ||
-		!strings.Contains(results["legacy"], "legacy done") || !strings.Contains(results["unrecorded"], "unrecorded done") {
+	view, nodes, version := worktreeProjection(t, c, bound.TreeID)
+	_, retained := worktreeRows(t, log, bound.TreeID)
+	results := worktreeResults(t, store, bound.TreeID)
+	if version != 1 || len(retained) != 1 || len(nodes) != 4 || nodes[sharedChild].worktreeOwner != "" ||
+		nodes[retained[0].TaskID].retained != retained[0] || nodes[planChild].selection.Permission != 0 ||
+		!strings.Contains(results["shared"], "shared done") || !strings.Contains(results["plan"], "plan done") {
 		t.Fatalf("mixed tree projection = %+v / %+v / %d", nodes, retained, version)
 	}
 	if got := worktreeResults(t, store, retained[0].TaskID)["wrong-parent"]; !strings.Contains(got, string(driver.TaskParentMismatch)) {
 		t.Fatalf("wrong-parent resume = %s", got)
 	}
-	rows := readTree(t, log, item.ID)
+	rows := readTree(t, log, bound.TreeID)
 	if err := c.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -158,7 +201,7 @@ func TestWorktreeMixedHistoryRejectsCorruptProjectionAndDoesNotTouchGit(t *testi
 	var gitCalls atomic.Int32
 	readonly := worktreeTestHooks{command: func(*exec.Cmd) { gitCalls.Add(1) }}
 	cold, listener := startWorktreeFixtureCore(t, config, log, readonly)
-	if actual, saved, v := worktreeProjection(t, cold, item.ID); !reflect.DeepEqual(view, actual) || !maps.Equal(nodes, saved) || v != version {
+	if actual, saved, v := worktreeProjection(t, cold, bound.TreeID); !reflect.DeepEqual(view, actual) || !maps.Equal(nodes, saved) || v != version {
 		t.Fatalf("cold replay changed the permanent worktree state: %+v / %+v / %d", actual, saved, v)
 	}
 	clientSide, serverSide := net.Pipe()
@@ -168,7 +211,7 @@ func TestWorktreeMixedHistoryRejectsCorruptProjectionAndDoesNotTouchGit(t *testi
 		t.Fatal(err)
 	}
 	defer old.Close()
-	if got := subscribeWire(t, old, "old-client", item.ID, 0); got.Mode != "snapshot" {
+	if got := subscribeWire(t, old, "old-client", bound.TreeID, 0); got.Mode != "snapshot" {
 		t.Fatalf("old client subscription = %+v", got)
 	}
 	if snap, ok := readWire(t, old).(localipc.Snapshot); !ok || snap.View.TreeID != view.TreeID || snap.View.Seq != view.Seq ||
@@ -186,7 +229,7 @@ func TestWorktreeMixedHistoryRejectsCorruptProjectionAndDoesNotTouchGit(t *testi
 	}
 	for _, bad := range []mutation{
 		{"key", worktreeAllocated, func(row map[string]any) { row["key"] = "../wrong" }},
-		{"parent", taskAdmitted, func(row map[string]any) { row["parent_task_id"] = legacyChild }},
+		{"parent", taskAdmitted, func(row map[string]any) { row["parent_task_id"] = sharedChild }},
 		{"oid", worktreeAllocated, func(row map[string]any) { row["oid"] = strings.Repeat("a", len(allocated.OID)) }},
 		{"version", runStarted, func(row map[string]any) { row["worktree_version"] = 2 }},
 		{"removed version", runStarted, func(row map[string]any) { delete(row, "worktree_version") }},
@@ -207,19 +250,19 @@ func TestWorktreeMixedHistoryRejectsCorruptProjectionAndDoesNotTouchGit(t *testi
 				matches := rec.Type == bad.kind && bytes.Contains(rec.Payload, []byte(run.RunID)) &&
 					(rec.Type != taskAdmitted || rec.Seq == allocated.AdmissionSeq)
 				if !matches {
-					if _, err := damaged.AppendEvent(t.Context(), item.ID, rec.Seq-1, rec.Type, rec.Payload); err != nil {
+					if _, err := damaged.AppendEvent(t.Context(), bound.TreeID, rec.Seq-1, rec.Type, rec.Payload); err != nil {
 						t.Fatal(err)
 					}
 					continue
 				}
 				expectSeq := rec.Seq - 1
 				if bad.change == nil {
-					if _, err := damaged.AppendEvent(t.Context(), item.ID, expectSeq, rec.Type, rec.Payload); err != nil {
+					if _, err := damaged.AppendEvent(t.Context(), bound.TreeID, expectSeq, rec.Type, rec.Payload); err != nil {
 						t.Fatal(err)
 					}
 					expectSeq++
 				}
-				before, beforeNodes, _ := worktreeProjection(t, hot, item.ID)
+				before, beforeNodes, _ := worktreeProjection(t, hot, bound.TreeID)
 				record := make(map[string]any)
 				if err := json.Unmarshal(rec.Payload, &record); err != nil {
 					t.Fatal(err)
@@ -236,31 +279,29 @@ func TestWorktreeMixedHistoryRejectsCorruptProjectionAndDoesNotTouchGit(t *testi
 					if err != nil {
 						t.Fatal(err)
 					}
-					entry := hot.tree(item.ID)
+					entry := hot.tree(bound.TreeID)
 					entry.mu.Lock()
 					preserve, err := hot.commitTreeRecord(t.Context(), entry, rec.Type, badRow, nil)
 					head := entry.state.view.Seq
 					entry.mu.Unlock()
 					hot.releaseTree(entry)
-					if !errors.Is(err, errStorage) || preserve || head != expectSeq || int64(len(readTree(t, damaged, item.ID))) != expectSeq {
+					if !errors.Is(err, errStorage) || preserve || head != expectSeq || int64(len(readTree(t, damaged, bound.TreeID))) != expectSeq {
 						t.Fatalf("hot commit published or misclassified an invalid allocation: preserve %t, head %d, error %v", preserve, head, err)
 					}
 				}
-				if _, err := damaged.AppendEvent(t.Context(), item.ID, expectSeq, rec.Type, raw); err != nil {
+				if _, err := damaged.AppendEvent(t.Context(), bound.TreeID, expectSeq, rec.Type, raw); err != nil {
 					t.Fatal(err)
 				}
-				// If the version was omitted, the newer task record supplies
-				// the evidence that this is not an M2.4 prefix.
 				if bad.name == "removed version" {
 					for _, tail := range rows[rec.Seq:allocated.AdmissionSeq] {
-						if _, err := damaged.AppendEvent(t.Context(), item.ID, tail.Seq-1, tail.Type, tail.Payload); err != nil {
+						if _, err := damaged.AppendEvent(t.Context(), bound.TreeID, tail.Seq-1, tail.Type, tail.Payload); err != nil {
 							t.Fatal(err)
 						}
 					}
 				}
 				newReader, _ := startWorktreeFixtureCore(t, config, damaged, readonly)
 				for _, reader := range []*Core{hot, newReader} {
-					entry := reader.tree(item.ID)
+					entry := reader.tree(bound.TreeID)
 					entry.mu.Lock()
 					_, err := reader.loadTree(entry)
 					seeded, state := entry.seeded, entry.state

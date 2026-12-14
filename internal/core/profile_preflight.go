@@ -28,6 +28,8 @@ func (c *Core) ProfilePreflight(ctx context.Context, params localipc.ProfilePref
 	// checkout reads only its project rules from that checkout.
 	rulesWorkspace := workspace
 	var parent childParent
+	var snapshot *providerconfig.Snapshot
+	basis := "running"
 	if a := params.Parent; a != nil {
 		ref := ParentRef{TreeID: a.TreeID, RunID: a.RunID, TaskID: a.TaskID, Seq: a.AdmissionSeq}
 		t := c.tree(ref.TreeID)
@@ -40,12 +42,21 @@ func (c *Core) ProfilePreflight(ctx context.Context, params localipc.ProfilePref
 		if err != nil {
 			return result, err
 		}
+		r := t.lease.Load()
+		snapshot = r.snapshot
+		params.NoProfileCandidates = params.NoProfileCandidates || r.profileAccess.noCandidates
+		params.NoAntigravity = params.NoAntigravity || r.profileAccess.noAntigravity
 	}
 	p, err := c.resolveProfile(ctx, workspace, params.Ref)
 	if err != nil {
 		return result, err
 	}
-	snapshot, basis := c.preflightSnapshot()
+	if err := localipc.CheckProfileAccess(p, params.NoProfileCandidates, params.NoAntigravity); err != nil {
+		return result, err
+	}
+	if params.Parent == nil {
+		snapshot, basis = c.preflightSnapshot()
+	}
 	result = localipc.ProfilePreflightResult{Ref: params.Ref, Basis: basis, PermissionCeiling: p.Permissions()}
 	if snapshot == nil {
 		result.State, result.Reason = "blocked", "config_error"
@@ -57,7 +68,7 @@ func (c *Core) ProfilePreflight(ctx context.Context, params localipc.ProfilePref
 	switch {
 	case params.Parent != nil:
 		var choice childChoice
-		choice, err = c.prepareChild(snapshot, parent, NodeSpec{}, taskNode{}, "", &p)
+		choice, err = c.prepareChild(snapshot, parent, NodeSpec{ProfileRef: &params.Ref}, taskNode{}, "", &p)
 		if err == nil {
 			selected = choice.binding.selection
 			if choice.mode == isolateWorktree {
@@ -68,11 +79,11 @@ func (c *Core) ProfilePreflight(ctx context.Context, params localipc.ProfilePref
 			}
 		}
 	case p.Kind == agentprofile.Planet:
-		err = c.checkUnparentedProfile(snapshot, p, "", nil)
+		_, err = c.checkUnparentedProfile(snapshot, workspace, p, "", nil)
 		result.State, result.Reason = "conditional", "parent_required"
 	default:
 		var choice rootChoice
-		choice, err = c.chooseProfileRoot(snapshot, workspace, params.Ref, p, localipc.StartTurnParams{}, nil)
+		choice, _, err = c.chooseProfileRoot(snapshot, workspace, params.Ref, p, localipc.StartTurnParams{NoAntigravity: params.NoAntigravity}, nil)
 		selected = choice.spec.Selection
 	}
 	if err != nil {
@@ -81,7 +92,7 @@ func (c *Core) ProfilePreflight(ctx context.Context, params localipc.ProfilePref
 		if !errors.As(err, &code) {
 			errors.As(selectionFailure(err), &code)
 		}
-		if code == "engine_error" {
+		if code == "engine_error" || code == "unsupported_command" {
 			return localipc.ProfilePreflightResult{}, code
 		}
 		result.State, result.Reason = "blocked", string(code)
@@ -97,14 +108,16 @@ func (c *Core) ProfilePreflight(ctx context.Context, params localipc.ProfilePref
 func (c *Core) preflightSnapshot() (*providerconfig.Snapshot, string) {
 	c.configMu.Lock()
 	defer c.configMu.Unlock()
-	if c.snapshot != nil {
-		return c.snapshot, "running"
-	}
 	in, err := c.readConfigInputs()
 	if err != nil {
 		return nil, "prospective"
 	}
-	snapshot, _ := in.Snapshot()
+	if c.runtimeRevision == in.Revision(c.configKey[:]) && in.ReferencesCurrent(c.snapshot) {
+		return c.snapshot, "running"
+	}
+	// Terminal workflow decisions verify existing bindings. New profile
+	// admissions independently require the current compact slot.
+	snapshot, _ := in.ResumeSnapshot()
 	return snapshot, "prospective"
 }
 
@@ -147,34 +160,41 @@ func preflightActive(call *scheduledCall, now time.Time) bool {
 
 // Reject what is already known without inventing a parent model or granting
 // any effects. Only prepareChild may produce an actual child selection.
-func (c *Core) checkUnparentedProfile(snapshot *providerconfig.Snapshot, p agentprofile.ProfileV1, parentModel string, node *workflow.Node) error {
+func (c *Core) checkUnparentedProfile(snapshot *providerconfig.Snapshot, workspace string, p agentprofile.ProfileV1, parentModel string, node *workflow.Node) (*profileCandidate, error) {
+	if snapshot.CompactCredentialsMissing() {
+		return nil, localipc.CommandError("config_error")
+	}
+	var override string
 	if node == nil {
 		if err := p.CheckModalities(); err != nil {
-			return err
+			return nil, err
 		}
 	} else if _, err := node.MediaRequirements(); err != nil {
-		return err
+		return nil, err
+	} else {
+		override = node.Model
 	}
 	if !snapshot.HasRole(p.Role) {
-		return driver.UnknownRole
+		return nil, driver.UnknownRole
 	}
-	if p.Binding.Slot == agentprofile.DefaultSlot && snapshot.TaskModel(parentModel, p.Role) == "" {
-		return nil
+	if profileModel(snapshot, p, parentModel, override) == "" {
+		return nil, nil
 	}
-	selected, err := profileSelection(snapshot, p, parentModel)
+	pick, _, err := c.firstProfileCandidate(snapshot, workspace, p, parentModel, override)
 	if err != nil {
-		return err
+		return nil, err
 	}
+	selected := pick.selection(p)
 	_, adapter, err := c.selectChild(snapshot, NodeSpec{Selection: selected}, driver.Selection{}, taskNode{})
 	if err != nil {
-		return err
+		return pick, err
 	}
 	if !adapter.caps.StrictPlan && (p.Mode == driver.Plan || p.Role == driver.RoleExplore || p.Permissions()&driver.MutatingEffects == 0) {
-		return driver.StrictPlanUnsupported
+		return pick, driver.StrictPlanUnsupported
 	}
 	binding, err := adapter.prepare(c, snapshot, selected)
 	if err == nil && node != nil {
-		return c.checkWorkflowMedia(snapshot, binding.selection, &p, *node)
+		err = c.checkWorkflowMedia(snapshot, binding.selection, &p, *node)
 	}
-	return err
+	return pick, err
 }

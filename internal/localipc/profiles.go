@@ -4,24 +4,56 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 
 	"github.com/yyZe0122/starscode/v2/internal/agentprofile"
 	"github.com/yyZe0122/starscode/v2/internal/driver"
+	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
 )
 
 const (
-	AgentProfilesRead   = "agent_profiles_read"
-	AgentProfilesManage = "agent_profiles_manage"
-	ProfilesList        = "profiles_list"
-	ProfileGet          = "profile_get"
-	ProfileSave         = "profile_save"
-	ProfileArchive      = "profile_archive"
-	ProfileDelete       = "profile_delete"
+	AgentProfilesRead      = "agent_profiles_read"
+	AgentProfilesManage    = "agent_profiles_manage"
+	ProfileModelCandidates = "profile_model_candidates"
+
+	ProfilesList   = "profiles_list"
+	ProfileGet     = "profile_get"
+	ProfileSave    = "profile_save"
+	ProfileArchive = "profile_archive"
+	ProfileDelete  = "profile_delete"
 
 	ProfilesListLimit = WorkspaceIndexLimit
 	ProfileAbsent     = "absent"
 )
+
+func (h HelloAck) SupportsProfileModelCandidates() bool {
+	return h.Minor >= 7 && slices.Contains(h.Capabilities, ProfileModelCandidates)
+}
+
+// CheckProfileAccess applies the connection's restrictions to the complete
+// declaration before the host chooses a model. Direct host calls have neither
+// restriction. The host still checks the effective driver for default slots.
+func CheckProfileAccess(p agentprofile.ProfileV1, noCandidates, noAntigravity bool) error {
+	if noCandidates && p.UsesModelCandidates() || noAntigravity && usesAntigravity(p) {
+		return CommandError("unsupported_command")
+	}
+	return nil
+}
+
+func usesAntigravity(p agentprofile.ProfileV1) bool {
+	return p.Binding.Driver == providerconfig.AntigravityDriver || slices.ContainsFunc(p.Fallbacks, func(b agentprofile.Binding) bool {
+		return b.Driver == providerconfig.AntigravityDriver
+	})
+}
+
+// Gate even malformed new fields before the strict profile decoder runs.
+func hasProfileCandidateField(raw json.RawMessage) bool {
+	fields, _ := parseTurnFields(raw)
+	profile, _ := parseTurnFields(fields["profile"])
+	binding, _ := parseTurnFields(profile["binding"])
+	return profile["fallbacks"] != nil || binding["effort"] != nil
+}
 
 type profilesReadHost interface {
 	ProfilesList(context.Context, ProfilesListParams) (ProfilesListResult, error)
@@ -55,6 +87,8 @@ type ProfileSaveParams struct {
 	ProfileID        string                 `json:"profile_id"`
 	ExpectedRevision string                 `json:"expected_revision"`
 	Profile          agentprofile.ProfileV1 `json:"profile"`
+
+	NoProfileCandidates bool `json:"-"` // Set by the server for the locked revision check.
 }
 
 type ProfileArchiveParams struct {
@@ -161,7 +195,7 @@ func decodeProfileParams(method string, raw json.RawMessage) (profileParams, err
 	return nil, errProfileParams
 }
 
-func readProfile(ctx context.Context, host profilesReadHost, id string, params profileParams) (any, error) {
+func readProfile(ctx context.Context, host profilesReadHost, id string, params profileParams, candidates bool) (any, error) {
 	if p, ok := params.(ProfilesListParams); ok {
 		page, err := host.ProfilesList(ctx, p)
 		if err != nil {
@@ -175,6 +209,9 @@ func readProfile(ctx context.Context, host profilesReadHost, id string, params p
 	result, err := host.ProfileGet(ctx, params.(ProfileGetParams))
 	if err == nil && !params.reply().matches(result) {
 		return nil, CommandError("invalid_result")
+	}
+	if err == nil && !candidates && result.Profile.UsesModelCandidates() {
+		return nil, CommandError("unsupported_command")
 	}
 	return result, profileError(err)
 }
@@ -219,7 +256,7 @@ func profileError(err error) error {
 
 func profileCode(code CommandError) CommandError {
 	switch code {
-	case errInvalidWorkspace, "not_found", "storage_error", "core_closing", "profile_invalid", "profile_conflict",
+	case errInvalidWorkspace, "unsupported_command", "not_found", "storage_error", "core_closing", "profile_invalid", "profile_conflict",
 		"profile_unsafe", "profile_io_error", "binding_mismatch", "permission_escalation", "rules_error":
 		return code
 	}
@@ -229,7 +266,7 @@ func profileCode(code CommandError) CommandError {
 // SafeProfileError strips peer diagnostics and unrecognized error codes.
 func SafeProfileError(e Error) Error {
 	switch e.Code {
-	case "protocol_error", "unsupported_command", "instance_changed", "request_id_conflict",
+	case "protocol_error", "instance_changed", "request_id_conflict",
 		"idempotency_full", "receipt_too_large", "invalid_result", "run_unresolved":
 	default:
 		e.Code = string(profileCode(CommandError(e.Code)))

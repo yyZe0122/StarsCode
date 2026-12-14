@@ -129,6 +129,38 @@ func NetworkError(provider string, ctx context.Context, err error) error {
 	}
 }
 
+// Do keeps the shared client's normal behavior outside a single attempt.
+// Only a complete HTTP error response can supply rejection evidence. Once a
+// successful status opens a stream, no later frame can establish it.
+func Do(provider string, client *http.Client, req *http.Request, singleAttempt bool, classify func([]byte) providerapi.RequestRejection) (*http.Response, error) {
+	if singleAttempt {
+		req.GetBody = nil
+		once := *client
+		once.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		client = &once
+	}
+	response, err := client.Do(req)
+	if err != nil {
+		return nil, NetworkError(provider, req.Context(), err)
+	}
+	if !singleAttempt || response.StatusCode >= 200 && response.StatusCode < 300 {
+		return response, nil
+	}
+	if response.StatusCode != http.StatusTooManyRequests || classify == nil {
+		defer response.Body.Close()
+		return nil, StatusError(provider, response, true)
+	}
+	failure := &providerapi.ProviderError{
+		Provider: provider, Kind: providerapi.ErrorRateLimited, StatusCode: response.StatusCode,
+		Err: errors.New("provider rejected the request"),
+	}
+	raw, readErr := ReadLimited(response.Body, 16<<10)
+	if closeErr := response.Body.Close(); readErr == nil && closeErr == nil && req.Context().Err() == nil {
+		failure.Rejection = classify(raw)
+	}
+	return nil, failure
+}
+
 func StatusError(provider string, response *http.Response, redact bool) error {
 	kind := providerapi.ErrorProtocol
 	retryable := false

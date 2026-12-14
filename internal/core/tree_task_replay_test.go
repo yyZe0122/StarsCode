@@ -159,7 +159,7 @@ func addTaskPermission(record map[string]any) {
 	selection["effective_permission"] = driver.Permission(selection["effective_permission"].(float64)) | driver.Task
 }
 
-func TestTaskTreeLegacyPrefixKeepsHistoryAndRejectsFirstBindingAboveLimits(t *testing.T) {
+func TestTaskTreeLegacyPrefixAndBoundContinuationLimits(t *testing.T) {
 	config, dir := t.TempDir(), t.TempDir()
 	writeTaskTreeConfig(t, config, "http://127.0.0.1", taskTreeChat(2, 3, 32))
 	synctest.Test(t, func(t *testing.T) {
@@ -225,45 +225,67 @@ func TestTaskTreeLegacyPrefixKeepsHistoryAndRejectsFirstBindingAboveLimits(t *te
 			}
 		}
 		before := readTree(t, log, item.ID)
+		c, _, calls := startTaskTreeCore(t, config, log, store)
+		for _, id := range runs {
+			requireStatus(t, c, localipc.RunParams{TreeID: item.ID, RunID: id}, completed)
+		}
+		tree := c.tree(item.ID)
+		tree.mu.Lock()
+		state, err := c.loadTree(tree)
+		tree.mu.Unlock()
+		c.releaseTree(tree)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(state.view.TreeState) != 2 || state.view.TreeState[1].ParentTaskID != item.ID ||
+			state.nodes[leaf].selection != driver.Selection(firstSelection) || c.snapshot != nil || len(c.workspaces) != 0 {
+			t.Fatal("legacy query changed projection or initialized inference")
+		}
+		// A legacy tree can still be measured, but cannot acquire a new binding.
 		for _, tc := range []struct {
 			depth, nodes int
 			want         driver.SelectionError
 		}{{0, 4, driver.TreeDepthLimit}, {2, 2, driver.TreeNodeLimit}} {
-			writeTaskTreeConfig(t, config, "http://127.0.0.1", taskTreeChat(tc.depth, tc.nodes, 32))
-			c, _, calls := startTaskTreeCore(t, config, log, store)
-			for _, id := range runs {
-				requireStatus(t, c, localipc.RunParams{TreeID: item.ID, RunID: id}, completed)
-			}
-			view := taskTreeView(t, c, item.ID)
-			if len(view.TreeState) != 2 || view.TreeState[1].ParentTaskID != item.ID || c.snapshot != nil || len(c.workspaces) != 0 {
-				t.Fatal("legacy query changed projection or initialized inference")
-			}
-			_, err := c.StartTurn(localipc.StartTurnParams{Workspace: dir, Input: "continue", SessionID: &item.ID})
-			taskFailure(t, err, tc.want)
-			if len(c.workspaces) != 0 || len(calls) != 0 || !reflect.DeepEqual(readTree(t, log, item.ID), before) {
-				t.Fatalf("failed initial binding modified the %d-row old prefix", len(before))
-			}
-			if err := c.Close(); err != nil {
-				t.Fatal(err)
+			if err := state.checkTreeFit(treeLimits{MaxDepth: tc.depth, MaxTreeNodes: tc.nodes}); err != tc.want {
+				t.Fatalf("legacy tree fit = %v, want %v", err, tc.want)
 			}
 		}
-		writeTaskTreeConfig(t, config, "http://127.0.0.1", taskTreeChat(2, 3, 32))
-		c, _, calls := startTaskTreeCore(t, config, log, store)
-		_, next, finish := startTaskTreeRun(t, c, calls, localipc.StartTurnParams{Workspace: dir, SessionID: &item.ID, Mode: new("plan")})
+		_, err = c.StartTurn(localipc.StartTurnParams{Workspace: dir, Input: "continue", SessionID: &item.ID})
+		requireCode(t, err, errBindingMissing)
+		if c.snapshot != nil || len(c.workspaces) != 0 || len(calls) != 0 || !reflect.DeepEqual(readTree(t, log, item.ID), before) {
+			t.Fatalf("attempted resume modified the %d-row old prefix or loaded inference", len(before))
+		}
+
+		bound, parent, finishFirst := startTaskTreeRun(t, c, calls, localipc.StartTurnParams{Workspace: dir})
+		spec := taskSpec(driver.NativeID, driver.Agent)
+		spec.Permission = new(driver.FileWrite)
+		childCall, stop := startHostedCall(t, parent.ctx, parent.tasks, spec)
+		stop()
+		_, stopSibling := startHostedCall(t, parent.ctx, parent.tasks, taskSpec(driver.NativeID, driver.Agent))
+		stopSibling()
+		finishFirst()
+		synctest.Wait()
+		requireStatus(t, c, localipc.RunParams(bound), completed)
+		prefix := readTree(t, log, bound.TreeID)
+		if err := c.Close(); err != nil {
+			t.Fatal(err)
+		}
+		cold, _, resumedCalls := startTaskTreeCore(t, config, log, store)
+		_, next, finish := startTaskTreeRun(t, cold, resumedCalls, localipc.StartTurnParams{Workspace: dir, SessionID: &bound.TreeID, Mode: new("plan")})
 		defer finish()
 		req := taskSpec(driver.NativeID, driver.Plan)
-		req.TaskID = leaf
+		req.TaskID = childCall.node.TaskID
 		first, err := next.tasks.Admit(next.ctx, req)
 		if err != nil || first.Selection.Permission != 0 || !first.Budget.LimitedSteps || first.Budget.Steps != 32 {
-			t.Fatalf("first recorded budget for legacy leaf = %+v, %v", first, err)
+			t.Fatalf("resumed leaf permissions and budget = %+v, %v", first, err)
 		}
-		if saved, ok := next.tasks.Lookup(leaf); !ok || saved.Permission != driver.FileWrite {
+		if saved, ok := next.tasks.Lookup(req.TaskID); !ok || saved.Permission != driver.FileWrite {
 			t.Fatalf("old first selection was changed: %+v, exists=%t", saved, ok)
 		}
 		_, err = next.tasks.Admit(next.ctx, taskSpec(driver.NativeID, driver.Plan))
 		taskFailure(t, err, driver.TreeNodeLimit)
-		if got := readTree(t, log, item.ID); !reflect.DeepEqual(got[:len(before)], before) {
-			t.Fatal("successful initial binding rewrote historical records")
+		if got := readTree(t, log, bound.TreeID); !reflect.DeepEqual(got[:len(prefix)], prefix) {
+			t.Fatal("successful continuation rewrote historical records")
 		}
 	})
 }

@@ -14,7 +14,7 @@ import (
 	"github.com/yyZe0122/starscode/v2/internal/session"
 )
 
-func TestLegacyRootSelectionIsRecoveredOnlyOnTurn(t *testing.T) {
+func TestLegacyRootSelectionRemainsReadOnly(t *testing.T) {
 	config, dir := t.TempDir(), t.TempDir()
 	writeCoreConfig(t, config, "http://127.0.0.1")
 	path, _, workspaceID, err := resolveWorkspace(dir)
@@ -44,22 +44,14 @@ func TestLegacyRootSelectionIsRecoveredOnlyOnTurn(t *testing.T) {
 	if len(c.workspaces) != 0 || c.snapshot != nil {
 		t.Fatal("historical lookup opened configuration or an Engine")
 	}
-	got, err := c.StartTurn(localipc.StartTurnParams{Workspace: dir, Input: "resume legacy", SessionID: &root.ID})
-	if err != nil {
-		t.Fatal(err)
+	_, err = c.StartTurn(localipc.StartTurnParams{Workspace: dir, Input: "resume legacy", SessionID: &root.ID})
+	requireCode(t, err, errBindingMissing)
+	if len(c.workspaces) != 0 || c.snapshot != nil {
+		t.Fatal("missing evidence triggered recovery from the private Native session")
 	}
-	awaitTurn(t, l, got, completed)
 	rows := readTree(t, log, root.ID)
-	if len(rows) != 5 || !bytes.Equal(rows[0].Payload, before[0].Payload) || !bytes.Equal(rows[1].Payload, before[1].Payload) {
+	if len(rows) != 2 || !bytes.Equal(rows[0].Payload, before[0].Payload) || !bytes.Equal(rows[1].Payload, before[1].Payload) {
 		t.Fatalf("legacy rows changed: before=%+v after=%+v", before, rows)
-	}
-	var started startRecord
-	if err := json.Unmarshal(rows[2].Payload, &started); err != nil {
-		t.Fatal(err)
-	}
-	want := driver.Selection{Driver: driver.NativeID, Provider: "test", Model: "test/model", Role: root.Kind, RequestedMode: driver.Plan, Mode: driver.Plan, BackendRef: root.ID}
-	if driver.Selection(started.Selection) != want {
-		t.Fatalf("legacy binding = %+v, want %+v", started.Selection, want)
 	}
 }
 

@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"os"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -24,7 +25,11 @@ type turn struct {
 	tree             *turnTree
 	workspace        string
 	workspaceID      string
+	engineMu         sync.Mutex
 	engine           *workspace
+	snapshot         *providerconfig.Snapshot
+	profileAccess    profileAccess
+	rootCandidates   *profileCandidates
 	root             *scheduledCall // protected by Core.mu
 	calls            map[string]*scheduledCall
 	cancellations    []*scheduledCall
@@ -82,6 +87,8 @@ func (c *Core) startTurn(params localipc.StartTurnParams, wf *workflowTurn) (_ l
 
 	var (
 		w          *workspace
+		snapshot   *providerconfig.Snapshot
+		binding    sessionBinding
 		t          *turnTree
 		treeID     string
 		handle     driver.Handle
@@ -93,7 +100,9 @@ func (c *Core) startTurn(params localipc.StartTurnParams, wf *workflowTurn) (_ l
 		budget     budgetRecord
 		handoff    *handoffRecord
 		acpProfile *acpProfileRecord
+		scope      officialScope
 		profile    profileRecord
+		candidates *profileCandidates
 		media      rootMediaAdmission
 		accepted   bool
 	)
@@ -119,6 +128,14 @@ func (c *Core) startTurn(params localipc.StartTurnParams, wf *workflowTurn) (_ l
 			}
 			c.releaseTree(t)
 		}
+		if !accepted {
+			if w != nil {
+				c.releaseWorkspace(w)
+			}
+			if snapshot != nil {
+				c.releaseSnapshot(snapshot)
+			}
+		}
 	}()
 	if fresh {
 		var choice rootChoice
@@ -130,6 +147,9 @@ func (c *Core) startTurn(params localipc.StartTurnParams, wf *workflowTurn) (_ l
 		if err != nil {
 			return noRun, err
 		}
+		snapshot = choice.snapshot
+		candidates = choice.candidates
+		binding = choice.evidence
 		if err := media.prepare(c, id, nil, choice, params, wf); err != nil {
 			return noRun, err
 		}
@@ -138,9 +158,10 @@ func (c *Core) startTurn(params localipc.StartTurnParams, wf *workflowTurn) (_ l
 		rules = rulesRecord(choice.spec.Rules.Summary())
 		limits, budget = choice.limits, choice.budget
 		acpProfile = choice.binding.profile
+		scope = choice.binding.scope
 		profile = choice.profile
 		if adapter.kind == nativeDriver {
-			w, err = c.workspace(path, info, id)
+			w, err = c.workspace(path, info, id, snapshot)
 			if err != nil {
 				return noRun, err
 			}
@@ -151,6 +172,7 @@ func (c *Core) startTurn(params localipc.StartTurnParams, wf *workflowTurn) (_ l
 		if err != nil {
 			return noRun, selectionFailure(err)
 		}
+		c.setRootDirectory(&choice, turnProfileAccess(params), id, 1)
 		if c.life.Err() != nil {
 			return noRun, errClosing
 		}
@@ -180,37 +202,29 @@ func (c *Core) startTurn(params localipc.StartTurnParams, wf *workflowTurn) (_ l
 		return noRun, err
 	}
 	var root session.Session
-	if !fresh && payload == nil {
+	var checkedSeq int64
+	if !fresh {
 		state := t.state
-		previous := state.selection
-		driverID := previous.Driver
-		if driverID == "" {
-			driverID = driver.NativeID
+		checkedSeq = state.view.Seq
+		if wf != nil && wf.previousRunID != "" {
+			wf.admissionOnly = true
 		}
-		previousAdapter, known := c.drivers.lookup(driverID)
-		if !known {
-			return noRun, selectionFailure(driver.UnknownDriver)
+		snapshot, err = c.acquireBoundSnapshot(state, params, wf, payload != nil)
+		if err != nil {
+			return noRun, err
 		}
-		limits = state.limits
-		if limits == (treeLimits{}) {
-			snapshot, err := c.loadSnapshot()
-			if err != nil {
-				return noRun, err
-			}
-			limits.MaxDepth, limits.MaxTreeNodes = snapshot.Chat.TaskLimits()
+		if wf != nil && wf.controlInput != "" && c.shouldWithholdInput(wf.controlInput) {
+			return noRun, localipc.CommandError("invalid_input")
 		}
-		if err := state.checkTreeFit(limits); err != nil {
-			return noRun, selectionFailure(err)
-		}
-		if previousAdapter.kind == nativeDriver {
-			w, err = c.workspace(r.workspace, info, id)
+		if payload == nil && state.selection.Driver == driver.NativeID {
+			w, err = c.workspace(r.workspace, info, id, snapshot)
 			if errors.Is(err, errInvalidWorkspace) {
 				return noRun, errWorkspaceMismatch
 			}
 			if err != nil {
 				return noRun, err
 			}
-			root, err = c.readNativeRoot(w, nativeRootRef(treeID, previous), info, id)
+			root, err = c.readNativeRoot(w, state.selection.BackendRef, info, id)
 			if err != nil {
 				return noRun, err
 			}
@@ -235,40 +249,35 @@ func (c *Core) startTurn(params localipc.StartTurnParams, wf *workflowTurn) (_ l
 		if err := c.checkWorkflowResume(state, wf); err != nil {
 			return noRun, err
 		}
-		if state.limits != (treeLimits{}) {
-			limits = state.limits
+		if state.view.Seq != checkedSeq {
+			if err := c.verifyRoot(snapshot, state); err != nil {
+				return noRun, err
+			}
 		}
+		limits = state.limits
 		previous := state.selection
 		var choice rootChoice
 		var saved *rootBackend
 		if payload != nil {
-			if params.Handoff.BaseSeq != state.view.Seq || !strings.HasPrefix(params.Handoff.Body, state.handoffMediaNotice()) {
+			if params.Handoff.BaseSeq != state.view.Seq || !strings.HasPrefix(params.Handoff.Body, state.handoffMediaNotice()) ||
+				c.shouldWithholdInput(params.Handoff.Body) {
 				return noRun, selectionFailure(driver.InvalidHandoff)
 			}
-			choice, err = c.chooseHandoff(state, params)
+			choice, err = c.chooseHandoff(snapshot, state, params)
 			if err != nil {
 				return noRun, err
 			}
-			record := c.prepareHandoffRecord(state, choice.spec.Selection, *payload)
+			record := c.prepareHandoffRecord(state, choice.spec.Selection, *payload).forBinding(choice.binding.scope, choice.evidence)
 			if record.ConfirmationSHA256 != params.Handoff.ConfirmationSHA256 {
 				return noRun, selectionFailure(driver.InvalidHandoff)
 			}
 			handoff = &record
 		} else {
-			if previous.Driver == "" {
-				if root.ID != treeID {
-					return noRun, selectionFailure(driver.BindingMismatch)
-				}
-				previous, err = legacyRoot(root)
-				if err != nil {
-					return noRun, commandError(errStorage, err)
-				}
-			}
 			previousAdapter, known := c.drivers.lookup(previous.Driver)
 			if !known {
 				return noRun, selectionFailure(driver.UnknownDriver)
 			}
-			if previousAdapter.kind == nativeDriver && root.ID != nativeRootRef(treeID, previous) {
+			if previousAdapter.kind == nativeDriver && root.ID != previous.BackendRef {
 				return noRun, selectionFailure(driver.BindingMismatch)
 			}
 			bound := state.rootBackends[identityOf(previous)]
@@ -277,9 +286,9 @@ func (c *Core) startTurn(params localipc.StartTurnParams, wf *workflowTurn) (_ l
 				previous.Permission = bound.permission
 			}
 			if wf != nil {
-				choice, err = c.resumeWorkflowRoot(state, previous, wf)
+				choice, err = c.resumeWorkflowRoot(snapshot, state, previous, wf)
 			} else {
-				choice, err = c.chooseExistingRoot(state, params, previous, limits, false)
+				choice, err = c.chooseExistingRoot(snapshot, state, params, previous, limits, false)
 			}
 			if err != nil {
 				return noRun, err
@@ -287,6 +296,11 @@ func (c *Core) startTurn(params localipc.StartTurnParams, wf *workflowTurn) (_ l
 		}
 		limits, budget = choice.limits, choice.budget
 		acpProfile = choice.binding.profile
+		scope = choice.binding.scope
+		binding = choice.evidence
+		if saved != nil && (saved.scope != scope || previous.Model == choice.spec.Selection.Model && !saved.binding.same(binding)) {
+			return noRun, errConnectionChanged
+		}
 		profile = choice.profile
 		adapter = choice.adapter
 		if err := state.checkTreeFit(limits); err != nil {
@@ -297,7 +311,7 @@ func (c *Core) startTurn(params localipc.StartTurnParams, wf *workflowTurn) (_ l
 		}
 		selection = choice.spec.Selection
 		if handoff != nil && adapter.kind == nativeDriver {
-			w, err = c.workspace(state.workspace, info, id)
+			w, err = c.workspace(state.workspace, info, id, snapshot)
 			if errors.Is(err, errInvalidWorkspace) {
 				return noRun, errWorkspaceMismatch
 			}
@@ -313,6 +327,7 @@ func (c *Core) startTurn(params localipc.StartTurnParams, wf *workflowTurn) (_ l
 		if acpProfile != nil && saved != nil && !saved.ruleFree {
 			return noRun, selectionFailure(driver.RulesError)
 		}
+		c.setRootDirectory(&choice, turnProfileAccess(params), state.workspaceID, len(state.nodes))
 		if c.life.Err() != nil {
 			return noRun, errClosing
 		}
@@ -325,11 +340,17 @@ func (c *Core) startTurn(params localipc.StartTurnParams, wf *workflowTurn) (_ l
 		}
 		if err != nil {
 			reclaim = c.driverStartCleanup(handle, adapter.id, err)
+			if wf != nil && wf.admissionOnly {
+				wf.admissionOnly = handle == nil && reclaim == nil && workflowLaunchRejected(adapter.id, err)
+			}
 			return noRun, c.driverFailure(err)
+		}
+		if wf != nil {
+			wf.admissionOnly = false
 		}
 		selection.BackendRef = handle.Ref()
 		if handoff != nil {
-			if !adapter.validRef(selection.BackendRef) || state.backendRefUsed("", selection) {
+			if !adapter.validRef(selection.BackendRef) || state.backendRefUsed("", selection, scope) {
 				return noRun, selectionFailure(driver.BindingMismatch)
 			}
 		} else if selection.BackendRef != previous.BackendRef {
@@ -357,7 +378,8 @@ func (c *Core) startTurn(params localipc.StartTurnParams, wf *workflowTurn) (_ l
 		RunID: r.id, InstanceID: c.instance, Workspace: r.workspace, WorkspaceID: r.workspaceID,
 		Selection: selectionRecord(selection), Profile: profile, Handoff: handoff, Rules: &rules, Limits: &limits, Budget: &budget, SchedulerVersion: schedulerVersion,
 		WorktreeVersion: worktreeVersion, InteractionVersion: interactionVersion, ACPProfile: acpProfile,
-		InputVersion: inputVersion, Input: input, Media: media.ref,
+		InputVersion: inputVersion, Input: input, Media: media.ref, OfficialScope: scope, Binding: binding,
+		CandidateCount: candidates.count(),
 	}
 	if wf == nil && params.OutputModality == agentprofile.Image {
 		started.OutputModality = agentprofile.Image
@@ -416,7 +438,12 @@ func (c *Core) startTurn(params localipc.StartTurnParams, wf *workflowTurn) (_ l
 		}
 		return noRun, commandError(errStorage, err)
 	}
-	r.engine = w
+	r.engine, r.snapshot = w, snapshot
+	r.rootCandidates = candidates
+	r.profileAccess = turnProfileAccess(params)
+	if wf != nil {
+		r.profileAccess = wf.access
+	}
 	if wf == nil {
 		r.rootInputMedia = started.Media
 		r.rootMedia = t.state.rootMedia(selection)
@@ -426,13 +453,6 @@ func (c *Core) startTurn(params localipc.StartTurnParams, wf *workflowTurn) (_ l
 	c.startScheduled(r, t.state.view.Seq, at, budget, handle, executionInput, adapter, payload)
 	handle = nil
 	return localipc.StartTurnResult{TreeID: treeID, RunID: r.id}, nil
-}
-
-func nativeRootRef(treeID string, selection driver.Selection) string {
-	if selection.BackendRef == "" {
-		return treeID
-	}
-	return selection.BackendRef
 }
 
 func (c *Core) readNativeRoot(w *workspace, ref string, info os.FileInfo, workspaceID string) (session.Session, error) {
@@ -450,17 +470,6 @@ func (c *Core) readNativeRoot(w *workspace, ref string, info os.FileInfo, worksp
 		return session.Session{}, errWorkspaceMismatch
 	}
 	return root, nil
-}
-
-func legacyRoot(root session.Session) (driver.Selection, error) {
-	provider, _, _ := strings.Cut(root.Model, "/")
-	mode := driver.Mode(root.Mode)
-	if !providerconfig.ValidModelRef(root.Model) || !mode.Valid() || !driver.ValidRole(root.Kind) || root.Kind == driver.RoleWeb {
-		return driver.Selection{}, errors.New("legacy native root has an invalid selection")
-	}
-	return driver.Selection{
-		Driver: driver.NativeID, Provider: strings.TrimSpace(provider), Model: root.Model, Role: root.Kind, RequestedMode: mode, BackendRef: root.ID,
-	}, nil
 }
 
 func (c *Core) driverFailure(err error) error {
@@ -508,6 +517,9 @@ func (c *Core) claimTurn(t *turnTree, fresh bool, path string, info os.FileInfo,
 		}
 		if t.lease.Load() != nil {
 			return nil, errRunBusy
+		}
+		if state.rootEvidence().Identity == "" {
+			return nil, errBindingMissing
 		}
 		if state.active != "" {
 			return nil, errRunUnresolved

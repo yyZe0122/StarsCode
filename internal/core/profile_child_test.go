@@ -59,10 +59,11 @@ func TestProfileChildHostedColdResume(t *testing.T) {
 		t.Fatal(err)
 	}
 	p.InitialPrompt = "workspace scope"
-	workspace := writeChildProfile(t, filepath.Join(config, "workspaces", workspaceKey(id)), driver.WorkspaceScope, p)
+	workspaceDir := filepath.Join(config, "workspaces", workspaceKey(id))
+	workspace := writeChildProfile(t, workspaceDir, driver.WorkspaceScope, p)
 	p.InitialPrompt = "PRIVATE frozen instructions"
 	project := filepath.Join(dir, ".starscode")
-	ref := writeChildProfile(t, project, driver.ProjectScope, p)
+	ref := writeChildProfile(t, workspaceDir, driver.WorkspaceScope, p)
 	var tree *string
 	spec := NodeSpec{ProfileRef: &ref}
 	for i, slot := range []string{"test/vendor/child", "test/root"} {
@@ -111,7 +112,7 @@ func TestProfileChildHostedColdResume(t *testing.T) {
 			t.Fatal(err)
 		}
 		if i == 0 {
-			if err := os.Remove(filepath.Join(project, "profiles", "profile-planet.json")); err != nil {
+			if err := os.Remove(filepath.Join(workspaceDir, "profiles", "profile-planet.json")); err != nil {
 				t.Fatal(err)
 			}
 			tree, spec = &run.TreeID, NodeSpec{TaskID: node.TaskID}
@@ -281,10 +282,10 @@ func TestProfileChildWorktreeAndSharedDescendant(t *testing.T) {
 	writeCoreRule(t, project, "AGENTS.md", "source rules")
 	p := treeProfileTemplate(agentprofile.Planet, "owner from source")
 	p.Worktree = agentprofile.Isolated
-	owner := writeChildProfile(t, project, driver.ProjectScope, p)
+	owner := writeChildProfile(t, config, driver.GlobalScope, p)
 	p.ProfileID, p.InitialPrompt, p.Worktree = "shared", "shared from source", agentprofile.Inherit
 	p.Binding = agentprofile.Binding{Driver: driver.NativeID, Model: "test/model"}
-	shared := writeChildProfile(t, project, driver.ProjectScope, p)
+	shared := writeChildProfile(t, config, driver.GlobalScope, p)
 	task := func(prompt string, ref driver.ProfileRef) providerapi.ToolCall {
 		raw, _ := json.Marshal(ref)
 		return worktreeTask(prompt, fmt.Sprintf(`{"prompt":%q,"profile_ref":%s}`, prompt, raw))

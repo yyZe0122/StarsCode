@@ -33,11 +33,13 @@ func (c *Client) ListRoots(ctx context.Context, params localipc.ListRootsParams)
 }
 
 func (c *Client) RootHistory(ctx context.Context, params localipc.RootHistoryParams) (localipc.RootHistoryResult, error) {
+	params.ModelFallbackNotice = c.Negotiated().SupportsModelFallbackNotice()
+	params.ProfileModelCandidates = c.Negotiated().SupportsProfileModelCandidates()
 	value, _, err := query[localipc.RootHistoryResult](ctx, c, localipc.RootHistory, params)
 	if err == nil && !value.Matches(params) {
 		return localipc.RootHistoryResult{}, localipc.Error{Code: "protocol_error"}
 	}
-	if params.IncludeInput || params.IncludeMedia {
+	if params.IncludeInput || params.IncludeMedia || params.ProfileModelCandidates {
 		return value, historyError(err)
 	}
 	return value, err
@@ -214,6 +216,17 @@ func write[T any](ctx context.Context, c *Client, method string, params any) (T,
 	if (turn.MayUseVideo() || workflow.SeedAttachment != nil) && before.SupportsVideoInput() != after.SupportsVideoInput() {
 		_ = next.Close()
 		return unresolved("media capabilities changed")
+	}
+	profileCandidates := turn.MayUseProfileCandidates() && before.SupportsProfileModelCandidates()
+	if (turn.MayUseAntigravity() || profileCandidates) && before.SupportsAntigravity() != after.SupportsAntigravity() {
+		_ = next.Close()
+		return unresolved("official login capability changed")
+	}
+	decision, deciding := params.(localipc.WorkflowDecideParams)
+	if (turn.MayUseProfileCandidates() || method == localipc.WorkflowStart || deciding && decision.Action != "terminate") &&
+		before.SupportsProfileModelCandidates() != after.SupportsProfileModelCandidates() {
+		_ = next.Close()
+		return unresolved("profile model capability changed")
 	}
 	// Check the old connection before replay even if its cancellation callback
 	// has not run yet.

@@ -225,7 +225,7 @@ func TestV2DriverReplayAndIPCVersionsWithoutExecutors(t *testing.T) {
 		t.Fatalf("removing executors changed the replay: %+v, want %+v", got, want)
 	}
 	_, err = cold.StartTurn(localipc.StartTurnParams{Workspace: dir, Input: "no executor", SessionID: &tree})
-	requireCode(t, err, "unknown_driver")
+	requireCode(t, err, errBindingMissing)
 	if cold.snapshot != nil || len(readTree(t, log, tree)) != len(rows) {
 		t.Fatal("continuation of downed binding reached configuration or touched the tree")
 	}

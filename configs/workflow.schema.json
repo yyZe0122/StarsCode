@@ -69,6 +69,12 @@
         "node_id": {"$ref": "#/$defs/id"},
         "kind": {"enum": ["star", "planet", "human_gate"]},
         "profile_ref": {"$ref": "#/$defs/profile_ref"},
+        "model": {
+          "type": "string",
+          "pattern": "^[^\\s/](?:[^/]*[^\\s/])?/\\S(?:[\\s\\S]*\\S)?$",
+          "not": {"pattern": "[\\\\{}\\u0000-\\u001f\\u007f-\\u009f]|:/|^[^/]+//|(?:^|/)\\.\\.(?:/|$)"},
+          "description": "Optional instance/model reference for a default-slot star or planet. Only the first slash separates the instance from the model."
+        },
         "required": {"type": "boolean", "default": true},
         "max_retries": {"type": "integer", "minimum": 0, "maximum": 8, "description": "Defaults to limits.default_node_retries."},
         "inputs": {"$ref": "#/$defs/ports"},
@@ -89,7 +95,7 @@
           "required": ["profile_ref"]
         },
         {"properties": {"kind": {"const": "planet"}}, "required": ["profile_ref"]},
-        {"properties": {"kind": {"const": "human_gate"}, "profile_ref": false, "max_retries": false, "outputs": {"maxItems": 0}}}
+        {"properties": {"kind": {"const": "human_gate"}, "profile_ref": false, "model": false, "max_retries": false, "outputs": {"maxItems": 0}}}
       ]
     },
     "edge": {

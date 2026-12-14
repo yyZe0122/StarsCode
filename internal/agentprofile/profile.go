@@ -9,6 +9,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
+	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
 )
 
 const MaxProfileBytes = 128 << 10
@@ -36,15 +37,34 @@ const (
 type Binding struct {
 	Driver string `json:"driver,omitempty"`
 	Model  string `json:"model,omitempty"`
+	Effort string `json:"effort,omitempty"`
 	Slot   string `json:"slot,omitempty"`
 }
 
-func (b Binding) valid() bool {
+// Valid checks declaration syntax independently of the host's saved instances.
+func (b Binding) Valid() bool {
 	if b.Slot != "" {
 		return b == (Binding{Slot: DefaultSlot})
 	}
 	_, _, ok := driver.SplitModelRef(b.Model)
-	return ok && driver.SelectionValue(b.Driver)
+	if !ok || !driver.SelectionValue(b.Driver) {
+		return false
+	}
+	if b.Effort == "" {
+		return true
+	}
+	if b.Driver == driver.NativeID {
+		// OpenAI-compatible services define their own values. The host
+		// checks the protocol against the selected instance.
+		return driver.SelectionValue(b.Effort)
+	}
+	switch b.Effort {
+	case "low", "medium", "high", "xhigh", "max":
+		return b.Driver == providerconfig.CodexDriver || b.Driver == providerconfig.ClaudeDriver
+	case "none", "minimal", "ultra", "persistent":
+		return b.Driver == providerconfig.CodexDriver
+	}
+	return false
 }
 
 // Field order is part of the revision. Scope and revision come from the host.
@@ -57,11 +77,22 @@ type ProfileV1 struct {
 	Role              string      `json:"role"`
 	InitialPrompt     string      `json:"initial_prompt"`
 	Binding           Binding     `json:"binding"`
+	Fallbacks         []Binding   `json:"fallbacks,omitempty"`
 	Mode              driver.Mode `json:"mode"`
 	PermissionCeiling []string    `json:"permission_ceiling"`
 	Worktree          Worktree    `json:"worktree"`
 	InputModalities   []string    `json:"input_modalities"`
 	OutputModalities  []string    `json:"output_modalities"`
+}
+
+// UsesModelCandidates includes an explicit effort even without fallbacks.
+func (p ProfileV1) UsesModelCandidates() bool {
+	return p.Fallbacks != nil || p.Binding.Effort != ""
+}
+
+// Bindings returns a detached list in declaration order.
+func (p ProfileV1) Bindings() []Binding {
+	return append([]Binding{p.Binding}, p.Fallbacks...)
 }
 
 var effects = map[string]driver.Permission{
@@ -115,7 +146,7 @@ func (p ProfileV1) normalize() (ProfileV1, error) {
 		return ProfileV1{}, errors.New("profile: invalid role")
 	case !utf8.ValidString(p.InitialPrompt):
 		return ProfileV1{}, errors.New("profile: invalid initial_prompt")
-	case !p.Binding.valid():
+	case !p.Binding.Valid():
 		return ProfileV1{}, errors.New("profile: invalid binding")
 	case !p.Mode.Valid():
 		return ProfileV1{}, errors.New("profile: invalid mode")
@@ -123,6 +154,20 @@ func (p ProfileV1) normalize() (ProfileV1, error) {
 		return ProfileV1{}, errors.New("profile: invalid worktree")
 	case p.PermissionCeiling == nil:
 		return ProfileV1{}, errors.New("profile: missing permission_ceiling")
+	}
+	if p.Fallbacks != nil {
+		if len(p.Fallbacks) == 0 || p.Binding.Slot != "" {
+			return ProfileV1{}, errors.New("profile: fallbacks require an explicit binding and a nonempty list")
+		}
+		// The declared order is significant, including distinct efforts for one model.
+		seen := map[Binding]bool{p.Binding: true}
+		for _, b := range p.Fallbacks {
+			if b.Slot != "" || !b.Valid() || seen[b] {
+				return ProfileV1{}, errors.New("profile: invalid or repeated fallback")
+			}
+			seen[b] = true
+		}
+		p.Fallbacks = slices.Clone(p.Fallbacks)
 	}
 	p.InitialPrompt = crlf.ReplaceAllString(p.InitialPrompt, "\n")
 	p.PermissionCeiling = slices.Clone(p.PermissionCeiling)

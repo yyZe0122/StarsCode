@@ -2,6 +2,7 @@ package providerconfig
 
 import (
 	"encoding/json"
+	"maps"
 	"net/url"
 	"regexp"
 	"slices"
@@ -55,7 +56,13 @@ func (in Inputs) Apply(ops []Operation) (Inputs, error) {
 			if !validPatch(op.Fields, "provider") {
 				return in, ErrInvalid
 			}
-			mergeFields(providers.object(id), op.Fields, "provider")
+			provider := providers.object(id)
+			mergeFields(provider, op.Fields, "provider")
+			// A later operation must not hide an invalid preference for an
+			// inherited driver or an ID missing from the current list.
+			if _, set := op.Fields["model_efforts"]; set && !provider.ValidProviderModelIDs(false) {
+				return in, ErrInvalid
+			}
 		case "delete_provider":
 			if _, ok := providers[id]; !ok {
 				return in, ErrInvalid
@@ -151,8 +158,13 @@ func (o Fields) object(key string) Fields {
 // Only change supplied fields, including individual headers and model limits.
 // An empty credential removes the reference, never the corresponding env entry.
 func mergeFields(dst, patch Fields, kind string) {
+	if kind == "provider" && patch["model_efforts"] == nil && (patch["model_ids"] != nil || patch["driver"] != nil) {
+		retainModelEfforts(dst, patch)
+	}
 	for k, v := range patch {
-		if sub, ok := v.(Fields); ok {
+		if kind == "provider" && k == "model_efforts" {
+			dst[k] = v
+		} else if sub, ok := v.(Fields); ok {
 			child := k
 			if kind == "models" {
 				child = "model"
@@ -166,6 +178,28 @@ func mergeFields(dst, patch Fields, kind string) {
 			dst[k] = v
 		}
 	}
+}
+
+// Only prune inherited preferences. An explicit replacement is checked as supplied.
+func retainModelEfforts(dst, patch Fields) {
+	efforts := modelEfforts(dst["model_efforts"])
+	if efforts == nil {
+		return
+	}
+	if ids := modelIDs(patch["model_ids"]); ids != nil {
+		for _, id := range modelIDs(dst["model_ids"]) {
+			if !slices.Contains(ids, id) {
+				delete(efforts, id)
+			}
+		}
+	}
+	// A cleared preference map must not prevent switching to a driver
+	// that cannot declare this field. Nonempty preferences still fail.
+	if len(efforts) == 0 && (patch["driver"] == ACPDriver || patch["driver"] == AntigravityDriver) {
+		delete(dst, "model_efforts")
+		return
+	}
+	dst["model_efforts"] = efforts
 }
 
 func (in Inputs) save(doc Fields, init bool, refs *editReferences) (Inputs, error) {
@@ -210,6 +244,59 @@ func validHeaders(headers Fields, patch bool) bool {
 	return true
 }
 
+// JSON edits contain []any and Fields. Direct callers may supply typed values.
+func modelIDs(value any) []string {
+	if ids, ok := value.([]string); ok {
+		return ids
+	}
+	raw, _ := value.([]any)
+	if raw == nil || len(raw) > 128 {
+		return nil
+	}
+	ids := make([]string, len(raw))
+	for i, item := range raw {
+		ids[i], _ = item.(string)
+	}
+	return ids
+}
+
+func modelEfforts(value any) map[string]string {
+	if efforts, ok := value.(map[string]string); ok {
+		return maps.Clone(efforts)
+	}
+	raw, _ := value.(Fields)
+	if raw == nil || len(raw) > 128 {
+		return nil
+	}
+	efforts := make(map[string]string, len(raw))
+	for id, item := range raw {
+		efforts[id], _ = item.(string)
+	}
+	return efforts
+}
+
+// ValidProviderModelIDs checks the list and effort keys in a declaration, view or sparse edit.
+func (fields Fields) ValidProviderModelIDs(patch bool) bool {
+	value, listed := fields["model_ids"]
+	efforts, configured := fields["model_efforts"]
+	if !listed && !configured {
+		return true
+	}
+	raw, set := fields["driver"]
+	id, _ := raw.(string)
+	if (set || !patch) && !officialDriver(id) {
+		return false
+	}
+	for _, key := range []string{"type", "protocol", "options", "models"} {
+		if _, http := fields[key]; http {
+			return false
+		}
+	}
+	ids := modelIDs(value)
+	return (!listed || validOfficialModelIDs(ids)) &&
+		(!configured || validOfficialModelEfforts(id, ids, modelEfforts(efforts), patch))
+}
+
 func validPatch(fields Fields, kind string) bool {
 	if fields == nil {
 		return false
@@ -217,7 +304,13 @@ func validPatch(fields Fields, kind string) bool {
 	if kind == "headers" {
 		return validHeaders(fields, true)
 	}
+	if kind == "provider" && !fields.ValidProviderModelIDs(true) {
+		return false
+	}
 	for k, v := range fields {
+		if kind == "provider" && (k == "model_ids" || k == "model_efforts") {
+			continue
+		}
 		child, object := v.(Fields)
 		if object {
 			switch {
@@ -241,7 +334,10 @@ func validPatch(fields Fields, kind string) bool {
 		}
 		switch kind {
 		case "provider":
-			if !isString || !slices.Contains([]string{"driver", "executable", "acp_profile", "protocol", "type"}, k) {
+			if !isString || !slices.Contains([]string{"driver", "executable", "acp_profile", "auth_mode", "protocol", "type"}, k) {
+				return false
+			}
+			if k == "auth_mode" && s != "isolated" && s != "local" {
 				return false
 			}
 		case "options":
@@ -337,7 +433,7 @@ func (in Inputs) checkedFile(doc Fields, data []byte, refs *editReferences) (Fil
 				return ErrInUse
 			}
 		}
-		if role == RoleCompact && p.Driver != "" || role != RoleMain && p.Driver == ACPDriver {
+		if role == RoleCompact && p.Driver != "" || role != RoleMain && (p.Driver == ACPDriver || p.Driver == AntigravityDriver) {
 			return ErrInvalid
 		}
 		if _, ok := lookupModel(p.Models, id, key); !ok {

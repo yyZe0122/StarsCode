@@ -17,7 +17,7 @@ func validWorkflowDiagnostic(d *workflow.ValidationError) bool {
 	switch d.Field {
 	case "workflow", "object", "schema_version", "workflow_id", "display_name", "state", "nodes", "edges",
 		"terminal_ids", "limits", "default_node_retries", "max_reworks_per_edge", "max_total_attempts",
-		"node_id", "kind", "profile_ref", "required", "max_retries", "inputs", "outputs", "layout", "x", "y",
+		"node_id", "kind", "profile_ref", "model", "required", "max_retries", "inputs", "outputs", "layout", "x", "y",
 		"star", "human_gate", "ports", "port_id", "type_id", "modality", "edge_id", "from", "to", "endpoints",
 		"output_port", "input_port", "on", "max_reworks", "delegate", "rework":
 	default:

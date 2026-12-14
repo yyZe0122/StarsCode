@@ -110,7 +110,7 @@ func TestRunAgentRejectsInvalidFlagsBeforePreparingConfig(t *testing.T) {
 		{[]string{"run", "--model", "openai/", "objective"}, badModel},
 		{[]string{"run", "--model", "/gpt-5", "objective"}, badModel},
 		{[]string{"run", "--model=", "objective"}, badModel},
-		{[]string{"run", "--driver", "unsupported", "objective"}, "driver must be native, codex, claude or acp"},
+		{[]string{"run", "--driver", "unsupported", "objective"}, "driver must be native, codex, claude, acp or antigravity"},
 		{[]string{"tui", "--driver", "native"}, "flag provided but not defined: -driver"},
 		{[]string{"run", "--mode", "plan", " \t"}, "usage: starscode run [flags] objective"},
 		{[]string{"tui", "--", "-objective"}, "usage: starscode tui [flags]\nUse starscode run for a command-line objective"},

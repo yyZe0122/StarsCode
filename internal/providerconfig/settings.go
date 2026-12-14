@@ -14,7 +14,7 @@ const (
 	defaultMaxIterations   = 0
 	DefaultMaxDuration     = 30 * time.Minute
 	DefaultRepeatLimit     = 3
-	DefaultTaskDepth       = 5
+	DefaultTaskDepth       = 1
 	DefaultTaskTreeNodes   = 128
 	DefaultTaskConcurrency = 2
 	MaxTaskDepth           = 8

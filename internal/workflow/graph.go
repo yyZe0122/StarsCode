@@ -4,6 +4,8 @@ package workflow
 import (
 	"errors"
 	"slices"
+	"strings"
+	"unicode"
 
 	"github.com/yyZe0122/starscode/v2/internal/agentprofile"
 	"github.com/yyZe0122/starscode/v2/internal/driver"
@@ -55,11 +57,21 @@ type Node struct {
 	NodeID     string             `json:"node_id"`
 	Kind       Kind               `json:"kind"`
 	ProfileRef *driver.ProfileRef `json:"profile_ref,omitempty"`
+	Model      string             `json:"model,omitempty"`
 	Required   *bool              `json:"required,omitempty"`
 	MaxRetries *int               `json:"max_retries,omitempty"`
 	Inputs     []Port             `json:"inputs,omitempty"`
 	Outputs    []Port             `json:"outputs,omitempty"`
 	Layout     *Layout            `json:"layout,omitempty"`
+}
+
+// ValidModel accepts a full reference, including nested model keys, but
+// never a path or an expansion in a shareable graph or its execution view.
+func ValidModel(ref string) bool {
+	_, model, ok := driver.SplitModelRef(ref)
+	return ok && !strings.ContainsAny(ref, "\\{}") && !strings.Contains(ref, ":/") &&
+		!strings.HasPrefix(model, "/") && !strings.Contains("/"+ref+"/", "/../") &&
+		strings.IndexFunc(ref, unicode.IsControl) < 0
 }
 
 type Port struct {
@@ -137,6 +149,9 @@ func (e Edge) invalid(field, reason string) *ValidationError {
 func (n Node) ValidateProfile(p agentprofile.ProfileV1) error {
 	if n.ProfileRef == nil || p.State != Active || n.Kind != p.Kind || n.ProfileRef.ProfileID != p.ProfileID {
 		return n.invalid("profile_ref", "expected an active profile of the same kind")
+	}
+	if n.Model != "" && p.Binding.Slot != agentprofile.DefaultSlot {
+		return n.invalid("model", "invalid value")
 	}
 	for _, port := range n.Inputs {
 		if !supports(p.InputModalities, port.Modality) {

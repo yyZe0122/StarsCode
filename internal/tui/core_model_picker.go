@@ -12,7 +12,7 @@ import (
 	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
 )
 
-var coreModelDrivers = [...]string{driver.NativeID, providerconfig.CodexDriver, providerconfig.ClaudeDriver, providerconfig.ACPDriver}
+var coreModelDrivers = [...]string{driver.NativeID, providerconfig.CodexDriver, providerconfig.ClaudeDriver, providerconfig.ACPDriver, providerconfig.AntigravityDriver}
 
 type coreModelRow struct {
 	driverID   string
@@ -34,7 +34,12 @@ func (m *coreModel) loadModelSnapshot() *providerconfig.Snapshot {
 	if m.cfg.ConfigDir == "" {
 		return nil
 	}
-	snapshot, _ := providerconfig.LoadSnapshot(m.cfg.ConfigDir)
+	inputs, err := providerconfig.ReadInputs(m.cfg.ConfigDir)
+	if err != nil {
+		return nil
+	}
+	// An unused default can lack a key. Core checks the actual selection.
+	snapshot, _ := inputs.SelectionSnapshot()
 	return snapshot
 }
 
@@ -163,6 +168,8 @@ func (m *coreModel) modelPickerText() string {
 	lines := []string{"选择下一轮模型"}
 	if !p.available {
 		lines = append(lines, "本地候选不可用")
+	} else {
+		lines = append(lines, "本地候选仅供参考，发送时由 Core 核验")
 	}
 	if p.notice != "" {
 		lines = append(lines, p.notice)

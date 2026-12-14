@@ -35,11 +35,11 @@ func (p directoryPolicy) checkKimiExternalConfig(workspace string) error {
 			break
 		}
 	}
-	if err := p.rejectKimiEntries(root, "config.toml", "policy.toml", "AGENTS.md", "mcp.json", "plugins"); err != nil {
+	if err := p.rejectEntries(root, "config.toml", "policy.toml", "AGENTS.md", "mcp.json", "plugins"); err != nil {
 		return fmt.Errorf("Kimi Code machine policy: %w", err)
 	}
 	for _, entry := range []struct{ name, suffix string }{{"config.d", ".toml"}, {"rules", ".md"}} {
-		if err := p.rejectKimiPolicyFiles(filepath.Join(root, entry.name), entry.suffix); err != nil {
+		if err := p.rejectPolicyFiles(filepath.Join(root, entry.name), entry.suffix); err != nil {
 			return fmt.Errorf("Kimi Code machine policy: %s: %w", entry.name, err)
 		}
 	}
@@ -49,7 +49,7 @@ func (p directoryPolicy) checkKimiExternalConfig(workspace string) error {
 	return nil
 }
 
-func (p directoryPolicy) rejectKimiPolicyFiles(dir, suffix string) error {
+func (p directoryPolicy) rejectPolicyFiles(dir, suffix string) error {
 	if err := p.checkDirectory(dir, false); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil
@@ -59,6 +59,9 @@ func (p directoryPolicy) rejectKimiPolicyFiles(dir, suffix string) error {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return errors.New("cannot enumerate policy directory")
+	}
+	if suffix == "" && len(entries) > 0 {
+		return fmt.Errorf("local %s directory contains customizations", filepath.Base(dir))
 	}
 	for _, entry := range entries {
 		info, err := entry.Info()
@@ -73,7 +76,7 @@ func (p directoryPolicy) rejectKimiPolicyFiles(dir, suffix string) error {
 }
 
 func (p directoryPolicy) checkKimiProjectConfig(workspace string) error {
-	root, main, err := p.kimiProjectRoots(workspace)
+	root, main, err := p.projectRoots(workspace)
 	if err != nil {
 		return err
 	}
@@ -116,29 +119,29 @@ func (p directoryPolicy) checkKimiProjectConfig(workspace string) error {
 }
 
 func (p directoryPolicy) checkKimiProjectRoot(root string) error {
-	if err := p.rejectKimiEntries(root, ".mcp.json"); err != nil {
+	if err := p.rejectEntries(root, ".mcp.json"); err != nil {
 		return err
 	}
-	if err := p.rejectKimiEntries(filepath.Join(root, ".kimi-code"), "mcp.json", "local.toml", "agents", "skills"); err != nil {
+	if err := p.rejectEntries(filepath.Join(root, ".kimi-code"), "mcp.json", "local.toml", "agents", "skills"); err != nil {
 		return fmt.Errorf(".kimi-code: %w", err)
 	}
-	if err := p.rejectKimiEntries(filepath.Join(root, ".agents"), "agents", "skills"); err != nil {
+	if err := p.rejectEntries(filepath.Join(root, ".agents"), "agents", "skills"); err != nil {
 		return fmt.Errorf(".agents: %w", err)
 	}
 	return nil
 }
 
 func (p directoryPolicy) checkKimiProjectInstructions(dir string) error {
-	if err := p.rejectKimiEntries(dir, "AGENTS.md", "agents.md"); err != nil {
+	if err := p.rejectEntries(dir, "AGENTS.md", "agents.md"); err != nil {
 		return err
 	}
-	if err := p.rejectKimiEntries(filepath.Join(dir, ".kimi-code"), "AGENTS.md"); err != nil {
+	if err := p.rejectEntries(filepath.Join(dir, ".kimi-code"), "AGENTS.md"); err != nil {
 		return fmt.Errorf(".kimi-code: %w", err)
 	}
 	return nil
 }
 
-func (p directoryPolicy) rejectKimiEntries(dir string, names ...string) error {
+func (p directoryPolicy) rejectEntries(dir string, names ...string) error {
 	if err := p.checkDirectory(dir, false); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil

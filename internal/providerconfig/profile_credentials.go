@@ -24,7 +24,7 @@ func (in Inputs) ProfileCredentialMatcher() (func(string) bool, error) {
 	if err != nil {
 		return nil, ErrInvalid
 	}
-	values := configValues{in.dir, env}
+	values := configValues{dir: in.dir, env: env}
 	collect := func(source string, add func(string)) {
 		// Keep the saved value even when the process overrides this key.
 		if key, ok := placeholder(strings.TrimSpace(source), "env"); ok {
@@ -43,6 +43,8 @@ func (in Inputs) ProfileCredentialMatcher() (func(string) bool, error) {
 	}
 	for _, p := range file.Provider {
 		if p.Driver == "" {
+			_, query, _ := strings.Cut(p.Options.CompletionPath, "?")
+			known.endpointQuery(query)
 			collect(p.Options.APIKey, known.add)
 			collectMap(p.Options.Headers, known.header)
 		}

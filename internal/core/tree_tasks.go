@@ -46,6 +46,9 @@ type taskAdmissionRecord struct {
 	Op              string                 `json:"op"`
 	Source          taskSource             `json:"source"`
 	Selection       selectionRecord        `json:"selection"`
+	OfficialScope   officialScope          `json:"official_scope,omitempty"`
+	Binding         sessionBinding         `json:"session_binding,omitzero"`
+	CandidateCount  int                    `json:"candidate_count,omitempty"`
 	Profile         profileRecord          `json:"profile,omitzero"`
 	SampledAt       utcTime                `json:"sampled_at"`
 	Remaining       budgetRecord           `json:"remaining"`
@@ -59,44 +62,62 @@ type taskAdmissionRecord struct {
 }
 
 func (r *taskAdmissionRecord) UnmarshalJSON(raw []byte) error {
-	return decodeRecordFields(raw, map[string]any{
+	var count *int
+	err := decodeRecordFields(raw, map[string]any{
 		"run_id": &r.RunID, "task_id": &r.TaskID, "parent_task_id": &r.ParentID, "parent_seq": &r.ParentSeq,
 		"depth": &r.Depth, "op": &r.Op, "source": &r.Source, "selection": &r.Selection,
 		"sampled_at": &r.SampledAt, "remaining": &r.Remaining, "budget": &r.Budget,
 	}, map[string]any{
 		"profile":          &r.Profile,
+		"official_scope":   &r.OfficialScope,
+		"session_binding":  &r.Binding,
+		"candidate_count":  &count,
 		"workflow_attempt": &r.WorkflowAttempt,
 		"media":            &r.Media,
 		"first_deadline":   &r.FirstDeadline, "worktree_mode": &r.WorktreeMode, "worktree": &r.Worktree, "input": &r.Input,
 	})
+	if err == nil && count != nil {
+		if *count < 2 {
+			return driver.BindingMismatch
+		}
+		r.CandidateCount = *count
+	}
+	return err
 }
 
 type taskNode struct {
-	parent        string
-	depth         int
-	source        taskSource
-	selection     driver.Selection
-	profile       profileRecord
-	budget        budgetRecord      // first ceiling, with only the first explicit deadline
-	started       bool              // a task_start was confirmed in some run
-	usage         providerapi.Usage // usage of this node's confirmed official binding
-	worktreeOwner string
-	worktree      worktreeBinding
-	retained      worktreeAllocationRecord
+	parent                 string
+	depth                  int
+	source                 taskSource
+	selection              driver.Selection
+	scope                  officialScope
+	binding                sessionBinding
+	profile                profileRecord
+	budget                 budgetRecord      // first ceiling, with only the first explicit deadline
+	started                bool              // a task_start was confirmed in some run
+	nativeStarted          bool              // a Native shell remains owned after switching to an official backend
+	previousCandidateModel string            // last rejected Native model, if the switch interrupted a private shell update
+	usage                  providerapi.Usage // usage of this node's confirmed official binding
+	worktreeOwner          string
+	worktree               worktreeBinding
+	retained               worktreeAllocationRecord
 }
 
 type taskCall struct {
-	seq           int64
-	parentSeq     int64
-	state         string
-	selection     driver.Selection
-	budget        budgetRecord
-	started       bool
-	generateImage bool // explicit output request on this root admission
-	usageRecorded bool // Claude reports at most one increment per admission
-	children      []int64
-	cancelReason  cancelReason
-	interaction   localipc.Pending
+	seq             int64
+	parentSeq       int64
+	state           string
+	selection       driver.Selection
+	budget          budgetRecord
+	started         bool
+	candidateCount  int
+	candidateEffect bool
+	rejectedTargets []candidateTarget
+	generateImage   bool // explicit output request on this root admission
+	usageRecorded   bool // Claude reports at most one increment per admission
+	children        []int64
+	cancelReason    cancelReason
+	interaction     localipc.Pending
 }
 
 func (s *treeState) checkTreeFit(limits treeLimits) error {
@@ -182,7 +203,7 @@ func (s *treeState) checkAdmission(row taskAdmissionRecord, history v2DriverRule
 	}
 	parent := s.calls[row.ParentID].selection
 	parentRule := history[parent.Driver]
-	if parentRule.official && !s.rulesReady(row.ParentID) {
+	if (parentRule.official || s.calls[row.ParentID].candidateCount != 0) && !s.rulesReady(row.ParentID) {
 		return fmt.Errorf("%s task admission requires confirmed per-turn rules", parentRule.name)
 	}
 	if !parentRule.hostTasks {
@@ -208,6 +229,27 @@ func (s *treeState) checkAdmission(row taskAdmissionRecord, history v2DriverRule
 		return err
 	}
 	rule, known := history[next.Driver]
+	if (s.firstBinding.Identity == "") != (row.Binding.Identity == "") || exists && !first.binding.same(row.Binding) {
+		return errors.New("missing or changed child session binding")
+	}
+	pick := row.Binding.Candidate
+	if err := pick.validateAdmission(row.Binding.Identity != "" && row.Profile != (profileRecord{}), next,
+		row.CandidateCount, !exists && s.workflow == nil, exists, true); err != nil {
+		return err
+	}
+	if row.CandidateCount != 0 && (row.Source != hostTask || row.Profile.Ref.Scope == driver.ProjectScope || s.interactionVersion != interactionVersion) {
+		return driver.BindingMismatch
+	}
+	if pick != nil && (pick.Source == "handoff" || pick.Source == "amend" && s.workflow == nil) {
+		return driver.BindingMismatch
+	}
+	if err := row.Binding.validateAdmission(next, false); err != nil {
+		return err
+	}
+	if row.OfficialScope != "" && (!rule.official || !ruleHashPattern.MatchString(string(row.OfficialScope))) ||
+		exists && row.OfficialScope != first.scope {
+		return errors.New("invalid or changed child authentication scope")
+	}
 	if known && !rule.canBeChild {
 		return fmt.Errorf("%s cannot be admitted as a child", rule.name)
 	}
@@ -253,7 +295,7 @@ func (s *treeState) checkAdmission(row taskAdmissionRecord, history v2DriverRule
 		}
 	} else if next.BackendRef != row.TaskID || !rule.validReference(next.BackendRef) {
 		return errors.New("invalid committed child backend reference")
-	} else if next.Driver == driver.NativeID && s.backendRefUsed(row.TaskID, next) {
+	} else if next.Driver == driver.NativeID && s.backendRefUsed(row.TaskID, next, "") {
 		return errors.New("committed Native child reuses a root backend reference")
 	}
 	if err := s.checkWorktreeAdmission(row, first, next); err != nil {
@@ -353,10 +395,7 @@ func (c *Core) admitLocked(t *turnTree, r *turn, parent ParentRef, work driver.T
 			return none, selectionFailure(driver.TaskParentMismatch)
 		}
 	}
-	snapshot, err := c.loadSnapshot()
-	if err != nil {
-		return none, err
-	}
+	snapshot := r.snapshot
 	profile, ref, err := c.childProfile(callCtx, r, parent.TaskID, req, first)
 	if err != nil {
 		return none, err
@@ -364,17 +403,27 @@ func (c *Core) admitLocked(t *turnTree, r *turn, parent ParentRef, work driver.T
 	if id == "" {
 		for {
 			id = session.NewID()
-			if _, exists := s.nodes[id]; !exists && !s.backendRefUsed("", driver.Selection{Driver: driver.NativeID, BackendRef: id}) {
+			if _, exists := s.nodes[id]; !exists && !s.backendRefUsed("", driver.Selection{Driver: driver.NativeID, BackendRef: id}, "") {
 				break
 			}
 		}
 	}
-	choice, err := c.prepareChild(snapshot, s.childParent(parent.TaskID, owner.adapter), req, first, id, profile)
+	caller := s.childParent(parent.TaskID, owner.adapter)
+	if planet != nil {
+		caller.candidate = s.planetCandidate(planet.node.NodeID)
+		if caller.candidate == nil {
+			return none, errStorage
+		}
+	}
+	choice, err := c.prepareChild(snapshot, caller, req, first, id, profile)
 	if err != nil {
 		return none, selectionFailure(err)
 	}
 	adapter, selected := choice.adapter, choice.binding.selection
 	if planet != nil {
+		if err := s.checkPlanetBinding(planet.node.NodeID, selected, choice.evidence); err != nil {
+			return none, err
+		}
 		if err := c.checkWorkflowMedia(snapshot, selected, profile, planet.node); err != nil {
 			return none, selectionFailure(err)
 		}
@@ -461,7 +510,9 @@ func (c *Core) admitLocked(t *turnTree, r *turn, parent ParentRef, work driver.T
 	row := taskAdmissionRecord{
 		RunID: r.id, TaskID: id, ParentID: parent.TaskID, ParentSeq: parent.Seq, Depth: depth, Op: op, Source: hostTask,
 		Selection: selectionRecord(selected), SampledAt: utcTime(at.UTC()), Remaining: remaining, Budget: budget,
-		WorktreeMode: choice.mode, Worktree: binding, Input: input, Profile: record,
+		WorktreeMode: choice.mode, Worktree: binding, Input: input, Profile: record, OfficialScope: choice.binding.scope,
+		Binding:        choice.evidence,
+		CandidateCount: choice.candidates.count(),
 	}
 	if first.budget.Deadline.IsZero() && req.Budget.Deadline != nil {
 		row.FirstDeadline = utcTime(budget.Deadline)
@@ -486,14 +537,16 @@ func (c *Core) admitLocked(t *turnTree, r *turn, parent ParentRef, work driver.T
 	node := AdmittedNode{
 		ParentRef:    ParentRef{TreeID: t.id, RunID: r.id, TaskID: id, Seq: s.view.Seq},
 		ParentTaskID: parent.TaskID, Depth: depth, Lineage: append(path, id), Selection: selected, Budget: driver.TaskBudget(budget),
-		Workspace: workspace, WorktreeKey: retained.worktree.Key, BaseCommit: retained.worktree.BaseCommit,
+		CompactModel: row.Binding.Compact.Model, Effort: row.Binding.Candidate.effort(),
+		PreviousCandidateModel: first.previousCandidateModel,
+		Workspace:              workspace, WorktreeKey: retained.worktree.Key, BaseCommit: retained.worktree.BaseCommit,
 		CreateMissingSession: op == "resume" && retained.retained.AdmissionSeq != 0 && !first.started,
 	}
 	c.mu.Lock()
 	child := c.newCallLocked(r, node.ParentRef, owner, at, budget, adapter)
 	child.binding = choice.binding
 	c.mu.Unlock()
-	return childDispatch{call: child, node: node, create: op == "create", planet: planet, profileRef: ref, initialPrompt: initialPrompt}, nil
+	return childDispatch{call: child, node: node, create: op == "create", planet: planet, candidates: choice.candidates, profileRef: ref, initialPrompt: initialPrompt}, nil
 }
 
 func (c *Core) sampleBudget(r *turn, s *treeState, path []string) (time.Time, budgetRecord) {
@@ -632,7 +685,14 @@ func (c *Core) chooseChild(snapshot *providerconfig.Snapshot, adapter driverAdap
 	if req.Selection.BackendRef != "" && req.Selection.BackendRef != selected.BackendRef {
 		return driverBinding{}, driver.BindingMismatch
 	}
-	return adapter.prepare(c, snapshot, selected)
+	binding, err := adapter.prepare(c, snapshot, selected)
+	if err == nil && req.TaskID != "" {
+		if first.scope != binding.scope {
+			return driverBinding{}, errConnectionChanged
+		}
+		err = first.binding.check(binding.evidence())
+	}
+	return binding, err
 }
 
 func chooseTaskModel(snapshot *providerconfig.Snapshot, requested, parent, saved driver.Selection) (driver.Selection, error) {

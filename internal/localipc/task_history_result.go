@@ -3,6 +3,7 @@ package localipc
 import (
 	"encoding/json"
 	"errors"
+	"slices"
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
 )
@@ -25,17 +26,18 @@ type TaskHistoryPage struct {
 // AdmissionSeq always identifies the invocation of the page's task. On
 // child.admitted, Child identifies the direct child in the same RunID.
 type TaskHistoryRecord struct {
-	Seq          int64         `json:"seq,string"`
-	At           string        `json:"at"`
-	RunID        string        `json:"run_id"`
-	AdmissionSeq int64         `json:"admission_seq,string"`
-	Type         string        `json:"type"`
-	Input        *HistoryInput `json:"input,omitempty"`
-	Child        *LineageEntry `json:"child,omitempty"`
-	State        string        `json:"state,omitempty"`
-	Reason       string        `json:"reason,omitempty"`
-	Text         string        `json:"text,omitempty"`
-	Tool         string        `json:"tool,omitempty"`
+	Seq          int64            `json:"seq,string"`
+	At           string           `json:"at"`
+	RunID        string           `json:"run_id"`
+	AdmissionSeq int64            `json:"admission_seq,string"`
+	Type         string           `json:"type"`
+	Candidate    *CandidateNotice `json:"candidate,omitempty"`
+	Input        *HistoryInput    `json:"input,omitempty"`
+	Child        *LineageEntry    `json:"child,omitempty"`
+	State        string           `json:"state,omitempty"`
+	Reason       string           `json:"reason,omitempty"`
+	Text         string           `json:"text,omitempty"`
+	Tool         string           `json:"tool,omitempty"`
 }
 
 var errTaskHistoryPage = errors.New("localipc: invalid task history page")
@@ -86,17 +88,24 @@ func (r *TaskHistoryRecord) UnmarshalJSON(raw []byte) error {
 		"seq": (*wireSequence)(&r.Seq), "at": &r.At, "run_id": &r.RunID,
 		"admission_seq": (*wireSequence)(&r.AdmissionSeq),
 	}
+	optional := historyDisplayFields(r.Type, &r.Text, &r.Tool)
 	switch r.Type {
 	case "run.started", "task.admitted":
 		required["input"] = &r.Input
+		optional = map[string]any{"candidate": &r.Candidate}
+	case CandidateSwitched:
+		required["candidate"] = &r.Candidate
 	case "child.admitted":
 		required["child"] = &r.Child
-	case "run.finished", "task.state", "task_end":
+	case "run.finished", "task_end":
+		optional = map[string]any{"candidate": &r.Candidate}
+		required["state"] = &r.State
+	case "task.state":
 		required["state"] = &r.State
 	case "task.cancel_requested":
 		required["reason"] = &r.Reason
 	}
-	if o.decode(required, historyDisplayFields(r.Type, &r.Text, &r.Tool)) != nil {
+	if o.decode(required, optional) != nil {
 		return errTaskHistoryPage
 	}
 	return nil
@@ -109,6 +118,7 @@ func (p TaskHistoryPage) validate() error {
 		return errTaskHistoryPage
 	}
 	var previous TaskHistoryRecord
+	var chain candidateChain
 	for _, r := range p.Records {
 		if r.Seq < p.NextBeforeSeq || r.Seq > p.NextAfterSeq || r.Seq <= previous.Seq ||
 			!validTimestamp(r.At) || !hexIDPattern.MatchString(r.RunID) ||
@@ -125,6 +135,9 @@ func (p TaskHistoryPage) validate() error {
 		if err := r.validateContent(p); err != nil {
 			return err
 		}
+		if !chain.accept(r.RunID, r.Seq, r.Candidate, p.NextBeforeSeq) {
+			return errTaskHistoryPage
+		}
 		previous = r
 	}
 	return nil
@@ -132,6 +145,9 @@ func (p TaskHistoryPage) validate() error {
 
 func (r TaskHistoryRecord) validateContent(p TaskHistoryPage) error {
 	root := p.TaskID == p.TreeID
+	if !r.Candidate.valid(r.Type, r.Seq, r.State, !root) || r.Candidate != nil && r.Candidate.AdmissionSeq != r.AdmissionSeq {
+		return errTaskHistoryPage
+	}
 	if r.AdmissionSeq == r.Seq {
 		if r.Input == nil || r.Child != nil || r.Text != "" || r.Tool != "" || r.State != "" || r.Reason != "" ||
 			root && (r.Type != "run.started" || r.Input.Kind != "user") ||
@@ -147,6 +163,8 @@ func (r TaskHistoryRecord) validateContent(p TaskHistoryPage) error {
 	}
 	var valid bool
 	switch r.Type {
+	case CandidateSwitched:
+		valid = true
 	case "child.admitted":
 		valid = r.Child != nil && r.Child.AdmissionSeq == r.Seq && hexIDPattern.MatchString(r.Child.TaskID) &&
 			r.Child.TaskID != p.TaskID && r.Child.TaskID != p.TreeID
@@ -172,10 +190,22 @@ func (r TaskHistoryRecord) validateContent(p TaskHistoryPage) error {
 	return nil
 }
 
-// Matches checks the requested node, invocation filter and exclusive cursors.
+func (v TaskHistoryResult) matchesNotices(notices, candidates bool) bool {
+	return !slices.ContainsFunc(v.TaskHistory.Records, func(r TaskHistoryRecord) bool {
+		return r.Type == driver.ModelFallback && !notices || r.Candidate != nil && !candidates
+	})
+}
+
+func (p TaskHistoryParams) matches(value any) bool {
+	result, ok := value.(TaskHistoryResult)
+	return ok && result.Matches(p)
+}
+
+// Matches checks the requested node, invocation filter, notices and exclusive cursors.
 func (v TaskHistoryResult) Matches(p TaskHistoryParams) bool {
 	page := v.TaskHistory
 	if page.TreeID != p.TreeID || page.TaskID != p.TaskID || page.HeadSeq != p.HeadSeq ||
+		!v.matchesNotices(p.ModelFallbackNotice, p.ProfileModelCandidates) ||
 		p.BeforeSeq != nil && *p.BeforeSeq > p.HeadSeq ||
 		(page.AdmissionSeq == nil) != (p.AdmissionSeq == nil) ||
 		p.AdmissionSeq != nil && *page.AdmissionSeq != *p.AdmissionSeq {

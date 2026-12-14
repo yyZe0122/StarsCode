@@ -12,20 +12,27 @@ import (
 	"github.com/yyZe0122/starscode/v2/internal/templatestore"
 )
 
-var ErrInvalid = errors.New("profile: invalid declaration")
+var (
+	ErrInvalid         = errors.New("profile: invalid declaration")
+	ErrModelCandidates = errors.New("profile: model candidates not permitted")
+)
 
 // Checks are supplied by the host. Project files require Withhold. Only
 // explicit binding saves require CheckInstance against saved declarations.
+// Explicit Native effort also requires a compatible saved protocol.
 type Checks struct {
-	Observe       injectscan.Observer
-	Withhold      func(text string) bool
-	CheckInstance func(driverID, instanceID string) error
+	Observe           injectscan.Observer
+	Withhold          func(text string) bool
+	CheckInstance     func(driverID, instanceID string) error
+	CheckNativeEffort func(instanceID string) error
 }
 
 type Store struct {
 	files      templatestore.Store
 	globalOnly bool
 	checks     Checks
+
+	NoModelCandidates bool // Restricts both sides of a save, never archive or delete.
 }
 
 // NewStore takes canonical roots and the key of a verified workspace. With
@@ -52,8 +59,14 @@ func (s Store) validate(scope driver.Scope, p ProfileV1) error {
 		if s.checks.Withhold == nil {
 			return ErrInvalid
 		}
-		for _, text := range []string{p.ProfileID, p.DisplayName, p.Role, p.InitialPrompt, p.Binding.Driver, p.Binding.Model} {
-			if configReference.MatchString(text) || s.checks.Withhold(text) {
+		private := func(text string) bool {
+			return configReference.MatchString(text) || s.checks.Withhold(text)
+		}
+		if private(p.ProfileID) || private(p.DisplayName) || private(p.Role) || private(p.InitialPrompt) {
+			return ErrInvalid
+		}
+		for _, b := range p.Bindings() {
+			if private(b.Driver) || private(b.Model) || b.Effort != "" && private(b.Effort) {
 				return ErrInvalid
 			}
 		}
@@ -190,8 +203,18 @@ func (s Store) ids(scope driver.Scope) ([]string, error) {
 	if s.globalOnly {
 		return nil, driver.InvalidSelection
 	}
+	return s.layerIDs(driver.GlobalScope, driver.WorkspaceScope, driver.ProjectScope)
+}
+
+// HostIDs lists possible host definitions without enumerating project files.
+// Each ID still requires Get("", id) to check all layers, including overrides.
+func (s Store) HostIDs() ([]string, error) {
+	return s.layerIDs(driver.GlobalScope, driver.WorkspaceScope)
+}
+
+func (s Store) layerIDs(scopes ...driver.Scope) ([]string, error) {
 	var ids []string
-	for _, layer := range []driver.Scope{driver.GlobalScope, driver.WorkspaceScope, driver.ProjectScope} {
+	for _, layer := range scopes {
 		part, err := s.files.List(layer)
 		if err != nil {
 			return nil, err

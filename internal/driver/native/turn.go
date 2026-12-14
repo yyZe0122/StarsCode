@@ -21,6 +21,9 @@ func NewTurnRunner(engine *agent.Engine) (driver.TurnRunner, error) {
 }
 
 func (r turnRunner) RunTurn(ctx context.Context, req driver.TurnRequest, opts driver.TurnOptions) (string, error) {
+	if opts.Candidate {
+		return "", driver.InvalidSelection // No new-session proof on this entry point.
+	}
 	return r.run(ctx, req.SessionID, req.Input, agent.RunOptions{
 		Emit: opts.Emit, Ask: nativeAsk(opts.Ask),
 		Media: opts.Media, ReadMedia: opts.ReadMedia, WriteImage: opts.WriteImage, WorkflowPlanet: opts.WorkflowPlanet,
@@ -78,24 +81,35 @@ func (d Driver) Resume(ctx context.Context, ref string, spec driver.TurnSpec) (d
 
 func (d Driver) handle(ref string, spec driver.TurnSpec) turnHandle {
 	spec.Selection.BackendRef = ref
-	return turnHandle{engine: d.engine, selection: spec.Selection, rules: spec.Rules}
+	h := turnHandle{engine: d.engine, selection: spec.Selection, compactModel: spec.CompactModel, rules: spec.Rules}
+	if spec.Effort != nil {
+		h.effort = new(*spec.Effort)
+	}
+	return h
 }
 
 type turnHandle struct {
-	engine    Engine
-	selection driver.Selection
-	rules     driver.RuleBundle
-	opened    bool
+	engine       Engine
+	selection    driver.Selection
+	compactModel string
+	effort       *string
+	rules        driver.RuleBundle
+	opened       bool
 }
 
 func (h turnHandle) Ref() string { return h.selection.BackendRef }
 
 func (h turnHandle) RunTurn(ctx context.Context, input string, opts driver.TurnOptions) (string, error) {
+	if opts.Candidate && !h.opened {
+		return "", driver.InvalidSelection
+	}
 	if opts.Handoff != nil && (!h.opened || opts.Media != nil) {
 		return "", driver.InvalidHandoff
 	}
 	return h.engine.Run(ctx, h.Ref(), input, agent.RunOptions{
 		Emit: opts.Emit, Ask: nativeAsk(opts.Ask), Selection: &h.selection, Tasks: opts.Tasks, Rules: &h.rules,
+		CompactModel: h.compactModel,
+		Effort:       h.effort, Candidate: opts.Candidate, CandidateRootBudget: opts.CandidateRootBudget,
 		Media: opts.Media, ReadMedia: opts.ReadMedia, WriteImage: opts.WriteImage, WorkflowPlanet: opts.WorkflowPlanet,
 		RulesApplied: opts.RulesApplied, Handoff: opts.Handoff, HandoffApplied: opts.HandoffApplied,
 	})

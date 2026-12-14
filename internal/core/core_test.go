@@ -638,33 +638,18 @@ func (e gatedSessionEngine) GetSession(ctx context.Context, id string) (session.
 func TestContinuationRechecksTreeAfterEngineLookup(t *testing.T) {
 	config, dir := t.TempDir(), t.TempDir()
 	writeCoreConfig(t, config, "http://127.0.0.1")
-	path, _, workspaceID, err := resolveWorkspace(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
 	for _, closed := range []bool{false, true} {
 		t.Run(fmt.Sprintf("old_run_closed_%t", closed), func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				log := session.NewMemoryTreeLog()
 				store := session.NewMemory()
 				t.Cleanup(func() { _ = store.Close() })
-				root, err := store.Create(t.Context(), session.Session{Workspace: path, Mode: session.Agent, Model: "test/model"})
-				if err != nil {
-					t.Fatal(err)
-				}
-				appendRow := func(seq int64, typ string, record any) {
-					t.Helper()
-					payload, err := json.Marshal(record)
-					if err != nil {
-						t.Fatal(err)
-					}
-					if _, err := log.AppendEvent(t.Context(), root.ID, seq, typ, payload); err != nil {
-						t.Fatal(err)
-					}
-				}
-				old, first, second := session.NewID(), session.NewID(), session.NewID()
-				appendRow(0, runStarted, startRecord{RunID: first, InstanceID: old, Workspace: path, WorkspaceID: workspaceID})
-				appendRow(1, runFinished, finishRecord{RunID: first, State: completed})
+				old, _, calls := startTaskTreeCore(t, config, log, store)
+				first, _, finish := startTaskTreeRun(t, old, calls, localipc.StartTurnParams{Workspace: dir})
+				finish()
+				synctest.Wait()
+				requireStatus(t, old, localipc.RunParams(first), completed)
+				resume := localipc.StartTurnParams{Workspace: dir, SessionID: &first.TreeID, Input: "continue"}
 				entered, release := make(chan struct{}), make(chan struct{})
 				unblock := sync.OnceFunc(func() { close(release) })
 				defer unblock()
@@ -673,19 +658,29 @@ func TestContinuationRechecksTreeAfterEngineLookup(t *testing.T) {
 				})
 				result := make(chan error, 1)
 				go func() {
-					_, err := c.StartTurn(localipc.StartTurnParams{Workspace: dir, SessionID: &root.ID, Input: "continue"})
+					_, err := c.StartTurn(resume)
 					result <- err
 				}()
-				<-entered
-				appendRow(2, runStarted, startRecord{RunID: second, InstanceID: old, Workspace: path, WorkspaceID: workspaceID})
+				select {
+				case <-entered:
+				case err := <-result:
+					t.Fatalf("continuation returned before session lookup: %v", err)
+				}
+				second, _, finishSecond := startTaskTreeRun(t, old, calls, resume)
+				defer finishSecond()
 				if closed {
-					appendRow(3, runFinished, finishRecord{RunID: second, State: cancelled})
+					if err := old.CancelRun(localipc.RunParams(second)); err != nil {
+						t.Fatal(err)
+					}
+					finishSecond()
+					synctest.Wait()
+					requireStatus(t, old, localipc.RunParams(second), cancelled)
 				}
 				unblock()
-				err = <-result
+				err := <-result
 				if !closed {
 					requireCode(t, err, errRunUnresolved)
-					if rows := readTree(t, log, root.ID); len(rows) != 3 {
+					if rows := readTree(t, log, first.TreeID); len(rows) != 5 {
 						t.Fatalf("continuation appended past the unresolved head: %+v", rows)
 					}
 					return
@@ -694,10 +689,10 @@ func TestContinuationRechecksTreeAfterEngineLookup(t *testing.T) {
 					t.Fatal(err)
 				}
 				synctest.Wait()
-				rows := readTree(t, log, root.ID)
+				rows := readTree(t, log, first.TreeID)
 				var started startRecord
-				if len(rows) != 7 || rows[4].Seq != 5 || rows[4].Type != runStarted ||
-					json.Unmarshal(rows[4].Payload, &started) != nil || started.InstanceID != c.InstanceID() || rows[6].Type != runFinished {
+				if len(rows) != 10 || rows[7].Seq != 8 || rows[7].Type != runStarted ||
+					json.Unmarshal(rows[7].Payload, &started) != nil || started.InstanceID != c.InstanceID() || rows[9].Type != runFinished {
 					t.Fatalf("continuation was not appended at the refreshed head: %+v", rows)
 				}
 			})

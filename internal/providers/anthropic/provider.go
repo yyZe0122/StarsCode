@@ -87,12 +87,13 @@ func New(config Config) (*Provider, error) {
 	}, nil
 }
 
-func (p *Provider) Complete(ctx context.Context, request providerapi.CompletionRequest) (providerapi.CompletionResponse, error) {
+func (p Provider) Complete(ctx context.Context, request providerapi.CompletionRequest) (providerapi.CompletionResponse, error) {
+	p.redactErrors = p.redactErrors || request.SingleAttempt
 	body, err := p.requestBody(request)
 	if err != nil {
 		return providerapi.CompletionResponse{}, providerhttp.Invalid(p.name, err)
 	}
-	response, err := p.do(ctx, http.MethodPost, p.messagesPath, body)
+	response, err := p.do(ctx, http.MethodPost, p.messagesPath, body, request.SingleAttempt)
 	if err != nil {
 		return providerapi.CompletionResponse{}, err
 	}
@@ -159,7 +160,8 @@ func completionOutcome(reason string) providerapi.CompletionOutcome {
 	}
 }
 
-func (p *Provider) Stream(ctx context.Context, request providerapi.CompletionRequest, handler providerapi.StreamHandler) error {
+func (p Provider) Stream(ctx context.Context, request providerapi.CompletionRequest, handler providerapi.StreamHandler) error {
+	p.redactErrors = p.redactErrors || request.SingleAttempt
 	body, err := p.requestBody(request)
 	if err != nil {
 		return providerhttp.Invalid(p.name, err)
@@ -168,7 +170,7 @@ func (p *Provider) Stream(ctx context.Context, request providerapi.CompletionReq
 	if err != nil {
 		return err
 	}
-	response, err := p.do(ctx, http.MethodPost, p.messagesPath, body)
+	response, err := p.do(ctx, http.MethodPost, p.messagesPath, body, request.SingleAttempt)
 	if err != nil {
 		return err
 	}
@@ -395,16 +397,12 @@ func (p *Provider) requestBody(request providerapi.CompletionRequest) ([]byte, e
 	return json.Marshal(payload)
 }
 
-func (p *Provider) do(ctx context.Context, method, endpoint string, body []byte) (*http.Response, error) {
+func (p *Provider) do(ctx context.Context, method, endpoint string, body []byte, singleAttempt bool) (*http.Response, error) {
 	request, err := p.newRequest(ctx, method, endpoint, body)
 	if err != nil {
 		return nil, err
 	}
-	response, err := p.client.Do(request)
-	if err != nil {
-		return nil, providerhttp.NetworkError(p.name, ctx, err)
-	}
-	return response, nil
+	return providerhttp.Do(p.name, p.client, request, singleAttempt, providerhttp.AnthropicRejection)
 }
 
 func (p *Provider) newRequest(ctx context.Context, method, endpoint string, body []byte) (*http.Request, error) {

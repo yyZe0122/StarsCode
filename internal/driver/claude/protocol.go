@@ -41,6 +41,7 @@ type streamFrame struct {
 	Tools           []string          `json:"tools"`
 	MCPServers      []json.RawMessage `json:"mcp_servers"`
 	Cwd             string            `json:"cwd"`
+	fallbackScope   string
 	mcp             *mcpRequest
 	taskPolicyReady bool
 	handoffReady    bool
@@ -63,6 +64,38 @@ func (f streamFrame) belongsToUser(uuid string) bool {
 	return f.UserUUID == "" || f.UserUUID == uuid
 }
 
+// Decode these optional notices separately so an unknown variant cannot
+// invalidate unrelated frames. Only the scope crosses the output boundary.
+func fallbackScope(line []byte) string {
+	var notice struct {
+		Trigger       string          `json:"trigger"`
+		Direction     string          `json:"direction"`
+		OriginalModel string          `json:"original_model"`
+		FallbackModel string          `json:"fallback_model"`
+		Scope         json.RawMessage `json:"scope"`
+	}
+	if json.Unmarshal(line, &notice) != nil || notice.Trigger != "refusal" {
+		return ""
+	}
+	switch notice.Direction {
+	case "retry", "revert", "sticky":
+	default:
+		return ""
+	}
+	from, to := notice.OriginalModel, notice.FallbackModel
+	if !driver.SelectionValue(from) || !driver.SelectionValue(to) || !ValidModelID(from) || !ValidModelID(to) || from == to {
+		return ""
+	}
+	if notice.Scope == nil {
+		return "session"
+	}
+	var scope string
+	if json.Unmarshal(notice.Scope, &scope) != nil || scope != "session" && scope != "local" {
+		return ""
+	}
+	return scope
+}
+
 type initializeResponse struct {
 	Subtype   string `json:"subtype"`
 	RequestID string `json:"request_id"`
@@ -82,17 +115,17 @@ type hookCallback struct {
 	} `json:"input"`
 }
 
-func bindSession(work, startup context.Context, cmd *exec.Cmd, ref, cwd, source string, rules driver.RuleBundle, taskRegistered, workflowStar bool) (*Handle, error) {
+func bindSession(work, startup context.Context, cmd *exec.Cmd, ref, cwd, source string, spec driver.TurnSpec, taskRegistered bool) (*Handle, error) {
 	p, err := startManaged(cmd)
 	if err != nil {
 		return nil, err
 	}
 	h := newHandle(work, p, ref)
-	h.workspace, h.rules, h.resuming = cwd, rules, source == "resume"
-	h.taskRegistered, h.workflowStar = taskRegistered, workflowStar
+	h.workspace, h.rules, h.resuming = cwd, spec.Rules, source == "resume"
+	h.taskRegistered, h.workflowStar = taskRegistered, spec.WorkflowStar
 	frames, bound := make(chan streamFrame), make(chan struct{})
 	go h.readStdout(frames, bound)
-	if err := h.initialize(startup, frames, cwd, source); err != nil {
+	if err := h.initialize(startup, frames, cwd, source, spec.DelegationPrompt()); err != nil {
 		if cause := workError(work); cause != nil {
 			err = cause
 		}
@@ -104,9 +137,17 @@ func bindSession(work, startup context.Context, cmd *exec.Cmd, ref, cwd, source 
 	return h, nil
 }
 
-func (h *Handle) initialize(ctx context.Context, frames <-chan streamFrame, cwd, source string) error {
+func (h *Handle) initialize(ctx context.Context, frames <-chan streamFrame, cwd, source, delegation string) error {
+	// Claude accepts one append string. Keep the rule bundle itself intact
+	// for the receipt, including an empty bundle with a nonempty directory.
+	if delegation != "" {
+		delegation = "StarsCode task tool (" + hostTaskTool + ")\n" + delegation
+		if h.rules.Text != "" {
+			delegation += "\n\n"
+		}
+	}
 	initialize := map[string]any{
-		"subtype": "initialize", "appendSystemPrompt": h.rules.Text, "systemPromptSnapshot": false,
+		"subtype": "initialize", "appendSystemPrompt": delegation + h.rules.Text, "systemPromptSnapshot": false,
 		"hooks": map[string][]map[string]any{
 			"SessionStart": {{"hookCallbackIds": []string{sessionStartHook}}},
 		},

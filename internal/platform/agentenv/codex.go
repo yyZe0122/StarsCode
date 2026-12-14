@@ -15,7 +15,7 @@ import (
 
 const CodexVersion = "0.171.0"
 
-// ProbeCodex runs the already validated installation with its isolated environment.
+// ProbeCodex runs the already validated installation with its prepared environment.
 func ProbeCodex(ctx context.Context, launch Launch) error {
 	cmd := exec.Command(launch.Path, "--version")
 	cmd.Dir, cmd.Env = launch.Dir, launch.Env
@@ -24,8 +24,8 @@ func ProbeCodex(ctx context.Context, launch Launch) error {
 		return fmt.Errorf("%w: Codex version probe: %w", providerconfig.ConfigError, err)
 	}
 	actual := strings.TrimSuffix(strings.TrimSuffix(string(output), "\n"), "\r")
-	if actual != "codex-cli "+CodexVersion {
-		return fmt.Errorf("%w: expected codex-cli %s", providerconfig.ConfigError, CodexVersion)
+	if actual != "codex-cli "+launch.CodexVersion {
+		return fmt.Errorf("%w: expected codex-cli %s", providerconfig.ConfigError, launch.CodexVersion)
 	}
 	return nil
 }
@@ -105,13 +105,13 @@ type policyFile struct {
 	required bool
 }
 
-// CheckCodexCredentialPolicy checks sources that can impose managed credentials
-// settings before app-server creates its auth managers.
-func CheckCodexCredentialPolicy(ctx context.Context) error {
-	if err := checkCodexPolicyFiles(ctx, codexPolicyFiles); err != nil {
+// CheckCodexCredentialPolicy requires managed settings to agree with the
+// prepared login before app-server creates its auth managers.
+func (l Launch) CheckCodexCredentialPolicy(ctx context.Context) error {
+	if err := checkCodexPolicyFiles(ctx, codexPolicyFiles, l.verifyCodexPolicy); err != nil {
 		return err
 	}
-	if err := checkCodexManagedPreferences(ctx); err != nil {
+	if err := checkCodexManagedPreferences(ctx, l.verifyCodexPolicy); err != nil {
 		return fmt.Errorf("%w: Codex managed preferences: %w", providerconfig.ConfigError, err)
 	}
 	return ctx.Err()
@@ -122,17 +122,17 @@ func CheckCodexPolicyFile(ctx context.Context, resolve func() (string, error)) e
 	return checkCodexPolicyFiles(ctx, func() ([]policyFile, error) {
 		path, err := resolve()
 		return []policyFile{{name: "managed policy", path: path, required: true}}, err
-	})
+	}, verifyPolicy)
 }
 
-func checkCodexPolicyFiles(ctx context.Context, resolve func() ([]policyFile, error)) error {
+func waitCodexPolicy(ctx context.Context, check func() error) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	// Filesystem probes can block inside the OS. Only this worker waits for
 	// them, and the buffered result allows it to finish after cancellation.
 	done := make(chan error, 1)
-	go func() { done <- inspectCodexPolicyFiles(ctx, resolve) }()
+	go func() { done <- check() }()
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
@@ -144,7 +144,13 @@ func checkCodexPolicyFiles(ctx context.Context, resolve func() ([]policyFile, er
 	}
 }
 
-func inspectCodexPolicyFiles(ctx context.Context, resolve func() ([]policyFile, error)) error {
+func checkCodexPolicyFiles(ctx context.Context, resolve func() ([]policyFile, error), verify func([]byte) error) error {
+	return waitCodexPolicy(ctx, func() error {
+		return readCodexPolicyFiles(ctx, resolve, verify)
+	})
+}
+
+func readCodexPolicyFiles(ctx context.Context, resolve func() ([]policyFile, error), verify func([]byte) error) error {
 	files, err := resolve()
 	if err != nil {
 		return fmt.Errorf("%w: cannot determine the Codex system policy: %w", providerconfig.ConfigError, err)
@@ -155,7 +161,7 @@ func inspectCodexPolicyFiles(ctx context.Context, resolve func() ([]policyFile, 
 		}
 		data, err := readPolicyFile(file)
 		if err == nil {
-			err = verifyPolicy(data)
+			err = verify(data)
 		}
 		if err != nil {
 			return fmt.Errorf("%w: Codex %s: %w", providerconfig.ConfigError, file.name, err)

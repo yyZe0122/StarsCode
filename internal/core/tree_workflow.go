@@ -14,6 +14,7 @@ const (
 	workflowSeeded            = "workflow.seeded"
 	workflowReworked          = "workflow.reworked"
 	workflowCompleteRequested = "workflow.complete_requested"
+	workflowResumeRejected    = "workflow.resume_rejected"
 	workflowTerminated        = "workflow.terminated"
 )
 
@@ -64,16 +65,117 @@ type workflowCompleteRecord struct {
 	Root workflowCallRecord `json:"root"`
 }
 
+type workflowResumeRejectedRecord struct {
+	InstanceID string `json:"instance_id"`
+	RunID      string `json:"run_id"`
+	Reason     string `json:"reason"`
+}
+
+// An idle rename can advance the physical head without changing the graph.
+// Only the last settled supervisor in the same generation can auto-resume.
+func (s *treeState) canResumeWorkflow(instanceID, runID string) bool {
+	return s.workflow != nil && s.instance == instanceID && s.active == "" && s.lastRun == runID &&
+		s.runEnds[runID] == s.workflow.StateSeq && s.rootEvidence().Identity != "" &&
+		!s.workflow.Completed && !s.workflow.Terminated && s.workflow.NeedsDecision == nil
+}
+
 func workflowProfileRecord(p workflow.ExecutionProfile) profileRecord {
 	return profileRecord{p.Ref, p.Kind, p.Role, p.Mode, p.PermissionCeiling, p.Worktree}
 }
 
+// Pin every resolved planet in graph order, including those that will
+// not run until a later supervisor turn.
+type workflowPlanetModel struct {
+	NodeID  string         `json:"node_id"`
+	Driver  string         `json:"driver"`
+	Model   string         `json:"model"`
+	Binding sessionBinding `json:"session_binding,omitzero"`
+}
+
+func planetModel(id string, choice childChoice) workflowPlanetModel {
+	b := choice.binding
+	// The compact target belongs to the Native session created at dispatch.
+	evidence := b.evidence()
+	evidence.Candidate = choice.evidence.Candidate
+	return workflowPlanetModel{NodeID: id, Driver: b.selection.Driver, Model: b.selection.Model, Binding: evidence}
+}
+
+func (m *workflowPlanetModel) UnmarshalJSON(raw []byte) error {
+	return decodeRecordFields(raw, map[string]any{"node_id": &m.NodeID, "driver": &m.Driver, "model": &m.Model},
+		map[string]any{"session_binding": &m.Binding})
+}
+
+func (s *treeState) checkPlanetBinding(id string, selected driver.Selection, b sessionBinding) error {
+	for _, m := range s.workflowModels {
+		if m.NodeID == id && m.Driver == selected.Driver && m.Model == selected.Model && m.Binding.Candidate.equal(b.Candidate) {
+			return m.Binding.check(b)
+		}
+	}
+	return errConnectionChanged
+}
+
+func (m workflowPlanetModel) validCandidate(source string) bool {
+	pick := m.Binding.Candidate
+	return publishedV2DriverRules[m.Driver].canBeChild && m.Binding.ConfigEffects == 0 && m.Binding.Compact == (compactBinding{}) &&
+		pick.validate(true, driver.Selection{Driver: m.Driver, Model: m.Model}) == nil && pick.Source == source
+}
+
+func (row startRecord) checkWorkflowModels() error {
+	models := row.WorkflowModels
+	if models != nil && len(models) == 0 {
+		return driver.BindingMismatch
+	}
+	for _, n := range row.WorkflowGraph.Nodes {
+		source := "profile"
+		if row.WorkflowGraph.Profile(n.NodeID).DefaultSlot {
+			source = "default"
+		}
+		if n.Kind == workflow.Star && row.Binding.Identity != "" &&
+			(row.Binding.Candidate == nil || row.Binding.Candidate.Source != source) {
+			return driver.BindingMismatch
+		}
+		if n.Kind != workflow.Planet {
+			continue
+		}
+		model := row.Selection.Model
+		pinned := row.Binding.Identity != ""
+		if len(models) > 0 && models[0].NodeID == n.NodeID {
+			m := models[0]
+			if _, _, ok := driver.SplitModelRef(m.Model); !ok || !driver.SelectionValue(m.Driver) || m.Driver == v2Antigravity ||
+				(m.Binding.Identity != "") != pinned || pinned && !m.validCandidate(source) ||
+				!pinned && (m.Model == model || !row.WorkflowGraph.Profile(n.NodeID).DefaultSlot) {
+				return driver.BindingMismatch
+			}
+			model, models = m.Model, models[1:]
+		} else if pinned {
+			return driver.BindingMismatch
+		}
+		if n.Model != "" && n.Model != model {
+			return driver.BindingMismatch
+		}
+	}
+	if len(models) != 0 {
+		return driver.BindingMismatch
+	}
+	return nil
+}
+
 func (row startRecord) hasWorkflowHeader() bool {
-	return row.WorkflowVersion != 0 || row.WorkflowRef != (workflow.Ref{}) || row.WorkflowDigest != "" || row.WorkflowGraph != nil
+	return row.WorkflowVersion != 0 || row.WorkflowRef != (workflow.Ref{}) || row.WorkflowDigest != "" || row.WorkflowGraph != nil || row.WorkflowModels != nil
 }
 
 func (s *treeState) projectWorkflowStart(seq int64, row startRecord) (*workflow.Runtime, error) {
 	r := s.workflow
+	control, amendment := row.WorkflowControl, row.WorkflowAmendment
+	if r != nil && row.Binding.Identity != "" && control != nil && control.Model != "" && control.NodeID != r.Graph.StarID() {
+		if amendment == nil || amendment.NodeID != control.NodeID || amendment.Model != control.Model ||
+			!driver.SelectionValue(amendment.Driver) || amendment.Driver == v2Antigravity || amendment.Binding.Identity == "" ||
+			!amendment.validCandidate("amend") {
+			return nil, driver.BindingMismatch
+		}
+	} else if amendment != nil {
+		return nil, driver.BindingMismatch
+	}
 	if row.hasWorkflowHeader() {
 		if seq != 1 || !idPattern.MatchString(s.view.TreeID) || row.WorkflowVersion != workflowVersion || !row.WorkflowRef.Valid() ||
 			!driver.ValidProfileRevision(row.WorkflowDigest) || row.WorkflowGraph == nil {
@@ -82,6 +184,9 @@ func (s *treeState) projectWorkflowStart(seq int64, row startRecord) (*workflow.
 		var err error
 		r, err = workflow.NewRuntime(s.view.TreeID, *row.WorkflowGraph)
 		if err != nil {
+			return nil, err
+		}
+		if err := row.checkWorkflowModels(); err != nil {
 			return nil, err
 		}
 	}
@@ -115,6 +220,8 @@ func sameWorkflowDecision(a, b *workflow.Decision) bool {
 // results or fragments of a structured publication into history or snapshots.
 func (s *treeState) workflowEvent(e driver.Event) driver.Event {
 	switch {
+	case e.IsModelFallback():
+		return e // The fixed scope is public even for a planet.
 	case e.Type == "task_start":
 		e.Tool, e.Purpose = "", "" // Text is the role checked by the scheduler.
 	case e.Type == "task_end":
@@ -142,20 +249,29 @@ func (s *treeState) projectWorkflow(seq int64, record any) (*workflow.Runtime, e
 			row.Profile != workflowProfileRecord(r.Graph.Profile(a.NodeID)) {
 			return nil, errors.New("invalid workflow child admission")
 		}
-		if model := r.NextOverride(a.NodeID).Model; model != "" && model != row.Selection.Model {
+		node, _ := r.Graph.Node(a.NodeID)
+		if row.Binding.Identity != "" && s.checkPlanetBinding(a.NodeID, driver.Selection(row.Selection), row.Binding) != nil {
+			return nil, driver.BindingMismatch
+		}
+		want := s.workflowPlanetSpec(node, "").Selection
+		if want.Model != "" && want.Model != row.Selection.Model || want.Driver != "" && want.Driver != row.Selection.Driver {
 			return nil, driver.BindingMismatch
 		}
 		if err := s.checkWorkflowInputMedia(a.Inputs, row.Media); err != nil {
 			return nil, err
 		}
 		if row.Selection.Driver != driver.NativeID {
-			node, _ := r.Graph.Node(a.NodeID)
 			need, _ := node.MediaRequirements() // already validated by the frozen graph
-			if need.Output != "" {
+			if need.Input != "" || need.Output != "" {
 				return nil, driver.ModalityUnsupported
 			}
 		}
 		return r.Admit(seq, ParentRef(root), row.TaskID, a.Attempt)
+	case workflowResumeRejectedRecord:
+		if !s.canResumeWorkflow(row.InstanceID, row.RunID) {
+			return nil, workflow.ErrConflict
+		}
+		return r.RejectResume(seq, row.RunID, row.Reason)
 	case workflowTerminatedRecord:
 		if r == nil || s.active != "" {
 			return nil, workflow.ErrConflict

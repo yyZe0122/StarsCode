@@ -44,13 +44,14 @@ type Request struct {
 // For encoding, Result.Value accepts Empty, StatusResult, StartTurnResult,
 // SubscribeResult, TurnRulesResult, InteractionResult, PrepareHandoffResult,
 // TurnHandoffResult, LatestRootResult, RootViewResult, ListRootsResult,
-// ListWorkspacesResult, ListSessionsResult, RootHistoryResult, TaskHistoryResult, HistoryInputReadResult,
+// ListWorkspacesResult, ListSessionsResult, WorkspaceDiffResult, RootHistoryResult, TaskHistoryResult, HistoryInputReadResult,
 // ConfigCatalogResult, ConfigGetResult, ConfigWriteResult, ProfilesListResult, ProfileGetResult, ProfileWriteResult,
 // ProfilePreflightResult, WorkflowsListResult, WorkflowGetResult, WorkflowWriteResult, WorkflowPreflightResult,
 // WorkflowViewResult, WorkflowSubscribeResult, MediaUploadResult, MediaUploadBeginResult,
 // MediaUploadChunkResult, MediaUploadCommitResult, MediaStatResult, MediaReadResult, MediaExportResult,
-// ProviderProbeResult, ProviderModelsDiscoverResult, ModelMetadataRefreshResult,
-// OfficialCLICheckResult, LogsQueryResult, LogsSubscribeResult or non-nil
+// ProviderProbeResult, ProviderModelsDiscoverResult, PresetModelsDiscoverResult, ModelMetadataRefreshResult,
+// OfficialCLICheckResult, OfficialSetupCheckResult, OfficialModelsDiscoverResult,
+// LogsQueryResult, LogsSubscribeResult or non-nil
 // pointers to these types.
 type Result struct {
 	RequestID string `json:"request_id"`
@@ -111,7 +112,10 @@ type StartTurnParams struct {
 	ProfileRef     *driver.ProfileRef   `json:"profile_ref,omitempty"`
 	Attachments    *[1]MediaAttachment  `json:"attachments,omitempty"`
 	OutputModality string               `json:"output_modality,omitempty"`
-	VideoInput     bool                 `json:"-"` // Negotiated by the server.
+
+	VideoInput          bool `json:"-"` // Negotiated by the server.
+	NoAntigravity       bool `json:"-"` // Covers implicit selections via a profile or session.
+	NoProfileCandidates bool `json:"-"` // Applies to resolved profiles, including delegated tasks.
 }
 
 func (p StartTurnParams) hasSelection() bool {
@@ -225,7 +229,7 @@ func decodeRequest(o object, mode requestParamsMode, frameBytes int) (Frame, err
 	envelope := map[string]any{"instance_id": &req.InstanceID, "request_id": &req.RequestID}
 	deferParams := mode == deferAllParams || mode == deferGatedParams &&
 		(req.Method == RootView || req.Method == ListRoots || req.Method == RootHistory || taskHistoryMethod(req.Method) || req.Method == CancelTask ||
-			sessionManageMethod(req.Method) || workspaceIndexMethod(req.Method) || configCapability(req.Method) != "" ||
+			sessionManageMethod(req.Method) || workspaceIndexMethod(req.Method) || req.Method == WorkspaceDiff || configCapability(req.Method) != "" ||
 			profileCapability(req.Method) != "" || req.Method == ProfilePreflight || workflowCapability(req.Method) != "" ||
 			req.Method == WorkflowStart || workflowViewMethod(req.Method) || workflowControlMethod(req.Method) ||
 			mediaCapability(req.Method) != "" || inspectionMethod(req.Method) || logs)
@@ -248,7 +252,8 @@ func decodeRequest(o object, mode requestParamsMode, frameBytes int) (Frame, err
 	if (req.Method == ProfilePreflight || workflowViewMethod(req.Method)) && frameBytes > MaxPayloadBytes {
 		return nil, ErrFrameSize
 	}
-	if mediaCapability(req.Method) == MediaVideoInput && frameBytes > MaxPayloadBytes {
+	if mediaCapability(req.Method) == MediaVideoInput && frameBytes > MaxPayloadBytes ||
+		req.Method == WorkspaceDiff && frameBytes+maxRequestID-len(req.RequestID) > MaxPayloadBytes {
 		if !deferParams {
 			return nil, ErrFrameSize
 		}
@@ -383,6 +388,8 @@ func decodeParams(method string, o object, raw json.RawMessage) (any, error) {
 		return decodeListWorkspacesParams(o)
 	case ListSessions:
 		return decodeListSessionsParams(o)
+	case WorkspaceDiff:
+		return decodeWorkspaceDiffParams(o)
 	case RootHistory:
 		return decodeRootHistoryParams(o)
 	case TaskHistory:
@@ -562,12 +569,25 @@ func decodeResult(o object, frameBytes int) (Frame, error) {
 		result.Value, err = decodeInspectionResult(value, ProviderProbe)
 	case value[ProviderModelsDiscover] != nil:
 		result.Value, err = decodeInspectionResult(value, ProviderModelsDiscover)
+	case value[PresetModelsDiscover] != nil:
+		result.Value, err = decodeInspectionResult(value, PresetModelsDiscover)
 	case value[ModelMetadataRefresh] != nil:
 		result.Value, err = decodeInspectionResult(value, ModelMetadataRefresh)
 	case value[OfficialCLICheck] != nil:
 		result.Value, err = decodeInspectionResult(value, OfficialCLICheck)
+	case value[OfficialSetupCheck] != nil:
+		result.Value, err = decodeInspectionResult(value, OfficialSetupCheck)
+	case value[OfficialModelsDiscover] != nil:
+		result.Value, err = decodeInspectionResult(value, OfficialModelsDiscover)
 	case value["roots"] != nil:
 		result.Value, err = decodeListRootsResult(value)
+	case value[WorkspaceDiff] != nil:
+		if frameBytes+maxRequestID-len(result.RequestID) > MaxPayloadBytes {
+			return nil, ErrFrameSize
+		}
+		var diff WorkspaceDiffResult
+		err = value.decode(map[string]any{WorkspaceDiff: &diff.WorkspaceDiff}, nil)
+		result.Value = diff
 	case value["workspaces"] != nil || value["sessions"] != nil:
 		if frameBytes > MaxPayloadBytes {
 			return nil, ErrFrameSize
@@ -578,14 +598,14 @@ func decodeResult(o object, frameBytes int) (Frame, error) {
 		err = value.decode(map[string]any{RootView: &root.RootView}, nil)
 		result.Value = root
 	case value[RootHistory] != nil:
-		if frameBytes > RootHistoryFrameBytes {
+		if frameBytes+maxRequestID-len(result.RequestID) > RootHistoryFrameBytes {
 			return nil, ErrFrameSize
 		}
 		var root RootHistoryResult
 		err = value.decode(map[string]any{RootHistory: &root.RootHistory}, nil)
 		result.Value = root
 	case value[TaskHistory] != nil:
-		if frameBytes > RootHistoryFrameBytes {
+		if frameBytes+maxRequestID-len(result.RequestID) > RootHistoryFrameBytes {
 			return nil, ErrFrameSize
 		}
 		var task TaskHistoryResult
@@ -706,12 +726,14 @@ func signature(req Request) requestSignature {
 }
 
 type receipt struct {
-	signature     requestSignature
-	videoInput    bool // Keep the original permission for opaque attachment and session IDs.
-	done          chan struct{}
-	bytes         []byte // both encodings are immutable once done closes
-	detailedBytes []byte
-	history       *historyReply // only for a connection-local history read
+	signature         requestSignature
+	videoInput        bool // Keep the original permission for opaque attachment and session IDs.
+	antigravity       bool
+	profileCandidates bool
+	done              chan struct{}
+	bytes             []byte // both encodings are immutable once done closes
+	detailedBytes     []byte
+	history           *historyReply // only for a connection-local history read
 }
 
 // WaitWrites waits for every write registered at the time of the call. A
@@ -739,12 +761,17 @@ func (s *Server) WaitWrites(ctx context.Context) error {
 
 func (s *Server) registerWrite(req Request) (*receipt, string) {
 	key := signature(req)
-	var videoInput bool
+	var videoInput, antigravity, profileCandidates bool
 	switch p := req.Params.(type) {
 	case StartTurnParams:
 		videoInput = p.VideoInput && p.MayUseVideo()
+		profileCandidates = !p.NoProfileCandidates && p.MayUseProfileCandidates()
+		antigravity = !p.NoAntigravity && (p.MayUseAntigravity() || profileCandidates)
 	case WorkflowStartParams:
 		videoInput = p.SeedAttachment != nil && p.VideoInput
+		profileCandidates = !p.NoProfileCandidates
+	case WorkflowDecideParams:
+		profileCandidates = p.Action != "terminate" && !p.NoProfileCandidates
 	}
 	s.writeMu.Lock()
 	if existing, ok := s.writes[req.RequestID]; ok {
@@ -752,7 +779,8 @@ func (s *Server) registerWrite(req Request) (*receipt, string) {
 		if existing.signature != key {
 			return nil, "request_id_conflict"
 		}
-		if existing.videoInput && !videoInput {
+		if existing.videoInput && !videoInput || existing.antigravity && !antigravity ||
+			existing.profileCandidates && !profileCandidates {
 			return nil, "unsupported_command"
 		}
 		return existing, ""
@@ -761,7 +789,7 @@ func (s *Server) registerWrite(req Request) (*receipt, string) {
 		s.writeMu.Unlock()
 		return nil, "idempotency_full"
 	}
-	r := &receipt{signature: key, videoInput: videoInput, done: make(chan struct{})}
+	r := &receipt{signature: key, videoInput: videoInput, antigravity: antigravity, profileCandidates: profileCandidates, done: make(chan struct{})}
 	s.writes[req.RequestID] = r
 	s.writeMu.Unlock()
 

@@ -2,6 +2,7 @@ package providerconfig
 
 import (
 	"net/http"
+	"net/url"
 	"strings"
 )
 
@@ -101,6 +102,57 @@ func (c credentialValues) header(name, _, value string) {
 		}
 	}
 	c.add(value)
+}
+
+// ConnectionAuth returns only credential slot names and the non-secret
+// portion of the request query. Use the same header classification as input
+// redaction so changing a client preference does not invalidate a session.
+func (r *Resolved) ConnectionAuth(rawQuery string) (string, []string) {
+	query, fields := credentialValues(nil).endpointQuery(rawQuery)
+	if r.APIKey != "" {
+		fields = append(fields, "apiKey")
+	}
+	for name, value := range r.Headers {
+		known := make(credentialValues)
+		known.header(name, "", value)
+		if len(known) != 0 {
+			fields = append(fields, "header:"+strings.ToLower(name))
+		}
+	}
+	return query, fields
+}
+
+// An endpoint from a hand-edited file may include authentication parameters.
+// Retain routing parameters (for example api-version) in the address.
+func (c credentialValues) endpointQuery(raw string) (string, []string) {
+	if raw == "" {
+		return "", nil
+	}
+	var fields []string
+	params := strings.Split(raw, "&")
+	for i, field := range params {
+		name, value, _ := strings.Cut(field, "=")
+		decoded, _ := url.QueryUnescape(name)
+		// Match the usual header, snake_case and camelCase spellings without
+		// treating routing keys such as api-version or page_token as secrets.
+		key := strings.ReplaceAll(strings.ToLower(decoded), "-", "")
+		switch strings.ReplaceAll(key, "_", "") {
+		case "key", "apikey", "xapikey", "xgoogapikey", "authkey",
+			"token", "apitoken", "authtoken", "accesstoken", "bearertoken", "idtoken", "refreshtoken",
+			"signature", "sig", "xamzsignature", "xgoogsignature",
+			"secret", "clientsecret", "apisecret", "auth", "authorization", "password":
+			params[i] = name
+			if value != "" {
+				fields = append(fields, "query:"+name)
+				if c != nil {
+					c.add(value)
+					plain, _ := url.QueryUnescape(value)
+					c.add(plain)
+				}
+			}
+		}
+	}
+	return strings.Join(params, "&"), fields
 }
 
 func (c credentialValues) mcpEnv(name, source, value string) {

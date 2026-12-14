@@ -35,6 +35,7 @@ type Engine struct {
 	closeErr     error
 	mcpClients   map[string]*mcpConnection
 	store        *session.Store
+	sharedMemory bool
 	ephemeral    bool
 	fileVersions tools.FileVersions
 	Config       providerconfig.ChatConfig
@@ -69,6 +70,11 @@ type RunOptions struct {
 	Ask   func(context.Context, Question) (string, error)
 	Inbox <-chan string
 
+	Effort              *string
+	Candidate           bool
+	CandidateRootBudget *driver.TaskBudget
+	CompactModel        string
+
 	Media          *providerapi.MediaRef
 	ReadMedia      func(context.Context, providerapi.MediaRef) ([]byte, error)
 	WriteImage     func(context.Context, []byte) (providerapi.MediaRef, error)
@@ -87,10 +93,11 @@ type RunOptions struct {
 }
 
 type OpenOptions struct {
-	Ephemeral   bool
-	Snapshot    *providerconfig.Snapshot
-	SessionDir  string
-	ObserveScan injectscan.Observer
+	Ephemeral      bool
+	MemorySessions *MemorySessions
+	Snapshot       *providerconfig.Snapshot
+	SessionDir     string
+	ObserveScan    injectscan.Observer
 
 	// ObserveReclaim may run concurrently during shell or stdio MCP teardown and must not block.
 	ObserveReclaim func(scope string, cleanupFailed bool)
@@ -146,7 +153,11 @@ func Open(ctx context.Context, configDir, workspace string, options OpenOptions)
 	}
 	if options.Ephemeral {
 		e.ephemeral = true
-		e.store = session.NewMemory()
+		if options.MemorySessions != nil {
+			e.store, e.sharedMemory = options.MemorySessions.store, true
+		} else {
+			e.store = session.NewMemory()
+		}
 	} else {
 		e.store, err = session.Open(options.SessionDir)
 		if err != nil {
@@ -205,7 +216,9 @@ func (e *Engine) CloseBy(deadline time.Time) error {
 		exitedInTime = !e.runsDoneAt.After(deadline)
 	default:
 	}
-	if exitedInTime {
+	if !exitedInTime {
+		e.closeErr = errors.Join(e.closeErr, fmt.Errorf("engine teardown waiting for active runs: %w", context.DeadlineExceeded))
+	} else if !e.sharedMemory {
 		storeDone := make(chan error, 1)
 		go func() { storeDone <- e.store.Close() }()
 		select {
@@ -214,8 +227,6 @@ func (e *Engine) CloseBy(deadline time.Time) error {
 		case <-ctx.Done():
 			e.closeErr = errors.Join(e.closeErr, fmt.Errorf("engine closing session store: %w", ctx.Err()))
 		}
-	} else {
-		e.closeErr = errors.Join(e.closeErr, fmt.Errorf("engine teardown waiting for active runs: %w", context.DeadlineExceeded))
 	}
 	close(e.closeDone)
 	return e.closeErr

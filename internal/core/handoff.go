@@ -10,6 +10,7 @@ import (
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
+	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
 )
 
 func (c *Core) PrepareHandoff(params localipc.PrepareHandoffParams) (localipc.PrepareHandoffResult, error) {
@@ -48,11 +49,20 @@ func (c *Core) PrepareHandoff(params localipc.PrepareHandoffParams) (localipc.Pr
 	if t.lease.Load() != nil {
 		return result, errRunBusy
 	}
+	if state.rootEvidence().Identity == "" {
+		return result, errBindingMissing
+	}
 	if state.active != "" {
 		return result, errRunUnresolved
 	}
-	target := localipc.StartTurnParams{Workspace: path, Driver: &params.Driver, Model: &params.Model, Provider: params.Provider, Mode: params.Mode}
-	choice, err := c.chooseHandoff(state, target)
+	target := localipc.StartTurnParams{Workspace: path, Driver: &params.Driver, Model: &params.Model, Provider: params.Provider, Mode: params.Mode,
+		NoProfileCandidates: params.NoProfileCandidates, NoAntigravity: params.NoAntigravity}
+	snapshot, err := c.acquireBoundSnapshot(state, target, nil, true)
+	if err != nil {
+		return result, err
+	}
+	defer c.releaseSnapshot(snapshot)
+	choice, err := c.chooseHandoff(snapshot, state, target)
 	if err != nil {
 		return result, err
 	}
@@ -65,15 +75,18 @@ func (c *Core) PrepareHandoff(params localipc.PrepareHandoffParams) (localipc.Pr
 	if notice := state.handoffMediaNotice(); !strings.HasPrefix(body, notice) && strings.TrimSpace(body) != "" {
 		body = notice + body
 	}
+	if c.shouldWithholdInput(body) {
+		return result, selectionFailure(driver.InvalidHandoff)
+	}
 	payload, err := driver.NewHandoff(body)
 	if err != nil {
 		return result, selectionFailure(err)
 	}
-	record := c.prepareHandoffRecord(state, choice.spec.Selection, payload)
+	record := c.prepareHandoffRecord(state, choice.spec.Selection, payload).forBinding(choice.binding.scope, choice.evidence)
 	return localipc.PrepareHandoffResult{HandoffMetadata: record.view(choice.spec.Selection), Body: body}, nil
 }
 
-func (c *Core) chooseHandoff(state *treeState, params localipc.StartTurnParams) (rootChoice, error) {
+func (c *Core) chooseHandoff(snapshot *providerconfig.Snapshot, state *treeState, params localipc.StartTurnParams) (rootChoice, error) {
 	if state.workflow != nil || !state.handoffBoundary() || params.Driver == nil || params.Model == nil {
 		return rootChoice{}, selectionFailure(driver.InvalidHandoff)
 	}
@@ -88,7 +101,7 @@ func (c *Core) chooseHandoff(state *treeState, params localipc.StartTurnParams) 
 	if !supportsHandoff(targetAdapter) || !supportsHandoff(sourceAdapter) {
 		return rootChoice{}, selectionFailure(driver.HandoffUnsupported)
 	}
-	choice, err := c.chooseExistingRoot(state, params, state.selection, state.limits, true)
+	choice, err := c.chooseExistingRoot(snapshot, state, params, state.selection, state.limits, true)
 	if err != nil {
 		return rootChoice{}, err
 	}
@@ -155,6 +168,22 @@ func (c *Core) prepareHandoffRecord(s *treeState, target driver.Selection, paylo
 	record := handoffRecord{Source: s.rootBinding(), BaseSeq: s.view.Seq, Bytes: payload.Bytes(), SHA256: payload.SHA256()}
 	record.ConfirmationSHA256 = record.digest(c.instance, s.view.TreeID, s.workspace, s.workspaceID, target)
 	return record
+}
+
+// A saved change to the target between preview and confirmation must
+// invalidate the confirmation. Older records retain their original digest.
+func (r handoffRecord) forBinding(scope officialScope, b sessionBinding) handoffRecord {
+	if scope != "" {
+		r.ConfirmationSHA256 = fmt.Sprintf("%x", sha256.Sum256([]byte(r.ConfirmationSHA256+"\x00"+string(scope))))
+	}
+	if b.Identity != "" {
+		r.ConfirmationSHA256 = bindingHash(r.ConfirmationSHA256, b.Identity, b.AuthFields, fmt.Sprint(b.ConfigEffects),
+			b.Compact.Model, b.Compact.CatalogKey, b.Compact.Identity, b.Compact.AuthFields)
+		if b.Candidate != nil {
+			r.ConfirmationSHA256 = bindingHash(r.ConfirmationSHA256, b.Candidate.selected().Effort)
+		}
+	}
+	return r
 }
 
 func (r handoffRecord) digest(instance, treeID, workspace, workspaceID string, target driver.Selection) string {

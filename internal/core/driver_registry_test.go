@@ -214,17 +214,30 @@ func TestOfficialContinuationChecksProviderAndACPProfile(t *testing.T) {
 		t.Run(tc.driver, func(t *testing.T) {
 			config, dir, tree := t.TempDir(), t.TempDir(), session.NewID()
 			writeACPCoreConfig(t, config, 0, true, true)
-			first := acpJournalStart(t, config, dir, tree, tc.driver)
-			if tc.driver == acp.ID {
-				first.ACPProfile = &acpProfileRecord{} // An earlier generic binding.
-			}
 			log := historyDiskLog(t, config)
+			c := startTestCore(t, config, newTestListener(), log, noACPBackend(t))
+			snapshot, err := c.loadSnapshot()
+			if err != nil {
+				t.Fatal(err)
+			}
+			first := acpJournalStart(t, config, dir, tree, tc.driver)
+			binding, err := c.drivers[tc.driver].prepare(c, snapshot, driver.Selection(first.Selection))
+			if err != nil {
+				t.Fatal(err)
+			}
+			first.Binding, err = binding.rootEvidence(snapshot, sessionBinding{}, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			first.OfficialScope = binding.scope
+			if tc.driver == acp.ID {
+				first.ACPProfile = &acpProfileRecord{} // Isolate the launch profile mismatch from the connection check.
+			}
 			appendSelectionTestRow(t, log, tree, 0, runStarted, first)
 			appendSelectionTestRow(t, log, tree, 1, taskState, taskStateRecord{RunID: first.RunID, TaskID: tree, Seq: 1, State: running})
 			appendSelectionTestRow(t, log, tree, 2, runFinished, finishRecord{RunID: first.RunID, State: completed, ReclaimScope: proctree.Tree})
-			c := startTestCore(t, config, newTestListener(), log, noACPBackend(t))
 			p := localipc.StartTurnParams{Workspace: dir, Input: "continue", SessionID: &tree, Provider: new("wrong")}
-			_, err := c.StartTurn(p)
+			_, err = c.StartTurn(p)
 			requireCode(t, err, tc.code)
 			if tc.driver == acp.ID {
 				p.Provider = nil

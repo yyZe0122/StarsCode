@@ -205,6 +205,13 @@ func (p *WorkflowPending) UnmarshalJSON(raw []byte) error {
 	if p.Kind != "needs_decision" {
 		return errWorkflowResult
 	}
+	if workflow.IsResumeRejection(p.Reason) {
+		if p.NodeID == "" || p.AttemptNo == 0 || p.EdgeID != "" || o["review_seq"] != nil ||
+			len(p.Actions) != 2 || p.Actions[0] != "continue" || p.Actions[1] != "terminate" {
+			return errWorkflowResult
+		}
+		return nil
+	}
 	switch p.Reason {
 	case workflow.TotalAttemptsExhausted, workflow.NodeRetriesExhausted, workflow.ReworksExhausted,
 		workflow.NoLegalNext, workflow.NoProgress, workflow.RunCancelled:

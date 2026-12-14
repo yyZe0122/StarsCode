@@ -5,11 +5,34 @@ import (
 	"errors"
 	"net/url"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
 )
 
 var ErrCredentialUnavailable = errors.New("credential_unavailable")
+
+// ModelListPreset returns only the fixed target. Discovery before saving never
+// reads configuration, resolves a reference or needs a model selection.
+func ModelListPreset(id string) (Resolved, bool) {
+	switch id {
+	case "openai-chat", "openai-responses":
+		return Resolved{Protocol: id, BaseURL: "https://api.openai.com"}, true
+	case "anthropic":
+		return Resolved{Protocol: ProtocolAnthropicMessages, BaseURL: "https://api.anthropic.com"}, true
+	case "gemini":
+		return Resolved{Protocol: ProtocolGeminiGenerate, BaseURL: "https://generativelanguage.googleapis.com"}, true
+	case "deepseek":
+		return Resolved{Protocol: ProtocolOpenAIChat, BaseURL: "https://api.deepseek.com/v1"}, true
+	}
+	return Resolved{}, false
+}
+
+func ValidPresetAPIKey(key string) bool {
+	return key != "" && utf8.ValidString(key) && strings.TrimSpace(key) == key && !credentialReference(key) &&
+		strings.IndexFunc(key, unicode.IsControl) < 0 && !strings.ContainsAny(key, "\u2028\u2029")
+}
 
 // InspectionTarget holds exactly one saved instance on success. Keep both
 // branches inside the host, out of receipts and logs.
@@ -21,6 +44,16 @@ type InspectionTarget struct {
 // InspectionTarget resolves only the selected instance from these revision
 // inputs. NewModelList validates the final HTTP target and header policy.
 func (in Inputs) InspectionTarget(id string) (InspectionTarget, error) {
+	return in.inspectionTarget(id, true)
+}
+
+// OfficialInspectionTarget leaves Official nil for a different provider kind.
+// Never resolve HTTP credentials on behalf of an official model query.
+func (in Inputs) OfficialInspectionTarget(id string) (InspectionTarget, error) {
+	return in.inspectionTarget(id, false)
+}
+
+func (in Inputs) inspectionTarget(id string, resolveHTTP bool) (InspectionTarget, error) {
 	if in.Active == "" {
 		return InspectionTarget{}, driver.UnknownProvider
 	}
@@ -42,9 +75,11 @@ func (in Inputs) InspectionTarget(id string) (InspectionTarget, error) {
 		return InspectionTarget{}, ErrInvalid
 	}
 	if p.Driver != "" {
-		return InspectionTarget{Official: &OfficialInstance{
-			id: id, driver: p.Driver, executable: p.Executable, acpProfile: p.ACPProfile, env: p.Env,
-		}}, nil
+		instance := p.officialInstance(id)
+		return InspectionTarget{Official: &instance}, nil
+	}
+	if !resolveHTTP {
+		return InspectionTarget{}, nil
 	}
 
 	protocol, err := resolveProtocol(p.Protocol, p.Type)

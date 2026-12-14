@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
@@ -14,6 +15,8 @@ const (
 	WorkflowsRead   = "workflows_read"
 	WorkflowsManage = "workflows_manage"
 	WorkflowsUse    = "workflows_use"
+
+	WorkflowModelSelection = "workflow_model_selection"
 
 	WorkflowsList     = "workflows_list"
 	WorkflowGet       = "workflow_get"
@@ -70,6 +73,33 @@ type WorkflowDeleteParams WorkflowArchiveParams
 type WorkflowPreflightParams struct {
 	Workspace string       `json:"workspace"`
 	Ref       workflow.Ref `json:"workflow_ref"`
+	MainModel string       `json:"main_model,omitempty"`
+
+	NoProfileCandidates bool `json:"-"`
+}
+
+func (p WorkflowPreflightParams) usesWorkflowModel() bool { return p.MainModel != "" }
+func (p WorkflowStartParams) usesWorkflowModel() bool     { return p.MainModel != "" }
+func (p WorkflowSaveParams) usesWorkflowModel() bool {
+	return slices.ContainsFunc(p.Workflow.Nodes, func(n workflow.Node) bool { return n.Model != "" })
+}
+
+// Inspect presence only. Without the extra capability even a malformed
+// selection must be rejected before decoding the command's parameters.
+func hasWorkflowModelField(method string, raw json.RawMessage) bool {
+	fields, _ := parseTurnFields(raw)
+	if method == WorkflowPreflight {
+		return fields["main_model"] != nil
+	}
+	graph, _ := parseTurnFields(fields["workflow"])
+	var nodes []object
+	_ = json.Unmarshal(graph["nodes"], &nodes)
+	return slices.ContainsFunc(nodes, func(n object) bool { return n["model"] != nil })
+}
+
+func takeWorkflowMainModel(o object, model *string) bool {
+	return o["main_model"] == nil ||
+		o.take("main_model", (*unicodeText)(model)) == nil && workflow.ValidModel(*model)
 }
 
 func workflowCapability(method string) string {
@@ -110,7 +140,7 @@ func checkWorkflowParams(method string, params any) error {
 		})
 	case WorkflowPreflight:
 		return checkTypedRequestParams(params, func(p WorkflowPreflightParams) error {
-			return checkFrameStrings(p.Workspace, string(p.Ref.Scope), p.Ref.WorkflowID, p.Ref.Revision)
+			return checkFrameStrings(p.Workspace, string(p.Ref.Scope), p.Ref.WorkflowID, p.Ref.Revision, p.MainModel)
 		})
 	}
 	return errWorkflowParams
@@ -134,7 +164,7 @@ func decodeWorkflowParams(method string, raw json.RawMessage) (workflowParams, e
 	switch method {
 	case WorkflowPreflight:
 		p := WorkflowPreflightParams{Workspace: workspace}
-		if o.take("workflow_ref", &p.Ref) != nil || len(o) != 0 {
+		if o.take("workflow_ref", &p.Ref) != nil || !takeWorkflowMainModel(o, &p.MainModel) || len(o) != 0 {
 			return nil, errWorkflowParams
 		}
 		return p, nil
@@ -188,6 +218,9 @@ func readWorkflow(ctx context.Context, host Host, id string, params workflowPara
 		value, err = host.(workflowsReadHost).WorkflowGet(ctx, p)
 	case WorkflowPreflightParams:
 		value, err = host.(workflowsUseHost).WorkflowPreflight(ctx, p)
+		if errors.Is(err, CommandError("unsupported_command")) {
+			return nil, CommandError("unsupported_command")
+		}
 	}
 	if err != nil {
 		return nil, workflowError(err)

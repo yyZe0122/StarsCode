@@ -114,9 +114,9 @@ func (p *Port) UnmarshalJSON(raw []byte) error {
 func (n *Node) UnmarshalJSON(raw []byte) error {
 	var next Node
 	err := decodeFields(raw, map[string]any{
-		"node_id": &next.NodeID, "kind": &next.Kind, "profile_ref": &next.ProfileRef, "required": &next.Required,
+		"node_id": &next.NodeID, "kind": &next.Kind, "profile_ref": &next.ProfileRef, "model": &next.Model, "required": &next.Required,
 		"max_retries": &next.MaxRetries, "inputs": &next.Inputs, "outputs": &next.Outputs, "layout": &next.Layout,
-	}, "profile_ref", "required", "max_retries", "inputs", "outputs", "layout")
+	}, "profile_ref", "model", "required", "max_retries", "inputs", "outputs", "layout")
 	if err != nil {
 		if v, ok := err.(*ValidationError); ok {
 			return next.invalid(v.Field, v.Reason)
@@ -208,6 +208,8 @@ func (w *WorkflowV1) normalize() error {
 			return n.invalid("kind", "invalid node kind")
 		case n.ProfileRef != nil && !n.ProfileRef.Valid():
 			return n.invalid("profile_ref", "invalid reference")
+		case n.Model != "" && (n.Kind == HumanGate || !ValidModel(n.Model)):
+			return n.invalid("model", "invalid reference")
 		case n.Layout != nil && (n.Layout.X < -32768 || n.Layout.X > 32767 || n.Layout.Y < -32768 || n.Layout.Y > 32767):
 			return n.invalid("layout", "coordinate out of range")
 		}

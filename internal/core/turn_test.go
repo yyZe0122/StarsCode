@@ -294,7 +294,7 @@ func TestUnresolvedRunPreservesCompletedSiblingRun(t *testing.T) {
 	requireCode(t, err, errRunUnresolved)
 	requireCode(t, c.CancelRun(openRun), errRunUnresolved)
 	_, err = c.StartTurn(localipc.StartTurnParams{Workspace: dir, SessionID: &treeID, Input: "continue"})
-	requireCode(t, err, errRunUnresolved)
+	requireCode(t, err, errBindingMissing)
 
 	appendRecord(3, runFinished, finishRecord{RunID: active, State: cancelled})
 	requireStatus(t, c, openRun, cancelled)

@@ -90,14 +90,17 @@ type MCPServer struct {
 }
 
 type Provider struct {
-	Protocol   string            `json:"protocol,omitempty"`
-	Type       string            `json:"type,omitempty"`
-	Options    ProviderOptions   `json:"options,omitzero"`
-	Models     map[string]Model  `json:"models,omitempty"`
-	Driver     string            `json:"driver,omitempty"`
-	Executable string            `json:"executable,omitempty"`
-	ACPProfile string            `json:"acp_profile,omitempty"`
-	Env        map[string]string `json:"env,omitempty"`
+	Protocol     string            `json:"protocol,omitempty"`
+	Type         string            `json:"type,omitempty"`
+	Options      ProviderOptions   `json:"options,omitzero"`
+	Models       map[string]Model  `json:"models,omitempty"`
+	Driver       string            `json:"driver,omitempty"`
+	Executable   string            `json:"executable,omitempty"`
+	ACPProfile   string            `json:"acp_profile,omitempty"`
+	AuthMode     string            `json:"auth_mode,omitempty"`
+	ModelIDs     []string          `json:"model_ids,omitzero"`
+	ModelEfforts map[string]string `json:"model_efforts,omitzero"`
+	Env          map[string]string `json:"env,omitempty"`
 }
 
 type ProviderOptions struct {

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"math"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -53,11 +54,12 @@ type Pending struct {
 // TreeEvent is a committed event with its originating tree ID. The ID is
 // carried by the outer event object on the wire.
 type TreeEvent struct {
-	TreeID  string
-	Seq     int64
-	At      string
-	Type    string
-	Payload json.RawMessage
+	TreeID    string
+	Seq       int64
+	At        string
+	Type      string
+	Payload   json.RawMessage
+	Candidate *CandidateNotice
 }
 
 type Event struct {
@@ -169,7 +171,7 @@ func decodeEvent(o object) (Frame, error) {
 	delete(event, "payload")
 	if err := event.decode(map[string]any{
 		"seq": (*wireSequence)(&e.Event.Seq), "at": &e.Event.At, "type": &e.Event.Type,
-	}, nil); err != nil {
+	}, map[string]any{"candidate": &e.Event.Candidate}); err != nil {
 		return nil, err
 	}
 	if err := validateEvent(e.Event); err != nil {
@@ -178,6 +180,8 @@ func decodeEvent(o object) (Frame, error) {
 	return e, nil
 }
 
+// The decoder checks the complete frame. Outbound events check the raw
+// payload separately before interpolating it into the envelope.
 func validateEvent(e TreeEvent) error {
 	if err := checkTreeID(e.TreeID); err != nil {
 		return err
@@ -185,7 +189,7 @@ func validateEvent(e TreeEvent) error {
 	if e.Seq <= 0 || !validTimestamp(e.At) || !validLabel(e.Type) {
 		return errors.New("localipc: invalid event sequence, timestamp or type")
 	}
-	return validatePayload(e.Payload)
+	return e.validateCandidate()
 }
 
 // A routed frame is immutable. Its subscription ID goes between the prefix
@@ -223,9 +227,16 @@ func (f routedFrame) checkedBytes(id string) ([]byte, error) {
 }
 
 func prepareEvent(event TreeEvent) (routedFrame, error) {
+	if err := validatePayload(event.Payload); err != nil {
+		return routedFrame{}, err
+	}
 	if err := validateEvent(event); err != nil {
 		return routedFrame{}, err
 	}
+	return encodeEvent(event)
+}
+
+func encodeEvent(event TreeEvent) (routedFrame, error) {
 	meta, err := json.Marshal(struct {
 		Seq  int64  `json:"seq,string"`
 		At   string `json:"at"`
@@ -238,8 +249,41 @@ func prepareEvent(event TreeEvent) (routedFrame, error) {
 	tail = append(tail, meta[:len(meta)-1]...)
 	tail = append(tail, `,"payload":`...)
 	tail = append(tail, event.Payload...)
+	if event.Candidate != nil {
+		raw, err := json.Marshal(event.Candidate)
+		if err != nil {
+			return routedFrame{}, err
+		}
+		tail = append(tail, `,"candidate":`...)
+		tail = append(tail, raw...)
+	}
 	tail = append(tail, '}', '}')
-	return routedFrame{prefix: `{"kind":"event","subscription_id":"`, tail: tail}, nil
+	frame := routedFrame{prefix: `{"kind":"event","subscription_id":"`, tail: tail}
+	if event.Candidate != nil && frame.size(largestSubscriptionID) > MaxPayloadBytes {
+		return routedFrame{}, ErrFrameSize
+	}
+	return frame, nil
+}
+
+// Keep one slot per sequence, and charge both encodings only when distinct.
+// A connection queues just the immutable frame selected by its own handshake.
+type treeFrames struct {
+	base, candidates routedFrame
+}
+
+func (f treeFrames) size() int {
+	size := f.base.size(largestSubscriptionID)
+	if f.candidates.tail != nil {
+		size += f.candidates.size(largestSubscriptionID)
+	}
+	return size
+}
+
+func (f treeFrames) forConn(c *serverConn) routedFrame {
+	if f.candidates.tail != nil && c.profileCandidates && slices.Contains(c.capabilities, "tree") {
+		return f.candidates
+	}
+	return f.base
 }
 
 func prepareSnapshot(view TreeView) (routedFrame, error) {
@@ -275,7 +319,7 @@ type tree struct {
 	head        int64
 	floor       int64
 	snapshot    routedFrame
-	history     []routedFrame
+	history     []treeFrames
 	historySize int
 	subscribers map[subscription]struct{}
 }
@@ -347,6 +391,9 @@ func (s *Server) Publish(treeID string, event TreeEvent, view TreeView) error {
 	if event.TreeID != treeID {
 		return errors.New("localipc: event does not belong to the published tree")
 	}
+	if event.Type == CandidateSwitched && event.Candidate == nil {
+		return errCandidate
+	}
 	value, ok := s.trees.Load(treeID)
 	if !ok {
 		return errors.New("localipc: tree not seeded")
@@ -362,6 +409,16 @@ func (s *Server) Publish(treeID string, event TreeEvent, view TreeView) error {
 	if _, err := frame.checkedBytes(largestSubscriptionID); err != nil {
 		return err
 	}
+	frames := treeFrames{base: frame}
+	if event.Candidate != nil {
+		frames.candidates = frame
+		event.Candidate = nil
+		// Both encodings use the same validated public payload.
+		frames.base, err = encodeEvent(event)
+		if err != nil {
+			return err
+		}
+	}
 
 	t := value.(*tree)
 	t.mu.Lock()
@@ -374,16 +431,16 @@ func (s *Server) Publish(treeID string, event TreeEvent, view TreeView) error {
 	}
 	t.head = event.Seq
 	t.snapshot = snapshot
-	t.history = append(t.history, frame)
-	t.historySize += frame.size(largestSubscriptionID)
+	t.history = append(t.history, frames)
+	t.historySize += frames.size()
 	for len(t.history) > maxHistoryFrames || t.historySize > maxHistoryBytes {
-		t.historySize -= t.history[0].size(largestSubscriptionID)
-		t.history[0] = routedFrame{}
+		t.historySize -= t.history[0].size()
+		t.history[0] = treeFrames{}
 		t.history = t.history[1:]
 		t.floor++
 	}
 	for sub := range t.subscribers {
-		if !sub.conn.enqueueLive(t, sub.id, frame) {
+		if !sub.conn.enqueueLive(t, sub.id, frames.forConn(sub.conn)) {
 			delete(t.subscribers, sub)
 		}
 	}
@@ -411,7 +468,9 @@ func (c *serverConn) subscribe(id string, params SubscribeParams) []byte {
 		mode = "snapshot"
 		prefix = []routedFrame{t.snapshot}
 	} else {
-		prefix = append(prefix, t.history[params.AfterSeq-t.floor:]...)
+		for _, frames := range t.history[params.AfterSeq-t.floor:] {
+			prefix = append(prefix, frames.forConn(c))
+		}
 	}
 	result := fixedFrame(Result{RequestID: id, Value: SubscribeResult{Mode: mode, HeadSeq: t.head}})
 	if c.enqueueControl(outbound{reply: result, tree: t, id: id, prefix: prefix}) {
@@ -438,6 +497,9 @@ type Cursor struct {
 	id               string
 	treeID           string
 	applied          int64
+	eventFloor       int64 // exclusive start of the contiguous event stream
+	runStart         int64 // when the current run's admission was observed
+	candidates       map[string]candidateChain
 	boundary         SubscribeResult
 	ready            bool
 	awaitingSnapshot bool
@@ -447,7 +509,7 @@ func NewCursor(subscriptionID, treeID string, afterSeq int64) (*Cursor, error) {
 	if !validRequestID(subscriptionID) || !hexIDPattern.MatchString(treeID) || afterSeq < 0 {
 		return nil, errors.New("localipc: invalid subscription cursor")
 	}
-	return &Cursor{id: subscriptionID, treeID: treeID, applied: afterSeq}, nil
+	return &Cursor{id: subscriptionID, treeID: treeID, applied: afterSeq, eventFloor: afterSeq}, nil
 }
 
 func (c *Cursor) LastApplied() int64 { return c.applied }
@@ -456,6 +518,8 @@ func (c *Cursor) LastApplied() int64 { return c.applied }
 // frames invoke apply, and only a successful call advances the cursor.
 func (c *Cursor) Apply(frame Frame, apply func(Frame) error) error {
 	var seq int64
+	var task string
+	var chain candidateChain
 	switch f := frame.(type) {
 	case Error:
 		if f.RequestID == c.id {
@@ -471,16 +535,67 @@ func (c *Cursor) Apply(frame Frame, apply func(Frame) error) error {
 		}
 		seq = f.View.Seq
 	case Event:
-		if !c.ready || c.awaitingSnapshot || f.SubscriptionID != c.id ||
-			f.Event.TreeID != c.treeID || c.applied == math.MaxInt64 || f.Event.Seq != c.applied+1 {
+		if !c.ready || c.awaitingSnapshot || f.SubscriptionID != c.id || f.Event.TreeID != c.treeID ||
+			f.Event.Seq <= 0 || c.boundary.Mode == "snapshot" && f.Event.Seq <= c.eventFloor {
 			return errors.New("localipc: event does not match the next subscription sequence")
 		}
 		seq = f.Event.Seq
+		if seq <= c.applied {
+			return nil // Acknowledge retransmission without repeating its effects.
+		}
+		if c.applied == math.MaxInt64 || seq != c.applied+1 {
+			return errors.New("localipc: event does not match the next subscription sequence")
+		}
+		if n := f.Event.Candidate; n != nil || f.Event.Type == "task.admitted" {
+			var owner struct {
+				Run   string `json:"run_id"`
+				Task  string `json:"task_id"`
+				Event struct {
+					Task string `json:"task_id"`
+				} `json:"event"`
+			}
+			if json.Unmarshal(f.Event.Payload, &owner) != nil {
+				return errCandidate
+			}
+			task = c.treeID
+			switch f.Event.Type {
+			case "driver.event":
+				task = owner.Event.Task
+			case CandidateSwitched, "task.admitted":
+				task = owner.Task
+			}
+			prior, known := c.candidates[task]
+			if task != c.treeID && !known && len(c.candidates) >= maxRootViewNodes {
+				return errCandidate
+			}
+			// An admission without the extension also supersedes this task's
+			// previous invocation. Its old prefix cannot be resumed.
+			if n != nil {
+				chain = prior
+				if n.AdmissionSeq < c.runStart || known && prior.last == nil && n.AdmissionSeq != seq ||
+					!chain.accept(owner.Run, seq, n, c.eventFloor+1) {
+					return errCandidate
+				}
+			}
+		}
 	default:
 		return errors.New("localipc: expected a subscription frame")
 	}
 	if err := apply(frame); err != nil {
 		return err
+	}
+	if c.awaitingSnapshot {
+		c.eventFloor = seq
+	}
+	if f, ok := frame.(Event); ok && f.Event.Type == "run.started" {
+		clear(c.candidates)
+		c.runStart = seq
+	}
+	if task != "" {
+		if c.candidates == nil {
+			c.candidates = make(map[string]candidateChain)
+		}
+		c.candidates[task] = chain
 	}
 	c.applied = seq
 	c.awaitingSnapshot = false

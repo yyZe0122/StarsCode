@@ -100,6 +100,42 @@ func (c *Core) OfficialCLICheck(ctx context.Context, p localipc.OfficialCLICheck
 	return result, nil
 }
 
+// OfficialSetupCheck requires neither a saved provider nor a running snapshot.
+func (c *Core) OfficialSetupCheck(ctx context.Context, p localipc.OfficialSetupCheckParams) (result localipc.OfficialSetupCheckResult, err error) {
+	if !localipc.ValidOfficialSetupProduct(p.Product) {
+		return result, localipc.CommandError("protocol_error")
+	}
+	var diag inspectionDiagnostic
+	i, err := c.beginInspection(ctx, "setup/"+p.Product, p.TimeoutMS)
+	defer func() { c.finishInspection(i, diagnostics.OfficialSetupCheck, diag, err) }()
+	if err != nil {
+		return result, err
+	}
+	local, policy, err := agentenv.CheckOfficialSetup(i.ctx, p.Product, c.configDir, c.inspectionWorkspaces())
+	if err != nil {
+		return result, i.updateFailure(err)
+	}
+	if err := i.interrupted(); err != nil {
+		return result, err
+	}
+	switch {
+	case policy == "compatible":
+		diag.result = diagnostics.OK
+	case local.State == "unsupported":
+		diag.result = "unsupported"
+	default:
+		diag.result = inspectionFailure(local.Reason)
+	}
+	result.OfficialSetupCheck = localipc.OfficialSetupCheckReport{
+		Product:         local.Product,
+		CheckedAt:       time.Now().UTC().Format(time.RFC3339Nano),
+		Local:           localipc.LocalCLI{State: local.State, Version: local.Version, SHA256: local.SHA256},
+		VerifiedVersion: local.VerifiedVersion(claude.PinnedVersion),
+		Policy:          policy,
+	}
+	return result, nil
+}
+
 func (i *inspection) updateFailure(err error) error {
 	if stopped := i.interrupted(); stopped != nil {
 		return stopped

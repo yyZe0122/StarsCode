@@ -37,6 +37,14 @@ func (c *Client) ProviderModelsDiscover(ctx context.Context, p localipc.Provider
 	return result, inspectionError(err)
 }
 
+func (c *Client) PresetModelsDiscover(ctx context.Context, p localipc.PresetModelsDiscoverParams) (localipc.PresetModelsDiscoverResult, error) {
+	result, _, err := query[localipc.PresetModelsDiscoverResult](ctx, c, localipc.PresetModelsDiscover, p)
+	if err == nil && !result.PresetModelsDiscover.Matches(p) {
+		return localipc.PresetModelsDiscoverResult{}, localipc.Error{Code: "invalid_result"}
+	}
+	return result, inspectionError(err)
+}
+
 // ModelMetadataRefresh can publish a cache even if the reply is lost.
 // Core does not retain a receipt for this operation, so never replay it.
 func (c *Client) ModelMetadataRefresh(ctx context.Context, p localipc.ModelMetadataRefreshParams) (localipc.ModelMetadataRefreshResult, error) {
@@ -54,6 +62,22 @@ func (c *Client) OfficialCLICheck(ctx context.Context, p localipc.OfficialCLIChe
 	return result, inspectionError(err)
 }
 
+func (c *Client) OfficialSetupCheck(ctx context.Context, p localipc.OfficialSetupCheckParams) (localipc.OfficialSetupCheckResult, error) {
+	result, _, err := query[localipc.OfficialSetupCheckResult](ctx, c, localipc.OfficialSetupCheck, p)
+	if err == nil && result.OfficialSetupCheck.Product != p.Product {
+		return localipc.OfficialSetupCheckResult{}, localipc.Error{Code: "invalid_result"}
+	}
+	return result, inspectionError(err)
+}
+
+func (c *Client) OfficialModelsDiscover(ctx context.Context, p localipc.OfficialModelsDiscoverParams) (localipc.OfficialModelsDiscoverResult, error) {
+	result, _, err := query[localipc.OfficialModelsDiscoverResult](ctx, c, localipc.OfficialModelsDiscover, p)
+	if err == nil && !result.OfficialModelsDiscover.Matches(p) {
+		return localipc.OfficialModelsDiscoverResult{}, localipc.Error{Code: "invalid_result"}
+	}
+	return result, inspectionError(err)
+}
+
 // Only expose stable IPC codes and local cancellation or shutdown signals.
 // Transport errors and diagnostic details may contain paths or request data.
 func inspectionError(err error) error {
@@ -63,6 +87,7 @@ func inspectionError(err error) error {
 	}
 	if problem, ok := err.(localipc.Error); ok {
 		problem.Detail = ""
+		problem.Diagnostic = nil
 		// The generic wire decoder accepts any token as an error code.
 		switch problem.Code {
 		case "version_mismatch", "protocol_error", "unsupported_command", "instance_changed", "run_unresolved",

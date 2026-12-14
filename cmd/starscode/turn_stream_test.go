@@ -133,6 +133,43 @@ func TestCLIStreamFollowsOnlyTheReceivedTurn(t *testing.T) {
 	}
 }
 
+func TestCLIModelFallback(t *testing.T) {
+	var out, diagnostics bytes.Buffer
+	stream := turnStream{out: &out, diagnostics: newTurnOutput(t.Context(), &diagnostics)}
+	events := []driver.Event{
+		{Type: "delta", Text: "before"}, {Type: "model_fallback", Text: "session"},
+		{Type: "model_fallback", Text: "private"}, {Type: "model_fallback", Text: "local", Purpose: "private"},
+		{Type: "model_fallback", Text: "local", TaskID: fixtureChild}, {Type: "delta", Text: "after"},
+	}
+	for _, jsonMode := range []bool{false, true} {
+		out.Reset()
+		diagnostics.Reset()
+		if jsonMode {
+			stream.json = json.NewEncoder(&out)
+		}
+		for _, event := range events {
+			if err := stream.driverEvent(event); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if !jsonMode {
+			if out.String() != "beforeafter" || strings.Count(diagnostics.String(), "kept the original model selection") != 2 ||
+				!strings.Contains(diagnostics.String(), "session") || !strings.Contains(diagnostics.String(), "local response") ||
+				strings.Contains(diagnostics.String(), "private") {
+				t.Fatalf("stdout=%q, stderr=%q", out.String(), diagnostics.String())
+			}
+			continue
+		}
+		want := []map[string]any{
+			{"type": "delta", "text": "before"}, {"type": "model_fallback", "text": "session"},
+			{"type": "model_fallback", "text": "local", "task_id": fixtureChild}, {"type": "delta", "text": "after"},
+		}
+		if diagnostics.Len() != 0 || !reflect.DeepEqual(readRunJSONLines(t, out.String()), want) {
+			t.Fatalf("JSON=%q, stderr=%q", out.String(), diagnostics.String())
+		}
+	}
+}
+
 func TestCLISilentSubscriptionReportsTreeCommitFailure(t *testing.T) {
 	release := make(chan struct{})
 	home, workspace := configureRunTestProvider(t, func(w http.ResponseWriter, r *http.Request) {

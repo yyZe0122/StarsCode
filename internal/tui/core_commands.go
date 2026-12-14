@@ -114,10 +114,20 @@ func (m *coreModel) finishWork(w *coreWork) tea.Cmd {
 				m.markRunUnavailable("run_unresolved")
 			}
 		}
+		lostCandidates := m.client.Negotiated().SupportsProfileModelCandidates() && !r.client.Negotiated().SupportsProfileModelCandidates()
 		_ = m.client.Close()
 		m.client = r.client
 		hadHistory := m.historyCapable
 		m.historyCapable = slices.Contains(m.client.Negotiated().Capabilities, localipc.RootHistory)
+		if lostCandidates {
+			// detach has invalidated all outstanding history and stream tokens.
+			// A pinned resume may still hold a previous view's live blocks.
+			w.priorOutput = nil
+			if m.resume != nil {
+				m.resume.priorOutput = nil
+			}
+			m.dropCandidateNotices()
+		}
 		if hadHistory && !m.historyCapable && (w.kind != coreLoad || r.replay) {
 			hadExcerpt := !m.history.ready
 			m.setHistoryHead(0)
@@ -224,11 +234,11 @@ func (m *coreModel) restoreRejectedDraft(w *coreWork) {
 	}
 	switch {
 	case !current || late && code == "run_unresolved":
-		m.unresolved[w.draftKey] = err.Error()
+		m.unresolved[w.draftKey] = coreTurnError(err)
 	case !late || code == string(driver.BindingMismatch) && w.draftKey != "" && w.draftKey == m.root.TreeID:
 		m.writeError(err)
 	case rejected:
-		m.notice = err.Error()
+		m.notice = coreTurnError(err)
 	}
 	if w.handoffBase == 0 {
 		return
@@ -253,8 +263,21 @@ func (m *coreModel) restoreRejectedDraft(w *coreWork) {
 	}
 }
 
+func coreTurnError(err error) string {
+	switch code := coreErrorCode(err); code {
+	case "profile_candidates_exhausted":
+		return "角色候选模型已用尽，请检查角色配置和可用额度 · " + code
+	case "session_binding_missing":
+		return "缺少连接身份摘要，历史只读。请用 /new 新建会话 · " + code
+	case "session_connection_changed":
+		return "原连接已删除或地址、模型、认证范围已变，续聊暂停。请恢复原连接或用 /new 新建，不会自动重发 · " + code
+	default:
+		return err.Error()
+	}
+}
+
 func (m *coreModel) writeError(err error) {
-	m.notice = err.Error()
+	m.notice = coreTurnError(err)
 	switch coreErrorCode(err) {
 	case "run_unresolved":
 		m.detach()
@@ -294,7 +317,8 @@ func (m *coreModel) loadView() tea.Cmd {
 			r.err = err
 			return r
 		}
-		if phase == coreReconnecting && !changed {
+		if phase == coreReconnecting && !changed &&
+			c.Negotiated().SupportsProfileModelCandidates() == next.Negotiated().SupportsProfileModelCandidates() {
 			return coreWorkResult{client: next, replay: true}
 		}
 		if changed {

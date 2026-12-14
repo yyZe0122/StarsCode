@@ -119,18 +119,16 @@ func (p Provider) generate(ctx context.Context, request providerapi.CompletionRe
 	if err != nil {
 		return empty, err
 	}
-	client := p.client
-	if len(payload.videos) != 0 {
-		p.redactErrors = true
-		req.GetBody = nil
-		once := *client
-		once.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-		client = &once
+	video := len(payload.videos) != 0
+	classify := providerhttp.GeminiRejection
+	p.redactErrors = p.redactErrors || request.SingleAttempt || video
+	if video {
+		classify = nil
 		defer func() { err = videoFailure(p.name, err) }()
 	}
-	response, err := client.Do(req)
+	response, err := providerhttp.Do(p.name, p.client, req, video || request.SingleAttempt, classify)
 	if err != nil {
-		return empty, providerhttp.NetworkError(p.name, ctx, err)
+		return empty, err
 	}
 	defer response.Body.Close()
 	if response.StatusCode < 200 || response.StatusCode >= 300 {

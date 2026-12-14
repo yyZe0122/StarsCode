@@ -89,7 +89,8 @@ func decodeFirstRoot(event session.TreeEvent, history v2DriverRules) (startRecor
 	// Check the complete binding even if the profile was removed from only
 	// one side of the start. Older records keep their original scan rules.
 	if start.Profile != (profileRecord{}) || start.Rules.mentionsProfile() || start.hasWorkflowHeader() || start.WorkflowAttempt != nil ||
-		start.Media != nil || start.SeedPortID != "" || start.OutputModality != "" {
+		start.Media != nil || start.SeedPortID != "" || start.OutputModality != "" ||
+		start.OfficialScope != "" || start.Binding.Identity != "" || start.CandidateCount != 0 || start.WorkflowAmendment != nil || start.Selection.Driver == v2Antigravity {
 		if _, err := emptyTree(treeID).project(event.Seq, start, history); err != nil {
 			return startRecord{}, err
 		}

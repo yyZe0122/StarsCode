@@ -7,6 +7,7 @@ import (
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/driver/acp"
+	"github.com/yyZe0122/starscode/v2/internal/driver/antigravity"
 	"github.com/yyZe0122/starscode/v2/internal/driver/claude"
 	"github.com/yyZe0122/starscode/v2/internal/driver/codex"
 	"github.com/yyZe0122/starscode/v2/internal/driver/native"
@@ -38,10 +39,13 @@ type driverAdapter struct {
 }
 
 type driverBinding struct {
-	selection driver.Selection
-	modelID   string
-	profile   *acpProfileRecord
-	bind      func(w *workspace, ref string, saved *rootBackend) (driver.Driver, error)
+	selection                     driver.Selection
+	modelID                       string
+	effort                        string
+	protocol, address, authFields string
+	scope                         officialScope
+	profile                       *acpProfileRecord
+	bind                          func(w *workspace, ref string, saved *rootBackend) (driver.Driver, error)
 }
 
 type driverRegistry map[string]driverAdapter
@@ -94,6 +98,11 @@ func builtinDriverAdapters() []driverAdapter {
 			interrupted: acp.ErrInterrupted, limitedSteps: acp.LimitedSteps, validRef: acp.ValidSessionID,
 			checkSelection: acp.CheckSelection, checkRootRef: checkBoundRootRef, prepare: prepareACP,
 		},
+		{
+			id: antigravity.ID, name: "Antigravity CLI", kind: officialDriver, caps: (antigravity.Driver{}).Describe(),
+			limitedSteps: antigravity.LimitedSteps, validRef: idPattern.MatchString,
+			checkSelection: antigravity.CheckSelection, checkRootRef: checkBoundRootRef, prepare: prepareAntigravity,
+		},
 	}
 }
 
@@ -145,8 +154,13 @@ func prepareNative(_ *Core, snapshot *providerconfig.Snapshot, selected driver.S
 		return driverBinding{}, err
 	}
 	selected.Model, selected.Provider = resolved.SelectionRef, resolved.ProviderID
+	address, auth, err := nativeConnection(resolved)
+	if err != nil {
+		return driverBinding{}, err
+	}
 	return driverBinding{
-		selection: selected, modelID: resolved.ModelID,
+		selection: selected, modelID: resolved.ModelID, effort: resolved.ReasoningEffort,
+		protocol: resolved.Protocol, address: address, authFields: auth,
 		bind: func(w *workspace, _ string, _ *rootBackend) (driver.Driver, error) {
 			if err := w.engine.PrepareModel(*resolved); err != nil {
 				return nil, err
@@ -156,33 +170,68 @@ func prepareNative(_ *Core, snapshot *providerconfig.Snapshot, selected driver.S
 	}, nil
 }
 
-func resolveOfficial(snapshot *providerconfig.Snapshot, selected driver.Selection) (driverBinding, providerconfig.OfficialInstance, error) {
+// Use the same model syntax for catalog hints, snapshot admission and launch.
+func validDriverModelID(driverID, model string) bool {
+	switch driverID {
+	case claude.ID:
+		return claude.ValidModelID(model)
+	case antigravity.ID:
+		return antigravity.ValidModelID(model)
+	}
+	return true
+}
+
+func resolveOfficial(c *Core, snapshot *providerconfig.Snapshot, selected driver.Selection) (driverBinding, providerconfig.OfficialInstance, error) {
 	provider, model, ok := driver.SplitModelRef(selected.Model)
-	if !ok {
+	if !ok || !validDriverModelID(selected.Driver, model) {
 		return driverBinding{}, providerconfig.OfficialInstance{}, driver.InvalidSelection
 	}
 	instance, err := snapshot.OfficialInstance(selected.Driver, provider)
+	if err != nil {
+		return driverBinding{}, instance, err
+	}
+	var scope string
+	if instance.AuthMode() == "local" && (instance.Driver() == codex.ID || instance.ACPProfile() == providerconfig.KimiCodeACPProfile) {
+		scope, err = agentenv.OfficialScopeContext(c.life, instance, c.configDir, c.inspectionWorkspaces())
+	} else {
+		scope, err = agentenv.OfficialScope(instance)
+	}
 	selected.Provider = provider
-	return driverBinding{selection: selected, modelID: model}, instance, err
+	return driverBinding{selection: selected, modelID: model, effort: instance.ModelEffort(model), scope: officialScope(scope),
+		protocol: instance.ACPProfile(), address: instance.AuthMode()}, instance, err
+}
+
+func prepareAntigravity(c *Core, snapshot *providerconfig.Snapshot, selected driver.Selection) (driverBinding, error) {
+	binding, instance, err := resolveOfficial(c, snapshot, selected)
+	if err != nil {
+		return driverBinding{}, err
+	}
+	binding.bind = func(_ *workspace, _ string, saved *rootBackend) (driver.Driver, error) {
+		var conversation string
+		if saved != nil {
+			conversation = saved.agyConversationID
+			if conversation == "" {
+				return nil, driver.BindingMismatch
+			}
+		}
+		return antigravity.NewDriver(instance, c.configDir, !c.log.Persistent(), conversation, c.shouldWithholdInput), nil
+	}
+	return binding, nil
 }
 
 func prepareCodex(c *Core, snapshot *providerconfig.Snapshot, selected driver.Selection) (driverBinding, error) {
-	binding, instance, err := resolveOfficial(snapshot, selected)
+	binding, instance, err := resolveOfficial(c, snapshot, selected)
 	if err != nil {
 		return driverBinding{}, err
 	}
 	binding.bind = func(*workspace, string, *rootBackend) (driver.Driver, error) {
-		return codex.NewDriver(instance, c.configDir, !c.log.Persistent(), c.codexPolicy), nil
+		return codex.NewDriver(instance, c.configDir, !c.log.Persistent(), c.codexPolicy, string(binding.scope)), nil
 	}
 	return binding, nil
 }
 
 func prepareClaude(c *Core, snapshot *providerconfig.Snapshot, selected driver.Selection) (driverBinding, error) {
-	_, model, _ := driver.SplitModelRef(selected.Model)
-	if !claude.ValidModelID(model) {
-		return driverBinding{}, driver.InvalidSelection
-	}
-	binding, instance, err := resolveOfficial(snapshot, selected)
+	binding, instance, err := resolveOfficial(c, snapshot, selected)
 	if err != nil {
 		return driverBinding{}, err
 	}
@@ -193,7 +242,7 @@ func prepareClaude(c *Core, snapshot *providerconfig.Snapshot, selected driver.S
 }
 
 func prepareACP(c *Core, snapshot *providerconfig.Snapshot, selected driver.Selection) (driverBinding, error) {
-	binding, instance, err := resolveOfficial(snapshot, selected)
+	binding, instance, err := resolveOfficial(c, snapshot, selected)
 	if err != nil {
 		return driverBinding{}, err
 	}
@@ -206,7 +255,7 @@ func prepareACP(c *Core, snapshot *providerconfig.Snapshot, selected driver.Sele
 		if saved != nil && saved.acpProfile != *binding.profile {
 			return nil, driver.BindingMismatch
 		}
-		backend := acp.NewDriver(instance, c.configDir, !c.log.Persistent())
+		backend := acp.NewDriver(instance, c.configDir, !c.log.Persistent(), string(binding.scope))
 		if saved != nil && saved.ruleFree {
 			backend = backend.WithVerifiedRuleFreeRef(ref)
 		}

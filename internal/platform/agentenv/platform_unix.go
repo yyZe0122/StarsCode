@@ -57,6 +57,25 @@ func (p directoryPolicy) checkCredential(path string) error {
 	return checkPrivateACL(path)
 }
 
+func (p directoryPolicy) checkLocalHome(path string) error {
+	return p.checkLocalEntry(path, true)
+}
+
+// Product-owned data can have ordinary umask permissions. Only the owner
+// may change an entry used to discover credentials or policy.
+func (p directoryPolicy) checkLocalEntry(path string, dir bool) error {
+	var stat unix.Stat_t
+	if err := unix.Lstat(path, &stat); err != nil {
+		return err
+	}
+	if stat.Uid != p.uid || stat.Mode&0o022 != 0 ||
+		dir && stat.Mode&unix.S_IFMT != unix.S_IFDIR ||
+		!dir && (stat.Mode&unix.S_IFMT != unix.S_IFREG || stat.Nlink != 1) {
+		return errors.New("expected a direct entry owned and writable only by the current user")
+	}
+	return checkPrivateACL(path)
+}
+
 func (p directoryPolicy) checkProductDirectory(path string) error {
 	return p.checkDirectory(path, true)
 }

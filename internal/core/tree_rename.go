@@ -26,7 +26,7 @@ func decodeRename(payload json.RawMessage) (renameRecord, error) {
 	return r, nil
 }
 
-// Read backwards from the index scan's fixed head. A workflow termination
+// Read backwards from the index scan's fixed head. Idle workflow decisions
 // can intervene between a finished run and its renames. Confirm the original
 // row without seeding a tree.
 func (c *Core) renamedTitle(ctx context.Context, tree indexedSession) (string, error) {
@@ -43,7 +43,7 @@ func (c *Core) renamedTitle(ctx context.Context, tree indexedSession) (string, e
 				}
 				continue
 			}
-			if latest.Seq == 0 || row.Type == workflowTerminated {
+			if latest.Seq == 0 || row.Type == workflowTerminated || row.Type == workflowResumeRejected {
 				continue
 			}
 			if row.Type != runFinished {

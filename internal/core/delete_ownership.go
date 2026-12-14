@@ -73,14 +73,16 @@ func (c *Core) nativeBindings(s *treeState) (map[string]session.NativeDeleteRef,
 	}
 	var worktrees string
 	for id, node := range s.nodes {
-		if id == s.view.TreeID || c.history[node.selection.Driver].official {
+		if id == s.view.TreeID || c.history[node.selection.Driver].official && !node.nativeStarted {
 			continue
 		}
-		if node.selection.Driver != driver.NativeID {
+		if node.selection.Driver != driver.NativeID && !node.nativeStarted {
 			return nil, errStorage
 		}
+		// The private child always uses the host ID. The effective backend
+		// may now refer to a different, official session.
 		ref := session.NativeDeleteRef{
-			ID: node.selection.BackendRef, ParentID: node.parent, Kind: node.selection.Role,
+			ID: id, ParentID: node.parent, Kind: node.selection.Role,
 			Workspace: s.workspace, WorkspaceID: s.workspaceID, AllowMissing: !node.started,
 		}
 		if owner := node.worktreeOwner; owner != "" {

@@ -2,6 +2,10 @@
 
 package agentenv
 
+func codexSystemConfig() (string, error) {
+	return "/etc/codex/config.toml", nil
+}
+
 func codexPolicyFiles() ([]policyFile, error) {
 	return []policyFile{
 		{name: "system requirements", path: "/etc/codex/requirements.toml"},

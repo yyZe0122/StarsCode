@@ -9,6 +9,7 @@ import (
 	"github.com/yyZe0122/starscode/v2/internal/agentprofile"
 	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
+	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
 	"github.com/yyZe0122/starscode/v2/internal/templatestore"
 )
 
@@ -36,19 +37,51 @@ func (c *Core) templateWorkspace(ctx context.Context, workspace string, scope dr
 }
 
 func (c *Core) templateChecks() agentprofile.Checks {
-	// Only a project declaration needs the saved credentials. Share one
-	// read across all fields and rows of this request, even before first use.
-	saved := sync.OnceValues(func() (func(string) bool, error) {
+	// A physical save checks every binding and project field against the
+	// same saved inputs. Reading a template never requires a valid catalog.
+	inputs := sync.OnceValues(func() (providerconfig.Inputs, error) {
 		c.configMu.Lock()
-		in, err := c.readConfigInputs()
-		c.configMu.Unlock()
+		defer c.configMu.Unlock()
+		return c.readConfigInputs()
+	})
+	saved := sync.OnceValues(func() (func(string) bool, error) {
+		in, err := inputs()
 		if err != nil {
 			return nil, err
 		}
 		return in.ProfileCredentialMatcher()
 	})
+	instances := sync.OnceValues(func() (map[string]providerconfig.CatalogInstance, error) {
+		in, err := inputs()
+		if err != nil {
+			return nil, errStorage
+		}
+		data, err := in.Catalog()
+		if err != nil {
+			return nil, errStorage
+		}
+		byID := make(map[string]providerconfig.CatalogInstance, len(data.Instances))
+		for _, instance := range data.Instances {
+			byID[instance.ID] = instance
+		}
+		return byID, nil
+	})
 	return agentprofile.Checks{
-		Observe: c.recordScan, CheckInstance: c.checkProfileInstance,
+		Observe: c.recordScan,
+		CheckInstance: func(id, instance string) error {
+			all, err := instances()
+			if err == nil && all[instance].Driver != id {
+				return driver.BindingMismatch
+			}
+			return err
+		},
+		CheckNativeEffort: func(instance string) error {
+			all, err := instances()
+			if err == nil && !supportsNativeEffort(all[instance].Protocol) {
+				return driver.BindingMismatch
+			}
+			return err
+		},
 		Withhold: func(text string) bool {
 			match, err := saved()
 			return err != nil || match(text) || c.shouldWithholdInput(text)
@@ -63,21 +96,6 @@ func (c *Core) profileStore(ctx context.Context, workspace string, scope driver.
 	}
 	store, err := agentprofile.NewStore(c.configDir, workspace, key, writable, c.templateChecks())
 	return store, profileFailure(err)
-}
-
-// Store calls this under the physical write lock, only for explicit saves.
-// A hand-entered model need not appear in the instance's catalog.
-func (c *Core) checkProfileInstance(driverID, instanceID string) error {
-	data, _, _, err := c.catalogSource("saved")
-	if err != nil {
-		return errStorage
-	}
-	for _, instance := range data.Instances {
-		if instance.ID == instanceID && instance.Driver == driverID {
-			return nil
-		}
-	}
-	return driver.BindingMismatch
 }
 
 func (c *Core) ProfilesList(ctx context.Context, p localipc.ProfilesListParams) (localipc.ProfilesListResult, error) {
@@ -147,6 +165,7 @@ func (c *Core) templateReadError(ctx context.Context, err error) error {
 
 func (c *Core) ProfileSave(ctx context.Context, p localipc.ProfileSaveParams) (localipc.ProfileWriteResult, error) {
 	return c.writeProfile(ctx, p.Workspace, p.Scope, func(store agentprofile.Store) (agentprofile.Receipt, error) {
+		store.NoModelCandidates = p.NoProfileCandidates
 		return store.Save(p.Scope, p.ProfileID, p.ExpectedRevision, p.Profile)
 	})
 }
@@ -188,6 +207,8 @@ func profileFailure(err error) error {
 		return nil
 	case errors.Is(err, agentprofile.ErrNotFound):
 		return errNotFound
+	case errors.Is(err, agentprofile.ErrModelCandidates):
+		return localipc.CommandError("unsupported_command")
 	case errors.Is(err, agentprofile.ErrInvalid), errors.Is(err, driver.InvalidSelection), errors.Is(err, templatestore.ErrTooLarge):
 		return localipc.CommandError("profile_invalid")
 	case errors.Is(err, templatestore.ErrUnsafe):

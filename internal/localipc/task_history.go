@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 )
 
 const (
@@ -17,13 +18,15 @@ type taskHistoryHost interface {
 }
 
 type TaskHistoryParams struct {
-	Workspace    string `json:"workspace"`
-	TreeID       string `json:"tree_id"`
-	TaskID       string `json:"task_id"`
-	HeadSeq      int64  `json:"head_seq,string"`
-	AdmissionSeq *int64 `json:"admission_seq,string,omitempty"`
-	BeforeSeq    *int64 `json:"before_seq,string,omitempty"`
-	AfterSeq     *int64 `json:"after_seq,string,omitempty"`
+	Workspace              string `json:"workspace"`
+	TreeID                 string `json:"tree_id"`
+	TaskID                 string `json:"task_id"`
+	HeadSeq                int64  `json:"head_seq,string"`
+	AdmissionSeq           *int64 `json:"admission_seq,string,omitempty"`
+	BeforeSeq              *int64 `json:"before_seq,string,omitempty"`
+	AfterSeq               *int64 `json:"after_seq,string,omitempty"`
+	ModelFallbackNotice    bool   `json:"-"` // Set from the connection, never a request option.
+	ProfileModelCandidates bool   `json:"-"`
 }
 
 func taskHistoryMethod(method string) bool {
@@ -57,6 +60,8 @@ func (c *serverConn) dispatchTaskHistory(ctx context.Context, req Request) error
 		return err
 	}
 	if p, ok := params.(TaskHistoryParams); ok {
+		p.ModelFallbackNotice = slices.Contains(c.capabilities, ModelFallbackNotice)
+		p.ProfileModelCandidates = c.profileCandidates
 		c.readHistory(ctx, req.RequestID, p.TreeID, func(ctx context.Context) (any, error) {
 			result, err := c.server.taskHistory.TaskHistory(ctx, p)
 			if err == nil && !result.Matches(p) {

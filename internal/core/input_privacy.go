@@ -1,6 +1,10 @@
 package core
 
-import "regexp"
+import (
+	"regexp"
+
+	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
+)
 
 var sensitiveInputFormat = regexp.MustCompile(
 	`(?i)\b(?:authorization|cookie|api-?key|x-auth|(?:x|auth|access|private|api)-token)["']?[ \t]*:[ \t]*["']?[^\s"']` +
@@ -8,11 +12,23 @@ var sensitiveInputFormat = regexp.MustCompile(
 		`|data:(?:image|audio|video)/[^,\s]+,`)
 
 // shouldWithholdInput checks the complete input or title before any shortening.
-// Call without Core.mu or configMu: loadSnapshot takes configMu before Core.mu.
+// A superseded version may still be preparing a root or serving its children.
+// Call without Core.mu or configMu: publication takes configMu before Core.mu.
 func (c *Core) shouldWithholdInput(text string) bool {
 	c.configMu.Lock()
-	snapshot := c.snapshot
+	snapshots := make([]*providerconfig.Snapshot, 0, len(c.inUse)+1)
+	for live := range c.inUse {
+		snapshots = append(snapshots, live)
+	}
+	if c.snapshot != nil && c.inUse[c.snapshot].users == 0 {
+		snapshots = append(snapshots, c.snapshot)
+	}
 	saved := c.savedCreds.ContainsCredential(text)
 	c.configMu.Unlock()
-	return saved || snapshot != nil && snapshot.ContainsCredential(text) || sensitiveInputFormat.MatchString(text)
+	for _, snapshot := range snapshots {
+		if snapshot.ContainsCredential(text) {
+			return true
+		}
+	}
+	return saved || sensitiveInputFormat.MatchString(text)
 }

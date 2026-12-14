@@ -14,7 +14,7 @@ import (
 func openHistoryPeer(t *testing.T, ctx context.Context, minor uint32, granted ...string) (*coreclient.Client, net.Conn) {
 	t.Helper()
 	conn, peer := pipePair(t, ctx)
-	caps := []string{localipc.RootHistory, localipc.TaskHistory}
+	caps := []string{localipc.ModelFallbackNotice, localipc.RootHistory, localipc.TaskHistory}
 	open := async(func() (*coreclient.Client, error) {
 		return coreclient.Open(ctx, conn, coreclient.Handshake{MinMinor: 6, MaxMinor: 7, OptionalCapabilities: caps},
 			func(context.Context) (net.Conn, error) {
@@ -39,12 +39,15 @@ func TestHistoryClientGatesBeforeWriting(t *testing.T) {
 		minor uint32
 		grant []string
 	}{
-		{6, []string{localipc.TaskHistory, localipc.RootHistory}},
+		{6, []string{localipc.TaskHistory, localipc.RootHistory, localipc.ModelFallbackNotice}},
 		{7, []string{localipc.RootHistory}},
 		{7, []string{localipc.TaskHistory}},
 	} {
 		ctx := testContext(t)
 		client, peer := openHistoryPeer(t, ctx, tc.minor, tc.grant...)
+		if slices.Contains(client.Negotiated().Capabilities, localipc.ModelFallbackNotice) {
+			t.Fatal("unexpected model_fallback_notice grant")
+		}
 		_, err := client.RootHistory(ctx, localipc.RootHistoryParams{IncludeInput: true, Workspace: "\xff"})
 		checkCode(t, err, "unsupported_command")
 		if tc.minor < 7 || !slices.Contains(tc.grant, localipc.TaskHistory) {
@@ -63,7 +66,7 @@ func TestHistoryClientGatesBeforeWriting(t *testing.T) {
 
 func TestHistoryClientConcurrentQueriesAndResponseBinding(t *testing.T) {
 	ctx := testContext(t)
-	client, peer := openHistoryPeer(t, ctx, 7, localipc.TaskHistory, localipc.RootHistory)
+	client, peer := openHistoryPeer(t, ctx, 7, localipc.TaskHistory, localipc.RootHistory, localipc.ModelFallbackNotice)
 	const at = "2026-01-01T00:00:00Z"
 	tp := localipc.TaskHistoryParams{Workspace: "/work", TreeID: treeA, TaskID: treeB, HeadSeq: 12,
 		AdmissionSeq: new(int64(3)), AfterSeq: new(int64(2))}
@@ -81,6 +84,12 @@ func TestHistoryClientConcurrentQueriesAndResponseBinding(t *testing.T) {
 		Records: []localipc.RootHistoryRecord{{Seq: 1, At: at, RunID: runID, Type: "run.started",
 			Input: &localipc.HistoryInput{Kind: "user", State: "recorded", Bytes: 3, Text: "问"}}},
 	}}
+	task.TaskHistory.Records = append(task.TaskHistory.Records, localipc.TaskHistoryRecord{
+		Seq: 4, At: at, RunID: runID, AdmissionSeq: 3, Type: "model_fallback", Text: "local",
+	})
+	root.RootHistory.Records = append(root.RootHistory.Records, localipc.RootHistoryRecord{
+		Seq: 2, At: at, RunID: runID, Type: "model_fallback", Text: "session",
+	})
 	taskQuery := func() (localipc.TaskHistoryResult, error) { return client.TaskHistory(ctx, tp) }
 	inputQuery := func() (localipc.HistoryInputReadResult, error) { return client.HistoryInputRead(ctx, ip) }
 	rootQuery := func() (localipc.RootHistoryResult, error) { return client.RootHistory(ctx, rp) }

@@ -516,7 +516,7 @@ func TestClaudeChildColdResumeKeepsBindingAndRegistration(t *testing.T) {
 			tree.mu.Unlock()
 			cold.releaseTree(tree)
 			init := f.events(t, "initialize")
-			if count != 3 || len(init) != 2 || init[1].AppendSystemPrompt == nil || *init[1].AppendSystemPrompt != "" {
+			if count != 3 || len(init) != 2 || init[1].AppendSystemPrompt == nil || init[1].RuleText != "" {
 				t.Fatalf("resume allocated a node or retained old rules: nodes=%d, init=%+v", count, init)
 			}
 			wrongParent := handoffStart(t, peer, "wrong-parent", f.nativeParams("try from sibling", &run.TreeID))

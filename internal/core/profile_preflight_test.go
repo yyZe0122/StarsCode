@@ -98,10 +98,14 @@ func TestProfilePreflightIPC(t *testing.T) {
 			requireStatus(t, c, localipc.RunParams(run), completed)
 			selected := *(<-calls).Selection
 			selected.BackendRef = ""
-			writeSelectionConfig(t, config, initial)
 			running := requirePreflight(t, client, q, "allowed", "supported")
 			if running.Basis != "running" || running.Selection.Model != "test/model" || *running.Selection != handoffSelection(selected) {
 				t.Fatalf("preview diverged from the running binding: %+v", running)
+			}
+			writeSelectionConfig(t, config, initial)
+			next := requirePreflight(t, client, q, "allowed", "supported")
+			if next.Basis != "prospective" || *next.Selection != *preview.Selection || c.snapshot.Main != selected.Model {
+				t.Fatalf("preflight did not preview the saved configuration independently: %+v", next)
 			}
 			if mode == "ephemeral" {
 				if err := c.Close(); err != nil || !maps.Equal(home, indexFiles(t, config)) || !maps.Equal(work, indexFiles(t, dir)) {
@@ -173,8 +177,7 @@ func TestProfilePreflightParentAndCheckout(t *testing.T) {
 	l.incoming <- server
 	client := preflightClient(t, peer)
 	p := treeProfileTemplate(agentprofile.Planet, "private child")
-	project := filepath.Join(dir, ".starscode")
-	q := localipc.ProfilePreflightParams{Workspace: dir, Ref: writeChildProfile(t, project, driver.ProjectScope, p)}
+	q := localipc.ProfilePreflightParams{Workspace: dir, Ref: writeChildProfile(t, config, driver.GlobalScope, p)}
 	requirePreflight(t, client, q, "conditional", "parent_required")
 	run, root, finish := startTaskTreeRun(t, c, calls, localipc.StartTurnParams{Workspace: dir})
 	defer finish()
@@ -191,7 +194,7 @@ func TestProfilePreflightParentAndCheckout(t *testing.T) {
 	}
 	p.ProfileID, p.Worktree = "isolated", agentprofile.Isolated
 	isolated := q
-	isolated.Ref = writeChildProfile(t, project, driver.ProjectScope, p)
+	isolated.Ref = writeChildProfile(t, config, driver.GlobalScope, p)
 	got := requirePreflight(t, client, isolated, "conditional", "worktree_checkout_required")
 	if got.Selection.Permission != uint8(driver.FileWrite|driver.Task) || taskTreeView(t, c, run.TreeID).Seq != head {
 		t.Fatal("checkout preview retained forbidden effects or changed the tree")

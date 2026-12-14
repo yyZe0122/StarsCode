@@ -17,15 +17,15 @@ func (c *Core) runBoundChild(child childDispatch, node *AdmittedNode, work drive
 	if err != nil {
 		return "", nil, err
 	}
-	spec := driver.TurnSpec{Workspace: node.Workspace, Selection: selected, ModelID: call.binding.modelID, Rules: rules,
-		TaskRegistered: official && selected.Permission&driver.Task != 0}
+	spec := driver.TurnSpec{Workspace: node.Workspace, Selection: selected, ModelID: call.binding.modelID, Rules: rules, Effort: node.Effort,
+		TaskRegistered: official && selected.Permission&driver.Task != 0, Directory: opts.Tasks.Directory}
 	t := call.run.tree
 	var saved *rootBackend
 	if !child.create {
 		t.mu.Lock()
 		binding := t.state.nodes[node.TaskID]
 		t.mu.Unlock()
-		saved = &rootBackend{permission: binding.selection.Permission, usage: binding.usage}
+		saved = &rootBackend{permission: binding.selection.Permission, usage: binding.usage, scope: binding.scope}
 		spec.PriorUsage = saved.usage
 		spec.TaskRegistered = official && saved.permission&driver.Task != 0
 	}
@@ -65,7 +65,7 @@ func (c *Core) runBoundChild(child childDispatch, node *AdmittedNode, work drive
 	}
 	if official {
 		t.mu.Lock()
-		if t.state.backendRefUsed(node.TaskID, selected) {
+		if t.state.backendRefUsed(node.TaskID, selected, call.binding.scope) {
 			t.mu.Unlock()
 			return "", handle, driver.BindingMismatch
 		}
@@ -145,19 +145,27 @@ func collectInterruptedUsage(handle driver.Handle, adapter driverAdapter, finish
 	}
 }
 
+// Official roots borrow one Native engine lazily. Keep it until the root
+// has sealed and waited for all descendants, including their cleanup.
+func (c *Core) nativeWorkspace(r *turn) (*workspace, error) {
+	r.engineMu.Lock()
+	defer r.engineMu.Unlock()
+	if r.engine != nil {
+		return r.engine, nil
+	}
+	path, info, id, err := resolveWorkspace(r.workspace)
+	if err != nil || id != r.workspaceID {
+		return nil, workspaceChanged(r.workspace)
+	}
+	r.engine, err = c.workspace(path, info, id, r.snapshot)
+	return r.engine, err
+}
+
 func (c *Core) runNativeChild(child childDispatch, node AdmittedNode, work driver.TaskWork, opts driver.TurnOptions) (string, error) {
 	call := child.call
-	r := call.run
-	w := r.engine
-	if w == nil {
-		path, info, id, err := resolveWorkspace(r.workspace)
-		if err != nil || id != r.workspaceID {
-			return "", workspaceChanged(r.workspace)
-		}
-		w, err = c.workspace(path, info, id)
-		if err != nil {
-			return "", err
-		}
+	w, err := c.nativeWorkspace(call.run)
+	if err != nil {
+		return "", err
 	}
 	if err := c.narrowChildDuration(call, &node); err != nil {
 		return "", err
@@ -175,6 +183,6 @@ func (c *Core) narrowChildDuration(call *scheduledCall, node *AdmittedNode) erro
 	if !call.held || !c.allowedAtLocked(call, at) {
 		return interactionCancellation(call)
 	}
-	node.Budget.Duration = call.remainingDuration(at)
+	node.Budget.Duration = min(node.Budget.Duration, call.remainingDuration(at))
 	return nil
 }

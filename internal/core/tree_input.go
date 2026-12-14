@@ -114,7 +114,8 @@ func (in *inputRecord) appendContext(ctx context.Context) (context.Context, erro
 
 // Only the public copy is sized and published. Keep the original bytes for
 // storage and confirmation, including when replay catches up a seeded tree.
-func checkedTreePayload(view treeProjection, typ string, record any, raw json.RawMessage) (json.RawMessage, *inputRecord, error) {
+func checkedTreePayload(view treeProjection, typ string, original any, raw json.RawMessage) (json.RawMessage, *inputRecord, error) {
+	record := original
 	var input *inputRecord
 	var expected string
 	var encode bool
@@ -123,20 +124,41 @@ func checkedTreePayload(view treeProjection, typ string, record any, raw json.Ra
 		expected = rootRenamed
 		raw = json.RawMessage(`{}`)
 	case startRecord:
-		expected, encode = runStarted, row.WorkflowAttempt != nil || row.WorkflowControl != nil || row.Media != nil || row.SeedPortID != "" || row.OutputModality != ""
+		expected, encode = runStarted, row.WorkflowAttempt != nil || row.WorkflowControl != nil || row.WorkflowAmendment != nil || row.Media != nil || row.SeedPortID != "" || row.OutputModality != "" || row.OfficialScope != "" || row.Binding.Identity != "" || row.CandidateCount != 0
+		row.CandidateCount = 0
+		row.Binding = sessionBinding{}
+		row.OfficialScope = ""
 		input = row.Input
 		row.Media, row.SeedPortID, row.OutputModality = nil, "", ""
 		row.InputVersion, row.Input = 0, nil
 		row.WorkflowVersion, row.WorkflowRef, row.WorkflowDigest = 0, workflow.Ref{}, ""
 		row.WorkflowGraph, row.WorkflowAttempt, row.WorkflowControl = nil, nil, nil
+		row.WorkflowModels = nil
+		row.WorkflowAmendment = nil
 		record = row
 	case taskAdmissionRecord:
-		expected, encode = taskAdmitted, row.WorkflowAttempt != nil || row.Media != nil
+		expected, encode = taskAdmitted, row.WorkflowAttempt != nil || row.Media != nil || row.OfficialScope != "" || row.Binding.Identity != "" || row.CandidateCount != 0
+		row.CandidateCount = 0
+		row.Binding = sessionBinding{}
+		row.OfficialScope = ""
 		input = row.Input
 		row.Input, row.WorkflowAttempt, row.Media = nil, nil, nil
 		record = row
+	case candidateSwitchRecord:
+		// The sequence is public. Only authorized connections receive the
+		// separate candidate notice, never the new private backend binding.
+		expected, encode = candidateSwitched, true
+		record = struct {
+			RunID  string `json:"run_id"`
+			TaskID string `json:"task_id"`
+		}{row.RunID, row.TaskID}
 	case outputRecord:
 		expected, encode = driverOutput, row.Outputs != nil || row.Review != "" || row.Media != nil
+		if row.CandidateExhausted != nil {
+			encode = true
+			row.CandidateExhausted = nil
+			row.Event.Text = failed
+		}
 		row.Outputs, row.Review, row.Media = nil, "", nil
 		record = row
 	case interactionRequestRecord:
@@ -144,7 +166,9 @@ func checkedTreePayload(view treeProjection, typ string, record any, raw json.Ra
 		row.Gate = nil
 		record = row
 	case finishRecord:
-		expected, encode = runFinished, row.NeedsDecision != nil || row.WorkflowResolution != nil || row.Media != nil
+		expected, encode = runFinished, row.NeedsDecision != nil || row.WorkflowResolution != nil || row.Media != nil || row.AgyConversationID != "" || row.CandidateExhausted != nil
+		row.CandidateExhausted = nil
+		row.AgyConversationID = ""
 		row.NeedsDecision, row.WorkflowResolution, row.Media = nil, nil, nil
 		record = row
 	case workflowSeedRecord:
@@ -153,6 +177,8 @@ func checkedTreePayload(view treeProjection, typ string, record any, raw json.Ra
 		expected, raw = workflowReworked, json.RawMessage(`{}`)
 	case workflowCompleteRecord:
 		expected, raw = workflowCompleteRequested, json.RawMessage(`{}`)
+	case workflowResumeRejectedRecord:
+		expected, raw = workflowResumeRejected, json.RawMessage(`{}`)
 	case workflowTerminatedRecord:
 		expected, raw = workflowTerminated, json.RawMessage(`{}`)
 	case taskStateRecord:
@@ -180,5 +206,5 @@ func checkedTreePayload(view treeProjection, typ string, record any, raw json.Ra
 		}
 		raw = public
 	}
-	return raw, input, checkFrames(view.TreeView, typ, raw)
+	return raw, input, checkFrames(view.TreeView, typ, raw, original)
 }

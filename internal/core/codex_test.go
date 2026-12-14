@@ -278,6 +278,48 @@ func (f *codexCase) finish(t *testing.T, run localipc.StartTurnResult, state str
 	return got
 }
 
+func TestCodexExplicitModelWithMissingDefaultCredential(t *testing.T) {
+	install := newCodexInstall(t)
+	f := install.scenario(t, "", "")
+	t.Setenv("STARSCODE_TEST_DEEPSEEK_KEY", "")
+	const main = "deepseek1/deepseek-chat"
+	config := fmt.Sprintf(`{"model":%q,"provider":{
+		"deepseek1":{"protocol":"openai-chat","options":{"baseURL":"https://example.invalid",
+			"apiKey":"{env:STARSCODE_TEST_DEEPSEEK_KEY}","headers":{"X-Token":"synthetic-default-header"}}},
+		"work":{"driver":"codex","executable":%q}}}`, main, install.path)
+	writeSelectionConfig(t, f.config, config)
+	c, _ := f.core(t, f.log, allowFixturePolicy)
+	before := currentView(t, c)
+	defaultTurn := localipc.StartTurnParams{Workspace: f.work, Input: "use default"}
+	_, err := c.StartTurn(defaultTurn)
+	requireCode(t, err, "config_error")
+	if c.snapshot != nil || c.runtimeRevision != "" || c.slotLimit != 0 {
+		t.Fatal("missing default credential pinned the runtime")
+	}
+
+	params := f.params()
+	params.Model = new("work/vendor/model")
+	run := f.start(t, c, params)
+	f.finish(t, run, completed)
+	if countMethod(f.methods(t), "turn/start") != 1 || !slices.ContainsFunc(f.trace(t), func(row codexfixture.Record) bool {
+		return row.Method == "thread/start" && row.Instance == "work" && row.Model == "vendor/model"
+	}) {
+		t.Fatal("expected a Codex turn with the selected instance and model")
+	}
+	if !c.shouldWithholdInput("synthetic-default-header") {
+		t.Fatal("missing API key hid another configured credential")
+	}
+	defaultTurn.Model = new(main)
+	_, err = c.StartTurn(defaultTurn)
+	requireCode(t, err, "model_unavailable")
+	after := currentView(t, c)
+	if after.Main != main || c.snapshot.Main != main || c.snapshot.Catalog().Main != main ||
+		after.SavedRevision != before.SavedRevision || after.RuntimeRevision == nil ||
+		*after.RuntimeRevision != before.SavedRevision || after.RestartRequired {
+		t.Fatal("turn selection changed the configuration or default binding")
+	}
+}
+
 func TestCodexStartupAndAdmission(t *testing.T) {
 	install := newCodexInstall(t)
 	for _, test := range []struct {

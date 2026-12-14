@@ -11,13 +11,14 @@ import (
 )
 
 const (
-	ConfigCatalog    = "config_catalog"
-	ConfigManage     = "config_manage"
-	ConfigGet        = "config_get"
-	ConfigApply      = "config_apply"
-	ConfigInit       = "config_init"
-	CredentialSet    = "credential_set"
-	CredentialDelete = "credential_delete"
+	ConfigCatalog     = "config_catalog"
+	ConfigManage      = "config_manage"
+	OfficialLocalAuth = "official_local_auth"
+	ConfigGet         = "config_get"
+	ConfigApply       = "config_apply"
+	ConfigInit        = "config_init"
+	CredentialSet     = "credential_set"
+	CredentialDelete  = "credential_delete"
 )
 
 type configCatalogHost interface {
@@ -143,6 +144,76 @@ func (h HelloAck) supportsConfig(capability string) bool {
 
 var errConfigParams = errors.New("localipc: invalid configuration parameters")
 
+// Check the actual declaration, including sparse edits and values frozen as
+// json.RawMessage by coreclient for idempotent receipt recovery.
+func usesOfficialFields(fields providerconfig.Fields) bool {
+	if _, present := fields["auth_mode"]; present {
+		return true
+	}
+	if _, present := fields["model_ids"]; present {
+		return true
+	}
+	value, present := fields["driver"]
+	if !present {
+		return false
+	}
+	raw, err := json.Marshal(value)
+	var id string
+	return err == nil && json.Unmarshal(raw, &id) == nil && id == providerconfig.AntigravityDriver
+}
+
+func (p ConfigInitParams) usesOfficialAuth() bool {
+	return usesOfficialFields(p.Provider.Fields)
+}
+
+func (p ConfigApplyParams) usesOfficialAuth() bool {
+	return slices.ContainsFunc(p.Ops, func(op providerconfig.Operation) bool {
+		return op.Op == "put_provider" && usesOfficialFields(op.Fields)
+	})
+}
+
+func (p ConfigInitParams) usesModelEfforts() bool {
+	_, present := p.Provider.Fields["model_efforts"]
+	return present
+}
+
+func (p ConfigApplyParams) usesModelEfforts() bool {
+	return slices.ContainsFunc(p.Ops, func(op providerconfig.Operation) bool {
+		_, present := op.Fields["model_efforts"]
+		return op.Op == "put_provider" && present
+	})
+}
+
+func (p ProfileSaveParams) usesOfficialAuth() bool {
+	return usesAntigravity(p.Profile)
+}
+
+func (p PrepareHandoffParams) usesOfficialAuth() bool {
+	return p.Driver == providerconfig.AntigravityDriver
+}
+
+func (p StartTurnParams) usesOfficialAuth() bool {
+	return p.Driver != nil && *p.Driver == providerconfig.AntigravityDriver
+}
+
+// MayUseAntigravity includes an opaque template or a text continuation whose
+// effective backend is only known to Core.
+func (p StartTurnParams) MayUseAntigravity() bool {
+	return p.usesOfficialAuth() || p.Driver == nil && (p.ProfileRef != nil || p.SessionID != nil && p.Handoff == nil)
+}
+
+func (h HelloAck) SupportsAntigravity() bool {
+	return h.supportsTurnSelection() && h.supportsConfig(OfficialLocalAuth)
+}
+
+func lacksOfficialAuth(capabilities []string, params any) bool {
+	if p, ok := params.(interface{ usesModelEfforts() bool }); ok && p.usesModelEfforts() {
+		return !allowsInspection(capabilities, OfficialModelsDiscover)
+	}
+	p, ok := params.(interface{ usesOfficialAuth() bool })
+	return ok && !slices.Contains(capabilities, OfficialLocalAuth) && p.usesOfficialAuth()
+}
+
 func (c *serverConn) dispatchConfig(req Request, capability string) error {
 	if capability == ConfigCatalog && !c.catalog || capability == ConfigManage && !c.manage {
 		c.reply(errorReply(req.RequestID, "unsupported_command"))
@@ -151,6 +222,10 @@ func (c *serverConn) dispatchConfig(req Request, capability string) error {
 	params, err := decodeConfigParams(req.Method, req.Params.(json.RawMessage))
 	if err != nil {
 		return errConfigParams
+	}
+	if lacksOfficialAuth(c.capabilities, params) {
+		c.reply(errorReply(req.RequestID, "unsupported_command"))
+		return nil
 	}
 	switch p := params.(type) {
 	case ConfigCatalogParams:
@@ -202,7 +277,8 @@ func decodeConfigParams(method string, raw json.RawMessage) (any, error) {
 			return nil, errConfigParams
 		}
 		provider, err := parseObject(raw)
-		if err != nil || provider.decode(map[string]any{"id": &p.Provider.ID, "fields": &p.Provider.Fields}, nil) != nil {
+		if err != nil || provider.decode(map[string]any{"id": &p.Provider.ID, "fields": &p.Provider.Fields}, nil) != nil ||
+			!p.Provider.Fields.ValidProviderModelIDs(false) {
 			return nil, errConfigParams
 		}
 		return p, nil
@@ -234,6 +310,11 @@ func decodeConfigParams(method string, raw json.RawMessage) (any, error) {
 				return nil, errConfigParams
 			}
 			if o.decode(args, nil) != nil {
+				return nil, errConfigParams
+			}
+			_, listed := op.Fields["model_ids"]
+			_, efforts := op.Fields["model_efforts"]
+			if (listed || efforts) && (op.Op != "put_provider" || !op.Fields.ValidProviderModelIDs(true)) {
 				return nil, errConfigParams
 			}
 		}
@@ -335,6 +416,23 @@ func strictConfigResult(raw []byte, value any) error {
 	var fields providerconfig.Fields
 	if json.Unmarshal(raw, &fields) != nil || !pairedSurrogates(raw) {
 		return errConfigParams
+	}
+	if _, ok := value.(*ConfigView); ok {
+		provider, _ := fields["provider"].(providerconfig.Fields)
+		// The typed decoder accepts case aliases. Keep the view and provider
+		// fields exact without folding the user-defined IDs inside them.
+		for _, object := range []providerconfig.Fields{fields, provider} {
+			for name := range object {
+				if strings.ToLower(name) != name {
+					return errConfigParams
+				}
+			}
+		}
+		_, listed := provider["model_ids"]
+		_, efforts := provider["model_efforts"]
+		if !provider.ValidProviderModelIDs(false) || (listed || efforts) && fields["model"] != nil {
+			return errConfigParams
+		}
 	}
 	d := json.NewDecoder(bytes.NewReader(raw))
 	d.DisallowUnknownFields()

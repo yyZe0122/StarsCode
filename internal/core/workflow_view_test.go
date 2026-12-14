@@ -17,9 +17,9 @@ import (
 )
 
 func TestWorkflowViewIPC(t *testing.T) {
-	id, log, l := session.NewID(), session.NewMemoryTreeLog(), newTestListener()
-	c := startTestCore(t, t.TempDir(), l, log, noACPBackend(t))
-	root, child, rules := workflowTreeFixture(t, id)
+	config, id, log, l := t.TempDir(), session.NewID(), session.NewMemoryTreeLog(), newTestListener()
+	root, child, rules := workflowControlFixture(t, config, id)
+	c := startTestCore(t, config, l, log, noACPBackend(t))
 	root.InstanceID = c.instance
 	g := root.WorkflowGraph
 	for i := range 28 { // Put the state item on a second page.
@@ -159,7 +159,7 @@ func TestWorkflowViewLostAndDeleted(t *testing.T) {
 		t.Fatal(err)
 	}
 	log := historyDiskLog(t, config)
-	root, _, _ := workflowTreeFixture(t, item.ID)
+	root, _, _ := workflowControlFixture(t, config, item.ID)
 	w := latestRootStart(t, dir)
 	root.Workspace, root.WorkspaceID = w.Workspace, w.WorkspaceID
 	appendSelectionTestRow(t, log, item.ID, 0, runStarted, root)

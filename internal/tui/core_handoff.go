@@ -96,7 +96,7 @@ func (m *coreModel) applyHandoffPrepared(msg coreHandoffPrepared) {
 	result := msg.result
 	switch {
 	case msg.err != nil:
-		p.notice = msg.err.Error()
+		p.notice = coreTurnError(msg.err)
 	default:
 		_, err := driver.NewHandoff(result.Body)
 		if err != nil || result.Bytes != len(result.Body) || result.ConfirmationSHA256 == "" ||

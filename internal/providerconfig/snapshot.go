@@ -21,6 +21,7 @@ type Snapshot struct {
 	providerErrors map[string]error
 	resolutions    map[string]modelResolution
 	credentials    credentialValues
+	references     map[string]resolvedReference
 	Chat           ChatConfig `json:"-"`
 	MCP            MCPConfig  `json:"-"`
 	Main           string
@@ -63,10 +64,10 @@ func loadSnapshot(path string, env map[string]string) (*Snapshot, error) {
 	if err != nil {
 		return nil, err
 	}
-	return buildSnapshot(path, file, env, nil, nil)
+	return buildSnapshot(path, file, env, nil, nil, false)
 }
 
-func buildSnapshot(path string, file File, env map[string]string, observeCatalog modelcatalog.LoadObserver, observeScan injectscan.Observer) (*Snapshot, error) {
+func buildSnapshot(path string, file File, env map[string]string, observeCatalog modelcatalog.LoadObserver, observeScan injectscan.Observer, forSelection bool) (*Snapshot, error) {
 	if err := validateModelRoles(file); err != nil {
 		return nil, err
 	}
@@ -81,22 +82,29 @@ func buildSnapshot(path string, file File, env map[string]string, observeCatalog
 		}
 	}
 	base := filepath.Dir(path)
-	values := configValues{base, env}
+	snapshot.references = make(map[string]resolvedReference)
+	values := configValues{dir: base, env: env, references: snapshot.references}
 	snapshot.credentials = make(credentialValues)
 	for name, provider := range file.Provider {
 		if provider.Driver != "" {
 			continue
 		}
+		_, query, _ := strings.Cut(provider.Options.CompletionPath, "?")
+		snapshot.credentials.endpointQuery(query)
 		provider.Options.APIKey, err = values.resolve(provider.Options.APIKey)
 		if err != nil {
 			snapshot.providerErrors[name] = fmt.Errorf("provider %s apiKey: %w", name, err)
-			continue
+			if !isMissingCredential(err) {
+				continue
+			}
 		}
 		// Even an unavailable optional provider can have known credentials.
 		snapshot.credentials.add(provider.Options.APIKey)
 		provider.Options.Headers, err = values.resolveMapWith(provider.Options.Headers, snapshot.credentials.header)
-		if err != nil {
+		if err != nil && (snapshot.providerErrors[name] == nil || !isMissingCredential(err)) {
 			snapshot.providerErrors[name] = fmt.Errorf("provider %s headers: %w", name, err)
+		}
+		if snapshot.providerErrors[name] != nil {
 			continue
 		}
 		file.Provider[name] = provider
@@ -161,7 +169,7 @@ func buildSnapshot(path string, file File, env map[string]string, observeCatalog
 			snapshot.Models[i].Unavailable = resolveErr.Error()
 		}
 	}
-	if err := snapshot.resolutions[snapshot.Main].err; err != nil {
+	if err := snapshot.resolutions[snapshot.Main].err; err != nil && !(forSelection && isMissingCredential(err)) {
 		return nil, fmt.Errorf("main model: %w", err)
 	}
 	for _, role := range []struct {
@@ -174,12 +182,64 @@ func buildSnapshot(path string, file File, env map[string]string, observeCatalog
 	} {
 		if ref := snapshot.Roles[role.name]; role.enabled && ref != "" {
 			if err := snapshot.resolutions[ref].err; err != nil {
+				// A bound session uses its own summary target. The caller
+				// must still reject this candidate for new sessions.
+				if forSelection && role.name == RoleCompact && isMissingCredential(err) {
+					continue
+				}
 				return nil, fmt.Errorf("models.%s: %w", role.name, err)
+			}
+			if role.name == RoleCompact && snapshot.resolutions[ref].model == nil {
+				return nil, errors.New("models.compact requires a Native model")
 			}
 		}
 	}
 	return snapshot, nil
 }
+
+func (s *Snapshot) MainCredentialsMissing() bool {
+	return isMissingCredential(s.resolutions[s.Main].err)
+}
+
+func (s *Snapshot) CompactCredentialsMissing() bool {
+	return s.Chat.CompactionEnabled() && isMissingCredential(s.resolutions[s.Roles[RoleCompact]].err)
+}
+
+// ModelCatalogKey distinguishes a removed declaration from a model that
+// was always passed through an empty catalog.
+func (s *Snapshot) ModelCatalogKey(ref string) string {
+	provider, model, _ := driver.SplitModelRef(ref)
+	return modelCatalogKey(s.file.Provider[provider].Models, provider, model)
+}
+
+// NativeCandidate validates the route and model even when a key or a
+// credential is missing. Only these two typed absences permit a local skip.
+// Never use the returned metadata for execution. Resolve still owns secrets.
+func (s *Snapshot) NativeCandidate(ref string) (Resolved, error) {
+	id, key, ok := driver.SplitModelRef(ref)
+	p, exists := s.file.Provider[id]
+	if !ok || !exists || p.Driver != "" {
+		return Resolved{}, driver.InvalidSelection
+	}
+	m, found := lookupModel(p.Models, id, key)
+	p.Options.APIKey, p.Options.Headers = "", nil
+	resolved, err := resolveProvider("", id, key, p, m, s.catalog)
+	if err != nil {
+		return Resolved{}, driver.ModelUnavailable
+	}
+	if err := s.providerErrors[id]; err != nil && !isMissingCredential(err) {
+		return Resolved{}, driver.ModelUnavailable
+	}
+	if !found {
+		return resolved, driver.UnknownModel
+	}
+	if isMissingCredential(s.providerErrors[id]) {
+		return resolved, ErrCredentialMissing
+	}
+	return resolved, nil
+}
+
+var ErrCredentialMissing = errors.New("missing credential reference")
 
 // TaskRoles are the configured additions to the built-in task roles.
 func (s *Snapshot) TaskRoles() []string { return slices.Clone([]string(s.file.Roles)) }
@@ -263,11 +323,12 @@ func (s *Snapshot) resolve(ref string) (*Resolved, error) {
 	if !exists {
 		return nil, fmt.Errorf("%w: %w", driver.UnknownModel, errModelNotInCatalog(provider, model, configured.Models))
 	}
-	if err := s.providerErrors[provider]; err != nil {
-		return nil, fmt.Errorf("%w: %w", driver.ModelUnavailable, err)
-	}
+	// A missing credential must not mask invalid protocol or model settings.
 	resolved, err := resolveProvider(s.path, provider, model, configured, modelConfig, s.catalog)
 	if err != nil {
+		return nil, fmt.Errorf("%w: %w", driver.ModelUnavailable, err)
+	}
+	if err := s.providerErrors[provider]; err != nil {
 		return nil, fmt.Errorf("%w: %w", driver.ModelUnavailable, err)
 	}
 	return &resolved, nil

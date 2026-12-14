@@ -36,6 +36,7 @@ type v2DriverRule struct {
 const (
 	v2ACPDriver   = "acp"
 	v2KimiProfile = "kimi-code"
+	v2Antigravity = "antigravity"
 )
 
 type v2DriverRules map[string]v2DriverRule
@@ -62,13 +63,19 @@ var publishedV2DriverRules = v2DriverRules{
 		validRef: func(ref string) bool {
 			return ref != "" && len(ref) <= 4<<10 && utf8.ValidString(ref) && !strings.ContainsFunc(ref, unicode.IsControl)
 		},
-		checkSelection: func(s driver.Selection) error {
-			if s.Permission != driver.MutatingEffects {
-				return driver.PermissionUnsupported
-			}
-			return checkV2OfficialSelection(s)
-		},
+		checkSelection: checkV2RootOnlySelection,
 	},
+	v2Antigravity: {
+		name: "Antigravity CLI", official: true, usage: v2NoUsage,
+		validRef: idPattern.MatchString, checkSelection: checkV2RootOnlySelection,
+	},
+}
+
+func checkV2RootOnlySelection(s driver.Selection) error {
+	if s.Permission != driver.MutatingEffects {
+		return driver.PermissionUnsupported
+	}
+	return checkV2OfficialSelection(s)
 }
 
 func checkV2OfficialSelection(s driver.Selection) error {

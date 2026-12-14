@@ -63,7 +63,7 @@ func homeDir() (string, error) {
 const usage = `starscode — local coding agent
 
   starscode [tui] [--mode agent|plan] [--model provider/model] [--session ID|--continue|--ephemeral]
-  starscode run [--driver native|codex|claude|acp] [--model provider/model] [--mode agent|plan] [--session T|--continue|--ephemeral] [--json] "objective"
+  starscode run [--driver native|codex|claude|acp|antigravity] [--model provider/model] [--mode agent|plan] [--session T|--continue|--ephemeral] [--json] "objective"
   starscode attach [--json] T R
   starscode cancel T R
   starscode models [refresh]
@@ -191,13 +191,13 @@ func parseAgentOptions(command string, args []string, errOut io.Writer) (agentRu
 		return err
 	}
 	if command == "run" {
-		flags.Func("driver", "native, codex, claude or acp", func(value string) error {
+		flags.Func("driver", "native, codex, claude, acp or antigravity", func(value string) error {
 			switch value {
-			case driver.NativeID, "codex", "claude", "acp":
+			case driver.NativeID, "codex", "claude", "acp", "antigravity":
 				options.driverID = value
 				return nil
 			default:
-				return rejectValue(errors.New("driver must be native, codex, claude or acp"))
+				return rejectValue(errors.New("driver must be native, codex, claude, acp or antigravity"))
 			}
 		})
 	}

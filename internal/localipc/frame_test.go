@@ -153,7 +153,7 @@ func TestFrameStrictJSON(t *testing.T) {
 	}
 
 	for _, payload := range []json.RawMessage{
-		json.RawMessage("null"), json.RawMessage(`{"unknown": [ "<", 12345678901234567890 ], "unknown": true}`),
+		json.RawMessage("null"), json.RawMessage(`{"unknown": [ "<", 12345678901234567890 ], "other": true}`),
 	} {
 		in := Event{SubscriptionID: "sub",
 			Event: TreeEvent{TreeID: testTree, Seq: 1, At: testAt, Type: "future.kind/v2", Payload: payload}}

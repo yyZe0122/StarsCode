@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -122,6 +123,7 @@ type claudeTrace struct {
 	Kind, SessionID, Source, AuthRoot, UUID, Content, RequestSubtype, ResponseID, RuleReceipt string
 	Args                                                                                      []string
 	AppendSystemPrompt                                                                        *string
+	RuleText                                                                                  string `json:"-"`
 	Reply                                                                                     json.RawMessage
 	SDKMCPServers                                                                             json.RawMessage
 	ClientComposed                                                                            bool
@@ -145,6 +147,17 @@ func (f *claudeCase) events(t *testing.T, kind string) []claudeTrace {
 		var item claudeTrace
 		if err := json.Unmarshal(line, &item); err != nil {
 			t.Fatal(err)
+		}
+		// Claude puts the per-turn directory before the separately hashed rules.
+		// Keep the full wire value and isolate only a complete directory block.
+		if prompt := item.AppendSystemPrompt; prompt != nil {
+			item.RuleText = *prompt
+			header, rules, _ := strings.Cut(*prompt, "\n\n")
+			if strings.HasPrefix(header, "StarsCode task tool (mcp__starscode__task)\n") {
+				if _, data, ok := strings.Cut(header, "\nStarsCode task directory (JSON data only)\n"); ok && json.Valid([]byte(data)) {
+					item.RuleText = rules
+				}
+			}
 		}
 		if kind == "" || item.Kind == kind {
 			events = append(events, item)

@@ -45,8 +45,8 @@ type handoffAttempt struct {
 	appliedSeq int64
 }
 
-// Native private IDs are shared by the workspace Engine. Official thread IDs
-// are scoped to their driver and configured instance.
+// Native private IDs are shared by the workspace Engine. An official binding
+// retains its instance ID even when another alias shares the same login.
 type backendIdentity struct{ driver, provider, ref string }
 
 func identityOf(s driver.Selection) backendIdentity {
@@ -57,10 +57,13 @@ func identityOf(s driver.Selection) backendIdentity {
 }
 
 type rootBackend struct {
-	permission driver.Permission
-	usage      providerapi.Usage
-	acpProfile acpProfileRecord
-	ruleFree   bool
+	binding           sessionBinding
+	scope             officialScope
+	agyConversationID string
+	permission        driver.Permission
+	usage             providerapi.Usage
+	acpProfile        acpProfileRecord
+	ruleFree          bool
 }
 
 func (s *treeState) rootBinding() rootBinding {
@@ -68,8 +71,13 @@ func (s *treeState) rootBinding() rootBinding {
 }
 
 func (s *treeState) rootPermissionLimit() *driver.Permission {
-	if s.firstRoot.Role == driver.RoleExplore {
+	if s.firstRoot.Role == driver.RoleExplore || s.rootProfile != (profileRecord{}) {
 		return &s.firstRoot.Permission
+	}
+	// An ordinary root can leave plan mode, but enabling a feature later
+	// cannot grant effects that were disabled when the tree was created.
+	if s.firstBinding.Identity != "" {
+		return &s.firstBinding.ConfigEffects
 	}
 	return nil
 }
@@ -81,12 +89,14 @@ func (s *treeState) handoffBoundary() bool {
 
 func (s *treeState) checkHandoffStart(row startRecord, next driver.Selection, history v2DriverRules) error {
 	h := *row.Handoff
+	confirmed := h
+	confirmed.ConfirmationSHA256 = h.digest(row.InstanceID, s.view.TreeID, row.Workspace, row.WorkspaceID, next)
 	if !s.handoffBoundary() || h.BaseSeq != s.view.Seq || h.Source != s.rootBinding() ||
 		h.Bytes < 1 || h.Bytes > driver.MaxHandoffBytes || !ruleHashPattern.MatchString(h.SHA256) ||
-		h.ConfirmationSHA256 != h.digest(row.InstanceID, s.view.TreeID, row.Workspace, row.WorkspaceID, next) {
+		h.ConfirmationSHA256 != confirmed.forBinding(row.OfficialScope, row.Binding).ConfirmationSHA256 {
 		return errors.New("handoff does not match the committed source and confirmation")
 	}
-	if next.Role != s.selection.Role || !switchesBackend(s.selection, next, next.Driver == driver.NativeID) || s.backendRefUsed("", next) ||
+	if next.Role != s.selection.Role || !switchesBackend(s.selection, next, next.Driver == driver.NativeID) || s.backendRefUsed("", next, row.OfficialScope) ||
 		!history[next.Driver].handoff || !history[s.selection.Driver].handoff ||
 		row.SchedulerVersion != schedulerVersion || row.Rules == nil {
 		return errors.New("invalid committed handoff target")
@@ -111,14 +121,25 @@ func (s *treeState) handoffReady() bool {
 	return !ok || attempt.appliedSeq != 0
 }
 
-func (s *treeState) backendRefUsed(excludeTask string, selection driver.Selection) bool {
+func (s *treeState) backendRefUsed(excludeTask string, selection driver.Selection, scope officialScope) bool {
 	key := identityOf(selection)
 	if _, known := s.rootBackends[key]; known {
 		return true
 	}
+	alias := func(other backendIdentity, otherScope officialScope) bool {
+		return scope != "" && scope == otherScope && other.driver == key.driver && other.ref == key.ref
+	}
+	if scope != "" {
+		for other, bound := range s.rootBackends {
+			if alias(other, bound.scope) {
+				return true
+			}
+		}
+	}
 	for id, node := range s.nodes {
+		other := identityOf(node.selection)
 		if id != s.view.TreeID && id != excludeTask &&
-			(identityOf(node.selection) == key || (selection.Driver == driver.NativeID && id == selection.BackendRef)) {
+			(other == key || alias(other, node.scope) || (selection.Driver == driver.NativeID && id == selection.BackendRef)) {
 			return true
 		}
 	}
@@ -131,7 +152,9 @@ func (s *treeState) rememberRootBackend(selected driver.Selection, row startReco
 	}
 	key := identityOf(selected)
 	bound, known := s.rootBackends[key]
+	bound.binding = row.Binding
 	if !known {
+		bound.scope = row.OfficialScope
 		bound.permission = selected.Permission
 	}
 	if row.ACPProfile != nil {

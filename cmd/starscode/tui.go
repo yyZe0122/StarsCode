@@ -71,8 +71,9 @@ func runTUICore(ctx context.Context, cfg tui.CoreConfig, errOut io.Writer, conne
 		MinMinor: 7, MaxMinor: 7,
 		Capabilities: []string{"tree", localipc.RootView},
 		OptionalCapabilities: []string{
+			localipc.OfficialLocalAuth, localipc.ProfileModelCandidates,
 			localipc.LatestRoot, localipc.ListRoots, localipc.TurnSelection, localipc.HumanInteractions, localipc.TurnHandoff,
-			localipc.RootHistory,
+			localipc.RootHistory, localipc.ModelFallbackNotice,
 		},
 	}, cfg.Redial)
 	if err != nil {

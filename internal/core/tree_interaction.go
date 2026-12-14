@@ -56,7 +56,7 @@ func (s *treeState) interactionPath(ref driver.ParentRef, history v2DriverRules)
 		return nil, 0, driver.TaskParentMismatch
 	}
 	driverID := s.calls[ref.TaskID].selection.Driver
-	if history[driverID].requireInteraction && !s.rulesReady(ref.TaskID) {
+	if driverID == v2Antigravity || (history[driverID].requireInteraction || s.calls[ref.TaskID].candidateCount != 0) && !s.rulesReady(ref.TaskID) {
 		return nil, 0, driver.TaskParentMismatch
 	}
 	effects := driver.AllEffects

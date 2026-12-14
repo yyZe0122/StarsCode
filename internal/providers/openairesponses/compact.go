@@ -40,7 +40,7 @@ func (p *Provider) Compact(ctx context.Context, request providerapi.CompletionRe
 		return nil, providerapi.Usage{}, err
 	}
 	endpoint.Path = strings.TrimRight(endpoint.Path, "/") + "/compact"
-	response, err := p.do(ctx, http.MethodPost, endpoint.String(), raw)
+	response, err := p.do(ctx, http.MethodPost, endpoint.String(), raw, request.SingleAttempt)
 	if err != nil {
 		return nil, providerapi.Usage{}, err
 	}

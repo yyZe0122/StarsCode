@@ -97,6 +97,50 @@ func validateRecordedSelection(s driver.Selection) error {
 func (s *treeState) checkRootSelection(row startRecord, history v2DriverRules) error {
 	next := driver.Selection(row.Selection)
 	previous := s.selection
+	if s.view.Seq != 0 && (s.firstBinding.Identity == "") != (row.Binding.Identity == "") ||
+		row.Binding.Identity != "" && (next.Driver == "" || row.Limits == nil || row.SchedulerVersion != schedulerVersion) {
+		return errors.New("inconsistent committed session binding")
+	}
+	if err := row.Binding.validateAdmission(next, true); err != nil {
+		return err
+	}
+	if previous.Driver != "" && s.firstBinding.ConfigEffects != row.Binding.ConfigEffects {
+		return errors.New("committed root configuration permissions changed")
+	}
+	if row.Handoff == nil && previous.Driver != "" && s.rootEvidence().Compact != row.Binding.Compact {
+		return errors.New("committed root summary recipient changed")
+	}
+	if row.Handoff == nil && previous.Model == next.Model && previous.Driver != "" && !s.rootEvidence().same(row.Binding) {
+		return errors.New("committed root connection changed")
+	}
+	if s.workflow != nil && next.Model == s.firstRoot.Model && !row.Binding.same(s.firstBinding) {
+		return errors.New("committed supervisor connection changed")
+	}
+	pick := row.Binding.Candidate
+	if err := pick.validateAdmission(row.Binding.Identity != "" && row.Profile != (profileRecord{}), next,
+		row.CandidateCount, s.view.Seq == 0 && !row.hasWorkflowHeader() && row.WorkflowAttempt == nil,
+		row.Handoff == nil && previous.Driver != "" && previous.Model == next.Model, false); err != nil {
+		return err
+	}
+	if row.CandidateCount != 0 && (row.Handoff != nil || row.InteractionVersion != interactionVersion) {
+		return driver.BindingMismatch
+	}
+	if pick != nil {
+		switch {
+		case row.Handoff != nil:
+			if pick.Source != "handoff" {
+				return driver.BindingMismatch
+			}
+		case previous.Driver == "":
+			if pick.Source != "profile" && pick.Source != "default" {
+				return driver.BindingMismatch
+			}
+		case s.workflow != nil && next.Model != s.firstRoot.Model:
+			if pick.Source != "amend" {
+				return driver.BindingMismatch
+			}
+		}
+	}
 	if s.view.Seq != 0 && row.Profile != s.rootProfile {
 		return errors.New("committed root profile changed")
 	}
@@ -130,7 +174,7 @@ func (s *treeState) checkRootSelection(row startRecord, history v2DriverRules) e
 		return errors.New("invalid committed root permissions")
 	}
 	if limit := s.rootPermissionLimit(); limit != nil && next.Permission&^*limit != 0 {
-		return errors.New("committed explore root exceeded its permission ceiling")
+		return errors.New("committed root exceeded its permission ceiling")
 	}
 	if row.Handoff != nil {
 		return s.checkHandoffStart(row, next, history)
@@ -160,6 +204,9 @@ func (s *treeState) checkRootSelection(row startRecord, history v2DriverRules) e
 }
 
 func (s *treeState) checkTaskOutput(row outputRecord, history v2DriverRules) error {
+	if e := row.Event; e.Type == driver.ModelFallback && (!e.IsModelFallback() || s.calls[s.outputTaskID(e)].selection.Driver != "claude") {
+		return errors.New("invalid Claude Code model fallback notice")
+	}
 	if s.schedulerVersion != 0 {
 		return s.checkScheduledOutput(row, history)
 	}

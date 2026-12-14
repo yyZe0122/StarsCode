@@ -20,6 +20,7 @@ func (c *Client) ProfileGet(ctx context.Context, p localipc.ProfileGetParams) (l
 
 func (c *Client) ProfileSave(ctx context.Context, p localipc.ProfileSaveParams) (localipc.ProfileWriteResult, *Client, error) {
 	// A redial may run after the caller has changed the original template.
+	p.Profile.Fallbacks = slices.Clone(p.Profile.Fallbacks)
 	p.Profile.PermissionCeiling = slices.Clone(p.Profile.PermissionCeiling)
 	p.Profile.InputModalities = slices.Clone(p.Profile.InputModalities)
 	p.Profile.OutputModalities = slices.Clone(p.Profile.OutputModalities)

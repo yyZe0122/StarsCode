@@ -38,6 +38,7 @@ type Driver struct {
 	instance            providerconfig.OfficialInstance
 	configDir           string
 	ephemeral           bool
+	scope               string
 	prepareLaunch       func(providerconfig.OfficialInstance, string, string, bool) (agentenv.Launch, error)
 	ruleOrigins         *sync.Map
 	verifiedRuleFreeRef string
@@ -46,9 +47,9 @@ type Driver struct {
 
 var _ driver.Driver = Driver{}
 
-func NewDriver(instance providerconfig.OfficialInstance, configDir string, ephemeral bool) Driver {
+func NewDriver(instance providerconfig.OfficialInstance, configDir string, ephemeral bool, scope string) Driver {
 	return Driver{
-		instance: instance, configDir: configDir, ephemeral: ephemeral,
+		instance: instance, configDir: configDir, ephemeral: ephemeral, scope: scope,
 		prepareLaunch: agentenv.Prepare, ruleOrigins: &sync.Map{},
 	}
 }
@@ -99,6 +100,9 @@ func (d Driver) Resume(ctx context.Context, ref string, spec driver.TurnSpec) (d
 }
 
 func (d Driver) checkBinding(spec driver.TurnSpec) error {
+	if spec.EffectiveEffort("") != "" {
+		return driver.InvalidSelection
+	}
 	if d.ephemeral {
 		return fmt.Errorf("%w: ACP requires persistent authentication", providerconfig.ConfigError)
 	}
@@ -153,6 +157,9 @@ func (d Driver) bind(work context.Context, ref string, spec driver.TurnSpec) (dr
 	launch, err := d.prepareLaunch(d.instance, d.configDir, spec.Workspace, d.ephemeral)
 	if err != nil {
 		return nil, err
+	}
+	if launch.OfficialScope != d.scope {
+		return nil, driver.BindingMismatch
 	}
 	if err := verifyLaunch(spec.Workspace, launch); err != nil {
 		return nil, err

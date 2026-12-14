@@ -31,6 +31,8 @@ type WorkflowDecideParams struct {
 	ExpectedStateSeq int64                `json:"expected_state_seq,string"`
 	Action           string               `json:"action"`
 	Args             WorkflowDecisionArgs `json:"args"`
+
+	NoProfileCandidates bool `json:"-"` // Only the deciding connection can authorize the next run.
 }
 
 // WorkflowDecisionArgs carries the user's next input. Only the host creates

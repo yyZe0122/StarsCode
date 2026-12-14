@@ -31,32 +31,37 @@ func Decode(raw []byte) (ProfileV1, error) {
 		}
 	}
 	var p ProfileV1
-	var binding json.RawMessage
 	fields := map[string]any{
 		"schema_version": &p.SchemaVersion, "profile_id": &p.ProfileID, "display_name": &p.DisplayName,
 		"state": &p.State, "kind": &p.Kind, "role": &p.Role, "initial_prompt": &p.InitialPrompt,
-		"binding": &binding, "mode": &p.Mode, "permission_ceiling": &p.PermissionCeiling,
+		"binding": &p.Binding, "fallbacks": &p.Fallbacks, "mode": &p.Mode, "permission_ceiling": &p.PermissionCeiling,
 		"worktree": &p.Worktree, "input_modalities": &p.InputModalities, "output_modalities": &p.OutputModalities,
 	}
 	if err := decodeFields(raw, fields); err != nil {
 		return ProfileV1{}, err
 	}
+	delete(fields, "fallbacks")
 	delete(fields, "input_modalities")
 	delete(fields, "output_modalities")
 	for name := range fields {
 		return ProfileV1{}, fmt.Errorf("profile: missing %s", name)
 	}
-	keys := map[string]any{"driver": &p.Binding.Driver, "model": &p.Binding.Model, "slot": &p.Binding.Slot}
-	if err := decodeFields(binding, keys); err != nil {
-		return ProfileV1{}, fmt.Errorf("binding: %w", err)
-	}
-	// Check key presence even when an extra field contains an empty string.
-	_, explicit := keys["slot"]
-	if explicit && len(keys) != 1 || !explicit && len(keys) != 2 {
-		return ProfileV1{}, errors.New("profile: binding requires either driver and model or slot")
-	}
 	normalized, _, err := p.canonical()
 	return normalized, err
+}
+
+func (b *Binding) UnmarshalJSON(raw []byte) error {
+	var next Binding
+	if err := decodeFields(raw, map[string]any{
+		"driver": &next.Driver, "model": &next.Model, "effort": &next.Effort, "slot": &next.Slot,
+	}); err != nil {
+		return err
+	}
+	if !next.Valid() {
+		return errors.New("profile: invalid binding")
+	}
+	*b = next
+	return nil
 }
 
 // raw is one syntactically valid JSON value. Consume only exact field names,
@@ -78,7 +83,9 @@ func decodeFields(raw []byte, fields map[string]any) error {
 		}
 		delete(fields, name)
 		var value json.RawMessage
-		if d.Decode(&value) != nil || bytes.Equal(value, []byte("null")) || json.Unmarshal(value, dst) != nil {
+		// An empty binding field must never collapse into an omitted field.
+		if d.Decode(&value) != nil || bytes.Equal(value, []byte("null")) ||
+			name != "initial_prompt" && bytes.Equal(value, []byte(`""`)) || json.Unmarshal(value, dst) != nil {
 			return fmt.Errorf("profile: invalid %s", name)
 		}
 	}

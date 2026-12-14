@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/yyZe0122/starscode/v2/internal/agent"
 	"github.com/yyZe0122/starscode/v2/internal/agentprofile"
 	"github.com/yyZe0122/starscode/v2/internal/diagnostics"
 	"github.com/yyZe0122/starscode/v2/internal/driver"
@@ -36,6 +37,7 @@ type Core struct {
 	listener          net.Listener
 	configDir         string
 	ephemeral         bool
+	memorySessions    *agent.MemorySessions
 	frozenProfiles    *agentprofile.FrozenStore
 	workflowSnapshots *workflow.FrozenStore
 	media             *session.MediaStore
@@ -68,7 +70,7 @@ type Core struct {
 	done        chan struct{}
 	closeErr    error
 	shutdownErr error
-	inspections []string
+	inspections []*inspection
 	turns       map[*turn]struct{}
 	ready       []slotGrant
 	slots       int
@@ -76,6 +78,7 @@ type Core struct {
 
 	configMu        sync.Mutex
 	snapshot        *providerconfig.Snapshot
+	inUse           map[*providerconfig.Snapshot]snapshotUse
 	savedCreds      providerconfig.SavedCredentials
 	configKey       [32]byte
 	runtimeRevision string
@@ -180,6 +183,7 @@ func assembleCore(configDir string, drivers driverRegistry, options startOptions
 	c.history = maps.Clone(publishedV2DriverRules)
 	maps.Copy(c.history, options.history)
 	if ephemeral {
+		c.memorySessions = agent.NewMemorySessions()
 		c.media = session.NewMemoryMediaStore()
 	} else {
 		store, err := session.OpenMediaStore(configDir)
@@ -190,16 +194,20 @@ func assembleCore(configDir string, drivers driverRegistry, options startOptions
 		c.bindInteractions = c.interactionOptions
 	}
 	rand.Read(c.configKey[:])
+	c.inUse = make(map[*providerconfig.Snapshot]snapshotUse)
 	capabilities := []string{
 		"tree", localipc.TurnSelection, localipc.TurnRules, localipc.TurnDeadline, localipc.HumanInteractions, localipc.TurnHandoff,
 		localipc.LatestRoot, localipc.RootView, localipc.ListRoots, localipc.RootHistory, localipc.ConfigCatalog, localipc.DiagnosticsLogs,
-		localipc.TaskCancel, localipc.WorkspaceIndex, localipc.TaskHistory, localipc.SessionManage, localipc.AgentProfilesRead, localipc.AgentProfilesUse,
+		localipc.TaskCancel, localipc.WorkspaceIndex, localipc.TaskHistory, localipc.SessionManage,
+		localipc.AgentProfilesRead, localipc.AgentProfilesUse, localipc.ProfileModelCandidates,
 		localipc.WorkflowsRead, localipc.WorkflowsUse, localipc.WorkflowsRun, localipc.WorkflowsControl, localipc.WorkflowsView,
+		localipc.WorkflowModelSelection,
 		localipc.MediaAttachments, localipc.MediaRead, localipc.MediaOutput, localipc.MediaVideoInput,
 	}
 	if !ephemeral {
-		capabilities = append(capabilities, localipc.MediaExport, localipc.ConfigManage, localipc.AgentProfilesManage, localipc.WorkflowsManage,
-			localipc.ProviderProbe, localipc.ProviderModelsDiscover, localipc.ModelMetadataRefresh, localipc.OfficialCLICheck)
+		capabilities = append(capabilities, localipc.WorkspaceDiff, localipc.MediaExport, localipc.ConfigManage, localipc.OfficialLocalAuth, localipc.AgentProfilesManage, localipc.WorkflowsManage,
+			localipc.ProviderProbe, localipc.ProviderModelsDiscover, localipc.PresetModelsDiscover, localipc.ModelMetadataRefresh,
+			localipc.OfficialCLICheck, localipc.OfficialSetupCheck, localipc.OfficialModelsDiscover, localipc.ModelFallbackNotice)
 	}
 	server, err := localipc.NewServer(c.instance, capabilities, c)
 	if err != nil {
@@ -408,7 +416,11 @@ func (c *Core) shutdown(cause error, deadline time.Time, timer *time.Timer, conn
 	}
 	go runJob(func() error {
 		c.workers.Wait()
-		return c.server.WaitWrites(c.cutoff)
+		err := c.server.WaitWrites(c.cutoff)
+		if c.memorySessions != nil {
+			err = errors.Join(err, c.memorySessions.Close())
+		}
+		return err
 	})
 	closeErr := collectShutdown(deadline, jobs, results, c.cutoff.Done())
 	c.mu.Lock()

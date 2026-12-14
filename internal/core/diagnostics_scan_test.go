@@ -118,23 +118,24 @@ func TestScanDiagnosticsCommands(t *testing.T) {
 	}}
 	for range 2 {
 		frame := callWire(t, peer, "apply", localipc.ConfigApply, edit)
-		if !resultWire[localipc.ConfigWriteResult](t, frame, "apply").ConfigWrite.RestartRequired {
-			t.Fatal("edit or receipt replay lost restart requirement")
+		if resultWire[localipc.ConfigWriteResult](t, frame, "apply").ConfigWrite.RestartRequired {
+			t.Fatal("edit or receipt replay unexpectedly required a restart")
 		}
 	}
 	_, err = c.ConfigApply(edit)
 	requireCode(t, err, "config_conflict")
-	if again, err := c.loadSnapshot(); err != nil || again != snapshot || c.runtimeRevision != before.SavedRevision {
-		t.Fatalf("saved edit changed the running snapshot: %v", err)
+	if again, err := c.loadSnapshot(); err != nil || again == snapshot || c.runtimeRevision == before.SavedRevision {
+		t.Fatalf("snapshot load did not pick up the saved edit: %v", err)
 	}
-	for view, main := range map[string]string{"running": before.Main, "saved": "SENSITIVE-provider/next"} {
+	for view, main := range map[string]string{"running": "SENSITIVE-provider/next", "saved": "SENSITIVE-provider/next"} {
 		got, err := c.ConfigCatalog(localipc.ConfigCatalogParams{View: view})
 		if err != nil || got.Catalog.Main != main {
 			t.Fatalf("wrong %s catalog: %v", view, err)
 		}
 	}
-	// Only the saved view, first snapshot, new candidate and saved catalog scan both fields.
+	// The saved view, both snapshots, new candidate and saved catalog scan both fields.
 	requireScanDiagnostics(t, c,
+		diagnostics.MarkerDetected, diagnostics.OK,
 		diagnostics.MarkerDetected, diagnostics.OK, diagnostics.MarkerDetected, diagnostics.OK,
 		diagnostics.MarkerDetected, diagnostics.OK, diagnostics.MarkerDetected, diagnostics.OK)
 }

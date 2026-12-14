@@ -146,8 +146,8 @@ func TestClaudeHandoffRoundTripRulesUsageAndColdQueries(t *testing.T) {
 		source := []string{"startup", "resume", "resume"}[i]
 		markerHash := []string{hashes[0], hashes[1], ""}[i]
 		if row.Source != source || row.SessionID != models["to-claude"].BackendRef ||
-			row.AppendSystemPrompt == nil || !strings.HasSuffix(*row.AppendSystemPrompt, suffix) ||
-			(suffix == "" && *row.AppendSystemPrompt != "") || inputs[i].RuleReceipt != markerHash {
+			row.AppendSystemPrompt == nil || !strings.HasSuffix(row.RuleText, suffix) ||
+			(suffix == "" && row.RuleText != "") || inputs[i].RuleReceipt != markerHash {
 			t.Fatalf("incorrect rule replacement or receipt ordering at turn %d: %+v, %+v", i, row, inputs[i])
 		}
 	}

@@ -102,7 +102,7 @@ func New(config Config) (*Provider, error) {
 }
 
 func (p *Provider) Complete(ctx context.Context, request providerapi.CompletionRequest) (providerapi.CompletionResponse, error) {
-	redact := p.redactErrors || providerhttp.HasMedia(request.Messages)
+	redact := request.SingleAttempt || p.redactErrors || providerhttp.HasMedia(request.Messages)
 	response, err := p.doCompletion(ctx, request, false, redact)
 	if err != nil {
 		return providerapi.CompletionResponse{}, err
@@ -202,7 +202,7 @@ func (p *Provider) Stream(ctx context.Context, request providerapi.CompletionReq
 	if handler == nil {
 		return p.invalid(errors.New("stream handler is required"))
 	}
-	redact := p.redactErrors || providerhttp.HasMedia(request.Messages)
+	redact := request.SingleAttempt || p.redactErrors || providerhttp.HasMedia(request.Messages)
 	response, err := p.doCompletion(ctx, request, true, redact)
 	if err != nil {
 		return err
@@ -353,7 +353,7 @@ func (p *Provider) doCompletion(ctx context.Context, request providerapi.Complet
 		if err != nil {
 			return nil, p.invalid(err)
 		}
-		response, err := p.do(ctx, http.MethodPost, p.completionPath, body)
+		response, err := p.do(ctx, http.MethodPost, p.completionPath, body, request.SingleAttempt)
 		if err != nil {
 			return nil, err
 		}
@@ -365,7 +365,7 @@ func (p *Provider) doCompletion(ctx context.Context, request providerapi.Complet
 		}
 		statusErr := p.requestStatusError(response, redact)
 		_ = response.Body.Close()
-		if request.ResponseSchema == nil || format != ResponseFormatJSONSchema || !p.shouldFallbackToJSONObject(response.StatusCode, statusErr) {
+		if request.SingleAttempt || request.ResponseSchema == nil || format != ResponseFormatJSONSchema || !p.shouldFallbackToJSONObject(response.StatusCode, statusErr) {
 			return nil, statusErr
 		}
 		format = ResponseFormatJSONObject
@@ -487,7 +487,7 @@ func (p *Provider) requestBodyWithFormat(ctx context.Context, request providerap
 	return json.Marshal(payload)
 }
 
-func (p *Provider) do(ctx context.Context, method, endpoint string, body []byte) (*http.Response, error) {
+func (p *Provider) do(ctx context.Context, method, endpoint string, body []byte, singleAttempt bool) (*http.Response, error) {
 	if ctx == nil {
 		return nil, p.invalid(errors.New("context is required"))
 	}
@@ -511,11 +511,7 @@ func (p *Provider) do(ctx context.Context, method, endpoint string, body []byte)
 		request.Header.Set("Authorization", "Bearer "+p.apiKey)
 	}
 	providerhttp.ApplyHeaders(request, p.headers)
-	response, err := p.client.Do(request)
-	if err != nil {
-		return nil, providerhttp.NetworkError(p.name, ctx, err)
-	}
-	return response, nil
+	return providerhttp.Do(p.name, p.client, request, singleAttempt, providerhttp.OpenAIRejection)
 }
 
 func (p *Provider) responseError(ctx context.Context, err error) error {

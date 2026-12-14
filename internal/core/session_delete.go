@@ -3,7 +3,6 @@ package core
 import (
 	"context"
 	"errors"
-	"os"
 
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
 	"github.com/yyZe0122/starscode/v2/internal/session"
@@ -48,11 +47,10 @@ func (c *Core) DeleteRoot(_ context.Context, p localipc.DeleteRootParams) error 
 				err := remove()
 				return err == nil, err
 			}
-			engine := c.memoryDeleteEngine(w)
-			if engine == nil {
+			if c.memorySessions == nil {
 				return false, errStorage
 			}
-			err := engine.DeleteMemoryNative(ctx, refs, checkNativeWorkspace, remove)
+			err := c.memorySessions.DeleteMemoryNative(ctx, refs, checkNativeWorkspace, remove)
 			return err == nil, err
 		})
 		if !moved {
@@ -86,22 +84,4 @@ func (c *Core) beforeDeleteError(err error) error {
 func checkNativeWorkspace(created, expected, workspaceID string) bool {
 	_, info, id, err := resolveWorkspace(created)
 	return err == nil && id == workspaceID && workspaceMatches(expected, info, id)
-}
-
-type memoryNativeDeleter interface {
-	DeleteMemoryNative(context.Context, []session.NativeDeleteRef, session.NativeWorkspaceCheck, func() error) error
-}
-
-// Each ephemeral Engine owns a separate Store. Opening another Engine cannot
-// recover the original sessions.
-func (c *Core) memoryDeleteEngine(w sessionWorkspace) memoryNativeDeleter {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	for _, entry := range c.workspaces {
-		if !entry.stale && entry.id == w.id && os.SameFile(entry.info, w.info) {
-			engine, _ := entry.engine.(memoryNativeDeleter)
-			return engine
-		}
-	}
-	return nil
 }

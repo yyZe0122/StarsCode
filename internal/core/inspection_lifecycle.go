@@ -2,7 +2,9 @@ package core
 
 import (
 	"context"
+	"errors"
 	"maps"
+	"os"
 	"slices"
 	"time"
 
@@ -13,15 +15,21 @@ import (
 
 type inspection struct {
 	core       *Core
+	slot       string
 	providerID string
 	ctx        context.Context
 	cancel     context.CancelFunc
 	stop       func() bool
 }
 
-// The empty ID is reserved for the anonymous metadata refresh. All other
-// operations share a slot by saved provider ID. Defer end after admission.
+// The empty ID is reserved for the anonymous metadata refresh. Saved providers
+// share a slot by ID. Preset and setup slots use a slash, forbidden in saved IDs.
 func (c *Core) beginInspection(ctx context.Context, providerID string, timeoutMS int) (*inspection, error) {
+	return c.beginScopedInspection(ctx, providerID, providerID, timeoutMS)
+}
+
+// Discovery shares the product's setup slot and, when saved, its provider slot.
+func (c *Core) beginScopedInspection(ctx context.Context, slot, providerID string, timeoutMS int) (*inspection, error) {
 	if c.ephemeral {
 		return nil, localipc.CommandError("unsupported_command")
 	}
@@ -37,16 +45,19 @@ func (c *Core) beginInspection(ctx context.Context, providerID string, timeoutMS
 		c.mu.Unlock()
 		return nil, errClosing
 	}
-	if len(c.inspections) >= 4 || slices.Contains(c.inspections, providerID) {
+	if len(c.inspections) >= 4 || slices.ContainsFunc(c.inspections, func(active *inspection) bool {
+		return active.slot == slot || providerID != "" && active.providerID == providerID
+	}) {
 		c.mu.Unlock()
 		return nil, localipc.CommandError("inspection_busy")
 	}
-	c.inspections = append(c.inspections, providerID)
+	i := &inspection{core: c, slot: slot, providerID: providerID}
+	c.inspections = append(c.inspections, i)
 	c.beginLocked()
 	c.mu.Unlock()
 
-	ctx, cancel := context.WithDeadline(ctx, deadline)
-	i := &inspection{core: c, providerID: providerID, ctx: ctx, cancel: cancel, stop: context.AfterFunc(c.life, cancel)}
+	i.ctx, i.cancel = context.WithDeadline(ctx, deadline)
+	i.stop = context.AfterFunc(c.life, i.cancel)
 	if err := i.interrupted(); err != nil {
 		i.end()
 		return nil, err
@@ -60,7 +71,7 @@ func (i *inspection) end() {
 	i.cancel()
 	c := i.core
 	c.mu.Lock()
-	index := slices.Index(c.inspections, i.providerID)
+	index := slices.Index(c.inspections, i)
 	c.inspections = slices.Delete(c.inspections, index, index+1)
 	c.mu.Unlock()
 	c.endActivity()
@@ -85,6 +96,12 @@ func (i *inspection) interrupted() error {
 // A probe can report a failed configuration observation with its revision
 // when the selected declaration or credential could not be resolved.
 func (i *inspection) target(expectedRevision string) (providerconfig.InspectionTarget, string, error) {
+	return i.readTarget(expectedRevision, providerconfig.Inputs.InspectionTarget)
+}
+
+func (i *inspection) readTarget(expectedRevision string,
+	resolve func(providerconfig.Inputs, string) (providerconfig.InspectionTarget, error),
+) (providerconfig.InspectionTarget, string, error) {
 	c := i.core
 	c.configMu.Lock()
 	defer c.configMu.Unlock()
@@ -99,7 +116,7 @@ func (i *inspection) target(expectedRevision string) (providerconfig.InspectionT
 	if expectedRevision != "" && expectedRevision != revision {
 		return providerconfig.InspectionTarget{}, "", localipc.CommandError("config_conflict")
 	}
-	target, err := in.InspectionTarget(i.providerID)
+	target, err := resolve(in, i.providerID)
 	if stopped := i.interrupted(); stopped != nil {
 		return providerconfig.InspectionTarget{}, "", stopped
 	}
@@ -117,15 +134,25 @@ func (i *inspection) target(expectedRevision string) (providerconfig.InspectionT
 // agentenv verifies these directories again outside the Core lock.
 func (c *Core) inspectionWorkspaces() []string {
 	c.mu.Lock()
-	paths := make(map[string]struct{}, len(c.workspaces)+len(c.turns))
+	active := make(map[string]bool, len(c.workspaces)+len(c.turns))
 	for _, w := range c.workspaces {
 		if !w.stale {
-			paths[w.path] = struct{}{}
+			active[w.path] = false
 		}
 	}
 	for run := range c.turns {
-		paths[run.workspace] = struct{}{}
+		active[run.workspace] = true
 	}
 	c.mu.Unlock()
-	return slices.Collect(maps.Keys(paths))
+	// Native engines outlive their projects. Drop only absent, idle entries
+	// from this snapshot. Keep active paths, redirects and access failures
+	// subject to the full directory checks.
+	maps.DeleteFunc(active, func(path string, inUse bool) bool {
+		if inUse {
+			return false
+		}
+		_, err := os.Lstat(path)
+		return errors.Is(err, os.ErrNotExist)
+	})
+	return slices.Collect(maps.Keys(active))
 }

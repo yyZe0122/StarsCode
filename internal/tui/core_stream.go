@@ -290,7 +290,7 @@ const (
 
 func (m *coreModel) projectEvent(event localipc.TreeEvent) (coreEventEffect, error) {
 	switch event.Type {
-	case "run.started", "run.finished", "driver.event", "handoff.applied", "task.admitted", "task.state", "task.cancel_requested", "interaction.requested", "interaction.answered":
+	case "run.started", "run.finished", localipc.CandidateSwitched, "driver.event", "handoff.applied", "task.admitted", "task.state", "task.cancel_requested", "interaction.requested", "interaction.answered":
 	default:
 		return coreEventOther, nil
 	}
@@ -327,8 +327,8 @@ func (m *coreModel) projectEvent(event localipc.TreeEvent) (coreEventEffect, err
 		keepOutput := m.supportsRootHistory() && m.root.TreeID == event.TreeID
 		m.stopHistoryQuery()
 		m.installRoot(root, keepOutput)
-		if keepOutput {
-			m.addOutput(event.Seq, event.Type, "", "", true)
+		if keepOutput || event.Candidate != nil {
+			m.addBlock(event.Seq, coreOutputBlock{kind: event.Type, sealed: true, candidate: CandidateText(event.Candidate)})
 		}
 		m.notice = ""
 		return coreEventOther, nil
@@ -343,21 +343,31 @@ func (m *coreModel) projectEvent(event localipc.TreeEvent) (coreEventEffect, err
 		if !driver.TaskTerminal(row.State).Valid() {
 			return coreEventOther, fmt.Errorf("tui: invalid run.finished state %q", row.State)
 		}
+		if event.Candidate != nil && row.RunID == m.root.RunID && event.Candidate.AdmissionSeq != m.root.StartSeq {
+			return coreEventOther, errors.New("tui: candidate exhaustion belongs to a different root admission")
+		}
 		m.finishRun(row.RunID, row.State, row.Error)
 		if row.RunID == m.root.RunID {
 			m.treeSync.treeSeq = event.Seq
-			if m.supportsRootHistory() {
-				m.addOutput(event.Seq, event.Type, "", row.State, true)
+			if m.supportsRootHistory() || event.Candidate != nil {
+				m.addBlock(event.Seq, coreOutputBlock{kind: event.Type, text: row.State, sealed: true, candidate: CandidateText(event.Candidate)})
 			}
 		}
 		return coreEventOther, nil
 	}
 	if m.root.RunID == "" || row.RunID != m.root.RunID {
+		if event.Type == localipc.CandidateSwitched && row.TaskID == event.TreeID && row.RunID == m.binding.runID {
+			// The current binding can change while viewing an older run.
+			return coreEventRebuild, nil
+		}
 		return coreEventOther, nil
 	}
 	var checkTree bool
 	switch event.Type {
 	case "driver.event":
+		if event.Candidate != nil {
+			m.tasks.setCandidate(row.Event.TaskID, event.Candidate)
+		}
 		if m.projectDriverEvent(event.Seq, row) {
 			m.schedulePaint()
 			return coreEventText, nil
@@ -367,6 +377,22 @@ func (m *coreModel) projectEvent(event localipc.TreeEvent) (coreEventEffect, err
 		if err := m.admitTask(event.Seq, row); err != nil {
 			return coreEventOther, err
 		}
+		m.tasks.setCandidate(row.TaskID, event.Candidate)
+	case localipc.CandidateSwitched:
+		if row.TaskID != event.TreeID {
+			m.tasks.setCandidate(row.TaskID, event.Candidate)
+			break
+		}
+		if n := event.Candidate; n != nil {
+			if n.AdmissionSeq != m.root.StartSeq {
+				return coreEventOther, errors.New("tui: candidate switch belongs to a different root admission")
+			}
+			m.addBlock(event.Seq, coreOutputBlock{kind: event.Type, sealed: true, candidate: CandidateText(n)})
+		}
+		// Only root_view has the complete effective selection. Keep the
+		// original admission, the output and any outstanding interactions.
+		m.treeSync.selection = true
+		checkTree = true
 	case "task.state":
 		switch row.State {
 		case "waiting":

@@ -331,11 +331,11 @@ func TestSnapshotReservesSpaceForTerminal(t *testing.T) {
 	if _, err := localipc.EncodeFrame(localipc.Snapshot{SubscriptionID: longestSubscription, View: view}); err != nil {
 		t.Fatal(err)
 	}
-	if err := checkFrames(view, driverOutput, json.RawMessage("null")); !errors.Is(err, localipc.ErrFrameSize) {
+	if err := checkFrames(view, driverOutput, json.RawMessage("null"), nil); !errors.Is(err, localipc.ErrFrameSize) {
 		t.Fatalf("accepted a projection with no room for its terminal state: %v", err)
 	}
 	view.PartialText[0].Text = view.PartialText[0].Text[:bodyLength-3]
-	if err := checkFrames(view, driverOutput, json.RawMessage("null")); err != nil {
+	if err := checkFrames(view, driverOutput, json.RawMessage("null"), nil); err != nil {
 		t.Fatalf("rejected the projection at the exact safe boundary: %v", err)
 	}
 }

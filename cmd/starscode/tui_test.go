@@ -23,7 +23,7 @@ import (
 )
 
 var tuiOffer = localipc.Hello{Major: 1, Minor: 7, Capabilities: []string{
-	"human_interactions", "latest_root", "list_roots", "root_history", "root_view", "tree", "turn_handoff", "turn_selection",
+	"human_interactions", "latest_root", "list_roots", "model_fallback_notice", "official_local_auth", "profile_model_candidates", "root_history", "root_view", "tree", "turn_handoff", "turn_selection",
 }}
 
 func fixtureTUICommand(ctx context.Context, args []string, errOut io.Writer, connector coreConnector, render coreTUIRun) error {
@@ -182,6 +182,9 @@ func TestTUIHandshakeRequiresOnlyTreeAndRootView(t *testing.T) {
 		{name: "another major", major: 2, minor: 7, code: "version_mismatch"},
 	}
 	for _, cap := range tuiOffer.Capabilities {
+		if cap == localipc.ProfileModelCandidates {
+			continue // Profile selection is implicit on resume and has no standalone TUI command.
+		}
 		tc := cases[0]
 		tc.name, tc.missing = "missing "+cap, cap
 		if cap == localipc.RootView || cap == "tree" {

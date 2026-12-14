@@ -80,11 +80,14 @@ func TestWorkflowPreflightIPC(t *testing.T) {
 	if _, err := c.loadSnapshot(); err != nil {
 		t.Fatal(err)
 	}
-	writeCoreConfig(t, config, "https://example.invalid")
+	check("running")
+	writeCoreConfigTask(t, config, "https://example.invalid", true)
 	claude.InitialPrompt = "changed"
 	writeChildProfile(t, config, driver.GlobalScope, claude)
 	want[0].Driver, want[0].Reason = "", "profile_conflict"
-	check("running")
+	want[1].Reason = "unknown_provider"
+	want[6] = localipc.WorkflowNodePreflight{NodeID: "planet", Driver: "native", State: "conditional", Reason: "parent_call_required"}
+	check("prospective")
 	get := localipc.WorkflowGetParams{Scope: receipt.Scope, WorkflowID: receipt.WorkflowID}
 	got := resultWire[localipc.WorkflowGetResult](t, callWire(t, peer, "get", localipc.WorkflowGet, get), "get")
 	if got.Revision != receipt.Revision || got.Diagnostic == nil || got.Diagnostic.NodeID != "claude" {

@@ -4,9 +4,11 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"slices"
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
+	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
 	"github.com/yyZe0122/starscode/v2/internal/templatestore"
 	"github.com/yyZe0122/starscode/v2/internal/workflow"
 )
@@ -67,8 +69,34 @@ func (c *Core) WorkflowGet(ctx context.Context, p localipc.WorkflowGetParams) (l
 
 func (c *Core) WorkflowSave(ctx context.Context, p localipc.WorkflowSaveParams) (localipc.WorkflowWriteResult, error) {
 	return c.writeWorkflow(ctx, p.Workspace, p.Scope, func(store workflow.Store) (workflow.Receipt, error) {
+		if slices.ContainsFunc(p.Workflow.Nodes, func(n workflow.Node) bool { return n.Model != "" }) {
+			data, _, _, err := c.catalogSource("saved")
+			if err != nil {
+				return workflow.Receipt{}, errStorage
+			}
+			for _, n := range p.Workflow.Nodes {
+				if n.Model != "" && !workflowModelAvailable(data, n.Model) {
+					return workflow.Receipt{}, &workflow.ValidationError{NodeID: n.NodeID, Field: "model", Reason: "invalid reference"}
+				}
+			}
+		}
 		return store.Save(p.Scope, p.WorkflowID, p.ExpectedRevision, p.Workflow)
 	})
+}
+
+// The selection names a catalog key, never the provider's wire ID.
+func workflowModelAvailable(data providerconfig.CatalogData, model string) bool {
+	provider, key, ok := driver.SplitModelRef(model)
+	if !ok {
+		return false
+	}
+	for _, instance := range data.Instances {
+		if instance.ID == provider {
+			_, exists := instance.Models[key]
+			return instance.Manual || exists
+		}
+	}
+	return false
 }
 
 func (c *Core) WorkflowArchive(ctx context.Context, p localipc.WorkflowArchiveParams) (localipc.WorkflowWriteResult, error) {

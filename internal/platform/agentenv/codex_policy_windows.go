@@ -8,6 +8,11 @@ import (
 	"golang.org/x/sys/windows/registry"
 )
 
+func codexSystemConfig() (string, error) {
+	dir, err := windows.KnownFolderPath(windows.FOLDERID_ProgramData, windows.KF_FLAG_DEFAULT)
+	return filepath.Join(dir, "OpenAI", "Codex", "config.toml"), err
+}
+
 func codexPolicyFiles() ([]policyFile, error) {
 	return windowsCodexPolicyFiles(func() (string, error) {
 		return windowsRequirementsPath(registry.OpenKey)

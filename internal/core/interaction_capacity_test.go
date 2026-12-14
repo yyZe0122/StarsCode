@@ -121,7 +121,7 @@ func TestInteractionSnapshotAndTreeLineCapacity(t *testing.T) {
 			t.Fatalf("partial text %d = %+v", i, p)
 		}
 	}
-	if err := checkFrames(view, taskCancel, json.RawMessage(`{}`)); err != nil {
+	if err := checkFrames(view, taskCancel, json.RawMessage(`{}`), nil); err != nil {
 		t.Fatalf("full tree with terminal headroom: %v", err)
 	}
 	frame, err := localipc.EncodeFrame(localipc.Snapshot{SubscriptionID: longestSubscription, View: view})

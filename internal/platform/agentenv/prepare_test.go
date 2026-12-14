@@ -2,6 +2,7 @@ package agentenv
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"os"
@@ -10,7 +11,9 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/yyZe0122/starscode/v2/internal/platform/pathsecurity"
 	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
@@ -263,7 +266,14 @@ func newFixture(t *testing.T) fixture {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		if err := os.RemoveAll(base); err != nil {
+		// Windows can briefly keep the probe executable mapped after Wait.
+		const sharingViolation = syscall.Errno(32) // ERROR_SHARING_VIOLATION
+		err := os.RemoveAll(base)
+		for i := 0; runtime.GOOS == "windows" && i < 20 && errors.Is(err, sharingViolation); i++ {
+			time.Sleep(25 * time.Millisecond)
+			err = os.RemoveAll(base)
+		}
+		if err != nil {
 			t.Error(err)
 		}
 	})

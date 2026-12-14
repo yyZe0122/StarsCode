@@ -9,6 +9,7 @@ import (
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
+	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
 	"github.com/yyZe0122/starscode/v2/internal/session"
 	"github.com/yyZe0122/starscode/v2/internal/workflow"
 )
@@ -170,11 +171,42 @@ func TestWorkflowControlModelAndTerminate(t *testing.T) {
 	}
 }
 
+// Only fixtures that issue control commands need a live matching connection.
+func workflowControlFixture(t *testing.T, config, id string) (startRecord, taskAdmissionRecord, *rulesRecord) {
+	t.Helper()
+	root, child, rules := workflowTreeFixture(t, id)
+	writeCoreConfigTask(t, config, "https://example.invalid", true)
+	snapshot, err := providerconfig.LoadSnapshot(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root.Selection.Permission &= providerconfig.EffectPermissions(snapshot.Chat, snapshot.MCP)
+	binding, err := prepareNative(nil, snapshot, driver.Selection(root.Selection))
+	if err != nil {
+		t.Fatal(err)
+	}
+	root.Binding, err = binding.rootEvidence(snapshot, sessionBinding{}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root.Binding.Candidate, err = binding.manualCandidate(snapshot, "default")
+	if err != nil {
+		t.Fatal(err)
+	}
+	child.Binding, err = binding.sessionEvidence(snapshot, compactBinding{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	child.Binding.Candidate = root.Binding.Candidate
+	root.WorkflowModels = []workflowPlanetModel{planetModel("write", childChoice{binding: binding, evidence: child.Binding})}
+	return root, child, rules
+}
+
 func TestWorkflowControlResolveRun(t *testing.T) {
-	id, log := session.NewID(), session.NewMemoryTreeLog()
-	root, _, _ := workflowTreeFixture(t, id)
+	config, id, log := t.TempDir(), session.NewID(), session.NewMemoryTreeLog()
+	root, _, _ := workflowControlFixture(t, config, id)
 	appendSelectionTestRow(t, log, id, 0, runStarted, root)
-	c := startTestCore(t, t.TempDir(), newTestListener(), log, noACPBackend(t))
+	c := startTestCore(t, config, newTestListener(), log, noACPBackend(t))
 	_, err := c.Status(localipc.RunParams{TreeID: id, RunID: root.RunID})
 	requireCode(t, err, errRunUnresolved)
 	tree := c.tree(id)

@@ -7,6 +7,8 @@ import (
 	"slices"
 	"strings"
 	"unicode"
+
+	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
 )
 
 // InspectionSource identifies the saved instance used for this observation.
@@ -45,6 +47,25 @@ type ProviderModelsDiscoverReport struct {
 	Reason string   `json:"reason,omitempty"`
 }
 
+type PresetModelsDiscoverResult struct {
+	PresetModelsDiscover PresetModelsDiscoverReport `json:"preset_models_discover"`
+}
+
+type PresetModelsDiscoverReport struct {
+	PresetID  string   `json:"preset_id"`
+	CheckedAt string   `json:"checked_at"`
+	State     string   `json:"state"`
+	IDs       []string `json:"ids"`
+	Reason    string   `json:"reason,omitempty"`
+}
+
+// Matches checks the request-specific constraints that a frame alone cannot establish.
+func (r PresetModelsDiscoverReport) Matches(p PresetModelsDiscoverParams) bool {
+	return r.PresetID == p.PresetID && !slices.ContainsFunc(r.IDs, func(id string) bool {
+		return strings.Contains(id, p.APIKey)
+	})
+}
+
 type ModelMetadataRefreshResult struct {
 	ModelMetadataRefresh ModelMetadataRefreshReport `json:"model_metadata_refresh"`
 }
@@ -69,6 +90,18 @@ type OfficialCLICheckReport struct {
 	Compatibility   string      `json:"compatibility"`
 	Upstream        UpstreamCLI `json:"upstream"`
 	UpdateAvailable *bool       `json:"update_available"`
+}
+
+type OfficialSetupCheckResult struct {
+	OfficialSetupCheck OfficialSetupCheckReport `json:"official_setup_check"`
+}
+
+type OfficialSetupCheckReport struct {
+	Product         string   `json:"product"`
+	CheckedAt       string   `json:"checked_at"`
+	Local           LocalCLI `json:"local"`
+	VerifiedVersion string   `json:"verified_version"`
+	Policy          string   `json:"policy"`
 }
 
 type LocalCLI struct {
@@ -107,6 +140,28 @@ func decodeInspectionResult(value object, method string) (any, error) {
 		}
 		return ModelMetadataRefreshResult{r}, nil
 	}
+	if method == PresetModelsDiscover {
+		r := PresetModelsDiscoverReport{CheckedAt: source.CheckedAt}
+		if o.take("preset_id", &r.PresetID) != nil {
+			return nil, errInspectionResult
+		}
+		if _, ok := providerconfig.ModelListPreset(r.PresetID); !ok || !decodeDiscovery(o, &r.State, &r.IDs, &r.Reason) {
+			return nil, errInspectionResult
+		}
+		return PresetModelsDiscoverResult{r}, nil
+	}
+	if method == OfficialModelsDiscover {
+		return decodeOfficialModelsReport(o, source.CheckedAt)
+	}
+	if method == OfficialSetupCheck {
+		r := OfficialSetupCheckReport{CheckedAt: source.CheckedAt}
+		if o.decode(map[string]any{
+			"product": &r.Product, "local": &r.Local, "verified_version": &r.VerifiedVersion, "policy": &r.Policy,
+		}, nil) != nil || !r.valid() {
+			return nil, errInspectionResult
+		}
+		return OfficialSetupCheckResult{r}, nil
+	}
 	if o.take("provider_id", &source.ProviderID) != nil || !validInspectionProvider(source.ProviderID) ||
 		o.take("saved_revision", &source.SavedRevision) != nil || strings.TrimSpace(source.SavedRevision) == "" {
 		return nil, errInspectionResult
@@ -120,10 +175,7 @@ func decodeInspectionResult(value object, method string) (any, error) {
 		return ProviderProbeResult{r}, nil
 	case ProviderModelsDiscover:
 		r := ProviderModelsDiscoverReport{InspectionSource: source}
-		if o.decode(map[string]any{"state": &r.State, "ids": &r.IDs}, map[string]any{"reason": &r.Reason}) != nil ||
-			!slices.Contains([]string{"complete", "truncated", "unsupported"}, r.State) ||
-			r.State == "unsupported" && len(r.IDs) != 0 || !validModelIDs(r.IDs) ||
-			o["reason"] != nil && !inspectionReason(r.Reason) {
+		if !decodeDiscovery(o, &r.State, &r.IDs, &r.Reason) {
 			return nil, errInspectionResult
 		}
 		return ProviderModelsDiscoverResult{r}, nil
@@ -182,6 +234,21 @@ func (r ProviderModelsDiscoverReport) MarshalJSON() ([]byte, error) {
 	return json.Marshal(report(r))
 }
 
+func (r PresetModelsDiscoverReport) MarshalJSON() ([]byte, error) {
+	if r.IDs == nil {
+		r.IDs = []string{}
+	}
+	type report PresetModelsDiscoverReport
+	return json.Marshal(report(r))
+}
+
+func decodeDiscovery(o object, state *string, ids *[]string, reason *string) bool {
+	return o.decode(map[string]any{"state": state, "ids": ids}, map[string]any{"reason": reason}) == nil &&
+		slices.Contains([]string{"complete", "truncated", "unsupported"}, *state) &&
+		(*state != "unsupported" || len(*ids) == 0) && validModelIDs(*ids) &&
+		(o["reason"] == nil || inspectionReason(*reason))
+}
+
 func validModelIDs(ids []string) bool {
 	if len(ids) > 512 {
 		return false
@@ -211,13 +278,43 @@ var cliVersion = regexp.MustCompile(`^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9]
 func validCLIProduct(r OfficialCLICheckReport) bool {
 	switch r.Product {
 	case "codex", "claude":
-		return r.Local.SHA256 == "not_applicable" && cliVersion.MatchString(r.VerifiedVersion)
-	case "kimi-code":
+		if r.Local.SHA256 == "not_applicable" {
+			return cliVersion.MatchString(r.VerifiedVersion)
+		}
+		fallthrough
+	case "kimi-code", "antigravity":
 		return r.Local.SHA256 != "not_applicable" && cliVersion.MatchString(r.VerifiedVersion) &&
-			(r.Local.State == "detected") == (r.Local.SHA256 == "match")
+			(r.Local.State == "detected") == (r.Local.SHA256 == "match") &&
+			(r.Local.State != "detected" || r.Local.Version == r.VerifiedVersion)
 	case "", "acp":
 		// An ACP instance without a named product has no version evidence.
 		return r.Local.State == "unsupported" && r.Local.SHA256 == "not_applicable" && r.VerifiedVersion == "" && r.Upstream.State == "unsupported"
+	}
+	return false
+}
+
+func (r OfficialSetupCheckReport) valid() bool {
+	if !ValidOfficialSetupProduct(r.Product) || !cliVersion.MatchString(r.VerifiedVersion) {
+		return false
+	}
+	// Only a verified native binary can have a policy observation.
+	switch r.Local.State {
+	case "detected":
+		if r.Local.SHA256 != "match" || r.Local.Version != r.VerifiedVersion {
+			return false
+		}
+		switch r.Policy {
+		case "compatible", "profile_missing", "provider_conflict", "integrations_conflict", "policy_conflict":
+			return true
+		case "default_mode_required":
+			return r.Product == providerconfig.AntigravityDriver
+		}
+	case "missing", "unsafe":
+		return r.Policy == "unchecked" && r.Local.SHA256 == "unknown"
+	case "unknown":
+		return r.Policy == "unchecked" && (r.Local.SHA256 == "unknown" || r.Local.SHA256 == "mismatch")
+	case "unsupported":
+		return r.Policy == "unchecked" && r.Local.SHA256 == "unsupported_platform"
 	}
 	return false
 }

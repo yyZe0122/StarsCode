@@ -3,8 +3,10 @@ package agentenv_test
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
@@ -656,6 +658,152 @@ func testACPRuleOrigins(t *testing.T, base, program string) {
 	}
 }
 
+func testKimiLocalRegionBinding(t *testing.T, base, program string) {
+	const mainland = `[providers."managed:kimi-code"]
+type = "kimi"
+base_url = "https://api.kimi.com/coding/v1"
+api_key = ""
+[providers."managed:kimi-code".oauth]
+storage = "file"
+key = "oauth/kimi-code"
+`
+	const global = `[providers."managed:kimi-code"]
+type = "kimi"
+base_url = "https://api.kimi.ai/coding/v1"
+[providers."managed:kimi-code".oauth]
+storage = "file"
+key = "oauth/kimi-code-env-0e4f99c69cc27850"
+oauth_host = "https://auth.kimi.ai"
+`
+	home := filepath.Join(base, "kimi-home")
+	if err := os.Mkdir(home, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("KIMI_CODE_HOME", home)
+	policy := filepath.Join(home, "config.toml")
+	writeACPFile(t, filepath.Join(home, "region"), "global")
+	local := func() productionACP {
+		f := newProductionACP(t, base, program, "30s")
+		writeACPJSON(t, filepath.Join(f.config, providerconfig.Filename), acpObject{
+			"model": "kimi/" + fixtureModel, "provider": acpObject{
+				"kimi":     acpObject{"driver": "acp", "acp_profile": "kimi-code", "executable": program, "auth_mode": "local"},
+				"isolated": acpObject{"driver": "acp", "acp_profile": "kimi-code", "executable": program},
+			},
+		})
+		return f
+	}
+	f := local()
+	writeACPJSON(t, filepath.Join(f.work, "scenario.json"), fixtureScenario("script"))
+	hot := f.start(t)
+	peer, _ := acpPeer(t, hot, 7, acpIPCCaps)
+	// A marker alone is not evidence of a managed login.
+	acpIPCError(t, callACPIPC(t, peer, "missing", "start_turn", f.params(nil)), "missing", "config_error")
+	if len(acpTrace(t, f.work)) != 0 {
+		t.Fatal("missing managed provider started an Agent")
+	}
+	writeACPFile(t, policy, mainland)
+	first := acpResult[localipc.StartTurnResult](t, callACPIPC(t, peer, "first", "start_turn", f.params(nil)), "first")
+	f.finish(t, peer, first, "completed")
+	rows := acpJournal(t, f.log, first.TreeID)
+	scope := func(rows []session.TreeEvent) string {
+		return acpRecord[struct {
+			Scope string `json:"official_scope"`
+		}](t, rows[0].Payload).Scope
+	}
+	cn := scope(rows)
+	legacy := fmt.Sprintf("%x", sha256.Sum256([]byte(strings.Join([]string{"kimi-code", "2.9.1", "local", home}, "\x00"))))
+	if len(cn) != 64 || cn == legacy {
+		t.Fatal("mainland login did not bind a new scope")
+	}
+	again := f.params(&first.TreeID)
+	before := len(acpTrace(t, f.work))
+	writeACPFile(t, policy, global)
+	acpIPCError(t, callACPIPC(t, peer, "cross-region", "start_turn", again), "cross-region", "session_connection_changed")
+	for name, invalid := range map[string]string{
+		"no-provider":  "[providers]\n",
+		"unknown":      strings.Replace(mainland, "api.kimi.com", "example.invalid", 1),
+		"array":        strings.Replace(mainland, `[providers."managed:kimi-code"]`, `[[providers."managed:kimi-code"]]`, 1),
+		"no-oauth":     strings.Split(mainland, "storage")[0],
+		"mixed-key":    strings.Replace(global, "oauth/kimi-code-env-0e4f99c69cc27850", "oauth/kimi-code", 1),
+		"mixed-host":   mainland + "oauth_host = \"https://auth.kimi.ai\"\n",
+		"empty-host":   mainland + "oauth_host = \"\"\n",
+		"missing-host": strings.Split(global, "oauth_host")[0],
+		"mixed-service": global + `[services.moonshot_fetch]
+base_url = "https://api.kimi.com/coding/v1/fetch"
+[services.moonshot_fetch.oauth]
+storage = "file"
+key = "oauth/kimi-code"`,
+	} {
+		writeACPFile(t, policy, invalid)
+		acpIPCError(t, callACPIPC(t, peer, name, "start_turn", again), name, "config_error")
+	}
+	if len(acpTrace(t, f.work)) != before || len(acpJournal(t, f.log, first.TreeID)) != len(rows) {
+		t.Fatal("rejected login change started an Agent or committed a new turn")
+	}
+	writeACPFile(t, policy, global)
+	other := acpResult[localipc.StartTurnResult](t, callACPIPC(t, peer, "global", "start_turn", f.params(nil)), "global")
+	f.finish(t, peer, other, "completed")
+	if got := scope(acpJournal(t, f.log, other.TreeID)); len(got) != 64 || got == cn || got == legacy {
+		t.Fatal("global login did not bind a distinct scope")
+	}
+	if err := hot.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	before = len(acpTrace(t, f.work))
+	t.Run("drift before launch", func(t *testing.T) {
+		agentenv.SwitchKimiPolicyOnPrepare(t, policy, global)
+		peer, _ := acpPeer(t, f.start(t), 7, acpIPCCaps)
+		for id, params := range map[string]localipc.StartTurnParams{"drift-open": f.params(nil), "drift-resume": again} {
+			writeACPFile(t, policy, mainland)
+			acpIPCError(t, callACPIPC(t, peer, id, "start_turn", params), id, "binding_mismatch")
+		}
+		if len(acpTrace(t, f.work)) != before || len(acpJournal(t, f.log, first.TreeID)) != len(rows) {
+			t.Fatal("launch scope drift started an Agent or committed a new turn")
+		}
+	})
+
+	// Replay the original turn with only its pre-region digest substituted.
+	old := local()
+	for _, row := range rows {
+		if row.Type == "run.started" {
+			row.Payload = bytes.Replace(row.Payload, []byte(cn), []byte(legacy), 1)
+		}
+		if _, err := old.log.AppendEvent(t.Context(), first.TreeID, row.Seq-1, row.Type, row.Payload); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeACPFile(t, policy, "")
+	history := old.start(t)
+	peer, _ = acpPeer(t, history, 7, acpIPCCaps)
+	requireACPRule(t, peer, first, driver.RulesEmpty)
+	writeACPFile(t, policy, mainland)
+	acpIPCError(t, callACPIPC(t, peer, "old", "start_turn", again), "old", "session_connection_changed")
+	if len(acpTrace(t, f.work)) != before || len(acpJournal(t, old.log, first.TreeID)) != len(rows) {
+		t.Fatal("legacy scope permitted a launch or changed history")
+	}
+	if err := history.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	cold := f.start(t)
+	peer, _ = acpPeer(t, cold, 7, acpIPCCaps)
+	writeACPFile(t, policy, strings.Replace(mainland, "/v1", "/v1/", 1))
+	next := acpResult[localipc.StartTurnResult](t, callACPIPC(t, peer, "same-region", "start_turn", again), "same-region")
+	f.finish(t, peer, next, "completed")
+	if next.TreeID != first.TreeID || !slices.Equal(acpFixtureMethods(acpTrace(t, f.work)[before:]), []string{"initialize", "session/resume", "session/prompt"}) {
+		t.Fatal("same region did not resume the committed session after restart")
+	}
+	writeACPFile(t, policy, "")
+	params := f.params(nil)
+	params.Model = new("isolated/" + fixtureModel)
+	isolated := acpResult[localipc.StartTurnResult](t, callACPIPC(t, peer, "isolated", "start_turn", params), "isolated")
+	f.finish(t, peer, isolated, "completed")
+	if scope(acpJournal(t, f.log, isolated.TreeID)) != "" {
+		t.Fatal("isolated login acquired a local scope")
+	}
+}
+
 func testACPPrepareRefusals(t *testing.T, base, program string) {
 	f := newProductionACP(t, base, program, "30s")
 	snapshot, err := providerconfig.LoadSnapshot(f.config)
@@ -770,6 +918,7 @@ func TestACPCoreProduction(t *testing.T) {
 	t.Run("IPC takeover and slot reacquisition", func(t *testing.T) { testACPApprovalIPC(t, base, program, false) })
 	t.Run("IPC answered while queued reaches absolute timeout", func(t *testing.T) { testACPApprovalIPC(t, base, program, true) })
 	t.Run("hot and cold rule provenance and opaque reference", func(t *testing.T) { testACPRuleOrigins(t, base, program) })
+	t.Run("Kimi local region binding", func(t *testing.T) { testKimiLocalRegionBinding(t, base, program) })
 	t.Run("agentenv preflight has zero start rows", func(t *testing.T) { testACPPrepareRefusals(t, base, program) })
 	t.Run("independent backend interruption", func(t *testing.T) { testACPBackendInterruption(t, base, program) })
 	t.Run("old generation pending item cannot be consumed", func(t *testing.T) { testACPOldPending(t, base, program) })

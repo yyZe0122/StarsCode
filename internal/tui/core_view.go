@@ -279,6 +279,9 @@ func (m *coreModel) keyHints() string {
 		}
 		return "↑↓ 选择 · Enter 确认 · Esc 收起"
 	case m.panelMode == coreTasksPanel:
+		if m.taskCandidateText() != "" {
+			return "↑↓ 选择 · ←→ 折叠/展开 · PgUp/PgDn 候选详情 · Esc/F5 收起"
+		}
 		return "↑↓ 选择 · ←→ 折叠/展开 · Esc/F5 收起"
 	case m.panelMode == coreOutputPanel && m.output.focus == (coreBlockID{}):
 		return "Esc/Ctrl+O 返回 · Ctrl+C 退出"

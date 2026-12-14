@@ -2,6 +2,7 @@
 package agentenv
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -12,11 +13,17 @@ import (
 )
 
 type Launch struct {
-	Path       string
-	ArgsPrefix []string
-	Dir        string
-	Env        []string
-	AuthDir    string
+	Path           string
+	ArgsPrefix     []string
+	Dir            string
+	Env            []string
+	AuthDir        string
+	LocalAuth      bool
+	OfficialScope  string
+	CodexVersion   string
+	CodexAuthStore string
+	CodexProvider  CodexProvider
+	CodexDiscovery bool
 }
 
 var startupPATH = os.Getenv("PATH")
@@ -33,17 +40,27 @@ var startupLocale = func() map[string]string {
 // Prepare takes a host declaration and a verified workspace. It creates private
 // directories only after the launch inputs and reusable entries pass checks.
 func Prepare(instance providerconfig.OfficialInstance, configDir, workspace string, ephemeral bool) (Launch, error) {
+	return PrepareContext(context.Background(), instance, configDir, workspace, ephemeral)
+}
+
+// PrepareContext includes local Codex policy discovery in the startup deadline.
+func PrepareContext(ctx context.Context, instance providerconfig.OfficialInstance, configDir, workspace string, ephemeral bool) (Launch, error) {
 	if ephemeral {
 		return Launch{}, launchError(instance, "ephemeral", errors.New("official instances require persistent authentication"))
 	}
 	var args, credentialFiles []string
 	var authVariable string
+	var codexStore string
+	local := instance.AuthMode() == "local"
 	kimiCode := instance.ACPProfile() == providerconfig.KimiCodeACPProfile
 	switch instance.Driver() {
 	case providerconfig.CodexDriver:
 		authVariable = "CODEX_HOME"
 		credentialFiles = []string{"auth.json", ".credentials.json", "config.toml", ".env"}
-		args = []string{"-c", `cli_auth_credentials_store="file"`}
+		if !local {
+			codexStore = "file"
+			args = []string{"-c", `cli_auth_credentials_store="file"`}
+		}
 	case providerconfig.ClaudeDriver:
 		authVariable = "CLAUDE_CONFIG_DIR"
 		credentialFiles = []string{".credentials.json", ".claude.json", "settings.json"}
@@ -53,6 +70,8 @@ func Prepare(instance providerconfig.OfficialInstance, configDir, workspace stri
 		}
 		authVariable = "KIMI_CODE_HOME"
 		args = []string{"acp"}
+	case providerconfig.AntigravityDriver:
+		// Uses the OS keyring and the default Gemini profile.
 	default:
 		return Launch{}, launchError(instance, "driver", errors.New("official instance declaration is required"))
 	}
@@ -76,14 +95,43 @@ func Prepare(instance providerconfig.OfficialInstance, configDir, workspace stri
 		return Launch{}, launchError(instance, "system directories", err)
 	}
 	blocked := append(system, dir, auth)
-	var path, executable string
-	if kimiCode {
-		path, executable, err = locateExecutable(instance.Executable(), blocked, checkKimiCodeExecutable)
+	var login localLogin
+	if local {
+		login, err = localProfile(instance)
+		if err != nil {
+			return Launch{}, launchError(instance, "local authentication", err)
+		}
+		blocked = append(blocked, login.root)
+	}
+	var path, executable, release string
+	if kimiCode || local {
+		if kimiCode {
+			// The Kimi profile requires an absolute, digest-pinned native image.
+			path, executable, err = locateExecutable(ctx, instance, blocked, checkKimiCodeDigest)
+			release = kimiCodeVersion
+		} else {
+			path, executable, err = locateExecutable(ctx, instance, blocked, nil)
+			if err == nil {
+				release, err = nativeVersion(ctx, officialProduct(instance), executable)
+			}
+		}
+		if ctx.Err() != nil {
+			return Launch{}, ctx.Err()
+		}
 		if err != nil {
 			return Launch{}, launchError(instance, "executable", err)
 		}
+	} else if instance.Driver() == providerconfig.CodexDriver {
+		release = CodexVersion
 	}
-	driverDir := filepath.Join(auth, instance.Driver())
+	dirs := []launchDirectory{{platform, false}, {version, false}, {auth, true}}
+	parent := auth
+	if local {
+		// Never reuse a previously isolated login as a local process's HOME.
+		parent = filepath.Join(auth, "local")
+		dirs = append(dirs, launchDirectory{parent, true})
+	}
+	driverDir := filepath.Join(parent, instance.Driver())
 	root := filepath.Join(driverDir, instance.ID())
 	// The identity check can follow an existing root redirect. Verify the
 	// pinned Kimi executable before inspecting that root.
@@ -101,8 +149,45 @@ func Prepare(instance providerconfig.OfficialInstance, configDir, workspace stri
 	}
 	// The shared platform ancestors can predate official instances. The auth
 	// subtree starts below them and is private from that component onward.
-	dirs := []launchDirectory{{platform, false}, {version, false}, {auth, true}, {driverDir, true}, {root, true}}
-	env := []string{"HOME=" + root, "USERPROFILE=" + root, authVariable + "=" + root}
+	dirs = append(dirs, launchDirectory{driverDir, true}, launchDirectory{root, true})
+	home, authDir := root, root
+	var env []string
+	if local {
+		check := func() error {
+			if err := policy.checkLocalLogin(&login, config, []string{dir}, system); err != nil {
+				return err
+			}
+			if login.product == providerconfig.CodexDriver || login.product == providerconfig.AntigravityDriver {
+				return policy.checkProjectPolicy(dir, login.product)
+			}
+			return nil
+		}
+		if login.product == providerconfig.CodexDriver {
+			err = waitCodexPolicy(ctx, check)
+		} else {
+			err = check()
+		}
+		if err != nil {
+			if ctx.Err() != nil {
+				return Launch{}, ctx.Err()
+			}
+			return Launch{}, launchError(instance, "local authentication", err)
+		}
+		authDir = login.root
+		codexStore = login.codexStore
+		if login.home != "" {
+			home = login.home
+			authVariable = ""
+		}
+		env, err = login.environment()
+		if err != nil {
+			return Launch{}, launchError(instance, "local authentication", err)
+		}
+	}
+	env = append(env, "HOME="+home, "USERPROFILE="+home)
+	if authVariable != "" {
+		env = append(env, authVariable+"="+authDir)
+	}
 	if kimiCode {
 		env = append(env, "KIMI_CODE_NO_AUTO_UPDATE=1")
 	}
@@ -145,18 +230,18 @@ func Prepare(instance providerconfig.OfficialInstance, configDir, workspace stri
 		return Launch{}, launchError(instance, "authentication directory", err)
 	}
 	for _, name := range credentialFiles {
-		if err := policy.checkCredential(filepath.Join(root, name)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		if err := policy.checkAuthFile(filepath.Join(authDir, name), local); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return Launch{}, launchError(instance, "authentication entry "+name, err)
 		}
 	}
 	if kimiCode {
-		productDirs, err := policy.checkKimiAuthEntries(root)
+		productDirs, err := policy.checkKimiAuthEntries(authDir, local)
 		if err != nil {
 			return Launch{}, launchError(instance, "authentication entry", err)
 		}
 		missing = append(missing, productDirs...)
-	} else {
-		path, executable, err = locateExecutable(instance.Executable(), blocked, nil)
+	} else if !local {
+		path, executable, err = locateExecutable(ctx, instance, blocked, nil)
 		if err != nil {
 			return Launch{}, launchError(instance, "executable", err)
 		}
@@ -166,7 +251,25 @@ func Prepare(instance providerconfig.OfficialInstance, configDir, workspace stri
 			return Launch{}, launchError(instance, "authentication directory "+filepath.Base(entry.path), err)
 		}
 	}
-	return Launch{Path: executable, ArgsPrefix: args, Dir: dir, Env: append(env, "PATH="+path), AuthDir: root}, nil
+	launch := Launch{
+		Path: executable, ArgsPrefix: args, Dir: dir, Env: append(env, "PATH="+path),
+		AuthDir: authDir, LocalAuth: local, CodexAuthStore: codexStore,
+	}
+	if instance.Driver() == providerconfig.CodexDriver {
+		launch.CodexVersion = release
+		launch.CodexProvider = login.codexProvider
+	}
+	if local {
+		launch.OfficialScope = login.scope(release)
+	}
+	return launch, nil
+}
+
+func (p directoryPolicy) checkAuthFile(path string, local bool) error {
+	if local {
+		return p.checkLocalEntry(path, false)
+	}
+	return p.checkCredential(path)
 }
 
 type launchDirectory struct {

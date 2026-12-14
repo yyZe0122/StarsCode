@@ -83,12 +83,12 @@ func (p *Provider) Complete(ctx context.Context, request providerapi.CompletionR
 	if request.WriteImage != nil {
 		return p.generate(ctx, body, request.WriteImage)
 	}
-	response, err := p.do(ctx, http.MethodPost, p.responsesPath, body)
+	response, err := p.do(ctx, http.MethodPost, p.responsesPath, body, request.SingleAttempt)
 	if err != nil {
 		return providerapi.CompletionResponse{}, err
 	}
 	defer response.Body.Close()
-	redact := p.redactErrors || providerhttp.HasMedia(request.Messages)
+	redact := request.SingleAttempt || p.redactErrors || providerhttp.HasMedia(request.Messages)
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		return providerapi.CompletionResponse{}, p.statusError(response, redact)
 	}
@@ -239,12 +239,12 @@ func (p *Provider) Stream(ctx context.Context, request providerapi.CompletionReq
 	if err != nil {
 		return err
 	}
-	response, err := p.do(ctx, http.MethodPost, p.responsesPath, body)
+	response, err := p.do(ctx, http.MethodPost, p.responsesPath, body, request.SingleAttempt)
 	if err != nil {
 		return err
 	}
 	defer response.Body.Close()
-	redact := p.redactErrors || providerhttp.HasMedia(request.Messages)
+	redact := request.SingleAttempt || p.redactErrors || providerhttp.HasMedia(request.Messages)
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		return p.statusError(response, redact)
 	}
@@ -561,16 +561,12 @@ func (p *Provider) encodeRequest(ctx context.Context, request providerapi.Comple
 	return json.Marshal(payload)
 }
 
-func (p *Provider) do(ctx context.Context, method, endpoint string, body []byte) (*http.Response, error) {
+func (p *Provider) do(ctx context.Context, method, endpoint string, body []byte, singleAttempt bool) (*http.Response, error) {
 	request, err := p.newRequest(ctx, method, endpoint, body)
 	if err != nil {
 		return nil, err
 	}
-	response, err := p.client.Do(request)
-	if err != nil {
-		return nil, providerhttp.NetworkError(p.name, ctx, err)
-	}
-	return response, nil
+	return providerhttp.Do(p.name, p.client, request, singleAttempt, providerhttp.OpenAIRejection)
 }
 
 func (p *Provider) newRequest(ctx context.Context, method, endpoint string, body []byte) (*http.Request, error) {

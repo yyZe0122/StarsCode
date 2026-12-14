@@ -688,6 +688,7 @@ func (m *coreModel) installRoot(root localipc.RootViewSnapshot, keepOutput bool)
 		m.tasks.reindex(root.TreeState)
 	}
 	m.tasks.admitted = make(map[int64]string)
+	m.tasks.candidates, m.tasks.candidateOffset = nil, 0
 	m.tasks.waiting = make(map[string]map[int64]struct{})
 	m.tasks.cancelled = make(map[string]bool)
 	m.root = root

@@ -57,7 +57,8 @@ func (s Store) shareable(w WorkflowV1) bool {
 		return false
 	}
 	for _, n := range w.Nodes {
-		if s.withhold(n.NodeID) || n.ProfileRef != nil && (s.withhold(n.ProfileRef.ProfileID) || s.withhold(n.ProfileRef.Revision)) {
+		if s.withhold(n.NodeID) || n.Model != "" && s.withhold(n.Model) ||
+			n.ProfileRef != nil && (s.withhold(n.ProfileRef.ProfileID) || s.withhold(n.ProfileRef.Revision)) {
 			return false
 		}
 		for _, ports := range [][]Port{n.Inputs, n.Outputs} {

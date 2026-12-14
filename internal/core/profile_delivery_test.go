@@ -40,7 +40,7 @@ func TestProfileOfficialRulesDelivery(t *testing.T) {
 					if row.AppendSystemPrompt == nil {
 						t.Fatal("Claude initialize omitted appendSystemPrompt")
 					}
-					texts = append(texts, *row.AppendSystemPrompt)
+					texts = append(texts, row.RuleText)
 				}
 			}
 			want := providerconfig.AgentsPreamble + providerconfig.ProfilePreambleSuffix + "\n\n### profile\n" + p.InitialPrompt

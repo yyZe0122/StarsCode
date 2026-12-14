@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -32,10 +33,22 @@ func (e *Engine) Run(ctx context.Context, id, input string, options RunOptions) 
 		return "", err
 	}
 	defer finish()
-	ctx, budget := newRunBudget(ctx, e.Config)
+	config := e.Config
+	if remaining := options.CandidateRootBudget; options.Candidate && remaining != nil {
+		if remaining.Duration <= 0 || remaining.LimitedSteps && remaining.Steps <= 0 {
+			return "", driver.TaskBudgetExceeded
+		}
+		if remaining.LimitedSteps && (config.MaxIterations == 0 || remaining.Steps < config.MaxIterations) {
+			config.MaxIterations = remaining.Steps
+		}
+		config.MaxDuration = min(cmp.Or(config.MaxDuration, providerconfig.DefaultMaxDuration), remaining.Duration)
+	}
+	ctx, budget := newRunBudget(ctx, config)
 	defer func() { err = budget.finish(ctx, err) }()
 	defer observeTaskCancellation(ctx, options.Tasks)()
-	budget.bindTaskHooks(options.Tasks, true)
+	if !options.Candidate {
+		budget.bindTaskHooks(options.Tasks, true)
+	}
 	text, err := e.run(ctx, id, input, options, budget)
 	if options.Tasks.Cancel != nil {
 		budget.expire()
@@ -106,6 +119,16 @@ func (e *Engine) run(ctx context.Context, id, input string, options RunOptions, 
 	if err != nil {
 		return "", err
 	}
+	if options.Effort != nil && *options.Effort != "" {
+		if !driver.SelectionValue(*options.Effort) ||
+			b.config.Protocol != providerconfig.ProtocolOpenAIChat && b.config.Protocol != providerconfig.ProtocolOpenAIResponses {
+			return "", driver.InvalidSelection
+		}
+	}
+	if options.Candidate && (options.Handoff != nil || options.Inbox != nil || options.WorkflowPlanet ||
+		options.Tasks.WorkflowStar || s.SummaryThrough != 0) {
+		return "", driver.InvalidSelection
+	}
 	rules := options.Rules
 	if rules == nil {
 		role := s.Kind
@@ -132,8 +155,13 @@ func (e *Engine) run(ctx context.Context, id, input string, options RunOptions, 
 		startedTask = true
 	}
 	catalog, diagnostics := e.skills(s.Workspace, options.worktree)
-	for _, diagnostic := range diagnostics {
-		options.emit(Event{Type: "info", Text: "Skill skipped: " + diagnostic.Error()})
+	reportSkills := func() {
+		for _, diagnostic := range diagnostics {
+			options.emit(Event{Type: "info", Text: "Skill skipped: " + diagnostic.Error()})
+		}
+	}
+	if !options.Candidate {
+		reportSkills()
 	}
 	input, err = e.expandInput(input, catalog)
 	if err != nil {
@@ -156,13 +184,36 @@ func (e *Engine) run(ctx context.Context, id, input string, options RunOptions, 
 			return "", err
 		}
 	}
-	if err := e.recoverToolResults(ctx, s, token); err != nil {
-		return "", err
+	if !options.Candidate {
+		if err := e.recoverToolResults(ctx, s, token); err != nil {
+			return "", err
+		}
 	}
 	registry := e.registry(s, options, catalog, budget)
-	inputID, err := e.store.AppendWithLease(ctx, id, token, user, providerapi.Usage{})
-	if err != nil {
-		return "", err
+	var inputID int64
+	var acceptInput func() error
+	if options.Candidate {
+		// Keep the first input out of private replay until the provider
+		// produces a stream event. A rejected attempt leaves no message.
+		if err := user.Validate(); err != nil {
+			return "", err
+		}
+		acceptInput = func() error {
+			// A rejected attempt must not leave a stopped meter or clock
+			// installed on the host's still-active admission.
+			quota, shared := ctx.Value(taskBudgetKey{}).(*taskQuota)
+			budget.bindTaskHooks(options.Tasks, !shared || quota.budget != budget)
+			if err := e.saveResult(ctx, id, token, user, providerapi.Usage{}); err != nil {
+				return err
+			}
+			reportSkills()
+			return nil
+		}
+	} else {
+		inputID, err = e.store.AppendWithLease(ctx, id, token, user, providerapi.Usage{})
+		if err != nil {
+			return "", err
+		}
 	}
 	env := tools.Env{
 		Workspace: s.Workspace, SessionID: id, ReadOnly: s.Mode == session.Plan, Child: s.ParentID != "",
@@ -179,6 +230,7 @@ func (e *Engine) run(ctx context.Context, id, input string, options RunOptions, 
 		promptPermission &^= driver.Task // Neither request offers ordinary delegation.
 	}
 	system := systemMessages(s, catalog, skillCatalogBudget(inputWindow, toolTokens), rules, promptPermission)
+	system[1].Content += taskDirectoryPrompt(options, promptPermission)
 	if options.worktree != nil {
 		system[1].Content += "\nThis task uses an isolated worktree. Use workspace-relative file paths. Shell and MCP are unavailable."
 	}
@@ -236,6 +288,9 @@ func (e *Engine) run(ctx context.Context, id, input string, options RunOptions, 
 		if err != nil {
 			return last, err
 		}
+		if acceptInput != nil && len(next) != 0 {
+			return last, driver.BindingMismatch
+		}
 		if len(next) > 0 {
 			after = next[len(next)-1].ID
 			records = append(records, replayRecords(next, options.WorkflowPlanet, inputID)...)
@@ -244,6 +299,9 @@ func (e *Engine) run(ctx context.Context, id, input string, options RunOptions, 
 			records = records[1:]
 		}
 		messages, historyStart := appendHistory(system, s, records, b.config)
+		if acceptInput != nil {
+			messages = append(messages, user)
+		}
 		window := e.messageBudget(inputWindow, key, toolTokens)
 		if firstHandoff && window.Known && contextpack.EstimateMessages(messages) > window.Tokens {
 			return last, driver.HandoffContextOverflow
@@ -253,12 +311,12 @@ func (e *Engine) run(ctx context.Context, id, input string, options RunOptions, 
 		}
 		// Compute floor(3*B/4) without overflowing a large window.
 		threshold := window.Tokens/4*3 + window.Tokens%4*3/4
-		if !firstHandoff && window.Known && !retryingOverflow && e.Config.CompactionEnabled() && contextpack.EstimateMessages(messages) > threshold {
+		if acceptInput == nil && !firstHandoff && window.Known && !retryingOverflow && e.Config.CompactionEnabled() && contextpack.EstimateMessages(messages) > threshold {
 			changed, compactErr := e.compactWithTail(ctx, &s, token, records, b, window.Tokens/3, "", options, budget)
 			if runExpired(ctx) {
 				return last, compactErr
 			}
-			if errors.Is(compactErr, session.ErrBusy) || isRunLimit(compactErr) {
+			if options.Candidate && compactErr != nil || errors.Is(compactErr, session.ErrBusy) || isRunLimit(compactErr) {
 				return last, compactErr
 			} else if compactErr != nil {
 				options.emit(Event{Type: "info", Text: "Compaction failed: " + compactErr.Error()})
@@ -280,7 +338,10 @@ func (e *Engine) run(ctx context.Context, id, input string, options RunOptions, 
 		}
 		request := providerapi.CompletionRequest{
 			Model: b.config.ModelID, Messages: packed.Messages, Tools: defs, MaxOutputTokens: b.config.MaxTokens,
-			ReadMedia: options.ReadMedia,
+			ReadMedia: options.ReadMedia, SingleAttempt: options.Candidate,
+		}
+		if options.Effort != nil {
+			request.ReasoningEffort, request.ReasoningEffortSet = *options.Effort, true
 		}
 		output := imageOutput{write: options.WriteImage}
 		if options.WriteImage != nil {
@@ -303,7 +364,8 @@ func (e *Engine) run(ctx context.Context, id, input string, options RunOptions, 
 				return last, err
 			}
 		}
-		response, partial, streamErr := e.stream(ctx, b, request, options)
+		response, partial, streamErr := e.stream(ctx, b, request, options, acceptInput)
+		acceptInput = nil
 		if streamErr != nil {
 			if !firstHandoff && partial.Content == "" && partial.Thinking == "" && !overflowAttempted &&
 				e.Config.CompactionEnabled() && providerapi.IsContextOverflow(streamErr) && !runExpired(ctx) && canRetryRequest(request) {

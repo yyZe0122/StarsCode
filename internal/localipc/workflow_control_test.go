@@ -48,7 +48,8 @@ func TestWorkflowControlGatesAndReceipts(t *testing.T) {
 	if len(s.writes) != 0 || h.calls.Load() != 0 {
 		t.Fatal("rejected control reached the host or receipt table")
 	}
-	p := WorkflowDecideParams{"/w", testTree, otherTree, 12, "amend", WorkflowDecisionArgs{NodeID: "star", Input: "private text"}}
+	p := WorkflowDecideParams{Workspace: "/w", TreeID: testTree, PendingID: otherTree, ExpectedStateSeq: 12,
+		Action: "amend", Args: WorkflowDecisionArgs{NodeID: "star", Input: "private text"}}
 	want := Error{RequestID: "same", Code: "workflow_decision_conflict"}
 	for range 2 {
 		c, peer := inspectionClient(t, s, WorkflowsControl, TurnRules)

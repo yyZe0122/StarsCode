@@ -94,7 +94,7 @@ func (e *Engine) compactWithTail(ctx context.Context, s *session.Session, token 
 		}
 		cancel()
 		var providerErr *providerapi.ProviderError
-		if errors.Is(err, session.ErrBusy) || isRunLimit(err) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) ||
+		if options.Candidate || errors.Is(err, session.ErrBusy) || isRunLimit(err) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) ||
 			(errors.As(err, &providerErr) && (providerErr.Kind == providerapi.ErrorTimeout ||
 				providerErr.StatusCode == http.StatusRequestTimeout || providerErr.StatusCode == http.StatusGatewayTimeout)) {
 			return false, err
@@ -134,7 +134,15 @@ func (e *Engine) compactText(ctx context.Context, s *session.Session, token stri
 	if len(ends) == 0 {
 		return false, nil
 	}
-	b, err := e.resolve(e.role(providerconfig.RoleCompact, s.Model))
+	ref := options.CompactModel
+	if ref == "" {
+		if options.Tasks.Parent.TreeID != "" {
+			return false, errors.New("missing admitted summary model")
+		}
+		// Standalone Engine calls have no Core admission.
+		ref = e.role(providerconfig.RoleCompact, s.Model)
+	}
+	b, err := e.resolve(ref)
 	if err != nil {
 		return false, err
 	}
@@ -155,6 +163,10 @@ func (e *Engine) compactText(ctx context.Context, s *session.Session, token stri
 		return false, err
 	}
 	estimate := contextpack.EstimateMessages(request.Messages)
+	request.SingleAttempt = options.Candidate
+	if options.Effort != nil && b.config.SelectionRef == s.Model {
+		request.ReasoningEffort, request.ReasoningEffortSet = *options.Effort, true
+	}
 	result, err := b.provider.Complete(requestCtx, request)
 	if cause := context.Cause(requestCtx); cause != nil {
 		return false, cause
@@ -262,7 +274,7 @@ func (e *Engine) compactNative(ctx context.Context, s session.Session, records [
 	if err := budget.claim(ctx); err != nil {
 		return "", nil, err
 	}
-	request := providerapi.CompletionRequest{Model: b.config.ModelID, Messages: repaired}
+	request := providerapi.CompletionRequest{Model: b.config.ModelID, Messages: repaired, SingleAttempt: options.Candidate}
 	replay, usage, err := compactor.Compact(ctx, request, focus)
 	if err != nil {
 		return "", nil, err

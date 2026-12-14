@@ -127,19 +127,42 @@
         "options"
       ]
     },
+    "officialModelId": {
+      "type": "string",
+      "minLength": 1,
+      "not": {"pattern": "^\\s|\\s$|[\\u0000-\\u001f\\u007f-\\u009f\\\\{}]|^/|:/|(?:^|/)\\.\\.(?:/|$)"}
+    },
     "officialInstance": {
-      "description": "Declaration for one isolated official Agent instance.",
+      "description": "Declaration for one official Agent instance.",
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "driver": {"enum": ["codex", "claude", "acp"]},
+        "driver": {"enum": ["codex", "claude", "acp", "antigravity"]},
+        "auth_mode": {
+          "enum": ["isolated", "local"],
+          "description": "Use a private instance or the official product's local login and history. Defaults to isolated except for Antigravity, which only supports local."
+        },
+        "model_ids": {
+          "description": "Local choices for this official instance. Use raw model IDs without the instance prefix, keeping any slashes in the model name. Other IDs can still be entered manually.",
+          "type": "array",
+          "maxItems": 128,
+          "uniqueItems": true,
+          "items": {"$ref": "#/$defs/officialModelId"}
+        },
+        "model_efforts": {
+          "description": "Codex and Claude Code only. Each key must match a raw ID in model_ids. Omit a model to use the official setting. An edit replaces the whole object, and {} clears all preferences.",
+          "type": "object",
+          "maxProperties": 128,
+          "propertyNames": {"$ref": "#/$defs/officialModelId"},
+          "additionalProperties": {"enum": ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"]}
+        },
         "acp_profile": {
           "enum": ["kimi-code"],
           "description": "A verified product profile for an ACP instance. Required to launch ACP."
         },
         "executable": {
           "type": "string",
-          "description": "An absolute local path, or the fixed bare name for Codex or Claude."
+          "description": "An absolute local path, or the fixed bare name codex, claude or agy for the respective driver."
         },
         "env": {
           "type": "object",
@@ -156,12 +179,28 @@
       },
       "required": ["driver", "executable"],
       "dependentSchemas": {
-        "acp_profile": {"properties": {"driver": {"const": "acp"}}}
+        "acp_profile": {"properties": {"driver": {"const": "acp"}}},
+        "model_efforts": {
+          "properties": {"driver": {"enum": ["codex", "claude"]}},
+          "anyOf": [
+            {"properties": {"model_efforts": {"maxProperties": 0}}},
+            {"required": ["model_ids"], "properties": {"model_ids": {"minItems": 1}}}
+          ],
+          "if": {"properties": {"driver": {"const": "claude"}}},
+          "then": {
+            "properties": {
+              "model_efforts": {"additionalProperties": {"enum": ["low", "medium", "high", "xhigh", "max"]}}
+            }
+          }
+        }
       },
+      "if": {"properties": {"driver": {"const": "antigravity"}}},
+      "then": {"properties": {"auth_mode": {"const": "local"}}},
       "anyOf": [
         {"properties": {"executable": {"$ref": "#/$defs/absoluteExecutable"}}},
         {"properties": {"driver": {"const": "codex"}, "executable": {"const": "codex"}}},
-        {"properties": {"driver": {"const": "claude"}, "executable": {"const": "claude"}}}
+        {"properties": {"driver": {"const": "claude"}, "executable": {"const": "claude"}}},
+        {"properties": {"driver": {"const": "antigravity"}, "executable": {"const": "agy"}}}
       ]
     },
     "absoluteExecutable": {
@@ -329,8 +368,8 @@
               "type": "integer",
               "minimum": 0,
               "maximum": 8,
-              "default": 5,
-              "description": "Maximum task depth in a Core tree, frozen when its first limited turn starts. The root is at depth 0."
+              "default": 1,
+              "description": "Maximum task depth, fixed for each tree. At 1 only the root can delegate. Use 0 to disable delegation or 2–8 to allow nested tasks within granted permissions."
             },
             "max_tree_nodes": {
               "type": "integer",

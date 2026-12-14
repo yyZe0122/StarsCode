@@ -7,15 +7,18 @@ import (
 	"fmt"
 	"maps"
 	"path/filepath"
+	"slices"
 	"strings"
+	"unicode"
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
 )
 
 const (
-	CodexDriver  = "codex"
-	ClaudeDriver = "claude"
-	ACPDriver    = "acp"
+	CodexDriver       = "codex"
+	ClaudeDriver      = "claude"
+	ACPDriver         = "acp"
+	AntigravityDriver = "antigravity"
 
 	KimiCodeACPProfile = "kimi-code"
 )
@@ -24,26 +27,49 @@ var ConfigError = errors.New("config_error")
 
 // OfficialInstance is a validated declaration from the host configuration.
 type OfficialInstance struct {
-	id, driver, executable, acpProfile string
-	env                                map[string]string
+	id, driver, executable, acpProfile, authMode string
+	env                                          map[string]string
+	modelEfforts                                 map[string]string
 }
 
 func (i OfficialInstance) ID() string         { return i.id }
 func (i OfficialInstance) Driver() string     { return i.driver }
 func (i OfficialInstance) Executable() string { return i.executable }
 func (i OfficialInstance) ACPProfile() string { return i.acpProfile }
+
+// ModelEffort looks up the raw model ID. An empty string leaves the official setting in effect.
+func (i OfficialInstance) ModelEffort(model string) string { return i.modelEfforts[model] }
+
+// AuthMode returns the effective mode, including product defaults.
+func (i OfficialInstance) AuthMode() string {
+	if i.authMode != "" {
+		return i.authMode
+	}
+	if i.driver == AntigravityDriver {
+		return "local"
+	}
+	return "isolated"
+}
+
 func (i OfficialInstance) Locale(key string) (string, bool) {
 	value, ok := i.env[key]
 	return value, ok
 }
 
-// OfficialInstance returns only the requested declaration and its locale overrides.
+// OfficialInstance returns a copy of the requested declaration.
 func (s *Snapshot) OfficialInstance(driverID, id string) (OfficialInstance, error) {
 	configured, ok := s.file.Provider[id]
 	if !ok || configured.Driver == "" || configured.Driver != driverID {
 		return OfficialInstance{}, providerFieldError(id, "driver", "official instance is not configured for the requested driver")
 	}
-	return OfficialInstance{id: id, driver: driverID, executable: configured.Executable, acpProfile: configured.ACPProfile, env: maps.Clone(configured.Env)}, nil
+	return configured.officialInstance(id), nil
+}
+
+func (p Provider) officialInstance(id string) OfficialInstance {
+	return OfficialInstance{
+		id: id, driver: p.Driver, executable: p.Executable, acpProfile: p.ACPProfile, authMode: p.AuthMode,
+		env: maps.Clone(p.Env), modelEfforts: maps.Clone(p.ModelEfforts),
+	}
 }
 
 type configuredProviders map[string]Provider
@@ -67,8 +93,11 @@ func (p *configuredProviders) UnmarshalJSON(raw []byte) error {
 		_, hasExecutable := fields["executable"]
 		_, hasEnv := fields["env"]
 		_, hasACPProfile := fields["acp_profile"]
+		_, hasAuthMode := fields["auth_mode"]
+		_, hasModelIDs := fields["model_ids"]
+		_, hasModelEfforts := fields["model_efforts"]
 		var provider Provider
-		if hasDriver || hasExecutable || hasEnv || hasACPProfile {
+		if hasDriver || hasExecutable || hasEnv || hasACPProfile || hasAuthMode || hasModelIDs || hasModelEfforts {
 			provider, err = decodeOfficial(id, entryPath, fields)
 		} else {
 			hasOptions := false
@@ -102,6 +131,10 @@ func (p *configuredProviders) UnmarshalJSON(raw []byte) error {
 	return nil
 }
 
+func officialDriver(id string) bool {
+	return id == CodexDriver || id == ClaudeDriver || id == ACPDriver || id == AntigravityDriver
+}
+
 func decodeOfficial(id, path string, fields map[string]json.RawMessage) (Provider, error) {
 	invalid := func(field, reason string) error { return providerFieldError(id, field, reason) }
 	driverID, _ := configString(fields["driver"])
@@ -121,19 +154,44 @@ func decodeOfficial(id, path string, fields map[string]json.RawMessage) (Provide
 	}
 	for key := range fields {
 		switch key {
-		case "driver", "executable", "env", "acp_profile":
+		case "driver", "executable", "env", "acp_profile", "auth_mode", "model_ids", "model_efforts":
 		default:
 			return Provider{}, invalid(key, "unsupported field for an official instance")
 		}
 	}
-	if driverID != CodexDriver && driverID != ClaudeDriver && driverID != ACPDriver {
-		return Provider{}, invalid("driver", "required string must be codex, claude or acp")
+	if !officialDriver(driverID) {
+		return Provider{}, invalid("driver", "required string must be codex, claude, acp or antigravity")
 	}
 	program, ok := configString(fields["executable"])
 	if !ok || !validOfficialExecutable(driverID, program) {
 		return Provider{}, invalid("executable", "requires an absolute path without '..' or the driver's supported bare name")
 	}
 	provider := Provider{Driver: driverID, Executable: program, ACPProfile: profile}
+	if raw, present := fields["auth_mode"]; present {
+		mode, _ := configString(raw)
+		if mode != "local" && mode != "isolated" {
+			return Provider{}, invalid("auth_mode", "requires local or isolated")
+		}
+		if driverID == AntigravityDriver && mode != "local" {
+			return Provider{}, invalid("auth_mode", "antigravity requires local authentication")
+		}
+		provider.AuthMode = mode
+	}
+	if raw, present := fields["model_ids"]; present {
+		if json.Unmarshal(raw, &provider.ModelIDs) != nil || !validOfficialModelIDs(provider.ModelIDs) {
+			return Provider{}, invalid("model_ids", "requires an array of at most 128 unique, nonempty model IDs without paths or references")
+		}
+	}
+	if raw, present := fields["model_efforts"]; present {
+		var efforts Fields
+		if json.Unmarshal(raw, &efforts) != nil {
+			return Provider{}, invalid("model_efforts", "requires an object with unique model IDs")
+		}
+		provider.ModelEfforts = modelEfforts(efforts)
+		if !validOfficialModelEfforts(driverID, provider.ModelIDs, provider.ModelEfforts, false) {
+			return Provider{}, invalid("model_efforts", "requires supported Codex or Claude effort levels for IDs in model_ids")
+		}
+	}
 	if raw, ok := fields["env"]; ok {
 		locale, err := configObject(raw, path+".env")
 		if err != nil {
@@ -150,6 +208,50 @@ func decodeOfficial(id, path string, fields map[string]json.RawMessage) (Provide
 		}
 	}
 	return provider, nil
+}
+
+// Keep each product's complete ID, including namespaces such as kimi-code/.
+// These are local suggestions only. Driver selection still accepts manual IDs.
+func validOfficialModelID(id string) bool {
+	return driver.SelectionValue(id) && !strings.ContainsFunc(id, unicode.IsControl) &&
+		!strings.ContainsAny(id, "\\{}") && !strings.Contains(id, ":/") &&
+		!strings.HasPrefix(id, "/") && !strings.Contains("/"+id+"/", "/../")
+}
+
+func validOfficialModelIDs(ids []string) bool {
+	if ids == nil || len(ids) > 128 {
+		return false
+	}
+	seen := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		if !validOfficialModelID(id) || seen[id] {
+			return false
+		}
+		seen[id] = true
+	}
+	return true
+}
+
+// A sparse edit can inherit the driver or the list. Recheck both on the merged declaration.
+func validOfficialModelEfforts(driverID string, ids []string, efforts map[string]string, patch bool) bool {
+	if efforts == nil || len(efforts) > 128 || driverID != CodexDriver && driverID != ClaudeDriver && !(patch && driverID == "") {
+		return false
+	}
+	for id, effort := range efforts {
+		if !validOfficialModelID(id) || (ids != nil || !patch) && !slices.Contains(ids, id) {
+			return false
+		}
+		switch effort {
+		case "low", "medium", "high", "xhigh", "max":
+		case "none", "minimal", "ultra", "persistent":
+			if driverID == ClaudeDriver {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 func providerFieldError(id, field, reason string) error {
@@ -194,6 +296,9 @@ func configString(raw json.RawMessage) (string, bool) {
 
 func validOfficialExecutable(driverID, path string) bool {
 	if !filepath.IsAbs(path) {
+		if driverID == AntigravityDriver {
+			return path == "agy"
+		}
 		return driverID != ACPDriver && path == driverID
 	}
 	for _, component := range strings.Split(filepath.ToSlash(path), "/") {

@@ -55,15 +55,18 @@ type InteractionClock func(call ParentRef, at time.Time, pause bool) error
 
 type AdmittedNode struct {
 	ParentRef
-	ParentTaskID         string
-	Depth                int
-	Lineage              []string
-	Selection            Selection
-	Budget               TaskBudget
-	Workspace            string // actual workspace at dispatch
-	WorktreeKey          string // present only for a retained worktree
-	BaseCommit           string
-	CreateMissingSession bool // a retained binding resumed before its first task_start
+	ParentTaskID           string
+	Depth                  int
+	Lineage                []string
+	Selection              Selection
+	CompactModel           string  // admitted Native summary recipient
+	Effort                 *string // same semantics as TurnSpec.Effort for hosted Native tasks
+	PreviousCandidateModel string  // rejected owner of a possibly still-empty Native task session
+	Budget                 TaskBudget
+	Workspace              string // actual workspace at dispatch
+	WorktreeKey            string // present only for a retained worktree
+	BaseCommit             string
+	CreateMissingSession   bool // a retained binding resumed before its first task_start
 }
 
 // TaskArguments is the task tool's input for both Native and official drivers.

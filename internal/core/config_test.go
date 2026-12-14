@@ -125,9 +125,13 @@ func TestFirstSuccessfulSnapshotAndSecretBoundary(t *testing.T) {
 	defer slog.SetDefault(previous)
 	var opened []*providerconfig.Snapshot
 	listener := newTestListener()
-	c := startTestCore(t, dir, listener, nil, func(ctx context.Context, config, dir string, o agent.OpenOptions) (workspaceEngine, error) {
+	c := startTestCore(t, dir, listener, nil, func(_ context.Context, _, dir string, o agent.OpenOptions) (workspaceEngine, error) {
+		store, err := session.Open(o.SessionDir)
+		if err != nil {
+			return nil, err
+		}
 		opened = append(opened, o.Snapshot)
-		return memoryFactory(ctx, config, dir, o)
+		return &testEngine{dir: dir, store: store}, nil
 	})
 	peer := versionedPeer(t, listener, 7, localipc.ConfigManage, localipc.ConfigCatalog, localipc.TurnRules)
 	call := func(id, method string, p any) localipc.Frame {
@@ -173,6 +177,7 @@ func TestFirstSuccessfulSnapshotAndSecretBoundary(t *testing.T) {
 			t.Fatal(err)
 		}
 		awaitTurn(t, listener, started, "completed")
+		waitTaskLease(t, c, started)
 		return started
 	}
 	started := run(first, nil)
@@ -183,25 +188,44 @@ func TestFirstSuccessfulSnapshotAndSecretBoundary(t *testing.T) {
 	updated := resultWire[localipc.ConfigWriteResult](t, call("apply", localipc.ConfigApply, edit), "apply").ConfigWrite
 	deleted := resultWire[localipc.ConfigWriteResult](t, call("delete", localipc.CredentialDelete, localipc.CredentialDeleteParams{ExpectedRevision: updated.SavedRevision, Target: set.Target, Key: key}), "delete").ConfigWrite
 	after := resultWire[localipc.ConfigGetResult](t, call("again", localipc.ConfigGet, localipc.ConfigGetParams{ProviderID: "http"}), "again").Config
-	if !updated.RestartRequired || !deleted.RestartRequired || !after.RestartRequired || after.SavedRevision != deleted.SavedRevision || after.Provider.Options.APIKey.LocalSet {
+	if updated.RestartRequired || deleted.RestartRequired || after.RestartRequired || after.SavedRevision != deleted.SavedRevision || after.Provider.Options.APIKey.LocalSet {
 		t.Fatal("wrong restart/credential state")
 	}
-	for view, want := range map[string]string{"running": "http/vendor/model", "saved": "http/next"} {
+	for view, basis := range map[string]string{"running": "prospective", "saved": "saved"} {
 		page := resultWire[localipc.ConfigCatalogResult](t, call("cat", localipc.ConfigCatalog, localipc.ConfigCatalogParams{View: view}), "cat").Catalog
-		if page.Basis != view || page.Main != want {
+		if page.Basis != basis || page.Main != "http/next" {
 			t.Fatalf("wrong %s catalog", view)
 		}
 	}
-	run(first, &started.TreeID)
-	other := run(t.TempDir(), nil)
-	if len(opened) != 2 || opened[0] != opened[1] || opened[1].Main != "http/vendor/model" {
-		t.Fatal("workspace changed snapshots")
+	second := t.TempDir()
+	_, err := c.StartTurn(localipc.StartTurnParams{Workspace: first, SessionID: &started.TreeID, Input: "resume"})
+	requireCode(t, err, "model_unavailable")
+	_, err = c.StartTurn(localipc.StartTurnParams{Workspace: second, Input: "new"})
+	requireCode(t, err, "config_error")
+	if len(opened) != 1 || after.RuntimeRevision != nil {
+		t.Fatal("missing credential reused the previous runtime")
 	}
-	for _, id := range []string{started.TreeID, other.TreeID} {
+	set.ExpectedRevision, set.Value = deleted.SavedRevision, "synthetic-sentinel-rotated"
+	restored := resultWire[localipc.ConfigWriteResult](t, call("restore", localipc.CredentialSet, set), "restore").ConfigWrite
+	run(first, &started.TreeID)
+	other := run(second, nil)
+	runtime := currentView(t, c).RuntimeRevision
+	if len(opened) != 3 || opened[0] == opened[1] || opened[1] != opened[2] || opened[1].Main != "http/next" ||
+		runtime == nil || *runtime != restored.SavedRevision {
+		t.Fatal("new and resumed workspaces did not share the restored configuration")
+	}
+	for id, model := range map[string]string{started.TreeID: "http/vendor/model", other.TreeID: "http/next"} {
+		resolved, err := opened[1].Resolve(model)
+		if err != nil || resolved.APIKey != set.Value {
+			t.Fatal("model did not use the rotated credential")
+		}
 		rows := readTree(t, c.log.(*session.TreeLog), id)
 		for _, row := range rows {
 			if bytes.Contains(row.Payload, []byte("synthetic-sentinel")) {
 				t.Fatal("secret in event")
+			}
+			if row.Type == runStarted && claudeRecord[startRecord](t, row).Selection.Model != model {
+				t.Fatal("wrong model for tree")
 			}
 		}
 	}
@@ -219,24 +243,36 @@ func TestSaveAndSnapshotChooseConsistentInputs(t *testing.T) {
 	}
 	c := startTestCore(t, dir, newTestListener(), nil, memoryFactory)
 	before := currentView(t, c).SavedRevision
+	var snapshot *providerconfig.Snapshot
 	loaded := make(chan error, 1)
-	go func() { _, err := c.loadSnapshot(); loaded <- err }()
+	go func() {
+		var err error
+		snapshot, err = c.acquireSnapshot(nil)
+		loaded <- err
+	}()
 	wrote, err := c.CredentialSet(localipc.CredentialSetParams{ExpectedRevision: before, Target: providerconfig.CredentialTarget{ProviderID: "x", Field: "apiKey"}, Key: "A2_RACE_KEY", Value: "after"})
-	if err != nil {
-		t.Fatal(err)
-	}
 	if err := <-loaded; err != nil {
 		t.Fatal(err)
 	}
-	model, err := c.snapshot.Resolve("x/a")
+	defer c.releaseSnapshot(snapshot)
 	if err != nil {
 		t.Fatal(err)
 	}
-	rev := *currentView(t, c).RuntimeRevision
-	if rev == before && model.APIKey == "before" && wrote.ConfigWrite.RestartRequired {
+	model, err := snapshot.Resolve("x/a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.configMu.Lock()
+	rev := c.inUse[snapshot].revision
+	c.configMu.Unlock()
+	runtime := currentView(t, c).RuntimeRevision
+	if wrote.ConfigWrite.RestartRequired {
+		t.Fatal("credential replacement requested a restart")
+	}
+	if rev == before && model.APIKey == "before" && runtime == nil {
 		return
 	}
-	if rev != wrote.ConfigWrite.SavedRevision || model.APIKey != "after" || wrote.ConfigWrite.RestartRequired {
+	if rev != wrote.ConfigWrite.SavedRevision || model.APIKey != "after" || runtime == nil || *runtime != rev {
 		t.Fatal("runtime revision and secret came from different reads")
 	}
 }

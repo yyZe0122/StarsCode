@@ -230,6 +230,9 @@ func (q *taskHistoryQuery) outputAdmission(ctx context.Context, row outputRecord
 		return 0, errStorage
 	}
 	record, err := decodeTreeRecord(rows[0])
+	if sw, ok := record.(candidateSwitchRecord); ok && err == nil && sw.TaskID == q.TaskID && sw.RunID == row.RunID {
+		return sw.AdmissionSeq, nil
+	}
 	r, ok := record.(outputRecord)
 	if err != nil || !ok || r.Event.Type != "task_start" || r.Event.TaskID != q.TaskID || r.RunID != row.RunID {
 		return 0, errStorage
@@ -248,7 +251,7 @@ func (q *taskHistoryQuery) outputAdmission(ctx context.Context, row outputRecord
 func (c *Core) projectTaskHistory(ctx context.Context, q *taskHistoryQuery, row session.TreeEvent) (localipc.TaskHistoryRecord, bool, error) {
 	var r localipc.TaskHistoryRecord
 	switch row.Type {
-	case runStarted, runFinished, taskAdmitted, taskState, taskCancel, driverOutput:
+	case runStarted, runFinished, taskAdmitted, candidateSwitched, taskState, taskCancel, driverOutput:
 	default:
 		return r, false, nil
 	}
@@ -280,6 +283,11 @@ func (c *Core) projectTaskHistory(ctx context.Context, q *taskHistoryQuery, row 
 		default:
 			return r, false, nil
 		}
+	case candidateSwitchRecord:
+		if !q.ProfileModelCandidates || v.TaskID != q.TaskID {
+			return r, false, nil
+		}
+		r.RunID, r.AdmissionSeq = v.RunID, v.AdmissionSeq
 	case taskStateRecord:
 		if v.TaskID != q.TaskID {
 			return r, false, nil
@@ -306,7 +314,7 @@ func (c *Core) projectTaskHistory(ctx context.Context, q *taskHistoryQuery, row 
 			}
 		default:
 			var visible bool
-			r.Text, r.Tool, visible = c.historyDisplay(e, true)
+			r.Text, r.Tool, visible = c.historyDisplay(e, true, q.ModelFallbackNotice)
 			if !visible {
 				return r, false, nil
 			}
@@ -320,6 +328,9 @@ func (c *Core) projectTaskHistory(ctx context.Context, q *taskHistoryQuery, row 
 	}
 	if r.Type == runStarted || r.Type == taskAdmitted {
 		r.Input, err = c.projectHistoryInput(ctx, q.TreeID, row.Seq, record)
+	}
+	if q.ProfileModelCandidates && r.Child == nil {
+		r.Candidate = candidateNotice(q.TreeID, row.Seq, record)
 	}
 	return r, true, err
 }

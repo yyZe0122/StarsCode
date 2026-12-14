@@ -1,12 +1,17 @@
 package agentenv
 
 import (
+	"cmp"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -26,11 +31,12 @@ type policyNode struct {
 	kind   policyKind
 	fields map[string]*policyNode
 	text   string
+	items  []string
 }
 
 // define records which names have already been defined in each table. A new
 // array-table element gets a fresh set of names, even when its path repeats.
-func (n *policyNode) define(path []string, kind policyKind, text string) *policyNode {
+func (n *policyNode) define(path []string, kind policyKind) *policyNode {
 	for _, name := range path[:len(path)-1] {
 		child := n.fields[name]
 		if child == nil {
@@ -50,7 +56,7 @@ func (n *policyNode) define(path []string, kind policyKind, text string) *policy
 	old := n.fields[name]
 	switch {
 	case old == nil, kind == policyTableArray && old.kind == policyTableArray:
-		next := &policyNode{kind: kind, text: text}
+		next := &policyNode{kind: kind}
 		if kind != policyValue {
 			next.fields = make(map[string]*policyNode)
 		}
@@ -64,26 +70,253 @@ func (n *policyNode) define(path []string, kind policyKind, text string) *policy
 	}
 }
 
-// Decode only the two root credential settings. The rest of the document
-// must still have unambiguous TOML syntax and table declarations.
-func verifyPolicy(data []byte) error {
+func parsePolicy(data []byte) (*policyNode, error) {
 	if !utf8.Valid(data) {
-		return errors.New("policy is not valid UTF-8")
+		return nil, errors.New("policy is not valid UTF-8")
 	}
 	source := strings.ReplaceAll(string(data), "\r\n", "\n")
 	if strings.IndexFunc(source, func(r rune) bool {
 		return r < ' ' && r != '\n' && r != '\t' || r == 0x7f
 	}) >= 0 {
-		return errors.New("invalid control character in managed TOML policy")
+		return nil, errors.New("invalid control character in managed TOML policy")
 	}
 	p := policyTOML{rest: source}
 	root := &policyNode{fields: make(map[string]*policyNode)}
 	if !p.document(root) {
-		return errors.New("cannot parse managed TOML policy")
+		return nil, errors.New("cannot parse managed TOML policy")
 	}
-	for _, name := range []string{"cli_auth_credentials_store", "mcp_oauth_credentials_store"} {
-		if value := root.fields[name]; value != nil && (value.kind != policyValue || value.text != "file") {
-			return fmt.Errorf("%s must be file", name)
+	return root, nil
+}
+
+func verifyPolicy(data []byte) error {
+	return Launch{CodexAuthStore: "file"}.verifyCodexPolicy(data)
+}
+
+func (l Launch) verifyCodexPolicy(data []byte) error {
+	root, err := parsePolicy(data)
+	if err != nil {
+		return err
+	}
+	if err := root.checkCodex(l.LocalAuth); err != nil {
+		return err
+	}
+	if l.LocalAuth {
+		if err := root.checkLocalRequirements(l); err != nil {
+			return err
+		}
+	}
+	if store := root.setting("cli_auth_credentials_store"); store != "" && store != l.CodexAuthStore {
+		return errors.New("managed cli_auth_credentials_store conflicts with the selected Codex login")
+	}
+	return nil
+}
+
+func (root *policyNode) checkCodex(local bool) error {
+	if local {
+		if v := root.fields["model_provider"]; v != nil && (v.text == "" || strings.TrimSpace(v.text) != v.text || strings.ContainsFunc(v.text, unicode.IsControl)) {
+			return errProviderConflict
+		}
+		if err := root.reject("chatgpt_base_url", "oss_provider", "gateway", "config_server"); err != nil {
+			return fmt.Errorf("%w: %w", errProviderConflict, err)
+		}
+	}
+	if value := root.fields["cli_auth_credentials_store"]; value != nil && value.text != "file" {
+		if !local {
+			return errors.New("cli_auth_credentials_store must be file")
+		}
+		if value.text != "keyring" && value.text != "auto" {
+			return errors.New("cli_auth_credentials_store must be file, keyring or auto")
+		}
+	}
+	if value := root.fields["mcp_oauth_credentials_store"]; value != nil && value.text != "file" {
+		return errors.New("mcp_oauth_credentials_store must be file")
+	}
+	if local {
+		if v := root.fields["forced_login_method"]; v != nil && v.text != "chatgpt" && v.text != "api" {
+			return errors.New("unsupported Codex login override")
+		}
+		if root.setting("approval_policy") == "untrusted" {
+			return errors.New("Codex accepts untrusted approval only as a thread override")
+		}
+		if err := root.reject("hooks", "rules", "exec_policy", "mcp_enterprise_managed_auth",
+			"js_repl_node_path", "js_repl_node_module_dirs", "mcp_oauth_callback_url", "otel",
+			"experimental_realtime_ws_base_url", "experimental_realtime_webrtc_call_base_url"); err != nil {
+			return fmt.Errorf("%w: %w", errIntegrationsConflict, err)
+		}
+		return root.reject("profile", "profiles", "model_catalog_json", "experimental_compact_prompt_file",
+			"shell_environment_policy", "model_instructions_file", "developer_instructions", "instructions", "project_root_markers",
+			"experimental_thread_store", "experimental_thread_store_endpoint", "sqlite_home", "log_dir")
+	}
+	return nil
+}
+
+// CodexSandboxMode is shared by the managed policy check and app-server.
+func (l Launch) CodexSandboxMode() string {
+	if l.CodexDiscovery {
+		return "read-only"
+	}
+	return "workspace-write"
+}
+
+func (root *policyNode) checkLocalRequirements(launch Launch) error {
+	provider := launch.CodexProvider.ID
+	if value := root.fields["allowed_model_providers"]; value != nil && !slices.Contains(value.items, provider) {
+		return errProviderConflict
+	}
+	if id := root.setting("model_provider"); id != "" && id != provider {
+		return errProviderConflict
+	}
+	// A managed definition replaces the complete provider, including its
+	// endpoint and authentication. It cannot silently replace our local route.
+	if providers := root.fields["model_providers"]; providers != nil && providers.fields[provider] != nil ||
+		root.fields["openai_base_url"] != nil {
+		return errProviderConflict
+	}
+	if allow := root.fields["allow_local"]; allow != nil && allow.text != "true" {
+		return errors.New("managed requirements forbid local Codex sessions")
+	}
+	for setting, required := range map[string]string{
+		"allowed_approval_policies":   "untrusted",
+		"allowed_approvals_reviewers": "user",
+		"allowed_sandbox_modes":       launch.CodexSandboxMode(),
+	} {
+		if value := root.fields[setting]; value != nil && !slices.Contains(value.items, required) {
+			return fmt.Errorf("managed %s conflicts with Codex runtime policy", setting)
+		}
+	}
+	for _, name := range []string{"features", "feature_requirements"} {
+		features := root.fields[name]
+		if features == nil {
+			continue
+		}
+		if features.fields == nil {
+			return errors.New("cannot verify managed Codex features")
+		}
+		for _, key := range []string{"hooks", "plugin_hooks", "plugins", "apps"} {
+			if value := features.fields[key]; value != nil && value.text != "false" {
+				return errIntegrationsConflict
+			}
+		}
+		for key, want := range map[string]string{"multi_agent_v2": "false", "skip_host_skill_discovery": "true",
+			"tool_call_mcp_elicitation": "true", "default_mode_request_user_input": "true"} {
+			if value := features.fields[key]; value != nil && value.text != want {
+				return errors.New("managed features conflict with Codex runtime policy")
+			}
+		}
+	}
+	return nil
+}
+
+// CodexProvider identifies the selected local route without retaining any
+// provider credentials. An omitted URL uses Codex's built-in login routing.
+type CodexProvider struct {
+	ID      string
+	BaseURL string
+}
+
+var conflictingProviderFields = []string{
+	"auth", "aws", "gateway_oauth", "env_key", "experimental_bearer_token", "credential_file",
+	"model_catalog_url", "usage_url", "query_params", "http_headers", "env_http_headers",
+}
+
+// MatchesConfig rechecks the selected provider after Codex merges all layers.
+// The implicit built-in is reported as null and uses a top-level endpoint.
+func (p CodexProvider) MatchesConfig(id, openAIBaseURL *string, providers map[string]json.RawMessage) bool {
+	selected := "openai"
+	if id != nil {
+		selected = *id
+	}
+	if selected != p.ID {
+		return false
+	}
+	if selected == "openai" {
+		return providers[selected] == nil && (openAIBaseURL == nil && p.BaseURL == "" || openAIBaseURL != nil && *openAIBaseURL == p.BaseURL)
+	}
+	var fields map[string]*json.RawMessage
+	if json.Unmarshal(providers[selected], &fields) != nil {
+		return false
+	}
+	for _, name := range conflictingProviderFields {
+		if fields[name] != nil {
+			return false
+		}
+	}
+	var base string
+	if raw := fields["base_url"]; raw != nil && json.Unmarshal(*raw, &base) != nil {
+		return false
+	}
+	auth := fields["requires_openai_auth"]
+	return auth != nil && string(*auth) == "true" && base == p.BaseURL
+}
+
+func localCodexProvider(system, user *policyNode) (CodexProvider, error) {
+	provider := CodexProvider{ID: cmp.Or(user.setting("model_provider"), system.setting("model_provider"), "openai")}
+	var base, auth *policyNode
+	for _, layer := range []*policyNode{system, user} {
+		if provider.ID == "openai" && layer.fields["openai_base_url"] != nil {
+			base = layer.fields["openai_base_url"]
+		}
+		providers := layer.fields["model_providers"]
+		if providers == nil {
+			continue
+		}
+		entry := providers.fields[provider.ID]
+		if entry == nil {
+			continue
+		}
+		// A local alias may use the official login, never a helper command,
+		// another credential source or an alternate catalog.
+		if provider.ID == "openai" || entry.fields == nil || entry.reject(conflictingProviderFields...) != nil {
+			return CodexProvider{}, errProviderConflict
+		}
+		if value := entry.fields["requires_openai_auth"]; value != nil {
+			auth = value
+		}
+		if value := entry.fields["base_url"]; value != nil {
+			base = value
+		}
+	}
+	if provider.ID != "openai" && (auth == nil || auth.text != "true") {
+		return CodexProvider{}, errProviderConflict
+	}
+	if base != nil {
+		// modelProvider/list only exposes unambiguous HTTP(S) endpoints.
+		endpoint, err := url.Parse(base.text)
+		if err != nil || endpoint.Scheme != "https" && endpoint.Scheme != "http" || endpoint.Hostname() == "" ||
+			endpoint.User != nil || strings.ContainsAny(base.text, "?#") {
+			return CodexProvider{}, errProviderConflict
+		}
+		provider.BaseURL = base.text
+	}
+	return provider, nil
+}
+
+func codexDiscoveryOverrides(layers ...*policyNode) ([]string, error) {
+	// Codex recursively merges CLI tables. An empty table leaves every
+	// configured server enabled. Quote each key inside a single TOML value
+	// so a dotted server name cannot create another override path.
+	var servers []string
+	for _, layer := range layers {
+		if table := layer.fields["mcp_servers"]; table != nil {
+			for name := range table.fields {
+				if name == "" || strings.ContainsFunc(name, unicode.IsControl) {
+					return nil, errIntegrationsConflict
+				}
+				servers = append(servers, strconv.Quote(name)+"={enabled=false}")
+			}
+		}
+	}
+	if len(servers) == 0 {
+		return nil, nil
+	}
+	slices.Sort(servers)
+	return []string{"-c", "mcp_servers={" + strings.Join(slices.Compact(servers), ",") + "}"}, nil
+}
+
+func (n *policyNode) reject(names ...string) error {
+	for _, name := range names {
+		if n.fields[name] != nil {
+			return fmt.Errorf("unsupported local policy setting %s", name)
 		}
 	}
 	return nil
@@ -137,7 +370,7 @@ func (p *policyTOML) document(root *policyNode) bool {
 			if !ok || !p.take(closing) {
 				return false
 			}
-			table = root.define(path, kind, "")
+			table = root.define(path, kind)
 			if table == nil {
 				return false
 			}
@@ -186,24 +419,27 @@ func (p *policyTOML) assignment(table *policyNode, depth int) bool {
 	if !ok || !p.take("=") {
 		return false
 	}
-	text, ok := p.value(depth)
-	return ok && table.define(path, policyValue, text) != nil
+	node := table.define(path, policyValue)
+	return node != nil && p.value(depth, node)
 }
 
-func (p *policyTOML) value(depth int) (string, bool) {
+func (p *policyTOML) value(depth int, node *policyNode) bool {
 	p.spaces()
 	if p.rest == "" || depth == maxPolicyDepth {
-		return "", false
+		return false
 	}
 	switch p.rest[0] {
 	case '"', '\'':
-		return p.quoted(true)
+		var ok bool
+		node.text, ok = p.quoted(true)
+		return ok
 	case '[':
 		p.rest = p.rest[1:]
-		return "", p.array(depth + 1)
+		return p.array(depth+1, node)
 	case '{':
 		p.rest = p.rest[1:]
-		return "", p.inlineTable(depth + 1)
+		node.fields = make(map[string]*policyNode)
+		return p.inlineTable(depth+1, node)
 	default:
 		end := strings.IndexAny(p.rest, ",]}#\n")
 		if end < 0 {
@@ -211,19 +447,22 @@ func (p *policyTOML) value(depth int) (string, bool) {
 		}
 		token := strings.TrimRight(p.rest[:end], " \t")
 		p.rest = p.rest[end:]
-		return "", validPolicyScalar(token)
+		node.text = token
+		return validPolicyScalar(token)
 	}
 }
 
-func (p *policyTOML) array(depth int) bool {
+func (p *policyTOML) array(depth int, node *policyNode) bool {
 	for {
 		p.lines()
 		if p.take("]") {
 			return true
 		}
-		if _, ok := p.value(depth); !ok {
+		var item policyNode
+		if !p.value(depth, &item) {
 			return false
 		}
+		node.items = append(node.items, item.text)
 		p.lines()
 		if p.take("]") {
 			return true
@@ -234,8 +473,7 @@ func (p *policyTOML) array(depth int) bool {
 	}
 }
 
-func (p *policyTOML) inlineTable(depth int) bool {
-	table := &policyNode{fields: make(map[string]*policyNode)}
+func (p *policyTOML) inlineTable(depth int, table *policyNode) bool {
 	for {
 		p.lines()
 		if p.take("}") {

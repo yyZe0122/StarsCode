@@ -91,10 +91,10 @@ func tuiSendHistory(t *testing.T, peer net.Conn, req localipc.Request, done <-ch
 	return msg
 }
 
-func tuiOpenHistoryFixture(t *testing.T, root localipc.RootViewSnapshot, width, height int) (*tuiFeatureWire, tea.Cmd) {
+func tuiOpenHistoryFixture(t *testing.T, root localipc.RootViewSnapshot, width, height int, other ...string) (*tuiFeatureWire, tea.Cmd) {
 	t.Helper()
 	ctx := tuiTestContext(t)
-	c, peer := tuiHistoryClient(t, ctx, true)
+	c, peer := tuiHistoryClient(t, ctx, true, other...)
 	m := tuiTestModel(t, ctx, tuiConfig(t, c, CoreTarget{TreeID: root.TreeID}, nil))
 	m.Update(tea.WindowSizeMsg{Width: width, Height: height})
 	stream, page := tuiHistoryCommands(t, tuiReplyRoot(t, m, peer, m.Init(), root))
@@ -134,6 +134,32 @@ func tuiHistoryBlock(t *testing.T, m *coreModel, seq int64) *coreOutputBlock {
 	}
 	t.Fatalf("missing history block %d", seq)
 	return nil
+}
+
+func TestCoreTUIModelFallback(t *testing.T) {
+	root := tuiRoot(tuiTreeA, tuiRun1, "running", "placeholder", 1, 3)
+	w, cmd := tuiOpenHistoryFixture(t, root, 100, 20, localipc.ModelFallbackNotice)
+	p := localipc.RootHistoryParams{Workspace: w.m.cfg.Workspace, TreeID: root.TreeID, HeadSeq: root.HeadSeq}
+	req, done := tuiHistoryRead(t, w.peer, cmd, p)
+	page := tuiHistoryPage(p, 1, 3, false,
+		tuiHistoryRecord(1, tuiRun1, "run.started", "", ""),
+		tuiHistoryRecord(2, tuiRun1, "model_fallback", "", "session"),
+		tuiHistoryRecord(3, tuiRun1, "delta", "", "before"))
+	w.m.Update(tuiSendHistory(t, w.peer, req, done, page))
+	binding := w.m.binding
+	for i, e := range []driver.Event{
+		{Type: "delta", Text: " live"}, {Type: "model_fallback", Text: "local"},
+		{Type: "model_fallback", Text: "private"}, {Type: "model_fallback", Text: "session", Tool: "private"},
+		{Type: "delta", Text: "after"}, {Type: "assistant_end"},
+	} {
+		w.event(tuiDriverEvent(t, tuiTreeA, tuiRun1, 4+int64(i), e))
+	}
+	view := tuiAllOutput(w.m)
+	if strings.Count(view, "StarsCode 保留原模型选择") != 2 || !strings.Contains(view, "会话发生过模型回退") ||
+		!strings.Contains(view, "局部回复发生过模型回退") || strings.Contains(view, "private") ||
+		!strings.Contains(view, "before live") || !strings.Contains(view, "after") || binding != w.m.binding {
+		t.Fatalf("unexpected history and live notices: %q", view)
+	}
 }
 
 func TestCoreTUIRootHistoryWindowAndLiveSeam(t *testing.T) {

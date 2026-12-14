@@ -11,7 +11,7 @@ import (
 
 var errKimiGitRoot = errors.New("cannot verify the Git root from its .git entry")
 
-func (p directoryPolicy) kimiProjectRoots(workspace string) (root, main string, err error) {
+func (p directoryPolicy) projectRoots(workspace string) (root, main string, err error) {
 	for dir := workspace; ; dir = filepath.Dir(dir) {
 		marker := filepath.Join(dir, ".git")
 		info, err := os.Lstat(marker)

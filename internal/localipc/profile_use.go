@@ -24,6 +24,11 @@ func (h HelloAck) supportsProfileUse() bool {
 	return h.Minor >= 7 && slices.Contains(h.Capabilities, AgentProfilesUse)
 }
 
+// A session can carry a frozen profile even when the turn names a driver.
+func (p StartTurnParams) MayUseProfileCandidates() bool {
+	return p.ProfileRef != nil || p.SessionID != nil
+}
+
 // Profile and media turns can require several independent capabilities.
 // Defer the strict object error and field decoding until after all gates.
 type gatedTurnFields struct {
@@ -35,6 +40,9 @@ type ProfilePreflightParams struct {
 	Workspace string                  `json:"workspace"`
 	Ref       driver.ProfileRef       `json:"ref"`
 	Parent    *ProfilePreflightParent `json:"parent,omitempty"`
+
+	NoProfileCandidates bool `json:"-"`
+	NoAntigravity       bool `json:"-"`
 }
 
 // Only the host can resolve an admission's selection and permissions.
@@ -153,7 +161,7 @@ func profileBlockedReason(reason string) bool {
 		driver.WorktreeRequiresHost, driver.WorktreeNested, driver.WorktreeBindingMismatch, driver.WorktreeUnresolved,
 		"worktree_invalid_root", "worktree_invalid_repository", "worktree_invalid_base", "worktree_checkout_failed",
 		"worktree_unavailable", "step_limit_unsupported", "config_error", "config_invalid", "config_unsafe",
-		"config_io_error", "credential_unavailable":
+		"config_io_error", "credential_unavailable", "profile_candidates_exhausted":
 		return true
 	}
 	return false
@@ -182,7 +190,8 @@ func profileUseCode(code string) bool {
 		"media_not_found", "media_quota_exceeded", "invalid_media",
 		"unsupported_command", "invalid_offset", "export_conflict", "invalid_path", "permission_denied", "interaction_not_pending",
 		"invalid_input", "invalid_timeout", "unsupported_session", "workspace_mismatch", "run_busy", "run_unresolved",
-		"engine_error", "deadline_exceeded", "auth_required", "unknown_session":
+		"engine_error", "deadline_exceeded", "auth_required", "unknown_session",
+		"session_binding_missing", "session_connection_changed":
 		return true
 	}
 	return profileBlockedReason(code)

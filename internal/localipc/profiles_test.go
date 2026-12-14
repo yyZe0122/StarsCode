@@ -325,7 +325,7 @@ func TestProfilesReadCancellationAndPrivateErrors(t *testing.T) {
 
 func TestProfilesPendingSaveRecoversCanonicalReceipt(t *testing.T) {
 	v := testProfile(t, driver.GlobalScope, agentprofile.Active)
-	p := ProfileSaveParams{Scope: v.Scope, ProfileID: v.Profile.ProfileID, ExpectedRevision: ProfileAbsent, Profile: v.Profile}
+	p := ProfileSaveParams{Scope: v.Scope, ProfileID: v.Profile.ProfileID, ExpectedRevision: ProfileAbsent, Profile: v.Profile, NoProfileCandidates: true}
 	result := ProfileWriteResult{ProfileWrite: ProfileWriteReceipt{Scope: p.Scope, ProfileID: p.ProfileID, Revision: v.Revision, State: v.Profile.State}}
 	entered := make(chan context.Context, 1)
 	release := make(chan struct{})

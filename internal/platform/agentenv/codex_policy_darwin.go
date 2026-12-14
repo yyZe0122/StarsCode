@@ -30,7 +30,7 @@ for (const name of ['config_toml_base64', 'requirements_toml_base64']) {
 JSON.stringify(values);
 `
 
-func checkCodexManagedPreferences(ctx context.Context) error {
+func checkCodexManagedPreferences(ctx context.Context, verify func([]byte) error) error {
 	cmd := exec.Command("/usr/bin/osascript", "-l", "JavaScript", "-e", managedCodexPreferences)
 	raw, err := runLocalProbe(ctx, cmd, "Codex managed preferences probe", 3*maxPolicyBytes)
 	if err != nil {
@@ -48,7 +48,7 @@ func checkCodexManagedPreferences(ctx context.Context) error {
 		if err != nil || len(data) > maxPolicyBytes {
 			return errors.New("invalid forced preference encoding")
 		}
-		if err := verifyPolicy(data); err != nil {
+		if err := verify(data); err != nil {
 			return err
 		}
 	}

@@ -115,12 +115,13 @@ func (l *ModelList) candidate(id string) bool {
 			return false
 		}
 	}
-	for _, secret := range l.secrets {
-		if secret != "" && strings.Contains(id, secret) {
-			return false
-		}
-	}
-	return true
+	return !l.echoesCredential(id)
+}
+
+func (l *ModelList) echoesCredential(value string) bool {
+	return slices.ContainsFunc(l.secrets, func(secret string) bool {
+		return secret != "" && strings.Contains(value, secret)
+	})
 }
 
 // ModelDiscovery contains sorted, unique candidates. State is complete,
@@ -165,6 +166,11 @@ func (l *ModelList) Discover(ctx context.Context) (ModelDiscovery, error) {
 		}
 		if page.next == "" || result.State == "truncated" {
 			break
+		}
+		// A cursor becomes a URL query parameter. Never put a reflected
+		// credential in the next request URL.
+		if l.echoesCredential(page.next) {
+			return ModelDiscovery{}, listInvalid
 		}
 		cursor = page.next
 		cursors[cursor] = true

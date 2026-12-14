@@ -161,8 +161,26 @@ func TestACPCoreHandoffBlockedInBothDirections(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			c := startTestCore(t, config, newTestListener(), log, noACPBackend(t))
+			snapshot, err := c.loadSnapshot()
+			if err != nil {
+				t.Fatal(err)
+			}
+			bind := func(row *startRecord) {
+				t.Helper()
+				binding, err := c.drivers[row.Selection.Driver].prepare(c, snapshot, driver.Selection(row.Selection))
+				if err != nil {
+					t.Fatal(err)
+				}
+				row.Binding, err = binding.rootEvidence(snapshot, sessionBinding{}, false)
+				if err != nil {
+					t.Fatal(err)
+				}
+				row.OfficialScope = binding.scope
+			}
 			treeID := session.NewID()
 			begin := acpJournalStart(t, config, workspace, treeID, edge.source)
+			bind(&begin)
 			finish := finishRecord{RunID: begin.RunID, State: completed}
 			if publishedV2DriverRules[edge.source].official {
 				finish.ReclaimScope = proctree.Tree
@@ -176,7 +194,6 @@ func TestACPCoreHandoffBlockedInBothDirections(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			c := startTestCore(t, config, newTestListener(), log, noACPBackend(t))
 			p := localipc.PrepareHandoffParams{TreeID: treeID, Workspace: workspace, Driver: edge.target, Model: edge.model}
 			_, err = c.PrepareHandoff(p)
 			taskFailure(t, err, driver.HandoffUnsupported)
@@ -197,13 +214,14 @@ func TestACPCoreHandoffBlockedInBothDirections(t *testing.T) {
 			if target.Selection.BackendRef == begin.Selection.BackendRef {
 				target.Selection.BackendRef = session.NewID()
 			}
+			bind(&target)
 			payload, err := driver.NewHandoff(start.Handoff.Body)
 			if err != nil {
 				t.Fatal(err)
 			}
 			tree := c.tree(treeID)
 			tree.mu.Lock()
-			forged := c.prepareHandoffRecord(tree.state, driver.Selection(target.Selection), payload)
+			forged := c.prepareHandoffRecord(tree.state, driver.Selection(target.Selection), payload).forBinding(target.OfficialScope, target.Binding)
 			tree.mu.Unlock()
 			c.releaseTree(tree)
 			target.Handoff = &forged

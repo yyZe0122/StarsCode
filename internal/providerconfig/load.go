@@ -52,6 +52,9 @@ func collectModelRefs(config File) []ModelRef {
 	sort.Strings(providerIDs)
 	for _, providerID := range providerIDs {
 		provider := config.Provider[providerID]
+		for _, id := range provider.ModelIDs {
+			add(providerID+"/"+id, "")
+		}
 		modelIDs := make([]string, 0, len(provider.Models))
 		for modelID := range provider.Models {
 			modelIDs = append(modelIDs, modelID)

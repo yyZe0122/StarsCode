@@ -25,7 +25,7 @@ func (c *Core) readConfigInputs() (providerconfig.Inputs, error) {
 
 func (c *Core) configReceipt(in providerconfig.Inputs) localipc.ConfigWriteReceipt {
 	saved := in.Revision(c.configKey[:])
-	return localipc.ConfigWriteReceipt{SavedRevision: saved, RestartRequired: c.runtimeRevision != "" && c.runtimeRevision != saved}
+	return localipc.ConfigWriteReceipt{SavedRevision: saved}
 }
 
 func (c *Core) recordConfig(op diagnostics.Operation, err error, id diagnostics.ProviderID) {
@@ -62,7 +62,7 @@ func (c *Core) ConfigGet(p localipc.ConfigGetParams) (result localipc.ConfigGetR
 	}
 	receipt := c.configReceipt(in)
 	result.Config = localipc.ConfigView{Inspection: in.Inspect(p.ProviderID, p.ModelKey), SavedRevision: receipt.SavedRevision, RestartRequired: receipt.RestartRequired}
-	if c.runtimeRevision != "" {
+	if c.runtimeRevision == receipt.SavedRevision && in.ReferencesCurrent(c.snapshot) {
 		result.Config.RuntimeRevision = new(c.runtimeRevision)
 	}
 	if in.Active != "" {
@@ -96,6 +96,9 @@ func (c *Core) saveConfig(expected string, init bool, edit func(providerconfig.I
 		return result, configFailure(err)
 	}
 	result.ConfigWrite = c.configReceipt(next)
+	if c.snapshot != nil && c.runtimeRevision != result.ConfigWrite.SavedRevision {
+		c.publishSnapshotLocked(nil, "")
+	}
 	return result, nil
 }
 

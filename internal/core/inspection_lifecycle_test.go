@@ -152,7 +152,7 @@ func TestInspectionIndependentOfTurnAndSave(t *testing.T) {
 		updated, err := c.ConfigApply(localipc.ConfigApplyParams{ExpectedRevision: before, Ops: []providerconfig.Operation{{
 			Op: "put_provider", ProviderID: "test", Fields: providerconfig.Fields{"options": providerconfig.Fields{"baseURL": "https://after.invalid"}},
 		}}})
-		if err != nil || !updated.ConfigWrite.RestartRequired || target.HTTP.BaseURL != "https://before.invalid" {
+		if err != nil || updated.ConfigWrite.RestartRequired || target.HTTP.BaseURL != "https://before.invalid" {
 			t.Fatal("save blocked or changed an inspection in progress")
 		}
 		disconnect(errors.New("private disconnect cause"))
@@ -171,7 +171,7 @@ func TestInspectionIndependentOfTurnAndSave(t *testing.T) {
 		if err != nil || saved != updated.ConfigWrite.SavedRevision || target.HTTP == nil || target.HTTP.BaseURL != "https://after.invalid" {
 			t.Fatal("new inspection did not use the saved declaration")
 		}
-		if c.snapshot != snapshot || c.runtimeRevision != before || c.slots != 1 || c.slotLimit != 1 || len(c.ready) != 0 || call.ctx.Err() != nil {
+		if c.inUse[snapshot].revision != before || c.runtimeRevision != "" || c.slots != 1 || c.slotLimit != 1 || len(c.ready) != 0 || call.ctx.Err() != nil {
 			t.Fatal("inspection changed the running snapshot, execution slot or turn")
 		}
 		call.finish <- struct{}{}

@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/yyZe0122/starscode/v2/internal/platform/pathsecurity"
+	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
 )
 
 type executableFile struct {
@@ -35,40 +36,27 @@ func missingExecutable(err error) bool {
 	return false
 }
 
-func locateExecutable(program string, blocked []string, verifyNative func(string) error) (string, string, error) {
-	return locateExecutableContext(context.Background(), program, blocked, verifyNative)
+type pathCandidate struct {
+	file executableFile
+	dir  string
 }
 
-func locateExecutableContext(ctx context.Context, program string, blocked []string, verifyNative func(string) error) (string, string, error) {
+type pathSearch struct {
+	directories []string
+	candidates  []pathCandidate
+	rejected    []string
+}
+
+func searchPATH(ctx context.Context, instance providerconfig.OfficialInstance, blocked []string) (pathSearch, error) {
+	var search pathSearch
+	program := instance.Executable()
 	absolute := filepath.IsAbs(program)
-	var explicit executableFile
-	if absolute {
-		var err error
-		explicit, err = checkExecutable(program, blocked)
-		if err != nil {
-			return "", "", err
-		}
-		if verifyNative != nil {
-			if len(explicit.shebang) != 0 {
-				return "", "", errors.New("requires a native executable image")
-			}
-			if err := verifyNative(explicit.path); err != nil {
-				return "", "", err
-			}
-		}
-	} else if runtime.GOOS == "windows" {
+	if runtime.GOOS == "windows" && !absolute {
 		program += ".exe"
 	}
-	type pathCandidate struct {
-		file executableFile
-		dir  string
-	}
-	var directories []string
-	var candidates []pathCandidate
-	var lastErr error = noInstallation{}
 	for _, entry := range filepath.SplitList(startupPATH) {
 		if err := ctx.Err(); err != nil {
-			return "", "", err
+			return pathSearch{}, err
 		}
 		if !filepath.IsAbs(entry) || forbiddenProgramPath(entry, blocked) != nil {
 			continue
@@ -77,22 +65,55 @@ func locateExecutableContext(ctx context.Context, program string, blocked []stri
 		if err != nil || forbiddenProgramPath(real, blocked) != nil || strings.ContainsRune(real, os.PathListSeparator) {
 			continue
 		}
-		if slices.Contains(directories, real) {
+		if slices.Contains(search.directories, real) {
 			continue
 		}
 		if !absolute {
-			candidate, err := checkExecutable(filepath.Join(real, program), blocked)
+			path := filepath.Join(real, program)
+			file, err := checkExecutable(path, blocked)
+			if err == nil && instance.AuthMode() == "local" {
+				err = checkLocalImage(instance.Driver(), file)
+			}
 			if err != nil && !errors.Is(err, os.ErrNotExist) {
 				// Keep a rejected candidate off the child's own search path too.
-				lastErr = noInstallation{rejected: true}
+				search.rejected = append(search.rejected, path)
 				continue
 			}
 			if err == nil {
-				candidates = append(candidates, pathCandidate{candidate, real})
+				search.candidates = append(search.candidates, pathCandidate{file, real})
 			}
 		}
-		directories = append(directories, real)
+		search.directories = append(search.directories, real)
 	}
+	return search, ctx.Err()
+}
+
+// Select a single installation. For a pinned absolute program the caller can
+// require verification before even inspecting the child's search path.
+func locateExecutable(ctx context.Context, instance providerconfig.OfficialInstance, blocked []string, verifyExplicit func(context.Context, string) error) (string, string, error) {
+	program := instance.Executable()
+	absolute := filepath.IsAbs(program)
+	var explicit executableFile
+	if absolute {
+		var err error
+		explicit, err = checkExecutable(program, blocked)
+		if err != nil {
+			return "", "", err
+		}
+		if (instance.AuthMode() == "local" || instance.Driver() == providerconfig.ACPDriver) && len(explicit.shebang) != 0 {
+			return "", "", errors.New("requires a native executable image")
+		}
+		if verifyExplicit != nil {
+			if err := verifyExplicit(ctx, explicit.path); err != nil {
+				return "", "", err
+			}
+		}
+	}
+	search, err := searchPATH(ctx, instance, blocked)
+	if err != nil {
+		return "", "", err
+	}
+	directories := search.directories
 	if absolute {
 		if len(directories) == 0 {
 			// Some executable search APIs interpret an empty PATH as the cwd.
@@ -107,9 +128,20 @@ func locateExecutableContext(ctx context.Context, program string, blocked []stri
 		}
 		return strings.Join(directories, string(os.PathListSeparator)), explicit.path, nil
 	}
+	if instance.AuthMode() == "local" {
+		programs := search.installations(ctx, instance, blocked, false)
+		if err := ctx.Err(); err != nil {
+			return "", "", err
+		}
+		if len(programs) == 0 || programs[0].state != "" {
+			return "", "", noInstallation{rejected: len(programs) != 0}
+		}
+		return strings.Join(directories, string(os.PathListSeparator)), programs[0].path, nil
+	}
+	var lastErr error = noInstallation{rejected: len(search.rejected) > 0}
 	// An env shebang must be checked after unusable installations have been
 	// removed from the PATH that the child will actually receive.
-	for _, candidate := range candidates {
+	for _, candidate := range search.candidates {
 		if err := ctx.Err(); err != nil {
 			return "", "", err
 		}

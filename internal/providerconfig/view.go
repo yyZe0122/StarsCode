@@ -13,14 +13,17 @@ import (
 // Only these fields may cross the management boundary. In particular neither
 // Provider nor Resolved is an editable projection.
 type ProviderView struct {
-	ID         string            `json:"id"`
-	Driver     string            `json:"driver,omitempty"`
-	Executable string            `json:"executable,omitempty"`
-	ACPProfile string            `json:"acp_profile,omitempty"`
-	Env        map[string]string `json:"env,omitempty"`
-	Type       string            `json:"type,omitempty"`
-	Protocol   string            `json:"protocol,omitempty"`
-	Options    *OptionsView      `json:"options,omitempty"`
+	ID           string            `json:"id"`
+	Driver       string            `json:"driver,omitempty"`
+	Executable   string            `json:"executable,omitempty"`
+	ACPProfile   string            `json:"acp_profile,omitempty"`
+	AuthMode     string            `json:"auth_mode,omitempty"`
+	ModelIDs     []string          `json:"model_ids,omitzero"`
+	ModelEfforts map[string]string `json:"model_efforts,omitzero"`
+	Env          map[string]string `json:"env,omitempty"`
+	Type         string            `json:"type,omitempty"`
+	Protocol     string            `json:"protocol,omitempty"`
+	Options      *OptionsView      `json:"options,omitempty"`
 }
 
 type OptionsView struct {
@@ -107,9 +110,11 @@ func (in Inputs) Inspect(id, key string) Inspection {
 	if !ok || id == "" {
 		return view
 	}
-	provider := &ProviderView{ID: id, Driver: p.Driver, Executable: p.Executable, ACPProfile: p.ACPProfile, Env: p.Env, Type: p.Type, Protocol: p.Protocol}
+	provider := &ProviderView{ID: id, Driver: p.Driver, Executable: p.Executable, ACPProfile: p.ACPProfile, AuthMode: p.AuthMode, Env: p.Env, Type: p.Type, Protocol: p.Protocol}
 	view.Provider = provider
 	if p.Driver != "" {
+		provider.ModelIDs = p.ModelIDs
+		provider.ModelEfforts = p.ModelEfforts
 		return view
 	}
 	opts := p.Options
@@ -142,9 +147,9 @@ type CatalogData struct {
 }
 
 type CatalogInstance struct {
-	ID, Driver, Profile string
-	Models              map[string]string
-	Manual              bool
+	ID, Driver, Profile, Protocol string
+	Models                        map[string]string
+	Manual                        bool
 }
 
 func (in Inputs) Catalog() (CatalogData, error) {
@@ -180,6 +185,7 @@ func catalogData(f File) CatalogData {
 		inst := CatalogInstance{ID: id, Driver: p.Driver, Profile: p.ACPProfile, Manual: len(p.Models) == 0, Models: map[string]string{}}
 		if inst.Driver == "" {
 			inst.Driver = driver.NativeID
+			inst.Protocol, _ = resolveProtocol(p.Protocol, p.Type)
 		}
 		add := func(ref string) {
 			if model, ok := strings.CutPrefix(ref, id+"/"); ok {
@@ -189,6 +195,9 @@ func catalogData(f File) CatalogData {
 		add(f.Model)
 		for _, ref := range f.Models {
 			add(ref)
+		}
+		for _, key := range p.ModelIDs {
+			inst.Models[key] = ""
 		}
 		for k, m := range p.Models {
 			inst.Models[k] = m.Name

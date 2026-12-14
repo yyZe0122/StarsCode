@@ -16,14 +16,16 @@ const (
 )
 
 type RootHistoryParams struct {
-	Workspace    string `json:"workspace"`
-	TreeID       string `json:"tree_id"`
-	HeadSeq      int64  `json:"head_seq,string"`
-	RunID        string `json:"run_id,omitempty"`
-	BeforeSeq    *int64 `json:"before_seq,string,omitempty"`
-	AfterSeq     *int64 `json:"after_seq,string,omitempty"`
-	IncludeInput bool   `json:"include_input,omitempty"`
-	IncludeMedia bool   `json:"include_media,omitempty"`
+	Workspace              string `json:"workspace"`
+	TreeID                 string `json:"tree_id"`
+	HeadSeq                int64  `json:"head_seq,string"`
+	RunID                  string `json:"run_id,omitempty"`
+	BeforeSeq              *int64 `json:"before_seq,string,omitempty"`
+	AfterSeq               *int64 `json:"after_seq,string,omitempty"`
+	IncludeInput           bool   `json:"include_input,omitempty"`
+	IncludeMedia           bool   `json:"include_media,omitempty"`
+	ModelFallbackNotice    bool   `json:"-"` // Set from the connection, never a request option.
+	ProfileModelCandidates bool   `json:"-"`
 }
 
 type RootHistoryResult struct {
@@ -41,15 +43,16 @@ type RootHistoryPage struct {
 }
 
 type RootHistoryRecord struct {
-	Seq   int64                 `json:"seq,string"`
-	At    string                `json:"at"`
-	RunID string                `json:"run_id"`
-	Type  string                `json:"type"`
-	Text  string                `json:"text,omitempty"`
-	Tool  string                `json:"tool,omitempty"`
-	State string                `json:"state,omitempty"`
-	Input *HistoryInput         `json:"input,omitempty"`
-	Media *providerapi.MediaRef `json:"media,omitempty"`
+	Seq       int64                 `json:"seq,string"`
+	At        string                `json:"at"`
+	RunID     string                `json:"run_id"`
+	Type      string                `json:"type"`
+	Candidate *CandidateNotice      `json:"candidate,omitempty"`
+	Text      string                `json:"text,omitempty"`
+	Tool      string                `json:"tool,omitempty"`
+	State     string                `json:"state,omitempty"`
+	Input     *HistoryInput         `json:"input,omitempty"`
+	Media     *providerapi.MediaRef `json:"media,omitempty"`
 }
 
 type rootHistoryHost interface {
@@ -149,9 +152,12 @@ func (r *RootHistoryRecord) UnmarshalJSON(raw []byte) error {
 	optional := historyDisplayFields(r.Type, &r.Text, &r.Tool)
 	switch r.Type {
 	case "run.started":
-		optional = map[string]any{"input": &r.Input}
+		optional = map[string]any{"input": &r.Input, "candidate": &r.Candidate}
+	case CandidateSwitched:
+		required["candidate"] = &r.Candidate
 	case "run.finished":
 		required["state"] = &r.State
+		optional = map[string]any{"candidate": &r.Candidate}
 		if o["media"] != nil {
 			ref, err := decodeMediaRef(o["media"])
 			if err != nil {
@@ -166,7 +172,7 @@ func (r *RootHistoryRecord) UnmarshalJSON(raw []byte) error {
 
 func historyDisplayFields(kind string, text, tool *string) map[string]any {
 	switch kind {
-	case "delta", "thinking", "assistant_end":
+	case "delta", "thinking", "assistant_end", driver.ModelFallback:
 		return map[string]any{"text": (*unicodeText)(text)}
 	case "tool_start", "tool_progress", "tool_end":
 		return map[string]any{"text": (*unicodeText)(text), "tool": (*unicodeText)(tool)}
@@ -179,13 +185,14 @@ func (p RootHistoryParams) matches(value any) bool {
 	return ok && result.Matches(p)
 }
 
-// Matches binds input and media disclosure to this page request.
+// Matches binds input, media and notices to this page request and connection.
 func (v RootHistoryResult) Matches(p RootHistoryParams) bool {
 	page := v.RootHistory
-	if page.TreeID != p.TreeID || page.HeadSeq != p.HeadSeq || page.RunID != p.RunID || !v.matchesOptions(p.IncludeInput, p.IncludeMedia) {
+	if page.TreeID != p.TreeID || page.HeadSeq != p.HeadSeq || page.RunID != p.RunID ||
+		!v.matchesOptions(p.IncludeInput, p.IncludeMedia, p.ModelFallbackNotice, p.ProfileModelCandidates) {
 		return false
 	}
-	if !p.IncludeInput && !p.IncludeMedia || page.NextBeforeSeq == 0 {
+	if !p.IncludeInput && !p.IncludeMedia && !p.ProfileModelCandidates || page.NextBeforeSeq == 0 {
 		return true
 	}
 	// A selected run can start or finish inside the requested window.
@@ -193,9 +200,10 @@ func (v RootHistoryResult) Matches(p RootHistoryParams) bool {
 		(p.AfterSeq == nil || page.NextBeforeSeq > *p.AfterSeq)
 }
 
-func (v RootHistoryResult) matchesOptions(input, media bool) bool {
+func (v RootHistoryResult) matchesOptions(input, media, notices, candidates bool) bool {
 	for _, r := range v.RootHistory.Records {
-		if (r.Input != nil) != (input && r.Type == "run.started") || r.Media != nil && !media {
+		if (r.Input != nil) != (input && r.Type == "run.started") || r.Media != nil && !media ||
+			r.Type == driver.ModelFallback && !notices || r.Candidate != nil && !candidates {
 			return false
 		}
 	}
@@ -211,6 +219,8 @@ func (p RootHistoryPage) validate() error {
 		return errors.New("localipc: invalid root history covered range")
 	}
 	previous := p.NextBeforeSeq - 1
+	var chain candidateChain
+	var start int64
 	for _, record := range p.Records {
 		if record.Seq <= previous || record.Seq > p.NextAfterSeq || !validTimestamp(record.At) ||
 			!hexIDPattern.MatchString(record.RunID) || p.RunID != "" && p.RunID != record.RunID {
@@ -218,6 +228,13 @@ func (p RootHistoryPage) validate() error {
 		}
 		if err := record.validateContent(); err != nil {
 			return err
+		}
+		if record.Type == "run.started" {
+			start = record.Seq
+		}
+		if record.Candidate != nil && start != 0 && record.Candidate.AdmissionSeq != start ||
+			!chain.accept(record.RunID, record.Seq, record.Candidate, p.NextBeforeSeq) {
+			return errCandidate
 		}
 		if ref := record.Media; ref != nil && (record.Type != "run.finished" || record.State != string(driver.TaskCompleted) ||
 			ref.TreeID != p.TreeID || ref.IsVideo() || ref.Validate() != nil) {
@@ -236,6 +253,9 @@ func validHistoryRange(head, first, last int64, more bool, count int) bool {
 }
 
 func (r RootHistoryRecord) validateContent() error {
+	if !r.Candidate.valid(r.Type, r.Seq, r.State, false) {
+		return errCandidate
+	}
 	if r.Input != nil {
 		if r.Type != "run.started" || r.Input.Kind != "user" {
 			return errors.New("localipc: invalid root history input")
@@ -245,7 +265,7 @@ func (r RootHistoryRecord) validateContent() error {
 		}
 	}
 	switch r.Type {
-	case "run.started":
+	case "run.started", CandidateSwitched:
 		if r.Text == "" && r.Tool == "" && r.State == "" {
 			return nil
 		}
@@ -263,6 +283,10 @@ func (r RootHistoryRecord) validateContent() error {
 
 func validateHistoryDisplay(kind, text, tool string) error {
 	switch kind {
+	case driver.ModelFallback:
+		if (driver.Event{Type: kind, Text: text, Tool: tool}).IsModelFallback() {
+			return nil
+		}
 	case "delta", "thinking", "assistant_end":
 		if tool == "" {
 			return checkFrameStrings(text)

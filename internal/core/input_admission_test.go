@@ -90,6 +90,9 @@ func TestInputAdmissionRootResumeAndHandoff(t *testing.T) {
 	resumed := begin(p)
 	to := localipc.PrepareHandoffParams{Workspace: dir, TreeID: root.TreeID, Driver: "target", Model: "test/model",
 		Body: new("SENSITIVE-handoff Authorization: Bearer synthetic")}
+	_, err = c.PrepareHandoff(to)
+	taskFailure(t, err, driver.InvalidHandoff)
+	to.Body = new("SENSITIVE-handoff")
 	prepared, err := c.PrepareHandoff(to)
 	if err != nil {
 		t.Fatal(err)

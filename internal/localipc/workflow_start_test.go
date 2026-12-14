@@ -26,7 +26,9 @@ func workflowStartTarget() WorkflowStartParams {
 
 func (h *workflowStartTestHost) WorkflowStart(p WorkflowStartParams) (StartTurnResult, error) {
 	h.calls.Add(1)
-	if p != workflowStartTarget() {
+	want := workflowStartTarget()
+	want.NoProfileCandidates = true
+	if p != want {
 		return StartTurnResult{}, CommandError("invalid_input")
 	}
 	return StartTurnResult{TreeID: testTree, RunID: otherTree}, h.failure

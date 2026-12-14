@@ -77,6 +77,13 @@ func runTurn(in *bufio.Reader, mode, ref string, replay, taskRegistered bool) er
 	}
 
 	switch mode {
+	case "turn-fallback-before-replay":
+		if err := turnFrame(ref, "", "system", map[string]any{
+			"subtype": "model_refusal_fallback", "uuid": otherSession, "trigger": "refusal", "direction": "retry",
+			"original_model": "source", "fallback_model": "target",
+		}); err != nil {
+			return err
+		}
 	case "turn-handoff-no-replay":
 		return collectInput(in)
 	case "turn-handoff-eof":

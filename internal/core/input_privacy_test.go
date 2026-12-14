@@ -75,16 +75,16 @@ func TestInputPrivacySavedAndRunningCredentials(t *testing.T) {
 		c.shouldWithholdInput("synthetic-process") || c.snapshot != nil || c.runtimeRevision != "" {
 		t.Fatal("a saved key must be protected before the first load without pinning the snapshot")
 	}
-	snapshot, err := c.loadSnapshot()
+	snapshot, err := c.acquireSnapshot(nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	running := revision
-	if !set(auth, header, "Bearer synthetic-local") || !c.shouldWithholdInput("synthetic-local") ||
+	if set(auth, header, "Bearer synthetic-local") || !c.shouldWithholdInput("synthetic-local") ||
 		!c.shouldWithholdInput("synthetic-process") || c.shouldWithholdInput("synthetic-unused") {
 		t.Fatal("expected only the saved and running credentials despite the process override")
 	}
-	if !set(api, key, "synthetic-next") || !c.shouldWithholdInput("synthetic-next") || !c.shouldWithholdInput("synthetic-first") {
+	if set(api, key, "synthetic-next") || !c.shouldWithholdInput("synthetic-next") || !c.shouldWithholdInput("synthetic-first") {
 		t.Fatal("replacement must protect both the saved and running keys")
 	}
 	_, err = c.CredentialSet(localipc.CredentialSetParams{ExpectedRevision: revision, Target: api, Key: key, Value: "synthetic-rejected\r"})
@@ -105,8 +105,13 @@ func TestInputPrivacySavedAndRunningCredentials(t *testing.T) {
 	if c.shouldWithholdInput("synthetic-final") || !c.shouldWithholdInput("synthetic-first") || !c.shouldWithholdInput("synthetic-local") {
 		t.Fatal("deletion must retire only the saved value of the matching key")
 	}
-	if c.snapshot != snapshot || c.runtimeRevision != running || snapshot.ContainsCredential("synthetic-local synthetic-next synthetic-final") {
-		t.Fatal("credential writes changed the running snapshot")
+	if c.snapshot != nil || c.runtimeRevision != "" || c.inUse[snapshot].revision != running ||
+		snapshot.ContainsCredential("synthetic-local synthetic-next synthetic-final") {
+		t.Fatal("credential writes changed the in-use snapshot or left a stale candidate")
+	}
+	c.releaseSnapshot(snapshot)
+	if c.shouldWithholdInput("synthetic-first synthetic-process") || !c.shouldWithholdInput("synthetic-local") {
+		t.Fatal("released credentials were retained or a saved credential was lost")
 	}
 	other := startTestCore(t, configHome(t), newTestListener(), nil, memoryFactory)
 	if other.shouldWithholdInput("synthetic-first synthetic-local synthetic-process") {

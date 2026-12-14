@@ -385,7 +385,7 @@ func TestCoreRegistersCodexAndKeepsNativeDefault(t *testing.T) {
 		t.Error("official provider reached the Native Engine factory")
 		return nil, errors.New("unexpected factory call")
 	})
-	wantDrivers := []string{driver.NativeID, providerconfig.CodexDriver, providerconfig.ClaudeDriver, providerconfig.ACPDriver}
+	wantDrivers := []string{driver.NativeID, providerconfig.CodexDriver, providerconfig.ClaudeDriver, providerconfig.ACPDriver, providerconfig.AntigravityDriver}
 	if len(c.drivers) != len(wantDrivers) {
 		t.Fatalf("unexpected production drivers: %v", c.drivers)
 	}
@@ -468,18 +468,19 @@ func TestDriverCapabilityRejectionsBeforeBackendLifecycle(t *testing.T) {
 	if !errors.Is(err, driver.StrictPlanUnsupported) {
 		t.Fatalf("weak Driver admitted a leaf from a read-only ancestor: %v", err)
 	}
-	path, _, workspaceID, err := resolveWorkspace(dir)
+	previous := startRegistryCore(t, config, startOptions{log: log, drivers: []driverAdapter{
+		testAdapter("weak", &countingDriver{caps: weak.caps}),
+	}})
+	first, err := previous.StartTurn(localipc.StartTurnParams{Workspace: dir, Input: "first", Driver: new("weak")})
 	if err != nil {
 		t.Fatal(err)
 	}
-	treeID, runID := session.NewID(), session.NewID()
-	selection := driver.Selection{Driver: "weak", Provider: "test", Model: "test/model", Role: driver.RoleGeneral, RequestedMode: driver.Agent,
-		Mode: driver.Agent, Permission: driver.FileWrite | driver.Shell, BackendRef: "opaque-session"}
-	appendSelectionTestRow(t, log, treeID, 0, runStarted, startRecord{RunID: runID, InstanceID: session.NewID(), Workspace: path, WorkspaceID: workspaceID, Selection: selectionRecord(selection)})
-	appendSelectionTestRow(t, log, treeID, 1, runFinished, finishRecord{RunID: runID, State: completed})
-	_, err = c.StartTurn(localipc.StartTurnParams{Workspace: dir, Input: "resume", SessionID: &treeID})
+	waitTaskLease(t, previous, first)
+	requireStatus(t, previous, localipc.RunParams(first), completed)
+	before := len(readTree(t, log, first.TreeID))
+	_, err = c.StartTurn(localipc.StartTurnParams{Workspace: dir, Input: "resume", SessionID: &first.TreeID})
 	requireCode(t, err, "resume_unsupported")
-	if rows := readTree(t, log, treeID); len(rows) != 2 {
+	if rows := readTree(t, log, first.TreeID); len(rows) != before {
 		t.Fatalf("failed resume appended rows: %+v", rows)
 	}
 	for _, d := range []*countingDriver{weak, approval, noEffects} {

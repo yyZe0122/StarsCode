@@ -22,32 +22,70 @@ type workflowPlanet struct {
 	reviewRequired bool
 }
 
+func (s *treeState) planetCandidate(nodeID string) *profileCandidate {
+	for _, m := range s.workflowModels {
+		if m.NodeID == nodeID {
+			return m.Binding.Candidate
+		}
+	}
+	return nil
+}
+
+// A new task uses the launch-time slot, unless an explicit decision has
+// selected its first model. A resumed task already has a permanent binding.
+func (s *treeState) workflowPlanetSpec(n workflow.Node, amendment string) NodeSpec {
+	id := s.workflow.Nodes[n.NodeID].TaskID
+	req := NodeSpec{ProfileRef: n.ProfileRef, TaskID: id}
+	if amendment == "" {
+		amendment = s.workflow.NextOverride(n.NodeID).Model
+	}
+	if amendment != "" {
+		req.Selection.Model = amendment
+	} else if id == "" && s.workflow.Graph.Profile(n.NodeID).DefaultSlot {
+		req.Selection.Driver, req.Selection.Model = s.firstRoot.Driver, s.firstRoot.Model
+		for _, m := range s.workflowModels {
+			if m.NodeID == n.NodeID {
+				req.Selection.Driver, req.Selection.Model = m.Driver, m.Model
+				break
+			}
+		}
+	}
+	return req
+}
+
 // A directed step or amendment must not consume a decision if we already
 // know that the selected child cannot run. Actual admission still checks
 // the running parent, retained workspace, input versions and live budget.
-func (c *Core) checkWorkflowPlanet(s *treeState, root rootChoice, n workflow.Node, p agentprofile.ProfileV1, model string) error {
-	snapshot, err := c.loadSnapshot()
-	if err != nil {
-		return err
-	}
+func (c *Core) checkWorkflowPlanet(s *treeState, root rootChoice, n workflow.Node, p agentprofile.ProfileV1, model string) (childChoice, error) {
+	snapshot := root.snapshot
 	parent := childParent{
+		workspace: s.workspace,
 		selection: root.spec.Selection, adapter: root.adapter, limits: root.limits,
 		nodes: len(s.nodes), workflow: true, workflowModel: s.firstRoot.Model, rulesReady: true, limitedSteps: root.budget.LimitedSteps,
 	}
-	id := s.workflow.Nodes[n.NodeID].TaskID
-	req := NodeSpec{ProfileRef: n.ProfileRef, TaskID: id}
 	if model == "" {
-		model = s.workflow.NextOverride(n.NodeID).Model
+		parent.candidate = s.planetCandidate(n.NodeID)
+		if parent.candidate == nil {
+			return childChoice{}, errStorage
+		}
+	} else if p.Binding.Slot != agentprofile.DefaultSlot || n.Model != "" || s.workflow.Nodes[n.NodeID].TaskID != "" {
+		return childChoice{}, selectionFailure(driver.BindingMismatch)
 	}
-	req.Selection.Model = model
+	req := s.workflowPlanetSpec(n, model)
+	id := req.TaskID
 	choice, err := c.prepareChild(snapshot, parent, req, s.nodes[id], id, &p)
 	if err != nil {
-		return selectionFailure(err)
+		return childChoice{}, selectionFailure(err)
+	}
+	if model != "" {
+		choice.evidence.Candidate.Source = "amend"
+	} else if err := s.checkPlanetBinding(n.NodeID, choice.binding.selection, choice.evidence); err != nil {
+		return childChoice{}, err
 	}
 	if err := c.checkWorkflowMedia(snapshot, choice.binding.selection, &p, n); err != nil {
-		return selectionFailure(err)
+		return childChoice{}, selectionFailure(err)
 	}
-	return nil
+	return choice, nil
 }
 
 // The tree lock covers this choice and the admission commit. A supervisor
@@ -84,9 +122,8 @@ func (c *Core) planetStep(ctx context.Context, r *turn, parent ParentRef, work d
 	if err != nil {
 		return NodeSpec{}, nil, selectionFailure(err)
 	}
-	spec := NodeSpec{ProfileRef: node.ProfileRef, TaskID: w.Nodes[id].TaskID}
+	spec := s.workflowPlanetSpec(node, "")
 	override := w.NextOverride(id)
-	spec.Selection.Model = override.Model
 	var input string
 	if override.InputSHA256 != "" {
 		ref := workflowControlInput(w.TreeID, id, attempt.AttemptNo, override.InputSHA256, override.InputBytes)

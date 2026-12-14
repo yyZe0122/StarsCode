@@ -73,13 +73,19 @@ func (e *Engine) registerTask(r *tools.Registry, s session.Session, options RunO
 		})
 		return
 	}
-	roles := []string{driver.RoleGeneral, driver.RoleExplore}
-	if e.Config.WebEnabled() {
-		roles = append(roles, driver.RoleWeb)
-	}
-	roles = append(roles, e.taskRoles...)
-	roleEnum, _ := json.Marshal(roles)
 	hosted := options.Tasks.Dispatch != nil
+	roleEnum := options.Tasks.Directory.KindEnumJSON()
+	if !hosted {
+		roles := []string{driver.RoleGeneral, driver.RoleExplore}
+		if e.Config.WebEnabled() {
+			roles = append(roles, driver.RoleWeb)
+		}
+		data, _ := json.Marshal(append(roles, e.taskRoles...))
+		roleEnum = string(data)
+	}
+	if roleEnum != "" {
+		roleEnum = `,"enum":` + roleEnum
+	}
 	profileProperty := ""
 	description := "Use a leaf child for substantial separable work. Explore is always read-only. Set independent=true only when there are no dependencies or overlapping write paths with siblings. At most two independent tasks run together. The parent integrates and verifies results. Supply the returned task_id to continue an existing child. Children inherit plan restrictions."
 	if hosted {
@@ -87,7 +93,7 @@ func (e *Engine) registerTask(r *tools.Registry, s session.Session, options RunO
 		profileProperty = `,"profile_ref":` + driver.TaskProfileRefSchema
 		description = "Delegate substantial separable work. Explore is always read-only. Set independent=true only when there are no dependencies or overlapping write paths with siblings. The parent integrates and verifies results. Supply the returned task_id to continue an existing child. Children inherit plan restrictions."
 	}
-	schema := `{"prompt":{"type":"string"},"kind":{"type":"string","enum":` + string(roleEnum) + `},"model":{"type":"string","description":"Full provider/model reference for a new child"},"task_id":{"type":"string"},"independent":{"type":"boolean"},"worktree":{"type":"boolean","description":"Request a retained worktree for a new child in persistent Core. Omit when continuing a child to reuse its binding."}` + profileProperty + `}`
+	schema := `{"prompt":{"type":"string"},"kind":{"type":"string"` + roleEnum + `},"model":{"type":"string","description":"Full provider/model reference for a new child"},"task_id":{"type":"string"},"independent":{"type":"boolean"},"worktree":{"type":"boolean","description":"Request a retained worktree for a new child in persistent Core. Omit when continuing a child to reuse its binding."}` + profileProperty + `}`
 	r.Register(tools.Tool{Name: "task", ReadOnly: true, RootOnly: !hosted, Effects: driver.Task, Description: description, Schema: tools.Schema(schema, "prompt"), Handler: func(ctx context.Context, env tools.Env, raw json.RawMessage) (any, error) {
 		a, err := driver.ParseTaskArguments(raw)
 		if err != nil {
@@ -211,7 +217,9 @@ func (e *Engine) runHostedTask(ctx, parentCtx context.Context, workspace string,
 	defer finish()
 	defer observeTaskCancellation(ctx, turn.Tasks)()
 	defer func() { err = runContextError(ctx, err) }()
-	budget.bindTaskHooks(turn.Tasks, false)
+	if !turn.Candidate {
+		budget.bindTaskHooks(turn.Tasks, false)
+	}
 	if node.Workspace == "" {
 		node.Workspace = workspace
 	}
@@ -229,13 +237,21 @@ func (e *Engine) RunHostedTask(ctx context.Context, node driver.AdmittedNode, pr
 	ctx, budget := newRunBudget(ctx, providerconfig.ChatConfig{MaxIterations: node.Budget.Steps, MaxDuration: node.Budget.Duration})
 	defer func() { err = budget.finish(ctx, err) }()
 	defer observeTaskCancellation(ctx, turn.Tasks)()
-	budget.bindTaskHooks(turn.Tasks, true)
+	if !turn.Candidate {
+		budget.bindTaskHooks(turn.Tasks, true)
+	}
 	return e.runTaskSession(ctx, node, prompt, create, nil, nil, turn, budget)
 }
 
 func (e *Engine) runTaskSession(ctx context.Context, node driver.AdmittedNode, prompt string, create bool, rules *driver.RuleBundle, fallbackAsk func(context.Context, Question) (string, error), turn driver.TurnOptions, budget *runBudget) (_ string, err error) {
 	if err := runExpiry(ctx); err != nil {
 		return "", err
+	}
+	if turn.Candidate && (!create || node.CreateMissingSession || turn.WorkflowPlanet || turn.Tasks.WorkflowStar) {
+		return "", driver.InvalidSelection
+	}
+	if turn.Candidate && (node.Budget.Duration <= 0 || node.Budget.LimitedSteps && node.Budget.Steps <= 0) {
+		return "", driver.TaskBudgetExceeded
 	}
 	selected := node.Selection
 	workspace := node.Workspace
@@ -245,7 +261,11 @@ func (e *Engine) runTaskSession(ctx context.Context, node driver.AdmittedNode, p
 		if err != nil {
 			return "", err
 		}
-		defer root.Close()
+		defer func() {
+			if closeErr := root.Close(); closeErr != nil && turn.Candidate {
+				err = errors.Join(err, closeErr)
+			}
+		}()
 	}
 	if turn.TaskRules != nil {
 		rules = turn.TaskRules
@@ -264,6 +284,20 @@ func (e *Engine) runTaskSession(ctx context.Context, node driver.AdmittedNode, p
 			create = true
 		}
 	}
+	if node.PreviousCandidateModel != "" {
+		// The tree switch is durable before the private shell is updated.
+		// A resume can land on either side of that update.
+		previous, err := e.store.Get(ctx, node.TaskID)
+		if err != nil {
+			return "", err
+		}
+		if turn.Candidate || previous.Model != selected.Model {
+			if err := e.reuseCandidateTask(ctx, node, previous); err != nil {
+				return "", err
+			}
+		}
+		create = false
+	}
 	if create {
 		if _, err := e.store.CreateChild(ctx, node.TaskID, session.Session{
 			ParentID: node.ParentTaskID, Kind: selected.Role, Workspace: workspace, Mode: session.Mode(selected.Mode), Model: selected.Model,
@@ -273,6 +307,7 @@ func (e *Engine) runTaskSession(ctx context.Context, node driver.AdmittedNode, p
 	}
 	options := RunOptions{
 		Selection: &selected, Rules: rules, Emit: turn.Emit, Tasks: turn.Tasks, taskParentID: node.ParentTaskID,
+		CompactModel: node.CompactModel, Effort: node.Effort, Candidate: turn.Candidate,
 		Media: turn.Media, ReadMedia: turn.ReadMedia, WriteImage: turn.WriteImage, WorkflowPlanet: turn.WorkflowPlanet,
 		taskWorkspace: workspace, worktree: root,
 		taskStart: func() (driver.RuleReceipt, error) { return turn.TaskStarted(rules.Summary()) },
@@ -290,6 +325,27 @@ func (e *Engine) runTaskSession(ctx context.Context, node driver.AdmittedNode, p
 		}
 	}
 	return e.run(ctx, node.TaskID, prompt, options, budget)
+}
+
+// The host serializes attempts under its tree lease. Only an empty session
+// belonging to this child can follow a newly committed model selection.
+func (e *Engine) reuseCandidateTask(ctx context.Context, node driver.AdmittedNode, previous session.Session) error {
+	if previous.ParentID != node.ParentTaskID || previous.Workspace != node.Workspace ||
+		previous.Kind != node.Selection.Role || previous.Model != node.PreviousCandidateModel || previous.SummaryThrough != 0 ||
+		previous.Mode == session.Plan && node.Selection.Mode != driver.Plan {
+		return driver.BindingMismatch
+	}
+	records, err := e.store.Records(ctx, node.TaskID, 0)
+	if err != nil {
+		return err
+	}
+	if len(records) != 0 {
+		return driver.BindingMismatch
+	}
+	if previous.Model != node.Selection.Model {
+		return e.store.Configure(ctx, node.TaskID, previous.Mode, node.Selection.Model)
+	}
+	return nil
 }
 
 func (e *Engine) selectTask(ctx context.Context, parent session.Session, env tools.Env, hooks driver.TaskHooks, req taskRequest) (driver.Selection, error) {

@@ -41,10 +41,12 @@ type workspace struct {
 	info os.FileInfo
 	id   string
 
-	ready  chan struct{}
-	engine workspaceEngine
-	err    error
-	stale  bool // protected by Core.mu
+	snapshot *providerconfig.Snapshot
+	users    int // protected by Core.mu, includes callers waiting for ready
+	ready    chan struct{}
+	engine   workspaceEngine
+	err      error
+	stale    bool // protected by Core.mu
 }
 
 func resolveWorkspace(path string) (string, os.FileInfo, string, error) {
@@ -107,12 +109,23 @@ func workspaceChanged(path string) error {
 
 func (c *Core) markWorkspaceStale(w *workspace) {
 	c.mu.Lock()
-	// Keep the old Engine owned by this Core until shutdown.
 	w.stale = true
+	c.retireIdleLocked()
 	c.mu.Unlock()
 }
 
-func (c *Core) workspace(path string, info os.FileInfo, id string) (*workspace, error) {
+// A workspace is shared only by turns using the same immutable inputs.
+func (c *Core) workspace(path string, info os.FileInfo, id string, pinned ...*providerconfig.Snapshot) (*workspace, error) {
+	var snapshot *providerconfig.Snapshot
+	if len(pinned) == 0 {
+		var err error
+		snapshot, err = c.loadSnapshot()
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		snapshot = pinned[0]
+	}
 	var entry *workspace
 	for {
 		c.mu.Lock()
@@ -122,22 +135,25 @@ func (c *Core) workspace(path string, info os.FileInfo, id string) (*workspace, 
 		}
 		index := slices.IndexFunc(c.workspaces, func(w *workspace) bool {
 			// Both identities came from open handles, including on Windows.
-			return !w.stale && w.id == id && os.SameFile(w.info, info)
+			return !w.stale && w.snapshot == snapshot && w.id == id && os.SameFile(w.info, info)
 		})
 		if index < 0 {
-			entry = &workspace{path: path, info: info, id: id, ready: make(chan struct{})}
+			entry = &workspace{path: path, info: info, id: id, snapshot: snapshot, users: 1, ready: make(chan struct{})}
 			c.workspaces = append(c.workspaces, entry)
 			c.mu.Unlock()
 			break
 		}
 		cached := c.workspaces[index]
+		cached.users++
 		c.mu.Unlock()
 		select {
 		case <-cached.ready:
 		case <-c.life.Done():
+			c.releaseWorkspace(cached)
 			return nil, errClosing
 		}
 		if cached.err != nil {
+			c.releaseWorkspace(cached)
 			c.mu.Lock()
 			stale := cached.stale
 			c.mu.Unlock()
@@ -150,9 +166,10 @@ func (c *Core) workspace(path string, info os.FileInfo, id string) (*workspace, 
 			return cached, nil
 		}
 		c.markWorkspaceStale(cached)
+		c.releaseWorkspace(cached)
 	}
 
-	engine, err := c.openWorkspace(path)
+	engine, err := c.openWorkspace(path, snapshot)
 	stale := err == nil && !workspaceMatches(path, info, id)
 	if stale {
 		err = workspaceChanged(path)
@@ -165,6 +182,7 @@ func (c *Core) workspace(path string, info os.FileInfo, id string) (*workspace, 
 	if err != nil {
 		index := slices.Index(c.workspaces, entry)
 		c.workspaces = slices.Delete(c.workspaces, index, index+1)
+		entry.users--
 		entry.stale = stale
 		if deadline.IsZero() {
 			deadline = time.Now().Add(closeGrace)
@@ -179,16 +197,49 @@ func (c *Core) workspace(path string, info os.FileInfo, id string) (*workspace, 
 	if err != nil && engine != nil {
 		c.recordShutdownError(engine.CloseBy(deadline))
 	}
-	return entry, err
-}
-
-func (c *Core) openWorkspace(path string) (workspaceEngine, error) {
-	snapshot, err := c.loadSnapshot()
 	if err != nil {
 		return nil, err
 	}
+	return entry, nil
+}
+
+func (c *Core) releaseWorkspace(w *workspace) {
+	c.mu.Lock()
+	w.users--
+	c.retireIdleLocked()
+	c.mu.Unlock()
+}
+
+// Removal and the handoff to shutdown are serialized by mu. The worker
+// closes the detached engine without holding either Core lock.
+func (c *Core) retireIdleLocked() {
+	if c.closing {
+		return
+	}
+	c.workspaces = slices.DeleteFunc(c.workspaces, func(w *workspace) bool {
+		if w.users != 0 || w.engine == nil || !w.stale && w.snapshot == c.snapshot {
+			return false
+		}
+		c.workers.Go(func() {
+			c.mu.Lock()
+			deadline := c.deadline
+			c.mu.Unlock()
+			if deadline.IsZero() {
+				deadline = time.Now().Add(closeGrace)
+			}
+			if err := w.engine.CloseBy(deadline); err != nil {
+				c.mu.Lock()
+				c.shutdownErr = errors.Join(c.shutdownErr, err)
+				c.mu.Unlock()
+			}
+		})
+		return true
+	})
+}
+
+func (c *Core) openWorkspace(path string, snapshot *providerconfig.Snapshot) (workspaceEngine, error) {
 	options := agent.OpenOptions{
-		Snapshot: snapshot, Ephemeral: c.ephemeral, ObserveScan: c.recordScan,
+		Snapshot: snapshot, Ephemeral: c.ephemeral, MemorySessions: c.memorySessions, ObserveScan: c.recordScan,
 		ObserveReclaim: func(scope string, cleanupFailed bool) {
 			c.recordReclaim(driver.NativeID, scope, cleanupFailed)
 		},
@@ -203,7 +254,50 @@ func (c *Core) openWorkspace(path string) (workspaceEngine, error) {
 	return engine, nil
 }
 
-func (c *Core) loadSnapshot() (_ *providerconfig.Snapshot, resultErr error) {
+type snapshotUse struct {
+	revision string
+	users    int
+}
+
+// configMu serializes the file pair, the candidate and the leases. Updating
+// the candidate also takes mu so Engine retirement can compare it under mu.
+func (c *Core) publishSnapshotLocked(snapshot *providerconfig.Snapshot, revision string) {
+	c.mu.Lock()
+	c.snapshot, c.runtimeRevision = snapshot, revision
+	if snapshot != nil && c.slotLimit == 0 {
+		c.slotLimit = snapshot.Chat.TaskConcurrency()
+	}
+	c.retireIdleLocked()
+	c.mu.Unlock()
+}
+
+func (c *Core) releaseSnapshot(snapshot *providerconfig.Snapshot) {
+	c.configMu.Lock()
+	use := c.inUse[snapshot]
+	use.users--
+	if use.users == 0 {
+		delete(c.inUse, snapshot)
+	} else {
+		c.inUse[snapshot] = use
+	}
+	c.configMu.Unlock()
+}
+
+func (c *Core) loadSnapshot() (*providerconfig.Snapshot, error) {
+	snapshot, err := c.acquireSnapshot(nil)
+	if err == nil {
+		c.releaseSnapshot(snapshot)
+	}
+	return snapshot, err
+}
+
+func (c *Core) acquireSnapshot(check func(*providerconfig.Snapshot) error) (*providerconfig.Snapshot, error) {
+	return c.acquireTurnSnapshot(false, check)
+}
+
+// Reuse a live version on A -> B -> A only if its external credentials
+// still match. The callback checks local selection only, never a Driver.
+func (c *Core) acquireTurnSnapshot(bound bool, check func(*providerconfig.Snapshot) error) (_ *providerconfig.Snapshot, resultErr error) {
 	c.configMu.Lock()
 	attempted := false
 	defer func() {
@@ -215,23 +309,51 @@ func (c *Core) loadSnapshot() (_ *providerconfig.Snapshot, resultErr error) {
 	if c.life.Err() != nil {
 		return nil, errClosing
 	}
-	if c.snapshot == nil {
+	inputs, err := c.readConfigInputs()
+	if err != nil {
 		attempted = true
-		inputs, err := c.readConfigInputs()
-		if err != nil {
-			return nil, localipc.CommandError("config_error")
-		}
-		snapshot, err := inputs.Snapshot()
-		if err != nil {
-			return nil, localipc.CommandError("config_error")
-		}
-		c.snapshot = snapshot
-		c.runtimeRevision = inputs.Revision(c.configKey[:])
-		c.mu.Lock()
-		c.slotLimit = snapshot.Chat.TaskConcurrency()
-		c.mu.Unlock()
+		return nil, localipc.CommandError("config_error")
 	}
-	return c.snapshot, nil
+	revision := inputs.Revision(c.configKey[:])
+	snapshot := c.snapshot
+	if snapshot == nil || c.runtimeRevision != revision || !inputs.ReferencesCurrent(snapshot) {
+		attempted = true
+		if snapshot != nil {
+			c.publishSnapshotLocked(nil, "")
+		}
+		snapshot = nil
+		for live, use := range c.inUse {
+			if use.revision == revision && inputs.ReferencesCurrent(live) {
+				snapshot = live
+				break
+			}
+		}
+		if snapshot == nil {
+			snapshot, err = inputs.ResumeSnapshot()
+			if err != nil {
+				return nil, localipc.CommandError("config_error")
+			}
+		}
+	}
+	// A cached version may have been admitted for a different session
+	// whose frozen compact target did not need the current slot.
+	if !bound && snapshot.CompactCredentialsMissing() {
+		return nil, localipc.CommandError("config_error")
+	}
+	if snapshot.MainCredentialsMissing() {
+		if check == nil {
+			return nil, localipc.CommandError("config_error")
+		}
+		if err := check(snapshot); err != nil {
+			return nil, err
+		}
+	}
+	if c.snapshot != snapshot {
+		c.publishSnapshotLocked(snapshot, revision)
+	}
+	use := c.inUse[snapshot]
+	c.inUse[snapshot] = snapshotUse{revision: revision, users: use.users + 1}
+	return snapshot, nil
 }
 
 func (c *Core) recordWorkspaceResult(op diagnostics.Operation, err error) {

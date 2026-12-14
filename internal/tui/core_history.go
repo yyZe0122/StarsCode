@@ -293,7 +293,7 @@ func (m *coreModel) projectHistory() {
 			b := span{
 				coreOutputBlock: coreOutputBlock{
 					id: id, lastSeq: record.Seq, kind: record.Type, tool: record.Tool, text: text,
-					sealed: !body, expanded: st.expanded,
+					sealed: !body, expanded: st.expanded, candidate: CandidateText(record.Candidate),
 				},
 				expandState: st,
 			}

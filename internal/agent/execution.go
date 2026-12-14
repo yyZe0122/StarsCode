@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"sync"
 	"time"
 
@@ -19,6 +20,10 @@ import (
 // Both transport retries and overflow retries would repeat a paid generation
 // or resend video, including video supplied by a previous user turn.
 func canRetryRequest(request providerapi.CompletionRequest) bool {
+	return !request.SingleAttempt && replayableMedia(request)
+}
+
+func replayableMedia(request providerapi.CompletionRequest) bool {
 	if request.WriteImage != nil {
 		return false
 	}
@@ -30,7 +35,7 @@ func canRetryRequest(request providerapi.CompletionRequest) bool {
 	return true
 }
 
-func (e *Engine) stream(ctx context.Context, b binding, request providerapi.CompletionRequest, options RunOptions) (providerapi.CompletionResponse, providerapi.CompletionResponse, error) {
+func (e *Engine) stream(ctx context.Context, b binding, request providerapi.CompletionRequest, options RunOptions, acceptInput func() error) (providerapi.CompletionResponse, providerapi.CompletionResponse, error) {
 	for attempt := 0; ; attempt++ {
 		if err := runExpiry(ctx); err != nil {
 			return providerapi.CompletionResponse{}, providerapi.CompletionResponse{}, err
@@ -38,6 +43,15 @@ func (e *Engine) stream(ctx context.Context, b binding, request providerapi.Comp
 		var acc providerapi.StreamAccumulator
 		emitted := false
 		err := b.provider.Stream(ctx, request, func(event providerapi.StreamEvent) error {
+			if acceptInput != nil {
+				// Consume the first-request gate before publishing any event,
+				// including a tool call or a completion with zero usage.
+				commit := acceptInput
+				acceptInput = nil
+				if err := commit(); err != nil {
+					return err
+				}
+			}
 			if err := acc.Add(event); err != nil {
 				return err
 			}
@@ -66,6 +80,21 @@ func (e *Engine) stream(ctx context.Context, b binding, request providerapi.Comp
 			if result, completeErr := acc.Response(); completeErr == nil {
 				return result, acc.Partial(), nil
 			}
+		}
+		if request.SingleAttempt {
+			// Only the first inference can have an uncommitted input. A
+			// wrapped or joined error cannot prove a clean refusal.
+			if failure, ok := err.(*providerapi.ProviderError); ok && acceptInput != nil && !emitted &&
+				failure.StatusCode == http.StatusTooManyRequests && failure.Kind == providerapi.ErrorRateLimited &&
+				!runExpired(ctx) && replayableMedia(request) {
+				switch failure.Rejection {
+				case providerapi.RejectedRateLimit:
+					err = driver.CandidateRateLimited
+				case providerapi.RejectedQuota:
+					err = driver.CandidateInsufficientQuota
+				}
+			}
+			return providerapi.CompletionResponse{}, acc.Partial(), err
 		}
 		var remote *providerapi.ProviderError
 		retryable := errors.As(err, &remote) && remote.Retryable || errors.Is(err, io.ErrUnexpectedEOF)

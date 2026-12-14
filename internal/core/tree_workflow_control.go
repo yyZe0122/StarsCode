@@ -9,14 +9,15 @@ type workflowTerminatedRecord struct {
 	Control workflow.Control `json:"control"`
 }
 
-// Only the frozen default slot permits a model amendment. A supervisor
+// Only a default slot without a node model permits an amendment. A supervisor
 // keeps its Native session, and a planet keeps its first task binding.
 func (s *treeState) checkWorkflowControlModel(c workflow.Control) error {
 	if c.Model == "" {
 		return nil
 	}
+	n, _ := s.workflow.Graph.Node(c.NodeID)
 	p := s.workflow.Graph.Profile(c.NodeID)
-	if !p.DefaultSlot || p.Kind == workflow.Star && s.selection.Driver != driver.NativeID ||
+	if n.Model != "" || !p.DefaultSlot || p.Kind == workflow.Star && s.selection.Driver != driver.NativeID ||
 		p.Kind == workflow.Planet && s.workflow.Nodes[c.NodeID].TaskID != "" {
 		return driver.BindingMismatch
 	}

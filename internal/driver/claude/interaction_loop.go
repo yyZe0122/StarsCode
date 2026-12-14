@@ -331,6 +331,10 @@ func (h *Handle) handleTurnFrame(ctx context.Context, turn *turnProjection, stat
 		return false, err
 	}
 	switch frame.Type {
+	case "system":
+		if frame.fallbackScope != "" {
+			turn.emit(driver.Event{Type: driver.ModelFallback, Text: frame.fallbackScope})
+		}
 	case "control_request":
 		if err := h.queueInteraction(ctx, turn, state, frame); err != nil {
 			return false, err

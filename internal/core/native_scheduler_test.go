@@ -266,10 +266,18 @@ func TestNativeSchedulerThreeIndependentChildrenAndSerialBoundary(t *testing.T) 
 	}
 }
 
-func TestNativeSchedulerResumesLegacyNativeSyncWithoutDelegation(t *testing.T) {
+func TestNativeSchedulerReplaysLegacyAndResumesBoundLeafWithoutDelegation(t *testing.T) {
 	config, dir := t.TempDir(), t.TempDir()
 	rootID, leafID := "", session.NewID()
+	boundReady := make(chan struct{})
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-boundReady:
+		default:
+			t.Error("read-only history reached the provider")
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
 		request, user, last := schedulerRequest(t, r)
 		switch {
 		case user == "resume old" && last.Role == providerapi.RoleUser:
@@ -338,9 +346,38 @@ func TestNativeSchedulerResumesLegacyNativeSyncWithoutDelegation(t *testing.T) {
 	appendSelectionTestRow(t, log, rootID, 5, runFinished, finishRecord{RunID: runID, State: completed})
 	before := readTree(t, log, rootID)
 	c := startTestCore(t, config, l, log, openNative)
-	if old := taskTreeView(t, c, rootID); len(old.TreeState) != 3 || old.TreeState[2].State != admitted || len(c.workspaces) != 0 {
+	if old := taskTreeView(t, c, rootID); len(old.TreeState) != 3 || old.TreeState[2].State != admitted || len(c.workspaces) != 0 || c.snapshot != nil {
 		t.Fatalf("legacy view or just-admitted state was changed: %+v", old)
 	}
+	_, err = c.StartTurn(localipc.StartTurnParams{Workspace: path, Input: "resume old", SessionID: &rootID})
+	requireCode(t, err, errBindingMissing)
+	if c.snapshot != nil || len(c.workspaces) != 0 || !reflect.DeepEqual(before, readTree(t, log, rootID)) {
+		t.Fatal("legacy continuation opened a workspace or changed the original tree")
+	}
+
+	// Only a separately admitted tree can resume the child after restart.
+	seed, _, calls := startTaskTreeCore(t, config, log, store)
+	bound, parent, finish := startTaskTreeRun(t, seed, calls, localipc.StartTurnParams{Workspace: path})
+	spec := taskSpec(driver.NativeID, driver.Agent)
+	spec.Selection.Role, spec.Permission = driver.RoleExplore, new(driver.Permission(0))
+	spec.Budget.Steps, spec.Budget.Duration = &ceiling.Steps, &ceiling.Duration
+	child, stop := startHostedCall(t, parent.ctx, parent.tasks, spec)
+	rootID, leafID = bound.TreeID, child.node.TaskID
+	leafSelection.BackendRef = leafID
+	if _, err := store.CreateChild(t.Context(), leafID, session.Session{
+		ParentID: rootID, Workspace: path, Mode: session.Plan, Model: "test/model", Kind: driver.RoleExplore,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	stop()
+	finish()
+	waitTaskLease(t, seed, bound)
+	requireStatus(t, seed, localipc.RunParams(bound), completed)
+	if err := seed.Close(); err != nil {
+		t.Fatal(err)
+	}
+	before = readTree(t, log, rootID)
+	close(boundReady)
 	start, err := c.StartTurn(localipc.StartTurnParams{Workspace: path, Input: "resume old", SessionID: &rootID})
 	if err != nil {
 		t.Fatal(err)
@@ -360,7 +397,7 @@ func TestNativeSchedulerResumesLegacyNativeSyncWithoutDelegation(t *testing.T) {
 	}
 	if resumed.Op != "resume" || resumed.Source != hostTask || resumed.TaskID != leafID || resumed.ParentID != rootID ||
 		resumed.Selection != leafSelection || !resumed.Budget.within(ceiling) {
-		t.Fatalf("legacy host continuation changed its binding or ceiling: %+v", resumed)
+		t.Fatalf("host continuation changed its binding or ceiling: %+v", resumed)
 	}
 	want := taskTreeView(t, c, rootID)
 	cold := startTestCore(t, config, newTestListener(), log, memoryFactory)

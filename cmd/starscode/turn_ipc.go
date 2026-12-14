@@ -13,7 +13,8 @@ func openTurnIPC(ctx context.Context, connection *coreConnection) (*coreclient.C
 		redial = connection.redial
 	}
 	return coreclient.Open(ctx, connection.conn, coreclient.Handshake{
-		MaxMinor: 6, MinMinor: 6,
-		Capabilities: []string{"tree", localipc.TurnSelection, localipc.TurnRules, localipc.HumanInteractions, localipc.LatestRoot},
+		MaxMinor: 7, MinMinor: 6,
+		Capabilities:         []string{"tree", localipc.TurnSelection, localipc.TurnRules, localipc.HumanInteractions, localipc.LatestRoot},
+		OptionalCapabilities: []string{localipc.OfficialLocalAuth, localipc.ProfileModelCandidates},
 	}, redial)
 }

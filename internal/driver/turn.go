@@ -17,6 +17,14 @@ type Event struct {
 	State   TaskTerminal       `json:"state,omitempty"`
 }
 
+const ModelFallback = "model_fallback"
+
+// IsModelFallback recognizes only the public scope marker, never a provider message.
+func (e Event) IsModelFallback() bool {
+	return e.Type == ModelFallback && (e.Text == "session" || e.Text == "local") &&
+		e.Purpose == "" && e.Tool == "" && e.Usage == nil && e.State == ""
+}
+
 type TurnRequest struct {
 	SessionID string
 	Input     string
@@ -24,6 +32,13 @@ type TurnRequest struct {
 
 type TurnOptions struct {
 	Emit func(Event)
+	// Candidate is set only for a new node's initial candidate attempts.
+	// Native disables replay for the entire attempt, including after tools.
+	Candidate bool
+	// Pass the remaining ceiling on each Native root attempt. A confirmed
+	// rejection consumed one step. Children use AdmittedNode.Budget. The
+	// host context retains the absolute deadline.
+	CandidateRootBudget *TaskBudget
 	// Media is the admitted input. Only the final encoder may call ReadMedia,
 	// which is scoped to this invocation and its authorized history.
 	Media     *providerapi.MediaRef
@@ -73,13 +88,44 @@ type Driver interface {
 }
 
 type TurnSpec struct {
-	Workspace      string
-	Selection      Selection
-	ModelID        string // provider wire ID, independent of Selection.Model
+	Workspace    string
+	Selection    Selection
+	ModelID      string // provider wire ID, independent of Selection.Model
+	CompactModel string // admitted Native summary recipient, as a full model reference
+	// Effort is the resolved per-call choice. nil inherits the current
+	// preference. A pointer to "" freezes omission of the wire parameter.
+	Effort         *string
 	Rules          RuleBundle
 	PriorUsage     providerapi.Usage // committed usage of the bound thread before a resume
 	TaskRegistered bool              // confirmed initial tool registration on an official resume
 	WorkflowStar   bool              // host-selected task schema for the workflow root
+	Directory      TaskDirectory     // current invocation only, before official Open or Resume
+}
+
+func (s TurnSpec) EffectiveEffort(preference string) string {
+	if s.Effort != nil {
+		return *s.Effort
+	}
+	return preference
+}
+
+type candidateRejection string
+
+func (r candidateRejection) Error() string { return string(r) }
+
+const (
+	CandidateRateLimited       candidateRejection = "rate_limited"
+	CandidateInsufficientQuota candidateRejection = "insufficient_quota"
+)
+
+// CandidateRejectionReason accepts only an unambiguous first-request
+// refusal. A cancellation, cleanup error or other joined failure vetoes it.
+func CandidateRejectionReason(err error) string {
+	switch err {
+	case CandidateRateLimited, CandidateInsufficientQuota:
+		return err.Error()
+	}
+	return ""
 }
 
 // Handle is owned by the caller. Ref is a non-sensitive continuation ID.
@@ -99,6 +145,7 @@ type InterruptedUsageReporter interface{ InterruptedUsage() *providerapi.Usage }
 type TaskHooks struct {
 	Parent               ParentRef
 	WorkflowStar         bool
+	Directory            TaskDirectory // current Native invocation, including hosted children
 	BindMeter            func(BudgetMeter)
 	BindInteractionClock func(InteractionClock)
 	// Lookup verifies ownership for the active parent. An owned legacy Native

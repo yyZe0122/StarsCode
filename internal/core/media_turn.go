@@ -74,11 +74,7 @@ func (m *rootMediaAdmission) prepare(c *Core, workspaceID string, state *treeSta
 			return err
 		}
 	}
-	snapshot, err := c.loadSnapshot()
-	if err != nil {
-		return err
-	}
-	if err := c.checkMediaCapabilities(snapshot, choice.spec.Selection, choice.template, replay, m.ref, p.OutputModality); err != nil {
+	if err := c.checkMediaCapabilities(choice.snapshot, choice.spec.Selection, choice.template, replay, m.ref, p.OutputModality); err != nil {
 		return selectionFailure(err)
 	}
 	// Fail before Resume if any committed input is missing or damaged.

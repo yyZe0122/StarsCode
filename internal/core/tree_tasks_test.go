@@ -102,10 +102,10 @@ func TestTaskTreeConfigLimitsAndConfigErrors(t *testing.T) {
 		name, chat string
 		want       treeLimits
 	}{
-		{"omitted", "", treeLimits{5, 128}},
-		{"null chat", "null", treeLimits{5, 128}},
-		{"omitted task", `{}`, treeLimits{5, 128}},
-		{"enabled only", `{"task":{"enabled":false}}`, treeLimits{5, 128}},
+		{"omitted", "", treeLimits{1, 128}},
+		{"null chat", "null", treeLimits{1, 128}},
+		{"omitted task", `{}`, treeLimits{1, 128}},
+		{"enabled only", `{"task":{"enabled":false}}`, treeLimits{1, 128}},
 		{"lowest", taskTreeChat(0, 1, 32), treeLimits{0, 1}},
 		{"highest", taskTreeChat(8, 256, 0), treeLimits{8, 256}},
 		{"depth upper", taskTreeChat(9, 256, 32), treeLimits{}},

@@ -1,4 +1,4 @@
-// Package claude binds a StarsCode session to an isolated Claude Code process.
+// Package claude binds a StarsCode session to a managed Claude Code process.
 package claude
 
 import (
@@ -17,7 +17,7 @@ import (
 
 const (
 	ID            = providerconfig.ClaudeDriver
-	PinnedVersion = "2.1.332"
+	PinnedVersion = agentenv.ClaudeVersion
 	LimitedSteps  = driver.SelectionError("step_limit_unsupported")
 	startupWait   = 10 * time.Second
 )
@@ -102,6 +102,12 @@ func (d Driver) bind(ctx context.Context, ref string, spec driver.TurnSpec) (dri
 		provider != d.instance.ID() || provider != spec.Selection.Provider || model != spec.ModelID || !ValidModelID(model) {
 		return nil, driver.BindingMismatch
 	}
+	effort := spec.EffectiveEffort(d.instance.ModelEffort(model))
+	switch effort {
+	case "", "low", "medium", "high", "xhigh", "max":
+	default:
+		return nil, driver.InvalidSelection
+	}
 
 	startup, cancel := context.WithTimeout(ctx, startupWait)
 	defer cancel()
@@ -139,7 +145,10 @@ func (d Driver) bind(ctx context.Context, ref string, spec driver.TurnSpec) (dri
 		"--tools", launchTools(), "--disallowedTools", denied,
 		"--model", model, sessionFlag+ref,
 	)
-	h, err := bindSession(ctx, startup, launchCommand(launch, args...), ref, launch.Dir, source, spec.Rules, taskRegistered, spec.WorkflowStar)
+	if effort != "" {
+		args = append(args, "--effort", effort)
+	}
+	h, err := bindSession(ctx, startup, launchCommand(launch, args...), ref, launch.Dir, source, spec, taskRegistered)
 	if err != nil {
 		return nil, err
 	}

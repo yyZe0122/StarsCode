@@ -156,7 +156,7 @@ func (g ExecutionGraph) checkedCopy() (ExecutionGraph, error) {
 }
 
 func (g ExecutionGraph) validateProfiles() error {
-	seen := make(map[driver.ProfileRef]Kind)
+	seen := make(map[driver.ProfileRef]ExecutionProfile)
 	for _, n := range g.Nodes {
 		if n.Layout != nil {
 			return n.invalid("layout", "unexpected layout in execution graph")
@@ -177,10 +177,13 @@ func (g ExecutionGraph) validateProfiles() error {
 				p.Worktree != agentprofile.Inherit && !(n.Kind == Planet && p.Worktree == agentprofile.Isolated) {
 				return n.invalid("profile_ref", "invalid execution profile")
 			}
-			seen[key] = p.Kind
+			seen[key] = p
 		}
-		if seen[key] != n.Kind {
+		if seen[key].Kind != n.Kind {
 			return n.invalid("profile_ref", "wrong execution profile kind")
+		}
+		if n.Model != "" && !seen[key].DefaultSlot {
+			return n.invalid("model", "invalid value")
 		}
 	}
 	if len(g.Profiles) != len(seen) {

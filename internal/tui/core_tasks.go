@@ -16,16 +16,23 @@ const maxCoreTasks = 256
 // All IDs in a coreTaskTree belong to the current tree and run. A change of
 // either replaces the whole index and its navigation state.
 type coreTaskTree struct {
-	index     map[string]int
-	children  map[string][]int
-	visible   []coreTaskRow
-	position  map[string]int
-	focus     string
-	expanded  map[string]bool
-	admitted  map[int64]string
-	waiting   map[string]map[int64]struct{}
-	cancelled map[string]bool
-	pending   map[string]localipc.Pending
+	index           map[string]int
+	children        map[string][]int
+	visible         []coreTaskRow
+	position        map[string]int
+	focus           string
+	expanded        map[string]bool
+	admitted        map[int64]string
+	waiting         map[string]map[int64]struct{}
+	cancelled       map[string]bool
+	pending         map[string]localipc.Pending
+	candidates      map[string]coreTaskCandidate
+	candidateOffset int
+}
+
+type coreTaskCandidate struct {
+	text      string
+	exhausted bool
 }
 
 type coreTaskRow struct {
@@ -186,6 +193,13 @@ func (m *coreModel) tasksKey(pressed string) {
 	pos := t.position[focus]
 	children := t.children[focus]
 	switch pressed {
+	case "pgup", "pgdown":
+		rows := m.taskCandidateRows()
+		if pressed == "pgup" {
+			t.candidateOffset = max(0, t.candidateOffset-1)
+		} else if t.candidateOffset+1 < len(rows) {
+			t.candidateOffset++
+		}
 	case "up":
 		t.focus = nodes[t.visible[max(0, pos-1)].index].TaskID
 	case "down":
@@ -210,7 +224,48 @@ func (m *coreModel) tasksKey(pressed string) {
 	default:
 		return
 	}
+	if t.focus != focus {
+		t.candidateOffset = 0
+	}
 	m.refresh(false)
+}
+
+func (t *coreTaskTree) setCandidate(task string, n *localipc.CandidateNotice) {
+	if t.focus == task {
+		t.candidateOffset = 0
+	}
+	if n == nil {
+		delete(t.candidates, task)
+		return
+	}
+	if t.candidates == nil {
+		t.candidates = make(map[string]coreTaskCandidate)
+	}
+	t.candidates[task] = coreTaskCandidate{CandidateText(n), n.Steps[len(n.Steps)-1].Reason != "selected"}
+}
+
+func (m *coreModel) taskCandidateText() string {
+	id := m.tasks.focus
+	if id == m.root.TreeID {
+		// Use only the current run's retained root blocks. Older pages
+		// must not replace a newer selection already received live.
+		for _, section := range []*coreOutputSection{&m.output.coreOutputSection, &m.history.output} {
+			for _, b := range slices.Backward(section.blocks) {
+				if b.id.RunID == m.root.RunID && b.candidate != "" {
+					return b.candidate
+				}
+			}
+		}
+	}
+	return m.tasks.candidates[id].text
+}
+
+func (m *coreModel) taskCandidateRows() []string {
+	text := m.taskCandidateText()
+	if text == "" {
+		return nil
+	}
+	return coreWrappedLines(text, m.width)
 }
 
 func (m *coreModel) taskTreeText(maxHeight int) string {
@@ -222,7 +277,18 @@ func (m *coreModel) taskTreeText(maxHeight int) string {
 	pos := t.position[t.focus]
 	detail := ansi.Hardwrap(t.focus, m.width, true)
 	focus := m.taskTreeRow(pos) + "\n" + detail
-	remaining := min(maxHeight, (m.height-m.input.Height())/2) - lipgloss.Height(title) - lipgloss.Height(focus)
+	rows := m.taskCandidateRows()
+	height := min(maxHeight, (m.height-m.input.Height())/2)
+	if len(rows) != 0 {
+		height = maxHeight
+	}
+	remaining := height - lipgloss.Height(title) - lipgloss.Height(focus)
+	if remaining > 0 && len(rows) != 0 {
+		start := min(t.candidateOffset, max(0, len(rows)-remaining))
+		lines := rows[start:min(len(rows), start+remaining)]
+		focus += "\n" + strings.Join(lines, "\n")
+		remaining -= len(lines)
+	}
 	var above, below []string
 	for prev, next := pos-1, pos+1; remaining > 0 && (prev >= 0 || next < len(t.visible)); {
 		if prev >= 0 {
@@ -269,6 +335,9 @@ func (m *coreModel) taskTreeRow(i int) string {
 	line := cursor + indent + branch + node.TaskID[:8] + " · " + node.State
 	if t.pending[node.TaskID].ID != "" {
 		line += " · 人工待项"
+	}
+	if t.candidates[node.TaskID].exhausted {
+		line += " · 候选已用尽"
 	}
 	return ansi.Hardwrap(line, m.width, true)
 }

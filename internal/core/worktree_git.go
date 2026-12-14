@@ -28,11 +28,8 @@ func (c *Core) worktreeGit(ctx context.Context, dir string, input []byte, args .
 	return c.runWorktreeGit(ctx, nil, dir, input, args...)
 }
 
-func (c *Core) runWorktreeGit(ctx context.Context, checkout *scheduledCall, dir string, input []byte, args ...string) (_ []byte, err error) {
-	if cause := context.Cause(ctx); cause != nil {
-		return nil, cause
-	}
-	cmd := exec.Command("git", append([]string{
+func gitCommand(program, dir string, input []byte, args ...string) *exec.Cmd {
+	cmd := exec.Command(program, append([]string{
 		"--no-pager", "-c", "core.hooksPath=" + os.DevNull, "-c", "core.attributesFile=" + os.DevNull,
 		"-c", "core.fsmonitor=false", "-c", "core.longpaths=true", "-c", "submodule.recurse=false",
 		"-c", "maintenance.auto=false", "-c", "gc.auto=0", "-c", "protocol.allow=never",
@@ -46,15 +43,33 @@ func (c *Core) runWorktreeGit(ctx context.Context, checkout *scheduledCall, dir 
 	if runtime.GOOS == "windows" {
 		cmd.Env = append(cmd.Env, "SystemRoot="+os.Getenv("SystemRoot"))
 	}
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	cmd.WaitDelay = time.Second
 	if input != nil {
 		cmd.Stdin = bytes.NewReader(input)
 	}
+	return cmd
+}
+
+func (c *Core) runWorktreeGit(ctx context.Context, checkout *scheduledCall, dir string, input []byte, args ...string) ([]byte, error) {
+	if cause := context.Cause(ctx); cause != nil {
+		return nil, cause
+	}
+	cmd := gitCommand("git", dir, input, args...)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	if c.worktreeTests.command != nil {
 		c.worktreeTests.command(cmd)
 	}
+	termination, err := c.waitGit(ctx, checkout, cmd, &stderr)
+	c.recordReclaim("", termination.Scope, termination.Err != nil)
+	c.recordGitDiagnostic(turnDiagnosticResult(err))
+	if err != nil {
+		return nil, err
+	}
+	return stdout.Bytes(), nil
+}
+
+func (c *Core) waitGit(ctx context.Context, checkout *scheduledCall, cmd *exec.Cmd, stderr *bytes.Buffer) (termination proctree.Termination, err error) {
 	var owner context.Context = c.cutoff
 	if checkout != nil {
 		owner = checkout.cleanup
@@ -65,17 +80,12 @@ func (c *Core) runWorktreeGit(ctx context.Context, checkout *scheduledCall, dir 
 		work := proctree.WithTeardownContextSource(ctx, func() context.Context { return owner })
 		return proctree.TeardownContext(work, cutoff)
 	})
-	var termination proctree.Termination
-	defer func() {
-		c.recordReclaim("", termination.Scope, termination.Err != nil)
-		c.recordGitDiagnostic(turnDiagnosticResult(err))
-	}()
 	p, err := proctree.StartTrackedWithCleanup(cmd, func() context.Context {
 		limit, _ := cleanup()
 		return limit
 	})
 	if err != nil {
-		return nil, err
+		return termination, err
 	}
 	defer p.Release()
 	terminateProbe := sync.OnceValue(func() proctree.Termination { return terminateCanceledGit(ctx, p) })
@@ -108,7 +118,7 @@ func (c *Core) runWorktreeGit(ctx context.Context, checkout *scheduledCall, dir 
 		termination = p.TerminateContext(waitCtx)
 	}
 	if termination.Scope != proctree.Tree {
-		return nil, errors.Join(errGitWritersUnconfirmed, context.Cause(ctx), termination.Err)
+		return termination, errors.Join(errGitWritersUnconfirmed, context.Cause(ctx), termination.Err)
 	}
 	if checkout == nil {
 		// With the tree confirmed, a canceled probe has no remaining writes
@@ -121,19 +131,19 @@ func (c *Core) runWorktreeGit(ctx context.Context, checkout *scheduledCall, dir 
 	}
 	state, waitErr := p.WaitContext(waitCtx)
 	if cause := context.Cause(ctx); checkout == nil && cause != nil {
-		return nil, cause
+		return termination, cause
 	}
 	if state == nil || errors.Is(waitErr, exec.ErrWaitDelay) {
-		return nil, errors.Join(errGitWritersUnconfirmed, context.Cause(ctx), termination.Err, waitErr)
+		return termination, errors.Join(errGitWritersUnconfirmed, context.Cause(ctx), termination.Err, waitErr)
 	}
 	if cause := context.Cause(ctx); cause != nil {
-		return nil, cause
+		return termination, cause
 	}
-	if waitErr != nil {
+	if waitErr != nil && stderr != nil {
 		detail := strings.TrimSpace(stderr.String())
-		return nil, fmt.Errorf("git: %w: %s", waitErr, detail[:min(len(detail), 512)])
+		return termination, fmt.Errorf("git: %w: %s", waitErr, detail[:min(len(detail), 512)])
 	}
-	return stdout.Bytes(), nil
+	return termination, waitErr
 }
 
 func terminateCanceledGit(work context.Context, p *proctree.Process) proctree.Termination {
@@ -143,6 +153,10 @@ func terminateCanceledGit(work context.Context, p *proctree.Process) proctree.Te
 }
 
 func (c *Core) inspectGitCheckout(ctx context.Context, root string) (gitCheckout, error) {
+	return inspectGitCheckout(ctx, root, c.worktreeGit)
+}
+
+func inspectGitCheckout(ctx context.Context, root string, run func(context.Context, string, []byte, ...string) ([]byte, error)) (gitCheckout, error) {
 	var checkout gitCheckout
 	real, info, id, err := gitDirectory(root)
 	if err != nil {
@@ -170,7 +184,7 @@ func (c *Core) inspectGitCheckout(ctx context.Context, root string) (gitCheckout
 	default:
 		return checkout, errors.New("the workspace .git entry is not a directory or a linked checkout")
 	}
-	raw, err := c.worktreeGit(ctx, real, nil, "rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir", "--absolute-git-dir")
+	raw, err := run(ctx, real, nil, "rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir", "--absolute-git-dir")
 	if err != nil {
 		return checkout, err
 	}

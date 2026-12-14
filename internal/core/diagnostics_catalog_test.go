@@ -106,15 +106,15 @@ func TestCatalogDiagnosticsSnapshotAndManagement(t *testing.T) {
 	requireCode(t, err, "config_invalid")
 	writeCache(full)
 	saved, err := c.ConfigApply(edit)
-	if err != nil || !saved.ConfigWrite.RestartRequired || saved.ConfigWrite.SavedRevision == before.SavedRevision {
+	if err != nil || saved.ConfigWrite.RestartRequired || saved.ConfigWrite.SavedRevision == before.SavedRevision {
 		t.Fatalf("candidate did not use the new cache: %v", err)
 	}
 	_, err = c.ConfigApply(edit)
 	requireCode(t, err, "config_conflict")
 	model, err := running.Resolve(running.Main)
 	if err != nil || model.ContextWindow != 80000 || model.MaxTokens != modelcatalog.DefaultMaxOutput || model.APIKey != "SENSITIVE-secret" ||
-		c.snapshot != running || c.runtimeRevision != before.SavedRevision {
-		t.Fatal("saved edits or cache replacement changed the running model")
+		c.snapshot != nil || c.runtimeRevision != "" {
+		t.Fatal("save changed the loaded model or retained a stale candidate")
 	}
 	requireCatalogDiagnostics(t, c, int64(len(entries)))
 }

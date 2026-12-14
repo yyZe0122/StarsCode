@@ -39,7 +39,7 @@ func TestTaskHistoryNegotiationAndOptionGates(t *testing.T) {
 	if s, err := NewServer(testInstance, []string{TaskHistory}, &rootHistoryTestHost{}); s != nil || err == nil {
 		t.Fatal("advertised task_history without its queries")
 	}
-	all := []string{RootHistory, TaskHistory, DiagnosticsLogs}
+	all := []string{RootHistory, TaskHistory, DiagnosticsLogs, ModelFallbackNotice}
 	root := []string{RootHistory}
 	for _, tc := range []struct {
 		name                string
@@ -101,11 +101,13 @@ func TestHistoryStrictWireRequests(t *testing.T) {
 			"", "null", "[]", `{` + base + `}`, `{` + task + `,"admission_seq":"0"}`, `{` + task + `,"admission_seq":"02"}`,
 			`{` + task + `,"before_seq":null}`, `{` + task + `,"before_seq":"5","after_seq":"0"}`, `{` + task + `,"after_seq":0}`,
 			`{` + task + `,"after_seq":"9223372036854775808"}`, `{` + task + `,"include_input":true}`,
+			`{` + task + `,"model_fallback_notice":true}`,
 			`{` + task + `,"head_seq":"7"}`, `{` + task + `,"run_id":"` + testInstance + `"}`,
 			strings.Replace(`{`+task+`}`, otherTree, "bad", 1), strings.Replace(`{`+task+`}`, "/工作区", `\ud800`, 1),
 		},
 		HistoryInputRead: {`{` + task + `}`, `{` + read + `}`, `{` + read + `,"offset":"1"}`, `{` + read + `,"offset":0,"ref":{}}`},
 		RootHistory: {`{` + base + `,"include_input":null}`, `{` + base + `,"include_input":1}`, `{` + base + `,"include_unknown":true}`,
+			`{` + base + `,"model_fallback_notice":true}`,
 			`{` + base + `,"include_input":true,"include_input":false}`},
 	} {
 		for _, raw := range requests {
@@ -141,6 +143,51 @@ func historyRootResult(input *HistoryInput) RootHistoryResult {
 		TreeID: testTree, HeadSeq: 1, NextBeforeSeq: 1, NextAfterSeq: 1,
 		Records: []RootHistoryRecord{{Seq: 1, At: testAt, RunID: otherTree, Type: "run.started", Input: input}},
 	}}
+}
+
+func TestModelFallbackHistoryWire(t *testing.T) {
+	root := RootHistoryResult{RootHistoryPage{
+		TreeID: testTree, HeadSeq: 2, NextBeforeSeq: 2, NextAfterSeq: 2, HasMore: true,
+		Records: []RootHistoryRecord{{Seq: 2, At: testAt, RunID: otherTree, Type: "model_fallback", Text: "session"}},
+	}}
+	task := TaskHistoryResult{TaskHistoryPage{
+		TreeID: testTree, TaskID: otherTree, HeadSeq: 2, NextBeforeSeq: 2, NextAfterSeq: 2, HasMore: true,
+		Records: []TaskHistoryRecord{{Seq: 2, At: testAt, RunID: testInstance, AdmissionSeq: 1, Type: "model_fallback", Text: "local"}},
+	}}
+	for scope, result := range map[string]any{"session": root, "local": task} {
+		frame := Result{"a", result}
+		raw := mustEncode(t, frame)
+		if !reflect.DeepEqual(mustRead(t, bytes.NewReader(raw)), frame) {
+			t.Fatal("model fallback did not round trip")
+		}
+		for _, replacement := range []string{"", `,"text":"private"`, `,"text":"local","tool":"read"`, `,"text":"session","model":"private"`} {
+			bad := strings.Replace(string(raw[frameHeaderSize:]), `,"text":"`+scope+`"`, replacement, 1)
+			if _, err := decodeFrame([]byte(bad)); err == nil {
+				t.Fatalf("accepted invalid fallback fields %q", replacement)
+			}
+		}
+	}
+	// Even a misbehaving host cannot send new rows to a client that did
+	// not negotiate the extension. Local struct fields are never wire options.
+	host := &taskHistoryTestHost{
+		root: func(p RootHistoryParams) (RootHistoryResult, error) {
+			if p.ModelFallbackNotice {
+				t.Error("client set the root history negotiation flag")
+			}
+			return root, nil
+		},
+		task: func(_ context.Context, p TaskHistoryParams) (TaskHistoryResult, error) {
+			if p.ModelFallbackNotice {
+				t.Error("client set the task history negotiation flag")
+			}
+			return task, nil
+		},
+	}
+	c, _ := inspectionClient(t, testServer(t, host, RootHistory, TaskHistory, ModelFallbackNotice), RootHistory, TaskHistory)
+	sendClient(t, c, "a", RootHistory, RootHistoryParams{Workspace: "/work", TreeID: testTree, HeadSeq: 2, ModelFallbackNotice: true})
+	mustError(t, mustClientRead(t, c), "a", "invalid_result")
+	sendClient(t, c, "b", TaskHistory, TaskHistoryParams{Workspace: "/work", TreeID: testTree, TaskID: otherTree, HeadSeq: 2, ModelFallbackNotice: true})
+	mustError(t, mustClientRead(t, c), "b", "invalid_result")
 }
 
 func TestRootHistoryInputOnlyOnExplicitOptIn(t *testing.T) {

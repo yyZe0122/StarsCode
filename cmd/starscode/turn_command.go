@@ -124,6 +124,17 @@ func startTurn(ctx context.Context, client *coreclient.Client, workspace string,
 	}
 	started, next, err := client.StartTurn(ctx, params)
 	if err != nil {
+		var reply localipc.Error
+		if errors.As(err, &reply) {
+			switch reply.Code {
+			case "profile_candidates_exhausted":
+				err = errors.New("profile_candidates_exhausted: all role model candidates are unavailable")
+			case "session_binding_missing":
+				err = fmt.Errorf("%w: history is read-only because the connection identity is missing. Start a new session without --session or --continue", err)
+			case "session_connection_changed":
+				err = fmt.Errorf("%w: session paused because the original connection was removed or its endpoint, model or authentication scope changed. Restore it or start a new session. No automatic retry", err)
+			}
+		}
 		return target, client, err
 	}
 	if !validTurnID(started.RunID) || params.SessionID != nil && started.TreeID != *params.SessionID {

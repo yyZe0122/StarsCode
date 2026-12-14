@@ -34,6 +34,30 @@ func (r *Runtime) LostPendingID(originalInstanceID string) string {
 	return pendingID(r.TreeID, "lost_run", originalInstanceID, r.Root.RunID, r.Root.Seq)
 }
 
+// Only explicit local admission failures can suspend an automatic successor.
+// The log and both graph read paths carry the same code, never error text.
+func IsResumeRejection(reason string) bool {
+	switch reason {
+	case "session_connection_changed", "config_error", "credential_unavailable", "model_unavailable",
+		"unknown_provider", "unknown_model", "unknown_role", "permission_unsupported", "step_limit_unsupported":
+		return true
+	}
+	return false
+}
+
+// The previous supervisor has already settled. A rejected successor has no
+// invocation, so it cannot replace that result or spend another attempt.
+func (r Runtime) RejectResume(seq int64, runID, reason string) (*Runtime, error) {
+	if !IsResumeRejection(reason) || !r.progress || r.Nodes[r.star].RunID != runID {
+		return nil, ErrConflict
+	}
+	if _, err := r.NextAttempt(r.star); err != nil {
+		return nil, err
+	}
+	r.NeedsDecision = r.atNode(reason, r.star)
+	return r.changed(seq)
+}
+
 // DecisionActions reserves a supervisor for inspection only. The frozen
 // graph and all spent counters stay unchanged until a start is committed.
 func (r *Runtime) DecisionActions() Actions {
@@ -102,7 +126,8 @@ func (r *Runtime) amend(c Control) error {
 }
 
 func (r *Runtime) accepts(c Control) bool {
-	return r.NeedsDecision != nil && c.ExpectedStateSeq == r.StateSeq && c.PendingID == r.PendingID() && c.validArgs()
+	return r.NeedsDecision != nil && c.ExpectedStateSeq == r.StateSeq && c.PendingID == r.PendingID() && c.validArgs() &&
+		(!IsResumeRejection(r.NeedsDecision.Reason) || c.Action == "continue" || c.Action == "terminate")
 }
 
 // Keep this candidate private. Clearing the pending decision is part of the

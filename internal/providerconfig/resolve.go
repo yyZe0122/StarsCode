@@ -78,21 +78,27 @@ func lookupModel(catalog map[string]Model, providerID, modelID string) (Model, b
 	if len(catalog) == 0 {
 		return Model{}, true
 	}
+	key := modelCatalogKey(catalog, providerID, modelID)
+	return catalog[key], key != ""
+}
+
+func modelCatalogKey(catalog map[string]Model, providerID, modelID string) string {
 	modelID = strings.TrimSpace(modelID)
 	if modelID == "" {
-		return Model{}, false
+		return ""
 	}
-	if m, ok := catalog[modelID]; ok {
-		return m, true
+	if _, ok := catalog[modelID]; ok {
+		return modelID
 	}
 	// Mistaken catalog key: "provider/model" while selection model segment is bare.
 	providerID = strings.TrimSpace(providerID)
 	if providerID != "" {
-		if m, ok := catalog[providerID+"/"+modelID]; ok {
-			return m, true
+		key := providerID + "/" + modelID
+		if _, ok := catalog[key]; ok {
+			return key
 		}
 	}
-	return Model{}, false
+	return ""
 }
 
 func errModelNotInCatalog(providerID, modelID string, catalog map[string]Model) error {
@@ -290,12 +296,41 @@ func requireEOF(decoder *json.Decoder) error {
 }
 
 type configValues struct {
-	dir string
-	env map[string]string
+	dir        string
+	env        map[string]string
+	references map[string]resolvedReference
+}
+
+type resolvedReference struct {
+	value string
+	err   error
+}
+
+// Only an absent reference can be deferred. Keep the safe diagnostic and
+// underlying file error for strict configuration validation.
+type missingCredential struct{ error }
+
+func (e missingCredential) Unwrap() error { return e.error }
+
+func isMissingCredential(err error) bool {
+	_, ok := errors.AsType[missingCredential](err)
+	return ok
 }
 
 func (c configValues) resolve(value string) (string, error) {
 	value = strings.TrimSpace(value)
+	if c.references == nil || !credentialReference(value) {
+		return c.lookup(value)
+	}
+	ref, ok := c.references[value]
+	if !ok {
+		ref.value, ref.err = c.lookup(value)
+		c.references[value] = ref
+	}
+	return ref.value, ref.err
+}
+
+func (c configValues) lookup(value string) (string, error) {
 	if value == "" {
 		return "", nil
 	}
@@ -309,7 +344,7 @@ func (c configValues) resolve(value string) (string, error) {
 		if !credentialKey.MatchString(inner) {
 			return "", errors.New("referenced environment variable is unavailable")
 		}
-		return "", fmt.Errorf("environment variable %s is unavailable", inner)
+		return "", missingCredential{fmt.Errorf("environment variable %s is unavailable", inner)}
 	}
 	if inner, ok := placeholder(value, "file"); ok {
 		path := inner
@@ -321,7 +356,7 @@ func (c configValues) resolve(value string) (string, error) {
 			// PathError carries the private reference into the snapshot.
 			switch {
 			case errors.Is(err, os.ErrNotExist):
-				return "", fmt.Errorf("read referenced file: %w", os.ErrNotExist)
+				return "", missingCredential{fmt.Errorf("read referenced file: %w", os.ErrNotExist)}
 			case errors.Is(err, os.ErrPermission):
 				return "", fmt.Errorf("read referenced file: %w", os.ErrPermission)
 			default:
@@ -346,6 +381,7 @@ func (c configValues) resolveMapWith(values map[string]string, collect func(name
 		return nil, nil
 	}
 	resolved := make(map[string]string, len(values))
+	var missing error
 	for name, value := range values {
 		name = strings.TrimSpace(name)
 		if name == "" {
@@ -353,12 +389,21 @@ func (c configValues) resolveMapWith(values map[string]string, collect func(name
 		}
 		resolvedValue, err := c.resolve(value)
 		if err != nil {
-			return nil, fmt.Errorf("header %q: %w", name, err)
+			err = fmt.Errorf("header %q: %w", name, err)
+			if !isMissingCredential(err) {
+				return nil, err
+			}
+			// Still collect other credentials and reject any harder error.
+			missing = err
+			continue
 		}
 		if collect != nil {
 			collect(name, value, resolvedValue)
 		}
 		resolved[name] = resolvedValue
+	}
+	if missing != nil {
+		return nil, missing
 	}
 	return resolved, nil
 }

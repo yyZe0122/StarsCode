@@ -3,6 +3,7 @@ package agentprofile
 import (
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
 )
@@ -63,7 +64,8 @@ func (l Layers) Resolve(id string, expected *driver.ProfileRef) (ProfileV1, driv
 }
 
 func checkOverride(host, project ProfileV1) error {
-	if project.Kind != host.Kind || project.Role != host.Role || project.Binding != host.Binding || project.Worktree != host.Worktree {
+	if project.Kind != host.Kind || project.Role != host.Role || project.Worktree != host.Worktree ||
+		project.Binding != host.Binding || !slices.Equal(project.Fallbacks, host.Fallbacks) {
 		return fmt.Errorf("project profile changes kind, role, binding or worktree: %w", driver.BindingMismatch)
 	}
 	if host.Mode == driver.Plan && project.Mode != driver.Plan || project.Permissions()&^host.Permissions() != 0 {

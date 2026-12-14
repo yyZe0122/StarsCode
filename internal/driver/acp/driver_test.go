@@ -161,7 +161,7 @@ func (f fixture) launch() agentenv.Launch {
 }
 
 func (f fixture) backend() Driver {
-	d := NewDriver(f.instance, f.configDir, false)
+	d := NewDriver(f.instance, f.configDir, false, "")
 	d.prepareLaunch = func(providerconfig.OfficialInstance, string, string, bool) (agentenv.Launch, error) {
 		return f.launch(), nil
 	}
@@ -357,7 +357,7 @@ func TestAdmissionMakesNoLaunchPreparation(t *testing.T) {
 func TestDefaultLaunchRejectsUnmappedACPBeforeDirectoryAccess(t *testing.T) {
 	f := newFixture(t, scenario{})
 	missing := filepath.Join(f.configDir, "unavailable-config")
-	d := NewDriver(f.instance, missing, false)
+	d := NewDriver(f.instance, missing, false, "")
 	spec := f.spec("")
 	spec.Workspace = filepath.Join(f.workspace, "unavailable-workspace")
 	h, err := d.Open(t.Context(), spec)

@@ -22,17 +22,19 @@ type WorkflowStartParams struct {
 	Workspace      string          `json:"workspace"`
 	Ref            workflow.Ref    `json:"workflow_ref"`
 	Input          string          `json:"input"`
+	MainModel      string          `json:"main_model,omitempty"`
 	SeedAttachment *SeedAttachment `json:"seed_attachment,omitempty"`
 	// The server supplies the negotiated permissions. The host resolves
 	// the seed's modality and the frozen workflow's output ports.
-	MediaOutput bool `json:"-"`
-	VideoInput  bool `json:"-"`
+	MediaOutput         bool `json:"-"`
+	VideoInput          bool `json:"-"`
+	NoProfileCandidates bool `json:"-"`
 }
 
 func decodeWorkflowStartParams(o object) (WorkflowStartParams, error) {
 	var p WorkflowStartParams
 	var seed json.RawMessage
-	if o.decode(map[string]any{
+	if !takeWorkflowMainModel(o, &p.MainModel) || o.decode(map[string]any{
 		"workspace": (*unicodeText)(&p.Workspace), "workflow_ref": &p.Ref, "input": (*unicodeText)(&p.Input),
 	}, map[string]any{"seed_attachment": &seed}) != nil || strings.TrimSpace(p.Workspace) == "" || strings.ContainsRune(p.Workspace, 0) {
 		return WorkflowStartParams{}, errWorkflowParams

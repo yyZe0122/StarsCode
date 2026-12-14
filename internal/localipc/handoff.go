@@ -20,6 +20,9 @@ type PrepareHandoffParams struct {
 	Provider  *string `json:"provider,omitempty"`
 	Mode      *string `json:"mode,omitempty"`
 	Body      *string `json:"body,omitempty"`
+
+	NoProfileCandidates bool `json:"-"`
+	NoAntigravity       bool `json:"-"`
 }
 
 type HandoffConfirmation struct {

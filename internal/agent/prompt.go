@@ -36,12 +36,19 @@ func systemMessages(s session.Session, catalog *skillcatalog.Catalog, skillBudge
 		dynamic += "Agent tools execute directly without approval prompts. Work within the user's request."
 	}
 	if permission&driver.Task != 0 {
-		dynamic += "\nUse task only when substantial independent work benefits from delegation. Set independent only for tasks without dependencies or overlapping files. Integrate their results."
+		dynamic += "\n" + driver.TaskGuidance
 	}
 	return []providerapi.Message{
 		{Role: providerapi.RoleSystem, Content: stable},
 		{Role: providerapi.RoleSystem, Content: dynamic},
 	}
+}
+
+func taskDirectoryPrompt(options RunOptions, permission driver.Permission) string {
+	if options.Tasks.Dispatch == nil || options.WorkflowPlanet {
+		return ""
+	}
+	return options.Tasks.Directory.Context(permission)
 }
 
 // replayRecords projects a fresh Store batch before both packing and compaction.

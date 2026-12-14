@@ -2,13 +2,7 @@ package agentenv
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
-	"errors"
 	"fmt"
-	"io"
-	"os"
-	"runtime"
 
 	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
 )
@@ -95,31 +89,7 @@ func officialKimiCodeSHA256(goos, goarch string) string {
 	}
 }
 
-var (
-	errKimiPlatform = errors.New("kimi-code has no verified executable for this platform")
-	errKimiMismatch = fmt.Errorf("SHA-256 does not match the official kimi-code %s executable", kimiCodeVersion)
-)
-
-func checkKimiCodeExecutable(path string) error {
-	return checkKimiCodeDigest(context.Background(), path)
-}
-
 func checkKimiCodeDigest(ctx context.Context, path string) error {
-	want := expectedKimiCodeSHA256(runtime.GOOS, runtime.GOARCH)
-	if want == "" {
-		return errKimiPlatform
-	}
-	file, err := os.Open(path)
-	if err != nil {
-		return err
-	}
-	defer file.Close()
-	digest := sha256.New()
-	if _, err := io.Copy(digest, inspectionReader{ctx, file}); err != nil {
-		return err
-	}
-	if hex.EncodeToString(digest.Sum(nil)) != want {
-		return errKimiMismatch
-	}
-	return nil
+	_, err := nativeVersion(ctx, providerconfig.KimiCodeACPProfile, path)
+	return err
 }

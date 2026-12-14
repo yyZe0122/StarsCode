@@ -50,7 +50,10 @@ const (
 	CredentialDelete       Operation = "credential_delete"
 	ProviderProbe          Operation = "provider_probe"
 	ProviderModelsDiscover Operation = "provider_models_discover"
+	PresetModelsDiscover   Operation = "preset_models_discover"
 	OfficialCLICheck       Operation = "official_cli_check"
+	OfficialSetupCheck     Operation = "official_setup_check"
+	OfficialModelsDiscover Operation = "official_models_discover"
 )
 
 // Component is derived from the operation and is empty for unknown operations.
@@ -68,7 +71,7 @@ func (op Operation) Component() string {
 		return "injectscan"
 	case ConfigCatalog, ConfigGet, ConfigApply, ConfigInit, CredentialSet, CredentialDelete:
 		return "config"
-	case ProviderProbe, ProviderModelsDiscover, OfficialCLICheck:
+	case ProviderProbe, ProviderModelsDiscover, PresetModelsDiscover, OfficialCLICheck, OfficialSetupCheck, OfficialModelsDiscover:
 		return "inspection"
 	}
 	return ""
@@ -93,6 +96,23 @@ const (
 // Only command and observation codes are accepted. Capability gates and
 // individual catalog item permissions are not operation outcomes.
 func (op Operation) allows(result Result) bool {
+	if op == OfficialModelsDiscover {
+		switch result {
+		case OK, Failed, Cancelled, DeadlineExceeded, UnknownProvider, "core_closing", "inspection_busy",
+			"config_conflict", "config_invalid", "config_unsafe", "config_io_error", "unsupported",
+			"response_invalid", "response_too_large":
+			return true
+		}
+		return false
+	}
+	if op == OfficialSetupCheck {
+		switch result {
+		case OK, Failed, Cancelled, DeadlineExceeded, "core_closing", "inspection_busy",
+			"unsupported", "executable_missing", "executable_unsafe", "executable_unknown":
+			return true
+		}
+		return false
+	}
 	switch result {
 	case OK, Failed, Cancelled, DeadlineExceeded:
 		return true
@@ -126,7 +146,7 @@ func (op Operation) allows(result Result) bool {
 	case UnknownProvider, "credential_unavailable", "unsupported", "rate_limited", "forbidden":
 		return op.Component() == "inspection"
 	case "auth_required":
-		return op == ProviderProbe || op == ProviderModelsDiscover
+		return op == ProviderProbe || op == ProviderModelsDiscover || op == PresetModelsDiscover
 	case "unsupported_profile", "unsupported_driver", "executable_missing", "executable_unsafe", "executable_unknown":
 		return op == ProviderProbe || op == OfficialCLICheck
 	}
@@ -203,7 +223,7 @@ func (f Fields) valid() bool {
 
 func (a Attrs) valid() bool {
 	switch a.Driver {
-	case "", "native", "codex", "claude", "acp":
+	case "", "native", "codex", "claude", "acp", "antigravity":
 	default:
 		return false
 	}

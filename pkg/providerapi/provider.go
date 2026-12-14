@@ -129,6 +129,10 @@ type CompletionRequest struct {
 	MaxOutputTokens int64            `json:"max_output_tokens,omitempty"`
 	Temperature     *float64         `json:"temperature,omitempty"`
 	ReasoningEffort string           `json:"reasoning_effort,omitempty"`
+	// An explicit empty effort suppresses the configured model preference.
+	ReasoningEffortSet bool `json:"-"`
+	// SingleAttempt disables retries, redirects and request-format fallback.
+	SingleAttempt bool `json:"-"`
 	// ReadMedia is scoped to this call. Only the final request encoder may use it.
 	ReadMedia func(context.Context, MediaRef) ([]byte, error) `json:"-"`
 	// WriteImage requests one generated image and receives its validated WebP bytes.
@@ -352,12 +356,22 @@ const (
 	ErrorProtocol       ErrorKind = "protocol"
 )
 
+// RequestRejection is wire evidence from an explicit pre-execution failure.
+// The caller must still establish the request's position and lack of effects.
+type RequestRejection string
+
+const (
+	RejectedRateLimit RequestRejection = "rate_limited"
+	RejectedQuota     RequestRejection = "insufficient_quota"
+)
+
 type ProviderError struct {
 	Provider   string
 	Kind       ErrorKind
 	StatusCode int
 	Retryable  bool
 	RetryAfter time.Duration
+	Rejection  RequestRejection
 	Err        error
 }
 

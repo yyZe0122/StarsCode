@@ -204,7 +204,9 @@ func TestProfilePreflightReadOnlyAndBoundToReference(t *testing.T) {
 	cases := []ProfilePreflightResult{allowed, pending, blocked, checkout, wrong}
 	h := &profileUseTestHost{}
 	h.preflight = func(_ context.Context, got ProfilePreflightParams) (ProfilePreflightResult, error) {
-		if !reflect.DeepEqual(got, p) {
+		want := p
+		want.NoProfileCandidates, want.NoAntigravity = true, true
+		if !reflect.DeepEqual(got, want) {
 			t.Error("preflight changed the parent admission")
 		}
 		return cases[h.calls.Load()-1], nil

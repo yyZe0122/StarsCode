@@ -11,6 +11,7 @@ import (
 	"github.com/yyZe0122/starscode/v2/internal/coreclient"
 	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
+	"github.com/yyZe0122/starscode/v2/internal/tui"
 )
 
 const turnStatusInterval = 5 * time.Second
@@ -31,6 +32,7 @@ type turnEnd struct {
 	state     string
 	detail    string
 	streamErr error
+	candidate *localipc.CandidateNotice
 }
 
 type turnStatus struct {
@@ -88,7 +90,12 @@ func (s *turnStream) follow(ctx context.Context, c *coreclient.Client, attach, e
 	if len(rules) != 1 || rules[0].TaskID != s.target.TreeID {
 		return fmt.Errorf("turn_rules did not identify the root start for tree %s run %s", s.target.TreeID, s.target.RunID)
 	}
-	sub, err := c.Subscribe(ctx, localipc.SubscribeParams{TreeID: s.target.TreeID, AfterSeq: rules[0].StartSeq})
+	after := rules[0].StartSeq
+	if c.Negotiated().SupportsProfileModelCandidates() {
+		// The initial decision is on the admission itself.
+		after--
+	}
+	sub, err := c.Subscribe(ctx, localipc.SubscribeParams{TreeID: s.target.TreeID, AfterSeq: after})
 	if err != nil {
 		return err
 	}
@@ -195,6 +202,10 @@ func (s *turnStream) snapshot(ctx context.Context, c *coreclient.Client, view lo
 func (s *turnStream) event(ctx context.Context, c *coreclient.Client, event localipc.TreeEvent, observePending bool) (*turnEnd, error) {
 	switch event.Type {
 	case "driver.event", "run.finished", "interaction.requested":
+	case "run.started", "task.admitted", localipc.CandidateSwitched:
+		if event.Candidate == nil {
+			return nil, nil
+		}
 	default:
 		return nil, nil
 	}
@@ -213,8 +224,35 @@ func (s *turnStream) event(ctx context.Context, c *coreclient.Client, event loca
 	if payload.RunID != s.target.RunID {
 		return nil, nil
 	}
+	if event.Candidate != nil && s.json == nil {
+		task := payload.TaskID
+		if event.Type == "driver.event" {
+			task = payload.Event.TaskID
+		}
+		if task == "" {
+			task = s.target.TreeID
+		}
+		if _, err := fmt.Fprintf(s.diagnostics, "task_id=%s · %s\n", task, tui.CandidateText(event.Candidate)); err != nil {
+			return nil, err
+		}
+	}
 	switch event.Type {
+	case "run.started", "task.admitted", localipc.CandidateSwitched:
+		if s.json != nil {
+			return nil, s.json.Encode(struct {
+				Type      string                    `json:"type"`
+				TaskID    string                    `json:"task_id,omitempty"`
+				Candidate *localipc.CandidateNotice `json:"candidate"`
+			}{event.Type, payload.TaskID, event.Candidate})
+		}
+		return nil, nil
 	case "driver.event":
+		if event.Candidate != nil && s.json != nil {
+			return nil, s.json.Encode(struct {
+				driver.Event
+				Candidate *localipc.CandidateNotice `json:"candidate"`
+			}{payload.Event, event.Candidate})
+		}
 		return nil, s.driverEvent(payload.Event)
 	case "interaction.requested":
 		// A status receipt ends live observation. Applying its prefix needs
@@ -224,11 +262,14 @@ func (s *turnStream) event(ctx context.Context, c *coreclient.Client, event loca
 		}
 		return nil, s.observe(ctx, c, localipc.Pending{TaskID: payload.TaskID, Kind: payload.Kind, ID: payload.ID})
 	default:
-		return &turnEnd{state: payload.State, detail: payload.Error}, nil
+		return &turnEnd{state: payload.State, detail: payload.Error, candidate: event.Candidate}, nil
 	}
 }
 
 func (s *turnStream) driverEvent(event driver.Event) error {
+	if event.Type == driver.ModelFallback && !event.IsModelFallback() {
+		return nil
+	}
 	if s.json != nil {
 		return s.json.Encode(event)
 	}
@@ -239,6 +280,13 @@ func (s *turnStream) driverEvent(event driver.Event) error {
 		}
 	case "tool_start":
 		_, err := fmt.Fprintf(s.diagnostics, "[%s]\n", event.Tool)
+		return err
+	case driver.ModelFallback:
+		scope := "the session"
+		if event.Text == "local" {
+			scope = "a local response"
+		}
+		_, err := fmt.Fprintf(s.diagnostics, "Claude Code reported a model fallback for %s. StarsCode kept the original model selection.\n", scope)
 		return err
 	case "info":
 		_, err := fmt.Fprintln(s.diagnostics, event.Text)
@@ -292,7 +340,9 @@ func (s *turnStream) finish(end turnEnd, reportState bool) error {
 	switch end.state {
 	case "completed":
 	case "failed":
-		if end.detail == "" {
+		if end.candidate != nil {
+			end.detail = "profile_candidates_exhausted"
+		} else if end.detail == "" {
 			end.detail = "turn failed (Core supplied no error details)"
 		}
 		turnErr = errors.New(end.detail)
@@ -306,7 +356,10 @@ func (s *turnStream) finish(end turnEnd, reportState bool) error {
 	}
 	err := errors.Join(end.streamErr, turnErr)
 	if s.json != nil {
-		final := map[string]string{"type": "done", "session_id": s.target.TreeID}
+		final := map[string]any{"type": "done", "session_id": s.target.TreeID}
+		if end.candidate != nil {
+			final["candidate"] = end.candidate
+		}
 		if err != nil {
 			final["error"] = err.Error()
 		}

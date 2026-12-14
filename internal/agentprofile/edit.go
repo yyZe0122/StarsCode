@@ -80,6 +80,10 @@ func (s Store) mutate(scope driver.Scope, id, expected string, op operation, nex
 			}
 			receipt.State = Archived
 		case save:
+			// A full replacement can remove fields absent from the request.
+			if s.NoModelCandidates && (current.UsesModelCandidates() || next.UsesModelCandidates()) {
+				return templatestore.Change{}, ErrModelCandidates
+			}
 			data, err = s.encodeSave(scope, next)
 			if err != nil {
 				return templatestore.Change{}, err
@@ -117,9 +121,29 @@ func (s Store) encodeSave(scope driver.Scope, p ProfileV1) ([]byte, error) {
 		if s.checks.CheckInstance == nil {
 			return nil, driver.BindingMismatch
 		}
-		instance, _, _ := driver.SplitModelRef(p.Binding.Model)
-		if err := s.checks.CheckInstance(p.Binding.Driver, instance); err != nil {
-			return nil, err
+		// A saved instance has one driver, even when several candidates
+		// select different models or efforts on it.
+		checked := make(map[string]string)
+		for _, b := range p.Bindings() {
+			instance, _, _ := driver.SplitModelRef(b.Model)
+			if b.Driver == driver.NativeID && b.Effort != "" {
+				if s.checks.CheckNativeEffort == nil {
+					return nil, driver.BindingMismatch
+				}
+				if err := s.checks.CheckNativeEffort(instance); err != nil {
+					return nil, err
+				}
+			}
+			if id, ok := checked[instance]; ok {
+				if id != b.Driver {
+					return nil, driver.BindingMismatch
+				}
+				continue
+			}
+			if err := s.checks.CheckInstance(b.Driver, instance); err != nil {
+				return nil, err
+			}
+			checked[instance] = b.Driver
 		}
 	}
 	return data, nil

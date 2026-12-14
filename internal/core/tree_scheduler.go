@@ -205,6 +205,7 @@ func (s *treeState) checkScheduledOutput(row outputRecord, history v2DriverRules
 	}
 	if event.Type == "task_end" {
 		if root || !call.started || !event.State.Valid() || row.Selection != (selectionRecord{}) ||
+			(event.State == driver.TaskCompleted && call.candidateCount != 0 && !s.rulesReady(id)) ||
 			(event.State == driver.TaskCompleted && call.state != running) ||
 			row.BackendInterrupted != (call.cancelReason == cancelBackendInterrupted) ||
 			!s.validTaskTerminal(id, string(event.State)) {
@@ -216,6 +217,9 @@ func (s *treeState) checkScheduledOutput(row outputRecord, history v2DriverRules
 		return errors.New("unexpected terminal state or output after cancellation")
 	}
 	if event.Type == "task_start" {
+		if call.candidateCount != 0 && (event.Tool != "" || event.Purpose != "") {
+			return driver.BindingMismatch
+		}
 		if root || call.state != queued || call.started || event.Text != call.selection.Role || event.Usage != nil || !s.worktreeReady(id) {
 			return errors.New("task start does not match a queued admission")
 		}
@@ -225,7 +229,7 @@ func (s *treeState) checkScheduledOutput(row outputRecord, history v2DriverRules
 		case rule.official:
 			if actual.Driver != admitted.Driver || !rule.validReference(actual.BackendRef) ||
 				(admitted.BackendRef != "" && admitted.BackendRef != actual.BackendRef) ||
-				s.backendRefUsed(id, actual) {
+				s.backendRefUsed(id, actual, s.nodes[id].scope) {
 				return errors.New("task start has an incompatible official binding")
 			}
 			admitted.BackendRef = actual.BackendRef
@@ -238,7 +242,7 @@ func (s *treeState) checkScheduledOutput(row outputRecord, history v2DriverRules
 		}
 		return nil
 	}
-	if call.state != running || row.Selection != (selectionRecord{}) {
+	if call.state != running || row.Selection != (selectionRecord{}) || call.candidateCount != 0 && !s.rulesReady(id) {
 		return errors.New("output requires a running call")
 	}
 	if s.interactionVersion != 0 && call.selection.Driver == driver.NativeID && privateQuestionEvent(event) && event.Text != "" {

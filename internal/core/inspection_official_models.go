@@ -1,0 +1,153 @@
+package core
+
+import (
+	"context"
+	"path/filepath"
+	"slices"
+
+	"github.com/yyZe0122/starscode/v2/internal/diagnostics"
+	"github.com/yyZe0122/starscode/v2/internal/driver/antigravity"
+	"github.com/yyZe0122/starscode/v2/internal/driver/claude"
+	"github.com/yyZe0122/starscode/v2/internal/driver/codex"
+	"github.com/yyZe0122/starscode/v2/internal/localipc"
+	"github.com/yyZe0122/starscode/v2/internal/platform/agentenv"
+	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
+)
+
+func (c *Core) OfficialModelsDiscover(ctx context.Context, p localipc.OfficialModelsDiscoverParams) (result localipc.OfficialModelsDiscoverResult, err error) {
+	if !p.Valid() {
+		return result, localipc.CommandError("protocol_error")
+	}
+	var diag inspectionDiagnostic
+	i, err := c.beginScopedInspection(ctx, "setup/"+p.Product, p.ProviderID, p.TimeoutMS)
+	defer func() { c.finishInspection(i, diagnostics.OfficialModelsDiscover, diag, err) }()
+	if err != nil {
+		return result, err
+	}
+
+	instance, err := i.discoveryInstance(p)
+	if err != nil {
+		return result, i.updateFailure(err)
+	}
+	workspaces := c.inspectionWorkspaces()
+	programs, scanErr := agentenv.InstalledPrograms(i.ctx, instance, c.configDir, workspaces)
+	if err := i.interrupted(); err != nil {
+		return result, err
+	}
+	if len(programs) > localipc.MaxOfficialPrograms {
+		return result, localipc.CommandError("response_too_large")
+	}
+	report := localipc.OfficialModelsDiscoverReport{
+		Product: p.Product, ProviderID: p.ProviderID, ExpectedRevision: p.ExpectedRevision,
+		InstallationID: p.InstallationID, CheckedAt: providerCheckedAt(), State: "failed",
+		Programs: make([]localipc.OfficialProgram, len(programs)), Models: []localipc.OfficialModel{},
+	}
+	for n, program := range programs {
+		report.Programs[n] = localipc.OfficialProgram(program)
+	}
+	if !report.Valid() {
+		return result, localipc.CommandError("response_invalid")
+	}
+	if scanErr == nil {
+		i.discoverOfficialModels(instance, workspaces, &report)
+	}
+	if err := i.interrupted(); err != nil {
+		return result, err
+	}
+
+	// A failed CLI query still leaves the scanned installations available.
+	report.CheckedAt = providerCheckedAt()
+	if !report.Valid() {
+		report.State, report.Login, report.Models = "failed", "", []localipc.OfficialModel{}
+	}
+	diag.result = diagnostics.Failed
+	if report.State == "ok" || report.State == "empty" {
+		diag.result, diag.count = diagnostics.OK, new(int64(len(report.Models)))
+	}
+	result.OfficialModelsDiscover = report
+	return result, nil
+}
+
+func (i *inspection) discoveryInstance(p localipc.OfficialModelsDiscoverParams) (providerconfig.OfficialInstance, error) {
+	if p.ProviderID == "" {
+		return providerconfig.OfficialSetupInstance(p.Product)
+	}
+	target, _, err := i.readTarget(p.ExpectedRevision, providerconfig.Inputs.OfficialInspectionTarget)
+	if err != nil {
+		return providerconfig.OfficialInstance{}, err
+	}
+	if target.Official == nil || target.Official.Driver() != p.Product || target.Official.AuthMode() != "local" {
+		return providerconfig.OfficialInstance{}, localipc.CommandError("unsupported")
+	}
+	return *target.Official, nil
+}
+
+func (i *inspection) discoverOfficialModels(instance providerconfig.OfficialInstance, workspaces []string, report *localipc.OfficialModelsDiscoverReport) {
+	if len(report.Programs) == 0 {
+		report.State = "missing"
+		return
+	}
+	// The first installation is the default, even when its digest failed.
+	selected := report.Programs[0]
+	if report.InstallationID != "" {
+		n := slices.IndexFunc(report.Programs, func(p localipc.OfficialProgram) bool { return p.ID == report.InstallationID })
+		if n < 0 {
+			report.State = "unverified"
+			return
+		}
+		selected = report.Programs[n]
+	}
+	switch selected.State {
+	case "gui_only":
+		report.State = "missing"
+		return
+	case "unsafe":
+		report.State = "blocked"
+		return
+	case "verified":
+		report.InstallationID = selected.ID
+	default:
+		report.State = "unverified"
+		return
+	}
+
+	// Pin the scanned choice for re-verification. An absolute declaration is
+	// already pinned and must never be replaced by another installation.
+	if !filepath.IsAbs(instance.Executable()) {
+		instance = instance.WithExecutable(selected.Executable)
+	}
+	launch, cleanup, err := agentenv.PrepareDiscovery(i.ctx, instance, i.core.configDir, workspaces)
+	if err != nil {
+		report.State = "blocked"
+		return
+	}
+	defer cleanup()
+	if !launch.LocalAuth || launch.Path != selected.Executable ||
+		report.Product == providerconfig.CodexDriver && launch.CodexVersion != selected.Version {
+		report.State = "blocked"
+		return
+	}
+	discover := codex.DiscoverModels
+	switch report.Product {
+	case providerconfig.ClaudeDriver:
+		discover = claude.DiscoverModels
+	case providerconfig.AntigravityDriver:
+		discover = antigravity.DiscoverModels
+	}
+	models, login, err := discover(i.ctx, launch)
+	report.Login = login
+	switch {
+	case login == "none":
+		report.State = "signed_out"
+	case err != nil || len(models) > localipc.MaxOfficialModels:
+		report.State = "failed"
+	case len(models) == 0:
+		report.State = "empty"
+	default:
+		report.State = "ok"
+		report.Models = make([]localipc.OfficialModel, len(models))
+		for n, model := range models {
+			report.Models[n] = localipc.OfficialModel(model)
+		}
+	}
+}

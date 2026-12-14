@@ -113,6 +113,48 @@ func (in Inputs) Revision(key []byte) string {
 }
 
 func (in Inputs) Snapshot() (*Snapshot, error) {
+	return in.snapshot(false)
+}
+
+// SelectionSnapshot is a candidate for local admission. If MainCredentialsMissing
+// is true, the caller must verify the actual model before publishing it.
+func (in Inputs) SelectionSnapshot() (*Snapshot, error) {
+	snapshot, err := in.snapshot(true)
+	if err == nil && snapshot.CompactCredentialsMissing() {
+		return nil, fmt.Errorf("models.%s: %w", RoleCompact, snapshot.resolutions[snapshot.Roles[RoleCompact]].err)
+	}
+	return snapshot, err
+}
+
+// ResumeSnapshot also defers a missing compact credential. Core verifies
+// the committed recipient before resuming and checks the slot for new roots.
+func (in Inputs) ResumeSnapshot() (*Snapshot, error) {
+	return in.snapshot(true)
+}
+
+// ReferencesCurrent checks the inputs outside the disk revision. A changed
+// process override or referenced file must not reuse an old resolved secret.
+func (in Inputs) ReferencesCurrent(s *Snapshot) bool {
+	if len(s.references) == 0 {
+		return true
+	}
+	env, err := parseEnv(bytes.NewReader(in.env), EnvFilename)
+	if err != nil {
+		return false
+	}
+	values := configValues{dir: in.dir, env: env}
+	for key, old := range s.references {
+		value, err := values.lookup(key)
+		// An optional provider can remain unavailable across turns. Only a
+		// change in its resolved value or failure changes the candidate.
+		if value != old.value || (err == nil) != (old.err == nil) || err != nil && err.Error() != old.err.Error() {
+			return false
+		}
+	}
+	return true
+}
+
+func (in Inputs) snapshot(forSelection bool) (*Snapshot, error) {
 	if _, _, err := decodeObject(in.config); err != nil {
 		return nil, ErrInvalid
 	}
@@ -125,7 +167,7 @@ func (in Inputs) Snapshot() (*Snapshot, error) {
 	if err != nil {
 		return nil, err
 	}
-	return buildSnapshot(path, file, env, in.observeCatalog, in.observeScan)
+	return buildSnapshot(path, file, env, in.observeCatalog, in.observeScan, forSelection)
 }
 
 // Fields is a sparse edit. Numbers stay as json.Number until the final

@@ -9,6 +9,8 @@ import (
 
 // TaskHistory returns one page of the requested node's committed history.
 func (c *Client) TaskHistory(ctx context.Context, p localipc.TaskHistoryParams) (localipc.TaskHistoryResult, error) {
+	p.ModelFallbackNotice = c.Negotiated().SupportsModelFallbackNotice()
+	p.ProfileModelCandidates = c.Negotiated().SupportsProfileModelCandidates()
 	result, _, err := query[localipc.TaskHistoryResult](ctx, c, localipc.TaskHistory, p)
 	if err == nil && !result.Matches(p) {
 		return localipc.TaskHistoryResult{}, localipc.Error{Code: "protocol_error"}
