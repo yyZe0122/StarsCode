@@ -144,6 +144,24 @@ func TestRunChecksKnownWindowAndAllowsUnknownWindowWithTools(t *testing.T) {
 	}
 }
 
+// budgetTestPrompt mirrors the root runs with empty rules used by the budget tests.
+func budgetTestPrompt(engine *Engine, s session.Session, options RunOptions) ([]providerapi.Message, int64) {
+	catalog, _ := engine.Skills(s.Workspace)
+	permission := providerconfig.EffectPermissions(engine.Config, engine.mcp)
+	if s.Mode == session.Plan {
+		permission &^= driver.MutatingEffects
+	}
+	defs := engine.registry(s, options, catalog, nil).Definitions(tools.Env{
+		Workspace: s.Workspace, SessionID: s.ID, ReadOnly: s.Mode == session.Plan, Permission: &permission,
+	})
+	toolTokens := contextpack.EstimateTools(defs)
+	model := engine.providers[s.Model].config
+	window := contextpack.UsableWindow(model.ContextWindow, model.MaxTokens, 0)
+	system := systemMessages(s, catalog, skillCatalogBudget(window, toolTokens), &driver.RuleBundle{}, permission)
+	system[1].Content += invocationPrompt(s, options, permission, defs)
+	return system, toolTokens
+}
+
 func TestRunUsesExactCalibratedBudget(t *testing.T) {
 	const contextWindow, output = 128_000, 8_000
 	const estimate, actual, wantBudget = 2_500, 2_800, 99_920
@@ -170,10 +188,8 @@ func TestRunUsesExactCalibratedBudget(t *testing.T) {
 	}})
 	b.config.ContextWindow, b.config.MaxTokens = contextWindow, output
 	engine, s := newMemoryTestEngine(t, b)
-	catalog, _ := engine.Skills(s.Workspace)
-	system := systemMessages(s, catalog, 0, &driver.RuleBundle{}, providerconfig.EffectPermissions(engine.Config, engine.mcp))
+	system, toolTokens := budgetTestPrompt(engine, s, RunOptions{})
 	fixed := contextpack.EstimateMessages(system) + contextpack.PerMessageOverhead
-	toolTokens := compactionTestToolTokens(engine, s)
 	input := strings.Repeat("x", int(4*(estimate-toolTokens-fixed)))
 	if answer, err := engine.Run(t.Context(), s.ID, input, RunOptions{}); err != nil || answer != "calibrated" {
 		t.Fatalf("calibration Run = %q, %v", answer, err)
@@ -408,11 +424,9 @@ func TestRunEstimatesToolsOnceAcrossStepsAndSteering(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.Mode = session.Plan
-	catalog, _ := engine.Skills(s.Workspace)
-	planDefs := engine.registry(s, options, catalog, nil).Definitions(tools.Env{Workspace: s.Workspace, SessionID: s.ID, ReadOnly: true})
-	system := systemMessages(s, catalog, 0, &driver.RuleBundle{}, providerconfig.EffectPermissions(engine.Config, engine.mcp))
+	system, toolTokens := budgetTestPrompt(engine, s, options)
 	fixed := contextpack.EstimateMessages(system) + contextpack.PerMessageOverhead
-	input := strings.Repeat("x", int(4*(usable-contextpack.EstimateTools(planDefs)-fixed)))
+	input := strings.Repeat("x", int(4*(usable-toolTokens-fixed)))
 	if _, err := engine.Run(t.Context(), s.ID, input, options); err != nil || calls != 4 {
 		t.Fatalf("plan Run at the exact budget = %v, total calls = %d", err, calls)
 	}

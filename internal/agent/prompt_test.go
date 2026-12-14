@@ -291,7 +291,9 @@ func TestSkillCatalogBudgetUsesUncalibratedInputAfterTools(t *testing.T) {
 func TestRunSkillPromptBudget(t *testing.T) {
 	const body = "Body of the omitted skill."
 	var request providerapi.CompletionRequest
+	calls := 0
 	b := runBinding(runTestProvider{stream: func(_ context.Context, req providerapi.CompletionRequest, handle providerapi.StreamHandler) error {
+		calls++
 		request = req
 		return respond(handle, "done")
 	}})
@@ -301,38 +303,58 @@ func TestRunSkillPromptBudget(t *testing.T) {
 	root := filepath.Join(engine.ConfigDir, "skills")
 	writePromptSkill(t, root, "a-large", strings.Repeat("查", 1025), "Large body")
 	writePromptSkill(t, root, "z-small", "short", body)
-	toolTokens := compactionTestToolTokens(engine, s)
+	catalog, _ := engine.Skills(s.Workspace)
+	system, toolTokens := budgetTestPrompt(engine, s, RunOptions{})
+	requestTokens := contextpack.EstimateMessages(system) + contextpack.EstimateMessage(providerapi.Message{Role: providerapi.RoleUser, Content: "start"})
 
 	const omittedOnly = "\n\n" + skillPromptOmitted
 	noticeTokens := contextpack.EstimateText(omittedOnly)
 	for _, test := range []struct {
-		name       string
-		known      bool
-		budget     int64
-		wantPrompt string
+		name          string
+		messageTokens int64
+		wantBudget    int64
+		wantPrompt    string
+		reject        bool
 	}{
-		{name: "unknown window", wantPrompt: omittedOnly},
-		{name: "small window fits notice", known: true, budget: noticeTokens, wantPrompt: omittedOnly},
-		{name: "small window cannot fit notice", known: true, budget: noticeTokens - 1},
+		{name: "unknown window", wantBudget: maxSkillPromptTokens, wantPrompt: omittedOnly},
+		{name: "known window fits request exactly", messageTokens: requestTokens, wantBudget: requestTokens / 8, wantPrompt: omittedOnly},
+		{name: "small window fits notice", messageTokens: 8*noticeTokens + 7, wantBudget: noticeTokens, wantPrompt: omittedOnly, reject: true},
+		{name: "small window cannot fit notice", messageTokens: 8*(noticeTokens-1) + 7, wantBudget: noticeTokens - 1, reject: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			model := b
-			if test.known {
-				usable := toolTokens + 8*test.budget + 7
+			if test.messageTokens > 0 {
+				usable := toolTokens + test.messageTokens
 				model.config.ContextWindow = model.config.MaxTokens + usable + min(1024, usable/3)
+			}
+			// The catalog can fit its notice even when the full turn cannot fit.
+			window := contextpack.UsableWindow(model.config.ContextWindow, model.config.MaxTokens, 0)
+			budget := skillCatalogBudget(window, toolTokens)
+			if got := skillPrompt(catalog, budget); budget != test.wantBudget || got != test.wantPrompt {
+				t.Fatalf("skill allowance and prompt = %d, %q, want %d, %q", budget, got, test.wantBudget, test.wantPrompt)
 			}
 			engine.providers[s.Model] = model
 			current, err := engine.NewSession(t.Context(), s.Mode, s.Model)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if got, err := engine.Run(t.Context(), current.ID, "start", RunOptions{}); err != nil || got != "done" {
-				t.Fatalf("Run = %q, %v", got, err)
+			calls = 0
+			got, err := engine.Run(t.Context(), current.ID, "start", RunOptions{})
+			if test.reject {
+				if err == nil || !strings.Contains(err.Error(), "current turn exceeds") || got != "" || calls != 0 {
+					t.Fatalf("oversized Run = %q, %v, provider calls = %d", got, err, calls)
+				}
+				return
+			}
+			if err != nil || got != "done" || calls != 1 {
+				t.Fatalf("Run = %q, %v, provider calls = %d", got, err, calls)
+			}
+			if window.Known && contextpack.EstimateMessages(request.Messages)+contextpack.EstimateTools(request.Tools) != window.Tokens {
+				t.Fatal("request did not exactly fill the available input window")
 			}
 			stable := request.Messages[0].Content
 			if strings.Contains(stable, "a-large") || strings.Contains(stable, "z-small") ||
-				(test.wantPrompt == "" && strings.Contains(stable, skillPromptOmitted)) ||
-				(test.wantPrompt != "" && !strings.HasSuffix(stable, test.wantPrompt)) {
+				!strings.HasSuffix(stable, test.wantPrompt) {
 				t.Fatalf("stable prompt contains the wrong skill directory: %q", stable)
 			}
 			for _, name := range []string{"skills_list", "skill_view"} {
@@ -343,7 +365,6 @@ func TestRunSkillPromptBudget(t *testing.T) {
 		})
 	}
 
-	catalog, _ := engine.Skills(s.Workspace)
 	registry := engine.registry(s, RunOptions{}, catalog, nil)
 	env := tools.Env{Workspace: s.Workspace, SessionID: s.ID}
 	list, err := registry.Execute(t.Context(), env, "skills_list", json.RawMessage(`{}`))

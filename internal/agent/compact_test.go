@@ -15,10 +15,8 @@ import (
 	"time"
 
 	"github.com/yyZe0122/starscode/v2/internal/contextpack"
-	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
 	"github.com/yyZe0122/starscode/v2/internal/session"
-	"github.com/yyZe0122/starscode/v2/internal/tools"
 	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
@@ -735,10 +733,9 @@ func TestRunAutomaticCompactionUsesStrictCalibratedThresholdAndTail(t *testing.T
 				return summaryResponse("new summary"), nil
 			}}, 8192, 2048)
 			engine.recordPromptUsage(calibrationKey{b.config.ProviderID, b.config.ModelID, requestMain}, 100, providerapi.Usage{InputTokens: 150})
-			messageBudget := 4096 - compactionTestToolTokens(engine, s) // 6144 / 1.5 minus tools.
+			system, toolTokens := budgetTestPrompt(engine, s, RunOptions{})
+			messageBudget := 4096 - toolTokens // 6144 / 1.5 minus tools.
 			current := strings.Repeat("x", int(4*(messageBudget/3+1-contextpack.PerMessageOverhead)))
-			catalog, _ := engine.Skills(s.Workspace)
-			system = systemMessages(s, catalog, 0, &driver.RuleBundle{}, providerconfig.EffectPermissions(engine.Config, engine.mcp))
 			fixed := contextpack.EstimateMessages(system) + contextpack.EstimateMessages([]providerapi.Message{
 				{Role: providerapi.RoleUser},
 				{Role: providerapi.RoleAssistant, Content: oldAnswer},
@@ -776,7 +773,8 @@ func TestRunRejectsOversizedContextAfterCompaction(t *testing.T) {
 			}})
 			engine, s := newMemoryTestEngine(t, b)
 			engine.Config.Compaction, engine.Config.MaxIterations = nil, 3
-			budget := 6144 - compactionTestToolTokens(engine, s)
+			_, toolTokens := budgetTestPrompt(engine, s, RunOptions{})
+			budget := 6144 - toolTokens
 			inputTokens, wantStreams := budget, 0
 			summary := "short summary"
 			if reactive {
@@ -826,7 +824,8 @@ func TestRunPacksOldContextAfterPreventiveCompactionFails(t *testing.T) {
 			s = seedCompactionSummary(t, engine, s, "old summary", oldCompactionReplay())
 			appendTestMessage(t, engine, s.ID, providerapi.Message{Role: providerapi.RoleUser, Content: strings.Repeat("old ", 650)})
 			appendTestMessage(t, engine, s.ID, providerapi.Message{Role: providerapi.RoleAssistant, Content: "earlier reply"})
-			window := contextpack.UsableWindow(b.config.ContextWindow, b.config.MaxTokens, 0).Tokens - compactionTestToolTokens(engine, s)
+			_, toolTokens := budgetTestPrompt(engine, s, RunOptions{})
+			window := contextpack.UsableWindow(b.config.ContextWindow, b.config.MaxTokens, 0).Tokens - toolTokens
 			input := strings.Repeat("now ", int(window*3/4))
 			if test.overBudget {
 				input = strings.Repeat("now ", int(window+1))
@@ -848,12 +847,6 @@ func TestRunPacksOldContextAfterPreventiveCompactionFails(t *testing.T) {
 			assertCompactionState(t, readCompactionSession(t, engine, s.ID), s)
 		})
 	}
-}
-
-func compactionTestToolTokens(engine *Engine, s session.Session) int64 {
-	catalog, _ := engine.Skills(s.Workspace)
-	defs := engine.registry(s, RunOptions{}, catalog, nil).Definitions(tools.Env{Workspace: s.Workspace, SessionID: s.ID})
-	return contextpack.EstimateTools(defs)
 }
 
 func oldCompactionReplay() *providerapi.Replay {
