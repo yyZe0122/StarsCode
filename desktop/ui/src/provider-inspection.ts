@@ -1,3 +1,4 @@
+import { t, locale } from "./i18n";
 import { provider_models_discover, provider_probe } from "./bridge";
 import { localModels, presetFor, presets } from "./model-presets";
 import { element } from "./turn";
@@ -18,86 +19,95 @@ export interface ProviderInspectionOptions {
 }
 
 const reasons: Record<InspectionReason, string> = {
-  config_invalid: "已保存的配置无效",
-  credential_unavailable: "无法读取所引用的凭据",
-  auth_required: "服务要求有效凭据（401）",
-  unsupported: "不支持模型列表接口",
-  unsupported_profile: "不支持此官方产品配置",
-  unsupported_driver: "不支持此后端",
-  executable_missing: "未找到本机程序",
-  executable_unsafe: "程序位置未通过安全检查",
-  executable_unknown: "无法核实程序位置",
-  forbidden: "服务拒绝访问（403）",
-  rate_limited: "请求过于频繁（429）",
-  remote_unavailable: "远端服务不可用",
-  redirect_blocked: "已阻止重定向",
-  response_invalid: "模型列表响应无效",
-  response_too_large: "模型列表响应过大",
-  deadline_exceeded: "检查超时",
+  config_invalid: t("已保存的配置无效", "Invalid saved configuration"),
+  credential_unavailable: t("无法读取所引用的凭据", "Can’t read the referenced credentials"),
+  auth_required: t("服务要求有效凭据（401）", "The service requires valid credentials (401)"),
+  unsupported: t("不支持模型列表接口", "Model list endpoint unsupported"),
+  unsupported_profile: t("不支持此官方产品配置", "Unsupported official product configuration"),
+  unsupported_driver: t("不支持此后端", "Unsupported backend"),
+  executable_missing: t("未找到本机程序", "Local program not found"),
+  executable_unsafe: t("程序位置未通过安全检查", "Program location failed a safety check"),
+  executable_unknown: t("无法核实程序位置", "Can’t verify the program location"),
+  forbidden: t("服务拒绝访问（403）", "Access denied (403)"),
+  rate_limited: t("请求过于频繁（429）", "Too many requests (429)"),
+  remote_unavailable: t("远端服务不可用", "Remote service unavailable"),
+  redirect_blocked: t("已阻止重定向", "Redirect blocked"),
+  response_invalid: t("模型列表响应无效", "Invalid model list response"),
+  response_too_large: t("模型列表响应过大", "Model list response too large"),
+  deadline_exceeded: t("检查超时", "Check timed out"),
 };
 const errors = new Map(Object.entries({
   ...reasons,
-  inspection_busy: "此实例正在检查，或同时检查的项目已达上限，请稍后再试",
-  unknown_provider: "未找到已保存的实例，请核对实例 ID",
-  config_conflict: "配置或凭据已变化，请刷新后重新选择实例",
-  config_io_error: "无法读取配置，请检查文件和访问权限",
-  config_unsafe: "配置文件未通过安全检查",
-  invalid_argument: "请核对实例 ID 和保存版本",
-  unsupported_command: "本次连接不支持这项检查",
-  instance_changed: "本机 Core 已更换，请重新选择实例",
-  not_connected: "本机 Core 未连接",
-  closed: "连接已关闭",
-  transport_error: "检查连接中断",
-  core_closing: "本机 Core 正在关闭",
-  cancelled: "已取消",
-  protocol_error: "检查请求或回执未通过校验",
-  invalid_result: "检查回执无效",
+  inspection_busy: t("此实例正在检查，或同时检查的项目已达上限，请稍后再试",
+    "A check is in progress or the concurrency limit has been reached. Try again later"),
+  unknown_provider: t("未找到已保存的实例，请核对实例 ID", "Saved instance not found. Check the instance ID"),
+  config_conflict: t("配置或凭据已变化，请刷新后重新选择实例",
+    "Configuration or credentials changed. Refresh and select the instance again"),
+  config_io_error: t("无法读取配置，请检查文件和访问权限",
+    "Can’t read the configuration. Check the file and permissions"),
+  config_unsafe: t("配置文件未通过安全检查", "Configuration file failed a safety check"),
+  invalid_argument: t("请核对实例 ID 和保存版本", "Check the instance ID and saved version"),
+  unsupported_command: t("本次连接不支持这项检查", "This connection doesn’t support this check"),
+  instance_changed: t("本机 Core 已更换，请重新选择实例",
+    "The local Core changed. Select the instance again"),
+  not_connected: t("本机 Core 未连接", "Not connected to the local Core"),
+  closed: t("连接已关闭", "Connection closed"),
+  transport_error: t("检查连接中断", "Check connection interrupted"),
+  core_closing: t("本机 Core 正在关闭", "Local Core shutting down"),
+  cancelled: t("已取消", "Canceled"),
+  protocol_error: t("检查请求或回执未通过校验", "Check request or response failed validation"),
+  invalid_result: t("检查回执无效", "Invalid check response"),
 }));
 
 export function inspectionProblem(error: unknown) {
   const failure = error as BridgeError | null;
-  const message = errors.get(failure?.code ?? "") ?? "未能取得检查结果";
+  const message = errors.get(failure?.code ?? "") ?? t("未能取得检查结果", "Couldn’t get the check results");
   const id = failure?.request_id;
-  return message + (id && /^[A-Za-z0-9_.:-]{1,64}$/.test(id) ? "\n请求 ID  " + id : "");
+  return message + (id && /^[A-Za-z0-9_.:-]{1,64}$/.test(id) ? t("\n请求 ID  ", "\nRequest ID  ") + id : "");
 }
 
 function localTime(at: string) {
-  return new Date(at).toLocaleString("zh-CN", { hour12: false });
+  return new Date(at).toLocaleString(locale, { hour12: false });
 }
 
 function observations(report: ProviderProbeReport) {
   const list = element("dl");
-  const states = { ok: "通过", failed: "失败", unknown: "未知", unsupported: "不支持" };
+  const states = { ok: t("通过", "Passed"), failed: t("失败", "Failed"), unknown: t("未知", "Unknown"), unsupported: t("不支持", "Unsupported") };
   for (const [label, item] of [
-    ["配置", report.config], ["程序位置", report.executable], ["网络", report.network], ["认证", report.auth],
+    [t("配置", "Configuration"), report.config], [t("程序位置", "Program location"), report.executable],
+    [t("网络", "Network"), report.network], [t("认证", "Authentication"), report.auth],
   ] as const) {
     const row = element("dd");
     row.append(element("strong", states[item.state], item.state));
     if (item.reason) row.append(element("span", reasons[item.reason]));
-    row.append(item.checked_at === null ? element("span", "未执行") : element("time", localTime(item.checked_at)));
+    row.append(item.checked_at === null ? element("span", t("未执行", "Not run")) : element("time", localTime(item.checked_at)));
     list.append(element("dt", label), row);
   }
   return list;
 }
 
 export function discoverySummary({ state, ids, reason }: ProviderModelsDiscoverReport | PresetModelsDiscoverReport) {
-  const summary = state === "unsupported" ? "此实例不支持模型发现"
-    : state === "truncated" ? `列表已截断，本次返回 ${ids.length} 个候选`
-    : ids.length ? `列表完整，共 ${ids.length} 个候选` : "列表完整，没有候选模型";
+  const count = ids.length.toLocaleString(locale);
+  const summary = state === "unsupported" ? t("此实例不支持模型发现", "This instance doesn’t support model discovery")
+    : state === "truncated" ? (locale === "zh-CN"
+      ? `列表已截断，本次返回 ${count} 个候选`
+      : `List truncated · ${count} returned`)
+    : ids.length ? (locale === "zh-CN" ? `列表完整，共 ${count} 个候选` : `Complete list · ${count} returned`)
+    : t("列表完整，没有候选模型", "Complete list · No candidates");
   return reason ? summary + " · " + reasons[reason] : summary;
 }
 
-const labels = { local: "本机检查", remote: "联网检查（列表首页）", discover: "联网发现模型" };
+const labels = { local: t("本机检查", "Check locally"), remote: t("联网检查（列表首页）", "Check online (first page)"), discover: t("联网发现模型", "Discover models online") };
 
 export function createProviderInspection({
   ack, provider_id, expected_revision, current, onSelect, provider, discover: entered,
 }: ProviderInspectionOptions): { element: HTMLElement; dispose(): void } {
   const root = element("section", "", "provider-inspection");
-  const heading = element("h3", "检查已保存的实例 · ");
+  const heading = element("h3", t("检查已保存的实例 · ", "Check saved instance · "));
   heading.append(element("bdi", provider_id));
   const actions = element("div", "", "line");
   actions.setAttribute("role", "group");
-  actions.setAttribute("aria-label", "已保存的实例 " + provider_id);
+  actions.setAttribute("aria-label", t("已保存的实例 ", "Saved instance ") + provider_id);
   const status = element("p", "", "setup-hint");
   status.setAttribute("role", "status");
   const result = element("div");
@@ -128,7 +138,8 @@ export function createProviderInspection({
 
   function candidates(container: HTMLElement, ids: readonly string[], revision: string, title: string) {
     const select = manage ? onSelect : undefined;
-    const hint = select ? "选择后可核对设置，另点「保存模型」才会写入。" : "本次仅供查看。";
+    const hint = select ? t("选择后可核对设置，另点「保存模型」才会写入。",
+      "Review the settings after selecting a model. Only Save model writes changes.") : t("本次仅供查看。", "View only.");
     const list = element("ul");
     list.setAttribute("aria-label", title);
     if (!select) list.tabIndex = 0;
@@ -147,7 +158,7 @@ export function createProviderInspection({
           select(id, revision);
         });
         edit.className = "quiet";
-        edit.append(key, element("span", "选择"));
+        edit.append(key, element("span", t("选择", "Select")));
         row.append(edit);
       } else row.append(key);
       list.append(row);
@@ -155,9 +166,9 @@ export function createProviderInspection({
     container.append(element("h3", title), element("p", hint, "setup-hint"), list);
   }
 
-  const cancel = button("取消本次检查", () => {
+  const cancel = button(t("取消本次检查", "Cancel this check"), () => {
     if (!pending || pending.signal.aborted) return;
-    status.textContent = "正在取消本次检查…";
+    status.textContent = t("正在取消本次检查…", "Canceling this check…");
     cancel.setAttribute("aria-disabled", "true");
     pending.abort();
   });
@@ -174,7 +185,7 @@ export function createProviderInspection({
     const name = labels[action];
     result.replaceChildren();
     status.classList.remove("warning");
-    status.textContent = `正在${name}…`;
+    status.textContent = (locale === "zh-CN" ? `正在${name}…` : `${name}…`);
     cancel.hidden = false;
     if (document.activeElement === trigger) cancel.focus();
     for (const control of controls) control.disabled = true;
@@ -186,10 +197,10 @@ export function createProviderInspection({
       status.textContent = `${name} · ${localTime(report.checked_at)}`;
       if ("ids" in report) {
         status.textContent += " · " + discoverySummary(report);
-        if (report.ids.length) candidates(result, report.ids, report.saved_revision, "远端账号列表");
+        if (report.ids.length) candidates(result, report.ids, report.saved_revision, t("远端账号列表", "Remote account models"));
       } else {
         result.append(observations(report));
-        if (action === "remote") result.append(element("p", "网络可达不代表认证通过。", "setup-hint"));
+        if (action === "remote") result.append(element("p", t("网络可达不代表认证通过。", "Network access doesn’t confirm authentication."), "setup-hint"));
       }
     } catch (error) {
       if (!call.current() || controller.signal.aborted) return;
@@ -198,7 +209,7 @@ export function createProviderInspection({
     } finally {
       if (automatic) document.removeEventListener("visibilitychange", onHide);
       pending = undefined;
-      if (controller.signal.aborted) status.textContent = "已取消本次检查。";
+      if (controller.signal.aborted) status.textContent = t("已取消本次检查。", "Check canceled.");
       for (const control of controls) control.disabled = false;
       if (live() && document.activeElement === cancel) trigger.focus();
       cancel.hidden = true;
@@ -209,7 +220,8 @@ export function createProviderInspection({
   root.hidden = (!probe && !discover && !suggestions.length) || ack.major !== 1 || ack.minor !== 7;
   root.append(heading);
   if (manage && !expected_revision?.trim()) {
-    root.append(element("p", "请刷新设置并重新选择已保存的实例。", "setup-hint"));
+    root.append(element("p", t("请刷新设置并重新选择已保存的实例。",
+      "Refresh settings and select a saved instance again."), "setup-hint"));
   } else {
     if (probe) {
       controls.push(button(labels.local, node => void run("local", node)));
@@ -218,13 +230,16 @@ export function createProviderInspection({
     const fetchModels = button(labels.discover, node => void run("discover", node));
     if (discover) controls.push(fetchModels);
     actions.append(...controls, cancel);
-    const hint = provider?.driver ? "官方程序只检查本机声明和程序位置，不查询登录账号。"
-      : "联网时仅使用已保存的 HTTP 配置和凭据读取列表，不发起推理请求。";
+    const hint = provider?.driver ? t("官方程序只检查本机声明和程序位置，不查询登录账号。",
+      "Official program checks inspect only the local declaration and program location. They don’t query the signed-in account.")
+      : t("联网时仅使用已保存的 HTTP 配置和凭据读取列表，不发起推理请求。",
+        "Online checks only use saved HTTP settings and credentials to read the list. No inference request is sent.");
     if (preset) root.append(element("p", presets[preset].name + " · " + presets[preset].baseURL, "setup-hint"));
-    root.append(element("p", hint + "候选不代表账号权限、模型能力或限额。", "setup-hint"), actions, status, result);
+    root.append(element("p", hint + t("候选不代表账号权限、模型能力或限额。",
+      " Candidates don’t guarantee account access, capabilities or limits."), "setup-hint"), actions, status, result);
     if (suggestions.length && expected_revision) {
       const local = element("div");
-      candidates(local, suggestions, expected_revision, "离线建议 · 内置目录");
+      candidates(local, suggestions, expected_revision, t("离线建议 · 内置目录", "Offline suggestions · Built-in catalog"));
       root.append(local);
     }
     if (entered && manage && discover && expected_revision && preset && hasCredential) {

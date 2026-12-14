@@ -1,3 +1,4 @@
+import { t } from "./i18n";
 import { element } from "./turn";
 import type { WorkflowEdge, WorkflowLayout, WorkflowNode, WorkflowV1 } from "./types";
 import type { WorkflowDraft } from "./workflow-draft";
@@ -74,10 +75,12 @@ export function createWorkflowCanvas(draft: WorkflowDraft, options: CanvasOption
   const viewport = element("div", "", "workflow-canvas");
   viewport.tabIndex = 0;
   viewport.setAttribute("role", "region");
-  viewport.setAttribute("aria-label", "群星系统画布。选中节点后拖动或按方向键移动，按住 Shift 微调。");
+  viewport.setAttribute("aria-label", t("群星系统画布。选中节点后拖动或按方向键移动，按住 Shift 微调。",
+    "Workflow canvas. Select a node, then drag it or use the arrow keys to move it. Hold Shift for smaller steps."));
   const board = element("div", "", "workflow-board");
   const lines = svg("svg", { "aria-hidden": "true" });
-  const empty = element("p", "在节点属性中添加恒星和行星，再用连线指定委派与依赖。", "workflow-canvas-empty");
+  const empty = element("p", t("在节点属性中添加恒星和行星，再用连线指定委派与依赖。",
+    "Add a star and planets in Node properties, then connect them to define delegation and dependencies."), "workflow-canvas-empty");
   board.append(lines);
   viewport.append(empty, board);
   const cards = new Map<WorkflowNode, HTMLButtonElement>();
@@ -249,11 +252,11 @@ export function createWorkflowCanvas(draft: WorkflowDraft, options: CanvasOption
       const { x, y } = positions.get(node)!;
       const valid = nodes.has(node.node_id);
       const terminal = valid && graph.terminal_ids.includes(node.node_id);
-      const title = "#" + (index + 1) + " " + nodeKinds[node.kind] + (terminal ? " · 终点" : "");
-      const role = node.kind === "human_gate" ? "人工审阅" : node.profile_ref?.profile_id ?? "未绑定";
-      const hint = valid ? role : "请核对节点 ID";
-      card.title = [title, node.node_id, hint, (node.layout ? "位置" : "自动") + " (" + x + ", " + y + ")"].join(" · ");
-      card.replaceChildren(element("span", title), element("strong", node.node_id || "未命名"), element("span", hint));
+      const title = "#" + (index + 1) + " " + nodeKinds[node.kind] + (terminal ? t(" · 终点", " · Terminal") : "");
+      const role = node.kind === "human_gate" ? t("人工审阅", "Human review") : node.profile_ref?.profile_id ?? t("未绑定", "Unbound");
+      const hint = valid ? role : t("请核对节点 ID", "Check the node ID");
+      card.title = [title, node.node_id, hint, (node.layout ? t("位置", "Position") : t("自动", "Automatic")) + " (" + x + ", " + y + ")"].join(" · ");
+      card.replaceChildren(element("span", title), element("strong", node.node_id || t("未命名", "Untitled")), element("span", hint));
       place(node, card);
     });
     draw();

@@ -1,3 +1,4 @@
+import { t, locale } from "./i18n";
 import { workflow_get, workflow_preflight, workflows_list } from "./bridge";
 import type { ThreadSession } from "./session";
 import { element } from "./turn";
@@ -56,13 +57,13 @@ export function createWorkflows(session: ThreadSession, extra: WorkflowDetailAct
   const list = byId("workflows-list");
   const detail = byId("workflow-detail");
   const refreshButton = byId<HTMLButtonElement>("workflows-refresh");
-  const create = element("button", "新建", "quiet");
+  const create = element("button", t("新建", "Create"), "quiet");
   refreshButton.before(create);
   const notice = element("div", "", "line workflow-notice");
   const message = element("p");
   message.setAttribute("role", "status");
   message.tabIndex = 0;
-  const resume = element("button", "查看操作");
+  const resume = element("button", t("查看操作", "View action"));
   notice.append(message, resume);
   notice.hidden = true;
   context.after(notice);
@@ -150,8 +151,8 @@ export function createWorkflows(session: ThreadSession, extra: WorkflowDetailAct
   function actions(item: WorkflowSelection, view: ReturnType<typeof workflowDetail>, check?: WorkflowCheck) {
     if (!supports("workflows_manage")) return;
     if (!item.scope) {
-      const layer = { global: "全局", workspace: "工作区", project: "项目" }[item.ref.scope];
-      view.hint.after(element("p", `切到「${layer}」可编辑或撤下此版本。`, "workflow-muted"));
+      const layer = { global: t("全局", "Global"), workspace: t("工作区", "Workspace"), project: t("项目", "Project") }[item.ref.scope];
+      view.hint.after(element("p", (locale === "zh-CN" ? `切到「${layer}」可编辑或撤下此版本。` : `Switch to “${layer}” to edit or remove this version.`), "workflow-muted"));
       return;
     }
     const bar = element("div", "", "line workflow-actions");
@@ -161,10 +162,10 @@ export function createWorkflows(session: ThreadSession, extra: WorkflowDetailAct
       button.onclick = () => manage(action, button, item, check);
       bar.append(button);
     }
-    add("save", "编辑");
-    if (item.saved.workflow.state === "active") add("archive", "归档…");
-    else add("restore", "恢复…");
-    add("delete", "永久删除…");
+    add("save", t("编辑", "Edit"));
+    if (item.saved.workflow.state === "active") add("archive", t("归档…", "Archive…"));
+    else add("restore", t("恢复…", "Restore…"));
+    add("delete", t("永久删除…", "Delete permanently…"));
     view.hint.after(bar);
   }
 
@@ -181,7 +182,7 @@ export function createWorkflows(session: ThreadSession, extra: WorkflowDetailAct
   function unavailable(error: unknown) {
     reset();
     const lostFocus = detail !== document.activeElement && detail.contains(document.activeElement);
-    const reload = element("button", "刷新目录");
+    const reload = element("button", t("刷新目录", "Refresh catalog"));
     reload.onclick = refresh;
     detail.replaceChildren(workflowProblem(error), reload);
     detail.scrollTop = 0;
@@ -191,25 +192,30 @@ export function createWorkflows(session: ThreadSession, extra: WorkflowDetailAct
   function preview(item: WorkflowSelection, row: WorkflowSummary, view: ReturnType<typeof workflowDetail>) {
     const { workspace, ref: workflow_ref } = item;
     const { hint, actions, output } = view;
-    hint.textContent = row.state === "archived" ? "已归档的群星系统不能预检。"
-      : row.shadowed_by ? "此版本已被遮蔽，请从有效列表重选。"
-      : !workspace ? "请先打开项目，再预检有效版本。"
-      : !supports("workflows_use") ? "本次连接不支持群星系统预检。" : "";
-    if (hint.textContent) return;
-    hint.textContent = "仅检查当前项目已保存的有效版本，不启动任务。实际准入以运行时为准。";
-    const check = element("button", "预检", "primary");
+    const unavailable = row.state === "archived" ? t("已归档的群星系统不能预检。", "Archived workflows cannot run preflight.")
+      : row.shadowed_by ? t("此版本已被遮蔽，请从有效列表重选。",
+        "Another version overrides this one. Select it again from the Effective list.")
+      : !workspace ? t("请先打开项目，再预检有效版本。", "Open a project before running preflight on the effective version.")
+      : !supports("workflows_use") ? t("本次连接不支持群星系统预检。", "This connection does not support workflow preflight.") : undefined;
+    if (unavailable !== undefined) {
+      hint.textContent = unavailable;
+      return;
+    }
+    hint.textContent = t("仅检查当前项目已保存的有效版本，不启动任务。实际准入以运行时为准。",
+      "Checks only the saved effective version for this project. No task will start. Core checks eligibility at runtime.");
+    const check = element("button", t("预检", "Preflight"), "primary");
     actions.append(check);
     output.className = "workflow-preview";
     const run: WorkflowCheck = async (valid, destination, locate, diagnostic, expired) => {
       const current = () => valid() && item.current() && supports("workflows_use");
       if (!current()) return;
-      destination.textContent = "正在核对有效版本…";
+      destination.textContent = t("正在核对有效版本…", "Checking the effective version…");
       let verified = false;
       try {
         const saved = await item.effective();
         if (!current() || session.connection.status !== "connected") return;
         verified = true;
-        destination.textContent = "正在逐节点预检…";
+        destination.textContent = t("正在逐节点预检…", "Running preflight on each node…");
         const result = await workflow_preflight({
           ack: session.connection.negotiated, params: { workspace, workflow_ref },
           expected_node_ids: saved.workflow.nodes.map(n => n.node_id),
@@ -240,7 +246,7 @@ export function createWorkflows(session: ThreadSession, extra: WorkflowDetailAct
     list.querySelector("[aria-current]")?.removeAttribute("aria-current");
     button.setAttribute("aria-current", "true");
     panel.classList.add("inspecting");
-    detail.replaceChildren(element("p", "正在读取群星系统…", "workflow-muted"));
+    detail.replaceChildren(element("p", t("正在读取群星系统…", "Loading workflow…"), "workflow-muted"));
     detail.scrollTop = 0;
     detail.focus();
     try {
@@ -269,7 +275,7 @@ export function createWorkflows(session: ThreadSession, extra: WorkflowDetailAct
         const d = saved.diagnostic;
         if (!d || d.field !== row.diagnostic.field || d.reason !== row.diagnostic.reason
             || d.node_id !== row.diagnostic.node_id || d.edge_id !== row.diagnostic.edge_id) {
-          view.output.textContent = "目录中的诊断已变化，请核对当前详情。";
+          view.output.textContent = t("目录中的诊断已变化，请核对当前详情。", "The catalog diagnostic changed. Check the current details.");
         } else if (document.activeElement === detail) selected.locate(d);
       }
     } catch (error) {
@@ -300,12 +306,16 @@ export function createWorkflows(session: ThreadSession, extra: WorkflowDetailAct
     row?.removeAttribute("aria-current");
     detail.scrollTop = 0;
     context.classList.toggle("warning", scope === "project");
-    context.textContent = !workspace ? "打开项目后可查看工作区、项目和有效版本，并预检群星系统。"
-      : scope === "project" ? "项目群星系统可随 Git 分享，请勿包含凭据或宿主配置。覆盖同名活动图只能改显示名、布局或降低预算。"
-      : !scope && supports("workflows_manage") ? "切到全局、工作区或项目，可新建或编辑该层的群星系统。" : "";
-    const help = scope ? "可查看此层的归档、被遮蔽或失效版本。"
-      : "同一 ID 依次取项目、工作区、全局中首个已启用的版本。";
-    detail.replaceChildren(element("h3", "选择群星系统查看详情"), element("p", help, "workflow-muted"));
+    context.textContent = !workspace ? t("打开项目后可查看工作区、项目和有效版本，并预检群星系统。",
+      "Open a project to see workspace, project and effective versions and run workflow preflight.")
+      : scope === "project" ? t("项目群星系统可随 Git 分享，请勿包含凭据或宿主配置。覆盖同名活动图只能改显示名、布局或降低预算。",
+        "Project workflows can be shared via Git. Omit credentials and host settings. When overriding an active workflow with the same ID, you may only change its display name or layout, or lower its limits.")
+      : !scope && supports("workflows_manage") ? t("切到全局、工作区或项目，可新建或编辑该层的群星系统。",
+        "Switch to Global, Workspace or Project to create or edit workflows in that scope.") : "";
+    const help = scope ? t("可查看此层的归档、被遮蔽或失效版本。", "View archived, overridden or invalid versions in this scope.")
+      : t("同一 ID 依次取项目、工作区、全局中首个已启用的版本。",
+        "For each ID, the first active version wins in this order · Project, Workspace, Global.");
+    detail.replaceChildren(element("h3", t("选择群星系统查看详情", "Choose a workflow to see details")), element("p", help, "workflow-muted"));
     return row;
   }
 
@@ -325,30 +335,34 @@ export function createWorkflows(session: ThreadSession, extra: WorkflowDetailAct
     prev.disabled = next.disabled = true;
     after = undefined;
     if (!readable) {
-      page.textContent = "目录不可用";
-      detail.textContent = supports("workflows_manage") ? "本次连接只能新建，不能读取或修改已有群星系统。" : entry.title;
+      page.textContent = t("目录不可用", "Catalog unavailable");
+      detail.textContent = supports("workflows_manage") ? t("本次连接只能新建，不能读取或修改已有群星系统。",
+        "This connection can create workflows only. It cannot read or edit existing workflows.") : entry.title;
       list.append(element("li", detail.textContent, "workflow-muted"));
       return;
     }
-    page.textContent = "正在读取…";
+    page.textContent = t("正在读取…", "Loading…");
     try {
       const params = target(workspace, scope);
       if (cursors.length) params.after_id = cursors[cursors.length - 1];
       const result = await workflows_list({ params });
       if (!current()) return;
-      page.textContent = `第 ${cursors.length + 1} 页 · ${result.workflows.length} 项`;
+      page.textContent = (locale === "zh-CN"
+        ? `第 ${cursors.length + 1} 页 · ${result.workflows.length} 项`
+        : `Page ${cursors.length + 1} · Items ${result.workflows.length}`);
       list.append(...result.workflows.map(rowItem));
       if (!result.workflows.length) {
-        list.append(element("li", "本页没有群星系统。", "workflow-muted"));
-        detail.replaceChildren(element("h3", "创建群星系统"),
-          element("p", "先在「恒星与行星」准备模板，再到画布连接节点、选择模型，保存后可在项目中预检和启动。", "workflow-muted"));
+        list.append(element("li", t("本页没有群星系统。", "No workflows on this page."), "workflow-muted"));
+        detail.replaceChildren(element("h3", t("创建群星系统", "Create workflow")),
+          element("p", t("先在「恒星与行星」准备模板，再到画布连接节点、选择模型，保存后可在项目中预检和启动。",
+            "Prepare templates in Stars and planets, then connect nodes and choose models on the canvas. Save to run preflight and start the workflow in a project."), "workflow-muted"));
       }
       if (result.truncated) after = result.next_after_id;
       next.disabled = !result.truncated;
     } catch (error) {
       if (!current()) return;
-      page.textContent = `第 ${cursors.length + 1} 页读取失败`;
-      const retry = element("button", "重试本页");
+      page.textContent = (locale === "zh-CN" ? `第 ${cursors.length + 1} 页读取失败` : `Could not load page ${cursors.length + 1}`);
+      const retry = element("button", t("重试本页", "Retry this page"));
       retry.onclick = () => void load();
       const item = element("li");
       item.append(workflowProblem(error), retry);
@@ -363,7 +377,7 @@ export function createWorkflows(session: ThreadSession, extra: WorkflowDetailAct
   }
 
   function begin() {
-    path.textContent = path.title = workspace || "未打开项目";
+    path.textContent = path.title = workspace || t("未打开项目", "No project open");
     scope = workspace && supports("workflows_read") ? undefined : "global";
     scopes.forEach(input => {
       input.disabled = (!workspace && input.value !== "global") || (!supports("workflows_read")
@@ -420,8 +434,8 @@ export function createWorkflows(session: ThreadSession, extra: WorkflowDetailAct
     connection = session.connection;
     workspace = session.workspace;
     controls();
-    settingsEntry.title = entry.title = connection.status !== "connected" ? "请先连接本机 Core。"
-      : !supports("workflows_read") && !supports("workflows_manage") ? "本次连接不支持群星系统目录或管理。" : "群星系统模板";
+    settingsEntry.title = entry.title = connection.status !== "connected" ? t("请先连接本机 Core。", "Connect to the local Core first.")
+      : !supports("workflows_read") && !supports("workflows_manage") ? t("本次连接不支持群星系统目录或管理。", "This connection cannot browse or manage workflows.") : t("群星系统模板", "Workflow templates");
     if (!panel.hidden) begin();
     else management?.update();
   }

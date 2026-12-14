@@ -1,3 +1,4 @@
+import { t, locale } from "./i18n";
 import { candidateNotice } from "./candidate-notice";
 import { modelFallbackNotice } from "./history";
 import { readText } from "./history-input";
@@ -11,12 +12,12 @@ export type Invocation = LineageEntry & { run_id: string };
 
 const encoder = new TextEncoder();
 const reasons = {
-  cancel_run: "取消整轮",
-  core_closing: "Core 关闭",
-  cancel_subtree: "取消子树",
-  deadline: "已到截止时间",
-  failed: "执行失败",
-  backend_interrupted: "后端中断",
+  cancel_run: t("取消整轮", "Entire turn cancelled"),
+  core_closing: t("Core 关闭", "Core shutdown"),
+  cancel_subtree: t("取消子树", "Subtree cancelled"),
+  deadline: t("已到截止时间", "Deadline reached"),
+  failed: t("执行失败", "Execution failed"),
+  backend_interrupted: t("后端中断", "Driver interrupted"),
 };
 
 function fold(label: string, body: HTMLElement) {
@@ -29,16 +30,16 @@ function inputRow(
   input: HistoryInput, target: Omit<HistoryInputReadParams, "offset">,
   current: () => boolean, resize: (change: () => void) => void,
 ) {
-  const label = input.kind === "user" ? "用户输入" : "委派指令";
+  const label = input.kind === "user" ? t("用户输入", "User input") : t("委派指令", "Delegation instructions");
   if (input.state !== "recorded" && input.state !== "truncated") {
-    return element("p", label + (input.state === "withheld" ? "受限" : "未记录"), "task-note");
+    return element("p", label + (input.state === "withheld" ? t("受限", " restricted") : t("未记录", " not recorded")), "task-note");
   }
   const { bytes, text } = input;
   if (!Number.isInteger(bytes) || bytes < 1 || bytes > (1 << 20)
     || (bytes <= (8 << 10) ? text === undefined || encoder.encode(text).byteLength !== bytes : text !== undefined)) {
-    return element("p", label + "校验失败", "task-note error");
+    return element("p", label + t("校验失败", " verification failed"), "task-note error");
   }
-  const title = label + (input.state === "truncated" ? " · 已截断，仅保留开头" : "");
+  const title = label + (input.state === "truncated" ? t(" · 已截断，仅保留开头", " · Truncated, beginning only") : "");
   const body = element("p", text, "task-text");
   if (text !== undefined) {
     const box = element("div", "", "task-input");
@@ -46,7 +47,8 @@ function inputRow(
     return box;
   }
 
-  const details = fold(`${title} · ${bytes.toLocaleString("zh-CN")} 字节`, body);
+  const size = bytes.toLocaleString(locale);
+  const details = fold(t(`${title} · ${size} 字节`, `${title} · ${size} bytes`), body);
   details.className = "task-input";
   let request = 0;
   details.ontoggle = async () => {
@@ -54,12 +56,12 @@ function inputRow(
     const valid = () => request === id && details.open && details.isConnected && current();
     body.textContent = "";
     if (!valid()) return;
-    body.textContent = "正在读取…";
+    body.textContent = t("正在读取…", "Loading…");
     try {
       const full = await readText(target, bytes, valid);
       if (valid() && full !== undefined) resize(() => { body.textContent = full; });
     } catch {
-      if (valid()) resize(() => { body.textContent = "读取失败，请收起后重新展开。"; });
+      if (valid()) resize(() => { body.textContent = t("读取失败，请收起后重新展开。", "Could not load. Collapse and reopen to try again."); });
     }
   };
   return details;
@@ -77,9 +79,9 @@ function eventRow(row: Exclude<TaskHistoryRecord, { input: HistoryInput } | { ch
     case "model_fallback":
       return modelFallbackNotice(row.text);
     case "task_start":
-      return element("p", "开始执行", "task-note");
+      return element("p", t("开始执行", "Started"), "task-note");
     case "task.cancel_requested":
-      return element("p", "已请求取消 · " + reasons[row.reason], "task-note");
+      return element("p", t("已请求取消 · ", "Cancellation requested · ") + reasons[row.reason], "task-note");
     case "task.state":
     case "run.finished":
     case "task_end": {
@@ -107,13 +109,13 @@ export function taskRows(
       const heading = element("div", "", "task-invocation");
       heading.dataset.seq = seq;
       const root = task_id === tree_id;
-      const time = element("time", new Date(row.at).toLocaleString("zh-CN", { hour12: false }));
+      const time = element("time", new Date(row.at).toLocaleString(locale, { hour12: false }));
       time.dateTime = row.at;
-      const only = element("button", root ? "只看这轮" : "只看这次", "quiet");
+      const only = element("button", root ? t("只看这轮", "This turn only") : t("只看这次", "This call only"), "quiet");
       only.dataset.link = "only-" + admission_seq;
       only.onclick = () => visit({ task_id, run_id, admission_seq }, only);
-      heading.append(element("strong", `${root ? "轮次" : "调用"} #${admission_seq}`), only,
-        element("code", run_id), seq === admission_seq ? time : element("span", "接上页"));
+      heading.append(element("strong", `${root ? t("轮次", "Turn") : t("调用", "Call")} #${admission_seq}`), only,
+        element("code", run_id), seq === admission_seq ? time : element("span", t("接上页", "Continued")));
       rows.append(heading);
     }
     if (row.type === "tool_start" || row.type === "tool_progress" || row.type === "tool_end") {
@@ -131,7 +133,7 @@ export function taskRows(
     if (row.type === "thinking" || row.type === "delta") {
       if (!reply || previous?.type !== row.type || previous.run_id !== run_id || previous.admission_seq !== admission_seq) {
         reply = new MarkdownReply();
-        const block = row.type === "thinking" ? fold("思考", reply.body) : reply.body;
+        const block = row.type === "thinking" ? fold(t("思考", "Thinking"), reply.body) : reply.body;
         block.dataset.seq = seq;
         rows.append(block);
       }
@@ -142,7 +144,7 @@ export function taskRows(
     }
     let node: HTMLElement;
     if (row.type === "child.admitted") {
-      const child = element("button", `子任务 #${row.child.admission_seq} ›`, "quiet task-child");
+      const child = element("button", t(`子任务 #${row.child.admission_seq} ›`, `Subtask #${row.child.admission_seq} ›`), "quiet task-child");
       child.dataset.link = "child-" + seq;
       child.append(element("code", row.child.task_id));
       // The outer admission belongs to this page's task, not its child.

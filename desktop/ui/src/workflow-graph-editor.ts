@@ -1,3 +1,4 @@
+import { t } from "./i18n";
 import type { ThreadSession } from "./session";
 import { element } from "./turn";
 import type { WorkflowV1 } from "./types";
@@ -14,12 +15,12 @@ type Panel = "nodes" | "edges";
 export function createWorkflowGraphEditor(draft: WorkflowDraft, session: ThreadSession, current: () => boolean) {
   const { graph } = draft;
   const fields = element("fieldset", "", "workflow-graph-editor");
-  fields.setAttribute("aria-label", "编辑群星系统");
+  fields.setAttribute("aria-label", t("编辑群星系统", "Edit workflow"));
   const toolbar = element("div", "", "workflow-graph-toolbar");
-  const properties = element("button", "节点属性");
+  const properties = element("button", t("节点属性", "Node properties"));
   const links = element("button");
-  const add = element("button", "添加连线");
-  const center = element("button", "定位节点", "quiet");
+  const add = element("button", t("添加连线", "Add edge"));
+  const center = element("button", t("定位节点", "Locate node"), "quiet");
   const problem = element("button", "", "quiet workflow-graph-problem");
   for (const button of [properties, links, add, center, problem]) button.type = "button";
   toolbar.append(properties, links, add, center);
@@ -74,10 +75,12 @@ export function createWorkflowGraphEditor(draft: WorkflowDraft, session: ThreadS
     properties.disabled = links.disabled = editing;
     add.disabled = editing || graph.edges.length >= 256;
     center.disabled = editing || !nodes.selected;
-    links.textContent = "连线 · " + graph.edges.length;
+    links.textContent = t("连线 · ", "Edges · ") + graph.edges.length;
     problem.hidden = editing || !problem.textContent;
-    hint.textContent = editing ? "点选节点设置端点，确认后才更改连线。Esc 取消。"
-      : "点选节点编辑属性。拖动或用方向键移动，Shift 微调。未移动的自动位置不保存。";
+    hint.textContent = editing ? t("点选节点设置端点，确认后才更改连线。Esc 取消。",
+      "Select nodes to set endpoints. Confirm to update the edge. Press Esc to cancel.")
+      : t("点选节点编辑属性。拖动或用方向键移动，Shift 微调。未移动的自动位置不保存。",
+        "Select a node to edit its properties. Drag or use arrow keys to move it. Hold Shift for smaller steps. Automatic positions are saved only after you move them.");
   }
 
   function show(panel?: Panel) {
@@ -154,8 +157,8 @@ export function createWorkflowGraphEditor(draft: WorkflowDraft, session: ThreadS
     canvas.update(nodes.selected);
     edges.update();
     const error: ReturnType<typeof checkConnections> = draft.check() ?? issue();
-    const where = error?.edge ? "连线 #" + (graph.edges.indexOf(error.edge) + 1) + " · "
-      : error?.node ? "节点 #" + (graph.nodes.indexOf(error.node) + 1) + " · " : "";
+    const where = error?.edge ? t("连线 #", "Edge #") + (graph.edges.indexOf(error.edge) + 1) + " · "
+      : error?.node ? t("节点 #", "Node #") + (graph.nodes.indexOf(error.node) + 1) + " · " : "";
     problem.textContent = error ? where + error.message : "";
     controls();
   }

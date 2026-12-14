@@ -1,3 +1,4 @@
+import { t, locale } from "./i18n";
 import { input, label, select } from "./provider-editor";
 import { element } from "./turn";
 import type {
@@ -5,9 +6,9 @@ import type {
 } from "./types";
 import { workflowId, type WorkflowDraft } from "./workflow-draft";
 
-export const edgeKinds = { delegate: "委派", precedes: "前置", artifact: "产物", rework: "返工" };
-export const nodeKinds = { star: "恒星", planet: "行星", human_gate: "人工门" };
-const modalities = { text: "文本", image: "图片", video: "视频" };
+export const edgeKinds = { delegate: t("委派", "Delegation"), precedes: t("前置", "Prerequisite"), artifact: t("产物", "Artifact"), rework: t("返工", "Rework") };
+export const nodeKinds = { star: t("恒星", "Star"), planet: t("行星", "Planet"), human_gate: t("人工门", "Human gate") };
+const modalities = { text: t("文本", "Text"), image: t("图片", "Image"), video: t("视频", "Video") };
 
 // References are by ID, but a physical declaration can contain duplicate
 // rows. Keep every row editable and resolve only unambiguous references.
@@ -57,48 +58,58 @@ function checkEdge(graph: WorkflowV1, nodes: Map<string, WorkflowNode>, edge: Wo
   const fail = (field: WorkflowDiagnosticField, message: string) => ({ edge, field, message });
   const others = graph.edges.filter(e => e !== original);
   const { edge_id, kind, from, to, output_port, input_port, on, max_reworks } = edge;
-  if (!workflowId.test(edge_id)) return fail("edge_id", "ID 须以小写字母开头，只含小写字母、数字、下划线和连字符，最多 64 位。");
-  if (others.some(e => e.edge_id === edge_id)) return fail("edge_id", "连线 ID 重复。");
+  if (!workflowId.test(edge_id)) return fail("edge_id", t("ID 须以小写字母开头，只含小写字母、数字、下划线和连字符，最多 64 位。",
+    "The ID must start with a lowercase letter and contain only lowercase letters, digits, underscores and hyphens (up to 64 characters)."));
+  if (others.some(e => e.edge_id === edge_id)) return fail("edge_id", t("连线 ID 重复。", "Duplicate edge ID."));
   const source = nodes.get(from);
   const target = nodes.get(to);
-  if (!source) return fail("from", "请选择 ID 有效且唯一的起点。");
-  if (!target || source === target || target.kind === "star") return fail("to", "请选择不同于起点、ID 唯一的行星或人工门。");
+  if (!source) return fail("from", t("请选择 ID 有效且唯一的起点。", "Choose a source with a valid, unique ID."));
+  if (!target || source === target || target.kind === "star") return fail("to", t("请选择不同于起点、ID 唯一的行星或人工门。",
+    "Choose a planet or human gate with a unique ID, distinct from the source."));
   if (kind !== "artifact" && (output_port !== undefined || input_port !== undefined)) {
-    return fail("kind", "仅产物连线可设置端口。");
+    return fail("kind", t("仅产物连线可设置端口。", "Only artifact edges can specify ports."));
   }
   if (kind !== "rework" && (on !== undefined || max_reworks !== undefined)) {
-    return fail("kind", "仅返工连线可设置触发条件和额度。");
+    return fail("kind", t("仅返工连线可设置触发条件和额度。", "Only rework edges can have a trigger and limit."));
   }
   if (kind === "delegate") {
-    if (source.kind !== "star") return fail("from", "委派须从恒星发出。");
+    if (source.kind !== "star") return fail("from", t("委派须从恒星发出。", "Delegation must start at the star."));
     if (target.kind !== "planet" || others.some(e => e.kind === "delegate" && e.to === to)) {
-      return fail("to", "只可委派给尚未收到委派的行星。");
+      return fail("to", t("只可委派给尚未收到委派的行星。", "Choose a planet that has not yet received a delegation."));
     }
     return;
   }
   if (kind === "rework") {
-    if (source.kind === "star") return fail("from", "仅行星或人工门可发起返工。");
+    if (source.kind === "star") return fail("from", t("仅行星或人工门可发起返工。", "Only planets and human gates can request rework."));
     if (target.kind !== "planet" || !successors(others, to, nodes).has(from)) {
-      return fail("to", "返工须退回沿前置或产物路径的严格前驱行星。");
+      return fail("to", t("返工须退回沿前置或产物路径的严格前驱行星。",
+        "Rework must go to a planet strictly upstream along prerequisite or artifact edges."));
     }
-    if (others.some(e => e.kind === kind && e.from === from && e.to === to)) return fail("to", "同向返工连线重复。");
-    if (on !== "changes_requested") return fail("on", "返工须由 changes_requested 触发。");
+    if (others.some(e => e.kind === kind && e.from === from && e.to === to)) return fail("to", t("同向返工连线重复。", "A rework edge already connects these nodes in this direction."));
+    if (on !== "changes_requested") return fail("on", t("返工须由 changes_requested 触发。", "Rework must be triggered by changes_requested."));
     const max = graph.limits.max_reworks_per_edge;
     if (!max_reworks || !Number.isInteger(max_reworks) || max_reworks < 1 || max_reworks > max || max_reworks > 8) {
-      return fail("max_reworks", max > 0 ? "返工次数须为 1–" + Math.min(8, max) + " 的整数。" : "请先提高单边返工上限。");
+      if (max > 0) {
+        const ceiling = Math.min(8, max);
+        return fail("max_reworks", locale === "zh-CN"
+          ? `返工次数须为 1–${ceiling} 的整数。`
+          : `The rework limit must be an integer from 1 to ${ceiling}.`);
+      }
+      return fail("max_reworks", t("请先提高单边返工上限。", "Raise the rework limit per edge first."));
     }
     return;
   }
-  if (graph.terminal_ids.includes(from)) return fail("from", "起点已是终点，请先移除对应终点。");
-  if (successors(others, to, nodes).has(from)) return fail("to", "这条连线会形成环。");
+  if (graph.terminal_ids.includes(from)) return fail("from", t("起点已是终点，请先移除对应终点。", "The source is a terminal node. Remove its terminal designation first."));
+  if (successors(others, to, nodes).has(from)) return fail("to", t("这条连线会形成环。", "This edge would create a cycle."));
   if (kind === "artifact") {
     const out = port(source.outputs, output_port);
     const into = port(target.inputs, input_port);
-    if (source.kind === "human_gate" || !out || !workflowId.test(out.type_id)) return fail("output_port", "请选择有效且唯一的输出端口。");
-    if (!into || !workflowId.test(into.type_id)) return fail("input_port", "请选择有效且唯一的输入端口。");
-    if (out.type_id !== into.type_id || out.modality !== into.modality) return fail("input_port", "两端的类型 ID 和模态须一致。");
+    if (source.kind === "human_gate" || !out || !workflowId.test(out.type_id)) return fail("output_port", t("请选择有效且唯一的输出端口。", "Choose a valid, unique output port."));
+    if (!into || !workflowId.test(into.type_id)) return fail("input_port", t("请选择有效且唯一的输入端口。", "Choose a valid, unique input port."));
+    if (out.type_id !== into.type_id || out.modality !== into.modality) return fail("input_port", t("两端的类型 ID 和模态须一致。", "Type IDs and modalities must match at both ends."));
     if (others.some(e => e.kind === kind && e.to === to && e.input_port === input_port)) {
-      return fail("input_port", "该输入端口已有生产者。输出端口可连接多个不同输入。");
+      return fail("input_port", t("该输入端口已有生产者。输出端口可连接多个不同输入。",
+        "This input port already has a producer. An output port can feed multiple inputs."));
     }
   }
 }
@@ -117,27 +128,27 @@ export function checkConnections(graph: WorkflowV1): Issue | undefined {
     if (node === star) continue;
     const incoming = graph.edges.filter(e => e.to === node.node_id);
     if (node.kind === "planet" && !incoming.some(e => e.kind === "delegate")) {
-      return { node, field: "delegate", message: "此行星缺少来自恒星的委派。" };
+      return { node, field: "delegate", message: t("此行星缺少来自恒星的委派。", "The star has not delegated to this planet.") };
     }
     for (const p of node.inputs ?? []) {
       if (!incoming.some(e => e.kind === "artifact" && e.input_port === p.port_id)) {
-        return { node, field: "inputs", message: "输入端口 " + p.port_id + " 缺少生产者。" };
+        return { node, field: "inputs", message: t("输入端口 ", "Input port ") + p.port_id + t(" 缺少生产者。", " has no producer.") };
       }
     }
-    if (!reachable.has(node.node_id)) return { node, field: "edges", message: "恒星无法到达此节点。" };
+    if (!reachable.has(node.node_id)) return { node, field: "edges", message: t("恒星无法到达此节点。", "The star cannot reach this node.") };
     const next = successors(graph.edges, node.node_id, nodes);
     const needed = graph.terminal_ids.some(id => id === node.node_id || next.has(id));
-    if (node.required !== false && !needed) return { node, field: "required", message: "此必经节点无法到达终点。" };
+    if (node.required !== false && !needed) return { node, field: "required", message: t("此必经节点无法到达终点。", "This required node cannot reach a terminal.") };
     if (needed && node.kind === "planet") attempts++;
   }
-  if (attempts > graph.limits.max_total_attempts) return { field: "max_total_attempts", message: "总尝试上限至少需要 " + attempts + " 次。" };
+  if (attempts > graph.limits.max_total_attempts) return { field: "max_total_attempts", message: t("总尝试上限至少需要 ", "Set the total attempt limit to at least ") + attempts + t(" 次。", ".") };
 }
 
 function description(edge: WorkflowEdge, index: number) {
   const { edge_id, kind, from, to, output_port, input_port, on, max_reworks } = edge;
   const source = from + (output_port === undefined ? "" : "." + output_port);
   const target = to + (input_port === undefined ? "" : "." + input_port);
-  const limit = max_reworks === undefined ? "" : " · " + max_reworks + " 次";
+  const limit = max_reworks === undefined ? "" : locale === "zh-CN" ? ` · ${max_reworks} 次` : ` · Limit ${max_reworks}`;
   return "#" + (index + 1) + " " + edgeKinds[kind] + " · " + edge_id + " · " + source + " → " + target
     + (on ? " · " + on : "") + limit;
 }
@@ -150,10 +161,10 @@ function button(text: string, click: () => void, style = "") {
 }
 
 function choices(field: HTMLSelectElement, rows: [string, string][], value: string) {
-  field.replaceChildren(new Option("请选择", ""));
+  field.replaceChildren(new Option(t("请选择", "Select"), ""));
   for (const [id, text] of rows) field.add(new Option(text, id));
   if (value && !rows.some(([id]) => id === value)) {
-    const missing = new Option(value + "（缺失或重复）", value);
+    const missing = new Option(value + t("（缺失或重复）", " (missing or duplicate)"), value);
     missing.disabled = true;
     field.add(missing);
   }
@@ -170,9 +181,9 @@ interface EdgeOptions {
 export function createWorkflowEdges(draft: WorkflowDraft, options: EdgeOptions) {
   const { graph } = draft;
   const fields = element("section", "", "workflow-links");
-  fields.setAttribute("aria-label", "群星系统连线");
+  fields.setAttribute("aria-label", t("群星系统连线", "Workflow edges"));
   const list = element("ul");
-  const add = button("添加连线", () => begin());
+  const add = button(t("添加连线", "Add edge"), () => begin());
   const form = element("div", "", "workflow-link-form");
   const directory = element("div");
   directory.append(add, list);
@@ -185,12 +196,12 @@ export function createWorkflowEdges(draft: WorkflowDraft, options: EdgeOptions) 
     for (const [index, edge] of graph.edges.entries()) {
       const row = element("li");
       const edit = button(description(edge, index), () => begin(edge), "quiet");
-      edit.title = "定位并编辑此连线";
+      edit.title = t("定位并编辑此连线", "Locate and edit this edge");
       edit.onfocus = () => options.highlight(edge);
       row.append(edit);
       list.append(row);
     }
-    if (!graph.edges.length) list.append(element("li", "从恒星向每颗行星添加一条委派连线。", "workflow-muted"));
+    if (!graph.edges.length) list.append(element("li", t("从恒星向每颗行星添加一条委派连线。", "Add one delegation edge from the star to each planet."), "workflow-muted"));
   }
 
   function begin(original?: WorkflowEdge, field?: WorkflowDiagnosticField) {
@@ -198,7 +209,7 @@ export function createWorkflowEdges(draft: WorkflowDraft, options: EdgeOptions) 
     const nodes = uniqueNodes(graph);
     const index = original ? graph.edges.indexOf(original) : -1;
     if (original && index < 0) return;
-    const header = element("h3", original ? "编辑连线 #" + (index + 1) : "添加连线");
+    const header = element("h3", original ? t("编辑连线 #", "Edit edge #") + (index + 1) : t("添加连线", "Add edge"));
     const kind = select(edgeKinds);
     kind.value = original?.kind ?? "delegate";
     const id = input(original?.edge_id);
@@ -211,30 +222,30 @@ export function createWorkflowEdges(draft: WorkflowDraft, options: EdgeOptions) 
     const output = element("select");
     const into = element("select");
     const ports = element("div", "", "workflow-edit-row");
-    ports.append(label("输出端口", output), label("输入端口", into));
+    ports.append(label(t("输出端口", "Output ports"), output), label(t("输入端口", "Input ports"), into));
     const limit = input(String(original?.max_reworks ?? 1));
     limit.type = "number";
     limit.min = "1";
     limit.max = String(Math.min(8, graph.limits.max_reworks_per_edge));
-    const budget = label("返工次数 · 触发条件 changes_requested", limit);
+    const budget = label(t("返工次数 · 触发条件 changes_requested", "Rework limit · Triggered by changes_requested"), limit);
     const note = element("p", "", "workflow-muted");
     const problem = element("p", "", "workflow-link-warning");
     problem.setAttribute("role", "status");
     const actions = element("div", "", "workflow-edit-actions");
-    const accept = button(original ? "确认修改" : "确认添加", commit, "primary");
-    actions.append(accept, button("取消", () => finish(original)));
+    const accept = button(original ? t("确认修改", "Apply changes") : t("确认添加", "Confirm addition"), commit, "primary");
+    actions.append(accept, button(t("取消", "Cancel"), () => finish(original)));
     const controls: Partial<Record<WorkflowDiagnosticField, HTMLElement>> = {
       edge_id: id, kind, from, to, endpoints: from, delegate: from, rework: to,
       ports: output, output_port: output, input_port: into, on: limit, max_reworks: limit,
     };
     const endpoints = element("div", "", "workflow-edit-row");
-    endpoints.append(label("起点", from), label("目标", to));
+    endpoints.append(label(t("起点", "Source"), from), label(t("目标", "Target"), to));
     const line = element("div", "", "workflow-edit-row");
-    line.append(label("关系", kind), label("连线 ID", id));
+    line.append(label(t("关系", "Relationship"), kind), label(t("连线 ID", "Edge ID"), id));
     form.replaceChildren(header);
     if (original) {
       form.append(element("p", description(original, index), "workflow-muted"));
-      actions.append(button("删除…", remove, "workflow-link-delete"));
+      actions.append(button(t("删除…", "Delete…"), remove, "workflow-link-delete"));
     }
     form.append(note, endpoints, line, ports, budget, problem, actions);
     let picking = from;
@@ -275,7 +286,9 @@ export function createWorkflowEdges(draft: WorkflowDraft, options: EdgeOptions) 
       ports.hidden = edge.kind !== "artifact";
       budget.hidden = edge.kind !== "rework";
       limit.disabled = budget.hidden;
-      note.textContent = "可在画布点选" + (picking === from ? "起点" : "目标") + "，或使用下拉框。Esc 取消。";
+      note.textContent = picking === from
+        ? t("可在画布点选起点，或使用下拉框。Esc 取消。", "Choose the source on the canvas or from the dropdown. Press Esc to cancel.")
+        : t("可在画布点选目标，或使用下拉框。Esc 取消。", "Choose the target on the canvas or from the dropdown. Press Esc to cancel.");
       const issue = checkEdge(graph, nodes, edge, original);
       problem.textContent = issue?.message ?? "";
       accept.disabled = !!issue;
@@ -290,7 +303,7 @@ export function createWorkflowEdges(draft: WorkflowDraft, options: EdgeOptions) 
 
     function pick(node: WorkflowNode) {
       if (nodes.get(node.node_id) !== node) {
-        problem.textContent = "请先为该节点设置有效且唯一的 ID。";
+        problem.textContent = t("请先为该节点设置有效且唯一的 ID。", "Give this node a valid, unique ID first.");
         accept.disabled = true;
         return;
       }
@@ -329,10 +342,10 @@ export function createWorkflowEdges(draft: WorkflowDraft, options: EdgeOptions) 
     }
 
     function remove() {
-      const warning = element("p", "确认删除此连线？保留节点、端口和终点。", "workflow-link-warning");
-      const cancel = button("保留连线", () => { confirmation.remove(); actions.hidden = false; focus(); });
+      const warning = element("p", t("确认删除此连线？保留节点、端口和终点。", "Delete this edge? Nodes, ports and terminals will be kept."), "workflow-link-warning");
+      const cancel = button(t("保留连线", "Keep edge"), () => { confirmation.remove(); actions.hidden = false; focus(); });
       const confirmation = element("div", "", "workflow-edit-actions");
-      confirmation.append(warning, cancel, button("确认删除", () => {
+      confirmation.append(warning, cancel, button(t("确认删除", "Confirm deletion"), () => {
         if (!options.current() || !form.contains(confirmation) || graph.edges[index] !== original) return;
         graph.edges.splice(index, 1);
         finish(graph.edges[Math.min(index, graph.edges.length - 1)], true);

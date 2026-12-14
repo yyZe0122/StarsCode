@@ -68,7 +68,7 @@
   resize: none;
 }
 .workflow-start > footer p {
-  flex: 1;
+  flex: 1 1 12rem;
   min-width: 0;
   color: var(--muted);
   max-height: 12vh;

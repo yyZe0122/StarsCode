@@ -1,3 +1,4 @@
+import { t } from "./i18n";
 import { cancel_task, root_view, type WriteGuard } from "./bridge";
 import type { ProjectedRoot } from "./projection";
 import type { ThreadSession } from "./session";
@@ -29,16 +30,27 @@ function key({ tree_id, run_id, task_id, admission_seq }: CancelTaskParams) {
 interface Receipt {
   params: CancelTaskParams;
   generation: number;
-  label: "请求中…" | "已请求取消" | "请核实";
+  state: "pending" | "requested" | "verify";
   notice?: HTMLElement;
 }
+
+const receiptLabels = {
+  pending: t("请求中…", "Requesting…"),
+  requested: t("已请求取消", "Cancellation requested"),
+  verify: t("请核实", "Check required"),
+};
+const callLabels = {
+  open: t("未见终态", "No final status yet"),
+  requested: t("已记录取消请求，等待终态", "Cancellation recorded, waiting for final status"),
+  ended: t("已结束", "Ended"),
+};
 
 export function createTaskCancel(session: ThreadSession): () => void {
   const tasks = document.getElementById("tasks")!;
   const notices = document.getElementById("interaction-receipts")!;
   const tree = document.querySelector<HTMLDetailsElement>("#task-card")!;
   const card = element("section", "", "task-cancel-card");
-  const title = element("h2", "取消这次子任务？");
+  const title = element("h2", t("取消这次子任务？", "Cancel this subtask call?"));
   title.id = "task-cancel-title";
   card.setAttribute("aria-labelledby", title.id);
   const scope = element("div");
@@ -48,12 +60,13 @@ export function createTaskCancel(session: ThreadSession): () => void {
   const path = element("code");
   const status = element("p");
   status.setAttribute("role", "status");
-  const keep = element("button", "返回任务树");
-  const confirm = element("button", "确认取消本次调用");
+  const keep = element("button", t("返回任务树", "Back to task tree"));
+  const confirm = element("button", t("确认取消本次调用", "Cancel this call"));
   const actions = element("div", "", "line");
   actions.append(keep, confirm);
-  scope.append(element("p", "轮次 ID"), run, element("p", "任务路径"), path, status,
-    element("p", "只取消本次调用及其所有活动后代。父任务和兄弟分支继续运行。"));
+  scope.append(element("p", t("轮次 ID", "Turn ID")), run, element("p", t("任务路径", "Task path")), path, status,
+    element("p", t("只取消本次调用及其所有活动后代。父任务和兄弟分支继续运行。",
+      "Cancels this call and all its active descendants. The parent and sibling branches keep running.")));
   card.append(title, scope, actions);
   let origin: HTMLButtonElement;
 
@@ -104,7 +117,7 @@ export function createTaskCancel(session: ThreadSession): () => void {
     choice = { current, guard: { ack: connection.negotiated, current: sameCall } };
     run.textContent = run_id;
     path.textContent = route;
-    status.textContent = "正在核实本次调用…";
+    status.textContent = t("正在核实本次调用…", "Checking this call…");
     confirm.disabled = true;
     button.closest(".task")!.after(card);
     keep.focus({ preventScroll: true });
@@ -114,20 +127,21 @@ export function createTaskCancel(session: ThreadSession): () => void {
     if (!known) {
       const result = await readCall({ ...target, head_seq }, current).catch(() => undefined);
       if (!current()) return;
-      if (!result || result.status) {
-        status.textContent = result?.status || "无法核实本次调用，请返回任务树重试。";
+      if (!result || result.state !== "open") {
+        status.textContent = result ? callLabels[result.state] : t("无法核实本次调用，请返回任务树重试。",
+          "Could not verify this call. Go back to the task tree and try again.");
         return;
       }
       admission_seq = result.admission;
     }
     if (typeof admission_seq !== "string" || !/^[1-9]\d*$/.test(admission_seq)
       || BigInt(admission_seq) <= BigInt(start_seq) || BigInt(admission_seq) > BigInt(head_seq)) {
-      status.textContent = "准入序号与当前轮次不符，无法取消。";
+      status.textContent = t("准入序号与当前轮次不符，无法取消。", "Admission number does not match this turn. Cannot cancel.");
       return;
     }
     const params = { ...target, admission_seq };
     const request = requests.get(key(params));
-    status.textContent = `本次准入 #${admission_seq}` + (request ? ` · ${request.label}` : "");
+    status.textContent = t(`本次准入 #${admission_seq}`, `Admission #${admission_seq}`) + (request ? ` · ${receiptLabels[request.state]}` : "");
     if (request) {
       request.generation = generation;
       update();
@@ -142,29 +156,30 @@ export function createTaskCancel(session: ThreadSession): () => void {
   function problem(receipt: Receipt, error: BridgeError | null) {
     const { params } = receipt;
     const { run_id, task_id, admission_seq } = params;
-    const message = error?.code === "not_found" ? "未找到仍开放的调用，请核实任务状态。"
-      : error?.code === "run_unresolved" ? "取消结果未知，请勿重复取消。"
-      : "未能确认取消请求，请先核实。";
+    const message = error?.code === "not_found" ? t("未找到仍开放的调用，请核实任务状态。", "No open call found. Check task status.")
+      : error?.code === "run_unresolved" ? t("取消结果未知，请勿重复取消。", "Cancellation result unknown. Do not cancel again.")
+      : t("未能确认取消请求，请先核实。", "Could not confirm the cancellation request. Verify first.");
     const note = element("div", "", "task-cancel-notice");
     const result = element("p", message);
     result.setAttribute("role", "status");
-    const check = element("button", "核实调用", "quiet");
+    const check = element("button", t("核实调用", "Check call"), "quiet");
     const detail = element("details");
-    detail.append(element("summary", `子任务 #${admission_seq}`), "轮次 ID", element("code", run_id),
-      "任务 ID", element("code", task_id));
+    detail.append(element("summary", t(`子任务 #${admission_seq}`, `Subtask #${admission_seq}`)), t("轮次 ID", "Turn ID"), element("code", run_id),
+      t("任务 ID", "Task ID"), element("code", task_id));
     note.append(detail, result);
     const id = error?.request_id;
-    if (typeof id === "string" && /^[A-Za-z0-9_.:-]{1,64}$/.test(id)) note.append("请求 ID", element("code", id));
+    if (typeof id === "string" && /^[A-Za-z0-9_.:-]{1,64}$/.test(id)) note.append(t("请求 ID", "Request ID"), element("code", id));
     const progress = element("p");
     progress.setAttribute("role", "status");
     note.append(check, progress);
     receipt.notice = note;
-    receipt.label = "请核实";
+    receipt.state = "verify";
     notices.append(note);
 
     if (error?.code === "write_not_submitted") {
-      result.textContent = "取消请求未提交。请核对当前连接和任务，再重新确认。";
-      check.textContent = "知道了，恢复操作";
+      result.textContent = t("取消请求未提交。请核对当前连接和任务，再重新确认。",
+        "Cancellation not submitted. Check the connection and task before confirming again.");
+      check.textContent = t("知道了，恢复操作", "Got it, resume actions");
       check.onclick = () => {
         note.remove();
         requests.delete(key(params));
@@ -176,27 +191,28 @@ export function createTaskCancel(session: ThreadSession): () => void {
     check.onclick = async () => {
       const { connection, generation, root } = session;
       if (connection.status !== "connected" || !root || root.tree_id !== params.tree_id || !session.caughtUp) {
-        progress.textContent = "请先连接并等待任务树同步。";
+        progress.textContent = t("请先连接并等待任务树同步。", "Connect and wait for the task tree to sync.");
         return;
       }
       const current = () => connection === session.connection && generation === session.generation
         && session.root?.run_id === root.run_id && session.caughtUp;
       if (check.ariaBusy === "true") return;
       check.ariaBusy = "true";
-      progress.textContent = "正在核实…";
+      progress.textContent = t("正在核实…", "Checking…");
       try {
         if (connection.negotiated.capabilities.includes("task_history")) {
           const call = await readCall({ ...params, head_seq: root.head_seq }, current);
-          if (current() && call) progress.textContent = `截至 #${root.head_seq} · ${call.status || "未见终态"}`;
-          else progress.textContent = "无法核实原调用。";
+          if (current() && call) progress.textContent = t(`截至 #${root.head_seq} · `, `As of #${root.head_seq} · `) + callLabels[call.state];
+          else progress.textContent = t("无法核实原调用。", "Could not verify the original call.");
         } else {
           const view = await root_view({ params: { workspace: params.workspace, tree_id: params.tree_id } });
-          if (current()) progress.textContent = `截至 #${view.head_seq} · ` +
+          if (current()) progress.textContent = t(`截至 #${view.head_seq} · `, `As of #${view.head_seq} · `) +
             (view.run_id !== run_id || view.state !== "running"
-              ? "原轮次已结束。" : "原轮次仍在运行，当前连接无法读取单次调用历史。");
+              ? t("原轮次已结束。", "Original turn ended.") : t("原轮次仍在运行，当前连接无法读取单次调用历史。",
+                "Original turn still active. This connection cannot read individual call history."));
         }
       } catch {
-        progress.textContent = "核实失败，请稍后重试。";
+        progress.textContent = t("核实失败，请稍后重试。", "Could not verify. Try again later.");
       } finally {
         if (!current()) progress.textContent = "";
         check.ariaBusy = "false";
@@ -208,13 +224,13 @@ export function createTaskCancel(session: ThreadSession): () => void {
     const params = choice?.params;
     if (!choice?.current() || !params || requests.has(key(params))) return close();
     const { guard } = choice;
-    const receipt: Receipt = { params, generation: session.generation, label: "请求中…" };
+    const receipt: Receipt = { params, generation: session.generation, state: "pending" };
     requests.set(key(params), receipt);
     close();
     update();
     try {
       await cancel_task({ params, ...guard });
-      receipt.label = "已请求取消";
+      receipt.state = "requested";
     } catch (error) {
       if (!session.isRemoved(params.tree_id)) problem(receipt, error as BridgeError | null);
     }
@@ -232,7 +248,7 @@ export function createTaskCancel(session: ThreadSession): () => void {
     for (const node of root?.tree_state ?? []) {
       nodes.set(node.task_id, node);
       if (root?.cancelRequests?.has(node.task_id) || blocked.has(node.parent_task_id)) {
-        blocked.set(node.task_id, "已请求取消");
+        blocked.set(node.task_id, receiptLabels.requested);
       }
     }
     for (const [id, receipt] of requests) {
@@ -249,11 +265,11 @@ export function createTaskCancel(session: ThreadSession): () => void {
       if (root.run_id !== run_id || root.state !== "running" || !node || !live(node)
         || (admission && admission !== admission_seq)) {
         // A terminal frame can beat a missing receipt, which still needs its ID.
-        if (receipt.label === "已请求取消") requests.delete(id);
+        if (receipt.state === "requested") requests.delete(id);
       } else if (admission || receipt.generation === session.generation) {
         // A cold view may only know the admission from our history lookup.
         // A subsequent admission always enters the live map first.
-        blocked.set(task_id, receipt.label);
+        blocked.set(task_id, receiptLabels[receipt.state]);
       }
     }
     const allowed = ready();
@@ -277,14 +293,14 @@ export function createTaskCancel(session: ThreadSession): () => void {
         button.onclick = () => void choose(id, button!);
         row.append(button);
       }
-      const label = blocked.get(id) ?? "取消调用…";
+      const label = blocked.get(id) ?? t("取消调用…", "Cancel call…");
       if (button.textContent !== label) {
         button.textContent = label;
-        button.setAttribute("aria-label", `${label} · 任务 ${id}`);
+        button.setAttribute("aria-label", t(`${label} · 任务 ${id}`, `${label} · Task ${id}`));
       }
       if (button.disabled !== disabled) button.disabled = disabled;
-      const hint = !allowed ? "需同步当前轮次并获得取消权限"
-        : !known.has(id) && !history ? "缺少准入序号及任务历史权限" : `${label} · ${id}`;
+      const hint = !allowed ? t("需同步当前轮次并获得取消权限", "Sync the current turn and obtain cancellation permission")
+        : !known.has(id) && !history ? t("缺少准入序号及任务历史权限", "Missing admission number and task history permission") : `${label} · ${id}`;
       if (button.title !== hint) button.title = hint;
     });
   }

@@ -137,7 +137,7 @@ fn open_project_page(
         ShellExecuteW(
             None,
             w!("open"),
-            w!("https://github.com/yyZe0122/YunmengZe-Agent"),
+            w!("https://github.com/yyZe0122/StarsCode"),
             None,
             None,
             SW_SHOWNORMAL,
@@ -808,6 +808,50 @@ fn bundled_page(url: &tauri::Url) -> bool {
     )
 }
 
+fn language_script() -> &'static str {
+    use windows_sys::Win32::Globalization::{GetUserPreferredUILanguages, MUI_LANGUAGE_NAME};
+
+    let mut count = 0;
+    let mut length = 0;
+    // Windows returns a double-NUL-terminated list in preference order.
+    unsafe {
+        if GetUserPreferredUILanguages(
+            MUI_LANGUAGE_NAME,
+            &mut count,
+            std::ptr::null_mut(),
+            &mut length,
+        ) == 0
+            || length == 0
+        {
+            return "";
+        }
+    }
+    let mut names = vec![0; length as usize];
+    unsafe {
+        if GetUserPreferredUILanguages(
+            MUI_LANGUAGE_NAME,
+            &mut count,
+            names.as_mut_ptr(),
+            &mut length,
+        ) == 0
+            || count == 0
+        {
+            return "";
+        }
+    }
+    let first = names.split(|&c| c == 0).next().unwrap();
+    match String::from_utf16(first) {
+        Ok(tag) if !tag.is_empty() => {
+            if tag.split('-').next().unwrap().eq_ignore_ascii_case("zh") {
+                "window.__STARSCODE_SYSTEM_LANGUAGE__ = 'zh';"
+            } else {
+                "window.__STARSCODE_SYSTEM_LANGUAGE__ = 'en';"
+            }
+        }
+        _ => "",
+    }
+}
+
 fn main_only(handler: impl Fn(Invoke<Wry>) -> bool) -> impl Fn(Invoke<Wry>) -> bool {
     move |invoke| {
         let caller = invoke.message.webview_ref();
@@ -828,6 +872,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         })
         .setup(|app| {
             WebviewWindowBuilder::from_config(app, &app.config().app.windows[0])?
+                .initialization_script(language_script())
                 .on_navigation(bundled_page)
                 .on_new_window(|_, _| NewWindowResponse::Deny)
                 .on_download(|_, _| false)

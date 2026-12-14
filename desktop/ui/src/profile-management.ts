@@ -1,3 +1,4 @@
+import { t, locale } from "./i18n";
 import { profile_archive, profile_delete, profile_get, profile_save, type WriteGuard } from "./bridge";
 import { catalogModel } from "./model-candidates";
 import { createProfileEditor } from "./profile-editor";
@@ -10,8 +11,8 @@ import type {
 } from "./types";
 import "./profile-management.css";
 
-const labels = { create: "新建", save: "保存", archive: "归档", restore: "恢复", delete: "永久删除" };
-const layers = { global: "全局", workspace: "工作区", project: "项目" };
+const labels = { create: t("新建", "Create"), save: t("保存", "Save"), archive: t("归档", "Archive"), restore: t("恢复", "Restore"), delete: t("永久删除", "Delete permanently") };
+const layers = { global: t("全局", "Global"), workspace: t("工作区", "Workspace"), project: t("项目", "Project") };
 export type ProfileAction = keyof typeof labels;
 
 interface Management extends WriteGuard {
@@ -42,13 +43,19 @@ function target(workspace: string, scope: ProfileScope, profile_id: string, expe
 }
 
 function impact(action: ProfileAction, scope: ProfileScope, archived: boolean) {
-  const lower = scope === "global" ? "" : "下层同 ID 的活动模板可能重新生效，需重新选择。";
+  const lower = scope === "global" ? "" : t("下层同 ID 的活动模板可能重新生效，需重新选择。",
+    " An active template with the same ID in a lower scope may take effect again. Select it again to use it.");
   switch (action) {
-    case "delete": return "永久删除此层的模板文件，无法撤销。" + lower;
-    case "archive": return "仅撤下此层模板，保留文件，可稍后恢复。" + lower;
-    case "restore": return "将此归档版本恢复为启用状态，可能遮蔽下层同 ID 的模板。";
-    case "save": return archived ? "保存后仍为归档状态。需要启用时请单独恢复。" : "将替换此层模板的全部字段。";
-    case "create": return "仅在此层没有同 ID 文件时新建，已有模板不会被覆盖。";
+    case "delete": return t("永久删除此层的模板文件，无法撤销。",
+      "This permanently deletes the template file in this scope. You cannot undo this action.") + lower;
+    case "archive": return t("仅撤下此层模板，保留文件，可稍后恢复。",
+      "This removes the template from use in this scope. The file remains available for restore.") + lower;
+    case "restore": return t("将此归档版本恢复为启用状态，可能遮蔽下层同 ID 的模板。",
+      "This reactivates the archived version and may override a template with the same ID in a lower scope.");
+    case "save": return archived ? t("保存后仍为归档状态。需要启用时请单独恢复。",
+      "Saving keeps this template archived. Restore it separately to activate it.") : t("将替换此层模板的全部字段。", "This replaces all fields of the template in this scope.");
+    case "create": return t("仅在此层没有同 ID 文件时新建，已有模板不会被覆盖。",
+      "Creates a template only if this scope has no file with the same ID. Existing templates are preserved.");
   }
 }
 
@@ -123,30 +130,36 @@ export function openProfileManagement(options: Management) {
     const name = labels[action];
     const locked = !available();
     const pending = writing || review === "unknown" && !latest;
-    heading.textContent = discard ? "放弃未保存的模板草稿？" : review ? "核对模板版本"
-      : saved ? "模板操作已完成" : confirmed ? `确认${name}模板？` : `${layers[scope]}模板 · ${action === "save" ? "编辑" : name}`;
-    identity.replaceChildren(element("dt", "工作区"), element("dd", workspace || "未打开项目"),
-      element("dt", "物理层"), element("dd", layers[scope]));
-    if (id) identity.append(element("dt", "模板 ID"), element("dd", id),
-      element("dt", "基准版本"), element("dd", revision));
+    heading.textContent = discard ? t("放弃未保存的模板草稿？", "Discard the unsaved template?") : review ? t("核对模板版本", "Check template version")
+      : saved ? t("模板操作已完成", "Template update complete") : confirmed ? (locale === "zh-CN" ? `确认${name}模板？` : `Confirm template action · ${name}`) : (locale === "zh-CN"
+        ? `${layers[scope]}模板 · ${action === "save" ? "编辑" : name}`
+        : `${layers[scope]} template · ${action === "save" ? "Edit" : name}`);
+    identity.replaceChildren(element("dt", t("工作区", "Workspace")), element("dd", workspace || t("未打开项目", "No project open")),
+      element("dt", t("物理层", "Storage scope")), element("dd", layers[scope]));
+    if (id) identity.append(element("dt", t("模板 ID", "Template ID")), element("dd", id),
+      element("dt", t("基准版本", "Base version")), element("dd", revision));
     warning.hidden = !confirmed || !!review || !!saved;
     warning.textContent = impact(action, scope, item?.profile.state === "archived");
     const profile = confirmed?.profile;
     models.hidden = !editor || !profile || !!saved;
     if (editor && profile) {
-      const bindings = profile.binding.slot ? "默认槽"
+      const bindings = profile.binding.slot ? t("默认槽", "Default slot")
         : profileModelLabels(profile, ack.capabilities.includes("profile_model_candidates")).join("\n");
-      models.textContent = "本次写入的模型绑定\n" + bindings;
+      models.textContent = t("本次写入的模型绑定\n", "Model binding to save\n") + bindings;
       if (profile.binding.slot && item && usesProfileCandidates(item.profile)) {
-        warning.textContent += " 保存为默认槽会移除原有指定模型、备用项和强度。";
+        warning.textContent += t(" 保存为默认槽会移除原有指定模型、备用项和强度。",
+          " Using the default slot removes the explicit model, fallbacks and effort settings.");
       }
     }
     if (scope === "project" && (action === "create" || action === "save" || action === "restore")) {
-      warning.textContent += " 项目模板可随 Git 分享，勿写入凭据或本机配置。";
+      warning.textContent += t(" 项目模板可随 Git 分享，勿写入凭据或本机配置。",
+        " Project templates can be shared via Git. Omit credentials and local settings.");
     }
-    status.textContent = writing ? `正在等待${name}回执…` : [message,
-      locked && !saved ? "原连接或目录已变化。此处保留原目标，不能再提交，请返回目录重新打开。" : "",
-      review && !canCheck() ? "请在原工作区连接支持读取模板的 Core 后核实。" : "",
+    status.textContent = writing ? (locale === "zh-CN" ? `正在等待${name}回执…` : `Waiting for confirmation · ${name}…`) : [message,
+      locked && !saved ? t("原连接或目录已变化。此处保留原目标，不能再提交，请返回目录重新打开。",
+        "The connection or directory changed. You can still view the original target here. Reopen it from the catalog before submitting.") : "",
+      review && !canCheck() ? t("请在原工作区连接支持读取模板的 Core 后核实。",
+        "Return to the original workspace and connect to a Core that can read templates to verify the result.") : "",
     ].filter(Boolean).join(" ");
     status.hidden = !status.textContent;
     if (editor) {
@@ -155,29 +168,29 @@ export function openProfileManagement(options: Management) {
       for (const { field, copy } of texts) {
         field.hidden = editor.fields.disabled;
         copy.hidden = !field.hidden;
-        copy.textContent = copy.hidden ? "" : field.value || "（空）";
+        copy.textContent = copy.hidden ? "" : field.value || t("（空）", "(Empty)");
       }
     }
     buttons.replaceChildren();
     if (discard) {
-      button("保留草稿", cancelDiscard);
-      button("放弃草稿并返回", finish, "profile-danger");
+      button(t("保留草稿", "Keep draft"), cancelDiscard);
+      button(t("放弃草稿并返回", "Discard draft and go back"), finish, "profile-danger");
       return;
     }
-    if (pending) button("暂时收起", suspend);
-    else button(review === "unknown" ? "已核实，返回目录" : confirmed && editor && !review && !saved && !locked
-      ? "继续编辑" : "返回目录", back);
+    if (pending) button(t("暂时收起", "Hide for now"), suspend);
+    else button(review === "unknown" ? t("已核实，返回目录", "Verified · Back to catalog") : confirmed && editor && !review && !saved && !locked
+      ? t("继续编辑", "Continue editing") : t("返回目录", "Back to catalog"), back);
     if (writing || saved) return;
     if (review) {
-      const check = button(checking ? "正在重读…" : "重读原目标", verify);
+      const check = button(checking ? t("正在重读…", "Reloading…") : t("重读原目标", "Reload original target"), verify);
       check.disabled = checking || !canCheck();
       if (review === "conflict" && latest && editor && !locked && (action === "create"
         || latest !== "absent" && latest.profile.state === item!.profile.state)) {
-        button(action === "create" ? "保留草稿，修改 ID" : "保留草稿，改用此版本编辑", retain);
+        button(action === "create" ? t("保留草稿，修改 ID", "Keep draft and change ID") : t("保留草稿，改用此版本编辑", "Keep draft and edit this version"), retain);
       }
     } else if (!locked) {
       if (!confirmed) button(`${name}…`, prepare, "primary");
-      else button(`确认${name}`, submit, action === "delete" ? "profile-danger" : "primary");
+      else button((locale === "zh-CN" ? `确认${name}` : `Confirm · ${name}`), submit, action === "delete" ? "profile-danger" : "primary");
     }
   }
 
@@ -204,8 +217,8 @@ export function openProfileManagement(options: Management) {
   }
 
   function notify(focus: boolean) {
-    const owner = `${workspace || "未打开项目"} · ${layers[scope]} · ${id}`;
-    options.suspend(`${owner}　${writing ? "正在等待模板操作回执…" : message}`, focus);
+    const owner = `${workspace || t("未打开项目", "No project open")} · ${layers[scope]} · ${id}`;
+    options.suspend(`${owner}　${writing ? t("正在等待模板操作回执…", "Waiting for the template update…") : message}`, focus);
   }
 
   function cancelDiscard() {
@@ -243,7 +256,8 @@ export function openProfileManagement(options: Management) {
     if (editor && !profile) return;
     if (profile && (usesProfileCandidates(profile) && !ack.capabilities.includes("profile_model_candidates")
       || profileUsesAntigravity(profile) && !ack.capabilities.includes("official_local_auth"))) {
-      message = "本次连接缺少写入此模板模型绑定的权限。请重新连接支持相应能力的 Core。";
+      message = t("本次连接缺少写入此模板模型绑定的权限。请重新连接支持相应能力的 Core。",
+        "This connection cannot write the template’s model binding. Connect to a Core that supports it.");
       render();
       status.focus();
       return;
@@ -285,26 +299,32 @@ export function openProfileManagement(options: Management) {
         : await profile_save({ params: { ...params, profile: draft.profile! }, ack, current });
       if (!matches(receipt, draft.profile)) throw { code: "run_unresolved" };
       options.onWritten(receipt);
-      const summary = `${layers[scope]}模板 ${id} 已${labels[action]}。`;
+      const summary = (locale === "zh-CN"
+        ? `${layers[scope]}模板 ${id} 已${labels[action]}。`
+        : `${layers[scope]} template ${id} · Action completed · ${labels[action]}.`);
       saved = { profile_id: id, summary };
       // Only a verified receipt can outlive the original detail selection.
       if (options.sameDirectory() && draft.version === generation()) return finish();
-      message = summary + " 此回执仅对应原目标。";
+      message = summary + t(" 此回执仅对应原目标。", " This confirmation applies only to the original target.");
     } catch (error) {
       const failure = error as BridgeError | null;
       const code = failure?.code;
       const request = failure?.request_id;
-      const suffix = typeof request === "string" && /^[0-9a-f]{32}$/.test(request) ? ` 请求 ID ${request}` : "";
-      if (error === unavailableModel) message = "无法在已保存目录中确认所选模型，模板未提交。请重新打开目录核对。";
-      else if (code === "write_not_submitted") message = "本次操作未提交，请核对目标后重新确认。";
+      const suffix = typeof request === "string" && /^[0-9a-f]{32}$/.test(request) ? (locale === "zh-CN" ? ` 请求 ID ${request}` : ` Request ID ${request}`) : "";
+      if (error === unavailableModel) message = t("无法在已保存目录中确认所选模型，模板未提交。请重新打开目录核对。",
+        "The saved model catalog could not confirm your selection. The template was not submitted. Reopen the catalog and check the model.");
+      else if (code === "write_not_submitted") message = t("本次操作未提交，请核对目标后重新确认。", "Nothing was submitted. Check the target and confirm again.");
       else if (code === "profile_conflict") {
         review = "conflict";
-        message = "模板版本冲突，未覆盖文件。请重读此层并对照原稿。" + suffix;
+        message = t("模板版本冲突，未覆盖文件。请重读此层并对照原稿。",
+          "Template version conflict. The file was left intact. Reload this scope and compare it with your draft.") + suffix;
       } else if (code && rejected.has(code)) {
-        message = "Core 已拒绝本次操作。" + problem(error);
+        message = t("Core 已拒绝本次操作。", "Core rejected this request. ") + problem(error);
       } else {
         review = "unknown";
-        message = `${labels[action]}结果未知，请核实原目标，切勿重复提交。${suffix}`;
+        message = (locale === "zh-CN"
+          ? `${labels[action]}结果未知，请核实原目标，切勿重复提交。${suffix}`
+          : `${labels[action]} · Outcome unknown. Check the original target before taking further action. Do not resubmit.${suffix}`);
       }
       if (editor && !review) confirmed = undefined;
     }
@@ -346,22 +366,23 @@ export function openProfileManagement(options: Management) {
         throw { code: "invalid_result" };
       }
       const { profile, revision } = result;
-      const state = profile.state === "archived" ? "已归档" : "已启用";
-      comparison.append(element("h3", `当前文件 · ${state}`), element("p", profile.display_name, "profile-name"),
+      const state = profile.state === "archived" ? t("已归档", "Archived") : t("已启用", "Active");
+      comparison.append(element("h3", (locale === "zh-CN" ? `当前文件 · ${state}` : `Current file · ${state}`)), element("p", profile.display_name, "profile-name"),
         describe({ ref: { scope, profile_id: id, revision }, profile }));
       latest = result;
       if (review === "conflict" && action === "save" && profile.state !== item!.profile.state) {
-        comparison.append(element("p", "启用状态已变化，请返回目录重新选择。"));
+        comparison.append(element("p", t("启用状态已变化，请返回目录重新选择。",
+          "The activation status changed. Go back to the catalog and select the template again.")));
       }
     } catch (error) {
       if (!current()) return;
       if ((error as BridgeError)?.code === "not_found") {
         latest = "absent";
-        comparison.append(element("p", "此层当前没有同 ID 的模板。"));
-      } else comparison.append(element("p", "未能核实。" + problem(error), "profile-error"));
+        comparison.append(element("p", t("此层当前没有同 ID 的模板。", "This scope has no template with that ID.")));
+      } else comparison.append(element("p", t("未能核实。", "Unable to verify. ") + problem(error), "profile-error"));
     }
     checking = false;
-    comparison.append(element("h3", editor ? "保留的草稿" : "原版本"));
+    comparison.append(element("h3", editor ? t("保留的草稿", "Retained draft") : t("原版本", "Original version")));
     render();
     focusStart();
   }
@@ -372,8 +393,9 @@ export function openProfileManagement(options: Management) {
     id = item?.ref.profile_id ?? "";
     latest = confirmed = review = undefined;
     comparison.replaceChildren();
-    message = action === "create" ? "仍按新建保存，请使用未占用的 ID。"
-      : "已保留全部草稿字段。再次保存将整份替换刚才核对的版本。";
+    message = action === "create" ? t("仍按新建保存，请使用未占用的 ID。", "You are still creating a template. Use an available ID.")
+      : t("已保留全部草稿字段。再次保存将整份替换刚才核对的版本。",
+        "All draft fields were kept. Saving again replaces the entire version you just reviewed.");
     render();
     editor!.focus();
   }

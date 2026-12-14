@@ -1,3 +1,4 @@
+import { t } from "./i18n";
 import { element } from "./turn";
 import type { OfficialModel } from "./types";
 import "./official-list.css";
@@ -40,7 +41,7 @@ export function officialRows({ driver, models, row, efforts, change }: OfficialL
       const key = Number(!!model.hidden) + group.key;
       let details = groups.get(key);
       if (!details) {
-        details = fold(group.title + " · 推理强度");
+        details = fold(group.title + t(" · 推理强度", " · Reasoning effort"));
         groups.set(key, details);
         rows.push(details);
       }
@@ -56,19 +57,19 @@ export function officialRows({ driver, models, row, efforts, change }: OfficialL
     const details = fold("");
     const title = details.querySelector("summary")!;
     const caption = (value: string) => {
-      title.textContent = "推理强度 · " + (value || "沿用官方设置");
+      title.textContent = t("推理强度 · ", "Reasoning effort · ") + (value || t("沿用官方设置", "Use program default"));
     };
     const options = model.efforts ?? [];
-    caption(selected ? selected + (options.includes(selected) ? "" : " · 本次未列出") : "");
+    caption(selected ? selected + (options.includes(selected) ? "" : t(" · 本次未列出", " · Not listed this time")) : "");
     if (change) {
       const control = element("select");
-      control.setAttribute("aria-label", model.id + " 推理强度");
-      control.add(new Option("沿用官方设置", ""));
+      control.setAttribute("aria-label", model.id + t(" 推理强度", " reasoning effort"));
+      control.add(new Option(t("沿用官方设置", "Use program default"), ""));
       for (const value of options) {
-        control.add(new Option(value + (value === model.default_effort ? " · 程序默认" : ""), value));
+        control.add(new Option(value + (value === model.default_effort ? t(" · 程序默认", " · Program default") : ""), value));
       }
       if (selected && !options.includes(selected)) {
-        const saved = new Option(selected + " · 本次未列出", selected);
+        const saved = new Option(selected + t(" · 本次未列出", " · Not listed this time"), selected);
         saved.disabled = true;
         control.add(saved);
       }
@@ -79,14 +80,14 @@ export function officialRows({ driver, models, row, efforts, change }: OfficialL
       };
       details.append(control);
     } else {
-      const values = options.map(value => value === model.default_effort ? value + "（程序默认）" : value);
-      details.append(element("p", [...values, "在设置中复用连接可调整"].join(" · ")));
+      const values = options.map(value => value === model.default_effort ? value + t("（程序默认）", " (program default)") : value);
+      details.append(element("p", [...values, t("在设置中复用连接可调整", "Adjust by reusing the connection in settings")].join(" · ")));
     }
     card.append(item, details);
     rows.push(card);
   }
   if (hidden.length) {
-    const details = fold("隐藏模型 · " + hiddenCount);
+    const details = fold(t("隐藏模型 · ", "Hidden models · ") + hiddenCount);
     details.append(...hidden);
     visible.push(details);
   }

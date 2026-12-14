@@ -138,6 +138,8 @@
 }
 .workflow-card.link-source span:first-child::before { content: "起点 · "; }
 .workflow-card.link-target span:first-child::before { content: "目标 · "; }
+html:lang(en) .workflow-card.link-source span:first-child::before { content: "Source · "; }
+html:lang(en) .workflow-card.link-target span:first-child::before { content: "Target · "; }
 .workflow-card:focus { z-index: 2; }
 .workflow-graph-editor :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .workflow-graph-editor .workflow-canvas:focus-visible { outline-offset: -2px; }

@@ -1,3 +1,4 @@
+import { t } from "./i18n";
 import { root_history } from "./bridge";
 import { candidateRows, checkCandidatePages } from "./candidate-notice";
 import { element } from "./turn";
@@ -46,7 +47,7 @@ export class HistoryWindow {
         (params.before_seq && BigInt(last) + 1n !== BigInt(params.before_seq))
         || (params.after_seq && BigInt(first) !== BigInt(params.after_seq) + 1n)
         || (direction === "first" && !params.run_id && last !== params.head_seq)
-      ))) throw new Error("历史页与请求范围不符。");
+      ))) throw new Error(t("历史页与请求范围不符。", "History page does not match the requested range."));
     return page;
   }
 
@@ -89,7 +90,7 @@ export async function readStartInput({ workspace, tree_id }: RootViewParams, { r
   const [row] = page.records;
   if (page.records.length !== 1 || page.has_more || page.next_before_seq !== seq || page.next_after_seq !== seq
     || row.type !== "run.started" || row.seq !== seq || row.run_id !== run_id || !row.input) {
-    throw new Error("未能核实本轮输入。");
+    throw new Error(t("未能核实本轮输入。", "Could not verify this turn's input."));
   }
   return row.input;
 }
@@ -105,7 +106,7 @@ export async function readFinishMedia({ workspace, tree_id }: RootViewParams, { 
     || page.next_before_seq !== seq || page.next_after_seq !== seq || page.records.length !== 1
     || row.type !== "run.finished" || row.seq !== seq || row.run_id !== run_id || row.state !== "completed"
     || (row.media && (row.media.tree_id !== tree_id || row.media.mime !== "image/webp"))) {
-    throw new Error("未能核实本轮产物。");
+    throw new Error(t("未能核实本轮产物。", "Could not verify this turn's output."));
   }
   return row.media;
 }
@@ -150,9 +151,10 @@ export function rootRecord({ seq, at, type, payload, candidate }: TreeEvent, roo
 export function modelFallbackNotice(scope: ModelFallback["text"]) {
   const notice = element("p", "", "model-fallback");
   notice.setAttribute("role", "note");
-  notice.append(element("strong", "Claude 官方回退"), scope === "session"
-    ? "主会话使用了备用模型。StarsCode 保留原模型选择。"
-    : "仅局部响应使用了备用模型。StarsCode 保留原模型选择。");
+  notice.append(element("strong", t("Claude 官方回退", "Official Claude fallback")), scope === "session"
+    ? t("主会话使用了备用模型。StarsCode 保留原模型选择。", "The main session used a fallback model. StarsCode kept the original model selection.")
+    : t("仅局部响应使用了备用模型。StarsCode 保留原模型选择。",
+      "Only part of the response used a fallback model. StarsCode kept the original model selection."));
   return notice;
 }
 

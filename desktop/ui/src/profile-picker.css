@@ -20,8 +20,8 @@
 }
 .profile-picker header, .profile-picker footer { grid-column: 1 / -1; padding: 0.625rem 1rem; }
 .profile-picker header { border-bottom: 1px solid var(--line); }
-.profile-picker footer { border-top: 1px solid var(--line); }
-.profile-picker h2 { flex: none; font-size: 1rem; color: var(--accent); }
+.profile-picker footer { border-top: 1px solid var(--line); max-height: 28vh; overflow: auto; }
+.profile-picker h2 { flex: 0 1 auto; font-size: 1rem; color: var(--accent); }
 .profile-picker header span, .role-directory li :is(strong, code) {
   white-space: nowrap;
   text-overflow: ellipsis;
@@ -36,7 +36,7 @@
   background: var(--side);
   border-right: 1px solid var(--line);
 }
-.role-directory nav { padding: 0.25rem 0.625rem; }
+.role-directory nav { padding: 0.25rem 0.625rem; flex-wrap: wrap; gap: 0.25rem; }
 .role-directory nav:last-child { border-top: 1px solid var(--line); }
 .role-directory ul, .role-detail { overflow: auto; overscroll-behavior: contain; scrollbar-width: thin; }
 .role-directory ul { padding: 0.1875rem 0.5rem; }

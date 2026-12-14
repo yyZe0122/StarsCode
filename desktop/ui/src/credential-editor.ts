@@ -1,3 +1,4 @@
+import { t, locale } from "./i18n";
 import { credential_delete, credential_set, type WriteGuard } from "./bridge";
 import { label, source } from "./provider-editor";
 import { element } from "./turn";
@@ -33,14 +34,14 @@ export function submittedBindings(params: ConfigInitParams | ConfigApplyParams) 
 }
 
 function fieldName(target: CredentialTarget) {
-  return target.field === "apiKey" ? "API 密钥" : "请求头 · " + target.header;
+  return target.field === "apiKey" ? t("API 密钥", "API key") : t("请求头 · ", "Request header · ") + target.header;
 }
 
 export function createCredentialEditor(bindings: Binding[], revision: string, secondStep: boolean,
   submit: (deleting: boolean) => void) {
   const provider_id = bindings[0].target.provider_id;
   const fields = element("fieldset", "", "provider-fields credential-fields");
-  const heading = element("legend", secondStep ? "第 2 步 · 本地凭据（可选）" : "管理本地凭据");
+  const heading = element("legend", secondStep ? t("第 2 步 · 本地凭据（可选）", "Step 2 · Local credentials (optional)") : t("管理本地凭据", "Manage local credentials"));
   heading.append(" · ", element("bdi", provider_id));
   heading.tabIndex = -1;
   const choose = element("select");
@@ -50,20 +51,21 @@ export function createCredentialEditor(bindings: Binding[], revision: string, se
   password.type = "password";
   password.autocomplete = "new-password";
   password.spellcheck = false;
-  const field = label("新的本地值", password);
+  const field = label(t("新的本地值", "New local value"), password);
   const save = element("button", "", "primary");
-  const remove = element("button", "删除本地值…", "quiet");
-  const confirm = element("button", "确认删除本地值", "quiet delete-check");
-  const cancel = element("button", "取消");
+  const remove = element("button", t("删除本地值…", "Delete local value…"), "quiet");
+  const confirm = element("button", t("确认删除本地值", "Confirm deletion"), "quiet delete-check");
+  const cancel = element("button", t("取消", "Cancel"));
   const warning = element("p", "", "warning");
   const actions = element("div", "", "line");
   actions.append(save, remove, cancel, confirm);
   const controls = element("fieldset");
-  controls.append(label("凭据目标", choose), state, field, warning, actions);
+  controls.append(label(t("凭据目标", "Credential target"), choose), state, field, warning, actions);
   const notice = element("p", "", "warning");
   notice.hidden = true;
   fields.append(heading, notice, controls, element("p",
-    "逐项保存到本机 env。进程环境优先。只使用引用可直接返回目录。", "setup-hint"));
+    t("逐项保存到本机 env。进程环境优先。只使用引用可直接返回目录。",
+      "Save each value to the local env file. Process environment variables take priority. If you only need references, return to the list."), "setup-hint"));
 
   let current: CredentialView[] = [];
   let selected = 0;
@@ -81,8 +83,9 @@ export function createCredentialEditor(bindings: Binding[], revision: string, se
     const { target } = bindings[selected];
     const view = current[selected];
     state.textContent = fieldName(target) + " · " + source(view);
-    password.placeholder = target.field === "headers" ? "完整请求头值，含所需的认证前缀" : "输入 API 密钥";
-    save.textContent = view.local_set ? "更新本地值" : "保存本地值";
+    password.placeholder = target.field === "headers" ? t("完整请求头值，含所需的认证前缀",
+      "Full header value including any required authentication prefix") : t("输入 API 密钥", "Enter API key");
+    save.textContent = view.local_set ? t("更新本地值", "Update local value") : t("保存本地值", "Save local value");
     remove.hidden = !view.local_set;
   }
 
@@ -91,7 +94,8 @@ export function createCredentialEditor(bindings: Binding[], revision: string, se
     clear();
     controls.disabled = controls.hidden = true;
     notice.hidden = false;
-    notice.textContent = "版本、连接或凭据目标已变化。请返回目录，重新打开实例并核对引用。";
+    notice.textContent = t("版本、连接或凭据目标已变化。请返回目录，重新打开实例并核对引用。",
+      "The version, connection or credential target changed. Return to the list, reopen the instance and check the reference.");
   }
 
   function verify(view: ConfigView) {
@@ -114,7 +118,9 @@ export function createCredentialEditor(bindings: Binding[], revision: string, se
     clear();
     field.hidden = save.hidden = remove.hidden = true;
     cancel.hidden = confirm.hidden = warning.hidden = false;
-    warning.textContent = `只删除本机 env 中的 ${bindings[selected].key}，不会解除引用，也不影响进程环境覆盖。`;
+    warning.textContent = (locale === "zh-CN"
+      ? `只删除本机 env 中的 ${bindings[selected].key}，不会解除引用，也不影响进程环境覆盖。`
+      : `Only ${bindings[selected].key} will be removed from the local env file. References and process environment overrides will remain.`);
     cancel.focus();
   };
   cancel.onclick = () => { showSelection(); remove.focus(); };
@@ -123,7 +129,8 @@ export function createCredentialEditor(bindings: Binding[], revision: string, se
 
   function rejectValue() {
     clear();
-    password.setCustomValidity((secondStep ? "配置已保存，凭据未保存。" : "") + "请重新输入非空单行值，不含首尾空白或空字符。");
+    password.setCustomValidity((secondStep ? t("配置已保存，凭据未保存。", "Configuration saved. Credentials not saved. ") : "") + t("请重新输入非空单行值，不含首尾空白或空字符。",
+      "Enter a nonempty single line without leading or trailing whitespace or NUL characters."));
     password.reportValidity();
   }
   // A single-line password field strips line breaks before input fires.

@@ -1,20 +1,21 @@
+import { t } from "./i18n";
 import { createModelDirectory } from "./model-candidates";
 import type { ThreadSession } from "./session";
 import { antigravityProblem, choices, element, rootRoleError, unsupportedHandoff, type Draft } from "./turn";
 import type { CatalogItem, HandoffSelection, Negotiated } from "./types";
 
 const reasons = new Map([
-  ["strict_plan_unsupported", "不支持严格只读"],
-  ["permission_unsupported", "不支持所需权限"],
-  ["approval_unavailable", "审批通道不可用"],
-  ["persistent_required", "需要持久 Core"],
-  ["acp_profile_required", "缺少 ACP 配置"],
-  ["invalid_selection", "模型引用无效"],
-  ["unknown_driver", "后端未注册"],
-  ["resume_unsupported", "不支持续轮"],
-  ["handoff_unsupported", "不支持交接"],
-  ["empty_rules_required", "合并后的规则须为空"],
-  ["verified_rule_free_session", "须核实原会话未接收过规则"],
+  ["strict_plan_unsupported", t("不支持严格只读", "Strict read-only mode unsupported")],
+  ["permission_unsupported", t("不支持所需权限", "Required permissions unsupported")],
+  ["approval_unavailable", t("审批通道不可用", "Approval channel unavailable")],
+  ["persistent_required", t("需要持久 Core", "Requires persistent Core")],
+  ["acp_profile_required", t("缺少 ACP 配置", "Missing ACP profile")],
+  ["invalid_selection", t("模型引用无效", "Invalid model reference")],
+  ["unknown_driver", t("后端未注册", "Driver not registered")],
+  ["resume_unsupported", t("不支持续轮", "Resume unsupported")],
+  ["handoff_unsupported", t("不支持交接", "Handoff unsupported")],
+  ["empty_rules_required", t("合并后的规则须为空", "Merged rules must be empty")],
+  ["verified_rule_free_session", t("须核实原会话未接收过规则", "Verify that the original conversation has never received rules")],
 ]);
 
 function admission(item: CatalogItem, source: HandoffSelection | undefined, edits: Draft["edits"],
@@ -27,30 +28,30 @@ function admission(item: CatalogItem, source: HandoffSelection | undefined, edit
   const mode = edits.mode?.value ?? (source?.effective_mode === "plan" ? "plan" : source?.requested_mode ?? "agent");
   if (role === "explore") checks.push(capabilities.explore);
   if (mode === "plan") checks.push(capabilities.plan);
-  const purpose = [handoff ? "交接" : source ? "续轮" : "新建", role === "explore" ? "explore" : mode];
+  const purpose = [handoff ? t("交接", "Handoff") : source ? t("续轮", "Next turn") : t("新建", "New"), role === "explore" ? "explore" : mode];
   const blocks: string[] = [];
   const unavailable = driver === "antigravity" && antigravityProblem(ack);
   if (unavailable) blocks.push(unavailable);
-  else if (!ack.capabilities.includes("turn_selection")) blocks.push("本次连接不支持轮次选择");
+  else if (!ack.capabilities.includes("turn_selection")) blocks.push(t("本次连接不支持轮次选择", "This connection cannot change turn settings"));
   const roleError = rootRoleError(edits.role?.value, source?.role);
   if (roleError) blocks.push(roleError);
   if (profiled && source && !handoff && model && model !== source.model) {
-    blocks.push("已绑定恒星的普通续轮不能更换模型");
+    blocks.push(t("已绑定恒星的普通续轮不能更换模型", "A conversation bound to a star cannot switch models on a regular turn"));
   }
   if (handoff) {
     const blocked = unsupportedHandoff(source.driver, driver);
     if (blocked) blocks.push(blocked);
-    else if (!ack.capabilities.includes("turn_handoff")) blocks.push("本次连接不支持交接");
-    else if (!source.backend_ref) blocks.push("须先核实源绑定");
+    else if (!ack.capabilities.includes("turn_handoff")) blocks.push(t("本次连接不支持交接", "This connection does not support handoff"));
+    else if (!source.backend_ref) blocks.push(t("须先核实源绑定", "Verify the source binding first"));
   }
   const state = blocks.length || checks.some((c) => c.state === "blocked") ? "blocked"
     : checks.some((c) => c.state === "conditional") ? "conditional" : "allowed";
   const codes = new Set(checks.flatMap((c) => [c.reason, ...(c.conditions ?? [])]));
   const details = [...codes].filter((code) => code !== "supported").map((code) => reasons.get(code) ?? code);
-  const label = { allowed: "允许", conditional: "有条件", blocked: "阻断" }[state];
+  const label = { allowed: t("允许", "Allowed"), conditional: t("有条件", "Conditional"), blocked: t("阻断", "Blocked") }[state];
   return {
     state, label: [label, ...purpose].join(" · "),
-    details: [...blocks, ...details].join("，"), codes: [...codes].join(" · "),
+    details: [...blocks, ...details].join(t("，", ", ")), codes: [...codes].join(" · "),
   };
 }
 
@@ -61,14 +62,14 @@ export function createModelPicker(session: ThreadSession, currentDraft: () => Dr
   trigger.append(label);
   const menu = element("section", "", "model-picker");
   menu.popover = "auto";
-  menu.setAttribute("aria-label", "选择下一轮模型");
+  menu.setAttribute("aria-label", t("选择下一轮模型", "Choose the next model"));
   trigger.popoverTargetElement = menu;
   let active: (() => boolean) | undefined;
   let directory: ReturnType<typeof createModelDirectory> | undefined;
   const shortcuts = element("nav", "", "model-shortcuts");
-  shortcuts.setAttribute("aria-label", "模型设置");
-  const add = element("button", "添加模型", "quiet");
-  const manage = element("button", "管理已添加", "quiet");
+  shortcuts.setAttribute("aria-label", t("模型设置", "Model settings"));
+  const add = element("button", t("添加模型", "Add model"), "quiet");
+  const manage = element("button", t("管理已添加", "Saved connections"), "quiet");
   const state = element("span");
   shortcuts.append(add, manage, state);
   for (const button of [add, manage]) {
@@ -117,9 +118,9 @@ export function createModelPicker(session: ThreadSession, currentDraft: () => Dr
     active = valid;
 
     const header = element("div", "", "model-header");
-    const title = element("h3", selectedTree ? "选择下一轮模型" : "选择本次模型");
+    const title = element("h3", selectedTree ? t("选择下一轮模型", "Choose the next model") : t("选择本次模型", "Choose model for this turn"));
     const readOnly = connection.status === "connected" && !connection.negotiated.capabilities.includes("turn_selection");
-    const byHand = element("button", readOnly ? "查看或清除选择" : selectedTree ? "模式与手填" : "恒星、模式与手填", "quiet");
+    const byHand = element("button", readOnly ? t("查看或清除选择", "View or clear selection") : selectedTree ? t("模式与手填", "Mode and manual entry") : t("恒星、模式与手填", "Star, mode and manual entry"), "quiet");
     byHand.onclick = () => {
       if (!valid()) return;
       menu.hidePopover();
@@ -130,12 +131,14 @@ export function createModelPicker(session: ThreadSession, currentDraft: () => Dr
     status.setAttribute("role", "status");
     menu.replaceChildren(header, status, shortcuts);
     if (connection.status !== "connected" || !connection.negotiated.capabilities.includes("config_catalog")) {
-      status.textContent = readOnly ? "本次连接不支持模型目录和轮次选择。已保留草稿。"
-        : "当前无法读取模型目录。可手填后端和完整的 provider/model。";
+      status.textContent = readOnly ? t("本次连接不支持模型目录和轮次选择。已保留草稿。",
+        "This connection does not support the model catalog or turn settings. Your draft is safe.")
+        : t("当前无法读取模型目录。可手填后端和完整的 provider/model。",
+          "Model catalog unavailable. Enter the driver and full provider/model manually.");
       return;
     }
     if (selectedTree && !caughtUp) {
-      status.textContent = "请在会话同步后重新打开模型目录。";
+      status.textContent = t("请在会话同步后重新打开模型目录。", "Reopen the model catalog once the conversation is in sync.");
       return;
     }
     const ack = connection.negotiated;
@@ -149,10 +152,10 @@ export function createModelPicker(session: ThreadSession, currentDraft: () => Dr
         button.dataset.state = decision.state;
         button.title = decision.codes;
         const tags = [driver, item.source];
-        if (model === main) tags.push(selectedTree ? "新对话主模型" : "主模型");
-        if (source && source.driver === driver && source.model === model) tags.push("生效");
+        if (model === main) tags.push(selectedTree ? t("新对话主模型", "New conversation main model") : t("主模型", "Main model"));
+        if (source && source.driver === driver && source.model === model) tags.push(t("生效", "Active"));
         if (model === edits.model?.value && driver === (edits.driver?.value ?? source?.driver ?? "native")) {
-          tags.push("下一轮");
+          tags.push(t("下一轮", "Next turn"));
           button.setAttribute("aria-current", "true");
         }
         if (name) tags.push(name);

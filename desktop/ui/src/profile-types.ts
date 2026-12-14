@@ -1,3 +1,4 @@
+import { t } from "./i18n";
 export type ProfileId = string;
 export type ProfileRevision = string;
 export type ProfileScope = "global" | "workspace" | "project";
@@ -78,7 +79,7 @@ export function profileUsesAntigravity(profile: ProfileModels) {
 }
 
 export function candidateLabel({ driver, model, effort }: ProfileCandidate, index: number) {
-  return (index ? "备用 " + index : "首选") + " · " + driver + " · " + model + " · 强度 " + (effort || "继承");
+  return (index ? t("备用 ", "Fallback ") + index : t("首选", "Preferred")) + " · " + driver + " · " + model + t(" · 强度 ", " · Effort ") + (effort || t("继承", "Inherited"));
 }
 
 export function profileModelLabels(profile: ProfileModels, showEffort = false) {

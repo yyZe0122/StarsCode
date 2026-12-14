@@ -1,14 +1,15 @@
 import { element } from "./turn";
+import { languageKey, languagePreference, t } from "./i18n";
 import "./appearance.css";
 
 const key = "starscode.appearance";
-const themes = { system: "跟随系统", light: "浅色", dark: "深色" };
+const themes = { system: t("跟随系统", "System"), light: t("浅色", "Light"), dark: t("深色", "Dark") };
 const uiFonts = {
-  system: "系统默认", segoe: "Segoe UI", yahei: "Microsoft YaHei UI", deng: "DengXian",
+  system: t("系统默认", "System default"), segoe: "Segoe UI", yahei: "Microsoft YaHei UI", deng: "DengXian",
   noto: "Noto Sans SC", source: "Source Han Sans SC", inter: "Inter",
 };
 const codeFonts = {
-  system: "系统默认", cascadia: "Cascadia Code", mono: "Cascadia Mono", consolas: "Consolas",
+  system: t("系统默认", "System default"), cascadia: "Cascadia Code", mono: "Cascadia Mono", consolas: "Consolas",
   jetbrains: "JetBrains Mono", fira: "Fira Code", courier: "Courier New",
 };
 const sizes = [14, 15, 16, 17, 18, 19, 20];
@@ -39,7 +40,7 @@ export function createAppearance(page: HTMLElement) {
   try {
     value = preferences(JSON.parse(localStorage.getItem(key) ?? "null"));
   } catch {
-    status.textContent = "无法读取本机偏好，已使用默认外观。";
+    status.textContent = t("无法读取本机偏好，已使用默认外观。", "Couldn’t read local preferences. Using the default appearance.");
   }
 
   function applyTheme() {
@@ -58,7 +59,7 @@ export function createAppearance(page: HTMLElement) {
   system.addEventListener("change", applyTheme);
 
   const group = element("fieldset");
-  group.append(element("legend", "主题"));
+  group.append(element("legend", t("主题", "Theme")));
   for (const [id, text] of Object.entries(themes)) {
     const label = element("label");
     const radio = element("input");
@@ -72,37 +73,62 @@ export function createAppearance(page: HTMLElement) {
     label.append(radio, preview, text);
     group.append(label);
   }
-  function select(label: string, entries: Record<string, string>, selected: string | number) {
+  function select(label: string, entries: Record<string, string>, selected: string | number, parent: HTMLElement = fonts) {
     const field = element("label", label, "appearance-field");
     const menu = element("select");
     for (const [id, name] of Object.entries(entries)) menu.add(new Option(name, id));
     menu.value = String(selected);
     field.append(menu);
-    fonts.append(field);
+    parent.append(field);
     return menu;
   }
   const fonts = element("div", "", "appearance-fonts");
-  const ui = select("界面字体", uiFonts, value.ui);
-  const code = select("代码字体", codeFonts, value.code);
-  const size = select("基础字号", Object.fromEntries(sizes.map(n => [n, n + " px"])), value.size);
-  const line = select("行距", Object.fromEntries(spacing.map(n => [n, n.toFixed(1) + " 倍"])), value.line);
+  const languages = { system: "跟随系统 / System", zh: "简体中文 / Simplified Chinese", en: "English / 英文" };
+  let savedLanguage = languagePreference();
+  const language = select(t("界面语言 / Language", "Language / 界面语言"), languages, savedLanguage, page);
+  language.id = "interface-language";
+  const languageStatus = element("p");
+  languageStatus.id = "language-status";
+  languageStatus.setAttribute("role", "status");
+  language.setAttribute("aria-describedby", languageStatus.id);
+  const reminder = t("下次打开桌面窗口时生效。关闭前请先保留草稿和其他未保存内容。",
+    "Changes take effect the next time you open the desktop window. Save drafts and other unsaved work before closing.");
+  languageStatus.textContent = reminder;
+  const ui = select(t("界面字体", "Interface font"), uiFonts, value.ui);
+  const code = select(t("代码字体", "Code font"), codeFonts, value.code);
+  const size = select(t("基础字号", "Text size"), Object.fromEntries(sizes.map(n => [n, n + " px"])), value.size);
+  const line = select(t("行距", "Line spacing"), Object.fromEntries(spacing.map(n => [n, n.toFixed(1) + t(" 倍", "×")])), value.line);
   const sample = element("section", "", "appearance-sample");
-  sample.append(element("strong", "StarsCode"), element("p", "在这里预览对话文字和代码。"),
+  sample.append(element("strong", "StarsCode"), element("p", t("在这里预览对话文字和代码。", "Preview chat text and code here.")),
     element("code", 'const project = "StarsCode"'));
-  const reset = element("button", "恢复默认外观", "quiet");
-  page.append(group, element("h3", "字体与排版"), fonts,
-    element("p", "仅使用本机已安装的字体，缺少时使用系统默认字体。"), sample, reset, status);
+  const reset = element("button", t("恢复默认外观", "Reset appearance"), "quiet");
+  page.append(languageStatus, group, element("h3", t("字体与排版", "Typography")), fonts,
+    element("p", t("仅使用本机已安装的字体，缺少时使用系统默认字体。",
+      "Only installed fonts are used. Missing fonts fall back to the system default.")), sample, reset, status);
 
   function save() {
     apply();
     try {
       localStorage.setItem(key, JSON.stringify(value));
-      status.textContent = "外观已保存到本机。";
+      status.textContent = t("外观已保存到本机。", "Appearance saved on this device.");
     } catch {
-      status.textContent = "本机存储不可用，外观仅在本次打开时生效。";
+      status.textContent = t("本机存储不可用，外观仅在本次打开时生效。", "Storage unavailable. Appearance changes apply only to this window.");
     }
   }
-  page.onchange = () => {
+  page.onchange = event => {
+    if (event.target === language) {
+      const selected = language.value;
+      if (selected !== "system" && selected !== "zh" && selected !== "en") return;
+      try {
+        localStorage.setItem(languageKey, selected);
+        savedLanguage = selected;
+        languageStatus.textContent = t("语言偏好已保存。", "Language saved. ") + reminder;
+      } catch {
+        language.value = savedLanguage;
+        languageStatus.textContent = t("本机存储不可用，语言偏好未保存。", "Storage unavailable. Language preference was not saved.");
+      }
+      return;
+    }
     const theme = group.querySelector<HTMLInputElement>("input:checked")!.value;
     value = preferences({ theme, ui: ui.value, code: code.value, size: Number(size.value), line: Number(line.value) });
     save();

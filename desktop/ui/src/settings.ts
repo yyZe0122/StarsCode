@@ -1,3 +1,4 @@
+import { t, locale } from "./i18n";
 import { config_apply, config_get, config_init, credential_set, type WriteGuard } from "./bridge";
 import { createBindingEditor, drawingNotice } from "./binding-editor";
 import { createCredentialEditor, credentialBindings, submittedBindings } from "./credential-editor";
@@ -25,30 +26,34 @@ function message(node: HTMLElement, text: string) {
 }
 
 const diagnostics: Record<ConfigDiagnostic["code"], string> = {
-  invalid_json: "JSON 格式错误",
-  duplicate_key: "存在重复的键",
-  invalid_fields: "配置字段或模型绑定无效",
-  invalid_env: "环境变量文件格式错误",
+  invalid_json: t("JSON 格式错误", "Invalid JSON"),
+  duplicate_key: t("存在重复的键", "Duplicate key"),
+  invalid_fields: t("配置字段或模型绑定无效", "Invalid configuration field or model binding"),
+  invalid_env: t("环境变量文件格式错误", "Invalid environment file format"),
 };
 
 function renderOverview(view: ConfigView) {
   const { diagnostic, runtime_revision, restart_required, models } = view;
-  const where = diagnostic?.offset ? `，字节位置 ${diagnostic.offset}` : "";
-  const remedy = diagnostic?.code === "invalid_fields" ? "可修复能定位的实例、模型和绑定，其余问题请手动修复原文件后刷新。"
-    : "请手动修复原文件后刷新。";
+  const where = diagnostic?.offset ? (locale === "zh-CN" ? `，字节位置 ${diagnostic.offset}` : `, byte offset ${diagnostic.offset}`) : "";
+  const remedy = diagnostic?.code === "invalid_fields" ? t("可修复能定位的实例、模型和绑定，其余问题请手动修复原文件后刷新。",
+    "You can repair identifiable instances, models and bindings here. Fix other issues in the original file, then refresh.")
+    : t("请手动修复原文件后刷新。", "Fix the original file, then refresh.");
   message(byId("settings-diagnostic"), diagnostic
-    ? `${diagnostic.file} · ${diagnostics[diagnostic.code]}${where}。${remedy}` : "");
-  byId("settings-file").textContent = view.active_file ?? "无";
-  byId("settings-runtime").textContent = view.state === "invalid" ? "请先修复当前配置，新对话不会回退到旧版本"
-    : runtime_revision === null ? "当前版本待加载，新对话按保存的配置核验"
-    : "已加载当前版本，已有会话保留原绑定";
-  byId("settings-restart").textContent = restart_required ? "需要重启才能生效" : "无需重启";
+    ? `${diagnostic.file} · ${diagnostics[diagnostic.code]}${where}${t("。", ". ")}${remedy}` : "");
+  byId("settings-file").textContent = view.active_file ?? t("无", "None");
+  byId("settings-runtime").textContent = view.state === "invalid" ? t("请先修复当前配置，新对话不会回退到旧版本",
+    "Fix the current configuration first. New conversations won’t fall back to an older version.")
+    : runtime_revision === null ? t("当前版本待加载，新对话按保存的配置核验",
+      "Current version not loaded yet. New conversations are checked against the saved configuration.")
+    : t("已加载当前版本，已有会话保留原绑定",
+      "Current version loaded. Existing conversations keep their bindings.");
+  byId("settings-restart").textContent = restart_required ? t("需要重启才能生效", "Restart required") : t("无需重启", "No restart required");
   byId("settings-restart").classList.toggle("restart", restart_required);
   byId("settings-saved-revision").textContent = view.saved_revision;
-  byId("settings-runtime-revision").textContent = runtime_revision ?? "尚未加载";
-  byId("binding-main").textContent = view.main || "未配置";
+  byId("settings-runtime-revision").textContent = runtime_revision ?? t("尚未加载", "Not loaded");
+  byId("binding-main").textContent = view.main || t("未配置", "Not configured");
   for (const slot of ["subagent", "compact", "web", "image"] as const) {
-    byId("binding-" + slot).textContent = models?.[slot] || "未指定";
+    byId("binding-" + slot).textContent = models?.[slot] || t("未指定", "Unspecified");
   }
   byId("binding-image-notice").textContent = drawingNotice;
 }
@@ -58,42 +63,64 @@ function canEdit(view: ConfigView) {
 }
 
 function additionSummary(params: ConfigInitParams | ConfigApplyParams) {
+  const catalogMain = (ref: string) => locale === "zh-CN"
+    ? `已将 ${ref} 加入官方模型目录并设为主模型。`
+    : `Added ${ref} to the official model catalog and set it as the main model.`;
+  const main = (ref: string) => locale === "zh-CN"
+    ? `已将 ${ref} 设为主模型。` : `${ref} is now the main model.`;
+  const added = (ref: string) => locale === "zh-CN"
+    ? `已添加模型 ${ref}，原主模型不变。` : `Added ${ref}. The main model is unchanged.`;
   if ("provider" in params) {
     const fields = params.provider.fields;
-    if (fields.model_ids) return `已将 ${params.main} 加入官方模型目录并设为主模型。`;
-    return `已将 ${params.main} 设为主模型。` + (fields.driver ? "本次未写入官方模型目录。" : "");
+    if (fields.model_ids) return catalogMain(params.main);
+    return main(params.main) + (fields.driver ? t("本次未写入官方模型目录。", " No changes were made to the official model catalog.") : "");
   }
   const [connection, model] = params.ops;
   if (connection.op === "put_provider" && connection.fields.model_ids) {
     const ref = connection.provider_id + "/" + connection.fields.model_ids[0];
-    return model?.op === "set_binding" ? `已将 ${ref} 加入官方模型目录并设为主模型。` : `已添加模型 ${ref}，原主模型不变。`;
+    return model?.op === "set_binding" ? catalogMain(ref) : added(ref);
   }
-  if (model?.op === "set_binding") return `已将 ${model.ref} 设为主模型。`;
-  if (model?.op === "put_model") return `已添加模型 ${model.provider_id}/${model.model_key}，原主模型不变。`;
-  return connection.op === "put_provider" ? `仅添加了连接 ${connection.provider_id}，未保存模型。原主模型不变。` : "配置已保存。";
+  if (model?.op === "set_binding") return main(model.ref);
+  if (model?.op === "put_model") return added(model.provider_id + "/" + model.model_key);
+  return connection.op === "put_provider" ? (locale === "zh-CN"
+    ? `仅添加了连接 ${connection.provider_id}，未保存模型。原主模型不变。`
+    : `Added only the connection ${connection.provider_id}. No model was saved. The main model is unchanged.`) : t("配置已保存。", "Configuration saved.");
 }
 
 const errors = new Map([
-  ["config_conflict", "配置或凭据文件已变化，未覆盖现有内容。"],
-  ["config_exists", "已有配置文件，无法再次创建。"],
-  ["config_unsafe", "文件不符合安全要求，请检查文件类型和权限。"],
-  ["config_io_error", "无法读写配置，请检查文件和访问权限。"],
-  ["config_invalid", "配置无效，请检查实例、模型参数和全部用途绑定。HTTP 实例有模型目录时，引用必须命中目录。"],
-  ["config_in_use", "实例或模型仍被引用，请核对已保存的绑定。"],
-  ["credential_invalid", "凭据目标、键名或值无效。请核对引用，值须为非空单行且无首尾空白。"],
-  ["credential_in_use", "此键还有其他引用。请先解除共享或改绑到独立的键。"],
-  ["idempotency_full", "本机 Core 的写入记录已满，本次未保存。请在活动任务结束并重启 Core 后重试。"],
-  ["request_id_conflict", "请求编号已用于其他操作，本次未保存。请刷新配置后重试。"],
-  ["invalid_argument", "请检查配置字段和引用格式。"],
-  ["unsupported_command", "本次连接不支持配置管理。"],
-  ["instance_changed", "本机 Core 已更换。"],
-  ["write_not_submitted", "本次操作未提交，请核对连接和设置后重新确认。"],
-  ["run_unresolved", "保存结果未知，请勿重复提交。"],
-  ["not_connected", "本机 Core 未连接。"],
-  ["closed", "连接已关闭。"],
-  ["random_failed", "未能生成请求 ID，本次未提交。"],
-  ["slow_consumer", "本机连接繁忙。"],
-  ["core_closing", "本机 Core 正在关闭。"],
+  ["config_conflict", t("配置或凭据文件已变化，未覆盖现有内容。",
+    "Configuration or credentials changed. Existing content was not overwritten.")],
+  ["config_exists", t("已有配置文件，无法再次创建。",
+    "A configuration file already exists. Can’t create another.")],
+  ["config_unsafe", t("文件不符合安全要求，请检查文件类型和权限。",
+    "The file failed a safety check. Check the file type and permissions.")],
+  ["config_io_error", t("无法读写配置，请检查文件和访问权限。",
+    "Can’t read or write the configuration. Check the file and permissions.")],
+  ["config_invalid", t("配置无效，请检查实例、模型参数和全部用途绑定。HTTP 实例有模型目录时，引用必须命中目录。",
+    "Invalid configuration. Review instance settings, model parameters and all assignments. References to an HTTP instance with a model catalog must match a catalog entry.")],
+  ["config_in_use", t("实例或模型仍被引用，请核对已保存的绑定。",
+    "The instance or model is still in use. Review saved bindings.")],
+  ["credential_invalid", t("凭据目标、键名或值无效。请核对引用，值须为非空单行且无首尾空白。",
+    "Invalid credential target, key or value. Check the reference. Use a nonempty, single-line value without surrounding whitespace.")],
+  ["credential_in_use", t("此键还有其他引用。请先解除共享或改绑到独立的键。",
+    "Other references use this key. Remove sharing or bind a separate key first.")],
+  ["idempotency_full", t("本机 Core 的写入记录已满，本次未保存。请在活动任务结束并重启 Core 后重试。",
+    "The local Core’s write history is full. Changes weren’t saved. Wait for active tasks to finish, restart Core and try again.")],
+  ["request_id_conflict", t("请求编号已用于其他操作，本次未保存。请刷新配置后重试。",
+    "This request ID was used for another action. Changes weren’t saved. Refresh the configuration and try again.")],
+  ["invalid_argument", t("请检查配置字段和引用格式。", "Check the configuration fields and reference format.")],
+  ["unsupported_command", t("本次连接不支持配置管理。",
+    "Configuration management isn’t available on this connection.")],
+  ["instance_changed", t("本机 Core 已更换。", "The local Core has changed.")],
+  ["write_not_submitted", t("本次操作未提交，请核对连接和设置后重新确认。",
+    "Action not submitted. Check your connection and settings, then confirm again.")],
+  ["run_unresolved", t("保存结果未知，请勿重复提交。", "Save outcome unknown. Don’t submit again.")],
+  ["not_connected", t("本机 Core 未连接。", "Not connected to the local Core.")],
+  ["closed", t("连接已关闭。", "Connection closed.")],
+  ["random_failed", t("未能生成请求 ID，本次未提交。",
+    "Couldn’t generate a request ID. Nothing was submitted.")],
+  ["slow_consumer", t("本机连接繁忙。", "The local connection is busy.")],
+  ["core_closing", t("本机 Core 正在关闭。", "The local Core is shutting down.")],
 ]);
 
 type SaveResult =
@@ -109,15 +136,15 @@ type Editor = ReturnType<typeof createProviderEditor> & {
 };
 
 // Use only known error codes and the request ID, never an exception or peer detail.
-function problem(error: unknown, writing: boolean, uncertain = "保存结果未知，请勿重复提交。") {
+function problem(error: unknown, writing: boolean, uncertain = t("保存结果未知，请勿重复提交。", "Save outcome unknown. Don’t submit again.")) {
   const failure = error as BridgeError | null;
   const code = failure?.code ?? "";
   const id = failure?.request_id;
   const description = errors.get(code);
   const unknown = writing && (!description || code === "run_unresolved");
   const verify = unknown || (writing && ["config_conflict", "config_exists", "instance_changed"].includes(code));
-  const reason = unknown ? uncertain : description ?? "无法读取本机配置，请刷新。";
-  const request = id && /^[A-Za-z0-9_.:-]{1,64}$/.test(id) ? `\n请求 ID  ${id}` : "";
+  const reason = unknown ? uncertain : description ?? t("无法读取本机配置，请刷新。", "Can’t read local settings. Refresh to try again.");
+  const request = id && /^[A-Za-z0-9_.:-]{1,64}$/.test(id) ? (locale === "zh-CN" ? `\n请求 ID  ${id}` : `\nRequest ID  ${id}`) : "";
   return { message: reason + request, verify, unknown };
 }
 
@@ -140,8 +167,8 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
   const directory = byId<HTMLFieldSetElement>("settings-directory");
   const host = byId("settings-editor");
   const bindings = byId<HTMLButtonElement>("settings-edit-bindings");
-  const manage = element("button", "管理本地凭据", "quiet settings-manage");
-  const editInstance = element("button", "编辑实例", "quiet settings-manage");
+  const manage = element("button", t("管理本地凭据", "Manage local credentials"), "quiet settings-manage");
+  const editInstance = element("button", t("编辑实例", "Edit instance"), "quiet settings-manage");
   const remove = element("button", "", "quiet settings-remove");
   const comparison = element("div", "", "provider-comparison");
   const showDirectory = createSettingsDirectory(directory, (params, create) => {
@@ -186,7 +213,7 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
 
   function resetDiscard() {
     confirmDiscard = false;
-    back.textContent = adding?.initial ? "退出草稿" : adding ? "已添加" : "返回目录";
+    back.textContent = adding?.initial ? t("退出草稿", "Exit draft") : adding ? t("已添加", "Saved connections") : t("返回目录", "Back to list");
   }
   function edited() {
     resetDiscard();
@@ -268,19 +295,21 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
   function compare(draft: Editor, next: ConfigView, verify: boolean) {
     comparison.replaceChildren();
     const stale = !matches(draft, next);
-    if (stale) comparison.append(element("p", "版本或连接已变化。已保留草稿，请核对后返回目录重新打开。", "warning"));
+    if (stale) comparison.append(element("p", t("版本或连接已变化。已保留草稿，请核对后返回目录重新打开。",
+      "The version or connection changed. Your draft is retained. Review it, then return to the list and reopen."), "warning"));
     if (!stale && !verify) return;
     if (!draft.params.provider_id) {
-      if (canEdit(next)) comparison.append(element("p", "请核对上方已保存的绑定。"));
+      if (canEdit(next)) comparison.append(element("p", t("请核对上方已保存的绑定。", "Review the saved bindings above.")));
       return;
     }
     if (!next.provider) {
-      comparison.append(element("p", next.state === "editable" ? "当前文件中没有此实例。" : "当前配置无法定位此实例。"));
+      comparison.append(element("p", next.state === "editable" ? t("当前文件中没有此实例。", "This instance isn’t in the current file.") : t("当前配置无法定位此实例。",
+        "Can’t locate this instance in the current configuration.")));
       return;
     }
     const key = draft.params.model_key;
     if (key && !next.model) {
-      comparison.append(element("p", "当前文件中没有此模型条目。"));
+      comparison.append(element("p", t("当前文件中没有此模型条目。", "This model isn’t in the current file.")));
       return;
     }
     const details = element("details");
@@ -288,36 +317,43 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
       const ids = next.provider.model_ids ?? [];
       const efforts = new Map(Object.entries(next.provider.model_efforts ?? {}));
       const supported = new Map(Object.entries(next.provider.supported_efforts ?? {}));
-      const rows = ids.map(id => [id, efforts.has(id) && "推理强度 " + efforts.get(id),
-        supported.has(id) && "可选 " + supported.get(id)!.join("、")].filter(Boolean).join(" · "));
-      details.append(element("summary", "核对已保存的官方模型目录（只读）"), element("p", rows.join("\n") || "目录为空。"));
+      const rows = ids.map(id => [id, efforts.has(id) && t("推理强度 ", "Reasoning effort ") + efforts.get(id),
+        supported.has(id) && t("可选 ", "Available ") + supported.get(id)!.join(t("、", ", "))].filter(Boolean).join(" · "));
+      details.append(element("summary", t("核对已保存的官方模型目录（只读）", "Review saved official model catalog (read-only)")),
+        element("p", rows.join("\n") || t("目录为空。", "Empty catalog.")));
       comparison.append(details);
       return;
     }
     const latest = key ? createModelEditor(next.provider.id, key, next) : createProviderEditor(next.provider.id, next.provider, () => ack);
     latest.fields.disabled = true;
     latest.heading.textContent = key ? next.provider.id + "/" + key : next.provider.id;
-    details.append(element("summary", key ? "核对已保存的模型（只读）" : "核对已保存的实例（只读）"), latest.fields);
+    details.append(element("summary", key ? t("核对已保存的模型（只读）", "Review saved model (read-only)") : t("核对已保存的实例（只读）", "Review saved instance (read-only)")), latest.fields);
     comparison.append(details);
   }
 
   function outcome() {
     if (!result) return "";
     if ("message" in result) {
-      const previous = ack && ack.instance_id !== result.instance ? "先前 Core 的保存请求\n" : "";
-      const next = credentials ? "请先核实凭据目标。确认后可重新输入，无需再次保存配置。" : "请先核实配置，再决定下一步。";
+      const previous = ack && ack.instance_id !== result.instance ? t("先前 Core 的保存请求\n", "Save request from the previous Core\n") : "";
+      const next = credentials ? t("请先核实凭据目标。确认后可重新输入，无需再次保存配置。",
+        "Verify the credential target first. You can reenter the value without saving the configuration again.")
+        : t("请先核实配置，再决定下一步。", "Verify the configuration before continuing.");
       return previous + result.message + (result.verify ? "\n" + next : "");
     }
-    if (ack?.instance_id !== result.instance) return "先前的 Core 已确认操作，请核对当前配置。\n" + result.summary;
-    if (view && view.saved_revision !== result.receipt.saved_revision) return result.summary + "保存后文件又有变化，以下为当前配置。";
-    return result.summary + (result.receipt.restart_required ? "重启 Core 后生效。"
-      : "\n新对话使用已保存的配置。已有会话保留原绑定，仅轮换密钥时下轮使用新值，进程环境变量优先。");
+    if (ack?.instance_id !== result.instance) return t("先前的 Core 已确认操作，请核对当前配置。\n",
+      "The previous Core confirmed the action. Verify the current configuration.\n") + result.summary;
+    if (view && view.saved_revision !== result.receipt.saved_revision) return result.summary + t("保存后文件又有变化，以下为当前配置。",
+      " The file changed again after saving. Current settings are shown below.");
+    return result.summary + (result.receipt.restart_required ? t("重启 Core 后生效。", " Changes take effect after Core restarts.")
+      : t("\n新对话使用已保存的配置。已有会话保留原绑定，仅轮换密钥时下轮使用新值，进程环境变量优先。",
+        "\nNew conversations use the saved settings. Existing ones keep their bindings. If you only rotate a key, the next turn uses the new value. Process environment variables take priority."));
   }
 
   function showDraft() {
     const dirty = (editor?.dirty() || adding && setup.dirty() || credentials?.hasSecret()) && !writing && !needsCheck();
-    byId("settings-dismiss").textContent = adding?.initial && !writing ? "稍后配置" : dirty ? "保留草稿并关闭" : "完成";
-    message(byId("settings-draft"), dirty ? "未保存" + (credentials?.hasSecret() || adding && setup.hasSecret() ? " · 离开会清空密钥" : "") : "");
+    byId("settings-dismiss").textContent = adding?.initial && !writing ? t("稍后配置", "Set up later") : dirty ? t("保留草稿并关闭", "Keep draft and close") : t("完成", "Done");
+    message(byId("settings-draft"), dirty ? t("未保存", "Unsaved")
+      + (credentials?.hasSecret() || adding && setup.hasSecret() ? t(" · 离开会清空密钥", " · Leaving clears the key") : "") : "");
   }
 
   function render(discover = false) {
@@ -328,32 +364,41 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
     const busy = reading || writing;
     const restart = view?.restart_required ?? (result && "receipt" in result
       && result.instance === ack?.instance_id && result.receipt.restart_required);
-    const badge = writing ? "保存中" : check ? "待核实" : readError ? "读取失败"
-      : missing ? "待设置" : view?.state === "invalid" ? "需修复" : restart ? "需重启" : "";
+    const badge = writing ? t("保存中", "Saving") : check ? t("待核实", "Verify") : readError ? t("读取失败", "Load failed")
+      : missing ? t("待设置", "Setup needed") : view?.state === "invalid" ? t("需修复", "Needs repair") : restart ? t("需重启", "Restart needed") : "";
     byId("settings-badge").textContent = badge;
     const canInspect = connection?.capabilities.some(name => name === "provider_probe" || name === "provider_models_discover"
       || name === "official_cli_check" || name === "model_metadata_refresh");
     const catalog = connection?.capabilities.includes("config_catalog") ?? false;
-    const access = !connection ? "未连接" : !ack ? catalog ? "目录只读" : canInspect ? "仅可检查" : "无配置管理权限" : "";
-    const state = [badge || (reading ? "读取中" : ""), access, !busy && !check && hasDraft() && "继续编辑"].filter(Boolean).join(" · ");
+    const access = !connection ? t("未连接", "Disconnected")
+      : !ack ? catalog ? t("目录只读", "Read-only catalog") : canInspect ? t("仅可检查", "Checks only") : t("无配置管理权限", "No configuration access") : "";
+    const state = [badge || (reading ? t("读取中", "Loading") : ""), access, !busy && !check && hasDraft() && t("继续编辑", "Keep editing")].filter(Boolean).join(" · ");
     const providerState = byId("settings-provider-state");
     providerState.textContent = links.state.textContent = state;
     providerState.classList.toggle("warning", check || !!readError || !!restart);
     providers.disabled = links.add.disabled = !ack;
     existing.disabled = links.manage.disabled = !ack && !catalog && !canInspect && !editing && !writing && !result;
     if (providersOpen()) {
-      page(!!adding || enterAdd, adding?.initial ? "首次设置" : adding || enterAdd ? "添加模型"
-        : credentials ? "本地凭据" : editor?.officialModels ? "官方模型目录" : editor?.params.model_key ? "模型设置"
-        : editor?.params.provider_id ? "连接设置" : editor ? "默认模型与用途" : "已添加的连接与模型");
+      page(!!adding || enterAdd, adding?.initial ? t("首次设置", "First setup") : adding || enterAdd ? t("添加模型", "Add model")
+        : credentials ? t("本地凭据", "Local credentials")
+        : editor?.officialModels ? t("官方模型目录", "Official model catalog") : editor?.params.model_key ? t("模型设置", "Model settings")
+        : editor?.params.provider_id ? t("连接设置", "Connection settings")
+        : editor ? t("默认模型与用途", "Default model and assignments") : t("已添加的连接与模型", "Saved connections and models"));
     }
     feedback.classList.toggle("warning", !!result && "message" in result);
     message(feedback, outcome());
-    const stale = adding && !setupCurrent() ? "版本或连接已变化。已保留草稿，请退出草稿并重新核对。" : "";
+    const stale = adding && !setupCurrent() ? t("版本或连接已变化。已保留草稿，请退出草稿并重新核对。",
+      "Version or connection changed. Draft retained. Exit the draft and check again.") : "";
     const readOnly = !ack && catalog && !editing && !check && !busy;
     const readOnlyModels = !!editor?.officialModels && !ack?.capabilities.includes("official_local_auth");
-    const hint = readOnly ? "本次连接没有配置管理权限，已添加的模型仅供查看。" : writing ? "正在等待保存回执…" : reading ? "正在读取本机配置…" : unavailable || readError || stale
-      || (readOnlyModels ? "官方模型目录只读。请重新连接支持 official_local_auth 的 Core 后保存。" : "");
-    message(status, hint || (first ? "首次添加的模型将用作主模型。可稍后配置，添加不会发送任务。" : ""));
+    const hint = readOnly ? t("本次连接没有配置管理权限，已添加的模型仅供查看。",
+      "No configuration management permission. Saved models are read-only.")
+      : writing ? t("正在等待保存回执…", "Waiting for save confirmation…")
+      : reading ? t("正在读取本机配置…", "Reading local settings…") : unavailable || readError || stale
+      || (readOnlyModels ? t("官方模型目录只读。请重新连接支持 official_local_auth 的 Core 后保存。",
+        "The official model catalog is read-only. Reconnect to a Core that supports official_local_auth before saving.") : "");
+    message(status, hint || (first ? t("首次添加的模型将用作主模型。可稍后配置，添加不会发送任务。",
+      "Your first model becomes the main model. You can set it up later. Adding it won’t send a task.") : ""));
     status.classList.toggle("warning", !!readError || !!stale || readOnlyModels);
     byId("settings-overview").hidden = !readOnly && (!view || (missing && !view.runtime_revision));
     byId("settings-versions").hidden = !view;
@@ -385,19 +430,23 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
     form.hidden = !adding;
     byId<HTMLFieldSetElement>("setup-fields").disabled = busy || check || !ack || !setupCurrent();
     save.hidden = form.hidden && !editor;
-    const kind = editor?.officialModels ? "模型目录" : editor?.params.model_key ? "模型" : editor?.params.provider_id ? "实例" : "绑定";
-    if (editor) save.textContent = (editor.deleting ? "确认删除" : "保存") + kind;
-    else if (!form.hidden) setup.update();
+    if (editor) {
+      save.textContent = editor.deleting
+        ? editor.params.model_key ? t("确认删除模型", "Confirm model deletion") : t("确认删除实例", "Confirm instance deletion")
+        : editor.officialModels ? t("保存模型目录", "Save model catalog")
+        : editor.params.model_key ? t("保存模型", "Save model")
+        : editor.params.provider_id ? t("保存实例", "Save instance") : t("保存绑定", "Save bindings");
+      remove.textContent = editor.params.model_key ? t("删除模型…", "Delete model…") : t("删除实例…", "Delete instance…");
+    } else if (!form.hidden) setup.update();
     save.classList.toggle("deleting", !!editor?.deleting);
     save.disabled = !providersOpen() || busy || check || !ack || !view || (editor ? !matches(editor, view) : !setupCurrent());
     editInstance.disabled = save.disabled;
     if (readOnlyModels) save.disabled = true;
     remove.hidden = !editor?.params.provider_id || editor.officialModels || editor.deleting || !(editor.params.model_key ? view?.model : view?.provider);
-    remove.textContent = "删除" + kind + "…";
     manage.disabled = remove.disabled = save.disabled;
     refresh.hidden = !ack && !check;
     refresh.disabled = busy || !ack;
-    refresh.textContent = check ? credentials ? "核实凭据目标" : "核实配置" : "刷新";
+    refresh.textContent = check ? credentials ? t("核实凭据目标", "Verify credential target") : t("核实配置", "Verify configuration") : t("刷新", "Refresh");
     showDraft();
     renderInspections(discover);
     if (providersOpen() && !panel.contains(document.activeElement)) title.focus();
@@ -409,7 +458,8 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
       if (!add) {
         if (back.hidden) return title.focus();
         if (!hasDraft()) return back.click();
-        message(status, "请先保存当前修改，或使用右上角的返回按钮退出编辑。");
+        message(status, t("请先保存当前修改，或使用右上角的返回按钮退出编辑。",
+          "Save your changes first or use the back button at the top right to exit the editor."));
         body.scrollTop = 0;
         back.focus();
         return;
@@ -417,7 +467,8 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
       if (add && (adding || editor || credentials)) {
         if (adding) return setup.focus();
         if (hasDraft()) {
-          message(status, "请先保存或返回目录放弃当前编辑，再添加新连接。");
+          message(status, t("请先保存或返回目录放弃当前编辑，再添加新连接。",
+            "Save first or return to the list to discard edits before adding another connection."));
           body.scrollTop = 0;
           back.focus();
           return;
@@ -485,7 +536,7 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
       if (adding && !setup.dirty() && !setupCurrent()) closeEditor();
       if (verify && result && "message" in result && result.verify) {
         result.verify = false;
-        result.message += "\n已重新读取，原请求未重发。";
+        result.message += t("\n已重新读取，原请求未重发。", "\nReloaded. The original request was not resent.");
       }
       renderOverview(next);
       const create = (intent === "create" || candidate) && next.state === "editable";
@@ -510,15 +561,19 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
           draft = createOfficialModels(next.provider, next, editorConnection,
             create && owner.capabilities.includes("official_local_auth") ? model_key : undefined);
         } else if (provider_id && model_key) {
-          if (next.provider?.driver) readError = "请打开对应的官方连接选模型，或在「更改默认与用途」中填写完整引用。";
-          else if (!next.provider) readError = "无法定位此 HTTP 实例，请先核对实例 ID。";
+          if (next.provider?.driver) readError = t("请打开对应的官方连接选模型，或在「更改默认与用途」中填写完整引用。",
+            "Open the official connection to choose a model or enter a full reference under Change default and assignments.");
+          else if (!next.provider) readError = t("无法定位此 HTTP 实例，请先核对实例 ID。",
+            "Can’t locate this HTTP instance. Check the instance ID first.");
           else if (next.model || create) draft = createModelEditor(provider_id, model_key, next);
-          else readError = "此引用没有同名模型条目。请按「实例 ID/完整模型键」查找。若实例为 p、模型键本身为 p/m，请输入 p/p/m。";
+          else readError = t("此引用没有同名模型条目。请按「实例 ID/完整模型键」查找。若实例为 p、模型键本身为 p/m，请输入 p/p/m。",
+            "No model matches that reference. Search by instance ID/full model key. For instance p with model key p/m, enter p/p/m.");
         } else if (provider_id) {
           if (next.provider) draft = createProviderEditor(provider_id, next.provider, editorConnection,
             next.state === "editable" ? next.saved_revision : undefined);
           else if (create) startAdding(owner, next, provider_id);
-          else readError = next.state === "invalid" ? "无法定位此实例，请核对 ID 或手动修复原文件。" : "该实例已不存在，请重新选择。";
+          else readError = next.state === "invalid" ? t("无法定位此实例，请核对 ID 或手动修复原文件。",
+            "Can’t locate the instance. Check the ID or repair the original file manually.") : t("该实例已不存在，请重新选择。", "The instance no longer exists. Choose another one.");
         }
       }
       if (draft) {
@@ -531,7 +586,8 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
             editor.fields.querySelector(".provider-references")!.before(manage);
             manage.onclick = (event) => {
               if (event.detail > 1 || !providersOpen() || manage.disabled || !editor || !view || !matches(editor, view)) return;
-              if (editor.dirty()) return editor.inform("请先保存实例更改，或返回目录放弃草稿后再管理凭据。");
+              if (editor.dirty()) return editor.inform(t("请先保存实例更改，或返回目录放弃草稿后再管理凭据。",
+                "Save instance changes or return to the list to discard the draft before managing credentials."));
               result = undefined;
               openCredentials(targets, editor.revision, false);
             };
@@ -542,7 +598,7 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
       if (token !== generation) return;
       if (editor || credentials || !params.provider_id) view = undefined;
       readError = problem(error, false).message;
-      if (candidate) readError += "\n请刷新设置并重新打开实例。";
+      if (candidate) readError += t("\n请刷新设置并重新打开实例。", "\nRefresh settings and reopen the instance.");
     }
     reading = false;
     const focusSetup = (enterAdd || adding !== previousSetup) && setupCurrent();
@@ -570,13 +626,15 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
   };
   editInstance.onclick = event => {
     if (event.detail > 1 || !providersOpen() || !editor?.officialModels || editInstance.disabled) return;
-    if (editor.dirty()) return editor.inform("请先保存模型目录，或返回目录放弃草稿后再编辑实例。");
+    if (editor.dirty()) return editor.inform(t("请先保存模型目录，或返回目录放弃草稿后再编辑实例。",
+      "Save the model catalog or return to the list to discard the draft before editing the instance."));
     result = undefined;
     void load(false, editor.params, { revision: editor.revision, instance: true });
   };
   remove.onclick = (event) => {
     if (event.detail > 1 || !providersOpen() || !editor || remove.disabled || remove.hidden) return;
-    if (editor.dirty()) return editor.inform("请先保存更改，或返回目录放弃草稿后再删除。");
+    if (editor.dirty()) return editor.inform(t("请先保存更改，或返回目录放弃草稿后再删除。",
+      "Save changes or return to the list to discard the draft before deleting."));
     result = undefined;
     void load(false, editor.params, "delete");
   };
@@ -614,16 +672,20 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
     try {
       const receipt = await request.pending;
       if (owner === ack) credentials.saved(receipt.saved_revision);
-      result = { instance, receipt, summary: request.name + (deleting ? " 的本地值已删除，引用已保留。" : " 的本地值已保存。") };
+      result = { instance, receipt, summary: request.name + (deleting
+        ? t(" 的本地值已删除，引用已保留。", " · Local value deleted. Reference retained.")
+        : t(" 的本地值已保存。", " · Local value saved.")) };
       view = undefined;
       if (owner === ack) refreshModels();
     } catch (error) {
-      const failure = problem(error, true, deleting ? "删除结果未知，请勿重复提交。"
-        : "凭据保存结果未知，请勿重复提交。「本地已设置」不能证明新值已写入。");
+      const failure = problem(error, true, deleting ? t("删除结果未知，请勿重复提交。", "Deletion outcome unknown. Don’t submit again.")
+        : t("凭据保存结果未知，请勿重复提交。「本地已设置」不能证明新值已写入。",
+          "Credential save outcome unknown. Don’t submit again. “Set locally” doesn’t prove the new value was written."));
       const saved = credentials.secondStep && !deleting;
-      const summary = failure.unknown ? (saved ? "配置已保存。" : "")
-        : deleting ? "本地凭据未删除。" : saved ? "配置已保存，凭据未保存。" : "凭据未保存。";
-      result = { instance, verify: true, message: `${request.name}\n${summary}${failure.message}` };
+      const summary = failure.unknown ? (saved ? t("配置已保存。", "Configuration saved.") : "")
+        : deleting ? t("本地凭据未删除。", "Local credentials were not deleted.")
+        : saved ? t("配置已保存，凭据未保存。", "Configuration saved. Credentials not saved.") : t("凭据未保存。", "Credentials were not saved.");
+      result = { instance, verify: true, message: `${request.name}\n` + [summary, failure.message].filter(Boolean).join(t("", " ")) };
     }
     writing = false;
     if (ack && !needsCheck()) void load();
@@ -635,11 +697,12 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
     const instance = guard.ack.instance_id;
     const { target, key } = binding;
     const provider_id = target.provider_id;
-    const name = `${provider_id} · API 密钥 · ${key}\n`;
+    const name = (locale === "zh-CN" ? `${provider_id} · API 密钥 · ${key}\n` : `${provider_id} · API key · ${key}\n`);
     const skipped = (reason: string) => ({
-      instance, verify: true, message: name + "配置已保存，凭据未保存。" + reason,
+      instance, verify: true, message: name + t("配置已保存，凭据未保存。", "Configuration saved. Credentials not saved. ") + reason,
     });
-    const interrupted = "连接或页面已变化，请重新打开该实例核对引用。";
+    const interrupted = t("连接或页面已变化，请重新打开该实例核对引用。",
+      "Connection or page changed. Reopen the instance to verify references.");
     if (!guard.current()) return skipped(interrupted);
     let confirmed: ConfigView;
     try {
@@ -651,17 +714,21 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
     const ref = confirmed.provider?.options?.apiKey;
     if (confirmed.state !== "editable" || confirmed.saved_revision !== revision || confirmed.provider?.id !== provider_id
       || target.field !== "apiKey" || ref?.source !== "env" || ref.key !== key) {
-      return skipped("版本或凭据引用已变，请重新核对。");
+      return skipped(t("版本或凭据引用已变，请重新核对。",
+        "The version or credential reference changed. Check again."));
     }
-    if (ref.process_override) return skipped("进程环境已有优先值，本机值未改变。");
-    if (ref.local_set) return skipped("已保留该键原有的本地值，核实后可手动更新。");
+    if (ref.process_override) return skipped(t("进程环境已有优先值，本机值未改变。",
+      "A process environment override takes priority. The local value is unchanged."));
+    if (ref.local_set) return skipped(t("已保留该键原有的本地值，核实后可手动更新。",
+      "The previous local value was kept. Verify it before updating manually."));
     try {
       const params = { expected_revision: revision, target, key, value: setup.takeSecret() };
       const receipt = await credential_set({ ...guard, params });
-      return { instance, receipt, summary: summary + "\n" + name + "本地凭据已保存。" };
+      return { instance, receipt, summary: summary + "\n" + name + t("本地凭据已保存。", "Local credentials saved.") };
     } catch (error) {
-      const failure = problem(error, true, "凭据保存结果未知，请勿重复提交。「本地已设置」不能证明新值已写入。");
-      return failure.unknown ? { instance, verify: true, message: name + "配置已保存。" + failure.message }
+      const failure = problem(error, true, t("凭据保存结果未知，请勿重复提交。「本地已设置」不能证明新值已写入。",
+        "Credential save outcome unknown. Don’t submit again. “Set locally” doesn’t prove the new value was written."));
+      return failure.unknown ? { instance, verify: true, message: name + t("配置已保存。", "Configuration saved. ") + failure.message }
         : skipped(failure.message);
     }
   }
@@ -700,7 +767,7 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
       } catch (error) {
         setup.clear();
         writing = false;
-        result = { instance: owner.instance_id, verify: true, message: "未提交新连接。" + problem(error, false).message };
+        result = { instance: owner.instance_id, verify: true, message: t("未提交新连接。", "New connection not submitted. ") + problem(error, false).message };
         render();
         return;
       }
@@ -711,14 +778,16 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
       configRevision = receipt.saved_revision;
       const driver = "provider" in params && params.provider.fields.driver;
       const hint = driver ? firstTurnHint(driver) : targets.length && !guard.current()
-        ? "请重新打开实例核对凭据引用，再按需保存本地值。" : "";
-      const summary = editor?.officialModels ? "官方模型目录已保存。主模型和其他绑定不变，仍可手填模型名。"
-        : editor ? "配置已保存。" : additionSummary(params);
+        ? t("请重新打开实例核对凭据引用，再按需保存本地值。",
+          "Reopen the instance to verify credential references, then save local values as needed.") : "";
+      const summary = editor?.officialModels ? t("官方模型目录已保存。主模型和其他绑定不变，仍可手填模型名。",
+        "Official model catalog saved. The main model and other bindings are unchanged. You can still enter model names manually.")
+        : editor ? t("配置已保存。", "Configuration saved.") : additionSummary(params);
       result = withSecret ? await saveSetupCredential(guard, configRevision, targets[0], summary)
-        : { instance: owner.instance_id, receipt, summary: summary + hint };
+        : { instance: owner.instance_id, receipt, summary: [summary, hint].filter(Boolean).join(t("", " ")) };
     } catch (error) {
       const failure = problem(error, true);
-      if (withSecret) failure.message += "\n未提交本地凭据。";
+      if (withSecret) failure.message += t("\n未提交本地凭据。", "\nLocal credentials not submitted.");
       result = { instance: owner.instance_id, ...failure };
     }
     if (!editor) setup.clear();
@@ -728,7 +797,8 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
     // Keep late receipts, but only the initiating page may advance to a new editor.
     const current = guard.current();
     if (!current && configRevision && withSecret && "message" in result) {
-      result.message += "\n核实配置后，请重新打开上述实例，在「管理本地凭据」中检查该键。";
+      result.message += t("\n核实配置后，请重新打开上述实例，在「管理本地凭据」中检查该键。",
+        "\nAfter verifying the configuration, reopen the instance above and check the key under Manage local credentials.");
     }
     const selected = editor?.deleting || !current ? {} : editor?.params;
     if (configRevision && current && targets.length && (!withSecret || needsCheck() || targets.length > 1)) {
@@ -758,7 +828,7 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
     if (!providersOpen() || back.hidden || reading || writing || needsCheck() || event.detail > 1) return;
     if ((editor?.dirty() || adding && setup.dirty() || credentials?.hasSecret()) && !confirmDiscard) {
       confirmDiscard = true;
-      back.textContent = "放弃草稿并返回";
+      back.textContent = t("放弃草稿并返回", "Discard draft and return");
       return;
     }
     closeEditor();
@@ -798,8 +868,10 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
     if (!writing && !needsCheck() && !hasDraft() && (editor || adding)) closeEditor();
     connection = state.status === "connected" ? { ...state.negotiated } : undefined;
     ack = connection?.capabilities.includes("config_manage") ? connection : undefined;
-    unavailable = ack ? "" : state.status === "connected" ? "本次连接不支持配置管理。"
-      : "本机 Core 未连接，请回到工作台重新连接。";
+    unavailable = ack ? "" : state.status === "connected" ? t("本次连接不支持配置管理。",
+      "Configuration management isn’t available on this connection.")
+      : t("本机 Core 未连接，请回到工作台重新连接。",
+        "Disconnected from the local Core. Return to the workspace and reconnect.");
     view = undefined;
     readError = "";
     reading = false;

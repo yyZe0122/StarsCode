@@ -38,7 +38,7 @@
 #diagnostics-panel .quiet[aria-disabled="false"]:hover, #diagnostics-panel .log-tools button:last-child[aria-disabled="false"] {
   color: var(--accent);
 }
-.log-tools { gap: 0.25rem; padding-block: 0.5rem; }
+.log-tools { gap: 0.25rem; padding-block: 0.5rem; flex-wrap: wrap; }
 .log-tools button { padding-inline: 0.5rem; }
 .log-tools button:first-of-type { margin-left: 0.25rem; color: var(--accent); }
 #diagnostics-panel footer {
@@ -90,6 +90,7 @@
   gap: 0.25rem 0.875rem;
 }
 .log-scroll dd { font-family: var(--mono); user-select: all; }
+.log-scroll time { font-variant-numeric: tabular-nums; }
 .log-empty, .log-boundary, .log-gap { padding: 0.5rem 1.125rem; color: var(--muted); }
 .log-empty { text-align: center; padding-block: 1.5rem; }
 .log-boundary { background: var(--side); font-size: 0.75rem; }
@@ -102,7 +103,15 @@
 @container settings (max-width: 44rem) {
   #diagnostics-panel form { grid-template-columns: minmax(0, 1fr) auto auto; }
   #diagnostics-panel label:nth-child(2) { grid-column: span 2; }
-  .log-tools { flex-wrap: wrap; }
   .log-scroll summary { grid-template-columns: 0.5rem 1fr 7rem 4rem; row-gap: 0.25rem; }
   .log-scroll summary span:nth-child(4) { grid-column: 2; }
+}
+@container settings (max-width: 54rem) {
+  #diagnostics-panel form:lang(en) { grid-template-columns: minmax(0, 1fr) auto auto; }
+  #diagnostics-panel:lang(en) label:nth-child(2) { grid-column: span 2; }
+}
+@container settings (max-width: 32rem) {
+  #diagnostics-panel form:lang(en) { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  #diagnostics-panel:lang(en) label { grid-column: 1 / -1; justify-content: space-between; }
+  #diagnostics-panel:lang(en) select { min-width: 0; }
 }

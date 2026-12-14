@@ -1,3 +1,4 @@
+import { t } from "./i18n";
 import { input, label, select } from "./provider-editor";
 import type { ThreadSession } from "./session";
 import { element } from "./turn";
@@ -12,11 +13,11 @@ import {
 import { createWorkflowModelPicker } from "./workflow-model-picker";
 import "./workflow-node-editor.css";
 
-const layers = { global: "全局", workspace: "工作区", project: "项目" };
-const kinds = { star: "恒星", planet: "行星", human_gate: "人工门" };
-const directions = { inputs: "输入", outputs: "输出" };
-const modalities = { text: "文本", image: "图片", video: "视频" };
-const edgeKinds = { delegate: "委派", precedes: "前置", artifact: "产物", rework: "返工" };
+const layers = { global: t("全局", "Global"), workspace: t("工作区", "Workspace"), project: t("项目", "Project") };
+const kinds = { star: t("恒星", "Star"), planet: t("行星", "Planet"), human_gate: t("人工门", "Human gate") };
+const directions = { inputs: t("输入", "Input"), outputs: t("输出", "Output") };
+const modalities = { text: t("文本", "Text"), image: t("图片", "Image"), video: t("视频", "Video") };
+const edgeKinds = { delegate: t("委派", "Delegation"), precedes: t("前置", "Prerequisite"), artifact: t("产物", "Artifact"), rework: t("返工", "Rework") };
 type Fields = Partial<Record<WorkflowDiagnosticField, HTMLElement>>;
 
 export interface WorkflowProfileRequest {
@@ -58,17 +59,18 @@ function identifier(value: string) {
   const field = input(value);
   field.required = true;
   field.pattern = "[a-z][a-z0-9_\\-]{0,63}";
-  field.title = "小写字母开头，只含小写字母、数字、下划线和连字符，最多 64 位";
+  field.title = t("小写字母开头，只含小写字母、数字、下划线和连字符，最多 64 位",
+    "Start with a lowercase letter. Use up to 64 lowercase letters, digits, underscores or hyphens");
   return field;
 }
 
 // An out-of-range value on a physical read stays visible until corrected.
 function retries(value: number | undefined, inherit = false) {
   const field = element("select");
-  if (inherit) field.add(new Option("沿用默认值", ""));
+  if (inherit) field.add(new Option(t("沿用默认值", "Use default"), ""));
   for (let i = 0; i <= 8; i++) field.add(new Option(String(i), String(i)));
   if (value !== undefined && !(value >= 0 && value <= 8)) {
-    field.add(new Option(String(value) + "（超出范围）", String(value)));
+    field.add(new Option(String(value) + t("（超出范围）", " (out of range)"), String(value)));
   }
   field.value = String(value ?? "");
   return field;
@@ -78,7 +80,7 @@ function updateOptions(field: HTMLSelectElement, labels: string[]) {
   if (field.length > labels.length) field.length = labels.length;
   labels.forEach((text, index) => {
     const option = field.options[index];
-    if (!option) field.add(new Option(text));
+    if (!option) field.add(new Option(text, String(index)));
     else if (option.text !== text) option.text = text;
   });
 }
@@ -94,9 +96,10 @@ export function createWorkflowNodeEditor(draft: WorkflowDraft, options: Workflow
   issue.className = "quiet workflow-edit-issue";
   fields.append(heading, issue);
   if (scope === "project") fields.append(element("p",
-    "项目群星系统可随 Git 分享，请勿填写凭据或宿主配置。覆盖同名活动图只能改显示名、布局或降低预算。", "workflow-edit-note"));
+    t("项目群星系统可随 Git 分享，请勿填写凭据或宿主配置。覆盖同名活动图只能改显示名、布局或降低预算。",
+      "Project workflows can be shared via Git. Omit credentials and host settings. When overriding an active workflow with the same ID, you may only change its display name or layout, or lower its limits."), "workflow-edit-note"));
 
-  const header = group("群星系统与预算");
+  const header = group(t("群星系统与预算", "Workflow and limits"));
   header.open = draft.creating;
   const id = identifier(graph.workflow_id);
   id.readOnly = !draft.creating;
@@ -125,32 +128,34 @@ export function createWorkflowNodeEditor(draft: WorkflowDraft, options: Workflow
   defaults.oninput = () => { limits.default_node_retries = Number(defaults.value); changed(); };
   reworks.oninput = () => { limits.max_reworks_per_edge = Number(reworks.value); changed(); };
   total.oninput = () => { limits.max_total_attempts = total.valueAsNumber; changed(); };
-  header.append(row(label(id.readOnly ? "群星系统 ID · 只读" : "群星系统 ID", id), label("显示名", name)),
-    row(label("默认重试", defaults), label("单边返工上限", reworks), label("总尝试上限", total)),
-    element("p", "总尝试为 1–1024，至少覆盖恒星一次、各终点及其前置中的每颗行星各一次。"));
+  header.append(row(label(id.readOnly ? t("群星系统 ID · 只读", "Workflow ID · read-only") : t("群星系统 ID", "Workflow ID"), id), label(t("显示名", "Display name"), name)),
+    row(label(t("默认重试", "Default retries"), defaults), label(t("单边返工上限", "Rework limit per edge"), reworks), label(t("总尝试上限", "Total attempt limit"), total)),
+    element("p", t("总尝试为 1–1024，至少覆盖恒星一次、各终点及其前置中的每颗行星各一次。",
+      "Set 1–1,024 attempts. Allow at least one for the star and one for each planet that is a terminal or a prerequisite of a terminal.")));
 
-  const terminalGroup = group("终点");
+  const terminalGroup = group(t("终点", "Terminal"));
   const terminals = element("select");
   terminals.size = 3;
-  const removeTerminal = button("移除所选终点…", () => {
+  const removeTerminal = button(t("移除所选终点…", "Remove selected terminal…"), () => {
     const index = terminals.selectedIndex;
     if (index < 0) return;
-    confirm("移除终点 #" + (index + 1) + " · " + graph.terminal_ids[index] + "？", ["保留节点和连线。"], () => {
+    confirm(t("移除终点 #", "Remove terminal #") + (index + 1) + " · " + graph.terminal_ids[index] + t("？", "?"), [t("保留节点和连线。", "Nodes and edges will be kept.")], () => {
       graph.terminal_ids.splice(index, 1);
       changed();
       (terminals.length ? terminals : terminalGroup.querySelector("summary")!).focus();
     });
   });
-  terminalGroup.append(label("已指定的终点", terminals), removeTerminal,
-    element("p", "在节点属性中指定终点。终点不能是恒星，也不能再引出前置或产物连线。"));
+  terminalGroup.append(label(t("已指定的终点", "Selected terminals"), terminals), removeTerminal,
+    element("p", t("在节点属性中指定终点。终点不能是恒星，也不能再引出前置或产物连线。",
+      "Set terminals in Node properties. A terminal cannot be a star or have outgoing prerequisite or artifact edges.")));
   const picker = element("select");
-  const addStar = button("添加恒星", () => addNode("star"));
-  const addPlanet = button("添加行星", () => addNode("planet"));
-  const addGate = button("添加人工门", () => addNode("human_gate"));
+  const addStar = button(t("添加恒星", "Add star"), () => addNode("star"));
+  const addPlanet = button(t("添加行星", "Add planet"), () => addNode("planet"));
+  const addGate = button(t("添加人工门", "Add human gate"), () => addNode("human_gate"));
   const properties = element("div", "", "workflow-edit-properties");
   const nodes = element("div", "", "workflow-edit-actions");
   nodes.append(addStar, addPlanet, addGate);
-  fields.append(header, terminalGroup, nodes, label("编辑节点", picker), properties);
+  fields.append(header, terminalGroup, nodes, label(t("编辑节点", "Edit node"), picker), properties);
   const graphFields: Fields = {
     workflow: name, workflow_id: id, display_name: name, schema_version: heading, state: heading, nodes: picker,
     terminal_ids: terminals, limits: defaults, default_node_retries: defaults, max_reworks_per_edge: reworks,
@@ -173,8 +178,8 @@ export function createWorkflowNodeEditor(draft: WorkflowDraft, options: Workflow
     const list = element("ul");
     list.tabIndex = 0;
     for (const text of lines) list.append(element("li", text));
-    const cancel = button("取消", dismiss);
-    const accept = button("确认移除", () => {
+    const cancel = button(t("取消", "Cancel"), dismiss);
+    const accept = button(t("确认移除", "Confirm removal"), () => {
       if (confirmation !== dialog || !draft.current(version) || !available()) return;
       dismiss();
       apply();
@@ -196,18 +201,19 @@ export function createWorkflowNodeEditor(draft: WorkflowDraft, options: Workflow
   function remove(node: WorkflowNode, target?: PortTarget) {
     const links = workflowReferences(graph, node, target);
     const index = graph.nodes.indexOf(node);
-    const title = "节点 #" + (index + 1) + " · " + (node.node_id || "未命名")
-      + (target ? " 的" + directions[target.direction] + "端口 #" + (node[target.direction]!.indexOf(target.port) + 1)
-        + " · " + (target.port.port_id || "未命名") : "");
+    const title = t("节点 #", "Node #") + (index + 1) + " · " + (node.node_id || t("未命名", "Untitled"))
+      + (target ? t(" 的", " · ") + directions[target.direction] + t("端口 #", " port #") + (node[target.direction]!.indexOf(target.port) + 1)
+        + " · " + (target.port.port_id || t("未命名", "Untitled")) : "");
     const lines = links.edges.map(edge => {
       const from = edge.from + (edge.output_port === undefined ? "" : "." + edge.output_port);
       const to = edge.to + (edge.input_port === undefined ? "" : "." + edge.input_port);
-      return "连线 #" + (graph.edges.indexOf(edge) + 1) + " · " + edgeKinds[edge.kind] + " " + edge.edge_id + " · " + from + " → " + to;
+      return t("连线 #", "Edge #") + (graph.edges.indexOf(edge) + 1) + " · " + edgeKinds[edge.kind] + " " + edge.edge_id + " · " + from + " → " + to;
     });
-    for (const i of links.terminals) lines.push("终点 #" + (i + 1) + " · " + graph.terminal_ids[i]);
-    if (!lines.length) lines.push("没有关联连线或终点。");
-    else lines.unshift(links.ambiguous ? "存在同名项，以下引用归属不明，将全部保留。" : "以下关联项也将一并移除。");
-    confirm("移除" + title + "？", lines, () => {
+    for (const i of links.terminals) lines.push(t("终点 #", "Terminal #") + (i + 1) + " · " + graph.terminal_ids[i]);
+    if (!lines.length) lines.push(t("没有关联连线或终点。", "No connected edges or terminals."));
+    else lines.unshift(links.ambiguous ? t("存在同名项，以下引用归属不明，将全部保留。",
+      "Duplicate IDs make these references ambiguous. All references below will be kept.") : t("以下关联项也将一并移除。", "These related items will also be removed."));
+    confirm(t("移除", "Remove ") + title + t("？", "?"), lines, () => {
       links.remove();
       if (!target) selected = graph.nodes[Math.min(index, graph.nodes.length - 1)];
       renderNode();
@@ -233,13 +239,16 @@ export function createWorkflowNodeEditor(draft: WorkflowDraft, options: Workflow
     const allowed = direction === "inputs" ? node.kind !== "star" : node.kind !== "human_gate";
     const items = node[direction] ?? [];
     if (!allowed && !items.length) return;
-    const title = directions[direction] + "端口";
+    const title = directions[direction] + t("端口", " port");
     const group = element("fieldset");
     const legend = element("legend", title + " · " + items.length);
     group.append(legend);
     nodeFields[direction] = legend;
     nodeFields.ports ??= legend;
-    if (!allowed) group.append(element("p", kinds[node.kind] + "不能声明" + title + "，请移除或改节点种类。", "workflow-edit-note"));
+    if (!allowed) group.append(element("p", direction === "inputs"
+      ? t("恒星不能声明输入端口，请移除或改节点种类。", "Stars cannot have input ports. Remove them or change the node kind.")
+      : t("人工门不能声明输出端口，请移除或改节点种类。", "Human gates cannot have output ports. Remove them or change the node kind."),
+    "workflow-edit-note"));
     for (const [index, port] of items.entries()) {
       const target = { direction, port };
       const id = idControl(node, target);
@@ -249,12 +258,13 @@ export function createWorkflowNodeEditor(draft: WorkflowDraft, options: Workflow
       type.oninput = () => { port.type_id = type.value; changed(); };
       modality.oninput = () => { port.modality = modality.value as WorkflowPort["modality"]; changed(); };
       portFields.set(port, { port_id: id, type_id: type, modality });
-      const removePort = button("移除端口…", () => remove(node, target));
-      removePort.setAttribute("aria-label", "移除" + title + " #" + (index + 1));
-      group.append(row(label("#" + (index + 1) + " 端口 ID", id), label("类型 ID", type), label("模态", modality), removePort));
+      const removePort = button(t("移除端口…", "Remove port…"), () => remove(node, target));
+      removePort.setAttribute("aria-label", (direction === "inputs"
+        ? t("移除输入端口 #", "Remove input port #") : t("移除输出端口 #", "Remove output port #")) + (index + 1));
+      group.append(row(label("#" + (index + 1) + t(" 端口 ID", " Port ID"), id), label(t("类型 ID", "Type ID"), type), label(t("模态", "Modality"), modality), removePort));
     }
     if (allowed) {
-      const add = button("添加" + title, () => {
+      const add = button(direction === "inputs" ? t("添加输入端口", "Add input port") : t("添加输出端口", "Add output port"), () => {
         const port: WorkflowPort = { port_id: "", type_id: "", modality: "text" };
         (node[direction] ??= []).push(port);
         renderNode();
@@ -271,7 +281,7 @@ export function createWorkflowNodeEditor(draft: WorkflowDraft, options: Workflow
     const ref = node.profile_ref;
     if (node.kind === "human_gate" && !ref) return;
     const group = element("fieldset");
-    const legend = element("legend", "模板引用");
+    const legend = element("legend", t("模板引用", "Template reference"));
     group.append(legend);
     nodeFields.profile_ref = legend;
     if (ref) {
@@ -279,10 +289,10 @@ export function createWorkflowNodeEditor(draft: WorkflowDraft, options: Workflow
       version.tabIndex = 0;
       version.onfocus = () => window.getSelection()?.selectAllChildren(version);
       group.append(element("div", layers[ref.scope] + " · " + ref.profile_id), version);
-    } else group.append(element("p", "未绑定，请选择同种类的活动模板。"));
+    } else group.append(element("p", t("未绑定，请选择同种类的活动模板。", "Unbound. Choose an active template of the same kind.")));
     const actions = element("div", "", "workflow-edit-actions");
     if (node.kind !== "human_gate" && options.pickProfile) {
-      const pick = button((ref ? "重选" : "选择") + (node.kind === "star" ? "恒星" : "行星"), () => {
+      const pick = button((ref ? t("重选", "Reselect ") : t("选择", "Choose ")) + (node.kind === "star" ? t("恒星", "star") : t("行星", "planet")), () => {
         const version = draft.generation();
         const token = ++selection;
         const current = () => token === selection && draft.current(version) && selected === node
@@ -303,17 +313,17 @@ export function createWorkflowNodeEditor(draft: WorkflowDraft, options: Workflow
       nodeFields.profile_ref = pick;
       actions.append(pick);
     } else if (node.kind !== "human_gate") {
-      group.append(element("p", "本次连接不能选择模板。"));
+      group.append(element("p", t("本次连接不能选择模板。", "This connection cannot select templates.")));
     }
     if (ref) {
-      const clear = button("解除绑定", () => {
+      const clear = button(t("解除绑定", "Unbind"), () => {
         delete node.profile_ref;
         renderNode();
         changed();
         focus(nodeFields.kind!);
       });
       if (node.kind === "human_gate") {
-        group.append(element("p", "人工门不能绑定模板。", "workflow-edit-note"));
+        group.append(element("p", t("人工门不能绑定模板。", "Human gates cannot have a template."), "workflow-edit-note"));
         nodeFields.profile_ref = clear;
       }
       actions.append(clear);
@@ -342,7 +352,7 @@ export function createWorkflowNodeEditor(draft: WorkflowDraft, options: Workflow
       focus(nodeFields.kind!);
     };
     nodeFields = { node_id: id, nodes: id, kind, star: kind, human_gate: kind };
-    const terminal = button("设为终点", () => {
+    const terminal = button(t("设为终点", "Set as terminal"), () => {
       graph.terminal_ids.push(node.node_id);
       changed();
       terminalGroup.open = true;
@@ -350,8 +360,9 @@ export function createWorkflowNodeEditor(draft: WorkflowDraft, options: Workflow
       focus(terminals);
     });
     nodeFields.terminal_ids = terminal;
-    properties.append(row(label("节点 ID", id), label("种类", kind)), row(terminal, button("移除节点…", () => remove(node))));
-    const kindHint = element("p", "更改种类前请先解除模板绑定并清除节点模型。");
+    properties.append(row(label(t("节点 ID", "Node ID"), id), label(t("种类", "Kind"), kind)), row(terminal, button(t("移除节点…", "Remove node…"), () => remove(node))));
+    const kindHint = element("p", t("更改种类前请先解除模板绑定并清除节点模型。",
+      "Unbind the template and clear the node model before changing the node kind."));
     kindHint.hidden = !kind.disabled;
     properties.append(kindHint);
     role(node);
@@ -374,7 +385,7 @@ export function createWorkflowNodeEditor(draft: WorkflowDraft, options: Workflow
       queueMicrotask(() => { if (modelPicker === picker) void picker.refresh(); });
     }
     if (node.kind !== "star") {
-      const required = select({ true: "必经", false: "可选", "": "默认必经" });
+      const required = select({ true: t("必经", "Required"), false: t("可选", "Optional"), "": t("默认必经", "Required by default") });
       required.value = String(node.required ?? "");
       required.oninput = () => {
         if (required.value === "") delete node.required;
@@ -382,9 +393,9 @@ export function createWorkflowNodeEditor(draft: WorkflowDraft, options: Workflow
         changed();
       };
       nodeFields.required = required;
-      properties.append(label("阶段要求", required));
+      properties.append(label(t("阶段要求", "Stage requirement"), required));
     } else if (node.required !== undefined) {
-      removeAttribute(node, "required", "恒星不能声明必经属性");
+      removeAttribute(node, "required", t("恒星不能声明必经属性", "Stars cannot have a required flag"));
     }
     if (node.kind === "planet") {
       const retry = retries(node.max_retries, true);
@@ -394,16 +405,16 @@ export function createWorkflowNodeEditor(draft: WorkflowDraft, options: Workflow
         changed();
       };
       nodeFields.max_retries = retry;
-      properties.append(label("重试上限", retry));
+      properties.append(label(t("重试上限", "Retry limit"), retry));
     } else if (node.max_retries !== undefined) {
-      removeAttribute(node, "max_retries", "仅行星可设重试上限");
+      removeAttribute(node, "max_retries", t("仅行星可设重试上限", "Only planets can have a retry limit"));
     }
     ports(node, "inputs");
     ports(node, "outputs");
   }
 
   function removeAttribute(node: WorkflowNode, key: "required" | "max_retries", hint: string) {
-    const clear = button("移除 " + key + " = " + node[key], () => {
+    const clear = button(t("移除 ", "Remove ") + key + " = " + node[key], () => {
       delete node[key];
       renderNode();
       changed();
@@ -427,37 +438,37 @@ export function createWorkflowNodeEditor(draft: WorkflowDraft, options: Workflow
   // control in response to typing or a canvas layout/edge change.
   function update() {
     dismiss();
-    const state = draft.creating ? "新建" : graph.state === "active" ? "已启用" : "已归档";
-    heading.textContent = layers[scope] + "群星系统 · " + state + " · 格式 v1" + (draft.creating || draft.dirty() ? " · 未保存" : "");
+    const state = draft.creating ? t("新建", "Create") : graph.state === "active" ? t("已启用", "Active") : t("已归档", "Archived");
+    heading.textContent = layers[scope] + t("群星系统 · ", " workflow · ") + state + t(" · 格式 v1", " · Format v1") + (draft.creating || draft.dirty() ? t(" · 未保存", " · Unsaved") : "");
     const problem = draft.check();
     issue.hidden = !problem;
-    issue.textContent = problem ? (problem.node ? "节点 #" + (graph.nodes.indexOf(problem.node) + 1) + " · " : "") + problem.message : "";
+    issue.textContent = problem ? (problem.node ? t("节点 #", "Node #") + (graph.nodes.indexOf(problem.node) + 1) + " · " : "") + problem.message : "";
     const full = graph.nodes.length >= 64;
     const hasStar = graph.nodes.some(n => n.kind === "star");
     addPlanet.disabled = addGate.disabled = full;
     addStar.disabled = full || hasStar;
-    updateOptions(picker, graph.nodes.map((n, i) => "#" + (i + 1) + " · " + kinds[n.kind] + " · " + (n.node_id || "未命名")));
+    updateOptions(picker, graph.nodes.map((n, i) => "#" + (i + 1) + " · " + kinds[n.kind] + " · " + (n.node_id || t("未命名", "Untitled"))));
     picker.disabled = !selected;
     if (selected) picker.selectedIndex = graph.nodes.indexOf(selected);
     const choices = terminalChoices(graph);
     const index = terminals.selectedIndex;
     const seen = new Set<string>();
     updateOptions(terminals, graph.terminal_ids.map((id, i) => {
-      const warning = seen.has(id) ? "（重复）" : !choices.has(id) ? "（不可用）" : "";
+      const warning = seen.has(id) ? t("（重复）", " (duplicate)") : !choices.has(id) ? t("（不可用）", " (unavailable)") : "";
       seen.add(id);
       return "#" + (i + 1) + " · " + id + warning;
     }));
     if (terminals.selectedIndex < 0) terminals.selectedIndex = Math.min(Math.max(index, 0), terminals.length - 1);
     removeTerminal.disabled = terminals.length === 0;
-    terminalGroup.querySelector("summary")!.textContent = "终点 · " + terminals.length;
+    terminalGroup.querySelector("summary")!.textContent = t("终点 · ", "Terminals · ") + terminals.length;
     if (!selected) return;
     const kind = nodeFields.kind as HTMLSelectElement;
     kind.options[0].disabled = selected.kind !== "star" && hasStar;
     const terminal = nodeFields.terminal_ids as HTMLButtonElement;
     terminal.disabled = !choices.has(selected.node_id) || seen.has(selected.node_id);
-    terminal.textContent = seen.has(selected.node_id) ? "已列为终点" : "设为终点";
+    terminal.textContent = seen.has(selected.node_id) ? t("已列为终点", "Already a terminal") : t("设为终点", "Set as terminal");
     const id = nodeFields.node_id as HTMLInputElement;
-    id.setCustomValidity(graph.nodes.some(n => n !== selected && n.node_id === id.value) ? "节点 ID 重复，引用保持原样。" : "");
+    id.setCustomValidity(graph.nodes.some(n => n !== selected && n.node_id === id.value) ? t("节点 ID 重复，引用保持原样。", "Duplicate node ID. References are unchanged.") : "");
     for (const direction of ["inputs", "outputs"] as const) {
       const ports = selected[direction] ?? [];
       const ids = new Set<string>();
@@ -468,7 +479,7 @@ export function createWorkflowNodeEditor(draft: WorkflowDraft, options: Workflow
       }
       for (const port of ports) {
         const field = portFields.get(port)!.port_id as HTMLInputElement;
-        field.setCustomValidity(duplicates.has(port.port_id) ? "同方向端口 ID 重复，引用保持原样。" : "");
+        field.setCustomValidity(duplicates.has(port.port_id) ? t("同方向端口 ID 重复，引用保持原样。", "Duplicate port ID in this direction. References are unchanged.") : "");
       }
     }
   }

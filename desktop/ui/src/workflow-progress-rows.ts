@@ -1,3 +1,4 @@
+import { t, locale } from "./i18n";
 import { task_history } from "./bridge";
 import { taskRows, type Invocation } from "./task-history-rows";
 import { element } from "./turn";
@@ -8,20 +9,20 @@ import type {
 import type { WorkflowSnapshot } from "./workflow-stream";
 import { workflowResumeRejections } from "./workflow-view-types";
 
-const kinds = { star: "恒星", planet: "行星", human_gate: "人工门" };
-const modalities = { text: "文本", image: "图片", video: "视频" };
+const kinds = { star: t("恒星", "Star"), planet: t("行星", "Planet"), human_gate: t("人工门", "Human gate") };
+const modalities = { text: t("文本", "Text"), image: t("图片", "Image"), video: t("视频", "Video") };
 const states: Record<WorkflowStatus, string> = {
-  pending: "未开始", running: "执行中", waiting: "待审批", completed: "已完成", failed: "失败",
-  cancelled: "已取消", invalidated: "已失效", approved: "已放行", changes_requested: "要求修改",
+  pending: t("未开始", "Not started"), running: t("执行中", "Running"), waiting: t("待审批", "Awaiting approval"), completed: t("已完成", "Completed"), failed: t("失败", "Failed"),
+  cancelled: t("已取消", "Canceled"), invalidated: t("已失效", "Invalidated"), approved: t("已放行", "Approved"), changes_requested: t("要求修改", "Changes requested"),
 };
 const reasons = {
   ...workflowResumeRejections,
-  total_attempts_exhausted: "总尝试次数已用完", node_retries_exhausted: "节点重试次数已用完",
-  reworks_exhausted: "返工次数已用完", no_legal_next: "没有可执行的下一步",
-  no_progress: "本轮未取得进展", run_cancelled: "本轮已取消",
+  total_attempts_exhausted: t("总尝试次数已用完", "No attempts left"), node_retries_exhausted: t("节点重试次数已用完", "No node retries left"),
+  reworks_exhausted: t("返工次数已用完", "Rework limit reached"), no_legal_next: t("没有可执行的下一步", "No valid next step"),
+  no_progress: t("本轮未取得进展", "No progress this turn"), run_cancelled: t("本轮已取消", "Turn canceled"),
 };
 const actions = {
-  continue: "继续", terminate: "终止实例", redirect: "重定向", amend: "改参后继续", resolve_run: "裁决失租轮次",
+  continue: t("继续", "Continue"), terminate: t("终止实例", "Terminate instance"), redirect: t("重定向", "Redirect"), amend: t("改参后继续", "Apply changes and continue"), resolve_run: t("裁决失租轮次", "Resolve lost turn"),
 };
 
 function line(text: string) {
@@ -30,22 +31,25 @@ function line(text: string) {
 
 export function pendingSummary(pending: WorkflowPending) {
   const block = element("section", "", "progress-pending");
-  const reason = pending.kind === "lost_run" ? "原轮失租，请先核对外部操作的实际结果" : reasons[pending.reason];
-  const location = [pending.node_id && "节点 " + pending.node_id, pending.edge_id && "边 " + pending.edge_id,
-    pending.attempt_no && "尝试 #" + pending.attempt_no, pending.review_seq && "审阅 #" + pending.review_seq];
+  const reason = pending.kind === "lost_run" ? t("原轮失租，请先核对外部操作的实际结果",
+    "The original turn lost its lease. Check the actual results of external actions first") : reasons[pending.reason];
+  const location = [pending.node_id && t("节点 ", "Node ") + pending.node_id, pending.edge_id && t("边 ", "Edge ") + pending.edge_id,
+    pending.attempt_no && t("尝试 #", "Attempt #") + pending.attempt_no, pending.review_seq && t("审阅 #", "Review #") + pending.review_seq];
   block.append(element("strong", reason));
   if (pending.kind === "needs_decision" && Object.hasOwn(workflowResumeRejections, pending.reason)) {
-    block.append(line("自动续轮未启动，未扣次数。请恢复原配置后手动继续或终止实例。系统不会自动重发。"));
+    block.append(line(t("自动续轮未启动，未扣次数。请恢复原配置后手动继续或终止实例。系统不会自动重发。",
+      "The next turn did not start automatically. No attempt was used. Restore the original settings, then continue manually or terminate the instance. There is no automatic retry.")));
   }
   if (location.some(Boolean)) block.append(element("p", location.filter(Boolean).join(" · ")));
-  block.append(element("p", "原轮 "), element("code", pending.run_id), element("p", "待项 "), element("code", pending.pending_id),
-    element("p", "允许操作 · " + pending.actions.map(a => actions[a]).join("、")));
+  block.append(element("p", t("原轮 ", "Original turn ")), element("code", pending.run_id), element("p", t("待项 ", "Pending item ")), element("code", pending.pending_id),
+    element("p", t("允许操作 · ", "Available actions · ") + pending.actions.map(a => actions[a]).join(t("、", ", "))));
   return block;
 }
 
 function artifact(label: string, version: WorkflowInput | WorkflowOutput) {
   const item = element("div", "", "progress-version");
-  item.append(element("p", label), line(`${version.type_id} · ${modalities[version.modality]} · ${version.bytes} 字节`),
+  const bytes = version.bytes.toLocaleString(locale) + t(" 字节", " bytes");
+  item.append(element("p", label), line(`${version.type_id} · ${modalities[version.modality]} · ${bytes}`),
     line("SHA-256"), element("code", version.sha256));
   return item;
 }
@@ -56,56 +60,76 @@ function declaration(node: ExecutionNode, graph: ExecutionGraph) {
     const ref = node.profile_ref;
     const profile = graph.profiles.find(p => p.ref.profile_id === ref.profile_id && p.ref.scope === ref.scope
       && p.ref.revision === ref.revision)!;
-    const scope = { global: "全局", workspace: "工作区", project: "项目" }[ref.scope];
-    const binding = node.model ? "图中指定 " + node.model + (node.kind === "star" ? "（启动时可另选）" : "") : profile.default_slot
-      ? node.kind === "star" ? "启动时确定主模型" : "按用途回退到首次恒星模型" : "模板固定模型";
-    const directory = profile.worktree === "inherit" ? "继承工作目录" : "独立工作树";
-    body.append(line(`${scope} · ${node.kind === "star" ? "恒星" : "行星"} · ${ref.profile_id} · ${profile.role}`), element("code", ref.revision),
-      line(`${profile.mode} · 权限上限 ${profile.permission_ceiling} · ${directory} · ${binding}`));
+    const scope = { global: t("全局", "Global"), workspace: t("工作区", "Workspace"), project: t("项目", "Project") }[ref.scope];
+    const binding = node.model ? t("图中指定 ", "Set in workflow · ") + node.model + (node.kind === "star" ? t("（启动时可另选）", " (can be changed at launch)") : "") : profile.default_slot
+      ? node.kind === "star" ? t("启动时确定主模型", "Primary model selected at launch") : t("按用途回退到首次恒星模型", "Use the model for this role, falling back to the first star model") : t("模板固定模型", "Model fixed by template");
+    const directory = profile.worktree === "inherit" ? t("继承工作目录", "Inherit working directory") : t("独立工作树", "Isolated worktree");
+    body.append(line(`${scope} · ${node.kind === "star" ? t("恒星", "Star") : t("行星", "Planet")} · ${ref.profile_id} · ${profile.role}`), element("code", ref.revision),
+      line((locale === "zh-CN"
+        ? `${profile.mode} · 权限上限 ${profile.permission_ceiling} · ${directory} · ${binding}`
+        : `${profile.mode} · Permission limit ${profile.permission_ceiling} · ${directory} · ${binding}`)));
   }
-  if (node.kind === "planet") body.append(line(`初始重试上限 ${node.max_retries}`));
-  for (const port of node.inputs ?? []) body.append(line(`输入 ${port.port_id} · ${port.type_id} · ${modalities[port.modality]}`));
-  for (const port of node.outputs ?? []) body.append(line(`输出 ${port.port_id} · ${port.type_id} · ${modalities[port.modality]}`));
+  if (node.kind === "planet") body.append(line((locale === "zh-CN" ? `初始重试上限 ${node.max_retries}` : `Initial retry limit ${node.max_retries}`)));
+  for (const port of node.inputs ?? []) body.append(line((locale === "zh-CN"
+    ? `输入 ${port.port_id} · ${port.type_id} · ${modalities[port.modality]}`
+    : `Input ${port.port_id} · ${port.type_id} · ${modalities[port.modality]}`)));
+  for (const port of node.outputs ?? []) body.append(line((locale === "zh-CN"
+    ? `输出 ${port.port_id} · ${port.type_id} · ${modalities[port.modality]}`
+    : `Output ${port.port_id} · ${port.type_id} · ${modalities[port.modality]}`)));
   return body;
 }
 
 function dependency(edge: ExecutionEdge, view: WorkflowSnapshot) {
   const state = view.edges.get(edge.edge_id)!;
   const source = view.nodes.get(edge.from)!;
-  const label = { delegate: "委派", precedes: "前置", artifact: "产物", rework: "返工" }[edge.kind];
+  const label = { delegate: t("委派", "Delegation"), precedes: t("前置", "Prerequisite"), artifact: t("产物", "Artifact"), rework: t("返工", "Rework") }[edge.kind];
   const path = edge.kind === "artifact" ? `${edge.from}.${edge.output_port} → ${edge.to}.${edge.input_port}`
     : `${edge.from} → ${edge.to}`;
   const item = element("li", `${label} · ${path}`);
-  const past = state.traversed ? "已走过" : "未走过";
+  const past = state.traversed ? t("已走过", "Traversed") : t("未走过", "Not traversed");
   if (edge.kind === "rework") {
-    item.append(line(`${edge.edge_id} · ${past} · 要求修改时返工`),
-      line(`初始上限 ${edge.max_reworks} · 已用 ${state.reworks} · 剩余 ${state.remaining_reworks}`));
-    if (state.review_seq) item.append(line(`可用审阅 #${state.review_seq}`));
+    item.append(line((locale === "zh-CN"
+      ? `${edge.edge_id} · ${past} · 要求修改时返工`
+      : `${edge.edge_id} · ${past} · Rework on change requests`)),
+      line((locale === "zh-CN"
+        ? `初始上限 ${edge.max_reworks} · 已用 ${state.reworks} · 剩余 ${state.remaining_reworks}`
+        : `Initial limit ${edge.max_reworks} · Used ${state.reworks} · Remaining ${state.remaining_reworks}`)));
+    if (state.review_seq) item.append(line((locale === "zh-CN" ? `可用审阅 #${state.review_seq}` : `Available review #${state.review_seq}`)));
   } else {
     const available = source.valid && (edge.kind !== "artifact" || source.outputs?.some(o => o.port_id === edge.output_port));
-    item.append(line(`${edge.edge_id} · ${past} · ${available ? "前置有效" : "前置未满足"}`));
+    item.append(line(`${edge.edge_id} · ${past} · ${available ? t("前置有效", "Prerequisite met") : t("前置未满足", "Prerequisite unmet")}`));
   }
   return item;
 }
 
 function attempt(n: WorkflowNodeState, node: ExecutionNode, view: WorkflowSnapshot) {
   const body = element("div");
-  if (node.kind !== "human_gate") body.append(line(`尝试次数 ${n.attempt_no}`));
-  if (node.kind === "planet") body.append(line(`重试已用 ${n.retries} · 剩余 ${n.remaining_retries}`));
-  if (n.review) body.append(line(`审阅 · ${states[n.review]}` + (n.review_seq ? ` #${n.review_seq}` : "")));
-  if (n.interaction_id) body.append(line(`审批 #${n.interaction_id}`));
+  if (node.kind !== "human_gate") body.append(line((locale === "zh-CN" ? `尝试次数 ${n.attempt_no}` : `Attempts ${n.attempt_no}`)));
+  if (node.kind === "planet") body.append(line((locale === "zh-CN"
+    ? `重试已用 ${n.retries} · 剩余 ${n.remaining_retries}`
+    : `Retries used ${n.retries} · Remaining ${n.remaining_retries}`)));
+  if (n.review) body.append(line((locale === "zh-CN" ? `审阅 · ${states[n.review]}` : `Review · ${states[n.review]}`) + (n.review_seq ? ` #${n.review_seq}` : "")));
+  if (n.interaction_id) body.append(line((locale === "zh-CN" ? `审批 #${n.interaction_id}` : `Approval #${n.interaction_id}`)));
   if (n.admission_seq) {
-    body.append(line("轮次 ID"), element("code", n.run_id), line(`任务 ID · 准入 #${n.admission_seq}`), element("code", n.task_id));
+    body.append(line(t("轮次 ID", "Turn ID")), element("code", n.run_id), line((locale === "zh-CN" ? `任务 ID · 准入 #${n.admission_seq}` : `Task ID · Admission #${n.admission_seq}`)), element("code", n.task_id));
   }
   for (const input of n.inputs ?? []) {
     const source = view.nodes.get(input.node_id)!;
     const current = source.valid && source.output_attempt_no === input.attempt_no;
-    const version = `${input.node_id} · 尝试 #${input.attempt_no} · ${input.output_port}`;
-    body.append(artifact(`输入 ${input.input_port} ← ${version} · ${current ? "来源有效" : "来源版本已失效"}`, input));
+    const version = (locale === "zh-CN"
+      ? `${input.node_id} · 尝试 #${input.attempt_no} · ${input.output_port}`
+      : `${input.node_id} · Attempt #${input.attempt_no} · ${input.output_port}`);
+    body.append(artifact((locale === "zh-CN"
+      ? `输入 ${input.input_port} ← ${version} · ${current ? "来源有效" : "来源版本已失效"}`
+      : `Input ${input.input_port} ← ${version} · ${current ? "Source valid" : "Source version invalidated"}`), input));
   }
   for (const output of n.outputs ?? []) {
-    const version = `${node.node_id} · 尝试 #${n.output_attempt_no} · ${output.port_id}`;
-    body.append(artifact(`输出 ${version} · ${n.valid ? "有效" : "不可用"}`, output));
+    const version = (locale === "zh-CN"
+      ? `${node.node_id} · 尝试 #${n.output_attempt_no} · ${output.port_id}`
+      : `${node.node_id} · Attempt #${n.output_attempt_no} · ${output.port_id}`);
+    body.append(artifact((locale === "zh-CN"
+      ? `输出 ${version} · ${n.valid ? "有效" : "不可用"}`
+      : `Output ${version} · ${n.valid ? "Valid" : "Unavailable"}`), output));
   }
   return body;
 }
@@ -120,18 +144,18 @@ export function createProgressRows(graph: ExecutionGraph, visit: (n: WorkflowNod
     const heading = element("summary");
     const status = element("span", "", "state");
     const note = element("span", "", "progress-note");
-    const meta = [kinds[node.kind], node.required && "必需", graph.terminal_ids.includes(node.node_id) && "终点"];
+    const meta = [kinds[node.kind], node.required && t("必需", "Required"), graph.terminal_ids.includes(node.node_id) && t("终点", "Terminal")];
     heading.append(element("strong", node.node_id), status, element("span", meta.filter(Boolean).join(" · ")), note);
-    const history = element("button", node.kind === "planet" ? "查看本次调用" : "查看本轮记录", "quiet");
+    const history = element("button", node.kind === "planet" ? t("查看本次调用", "View this call") : t("查看本轮记录", "View turn history"), "quiet");
     const body = element("div");
     const incoming = graph.edges.filter(e => e.to === node.node_id);
     const sources = new Set(incoming.filter(e => e.kind === "artifact" || e.kind === "precedes").map(e => e.from));
     const rework = incoming.filter(e => e.kind === "rework");
-    if (sources.size) heading.append(element("span", "依赖 " + [...sources].join("、"), "progress-note"));
-    if (rework.length) heading.append(element("span", "返工来源 " + rework.map(e => e.from).join("、"), "progress-note"));
+    if (sources.size) heading.append(element("span", t("依赖 ", "Depends on ") + [...sources].join(t("、", ", ")), "progress-note"));
+    if (rework.length) heading.append(element("span", t("返工来源 ", "Rework from ") + rework.map(e => e.from).join(t("、", ", ")), "progress-note"));
     const links = element("ul", "", "progress-links");
     const definition = element("details");
-    definition.append(element("summary", "冻结的节点声明"), declaration(node, graph));
+    definition.append(element("summary", t("冻结的节点声明", "Frozen node definition")), declaration(node, graph));
     details.append(heading, body, history, links, definition);
     list.append(details);
     let current: WorkflowNodeState;
@@ -143,8 +167,8 @@ export function createProgressRows(graph: ExecutionGraph, visit: (n: WorkflowNod
         current = n;
         status.dataset.state = n.status;
         status.textContent = states[n.status];
-        note.textContent = [n.ready && "已就绪", n.unmet && "未达成", n.valid ? "有效" : "无有效结果",
-          n.cancel_requested && "已请求取消"].filter(Boolean).join(" · ");
+        note.textContent = [n.ready && t("已就绪", "Ready"), n.unmet && t("未达成", "Unmet"), n.valid ? t("有效", "Valid") : t("无有效结果", "No valid result"),
+          n.cancel_requested && t("已请求取消", "Cancellation requested")].filter(Boolean).join(" · ");
         body.replaceChildren(attempt(n, node, view));
       }
       if (sourceChanged || incoming.some(e => view.edges.get(e.edge_id) !== previous?.edges.get(e.edge_id))) {
@@ -166,10 +190,10 @@ export function createProgressRows(graph: ExecutionGraph, visit: (n: WorkflowNod
 export function invocationHistory(view: WorkflowSnapshot, node: WorkflowNodeState, leave: () => void) {
   const { workspace, tree_id, head_seq } = view;
   const section = element("section", "", "progress-history");
-  const back = element("button", "返回进度", "quiet");
-  const previous = element("button", "更早", "quiet");
-  const next = element("button", "更晚", "quiet");
-  const parent = element("button", "上级调用", "quiet");
+  const back = element("button", t("返回进度", "Back to progress"), "quiet");
+  const previous = element("button", t("更早", "Earlier"), "quiet");
+  const next = element("button", t("更晚", "Later"), "quiet");
+  const parent = element("button", t("上级调用", "Parent call"), "quiet");
   const heading = element("div", "", "line");
   const identity = element("details");
   const status = element("p", "", "progress-note");
@@ -193,9 +217,11 @@ export function invocationHistory(view: WorkflowSnapshot, node: WorkflowNodeStat
     const current = () => section.isConnected && request === id;
     parent.hidden = !trail.length;
     previous.disabled = next.disabled = true;
-    identity.replaceChildren(element("summary", `只读 · 准入 #${admission_seq} · 截至 #${head_seq}`),
-      line("轮次 ID"), element("code", run_id), line("任务 ID"), element("code", task_id));
-    status.textContent = "正在读取…";
+    identity.replaceChildren(element("summary", (locale === "zh-CN"
+      ? `只读 · 准入 #${admission_seq} · 截至 #${head_seq}`
+      : `Read-only · Admission #${admission_seq} · Through #${head_seq}`)),
+      line(t("轮次 ID", "Turn ID")), element("code", run_id), line(t("任务 ID", "Task ID")), element("code", task_id));
+    status.textContent = t("正在读取…", "Loading…");
     page.replaceChildren();
     page.focus({ preventScroll: true });
     try {
@@ -204,7 +230,8 @@ export function invocationHistory(view: WorkflowSnapshot, node: WorkflowNodeStat
       const { next_before_seq: first, next_after_seq: last } = result;
       if (!first || !last || tree_id !== result.tree_id || task_id !== result.task_id || head_seq !== result.head_seq
         || admission_seq !== result.admission_seq || result.records.some(r => r.run_id !== run_id || r.admission_seq !== admission_seq)) {
-        status.textContent = "记录与本次调用不符，请返回进度重新核实。";
+        status.textContent = t("记录与本次调用不符，请返回进度重新核实。",
+          "The records do not match this call. Return to progress and check again.");
         return;
       }
       const rows = taskRows(workspace, result, current, change => change(), child => {
@@ -212,7 +239,7 @@ export function invocationHistory(view: WorkflowSnapshot, node: WorkflowNodeStat
         trail.push({ call, cursor, scroll: page.scrollTop });
         void read(child);
       });
-      status.textContent = `#${first} – #${last}` + (result.records.length ? "" : " · 本页无匹配记录");
+      status.textContent = `#${first} – #${last}` + (result.records.length ? "" : t(" · 本页无匹配记录", " · No matching records on this page"));
       previous.disabled = BigInt(first) <= BigInt(admission_seq);
       next.disabled = last === head_seq;
       previous.onclick = () => void read(call, { before_seq: first });
@@ -220,7 +247,7 @@ export function invocationHistory(view: WorkflowSnapshot, node: WorkflowNodeStat
       page.replaceChildren(rows);
       page.scrollTop = scroll;
     } catch {
-      if (current()) status.textContent = "读取失败，请返回进度重试。";
+      if (current()) status.textContent = t("读取失败，请返回进度重试。", "Could not load records. Return to progress and retry.");
     }
   }
   return {

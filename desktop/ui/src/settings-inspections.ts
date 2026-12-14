@@ -1,3 +1,4 @@
+import { t, locale } from "./i18n";
 import { invalid } from "./first-setup";
 import { createMetadataRefresh, createOfficialCLICheck, metadataRefreshReceipts } from "./inspection-updates";
 import { canDiscover } from "./official-discovery";
@@ -42,7 +43,9 @@ export function createSettingsInspections(overview: HTMLElement, directory: HTML
     const has = (capability: Capability) => ack.capabilities.includes(capability);
     const probe = has("provider_probe");
     const discover = has("provider_models_discover");
-    const actions = [probe && "实例检查", discover && "模型发现"].filter(Boolean).join("与");
+    const checks = probe || discover;
+    const actions = probe && discover ? t("实例检查与模型发现", "Instance checks and model discovery")
+      : probe ? t("实例检查", "Instance checks") : t("模型发现", "Model discovery");
     const cli = has("official_cli_check");
 
     function fold(parent: HTMLElement, title: string, create: typeof createMetadataRefresh) {
@@ -73,25 +76,33 @@ export function createSettingsInspections(overview: HTMLElement, directory: HTML
         const panel = createProviderInspection({ ack, current, ...target });
         targets.append(panel.element);
         clearTarget.push(panel.dispose);
-      } else if (actions) clearTarget.push(fold(targets, actions, options => createProviderInspection({ ...options, ...target })));
+      } else if (checks) clearTarget.push(fold(targets, actions, options => createProviderInspection({ ...options, ...target })));
       if (cli && (!saved || saved.official)) {
-        clearTarget.push(fold(targets, "官方 CLI 版本", options => createOfficialCLICheck({ ...options, ...target })));
+        clearTarget.push(fold(targets, t("官方 CLI 版本", "Official CLI version"), options => createOfficialCLICheck({ ...options, ...target })));
       }
     }
 
-    if (actions || cli || saved?.provider || canDiscover(ack)) {
-      const names = [probe && "检查实例", discover && "发现 HTTP 模型", cli && "查看官方 CLI 版本"].filter(Boolean).join("、");
+    if (checks || cli || saved?.provider || canDiscover(ack)) {
+      const items: string[] = [];
+      if (probe) items.push(t("检查实例", "check the instance"));
+      if (discover) items.push(t("发现 HTTP 模型", "discover HTTP models"));
+      if (cli) items.push(t("查看官方 CLI 版本", "view the official CLI version"));
+      const names = new Intl.ListFormat(locale).format(items);
       if (has("config_manage")) {
-        hint.textContent = (names ? "打开已保存的实例后，可" + names + "。" : "") +
-          (discover ? "打开已配置凭据的预置 HTTP 实例时，将自动查询该账号的模型列表。" : "") +
-          (canDiscover(ack) ? "打开支持查询的本机官方实例时，将通过已保存的程序获取模型，可能联网。" : "");
+        hint.textContent = [
+          items.length > 0 && (locale === "zh-CN" ? `打开已保存的实例后，可${names}。` : `Open a saved instance to ${names}.`),
+          discover && t("打开已配置凭据的预置 HTTP 实例时，将自动查询该账号的模型列表。",
+            "Opening a preset HTTP instance with credentials automatically queries its account’s model list."),
+          canDiscover(ack) && t("打开支持查询的本机官方实例时，将通过已保存的程序获取模型，可能联网。",
+            "Opening a supported local official instance fetches models through the saved program and may use the network."),
+        ].filter(Boolean).join(t("", " "));
         hint.hidden = false;
         if (saved) select(saved);
       } else {
         const row = element("div", "", "line");
-        const id = input("", "已保存的实例 ID");
-        id.setAttribute("aria-label", "已保存的实例 ID");
-        const choose = element("button", "选择实例");
+        const id = input("", t("已保存的实例 ID", "Saved instance ID"));
+        id.setAttribute("aria-label", t("已保存的实例 ID", "Saved instance ID"));
+        const choose = element("button", t("选择实例", "Select instance"));
         choose.type = "button";
         id.oninput = () => {
           id.setCustomValidity("");
@@ -101,7 +112,8 @@ export function createSettingsInspections(overview: HTMLElement, directory: HTML
           if (!current()) return;
           const provider_id = id.value;
           if (!provider_id || provider_id.trim() !== provider_id || /[\/\p{Cc}]/u.test(provider_id)) {
-            return invalid(id, "请填写已保存的实例 ID，不含斜线、控制字符或首尾空格。");
+            return invalid(id, t("请填写已保存的实例 ID，不含斜线、控制字符或首尾空格。",
+              "Enter a saved instance ID without slashes, control characters or surrounding spaces."));
           }
           select({ provider_id });
           targets.querySelector("summary")!.focus();
@@ -111,11 +123,14 @@ export function createSettingsInspections(overview: HTMLElement, directory: HTML
           if (event.key === "Enter" && !event.repeat && !event.isComposing) chooseTarget();
         };
         row.append(id, choose);
-        root.append(element("p", "选择已保存的实例后，可" + names + "。结果仅供查看。", "setup-hint"), row);
+        const note = !items.length ? t("结果仅供查看。", "Results are read-only.")
+          : locale === "zh-CN" ? `选择已保存的实例后，可${names}。结果仅供查看。`
+          : `Select a saved instance to ${names}. Results are read-only.`;
+        root.append(element("p", note, "setup-hint"), row);
       }
       root.append(targets);
     }
-    if (has("model_metadata_refresh")) clearRefresh = fold(root, "公共模型限额", createMetadataRefresh);
+    if (has("model_metadata_refresh")) clearRefresh = fold(root, t("公共模型限额", "Public model limits"), createMetadataRefresh);
   }
 
   return { show, invalidate, dispose };

@@ -86,6 +86,10 @@
   text-align: center;
   font-size: 0.8125rem;
 }
+html:lang(en) #thread:has(#history-actions:not([hidden])) #transcript:empty::before { content: "No reply yet"; }
+html:lang(en) #history-scope:not([hidden]) ~ #output-scroll #conversation-cards:has(> :not([hidden]))::before {
+  content: "Current turn";
+}
 #history-scope:not([hidden]) ~ #output-scroll #conversation-cards:has(> :not([hidden]))::before {
   content: "当前轮次";
   display: block;

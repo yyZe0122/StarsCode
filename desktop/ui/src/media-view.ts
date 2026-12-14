@@ -1,3 +1,4 @@
+import { t, locale } from "./i18n";
 import { media_export, media_read, type WriteGuard } from "./bridge";
 import { uncertainWrites } from "./media-input";
 import type { ThreadSession } from "./session";
@@ -47,8 +48,8 @@ function releaseVideo(body: HTMLElement) {
 
 async function preview(body: HTMLElement, workspace: string, ref: MediaRef, guard: WriteGuard) {
   const video = videoMime(ref.mime);
-  const kind = video ? "视频" : "图片";
-  const status = element("p", "正在读取并校验" + kind + "…");
+  const kind = video ? t("视频", "video") : t("图片", "image");
+  const status = element("p", t(`正在读取并校验${kind}…`, `Reading and verifying ${kind}…`));
   status.setAttribute("role", "status");
   body.append(status);
   try {
@@ -56,7 +57,7 @@ async function preview(body: HTMLElement, workspace: string, ref: MediaRef, guar
     if (!blob || !guard.current()) return;
     if (video) {
       const player = element("video");
-      player.setAttribute("aria-label", "已校验的待审视频");
+      player.setAttribute("aria-label", t("已校验的待审视频", "Verified video for review"));
       player.controls = true;
       player.autoplay = false;
       player.preload = "metadata";
@@ -67,9 +68,10 @@ async function preview(body: HTMLElement, workspace: string, ref: MediaRef, guar
       player.ondragstart = event => event.preventDefault();
       player.onerror = () => {
         releaseVideo(body);
-        if (guard.current()) status.textContent = "此视频解码失败或当前系统不支持其编码。";
+        if (guard.current()) status.textContent = t("此视频解码失败或当前系统不支持其编码。",
+          "Could not decode the video. Your system may not support this codec.");
       };
-      status.textContent = "长度和 SHA-256 已核对。使用播放器开始播放。";
+      status.textContent = t("长度和 SHA-256 已核对。使用播放器开始播放。", "Length and SHA-256 verified. Use the player to start playback.");
       player.src = URL.createObjectURL(blob);
       body.append(player);
       return;
@@ -79,12 +81,12 @@ async function preview(body: HTMLElement, workspace: string, ref: MediaRef, guar
       if (!guard.current()) return;
       const canvas = element("canvas");
       canvas.setAttribute("role", "img");
-      canvas.setAttribute("aria-label", "已校验的图片");
+      canvas.setAttribute("aria-label", t("已校验的图片", "Verified image"));
       const scale = Math.min(1, 2048 / Math.max(bitmap.width, bitmap.height));
       canvas.width = Math.max(1, Math.round(bitmap.width * scale));
       canvas.height = Math.max(1, Math.round(bitmap.height * scale));
       canvas.getContext("2d")!.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
-      status.textContent = bitmap.width + " × " + bitmap.height + " · SHA-256 已核对";
+      status.textContent = bitmap.width + " × " + bitmap.height + t(" · SHA-256 已核对", " · SHA-256 verified");
       body.append(canvas);
     } finally {
       bitmap.close();
@@ -92,9 +94,10 @@ async function preview(body: HTMLElement, workspace: string, ref: MediaRef, guar
   } catch (error) {
     if (!guard.current()) return;
     const code = (error as BridgeError)?.code;
-    status.textContent = code === "media_not_found" ? "未找到此" + kind + "，请重新核实所属会话。"
-      : code === "storage_error" ? "Core 无法核实完整副本，请检查存储。"
-      : "此" + kind + "读取、校验或解码失败。";
+    status.textContent = code === "media_not_found" ? t(`未找到此${kind}，请重新核实所属会话。`,
+      `Could not find this ${kind}. Check the conversation it belongs to.`)
+      : code === "storage_error" ? t("Core 无法核实完整副本，请检查存储。", "Core could not verify the complete copy. Check storage.")
+      : t(`此${kind}读取、校验或解码失败。`, `Could not read, verify or decode this ${kind}.`);
   }
 }
 
@@ -115,13 +118,13 @@ interface ExportRecord {
 
 function describe(record: ExportRecord) {
   const { workspace, path, message, ref } = record;
-  return [workspace, path, "树 ID " + ref.tree_id, "SHA-256 " + ref.sha256, message].join("\n");
+  return [workspace, path, t("树 ID ", "Tree ID ") + ref.tree_id, "SHA-256 " + ref.sha256, message].join("\n");
 }
 
 // One dialog owns the only active read. Durable effects are tracked separately
 // so a late receipt cannot affect a different item, even after switching back.
 export class MediaViewer {
-  readonly records = element("button", "另存回执", "quiet");
+  readonly records = element("button", t("另存回执", "Save receipts"), "quiet");
   private readonly exports = new Set<ExportRecord>();
   private active?: { dialog: HTMLDialogElement; current: () => boolean; close: () => void };
 
@@ -131,7 +134,7 @@ export class MediaViewer {
     this.records.setAttribute("aria-haspopup", "dialog");
     this.records.onclick = () => {
       const { workspace } = session;
-      const { dialog, body } = this.open("本项目的另存回执",
+      const { dialog, body } = this.open(t("本项目的另存回执", "Save receipts for this project"),
         () => workspace === session.workspace && session.connection.status !== "closed");
       const render = () => {
         body.replaceChildren();
@@ -139,7 +142,7 @@ export class MediaViewer {
           if (record.workspace !== workspace) continue;
           body.append(element("p", describe(record)));
           if (record.status === "pending") continue;
-          const dismiss = element("button", record.status === "unknown" ? "已核实原目标文件，解除锁定" : "关闭此提示");
+          const dismiss = element("button", record.status === "unknown" ? t("已核实原目标文件，解除锁定", "Target file verified, unlock") : t("关闭此提示", "Dismiss"));
           dismiss.onclick = () => {
             this.exports.delete(record);
             this.update();
@@ -166,7 +169,7 @@ export class MediaViewer {
     if (this.active && !this.active.current()) this.active.close();
     const items = [...this.exports].filter(record => record.workspace === this.session.workspace);
     this.records.hidden = !items.length;
-    const label = items.some(item => item.status === "unknown") ? "另存结果待核实" : "另存回执";
+    const label = items.some(item => item.status === "unknown") ? t("另存结果待核实", "Verify save") : t("另存回执", "Save receipts");
     if (this.records.textContent !== label) this.records.textContent = label;
   }
 
@@ -175,7 +178,7 @@ export class MediaViewer {
     const dialog = element("dialog", "", "media-view");
     dialog.setAttribute("aria-label", title);
     const header = element("header", "", "line");
-    const close = element("button", "关闭");
+    const close = element("button", t("关闭", "Close"));
     header.append(element("h2", title), close);
     const body = element("section");
     body.tabIndex = 0;
@@ -212,9 +215,9 @@ export class MediaViewer {
     const { generation, workspace } = session;
     const row = element("div", "", "media-item");
     const video = videoMime(ref.mime);
-    const info = label + " · " + ref.mime + " · " + ref.bytes.toLocaleString() + " 字节"
-      + (ref.duration_ms ? " · " + ref.duration_ms / 1000 + " 秒" : "");
-    const read = element("button", video ? "预览视频" : "预览图片", "quiet");
+    const info = label + " · " + ref.mime + " · " + ref.bytes.toLocaleString(locale) + t(" 字节", " bytes")
+      + (ref.duration_ms ? " · " + (ref.duration_ms / 1000).toLocaleString(locale) + t(" 秒", " s") : "");
+    const read = element("button", video ? t("预览视频", "Preview video") : t("预览图片", "Preview image"), "quiet");
     read.setAttribute("aria-haspopup", "dialog");
     row.append(element("span", info), read);
     const valid = () => row.isConnected && !row.closest("[hidden], fieldset:disabled")
@@ -229,11 +232,11 @@ export class MediaViewer {
       void preview(body, workspace, ref, { ack, current });
     };
     if (generated && !video && ack.capabilities.includes("media_export")) {
-      const save = element("button", "另存…", "quiet");
+      const save = element("button", t("另存…", "Save as…"), "quiet");
       save.setAttribute("aria-haspopup", "dialog");
       save.onclick = () => {
         if (!valid()) return;
-        const { body, current } = this.open("另存生成图", valid);
+        const { body, current } = this.open(t("另存生成图", "Save generated image"), valid);
         body.append(element("p", info), element("code", "SHA-256 " + ref.sha256));
         this.destination(body, workspace, ref, { ack, current });
       };
@@ -243,16 +246,17 @@ export class MediaViewer {
   }
 
   private destination(body: HTMLElement, workspace: string, ref: MediaRef, guard: WriteGuard) {
-    const label = element("label", "相对新文件名");
+    const label = element("label", t("相对新文件名", "New relative file path"));
     const input = element("input");
-    input.placeholder = "例如 images/result.webp";
+    input.placeholder = t("例如 images/result.webp", "e.g. images/result.webp");
     input.autocomplete = "off";
     input.spellcheck = false;
     label.append(input);
-    const confirm = element("button", "确认新建文件", "primary");
+    const confirm = element("button", t("确认新建文件", "Confirm new file"), "primary");
     const status = element("p");
     status.setAttribute("role", "status");
-    body.append(element("p", "工作区\n" + workspace), element("p", "只在已有目录新建文件，保留原始格式，不覆盖同名文件。"),
+    body.append(element("p", t("工作区\n", "Workspace\n") + workspace), element("p", t("只在已有目录新建文件，保留原始格式，不覆盖同名文件。",
+      "Creates a file in an existing folder, preserving the original format. Existing files are never overwritten.")),
       label, status, confirm);
     const blocked = () => [...this.exports].find(record =>
       (record.status === "pending" || record.status === "unknown") &&
@@ -261,14 +265,15 @@ export class MediaViewer {
     const validate = () => {
       const lock = blocked();
       confirm.disabled = !!lock || !relativeName(input.value);
-      status.textContent = lock ? describe(lock) : confirm.disabled && input.value ? "请核对相对路径，不能越出工作区、使用设备名或私有目录。" : "";
+      status.textContent = lock ? describe(lock) : confirm.disabled && input.value ? t("请核对相对路径，不能越出工作区、使用设备名或私有目录。",
+        "Check the relative path. Stay inside the workspace and avoid device names and private folders.") : "";
     };
     input.oninput = validate;
     validate();
     confirm.onclick = async () => {
       if (confirm.disabled || !guard.current() || blocked() || !relativeName(input.value)) return;
       const path = input.value;
-      const record: ExportRecord = { workspace, ref, path, status: "pending", message: "正在等待另存回执…" };
+      const record: ExportRecord = { workspace, ref, path, status: "pending", message: t("正在等待另存回执…", "Waiting for save receipt…") };
       this.exports.add(record);
       input.readOnly = confirm.disabled = true;
       status.textContent = record.message;
@@ -277,14 +282,16 @@ export class MediaViewer {
         const params = { workspace, tree_id: ref.tree_id, media_id: ref.media_id, relative_path: path };
         const id = await media_export({ ...guard, params }, ref);
         record.status = "done";
-        record.message = "已新建文件，长度和 SHA-256 与原图一致。请求 ID " + id;
+        record.message = t("已新建文件，长度和 SHA-256 与原图一致。请求 ID ",
+          "File created. Length and SHA-256 match the original image. Request ID ") + id;
       } catch (error) {
         const { code, request_id } = error as BridgeError;
         record.status = uncertainWrites.has(code) ? "unknown" : "rejected";
-        const reason = record.status === "unknown" ? "另存结果未知。请先核实原目标文件和摘要，同名文件不能证明成功。请在「另存结果待核实」中解锁。"
-          : code === "write_not_submitted" ? "请求未投递，请核对文件名和当前连接。"
-          : code === "export_conflict" ? "目标已存在，请改用新文件名。"
-          : "另存被拒绝，请核对原件、目录及权限。";
+        const reason = record.status === "unknown" ? t("另存结果未知。请先核实原目标文件和摘要，同名文件不能证明成功。请在「另存结果待核实」中解锁。",
+          "Save result unknown. Check the original destination and digest first. A matching name alone cannot confirm success. Unlock under “Verify save”.")
+          : code === "write_not_submitted" ? t("请求未投递，请核对文件名和当前连接。", "Request not sent. Check the file name and connection.")
+          : code === "export_conflict" ? t("目标已存在，请改用新文件名。", "File already exists. Use a new file name.")
+          : t("另存被拒绝，请核对原件、目录及权限。", "Save rejected. Check the original file, folder and permissions.");
         record.message = [reason, code, request_id].filter(Boolean).join(" · ");
       }
       this.update();

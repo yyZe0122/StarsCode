@@ -1,6 +1,7 @@
+import { t } from "./i18n";
 import { element } from "./turn";
 
-const kinds = { tool_start: "调用", tool_progress: "进度", tool_end: "结果" };
+const kinds = { tool_start: t("调用", "Call"), tool_progress: t("进度", "Progress"), tool_end: t("结果", "Result") };
 type ToolEvent = { seq: string; run_id: string; admission_seq?: string; type: string; tool?: string; text?: string };
 
 function warning(text: string) {
@@ -17,7 +18,7 @@ function warning(text: string) {
       truncated ||= value.truncated === true;
     } catch { /* Plain tool output may start with a brace. */ }
   }
-  return [failed && "异常", unknown && "结果未知", truncated && "已截断"].filter(Boolean).join(" · ");
+  return [failed && t("异常", "Error"), unknown && t("结果未知", "Result unknown"), truncated && t("已截断", "Truncated")].filter(Boolean).join(" · ");
 }
 
 // The public projection has no call ID. Group adjacent events, never pair
@@ -40,7 +41,7 @@ export class ToolActivity {
     const last = this.last;
     if (last && (alert || tool === "ask_user" || last.run_id !== run_id || last.admission_seq !== admission_seq
       || BigInt(last.seq) + 1n !== BigInt(seq))) return;
-    const name = tool || "未命名工具";
+    const name = tool || t("未命名工具", "Unnamed tool");
     const row = element("li");
     row.dataset.seq = seq;
     row.append(element("span", "#" + seq + " · " + kinds[type as keyof typeof kinds]), element("bdi", name));
@@ -52,8 +53,10 @@ export class ToolActivity {
     }
     this.rows.append(row);
     if (this.tools.size < 3) this.tools.add(name.slice(0, 40));
-    const names = Array.from(this.tools).join("、");
-    this.summary.textContent = [alert, "工具活动", this.rows.childElementCount + " 条记录", names].filter(Boolean).join(" · ");
+    const names = Array.from(this.tools).join(t("、", ", "));
+    const count = this.rows.childElementCount;
+    const total = t(`${count} 条记录`, count === 1 ? "1 record" : `${count} records`);
+    this.summary.textContent = [alert, t("工具活动", "Tool activity"), total, names].filter(Boolean).join(" · ");
     if (alert) this.fold.classList.add("tool-warning");
     this.last = record;
     return row;

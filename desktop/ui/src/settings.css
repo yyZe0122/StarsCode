@@ -90,6 +90,7 @@
 #about-star svg { fill: currentColor; stroke: none; }
 #about-page #about-star-error { color: var(--error); }
 #settings-actions { border-top: 1px solid var(--line); justify-content: end; }
+#settings-actions:lang(en) { max-height: 32vh; overflow: auto; }
 #settings-refresh { margin-right: auto; margin-left: -0.5rem; }
 #settings-draft { margin-right: auto; }
 
@@ -179,6 +180,7 @@
 #settings-versions[open] { padding: 0.625rem 0.75rem; background: var(--side); border-radius: 0.5rem; }
 #settings-body #settings-versions:not([open]) { margin-top: 0; }
 #settings-overview .fields { grid-template-columns: 5rem minmax(0, 1fr); gap: 0.625rem; }
+#settings-overview .fields:lang(en) { grid-template-columns: fit-content(38%) minmax(0, 1fr); }
 #settings-overview dd, #setup-reference { unicode-bidi: plaintext; }
 #settings-overview code { user-select: all; }
 #settings-overview .restart { color: var(--warn); font-weight: 600; }
@@ -336,6 +338,13 @@
   padding-left: 1.5rem;
   grid-template-columns: minmax(0, 1fr) minmax(0, 32%);
   font-weight: 400;
+}
+@container settings (max-width: 32rem) {
+  #settings-directory li > button:lang(en),
+  #settings-directory li .directory-model:lang(en) { grid-template-columns: minmax(0, 1fr); }
+  #settings-directory .directory-model:lang(en) span { text-align: left; justify-self: start; }
+  #settings-directory .directory-entry:lang(en) { flex-wrap: wrap; }
+  #settings-directory .directory-entry:lang(en) .directory-model { flex-basis: 12rem; }
 }
 #settings-directory .directory-model span { text-align: right; justify-self: end; unicode-bidi: plaintext; }
 #settings-directory li span, #settings-directory ul + .line { color: var(--muted); font-weight: 400; }

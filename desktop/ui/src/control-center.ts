@@ -1,3 +1,4 @@
+import { t } from "./i18n";
 import { createDiagnostics } from "./diagnostics";
 import { createModelPrompts } from "./model-prompts";
 import { createAppearance } from "./appearance";
@@ -49,8 +50,9 @@ export function createControlCenter(session: ThreadSession, composer: ReturnType
 
   function permissions() {
     const selection = session.root?.selection;
-    const text = !selection ? "打开会话后，可查看已生效的模式与工具权限。"
-      : [session.caughtUp && session.connection.status === "connected" ? "当前生效" : "上次核实",
+    const text = !selection ? t("打开会话后，可查看已生效的模式与工具权限。",
+      "Open a conversation to see the active mode and tool permissions.")
+      : [session.caughtUp && session.connection.status === "connected" ? t("当前生效", "Currently active") : t("上次核实", "Last verified"),
         selection.effective_mode, effects(selection.effective_permission)].join(" · ");
     byId("settings-effective").textContent = text;
   }

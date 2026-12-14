@@ -1,3 +1,4 @@
+import { t } from "./i18n";
 import type {
   ProfileScope, WorkflowDiagnosticField, WorkflowNode, WorkflowPort, WorkflowV1,
 } from "./types";
@@ -67,7 +68,8 @@ export interface WorkflowDraftIssue {
   terminal?: number;
 }
 
-const idHint = "须以小写字母开头，只含小写字母、数字、下划线和连字符，最多 64 位。";
+const idHint = t("须以小写字母开头，只含小写字母、数字、下划线和连字符，最多 64 位。",
+  "must start with a lowercase letter and contain only lowercase letters, digits, underscores and hyphens (up to 64 characters).");
 
 function inRange(value: number, min: number, max: number) {
   return Number.isInteger(value) && value >= min && value <= max;
@@ -76,59 +78,63 @@ function inRange(value: number, min: number, max: number) {
 // Only local form constraints. Core checks the complete graph, effective
 // budgets, project overrides and active profiles on save.
 function validate(graph: WorkflowV1, scope: ProfileScope): WorkflowDraftIssue | undefined {
-  if (!workflowId.test(graph.workflow_id)) return { field: "workflow_id", message: "群星系统 ID " + idHint };
-  if (!/\P{White_Space}/u.test(graph.display_name)) return { field: "display_name", message: "请填写显示名。" };
+  if (!workflowId.test(graph.workflow_id)) return { field: "workflow_id", message: t("群星系统 ID ", "Workflow ID ") + idHint };
+  if (!/\P{White_Space}/u.test(graph.display_name)) return { field: "display_name", message: t("请填写显示名。", "Enter a display name.") };
   const { limits, nodes, terminal_ids, edges } = graph;
-  if (!inRange(limits.default_node_retries, 0, 8)) return { field: "default_node_retries", message: "默认重试须为 0–8 的整数。" };
-  if (!inRange(limits.max_reworks_per_edge, 0, 8)) return { field: "max_reworks_per_edge", message: "单边返工须为 0–8 的整数。" };
-  if (!inRange(limits.max_total_attempts, 1, 1024)) return { field: "max_total_attempts", message: "总尝试须为 1–1024 的整数。" };
+  if (!inRange(limits.default_node_retries, 0, 8)) return { field: "default_node_retries", message: t("默认重试须为 0–8 的整数。", "Default retries must be an integer from 0 to 8.") };
+  if (!inRange(limits.max_reworks_per_edge, 0, 8)) return { field: "max_reworks_per_edge", message: t("单边返工须为 0–8 的整数。", "The rework limit per edge must be an integer from 0 to 8.") };
+  if (!inRange(limits.max_total_attempts, 1, 1024)) return { field: "max_total_attempts", message: t("总尝试须为 1–1024 的整数。", "Total attempts must be an integer from 1 to 1,024.") };
   if (nodes.length > 64 || nodes.filter(n => n.kind === "star").length !== 1 || !nodes.some(n => n.kind === "planet")) {
-    return { field: "nodes", message: "须有一颗恒星和至少一颗行星，最多 64 个节点。" };
+    return { field: "nodes", message: t("须有一颗恒星和至少一颗行星，最多 64 个节点。",
+      "Use one star and at least one planet, with up to 64 nodes in total.") };
   }
   const ids = new Set<string>();
   for (const node of nodes) {
     const { node_id, kind, profile_ref: ref, max_retries } = node;
-    if (!workflowId.test(node_id)) return { node, field: "node_id", message: "节点 ID " + idHint };
-    if (ids.has(node_id)) return { node, field: "node_id", message: "节点 ID 重复，改名不会转移同名引用。" };
+    if (!workflowId.test(node_id)) return { node, field: "node_id", message: t("节点 ID ", "Node ID ") + idHint };
+    if (ids.has(node_id)) return { node, field: "node_id", message: t("节点 ID 重复，改名不会转移同名引用。",
+      "Duplicate node ID. Renaming this node will leave references to the shared ID unchanged.") };
     ids.add(node_id);
     if (!validNodeModel(node)) return { node, field: "model",
-      message: kind === "human_gate" ? "人工门不能指定模型。" : "请使用完整的 实例/模型 引用，或恢复继承。" };
+      message: kind === "human_gate" ? t("人工门不能指定模型。", "Human gates cannot specify a model.") : t("请使用完整的 实例/模型 引用，或恢复继承。", "Enter a full instance/model reference or restore inheritance.") };
     if (kind === "human_gate") {
-      if (ref) return { node, field: "profile_ref", message: "人工门不能绑定模板。" };
+      if (ref) return { node, field: "profile_ref", message: t("人工门不能绑定模板。", "Human gates cannot have a template.") };
     } else if (!ref || !workflowId.test(ref.profile_id) || !/^[0-9a-f]{64}$/.test(ref.revision)
         || !(priority[ref.scope] <= priority[scope])) {
-      return { node, field: "profile_ref", message: "请选择本层或更低层的同类模板。" };
+      return { node, field: "profile_ref", message: t("请选择本层或更低层的同类模板。", "Choose a template of the same kind in this scope or a lower one.") };
     }
     if (kind === "star" && node.required !== undefined) {
-      return { node, field: "required", message: "恒星不能声明必经属性。" };
+      return { node, field: "required", message: t("恒星不能声明必经属性。", "Stars cannot have a required flag.") };
     }
     if (max_retries !== undefined && (kind !== "planet" || !inRange(max_retries, 0, 8))) {
-      return { node, field: "max_retries", message: "仅行星可设重试，须为 0–8 的整数。" };
+      return { node, field: "max_retries", message: t("仅行星可设重试，须为 0–8 的整数。", "Only planets can have retries. Enter an integer from 0 to 8.") };
     }
     for (const field of ["inputs", "outputs"] as const) {
       const ports = node[field] ?? [];
       if (ports.length && (field === "inputs" ? kind === "star" : kind === "human_gate")) {
-        return { node, field, message: field === "inputs" ? "恒星不能有输入端口。" : "人工门不能有输出端口。" };
+        return { node, field, message: field === "inputs" ? t("恒星不能有输入端口。", "Stars cannot have input ports.") : t("人工门不能有输出端口。", "Human gates cannot have output ports.") };
       }
       const seen = new Set<string>();
       for (const port of ports) {
-        if (!workflowId.test(port.port_id)) return { node, port, field: "port_id", message: "端口 ID " + idHint };
-        if (seen.has(port.port_id)) return { node, port, field: "port_id", message: "同方向端口 ID 重复，改名不会转移同名引用。" };
-        if (!workflowId.test(port.type_id)) return { node, port, field: "type_id", message: "类型 ID " + idHint };
+        if (!workflowId.test(port.port_id)) return { node, port, field: "port_id", message: t("端口 ID ", "Port ID ") + idHint };
+        if (seen.has(port.port_id)) return { node, port, field: "port_id", message: t("同方向端口 ID 重复，改名不会转移同名引用。",
+          "Duplicate port ID in this direction. Renaming this port will leave references to the shared ID unchanged.") };
+        if (!workflowId.test(port.type_id)) return { node, port, field: "type_id", message: t("类型 ID ", "Type ID ") + idHint };
         seen.add(port.port_id);
       }
     }
   }
-  if (!terminal_ids.length) return { field: "terminal_ids", message: "请至少指定一个终点。" };
+  if (!terminal_ids.length) return { field: "terminal_ids", message: t("请至少指定一个终点。", "Choose at least one terminal node.") };
   const sinks = terminalChoices(graph);
   const seen = new Set<string>();
   for (const [terminal, id] of terminal_ids.entries()) {
     if (!sinks.has(id) || seen.has(id)) {
-      return { field: "terminal_ids", terminal, message: "终点须唯一、存在、非恒星且没有前置或产物后继。" };
+      return { field: "terminal_ids", terminal, message: t("终点须唯一、存在、非恒星且没有前置或产物后继。",
+        "Each terminal must be a distinct existing node other than the star, with no outgoing prerequisite or artifact edges.") };
     }
     seen.add(id);
   }
-  if (edges.length < 1 || edges.length > 256) return { field: "edges", message: "请设置 1–256 条连线。" };
+  if (edges.length < 1 || edges.length > 256) return { field: "edges", message: t("请设置 1–256 条连线。", "Add between 1 and 256 edges.") };
 
   // Include defaults and Go's string escaping in the normalized size, without
   // changing inherited retry limits in the draft or the submitted declaration.
@@ -140,7 +146,8 @@ function validate(graph: WorkflowV1, scope: ProfileScope): WorkflowDraftIssue | 
   const canonical = JSON.stringify({ ...graph, nodes: normalized }).replace(/[<>&\u2028\u2029]/g, "\\u0000");
   const encoder = new TextEncoder();
   if (encoder.encode(raw).length > 128 * 1024 || encoder.encode(canonical).length > 128 * 1024) {
-    return { field: "workflow", message: "群星系统原文和规范化内容均不能超过 128 KiB。" };
+    return { field: "workflow", message: t("群星系统原文和规范化内容均不能超过 128 KiB。",
+      "Both the original and normalized workflows must fit within 128 KiB.") };
   }
 }
 
@@ -180,7 +187,7 @@ export function createWorkflowDraft(scope: ProfileScope, saved?: WorkflowV1) {
     return () => listeners.delete(listener);
   }
   function check(): WorkflowDraftIssue | undefined {
-    if (fixedId !== undefined && graph.workflow_id !== fixedId) return { field: "workflow_id", message: "不能更改已有群星系统的 ID。" };
+    if (fixedId !== undefined && graph.workflow_id !== fixedId) return { field: "workflow_id", message: t("不能更改已有群星系统的 ID。", "The ID of an existing workflow cannot change.") };
     return validate(graph, scope);
   }
   function read(show?: (issue: WorkflowDraftIssue) => void) {

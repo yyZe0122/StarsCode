@@ -44,6 +44,14 @@
   content: " · 连线待确认";
   color: var(--warn);
 }
+html:lang(en) .workflow-management:has(.workflow-link-form:not([hidden])) > header .workflow-muted::after {
+  content: " · Edge pending confirmation";
+}
+.workflow-management:has(.workflow-link-form:not([hidden])) > header .workflow-muted {
+  white-space: normal;
+  max-height: 12vh;
+  overflow: auto;
+}
 .workflow-management .workflow-danger { background: var(--error); color: var(--surface); }
 .workflow-management .workflow-danger:enabled:hover { background: var(--error); filter: brightness(1.1); }
 .workflow-management > .workflow-graph-editor, .workflow-review { grid-row: 3; }

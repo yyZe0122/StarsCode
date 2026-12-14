@@ -1,12 +1,13 @@
+import { t, locale } from "./i18n";
 import { get_turn_handoff, prepare_handoff } from "./bridge";
 import type { ThreadSession } from "./session";
 import { choices, element, writeError, type Draft, type HandoffRequest } from "./turn";
 import type { HandoffSelection, PreparedHandoff, RootView, RunParams, StartTurnParams, TurnHandoff } from "./types";
 
 const states = {
-  pending: "等待投递回执，源绑定仍生效",
-  unconfirmed: "投递未确认，保留源绑定",
-  applied: "交接已生效，使用目标绑定",
+  pending: t("等待投递回执，源绑定仍生效", "Awaiting delivery receipt, source binding still active"),
+  unconfirmed: t("投递未确认，保留源绑定", "Delivery unconfirmed, source binding retained"),
+  applied: t("交接已生效，使用目标绑定", "Handoff active, using the target binding"),
 };
 
 function sameSelection(a: HandoffSelection, b: HandoffSelection) {
@@ -19,9 +20,9 @@ function binding(title: string, selection: HandoffSelection) {
   const box = element("section");
   const fields = element("dl", "", "fields");
   for (const [label, value] of [
-    ["后端", selection.driver], ["提供方", selection.provider], ["模型", selection.model], ["职责", selection.role],
-    ["请求模式", selection.requested_mode], ["生效模式", selection.effective_mode],
-    ["权限位", String(selection.effective_permission)], ["后端引用", selection.backend_ref ?? "尚未创建"],
+    [t("后端", "Driver"), selection.driver], [t("提供方", "Provider"), selection.provider], [t("模型", "Model"), selection.model], [t("职责", "Role"), selection.role],
+    [t("请求模式", "Requested mode"), selection.requested_mode], [t("生效模式", "Effective mode"), selection.effective_mode],
+    [t("权限位", "Permission bits"), String(selection.effective_permission)], [t("后端引用", "Driver reference"), selection.backend_ref ?? t("尚未创建", "Not created yet")],
   ]) fields.append(element("dt", label), element("dd", value));
   box.append(element("h3", title), fields);
   return box;
@@ -30,8 +31,10 @@ function binding(title: string, selection: HandoffSelection) {
 function metadata(record: PreparedHandoff | TurnHandoff) {
   const { source, target, base_seq, bytes, sha256, confirmation_sha256 } = record;
   const bindings = element("div", "", "bindings");
-  bindings.append(binding(`源绑定 · 序号 ${source.seq}`, source.selection), binding("交接目标", target));
-  const hashes = element("p", `树头 ${base_seq} · 正文 ${bytes} 字节\nSHA-256  ${sha256}\n确认 SHA-256  ${confirmation_sha256}`);
+  bindings.append(binding(t(`源绑定 · 序号 ${source.seq}`, `Source binding · Sequence ${source.seq}`), source.selection), binding(t("交接目标", "Handoff target"), target));
+  const size = bytes.toLocaleString(locale);
+  const hashes = element("p", t(`树头 ${base_seq} · 正文 ${size} 字节\nSHA-256  ${sha256}\n确认 SHA-256  ${confirmation_sha256}`,
+    `Tree head ${base_seq} · Body ${size} bytes\nSHA-256  ${sha256}\nConfirmation SHA-256  ${confirmation_sha256}`));
   return [bindings, hashes];
 }
 
@@ -55,7 +58,7 @@ function matches(record: PreparedHandoff, root: RootView, { prepare }: HandoffRe
 
 export function createHandoff(session: ThreadSession, inputField: HTMLTextAreaElement, submit: (params: StartTurnParams) => void) {
   const panel = document.getElementById("conversation-cards")!;
-  const details = element("button", "查询交接记录", "quiet");
+  const details = element("button", t("查询交接记录", "Look up handoff"), "quiet");
   let active: { card: HTMLElement; valid: () => boolean; refresh: () => void; close: () => void } | undefined;
 
   function negotiated() {
@@ -78,7 +81,7 @@ export function createHandoff(session: ThreadSession, inputField: HTMLTextAreaEl
     card.tabIndex = -1;
     card.setAttribute("aria-label", title);
     const header = element("div", "", "line");
-    const close = element("button", "关闭", "quiet");
+    const close = element("button", t("关闭", "Close"), "quiet");
     header.append(element("h2", title), close);
     card.append(header);
     panel.append(card);
@@ -111,7 +114,7 @@ export function createHandoff(session: ThreadSession, inputField: HTMLTextAreaEl
     const state = session.root?.handoff_state;
     details.hidden = !session.root || session.workflowTree;
     details.disabled = !negotiated();
-    const label = state ? `交接 · ${states[state]}` : "查询交接记录";
+    const label = state ? t(`交接 · ${states[state]}`, `Handoff · ${states[state]}`) : t("查询交接记录", "Look up handoff");
     if (details.textContent !== label) details.textContent = label;
     if (!active) return;
     if (active.valid()) active.refresh();
@@ -120,7 +123,7 @@ export function createHandoff(session: ThreadSession, inputField: HTMLTextAreaEl
 
   function preview(request: HandoffRequest, draft: Draft) {
     if (draft.attachment || session.deleteBlocked) return;
-    const page = open("交接预览");
+    const page = open(t("交接预览", "Handoff preview"));
     if (!page) return;
     const { root, card, valid } = page;
     const { prepare, input } = request;
@@ -136,7 +139,7 @@ export function createHandoff(session: ThreadSession, inputField: HTMLTextAreaEl
       && draft.edits.input === edits.input && draft.edits.input?.value === input && choices.every((key) => draft.edits[key] === edits[key]);
 
     const info = element("div");
-    const label = element("label", "交接正文");
+    const label = element("label", t("交接正文", "Handoff text"));
     const editor = element("textarea");
     editor.rows = 7;
     editor.autocomplete = "off";
@@ -146,13 +149,15 @@ export function createHandoff(session: ThreadSession, inputField: HTMLTextAreaEl
     const status = element("p", "", "feedback");
     status.setAttribute("role", "status");
     const actions = element("div", "", "line");
-    const refresh = element("button", "重新准备");
-    const confirm = element("button", "确认交接并发送", "primary");
+    const refresh = element("button", t("重新准备", "Prepare again"));
+    const confirm = element("button", t("确认交接并发送", "Confirm handoff and send"), "primary");
     actions.append(refresh, confirm);
-    card.append(element("p", `工作区 ${prepare.workspace}\n树 ID ${root.tree_id}\n上一轮 ID ${root.run_id}`),
-      ...(ack?.capabilities.includes("turn_effort") ? [element("p", "目标强度 · " + (prepare.effort ?? "模型默认"))] : []),
-      info, label, status, element("h3", "下一轮任务"), element("p", input, "sent"),
-      element("p", "确认后将在目标后端新建会话，发送以上交接正文和任务。"), actions);
+    card.append(element("p", t(`工作区 ${prepare.workspace}\n树 ID ${root.tree_id}\n上一轮 ID ${root.run_id}`,
+      `Workspace ${prepare.workspace}\nTree ID ${root.tree_id}\nPrevious turn ID ${root.run_id}`)),
+      ...(ack?.capabilities.includes("turn_effort") ? [element("p", t("目标强度 · ", "Target effort · ") + (prepare.effort ?? t("模型默认", "Model default")))] : []),
+      info, label, status, element("h3", t("下一轮任务", "Next task")), element("p", input, "sent"),
+      element("p", t("确认后将在目标后端新建会话，发送以上交接正文和任务。",
+        "Confirm to start a conversation on the target driver and send the handoff text and task above.")), actions);
 
     let prepared: PreparedHandoff | undefined;
     function edit() {
@@ -163,20 +168,22 @@ export function createHandoff(session: ThreadSession, inputField: HTMLTextAreaEl
       confirm.disabled = true;
       const bytes = encoder.encode(editor.value).length;
       refresh.disabled = !validBody(editor.value, bytes);
-      status.textContent = `${bytes} / 8192 字节 · ` + (refresh.disabled
-        ? "请填写非空白 UTF-8 正文且不要超过字节上限。" : "正文已修改，请重新准备并核对返回内容。");
+      const size = bytes.toLocaleString(locale);
+      status.textContent = t(`${size} / 8,192 字节 · `, `${size} / 8,192 bytes · `) + (refresh.disabled
+        ? t("请填写非空白 UTF-8 正文且不要超过字节上限。", "Enter nonblank UTF-8 text within the byte limit.") : t("正文已修改，请重新准备并核对返回内容。", "The text changed. Prepare again and review the returned text."));
     }
     editor.oninput = edit;
 
     const load = async () => {
       if (refresh.disabled || !page.valid()) return;
       editor.readOnly = confirm.disabled = refresh.disabled = true;
-      status.textContent = "正在准备交接…";
+      status.textContent = t("正在准备交接…", "Preparing handoff…");
       try {
         const params = label.hidden ? prepare : { ...prepare, body: editor.value };
         const record = await prepare_handoff({ params });
         if (!page.valid()) return;
-        if (!matches(record, root, request)) throw new Error("预览与当前绑定、目标或树头不符，请重新核实线程。");
+        if (!matches(record, root, request)) throw new Error(t("预览与当前绑定、目标或树头不符，请重新核实线程。",
+          "The preview does not match the current binding, target or tree head. Recheck the conversation."));
         prepared = record;
         info.replaceChildren(...metadata(record));
         // Core may prepend a media notice. Preserve its exact bytes, including
@@ -185,10 +192,10 @@ export function createHandoff(session: ThreadSession, inputField: HTMLTextAreaEl
         editor.scrollTop = 0;
         label.hidden = confirm.disabled = false;
         status.textContent = "body" in params && params.body !== record.body
-          ? "Core 已补充正文，请重新核对完整内容。" : "修改正文后须重新准备。";
+          ? t("Core 已补充正文，请重新核对完整内容。", "Core added text. Review the entire message again.") : t("修改正文后须重新准备。", "Prepare again after editing the text.");
       } catch (error) {
         if (!page.valid()) return;
-        status.textContent = "准备失败 · " + writeError(error).message;
+        status.textContent = t("准备失败 · ", "Preparation failed · ") + writeError(error).message;
         refresh.disabled = false;
       } finally {
         editor.readOnly = false;
@@ -208,42 +215,44 @@ export function createHandoff(session: ThreadSession, inputField: HTMLTextAreaEl
 
   details.onclick = () => {
     details.closest<HTMLElement>(":popover-open")?.hidePopover();
-    const page = open("交接记录 · 只读");
+    const page = open(t("交接记录 · 只读", "Handoff record · Read-only"));
     if (!page) return;
     const { root, card } = page;
     const form = element("form", "", "line");
-    const current = element("button", "查看当前轮");
+    const current = element("button", t("查看当前轮", "View current turn"));
     current.type = "button";
     const id = element("input");
-    id.placeholder = "指定轮次 ID";
-    id.setAttribute("aria-label", "指定交接轮次 ID");
+    id.placeholder = t("指定轮次 ID", "Turn ID");
+    id.setAttribute("aria-label", t("指定交接轮次 ID", "Turn ID for handoff lookup"));
     id.autocomplete = "off";
     id.spellcheck = false;
-    form.append(current, id, element("button", "只读查询"));
+    form.append(current, id, element("button", t("只读查询", "Look up")));
     const scope = element("p");
     const result = element("div");
     result.setAttribute("role", "status");
-    card.append(element("p", `树 ID ${root.tree_id}。查询不会改变当前轮次或下一轮选择。`), form, scope, result);
+    card.append(element("p", t(`树 ID ${root.tree_id}。查询不会改变当前轮次或下一轮选择。`,
+      `Tree ID ${root.tree_id}. This lookup leaves the current turn and next-turn settings unchanged.`)), form, scope, result);
     let query: RunParams | undefined;
     let observed = root.handoff_state;
     const read = async (run_id: string) => {
       if (!page.valid()) return;
       const params = { tree_id: root.tree_id, run_id };
       query = params;
-      scope.textContent = `${run_id === root.run_id ? "当前轮" : "指定轮（只读）"} · ${run_id}`;
-      result.replaceChildren("正在读取交接详情…");
+      scope.textContent = `${run_id === root.run_id ? t("当前轮", "Current turn") : t("指定轮（只读）", "Specified turn (read-only)")} · ${run_id}`;
+      result.replaceChildren(t("正在读取交接详情…", "Loading handoff details…"));
       try {
         const record = await get_turn_handoff({ params });
         if (query !== params || !page.valid()) return;
-        if (!record) return result.replaceChildren("普通轮次，无交接记录。");
+        if (!record) return result.replaceChildren(t("普通轮次，无交接记录。", "Regular turn, no handoff."));
         const effective = record.effective_binding;
         const applied = record.state === "applied";
         if (!sameSelection(effective.selection, applied ? record.target : record.source.selection)) {
-          throw new Error("交接状态与生效绑定不符。");
+          throw new Error(t("交接状态与生效绑定不符。", "Handoff status does not match the active binding."));
         }
-        result.replaceChildren(element("h3", `${states[record.state]} · 生效序号 ${effective.seq}`), ...metadata(record));
+        result.replaceChildren(element("h3", t(`${states[record.state]} · 生效序号 ${effective.seq}`,
+          `${states[record.state]} · Effective sequence ${effective.seq}`)), ...metadata(record));
       } catch (error) {
-        if (query === params && page.valid()) result.replaceChildren("读取失败 · " + writeError(error).message);
+        if (query === params && page.valid()) result.replaceChildren(t("读取失败 · ", "Could not load · ") + writeError(error).message);
       }
     };
     page.refresh = () => {
@@ -268,7 +277,7 @@ export function createHandoff(session: ThreadSession, inputField: HTMLTextAreaEl
       const run = id.value.trim();
       if (/^[0-9a-f]{32}$/.test(run)) void read(run);
       else {
-        id.setCustomValidity("请输入 32 位小写十六进制轮次 ID。");
+        id.setCustomValidity(t("请输入 32 位小写十六进制轮次 ID。", "Enter a 32-digit lowercase hexadecimal turn ID."));
         id.reportValidity();
       }
     };

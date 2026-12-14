@@ -1,3 +1,4 @@
+import { t, locale } from "./i18n";
 import { profile_get, profile_preflight, profiles_list } from "./bridge";
 import { openProfileManagement, type ProfileAction } from "./profile-management";
 import { profileErrorCodes, profileModelLabels, usesProfileCandidates } from "./profile-types";
@@ -9,13 +10,13 @@ import type {
 } from "./types";
 import "./profiles.css";
 
-const layers = { global: "全局", workspace: "工作区", project: "项目" };
+const layers = { global: t("全局", "Global"), workspace: t("工作区", "Workspace"), project: t("项目", "Project") };
 const priority = { global: 0, workspace: 1, project: 2 };
-const modes: Record<ProfileMode, string> = { plan: "只读 (plan)", agent: "执行 (agent)" };
-const modalities = { text: "文本", image: "图片", video: "视频" };
+const modes: Record<ProfileMode, string> = { plan: t("只读 (plan)", "Read-only (plan)"), agent: t("执行 (agent)", "Execute (agent)") };
+const modalities = { text: t("文本", "Text"), image: t("图片", "Image"), video: t("视频", "Video") };
 // Bit order follows driver.Permission, not the canonical JSON sort order.
 const permissions: [ProfilePermission, string][] = [
-  ["file_write", "写文件"], ["shell", "Shell"], ["mcp", "MCP"], ["task", "子任务"],
+  ["file_write", t("写文件", "Write files")], ["shell", "Shell"], ["mcp", "MCP"], ["task", t("子任务", "Subtasks")],
 ];
 
 function permissionMask(profile: ProfileV1) {
@@ -33,43 +34,43 @@ function matchesDeclaration(profile: ProfileV1, result: ProfilePreflightResult) 
 }
 
 const reasons: Record<ProfilePreflightResult["reason"], string> = {
-  supported: "支持文本输入和输出",
-  parent_required: "行星需要活动的父调用才能完成预检",
-  worktree_checkout_required: "还需检出独立工作目录",
-  invalid_selection: "模板或模型选择无效",
-  unknown_driver: "后端未注册",
-  unknown_provider: "找不到提供方实例",
-  unknown_model: "模型未配置",
-  unknown_role: "任务职责未声明",
+  supported: t("支持文本输入和输出", "Supports text input and output"),
+  parent_required: t("行星需要活动的父调用才能完成预检", "Planets need an active parent call to complete preflight"),
+  worktree_checkout_required: t("还需检出独立工作目录", "An isolated worktree must still be checked out"),
+  invalid_selection: t("模板或模型选择无效", "Invalid template or model selection"),
+  unknown_driver: t("后端未注册", "Driver not registered"),
+  unknown_provider: t("找不到提供方实例", "Provider instance not found"),
+  unknown_model: t("模型未配置", "Model not configured"),
+  unknown_role: t("任务职责未声明", "Task role not declared"),
   model_unavailable: modelHint("model_unavailable"),
   profile_candidates_exhausted: modelHint("profile_candidates_exhausted"),
-  binding_mismatch: "模板绑定不匹配",
-  permission_escalation: "请求超出了允许的权限",
-  strict_plan_unsupported: "后端无法强制只读模式",
-  permission_unsupported: "后端不支持所需权限",
-  approval_unavailable: "审批通道不可用",
-  resume_unsupported: "不支持续轮",
-  modality_unsupported: "模板或模型不支持本次文本输入和输出",
-  task_parent_mismatch: "父调用不匹配",
-  tree_depth_limit: "已达任务深度上限",
-  tree_node_limit: "已达任务节点上限",
-  task_budget_exceeded: "超出任务预算",
-  rules_error: "无法合成或投递运行规则",
-  worktree_requires_persistent_host: "独立工作目录需要持久 Core",
-  worktree_nested_forbidden: "独立工作目录不可嵌套",
-  worktree_binding_mismatch: "工作目录绑定不匹配",
-  worktree_unresolved: "工作目录状态待核实",
-  worktree_invalid_root: "工作目录根路径无效",
-  worktree_invalid_repository: "工作目录仓库无效",
-  worktree_invalid_base: "检出基准无效",
-  worktree_checkout_failed: "工作目录检出失败",
-  worktree_unavailable: "工作目录不可用",
-  step_limit_unsupported: "不支持指定的步数上限",
+  binding_mismatch: t("模板绑定不匹配", "Template binding mismatch"),
+  permission_escalation: t("请求超出了允许的权限", "Requested permissions exceed the allowed limits"),
+  strict_plan_unsupported: t("后端无法强制只读模式", "The driver cannot enforce read-only mode"),
+  permission_unsupported: t("后端不支持所需权限", "The driver does not support the required permissions"),
+  approval_unavailable: t("审批通道不可用", "Approval channel unavailable"),
+  resume_unsupported: t("不支持续轮", "Further turns are unsupported"),
+  modality_unsupported: t("模板或模型不支持本次文本输入和输出", "The template or model does not support this text input and output"),
+  task_parent_mismatch: t("父调用不匹配", "Parent call mismatch"),
+  tree_depth_limit: t("已达任务深度上限", "Task depth limit reached"),
+  tree_node_limit: t("已达任务节点上限", "Task node limit reached"),
+  task_budget_exceeded: t("超出任务预算", "Task budget exceeded"),
+  rules_error: t("无法合成或投递运行规则", "Cannot combine or deliver runtime rules"),
+  worktree_requires_persistent_host: t("独立工作目录需要持久 Core", "Isolated worktrees require a persistent Core"),
+  worktree_nested_forbidden: t("独立工作目录不可嵌套", "Isolated worktrees cannot be nested"),
+  worktree_binding_mismatch: t("工作目录绑定不匹配", "Working directory binding mismatch"),
+  worktree_unresolved: t("工作目录状态待核实", "Working directory status needs verification"),
+  worktree_invalid_root: t("工作目录根路径无效", "Invalid working directory root"),
+  worktree_invalid_repository: t("工作目录仓库无效", "Invalid repository in the working directory"),
+  worktree_invalid_base: t("检出基准无效", "Invalid checkout base"),
+  worktree_checkout_failed: t("工作目录检出失败", "Worktree checkout failed"),
+  worktree_unavailable: t("工作目录不可用", "Working directory unavailable"),
+  step_limit_unsupported: t("不支持指定的步数上限", "The specified step limit is unsupported"),
   config_error: modelHint("config_error"),
-  config_invalid: "配置无效",
-  config_unsafe: "配置不符合安全要求",
-  config_io_error: "无法读取配置",
-  credential_unavailable: "凭据不可用",
+  config_invalid: t("配置无效", "Invalid configuration"),
+  config_unsafe: t("配置不符合安全要求", "Unsafe configuration"),
+  config_io_error: t("无法读取配置", "Cannot read configuration"),
+  credential_unavailable: t("凭据不可用", "Credentials unavailable"),
 };
 
 function supports(connection: ConnectionState, capability: Capability) {
@@ -195,23 +196,27 @@ export function profileProblem(error: unknown) {
   const failure = error as BridgeError | null;
   const code = failure && safeCodes.has(failure.code) ? failure.code : "command_failed";
   const request = failure?.request_id;
-  const message = code === "profile_conflict" || code === "not_found" ? "模板版本已变化或不再可用，请刷新目录后重新选择。"
-    : code === "invalid_workspace" ? "请核对工作区路径。"
-    : code === "unsupported_command" ? "本次连接不支持此模板声明或操作，请重新连接支持相应能力的 Core。"
-    : code === "binding_mismatch" || code === "permission_escalation" ? "模板覆盖或绑定不符合限制。"
-    : modelHint(code) || "操作失败，请核对模板和连接后重试。";
+  const message = code === "profile_conflict" || code === "not_found" ? t("模板版本已变化或不再可用，请刷新目录后重新选择。",
+    "The template version changed or is unavailable. Refresh the catalog and select it again.")
+    : code === "invalid_workspace" ? t("请核对工作区路径。", "Check the workspace path.")
+    : code === "unsupported_command" ? t("本次连接不支持此模板声明或操作，请重新连接支持相应能力的 Core。",
+      "This connection does not support this template or action. Connect to a Core with the required capabilities.")
+    : code === "binding_mismatch" || code === "permission_escalation" ? t("模板覆盖或绑定不符合限制。", "The template override or binding violates the restrictions.")
+    : modelHint(code) || t("操作失败，请核对模板和连接后重试。", "The action failed. Check the template and connection before retrying.");
   return [message, code, request && /^[0-9a-f]{32}$/.test(request) ? request : ""].filter(Boolean).join(" · ");
 }
 
 function source(row: ProfileSummary) {
-  const state = row.state === "archived" ? "已归档" : row.shadowed_by ? `已启用 · 被${layers[row.shadowed_by]}遮蔽`
-    : row.shadows ? "已启用 · 遮蔽" + row.shadows.map(scope => layers[scope]).join("、") : "已启用";
+  const state = row.state === "archived" ? t("已归档", "Archived") : row.shadowed_by ? (locale === "zh-CN"
+    ? `已启用 · 被${layers[row.shadowed_by]}遮蔽`
+    : `Active · Overridden by ${layers[row.shadowed_by]}`)
+    : row.shadows ? t("已启用 · 遮蔽", "Active · Overrides ") + row.shadows.map(scope => layers[scope]).join(t("、", ", ")) : t("已启用", "Active");
   return `${layers[row.scope]} · ${state}`;
 }
 
 export function effects(mask: number) {
   const names = permissions.filter((_, i) => mask & (1 << i)).map(([, name]) => name);
-  return `${mask} · ${names.join("、") || "四项全禁"}`;
+  return `${mask} · ${names.join(t("、", ", ")) || t("四项全禁", "All four denied")}`;
 }
 
 function fields(...pairs: [string, string | HTMLElement][]) {
@@ -227,67 +232,72 @@ function fields(...pairs: [string, string | HTMLElement][]) {
 
 export function profileDescription({ ref, profile }: ProfileDetail) {
   const binding = profile.binding.slot === "default"
-    ? profile.kind === "star" ? "默认主模型" : "默认子任务模型，可回退到父模型"
+    ? profile.kind === "star" ? t("默认主模型", "Default primary model") : t("默认子任务模型，可回退到父模型", "Default subtask model, with the parent model as fallback")
     : element("div", profileModelLabels(profile).join("\n"), "profile-models");
   const revision = element("code", ref.revision);
   revision.tabIndex = 0;
   revision.onfocus = () => window.getSelection()?.selectAllChildren(revision);
-  const prompt = element("pre", profile.initial_prompt || "（空）", "profile-prompt");
+  const prompt = element("pre", profile.initial_prompt || t("（空）", "(Empty)"), "profile-prompt");
   prompt.tabIndex = 0;
   const info = fields(
-    ["来源", `${layers[ref.scope]} · ${ref.profile_id}`], ["版本", revision],
-    ["种类与职责", `${profile.kind === "star" ? "恒星" : "行星"} · ${profile.role}`],
-    ["模型绑定", binding], ["请求模式", modes[profile.mode]], ["权限上限", effects(permissionMask(profile))],
-    ["工作目录", profile.worktree === "inherit" ? "继承" : "独立检出"],
-    ["输入 → 输出", [profile.input_modalities, profile.output_modalities]
-      .map(items => items.map(item => modalities[item]).join("、")).join(" → ")],
+    [t("来源", "Source"), `${layers[ref.scope]} · ${ref.profile_id}`], [t("版本", "Version"), revision],
+    [t("种类与职责", "Kind and role"), `${profile.kind === "star" ? t("恒星", "Star") : t("行星", "Planet")} · ${profile.role}`],
+    [t("模型绑定", "Model binding"), binding], [t("请求模式", "Requested mode"), modes[profile.mode]], [t("权限上限", "Permission limits"), effects(permissionMask(profile))],
+    [t("工作目录", "Working directory"), profile.worktree === "inherit" ? t("继承", "Inherited") : t("独立检出", "Isolated worktree")],
+    [t("输入 → 输出", "Input → Output"), [profile.input_modalities, profile.output_modalities]
+      .map(items => items.map(item => modalities[item]).join(t("、", ", "))).join(" → ")],
   );
   const body = element("div", "", "profile-description");
-  body.append(info, element("h3", "初始提示词"), prompt);
+  body.append(info, element("h3", t("初始提示词", "Initial prompt")), prompt);
   return body;
 }
 
 export function profileReport(result: ProfilePreflightResult, profile: ProfileV1) {
   const report = element("div", "", "profile-report");
-  const state = { allowed: "允许", conditional: "有条件", blocked: "已拒绝" }[result.state];
-  const basis = result.basis === "running" ? "运行快照" : "配置预览，首次运行时可能变化";
+  const state = { allowed: t("允许", "Allowed"), conditional: t("有条件", "Conditional"), blocked: t("已拒绝", "Blocked") }[result.state];
+  const basis = result.basis === "running" ? t("运行快照", "Running snapshot") : t("配置预览，首次运行时可能变化", "Configuration preview, subject to change on first use");
   report.dataset.state = result.state;
   report.append(element("strong", `${state} · ${basis}`),
-    element("p", `${reasons[result.reason]}（${result.reason}）`));
+    element("p", (locale === "zh-CN"
+      ? `${reasons[result.reason]}（${result.reason}）`
+      : `${reasons[result.reason]} (${result.reason})`)));
   const selected = result.selection;
-  const values: [string, string][] = [["权限上限", effects(result.permission_ceiling)]];
+  const values: [string, string][] = [[t("权限上限", "Permission limits"), effects(result.permission_ceiling)]];
   if (selected) {
     values.push(
-      ["后端与实例", `${selected.driver} · ${selected.provider}`], ["模型", selected.model], ["职责", selected.role],
-      ["请求 → 生效", `${modes[selected.requested_mode]} → ${modes[selected.effective_mode]}`],
-      ["生效权限", effects(selected.effective_permission)],
+      [t("后端与实例", "Driver and instance"), `${selected.driver} · ${selected.provider}`], [t("模型", "Model"), selected.model], [t("职责", "Role"), selected.role],
+      [t("请求 → 生效", "Requested → Effective"), `${modes[selected.requested_mode]} → ${modes[selected.effective_mode]}`],
+      [t("生效权限", "Effective permissions"), effects(selected.effective_permission)],
     );
   }
   report.append(fields(...values));
   if (usesProfileCandidates(profile)) {
-    report.append(element("p", "这里只显示 Core 返回的文本预检结果。候选顺序和强度是模板声明，实际使用情况以执行记录为准。"));
+    report.append(element("p", t("这里只显示 Core 返回的文本预检结果。候选顺序和强度是模板声明，实际使用情况以执行记录为准。",
+      "These are Core’s text preflight results. The template specifies model order and effort. Check the execution history to see what was used.")));
   }
   return report;
 }
 
 function preview(row: ProfileSummary, reader: ReturnType<typeof createProfileReader>, refresh: () => void) {
-  const hint = row.state === "archived" ? "已归档的模板不能预检。"
-    : row.shadowed_by ? "此版本已被遮蔽，请在有效列表中核对当前版本。"
-    : !reader.workspace ? "请先打开项目，再预检有效版本。"
-    : !reader.canPreflight() ? "本次连接不支持模板预检。" : "";
-  if (hint) return element("p", hint, "profile-hint");
+  const hint = row.state === "archived" ? t("已归档的模板不能预检。", "Archived templates cannot run preflight.")
+    : row.shadowed_by ? t("此版本已被遮蔽，请在有效列表中核对当前版本。",
+      "Another version overrides this one. Check the Effective list for the current version.")
+    : !reader.workspace ? t("请先打开项目，再预检有效版本。", "Open a project before running preflight on the effective version.")
+    : !reader.canPreflight() ? t("本次连接不支持模板预检。", "This connection does not support template preflight.") : undefined;
+  if (hint !== undefined) return element("p", hint, "profile-hint");
 
   const area = element("div");
   const controls = element("div", "", "line profile-check");
-  const check = element("button", "预检");
-  controls.append(check, element("span", "仅检查文本输入和输出，不启动任务。实际准入以运行时为准。"));
+  const check = element("button", t("预检", "Preflight"));
+  controls.append(check, element("span", t("仅检查文本输入和输出，不启动任务。实际准入以运行时为准。",
+    "Checks text input and output only. No task will start. Core checks eligibility at runtime.")));
   const output = element("div");
   output.setAttribute("role", "status");
   area.append(controls, output);
   check.onclick = async () => {
     if (!reader.canPreflight() || check.ariaDisabled === "true") return;
     check.ariaDisabled = "true";
-    output.textContent = "正在核对有效版本…";
+    output.textContent = t("正在核对有效版本…", "Checking the effective version…");
     try {
       const { result, profile } = await reader.preflight(row);
       if (!reader.current()) return;
@@ -297,7 +307,7 @@ function preview(row: ProfileSummary, reader: ReturnType<typeof createProfileRea
       output.replaceChildren(element("p", profileProblem(error), "profile-error"));
       const code = (error as BridgeError)?.code;
       if (code === "profile_conflict" || code === "not_found") {
-        check.textContent = "刷新目录";
+        check.textContent = t("刷新目录", "Refresh catalog");
         check.onclick = () => { if (reader.current()) refresh(); };
       }
     }
@@ -321,13 +331,13 @@ export function createProfiles(session: ThreadSession, watchProfile: WatchProfil
   const list = byId("profiles-list");
   const detail = byId("profile-detail");
   const refreshButton = byId<HTMLButtonElement>("profiles-refresh");
-  const create = element("button", "新建", "quiet profile-create");
+  const create = element("button", t("新建", "Create"), "quiet profile-create");
   refreshButton.before(create);
   const notice = element("div", "", "line profile-notice");
   const message = element("p");
   message.setAttribute("role", "status");
   message.tabIndex = 0;
-  const resume = element("button", "查看操作");
+  const resume = element("button", t("查看操作", "View action"));
   notice.append(message, resume);
   notice.hidden = resume.hidden = true;
   panel.querySelector("header")!.after(notice);
@@ -348,16 +358,16 @@ export function createProfiles(session: ThreadSession, watchProfile: WatchProfil
     const read = supports(session.connection, "agent_profiles_read");
     const write = supports(session.connection, "agent_profiles_manage");
     entry.disabled = !read && !write;
-    entry.title = session.connection.status !== "connected" ? "请先连接本机 Core。"
-      : entry.disabled ? "本次连接不支持管理或查看恒星与行星。" : "恒星与行星模板";
+    entry.title = session.connection.status !== "connected" ? t("请先连接本机 Core。", "Connect to the local Core first.")
+      : entry.disabled ? t("本次连接不支持管理或查看恒星与行星。", "This connection cannot manage or view stars and planets.") : t("恒星与行星模板", "Star and planet templates");
     const focused = settingsEntry === document.activeElement;
     settingsEntry.disabled = entry.disabled && !management;
     settingsEntry.title = entry.title;
     byId<HTMLButtonElement>("settings-ceiling").disabled = settingsEntry.disabled;
     if (focused && settingsEntry.disabled) byId("settings-title").focus();
-    byId("settings-profile-state").textContent = management ? "有待核实的模板操作。"
-      : entry.disabled ? entry.title : !read ? "仅可新建。" : write ? ""
-      : workspace && supports(session.connection, "agent_profiles_use") ? "可查看和预检。" : "仅可查看。";
+    byId("settings-profile-state").textContent = management ? t("有待核实的模板操作。", "A template action needs verification.")
+      : entry.disabled ? entry.title : !read ? t("仅可新建。", "Create only.") : write ? ""
+      : workspace && supports(session.connection, "agent_profiles_use") ? t("可查看和预检。", "View and run preflight.") : t("仅可查看。", "View only.");
   }
 
   function canManage() {
@@ -393,10 +403,12 @@ export function createProfiles(session: ThreadSession, watchProfile: WatchProfil
     const reader = createProfileReader(session, current, watchProfile(workspace));
     try {
       const { ref } = await reader.effective(id);
-      if (reader.current()) announce(`${summary} 当前生效版本来自${layers[ref.scope]}层 · ${ref.revision.slice(0, 12)}。`);
+      if (reader.current()) announce((locale === "zh-CN"
+        ? `${summary} 当前生效版本来自${layers[ref.scope]}层 · ${ref.revision.slice(0, 12)}。`
+        : `${summary} Effective version · ${layers[ref.scope]} · ${ref.revision.slice(0, 12)}.`));
     } catch (error) {
       if (reader.current()) announce(summary + ((error as BridgeError)?.code === "not_found"
-        ? " 当前没有同 ID 的有效模板。" : " 有效版本读取失败，请刷新有效列表。"));
+        ? t(" 当前没有同 ID 的有效模板。", " No template with this ID is currently in effect.") : t(" 有效版本读取失败，请刷新有效列表。", " Could not load the effective version. Refresh the Effective list.")));
     }
   }
 
@@ -455,7 +467,9 @@ export function createProfiles(session: ThreadSession, watchProfile: WatchProfil
 
   function actions(item: NonNullable<typeof selected>) {
     if (!scope && supports(session.connection, "agent_profiles_manage")) {
-      return element("p", `切到「${layers[item.ref.scope]}」可管理此版本。`, "profile-hint");
+      return element("p", (locale === "zh-CN"
+        ? `切到「${layers[item.ref.scope]}」可管理此版本。`
+        : `Switch to “${layers[item.ref.scope]}” to manage this version.`), "profile-hint");
     }
     const bar = element("div", "", "line profile-actions");
     if (!canManage()) return bar;
@@ -465,10 +479,10 @@ export function createProfiles(session: ThreadSession, watchProfile: WatchProfil
       button.onclick = () => manage(action, button, item);
       bar.append(button);
     }
-    add("save", "编辑");
-    if (item.profile.state === "active") add("archive", "归档…");
-    else add("restore", "恢复…");
-    add("delete", "永久删除…");
+    add("save", t("编辑", "Edit"));
+    if (item.profile.state === "active") add("archive", t("归档…", "Archive…"));
+    else add("restore", t("恢复…", "Restore…"));
+    add("delete", t("永久删除…", "Delete permanently…"));
     return bar;
   }
 
@@ -486,7 +500,7 @@ export function createProfiles(session: ThreadSession, watchProfile: WatchProfil
     list.querySelector("[aria-current]")?.removeAttribute("aria-current");
     button.setAttribute("aria-current", "true");
     detail.scrollTop = 0;
-    detail.replaceChildren(element("p", "正在读取模板详情…", "profile-hint"));
+    detail.replaceChildren(element("p", t("正在读取模板详情…", "Loading template details…"), "profile-hint"));
     detail.focus();
     try {
       const item = await reader.get(row, scope);
@@ -526,7 +540,7 @@ export function createProfiles(session: ThreadSession, watchProfile: WatchProfil
     controls();
     list.replaceChildren();
     list.scrollTop = detail.scrollTop = 0;
-    detail.replaceChildren(element("p", "选择恒星或行星查看详情", "profile-name"), element("p", hint, "profile-hint"));
+    detail.replaceChildren(element("p", t("选择恒星或行星查看详情", "Choose a star or planet to see details"), "profile-name"), element("p", hint, "profile-hint"));
   }
 
   function listedButton(id: string) {
@@ -538,17 +552,20 @@ export function createProfiles(session: ThreadSession, watchProfile: WatchProfil
     // Browsing another row retires its detail read, not a pending page refresh.
     const token = ++pageEpoch;
     const reader = createProfileReader(session, () => !panel.hidden && token === pageEpoch, watchProfile(workspace));
-    const hint = !workspace ? "打开项目后可查看工作区、项目和有效模板。"
-      : !scope && supports(session.connection, "agent_profiles_manage") ? "切换到全局、工作区或项目后，可新建恒星或行星。"
-      : scope === "project" ? "项目模板可随 Git 分享，请勿包含凭据或本机配置。"
-      : "同名模板优先使用项目层，其次为工作区和全局。归档只撤下所在层。";
+    const hint = !workspace ? t("打开项目后可查看工作区、项目和有效模板。", "Open a project to see workspace, project and effective templates.")
+      : !scope && supports(session.connection, "agent_profiles_manage") ? t("切换到全局、工作区或项目后，可新建恒星或行星。", "Switch to Global, Workspace or Project to create a star or planet.")
+      : scope === "project" ? t("项目模板可随 Git 分享，请勿包含凭据或本机配置。",
+        "Project templates can be shared via Git. Omit credentials and local settings.")
+      : t("同名模板优先使用项目层，其次为工作区和全局。归档只撤下所在层。",
+        "For matching IDs, Project takes precedence over Workspace, then Global. Archiving affects only that scope.");
     if (!writtenId) resetPage(position, reader.current(), hint);
     if (!reader.current()) {
-      page.textContent = "目录不可用";
-      detail.textContent = canManage() ? "本次连接仅支持新建模板，不能读取或修改已有模板。" : entry.title;
+      page.textContent = t("目录不可用", "Catalog unavailable");
+      detail.textContent = canManage() ? t("本次连接仅支持新建模板，不能读取或修改已有模板。",
+        "This connection can only create templates. It cannot read or edit existing ones.") : entry.title;
       return;
     }
-    page.textContent = "正在读取…";
+    page.textContent = t("正在读取…", "Loading…");
     try {
       const result = await reader.list(scope, cursors[index]);
       if (!reader.current()) return;
@@ -568,21 +585,24 @@ export function createProfiles(session: ThreadSession, watchProfile: WatchProfil
         if (detail.contains(focused)) detail.focus({ preventScroll: true });
         detail.replaceChildren(element("p", profileProblem({ code: "profile_conflict" }), "profile-error"));
       }
-      page.textContent = `第 ${index + 1} 页 · ${result.profiles.length} 项`;
+      page.textContent = (locale === "zh-CN"
+        ? `第 ${index + 1} 页 · ${result.profiles.length} 项`
+        : `Page ${index + 1} · Items ${result.profiles.length}`);
       if (!result.profiles.length) detail.replaceChildren(
-        element("h3", "本页还没有恒星或行星"),
-        element("p", "恒星可以发起对话、分派任务，行星负责执行子任务。", "profile-hint"),
+        element("h3", t("本页还没有恒星或行星", "No stars or planets on this page")),
+        element("p", t("恒星可以发起对话、分派任务，行星负责执行子任务。",
+          "Stars start conversations and delegate tasks. Planets carry out subtasks."), "profile-hint"),
         element("p", hint, "profile-hint"));
     } catch (error) {
       if (!reader.current()) return;
-      page.textContent = `第 ${index + 1} 页读取失败`;
+      page.textContent = (locale === "zh-CN" ? `第 ${index + 1} 页读取失败` : `Could not load page ${index + 1}`);
       if (writtenId) {
         const stale = listedButton(writtenId);
         if (stale === document.activeElement) refreshButton.focus({ preventScroll: true });
         stale?.parentElement!.remove();
         return;
       }
-      const retry = element("button", "重试本页");
+      const retry = element("button", t("重试本页", "Retry this page"));
       retry.onclick = () => void load(position);
       detail.replaceChildren(element("p", profileProblem(error), "profile-error"), retry);
     }
@@ -595,7 +615,7 @@ export function createProfiles(session: ThreadSession, watchProfile: WatchProfil
 
   function begin() {
     if (entry.disabled) close.focus();
-    path.textContent = path.title = workspace || "未打开项目";
+    path.textContent = path.title = workspace || t("未打开项目", "No project open");
     scope = workspace && supports(session.connection, "agent_profiles_read") ? undefined : "global";
     scopes.forEach(input => {
       input.disabled = entry.disabled || (!workspace && input.value !== "global")

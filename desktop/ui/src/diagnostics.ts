@@ -1,28 +1,39 @@
+import { t, locale } from "./i18n";
 import { DiagnosticsStream, logComponents, logLevels } from "./diagnostics-stream";
 import type { DiagnosticsChange, DiagnosticsRow, DiagnosticsView } from "./diagnostics-stream";
 import { element } from "./turn";
 import type { ConnectionState, LogsError } from "./types";
 import "./diagnostics.css";
 
+const logTime = new Intl.DateTimeFormat(locale, {
+  timeZone: "UTC", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false,
+});
+
 const problems: Partial<Record<LogsError["code"], string>> = {
-  version_mismatch: "日志专线需要 IPC 1.7",
-  unsupported_command: "本机 Core 未授予 diagnostics_logs 能力",
-  diagnostics_unavailable: "本机 Core 的诊断日志暂不可用",
-  instance_changed: "Core 实例已变化，请重试日志连接",
-  identity_mismatch: "无法核实日志专线身份",
-  slow_consumer: "窗口接收积压，重试可补读",
-  cursor_ahead: "上次读取位置已超出日志范围，请从最新页重新开始",
+  version_mismatch: t("日志专线需要 IPC 1.7", "The log connection requires IPC 1.7"),
+  unsupported_command: t("本机 Core 未授予 diagnostics_logs 能力",
+    "The local Core did not grant diagnostics_logs"),
+  diagnostics_unavailable: t("本机 Core 的诊断日志暂不可用",
+    "Local Core diagnostics are temporarily unavailable"),
+  instance_changed: t("Core 实例已变化，请重试日志连接",
+    "The Core instance changed. Retry the log connection"),
+  identity_mismatch: t("无法核实日志专线身份", "Couldn’t verify the log connection’s identity"),
+  slow_consumer: t("窗口接收积压，重试可补读", "The window is behind. Retry to catch up"),
+  cursor_ahead: t("上次读取位置已超出日志范围，请从最新页重新开始",
+    "The last position is outside the log range. Start from the latest page"),
 };
 
 function message(view: Readonly<DiagnosticsView>) {
   switch (view.phase) {
-    case "waiting": return "等待工作台重新连接…";
-    case "opening": return "正在连接日志专线…";
-    case "recovering": return "正在补读断线期间的日志…";
-    case "live": return view.paging ? "正在翻页…" : view.newer ? "正在浏览历史 · 实时接收中" : "实时接收中";
+    case "waiting": return t("等待工作台重新连接…", "Waiting for the workspace to reconnect…");
+    case "opening": return t("正在连接日志专线…", "Connecting to the log stream…");
+    case "recovering": return t("正在补读断线期间的日志…", "Catching up on logs missed while disconnected…");
+    case "live": return view.paging ? t("正在翻页…", "Loading page…")
+      : view.newer ? t("正在浏览历史 · 实时接收中", "Browsing history · Receiving live logs") : t("实时接收中", "Receiving live logs");
     case "failed": {
       const code = view.error!;
-      return `${problems[code] ?? "日志专线中断"}（${code}）`;
+      const issue = problems[code] ?? t("日志专线中断", "Log stream interrupted");
+      return locale === "zh-CN" ? `${issue}（${code}）` : `${issue} (${code})`;
     }
   }
 }
@@ -33,16 +44,18 @@ function rowKey(row: DiagnosticsRow) {
 
 function logRow(row: DiagnosticsRow) {
   if ("code" in row) {
-    const reason = row.code === "cursor_expired" ? "历史已淘汰" : "实时缺口 · 接收滞后";
-    return element("p", `${reason}，无法核实全局序号 [${row.from_seq}, ${row.to_seq}]`, "log-gap");
+    const reason = row.code === "cursor_expired" ? t("历史已淘汰", "History expired") : t("实时缺口 · 接收滞后", "Gap in live logs · Receiver lag");
+    return element("p", (locale === "zh-CN"
+      ? `${reason}，无法核实全局序号 [${row.from_seq}, ${row.to_seq}]`
+      : `${reason}. Can’t verify global sequence numbers [${row.from_seq}, ${row.to_seq}]`), "log-gap");
   }
   const item = element("details");
   const summary = element("summary");
-  const time = element("time", row.at.slice(5, 19).replace("T", " "));
+  const time = element("time", logTime.format(new Date(row.at)));
   time.dateTime = time.title = row.at;
   const level = element("strong", row.level);
   level.dataset.level = row.level;
-  const duration = row.duration_ms === undefined ? "" : `${row.duration_ms} ms`;
+  const duration = row.duration_ms === undefined ? "" : `${row.duration_ms.toLocaleString(locale)} ms`;
   summary.append(element("span", "#" + row.seq), time, level,
     element("span", `${row.component}/${row.operation}`), element("span", row.result), element("span", duration));
 
@@ -50,16 +63,16 @@ function logRow(row: DiagnosticsRow) {
   function field(label: string, value?: string | number) {
     if (value !== undefined) fields.append(element("dt", label), element("dd", String(value)));
   }
-  field("UTC 时间", row.at);
-  field("Core 实例", row.instance_id);
-  field("树 ID", row.tree_id);
-  field("轮次 ID", row.run_id);
-  field("任务 ID", row.task_id);
-  field("提供方（仅同代可关联）", row.provider_id);
-  field("后端", row.attrs?.driver);
-  field("HTTP 状态", row.attrs?.http_status);
-  field("数量", row.attrs?.count);
-  field("回收范围", row.attrs?.reclaim_scope);
+  field(t("UTC 时间", "Time (UTC)"), row.at);
+  field(t("Core 实例", "Core instance"), row.instance_id);
+  field(t("树 ID", "Tree ID"), row.tree_id);
+  field(t("轮次 ID", "Turn ID"), row.run_id);
+  field(t("任务 ID", "Task ID"), row.task_id);
+  field(t("提供方（仅同代可关联）", "Provider (same Core instance only)"), row.provider_id);
+  field(t("后端", "Backend"), row.attrs?.driver);
+  field(t("HTTP 状态", "HTTP status"), row.attrs?.http_status);
+  field(t("数量", "Count"), row.attrs?.count?.toLocaleString(locale));
+  field(t("回收范围", "Reclaim scope"), row.attrs?.reclaim_scope);
   item.append(summary, fields);
   return item;
 }
@@ -86,7 +99,7 @@ function updateRows(list: HTMLElement, rows: readonly DiagnosticsRow[]) {
 
 function choices(values: readonly string[]) {
   const select = element("select");
-  select.add(new Option("全部", ""));
+  select.add(new Option(t("全部", "All"), ""));
   for (const value of values) select.add(new Option(value, value));
   return select;
 }
@@ -100,15 +113,16 @@ function label(text: string, control: HTMLElement) {
 export function createDiagnostics() {
   const details = document.getElementById("details")!;
   const reconnect = document.getElementById("retry")!;
-  const trigger = element("button", "诊断日志", "quiet log-open");
-  trigger.title = "打开时单独协商 diagnostics_logs 能力";
+  const trigger = element("button", t("诊断日志", "Diagnostics"), "quiet log-open");
+  trigger.title = t("打开时单独协商 diagnostics_logs 能力",
+    "Negotiates diagnostics_logs separately when opened");
   trigger.setAttribute("aria-haspopup", "dialog");
   details.querySelector("h2")!.after(trigger);
 
   const panel = element("section");
   panel.hidden = true;
   panel.id = "diagnostics-panel";
-  panel.setAttribute("aria-label", "诊断日志");
+  panel.setAttribute("aria-label", t("诊断日志", "Diagnostics"));
   trigger.setAttribute("aria-controls", "settings-panel");
   const header = element("header", "", "line");
   const scope = element("span");
@@ -119,26 +133,26 @@ export function createDiagnostics() {
   const level = choices(logLevels);
   const component = choices(logComponents);
   const tree = element("input");
-  tree.placeholder = "可选，32 位小写十六进制";
+  tree.placeholder = t("可选，32 位小写十六进制", "Optional, 32 lowercase hex digits");
   tree.spellcheck = false;
-  const apply = element("button", "应用筛选", "primary");
-  const clear = element("button", "清除筛选", "quiet");
+  const apply = element("button", t("应用筛选", "Apply filters"), "primary");
+  const clear = element("button", t("清除筛选", "Clear filters"), "quiet");
   clear.type = "button";
-  form.append(label("级别", level), label("组件", component), label("树 ID", tree), apply, clear);
+  form.append(label(t("级别", "Level"), level), label(t("组件", "Component"), component), label(t("树 ID", "Tree ID"), tree), apply, clear);
 
   const tools = element("div", "", "line log-tools");
   const status = element("span");
   status.setAttribute("role", "status");
-  const retry = element("button", "重试");
-  const older = element("button", "较早", "quiet log-older");
-  const newer = element("button", "较新", "quiet");
-  const latest = element("button", "回到实时", "quiet");
+  const retry = element("button", t("重试", "Retry"));
+  const older = element("button", t("较早", "Older"), "quiet log-older");
+  const newer = element("button", t("较新", "Newer"), "quiet");
+  const latest = element("button", t("回到实时", "Back to live"), "quiet");
   tools.append(status, retry, older, newer, latest);
 
   const viewport = element("div", "", "log-scroll");
   viewport.tabIndex = 0;
   viewport.setAttribute("role", "region");
-  viewport.setAttribute("aria-label", "诊断记录，展开可查看详情");
+  viewport.setAttribute("aria-label", t("诊断记录，展开可查看详情", "Log entries. Expand for details."));
   const empty = element("p", "", "log-empty");
   const history = element("div");
   const boundary = element("p", "", "log-boundary");
@@ -147,7 +161,8 @@ export function createDiagnostics() {
   const footer = element("footer", "", "line");
   const snapshot = element("span");
   const dropped = element("span");
-  const truncated = element("span", "本窗口仅保留最新 256 条实时记录", "log-warning");
+  const truncated = element("span", t("本窗口仅保留最新 256 条实时记录",
+    "Only the latest 256 live entries are kept in this window"), "log-warning");
   footer.append(snapshot, dropped, truncated);
   panel.append(header, form, tools, viewport, footer);
   document.getElementById("settings-content")!.append(panel);
@@ -164,7 +179,7 @@ export function createDiagnostics() {
     if (retry.hidden) retry.onclick = null;
     else {
       const { filter } = view;
-      retry.textContent = waiting ? "重新连接" : restart ? "从最新页开始" : "重试";
+      retry.textContent = waiting ? t("重新连接", "Reconnect") : restart ? t("从最新页开始", "Start from latest page") : t("重试", "Retry");
       retry.onclick = () => {
         if (waiting) reconnect.click();
         else if (restart) stream.open(filter);
@@ -177,8 +192,12 @@ export function createDiagnostics() {
     latest.ariaDisabled = String(busy);
     apply.ariaDisabled = clear.ariaDisabled = String(waiting);
     const page = view.snapshot;
-    snapshot.textContent = page ? `上次查询截至 #${page.head_seq} · ${page.floor_seq === "0" ? "尚无淘汰" : "已淘汰至 #" + page.floor_seq}` : "";
-    dropped.textContent = page ? `本代入口累计丢弃 ${page.ingress_dropped} 条（不占序号）` : "";
+    snapshot.textContent = page ? (locale === "zh-CN"
+      ? `上次查询截至 #${page.head_seq} · ${page.floor_seq === "0" ? "尚无淘汰" : "已淘汰至 #" + page.floor_seq}`
+      : `Last query through #${page.head_seq} · ${page.floor_seq === "0" ? "Nothing expired" : "Expired through #" + page.floor_seq}`) : "";
+    dropped.textContent = page ? (locale === "zh-CN"
+      ? `本代入口累计丢弃 ${page.ingress_dropped.toLocaleString(locale)} 条（不占序号）`
+      : `Dropped on intake since Core started · ${page.ingress_dropped.toLocaleString(locale)} (no sequence numbers assigned)`) : "";
     dropped.classList.toggle("log-warning", !!page?.ingress_dropped);
   }
 
@@ -240,14 +259,20 @@ export function createDiagnostics() {
     if (change === "reset") {
       const { level, component, tree_id } = view.filter;
       const filters = [level, component, tree_id].filter(Boolean).join(" · ");
-      scope.textContent = `只读 · UTC · ${filters || "所有项目"}`;
+      scope.textContent = (locale === "zh-CN"
+        ? `只读 · UTC · ${filters || "所有项目"}`
+        : `Read-only · UTC · ${filters || "All projects"}`);
     }
     if (change !== "tail" || view.phase === "recovering") controls(view);
     if (change !== "status" && change !== "tail") {
       updateRows(history, view.history);
       empty.hidden = view.historyHead === null || !!view.history.length;
-      if (!empty.hidden) empty.textContent = view.older || view.newer ? "当前历史无匹配记录，可继续翻页" : "暂无匹配的历史记录";
-      if (change === "latest") boundary.textContent = `历史截至 #${view.historyHead} · 以下为实时与补读记录`;
+      if (!empty.hidden) empty.textContent = view.older || view.newer
+        ? t("当前历史无匹配记录，可继续翻页", "No matches on this page. You can keep browsing.")
+        : t("暂无匹配的历史记录", "No matching history");
+      if (change === "latest") boundary.textContent = (locale === "zh-CN"
+        ? `历史截至 #${view.historyHead} · 以下为实时与补读记录`
+        : `History through #${view.historyHead} · Live and recovered entries follow`);
     }
     if (change === "reset" || change === "tail") updateRows(tail, view.tail);
     tail.hidden = view.newer;
@@ -285,7 +310,8 @@ export function createDiagnostics() {
     event.preventDefault();
     if (apply.ariaDisabled === "true") return;
     if (!stream.open({ level: level.value, component: component.value, tree_id: tree.value })) {
-      tree.setCustomValidity("请输入 32 位小写十六进制树 ID，或留空。");
+      tree.setCustomValidity(t("请输入 32 位小写十六进制树 ID，或留空。",
+        "Enter a 32-digit lowercase hexadecimal tree ID or leave blank."));
       tree.reportValidity();
     }
   };

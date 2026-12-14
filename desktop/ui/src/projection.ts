@@ -1,3 +1,4 @@
+import { t } from "./i18n";
 import { followsCandidate } from "./candidate-notice";
 import type {
   CandidateNotice, HandoffSelection, LineageEntry, Pending, RootView, RunState, Sequence, TreeEvent,
@@ -47,7 +48,7 @@ export class ThreadProjection {
 
   private node(id: string) {
     const node = this.view.tree_state.find((item) => item.task_id === id);
-    if (!node) throw new Error("事件引用了未知任务。");
+    if (!node) throw new Error(t("事件引用了未知任务。", "Event references an unknown task."));
     return node;
   }
 
@@ -89,7 +90,7 @@ export class ThreadProjection {
       const starting = event.type === "run.started";
       if (check.tree_id !== this.view.tree_id || check.run_id !== (starting ? (event.payload as RecordData).run_id : this.view.run_id)
         || check.start_seq !== (starting ? event.seq : this.view.start_seq)
-        || BigInt(check.head_seq) < BigInt(event.seq)) throw new Error("任务状态已变化，正在重新打开线程。");
+        || BigInt(check.head_seq) < BigInt(event.seq)) throw new Error(t("任务状态已变化，正在重新打开线程。", "Task status changed. Reopening the conversation."));
       this.ahead = check;
     }
     this.view = { ...this.view, head_seq: event.seq };
@@ -103,7 +104,7 @@ export class ThreadProjection {
     if (this.ahead?.head_seq === event.seq) {
       const target = this.view.candidates?.get(this.view.tree_id)?.steps.at(-1);
       if (target?.reason === "selected" && (target.driver !== this.ahead.selection.driver
-        || target.model !== this.ahead.selection.model)) throw new Error("根任务候选与生效模型不符。");
+        || target.model !== this.ahead.selection.model)) throw new Error(t("根任务候选与生效模型不符。", "Root task candidate does not match the active model."));
       this.view.tree_state = this.ahead.tree_state;
       this.syncEffort(this.ahead);
       this.view.pending = this.ahead.pending;
@@ -133,7 +134,7 @@ export class ThreadProjection {
         || (task !== root.tree_id && seq <= BigInt(root.start_seq))
         || (event.seq !== notice.admission_seq
           && (prior ? !followsCandidate(prior, notice) : seq > BigInt(this.initialHead)))) {
-        throw new Error("角色候选与当前调用不符。");
+        throw new Error(t("角色候选与当前调用不符。", "Profile candidate does not match this call."));
       }
       next.set(task, notice);
     } else {
@@ -148,7 +149,7 @@ export class ThreadProjection {
     const { task_id, parent_task_id, run_id, state } = row;
     if (event.type === "run.started") {
       if (root.state === "running" || run_id === root.run_id || !/^[0-9a-f]{32}$/.test(run_id)
-        || !row.selection.driver) throw new Error("轮次起始事件无效。");
+        || !row.selection.driver) throw new Error(t("轮次起始事件无效。", "Invalid turn start event."));
       this.view = {
         tree_id: root.tree_id, run_id, start_seq: event.seq, head_seq: event.seq, state: "running",
         selection: row.selection, pending: [], root_reply: { text: "", truncated: false },
@@ -170,12 +171,12 @@ export class ThreadProjection {
       }
       return;
     }
-    if (run_id !== root.run_id || root.state !== "running") throw new Error("事件与活动轮次不符。");
+    if (run_id !== root.run_id || root.state !== "running") throw new Error(t("事件与活动轮次不符。", "Event does not match the active turn."));
     switch (event.type) {
       case "candidate.switched":
-        if (this.node(task_id).state !== "running") throw new Error("候选切换与任务状态不符。");
+        if (this.node(task_id).state !== "running") throw new Error(t("候选切换与任务状态不符。", "Candidate switch does not match task status."));
         if (task_id === root.tree_id) {
-          if (!this.ahead || root.handoff_state) throw new Error("无法核实根任务的模型切换。");
+          if (!this.ahead || root.handoff_state) throw new Error(t("无法核实根任务的模型切换。", "Could not verify the root task's model change."));
           // The public switch payload has no binding. Keep the original run,
           // admission and cursor, even when the view already covers later events.
           root.selection = this.ahead.selection;
@@ -183,7 +184,7 @@ export class ThreadProjection {
         }
         break;
       case "run.finished":
-        if (!terminal(state)) throw new Error("轮次终态无效。");
+        if (!terminal(state)) throw new Error(t("轮次终态无效。", "Invalid final turn status."));
         root.state = state;
         root.tree_state = root.tree_state.map((node) => terminal(node.state) ? node : { ...node, state });
         root.pending = [];
@@ -191,7 +192,7 @@ export class ThreadProjection {
         break;
       case "handoff.applied":
         if (root.handoff_state !== "pending" || task_id !== root.tree_id
-          || (!this.target && this.ahead?.handoff_state !== "applied")) throw new Error("交接回执与当前轮次不符。");
+          || (!this.target && this.ahead?.handoff_state !== "applied")) throw new Error(t("交接回执与当前轮次不符。", "Handoff receipt does not match this turn."));
         root.selection = this.target ?? this.ahead!.selection;
         root.handoff_state = "applied";
         if (this.ahead) this.syncEffort(this.ahead);
@@ -200,7 +201,7 @@ export class ThreadProjection {
         const prior = root.tree_state.find((node) => node.task_id === task_id);
         if (!/^[0-9a-f]{32}$/.test(task_id) || this.node(parent_task_id).state !== "running"
           || (prior && (prior.parent_task_id !== parent_task_id || !terminal(prior.state)))) {
-          throw new Error("子任务准入与当前任务树不符。");
+          throw new Error(t("子任务准入与当前任务树不符。", "Subtask admission does not match the task tree."));
         }
         this.admission.set(task_id, event.seq);
         this.cancelled.delete(task_id);
@@ -235,7 +236,7 @@ export class ThreadProjection {
         if (!driver.task_id || driver.task_id === root.tree_id) break;
         if (driver.type === "task_start") this.setState(driver.task_id, "running");
         if (driver.type === "task_end") {
-          if (!terminal(driver.state)) throw new Error("子任务终态无效。");
+          if (!terminal(driver.state)) throw new Error(t("子任务终态无效。", "Invalid final subtask status."));
           this.setState(driver.task_id, driver.state);
         }
         break;
@@ -247,7 +248,7 @@ export class ThreadProjection {
     const root = this.view;
     const node = this.node(id);
     if (terminal(node.state) || (!terminal(state) && !["waiting", "queued", "running"].includes(state))) {
-      throw new Error("任务状态转换无效。");
+      throw new Error(t("任务状态转换无效。", "Invalid task status transition."));
     }
     root.tree_state = root.tree_state.map((item) => item === node ? { ...node, state } : item);
     if (state !== "waiting") this.batches.delete(id);
@@ -263,7 +264,7 @@ export class ThreadProjection {
     const pending = root.pending.find((p) => p.task_id === task_id);
     if ((kind !== "approval" && kind !== "question") || this.inCancelledScope(task_id)
       || (requested ? pending || id !== root.head_seq : pending?.id !== id || pending.kind !== kind)) {
-      throw new Error("人工待项与当前任务不符。");
+      throw new Error(t("人工待项与当前任务不符。", "Pending item does not match the current task."));
     }
     let parent = "";
     let previous = 0n;
@@ -272,13 +273,13 @@ export class ThreadProjection {
       if (this.node(task).parent_task_id !== parent || typeof admission_seq !== "string"
         || !/^[1-9]\d*$/.test(admission_seq) || BigInt(admission_seq) <= previous
         || BigInt(admission_seq) >= BigInt(id) || (known && admission_seq !== known)) {
-        throw new Error("人工待项的任务谱系无效。");
+        throw new Error(t("人工待项的任务谱系无效。", "Invalid task lineage for pending item."));
       }
       this.admission.set(task, admission_seq);
       parent = task;
       previous = BigInt(admission_seq);
     }
-    if (parent !== task_id) throw new Error("人工待项的任务谱系不完整。");
+    if (parent !== task_id) throw new Error(t("人工待项的任务谱系不完整。", "Incomplete task lineage for pending item."));
     root.pending = requested ? [...root.pending, { task_id, kind, id }] : root.pending.filter((p) => p !== pending);
     this.setState(task_id, requested ? "waiting" : "queued");
   }

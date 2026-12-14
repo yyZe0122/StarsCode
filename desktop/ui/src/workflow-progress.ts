@@ -1,3 +1,4 @@
+import { t, locale } from "./i18n";
 import type { createInteractions } from "./interactions";
 import type { ThreadSession } from "./session";
 import { element } from "./turn";
@@ -12,22 +13,23 @@ export interface WorkflowControls {
 }
 
 function outcome({ state, pending }: WorkflowSnapshot) {
-  if (state.completed) return "群星系统已完成";
-  if (state.terminated) return "群星系统已终止";
-  if (pending) return pending.kind === "lost_run" ? "等待失租裁决" : "等待人工决策";
-  if (state.in_flight) return "正在处理 · " + state.in_flight;
-  if (state.complete_requested) return "已请求完成，等待本轮结算";
-  if (state.can_complete) return "已满足完成条件";
-  if (state.can_seed) return "可发布首轮种子";
-  return state.run_id ? "恒星监督中" : "本轮已结束，群星系统尚未结束";
+  if (state.completed) return t("群星系统已完成", "Workflow completed");
+  if (state.terminated) return t("群星系统已终止", "Workflow terminated");
+  if (pending) return pending.kind === "lost_run" ? t("等待失租裁决", "Awaiting resolution of a lost turn") : t("等待人工决策", "Awaiting a human decision");
+  if (state.in_flight) return t("正在处理 · ", "Processing · ") + state.in_flight;
+  if (state.complete_requested) return t("已请求完成，等待本轮结算", "Completion requested. Waiting for this turn to finish");
+  if (state.can_complete) return t("已满足完成条件", "Ready to complete");
+  if (state.can_seed) return t("可发布首轮种子", "First turn can publish the seed");
+  return state.run_id ? t("恒星监督中", "Star supervising") : t("本轮已结束，群星系统尚未结束", "Turn ended. Workflow still active");
 }
 
 function failure(error: WorkflowViewError) {
-  const text = error.code === "not_found" ? "未找到此群星系统，请核对项目与树 ID。普通会话没有执行图。"
-    : error.code === "unsupported_command" ? "本次连接没有查看群星进度的权限。"
-    : error.code === "cursor_expired" ? "进度记录有缺口，请重新核实。"
-    : "无法继续跟随群星系统，请重新核实。";
-  return [text, error.code, error.request_id && "请求 ID " + error.request_id].filter(Boolean).join(" · ");
+  const text = error.code === "not_found" ? t("未找到此群星系统，请核对项目与树 ID。普通会话没有执行图。",
+    "Workflow not found. Check the project and tree ID. Regular conversations have no execution graph.")
+    : error.code === "unsupported_command" ? t("本次连接没有查看群星进度的权限。", "This connection cannot view workflow progress.")
+    : error.code === "cursor_expired" ? t("进度记录有缺口，请重新核实。", "Gap in progress history. Check again.")
+    : t("无法继续跟随群星系统，请重新核实。", "Live workflow updates stopped. Check again.");
+  return [text, error.code, error.request_id && t("请求 ID ", "Request ID ") + error.request_id].filter(Boolean).join(" · ");
 }
 
 function setText(target: HTMLElement, value: string) {
@@ -123,10 +125,13 @@ export function createWorkflowProgress(session: ThreadSession,
     if (!n || n.status !== "waiting") return;
     const lost = snapshot?.pending?.kind === "lost_run";
     const card = gateCard(n);
-    const tip = lost ? "旧轮已失租，不能应答此审批。"
-      : !allowed("human_interactions") ? "请在有审批权限的客户端处理。"
-      : card ? "在待处理卡片中选择允许本次以放行，或拒绝以要求修改。" : "等待当前轮与待审批卡片核实。";
-    setText(gate.querySelector("p")!, `人工门 ${n.node_id} · 审批 #${n.interaction_id}。 ${tip}`);
+    const tip = lost ? t("旧轮已失租，不能应答此审批。", "The earlier turn lost its lease. You cannot answer this approval request.")
+      : !allowed("human_interactions") ? t("请在有审批权限的客户端处理。", "Use a client with approval permission.")
+      : card ? t("在待处理卡片中选择允许本次以放行，或拒绝以要求修改。",
+        "On the Pending card, choose “Allow once” to proceed or “Deny” to request changes.") : t("等待当前轮与待审批卡片核实。", "Waiting for the current turn and approval card to sync.");
+    setText(gate.querySelector("p")!, (locale === "zh-CN"
+      ? `人工门 ${n.node_id} · 审批 #${n.interaction_id}。 ${tip}`
+      : `Human gate ${n.node_id} · Approval #${n.interaction_id}. ${tip}`));
     approval.hidden = !card;
     approval.onclick = () => {
       if (snapshot?.nodes.get(n.node_id) !== n) return;
@@ -168,23 +173,35 @@ export function createWorkflowProgress(session: ThreadSession,
       const { state, graph, head_seq, state_seq } = view;
       const { max_total_attempts, default_node_retries, max_reworks_per_edge } = graph.limits;
       setText(title, outcome(view));
-      setText(budget, `总尝试已用 ${state.total_attempts} · 剩余 ${state.remaining_attempts}`);
+      const used = state.total_attempts.toLocaleString(locale);
+      const remaining = state.remaining_attempts.toLocaleString(locale);
+      setText(budget, locale === "zh-CN" ? `总尝试已用 ${used} · 剩余 ${remaining}` : `Attempts used ${used} · Remaining ${remaining}`);
+      const total = max_total_attempts.toLocaleString(locale);
       const ids = identity.querySelector("div")!;
-      ids.replaceChildren(element("p", view.workspace), element("p", "树 ID"), element("code", view.tree_id),
-        element("p", "Core 实例 ID"), element("code", view.instance_id),
-        element("p", `树头 #${head_seq} · 图版本 #${state_seq}`),
-        element("p", `初始总额 ${max_total_attempts} · 默认重试 ${default_node_retries} · 每边返工上限 ${max_reworks_per_edge}`),
-        element("p", `终点 · ${graph.terminal_ids.join("、")}`));
-      if (state.run_id) ids.append(element("p", "监督轮 ID"), element("code", state.run_id));
-      if (state.in_flight) ids.append(element("p", "在途节点 · " + state.in_flight));
-      if (state.can_seed) ids.append(element("p", "可发布首轮种子"));
-      if (state.can_complete) ids.append(element("p", "可请求完成"));
-      if (state.complete_requested) ids.append(element("p", "已请求完成"));
+      ids.replaceChildren(element("p", view.workspace), element("p", t("树 ID", "Tree ID")), element("code", view.tree_id),
+        element("p", t("Core 实例 ID", "Core instance ID")), element("code", view.instance_id),
+        element("p", (locale === "zh-CN"
+          ? `树头 #${head_seq} · 图版本 #${state_seq}`
+          : `Tree head #${head_seq} · Graph version #${state_seq}`)),
+        element("p", (locale === "zh-CN"
+          ? `初始总额 ${total} · 默认重试 ${default_node_retries} · 每边返工上限 ${max_reworks_per_edge}`
+          : `Initial total ${total} · Default retries ${default_node_retries} · Rework limit per edge ${max_reworks_per_edge}`)),
+        element("p", (locale === "zh-CN"
+          ? `终点 · ${graph.terminal_ids.join("、")}`
+          : `Terminals · ${graph.terminal_ids.join(", ")}`)));
+      if (state.run_id) ids.append(element("p", t("监督轮 ID", "Supervision turn ID")), element("code", state.run_id));
+      if (state.in_flight) ids.append(element("p", t("在途节点 · ", "Active node · ") + state.in_flight));
+      if (state.can_seed) ids.append(element("p", t("可发布首轮种子", "First turn can publish the seed")));
+      if (state.can_complete) ids.append(element("p", t("可请求完成", "Can request completion")));
+      if (state.complete_requested) ids.append(element("p", t("已请求完成", "Completion requested")));
       blocker.replaceChildren(...(view.pending ? [pendingSummary(view.pending)] : []));
       if (!rows) {
         rows = createProgressRows(graph, visit);
-        execution.replaceChildren(element("h3", `冻结执行图 · ${graph.nodes.length} 个节点 · ${graph.edges.length} 条边`),
-          element("p", "展开节点可查看依赖、尝试和产物版本。取消当前轮不会终止群星系统。", "progress-note"), rows.list);
+        execution.replaceChildren(element("h3", (locale === "zh-CN"
+          ? `冻结执行图 · ${graph.nodes.length} 个节点 · ${graph.edges.length} 条边`
+          : `Frozen execution graph · Nodes ${graph.nodes.length} · Edges ${graph.edges.length}`)),
+          element("p", t("展开节点可查看依赖、尝试和产物版本。取消当前轮不会终止群星系统。",
+            "Expand a node to see dependencies, attempts and artifact versions. Canceling this turn leaves the workflow active."), "progress-note"), rows.list);
       }
     }
     sync(changed);
@@ -197,16 +214,16 @@ export function createWorkflowProgress(session: ThreadSession,
     const connected = session.connection.status === "connected";
     const active = connected && phase === "following";
     if (snapshot) setText(trigger, active && snapshot.pending
-      ? snapshot.pending.kind === "lost_run" ? "待裁决" : "待决策" : "群星进度");
+      ? snapshot.pending.kind === "lost_run" ? t("待裁决", "Resolution pending") : t("待决策", "Decision pending") : t("群星进度", "Workflow progress"));
     const readable = active && allowed("task_history") && snapshot?.pending?.kind !== "lost_run";
     const disabled = !allowed("workflows_view") || phase === "reading";
     if (disabled && document.activeElement === reload) dismiss.focus({ preventScroll: true });
     reload.disabled = disabled;
-    const status = { reading: "正在核实完整执行图…", opening: "正在订阅进度…", following: "跟随中",
-      paused: "连接中断，进度暂停。", failed: "进度已停止。" }[phase];
-    const lock = !active ? snapshot && "显示上次核实的进度" : session.deleteBlocked ? "删除中，操作已锁定"
-      : !controls || !allowed("workflows_control") ? "进度只读" : "";
-    const text = [error ? failure(error) : status, lock, snapshot && `图版本 #${snapshot.state_seq}`];
+    const status = { reading: t("正在核实完整执行图…", "Checking the full execution graph…"), opening: t("正在订阅进度…", "Subscribing to progress updates…"), following: t("跟随中", "Following"),
+      paused: t("连接中断，进度暂停。", "Disconnected. Progress updates paused."), failed: t("进度已停止。", "Progress updates stopped.") }[phase];
+    const lock = !active ? snapshot && t("显示上次核实的进度", "Showing last verified progress") : session.deleteBlocked ? t("删除中，操作已锁定", "Deletion in progress. Actions locked")
+      : !controls || !allowed("workflows_control") ? t("进度只读", "Read-only progress") : "";
+    const text = [error ? failure(error) : status, lock, snapshot && (locale === "zh-CN" ? `图版本 #${snapshot.state_seq}` : `Graph version #${snapshot.state_seq}`)];
     setText(message, text.filter(Boolean).join(" · "));
     message.dataset.phase = phase;
     if (snapshot && (changed || canRead !== readable)) rows!.update(snapshot, readable);
@@ -227,7 +244,7 @@ export function createWorkflowProgress(session: ThreadSession,
     syncControls(undefined, true);
     clearGraph();
     trigger.setAttribute("aria-expanded", "false");
-    setText(trigger, session.workflowTree ? "群星进度" : "核实群星");
+    setText(trigger, session.workflowTree ? t("群星进度", "Workflow progress") : t("核实群星", "Check workflow"));
     panel.hidden = true;
     if (restore) trigger.focus();
   }
@@ -235,7 +252,7 @@ export function createWorkflowProgress(session: ThreadSession,
   function update() {
     const { selectedTree, workspace } = session;
     trigger.hidden = !workspace || !selectedTree;
-    if (!snapshot) setText(trigger, session.workflowTree ? "群星进度" : "核实群星");
+    if (!snapshot) setText(trigger, session.workflowTree ? t("群星进度", "Workflow progress") : t("核实群星", "Check workflow"));
     if (!stream) return;
     if (stream.workspace !== workspace || stream.tree_id !== selectedTree || session.isRemoved(selectedTree)
       || session.connection.status === "closed") return close();

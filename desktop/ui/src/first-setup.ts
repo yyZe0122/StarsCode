@@ -1,3 +1,4 @@
+import { t, locale } from "./i18n";
 import { officialProducts, officialPrograms, presets } from "./model-presets";
 import { canDiscover, discoveredEfforts, localProduct, officialDiscovery } from "./official-discovery";
 import { officialSetup } from "./official-setup";
@@ -16,15 +17,20 @@ export const requestPaths: Record<string, string> = {
 };
 
 export function firstTurnHint(driver: OfficialDriver) {
-  if (driver === "antigravity") return "仅安装桌面应用不够，还需 agy。请在 Antigravity CLI 1.5.30 的 /config 中选 Default。仅支持无额外系统规则的 agent 文本对话，需现场批准的操作默认拒绝。";
-  return `首轮请核对主模型和对应后端（${driver}），使用 agent 模式。`;
+  if (driver === "antigravity") return t("仅安装桌面应用不够，还需 agy。请在 Antigravity CLI 1.5.30 的 /config 中选 Default。仅支持无额外系统规则的 agent 文本对话，需现场批准的操作默认拒绝。",
+    "Install agy as well as the desktop app. Choose Default in /config in Antigravity CLI 1.5.30. Only text chat in agent mode without extra system rules is supported. Actions requiring live approval are denied by default.");
+  return (locale === "zh-CN"
+    ? `首轮请核对主模型和对应后端（${driver}），使用 agent 模式。`
+    : `For the first turn, verify the main model and backend (${driver}), then use agent mode.`);
 }
 
 export function officialModelError(driver: OfficialDriver, id: string) {
   if (!id || /^\p{White_Space}|\p{White_Space}$|[\p{Cc}\p{Cs}\\{}]|:\/|^\//u.test(id) || id.split("/").includes("..")) {
-    return "请填写原始模型 ID，可含斜线，不含首尾空白、控制字符、路径或外部引用。";
+    return t("请填写原始模型 ID，可含斜线，不含首尾空白、控制字符、路径或外部引用。",
+      "Enter the original model ID. Slashes are allowed. Remove surrounding whitespace, control characters, paths and external references.");
   }
-  if ((driver === "claude" || driver === "antigravity") && id.startsWith("-")) return "此程序的模型名不能以 - 开头。";
+  if ((driver === "claude" || driver === "antigravity") && id.startsWith("-")) return t("此程序的模型名不能以 - 开头。",
+    "Model names for this program can’t start with a hyphen.");
 }
 
 export function validBaseURL(value: string) {
@@ -38,10 +44,12 @@ export function validBaseURL(value: string) {
 
 export function pathError(path: string, protocol: string) {
   if (!/^\/(?!\/)[^\\\s?#]*$/.test(path) || path.includes("{file:")) {
-    return "请填写以 / 开头的路径，不含主机名、查询参数或片段。";
+    return t("请填写以 / 开头的路径，不含主机名、查询参数或片段。",
+      "Enter a path starting with /, without a host, query or fragment.");
   }
   if (protocol === "gemini-generate-content" && (!path.includes("{model}") || !path.includes(":generateContent"))) {
-    return "Gemini 请求路径须包含 {model} 和 :generateContent。";
+    return t("Gemini 请求路径须包含 {model} 和 :generateContent。",
+      "The Gemini request path must contain {model} and :generateContent.");
   }
 }
 
@@ -56,10 +64,10 @@ export function validProgram(driver: OfficialDriver, executable: string) {
 }
 
 export function officialLogin(root: HTMLElement, connection: () => Negotiated | undefined, saved?: ProviderView) {
-  const label = element("label", "接入账号 · 登录范围");
+  const label = element("label", t("接入账号 · 登录范围", "Account · Sign-in scope"));
   const mode = element("select");
-  const local = new Option("本机官方登录", "local");
-  const isolated = new Option("按实例隔离", "isolated");
+  const local = new Option(t("本机官方登录", "Local official sign-in"), "local");
+  const isolated = new Option(t("按实例隔离", "Isolate by instance"), "isolated");
   mode.append(local, isolated);
   const hint = element("p", "", "setup-hint");
   label.append(mode);
@@ -75,15 +83,24 @@ export function officialLogin(root: HTMLElement, connection: () => Negotiated | 
     local.disabled = !available();
     isolated.disabled = onlyLocal || local.disabled && !!saved && original === "local";
     mode.disabled = onlyLocal && !local.disabled && mode.value === "local";
-    hint.textContent = local.disabled && onlyLocal ? "Antigravity CLI 需要 official_local_auth，请重新连接支持该能力的 Core。"
-      : local.disabled && isolated.disabled ? "本次连接无法保存登录方式，请重新连接支持本机登录的 Core。"
-      : local.disabled && mode.value === "local" ? "本次连接不支持本机登录。请重新连接，或明确选择按实例隔离。"
-      : onlyLocal && mode.value !== "local" ? "Antigravity CLI 仅支持本机登录，请先确认更改登录方式。"
-      : mode.value === "local" ? "请先在官方程序登录。同产品实例可能共用账号、设置和历史，无法确认登录者身份。"
-        + (driver === "codex" ? "沿用本机服务商和模型设置。" : "")
-      : local.disabled && !saved && !useImplicitIsolation ? "本次连接无法保存已选的登录方式，请重新连接。"
-      : "使用此实例独立的登录目录，需单独登录。" + (driver === "codex" ? "隔离登录需 Codex CLI 0.171.0。" : "")
-        + (local.disabled ? "本次连接只支持默认隔离，不写登录方式。" : "");
+    hint.textContent = local.disabled && onlyLocal ? t("Antigravity CLI 需要 official_local_auth，请重新连接支持该能力的 Core。",
+      "Antigravity CLI requires official_local_auth. Reconnect to a Core that supports it.")
+      : local.disabled && isolated.disabled ? t("本次连接无法保存登录方式，请重新连接支持本机登录的 Core。",
+        "This connection can’t save the sign-in method. Reconnect to a Core that supports local sign-in.")
+      : local.disabled && mode.value === "local" ? t("本次连接不支持本机登录。请重新连接，或明确选择按实例隔离。",
+        "Local sign-in is unavailable on this connection. Reconnect or explicitly choose Isolate by instance.")
+      : onlyLocal && mode.value !== "local" ? t("Antigravity CLI 仅支持本机登录，请先确认更改登录方式。",
+        "Antigravity CLI supports only local sign-in. Confirm the change of sign-in method first.")
+      : mode.value === "local" ? t("请先在官方程序登录。同产品实例可能共用账号、设置和历史，无法确认登录者身份。",
+        "Sign in to the official program first. Instances of the same product may share an account, settings and history. The signed-in identity can’t be verified.")
+        + (driver === "codex" ? t("沿用本机服务商和模型设置。", " Uses local provider and model settings.") : "")
+      : local.disabled && !saved && !useImplicitIsolation ? t("本次连接无法保存已选的登录方式，请重新连接。",
+        "This connection can’t save the selected sign-in method. Reconnect to continue.")
+      : t("使用此实例独立的登录目录，需单独登录。",
+        "This instance uses its own sign-in directory. Sign in separately.") + (driver === "codex" ? t("隔离登录需 Codex CLI 0.171.0。",
+        " Isolated sign-in requires Codex CLI 0.171.0.") : "")
+        + (local.disabled ? t("本次连接只支持默认隔离，不写登录方式。",
+          " Only default isolation is available. No sign-in method will be written.") : "");
     mode.onchange = () => {
       useImplicitIsolation = !available() && mode.value === "isolated";
       show(driver);
@@ -92,13 +109,14 @@ export function officialLogin(root: HTMLElement, connection: () => Negotiated | 
 
   function read(driver: OfficialDriver): { auth_mode?: AuthMode } | undefined {
     const selected = mode.value as AuthMode;
-    if (driver === "antigravity" && selected !== "local") return invalid(mode, "请明确选择本机官方登录。");
+    if (driver === "antigravity" && selected !== "local") return invalid(mode, t("请明确选择本机官方登录。", "Explicitly choose Local official sign-in."));
     // Only patch a changed scope. A driver switch can change the implicit
     // default, so compare against what Core would use after merging.
     const unchanged = saved && selected === original && selected === (saved.auth_mode ?? implicit(driver));
     if (!available()) {
       if (driver !== "antigravity" && selected === "isolated" && (saved ? unchanged : useImplicitIsolation)) return {};
-      return invalid(mode, "本次连接缺少 official_local_auth，请重新连接后保存。");
+      return invalid(mode, t("本次连接缺少 official_local_auth，请重新连接后保存。",
+        "This connection lacks official_local_auth. Reconnect before saving."));
     }
     return unchanged ? {} : { auth_mode: selected };
   }
@@ -180,20 +198,22 @@ export function createFirstSetup(form: HTMLFormElement, connection: () => Negoti
     section.append(element("h3", title), element("p", hint, "setup-hint"), buttons);
     sources.append(section);
   }
-  sourceGroup("本机官方程序", "先在官方程序登录。选择支持查询的程序后，会获取该程序的版本和模型，可能联网。", officialProducts);
-  sourceGroup("API 直连", "使用账号密钥接入服务，也可填写自定义地址。", {
+  sourceGroup(t("本机官方程序", "Local official program"), t("先在官方程序登录。选择支持查询的程序后，会获取该程序的版本和模型，可能联网。",
+    "Sign in to the program first. Selecting a supported program fetches its version and models and may use the network."), officialProducts);
+  sourceGroup(t("API 直连", "Direct API"), t("使用账号密钥接入服务，也可填写自定义地址。",
+    "Connect with an API key or enter a custom URL."), {
     ...Object.fromEntries(Object.entries(presets).map(([id, preset]) => [id, preset.name])),
-    custom: "自定义 URL",
+    custom: t("自定义 URL", "Custom URL"),
   });
   function resetChange() {
     changing = false;
-    change.textContent = "更换来源";
+    change.textContent = t("更换来源", "Change source");
   }
   change.onclick = event => {
     if (event.detail > 1 || !connection()) return;
     if (!changing) {
       changing = true;
-      change.textContent = "清空当前填写并更换";
+      change.textContent = t("清空当前填写并更换", "Clear entries and switch");
       return;
     }
     provider = "";
@@ -211,8 +231,11 @@ export function createFirstSetup(form: HTMLFormElement, connection: () => Negoti
     const local = ack?.capabilities.includes("official_local_auth");
     if (driver !== "native" && ack) {
       login.show(driver);
-      get("program-hint").textContent = driver === "acp" ? "请指定官方原生程序的绝对路径。"
-        : "可填写 " + officialPrograms[driver] + " 或可信原生程序的绝对路径。手填路径请保存后再查询。";
+      get("program-hint").textContent = driver === "acp" ? t("请指定官方原生程序的绝对路径。",
+        "Enter the absolute path to the official native executable.")
+        : locale === "zh-CN"
+          ? `可填写 ${officialPrograms[driver]} 或可信原生程序的绝对路径。手填路径请保存后再查询。`
+          : `Enter ${officialPrograms[driver]} or the absolute path to a trusted native executable. Save a custom path before querying.`;
     }
     // A path edit commits on change. Don't offer a retry under the pointer
     // while blur is about to turn that same button into Cancel.
@@ -227,19 +250,32 @@ export function createFirstSetup(form: HTMLFormElement, connection: () => Negoti
     const noList = driver !== "native" && !!segment && local === false;
     const mainOnly = noList && initial && login.implicitIsolation();
     if (!form.hidden) save.hidden = !provider;
-    save.textContent = !bind && !segment ? "仅添加连接" : mainOnly ? "仅设为主模型" : bind ? "添加并设为主模型" : "添加模型";
-    get("model-title").textContent = initial ? "选择默认主模型" : "选择模型";
+    save.textContent = !bind && !segment ? t("仅添加连接", "Add connection only")
+      : mainOnly ? t("仅设为主模型", "Set as main model only")
+      : bind ? t("添加并设为主模型", "Add and set as main model") : t("添加模型", "Add model");
+    get("model-title").textContent = initial ? t("选择默认主模型", "Choose default main model") : t("选择模型", "Choose model");
     get("reference").classList.toggle("warning", noList);
-    get("reference").textContent = mainOnly ? `本次连接只能将 ${ref} 设为主模型，无法保存官方模型目录。`
-      : noList ? "本次连接不支持保存官方模型目录，请重新连接支持 official_local_auth 的 Core。"
-      : bind ? segment ? `将 ${ref} 设为主模型。` : "请选择主模型或手填模型名。"
-      : segment && driver !== "native" ? `将添加 ${ref}，原主模型不变。仍可手填其他模型名。`
-      : segment ? `将添加 ${ref}，原主模型不变。此连接仅接受已添加的模型。`
-      : "不选模型时只添加连接，保留模型名透传。原主模型不变。";
-    const fetch = automatic() ? "输入密钥后按回车或移到模型框，将向上方地址查询一次账号模型。" : "自定义配置请保存后按需联网发现。";
+    get("reference").textContent = mainOnly ? (locale === "zh-CN"
+      ? `本次连接只能将 ${ref} 设为主模型，无法保存官方模型目录。`
+      : `This connection can only set ${ref} as the main model. It can’t save the official model catalog.`)
+      : noList ? t("本次连接不支持保存官方模型目录，请重新连接支持 official_local_auth 的 Core。",
+        "Can’t save the official model catalog. Reconnect to a Core that supports official_local_auth.")
+      : bind ? segment ? (locale === "zh-CN" ? `将 ${ref} 设为主模型。` : `Set ${ref} as the main model.`) : t("请选择主模型或手填模型名。", "Choose a main model or enter a model name.")
+      : segment && driver !== "native" ? (locale === "zh-CN"
+        ? `将添加 ${ref}，原主模型不变。仍可手填其他模型名。`
+        : `Add ${ref} and keep the current main model. You can still enter other model names.`)
+      : segment ? (locale === "zh-CN"
+        ? `将添加 ${ref}，原主模型不变。此连接仅接受已添加的模型。`
+        : `Add ${ref} and keep the current main model. This connection accepts only saved models.`)
+      : t("不选模型时只添加连接，保留模型名透传。原主模型不变。",
+        "Leave the model blank to add just the connection. Model names will pass through and the main model will stay the same.");
+    const fetch = automatic() ? t("输入密钥后按回车或移到模型框，将向上方地址查询一次账号模型。",
+      "After entering your key, press Enter or move to the model field to query this account’s models once at the URL above.") : t("自定义配置请保存后按需联网发现。",
+      "For custom settings, save first, then discover models online as needed.");
     get("key-hint").textContent = fetch + (secret
-      ? "确认添加后再保存本地密钥，不覆盖已有值。"
-      : "密钥可稍后补充。");
+      ? t("确认添加后再保存本地密钥，不覆盖已有值。",
+        " The local key will be saved after you confirm the addition. Existing values won’t be overwritten.")
+      : t("密钥可稍后补充。", " You can add a key later."));
   }
 
   function newKey() {
@@ -248,7 +284,8 @@ export function createFirstSetup(form: HTMLFormElement, connection: () => Negoti
     const suffix = Array.from(crypto.getRandomValues(new Uint32Array(2)), n => n.toString(16).padStart(8, "0")).join("");
     generatedKey = "STARSCODE_" + provider.replaceAll("-", "_").toUpperCase() + "_" + suffix + "_API_KEY";
     key.value = preset ? generatedKey : "";
-    key.placeholder = "输入密钥时自动使用独立变量名";
+    key.placeholder = t("输入密钥时自动使用独立变量名",
+      "A unique variable name is generated when you enter a key");
   }
   function showProtocol() {
     path.placeholder = requestPaths[protocol.value];
@@ -263,7 +300,7 @@ export function createFirstSetup(form: HTMLFormElement, connection: () => Negoti
     resetChange();
     sources.hidden = !!value;
     get("chosen").hidden = !value;
-    get("title").textContent = value ? "模型来源" : "选择接入方式";
+    get("title").textContent = value ? t("模型来源", "Model source") : t("选择接入方式", "Choose a connection method");
     const product = Object.hasOwn(officialProducts, value) ? value as keyof typeof officialProducts : undefined;
     preset = Object.hasOwn(presets, value) ? value as PresetId : undefined;
     driver = !product ? "native" : product === "kimi-code" ? "acp" : product;
@@ -289,7 +326,7 @@ export function createFirstSetup(form: HTMLFormElement, connection: () => Negoti
     login.reset();
     program.value = driver === "native" ? "" : officialPrograms[driver];
     location.open = driver === "acp";
-    program.placeholder = "本机 .exe 的绝对路径";
+    program.placeholder = t("本机 .exe 的绝对路径", "Absolute path to a local .exe");
     if (driver !== "native") {
       get("first-turn").hidden = !initial && driver !== "antigravity";
       get("first-turn").textContent = firstTurnHint(driver);
@@ -323,15 +360,18 @@ export function createFirstSetup(form: HTMLFormElement, connection: () => Negoti
 
   function httpFields(): ProviderFields | undefined {
     const baseURL = url.value.trim();
-    if (!validBaseURL(baseURL)) return invalid(url, "请输入 HTTP(S) 基址，不含登录信息、查询参数或片段。");
+    if (!validBaseURL(baseURL)) return invalid(url, t("请输入 HTTP(S) 基址，不含登录信息、查询参数或片段。",
+      "Enter an HTTP(S) base URL without credentials, a query or a fragment."));
     const fields: OptionsFields = { baseURL };
     const password = models.password;
     if (password.value && !validSecret(password.value)) {
-      return invalid(password, "请填写单行密钥，不含首尾空白、控制字符或引用。");
+      return invalid(password, t("请填写单行密钥，不含首尾空白、控制字符或引用。",
+        "Enter a single-line key without surrounding whitespace, control characters or references."));
     }
     const name = key.value || (password.value && generatedKey);
     if (name) {
-      if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) return invalid(key, "只填变量名，使用字母、数字或下划线，首字符不能是数字。");
+      if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) return invalid(key, t("只填变量名，使用字母、数字或下划线，首字符不能是数字。",
+        "Enter only the variable name. Use letters, digits and underscores. Don’t start with a digit."));
       fields.apiKey = `{env:${name}}`;
     }
     if (!readHeaders(fields)) return;
@@ -354,26 +394,32 @@ export function createFirstSetup(form: HTMLFormElement, connection: () => Negoti
       const error = officialModelError(driver, segment);
       if (error) return invalid(models.modelInput(), error);
       if (!list && !(initial && login.implicitIsolation())) {
-        return invalid(models.modelInput(), "本次连接无法保存官方模型目录，请重新连接支持 official_local_auth 的 Core。");
+        return invalid(models.modelInput(), t("本次连接无法保存官方模型目录，请重新连接支持 official_local_auth 的 Core。",
+          "This connection can’t save the official model catalog. Reconnect to a Core that supports official_local_auth."));
       }
     }
     if (!validOfficialId(name)) {
-      return invalid(id, "以小写字母开头，限小写字母、数字、下划线和连字符，最多 64 位，避开系统保留名。");
+      return invalid(id, t("以小写字母开头，限小写字母、数字、下划线和连字符，最多 64 位，避开系统保留名。",
+        "Start with a lowercase letter. Use up to 64 lowercase letters, digits, underscores or hyphens. Avoid reserved system names."));
     }
     const executable = program.value.trim();
-    if (!validProgram(driver, executable)) return invalid(program, "请输入程序名或本机程序的绝对路径，不能包含 .. 路径段。");
+    if (!validProgram(driver, executable)) return invalid(program, t("请输入程序名或本机程序的绝对路径，不能包含 .. 路径段。",
+      "Enter a program name or an absolute local executable path without .. segments."));
     const effort = models.effort();
-    if (effort && !canDiscover(connection())) return invalid(models.modelInput(), "本次连接无法保存推理强度，请重新连接或清除偏好。");
+    if (effort && !canDiscover(connection())) return invalid(models.modelInput(), t("本次连接无法保存推理强度，请重新连接或清除偏好。",
+      "Can’t save reasoning effort on this connection. Reconnect or clear the preference."));
     const current = live.result();
     const supported = segment && list && discoveredEfforts(connection(), current, [segment]);
     if (effort && current?.state === "ok" && !current.models.some(m => m.id === segment && m.efforts?.includes(effort))) {
-      return invalid(models.modelInput(), "当前程序未列出这个档位，请重新选择推理强度或沿用官方设置。");
+      return invalid(models.modelInput(), t("当前程序未列出这个档位，请重新选择推理强度或沿用官方设置。",
+        "This program didn’t list that level. Choose another reasoning level or use the program default."));
     }
     const env: ProviderLocale = {};
     for (const [locale, node] of [["LANG", input("lang")], ["LC_ALL", input("lc")]] as const) {
       if (!node.value) continue;
       if (node.value !== `{env:${locale}}` && /\0|\{(?:env|file):/.test(node.value)) {
-        return invalid(node, "仅支持语言值或同名环境变量引用。");
+        return invalid(node, t("仅支持语言值或同名环境变量引用。",
+          "Use a literal language value or a reference to an environment variable of the same name."));
       }
       env[locale] = node.value;
     }
@@ -389,8 +435,9 @@ export function createFirstSetup(form: HTMLFormElement, connection: () => Negoti
     const name = id.value.trim();
     const bind = initial || main.checked;
     const segment = models.model();
-    if (!name || /[\/\p{Cc}]/u.test(name)) return invalid(id, "请填写实例 ID，不能包含 / 或控制字符。");
-    if ((bind && !segment) || /\p{Cc}/u.test(segment)) return invalid(models.modelInput(), "请选用或输入有效模型名。");
+    if (!name || /[\/\p{Cc}]/u.test(name)) return invalid(id, t("请填写实例 ID，不能包含 / 或控制字符。",
+      "Enter an instance ID without slashes or control characters."));
+    if ((bind && !segment) || /\p{Cc}/u.test(segment)) return invalid(models.modelInput(), t("请选用或输入有效模型名。", "Select or enter a valid model name."));
     const fields = driver === "native" ? httpFields() : officialFields(driver, name, segment);
     if (!fields) return;
     const ref = name + "/" + segment;
@@ -421,7 +468,8 @@ export function createFirstSetup(form: HTMLFormElement, connection: () => Negoti
     duplicate() {
       advanced.open = true;
       id.focus();
-      invalid(id, "此 ID 已被占用。可在「已添加」中复用连接，或改用其他 ID。");
+      invalid(id, t("此 ID 已被占用。可在「已添加」中复用连接，或改用其他 ID。",
+        "That ID is taken. Reuse a connection in Saved connections or choose a different ID."));
     },
   };
 }

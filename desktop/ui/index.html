@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="zh-CN">
+<html>
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
@@ -8,8 +8,8 @@
     <link rel="stylesheet" href="./src/output.css" />
     <script type="module" src="./src/main.ts"></script>
   </head>
-  <body>
-    <aside id="navigation" aria-label="工作区与会话">
+  <body hidden>
+    <aside id="navigation" aria-label="工作区与会话" data-en-aria-label="Workspaces and conversations">
       <div class="line brand">
         <h1>
           <svg aria-hidden="true" width="28" height="28" viewBox="0 0 32 32">
@@ -18,7 +18,7 @@
           </svg>
           StarsCode
         </h1>
-        <button id="collapse" class="quiet icon" aria-label="收起侧栏" title="收起侧栏">
+        <button id="collapse" class="quiet icon" aria-label="收起侧栏" data-en-aria-label="Collapse sidebar" title="收起侧栏" data-en-title="Collapse sidebar">
           <svg aria-hidden="true" viewBox="0 0 20 20"><rect x="2" y="3" width="16" height="14" rx="2"/><path d="M8 3v14"/></svg>
         </button>
       </div>
@@ -26,18 +26,18 @@
       <div class="project">
         <button id="project" class="quiet" aria-controls="workspace-form" aria-expanded="true" hidden>
           <svg aria-hidden="true" viewBox="0 0 20 20"><path d="M2 16V4h6l2 2h8v10z"/></svg>
-          <span id="current-workspace" aria-label="当前工作区"></span>
+          <span id="current-workspace" aria-label="当前工作区" data-en-aria-label="Current workspace"></span>
           <svg aria-hidden="true" viewBox="0 0 20 20"><path d="m6 8 4 4 4-4"/></svg>
         </button>
         <form id="workspace-form" autocomplete="off">
           <button id="workspace-picker" class="quiet" type="button" disabled>
             <svg aria-hidden="true" viewBox="0 0 20 20"><path d="M2 15V5a1.5 1.5 0 0 1 1.5-1.5H8L10 6h5.5A1.5 1.5 0 0 1 17 7.5V9M2 15l2.5-6H19l-2.5 6.5a1.5 1.5 0 0 1-1.4 1H3.5A1.5 1.5 0 0 1 2 15Z"/></svg>
-            打开项目
+            <span data-en="Open project">打开项目</span>
           </button>
-          <label for="workspace">项目路径</label>
+          <label for="workspace" data-en="Project path">项目路径</label>
           <div class="line entry">
-            <input id="workspace" placeholder="输入绝对路径" spellcheck="false" required autofocus />
-            <button id="open-path" class="icon" type="submit" aria-label="打开输入的路径" title="打开输入的路径" disabled>
+            <input id="workspace" placeholder="输入绝对路径" data-en-placeholder="Enter an absolute path" spellcheck="false" required autofocus />
+            <button id="open-path" class="icon" type="submit" aria-label="打开输入的路径" data-en-aria-label="Open the entered path" title="打开输入的路径" data-en-title="Open the entered path" disabled>
               <svg aria-hidden="true" viewBox="0 0 20 20"><path d="M3 10h14m-6-6 6 6-6 6"/></svg>
             </button>
           </div>
@@ -45,30 +45,30 @@
       </div>
       <button id="new-thread" hidden>
         <svg aria-hidden="true" viewBox="0 0 20 20"><path d="M10 3v14M3 10h14"/></svg>
-        新对话
+        <span data-en="New conversation">新对话</span>
       </button>
       <div id="browser">
         <div class="nav-search">
           <svg aria-hidden="true" viewBox="0 0 20 20"><circle cx="8.5" cy="8.5" r="5.75"/><path d="m13 13 4 4"/></svg>
-          <input id="nav-search" type="search" placeholder="搜索已加载项目与会话" aria-label="搜索已加载的项目路径、会话标题和树 ID" autocomplete="off" spellcheck="false" hidden />
+          <input id="nav-search" type="search" placeholder="搜索已加载项目与会话" data-en-placeholder="Search loaded items" aria-label="搜索已加载的项目路径、会话标题和树 ID" data-en-aria-label="Search loaded project paths, conversation titles and tree IDs" autocomplete="off" spellcheck="false" hidden />
         </div>
         <section id="projects" class="nav-list" aria-labelledby="projects-title" hidden>
           <div class="line">
-            <h2 id="projects-title">项目 <span class="nav-count" id="project-count"></span></h2>
-            <button id="project-refresh" class="quiet icon" title="刷新项目" aria-label="刷新项目">
+            <h2 id="projects-title"><span data-en="Projects">项目</span> <span class="nav-count" id="project-count"></span></h2>
+            <button id="project-refresh" class="quiet icon" title="刷新项目" data-en-title="Refresh projects" aria-label="刷新项目" data-en-aria-label="Refresh projects">
               <svg aria-hidden="true" viewBox="0 0 20 20"><path d="M17 3v5h-5M3 17v-5h5M3.6 7.3A7 7 0 0 1 17 8M16.4 12.7A7 7 0 0 1 3 12"/></svg>
             </button>
           </div>
           <div class="nav-scroll">
             <p id="project-info" role="status" hidden></p>
             <ul id="project-list"></ul>
-            <button id="project-more" class="quiet more" hidden>加载更多项目</button>
+            <button id="project-more" class="quiet more" hidden data-en="Load more projects">加载更多项目</button>
           </div>
         </section>
         <section id="sessions" class="nav-list" aria-labelledby="recent-title" hidden>
           <div class="line">
-            <h2 id="recent-title"><span id="session-label">会话</span> <span class="nav-count" id="count"></span></h2>
-            <button id="refresh" class="quiet icon" title="刷新会话" aria-label="刷新会话">
+            <h2 id="recent-title"><span id="session-label" data-en="Conversations">会话</span> <span class="nav-count" id="count"></span></h2>
+            <button id="refresh" class="quiet icon" title="刷新会话" data-en-title="Refresh conversations" aria-label="刷新会话" data-en-aria-label="Refresh conversations">
               <svg aria-hidden="true" viewBox="0 0 20 20"><path d="M17 3v5h-5M3 17v-5h5M3.6 7.3A7 7 0 0 1 17 8M16.4 12.7A7 7 0 0 1 3 12"/></svg>
             </button>
           </div>
@@ -76,47 +76,47 @@
             <p id="list-info" role="status" hidden></p>
             <button id="session-source" class="quiet" hidden></button>
             <ul id="roots"></ul>
-            <button id="session-more" class="quiet more" hidden>加载更多会话</button>
+            <button id="session-more" class="quiet more" hidden data-en="Load more conversations">加载更多会话</button>
           </div>
         </section>
-        <p id="manual-info" role="status" hidden>本次连接不支持会话列表，请按树 ID 打开。</p>
+        <p id="manual-info" role="status" hidden data-en="This connection can’t list conversations. Open one by tree ID.">本次连接不支持会话列表，请按树 ID 打开。</p>
       </div>
       <details id="by-id" hidden>
-        <summary>按树 ID 打开</summary>
+        <summary data-en="Open by tree ID">按树 ID 打开</summary>
         <form id="tree-form" class="line entry" autocomplete="off">
-          <input id="tree-input" aria-label="树 ID" placeholder="32 位小写十六进制" spellcheck="false" required />
-          <button class="icon" aria-label="按树 ID 打开会话" title="打开会话" disabled>
+          <input id="tree-input" aria-label="树 ID" data-en-aria-label="Tree ID" placeholder="32 位小写十六进制" data-en-placeholder="32 lowercase hex digits" spellcheck="false" required />
+          <button class="icon" aria-label="按树 ID 打开会话" data-en-aria-label="Open conversation by tree ID" title="打开会话" data-en-title="Open conversation" disabled>
             <svg aria-hidden="true" viewBox="0 0 20 20"><path d="M3 10h14m-6-6 6 6-6 6"/></svg>
           </button>
         </form>
       </details>
-      <nav class="nav-tools" aria-label="项目工具与设置">
+      <nav class="nav-tools" aria-label="项目工具与设置" data-en-aria-label="Project tools and settings">
         <button id="open-profiles" class="quiet" aria-haspopup="dialog" aria-controls="settings-panel" disabled>
           <svg aria-hidden="true" viewBox="0 0 20 20">
             <circle cx="8" cy="6" r="3"/><path d="M2 17v-1a6 5 0 0 1 12 0v1M13 3a3 3 0 0 1 0 6m2 3q3 1 3 5"/>
           </svg>
-          恒星与行星
+          <span data-en="Stars and planets">恒星与行星</span>
         </button>
-        <button id="open-workflows" class="quiet" title="群星系统" aria-haspopup="dialog" aria-controls="settings-panel" disabled>
+        <button id="open-workflows" class="quiet" title="群星系统" data-en-title="Workflows" aria-haspopup="dialog" aria-controls="settings-panel" disabled>
           <svg aria-hidden="true" viewBox="0 0 20 20">
             <rect x="2" y="2" width="6" height="6" rx="1.5"/><rect x="12" y="12" width="6" height="6" rx="1.5"/>
             <path d="M5 8v5a2 2 0 0 0 2 2h5m-3-3 3 3-3 3"/>
           </svg>
-          群星系统
+          <span data-en="Workflows">群星系统</span>
         </button>
         <button id="open-settings" class="quiet" aria-haspopup="dialog" aria-controls="settings-panel">
           <svg aria-hidden="true" viewBox="0 0 20 20">
             <path d="M8.4 1h3.2l.6 2a7 7 0 0 1 2.4 1.4l2-.5 1.6 2.8-1.5 1.5a7 7 0 0 1 0 3.6l1.5 1.5-1.6 2.8-2-.5a7 7 0 0 1-2.4 1.4l-.6 2H8.4l-.6-2a7 7 0 0 1-2.4-1.4l-2 .5-1.6-2.8 1.5-1.5a7 7 0 0 1 0-3.6L1.8 6.7l1.6-2.8 2 .5A7 7 0 0 1 7.8 3Z"/>
             <circle cx="10" cy="10" r="3"/>
           </svg>
-          设置 <span id="settings-badge"></span>
+          <span data-en="Settings">设置</span> <span id="settings-badge"></span>
         </button>
       </nav>
     </aside>
 
     <main>
       <header class="toolbar">
-        <button id="expand" class="quiet icon" aria-label="展开侧栏" title="展开侧栏" aria-controls="navigation" hidden>
+        <button id="expand" class="quiet icon" aria-label="展开侧栏" data-en-aria-label="Expand sidebar" title="展开侧栏" data-en-title="Expand sidebar" aria-controls="navigation" hidden>
           <svg aria-hidden="true" viewBox="0 0 20 20"><rect x="2" y="3" width="16" height="14" rx="2"/><path d="M8 3v14"/></svg>
         </button>
         <div class="heading">
@@ -127,33 +127,33 @@
           </div>
         </div>
         <span id="run-state" class="state" hidden></span>
-        <button id="inspect-workflow" class="quiet" aria-controls="workflow-progress" aria-expanded="false" hidden>核实群星</button>
-        <button id="inspect" class="quiet" aria-controls="task-card" aria-expanded="false" title="定位当前轮任务树" hidden>
+        <button id="inspect-workflow" class="quiet" aria-controls="workflow-progress" aria-expanded="false" hidden data-en="Check workflow">核实群星</button>
+        <button id="inspect" class="quiet" aria-controls="task-card" aria-expanded="false" title="定位当前轮任务树" data-en-title="Go to this turn’s task tree" hidden>
           <svg aria-hidden="true" viewBox="0 0 20 20"><rect x="2" y="3" width="16" height="14" rx="2"/><path d="M12 3v14M5 7h4M5 10h3"/></svg>
-          任务 <span id="task-count"></span>
+          <span data-en="Tasks">任务</span> <span id="task-count"></span>
         </button>
-        <button id="inspect-diff" class="quiet" aria-controls="diff-panel" aria-expanded="false" title="只读查看当前项目的 Git 改动" hidden>项目改动</button>
-        <button id="connection" class="quiet" popovertarget="details" title="本机 Core 握手详情" disabled>
-          <span id="status" role="status">正在连接</span>
+        <button id="inspect-diff" class="quiet" aria-controls="diff-panel" aria-expanded="false" title="只读查看当前项目的 Git 改动" data-en-title="View Git changes in this project (read-only)" hidden data-en="Project changes">项目改动</button>
+        <button id="connection" class="quiet" popovertarget="details" title="本机 Core 握手详情" data-en-title="Local Core handshake details" disabled>
+          <span id="status" role="status" data-en="Connecting">正在连接</span>
         </button>
-        <button id="retry" hidden>重新连接</button>
+        <button id="retry" hidden data-en="Reconnect">重新连接</button>
       </header>
-      <section id="details" class="inspector" popover aria-label="握手结果">
+      <section id="details" class="inspector" popover aria-label="握手结果" data-en-aria-label="Handshake results">
         <div class="line">
-          <h2>本机 Core</h2>
-          <button class="quiet" popovertarget="details" popovertargetaction="hide">关闭</button>
+          <h2 data-en="Local Core">本机 Core</h2>
+          <button class="quiet" popovertarget="details" popovertargetaction="hide" data-en="Close">关闭</button>
         </div>
         <dl class="fields">
-          <dt>IPC 版本</dt><dd><code id="version"></code></dd>
-          <dt>实例 ID</dt><dd><code id="instance"></code></dd>
+          <dt data-en="IPC version">IPC 版本</dt><dd><code id="version"></code></dd>
+          <dt data-en="Instance ID">实例 ID</dt><dd><code id="instance"></code></dd>
         </dl>
-        <h3>已协商能力</h3>
+        <h3 data-en="Negotiated capabilities">已协商能力</h3>
         <ul id="capabilities"></ul>
       </section>
 
       <div class="alerts">
         <p id="problem" role="alert" tabindex="0" hidden></p>
-        <p id="workspace-picker-error" role="alert" tabindex="0" hidden>无法选择文件夹，请重试或手动输入项目的绝对路径。</p>
+        <p id="workspace-picker-error" role="alert" tabindex="0" hidden data-en="Couldn’t select a folder. Try again or enter the absolute project path.">无法选择文件夹，请重试或手动输入项目的绝对路径。</p>
         <p id="notice" role="status" tabindex="0" hidden></p>
       </div>
       <div id="interaction-receipts"></div>
@@ -161,41 +161,41 @@
       <article id="thread" aria-labelledby="title" hidden>
         <section id="output" aria-labelledby="output-title">
           <div class="line" id="history-actions">
-            <h3 id="output-title">对话</h3>
-            <button id="history-older" class="quiet" disabled>更早</button>
-            <button id="history-newer" class="quiet" disabled>更晚</button>
-            <button id="output-latest" class="quiet">回到底部</button>
+            <h3 id="output-title" data-en="Conversation">对话</h3>
+            <button id="history-older" class="quiet" disabled data-en="Older">更早</button>
+            <button id="history-newer" class="quiet" disabled data-en="Newer">更晚</button>
+            <button id="output-latest" class="quiet" data-en="Back to bottom">回到底部</button>
           </div>
           <details id="history-search">
-            <summary>按轮次 ID 阅读</summary>
+            <summary data-en="Read by turn ID">按轮次 ID 阅读</summary>
             <form id="history-form" class="line" autocomplete="off">
-              <input id="history-run" required spellcheck="false" aria-label="指定轮次 ID" placeholder="32 位小写十六进制轮次 ID" />
-              <button disabled>只读查看</button>
+              <input id="history-run" required spellcheck="false" aria-label="指定轮次 ID" data-en-aria-label="Turn ID to open" placeholder="32 位小写十六进制轮次 ID" data-en-placeholder="Turn ID (32 lowercase hex digits)" />
+              <button disabled data-en="View read-only">只读查看</button>
             </form>
           </details>
-          <p id="history-scope" hidden>只读轮次 <code id="history-id"></code><br>仅显示打开会话时已提交的输出。任务、待项和操作仍对应当前轮次。</p>
+          <p id="history-scope" hidden><span data-en="Read-only turn">只读轮次</span> <code id="history-id"></code><br><span data-en="Only output committed when you opened this conversation is shown. Tasks, pending items and actions still refer to the current turn.">仅显示打开会话时已提交的输出。任务、待项和操作仍对应当前轮次。</span></p>
           <div id="output-scroll" tabindex="0" role="region" aria-labelledby="output-title"
-               aria-description="滚动至顶部后按 Page Up 加载更早历史，至底部后按 Page Down 加载更晚历史。">
+               aria-description="滚动至顶部后按 Page Up 加载更早历史，至底部后按 Page Down 加载更晚历史。" data-en-aria-description="At the top, press Page Up for older history. At the bottom, press Page Down for newer history.">
             <div id="transcript"></div>
             <div id="conversation-cards">
               <details id="task-card" class="chat-card" hidden>
-                <summary>当前任务 <span id="task-total"></span> · 轮次 <code id="task-run"></code></summary>
+                <summary><span data-en="Current tasks">当前任务</span> <span id="task-total"></span> <span data-en="· Turn">· 轮次</span> <code id="task-run"></code></summary>
                 <details id="binding">
-                  <summary>当前轮 <code id="current-run"></code> · 模型与 ID</summary>
+                  <summary><span data-en="Current turn">当前轮</span> <code id="current-run"></code> <span data-en="· Model and IDs">· 模型与 ID</span></summary>
                   <dl class="fields">
-                    <dt>树 ID</dt><dd><code id="tree-id" tabindex="0"></code></dd>
-                    <dt>轮次 ID</dt><dd><code id="run-id" tabindex="0"></code></dd>
-                    <dt>模型</dt><dd><code id="model" tabindex="0"></code></dd>
-                    <dt>绑定</dt><dd id="selection"></dd>
-                    <dt>提供方</dt><dd id="provider"></dd>
-                    <dt>请求模式</dt><dd id="mode"></dd>
-                    <dt>权限位</dt><dd id="permission"></dd>
-                    <dt>后端引用</dt><dd><code id="backend" tabindex="0"></code></dd>
+                    <dt data-en="Tree ID">树 ID</dt><dd><code id="tree-id" tabindex="0"></code></dd>
+                    <dt data-en="Turn ID">轮次 ID</dt><dd><code id="run-id" tabindex="0"></code></dd>
+                    <dt data-en="Model">模型</dt><dd><code id="model" tabindex="0"></code></dd>
+                    <dt data-en="Binding">绑定</dt><dd id="selection"></dd>
+                    <dt data-en="Provider">提供方</dt><dd id="provider"></dd>
+                    <dt data-en="Requested mode">请求模式</dt><dd id="mode"></dd>
+                    <dt data-en="Permission bits">权限位</dt><dd id="permission"></dd>
+                    <dt data-en="Backend reference">后端引用</dt><dd><code id="backend" tabindex="0"></code></dd>
                   </dl>
                 </details>
-                <section id="inspector" aria-label="当前任务与历史" tabindex="0">
+                <section id="inspector" aria-label="当前任务与历史" data-en-aria-label="Current tasks and history" tabindex="0">
                   <div class="line">
-                    <h2>任务树</h2>
+                    <h2 data-en="Task tree">任务树</h2>
                     <span id="stream" role="status"></span>
                   </div>
                   <ul id="tasks"></ul>
@@ -203,25 +203,25 @@
               </details>
               <section class="chat-card" hidden id="workflow-progress" aria-labelledby="workflow-progress-title">
                 <header class="line">
-                  <h2 id="workflow-progress-title">群星进度</h2>
-                  <button id="workflow-refresh" class="quiet">重新核实</button>
-                  <button id="workflow-close" class="quiet icon" aria-label="关闭群星进度" title="关闭群星进度">
+                  <h2 id="workflow-progress-title" data-en="Workflow progress">群星进度</h2>
+                  <button id="workflow-refresh" class="quiet" data-en="Check again">重新核实</button>
+                  <button id="workflow-close" class="quiet icon" aria-label="关闭群星进度" data-en-aria-label="Close workflow progress" title="关闭群星进度" data-en-title="Close workflow progress">
                     <svg aria-hidden="true" viewBox="0 0 20 20"><path d="m5 5 10 10M15 5 5 15"/></svg>
                   </button>
                 </header>
                 <p id="workflow-follow" role="status"></p>
-                <section id="workflow-progress-body" tabindex="0" aria-label="执行图与节点进度">
+                <section id="workflow-progress-body" tabindex="0" aria-label="执行图与节点进度" data-en-aria-label="Execution graph and node progress">
                   <h3 id="workflow-outcome"></h3>
                   <p id="workflow-budget"></p>
                   <details id="workflow-identity">
-                    <summary>实例与冻结额度</summary>
+                    <summary data-en="Instance and fixed limits">实例与冻结额度</summary>
                     <div></div>
                   </details>
                   <div id="workflow-blocker"></div>
                   <div id="workflow-progress-controls"></div>
                   <div id="workflow-gate" hidden>
                     <p></p>
-                    <button class="quiet">前往审批卡片</button>
+                    <button class="quiet" data-en="Go to approval card">前往审批卡片</button>
                   </div>
                   <div id="workflow-execution"></div>
                 </section>
@@ -235,9 +235,9 @@
           </div>
           <p id="history-status" role="status"></p>
         </section>
-        <section id="pending" aria-label="当前轮待处理" hidden>
+        <section id="pending" aria-label="当前轮待处理" data-en-aria-label="Pending items for this turn" hidden>
           <button id="inspect-pending" aria-controls="pending-view">
-            待处理 <span id="pending-count" aria-live="polite"></span>
+            <span data-en="Pending">待处理</span> <span id="pending-count" aria-live="polite"></span>
             <svg aria-hidden="true" viewBox="0 0 20 20"><path d="m7 4 6 6-6 6"/></svg>
           </button>
         </section>
@@ -249,7 +249,7 @@
           <div class="empty-actions">
             <button id="empty-picker" class="primary" form="workspace-form" type="button" disabled>
               <svg aria-hidden="true" viewBox="0 0 20 20"><path d="M2 15V5a1.5 1.5 0 0 1 1.5-1.5H8L10 6h5.5A1.5 1.5 0 0 1 17 7.5V9M2 15l2.5-6H19l-2.5 6.5a1.5 1.5 0 0 1-1.4 1H3.5A1.5 1.5 0 0 1 2 15Z"/></svg>
-              打开项目
+              <span data-en="Open project">打开项目</span>
             </button>
             <button id="empty-action" type="button"></button>
           </div>
@@ -257,158 +257,158 @@
       </div>
     </main>
 
-    <dialog id="diff-panel" aria-label="只读项目改动">
+    <dialog id="diff-panel" aria-label="只读项目改动" data-en-aria-label="Project changes (read-only)">
       <header class="line">
-        <h2>项目改动</h2>
-        <button id="close-inspector" class="quiet icon" aria-label="关闭侧面板" title="关闭侧面板">
+        <h2 data-en="Project changes">项目改动</h2>
+        <button id="close-inspector" class="quiet icon" aria-label="关闭侧面板" data-en-aria-label="Close side panel" title="关闭侧面板" data-en-title="Close side panel">
           <svg aria-hidden="true" viewBox="0 0 20 20"><path d="m5 5 10 10M15 5 5 15"/></svg>
         </button>
       </header>
-      <section id="diff-view" aria-label="Git 改动预览" tabindex="0">
+      <section id="diff-view" aria-label="Git 改动预览" data-en-aria-label="Git changes preview" tabindex="0">
         <div class="line">
-          <h2>Git 工作树 · 只读</h2>
-          <button id="diff-refresh" class="quiet">刷新</button>
+          <h2 data-en="Git working tree · Read-only">Git 工作树 · 只读</h2>
+          <button id="diff-refresh" class="quiet" data-en="Refresh">刷新</button>
         </div>
-        <p>包含对话前已有的改动，覆盖当前项目的整个工作树。未跟踪文件只列名称。</p>
+        <p data-en="Includes changes across the entire working tree, even those made before this conversation. Only names are shown for untracked files.">包含对话前已有的改动，覆盖当前项目的整个工作树。未跟踪文件只列名称。</p>
         <p id="diff-status" role="status"></p>
         <div id="diff-list"></div>
       </section>
     </dialog>
 
     <dialog id="settings-panel" aria-labelledby="settings-title">
-      <nav id="settings-home" aria-label="设置分类">
-        <strong>设置</strong>
-        <h3>模型</h3>
+      <nav id="settings-home" aria-label="设置分类" data-en-aria-label="Settings categories">
+        <strong data-en="Settings">设置</strong>
+        <h3 data-en="Models">模型</h3>
         <button id="settings-manage" class="quiet" aria-controls="settings-body">
           <svg aria-hidden="true" viewBox="0 0 20 20"><path d="m2 6 8-4 8 4-8 4zM2 10l8 4 8-4M2 14l8 4 8-4"/></svg>
-          已添加
+          <span data-en="Saved connections">已添加</span>
         </button>
         <button id="settings-providers" class="quiet" aria-controls="settings-body">
           <svg aria-hidden="true" viewBox="0 0 20 20"><circle cx="10" cy="10" r="8"/><path d="M6 10h8m-4-4v8"/></svg>
-          添加模型
+          <span data-en="Add model">添加模型</span>
         </button>
         <p id="settings-provider-state" role="status"></p>
         <button id="settings-prompts" class="quiet" aria-controls="prompts-page">
           <svg aria-hidden="true" viewBox="0 0 20 20"><path d="M3 3h14v11H9l-5 4v-4H3zM7 7h6M7 10h4"/></svg>
-          模型提示词
+          <span data-en="Model prompts">模型提示词</span>
         </button>
-        <h3>协作</h3>
+        <h3 data-en="Collaboration">协作</h3>
         <button id="settings-profiles" class="quiet" aria-controls="profiles-panel" disabled>
           <svg aria-hidden="true" viewBox="0 0 20 20"><path d="m8 2 1.7 4.3L14 8l-4.3 1.7L8 14l-1.7-4.3L2 8l4.3-1.7z"/><circle cx="15" cy="15" r="2.5"/></svg>
-          恒星与行星
+          <span data-en="Stars and planets">恒星与行星</span>
         </button>
         <button id="settings-workflows" class="quiet" aria-controls="workflows-panel" disabled>
           <svg aria-hidden="true" viewBox="0 0 20 20"><circle cx="4" cy="14" r="2.5"/><circle cx="10" cy="5" r="2.5"/><circle cx="16" cy="13" r="2.5"/><path d="m5 12 4-5m2 0 4 4m-8 3 6-1"/></svg>
-          群星系统
+          <span data-en="Workflows">群星系统</span>
         </button>
         <button id="settings-permissions" class="quiet" aria-controls="permissions-page">
           <svg aria-hidden="true" viewBox="0 0 20 20"><path d="m10 2 7 2v5q0 6-7 9-7-3-7-9V4zM7 10l2 2 4-5"/></svg>
-          工具权限
+          <span data-en="Tool permissions">工具权限</span>
         </button>
-        <h3>应用</h3>
-        <button id="settings-appearance" class="quiet" aria-controls="appearance-page">
+        <h3 data-en="Application">应用</h3>
+        <button id="settings-appearance" class="quiet" aria-controls="appearance-page" title="界面语言 / Language" data-en-title="Language / 界面语言">
           <svg aria-hidden="true" viewBox="0 0 20 20"><circle cx="10" cy="10" r="8"/><path d="M10 2v16a8 8 0 0 0 0-16Z" fill="currentColor"/></svg>
-          外观
+          <span data-en="Appearance">外观</span>
         </button>
         <button id="settings-diagnostics" class="quiet" aria-controls="diagnostics-panel">
           <svg aria-hidden="true" viewBox="0 0 20 20"><path d="M2 10h4l3-7 3 14 3-7h3"/></svg>
-          诊断日志
+          <span data-en="Diagnostics">诊断日志</span>
         </button>
         <button id="settings-about" class="quiet" aria-controls="about-page">
           <svg aria-hidden="true" viewBox="0 0 20 20"><circle cx="10" cy="10" r="8"/><path d="M10 9v5m0-8v.25"/></svg>
-          关于
+          <span data-en="About">关于</span>
         </button>
       </nav>
       <div id="settings-content">
         <header class="line">
-          <h2 id="settings-title" tabindex="-1" autofocus>设置</h2>
-          <button id="settings-back" class="quiet" aria-controls="settings-directory" hidden>返回目录</button>
-          <button id="settings-close" class="quiet icon" aria-label="关闭设置" title="关闭设置 (Esc)">
+          <h2 id="settings-title" tabindex="-1" autofocus data-en="Settings">设置</h2>
+          <button id="settings-back" class="quiet" aria-controls="settings-directory" hidden data-en="Back to list">返回目录</button>
+          <button id="settings-close" class="quiet icon" aria-label="关闭设置" data-en-aria-label="Close settings" title="关闭设置 (Esc)" data-en-title="Close settings (Esc)">
             <svg aria-hidden="true" viewBox="0 0 20 20"><path d="m5 5 10 10M15 5 5 15"/></svg>
           </button>
         </header>
         <section id="appearance-page" class="settings-page" aria-labelledby="settings-title" hidden></section>
         <section id="permissions-page" class="settings-page" aria-labelledby="settings-title" hidden>
-          <h3>当前轮次</h3>
+          <h3 data-en="Current turn">当前轮次</h3>
           <p id="settings-effective" role="status"></p>
-          <h3>权限上限</h3>
-          <p>恒星负责主任务，行星负责子任务。编辑各自的模板时，可限制写文件、Shell、MCP 和子任务权限。留空表示四项全禁。</p>
-          <p>最终权限由 Core 核定。只读模式下不能写文件、执行 Shell 命令或调用 MCP。需要确认的操作请在对话中审批。</p>
-          <button id="settings-ceiling">管理恒星与行星</button>
+          <h3 data-en="Permission limits">权限上限</h3>
+          <p data-en="Stars lead tasks and planets handle subtasks. In each profile, you can restrict file writes, shell commands, MCP and subtasks. Leave all four unchecked to deny them all.">恒星负责主任务，行星负责子任务。编辑各自的模板时，可限制写文件、Shell、MCP 和子任务权限。留空表示四项全禁。</p>
+          <p data-en="Core determines the final permissions. Read-only mode blocks file writes, shell commands and MCP calls. Review any approval requests in chat.">最终权限由 Core 核定。只读模式下不能写文件、执行 Shell 命令或调用 MCP。需要确认的操作请在对话中审批。</p>
+          <button id="settings-ceiling" data-en="Manage stars and planets">管理恒星与行星</button>
           <p id="settings-profile-state"></p>
         </section>
         <div id="prompts-page" hidden></div>
         <section hidden id="profiles-panel" aria-labelledby="settings-title">
           <header class="line">
             <span id="profiles-workspace"></span>
-            <div id="profiles-scopes" role="radiogroup" aria-label="恒星与行星范围">
-              <label><input type="radio" name="profile-scope" value="" checked /><span>有效</span></label>
-              <label><input type="radio" name="profile-scope" value="global" /><span>全局</span></label>
-              <label><input type="radio" name="profile-scope" value="workspace" /><span>工作区</span></label>
-              <label><input type="radio" name="profile-scope" value="project" /><span>项目</span></label>
+            <div id="profiles-scopes" role="radiogroup" aria-label="恒星与行星范围" data-en-aria-label="Star and planet scope">
+              <label><input type="radio" name="profile-scope" value="" checked /><span data-en="Effective">有效</span></label>
+              <label><input type="radio" name="profile-scope" value="global" /><span data-en="Global">全局</span></label>
+              <label><input type="radio" name="profile-scope" value="workspace" /><span data-en="Workspace">工作区</span></label>
+              <label><input type="radio" name="profile-scope" value="project" /><span data-en="Project">项目</span></label>
             </div>
           </header>
           <div class="profiles-layout">
-            <section class="profiles-directory" aria-label="恒星与行星目录">
+            <section class="profiles-directory" aria-label="恒星与行星目录" data-en-aria-label="Star and planet directory">
               <div class="line">
                 <span id="profiles-page" role="status"></span>
-                <button id="profiles-refresh" class="quiet icon" aria-label="刷新恒星与行星目录" title="刷新恒星与行星目录">
+                <button id="profiles-refresh" class="quiet icon" aria-label="刷新恒星与行星目录" data-en-aria-label="Refresh stars and planets" title="刷新恒星与行星目录" data-en-title="Refresh stars and planets">
                   <svg aria-hidden="true" viewBox="0 0 20 20"><path d="M17 3v5h-5M3 17v-5h5M3.6 7.3A7 7 0 0 1 17 8M16.4 12.7A7 7 0 0 1 3 12"/></svg>
                 </button>
               </div>
-              <ul id="profiles-list" aria-label="本页恒星与行星"></ul>
+              <ul id="profiles-list" aria-label="本页恒星与行星" data-en-aria-label="Stars and planets on this page"></ul>
               <div class="line">
-                <button id="profiles-prev" class="quiet" disabled>上一页</button>
-                <button id="profiles-next" class="quiet" disabled>下一页</button>
+                <button id="profiles-prev" class="quiet" disabled data-en="Previous">上一页</button>
+                <button id="profiles-next" class="quiet" disabled data-en="Next">下一页</button>
               </div>
             </section>
-            <section id="profile-detail" tabindex="0" aria-label="恒星与行星详情与预检"></section>
+            <section id="profile-detail" tabindex="0" aria-label="恒星与行星详情与预检" data-en-aria-label="Star and planet details and preflight checks"></section>
           </div>
         </section>
 
         <section hidden id="workflows-panel" aria-labelledby="settings-title">
           <header class="line">
-            <button id="workflows-back" class="quiet icon" aria-label="返回群星系统目录" title="返回群星系统目录">
+            <button id="workflows-back" class="quiet icon" aria-label="返回群星系统目录" data-en-aria-label="Back to workflows" title="返回群星系统目录" data-en-title="Back to workflows">
               <svg aria-hidden="true" viewBox="0 0 20 20"><path d="M17 10H3m6-6-6 6 6 6"/></svg>
             </button>
             <span id="workflows-workspace"></span>
-            <div id="workflows-scopes" role="radiogroup" aria-label="群星系统范围">
-              <label><input type="radio" name="workflow-scope" value="" checked /><span>有效</span></label>
-              <label><input type="radio" name="workflow-scope" value="global" /><span>全局</span></label>
-              <label><input type="radio" name="workflow-scope" value="workspace" /><span>工作区</span></label>
-              <label><input type="radio" name="workflow-scope" value="project" /><span>项目</span></label>
+            <div id="workflows-scopes" role="radiogroup" aria-label="群星系统范围" data-en-aria-label="Workflow scope">
+              <label><input type="radio" name="workflow-scope" value="" checked /><span data-en="Effective">有效</span></label>
+              <label><input type="radio" name="workflow-scope" value="global" /><span data-en="Global">全局</span></label>
+              <label><input type="radio" name="workflow-scope" value="workspace" /><span data-en="Workspace">工作区</span></label>
+              <label><input type="radio" name="workflow-scope" value="project" /><span data-en="Project">项目</span></label>
             </div>
           </header>
           <p id="workflows-context"></p>
           <div class="workflows-layout">
-            <section class="workflows-directory" aria-label="群星系统目录">
+            <section class="workflows-directory" aria-label="群星系统目录" data-en-aria-label="Workflow directory">
               <div class="line">
                 <span id="workflows-page" role="status"></span>
-                <button id="workflows-refresh" class="quiet icon" aria-label="刷新群星系统目录" title="刷新群星系统目录">
+                <button id="workflows-refresh" class="quiet icon" aria-label="刷新群星系统目录" data-en-aria-label="Refresh workflows" title="刷新群星系统目录" data-en-title="Refresh workflows">
                   <svg aria-hidden="true" viewBox="0 0 20 20"><path d="M17 3v5h-5M3 17v-5h5M3.6 7.3A7 7 0 0 1 17 8M16.4 12.7A7 7 0 0 1 3 12"/></svg>
                 </button>
               </div>
-              <ul id="workflows-list" aria-label="本页群星系统"></ul>
+              <ul id="workflows-list" aria-label="本页群星系统" data-en-aria-label="Workflows on this page"></ul>
               <div class="line">
-                <button id="workflows-prev" class="quiet" disabled>上一页</button>
-                <button id="workflows-next" class="quiet" disabled>下一页</button>
+                <button id="workflows-prev" class="quiet" disabled data-en="Previous">上一页</button>
+                <button id="workflows-next" class="quiet" disabled data-en="Next">下一页</button>
               </div>
             </section>
-            <section id="workflow-detail" tabindex="0" aria-label="群星系统详情与预检"></section>
+            <section id="workflow-detail" tabindex="0" aria-label="群星系统详情与预检" data-en-aria-label="Workflow details and preflight checks"></section>
           </div>
         </section>
 
         <section id="about-page" class="settings-page" aria-labelledby="settings-title" hidden>
           <strong>StarsCode</strong>
-          <p>在本机管理模型、对话和群星系统。</p>
-          <h3>项目地址</h3>
-          <code id="about-project-url" tabindex="0" title="按 Ctrl+C 复制">https://github.com/yyZe0122/YunmengZe-Agent</code>
+          <p data-en="Manage models, conversations and workflows on this device.">在本机管理模型、对话和群星系统。</p>
+          <h3 data-en="Project URL">项目地址</h3>
+          <code id="about-project-url" tabindex="0" title="按 Ctrl+C 复制" data-en-title="Press Ctrl+C to copy">https://github.com/yyZe0122/StarsCode</code>
           <button id="about-star" class="primary" type="button" aria-describedby="about-star-hint">
             <svg aria-hidden="true" viewBox="0 0 20 20"><path d="m10 1.5 2.6 5.4 6 .9-4.3 4.1 1 6-5.3-2.8-5.3 2.8 1-6L1.4 7.8l6-.9Z"/></svg>
-            给我 Star
+            <span data-en="Star on GitHub">给我 Star</span>
           </button>
-          <p id="about-star-hint">在浏览器中打开 GitHub 项目页，由你点击 Star。</p>
-          <p id="about-star-error" role="alert" hidden>未能打开浏览器，请复制上方项目地址。</p>
+          <p id="about-star-hint" data-en="Opens the project in your browser. Click Star on GitHub to star it.">在浏览器中打开 GitHub 项目页，由你点击 Star。</p>
+          <p id="about-star-error" role="alert" hidden data-en="Couldn’t open your browser. Copy the project URL above.">未能打开浏览器，请复制上方项目地址。</p>
         </section>
         <div id="settings-body" tabindex="0" role="region" aria-labelledby="settings-title" hidden>
           <div role="status">
@@ -417,17 +417,17 @@
           </div>
           <form id="setup-form" autocomplete="off" spellcheck="false" hidden>
             <fieldset id="setup-fields">
-              <legend id="setup-title">选择接入方式</legend>
+              <legend id="setup-title" data-en="Choose a connection method">选择接入方式</legend>
               <div id="setup-sources"></div>
               <div class="line" id="setup-chosen" hidden>
                 <strong id="setup-provider-name"></strong>
-                <button type="button" id="setup-change" class="quiet">更换来源</button>
+                <button type="button" id="setup-change" class="quiet" data-en="Change source">更换来源</button>
               </div>
-              <p class="setup-hint" id="setup-reuse" hidden>已有账号可从「已添加」复用。同一连接可添加多个模型，供不同恒星和行星使用。</p>
+              <p class="setup-hint" id="setup-reuse" hidden data-en="Reuse an account under Saved connections. A connection can have multiple models for different stars and planets.">已有账号可从「已添加」复用。同一连接可添加多个模型，供不同恒星和行星使用。</p>
               <p class="setup-hint" id="setup-endpoint"></p>
               <fieldset id="setup-http" hidden disabled>
                 <div class="setup-row" id="setup-custom">
-                  <label>协议
+                  <label><span data-en="Protocol">协议</span>
                     <select id="setup-protocol">
                       <option value="openai-chat">OpenAI Chat Completions</option>
                       <option value="openai-responses">OpenAI Responses</option>
@@ -435,98 +435,98 @@
                       <option value="gemini-generate-content">Gemini Generate Content</option>
                     </select>
                   </label>
-                  <label>API 基址<input id="setup-url" type="url" placeholder="服务的 HTTP(S) 地址" required /></label>
+                  <label><span data-en="API base URL">API 基址</span><input id="setup-url" type="url" placeholder="服务的 HTTP(S) 地址" data-en-placeholder="HTTP(S) service URL" required /></label>
                 </div>
-                <label>接入账号 · API 密钥（可选）
-                  <input id="setup-password" type="password" autocomplete="new-password" aria-describedby="setup-key-hint" placeholder="留空可稍后设置" />
+                <label><span data-en="Account · API key (optional)">接入账号 · API 密钥（可选）</span>
+                  <input id="setup-password" type="password" autocomplete="new-password" aria-describedby="setup-key-hint" placeholder="留空可稍后设置" data-en-placeholder="Leave blank to set later" />
                 </label>
                 <p class="setup-hint" id="setup-key-hint"></p>
                 <div class="line setup-discovery">
-                  <button id="setup-retry" type="button" class="quiet" hidden>重新获取模型</button>
-                  <button id="setup-cancel" type="button" class="quiet" hidden>取消获取</button>
+                  <button id="setup-retry" type="button" class="quiet" hidden data-en="Fetch models again">重新获取模型</button>
+                  <button id="setup-cancel" type="button" class="quiet" hidden data-en="Cancel fetch">取消获取</button>
                   <p class="setup-hint" id="setup-discovery" role="status"></p>
                 </div>
               </fieldset>
               <fieldset id="setup-official" hidden disabled>
                 <details id="setup-program">
-                  <summary>程序路径</summary>
-                  <label>本机可执行程序<input id="setup-executable" aria-describedby="setup-program-hint" required /></label>
+                  <summary data-en="Program path">程序路径</summary>
+                  <label><span data-en="Local executable">本机可执行程序</span><input id="setup-executable" aria-describedby="setup-program-hint" required /></label>
                   <p class="setup-hint" id="setup-program-hint"></p>
                 </details>
                 <div class="line setup-discovery" id="setup-check" hidden>
                   <p class="setup-hint" role="status"></p>
-                  <button type="button" class="quiet">检查本机</button>
+                  <button type="button" class="quiet" data-en="Check installation">检查本机</button>
                 </div>
                 <p id="setup-first-turn"></p>
               </fieldset>
               <fieldset id="setup-selection" hidden disabled>
                 <div id="setup-model-fields">
-                  <label><span id="setup-model-title">主模型</span><select id="setup-models"></select></label>
-                  <label id="setup-manual" hidden><span id="setup-manual-title">手填模型名</span><input id="setup-model" placeholder="可包含 /，如 vendor/model" /></label>
+                  <label><span id="setup-model-title" data-en="Main model">主模型</span><select id="setup-models"></select></label>
+                  <label id="setup-manual" hidden><span id="setup-manual-title" data-en="Enter model name">手填模型名</span><input id="setup-model" placeholder="可包含 /，如 vendor/model" data-en-placeholder="Slashes allowed, e.g. vendor/model" /></label>
                   <p class="setup-hint" id="setup-source"></p>
                   <div class="official-models" id="setup-live-models" hidden></div>
                 </div>
-                <label class="provider-replace" id="setup-main-label">同时设为新对话的默认主模型<input id="setup-main" type="checkbox" /></label>
+                <label class="provider-replace" id="setup-main-label"><span data-en="Also use as the default main model for new conversations">同时设为新对话的默认主模型</span><input id="setup-main" type="checkbox" /></label>
                 <p class="setup-hint" id="setup-reference" aria-live="polite"></p>
                 <details id="setup-advanced">
-                  <summary>高级设置</summary>
-                  <label>实例 ID<input id="setup-id" placeholder="自定义提供方标识" required /></label>
+                  <summary data-en="Advanced settings">高级设置</summary>
+                  <label><span data-en="Instance ID">实例 ID</span><input id="setup-id" placeholder="自定义提供方标识" data-en-placeholder="Custom provider ID" required /></label>
                   <fieldset id="setup-options">
-                    <label>API 密钥的环境变量名（可选）
-                      <input id="setup-key" placeholder="只填变量名" />
+                    <label><span data-en="API key environment variable (optional)">API 密钥的环境变量名（可选）</span>
+                      <input id="setup-key" placeholder="只填变量名" data-en-placeholder="Variable name only" />
                     </label>
-                    <p class="setup-hint">只填变量名，密钥请填在上方密码框。也可只绑定引用。</p>
+                    <p class="setup-hint" data-en="Enter only the variable name here. Put the key in the password field above, or just bind the reference.">只填变量名，密钥请填在上方密码框。也可只绑定引用。</p>
                     <div id="setup-headers"></div>
                     <div class="setup-row">
-                      <label>请求路径<input id="setup-path" /></label>
-                      <label>响应格式
+                      <label><span data-en="Request path">请求路径</span><input id="setup-path" /></label>
+                      <label><span data-en="Response format">响应格式</span>
                         <select id="setup-format">
-                          <option value="">自动</option>
+                          <option value="" data-en="Automatic">自动</option>
                           <option value="json_schema">json_schema</option>
                           <option value="json_object">json_object</option>
                         </select>
                       </label>
                     </div>
-                    <label>Anthropic 版本<input id="setup-version" placeholder="默认 2023-06-01" /></label>
+                    <label><span data-en="Anthropic version">Anthropic 版本</span><input id="setup-version" placeholder="默认 2023-06-01" data-en-placeholder="Default 2023-06-01" /></label>
                   </fieldset>
                   <fieldset id="setup-locales">
                     <div class="setup-row">
-                      <label>LANG<input id="setup-lang" placeholder="如 zh_CN.UTF-8" /></label>
-                      <label>LC_ALL<input id="setup-lc" placeholder="如 C" /></label>
+                      <label>LANG<input id="setup-lang" placeholder="如 zh_CN.UTF-8" data-en-placeholder="e.g. zh_CN.UTF-8" /></label>
+                      <label>LC_ALL<input id="setup-lc" placeholder="如 C" data-en-placeholder="e.g. C" /></label>
                     </div>
-                    <p class="setup-hint">语言项只接受字面量或同名引用，如 {env:LANG}。</p>
+                    <p class="setup-hint" data-en="Language settings accept only literal values or references with the same name, e.g. {env:LANG}.">语言项只接受字面量或同名引用，如 {env:LANG}。</p>
                   </fieldset>
                 </details>
               </fieldset>
             </fieldset>
           </form>
-          <section id="settings-overview" aria-label="本机配置" hidden>
+          <section id="settings-overview" aria-label="本机配置" data-en-aria-label="Local configuration" hidden>
             <p id="settings-diagnostic" hidden></p>
             <div class="line settings-file">
-              活动文件 <code id="settings-file"></code>
+              <span data-en="Active file">活动文件</span> <code id="settings-file"></code>
               <span id="settings-restart"></span>
             </div>
             <details id="settings-versions">
-              <summary>版本详情</summary>
+              <summary data-en="Version details">版本详情</summary>
               <dl class="fields">
-                <dt>运行快照</dt><dd id="settings-runtime"></dd>
-                <dt>保存版本</dt><dd><code id="settings-saved-revision"></code></dd>
-                <dt>运行版本</dt><dd><code id="settings-runtime-revision"></code></dd>
+                <dt data-en="Runtime snapshot">运行快照</dt><dd id="settings-runtime"></dd>
+                <dt data-en="Saved version">保存版本</dt><dd><code id="settings-saved-revision"></code></dd>
+                <dt data-en="Running version">运行版本</dt><dd><code id="settings-runtime-revision"></code></dd>
               </dl>
             </details>
             <section id="settings-bindings" aria-labelledby="bindings-title">
               <div class="line">
-                <h3 id="bindings-title">默认主模型</h3>
+                <h3 id="bindings-title" data-en="Default main model">默认主模型</h3>
                 <bdi id="binding-main"></bdi>
-                <button id="settings-edit-bindings" class="quiet">更改默认与用途</button>
+                <button id="settings-edit-bindings" class="quiet" data-en="Change default and assignments">更改默认与用途</button>
               </div>
               <details>
-                <summary>高级用途绑定</summary>
+                <summary data-en="Advanced assignments">高级用途绑定</summary>
                 <dl class="fields">
-                  <dt>子任务</dt><dd id="binding-subagent"></dd>
-                  <dt>上下文压缩</dt><dd id="binding-compact"></dd>
-                  <dt>网页任务</dt><dd id="binding-web"></dd>
-                  <dt>专用绘图模型</dt><dd id="binding-image"></dd>
+                  <dt data-en="Subtasks">子任务</dt><dd id="binding-subagent"></dd>
+                  <dt data-en="Context compression">上下文压缩</dt><dd id="binding-compact"></dd>
+                  <dt data-en="Web tasks">网页任务</dt><dd id="binding-web"></dd>
+                  <dt data-en="Dedicated drawing model">专用绘图模型</dt><dd id="binding-image"></dd>
                 </dl>
                 <p class="setup-hint" id="binding-image-notice"></p>
               </details>
@@ -536,10 +536,10 @@
           <section id="settings-editor" hidden></section>
         </div>
         <footer class="line" id="settings-actions" hidden>
-          <button id="settings-refresh" class="quiet">刷新</button>
+          <button id="settings-refresh" class="quiet" data-en="Refresh">刷新</button>
           <span id="settings-draft" hidden></span>
-          <button id="settings-dismiss">关闭</button>
-          <button id="settings-save" class="primary" hidden>添加</button>
+          <button id="settings-dismiss" data-en="Close">关闭</button>
+          <button id="settings-save" class="primary" hidden data-en="Add">添加</button>
         </footer>
       </div>
     </dialog>

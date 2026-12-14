@@ -21,6 +21,7 @@
 #workflows-back { display: none; }
 #workflows-scopes {
   display: flex;
+  flex-wrap: wrap;
   padding: 0.1875rem;
   border-radius: 0.75rem;
   background: var(--side);
@@ -72,7 +73,7 @@
   background: var(--side);
   border-right: 1px solid var(--line);
 }
-.workflows-directory > .line { justify-content: space-between; color: var(--muted); padding: 0.375rem 0.625rem; }
+.workflows-directory > .line { flex-wrap: wrap; justify-content: space-between; color: var(--muted); padding: 0.375rem 0.625rem; }
 .workflows-directory > .line:last-child { border-top: 1px solid var(--line); }
 #workflows-page { padding-left: 0.5rem; flex: 1; }
 #workflows-list, #workflow-detail { overflow: auto; overscroll-behavior: contain; scrollbar-width: thin; }
@@ -150,6 +151,7 @@
   gap: 0.125rem 0.5rem;
 }
 .workflow-report button span:last-child { grid-column: 2 / -1; color: var(--muted); font-size: 0.75rem; }
+html:lang(en) .workflow-report button { grid-template-columns: 6.25em minmax(0, 1fr) minmax(2rem, 30%); }
 .workflow-report button span:first-of-type { text-align: end; }
 .workflow-report [data-state="allowed"] strong { color: var(--ok); }
 .workflow-report [data-state="blocked"] strong { color: var(--error); }

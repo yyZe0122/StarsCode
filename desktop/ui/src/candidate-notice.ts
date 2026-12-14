@@ -1,13 +1,14 @@
+import { t } from "./i18n";
 import { element, modelHint } from "./turn";
 import type { CandidateNotice, CandidateStep, RootHistoryRecord, Sequence, TaskHistoryRecord } from "./types";
 
 const reasons = {
-  instance_missing: "实例不存在",
-  model_missing: "模型不存在",
-  credential_missing: "缺少凭据",
-  executable_missing: "未找到程序",
-  rate_limited: "服务限流",
-  insufficient_quota: "配额不足",
+  instance_missing: t("实例不存在", "Instance not found"),
+  model_missing: t("模型不存在", "Model not found"),
+  credential_missing: t("缺少凭据", "Missing credentials"),
+  executable_missing: t("未找到程序", "Program not found"),
+  rate_limited: t("服务限流", "Rate limit reached"),
+  insufficient_quota: t("配额不足", "Insufficient quota"),
 };
 
 function rejected(step: CandidateStep) {
@@ -50,7 +51,8 @@ export function checkCandidatePages(first: Sequence, rows: ReturnType<typeof can
     if (!notice || seq === notice.admission_seq) continue;
     const prior = rows[i - 1];
     if (prior ? prior.run !== run || !prior.notice || !followsCandidate(prior.notice, notice)
-      : BigInt(notice.admission_seq) >= BigInt(first)) throw new Error("历史中的模板候选与调用不符。");
+      : BigInt(notice.admission_seq) >= BigInt(first)) throw new Error(t("历史中的模板候选与调用不符。",
+        "The profile candidate in history does not match this call."));
   }
 }
 
@@ -60,16 +62,17 @@ export function candidateNotice({ steps }: CandidateNotice) {
   const box = element("div", "", "candidate-notice");
   box.setAttribute("role", "note");
   box.classList.toggle("exhausted", exhausted);
-  box.append(element("strong", exhausted ? "模板候选已耗尽" : rejectedAt < 0 ? "模板初选" : "模板候选切换"));
+  box.append(element("strong", exhausted ? t("模板候选已耗尽", "No more profile candidates")
+    : rejectedAt < 0 ? t("模板初选", "Initial profile selection") : t("模板候选切换", "Profile candidate changed")));
   // Earlier decisions have their own physical records. Show only this transition.
   for (let i = Math.max(rejectedAt, 0); i < steps.length; i++) {
     const step = steps[i];
-    const action = step.reason === "selected" ? (rejectedAt < 0 ? "选用" : "改用")
-      : rejected(step) ? "被拒" : "跳过";
+    const action = step.reason === "selected" ? (rejectedAt < 0 ? t("选用", "Selected") : t("改用", "Switched to"))
+      : rejected(step) ? t("被拒", "Rejected") : t("跳过", "Skipped");
     const row = element("div", action + " #" + (i + 1) + " · " + step.driver + " · ");
     row.title = step.reason;
-    row.append(element("bdi", step.model), " · 强度 ", element("bdi", step.effort || "不传"));
-    if (step.reason === "duplicate") row.append(" · 与 #" + step.duplicate_of + " 重复");
+    row.append(element("bdi", step.model), t(" · 强度 ", " · Effort "), element("bdi", step.effort || t("不传", "Not sent")));
+    if (step.reason === "duplicate") row.append(t(` · 与 #${step.duplicate_of} 重复`, ` · Duplicate of #${step.duplicate_of}`));
     else if (step.reason !== "selected") row.append(" · " + reasons[step.reason]);
     box.append(row);
   }

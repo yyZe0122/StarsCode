@@ -1,3 +1,4 @@
+import { t, locale, localizePage } from "./i18n";
 import { createComposer } from "./composer";
 import { createControlCenter } from "./control-center";
 import { createInspector } from "./inspector";
@@ -16,56 +17,64 @@ import { createWorkflowProgress } from "./workflow-progress";
 import { createWorkflowStart } from "./workflow-start";
 import { createWorkspacePicker } from "./workspace-picker";
 
+localizePage();
+
 const labels: Record<ConnectionState["status"], string> = {
-  connecting: "正在连接",
-  connected: "已连接",
-  disconnected: "未连接",
-  closed: "连接已关闭",
+  connecting: t("正在连接", "Connecting"),
+  connected: t("已连接", "Connected"),
+  disconnected: t("未连接", "Disconnected"),
+  closed: t("连接已关闭", "Connection closed"),
 };
 
 const names: Record<Capability, string> = {
-  agent_profiles_manage: "管理恒星与行星模板",
-  agent_profiles_read: "读取恒星与行星模板",
-  agent_profiles_use: "恒星与行星预检、恒星选用",
-  profile_model_candidates: "恒星与行星首选、备用模型、推理强度与切换记录",
-  workflow_model_selection: "选择群星系统节点和本次主模型",
-  workflows_control: "群星系统挂起决策与失租裁决",
-  workflows_manage: "管理群星系统模板",
-  workflows_read: "读取群星系统模板",
-  workflows_run: "新建并运行群星系统",
-  workflows_use: "群星系统预检",
-  workflows_view: "查看和跟随群星进度",
-  config_catalog: "配置与模型目录",
-  config_manage: "配置管理",
-  model_rules: "管理与预览模型提示词",
-  provider_probe: "提供方实例检查",
-  provider_models_discover: "远端模型发现",
-  preset_models_discover: "预置提供方模型发现",
-  model_metadata_refresh: "公共模型限额刷新",
-  official_cli_check: "官方 CLI 版本检查",
-  official_local_auth: "官方程序本机登录",
-  official_models_discover: "查询本机官方程序的模型和推理强度",
-  model_fallback_notice: "查看 Claude 官方模型回退记录",
-  official_setup_check: "添加模型前检查本机程序和配置",
-  tree: "任务树",
-  root_view: "根线程首屏",
-  latest_root: "最近根线程",
-  list_roots: "根线程列表",
-  media_attachments: "上传图片、查询归属和发送附件",
-  media_video_input: "与 media_attachments 同时授权后支持短视频输入、种子和追问",
-  media_output: "图片生成与群星系统行星绘图",
-  media_read: "读取生成图和已授权的待审图片、视频",
-  media_export: "将生成图另存为工作区新文件",
-  workspace_diff: "只读查看项目的 Git 改动",
-  workspace_index: "项目与会话索引",
-  session_manage: "会话管理",
-  root_history: "根线程历史",
-  task_cancel: "取消单次子任务",
-  task_history: "任务历史与归档输入",
-  turn_selection: "轮次选择",
-  turn_effort: "本轮推理强度",
-  human_interactions: "审批与提问",
-  turn_handoff: "轮次交接",
+  agent_profiles_manage: t("管理恒星与行星模板", "Manage star and planet profiles"),
+  agent_profiles_read: t("读取恒星与行星模板", "Read star and planet profiles"),
+  agent_profiles_use: t("恒星与行星预检、恒星选用", "Check profiles and choose a star"),
+  profile_model_candidates: t("恒星与行星首选、备用模型、推理强度与切换记录",
+    "Primary and backup models, reasoning effort and model switches for stars and planets"),
+  workflow_model_selection: t("选择群星系统节点和本次主模型",
+    "Choose models for workflow nodes and a main model for this run"),
+  workflows_control: t("群星系统挂起决策与失租裁决", "Resolve paused workflows and lost leases"),
+  workflows_manage: t("管理群星系统模板", "Manage workflow templates"),
+  workflows_read: t("读取群星系统模板", "Read workflow templates"),
+  workflows_run: t("新建并运行群星系统", "Create and run workflows"),
+  workflows_use: t("群星系统预检", "Check workflows before running"),
+  workflows_view: t("查看和跟随群星进度", "View and follow workflow progress"),
+  config_catalog: t("配置与模型目录", "Configuration and model catalog"),
+  config_manage: t("配置管理", "Manage configuration"),
+  model_rules: t("管理与预览模型提示词", "Manage and preview model prompts"),
+  provider_probe: t("提供方实例检查", "Check provider instances"),
+  provider_models_discover: t("远端模型发现", "Discover remote models"),
+  preset_models_discover: t("预置提供方模型发现", "Discover models from preset providers"),
+  model_metadata_refresh: t("公共模型限额刷新", "Refresh public model limits"),
+  official_cli_check: t("官方 CLI 版本检查", "Check official CLI versions"),
+  official_local_auth: t("官方程序本机登录", "Use local sign-in for official programs"),
+  official_models_discover: t("查询本机官方程序的模型和推理强度",
+    "Query models and reasoning levels from local official programs"),
+  model_fallback_notice: t("查看 Claude 官方模型回退记录", "View official Claude model fallbacks"),
+  official_setup_check: t("添加模型前检查本机程序和配置",
+    "Check local programs and settings before adding a model"),
+  tree: t("任务树", "Task tree"),
+  root_view: t("根线程首屏", "Initial view of the root thread"),
+  latest_root: t("最近根线程", "Most recent root thread"),
+  list_roots: t("根线程列表", "List root threads"),
+  media_attachments: t("上传图片、查询归属和发送附件", "Upload images, check ownership and send attachments"),
+  media_video_input: t("与 media_attachments 同时授权后支持短视频输入、种子和追问",
+    "With media_attachments, use short videos for input, seeds and follow-ups"),
+  media_output: t("图片生成与群星系统行星绘图", "Generate images in chat and through workflow planets"),
+  media_read: t("读取生成图和已授权的待审图片、视频",
+    "Read generated images and authorized images and videos awaiting review"),
+  media_export: t("将生成图另存为工作区新文件", "Save a generated image as a new workspace file"),
+  workspace_diff: t("只读查看项目的 Git 改动", "View project Git changes (read-only)"),
+  workspace_index: t("项目与会话索引", "Project and conversation index"),
+  session_manage: t("会话管理", "Manage conversations"),
+  root_history: t("根线程历史", "Root thread history"),
+  task_cancel: t("取消单次子任务", "Cancel one subtask call"),
+  task_history: t("任务历史与归档输入", "Task history and archived inputs"),
+  turn_selection: t("轮次选择", "Turn selection"),
+  turn_effort: t("本轮推理强度", "Reasoning effort for this turn"),
+  human_interactions: t("审批与提问", "Approvals and questions"),
+  turn_handoff: t("轮次交接", "Turn handoff"),
 };
 
 function element<T extends HTMLElement = HTMLElement>(id: string) {
@@ -167,10 +176,26 @@ function openTree(id: string) {
   if (session.generation !== before) focusDraft();
 }
 
+const connectionHints = new Map([
+  ["not_running", t("请先启动本机 Core，再重新连接。", "Start the local Core, then reconnect.")],
+  ["startup_failed", t("本机 Core 启动失败，请核对桌面版与 Core 是否配套。",
+    "Couldn’t start the local Core. Check that the desktop app and Core are a matching pair.")],
+  ["invalid_config_directory", t("请核对本机配置目录和访问权限。", "Check the local configuration directory and permissions.")],
+  ["invalid_config", t("请核对本机配置文件和访问权限。", "Check the local configuration file and permissions.")],
+  ["identity_mismatch", t("无法核实本机 Core 身份。", "Couldn’t verify the local Core’s identity.")],
+  ["unsupported_command", t("本机 Core 不支持桌面端所需的协议或能力。",
+    "The local Core lacks a protocol version or capability required by the desktop app.")],
+  ["protocol_error", t("本机 Core 的响应未通过校验。", "The local Core’s response failed validation.")],
+  ["transport_error", t("与本机 Core 的通信中断。", "Communication with the local Core was interrupted.")],
+  ["core_closing", t("本机 Core 正在关闭。", "The local Core is shutting down.")],
+  ["closed", t("连接已关闭。", "Connection closed.")],
+]);
+
 function describeError({ code, detail, supported_major, request_id }: BridgeError) {
-  const hint = code === "not_running" ? "请先启动本机 Core，再重新连接。" : "";
-  const major = supported_major === undefined ? "" : `Core 支持的 IPC 主版本为 ${supported_major}。`;
-  return [hint || major, code, detail, request_id].filter(Boolean).join("\n");
+  const hint = supported_major === undefined
+    ? connectionHints.get(code) ?? t("无法连接本机 Core。", "Can’t connect to the local Core.")
+    : locale === "zh-CN" ? `Core 支持的 IPC 主版本为 ${supported_major}。` : `Core supports IPC major version ${supported_major}.`;
+  return [hint, code, detail, request_id].filter(Boolean).join("\n");
 }
 
 function renderConnection(state: ConnectionState) {
@@ -182,7 +207,7 @@ function renderConnection(state: ConnectionState) {
   element<HTMLButtonElement>("connection").disabled = state.status !== "connected";
   retry.hidden = state.status !== "disconnected";
   const error = state.status === "disconnected" && state.error;
-  message("problem", error ? describeError(error) : state.status === "disconnected" ? "已断开与本机 Core 的连接。" : "");
+  message("problem", error ? describeError(error) : state.status === "disconnected" ? t("已断开与本机 Core 的连接。", "Disconnected from the local Core.") : "");
   if (state.status !== "connected") {
     const details = element("details");
     if (details.matches(":popover-open")) details.hidePopover();
@@ -209,10 +234,12 @@ function renderNavigation() {
   current.textContent = name;
   project.title = workspace;
   project.hidden = !workspace;
-  project.setAttribute("aria-label", `切换工作区，当前为 ${workspace}`);
+  project.setAttribute("aria-label", (locale === "zh-CN"
+    ? `切换工作区，当前为 ${workspace}`
+    : `Switch workspace. Current workspace is ${workspace}`));
   const entry = session.sessions?.items.get(selectedTree);
-  const title = !selectedTree ? "新对话" : entry && "title" in entry ? entry.title : shortId(selectedTree);
-  element("title").textContent = workspace ? `${title} / ${name}` : "工作区";
+  const title = !selectedTree ? t("新对话", "New conversation") : entry && "title" in entry ? entry.title : shortId(selectedTree);
+  element("title").textContent = workspace ? `${title} / ${name}` : t("工作区", "Workspace");
   element("title").title = [workspace, selectedTree && title, selectedTree].filter(Boolean).join("\n");
   treeForm.querySelector("button")!.disabled = !ready;
   newThread.hidden = !workspace;
@@ -225,7 +252,7 @@ function renderNavigation() {
 }
 
 function showOpenAction() {
-  emptyAction.textContent = workspace.value.trim() && session.connection.status === "connected" ? "打开输入的路径" : "手动输入路径";
+  emptyAction.textContent = workspace.value.trim() && session.connection.status === "connected" ? t("打开输入的路径", "Open the entered path") : t("手动输入路径", "Enter path manually");
 }
 
 function renderEmpty() {
@@ -238,17 +265,18 @@ function renderEmpty() {
   emptyAction.hidden = selectedTree ? loading : !!session.workspace;
   emptyAction.disabled = !!session.workspace && session.connection.status !== "connected";
   if (selectedTree) {
-    title.textContent = loading ? "正在打开会话…" : "暂时无法读取会话";
+    title.textContent = loading ? t("正在打开会话…", "Opening conversation…") : t("暂时无法读取会话", "Can’t read this conversation right now");
     hint.textContent = selectedTree;
-    emptyAction.textContent = "重新打开会话";
+    emptyAction.textContent = t("重新打开会话", "Reopen conversation");
     emptyAction.onclick = () => openTree(selectedTree);
   } else if (session.workspace) {
-    title.textContent = "我们来做些什么？";
+    title.textContent = t("我们来做些什么？", "What would you like to do?");
     hint.textContent = projectName(session.workspace);
     hint.title = session.workspace;
   } else {
-    title.textContent = "从哪个项目开始？";
-    hint.textContent = "选择项目文件夹，开始新对话或继续上次的工作。";
+    title.textContent = t("从哪个项目开始？", "Which project would you like to open?");
+    hint.textContent = t("选择项目文件夹，开始新对话或继续上次的工作。",
+      "Select a project folder to start a conversation or pick up where you left off.");
     showOpenAction();
     emptyAction.onclick = () => {
       setNavigation(true);
@@ -264,8 +292,8 @@ function renderThread(root: RootView) {
     element("tree-id").textContent = root.tree_id;
     element("run-id").textContent = root.run_id;
   }
-  message("stream", session.connection.status !== "connected" ? "跟随已暂停"
-    : session.caughtUp ? "实时跟随任务状态" : session.loading || session.subscribed ? "正在同步…" : "未订阅");
+  message("stream", session.connection.status !== "connected" ? t("跟随已暂停", "Live updates paused")
+    : session.caughtUp ? t("实时跟随任务状态", "Following task status") : session.loading || session.subscribed ? t("正在同步…", "Syncing…") : t("未订阅", "Not subscribed"));
   showState(element("run-state"), root.state);
   if (root.selection !== previous?.selection || root.effort !== previous?.effort || root.effort_locked !== previous?.effort_locked) {
     const selection = root.selection;
@@ -273,14 +301,18 @@ function renderThread(root: RootView) {
     const active = element("active-model");
     const strength = root.effort ? " · " + root.effort : "";
     active.textContent = selection.model + strength;
-    active.title = `当前 · ${selection.driver} · ${selection.model}${strength} · 职责 ${selection.role}` + (root.effort_locked ? " · 强度已锁定" : "");
+    active.title = (locale === "zh-CN"
+      ? `当前 · ${selection.driver} · ${selection.model}${strength} · 职责 ${selection.role}`
+      : `Current · ${selection.driver} · ${selection.model}${strength} · Role ${selection.role}`) + (root.effort_locked ? t(" · 强度已锁定", " · Effort locked") : "");
     element("effective-mode").textContent = selection.effective_mode;
     element("selection").textContent =
-      `后端 ${selection.driver} · 生效模式 ${selection.effective_mode} · 职责 ${selection.role}`;
+      (locale === "zh-CN"
+        ? `后端 ${selection.driver} · 生效模式 ${selection.effective_mode} · 职责 ${selection.role}`
+        : `Backend ${selection.driver} · Effective mode ${selection.effective_mode} · Role ${selection.role}`);
     element("provider").textContent = selection.provider;
     element("mode").textContent = selection.requested_mode;
     element("permission").textContent = String(selection.effective_permission);
-    element("backend").textContent = selection.backend_ref ?? "无";
+    element("backend").textContent = selection.backend_ref ?? t("无", "None");
   }
   renderTree(root, previous);
 }

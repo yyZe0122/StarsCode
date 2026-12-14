@@ -1,3 +1,4 @@
+import { t } from "./i18n";
 import { delete_root, root_view } from "./bridge";
 import { matches, type SessionTarget, type ThreadSession } from "./session";
 import { element } from "./turn";
@@ -17,13 +18,16 @@ interface Receipt {
 function failure(error: unknown, cleanup: boolean) {
   const problem = error as BridgeError | null;
   const id = problem?.request_id;
-  const request = typeof id === "string" && /^[A-Za-z0-9_.:-]{1,64}$/.test(id) ? ` 请求 ID ${id}` : "";
-  if (problem?.code === "delete_incomplete") return "会话已移出，清理未完成。" + request;
-  if (cleanup) return "会话已移出，继续清理的结果未知。请先在其他端核实。" + request;
-  if (problem?.code === "run_busy") return "会话忙碌，未删除。请等待轮次结束后核实。" + request;
-  if (problem?.code === "head_conflict") return "会话已有变更，未删除。请重新核实。" + request;
-  if (problem?.code === "not_found") return "未找到会话，无法确认删除结果。请先核实。" + request;
-  return "删除结果未知，核实前勿重复提交。" + request;
+  const request = typeof id === "string" && /^[A-Za-z0-9_.:-]{1,64}$/.test(id) ? t(` 请求 ID ${id}`, ` Request ID ${id}`) : "";
+  if (problem?.code === "delete_incomplete") return t("会话已移出，清理未完成。", "Conversation removed. Cleanup incomplete.") + request;
+  if (cleanup) return t("会话已移出，继续清理的结果未知。请先在其他端核实。",
+    "Conversation removed. Further cleanup result unknown. Verify in another client first.") + request;
+  if (problem?.code === "run_busy") return t("会话忙碌，未删除。请等待轮次结束后核实。",
+    "Conversation busy. Nothing was deleted. Check again after the turn ends.") + request;
+  if (problem?.code === "head_conflict") return t("会话已有变更，未删除。请重新核实。", "Conversation changed. Nothing was deleted. Check again.") + request;
+  if (problem?.code === "not_found") return t("未找到会话，无法确认删除结果。请先核实。",
+    "Conversation not found. Could not confirm deletion. Verify first.") + request;
+  return t("删除结果未知，核实前勿重复提交。", "Deletion result unknown. Verify before trying again.") + request;
 }
 
 export function createSessionDelete(session: ThreadSession, notice: (params: DeleteRootParams, message?: string) => void) {
@@ -32,14 +36,16 @@ export function createSessionDelete(session: ThreadSession, notice: (params: Del
   heading.id = "delete-heading";
   dialog.setAttribute("aria-labelledby", heading.id);
   const identity = element("dl", "", "fields");
-  const scope = element("p", "永久删除整棵会话树（含所有轮次和子任务）、归档输入、私有媒体副本和独占的 Native 会话，并清除此树在本窗口的草稿。");
-  const keep = element("p", "保留已导出的文件、官方后端会话、worktree 工作副本及 Git 登记。");
+  const scope = element("p", t("永久删除整棵会话树（含所有轮次和子任务）、归档输入、私有媒体副本和独占的 Native 会话，并清除此树在本窗口的草稿。",
+    "Permanently deletes the entire conversation tree, including every turn and subtask, archived input, private media copies and dedicated Native sessions. Also clears this tree's drafts in this window."));
+  const keep = element("p", t("保留已导出的文件、官方后端会话、worktree 工作副本及 Git 登记。",
+    "Exported files, official driver sessions, worktree copies and Git registrations are kept."));
   const acknowledge = element("input");
   acknowledge.type = "checkbox";
   const warning = element("span");
   const label = element("label");
   label.append(acknowledge, warning);
-  const cancel = element("button", "取消");
+  const cancel = element("button", t("取消", "Cancel"));
   cancel.autofocus = true;
   const submit = element("button", "", "danger");
   const buttons = element("div", "", "line");
@@ -78,17 +84,18 @@ export function createSessionDelete(session: ThreadSession, notice: (params: Del
     target = current;
     const { workspace, tree_id, base_head_seq } = current;
     const cleanup = session.isRemoved(tree_id);
-    heading.textContent = cleanup ? "继续清理已移出的会话？" : "永久删除此会话？";
-    identity.replaceChildren(element("dt", "项目"), element("dd", workspace));
-    if (title) identity.append(element("dt", "会话"), element("dd", title));
-    identity.append(element("dt", "树 ID"), element("dd", tree_id),
-      element("dt", "基准树头"), element("dd", "#" + base_head_seq));
+    heading.textContent = cleanup ? t("继续清理已移出的会话？", "Continue cleaning up the removed conversation?") : t("永久删除此会话？", "Permanently delete this conversation?");
+    identity.replaceChildren(element("dt", t("项目", "Project")), element("dd", workspace));
+    if (title) identity.append(element("dt", t("会话", "Conversation")), element("dd", title));
+    identity.append(element("dt", t("树 ID", "Tree ID")), element("dd", tree_id),
+      element("dt", t("基准树头", "Base tree head")), element("dd", "#" + base_head_seq));
     const previous = receipts.get(tree_id);
-    if (previous) identity.append(element("dt", "上次结果"), element("dd", previous.message));
-    warning.textContent = previous?.state === "verify" ? "我已在其他端核实仍需清理，了解此操作不可撤销。"
-      : "我已核对项目和会话，了解此操作不可撤销。";
+    if (previous) identity.append(element("dt", t("上次结果", "Last result")), element("dd", previous.message));
+    warning.textContent = previous?.state === "verify" ? t("我已在其他端核实仍需清理，了解此操作不可撤销。",
+      "I verified in another client that cleanup is still needed and understand this cannot be undone.")
+      : t("我已核对项目和会话，了解此操作不可撤销。", "I checked the project and conversation and understand this cannot be undone.");
     acknowledge.checked = false;
-    submit.textContent = cleanup ? "确认继续清理" : "确认永久删除";
+    submit.textContent = cleanup ? t("确认继续清理", "Confirm cleanup") : t("确认永久删除", "Delete permanently");
     submit.disabled = true;
     dialog.showModal();
     dialog.scrollTop = 0;
@@ -112,18 +119,19 @@ export function createSessionDelete(session: ThreadSession, notice: (params: Del
         continue;
       }
       const check = review?.receipt === receipt ? review : undefined;
-      const attempt = receipt.cleanupNotSubmitted ? "本次继续清理未提交。" : "";
-      const status = `${attempt}${message} 树 ID ${params.tree_id} · 基准 #${params.base_head_seq}${check?.hint ?? ""}`;
+      const attempt = receipt.cleanupNotSubmitted ? t("本次继续清理未提交。", "Further cleanup was not submitted. ") : "";
+      const status = t(`${attempt}${message} 树 ID ${params.tree_id} · 基准 #${params.base_head_seq}${check?.hint ?? ""}`,
+        `${attempt}${message} Tree ID ${params.tree_id} · Base #${params.base_head_seq}${check?.hint ?? ""}`);
       if (text.textContent !== status) text.textContent = status;
       row.dataset.kind = state === "done" ? "saved" : state;
       action.hidden = state === "pending";
       action.disabled = state !== "done" && (connection.status !== "connected"
         || (cleanup && !connection.negotiated.capabilities.includes("session_manage")));
-      action.title = action.disabled ? "请先连接支持此操作的本机 Core。" : "";
+      action.title = action.disabled ? t("请先连接支持此操作的本机 Core。", "Connect to a local Core that supports this action first.") : "";
       action.setAttribute("aria-disabled", String(action.disabled || check?.state === "checking"));
-      const caption = state === "done" ? "关闭"
-        : cleanup ? (state === "verify" ? "核实清理…" : "继续清理…")
-        : check?.state === "checked" ? "已核实，恢复操作" : check?.state === "checking" ? "核实中…" : "核实会话";
+      const caption = state === "done" ? t("关闭", "Close")
+        : cleanup ? (state === "verify" ? t("核实清理…", "Verify cleanup…") : t("继续清理…", "Continue cleanup…"))
+        : check?.state === "checked" ? t("已核实，恢复操作", "Verified, resume actions") : check?.state === "checking" ? t("核实中…", "Checking…") : t("核实会话", "Check conversation");
       if (action.textContent !== caption) action.textContent = caption;
     }
   }
@@ -174,12 +182,14 @@ export function createSessionDelete(session: ThreadSession, notice: (params: Del
       const verified = view.tree_id === tree_id && view.state !== "running" && BigInt(view.head_seq) >= BigInt(base_head_seq)
         && (!session.selectedTree || (session.caughtUp && view.head_seq === session.root?.head_seq));
       check.state = verified ? "checked" : "failed";
-      check.hint = verified ? ` 会话仍在，当前空闲，树头 #${view.head_seq}。恢复操作不会重发。`
-        : " 请等待同步或重新打开会话后核实。";
+      check.hint = verified ? t(` 会话仍在，当前空闲，树头 #${view.head_seq}。恢复操作不会重发。`,
+        ` Conversation still present and idle. Tree head #${view.head_seq}. Resuming will not resubmit the request.`)
+        : t(" 请等待同步或重新打开会话后核实。", " Wait for sync or reopen the conversation to check.");
     } catch {
       if (review !== check) return;
       check.state = "failed";
-      check.hint = " 无法核实，请在其他端确认。列表缺项不能证明删除成功。";
+      check.hint = t(" 无法核实，请在其他端确认。列表缺项不能证明删除成功。",
+        " Could not verify. Check another client. Absence from the list does not prove deletion.");
     }
     update();
   }
@@ -202,7 +212,7 @@ export function createSessionDelete(session: ThreadSession, notice: (params: Del
     const { state, message } = receipt;
     receipt.cleanupNotSubmitted = false;
     receipt.state = "pending";
-    receipt.message = cleanup ? "正在继续清理…" : "正在等待删除回执…";
+    receipt.message = cleanup ? t("正在继续清理…", "Continuing cleanup…") : t("正在等待删除回执…", "Waiting for deletion receipt…");
     close();
     if (cleanup) update();
     else {
@@ -215,7 +225,7 @@ export function createSessionDelete(session: ThreadSession, notice: (params: Del
         current: () => receipts.get(tree_id) === receipt && receipt.state === "pending" && valid(confirmed, receipt),
       });
       receipt.state = "done";
-      receipt.message = "会话已永久删除。";
+      receipt.message = t("会话已永久删除。", "Conversation permanently deleted.");
     } catch (error) {
       if ((error as BridgeError | null)?.code === "write_not_submitted") {
         if (cleanup) {
@@ -227,7 +237,8 @@ export function createSessionDelete(session: ThreadSession, notice: (params: Del
         } else {
           receipts.delete(tree_id);
           receipt.row.remove();
-          notice(receipt.params, "本次删除未提交，请核对连接和当前会话后重新确认。");
+          notice(receipt.params, t("本次删除未提交，请核对连接和当前会话后重新确认。",
+            "Deletion not submitted. Check the connection and current conversation before confirming again."));
           session.blockForDelete(tree_id, false);
         }
         return;

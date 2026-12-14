@@ -1,3 +1,4 @@
+import { t, locale } from "./i18n";
 import { workflow_decide, workflow_resolve_run } from "./bridge";
 import type { ThreadSession } from "./session";
 import { element, modelHint } from "./turn";
@@ -31,37 +32,45 @@ const uncertain = new Set(["run_unresolved", "storage_error", "receipt_too_large
 
 function describe(params: Control) {
   if ("state" in params) {
-    const state = params.state === "failed" ? "失败" : "取消";
-    return "裁决为" + state + (params.terminate ? "并终止实例" : "，进入新决策");
+    const state = params.state === "failed" ? t("失败", "failed") : t("取消", "canceled");
+    return t("裁决为", "Mark as ") + state + (params.terminate ? t("并终止实例", " and terminate the instance") : t("，进入新决策", " and request another decision"));
   }
-  if (params.action === "continue") return "继续";
-  if (params.action === "terminate") return "终止实例";
+  if (params.action === "continue") return t("继续", "Continue");
+  if (params.action === "terminate") return t("终止实例", "Terminate instance");
   if (params.action === "redirect") {
     const a = params.args;
-    return a.node_id ? "重定向到节点 " + a.node_id : `重定向到返工边 ${a.edge_id} · 审阅 #${a.review_seq}`;
+    return a.node_id ? t("重定向到节点 ", "Redirect to node ") + a.node_id : (locale === "zh-CN"
+      ? `重定向到返工边 ${a.edge_id} · 审阅 #${a.review_seq}`
+      : `Redirect to rework edge ${a.edge_id} · Review #${a.review_seq}`);
   }
   const a = params.args;
   const changes: string[] = [];
-  if (a.max_total_attempts) changes.push("总尝试上限 " + a.max_total_attempts);
-  for (const [id, n] of Object.entries(a.max_retries ?? {})) changes.push(`${id} 重试上限 ${n}`);
-  for (const [id, n] of Object.entries(a.max_reworks ?? {})) changes.push(`${id} 返工上限 ${n}`);
-  if (a.node_id) changes.push("目标节点 " + a.node_id);
-  if (a.model) changes.push("模型 " + a.model);
-  if (a.input) changes.push(`使用上方输入（${new TextEncoder().encode(a.input).length} 字节）`);
-  return "改参后继续\n" + changes.join("\n");
+  if (a.max_total_attempts) changes.push(t("总尝试上限 ", "Total attempt limit ") + a.max_total_attempts.toLocaleString(locale));
+  for (const [id, n] of Object.entries(a.max_retries ?? {})) changes.push((locale === "zh-CN" ? `${id} 重试上限 ${n}` : `${id} · Retry limit ${n}`));
+  for (const [id, n] of Object.entries(a.max_reworks ?? {})) changes.push((locale === "zh-CN" ? `${id} 返工上限 ${n}` : `${id} · Rework limit ${n}`));
+  if (a.node_id) changes.push(t("目标节点 ", "Target node ") + a.node_id);
+  if (a.model) changes.push(t("模型 ", "Model ") + a.model);
+  if (a.input) {
+    const bytes = new TextEncoder().encode(a.input).length.toLocaleString(locale);
+    changes.push(locale === "zh-CN" ? `使用上方输入（${bytes} 字节）` : `Use the input above (${bytes} bytes)`);
+  }
+  return t("改参后继续\n", "Apply changes and continue\n") + changes.join("\n");
 }
 
 function identity(r: Receipt) {
-  return [r.workspace, "树 " + r.tree, "原轮 " + r.run, "待项 " + r.pending, "图版本 #" + r.seq].join("\n");
+  return [r.workspace, t("树 ", "Tree ") + r.tree, t("原轮 ", "Original turn ") + r.run, t("待项 ", "Pending item ") + r.pending, t("图版本 #", "Graph version #") + r.seq].join("\n");
 }
 
 function message(r: Receipt) {
-  if (r.status === "sending") return "正在等待回执，请勿重复提交。";
-  if (r.status === "accepted") return "已收到成功回执，以最新执行图为准。";
-  if (r.status === "unknown") return "结果未知。请核实原项目进度或其他端的结果。待项消失不能证明本窗口提交成功。";
-  if (r.status === "conflict") return "决策冲突。请重新核实待项、额度和可执行的下一步。";
-  return r.error?.code === "write_not_submitted" ? "未提交。请核对连接、目标及参数后重试。"
-    : modelHint(r.error?.code) || "Core 拒绝了本次操作。";
+  if (r.status === "sending") return t("正在等待回执，请勿重复提交。", "Waiting for confirmation. Do not resubmit.");
+  if (r.status === "accepted") return t("已收到成功回执，以最新执行图为准。", "Request accepted. Check the latest execution graph for the current state.");
+  if (r.status === "unknown") return t("结果未知。请核实原项目进度或其他端的结果。待项消失不能证明本窗口提交成功。",
+    "Outcome unknown. Check progress in the original project or on another client. A missing item does not prove this window’s submission succeeded.");
+  if (r.status === "conflict") return t("决策冲突。请重新核实待项、额度和可执行的下一步。",
+    "Decision conflict. Recheck the pending item, limits and available next steps.");
+  return r.error?.code === "write_not_submitted" ? t("未提交。请核对连接、目标及参数后重试。",
+    "Nothing was submitted. Check the connection, target and parameters before retrying.")
+    : modelHint(r.error?.code) || t("Core 拒绝了本次操作。", "Core rejected this action.");
 }
 
 export function createWorkflowControls(session: ThreadSession) {
@@ -94,10 +103,10 @@ export function createWorkflowControls(session: ThreadSession) {
     if (!record) return;
     const unknown = record.status === "unknown";
     feedback.className = record.status === "accepted" ? "control-success" : "control-warning";
-    feedback.append(element("strong", record.operation + " · 图版本 #" + record.seq), element("p", message(record)));
+    feedback.append(element("strong", record.operation + t(" · 图版本 #", " · Graph version #") + record.seq), element("p", message(record)));
     if (record.error) {
       feedback.append(element("code", record.error.code));
-      if (record.error.request_id) feedback.append(element("code", "请求 ID " + record.error.request_id));
+      if (record.error.request_id) feedback.append(element("code", t("请求 ID ", "Request ID ") + record.error.request_id));
     }
     if (unknown) feedback.append(element("p", identity(record)));
     // A local receipt remains readable without a live graph. Only a verified
@@ -108,7 +117,7 @@ export function createWorkflowControls(session: ThreadSession) {
     form.disabled = record.status === "sending" || unknown || (record.status === "conflict" && stale)
       || (record.status === "accepted" && record.pending === view.pending?.pending_id);
     if (unknown || (form.disabled && record.status !== "sending")) {
-      const verify = element("button", unknown && !stale ? "已核实原请求，解除锁定" : "重新核实进度");
+      const verify = element("button", unknown && !stale ? t("已核实原请求，解除锁定", "I verified the original request · Unlock") : t("重新核实进度", "Recheck progress"));
       verify.onclick = () => {
         if (active !== panel || !authorized(panel) || record !== receipts.get(view.tree_id)) return;
         if (!unknown || stale) return panel.refresh();
@@ -162,7 +171,7 @@ export function createWorkflowControls(session: ThreadSession) {
       return root?.tree_id === tree_id && root.run_id === pending.run_id && root.selection.driver === "native";
     };
     const editor = pending.kind === "needs_decision" ? decisionEditor(view, pending, native) : resolutionEditor(view);
-    const check = element("button", "核对操作");
+    const check = element("button", t("核对操作", "Review action"));
     const preview = element("div", "", "control-preview");
     preview.setAttribute("role", "status");
     form.append(editor.body, check, preview);
@@ -189,7 +198,7 @@ export function createWorkflowControls(session: ThreadSession) {
       const record: Receipt = {
         workspace, tree: tree_id, run: pending.run_id, pending: pending.pending_id, seq: state_seq, status: "sending",
         operation: "action" in choice ? decisionLabels[choice.action]
-          : choice.terminate ? "裁决并终止实例" : "裁决原轮",
+          : choice.terminate ? t("裁决并终止实例", "Resolve and terminate instance") : t("裁决原轮", "Resolve original turn"),
       };
       const current = () => active === panel && authorized(panel) && generation === session.generation && editId === revision
         && view.workspace === workspace && view.tree_id === tree_id && view.pending === pending
@@ -197,9 +206,9 @@ export function createWorkflowControls(session: ThreadSession) {
         && view.state_seq === record.seq && JSON.stringify(editor.read()) === frozen
         && ("action" in choice ? pending.kind === "needs_decision" && pending.actions.includes(choice.action)
           : pending.kind === "lost_run" && view.state.run_id === record.run && pending.actions[0] === "resolve_run");
-      const back = element("button", "返回修改");
+      const back = element("button", t("返回修改", "Back to editing"));
       const terminate = "action" in choice ? choice.action === "terminate" : choice.terminate;
-      const confirm = element("button", "确认" + record.operation, terminate ? "control-danger" : "primary");
+      const confirm = element("button", t("确认", "Confirm · ") + record.operation, terminate ? "control-danger" : "primary");
       check.hidden = true;
       preview.append(element("p", identity(record)), element("p", describe(params)), back, confirm);
       back.onclick = () => {
@@ -210,7 +219,7 @@ export function createWorkflowControls(session: ThreadSession) {
         if (form.disabled || active !== panel) return;
         if (!current()) {
           invalidate();
-          preview.append(element("p", "条件已变化，请重新核对。", "control-warning"));
+          preview.append(element("p", t("条件已变化，请重新核对。", "Conditions changed. Review the action again."), "control-warning"));
           return;
         }
         confirm.disabled = true;

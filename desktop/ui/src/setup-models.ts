@@ -1,3 +1,4 @@
+import { t, locale } from "./i18n";
 import { preset_models_discover } from "./bridge";
 import { localModels, officialProducts, presets, type OfficialProduct } from "./model-presets";
 import { modelLabel, officialRows } from "./official-list";
@@ -15,7 +16,7 @@ export function setupModels(
 ) {
   const password = form.querySelector<HTMLInputElement>("#setup-password")!;
   const choices = form.querySelector<HTMLSelectElement>("#setup-models")!;
-  const manual = new Option("手填模型名…", "");
+  const manual = new Option(t("手填模型名…", "Enter a model name…"), "");
   const field = form.querySelector<HTMLInputElement>("#setup-model")!;
   const list = form.querySelector<HTMLElement>("#setup-live-models")!;
   const title = form.querySelector<HTMLElement>("#setup-manual-title")!;
@@ -71,7 +72,7 @@ export function setupModels(
         radio.checked = field.value === model.id;
         radio.oninput = () => select(model.id);
         radios.set(model.id, radio);
-        return modelLabel(model, radio, items.has(model.id) ? "官方发现" : efforts.has(model.id) ? "草稿" : "离线建议");
+        return modelLabel(model, radio, items.has(model.id) ? t("官方发现", "Discovered by program") : efforts.has(model.id) ? t("草稿", "Draft") : t("离线建议", "Offline suggestion"));
       },
       change(id, effort) {
         if (effort) efforts.set(id, effort);
@@ -87,8 +88,8 @@ export function setupModels(
     const handwritten = !reset && manualEntry();
     const local = product ? localModels(product) : [];
     const official = product && Object.hasOwn(officialProducts, product);
-    const source = official ? "官方 CLI 文档示例" : "内置目录";
-    choices.replaceChildren(new Option("请选择模型", ""));
+    const source = official ? t("官方 CLI 文档示例", "Official CLI documentation examples") : t("内置目录", "Built-in catalog");
+    choices.replaceChildren(new Option(t("请选择模型", "Select a model"), ""));
     function group(title: string, values: readonly string[]) {
       if (!values.length) return;
       const node = element("optgroup");
@@ -96,16 +97,18 @@ export function setupModels(
       for (const id of values) node.append(new Option(id, id));
       choices.append(node);
     }
-    group("账号发现", ids);
-    group("离线建议 · " + source, local.filter(id => !ids.includes(id)));
+    group(t("账号发现", "Found for account"), ids);
+    group(t("离线建议 · ", "Offline suggestions · ") + source, local.filter(id => !ids.includes(id)));
     choices.add(manual);
     choices.value = previous;
     if (handwritten || choices.selectedIndex < 0 || choices.length === 2) {
       if (previous) field.value = previous;
       manual.selected = true;
     }
-    hint.textContent = official ? "离线建议来自官方文档，不代表账号权限。"
-      : local.length ? "离线建议来自内置目录。列表不代表账号权限、模型能力或限额。" : "";
+    hint.textContent = official ? t("离线建议来自官方文档，不代表账号权限。",
+      "Suggestions come from official documentation and don’t guarantee account access.")
+      : local.length ? t("离线建议来自内置目录。列表不代表账号权限、模型能力或限额。",
+        "Offline suggestions come from the built-in catalog. The list doesn’t guarantee account access, model capabilities or limits.") : "";
     sync();
   }
 
@@ -129,10 +132,11 @@ export function setupModels(
     list.replaceChildren();
     list.hidden = next !== "codex" && next !== "claude" && next !== "antigravity";
     choices.closest("label")!.hidden = !list.hidden;
-    title.textContent = list.hidden ? "手填模型名" : "模型 ID · 可手填";
+    title.textContent = list.hidden ? t("手填模型名", "Enter model name") : t("模型 ID · 可手填", "Model ID · Manual entry allowed");
     if (!list.hidden) {
       choices.replaceChildren();
-      hint.textContent = "选择一项或手填。离线建议来自官方文档，实际权限以运行时为准。";
+      hint.textContent = t("选择一项或手填。离线建议来自官方文档，实际权限以运行时为准。",
+        "Select a model or enter one. Offline suggestions come from official documentation. Actual access is determined at runtime.");
       official([]);
       sync();
       return;
@@ -149,33 +153,36 @@ export function setupModels(
     const ack = connection();
     if (!ack || !preset || pending || attempted || !password.value || !form.isConnected || form.hidden || document.hidden) return;
     if (!validSecret(password.value)) {
-      password.setCustomValidity("请输入单行密钥，不含首尾空白、控制字符或引用。");
+      password.setCustomValidity(t("请输入单行密钥，不含首尾空白、控制字符或引用。",
+        "Enter a single-line key without surrounding whitespace, control characters or references."));
       password.reportValidity();
       return;
     }
     attempted = true;
     if (!ack.capabilities.includes("preset_models_discover")) {
-      status.textContent = "本次连接不支持保存前查询，可选离线建议。";
+      status.textContent = t("本次连接不支持保存前查询，可选离线建议。",
+        "This connection can’t query before saving. Choose an offline suggestion.");
       return;
     }
     const controller = new AbortController();
     pending = controller;
     const current = () => pending === controller && connection() === ack && !document.hidden && !form.hidden && form.isConnected;
     retry.hidden = true;
-    retry.textContent = "重新获取模型";
+    retry.textContent = t("重新获取模型", "Fetch models again");
     cancel.hidden = false;
     status.classList.remove("warning");
-    status.textContent = "正在从 " + presets[preset].baseURL + " 获取账号模型…";
+    const url = presets[preset].baseURL;
+    status.textContent = locale === "zh-CN" ? `正在从 ${url} 获取账号模型…` : `Fetching account models from ${url}…`;
     try {
       const report = await preset_models_discover({ ack, current, signal: controller.signal,
         params: { preset_id: preset, api_key: password.value, timeout_ms: 5000 } });
       if (!current()) return;
-      status.textContent = "远端账号 · " + discoverySummary(report);
+      status.textContent = t("远端账号 · ", "Remote account · ") + discoverySummary(report);
       populate(report.ids);
     } catch (error) {
       if (!current()) return;
       status.classList.add("warning");
-      status.textContent = inspectionProblem(error) + "。可选离线建议。";
+      status.textContent = inspectionProblem(error) + t("。可选离线建议。", ". You can choose an offline suggestion.");
     } finally {
       if (current()) {
         pending = undefined;
@@ -191,7 +198,7 @@ export function setupModels(
     }
     password.setCustomValidity("");
     retry.hidden = !preset || !password.value || !connection()?.capabilities.includes("preset_models_discover");
-    retry.textContent = "获取账号模型";
+    retry.textContent = t("获取账号模型", "Fetch account models");
     changed();
   };
   password.onpaste = password.ondrop = (event: ClipboardEvent | DragEvent) => {
@@ -200,7 +207,7 @@ export function setupModels(
     if (text && !/[\r\n\0]/.test(text)) return;
     event.preventDefault();
     clear();
-    password.setCustomValidity("请重新输入单行密钥。");
+    password.setCustomValidity(t("请重新输入单行密钥。", "Reenter the key on a single line."));
     password.reportValidity();
   };
   password.onkeydown = event => {
@@ -219,7 +226,7 @@ export function setupModels(
   function cancelDiscovery() {
     invalidate();
     attempted = true;
-    status.textContent = "已取消，可选离线建议。";
+    status.textContent = t("已取消，可选离线建议。", "Canceled. You can choose an offline suggestion.");
     retry.hidden = false;
     if (!document.hidden) retry.focus();
   }

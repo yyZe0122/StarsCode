@@ -1,3 +1,4 @@
+import { t } from "./i18n";
 import type { CoreId, RequestId, Sequence } from "./types";
 import type { ProfileKind, ProfileModality, ProfileMode, ProfileRef, ProfileWorktree } from "./profile-types";
 import type { WorkflowId, WorkflowLimits, WorkflowPort, WorkflowTrigger } from "./workflow-types";
@@ -116,15 +117,17 @@ export interface WorkflowEdgeState {
 }
 
 export const workflowResumeRejections = {
-  session_connection_changed: "原连接已删除，或服务地址、实际模型、认证范围已变化",
-  config_error: "配置检查未通过，请核对连接、密钥和已启用的功能",
-  credential_unavailable: "原连接的凭据不可用",
-  model_unavailable: "原模型不可用，请核对模型和凭据",
-  unknown_provider: "未找到原连接",
-  unknown_model: "未找到原模型",
-  unknown_role: "未找到原任务职责",
-  permission_unsupported: "当前权限设置无法满足群星系统要求",
-  step_limit_unsupported: "后端不支持当前步数上限",
+  session_connection_changed: t("原连接已删除，或服务地址、实际模型、认证范围已变化",
+    "The original connection was removed, or the endpoint, actual model or authentication scope changed"),
+  config_error: t("配置检查未通过，请核对连接、密钥和已启用的功能",
+    "Configuration check failed. Check the connection, keys and enabled features"),
+  credential_unavailable: t("原连接的凭据不可用", "Credentials for the original connection are unavailable"),
+  model_unavailable: t("原模型不可用，请核对模型和凭据", "The original model is unavailable. Check the model and credentials"),
+  unknown_provider: t("未找到原连接", "Original connection not found"),
+  unknown_model: t("未找到原模型", "Original model not found"),
+  unknown_role: t("未找到原任务职责", "Original task role not found"),
+  permission_unsupported: t("当前权限设置无法满足群星系统要求", "Current permissions do not meet the workflow requirements"),
+  step_limit_unsupported: t("后端不支持当前步数上限", "The driver does not support the current step limit"),
 };
 
 export type WorkflowDecisionReason = keyof typeof workflowResumeRejections | "total_attempts_exhausted" | "node_retries_exhausted"

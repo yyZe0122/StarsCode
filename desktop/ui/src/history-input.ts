@@ -1,3 +1,4 @@
+import { t, locale } from "./i18n";
 import { history_input_read } from "./bridge";
 import type { RunStart } from "./history";
 import type { ConnectionState, HistoryInputReadParams, RootHistoryRecord, RootViewParams, Sequence } from "./types";
@@ -17,7 +18,7 @@ export async function readText(target: Omit<HistoryInputReadParams, "offset">, b
     if (!current()) return;
     const size = encoder.encode(text).byteLength;
     if (!size || size > chunkLimit || next_offset !== offset + size || next_offset > bytes
-      || eof !== (next_offset === bytes)) throw new Error("输入分片与归档长度不符。");
+      || eof !== (next_offset === bytes)) throw new Error(t("输入分片与归档长度不符。", "Input chunk does not match the archived length."));
     parts.push(text);
     if (eof) return parts.join("");
     offset = next_offset;
@@ -27,7 +28,7 @@ export async function readText(target: Omit<HistoryInputReadParams, "offset">, b
 function message(text: string, note = false) {
   const row = document.createElement("p");
   row.className = note ? "output-user output-input-note" : "output-user";
-  row.setAttribute("aria-label", "用户输入");
+  row.setAttribute("aria-label", t("用户输入", "User input"));
   row.textContent = text;
   return row;
 }
@@ -55,14 +56,14 @@ export class InputMessages {
 
   render(row: RunStart) {
     const { input, run_id, seq } = row;
-    if (!input) return message(this.failed.has(row) ? "用户输入读取失败" : "正在读取用户输入…", true);
+    if (!input) return message(this.failed.has(row) ? t("用户输入读取失败", "Could not load user input") : t("正在读取用户输入…", "Loading user input…"), true);
     if (input.state !== "recorded") {
-      return message(input.state === "withheld" ? "用户输入受限" : "本轮未记录用户输入", true);
+      return message(input.state === "withheld" ? t("用户输入受限", "User input restricted") : t("本轮未记录用户输入", "No user input recorded for this turn"), true);
     }
     const { bytes, text } = input;
     if (!Number.isInteger(bytes) || bytes < 1 || bytes > inputLimit
       || (bytes <= inlineLimit ? text === undefined || encoder.encode(text).byteLength !== bytes : text !== undefined)) {
-      return message("用户输入校验失败", true);
+      return message(t("用户输入校验失败", "Could not verify user input"), true);
     }
     if (text !== undefined) return message(text);
     const existing = this.disclosures.get(row);
@@ -76,7 +77,8 @@ export class InputMessages {
     const fold = document.createElement("details");
     fold.className = "output-user";
     const summary = document.createElement("summary");
-    summary.textContent = `用户输入 · ${bytes.toLocaleString("zh-CN")} 字节`;
+    const size = bytes.toLocaleString(locale);
+    summary.textContent = t(`用户输入 · ${size} 字节`, `User input · ${size} bytes`);
     const body = document.createElement("p");
     fold.append(summary, body);
     this.disclosures.set(row, fold);
@@ -86,12 +88,13 @@ export class InputMessages {
       const current = () => request === id && fold.isConnected && fold.open;
       body.textContent = "";
       if (!current()) return;
-      body.textContent = "正在读取…";
+      body.textContent = t("正在读取…", "Loading…");
       try {
         const full = await readText(target, bytes, current);
         if (full !== undefined && current()) this.resize(() => { body.textContent = full; });
       } catch {
-        if (current()) this.resize(() => { body.textContent = "用户输入读取失败，请收起后重新展开。"; });
+        if (current()) this.resize(() => { body.textContent = t("用户输入读取失败，请收起后重新展开。",
+          "Could not load user input. Collapse and reopen to try again."); });
       }
     };
     return fold;

@@ -1,3 +1,4 @@
+import { t } from "./i18n";
 import { invalid, officialModelError } from "./first-setup";
 import { localModels, productFor } from "./model-presets";
 import { canDiscover, discoveredEfforts, localProduct, officialDiscovery } from "./official-discovery";
@@ -8,7 +9,7 @@ import type { ConfigOperation, ConfigView, Negotiated, OfficialModel, OfficialPr
 
 export function createOfficialModels(provider: ProviderView, view: ConfigView,
   connection: () => Negotiated | undefined, requested = "") {
-  const form = editorForm("官方模型目录", provider.id);
+  const form = editorForm(t("官方模型目录", "Official model catalog"), provider.id);
   const { fields } = form;
   // The paged catalog includes bindings. Only the selected config_get view
   // describes the full, ordered list this patch may replace.
@@ -21,16 +22,18 @@ export function createOfficialModels(provider: ProviderView, view: ConfigView,
   const checked = new Set(saved);
   const original = new Map(Object.entries(provider.model_efforts ?? {}));
   const efforts = new Map(original);
-  const custom = input("", "可含斜线，如 vendor/model");
+  const custom = input("", t("可含斜线，如 vendor/model", "Slashes allowed, e.g. vendor/model"));
   const list = element("div", "", "official-models");
   const entries = new Map<string, HTMLInputElement>();
   const live = officialDiscovery({
     connection, saved: { provider, revision: view.saved_revision },
     product: () => localProduct(provider.driver, provider.auth_mode), models: render,
   });
-  fields.append(live.root, element("p", "勾选要保留的模型。移出目录会清除对应强度，主模型和其他绑定不变。", "setup-hint"),
-    list, label("手填模型 ID（不含实例前缀）", custom),
-    element("p", "最多 128 项。离线建议来自官方文档，不代表账号权限。切换主模型请保存后返回「已添加」，点模型旁的「设为默认」。", "setup-hint"));
+  fields.append(live.root, element("p", t("勾选要保留的模型。移出目录会清除对应强度，主模型和其他绑定不变。",
+    "Select models to keep. Removing a model from the catalog clears its reasoning effort. The main model and other bindings stay unchanged."), "setup-hint"),
+    list, label(t("手填模型 ID（不含实例前缀）", "Enter model ID without the instance prefix"), custom),
+    element("p", t("最多 128 项。离线建议来自官方文档，不代表账号权限。切换主模型请保存后返回「已添加」，点模型旁的「设为默认」。",
+      "Up to 128 entries. Suggestions come from official documentation and don’t guarantee account access. To change the main model, save, return to Saved connections and click Set as default beside the model."), "setup-hint"));
   if (requested && !saved.includes(requested)) {
     if (bound.has(requested) || local.includes(requested)) checked.add(requested);
     else custom.value = requested;
@@ -54,9 +57,13 @@ export function createOfficialModels(provider: ProviderView, view: ConfigView,
           else checked.delete(id);
         };
         entries.set(id, toggle);
-        const role = prefix + id === view.main ? "主模型" : bound.has(id) ? "已绑定" : "";
-        const source = available.has(id) ? "官方发现" : saved.includes(id) || role ? "" : local.includes(id) ? "离线建议" : "草稿";
-        return modelLabel(model, toggle, [saved.includes(id) && "已添加", role, source].filter(Boolean).join(" · "));
+        const main = prefix + id === view.main;
+        const assigned = bound.has(id);
+        const added = saved.includes(id);
+        const role = main ? t("主模型", "Main model") : assigned ? t("已绑定", "Assigned") : "";
+        const source = available.has(id) ? t("官方发现", "Discovered by program") : added || main || assigned ? ""
+          : local.includes(id) ? t("离线建议", "Offline suggestion") : t("草稿", "Draft");
+        return modelLabel(model, toggle, [added && t("已添加", "Saved"), role, source].filter(Boolean).join(" · "));
       },
       change(id, value) {
         if (value) {
@@ -81,20 +88,23 @@ export function createOfficialModels(provider: ProviderView, view: ConfigView,
     if (custom.value) {
       const error = officialModelError(provider.driver!, custom.value);
       if (error) return invalid(custom, error);
-      if (next.includes(custom.value)) return invalid(custom, "此模型已勾选，无需重复添加。");
+      if (next.includes(custom.value)) return invalid(custom, t("此模型已勾选，无需重复添加。", "This model is already selected."));
       next.push(custom.value);
     }
-    if (next.length > 128) return form.inform("每个官方实例最多可添加 128 项，请先移出部分模型。");
+    if (next.length > 128) return form.inform(t("每个官方实例最多可添加 128 项，请先移出部分模型。",
+      "Each official instance can have up to 128 models. Remove some first."));
     const patch: OfficialProviderFields = {};
     if (next.length !== saved.length || next.some((id, i) => id !== saved[i])) patch.model_ids = next;
     const preferences = new Map([...efforts].filter(([id]) => next.includes(id)));
     if (preferences.size !== original.size || [...preferences].some(([id, value]) => original.get(id) !== value)) {
-      if (!canDiscover(connection())) return form.inform("本次连接无法保存推理强度，请重新连接后再保存。");
+      if (!canDiscover(connection())) return form.inform(t("本次连接无法保存推理强度，请重新连接后再保存。",
+        "This connection can’t save reasoning effort. Reconnect before saving."));
       const report = live.result();
       for (const [id, value] of preferences) {
         if (value !== original.get(id) && report?.state === "ok"
           && !report.models.some(model => model.id === id && model.efforts?.includes(value))) {
-          return form.inform(id + " 未列出这个档位，请重新选择推理强度或沿用官方设置。");
+          return form.inform(id + t(" 未列出这个档位，请重新选择推理强度或沿用官方设置。",
+            " didn’t list this reasoning level. Choose another level or use the program default."));
         }
       }
       patch.model_efforts = Object.fromEntries(preferences);

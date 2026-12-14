@@ -1,3 +1,4 @@
+import { t, locale } from "./i18n";
 import type { NavigationList, SessionEntry, ThreadSession } from "./session";
 import { element } from "./turn";
 import type { WorkspaceSummary } from "./types";
@@ -14,9 +15,9 @@ export function shortId(id: string) {
   return `${id.slice(0, 6)}…${id.slice(-4)}`;
 }
 
-const fullTime = new Intl.DateTimeFormat("zh-CN", { dateStyle: "short", timeStyle: "medium", hour12: false });
-const clock = new Intl.DateTimeFormat("zh-CN", { hour: "2-digit", minute: "2-digit", hour12: false });
-const day = new Intl.DateTimeFormat("zh-CN", { month: "2-digit", day: "2-digit" });
+const fullTime = new Intl.DateTimeFormat(locale, { dateStyle: "short", timeStyle: "medium", hour12: false });
+const clock = new Intl.DateTimeFormat(locale, { hour: "2-digit", minute: "2-digit", hour12: false });
+const day = new Intl.DateTimeFormat(locale, { month: "2-digit", day: "2-digit" });
 
 function updated(time: HTMLTimeElement, at: string) {
   time.dateTime = at;
@@ -39,8 +40,8 @@ function projectRow(open: (path: string) => void) {
     updated(time, row.updated_at);
     name.textContent = projectName(row.workspace);
     path.textContent = button.value = row.workspace;
-    count.textContent = String(row.tree_count);
-    count.title = `${row.tree_count} 个会话`;
+    count.textContent = row.tree_count.toLocaleString(locale);
+    count.title = (locale === "zh-CN" ? `${count.textContent} 个会话` : `Conversations · ${count.textContent}`);
     button.title = `${row.workspace}\n${count.title} · ${time.title}`;
     button.setAttribute("aria-label", button.title);
   }
@@ -57,13 +58,13 @@ function sessionRow(id: string, open: (id: string) => void) {
   button.append(name, time);
 
   // Selection works with the normal copy shortcut, without clipboard permissions.
-  const reveal = element("button", "树 ID", "quiet reveal-id");
-  reveal.title = "查看树 ID，按 Ctrl+C 复制";
+  const reveal = element("button", t("树 ID", "Tree ID"), "quiet reveal-id");
+  reveal.title = t("查看树 ID，按 Ctrl+C 复制", "View tree ID and press Ctrl+C to copy");
   reveal.setAttribute("aria-expanded", "false");
   const code = element("code", id);
   code.hidden = true;
   code.tabIndex = 0;
-  code.title = "按 Ctrl+C 复制";
+  code.title = t("按 Ctrl+C 复制", "Press Ctrl+C to copy");
   code.onfocus = () => window.getSelection()?.selectAllChildren(code);
   reveal.onclick = () => {
     code.hidden = !code.hidden;
@@ -148,20 +149,27 @@ function listView<T extends { updated_at: string }>(section: string, label: stri
       if (!hidden) visible++;
     });
     const size = list.items.size;
-    count.textContent = (query ? `${visible}/${size}` : String(size)) + (list.truncated ? "+" : "");
+    count.textContent = (query ? `${visible.toLocaleString(locale)}/${size.toLocaleString(locale)}` : size.toLocaleString(locale)) + (list.truncated ? "+" : "");
     refresh.setAttribute("aria-disabled", String(list.busy));
     next.setAttribute("aria-disabled", String(list.busy));
     if (!list.busy && !list.failed && !list.next && document.activeElement === next) refresh.focus({ preventScroll: true });
     next.hidden = !list.failed && !list.next && document.activeElement !== next;
-    next.textContent = list.failed ? `重试加载${label}` : list.busy ? "正在加载…" : `加载更多${label}`;
+    next.textContent = list.failed ? (locale === "zh-CN" ? `重试加载${label}` : `Retry loading ${label}`)
+      : list.busy ? t("正在加载…", "Loading…")
+      : (locale === "zh-CN" ? `加载更多${label}` : `Load more ${label}`);
     const notes: string[] = [];
-    if (list.busy && !size) notes.push("正在读取…");
-    if (list.failed) notes.push(`${label}读取失败。`);
-    if (list.partial) notes.push("部分记录无法读取。");
-    if (list.truncated) notes.push(list.recent ? "仅列出最近 50 个会话。" : "未列全，仅已加载项按更新时间排序。");
-    if (!size && !list.busy && !list.failed) notes.push(list.partial ? `未读到可用${label}。` : `暂无${label}。`);
-    if (size && !visible) notes.push(`已加载的${label}中无匹配项。`);
-    const notice = notes.join("");
+    if (list.busy && !size) notes.push(t("正在读取…", "Reading…"));
+    if (list.failed) notes.push(locale === "zh-CN" ? `${label}读取失败。` : `Couldn’t load ${label}.`);
+    if (list.partial) notes.push(t("部分记录无法读取。", "Some records could not be read."));
+    if (list.truncated) notes.push(list.recent ? t("仅列出最近 50 个会话。", "Only the 50 most recent conversations are listed.")
+      : t("未列全，仅已加载项按更新时间排序。", "Partial list. Loaded items are sorted by last update."));
+    if (!size && !list.busy && !list.failed) {
+      notes.push(list.partial
+        ? (locale === "zh-CN" ? `未读到可用${label}。` : `Couldn’t read any usable ${label}.`)
+        : (locale === "zh-CN" ? `暂无${label}。` : `No ${label} yet.`));
+    }
+    if (size && !visible) notes.push(locale === "zh-CN" ? `已加载的${label}中无匹配项。` : `No matches in loaded ${label}.`);
+    const notice = notes.join(t("", " "));
     if (status.textContent !== notice) status.textContent = notice;
     status.hidden = !notes.length;
     if (source) source.hidden = !(switchable && (list.failed || list.recent));
@@ -175,9 +183,9 @@ function listView<T extends { updated_at: string }>(section: string, label: stri
 export function createNavigation(session: ThreadSession, openWorkspace: (path: string) => void, openTree: (id: string) => void) {
   const search = byId<HTMLInputElement>("nav-search");
   const source = byId<HTMLButtonElement>("session-source");
-  const projects = listView<WorkspaceSummary>("projects", "项目",
+  const projects = listView<WorkspaceSummary>("projects", t("项目", "projects"),
     (more) => void session.loadProjects(more), () => projectRow(openWorkspace));
-  const sessions = listView<SessionEntry>("sessions", "会话",
+  const sessions = listView<SessionEntry>("sessions", t("会话", "conversations"),
     (more) => void session.loadSessions(more), (id) => sessionRow(id, openTree));
   let path = "";
   source.onclick = () => {
@@ -192,15 +200,15 @@ export function createNavigation(session: ThreadSession, openWorkspace: (path: s
   function render() {
     const { workspace, selectedTree, hasIndex, hasRecent } = session;
     search.hidden = !hasIndex && !(workspace && hasRecent);
-    search.placeholder = !workspace ? "搜索已加载项目" : hasIndex ? "搜索已加载项目与会话" : "搜索最近会话的树 ID";
+    search.placeholder = !workspace ? t("搜索已加载项目", "Search loaded projects") : hasIndex ? t("搜索已加载项目与会话", "Search loaded items") : t("搜索最近会话的树 ID", "Search recent tree IDs");
     if (path !== workspace || search.hidden) search.value = "";
     path = workspace;
     const query = search.value.trim().toLowerCase();
     projects(session.projects, workspace, query);
     sessions(session.sessions, selectedTree, query, hasIndex && hasRecent);
     const recent = session.sessions?.recent;
-    byId("session-label").textContent = recent ? "最近会话" : "会话";
-    source.textContent = recent ? "切回标题列表" : "改看最近会话";
+    byId("session-label").textContent = recent ? t("最近会话", "Recent conversations") : t("会话", "Conversations");
+    source.textContent = recent ? t("切回标题列表", "Show titles") : t("改看最近会话", "Show recent conversations");
     byId("manual-info").hidden = !workspace || session.connection.status !== "connected" || hasIndex || hasRecent;
   }
   return render;

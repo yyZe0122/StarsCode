@@ -1,3 +1,4 @@
+import { t } from "./i18n";
 import { task_history } from "./bridge";
 import { candidateRows, checkCandidatePages } from "./candidate-notice";
 import type { Direction } from "./history";
@@ -49,8 +50,8 @@ export function createTaskHistory(session: ThreadSession): () => void {
   history.id = "task-history";
   history.hidden = true;
   const navigation = element("div", "", "task-history-nav");
-  const tree = element("button", "当前任务树", "quiet");
-  const parent = element("button", "返回父级", "quiet");
+  const tree = element("button", t("当前任务树", "Current task tree"), "quiet");
+  const parent = element("button", t("返回父级", "Back to parent"), "quiet");
   const all = element("button", "", "quiet");
   navigation.append(tree, parent, all);
   const scope = element("details");
@@ -60,10 +61,10 @@ export function createTaskHistory(session: ThreadSession): () => void {
   const viewport = element("div", "", "task-history-scroll");
   viewport.tabIndex = 0;
   viewport.setAttribute("role", "region");
-  viewport.setAttribute("aria-label", "任务历史记录");
+  viewport.setAttribute("aria-label", t("任务历史记录", "Task history"));
   const footer = element("div", "", "task-history-pages");
-  const older = element("button", "更早", "quiet");
-  const newer = element("button", "更晚", "quiet");
+  const older = element("button", t("更早", "Older"), "quiet");
+  const newer = element("button", t("更晚", "Newer"), "quiet");
   const status = element("span");
   status.setAttribute("role", "status");
   footer.append(older, status, newer);
@@ -105,7 +106,7 @@ export function createTaskHistory(session: ThreadSession): () => void {
     ids.replaceChildren();
     history.hidden = true;
     inspector.classList.remove("reading-history");
-    title.textContent = "任务树";
+    title.textContent = t("任务树", "Task tree");
     inspector.scrollTop = restore ? scrollTop : 0;
     if (inside && card.open) {
       const target = restore && available() ? trigger : card.querySelector("summary")!;
@@ -124,22 +125,22 @@ export function createTaskHistory(session: ThreadSession): () => void {
     const root = next.task_id === tree_id;
     parent.hidden = !parents.length;
     all.hidden = !next.call;
-    all.textContent = root ? "全部轮次" : "历次调用";
-    const label = root ? "根任务" : "子任务";
-    const selected = next.call ? `${root ? "轮次" : "调用"} #${next.call.admission_seq}` : all.textContent;
-    summary.textContent = `${label} · ${selected} · 截至 #${head_seq}`;
-    ids.replaceChildren("任务 ID", element("code", next.task_id));
-    if (next.call) ids.append("轮次 ID", element("code", next.call.run_id));
+    all.textContent = root ? t("全部轮次", "All turns") : t("历次调用", "Call history");
+    const label = root ? t("根任务", "Root task") : t("子任务", "Subtask");
+    const selected = next.call ? `${root ? t("轮次", "Turn") : t("调用", "Call")} #${next.call.admission_seq}` : all.textContent;
+    summary.textContent = t(`${label} · ${selected} · 截至 #${head_seq}`, `${label} · ${selected} · As of #${head_seq}`);
+    ids.replaceChildren(t("任务 ID", "Task ID"), element("code", next.task_id));
+    if (next.call) ids.append(t("轮次 ID", "Turn ID"), element("code", next.call.run_id));
     scope.open = false;
     viewport.focus({ preventScroll: true });
-    if (busy) controls("正在读取…");
+    if (busy) controls(t("正在读取…", "Loading…"));
     else void read("first");
   }
 
   function controls(message: string, error = false) {
     status.textContent = message;
     status.classList.toggle("error", error);
-    older.textContent = !busy && !pages.length ? "重试" : "更早";
+    older.textContent = !busy && !pages.length ? t("重试", "Retry") : t("更早", "Older");
     older.disabled = busy || (!!pages.length && !earlier);
     newer.disabled = busy || !later;
   }
@@ -192,7 +193,7 @@ export function createTaskHistory(session: ThreadSession): () => void {
     const evicted = (node?: HTMLElement) => node && evict && BigInt(node.dataset.seq!) >= BigInt(evict.first)
       && BigInt(node.dataset.seq!) <= BigInt(evict.last);
     if (evicted(anchor()) && !evicted(requested)) {
-      return "阅读位置已变，请重新翻页。";
+      return t("阅读位置已变，请重新翻页。", "Reading position changed. Try paging again.");
     }
     const candidates = candidateRows(page.records);
     if (pages.length) {
@@ -261,7 +262,7 @@ export function createTaskHistory(session: ThreadSession): () => void {
         if (document.activeElement === viewport) link.focus({ preventScroll: true });
       }
     }
-    return page.records.length ? `#${pages[0].first} – #${pages.at(-1)!.last}` : `#${first} – #${last} 无匹配记录`;
+    return page.records.length ? `#${pages[0].first} – #${pages.at(-1)!.last}` : t(`#${first} – #${last} 无匹配记录`, `#${first} – #${last} No matching records`);
   }
 
   async function read(direction: Direction) {
@@ -274,19 +275,19 @@ export function createTaskHistory(session: ThreadSession): () => void {
     const requested = anchor();
     if (document.activeElement === older || document.activeElement === newer) viewport.focus({ preventScroll: true });
     busy = true;
-    controls("正在读取…");
+    controls(t("正在读取…", "Loading…"));
     let message = "";
     let failed = false;
     try {
       const page = await task_history({ params });
       if (!current() || target !== location) return;
       if (!matches(page, params, target.call) || !page.next_before_seq || !page.next_after_seq) {
-        throw new Error("任务历史页与请求不符。");
+        throw new Error(t("任务历史页与请求不符。", "Task history page does not match the request."));
       }
       message = insert(page, cursor, direction, requested);
     } catch {
       failed = true;
-      message = "读取失败，请重试。";
+      message = t("读取失败，请重试。", "Could not load. Try again.");
     } finally {
       busy = false;
       if (current()) {
@@ -303,7 +304,7 @@ export function createTaskHistory(session: ThreadSession): () => void {
     const { tree_id, head_seq } = root!;
     snapshot = { connection, generation, base: { workspace, tree_id, head_seq }, trigger, scrollTop: inspector.scrollTop };
     inspector.classList.add("reading-history");
-    title.textContent = "任务历史 · 只读";
+    title.textContent = t("任务历史 · 只读", "Task history · Read-only");
     history.hidden = false;
     show({ task_id: trigger.dataset.taskId! });
     history.scrollIntoView({ block: "nearest" });

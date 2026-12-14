@@ -1,3 +1,4 @@
+import { t } from "./i18n";
 import { catalogModel, createModelDirectory, sameModel, sources, type TurnModel } from "./model-candidates";
 import { profileModelLabels, profileUsesAntigravity } from "./profile-types";
 import { createProfileReader } from "./profiles";
@@ -24,31 +25,31 @@ function button(text: string) {
 export function createWorkflowModelPicker(session: ThreadSession, options: Options) {
   const { node, view } = options;
   const running = view === "running";
-  const title = running ? "本次主模型" : "节点模型";
+  const title = running ? t("本次主模型", "Primary model for this run") : t("节点模型", "Node model");
   const row = element("div", "", "workflow-model");
   row.tabIndex = -1;
   const summary = element("span");
   summary.setAttribute("role", "status");
-  const open = button("选择模型");
+  const open = button(t("选择模型", "Choose model"));
   open.setAttribute("aria-haspopup", "dialog");
-  const clear = button("恢复继承");
-  const retry = button("重新核对");
+  const clear = button(t("恢复继承", "Restore inheritance"));
+  const retry = button(t("重新核对", "Check again"));
   row.append(element("strong", title), summary, open, clear, retry);
   let epoch = 0;
   let menu: HTMLDialogElement | undefined;
   let inherited = "";
   // Undefined skips default inheritance. Null means the default could not be read.
   let main: TurnModel | null | undefined;
-  let lock = "";
+  let lock: string | undefined;
   let busy = false;
   let allowed = () => false;
 
   function render() {
     const value = options.value();
-    const parts = [value !== undefined ? "指定 " + value : inherited, lock].filter(Boolean);
+    const parts = [value !== undefined ? t("指定 ", "Selected · ") + value : inherited, lock].filter(Boolean);
     const text = parts.join(" · ");
     if (summary.textContent !== text) summary.textContent = summary.title = text;
-    open.hidden = !!lock || !allowed();
+    open.hidden = lock !== undefined || !allowed();
     open.disabled = busy;
     clear.hidden = value === undefined;
     clear.disabled = busy || (!running && !allowed());
@@ -56,7 +57,7 @@ export function createWorkflowModelPicker(session: ThreadSession, options: Optio
   }
 
   function change(model?: string) {
-    if (busy || !options.current() || (model !== undefined && (!allowed() || lock))) return;
+    if (busy || !options.current() || (model !== undefined && (!allowed() || lock !== undefined))) return;
     options.change(model);
     render();
     if (!open.hidden) open.focus();
@@ -77,10 +78,10 @@ export function createWorkflowModelPicker(session: ThreadSession, options: Optio
       && ack.capabilities.includes("workflow_model_selection");
     const ref = node.profile_ref;
     main = undefined;
-    inherited = running && node.model ? "继承图中恒星 " + node.model : "继承模板绑定";
+    inherited = running && node.model ? t("继承图中恒星 ", "Inherit the workflow’s star model · ") + node.model : t("继承模板绑定", "Inherit template binding");
     retry.hidden = true;
-    lock = !ref ? "请先绑定模板" : !ack.capabilities.includes("agent_profiles_read")
-      ? "缺少模板读取权限，无法核对绑定" : "正在核对模板…";
+    lock = !ref ? t("请先绑定模板", "Bind a template first") : !ack.capabilities.includes("agent_profiles_read")
+      ? t("缺少模板读取权限，无法核对绑定", "Cannot check the binding without permission to read templates") : t("正在核对模板…", "Checking template…");
     render();
     if (!ref || !ack.capabilities.includes("agent_profiles_read")) return;
     try {
@@ -89,26 +90,27 @@ export function createWorkflowModelPicker(session: ThreadSession, options: Optio
       if (profile.state !== "active" || profile.kind !== node.kind) throw { code: "profile_conflict" };
       if (profile.binding.slot !== "default") {
         inherited = "";
-        lock = profileUsesAntigravity(profile) ? "模板绑定了 Antigravity CLI，不能用于群星系统"
-          : "模板锁定 · " + profileModelLabels(profile).join(" → ");
+        lock = profileUsesAntigravity(profile) ? t("模板绑定了 Antigravity CLI，不能用于群星系统",
+          "This template uses Antigravity CLI, which cannot run workflows")
+          : t("模板锁定 · ", "Fixed by template · ") + profileModelLabels(profile).join(" → ");
       } else {
-        lock = allowed() ? "" : "缺少 workflow_model_selection 权限";
+        lock = allowed() ? undefined : t("缺少 workflow_model_selection 权限", "Missing workflow_model_selection permission");
         if (node.kind === "planet") {
-          inherited = (profile.role === "web" ? "网页任务 → " : "") + "子任务 → 首次恒星模型";
+          inherited = (profile.role === "web" ? t("网页任务 → ", "Web tasks → ") : "") + t("子任务 → 首次恒星模型", "Subtasks → First star model");
         } else if (!running || !node.model) {
-          inherited = "继承主模型";
+          inherited = t("继承主模型", "Inherit primary model");
           if (ack.capabilities.includes("config_catalog")) {
             const binding = await catalogModel(view, current).catch(() => undefined);
             if (!current()) return;
             main = binding ?? null;
             inherited += binding ? " · " + sources[binding.basis] + " " + binding.driver + " · " + binding.model
-              : " · 无法读取当前主模型";
+              : t(" · 无法读取当前主模型", " · Cannot read the current primary model");
           }
         }
       }
     } catch {
       if (!current()) return;
-      lock = "无法核对模板版本，暂不能换模";
+      lock = t("无法核对模板版本，暂不能换模", "Cannot change the model until the template version is verified");
       retry.hidden = running;
     }
     render();
@@ -116,16 +118,16 @@ export function createWorkflowModelPicker(session: ThreadSession, options: Optio
   retry.onclick = () => void refresh();
 
   open.onclick = () => {
-    if (!allowed() || lock || busy || menu?.open || session.connection.status !== "connected") return;
+    if (!allowed() || lock !== undefined || busy || menu?.open || session.connection.status !== "connected") return;
     const { negotiated: ack } = session.connection;
     const dialog = element("dialog", "", "workflow-model-menu");
     menu = dialog;
-    dialog.setAttribute("aria-label", "选择" + title);
+    dialog.setAttribute("aria-label", t("选择", "Choose ") + title);
     const header = element("div", "", "line");
-    const dismiss = button("取消");
+    const dismiss = button(t("取消", "Cancel"));
     dismiss.onclick = () => dialog.close();
     header.append(element("h2", title + " · " + node.node_id), dismiss);
-    const valid = () => menu === dialog && dialog.open && allowed() && !busy && !lock;
+    const valid = () => menu === dialog && dialog.open && allowed() && !busy && lock === undefined;
     function select(model: string) {
       if (!valid() || !validWorkflowModel(model)) return;
       dialog.close();
@@ -137,19 +139,20 @@ export function createWorkflowModelPicker(session: ThreadSession, options: Optio
       row({ model, name, driver, source, capabilities }, main) {
         const choice = button("");
         const capability = node.kind === "star" ? capabilities.host_tasks : capabilities.child;
-        const reason = driver === "antigravity" ? "仅可用于普通文本对话"
-          : capability.state === "blocked" ? "目录受限 · " + capability.reason : "";
+        const reason = driver === "antigravity" ? t("仅可用于普通文本对话", "Only available for regular text conversations")
+          : capability.state === "blocked" ? t("目录受限 · ", "Catalog restriction · ") + capability.reason : "";
         choice.append(element("bdi", model),
-          element("small", [name, driver, source, model === main ? "主模型" : "", reason].filter(Boolean).join(" · ")));
+          element("small", [name, driver, source, model === main ? t("主模型", "Primary model") : "", reason].filter(Boolean).join(" · ")));
         choice.disabled = !validWorkflowModel(model);
         if (model === options.value()) choice.setAttribute("aria-current", "true");
         choice.onclick = () => select(model);
         return choice;
       },
     });
-    const effect = running ? "仅影响本次恒星，启动时重新核对。" : "仅修改当前节点。";
+    const effect = running ? t("仅影响本次恒星，启动时重新核对。", "Applies only to the star in this run. Core checks again at launch.") : t("仅修改当前节点。", "Changes only this node.");
     dialog.append(header, directory.root, element("div", effect
-      + "新增模型请先在设置保存。已启动的群星系统保留原绑定。", "workflow-model-note"));
+      + t("新增模型请先在设置保存。已启动的群星系统保留原绑定。",
+        " Save new models in Settings first. Running workflows keep their original bindings."), "workflow-model-note"));
     row.closest("dialog")!.append(dialog);
     dialog.onclose = () => {
       directory.close();
@@ -175,7 +178,7 @@ export function createWorkflowModelPicker(session: ThreadSession, options: Optio
   }
   function valid() {
     const value = options.value();
-    return value === undefined || allowed() && !lock && validWorkflowModel(value);
+    return value === undefined || allowed() && lock === undefined && validWorkflowModel(value);
   }
   async function confirmMain(current: () => boolean) {
     if (main === undefined || options.value() !== undefined) return true;

@@ -1,3 +1,4 @@
+import { t, locale } from "./i18n";
 import { candidateNotice } from "./candidate-notice";
 import {
   hasInputHistory, HistoryWindow, LiveTail, mediaHistory, modelFallbackNotice, readFinishMedia, readStartInput, rootRecord,
@@ -48,8 +49,28 @@ function restoreCards(anchor: { offset: number }) {
   viewport.scrollTop += cards.getBoundingClientRect().top - viewport.getBoundingClientRect().top - anchor.offset;
 }
 
+// The scroll observer runs after layout. Capture the reader's position before
+// an asynchronous form or a newly arrived item can resize the conversation.
+let followBottom = true;
+
 function following() {
-  return atBottom() && !cards.contains(document.activeElement);
+  return !latest.classList.contains("return-live") && atBottom() && !cards.contains(document.activeElement);
+}
+
+export function resizePending(change: () => HTMLElement | undefined) {
+  const follow = following();
+  const top = viewport.getBoundingClientRect().top;
+  const anchor = follow ? undefined : document.activeElement?.closest("#items > li")
+    ?? Array.from(cards.querySelectorAll("#items > li")).find(row => row.getBoundingClientRect().bottom > top);
+  const before = anchor?.getBoundingClientRect().top;
+  const first = change();
+  if (follow && first?.isConnected) {
+    // For a tall card start at the question, never at the submit button.
+    viewport.scrollTop += first.getBoundingClientRect().top - viewport.getBoundingClientRect().top;
+  } else if (anchor?.isConnected && before !== undefined) {
+    viewport.scrollTop += anchor.getBoundingClientRect().top - before;
+  }
+  followBottom = following();
 }
 
 // A sequence identifies one source within this generation's tree. A text
@@ -81,7 +102,7 @@ class OutputList {
     if (!this.mediaAck) return;
     let node = this.mediaRows.get(row);
     if (!node && row.media) {
-      node = this.viewer.row(row.media, "本轮生成图", true, this.mediaAck);
+      node = this.viewer.row(row.media, t("本轮生成图", "Image generated in this turn"), true, this.mediaAck);
       node.querySelectorAll("button").forEach((button, i) => { button.dataset.anchor = row.seq + "-media-" + i; });
       this.mediaRows.set(row, node);
     }
@@ -90,7 +111,8 @@ class OutputList {
 
   finishMedia(row: RunFinish, failed = false) {
     this.checked.add(row);
-    if (failed) this.mediaRows.set(row, line("output-note", "未能核实本轮图片，可重新打开会话查看历史。"));
+    if (failed) this.mediaRows.set(row, line("output-note", t("未能核实本轮图片，可重新打开会话查看历史。",
+      "Could not verify this turn's image. Reopen the conversation to view history.")));
     const end = this.sources.get(row.seq);
     const node = this.picture(row);
     if (end && node) this.resize(() => end.after(node), following());
@@ -221,7 +243,7 @@ class OutputList {
     this.clearRows();
     if (!history.ready && (excerpt.text || excerpt.truncated)) {
       this.run = excerpt.run_id;
-      const label = excerpt.truncated ? "回复节选 · 已截断" : "回复节选";
+      const label = excerpt.truncated ? t("回复节选 · 已截断", "Reply excerpt · Truncated") : t("回复节选", "Reply excerpt");
       const reply = new MarkdownReply();
       reply.body.classList.add("output-excerpt");
       reply.append(excerpt.run_id, excerpt.text);
@@ -236,7 +258,8 @@ class OutputList {
         for (const seq of this.folds.keys()) {
           if (BigInt(seq) > BigInt(history.base.head_seq) && BigInt(seq) < first) this.folds.delete(seq);
         }
-        transcript.append(line("output-note", "较早的实时输出已截断，重新打开会话可读取历史。"));
+        transcript.append(line("output-note", t("较早的实时输出已截断，重新打开会话可读取历史。",
+          "Earlier live output was truncated. Reopen the conversation to read the history.")));
         this.last = undefined;
         delete this.activity;
       }
@@ -280,7 +303,7 @@ class OutputList {
     }
     if (this.run !== run_id) {
       this.run = run_id;
-      const time = new Date(record.at).toLocaleString("zh-CN", {
+      const time = new Date(record.at).toLocaleString(locale, {
         month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false,
       });
       const heading = this.heading(run_id, time);
@@ -319,7 +342,7 @@ class OutputList {
     if (type === "delta" || type === "thinking") {
       if (previous?.type !== type || previous.run_id !== run_id) {
         this.reply = new MarkdownReply();
-        if (type === "thinking") this.disclosure("思考", this.reply.body);
+        if (type === "thinking") this.disclosure(t("思考", "Thinking"), this.reply.body);
         else transcript.append(this.reply.body);
       }
       this.sources.set(seq, this.reply!.append(seq, text ?? ""));
@@ -343,7 +366,7 @@ class OutputList {
     id.tabIndex = 0;
     id.dataset.anchor = run;
     id.textContent = run;
-    id.title = "轮次 ID " + run;
+    id.title = t("轮次 ID ", "Turn ID ") + run;
     id.onfocus = () => window.getSelection()?.selectAllChildren(id);
     heading.append(name, label, id);
     return heading;
@@ -368,17 +391,18 @@ export class RootOutput {
   private busy = false;
   private filling?: Promise<void>;
   private error = "";
-  private follow = true;
 
   constructor(private readonly session: ThreadSession, viewer: MediaViewer) {
     this.list = new OutputList(viewer);
     scope.tabIndex = status.tabIndex = 0;
     // The composer and pending items share the window with the conversation.
     // Resizing their rows should only move readers who were already following.
-    viewport.onscroll = () => { this.follow = following(); };
-    viewport.addEventListener("toggle", () => { this.follow = following(); }, true);
+    viewport.onscroll = () => { followBottom = following(); };
+    viewport.addEventListener("toggle", () => { followBottom = following(); }, true);
     const resize = new ResizeObserver(() => {
-      if (this.follow && !cards.contains(document.activeElement)) viewport.scrollTop = viewport.scrollHeight;
+      if (followBottom && !latest.classList.contains("return-live") && !cards.contains(document.activeElement)) {
+        viewport.scrollTop = viewport.scrollHeight;
+      }
     });
     resize.observe(viewport);
     resize.observe(cards);
@@ -392,7 +416,7 @@ export class RootOutput {
         this.controls();
       }
       viewport.scrollTop = viewport.scrollHeight;
-      this.follow = true;
+      followBottom = true;
       viewport.focus();
     };
     const trigger = search.querySelector("summary")!;
@@ -406,7 +430,7 @@ export class RootOutput {
       event.preventDefault();
       const run_id = runInput.value.trim();
       if (!/^[0-9a-f]{32}$/.test(run_id)) {
-        runInput.setCustomValidity("请输入 32 位小写十六进制轮次 ID。");
+        runInput.setCustomValidity(t("请输入 32 位小写十六进制轮次 ID。", "Enter a 32-digit lowercase hexadecimal turn ID."));
         runInput.reportValidity();
         return;
       }
@@ -448,10 +472,11 @@ export class RootOutput {
       this.history = undefined;
       this.live = new LiveTail();
       this.error = "";
-      this.follow = true;
+      followBottom = true;
       this.list.clear();
       status.textContent = "";
       scope.hidden = true;
+      latest.classList.remove("return-live");
       search.open = false;
       runInput.value = "";
       runInput.setCustomValidity("");
@@ -483,12 +508,12 @@ export class RootOutput {
     if ((record.type === "run.started" && this.list.inputs)
       || (this.list.mediaAck && this.list.missingMedia(record))) queueMicrotask(() => this.controls());
     if (this.history.newer || this.history.base.run_id) return;
-    this.follow = following();
-    if (trimmed) this.list.rebuild(this.history, this.live, this.excerpt, this.follow);
+    followBottom = following();
+    if (trimmed) this.list.rebuild(this.history, this.live, this.excerpt, followBottom);
     else {
-      const card = !this.follow && readingCard();
+      const card = !followBottom && readingCard();
       this.list.append(this.live.records.at(-1)!);
-      if (this.follow) viewport.scrollTop = viewport.scrollHeight;
+      if (followBottom) viewport.scrollTop = viewport.scrollHeight;
       else if (card) restoreCards(card);
     }
   }
@@ -523,19 +548,19 @@ export class RootOutput {
     }
     const pinned = history.base.run_id;
     const disabled = this.busy || !this.available;
-    older.textContent = !history.ready && this.error ? "重试" : "更早";
+    older.textContent = !history.ready && this.error ? t("重试", "Retry") : t("更早", "Older");
     older.disabled = disabled || (history.ready && !history.older);
     newer.disabled = disabled || !history.newer;
     form.querySelector("button")!.disabled = disabled;
     scope.hidden = !pinned;
     if (pinnedId.textContent !== (pinned ?? "")) pinnedId.textContent = pinned ?? "";
-    latest.textContent = pinned || history.newer ? "返回当前流" : "回到底部";
+    latest.textContent = pinned || history.newer ? t("返回当前流", "Return to live") : t("回到底部", "Scroll to bottom");
     latest.classList.toggle("return-live", !!pinned || history.newer);
     status.classList.toggle("error", this.available && !!this.error);
-    status.textContent = this.session.connection.status !== "connected" ? "连接已断开，历史和实时更新已暂停。"
-      : !this.session.subscribed ? "等待订阅后读取历史。"
-      : !this.available ? "本次连接不支持读取历史。"
-      : this.busy ? "正在读取历史…" : this.error;
+    status.textContent = this.session.connection.status !== "connected" ? t("连接已断开，历史和实时更新已暂停。", "Disconnected. History and live updates paused.")
+      : !this.session.subscribed ? t("等待订阅后读取历史。", "Waiting for subscription to load history.")
+      : !this.available ? t("本次连接不支持读取历史。", "This connection cannot read history.")
+      : this.busy ? t("正在读取历史…", "Loading history…") : this.error;
   }
 
   private async fillMedia(history: HistoryWindow, ack: Negotiated, row: RunFinish) {
@@ -601,7 +626,7 @@ export class RootOutput {
       target.insert(direction, page);
       this.history = target;
       this.list.rebuild(target, this.live, this.excerpt, follow);
-      this.follow = following();
+      followBottom = following();
       if (switching) {
         const reading = search.contains(document.activeElement);
         search.open = false;
@@ -610,9 +635,9 @@ export class RootOutput {
     } catch (error) {
       if (current()) {
         const code = (error as BridgeError)?.code;
-        this.error = code === "not_found" ? "未找到指定会话或轮次。"
-          : code === "storage_error" && inputs ? "读取历史或归档输入失败。"
-          : "读取历史失败，请重试。";
+        this.error = code === "not_found" ? t("未找到指定会话或轮次。", "Conversation or turn not found.")
+          : code === "storage_error" && inputs ? t("读取历史或归档输入失败。", "Could not read history or archived input.")
+          : t("读取历史失败，请重试。", "Could not load history. Try again.");
       }
     } finally {
       // Only one bridge read at a time, even across a generation change.

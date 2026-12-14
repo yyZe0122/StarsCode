@@ -1,3 +1,4 @@
+import { t } from "./i18n";
 import { config_catalog, config_get, provider_models_discover } from "./bridge";
 import { localModels, officialProducts, presetFor, presets, productFor } from "./model-presets";
 import { canDiscover, discoverOfficial, localProduct, officialSummary } from "./official-discovery";
@@ -7,7 +8,7 @@ import { element } from "./turn";
 import type { BridgeError, CatalogItem, CatalogPage, CatalogView, Negotiated, OfficialModel } from "./types";
 import "./model-picker.css";
 
-export const sources = { saved: "已保存", prospective: "新会话预览", running: "新会话已加载" };
+export const sources = { saved: t("已保存", "Saved"), prospective: t("新会话预览", "New conversation preview"), running: t("新会话已加载", "Loaded for new conversations") };
 
 export async function catalog(view: CatalogView, cursor?: string) {
   const page = await config_catalog({ params: cursor ? { view, cursor } : { view } });
@@ -72,7 +73,7 @@ function candidates(page: CatalogPage, instance: CatalogItem | undefined, local:
   const rows = new Map<string, Candidate>();
   for (const item of page.items) {
     if (!item.model || instance && item.provider_id !== instance.provider_id) continue;
-    rows.set(item.model, { ...item, model: item.model, source: "已配置" });
+    rows.set(item.model, { ...item, model: item.model, source: t("已配置", "Configured") });
   }
   // Keep configured keys (including aliases) intact. An API ID is never a
   // substitute for a missing key in a non-empty table.
@@ -87,11 +88,11 @@ function candidates(page: CatalogPage, instance: CatalogItem | undefined, local:
     for (const { id, name } of official.values()) {
       const model = provider_id + "/" + id;
       const saved = rows.get(model);
-      const source = saved ? "已配置 · 程序返回" : "程序返回";
+      const source = saved ? t("已配置 · 程序返回", "Configured · Reported by program") : t("程序返回", "Reported by program");
       rows.set(model, { ...(saved ?? { model, provider_id, driver, capabilities, manual: true }), name: name ?? "", source });
     }
-    add(remote, "远端账号列表");
-    add(local, "离线建议");
+    add(remote, t("远端账号列表", "Remote account list"));
+    add(local, t("离线建议", "Offline suggestions"));
   }
   return rows;
 }
@@ -119,28 +120,28 @@ export function createModelDirectory({ ack, view, current, row, allowDriver, rea
   search.type = "search";
   search.autocomplete = "off";
   search.spellcheck = false;
-  search.placeholder = manual ? "搜索本页，或手填 实例/模型" : "搜索本页的实例、模型或后端";
+  search.placeholder = manual ? t("搜索本页，或手填 实例/模型", "Search page or enter instance/model") : t("搜索本页的实例、模型或后端", "Search this page by instance, model or driver");
   search.setAttribute("aria-label", search.placeholder);
   search.autofocus = true;
-  const apply = button("使用手填");
+  const apply = button(t("使用手填", "Use manual entry"));
   apply.hidden = !manual;
   const entry = element("div", "", "line");
   entry.append(search, apply);
   const status = element("div", "", "catalog-status");
   status.setAttribute("role", "status");
   const context = element("div", "", "model-context");
-  const back = button("全部实例");
+  const back = button(t("全部实例", "All instances"));
   const target = element("bdi");
-  const cancel = button("取消查询");
-  const retry = button("重新获取");
+  const cancel = button(t("取消查询", "Cancel lookup"));
+  const retry = button(t("重新获取", "Fetch again"));
   context.append(back, target, cancel, retry);
   const list = element("ul", "", "model-list");
   list.tabIndex = 0;
   const nav = element("div", "", "model-navigation");
   const count = element("span");
-  const previous = button("上一页");
-  const next = button("下一页");
-  const refresh = button("刷新");
+  const previous = button(t("上一页", "Previous"));
+  const next = button(t("下一页", "Next"));
+  const refresh = button(t("刷新", "Refresh"));
   nav.append(count, previous, next, refresh);
   root.append(entry, context, status, list, nav);
 
@@ -193,7 +194,7 @@ export function createModelDirectory({ ack, view, current, row, allowDriver, rea
       groups.add(provider_id);
       const pick = button("");
       pick.className = "quiet model-instance";
-      const label = driver === "native" ? "HTTP 直连" : "官方 Agent";
+      const label = driver === "native" ? t("HTTP 直连", "Direct HTTP") : t("官方 Agent", "Official agent");
       pick.append(element("bdi", provider_id), element("small", label + " · " + driver + "  ›"));
       pick.onclick = event => {
         if (event.isTrusted && event.detail <= 1 && live() && list.contains(pick)) void enter(item);
@@ -228,7 +229,7 @@ export function createModelDirectory({ ack, view, current, row, allowDriver, rea
     for (const item of page.items) {
       if (!item.model && [item.provider_id, item.driver].join(" ").toLowerCase().includes(needle)) group(item);
     }
-    if (!items.length) items.push(element("li", needle ? "本页没有匹配项。" : "暂无候选，可手填完整模型引用。"));
+    if (!items.length) items.push(element("li", needle ? t("本页没有匹配项。", "No matches on this page.") : t("暂无候选，可手填完整模型引用。", "No candidates. Enter a full model reference.")));
     list.replaceChildren(...items);
     const restoreFocus = focus && Array.from(list.querySelectorAll<HTMLButtonElement>("button[data-model]"))
       .find(button => button.dataset.model === focus);
@@ -240,13 +241,15 @@ export function createModelDirectory({ ack, view, current, row, allowDriver, rea
 
   function showPage() {
     if (!page) return;
-    const hint = readOnly ? "本次连接不支持轮次选择"
-      : continuation ? "目录仅供换模参考，不查询账号。续聊由 Core 核对原绑定"
+    const hint = readOnly ? t("本次连接不支持轮次选择", "This connection cannot change turn settings")
+      : continuation ? t("目录仅供换模参考，不查询账号。续聊由 Core 核对原绑定",
+        "The catalog is for model selection only. No account lookup. Core verifies the original binding on resume")
       : manage && (canDiscover(ack) || ack.capabilities.includes("provider_models_discover"))
-        ? "点实例查看候选，支持查询的来源可能联网" : "点实例查看本地候选";
-    status.textContent = hint + (page.basis === "prospective" && !continuation ? "。启动时会重新核对" : "");
-    count.textContent = sources[page.basis] + " · 第 " + (index + 1) + " 页";
-    count.title = page.view === "saved" ? "编辑使用已保存的目录" : "新会话使用保存的配置，已有会话保留原绑定";
+        ? t("点实例查看候选，支持查询的来源可能联网", "Choose an instance to see candidates. Supported sources may go online") : t("点实例查看本地候选", "Choose an instance to see local candidates");
+    status.textContent = hint + (page.basis === "prospective" && !continuation ? t("。启动时会重新核对", ". Checked again at launch") : "");
+    count.textContent = sources[page.basis] + t(` · 第 ${index + 1} 页`, ` · Page ${index + 1}`);
+    count.title = page.view === "saved" ? t("编辑使用已保存的目录", "Editing uses the saved catalog") : t("新会话使用保存的配置，已有会话保留原绑定",
+      "New conversations use saved settings. Existing conversations keep their bindings");
     filter();
   }
 
@@ -262,7 +265,7 @@ export function createModelDirectory({ ack, view, current, row, allowDriver, rea
     target.textContent = provider_id + " · " + driver;
     if (!again) search.value = "";
     search.focus();
-    const note = item.manual ? "支持透传" : "只可选已配置的键，新增请到设置保存";
+    const note = item.manual ? t("支持透传", "Pass-through supported") : t("只可选已配置的键，新增请到设置保存", "Only configured keys can be selected. Save new ones in Settings");
     const tell = (message: string) => { status.textContent = note + " · " + message; };
     // Catalog entries carry a driver but no login mode. Only seed the
     // offline list here. Inspect the saved declaration before discovery.
@@ -272,7 +275,8 @@ export function createModelDirectory({ ack, view, current, row, allowDriver, rea
     }
     filter();
     if (!manage || !revision) {
-      tell(continuation ? "续聊只显示本地候选，不查询账号" : "无法核对实例配置，仅显示本地候选，不保证账号权限");
+      tell(continuation ? t("续聊只显示本地候选，不查询账号", "Resume shows local candidates only. No account lookup") : t("无法核对实例配置，仅显示本地候选，不保证账号权限",
+        "Could not verify instance settings. Showing local candidates only. Account access is unverified"));
       return;
     }
     const expected_revision = revision;
@@ -280,7 +284,7 @@ export function createModelDirectory({ ack, view, current, row, allowDriver, rea
     pending = controller;
     cancel.hidden = false;
     let canRetry = driver === "native" ? ack.capabilities.includes("provider_models_discover") : canDiscover(ack);
-    tell("正在核对本机配置…");
+    tell(t("正在核对本机配置…", "Checking local settings…"));
     try {
       const config = await config_get({ params: { provider_id } });
       if (!valid()) return;
@@ -290,7 +294,7 @@ export function createModelDirectory({ ack, view, current, row, allowDriver, rea
         || !provider || provider.id !== provider_id || (provider.driver ?? "native") !== driver
         || page.view === "running" && (page.basis === "running" ? config.runtime_revision !== expected_revision
           : config.runtime_revision !== null)) {
-        tell("配置或加载状态已变化，请刷新目录");
+        tell(t("配置或加载状态已变化，请刷新目录", "Settings or loading status changed. Refresh the catalog"));
         return;
       }
       const product = productFor(provider);
@@ -301,11 +305,11 @@ export function createModelDirectory({ ack, view, current, row, allowDriver, rea
         filter();
         const selected = localProduct(provider.driver, provider.auth_mode);
         if (!selected || !canDiscover(ack) || !item.manual || allowDriver && !allowDriver(driver)) {
-          tell("仅显示本地候选，不保证账号权限");
+          tell(t("仅显示本地候选，不保证账号权限", "Local candidates only. Account access is unverified"));
           return;
         }
         canRetry = true;
-        tell("正在通过已保存的本机程序查询模型，可能联网…");
+        tell(t("正在通过已保存的本机程序查询模型，可能联网…", "Looking up models with the saved local program. It may go online…"));
         const report = await discoverOfficial(ack, { product: selected, provider_id, expected_revision },
           controller.signal, valid, view === "running" ? config.runtime_revision : undefined);
         if (!valid() || !canDiscover(ack)) return;
@@ -316,7 +320,7 @@ export function createModelDirectory({ ack, view, current, row, allowDriver, rea
       }
       const preset = presetFor(provider);
       if (!preset || driver !== "native" || !provider.options) {
-        tell("仅显示目录项，自定义直连可在设置中手动发现");
+        tell(t("仅显示目录项，自定义直连可在设置中手动发现", "Catalog entries only. Use Settings to discover custom direct connections manually"));
         return;
       }
       const { name, baseURL } = presets[preset];
@@ -327,18 +331,18 @@ export function createModelDirectory({ ack, view, current, row, allowDriver, rea
       const ready = key.source === "literal" || key.source === "file"
         || key.source === "env" && key.key && (key.local_set || key.process_override);
       if (!ready || !ack.capabilities.includes("provider_models_discover")) {
-        tell(ready ? "本次连接没有发现权限" : "未配置可用凭据");
+        tell(ready ? t("本次连接没有发现权限", "This connection has no discovery permission") : t("未配置可用凭据", "No usable credentials configured"));
         return;
       }
       canRetry = true;
-      tell("正在获取账号列表…");
+      tell(t("正在获取账号列表…", "Fetching the account list…"));
       const report = await provider_models_discover({ ack, current: valid, signal: controller.signal,
         params: { provider_id, expected_revision } });
       if (!valid()) return;
       const latest = await config_get({ params: { provider_id } });
       if (!valid()) return;
       if (latest.saved_revision !== expected_revision || view === "running" && latest.runtime_revision !== config.runtime_revision) {
-        tell("配置或凭据已变化，请刷新目录");
+        tell(t("配置或凭据已变化，请刷新目录", "Settings or credentials changed. Refresh the catalog"));
         return;
       }
       remote = report.ids;
@@ -366,7 +370,7 @@ export function createModelDirectory({ ack, view, current, row, allowDriver, rea
     if (!document.hidden) search.focus();
     cancel.hidden = true;
     retry.hidden = false;
-    status.textContent = "已取消查询，保留本地候选。";
+    status.textContent = t("已取消查询，保留本地候选。", "Lookup cancelled. Local candidates retained.");
   }
   cancel.onclick = stop;
   retry.onclick = event => {
@@ -403,7 +407,8 @@ export function createModelDirectory({ ack, view, current, row, allowDriver, rea
     list.replaceChildren();
     count.textContent = "";
     filter();
-    status.textContent = canRead ? "正在读取本机模型目录…" : "无目录权限，可手填完整引用，由 Core 核对。";
+    status.textContent = canRead ? t("正在读取本机模型目录…", "Reading the local model catalog…") : t("无目录权限，可手填完整引用，由 Core 核对。",
+      "No catalog access. Enter a full reference for Core to verify.");
     if (!canRead) return;
     try {
       // The catalog carries an opaque cursor but no revision. Pin the saved
@@ -425,14 +430,14 @@ export function createModelDirectory({ ack, view, current, row, allowDriver, rea
       next.disabled = !page.next_cursor;
       loading = false;
       showPage();
-      if (restarted) status.textContent = "目录已变化，已返回首页。 " + status.textContent;
+      if (restarted) status.textContent = t("目录已变化，已返回首页。 ", "Catalog changed. Returned to the first page. ") + status.textContent;
     } catch (error) {
       if (!valid()) return;
       if (!restarted && (error as BridgeError)?.code === "config_conflict") return load(0, true);
       page = undefined;
       loading = false;
       filter();
-      status.textContent = "目录读取失败，请刷新或手填完整引用。";
+      status.textContent = t("目录读取失败，请刷新或手填完整引用。", "Could not read the catalog. Refresh or enter a full reference.");
     }
     refresh.disabled = false;
   }

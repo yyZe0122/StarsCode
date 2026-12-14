@@ -1,4 +1,6 @@
 import { answer_approval, answer_question, get_interaction } from "./bridge";
+import { t, locale } from "./i18n";
+import { resizePending } from "./output";
 import { gateMedia } from "./media-gate";
 import { videoMime } from "./types";
 import type { MediaViewer } from "./media-view";
@@ -8,7 +10,14 @@ import type { ApprovalDecision, BridgeError, InteractionDetail, Pending, RootVie
 import "./interactions.css";
 
 type Answer = { decision: ApprovalDecision } | { answer: string };
-type QuestionDraft = { tree: string; text: string; selected: number[]; lineage: string };
+interface ItemState {
+  tree: string;
+  collapsed?: boolean;
+  draft?: { text: string; selected: number[]; lineage: string };
+  reading?: boolean;
+  write?: "sending" | "sent" | "unknown";
+  retired?: boolean;
+}
 
 function element<K extends keyof HTMLElementTagNameMap>(tag: K, text = "", className = "") {
   const node = document.createElement(tag);
@@ -21,7 +30,7 @@ function element<K extends keyof HTMLElementTagNameMap>(tag: K, text = "", class
 function describe(error: unknown) {
   if (!error || typeof error !== "object" || !("code" in error)) return String(error);
   const { code, request_id, detail } = error as BridgeError;
-  return [code, request_id && `请求 ID ${request_id}`, detail].filter(Boolean).join(" · ");
+  return [code, request_id && t(`请求 ID ${request_id}`, `Request ID ${request_id}`), detail].filter(Boolean).join(" · ");
 }
 
 function sameItem(a: Pending, b: Pending) {
@@ -50,30 +59,35 @@ function matches(root: RootView, item: Pending, detail: InteractionDetail, known
 }
 
 function effects(bits: number) {
-  const labels = ["写入文件", "执行命令", "调用 MCP", "启动子任务"].filter((_, i) => bits & (1 << i));
-  if (bits & ~15) labels.push(`未知影响 0x${(bits & ~15).toString(16)}`);
-  return labels.join("、") || "无";
+  const labels = [t("写入文件", "Write files"), t("执行命令", "Run commands"),
+    t("调用 MCP", "Call MCP tools"), t("启动子任务", "Start subtasks")].filter((_, i) => bits & (1 << i));
+  if (bits & ~15) labels.push(t("未知影响 ", "Unknown effects ") + "0x" + (bits & ~15).toString(16));
+  return labels.join(t("、", ", ")) || t("无", "None");
 }
 
-function fields(detail: InteractionDetail, submit: (response: Answer) => void,
-  drafts: Map<string, QuestionDraft>, key: string) {
+function fields(detail: InteractionDetail, submit: (response: Answer) => void, state: ItemState) {
   const group = element("fieldset");
   const content = element("div", "", "interaction-content");
   const actions = element("div", "", "line");
-  const path = element("p", "任务路径（准入序号） ", "interaction-path");
+  const path = element("details", "", "interaction-path");
+  path.append(element("summary", t("任务路径与准入序号", "Task path and admission numbers")),
+    element("p", t("轮次 ID ", "Turn ID ") + detail.run_id));
+  const trail = element("p");
   for (const { task_id, admission_seq } of detail.lineage) {
-    if (path.childElementCount) path.append(" → ");
-    path.append(element("code", task_id), ` #${admission_seq}`);
+    if (trail.childElementCount) trail.append(" → ");
+    trail.append(element("code", task_id), " #" + admission_seq);
   }
-  content.tabIndex = 0;
-  group.setAttribute("aria-label", detail.kind === "approval" ? "审批" : "回答问题");
-  group.append(content, actions);
+  path.append(trail);
+  group.setAttribute("aria-label", detail.kind === "approval" ? t("审批", "Approval") : t("回答问题", "Answer question"));
+  group.append(content, path, actions);
   if (detail.kind === "approval") {
-    const impact = element("p", `影响 · ${effects(detail.effects)}`, "interaction-effects");
-    impact.append(element("span", `（权限位 ${detail.effects}）`));
-    content.append(impact, element("p", detail.summary, "interaction-text"), path);
-    const deny = element("button", "拒绝");
-    const allow = element("button", "允许本次");
+    const impact = element("p", t("影响 · ", "Effects · ") + effects(detail.effects), "interaction-effects");
+    path.append(element("p", t("权限位 ", "Permission bits ") + detail.effects));
+    const gate = element("p", t("允许本次将放行，拒绝将要求修改。", "Allow once to proceed or deny to request changes."),
+      "interaction-gate");
+    content.append(element("p", detail.summary, "interaction-text"), impact, gate);
+    const deny = element("button", t("拒绝", "Deny"), "interaction-deny");
+    const allow = element("button", t("允许本次", "Allow once"), "interaction-allow");
     deny.onclick = () => submit({ decision: "deny" });
     allow.onclick = () => submit({ decision: "allow" });
     actions.append(deny, allow);
@@ -82,43 +96,49 @@ function fields(detail: InteractionDetail, submit: (response: Answer) => void,
 
   content.append(element("p", detail.question, "interaction-text"));
   const lineage = detail.lineage.map(entry => entry.task_id + "/" + entry.admission_seq).join(">");
-  const saved = drafts.get(key);
-  const draft = saved?.lineage === lineage ? saved : undefined;
+  const draft = state.draft?.lineage === lineage ? state.draft : undefined;
   const options = detail.options ?? [];
+  if (options.length) content.append(element("p", detail.multiple
+    ? t("可多选", "Select one or more") : t("单选", "Select one"), "interaction-instruction"));
   const choices = options.map((text, index) => {
     const input = element("input");
     input.type = detail.multiple ? "checkbox" : "radio";
-    input.name = `question-${detail.task_id}-${detail.id}`;
+    input.name = "question-" + detail.task_id + "-" + detail.id;
     input.checked = draft?.selected.includes(index) ?? false;
     const label = element("label", "", "interaction-choice");
     label.append(input, element("span", text));
     content.append(label);
     return input;
   });
-  const manual = element("label", options.length ? "手输答案优先于选项" : "手输答案", "interaction-manual");
+  const manual = element("label", options.length ? t("或手动输入（优先于选项）", "Or type an answer to override your selection")
+    : t("你的回答", "Your answer"), "interaction-manual");
   const input = element("textarea");
   input.value = draft?.text ?? "";
+  input.placeholder = t("输入回答…", "Type your answer…");
   input.autocomplete = "off";
   input.spellcheck = false;
   input.rows = 2;
   manual.append(input);
-  content.append(manual, path);
+  content.append(manual);
   const bytes = element("span");
-  const send = element("button", "提交回答", "primary");
+  const limit = (8192).toLocaleString(locale);
+  const send = element("button", t("提交回答", "Submit answer"), "primary");
   const answer = () => input.value || options.filter((_, i) => choices[i].checked).join("; ");
   function validate() {
     const value = answer();
     const size = new TextEncoder().encode(value).byteLength;
     const invalid = /[\uD800-\uDFFF]/u.test(value);
-    bytes.textContent = invalid ? "答案须为有效的 UTF-8 文本" : `${size} / 8192 字节`;
+    bytes.textContent = invalid ? t("答案须为有效的 UTF-8 文本", "Use valid UTF-8 text")
+      : size.toLocaleString(locale) + " / " + limit + t(" 字节", " bytes");
     bytes.classList.toggle("invalid", invalid || size > 8192);
     send.disabled = !size || size > 8192 || invalid;
     return send.disabled ? "" : value;
   }
   group.oninput = () => {
+    if (group.disabled || !group.isConnected) return;
     const selected = choices.flatMap((option, index) => option.checked ? [index] : []);
-    if (input.value || selected.length) drafts.set(key, { tree: detail.tree_id, text: input.value, selected, lineage });
-    else drafts.delete(key);
+    if (input.value || selected.length) state.draft = { text: input.value, selected, lineage };
+    else delete state.draft;
     validate();
   };
   send.onclick = () => {
@@ -126,7 +146,6 @@ function fields(detail: InteractionDetail, submit: (response: Answer) => void,
     if (value) submit({ answer: value });
   };
   validate();
-  if (options.length) actions.append(element("span", detail.multiple ? "可多选" : "单选"));
   actions.append(bytes, send);
   return group;
 }
@@ -134,14 +153,18 @@ function fields(detail: InteractionDetail, submit: (response: Answer) => void,
 interface Card {
   item: Pending;
   key: string;
+  state: ItemState;
   row: HTMLLIElement;
   toggle: HTMLButtonElement;
+  title: HTMLElement;
+  badge: HTMLElement;
   body: HTMLDivElement;
   status: HTMLParagraphElement;
   retry: HTMLButtonElement;
+  pictures: HTMLDivElement;
   detail?: InteractionDetail;
-  submitted?: boolean;
-  expired?: boolean;
+  query?: object;
+  error?: string;
 }
 
 export function createInteractions(session: ThreadSession, viewer: MediaViewer) {
@@ -155,66 +178,52 @@ export function createInteractions(session: ThreadSession, viewer: MediaViewer) 
   const receipts = document.querySelector<HTMLElement>("#interaction-receipts")!;
   const output = document.querySelector<HTMLElement>("#output-scroll")!;
   const cards = new Map<string, Card>();
-  // Reopening a tree requires fresh details. Only the user's unsubmitted
-  // input survives, keyed by the exact question in this Core instance.
-  const drafts = new Map<string, QuestionDraft>();
+  // Only user choices and request locks survive a view change. Identity uses
+  // the Core-verified tree, so workspace aliases cannot bypass a lock.
+  const states = new Map<string, ItemState>();
   const learned = new Map<string, Sequence>();
-  // Writes can outlive the view that dispatched them, including an A → B → A switch.
-  const sending = new Set<string>();
   const reminders = new Map<HTMLElement, { tree: string; workspace: string }>();
   let generation = -1;
   let instance = "";
+  let workspaceAtLoad = "";
   let run: string | undefined;
   let pending: Pending[] | undefined;
   let readOnly = "";
-  let active: Card | undefined;
-  let query: object | undefined;
   let workflow: WorkflowSnapshot | undefined;
-  let displayed: InteractionDetail | undefined;
   let connectionAtLoad = session.connection;
-  const pictures = element("div");
+
   trigger.onclick = () => {
-    const target = active?.toggle ?? items.querySelector<HTMLButtonElement>("li > button:enabled");
-    if (target && !target.disabled && !active && items.childElementCount === 1) return target.click();
-    const focus = !target || target.disabled ? panel : target;
-    focus.focus({ preventScroll: true });
-    focus.scrollIntoView({ block: "center" });
+    const first = cards.values().next().value;
+    if (first) expand(first);
   };
 
-  function clearImages() {
-    displayed = undefined;
-    pictures.remove();
-    pictures.replaceChildren();
+  function clearImages(card: Card) {
+    if (!card.pictures.isConnected) return;
+    card.pictures.remove();
+    card.pictures.replaceChildren();
     viewer.update();
   }
 
-  function syncImages() {
-    const card = active;
-    const detail = card?.detail;
+  function syncImages(card: Card) {
+    const { detail, pictures } = card;
     const { connection } = session;
-    const source = workflow;
-    if (!card || !current(card) || detail?.kind !== "approval" || (!detail.media && !source) || readOnlyReason()
-      || session.deleteBlocked || connection.status !== "connected" || connection !== connectionAtLoad
-      || card.submitted || sending.has(card.key)) {
-      if (displayed) clearImages();
-      return;
-    }
-    if (displayed === detail) return;
-    clearImages();
+    if (!detail || detail.kind !== "approval" || !current(card) || readOnlyReason()
+      || connection.status !== "connected" || connection !== connectionAtLoad || card.state.write) return;
     const ack = connection.negotiated;
-    const media = valid(card, detail) && gateMedia(detail, session.workspace, ack, source);
+    const media = valid(card, detail) && gateMedia(detail, session.workspace, ack, workflow);
     if (!media) {
-      invalidate(card, "待审版本与当前调用或执行图不符，请重新核实。");
+      invalidate(card, t("待审版本与当前调用或执行图不符，请重新核实。",
+        "This version does not match the current call or workflow. Check again."));
       return;
     }
     if (!media.length) return;
-    displayed = detail;
     for (const { ref, label, generated } of media) {
       pictures.append(viewer.row(ref, label, generated, ack));
     }
-    if (!source && media.some(item => !videoMime(item.ref.mime))
+    if (!workflow && media.some(item => !videoMime(item.ref.mime))
         && ack.capabilities.includes("workflows_view") && ack.capabilities.includes("media_export")) {
-      pictures.append(element("p", "可打开群星进度核对来源。只有已核实的行星生成图可另存。"));
+      pictures.append(element("p", t("可打开群星进度核对来源。只有已核实的行星生成图可另存。",
+        "Check the source in workflow progress. Only verified images generated by a planet can be saved.")));
     }
     card.body.querySelector(".interaction-content")!.append(pictures);
   }
@@ -223,45 +232,43 @@ export function createInteractions(session: ThreadSession, viewer: MediaViewer) 
     if (view === workflow) return;
     const previous = workflow;
     workflow = view;
-    clearImages();
-    // A lost lease retires every ordinary pending item in that run, even
-    // when our first graph snapshot already carried the resolution request.
-    if (view?.pending?.kind === "lost_run" && view.workspace === session.workspace
-      && view.tree_id === session.selectedTree && view.instance_id === instance && view.pending.run_id === run) {
-      for (const card of cards.values()) if (!card.expired) expire(card);
-      render();
-      return;
-    }
-    // A graph delta may retire a gate before its ordinary tree event arrives.
     const old = previous?.state.in_flight && previous.nodes.get(previous.state.in_flight);
     const next = view?.state.in_flight && view.nodes.get(view.state.in_flight);
-    if (view && previous && old && old.status === "waiting" && view.workspace === previous.workspace
+    // The graph may retire a gate before the ordinary tree event arrives.
+    const retired = view && previous && old && old.status === "waiting" && view.workspace === previous.workspace
       && view.tree_id === previous.tree_id && view.instance_id === previous.instance_id
-      && (!next || next.status !== "waiting" || view.pending || next.interaction_id !== old.interaction_id)) {
+      && (!next || next.status !== "waiting" || view.pending || next.interaction_id !== old.interaction_id);
+    resizePending(() => {
       for (const card of cards.values()) {
-        if (!card.expired && card.item.kind === "approval" && run === old.run_id
+        if (retired && card.item.kind === "approval" && run === old.run_id
           && card.item.task_id === old.task_id && card.item.id === old.interaction_id) expire(card);
+        else {
+          clearImages(card);
+          syncImages(card);
+        }
       }
       render();
-    } else syncImages();
+      return undefined;
+    });
   }
 
   function current(card: Card) {
     const { root, connection } = session;
     // The bridge can settle a write during a disconnect. Keep its original
     // card locked even then. Reading details and sending also require a live view.
-    return generation === session.generation && (connection.status !== "connected"
+    return generation === session.generation && session.workspace === workspaceAtLoad && (connection.status !== "connected"
       || connection.negotiated.instance_id === instance) && root?.tree_id === session.selectedTree
       && root.run_id === run && root.state === "running" && cards.get(card.key) === card
-      && !card.expired && root.pending.some((item) => sameItem(item, card.item));
+      && !card.state.retired && root.pending.some((item) => sameItem(item, card.item));
   }
 
   function readOnlyReason() {
     const { connection } = session;
-    if (connection.status !== "connected") return "连接已断开，待项只读。";
-    if (session.deleteBlocked) return "正在核实会话删除结果，待项只读。";
-    if (!connection.negotiated.capabilities.includes("human_interactions")) return "本次连接不支持审批与提问，待项只读。";
-    return session.caughtUp ? "" : "正在核实当前轮次，待项只读。";
+    if (connection.status !== "connected") return t("连接已断开，待项只读。", "Disconnected. Pending items are read-only.");
+    if (session.deleteBlocked) return t("正在核实会话删除结果，待项只读。", "Checking the deletion result. Pending items are read-only.");
+    if (!connection.negotiated.capabilities.includes("human_interactions")) return t("本次连接不支持审批与提问，待项只读。",
+      "This connection cannot answer questions or approve requests. Pending items are read-only.");
+    return session.caughtUp ? "" : t("正在核实当前轮次，待项只读。", "Syncing the current turn. Pending items are read-only.");
   }
 
   function valid(card: Card, detail: InteractionDetail) {
@@ -279,139 +286,157 @@ export function createInteractions(session: ThreadSession, viewer: MediaViewer) 
   }
 
   function expire(card: Card) {
-    card.expired = true;
-    drafts.delete(card.key);
-    if (displayed && displayed === card.detail) clearImages();
+    card.state.retired = true;
+    delete card.state.draft;
+    cards.delete(card.key);
+    clearImages(card);
     if (card.row.contains(document.activeElement)) {
       const next = card.row.nextElementSibling ?? card.row.previousElementSibling;
-      (next?.querySelector<HTMLButtonElement>(":scope > button:enabled") ?? panel).focus();
+      (next?.querySelector<HTMLButtonElement>(":scope > button") ?? output).focus({ preventScroll: true });
     }
     card.row.remove();
-    if (active === card) active = query = undefined;
+  }
+
+  function hideReceipt(tree: string, workspace: string) {
+    return tree !== session.selectedTree || (workspace !== session.workspace && tree !== session.root?.tree_id);
   }
 
   function unknown(detail: InteractionDetail, workspace: string, core: string, error: unknown) {
     const note = element("div", "", "interaction-receipt");
-    const dismiss = element("button", "已核实，关闭提示");
+    const dismiss = element("button", t("已核实，关闭提示", "Verified, dismiss"));
     dismiss.onclick = () => {
-      if (note.contains(document.activeElement)) {
-        (banner.hidden ? output : trigger).focus();
-      }
+      if (note.contains(document.activeElement)) (banner.hidden ? output : trigger).focus();
       reminders.delete(note);
       note.remove();
     };
-    const kind = detail.kind === "approval" ? "审批" : "回答";
+    const kind = detail.kind === "approval" ? t("审批", "Approval") : t("回答", "Answer");
     note.setAttribute("role", "alert");
     note.tabIndex = 0;
-    note.append(element("p", `${kind} #${detail.id} 应答结果未知。请核实待项，切勿重复提交。
-${describe(error)}
-实例 ${core} · 树 ${detail.tree_id} · 轮次 ${detail.run_id} · 任务 ${detail.task_id}`), dismiss);
+    note.append(element("p", kind + " #" + detail.id + t(" 应答结果未知。请核实待项，切勿重复提交。",
+      " · Result unknown. Check the pending item. Do not submit again.") + "\n" + describe(error)
+      + t("\n实例 ", "\nInstance ") + core + t(" · 树 ", " · Tree ") + detail.tree_id
+      + t(" · 轮次 ", " · Turn ") + detail.run_id + t(" · 任务 ", " · Task ") + detail.task_id), dismiss);
+    note.hidden = hideReceipt(detail.tree_id, workspace);
     reminders.set(note, { tree: detail.tree_id, workspace });
     receipts.append(note);
   }
 
   async function submit(card: Card, detail: InteractionDetail, response: Answer) {
-    if (panel.hidden || active !== card || card.detail !== detail || !current(card) || readOnlyReason()
-      || session.connection !== connectionAtLoad
-      || card.submitted || sending.has(card.key)) return;
     const { workspace, connection } = session;
-    if (connection.status !== "connected") return;
+    const { state } = card;
+    if (panel.hidden || card.body.hidden || card.detail !== detail || !current(card) || readOnlyReason()
+      || connection !== connectionAtLoad || connection.status !== "connected" || state.write) return;
     if (!valid(card, detail) || (detail.kind === "approval" && !gateMedia(detail, workspace, connection.negotiated, workflow))) {
-      invalidate(card, "任务路径或准入序号已变化，请重新核实。");
+      invalidate(card, t("任务路径或准入序号已变化，请重新核实。", "The task path or admission has changed. Check again."));
       return;
     }
     const { tree_id, task_id, id } = detail;
-    // The same pending item can be mounted again while its receipt is in flight.
-    const mounted = () => {
-      const node = cards.get(card.key);
-      return node && current(node) ? node : undefined;
-    };
-    sending.add(card.key);
+    state.write = "sending";
     card.toggle.focus({ preventScroll: true });
-    card.status.textContent = "正在提交应答…";
-    render();
+    refresh(card);
     try {
       if ("decision" in response) {
         await answer_approval({ params: { tree_id, task_id, approval_id: id, decision: response.decision } });
       } else {
         await answer_question({ params: { tree_id, task_id, question_id: id, answer: response.answer } });
-        drafts.delete(card.key);
+        delete state.draft;
       }
-      const target = mounted();
-      if (target) {
-        target.submitted = true;
-        target.retry.hidden = true;
-        target.status.textContent = "已提交，等待 Core 更新。";
-      }
+      state.write = "sent";
     } catch (error) {
       const code = (error as BridgeError)?.code;
-      if (code === "run_unresolved" && !session.isRemoved(tree_id)) unknown(detail, workspace, connection.negotiated.instance_id, error);
-      const target = mounted();
-      if (!target) return;
-      if (code === "interaction_not_pending") expire(target);
-      else if (code === "run_unresolved") invalidate(target, `应答结果未知，请重新核实。\n${describe(error)}`);
-      else target.status.textContent = describe(error);
-    } finally {
-      sending.delete(card.key);
-      render();
+      if (code === "run_unresolved") {
+        state.write = "unknown";
+        if (!session.isRemoved(tree_id)) unknown(detail, workspace, connection.negotiated.instance_id, error);
+      } else {
+        delete state.write;
+        if (code === "interaction_not_pending") state.retired = true;
+        else {
+          const target = cards.get(card.key);
+          if (target?.state === state) target.status.textContent = describe(error);
+        }
+      }
     }
+    // An answer can settle after a disconnect or A → B → A. Only the
+    // original item owns it, even if the original DOM is gone.
+    const target = cards.get(card.key);
+    if (target?.state !== state) return;
+    resizePending(() => {
+      if (state.retired) expire(target);
+      else if (state.write) discardDetails(target);
+      render();
+      return undefined;
+    });
+  }
+
+  function discardDetails(card: Card) {
+    delete card.query;
+    delete card.detail;
+    clearImages(card);
+    if (card.body.contains(document.activeElement)) card.toggle.focus({ preventScroll: true });
+    card.body.querySelector("fieldset")?.remove();
+    card.status.textContent = "";
   }
 
   function invalidate(card: Card, message: string) {
-    if (displayed && displayed === card.detail) clearImages();
-    delete card.detail;
-    if (card.body.contains(document.activeElement)) card.toggle.focus({ preventScroll: true });
-    card.body.querySelector("fieldset")?.remove();
-    card.status.textContent = message;
-    card.retry.hidden = false;
+    discardDetails(card);
+    card.error = message;
+    refresh(card);
   }
 
   async function load(card: Card) {
-    if (active !== card || !current(card) || readOnlyReason() || sending.has(card.key) || card.submitted) return;
-    const request = query = {};
+    const { state } = card;
+    if (card.detail || card.body.hidden || state.reading || state.write === "sending" || state.write === "sent"
+      || !current(card) || readOnlyReason()) return;
     const connection = session.connection;
+    const request = card.query = {};
+    state.reading = true;
+    delete card.error;
     if (document.activeElement === card.retry) card.toggle.focus({ preventScroll: true });
-    card.retry.hidden = true;
-    card.status.textContent = "正在读取详情…";
+    refresh(card);
+    const fresh = () => card.query === request && connection === session.connection && current(card) && !readOnlyReason();
+    const { task_id, kind, id } = card.item;
     try {
-      const { task_id, kind, id } = card.item;
       const detail = await get_interaction({ params: { tree_id: session.selectedTree, task_id, kind, id } });
-      if (connection !== session.connection || query !== request || !current(card) || readOnlyReason()) return;
-      if (!valid(card, detail)) return invalidate(card, "待项身份或任务路径不符，请重新核实。");
+      if (!fresh()) return;
+      if (!valid(card, detail)) {
+        invalidate(card, t("待项身份或任务路径不符，请重新核实。", "Item identity or task path mismatch. Check again."));
+        return;
+      }
       for (const entry of detail.lineage) learned.set(entry.task_id, entry.admission_seq);
-      card.detail = detail;
-      card.body.prepend(fields(detail, (response) => void submit(card, detail, response), drafts, card.key));
-      card.status.textContent = "";
-      syncImages();
-      // The form arrives after the toggle was focused. Reveal the complete
-      // row when it fits, without moving readers who already left the card.
-      if (active === card && document.activeElement === card.toggle) reveal(card);
+      resizePending(() => {
+        // Unknown answers require an explicit, successful read of this very item.
+        delete state.write;
+        delete card.query;
+        card.detail = detail;
+        card.status.textContent = "";
+        card.body.prepend(fields(detail, response => void submit(card, detail, response), state));
+        syncImages(card);
+        refresh(card);
+        return card.body.hidden ? undefined : card.row;
+      });
     } catch (error) {
-      if (!current(card) || connection !== session.connection || query !== request) return;
+      if (!fresh()) return;
       const code = (error as BridgeError)?.code;
       if (code === "interaction_not_pending") {
-        expire(card);
-        render();
-      } else if (query === request && !readOnlyReason()) {
-        const hint = code === "run_unresolved" ? "轮次状态未知，请重新核实。\n" : "";
+        resizePending(() => { expire(card); render(); return undefined; });
+      } else {
+        const hint = code === "run_unresolved" ? t("轮次状态未知，请重新核实。\n", "Turn status unknown. Check again.\n") : "";
         invalidate(card, hint + describe(error));
       }
+    } finally {
+      delete state.reading;
+      // A refreshed view may have waited for this old read to settle.
+      const target = cards.get(card.key);
+      if (target?.state === state) refresh(target);
     }
-  }
-
-  function reveal(card: Card) {
-    card.row.scrollIntoView({ block: card.row.offsetHeight > output.clientHeight ? "start" : "nearest" });
   }
 
   function expand(card: Card) {
-    if (active !== card) {
-      query = undefined;
-      active = card;
-      render();
-      if (!card.detail) void load(card);
-    }
+    if (!current(card)) return;
+    card.state.collapsed = false;
+    refresh(card);
     card.toggle.focus({ preventScroll: true });
-    reveal(card);
+    card.row.scrollIntoView({ block: card.row.offsetHeight > output.clientHeight ? "start" : "nearest" });
   }
 
   function approval(view: WorkflowSnapshot, id: string) {
@@ -419,40 +444,43 @@ ${describe(error)}
       || view.instance_id !== instance || view.state.run_id !== run) return;
     const card = Array.from(cards.values()).find(({ item }) => item.kind === "approval"
       && item.task_id === view.tree_id && item.id === id);
-    if (!card || !current(card) || readOnlyReason() || card.submitted || sending.has(card.key)) return;
+    if (!card || !current(card) || readOnlyReason()) return;
     return () => {
-      if (workflow !== view || !current(card) || readOnlyReason()) return;
-      expand(card);
-      syncImages();
+      if (workflow === view && !readOnlyReason()) expand(card);
     };
   }
 
-  function add(item: Pending, key: string) {
+  function add(item: Pending, key: string, state: ItemState) {
     const row = element("li");
     const toggle = element("button");
+    const title = element("strong");
+    const badge = element("span", "", "interaction-badge");
     const body = element("div", "", "interaction-body");
     const status = element("p");
-    const retry = element("button", "重新核实");
-    const card: Card = { item, key, row, toggle, body, status, retry };
-    body.id = `interaction-${item.id}`;
+    const retry = element("button", t("重新核实", "Check again"));
+    const pictures = element("div");
+    const card: Card = { item, key, state, row, toggle, title, badge, body, status, retry, pictures };
+    row.className = item.kind;
+    body.id = "interaction-" + item.id;
     toggle.setAttribute("aria-controls", body.id);
+    badge.setAttribute("role", "status");
     status.setAttribute("role", "status");
     retry.hidden = true;
     retry.onclick = () => void load(card);
-    const task = item.task_id === session.selectedTree ? "根任务" : "子任务";
-    toggle.title = `${task} ${item.task_id}`;
-    toggle.append(item.kind === "approval" ? "待审批" : "待回答", ` #${item.id}`, element("span", task));
-    if (item.task_id !== session.selectedTree) toggle.append(element("code", item.task_id));
+    const root = item.task_id === session.selectedTree;
+    const task = root ? t("根任务", "Root task") : t("子任务", "Subtask");
+    toggle.title = task + " " + item.task_id;
+    toggle.append(title, element("span", task + (root ? "" : " " + item.task_id.slice(0, 8)) + " · #" + item.id), badge);
     toggle.onclick = () => {
-      if (!current(card) || readOnlyReason()) return;
-      if (active !== card) return expand(card);
-      active = query = undefined;
-      render();
-      if (toggle.disabled) panel.focus();
-      else toggle.focus();
+      if (!current(card)) return;
+      if (state.collapsed) return expand(card);
+      state.collapsed = true;
+      toggle.focus({ preventScroll: true });
+      refresh(card);
+      viewer.update();
     };
-    row.onkeydown = (event) => {
-      if (event.key !== "Escape" || event.isComposing || active !== card) return;
+    row.onkeydown = event => {
+      if (event.key !== "Escape" || event.isComposing || event.keyCode === 229 || state.collapsed) return;
       event.preventDefault();
       if (!event.repeat) toggle.click();
     };
@@ -460,96 +488,127 @@ ${describe(error)}
     row.append(toggle, body);
     items.append(row);
     cards.set(key, card);
+    return card;
+  }
+
+  function refresh(card: Card) {
+    const { state, item, toggle, body, title, badge } = card;
+    const gate = workflow?.state.in_flight && workflow.nodes.get(workflow.state.in_flight);
+    const human = gate && item.kind === "approval" && gate.interaction_id === item.id && gate.status === "waiting"
+      && gate.task_id === item.task_id && gate.run_id === run && workflow?.tree_id === state.tree
+      && workflow.workspace === session.workspace && workflow.instance_id === instance && !workflow.pending
+      && workflow.state.run_id === run && gate.admission_seq === session.root?.start_seq && item.task_id === state.tree
+      && workflow.graph.nodes.some(node => node.node_id === gate.node_id && node.kind === "human_gate");
+    const kind = item.kind === "question" ? t("提问", "Question")
+      : human ? t("人工门", "Human gate") : t("审批", "Approval");
+    if (title.textContent !== kind) title.textContent = kind;
+    toggle.setAttribute("aria-expanded", String(!state.collapsed));
+    body.hidden = !!state.collapsed;
+    const group = body.querySelector("fieldset");
+    if (group) {
+      group.disabled = !!readOnly || !!state.write;
+      if (item.kind === "approval") group.querySelector<HTMLElement>(".interaction-gate")!.hidden = !human;
+    }
+    const unknown = state.write === "unknown";
+    const retry = !readOnly && !card.query && (unknown || !!card.error);
+    card.retry.hidden = !retry;
+    const label = readOnly ? t("只读", "Read-only")
+      : card.query ? t("读取中", "Loading")
+      : state.write === "sending" ? t("提交中", "Submitting")
+      : state.write === "sent" ? t("已提交", "Submitted")
+      : unknown ? t("结果未知", "Unknown")
+      : card.error ? t("需核实", "Check required")
+      : item.kind === "question" ? t("待回答", "Awaiting answer") : t("待审批", "Awaiting approval");
+    if (badge.textContent !== label) badge.textContent = label;
+    if (!group || state.write) {
+      const message = readOnly || card.query || state.write === "sending" ? ""
+        : state.write === "sent" ? t("等待 Core 更新。", "Waiting for Core to update the conversation.")
+        : card.error || (unknown ? t("请先核实此待项，切勿重复提交。", "Check this item. Do not resubmit.") : "");
+      if (card.status.textContent !== message) card.status.textContent = message;
+    }
+    if (!readOnly && !state.write && !state.reading && !group && !card.error && !state.collapsed) void load(card);
   }
 
   function render() {
     for (const [note, target] of reminders) {
-      note.hidden = target.tree !== session.selectedTree
-        || (target.workspace !== session.workspace && target.tree !== session.root?.tree_id);
+      note.hidden = hideReceipt(target.tree, target.workspace);
     }
-    const total = items.childElementCount;
+    const view = workflow;
+    if (view?.pending?.kind === "lost_run" && view.workspace === session.workspace
+      && view.tree_id === session.selectedTree && view.instance_id === instance && view.pending.run_id === run) {
+      for (const card of cards.values()) expire(card);
+    }
     let approvals = 0;
     for (const card of cards.values()) {
-      if (!card.expired && card.item.kind === "approval") approvals++;
+      if (card.item.kind === "approval") approvals++;
+      refresh(card);
     }
-    const kinds = [approvals && `${approvals} 项审批`, total > approvals && `${total - approvals} 个问题`];
-    const breakdown = kinds.filter(Boolean).join("、");
-    const label = `${total} · 当前轮 ${breakdown}`;
-    if (!total && document.activeElement === trigger) document.getElementById("inspect")!.focus();
+    const total = cards.size;
+    const questions = total - approvals;
+    const breakdown = [
+      approvals && (approvals + t(" 项审批", approvals === 1 ? " approval" : " approvals")),
+      questions && (questions + t(" 个问题", questions === 1 ? " question" : " questions")),
+    ].filter(Boolean).join(t("、", ", "));
+    const label = total + t(" · 当前轮 ", " · Current turn · ") + breakdown;
+    if (!total && (document.activeElement === trigger || panel.contains(document.activeElement))) output.focus({ preventScroll: true });
     panel.hidden = banner.hidden = !total;
     if (count.textContent !== label) count.textContent = label;
-    summary.textContent = `当前轮 · ${breakdown}`;
+    summary.textContent = t("当前轮 · ", "Current turn · ") + breakdown;
     summary.title = run ?? "";
-    if (readOnly) {
-      if (items.contains(document.activeElement)) panel.focus({ preventScroll: true });
-      active = query = undefined;
-    }
     hint.hidden = !readOnly;
-    items.tabIndex = readOnly ? 0 : -1;
     hint.textContent = readOnly;
-    for (const card of cards.values()) {
-      const busy = sending.has(card.key);
-      card.toggle.disabled = !!readOnly || (busy && active !== card);
-      card.toggle.setAttribute("aria-expanded", String(active === card));
-      card.body.hidden = active !== card;
-      const group = card.body.querySelector("fieldset");
-      if (group) group.disabled = !!readOnly || busy || !!card.submitted;
-    }
-    syncImages();
   }
 
   function update() {
     const { root, connection } = session;
     const nextInstance = connection.status === "connected" ? connection.negotiated.instance_id : instance;
     const reason = readOnlyReason();
-    if (generation !== session.generation || instance !== nextInstance || run !== root?.run_id) {
-      clearImages();
-      if (instance !== nextInstance) drafts.clear();
-      if (items.contains(document.activeElement)) panel.focus({ preventScroll: true });
+    const reset = generation !== session.generation || workspaceAtLoad !== session.workspace
+      || instance !== nextInstance || run !== root?.run_id;
+    if (!reset && connectionAtLoad === connection && readOnly === reason && pending === root?.pending) return;
+    resizePending(() => {
+      let first: HTMLElement | undefined;
+      if (reset) {
+        if (instance !== nextInstance) states.clear();
+        if (items.contains(document.activeElement)) output.focus({ preventScroll: true });
+        generation = session.generation;
+        workspaceAtLoad = session.workspace;
+        instance = nextInstance;
+        run = root?.run_id;
+        pending = undefined;
+        cards.clear();
+        learned.clear();
+        items.replaceChildren();
+        viewer.update();
+      } else if (connectionAtLoad !== connection || reason) {
+        for (const card of cards.values()) discardDetails(card);
+        learned.clear();
+      }
       connectionAtLoad = connection;
-      generation = session.generation;
-      instance = nextInstance;
-      run = root?.run_id;
-      active = query = pending = undefined;
-      cards.clear();
-      learned.clear();
-      items.replaceChildren();
-    } else if (connectionAtLoad !== connection) {
-      connectionAtLoad = connection;
-      query = undefined;
-      for (const card of cards.values()) {
-        if (card.detail || active === card) invalidate(card, "连接已变化，请重新核实。");
-        if (card.submitted) {
-          card.status.textContent = "已提交，等待 Core 更新。";
-          card.retry.hidden = true;
+      readOnly = reason;
+      if (root && pending !== root.pending) {
+        pending = root.pending;
+        const keys = new Set<string>();
+        for (const item of pending) {
+          const key = JSON.stringify([instance, root.tree_id, root.run_id, item.task_id, item.kind, item.id]);
+          keys.add(key);
+          const state = states.get(key) ?? { tree: root.tree_id };
+          states.set(key, state);
+          if (!cards.has(key) && !state.retired) {
+            const card = add(item, key, state);
+            first ??= card.row;
+          }
         }
+        for (const [key, card] of cards) if (!keys.has(key)) expire(card);
+        for (const [key, state] of states) if (state.tree === root.tree_id && !keys.has(key)) states.delete(key);
       }
-    } else if (pending === root?.pending && readOnly === reason) return syncImages();
-    readOnly = reason;
-    if (root && pending !== root.pending) {
-      pending = root.pending;
-      const keys = new Set<string>();
-      for (const item of pending) {
-        // Core already checked this tree's workspace identity. Path aliases
-        // must share the same draft and in-flight submission lock.
-        const key = JSON.stringify([instance, root.tree_id, root.run_id, item.task_id, item.kind, item.id]);
-        keys.add(key);
-        if (!cards.has(key)) add(item, key);
-      }
-      for (const [key, card] of cards) {
-        if (keys.has(key)) continue;
-        expire(card);
-        cards.delete(key);
-      }
-      for (const [key, draft] of drafts) {
-        if (draft.tree === root.tree_id && !keys.has(key)) drafts.delete(key);
-      }
-    }
-    render();
+      render();
+      return first;
+    });
   }
 
   function forgetTree(tree: string) {
-    for (const [key, draft] of drafts) if (draft.tree === tree) drafts.delete(key);
+    for (const [key, state] of states) if (state.tree === tree) states.delete(key);
     for (const [note, target] of reminders) if (target.tree === tree) {
       reminders.delete(note);
       note.remove();

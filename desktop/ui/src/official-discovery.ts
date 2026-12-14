@@ -1,3 +1,4 @@
+import { t, locale } from "./i18n";
 import { config_get, official_models_discover } from "./bridge";
 import { officialPrograms } from "./model-presets";
 import { inspectionProblem } from "./provider-inspection";
@@ -63,10 +64,10 @@ export async function discoverOfficial(ack: Negotiated, params: OfficialModelsDi
 
 function version(program: OfficialProgram) {
   const source = {
-    path: "PATH", desktop: "桌面版", npm: "npm", standalone: "独立安装", configured: "已保存路径",
+    path: "PATH", desktop: t("桌面版", "Desktop"), npm: "npm", standalone: t("独立安装", "Standalone"), configured: t("已保存路径", "Saved path"),
   }[program.source];
   const status = {
-    verified: "已校验", gui_only: "仅图形界面", unverified: "未通过校验", unsafe: "位置不安全",
+    verified: t("已校验", "Verified"), gui_only: t("仅图形界面", "GUI only"), unverified: t("未通过校验", "Unverified"), unsafe: t("位置不安全", "Unsafe location"),
   }[program.state];
   return [source, program.app_version, program.version && "CLI " + program.version, status].filter(Boolean).join(" · ");
 }
@@ -74,15 +75,18 @@ function version(program: OfficialProgram) {
 export function officialSummary(report: OfficialModelsDiscoverReport, showVersion = true) {
   const program = report.programs.find(p => p.id === report.installation_id);
   const result = {
-    ok: "程序返回 " + report.models.length + " 项，可能含缓存，不保证账号权限",
-    missing: "未找到所选 CLI，请核对安装",
-    unverified: "所选程序未通过校验，请核对版本",
-    signed_out: "请先在官方程序登录",
-    blocked: "程序或本机设置未通过检查",
-    empty: "程序未返回模型",
-    failed: "未能获取模型",
+    ok: locale === "zh-CN"
+      ? `程序返回 ${report.models.length.toLocaleString(locale)} 项，可能含缓存，不保证账号权限`
+      : `Results returned · ${report.models.length.toLocaleString(locale)} (may include cached results, access not guaranteed)`,
+    missing: t("未找到所选 CLI，请核对安装", "Selected CLI not found. Check the installation"),
+    unverified: t("所选程序未通过校验，请核对版本",
+      "The selected program failed verification. Check the version"),
+    signed_out: t("请先在官方程序登录", "Sign in to the official program first"),
+    blocked: t("程序或本机设置未通过检查", "The program or local settings failed validation"),
+    empty: t("程序未返回模型", "The program returned no models"),
+    failed: t("未能获取模型", "Couldn’t fetch models"),
   }[report.state];
-  const login = report.login === "chatgpt" ? "ChatGPT" : report.login === "api_key" ? "API 密钥" : "";
+  const login = report.login === "chatgpt" ? "ChatGPT" : report.login === "api_key" ? t("API 密钥", "API key") : "";
   return [showVersion && program && version(program), login, result].filter(Boolean).join(" · ");
 }
 
@@ -97,15 +101,16 @@ interface Options {
 
 export function officialDiscovery({ connection, product, saved, program, models, check }: Options) {
   const root = element("div", "", "official-discovery");
-  const label = element("label", "安装版本");
+  const label = element("label", t("安装版本", "Installed version"));
   const choices = element("select");
   label.append(choices);
   const line = element("div", "", "line");
   const status = element("p", "", "setup-hint");
   status.setAttribute("role", "status");
-  const retry = element("button", "获取模型", "quiet");
-  const browse = element("button", "查询默认程序及其他版本", "quiet");
-  browse.title = "列出本机安装并通过默认程序查询模型，可能联网。选择版本后才会改变草稿中的路径。";
+  const retry = element("button", t("获取模型", "Fetch models"), "quiet");
+  const browse = element("button", t("查询默认程序及其他版本", "Check default and other versions"), "quiet");
+  browse.title = t("列出本机安装并通过默认程序查询模型，可能联网。选择版本后才会改变草稿中的路径。",
+    "Lists local installations and queries models through the default program. This may use the network. The draft path changes only after you select a version.");
   retry.type = browse.type = "button";
   line.append(status, retry, browse);
   root.append(label, line);
@@ -126,7 +131,7 @@ export function officialDiscovery({ connection, product, saved, program, models,
     report = undefined;
     status.classList.remove("warning");
     status.textContent = "";
-    retry.textContent = "获取模型";
+    retry.textContent = t("获取模型", "Fetch models");
     browse.disabled = false;
     check?.stop();
   }
@@ -151,7 +156,7 @@ export function officialDiscovery({ connection, product, saved, program, models,
     label.hidden = !program || !programs.length || programs.length === 1 && programs[0].source === "configured";
     if (label.hidden) return;
     const placeholder = new Option(saved && program?.value === saved.provider.executable
-      ? "沿用已保存的程序" : "请选择已校验的 CLI", "");
+      ? t("沿用已保存的程序", "Keep saved program") : t("请选择已校验的 CLI", "Choose a verified CLI"), "");
     placeholder.disabled = true;
     choices.replaceChildren(placeholder);
     for (const item of programs) {
@@ -177,8 +182,10 @@ export function officialDiscovery({ connection, product, saved, program, models,
     showPrograms();
     status.classList.toggle("warning", !browsing && result.state !== "ok");
     status.textContent = browsing ? programs.some(item => item.state === "verified")
-      ? "请选择要保存的版本，原路径尚未更改。" : "未找到已校验的 CLI，原路径尚未更改。"
-      : officialSummary(result, !selected) + (result.state === "ok" ? "。" : "。可离线填写。");
+      ? t("请选择要保存的版本，原路径尚未更改。",
+        "Select a version to save. The original path hasn’t changed.") : t("未找到已校验的 CLI，原路径尚未更改。",
+        "No verified CLI found. The original path hasn’t changed.")
+      : officialSummary(result, !selected) + (result.state === "ok" ? t("。", ".") : t("。可离线填写。", ". You can enter a model offline."));
     if (!browsing) models?.(result.models, false);
   }
 
@@ -197,19 +204,20 @@ export function officialDiscovery({ connection, product, saved, program, models,
     if (!available) {
       if (pending || report || programs.length) stop();
       root.hidden = false;
-      status.textContent = "本次连接不支持查询官方模型或保存强度，可离线填写模型名。";
+      status.textContent = t("本次连接不支持查询官方模型或保存强度，可离线填写模型名。",
+        "This connection can’t query official models or save reasoning effort. You can enter a model name offline.");
       if (discover) void check?.update(true);
       return;
     }
     if (manual && !browsing) {
-      if (label.hidden) status.textContent = "手填路径请保存后查询。";
+      if (label.hidden) status.textContent = t("手填路径请保存后查询。", "Save the custom path before querying.");
       return;
     }
     if (!discover) return;
     if (reuse && original && reuse.product === driver && reuse.provider_id === saved?.provider.id
       && reuse.expected_revision === saved?.revision) {
       show(reuse, false);
-      retry.textContent = "重新获取";
+      retry.textContent = t("重新获取", "Fetch again");
       return;
     }
     clear();
@@ -227,22 +235,23 @@ export function officialDiscovery({ connection, product, saved, program, models,
       }
     }
     retry.hidden = false;
-    retry.textContent = "取消查询";
+    retry.textContent = t("取消查询", "Cancel query");
     browse.disabled = true;
-    status.textContent = browsing ? "正在查找版本并查询默认程序…" : "正在查询本机程序，可能联网，不发送对话…";
+    status.textContent = browsing ? t("正在查找版本并查询默认程序…", "Finding versions and querying the default program…") : t("正在查询本机程序，可能联网，不发送对话…",
+      "Querying the local program. This may use the network. No chat messages will be sent…");
     let result: OfficialModelsDiscoverReport | undefined;
     try {
       result = await discoverOfficial(ack, params, controller.signal, current);
     } catch (error) {
       if (!current()) return;
       status.classList.add("warning");
-      status.textContent = inspectionProblem(error) + "。可离线填写。";
+      status.textContent = inspectionProblem(error) + t("。可离线填写。", ". You can enter a model offline.");
     }
     if (!current()) return;
     pending = undefined;
     browse.disabled = false;
     retry.hidden = !!manual;
-    retry.textContent = "重新获取";
+    retry.textContent = t("重新获取", "Fetch again");
     if (result) show(result, browsing);
     if (isDefault()) void check?.update(true);
   }
@@ -265,7 +274,7 @@ export function officialDiscovery({ connection, product, saved, program, models,
     if (!event.isTrusted || event.detail > 1) return;
     if (!pending) return void update(true);
     clear();
-    status.textContent = "已取消，仍可离线填写。";
+    status.textContent = t("已取消，仍可离线填写。", "Canceled. You can still enter a model offline.");
   };
   return { root, update, stop, reset, isDefault, result: () => report };
 }

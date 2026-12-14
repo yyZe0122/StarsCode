@@ -1,3 +1,4 @@
+import { t } from "./i18n";
 import { Channel, isTauri } from "@tauri-apps/api/core";
 import {
   connection_state, list_roots, list_sessions, list_workspaces, root_view, subscribe_applied, subscribe_open, unsubscribe,
@@ -109,7 +110,8 @@ export class ThreadSession {
   }
   get notice(): string {
     if (this.root || this.opening || !this.lastRun) return this.message;
-    return [this.message, `跟随中断，上次核实的树 ID ${this.tree} · 轮次 ID ${this.lastRun}。请在其他端核实后接管。`]
+    return [this.message, t(`跟随中断，上次核实的树 ID ${this.tree} · 轮次 ID ${this.lastRun}。请在其他端核实后接管。`,
+      `Live updates interrupted. Last verified tree ID ${this.tree} · Turn ID ${this.lastRun}. Verify in another client before taking over.`)]
       .filter(Boolean).join("\n");
   }
   private set notice(value: string) { this.message = value; }
@@ -126,17 +128,18 @@ export class ThreadSession {
 
   managementTarget(pendingDelete?: string): SessionTarget | string {
     const { connection, generation, workspace, tree, root } = this;
-    if (connection.status !== "connected") return "请先重新连接本机 Core。";
-    if (!connection.negotiated.capabilities.includes("session_manage")) return "本次连接不支持会话管理。";
-    if (!tree || !workspace) return "请先打开已有会话。";
-    if (this.deleteBlocked && tree !== pendingDelete) return "请先等待删除回执或核实上次删除的结果。";
-    if (!root && !this.opening) return "当前会话未核实，请重新打开。";
-    if (!root || root.tree_id !== tree || !this.caughtUp) return "请等待当前会话同步完成。";
-    if (root.state === "running") return "当前轮次运行中，结束后才能管理会话。";
+    if (connection.status !== "connected") return t("请先重新连接本机 Core。", "Reconnect to the local Core first.");
+    if (!connection.negotiated.capabilities.includes("session_manage")) return t("本次连接不支持会话管理。", "This connection cannot manage conversations.");
+    if (!tree || !workspace) return t("请先打开已有会话。", "Open an existing conversation first.");
+    if (this.deleteBlocked && tree !== pendingDelete) return t("请先等待删除回执或核实上次删除的结果。",
+      "Wait for the deletion receipt or verify the last deletion result.");
+    if (!root && !this.opening) return t("当前会话未核实，请重新打开。", "Conversation unverified. Reopen it.");
+    if (!root || root.tree_id !== tree || !this.caughtUp) return t("请等待当前会话同步完成。", "Wait for the current conversation to sync.");
+    if (root.state === "running") return t("当前轮次运行中，结束后才能管理会话。", "Wait for this turn to end before managing the conversation.");
     // A list can be ahead of the stream, but cannot establish that the root is idle.
     const entry = this.sessions?.items.get(tree);
     if (entry && "head_seq" in entry && BigInt(entry.head_seq) > BigInt(root.head_seq)) {
-      return "会话有新变更，请等待实时进度同步。";
+      return t("会话有新变更，请等待实时进度同步。", "Conversation changed. Wait for live updates to sync.");
     }
     return { connection, generation, workspace, tree_id: tree, base_head_seq: root.head_seq };
   }
@@ -173,7 +176,7 @@ export class ThreadSession {
     this.onChange();
     let receivedOutcome = false;
     try {
-      if (!isTauri()) throw new Error("请在 StarsCode 桌面应用中打开此页。");
+      if (!isTauri()) throw new Error(t("请在 StarsCode 桌面应用中打开此页。", "Open this page in StarsCode Desktop."));
       if (this.observer) this.observer.onmessage = () => {};
       const observer = new Channel<ConnectionState>((state) => {
         receivedOutcome ||= state.status === "connected" || state.status === "closed"
@@ -228,7 +231,7 @@ export class ThreadSession {
   openWorkspace(path: string): void {
     if (this.connection.status !== "connected") return;
     if (!/^(?:[a-zA-Z]:[\\/]|[\\/]{2}[^\\/]+[\\/][^\\/]+)/.test(path)) {
-      this.notice = "请输入工作区的绝对路径。";
+      this.notice = t("请输入工作区的绝对路径。", "Enter an absolute workspace path.");
       this.onChange();
       return;
     }
@@ -321,12 +324,13 @@ export class ThreadSession {
   async openTree(id: string): Promise<void> {
     id = id.trim();
     if (this.isRemoved(id)) {
-      this.notice = "该会话已移出，无法再次打开。";
+      this.notice = t("该会话已移出，无法再次打开。", "This conversation was removed and cannot be reopened.");
       this.onChange();
       return;
     }
     if (!this.workspace || !/^[0-9a-f]{32}$/.test(id) || this.connection.status !== "connected") {
-      this.notice = "请先连接 Core、打开工作区并输入 32 位小写十六进制树 ID。";
+      this.notice = t("请先连接 Core、打开工作区并输入 32 位小写十六进制树 ID。",
+        "Connect to Core, open a workspace and enter a 32-digit lowercase hexadecimal tree ID.");
       this.onChange();
       return;
     }
@@ -350,7 +354,7 @@ export class ThreadSession {
       }
       const view = await root_view({ params: { tree_id, workspace: this.workspace } });
       if (generation !== this.generation) return;
-      if (view.tree_id !== tree_id) throw new Error("首屏与当前线程不符。");
+      if (view.tree_id !== tree_id) throw new Error(t("首屏与当前线程不符。", "The initial view does not match this conversation."));
       this.projection = new ThreadProjection(view);
       this.onChange();
       if (generation !== this.generation) return;
@@ -368,10 +372,10 @@ export class ThreadSession {
       if (this.stream) return this.recover(this.stream, describe(error));
       this.opening = false;
       const problem = error as BridgeError;
-      const verify = this.workflowTree ? "群星进度" : "核实群星";
-      this.notice = this.deleteBlocked ? "会话暂时不可读，请核实删除结果。"
+      const verify = this.workflowTree ? t("群星进度", "Workflow progress") : t("核实群星", "Check workflow");
+      this.notice = this.deleteBlocked ? t("会话暂时不可读，请核实删除结果。", "Conversation temporarily unavailable. Verify the deletion result.")
         : problem?.code === "run_unresolved"
-          ? [`轮次状态未核实，若为群星系统请从顶部点“${verify}”。`, problem.code, problem.request_id].filter(Boolean).join(" · ")
+          ? [t(`轮次状态未核实，若为群星系统请从顶部点“${verify}”。`, `Turn status unverified. For workflows, select “${verify}” at the top.`), problem.code, problem.request_id].filter(Boolean).join(" · ")
         : describe(error);
       this.onChange();
     }
@@ -383,13 +387,13 @@ export class ThreadSession {
     let awaitingBridge = false;
     try {
       if (frame.kind === "ended") {
-        this.recover(stream, frame.error ? describe(frame.error) : "订阅已结束。");
+        this.recover(stream, frame.error ? describe(frame.error) : t("订阅已结束。", "Subscription ended."));
         return;
       }
       if (frame.kind === "boundary") {
         stream.wire = frame;
         if (BigInt(frame.boundary.head_seq) < BigInt(this.root!.head_seq)) {
-          throw new Error("订阅树头早于已应用的首屏。");
+          throw new Error(t("订阅树头早于已应用的首屏。", "Subscription head predates the initial view."));
         }
         stream.snapshot = frame.boundary.mode === "snapshot";
         this.opening = false;
@@ -406,7 +410,7 @@ export class ThreadSession {
         seq = frame.snapshot.snapshot_seq;
         if (!stream.snapshot || seq !== stream.wire.boundary.head_seq || frame.snapshot.tree_id !== this.tree
           || frame.root_view.tree_id !== this.tree || BigInt(frame.root_view.head_seq) < BigInt(seq)) {
-          throw new Error("快照与当前订阅不符。");
+          throw new Error(t("快照与当前订阅不符。", "Snapshot does not match the current subscription."));
         }
         stream.snapshot = false;
         this.generation++;
@@ -414,12 +418,12 @@ export class ThreadSession {
         this.projection = new ThreadProjection(frame.root_view);
         this.onChange();
       } else {
-        if (stream.snapshot || frame.tree_id !== this.tree) throw new Error("事件与当前订阅不符。");
-        if (frame.event.candidate && !this.candidateAccess) throw new Error("模板候选的查看权限已变化。");
+        if (stream.snapshot || frame.tree_id !== this.tree) throw new Error(t("事件与当前订阅不符。", "Event does not match the current subscription."));
+        if (frame.event.candidate && !this.candidateAccess) throw new Error(t("模板候选的查看权限已变化。", "Permission to view profile candidates changed."));
         const projection = this.projection!;
         seq = frame.event.seq;
         const offset = BigInt(seq) - BigInt(projection.view.head_seq);
-        if (offset > 1n) throw new Error("订阅事件序号不连续。");
+        if (offset > 1n) throw new Error(t("订阅事件序号不连续。", "Gap in subscription event sequence."));
         if (offset === 1n) {
           let check: RootView | undefined;
           if (projection.needsView(frame.event, this.effortAccess)) {
@@ -455,7 +459,7 @@ export class ThreadSession {
   }
 
   private recover(stream: Stream, message: string) {
-    if (this.deleteBlocked) message = "跟随已中断，请核实删除结果。";
+    if (this.deleteBlocked) message = t("跟随已中断，请核实删除结果。", "Live updates interrupted. Verify the deletion result.");
     if (stream.retry && this.connection.status === "connected") {
       void this.open(this.tree, message);
       return;

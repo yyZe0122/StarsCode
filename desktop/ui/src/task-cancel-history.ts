@@ -29,12 +29,12 @@ export async function readCall(query: Query, current: () => boolean) {
       if (row.run_id !== run_id || row.admission_seq !== admission) return;
       if (row.type === "task_end" || (row.type === "task.state"
         && (row.state === "failed" || row.state === "cancelled"))) {
-        return { admission, status: "已结束" };
+        return { admission, state: "ended" } as const;
       }
-      if (row.type === "task.cancel_requested") return { admission, status: "已记录取消请求，等待终态" };
+      if (row.type === "task.cancel_requested") return { admission, state: "requested" } as const;
       if (row.type === "task.admitted") {
         if (row.seq !== admission) return;
-        return { admission, status: "" };
+        return { admission, state: "open" } as const;
       }
     }
     const before = page.next_before_seq;

@@ -1,3 +1,4 @@
+import { t } from "./i18n";
 import { cancel_run, requiresTurnTicket, start_turn } from "./bridge";
 import { supportsVideoInput, videoMime } from "./types";
 import { createHandoff } from "./handoff";
@@ -28,7 +29,7 @@ function icon(path: string) {
 
 function select(...values: string[]) {
   const menu = element("select");
-  menu.append(new Option("不指定", ""), ...values.map((value) => new Option(value, value)));
+  menu.append(new Option(t("不指定", "Unspecified"), ""), ...values.map((value) => new Option(value, value)));
   return menu;
 }
 
@@ -47,9 +48,9 @@ function show(node: HTMLElement, text: string) {
 
 export function createComposer(session: ThreadSession, workflowRecords: HTMLButtonElement, mediaRecords: HTMLButtonElement) {
   const panel = element("section", "", "composer");
-  panel.setAttribute("aria-label", "轮次控制");
+  panel.setAttribute("aria-label", t("轮次控制", "Turn controls"));
   const last = element("details", "", "last");
-  const receipt = element("summary", "最近一次发送回执");
+  const receipt = element("summary", t("最近一次发送回执", "Last send receipt"));
   const sentIds = element("p", "", "hint");
   const sent = element("p", "", "sent");
   last.append(receipt, sentIds, sent);
@@ -57,7 +58,7 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
   const models = element("div", "", "model-choice");
   const active = element("p", "", "hint");
   const planned = element("p");
-  const restore = element("button", "撤销换模", "quiet restore-model");
+  const restore = element("button", t("撤销换模", "Undo model change"), "quiet restore-model");
   const manual = element("button", "", "quiet access");
   const permission = element("span");
   manual.append(icon("M12 2 4 5v6c0 5 4 9 8 11 4-2 8-6 8-11V5z M9 12l2 2 4-4"), permission);
@@ -65,13 +66,13 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
   settings.id = "turn-settings";
   settings.popover = "auto";
   settings.tabIndex = -1;
-  settings.setAttribute("aria-label", "模式、恒星与完整绑定");
+  settings.setAttribute("aria-label", t("模式、恒星与完整绑定", "Mode, star and full binding"));
   manual.popoverTargetElement = settings;
   manual.setAttribute("aria-controls", settings.id);
   const note = element("p", "", "hint");
   const fields = element("div", "", "choices");
-  const reset = element("button", "清除选择", "quiet");
-  const labels = { driver: "后端", model: "完整模型引用", mode: "请求模式", provider: "实例 ID 校验", role: "根任务职责" };
+  const reset = element("button", t("清除选择", "Clear selection"), "quiet");
+  const labels = { driver: t("后端", "Driver"), model: t("完整模型引用", "Full model reference"), mode: t("请求模式", "Requested mode"), provider: t("实例 ID 校验", "Verify instance ID"), role: t("根任务职责", "Root task role") };
   const input = element("textarea");
   input.id = "draft";
   input.rows = 2;
@@ -79,20 +80,20 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
   input.setAttribute("aria-keyshortcuts", "Control+Enter");
   const controls = {
     input, driver: select("native", "codex", "claude", "acp"), model: field("provider/model"),
-    mode: select("agent", "plan"), provider: field("可选，核对模型前缀"), role: field("general / explore / 自定义"),
+    mode: select("agent", "plan"), provider: field(t("可选，核对模型前缀", "Optional, check the model prefix")), role: field(t("general / explore / 自定义", "general / explore / custom")),
   };
   const antigravity = new Option("antigravity · Gemini", "antigravity");
   controls.driver.add(antigravity);
-  controls.mode.setAttribute("aria-label", "下一轮请求模式");
-  controls.mode.title = "下一轮请求模式";
+  controls.mode.setAttribute("aria-label", t("下一轮请求模式", "Requested mode for next turn"));
+  controls.mode.title = t("下一轮请求模式", "Requested mode for next turn");
   for (const key of choices) {
     const label = element("label", labels[key]);
     label.append(controls[key]);
     fields.append(label);
   }
   const caption = element("div", "", "line");
-  const heading = element("h3", "模式与绑定");
-  const done = element("button", "完成", "quiet");
+  const heading = element("h3", t("模式与绑定", "Mode and binding"));
+  const done = element("button", t("完成", "Done"), "quiet");
   done.onclick = () => {
     settings.hidePopover();
     manual.focus();
@@ -128,7 +129,7 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
     if (picker.menu.matches(":popover-open")) picker.menu.hidePopover();
     if (draft.effort || choices.some(key => draft.edits[key])) {
       showSettings(true);
-      heading.textContent = "选用恒星前请先清除选择";
+      heading.textContent = t("选用恒星前请先清除选择", "Clear your selection before choosing a star");
       reset.focus();
       return;
     }
@@ -138,7 +139,7 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
   const profileModel = element("button", "", "quiet profile-model");
   profileModel.popoverTargetElement = settings;
   const effort = element("select", "", "turn-effort");
-  effort.setAttribute("aria-label", "本轮推理强度");
+  effort.setAttribute("aria-label", t("本轮推理强度", "Reasoning effort for this turn"));
   models.append(picker.trigger, profileModel, effort);
   roleActions.append(roles.trigger, roles.clear, restore, reset);
 
@@ -150,7 +151,7 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
   const feedback = element("p", "", "feedback");
   const actions = element("div", "", "actions");
   const check = element("button");
-  const cancel = element("button", "取消当前整轮", "cancel");
+  const cancel = element("button", t("取消当前整轮", "Cancel entire turn"), "cancel");
   const send = element("button", "", "primary send");
   send.append(icon("M12 20V4m-7 7 7-7 7 7"));
   hint.setAttribute("role", "status");
@@ -185,13 +186,13 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
   editor.append(attachments.row, input, actions);
   const card = element("section", "", "chat-card cancel-run");
   card.hidden = true;
-  card.setAttribute("aria-label", "确认取消整轮");
+  card.setAttribute("aria-label", t("确认取消整轮", "Confirm cancellation"));
   const identity = element("p");
-  const keep = element("button", "继续运行");
-  const confirm = element("button", "确认取消整轮", "cancel");
+  const keep = element("button", t("继续运行", "Keep running"));
+  const confirm = element("button", t("确认取消整轮", "Confirm cancellation"), "cancel");
   const buttons = element("div", "", "line");
   buttons.append(keep, confirm);
-  card.append(element("h3", "取消当前轮次及其所有活动子任务？"), identity, buttons);
+  card.append(element("h3", t("取消当前轮次及其所有活动子任务？", "Cancel this turn and all its active subtasks?")), identity, buttons);
   document.getElementById("conversation-cards")!.append(card);
   panel.append(status, editor, manual, settings);
   panel.hidden = true;
@@ -223,18 +224,21 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
     if (!force && main?.current()) return;
     const current = (): boolean => main?.current === current && connection === session.connection
       && workspace === session.workspace && generation === session.generation && !session.selectedTree;
-    main = { current, message: "正在读取主模型…" };
+    main = { current, message: t("正在读取主模型…", "Loading the main model…") };
     void catalogModel("running", current).then(binding => {
       if (!current()) return;
       if (binding && draft.inherited && !sameModel(draft.inherited, binding) && !draft.edits.model && !draft.profile
           && hasInput(draft.edits.input?.value ?? "") && draft.unresolvedAt === undefined && (!draft.sending || draft.checkingModel)) {
-        draft.error = "主模型已变化，草稿已保留。请核对新主模型后再发送。";
+        draft.error = t("主模型已变化，草稿已保留。请核对新主模型后再发送。",
+          "The main model changed. Your draft is safe. Check the new model before sending.");
       }
-      main = binding ? { current, binding, message: "" } : { current, message: "未找到主模型，请在设置中配置或选择模型。" };
+      main = binding ? { current, binding, message: "" } : { current, message: t("未找到主模型，请在设置中配置或选择模型。",
+        "No main model found. Set one in Settings or choose a model.") };
       update();
     }, () => {
       if (!current()) return;
-      main = { current, message: "主模型读取失败，请重新打开模型目录或手填后端和完整引用。" };
+      main = { current, message: t("主模型读取失败，请重新打开模型目录或手填后端和完整引用。",
+        "Could not load the main model. Reopen the catalog or enter the driver and full model reference.") };
       update();
     });
   }
@@ -272,13 +276,14 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
     effort.hidden = !values.length && !selected;
     effort.disabled = session.deleteBlocked || session.workflowTree || !!draft.profile;
     effort.classList.toggle("staged", !!selected);
-    effort.title = (selectedTree ? "下一轮" : "本次") + "推理强度，仅本轮生效。";
+    effort.title = selectedTree ? t("下一轮推理强度，仅本轮生效。", "Reasoning effort for the next turn only.")
+      : t("本次推理强度，仅本轮生效。", "Reasoning effort for this turn only.");
     const key = JSON.stringify([values, stale ? selected.value : ""]);
     if (renderedOptions !== key) {
       renderedOptions = key;
-      effort.replaceChildren(new Option("默认", ""), ...values.map(value => new Option(value, value)));
+      effort.replaceChildren(new Option(t("默认", "Default"), ""), ...values.map(value => new Option(value, value)));
       if (stale) {
-        const prior = new Option(selected.value + " · 待核实", "");
+        const prior = new Option(selected.value + t(" · 待核实", " · Unverified"), "");
         prior.disabled = true;
         effort.add(prior);
       }
@@ -309,9 +314,10 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
   }
 
   function nextRequest() {
-    if (session.deleteBlocked) return "正在确认删除结果，草稿和下一轮选择暂时只读。";
+    if (session.deleteBlocked) return t("正在确认删除结果，草稿和下一轮选择暂时只读。",
+      "Checking the deletion result. Your draft and next-turn settings are read-only.");
     if (draft.readOnlyReason) return draft.readOnlyReason;
-    if (draft.checkingModel) return "正在核对模型…";
+    if (draft.checkingModel) return t("正在核对模型…", "Checking model…");
     const next = nextTurn(session, draft, session.root?.effort_locked ?? profiledTrees.has(session.selectedTree), main?.binding);
     if (typeof next !== "string" && !draft.profile && !draft.edits.model && main?.message) return main.message;
     if (typeof next === "string" || !draft.attachment || session.connection.status !== "connected") return next;
@@ -391,7 +397,7 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
     manual.hidden = workflowTree;
     picker.trigger.hidden = fields.hidden = reset.hidden = stagedRole;
     profileModel.hidden = !stagedRole;
-    if (!selected.length || !settings.matches(":popover-open")) heading.textContent = stagedRole ? "恒星绑定" : "模式与绑定";
+    if (!selected.length || !settings.matches(":popover-open")) heading.textContent = stagedRole ? t("恒星绑定", "Star binding") : t("模式与绑定", "Mode and binding");
     const capable = connection.status !== "connected" || connection.negotiated.capabilities.includes("turn_selection");
     antigravity.disabled = connection.status !== "connected" || !!antigravityProblem(connection.negotiated);
     // Keep the confirmed draft copyable, but do not accept edits a late
@@ -416,14 +422,16 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
     if (binding && !selectedTree) draft.inherited = binding;
     const source = root?.selection;
     const driver = controls.driver.value || source?.driver || (controls.model.value ? "native" : binding?.driver);
-    const model = controls.model.value || (selectedTree ? source?.model ?? "等待同步" : binding?.model ?? (main?.message ? "待核对" : "Core 默认"));
-    const staleEffort = updateEffort(driver, model, stagedRole || profiled || workflowTree);
-    const mode = selectedTree ? `当前 · ${source?.requested_mode ?? "待核实"}` : "默认 · agent";
+    const reference = controls.model.value || (selectedTree ? source?.model : binding?.model);
+    const staleEffort = updateEffort(driver, reference ?? "", stagedRole || profiled || workflowTree);
+    const model = reference ?? (selectedTree ? t("等待同步", "Waiting for sync")
+      : main?.message ? t("待核对", "Needs review") : t("Core 默认", "Core default"));
+    const mode = selectedTree ? t(`当前 · ${source?.requested_mode ?? "待核实"}`, `Current · ${source?.requested_mode ?? "Unverified"}`) : t("默认 · agent", "Default · agent");
     if (controls.mode.options[0].text !== mode) controls.mode.options[0].text = mode;
     const selection = selected.map((name) => `${labels[name]} ${controls[name].value}`).join(" · ");
     const { trigger, label } = picker;
     const origin = !controls.model.value && binding ? sources[binding.basis] : "";
-    const prefix = selectedTree ? "下一轮" : staged ? "本次" : "主模型";
+    const prefix = selectedTree ? t("下一轮", "Next turn") : staged ? t("本次", "This turn") : t("主模型", "Main model");
     const display = draft.profile?.model || model;
     const name = display.slice(display.indexOf("/") + 1) || display;
     show(label, name);
@@ -433,31 +441,38 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
       profileModel.title = draft.profile.label;
     }
     const role = controls.role.value || source?.role || (!selectedTree && "general");
-    show(active, source ? `当前 · ${source.driver} · ${source.model}${root?.effort ? " · 强度 " + root.effort : ""} · 职责 ${source.role} · 生效模式 ${source.effective_mode}` : "");
-    show(planned, draft.profile ? `恒星预检 · ${draft.profile.driver} · ${draft.profile.label}\n版本 ${draft.profile.ref.revision}`
-      : [prefix, driver, model, origin, draft.effort && "强度 " + draft.effort.value, role && "职责 " + role, controls.mode.value || mode].filter(Boolean).join(" · "));
+    show(active, source ? t(`当前 · ${source.driver} · ${source.model}${root?.effort ? " · 强度 " + root.effort : ""} · 职责 ${source.role} · 生效模式 ${source.effective_mode}`,
+      `Current · ${source.driver} · ${source.model}${root?.effort ? " · Effort " + root.effort : ""} · Role ${source.role} · Effective mode ${source.effective_mode}`) : "");
+    show(planned, draft.profile ? t(`恒星预检 · ${draft.profile.driver} · ${draft.profile.label}\n版本 ${draft.profile.ref.revision}`,
+      `Star preflight · ${draft.profile.driver} · ${draft.profile.label}\nRevision ${draft.profile.ref.revision}`)
+      : [prefix, driver, model, origin, draft.effort && t("强度 ", "Effort ") + draft.effort.value, role && t("职责 ", "Role ") + role, controls.mode.value || mode].filter(Boolean).join(" · "));
     trigger.title = [active.textContent, planned.textContent, selection, !staged && main?.message].filter(Boolean).join("\n");
-    trigger.setAttribute("aria-label", `选择下一轮模型，${trigger.title}`);
+    trigger.setAttribute("aria-label", t(`选择下一轮模型，${trigger.title}`, `Choose the next model, ${trigger.title}`));
     trigger.classList.toggle("staged", !!staged);
     const effective = draft.profile?.effectiveMode ?? (role === "explore" ? "plan" :
       controls.mode.value || source?.effective_mode || (selectedTree ? "" : "agent"));
     const changed = !!source && effective !== source.effective_mode;
     const bits = draft.profile?.permission ?? (!changed && !staged ? source?.effective_permission : undefined);
-    const access = !effective ? "权限待核实" : effective === "plan" ? "只读" : bits === undefined ? "代理模式"
-      : (bits & 1) ? "可写入" : "受限代理";
-    show(permission, (changed ? "下轮 · " : "") + access);
-    manual.title = [active.textContent, planned.textContent, bits !== undefined ? "权限位 " + bits : "", "模式、恒星、手填模型与回执"].filter(Boolean).join("\n");
-    manual.setAttribute("aria-label", `${permission.textContent}，${manual.title}`);
+    const access = !effective ? t("权限待核实", "Access unverified") : effective === "plan" ? t("只读", "Read-only") : bits === undefined ? t("代理模式", "Agent mode")
+      : (bits & 1) ? t("可写入", "Can write") : t("受限代理", "Limited agent");
+    show(permission, (changed ? t("下轮 · ", "Next · ") : "") + access);
+    manual.title = [active.textContent, planned.textContent, bits !== undefined ? t("权限位 ", "Permission bits ") + bits : "", t("模式、恒星、手填模型与回执", "Mode, star, manual model and receipts")].filter(Boolean).join("\n");
+    manual.setAttribute("aria-label", t(`${permission.textContent}，${manual.title}`, `${permission.textContent}, ${manual.title}`));
     manual.classList.toggle("staged", changed || !!controls.role.value);
-    const inherited = profiled ? "此会话沿用已绑定恒星和请求模式，普通续轮不能换模型。切换后端需先交接。"
-      : selectedTree ? "留空沿用当前绑定，续轮不能更换根任务职责。" : "留空继承主模型及其后端，默认职责为 general。";
-    show(note, stagedRole ? "恒星决定模型、模式和职责。清除恒星后可手动选择。" : capable ? `${inherited}手填模型时请核对后端和实例。explore 始终只读。`
-      : "本次连接不支持轮次选择，可清除已暂存的选择。");
+    const inherited = profiled ? t("此会话沿用已绑定恒星和请求模式，普通续轮不能换模型。切换后端需先交接。",
+      "This conversation keeps its star and requested mode. You cannot switch models on a normal turn. Prepare a handoff to switch drivers.")
+      : selectedTree ? t("留空沿用当前绑定，续轮不能更换根任务职责。",
+        "Leave blank to keep the current binding. The root role cannot change on subsequent turns.") : t("留空继承主模型及其后端，默认职责为 general。",
+        "Leave blank to use the main model and its driver. The default role is general.");
+    show(note, stagedRole ? t("恒星决定模型、模式和职责。清除恒星后可手动选择。",
+      "The star sets the model, mode and role. Clear the star to choose them manually.") : capable ? t(`${inherited}手填模型时请核对后端和实例。explore 始终只读。`,
+      `${inherited} Check the driver and instance for a manually entered model. The explore role is always read-only.`)
+      : t("本次连接不支持轮次选择，可清除已暂存的选择。", "This connection cannot change turn settings. You can clear your pending selection."));
 
     const result = draft.sent;
     last.hidden = !result || !!(root && result.run_id !== root.run_id && result.previous !== root.run_id);
     if (!last.hidden && result) {
-      show(sentIds, `树 ID ${result.tree_id}\n轮次 ID ${result.run_id}`);
+      show(sentIds, t(`树 ID ${result.tree_id}\n轮次 ID ${result.run_id}`, `Tree ID ${result.tree_id}\nRun ID ${result.run_id}`));
       // The local receipt cannot override an archived or withheld message.
       if (result.input && hasInputHistory(connection)) result.input = "";
       show(sent, result.input);
@@ -469,26 +484,32 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
       delete draft.cancel;
     }
     const cancellation = draft.cancel;
-    const cancelMessage = cancellation?.message && !root ? `轮次 ${cancellation.run} · ${cancellation.message}` : cancellation?.message;
+    const cancelMessage = cancellation?.message && !root ? t(`轮次 ${cancellation.run} · ${cancellation.message}`,
+      `Turn ${cancellation.run} · ${cancellation.message}`) : cancellation?.message;
     const drafting = root?.state === "running" && !waiting && !workflowTree && !deleting && session.caughtUp && !draft.sending;
-    show(hint, staleEffort && typeof next !== "string" ? "请重选强度或恢复默认。"
+    show(hint, staleEffort && typeof next !== "string" ? t("请重选强度或恢复默认。", "Reselect the effort or restore the default.")
       : typeof next === "string" ? (next === draft.error || drafting ? "" : next)
-      : preview ? "先核对交接正文，确认后才会发送下一轮。"
-      : (draft.profile?.driver ?? driver) === "antigravity" ? "Antigravity CLI 仅支持无额外系统规则的文本对话。需现场批准的操作默认拒绝，已有官方策略仍生效。"
-      : video ? "可只发视频或附问题。需 Native Gemini 开启 videoInput，恒星须允许视频。最多 8 MiB、60 秒，追问时会回放原视频。"
-      : draft.attachment ? "可只发图片。发送时上传原图，需 Native Chat 或 Responses 模型开启 imageInput，恒星也须允许图片。" : "");
+      : preview ? t("先核对交接正文，确认后才会发送下一轮。", "Review the handoff text first. The next turn starts only after you confirm.")
+      : (draft.profile?.driver ?? driver) === "antigravity" ? t("Antigravity CLI 仅支持无额外系统规则的文本对话。需现场批准的操作默认拒绝，已有官方策略仍生效。",
+        "Antigravity CLI supports text conversations without extra system rules. Actions requiring live approval are denied by default. Existing official policies still apply.")
+      : video ? t("可只发视频或附问题。需 Native Gemini 开启 videoInput，恒星须允许视频。最多 8 MiB、60 秒，追问时会回放原视频。",
+        "Send a video alone or with a question. Requires Native Gemini with videoInput and a star that allows video if selected. Up to 8 MiB and 60 seconds. Follow-ups replay the video.")
+      : draft.attachment ? t("可只发图片。发送时上传原图，需 Native Chat 或 Responses 模型开启 imageInput，恒星也须允许图片。",
+        "You can send an image alone. The original uploads when you send. Requires a Native Chat or Responses model with imageInput. A selected star must also allow images.") : "");
     const delivery = root?.handoff_state === "unconfirmed" || root?.handoff_state === "pending" ? handoff.details.textContent : "";
     show(feedback, [draft.error, draft.cancelNotice, cancelMessage, delivery].filter(Boolean).join("\n"));
     check.hidden = !waiting && !draft.cancelNotice;
     check.disabled = connection.status !== "connected" || session.loading;
-    if (!check.hidden) check.textContent = mustReopen() ? "重新核实会话"
-      : waiting ? "已核实，恢复发送" : "已核实，关闭提示";
+    if (!check.hidden) check.textContent = mustReopen() ? t("重新核实会话", "Recheck conversation")
+      : waiting ? t("已核实，恢复发送", "Verified, resume sending") : t("已核实，关闭提示", "Verified, dismiss");
     cancel.hidden = root?.state !== "running" || !card.hidden;
     cancel.disabled = !canCancel();
-    input.setAttribute("aria-label", workflowTree ? "未发送的普通草稿，只读" : selectedTree ? "下一轮草稿" : "新对话草稿");
-    input.placeholder = root?.state === "running" ? "起草下一轮任务，当前轮结束后手动发送"
-      : preview ? "输入任务，Ctrl+Enter 准备交接" : draft.attachment ? "添加说明（可选），Ctrl+Enter 发送附件" : "描述任务，Ctrl+Enter 发送";
-    const action = preview ? "准备交接" : selectedTree ? "发送下一轮" : "新建并发送";
+    input.setAttribute("aria-label", workflowTree ? t("未发送的普通草稿，只读", "Unsent regular draft, read-only") : selectedTree ? t("下一轮草稿", "Next turn draft") : t("新对话草稿", "New conversation draft"));
+    input.placeholder = root?.state === "running" ? t("起草下一轮任务，当前轮结束后手动发送",
+      "Draft your next message. Send it after this turn ends.")
+      : preview ? t("输入任务，Ctrl+Enter 准备交接", "Enter a task, Ctrl+Enter to prepare handoff") : draft.attachment ? t("添加说明（可选），Ctrl+Enter 发送附件",
+        "Add a message (optional), Ctrl+Enter to send the attachment") : t("描述任务，Ctrl+Enter 发送", "Describe a task, Ctrl+Enter to send");
+    const action = preview ? t("准备交接", "Prepare handoff") : selectedTree ? t("发送下一轮", "Send next turn") : t("新建并发送", "Create and send");
     send.title = `${action} (Ctrl+Enter)`;
     send.setAttribute("aria-label", action);
     send.disabled = !!staleEffort || typeof next === "string" || !hasInput(next.input);
@@ -548,12 +569,13 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
         if (result.state === "allowed" && canSelect() && sameModel(profile, result.selection)
           && profile.effectiveMode === result.selection.effective_mode && profile.permission === result.selection.effective_permission) return true;
         profile.invalid = true;
-        owner.error = "恒星的模型或准入条件已变化，草稿已保留。请重新预检并选用恒星。"
+        owner.error = t("恒星的模型或准入条件已变化，草稿已保留。请重新预检并选用恒星。",
+          "The star's model or eligibility changed. Your draft is safe. Run preflight and select the star again.")
           + (result.state === "blocked" ? " " + (modelHint(result.reason) || result.reason) : "");
       } catch (error) {
         if (!current()) return false;
         if (profileRejected((error as BridgeError)?.code)) profile.invalid = true;
-        owner.error = "无法复核恒星，草稿已保留。" + profileProblem(error);
+        owner.error = t("无法复核恒星，草稿已保留。", "Could not verify the star. Your draft is safe.") + profileProblem(error);
       }
       return false;
     }
@@ -562,24 +584,27 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
       const checked = await catalogModel("running", current, ref);
       if (!current()) return false;
       if (owner.effort && (!checked || !sameModel(owner.effort, checked) || !checked.efforts?.includes(owner.effort.value))) {
-        owner.error = "强度选项已变化，草稿已保留。请重新选择。";
+        owner.error = t("强度选项已变化，草稿已保留。请重新选择。", "Effort options changed. Your draft is safe. Choose an effort again.");
         refreshModels();
         return false;
       }
       if (session.selectedTree) return true;
       if (!ref) {
         if (checked && inherited && sameModel(checked, inherited)) return true;
-        owner.error = "主模型已变化，草稿已保留。请核对新主模型后再发送。";
+        owner.error = t("主模型已变化，草稿已保留。请核对新主模型后再发送。",
+          "The main model changed. Your draft is safe. Check the new model before sending.");
         refreshMain(true);
       } else {
         if (checked && checked.driver === (edits.driver?.value ?? "native")) return true;
-        owner.error = checked ? "模型与后端不符，请重新选择。" : "新会话目录中没有此模型键。请先在设置中保存或重新选择。";
+        owner.error = checked ? t("模型与后端不符，请重新选择。", "Model and driver do not match. Choose again.") : t("新会话目录中没有此模型键。请先在设置中保存或重新选择。",
+          "This model key is missing from the new conversation catalog. Save it in Settings or choose another model.");
       }
     } catch (error) {
       if (!current()) return false;
       // A manual selection is self-contained even without a readable catalog.
       if (ref && !owner.effort && (error as BridgeError)?.code !== "config_conflict") return true;
-      owner.error = "无法核对新会话目录，草稿已保留。请刷新后重新发送。";
+      owner.error = t("无法核对新会话目录，草稿已保留。请刷新后重新发送。",
+        "Could not check the new conversation catalog. Your draft is safe. Refresh and send again.");
       if (!ref) refreshMain(true);
     }
     return false;
@@ -619,7 +644,7 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
           const failure = error as BridgeError;
           const hint = mediaFailure(attachment, failure);
           if (owner.attachment === attachment || attachment.invalid && uncertainWrites.has(failure.code)) {
-            owner.error = attachment.invalid || ["附件未就绪，本轮未投递。", hint, failure.code, failure.request_id].filter(Boolean).join(" · ");
+            owner.error = attachment.invalid || [t("附件未就绪，本轮未投递。", "The attachment is not ready. Nothing was sent."), hint, failure.code, failure.request_id].filter(Boolean).join(" · ");
           }
           return;
         }
@@ -678,34 +703,40 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
       }
       if ((profile?.driver ?? params.driver ?? root?.selection.driver) === "antigravity"
           && (error as BridgeError | null)?.code === "rules_error") {
-        owner.error = "Antigravity CLI 无法接收额外系统规则。请核对全局和项目的 AGENTS.md 及恒星提示词。若需保留这些规则，请选择支持它们的模型。\n"
+        owner.error = t("Antigravity CLI 无法接收额外系统规则。请核对全局和项目的 AGENTS.md 及恒星提示词。若需保留这些规则，请选择支持它们的模型。\n",
+          "Antigravity CLI cannot receive additional system rules. Check global and project AGENTS.md files and the star prompt. To keep those rules, choose a model that supports them.\n")
           + writeError(error).message;
         return;
       }
       if (ticketed) {
         const failure = error as BridgeError;
         const { code, request_id } = failure;
-        const action = attachment ? "附件发送" : profile ? "恒星首发" : params.handoff ? "交接发送" : selectedTree ? "续轮" : "发送";
+        const action = attachment ? t("附件发送", "Attachment submission")
+          : profile ? t("恒星首发", "First turn with a star")
+          : params.handoff ? t("交接发送", "Handoff submission") : selectedTree ? t("续轮", "Next turn") : t("发送", "Send");
         const info = [code, request_id].filter(Boolean).join(" · ");
         if (uncertainWrites.has(code) || code === "protocol_error") {
           owner.unresolvedAt = generation;
-          owner.error = action + "结果未知，请先在原项目或其他端核实，切勿重复发送。\n" + info;
+          owner.error = action + t("结果未知，请先在原项目或其他端核实，切勿重复发送。\n",
+            " · Result unknown. Check the original project or another client first. Do not send again.\n") + info;
         } else if (code === "write_not_submitted") {
-          owner.error = "本轮未投递，请核对连接、草稿和选择。转义后完整请求也须符合 1 MiB 限制。";
+          owner.error = t("本轮未投递，请核对连接、草稿和选择。转义后完整请求也须符合 1 MiB 限制。",
+            "Nothing was sent. Check the connection, draft and selection. The escaped request must also fit within 1 MiB.");
         } else {
           if (profile && (code === "instance_changed" || profileRejected(code))) profile.invalid = true;
           if (profile && !attachment) {
-            owner.error = "恒星首发被拒绝。" + profileProblem(error);
+            owner.error = t("恒星首发被拒绝。", "First turn with a star was rejected.") + profileProblem(error);
             return;
           }
           const hint = attachment ? mediaFailure(attachment, failure) : code === "modality_unsupported"
-            ? "请核对模型、已绑定恒星和需要回放的历史附件。" : "";
-          owner.error = [action + "被拒绝。", modelHint(code), hint || attachment?.invalid, info].filter(Boolean).join(" ");
+            ? t("请核对模型、已绑定恒星和需要回放的历史附件。", "Check the model, bound star and any attachments that must be replayed.") : "";
+          owner.error = [action + t("被拒绝。", " was rejected."), modelHint(code), hint || attachment?.invalid, info].filter(Boolean).join(" ");
         }
         return;
       }
       const { message, unknown } = writeError(error);
-      owner.error = unknown ? `发送结果未知，请在最近会话或其他端核实，切勿重复发送。\n${message}` : message;
+      owner.error = unknown ? t(`发送结果未知，请在最近会话或其他端核实，切勿重复发送。\n${message}`,
+        `Send result unknown. Check recent conversations or another client. Do not send again.\n${message}`) : message;
       if (unknown) owner.unresolvedAt = session.generation;
     } finally {
       owner.checkingModel = false;
@@ -719,18 +750,18 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
     const next = nextRequest();
     if (typeof next === "string" || !hasInput(next.input)) return;
     if (/[\uD800-\uDFFF]/u.test(next.input)) {
-      draft.error = "正文包含无效的 Unicode 字符。";
+      draft.error = t("正文包含无效的 Unicode 字符。", "The message contains invalid Unicode.");
       update();
       return;
     }
     if (new TextEncoder().encode(next.input).byteLength > 2 ** 20) {
-      draft.error = "任务正文不能超过 1 MiB，请缩短后再发送。";
+      draft.error = t("任务正文不能超过 1 MiB，请缩短后再发送。", "Shorten the message to 1 MiB or less before sending.");
       update();
       return;
     }
     if ("prepare" in next) {
       if (document.querySelector("dialog:modal")) {
-        draft.error = "请关闭当前面板，核对草稿后再准备交接。";
+        draft.error = t("请关闭当前面板，核对草稿后再准备交接。", "Close the current panel and check your draft before preparing a handoff.");
         update();
         return;
       }
@@ -769,7 +800,7 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
     if (connection.status !== "connected" || !root || !canCancel()) return;
     const { tree_id, run_id } = root;
     target = { tree_id, run_id, generation, instance: connection.negotiated.instance_id };
-    identity.textContent = `树 ID ${tree_id}\n轮次 ID ${run_id}`;
+    identity.textContent = t(`树 ID ${tree_id}\n轮次 ID ${run_id}`, `Tree ID ${tree_id}\nRun ID ${run_id}`);
     card.hidden = false;
     cancel.hidden = true;
     keep.focus({ preventScroll: true });
@@ -786,18 +817,19 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
     const { tree_id, run_id } = target;
     closeCancel();
     (session.workflowTree ? cancel : input).focus();
-    const request = { run: run_id, message: "正在请求取消…", blocked: true };
+    const request = { run: run_id, message: t("正在请求取消…", "Requesting cancellation…"), blocked: true };
     const owner = draft;
     owner.cancel = request;
     update();
     try {
       await cancel_run({ params: { tree_id, run_id } });
-      request.message = "已请求取消，等待 Core 返回终态。";
+      request.message = t("已请求取消，等待 Core 返回终态。", "Cancellation requested. Waiting for the final status from Core.");
     } catch (error) {
       const { message, unknown } = writeError(error);
       request.blocked = unknown;
       request.message = unknown ? "" : message;
-      if (unknown) owner.cancelNotice = `取消结果未知，请核实树 ${tree_id} 的轮次 ${run_id}，切勿重复取消。\n${message}`;
+      if (unknown) owner.cancelNotice = t(`取消结果未知，请核实树 ${tree_id} 的轮次 ${run_id}，切勿重复取消。\n${message}`,
+        `Cancellation result unknown. Check turn ${run_id} in tree ${tree_id}. Do not cancel again.\n${message}`);
     }
     update();
   };

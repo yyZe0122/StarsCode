@@ -1,3 +1,4 @@
+import { t } from "./i18n";
 import { element } from "./turn";
 
 // This renderer never creates links, images or HTML from a message. Even a
@@ -96,7 +97,7 @@ export class MarkdownReply {
         pre.tabIndex = 0;
         pre.dataset.anchor = seq + "-code-" + this.blocks;
         const language = marker[2].trim().split(/\s/, 1)[0];
-        if (/^[\w.+#-]{1,32}$/.test(language)) pre.setAttribute("aria-label", language + " 代码");
+        if (/^[\w.+#-]{1,32}$/.test(language)) pre.setAttribute("aria-label", language + t(" 代码", " code"));
         const code = element("code");
         pre.append(code);
         line.replaceChildren(pre);
