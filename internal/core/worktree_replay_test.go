@@ -201,7 +201,8 @@ func TestWorktreeMixedHistoryRejectsCorruptProjectionAndDoesNotTouchGit(t *testi
 	var gitCalls atomic.Int32
 	readonly := worktreeTestHooks{command: func(*exec.Cmd) { gitCalls.Add(1) }}
 	cold, listener := startWorktreeFixtureCore(t, config, log, readonly)
-	if actual, saved, v := worktreeProjection(t, cold, bound.TreeID); !reflect.DeepEqual(view, actual) || !maps.Equal(nodes, saved) || v != version {
+	// Cold replay reconstructs optional binding values at new addresses.
+	if actual, saved, v := worktreeProjection(t, cold, bound.TreeID); !reflect.DeepEqual(view, actual) || !reflect.DeepEqual(nodes, saved) || v != version {
 		t.Fatalf("cold replay changed the permanent worktree state: %+v / %+v / %d", actual, saved, v)
 	}
 	clientSide, serverSide := net.Pipe()
@@ -394,7 +395,7 @@ func TestWorktreeRemovedSiblingAllowsReusedDirectoryIDs(t *testing.T) {
 	view, nodes, version := worktreeProjection(t, hot, first.TreeID)
 	cold, _ := startWorktreeFixtureCore(t, config, modeled, hooks)
 	actual, saved, v := worktreeProjection(t, cold, first.TreeID)
-	if !reflect.DeepEqual(view, actual) || !maps.Equal(nodes, saved) || v != version ||
+	if !reflect.DeepEqual(view, actual) || !reflect.DeepEqual(nodes, saved) || v != version ||
 		saved[original.TaskID].retained != original || saved[reused.TaskID].retained != reused {
 		t.Fatalf("replay lost distinct registrations with reused identities: %+v", saved)
 	}

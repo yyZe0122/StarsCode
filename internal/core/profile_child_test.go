@@ -279,6 +279,11 @@ func TestProfileChildWorktreeAndSharedDescendant(t *testing.T) {
 		".starscode/profiles/profile-shared.json": "invalid checkout template",
 	})
 	project := filepath.Join(repo, ".starscode")
+	// Only the committed checkout should have a shadowing project profile.
+	// The live source must resolve the global profile for the shared child.
+	if err := os.Remove(filepath.Join(project, "profiles", "profile-shared.json")); err != nil {
+		t.Fatal(err)
+	}
 	writeCoreRule(t, project, "AGENTS.md", "source rules")
 	p := treeProfileTemplate(agentprofile.Planet, "owner from source")
 	p.Worktree = agentprofile.Isolated
