@@ -18,6 +18,7 @@ type taskInvocation struct {
 	id     json.RawMessage
 	work   driver.TaskWork
 	models *driver.ListModelsArguments
+	image  *driver.ImageArguments
 }
 
 func (h *Handle) mcpInteraction(ctx context.Context, turn *turnProjection, state *turnInteractions, frame streamFrame) (interactionJob, error) {
@@ -69,7 +70,11 @@ func (h *Handle) mcpInteraction(ctx context.Context, turn *turnProjection, state
 		return job, nil
 	}
 	invocation := &taskInvocation{id: m.ID}
-	if name == "list_models" {
+	if name == "generate_image" {
+		var args driver.ImageArguments
+		args, err = driver.ParseImageArguments(rawArgs)
+		invocation.image = &args
+	} else if name == "list_models" {
 		var args driver.ListModelsArguments
 		args, err = driver.ParseListModelsArguments(rawArgs)
 		invocation.models = &args

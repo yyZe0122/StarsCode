@@ -266,6 +266,10 @@
         "compact": {
           "type": "string"
         },
+        "image": {
+          "type": "string",
+          "description": "Optional provider/model reference for ordinary chat image generation. Requires a Native openai-responses model with imageOutput enabled. Leave empty to use only the current model when capable."
+        },
         "web": {
           "type": "string"
         }

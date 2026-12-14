@@ -26,12 +26,15 @@ type sessionBinding struct {
 	AuthFields    string            `json:"auth_fields_sha256,omitempty"`
 	ConfigEffects driver.Permission `json:"config_effects,omitempty"`
 	Compact       compactBinding    `json:"compact,omitzero"`
+	Drawing       drawingBinding    `json:"drawing,omitzero"`
 	Candidate     *profileCandidate `json:"candidate,omitempty"`
 	Effort        *string           `json:"effort,omitempty"` // ordinary child only, including frozen omission
 	HostTools     driver.HostTools  `json:"host_tools,omitzero"`
 }
 
 func (b sessionBinding) same(other sessionBinding) bool {
+	// Each invocation negotiates its own authority within the frozen ceiling.
+	b.Drawing.Active, other.Drawing.Active = false, false
 	p, q := b.Candidate, other.Candidate
 	left, right := b.Effort, other.Effort
 	b.Candidate, other.Candidate, b.Effort, other.Effort = nil, nil, nil, nil
@@ -66,7 +69,7 @@ func (b *sessionBinding) UnmarshalJSON(raw []byte) error {
 	var fields *string
 	if err := decodeRecordFields(raw, map[string]any{"identity_sha256": &b.Identity}, map[string]any{
 		"auth_fields_sha256": &fields, "config_effects": &b.ConfigEffects, "compact": &b.Compact, "candidate": &b.Candidate,
-		"effort": &b.Effort, "host_tools": &b.HostTools,
+		"effort": &b.Effort, "host_tools": &b.HostTools, "drawing": &b.Drawing,
 	}); err != nil {
 		return err
 	}
@@ -82,13 +85,18 @@ func (b *sessionBinding) UnmarshalJSON(raw []byte) error {
 // Only root starts carry the tree-wide configuration ceiling. The
 // per-call permission can be smaller, including zero in plan mode.
 func (b sessionBinding) validateAdmission(selected driver.Selection, root bool) error {
+	if err := b.checkDrawing(selected, root); err != nil {
+		return err
+	}
 	if b.Effort != nil && (root || b.Identity == "" || b.Candidate != nil ||
 		!(candidateStep{Driver: selected.Driver, Model: selected.Model, Effort: *b.Effort}).valid()) {
 		return driver.BindingMismatch
 	}
 	if b.HostTools != (driver.HostTools{}) {
 		rule := publishedV2DriverRules[selected.Driver]
-		if b.Identity == "" || !rule.official || !rule.hostTasks || !b.HostTools.TaskRegistered || selected.Permission&driver.Task == 0 {
+		if b.Identity == "" || !rule.official || !rule.hostTasks ||
+			b.HostTools.TaskRegistered != (selected.Permission&driver.Task != 0) ||
+			b.HostTools.ListModelsRegistered && !b.HostTools.TaskRegistered {
 			return driver.BindingMismatch
 		}
 	}
@@ -282,6 +290,14 @@ func (c *Core) verifyRoot(snapshot *providerconfig.Snapshot, s *treeState) error
 		return err
 	}
 	if s.workflow == nil {
+		if target := s.rootEvidence().Drawing.Dedicated; target.Model != "" {
+			if err := c.verifyCompact(snapshot, target); err != nil {
+				return err
+			}
+			if _, err := c.drawingModel(snapshot, target.Model); err != nil {
+				return bindingFailure(err)
+			}
+		}
 		return nil
 	}
 	if s.firstRoot.Model != s.selection.Model {

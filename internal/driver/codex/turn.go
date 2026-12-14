@@ -77,8 +77,7 @@ func (h *Handle) RunTurn(ctx context.Context, input string, opts driver.TurnOpti
 	if opts.Approve == nil || opts.Ask == nil {
 		return "", driver.ApprovalUnavailable
 	}
-	tools := driver.HostTools{TaskRegistered: h.taskRegistered, ListModelsRegistered: h.listModelsRegistered}
-	if h.workflowStar != opts.Tasks.WorkflowStar || !tools.Ready(opts) {
+	if h.workflowStar != opts.Tasks.WorkflowStar || !h.hostTools().Ready(opts) {
 		return "", driver.PermissionUnsupported
 	}
 	if opts.Handoff != nil {

@@ -55,7 +55,9 @@ func (h *Handle) interactionWorker(ctx context.Context, opts driver.TurnOptions)
 				var answer bridgeAnswer
 				switch {
 				case step.task != nil:
-					if step.task.models != nil {
+					if step.task.image != nil {
+						answer.task = opts.GenerateImage.Hosted(ctx, *step.task.image, step.task.work.Deadline)
+					} else if step.task.models != nil {
 						answer.task = opts.Tasks.ModelPage(ctx, *step.task.models, step.task.work.Deadline)
 					} else {
 						answer.task, answer.err = dispatchTask(ctx, opts.Tasks.Dispatch, step.task.work)
@@ -546,7 +548,7 @@ func (h *Handle) deliverDecision(ctx context.Context, state *turnInteractions, s
 	} else {
 		switch answer.decision {
 		case driver.Allow:
-			active.taskAllowed = active.job.name == hostTaskTool || active.job.name == hostListModelsTool
+			active.taskAllowed = active.job.name == hostTaskTool || active.job.name == hostListModelsTool || active.job.name == hostGenerateImageTool
 			payload = map[string]any{"behavior": "allow", "updatedInput": active.job.input}
 		case driver.Deny:
 			payload = map[string]string{"behavior": "deny", "message": "User denied this operation"}

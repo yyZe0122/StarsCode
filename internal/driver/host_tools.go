@@ -10,15 +10,19 @@ import (
 // HostTools is the actual SDK/dynamic registration for one official UUID.
 // A permission alone cannot grant new tools to a resumed thread.
 type HostTools struct {
-	TaskRegistered       bool `json:"task"`
-	ListModelsRegistered bool `json:"list_models"`
+	TaskRegistered          bool `json:"task"`
+	ListModelsRegistered    bool `json:"list_models"`
+	GenerateImageRegistered bool `json:"generate_image,omitempty"`
 }
 
 func (t *HostTools) UnmarshalJSON(raw []byte) error {
-	fields := map[string]any{"task": &t.TaskRegistered, "list_models": &t.ListModelsRegistered}
-	if decodeTaskFields(raw, fields) != nil || len(fields) != 0 || !t.TaskRegistered {
+	var next HostTools
+	fields := map[string]any{"task": &next.TaskRegistered, "list_models": &next.ListModelsRegistered, "generate_image": &next.GenerateImageRegistered}
+	if decodeTaskFields(raw, fields) != nil || fields["task"] != nil || fields["list_models"] != nil ||
+		!next.TaskRegistered && (next.ListModelsRegistered || !next.GenerateImageRegistered) {
 		return BindingMismatch
 	}
+	*t = next
 	return nil
 }
 
@@ -28,20 +32,24 @@ func (t HostTools) Allows(name string) bool {
 		return t.TaskRegistered
 	case "list_models":
 		return t.ListModelsRegistered
+	case "generate_image":
+		return t.GenerateImageRegistered
 	}
 	return false
 }
 
 func (t HostTools) Ready(opts TurnOptions) bool {
 	return (!t.TaskRegistered || opts.Tasks.Dispatch != nil && !opts.WorkflowPlanet) &&
-		(!t.ListModelsRegistered || opts.Tasks.ListModels != nil && !opts.Tasks.WorkflowStar)
+		(!t.ListModelsRegistered || opts.Tasks.ListModels != nil && !opts.Tasks.WorkflowStar) &&
+		(!t.GenerateImageRegistered || opts.GenerateImage != nil && !opts.Tasks.WorkflowStar && !opts.WorkflowPlanet)
 }
 
 func (s TurnSpec) CheckHostTools() error {
 	if s.TaskRegistered != (s.Selection.Permission&Task != 0) ||
 		s.WorkflowStar && (!s.TaskRegistered || s.Child) ||
 		s.WorkflowPlanet && s.TaskRegistered ||
-		s.ListModelsRegistered && (!s.TaskRegistered || s.WorkflowStar) {
+		s.ListModelsRegistered && (!s.TaskRegistered || s.WorkflowStar) ||
+		s.GenerateImageRegistered && (s.Child || s.WorkflowStar || s.WorkflowPlanet) {
 		return PermissionUnsupported
 	}
 	return nil
@@ -124,17 +132,23 @@ func InvocationPrompt(selected Selection, child bool, names []string, hostPrefix
 	} else if selected.Driver == NativeID {
 		text += "\nNo StarsCode tools are available for this invocation."
 	}
-	var tasks, models bool
+	var tasks, models, drawing bool
 	for _, name := range names {
 		tasks = tasks || name == hostPrefix+"task"
 		models = models || name == hostPrefix+"list_models"
+		drawing = drawing || name == hostPrefix+"generate_image"
+	}
+	if drawing {
+		text += "\nUse " + hostPrefix + "generate_image only when the user needs an image. Send only the drawing instructions. Never retry or invent a file, link or media ID. The user can preview a successful result after the turn completes."
+	} else if !child {
+		text += "\nImage generation is unavailable under this turn's permissions, input or model configuration. If the user asks for an image, explain this limitation."
 	}
 	if !tasks {
 		return text + "\nYou cannot delegate or start other agents."
 	}
 	text += "\nUse " + hostPrefix + "task to delegate or resume a child. " + TaskGuidance
 	if models {
-		text += " Use " + hostPrefix + "list_models with the intended kind and worktree before choosing a model or effort. Copy the full model reference and use only its listed efforts. An empty list of efforts means inherit only."
+		text += " Use " + hostPrefix + "list_models with the intended kind and worktree before choosing a model or effort. An empty planets list only means no template is available. Never inspect configuration files or credentials to discover models. Copy the full model reference and use only its listed efforts. An empty list of efforts means inherit only."
 	}
 	return text + directory.Context(selected.Permission)
 }

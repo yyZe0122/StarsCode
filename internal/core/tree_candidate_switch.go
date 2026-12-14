@@ -126,6 +126,13 @@ func (s *treeState) checkCandidateSwitch(row candidateSwitchRecord, history v2Dr
 	profile, ancestor, prior := node.profile, s.calls[node.parent].selection.Permission, node.binding
 	if root {
 		profile, ancestor, prior = s.rootProfile, driver.AllEffects, s.rootEvidence()
+		before, after := prior.Drawing, row.Binding.Drawing
+		if after.Allowed && !before.Allowed || drawingDriver(next.Driver) &&
+			(after.Allowed != before.Allowed || after.Dedicated != before.Dedicated ||
+				after.Active != (after.target(next.Model) != "") ||
+				next.Model == call.selection.Model && after.Self != before.Self) {
+			return driver.BindingMismatch
+		}
 		if row.Binding.ConfigEffects != s.firstBinding.ConfigEffects ||
 			next.Driver != driver.NativeID && len(s.rootMediaIDs[call.selection.BackendRef]) != 0 {
 			return driver.BindingMismatch

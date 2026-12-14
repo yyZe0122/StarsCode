@@ -56,6 +56,7 @@ type serverInteraction struct {
 	questions  []nativeQuestion
 	task       *driver.TaskWork
 	models     *driver.ListModelsArguments
+	image      *driver.ImageArguments
 	verify     func() bool // evaluates the reader's current item bindings
 }
 
@@ -389,6 +390,9 @@ type rpcResult struct {
 func (r serverInteraction) answer(ctx context.Context, opts driver.TurnOptions) (any, error) {
 	switch r.message.Method {
 	case taskCall:
+		if r.image != nil && r.task != nil {
+			return opts.GenerateImage.Hosted(ctx, *r.image, r.task.Deadline), nil
+		}
 		return r.answerTask(ctx, opts.Tasks)
 	case permissionApproval:
 		return emptyPermissionGrant, nil

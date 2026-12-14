@@ -477,7 +477,8 @@ func (in Inputs) checkedFile(doc Fields, data []byte, refs *editReferences) (Fil
 				return ErrInUse
 			}
 		}
-		if role == RoleCompact && p.Driver != "" || role != RoleMain && (p.Driver == ACPDriver || p.Driver == AntigravityDriver) {
+		if role == RoleImage && !f.validImageTarget(ref) ||
+			role == RoleCompact && p.Driver != "" || role != RoleMain && (p.Driver == ACPDriver || p.Driver == AntigravityDriver) {
 			return ErrInvalid
 		}
 		if _, ok := lookupModel(p.Models, id, key); !ok {

@@ -122,7 +122,7 @@ func (e *Engine) executeTools(ctx context.Context, id, token string, registry *t
 	results := make([]tools.Result, len(calls))
 	dispatched := make([]bool, len(calls))
 	emitTool := func(kind, name, text string) {
-		if options.Tasks.WorkflowStar && name == "task" {
+		if options.Tasks.WorkflowStar && name == "task" || name == "generate_image" && kind == "tool_start" {
 			text = ""
 		}
 		options.emit(Event{Type: kind, Tool: name, Text: text})
@@ -147,7 +147,7 @@ func (e *Engine) executeTools(ctx context.Context, id, token string, registry *t
 		if err != nil {
 			// Registry errors may quote untrusted field names. A directory
 			// reply exposes only selection codes, never the raw error.
-			if call.Name == "list_models" {
+			if call.Name == "list_models" || call.Name == "generate_image" {
 				code, ok := errors.AsType[driver.SelectionError](err)
 				if !ok {
 					code = driver.InvalidSelection
@@ -177,7 +177,7 @@ func (e *Engine) executeTools(ctx context.Context, id, token string, registry *t
 		}
 		call := calls[index]
 		message := providerapi.Message{Role: providerapi.RoleTool, ToolCallID: call.ID, Content: results[index].Text}
-		if err := e.saveResult(ctx, id, token, message, providerapi.Usage{}); err != nil {
+		if err := e.saveResult(ctx, id, token, message, results[index].Usage); err != nil {
 			saveErr = errors.Join(saveErr, fmt.Errorf("save tool result %q: %w", call.ID, err))
 			stopSaving = errors.Is(err, session.ErrBusy) || errors.Is(err, context.DeadlineExceeded)
 		}

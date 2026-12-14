@@ -11,12 +11,13 @@ import (
 )
 
 const (
-	hostMCPServer      = "starscode"
-	hostMCPPrefix      = "mcp__" + hostMCPServer + "__"
-	hostTaskTool       = hostMCPPrefix + "task"
-	hostListModelsTool = hostMCPPrefix + "list_models"
-	taskMCPConfig      = `{"mcpServers":{"starscode":{"type":"sdk","name":"starscode","timeout":600000}}}`
-	mcpToolsCall       = "tools/call"
+	hostMCPServer         = "starscode"
+	hostMCPPrefix         = "mcp__" + hostMCPServer + "__"
+	hostTaskTool          = hostMCPPrefix + "task"
+	hostListModelsTool    = hostMCPPrefix + "list_models"
+	hostGenerateImageTool = hostMCPPrefix + "generate_image"
+	taskMCPConfig         = `{"mcpServers":{"starscode":{"type":"sdk","name":"starscode","timeout":600000}}}`
+	mcpToolsCall          = "tools/call"
 )
 
 func (h *Handle) mcpTools() []map[string]any {
@@ -36,6 +37,9 @@ func (h *Handle) mcpTools() []map[string]any {
 	}
 	if h.hostTools.ListModelsRegistered {
 		add("list_models", driver.ListModelsDescription, driver.ListModelsSchema)
+	}
+	if h.hostTools.GenerateImageRegistered {
+		add("generate_image", driver.GenerateImageDescription, driver.GenerateImageSchema)
 	}
 	return tools
 }

@@ -58,8 +58,10 @@ func TestMediaCapabilitiesSelectionAndReplay(t *testing.T) {
 			t.Fatalf("%+v: %v", tc, err)
 		}
 	}
-	_, err = c.StartTurn(localipc.StartTurnParams{Workspace: t.TempDir(), Input: "draw", OutputModality: "image"})
-	requireCode(t, err, "modality_unsupported")
+	choice, err := c.admitRoot(snapshot, localipc.StartTurnParams{MediaOutput: true}, t.TempDir(), rootCandidate{}, false)
+	if err != nil || choice.evidence.Drawing.Active {
+		t.Fatal("text-only chat must not borrow the subagent image model", err)
+	}
 }
 
 func TestMediaCapabilitiesWorkflowSelection(t *testing.T) {

@@ -9,6 +9,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/session"
 	"github.com/yyZe0122/starscode/v2/internal/skillcatalog"
 	"github.com/yyZe0122/starscode/v2/internal/tools"
@@ -73,6 +74,20 @@ func (e *Engine) registry(s session.Session, options RunOptions, catalog *skillc
 		}})
 	}
 	e.registerTask(r, s, options, budget)
+	if options.GenerateImage != nil && s.ParentID == "" && !options.Tasks.WorkflowStar && !options.WorkflowPlanet && options.WriteImage == nil {
+		r.Register(tools.Tool{
+			Name: "generate_image", ReadOnly: true, RootOnly: true,
+			Description: driver.GenerateImageDescription, Schema: json.RawMessage(driver.GenerateImageSchema),
+			Handler: func(ctx context.Context, _ tools.Env, raw json.RawMessage) (any, error) {
+				args, err := driver.ParseImageArguments(raw)
+				if err != nil {
+					return nil, err
+				}
+				usage, err := options.GenerateImage(ctx, args, budget.claim)
+				return tools.Result{Text: driver.ImageGenerated, Usage: usage}, err
+			},
+		})
+	}
 	e.registerMCP(r)
 	return r
 }

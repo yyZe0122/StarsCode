@@ -65,3 +65,31 @@ func TestMediaImageDirectionsAreIndependent(t *testing.T) {
 		t.Fatalf("input-only driver: %+v", got)
 	}
 }
+
+func TestDrawingModelBinding(t *testing.T) {
+	dir := managedHome(t)
+	managedFile(t, dir, Filename, `{"model":"chat/m","provider":{
+		"chat":{"protocol":"openai-chat","options":{"baseURL":"https://example.invalid"},"models":{"m":{"imageOutput":true}}},
+		"art":{"protocol":"openai-responses","options":{"baseURL":"https://example.invalid"},"models":{"plain":{},"nested/draw":{"imageOutput":true}}},
+		"official":{"driver":"codex","executable":"codex"}}}`)
+	in := managedInputs(t, dir)
+	for _, ref := range []string{"chat/m", "art/plain", "art/missing", "official/m", "art/nested/draw"} {
+		edited, err := in.Apply([]Operation{{Op: "set_binding", Slot: RoleImage, Ref: &ref}})
+		if ref != "art/nested/draw" {
+			if err == nil {
+				t.Fatal("invalid image binding accepted", ref)
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		s, err := edited.Snapshot()
+		if err != nil || s.Roles[RoleImage] != ref {
+			t.Fatal("missing image slot", err)
+		}
+		if _, err := edited.Apply([]Operation{{Op: "put_model", ProviderID: "art", ModelKey: "nested/draw", Fields: Fields{"imageOutput": false}}}); err == nil {
+			t.Fatal("bound model lost drawing capability")
+		}
+	}
+}

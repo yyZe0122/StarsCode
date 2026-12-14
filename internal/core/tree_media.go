@@ -25,6 +25,13 @@ func (s *treeState) rootMedia(selected driver.Selection) []providerapi.MediaRef 
 }
 
 func (s *treeState) checkStartMedia(row startRecord) error {
+	if d := row.Binding.Drawing; d.Allowed {
+		if row.OutputModality != "" || row.WorkflowAttempt != nil || row.InputVersion != inputVersion ||
+			row.InteractionVersion != interactionVersion || d.Active && (row.Media != nil && row.Media.IsVideo() ||
+			slices.ContainsFunc(s.rootMedia(driver.Selection(row.Selection)), providerapi.MediaRef.IsVideo)) {
+			return errors.New("invalid optional drawing authorization")
+		}
+	}
 	if row.OutputModality != "" && (row.OutputModality != agentprofile.Image || row.Selection.Driver != driver.NativeID ||
 		row.WorkflowAttempt != nil || row.InputVersion != inputVersion || row.InteractionVersion != interactionVersion) {
 		return errors.New("invalid committed root image request")

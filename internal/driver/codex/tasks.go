@@ -22,6 +22,14 @@ var taskToolDefinition = json.RawMessage(`[{"type":"function","name":"task","def
 var listModelsToolDefinition = json.RawMessage(`{"type":"function","name":"list_models","deferLoading":false,
 "description":"` + driver.ListModelsDescription + `","inputSchema":` + driver.ListModelsSchema + `}`)
 
+var generateImageToolDefinition = json.RawMessage(`{"type":"function","name":"generate_image","deferLoading":false,
+"description":"` + driver.GenerateImageDescription + `","inputSchema":` + driver.GenerateImageSchema + `}`)
+
+func (h *Handle) hostTools() driver.HostTools {
+	return driver.HostTools{TaskRegistered: h.taskRegistered, ListModelsRegistered: h.listModelsRegistered,
+		GenerateImageRegistered: h.generateImageRegistered}
+}
+
 var workflowTaskToolDefinition = json.RawMessage(`[{"type":"function","name":"task","deferLoading":false,
 "description":"` + driver.WorkflowTaskDescription + `","inputSchema":` + driver.WorkflowTaskSchema + `}]`)
 
@@ -36,8 +44,9 @@ func (h *Handle) taskInteraction(turn *turnProjection, req serverInteraction, ta
 	if json.Unmarshal(req.message.Params, &call) != nil || call.CallID == "" {
 		return req, errUnsupportedRequest
 	}
-	tools := driver.HostTools{TaskRegistered: h.taskRegistered, ListModelsRegistered: h.listModelsRegistered}
-	if !tools.Allows(call.Tool) || !tools.Ready(driver.TurnOptions{Tasks: tasks}) || h.permission&driver.Task == 0 || h.workflowStar != tasks.WorkflowStar ||
+	if !h.hostTools().Allows(call.Tool) || h.workflowStar != tasks.WorkflowStar ||
+		call.Tool != "generate_image" && (h.permission&driver.Task == 0 || tasks.Dispatch == nil) ||
+		call.Tool == "list_models" && tasks.ListModels == nil ||
 		call.ThreadID != h.ref || call.TurnID == "" || call.TurnID != turn.turnID ||
 		!validItemID(call.CallID) || (call.Namespace != nil && string(call.Namespace) != "null") {
 		return req, errors.New("Codex sent an unauthorized or misbound task request")
@@ -50,7 +59,11 @@ func (h *Handle) taskInteraction(turn *turnProjection, req serverInteraction, ta
 	req.verify = func() bool { return !item.finished }
 	var work driver.TaskWork
 	var err error
-	if call.Tool == "list_models" {
+	if call.Tool == "generate_image" {
+		var args driver.ImageArguments
+		args, err = driver.ParseImageArguments(call.Arguments)
+		req.image = &args
+	} else if call.Tool == "list_models" {
 		var args driver.ListModelsArguments
 		args, err = driver.ParseListModelsArguments(call.Arguments)
 		req.models = &args
@@ -74,7 +87,7 @@ type taskResponse struct {
 }
 
 func (r serverInteraction) answerTask(ctx context.Context, hooks driver.TaskHooks) (driver.TaskResult, error) {
-	if r.task == nil {
+	if r.task == nil || r.image != nil {
 		return driver.TaskResult{Err: driver.InvalidSelection}, nil
 	}
 	if r.models != nil {

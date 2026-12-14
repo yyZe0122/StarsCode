@@ -253,7 +253,10 @@ func (c *Core) optionsWithDirectory(call *scheduledCall, directory *driver.TaskD
 			},
 		},
 	}
-	if r.workflowProfiles == nil && call.image == nil && call.adapter.caps.HostTasks {
+	if call.parent == nil && r.workflowProfiles == nil {
+		c.offerDrawing(call, &opts)
+	}
+	if r.workflowProfiles == nil && (call.image == nil || call.image.optional) && call.adapter.caps.HostTasks {
 		t.mu.Lock()
 		tools := t.state.taskTools(ref.TaskID)
 		attempt := len(t.state.calls[ref.TaskID].rejectedTargets)
@@ -264,7 +267,7 @@ func (c *Core) optionsWithDirectory(call *scheduledCall, directory *driver.TaskD
 			}
 		}
 	}
-	if call.image != nil {
+	if call.image != nil && !call.image.optional {
 		c.requestImage(call, &opts)
 	} else if directory != nil {
 		opts.Tasks.Directory = *directory
@@ -308,7 +311,7 @@ func (c *Core) markRunning(call *scheduledCall) error {
 
 func (c *Core) emit(call *scheduledCall, event driver.Event) {
 	t, ref := call.run.tree, call.ref
-	if event.Type == "task_start" || event.Type == "task_end" || event.TaskID != "" && event.TaskID != ref.TaskID {
+	if event.Purpose == "image" || event.Type == "task_start" || event.Type == "task_end" || event.TaskID != "" && event.TaskID != ref.TaskID {
 		return
 	}
 	if !c.canExecute(call) {

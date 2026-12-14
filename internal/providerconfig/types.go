@@ -23,7 +23,7 @@ type File struct {
 	Schema string `json:"$schema,omitempty"`
 	Model  string `json:"model"`
 	// Models maps optional model-use slots to provider/model references.
-	// Allowed keys: subagent, compact, web. Unknown keys are rejected.
+	// Allowed keys: subagent, compact, web, image. Unknown keys are rejected.
 	Models   map[string]string   `json:"models,omitempty"`
 	Roles    taskRoles           `json:"roles,omitempty"`
 	Provider configuredProviders `json:"provider"`
@@ -40,6 +40,7 @@ const (
 	RoleMain     = "main"
 	RoleSubagent = "subagent"
 	RoleCompact  = "compact"
+	RoleImage    = "image"
 	RoleWeb      = "web"
 )
 
@@ -47,6 +48,7 @@ const (
 var allowedModelRoles = map[string]struct{}{
 	RoleSubagent: {},
 	RoleCompact:  {},
+	RoleImage:    {},
 	RoleWeb:      {},
 }
 

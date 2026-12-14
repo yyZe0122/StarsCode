@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io/fs"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -380,8 +381,9 @@ func (c *Core) startTurn(params localipc.StartTurnParams, wf *workflowTurn) (_ l
 		InputVersion: inputVersion, Input: input, Media: media.ref, OfficialScope: scope, Binding: binding,
 		CandidateCount: candidates.count(),
 	}
-	if wf == nil && params.OutputModality == agentprofile.Image {
-		started.OutputModality = agentprofile.Image
+	if wf == nil && binding.Drawing.Active && (media.ref != nil && media.ref.IsVideo() ||
+		slices.ContainsFunc(t.state.rootMedia(selection), providerapi.MediaRef.IsVideo)) {
+		started.Binding.Drawing.Active = false
 	}
 	executionInput := params.Input
 	if wf != nil {

@@ -12,9 +12,12 @@ import (
 // Each writer belongs to one scheduled invocation, including on task resume.
 // The tree lock serializes the callback with its close when RunTurn returns.
 type imageGeneration struct {
-	claim  *session.MediaClaim
-	err    error
-	closed bool
+	claim     *session.MediaClaim
+	err       error
+	closed    bool
+	optional  bool
+	attempted bool
+	succeeded bool
 }
 
 func (c *Core) requestImage(call *scheduledCall, opts *driver.TurnOptions) {
@@ -23,7 +26,7 @@ func (c *Core) requestImage(call *scheduledCall, opts *driver.TurnOptions) {
 	opts.WriteImage = func(ctx context.Context, data []byte) (providerapi.MediaRef, error) {
 		t.mu.Lock()
 		defer t.mu.Unlock()
-		if g.closed || t.lease.Load() != call.run || !c.canExecute(call) {
+		if g.closed || t.lease.Load() != call.run || !c.canExecute(call) || call.image != g {
 			return providerapi.MediaRef{}, context.Canceled
 		}
 		current := t.state.calls[ref.TaskID]
@@ -34,7 +37,7 @@ func (c *Core) requestImage(call *scheduledCall, opts *driver.TurnOptions) {
 			g.err = ctx.Err()
 		case t.state.active != ref.RunID || current.seq != ref.Seq || current.state != running:
 			g.err = driver.TaskParentMismatch
-		case !t.state.rulesReady(ref.TaskID):
+		case !t.state.rulesReady(ref.TaskID) || !t.state.handoffReady():
 			g.err = driver.RulesError
 		default:
 			var err error
@@ -63,6 +66,10 @@ func (c *Core) finishImage(call *scheduledCall, runErr error) (*providerapi.Medi
 		return nil, g.err
 	case !c.canExecute(call):
 		return nil, interactionCancellation(call)
+	case g.optional && !g.attempted:
+		return nil, nil
+	case g.optional && !g.succeeded:
+		return nil, driver.ImageGenerationFailed
 	case g.claim == nil:
 		return nil, localipc.CommandError("invalid_media")
 	}

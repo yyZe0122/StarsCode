@@ -114,6 +114,7 @@ type StartTurnParams struct {
 	OutputModality string               `json:"output_modality,omitempty"`
 
 	VideoInput          bool `json:"-"` // Negotiated by the server.
+	MediaOutput         bool `json:"-"` // Negotiated by the server.
 	NoAntigravity       bool `json:"-"` // Covers implicit selections via a profile or session.
 	NoProfileCandidates bool `json:"-"` // Applies to resolved profiles, including delegated tasks.
 }

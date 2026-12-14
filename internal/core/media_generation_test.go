@@ -33,12 +33,35 @@ func writeGenerationConfig(t *testing.T, config, url string) {
 
 func TestMediaGenerationNative(t *testing.T) {
 	encoded := base64.StdEncoding.EncodeToString([]byte(generationWebP))
-	var requests atomic.Int32
+	var chats, requests atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			Choice struct{ Type string } `json:"tool_choice"`
+			Input  []json.RawMessage
+			Tools  []struct{ Name string }
+			Model  string
+			Stream bool
 		}
-		if requests.Add(1) != 1 || r.URL.Path != "/v1/responses" || json.NewDecoder(r.Body).Decode(&req) != nil || req.Choice.Type != "image_generation" {
+		if r.URL.Path != "/v1/responses" || json.NewDecoder(r.Body).Decode(&req) != nil || req.Model != "draw" {
+			t.Error("unexpected request")
+			return
+		}
+		if req.Stream {
+			names := map[string]bool{}
+			for _, tool := range req.Tools {
+				names[tool.Name] = true
+			}
+			if req.Choice.Type != "" || !names["generate_image"] || !names["task"] || !names["list_models"] {
+				t.Error("generation changed ordinary tool discovery")
+			}
+			item := `{"type":"message","content":[{"type":"output_text","text":"done"}]}`
+			if chats.Add(1) == 1 {
+				item = `{"type":"function_call","call_id":"call1","name":"generate_image","arguments":"{\"prompt\":\"sky\"}"}`
+			}
+			fmt.Fprintf(w, "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[%s]}}\n\n", item)
+			return
+		}
+		if requests.Add(1) != 1 || req.Choice.Type != "image_generation" || len(req.Input) != 1 || !bytes.Contains(req.Input[0], []byte(`"sky"`)) {
 			t.Error("unexpected generation request")
 		}
 		fmt.Fprintf(w, `{"status":"completed","output":[{"type":"image_generation_call","status":"completed","result":%q}]}`, encoded)
@@ -71,14 +94,14 @@ func TestMediaGenerationNative(t *testing.T) {
 		return log.ConfirmEvent(ctx, id, row)
 	}}
 	c = startTestCore(t, config, newTestListener(), hook, openNative)
-	run, err := c.StartTurn(localipc.StartTurnParams{Workspace: dir, Input: "draw", OutputModality: "image"})
+	run, err := c.StartTurn(localipc.StartTurnParams{Workspace: dir, Input: "draw", MediaOutput: true})
 	if err != nil {
 		t.Fatal(err)
 	}
 	waitTaskLease(t, c, run)
 	requireStatus(t, c, localipc.RunParams(run), completed)
 	var end finishRecord
-	if requests.Load() != 1 || confirms != 1 || json.Unmarshal(candidate.Payload, &end) != nil || end.Media == nil {
+	if chats.Load() != 2 || requests.Load() != 1 || confirms != 1 || json.Unmarshal(candidate.Payload, &end) != nil || end.Media == nil {
 		t.Fatal("expected one generation and one confirmation")
 	}
 	stat, err := c.MediaStat(t.Context(), localipc.MediaStatParams{Workspace: dir, TreeID: run.TreeID, MediaID: end.Media.MediaID})
@@ -89,18 +112,35 @@ func TestMediaGenerationNative(t *testing.T) {
 
 func TestMediaGenerationFailedTurn(t *testing.T) {
 	config, dir := t.TempDir(), t.TempDir()
-	writeGenerationConfig(t, config, "https://example.invalid")
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		var req struct{ Input []struct{ Content string } }
+		if json.NewDecoder(r.Body).Decode(&req) != nil || len(req.Input) != 1 {
+			t.Error("invalid drawing request")
+			return
+		}
+		switch req.Input[0].Content {
+		case "missing":
+			fmt.Fprint(w, `{"status":"completed","output":[]}`)
+		case "rejected":
+			w.WriteHeader(http.StatusTooManyRequests)
+			fmt.Fprint(w, `{"error":{"code":"rate_limit_exceeded","message":"PRIVATE-REJECTION"}}`)
+		default:
+			fmt.Fprintf(w, `{"status":"completed","output":[{"type":"image_generation_call","status":"completed","result":%q}]}`,
+				base64.StdEncoding.EncodeToString([]byte(generationWebP)))
+		}
+	}))
+	defer server.Close()
+	writeGenerationConfig(t, config, server.URL)
 	writeCoreRule(t, dir, ".starscode/AGENTS.md", "fixture rules")
 	calls := make(chan workflowStarCall, 1)
-	c := startTestCore(t, config, newTestListener(), session.NewMemoryTreeLog(), func(_ context.Context, _, path string, _ agent.OpenOptions) (workspaceEngine, error) {
+	log := session.NewMemoryTreeLog()
+	c := startTestCore(t, config, newTestListener(), log, func(_ context.Context, _, path string, _ agent.OpenOptions) (workspaceEngine, error) {
 		return workflowStarEngine{&testEngine{dir: path, store: session.NewMemory()}, calls}, nil
 	})
-	for _, mode := range []string{"text", "missing", "duplicate", "cancel"} {
-		p := localipc.StartTurnParams{Workspace: dir, Input: mode}
-		if mode != "text" {
-			p.OutputModality = "image"
-		}
-		run, err := c.StartTurn(p)
+	for _, mode := range []string{"unauthorized", "text", "missing", "rejected", "duplicate", "cancel"} {
+		run, err := c.StartTurn(localipc.StartTurnParams{Workspace: dir, Input: mode, MediaOutput: mode != "unauthorized"})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -110,44 +150,79 @@ func TestMediaGenerationFailedTurn(t *testing.T) {
 		case <-time.After(5 * time.Second):
 			t.Fatal("missing root invocation", mode)
 		}
-		write := call.opts.WriteImage
-		if (write == nil) != (mode == "text") {
-			t.Fatal("writer did not match requested output")
+		generate := call.opts.GenerateImage
+		if call.opts.WriteImage != nil || (generate == nil) != (mode == "unauthorized") {
+			t.Fatal("wrong image admission", mode)
 		}
-		want := failed
+		want, n := completed, requests.Load()
 		var query localipc.MediaStatParams
-		switch mode {
-		case "text":
-			want = completed
-		case "duplicate", "cancel":
-			ref, err := write(t.Context(), []byte(generationWebP))
-			if err != nil {
-				t.Fatal(err)
+		claim := func(context.Context) error { return nil }
+		if generate != nil {
+			if _, err := generate(t.Context(), driver.ImageArguments{Prompt: mode, UseAttachment: true}, claim); err != driver.ModalityUnsupported {
+				t.Fatal("missing attachment was allowed")
 			}
-			query = localipc.MediaStatParams{Workspace: dir, TreeID: run.TreeID, MediaID: ref.MediaID}
-			if _, err := c.MediaStat(t.Context(), query); !errors.Is(err, errMediaNotFound) {
-				t.Fatal("unconfirmed generation visible")
+		}
+		if mode != "text" && mode != "unauthorized" {
+			n++
+			results := make(chan error, 2)
+			for range 2 {
+				go func() {
+					_, err := generate(t.Context(), driver.ImageArguments{Prompt: mode}, claim)
+					results <- err
+				}()
 			}
-			if mode == "cancel" {
-				want = cancelled
-				if err := c.CancelRun(localipc.RunParams(run)); err != nil {
-					t.Fatal(err)
+			first, second := <-results, <-results
+			if first == driver.PermissionUnsupported {
+				first, second = second, first
+			}
+			if second != driver.PermissionUnsupported {
+				t.Fatal("duplicate generation accepted", mode)
+			}
+			if mode == "missing" || mode == "rejected" {
+				want = failed
+				if first != driver.ImageGenerationFailed {
+					t.Fatal("unexpected failure", mode, first)
 				}
-			} else if _, err := write(t.Context(), []byte(generationWebP)); err == nil {
-				t.Fatal("duplicate generation accepted")
+			} else {
+				if first != nil {
+					t.Fatal("image generation", first)
+				}
+				tree := c.tree(run.TreeID)
+				tree.mu.Lock()
+				id := tree.lease.Load().root.image.claim.Ref().MediaID
+				tree.mu.Unlock()
+				c.releaseTree(tree)
+				query = localipc.MediaStatParams{Workspace: dir, TreeID: run.TreeID, MediaID: id}
+				if _, err := c.MediaStat(t.Context(), query); !errors.Is(err, errMediaNotFound) {
+					t.Fatal("unconfirmed generation visible")
+				}
+				if mode == "cancel" {
+					want = cancelled
+					if err := c.CancelRun(localipc.RunParams(run)); err != nil {
+						t.Fatal(err)
+					}
+				}
 			}
 		}
 		close(call.done)
 		waitTaskLease(t, c, run)
 		requireStatus(t, c, localipc.RunParams(run), want)
-		if write != nil {
-			if _, err := write(t.Context(), []byte(generationWebP)); err == nil {
+		if generate != nil {
+			if _, err := generate(t.Context(), driver.ImageArguments{Prompt: mode}, claim); err == nil {
 				t.Fatal("late generation accepted")
 			}
 		}
+		if requests.Load() != n {
+			t.Fatal("unexpected request count", mode, requests.Load(), n)
+		}
 		if query.MediaID != "" {
-			if _, err := c.MediaStat(t.Context(), query); !errors.Is(err, errMediaNotFound) {
-				t.Fatal("failed generation visible")
+			if _, err := c.MediaStat(t.Context(), query); (err == nil) != (want == completed) {
+				t.Fatal("wrong publication state", mode, err)
+			}
+		}
+		for _, row := range readTree(t, log, run.TreeID) {
+			if bytes.Contains(row.Payload, []byte("PRIVATE-REJECTION")) {
+				t.Fatal("provider error in tree")
 			}
 		}
 	}
@@ -184,7 +259,7 @@ func TestMediaGenerationPlanet(t *testing.T) {
 	var ref providerapi.MediaRef
 	step := driver.TaskWork{Workflow: &driver.WorkflowAction{Action: "step", StateSeq: root.tasks.Parent.Seq, NodeID: "planet"},
 		RunWorkflow: func(ctx context.Context, node AdmittedNode, _ string, _ bool, opts driver.TurnOptions) (string, error) {
-			if !opts.WorkflowPlanet || opts.WriteImage == nil || opts.Media != nil || opts.Tasks.Parent != node.ParentRef {
+			if !opts.WorkflowPlanet || opts.WriteImage == nil || opts.GenerateImage != nil || opts.Media != nil || opts.Tasks.Parent != node.ParentRef {
 				return "", errors.New("wrong drawing invocation")
 			}
 			if _, err := opts.TaskStarted(opts.TaskRules.Summary()); err != nil {

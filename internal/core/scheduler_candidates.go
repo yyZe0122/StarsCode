@@ -187,6 +187,7 @@ func (c *Core) prepareCandidate(call *scheduledCall, q *profileCandidates, pick 
 	t.mu.Lock()
 	s := t.state
 	current := s.calls[ref.TaskID]
+	drawingAllowed := s.firstBinding.Drawing.Allowed
 	limits, profile := s.limits, s.rootProfile
 	var parent childParent
 	if node != nil {
@@ -208,7 +209,7 @@ func (c *Core) prepareCandidate(call *scheduledCall, q *profileCandidates, pick 
 	if node == nil {
 		base := rootCandidate{selection: pick.selection(q.template), profile: profile, template: &q.template,
 			limit: &current.selection.Permission, limits: limits, candidate: pick}
-		params := localipc.StartTurnParams{NoAntigravity: r.profileAccess.noAntigravity}
+		params := localipc.StartTurnParams{NoAntigravity: r.profileAccess.noAntigravity, MediaOutput: drawingAllowed}
 		if media := r.rootInputMedia; media != nil {
 			params.Attachments = &[1]localipc.MediaAttachment{{MediaID: media.MediaID}}
 		}

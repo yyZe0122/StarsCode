@@ -81,6 +81,9 @@ func buildSnapshot(path string, file File, env map[string]string, observeCatalog
 			snapshot.Roles[strings.TrimSpace(role)] = ref
 		}
 	}
+	if ref := snapshot.Roles[RoleImage]; ref != "" && !file.validImageTarget(ref) {
+		return nil, errors.New("models.image requires a Native Responses model with imageOutput enabled")
+	}
 	base := filepath.Dir(path)
 	snapshot.references = make(map[string]resolvedReference)
 	values := configValues{dir: base, env: env, references: snapshot.references}
@@ -178,13 +181,14 @@ func buildSnapshot(path string, file File, env map[string]string, observeCatalog
 	}{
 		{RoleSubagent, snapshot.Chat.TaskEnabled()},
 		{RoleCompact, snapshot.Chat.CompactionEnabled()},
+		{RoleImage, true},
 		{RoleWeb, snapshot.Chat.TaskEnabled() && snapshot.Chat.WebEnabled()},
 	} {
 		if ref := snapshot.Roles[role.name]; role.enabled && ref != "" {
 			if err := snapshot.resolutions[ref].err; err != nil {
-				// A bound session uses its own summary target. The caller
-				// must still reject this candidate for new sessions.
-				if forSelection && role.name == RoleCompact && isMissingCredential(err) {
+				// Bound sessions use their own recipients. An unavailable
+				// image slot cannot silently fall back to the chat model.
+				if forSelection && (role.name == RoleCompact || role.name == RoleImage) && isMissingCredential(err) {
 					continue
 				}
 				return nil, fmt.Errorf("models.%s: %w", role.name, err)

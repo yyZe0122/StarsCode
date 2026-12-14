@@ -114,6 +114,13 @@ func inputFingerprint(raw []byte) ([sha256.Size]byte, bool) {
 
 func (h *Handle) prepareInteraction(job interactionJob) (interactionJob, error) {
 	request := job.toolRequest
+	if request.name == hostGenerateImageTool {
+		if _, err := driver.ParseImageArguments(request.input); err != nil {
+			return job, errControlRequest
+		}
+		job.approval = driver.ApprovalRequest{Summary: "Generate one image with StarsCode. This may incur model charges and does not export a file."}
+		return job, nil
+	}
 	if request.name == hostListModelsTool {
 		job.approval = driver.ApprovalRequest{Effects: driver.Task, Summary: "List eligible StarsCode child models and effort choices"}
 		return job, nil

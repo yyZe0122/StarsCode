@@ -78,6 +78,7 @@ type RunOptions struct {
 	Media          *providerapi.MediaRef
 	ReadMedia      func(context.Context, providerapi.MediaRef) ([]byte, error)
 	WriteImage     func(context.Context, []byte) (providerapi.MediaRef, error)
+	GenerateImage  driver.ImageGenerator
 	WorkflowPlanet bool
 	Selection      *driver.Selection
 	Tasks          driver.TaskHooks

@@ -182,6 +182,10 @@ func (r handoffRecord) forBinding(scope officialScope, b sessionBinding) handoff
 		if b.Candidate != nil {
 			r.ConfirmationSHA256 = bindingHash(r.ConfirmationSHA256, b.Candidate.selected().Effort)
 		}
+		if d := b.Drawing; d.Allowed {
+			t := d.Dedicated
+			r.ConfirmationSHA256 = bindingHash(r.ConfirmationSHA256, "drawing", fmt.Sprint(d.Self), t.Model, t.CatalogKey, t.Identity, t.AuthFields)
+		}
 	}
 	return r
 }

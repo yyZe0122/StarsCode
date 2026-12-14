@@ -1,7 +1,6 @@
 package core
 
 import (
-	"cmp"
 	"errors"
 	"fmt"
 	"strings"
@@ -308,7 +307,7 @@ func (c *Core) admitRoot(snapshot *providerconfig.Snapshot, params localipc.Star
 			// Admission rechecks it together with the pending Native replay.
 			input = ""
 		}
-		err = c.checkTurnModalities(snapshot, selected, base.template, nil, input, cmp.Or(params.OutputModality, agentprofile.Text))
+		err = c.checkTurnModalities(snapshot, selected, base.template, nil, input, agentprofile.Text)
 	}
 	if err != nil {
 		return rootChoice{}, selectionFailure(err)
@@ -333,6 +332,9 @@ func (c *Core) admitRoot(snapshot *providerconfig.Snapshot, params localipc.Star
 	choice.evidence.HostTools = newHostTools(adapter, selected, base.star != nil)
 	if resuming {
 		choice.evidence.HostTools = base.prior.HostTools
+	}
+	if err := c.bindDrawing(&choice, base, params.MediaOutput, handoff); err != nil {
+		return rootChoice{}, selectionFailure(err)
 	}
 	choice.spec = driver.TurnSpec{Workspace: workspace, Selection: selected, ModelID: choice.binding.modelID, Rules: rules,
 		CompactModel: choice.evidence.Compact.Model, Effort: choice.evidence.Candidate.effort(),

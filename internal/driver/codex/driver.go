@@ -135,10 +135,13 @@ func (d Driver) bind(ctx context.Context, ref string, spec driver.TurnSpec) (_ d
 	h := &Handle{rpc: rpc, ref: ref, workspace: launch.Dir, permission: spec.Selection.Permission, rules: spec.Rules,
 		delegation: spec.InvocationPrompt(""),
 		resuming:   ref != "", taskRegistered: spec.TaskRegistered, listModelsRegistered: spec.ListModelsRegistered,
-		workflowStar: spec.WorkflowStar, effort: effort}
+		generateImageRegistered: spec.GenerateImageRegistered, workflowStar: spec.WorkflowStar, effort: effort}
 	var additional []json.RawMessage
 	if spec.ListModelsRegistered {
 		additional = append(additional, listModelsToolDefinition)
+	}
+	if spec.GenerateImageRegistered {
+		additional = append(additional, generateImageToolDefinition)
 	}
 	if h.resuming {
 		h.usageBase = tokenCounts{
@@ -592,22 +595,23 @@ func samePath(reported, expected string) bool {
 }
 
 type Handle struct {
-	rpc                  *transport
-	ref                  string
-	workspace            string
-	effort               string
-	permission           driver.Permission
-	rules                driver.RuleBundle
-	delegation           string
-	resuming             bool
-	taskRegistered       bool
-	listModelsRegistered bool
-	workflowStar         bool
-	usageBase            tokenCounts
-	ran                  atomic.Bool
-	active               atomic.Pointer[string]
-	stop                 sync.Once
-	reclaimed            atomic.Pointer[proctree.Termination]
+	rpc                     *transport
+	ref                     string
+	workspace               string
+	effort                  string
+	permission              driver.Permission
+	rules                   driver.RuleBundle
+	delegation              string
+	resuming                bool
+	taskRegistered          bool
+	listModelsRegistered    bool
+	generateImageRegistered bool
+	workflowStar            bool
+	usageBase               tokenCounts
+	ran                     atomic.Bool
+	active                  atomic.Pointer[string]
+	stop                    sync.Once
+	reclaimed               atomic.Pointer[proctree.Termination]
 }
 
 func (h *Handle) Ref() string { return h.ref }

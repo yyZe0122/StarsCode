@@ -114,6 +114,7 @@ type taskCall struct {
 	candidateEffect bool
 	rejectedTargets []candidateTarget
 	generateImage   bool // explicit output request on this root admission
+	imageGenerated  bool // confirmed optional tool result on this invocation
 	usageRecorded   bool // Claude reports at most one increment per admission
 	children        []int64
 	cancelReason    cancelReason

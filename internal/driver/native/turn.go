@@ -26,7 +26,7 @@ func (r turnRunner) RunTurn(ctx context.Context, req driver.TurnRequest, opts dr
 	}
 	return r.run(ctx, req.SessionID, req.Input, agent.RunOptions{
 		Emit: opts.Emit, Ask: nativeAsk(opts.Ask),
-		Media: opts.Media, ReadMedia: opts.ReadMedia, WriteImage: opts.WriteImage, WorkflowPlanet: opts.WorkflowPlanet,
+		Media: opts.Media, ReadMedia: opts.ReadMedia, WriteImage: opts.WriteImage, GenerateImage: opts.GenerateImage, WorkflowPlanet: opts.WorkflowPlanet,
 	})
 }
 
@@ -110,7 +110,7 @@ func (h turnHandle) RunTurn(ctx context.Context, input string, opts driver.TurnO
 		Emit: opts.Emit, Ask: nativeAsk(opts.Ask), Selection: &h.selection, Tasks: opts.Tasks, Rules: &h.rules,
 		CompactModel: h.compactModel,
 		Effort:       h.effort, Candidate: opts.Candidate, CandidateRootBudget: opts.CandidateRootBudget,
-		Media: opts.Media, ReadMedia: opts.ReadMedia, WriteImage: opts.WriteImage, WorkflowPlanet: opts.WorkflowPlanet,
+		Media: opts.Media, ReadMedia: opts.ReadMedia, WriteImage: opts.WriteImage, GenerateImage: opts.GenerateImage, WorkflowPlanet: opts.WorkflowPlanet,
 		RulesApplied: opts.RulesApplied, Handoff: opts.Handoff, HandoffApplied: opts.HandoffApplied,
 	})
 }

@@ -417,6 +417,16 @@ func (e *Engine) run(ctx context.Context, id, input string, options RunOptions, 
 			assistant, terminalErr = output.message(ctx, response)
 		} else if terminalErr == nil {
 			assistant.ToolCalls, assistant.Replay = response.ToolCalls, response.Replay
+			for i, call := range assistant.ToolCalls {
+				if call.Name == "generate_image" {
+					// Never retain an unsolicited media reference, path or other
+					// rejected field in either copy of an assistant call.
+					if _, err := driver.ParseImageArguments([]byte(call.Arguments)); err != nil {
+						assistant.ToolCalls[i].Arguments = "{}"
+						assistant.Replay = nil
+					}
+				}
+			}
 		}
 		if terminalErr == nil {
 			e.recordPromptUsage(key, packed.EstimateTokens+toolTokens, response.Usage)

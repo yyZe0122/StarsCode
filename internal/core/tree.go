@@ -998,6 +998,11 @@ func (s *treeState) projectView(seq int64, record any, history v2DriverRules) (l
 		if rule.usage == v2NoUsage && (e.Type == "usage" || e.Usage != nil) {
 			return bad, fmt.Errorf("%s does not record billable usage", rule.name)
 		}
+		if e.Purpose == "image" {
+			if err := s.checkImageUsage(e); err != nil {
+				return bad, err
+			}
+		}
 		if e.Type == "task_end" {
 			if err := rule.checkReclaim(string(e.State), row.ReclaimScope, row.ReclaimError); err != nil {
 				return bad, err
@@ -1014,7 +1019,7 @@ func (s *treeState) projectView(seq int64, record any, history v2DriverRules) (l
 			}
 		} else if row.BackendInterrupted {
 			return bad, errors.New("unexpected official child finish details")
-		} else if rule.official && e.Type != "task_start" {
+		} else if rule.official && e.Type != "task_start" && e.Purpose != "image" {
 			if !s.rulesReady(id) {
 				return bad, errors.New("official driver output requires confirmed per-turn rules")
 			}
@@ -1320,7 +1325,10 @@ func (s *treeState) apply(view treeProjection, record any, history v2DriverRules
 		}
 		call := s.calls[id]
 		rule := history[call.selection.Driver]
-		if rule.official && (row.Event.Type == "usage" || row.Event.Type == "task_end" && row.Event.Usage != nil) {
+		if row.Event.Purpose == "image" {
+			call.imageGenerated = true
+			s.calls[id] = call
+		} else if rule.official && (row.Event.Type == "usage" || row.Event.Type == "task_end" && row.Event.Usage != nil) {
 			s.recordBackendUsage(id, row.Event.Usage)
 			if rule.usage == v2InterruptedUsage {
 				call.usageRecorded = true

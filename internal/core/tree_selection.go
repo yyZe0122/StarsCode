@@ -104,8 +104,15 @@ func (s *treeState) checkRootSelection(row startRecord, history v2DriverRules) e
 	if err := row.Binding.validateAdmission(next, true); err != nil {
 		return err
 	}
-	if (s.workflow != nil || row.hasWorkflowHeader()) && row.Binding.HostTools.ListModelsRegistered {
+	if (s.workflow != nil || row.hasWorkflowHeader()) && (row.Binding.HostTools.ListModelsRegistered || row.Binding.Drawing.Allowed) {
 		return driver.BindingMismatch
+	}
+	if previous.Driver != "" {
+		before, after := s.rootEvidence().Drawing, row.Binding.Drawing
+		if after.Allowed && !before.Allowed || row.Handoff == nil &&
+			(after.Allowed != before.Allowed || after.Dedicated != before.Dedicated) {
+			return driver.BindingMismatch
+		}
 	}
 	if previous.Driver != "" && s.firstBinding.ConfigEffects != row.Binding.ConfigEffects {
 		return errors.New("committed root configuration permissions changed")

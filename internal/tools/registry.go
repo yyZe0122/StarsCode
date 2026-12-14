@@ -36,6 +36,7 @@ type Result struct {
 	Text   string
 	Failed bool
 	Digest [sha256.Size]byte
+	Usage  providerapi.Usage `json:"-"` // billed host request, separate from the tool reply
 }
 
 // JSONResult marks structured failures that still have a normal tool response body.

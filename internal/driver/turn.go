@@ -45,6 +45,8 @@ type TurnOptions struct {
 	ReadMedia func(context.Context, providerapi.MediaRef) ([]byte, error)
 	// WriteImage requests one generated image and stages it for this invocation.
 	WriteImage func(context.Context, []byte) (providerapi.MediaRef, error)
+	// GenerateImage is an optional tool for the current ordinary root only.
+	GenerateImage ImageGenerator
 	// Approve returns the decision for the operation that made this request.
 	Approve func(context.Context, ApprovalRequest) (ApprovalDecision, error)
 	// Ask returns the response to this invocation's question.

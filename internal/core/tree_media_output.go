@@ -4,6 +4,7 @@ import (
 	"errors"
 
 	"github.com/yyZe0122/starscode/v2/internal/agentprofile"
+	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/workflow"
 	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
@@ -13,9 +14,24 @@ type workflowMediaVersion struct {
 	attemptNo int
 }
 
+// This host usage receipt also confirms successful generation. It must never
+// affect the resumed official thread's own cumulative or interrupted usage.
+func (s *treeState) checkImageUsage(e driver.Event) error {
+	root := s.view.TreeID
+	call := s.calls[root]
+	_, ok := addBackendUsage(providerapi.Usage{}, e.Usage)
+	if !ok || e.Type != "usage" || e.TaskID != "" || e.Text != "" || e.Tool != "" ||
+		call.imageGenerated || !s.rootEvidence().Drawing.Active || !s.rulesReady(root) || !s.handoffReady() ||
+		call.state != running || s.cancelledScope(root) {
+		return errors.New("invalid root image generation receipt")
+	}
+	return nil
+}
+
 func (s *treeState) checkFinishMedia(row finishRecord) error {
 	root := s.view.TreeID
-	want := s.calls[root].generateImage && row.State == completed
+	call := s.calls[root]
+	want := (call.generateImage || call.imageGenerated && s.rootEvidence().Drawing.Active) && row.State == completed
 	if (row.Media != nil) != want {
 		return errors.New("root output does not match the admitted image request")
 	}
