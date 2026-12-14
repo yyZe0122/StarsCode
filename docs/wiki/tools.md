@@ -1,12 +1,12 @@
 # 工具
 
-`Registry.Definitions` 和 `Registry.Execute` 共用同一权限判定。有效掩码的 `FileWrite` 控制 `write` 和 `edit`，`Shell` 控制 `shell`，`MCP` 控制 `mcp_*` 的列举和调用，`Task` 控制 `task`。缺少对应位的工具从列表中滤除，直接调用也会在处理器执行前被拒绝，包括 MCP 建连和连接复用。`plan` 禁用前三类效果。[工具注册表](../../internal/tools/registry.go)
+`Registry.Definitions` 和 `Registry.Execute` 共用同一权限判定。有效掩码的 `FileWrite` 控制 `write` 和 `edit`，`Shell` 控制 `shell`，`MCP` 控制 `mcp_*` 的列举和调用，`Task` 控制 `task` 与 `list_models`。缺少对应位的工具从列表中滤除，直接调用也会在处理器执行前被拒绝，包括 MCP 建连和连接复用。`plan` 禁用前三类效果。[工具注册表](../../internal/tools/registry.go)
 
 一般工具调用的外层超时为 10 分钟。`ask_user` 直接继承调用的取消与截止时间。文本结果最多 64000 字节，普通 JSON 超限时保留首尾并包裹 `truncated: true`。必填、未知字段和 null 在执行前校验。
 
 可选能力按[配置开关](configuration.md)注册，禁用后执行入口也无法找到对应工具。标记 `RootOnly` 的工具只向根会话列出并允许调用。
 
-下表列出 Native 内置工具，括号内为可选参数，其余为 schema 必填字段。「两者」指 plan 和 agent。Codex 经 app-server 调用 Core 的宿主 `task`。[Codex 宿主子任务](architecture.md#codex-宿主子任务)
+下表列出 Native 内置工具，括号内为可选参数，其余为必填字段。“两者”指 `plan` 和 `agent`。[Codex](architecture.md#codex-宿主子任务) 经 app-server 动态工具、[Claude Code](architecture.md#claude-宿主子任务) 经 SDK MCP 调用已注册的宿主工具。注册范围由当次调用、实际回调与权限决定。
 
 ## 文件、命令与网页
 
@@ -69,7 +69,9 @@ HTTP 读取超限会返回明确错误，搜索响应必须完整。web_extract 
 | `skills_list` | 无 | 两者；skills 启用 | 列出技能 ID、描述和来源 |
 | `skill_view` | `id`；（`file_path`） | 两者；skills 启用 | 读取[技能正文或目录内文件](skills.md) |
 | `ask_user` | `question`（`options`、`multiple`） | 两者，Native 调用提供 `Ask` | 同步向用户提问，最多 12 个选项 |
-| `task`（普通任务树） | 非空白 `prompt`（`profile_ref`、`kind`、`model`、`task_id`、`independent`、`worktree`） | 两者，需启用 task 且当前节点有 `Task` 权限 | 新建或续接子任务，未指定模板和角色时默认 `kind=general` |
+| `task`（普通任务树） | 非空白 `prompt`（`profile_ref`、`kind`、`model`、`effort`、`task_id`、`independent`、`worktree`） | 两者，需启用 task 且当前节点有 `Task` 权限 | 新建或续接子任务，未指定模板和角色时默认 `kind=general` |
+| `list_models` | （`kind`、`worktree`、`offset`） | 两者，普通宿主派发须有 `Task` 权限及目录回调 | 只读查询新子任务可选择的模型与推理档位 |
+| `generate_image` | 非空白 `prompt`（`use_attachment`） | 两者，仅[符合条件的普通根轮](#按需绘图)，独立于 `Task` | 按需请求一张图片 |
 | `task`（工作流恒星） | `action` 和[对应参数](#工作流监督) | 两者，需宿主委派能力及 `Task` 权限 | 按冻结图监督执行，每次一个动作 |
 
 `ask_user` 是经 `Registry.Execute` 执行的只读工具。持久 Core 和临时 TUI 的内存 Core 为 Native 根轮及子任务绑定调用级 `Ask` 回调，临时 CLI 默认关闭该工具。Codex 和 Claude 的原生提问也使用调用级回调。问题用发起节点及其完整 `lineage` 登记到人工交互账本，发起调用让槽后等待应答。[Core 人工交互](architecture.md#core-人工交互) · [Native 问答装配](../../internal/agent/features.go) · [临时 Core](../../internal/core/ephemeral.go)
@@ -80,29 +82,49 @@ Core TUI 的 `F6` 面板显示根轮和子任务的审批或提问卡片及发�
 
 ### 普通任务分派
 
-普通任务树中的 Native、Codex 和 Claude 父节点使用同一组 `task` 参数。默认只有主 Agent 可以派发任务。将 `chat.task.max_depth` 设为 2–8 后，有效权限含 `Task` 且深度低于上限的子节点可继续委派。Core 先提交准入，再在子节点获槽并绑定工作区后打开 Native 私有会话、Codex 官方线程或 Claude 官方会话。TUI 按 `F5` 可查看多级任务树。[Core 任务树准入](architecture.md#core-任务树准入) · [Native 子会话](../../internal/agent/feature_task.go)
+普通 Native、Codex、Claude Code 调用会收到本次身份、实际后端、完整模型引用、职责、生效模式及可用工具说明。主 Agent 决定自行完成或分工、核实并汇总结果。子 Agent 只处理受托工作并向父节点报告。无派发权时明确禁止再派。ACP 和 Antigravity CLI 不注入这组说明。工作流恒星只用[图监督动作](#工作流监督)，工作流行星不能再派发。[身份与工具说明](../../internal/driver/host_tools.go)
 
-主 Agent 可以自行完成任务，也可以选择分工、安排先后并汇总结果。每次可派发的普通调用都会收到[当轮目录](../../internal/core/task_directory.go)。用 `kind` 指定职责，或复制完整的 `profile_ref={scope,profile_id,revision}` 选择[行星模板](configuration.md#角色模板)。Core 不会按职责名猜选模板。
+普通任务树中的 Native、Codex 和 Claude 父节点使用同一组 `task` 参数。根深度为 0，默认上限 1，只有主 Agent 可以派发任务。设为 0 禁止派发。将 `chat.task.max_depth` 设为 2–8 后，有效权限含 `Task` 且深度低于上限的子节点可继续委派。Core 先提交准入，再在子节点获槽并绑定工作区后打开 Native 私有会话、Codex 官方线程或 Claude 官方会话。TUI 按 `F5` 可查看多级任务树。[Core 任务树准入](architecture.md#core-任务树准入) · [Native 子会话](../../internal/agent/feature_task.go)
+
+`task` 和 `list_models` 需要后端支持宿主派发、启用子任务、当前权限含 `Task`，还须有实际注册与对应的宿主回调。官方会话按[原 UUID 的注册集](database.md#轮次绑定与规则记录)续接。每次执行重新核对当前调用与权限。提示文本、历史记录和目录本身不能授权。
+
+**先看角色目录**。优先从[当轮目录](../../internal/core/task_directory.go)里选合适的行星，复制完整 `profile_ref={scope,profile_id,revision}`。Core 不会按职责名猜模板。没有合适行星时可用普通任务。行星列表为空也可以有可选模型。
 
 目录最多列出 32 个职责和 16 个行星。Native 宿主工具的 `kind` 选项直接沿用当轮目录经过过滤和截取的职责列表。Core 按 ID 升序检查全局与工作区合并后的前 50 个 ID，只列出在任务树所属工作区生效、支持文本输入输出且符合当前父调用约束的行星。每项显示完整引用、职责、生效模式和目录策略。条目超限或扫描提前停止时标记 `truncated`。目录不含模板正文、路径或凭据。[目录格式](../../internal/driver/task_directory.go) · [投递方式](skills.md#运行规则)
 
 普通任务用模板新建子节点时，只接受 `global` 和 `workspace` 的有效行星。项目角色保留给用户手选和工作流。即使提供完整有效的 `project` 引用，普通派发也会被拒绝。项目覆盖同 ID 的角色后，被遮蔽的版本同样不可用。派发时 Core 重新核验父调用、作用域、ID 和版本。目录生成后模板已改版时，旧引用会被拒绝。原父节点仍可按 `task_id` 续接已冻结的版本。
 
-使用模板时只需给出任务内容和完整引用。模板的 `role` 决定 `task.kind`，绑定决定模型，`inherit` 或 `isolated` 决定目录。额外传的 `kind`、`model` 和 `worktree` 须与选择一致，不能用 `model` 跳过候选。续接时可省略引用，不能补绑或更换模板。[参数解析](../../internal/driver/task.go) · [模板准入](../../internal/core/profile_child.go)
+使用模板时传 `prompt` 和完整引用，不能再传 `kind`、`model`、`effort` 或 `worktree`，即使值相同也会被拒绝。模板决定职责、候选模型、强度和目录策略。模板过期、被遮蔽或候选耗尽时，不能绕过模板改派默认模型。仅新节点首次执行会按[候选策略](configuration.md#新建与编辑角色)选择备用项。已有输出或工具效果、结果不明时不会重发。[参数解析](../../internal/driver/task.go) · [模板准入](../../internal/core/profile_child.go)
 
-`worktree` 是可选布尔值。未选模板的新子任务省略或传 `false` 时继承父任务的实际目录。Native、Codex 或 Claude 父节点可传 `true`，为 Native 子节点向持久化 Core 申请同级 worktree。首次分配要求父任务有 `Task` 且子节点的有效权限含 `FileWrite`。Native 的 `plan` 模式和 `explore` 角色可共享已有目录。隔离目录禁止嵌套申请，禁用 Shell 和 MCP。Codex 和 Claude 子节点要求使用非隔离工作区。`--ephemeral` 对 `true` 返回 `worktree_requires_persistent_host`。续接时省略 `worktree` 沿用已绑定工作区，显式改变模式返回 `worktree_binding_mismatch`。[Core 同级 worktree](architecture.md#core-同级-worktree)
+**再查模型目录**。无合适模板时，用 `list_models({kind?,worktree?,offset?})` 查询，默认值依次为 `general`、`false`、`0`。例如要为只读分析选模型，先传 `{"kind":"explore"}`。结果的 `models` 按完整引用排序，每项只含 `model`、`driver` 和 `efforts`。每页最多 32 项，序列化上限 10,000 字节，按整项截取。若有 `next_offset`，下次保持相同职责和目录条件，将它传给 `offset`。
+
+[只读目录](../../internal/core/task_models.go)只取本轮快照中明确配置的引用，包括主模型、用途绑定和目录条目。空表透传、离线建议和账号发现都不能扩大范围。当前已知不可用或可能泄露敏感信息的条目会被过滤。查询不读取凭据或探测程序、Git、网络，不新建节点或占用子任务槽。返回值不含服务地址、路径、规则正文或原始错误。
+
+目录和实际派发共用[准入检查](../../internal/core/profile_child.go)，包括父级权限、职责与 Web 开关、树深与节点数、预算、后端能否作为子节点、严格只读、持久化、审批通道及隔离限制。实际派发会再次核对并检查运行环境。列出模型不保证账号可用。
+
+**新建普通子任务**。传 `prompt`，按需指定 `kind`、`model`、`effort`、`worktree` 和 `independent`。例如当目录确实列出该模型和档位时，才可提交 `{"prompt":"只读检查配置加载","kind":"explore","model":"router/vendor/chat","effort":"high"}`。省略模型按用途槽选择。显式模型必须精确命中同一条件下的目录，显式强度必须属于该项的 `efforts`。空列表只能继承，省略强度用目标偏好或后端默认。不要发送空值、`null`、重复或未知字段，也不要自行指定 Driver。
+
+`worktree` 是可选布尔值。未选模板的新子任务省略或传 `false` 时继承父任务的实际目录。Native、Codex 或 Claude 父节点可传 `true`，为 Native 子节点向持久化 Core 申请同级 worktree。首次分配要求父任务有 `Task` 且子节点的有效权限含 `FileWrite`。Native 的 `plan` 模式和 `explore` 角色可共享已有目录。隔离目录禁止嵌套申请，禁用 Shell 和 MCP。Codex 和 Claude 子节点要求使用非隔离工作区。`--ephemeral` 对 `true` 返回 `worktree_requires_persistent_host`。续接时省略 `worktree` 沿用已绑定工作区，显式传入该字段返回 `worktree_binding_mismatch`。[Core 同级 worktree](architecture.md#core-同级-worktree)
 
 新子任务的 `kind` 可选 `general`、`explore` 或 `roles` 配置的自定义角色。`web` 的创建和续接均要求启用 web。`model` 使用完整 `provider/model` 引用，Core 按首个 `/` 前的实例选择 Driver。子任务权限受父轮和角色约束，`explore` 始终只读。[模型默认值与任务角色](configuration.md#模型角色) · [子节点模型选择](architecture.md#core-任务树准入)
 
-Core 分配宿主 `task_id`，仅允许原父节点续接同树中没有活动调用的子节点。显式传入 `kind` 或 `model` 时须与已绑定值一致。续接受子节点首次获准权限及父轮有效权限约束。Codex 和 Claude 分别恢复已提交 UUID 对应的官方线程或会话，曾注册宿主工具的节点须继续具备 `Task` 权限。[续接准入](../../internal/core/tree_tasks.go) · [Codex 线程续接](architecture.md#codex-宿主子任务) · [Claude 宿主子任务](architecture.md#claude-宿主子任务)
+**续接原任务**。原父节点用 `task_id` 和新的 `prompt` 续接同树、无活动调用的子节点。禁止再传 `profile_ref`、`kind`、`model`、`effort` 或 `worktree`。沿用已生效的模型、强度、职责、模板与目录，权限不能超出首次准入和当前祖先上限。节点数已满仍能续接原节点。Codex 和 Claude Code 继续使用原官方 UUID。[续接准入](../../internal/core/tree_tasks.go) · [Codex 线程续接](architecture.md#codex-宿主子任务) · [Claude 宿主子任务](architecture.md#claude-宿主子任务)
 
 子任务共享根轮的预算。Core 下每次调用还受本节点及祖先链的有效预算约束。Core 若已为节点记录首次显式绝对截止，续接也须遵守该截止。`task` 的外层超时只约束当次调用。[预算计量](../../internal/agent/budget.go) · [截止记录](../../internal/core/tree_tasks.go)
 
-子任务同步返回 `result`、获准后的 `task_id` 和可选 `error`，子会话消息独立保存。子结果文字最多 10000 字节。绑定已确认 worktree 的调用还返回 `worktree_key` 和 `base_commit`，可在 `<config>/platform/v2/worktrees/<worktree_key>` 找到成果。Codex 将这些字段编码为单个 `inputText` JSON 结果，以 `success` 表示工具是否成功；Claude 将同组字段编码为 `mcp__starscode__task` 的文本 JSON 结果，以 `isError` 标识失败。[Codex 工具结果](../../internal/driver/codex/tasks.go) · [Claude 工具结果](../../internal/driver/claude/tasks.go)
+子任务同步返回 `result`、获准后的 `task_id` 和可选 `error`，子会话消息独立保存。宿主回执按最后实际准入的尝试给出 `model`、`driver` 和已记录的 `effort`，包含候选切换后的选择。空强度表示未向后端指定档位。该记录不依赖子任务自述，也不能证明官方程序内部未回退。子结果文字最多 10000 字节。绑定已确认 worktree 的调用还返回 `worktree_key` 和 `base_commit`，可在 `<config>/platform/v2/worktrees/<worktree_key>` 找到成果。Codex 将这些字段编码为单个 `inputText` JSON 结果，以 `success` 表示工具是否成功；Claude 将同组字段编码为 `mcp__starscode__task` 的文本 JSON 结果，以 `isError` 标识失败。[Codex 工具结果](../../internal/driver/codex/tasks.go) · [Claude 工具结果](../../internal/driver/claude/tasks.go)
 
 Native 可为目标独立且修改文件不重叠的任务设置 `independent=true`。连续的独立任务组成一批。Core 通过全局 FIFO 执行槽调度。Native 结果按声明顺序保存，整批结算后才继续后续工具。取消后优先保存已完成的真实结果，再为确定未执行的项补写 `not_executed`。收尾补写和文件会话 `io.lock` 等待使用运行树的截止时间。Codex 和 Claude 即使收到 `independent=true` 也按到达顺序逐项派发，每项在父节点重新获槽后回包。[宿主调度](architecture.md#core-执行槽调度) · [Native 工具执行](../../internal/agent/execution.go)
 
-源码见[装配入口](../../internal/agent/features.go)、[技能](../../internal/agent/feature_skills.go)和[子会话](../../internal/agent/feature_task.go)。
+直接嵌入 Native Engine 且未连接宿主时，只能运行本地叶子任务，最多同时执行两个独立任务。此路径不提供宿主模型目录、角色模板、跨后端或独立工作树，也不用于绕过 Core 拒绝。[原生派发](../../internal/agent/feature_task.go) · [工具装配](../../internal/agent/features.go)
+
+### 按需绘图
+
+普通根轮获得 `media_output` 并通过[模型和角色检查](installation.md#绘图预览与另存)后，Native、Codex、Claude Code 的主模型可以调用 `generate_image({prompt,use_attachment?})`。只有 Native 可自绘。专用目标优先，未设置时才检查会话模型本身。普通子任务、ACP、Antigravity CLI 和群星工作流不提供这个工具。行星的图片产物按冻结图的端口单独执行。
+
+- `prompt` 是独立的绘图指令，须为非空白 UTF-8，最多 8 KiB。`use_attachment` 默认 `false`，为 `true` 时只能带本轮已经获准的单张用户图片，且目标须支持识图。工具没有模型、路径、URL 或媒体 ID 参数，不能取用历史和交接源附件。
+- 聊天请求本身不强制出图。工具发出实际请求前核实当前根调用、规则和交接回执、预算与取消状态，并占用本轮唯一一次机会。失败、超时、限流和结果未知均不自动重试或改投。请求可能另行计费。
+- 工具只返回状态。成功提交后才能[预览与另存](installation.md#绘图预览与另存)。绘图不授予文件写入、MCP、任务派发或媒体导出权限。[工具参数](../../internal/driver/image.go) · [生成请求](../../internal/core/drawing.go) · [目标选择](../../internal/core/drawing_binding.go)
 
 ## 工作流监督
 

@@ -24,6 +24,7 @@
 持久 Core 先在 `<config>/platform/v2/media/<workspace_key>/<tree_id>/<media_id>` 原子发布不可变副本，再提交绑定记录并释放暂存额度。`workspace_key` 来自已核验的工作区身份。Unix 私有目录和文件权限分别为 `0700`、`0600`，Windows 使用当前用户 SID 的私有 DACL。临时 Core 只用内存，已绑定项也占上述配额，退出时释放，不提供导出。[副本读写](../../internal/session/media_file.go) · [Core 装配](../../internal/core/core.go)
 
 - 根输入和工作流种子随 `run.started` 绑定，行星在 `task.admitted` 固定输入。生成图须随根的成功 `run.finished` 或行星的成功 `task_end` 提交才可见。文件或 Native 私有消息单独存在不能授权读取。[输入绑定](../../internal/core/tree_media.go) · [输出绑定](../../internal/core/tree_media_output.go)
+- 普通根轮可以没有生成图。绘图请求和返回的图片先受本次根调用的授权与归属约束，只有生成成功且根轮以 `completed` 提交时才能出现一张新的输出引用。失败、取消、未确认提交或仅有暂存文件都不能证明生成成功。工作流图片继续随行星产物版本处理。[根输出提交](../../internal/core/tree_media_output.go) · [绘图调用](../../internal/core/drawing.go)
 - 带媒体的 Native 消息使用可选 `text` 块和一个 `image_ref` 或 `video_ref`，助手只可带生成图。引用含归属、ID、MIME、字节数、SHA-256 和视频时长。媒体原件、Base64 和 data URL 不写入会话历史、`Replay`、树事件、订阅或诊断。普通订阅也不附媒体引用。[消息格式](../../pkg/providerapi/media.go) · [订阅过滤](../../internal/core/tree_input.go)
 - 已绑定引用仅限原工作区和原树。跨树访问与未知 ID 均返回 `media_not_found`。冷历史只读提交元数据。执行、分片读取和导出核对完整副本，缺件或损坏返回 `storage_error`。[媒体查询](../../internal/core/media.go) · [分片读取](../../internal/core/media_read.go)
 - 桌面[预览图片](installation.md#绘图预览与另存)和[播放待审视频](installation.md#查看工作流进度)仅在内存里重组和解码，不另建文件。视频播放地址只在当前预览期间有效。显式另存的生成图属于工作区，删除会话不会清理它。桌面端只在当前窗口保留另存结果提示。[另存核验](../../internal/core/media_export.go)
@@ -177,6 +178,10 @@ IPC 1.7 的可选能力 `root_history` 从已提交的 v2 树事件投影根历�
 
 角色的私有 `session_binding.candidate` 记录来源和已处理的候选项。每项含完整模型引用、后端、生效强度和选择或跳过的原因。强度为空时，续接也不传显式值。普通角色明确指定多个候选时，新节点首次准入另记 `candidate_count`。群星启动时已按图选定模型，普通续接和群星都不会重新从首选开始。[候选记录](../../internal/core/tree_candidates.go)
 
+**普通调用的强度**。没有模板的根轮按本次准入记录 `turn_effort` 和是否主动选档，普通下一轮不重复上次的手动选择。没有模板的新子任务在 `task.admitted.session_binding.effort` 固定实际强度，包括空字符串所表示的“不传强度”。原父节点续接时沿用该值。角色仍取 `candidate` 的选择记录。强度和模型由 Core 按准入结果生成回执。[绑定记录](../../internal/core/session_binding.go) · [子任务选择](../../internal/core/profile_child.go)
+
+**绘图接收方**。`session_binding.drawing` 区分首轮授权上限、专用目标或会话自绘、本次是否允许调用。专用目标记录原模型引用、目录键与连接身份依据，续聊时重验。未设置专用目标的 Native 段显式换模时重新核对自绘能力。普通树订阅不包含该私有绑定。[绘图绑定](../../internal/core/drawing_binding.go)
+
 首次调用内的 `candidate.switched` 沿用原 `run_id`、`task_id` 和 `admission_seq`，记录新绑定和规则摘要。每次切换都会关闭当前规则起点，用切换行的序号核对新回执。输入和 `task_start` 仍只记录一次。若已准入的调用耗尽候选，根在失败的 `run.finished`、子任务在失败的 `task_end` 外层保留 `candidate_exhausted`，最后生效的绑定不变。重放按已提交的顺序核对拒绝和后续选择，不访问服务商。[切换校验](../../internal/core/tree_candidate_switch.go) · [历史展示字段](../../internal/core/candidate_projection.go)
 
 普通任务树中，持久 Core 提交首次引用前将规范化模板存到私有 `<config>/platform/v2/profile-snapshots/<revision>.json`，临时 Core 只存内存。副本含提示词，续接时缺失或哈希不符返回 `storage_error`。冷历史查询只按已提交记录校验引用、权限、规则来源、覆盖链和回执，无需重读模板、冻结副本或打开后端。[副本校验](../../internal/agentprofile/frozen.go) · [私有存储](../../internal/session/profile_snapshots.go) · [重放校验](../../internal/core/tree_rules.go)
@@ -184,6 +189,8 @@ IPC 1.7 的可选能力 `root_history` 从已提交的 v2 树事件投影根历�
 Core 在根节点的 `run.started` 和子任务的 `driver.event`（`event.type` 为 `task_start`）载荷中写入非敏感 `selection`。它记录 `driver`、`provider`、`model`（完整引用）、`role`、`requested_mode`、`effective_mode`、`effective_permission`（数值掩码）和 `backend_ref`（续接标识）。[选择记录](../../internal/driver/selection.go)
 
 Codex 与 Claude 的宿主 `tree_id` 和子节点 `task_id` 由 Core 分配，`backend_ref` 分别保存独立的官方线程或会话 UUID。新建官方子节点的 `task.admitted` 中 `backend_ref` 为空字符串，随后用 `task_start` 确认实际 UUID 并将子调用投影为 `running`。续接沿用已提交的实例、模型、UUID 和工具权限，官方实例保存模型上下文。冷重放从树日志恢复绑定、用量、规则状态和终态，官方后端身份按 `(driver, provider, backend_ref)` 确定。[官方绑定](../../internal/core/tree_handoff.go) · [子节点起始校验](../../internal/core/tree_scheduler.go) · [冷重放](../../internal/core/tree.go)
+
+`session_binding.host_tools` 记录相应官方 UUID 实际注册的 `task`、`list_models` 和 `generate_image`。旧记录缺少该集合时，已提交的官方 `Task` 权限最多能证明原来的 `task`，不能推断注册过目录或绘图工具。续接不补注册。若当前连接无法满足原注册工具的授权，Core 拒绝续接，例如已注册绘图工具的官方 UUID 无法在缺少 `media_output` 的连接上继续发轮。历史查看和订阅不新增执行权限。[注册记录](../../internal/driver/host_tools.go) · [原绑定恢复](../../internal/core/session_binding.go)
 
 Claude 官方回退通过已有 `driver.event` 保存。`event.type` 为 `model_fallback`，`event.text` 只保存 `session` 或 `local`。这条提示不保存官方说明、分类、请求标识或原始模型名，不改变会话绑定。实时订阅沿用驱动事件。根会话和任务历史仅向已协商 `model_fallback_notice` 的客户端显示该提示。
 
@@ -209,7 +216,7 @@ Native 的 `delivery.method` 为 `native_system_prompt`，Codex、Claude 和 ACP
 
 `kimi-code@2.9.1` 在打开或续接前拒绝非空规则包，不提交本次起始记录。历史中已提交的非空摘要仍按 `prepared` 重放，不能确认 `rules.applied`。空包记录为 `empty`。只有同一绑定历次起始记录均为空包才可恢复空规则证明，后来的空包无法抵消已提交的非空记录。[打开前检查](../../internal/core/selection.go) · [空规则证明](../../internal/core/tree_handoff.go) · [规则就绪校验](../../internal/core/tree_rules.go)
 
-M1.3 的历史起始记录可同时缺少 `selection` 和 `rules`，M2.1 的历史记录带 `selection` 但没有 `rules`。两类记录均可冷重放，`turn_rules` 返回 `unrecorded` 状态。从首个带规则摘要的根轮起，根及其子任务的每条起始记录都须带完整摘要。
+早期的历史起始记录可同时缺少 `selection` 和 `rules`，部分记录带 `selection` 但没有 `rules`。两类记录均可冷重放，`turn_rules` 返回 `unrecorded` 状态。从首个带规则摘要的根轮起，根及其子任务的每条起始记录都须带完整摘要。
 
 冷重放从已提交日志验证 CRC32C。Core 在提交和重放时共用校验，检查摘要字段、层级与覆盖链、码点预算、截断标记、字节数和哈希格式，并将回执与当次起始事件的运行、节点、序号和哈希核对。摘要残缺、格式回退及错绑或重复回执均返回 `storage_error`。历史校验只使用当时已提交的记录。[树记录重放](../../internal/core/tree.go)
 
@@ -245,7 +252,7 @@ ACP 的 `usage_update` 是上下文窗口快照。Core 不写入该 Driver 的�
 
 热提交与冷重放共用结构和状态转移校验，只发布已确认的连续日志前缀。重放逐条核验根与父链、父边绑定、深度、节点数以及权限和预算的收窄。`sampled_at` 用于核对绝对截止，有效预算须在采样余量内，采样余量须在祖先上限内。调用进入终态后，晚到的输出、回执、派发或唤醒均被拒绝。日志中出现终态回退、取消标记后向该次子树新增派发、错绑准入序号或结构字段非法时，返回 `storage_error`。[结构校验](../../internal/core/tree_tasks.go) · [调度校验](../../internal/core/tree_scheduler.go)
 
-M1.3–M2.3 的已提交历史按原格式冷重放，包括仅有 `task.admitted` 的旧节点。可查看 `native_sync` 子任务已提交的绑定、权限和预算记录。缺少连接身份摘要的树只能读取历史，不能续接旧节点。缺少 `run.finished` 的旧轮查询返回 `run_unresolved`，冷查询直接读取日志。[历史投影](../../internal/core/tree.go) · [续接准入](../../internal/core/tree_tasks.go) · [旧树查询](../../internal/core/turn.go)
+早期已提交的历史按原格式冷重放，包括仅有 `task.admitted` 的旧节点。可查看 `native_sync` 子任务已提交的绑定、权限和预算记录。缺少连接身份摘要的树只能读取历史，不能续接旧节点。缺少 `run.finished` 的旧轮查询返回 `run_unresolved`，冷查询直接读取日志。[历史投影](../../internal/core/tree.go) · [续接准入](../../internal/core/tree_tasks.go) · [旧树查询](../../internal/core/turn.go)
 
 ### Worktree 绑定与分配
 
@@ -253,7 +260,7 @@ M1.3–M2.3 的已提交历史按原格式冷重放，包括仅有 `task.admitte
 
 `worktree.allocated` 用 `run_id`、`task_id` 和 `admission_seq` 指向当次准入，记录目录键 `key`、实测 `oid`、`directory_id` 和 `registration_id`。确认提交后，Core 才在内部节点状态中记为已保留（`retained`），供后续调用及重放使用。IPC 快照用 `TreeNode` 投影任务状态，分配元数据由树事件承载。[分配记录校验](../../internal/core/tree_worktree.go) · [事件投影](../../internal/core/tree.go)
 
-热提交与冷重放共验版本、父链、键的由来、完整 OID、分配唯一性及续接绑定。字段缺失或为 `null`、嵌套或重复分配、准入序号错配及续接改绑均返回 `storage_error`，只发布合法且已确认的日志前缀。M1.3–M2.4 的合法历史按共享工作区解释，当时的节点续接沿用原归属。历史只读查询只用已提交日志，即使工作区已删除也不会调用 Git 或重新创建目录。实际续接时才复核磁盘上的目录和 Git 登记。[提交与重放](../../internal/core/tree.go) · [续接核验](../../internal/core/worktree.go)
+热提交与冷重放共验版本、父链、键的由来、完整 OID、分配唯一性及续接绑定。字段缺失或为 `null`、嵌套或重复分配、准入序号错配及续接改绑均返回 `storage_error`，只发布合法且已确认的日志前缀。未引入独立工作树前的历史按共享工作区解释，当时的节点续接沿用原归属。历史只读查询只用已提交日志，即使工作区已删除也不会调用 Git 或重新创建目录。实际续接时才复核磁盘上的目录和 Git 登记。[提交与重放](../../internal/core/tree.go) · [续接核验](../../internal/core/worktree.go)
 
 ### 人工交互账本
 
@@ -263,10 +270,10 @@ M1.3–M2.3 的已提交历史按原格式冷重放，包括仅有 `task.admitte
 
 从带交互版本的轮次起，冷重放对 `driver.event` 的内部事件及其用量和费用对象严格解码，拒绝未知、重复、缺失必填或为 `null` 的字段。热提交与冷重放共用投影校验，核对版本、完整父链、人工等待、单次消费和终态。请求将调用投影为 `waiting` 并加入占位，应答移除占位并将该调用投影为 `queued`。`ErrTreeCommitUnknown` 由 `ConfirmEvent` 核实，同一树只发布已确认的连续日志前缀。无效记录返回 `storage_error`。提交无法确认时，Core 封住该树并返回同一错误。[解码与确认](../../internal/core/tree.go) · [交互投影](../../internal/core/tree_interaction.go)
 
-M1.3–M2.5 的已有树按各自的历史格式重放。旧代轮次缺少 `run.finished` 时，保留日志重放得到的待项占位，详情查询与应答返回 `run_unresolved`。冷重放只读取已提交的日志，活动详情和消费均须匹配本代运行租约与原调用。[历史日志读取](../../internal/core/tree.go) · [待项归属检查](../../internal/core/interaction.go)
+早期任务树按各自的历史格式重放。旧代轮次缺少 `run.finished` 时，保留日志重放得到的待项占位，详情查询与应答返回 `run_unresolved`。冷重放只读取已提交的日志，活动详情和消费均须匹配本代运行租约与原调用。[历史日志读取](../../internal/core/tree.go) · [待项归属检查](../../internal/core/interaction.go)
 
 ## 备份
 
-退出使用该配置目录的客户端并等待持久 Core 空闲退出后，复制整个配置目录，包括 `platform/v2/trees/`、`platform/v2/native-sessions/`、`platform/v2/media/`、`platform/v2/profile-snapshots/`、`platform/v2/workflow-snapshots/` 以及配置、模板、规则和技能。项目层模板在工作区的 `.starscode` 下，随项目单独备份。将已有的 `sessions/`、`core.db` 一并备份。查看这些历史数据时使用对应的旧版程序。[配置迁移](installation.md#从旧版迁移)
+退出使用该配置目录的客户端并等待持久 Core 空闲退出后，复制整个配置目录，包括 `platform/v2/trees/`、`platform/v2/native-sessions/`、`platform/v2/media/`、`platform/v2/profile-snapshots/`、`platform/v2/workflow-snapshots/` 以及配置、模板、规则和技能。项目层模板在工作区的 `.starscode` 下，随项目单独备份。将已有的 `sessions/`、`core.db` 一并备份。查看这些历史数据时使用对应的旧版程序。[升级前核对](installation.md#升级前核对)
 
 源码入口 [会话 Store](../../internal/session/store.go)、[文件日志](../../internal/session/file.go)、[元数据缓存](../../internal/session/meta.go)、[会话锁](../../internal/agent/lease.go)。

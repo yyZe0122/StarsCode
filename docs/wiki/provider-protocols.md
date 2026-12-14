@@ -26,17 +26,19 @@ protocol 推荐使用上表规范名，与 JSON Schema 一致。运行时 protoc
 
 ## 图片与短视频
 
-Native 按[所选模型的开关](configuration.md#http-provider)和实际协议处理媒体。Anthropic Messages、Codex、Claude、ACP 和 Antigravity CLI 不接收这些媒体输入，也不能绘图。上传只在 Core 暂存。执行时适配器按本次授权取回并校验原件，流式和非流式调用使用相同的输入映射。
+Native 按[所选模型的开关](configuration.md#http-provider)和实际协议处理媒体。Anthropic Messages、Codex、Claude、ACP 和 Antigravity CLI 不直接接收这些媒体输入。Codex 和 Claude Code 可在普通根轮借已注册的宿主工具请求专用 Native 模型绘图。上传只在 Core 暂存。执行时适配器按本次授权取回并校验原件，流式和非流式调用使用相同的输入映射。
 
 | 协议 | 模型开关 | 请求内容 |
 | --- | --- | --- |
 | `openai-chat` | `imageInput` | 用户消息先放可选 `text`，再放 `image_url.url` |
-| `openai-responses` | `imageInput`、`imageOutput` | 输入为可选 `input_text` 后接 `input_image.image_url`。显式绘图使用 `image_generation` |
+| `openai-responses` | `imageInput`、`imageOutput` | 输入为可选 `input_text` 后接 `input_image.image_url`。绘图请求使用 `image_generation` |
 | `gemini-generate-content` | `videoInput` | 可选文字后接 `inlineData`，含 `mimeType` 和原视频的标准 Base64。`videoMetadata` 指定 `fps=1`，`endOffset` 取核验时长 |
 
 **识图。** `image/png`、`image/jpeg`、`image/webp` 单张最多 512 KiB。Core 核对 MIME 和文件头魔数，不解码像素。两种 OpenAI 协议仅在编码请求时构造 `data:<mime>;base64,…`。服务拒图时不会去图重试。[图片校验](../../pkg/providerapi/media.go) · [图片编码](../../internal/providers/internal/providerhttp/image.go)
 
-**绘图。** 普通根轮在桌面端打开[本轮绘图](installation.md#绘图预览与另存)后显式指定 `output_modality="image"`。工作流独立按行星的图片输出端口触发绘图。Responses 使用 `store=false`，只提供 `image_generation` 工具并强制选用它，指定 `action=generate` 和 `output_format=webp`。`Stream` 和 `Complete` 均只发一次非流式请求。顶层状态须为 `completed`，且恰有一个 `completed` 的 `image_generation_call`。严格解码 `result` 并核对格式及 WebP 魔数，成图仍限 512 KiB。拒绝、截断、部分图或多图均不发布。适配器返回随附文字和用量，图片单独交给 Core，绘图响应不写入 `Replay`。普通 Responses 调用和原生压缩会拒绝意外的图像块。[绘图响应](../../internal/providers/openairesponses/generation.go) · [输出校验](../../internal/providers/openairesponses/image.go)
+**绘图请求**。普通对话保留聊天协议和工具循环。主模型可按需调用 [`generate_image`](tools.md#按需绘图)。Core 最多发起一次独立绘图请求，只发送绘图指令以及通过 `use_attachment=true` 明确选用的本轮用户图，不自动携带整段历史、规则包或工具记录。绘图服务可能另行计费。专用 `models.image` 优先，只有未设置时才允许符合相同条件的会话模型自绘。专用目标不可用或请求失败均不会换模型。工作流单独由行星的图片输出端口触发。
+
+绘图目标必须是启用 `imageOutput` 的 Native `openai-responses` 模型。独立绘图请求使用 `store=false`，只提供 `image_generation` 工具并强制选用它，指定 `action=generate` 和 `output_format=webp`。`Stream` 和 `Complete` 均只发一次非流式请求。顶层状态须为 `completed`，且恰有一个 `completed` 的 `image_generation_call`。严格解码 `result` 并核对格式及 WebP 魔数，成图仍限 512 KiB。拒绝、截断、部分图或多图均不发布。适配器返回随附文字和用量，普通绘图工具只反馈状态，图片单独交给 Core，绘图响应不写入 `Replay`。普通 Responses 调用和原生压缩会拒绝意外的图像块。[绘图响应](../../internal/providers/openairesponses/generation.go) · [输出校验](../../internal/providers/openairesponses/image.go)
 
 **视频理解。** 桌面端可[上传视频并追问](installation.md#发送短视频与追问)。单个 MP4 或 WebM 最多 8 MiB、60 秒，须通过[容器检查](database.md#媒体副本)。不转码、不本地抽帧、不调用 Files API，也不生成视频。续轮即使只输入文字也会回放当前绑定下的用户视频。Gemini 含视频请求的**完整 UTF-8 JSON 最多 12 MiB**，包括全部历史视频的 Base64、转义文本、系统提示、工具和 Schema。编码前按空数据请求体加各视频 `4 × ceil(bytes / 3)` 预估，发送前复核实际长度，超限不发请求。收到媒体块或视频载荷回显时，在发出该帧增量或保存回放前拒绝。[视频编码与校验](../../internal/providers/gemini/video.go)
 

@@ -2,7 +2,7 @@
 
 [scripts/publish-release.sh](../scripts/publish-release.sh) is the publishing entry point. The [PowerShell wrapper](../scripts/publish-release.ps1) delegates to it. The script locates its own checkout, uses the current OS account and never changes Git identity.
 
-The local command validates the committed release, creates an annotated tag if needed and atomically pushes `main` plus that tag. The [Release workflow](../.github/workflows/release.yml) builds the Windows desktop installer and six Go archives for one GitHub Release. Only the Ubuntu job publishes, using the same script and open-source GoReleaser.
+The local command validates the committed release, creates an annotated tag if needed and atomically pushes `main` plus that tag. The [Release workflow](../.github/workflows/release.yml) builds the Windows desktop installer and six Go archives from a single tagged commit on `main`. All seven packages use the same Core version and ship in one GitHub Release. The `terminal` branch retains an independent maintenance baseline. Only the Ubuntu job publishes, using the same script and open-source GoReleaser.
 
 ## Prepare and publish
 
@@ -72,8 +72,6 @@ Both jobs check the release inputs against the tag. General CI runs on branch pu
 
 1. **Build on Windows** (`desktop`, `windows-latest`, `contents: read`). The job installs locked frontend dependencies with Node.js 24, selects stable x64 Rust MSVC and verifies the NSIS 3.13 archive digest. It runs `package-desktop.ps1 -Tag` with the workflow tag, checks the exact installer name and nonzero size, and uploads the installer as a workflow artifact. It passes the artifact ID and the installer's SHA-256 to the next job.
 2. **Publish on Ubuntu** (`release`, `ubuntu-latest`, `contents: write`). This job depends on `desktop`. It checks Go dependencies, module consistency, formatting, vet, tests, script syntax and the GoReleaser v2.18.3 configuration. It downloads the artifact by ID into `.cache/release-desktop/`, outside the `dist/` directory cleaned by GoReleaser, then calls `publish-release.sh` with the tag and `--ci-publish`. The script requires exactly one nonempty regular installer file with the expected name and Windows job digest. Missing, extra, misnamed or mismatched files stop publication.
-
-Coding agents must run or add tests only when explicitly requested. The workflow's configured checks do not authorize running tests locally.
 
 ## Assets and authentication
 

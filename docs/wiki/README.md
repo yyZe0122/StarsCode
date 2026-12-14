@@ -6,17 +6,17 @@
 
 | 页面 | 内容 |
 | --- | --- |
-| [安装与启动](installation.md) | Go 压缩包、[Windows x64 未签名桌面安装包](installation.md#windows-桌面安装包)、[配置与启动](installation.md#配置与启动)、[手工升级与卸载](installation.md#手工升级与卸载)、[桌面配对构建](installation.md#windows-桌面开发版)、安装目录、升级备份和配置迁移 |
-| [Windows 对话工作台](installation.md#桌面连接与操作) | [打开项目、查找会话与查看任务树](installation.md#查看线程与任务树)、[查看项目改动](installation.md#查看项目改动)、[改名与删除会话](installation.md#改名与删除会话)、[新建与续轮](installation.md#新建线程与发送下一轮)、[选择下一轮模型](installation.md#选择下一轮模型)、[处理审批与提问](installation.md#处理审批与提问)、[阅读归档输入与回复](installation.md#阅读根输出与历史)、[逐级查看任务历史](installation.md#逐级查看任务历史)、[取消单次调用或整轮](installation.md#取消与结果核实)、[交接](installation.md#预览与确认交接) |
-| [桌面角色模板](configuration.md#角色模板) | [分层浏览与预检](configuration.md#浏览与预检角色)、[新建与编辑](configuration.md#新建与编辑角色)、[归档、恢复与删除](configuration.md#归档与删除角色)、[在新对话中选用角色](installation.md#在新对话中选用角色) |
-| [桌面图片与视频](installation.md#发送图片) | 单图和图文、[短视频与追问](installation.md#发送短视频与追问)、[绘图、预览与另存](installation.md#绘图预览与另存)、角色准入、暂存与重选、[工作流种子与行星绘图](installation.md#启动工作流)、[待审视频播放](installation.md#查看工作流进度) |
-| [桌面工作流模板](installation.md#管理工作流模板) | [分层浏览与逐节点预检](configuration.md#浏览与预检工作流)、[画布、角色绑定与端口连线](configuration.md#编辑工作流图)、[归档、恢复、删除与冲突核实](configuration.md#核实工作流写入结果)、[启动与回执](installation.md#启动工作流) |
+| [安装与启动](installation.md) | Go 压缩包、[Windows x64 未签名桌面安装包](installation.md#windows-桌面安装包)、[配置与启动](installation.md#配置与启动)、[手工升级与卸载](installation.md#手工升级与卸载)、[桌面配对构建](installation.md#windows-桌面开发版)、安装目录与[升级前核对](installation.md#升级前核对) |
+| [Windows 对话工作台](installation.md#桌面连接与操作) | [打开项目、查找会话与查看任务树](installation.md#查看线程与任务树)、[查看项目改动](installation.md#查看项目改动)、[改名与删除会话](installation.md#改名与删除会话)、[新建与续轮](installation.md#新建线程与发送下一轮)、[选择下一轮模型与强度](installation.md#选择下一轮模型)、[处理审批与提问](installation.md#处理审批与提问)、[阅读对话卡片与折叠记录](installation.md#阅读根输出与历史)、[逐级查看任务历史](installation.md#逐级查看任务历史)、[取消单次调用或整轮](installation.md#取消与结果核实)、[交接](installation.md#预览与确认交接) |
+| [恒星与行星](configuration.md#角色模板) | [分层浏览与预检](configuration.md#浏览与预检角色)、[新建与编辑](configuration.md#新建与编辑角色)、[归档、恢复与删除](configuration.md#归档与删除角色)、[在新对话中选用角色](installation.md#在新对话中选用角色) |
+| [桌面图片与视频](installation.md#发送图片) | 单图和图文、[短视频与追问](installation.md#发送短视频与追问)、[按需绘图、预览与另存](installation.md#绘图预览与另存)、角色准入、暂存与重选、[工作流种子与行星绘图](installation.md#启动工作流)、[待审视频播放](installation.md#查看工作流进度) |
+| [群星系统与工作流模板](installation.md#管理工作流模板) | [分层浏览与逐节点预检](configuration.md#浏览与预检工作流)、[画布、角色绑定与端口连线](configuration.md#编辑工作流图)、[归档、恢复、删除与冲突核实](configuration.md#核实工作流写入结果)、[启动与回执](installation.md#启动工作流) |
 | [桌面工作流进度](installation.md#查看工作流进度) | 查看冻结执行图、依赖和产物版本，处理[挂起决策](installation.md#处理工作流决策)与[失租裁决](installation.md#裁决失租轮次) |
 | [桌面检查与诊断](installation.md#查看诊断日志) | [检查实例与发现模型](configuration.md#检查实例与发现模型)、[公共模型限额](configuration.md#模型元数据)、[本机官方程序、版本和推理强度](configuration.md#官方-cli-版本检查)、[筛选诊断日志、实时跟随与断线补读](installation.md#查看诊断日志) |
-| [CLI 与 TUI](usage.md) | Core 入口、参数、v2 会话选择、快捷键、轮次接管与取消、事件输出 |
-| [配置与模型](configuration.md) | [桌面首次设置](installation.md#配置与启动)、[实例、模型和用途绑定](configuration.md#桌面设置)、[本地凭据](configuration.md#桌面凭据)、[本机配置管理](configuration.md#本机配置管理)、配置字段、功能开关、启动校验、模型目录与运行快照、模型角色和 MCP |
-| [工具](tools.md) | 全部工具、参数、启用条件和模式限制 |
-| [规则、技能与模板](skills.md) | 规则路径、技能加载和 slash 模板 |
+| [CLI 与 TUI](usage.md) | Core 入口、参数、v2 会话选择、快捷键、[跨端续聊与接管](usage.md#跨端续聊与接管)、取消、事件输出 |
+| [配置与模型](configuration.md) | [桌面首次设置](installation.md#配置与启动)、[实例、模型和用途绑定](configuration.md#桌面设置)、[本地凭据](configuration.md#桌面凭据)、[本机配置管理](configuration.md#本机配置管理)、[外观与字体](configuration.md#外观与字体)、[模型推理强度](configuration.md#推理强度与可选档位)、配置字段、功能开关、启动校验、模型目录与运行快照、模型角色和 MCP |
+| [工具](tools.md) | [普通任务分派](tools.md#普通任务分派)、[按需绘图](tools.md#按需绘图)、工具目录、参数、启用条件和模式限制 |
+| [规则、技能与模板](skills.md) | [模型提示词](skills.md#模型提示词)、规则路径、技能加载和 slash 模板 |
 | [架构与上下文](architecture.md) | 依赖方向、[Windows 桌面桥与冷启动校验](architecture.md#windows-桌面桥)、可选能力的拆卸范围、执行流程、子会话和压缩 |
 | [Provider 协议](provider-protocols.md) | 协议、凭证快照、认证、[实例探测与模型发现](provider-protocols.md#实例探测与模型发现)、路径和消息回放 |
 | [会话存储](database.md) | v2 任务树、Native 私有会话、临时存储和备份 |

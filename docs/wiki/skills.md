@@ -16,9 +16,22 @@
 
 索引和单份 Markdown 各限 128 KiB，须为有效 UTF-8。索引格式错误、命中目标缺失或不可读、规则路径含符号链接或重定向、块标记无效或指令扫描拒收时，以 `rules_error` 阻断调用。保存或读取角色模板时先扫描完整提示词并解析块，截断部分也会检查。仅告警的内容仍可使用。模板相关错误不回显提示词。[模板检查](../../internal/agentprofile/store.go)
 
-Native 绑定角色模板时用中性的 StarsCode 身份，保留模式和工具限制。第一条 system 消息将非空规则放在技能目录之前。Codex 禁用仓库规则自动发现，通过 `thread/inject_items` 投递当轮规则或清空声明。Claude 禁用外部设置来源自动发现，通过 `initialize.appendSystemPrompt` 投递当轮内容。Core 确认非空规则包的 `rules.applied` 回执后才派发推理。Kimi Code 2.9.1 在打开或续接前拒绝非空包。[Native 提示词](../../internal/agent/prompt.go) · [Codex app-server 驱动](architecture.md#codex-app-server-驱动) · [Claude Code 官方 CLI 驱动](architecture.md#claude-code-官方-cli-驱动) · [规则回执](database.md#轮次绑定与规则记录)
+第一条 system 消息将非空规则放在技能目录之前。Codex 禁用仓库规则自动发现，通过 `thread/inject_items` 投递当轮规则或清空声明。Claude 禁用外部设置来源自动发现，通过 `initialize.appendSystemPrompt` 投递当轮内容。Core 确认非空规则包的 `rules.applied` 回执后才派发推理。Kimi Code 2.9.1 与 Antigravity CLI 在打开或续接前拒绝非空包。[Native 提示词](../../internal/agent/prompt.go) · [Codex app-server 驱动](architecture.md#codex-app-server-驱动) · [Claude Code 官方 CLI 驱动](architecture.md#claude-code-官方-cli-驱动) · [规则回执](database.md#轮次绑定与规则记录)
 
-可派发的普通调用每次都会刷新[分工说明与角色目录](tools.md#普通任务分派)。Native 把它放在第二条动态 system 消息中，Codex 放在当轮 developer 消息的首个 `input_text` 中，非空规则正文单独占一项。Claude 初始化时把目录段放在规则正文之前，规则为空时可只发送目录段。目录与用户输入分开，不计入规则哈希，空规则仍不签发回执。续轮沿用已确认的官方工具注册状态。
+普通 Native、Codex 与 Claude Code 每次调用都按实际选择和可用工具刷新[身份与工具说明](tools.md#普通任务分派)，有派发权时附角色目录。Native 把它放在第二条动态 system 消息中，Codex 放在当轮 developer 消息的首个 `input_text` 中，非空规则正文单独占一项。Claude 初始化时把目录段放在规则正文之前，规则为空时可只发送目录段。目录与用户输入分开，不计入规则哈希，空规则仍不签发回执。续轮沿用已确认的官方工具注册状态。
+
+## 模型提示词
+
+在桌面端打开 **设置 → 模型提示词**，为每个模型分别设置全局和当前项目的指令。比如同一个审查模型在所有项目中都要求列出文件位置，在某个项目中还可要求按该项目的模块分组。
+
+1. 选择“全局”或“当前项目”，选取或手填已配置的完整模型引用，点“读取”。`router/vendor/chat` 是一个区分大小写的键，只有第一个 `/` 分隔实例和模型。项目层须先打开项目。编辑全局时也可勾选“预览时包含当前项目”。
+2. 编辑正文后点“预览”。有项目且有模板读取和使用权限时，还能搭配生效的恒星或行星预览。指定模型的模板须包含目标后端与模型。预览按[实际合成顺序](#运行规则)列出来源、保留与合并字符数、命名块覆盖或清空、截断、扫描提示、字节数和 SHA-256。项目指令排在模板之后。Kimi Code 与 Antigravity CLI 要求空规则，冲突时不能保存。
+3. 核对来源后点“保存”。留空并保存可清空当前层的正文。改稿或更换模板后需重新预览。若配置、索引、正文、模板或其他合成来源发生冲突，请重新读取，对照已保存内容，决定保留还是放弃草稿。结果未知时先按请求编号核实，切勿直接重发。
+4. 预览和保存不调用模型，不改变权限。下次调用按实际执行目录、职责、模型和冻结模板重新读取。规则会随模型调用投递，项目内文件可能被共享，请勿填写凭据。
+
+Core 只处理指定层 `agents/index.json` 的 `model` 映射和受控别名下的 `AGENTS.md`。模型键不用作路径。没有映射或多个目标共用别名时，为本模型创建独立正文，确认正文可用后才发布新映射。其他目标的映射和正文保留。拒绝目录穿越、链接和配置根与项目规则根重叠。预览只返回合成摘要，读取仅返回目标层正文，正文不进诊断日志或外观偏好。
+
+[编辑器](../../desktop/ui/src/model-prompts.ts) · [本机接口](architecture.md#模型提示词接口) · [目标与模板校验](../../internal/core/model_rules.go) · [分离与保存](../../internal/providerconfig/agents_model.go)
 
 ## 文件技能
 
