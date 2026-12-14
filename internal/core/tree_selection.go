@@ -104,6 +104,9 @@ func (s *treeState) checkRootSelection(row startRecord, history v2DriverRules) e
 	if err := row.Binding.validateAdmission(next, true); err != nil {
 		return err
 	}
+	if (s.workflow != nil || row.hasWorkflowHeader()) && row.Binding.HostTools.ListModelsRegistered {
+		return driver.BindingMismatch
+	}
 	if previous.Driver != "" && s.firstBinding.ConfigEffects != row.Binding.ConfigEffects {
 		return errors.New("committed root configuration permissions changed")
 	}
@@ -197,7 +200,8 @@ func (s *treeState) checkRootSelection(row startRecord, history v2DriverRules) e
 		((previous.Driver != driver.NativeID || row.Profile != (profileRecord{})) && model != next.Model)) {
 		return errors.New("committed root binding changed")
 	}
-	if rule.official && previous.Driver != "" && next.Permission != s.rootBackends[identityOf(next)].permission {
+	if rule.official && previous.Driver != "" && (next.Permission != s.rootBackends[identityOf(next)].permission ||
+		row.Binding.HostTools != s.rootEvidence().HostTools) {
 		return fmt.Errorf("committed %s root changed its registered tool permissions", rule.name)
 	}
 	return nil

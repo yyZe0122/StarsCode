@@ -105,9 +105,9 @@ type queuedTurnFrame struct {
 type Handle struct {
 	ref                  string
 	workspace            string
-	taskRegistered       bool
+	hostTools            driver.HostTools
 	workflowStar         bool
-	taskApprovalRequired bool
+	taskApprovalRequired map[string]bool
 	initTools            atomic.Pointer[reportedTools]
 	rules                driver.RuleBundle
 	resuming             bool

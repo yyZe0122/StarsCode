@@ -253,6 +253,17 @@ func (c *Core) optionsWithDirectory(call *scheduledCall, directory *driver.TaskD
 			},
 		},
 	}
+	if r.workflowProfiles == nil && call.image == nil && call.adapter.caps.HostTasks {
+		t.mu.Lock()
+		tools := t.state.taskTools(ref.TaskID)
+		attempt := len(t.state.calls[ref.TaskID].rejectedTargets)
+		t.mu.Unlock()
+		if tools.ListModelsRegistered {
+			opts.Tasks.ListModels = func(ctx context.Context, args driver.ListModelsArguments) (string, error) {
+				return c.listTaskModels(ctx, call, attempt, args)
+			}
+		}
+	}
 	if call.image != nil {
 		c.requestImage(call, &opts)
 	} else if directory != nil {
@@ -321,11 +332,19 @@ func (c *Core) emit(call *scheduledCall, event driver.Event) {
 // Native emits raw arguments before tool validation and child admission.
 // Only display them when the executor's parser identifies a safe prompt.
 func (c *Core) withholdTaskArguments(event driver.Event) bool {
-	if event.Type != "tool_start" || event.Tool != "task" {
+	if event.Type != "tool_start" {
+		return false
+	}
+	if event.Tool == "list_models" {
+		_, err := driver.ParseListModelsArguments([]byte(event.Text))
+		return err != nil || c.shouldWithholdInput(event.Text)
+	}
+	if event.Tool != "task" {
 		return false
 	}
 	args, err := driver.ParseTaskArguments([]byte(event.Text))
-	return err != nil || c.shouldWithholdInput(args.Prompt)
+	return err != nil || c.shouldWithholdInput(args.Prompt) ||
+		args.Model != nil && c.shouldWithholdInput(*args.Model) || args.Effort != nil && c.shouldWithholdInput(*args.Effort)
 }
 
 func (c *Core) ruleReceipt(call *scheduledCall, startSeq int64) driver.RuleReceipt {
@@ -439,6 +458,11 @@ func (c *Core) dispatchChildren(ctx context.Context, parent *scheduledCall, batc
 		child.call.settle = func(out driver.TaskResult) {
 			if out.Node.TaskID == "" {
 				out.Node = node
+			}
+			// A pre-existing binding without a frozen effort inherits this
+			// attempt's preference. Report it without changing that binding.
+			if out.Node.Effort == nil && child.planet == nil && child.call.adapter.kind != inProcessDriver {
+				out.Node.Effort = new(child.call.binding.effort)
 			}
 			settled <- childCompletion{i, out}
 		}

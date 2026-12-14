@@ -36,7 +36,7 @@ type turnProjection struct {
 	partialTools   map[int]*toolCall
 	lastStop       int
 	stoppedBlock   bool
-	taskRegistered bool
+	hostTools      driver.HostTools
 }
 
 type toolCall struct {
@@ -88,7 +88,7 @@ func (p *turnProjection) partial(raw json.RawMessage) error {
 			text = event.ContentBlock.Text
 		}
 		if block := event.ContentBlock; block.Type == "tool_use" {
-			if !controlID.MatchString(block.ID) || !allowedTool(block.Name, p.taskRegistered) ||
+			if !controlID.MatchString(block.ID) || !allowedTool(block.Name, p.hostTools) ||
 				p.tools[block.ID] != nil || p.partialTools[event.Index] != nil {
 				return errToolOwnership
 			}
@@ -164,7 +164,7 @@ func (p *turnProjection) assistant(raw json.RawMessage) error {
 
 func (p *turnProjection) completeTool(index int, block contentBlock) error {
 	fingerprint, ok := inputFingerprint(block.Input)
-	if !ok || !controlID.MatchString(block.ID) || !allowedTool(block.Name, p.taskRegistered) {
+	if !ok || !controlID.MatchString(block.ID) || !allowedTool(block.Name, p.hostTools) {
 		return errToolOwnership
 	}
 	tool := p.tools[block.ID]

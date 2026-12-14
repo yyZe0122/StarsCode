@@ -90,7 +90,7 @@ func (d Driver) bind(ctx context.Context, ref string, spec driver.TurnSpec) (dri
 	if err := CheckSelection(spec.Selection); err != nil {
 		return nil, err
 	}
-	if spec.TaskRegistered || spec.WorkflowStar {
+	if spec.HostTools != (driver.HostTools{}) || spec.WorkflowStar {
 		return nil, driver.PermissionUnsupported
 	}
 	if spec.Rules.Text != "" {

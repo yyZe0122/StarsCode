@@ -116,7 +116,7 @@ func (d Driver) checkBinding(spec driver.TurnSpec) error {
 	if err := CheckSelection(s); err != nil {
 		return err
 	}
-	if spec.TaskRegistered {
+	if spec.HostTools != (driver.HostTools{}) {
 		return driver.PermissionUnsupported
 	}
 	if !filepath.IsAbs(spec.Workspace) || !utf8.ValidString(spec.Workspace) {

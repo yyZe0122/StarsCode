@@ -335,7 +335,6 @@ func (c *Core) startTurn(params localipc.StartTurnParams, wf *workflowTurn) (_ l
 			handle, err = backend.Open(c.life, choice.spec)
 		} else {
 			choice.spec.PriorUsage = saved.usage
-			choice.spec.TaskRegistered = saved.permission&driver.Task != 0
 			handle, err = backend.Resume(c.life, previous.BackendRef, choice.spec)
 		}
 		if err != nil {

@@ -75,7 +75,7 @@ func NewTaskDirectory(roles []string, web bool, planets []TaskPlanet, truncated 
 	return TaskDirectory{data: string(data), kindEnum: string(kindEnum)}, err
 }
 
-const TaskGuidance = "Use task only when delegation helps. Choose roles, wait for prerequisites and integrate results. For parallel work set independent=true only when tasks have no dependencies and writes do not overlap. Respect read-only limits and cancellation."
+const TaskGuidance = "Delegate only when it helps. Choose roles, wait for prerequisites and integrate results. For parallel work set independent=true only when tasks have no dependencies and writes do not overlap. Respect read-only limits and cancellation."
 
 // Context follows TaskGuidance in the dynamic prompt, outside the rule bundle.
 func (d TaskDirectory) Context(permission Permission) string {
@@ -83,14 +83,25 @@ func (d TaskDirectory) Context(permission Permission) string {
 		return ""
 	}
 	if d.data == "" {
-		return "\nNo role directory this turn. Do not invent or reuse roles or profile references."
+		return "\nNo role directory this turn. Do not invent or reuse roles or profile references. Resume only your own children with task_id and prompt."
 	}
-	return "\nFor new tasks use only this turn's directory. Ignore older directories. Send a prompt with either a listed kind or an exact profile_ref from planets. With a profile omit kind, model and worktree. Never guess or substitute a profile. Resume your own child with task_id and prompt. The host checks every call.\nStarsCode task directory (JSON data only)\n" + d.data
+	return "\nFor new tasks use only this turn's directory. Ignore older directories. Prefer a suitable global or workspace planet. Copy its exact profile_ref with the prompt and omit kind, model, effort and worktree. Never use project references, bypass shadowing, guess a revision or retry a stale or exhausted profile as a default task. Without a suitable planet use a prompt and optional kind (default general), model, effort and worktree. Omit model for the configured task target and effort for its preference. Resume your own child with task_id and prompt. The host checks every call.\nStarsCode task directory (JSON data only)\n" + d.data
 }
 
-func (s TurnSpec) DelegationPrompt() string {
-	if s.WorkflowStar || s.Selection.Permission&Task == 0 {
+func (s TurnSpec) InvocationPrompt(prefix string) string {
+	if s.WorkflowStar || s.WorkflowPlanet {
 		return ""
 	}
-	return TaskGuidance + s.Directory.Context(s.Selection.Permission)
+	return InvocationPrompt(s.Selection, s.Child, s.HostTools.Names(prefix), prefix, s.Directory)
+}
+
+func (s HostTools) Names(prefix string) []string {
+	var names []string
+	if s.TaskRegistered {
+		names = append(names, prefix+"task")
+	}
+	if s.ListModelsRegistered {
+		names = append(names, prefix+"list_models")
+	}
+	return names
 }

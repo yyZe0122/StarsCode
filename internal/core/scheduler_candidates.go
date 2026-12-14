@@ -252,7 +252,7 @@ func (c *Core) prepareCandidate(call *scheduledCall, q *profileCandidates, pick 
 	}
 	spec := driver.TurnSpec{Workspace: node.Workspace, Selection: selected, ModelID: choice.binding.modelID,
 		CompactModel: choice.evidence.Compact.Model, Effort: pick.effort(), Rules: rules,
-		TaskRegistered: choice.adapter.kind == officialDriver && selected.Permission&driver.Task != 0}
+		HostTools: choice.evidence.HostTools, Child: true}
 	return candidateAttempt{spec: spec, adapter: choice.adapter, binding: choice.binding, evidence: choice.evidence}, nil
 }
 

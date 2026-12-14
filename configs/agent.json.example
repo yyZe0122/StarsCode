@@ -25,6 +25,7 @@
       "executable": "codex",
       "model_ids": ["gpt-6.2-sol", "gpt-6-luna"],
       "model_efforts": {"gpt-6.2-sol": "high"},
+      "supported_efforts": {"gpt-6.2-sol": ["medium", "high"]},
       "env": {
         "LANG": "C"
       }

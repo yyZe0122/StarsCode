@@ -17,11 +17,10 @@ const (
 )
 
 var taskToolDefinition = json.RawMessage(`[{"type":"function","name":"task","deferLoading":false,
-"description":"Delegate separable work to a StarsCode child. Without a profile, set model to a full provider/model reference or omit it for the default. Use the returned task_id to continue that child.",
-"inputSchema":{"type":"object","required":["prompt"],"additionalProperties":false,"properties":{
-"prompt":{"type":"string","minLength":1,"pattern":"\\S"},"kind":{"type":"string"},"model":{"type":"string"},
-"profile_ref":` + driver.TaskProfileRefSchema + `,
-"task_id":{"type":"string"},"independent":{"type":"boolean"},"worktree":{"type":"boolean"}}}}]`)
+"description":"` + driver.TaskDescription + `","inputSchema":` + driver.TaskSchema + `}]`)
+
+var listModelsToolDefinition = json.RawMessage(`{"type":"function","name":"list_models","deferLoading":false,
+"description":"` + driver.ListModelsDescription + `","inputSchema":` + driver.ListModelsSchema + `}`)
 
 var workflowTaskToolDefinition = json.RawMessage(`[{"type":"function","name":"task","deferLoading":false,
 "description":"` + driver.WorkflowTaskDescription + `","inputSchema":` + driver.WorkflowTaskSchema + `}]`)
@@ -34,21 +33,30 @@ func (h *Handle) taskInteraction(turn *turnProjection, req serverInteraction, ta
 		Namespace json.RawMessage `json:"namespace"`
 		Arguments json.RawMessage `json:"arguments"`
 	}
-	if json.Unmarshal(req.message.Params, &call) != nil || call.Tool != "task" || call.CallID == "" {
+	if json.Unmarshal(req.message.Params, &call) != nil || call.CallID == "" {
 		return req, errUnsupportedRequest
 	}
-	if !h.taskRegistered || h.permission&driver.Task == 0 || tasks.Dispatch == nil || h.workflowStar != tasks.WorkflowStar ||
-		call.ThreadID != h.ref || call.TurnID != turn.turnID ||
+	tools := driver.HostTools{TaskRegistered: h.taskRegistered, ListModelsRegistered: h.listModelsRegistered}
+	if !tools.Allows(call.Tool) || !tools.Ready(driver.TurnOptions{Tasks: tasks}) || h.permission&driver.Task == 0 || h.workflowStar != tasks.WorkflowStar ||
+		call.ThreadID != h.ref || call.TurnID == "" || call.TurnID != turn.turnID ||
 		!validItemID(call.CallID) || (call.Namespace != nil && string(call.Namespace) != "null") {
 		return req, errors.New("Codex sent an unauthorized or misbound task request")
 	}
 	item := turn.items[call.CallID]
-	if item == nil || item.kind != dynamicToolItem || !item.started || item.finished {
+	if item == nil || item.kind != dynamicToolItem || item.mcp.Tool != call.Tool || !item.started || item.finished {
 		return req, errors.New("Codex task request has no matching active dynamic tool item")
 	}
 	req.identity = requestIdentity{method: taskCall, item: call.CallID}
 	req.verify = func() bool { return !item.finished }
-	work, err := driver.ParseHostedTask(call.Arguments, h.workflowStar)
+	var work driver.TaskWork
+	var err error
+	if call.Tool == "list_models" {
+		var args driver.ListModelsArguments
+		args, err = driver.ParseListModelsArguments(call.Arguments)
+		req.models = &args
+	} else {
+		work, err = driver.ParseHostedTask(call.Arguments, h.workflowStar)
+	}
 	if err == nil {
 		timeout := taskToolTimeout
 		if tasks.ToolTimeout > 0 {
@@ -69,6 +77,9 @@ func (r serverInteraction) answerTask(ctx context.Context, hooks driver.TaskHook
 	if r.task == nil {
 		return driver.TaskResult{Err: driver.InvalidSelection}, nil
 	}
+	if r.models != nil {
+		return hooks.ModelPage(ctx, *r.models, r.task.Deadline), nil
+	}
 	results, err := hooks.Dispatch(ctx, []driver.TaskWork{*r.task})
 	if err != nil {
 		return driver.TaskResult{}, err
@@ -82,13 +93,11 @@ func (r serverInteraction) taskResponse(out driver.TaskResult) taskResponse {
 	if r.task != nil && !r.task.Deadline.IsZero() && !time.Now().Before(r.task.Deadline) {
 		out.Err = context.DeadlineExceeded
 	}
+	if out.Err == nil && r.models != nil {
+		return taskResponse{Success: true, Content: []inputText{{Type: "inputText", Text: out.Models}}}
+	}
 	data := map[string]string{"result": boundTaskText(out.Text)}
-	if out.Node.TaskID != "" {
-		data["task_id"] = out.Node.TaskID
-	}
-	if out.Node.WorktreeKey != "" {
-		data["worktree_key"], data["base_commit"] = out.Node.WorktreeKey, out.Node.BaseCommit
-	}
+	out.Node.AddReceipt(data)
 	if out.Err != nil {
 		// Do not include untrusted backend or transport error bodies.
 		var selection driver.SelectionError

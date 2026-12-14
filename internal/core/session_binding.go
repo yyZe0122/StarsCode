@@ -27,18 +27,46 @@ type sessionBinding struct {
 	ConfigEffects driver.Permission `json:"config_effects,omitempty"`
 	Compact       compactBinding    `json:"compact,omitzero"`
 	Candidate     *profileCandidate `json:"candidate,omitempty"`
+	Effort        *string           `json:"effort,omitempty"` // ordinary child only, including frozen omission
+	HostTools     driver.HostTools  `json:"host_tools,omitzero"`
 }
 
 func (b sessionBinding) same(other sessionBinding) bool {
 	p, q := b.Candidate, other.Candidate
-	b.Candidate, other.Candidate = nil, nil
-	return b == other && p.equal(q)
+	left, right := b.Effort, other.Effort
+	b.Candidate, other.Candidate, b.Effort, other.Effort = nil, nil, nil, nil
+	return b == other && p.equal(q) && (left == right || left != nil && right != nil && *left == *right)
+}
+
+func (b sessionBinding) childEffort() *string {
+	if b.Effort != nil {
+		return new(*b.Effort)
+	}
+	return b.Candidate.effort()
+}
+
+func newHostTools(adapter driverAdapter, selected driver.Selection, workflow bool) driver.HostTools {
+	if adapter.kind != officialDriver || !adapter.caps.HostTasks || selected.Permission&driver.Task == 0 {
+		return driver.HostTools{}
+	}
+	return driver.HostTools{TaskRegistered: true, ListModelsRegistered: !workflow}
+}
+
+func (b sessionBinding) registeredTools(selected driver.Selection) driver.HostTools {
+	tools := b.HostTools
+	// Before host_tools, Task on a committed official UUID already meant
+	// the task tool was registered. It proves no other registration.
+	if publishedV2DriverRules[selected.Driver].official && selected.Permission&driver.Task != 0 {
+		tools.TaskRegistered = true
+	}
+	return tools
 }
 
 func (b *sessionBinding) UnmarshalJSON(raw []byte) error {
 	var fields *string
 	if err := decodeRecordFields(raw, map[string]any{"identity_sha256": &b.Identity}, map[string]any{
 		"auth_fields_sha256": &fields, "config_effects": &b.ConfigEffects, "compact": &b.Compact, "candidate": &b.Candidate,
+		"effort": &b.Effort, "host_tools": &b.HostTools,
 	}); err != nil {
 		return err
 	}
@@ -54,6 +82,16 @@ func (b *sessionBinding) UnmarshalJSON(raw []byte) error {
 // Only root starts carry the tree-wide configuration ceiling. The
 // per-call permission can be smaller, including zero in plan mode.
 func (b sessionBinding) validateAdmission(selected driver.Selection, root bool) error {
+	if b.Effort != nil && (root || b.Identity == "" || b.Candidate != nil ||
+		!(candidateStep{Driver: selected.Driver, Model: selected.Model, Effort: *b.Effort}).valid()) {
+		return driver.BindingMismatch
+	}
+	if b.HostTools != (driver.HostTools{}) {
+		rule := publishedV2DriverRules[selected.Driver]
+		if b.Identity == "" || !rule.official || !rule.hostTasks || !b.HostTools.TaskRegistered || selected.Permission&driver.Task == 0 {
+			return driver.BindingMismatch
+		}
+	}
 	if b.Identity == "" {
 		return nil // A historical admission without binding evidence is read-only.
 	}

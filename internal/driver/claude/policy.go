@@ -7,6 +7,8 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+
+	"github.com/yyZe0122/starscode/v2/internal/driver"
 )
 
 const (
@@ -28,9 +30,10 @@ func launchTools() string {
 	return names
 }
 
-func allowedTool(name string, taskRegistered bool) bool {
+func allowedTool(name string, tools driver.HostTools) bool {
+	short, host := strings.CutPrefix(name, hostMCPPrefix)
 	return slices.Contains(builtinTools, name) || (name == "PowerShell" && runtime.GOOS == "windows") ||
-		(taskRegistered && name == hostTaskTool)
+		(host && tools.Allows(short))
 }
 
 func (h *Handle) checkPermissionRules(ctx context.Context, frames <-chan streamFrame) error {
@@ -101,7 +104,8 @@ func (h *Handle) verifyPermissionRules(raw json.RawMessage) error {
 		}
 	}
 	denied := make(map[string]bool)
-	var taskAsk bool
+	ask := make(map[string]bool)
+	host := h.hostTools.Names(hostMCPPrefix)
 	for _, rule := range state.Rules {
 		if rule.Rule == "" {
 			return errPermissionPolicy
@@ -114,30 +118,36 @@ func (h *Handle) verifyPermissionRules(raw json.RawMessage) error {
 			}
 		case "deny":
 			if !rule.NotInEffect {
-				if h.taskRegistered && coversHostTask(rule.Rule) {
-					return errPermissionPolicy
+				for _, name := range host {
+					if coversHostTool(rule.Rule, name) {
+						return errPermissionPolicy
+					}
 				}
 				denied[rule.Rule] = true
 			}
 		case "ask":
-			taskAsk = taskAsk || (!rule.NotInEffect && coversHostTask(rule.Rule))
+			for _, name := range host {
+				if !rule.NotInEffect && coversHostTool(rule.Rule, name) {
+					ask[name] = true
+				}
+			}
 		default:
 			return errPermissionPolicy
 		}
 	}
 	// Task is the legacy spelling of Agent; the CLI can normalize the alias.
 	if (!denied["Agent"] && !denied["Task"]) || !denied["Workflow"] || !denied["SendMessage"] ||
-		(!h.taskRegistered && !denied["mcp__*"]) {
+		(len(host) == 0 && !denied["mcp__*"]) {
 		return errPermissionPolicy
 	}
-	h.taskApprovalRequired = taskAsk
+	h.taskApprovalRequired = ask
 	return nil
 }
 
-func coversHostTask(rule string) bool {
+func coversHostTool(rule, name string) bool {
 	tool, _, _ := strings.Cut(rule, "(")
 	switch strings.TrimSpace(tool) {
-	case "*", "mcp__*", "mcp__" + hostMCPServer, "mcp__" + hostMCPServer + "__*", hostTaskTool:
+	case "*", "mcp__*", "mcp__" + hostMCPServer, hostMCPPrefix + "*", name:
 		return true
 	default:
 		return false
@@ -163,12 +173,14 @@ func (h *Handle) observePolicy(frame streamFrame) error {
 		names := reportedTools(frame.Tools)
 		slices.Sort(names)
 		for i, name := range names {
-			if !allowedTool(name, h.taskRegistered) || (i != 0 && names[i-1] == name) {
+			if !allowedTool(name, h.hostTools) || (i != 0 && names[i-1] == name) {
 				return errPermissionPolicy
 			}
 		}
-		if h.taskRegistered && !slices.Contains(names, hostTaskTool) {
-			return errPermissionPolicy
+		for _, name := range h.hostTools.Names(hostMCPPrefix) {
+			if !slices.Contains(names, name) {
+				return errPermissionPolicy
+			}
 		}
 		if previous := h.initTools.Load(); previous != nil && !slices.Equal(*previous, names) {
 			return errPermissionPolicy
@@ -179,7 +191,7 @@ func (h *Handle) observePolicy(frame streamFrame) error {
 }
 
 func (h *Handle) verifyMCPServers(servers []json.RawMessage) bool {
-	if !h.taskRegistered {
+	if h.hostTools == (driver.HostTools{}) {
 		return servers != nil && len(servers) == 0
 	}
 	if len(servers) != 1 {

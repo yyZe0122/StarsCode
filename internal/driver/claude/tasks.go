@@ -15,8 +15,9 @@ import (
 const taskToolTimeout = 10 * time.Minute
 
 type taskInvocation struct {
-	id   json.RawMessage
-	work driver.TaskWork
+	id     json.RawMessage
+	work   driver.TaskWork
+	models *driver.ListModelsArguments
 }
 
 func (h *Handle) mcpInteraction(ctx context.Context, turn *turnProjection, state *turnInteractions, frame streamFrame) (interactionJob, error) {
@@ -26,7 +27,7 @@ func (h *Handle) mcpInteraction(ctx context.Context, turn *turnProjection, state
 		job.mcpID = m.ID
 		job.deadline = taskDeadline(frame.receivedAt, state.taskTimeout)
 	}
-	if reply := m.discoveryResponse(frame.RequestID, h.workflowStar); reply != nil {
+	if reply := m.discoveryResponse(frame.RequestID, h); reply != nil {
 		job.reply = reply
 		return job, nil
 	}
@@ -34,7 +35,7 @@ func (h *Handle) mcpInteraction(ctx context.Context, turn *turnProjection, state
 	var name, toolID string
 	var meta map[string]json.RawMessage
 	if json.Unmarshal(m.Params, &rawParams) != nil ||
-		json.Unmarshal(rawParams["name"], &name) != nil || name != "task" ||
+		json.Unmarshal(rawParams["name"], &name) != nil || !h.hostTools.Allows(name) ||
 		json.Unmarshal(rawParams["_meta"], &meta) != nil ||
 		json.Unmarshal(meta["claudecode/toolUseId"], &toolID) != nil || !controlID.MatchString(toolID) {
 		job.reply = taskReply(frame.RequestID, m.ID, driver.TaskResult{Err: driver.InvalidSelection})
@@ -46,7 +47,7 @@ func (h *Handle) mcpInteraction(ctx context.Context, turn *turnProjection, state
 		job.reply = taskReply(frame.RequestID, m.ID, driver.TaskResult{Err: driver.InvalidSelection})
 		return job, nil
 	}
-	job.toolID, job.name, job.fingerprint = toolID, hostTaskTool, fingerprint
+	job.toolID, job.name, job.fingerprint = toolID, hostMCPPrefix+name, fingerprint
 	owned, err := turn.checkOwner(job.toolRequest)
 	if err != nil || !owned || turn.tools[job.toolID].taskCalled {
 		return job, errToolOwnership
@@ -63,17 +64,24 @@ func (h *Handle) mcpInteraction(ctx context.Context, turn *turnProjection, state
 		}
 	}
 	if !frame.handoffReady || !frame.taskPolicyReady ||
-		((h.taskApprovalRequired || state.toolIDs[job.toolID]) && !state.taskApproved[job.toolID]) {
+		((h.taskApprovalRequired[job.name] || state.toolIDs[job.toolID]) && !state.taskApproved[job.toolID]) {
 		job.reply = taskReply(frame.RequestID, m.ID, driver.TaskResult{Err: driver.PermissionUnsupported})
 		return job, nil
 	}
-	work, err := driver.ParseHostedTask(rawArgs, h.workflowStar)
+	invocation := &taskInvocation{id: m.ID}
+	if name == "list_models" {
+		var args driver.ListModelsArguments
+		args, err = driver.ParseListModelsArguments(rawArgs)
+		invocation.models = &args
+	} else {
+		invocation.work, err = driver.ParseHostedTask(rawArgs, h.workflowStar)
+	}
 	if err != nil {
 		job.reply = taskReply(frame.RequestID, m.ID, driver.TaskResult{Err: driver.InvalidSelection})
 		return job, nil
 	}
-	work.Deadline = job.deadline
-	job.task = &taskInvocation{id: m.ID, work: work}
+	invocation.work.Deadline = job.deadline
+	job.task = invocation
 	return job, nil
 }
 
@@ -102,12 +110,7 @@ func dispatchTask(ctx context.Context, dispatch func(context.Context, []driver.T
 
 func taskReply(requestID string, id json.RawMessage, out driver.TaskResult) any {
 	data := map[string]string{"result": boundTaskText(out.Text)}
-	if out.Node.TaskID != "" {
-		data["task_id"] = out.Node.TaskID
-	}
-	if out.Node.WorktreeKey != "" {
-		data["worktree_key"], data["base_commit"] = out.Node.WorktreeKey, out.Node.BaseCommit
-	}
+	out.Node.AddReceipt(data)
 	if out.Err != nil {
 		var selection driver.SelectionError
 		switch {
@@ -124,6 +127,9 @@ func taskReply(requestID string, id json.RawMessage, out driver.TaskResult) any 
 		}
 	}
 	text, _ := json.Marshal(data)
+	if out.Err == nil && out.Models != "" {
+		text = []byte(out.Models)
+	}
 	return mcpResponse(requestID, mcpReply{JSONRPC: "2.0", ID: id, Result: map[string]any{
 		"content": []map[string]string{{"type": "text", "text": string(text)}}, "isError": out.Err != nil,
 	}})

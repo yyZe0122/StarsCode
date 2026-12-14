@@ -18,16 +18,16 @@ func (c *Core) runBoundChild(child childDispatch, node *AdmittedNode, work drive
 		return "", nil, err
 	}
 	spec := driver.TurnSpec{Workspace: node.Workspace, Selection: selected, ModelID: call.binding.modelID, Rules: rules, Effort: node.Effort,
-		TaskRegistered: official && selected.Permission&driver.Task != 0, Directory: opts.Tasks.Directory}
+		Child: true, WorkflowPlanet: opts.WorkflowPlanet, Directory: opts.Tasks.Directory}
 	t := call.run.tree
+	t.mu.Lock()
+	binding := t.state.nodes[node.TaskID]
+	t.mu.Unlock()
+	spec.HostTools = binding.binding.registeredTools(selected)
 	var saved *rootBackend
 	if !child.create {
-		t.mu.Lock()
-		binding := t.state.nodes[node.TaskID]
-		t.mu.Unlock()
 		saved = &rootBackend{permission: binding.selection.Permission, usage: binding.usage, scope: binding.scope}
 		spec.PriorUsage = saved.usage
-		spec.TaskRegistered = official && saved.permission&driver.Task != 0
 	}
 	if !c.canExecute(call) {
 		return "", nil, interactionCancellation(call)

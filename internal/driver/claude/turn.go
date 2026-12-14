@@ -96,7 +96,7 @@ func (h *Handle) RunTurn(ctx context.Context, input string, opts driver.TurnOpti
 	if opts.Approve == nil || opts.Ask == nil {
 		return "", driver.ApprovalUnavailable
 	}
-	if h.workflowStar != opts.Tasks.WorkflowStar || h.taskRegistered && opts.Tasks.Dispatch == nil {
+	if h.workflowStar != opts.Tasks.WorkflowStar || !h.hostTools.Ready(opts) {
 		return "", driver.PermissionUnsupported
 	}
 	if opts.Handoff != nil {
@@ -141,7 +141,7 @@ func (h *Handle) RunTurn(ctx context.Context, input string, opts driver.TurnOpti
 	turn := turnProjection{
 		publish: opts.Emit, streamed: make(map[int][]byte),
 		tools: make(map[string]*toolCall), partialTools: make(map[int]*toolCall),
-		taskRegistered: h.taskRegistered, workflowPlanet: opts.WorkflowPlanet,
+		hostTools: h.hostTools, workflowPlanet: opts.WorkflowPlanet,
 	}
 	err = h.receiveTurn(work, &turn, opts, func(reason error, action turnFailure) error {
 		sealOnce.Do(func() {

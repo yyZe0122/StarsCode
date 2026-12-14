@@ -4,10 +4,21 @@
   "type": "object",
   "additionalProperties": false,
   "$defs": {
+    "supportedEfforts": {
+      "description": "Explicit choices per exact configured model key, independent of the preferred effort. Replacing this object with {} clears the choices.",
+      "type": "object",
+      "propertyNames": {"$ref": "#/$defs/officialModelId"},
+      "additionalProperties": {
+        "type": "array",
+        "uniqueItems": true,
+        "items": {"type": "string", "minLength": 1, "not": {"pattern": "^\\s|\\s$|[\\u0000-\\u001f\\u007f-\\u009f\\\\{}]|:/"}}
+      }
+    },
     "httpProvider": {
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "supported_efforts": {"$ref": "#/$defs/supportedEfforts"},
         "protocol": {
           "enum": [
             "openai-chat",
@@ -125,7 +136,19 @@
       },
       "required": [
         "options"
-      ]
+      ],
+      "dependentSchemas": {
+        "supported_efforts": {
+          "properties": {
+            "protocol": {"enum": ["openai-chat", "openai-responses"]},
+            "type": {"enum": ["openai-chat", "openai-chat-completions", "chat-completions", "openai-compatible", "openai-compat", "ollama", "lmstudio", "llamacpp", "vllm", "litellm", "openai-responses", "openai", "responses", ""]}
+          },
+          "anyOf": [
+            {"properties": {"supported_efforts": {"maxProperties": 0}}},
+            {"required": ["models"], "properties": {"models": {"minProperties": 1}}}
+          ]
+        }
+      }
     },
     "officialModelId": {
       "type": "string",
@@ -148,6 +171,11 @@
           "maxItems": 128,
           "uniqueItems": true,
           "items": {"$ref": "#/$defs/officialModelId"}
+        },
+        "supported_efforts": {
+          "$ref": "#/$defs/supportedEfforts",
+          "maxProperties": 128,
+          "additionalProperties": {"items": {"enum": ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"]}}
         },
         "model_efforts": {
           "description": "Codex and Claude Code only. Each key must match a raw ID in model_ids. Omit a model to use the official setting. An edit replaces the whole object, and {} clears all preferences.",
@@ -180,6 +208,15 @@
       "required": ["driver", "executable"],
       "dependentSchemas": {
         "acp_profile": {"properties": {"driver": {"const": "acp"}}},
+        "supported_efforts": {
+          "properties": {"driver": {"enum": ["codex", "claude"]}},
+          "anyOf": [
+            {"properties": {"supported_efforts": {"maxProperties": 0}}},
+            {"required": ["model_ids"], "properties": {"model_ids": {"minItems": 1}}}
+          ],
+          "if": {"properties": {"driver": {"const": "claude"}}},
+          "then": {"properties": {"supported_efforts": {"additionalProperties": {"items": {"enum": ["low", "medium", "high", "xhigh", "max"]}}}}}
+        },
         "model_efforts": {
           "properties": {"driver": {"enum": ["codex", "claude"]}},
           "anyOf": [

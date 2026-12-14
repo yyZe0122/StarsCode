@@ -11,23 +11,34 @@ import (
 )
 
 const (
-	hostMCPServer = "starscode"
-	hostTaskTool  = "mcp__" + hostMCPServer + "__task"
-	taskMCPConfig = `{"mcpServers":{"starscode":{"type":"sdk","name":"starscode","timeout":600000}}}`
-	mcpToolsCall  = "tools/call"
+	hostMCPServer      = "starscode"
+	hostMCPPrefix      = "mcp__" + hostMCPServer + "__"
+	hostTaskTool       = hostMCPPrefix + "task"
+	hostListModelsTool = hostMCPPrefix + "list_models"
+	taskMCPConfig      = `{"mcpServers":{"starscode":{"type":"sdk","name":"starscode","timeout":600000}}}`
+	mcpToolsCall       = "tools/call"
 )
 
-var taskMCPTools = json.RawMessage(`{"tools":[{"name":"task",
-"description":"Delegate separable work to a StarsCode child. Without a profile, set model to a full provider/model reference or omit it for the default. Use the returned task_id to continue that child.",
-"inputSchema":{"type":"object","required":["prompt"],"additionalProperties":false,"properties":{
-"prompt":{"type":"string","minLength":1,"pattern":"\\S"},"kind":{"type":"string"},"model":{"type":"string"},
-"profile_ref":` + driver.TaskProfileRefSchema + `,
-"task_id":{"type":"string"},"independent":{"type":"boolean"},"worktree":{"type":"boolean"}}},
-"_meta":{"anthropic/alwaysLoad":true}}]}`)
-
-var workflowTaskMCPTools = json.RawMessage(`{"tools":[{"name":"task",
-"description":"` + driver.WorkflowTaskDescription + `","inputSchema":` + driver.WorkflowTaskSchema + `,
-"_meta":{"anthropic/alwaysLoad":true}}]}`)
+func (h *Handle) mcpTools() []map[string]any {
+	var tools []map[string]any
+	add := func(name, description, schema string) {
+		tools = append(tools, map[string]any{
+			"name": name, "description": description, "inputSchema": json.RawMessage(schema),
+			"_meta": map[string]bool{"anthropic/alwaysLoad": true},
+		})
+	}
+	if h.hostTools.TaskRegistered {
+		if h.workflowStar {
+			add("task", driver.WorkflowTaskDescription, driver.WorkflowTaskSchema)
+		} else {
+			add("task", driver.TaskDescription, driver.TaskSchema)
+		}
+	}
+	if h.hostTools.ListModelsRegistered {
+		add("list_models", driver.ListModelsDescription, driver.ListModelsSchema)
+	}
+	return tools
+}
 
 type reportedMCPServer struct {
 	Name   string `json:"name"`
@@ -61,7 +72,7 @@ func (h *Handle) decodeMCP(frame streamFrame) (*mcpRequest, string, error) {
 	if envelope.Subtype != "mcp_message" {
 		return nil, "", nil
 	}
-	if err != nil || !h.taskRegistered || !frame.rootControl(h.ref) || !controlID.MatchString(frame.RequestID) ||
+	if err != nil || h.hostTools == (driver.HostTools{}) || !frame.rootControl(h.ref) || !controlID.MatchString(frame.RequestID) ||
 		envelope.Server != hostMCPServer || envelope.ParentToolUseID != nil || envelope.AgentID != nil ||
 		(envelope.SessionID != nil && *envelope.SessionID != h.ref) {
 		return nil, "", errControlRequest
@@ -133,7 +144,7 @@ type mcpError struct {
 	Message string `json:"message"`
 }
 
-func (r *mcpRequest) discoveryResponse(requestID string, workflowStar bool) any {
+func (r *mcpRequest) discoveryResponse(requestID string, h *Handle) any {
 	reply := mcpReply{JSONRPC: "2.0", ID: r.ID}
 	if r.invalid {
 		reply.Error = &mcpError{-32600, "Invalid Request"}
@@ -159,10 +170,7 @@ func (r *mcpRequest) discoveryResponse(requestID string, workflowStar bool) any 
 			"capabilities":    map[string]any{"tools": struct{}{}},
 		}
 	case "tools/list":
-		reply.Result = taskMCPTools
-		if workflowStar {
-			reply.Result = workflowTaskMCPTools
-		}
+		reply.Result = map[string]any{"tools": h.mcpTools()}
 	case "notifications/initialized":
 		return controlResponse(requestID, struct{}{})
 	case mcpToolsCall:
@@ -178,7 +186,7 @@ func mcpResponse(id string, reply mcpReply) any {
 }
 
 func (h *Handle) replyBeforeTurn(ctx context.Context, frame streamFrame) error {
-	reply := frame.mcp.discoveryResponse(frame.RequestID, h.workflowStar)
+	reply := frame.mcp.discoveryResponse(frame.RequestID, h)
 	if reply == nil {
 		return errControlRequest
 	}

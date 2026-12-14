@@ -125,6 +125,12 @@ func (c *Core) planChild(snapshot *providerconfig.Snapshot, parent childParent, 
 	var none childChoice
 	resume := req.TaskID != ""
 	isolate := req.Worktree != nil && *req.Worktree
+	if req.Effort != nil && (resume || profile != nil || parent.workflow || !driver.SelectionValue(*req.Effort)) {
+		return none, driver.InvalidSelection
+	}
+	if !parent.workflow && req.ProfileRef != nil && (req.Selection.Role != "" || req.Selection.Model != "" || req.Worktree != nil) {
+		return none, driver.BindingMismatch
+	}
 	if resume {
 		if err := c.verifySession(snapshot, first.selection, first.binding); err != nil {
 			return none, err
@@ -167,6 +173,84 @@ func (c *Core) planChild(snapshot *providerconfig.Snapshot, parent childParent, 
 			isolate = profile.Worktree == agentprofile.Isolated
 		}
 	}
+	plan, err := c.childPolicy(snapshot, parent, req, first, id, profile, isolate)
+	if err != nil {
+		return none, err
+	}
+	selected, adapter := plan.selection, plan.adapter
+	if !resume && profile == nil && (requested.Model != "" || req.Effort != nil) {
+		if err := checkTaskTarget(snapshot, selected, req.Effort); err != nil {
+			return none, err
+		}
+	}
+	binding, err := adapter.prepare(c, snapshot, selected)
+	if err != nil {
+		return none, err
+	}
+	if resume {
+		if first.scope != binding.scope {
+			return none, errConnectionChanged
+		}
+		if err := first.binding.check(binding.evidence()); err != nil {
+			return none, err
+		}
+	}
+	if profile != nil {
+		// Ordinary task accepts a text prompt and returns text. A workflow
+		// checks the actual node ports against the selected model instead.
+		if !parent.workflow {
+			if err := profile.CheckModalities(); err != nil {
+				return none, err
+			}
+		}
+		if requested.Mode != "" && requested.Mode != binding.selection.Mode {
+			return none, driver.BindingMismatch
+		}
+		if requested.Permission != 0 && requested.Permission != binding.selection.Permission ||
+			req.Permission != nil && *req.Permission&^binding.selection.Permission != 0 {
+			return none, driver.PermissionEscalation
+		}
+	}
+	evidence, err := binding.sessionEvidence(snapshot, first.binding.Compact)
+	if err != nil {
+		return none, err
+	}
+	evidence.Candidate = pick
+	if resume {
+		evidence.Effort, evidence.HostTools = first.binding.Effort, first.binding.HostTools
+	} else {
+		evidence.HostTools = newHostTools(adapter, selected, parent.workflow)
+		if profile == nil && adapter.kind != inProcessDriver {
+			effort := binding.effort
+			if req.Effort != nil {
+				effort = *req.Effort
+			}
+			evidence.Effort = &effort
+		}
+	}
+	if adapter.kind != inProcessDriver && !parent.workflow {
+		step := candidateStep{Driver: selected.Driver, Model: selected.Model, Effort: binding.effort}
+		if effort := evidence.childEffort(); effort != nil {
+			step.Effort = *effort
+		}
+		if !step.safe(snapshot) {
+			return none, driver.InvalidSelection
+		}
+	}
+	return childChoice{binding: binding, evidence: evidence, adapter: adapter, mode: plan.mode, candidates: candidates}, nil
+}
+
+type childPlan struct {
+	selection driver.Selection
+	adapter   driverAdapter
+	mode      string
+}
+
+// childPolicy is shared with list_models. It uses no backend preparation,
+// credential resolution, workspace inspection or profile discovery.
+func (c *Core) childPolicy(snapshot *providerconfig.Snapshot, parent childParent, req NodeSpec, first taskNode, id string, profile *agentprofile.ProfileV1, isolate bool) (childPlan, error) {
+	var none childPlan
+	resume := req.TaskID != ""
 	selected, adapter, err := c.selectChild(snapshot, req, parent.selection, first)
 	if err != nil {
 		return none, err
@@ -183,7 +267,7 @@ func (c *Core) planChild(snapshot *providerconfig.Snapshot, parent childParent, 
 			return none, err
 		}
 	}
-	if !parent.adapter.caps.HostTasks || parent.selection.Permission&driver.Task == 0 {
+	if !snapshot.Chat.TaskEnabled() || !parent.adapter.caps.HostTasks || parent.selection.Permission&driver.Task == 0 {
 		return none, driver.PermissionEscalation
 	}
 	if !resume && parent.nodes >= parent.limits.MaxTreeNodes {
@@ -207,7 +291,7 @@ func (c *Core) planChild(snapshot *providerconfig.Snapshot, parent childParent, 
 		// permits ordinary children to host tasks.
 		ancestor.Permission &^= driver.Task
 	}
-	binding, err := c.chooseChild(snapshot, adapter, req, selected, ancestor, first, id, depth == parent.limits.MaxDepth, isolate || parent.isolated)
+	selected, err = c.chooseChild(snapshot, adapter, req, selected, ancestor, first, id, depth == parent.limits.MaxDepth, isolate || parent.isolated)
 	if err != nil {
 		return none, err
 	}
@@ -215,35 +299,14 @@ func (c *Core) planChild(snapshot *providerconfig.Snapshot, parent childParent, 
 		if !c.log.Persistent() {
 			return none, driver.WorktreeRequiresHost
 		}
-		if binding.selection.Permission&driver.FileWrite == 0 {
+		if selected.Permission&driver.FileWrite == 0 {
 			return none, driver.PermissionUnsupported
 		}
 	}
-	if profile != nil {
-		// Ordinary task accepts a text prompt and returns text. A workflow
-		// checks the actual node ports against the selected model instead.
-		if !parent.workflow {
-			if err := profile.CheckModalities(); err != nil {
-				return none, err
-			}
-		}
-		if parent.limitedSteps && adapter.limitedSteps != nil {
-			return none, adapter.limitedSteps
-		}
-		if requested.Mode != "" && requested.Mode != binding.selection.Mode {
-			return none, driver.BindingMismatch
-		}
-		if requested.Permission != 0 && requested.Permission != binding.selection.Permission ||
-			req.Permission != nil && *req.Permission&^binding.selection.Permission != 0 {
-			return none, driver.PermissionEscalation
-		}
+	if parent.limitedSteps && adapter.limitedSteps != nil {
+		return none, adapter.limitedSteps
 	}
-	evidence, err := binding.sessionEvidence(snapshot, first.binding.Compact)
-	if err != nil {
-		return none, err
-	}
-	evidence.Candidate = pick
-	return childChoice{binding: binding, evidence: evidence, adapter: adapter, mode: mode, candidates: candidates}, nil
+	return childPlan{selection: selected, adapter: adapter, mode: mode}, nil
 }
 
 func childProfileSelection(p agentprofile.ProfileV1, requested driver.Selection, parent childParent, first driver.Selection, pick *profileCandidate) (driver.Selection, error) {

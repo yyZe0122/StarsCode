@@ -376,6 +376,9 @@ func (c *Core) admitLocked(t *turnTree, r *turn, parent ParentRef, work driver.T
 	if err != nil {
 		return none, selectionFailure(err)
 	}
+	if owner.adapter.kind != inProcessDriver && (!s.rulesReady(parent.TaskID) || !s.taskTools(parent.TaskID).TaskRegistered) {
+		return none, selectionFailure(driver.PermissionUnsupported)
+	}
 	req, deadline := work.Spec, work.Deadline
 	var planet *workflowPlanet
 	if s.workflow != nil || r.workflowProfiles != nil || work.Workflow != nil {
@@ -537,7 +540,7 @@ func (c *Core) admitLocked(t *turnTree, r *turn, parent ParentRef, work driver.T
 	node := AdmittedNode{
 		ParentRef:    ParentRef{TreeID: t.id, RunID: r.id, TaskID: id, Seq: s.view.Seq},
 		ParentTaskID: parent.TaskID, Depth: depth, Lineage: append(path, id), Selection: selected, Budget: driver.TaskBudget(budget),
-		CompactModel: row.Binding.Compact.Model, Effort: row.Binding.Candidate.effort(),
+		CompactModel: row.Binding.Compact.Model, Effort: row.Binding.childEffort(),
 		PreviousCandidateModel: first.previousCandidateModel,
 		Workspace:              workspace, WorktreeKey: retained.worktree.Key, BaseCommit: retained.worktree.BaseCommit,
 		CreateMissingSession: op == "resume" && retained.retained.AdmissionSeq != 0 && !first.started,
@@ -609,24 +612,24 @@ func (c *Core) selectChild(snapshot *providerconfig.Snapshot, req NodeSpec, pare
 	return selected, adapter, nil
 }
 
-func (c *Core) chooseChild(snapshot *providerconfig.Snapshot, adapter driverAdapter, req NodeSpec, selected, parent driver.Selection, first taskNode, id string, atLimit, isolated bool) (driverBinding, error) {
+func (c *Core) chooseChild(snapshot *providerconfig.Snapshot, adapter driverAdapter, req NodeSpec, selected, parent driver.Selection, first taskNode, id string, atLimit, isolated bool) (driver.Selection, error) {
 	if first.source == nativeTask && adapter.kind != nativeDriver {
-		return driverBinding{}, driver.InvalidSelection
+		return driver.Selection{}, driver.InvalidSelection
 	}
 	if !snapshot.HasRole(selected.Role) {
-		return driverBinding{}, driver.UnknownRole
+		return driver.Selection{}, driver.UnknownRole
 	}
 	if selected.Role == driver.RoleWeb && !snapshot.Chat.WebEnabled() {
-		return driverBinding{}, driver.PermissionEscalation
+		return driver.Selection{}, driver.PermissionEscalation
 	}
 	ancestor := parent.Permission
 	official := adapter.kind == officialDriver
 	if official && (selected.RequestedMode == driver.Plan || selected.Role == driver.RoleExplore || parent.Mode == driver.Plan) {
-		return driverBinding{}, driver.StrictPlanUnsupported
+		return driver.Selection{}, driver.StrictPlanUnsupported
 	}
 	if isolated {
 		if adapter.kind != nativeDriver || req.Permission != nil && *req.Permission&driver.WorktreeForbiddenEffects != 0 {
-			return driverBinding{}, driver.PermissionUnsupported
+			return driver.Selection{}, driver.PermissionUnsupported
 		}
 		ancestor &^= driver.WorktreeForbiddenEffects
 	}
@@ -635,9 +638,9 @@ func (c *Core) chooseChild(snapshot *providerconfig.Snapshot, adapter driverAdap
 	}
 	if req.Permission != nil && *req.Permission&^ancestor != 0 {
 		if official {
-			return driverBinding{}, driver.PermissionUnsupported
+			return driver.Selection{}, driver.PermissionUnsupported
 		}
-		return driverBinding{}, driver.PermissionEscalation
+		return driver.Selection{}, driver.PermissionEscalation
 	}
 	// A verified Native session may narrow the mode of its current call.
 	if parent.Mode == driver.Plan || first.selection.Mode == driver.Plan || (adapter.kind == nativeDriver && selected.Mode == driver.Plan) {
@@ -651,22 +654,22 @@ func (c *Core) chooseChild(snapshot *providerconfig.Snapshot, adapter driverAdap
 		requested &^= driver.Task
 	} else if !adapter.caps.HostTasks {
 		if req.Permission != nil && requested&driver.Task != 0 {
-			return driverBinding{}, driver.PermissionUnsupported
+			return driver.Selection{}, driver.PermissionUnsupported
 		}
 		requested &^= driver.Task
 	}
 	if official && !c.log.Persistent() {
-		return driverBinding{}, persistentDriverError(adapter.name)
+		return driver.Selection{}, persistentDriverError(adapter.name)
 	}
 	selected, err := selected.Admit(adapter.caps, driver.Admission{
 		Ancestor: ancestor, Requested: requested, Resume: req.TaskID != "", ApprovalBridge: c.bindInteractions != nil,
 	})
 	if err != nil {
-		return driverBinding{}, err
+		return driver.Selection{}, err
 	}
 	if adapter.checkSelection != nil {
 		if err := adapter.checkSelection(selected); err != nil {
-			return driverBinding{}, err
+			return driver.Selection{}, err
 		}
 	}
 	selected.BackendRef = id
@@ -674,25 +677,18 @@ func (c *Core) chooseChild(snapshot *providerconfig.Snapshot, adapter driverAdap
 		selected.BackendRef = ""
 		if req.TaskID != "" {
 			if !first.started || !adapter.validRef(first.selection.BackendRef) {
-				return driverBinding{}, driver.BindingMismatch
+				return driver.Selection{}, driver.BindingMismatch
 			}
 			if selected.Permission != first.selection.Permission {
-				return driverBinding{}, driver.PermissionUnsupported
+				return driver.Selection{}, driver.PermissionUnsupported
 			}
 			selected.BackendRef = first.selection.BackendRef
 		}
 	}
 	if req.Selection.BackendRef != "" && req.Selection.BackendRef != selected.BackendRef {
-		return driverBinding{}, driver.BindingMismatch
+		return driver.Selection{}, driver.BindingMismatch
 	}
-	binding, err := adapter.prepare(c, snapshot, selected)
-	if err == nil && req.TaskID != "" {
-		if first.scope != binding.scope {
-			return driverBinding{}, errConnectionChanged
-		}
-		err = first.binding.check(binding.evidence())
-	}
-	return binding, err
+	return selected, nil
 }
 
 func chooseTaskModel(snapshot *providerconfig.Snapshot, requested, parent, saved driver.Selection) (driver.Selection, error) {

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/url"
+	"slices"
 	"strings"
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
@@ -13,17 +14,18 @@ import (
 // Only these fields may cross the management boundary. In particular neither
 // Provider nor Resolved is an editable projection.
 type ProviderView struct {
-	ID           string            `json:"id"`
-	Driver       string            `json:"driver,omitempty"`
-	Executable   string            `json:"executable,omitempty"`
-	ACPProfile   string            `json:"acp_profile,omitempty"`
-	AuthMode     string            `json:"auth_mode,omitempty"`
-	ModelIDs     []string          `json:"model_ids,omitzero"`
-	ModelEfforts map[string]string `json:"model_efforts,omitzero"`
-	Env          map[string]string `json:"env,omitempty"`
-	Type         string            `json:"type,omitempty"`
-	Protocol     string            `json:"protocol,omitempty"`
-	Options      *OptionsView      `json:"options,omitempty"`
+	ID               string              `json:"id"`
+	Driver           string              `json:"driver,omitempty"`
+	Executable       string              `json:"executable,omitempty"`
+	ACPProfile       string              `json:"acp_profile,omitempty"`
+	AuthMode         string              `json:"auth_mode,omitempty"`
+	ModelIDs         []string            `json:"model_ids,omitzero"`
+	ModelEfforts     map[string]string   `json:"model_efforts,omitzero"`
+	SupportedEfforts map[string][]string `json:"supported_efforts,omitzero"`
+	Env              map[string]string   `json:"env,omitempty"`
+	Type             string              `json:"type,omitempty"`
+	Protocol         string              `json:"protocol,omitempty"`
+	Options          *OptionsView        `json:"options,omitempty"`
 }
 
 type OptionsView struct {
@@ -112,6 +114,7 @@ func (in Inputs) Inspect(id, key string) Inspection {
 	}
 	provider := &ProviderView{ID: id, Driver: p.Driver, Executable: p.Executable, ACPProfile: p.ACPProfile, AuthMode: p.AuthMode, Env: p.Env, Type: p.Type, Protocol: p.Protocol}
 	view.Provider = provider
+	provider.SupportedEfforts = p.SupportedEfforts
 	if p.Driver != "" {
 		provider.ModelIDs = p.ModelIDs
 		provider.ModelEfforts = p.ModelEfforts
@@ -149,6 +152,7 @@ type CatalogData struct {
 type CatalogInstance struct {
 	ID, Driver, Profile, Protocol string
 	Models                        map[string]string
+	Efforts                       map[string][]string
 	Manual                        bool
 }
 
@@ -169,6 +173,21 @@ func (in Inputs) Catalog() (CatalogData, error) {
 
 func (s *Snapshot) Catalog() CatalogData { return catalogData(s.file) }
 
+// SupportedEfforts is the exact per-instance allowlist. Neither a preference
+// nor a wire ID alias is evidence of alternatives for a model key.
+func (s *Snapshot) SupportedEfforts(ref string) []string {
+	id, key, ok := driver.SplitModelRef(ref)
+	if !ok {
+		return nil
+	}
+	return slices.Clone(s.file.Provider[id].SupportedEfforts[key])
+}
+
+// ModelUnavailable uses only errors already recorded at snapshot creation.
+func (s *Snapshot) ModelUnavailable(ref string) bool {
+	return s.resolutions[ref].err != nil
+}
+
 func catalogData(f File) CatalogData {
 	var chat ChatConfig
 	var mcp MCPConfig
@@ -183,6 +202,10 @@ func catalogData(f File) CatalogData {
 		Depth: depth, Nodes: nodes, LimitedSteps: chat.MaxIterations > 0, Web: chat.WebEnabled()}
 	for id, p := range f.Provider {
 		inst := CatalogInstance{ID: id, Driver: p.Driver, Profile: p.ACPProfile, Manual: len(p.Models) == 0, Models: map[string]string{}}
+		inst.Efforts = make(map[string][]string, len(p.SupportedEfforts))
+		for key, efforts := range p.SupportedEfforts {
+			inst.Efforts[key] = slices.Clone(efforts)
+		}
 		if inst.Driver == "" {
 			inst.Driver = driver.NativeID
 			inst.Protocol, _ = resolveProtocol(p.Protocol, p.Type)

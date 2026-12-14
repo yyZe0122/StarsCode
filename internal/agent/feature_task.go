@@ -38,13 +38,10 @@ func (p *hostedTaskPlan) ready() bool {
 type hostedTaskKey struct{}
 
 func (e *Engine) registerTask(r *tools.Registry, s session.Session, options RunOptions, budget *runBudget) {
-	if !e.Config.TaskEnabled() {
+	if !e.Config.TaskEnabled() || options.Tasks.Dispatch == nil || options.WorkflowPlanet {
 		return
 	}
 	if options.Tasks.WorkflowStar {
-		if options.Tasks.Dispatch == nil {
-			return
-		}
 		r.Register(tools.Tool{
 			Name: "task", ReadOnly: true, RootOnly: true, Effects: driver.Task,
 			Description: driver.WorkflowTaskDescription, Schema: json.RawMessage(driver.WorkflowTaskSchema),
@@ -73,116 +70,63 @@ func (e *Engine) registerTask(r *tools.Registry, s session.Session, options RunO
 		})
 		return
 	}
-	hosted := options.Tasks.Dispatch != nil
-	roleEnum := options.Tasks.Directory.KindEnumJSON()
-	if !hosted {
-		roles := []string{driver.RoleGeneral, driver.RoleExplore}
-		if e.Config.WebEnabled() {
-			roles = append(roles, driver.RoleWeb)
-		}
-		data, _ := json.Marshal(append(roles, e.taskRoles...))
-		roleEnum = string(data)
+	if options.Tasks.ListModels != nil {
+		r.Register(tools.Tool{
+			Name: "list_models", ReadOnly: true, Effects: driver.Task,
+			Description: driver.ListModelsDescription, Schema: json.RawMessage(driver.ListModelsSchema),
+			Handler: func(ctx context.Context, _ tools.Env, raw json.RawMessage) (any, error) {
+				args, err := driver.ParseListModelsArguments(raw)
+				if err != nil {
+					return nil, err
+				}
+				page, err := options.Tasks.ListModels(ctx, args)
+				return tools.Result{Text: page}, err
+			},
+		})
 	}
-	if roleEnum != "" {
-		roleEnum = `,"enum":` + roleEnum
-	}
-	profileProperty := ""
-	description := "Use a leaf child for substantial separable work. Explore is always read-only. Set independent=true only when there are no dependencies or overlapping write paths with siblings. At most two independent tasks run together. The parent integrates and verifies results. Supply the returned task_id to continue an existing child. Children inherit plan restrictions."
-	if hosted {
-		// Registry.Execute rejects undeclared arguments on the unhosted path.
-		profileProperty = `,"profile_ref":` + driver.TaskProfileRefSchema
-		description = "Delegate substantial separable work. Explore is always read-only. Set independent=true only when there are no dependencies or overlapping write paths with siblings. The parent integrates and verifies results. Supply the returned task_id to continue an existing child. Children inherit plan restrictions."
-	}
-	schema := `{"prompt":{"type":"string"},"kind":{"type":"string"` + roleEnum + `},"model":{"type":"string","description":"Full provider/model reference for a new child"},"task_id":{"type":"string"},"independent":{"type":"boolean"},"worktree":{"type":"boolean","description":"Request a retained worktree for a new child in persistent Core. Omit when continuing a child to reuse its binding."}` + profileProperty + `}`
-	r.Register(tools.Tool{Name: "task", ReadOnly: true, RootOnly: !hosted, Effects: driver.Task, Description: description, Schema: tools.Schema(schema, "prompt"), Handler: func(ctx context.Context, env tools.Env, raw json.RawMessage) (any, error) {
+	r.Register(tools.Tool{Name: "task", ReadOnly: true, Effects: driver.Task, Description: driver.TaskDescription, Schema: json.RawMessage(options.Tasks.Directory.NativeTaskSchema()), Handler: func(ctx context.Context, env tools.Env, raw json.RawMessage) (any, error) {
 		a, err := driver.ParseTaskArguments(raw)
 		if err != nil {
 			return nil, err
 		}
-		if a.Worktree != nil && *a.Worktree && (!hosted || e.ephemeral) {
+		if a.Worktree != nil && *a.Worktree && e.ephemeral {
 			return nil, driver.WorktreeRequiresHost
 		}
-		if hosted {
-			plan, ok := ctx.Value(hostedTaskKey{}).(*hostedTaskPlan)
-			if !ok {
-				return nil, errors.New("hosted task requires a batch")
-			}
-			spec := a.Spec()
-			var rules *driver.RuleBundle
-			switch {
-			case a.ProfileRef != nil:
-				// Only the host can resolve a profile and check a resumed binding.
-			case a.ID != "" && options.Tasks.Lookup != nil:
-				if saved, owned := options.Tasks.Lookup(a.ID); owned && saved.Driver == "" {
-					spec.Selection, err = e.selectTask(ctx, s, env, options.Tasks, a)
-					if err != nil {
-						return nil, err
-					}
-				}
-			case a.ID == "" && options.worktree == nil && (a.Worktree == nil || !*a.Worktree):
-				// Preserve Native's early rule validation for an ordinary child.
-				// Core resolves the backend and validates the actual selection.
-				if selected, err := e.selectTask(ctx, s, env, driver.TaskHooks{}, a); err == nil {
-					resolved, err := e.resolveRules(s.Workspace, selected)
-					if err != nil {
-						return nil, err
-					}
-					rules = &resolved
-				}
-			}
-			deadline, _ := ctx.Deadline()
-			plan.work = driver.TaskWork{
-				Spec: spec, Prompt: a.Prompt, Deadline: deadline,
-				Run: func(ctx context.Context, node driver.AdmittedNode, turn driver.TurnOptions) (string, error) {
-					return e.runHostedTask(ctx, plan.parent, s.Workspace, node, a, rules, options, turn, budget)
-				},
-			}
-			return tools.Result{}, nil
+		plan, ok := ctx.Value(hostedTaskKey{}).(*hostedTaskPlan)
+		if !ok {
+			return nil, errors.New("hosted task requires a batch")
 		}
-		selection, err := e.selectTask(ctx, s, env, options.Tasks, a)
-		if err != nil {
-			return nil, err
-		}
-		rules, err := e.resolveRules(s.Workspace, selection)
-		if err != nil {
-			return nil, err
-		}
-		if a.ID == "" {
-			item := session.Session{ParentID: s.ID, Kind: selection.Role, Workspace: s.Workspace, Mode: session.Mode(selection.Mode), Model: selection.Model}
-			child, err := e.store.Create(ctx, item)
-			if err != nil {
-				return nil, err
-			}
-			selection.BackendRef = child.ID
-		}
-		id := selection.BackendRef
-		childOptions := RunOptions{
-			Selection: &selection,
-			Rules:     &rules,
-			Emit:      func(event Event) { event.TaskID = id; options.emit(event) },
-			taskStart: func() (driver.RuleReceipt, error) {
-				event := Event{Type: "task_start", TaskID: id, Text: selection.Role}
-				options.emit(event)
-				return nil, nil
-			},
-			taskEnd: func(err error) {
-				status := "completed"
+		spec := a.Spec()
+		var rules *driver.RuleBundle
+		switch {
+		case a.ProfileRef != nil:
+			// Only the host can resolve a profile and check a resumed binding.
+		case a.ID != "" && options.Tasks.Lookup != nil:
+			if saved, owned := options.Tasks.Lookup(a.ID); owned && saved.Driver == "" {
+				spec.Selection, err = e.selectTask(ctx, s, env, options.Tasks, a)
 				if err != nil {
-					status = err.Error()
+					return nil, err
 				}
-				options.emit(Event{Type: "task_end", TaskID: id, Text: status})
+			}
+		case a.ID == "" && a.Model == nil && a.Effort == nil && options.worktree == nil && (a.Worktree == nil || !*a.Worktree):
+			// Only preflight inherited defaults. Explicit choices must pass
+			// Core's catalog check before resolving a client or project rules.
+			if selected, err := e.selectTask(ctx, s, env, driver.TaskHooks{}, a); err == nil {
+				resolved, err := e.resolveRules(s.Workspace, selected)
+				if err != nil {
+					return nil, err
+				}
+				rules = &resolved
+			}
+		}
+		deadline, _ := ctx.Deadline()
+		plan.work = driver.TaskWork{
+			Spec: spec, Prompt: a.Prompt, Deadline: deadline,
+			Run: func(ctx context.Context, node driver.AdmittedNode, turn driver.TurnOptions) (string, error) {
+				return e.runHostedTask(ctx, plan.parent, s.Workspace, node, a, rules, options, turn, budget)
 			},
 		}
-		if options.Ask != nil {
-			childOptions.Ask = func(ctx context.Context, q Question) (string, error) { q.TaskID = id; return options.Ask(ctx, q) }
-		}
-		var text string
-		runErr := runExpiry(ctx)
-		if runErr == nil {
-			text, runErr = e.run(ctx, id, a.Prompt, childOptions, budget)
-		}
-		runErr = runContextError(ctx, runErr)
-		return taskResult(driver.AdmittedNode{ParentRef: driver.ParentRef{TaskID: id}}, text, runErr), nil
+		return tools.Result{}, nil
 	}})
 }
 
@@ -192,13 +136,7 @@ func taskResult(node driver.AdmittedNode, text string, err error) tools.Result {
 		result["error"] = err.Error()
 	}
 	digestInput, _ := json.Marshal(result)
-	if node.TaskID != "" {
-		result["task_id"] = node.TaskID
-	}
-	if node.WorktreeKey != "" {
-		result["worktree_key"] = node.WorktreeKey
-		result["base_commit"] = node.BaseCommit
-	}
+	node.AddReceipt(result)
 	result["result"] = tools.BoundText(text, 10000)
 	if err != nil {
 		result["error"] = tools.BoundText(err.Error(), 1000)

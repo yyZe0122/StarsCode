@@ -330,9 +330,13 @@ func (c *Core) admitRoot(snapshot *providerconfig.Snapshot, params localipc.Star
 			return rootChoice{}, selectionFailure(driver.RulesError)
 		}
 	}
+	choice.evidence.HostTools = newHostTools(adapter, selected, base.star != nil)
+	if resuming {
+		choice.evidence.HostTools = base.prior.HostTools
+	}
 	choice.spec = driver.TurnSpec{Workspace: workspace, Selection: selected, ModelID: choice.binding.modelID, Rules: rules,
 		CompactModel: choice.evidence.Compact.Model, Effort: choice.evidence.Candidate.effort(),
-		TaskRegistered: adapter.kind == officialDriver && selected.Permission&driver.Task != 0}
+		HostTools: choice.evidence.registeredTools(selected)}
 	return choice, nil
 }
 

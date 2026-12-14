@@ -7,6 +7,7 @@ import (
 	"errors"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // ParentRef identifies one admission in an active run. The host supplies it.
@@ -20,6 +21,7 @@ type ParentRef struct {
 type NodeSpec struct {
 	TaskID     string // empty for a new node
 	ProfileRef *ProfileRef
+	Effort     *string
 	Selection  Selection
 	Permission *Permission
 	Budget     BudgetRequest
@@ -75,6 +77,7 @@ type TaskArguments struct {
 	ProfileRef  *ProfileRef
 	Kind        *string
 	Model       *string
+	Effort      *string
 	ID          string
 	Independent bool
 	Worktree    *bool
@@ -83,25 +86,40 @@ type TaskArguments struct {
 // TaskProfileRefSchema is the optional profile_ref property of hosted task tools.
 const TaskProfileRefSchema = `{"type":"object","description":"Use only an explicitly supplied child profile reference. Do not infer its fields.",
 "required":["scope","profile_id","revision"],"additionalProperties":false,"properties":{
-"scope":{"type":"string","enum":["global","workspace","project"]},
+"scope":{"type":"string","enum":["global","workspace"]},
 "profile_id":{"type":"string","pattern":"^[a-z][a-z0-9_-]{0,63}$"},
 "revision":{"type":"string","pattern":"^[0-9a-f]{64}$"}}}`
 
 func ParseTaskArguments(raw json.RawMessage) (TaskArguments, error) {
 	var args TaskArguments
 	var invalid TaskArguments
+	var id *string
 	if err := decodeTaskFields(raw, map[string]any{
 		"prompt": &args.Prompt, "kind": &args.Kind, "model": &args.Model,
-		"profile_ref": &args.ProfileRef,
-		"task_id":     &args.ID, "independent": &args.Independent, "worktree": &args.Worktree,
+		"profile_ref": &args.ProfileRef, "effort": &args.Effort,
+		"task_id": &id, "independent": &args.Independent, "worktree": &args.Worktree,
 	}); err != nil {
 		return invalid, err
 	}
 	if strings.TrimSpace(args.Prompt) == "" {
 		return invalid, errors.New("prompt is required")
 	}
-	if args.Kind != nil && !SelectionValue(*args.Kind) {
+	if args.Kind != nil && !ValidRole(*args.Kind) || args.Effort != nil && !SelectionValue(*args.Effort) {
 		return invalid, InvalidSelection
+	}
+	if id != nil {
+		if !SelectionValue(*id) || args.ProfileRef != nil || args.Model != nil || args.Kind != nil || args.Worktree != nil || args.Effort != nil {
+			return invalid, BindingMismatch
+		}
+		args.ID = *id
+	}
+	if args.ProfileRef != nil {
+		if args.ProfileRef.Scope == ProjectScope {
+			return invalid, PermissionUnsupported
+		}
+		if args.Kind != nil || args.Model != nil || args.Effort != nil || args.Worktree != nil {
+			return invalid, InvalidSelection
+		}
 	}
 	if args.Model != nil {
 		if _, _, ok := SplitModelRef(*args.Model); !ok {
@@ -115,7 +133,7 @@ func ParseTaskArguments(raw json.RawMessage) (TaskArguments, error) {
 // optional keys were omitted, even when their zero values are meaningful.
 func decodeTaskFields(raw json.RawMessage, fields map[string]any) error {
 	d := json.NewDecoder(bytes.NewReader(raw))
-	if token, err := d.Token(); err != nil || token != json.Delim('{') || !json.Valid(raw) {
+	if token, err := d.Token(); err != nil || token != json.Delim('{') || !utf8.Valid(raw) || !json.Valid(raw) {
 		return InvalidSelection
 	}
 	for d.More() {
@@ -144,7 +162,25 @@ func (a TaskArguments) Spec() NodeSpec {
 	if a.Model != nil {
 		selected.Model = *a.Model
 	}
-	return NodeSpec{TaskID: a.ID, ProfileRef: a.ProfileRef, Selection: selected, Worktree: a.Worktree}
+	return NodeSpec{TaskID: a.ID, ProfileRef: a.ProfileRef, Selection: selected, Worktree: a.Worktree, Effort: a.Effort}
+}
+
+// AddReceipt uses the last admitted attempt, never a child's own description.
+// Empty effort explicitly means the backend received no effort parameter.
+func (n AdmittedNode) AddReceipt(data map[string]string) {
+	if n.TaskID == "" {
+		return
+	}
+	data["task_id"] = n.TaskID
+	if n.Selection.Model != "" {
+		data["model"], data["driver"] = n.Selection.Model, n.Selection.Driver
+		if n.Effort != nil {
+			data["effort"] = *n.Effort
+		}
+	}
+	if n.WorktreeKey != "" {
+		data["worktree_key"], data["base_commit"] = n.WorktreeKey, n.BaseCommit
+	}
 }
 
 // TaskWork has passed tool validation. The host selects the driver for a
@@ -166,6 +202,7 @@ type TaskWork struct {
 type TaskResult struct {
 	Node     AdmittedNode
 	Text     string
+	Models   string // complete, bounded list_models JSON for an official tool reply
 	Err      error
 	Executed bool
 }

@@ -49,7 +49,7 @@ func (h *Handle) injectRules(ctx context.Context, opts driver.TurnOptions) error
 	}
 	// Keep the rules in their own input_text. The turn header is refreshed
 	// even when clearing rules on a resumed thread with a frozen tool list.
-	if h.delegation != "" && opts.Tasks.Dispatch != nil && !opts.Tasks.WorkflowStar && !opts.WorkflowPlanet {
+	if h.delegation != "" && !opts.Tasks.WorkflowStar && !opts.WorkflowPlanet {
 		content[0].Text = h.delegation + "\n\n" + content[0].Text
 	}
 	receipt, err := h.rpc.call(ctx, "thread/inject_items", map[string]any{
@@ -76,6 +76,10 @@ func (h *Handle) RunTurn(ctx context.Context, input string, opts driver.TurnOpti
 	}
 	if opts.Approve == nil || opts.Ask == nil {
 		return "", driver.ApprovalUnavailable
+	}
+	tools := driver.HostTools{TaskRegistered: h.taskRegistered, ListModelsRegistered: h.listModelsRegistered}
+	if h.workflowStar != opts.Tasks.WorkflowStar || !tools.Ready(opts) {
+		return "", driver.PermissionUnsupported
 	}
 	if opts.Handoff != nil {
 		if h.resuming || opts.HandoffApplied == nil || opts.Handoff.Bytes() == 0 {

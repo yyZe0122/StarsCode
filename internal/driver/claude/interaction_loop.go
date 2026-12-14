@@ -29,7 +29,7 @@ var (
 type bridgeStep struct {
 	approval driver.ApprovalRequest
 	question *driver.Question
-	task     *driver.TaskWork
+	task     *taskInvocation
 }
 
 type bridgeAnswer struct {
@@ -55,7 +55,11 @@ func (h *Handle) interactionWorker(ctx context.Context, opts driver.TurnOptions)
 				var answer bridgeAnswer
 				switch {
 				case step.task != nil:
-					answer.task, answer.err = dispatchTask(ctx, opts.Tasks.Dispatch, *step.task)
+					if step.task.models != nil {
+						answer.task = opts.Tasks.ModelPage(ctx, *step.task.models, step.task.work.Deadline)
+					} else {
+						answer.task, answer.err = dispatchTask(ctx, opts.Tasks.Dispatch, step.task.work)
+					}
 				case step.question != nil:
 					answer.answer, answer.err = opts.Ask(ctx, *step.question)
 				default:
@@ -77,7 +81,7 @@ type runningInteraction struct {
 
 func (i *runningInteraction) step() bridgeStep {
 	if i.job.task != nil {
-		return bridgeStep{task: &i.job.task.work}
+		return bridgeStep{task: i.job.task}
 	}
 	if len(i.job.questions) == 0 {
 		return bridgeStep{approval: i.job.approval}
@@ -542,7 +546,7 @@ func (h *Handle) deliverDecision(ctx context.Context, state *turnInteractions, s
 	} else {
 		switch answer.decision {
 		case driver.Allow:
-			active.taskAllowed = active.job.name == hostTaskTool
+			active.taskAllowed = active.job.name == hostTaskTool || active.job.name == hostListModelsTool
 			payload = map[string]any{"behavior": "allow", "updatedInput": active.job.input}
 		case driver.Deny:
 			payload = map[string]string{"behavior": "deny", "message": "User denied this operation"}

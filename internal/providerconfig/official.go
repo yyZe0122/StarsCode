@@ -109,6 +109,10 @@ func (p *configuredProviders) UnmarshalJSON(raw []byte) error {
 					}
 					hasOptions = true
 				case "type", "protocol", "models":
+				case "supported_efforts":
+					if key != "supported_efforts" {
+						return providerFieldError(id, key, "unsupported field")
+					}
 				default:
 					return providerFieldError(id, key, "unsupported field")
 				}
@@ -124,6 +128,12 @@ func (p *configuredProviders) UnmarshalJSON(raw []byte) error {
 		}
 		if err != nil {
 			return err
+		}
+		if raw, exists := fields["supported_efforts"]; exists {
+			var values Fields
+			if json.Unmarshal(raw, &values) != nil || !provider.setSupportedEfforts(values, true) {
+				return providerFieldError(id, "supported_efforts", "requires unique supported levels for exact configured OpenAI-compatible, Codex or Claude model keys")
+			}
 		}
 		next[id] = provider
 	}
@@ -154,7 +164,7 @@ func decodeOfficial(id, path string, fields map[string]json.RawMessage) (Provide
 	}
 	for key := range fields {
 		switch key {
-		case "driver", "executable", "env", "acp_profile", "auth_mode", "model_ids", "model_efforts":
+		case "driver", "executable", "env", "acp_profile", "auth_mode", "model_ids", "model_efforts", "supported_efforts":
 		default:
 			return Provider{}, invalid(key, "unsupported field for an official instance")
 		}
@@ -241,14 +251,52 @@ func validOfficialModelEfforts(driverID string, ids []string, efforts map[string
 		if !validOfficialModelID(id) || (ids != nil || !patch) && !slices.Contains(ids, id) {
 			return false
 		}
-		switch effort {
-		case "low", "medium", "high", "xhigh", "max":
-		case "none", "minimal", "ultra", "persistent":
-			if driverID == ClaudeDriver {
+		if !validOfficialEffort(driverID, effort) {
+			return false
+		}
+	}
+	return true
+}
+
+func validOfficialEffort(driverID, effort string) bool {
+	switch effort {
+	case "low", "medium", "high", "xhigh", "max":
+		return true
+	case "none", "minimal", "ultra", "persistent":
+		return driverID != ClaudeDriver
+	}
+	return false
+}
+
+func (p *Provider) setSupportedEfforts(fields Fields, checkKeys bool) bool {
+	if p.Driver == "" {
+		protocol, err := resolveProtocol(p.Protocol, p.Type)
+		if err != nil || protocol != ProtocolOpenAIChat && protocol != ProtocolOpenAIResponses {
+			return false
+		}
+	} else if p.Driver != CodexDriver && p.Driver != ClaudeDriver {
+		return false
+	}
+	p.SupportedEfforts = make(map[string][]string, len(fields))
+	for key, value := range fields {
+		_, native := p.Models[key]
+		if !validOfficialModelID(key) || checkKeys && !native && !slices.Contains(p.ModelIDs, key) {
+			return false
+		}
+		items, ok := value.([]any)
+		if !ok {
+			return false
+		}
+		p.SupportedEfforts[key] = make([]string, 0, len(items))
+		seen := make(map[string]bool, len(items))
+		for _, item := range items {
+			level, _ := item.(string)
+			if !driver.SelectionValue(level) || strings.ContainsAny(level, "\\{}") || strings.Contains(level, ":/") ||
+				strings.ContainsFunc(level, unicode.IsControl) || seen[level] || p.Driver != "" && !validOfficialEffort(p.Driver, level) {
 				return false
 			}
-		default:
-			return false
+			seen[level] = true
+			p.SupportedEfforts[key] = append(p.SupportedEfforts[key], level)
 		}
 	}
 	return true

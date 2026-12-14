@@ -80,9 +80,6 @@ func (d Driver) Resume(ctx context.Context, backendRef string, spec driver.TurnS
 	if !ValidSessionID(backendRef) || backendRef != spec.Selection.BackendRef {
 		return nil, driver.BindingMismatch
 	}
-	if spec.TaskRegistered != (spec.Selection.Permission&driver.Task != 0) {
-		return nil, driver.PermissionUnsupported
-	}
 	return d.bind(ctx, backendRef, spec)
 }
 
@@ -93,9 +90,8 @@ func (d Driver) bind(ctx context.Context, ref string, spec driver.TurnSpec) (dri
 	if err := CheckSelection(spec.Selection); err != nil {
 		return nil, err
 	}
-	taskRegistered := spec.Selection.Permission&driver.Task != 0
-	if (spec.TaskRegistered || spec.WorkflowStar) && !taskRegistered {
-		return nil, driver.PermissionUnsupported
+	if err := spec.CheckHostTools(); err != nil {
+		return nil, err
 	}
 	provider, model, ok := driver.SplitModelRef(spec.Selection.Model)
 	if !ok || d.instance.Driver() != ID || !driver.ValidRole(d.instance.ID()) ||
@@ -132,7 +128,7 @@ func (d Driver) bind(ctx context.Context, ref string, spec driver.TurnSpec) (dri
 	}
 	denied := disallowedTools
 	args := launch.ArgsPrefix
-	if taskRegistered {
+	if spec.HostTools != (driver.HostTools{}) {
 		denied = disallowedDelegation
 		args = append(args, "--mcp-config", taskMCPConfig)
 		launch.Env = append(launch.Env, "MCP_CONNECTION_NONBLOCKING=0")
@@ -148,7 +144,7 @@ func (d Driver) bind(ctx context.Context, ref string, spec driver.TurnSpec) (dri
 	if effort != "" {
 		args = append(args, "--effort", effort)
 	}
-	h, err := bindSession(ctx, startup, launchCommand(launch, args...), ref, launch.Dir, source, spec, taskRegistered)
+	h, err := bindSession(ctx, startup, launchCommand(launch, args...), ref, launch.Dir, source, spec)
 	if err != nil {
 		return nil, err
 	}

@@ -32,11 +32,8 @@ func systemMessages(s session.Session, catalog *skillcatalog.Catalog, skillBudge
 	}
 	if s.Mode == session.Plan {
 		dynamic += "Plan mode is read-only. Inspect and explain; do not try to bypass unavailable tools."
-	} else {
+	} else if permission&driver.MutatingEffects != 0 {
 		dynamic += "Agent tools execute directly without approval prompts. Work within the user's request."
-	}
-	if permission&driver.Task != 0 {
-		dynamic += "\n" + driver.TaskGuidance
 	}
 	return []providerapi.Message{
 		{Role: providerapi.RoleSystem, Content: stable},
@@ -44,11 +41,19 @@ func systemMessages(s session.Session, catalog *skillcatalog.Catalog, skillBudge
 	}
 }
 
-func taskDirectoryPrompt(options RunOptions, permission driver.Permission) string {
-	if options.Tasks.Dispatch == nil || options.WorkflowPlanet {
+func invocationPrompt(s session.Session, options RunOptions, permission driver.Permission, defs []providerapi.ToolDefinition) string {
+	if options.Tasks.WorkflowStar || options.WorkflowPlanet {
 		return ""
 	}
-	return options.Tasks.Directory.Context(permission)
+	selected := driver.Selection{Driver: driver.NativeID, Model: s.Model, Mode: driver.Mode(s.Mode), Role: s.Kind, Permission: permission}
+	if selected.Role == "" {
+		selected.Role = driver.RoleGeneral
+	}
+	names := make([]string, len(defs))
+	for i, def := range defs {
+		names[i] = def.Name
+	}
+	return "\n" + driver.InvocationPrompt(selected, s.ParentID != "", names, "", options.Tasks.Directory)
 }
 
 // replayRecords projects a fresh Store batch before both packing and compaction.

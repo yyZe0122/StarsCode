@@ -88,9 +88,6 @@ func (d Driver) Resume(ctx context.Context, backendRef string, spec driver.TurnS
 	if !ValidThreadID(backendRef) || backendRef != spec.Selection.BackendRef {
 		return nil, driver.BindingMismatch
 	}
-	if spec.TaskRegistered != (spec.Selection.Permission&driver.Task != 0) {
-		return nil, driver.PermissionUnsupported
-	}
 	return d.bind(ctx, backendRef, spec)
 }
 
@@ -98,8 +95,8 @@ func (d Driver) bind(ctx context.Context, ref string, spec driver.TurnSpec) (_ d
 	if err := CheckSelection(spec.Selection); err != nil {
 		return nil, err
 	}
-	if spec.WorkflowStar && spec.Selection.Permission&driver.Task == 0 {
-		return nil, driver.PermissionUnsupported
+	if err := spec.CheckHostTools(); err != nil {
+		return nil, err
 	}
 	provider, model, ok := driver.SplitModelRef(spec.Selection.Model)
 	if !ok || d.instance.Driver() != ID || provider != d.instance.ID() || provider != spec.Selection.Provider ||
@@ -136,10 +133,12 @@ func (d Driver) bind(ctx context.Context, ref string, spec driver.TurnSpec) (_ d
 		}
 	}()
 	h := &Handle{rpc: rpc, ref: ref, workspace: launch.Dir, permission: spec.Selection.Permission, rules: spec.Rules,
-		delegation: spec.DelegationPrompt(),
-		resuming:   ref != "", taskRegistered: spec.TaskRegistered, workflowStar: spec.WorkflowStar, effort: effort}
-	if !h.resuming {
-		h.taskRegistered = h.permission&driver.Task != 0
+		delegation: spec.InvocationPrompt(""),
+		resuming:   ref != "", taskRegistered: spec.TaskRegistered, listModelsRegistered: spec.ListModelsRegistered,
+		workflowStar: spec.WorkflowStar, effort: effort}
+	var additional []json.RawMessage
+	if spec.ListModelsRegistered {
+		additional = append(additional, listModelsToolDefinition)
 	}
 	if h.resuming {
 		h.usageBase = tokenCounts{
@@ -147,7 +146,7 @@ func (d Driver) bind(ctx context.Context, ref string, spec driver.TurnSpec) (_ d
 			Cached: spec.PriorUsage.CacheReadTokens, Write: spec.PriorUsage.CacheWriteTokens,
 		}
 	}
-	thread, err := rpc.bindThread(startup, ref, launch, model, h.taskRegistered, h.workflowStar, h.observeResumeUsage)
+	thread, err := rpc.bindThread(startup, ref, launch, model, h.taskRegistered, h.workflowStar, h.observeResumeUsage, additional...)
 	if err != nil {
 		return nil, err
 	}
@@ -523,7 +522,7 @@ func (s sandboxPolicy) workspaceOnly(cwd string) bool {
 	return err == nil && samePath(root, cwd) && samePath(resolved, cwd)
 }
 
-func (t *transport) bindThread(ctx context.Context, ref string, launch agentenv.Launch, model string, taskRegistered, workflowStar bool, onNotification func(rpcMessage) error) (string, error) {
+func (t *transport) bindThread(ctx context.Context, ref string, launch agentenv.Launch, model string, taskRegistered, workflowStar bool, onNotification func(rpcMessage) error, additional ...json.RawMessage) (string, error) {
 	cwd := launch.Dir
 	method := "thread/start"
 	// 0.177.4 can default to auto_review. Keep the typed RPC overrides on
@@ -541,11 +540,18 @@ func (t *transport) bindThread(ctx context.Context, ref string, launch agentenv.
 	}
 	if ref == "" {
 		params["cwd"] = cwd
+		var tools []json.RawMessage
 		if taskRegistered {
-			params["dynamicTools"] = taskToolDefinition
+			primary := taskToolDefinition
 			if workflowStar {
-				params["dynamicTools"] = workflowTaskToolDefinition
+				primary = workflowTaskToolDefinition
 			}
+			if err := json.Unmarshal(primary, &tools); err != nil {
+				return "", err
+			}
+		}
+		if tools = append(tools, additional...); len(tools) != 0 {
+			params["dynamicTools"] = tools
 		}
 	} else {
 		method = "thread/resume"
@@ -586,21 +592,22 @@ func samePath(reported, expected string) bool {
 }
 
 type Handle struct {
-	rpc            *transport
-	ref            string
-	workspace      string
-	effort         string
-	permission     driver.Permission
-	rules          driver.RuleBundle
-	delegation     string
-	resuming       bool
-	taskRegistered bool
-	workflowStar   bool
-	usageBase      tokenCounts
-	ran            atomic.Bool
-	active         atomic.Pointer[string]
-	stop           sync.Once
-	reclaimed      atomic.Pointer[proctree.Termination]
+	rpc                  *transport
+	ref                  string
+	workspace            string
+	effort               string
+	permission           driver.Permission
+	rules                driver.RuleBundle
+	delegation           string
+	resuming             bool
+	taskRegistered       bool
+	listModelsRegistered bool
+	workflowStar         bool
+	usageBase            tokenCounts
+	ran                  atomic.Bool
+	active               atomic.Pointer[string]
+	stop                 sync.Once
+	reclaimed            atomic.Pointer[proctree.Termination]
 }
 
 func (h *Handle) Ref() string { return h.ref }

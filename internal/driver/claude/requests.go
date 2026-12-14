@@ -74,12 +74,12 @@ func (h *Handle) parseToolRequest(frame streamFrame) (toolRequest, error) {
 	if frame.SessionID != nil || controlID.MatchString(request.ToolID) {
 		rejected.requestID = frame.RequestID
 	}
-	if request.Subtype != "can_use_tool" || !controlID.MatchString(request.ToolID) || !allowedTool(request.Tool, h.taskRegistered) ||
-		(request.RequiresUI && request.Tool != "AskUserQuestion" && request.Tool != hostTaskTool) || request.DefaultToNo ||
+	if request.Subtype != "can_use_tool" || !controlID.MatchString(request.ToolID) || !allowedTool(request.Tool, h.hostTools) ||
+		(request.RequiresUI && request.Tool != "AskUserQuestion" && !h.hostTools.Allows(strings.TrimPrefix(request.Tool, hostMCPPrefix))) || request.DefaultToNo ||
 		(request.ClassifierApprovable != nil && !*request.ClassifierApprovable) {
 		return rejected, errControlRequest
 	}
-	if request.Tool == hostTaskTool {
+	if strings.HasPrefix(request.Tool, hostMCPPrefix) {
 		var server reportedMCPServer
 		if json.Unmarshal(request.MCP, &server) != nil || !server.isHost() || !frame.belongsToUser(h.turnUser.Load().UUID) {
 			return rejected, errControlRequest
@@ -114,6 +114,10 @@ func inputFingerprint(raw []byte) ([sha256.Size]byte, bool) {
 
 func (h *Handle) prepareInteraction(job interactionJob) (interactionJob, error) {
 	request := job.toolRequest
+	if request.name == hostListModelsTool {
+		job.approval = driver.ApprovalRequest{Effects: driver.Task, Summary: "List eligible StarsCode child models and effort choices"}
+		return job, nil
+	}
 	if request.name == hostTaskTool {
 		job.approval = driver.ApprovalRequest{Effects: driver.Task, Summary: "Delegate a StarsCode task"}
 		return job, nil

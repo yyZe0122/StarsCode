@@ -115,17 +115,17 @@ type hookCallback struct {
 	} `json:"input"`
 }
 
-func bindSession(work, startup context.Context, cmd *exec.Cmd, ref, cwd, source string, spec driver.TurnSpec, taskRegistered bool) (*Handle, error) {
+func bindSession(work, startup context.Context, cmd *exec.Cmd, ref, cwd, source string, spec driver.TurnSpec) (*Handle, error) {
 	p, err := startManaged(cmd)
 	if err != nil {
 		return nil, err
 	}
 	h := newHandle(work, p, ref)
 	h.workspace, h.rules, h.resuming = cwd, spec.Rules, source == "resume"
-	h.taskRegistered, h.workflowStar = taskRegistered, spec.WorkflowStar
+	h.hostTools, h.workflowStar = spec.HostTools, spec.WorkflowStar
 	frames, bound := make(chan streamFrame), make(chan struct{})
 	go h.readStdout(frames, bound)
-	if err := h.initialize(startup, frames, cwd, source, spec.DelegationPrompt()); err != nil {
+	if err := h.initialize(startup, frames, cwd, source, spec.InvocationPrompt(hostMCPPrefix)); err != nil {
 		if cause := workError(work); cause != nil {
 			err = cause
 		}
@@ -140,11 +140,8 @@ func bindSession(work, startup context.Context, cmd *exec.Cmd, ref, cwd, source 
 func (h *Handle) initialize(ctx context.Context, frames <-chan streamFrame, cwd, source, delegation string) error {
 	// Claude accepts one append string. Keep the rule bundle itself intact
 	// for the receipt, including an empty bundle with a nonempty directory.
-	if delegation != "" {
-		delegation = "StarsCode task tool (" + hostTaskTool + ")\n" + delegation
-		if h.rules.Text != "" {
-			delegation += "\n\n"
-		}
+	if delegation != "" && h.rules.Text != "" {
+		delegation += "\n\n"
 	}
 	initialize := map[string]any{
 		"subtype": "initialize", "appendSystemPrompt": delegation + h.rules.Text, "systemPromptSnapshot": false,
@@ -152,7 +149,7 @@ func (h *Handle) initialize(ctx context.Context, frames <-chan streamFrame, cwd,
 			"SessionStart": {{"hookCallbackIds": []string{sessionStartHook}}},
 		},
 	}
-	if h.taskRegistered {
+	if h.hostTools != (driver.HostTools{}) {
 		initialize["sdkMcpServers"] = []string{hostMCPServer}
 	}
 	request := map[string]any{

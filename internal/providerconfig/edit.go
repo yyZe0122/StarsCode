@@ -60,7 +60,7 @@ func (in Inputs) Apply(ops []Operation) (Inputs, error) {
 			mergeFields(provider, op.Fields, "provider")
 			// A later operation must not hide an invalid preference for an
 			// inherited driver or an ID missing from the current list.
-			if _, set := op.Fields["model_efforts"]; set && !provider.ValidProviderModelIDs(false) {
+			if (op.Fields["model_efforts"] != nil || op.Fields["supported_efforts"] != nil) && !provider.ValidProviderModelIDs(false) {
 				return in, ErrInvalid
 			}
 		case "delete_provider":
@@ -85,6 +85,12 @@ func (in Inputs) Apply(ops []Operation) (Inputs, error) {
 					return in, ErrInvalid
 				}
 				delete(models, key)
+				if efforts, ok := provider["supported_efforts"].(Fields); ok {
+					delete(efforts, key)
+					if len(efforts) == 0 {
+						delete(provider, "supported_efforts")
+					}
+				}
 				refs.deleted[id+"/"+key] = true
 			}
 		case "set_binding":
@@ -161,8 +167,23 @@ func mergeFields(dst, patch Fields, kind string) {
 	if kind == "provider" && patch["model_efforts"] == nil && (patch["model_ids"] != nil || patch["driver"] != nil) {
 		retainModelEfforts(dst, patch)
 	}
+	if kind == "provider" && patch["supported_efforts"] == nil && (patch["model_ids"] != nil || patch["driver"] != nil) {
+		ids := modelIDs(patch["model_ids"])
+		if efforts, ok := dst["supported_efforts"].(Fields); ok {
+			for key := range efforts {
+				if ids != nil && !slices.Contains(ids, key) {
+					delete(efforts, key)
+				}
+			}
+			if len(efforts) == 0 {
+				delete(dst, "supported_efforts")
+			}
+		}
+	}
 	for k, v := range patch {
-		if kind == "provider" && k == "model_efforts" {
+		if kind == "provider" && k == "supported_efforts" {
+			dst[k] = supportedEffortFields(v)
+		} else if kind == "provider" && k == "model_efforts" {
 			dst[k] = v
 		} else if sub, ok := v.(Fields); ok {
 			child := k
@@ -178,6 +199,15 @@ func mergeFields(dst, patch Fields, kind string) {
 			dst[k] = v
 		}
 	}
+}
+
+func supportedEffortFields(value any) Fields {
+	data, err := json.Marshal(value)
+	var fields Fields
+	if err != nil || json.Unmarshal(data, &fields) != nil {
+		return nil
+	}
+	return fields
 }
 
 // Only prune inherited preferences. An explicit replacement is checked as supplied.
@@ -279,11 +309,25 @@ func modelEfforts(value any) map[string]string {
 func (fields Fields) ValidProviderModelIDs(patch bool) bool {
 	value, listed := fields["model_ids"]
 	efforts, configured := fields["model_efforts"]
+	raw, set := fields["driver"]
+	id, _ := raw.(string)
+	if levels, present := fields["supported_efforts"]; present {
+		values := supportedEffortFields(levels)
+		if values == nil {
+			return false
+		}
+		// A sparse edit or a management view need not include the Native
+		// catalog. The decoder checks exact keys against the merged file.
+		p := Provider{Driver: id, ModelIDs: modelIDs(value)}
+		p.Protocol, _ = fields["protocol"].(string)
+		p.Type, _ = fields["type"].(string)
+		if !p.setSupportedEfforts(values, id != "" && (!patch || listed)) {
+			return false
+		}
+	}
 	if !listed && !configured {
 		return true
 	}
-	raw, set := fields["driver"]
-	id, _ := raw.(string)
 	if (set || !patch) && !officialDriver(id) {
 		return false
 	}
@@ -308,7 +352,7 @@ func validPatch(fields Fields, kind string) bool {
 		return false
 	}
 	for k, v := range fields {
-		if kind == "provider" && (k == "model_ids" || k == "model_efforts") {
+		if kind == "provider" && (k == "model_ids" || k == "model_efforts" || k == "supported_efforts") {
 			continue
 		}
 		child, object := v.(Fields)
@@ -479,6 +523,7 @@ func httpShape(entry Fields) bool {
 	// may bypass the exact-case credential and model boundaries.
 	for k, v := range entry {
 		switch k {
+		case "supported_efforts": // Already validated against the exact model keys by decodeConfig.
 		case "options":
 			opts, ok := v.(Fields)
 			if !ok {

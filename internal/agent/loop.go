@@ -225,12 +225,8 @@ func (e *Engine) run(ctx context.Context, id, input string, options RunOptions, 
 	}
 	toolTokens := contextpack.EstimateTools(defs)
 	inputWindow := contextpack.UsableWindow(b.config.ContextWindow, b.config.MaxTokens, 0)
-	promptPermission := permission
-	if options.Tasks.WorkflowStar || options.WriteImage != nil {
-		promptPermission &^= driver.Task // Neither request offers ordinary delegation.
-	}
-	system := systemMessages(s, catalog, skillCatalogBudget(inputWindow, toolTokens), rules, promptPermission)
-	system[1].Content += taskDirectoryPrompt(options, promptPermission)
+	system := systemMessages(s, catalog, skillCatalogBudget(inputWindow, toolTokens), rules, permission)
+	system[1].Content += invocationPrompt(s, options, permission, defs)
 	if options.worktree != nil {
 		system[1].Content += "\nThis task uses an isolated worktree. Use workspace-relative file paths. Shell and MCP are unavailable."
 	}

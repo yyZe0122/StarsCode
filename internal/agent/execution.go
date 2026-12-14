@@ -145,6 +145,15 @@ func (e *Engine) executeTools(ctx context.Context, id, token string, registry *t
 		}
 		result, err := registry.Execute(toolCtx, callEnv, call.Name, json.RawMessage(call.Arguments))
 		if err != nil {
+			// Registry errors may quote untrusted field names. A directory
+			// reply exposes only selection codes, never the raw error.
+			if call.Name == "list_models" {
+				code, ok := errors.AsType[driver.SelectionError](err)
+				if !ok {
+					code = driver.InvalidSelection
+				}
+				err = code
+			}
 			result = failedToolResult(err)
 		}
 		if plan != nil && plan.ready() {

@@ -24,6 +24,7 @@ type itemNotice struct {
 	Changes   []fileChange      `json:"changes"`
 	Questions []json.RawMessage `json:"questions"`
 	mcpTarget
+	Namespace json.RawMessage `json:"namespace"`
 }
 
 type turnNotice struct {
@@ -173,6 +174,9 @@ func (p *turnProjection) lifecycle(n itemNotice, done bool) error {
 	}
 	switch n.Type {
 	case dynamicToolItem:
+		if n.Tool != item.mcp.Tool || len(n.Namespace) != 0 && string(n.Namespace) != "null" {
+			return errors.New("Codex dynamic tool item changed its target")
+		}
 		// Dynamic arguments and response contents belong only to the RPC.
 	case "agentMessage":
 		if !item.silent {
@@ -201,6 +205,11 @@ func (p *turnProjection) lifecycle(n itemNotice, done bool) error {
 
 func (item *projectedItem) bindTargets(n itemNotice) error {
 	switch n.Type {
+	case dynamicToolItem:
+		if n.Tool == "" || item.started || len(n.Namespace) != 0 && string(n.Namespace) != "null" {
+			return errors.New("invalid Codex dynamic tool item")
+		}
+		item.mcp = n.mcpTarget
 	case "commandExecution":
 		target := commandTarget{cwd: n.Cwd}
 		if n.Source == "unifiedExecStartup" {

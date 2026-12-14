@@ -97,9 +97,11 @@ type TurnSpec struct {
 	Effort         *string
 	Rules          RuleBundle
 	PriorUsage     providerapi.Usage // committed usage of the bound thread before a resume
-	TaskRegistered bool              // confirmed initial tool registration on an official resume
-	WorkflowStar   bool              // host-selected task schema for the workflow root
-	Directory      TaskDirectory     // current invocation only, before official Open or Resume
+	HostTools                        // frozen registration on an official resume
+	Child          bool
+	WorkflowPlanet bool
+	WorkflowStar   bool          // host-selected task schema for the workflow root
+	Directory      TaskDirectory // current invocation only, before official Open or Resume
 }
 
 func (s TurnSpec) EffectiveEffort(preference string) string {
@@ -154,6 +156,8 @@ type TaskHooks struct {
 	Admit  func(context.Context, NodeSpec) (AdmittedNode, error)
 	// Dispatch reports a parent handoff error separately from the child results.
 	Dispatch func(context.Context, []TaskWork) ([]TaskResult, error)
+	// ListModels returns a bounded JSON page, without creating a child.
+	ListModels func(context.Context, ListModelsArguments) (string, error)
 	// ToolTimeout optionally shortens the hosted dynamic task call's wall-clock limit.
 	ToolTimeout time.Duration
 	Cancel      func(Cancellation)
