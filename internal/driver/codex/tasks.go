@@ -69,6 +69,9 @@ func (h *Handle) taskInteraction(turn *turnProjection, req serverInteraction, ta
 		req.models = &args
 	} else {
 		work, err = driver.ParseHostedTask(call.Arguments, h.workflowStar)
+		if err == driver.BindingMismatch || err == driver.WorktreeBindingMismatch {
+			req.taskError = err
+		}
 	}
 	if err == nil {
 		timeout := taskToolTimeout
@@ -87,6 +90,9 @@ type taskResponse struct {
 }
 
 func (r serverInteraction) answerTask(ctx context.Context, hooks driver.TaskHooks) (driver.TaskResult, error) {
+	if r.taskError != nil {
+		return driver.TaskResult{Err: r.taskError}, nil
+	}
 	if r.task == nil || r.image != nil {
 		return driver.TaskResult{Err: driver.InvalidSelection}, nil
 	}

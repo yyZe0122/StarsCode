@@ -68,6 +68,8 @@ func TestHandoffUsesThreadLocalUsageAndRegistrationWithTreeWideChildren(t *testi
 		fixtureTask(`"resume"`, fmt.Sprintf(`{"prompt":"resume direct","task_id":%q}`, direct)),
 		bad(`"wrong-parent"`, fmt.Sprintf(`{"prompt":"wrong parent","task_id":%q}`, nested)),
 		bad(`"changed-model"`, fmt.Sprintf(`{"prompt":"rebind","task_id":%q,"model":"test/vendor/new"}`, direct)),
+		bad(`"changed-effort"`, fmt.Sprintf(`{"prompt":"rebind","task_id":%q,"effort":"high"}`, direct)),
+		bad(`"changed-worktree"`, fmt.Sprintf(`{"prompt":"rebind","task_id":%q,"worktree":false}`, direct)),
 		bad(`"too-many"`, `{"prompt":"new child at capacity","model":"test/vendor/native"}`),
 	}}
 	f.setup.HostTurns["ordinary resume"] = codexfixture.HostTurn{Tokens: 11, NextTokens: 11, UsageGate: ".allow-usage-return"}
@@ -90,13 +92,13 @@ func TestHandoffUsesThreadLocalUsageAndRegistrationWithTreeWideChildren(t *testi
 		t.Fatalf("actual thread registration bits = %v", registrations)
 	}
 	replies := codexReplies(t, f.codexCase)
-	if len(replies) != 4 {
+	if len(replies) != 6 {
 		t.Fatalf("dynamic task replies = %d", len(replies))
 	}
 	if got := taskReply(t, replies[0]); got["task_id"] != direct || got["result"] != "fixture child result" {
 		t.Fatalf("the new root did not resume its historical child: %+v", got)
 	}
-	for i, reason := range []driver.SelectionError{driver.TaskParentMismatch, driver.BindingMismatch, driver.TreeNodeLimit} {
+	for i, reason := range []driver.SelectionError{driver.TaskParentMismatch, driver.BindingMismatch, driver.BindingMismatch, driver.WorktreeBindingMismatch, driver.TreeNodeLimit} {
 		if got := taskReply(t, replies[i+1]); !strings.Contains(got["error"], string(reason)) {
 			t.Fatalf("refused historical task %d = %+v, expected %s", i, got, reason)
 		}

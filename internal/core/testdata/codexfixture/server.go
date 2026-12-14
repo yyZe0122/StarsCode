@@ -51,6 +51,8 @@ type Record struct {
 	Hash         string
 	Text         string
 	ID           string
+	Header       string `json:",omitempty"`
+	Effort       string `json:",omitempty"`
 	DynamicTools string `json:",omitempty"`
 	WireBytes    int    `json:",omitempty"`
 }
@@ -172,7 +174,7 @@ type fakeCodexServer struct {
 	input               *bufio.Reader
 	output              *json.Encoder
 	asyncRequest        *fixtureRequest
-	taskRegistered      bool
+	registered          map[string]bool
 	hostTurn            bool
 }
 
@@ -252,6 +254,7 @@ func (f *fakeCodexServer) serve() error {
 			Sandbox      string                        `json:"sandbox"`
 			Approval     string                        `json:"approvalPolicy"`
 			Reviewer     string                        `json:"approvalsReviewer"`
+			Effort       string                        `json:"effort"`
 			DynamicTools json.RawMessage               `json:"dynamicTools"`
 			Input        []struct{ Type, Text string } `json:"input"`
 			Items        []struct {
@@ -269,6 +272,7 @@ func (f *fakeCodexServer) serve() error {
 				return errors.New("fixture expected one text turn input")
 			}
 			entry.Text = params.Input[0].Text
+			entry.Effort = params.Effort
 			entry.WireBytes = msg.wireBytes
 		}
 		if err := f.record(entry); err != nil {
@@ -328,7 +332,7 @@ func (f *fakeCodexServer) serve() error {
 			if f.setup.HostTurns != nil {
 				f.ref = newFixtureThread()
 			}
-			if err := f.setTaskRegistration(params.DynamicTools); err != nil {
+			if err := f.setHostRegistration(params.DynamicTools); err != nil {
 				return err
 			}
 			if err := os.WriteFile(f.threadPath()+".tools", params.DynamicTools, 0o600); err != nil {
@@ -359,7 +363,7 @@ func (f *fakeCodexServer) serve() error {
 			if err != nil {
 				return err
 			}
-			if err := f.setTaskRegistration(tools); err != nil {
+			if err := f.setHostRegistration(tools); err != nil {
 				return err
 			}
 			if f.setup.UsageReplay == "before-response" {
@@ -386,7 +390,7 @@ func (f *fakeCodexServer) serve() error {
 				(len(content) == 2 && (content[1].Type != "input_text" || !strings.Contains(content[0].Text, "supersede all previous"))) {
 				return errors.New("invalid turn-only developer input")
 			}
-			row := Record{Method: "inject", Thread: f.ref}
+			row := Record{Method: "inject", Thread: f.ref, Header: content[0].Text}
 			if len(content) == 2 {
 				row.Text = content[1].Text
 				row.Hash = fmt.Sprintf("%x", sha256.Sum256([]byte(row.Text)))

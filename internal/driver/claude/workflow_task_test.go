@@ -13,7 +13,7 @@ import (
 func TestWorkflowTaskClaude(t *testing.T) {
 	open := func(f fixture) *Handle {
 		spec := f.spec("")
-		spec.Selection.Permission, spec.WorkflowStar = driver.AllEffects, true
+		spec.Selection.Permission, spec.WorkflowStar, spec.TaskRegistered = driver.AllEffects, true, true
 		h, err := f.backend().Open(t.Context(), spec)
 		if err != nil {
 			t.Fatal(err)

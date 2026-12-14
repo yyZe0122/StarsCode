@@ -9,7 +9,7 @@ import (
 	"github.com/yyZe0122/starscode/v2/internal/core/testdata"
 )
 
-func checkTaskRegistration(args []string, servers json.RawMessage) (bool, error) {
+func checkSDKRegistration(args []string, servers json.RawMessage) (bool, error) {
 	index := slices.Index(args, "--mcp-config")
 	if index < 0 && servers == nil {
 		return false, nil
@@ -55,6 +55,42 @@ func exchangeMCP(in *bufio.Reader, outerID, method string, id, params any) error
 		return errors.New("fixture expected an inner MCP response")
 	}
 	return nil
+}
+
+// Like the SDK, report the fully qualified names actually discovered on
+// this connection. A configured server alone does not imply task access.
+func discoverTools(in *bufio.Reader, id string) ([]string, error) {
+	const outer = "policy-mcp-list"
+	if err := sendMCP(outer, "tools/list", id, nil); err != nil {
+		return nil, err
+	}
+	frame, err := readInput(in)
+	if err != nil {
+		return nil, err
+	}
+	var reply struct {
+		JSONRPC, ID string
+		Result      struct {
+			Tools []struct {
+				Name, Description string
+				Meta              map[string]bool `json:"_meta"`
+			}
+		}
+	}
+	if frame.Type != "control_response" || frame.Response.RequestID != outer || frame.Response.Subtype != "success" ||
+		len(frame.Response.Response) != 1 || json.Unmarshal(frame.Response.Response["mcp_response"], &reply) != nil ||
+		reply.JSONRPC != "2.0" || reply.ID != id || len(reply.Result.Tools) == 0 {
+		return nil, errors.New("fixture expected an SDK MCP tool list")
+	}
+	var names []string
+	for _, tool := range reply.Result.Tools {
+		if (tool.Name != "task" && tool.Name != "list_models" && tool.Name != "generate_image") ||
+			tool.Description == "" || !tool.Meta["anthropic/alwaysLoad"] {
+			return nil, errors.New("invalid SDK MCP tool registration")
+		}
+		names = append(names, "mcp__starscode__"+tool.Name)
+	}
+	return names, nil
 }
 
 func runWorkflow(in *bufio.Reader, ref, input string) error {

@@ -15,7 +15,13 @@ import (
 func openTaskFixture(t *testing.T, f fixture, ref string, rules driver.RuleBundle) *Handle {
 	t.Helper()
 	spec := f.spec(ref)
-	spec.Selection.Permission, spec.TaskRegistered, spec.Rules = driver.AllEffects, ref != "", rules
+	spec.Selection.Permission, spec.TaskRegistered, spec.Rules = driver.AllEffects, true, rules
+	return openHostFixture(t, f, spec)
+}
+
+func openHostFixture(t *testing.T, f fixture, spec driver.TurnSpec) *Handle {
+	t.Helper()
+	ref := spec.Selection.BackendRef
 	var h driver.Handle
 	var err error
 	if ref == "" {
@@ -195,7 +201,7 @@ func TestClaudeHostTaskRejectsIncompatiblePolicy(t *testing.T) {
 			f := newFixture(t, "turn-normal")
 			withTaskRule(t, f, "turn-normal", tc.behavior, tc.rule, false)
 			spec := f.spec("")
-			spec.Selection.Permission = driver.AllEffects
+			spec.Selection.Permission, spec.TaskRegistered = driver.AllEffects, true
 			h, err := f.backend().Open(t.Context(), spec)
 			requireFailure(t, h, err, errPermissionPolicy, "session binding")
 			if len(f.eventsOf(t, "input:user")) != 0 {
@@ -251,10 +257,10 @@ func TestClaudeHostTaskDiscoveryDuringBindingAndPolicyQuery(t *testing.T) {
 	tool, schema := tools.Tools[0], tools.Tools[0].InputSchema
 	if tool.Name != "task" || !tool.Meta["anthropic/alwaysLoad"] || schema.Type != "object" ||
 		!slices.Equal(schema.Required, []string{"prompt"}) || schema.AdditionalProperties == nil || *schema.AdditionalProperties ||
-		len(schema.Properties) != 7 {
+		len(schema.Properties) != 8 {
 		t.Fatal("unexpected task discovery schema")
 	}
-	for _, name := range []string{"prompt", "kind", "model", "task_id", "independent", "worktree", "profile_ref"} {
+	for _, name := range []string{"prompt", "kind", "model", "effort", "task_id", "independent", "worktree", "profile_ref"} {
 		if schema.Properties[name] == nil {
 			t.Errorf("schema omits %s", name)
 		}
@@ -281,7 +287,7 @@ func TestClaudeHostTaskExecutionRequiresTurnAndReceipts(t *testing.T) {
 	t.Run("startup", func(t *testing.T) {
 		f := newFixture(t, "task-before-binding")
 		spec := f.spec("")
-		spec.Selection.Permission = driver.AllEffects
+		spec.Selection.Permission, spec.TaskRegistered = driver.AllEffects, true
 		h, err := f.backend().Open(t.Context(), spec)
 		requireFailure(t, h, err, errControlRequest, "session binding")
 		checkNoNativeResponses(t, f, "early-call")

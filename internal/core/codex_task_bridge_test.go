@@ -116,7 +116,7 @@ func TestCodexHostSerialQueueAndBufferedNotifications(t *testing.T) {
 }
 
 func TestCodexHostRejectsMalformedAndUnownedCalls(t *testing.T) {
-	for _, mode := range []string{"arguments", "tool", "namespace", "turn", "thread", "missing-item", "duplicate", "duplicate-rpc-queued", "unregistered", "frame-limit"} {
+	for _, mode := range []string{"arguments", "tool", "switch-tool", "namespace", "turn", "thread", "missing-item", "duplicate", "duplicate-rpc-queued", "unregistered", "frame-limit"} {
 		t.Run(mode, func(t *testing.T) {
 			call := fixtureTask(`"reject"`, fmt.Sprintf(`{"prompt":%q}`, codexfixture.RPCSentinel))
 			call.Fault, call.Expect = mode, "rpc error"
@@ -126,11 +126,19 @@ func TestCodexHostRejectsMalformedAndUnownedCalls(t *testing.T) {
 			case "arguments":
 				want = completed
 				turn.Calls = nil
-				for i, args := range []string{`null`, `{"prompt":" "}`, `{"prompt":5}`, `{"prompt":"x","extra":"secret"}`, `{"prompt":"a","prompt":"b"}`, `{"prompt":"x","worktree":null}`} {
+				for i, args := range []string{`{"prompt":"x","effort":null}`, `{"prompt":"x","effort":"high","effort":"low"}`,
+					`null`, `{"prompt":" "}`, `{"prompt":5}`, `{"prompt":"x","extra":"secret"}`, `{"prompt":"a","prompt":"b"}`, `{"prompt":"x","worktree":null}`} {
 					call := fixtureTask(fmt.Sprint(i+1), args)
 					call.Expect = "failure"
 					turn.Calls = append(turn.Calls, call)
 				}
+				for i, args := range []string{`{"offset":-1}`, `{"kind":null}`, `{"offset":1,"offset":2}`, `{"path":"secret"}`} {
+					call := fixtureTask(fmt.Sprint(i+20), args)
+					call.Tool, call.Expect = "list_models", "failure"
+					turn.Calls = append(turn.Calls, call)
+				}
+			case "switch-tool":
+				turn.Calls[0].Tool = "list_models"
 			case "frame-limit":
 				turn = codexfixture.HostTurn{Behavior: mode}
 			case "unregistered":

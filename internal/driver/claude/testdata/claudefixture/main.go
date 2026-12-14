@@ -157,7 +157,7 @@ func run(args []string) error {
 		len(hooks) != 1 || len(hooks[0].CallbackIDs) != 1 || hooks[0].CallbackIDs[0] == "" {
 		return errors.New("fixture expected initialize with a SessionStart callback")
 	}
-	taskRegistered, err := checkTaskRegistration(args, init.Request.SDKMCPServers)
+	hasSDK, err := checkSDKRegistration(args, init.Request.SDKMCPServers)
 	if err != nil {
 		return err
 	}
@@ -345,7 +345,15 @@ func run(args []string) error {
 		if err := exchangeMCP(in, "policy-mcp-notification", "notifications/initialized", nil, nil); err != nil {
 			return err
 		}
-		if err := exchangeMCP(in, "policy-mcp-list", "tools/list", "9007199254740993", nil); err != nil {
+	}
+	var hostTools []string
+	if hasSDK {
+		id := "fixture-registered-tools"
+		if test.Mode == "turn-task-discovery" {
+			id = "9007199254740993"
+		}
+		hostTools, err = discoverTools(in, id)
+		if err != nil {
 			return err
 		}
 	}
@@ -353,7 +361,7 @@ func run(args []string) error {
 	if err != nil {
 		return err
 	}
-	if err := sendPermissionRules(test, workdir, policy.RequestID, taskRegistered); err != nil {
+	if err := sendPermissionRules(test, workdir, policy.RequestID, hasSDK); err != nil {
 		return err
 	}
 	if test.Mode == "malformed-after-binding" {
@@ -391,7 +399,7 @@ func run(args []string) error {
 		}
 	}
 	if strings.HasPrefix(test.Mode, "turn-") {
-		return runTurn(in, test.Mode, ref, slices.Contains(args, "--replay-user-messages"), taskRegistered)
+		return runTurn(in, test.Mode, ref, slices.Contains(args, "--replay-user-messages"), hostTools)
 	}
 	return collectInput(in)
 }

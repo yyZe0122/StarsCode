@@ -29,7 +29,7 @@ func TestCodexTaskProfileRef(t *testing.T) {
 	msg := rpcMessage{Method: taskCall, Params: json.RawMessage(`{"threadId":"thread","turnId":"turn","tool":"task","callId":"call",
 		"arguments":{"prompt":"inspect","profile_ref":` + string(raw) + `}}`)}
 	turn := turnProjection{threadID: "thread", turnID: "turn", items: map[string]*projectedItem{}}
-	if err := turn.lifecycle(itemNotice{ID: "call", Type: dynamicToolItem}, false); err != nil {
+	if err := turn.lifecycle(itemNotice{ID: "call", Type: dynamicToolItem, mcpTarget: mcpTarget{Tool: "task"}}, false); err != nil {
 		t.Fatal(err)
 	}
 	var batch []driver.TaskWork

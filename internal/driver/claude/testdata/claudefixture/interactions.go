@@ -17,11 +17,11 @@ type fixturePermissionRule struct {
 	NotInEffect bool   `json:"notInEffect,omitempty"`
 }
 
-func sendPermissionRules(test scenario, cwd, id string, taskRegistered bool) error {
+func sendPermissionRules(test scenario, cwd, id string, hasSDK bool) error {
 	mode := test.Mode
 	rules := make([]map[string]any, 0)
 	names := []string{"Agent", "Workflow", "SendMessage", "mcp__*"}
-	if taskRegistered {
+	if hasSDK {
 		names = []string{"Task", "Workflow", "SendMessage"}
 	}
 	for _, name := range names {
@@ -71,17 +71,22 @@ func sendPermissionRules(test scenario, cwd, id string, taskRegistered bool) err
 	return writeFrame(frame)
 }
 
-func sendTurnInit(ref, mode string, taskRegistered bool) error {
+func sendTurnInit(ref, mode string, hostTools []string) error {
 	names := []string{"Bash", "Write", "Edit", "NotebookEdit", "Read", "Glob", "Grep", "AskUserQuestion"}
 	if runtime.GOOS == "windows" && mode != "turn-init-no-powershell" {
 		names = append(names, "PowerShell")
 	}
 	permissionMode := "default"
 	servers := []map[string]string{}
-	if taskRegistered {
+	if len(hostTools) != 0 {
 		servers = append(servers, map[string]string{"name": "starscode", "source": "sdk", "status": "connected"})
-		if mode != "task-missing-tool" {
-			names = append(names, "mcp__starscode__task")
+		for _, tool := range hostTools {
+			if mode == "task-missing-tool" && tool == "mcp__starscode__task" ||
+				mode == "missing-list-models" && tool == "mcp__starscode__list_models" ||
+				mode == "missing-generate-image" && tool == "mcp__starscode__generate_image" {
+				continue
+			}
+			names = append(names, tool)
 		}
 	}
 	switch mode {
@@ -123,7 +128,7 @@ type interactionAction struct {
 	DescendantWithoutStdout                         bool
 }
 
-func runInteractions(in *bufio.Reader, ref string, taskRegistered bool) error {
+func runInteractions(in *bufio.Reader, ref string, hostTools []string) error {
 	data, err := os.ReadFile("fixture-interactions.json")
 	if err != nil {
 		return err
@@ -140,7 +145,7 @@ func runInteractions(in *bufio.Reader, ref string, taskRegistered bool) error {
 			}
 			err = writeFrame(action.Frame)
 		case action.Init != "":
-			err = sendTurnInit(ref, action.Init, taskRegistered)
+			err = sendTurnInit(ref, action.Init, hostTools)
 		case action.Signal != "":
 			err = record(event{Kind: action.Signal, PID: os.Getpid()})
 		case action.Wait != "":

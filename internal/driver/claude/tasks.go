@@ -82,7 +82,10 @@ func (h *Handle) mcpInteraction(ctx context.Context, turn *turnProjection, state
 		invocation.work, err = driver.ParseHostedTask(rawArgs, h.workflowStar)
 	}
 	if err != nil {
-		job.reply = taskReply(frame.RequestID, m.ID, driver.TaskResult{Err: driver.InvalidSelection})
+		if err != driver.BindingMismatch && err != driver.WorktreeBindingMismatch {
+			err = driver.InvalidSelection
+		}
+		job.reply = taskReply(frame.RequestID, m.ID, driver.TaskResult{Err: err})
 		return job, nil
 	}
 	invocation.work.Deadline = job.deadline

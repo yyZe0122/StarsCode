@@ -85,7 +85,7 @@ func (f fixture) decisions(t *testing.T) []fixtureEvent {
 	t.Helper()
 	var decisions []fixtureEvent
 	for _, event := range f.eventsOf(t, "input:control_response") {
-		if event.ResponseSubtype == "success" && event.ResponseID != "fixture-session-start" {
+		if event.ResponseSubtype == "success" && event.ResponseID != "fixture-session-start" && event.ResponseID != "policy-mcp-list" {
 			decisions = append(decisions, event)
 		}
 		if event.ResponseSubtype == "error" && event.ResponseError != "Invalid control request" {

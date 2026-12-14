@@ -28,19 +28,23 @@ import (
 const claudeTaskTool = "mcp__starscode__task"
 
 func claudeTask(request, tool string, id any, args claudeFrame) []claudeAction {
-	use := claudeRequest(tool, claudeTaskTool, args)[0]
+	return claudeHostCall("task", request, tool, id, args)
+}
+
+func claudeHostCall(name, request, tool string, id any, args claudeFrame) []claudeAction {
+	use := claudeRequest(tool, "mcp__starscode__"+name, args)[0]
 	return []claudeAction{use, {Frame: claudeFrame{
 		"type": "control_request", "request_id": request, "request": claudeFrame{
 			"subtype": "mcp_message", "server_name": "starscode", "message": claudeFrame{
 				"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": claudeFrame{
-					"name": "task", "arguments": args, "_meta": claudeFrame{"claudecode/toolUseId": tool},
+					"name": name, "arguments": args, "_meta": claudeFrame{"claudecode/toolUseId": tool},
 				},
 			},
 		},
 	}}}
 }
 
-func claudeTaskReply(t *testing.T, row claudeTrace, request, id string, wantError bool) map[string]string {
+func claudeHostReply(t *testing.T, row claudeTrace, request, id string, wantError bool) string {
 	t.Helper()
 	var reply struct {
 		MCP struct {
@@ -55,8 +59,13 @@ func claudeTaskReply(t *testing.T, row claudeTrace, request, id string, wantErro
 		reply.MCP.Result.IsError != wantError || len(reply.MCP.Result.Content) != 1 || reply.MCP.Result.Content[0].Type != "text" {
 		t.Fatalf("unexpected MCP response for %s: %+v", request, row)
 	}
+	return reply.MCP.Result.Content[0].Text
+}
+
+func claudeTaskReply(t *testing.T, row claudeTrace, request, id string, wantError bool) map[string]string {
+	t.Helper()
 	var data map[string]string
-	if err := json.Unmarshal([]byte(reply.MCP.Result.Content[0].Text), &data); err != nil {
+	if err := json.Unmarshal([]byte(claudeHostReply(t, row, request, id, wantError)), &data); err != nil {
 		t.Fatal(err)
 	}
 	return data

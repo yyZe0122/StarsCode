@@ -55,6 +55,7 @@ type serverInteraction struct {
 	denyAction string
 	questions  []nativeQuestion
 	task       *driver.TaskWork
+	taskError  error
 	models     *driver.ListModelsArguments
 	image      *driver.ImageArguments
 	verify     func() bool // evaluates the reader's current item bindings

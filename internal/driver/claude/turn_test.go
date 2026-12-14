@@ -62,7 +62,11 @@ func TestTurnRuleDeliveryAndReceipts(t *testing.T) {
 		if i == 0 {
 			wantSource = "startup"
 		}
-		if init.SessionID != ref || init.Source != wantSource || init.AppendSystemPrompt == nil || *init.AppendSystemPrompt != rules ||
+		wantPrompt := f.spec(ref).InvocationPrompt(hostMCPPrefix)
+		if rules != "" {
+			wantPrompt += "\n\n" + rules
+		}
+		if init.SessionID != ref || init.Source != wantSource || init.AppendSystemPrompt == nil || *init.AppendSystemPrompt != wantPrompt ||
 			init.SystemPromptSnapshot == nil || *init.SystemPromptSnapshot {
 			t.Fatal("initialize did not explicitly carry the exact rules and disabled snapshot")
 		}

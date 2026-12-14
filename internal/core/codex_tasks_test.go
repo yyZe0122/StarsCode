@@ -36,7 +36,7 @@ func (f codexTaskFixture) configFor(t *testing.T, url, chat, subagent string, mc
 	t.Helper()
 	writeSelectionConfig(t, f.config, fmt.Sprintf(`{"model":"test/vendor/native","models":{"subagent":%q},"roles":["reviewer"],
 		"provider":{"test":{"protocol":"openai-chat","options":{"baseURL":%q},"models":{"vendor/native":{}}},
-		"work":{"driver":"codex","executable":%q},"alt":{"driver":"codex","executable":%q}},
+		"work":{"driver":"codex","executable":%q,"model_ids":["vendor/model","vendor/one","vendor/two","vendor/other"]},"alt":{"driver":"codex","executable":%q}},
 		"mcp":{"enabled":%t},"chat":%s}`, subagent, url, f.program, f.program, mcp, chat))
 }
 
@@ -63,7 +63,7 @@ func fixtureTask(id, arguments string) codexfixture.HostCall {
 	return codexfixture.HostCall{ID: id, CallID: "item-" + strings.Trim(id, `"`), Arguments: json.RawMessage(arguments)}
 }
 
-func taskReply(t *testing.T, row codexfixture.Record) map[string]string {
+func codexHostReply(t *testing.T, row codexfixture.Record) string {
 	t.Helper()
 	var response struct {
 		ContentItems []struct{ Text string }
@@ -71,8 +71,13 @@ func taskReply(t *testing.T, row codexfixture.Record) map[string]string {
 	if err := json.Unmarshal([]byte(row.Text), &response); err != nil || len(response.ContentItems) != 1 {
 		t.Fatalf("invalid task response: %+v", row)
 	}
+	return response.ContentItems[0].Text
+}
+
+func taskReply(t *testing.T, row codexfixture.Record) map[string]string {
+	t.Helper()
 	var text map[string]string
-	if err := json.Unmarshal([]byte(response.ContentItems[0].Text), &text); err != nil {
+	if err := json.Unmarshal([]byte(codexHostReply(t, row)), &text); err != nil {
 		t.Fatalf("invalid task response text: %v", err)
 	}
 	return text

@@ -29,7 +29,7 @@ func taskOutput(id, text string) driver.TaskResult {
 
 func TestClaudeHostTasksSerializeApprovalsQuestionsAndCalls(t *testing.T) {
 	args := wireObject{"prompt": wireSentinel, "kind": "general", "model": "work/vendor/claude-sonnet",
-		"task_id": "retained-id", "independent": true, "worktree": true}
+		"effort": "high", "independent": true, "worktree": true}
 	questions := wireObject{"questions": fixtureQuestions(1)}
 	f := scriptedFixture(t, initPolicy(), toolUse("one", hostTaskTool, args), approveTask("approve", "one", args),
 		fixtureAction{Reply: "approve"}, callTask("first", json.RawMessage("9007199254740993"), "one", args),
@@ -77,7 +77,8 @@ func TestClaudeHostTasksSerializeApprovalsQuestionsAndCalls(t *testing.T) {
 			return nil, driver.InvalidSelection
 		}
 		w := work[0]
-		if w.Prompt != wireSentinel || w.Spec.TaskID != "retained-id" || w.Spec.Selection.Role != "general" ||
+		if w.Prompt != wireSentinel || w.Spec.TaskID != "" || w.Spec.Selection.Role != "general" ||
+			w.Spec.Effort == nil || *w.Spec.Effort != "high" ||
 			w.Spec.Selection.Model != "work/vendor/claude-sonnet" || w.Spec.Worktree == nil || !*w.Spec.Worktree ||
 			w.Deadline.Before(startedAt.Add(10*time.Minute)) || w.Deadline.After(time.Now().Add(10*time.Minute)) {
 			t.Error("dispatch changed the parsed task spec or 10-minute receipt deadline")
@@ -329,6 +330,10 @@ func TestClaudeHostTaskValidatesArgumentsAndRedactsErrors(t *testing.T) {
 		modify     func(wireObject)
 		out        driver.TaskResult
 	}{
+		{name: "resume cannot change model", code: "binding_mismatch", args: wireObject{"prompt": "x", "task_id": "retained-id", "model": "work/vendor/claude-sonnet"}},
+		{name: "resume cannot change kind", code: "binding_mismatch", args: wireObject{"prompt": "x", "task_id": "retained-id", "kind": "general"}},
+		{name: "resume cannot change effort", code: "binding_mismatch", args: wireObject{"prompt": "x", "task_id": "retained-id", "effort": "high"}},
+		{name: "resume cannot change worktree", code: "worktree_binding_mismatch", args: wireObject{"prompt": "x", "task_id": "retained-id", "worktree": true}},
 		{name: "prompt missing", code: "invalid_selection", args: wireObject{}},
 		{name: "prompt blank", code: "invalid_selection", args: wireObject{"prompt": " \t "}},
 		{name: "finite budget field", code: "invalid_selection", args: wireObject{"prompt": wireSentinel, "max_steps": 1}},

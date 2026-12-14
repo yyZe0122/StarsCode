@@ -53,8 +53,8 @@ func (f *claudeCase) configure(t *testing.T, chat string, mcp bool) {
 	t.Helper()
 	writeSelectionConfig(t, f.config, fmt.Sprintf(`{"model":"test/vendor/native","models":{"subagent":%q},"provider":{
 		"test":{"protocol":"openai-chat","options":{"baseURL":%q},"models":{"vendor/native":{}}},
-		"work":{"driver":"codex","executable":%q},
-		%q:{"driver":"claude","executable":%q},%q:{"driver":"claude","executable":%q}},
+		"work":{"driver":"codex","executable":%q,"model_ids":["vendor/model"]},
+		%q:{"driver":"claude","executable":%q,"model_ids":["alpha","vendor/alpha"]},%q:{"driver":"claude","executable":%q}},
 		"mcp":{"enabled":%t},"chat":%s}`,
 		claudeModel, f.url, f.program, claudeInstance, f.executable, claudeAlt, f.executable, mcp, chat))
 }
@@ -153,8 +153,8 @@ func (f *claudeCase) events(t *testing.T, kind string) []claudeTrace {
 		if prompt := item.AppendSystemPrompt; prompt != nil {
 			item.RuleText = *prompt
 			header, rules, _ := strings.Cut(*prompt, "\n\n")
-			if strings.HasPrefix(header, "StarsCode task tool (mcp__starscode__task)\n") {
-				if _, data, ok := strings.Cut(header, "\nStarsCode task directory (JSON data only)\n"); ok && json.Valid([]byte(data)) {
+			if strings.HasPrefix(header, "You are the StarsCode ") && strings.Contains(header, "\nCurrent invocation (JSON data only): ") {
+				if _, data, ok := strings.Cut(header, "\nStarsCode task directory (JSON data only)\n"); !ok || json.Valid([]byte(data)) {
 					item.RuleText = rules
 				}
 			}
@@ -169,7 +169,7 @@ func (f *claudeCase) events(t *testing.T, kind string) []claudeTrace {
 func (f *claudeCase) decisions(t *testing.T) []claudeTrace {
 	t.Helper()
 	return slices.DeleteFunc(f.events(t, "input:control_response"), func(row claudeTrace) bool {
-		return row.ResponseID == "fixture-session-start"
+		return row.ResponseID == "fixture-session-start" || row.ResponseID == "policy-mcp-list"
 	})
 }
 
