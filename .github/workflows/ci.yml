@@ -26,7 +26,9 @@ jobs:
           cache: true
       - name: Format, vet and tests
         shell: pwsh
-        run: ./scripts/dev.ps1 -Action check
+        run: |
+          ./.github/prepare-windows-check.ps1
+          ./scripts/dev.ps1 -Action check
       - name: Validate PowerShell scripts
         shell: pwsh
         run: |
