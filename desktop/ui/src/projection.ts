@@ -1,5 +1,6 @@
+import { followsCandidate } from "./candidate-notice";
 import type {
-  HandoffSelection, LineageEntry, Pending, RootView, RunState, Sequence, TreeEvent,
+  CandidateNotice, HandoffSelection, LineageEntry, Pending, RootView, RunState, Sequence, TreeEvent,
 } from "./types";
 
 // The bridge validates the envelope. Only these fields of the raw Core records
@@ -17,11 +18,18 @@ interface RecordData extends Pending {
 
 const projected = new Set([
   "run.started", "run.finished", "task.admitted", "task.state", "task.cancel_requested",
-  "interaction.requested", "interaction.answered", "handoff.applied", "driver.event",
+  "interaction.requested", "interaction.answered", "handoff.applied", "driver.event", "candidate.switched",
 ]);
 
 function terminal(state: string): state is Exclude<RunState, "running"> {
   return state === "completed" || state === "failed" || state === "cancelled";
+}
+
+// A committed request closes the branch for further cancellation, but does
+// not change any task's state. The initial root view has no such information.
+export interface ProjectedRoot extends RootView {
+  cancelRequests?: ReadonlySet<string>;
+  candidates?: ReadonlyMap<string, CandidateNotice>;
 }
 
 export class ThreadProjection {
@@ -30,8 +38,10 @@ export class ThreadProjection {
   private readonly batches = new Map<string, Set<string>>();
   private target?: HandoffSelection;
   private ahead: RootView | null = null;
+  private readonly initialHead: Sequence;
 
-  constructor(public view: RootView) {
+  constructor(public view: ProjectedRoot) {
+    this.initialHead = view.head_seq;
     this.admission.set(view.tree_id, view.start_seq);
   }
 
@@ -60,6 +70,7 @@ export class ThreadProjection {
   needsView(event: TreeEvent): boolean {
     if (this.ahead) return false;
     const row = event.payload as RecordData;
+    if (event.type === "candidate.switched") return row.task_id === this.view.tree_id;
     if (event.type === "handoff.applied") return !this.target;
     if (event.type === "task.state" && row.state === "waiting") return !this.batch(row);
     const id = event.type === "driver.event" && row.event.type === "task_end" ? row.event.task_id
@@ -75,18 +86,51 @@ export class ThreadProjection {
   apply(event: TreeEvent, check?: RootView) {
     if (check) {
       if (check.tree_id !== this.view.tree_id || check.run_id !== this.view.run_id
+        || check.start_seq !== this.view.start_seq
         || BigInt(check.head_seq) < BigInt(event.seq)) throw new Error("任务状态已变化，正在重新打开线程。");
       this.ahead = check;
     }
     this.view = { ...this.view, head_seq: event.seq };
-    if (projected.has(event.type)) this.project(event, event.payload as RecordData);
+    if (projected.has(event.type)) {
+      const row = event.payload as RecordData;
+      this.project(event, row);
+      if (event.candidate || event.type === "task.admitted") this.candidate(event, row);
+    }
     // A calibration can overtake output or other task events. Keep streaming
     // through its head and correct only the task projection at that point.
     if (this.ahead?.head_seq === event.seq) {
+      const target = this.view.candidates?.get(this.view.tree_id)?.steps.at(-1);
+      if (target?.reason === "selected" && (target.driver !== this.ahead.selection.driver
+        || target.model !== this.ahead.selection.model)) throw new Error("根任务候选与生效模型不符。");
       this.view.tree_state = this.ahead.tree_state;
       this.view.pending = this.ahead.pending;
       this.ahead = null;
     }
+  }
+
+  private candidate(event: TreeEvent, row: RecordData) {
+    const root = this.view;
+    const task = event.type === "driver.event" ? row.event.task_id!
+      : event.type === "task.admitted" || event.type === "candidate.switched" ? row.task_id : root.tree_id;
+    const prior = root.candidates?.get(task);
+    const notice = event.candidate;
+    if (!notice && !prior) return;
+    const next = new Map(root.candidates);
+    if (notice) {
+      const admission = this.admission.get(task);
+      const seq = BigInt(notice.admission_seq);
+      if ((admission && notice.admission_seq !== admission)
+        || (task !== root.tree_id && seq <= BigInt(root.start_seq))
+        || (event.seq !== notice.admission_seq
+          && (prior ? !followsCandidate(prior, notice) : seq > BigInt(this.initialHead)))) {
+        throw new Error("角色候选与当前调用不符。");
+      }
+      next.set(task, notice);
+    } else {
+      // A new admission of the same task must not inherit an older decision.
+      next.delete(task);
+    }
+    root.candidates = next;
   }
 
   private project(event: TreeEvent, row: RecordData) {
@@ -115,6 +159,15 @@ export class ThreadProjection {
     }
     if (run_id !== root.run_id || root.state !== "running") throw new Error("事件与活动轮次不符。");
     switch (event.type) {
+      case "candidate.switched":
+        if (this.node(task_id).state !== "running") throw new Error("候选切换与任务状态不符。");
+        if (task_id === root.tree_id) {
+          if (!this.ahead || root.handoff_state) throw new Error("无法核实根任务的模型切换。");
+          // The public switch payload has no binding. Keep the original run,
+          // admission and cursor, even when the view already covers later events.
+          root.selection = this.ahead.selection;
+        }
+        break;
       case "run.finished":
         if (!terminal(state)) throw new Error("轮次终态无效。");
         root.state = state;
@@ -155,6 +208,7 @@ export class ThreadProjection {
       case "task.cancel_requested":
         this.node(task_id);
         this.cancelled.add(task_id);
+        root.cancelRequests = this.cancelled;
         root.pending = root.pending.filter((item) => !this.inCancelledScope(item.task_id));
         break;
       case "interaction.requested":
@@ -199,7 +253,7 @@ export class ThreadProjection {
     let parent = "";
     let previous = 0n;
     for (const { task_id: task, admission_seq } of row.lineage) {
-      const known = this.admission.get(task);
+      const known = this.admission.get(task) ?? root.candidates?.get(task)?.admission_seq;
       if (this.node(task).parent_task_id !== parent || typeof admission_seq !== "string"
         || !/^[1-9]\d*$/.test(admission_seq) || BigInt(admission_seq) <= previous
         || BigInt(admission_seq) >= BigInt(id) || (known && admission_seq !== known)) {

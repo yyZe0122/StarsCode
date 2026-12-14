@@ -1,0 +1,246 @@
+import { provider_models_discover, provider_probe } from "./bridge";
+import { localModels, presetFor, presets } from "./model-presets";
+import { element } from "./turn";
+import type {
+  BridgeError, InspectionReason, Negotiated, PresetModelsDiscoverReport, ProviderModelsDiscoverReport, ProviderProbeReport,
+  ProviderView,
+} from "./types";
+import "./provider-inspection.css";
+
+export interface ProviderInspectionOptions {
+  ack: Negotiated;
+  provider_id: string;
+  expected_revision?: string;
+  provider?: ProviderView;
+  discover?: boolean;
+  current: () => boolean;
+  onSelect?: (model_key: string, saved_revision: string) => void;
+}
+
+const reasons: Record<InspectionReason, string> = {
+  config_invalid: "已保存的配置无效",
+  credential_unavailable: "无法读取所引用的凭据",
+  auth_required: "服务要求有效凭据（401）",
+  unsupported: "不支持模型列表接口",
+  unsupported_profile: "不支持此官方产品配置",
+  unsupported_driver: "不支持此后端",
+  executable_missing: "未找到本机程序",
+  executable_unsafe: "程序位置未通过安全检查",
+  executable_unknown: "无法核实程序位置",
+  forbidden: "服务拒绝访问（403）",
+  rate_limited: "请求过于频繁（429）",
+  remote_unavailable: "远端服务不可用",
+  redirect_blocked: "已阻止重定向",
+  response_invalid: "模型列表响应无效",
+  response_too_large: "模型列表响应过大",
+  deadline_exceeded: "检查超时",
+};
+const errors = new Map(Object.entries({
+  ...reasons,
+  inspection_busy: "此实例正在检查，或同时检查的项目已达上限，请稍后再试",
+  unknown_provider: "未找到已保存的实例，请核对实例 ID",
+  config_conflict: "配置或凭据已变化，请刷新后重新选择实例",
+  config_io_error: "无法读取配置，请检查文件和访问权限",
+  config_unsafe: "配置文件未通过安全检查",
+  invalid_argument: "请核对实例 ID 和保存版本",
+  unsupported_command: "本次连接不支持这项检查",
+  instance_changed: "本机 Core 已更换，请重新选择实例",
+  not_connected: "本机 Core 未连接",
+  closed: "连接已关闭",
+  transport_error: "检查连接中断",
+  core_closing: "本机 Core 正在关闭",
+  cancelled: "已取消",
+  protocol_error: "检查请求或回执未通过校验",
+  invalid_result: "检查回执无效",
+}));
+
+export function inspectionProblem(error: unknown) {
+  const failure = error as BridgeError | null;
+  const message = errors.get(failure?.code ?? "") ?? "未能取得检查结果";
+  const id = failure?.request_id;
+  return message + (id && /^[A-Za-z0-9_.:-]{1,64}$/.test(id) ? "\n请求 ID  " + id : "");
+}
+
+function localTime(at: string) {
+  return new Date(at).toLocaleString("zh-CN", { hour12: false });
+}
+
+function observations(report: ProviderProbeReport) {
+  const list = element("dl");
+  const states = { ok: "通过", failed: "失败", unknown: "未知", unsupported: "不支持" };
+  for (const [label, item] of [
+    ["配置", report.config], ["程序位置", report.executable], ["网络", report.network], ["认证", report.auth],
+  ] as const) {
+    const row = element("dd");
+    row.append(element("strong", states[item.state], item.state));
+    if (item.reason) row.append(element("span", reasons[item.reason]));
+    row.append(item.checked_at === null ? element("span", "未执行") : element("time", localTime(item.checked_at)));
+    list.append(element("dt", label), row);
+  }
+  return list;
+}
+
+export function discoverySummary({ state, ids, reason }: ProviderModelsDiscoverReport | PresetModelsDiscoverReport) {
+  const summary = state === "unsupported" ? "此实例不支持模型发现"
+    : state === "truncated" ? `列表已截断，本次返回 ${ids.length} 个候选`
+    : ids.length ? `列表完整，共 ${ids.length} 个候选` : "列表完整，没有候选模型";
+  return reason ? summary + " · " + reasons[reason] : summary;
+}
+
+const labels = { local: "本机检查", remote: "联网检查（列表首页）", discover: "联网发现模型" };
+
+export function createProviderInspection({
+  ack, provider_id, expected_revision, current, onSelect, provider, discover: entered,
+}: ProviderInspectionOptions): { element: HTMLElement; dispose(): void } {
+  const root = element("section", "", "provider-inspection");
+  const heading = element("h3", "检查已保存的实例 · ");
+  heading.append(element("bdi", provider_id));
+  const actions = element("div", "", "line");
+  actions.setAttribute("role", "group");
+  actions.setAttribute("aria-label", "已保存的实例 " + provider_id);
+  const status = element("p", "", "setup-hint");
+  status.setAttribute("role", "status");
+  const result = element("div");
+  const manage = ack.capabilities.includes("config_manage");
+  const probe = ack.capabilities.includes("provider_probe");
+  const discover = !provider?.driver && ack.capabilities.includes("provider_models_discover");
+  const preset = provider && presetFor(provider);
+  const suggestions = preset ? localModels(preset) : [];
+  const key = provider?.options?.apiKey;
+  const hasCredential = key && (key.source === "literal" || key.source === "file" ||
+    key.source === "env" && !!key.key && (key.local_set || key.process_override));
+  const params = expected_revision === undefined ? { provider_id } : { provider_id, expected_revision };
+  let pending: AbortController | undefined;
+  let disposed = false;
+  const live = () => !disposed && root.isConnected && current();
+
+  function button(label: string, click: (node: HTMLButtonElement) => void) {
+    const node = element("button", label);
+    node.type = "button";
+    node.onclick = (event) => {
+      if (event.isTrusted && event.detail <= 1 && live()) click(node);
+    };
+    return node;
+  }
+  root.onkeydown = (event) => {
+    if ((event.repeat || event.isComposing) && (event.key === "Enter" || event.key === " ")) event.preventDefault();
+  };
+
+  function candidates(container: HTMLElement, ids: readonly string[], revision: string, title: string) {
+    const select = manage ? onSelect : undefined;
+    const hint = select ? "选择后可核对设置，另点「保存模型」才会写入。" : "本次仅供查看。";
+    const list = element("ul");
+    list.setAttribute("aria-label", title);
+    if (!select) list.tabIndex = 0;
+    else list.onkeydown = (event) => {
+      if (event.key !== "Home" && event.key !== "End") return;
+      event.preventDefault();
+      const row = event.key === "Home" ? list.firstElementChild : list.lastElementChild;
+      row!.querySelector("button")!.focus();
+    };
+    for (const id of ids) {
+      const row = element("li");
+      const key = element("bdi", id);
+      if (select) {
+        const edit = button("", () => {
+          if (!root.contains(list)) return;
+          select(id, revision);
+        });
+        edit.className = "quiet";
+        edit.append(key, element("span", "选择"));
+        row.append(edit);
+      } else row.append(key);
+      list.append(row);
+    }
+    container.append(element("h3", title), element("p", hint, "setup-hint"), list);
+  }
+
+  const cancel = button("取消本次检查", () => {
+    if (!pending || pending.signal.aborted) return;
+    status.textContent = "正在取消本次检查…";
+    cancel.setAttribute("aria-disabled", "true");
+    pending.abort();
+  });
+  cancel.hidden = true;
+  const controls: HTMLButtonElement[] = [];
+
+  async function run(action: keyof typeof labels, trigger: HTMLButtonElement, automatic = false) {
+    if (pending || automatic && document.hidden) return;
+    const controller = new AbortController();
+    pending = controller;
+    const onHide = () => { if (document.hidden) controller.abort(); };
+    if (automatic) document.addEventListener("visibilitychange", onHide);
+    const call = { ack, current: () => pending === controller && live() && (!automatic || !document.hidden), signal: controller.signal };
+    const name = labels[action];
+    result.replaceChildren();
+    status.classList.remove("warning");
+    status.textContent = `正在${name}…`;
+    cancel.hidden = false;
+    if (document.activeElement === trigger) cancel.focus();
+    for (const control of controls) control.disabled = true;
+    try {
+      const report = action === "discover"
+        ? await provider_models_discover({ ...call, params })
+        : await provider_probe({ ...call, params: { ...params, scope: action } });
+      if (!call.current() || controller.signal.aborted) return;
+      status.textContent = `${name} · ${localTime(report.checked_at)}`;
+      if ("ids" in report) {
+        status.textContent += " · " + discoverySummary(report);
+        if (report.ids.length) candidates(result, report.ids, report.saved_revision, "远端账号列表");
+      } else {
+        result.append(observations(report));
+        if (action === "remote") result.append(element("p", "网络可达不代表认证通过。", "setup-hint"));
+      }
+    } catch (error) {
+      if (!call.current() || controller.signal.aborted) return;
+      status.classList.add("warning");
+      status.textContent = name + " · " + inspectionProblem(error);
+    } finally {
+      if (automatic) document.removeEventListener("visibilitychange", onHide);
+      pending = undefined;
+      if (controller.signal.aborted) status.textContent = "已取消本次检查。";
+      for (const control of controls) control.disabled = false;
+      if (live() && document.activeElement === cancel) trigger.focus();
+      cancel.hidden = true;
+      cancel.removeAttribute("aria-disabled");
+    }
+  }
+
+  root.hidden = (!probe && !discover && !suggestions.length) || ack.major !== 1 || ack.minor !== 7;
+  root.append(heading);
+  if (manage && !expected_revision?.trim()) {
+    root.append(element("p", "请刷新设置并重新选择已保存的实例。", "setup-hint"));
+  } else {
+    if (probe) {
+      controls.push(button(labels.local, node => void run("local", node)));
+      if (!provider?.driver) controls.push(button(labels.remote, node => void run("remote", node)));
+    }
+    const fetchModels = button(labels.discover, node => void run("discover", node));
+    if (discover) controls.push(fetchModels);
+    actions.append(...controls, cancel);
+    const hint = provider?.driver ? "官方程序只检查本机声明和程序位置，不查询登录账号。"
+      : "联网时仅使用已保存的 HTTP 配置和凭据读取列表，不发起推理请求。";
+    if (preset) root.append(element("p", presets[preset].name + " · " + presets[preset].baseURL, "setup-hint"));
+    root.append(element("p", hint + "候选不代表账号权限、模型能力或限额。", "setup-hint"), actions, status, result);
+    if (suggestions.length && expected_revision) {
+      const local = element("div");
+      candidates(local, suggestions, expected_revision, "离线建议 · 内置目录");
+      root.append(local);
+    }
+    if (entered && manage && discover && expected_revision && preset && hasCredential) {
+      // Only an explicit directory selection can set entered. A refresh,
+      // reconnect or reopened drawer may rebuild the panel but cannot dial.
+      queueMicrotask(() => {
+        if (live() && !root.hidden) void run("discover", fetchModels, true);
+      });
+    }
+  }
+  return {
+    element: root,
+    dispose() {
+      disposed = true;
+      pending?.abort();
+      root.remove();
+    },
+  };
+}

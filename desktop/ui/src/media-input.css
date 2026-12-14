@@ -1,0 +1,16 @@
+.image-file {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  width: fit-content;
+  max-width: 100%;
+  padding-inline: 0.625rem 0.125rem;
+  margin-bottom: 0.25rem;
+  background: var(--tint);
+  border-radius: 0.625rem;
+  font-size: 0.8125rem;
+}
+.image-file > bdi { min-width: 0; text-overflow: ellipsis; white-space: nowrap; overflow: hidden; }
+.image-file > span { color: var(--muted); white-space: nowrap; }
+.image-file > button, .image-pick { padding-inline: 0.4375rem; color: var(--accent); }
+.image-file > button { min-height: 1.75rem; }

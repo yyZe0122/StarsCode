@@ -1,0 +1,137 @@
+#inspect-workflow {
+  padding-inline: 0.5rem;
+  color: var(--muted);
+}
+#inspect-workflow[aria-expanded="true"] {
+  color: var(--accent);
+  background: var(--tint);
+}
+body:has(#workflow-progress[open]:not(:modal)) #details {
+  right: calc(var(--task-width) + 0.75rem);
+}
+@supports not (position-anchor: --session-trigger) {
+  body:has(#workflow-progress[open]:not(:modal)) .session-actions {
+    right: calc(var(--task-width) + var(--gutter));
+  }
+}
+#workflow-progress {
+  position: static;
+  flex: none;
+  width: var(--task-width);
+  height: 100%;
+  max-height: none;
+  max-width: 100%;
+  margin: 0;
+  padding: 0;
+  color: inherit;
+  background: var(--side);
+  border: 0;
+  border-left: 1px solid var(--line);
+}
+#workflow-progress[open] {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: auto auto minmax(0, 1fr);
+}
+#workflow-progress:modal {
+  position: fixed;
+  inset: 0 0 0 auto;
+  width: min(25rem, 100% - 1.5rem);
+  box-shadow: -8px 0 32px #10101821;
+}
+#workflow-progress::backdrop { background: #13131b62; }
+#workflow-progress > header {
+  min-height: 3.5rem;
+  padding: 0.375rem 0.625rem 0.375rem 1rem;
+  border-bottom: 1px solid var(--line);
+  flex-wrap: wrap;
+}
+#workflow-refresh { margin-left: auto; }
+#workflow-close { color: var(--muted); }
+#workflow-follow {
+  padding: 0.625rem 1rem;
+  font-size: 0.8125rem;
+  color: var(--muted);
+}
+#workflow-follow:is([data-phase="failed"], [data-phase="paused"]) {
+  background: var(--note);
+  color: var(--warn);
+}
+#workflow-progress-body {
+  overflow: auto;
+  overscroll-behavior: contain;
+  outline-offset: -2px;
+  padding: 0.375rem 1rem 1.25rem;
+  scrollbar-gutter: stable;
+}
+#workflow-progress :focus-visible { scroll-margin-block: 0.5rem; }
+#workflow-outcome { font-size: 1rem; }
+#workflow-budget { margin: 0.1875rem 0 0.5rem; }
+#workflow-identity, #workflow-progress .progress-note, .progress-links {
+  color: var(--muted);
+  font-size: 0.8125rem;
+}
+#workflow-identity p, .progress-pending p, .progress-definition p { margin-top: 0.375rem; }
+#workflow-identity p { unicode-bidi: plaintext; }
+#workflow-progress code {
+  display: block;
+  user-select: all;
+  font-size: 0.75rem;
+}
+#workflow-gate, .progress-pending {
+  margin-top: 0.625rem;
+  padding: 0.625rem;
+  background: var(--note);
+  color: var(--warn);
+  border-radius: 0.5rem;
+  font-size: 0.8125rem;
+}
+#workflow-execution { margin-top: 1rem; }
+#workflow-execution > p { margin-block: 0.25rem 0.5rem; }
+.progress-nodes > details {
+  border-top: 1px solid var(--line);
+  padding-block: 0.625rem;
+}
+.progress-nodes > details > summary {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 0.1875rem 0.375rem;
+}
+.progress-nodes > details > summary strong { font-size: 0.875rem; color: var(--accent); }
+.progress-nodes > details > summary strong::before { content: "›"; display: inline-block; margin-right: 0.5rem; }
+.progress-nodes > details[open] > summary strong::before { transform: rotate(90deg); }
+.progress-nodes > details[open] > summary { margin-bottom: 0.625rem; }
+.progress-nodes > details > summary .progress-note { grid-column: 1 / -1; }
+.progress-nodes > details > summary .state { text-align: right; }
+.progress-nodes .state[data-state="approved"] { color: var(--ok); }
+.progress-nodes .state:is([data-state="invalidated"], [data-state="changes_requested"]) { color: var(--warn); }
+.progress-nodes > details > details { margin-top: 0.625rem; }
+.progress-links li, .progress-version {
+  margin-top: 0.625rem;
+  padding: 0.25rem 0 0.25rem 0.625rem;
+  border-left: 2px solid var(--line);
+  color: inherit;
+}
+.progress-version { border-color: var(--accent); }
+#workflow-execution button, #workflow-refresh, #workflow-gate button, .progress-history button {
+  padding-inline: 0.375rem;
+  font-size: 0.8125rem;
+  color: var(--accent);
+}
+.progress-history {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: auto auto auto minmax(0, 1fr);
+  padding-inline: 1rem;
+  min-height: 0;
+}
+.progress-history .line { flex-wrap: wrap; gap: 0.25rem; }
+.progress-history > details { max-height: 25vh; overflow: auto; }
+.progress-history > .progress-note { margin-block: 0.375rem; }
+.progress-history .task-history-scroll { overflow-anchor: auto; }
+.progress-history .task-child { display: block; text-align: left; overflow-wrap: anywhere; }
+
+@media (width < 76rem) {
+  .toolbar:has(#inspect-workflow:not([hidden])) { gap: 0.25rem; }
+  #inspect-workflow:not([hidden]) ~ #inspect svg { display: none; }
+}

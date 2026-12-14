@@ -1,0 +1,98 @@
+.workflow-node-editor,
+.workflow-node-editor fieldset {
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+.workflow-node-editor,
+.workflow-edit-properties,
+.workflow-node-editor fieldset,
+.workflow-node-editor label,
+.workflow-edit-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 0.5rem;
+}
+.workflow-node-editor {
+  align-content: start;
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  padding: 0.25rem 0.5rem 0.75rem;
+  font-size: 0.8125rem;
+  overflow-wrap: anywhere;
+}
+.workflow-node-editor legend,
+.workflow-node-editor summary {
+  color: inherit;
+  font-weight: 600;
+  padding: 0.375rem 0;
+}
+.workflow-node-editor > legend { font-size: 0.9375rem; }
+.workflow-node-editor details,
+.workflow-node-editor .workflow-edit-properties {
+  border-top: 1px solid var(--line);
+  padding-top: 0.25rem;
+}
+.workflow-node-editor details > :not(summary) { margin-top: 0.375rem; }
+.workflow-edit-row {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 8rem), 1fr));
+  gap: 0.375rem 0.625rem;
+  align-items: end;
+}
+.workflow-edit-actions { display: flex; flex-wrap: wrap; gap: 0.375rem; }
+.workflow-node-editor label { gap: 0.1875rem; }
+.workflow-node-editor :is(input, select, textarea) {
+  min-width: 0;
+  width: 100%;
+  font-weight: 400;
+}
+.workflow-node-editor :is(code, p, input[readonly]) { color: var(--muted); }
+.workflow-node-editor code { user-select: all; }
+.workflow-node-editor textarea {
+  min-height: 2rem;
+  max-height: 35vh;
+  padding: 0.3125rem 0.6875rem;
+  border: 1px solid var(--line);
+  border-radius: 0.5rem;
+  resize: vertical;
+  font: inherit;
+  color: inherit;
+  background: var(--surface);
+  unicode-bidi: plaintext;
+}
+.workflow-node-editor :is(input, textarea, select):invalid { border-color: var(--error); }
+.workflow-node-editor :focus { scroll-margin-block: 0.5rem; }
+.workflow-node-editor :focus-visible,
+.workflow-node-editor [tabindex="-1"]:focus { outline: 2px solid var(--accent); outline-offset: 1px; }
+.workflow-node-editor .workflow-edit-issue,
+.workflow-node-editor .workflow-edit-note {
+  justify-content: start;
+  text-align: left;
+  padding: 0.375rem 0.625rem;
+  color: var(--warn);
+  background: var(--note);
+  border-radius: 0.5rem;
+}
+.workflow-edit-confirm {
+  width: min(28rem, 100vw - 2rem);
+  max-height: calc(100vh - 2rem);
+  padding: 1rem;
+  border: 1px solid var(--line);
+  border-radius: 0.875rem;
+  color: inherit;
+  background: var(--surface);
+  overflow-wrap: anywhere;
+}
+.workflow-edit-confirm::backdrop { background: #13131b62; }
+.workflow-edit-confirm ul {
+  max-height: 45vh;
+  overflow: auto;
+  margin: 0.75rem 0;
+  padding: 0.25rem;
+  scrollbar-width: thin;
+}
+.workflow-edit-confirm li + li { margin-top: 0.3125rem; }
+.workflow-edit-confirm button:last-child { color: var(--error); }

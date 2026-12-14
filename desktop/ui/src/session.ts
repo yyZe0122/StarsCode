@@ -1,9 +1,45 @@
 import { Channel, isTauri } from "@tauri-apps/api/core";
-import { connection_state, list_roots, root_view, subscribe_applied, subscribe_open, unsubscribe } from "./bridge";
+import {
+  connection_state, list_roots, list_sessions, list_workspaces, root_view, subscribe_applied, subscribe_open, unsubscribe,
+} from "./bridge";
 import { ThreadProjection } from "./projection";
 import type {
-  BridgeError, ConnectionState, ListRootsResult, RequestId, RootView, Sequence, SubscriptionFrame, TreeEvent,
+  BridgeError, ConnectionState, DeleteRootParams, RequestId, RootSummary, RootView, RootViewParams, Sequence, SessionSummary,
+  SubscriptionFrame, TreeEvent, WorkspaceSummary,
 } from "./types";
+
+export type SessionEntry = SessionSummary | RootSummary;
+
+export interface SessionTarget extends RootViewParams {
+  connection: Extract<ConnectionState, { status: "connected" }>;
+  generation: number;
+  base_head_seq: Sequence;
+}
+
+export function matches(target: SessionTarget, current: SessionTarget | string) {
+  return typeof current !== "string" && current.connection === target.connection
+    && current.generation === target.generation && current.workspace === target.workspace
+    && current.tree_id === target.tree_id && current.base_head_seq === target.base_head_seq;
+}
+
+// The Core cursor follows key order, independent of the display order. UTC
+// RFC3339Nano has variable precision, including timestamps with no fraction.
+function timestamp(at: string) {
+  return at.slice(0, 19) + at.slice(20, -1).padEnd(9, "0");
+}
+
+export class NavigationList<T extends { updated_at: string }> {
+  items = new Map<string, T>();
+  through = "";
+  next = "";
+  truncated = false;
+  partial = false;
+  busy = false;
+  failed: false | "refresh" | "more" = false;
+  request = 0;
+
+  constructor(readonly recent = false) {}
+}
 
 interface Stream {
   logical?: RequestId;
@@ -30,25 +66,42 @@ function retire(subscription_id: RequestId) {
 export class ThreadSession {
   connection: ConnectionState = { status: "disconnected", error: null };
   workspace = "";
-  roots: ListRootsResult | null = null;
+  projects: NavigationList<WorkspaceSummary> | null = null;
+  sessions: NavigationList<SessionEntry> | null = null;
   generation = 0;
   private message = "";
   private lastRun = "";
 
   private observer?: Channel<ConnectionState>;
   private instance = "";
+  private candidateAccess = false;
+  private candidateHistory = false;
   private tree = "";
-  private listing: object | null = null;
   private opening = false;
   private following = false;
   private stream: Stream | null = null;
   private projection: ThreadProjection | null = null;
+  private readonly deleting = new Set<string>();
+  private readonly removed = new Set<string>();
+  private readonly workflowTrees = new Set<string>();
 
-  constructor(private readonly onChange: (event?: TreeEvent) => void) {}
+  constructor(
+    private readonly onChange: (event?: TreeEvent) => void,
+    private readonly onRemove: (tree: string) => void,
+  ) {}
 
-  get loading(): boolean { return this.opening || !!this.listing; }
+  get loading(): boolean { return this.opening || (!this.tree && !!this.sessions?.busy && !this.sessions.next); }
+  get hasIndex(): boolean {
+    return this.connection.status === "connected" && this.connection.negotiated.capabilities.includes("workspace_index");
+  }
+  get hasRecent(): boolean {
+    return this.connection.status === "connected" && this.connection.negotiated.capabilities.includes("list_roots");
+  }
   get subscribed(): boolean { return this.connection.status === "connected" && this.following; }
   get selectedTree(): string { return this.tree; }
+  get workflowTree(): boolean { return this.workflowTrees.has(this.tree); }
+  get deleteBlocked(): boolean { return this.deleting.has(this.tree); }
+  isRemoved(id: string): boolean { return this.removed.has(id); }
   get caughtUp(): boolean {
     return this.subscribed && !this.stream!.snapshot
       && BigInt(this.root!.head_seq) >= BigInt(this.stream!.wire!.boundary.head_seq);
@@ -61,6 +114,56 @@ export class ThreadSession {
   private set notice(value: string) { this.message = value; }
   get root(): RootView | null { return this.projection?.view ?? null; }
   get admission(): ReadonlyMap<string, Sequence> { return this.projection?.admission ?? new Map(); }
+
+  // Only a start receipt or a verified workflow view establishes ownership.
+  // Tree IDs survive supervisor turns, reconnects and workspace path aliases.
+  markWorkflowTree(tree_id: string) {
+    if (this.isRemoved(tree_id) || this.workflowTrees.has(tree_id)) return;
+    this.workflowTrees.add(tree_id);
+    if (this.tree === tree_id) this.onChange();
+  }
+
+  managementTarget(pendingDelete?: string): SessionTarget | string {
+    const { connection, generation, workspace, tree, root } = this;
+    if (connection.status !== "connected") return "请先重新连接本机 Core。";
+    if (!connection.negotiated.capabilities.includes("session_manage")) return "本次连接不支持会话管理。";
+    if (!tree || !workspace) return "请先打开已有会话。";
+    if (this.deleteBlocked && tree !== pendingDelete) return "请先等待删除回执或核实上次删除的结果。";
+    if (!root && !this.opening) return "当前会话未核实，请重新打开。";
+    if (!root || root.tree_id !== tree || !this.caughtUp) return "请等待当前会话同步完成。";
+    if (root.state === "running") return "当前轮次运行中，结束后才能管理会话。";
+    // A list can be ahead of the stream, but cannot establish that the root is idle.
+    const entry = this.sessions?.items.get(tree);
+    if (entry && "head_seq" in entry && BigInt(entry.head_seq) > BigInt(root.head_seq)) {
+      return "会话有新变更，请等待实时进度同步。";
+    }
+    return { connection, generation, workspace, tree_id: tree, base_head_seq: root.head_seq };
+  }
+
+  blockForDelete(id: string, blocked: boolean) {
+    if (blocked) this.deleting.add(id);
+    else this.deleting.delete(id);
+    this.onChange();
+  }
+
+  // Only a delete receipt can retire the tree. Its stream may already have
+  // ended, or a new view of the same tree may have opened through a path alias.
+  removeTree({ workspace, tree_id }: DeleteRootParams) {
+    this.deleting.delete(tree_id);
+    this.removed.add(tree_id);
+    this.workflowTrees.delete(tree_id);
+    this.onRemove(tree_id);
+    const listed = this.sessions?.items.has(tree_id);
+    if (listed && this.sessions) {
+      // Navigation renders by Map identity. Remove before any refresh can fail.
+      this.sessions.items = new Map(this.sessions.items);
+      this.sessions.items.delete(tree_id);
+    }
+    const selected = this.tree === tree_id;
+    if (selected) this.reset();
+    if (selected || listed || workspace === this.workspace) this.refreshRoots();
+    else void this.loadProjects();
+  }
 
   async connect(): Promise<void> {
     if (this.connection.status !== "disconnected") return;
@@ -94,7 +197,8 @@ export class ThreadSession {
     if (this.connection.status === "connected" && state.status !== "connected") this.following = false;
     this.connection = state;
     if (state.status !== "connected") {
-      this.listing = null;
+      this.projects = null;
+      this.sessions = null;
       if (!this.stream && this.opening) this.reset(this.tree);
       this.onChange();
       return;
@@ -102,22 +206,24 @@ export class ThreadSession {
     const { instance_id, capabilities } = state.negotiated;
     const changed = this.instance !== instance_id;
     this.instance = instance_id;
-    if (changed || !capabilities.includes("list_roots")) {
-      this.listing = null;
-      this.roots = null;
-    }
-    if (changed || (!this.stream && !this.opening)) {
+    const candidates = capabilities.includes("profile_model_candidates");
+    const history = candidates && capabilities.includes("root_history");
+    // A different projection cannot resume the old live tail or accept its
+    // outstanding history reads, even when the Core instance has not changed.
+    const projectionChanged = candidates !== this.candidateAccess || history !== this.candidateHistory;
+    this.candidateAccess = candidates;
+    this.candidateHistory = history;
+    if (changed || !this.hasIndex) this.projects = null;
+    if (changed || !(this.sessions?.recent ? this.hasRecent : this.hasIndex)) this.sessions = null;
+    if (changed || projectionChanged || (!this.stream && !this.opening)) {
       if (this.tree) void this.open(this.tree, "");
       else if (changed) this.reset();
     }
-    if (this.workspace && !this.roots && !this.listing && capabilities.includes("list_roots")) {
-      void this.refreshRoots();
-    }
-    this.onChange();
+    this.refreshRoots();
   }
 
-  async openWorkspace(path: string): Promise<void> {
-    path = path.trim();
+  openWorkspace(path: string): void {
+    if (this.connection.status !== "connected") return;
     if (!/^(?:[a-zA-Z]:[\\/]|[\\/]{2}[^\\/]+[\\/][^\\/]+)/.test(path)) {
       this.notice = "请输入工作区的绝对路径。";
       this.onChange();
@@ -125,35 +231,97 @@ export class ThreadSession {
     }
     this.reset();
     this.workspace = path;
-    this.roots = null;
-    await this.refreshRoots();
+    this.sessions = null;
+    void this.loadSessions();
   }
 
-  async refreshRoots(): Promise<void> {
-    if (!this.workspace || this.connection.status !== "connected"
-      || !this.connection.negotiated.capabilities.includes("list_roots")) {
+  refreshRoots(): void {
+    void this.loadProjects();
+    void this.loadSessions();
+  }
+
+  async loadProjects(more = false): Promise<void> {
+    if (!this.hasIndex) return;
+    const list = this.projects ??= new NavigationList<WorkspaceSummary>();
+    return this.loadList(list, more, () => this.projects === list, async (after) => {
+      const page = await list_workspaces({ params: after ? { after_key: after } : {} });
+      return { ...page, rows: page.workspaces, next: page.next_after_key };
+    });
+  }
+
+  async loadSessions(more = false, recent = this.sessions?.recent ?? !this.hasIndex): Promise<void> {
+    const { workspace } = this;
+    if (!workspace || !(recent ? this.hasRecent : this.hasIndex)) {
       this.onChange();
       return;
     }
-    const request = {};
-    this.listing = request;
-    this.notice = "";
+    if (!this.sessions || this.sessions.recent !== recent) this.sessions = new NavigationList<SessionEntry>(recent);
+    const list = this.sessions;
+    return this.loadList(list, more, () => this.sessions === list, async (after) => {
+      if (recent) {
+        const page = await list_roots({ params: { workspace } });
+        return { ...page, rows: page.roots, next: undefined };
+      }
+      const params = after ? { workspace, after_id: after } : { workspace };
+      const page = await list_sessions({ params });
+      return { ...page, rows: page.sessions, next: page.next_after_id };
+    });
+  }
+
+  private async loadList<T extends SessionEntry | WorkspaceSummary>(
+    list: NavigationList<T>, more: boolean, current: () => boolean,
+    read: (after: string) => Promise<{ rows: T[]; partial: boolean; truncated: boolean; next: string | undefined }>,
+  ) {
+    if (more && (!list.next || list.busy)) return;
+    const request = ++list.request;
+    list.busy = true;
+    list.failed = false;
     this.onChange();
     try {
-      const roots = await list_roots({ params: { workspace: this.workspace } });
-      if (request === this.listing) this.roots = roots;
-    } catch (error) {
-      if (request === this.listing) this.notice = describe(error);
-    } finally {
-      if (request === this.listing) {
-        this.listing = null;
-        this.onChange();
+      // Refresh through the last loaded key, even after short pages or inserts.
+      // Keep the old rows and cursor together until the entire read succeeds.
+      const items = more ? new Map(list.items) : new Map<string, T>();
+      let partial = more && list.partial;
+      let after = more ? list.next : "";
+      let through = after;
+      for (;;) {
+        const page = await read(after);
+        if (!current() || list.request !== request) return;
+        for (const row of page.rows) {
+          through = "workspace_key" in row ? row.workspace_key : "tree_id" in row ? row.tree_id : row.root_id;
+          items.set(through, row);
+        }
+        partial ||= page.partial;
+        after = page.truncated ? page.next ?? "" : "";
+        if (after && after < list.through) continue;
+        // An earlier page or the original copy for "more" can predate a removal.
+        const visible = [...items].filter(([id, row]) => "workspace_key" in row || !this.isRemoved(id));
+        list.items = new Map(visible.sort(([a, left], [b, right]) => {
+          const x = timestamp(left.updated_at);
+          const y = timestamp(right.updated_at);
+          return x === y ? a.localeCompare(b) : x > y ? -1 : 1;
+        }));
+        list.through = through;
+        list.partial = partial;
+        list.truncated = page.truncated;
+        list.next = after;
+        break;
       }
+    } catch {
+      if (!current() || list.request !== request) return;
+      list.failed = more ? "more" : "refresh";
     }
+    list.busy = false;
+    this.onChange();
   }
 
   async openTree(id: string): Promise<void> {
     id = id.trim();
+    if (this.isRemoved(id)) {
+      this.notice = "该会话已移出，无法再次打开。";
+      this.onChange();
+      return;
+    }
     if (!this.workspace || !/^[0-9a-f]{32}$/.test(id) || this.connection.status !== "connected") {
       this.notice = "请先连接 Core、打开工作区并输入 32 位小写十六进制树 ID。";
       this.onChange();
@@ -196,7 +364,12 @@ export class ThreadSession {
       if (generation !== this.generation) return;
       if (this.stream) return this.recover(this.stream, describe(error));
       this.opening = false;
-      this.notice = describe(error);
+      const problem = error as BridgeError;
+      const verify = this.workflowTree ? "工作流进度" : "核实工作流";
+      this.notice = this.deleteBlocked ? "会话暂时不可读，请核实删除结果。"
+        : problem?.code === "run_unresolved"
+          ? [`轮次状态未核实，若为工作流请从顶部点“${verify}”。`, problem.code, problem.request_id].filter(Boolean).join(" · ")
+        : describe(error);
       this.onChange();
     }
   }
@@ -225,6 +398,7 @@ export class ThreadSession {
       }
       if (stream.wire?.subscription_id !== subscription_id) return;
       let seq: Sequence;
+      let refresh = false;
       if (frame.kind === "snapshot") {
         seq = frame.snapshot.snapshot_seq;
         if (!stream.snapshot || seq !== stream.wire.boundary.head_seq || frame.snapshot.tree_id !== this.tree
@@ -233,11 +407,12 @@ export class ThreadSession {
         }
         stream.snapshot = false;
         this.generation++;
-        this.listing = null;
+        refresh = true;
         this.projection = new ThreadProjection(frame.root_view);
         this.onChange();
       } else {
         if (stream.snapshot || frame.tree_id !== this.tree) throw new Error("事件与当前订阅不符。");
+        if (frame.event.candidate && !this.candidateAccess) throw new Error("角色候选的查看权限已变化。");
         const projection = this.projection!;
         seq = frame.event.seq;
         const offset = BigInt(seq) - BigInt(projection.view.head_seq);
@@ -248,9 +423,11 @@ export class ThreadSession {
             awaitingBridge = true;
             check = await root_view({ params: { tree_id: this.tree, workspace: this.workspace } });
             awaitingBridge = false;
-            if (stream !== this.stream || stream.wire.subscription_id !== subscription_id) return;
+            if (stream !== this.stream || stream.wire.subscription_id !== subscription_id
+              || projection !== this.projection) return;
           }
           projection.apply(frame.event, check);
+          refresh = frame.event.type === "root.renamed";
           this.onChange(frame.event);
         }
       }
@@ -258,7 +435,9 @@ export class ThreadSession {
       // root_view) still need their own acknowledgement on the current wire.
       if (stream !== this.stream || stream.wire.subscription_id !== subscription_id) return;
       awaitingBridge = true;
-      await subscribe_applied({ subscription_id, seq });
+      const applied = subscribe_applied({ subscription_id, seq });
+      if (refresh) this.refreshRoots();
+      await applied;
     } catch (error) {
       if (stream !== this.stream || stream.wire?.subscription_id !== subscription_id) return;
       const code = (error as BridgeError)?.code;
@@ -273,6 +452,7 @@ export class ThreadSession {
   }
 
   private recover(stream: Stream, message: string) {
+    if (this.deleteBlocked) message = "跟随已中断，请核实删除结果。";
     if (stream.retry && this.connection.status === "connected") {
       void this.open(this.tree, message);
       return;
@@ -288,7 +468,6 @@ export class ThreadSession {
     if (this.stream?.logical) retire(this.stream.logical);
     this.stream = null;
     this.tree = tree;
-    this.listing = null;
     this.opening = false;
     this.projection = null;
     this.following = false;
@@ -304,6 +483,8 @@ export class ThreadSession {
     if (this.observer) this.observer.onmessage = () => {};
     delete this.observer;
     this.reset();
+    this.projects = null;
+    this.sessions = null;
     this.connection = { status: "closed" };
     this.onChange();
   }

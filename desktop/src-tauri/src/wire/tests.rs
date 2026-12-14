@@ -98,6 +98,47 @@ async fn zero_oversized_invalid_utf8_and_partial_length_or_body_fail() {
 }
 
 #[test]
+fn model_fallback_history_accepts_only_the_two_scopes_and_no_tool_or_body() {
+    for method in ["root_history", "task_history"] {
+        let mut page = json!({
+            "tree_id":TREE, "head_seq":"2", "has_more":false, "next_before_seq":"1", "next_after_seq":"2",
+            "records":[{"seq":"2","at":"2026-01-02T03:04:05Z","run_id":INSTANCE,"type":"model_fallback"}]
+        });
+        if method == "task_history" {
+            page["task_id"] = json!(INSTANCE);
+            page["records"][0]["admission_seq"] = json!("1");
+        }
+        let mut frame = json!({"kind":"result","request_id":"history","value":{(method):page}});
+        assert!(parse(&frame).is_err());
+        for scope in ["session", "local"] {
+            frame["value"][method]["records"][0]["text"] = json!(scope);
+            let Frame::Result(_, reply) = parse(&frame).unwrap() else {
+                panic!("history result")
+            };
+            assert!(reply.contains_model_fallback());
+        }
+        for (key, value) in [
+            ("text", "local <private>"),
+            ("text", ""),
+            ("tool", "ask_user"),
+            ("state", "completed"),
+            ("message", "<private>"),
+        ] {
+            let mut malformed = frame.clone();
+            malformed["value"][method]["records"][0][key] = json!(value);
+            let error = parse(&malformed).err().unwrap();
+            assert_eq!(error.code, "protocol_error");
+            assert!(!error.to_string().contains("<private>"));
+        }
+        frame["value"][method]["records"][0]["type"] = json!("delta");
+        let Frame::Result(_, reply) = parse(&frame).unwrap() else {
+            panic!("ordinary output")
+        };
+        assert!(!reply.contains_model_fallback());
+    }
+}
+
+#[test]
 fn fixed_fields_and_decimals_are_strict_even_when_nested() {
     for malformed in [
         r#"[]"#,
@@ -190,14 +231,46 @@ fn negotiated_capabilities_are_bounded_by_the_original_offer() {
     assert_eq!(
         frame["capabilities"],
         json!([
+            "agent_profiles_manage",
+            "agent_profiles_read",
+            "agent_profiles_use",
+            "config_catalog",
+            "config_manage",
             "human_interactions",
             "latest_root",
             "list_roots",
+            "media_attachments",
+            "media_export",
+            "media_output",
+            "media_read",
+            "media_video_input",
+            "model_metadata_refresh",
+            "official_cli_check",
+            "official_local_auth",
+            "official_models_discover",
+            "model_fallback_notice",
+            "official_setup_check",
+            "preset_models_discover",
+            "profile_model_candidates",
+            "provider_models_discover",
+            "provider_probe",
             "root_history",
             "root_view",
+            "session_manage",
+            "task_cancel",
+            "task_history",
             "tree",
             "turn_handoff",
-            "turn_selection"
+            "turn_selection",
+            "workflow_model_selection",
+            "workflows_control",
+            "workflows_manage",
+            "workflows_read",
+            "workflows_run",
+            "workflows_use",
+            "workflows_view",
+            "workspace_diff",
+            "workspace_index"
         ])
     );
 }

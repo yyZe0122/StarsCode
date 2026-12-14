@@ -1,19 +1,24 @@
 use std::io;
 use std::mem::size_of;
 use std::os::windows::io::{AsRawHandle, OwnedHandle};
+use std::path::Path;
 use std::ptr::{null, null_mut};
 
 use windows_sys::Win32::Foundation::{
-    ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED, ERROR_PATH_NOT_FOUND,
-    HANDLE, MAX_PATH,
+    ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER,
+    ERROR_NOT_SUPPORTED, ERROR_PATH_NOT_FOUND, HANDLE, LocalFree, MAX_PATH,
 };
 use windows_sys::Win32::Globalization::{LCMAP_UPPERCASE, LCMapStringEx};
+use windows_sys::Win32::Security::Authorization::{
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+};
+use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::Storage::FileSystem::{
-    BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    FileCaseSensitiveInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
-    GetFinalPathNameByHandleW, GetFullPathNameW, GetVolumeInformationByHandleW, VOLUME_NAME_DOS,
-    VOLUME_NAME_GUID,
+    BY_HANDLE_FILE_INFORMATION, CreateDirectoryW, FILE_ATTRIBUTE_DIRECTORY,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, FileCaseSensitiveInfo, GetFileInformationByHandle,
+    GetFileInformationByHandleEx, GetFinalPathNameByHandleW, GetFullPathNameW,
+    GetVolumeInformationByHandleW, VOLUME_NAME_DOS, VOLUME_NAME_GUID,
 };
 use windows_sys::Win32::System::SystemServices::{
     FILE_CASE_SENSITIVE_SEARCH, FILE_CS_FLAG_CASE_SENSITIVE_DIR,
@@ -26,9 +31,9 @@ const EXTENDED_UNC: &str = r"\\?\UNC\";
 const DEVICE: &str = r"\\.\";
 const VOLUME: &str = r"\\?\Volume";
 
-pub(super) fn canonical(path: &str) -> io::Result<String> {
+pub(super) fn canonical(path: &str, create_for: Option<&str>) -> io::Result<String> {
     let path = normalize(path)?;
-    let directory = open_directory(&path)?;
+    let directory = open_directory(&path, create_for)?;
     let output = final_path(|flags| {
         win_path(|buffer, size| {
             // The handle is open and the caller supplies the writable buffer.
@@ -36,7 +41,7 @@ pub(super) fn canonical(path: &str) -> io::Result<String> {
         })
     })?;
     canonical_final(&output, |parent| {
-        let directory = open_directory(parent)?;
+        let directory = open_directory(parent, None)?;
         is_case_sensitive(directory.as_raw_handle())
     })
 }
@@ -163,8 +168,52 @@ fn validate(path: &str) -> io::Result<()> {
     Ok(())
 }
 
-fn open_directory(path: &str) -> io::Result<OwnedHandle> {
+fn ensure_home(path: &str, user: &str) -> io::Result<()> {
+    // Do not treat a dangling directory link as a missing home.
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => return Ok(()),
+        Err(err) => match err.raw_os_error().map(|code| code as u32) {
+            Some(ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND) => {}
+            _ => return Err(err),
+        },
+    }
+    std::fs::create_dir_all(Path::new(path).parent().ok_or_else(invalid_path)?)?;
+
+    // Match Go CreateHome: a protected DACL with inheritable full access for this SID only.
+    let name = wide(path.trim_end_matches('\\'))?;
+    let sddl = wide(&format!("O:{user}D:P(A;OICI;FA;;;{user})"))?;
+    let mut descriptor = null_mut();
+    let ok = unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.as_ptr(),
+            SDDL_REVISION_1,
+            &mut descriptor,
+            null_mut(),
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let attributes = SECURITY_ATTRIBUTES {
+        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: descriptor,
+        bInheritHandle: 0,
+    };
+    // Capture the error before freeing the descriptor. A concurrent creator may win.
+    let failed = unsafe { CreateDirectoryW(name.as_ptr(), &attributes) } == 0;
+    let error = failed.then(io::Error::last_os_error);
+    unsafe { LocalFree(descriptor) };
+    match error {
+        Some(err) if err.raw_os_error() != Some(ERROR_ALREADY_EXISTS as i32) => Err(err),
+        _ => Ok(()),
+    }
+}
+
+fn open_directory(path: &str, create_for: Option<&str>) -> io::Result<OwnedHandle> {
     validate(path)?;
+    if let Some(user) = create_for {
+        ensure_home(path, user)?;
+    }
     let handle = open_existing(
         &wide(path)?,
         FILE_READ_ATTRIBUTES,

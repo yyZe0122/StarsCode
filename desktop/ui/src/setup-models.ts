@@ -1,0 +1,240 @@
+import { preset_models_discover } from "./bridge";
+import { localModels, officialProducts, presets, type OfficialProduct } from "./model-presets";
+import { modelLabel, officialRows } from "./official-list";
+import { discoverySummary, inspectionProblem } from "./provider-inspection";
+import { element } from "./turn";
+import type { Negotiated, OfficialModel, PresetId } from "./types";
+
+export function validSecret(value: string) {
+  return value !== "" && value.trim() === value && !/[\p{Cc}\u2028\u2029]/u.test(value)
+    && !/^\{(?:file|env):.*\}$/.test(value);
+}
+
+export function setupModels(
+  form: HTMLFormElement, connection: () => Negotiated | undefined, changed: () => void,
+) {
+  const password = form.querySelector<HTMLInputElement>("#setup-password")!;
+  const choices = form.querySelector<HTMLSelectElement>("#setup-models")!;
+  const manual = new Option("手填模型名…", "");
+  const field = form.querySelector<HTMLInputElement>("#setup-model")!;
+  const list = form.querySelector<HTMLElement>("#setup-live-models")!;
+  const title = form.querySelector<HTMLElement>("#setup-manual-title")!;
+  const hint = form.querySelector<HTMLElement>("#setup-source")!;
+  const status = form.querySelector<HTMLElement>("#setup-discovery")!;
+  const retry = form.querySelector<HTMLButtonElement>("#setup-retry")!;
+  const cancel = form.querySelector<HTMLButtonElement>("#setup-cancel")!;
+  let product: PresetId | OfficialProduct | undefined;
+  let preset: PresetId | undefined;
+  let pending: AbortController | undefined;
+  let attempted = false;
+
+  const efforts = new Map<string, string>();
+  const radios = new Map<string, HTMLInputElement>();
+  const manualEntry = () => !list.hidden || choices.selectedOptions[0] === manual;
+  function sync() {
+    field.closest("label")!.hidden = !manualEntry();
+    choices.setCustomValidity("");
+    changed();
+  }
+  choices.onchange = () => {
+    sync();
+    if (manualEntry()) field.focus();
+  };
+  field.oninput = () => {
+    if (!list.hidden) {
+      for (const [id, radio] of radios) radio.checked = id === field.value;
+    }
+    changed();
+  };
+
+  function official(models: OfficialModel[], switched = false) {
+    if (switched) efforts.clear();
+    if (list.hidden || !product) return;
+    const items = new Map(models.map(model => [model.id, model]));
+    const entries = new Map(items);
+    for (const id of [...efforts.keys(), ...localModels(product)]) {
+      if (!entries.has(id)) entries.set(id, { id });
+    }
+    radios.clear();
+    const select = (id: string) => {
+      radios.get(id)!.checked = true;
+      field.value = id;
+      field.setCustomValidity("");
+      changed();
+    };
+    list.replaceChildren(...officialRows({
+      driver: product, models: entries.values(), efforts,
+      row(model) {
+        const radio = element("input");
+        radio.type = "radio";
+        radio.name = "setup-choice";
+        radio.checked = field.value === model.id;
+        radio.oninput = () => select(model.id);
+        radios.set(model.id, radio);
+        return modelLabel(model, radio, items.has(model.id) ? "程序返回" : efforts.has(model.id) ? "草稿" : "离线建议");
+      },
+      change(id, effort) {
+        if (effort) efforts.set(id, effort);
+        else efforts.delete(id);
+        select(id);
+      },
+    }));
+  }
+
+  function populate(ids: readonly string[], reset = false) {
+    if (!list.hidden) return;
+    const previous = reset ? "" : choices.value;
+    const handwritten = !reset && manualEntry();
+    const local = product ? localModels(product) : [];
+    const official = product && Object.hasOwn(officialProducts, product);
+    const source = official ? "官方 CLI 文档示例" : "内置目录";
+    choices.replaceChildren(new Option("请选择模型", ""));
+    function group(title: string, values: readonly string[]) {
+      if (!values.length) return;
+      const node = element("optgroup");
+      node.label = title;
+      for (const id of values) node.append(new Option(id, id));
+      choices.append(node);
+    }
+    group("远端账号列表", ids);
+    group("离线建议 · " + source, local.filter(id => !ids.includes(id)));
+    choices.add(manual);
+    choices.value = previous;
+    if (handwritten || choices.selectedIndex < 0 || choices.length === 2) {
+      if (previous) field.value = previous;
+      manual.selected = true;
+    }
+    hint.textContent = official ? "离线建议来自官方文档，不代表账号权限。"
+      : local.length ? "离线建议来自内置目录。列表不代表账号权限、模型能力或限额。" : "";
+    sync();
+  }
+
+  function invalidate() {
+    pending?.abort();
+    pending = undefined;
+    attempted = false;
+    retry.hidden = cancel.hidden = true;
+    status.textContent = "";
+    status.classList.remove("warning");
+    password.setCustomValidity("");
+  }
+
+  function reset(next?: PresetId | OfficialProduct, automatic?: PresetId) {
+    invalidate();
+    password.value = field.value = "";
+    product = next;
+    preset = automatic;
+    efforts.clear();
+    radios.clear();
+    list.replaceChildren();
+    list.hidden = next !== "codex" && next !== "claude" && next !== "antigravity";
+    choices.closest("label")!.hidden = !list.hidden;
+    title.textContent = list.hidden ? "手填模型名" : "模型 ID · 可手填";
+    if (!list.hidden) {
+      choices.replaceChildren();
+      hint.textContent = "选择一项或手填。离线建议来自官方文档，实际权限以运行时为准。";
+      official([]);
+      sync();
+      return;
+    }
+    populate([], true);
+  }
+  function clear() {
+    invalidate();
+    password.value = "";
+    populate([]);
+  }
+
+  async function discover() {
+    const ack = connection();
+    if (!ack || !preset || pending || attempted || !password.value || !form.isConnected || form.hidden || document.hidden) return;
+    if (!validSecret(password.value)) {
+      password.setCustomValidity("请输入单行密钥，不含首尾空白、控制字符或引用。");
+      password.reportValidity();
+      return;
+    }
+    attempted = true;
+    if (!ack.capabilities.includes("preset_models_discover")) {
+      status.textContent = "本次连接不支持保存前查询，可选离线建议。";
+      return;
+    }
+    const controller = new AbortController();
+    pending = controller;
+    const current = () => pending === controller && connection() === ack && !document.hidden && !form.hidden && form.isConnected;
+    retry.hidden = true;
+    cancel.hidden = false;
+    status.classList.remove("warning");
+    status.textContent = "正在从 " + presets[preset].baseURL + " 获取账号模型…";
+    try {
+      const report = await preset_models_discover({ ack, current, signal: controller.signal,
+        params: { preset_id: preset, api_key: password.value, timeout_ms: 5000 } });
+      if (!current()) return;
+      status.textContent = "远端账号 · " + discoverySummary(report);
+      populate(report.ids);
+    } catch (error) {
+      if (!current()) return;
+      status.classList.add("warning");
+      status.textContent = inspectionProblem(error) + "。可选离线建议。";
+    } finally {
+      if (current()) {
+        pending = undefined;
+        retry.hidden = false;
+        cancel.hidden = true;
+      }
+    }
+  }
+  password.oninput = () => {
+    if (attempted) {
+      invalidate();
+      populate([]);
+    }
+    password.setCustomValidity("");
+    changed();
+  };
+  password.onpaste = password.ondrop = (event: ClipboardEvent | DragEvent) => {
+    const data = "clipboardData" in event ? event.clipboardData : event.dataTransfer;
+    const text = data?.getData("text/plain");
+    if (text && !/[\r\n\0]/.test(text)) return;
+    event.preventDefault();
+    clear();
+    password.setCustomValidity("请重新输入单行密钥。");
+    password.reportValidity();
+  };
+  password.onkeydown = event => {
+    if (event.key !== "Enter" || event.isComposing) return;
+    event.preventDefault();
+    if (!event.repeat && event.isTrusted) void discover();
+  };
+  password.onblur = event => {
+    if (event.isTrusted && event.relatedTarget === choices) void discover();
+  };
+  retry.onclick = event => {
+    if (!event.isTrusted || event.detail > 1 || pending) return;
+    attempted = false;
+    void discover();
+  };
+  function cancelDiscovery() {
+    invalidate();
+    attempted = true;
+    status.textContent = "已取消，可选离线建议。";
+    retry.hidden = false;
+    if (!document.hidden) retry.focus();
+  }
+  cancel.onclick = cancelDiscovery;
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden && pending) cancelDiscovery();
+  });
+  return {
+    password, reset, clear, official, effort: () => efforts.get(field.value),
+    retarget(next?: PresetId) {
+      preset = next;
+      clear();
+    },
+    model() {
+      if (!manualEntry()) return choices.value;
+      return product && Object.hasOwn(officialProducts, product) ? field.value : field.value.trim();
+    },
+    modelInput: () => manualEntry() ? field : choices,
+    stop: invalidate,
+  };
+}

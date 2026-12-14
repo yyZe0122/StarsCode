@@ -1,0 +1,20 @@
+.official-fold {
+  min-width: 0;
+  font-size: 0.8125rem;
+  overflow-wrap: anywhere;
+}
+#settings-body .official-fold { margin-top: 0; }
+.official-fold > summary { padding: 0.5rem; color: var(--accent); }
+.official-fold[open] { background: var(--surface); border-radius: 0.5rem; }
+.official-fold[open] > :not(summary) { margin-inline: 0.5rem; }
+.model-list .official-fold[open] > button { width: calc(100% - 1rem); }
+.official-card { display: grid; grid-template-columns: minmax(0, 1fr); }
+.official-card .official-fold { margin: -0.25rem 0 0.25rem 1.5rem; }
+.official-card .official-fold summary { font-size: 0.75rem; padding-block: 0.1875rem; }
+.official-card .official-fold[open] { padding-bottom: 0.5rem; }
+.official-card .official-fold p { color: var(--muted); font-size: 0.75rem; }
+#settings-body .official-fold select { width: calc(100% - 1rem); }
+.official-choice small { display: block; font-weight: 400; color: var(--muted); }
+.official-choice:has(:checked) { background: var(--tint); color: var(--accent); }
+.official-choice span { font-size: 0.75rem; text-align: right; }
+.official-models :focus-visible { outline-offset: -2px; }

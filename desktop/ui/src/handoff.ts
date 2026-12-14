@@ -59,7 +59,7 @@ export function createHandoff(session: ThreadSession, panel: HTMLElement, submit
 
   function negotiated() {
     const { connection } = session;
-    if (connection.status === "connected" && connection.negotiated.capabilities.includes("turn_handoff")) {
+    if (!session.workflowTree && connection.status === "connected" && connection.negotiated.capabilities.includes("turn_handoff")) {
       return connection.negotiated;
     }
   }
@@ -94,7 +94,7 @@ export function createHandoff(session: ThreadSession, panel: HTMLElement, submit
 
   function update() {
     const state = session.root?.handoff_state;
-    details.hidden = !session.root;
+    details.hidden = !session.root || session.workflowTree;
     details.disabled = !negotiated();
     const label = state ? `交接详情 · ${states[state]}` : "交接详情";
     if (details.textContent !== label) details.textContent = label;
@@ -104,16 +104,20 @@ export function createHandoff(session: ThreadSession, panel: HTMLElement, submit
   }
 
   function preview(request: HandoffRequest, draft: Draft) {
+    if (draft.attachment || session.deleteBlocked) return;
     const page = open("交接预览");
     if (!page) return;
     const { root, dialog, valid } = page;
-    const { prepare, input } = request;
+    const { prepare, input, drawing } = request;
+    const ack = negotiated();
+    const revision = draft.revision;
     const edits = { ...draft.edits };
     // Every new event replaces the projection view. An edit also has a new
     // identity, even if the user changes a field back to its original value.
-    page.valid = () => valid() && session.root === root && session.caughtUp
-      && !!negotiated()?.capabilities.includes("turn_selection") && !draft.sending && draft.unresolvedAt === undefined
-      && draft.edits.input?.value === input && choices.every((key) => draft.edits[key] === edits[key]);
+    page.valid = () => valid() && session.root === root && session.caughtUp && !draft.attachment && !session.deleteBlocked
+      && negotiated() === ack && !!ack?.capabilities.includes("turn_selection") && !draft.sending && draft.unresolvedAt === undefined
+      && draft.revision === revision && drawing === !!draft.drawing?.enabled && (!drawing || ack.capabilities.includes("media_output"))
+      && draft.edits.input === edits.input && draft.edits.input?.value === input && choices.every((key) => draft.edits[key] === edits[key]);
 
     const info = element("div");
     const label = element("label", "交接正文");
@@ -131,6 +135,7 @@ export function createHandoff(session: ThreadSession, panel: HTMLElement, submit
     actions.append(refresh, confirm);
     dialog.append(element("p", `工作区 ${prepare.workspace}\n树 ID ${root.tree_id}\n上一轮 ID ${root.run_id}`),
       info, label, status, element("h3", "下一轮任务"), element("p", input, "sent"),
+      element("p", drawing ? "本轮绘图已开启。将在目标 Native 模型请求生成一张 WebP 图片。" : "本轮绘图已关闭。"),
       element("p", "确认后将在目标后端新建会话，发送以上交接正文和任务。"), actions);
 
     let prepared: PreparedHandoff | undefined;
@@ -179,7 +184,8 @@ export function createHandoff(session: ThreadSession, panel: HTMLElement, submit
       const { tree_id, ...target } = prepare;
       const { base_seq, body, confirmation_sha256 } = prepared;
       dialog.close();
-      submit({ ...target, input, session_id: tree_id, handoff: { confirmed: true, base_seq, body, confirmation_sha256 } });
+      submit({ ...target, input, session_id: tree_id, ...(drawing ? { output_modality: "image" } : {}),
+        handoff: { confirmed: true, base_seq, body, confirmation_sha256 } });
     };
     void load();
   }

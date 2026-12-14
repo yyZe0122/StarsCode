@@ -1,0 +1,766 @@
+use std::collections::BTreeMap;
+use std::fmt;
+
+use serde::{Deserialize, Deserializer, Serialize, de};
+
+use super::{BridgeError, BridgeResult, CatalogBindings, deserialize_object, present};
+use crate::wire::Fields as WireFields;
+
+// Only omitted fields mean "keep". A present field must have its declared
+// type, including empty strings used by Core to remove specific keys.
+macro_rules! config_object {
+    ($name:ident { $( $(#[$attr:meta])* $field:ident: $ty:ty, )* }
+        optional { $( $opt:ident: $kind:ty => $key:literal, )* }) => {
+        wire_object!(pub struct $name {
+            $( $(#[$attr])* $field: $ty, )*
+            $( #[serde(rename = $key, default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+               $opt: Option<$kind>, )*
+        });
+    };
+}
+
+// Tauri returns deserialization failures to the caller. Neither that error
+// nor Debug should quote any part of a rejected settings request.
+macro_rules! config_request {
+    ($name:ident { $( $(#[$attr:meta])* $field:ident: $ty:ty, )* }) => {
+        #[derive(Clone, Serialize)]
+        pub struct $name {
+            $( $(#[$attr])* pub $field: $ty, )*
+        }
+
+        impl fmt::Debug for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.debug_struct(stringify!($name)).finish_non_exhaustive()
+            }
+        }
+
+        impl<'de> Deserialize<'de> for $name {
+            fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Args { $( $(#[$attr])* $field: $ty, )* }
+                let Args { $($field),* } = deserialize_object(deserializer)
+                    .map_err(|_| <D::Error as de::Error>::custom("invalid configuration parameters"))?;
+                Ok(Self { $($field),* })
+            }
+        }
+    };
+}
+
+config_request!(ConfigGetParams {
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    provider_id: Option<String>,
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    model_key: Option<String>,
+});
+
+config_request!(ConfigInitParams {
+    expected_revision: String,
+    provider: NewProvider,
+    main: String,
+});
+
+wire_object!(
+    pub struct NewProvider {
+        id: String,
+        fields: ProviderFields,
+    }
+);
+
+config_request!(ConfigApplyParams {
+    expected_revision: String,
+    ops: Vec<ConfigOperation>,
+});
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "field", deny_unknown_fields)]
+pub enum CredentialTarget {
+    #[serde(rename = "apiKey")]
+    ApiKey { provider_id: String },
+    #[serde(rename = "headers")]
+    Headers { provider_id: String, header: String },
+}
+
+config_request!(CredentialSetParams {
+    expected_revision: String,
+    #[serde(deserialize_with = "deserialize_object")]
+    target: CredentialTarget,
+    key: String,
+    value: String,
+});
+
+config_request!(CredentialDeleteParams {
+    expected_revision: String,
+    #[serde(deserialize_with = "deserialize_object")]
+    target: CredentialTarget,
+    key: String,
+});
+
+wire_enum!(
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+    pub enum ConfigSlot {
+        Main => "main",
+        Subagent => "subagent",
+        Compact => "compact",
+        Web => "web",
+    }
+);
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", try_from = "WireFields")]
+pub enum ConfigOperation {
+    PutProvider {
+        provider_id: String,
+        fields: ProviderFields,
+    },
+    DeleteProvider {
+        provider_id: String,
+    },
+    PutModel {
+        provider_id: String,
+        model_key: String,
+        fields: ModelFields,
+    },
+    DeleteModel {
+        provider_id: String,
+        model_key: String,
+    },
+    SetBinding {
+        slot: ConfigSlot,
+        #[serde(rename = "ref")]
+        reference: String,
+    },
+}
+
+// Select the exact object shape before decoding fields. In particular, a
+// decimal temperature must reach the f64 decoder without untyped buffering.
+impl TryFrom<WireFields> for ConfigOperation {
+    type Error = BridgeError;
+
+    fn try_from(mut args: WireFields) -> BridgeResult<Self> {
+        let op = match args.take::<String>("op")?.as_str() {
+            "put_provider" => Self::PutProvider {
+                provider_id: args.take("provider_id")?,
+                fields: args.take("fields")?,
+            },
+            "delete_provider" => Self::DeleteProvider {
+                provider_id: args.take("provider_id")?,
+            },
+            "put_model" => Self::PutModel {
+                provider_id: args.take("provider_id")?,
+                model_key: args.take("model_key")?,
+                fields: args.take("fields")?,
+            },
+            "delete_model" => Self::DeleteModel {
+                provider_id: args.take("provider_id")?,
+                model_key: args.take("model_key")?,
+            },
+            "set_binding" => Self::SetBinding {
+                slot: args.take("slot")?,
+                reference: args.take("ref")?,
+            },
+            _ => return Err(BridgeError::invalid("unknown configuration operation")),
+        };
+        args.finish()?;
+        Ok(op)
+    }
+}
+
+wire_enum!(
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+    pub enum OfficialDriver {
+        Codex => "codex",
+        Claude => "claude",
+        Acp => "acp",
+        Antigravity => "antigravity",
+    }
+);
+
+wire_enum!(
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+    pub enum AuthMode {
+        Local => "local",
+        Isolated => "isolated",
+    }
+);
+
+config_object!(ProviderFields {} optional {
+    driver: OfficialDriver => "driver",
+    auth_mode: AuthMode => "auth_mode",
+    model_ids: Vec<String> => "model_ids",
+    model_efforts: BTreeMap<String, String> => "model_efforts",
+    executable: String => "executable",
+    acp_profile: String => "acp_profile",
+    env: ProviderLocale => "env",
+    provider_type: String => "type",
+    protocol: String => "protocol",
+    options: OptionsFields => "options",
+    models: BTreeMap<String, ModelFields> => "models",
+});
+
+config_object!(ProviderLocale {} optional {
+    lang: String => "LANG",
+    lc_all: String => "LC_ALL",
+});
+
+config_object!(OptionsFields {} optional {
+    base_url: String => "baseURL",
+    completion_path: String => "completionPath",
+    response_format: String => "responseFormat",
+    anthropic_version: String => "anthropicVersion",
+    api_key: CredentialRef => "apiKey",
+    headers: BTreeMap<String, CredentialRef> => "headers",
+});
+
+config_object!(ModelFields {} optional {
+    name: String => "name",
+    id: String => "id",
+    response_format: String => "responseFormat",
+    temperature: f64 => "temperature",
+    max_tokens: i64 => "maxTokens",
+    context_window: i64 => "contextWindow",
+    limit: ModelLimit => "limit",
+    reasoning_effort: String => "reasoningEffort",
+    native_compaction: bool => "nativeCompaction",
+    image_input: bool => "imageInput",
+    image_output: bool => "imageOutput",
+    video_input: bool => "videoInput",
+});
+
+config_object!(ModelLimit {} optional {
+    context: i64 => "context",
+    output: i64 => "output",
+});
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(try_from = "String")]
+pub struct CredentialRef(String);
+
+fn env_key(key: &str) -> bool {
+    let mut bytes = key.bytes();
+    bytes
+        .next()
+        .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+impl TryFrom<String> for CredentialRef {
+    type Error = BridgeError;
+
+    fn try_from(value: String) -> BridgeResult<Self> {
+        if value.is_empty()
+            || value
+                .strip_prefix("{env:")
+                .and_then(|s| s.strip_suffix('}'))
+                .is_some_and(env_key)
+        {
+            return Ok(Self(value));
+        }
+        Err(BridgeError::invalid(
+            "expected an environment reference or empty string",
+        ))
+    }
+}
+
+wire_enum!(
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+    pub enum ConfigState {
+        Missing => "missing",
+        Editable => "editable",
+        Invalid => "invalid",
+    }
+);
+
+wire_enum!(
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+    pub enum ConfigFile {
+        Base => "agent.json",
+        Local => "agent.local.json",
+    }
+);
+
+config_object!(ConfigView {
+    state: ConfigState,
+    main: String,
+    // Core explicitly emits null even before initialization or first load.
+    #[serde(deserialize_with = "Option::deserialize")]
+    active_file: Option<ConfigFile>,
+    saved_revision: String,
+    #[serde(deserialize_with = "Option::deserialize")]
+    runtime_revision: Option<String>,
+    restart_required: bool,
+} optional {
+    models: CatalogBindings => "models",
+    provider: ProviderView => "provider",
+    model: ModelFields => "model",
+    diagnostic: ConfigDiagnostic => "diagnostic",
+});
+
+config_object!(ProviderView {
+    id: String,
+} optional {
+    driver: OfficialDriver => "driver",
+    auth_mode: AuthMode => "auth_mode",
+    model_ids: Vec<String> => "model_ids",
+    model_efforts: BTreeMap<String, String> => "model_efforts",
+    executable: String => "executable",
+    acp_profile: String => "acp_profile",
+    env: ProviderLocale => "env",
+    provider_type: String => "type",
+    protocol: String => "protocol",
+    options: OptionsView => "options",
+});
+
+config_object!(OptionsView {
+    #[serde(rename = "baseURL")]
+    base_url: String,
+    url_redacted: bool,
+    #[serde(rename = "apiKey")]
+    api_key: CredentialView,
+} optional {
+    completion_path: String => "completionPath",
+    response_format: String => "responseFormat",
+    anthropic_version: String => "anthropicVersion",
+    headers: BTreeMap<String, CredentialView> => "headers",
+});
+
+wire_enum!(
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+    pub enum CredentialSource {
+        None => "none",
+        Env => "env",
+        File => "file",
+        Literal => "literal",
+    }
+);
+
+config_object!(CredentialView {
+    source: CredentialSource,
+    local_set: bool,
+    process_override: bool,
+} optional {
+    key: String => "key",
+});
+
+config_object!(ConfigDiagnostic {
+    file: String,
+    code: String,
+} optional {
+    offset: i64 => "offset",
+});
+
+wire_object!(
+    pub struct ConfigWriteReceipt {
+        saved_revision: String,
+        restart_required: bool,
+    }
+);
+
+// Error frames have no method. Include shared Core failures that can also
+// serve as a management write receipt.
+pub(crate) fn config_receipt_error(code: &str) -> bool {
+    matches!(
+        code,
+        "config_conflict"
+            | "config_exists"
+            | "config_invalid"
+            | "config_in_use"
+            | "config_io_error"
+            | "config_unsafe"
+            | "credential_invalid"
+            | "credential_in_use"
+            | "core_closing"
+            | "unsupported_command"
+            | "instance_changed"
+            | "protocol_error"
+            | "invalid_result"
+            | "receipt_too_large"
+            | "request_id_conflict"
+            | "idempotency_full"
+            | "command_failed"
+    )
+}
+
+impl ConfigGetParams {
+    pub(crate) fn validate(&self) -> BridgeResult<()> {
+        if self.provider_id.as_deref() == Some("")
+            || self
+                .model_key
+                .as_ref()
+                .is_some_and(|key| key.is_empty() || self.provider_id.is_none())
+        {
+            return Err(BridgeError::invalid("invalid configuration selection"));
+        }
+        Ok(())
+    }
+}
+
+fn selection(value: &str) -> bool {
+    !value.is_empty() && value.trim() == value
+}
+
+fn provider_id(id: &str) -> bool {
+    selection(id) && !id.contains(['/', '\0', '\r', '\n'])
+}
+
+fn model_provider(reference: &str) -> Option<&str> {
+    let (id, model) = reference.split_once('/')?;
+    (provider_id(id) && selection(model)).then_some(id)
+}
+
+impl ConfigInitParams {
+    pub(crate) fn validate(&self) -> BridgeResult<()> {
+        if self.expected_revision.is_empty()
+            || model_provider(&self.main) != Some(self.provider.id.as_str())
+            || !self.provider.fields.valid(false)
+        {
+            return Err(BridgeError::invalid("invalid configuration initialization"));
+        }
+        Ok(())
+    }
+}
+
+impl ConfigApplyParams {
+    pub(crate) fn validate(&self) -> BridgeResult<()> {
+        if self.expected_revision.is_empty()
+            || self.ops.is_empty()
+            || !self.ops.iter().all(ConfigOperation::valid)
+        {
+            return Err(BridgeError::invalid("invalid configuration edit"));
+        }
+        Ok(())
+    }
+}
+
+impl CredentialTarget {
+    fn validate(&self, revision: &str, key: &str) -> BridgeResult<()> {
+        let valid = match self {
+            Self::ApiKey { provider_id: id } => provider_id(id),
+            Self::Headers {
+                provider_id: id,
+                header,
+            } => provider_id(id) && header_name(header),
+        };
+        if revision.is_empty() || !env_key(key) || !valid {
+            return Err(BridgeError::invalid("invalid credential target"));
+        }
+        Ok(())
+    }
+}
+
+impl CredentialSetParams {
+    pub(crate) fn validate(&self) -> BridgeResult<()> {
+        self.target.validate(&self.expected_revision, &self.key)?;
+        if !selection(&self.value) || self.value.contains(['\0', '\r', '\n']) {
+            return Err(BridgeError::invalid("invalid credential value"));
+        }
+        Ok(())
+    }
+}
+
+impl CredentialDeleteParams {
+    pub(crate) fn validate(&self) -> BridgeResult<()> {
+        self.target.validate(&self.expected_revision, &self.key)
+    }
+}
+
+impl ConfigOperation {
+    fn valid(&self) -> bool {
+        match self {
+            Self::PutProvider {
+                provider_id: id,
+                fields,
+            } => provider_id(id) && fields.valid(true),
+            Self::DeleteProvider { provider_id: id } => provider_id(id),
+            Self::PutModel {
+                provider_id: id,
+                model_key,
+                fields,
+            } => provider_id(id) && selection(model_key) && fields.valid(),
+            Self::DeleteModel {
+                provider_id: id,
+                model_key,
+            } => provider_id(id) && selection(model_key),
+            Self::SetBinding { slot, reference } => {
+                (*slot != ConfigSlot::Main && reference.is_empty())
+                    || model_provider(reference).is_some()
+            }
+        }
+    }
+}
+
+fn header_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+.^_`|~-".contains(&b))
+}
+
+// Never send or display a URL containing userinfo, a query value, a
+// fragment or a file reference. Core owns URL parsing and final validation.
+fn public_url(raw: &str) -> bool {
+    let path = raw.strip_suffix('#').unwrap_or(raw);
+    let path = path.strip_suffix('?').unwrap_or(path);
+    if path.contains(['?', '#']) || path.contains("{file:") {
+        return false;
+    }
+    let path = match path.split_once(':') {
+        Some((prefix, rest)) if !prefix.contains('/') => {
+            if !rest.is_empty() && !rest.starts_with('/') {
+                return false;
+            }
+            rest
+        }
+        _ => path,
+    };
+    path.strip_prefix("//")
+        .is_none_or(|rest| !rest.split('/').next().unwrap().contains('@'))
+}
+
+fn no_file(fields: &[&Option<String>]) -> bool {
+    fields
+        .iter()
+        .all(|s| s.as_ref().is_none_or(|s| !s.contains("{file:")))
+}
+
+fn valid_raw_id(id: &str) -> bool {
+    selection(id)
+        && !id.chars().any(char::is_control)
+        && !id.contains(['\\', '{', '}'])
+        && !id.contains(":/")
+        && !id.starts_with('/')
+        && !id.split('/').any(|part| part == "..")
+}
+
+fn valid_official_models(
+    driver: Option<OfficialDriver>,
+    ids: Option<&[String]>,
+    efforts: Option<&BTreeMap<String, String>>,
+    patch: bool,
+) -> bool {
+    if !patch && driver.is_none() && (ids.is_some() || efforts.is_some()) {
+        return false;
+    }
+    let mut seen = std::collections::HashSet::new();
+    if let Some(ids) = ids {
+        if ids.len() > 128 || !ids.iter().all(|id| valid_raw_id(id) && seen.insert(id)) {
+            return false;
+        }
+    }
+    let Some(efforts) = efforts else {
+        return true;
+    };
+    !matches!(
+        driver,
+        Some(OfficialDriver::Acp | OfficialDriver::Antigravity)
+    ) && efforts.len() <= 128
+        && efforts.iter().all(|(id, effort)| {
+            // Only a patch may inherit the saved list or product from Core.
+            (seen.contains(id) || patch && ids.is_none() && valid_raw_id(id))
+                && match effort.as_str() {
+                    "low" | "medium" | "high" | "xhigh" | "max" => true,
+                    "none" | "minimal" | "ultra" | "persistent" => {
+                        driver != Some(OfficialDriver::Claude)
+                    }
+                    _ => false,
+                }
+        })
+}
+
+impl ProviderFields {
+    pub(crate) fn uses_official_auth(&self) -> bool {
+        self.auth_mode.is_some()
+            || self.model_ids.is_some()
+            || self.model_efforts.is_some()
+            || self.driver == Some(OfficialDriver::Antigravity)
+    }
+
+    fn valid(&self, patch: bool) -> bool {
+        let official = self.driver.is_some()
+            || self.uses_official_auth()
+            || self.executable.is_some()
+            || self.acp_profile.is_some()
+            || self.env.is_some();
+        let http = self.provider_type.is_some()
+            || self.protocol.is_some()
+            || self.options.is_some()
+            || self.models.is_some();
+        !(official && http)
+            && valid_official_models(
+                self.driver,
+                self.model_ids.as_deref(),
+                self.model_efforts.as_ref(),
+                patch,
+            )
+            && (self.driver != Some(OfficialDriver::Antigravity)
+                || self.auth_mode != Some(AuthMode::Isolated)
+                    && self.acp_profile.as_deref().is_none_or(str::is_empty))
+            && no_file(&[
+                &self.executable,
+                &self.acp_profile,
+                &self.provider_type,
+                &self.protocol,
+            ])
+            && self.env.as_ref().is_none_or(ProviderLocale::valid)
+            && self.options.as_ref().is_none_or(OptionsFields::valid)
+            && self.models.as_ref().is_none_or(|models| {
+                models
+                    .iter()
+                    .all(|(key, model)| selection(key) && model.valid())
+            })
+    }
+}
+
+impl ProviderLocale {
+    fn valid(&self) -> bool {
+        let locale = |value: &str, reference: &str| {
+            value == reference
+                || !value.contains('\0') && !value.contains("{file:") && !value.contains("{env:")
+        };
+        self.lang.as_ref().is_none_or(|s| locale(s, "{env:LANG}"))
+            && self
+                .lc_all
+                .as_ref()
+                .is_none_or(|s| locale(s, "{env:LC_ALL}"))
+    }
+}
+
+impl OptionsFields {
+    fn valid(&self) -> bool {
+        self.base_url.as_deref().is_none_or(public_url)
+            && self.completion_path.as_deref().is_none_or(public_url)
+            && no_file(&[&self.response_format, &self.anthropic_version])
+            && self.headers.as_ref().is_none_or(|headers| {
+                let mut seen = std::collections::HashSet::new();
+                headers.iter().all(|(name, value)| {
+                    header_name(name)
+                        && (value.0.is_empty() || seen.insert(name.to_ascii_lowercase()))
+                })
+            })
+    }
+}
+
+impl ModelFields {
+    fn valid(&self) -> bool {
+        no_file(&[
+            &self.name,
+            &self.id,
+            &self.response_format,
+            &self.reasoning_effort,
+        ]) && self.temperature.is_none_or(f64::is_finite)
+    }
+}
+
+impl ConfigView {
+    pub(crate) fn matches(&self, params: &ConfigGetParams) -> bool {
+        // A missing provider or model is a valid result. Model.id is a wire
+        // override, not the selected catalog key.
+        self.provider
+            .as_ref()
+            .is_none_or(|p| params.provider_id.as_ref() == Some(&p.id))
+            && (self.model.is_none() || params.model_key.is_some())
+    }
+
+    pub(crate) fn validate(&self) -> BridgeResult<()> {
+        let state_valid = match self.state {
+            ConfigState::Missing => {
+                self.active_file.is_none()
+                    && self.main.is_empty()
+                    && self.models.is_none()
+                    && self.provider.is_none()
+                    && self.diagnostic.is_none()
+            }
+            ConfigState::Editable => {
+                self.active_file.is_some()
+                    && model_provider(&self.main).is_some()
+                    && self.diagnostic.is_none()
+            }
+            ConfigState::Invalid => self
+                .active_file
+                .zip(self.diagnostic.as_ref())
+                .is_some_and(|(file, diagnostic)| diagnostic.valid(file)),
+        };
+        if !state_valid
+            || self.saved_revision.is_empty()
+            || self.runtime_revision.as_deref() == Some("")
+            || self.restart_required
+                != self
+                    .runtime_revision
+                    .as_ref()
+                    .is_some_and(|r| r != &self.saved_revision)
+            || self.provider.as_ref().is_some_and(|p| !p.valid())
+            || self.model.is_some() && !self.provider.as_ref().is_some_and(|p| p.options.is_some())
+        {
+            return Err(BridgeError::protocol("invalid configuration view"));
+        }
+        Ok(())
+    }
+}
+
+impl ConfigDiagnostic {
+    fn valid(&self, active: ConfigFile) -> bool {
+        if self.code == "invalid_env" {
+            return self.file == "env";
+        }
+        let name = match active {
+            ConfigFile::Base => "agent.json",
+            ConfigFile::Local => "agent.local.json",
+        };
+        self.file == name
+            && matches!(
+                self.code.as_str(),
+                "invalid_fields" | "invalid_json" | "duplicate_key"
+            )
+            && self.offset.is_none_or(|n| n > 0)
+    }
+}
+
+impl ProviderView {
+    fn valid(&self) -> bool {
+        match (self.driver, &self.options) {
+            (Some(driver), None) => {
+                self.provider_type.is_none()
+                    && self.protocol.is_none()
+                    && self.executable.is_some()
+                    && valid_official_models(
+                        self.driver,
+                        self.model_ids.as_deref(),
+                        self.model_efforts.as_ref(),
+                        false,
+                    )
+                    && (driver != OfficialDriver::Antigravity
+                        || self.auth_mode != Some(AuthMode::Isolated))
+                    && self.env.as_ref().is_none_or(ProviderLocale::valid)
+                    && self
+                        .acp_profile
+                        .as_ref()
+                        .is_none_or(|p| driver == OfficialDriver::Acp && p == "kimi-code")
+            }
+            (None, Some(opts)) => {
+                self.executable.is_none()
+                    && self.auth_mode.is_none()
+                    && self.model_ids.is_none()
+                    && self.model_efforts.is_none()
+                    && self.env.is_none()
+                    && self.acp_profile.is_none()
+                    && public_url(&opts.base_url)
+                    && opts.completion_path.as_deref().is_none_or(public_url)
+                    && opts.api_key.valid()
+                    && opts
+                        .headers
+                        .as_ref()
+                        .is_none_or(|h| h.iter().all(|(name, v)| header_name(name) && v.valid()))
+            }
+            _ => false,
+        }
+    }
+}
+
+impl CredentialView {
+    fn valid(&self) -> bool {
+        match &self.key {
+            Some(key) => self.source == CredentialSource::Env && env_key(key),
+            None => !self.local_set && !self.process_override,
+        }
+    }
+}

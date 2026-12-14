@@ -1,7 +1,23 @@
 import { root_history } from "./bridge";
-import type { RootHistoryPage, RootHistoryParams, RootHistoryRecord, RootView, Sequence, TreeEvent } from "./types";
+import { candidateRows, checkCandidatePages } from "./candidate-notice";
+import { element } from "./turn";
+import type {
+  ConnectionState, ModelFallback, RootHistoryPage, RootHistoryParams, RootHistoryRecord, RootView, RootViewParams, Sequence, TreeEvent,
+} from "./types";
 
 export type Direction = "first" | "older" | "newer";
+export type RunStart = Extract<RootHistoryRecord, { type: "run.started" }>;
+export type RunFinish = Extract<RootHistoryRecord, { type: "run.finished" }>;
+
+export function mediaHistory(connection: ConnectionState) {
+  if (connection.status === "connected" && connection.negotiated.capabilities.includes("root_history")
+    && connection.negotiated.capabilities.includes("media_read")) return connection.negotiated;
+}
+
+export function hasInputHistory(connection: ConnectionState) {
+  return connection.status === "connected" && connection.negotiated.capabilities.includes("root_history")
+    && connection.negotiated.capabilities.includes("task_history");
+}
 
 // Each window has a fixed head, even as the subscription advances to later runs.
 export class HistoryWindow {
@@ -12,8 +28,10 @@ export class HistoryWindow {
 
   constructor(readonly base: Pick<RootHistoryParams, "workspace" | "tree_id" | "head_seq" | "run_id">) {}
 
-  async read(direction: Direction) {
+  async read(direction: Direction, includeInput: boolean, includeMedia = false) {
     const params: RootHistoryParams = { ...this.base };
+    if (includeInput) params.include_input = true;
+    if (includeMedia) params.include_media = true;
     if (direction === "older") params.before_seq = this.pages[0].next_before_seq!;
     if (direction === "newer") params.after_seq = this.pages.at(-1)!.next_after_seq!;
     const page = await root_history({ params });
@@ -21,6 +39,9 @@ export class HistoryWindow {
     // The bridge validates each page internally. Also require contiguous
     // physical ranges here, including pages with no visible records.
     if (page.tree_id !== params.tree_id || page.head_seq !== params.head_seq || page.run_id !== params.run_id
+      || page.records.some(row => row.type === "run.started" && (includeInput ? row.input?.kind !== "user" : !!row.input))
+      || page.records.some(row => row.media && (!includeMedia || row.type !== "run.finished"
+        || row.state !== "completed" || row.media.tree_id !== params.tree_id || row.media.mime !== "image/webp"))
       || (first && last && (
         (params.before_seq && BigInt(last) + 1n !== BigInt(params.before_seq))
         || (params.after_seq && BigInt(first) !== BigInt(params.after_seq) + 1n)
@@ -36,6 +57,10 @@ export class HistoryWindow {
   }
 
   insert(direction: Direction, page: RootHistoryPage) {
+    if (page.next_before_seq && this.pages.length) {
+      const joined = direction === "older" ? [page, ...this.pages] : [...this.pages, page];
+      checkCandidatePages(joined[0].next_before_seq!, joined.flatMap(p => candidateRows(p.records)));
+    }
     this.ready = true;
     if (direction === "newer") this.newer = page.has_more;
     else this.older = page.has_more;
@@ -56,18 +81,52 @@ export class HistoryWindow {
   }
 }
 
+// At this run's admission head, the selected run covers exactly one row.
+// This query has its own head and never updates the browsing window.
+export async function readStartInput({ workspace, tree_id }: RootViewParams, { run_id, seq }: RunStart) {
+  const start = new HistoryWindow({ workspace, tree_id, head_seq: seq, run_id });
+  const page = await start.read("first", true);
+  const [row] = page.records;
+  if (page.records.length !== 1 || page.has_more || page.next_before_seq !== seq || page.next_after_seq !== seq
+    || row.type !== "run.started" || row.seq !== seq || row.run_id !== run_id || !row.input) {
+    throw new Error("未能核实本轮输入。");
+  }
+  return row.input;
+}
+
+// Live events never disclose references. Ask for exactly the committed
+// physical finish row, without moving either paging or subscription cursors.
+export async function readFinishMedia({ workspace, tree_id }: RootViewParams, { run_id, seq }: RunFinish) {
+  const page = await root_history({ params: {
+    workspace, tree_id, run_id, head_seq: seq, after_seq: (BigInt(seq) - 1n).toString(), include_media: true,
+  } });
+  const [row] = page.records;
+  if (page.tree_id !== tree_id || page.run_id !== run_id || page.head_seq !== seq || page.has_more
+    || page.next_before_seq !== seq || page.next_after_seq !== seq || page.records.length !== 1
+    || row.type !== "run.finished" || row.seq !== seq || row.run_id !== run_id || row.state !== "completed"
+    || (row.media && (row.media.tree_id !== tree_id || row.media.mime !== "image/webp"))) {
+    throw new Error("未能核实本轮产物。");
+  }
+  return row.media;
+}
+
 // ThreadProjection has already checked the run and its lifecycle. Read only
 // fields also present in the ordinary root_history projection.
-export function rootRecord({ seq, at, type, payload }: TreeEvent, root: RootView): RootHistoryRecord | undefined {
-  if (type !== "run.started" && type !== "run.finished" && type !== "driver.event") return;
-  const { run_id, event } = payload as {
+export function rootRecord({ seq, at, type, payload, candidate }: TreeEvent, root: RootView): RootHistoryRecord | undefined {
+  if (type !== "run.started" && type !== "run.finished" && type !== "candidate.switched" && type !== "driver.event") return;
+  const { run_id, task_id, event } = payload as {
     run_id: string;
+    task_id?: string;
     event: { task_id?: string; type: string; tool?: string; text?: string };
   };
   if (run_id !== root.run_id) return;
   const base = { seq, at, run_id };
-  if (type === "run.started") return { ...base, type };
-  if (type === "run.finished") return { ...base, type, state: root.state };
+  if (type === "run.started") return { ...base, type, ...(candidate && { candidate }) };
+  if (type === "run.finished") return { ...base, type, state: root.state, ...(candidate && { candidate }) };
+  if (type === "candidate.switched") {
+    if (task_id === root.tree_id && candidate) return { ...base, type, candidate };
+    return;
+  }
   if (event.task_id && event.task_id !== root.tree_id) return;
   const { tool = "", text = "" } = event;
   switch (event.type) {
@@ -77,11 +136,31 @@ export function rootRecord({ seq, at, type, payload }: TreeEvent, root: RootView
       return;
     case "assistant_end":
       return { ...base, type: event.type };
+    case "model_fallback":
+      if (root.selection.driver !== "claude" || (text !== "session" && text !== "local")
+        || Object.keys(event).some(key => key !== "type" && key !== "text" && key !== "task_id")) return;
+      return { ...base, type: event.type, text };
     case "tool_start":
     case "tool_progress":
     case "tool_end":
       return { ...base, type: event.type, tool, text: tool === "ask_user" ? "" : text };
   }
+}
+
+export function modelFallbackNotice(scope: ModelFallback["text"]) {
+  const notice = element("p", "", "model-fallback");
+  notice.setAttribute("role", "note");
+  notice.append(element("strong", "Claude 官方回退"), scope === "session"
+    ? "主会话使用了备用模型。StarsCode 保留原模型选择。"
+    : "仅局部响应使用了备用模型。StarsCode 保留原模型选择。");
+  return notice;
+}
+
+const encoder = new TextEncoder();
+
+function recordUnits(row: RootHistoryRecord) {
+  return (row.text?.length ?? 0) + (row.tool?.length ?? 0) + (row.input?.text?.length ?? 0)
+    + (row.candidate ? encoder.encode(JSON.stringify(row.candidate)).byteLength : 0);
 }
 
 // Coalesce tiny deltas into bounded text nodes. Keep the first sequence as
@@ -93,18 +172,27 @@ export class LiveTail {
 
   append(record: RootHistoryRecord) {
     const last = this.records.at(-1);
-    this.units += (record.text?.length ?? 0) + (record.tool?.length ?? 0);
+    this.units += recordUnits(record);
     if ((record.type === "delta" || record.type === "thinking") && last?.type === record.type
       && last.run_id === record.run_id && last.text!.length + record.text!.length <= 4096) {
       last.text += record.text!;
     } else {
       this.records.push(record);
     }
+    return this.trim();
+  }
+
+  accountInput(record: RunStart) {
+    this.units += record.input?.text?.length ?? 0;
+    return this.trim();
+  }
+
+  private trim() {
     if (this.records.length <= 512 && this.units <= (1 << 20)) return false;
     // Leave room for more arrivals before the next viewport rebuild.
     while (this.records.length > 1 && (this.records.length > 384 || this.units > 768 * 1024)) {
       const first = this.records.shift()!;
-      this.units -= (first.text?.length ?? 0) + (first.tool?.length ?? 0);
+      this.units -= recordUnits(first);
     }
     this.truncated = true;
     return true;

@@ -1,0 +1,436 @@
+use serde::{Deserialize, Deserializer, Serialize, de};
+
+use super::{
+    BridgeError, BridgeResult, CandidateNotice, CoreId, LineageEntry, Sequence,
+    candidate::{CandidateChain, Stage}, deserialize_object, history_bounds,
+    matches_history_cursors, present, valid_timestamp,
+};
+
+const INLINE_BYTES: usize = 8 << 10;
+const CHUNK_BYTES: usize = 64 << 10;
+const MAX_INPUT_BYTES: usize = 1 << 20;
+
+wire_enum!(
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+    pub enum HistoryInputKind {
+        User => "user",
+        Delegation => "delegation",
+    }
+);
+wire_enum!(
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+    pub enum HistoryInputState {
+        Recorded => "recorded",
+        Truncated => "truncated",
+        Withheld => "withheld",
+        Unrecorded => "unrecorded",
+    }
+);
+wire_object!(
+    pub struct HistoryInput {
+        kind: HistoryInputKind,
+        state: HistoryInputState,
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        text: Option<String>,
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        bytes: Option<usize>,
+    }
+);
+
+impl HistoryInput {
+    pub(super) fn valid_for(&self, kind: HistoryInputKind) -> bool {
+        use HistoryInputState::*;
+        if self.kind != kind || kind == HistoryInputKind::User && self.state == Truncated {
+            return false;
+        }
+        match self.state {
+            Withheld | Unrecorded => self.bytes.is_none() && self.text.is_none(),
+            Recorded | Truncated => match (self.bytes, &self.text) {
+                (Some(bytes), Some(text)) => {
+                    (1..=INLINE_BYTES).contains(&bytes) && text.len() == bytes
+                }
+                (Some(bytes), None) => bytes > INLINE_BYTES && bytes <= MAX_INPUT_BYTES,
+                _ => false,
+            },
+        }
+    }
+}
+
+wire_object!(
+    pub struct TaskHistoryParams {
+        workspace: String,
+        tree_id: CoreId,
+        task_id: CoreId,
+        head_seq: Sequence,
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        admission_seq: Option<Sequence>,
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        before_seq: Option<Sequence>,
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        after_seq: Option<Sequence>,
+    }
+);
+
+impl TaskHistoryParams {
+    pub(crate) fn validate(&self) -> BridgeResult<()> {
+        if self.workspace.is_empty()
+            || self.head_seq == Sequence::ZERO
+            || self
+                .admission_seq
+                .is_some_and(|seq| seq == Sequence::ZERO || seq > self.head_seq)
+            || self.before_seq.is_some() && self.after_seq.is_some()
+            || self
+                .before_seq
+                .or(self.after_seq)
+                .is_some_and(|seq| seq > self.head_seq)
+        {
+            return Err(BridgeError::invalid("invalid task history request"));
+        }
+        Ok(())
+    }
+}
+
+wire_object!(
+    pub struct TaskHistoryPage {
+        tree_id: CoreId,
+        task_id: CoreId,
+        head_seq: Sequence,
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        admission_seq: Option<Sequence>,
+        records: Vec<TaskHistoryRecord>,
+        has_more: bool,
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        next_before_seq: Option<Sequence>,
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        next_after_seq: Option<Sequence>,
+    }
+);
+
+wire_enum!(
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+    pub enum TaskHistoryRecordType {
+        RunStarted => "run.started",
+        RunFinished => "run.finished",
+        TaskAdmitted => "task.admitted",
+        CandidateSwitched => "candidate.switched",
+        ChildAdmitted => "child.admitted",
+        TaskState => "task.state",
+        TaskCancelRequested => "task.cancel_requested",
+        TaskStart => "task_start",
+        TaskEnd => "task_end",
+        Delta => "delta",
+        Thinking => "thinking",
+        AssistantEnd => "assistant_end",
+        ModelFallback => "model_fallback",
+        ToolStart => "tool_start",
+        ToolProgress => "tool_progress",
+        ToolEnd => "tool_end",
+    }
+);
+
+wire_object!(
+    pub struct TaskHistoryRecord {
+        seq: Sequence,
+        at: String,
+        run_id: CoreId,
+        admission_seq: Sequence,
+        #[serde(rename = "type")]
+        record_type: TaskHistoryRecordType,
+        #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+        candidate: Option<CandidateNotice>,
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        input: Option<HistoryInput>,
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        child: Option<LineageEntry>,
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        state: Option<String>,
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        reason: Option<String>,
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        text: Option<String>,
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        tool: Option<String>,
+    }
+);
+
+impl TaskHistoryPage {
+    pub(crate) fn validate(&self) -> BridgeResult<()> {
+        if self
+            .admission_seq
+            .is_some_and(|seq| seq == Sequence::ZERO || seq > self.head_seq)
+        {
+            return Err(BridgeError::protocol("invalid task history admission"));
+        }
+        let Some((first, last)) = history_bounds(
+            self.head_seq,
+            self.next_before_seq,
+            self.next_after_seq,
+            self.has_more,
+            self.records.len(),
+        )?
+        else {
+            return Ok(());
+        };
+        let mut previous: Option<&TaskHistoryRecord> = None;
+        let mut chain = CandidateChain::default();
+        for record in &self.records {
+            if record.seq < first
+                || record.seq > last
+                || valid_timestamp(&record.at).is_none()
+                || record.admission_seq == Sequence::ZERO
+                || record.admission_seq > record.seq
+                || self
+                    .admission_seq
+                    .is_some_and(|seq| seq != record.admission_seq)
+                || previous.is_some_and(|prev| !record.follows(prev))
+                || !record.valid_for(self)
+            {
+                return Err(BridgeError::protocol("invalid task history record"));
+            }
+            if let Some(notice) = &record.candidate {
+                use TaskHistoryRecordType::*;
+                let stage = match record.record_type {
+                    RunStarted | TaskAdmitted => Stage::Initial,
+                    CandidateSwitched => Stage::Switched,
+                    RunFinished | TaskEnd if record.state.as_deref() == Some("failed") => Stage::Exhausted,
+                    _ => return Err(BridgeError::protocol("unexpected task candidate")),
+                };
+                if notice.admission_seq != record.admission_seq
+                    || !chain.accept(&record.run_id, record.seq, notice, stage, self.task_id != self.tree_id, first)
+                {
+                    return Err(BridgeError::protocol("invalid task candidate"));
+                }
+            }
+            previous = Some(record);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn matches(&self, params: &TaskHistoryParams) -> bool {
+        self.tree_id == params.tree_id
+            && self.task_id == params.task_id
+            && self.head_seq == params.head_seq
+            && self.admission_seq == params.admission_seq
+            && matches_history_cursors(
+                self.head_seq,
+                params.before_seq,
+                params.after_seq,
+                self.next_before_seq,
+                self.next_after_seq,
+                self.has_more,
+            )
+    }
+}
+
+impl TaskHistoryRecord {
+    // A page can start inside a call. Only a new admission may switch calls.
+    fn follows(&self, previous: &Self) -> bool {
+        self.seq > previous.seq
+            && (self.seq == self.admission_seq
+                || self.admission_seq == previous.admission_seq && self.run_id == previous.run_id)
+    }
+
+    fn valid_for(&self, page: &TaskHistoryPage) -> bool {
+        use TaskHistoryRecordType::*;
+        let root = page.task_id == page.tree_id;
+        let admission = matches!(self.record_type, RunStarted | TaskAdmitted);
+        let tool = matches!(self.record_type, ToolStart | ToolProgress | ToolEnd);
+        if (self.admission_seq == self.seq) != admission
+            || !admission && self.input.is_some()
+            || self.record_type != ChildAdmitted && self.child.is_some()
+            || self.record_type != TaskCancelRequested && self.reason.is_some()
+            || !matches!(self.record_type, RunFinished | TaskEnd | TaskState)
+                && self.state.is_some()
+            || !tool && self.tool.is_some()
+            || !tool
+                && !matches!(
+                    self.record_type,
+                    Delta | Thinking | AssistantEnd | ModelFallback
+                )
+                && self.text.is_some()
+        {
+            return false;
+        }
+        match self.record_type {
+            RunStarted => {
+                root && self
+                    .input
+                    .as_ref()
+                    .is_some_and(|input| input.valid_for(HistoryInputKind::User))
+            }
+            TaskAdmitted => {
+                !root
+                    && self
+                        .input
+                        .as_ref()
+                        .is_some_and(|input| input.valid_for(HistoryInputKind::Delegation))
+            }
+            // The outer admission belongs to the parent. The child's own admission is this row.
+            ChildAdmitted => self.child.as_ref().is_some_and(|child| {
+                child.admission_seq == self.seq
+                    && child.task_id != page.task_id
+                    && child.task_id != page.tree_id
+            }),
+            RunFinished | TaskEnd => {
+                root == (self.record_type == RunFinished)
+                    && matches!(
+                        self.state.as_deref(),
+                        Some("completed" | "failed" | "cancelled")
+                    )
+            }
+            TaskStart => !root,
+            CandidateSwitched => self.candidate.is_some(),
+            TaskState => match self.state.as_deref() {
+                Some("running" | "waiting") => true,
+                Some("failed" | "cancelled") => !root,
+                _ => false,
+            },
+            TaskCancelRequested => match self.reason.as_deref() {
+                Some("cancel_run" | "core_closing") => root,
+                Some("cancel_subtree" | "deadline" | "failed" | "backend_interrupted") => true,
+                _ => false,
+            },
+            Delta | Thinking | AssistantEnd => true,
+            ModelFallback => matches!(self.text.as_deref(), Some("session" | "local")),
+            ToolStart | ToolProgress | ToolEnd => {
+                self.tool.as_deref() != Some("ask_user")
+                    || self.text.as_deref().unwrap_or_default().is_empty()
+            }
+        }
+    }
+}
+
+wire_object!(
+    pub struct HistoryInputReadParams {
+        workspace: String,
+        tree_id: CoreId,
+        run_id: CoreId,
+        task_id: CoreId,
+        admission_seq: Sequence,
+        head_seq: Sequence,
+        offset: usize,
+    }
+);
+wire_object!(
+    pub struct HistoryInputReadResult {
+        text: String,
+        next_offset: usize,
+        eof: bool,
+    }
+);
+
+impl HistoryInputReadParams {
+    pub(crate) fn validate(&self) -> BridgeResult<()> {
+        if self.workspace.is_empty()
+            || self.admission_seq == Sequence::ZERO
+            || self.admission_seq > self.head_seq
+            || self.offset > MAX_INPUT_BYTES
+        {
+            return Err(BridgeError::invalid("invalid history input request"));
+        }
+        Ok(())
+    }
+}
+
+impl HistoryInputReadResult {
+    pub(crate) fn validate(&self) -> BridgeResult<()> {
+        if self.text.len() > CHUNK_BYTES
+            || !(1..=MAX_INPUT_BYTES).contains(&self.next_offset)
+            || self.next_offset < self.text.len()
+            || !self.eof && (self.text.is_empty() || self.next_offset == MAX_INPUT_BYTES)
+        {
+            return Err(BridgeError::protocol("invalid history input chunk"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn matches(&self, params: &HistoryInputReadParams) -> bool {
+        self.next_offset.checked_sub(self.text.len()) == Some(params.offset)
+    }
+}
+
+// Enhanced history errors may carry rejected input in a diagnostic or a peer code.
+pub(crate) fn history_error(mut error: BridgeError) -> BridgeError {
+    error.detail = None;
+    if !matches!(
+        error.code.as_str(),
+        "unsupported_command"
+            | "instance_changed"
+            | "protocol_error"
+            | "invalid_workspace"
+            | "not_found"
+            | "invalid_cursor"
+            | "unsupported_session"
+            | "run_unresolved"
+            | "core_closing"
+            | "storage_error"
+            | "invalid_result"
+            | "receipt_too_large"
+            | "invalid_argument"
+            | "not_connected"
+            | "closed"
+            | "transport_error"
+            | "slow_consumer"
+            | "random_failed"
+            | "request_id_conflict"
+    ) {
+        error.code = "command_failed".into();
+    }
+    error
+}

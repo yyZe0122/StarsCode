@@ -43,6 +43,61 @@ async fn boundary(server: &mut NamedPipeServer, after: u64, mode: &str, head: u6
 }
 
 #[tokio::test]
+async fn model_fallback_history_uses_the_connection_grant_without_new_request_fields() {
+    for granted in [false, true] {
+        let fixture = Fixture::new();
+        let bridge = fixture.bridge();
+        let mut server = fixture.server(true);
+        let mut caps = vec!["root_history", "task_history"];
+        if granted {
+            caps.push("model_fallback_notice");
+        }
+        connected(&bridge, &mut server, &caps).await;
+        for method in ["root_history", "task_history"] {
+            let mut params = json!({"workspace":fixture.workspace(),"tree_id":TREE,"head_seq":"2"});
+            let mut page = json!({
+                "tree_id":TREE, "head_seq":"2", "has_more":false, "next_before_seq":"1", "next_after_seq":"2",
+                "records":[{"seq":"2","at":"2026-01-02T03:04:05Z","run_id":RUN,"type":"model_fallback","text":"local"}]
+            });
+            if method == "task_history" {
+                params["task_id"] = json!(TREE);
+                page["task_id"] = json!(TREE);
+                page["records"][0]["admission_seq"] = json!("1");
+            }
+            let query = async {
+                if method == "root_history" {
+                    bridge
+                        .root_history(serde_json::from_value(params.clone()).unwrap())
+                        .await
+                        .map(|p| json!(p))
+                } else {
+                    bridge
+                        .task_history(serde_json::from_value(params.clone()).unwrap())
+                        .await
+                        .map(|p| json!(p))
+                }
+            };
+            let peer = async {
+                let req = read_json(&mut server).await;
+                assert_eq!(req["method"], method);
+                assert_eq!(req["params"], params);
+                send(
+                    &mut server,
+                    result(&req["request_id"], json!({(method):page})),
+                )
+                .await;
+            };
+            let (response, ()) = tokio::join!(within(query), peer);
+            if granted {
+                assert_eq!(response.unwrap(), page);
+            } else {
+                assert_eq!(response.unwrap_err().code, "protocol_error");
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn concurrent_command_replies_stream_acknowledgment_and_unsubscribe_are_separate() {
     let fixture = Fixture::new();
     let bridge = fixture.bridge();
@@ -66,6 +121,8 @@ async fn concurrent_command_replies_stream_acknowledgment_and_unsubscribe_are_se
         run_id: Some(RUN.parse().unwrap()),
         before_seq: None,
         after_seq: Some(Sequence::ZERO),
+        include_input: false,
+        include_media: false,
     };
     let commands = async {
         tokio::join!(

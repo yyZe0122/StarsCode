@@ -1,0 +1,234 @@
+import { model_metadata_refresh, official_cli_check } from "./bridge";
+import { officialProducts } from "./model-presets";
+import { element } from "./turn";
+import type {
+  BridgeError, ModelMetadataRefreshReport, Negotiated, OfficialCLICheckParams, OfficialCLICheckReport,
+} from "./types";
+import "./inspection-updates.css";
+
+interface Options {
+  ack: Negotiated;
+  current: () => boolean;
+}
+
+type Target = Pick<OfficialCLICheckParams, "provider_id" | "expected_revision">;
+type Panel = { element: HTMLElement; dispose(): void };
+
+const unconfirmed = "公共模型限额刷新结果未确认。缓存可能已更新，请先核实，勿重复刷新。";
+const messages = new Map(Object.entries({
+  inspection_busy: "已有检查正在进行或并发检查已达上限，请稍后再试。",
+  unknown_provider: "未找到已保存的实例，请核对实例 ID。",
+  config_conflict: "配置或凭据已变化，请刷新设置并重新选择实例。",
+  config_invalid: "已保存的配置无效，请核对实例设置。",
+  config_io_error: "无法读取配置，请检查文件和访问权限。",
+  config_unsafe: "配置文件未通过安全检查。",
+  credential_unavailable: "无法读取所引用的凭据。",
+  invalid_argument: "检查参数无效，请刷新设置。",
+  unsupported_command: "本次连接不支持这项检查。",
+  instance_changed: "本机 Core 已更换，请重新打开设置。",
+  core_closing: "本机 Core 正在关闭。",
+  not_connected: "本机 Core 未连接。",
+  closed: "连接已关闭。",
+  transport_error: "检查连接中断。",
+  protocol_error: "检查请求或回执未通过校验。",
+  cancelled: "已取消。",
+  deadline_exceeded: "检查超时。",
+  forbidden: "发布源拒绝访问。",
+  rate_limited: "请求过于频繁，请稍后再试。",
+  remote_unavailable: "远端服务不可用。",
+  redirect_blocked: "已阻止重定向。",
+  response_invalid: "远端响应无效。",
+  response_too_large: "远端响应过大。",
+}));
+
+// Mount once in the window's settings body, outside replaceable panels.
+// Only unresolved local IDs survive a panel change, never a window close.
+export const metadataRefreshReceipts = element("div", "", "metadata-refresh-receipts");
+
+function rememberRefresh(id: string) {
+  const note = element("div", "", "warning");
+  note.setAttribute("role", "alert");
+  const dismiss = element("button", "已核实，关闭提示");
+  dismiss.type = "button";
+  dismiss.onclick = (event) => {
+    if (event.isTrusted) note.remove();
+  };
+  const request = element("p", "本机请求 ID  ");
+  request.append(element("code", id));
+  note.append(element("p", unconfirmed), request, dismiss);
+  metadataRefreshReceipts.append(note);
+}
+
+function localTime(at: string) {
+  return new Date(at).toLocaleString("zh-CN", { hour12: false });
+}
+
+function cacheResult(report: ModelMetadataRefreshReport) {
+  const list = element("dl", "", "fields");
+  const stored = report.cache === "stored";
+  const reason = report.reason === "catalog_too_small" ? "模型数少于内嵌目录" : "缓存写入失败";
+  list.append(
+    element("dt", "模型数"), element("dd", String(report.model_count)),
+    element("dt", "本机缓存"), element("dd", stored ? "已更新" : "未改变 · " + reason, stored ? "stored" : "unchanged"),
+    element("dt", "生效范围"), element("dd", report.effective_for === "next_snapshot"
+      ? "首次成功加载快照时读取当时的缓存。已有快照须重启 Core 才能采用新限额。"
+      : "本次限额不生效。"),
+  );
+  return list;
+}
+
+function versionResult(report: OfficialCLICheckReport) {
+  const { product, local, verified_version, compatibility, upstream, update_available } = report;
+  const products = { ...officialProducts, acp: "ACP", "": "不支持此实例" };
+  const states = { missing: "未找到程序", unsafe: "程序位置未通过安全检查", unknown: "无法确认", unsupported: "不支持" };
+  const hashes = { match: "匹配", mismatch: "不匹配", unsupported_platform: "不支持当前平台", unknown: "无法确认", not_applicable: "不适用" };
+  const compatibilityText = { verified: "与已验证版本一致", unverified: "与已验证版本不同，兼容性未经验证", unknown: "无法确认" };
+  const releases = { not_checked: "未查询", unsupported: "不支持", unknown: "查询失败" };
+  const list = element("dl", "", "fields");
+  function row(label: string, value: string) {
+    list.append(element("dt", label), element("dd", value));
+  }
+  row("最近回执", localTime(report.checked_at));
+  row("产品", products[product]);
+  if (local.sha256 === "mismatch") {
+    row("程序", "已找到，但文件与已验证的版本不匹配。请核对版本和原生程序路径。");
+  } else if (local.state === "missing" && product === "codex") {
+    row("程序", "找不到 codex.exe。使用 npm 安装时，请指定原生 codex.exe 的完整路径，不能选 .cmd 或 .ps1 启动脚本。");
+  } else if (local.state === "missing" && product === "antigravity") {
+    row("程序", "找不到 agy。请检查 Antigravity CLI 的安装和路径。仅安装桌面应用无法启动 CLI 对话。");
+  } else {
+    row("本机版本", local.state === "detected" ? local.version : states[local.state]);
+  }
+  if (verified_version) row("登录状态", "未验证。本次仅检查程序，不访问账号。");
+  row("SHA-256", hashes[local.sha256]);
+  row("StarsCode 已验证", verified_version || "无");
+  row("兼容性", compatibilityText[compatibility]);
+  const release = upstream.state === "available" ? upstream.version : releases[upstream.state];
+  const reason = upstream.reason && messages.get(upstream.reason);
+  row("上游版本", reason ? release + " · " + reason : release);
+  if (upstream.checked_at !== null) row("查询时间", localTime(upstream.checked_at));
+  row("版本比较", update_available === null ? "无法比较" : update_available ? "上游版本较新" : "上游版本不高于本机");
+  return list;
+}
+
+export function createMetadataRefresh(options: Options): Panel {
+  return createPanel(options);
+}
+
+export function createOfficialCLICheck({ ack, current, provider_id, expected_revision }: Options & Target): Panel {
+  const target = expected_revision === undefined ? { provider_id } : { provider_id, expected_revision };
+  return createPanel({ ack, current }, target);
+}
+
+function createPanel({ ack, current }: Options, target?: Target): Panel {
+  const method = target ? "official_cli_check" : "model_metadata_refresh";
+  const root = element("section", "", "inspection-updates");
+  const heading = element("h3", target ? "官方 CLI 版本 · " : "公共模型限额");
+  if (target) heading.append(element("bdi", target.provider_id));
+  const hint = target
+    ? "本机检查只读安装信息，不启动程序或验证登录。联网时匿名查询 GitHub（Codex、Kimi Code、Antigravity CLI）或 npm（Claude Code）的正式版，不会安装或升级。"
+    : "匿名读取 models.dev/models.json，刷新上下文和输出上限缓存。不发送实例凭据，不改变当前快照。";
+  const actions = element("div", "", "line");
+  actions.setAttribute("role", "group");
+  actions.setAttribute("aria-label", heading.textContent);
+  const status = element("p", "", "setup-hint");
+  status.setAttribute("role", "status");
+  const result = element("div");
+  let pending: AbortController | undefined;
+  let disposed = false;
+  const live = () => !disposed && root.isConnected && !root.hidden && current();
+
+  function button(label: string, click: (node: HTMLButtonElement) => void) {
+    const node = element("button", label);
+    node.type = "button";
+    node.onclick = (event) => {
+      if (event.isTrusted && event.detail <= 1 && live()) click(node);
+    };
+    return node;
+  }
+  actions.onkeydown = (event) => {
+    if ((event.repeat || event.isComposing) && (event.key === "Enter" || event.key === " ")) event.preventDefault();
+  };
+  const controls = target
+    ? [button("检查本机版本", node => void run(node, false)), button("联网查询上游版本", node => void run(node, true))]
+    : [button("联网刷新公共限额", node => void run(node, false))];
+  const cancel = button(target ? "取消版本检查" : "取消限额刷新", () => {
+    if (!pending || pending.signal.aborted) return;
+    status.textContent = "正在取消，等待本次回执…";
+    cancel.setAttribute("aria-disabled", "true");
+    pending.abort();
+  });
+  cancel.hidden = true;
+  actions.append(...controls, cancel);
+
+  async function run(trigger: HTMLButtonElement, upstream: boolean) {
+    if (pending) return;
+    const controller = new AbortController();
+    pending = controller;
+    const call = { ack, current: () => pending === controller && live(), signal: controller.signal };
+    const name = trigger.textContent;
+    if (!upstream) result.replaceChildren();
+    status.classList.remove("warning");
+    status.textContent = `正在${name}…`;
+    cancel.hidden = false;
+    if (document.activeElement === trigger) cancel.focus();
+    for (const control of controls) control.disabled = true;
+    try {
+      const report = target
+        ? await official_cli_check({ ...call, params: { ...target, check_upstream: upstream } })
+        : await model_metadata_refresh({ ...call, params: {} });
+      // A confirmed publication can race cancellation. Use the original receipt.
+      if (!call.current()) return;
+      if ("cache" in report) {
+        status.textContent = `${name} · ${localTime(report.checked_at)}`;
+        result.replaceChildren(cacheResult(report));
+      } else {
+        const failed = report.upstream.state === "unknown";
+        status.classList.toggle("warning", failed);
+        status.textContent = failed ? "上游查询失败，已保留本机检查结果。" : name;
+        result.replaceChildren(versionResult(report));
+      }
+    } catch (error) {
+      const failure = error as BridgeError | null;
+      const code = failure?.code ?? "";
+      const id = failure?.request_id;
+      const request = typeof id === "string" && /^[A-Za-z0-9_.:-]{1,64}$/.test(id) ? id : "";
+      const unresolved = !target && code === "run_unresolved";
+      if (unresolved && request) rememberRefresh(request);
+      if (!call.current()) return;
+      if (unresolved && request && metadataRefreshReceipts.isConnected) {
+        status.textContent = "";
+        return;
+      }
+      if (code === "config_conflict" || code === "unknown_provider") result.replaceChildren();
+      status.classList.add("warning");
+      const message = unresolved ? unconfirmed : name + " · " + (messages.get(code) ?? "未能取得检查结果。");
+      status.textContent = message + (request ? "\n本机请求 ID  " + request : "")
+        + (result.childElementCount ? "\n以下为上一次的检查结果。" : "");
+    } finally {
+      if (call.current()) {
+        for (const control of controls) control.disabled = false;
+        if (document.activeElement === cancel) trigger.focus();
+        cancel.hidden = true;
+        cancel.removeAttribute("aria-disabled");
+      }
+      pending = undefined;
+    }
+  }
+
+  root.hidden = ack.major !== 1 || ack.minor !== 7 || !ack.capabilities.includes(method);
+  root.append(heading);
+  if (target && ack.capabilities.includes("config_manage") && !target.expected_revision?.trim()) {
+    root.append(element("p", "请刷新设置并重新选择已保存的实例。", "setup-hint"));
+  } else {
+    root.append(element("p", hint, "setup-hint"), actions, status, result);
+  }
+  return {
+    element: root,
+    dispose() {
+      disposed = true;
+      pending?.abort();
+      root.remove();
+    },
+  };
+}

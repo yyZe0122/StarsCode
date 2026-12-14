@@ -1,0 +1,298 @@
+import { task_history } from "./bridge";
+import { candidateRows, checkCandidatePages } from "./candidate-notice";
+import type { Direction } from "./history";
+import type { ThreadSession } from "./session";
+import { taskRows, type Invocation } from "./task-history-rows";
+import { element } from "./turn";
+import type { ConnectionState, Sequence, TaskHistoryPage, TaskHistoryParams } from "./types";
+import "./task-history.css";
+
+type Cursor = { before_seq: Sequence } | { after_seq: Sequence } | undefined;
+type Bookmark = { cursor: Cursor; link: string; offset: number };
+interface Location {
+  task_id: string;
+  call?: Invocation;
+  list?: Bookmark;
+  resume?: Bookmark;
+}
+
+interface Snapshot {
+  connection: ConnectionState;
+  generation: number;
+  base: Pick<TaskHistoryParams, "workspace" | "tree_id" | "head_seq">;
+  trigger: HTMLButtonElement;
+  scrollTop: number;
+}
+
+interface Page {
+  cursor: Cursor;
+  first: Sequence;
+  last: Sequence;
+  rows: HTMLElement;
+  candidates: ReturnType<typeof candidateRows>;
+}
+
+// Rust matches the request, physical range and admissions. The run from a
+// child link is local navigation state, not a parameter of task_history.
+function matches(page: TaskHistoryPage, params: TaskHistoryParams, call?: Invocation) {
+  return page.tree_id === params.tree_id && page.head_seq === params.head_seq
+    && page.task_id === params.task_id && page.admission_seq === params.admission_seq
+    && (!call || page.records.every(row => row.run_id === call.run_id && row.admission_seq === call.admission_seq));
+}
+
+export function createTaskHistory(session: ThreadSession): () => void {
+  const dialog = document.querySelector<HTMLDialogElement>("#task-panel")!;
+  const inspector = document.getElementById("inspector")!;
+  const title = inspector.querySelector("h2")!;
+  const tasks = document.getElementById("tasks")!;
+  const history = element("section");
+  history.id = "task-history";
+  history.hidden = true;
+  const navigation = element("div", "", "task-history-nav");
+  const tree = element("button", "当前任务树", "quiet");
+  const parent = element("button", "返回父级", "quiet");
+  const all = element("button", "", "quiet");
+  navigation.append(tree, parent, all);
+  const scope = element("details");
+  const summary = element("summary");
+  const ids = element("div");
+  scope.append(summary, ids);
+  const viewport = element("div", "", "task-history-scroll");
+  viewport.tabIndex = 0;
+  viewport.setAttribute("role", "region");
+  viewport.setAttribute("aria-label", "任务历史记录");
+  const footer = element("div", "", "task-history-pages");
+  const older = element("button", "更早", "quiet");
+  const newer = element("button", "更晚", "quiet");
+  const status = element("span");
+  status.setAttribute("role", "status");
+  footer.append(older, status, newer);
+  history.append(navigation, scope, viewport, footer);
+  inspector.append(history);
+
+  let snapshot: Snapshot | undefined;
+  let location: Location;
+  const parents: Location[] = [];
+  const pages: Page[] = [];
+  let busy = false;
+  let earlier = false;
+  let later = false;
+
+  function available() {
+    const { connection, root } = session;
+    return session.subscribed && connection.status === "connected"
+      && connection.negotiated.capabilities.includes("task_history") && root?.tree_id === session.selectedTree;
+  }
+
+  function current() {
+    return dialog.open && snapshot !== undefined
+      && snapshot.connection === session.connection && snapshot.generation === session.generation
+      && snapshot.base.workspace === session.workspace && snapshot.base.tree_id === session.selectedTree && available();
+  }
+
+  function leave() {
+    if (!snapshot) return;
+    const { trigger, scrollTop } = snapshot;
+    const inside = history.contains(document.activeElement);
+    const restore = trigger.isConnected && snapshot.generation === session.generation;
+    snapshot = undefined;
+    parents.length = pages.length = 0;
+    viewport.replaceChildren();
+    ids.replaceChildren();
+    history.hidden = true;
+    inspector.classList.remove("reading-history");
+    title.textContent = "任务树";
+    inspector.scrollTop = restore ? scrollTop : 0;
+    if (inside && dialog.open) {
+      const target = restore && available() ? trigger : document.getElementById("close-inspector")!;
+      target.focus();
+    }
+  }
+
+  function show(next: Location) {
+    location = next;
+    pages.length = 0;
+    earlier = later = false;
+    viewport.replaceChildren();
+    const { tree_id, head_seq } = snapshot!.base;
+    const root = next.task_id === tree_id;
+    parent.hidden = !parents.length;
+    all.hidden = !next.call;
+    all.textContent = root ? "全部轮次" : "历次调用";
+    const label = root ? "根任务" : "子任务";
+    const selected = next.call ? `${root ? "轮次" : "调用"} #${next.call.admission_seq}` : all.textContent;
+    summary.textContent = `${label} · ${selected} · 截至 #${head_seq}`;
+    ids.replaceChildren("任务 ID", element("code", next.task_id));
+    if (next.call) ids.append("轮次 ID", element("code", next.call.run_id));
+    scope.open = false;
+    viewport.focus({ preventScroll: true });
+    if (busy) controls("正在读取…");
+    else void read("first");
+  }
+
+  function controls(message: string, error = false) {
+    status.textContent = message;
+    status.classList.toggle("error", error);
+    older.textContent = !busy && !pages.length ? "重试" : "更早";
+    older.disabled = busy || (!!pages.length && !earlier);
+    newer.disabled = busy || !later;
+  }
+
+  function offset(node: HTMLElement) {
+    return node.getBoundingClientRect().top - viewport.getBoundingClientRect().top;
+  }
+
+  function anchor() {
+    const top = viewport.getBoundingClientRect().top;
+    // A continuation heading can disappear when the preceding page arrives.
+    return Array.from(viewport.querySelectorAll<HTMLElement>("[data-seq]"))
+      .find(node => node.getBoundingClientRect().bottom > top);
+  }
+
+  function resize(change: () => void, prepend = false) {
+    const node = anchor();
+    const before = node ? offset(node) : 0;
+    change();
+    if (node?.isConnected) viewport.scrollTop += offset(node) - before;
+    else viewport.scrollTop = prepend ? viewport.scrollHeight : 0;
+  }
+
+  // A trail retains only the clicked link and the original request cursor,
+  // never parent pages, expanded input text or live task references.
+  function visit(call: Invocation, trigger: HTMLButtonElement) {
+    const { cursor } = pages.find(page => page.rows.contains(trigger))!;
+    const bookmark = { cursor, link: trigger.dataset.link!, offset: offset(trigger) };
+    if (call.task_id === location.task_id) {
+      show({ task_id: call.task_id, call, list: bookmark });
+    } else {
+      parents.push({ ...location, resume: bookmark });
+      show({ task_id: call.task_id, call });
+    }
+  }
+
+  function insert(page: TaskHistoryPage, cursor: Cursor, direction: Direction, requested?: HTMLElement) {
+    const first = page.next_before_seq!;
+    const last = page.next_after_seq!;
+    const prepend = direction === "older";
+    const evict = pages.length === 3 ? pages[prepend ? 2 : 0].rows : undefined;
+    if (evict && evict.contains(anchor() ?? null) && !evict.contains(requested ?? null)) {
+      return "阅读位置已变，请重新翻页。";
+    }
+    const candidates = candidateRows(page.records);
+    if (pages.length) {
+      const prior = pages.flatMap(p => p.candidates);
+      checkCandidatePages(prepend ? first : pages[0].first, prepend ? candidates.concat(prior) : prior.concat(candidates));
+    }
+    const rows = taskRows(snapshot!.base.workspace, page, current, resize, visit);
+    // Returning to a parent can start from a previously read interior page.
+    if (direction === "first") {
+      earlier = first !== "1";
+      later = last !== page.head_seq;
+    }
+    if (cursor && "after_seq" in cursor) later = page.has_more;
+    else earlier = page.has_more;
+    resize(() => {
+      if (evict) {
+        if (evict.contains(document.activeElement)) viewport.focus({ preventScroll: true });
+        evict.remove();
+        if (prepend) {
+          pages.pop();
+          later = true;
+        } else {
+          pages.shift();
+          earlier = true;
+        }
+      }
+      const entry = { first, last, cursor, rows, candidates };
+      if (prepend) {
+        pages.unshift(entry);
+        viewport.prepend(rows);
+      } else {
+        pages.push(entry);
+        viewport.append(rows);
+      }
+      let previous = "";
+      viewport.querySelectorAll<HTMLElement>("[data-invocation]").forEach(node => {
+        const duplicate = previous === node.dataset.invocation;
+        if (duplicate && node.contains(document.activeElement)) viewport.focus({ preventScroll: true });
+        node.hidden = duplicate;
+        previous = node.dataset.invocation!;
+      });
+    }, prepend);
+    if (direction === "first") {
+      const mark = location.resume;
+      const link = mark && rows.querySelector<HTMLElement>(`[data-link="${mark.link}"]`);
+      viewport.scrollTop = viewport.scrollHeight;
+      if (link && mark) {
+        viewport.scrollTop += offset(link) - mark.offset;
+        if (document.activeElement === viewport) link.focus({ preventScroll: true });
+      }
+    }
+    return page.records.length ? `#${pages[0].first} – #${pages.at(-1)!.last}` : `#${first} – #${last} 无匹配记录`;
+  }
+
+  async function read(direction: Direction) {
+    if (busy || !current()) return;
+    const target = location;
+    const cursor = direction === "older" ? { before_seq: pages[0].first }
+      : direction === "newer" ? { after_seq: pages.at(-1)!.last } : target.resume?.cursor;
+    const params: TaskHistoryParams = { ...snapshot!.base, task_id: target.task_id, ...cursor };
+    if (target.call) params.admission_seq = target.call.admission_seq;
+    const requested = anchor();
+    if (document.activeElement === older || document.activeElement === newer) viewport.focus({ preventScroll: true });
+    busy = true;
+    controls("正在读取…");
+    let message = "";
+    let failed = false;
+    try {
+      const page = await task_history({ params });
+      if (!current() || target !== location) return;
+      if (!matches(page, params, target.call) || !page.next_before_seq || !page.next_after_seq) {
+        throw new Error("任务历史页与请求不符。");
+      }
+      message = insert(page, cursor, direction, requested);
+    } catch {
+      failed = true;
+      message = "读取失败，请重试。";
+    } finally {
+      busy = false;
+      if (current()) {
+        if (target === location) controls(message, failed);
+        else void read("first");
+      }
+    }
+  }
+
+  tasks.addEventListener("click", event => {
+    const trigger = (event.target as Element).closest<HTMLButtonElement>(".task-history-open");
+    if (!trigger || !available()) return;
+    const { connection, generation, workspace, root } = session;
+    const { tree_id, head_seq } = root!;
+    snapshot = { connection, generation, base: { workspace, tree_id, head_seq }, trigger, scrollTop: inspector.scrollTop };
+    inspector.classList.add("reading-history");
+    title.textContent = "任务历史 · 只读";
+    history.hidden = false;
+    show({ task_id: trigger.dataset.taskId! });
+  });
+  tree.onclick = leave;
+  parent.onclick = () => show(parents.pop()!);
+  all.onclick = () => show({ task_id: location.task_id, ...(location.list && { resume: location.list }) });
+  older.onclick = () => void read(pages.length ? "older" : "first");
+  newer.onclick = () => void read("newer");
+  viewport.onkeydown = event => {
+    if (event.key === "PageUp" && viewport.scrollTop <= 1 && !older.disabled) {
+      event.preventDefault();
+      older.click();
+    } else if (event.key === "PageDown" && viewport.scrollTop + viewport.clientHeight >= viewport.scrollHeight - 1
+      && !newer.disabled) {
+      event.preventDefault();
+      newer.click();
+    }
+  };
+  dialog.addEventListener("close", () => { if (!dialog.open) leave(); });
+
+  return () => {
+    tasks.classList.toggle("history-enabled", available());
+    if (snapshot && !current()) leave();
+  };
+}

@@ -1,0 +1,45 @@
+.workflow-controls {
+  margin-top: 0.75rem;
+  font-size: 0.8125rem;
+}
+.workflow-controls :is(fieldset, [role="status"]:not(:empty)) {
+  min-width: 0;
+  margin: 0.5rem 0 0;
+  border: 1px solid var(--line);
+  border-radius: 0.625rem;
+  padding: 0.625rem;
+  background: var(--surface);
+}
+.workflow-controls :is(label, select, input:not([type="checkbox"]), textarea, button, strong) {
+  display: block;
+  width: 100%;
+  max-width: 100%;
+  margin-top: 0.5rem;
+}
+.workflow-controls label.control-check {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.375rem;
+}
+.workflow-controls input[type="checkbox"] {
+  flex: none;
+  margin: 0.1875rem 0;
+  min-height: 0;
+}
+.workflow-controls textarea {
+  border: 1px solid var(--line);
+  border-radius: 0.5rem;
+  padding: 0.5rem;
+  color: inherit;
+  background: var(--surface);
+  resize: vertical;
+  font: inherit;
+}
+.workflow-controls :is(select, input, textarea) { font-weight: 400; }
+.workflow-controls :is(p, details, li) { margin-top: 0.375rem; }
+.workflow-controls p { white-space: pre-wrap; unicode-bidi: plaintext; }
+.workflow-controls details[open] { border-bottom: 1px solid var(--line); padding-bottom: 0.5rem; }
+.workflow-controls .control-success { color: var(--ok); }
+.workflow-controls .control-warning { color: var(--warn); }
+.workflow-controls .control-danger { border-color: currentColor; color: var(--error); }
+.workflow-controls fieldset:disabled { opacity: 0.65; }

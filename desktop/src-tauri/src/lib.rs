@@ -12,5 +12,5 @@ mod tests;
 mod wire;
 
 #[cfg(windows)]
-pub use bridge::{Bridge, ConnectionState, SubscriptionFrame};
+pub use bridge::{Bridge, ConnectionState, LogsFrame, SubscriptionFrame, WorkflowFrame};
 pub use wire::types::*;

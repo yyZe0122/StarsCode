@@ -74,7 +74,7 @@ impl Endpoint {
             )),
         })?;
         if !home.trim().is_empty() {
-            return Self::resolve(home.trim());
+            return Self::resolve_directory(home.trim(), true);
         }
         let home = std::env::home_dir()
             .ok_or_else(|| {
@@ -84,19 +84,25 @@ impl Endpoint {
                 )
             })?
             .join(".starscode");
-        Self::resolve(home.to_str().ok_or_else(|| {
+        let home = home.to_str().ok_or_else(|| {
             BridgeError::local(
                 "invalid_config_directory",
                 "user home directory is not Unicode",
             )
-        })?)
+        })?;
+        Self::resolve_directory(home, true)
     }
 
     pub(crate) fn resolve(config_dir: &str) -> BridgeResult<Self> {
-        let directory = directory::canonical(config_dir).map_err(|err| {
+        Self::resolve_directory(config_dir, false)
+    }
+
+    fn resolve_directory(config_dir: &str, create_home: bool) -> BridgeResult<Self> {
+        let identity = Identity::current().map_err(identity_error)?;
+        let create_for = create_home.then_some(identity.user.as_str());
+        let directory = directory::canonical(config_dir, create_for).map_err(|err| {
             BridgeError::local("invalid_config_directory", format!("{config_dir}: {err}"))
         })?;
-        let identity = Identity::current().map_err(identity_error)?;
         let key = endpoint_key(&identity.user, &directory);
         let name = wide(&format!("{PIPE_PREFIX}{key}")).expect("derived pipe name contains no NUL");
         Ok(Self {
@@ -213,7 +219,7 @@ impl Endpoint {
         #[cfg(test)]
         let fixture_pair = self.fixture_pair.clone();
         let preflight = tokio::task::spawn_blocking(move || {
-            require_config(&directory)?;
+            check_active_config(&directory)?;
             verify_core(
                 &path,
                 #[cfg(test)]
@@ -271,12 +277,17 @@ fn startup_timeout() -> BridgeError {
     )
 }
 
-fn require_config(directory: &Path) -> BridgeResult<()> {
+fn check_active_config(directory: &Path) -> BridgeResult<()> {
     for name in ["agent.local.json", "agent.json"] {
         let path = directory.join(name);
-        let file = match File::open(&path) {
+        // Inspect the leaf itself so a dangling local file cannot expose the fallback.
+        let file = match File::options()
+            .read(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&path)
+        {
             Ok(file) => file,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) if err.raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32) => continue,
             Err(err) => {
                 return Err(BridgeError::local(
                     "invalid_config",
@@ -288,7 +299,10 @@ fn require_config(directory: &Path) -> BridgeResult<()> {
             BridgeError::local("invalid_config", format!("{}: {err}", path.display()))
         })?;
         // File owns a valid handle for the duration of this call.
-        if !metadata.is_file() || unsafe { GetFileType(file.as_raw_handle()) } != FILE_TYPE_DISK {
+        if !metadata.is_file()
+            || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            || unsafe { GetFileType(file.as_raw_handle()) } != FILE_TYPE_DISK
+        {
             return Err(BridgeError::local(
                 "invalid_config",
                 format!("{} is not a regular file", path.display()),
@@ -296,10 +310,8 @@ fn require_config(directory: &Path) -> BridgeResult<()> {
         }
         return Ok(());
     }
-    Err(BridgeError::local(
-        "invalid_config",
-        "agent.local.json and agent.json are missing",
-    ))
+    // Core supports first setup when neither candidate exists.
+    Ok(())
 }
 
 fn verify_core(

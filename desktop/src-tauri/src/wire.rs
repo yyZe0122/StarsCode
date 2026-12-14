@@ -1,3 +1,4 @@
+pub(crate) mod logs;
 #[cfg(test)]
 mod tests;
 pub(crate) mod types;
@@ -15,9 +16,15 @@ use tokio::time::timeout;
 use types::*;
 
 pub(crate) const MAX_PAYLOAD: usize = 1 << 20;
+pub(crate) const MAX_RECEIPT: usize = 1 << 10; // Includes the four-byte length header.
 pub(crate) const FRAME_TIMEOUT: Duration = Duration::from_secs(5);
 const MAJOR: u32 = 1;
 const MINOR: u32 = 7;
+
+// Reserve space for the longest request ID, including on received errors.
+pub(crate) fn fits_longest_id(frame_size: usize, id: &RequestId) -> bool {
+    frame_size + 64 - id.as_str().len() <= MAX_PAYLOAD
+}
 
 pub(crate) enum Frame {
     Hello,
@@ -27,6 +34,36 @@ pub(crate) enum Frame {
     Error(BridgeError),
     Event(RequestId, CoreId, TreeEvent),
     Snapshot(RequestId, TreeSnapshot),
+    WorkflowDelta(RequestId, WorkflowDelta),
+    WorkflowGap(RequestId),
+}
+
+impl Frame {
+    // Validate against this pipe's ACK before routing, including late frames
+    // whose request or subscription has already been retired.
+    pub(crate) fn check_candidates(&self, ack: &Negotiated) -> BridgeResult<()> {
+        use Capability::*;
+        let allowed = ack.supports(ProfileModelCandidates);
+        let valid = match self {
+            Self::Event(_, _, event) => {
+                let stream = allowed && ack.supports(Tree);
+                (stream || event.candidate.is_none())
+                    && (!stream || event.event_type != "candidate.switched" || event.candidate.is_some())
+            }
+            Self::Result(_, reply) => match reply.as_ref() {
+                Reply::RootHistory(page) => allowed && ack.supports(RootHistory)
+                    || page.records.iter().all(|r| r.candidate.is_none()),
+                Reply::TaskHistory(page) => allowed && ack.supports(TaskHistory)
+                    || page.records.iter().all(|r| r.candidate.is_none()),
+                _ => true,
+            },
+            _ => true,
+        };
+        if !valid {
+            return Err(BridgeError::protocol("candidate capability mismatch"));
+        }
+        Ok(())
+    }
 }
 
 pub(crate) struct Ack {
@@ -40,8 +77,40 @@ pub(crate) struct Ack {
 pub(crate) enum Reply {
     Empty,
     ListRoots(ListRootsResult),
+    ListWorkspaces(ListWorkspacesResult),
+    ListSessions(ListSessionsResult),
+    WorkspaceDiff(WorkspaceDiffPage),
     RootView(RootView),
     RootHistory(RootHistoryPage),
+    TaskHistory(TaskHistoryPage),
+    HistoryInputRead(HistoryInputReadResult),
+    ConfigCatalog(CatalogPage),
+    ConfigGet(Box<ConfigView>),
+    ConfigWrite(ConfigWriteReceipt),
+    ProviderProbe(ProviderProbeReport),
+    ProviderModelsDiscover(ProviderModelsDiscoverReport),
+    PresetModelsDiscover(PresetModelsDiscoverReport),
+    ModelMetadataRefresh(ModelMetadataRefreshReport),
+    OfficialCliCheck(OfficialCliCheckReport),
+    OfficialSetupCheck(OfficialSetupCheckReport),
+    OfficialModelsDiscover(OfficialModelsDiscoverReport),
+    ProfilesList(ProfilesListResult),
+    ProfileGet(Box<ProfileGetResult>),
+    ProfileWrite(ProfileWriteReceipt),
+    ProfilePreflight(ProfilePreflightResult),
+    WorkflowsList(WorkflowsListResult),
+    WorkflowGet(Box<WorkflowGetResult>),
+    WorkflowWrite(WorkflowWriteReceipt),
+    WorkflowPreflight(WorkflowPreflightResult),
+    WorkflowView(WorkflowPage),
+    WorkflowSubscribe(WorkflowSubscription),
+    MediaUpload(MediaUploadResult),
+    MediaUploadBegin(MediaUploadBeginResult),
+    MediaUploadChunk(MediaUploadChunkResult),
+    MediaUploadCommit(MediaUploadCommitResult),
+    MediaStat(MediaStatResult),
+    MediaRead(MediaReadResult),
+    MediaExport(MediaExportResult),
     StartTurn(StartTurnResult),
     Subscribe(SubscriptionBoundary),
     Interaction(InteractionDetail),
@@ -49,14 +118,87 @@ pub(crate) enum Reply {
     TurnHandoff(Option<TurnHandoff>),
 }
 
+impl Reply {
+    pub(crate) fn contains_model_fallback(&self) -> bool {
+        match self {
+            Self::RootHistory(page) => page
+                .records
+                .iter()
+                .any(|r| matches!(r.record_type, HistoryRecordType::ModelFallback)),
+            Self::TaskHistory(page) => page
+                .records
+                .iter()
+                .any(|r| r.record_type == TaskHistoryRecordType::ModelFallback),
+            _ => false,
+        }
+    }
+
+    pub(crate) fn contains_video(&self) -> bool {
+        match self {
+            Self::MediaStat(stat) => stat.mime.video(),
+            Self::MediaRead(part) => part.mime.video(),
+            Self::Interaction(detail) => detail
+                .media
+                .as_ref()
+                .is_some_and(|refs| refs.iter().any(|r| r.mime.video())),
+            _ => false,
+        }
+    }
+}
+
 #[derive(Debug, Serialize)]
 #[serde(tag = "method", content = "params", rename_all = "snake_case")]
 pub(crate) enum Command {
     ListRoots(ListRootsParams),
+    ListWorkspaces(ListWorkspacesParams),
+    ListSessions(ListSessionsParams),
+    WorkspaceDiff(WorkspaceDiffParams),
+    RenameRoot(RenameRootParams),
+    DeleteRoot(DeleteRootParams),
     RootView(RootViewParams),
     RootHistory(RootHistoryParams),
+    TaskHistory(TaskHistoryParams),
+    HistoryInputRead(HistoryInputReadParams),
+    ConfigCatalog(ConfigCatalogParams),
+    ConfigGet(ConfigGetParams),
+    ConfigInit(Box<ConfigInitParams>),
+    ConfigApply(ConfigApplyParams),
+    CredentialSet(CredentialSetParams),
+    CredentialDelete(CredentialDeleteParams),
+    ProviderProbe(ProviderProbeParams),
+    ProviderModelsDiscover(ProviderModelsDiscoverParams),
+    PresetModelsDiscover(PresetModelsDiscoverParams),
+    ModelMetadataRefresh(ModelMetadataRefreshParams),
+    OfficialCliCheck(OfficialCliCheckParams),
+    OfficialSetupCheck(OfficialSetupCheckParams),
+    OfficialModelsDiscover(OfficialModelsDiscoverParams),
+    ProfilesList(ProfilesListParams),
+    ProfileGet(ProfileGetParams),
+    ProfileSave(Box<ProfileSaveParams>),
+    ProfileArchive(ProfileArchiveParams),
+    ProfileDelete(ProfileDeleteParams),
+    ProfilePreflight(ProfilePreflightParams),
+    WorkflowsList(WorkflowsListParams),
+    WorkflowGet(WorkflowGetParams),
+    WorkflowSave(Box<WorkflowSaveParams>),
+    WorkflowArchive(WorkflowArchiveParams),
+    WorkflowDelete(WorkflowDeleteParams),
+    WorkflowPreflight(WorkflowPreflightParams),
+    WorkflowStart(WorkflowStartParams),
+    WorkflowView(WorkflowViewParams),
+    WorkflowSubscribe(WorkflowSubscribeParams),
+    WorkflowDecide(WorkflowDecideParams),
+    WorkflowResolveRun(WorkflowResolveRunParams),
+    MediaUpload(MediaUploadParams),
+    MediaUploadBegin(MediaUploadBeginParams),
+    MediaUploadChunk(MediaUploadChunkParams),
+    MediaUploadCommit(MediaUploadCommitParams),
+    MediaStat(MediaStatParams),
+    MediaRead(MediaReadParams),
+    MediaExport(MediaExportParams),
     StartTurn(StartTurnParams),
     CancelRun(RunParams),
+    CancelTask(CancelTaskParams),
     Subscribe(SubscribeParams),
     Unsubscribe(UnsubscribeParams),
     GetInteraction(InteractionParams),
@@ -70,10 +212,55 @@ impl Command {
     pub(crate) fn method(&self) -> &'static str {
         match self {
             Self::ListRoots(_) => "list_roots",
+            Self::ListWorkspaces(_) => "list_workspaces",
+            Self::ListSessions(_) => "list_sessions",
+            Self::WorkspaceDiff(_) => Capability::WorkspaceDiff.name(),
+            Self::RenameRoot(_) => "rename_root",
+            Self::DeleteRoot(_) => "delete_root",
             Self::RootView(_) => "root_view",
             Self::RootHistory(_) => "root_history",
+            Self::TaskHistory(_) => "task_history",
+            Self::HistoryInputRead(_) => "history_input_read",
+            Self::ConfigCatalog(_) => "config_catalog",
+            Self::ConfigGet(_) => "config_get",
+            Self::ConfigInit(_) => "config_init",
+            Self::ConfigApply(_) => "config_apply",
+            Self::CredentialSet(_) => "credential_set",
+            Self::CredentialDelete(_) => "credential_delete",
+            Self::ProviderProbe(_) => Capability::ProviderProbe.name(),
+            Self::ProviderModelsDiscover(_) => Capability::ProviderModelsDiscover.name(),
+            Self::PresetModelsDiscover(_) => Capability::PresetModelsDiscover.name(),
+            Self::ModelMetadataRefresh(_) => Capability::ModelMetadataRefresh.name(),
+            Self::OfficialCliCheck(_) => Capability::OfficialCliCheck.name(),
+            Self::OfficialSetupCheck(_) => Capability::OfficialSetupCheck.name(),
+            Self::OfficialModelsDiscover(_) => Capability::OfficialModelsDiscover.name(),
+            Self::ProfilesList(_) => "profiles_list",
+            Self::ProfileGet(_) => "profile_get",
+            Self::ProfileSave(_) => "profile_save",
+            Self::ProfileArchive(_) => "profile_archive",
+            Self::ProfileDelete(_) => "profile_delete",
+            Self::ProfilePreflight(_) => "profile_preflight",
+            Self::WorkflowsList(_) => "workflows_list",
+            Self::WorkflowGet(_) => "workflow_get",
+            Self::WorkflowSave(_) => "workflow_save",
+            Self::WorkflowArchive(_) => "workflow_archive",
+            Self::WorkflowDelete(_) => "workflow_delete",
+            Self::WorkflowPreflight(_) => "workflow_preflight",
+            Self::WorkflowStart(_) => "workflow_start",
+            Self::WorkflowView(_) => "workflow_view",
+            Self::WorkflowSubscribe(_) => "workflow_subscribe",
+            Self::WorkflowDecide(_) => "workflow_decide",
+            Self::WorkflowResolveRun(_) => "workflow_resolve_run",
+            Self::MediaUpload(_) => "media_upload",
+            Self::MediaUploadBegin(_) => "media_upload_begin",
+            Self::MediaUploadChunk(_) => "media_upload_chunk",
+            Self::MediaUploadCommit(_) => "media_upload_commit",
+            Self::MediaStat(_) => "media_stat",
+            Self::MediaRead(_) => "media_read",
+            Self::MediaExport(_) => "media_export",
             Self::StartTurn(_) => "start_turn",
             Self::CancelRun(_) => "cancel_run",
+            Self::CancelTask(_) => "cancel_task",
             Self::Subscribe(_) => "subscribe",
             Self::Unsubscribe(_) => "unsubscribe",
             Self::GetInteraction(_) => "get_interaction",
@@ -84,18 +271,170 @@ impl Command {
         }
     }
 
+    pub(crate) fn is_profile_start(&self) -> bool {
+        matches!(self, Self::StartTurn(params) if params.profile_ref.is_some())
+    }
+
+    pub(crate) fn may_use_video(&self) -> bool {
+        match self {
+            Self::StartTurn(p) => {
+                p.attachments.is_some() || p.session_id.is_some() && p.handoff.is_none()
+            }
+            Self::WorkflowStart(p) => p.seed_attachment.is_some(),
+            _ => false,
+        }
+    }
+
+    pub(crate) fn is_reserved_start(&self, video: bool) -> bool {
+        matches!(self, Self::StartTurn(p) if p.profile_ref.is_some() || p.attachments.is_some()
+            || p.output_modality.is_some() || video && self.may_use_video())
+    }
+
+    pub(crate) fn is_video_upload(&self) -> bool {
+        matches!(
+            self,
+            Self::MediaUploadBegin(_) | Self::MediaUploadChunk(_) | Self::MediaUploadCommit(_)
+        )
+    }
+
+    pub(crate) fn is_workflow(&self) -> bool {
+        matches!(
+            self,
+            Self::WorkflowsList(_) | Self::WorkflowGet(_) | Self::WorkflowPreflight(_)
+        ) || self.is_workflow_write()
+    }
+
+    pub(crate) fn is_workflow_write(&self) -> bool {
+        matches!(
+            self,
+            Self::WorkflowSave(_) | Self::WorkflowArchive(_) | Self::WorkflowDelete(_)
+        )
+    }
+
+    pub(crate) fn is_workflow_control(&self) -> bool {
+        matches!(self, Self::WorkflowDecide(_) | Self::WorkflowResolveRun(_))
+    }
+
     pub(crate) fn require_capabilities(&self, ack: &Negotiated) -> BridgeResult<()> {
         use Capability::*;
+        let official_auth = match self {
+            Self::ConfigInit(p) => p.provider.fields.uses_official_auth(),
+            Self::ConfigApply(p) => p.ops.iter().any(|op| {
+                matches!(op, ConfigOperation::PutProvider { fields, .. } if fields.uses_official_auth())
+            }),
+            Self::ProfileSave(p) => p.profile.uses_antigravity(),
+            Self::PrepareHandoff(p) => p.driver == "antigravity",
+            Self::StartTurn(p) => p.driver.as_deref() == Some("antigravity"),
+            _ => false,
+        };
+        if official_auth && !ack.supports(OfficialLocalAuth) {
+            return Err(BridgeError::local(
+                "unsupported_command",
+                "official_local_auth required",
+            ));
+        }
+        if self.is_video_upload() && !ack.supports_video_input() {
+            return Err(BridgeError::local(
+                "unsupported_command",
+                "video input unavailable",
+            ));
+        }
+        // Attachment permission is additive to the selected start path.
+        let attachment = match self {
+            Self::MediaUpload(_) | Self::MediaStat(_) => true,
+            Self::StartTurn(p) => p.attachments.is_some(),
+            Self::WorkflowStart(p) => p.seed_attachment.is_some(),
+            _ => false,
+        };
+        if attachment && !ack.supports(MediaAttachments) {
+            return Err(BridgeError::local(
+                "unsupported_command",
+                "media_attachments required",
+            ));
+        }
+        let drawing = matches!(self, Self::StartTurn(p) if p.output_modality.is_some())
+            || matches!(self, Self::WorkflowStart(p) if p.requires_image_output);
+        if drawing && !ack.supports(MediaOutput) {
+            return Err(BridgeError::local(
+                "unsupported_command",
+                "media_output required",
+            ));
+        }
+        if matches!(self, Self::RootHistory(p) if p.include_media) && !ack.supports(MediaRead) {
+            return Err(BridgeError::local(
+                "unsupported_command",
+                "media_read required",
+            ));
+        }
         let required: &[_] = match self {
+            Self::MediaRead(_) => &[MediaRead],
+            Self::MediaExport(_) => &[MediaExport],
             Self::ListRoots(_) => &[ListRoots],
+            Self::ListWorkspaces(_) | Self::ListSessions(_) => &[WorkspaceIndex],
+            Self::WorkspaceDiff(_) => &[WorkspaceDiff],
+            Self::RenameRoot(_) | Self::DeleteRoot(_) => &[SessionManage],
+            Self::CancelTask(_) => &[TaskCancel],
+            Self::RootHistory(params) if params.include_input => &[RootHistory, TaskHistory],
             Self::RootHistory(_) => &[RootHistory],
+            Self::TaskHistory(_) | Self::HistoryInputRead(_) => &[TaskHistory],
+            Self::ConfigCatalog(_) => &[ConfigCatalog],
+            Self::ConfigInit(p) if p.provider.fields.model_efforts.is_some() => {
+                &[ConfigManage, OfficialModelsDiscover]
+            }
+            Self::ConfigApply(p)
+                if p.ops.iter().any(|op| {
+                    matches!(op, ConfigOperation::PutProvider { fields, .. } if fields.model_efforts.is_some())
+                }) =>
+            {
+                &[ConfigManage, OfficialModelsDiscover]
+            }
+            Self::ConfigGet(_)
+            | Self::ConfigInit(_)
+            | Self::ConfigApply(_)
+            | Self::CredentialSet(_)
+            | Self::CredentialDelete(_) => &[ConfigManage],
+            Self::ProviderProbe(_) => &[ProviderProbe],
+            Self::ProviderModelsDiscover(_) => &[ProviderModelsDiscover],
+            Self::PresetModelsDiscover(_) => &[PresetModelsDiscover],
+            Self::ModelMetadataRefresh(_) => &[ModelMetadataRefresh],
+            Self::OfficialCliCheck(_) => &[OfficialCliCheck],
+            Self::OfficialSetupCheck(_) => &[OfficialSetupCheck],
+            Self::OfficialModelsDiscover(_) => {
+                &[OfficialModelsDiscover, ConfigManage, OfficialLocalAuth]
+            }
+            Self::ProfilesList(_) | Self::ProfileGet(_) => &[AgentProfilesRead],
+            Self::ProfileSave(p) if p.profile.uses_candidates() => {
+                &[AgentProfilesManage, ProfileModelCandidates]
+            }
+            Self::ProfileSave(_) | Self::ProfileArchive(_) | Self::ProfileDelete(_) => {
+                &[AgentProfilesManage]
+            }
+            Self::ProfilePreflight(_) => &[AgentProfilesUse],
+            Self::WorkflowsList(_) | Self::WorkflowGet(_) => &[WorkflowsRead],
+            Self::WorkflowSave(p) if p.workflow.nodes.iter().any(|node| node.model.is_some()) => {
+                &[WorkflowsManage, WorkflowModelSelection]
+            }
+            Self::WorkflowSave(_) | Self::WorkflowArchive(_) | Self::WorkflowDelete(_) => {
+                &[WorkflowsManage]
+            }
+            Self::WorkflowPreflight(p) if p.main_model.is_some() => {
+                &[WorkflowsUse, WorkflowModelSelection]
+            }
+            Self::WorkflowPreflight(_) => &[WorkflowsUse],
+            Self::WorkflowStart(p) if p.main_model.is_some() => {
+                &[WorkflowsRun, WorkflowModelSelection]
+            }
+            Self::WorkflowStart(_) => &[WorkflowsRun],
+            Self::WorkflowView(_) | Self::WorkflowSubscribe(_) => &[WorkflowsView],
+            Self::WorkflowDecide(_) | Self::WorkflowResolveRun(_) => &[WorkflowsControl],
             Self::GetInteraction(_) | Self::AnswerApproval(_) | Self::AnswerQuestion(_) => {
                 &[HumanInteractions]
             }
             Self::PrepareHandoff(_) => &[TurnSelection, TurnHandoff],
             Self::GetTurnHandoff(_) => &[TurnHandoff],
+            Self::StartTurn(params) if params.profile_ref.is_some() => PROFILE_START_CAPABILITIES,
             Self::StartTurn(params) if params.handoff.is_some() => &[TurnSelection, TurnHandoff],
-            Self::StartTurn(params) if params.has_selection() => &[TurnSelection],
+            Self::StartTurn(params) if params.has_manual_selection() => &[TurnSelection],
             _ => &[],
         };
         for capability in required {
@@ -109,32 +448,107 @@ impl Command {
         Ok(())
     }
 
-    fn validate(&self) -> BridgeResult<()> {
+    fn validate(&self, ack: Option<&Negotiated>) -> BridgeResult<()> {
         match self {
-            Self::RootHistory(params)
-                if params.before_seq.is_some() && params.after_seq.is_some() =>
-            {
-                Err(BridgeError::invalid(
-                    "before_seq and after_seq are mutually exclusive",
-                ))
+            Self::ListWorkspaces(params) => validate_index_limit(params.limit),
+            Self::WorkspaceDiff(params) => params.validate(),
+            Self::ListSessions(params) => {
+                if params.workspace.is_empty() {
+                    return Err(BridgeError::invalid("workspace cannot be empty"));
+                }
+                validate_index_limit(params.limit)
             }
-            Self::StartTurn(params)
-                if params
-                    .handoff
-                    .as_ref()
-                    .is_some_and(|handoff| !handoff.confirmed) =>
-            {
-                Err(BridgeError::invalid("handoff must be explicitly confirmed"))
+            Self::RenameRoot(params) => {
+                validate_session_write(&params.workspace, params.base_head_seq, Some(&params.title))
             }
+            Self::DeleteRoot(params) => {
+                validate_session_write(&params.workspace, params.base_head_seq, None)
+            }
+            Self::CancelTask(params)
+                if params.workspace.trim().is_empty()
+                    || params.tree_id == params.task_id
+                    || params.admission_seq == Sequence::ZERO =>
+            {
+                Err(BridgeError::invalid("invalid task cancellation target"))
+            }
+            Self::ConfigCatalog(params) if params.cursor.as_deref() == Some("") => {
+                Err(BridgeError::invalid("catalog cursor cannot be empty"))
+            }
+            Self::ConfigGet(params) => params.validate(),
+            Self::ConfigInit(params) => params.validate(),
+            Self::ConfigApply(params) => params.validate(),
+            Self::CredentialSet(params) => params.validate(),
+            Self::CredentialDelete(params) => params.validate(),
+            Self::ProviderProbe(params) => params.validate(ack),
+            Self::ProviderModelsDiscover(params) => params.validate(ack),
+            Self::PresetModelsDiscover(params) => params.validate(),
+            Self::ModelMetadataRefresh(params) => params.validate(),
+            Self::OfficialCliCheck(params) => params.validate(ack),
+            Self::OfficialSetupCheck(params) => params.validate(),
+            Self::OfficialModelsDiscover(params) => params.validate(),
+            Self::ProfilesList(params) | Self::WorkflowsList(params) => params.validate(),
+            Self::ProfileGet(params) => params.validate(),
+            Self::ProfileSave(params) => params.validate(),
+            Self::ProfileArchive(params) | Self::ProfileDelete(params) => params.validate(),
+            Self::ProfilePreflight(params) => params.validate(),
+            Self::WorkflowGet(params) => params.validate(),
+            Self::WorkflowSave(params) => params.validate(),
+            Self::WorkflowArchive(params) | Self::WorkflowDelete(params) => params.validate(),
+            Self::WorkflowPreflight(params) => params.validate(),
+            Self::WorkflowStart(params) => params.validate(),
+            Self::WorkflowView(params) => params.validate(),
+            Self::WorkflowSubscribe(params) => params.validate(),
+            Self::WorkflowDecide(params) => params.validate(),
+            Self::WorkflowResolveRun(params) => params.validate(),
+            Self::RootHistory(params) => params.validate(),
+            Self::TaskHistory(params) => params.validate(),
+            Self::HistoryInputRead(params) => params.validate(),
+            Self::MediaUpload(params) => params.validate(),
+            Self::MediaUploadBegin(params) => params.validate(),
+            Self::MediaUploadChunk(params) => params.validate(),
+            Self::MediaUploadCommit(params) => {
+                validate_profile_workspace(Some(&params.workspace), None)
+            }
+            Self::MediaRead(params) => params.validate(),
+            Self::MediaExport(params) => params.validate(),
+            Self::MediaStat(params) => validate_profile_workspace(Some(&params.workspace), None),
+            Self::StartTurn(params) => params.validate(
+                self.may_use_video() && ack.is_some_and(Negotiated::supports_video_input),
+            ),
             _ => Ok(()),
         }
+    }
+
+    fn check_frame_size(&self, frame_size: usize, id: &RequestId) -> BridgeResult<()> {
+        if matches!(self, Self::WorkspaceDiff(_)) && !fits_longest_id(frame_size, id) {
+            return Err(BridgeError::protocol("oversized workspace diff request"));
+        }
+        if frame_size > MAX_PAYLOAD && self.is_video_upload() {
+            return Err(BridgeError::invalid("video request frame exceeds 1 MiB"));
+        }
+        if frame_size > MAX_PAYLOAD
+            && matches!(self, Self::WorkflowView(_) | Self::WorkflowSubscribe(_))
+        {
+            return Err(BridgeError::invalid("workflow view frame exceeds 1 MiB"));
+        }
+        if frame_size > MAX_PAYLOAD
+            && (matches!(self, Self::ProfilePreflight(_)) || self.is_profile_start())
+        {
+            return Err(BridgeError::invalid("profile request frame exceeds 1 MiB"));
+        }
+        Ok(())
     }
 
     pub(crate) fn accepts(&self, reply: &Reply) -> bool {
         match (self, reply) {
             (Self::ListRoots(_), Reply::ListRoots(_))
             | (
-                Self::CancelRun(_)
+                Self::RenameRoot(_)
+                | Self::DeleteRoot(_)
+                | Self::WorkflowDecide(_)
+                | Self::WorkflowResolveRun(_)
+                | Self::CancelRun(_)
+                | Self::CancelTask(_)
                 | Self::Unsubscribe(_)
                 | Self::AnswerApproval(_)
                 | Self::AnswerQuestion(_),
@@ -143,11 +557,86 @@ impl Command {
             | (Self::Subscribe(_), Reply::Subscribe(_))
             | (Self::PrepareHandoff(_), Reply::PrepareHandoff(_))
             | (Self::GetTurnHandoff(_), Reply::TurnHandoff(_)) => true,
+            (Self::ListWorkspaces(params), Reply::ListWorkspaces(page)) => page.matches(params),
+            (Self::ListSessions(params), Reply::ListSessions(page)) => page.matches(params),
+            (Self::WorkspaceDiff(params), Reply::WorkspaceDiff(page)) => params.matches(page),
             (Self::RootView(params), Reply::RootView(view)) => view.tree_id == params.tree_id,
-            (Self::RootHistory(params), Reply::RootHistory(page)) => {
-                page.tree_id == params.tree_id
-                    && page.head_seq == params.head_seq
-                    && page.run_id == params.run_id
+            (Self::ConfigCatalog(params), Reply::ConfigCatalog(page)) => page.view == params.view,
+            (Self::ConfigGet(params), Reply::ConfigGet(view)) => view.matches(params),
+            (Self::ProviderProbe(params), Reply::ProviderProbe(report)) => report.matches(params),
+            (Self::ProviderModelsDiscover(params), Reply::ProviderModelsDiscover(report)) => {
+                report.matches(params)
+            }
+            (Self::PresetModelsDiscover(params), Reply::PresetModelsDiscover(report)) => {
+                report.matches(params)
+            }
+            (Self::ModelMetadataRefresh(_), Reply::ModelMetadataRefresh(_)) => true,
+            (Self::OfficialCliCheck(params), Reply::OfficialCliCheck(report)) => {
+                report.matches(params)
+            }
+            (Self::OfficialSetupCheck(params), Reply::OfficialSetupCheck(report)) => {
+                report.matches(params)
+            }
+            (Self::OfficialModelsDiscover(params), Reply::OfficialModelsDiscover(report)) => {
+                report.matches(params)
+            }
+            (Self::ProfilesList(params), Reply::ProfilesList(page)) => page.matches(params),
+            (Self::ProfileGet(params), Reply::ProfileGet(detail)) => detail.matches(params),
+            (Self::ProfileSave(params), Reply::ProfileWrite(receipt)) => {
+                receipt.matches_save(params)
+            }
+            (Self::ProfileArchive(params), Reply::ProfileWrite(receipt)) => {
+                receipt.matches_withdrawal(params, Some(ProfileState::Archived))
+            }
+            (Self::ProfileDelete(params), Reply::ProfileWrite(receipt)) => {
+                receipt.matches_withdrawal(params, None)
+            }
+            (Self::ProfilePreflight(params), Reply::ProfilePreflight(result)) => {
+                result.profile_ref == params.profile_ref
+            }
+            (Self::WorkflowsList(params), Reply::WorkflowsList(page)) => page.matches(params),
+            (Self::WorkflowGet(params), Reply::WorkflowGet(detail)) => detail.matches(params),
+            (Self::WorkflowSave(params), Reply::WorkflowWrite(receipt)) => {
+                receipt.matches_save(params)
+            }
+            (Self::WorkflowArchive(params), Reply::WorkflowWrite(receipt)) => {
+                receipt.matches_withdrawal(params, Some(WorkflowState::Archived))
+            }
+            (Self::WorkflowDelete(params), Reply::WorkflowWrite(receipt)) => {
+                receipt.matches_withdrawal(params, None)
+            }
+            (Self::WorkflowPreflight(params), Reply::WorkflowPreflight(result)) => {
+                result.workflow_ref == params.workflow_ref
+            }
+            (Self::WorkflowView(params), Reply::WorkflowView(page)) => page.matches(params),
+            (
+                Self::ConfigInit(_)
+                | Self::ConfigApply(_)
+                | Self::CredentialSet(_)
+                | Self::CredentialDelete(_),
+                Reply::ConfigWrite(_),
+            ) => true,
+            (Self::RootHistory(params), Reply::RootHistory(page)) => page.matches(params),
+            (Self::TaskHistory(params), Reply::TaskHistory(page)) => page.matches(params),
+            (Self::HistoryInputRead(params), Reply::HistoryInputRead(chunk)) => {
+                chunk.matches(params)
+            }
+            // Both starts return only tree_id and run_id. The waiter holds
+            // the method originally sent with this request ID.
+            (Self::WorkflowStart(_), Reply::StartTurn(_)) => true,
+            #[cfg(windows)]
+            (Self::MediaUpload(params), Reply::MediaUpload(result)) => params.matches(result),
+            (Self::MediaUploadBegin(_), Reply::MediaUploadBegin(result)) => result.next_offset == 0,
+            (Self::MediaUploadChunk(params), Reply::MediaUploadChunk(result)) => {
+                params.matches(result)
+            }
+            (Self::MediaUploadCommit(params), Reply::MediaUploadCommit(result)) => {
+                params.upload_id != result.media_id
+            }
+            (Self::MediaStat(params), Reply::MediaStat(result)) => params.matches(result),
+            (Self::MediaRead(params), Reply::MediaRead(result)) => params.matches(result),
+            (Self::MediaExport(params), Reply::MediaExport(result)) => {
+                params.media_id == result.media_id
             }
             (Self::StartTurn(params), Reply::StartTurn(started)) => params
                 .session_id
@@ -177,13 +666,15 @@ pub(crate) fn encode_request(
         #[serde(flatten)]
         command: &'a Command,
     }
-    command.validate()?;
-    encode(&Request {
+    command.validate(Some(ack))?;
+    let frame = encode(&Request {
         kind: "request",
         instance_id: &ack.instance_id,
         request_id: id,
         command,
-    })
+    })?;
+    command.check_frame_size(frame.len(), id)?;
+    Ok(frame)
 }
 
 fn hello() -> BridgeResult<Vec<u8>> {
@@ -192,7 +683,7 @@ fn hello() -> BridgeResult<Vec<u8>> {
         kind: &'static str,
         major: u32,
         minor: u32,
-        capabilities: [Capability; 8],
+        capabilities: &'static [Capability],
     }
     encode(&Hello {
         kind: "hello",
@@ -227,7 +718,14 @@ pub(crate) async fn negotiate(io: &mut Stream) -> BridgeResult<Negotiated> {
         io.read_exact(&mut header)
             .await
             .map_err(BridgeError::transport)?;
-        read_body(io, header).await
+        // No ID is local yet, and decoder errors may quote untrusted fields.
+        read_body(io, header).await.map_err(|err| {
+            if err.request_id.is_some() || err.code == "protocol_error" {
+                BridgeError::protocol("unexpected reply during handshake")
+            } else {
+                err
+            }
+        })
     })
     .await
     .map_err(|_| BridgeError::local("transport_error", "IPC handshake timed out"))??;
@@ -263,11 +761,10 @@ fn verify_ack(ack: Ack) -> BridgeResult<Negotiated> {
     let mut capabilities = Vec::new();
     for name in ack.capabilities {
         let capability = Capability::ALL
-            .into_iter()
+            .iter()
+            .copied()
             .find(|cap| cap.name() == name)
-            .ok_or_else(|| {
-                BridgeError::protocol(format!("hello_ack granted an unoffered capability {name}"))
-            })?;
+            .ok_or_else(|| BridgeError::protocol("hello_ack granted an unoffered capability"))?;
         capabilities.push(capability);
     }
     if ack.minor < MINOR {
@@ -292,7 +789,16 @@ fn verify_ack(ack: Ack) -> BridgeResult<Negotiated> {
     })
 }
 
+#[cfg(test)]
 pub(crate) async fn read_ready(io: &mut (impl AsyncRead + Unpin)) -> BridgeResult<Frame> {
+    read_ready_sized(io).await.map(|(frame, _)| frame)
+}
+
+// The router needs the exact size including the header for write errors.
+// Re-encoding a decoded error would lose whitespace, escapes and redacted fields.
+pub(crate) async fn read_ready_sized(
+    io: &mut (impl AsyncRead + Unpin),
+) -> BridgeResult<(Frame, usize)> {
     let mut header = [0_u8; 4];
     io.read_exact(&mut header[..1])
         .await
@@ -301,7 +807,8 @@ pub(crate) async fn read_ready(io: &mut (impl AsyncRead + Unpin)) -> BridgeResul
         io.read_exact(&mut header[1..])
             .await
             .map_err(BridgeError::transport)?;
-        read_body(io, header).await
+        let frame = read_body(io, header).await?;
+        Ok((frame, u32::from_be_bytes(header) as usize + header.len()))
     })
     .await
     .map_err(|_| BridgeError::local("transport_error", "IPC frame read timed out"))?
@@ -347,7 +854,8 @@ impl<'de> Deserialize<'de> for Fields {
                 let mut fields = HashMap::new();
                 while let Some(key) = entries.next_key::<String>()? {
                     if fields.contains_key(&key) {
-                        return Err(de::Error::custom(format!("duplicate field {key:?}")));
+                        // Receipt field names are untrusted even before request routing.
+                        return Err(de::Error::custom("duplicate IPC field"));
                     }
                     fields.insert(key, entries.next_value()?);
                 }
@@ -369,8 +877,8 @@ impl Fields {
     }
 
     fn finish(self) -> BridgeResult<()> {
-        if let Some(field) = self.0.keys().next() {
-            return Err(BridgeError::protocol(format!("unknown field {field:?}")));
+        if !self.0.is_empty() {
+            return Err(BridgeError::protocol("unknown IPC field"));
         }
         Ok(())
     }
@@ -423,28 +931,107 @@ pub(crate) fn decode(body: &[u8]) -> BridgeResult<Frame> {
         }
         "request" => {
             fields.take::<CoreId>("instance_id")?;
-            fields.take::<RequestId>("request_id")?;
+            let id = fields.take::<RequestId>("request_id")?;
             let method: String = fields.take("method")?;
-            let params: Box<RawValue> = fields.take("params")?;
-            decode_command(&method, &params)?;
-            Frame::Request
+            let request = fields
+                .take::<Box<RawValue>>("params")
+                .and_then(|params| decode_command(&method, &params, body.len() + 4, &id))
+                .and_then(|()| fields.finish());
+            return request
+                .map(|()| Frame::Request)
+                .map_err(|err| match method.as_str() {
+                    "workspace_diff" => workspace_diff_error(err.with_id(id)),
+                    "rename_root" | "delete_root" | "cancel_task" => {
+                        session_manage_error(err.with_id(id))
+                    }
+                    "preset_models_discover"
+                    | "official_setup_check"
+                    | "official_models_discover" => inspection_error(err),
+                    "profiles_list" | "profile_get" => profile_error(err),
+                    "profile_save" | "profile_archive" | "profile_delete" => {
+                        profile_error(err.with_id(id))
+                    }
+                    "profile_preflight" => profile_use_error(err),
+                    "workflows_list" | "workflow_get" | "workflow_preflight" => workflow_error(err),
+                    "workflow_save" | "workflow_archive" | "workflow_delete" => {
+                        workflow_error(err.with_id(id))
+                    }
+                    "workflow_start" => workflow_start_error(err.with_id(id)),
+                    "workflow_decide" | "workflow_resolve_run" => {
+                        workflow_control_error(err.with_id(id))
+                    }
+                    "workflow_view" | "workflow_subscribe" => workflow_view_error(err.with_id(id)),
+                    "start_turn"
+                    | "media_upload"
+                    | "media_stat"
+                    | "media_read"
+                    | "media_upload_begin"
+                    | "media_upload_chunk"
+                    | "media_upload_commit"
+                    | "media_export" => profile_use_error(err.with_id(id)),
+                    _ => err,
+                });
         }
         "result" => {
-            let id = fields.take("request_id")?;
+            let id: RequestId = fields.take("request_id")?;
             let value: Box<RawValue> = fields.take("value")?;
-            Frame::Result(id, Box::new(decode_reply(&value, body.len() + 4)?))
+            let reply =
+                decode_reply(&value, body.len() + 4, &id).map_err(|err| err.with_id(id.clone()))?;
+            if matches!(&reply, Reply::WorkflowSubscribe(s) if s.subscription_id != id) {
+                return Err(
+                    BridgeError::protocol("mismatched workflow subscription ID").with_id(id)
+                );
+            }
+            Frame::Result(id, Box::new(reply))
         }
-        "error" => Frame::Error(decode_error(&mut fields)?),
+        "error" => {
+            let mut error = decode_error(&mut fields)?;
+            // Only main-connection workflow errors may carry a location.
+            // All other codes and the logs pipe reject it in Fields::finish.
+            if error.code == "workflow_invalid" {
+                error.diagnostic = fields.optional("diagnostic")?;
+            }
+            // Preserve field presence for strict start receipts without
+            // exposing peer text on a misaddressed workflow error.
+            if error.code.starts_with("workflow_") {
+                error.detail = error.detail.map(|_| String::new());
+            }
+            Frame::Error(error)
+        }
+        "workflow_delta" => {
+            let id = fields.take("subscription_id")?;
+            let tree_id = fields.take("tree_id")?;
+            let prev_state_seq = fields.take("prev_state_seq")?;
+            let state_seq = fields.take("state_seq")?;
+            if body.len() + 4 > MAX_PAYLOAD {
+                // The payload fit the transport. Reject the oversized graph
+                // update in stream order without losing the main connection.
+                fields.take::<Box<RawValue>>("changes")?;
+                Frame::WorkflowGap(id)
+            } else {
+                let delta = WorkflowDelta {
+                    tree_id,
+                    prev_state_seq,
+                    state_seq,
+                    changes: fields.take("changes")?,
+                };
+                delta.validate()?;
+                Frame::WorkflowDelta(id, delta)
+            }
+        }
         "event" => {
+            let id: RequestId = fields.take("subscription_id")?;
+            let tree = fields.take("tree_id")?;
             let event: TreeEvent = fields.take("event")?;
             event.validate()?;
+            if event.candidate.is_some() && !fits_longest_id(body.len() + 4, &id) {
+                return Err(BridgeError::protocol("oversized candidate event"));
+            }
             // Inspect opaque objects without translating JSON numbers or re-encoding the payload.
-            decode_json::<UniqueKeys>(&event.payload)?;
-            Frame::Event(
-                fields.take("subscription_id")?,
-                fields.take("tree_id")?,
-                event,
-            )
+            decode_json::<UniqueKeys<true>>(&event.payload)?;
+            event.validate_candidate(&tree)
+                .map_err(|_| BridgeError::protocol("invalid candidate event"))?;
+            Frame::Event(id, tree, event)
         }
         "snapshot" => {
             let id = fields.take("subscription_id")?;
@@ -468,13 +1055,63 @@ pub(crate) fn decode(body: &[u8]) -> BridgeResult<Frame> {
     Ok(frame)
 }
 
-fn decode_command(method: &str, raw: &RawValue) -> BridgeResult<()> {
+fn decode_command(
+    method: &str,
+    raw: &RawValue,
+    frame_size: usize,
+    id: &RequestId,
+) -> BridgeResult<()> {
     let command = match method {
         "list_roots" => Command::ListRoots(decode_json(raw)?),
+        "list_workspaces" => Command::ListWorkspaces(decode_json(raw)?),
+        "list_sessions" => Command::ListSessions(decode_json(raw)?),
+        "workspace_diff" => Command::WorkspaceDiff(decode_json(raw)?),
+        "rename_root" => Command::RenameRoot(decode_json(raw)?),
+        "delete_root" => Command::DeleteRoot(decode_json(raw)?),
         "root_view" => Command::RootView(decode_json(raw)?),
-        "root_history" => Command::RootHistory(decode_json(raw)?),
+        "root_history" => Command::RootHistory(decode_json(raw).map_err(history_error)?),
+        "task_history" => Command::TaskHistory(decode_json(raw).map_err(history_error)?),
+        "history_input_read" => Command::HistoryInputRead(decode_json(raw).map_err(history_error)?),
+        "config_catalog" => Command::ConfigCatalog(decode_json(raw)?),
+        "config_get" => Command::ConfigGet(decode_json(raw)?),
+        "config_init" => Command::ConfigInit(decode_config(raw)?),
+        "config_apply" => Command::ConfigApply(decode_config(raw)?),
+        "credential_set" => Command::CredentialSet(decode_config(raw)?),
+        "credential_delete" => Command::CredentialDelete(decode_config(raw)?),
+        "provider_probe" => Command::ProviderProbe(decode_json(raw)?),
+        "provider_models_discover" => Command::ProviderModelsDiscover(decode_json(raw)?),
+        "preset_models_discover" => Command::PresetModelsDiscover(decode_json(raw)?),
+        "model_metadata_refresh" => Command::ModelMetadataRefresh(decode_json(raw)?),
+        "official_cli_check" => Command::OfficialCliCheck(decode_json(raw)?),
+        "official_setup_check" => Command::OfficialSetupCheck(decode_json(raw)?),
+        "official_models_discover" => Command::OfficialModelsDiscover(decode_json(raw)?),
+        "profiles_list" => Command::ProfilesList(decode_json(raw)?),
+        "profile_get" => Command::ProfileGet(decode_json(raw)?),
+        "profile_save" => Command::ProfileSave(decode_json(raw)?),
+        "profile_archive" => Command::ProfileArchive(decode_json(raw)?),
+        "profile_delete" => Command::ProfileDelete(decode_json(raw)?),
+        "profile_preflight" => Command::ProfilePreflight(decode_json(raw)?),
+        "workflows_list" => Command::WorkflowsList(decode_json(raw)?),
+        "workflow_get" => Command::WorkflowGet(decode_json(raw)?),
+        "workflow_save" => Command::WorkflowSave(decode_json(raw)?),
+        "workflow_archive" => Command::WorkflowArchive(decode_json(raw)?),
+        "workflow_delete" => Command::WorkflowDelete(decode_json(raw)?),
+        "workflow_preflight" => Command::WorkflowPreflight(decode_json(raw)?),
+        "workflow_start" => Command::WorkflowStart(decode_json(raw)?),
+        "workflow_view" => Command::WorkflowView(decode_json(raw)?),
+        "workflow_subscribe" => Command::WorkflowSubscribe(decode_json(raw)?),
+        "workflow_decide" => Command::WorkflowDecide(decode_json(raw)?),
+        "workflow_resolve_run" => Command::WorkflowResolveRun(decode_json(raw)?),
+        "media_upload" => Command::MediaUpload(decode_json(raw)?),
+        "media_upload_begin" => Command::MediaUploadBegin(decode_json(raw)?),
+        "media_upload_chunk" => Command::MediaUploadChunk(decode_json(raw)?),
+        "media_upload_commit" => Command::MediaUploadCommit(decode_json(raw)?),
+        "media_stat" => Command::MediaStat(decode_json(raw)?),
+        "media_read" => Command::MediaRead(decode_json(raw)?),
+        "media_export" => Command::MediaExport(decode_json(raw)?),
         "start_turn" => Command::StartTurn(decode_json(raw)?),
         "cancel_run" => Command::CancelRun(decode_json(raw)?),
+        "cancel_task" => Command::CancelTask(decode_json(raw)?),
         "subscribe" => Command::Subscribe(decode_json(raw)?),
         "unsubscribe" => Command::Unsubscribe(decode_json(raw)?),
         "get_interaction" => Command::GetInteraction(decode_json(raw)?),
@@ -489,33 +1126,297 @@ fn decode_command(method: &str, raw: &RawValue) -> BridgeResult<()> {
         }
     };
     command
-        .validate()
+        .check_frame_size(frame_size, id)
+        .and_then(|()| command.validate(None))
         .map_err(|err| BridgeError::protocol(err.to_string()))
 }
 
-fn decode_reply(raw: &RawValue, frame_size: usize) -> BridgeResult<Reply> {
+// Named headers and model keys, like fixed fields, must be unique. Do not
+// expose a rejected key or value in a disconnect notification.
+fn decode_config<T: DeserializeOwned>(raw: &RawValue) -> BridgeResult<T> {
+    decode_json::<UniqueKeys>(raw)
+        .and_then(|_| decode_json(raw))
+        .map_err(|_| BridgeError::protocol("invalid configuration object"))
+}
+
+fn inspection_report<T: DeserializeOwned>(
+    raw: &RawValue,
+    valid: fn(&T) -> bool,
+) -> BridgeResult<T> {
+    let report = decode_json(raw)?;
+    if !valid(&report) {
+        return Err(BridgeError::protocol("invalid inspection report"));
+    }
+    Ok(report)
+}
+
+fn decode_reply(raw: &RawValue, frame_size: usize, id: &RequestId) -> BridgeResult<Reply> {
     let mut fields: Fields = decode_json(raw)?;
+    if fields.0.contains_key("workspace_diff") {
+        let invalid = || BridgeError::protocol("invalid workspace diff result");
+        if fields.0.len() != 1 || !fits_longest_id(frame_size, id) {
+            return Err(invalid());
+        }
+        let page: WorkspaceDiffPage = fields.take("workspace_diff").map_err(|_| invalid())?;
+        if !page.valid() {
+            return Err(invalid());
+        }
+        return Ok(Reply::WorkspaceDiff(page));
+    }
+    // Both history_input_read and media_read also carry next_offset.
+    if fields.0.contains_key("upload_id")
+        || fields.0.len() == 1 && fields.0.contains_key("next_offset")
+    {
+        let invalid = || BridgeError::protocol("invalid upload progress");
+        if frame_size > MAX_RECEIPT {
+            return Err(invalid());
+        }
+        if fields.0.contains_key("upload_id") {
+            let result: MediaUploadBeginResult = decode_json(raw).map_err(|_| invalid())?;
+            if result.next_offset != 0 {
+                return Err(invalid());
+            }
+            return Ok(Reply::MediaUploadBegin(result));
+        }
+        let result: MediaUploadChunkResult = decode_json(raw).map_err(|_| invalid())?;
+        if !result.valid() {
+            return Err(invalid());
+        }
+        return Ok(Reply::MediaUploadChunk(result));
+    }
+    if fields.0.contains_key("media_id") {
+        let invalid = || BridgeError::protocol("invalid media metadata");
+        if fields.0.contains_key("data_b64") {
+            if frame_size > MAX_PAYLOAD {
+                return Err(invalid());
+            }
+            let result: MediaReadResult = decode_json(raw).map_err(|_| invalid())?;
+            if !result.valid() {
+                return Err(invalid());
+            }
+            return Ok(Reply::MediaRead(result));
+        }
+        if fields.0.contains_key("workspace_key") {
+            let result: MediaStatResult = decode_json(raw).map_err(|_| invalid())?;
+            if !result.mime.valid_metadata(result.bytes, result.duration_ms)
+                || result.state == MediaState::Bound && result.tree_id.is_none()
+            {
+                return Err(invalid());
+            }
+            return Ok(Reply::MediaStat(result));
+        }
+        if frame_size > MAX_RECEIPT {
+            return Err(invalid());
+        }
+        if !fields.0.contains_key("mime") {
+            let result: MediaExportResult = decode_json(raw).map_err(|_| invalid())?;
+            if !image_size(result.bytes) {
+                return Err(invalid());
+            }
+            return Ok(Reply::MediaExport(result));
+        }
+        if fields.0.contains_key("duration_ms") {
+            let result: MediaUploadCommitResult = decode_json(raw).map_err(|_| invalid())?;
+            if !result.valid() {
+                return Err(invalid());
+            }
+            return Ok(Reply::MediaUploadCommit(result));
+        }
+        let result: MediaUploadResult = decode_json(raw).map_err(|_| invalid())?;
+        if !image_size(result.bytes) {
+            return Err(invalid());
+        }
+        return Ok(Reply::MediaUpload(result));
+    }
+    if fields.0.contains_key("workflow_view") || fields.0.contains_key("workflow_subscription") {
+        if fields.0.len() != 1 || frame_size > MAX_PAYLOAD {
+            return Err(BridgeError::protocol("invalid workflow view frame"));
+        }
+        if let Some(page) = fields.optional::<WorkflowPage>("workflow_view")? {
+            page.validate()?;
+            return Ok(Reply::WorkflowView(page));
+        }
+        return fields
+            .take("workflow_subscription")
+            .map(Reply::WorkflowSubscribe);
+    }
+    if fields.0.contains_key("workflows") || fields.0.contains_key("workflow") {
+        // Template reads use the common payload limit, excluding the header.
+        if fields.0.contains_key("workflows") {
+            let page: WorkflowsListResult = decode_json(raw)?;
+            page.validate()?;
+            return Ok(Reply::WorkflowsList(page));
+        }
+        let mut detail: Box<WorkflowGetResult> = decode_json(raw)?;
+        detail.validate()?;
+        return Ok(Reply::WorkflowGet(detail));
+    }
+    if fields.0.contains_key("workflow_ref") {
+        let result: WorkflowPreflightResult = decode_json(raw)?;
+        result.validate()?;
+        return Ok(Reply::WorkflowPreflight(result));
+    }
+    if let Some(receipt) = fields.0.get("workflow_write") {
+        if fields.0.len() != 1 || frame_size > MAX_RECEIPT {
+            return Err(BridgeError::protocol("invalid workflow receipt frame"));
+        }
+        let receipt: WorkflowWriteReceipt = decode_json(receipt)?;
+        receipt.validate()?;
+        return Ok(Reply::WorkflowWrite(receipt));
+    }
+    if let Some(receipt) = fields.0.get("profile_write") {
+        if fields.0.len() != 1 || frame_size > MAX_RECEIPT {
+            return Err(BridgeError::protocol("invalid profile receipt frame"));
+        }
+        let receipt: ProfileWriteReceipt = decode_json(receipt)?;
+        receipt.validate()?;
+        return Ok(Reply::ProfileWrite(receipt));
+    }
+    if fields.0.contains_key("profiles")
+        || fields.0.contains_key("profile")
+        || fields.0.contains_key("ref")
+    {
+        if frame_size > MAX_PAYLOAD {
+            return Err(BridgeError::protocol(
+                "profile frame including its header exceeds 1 MiB",
+            ));
+        }
+        if fields.0.contains_key("profiles") {
+            let page: ProfilesListResult = decode_json(raw)?;
+            page.validate()?;
+            return Ok(Reply::ProfilesList(page));
+        }
+        if let Some(profile) = fields.0.get("profile") {
+            if profile.get().len() > MAX_PROFILE_BYTES {
+                return Err(BridgeError::protocol("profile exceeds 128 KiB"));
+            }
+            let mut detail: Box<ProfileGetResult> = decode_json(raw)?;
+            detail.validate()?;
+            return Ok(Reply::ProfileGet(detail));
+        }
+        let result: ProfilePreflightResult = decode_json(raw)?;
+        result.validate()?;
+        return Ok(Reply::ProfilePreflight(result));
+    }
+    if fields.0.contains_key("root_history")
+        || fields.0.contains_key("task_history")
+        || fields.0.contains_key("next_offset")
+    {
+        if frame_size > MAX_PAYLOAD {
+            return Err(BridgeError::protocol(
+                "history frame including its header exceeds 1 MiB",
+            ));
+        }
+        if let Some(page) = fields
+            .optional::<RootHistoryPage>("root_history")
+            .map_err(history_error)?
+        {
+            fields.finish()?;
+            page.validate()?;
+            if page.records.iter().any(|r| r.candidate.is_some()) && !fits_longest_id(frame_size, id) {
+                return Err(BridgeError::protocol("oversized root candidate history"));
+            }
+            return Ok(Reply::RootHistory(page));
+        }
+        if let Some(page) = fields
+            .optional::<TaskHistoryPage>("task_history")
+            .map_err(history_error)?
+        {
+            fields.finish()?;
+            page.validate()?;
+            if page.records.iter().any(|r| r.candidate.is_some()) && !fits_longest_id(frame_size, id) {
+                return Err(BridgeError::protocol("oversized task candidate history"));
+            }
+            return Ok(Reply::TaskHistory(page));
+        }
+        let chunk: HistoryInputReadResult = decode_json(raw).map_err(history_error)?;
+        chunk.validate()?;
+        return Ok(Reply::HistoryInputRead(chunk));
+    }
+    if let Some(config) = fields.0.get("config") {
+        if fields.0.len() != 1 {
+            return Err(BridgeError::protocol(
+                "unexpected configuration result fields",
+            ));
+        }
+        let view: Box<ConfigView> = decode_config(config)?;
+        view.validate()?;
+        return Ok(Reply::ConfigGet(view));
+    }
+    if let Some(receipt) = fields.0.get("config_write") {
+        if fields.0.len() != 1 || frame_size > MAX_RECEIPT {
+            return Err(BridgeError::protocol("invalid configuration receipt frame"));
+        }
+        let receipt: ConfigWriteReceipt = decode_config(receipt)?;
+        if receipt.saved_revision.is_empty() {
+            return Err(BridgeError::protocol("missing saved revision"));
+        }
+        return Ok(Reply::ConfigWrite(receipt));
+    }
     let reply = if fields.0.is_empty() {
+        if frame_size > MAX_RECEIPT {
+            return Err(BridgeError::protocol("oversized empty receipt"));
+        }
         Reply::Empty
+    } else if let Some(report) = fields.0.remove("provider_probe") {
+        Reply::ProviderProbe(inspection_report(&report, ProviderProbeReport::valid)?)
+    } else if let Some(report) = fields.0.remove("provider_models_discover") {
+        Reply::ProviderModelsDiscover(inspection_report(
+            &report,
+            ProviderModelsDiscoverReport::valid,
+        )?)
+    } else if let Some(report) = fields.0.remove("preset_models_discover") {
+        Reply::PresetModelsDiscover(inspection_report(
+            &report,
+            PresetModelsDiscoverReport::valid,
+        )?)
+    } else if let Some(report) = fields.0.remove("model_metadata_refresh") {
+        Reply::ModelMetadataRefresh(inspection_report(
+            &report,
+            ModelMetadataRefreshReport::valid,
+        )?)
+    } else if let Some(report) = fields.0.remove("official_cli_check") {
+        Reply::OfficialCliCheck(inspection_report(&report, OfficialCliCheckReport::valid)?)
+    } else if let Some(report) = fields.0.remove("official_setup_check") {
+        Reply::OfficialSetupCheck(inspection_report(&report, OfficialSetupCheckReport::valid)?)
+    } else if let Some(report) = fields.0.remove("official_models_discover") {
+        Reply::OfficialModelsDiscover(inspection_report(
+            &report,
+            OfficialModelsDiscoverReport::valid,
+        )?)
     } else if fields.0.contains_key("roots") {
         let list: ListRootsResult = decode_json(raw)?;
         list.validate()?;
         return Ok(Reply::ListRoots(list));
+    } else if fields.0.contains_key("workspaces") || fields.0.contains_key("sessions") {
+        if frame_size > MAX_PAYLOAD {
+            return Err(BridgeError::protocol(
+                "workspace index frame including its header exceeds 1 MiB",
+            ));
+        }
+        // Serde diagnostics may quote an untrusted path or title.
+        let invalid = |_| BridgeError::protocol("invalid workspace index result");
+        if fields.0.contains_key("workspaces") {
+            let page: ListWorkspacesResult = decode_json(raw).map_err(invalid)?;
+            page.validate()?;
+            return Ok(Reply::ListWorkspaces(page));
+        }
+        let page: ListSessionsResult = decode_json(raw).map_err(invalid)?;
+        page.validate()?;
+        return Ok(Reply::ListSessions(page));
     } else if fields.0.contains_key("root_view") {
         let view: RootView = fields.take("root_view")?;
         view.validate()?;
         Reply::RootView(view)
-    } else if fields.0.contains_key("root_history") {
-        if frame_size > MAX_PAYLOAD {
-            return Err(BridgeError::protocol(
-                "root_history frame including its header exceeds 1 MiB",
-            ));
-        }
-        let page: RootHistoryPage = fields.take("root_history")?;
+    } else if fields.0.contains_key("catalog") {
+        let page: CatalogPage = fields.take("catalog")?;
         page.validate()?;
-        Reply::RootHistory(page)
+        Reply::ConfigCatalog(page)
     } else if fields.0.contains_key("interaction") {
         let detail: InteractionDetail = fields.take("interaction")?;
+        if detail.media.is_some() && frame_size > MAX_PAYLOAD {
+            return Err(BridgeError::protocol("oversized media interaction"));
+        }
         detail.validate()?;
         Reply::Interaction(detail)
     } else if fields.0.contains_key("source") {
@@ -523,7 +1424,12 @@ fn decode_reply(raw: &RawValue, frame_size: usize) -> BridgeResult<Reply> {
     } else if fields.0.contains_key("handoff") {
         Reply::TurnHandoff(fields.take("handoff")?)
     } else if fields.0.contains_key("tree_id") {
-        return Ok(Reply::StartTurn(decode_json(raw)?));
+        if frame_size > MAX_RECEIPT {
+            return Err(BridgeError::protocol("oversized start_turn receipt"));
+        }
+        return decode_json(raw)
+            .map(Reply::StartTurn)
+            .map_err(|_| BridgeError::protocol("invalid start_turn receipt"));
     } else if fields.0.contains_key("mode") {
         return Ok(Reply::Subscribe(decode_json(raw)?));
     } else {
@@ -545,6 +1451,7 @@ fn decode_error(fields: &mut Fields) -> BridgeResult<BridgeError> {
     };
     if !token(&code)
         || !scope_valid
+        || code == "workflow_invalid" && detail.is_some()
         || detail
             .as_ref()
             .is_some_and(|text| request_id.is_none() || text.is_empty())
@@ -556,19 +1463,20 @@ fn decode_error(fields: &mut Fields) -> BridgeResult<BridgeError> {
         request_id,
         detail,
         supported_major,
+        diagnostic: None,
     })
 }
 
-struct UniqueKeys;
+struct UniqueKeys<const EVENT: bool = false>;
 
-impl<'de> Deserialize<'de> for UniqueKeys {
+impl<'de, const EVENT: bool> Deserialize<'de> for UniqueKeys<EVENT> {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         deserializer.deserialize_any(Self)
     }
 }
 
-impl<'de> Visitor<'de> for UniqueKeys {
-    type Value = UniqueKeys;
+impl<'de, const EVENT: bool> Visitor<'de> for UniqueKeys<EVENT> {
+    type Value = Self;
 
     fn expecting(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         out.write_str("a JSON value with unique object keys")
@@ -577,6 +1485,13 @@ impl<'de> Visitor<'de> for UniqueKeys {
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self, A::Error> {
         let mut seen = HashSet::new();
         while let Some(key) = map.next_key::<String>()? {
+            // The negotiated extension is a sibling of payload. No payload
+            // (including a base frame on a restricted connection) can carry it.
+            if EVENT && matches!(key.as_str(), "candidate" | "candidate_count" | "candidate_exhausted"
+                | "session_binding" | "initial_prompt" | "fallbacks")
+            {
+                return Err(de::Error::custom("private event payload field"));
+            }
             if !seen.insert(key) {
                 return Err(de::Error::custom("duplicate event payload key"));
             }

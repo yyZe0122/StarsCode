@@ -1,0 +1,73 @@
+.profile-management {
+  color: inherit;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 1rem;
+  width: min(40rem, 100vw - 2rem);
+  max-width: none;
+  max-height: min(44rem, 100vh - 2rem);
+  padding: 0;
+  overflow: hidden;
+  box-shadow: 0 16px 64px #10101836;
+  overflow-wrap: anywhere;
+}
+.profile-management::backdrop { background: #13131b62; }
+.profile-management[open] {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: auto minmax(0, 1fr) auto;
+}
+.profile-management > h2 {
+  padding: 0.75rem 1.25rem;
+  font-size: 1rem;
+  border-bottom: 1px solid var(--line);
+}
+.profile-management-body {
+  overflow: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  padding: 0.75rem 1rem 1rem;
+}
+.profile-management-body > .fields { margin: 0 0.25rem 0.625rem; gap: 0.125rem 0.875rem; }
+.profile-management-body > .fields dd { unicode-bidi: plaintext; white-space: pre-wrap; }
+.profile-management-body > .fields dd:last-child { user-select: all; }
+.profile-impact, .profile-write-status {
+  padding: 0.5rem 0.75rem;
+  margin: 0 0.25rem 0.625rem;
+  background: var(--note);
+  color: var(--warn);
+  border-radius: 0.5rem;
+}
+.profile-management .profile-editor { overflow: visible; }
+.profile-management-body > .profile-models {
+  padding: 0.625rem 0.75rem;
+  margin: 0 0.25rem 0.75rem;
+  background: var(--side);
+  border-radius: 0.5rem;
+}
+.profile-management .profile-editor:disabled :is(input, textarea, select) {
+  color: inherit;
+  opacity: 1;
+  background: var(--side);
+}
+.profile-comparison:not(:empty) { margin: 0.75rem 0.25rem; }
+.profile-comparison > h3 { margin-block: 0.5rem; color: var(--accent); }
+.profile-comparison > h3:last-child { border-top: 1px solid var(--line); padding-top: 0.75rem; }
+.profile-management-buttons {
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  max-height: 32vh;
+  padding: 0.625rem 1rem;
+  border-top: 1px solid var(--line);
+  overflow: auto;
+}
+.profile-management-buttons button:first-child { margin-right: auto; }
+.profile-management-buttons .profile-danger { background: var(--error); color: var(--surface); }
+.profile-management-buttons .profile-danger:enabled:hover { background: var(--error); filter: brightness(1.1); }
+
+@media (max-width: 32rem) {
+  .profile-management { width: calc(100vw - 1rem); max-height: calc(100vh - 1rem); }
+  .profile-management-body, .profile-management-buttons { padding: 0.625rem; }
+  .profile-management > h2 { padding: 0.625rem 0.875rem; }
+  .profile-management .fields { grid-template-columns: minmax(0, 1fr); }
+}

@@ -1,0 +1,167 @@
+export type ConfigGetParams =
+  | { provider_id?: never; model_key?: never }
+  | { provider_id: string; model_key?: string };
+
+export type ConfigSlot = "main" | "subagent" | "compact" | "web";
+export type OfficialDriver = "codex" | "claude" | "acp" | "antigravity";
+export type AuthMode = "local" | "isolated";
+export type ProviderLocale = { LANG?: string; LC_ALL?: string };
+
+export interface ModelFields {
+  name?: string;
+  id?: string;
+  responseFormat?: string;
+  temperature?: number;
+  maxTokens?: number;
+  contextWindow?: number;
+  limit?: { context?: number; output?: number };
+  reasoningEffort?: string;
+  nativeCompaction?: boolean;
+  imageInput?: boolean;
+  imageOutput?: boolean;
+  videoInput?: boolean;
+}
+
+// Keep by omission, remove a reference with "", or bind a named environment key.
+export type CredentialRef = "" | `{env:${string}}`;
+
+export interface OptionsFields {
+  baseURL?: string;
+  completionPath?: string;
+  responseFormat?: string;
+  anthropicVersion?: string;
+  apiKey?: CredentialRef;
+  headers?: Record<string, CredentialRef>;
+}
+
+export interface HttpProviderFields {
+  type?: string;
+  protocol?: string;
+  options?: OptionsFields;
+  models?: Record<string, ModelFields>;
+  driver?: never;
+  auth_mode?: never;
+  model_ids?: never;
+  model_efforts?: never;
+  executable?: never;
+  acp_profile?: never;
+  env?: never;
+}
+
+export interface OfficialProviderFields {
+  driver?: OfficialDriver;
+  auth_mode?: AuthMode;
+  // Replace the local list of raw IDs. Omit to keep it or send [] to clear.
+  model_ids?: string[];
+  // Replace preferences keyed by raw model ID. Omit to keep them or send {} to clear.
+  model_efforts?: Record<string, string>;
+  executable?: string;
+  acp_profile?: "kimi-code" | "";
+  env?: ProviderLocale;
+  type?: never;
+  protocol?: never;
+  options?: never;
+  models?: never;
+}
+
+export type ProviderFields = HttpProviderFields | OfficialProviderFields;
+
+export interface ConfigInitParams {
+  expected_revision: string;
+  provider: { id: string; fields: ProviderFields };
+  main: string;
+}
+
+export type ConfigOperation =
+  | { op: "put_provider"; provider_id: string; fields: ProviderFields }
+  | { op: "delete_provider"; provider_id: string }
+  | { op: "put_model"; provider_id: string; model_key: string; fields: ModelFields }
+  | { op: "delete_model"; provider_id: string; model_key: string }
+  | { op: "set_binding"; slot: ConfigSlot; ref: string };
+
+export interface ConfigApplyParams {
+  expected_revision: string;
+  ops: ConfigOperation[];
+}
+
+export type CredentialTarget =
+  | { provider_id: string; field: "apiKey"; header?: never }
+  | { provider_id: string; field: "headers"; header: string };
+
+interface CredentialParams {
+  expected_revision: string;
+  target: CredentialTarget;
+  key: string;
+}
+
+export type CredentialSetParams = CredentialParams & { value: string };
+export type CredentialDeleteParams = CredentialParams & { value?: never };
+
+export interface CredentialView {
+  source: "none" | "env" | "file" | "literal";
+  key?: string;
+  local_set: boolean;
+  process_override: boolean;
+}
+
+export interface OptionsView {
+  baseURL: string;
+  completionPath?: string;
+  // When true, one or both URLs are display-only projections.
+  url_redacted: boolean;
+  responseFormat?: string;
+  anthropicVersion?: string;
+  apiKey: CredentialView;
+  headers?: Record<string, CredentialView>;
+}
+
+export type ProviderView = { id: string } & (
+  | {
+      type?: string;
+      protocol?: string;
+      options: OptionsView;
+      driver?: never;
+      auth_mode?: never;
+      model_ids?: never;
+      model_efforts?: never;
+      executable?: never;
+      acp_profile?: never;
+      env?: never;
+    }
+  | {
+      driver: OfficialDriver;
+      auth_mode?: AuthMode;
+      model_ids?: string[];
+      model_efforts?: Record<string, string>;
+      executable: string;
+      acp_profile?: "kimi-code";
+      env?: ProviderLocale;
+      type?: never;
+      protocol?: never;
+      options?: never;
+    }
+);
+
+export type ConfigFile = "agent.json" | "agent.local.json";
+
+export interface ConfigDiagnostic {
+  file: ConfigFile | "env";
+  code: "invalid_fields" | "invalid_json" | "duplicate_key" | "invalid_env";
+  offset?: number;
+}
+
+export interface ConfigWriteReceipt {
+  saved_revision: string;
+  restart_required: boolean;
+}
+
+export interface ConfigView extends ConfigWriteReceipt {
+  state: "missing" | "editable" | "invalid";
+  active_file: ConfigFile | null;
+  runtime_revision: string | null;
+  main: string;
+  models?: Partial<Record<Exclude<ConfigSlot, "main">, string>>;
+  provider?: ProviderView;
+  model?: ModelFields;
+  diagnostic?: ConfigDiagnostic;
+}

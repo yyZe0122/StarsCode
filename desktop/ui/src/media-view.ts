@@ -1,0 +1,302 @@
+import { media_export, media_read, type WriteGuard } from "./bridge";
+import { uncertainWrites } from "./media-input";
+import type { ThreadSession } from "./session";
+import { element } from "./turn";
+import { supportsVideoInput, videoMime, type BridgeError, type MediaRef, type Negotiated } from "./types";
+import "./media-view.css";
+
+const chunkSize = 65536;
+
+// The reference comes from a checked history row or the current approval.
+// No partial data is exposed to a decoder, a DOM attribute or an event.
+async function readCommitted(workspace: string, ref: MediaRef, guard: WriteGuard) {
+  const { tree_id, media_id, bytes, mime, sha256 } = ref;
+  const data = new Uint8Array(bytes);
+  for (let offset = 0; offset < bytes;) {
+    if (!guard.current()) return;
+    const params = { workspace, tree_id, media_id, offset, length: chunkSize };
+    const part = await media_read({ ...guard, params }, ref);
+    if (!guard.current()) return;
+    const next = Math.min(bytes, offset + chunkSize);
+    if (Object.keys(part).length !== 8 || part.media_id !== media_id || part.bytes !== bytes
+      || part.mime !== mime || part.sha256 !== sha256 || part.offset !== offset || part.next_offset !== next
+      || part.eof !== (next === bytes) || typeof part.data_b64 !== "string"
+      || part.data_b64.length !== Math.ceil((next - offset) / 3) * 4) throw new Error();
+    const binary = atob(part.data_b64);
+    if (binary.length !== next - offset || btoa(binary) !== part.data_b64) throw new Error();
+    for (let i = 0; i < binary.length; i++) data[offset + i] = binary.charCodeAt(i);
+    offset = next;
+  }
+  const digest = await crypto.subtle.digest("SHA-256", data);
+  if (!guard.current()) return;
+  if (Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, "0")).join("") !== sha256) throw new Error();
+  return new Blob([data], { type: mime });
+}
+
+function releaseVideo(body: HTMLElement) {
+  const video = body.querySelector("video");
+  if (!video) return;
+  const url = video.src;
+  video.onerror = null;
+  video.pause();
+  video.removeAttribute("src");
+  video.load();
+  video.remove();
+  URL.revokeObjectURL(url);
+}
+
+async function preview(body: HTMLElement, workspace: string, ref: MediaRef, guard: WriteGuard) {
+  const video = videoMime(ref.mime);
+  const kind = video ? "视频" : "图片";
+  const status = element("p", "正在读取并校验" + kind + "…");
+  status.setAttribute("role", "status");
+  body.append(status);
+  try {
+    const blob = await readCommitted(workspace, ref, guard);
+    if (!blob || !guard.current()) return;
+    if (video) {
+      const player = element("video");
+      player.setAttribute("aria-label", "已校验的待审视频");
+      player.controls = true;
+      player.autoplay = false;
+      player.preload = "metadata";
+      player.setAttribute("controlslist", "nodownload noremoteplayback");
+      player.disablePictureInPicture = true;
+      player.disableRemotePlayback = true;
+      player.oncontextmenu = event => event.preventDefault();
+      player.ondragstart = event => event.preventDefault();
+      player.onerror = () => {
+        releaseVideo(body);
+        if (guard.current()) status.textContent = "此视频解码失败或当前系统不支持其编码。";
+      };
+      status.textContent = "长度和 SHA-256 已核对。使用播放器开始播放。";
+      player.src = URL.createObjectURL(blob);
+      body.append(player);
+      return;
+    }
+    const bitmap = await createImageBitmap(blob);
+    try {
+      if (!guard.current()) return;
+      const canvas = element("canvas");
+      canvas.setAttribute("role", "img");
+      canvas.setAttribute("aria-label", "已校验的图片");
+      const scale = Math.min(1, 2048 / Math.max(bitmap.width, bitmap.height));
+      canvas.width = Math.max(1, Math.round(bitmap.width * scale));
+      canvas.height = Math.max(1, Math.round(bitmap.height * scale));
+      canvas.getContext("2d")!.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+      status.textContent = bitmap.width + " × " + bitmap.height + " · SHA-256 已核对";
+      body.append(canvas);
+    } finally {
+      bitmap.close();
+    }
+  } catch (error) {
+    if (!guard.current()) return;
+    const code = (error as BridgeError)?.code;
+    status.textContent = code === "media_not_found" ? "未找到此" + kind + "，请重新核实所属会话。"
+      : code === "storage_error" ? "Core 无法核实完整副本，请检查存储。"
+      : "此" + kind + "读取、校验或解码失败。";
+  }
+}
+
+function relativeName(path: string) {
+  if (!path.trim() || /[\u0000-\u001f<>:"|?*\uD800-\uDFFF]/u.test(path)) return false;
+  return path.split(/[\\/]/).every(part => part && !/[. ]$/.test(part)
+    && !/^\.(git|starscode)$/i.test(part)
+    && !/^(con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³]) *(?:\.|$)/i.test(part));
+}
+
+interface ExportRecord {
+  workspace: string;
+  ref: MediaRef;
+  path: string;
+  status: "pending" | "unknown" | "done" | "rejected";
+  message: string;
+}
+
+function describe(record: ExportRecord) {
+  const { workspace, path, message, ref } = record;
+  return [workspace, path, "树 ID " + ref.tree_id, "SHA-256 " + ref.sha256, message].join("\n");
+}
+
+// One dialog owns the only active read. Durable effects are tracked separately
+// so a late receipt cannot affect a different item, even after switching back.
+export class MediaViewer {
+  readonly records = element("button", "另存回执", "quiet");
+  private readonly exports = new Set<ExportRecord>();
+  private active?: { dialog: HTMLDialogElement; current: () => boolean; close: () => void };
+
+  constructor(private readonly session: ThreadSession) {
+    window.addEventListener("pagehide", () => this.active?.close());
+    this.records.hidden = true;
+    this.records.setAttribute("aria-haspopup", "dialog");
+    this.records.onclick = () => {
+      const { workspace } = session;
+      const { dialog, body } = this.open("本项目的另存回执",
+        () => workspace === session.workspace && session.connection.status !== "closed");
+      const render = () => {
+        body.replaceChildren();
+        for (const record of this.exports) {
+          if (record.workspace !== workspace) continue;
+          body.append(element("p", describe(record)));
+          if (record.status === "pending") continue;
+          const dismiss = element("button", record.status === "unknown" ? "已核实原目标文件，解除锁定" : "关闭此提示");
+          dismiss.onclick = () => {
+            this.exports.delete(record);
+            this.update();
+            if (this.records.hidden) dialog.close();
+            else {
+              render();
+              body.focus();
+            }
+          };
+          body.append(dismiss);
+        }
+      };
+      this.refreshRecords = render;
+      dialog.addEventListener("close", () => {
+        if (this.refreshRecords === render) delete this.refreshRecords;
+      });
+      render();
+    };
+  }
+
+  private refreshRecords?: () => void;
+
+  update() {
+    if (this.active && !this.active.current()) this.active.close();
+    const items = [...this.exports].filter(record => record.workspace === this.session.workspace);
+    this.records.hidden = !items.length;
+    const label = items.some(item => item.status === "unknown") ? "另存结果待核实" : "另存回执";
+    if (this.records.textContent !== label) this.records.textContent = label;
+  }
+
+  private open(title: string, valid: () => boolean) {
+    this.active?.close();
+    const dialog = element("dialog", "", "media-view");
+    dialog.setAttribute("aria-label", title);
+    const header = element("header", "", "line");
+    const close = element("button", "关闭");
+    header.append(element("h2", title), close);
+    const body = element("section");
+    body.tabIndex = 0;
+    dialog.append(header, body);
+    const current = () => dialog.open && this.active?.dialog === dialog && valid();
+    const dismiss = () => {
+      releaseVideo(body);
+      dialog.close();
+    };
+    close.onclick = dismiss;
+    dialog.oncancel = event => {
+      event.preventDefault();
+      dismiss();
+    };
+    this.active = { dialog, current, close: dismiss };
+    dialog.onclose = () => {
+      releaseVideo(body);
+      if (this.active?.dialog === dialog) delete this.active;
+      const canvas = dialog.querySelector("canvas");
+      if (canvas) canvas.width = canvas.height = 0;
+      dialog.remove();
+      if (document.activeElement === document.body) {
+        document.querySelector<HTMLElement>("#workflow-progress:modal #workflow-close")?.focus();
+        if (document.activeElement === document.body) document.getElementById("output-scroll")!.focus({ preventScroll: true });
+      }
+    };
+    document.body.append(dialog);
+    dialog.showModal();
+    close.focus();
+    return { dialog, body, current };
+  }
+
+  row(ref: MediaRef, label: string, generated: boolean, ack: Negotiated) {
+    const { session } = this;
+    const { generation, workspace } = session;
+    const row = element("div", "", "media-item");
+    const video = videoMime(ref.mime);
+    const info = label + " · " + ref.mime + " · " + ref.bytes.toLocaleString() + " 字节"
+      + (ref.duration_ms ? " · " + ref.duration_ms / 1000 + " 秒" : "");
+    const read = element("button", video ? "预览视频" : "预览图片", "quiet");
+    read.setAttribute("aria-haspopup", "dialog");
+    row.append(element("span", info), read);
+    const valid = () => row.isConnected && !row.closest("[hidden], fieldset:disabled")
+      && session.generation === generation && session.workspace === workspace && session.selectedTree === ref.tree_id
+      && !session.isRemoved(ref.tree_id) && !session.deleteBlocked && session.subscribed
+      && session.connection.status === "connected" && session.connection.negotiated === ack
+      && ack.capabilities.includes("media_read") && (!video || supportsVideoInput(ack));
+    read.onclick = () => {
+      if (!valid()) return;
+      const { body, current } = this.open(label, valid);
+      body.append(element("p", info), element("code", "SHA-256 " + ref.sha256));
+      void preview(body, workspace, ref, { ack, current });
+    };
+    if (generated && !video && ack.capabilities.includes("media_export")) {
+      const save = element("button", "另存…", "quiet");
+      save.setAttribute("aria-haspopup", "dialog");
+      save.onclick = () => {
+        if (!valid()) return;
+        const { body, current } = this.open("另存生成图", valid);
+        body.append(element("p", info), element("code", "SHA-256 " + ref.sha256));
+        this.destination(body, workspace, ref, { ack, current });
+      };
+      row.append(save);
+    }
+    return row;
+  }
+
+  private destination(body: HTMLElement, workspace: string, ref: MediaRef, guard: WriteGuard) {
+    const label = element("label", "相对新文件名");
+    const input = element("input");
+    input.placeholder = "例如 images/result.webp";
+    input.autocomplete = "off";
+    input.spellcheck = false;
+    label.append(input);
+    const confirm = element("button", "确认新建文件", "primary");
+    const status = element("p");
+    status.setAttribute("role", "status");
+    body.append(element("p", "工作区\n" + workspace), element("p", "只在已有目录新建文件，保留原始格式，不覆盖同名文件。"),
+      label, status, confirm);
+    const blocked = () => [...this.exports].find(record =>
+      (record.status === "pending" || record.status === "unknown") &&
+      ((record.ref.tree_id === ref.tree_id && record.ref.media_id === ref.media_id)
+        || (record.ref.workspace_key === ref.workspace_key && record.path === input.value)));
+    const validate = () => {
+      const lock = blocked();
+      confirm.disabled = !!lock || !relativeName(input.value);
+      status.textContent = lock ? describe(lock) : confirm.disabled && input.value ? "请核对相对路径，不能越出工作区、使用设备名或私有目录。" : "";
+    };
+    input.oninput = validate;
+    validate();
+    confirm.onclick = async () => {
+      if (confirm.disabled || !guard.current() || blocked() || !relativeName(input.value)) return;
+      const path = input.value;
+      const record: ExportRecord = { workspace, ref, path, status: "pending", message: "正在等待另存回执…" };
+      this.exports.add(record);
+      input.readOnly = confirm.disabled = true;
+      status.textContent = record.message;
+      this.update();
+      try {
+        const params = { workspace, tree_id: ref.tree_id, media_id: ref.media_id, relative_path: path };
+        const id = await media_export({ ...guard, params }, ref);
+        record.status = "done";
+        record.message = "已新建文件，长度和 SHA-256 与原图一致。请求 ID " + id;
+      } catch (error) {
+        const { code, request_id } = error as BridgeError;
+        record.status = uncertainWrites.has(code) ? "unknown" : "rejected";
+        const reason = record.status === "unknown" ? "另存结果未知。请先核实原目标文件和摘要，同名文件不能证明成功。请在「另存结果待核实」中解锁。"
+          : code === "write_not_submitted" ? "请求未投递，请核对文件名和当前连接。"
+          : code === "export_conflict" ? "目标已存在，请改用新文件名。"
+          : "另存被拒绝，请核对原件、目录及权限。";
+        record.message = [reason, code, request_id].filter(Boolean).join(" · ");
+      }
+      this.update();
+      this.refreshRecords?.();
+      if (!guard.current()) return;
+      status.textContent = record.message;
+      if (record.status === "rejected") {
+        input.readOnly = false;
+        input.focus();
+      } else body.focus();
+    };
+    input.focus();
+  }
+}

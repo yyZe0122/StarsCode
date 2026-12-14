@@ -1,16 +1,22 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
+use serde::{Deserialize, Serialize};
 use starscode_desktop_bridge::*;
-use tauri::ipc::{Channel, Invoke, JavaScriptChannelId};
+use tauri::ipc::{Channel, Invoke, InvokeBody, JavaScriptChannelId, Request};
 use tauri::webview::{NewWindowResponse, PageLoadEvent, PermissionResponse};
 use tauri::{Manager, State, Webview, WebviewWindowBuilder, WindowEvent, Wry};
 use tokio::sync::{Mutex as AsyncMutex, mpsc, watch};
 use tokio::task::JoinHandle;
 
+mod logs;
+mod picker;
+mod workflow;
+
 struct Desktop {
     executable: PathBuf,
     page: Mutex<Option<Page>>,
+    picker: Arc<AsyncMutex<()>>,
 }
 
 #[derive(Default)]
@@ -18,6 +24,8 @@ struct Page {
     bridge: Option<Arc<Bridge>>,
     dialing: Arc<AsyncMutex<()>>,
     observer: Option<JoinHandle<()>>,
+    logs: logs::Opens,
+    workflow: workflow::Opens,
 }
 
 impl Drop for Page {
@@ -45,6 +53,7 @@ impl Desktop {
                 request_id: None,
                 detail: None,
                 supported_major: None,
+                diagnostic: None,
             })
     }
 
@@ -110,6 +119,77 @@ async fn connection_state(
     Ok(desktop.connection_state(channel).await)
 }
 
+#[tauri::command]
+fn open_project_page(
+    desktop: State<'_, Desktop>,
+    request: Request<'_>,
+) -> Result<(), &'static str> {
+    use windows::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
+    use windows::core::w;
+
+    if !matches!(request.body(), InvokeBody::Json(serde_json::Value::Object(args)) if args.is_empty())
+        || desktop.page.lock().unwrap().is_none()
+    {
+        return Err("invalid_argument");
+    }
+    // Keep the URL and verb in the native command. No caller input reaches the shell.
+    let result = unsafe {
+        ShellExecuteW(
+            None,
+            w!("open"),
+            w!("https://github.com/yyZe0122/YunmengZe-Agent"),
+            None,
+            None,
+            SW_SHOWNORMAL,
+        )
+    };
+    if result.0 as isize <= 32 {
+        return Err("open_project_failed");
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn pick_workspace(
+    desktop: State<'_, Desktop>,
+    window: tauri::Window,
+    request: Request<'_>,
+) -> BridgeResult<Option<String>> {
+    let error = |code: &str| BridgeError {
+        code: code.into(),
+        request_id: None,
+        detail: None,
+        supported_major: None,
+        diagnostic: None,
+    };
+    if !matches!(request.body(), InvokeBody::Json(serde_json::Value::Object(args)) if args.is_empty())
+    {
+        return Err(error("invalid_argument"));
+    }
+    let state = desktop.bridge()?.connection_state();
+    if !matches!(*state.borrow(), ConnectionState::Connected { .. }) {
+        return Ok(None);
+    }
+    let Ok(guard) = desktop.picker.clone().try_lock_owned() else {
+        return Ok(None);
+    };
+    let result = tokio::task::spawn_blocking(move || {
+        // Keep the slot until the native dialog closes, even if the page goes away.
+        let _guard = guard;
+        let owner = window
+            .hwnd()
+            .map_err(|_| error("workspace_picker_failed"))?;
+        picker::show(owner).map_err(|_| error("workspace_picker_failed"))
+    })
+    .await
+    .map_err(|_| error("workspace_picker_failed"))?;
+    // A page replacement closes its bridge. A reconnect can reuse the same instance ID.
+    if !matches!(state.has_changed(), Ok(false)) {
+        return Ok(None);
+    }
+    result
+}
+
 #[tauri::command(rename_all = "snake_case")]
 async fn subscribe_open(
     desktop: State<'_, Desktop>,
@@ -158,15 +238,525 @@ macro_rules! bridge_command {
 }
 
 bridge_command!(list_roots, ListRootsParams, ListRootsResult);
+bridge_command!(list_workspaces, ListWorkspacesParams, ListWorkspacesResult);
+bridge_command!(list_sessions, ListSessionsParams, ListSessionsResult);
 bridge_command!(root_view, RootViewParams, RootView);
-bridge_command!(root_history, RootHistoryParams, RootHistoryPage);
-bridge_command!(start_turn, StartTurnParams, StartTurnResult);
+bridge_command!(task_history, TaskHistoryParams, TaskHistoryPage);
+bridge_command!(
+    history_input_read,
+    HistoryInputReadParams,
+    HistoryInputReadResult
+);
+bridge_command!(config_catalog, ConfigCatalogParams, CatalogPage);
+bridge_command!(config_get, ConfigGetParams, ConfigView);
+bridge_command!(profiles_list, ProfilesListParams, ProfilesListResult);
+bridge_command!(profile_get, ProfileGetParams, ProfileGetResult);
+bridge_command!(
+    profile_preflight,
+    ProfilePreflightParams,
+    ProfilePreflightResult
+);
+bridge_command!(workflows_list, WorkflowsListParams, WorkflowsListResult);
+bridge_command!(workflow_get, WorkflowGetParams, WorkflowGetResult);
+bridge_command!(
+    workflow_preflight,
+    WorkflowPreflightParams,
+    WorkflowPreflightResult
+);
 bridge_command!(cancel_run, RunParams, ());
-bridge_command!(get_interaction, InteractionParams, InteractionDetail);
 bridge_command!(answer_approval, ApprovalParams, ());
 bridge_command!(answer_question, QuestionParams, ());
 bridge_command!(prepare_handoff, PrepareHandoffParams, PreparedHandoff);
 bridge_command!(get_turn_handoff, RunParams, Option<TurnHandoff>);
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WriteSubmission<P> {
+    ticket: RequestId,
+    params: P,
+}
+
+enum WriteRequest<P> {
+    Prepare(CoreId),
+    Submit(WriteSubmission<P>),
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum WriteResponse<T> {
+    Prepared(RequestId),
+    Submitted(T),
+}
+
+fn invalid_write() -> BridgeError {
+    BridgeError {
+        code: "invalid_argument".into(),
+        request_id: None,
+        detail: None,
+        supported_major: None,
+        diagnostic: None,
+    }
+}
+
+// Only { prepare: <confirmed instance ID> } reserves an ID. Reject an empty WebView fallback
+// and mask decoding errors for the entire envelope, including credentials.
+fn write_submission<P: serde::de::DeserializeOwned>(
+    request: Request<'_>,
+) -> BridgeResult<WriteRequest<P>> {
+    let InvokeBody::Json(body @ serde_json::Value::Object(args)) = request.body() else {
+        return Err(invalid_write());
+    };
+    if args.len() == 1
+        && let Some(instance) = args.get("prepare")
+    {
+        return CoreId::deserialize(instance)
+            .map(WriteRequest::Prepare)
+            .map_err(|_| invalid_write());
+    }
+    WriteSubmission::deserialize(body)
+        .map(WriteRequest::Submit)
+        .map_err(|_| invalid_write())
+}
+
+#[tauri::command]
+async fn profile_save(
+    desktop: State<'_, Desktop>,
+    request: Request<'_>,
+) -> BridgeResult<WriteResponse<ProfileWriteReceipt>> {
+    let bridge = desktop.bridge()?;
+    // Tauri already parsed the envelope into a Value. Only a JSON string
+    // preserves duplicate fields and the original byte count of the profile.
+    match write_submission::<String>(request)? {
+        WriteRequest::Prepare(instance) => bridge
+            .reserve_profile_write("profile_save", &instance)
+            .map(WriteResponse::Prepared),
+        WriteRequest::Submit(write) => {
+            let params = serde_json::from_str::<ProfileSaveParams>(&write.params)
+                .map_err(|_| invalid_write())?;
+            bridge
+                .profile_save(write.ticket, params)
+                .await
+                .map(WriteResponse::Submitted)
+        }
+    }
+}
+
+// Preserve the original JSON for strict decoding of graph and video writes.
+macro_rules! strict_write_command {
+    ($name:ident, $params:ty, $reserve:ident, $result:ty) => {
+        #[tauri::command]
+        async fn $name(
+            desktop: State<'_, Desktop>,
+            request: Request<'_>,
+        ) -> BridgeResult<WriteResponse<$result>> {
+            let bridge = desktop.bridge()?;
+            match write_submission::<String>(request)? {
+                WriteRequest::Prepare(instance) => bridge
+                    .$reserve(stringify!($name), &instance)
+                    .map(WriteResponse::Prepared),
+                WriteRequest::Submit(write) => {
+                    let params = serde_json::from_str::<$params>(&write.params)
+                        .map_err(|_| invalid_write())?;
+                    bridge
+                        .$name(write.ticket, params)
+                        .await
+                        .map(WriteResponse::Submitted)
+                }
+            }
+        }
+    };
+}
+
+strict_write_command!(
+    workflow_save,
+    WorkflowSaveParams,
+    reserve_workflow_write,
+    WorkflowWriteReceipt
+);
+strict_write_command!(
+    workflow_archive,
+    WorkflowArchiveParams,
+    reserve_workflow_write,
+    WorkflowWriteReceipt
+);
+strict_write_command!(
+    workflow_delete,
+    WorkflowDeleteParams,
+    reserve_workflow_write,
+    WorkflowWriteReceipt
+);
+strict_write_command!(
+    workflow_decide,
+    WorkflowDecideParams,
+    reserve_workflow_control,
+    ()
+);
+strict_write_command!(
+    workflow_resolve_run,
+    WorkflowResolveRunParams,
+    reserve_workflow_control,
+    ()
+);
+
+#[tauri::command]
+async fn workflow_start(
+    desktop: State<'_, Desktop>,
+    request: Request<'_>,
+) -> BridgeResult<WriteResponse<StartTurnResult>> {
+    let bridge = desktop.bridge()?;
+    // Require the original JSON string for both objects, including the reference.
+    match write_submission::<String>(request)? {
+        WriteRequest::Prepare(instance) => bridge
+            .reserve_workflow_start(&instance)
+            .map(WriteResponse::Prepared),
+        WriteRequest::Submit(write) => {
+            let WorkflowLaunch {
+                mut params,
+                requires_image_output,
+            } = serde_json::from_str(&write.params).map_err(|_| invalid_write())?;
+            params.requires_image_output = requires_image_output;
+            bridge
+                .workflow_start(write.ticket, params)
+                .await
+                .map(WriteResponse::Submitted)
+        }
+    }
+}
+
+#[tauri::command]
+async fn media_upload(
+    desktop: State<'_, Desktop>,
+    request: Request<'_>,
+) -> BridgeResult<WriteResponse<MediaUploadResult>> {
+    let bridge = desktop.bridge()?;
+    match write_submission::<String>(request)? {
+        WriteRequest::Prepare(instance) => bridge
+            .reserve_media_upload(&instance)
+            .map(WriteResponse::Prepared),
+        WriteRequest::Submit(write) => {
+            let params = serde_json::from_str::<MediaUploadParams>(&write.params)
+                .map_err(|_| invalid_write())?;
+            bridge
+                .media_upload(write.ticket, params)
+                .await
+                .map(WriteResponse::Submitted)
+        }
+    }
+}
+
+strict_write_command!(
+    media_upload_begin,
+    MediaUploadBeginParams,
+    reserve_video_upload,
+    MediaUploadBeginResult
+);
+strict_write_command!(
+    media_upload_chunk,
+    MediaUploadChunkParams,
+    reserve_video_upload,
+    MediaUploadChunkResult
+);
+strict_write_command!(
+    media_upload_commit,
+    MediaUploadCommitParams,
+    reserve_video_upload,
+    MediaUploadCommitResult
+);
+
+// Keep the requesting options intact until Rust can reject duplicate keys.
+fn read_params<P: serde::de::DeserializeOwned>(request: Request<'_>) -> BridgeResult<P> {
+    let InvokeBody::Json(serde_json::Value::Object(args)) = request.body() else {
+        return Err(invalid_write());
+    };
+    if args.len() == 1
+        && let Some(raw) = args.get("params").and_then(serde_json::Value::as_str)
+    {
+        return serde_json::from_str(raw).map_err(|_| invalid_write());
+    }
+    Err(invalid_write())
+}
+
+#[tauri::command]
+async fn root_history(
+    desktop: State<'_, Desktop>,
+    request: Request<'_>,
+) -> BridgeResult<RootHistoryPage> {
+    desktop.bridge()?.root_history(read_params(request)?).await
+}
+
+#[tauri::command]
+async fn get_interaction(
+    desktop: State<'_, Desktop>,
+    request: Request<'_>,
+) -> BridgeResult<InteractionDetail> {
+    desktop
+        .bridge()?
+        .get_interaction(read_params(request)?)
+        .await
+}
+
+fn instance_query(request: Request<'_>) -> BridgeResult<(CoreId, String)> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Query {
+        expected_instance: CoreId,
+        params: String,
+    }
+    let InvokeBody::Json(body @ serde_json::Value::Object(_)) = request.body() else {
+        return Err(invalid_write());
+    };
+    let query = Query::deserialize(body).map_err(|_| invalid_write())?;
+    Ok((query.expected_instance, query.params))
+}
+
+#[tauri::command]
+async fn workspace_diff(
+    desktop: State<'_, Desktop>,
+    request: Request<'_>,
+) -> BridgeResult<WorkspaceDiffPage> {
+    let (instance, params) = instance_query(request)?;
+    desktop.bridge()?.workspace_diff(&instance, &params).await
+}
+
+fn media_query<P: serde::de::DeserializeOwned>(request: Request<'_>) -> BridgeResult<(CoreId, P)> {
+    let (instance, params) = instance_query(request)?;
+    let params = serde_json::from_str(&params).map_err(|_| invalid_write())?;
+    Ok((instance, params))
+}
+
+#[tauri::command]
+async fn media_stat(
+    desktop: State<'_, Desktop>,
+    request: Request<'_>,
+) -> BridgeResult<MediaStatResult> {
+    let (instance, params) = media_query(request)?;
+    desktop.bridge()?.media_stat(&instance, params).await
+}
+
+#[tauri::command]
+async fn media_read(
+    desktop: State<'_, Desktop>,
+    request: Request<'_>,
+) -> BridgeResult<MediaReadResult> {
+    let (instance, params) = media_query(request)?;
+    desktop.bridge()?.media_read(&instance, params).await
+}
+
+#[tauri::command]
+async fn media_export(
+    desktop: State<'_, Desktop>,
+    request: Request<'_>,
+) -> BridgeResult<WriteResponse<MediaExportResult>> {
+    let bridge = desktop.bridge()?;
+    match write_submission::<String>(request)? {
+        WriteRequest::Prepare(instance) => bridge
+            .reserve_media_export(&instance)
+            .map(WriteResponse::Prepared),
+        WriteRequest::Submit(write) => {
+            let params = serde_json::from_str(&write.params).map_err(|_| invalid_write())?;
+            bridge
+                .media_export(write.ticket, params)
+                .await
+                .map(WriteResponse::Submitted)
+        }
+    }
+}
+
+#[tauri::command]
+async fn start_turn(
+    desktop: State<'_, Desktop>,
+    request: Request<'_>,
+) -> BridgeResult<WriteResponse<StartTurnResult>> {
+    let bridge = desktop.bridge()?;
+    // Only the exact { params } envelope can take the ordinary, unticketed path.
+    if let InvokeBody::Json(serde_json::Value::Object(args)) = request.body()
+        && args.len() == 1
+        && let Some(params) = args.get("params")
+    {
+        let params = StartTurnParams::deserialize(params).map_err(|_| invalid_write())?;
+        return bridge
+            .start_turn(params)
+            .await
+            .map(WriteResponse::Submitted);
+    }
+    match write_submission::<String>(request)? {
+        WriteRequest::Prepare(instance) => bridge
+            .reserve_turn_start(&instance)
+            .map(WriteResponse::Prepared),
+        WriteRequest::Submit(write) => {
+            let params = serde_json::from_str::<StartTurnParams>(&write.params)
+                .map_err(|_| invalid_write())?;
+            bridge
+                .start_reserved_turn(write.ticket, params)
+                .await
+                .map(WriteResponse::Submitted)
+        }
+    }
+}
+
+macro_rules! write_command {
+    ($name:ident, $params:ty, $reserve:ident, $result:ty) => {
+        #[tauri::command]
+        async fn $name(
+            desktop: State<'_, Desktop>,
+            request: Request<'_>,
+        ) -> BridgeResult<WriteResponse<$result>> {
+            let bridge = desktop.bridge()?;
+            match write_submission::<$params>(request)? {
+                WriteRequest::Prepare(instance) => bridge
+                    .$reserve(stringify!($name), &instance)
+                    .map(WriteResponse::Prepared),
+                WriteRequest::Submit(write) => bridge
+                    .$name(write.ticket, write.params)
+                    .await
+                    .map(WriteResponse::Submitted),
+            }
+        }
+    };
+}
+
+write_command!(rename_root, RenameRootParams, reserve_session_write, ());
+write_command!(delete_root, DeleteRootParams, reserve_session_write, ());
+write_command!(cancel_task, CancelTaskParams, reserve_task_cancel, ());
+write_command!(
+    config_init,
+    ConfigInitParams,
+    reserve_config_write,
+    ConfigWriteReceipt
+);
+write_command!(
+    config_apply,
+    ConfigApplyParams,
+    reserve_config_write,
+    ConfigWriteReceipt
+);
+write_command!(
+    credential_set,
+    CredentialSetParams,
+    reserve_config_write,
+    ConfigWriteReceipt
+);
+write_command!(
+    credential_delete,
+    CredentialDeleteParams,
+    reserve_config_write,
+    ConfigWriteReceipt
+);
+write_command!(
+    profile_archive,
+    ProfileArchiveParams,
+    reserve_profile_write,
+    ProfileWriteReceipt
+);
+write_command!(
+    profile_delete,
+    ProfileDeleteParams,
+    reserve_profile_write,
+    ProfileWriteReceipt
+);
+
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum InspectionRequest<P> {
+    Prepare { prepare: CoreId },
+    Submit { ticket: RequestId, params: P },
+    Cancel { cancel: RequestId },
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum InspectionResponse<T> {
+    Prepared(RequestId),
+    Report(T),
+    Cancelled,
+}
+
+// Decode the whole envelope so mixed actions and an empty WebView fallback
+// cannot use a ticket. Never send Serde's input diagnostics back to the page.
+fn inspection_request<P: serde::de::DeserializeOwned>(
+    request: Request<'_>,
+) -> BridgeResult<InspectionRequest<P>> {
+    let invalid = || BridgeError {
+        code: "invalid_argument".into(),
+        request_id: None,
+        detail: None,
+        supported_major: None,
+        diagnostic: None,
+    };
+    let InvokeBody::Json(body @ serde_json::Value::Object(_)) = request.body() else {
+        return Err(invalid());
+    };
+    InspectionRequest::deserialize(body).map_err(|_| invalid())
+}
+
+macro_rules! inspection_command {
+    ($name:ident, $capability:ident, $params:ty, $report:ty) => {
+        #[tauri::command]
+        async fn $name(
+            desktop: State<'_, Desktop>,
+            request: Request<'_>,
+        ) -> BridgeResult<InspectionResponse<$report>> {
+            let action = inspection_request::<$params>(request)?;
+            let bridge = desktop.bridge()?;
+            match action {
+                InspectionRequest::Prepare { prepare } => bridge
+                    .reserve_inspection(Capability::$capability, &prepare)
+                    .map(InspectionResponse::Prepared),
+                InspectionRequest::Submit { ticket, params } => bridge
+                    .$name(ticket, params)
+                    .await
+                    .map(InspectionResponse::Report),
+                InspectionRequest::Cancel { cancel } => {
+                    bridge.cancel_inspection(Capability::$capability, &cancel)?;
+                    Ok(InspectionResponse::Cancelled)
+                }
+            }
+        }
+    };
+}
+
+inspection_command!(
+    provider_probe,
+    ProviderProbe,
+    ProviderProbeParams,
+    ProviderProbeReport
+);
+inspection_command!(
+    provider_models_discover,
+    ProviderModelsDiscover,
+    ProviderModelsDiscoverParams,
+    ProviderModelsDiscoverReport
+);
+inspection_command!(
+    preset_models_discover,
+    PresetModelsDiscover,
+    PresetModelsDiscoverParams,
+    PresetModelsDiscoverReport
+);
+inspection_command!(
+    model_metadata_refresh,
+    ModelMetadataRefresh,
+    ModelMetadataRefreshParams,
+    ModelMetadataRefreshReport
+);
+inspection_command!(
+    official_cli_check,
+    OfficialCliCheck,
+    OfficialCliCheckParams,
+    OfficialCliCheckReport
+);
+inspection_command!(
+    official_setup_check,
+    OfficialSetupCheck,
+    OfficialSetupCheckParams,
+    OfficialSetupCheckReport
+);
+inspection_command!(
+    official_models_discover,
+    OfficialModelsDiscover,
+    OfficialModelsDiscoverParams,
+    OfficialModelsDiscoverReport
+);
 
 fn bundled_page(url: &tauri::Url) -> bool {
     matches!(
@@ -191,6 +781,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         .manage(Desktop {
             executable,
             page: Mutex::new(None),
+            picker: Arc::default(),
         })
         .setup(|app| {
             WebviewWindowBuilder::from_config(app, &app.config().app.windows[0])?
@@ -215,14 +806,66 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         })
         .invoke_handler(main_only(tauri::generate_handler![
             connection_state,
+            pick_workspace,
+            open_project_page,
             list_roots,
+            list_workspaces,
+            list_sessions,
+            workspace_diff,
+            rename_root,
+            delete_root,
             root_view,
             root_history,
+            task_history,
+            history_input_read,
+            config_catalog,
+            config_get,
+            config_init,
+            config_apply,
+            credential_set,
+            credential_delete,
+            provider_probe,
+            provider_models_discover,
+            preset_models_discover,
+            model_metadata_refresh,
+            official_cli_check,
+            official_setup_check,
+            official_models_discover,
+            profiles_list,
+            profile_get,
+            profile_save,
+            profile_archive,
+            profile_delete,
+            profile_preflight,
+            workflows_list,
+            workflow_get,
+            workflow_save,
+            workflow_archive,
+            workflow_delete,
+            workflow_preflight,
+            workflow_start,
+            workflow::workflow_view,
+            workflow::workflow_subscribe,
+            workflow::workflow_applied,
+            workflow_decide,
+            workflow_resolve_run,
             subscribe_open,
             subscribe_applied,
             unsubscribe,
+            logs::logs_subscribe,
+            logs::logs_query,
+            logs::logs_applied,
+            logs::logs_unsubscribe,
+            media_upload,
+            media_upload_begin,
+            media_upload_chunk,
+            media_upload_commit,
+            media_stat,
+            media_read,
+            media_export,
             start_turn,
             cancel_run,
+            cancel_task,
             get_interaction,
             answer_approval,
             answer_question,

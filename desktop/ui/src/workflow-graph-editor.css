@@ -1,0 +1,179 @@
+.workflow-graph-editor {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: auto auto minmax(0, 1fr);
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  overflow: hidden;
+  font-size: 0.8125rem;
+  overflow-wrap: anywhere;
+  container-type: inline-size;
+}
+.workflow-graph-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 0.375rem;
+  flex-wrap: wrap;
+  padding: 0.375rem 0.5rem;
+}
+.workflow-graph-toolbar [aria-expanded="true"] {
+  color: var(--accent);
+  border-color: var(--accent);
+  background: var(--tint);
+}
+.workflow-graph-toolbar button:last-child { margin-left: auto; }
+.workflow-graph-editor .workflow-graph-problem {
+  justify-content: start;
+  max-height: 3.5rem;
+  overflow: auto;
+  border-radius: 0;
+  text-align: left;
+  color: var(--warn);
+  background: var(--note);
+}
+.workflow-graph-content {
+  grid-row: 3;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) clamp(18rem, 40%, 25rem);
+  grid-template-rows: minmax(0, 1fr);
+  min-height: 0;
+  border-top: 1px solid var(--line);
+}
+.workflow-graph-content.collapsed { grid-template-columns: minmax(0, 1fr); }
+.workflow-graph-content > .workflow-node-editor,
+.workflow-links { border-left: 1px solid var(--line); }
+/* The shared issue button above the canvas also works with the panel closed. */
+.workflow-graph-content .workflow-node-editor > .workflow-edit-issue { display: none; }
+.workflow-graph-drawing {
+  display: grid;
+  grid-template-rows: minmax(0, 1fr) auto;
+  min-width: 0;
+  min-height: 0;
+}
+.workflow-graph-hint {
+  padding: 0.375rem 0.625rem;
+  border-top: 1px solid var(--line);
+  color: var(--muted);
+  font-size: 0.75rem;
+}
+.workflow-canvas, .workflow-links {
+  min-width: 0;
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+}
+.workflow-canvas {
+  background: radial-gradient(var(--line) 1px, transparent 1px) 0 0 / 16px 16px var(--side);
+  background-attachment: local;
+  overflow-anchor: none;
+}
+.workflow-canvas:focus-visible { outline-offset: -2px; }
+.workflow-canvas-empty {
+  margin: 2rem auto;
+  max-width: 20rem;
+  padding: 1rem;
+  color: var(--muted);
+  text-align: center;
+  background: var(--side);
+}
+.workflow-board {
+  position: relative;
+  min-width: 100%;
+  min-height: 100%;
+  isolation: isolate;
+}
+.workflow-board > svg { position: absolute; inset: 0; width: 100%; height: 100%; }
+.workflow-board g { cursor: pointer; color: var(--muted); fill: currentColor; }
+.workflow-wire, .workflow-wire-hit {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+}
+.workflow-wire-hit { stroke: transparent; stroke-width: 14; }
+.workflow-board [data-kind="delegate"] .workflow-wire { stroke-dasharray: 3 4; }
+.workflow-board [data-kind="artifact"] .workflow-wire { stroke-width: 3; }
+.workflow-board [data-kind="rework"] .workflow-wire { stroke-dasharray: 10 4; }
+.workflow-board text {
+  font-size: 12px;
+  font-weight: 600;
+  text-anchor: middle;
+  dominant-baseline: central;
+  paint-order: stroke;
+  stroke: var(--side);
+  stroke-width: 5px;
+  stroke-linejoin: round;
+}
+.workflow-board g:hover, .workflow-board g.selected { color: var(--accent); }
+.workflow-board g.selected .workflow-wire { stroke-width: 3.5; }
+.workflow-graph-editor:disabled .workflow-board { pointer-events: none; }
+.workflow-card {
+  position: absolute;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 0;
+  padding: 0.375rem 0.625rem;
+  border-color: var(--muted);
+  text-align: left;
+  cursor: grab;
+  touch-action: none;
+  user-select: none;
+  scroll-margin: 1rem;
+}
+.workflow-card:active { cursor: grabbing; }
+.workflow-card > * { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.workflow-card span { color: var(--muted); font-size: 0.75rem; }
+.workflow-card:is([aria-pressed="true"], .link-source, .link-target) {
+  z-index: 1;
+  border-color: var(--accent);
+  color: var(--accent);
+  background: var(--tint);
+  box-shadow: inset 0 0 0 1px var(--accent);
+}
+.workflow-card.link-source span:first-child::before { content: "起点 · "; }
+.workflow-card.link-target span:first-child::before { content: "目标 · "; }
+.workflow-card:focus { z-index: 2; }
+.workflow-graph-editor :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.workflow-graph-editor .workflow-canvas:focus-visible { outline-offset: -2px; }
+.workflow-links { padding: 0.625rem; }
+.workflow-links li { display: block; margin-top: 0.375rem; }
+.workflow-links li button {
+  padding: 0.4375rem;
+  width: 100%;
+  text-align: left;
+  justify-content: start;
+}
+.workflow-link-form, .workflow-link-form label {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 0.5rem;
+}
+.workflow-link-form label { gap: 0.1875rem; }
+.workflow-link-form :is(input, select) { width: 100%; min-width: 0; font-weight: 400; }
+.workflow-link-warning { color: var(--warn); }
+.workflow-link-warning:empty { display: none; }
+.workflow-link-delete { margin-left: auto; color: var(--error); }
+.workflow-role-picker {
+  width: min(50rem, 100vw - 2rem);
+  height: min(38rem, 100vh - 2rem);
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: 1rem;
+  color: inherit;
+  background: var(--surface);
+  overflow: hidden;
+  font-size: 0.8125rem;
+}
+.workflow-role-picker::backdrop { background: #13131b62; }
+.workflow-role-picker > * { min-width: 0; }
+@container (max-width: 36rem) {
+  .workflow-graph-content:not(.collapsed) { grid-template-columns: minmax(0, 1fr) 55%; }
+  .workflow-graph-toolbar { gap: 0.25rem; }
+  .workflow-graph-toolbar button { padding-inline: 0.375rem; }
+  .workflow-graph-hint { max-height: 3rem; overflow: auto; }
+}

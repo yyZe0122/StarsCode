@@ -1,0 +1,42 @@
+#tasks .task-actions button.task-cancel-open {
+  color: var(--error);
+}
+#tasks .task-actions button.task-cancel-open:disabled { color: var(--muted); }
+
+.task-cancel-dialog {
+  width: min(28rem, 100% - 2rem);
+  max-height: calc(100% - 2rem);
+  overflow: auto;
+  overscroll-behavior: contain;
+  background: var(--surface);
+  color: inherit;
+  border: 1px solid var(--line);
+  border-radius: 0.875rem;
+  padding: 1.25rem;
+}
+.task-cancel-dialog::backdrop { background: #13131b62; }
+.task-cancel-dialog h2 { font-size: 1rem; }
+.task-cancel-dialog p { margin-top: 0.75rem; }
+.task-cancel-dialog [role="status"] { font-weight: 600; }
+.task-cancel-dialog .line {
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  margin-top: 1rem;
+}
+.task-cancel-dialog button:last-child { color: var(--error); }
+.task-cancel-dialog code, .task-cancel-notice code {
+  display: block;
+  font-size: 0.8125rem;
+  color: var(--muted);
+  user-select: all;
+  overflow-wrap: anywhere;
+}
+.task-cancel-notice {
+  margin-block: 0.625rem;
+  padding: 0.5rem 0.625rem;
+  background: var(--note);
+  color: var(--warn);
+  font-size: 0.8125rem;
+  border-radius: 0.5rem;
+}
+.task-cancel-notice button { color: var(--accent); margin-left: -0.6875rem; }

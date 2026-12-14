@@ -1,0 +1,207 @@
+import type {
+  ProfileScope, WorkflowDiagnosticField, WorkflowNode, WorkflowPort, WorkflowV1,
+} from "./types";
+import { validNodeModel } from "./workflow-types";
+
+export type PortDirection = "inputs" | "outputs";
+export type PortTarget = { direction: PortDirection; port: WorkflowPort };
+
+export const workflowId = /^[a-z][a-z0-9_-]{0,63}$/;
+const priority = { global: 0, workspace: 1, project: 2 };
+
+// Keep row identity throughout an edit. An ID in a physical declaration may
+// have several owners, including two ports on the same side of the same node.
+export function workflowReferences(graph: WorkflowV1, node: WorkflowNode, target?: PortTarget) {
+  const id = node.node_id;
+  const side = target?.direction === "inputs" ? "to" : "from";
+  const key = side === "to" ? "input_port" : "output_port";
+  const ports = target ? node[target.direction]! : [];
+  const original = target ? target.port.port_id : id;
+  const ambiguous = graph.nodes.some(n => n !== node && n.node_id === id)
+    || !!(target && ports.some(p => p !== target.port && p.port_id === original));
+  const edges = graph.edges.filter(e => target
+    ? e.kind === "artifact" && e[side] === id && e[key] === original
+    : e.from === id || e.to === id);
+  const terminals = target ? [] : graph.terminal_ids.flatMap((value, index) => value === id ? [index] : []);
+
+  // Capture these once per input session. Passing through another ID while
+  // typing must never pick up that row's edges or a dangling reference.
+  const outgoing = edges.filter(e => e.from === id);
+  const incoming = edges.filter(e => e.to === id);
+  function rename(value: string) {
+    if (target) target.port.port_id = value;
+    else node.node_id = value;
+    if (ambiguous) return;
+    const collision = target ? ports.some(p => p !== target.port && p.port_id === value)
+      : graph.nodes.some(n => n !== node && n.node_id === value);
+    const next = collision ? original : value;
+    if (target) {
+      for (const edge of edges) edge[key] = next;
+    } else {
+      for (const edge of outgoing) edge.from = next;
+      for (const edge of incoming) edge.to = next;
+      for (const index of terminals) graph.terminal_ids[index] = next;
+    }
+  }
+
+  function remove() {
+    if (target) {
+      ports.splice(ports.indexOf(target.port), 1);
+      if (!ports.length) delete node[target.direction];
+    } else {
+      graph.nodes.splice(graph.nodes.indexOf(node), 1);
+    }
+    if (ambiguous) return;
+    const deleted = new Set(edges);
+    graph.edges = graph.edges.filter(edge => !deleted.has(edge));
+    if (!target) graph.terminal_ids = graph.terminal_ids.filter(value => value !== id);
+  }
+  return { edges, terminals, ambiguous, rename, remove };
+}
+
+export interface WorkflowDraftIssue {
+  field: WorkflowDiagnosticField;
+  message: string;
+  node?: WorkflowNode;
+  port?: WorkflowPort;
+  terminal?: number;
+}
+
+const idHint = "须以小写字母开头，只含小写字母、数字、下划线和连字符，最多 64 位。";
+
+function inRange(value: number, min: number, max: number) {
+  return Number.isInteger(value) && value >= min && value <= max;
+}
+
+// Only local form constraints. Core checks the complete graph, effective
+// budgets, project overrides and active profiles on save.
+function validate(graph: WorkflowV1, scope: ProfileScope): WorkflowDraftIssue | undefined {
+  if (!workflowId.test(graph.workflow_id)) return { field: "workflow_id", message: "工作流 ID " + idHint };
+  if (!/\P{White_Space}/u.test(graph.display_name)) return { field: "display_name", message: "请填写显示名。" };
+  const { limits, nodes, terminal_ids, edges } = graph;
+  if (!inRange(limits.default_node_retries, 0, 8)) return { field: "default_node_retries", message: "默认重试须为 0–8 的整数。" };
+  if (!inRange(limits.max_reworks_per_edge, 0, 8)) return { field: "max_reworks_per_edge", message: "单边返工须为 0–8 的整数。" };
+  if (!inRange(limits.max_total_attempts, 1, 1024)) return { field: "max_total_attempts", message: "总尝试须为 1–1024 的整数。" };
+  if (nodes.length > 64 || nodes.filter(n => n.kind === "star").length !== 1 || !nodes.some(n => n.kind === "planet")) {
+    return { field: "nodes", message: "须有一颗恒星和至少一颗行星，最多 64 个节点。" };
+  }
+  const ids = new Set<string>();
+  for (const node of nodes) {
+    const { node_id, kind, profile_ref: ref, max_retries } = node;
+    if (!workflowId.test(node_id)) return { node, field: "node_id", message: "节点 ID " + idHint };
+    if (ids.has(node_id)) return { node, field: "node_id", message: "节点 ID 重复，改名不会转移同名引用。" };
+    ids.add(node_id);
+    if (!validNodeModel(node)) return { node, field: "model",
+      message: kind === "human_gate" ? "人工门不能指定模型。" : "请使用完整的 实例/模型 引用，或恢复继承。" };
+    if (kind === "human_gate") {
+      if (ref) return { node, field: "profile_ref", message: "人工门不能绑定角色。" };
+    } else if (!ref || !workflowId.test(ref.profile_id) || !/^[0-9a-f]{64}$/.test(ref.revision)
+        || !(priority[ref.scope] <= priority[scope])) {
+      return { node, field: "profile_ref", message: "请选择本层或更低层的同类角色。" };
+    }
+    if (kind === "star" && node.required !== undefined) {
+      return { node, field: "required", message: "恒星不能声明必经属性。" };
+    }
+    if (max_retries !== undefined && (kind !== "planet" || !inRange(max_retries, 0, 8))) {
+      return { node, field: "max_retries", message: "仅行星可设重试，须为 0–8 的整数。" };
+    }
+    for (const field of ["inputs", "outputs"] as const) {
+      const ports = node[field] ?? [];
+      if (ports.length && (field === "inputs" ? kind === "star" : kind === "human_gate")) {
+        return { node, field, message: field === "inputs" ? "恒星不能有输入端口。" : "人工门不能有输出端口。" };
+      }
+      const seen = new Set<string>();
+      for (const port of ports) {
+        if (!workflowId.test(port.port_id)) return { node, port, field: "port_id", message: "端口 ID " + idHint };
+        if (seen.has(port.port_id)) return { node, port, field: "port_id", message: "同方向端口 ID 重复，改名不会转移同名引用。" };
+        if (!workflowId.test(port.type_id)) return { node, port, field: "type_id", message: "类型 ID " + idHint };
+        seen.add(port.port_id);
+      }
+    }
+  }
+  if (!terminal_ids.length) return { field: "terminal_ids", message: "请至少指定一个终点。" };
+  const sinks = terminalChoices(graph);
+  const seen = new Set<string>();
+  for (const [terminal, id] of terminal_ids.entries()) {
+    if (!sinks.has(id) || seen.has(id)) {
+      return { field: "terminal_ids", terminal, message: "终点须唯一、存在、非恒星且没有前置或产物后继。" };
+    }
+    seen.add(id);
+  }
+  if (edges.length < 1 || edges.length > 256) return { field: "edges", message: "请设置 1–256 条连线。" };
+
+  // Include defaults and Go's string escaping in the normalized size, without
+  // changing inherited retry limits in the draft or the submitted declaration.
+  const normalized = nodes.map(n => ({
+    ...n, required: n.kind === "star" ? undefined : n.required ?? true,
+    max_retries: n.kind === "planet" ? n.max_retries ?? limits.default_node_retries : undefined,
+  }));
+  const raw = JSON.stringify(graph);
+  const canonical = JSON.stringify({ ...graph, nodes: normalized }).replace(/[<>&\u2028\u2029]/g, "\\u0000");
+  const encoder = new TextEncoder();
+  if (encoder.encode(raw).length > 128 * 1024 || encoder.encode(canonical).length > 128 * 1024) {
+    return { field: "workflow", message: "工作流原文和规范化内容均不能超过 128 KiB。" };
+  }
+}
+
+export function terminalChoices(graph: WorkflowV1) {
+  const ids = new Set<string>();
+  const choices = new Set<string>();
+  for (const { node_id, kind } of graph.nodes) {
+    if (ids.has(node_id)) choices.delete(node_id);
+    else if (kind !== "star" && workflowId.test(node_id)) choices.add(node_id);
+    ids.add(node_id);
+  }
+  for (const edge of graph.edges) {
+    if (edge.kind === "precedes" || edge.kind === "artifact") choices.delete(edge.from);
+  }
+  return choices;
+}
+
+// Canvas and forms mutate the same graph and call changed() once per edit.
+// Only an independent, validated snapshot may leave the editor for a write.
+export function createWorkflowDraft(scope: ProfileScope, saved?: WorkflowV1) {
+  const graph: WorkflowV1 = saved ? structuredClone(saved) : {
+    schema_version: 1, workflow_id: "", display_name: "", state: "active",
+    nodes: [], edges: [], terminal_ids: [],
+    limits: { default_node_retries: 0, max_reworks_per_edge: 2, max_total_attempts: 64 },
+  };
+  const original = JSON.stringify(graph);
+  const fixedId = saved?.workflow_id;
+  const listeners = new Set<() => void>();
+  let generation = 0;
+  let closed = false;
+  function changed() {
+    generation++;
+    listeners.forEach(listener => listener());
+  }
+  function onChange(listener: () => void) {
+    listeners.add(listener);
+    return () => listeners.delete(listener);
+  }
+  function check(): WorkflowDraftIssue | undefined {
+    if (fixedId !== undefined && graph.workflow_id !== fixedId) return { field: "workflow_id", message: "不能更改已有工作流的 ID。" };
+    return validate(graph, scope);
+  }
+  function read(show?: (issue: WorkflowDraftIssue) => void) {
+    if (closed) return;
+    const issue = check();
+    if (issue) {
+      show?.(issue);
+      return;
+    }
+    return structuredClone(graph);
+  }
+  function close() {
+    closed = true;
+    generation++;
+    listeners.clear();
+  }
+  return {
+    graph, scope, creating: !saved, changed, onChange, check, read, close,
+    generation: () => generation, dirty: () => JSON.stringify(graph) !== original,
+    current: (version: number) => !closed && generation === version,
+  };
+}
+
+export type WorkflowDraft = ReturnType<typeof createWorkflowDraft>;

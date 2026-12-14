@@ -412,6 +412,8 @@ async fn real_go_core_cold_election_framing_snapshot_history_and_write_receipts(
             run_id: Some(target.run_id.clone()),
             before_seq: None,
             after_seq: Some(Sequence::ZERO),
+            include_input: false,
+            include_media: false,
         })
         .await
         .unwrap();
@@ -557,6 +559,9 @@ async fn recover_real_approval(executable: &Path, pair: &FixtureCorePair) {
             mode: None,
             role: None,
             handoff: None,
+            profile_ref: None,
+            attachments: None,
+            output_modality: None,
         })
         .await
         .unwrap();

@@ -20,6 +20,8 @@ pub struct BridgeError {
     pub detail: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub supported_major: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub diagnostic: Option<Box<WorkflowDiagnostic>>,
 }
 
 impl BridgeError {
@@ -29,6 +31,7 @@ impl BridgeError {
             request_id: None,
             detail: Some(detail.into()),
             supported_major: None,
+            diagnostic: None,
         }
     }
 
@@ -129,11 +132,19 @@ impl<'de> Deserialize<'de> for Sequence {
     }
 }
 
-fn is_hex_id(text: &str) -> bool {
-    text.len() == 32
+fn is_lower_hex(text: &str, length: usize) -> bool {
+    text.len() == length
         && text
             .bytes()
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn is_hex_id(text: &str) -> bool {
+    is_lower_hex(text, 32)
+}
+
+fn is_workspace_key(text: &str) -> bool {
+    is_lower_hex(text, 64)
 }
 
 fn is_request_id(text: &str) -> bool {
@@ -189,6 +200,7 @@ id_type!(
     is_hex_id,
     "invalid Core identifier"
 );
+id_type!(WorkspaceKey, is_workspace_key, "invalid workspace key");
 id_type!(
     /// A request identifier or the identifier of one physical subscription.
     RequestId,
@@ -217,38 +229,134 @@ pub(crate) fn lower_hex(bytes: &[u8]) -> String {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Capability {
+    AgentProfilesManage,
+    AgentProfilesRead,
+    AgentProfilesUse,
+    ConfigCatalog,
+    ConfigManage,
     HumanInteractions,
     LatestRoot,
     ListRoots,
+    MediaAttachments,
+    MediaExport,
+    MediaOutput,
+    MediaRead,
+    MediaVideoInput,
+    ModelMetadataRefresh,
+    OfficialCliCheck,
+    OfficialLocalAuth,
+    OfficialModelsDiscover,
+    ModelFallbackNotice,
+    OfficialSetupCheck,
+    PresetModelsDiscover,
+    ProfileModelCandidates,
+    ProviderModelsDiscover,
+    ProviderProbe,
     RootHistory,
     RootView,
+    SessionManage,
+    TaskCancel,
+    TaskHistory,
     Tree,
     TurnHandoff,
     TurnSelection,
+    WorkflowModelSelection,
+    WorkflowsControl,
+    WorkflowsManage,
+    WorkflowsRead,
+    WorkflowsRun,
+    WorkflowsUse,
+    WorkflowsView,
+    WorkspaceDiff,
+    WorkspaceIndex,
 }
 
 impl Capability {
-    pub(crate) const ALL: [Self; 8] = [
+    pub(crate) const ALL: &'static [Self] = &[
+        Self::AgentProfilesManage,
+        Self::AgentProfilesRead,
+        Self::AgentProfilesUse,
+        Self::ConfigCatalog,
+        Self::ConfigManage,
         Self::HumanInteractions,
         Self::LatestRoot,
         Self::ListRoots,
+        Self::MediaAttachments,
+        Self::MediaExport,
+        Self::MediaOutput,
+        Self::MediaRead,
+        Self::MediaVideoInput,
+        Self::ModelMetadataRefresh,
+        Self::OfficialCliCheck,
+        Self::OfficialLocalAuth,
+        Self::OfficialModelsDiscover,
+        Self::ModelFallbackNotice,
+        Self::OfficialSetupCheck,
+        Self::PresetModelsDiscover,
+        Self::ProfileModelCandidates,
+        Self::ProviderModelsDiscover,
+        Self::ProviderProbe,
         Self::RootHistory,
         Self::RootView,
+        Self::SessionManage,
+        Self::TaskCancel,
+        Self::TaskHistory,
         Self::Tree,
         Self::TurnHandoff,
         Self::TurnSelection,
+        Self::WorkflowModelSelection,
+        Self::WorkflowsControl,
+        Self::WorkflowsManage,
+        Self::WorkflowsRead,
+        Self::WorkflowsRun,
+        Self::WorkflowsUse,
+        Self::WorkflowsView,
+        Self::WorkspaceDiff,
+        Self::WorkspaceIndex,
     ];
 
     pub(crate) fn name(self) -> &'static str {
         match self {
+            Self::AgentProfilesManage => "agent_profiles_manage",
+            Self::AgentProfilesRead => "agent_profiles_read",
+            Self::AgentProfilesUse => "agent_profiles_use",
+            Self::ConfigCatalog => "config_catalog",
+            Self::ConfigManage => "config_manage",
             Self::HumanInteractions => "human_interactions",
             Self::LatestRoot => "latest_root",
             Self::ListRoots => "list_roots",
+            Self::MediaAttachments => "media_attachments",
+            Self::MediaExport => "media_export",
+            Self::MediaOutput => "media_output",
+            Self::MediaRead => "media_read",
+            Self::MediaVideoInput => "media_video_input",
+            Self::ModelMetadataRefresh => "model_metadata_refresh",
+            Self::OfficialCliCheck => "official_cli_check",
+            Self::OfficialLocalAuth => "official_local_auth",
+            Self::OfficialModelsDiscover => "official_models_discover",
+            Self::ModelFallbackNotice => "model_fallback_notice",
+            Self::OfficialSetupCheck => "official_setup_check",
+            Self::PresetModelsDiscover => "preset_models_discover",
+            Self::ProfileModelCandidates => "profile_model_candidates",
+            Self::ProviderModelsDiscover => "provider_models_discover",
+            Self::ProviderProbe => "provider_probe",
             Self::RootHistory => "root_history",
             Self::RootView => "root_view",
+            Self::SessionManage => "session_manage",
+            Self::TaskCancel => "task_cancel",
+            Self::TaskHistory => "task_history",
             Self::Tree => "tree",
             Self::TurnHandoff => "turn_handoff",
             Self::TurnSelection => "turn_selection",
+            Self::WorkflowModelSelection => "workflow_model_selection",
+            Self::WorkflowsControl => "workflows_control",
+            Self::WorkflowsManage => "workflows_manage",
+            Self::WorkflowsRead => "workflows_read",
+            Self::WorkflowsRun => "workflows_run",
+            Self::WorkflowsUse => "workflows_use",
+            Self::WorkflowsView => "workflows_view",
+            Self::WorkspaceDiff => "workspace_diff",
+            Self::WorkspaceIndex => "workspace_index",
         }
     }
 }
@@ -264,6 +372,12 @@ pub struct Negotiated {
 impl Negotiated {
     pub fn supports(&self, capability: Capability) -> bool {
         self.capabilities.contains(&capability)
+    }
+
+    pub fn supports_video_input(&self) -> bool {
+        self.minor >= 7
+            && self.supports(Capability::MediaAttachments)
+            && self.supports(Capability::MediaVideoInput)
     }
 }
 
@@ -344,19 +458,173 @@ macro_rules! wire_object {
     };
 }
 
+mod candidate;
+pub use candidate::{CandidateNotice, CandidateStep};
+mod config;
+pub use config::*;
+mod history;
+pub use history::*;
+mod inspection;
+pub use inspection::*;
+mod logs;
+pub use logs::*;
+mod media;
+pub use media::*;
+mod profiles;
+pub use profiles::*;
+mod workflow_control;
+pub use workflow_control::*;
+mod workflow_view;
+pub use workflow_view::*;
+mod workflows;
+pub use workflows::*;
+mod workspace_diff;
+pub use workspace_diff::*;
+
 wire_object!(
     pub struct ListRootsParams {
         workspace: String,
     }
 );
+
+const WORKSPACE_INDEX_LIMIT: usize = 50;
+
+wire_object!(
+    pub struct ListWorkspacesParams {
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        after_key: Option<WorkspaceKey>,
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        limit: Option<usize>,
+    }
+);
+wire_object!(
+    pub struct ListSessionsParams {
+        workspace: String,
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        after_id: Option<CoreId>,
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        limit: Option<usize>,
+    }
+);
+
+pub(super) fn validate_index_limit(limit: Option<usize>) -> BridgeResult<()> {
+    if limit.is_some_and(|n| !(1..=WORKSPACE_INDEX_LIMIT).contains(&n)) {
+        return Err(BridgeError::invalid("index limit must be in 1..=50"));
+    }
+    Ok(())
+}
+
+wire_object!(
+    pub struct RenameRootParams {
+        workspace: String,
+        tree_id: CoreId,
+        base_head_seq: Sequence,
+        title: String,
+    }
+);
+wire_object!(
+    pub struct DeleteRootParams {
+        workspace: String,
+        tree_id: CoreId,
+        base_head_seq: Sequence,
+    }
+);
+
+fn valid_session_title(title: &str) -> bool {
+    title.len() <= 256
+        && !title.trim().is_empty()
+        && title.chars().count() <= 64
+        && !title
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+}
+
+pub(super) fn validate_session_write(
+    workspace: &str,
+    base_head_seq: Sequence,
+    title: Option<&str>,
+) -> BridgeResult<()> {
+    if workspace.is_empty()
+        || base_head_seq == Sequence::ZERO
+        || title.is_some_and(|text| !valid_session_title(text))
+    {
+        return Err(BridgeError::invalid(
+            "invalid session management parameters",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn session_receipt_error(code: &str) -> bool {
+    task_cancel_receipt_error(code)
+        || matches!(
+            code,
+            "run_busy" | "run_unresolved" | "head_conflict" | "delete_incomplete" | "invalid_title"
+        )
+}
+
+pub(crate) fn task_cancel_receipt_error(code: &str) -> bool {
+    matches!(
+        code,
+        "not_found"
+            | "invalid_workspace"
+            | "storage_error"
+            | "core_closing"
+            | "protocol_error"
+            | "unsupported_command"
+            | "instance_changed"
+            | "request_id_conflict"
+            | "idempotency_full"
+            | "receipt_too_large"
+            | "invalid_result"
+            | "command_failed"
+    )
+}
+
+// A rejected field, peer code or transport diagnostic can contain a path or title.
+pub(crate) fn session_manage_error(mut error: BridgeError) -> BridgeError {
+    error.detail = None;
+    error.supported_major = None;
+    if !session_receipt_error(&error.code)
+        && !matches!(
+            error.code.as_str(),
+            "invalid_argument"
+                | "not_connected"
+                | "closed"
+                | "transport_error"
+                | "slow_consumer"
+                | "random_failed"
+        )
+    {
+        error.code = "command_failed".into();
+    }
+    error
+}
+
 wire_object!(
     pub struct RootViewParams {
         workspace: String,
         tree_id: CoreId,
     }
 );
-wire_object!(
-    pub struct RootHistoryParams {
+profiles::profile_object!(
+    RootHistoryParams {
         workspace: String,
         tree_id: CoreId,
         head_seq: Sequence,
@@ -378,11 +646,38 @@ wire_object!(
             skip_serializing_if = "Option::is_none"
         )]
         after_seq: Option<Sequence>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        include_input: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        include_media: bool,
+    }
+);
+
+wire_enum!(
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+    pub enum CatalogView {
+        Saved => "saved",
+        Running => "running",
     }
 );
 
 wire_object!(
-    pub struct StartTurnParams {
+    pub struct ConfigCatalogParams {
+        view: CatalogView,
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        cursor: Option<String>,
+    }
+);
+
+pub(crate) const PROFILE_START_CAPABILITIES: &[Capability] =
+    &[Capability::AgentProfilesUse, Capability::TurnSelection];
+
+profiles::profile_object!(
+    StartTurnParams {
         workspace: String,
         input: String,
         #[serde(
@@ -427,16 +722,48 @@ wire_object!(
             skip_serializing_if = "Option::is_none"
         )]
         handoff: Option<HandoffConfirmation>,
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        profile_ref: Option<ProfileRef>,
+        #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+        attachments: Option<[MediaAttachment; 1]>,
+        #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+        output_modality: Option<OutputModality>,
     }
 );
 
 impl StartTurnParams {
-    pub(crate) fn has_selection(&self) -> bool {
+    pub(crate) fn has_manual_selection(&self) -> bool {
         self.driver.is_some()
             || self.provider.is_some()
             || self.model.is_some()
             || self.mode.is_some()
             || self.role.is_some()
+    }
+
+    pub(super) fn validate(&self, video_replay: bool) -> BridgeResult<()> {
+        if video_replay || self.attachments.is_some() || self.output_modality.is_some() {
+            self.validate_media_turn()?;
+        }
+        if self.attachments.is_none() && self.input.trim().is_empty() {
+            return Err(BridgeError::invalid("turn input is required"));
+        }
+        if self.profile_ref.is_some() {
+            validate_profile_workspace(Some(&self.workspace), None)?;
+            if self.session_id.is_some() || self.handoff.is_some() || self.has_manual_selection() {
+                return Err(BridgeError::invalid("invalid profile start"));
+            }
+        } else if self
+            .handoff
+            .as_ref()
+            .is_some_and(|handoff| !handoff.confirmed)
+        {
+            return Err(BridgeError::invalid("handoff must be explicitly confirmed"));
+        }
+        Ok(())
     }
 }
 
@@ -453,6 +780,15 @@ wire_object!(
     pub struct RunParams {
         tree_id: CoreId,
         run_id: CoreId,
+    }
+);
+wire_object!(
+    pub struct CancelTaskParams {
+        workspace: String,
+        tree_id: CoreId,
+        run_id: CoreId,
+        task_id: CoreId,
+        admission_seq: Sequence,
     }
 );
 
@@ -566,6 +902,159 @@ wire_object!(
 );
 
 wire_object!(
+    pub struct ListWorkspacesResult {
+        workspaces: Vec<WorkspaceSummary>,
+        truncated: bool,
+        partial: bool,
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        next_after_key: Option<WorkspaceKey>,
+    }
+);
+wire_object!(
+    pub struct WorkspaceSummary {
+        workspace_key: WorkspaceKey,
+        workspace: String,
+        updated_at: String,
+        tree_count: i64,
+    }
+);
+wire_object!(
+    pub struct ListSessionsResult {
+        sessions: Vec<SessionSummary>,
+        truncated: bool,
+        partial: bool,
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        next_after_id: Option<CoreId>,
+    }
+);
+wire_object!(
+    pub struct SessionSummary {
+        tree_id: CoreId,
+        title: String,
+        updated_at: String,
+        head_seq: Sequence,
+    }
+);
+
+wire_enum!(
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+    pub enum CatalogBasis {
+        Saved => "saved",
+        Running => "running",
+        Prospective => "prospective",
+    }
+);
+
+wire_object!(
+    pub struct CatalogPage {
+        view: CatalogView,
+        basis: CatalogBasis,
+        main: String,
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        models: Option<CatalogBindings>,
+        items: Vec<CatalogItem>,
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        next_cursor: Option<String>,
+    }
+);
+
+wire_object!(
+    pub struct CatalogBindings {
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        subagent: Option<String>,
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        compact: Option<String>,
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        web: Option<String>,
+    }
+);
+
+wire_object!(
+    pub struct CatalogItem {
+        provider_id: String,
+        driver: String,
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        model: Option<String>,
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        name: Option<String>,
+        manual: bool,
+        capabilities: CatalogCapabilities,
+    }
+);
+
+wire_object!(
+    pub struct CatalogCapabilities {
+        root: CatalogCapability,
+        plan: CatalogCapability,
+        explore: CatalogCapability,
+        child: CatalogCapability,
+        host_tasks: CatalogCapability,
+        worktree: CatalogCapability,
+        web: CatalogCapability,
+        resume: CatalogCapability,
+        handoff: CatalogCapability,
+    }
+);
+
+wire_enum!(
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+    pub enum CatalogCapabilityState {
+        Allowed => "allowed",
+        Blocked => "blocked",
+        Conditional => "conditional",
+    }
+);
+
+wire_object!(
+    pub struct CatalogCapability {
+        state: CatalogCapabilityState,
+        reason: String,
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        conditions: Option<Vec<String>>,
+    }
+);
+
+wire_object!(
     pub struct TreeNode {
         task_id: String,
         parent_task_id: String,
@@ -662,22 +1151,26 @@ wire_enum!(
     pub enum HistoryRecordType {
         RunStarted => "run.started",
         RunFinished => "run.finished",
+        CandidateSwitched => "candidate.switched",
         Delta => "delta",
         Thinking => "thinking",
         AssistantEnd => "assistant_end",
+        ModelFallback => "model_fallback",
         ToolStart => "tool_start",
         ToolProgress => "tool_progress",
         ToolEnd => "tool_end",
     }
 );
 
-wire_object!(
-    pub struct RootHistoryRecord {
+profiles::profile_object!(
+    RootHistoryRecord {
         seq: Sequence,
         at: String,
         run_id: CoreId,
         #[serde(rename = "type")]
         record_type: HistoryRecordType,
+        #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+        candidate: Option<CandidateNotice>,
         #[serde(
             default,
             deserialize_with = "present",
@@ -696,11 +1189,19 @@ wire_object!(
             skip_serializing_if = "Option::is_none"
         )]
         state: Option<RunState>,
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        input: Option<HistoryInput>,
+        #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+        media: Option<MediaRef>,
     }
 );
 
-wire_object!(
-    pub struct InteractionDetail {
+profiles::profile_object!(
+    InteractionDetail {
         tree_id: CoreId,
         task_id: CoreId,
         kind: InteractionKind,
@@ -719,6 +1220,8 @@ wire_object!(
             skip_serializing_if = "Option::is_none"
         )]
         summary: Option<String>,
+        #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+        media: Option<Vec<MediaRef>>,
         #[serde(
             default,
             deserialize_with = "present",
@@ -810,6 +1313,8 @@ wire_object!(
         #[serde(rename = "type")]
         event_type: String,
         payload: Box<RawValue>,
+        #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+        candidate: Option<CandidateNotice>,
     }
 );
 
@@ -856,6 +1361,113 @@ impl ListRootsResult {
                 ));
             }
             previous = Some((at, root.root_id.as_str()));
+        }
+        Ok(())
+    }
+}
+
+// Escaped paths can exhaust the frame budget before the requested page size.
+fn validate_index_page(
+    count: usize,
+    truncated: bool,
+    last: &str,
+    next: Option<&str>,
+) -> BridgeResult<()> {
+    if count > WORKSPACE_INDEX_LIMIT
+        || truncated != next.is_some()
+        || next.is_some_and(|cursor| cursor != last)
+    {
+        return Err(BridgeError::protocol("invalid index page size or cursor"));
+    }
+    Ok(())
+}
+
+impl ListWorkspacesResult {
+    pub(super) fn validate(&self) -> BridgeResult<()> {
+        let mut last = "";
+        for entry in &self.workspaces {
+            if entry.workspace_key.as_str() <= last
+                || entry.workspace.is_empty()
+                || valid_timestamp(&entry.updated_at).is_none()
+                || entry.tree_count < 1
+            {
+                return Err(BridgeError::protocol("invalid list_workspaces entry"));
+            }
+            last = entry.workspace_key.as_str();
+        }
+        validate_index_page(
+            self.workspaces.len(),
+            self.truncated,
+            last,
+            self.next_after_key.as_ref().map(WorkspaceKey::as_str),
+        )
+    }
+
+    pub(super) fn matches(&self, params: &ListWorkspacesParams) -> bool {
+        self.workspaces.len() <= params.limit.unwrap_or(WORKSPACE_INDEX_LIMIT)
+            && (!self.partial || !self.workspaces.is_empty() || params.after_key.is_some())
+            && self
+                .workspaces
+                .first()
+                .zip(params.after_key.as_ref())
+                .is_none_or(|(first, key)| first.workspace_key.as_str() > key.as_str())
+    }
+}
+
+impl ListSessionsResult {
+    pub(super) fn validate(&self) -> BridgeResult<()> {
+        let mut last = "";
+        for entry in &self.sessions {
+            if entry.tree_id.as_str() <= last
+                || valid_timestamp(&entry.updated_at).is_none()
+                || entry.head_seq == Sequence::ZERO
+                || !valid_session_title(&entry.title)
+            {
+                return Err(BridgeError::protocol("invalid list_sessions entry"));
+            }
+            last = entry.tree_id.as_str();
+        }
+        validate_index_page(
+            self.sessions.len(),
+            self.truncated,
+            last,
+            self.next_after_id.as_ref().map(CoreId::as_str),
+        )
+    }
+
+    pub(super) fn matches(&self, params: &ListSessionsParams) -> bool {
+        // A partial scan can have healthy trees only in other workspaces.
+        self.sessions.len() <= params.limit.unwrap_or(WORKSPACE_INDEX_LIMIT)
+            && self
+                .sessions
+                .first()
+                .zip(params.after_id.as_ref())
+                .is_none_or(|(first, id)| first.tree_id.as_str() > id.as_str())
+    }
+}
+
+impl CatalogPage {
+    pub(super) fn validate(&self) -> BridgeResult<()> {
+        if !matches!(
+            (self.view, self.basis),
+            (CatalogView::Saved, CatalogBasis::Saved)
+                | (
+                    CatalogView::Running,
+                    CatalogBasis::Running | CatalogBasis::Prospective
+                )
+        ) || self.next_cursor.as_deref() == Some("")
+        {
+            return Err(BridgeError::protocol("invalid catalog source or cursor"));
+        }
+        for item in &self.items {
+            let model_valid = item.model.as_ref().is_none_or(|reference| {
+                reference.split_once('/').is_some_and(|(provider, model)| {
+                    provider == item.provider_id && !model.is_empty()
+                })
+            });
+            if item.provider_id.is_empty() || item.driver.is_empty() || !model_valid {
+                return Err(BridgeError::protocol("invalid catalog item"));
+            }
         }
         Ok(())
     }
@@ -965,6 +1577,15 @@ impl InteractionDetail {
         };
         if !fields_valid
             || self.id.is_empty()
+            || self.media.as_ref().is_some_and(|refs| {
+                self.kind != InteractionKind::Approval
+                    || self.task_id != self.tree_id
+                    || self.lineage.len() != 1
+                    || refs.is_empty()
+                    || refs.iter().any(|r| {
+                        !r.valid_for(&self.tree_id) || r.workspace_key != refs[0].workspace_key
+                    })
+            })
             || self.lineage.first().map(|entry| &entry.task_id) != Some(&self.tree_id)
             || self.lineage.last().map(|entry| &entry.task_id) != Some(&self.task_id)
             || self
@@ -978,29 +1599,111 @@ impl InteractionDetail {
     }
 }
 
+impl RootHistoryParams {
+    pub(super) fn validate(&self) -> BridgeResult<()> {
+        if self.before_seq.is_some() && self.after_seq.is_some() {
+            return Err(BridgeError::invalid(
+                "before_seq and after_seq are mutually exclusive",
+            ));
+        }
+        if self.include_media {
+            validate_profile_workspace(Some(&self.workspace), None)?;
+        }
+        if (self.include_input || self.include_media)
+            && (self.workspace.is_empty()
+                || self.head_seq == Sequence::ZERO
+                || self
+                    .before_seq
+                    .or(self.after_seq)
+                    .is_some_and(|seq| seq > self.head_seq))
+        {
+            return Err(BridgeError::invalid("invalid input history range"));
+        }
+        Ok(())
+    }
+}
+
+// Both projections cover physical events, even when every record is filtered out.
+fn history_bounds(
+    head: Sequence,
+    first: Option<Sequence>,
+    last: Option<Sequence>,
+    more: bool,
+    count: usize,
+) -> BridgeResult<Option<(Sequence, Sequence)>> {
+    match (first, last) {
+        (None, None) if head > Sequence::ZERO && !more && count == 0 => Ok(None),
+        (Some(first), Some(last))
+            if first > Sequence::ZERO
+                && first <= last
+                && last <= head
+                && last.get() - first.get() < 64
+                && count as u64 <= last.get() - first.get() + 1 =>
+        {
+            Ok(Some((first, last)))
+        }
+        _ => Err(BridgeError::protocol("invalid history range")),
+    }
+}
+
+fn matches_history_cursors(
+    head: Sequence,
+    before: Option<Sequence>,
+    after: Option<Sequence>,
+    first: Option<Sequence>,
+    last: Option<Sequence>,
+    more: bool,
+) -> bool {
+    let (Some(first), Some(last)) = (first, last) else {
+        return before.is_some_and(|seq| seq.get() <= 1) || after == Some(head);
+    };
+    if let Some(after) = after {
+        return after.next() == Some(first) && more == (last < head);
+    }
+    let ends_at_cursor = match before {
+        Some(before) => last.next() == Some(before),
+        None => last == head,
+    };
+    ends_at_cursor && more == (first.get() > 1)
+}
+
 impl RootHistoryPage {
     pub(super) fn validate(&self) -> BridgeResult<()> {
-        let invalid = || BridgeError::protocol("invalid root history range");
-        if self.head_seq == Sequence::ZERO || self.records.len() > 64 {
-            return Err(invalid());
-        }
-        let (first, last) = match (self.next_before_seq, self.next_after_seq) {
-            (None, None) if !self.has_more && self.records.is_empty() => return Ok(()),
-            (Some(first), Some(last))
-                if first > Sequence::ZERO
-                    && first <= last
-                    && last <= self.head_seq
-                    && last.get() - first.get() < 64 =>
-            {
-                (first, last)
-            }
-            _ => return Err(invalid()),
+        let Some((first, last)) = history_bounds(
+            self.head_seq,
+            self.next_before_seq,
+            self.next_after_seq,
+            self.has_more,
+            self.records.len(),
+        )?
+        else {
+            return Ok(());
         };
         let mut previous = first.get() - 1;
+        let mut chain = candidate::CandidateChain::default();
+        let mut admission = None;
         for record in &self.records {
             use HistoryRecordType::*;
+            // Even an ordinary start without a notice ends the preceding candidate chain.
+            if matches!(record.record_type, RunStarted) {
+                admission = Some((&record.run_id, record.seq));
+            }
+            if let Some(notice) = &record.candidate {
+                let stage = match record.record_type {
+                    RunStarted => candidate::Stage::Initial,
+                    CandidateSwitched => candidate::Stage::Switched,
+                    RunFinished if record.state == Some(RunState::Failed) => candidate::Stage::Exhausted,
+                    _ => return Err(BridgeError::protocol("unexpected root candidate")),
+                };
+                if admission.is_some_and(|start| start != (&record.run_id, notice.admission_seq))
+                    || !chain.accept(&record.run_id, record.seq, notice, stage, false, first)
+                {
+                    return Err(BridgeError::protocol("invalid root candidate"));
+                }
+            }
             let fields_valid = match record.record_type {
-                RunStarted => {
+                CandidateSwitched if record.candidate.is_none() => false,
+                RunStarted | CandidateSwitched => {
                     record.text.is_none() && record.tool.is_none() && record.state.is_none()
                 }
                 RunFinished => {
@@ -1009,6 +1712,11 @@ impl RootHistoryPage {
                         && record.state.is_some_and(|state| state != RunState::Running)
                 }
                 Delta | Thinking | AssistantEnd => record.tool.is_none() && record.state.is_none(),
+                ModelFallback => {
+                    record.tool.is_none()
+                        && record.state.is_none()
+                        && matches!(record.text.as_deref(), Some("session" | "local"))
+                }
                 ToolStart | ToolProgress | ToolEnd => {
                     record.state.is_none()
                         && (record.tool.as_deref() != Some("ask_user")
@@ -1016,6 +1724,16 @@ impl RootHistoryPage {
                 }
             };
             if !fields_valid
+                || record.media.as_ref().is_some_and(|media| {
+                    !matches!(record.record_type, RunFinished)
+                        || record.state != Some(RunState::Completed)
+                        || media.mime != MediaMime::Webp
+                        || !media.valid_for(&self.tree_id)
+                })
+                || record.input.as_ref().is_some_and(|input| {
+                    !matches!(record.record_type, RunStarted)
+                        || !input.valid_for(HistoryInputKind::User)
+                })
                 || record.seq.get() <= previous
                 || record.seq > last
                 || self.run_id.as_ref().is_some_and(|id| id != &record.run_id)
@@ -1026,6 +1744,40 @@ impl RootHistoryPage {
             previous = record.seq.get();
         }
         Ok(())
+    }
+
+    pub(super) fn matches(&self, params: &RootHistoryParams) -> bool {
+        if self.tree_id != params.tree_id
+            || self.head_seq != params.head_seq
+            || self.run_id != params.run_id
+            || self.records.iter().any(|record| {
+                record.media.is_some() && !params.include_media
+                    || record.input.is_some()
+                        != (params.include_input
+                            && matches!(record.record_type, HistoryRecordType::RunStarted))
+            })
+        {
+            return false;
+        }
+        if !params.include_input && !params.include_media && !self.records.iter().any(|r| r.candidate.is_some()) {
+            return true;
+        }
+        // A selected run can begin or end inside the requested physical range.
+        if params.run_id.is_some() {
+            return match (params.before_seq, params.after_seq) {
+                (Some(before), _) => self.next_after_seq.is_none_or(|last| last < before),
+                (_, Some(after)) => self.next_before_seq.is_none_or(|first| first > after),
+                _ => self.next_before_seq.is_some(),
+            };
+        }
+        matches_history_cursors(
+            self.head_seq,
+            params.before_seq,
+            params.after_seq,
+            self.next_before_seq,
+            self.next_after_seq,
+            self.has_more,
+        )
     }
 }
 

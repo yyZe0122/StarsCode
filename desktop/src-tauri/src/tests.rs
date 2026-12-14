@@ -164,6 +164,9 @@ impl Fixture {
             mode: None,
             role: None,
             handoff: None,
+            profile_ref: None,
+            attachments: None,
+            output_modality: None,
         }
     }
 }
@@ -183,14 +186,46 @@ async fn handshake(server: &mut NamedPipeServer, instance_id: &str, optional: &[
     assert_eq!(
         hello["capabilities"],
         json!([
+            "agent_profiles_manage",
+            "agent_profiles_read",
+            "agent_profiles_use",
+            "config_catalog",
+            "config_manage",
             "human_interactions",
             "latest_root",
             "list_roots",
+            "media_attachments",
+            "media_export",
+            "media_output",
+            "media_read",
+            "media_video_input",
+            "model_metadata_refresh",
+            "official_cli_check",
+            "official_local_auth",
+            "official_models_discover",
+            "model_fallback_notice",
+            "official_setup_check",
+            "preset_models_discover",
+            "profile_model_candidates",
+            "provider_models_discover",
+            "provider_probe",
             "root_history",
             "root_view",
+            "session_manage",
+            "task_cancel",
+            "task_history",
             "tree",
             "turn_handoff",
-            "turn_selection"
+            "turn_selection",
+            "workflow_model_selection",
+            "workflows_control",
+            "workflows_manage",
+            "workflows_read",
+            "workflows_run",
+            "workflows_use",
+            "workflows_view",
+            "workspace_diff",
+            "workspace_index"
         ])
     );
     let mut caps = vec!["root_view", "tree"];

@@ -1,0 +1,405 @@
+import { profile_archive, profile_delete, profile_get, profile_save, type WriteGuard } from "./bridge";
+import { catalogModel } from "./model-candidates";
+import { createProfileEditor } from "./profile-editor";
+import { profileModelLabels, profileUsesAntigravity, usesProfileCandidates } from "./profile-types";
+import type { ProfileDetail } from "./profiles";
+import type { ThreadSession } from "./session";
+import { element } from "./turn";
+import type {
+  BridgeError, ProfileArchiveParams, ProfileGetResult, ProfileScope, ProfileV1, ProfileWriteReceipt,
+} from "./types";
+import "./profile-management.css";
+
+const labels = { create: "新建", save: "保存", archive: "归档", restore: "恢复", delete: "永久删除" };
+const layers = { global: "全局", workspace: "工作区", project: "项目" };
+export type ProfileAction = keyof typeof labels;
+
+interface Management extends WriteGuard {
+  panel: HTMLDialogElement;
+  session: ThreadSession;
+  action: ProfileAction;
+  workspace: string;
+  scope: ProfileScope;
+  item: ProfileDetail | undefined;
+  sameDirectory: () => boolean;
+  onWritten: (receipt: ProfileWriteReceipt) => void;
+  describe: (item: ProfileDetail) => HTMLElement;
+  problem: (error: unknown) => string;
+  suspend: (text: string, focus: boolean) => void;
+  finish: (reload: boolean, focus: boolean, result?: { profile_id: string; summary: string }) => void;
+}
+
+// A failure without a matching, definite rejection must not unlock another write.
+const rejected = new Set([
+  "invalid_workspace", "not_found", "storage_error", "core_closing", "profile_invalid", "profile_unsafe",
+  "profile_io_error", "binding_mismatch", "permission_escalation", "rules_error", "protocol_error",
+  "unsupported_command", "instance_changed", "request_id_conflict", "idempotency_full", "command_failed",
+]);
+
+function target(workspace: string, scope: ProfileScope, profile_id: string, expected_revision: string): ProfileArchiveParams {
+  if (!workspace && scope === "global") return { scope, profile_id, expected_revision };
+  return { workspace, scope, profile_id, expected_revision };
+}
+
+function impact(action: ProfileAction, scope: ProfileScope, archived: boolean) {
+  const lower = scope === "global" ? "" : "下层同 ID 的活动角色可能重新生效，需重新选择。";
+  switch (action) {
+    case "delete": return "永久删除此层的角色文件，无法撤销。" + lower;
+    case "archive": return "仅撤下此层角色，保留文件，可稍后恢复。" + lower;
+    case "restore": return "将此归档版本恢复为启用状态，可能遮蔽下层同 ID 的角色。";
+    case "save": return archived ? "保存后仍为归档状态。需要启用时请单独恢复。" : "将替换此层角色的全部字段。";
+    case "create": return "仅在此层没有同 ID 文件时新建，已有角色不会被覆盖。";
+  }
+}
+
+// One owner survives dismissal while awaiting a receipt or verifying an
+// unknown outcome. A later ACK may authorize a fresh read, never the old write.
+export function openProfileManagement(options: Management) {
+  const { panel, session, action, scope, workspace, ack, item, describe, problem } = options;
+  const instance = ack.instance_id;
+  const dialog = element("dialog", "", "profile-management");
+  const heading = element("h2");
+  heading.id = "profile-management-title";
+  dialog.setAttribute("aria-labelledby", heading.id);
+  const body = element("div", "", "profile-management-body");
+  body.tabIndex = 0;
+  const identity = element("dl", "", "fields");
+  const warning = element("p", "", "profile-impact");
+  const models = element("div", "", "profile-models");
+  const status = element("p", "", "profile-write-status");
+  status.tabIndex = -1;
+  status.setAttribute("role", "status");
+  const comparison = element("section", "", "profile-comparison");
+  const buttons = element("div", "", "line profile-management-buttons");
+  dialog.append(heading, body, buttons);
+  panel.append(dialog);
+
+  let closed = false;
+  let epoch = 0;
+  const available = () => !closed && dialog.open && options.current() && ack.instance_id === instance
+    && session.connection.status === "connected" && session.connection.negotiated === ack
+    && ack.capabilities.includes("agent_profiles_manage");
+  const editor = action === "create" || action === "save"
+    ? createProfileEditor(scope, item?.profile, { ack, current: available }) : undefined;
+  // Disabled textareas cannot be traversed or scrolled with the keyboard.
+  // Keep the controls intact and expose their full text during comparison.
+  const texts = Array.from(editor?.fields.querySelectorAll("textarea") ?? [], field => {
+    const copy = element("pre", "", "profile-prompt");
+    copy.tabIndex = 0;
+    copy.hidden = true;
+    field.after(copy);
+    return { field, copy };
+  });
+  const generation = () => editor?.generation() ?? 0;
+  let revision = item?.ref.revision ?? "absent";
+  let id = item?.ref.profile_id ?? "";
+  let confirmed: { version: number; profile: ProfileV1 | undefined } | undefined;
+  let writing = false;
+  let checking = false;
+  let review: "conflict" | "unknown" | undefined;
+  let latest: ProfileGetResult | "absent" | undefined;
+  let saved: { profile_id: string; summary: string } | undefined;
+  let discard = false;
+  let message = "";
+
+  body.append(identity, warning, status, comparison, models);
+  if (editor) body.append(editor.fields);
+  else body.append(element("p", item!.profile.display_name, "profile-name"), describe(item!));
+
+  function button(text: string, click: () => void, style = "") {
+    const node = element("button", text, style);
+    node.type = "button";
+    node.onclick = event => {
+      if (event.detail <= 1 && dialog.open && buttons.contains(node) && !node.disabled) click();
+    };
+    buttons.append(node);
+    return node;
+  }
+  dialog.onkeydown = event => {
+    if (event.key === "Enter" && event.repeat && event.target instanceof HTMLButtonElement) event.preventDefault();
+  };
+
+  function render() {
+    const name = labels[action];
+    const locked = !available();
+    const pending = writing || review === "unknown" && !latest;
+    heading.textContent = discard ? "放弃未保存的角色草稿？" : review ? "核对角色版本"
+      : saved ? "角色操作已完成" : confirmed ? `确认${name}角色？` : `${layers[scope]}角色 · ${action === "save" ? "编辑" : name}`;
+    identity.replaceChildren(element("dt", "工作区"), element("dd", workspace || "未打开项目"),
+      element("dt", "物理层"), element("dd", layers[scope]));
+    if (id) identity.append(element("dt", "角色 ID"), element("dd", id),
+      element("dt", "基准版本"), element("dd", revision));
+    warning.hidden = !confirmed || !!review || !!saved;
+    warning.textContent = impact(action, scope, item?.profile.state === "archived");
+    const profile = confirmed?.profile;
+    models.hidden = !editor || !profile || !!saved;
+    if (editor && profile) {
+      const bindings = profile.binding.slot ? "默认槽"
+        : profileModelLabels(profile, ack.capabilities.includes("profile_model_candidates")).join("\n");
+      models.textContent = "本次写入的模型绑定\n" + bindings;
+      if (profile.binding.slot && item && usesProfileCandidates(item.profile)) {
+        warning.textContent += " 保存为默认槽会移除原有指定模型、备用项和强度。";
+      }
+    }
+    if (scope === "project" && (action === "create" || action === "save" || action === "restore")) {
+      warning.textContent += " 项目角色可随 Git 分享，勿写入凭据或本机配置。";
+    }
+    status.textContent = writing ? `正在等待${name}回执…` : [message,
+      locked && !saved ? "原连接或目录已变化。此处保留原目标，不能再提交，请返回目录重新打开。" : "",
+      review && !canCheck() ? "请在原工作区连接支持读取角色的 Core 后核实。" : "",
+    ].filter(Boolean).join(" ");
+    status.hidden = !status.textContent;
+    if (editor) {
+      editor.fields.disabled = writing || !!confirmed || !!review || discard || !!saved || locked;
+      if (editor.fields.disabled) editor.closeDirectory();
+      for (const { field, copy } of texts) {
+        field.hidden = editor.fields.disabled;
+        copy.hidden = !field.hidden;
+        copy.textContent = copy.hidden ? "" : field.value || "（空）";
+      }
+    }
+    buttons.replaceChildren();
+    if (discard) {
+      button("保留草稿", cancelDiscard);
+      button("放弃草稿并返回", finish, "profile-danger");
+      return;
+    }
+    if (pending) button("暂时收起", suspend);
+    else button(review === "unknown" ? "已核实，返回目录" : confirmed && editor && !review && !saved && !locked
+      ? "继续编辑" : "返回目录", back);
+    if (writing || saved) return;
+    if (review) {
+      const check = button(checking ? "正在重读…" : "重读原目标", verify);
+      check.disabled = checking || !canCheck();
+      if (review === "conflict" && latest && editor && !locked && (action === "create"
+        || latest !== "absent" && latest.profile.state === item!.profile.state)) {
+        button(action === "create" ? "保留草稿，修改 ID" : "保留草稿，改用此版本编辑", retain);
+      }
+    } else if (!locked) {
+      if (!confirmed) button(`${name}…`, prepare, "primary");
+      else button(`确认${name}`, submit, action === "delete" ? "profile-danger" : "primary");
+    }
+  }
+
+  function focusStart() {
+    body.scrollTop = 0;
+    buttons.querySelector("button")!.focus({ preventScroll: true });
+  }
+
+  function finish() {
+    const focus = dialog.open;
+    closed = true;
+    epoch++;
+    editor?.close();
+    dialog.close();
+    dialog.remove();
+    options.finish(!!review || !!saved, focus, saved);
+  }
+
+  function suspend() {
+    epoch++;
+    checking = false;
+    dialog.close();
+    notify(true);
+  }
+
+  function notify(focus: boolean) {
+    const owner = `${workspace || "未打开项目"} · ${layers[scope]} · ${id}`;
+    options.suspend(`${owner}　${writing ? "正在等待角色操作回执…" : message}`, focus);
+  }
+
+  function cancelDiscard() {
+    discard = false;
+    render();
+    if (editor && !editor.fields.disabled) editor.focus();
+    else focusStart();
+  }
+
+  function back() {
+    if (discard) return cancelDiscard();
+    if (writing || review === "unknown" && !latest) return suspend();
+    if (confirmed && editor && !review && !saved && available()) {
+      confirmed = undefined;
+      id = item?.ref.profile_id ?? "";
+      return cancelDiscard();
+    }
+    if (editor?.dirty() && (!saved || confirmed?.version !== generation())) {
+      discard = true;
+      render();
+      focusStart();
+      return;
+    }
+    finish();
+  }
+  dialog.oncancel = event => {
+    event.preventDefault();
+    if (review === "unknown" && !discard) suspend();
+    else back();
+  };
+
+  function prepare() {
+    if (!available() || writing || review || saved || discard) return;
+    const profile = editor ? editor.read() : action === "restore" ? { ...item!.profile, state: "active" as const } : undefined;
+    if (editor && !profile) return;
+    if (profile && (usesProfileCandidates(profile) && !ack.capabilities.includes("profile_model_candidates")
+      || profileUsesAntigravity(profile) && !ack.capabilities.includes("official_local_auth"))) {
+      message = "本次连接缺少写入此角色模型绑定的权限。请重新连接支持相应能力的 Core。";
+      render();
+      status.focus();
+      return;
+    }
+    id = item?.ref.profile_id ?? profile!.profile_id;
+    confirmed = { version: generation(), profile };
+    message = "";
+    render();
+    focusStart();
+  }
+
+  async function submit() {
+    if (!confirmed || writing || discard || review || saved || !available()) return;
+    const draft = confirmed;
+    const token = epoch;
+    const params = target(workspace, scope, id, revision);
+    const current = () => available() && epoch === token && confirmed === draft && generation() === draft.version
+      && id === params.profile_id && revision === params.expected_revision && writing;
+    writing = true;
+    render();
+    status.focus();
+    const unavailableModel = new Error();
+    try {
+      // A different client may have replaced a pass-through instance with a
+      // fixed table since the pick. Preserve explicitly hand-entered bindings.
+      if (editor && draft.profile && !draft.profile.binding.slot) {
+        const bindings = [draft.profile.binding, ...(draft.profile.fallbacks ?? [])];
+        const verified = new Map<string, string>();
+        for (const [index, binding] of bindings.entries()) {
+          if (!editor.fromDirectory(binding, index) || verified.get(binding.model) === binding.driver) continue;
+          const selected = await catalogModel("saved", current, binding.model).catch(() => undefined);
+          if (!current()) throw { code: "write_not_submitted" };
+          if (!selected || selected.driver !== binding.driver) throw unavailableModel;
+          verified.set(binding.model, binding.driver);
+        }
+      }
+      const receipt = action === "archive" ? await profile_archive({ params, ack, current })
+        : action === "delete" ? await profile_delete({ params, ack, current })
+        : await profile_save({ params: { ...params, profile: draft.profile! }, ack, current });
+      if (!matches(receipt, draft.profile)) throw { code: "run_unresolved" };
+      options.onWritten(receipt);
+      const summary = `${layers[scope]}角色 ${id} 已${labels[action]}。`;
+      saved = { profile_id: id, summary };
+      // Only a verified receipt can outlive the original detail selection.
+      if (options.sameDirectory() && draft.version === generation()) return finish();
+      message = summary + " 此回执仅对应原目标。";
+    } catch (error) {
+      const failure = error as BridgeError | null;
+      const code = failure?.code;
+      const request = failure?.request_id;
+      const suffix = typeof request === "string" && /^[0-9a-f]{32}$/.test(request) ? ` 请求 ID ${request}` : "";
+      if (error === unavailableModel) message = "无法在已保存目录中确认所选模型，角色未提交。请重新打开目录核对。";
+      else if (code === "write_not_submitted") message = "本次操作未提交，请核对目标后重新确认。";
+      else if (code === "profile_conflict") {
+        review = "conflict";
+        message = "角色版本冲突，未覆盖文件。请重读此层并对照原稿。" + suffix;
+      } else if (code && rejected.has(code)) {
+        message = "Core 已拒绝本次操作。" + problem(error);
+      } else {
+        review = "unknown";
+        message = `${labels[action]}结果未知，请核实原目标，切勿重复提交。${suffix}`;
+      }
+      if (editor && !review) confirmed = undefined;
+    }
+    writing = false;
+    if (!dialog.open) return notify(false);
+    const hadButtonFocus = buttons.contains(document.activeElement);
+    render();
+    if (epoch === token || hadButtonFocus) status.focus();
+  }
+
+  // Rust also checks the canonical save digest and request ID before delivery.
+  function matches(receipt: ProfileWriteReceipt, profile: ProfileV1 | undefined) {
+    if (receipt?.scope !== scope || receipt.profile_id !== id) return false;
+    return action === "delete" ? receipt.revision === "absent" && receipt.state === undefined
+      : /^[0-9a-f]{64}$/.test(receipt.revision) && receipt.state === (action === "archive" ? "archived" : profile!.state);
+  }
+
+  function canCheck() {
+    const state = session.connection;
+    return (!workspace || session.workspace === workspace) && state.status === "connected" && state.negotiated.major === 1
+      && state.negotiated.minor === 7 && state.negotiated.capabilities.includes("agent_profiles_read");
+  }
+
+  async function verify() {
+    if (!review || checking || !canCheck()) return;
+    const token = ++epoch;
+    const owner = session.connection;
+    const current = () => token === epoch && dialog.open && owner === session.connection && canCheck();
+    checking = true;
+    latest = undefined;
+    comparison.replaceChildren();
+    render();
+    status.focus();
+    try {
+      const params = !workspace && scope === "global" ? { scope, profile_id: id } as const : { workspace, scope, profile_id: id };
+      const result = await profile_get({ params });
+      if (!current()) return;
+      if (result.scope !== scope || result.profile.profile_id !== id || !/^[0-9a-f]{64}$/.test(result.revision)) {
+        throw { code: "invalid_result" };
+      }
+      const { profile, revision } = result;
+      const state = profile.state === "archived" ? "已归档" : "已启用";
+      comparison.append(element("h3", `当前文件 · ${state}`), element("p", profile.display_name, "profile-name"),
+        describe({ ref: { scope, profile_id: id, revision }, profile }));
+      latest = result;
+      if (review === "conflict" && action === "save" && profile.state !== item!.profile.state) {
+        comparison.append(element("p", "启用状态已变化，请返回目录重新选择。"));
+      }
+    } catch (error) {
+      if (!current()) return;
+      if ((error as BridgeError)?.code === "not_found") {
+        latest = "absent";
+        comparison.append(element("p", "此层当前没有同 ID 的角色。"));
+      } else comparison.append(element("p", "未能核实。" + problem(error), "profile-error"));
+    }
+    checking = false;
+    comparison.append(element("h3", editor ? "保留的草稿" : "原版本"));
+    render();
+    focusStart();
+  }
+
+  function retain() {
+    if (!available() || !latest || review !== "conflict") return;
+    if (action === "save" && latest !== "absent") revision = latest.revision;
+    id = item?.ref.profile_id ?? "";
+    latest = confirmed = review = undefined;
+    comparison.replaceChildren();
+    message = action === "create" ? "仍按新建保存，请使用未占用的 ID。"
+      : "已保留全部草稿字段。再次保存将整份替换刚才核对的版本。";
+    render();
+    editor!.focus();
+  }
+
+  function update() {
+    epoch++;
+    checking = false;
+    latest = undefined;
+    comparison.replaceChildren();
+    discard = false;
+    if (dialog.open) {
+      const focus = buttons.contains(document.activeElement) || editor?.fields.contains(document.activeElement);
+      render();
+      if (focus) focusStart();
+    }
+  }
+
+  function resume() {
+    if (closed || dialog.open || !panel.open) return;
+    dialog.showModal();
+    render();
+    focusStart();
+  }
+
+  resume();
+  if (editor) editor.focus();
+  else prepare();
+  return { resume, update };
+}

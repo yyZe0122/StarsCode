@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::future::Future;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -11,6 +12,11 @@ use crate::client::{
 use crate::endpoint::Endpoint;
 use crate::wire::types::*;
 use crate::wire::{Command, Reply};
+
+mod inspection;
+mod logs;
+mod workflow;
+pub use workflow::WorkflowFrame;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
@@ -43,6 +49,17 @@ pub enum SubscriptionFrame {
         subscription_id: RequestId,
         error: Option<BridgeError>,
     },
+}
+
+#[derive(Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum LogsFrame {
+    Ended {
+        subscription_id: RequestId,
+        error: Option<BridgeError>,
+    },
+    #[serde(untagged)]
+    Push(LogsPush),
 }
 
 /// One native window's Core connection and subscription lifetime.
@@ -85,6 +102,7 @@ impl Bridge {
                 endpoint: Arc::new(endpoint),
                 executable,
                 connect_gate: AsyncMutex::new(()),
+                logs_gate: Arc::default(),
                 slot: Mutex::new(LinkSlot::default()),
                 state,
                 views: Mutex::new(HashMap::new()),
@@ -115,6 +133,119 @@ impl Bridge {
         Ok(result)
     }
 
+    pub async fn list_workspaces(
+        &self,
+        params: ListWorkspacesParams,
+    ) -> BridgeResult<ListWorkspacesResult> {
+        let Reply::ListWorkspaces(page) = self
+            .query(Command::ListWorkspaces(params))
+            .await
+            .map_err(index_error)?
+        else {
+            unreachable!()
+        };
+        Ok(page)
+    }
+
+    pub async fn list_sessions(
+        &self,
+        params: ListSessionsParams,
+    ) -> BridgeResult<ListSessionsResult> {
+        let Reply::ListSessions(page) = self
+            .query(Command::ListSessions(params))
+            .await
+            .map_err(index_error)?
+        else {
+            unreachable!()
+        };
+        Ok(page)
+    }
+
+    pub async fn workspace_diff(
+        &self,
+        instance: &CoreId,
+        params: &str,
+    ) -> BridgeResult<WorkspaceDiffPage> {
+        let client = self.inner.current().map_err(workspace_diff_error)?;
+        let error = |code| workspace_diff_error(BridgeError::local(code, ""));
+        if &client.negotiated.instance_id != instance {
+            return Err(error("instance_changed"));
+        }
+        if !client.negotiated.supports(Capability::WorkspaceDiff) {
+            return Err(error("unsupported_command"));
+        }
+        // Decode only after checking the ACK of the client that will send this query.
+        let params = serde_json::from_str(params).map_err(|_| error("protocol_error"))?;
+        let Reply::WorkspaceDiff(page) = client
+            .query(Command::WorkspaceDiff(params))
+            .await
+            .map_err(workspace_diff_error)?
+        else {
+            unreachable!()
+        };
+        Ok(page)
+    }
+
+    pub fn reserve_session_write(
+        &self,
+        method: &'static str,
+        instance: &CoreId,
+    ) -> BridgeResult<RequestId> {
+        self.inner
+            .current()
+            .and_then(|client| client.reserve_write(Capability::SessionManage, method, instance))
+            .map_err(session_manage_error)
+    }
+
+    pub async fn rename_root(
+        &self,
+        ticket: RequestId,
+        params: RenameRootParams,
+    ) -> BridgeResult<()> {
+        self.session_write(ticket, Command::RenameRoot(params))
+            .await
+    }
+
+    pub async fn delete_root(
+        &self,
+        ticket: RequestId,
+        params: DeleteRootParams,
+    ) -> BridgeResult<()> {
+        self.session_write(ticket, Command::DeleteRoot(params))
+            .await
+    }
+
+    pub fn reserve_task_cancel(
+        &self,
+        method: &'static str,
+        instance: &CoreId,
+    ) -> BridgeResult<RequestId> {
+        self.inner
+            .current()
+            .and_then(|client| client.reserve_write(Capability::TaskCancel, method, instance))
+            .map_err(session_manage_error)
+    }
+
+    /// The receipt confirms acceptance. Only committed events establish the final state.
+    pub async fn cancel_task(
+        &self,
+        ticket: RequestId,
+        params: CancelTaskParams,
+    ) -> BridgeResult<()> {
+        self.session_write(ticket, Command::CancelTask(params))
+            .await
+    }
+
+    async fn session_write(&self, ticket: RequestId, command: Command) -> BridgeResult<()> {
+        let Reply::Empty = self
+            .submit_write(ticket, command, session_manage_error)
+            .await?
+        else {
+            unreachable!()
+        };
+        Ok(())
+    }
+
     pub async fn root_view(&self, params: RootViewParams) -> BridgeResult<RootView> {
         let client = self.inner.current()?;
         let workspace = params.workspace.clone();
@@ -134,7 +265,313 @@ impl Bridge {
     }
 
     pub async fn root_history(&self, params: RootHistoryParams) -> BridgeResult<RootHistoryPage> {
-        let Reply::RootHistory(result) = self.query(Command::RootHistory(params)).await? else {
+        let Reply::RootHistory(result) = self.history_page(Command::RootHistory(params)).await?
+        else {
+            unreachable!()
+        };
+        Ok(result)
+    }
+
+    pub async fn task_history(&self, params: TaskHistoryParams) -> BridgeResult<TaskHistoryPage> {
+        let Reply::TaskHistory(page) = self.history_page(Command::TaskHistory(params)).await?
+        else {
+            unreachable!()
+        };
+        Ok(page)
+    }
+
+    async fn history_page(&self, command: Command) -> BridgeResult<Reply> {
+        let client = self.inner.current().map_err(history_error)?;
+        let candidates = client.negotiated.supports(Capability::ProfileModelCandidates);
+        if !candidates && matches!(&command, Command::RootHistory(p) if !p.include_input && !p.include_media) {
+            return client.query(command).await;
+        }
+        let reply = client.query(command).await.map_err(history_error)?;
+        // The reply may already have left the router when a new ACK retires
+        // this connection. Never deliver its projection under the new grant.
+        if candidates && !Arc::ptr_eq(&client, &self.inner.current().map_err(history_error)?) {
+            return Err(history_error(BridgeError::local("not_connected", "")));
+        }
+        Ok(reply)
+    }
+
+    pub async fn history_input_read(
+        &self,
+        params: HistoryInputReadParams,
+    ) -> BridgeResult<HistoryInputReadResult> {
+        let Reply::HistoryInputRead(result) = self
+            .query(Command::HistoryInputRead(params))
+            .await
+            .map_err(history_error)?
+        else {
+            unreachable!()
+        };
+        Ok(result)
+    }
+
+    pub async fn config_catalog(&self, params: ConfigCatalogParams) -> BridgeResult<CatalogPage> {
+        let Reply::ConfigCatalog(page) = self.query(Command::ConfigCatalog(params)).await? else {
+            unreachable!()
+        };
+        Ok(page)
+    }
+
+    pub async fn config_get(&self, params: ConfigGetParams) -> BridgeResult<ConfigView> {
+        let Reply::ConfigGet(view) = self
+            .query(Command::ConfigGet(params))
+            .await
+            .map_err(config_error)?
+        else {
+            unreachable!()
+        };
+        Ok(*view)
+    }
+
+    pub fn reserve_config_write(
+        &self,
+        method: &'static str,
+        instance: &CoreId,
+    ) -> BridgeResult<RequestId> {
+        self.inner
+            .current()
+            .and_then(|client| client.reserve_write(Capability::ConfigManage, method, instance))
+            .map_err(config_error)
+    }
+
+    pub async fn config_init(
+        &self,
+        ticket: RequestId,
+        params: ConfigInitParams,
+    ) -> BridgeResult<ConfigWriteReceipt> {
+        self.config_write(ticket, Command::ConfigInit(Box::new(params)))
+            .await
+    }
+
+    pub async fn config_apply(
+        &self,
+        ticket: RequestId,
+        params: ConfigApplyParams,
+    ) -> BridgeResult<ConfigWriteReceipt> {
+        self.config_write(ticket, Command::ConfigApply(params))
+            .await
+    }
+
+    pub async fn credential_set(
+        &self,
+        ticket: RequestId,
+        params: CredentialSetParams,
+    ) -> BridgeResult<ConfigWriteReceipt> {
+        self.config_write(ticket, Command::CredentialSet(params))
+            .await
+    }
+
+    pub async fn credential_delete(
+        &self,
+        ticket: RequestId,
+        params: CredentialDeleteParams,
+    ) -> BridgeResult<ConfigWriteReceipt> {
+        self.config_write(ticket, Command::CredentialDelete(params))
+            .await
+    }
+
+    async fn config_write(
+        &self,
+        ticket: RequestId,
+        command: Command,
+    ) -> BridgeResult<ConfigWriteReceipt> {
+        let Reply::ConfigWrite(receipt) = self.submit_write(ticket, command, config_error).await?
+        else {
+            unreachable!()
+        };
+        Ok(receipt)
+    }
+
+    pub async fn profiles_list(
+        &self,
+        params: ProfilesListParams,
+    ) -> BridgeResult<ProfilesListResult> {
+        let Reply::ProfilesList(page) = self
+            .query(Command::ProfilesList(params))
+            .await
+            .map_err(profile_error)?
+        else {
+            unreachable!()
+        };
+        Ok(page)
+    }
+
+    pub async fn profile_get(&self, params: ProfileGetParams) -> BridgeResult<ProfileGetResult> {
+        let client = self.inner.current().map_err(profile_error)?;
+        let Reply::ProfileGet(detail) = client
+            .query(Command::ProfileGet(params))
+            .await
+            .map_err(profile_error)?
+        else {
+            unreachable!()
+        };
+        if detail.profile.uses_candidates()
+            && !client.negotiated.supports(Capability::ProfileModelCandidates)
+        {
+            return Err(profile_error(BridgeError::local(
+                "unsupported_command",
+                "profile_model_candidates required",
+            )));
+        }
+        Ok(*detail)
+    }
+
+    pub fn reserve_profile_write(
+        &self,
+        method: &'static str,
+        instance: &CoreId,
+    ) -> BridgeResult<RequestId> {
+        self.inner
+            .current()
+            .and_then(|client| {
+                client.reserve_write(Capability::AgentProfilesManage, method, instance)
+            })
+            .map_err(profile_error)
+    }
+
+    pub async fn profile_save(
+        &self,
+        ticket: RequestId,
+        params: ProfileSaveParams,
+    ) -> BridgeResult<ProfileWriteReceipt> {
+        self.profile_write(ticket, Command::ProfileSave(Box::new(params)))
+            .await
+    }
+
+    pub async fn profile_archive(
+        &self,
+        ticket: RequestId,
+        params: ProfileArchiveParams,
+    ) -> BridgeResult<ProfileWriteReceipt> {
+        self.profile_write(ticket, Command::ProfileArchive(params))
+            .await
+    }
+
+    pub async fn profile_delete(
+        &self,
+        ticket: RequestId,
+        params: ProfileDeleteParams,
+    ) -> BridgeResult<ProfileWriteReceipt> {
+        self.profile_write(ticket, Command::ProfileDelete(params))
+            .await
+    }
+
+    async fn profile_write(
+        &self,
+        ticket: RequestId,
+        command: Command,
+    ) -> BridgeResult<ProfileWriteReceipt> {
+        let Reply::ProfileWrite(receipt) =
+            self.submit_write(ticket, command, profile_error).await?
+        else {
+            unreachable!()
+        };
+        Ok(receipt)
+    }
+
+    pub async fn profile_preflight(
+        &self,
+        params: ProfilePreflightParams,
+    ) -> BridgeResult<ProfilePreflightResult> {
+        let Reply::ProfilePreflight(result) = self
+            .query(Command::ProfilePreflight(params))
+            .await
+            .map_err(profile_use_error)?
+        else {
+            unreachable!()
+        };
+        Ok(result)
+    }
+
+    pub async fn workflows_list(
+        &self,
+        params: WorkflowsListParams,
+    ) -> BridgeResult<WorkflowsListResult> {
+        let Reply::WorkflowsList(page) = self
+            .query(Command::WorkflowsList(params))
+            .await
+            .map_err(workflow_error)?
+        else {
+            unreachable!()
+        };
+        Ok(page)
+    }
+
+    pub async fn workflow_get(&self, params: WorkflowGetParams) -> BridgeResult<WorkflowGetResult> {
+        let Reply::WorkflowGet(detail) = self
+            .query(Command::WorkflowGet(params))
+            .await
+            .map_err(workflow_error)?
+        else {
+            unreachable!()
+        };
+        Ok(*detail)
+    }
+
+    pub fn reserve_workflow_write(
+        &self,
+        method: &'static str,
+        instance: &CoreId,
+    ) -> BridgeResult<RequestId> {
+        self.inner
+            .current()
+            .and_then(|client| client.reserve_write(Capability::WorkflowsManage, method, instance))
+            .map_err(workflow_error)
+    }
+
+    pub async fn workflow_save(
+        &self,
+        ticket: RequestId,
+        params: WorkflowSaveParams,
+    ) -> BridgeResult<WorkflowWriteReceipt> {
+        self.workflow_write(ticket, Command::WorkflowSave(Box::new(params)))
+            .await
+    }
+
+    pub async fn workflow_archive(
+        &self,
+        ticket: RequestId,
+        params: WorkflowArchiveParams,
+    ) -> BridgeResult<WorkflowWriteReceipt> {
+        self.workflow_write(ticket, Command::WorkflowArchive(params))
+            .await
+    }
+
+    pub async fn workflow_delete(
+        &self,
+        ticket: RequestId,
+        params: WorkflowDeleteParams,
+    ) -> BridgeResult<WorkflowWriteReceipt> {
+        self.workflow_write(ticket, Command::WorkflowDelete(params))
+            .await
+    }
+
+    async fn workflow_write(
+        &self,
+        ticket: RequestId,
+        command: Command,
+    ) -> BridgeResult<WorkflowWriteReceipt> {
+        let Reply::WorkflowWrite(receipt) =
+            self.submit_write(ticket, command, workflow_error).await?
+        else {
+            unreachable!()
+        };
+        Ok(receipt)
+    }
+
+    pub async fn workflow_preflight(
+        &self,
+        params: WorkflowPreflightParams,
+    ) -> BridgeResult<WorkflowPreflightResult> {
+        let Reply::WorkflowPreflight(result) = self
+            .query(Command::WorkflowPreflight(params))
+            .await
+            .map_err(workflow_error)?
+        else {
             unreachable!()
         };
         Ok(result)
@@ -160,32 +597,75 @@ impl Bridge {
                     "subscribe from an applied root_view head on the current Core instance",
                 )
             })?;
-        let tree = params.tree_id.clone();
-        let applied = params.after_seq;
+        self.open_stream(
+            client,
+            anchor.workspace.clone(),
+            params.tree_id,
+            params.after_seq,
+            StreamSink::Tree(frames),
+            true,
+        )
+    }
+
+    // The caller holds the main link slot until registration is complete.
+    fn open_stream(
+        &self,
+        client: Arc<Client>,
+        workspace: String,
+        tree: CoreId,
+        applied: Sequence,
+        frames: StreamSink,
+        allow_reconnect: bool,
+    ) -> BridgeResult<RequestId> {
         let id = RequestId::new()?;
-        let feed = client.register_stream(id.clone(), params)?;
         let (retire, retired) = watch::channel(false);
         let acknowledged = Arc::new(Notify::new());
-        self.inner.subscriptions.lock().unwrap().insert(
+        let workflow = matches!(frames, StreamSink::Workflow(_));
+        let stream = SubscriptionTask {
+            logical_id: id.clone(),
+            tree,
+            workspace,
+            frames,
+            retired,
+            acknowledged: acknowledged.clone(),
+        };
+        let feed = client.register_stream(id.clone(), stream.command(applied))?;
+        let mut subscriptions = self.inner.subscriptions.lock().unwrap();
+        // One graph per page. Retire a superseded open even if its ID has
+        // not yet reached JavaScript. Never disturb the tree routes.
+        let previous = if workflow {
+            let prior = subscriptions
+                .iter()
+                .find_map(|(id, sub)| sub.workflow.then(|| id.clone()));
+            prior
+                .and_then(|id| subscriptions.remove(&id))
+                .map(ActiveSubscription::unsubscribe)
+        } else {
+            None
+        };
+        subscriptions.insert(
             id.clone(),
             ActiveSubscription {
                 wire_id: id.clone(),
                 client: client.clone(),
+                workflow,
+                allow_reconnect,
                 applied,
                 pending: None,
                 retire,
-                acknowledged: acknowledged.clone(),
+                acknowledged,
             },
         );
-        let stream = SubscriptionTask {
-            logical_id: id.clone(),
-            tree,
-            workspace: anchor.workspace.clone(),
-            frames,
-            retired,
-            acknowledged,
-        };
-        tokio::spawn(self.inner.clone().follow(stream, id.clone(), client, feed));
+        let follow = self.inner.clone().follow(stream, id.clone(), client, feed);
+        if let Some(previous) = previous {
+            // Queue the previous physical unsubscribe first on the serial
+            // writer. Its receipt must not block the new subscription.
+            tokio::spawn(async move {
+                let _ = tokio::join!(biased; previous, follow);
+            });
+        } else {
+            tokio::spawn(follow);
+        }
         Ok(id)
     }
 
@@ -195,10 +675,19 @@ impl Bridge {
         subscription_id: &RequestId,
         seq: Sequence,
     ) -> BridgeResult<()> {
+        self.applied(subscription_id, seq, false)
+    }
+
+    fn applied(
+        &self,
+        subscription_id: &RequestId,
+        seq: Sequence,
+        workflow: bool,
+    ) -> BridgeResult<()> {
         let mut subscriptions = self.inner.subscriptions.lock().unwrap();
         let state = subscriptions
             .values_mut()
-            .find(|sub| &sub.wire_id == subscription_id)
+            .find(|sub| sub.workflow == workflow && &sub.wire_id == subscription_id)
             .ok_or_else(|| {
                 BridgeError::local("subscription_closed", "subscription is no longer active")
             })?;
@@ -215,6 +704,7 @@ impl Bridge {
         }
         state.pending = None;
         state.applied = seq;
+        state.allow_reconnect = true;
         state.acknowledged.notify_one();
         Ok(())
     }
@@ -223,16 +713,259 @@ impl Bridge {
         let active = {
             let mut subscriptions = self.inner.subscriptions.lock().unwrap();
             let logical_id = subscriptions.iter().find_map(|(id, sub)| {
-                (id == subscription_id || &sub.wire_id == subscription_id).then(|| id.clone())
+                (id == subscription_id || !sub.workflow && &sub.wire_id == subscription_id)
+                    .then(|| id.clone())
             });
             logical_id.and_then(|id| subscriptions.remove(&id))
         };
-        if let Some(mut active) = active {
-            active.retire.send_replace(true);
-            active.pending = None;
-            active.client.unsubscribe(active.wire_id).await?;
+        if let Some(active) = active {
+            active.unsubscribe().await?;
         }
         Ok(())
+    }
+
+    pub fn reserve_workflow_start(&self, instance: &CoreId) -> BridgeResult<RequestId> {
+        self.inner
+            .current()
+            .and_then(|client| {
+                client.reserve_write(Capability::WorkflowsRun, "workflow_start", instance)
+            })
+            .map_err(workflow_start_error)
+    }
+
+    pub async fn workflow_start(
+        &self,
+        ticket: RequestId,
+        params: WorkflowStartParams,
+    ) -> BridgeResult<StartTurnResult> {
+        let Reply::StartTurn(result) = self
+            .submit_write(ticket, Command::WorkflowStart(params), workflow_start_error)
+            .await?
+        else {
+            unreachable!()
+        };
+        Ok(result)
+    }
+
+    pub fn reserve_workflow_control(
+        &self,
+        method: &'static str,
+        instance: &CoreId,
+    ) -> BridgeResult<RequestId> {
+        self.inner
+            .current()
+            .and_then(|client| client.reserve_write(Capability::WorkflowsControl, method, instance))
+            .map_err(workflow_control_error)
+    }
+
+    pub async fn workflow_decide(
+        &self,
+        ticket: RequestId,
+        params: WorkflowDecideParams,
+    ) -> BridgeResult<()> {
+        self.workflow_control(ticket, Command::WorkflowDecide(params))
+            .await
+    }
+
+    pub async fn workflow_resolve_run(
+        &self,
+        ticket: RequestId,
+        params: WorkflowResolveRunParams,
+    ) -> BridgeResult<()> {
+        self.workflow_control(ticket, Command::WorkflowResolveRun(params))
+            .await
+    }
+
+    async fn workflow_control(&self, ticket: RequestId, command: Command) -> BridgeResult<()> {
+        let Reply::Empty = self
+            .submit_write(ticket, command, workflow_control_error)
+            .await?
+        else {
+            unreachable!()
+        };
+        Ok(())
+    }
+
+    pub fn reserve_media_upload(&self, instance: &CoreId) -> BridgeResult<RequestId> {
+        self.inner
+            .current()
+            .and_then(|client| {
+                client.reserve_write(Capability::MediaAttachments, "media_upload", instance)
+            })
+            .map_err(profile_use_error)
+    }
+
+    pub async fn media_upload(
+        &self,
+        ticket: RequestId,
+        params: MediaUploadParams,
+    ) -> BridgeResult<MediaUploadResult> {
+        let Reply::MediaUpload(result) = self
+            .submit_write(ticket, Command::MediaUpload(params), profile_use_error)
+            .await?
+        else {
+            unreachable!()
+        };
+        Ok(result)
+    }
+
+    pub fn reserve_video_upload(
+        &self,
+        method: &'static str,
+        instance: &CoreId,
+    ) -> BridgeResult<RequestId> {
+        self.inner
+            .current()
+            .and_then(|client| client.reserve_write(Capability::MediaVideoInput, method, instance))
+            .map_err(profile_use_error)
+    }
+
+    pub async fn media_upload_begin(
+        &self,
+        ticket: RequestId,
+        params: MediaUploadBeginParams,
+    ) -> BridgeResult<MediaUploadBeginResult> {
+        let Reply::MediaUploadBegin(result) = self
+            .submit_write(ticket, Command::MediaUploadBegin(params), profile_use_error)
+            .await?
+        else {
+            unreachable!()
+        };
+        Ok(result)
+    }
+
+    pub async fn media_upload_chunk(
+        &self,
+        ticket: RequestId,
+        params: MediaUploadChunkParams,
+    ) -> BridgeResult<MediaUploadChunkResult> {
+        let Reply::MediaUploadChunk(result) = self
+            .submit_write(ticket, Command::MediaUploadChunk(params), profile_use_error)
+            .await?
+        else {
+            unreachable!()
+        };
+        Ok(result)
+    }
+
+    pub async fn media_upload_commit(
+        &self,
+        ticket: RequestId,
+        params: MediaUploadCommitParams,
+    ) -> BridgeResult<MediaUploadCommitResult> {
+        let Reply::MediaUploadCommit(result) = self
+            .submit_write(
+                ticket,
+                Command::MediaUploadCommit(params),
+                profile_use_error,
+            )
+            .await?
+        else {
+            unreachable!()
+        };
+        Ok(result)
+    }
+
+    pub async fn media_stat(
+        &self,
+        instance: &CoreId,
+        params: MediaStatParams,
+    ) -> BridgeResult<MediaStatResult> {
+        let client = self.inner.current().map_err(profile_use_error)?;
+        if &client.negotiated.instance_id != instance {
+            return Err(profile_use_error(BridgeError::local(
+                "instance_changed",
+                "stale media query",
+            )));
+        }
+        let Reply::MediaStat(result) = client
+            .query(Command::MediaStat(params))
+            .await
+            .map_err(profile_use_error)?
+        else {
+            unreachable!()
+        };
+        Ok(result)
+    }
+
+    pub async fn media_read(
+        &self,
+        instance: &CoreId,
+        params: MediaReadParams,
+    ) -> BridgeResult<MediaReadResult> {
+        let client = self.inner.current().map_err(profile_use_error)?;
+        if &client.negotiated.instance_id != instance {
+            return Err(profile_use_error(BridgeError::local(
+                "instance_changed",
+                "stale media query",
+            )));
+        }
+        let Reply::MediaRead(result) = client
+            .query(Command::MediaRead(params))
+            .await
+            .map_err(profile_use_error)?
+        else {
+            unreachable!()
+        };
+        Ok(result)
+    }
+
+    pub fn reserve_media_export(&self, instance: &CoreId) -> BridgeResult<RequestId> {
+        self.inner
+            .current()
+            .and_then(|client| {
+                client.reserve_write(Capability::MediaExport, "media_export", instance)
+            })
+            .map_err(profile_use_error)
+    }
+
+    pub async fn media_export(
+        &self,
+        ticket: RequestId,
+        params: MediaExportParams,
+    ) -> BridgeResult<MediaExportResult> {
+        let Reply::MediaExport(result) = self
+            .submit_write(ticket, Command::MediaExport(params), profile_use_error)
+            .await?
+        else {
+            unreachable!()
+        };
+        Ok(result)
+    }
+
+    pub fn reserve_turn_start(&self, instance: &CoreId) -> BridgeResult<RequestId> {
+        self.inner
+            .current()
+            .and_then(|client| {
+                // Preparation contains no parameters. Check the complete combination
+                // once the original start_turn object is available, before writing.
+                let capability = if client.negotiated.supports(Capability::MediaAttachments) {
+                    Capability::MediaAttachments
+                } else if client.negotiated.supports(Capability::MediaOutput) {
+                    Capability::MediaOutput
+                } else {
+                    Capability::AgentProfilesUse
+                };
+                client.reserve_write(capability, "start_turn", instance)
+            })
+            .map_err(profile_use_error)
+    }
+
+    pub async fn start_reserved_turn(
+        &self,
+        ticket: RequestId,
+        mut params: StartTurnParams,
+    ) -> BridgeResult<StartTurnResult> {
+        if params.attachments.is_some() && params.input.trim().is_empty() {
+            params.input.clear();
+        }
+        let Reply::StartTurn(result) = self
+            .submit_write(ticket, Command::StartTurn(params), profile_use_error)
+            .await?
+        else {
+            unreachable!()
+        };
+        Ok(result)
     }
 
     pub async fn start_turn(&self, params: StartTurnParams) -> BridgeResult<StartTurnResult> {
@@ -251,9 +984,19 @@ impl Bridge {
         &self,
         params: InteractionParams,
     ) -> BridgeResult<InteractionDetail> {
-        let Reply::Interaction(result) = self.query(Command::GetInteraction(params)).await? else {
+        let client = self.inner.current().map_err(profile_use_error)?;
+        let Reply::Interaction(result) = client
+            .query(Command::GetInteraction(params))
+            .await
+            .map_err(profile_use_error)?
+        else {
             unreachable!()
         };
+        if result.media.is_some() && !client.negotiated.supports(Capability::MediaRead) {
+            return Err(profile_use_error(BridgeError::protocol(
+                "unauthorized media",
+            )));
+        }
         Ok(result)
     }
 
@@ -292,19 +1035,57 @@ impl Bridge {
     async fn write(&self, command: Command) -> BridgeResult<Reply> {
         let client = self.inner.current()?;
         let request = FrozenRequest::new(&client.negotiated, command)?;
+        self.send_write(client, request)
+            .await
+            .map_err(ExchangeError::into_error)
+    }
+
+    async fn submit_write(
+        &self,
+        ticket: RequestId,
+        command: Command,
+        sanitize: fn(BridgeError) -> BridgeError,
+    ) -> BridgeResult<Reply> {
+        // Only the first attempt can establish that no frame was sent.
+        let unsent = |_| BridgeError {
+            code: "write_not_submitted".into(),
+            request_id: None,
+            detail: None,
+            supported_major: None,
+            diagnostic: None,
+        };
+        let client = self.inner.current().map_err(unsent)?;
+        let request = client.take_write(ticket, command).map_err(unsent)?;
+        self.send_write(client, request)
+            .await
+            .map_err(|error| match error {
+                ExchangeError::Unsent(err) => unsent(err),
+                other => sanitize(other.into_error()),
+            })
+    }
+
+    async fn send_write(
+        &self,
+        client: Arc<Client>,
+        request: FrozenRequest,
+    ) -> Result<Reply, ExchangeError> {
         let lost = match client.exchange(&request).await {
-            Ok(reply) => return Ok(reply),
             Err(ExchangeError::Lost(err)) => err,
-            Err(err) => return Err(err.into_error()),
+            outcome => return outcome,
         };
         let unresolved = |reason: &BridgeError| {
-            BridgeError::local(
-                "run_unresolved",
-                format!("{} receipt is unknown: {reason}", request.command.method()),
+            ExchangeError::Lost(
+                BridgeError::local(
+                    "run_unresolved",
+                    format!("{} receipt is unknown: {reason}", request.command.method()),
+                )
+                .with_id(request.id.clone()),
             )
-            .with_id(request.id.clone())
         };
-        if lost.code != "transport_error" {
+        // Never replay plaintext, even if another caller reconnected to the same Core.
+        if lost.code != "transport_error"
+            || matches!(request.command.as_ref(), Command::CredentialSet(_))
+        {
             return Err(unresolved(&lost));
         }
 
@@ -317,7 +1098,7 @@ impl Bridge {
             .map_err(|err| unresolved(&err))?;
         match next.exchange(&request).await {
             Ok(reply) => Ok(reply),
-            Err(ExchangeError::Received(err)) => Err(err),
+            Err(err @ ExchangeError::Received(_)) => Err(err),
             Err(err) => Err(unresolved(&err.into_error())),
         }
     }
@@ -332,6 +1113,7 @@ impl Drop for Bridge {
 #[derive(Default)]
 struct LinkSlot {
     client: Option<Arc<Client>>,
+    logs: Option<logs::Route>,
     reconnect_error: Option<BridgeError>,
     closed: bool,
 }
@@ -362,6 +1144,7 @@ struct Inner {
     endpoint: Arc<Endpoint>,
     executable: PathBuf,
     connect_gate: AsyncMutex<()>,
+    logs_gate: Arc<AsyncMutex<()>>,
     slot: Mutex<LinkSlot>,
     state: watch::Sender<ConnectionState>,
     views: Mutex<HashMap<CoreId, ViewAnchor>>,
@@ -379,6 +1162,7 @@ impl Inner {
             return;
         }
         slot.closed = true;
+        slot.logs = None;
         if let Some(client) = slot.client.take() {
             client.close();
         }
@@ -509,8 +1293,23 @@ impl Inner {
             };
             drop(feed);
             let err = outcome.expect_err("subscription consumption ends on an error");
-            if err.code != "transport_error" {
+            if err.code != "transport_error"
+                && !(err.code == "slow_consumer" && client.shared_overflow())
+            {
                 break Some(err);
+            }
+            {
+                let mut subscriptions = self.subscriptions.lock().unwrap();
+                let Some(active) = subscriptions.get_mut(&stream.logical_id) else {
+                    break None;
+                };
+                active.pending = None;
+                if active.workflow {
+                    if !active.allow_reconnect {
+                        break Some(err);
+                    }
+                    active.allow_reconnect = false;
+                }
             }
             let next = tokio::select! {
                 biased;
@@ -535,13 +1334,7 @@ impl Inner {
             let Some(active) = subscriptions.get_mut(&stream.logical_id) else {
                 break None;
             };
-            match next.register_stream(
-                new_id.clone(),
-                SubscribeParams {
-                    tree_id: stream.tree.clone(),
-                    after_seq: active.applied,
-                },
-            ) {
+            match next.register_stream(new_id.clone(), stream.command(active.applied)) {
                 Ok(next_feed) => feed = next_feed,
                 Err(err) => break Some(err),
             }
@@ -556,15 +1349,15 @@ impl Inner {
             .lock()
             .unwrap()
             .remove(&stream.logical_id);
-        let _ = stream.frames.send(SubscriptionFrame::Ended {
-            subscription_id: id.clone(),
+        stream.frames.end(
+            id,
             error,
-        });
-        if let Some(mut active) = active {
-            active.pending = None;
-            if active.client.error().is_none() {
-                let _ = active.client.unsubscribe(id).await;
-            }
+            active.as_ref().is_some_and(|sub| sub.allow_reconnect),
+        );
+        if let Some(active) = active
+            && active.client.error().is_none()
+        {
+            let _ = active.unsubscribe().await;
         }
     }
 
@@ -580,55 +1373,36 @@ impl Inner {
             let Some(message) = feed.rx.recv().await else {
                 return Err(client.disconnected().await);
             };
-            let (frame, pending) = match message? {
-                StreamFrame::Boundary(boundary) => (
-                    SubscriptionFrame::Boundary {
-                        subscription_id: id.clone(),
-                        boundary,
+            let frame = message?;
+            let root = if let StreamFrame::Data(StreamData::Snapshot(snapshot), _) = &frame {
+                let root = read_root_view(
+                    client,
+                    RootViewParams {
+                        workspace: stream.workspace.clone(),
+                        tree_id: stream.tree.clone(),
                     },
-                    None,
-                ),
-                StreamFrame::Data(data, charge) => {
-                    let seq = data.sequence();
-                    let frame = match data {
-                        StreamData::Event(event) => SubscriptionFrame::Event {
-                            subscription_id: id.clone(),
-                            tree_id: stream.tree.clone(),
-                            event,
-                        },
-                        StreamData::Snapshot(snapshot) => {
-                            let root_view = read_root_view(
-                                client,
-                                RootViewParams {
-                                    workspace: stream.workspace.clone(),
-                                    tree_id: stream.tree.clone(),
-                                },
-                            )
-                            .await?;
-                            if root_view.head_seq < snapshot.snapshot_seq {
-                                return Err(BridgeError::protocol(
-                                    "root_view is older than the subscription snapshot",
-                                ));
-                            }
-                            SubscriptionFrame::Snapshot {
-                                subscription_id: id.clone(),
-                                snapshot,
-                                root_view: Box::new(root_view),
-                            }
-                        }
-                    };
-                    (frame, Some((seq, charge)))
+                )
+                .await?;
+                if root.head_seq < snapshot.snapshot_seq {
+                    return Err(BridgeError::protocol(
+                        "root_view is older than the subscription snapshot",
+                    ));
                 }
+                Some(Box::new(root))
+            } else {
+                None
             };
-            let needs_ack = pending.is_some();
-            {
+            let needs_ack = {
                 let mut subscriptions = self.subscriptions.lock().unwrap();
                 let state = subscriptions
                     .get_mut(&stream.logical_id)
                     .ok_or_else(closed)?;
-                state.pending = pending;
-                stream.frames.send(frame).map_err(|_| closed())?;
-            }
+                state.pending =
+                    stream
+                        .frames
+                        .deliver(id, &stream.tree, state.applied, frame, root)?;
+                state.pending.is_some()
+            };
             if needs_ack {
                 loop {
                     let acknowledged = stream.acknowledged.notified();
@@ -673,19 +1447,154 @@ impl Drop for ConnectionAttempt<'_> {
 struct ActiveSubscription {
     wire_id: RequestId,
     client: Arc<Client>,
+    workflow: bool,
+    allow_reconnect: bool,
     applied: Sequence,
     pending: Option<(Sequence, FrameCharge)>,
     retire: watch::Sender<bool>,
     acknowledged: Arc<Notify>,
 }
 
+impl ActiveSubscription {
+    // Retire synchronously, even when the wire cleanup is scheduled later.
+    fn unsubscribe(mut self) -> impl Future<Output = BridgeResult<()>> {
+        self.client.retire_stream(&self.wire_id);
+        self.retire.send_replace(true);
+        self.pending = None;
+        async move {
+            let result = self.client.unsubscribe(self.wire_id).await;
+            if self.workflow {
+                result.map_err(workflow_view_error)
+            } else {
+                result
+            }
+        }
+    }
+}
+
 struct SubscriptionTask {
     logical_id: RequestId,
     tree: CoreId,
     workspace: String,
-    frames: mpsc::UnboundedSender<SubscriptionFrame>,
+    frames: StreamSink,
     retired: watch::Receiver<bool>,
     acknowledged: Arc<Notify>,
+}
+
+enum StreamSink {
+    Tree(mpsc::UnboundedSender<SubscriptionFrame>),
+    Workflow(mpsc::UnboundedSender<WorkflowFrame>),
+}
+
+impl StreamSink {
+    // Called under the subscription lock. Install exactly one pending
+    // charge before the window can acknowledge even an early delivery.
+    fn deliver(
+        &self,
+        id: &RequestId,
+        tree: &CoreId,
+        applied: Sequence,
+        frame: StreamFrame,
+        root: Option<Box<RootView>>,
+    ) -> BridgeResult<Option<(Sequence, FrameCharge)>> {
+        let subscription_id = id.clone();
+        let (data, charge) = match frame {
+            StreamFrame::Boundary(boundary) => {
+                let Self::Tree(tx) = self else { unreachable!() };
+                tx.send(SubscriptionFrame::Boundary {
+                    subscription_id,
+                    boundary,
+                })
+                .map_err(|_| closed())?;
+                return Ok(None);
+            }
+            StreamFrame::WorkflowBoundary(boundary) => {
+                let Self::Workflow(tx) = self else {
+                    unreachable!()
+                };
+                tx.send(WorkflowFrame::Boundary(boundary))
+                    .map_err(|_| closed())?;
+                return Ok(None);
+            }
+            StreamFrame::WorkflowError(error, _charge) => return Err(error),
+            StreamFrame::Data(data, charge) => (data, charge),
+        };
+        let seq = data.sequence();
+        match (self, data) {
+            (Self::Tree(tx), StreamData::Event(event)) => tx
+                .send(SubscriptionFrame::Event {
+                    subscription_id,
+                    tree_id: tree.clone(),
+                    event,
+                })
+                .map_err(|_| closed())?,
+            (Self::Tree(tx), StreamData::Snapshot(snapshot)) => tx
+                .send(SubscriptionFrame::Snapshot {
+                    subscription_id,
+                    snapshot,
+                    root_view: root.unwrap(),
+                })
+                .map_err(|_| closed())?,
+            (Self::Workflow(tx), StreamData::Workflow(delta)) => {
+                if delta.prev_state_seq != applied {
+                    return Err(BridgeError::local("cursor_expired", "").with_id(subscription_id));
+                }
+                tx.send(WorkflowFrame::WorkflowDelta {
+                    subscription_id,
+                    delta,
+                })
+                .map_err(|_| closed())?;
+            }
+            _ => return Err(BridgeError::protocol("wrong subscription frame type")),
+        }
+        Ok(Some((seq, charge)))
+    }
+
+    async fn closed(&self) {
+        match self {
+            Self::Tree(tx) => tx.closed().await,
+            Self::Workflow(tx) => tx.closed().await,
+        }
+    }
+
+    fn end(
+        &self,
+        subscription_id: RequestId,
+        error: Option<BridgeError>,
+        reconnect_available: bool,
+    ) {
+        match self {
+            Self::Tree(tx) => {
+                let _ = tx.send(SubscriptionFrame::Ended {
+                    subscription_id,
+                    error,
+                });
+            }
+            Self::Workflow(tx) => {
+                let _ = tx.send(WorkflowFrame::Ended {
+                    subscription_id,
+                    error: error.map(workflow_view_error),
+                    reconnect_available,
+                });
+            }
+        }
+    }
+}
+
+impl SubscriptionTask {
+    fn command(&self, after: Sequence) -> Command {
+        match self.frames {
+            StreamSink::Tree(_) => Command::Subscribe(SubscribeParams {
+                tree_id: self.tree.clone(),
+                after_seq: after,
+            }),
+            StreamSink::Workflow(_) => Command::WorkflowSubscribe(WorkflowSubscribeParams {
+                tree_id: self.tree.clone(),
+                workspace: self.workspace.clone(),
+                after_state_seq: after,
+            }),
+        }
+    }
 }
 
 async fn read_root_view(client: &Client, params: RootViewParams) -> BridgeResult<RootView> {
@@ -693,6 +1602,52 @@ async fn read_root_view(client: &Client, params: RootViewParams) -> BridgeResult
         unreachable!()
     };
     Ok(root)
+}
+
+// Management failures carry only stable codes and the original request ID.
+fn config_error(mut error: BridgeError) -> BridgeError {
+    error.detail = None;
+    if !config_receipt_error(&error.code)
+        && !matches!(
+            error.code.as_str(),
+            "invalid_argument"
+                | "not_connected"
+                | "closed"
+                | "transport_error"
+                | "slow_consumer"
+                | "random_failed"
+                | "run_unresolved"
+        )
+    {
+        error.code = "command_failed".into();
+    }
+    error
+}
+
+// Index diagnostics, including arbitrary peer error codes, can contain paths or titles.
+fn index_error(mut error: BridgeError) -> BridgeError {
+    error.detail = None;
+    if !matches!(
+        error.code.as_str(),
+        "unsupported_command"
+            | "instance_changed"
+            | "protocol_error"
+            | "invalid_workspace"
+            | "core_closing"
+            | "storage_error"
+            | "invalid_result"
+            | "receipt_too_large"
+            | "invalid_argument"
+            | "not_connected"
+            | "closed"
+            | "transport_error"
+            | "slow_consumer"
+            | "random_failed"
+            | "request_id_conflict"
+    ) {
+        error.code = "command_failed".into();
+    }
+    error
 }
 
 fn closed() -> BridgeError {

@@ -1,0 +1,254 @@
+import { config_get, official_models_discover } from "./bridge";
+import { officialPrograms } from "./model-presets";
+import { inspectionProblem } from "./provider-inspection";
+import { element } from "./turn";
+import type {
+  Negotiated, OfficialModel, OfficialModelsDiscoverParams, OfficialModelsDiscoverReport,
+  OfficialModelsProduct, OfficialProgram, ProviderView,
+} from "./types";
+
+export function canDiscover(ack: Negotiated | undefined) {
+  return ack?.major === 1 && ack.minor === 7 && ack.capabilities.includes("config_manage")
+    && ack.capabilities.includes("official_local_auth") && ack.capabilities.includes("official_models_discover");
+}
+
+export function localProduct(driver: string | undefined, mode?: string): OfficialModelsProduct | undefined {
+  if (driver === "antigravity" && mode === undefined) return driver;
+  if (mode === "local" && (driver === "codex" || driver === "claude" || driver === "antigravity")) return driver;
+}
+
+// Setup checks share the same Core slot as discovery. Wait for the previous
+// ticket to settle, even after cancellation. The bridge rechecks current()
+// before reserving a ticket, including on a rapid A → B → A switch.
+const slots = new Map<OfficialModelsProduct, Promise<void>>();
+export function officialSlot<T>(product: OfficialModelsProduct, run: () => Promise<T>) {
+  const result = (slots.get(product) ?? Promise.resolve()).then(run);
+  const done = result.then(() => {}, () => {});
+  slots.set(product, done);
+  void done.then(() => { if (slots.get(product) === done) slots.delete(product); });
+  return result;
+}
+
+export async function discoverOfficial(ack: Negotiated, params: OfficialModelsDiscoverParams,
+  signal: AbortSignal, current: () => boolean, runtime?: string | null) {
+  const report = await officialSlot(params.product, () => official_models_discover({
+    ack, current, signal, params: { ...params, timeout_ms: 10000 },
+  }));
+  if (params.provider_id && current()) {
+    const saved = await config_get({ params: { provider_id: params.provider_id } });
+    if (saved.state !== "editable" || saved.saved_revision !== params.expected_revision ||
+      saved.provider?.id !== params.provider_id || runtime !== undefined && saved.runtime_revision !== runtime) {
+      throw { code: "config_conflict" };
+    }
+  }
+  return report;
+}
+
+function version(program: OfficialProgram) {
+  const source = {
+    path: "PATH", desktop: "桌面版", npm: "npm", standalone: "独立安装", configured: "已保存路径",
+  }[program.source];
+  const status = {
+    verified: "已校验", gui_only: "仅图形界面", unverified: "未通过校验", unsafe: "位置不安全",
+  }[program.state];
+  return [source, program.app_version, program.version && "CLI " + program.version, status].filter(Boolean).join(" · ");
+}
+
+export function officialSummary(report: OfficialModelsDiscoverReport, showVersion = true) {
+  const program = report.programs.find(p => p.id === report.installation_id);
+  const result = {
+    ok: "程序返回 " + report.models.length + " 项，可能含缓存，不保证账号权限",
+    missing: "未找到所选 CLI，请核对安装",
+    unverified: "所选程序未通过校验，请核对版本",
+    signed_out: "请先在官方程序登录",
+    blocked: "程序或本机设置未通过检查",
+    empty: "程序未返回模型",
+    failed: "未能获取模型",
+  }[report.state];
+  const login = report.login === "chatgpt" ? "ChatGPT" : report.login === "api_key" ? "API 密钥" : "";
+  return [showVersion && program && version(program), login, result].filter(Boolean).join(" · ");
+}
+
+interface Options {
+  connection(): Negotiated | undefined;
+  product(): OfficialModelsProduct | undefined;
+  saved?: { provider: ProviderView; revision: string };
+  program?: HTMLInputElement;
+  models?(models: OfficialModel[], switched: boolean): void;
+  check?: { stop(): void; update(selected?: boolean): Promise<void> };
+}
+
+export function officialDiscovery({ connection, product, saved, program, models, check }: Options) {
+  const root = element("div", "", "official-discovery");
+  const label = element("label", "安装版本");
+  const choices = element("select");
+  label.append(choices);
+  const line = element("div", "", "line");
+  const status = element("p", "", "setup-hint");
+  status.setAttribute("role", "status");
+  const retry = element("button", "获取模型", "quiet");
+  const browse = element("button", "查询默认程序及其他版本", "quiet");
+  browse.title = "列出本机安装并通过默认程序查询模型，可能联网。选择版本后才会改变草稿中的路径。";
+  retry.type = browse.type = "button";
+  line.append(status, retry, browse);
+  root.append(label, line);
+  root.hidden = label.hidden = browse.hidden = true;
+  let pending: AbortController | undefined;
+  let report: OfficialModelsDiscoverReport | undefined;
+  let selected: string | undefined;
+  let programs: OfficialProgram[] = [];
+  let autoProgram: string | undefined;
+  const isDefault = () => {
+    const driver = product();
+    return !pending && !!driver && (autoProgram !== undefined || program?.value === officialPrograms[driver]);
+  };
+  function clear(switched = false) {
+    pending?.abort();
+    pending = undefined;
+    if (report || switched) models?.([], switched);
+    report = undefined;
+    status.classList.remove("warning");
+    status.textContent = "";
+    retry.textContent = "获取模型";
+    browse.disabled = false;
+    check?.stop();
+  }
+  function stop(switched = false) {
+    clear(switched);
+    root.hidden = label.hidden = true;
+    programs = [];
+    choices.replaceChildren();
+  }
+  function reset(keepExplicit = false) {
+    stop(true);
+    // A pin inferred from the local login does not apply to isolated mode.
+    if (keepExplicit) {
+      if (autoProgram === undefined) return;
+      if (program) program.value = autoProgram;
+    }
+    selected = undefined;
+    autoProgram = undefined;
+  }
+
+  function showPrograms() {
+    label.hidden = !program || !programs.length || programs.length === 1 && programs[0].source === "configured";
+    if (label.hidden) return;
+    const placeholder = new Option(saved && program?.value === saved.provider.executable
+      ? "沿用已保存的程序" : "请选择已校验的 CLI", "");
+    placeholder.disabled = true;
+    choices.replaceChildren(placeholder);
+    for (const item of programs) {
+      const option = new Option(version(item), item.id);
+      option.disabled = item.state !== "verified";
+      if (item.executable) option.title = item.executable;
+      choices.add(option);
+    }
+    choices.value = selected ?? "";
+    if (choices.selectedIndex < 0) choices.selectedIndex = 0;
+  }
+
+  function show(result: OfficialModelsDiscoverReport, browsing: boolean) {
+    // Browsing alternatives for a pinned connection must not edit its path.
+    if (!browsing) report = result;
+    programs = result.programs;
+    const match = programs.find(p => p.id === result.installation_id && p.state === "verified");
+    if (!browsing && (!saved || selected) && program && match?.executable) {
+      if (!selected) autoProgram = program.value;
+      selected = match.id;
+      program.value = match.executable;
+    }
+    showPrograms();
+    status.classList.toggle("warning", !browsing && result.state !== "ok");
+    status.textContent = browsing ? programs.some(item => item.state === "verified")
+      ? "请选择要保存的版本，原路径尚未更改。" : "未找到已校验的 CLI，原路径尚未更改。"
+      : officialSummary(result, !selected) + (result.state === "ok" ? "。" : "。可离线填写。");
+    if (!browsing) models?.(result.models, false);
+  }
+
+  async function update(discover = false, reuse?: OfficialModelsDiscoverReport, browsing = false) {
+    const ack = connection();
+    const driver = product();
+    if (!ack || !driver || !root.isConnected || document.hidden) return stop();
+    root.hidden = false;
+    const available = canDiscover(ack);
+    if (pending && available) return;
+    const original = saved && saved.provider.driver === driver && localProduct(driver, saved.provider.auth_mode)
+      && (!program || program.value === saved.provider.executable);
+    const manual = !selected && !original && program && program.value !== officialPrograms[driver];
+    retry.hidden = !available || !!manual;
+    browse.hidden = !available || !program || !saved || !manual && (!original || program.value === officialPrograms[driver]);
+    if (!available) {
+      if (pending || report || programs.length) stop();
+      root.hidden = false;
+      status.textContent = "本次连接不支持查询官方模型或保存强度，可离线填写模型名。";
+      if (discover) void check?.update(true);
+      return;
+    }
+    if (manual && !browsing) {
+      if (label.hidden) status.textContent = "手填路径请保存后查询。";
+      return;
+    }
+    if (!discover) return;
+    if (reuse && original && reuse.product === driver && reuse.provider_id === saved?.provider.id
+      && reuse.expected_revision === saved?.revision) {
+      show(reuse, false);
+      retry.textContent = "重新获取";
+      return;
+    }
+    clear();
+    const path = program?.value;
+    const controller = new AbortController();
+    pending = controller;
+    const current = () => pending === controller && !controller.signal.aborted && connection() === ack && canDiscover(ack)
+      && product() === driver && program?.value === path && root.isConnected && !root.hidden && !document.hidden;
+    const params: OfficialModelsDiscoverParams = { product: driver };
+    if (!browsing) {
+      if (selected) params.installation_id = selected;
+      else if (original && saved) {
+        params.provider_id = saved.provider.id;
+        params.expected_revision = saved.revision;
+      }
+    }
+    retry.hidden = false;
+    retry.textContent = "取消查询";
+    browse.disabled = true;
+    status.textContent = browsing ? "正在查找版本并查询默认程序…" : "正在查询本机程序，可能联网，不发送对话…";
+    let result: OfficialModelsDiscoverReport | undefined;
+    try {
+      result = await discoverOfficial(ack, params, controller.signal, current);
+    } catch (error) {
+      if (!current()) return;
+      status.classList.add("warning");
+      status.textContent = inspectionProblem(error) + "。可离线填写。";
+    }
+    if (!current()) return;
+    pending = undefined;
+    browse.disabled = false;
+    retry.hidden = !!manual;
+    retry.textContent = "重新获取";
+    if (result) show(result, browsing);
+    if (isDefault()) void check?.update(true);
+  }
+
+  choices.oninput = event => {
+    if (!event.isTrusted || !program || !canDiscover(connection())) return;
+    const item = programs.find(p => p.id === choices.value);
+    if (item?.state !== "verified") return;
+    clear(true);
+    selected = item.id;
+    autoProgram = undefined;
+    program.value = item.executable;
+    program.setCustomValidity("");
+    void update(true);
+  };
+  browse.onclick = event => {
+    if (event.isTrusted && event.detail <= 1 && !pending) void update(true, undefined, true);
+  };
+  retry.onclick = event => {
+    if (!event.isTrusted || event.detail > 1) return;
+    if (!pending) return void update(true);
+    clear();
+    status.textContent = "已取消，仍可离线填写。";
+  };
+  return { root, update, stop, reset, isDefault, result: () => report };
+}

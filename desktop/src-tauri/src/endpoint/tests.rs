@@ -213,7 +213,8 @@ async fn absence_is_distinct_from_access_denied_and_config_preflight_is_lazy() {
     drop(deny);
     assert_eq!(
         ep.dial_or_launch(&executable).await.err().unwrap().code,
-        "invalid_config"
+        "startup_failed",
+        "missing configuration permits first setup, but the paired Core is absent"
     );
 
     fs::write(temp.path().join("agent.json"), "{}").unwrap();
