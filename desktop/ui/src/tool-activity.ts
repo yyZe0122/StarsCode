@@ -4,18 +4,20 @@ const kinds = { tool_start: "调用", tool_progress: "进度", tool_end: "结果
 type ToolEvent = { seq: string; run_id: string; admission_seq?: string; type: string; tool?: string; text?: string };
 
 function warning(text: string) {
-  if (/^(?:failed|error|declined|interrupted|cancelled|timed_out|失败|错误|已拒绝|已中断)(?:\b|[：:\s]|$)/i.test(text)) return "异常";
-  if (/^(?:unknown|unresolved|结果未知)(?:\b|[：:\s]|$)/i.test(text)) return "结果未知";
-  if (/^(?:truncated|已截断)(?:\b|[：:\s]|$)|\[truncated\]$/i.test(text)) return "已截断";
+  let failed = /^(?:failed|error|declined|interrupted|cancelled|timed_out|失败|错误|已拒绝|已中断)(?:\b|[：:\s]|$)/i.test(text);
+  const unknown = /^(?:unknown|unresolved|结果未知)(?:\b|[：:\s]|$)/i.test(text);
+  // BoundText and shell progress retain both ends of long output.
+  let truncated = /^(?:truncated|已截断)(?:\b|[：:\s]|$)|\[truncated\]$/i.test(text)
+    || /^\.\.\.(?: output truncated |\[middle output omitted\])\.\.\.$/m.test(text);
   if (text.startsWith("{")) {
     try {
       const value = JSON.parse(text);
-      if (value.error || value.failed === true || value.success === false || value.is_error === true
-        || (typeof value.exit_code === "number" && value.exit_code !== 0)) return "异常";
-      if (value.truncated === true) return "已截断";
+      failed = !!value.error || value.failed === true || value.success === false || value.is_error === true
+        || value.isError === true || (typeof value.exit_code === "number" && value.exit_code !== 0);
+      truncated ||= value.truncated === true;
     } catch { /* Plain tool output may start with a brace. */ }
   }
-  return "";
+  return [failed && "异常", unknown && "结果未知", truncated && "已截断"].filter(Boolean).join(" · ");
 }
 
 // The public projection has no call ID. Group adjacent events, never pair

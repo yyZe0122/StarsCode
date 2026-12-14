@@ -464,7 +464,8 @@ ${describe(error)}
 
   function render() {
     for (const [note, target] of reminders) {
-      note.hidden = target.tree !== session.selectedTree || target.workspace !== session.workspace;
+      note.hidden = target.tree !== session.selectedTree
+        || (target.workspace !== session.workspace && target.tree !== session.root?.tree_id);
     }
     const total = items.childElementCount;
     let approvals = 0;
@@ -529,7 +530,9 @@ ${describe(error)}
       pending = root.pending;
       const keys = new Set<string>();
       for (const item of pending) {
-        const key = JSON.stringify([instance, session.workspace, root.tree_id, root.run_id, item.task_id, item.kind, item.id]);
+        // Core already checked this tree's workspace identity. Path aliases
+        // must share the same draft and in-flight submission lock.
+        const key = JSON.stringify([instance, root.tree_id, root.run_id, item.task_id, item.kind, item.id]);
         keys.add(key);
         if (!cards.has(key)) add(item, key);
       }
