@@ -770,7 +770,7 @@ Tauri 2 仅授权 Windows 内置本地页使用下列类型化命令，窗口和
 | --- | --- | --- |
 | 连接与根线程查询 | `connection_state`、`list_roots`、`root_view` | 查看握手、列出当前项目的最近会话、按工作区与树 ID 打开首屏 |
 | 本机目录选择 | `pick_workspace` | [打开项目](installation.md#查看线程与任务树)，由用户选择一个文件夹 |
-| 关于 StarsCode | `open_project_page` | 用户点击“给我 Star”后由系统浏览器打开[公开项目页](https://github.com/yyZe0122/YunmengZe-Agent)。只接受空参数，地址固定在桌面程序中，无需连接 Core，不执行收藏操作 |
+| 关于 StarsCode | `open_project_page` | 用户点击项目链接后由系统浏览器打开[公开项目页](https://github.com/yyZe0122/StarsCode)。只接受空参数，地址固定在桌面程序中，无需连接 Core，不执行收藏操作 |
 | 项目与会话索引 | `list_workspaces`、`list_sessions` | 分页浏览项目和带标题的会话，搜索已加载项 |
 | [会话管理](#工作区与会话管理) | `rename_root`、`delete_root` | 通过 `session_manage` [改名、删除空闲会话或继续清理](installation.md#改名与删除会话) |
 | 模型目录 | `config_catalog` | [选择下一轮模型](installation.md#选择下一轮模型)读 `running`，[设置目录](configuration.md#桌面设置)读 `saved` |
@@ -837,7 +837,7 @@ Core 通过[首屏查询](#根线程首屏查询)核实工作区归属。顶部�
 
 [工作流写入](../../desktop/ui/src/workflow-management.ts)按原工作区、物理层、ID 和基准版本提交。改稿后旧预检与确认失效。Rust 核验图的规范化摘要、回执归属和操作对应的状态。窗口仅对当前图定位安全诊断。发生冲突时保留草稿供对照，结果未知时保留请求 ID，先[核实原层](configuration.md#核实工作流写入结果)。写后重读不会按同 ID 改选下层图。[图类型与校验](../../desktop/src-tauri/src/wire/types/workflows.rs)
 
-[设置窗口](../../desktop/ui/src/control-center.ts)用居中分类导航管理模型、提示词、恒星与行星、群星系统、工具权限、外观、诊断与关于页。[外观偏好](../../desktop/ui/src/appearance.ts)只保存指定的主题、字体、字号与行距。
+[设置窗口](../../desktop/ui/src/control-center.ts)用居中分类导航管理模型、提示词、恒星与行星、群星系统、工具权限、外观、诊断与关于页。[外观偏好](../../desktop/ui/src/appearance.ts)保存主题、字体、字号与行距。[界面语言](../../desktop/ui/src/i18n.ts)单独保存。开窗时优先使用手动选择，其次是 Windows 用户首选界面语言，再回退到 WebView 的第一语言。当前窗口的语言保持不变，切换偏好不会刷新页面或重发请求。
 
 [设置面板](../../desktop/ui/src/settings.ts)连接后按 `config_manage` 查询 `config_get`，仅 `missing` 提示[首次设置](../../desktop/ui/src/first-setup.ts)。[设置目录](../../desktop/ui/src/settings-directory.ts)无目录权限时可手填实例 ID 或模型引用。每次配置写入都携带所读的保存版本。保存引用后，[凭据表单](../../desktop/ui/src/credential-editor.ts)用回执版本核对实例、字段和键名，再单独提交本地值。配置和凭据分步生效。窗口在保存后刷新新会话模型，即使第二步凭据写入失败也保留第一步结果。
 
@@ -865,7 +865,7 @@ Core 通过[首屏查询](#根线程首屏查询)核实工作区归属。顶部�
 
 窗口按[根轮交接条件](#根轮交接与后端切换)调用只读的 `prepare_handoff`，编辑正文后须重新准备。确认时复核实例、工作区、树、轮次、源绑定、目标选择、任务输入和 `base_seq`，再按[交接请求](#轮次交接请求)向 `start_turn` 提交确认。两步都需要 `turn_selection` 和 `turn_handoff`。窗口在 `handoff.applied` 后切换绑定。`get_turn_handoff` 只需 `turn_handoff`，按树和轮次 ID 查询，普通轮返回空记录。[预览与详情](../../desktop/ui/src/handoff.ts) · [桥接能力检查](../../desktop/src-tauri/src/wire.rs)
 
-[待项卡片](../../desktop/ui/src/interactions.ts)来自当前轮的 `pending`。窗口连接到 Core、协商到 `human_interactions` 且追上订阅边界后，展开卡片才按树、任务、类型和编号调用 `get_interaction`。显示详情和提交应答前均核对实例、视图、树、活动轮、待项身份和完整 `lineage`。根的 `admission_seq` 须等于 `start_seq`，路径须逐级匹配父子关系、已知准入序号和发起任务。切卡后迟到的详情不会覆盖当前卡片。[Core 人工交互](#core-人工交互)
+[待项卡片](../../desktop/ui/src/interactions.ts)来自当前轮的 `pending`。新提问、审批和人工门默认逐项展开。窗口连接到 Core、协商到 `human_interactions` 且追上订阅边界后，自动按树、任务、类型和编号为各张展开的卡片调用 `get_interaction`。每张卡片单独管理手动收展、详情请求、回答草稿和提交状态。显示详情和提交应答前均核对实例、视图、树、活动轮、待项身份和完整 `lineage`。根的 `admission_seq` 须等于 `start_seq`，路径须逐级匹配父子关系、已知准入序号和发起任务。迟到的详情不能覆盖其他卡片。[Core 人工交互](#core-人工交互)
 
 对话内每个待项只有一份提交表单。未提交的答案和选项按待项身份保存在窗口内存。切回原树后须重新核实详情，换实例、待项失效或删除会话时清除相应草稿。[群星人工门](../../desktop/ui/src/workflow-progress.ts)先核对当前节点和待项，从进度卡片定位到同一张审批卡片。
 

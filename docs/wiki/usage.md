@@ -1,5 +1,7 @@
 # CLI 与 TUI
 
+[下载 v2.0.0 终端版](installation.md)并[配置模型](installation.md#首次启动)后，运行 `starscode` 进入交互式终端，或用 `starscode run "任务"` 在脚本中发起一轮。两种入口共用同一可执行文件。原 `ymz` 用户请先[单独设置 StarsCode](installation.md#升级前核对)。`--session` 和 `--continue` 只用于 v2 会话。
+
 [CLI 入口](../../cmd/starscode/main.go) · [CLI 轮次命令](../../cmd/starscode/turn_command.go) · [TUI 入口](../../cmd/starscode/tui.go) · [TUI 按键与命令](../../internal/tui/core.go)
 
 ## CLI
@@ -36,11 +38,19 @@
 
 Windows 桌面端、持久 TUI 和 CLI 按当前系统用户及规范化的 `STARSCODE_HOME`（默认 `~/.starscode`）连接同一本机 Core。请使用同一版本。桌面安装器不改 `PATH`，在终端执行 `starscode version` 和 `starscode paths` 可核对独立程序的版本、配置和项目。不同配置根或另一台机器不能接管。
 
+如果只安装了 Windows 桌面版，也可以在项目目录的 PowerShell 中直接调用随附的程序。下面两条命令分别显示版本和路径。使用其他命令时，把 `starscode` 换成 `& $starscodeExe`。
+
+```powershell
+$starscodeExe = "$env:LOCALAPPDATA\Programs\StarsCode Desktop\starscode.exe"
+& $starscodeExe version
+& $starscodeExe paths
+```
+
 | 目的 | 操作 |
 | --- | --- |
 | 找到原对话 | 桌面端从“任务 → 当前任务 → 模型与 ID”核对树 ID `T` 和轮次 ID `R`，也可从 CLI 启动回执获取。在原项目运行 `starscode --session T`，或在桌面端打开原项目并选择会话。 |
 | 跟随活动轮 | `starscode attach T R` 接收后续输出。切换窗口、关闭桌面或退出持久终端只结束跟随。明确取消整轮用 `starscode cancel T R`。 |
-| 处理待项 | 使用有 `human_interactions` 的桌面对话卡片或 TUI `F6`。CLI 只提示待项。每项最多接受一次应答，断线或结果未知先核实。 |
+| 处理待项 | 有权限的[桌面卡片](installation.md#处理审批与提问)会自动展开，可逐项收起。TUI 按 `F6` 打开审批与提问，CLI 只提示待项。每项最多接受一次应答，断线或结果未知先核实。 |
 | 开始下一轮 | 在原项目等待普通会话空闲，用 `starscode run --session T "继续分析"` 或在桌面端、TUI 发送下一条。省略模型和模式沿用原绑定。`--continue` 选择最近活跃会话，多个项目任务并存时请指定树 ID。 |
 
 **接管不会扩权**。查看活动轮与发起下一轮是不同操作。续聊仍核对原连接、权限上限、冻结角色、官方程序注册和媒体要求。已注册绘图工具的官方 UUID 在缺少 `media_output` 的连接上不能续接。若终端无法满足条件，请回到有相应权限的桌面端。更换客户端不会替换模型。需要主动更换后端时另走[交接确认](installation.md#预览与确认交接)。`--ephemeral` 仅在原进程内运行。

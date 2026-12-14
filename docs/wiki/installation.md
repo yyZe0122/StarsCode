@@ -1,19 +1,32 @@
 # 安装与启动
 
-这批桌面与终端改动尚未正式发布。当前可[配对构建 Windows 桌面版](#windows-桌面开发版)，或[从源码构建终端版](#从源码构建)。发布时，Windows x64 桌面安装包和下表六份 Go 归档从 `main` 同一标签、同一提交构建，使用同版 Core。`terminal` 保留独立维护基线。[发布流程](../release.md)
+[StarsCode v2.0.0 发布页](https://github.com/yyZe0122/StarsCode/releases/tag/v2.0.0) · [双语更新说明](../history/changelog/v2.0.0.md) · [从 YunmengZe Agent 切换](#升级前核对)
 
-选用已发布的终端包时，核对相应标签的 `checksums.txt`，解压并把程序目录加入 `PATH`。入口是 `starscode`（Windows 为 `starscode.exe`）。
+[Windows x64 桌面安装包（未签名）](https://github.com/yyZe0122/StarsCode/releases/download/v2.0.0/starscode-desktop_2.0.0_windows_amd64_unsigned.exe) · [SHA-256 校验清单](https://github.com/yyZe0122/StarsCode/releases/download/v2.0.0/checksums.txt)
 
-| 平台 | 架构 | 包名（VERSION 不含 v） |
+要使用图形界面，请按 [Windows 桌面安装步骤](#windows-桌面安装包)操作。只使用 CLI 和 TUI 时，按操作系统和处理器选择一份终端包。macOS 的 Apple 芯片用 arm64，Intel 芯片用 amd64。
+
+| 终端版 | x64 (amd64) | arm64 |
 | --- | --- | --- |
-| Linux / macOS | amd64、arm64 | `starscode_VERSION_linux_ARCH.tar.gz` / `starscode_VERSION_darwin_ARCH.tar.gz` |
-| Windows | amd64、arm64 | `starscode_VERSION_windows_ARCH.zip` |
+| Windows | [ZIP](https://github.com/yyZe0122/StarsCode/releases/download/v2.0.0/starscode_2.0.0_windows_amd64.zip) | [ZIP](https://github.com/yyZe0122/StarsCode/releases/download/v2.0.0/starscode_2.0.0_windows_arm64.zip) |
+| macOS | [tar.gz](https://github.com/yyZe0122/StarsCode/releases/download/v2.0.0/starscode_2.0.0_darwin_amd64.tar.gz) | [tar.gz](https://github.com/yyZe0122/StarsCode/releases/download/v2.0.0/starscode_2.0.0_darwin_arm64.tar.gz) |
+| Linux | [tar.gz](https://github.com/yyZe0122/StarsCode/releases/download/v2.0.0/starscode_2.0.0_linux_amd64.tar.gz) | [tar.gz](https://github.com/yyZe0122/StarsCode/releases/download/v2.0.0/starscode_2.0.0_linux_arm64.tar.gz) |
 
-包内附带 README、许可证、配置示例、schema 和安装脚本。发布包应配合对应标签的文档使用；本 Wiki 跟随当前分支代码。[发布配置](../../.goreleaser.yaml)
+下载后，在文件所在目录运行对应系统的命令，把示例文件名换成实际包名。将结果与 `checksums.txt` 中同名文件的 SHA-256 比对。若有差异，请停止安装。
+
+| 系统 | 计算 SHA-256 |
+| --- | --- |
+| Windows PowerShell | `Get-FileHash -Algorithm SHA256 -LiteralPath .\starscode_2.0.0_windows_amd64.zip` |
+| macOS | `shasum -a 256 starscode_2.0.0_darwin_arm64.tar.gz` |
+| Linux | `sha256sum starscode_2.0.0_linux_amd64.tar.gz` |
+
+解压核对过的终端包，将 `starscode`（Windows 为 `starscode.exe`）所在目录加入 `PATH`，或直接用程序路径。包内附双语 README、许可证、配置示例、Schema 和用户安装脚本。首次使用请按[首次启动](#首次启动)设置模型。
+
+桌面包和六份终端包从 `main` 同一标签、同一提交构建，使用同版 Core。`terminal` 保留独立维护基线。也可[配对构建 Windows 桌面版](#windows-桌面开发版)或[从源码构建终端版](#从源码构建)。[发布流程](../release.md) · [发布配置](../../.goreleaser.yaml)
 
 ## 包管理器
 
-包管理器只安装独立的 Go 程序。请先核对清单对应的版本。本批未发布功能请从源码构建。
+Scoop 和 Homebrew 只安装独立终端程序。软件包清单单独更新，请先核对其中的版本、下载地址和摘要。若清单还没有所需版本，请使用上方对应版本的压缩包。
 
 Windows 安装 [Scoop](https://scoop.sh) 后可添加本项目的 bucket。
 
@@ -53,16 +66,24 @@ starscode version
 
 ## Windows 桌面安装包
 
-当前可[从源码生成](#windows-桌面开发版) **Windows x64（amd64）未签名候选包**，文件名为 `starscode-desktop_<Version>_windows_amd64_unsigned.exe`。只运行来源可信的完整安装包。在 PowerShell 中将下例文件名替换为实际文件名。使用本地候选包时，核对打包脚本输出的 SHA-256。若某个 Release 提供桌面包，核对该版本 `checksums.txt` 中的同名项。摘要不符就停止。哈希可以检查文件是否一致，不能证明发布者身份。
+请只运行可信来源的 [Windows x64（amd64）未签名安装包](https://github.com/yyZe0122/StarsCode/releases/download/v2.0.0/starscode-desktop_2.0.0_windows_amd64_unsigned.exe)。用 PowerShell 计算下列文件的 SHA-256，核对 [`checksums.txt`](https://github.com/yyZe0122/StarsCode/releases/download/v2.0.0/checksums.txt) 中的同名项。若使用[本地候选包](#windows-桌面开发版)，请替换文件名，核对打包脚本输出的 SHA-256。摘要不符就停止。哈希可以检查文件是否一致，不能证明发布者身份。
 
 ```powershell
-Get-FileHash -LiteralPath '.\安装包文件名.exe' -Algorithm SHA256
+Get-FileHash -LiteralPath '.\starscode-desktop_2.0.0_windows_amd64_unsigned.exe' -Algorithm SHA256
 ```
 
 1. 先处理待审批和待回答事项，让活动轮结束。退出桌面端、TUI 和 CLI，等待本机 Core 正常退出。关窗不会取消活动轮。持久 Core 连续空闲 60 秒后开始关停。[Core 生命周期](architecture.md#core-生命周期)
 2. 用当前用户运行 NSIS 安装包，确认版本和固定目录 `%LOCALAPPDATA%\Programs\StarsCode Desktop`。产品安装无需提权，不能改选目录。
 3. 已有 Microsoft Edge WebView2 Runtime 时直接复用。缺少时，确认后安装器才会从微软在线下载引导程序，验证微软签名，执行安装并重新检测。取消会中止安装。安装包不含离线运行时。断网、下载、验签、安装或复检失败时，请恢复网络或先通过微软官方渠道安装 Evergreen WebView2 Runtime，再重跑完整安装包。
 4. 安装器将 `starscode-desktop.exe` 和配套的 `starscode.exe` 放在一起，在当前用户的开始菜单创建 **StarsCode Desktop** 快捷方式。它不改 `PATH`，不写入配置，也不自动启动应用或 Core。独立 CLI 可在原目录共存，仍按原渠道更新。
+
+### 桌面语言与外观
+
+首次打开桌面窗口时，StarsCode 读取当前用户的系统首选界面语言。首选为中文系列（例如 `zh-CN`、`zh-Hant`）时显示简体中文，其余显示英文。首选英文、次选中文时仍显示英文。系统语言不可用时按 WebView 首选语言判断，仍无法判断时使用英文。
+
+在 **设置 → 外观**（**Settings → Appearance**）下找到“界面语言 / Language”，选择跟随系统、简体中文或英文。即使未连接 Core 也可以切换。**语言保存后，下次打开桌面窗口时生效**。跟随系统时，每次开窗重新判断首选语言。切换不会自动重载当前窗口，关窗前请自行保留未发送的草稿和未提交的回答。
+
+界面语言不改变用户输入、模型回复、问题和选项、审批摘要、代码或日志的原文。还可在这里选择浅色、深色或跟随系统的主题，并预览[界面与代码字体、字号和行距](configuration.md#外观与字体)。
 
 ### 配置与启动
 
@@ -139,7 +160,7 @@ npm --prefix desktop/ui ci
 
 ### 桌面连接与操作
 
-即使 Core 未连接，也可点左侧“设置” → “关于”，选取项目地址 `https://github.com/yyZe0122/YunmengZe-Agent`，按 `Ctrl+C` 复制。点击“给我 Star”会用系统浏览器打开该地址。喜欢这个项目的话，可以在 GitHub 项目页点 **Star**。
+即使 Core 未连接，也可在“设置 → 关于”选取项目地址，按 `Ctrl+C` 复制。点“给我 Star”会用系统浏览器打开 GitHub 项目页。[StarsCode 公开仓库](https://github.com/yyZe0122/StarsCode)
 
 - **已有 Core** 时，窗口核验本机管道与进程身份，协商 IPC 1.7 及能力，不比较运行中 Core 的产品版本或文件哈希。点顶部“已连接”可查看本机 Core 的 IPC 版本、实例 ID 和主连接已协商的能力。握手不检查模型凭据，也不调用模型。
 - **冷启动**仅在首次连接阶段找不到管道时尝试。桌面端核对同目录 `starscode.exe` 的 SHA-256 与构建时嵌入的值。程序缺失、缺少配对信息或哈希不符时拒绝启动，不从 `PATH` 或工作区找替代品，也不下载 Core。请重装完整包或重新配对构建。
@@ -199,14 +220,16 @@ npm --prefix desktop/ui ci
 
 #### 处理审批与提问
 
-有待项时，输入框上方的“待处理”会显示当前活动轮的审批和提问数量，包括根任务和子任务。点击入口会定位到对话中的原卡片，新待项不会打断输入。收起任务树或只读查看旧轮输出时，待项仍跟随当前轮。断线、正在核实当前轮次或本次连接缺少 `human_interactions` 时，只能查看待项列表。
+当前轮的提问、审批和群星人工门会在对话内自动展开。窗口同步完成且本次连接有 `human_interactions` 权限时，会自动读取各项详情。输入框上方的“待处理”显示根任务和子任务的待项总数，点击可定位原卡片。阅读旧轮或输入文字时，新待项不会抢走焦点。
 
-在“当前任务”卡片中展开“模型与 ID”可核对树 ID 和轮次 ID。点“待审批”或“待回答”逐项展开，核对编号、任务 ID 和从根到发起任务的完整路径。路径中每个任务后的 `#` 数字是本次调用的准入序号。若窗口提示身份或路径不符，点“重新核实”获取最新详情。
+每张卡片可单独收起或展开。点标题切换，焦点在卡片内时按 `Esc` 仅收起这一项。手动收起的卡片不会因刷新或重连反复展开。收起卡片不会提交回答或批准操作，也不会改变其他卡片的展开状态。
+
+在“当前任务”中展开“模型与 ID”可核对树 ID 和轮次 ID。逐项核对卡片上的编号、任务 ID 和从根到发起任务的完整路径。路径中每个任务后的 `#` 数字是本次调用的准入序号。断线、尚未同步或缺少权限时只能查看状态。若详情读取失败或身份不符，点“重新核实”。
 
 - **审批**时，先核对操作摘要和“影响”列出的权限，例如写入文件、执行命令、调用 MCP 或启动子任务。点“允许本次”只授权当前操作，点“拒绝”则拒绝该请求。窗口不会默认批准。
 - **回答问题**时，按题面单选、多选或手输答案。手输框有内容时只提交手输文本，清空后才使用选项。多选按题面顺序用英文分号和一个空格连接。例如选项依次为 A、B、C，先选 C 再选 A 会提交 `A; C`。最终答案须为有效的 UTF-8 文本，非空且最多 8192 字节。核对字节数后点“提交回答”。
 
-未提交的回答只保存在本窗口。收起卡片或调整窗口大小均不会提交回答。切回同一 Core 实例的原会话时，展开卡片并核实待项后才恢复草稿。关闭窗口会丢弃草稿。
+未提交的回答只保存在本窗口。切回同一 Core 实例的原会话时，核实待项后才恢复草稿。关闭窗口会丢弃草稿。
 
 提交后等待 Core 更新。每项最多接受一次应答，其他客户端先应答或请求失效时，窗口会移除卡片。若提示应答结果未知（`run_unresolved`），请保留原请求 ID，按提示中的树、轮次、任务和待项编号核实状态，切勿重复提交。卡片仍在时可点“重新核实”只读查询。“已核实，关闭提示”只关闭提示。
 
@@ -329,7 +352,7 @@ npm --prefix desktop/ui ci
 
 人工门等待审批时，点“前往审批卡片”，窗口会在对话内的[待处理](#处理审批与提问)中定位到对应卡片。核对编号、任务路径和摘要，再选择“允许本次”放行或“拒绝”退回修改。仅在当前轮已同步、审批仍有效且有 `human_interactions` 时才能操作。
 
-有 `media_read` 权限时，在审批卡片中点“预览图片”可查看当前待审版本，无需打开执行图。若要另存行星生成图，先展开审批卡片，再打开“群星进度”核实来源和尝试。核实后点“另存…”。原始种子或来源未经核实的图片只能预览。预览和另存都不会提交审批。返工后请重新核对新门的引用，即使媒体摘要相同也要重新审阅。
+有 `media_read` 权限时，在审批卡片中点“预览图片”可查看当前待审版本，无需打开执行图。若要另存行星生成图，请保持审批卡片展开，再打开“群星进度”核实来源和尝试。核实后点“另存…”。原始种子或来源未经核实的图片只能预览。预览和另存都不会提交审批。返工后请重新核对新门的引用，即使媒体摘要相同也要重新审阅。
 
 待审视频还需在同一连接上获得 `media_attachments` 和 `media_video_input`。点“预览视频”，等待完整校验，再用播放器开始播放。解码支持取决于 WebView2 和系统。关闭预览、切换会话、失去权限或审批失效会停止播放。视频不提供下载或另存，播放也不会提交审批。
 
@@ -412,21 +435,21 @@ npm --prefix desktop/ui ci
 
 ## 下载发布包的安装器
 
-下列安装脚本依赖已发布的终端归档。先核对脚本中的下载仓库与所需标签，再从仓库根目录执行。桌面端请使用[完整安装包](#windows-桌面安装包)。
+下列安装脚本下载并校验终端归档。要固定为 v2.0.0，可在仓库根目录或终端包解压目录执行相应命令。桌面端请使用[完整安装包](#windows-桌面安装包)。
 
 Linux / macOS：
 
 ```sh
-sh packaging/scripts/install-user.sh
+STARSCODE_VERSION=v2.0.0 sh packaging/scripts/install-user.sh
 ```
 
 Windows PowerShell：
 
 ```powershell
-./packaging/scripts/install.ps1
+./packaging/scripts/install.ps1 -Version v2.0.0
 ```
 
-若已克隆仓库，也可在仓库根目录运行 `sh packaging/scripts/install-user.sh` 或 `./packaging/scripts/install.ps1`。安装器下载并校验 SHA-256，创建缺失的配置和 env，保留已有文件。再次运行会安装当前选定版本，可用于更新。
+安装器创建缺失的配置和 `env`，保留已有文件。再次运行会安装当前选定版本，可用于更新。
 
 | 设置 | Unix | Windows |
 | --- | --- | --- |
@@ -437,7 +460,7 @@ Windows PowerShell：
 
 脚本内置的下载目标是 `yyZe0122/StarsCode`。请先确认目标仓库已提供所需版本。版本默认 `latest`，找不到正式版标签时查询发布列表。Unix 安装器更新 shell rc 中的 PATH。Windows 安装器更新用户 PATH，设置 `STARSCODE_NO_PATH_UPDATE=1` 可跳过该步骤。修改后重新打开终端。
 
-需要固定版本时，在运行安装器前将下例的 `vX.Y.Z` 换成已发布的 StarsCode 标签。Unix 用 `export STARSCODE_VERSION=vX.Y.Z`，PowerShell 用 `$env:STARSCODE_VERSION = 'vX.Y.Z'`。恢复默认时，分别执行 `unset STARSCODE_VERSION` 或 `Remove-Item Env:STARSCODE_VERSION`。
+如需按脚本的默认规则选择版本，请省略命令中的 `STARSCODE_VERSION=v2.0.0` 或 `-Version v2.0.0`，并确认当前环境没有另设 `STARSCODE_VERSION`。
 
 `STARSCODE_CONFIG_DIR` / `-ConfigDir` 只用于安装器。使用自定义配置目录时，将运行环境的 `STARSCODE_HOME` 也设为同一路径。
 
@@ -445,7 +468,9 @@ Windows PowerShell：
 
 ## 升级前核对
 
-先处理待项并结束活动轮，退出所有使用该配置的客户端，等 Core 空闲退出后[备份配置与会话](database.md#备份)。更换程序后运行 `starscode config validate` 检查配置。不能确认原连接身份的历史只读，请新建会话。原项目的身份也参与续接核验。[工作区匹配](database.md#最近树查询)
+**从 YunmengZe Agent v1.1.0 切换**。新平台使用独立目录。请先退出旧程序，备份并保留 `YMZ_HOME`（默认 `~/.yunmengze`），不要将新目录指向旧目录。请在 `STARSCODE_HOME`（默认 `~/.starscode`）通过[桌面首次设置](#配置与启动)或[终端配置](#首次启动)重新添加模型。脚本中的终端命令从 `ymz` 改为 `starscode`，参数按 [CLI 与 TUI](usage.md) 核对。**v1 会话不兼容，无法导入或续接，请新建对话。**
+
+**更新已有 StarsCode**。先处理待项并结束活动轮，退出所有使用该配置的客户端，等 Core 空闲退出后[备份配置与会话](database.md#备份)。更换程序后运行 `starscode config validate` 检查配置。无法确认原连接身份的 v2 历史只读，请新建会话。原项目的身份也参与续接核验。[工作区匹配](database.md#最近树查询)
 
 ## 首次启动
 

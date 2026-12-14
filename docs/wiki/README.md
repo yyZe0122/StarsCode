@@ -1,13 +1,15 @@
 # StarsCode Wiki
 
-当前代码的简明使用与实现说明。功能变更时直接更新对应页面，各主题页提供源码入口。
+[下载 StarsCode v2.0.0](installation.md) · [发布说明](../history/changelog/v2.0.0.md) · [从 YunmengZe Agent 切换](installation.md#升级前核对)
+
+在 Windows 上使用[桌面对话工作台](installation.md#windows-桌面安装包)，或在 Windows、macOS 和 Linux 上使用 [CLI 与 TUI](usage.md)。三端共用按需启动的本机 Core。
 
 双击 `docs/wiki/index.html` 可离线阅读和搜索。在仓库根目录运行 `start-wiki.cmd` 或 `python scripts/serve_wiki.py` 可本地预览。
 
 | 页面 | 内容 |
 | --- | --- |
-| [安装与启动](installation.md) | Go 压缩包、[Windows x64 未签名桌面安装包](installation.md#windows-桌面安装包)、[配置与启动](installation.md#配置与启动)、[手工升级与卸载](installation.md#手工升级与卸载)、[桌面配对构建](installation.md#windows-桌面开发版)、安装目录与[升级前核对](installation.md#升级前核对) |
-| [Windows 对话工作台](installation.md#桌面连接与操作) | [打开项目、查找会话与查看任务树](installation.md#查看线程与任务树)、[查看项目改动](installation.md#查看项目改动)、[改名与删除会话](installation.md#改名与删除会话)、[新建与续轮](installation.md#新建线程与发送下一轮)、[选择下一轮模型与强度](installation.md#选择下一轮模型)、[处理审批与提问](installation.md#处理审批与提问)、[阅读对话卡片与折叠记录](installation.md#阅读根输出与历史)、[逐级查看任务历史](installation.md#逐级查看任务历史)、[取消单次调用或整轮](installation.md#取消与结果核实)、[交接](installation.md#预览与确认交接) |
+| [安装与启动](installation.md) | 六种系统与架构组合的终端包、[Windows x64 未签名桌面安装包](installation.md#windows-桌面安装包)、[切换界面语言](installation.md#桌面语言与外观)、[配置与启动](installation.md#配置与启动)、[手工升级与卸载](installation.md#手工升级与卸载)、[桌面配对构建](installation.md#windows-桌面开发版)、安装目录与[升级前核对](installation.md#升级前核对) |
+| [Windows 对话工作台](installation.md#桌面连接与操作) | [打开项目、查找会话与查看任务树](installation.md#查看线程与任务树)、[查看项目改动](installation.md#查看项目改动)、[改名与删除会话](installation.md#改名与删除会话)、[新建与续轮](installation.md#新建线程与发送下一轮)、[选择下一轮模型与强度](installation.md#选择下一轮模型)、[展开与收起审批和提问卡片](installation.md#处理审批与提问)、[阅读对话卡片与折叠记录](installation.md#阅读根输出与历史)、[逐级查看任务历史](installation.md#逐级查看任务历史)、[取消单次调用或整轮](installation.md#取消与结果核实)、[交接](installation.md#预览与确认交接) |
 | [恒星与行星](configuration.md#角色模板) | [分层浏览与预检](configuration.md#浏览与预检角色)、[新建与编辑](configuration.md#新建与编辑角色)、[归档、恢复与删除](configuration.md#归档与删除角色)、[在新对话中选用角色](installation.md#在新对话中选用角色) |
 | [桌面图片与视频](installation.md#发送图片) | 单图和图文、[短视频与追问](installation.md#发送短视频与追问)、[按需绘图、预览与另存](installation.md#绘图预览与另存)、角色准入、暂存与重选、[工作流种子与行星绘图](installation.md#启动工作流)、[待审视频播放](installation.md#查看工作流进度) |
 | [群星系统与工作流模板](installation.md#管理工作流模板) | [分层浏览与逐节点预检](configuration.md#浏览与预检工作流)、[画布、角色绑定与端口连线](configuration.md#编辑工作流图)、[归档、恢复、删除与冲突核实](configuration.md#核实工作流写入结果)、[启动与回执](installation.md#启动工作流) |
