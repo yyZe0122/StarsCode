@@ -159,3 +159,17 @@
   background: var(--note);
 }
 #interaction-receipts button { position: sticky; top: 0; margin-left: auto; }
+
+@media (max-height: 680px) {
+  #items .interaction-content { padding: 0.5rem 0.875rem; }
+  #items .interaction-content > * + * { margin-top: 0.3125rem; }
+  #items .interaction-choice {
+    display: inline-flex;
+    max-width: calc(100% - 0.375rem);
+    vertical-align: top;
+    margin-right: 0.375rem;
+    padding: 0.3125rem 0.625rem;
+  }
+  #items textarea { min-height: 2.75rem; height: 2.75rem; }
+  #items .line { padding-block: 0.3125rem; }
+}

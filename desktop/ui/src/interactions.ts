@@ -383,6 +383,9 @@ ${describe(error)}
       card.body.prepend(fields(detail, (response) => void submit(card, detail, response), drafts, card.key));
       card.status.textContent = "";
       syncImages();
+      // The form arrives after the toggle was focused. Reveal the complete
+      // row when it fits, without moving readers who already left the card.
+      if (active === card && document.activeElement === card.toggle) reveal(card);
     } catch (error) {
       if (!current(card) || connection !== session.connection || query !== request) return;
       const code = (error as BridgeError)?.code;
@@ -396,6 +399,10 @@ ${describe(error)}
     }
   }
 
+  function reveal(card: Card) {
+    card.row.scrollIntoView({ block: card.row.offsetHeight > output.clientHeight ? "start" : "nearest" });
+  }
+
   function expand(card: Card) {
     if (active !== card) {
       query = undefined;
@@ -404,7 +411,7 @@ ${describe(error)}
       if (!card.detail) void load(card);
     }
     card.toggle.focus({ preventScroll: true });
-    card.toggle.scrollIntoView({ block: "center" });
+    reveal(card);
   }
 
   function approval(view: WorkflowSnapshot, id: string) {
@@ -434,8 +441,8 @@ ${describe(error)}
     retry.onclick = () => void load(card);
     const task = item.task_id === session.selectedTree ? "根任务" : "子任务";
     toggle.title = `${task} ${item.task_id}`;
-    toggle.append(item.kind === "approval" ? "待审批" : "待回答", ` #${item.id}`,
-      element("span", task), element("code", item.task_id));
+    toggle.append(item.kind === "approval" ? "待审批" : "待回答", ` #${item.id}`, element("span", task));
+    if (item.task_id !== session.selectedTree) toggle.append(element("code", item.task_id));
     toggle.onclick = () => {
       if (!current(card) || readOnlyReason()) return;
       if (active !== card) return expand(card);
@@ -470,7 +477,8 @@ ${describe(error)}
     if (!total && document.activeElement === trigger) document.getElementById("inspect")!.focus();
     panel.hidden = banner.hidden = !total;
     if (count.textContent !== label) count.textContent = label;
-    summary.textContent = `当前轮 · ${breakdown} · ${run ?? ""}`;
+    summary.textContent = `当前轮 · ${breakdown}`;
+    summary.title = run ?? "";
     if (readOnly) {
       if (items.contains(document.activeElement)) panel.focus({ preventScroll: true });
       active = query = undefined;
