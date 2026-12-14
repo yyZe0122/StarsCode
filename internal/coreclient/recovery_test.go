@@ -113,6 +113,44 @@ func receiptPipe(t *testing.T, ctx context.Context, server *localipc.Server, cap
 	return recordingConn{Conn: conn, capture: capture}
 }
 
+func TestTurnEffortRecoveryFreezesChoiceAndGrant(t *testing.T) {
+	for _, loseGrant := range []bool{false, true} {
+		ctx := testContext(t)
+		caps := []string{localipc.TurnSelection, localipc.TurnEffort}
+		host := &receiptHost{}
+		server := newReceiptServer(t, instance, host, caps)
+		capture := &capturedWrites{}
+		params := localipc.StartTurnParams{Workspace: t.TempDir(), Input: "task", Effort: new("high")}
+		h := coreclient.Handshake{MaxMinor: 7, MinMinor: 7, Capabilities: caps[:1], OptionalCapabilities: caps[1:]}
+		client, err := coreclient.Open(ctx, receiptPipe(t, ctx, server, capture, true), h, func(ctx context.Context) (net.Conn, error) {
+			*params.Effort = "low"
+			if loseGrant {
+				server = newReceiptServer(t, instance, host, caps[:1])
+			}
+			return receiptPipe(t, ctx, server, capture, false), nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer client.Close()
+		_, next, err := client.StartTurn(ctx, params)
+		if next != nil {
+			defer next.Close()
+		}
+		if loseGrant {
+			checkCode(t, err, "run_unresolved")
+			if next != nil || len(capture.requests) != 1 {
+				t.Fatal("lost effort grant still resent the request")
+			}
+		} else if err != nil || next == nil || len(capture.requests) != 2 || !bytes.Equal(capture.requests[0], capture.requests[1]) {
+			t.Fatal("effort changed on receipt recovery", err)
+		}
+		if host.executions.Load() != 1 {
+			t.Fatal("turn executed more than once")
+		}
+	}
+}
+
 func TestWritesRecoverIdenticalReceiptsAtMostOnce(t *testing.T) {
 	for _, method := range []string{"start_turn", "cancel_run", "answer_approval", "answer_question"} {
 		for _, tc := range []struct {

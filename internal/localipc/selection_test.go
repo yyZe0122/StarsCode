@@ -50,10 +50,55 @@ func TestTurnSelectionNegotiationIsPerConnection(t *testing.T) {
 	}
 }
 
+func TestTurnEffortGatedBeforeWritesAndQueries(t *testing.T) {
+	host := &handoffTestHost{}
+	server := testServer(t, host, TurnEffort, TurnSelection, TurnHandoff)
+	turn := StartTurnParams{Workspace: "work", Input: "query", Effort: new("high")}
+	preview := PrepareHandoffParams{Workspace: "work", TreeID: testTree, Driver: "native", Model: "a/b", Effort: turn.Effort, Body: new("text")}
+	for _, hello := range []Hello{
+		{Major: 1, Minor: 6, Capabilities: []string{TurnSelection, TurnHandoff, TurnEffort}},
+		{Major: 1, Minor: 7, Capabilities: []string{TurnSelection, TurnHandoff}},
+		{Major: 1, Minor: 7, Capabilities: []string{TurnEffort, TurnHandoff}},
+	} {
+		peer, _ := startPeer(t, server, nil)
+		wire := &byteCountingConn{Conn: peer}
+		client, err := NewClient(wire, hello)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for method, params := range map[string]any{methodStartTurn: &turn, PrepareHandoff: &preview} {
+			before := wire.written
+			if err := client.Send(method, method, params); err != (Error{RequestID: method, Code: "unsupported_command"}) || wire.written != before {
+				t.Fatalf("effort was not gated before sending %s: %v", method, err)
+			}
+			writePeer(t, peer, mustEncode(t, Request{InstanceID: testInstance, RequestID: method, Method: method, Params: params}))
+			mustError(t, readPeer(t, peer), method, "unsupported_command")
+		}
+	}
+	if host.calls.Load() != 0 || len(server.writes) != 0 {
+		t.Fatal("unnegotiated effort reached host or receipt registry")
+	}
+	peer, _ := startPeer(t, server, nil)
+	client, err := NewClient(peer, Hello{Major: 1, Minor: 7, Capabilities: []string{TurnSelection, TurnEffort}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sendClient(t, client, "id", methodStartTurn, turn)
+	if _, ok := mustClientRead(t, client).(Result); !ok {
+		t.Fatal("negotiated effort rejected")
+	}
+	turn.Effort = new("low")
+	sendClient(t, client, "id", methodStartTurn, turn)
+	mustError(t, mustClientRead(t, client), "id", "request_id_conflict")
+	if host.calls.Load() != 1 {
+		t.Fatal("modified effort replayed")
+	}
+}
+
 func TestTurnSelectionWireFields(t *testing.T) {
 	const prefix = `{"kind":"request","instance_id":"` + testInstance + `","request_id":"start","method":"start_turn","params":{"workspace":"w","input":"i"`
 	decode := func(fields string) (Frame, error) { return decodeFrame([]byte(prefix + fields + `}}`)) }
-	for _, name := range []string{"driver", "provider", "model", "mode", "role"} {
+	for _, name := range []string{"driver", "provider", "model", "mode", "role", "effort"} {
 		t.Run(name, func(t *testing.T) {
 			key := `,"` + name + `":`
 			for _, bad := range []string{key + `null`, key + `12`, key + `"x"` + key + `"x"`} {

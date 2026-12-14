@@ -117,7 +117,8 @@ func (s *treeState) checkPlanetBinding(id string, selected driver.Selection, b s
 func (m workflowPlanetModel) validCandidate(source string) bool {
 	pick := m.Binding.Candidate
 	return publishedV2DriverRules[m.Driver].canBeChild && m.Binding.ConfigEffects == 0 && m.Binding.Compact == (compactBinding{}) &&
-		m.Binding.Effort == nil && m.Binding.HostTools == (driver.HostTools{}) && m.Binding.Drawing == (drawingBinding{}) &&
+		m.Binding.Effort == nil && m.Binding.TurnEffort == "" && !m.Binding.ExplicitEffort &&
+		m.Binding.HostTools == (driver.HostTools{}) && m.Binding.Drawing == (drawingBinding{}) &&
 		pick.validate(true, driver.Selection{Driver: m.Driver, Model: m.Model}) == nil && pick.Source == source
 }
 

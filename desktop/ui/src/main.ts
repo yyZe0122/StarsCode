@@ -63,6 +63,7 @@ const names: Record<Capability, string> = {
   task_cancel: "取消单次子任务",
   task_history: "任务历史与归档输入",
   turn_selection: "轮次选择",
+  turn_effort: "本轮推理强度",
   human_interactions: "审批与提问",
   turn_handoff: "轮次交接",
 };
@@ -266,12 +267,13 @@ function renderThread(root: RootView) {
   message("stream", session.connection.status !== "connected" ? "跟随已暂停"
     : session.caughtUp ? "实时跟随任务状态" : session.loading || session.subscribed ? "正在同步…" : "未订阅");
   showState(element("run-state"), root.state);
-  if (root.selection !== previous?.selection) {
+  if (root.selection !== previous?.selection || root.effort !== previous?.effort || root.effort_locked !== previous?.effort_locked) {
     const selection = root.selection;
     element("model").textContent = selection.model;
     const active = element("active-model");
-    active.textContent = selection.model;
-    active.title = `当前 · ${selection.driver} · ${selection.model} · 职责 ${selection.role}`;
+    const strength = root.effort ? " · " + root.effort : "";
+    active.textContent = selection.model + strength;
+    active.title = `当前 · ${selection.driver} · ${selection.model}${strength} · 职责 ${selection.role}` + (root.effort_locked ? " · 强度已锁定" : "");
     element("effective-mode").textContent = selection.effective_mode;
     element("selection").textContent =
       `后端 ${selection.driver} · 生效模式 ${selection.effective_mode} · 职责 ${selection.role}`;

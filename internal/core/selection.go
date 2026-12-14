@@ -3,6 +3,7 @@ package core
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/yyZe0122/starscode/v2/internal/agentprofile"
@@ -27,10 +28,13 @@ type rootChoice struct {
 }
 
 func checkRootSelection(p localipc.StartTurnParams) error {
-	for _, value := range []*string{p.Driver, p.Provider, p.Model, p.Mode, p.Role} {
+	for _, value := range []*string{p.Driver, p.Provider, p.Model, p.Mode, p.Role, p.Effort} {
 		if value != nil && !driver.SelectionValue(*value) {
 			return driver.InvalidSelection
 		}
+	}
+	if p.ProfileRef != nil && p.Effort != nil {
+		return driver.BindingMismatch
 	}
 	if p.Model != nil {
 		if _, _, ok := driver.SplitModelRef(*p.Model); !ok {
@@ -229,6 +233,14 @@ func (c *Core) admitRoot(snapshot *providerconfig.Snapshot, params localipc.Star
 	if err := base.checkRef(snapshot, selected, adapter, params.Provider); err != nil {
 		return rootChoice{}, err
 	}
+	if params.Effort != nil {
+		if base.template != nil || base.star != nil {
+			return rootChoice{}, selectionFailure(driver.BindingMismatch)
+		}
+		if !slices.Contains(snapshot.SupportedEfforts(selected.Model), *params.Effort) {
+			return rootChoice{}, selectionFailure(driver.InvalidSelection)
+		}
+	}
 	limits := base.limits
 	if limits == (treeLimits{}) {
 		limits.MaxDepth, limits.MaxTreeNodes = snapshot.Chat.TaskLimits()
@@ -280,7 +292,17 @@ func (c *Core) admitRoot(snapshot *providerconfig.Snapshot, params localipc.Star
 	if err != nil {
 		return rootChoice{}, selectionFailure(err)
 	}
-	if base.template != nil {
+	if base.template == nil {
+		effort := choice.binding.effort
+		if params.Effort != nil {
+			effort = *params.Effort
+			choice.evidence.ExplicitEffort = true
+		}
+		if effort != "" && !(candidateStep{Driver: selected.Driver, Model: selected.Model, Effort: effort}).safe(snapshot) {
+			return rootChoice{}, selectionFailure(driver.InvalidSelection)
+		}
+		choice.evidence.TurnEffort = effort
+	} else {
 		pick := base.candidate
 		if handoff || pick == nil {
 			source := "amend"
@@ -341,6 +363,9 @@ func (c *Core) admitRoot(snapshot *providerconfig.Snapshot, params localipc.Star
 	choice.spec = driver.TurnSpec{Workspace: workspace, Selection: selected, ModelID: choice.binding.modelID, Rules: rules,
 		CompactModel: choice.evidence.Compact.Model, Effort: choice.evidence.Candidate.effort(),
 		HostTools: choice.evidence.registeredTools(selected)}
+	if choice.evidence.ExplicitEffort {
+		choice.spec.Effort = new(choice.evidence.TurnEffort)
+	}
 	return choice, nil
 }
 

@@ -22,19 +22,23 @@ const (
 // Private admission evidence. AuthFields identifies occupied credential
 // slots, never their values. A key rotation keeps the same binding.
 type sessionBinding struct {
-	Identity      string            `json:"identity_sha256"`
-	AuthFields    string            `json:"auth_fields_sha256,omitempty"`
-	ConfigEffects driver.Permission `json:"config_effects,omitempty"`
-	Compact       compactBinding    `json:"compact,omitzero"`
-	Drawing       drawingBinding    `json:"drawing,omitzero"`
-	Candidate     *profileCandidate `json:"candidate,omitempty"`
-	Effort        *string           `json:"effort,omitempty"` // ordinary child only, including frozen omission
-	HostTools     driver.HostTools  `json:"host_tools,omitzero"`
+	Identity       string            `json:"identity_sha256"`
+	AuthFields     string            `json:"auth_fields_sha256,omitempty"`
+	ConfigEffects  driver.Permission `json:"config_effects,omitempty"`
+	Compact        compactBinding    `json:"compact,omitzero"`
+	Drawing        drawingBinding    `json:"drawing,omitzero"`
+	Candidate      *profileCandidate `json:"candidate,omitempty"`
+	Effort         *string           `json:"effort,omitempty"`      // ordinary child only, including frozen omission
+	TurnEffort     string            `json:"turn_effort,omitempty"` // effective ordinary root value for this admission only
+	ExplicitEffort bool              `json:"explicit_effort,omitempty"`
+	HostTools      driver.HostTools  `json:"host_tools,omitzero"`
 }
 
 func (b sessionBinding) same(other sessionBinding) bool {
 	// Each invocation negotiates its own authority within the frozen ceiling.
 	b.Drawing.Active, other.Drawing.Active = false, false
+	b.TurnEffort, other.TurnEffort = "", ""
+	b.ExplicitEffort, other.ExplicitEffort = false, false
 	p, q := b.Candidate, other.Candidate
 	left, right := b.Effort, other.Effort
 	b.Candidate, other.Candidate, b.Effort, other.Effort = nil, nil, nil, nil
@@ -69,6 +73,7 @@ func (b *sessionBinding) UnmarshalJSON(raw []byte) error {
 	var fields *string
 	if err := decodeRecordFields(raw, map[string]any{"identity_sha256": &b.Identity}, map[string]any{
 		"auth_fields_sha256": &fields, "config_effects": &b.ConfigEffects, "compact": &b.Compact, "candidate": &b.Candidate,
+		"turn_effort": &b.TurnEffort, "explicit_effort": &b.ExplicitEffort,
 		"effort": &b.Effort, "host_tools": &b.HostTools, "drawing": &b.Drawing,
 	}); err != nil {
 		return err
@@ -87,6 +92,10 @@ func (b *sessionBinding) UnmarshalJSON(raw []byte) error {
 func (b sessionBinding) validateAdmission(selected driver.Selection, root bool) error {
 	if err := b.checkDrawing(selected, root); err != nil {
 		return err
+	}
+	if b.ExplicitEffort && b.TurnEffort == "" || b.TurnEffort != "" && (!root || b.Identity == "" || b.Candidate != nil ||
+		!(candidateStep{Driver: selected.Driver, Model: selected.Model, Effort: b.TurnEffort}).valid()) {
+		return driver.BindingMismatch
 	}
 	if b.Effort != nil && (root || b.Identity == "" || b.Candidate != nil ||
 		!(candidateStep{Driver: selected.Driver, Model: selected.Model, Effort: *b.Effort}).valid()) {

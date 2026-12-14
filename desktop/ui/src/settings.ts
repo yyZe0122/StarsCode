@@ -287,7 +287,9 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
     if (draft.officialModels && next.provider.driver) {
       const ids = next.provider.model_ids ?? [];
       const efforts = new Map(Object.entries(next.provider.model_efforts ?? {}));
-      const rows = ids.map(id => efforts.has(id) ? id + " · 推理强度 " + efforts.get(id) : id);
+      const supported = new Map(Object.entries(next.provider.supported_efforts ?? {}));
+      const rows = ids.map(id => [id, efforts.has(id) && "推理强度 " + efforts.get(id),
+        supported.has(id) && "可选 " + supported.get(id)!.join("、")].filter(Boolean).join(" · "));
       details.append(element("summary", "核对已保存的官方模型目录（只读）"), element("p", rows.join("\n") || "目录为空。"));
       comparison.append(details);
       return;

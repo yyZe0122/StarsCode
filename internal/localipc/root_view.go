@@ -29,6 +29,8 @@ type RootViewSnapshot struct {
 	HeadSeq      int64            `json:"head_seq,string"`
 	State        string           `json:"state"`
 	Selection    HandoffSelection `json:"selection"`
+	Effort       string           `json:"effort,omitempty"`
+	EffortLocked *bool            `json:"effort_locked,omitempty"`
 	HandoffState string           `json:"handoff_state,omitempty"`
 	TreeState    []TreeNode       `json:"tree_state"`
 	Pending      []Pending        `json:"pending"`
@@ -79,8 +81,11 @@ func (v *RootViewSnapshot) UnmarshalJSON(raw []byte) error {
 		"start_seq": (*wireSequence)(&v.StartSeq), "head_seq": (*wireSequence)(&v.HeadSeq),
 		"state": &v.State, "selection": &v.Selection, "tree_state": &v.TreeState,
 		"pending": &v.Pending, "root_reply": &v.RootReply,
-	}, map[string]any{"handoff_state": &v.HandoffState}); err != nil {
+	}, map[string]any{"handoff_state": &v.HandoffState, "effort": &v.Effort, "effort_locked": &v.EffortLocked}); err != nil {
 		return err
+	}
+	if o["effort"] != nil && v.Effort == "" {
+		return errors.New("localipc: empty root view effort")
 	}
 	if hasHandoff && v.HandoffState == "" {
 		return errors.New("localipc: empty root view handoff state")
@@ -121,6 +126,9 @@ func (v RootViewSnapshot) validate() error {
 		return errors.New("localipc: invalid root view handoff state")
 	}
 	s := v.Selection
+	if v.Effort != "" && !(CandidateStep{Driver: s.Driver, Model: s.Model, Effort: v.Effort}).validTarget(false) {
+		return errors.New("localipc: invalid root view effort")
+	}
 	if err := checkHandoffSelection(s); err != nil {
 		return err
 	}

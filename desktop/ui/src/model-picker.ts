@@ -105,14 +105,14 @@ export function createModelPicker(session: ThreadSession, currentDraft: () => Dr
       event.preventDefault();
       return;
     }
-    const profiled = profiledTrees.has(selectedTree);
+    const profiled = root?.effort_locked ?? profiledTrees.has(selectedTree);
     const edits = { ...draft.edits };
     const source = root?.selection;
     // Keep a page across stream deltas, never across a new target, binding or ACK.
     const valid = (): boolean => active === valid && connection === session.connection && generation === session.generation
       && workspace === session.workspace && selectedTree === session.selectedTree && root?.run_id === session.root?.run_id
       && source === session.root?.selection && caughtUp === session.caughtUp && draft === currentDraft()
-      && !draft.profile && !session.deleteBlocked && !session.workflowTree && profiled === profiledTrees.has(selectedTree)
+      && !draft.profile && !session.deleteBlocked && !session.workflowTree && profiled === (session.root?.effort_locked ?? profiledTrees.has(selectedTree))
       && choices.every((key) => edits[key] === draft.edits[key]);
     active = valid;
 

@@ -283,6 +283,7 @@ impl Client {
                     command: request.command.clone(),
                     video: self.negotiated.supports_video_input(),
                     reserved_start: request.command.is_reserved_start(&self.negotiated),
+                    turn_effort: self.negotiated.supports(Capability::TurnEffort),
                     model_fallback_notice: self
                         .negotiated
                         .supports(Capability::ModelFallbackNotice),
@@ -557,6 +558,7 @@ struct Routes {
 struct Waiter {
     video: bool,
     reserved_start: bool,
+    turn_effort: bool,
     model_fallback_notice: bool,
     tx: oneshot::Sender<BridgeResult<Reply>>,
     started: Arc<AtomicBool>,
@@ -773,6 +775,7 @@ impl Router {
             let reply = match result {
                 Ok(reply)
                     if waiter.command.accepts(&reply)
+                        && (waiter.turn_effort || !reply.contains_turn_effort())
                         && (waiter.video || !reply.contains_video())
                         && (waiter.model_fallback_notice || !reply.contains_model_fallback())
                         && (!(workflow_control || private_error.is_some() || workflow_start)

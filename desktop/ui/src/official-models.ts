@@ -1,6 +1,6 @@
 import { invalid, officialModelError } from "./first-setup";
 import { localModels, productFor } from "./model-presets";
-import { canDiscover, localProduct, officialDiscovery } from "./official-discovery";
+import { canDiscover, discoveredEfforts, localProduct, officialDiscovery } from "./official-discovery";
 import { modelLabel, officialRows } from "./official-list";
 import { editorForm, input, label } from "./provider-editor";
 import { element } from "./turn";
@@ -99,6 +99,8 @@ export function createOfficialModels(provider: ProviderView, view: ConfigView,
       }
       patch.model_efforts = Object.fromEntries(preferences);
     }
+    const supported = discoveredEfforts(connection(), live.result(), next, provider.supported_efforts);
+    if (supported) patch.supported_efforts = supported;
     if (!Object.keys(patch).length) return form.inform();
     return [{ op: "put_provider", provider_id: provider.id, fields: patch }];
   }

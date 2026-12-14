@@ -122,6 +122,15 @@ pub(crate) enum Reply {
 }
 
 impl Reply {
+    pub(crate) fn contains_turn_effort(&self) -> bool {
+        match self {
+            Self::RootView(view) => view.effort.is_some() || view.effort_locked.is_some(),
+            Self::ConfigCatalog(page) => page.items.iter().any(|item| item.efforts.is_some()),
+            Self::ConfigGet(view) => view.provider.as_ref().is_some_and(|p| p.supported_efforts.is_some()),
+            _ => false,
+        }
+    }
+
     pub(crate) fn contains_model_fallback(&self) -> bool {
         match self {
             Self::RootHistory(page) => page
@@ -326,6 +335,18 @@ impl Command {
 
     pub(crate) fn require_capabilities(&self, ack: &Negotiated) -> BridgeResult<()> {
         use Capability::*;
+        let effort = match self {
+            Self::ConfigInit(p) => p.provider.fields.supported_efforts.is_some(),
+            Self::ConfigApply(p) => p.ops.iter().any(|op| {
+                matches!(op, ConfigOperation::PutProvider { fields, .. } if fields.supported_efforts.is_some())
+            }),
+            Self::PrepareHandoff(p) => p.effort.is_some(),
+            Self::StartTurn(p) => p.effort.is_some(),
+            _ => false,
+        };
+        if effort && !ack.supports(TurnEffort) {
+            return Err(BridgeError::local("unsupported_command", "turn_effort required"));
+        }
         let official_auth = match self {
             Self::ConfigInit(p) => p.provider.fields.uses_official_auth(),
             Self::ConfigApply(p) => p.ops.iter().any(|op| {
@@ -527,6 +548,9 @@ impl Command {
             Self::MediaRead(params) => params.validate(),
             Self::MediaExport(params) => params.validate(),
             Self::MediaStat(params) => validate_profile_workspace(Some(&params.workspace), None),
+            Self::PrepareHandoff(p) if p.effort.as_ref().is_some_and(|v| !types::valid_turn_effort(&p.driver, v)) => {
+                Err(BridgeError::invalid("invalid handoff effort"))
+            }
             Self::StartTurn(params) => params.validate(ack.is_some_and(|ack| {
                 ack.supports(Capability::MediaOutput)
                     || self.may_use_video() && ack.supports_video_input()

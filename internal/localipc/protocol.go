@@ -15,6 +15,7 @@ const (
 	ProtocolMajor       = 1
 	ProtocolMinor       = 7
 	TurnSelection       = "turn_selection"
+	TurnEffort          = "turn_effort"
 	TurnRules           = "turn_rules"
 	TurnDeadline        = "turn_deadline"
 	HumanInteractions   = "human_interactions"
@@ -449,7 +450,7 @@ func (s *Server) handshake(wire frameConn, logsOnly bool) (HelloAck, error) {
 			return name == TurnSelection && ack.Minor < 1 || name == TurnRules && ack.Minor < 2 ||
 				name == TurnDeadline && ack.Minor < 3 || name == HumanInteractions && ack.Minor < 4 ||
 				name == TurnHandoff && ack.Minor < 5 || name == LatestRoot && ack.Minor < 6 ||
-				(name == RootView || name == ListRoots || name == RootHistory || name == ConfigCatalog || name == ConfigManage || name == ModelRules ||
+				(name == TurnEffort || name == RootView || name == ListRoots || name == RootHistory || name == ConfigCatalog || name == ConfigManage || name == ModelRules ||
 					inspectionMethod(name) || name == DiagnosticsLogs || name == TaskCancel || name == WorkspaceIndex || name == WorkspaceDiff || name == ModelFallbackNotice ||
 					name == TaskHistory || name == SessionManage || name == AgentProfilesRead || name == AgentProfilesManage ||
 					name == AgentProfilesUse || name == ProfileModelCandidates || name == WorkflowsRead || name == WorkflowsManage || name == WorkflowsUse ||
@@ -600,6 +601,7 @@ func (c *serverConn) dispatch(ctx context.Context, req Request) error {
 		workflowViewMethod(req.Method) && !slices.Contains(c.capabilities, WorkflowsView) ||
 		workflowControlMethod(req.Method) && !slices.Contains(c.capabilities, WorkflowsControl) ||
 		(req.Method == ProfilePreflight || turn.fields["profile_ref"] != nil) && !slices.Contains(c.capabilities, AgentProfilesUse) ||
+		turn.fields["effort"] != nil && !slices.Contains(c.capabilities, TurnEffort) ||
 		gatedStart && (!c.selection && turn.hasSelection() || turn.fields["handoff"] != nil && !c.handoff || turn.fields["timeout_ms"] != nil && !c.deadline) ||
 		req.Method == CancelTask && !slices.Contains(c.capabilities, TaskCancel) ||
 		sessionManageMethod(req.Method) && !slices.Contains(c.capabilities, SessionManage) ||
@@ -741,7 +743,7 @@ func (c *serverConn) dispatch(ctx context.Context, req Request) error {
 	}
 	raw, deferred := req.Params.(object)
 	if handoffQuery(req.Method) || req.Method == methodStartTurn && deferred {
-		if !c.handoff || req.Method == PrepareHandoff && !c.selection {
+		if !c.handoff || req.Method == PrepareHandoff && (!c.selection || raw["effort"] != nil && !slices.Contains(c.capabilities, TurnEffort)) {
 			c.reply(errorReply(req.RequestID, "unsupported_command"))
 			return nil
 		}
@@ -751,7 +753,7 @@ func (c *serverConn) dispatch(ctx context.Context, req Request) error {
 		}
 		req.Params = params
 	}
-	if lacksOfficialAuth(c.capabilities, req.Params) {
+	if lacksOfficialAuth(c.capabilities, req.Params) || lacksTurnEffort(c.capabilities, req.Params) {
 		c.reply(errorReply(req.RequestID, "unsupported_command"))
 		return nil
 	}
@@ -804,6 +806,9 @@ func (c *serverConn) dispatch(ctx context.Context, req Request) error {
 		}
 		c.readCommand(req.RequestID, func() (any, error) {
 			result, err := c.server.rootView.RootView(params)
+			if !slices.Contains(c.capabilities, TurnEffort) {
+				result.RootView.Effort, result.RootView.EffortLocked = "", nil
+			}
 			if err == nil && result.RootView.TreeID != params.TreeID {
 				return nil, CommandError("invalid_result")
 			}
@@ -1345,7 +1350,7 @@ func NewClient(conn net.Conn, hello Hello) (_ *Client, err error) {
 		// An older peer may echo the name as an opaque capability.
 		if f.Minor < 7 {
 			f.Capabilities = slices.DeleteFunc(f.Capabilities, func(name string) bool {
-				return inspectionMethod(name) || name == ModelRules || name == DiagnosticsLogs || name == TaskCancel || name == WorkspaceIndex || name == WorkspaceDiff || name == TaskHistory || name == SessionManage ||
+				return name == TurnEffort || inspectionMethod(name) || name == ModelRules || name == DiagnosticsLogs || name == TaskCancel || name == WorkspaceIndex || name == WorkspaceDiff || name == TaskHistory || name == SessionManage ||
 					name == AgentProfilesRead || name == AgentProfilesManage || name == AgentProfilesUse || name == ProfileModelCandidates ||
 					name == WorkflowsRead || name == WorkflowsManage || name == WorkflowsUse || name == WorkflowsRun || name == WorkflowsControl || name == WorkflowsView ||
 					name == WorkflowModelSelection || name == OfficialLocalAuth || name == ModelFallbackNotice || mediaCapabilityName(name)
@@ -1529,7 +1534,7 @@ func (c *Client) Send(id, method string, params any) error {
 		!slices.Contains(c.ack.Capabilities, WorkflowModelSelection) {
 		return Error{RequestID: id, Code: "unsupported_command"}
 	}
-	if lacksOfficialAuth(c.ack.Capabilities, params) {
+	if lacksOfficialAuth(c.ack.Capabilities, params) || lacksTurnEffort(c.ack.Capabilities, params) {
 		return Error{RequestID: id, Code: "unsupported_command"}
 	}
 	c.writeMu.Lock()
@@ -1635,6 +1640,9 @@ func (c *Client) Read() (Frame, error) {
 		switch f := frame.(type) {
 		case Result:
 			method, _ := c.privateRequests.LoadAndDelete(f.RequestID)
+			if lacksTurnEffort(c.ack.Capabilities, f.Value) {
+				return Error{RequestID: f.RequestID, Code: "protocol_error"}, nil
+			}
 			if want, ok := method.(interface{ matches(any) bool }); ok {
 				if !want.matches(f.Value) || containsVideo(f.Value) && !c.ack.SupportsVideoInput() {
 					return Error{RequestID: f.RequestID, Code: "protocol_error"}, nil

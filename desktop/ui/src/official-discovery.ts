@@ -12,6 +12,23 @@ export function canDiscover(ack: Negotiated | undefined) {
     && ack.capabilities.includes("official_local_auth") && ack.capabilities.includes("official_models_discover");
 }
 
+// A successful report replaces evidence only for the IDs being saved.
+// On failure or offline edits Core keeps the surviving keys of the original.
+export function discoveredEfforts(ack: Negotiated | undefined, report: OfficialModelsDiscoverReport | undefined,
+  ids: string[], saved: Record<string, string[]> = {}) {
+  if (!canDiscover(ack) || !ack?.capabilities.includes("turn_effort") || !report
+      || report.product === "antigravity" || (report.state !== "ok" && report.state !== "empty")) return;
+  const next = new Map<string, string[]>();
+  for (const model of report.models) {
+    if (ids.includes(model.id) && model.efforts?.length) next.set(model.id, model.efforts);
+  }
+  if (next.size === Object.keys(saved).length && Object.entries(saved).every(([id, levels]) => {
+    const values = next.get(id);
+    return values?.length === levels.length && levels.every((value, i) => value === values[i]);
+  })) return;
+  return Object.fromEntries(next);
+}
+
 export function localProduct(driver: string | undefined, mode?: string): OfficialModelsProduct | undefined {
   if (driver === "antigravity" && mode === undefined) return driver;
   if (mode === "local" && (driver === "codex" || driver === "claude" || driver === "antigravity")) return driver;

@@ -196,7 +196,7 @@ func assembleCore(configDir string, drivers driverRegistry, options startOptions
 	rand.Read(c.configKey[:])
 	c.inUse = make(map[*providerconfig.Snapshot]snapshotUse)
 	capabilities := []string{
-		"tree", localipc.TurnSelection, localipc.TurnRules, localipc.TurnDeadline, localipc.HumanInteractions, localipc.TurnHandoff,
+		"tree", localipc.TurnSelection, localipc.TurnEffort, localipc.TurnRules, localipc.TurnDeadline, localipc.HumanInteractions, localipc.TurnHandoff,
 		localipc.LatestRoot, localipc.RootView, localipc.ListRoots, localipc.RootHistory, localipc.ConfigCatalog, localipc.DiagnosticsLogs,
 		localipc.TaskCancel, localipc.WorkspaceIndex, localipc.TaskHistory, localipc.SessionManage,
 		localipc.AgentProfilesRead, localipc.AgentProfilesUse, localipc.ProfileModelCandidates,

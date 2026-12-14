@@ -86,6 +86,7 @@ export interface OptionsFields {
 }
 
 export interface HttpProviderFields {
+  supported_efforts?: Record<string, string[]>;
   type?: string;
   protocol?: string;
   options?: OptionsFields;
@@ -100,6 +101,7 @@ export interface HttpProviderFields {
 }
 
 export interface OfficialProviderFields {
+  supported_efforts?: Record<string, string[]>;
   driver?: OfficialDriver;
   auth_mode?: AuthMode;
   // Replace the local list of raw IDs. Omit to keep it or send [] to clear.
@@ -166,7 +168,7 @@ export interface OptionsView {
   headers?: Record<string, CredentialView>;
 }
 
-export type ProviderView = { id: string } & (
+export type ProviderView = { id: string; supported_efforts?: Record<string, string[]> } & (
   | {
       type?: string;
       protocol?: string;

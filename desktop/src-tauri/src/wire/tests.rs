@@ -19,6 +19,47 @@ fn event(payload: Value) -> Value {
 }
 
 #[test]
+fn turn_effort_requires_a_grant_and_exact_supported_levels() {
+    let mut ack = Negotiated {
+        major: 1,
+        minor: 7,
+        instance_id: INSTANCE.parse().unwrap(),
+        capabilities: vec![Capability::ConfigManage, Capability::TurnSelection],
+    };
+    let start = Command::StartTurn(serde_json::from_value(json!({
+        "workspace":"work","input":"hello","effort":"high"
+    })).unwrap());
+    let patch = |levels: Value| {
+        let data = json!({"expected_revision":"rev","ops":[{
+            "op":"put_provider","provider_id":"work",
+            "fields":{"driver":"claude","supported_efforts":{"vendor/m":levels}}
+        }]});
+        Command::ConfigApply(serde_json::from_str(&data.to_string()).unwrap())
+    };
+    let save = patch(json!(["low", "high"]));
+    for command in [&start, &save] {
+        assert_eq!(command.require_capabilities(&ack).unwrap_err().code, "unsupported_command");
+    }
+    ack.capabilities.push(Capability::TurnEffort);
+    for command in [&start, &save] {
+        command.require_capabilities(&ack).unwrap();
+        command.validate(Some(&ack)).unwrap();
+    }
+    for invalid in [json!(["low","low"]), json!(["minimal"]), json!([""])] {
+        assert!(patch(invalid).validate(Some(&ack)).is_err());
+    }
+    let config = json!({"state":"editable","main":"work/vendor/m","saved_revision":"r",
+        "runtime_revision":null,"restart_required":false,"active_file":"agent.json",
+        "provider":{"id":"work","driver":"codex","executable":"codex","model_ids":["vendor/m"],
+            "supported_efforts":{"vendor/m":["minimal","high"]}}});
+    let Frame::Result(_, reply) = parse(&json!({"kind":"result","request_id":"get","value":{"config":config}})).unwrap()
+    else { panic!("expected config") };
+    assert!(reply.contains_turn_effort());
+    let Reply::ConfigGet(view) = *reply else { panic!("expected config_get") };
+    assert_eq!(serde_json::to_value(view).unwrap(), config);
+}
+
+#[test]
 fn media_output_is_not_a_turn_parameter() {
     for (name, value) in [
         ("output_modality", json!("image")),
@@ -307,6 +348,7 @@ fn negotiated_capabilities_are_bounded_by_the_original_offer() {
             "task_cancel",
             "task_history",
             "tree",
+            "turn_effort",
             "turn_handoff",
             "turn_selection",
             "workflow_model_selection",

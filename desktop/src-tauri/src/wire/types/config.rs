@@ -190,6 +190,7 @@ config_object!(ProviderFields {} optional {
     auth_mode: AuthMode => "auth_mode",
     model_ids: Vec<String> => "model_ids",
     model_efforts: BTreeMap<String, String> => "model_efforts",
+    supported_efforts: BTreeMap<String, Vec<String>> => "supported_efforts",
     executable: String => "executable",
     acp_profile: String => "acp_profile",
     env: ProviderLocale => "env",
@@ -304,6 +305,7 @@ config_object!(ProviderView {
     auth_mode: AuthMode => "auth_mode",
     model_ids: Vec<String> => "model_ids",
     model_efforts: BTreeMap<String, String> => "model_efforts",
+    supported_efforts: BTreeMap<String, Vec<String>> => "supported_efforts",
     executable: String => "executable",
     acp_profile: String => "acp_profile",
     env: ProviderLocale => "env",
@@ -533,6 +535,32 @@ fn valid_raw_id(id: &str) -> bool {
         && !id.split('/').any(|part| part == "..")
 }
 
+pub(super) fn valid_levels(driver: &str, levels: &[String]) -> bool {
+    let mut seen = std::collections::HashSet::new();
+    matches!(driver, "native" | "codex" | "claude")
+        && levels.iter().all(|value| seen.insert(value) && super::valid_turn_effort(driver, value))
+}
+
+fn valid_supported_efforts(
+    driver: Option<OfficialDriver>,
+    ids: Option<&[String]>,
+    levels: Option<&BTreeMap<String, Vec<String>>>,
+    patch: bool,
+) -> bool {
+    let Some(levels) = levels else { return true };
+    let name = match driver {
+        None => "native",
+        Some(OfficialDriver::Codex) => "codex",
+        Some(OfficialDriver::Claude) => "claude",
+        _ => return false,
+    };
+    levels.iter().all(|(id, values)| {
+        valid_raw_id(id)
+            && (driver.is_none() || ids.map_or(patch, |ids| ids.contains(id)))
+            && valid_levels(name, values)
+    })
+}
+
 fn valid_official_models(
     driver: Option<OfficialDriver>,
     ids: Option<&[String]>,
@@ -587,6 +615,7 @@ impl ProviderFields {
             || self.options.is_some()
             || self.models.is_some();
         !(official && http)
+            && valid_supported_efforts(self.driver, self.model_ids.as_deref(), self.supported_efforts.as_ref(), patch)
             && valid_official_models(
                 self.driver,
                 self.model_ids.as_deref(),
@@ -718,6 +747,9 @@ impl ConfigDiagnostic {
 
 impl ProviderView {
     fn valid(&self) -> bool {
+        if !valid_supported_efforts(self.driver, self.model_ids.as_deref(), self.supported_efforts.as_ref(), false) {
+            return false;
+        }
         match (self.driver, &self.options) {
             (Some(driver), None) => {
                 self.provider_type.is_none()

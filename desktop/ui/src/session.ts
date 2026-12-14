@@ -74,6 +74,7 @@ export class ThreadSession {
 
   private observer?: Channel<ConnectionState>;
   private instance = "";
+  private effortAccess = false;
   private candidateAccess = false;
   private candidateHistory = false;
   private tree = "";
@@ -210,7 +211,9 @@ export class ThreadSession {
     const history = candidates && capabilities.includes("root_history");
     // A different projection cannot resume the old live tail or accept its
     // outstanding history reads, even when the Core instance has not changed.
-    const projectionChanged = candidates !== this.candidateAccess || history !== this.candidateHistory;
+    const effort = capabilities.includes("turn_effort");
+    const projectionChanged = candidates !== this.candidateAccess || history !== this.candidateHistory || effort !== this.effortAccess;
+    this.effortAccess = effort;
     this.candidateAccess = candidates;
     this.candidateHistory = history;
     if (changed || !this.hasIndex) this.projects = null;
@@ -419,7 +422,7 @@ export class ThreadSession {
         if (offset > 1n) throw new Error("订阅事件序号不连续。");
         if (offset === 1n) {
           let check: RootView | undefined;
-          if (projection.needsView(frame.event)) {
+          if (projection.needsView(frame.event, this.effortAccess)) {
             awaitingBridge = true;
             check = await root_view({ params: { tree_id: this.tree, workspace: this.workspace } });
             awaitingBridge = false;

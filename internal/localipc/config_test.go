@@ -86,6 +86,41 @@ func TestConfigCapabilitiesBeforeDecoding(t *testing.T) {
 	}
 }
 
+func TestTurnEffortCatalogRejectsMalformedChoices(t *testing.T) {
+	for _, field := range []string{`"efforts":null`, `"EFFORTS":["low"]`, `"efforts":["low","low"]`, `"efforts":["minimal"]`, `"efforts":[""]`} {
+		data := `{"kind":"result","request_id":"catalog","value":{"catalog":{"view":"saved","basis":"saved","main":"work/m","items":[{"provider_id":"work","driver":"claude","model":"work/m",` + field + `}]}}}`
+		if _, err := decodeFrame([]byte(data)); err == nil {
+			t.Fatalf("invalid catalog effort accepted: %s", field)
+		}
+	}
+}
+
+func TestSupportedEffortsRequireConfigManageAndTurnEffort(t *testing.T) {
+	host := &configTestHost{}
+	s := testServer(t, host, ConfigManage, TurnEffort)
+	for _, grant := range []string{ConfigManage, TurnEffort} {
+		peer, _ := startPeer(t, s, nil)
+		client, err := NewClient(peer, Hello{Major: 1, Minor: 7, Capabilities: []string{grant}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		fields := providerconfig.Fields{"supported_efforts": map[string][]string{"v/key": {"low"}}}
+		for method, params := range map[string]any{
+			ConfigInit:  &ConfigInitParams{ExpectedRevision: "rev", Main: "api/v/key", Provider: providerconfig.NewProvider{ID: "api", Fields: fields}},
+			ConfigApply: &ConfigApplyParams{ExpectedRevision: "rev", Ops: []providerconfig.Operation{{Op: "put_provider", ProviderID: "api", Fields: fields}}},
+		} {
+			if err := client.Send(method, method, params); err != (Error{RequestID: method, Code: "unsupported_command"}) {
+				t.Fatal(err)
+			}
+			writePeer(t, peer, mustEncode(t, Request{InstanceID: testInstance, RequestID: method, Method: method, Params: params}))
+			mustError(t, readPeer(t, peer), method, "unsupported_command")
+		}
+	}
+	if len(s.writes) != 0 || host.calls.Load() != 0 {
+		t.Fatal("unsupported writes reached the host or registered a receipt")
+	}
+}
+
 func TestConfigStrictShapesAndPrivateReceipts(t *testing.T) {
 	h := &configTestHost{}
 	s := testServer(t, h, ConfigCatalog, ConfigManage)

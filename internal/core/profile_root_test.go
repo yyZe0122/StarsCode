@@ -287,41 +287,51 @@ func TestProfileRootAdmissionBeforeFreezeAndOpen(t *testing.T) {
 }
 
 func TestProfileRootHandoffFollowsReceipt(t *testing.T) {
-	config, dir := configHome(t), t.TempDir()
-	writeSelectionConfig(t, config, `{"model":"test/start","roles":["reviewer"],
-		"provider":{"test":{"options":{"baseURL":"https://example.invalid"}}}}`)
+	f := newHandoffCase(t, nil)
+	config, dir := f.config, f.work
+	f.configFor(t, f.url, schedulerChat(1, 2, 12, 0), "test/vendor/native", true)
 	p := treeProfileTemplate(agentprofile.Star, "PRIVATE handoff profile")
-	p.Binding = agentprofile.Binding{Driver: driver.NativeID, Model: "test/start"}
-	p.Role, p.PermissionCeiling = "reviewer", []string{"file_write"}
+	p.Binding = agentprofile.Binding{Driver: driver.NativeID, Model: "test/vendor/native", Effort: "low"}
+	// Codex requires all three mutating effects. The frozen ceiling still denies delegation.
+	p.Role, p.PermissionCeiling = "reviewer", []string{"file_write", "shell", "mcp"}
 	ref := writeRootProfile(t, config, p)
-	target := &interactionDriver{calls: make(chan interactionInvocation, 1)}
-	c := startRegistryCore(t, config, startOptions{
-		log: session.NewMemoryTreeLog(),
-		factory: func(_ context.Context, _, dir string, _ agent.OpenOptions) (workspaceEngine, error) {
-			return profileRootEngine{&testEngine{dir: dir, store: session.NewMemory()}, make(chan agent.RunOptions, 1)}, nil
-		},
-		drivers: []driverAdapter{testAdapter("target", rootViewHandoffDriver{target})},
-		history: v2DriverRules{"target": {hostTasks: true, handoff: true}},
-	})
+	c, _, _ := f.open(t, f.log)
 	first, err := c.StartTurn(localipc.StartTurnParams{Workspace: dir, Input: "start", ProfileRef: &ref})
 	if err != nil {
 		t.Fatal(err)
 	}
 	waitTaskLease(t, c, first)
 	requireStatus(t, c, localipc.RunParams(first), completed)
+	view, err := c.RootView(localipc.RootViewParams{Workspace: dir, TreeID: first.TreeID})
+	if err != nil || view.RootView.Effort != "low" || view.RootView.EffortLocked == nil || !*view.RootView.EffortLocked {
+		t.Fatal("frozen role did not lock the root effort", err)
+	}
+	_, err = c.StartTurn(localipc.StartTurnParams{Workspace: dir, SessionID: &first.TreeID, Input: "reject", Effort: new("high")})
+	requireCode(t, err, "binding_mismatch")
 	if err := os.Remove(filepath.Join(config, "profiles", "profile-star.json")); err != nil {
 		t.Fatal(err)
 	}
-	to := localipc.PrepareHandoffParams{Workspace: dir, TreeID: first.TreeID, Driver: "target", Model: "test/next"}
+	to := localipc.PrepareHandoffParams{Workspace: dir, TreeID: first.TreeID, Driver: "codex", Model: "work/vendor/model"}
 	bad := to
 	bad.Mode = new("plan")
 	_, err = c.PrepareHandoff(bad)
 	requireCode(t, err, "binding_mismatch")
+	bad = to
+	bad.Effort = new("high")
+	_, err = c.PrepareHandoff(bad)
+	requireCode(t, err, "binding_mismatch")
 	var effective localipc.HandoffSelection
-	for i, apply := range []bool{false, true} {
+	for i, behavior := range []string{"handoff-lost-ack", "failed", ""} {
+		f.setBehavior(t, behavior)
+		apply := behavior != "handoff-lost-ack"
+		sourceDriver := driver.NativeID
+		if i == 2 {
+			// A failed turn after delivery still committed the new binding.
+			sourceDriver, to.Model = "codex", "work/vendor/other"
+		}
 		prepared, err := c.PrepareHandoff(to)
-		if err != nil || prepared.Source.Selection.Driver != driver.NativeID || prepared.Target.Role != p.Role ||
-			prepared.Target.Permission != uint8(driver.FileWrite) || bytes.Contains([]byte(prepared.Body), []byte("PRIVATE")) {
+		if err != nil || prepared.Source.Selection.Driver != sourceDriver || prepared.Target.Role != p.Role ||
+			prepared.Target.Permission != uint8(driver.MutatingEffects) || bytes.Contains([]byte(prepared.Body), []byte("PRIVATE")) {
 			t.Fatalf("wrong handoff preview: %v", err)
 		}
 		params := confirmedHandoff(to, prepared, "continue")
@@ -330,33 +340,34 @@ func TestProfileRootHandoffFollowsReceipt(t *testing.T) {
 		_, err = c.StartTurn(params)
 		requireCode(t, err, "invalid_handoff")
 		params.Handoff.Body = prepared.Body
-		if target.opened.Load() != int32(i) {
+		if countMethod(f.methods(t), "thread/start") != i {
 			t.Fatal("a preview or invalid confirmation opened the target")
 		}
 		run, err := c.StartTurn(params)
 		if err != nil {
 			t.Fatal(err)
 		}
-		call := <-target.calls
-		bundle := providerconfig.AgentsPreamble + providerconfig.ProfilePreambleSuffix + "\n\n### profile\n" + p.InitialPrompt
-		if err := call.opts.RulesApplied(fmt.Sprintf("%x", sha256.Sum256([]byte(bundle)))); err != nil {
-			t.Fatal(err)
-		}
 		want := failed
-		if apply {
-			if err := call.opts.HandoffApplied(call.opts.Handoff.SHA256()); err != nil {
-				t.Fatal(err)
-			}
+		if behavior == "" {
 			want = completed
 		}
-		call.finish <- struct{}{}
 		waitTaskLease(t, c, run)
+		bundle := providerconfig.AgentsPreamble + providerconfig.ProfilePreambleSuffix + "\n\n### profile\n" + p.InitialPrompt
+		rows := queryRules(t, c, run, 0)
+		var summary rulesRecord
+		if len(rows) != 1 || rows[0].State != driver.RulesApplied || json.Unmarshal(rows[0].Rules, &summary) != nil ||
+			summary.SHA256 != fmt.Sprintf("%x", sha256.Sum256([]byte(bundle))) {
+			t.Fatal("target did not acknowledge the frozen profile rules")
+		}
 		requireStatus(t, c, localipc.RunParams(run), want)
 		result, err := c.GetTurnHandoff(localipc.RunParams(run))
 		if err != nil || result.Handoff == nil {
 			t.Fatal("missing handoff history")
 		}
 		h := result.Handoff
+		if i == 2 && h.Source.Selection != effective {
+			t.Fatal("post-delivery failure rolled back the target")
+		}
 		effective = h.Effective.Selection
 		if !apply && h.Effective != prepared.Source || apply && effective != h.Target {
 			t.Fatal("the wrong backend became effective")
@@ -366,14 +377,13 @@ func TestProfileRootHandoffFollowsReceipt(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	(<-target.calls).finish <- struct{}{}
 	waitTaskLease(t, c, run)
 	requireStatus(t, c, localipc.RunParams(run), completed)
 	tree := c.tree(run.TreeID)
 	defer c.releaseTree(tree)
 	tree.mu.Lock()
 	defer tree.mu.Unlock()
-	if target.resumed.Load() != 1 || handoffSelection(tree.state.selection) != effective ||
+	if countMethod(f.methods(t), "thread/resume") != 1 || handoffSelection(tree.state.selection) != effective ||
 		tree.state.rootProfile != recordProfile(ref, p) || tree.state.firstRoot.Model != p.Binding.Model {
 		t.Fatal("resuming the confirmed target changed the frozen policy or backend")
 	}

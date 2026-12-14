@@ -78,6 +78,12 @@ func (c *Core) RootView(params localipc.RootViewParams) (localipc.RootViewResult
 		Selection: handoffSelection(state.selection),
 		TreeState: slices.Clone(view.TreeState), Pending: slices.Clone(view.Pending),
 	}
+	binding := state.rootEvidence()
+	snapshot.EffortLocked = new(state.rootProfile != (profileRecord{}) || state.workflow != nil)
+	snapshot.Effort = binding.TurnEffort
+	if binding.Candidate != nil {
+		snapshot.Effort = binding.Candidate.selected().Effort
+	}
 	if attempt, ok := state.handoffs[run]; ok {
 		snapshot.HandoffState = attempt.deliveryState(snapshot.State)
 	}

@@ -105,6 +105,7 @@ type StartTurnParams struct {
 	Driver      *string              `json:"driver,omitempty"`
 	Provider    *string              `json:"provider,omitempty"`
 	Model       *string              `json:"model,omitempty"`
+	Effort      *string              `json:"effort,omitempty"`
 	Mode        *string              `json:"mode,omitempty"`
 	Role        *string              `json:"role,omitempty"`
 	TimeoutMS   *int                 `json:"timeout_ms,omitempty"`
@@ -119,12 +120,12 @@ type StartTurnParams struct {
 }
 
 func (p StartTurnParams) hasSelection() bool {
-	return p.Driver != nil || p.Provider != nil || p.Model != nil || p.Mode != nil || p.Role != nil || p.ProfileRef != nil
+	return p.Driver != nil || p.Provider != nil || p.Model != nil || p.Mode != nil || p.Effort != nil || p.Role != nil || p.ProfileRef != nil
 }
 
 func (turn gatedTurnFields) hasSelection() bool {
 	o := turn.fields
-	return o["driver"] != nil || o["provider"] != nil || o["model"] != nil || o["mode"] != nil || o["role"] != nil || o["profile_ref"] != nil
+	return o["driver"] != nil || o["provider"] != nil || o["model"] != nil || o["mode"] != nil || o["effort"] != nil || o["role"] != nil || o["profile_ref"] != nil
 }
 
 func parseTurnFields(raw json.RawMessage) (object, error) {
@@ -343,7 +344,7 @@ func decodeRequest(o object, mode requestParamsMode, frameBytes int) (Frame, err
 	if req.Method == methodStartTurn {
 		params, err = parseTurnFields(raw)
 		media := hasAttachments(params)
-		if params["profile_ref"] != nil || media {
+		if params["profile_ref"] != nil || media || params["effort"] != nil {
 			if params["profile_ref"] != nil && frameBytes > MaxPayloadBytes {
 				err = ErrFrameSize
 			} else if media && (err != nil || !pairedSurrogates(raw)) {
@@ -428,11 +429,14 @@ func decodeParams(method string, o object, raw json.RawMessage) (any, error) {
 		err := o.decode(map[string]any{"workspace": &p.Workspace, "input": &p.Input},
 			map[string]any{
 				"session_id": &p.SessionID, "driver": &p.Driver, "provider": &p.Provider,
-				"model": &p.Model, "mode": &p.Mode, "role": &p.Role, "timeout_ms": &p.TimeoutMS,
+				"model": &p.Model, "mode": &p.Mode, "effort": &p.Effort, "role": &p.Role, "timeout_ms": &p.TimeoutMS,
 				"handoff": &p.Handoff, "profile_ref": &p.ProfileRef,
 			})
 		if err != nil {
 			return nil, err
+		}
+		if p.Effort != nil && !pairedSurrogates(o["effort"]) {
+			return nil, errFrameUTF8
 		}
 		return p, p.ValidateTimeout()
 	case methodApproval:

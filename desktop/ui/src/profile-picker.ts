@@ -50,7 +50,7 @@ export function createProfilePicker(session: ThreadSession, panel: HTMLElement, 
     const negotiated = profileAck(session);
     const draft = currentDraft();
     const selected = draft.profile;
-    if (!negotiated || active || trigger.hidden || trigger.disabled || choices.some(key => draft.edits[key])) return;
+    if (!negotiated || active || trigger.hidden || trigger.disabled || draft.effort || choices.some(key => draft.edits[key])) return;
     const ack = negotiated;
 
     const dialog = element("dialog", "", "profile-picker");
@@ -86,7 +86,7 @@ export function createProfilePicker(session: ThreadSession, panel: HTMLElement, 
     const valid = () => dialog.open && connection === session.connection && ack === profileAck(session)
       && workspace === session.workspace && generation === session.generation && !session.selectedTree
       && draft === currentDraft() && draft.profile === selected && !draft.sending && draft.unresolvedAt === undefined
-      && !choices.some(key => draft.edits[key]);
+      && !draft.effort && !choices.some(key => draft.edits[key]);
     function dismiss() {
       active = undefined;
       dialog.close();

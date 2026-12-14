@@ -55,7 +55,7 @@ func (c *Core) PrepareHandoff(params localipc.PrepareHandoffParams) (localipc.Pr
 	if state.active != "" {
 		return result, errRunUnresolved
 	}
-	target := localipc.StartTurnParams{Workspace: path, Driver: &params.Driver, Model: &params.Model, Provider: params.Provider, Mode: params.Mode,
+	target := localipc.StartTurnParams{Workspace: path, Driver: &params.Driver, Model: &params.Model, Provider: params.Provider, Mode: params.Mode, Effort: params.Effort,
 		NoProfileCandidates: params.NoProfileCandidates, NoAntigravity: params.NoAntigravity}
 	snapshot, err := c.acquireBoundSnapshot(state, target, nil, true)
 	if err != nil {
@@ -181,6 +181,9 @@ func (r handoffRecord) forBinding(scope officialScope, b sessionBinding) handoff
 			b.Compact.Model, b.Compact.CatalogKey, b.Compact.Identity, b.Compact.AuthFields)
 		if b.Candidate != nil {
 			r.ConfirmationSHA256 = bindingHash(r.ConfirmationSHA256, b.Candidate.selected().Effort)
+		}
+		if b.TurnEffort != "" {
+			r.ConfirmationSHA256 = bindingHash(r.ConfirmationSHA256, "turn_effort", b.TurnEffort, fmt.Sprint(b.ExplicitEffort))
 		}
 		if d := b.Drawing; d.Allowed {
 			t := d.Dedicated

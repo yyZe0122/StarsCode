@@ -21,6 +21,7 @@ export async function catalog(view: CatalogView, cursor?: string) {
 export async function catalogModel(view: CatalogView, current: () => boolean, ref?: string, restart = true): Promise<TurnModel | undefined> {
   let cursor: string | undefined;
   let first: CatalogPage["basis"] | undefined;
+  let manual: TurnModel | undefined;
   try {
     do {
       const page = await catalog(view, cursor);
@@ -30,10 +31,15 @@ export async function catalogModel(view: CatalogView, current: () => boolean, re
       const model = ref ?? page.main;
       if (!model) return;
       const provider = model.split("/", 1)[0];
-      const item = page.items.find(row => row.model === model || row.manual && row.provider_id === provider);
-      if (item) return { model, driver: item.driver, provider: item.provider_id, basis: page.basis };
+      const item = page.items.find(row => row.model === model);
+      if (item) return { model, driver: item.driver, provider: item.provider_id, basis: page.basis,
+        ...(item.efforts && { efforts: item.efforts }) };
+      // A manual instance may also list explicit models on a later page.
+      const fallback = page.items.find(row => row.manual && row.provider_id === provider);
+      if (fallback) manual = { model, driver: fallback.driver, provider, basis: page.basis };
       cursor = page.next_cursor;
     } while (cursor);
+    return manual;
   } catch (error) {
     if (restart && current() && (error as BridgeError)?.code === "config_conflict") return catalogModel(view, current, ref, false);
     throw error;
@@ -41,6 +47,7 @@ export async function catalogModel(view: CatalogView, current: () => boolean, re
 }
 
 export interface TurnModel {
+  efforts?: string[];
   model: string;
   driver: string;
   provider: string;

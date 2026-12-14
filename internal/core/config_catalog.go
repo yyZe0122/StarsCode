@@ -82,6 +82,11 @@ func (c *Core) ConfigCatalog(p localipc.ConfigCatalogParams) (result localipc.Co
 				Name: inst.Models[key], Capabilities: c.catalogCapabilities(data, inst, key)}
 			if key != "" {
 				item.Model = inst.ID + "/" + key
+				for _, level := range inst.Efforts[key] {
+					if (candidateStep{Driver: inst.Driver, Model: item.Model, Effort: level}).valid() {
+						item.Efforts = append(item.Efforts, level)
+					}
+				}
 			}
 			encoded, _ := json.Marshal(item)
 			if len(encoded)+1 > budget {

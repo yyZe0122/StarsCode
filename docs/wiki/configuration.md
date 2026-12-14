@@ -301,7 +301,7 @@ HTTP 条目必填 `options` 对象并在其中提供 `baseURL`。`type: "claude"
 - Codex 和 Claude Code 只接受 `model_ids` 已添加的原始 ID。Claude Code 可声明 `low`、`medium`、`high`、`xhigh`、`max`。Codex 还可声明 `none`、`minimal`、`ultra`、`persistent`。只填该模型确实支持的子集。删除目录键时相应档位也会移除。
 - `reasoningEffort` 和 `model_efforts` 是偏好，不能推出其他可用强度。没有清单或列表为空时，普通根轮与[普通子任务](tools.md#普通任务分派)只能继承。角色候选使用自己的[绑定与强度](#新建与编辑角色)，工作流按节点冻结。Antigravity CLI 的强度变体仍使用原始模型 ID。
 
-在桌面端使用本机登录的 Codex 或 Claude Code 查询目录，成功获取模型列表后，保存时可随已添加的 ID 写入已报告的档位。需要 `config_manage`、`official_local_auth`、`official_models_discover` 和 `turn_effort`。查询失败或离线编辑时保留未移除键的原有清单。查询本身不写入。[官方目录保存](../../desktop/ui/src/official-discovery.ts)
+在桌面端使用本机登录的 Codex 或 Claude Code 查询目录，成功获取模型列表后，保存时可随已添加的 ID 写入已报告的档位。需要 `config_manage`、`official_local_auth`、`official_models_discover` 和 `turn_effort`。查询本身不写入。查询失败或离线编辑时，同一来源保留仍在目录中的模型档位。更换驱动、官方程序或登录范围会清除原来源的档位，保存时可同时写入新来源的清单。[官方目录保存](../../desktop/ui/src/official-discovery.ts)
 
 [普通对话](installation.md#选择下一轮模型)可在发送前为这一次选档。没有显式选择时用模型设置或后端默认，下一轮重新按此规则处理。已绑定角色、群星节点和续接的子任务不接受这种覆盖。
 

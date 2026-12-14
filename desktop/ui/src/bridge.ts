@@ -241,11 +241,12 @@ function startAllowed(ack: Wire.Negotiated, params: ReservedParams) {
   if (!("input" in params) || "workflow_ref" in params) return false;
   const has = (cap: Wire.Capability) => ack.capabilities.includes(cap);
   if (params.driver === "antigravity" && !has("official_local_auth")) return false;
+  if (params.effort && !has("turn_effort")) return false;
   if (params.attachments && !has("media_attachments")) return false;
   if (params.handoff && (!has("turn_selection") || !has("turn_handoff"))) return false;
   if (params.profile_ref) return has("agent_profiles_use") && has("turn_selection");
   return requiresTurnTicket(ack, params) && (has("turn_selection")
-    || !["driver", "model", "provider", "mode", "role"].some(key => key in params));
+    || !["driver", "model", "provider", "mode", "role", "effort"].some(key => key in params));
 }
 
 // Rust checks the canonical save digest. Keep the ticket until the WebView
@@ -387,6 +388,15 @@ function providerFieldsAllowed(ack: Wire.Negotiated, fields: Wire.ProviderFields
   const catalog = "model_ids" in fields || "model_efforts" in fields;
   if ((fields.driver === "antigravity" || "auth_mode" in fields || catalog)
     && !ack.capabilities.includes("official_local_auth")) return false;
+  if ("supported_efforts" in fields) {
+    const levels = fields.supported_efforts;
+    if (!ack.capabilities.includes("turn_effort") || !levels || typeof levels !== "object" || Array.isArray(levels)
+        || fields.driver === "acp" || fields.driver === "antigravity"
+        || Object.entries(levels).some(([id, values]) => !validOfficialModelId(id)
+          || fields.model_ids && !fields.model_ids.includes(id)
+          || !Array.isArray(values) || new Set(values).size !== values.length
+          || !values.every(value => typeof value === "string" && !!value && value === value.trim()))) return false;
+  }
   if (!catalog) return true;
   if ((!patch && !fields.driver) || "type" in fields || "protocol" in fields || "options" in fields || "models" in fields) return false;
   const ids = fields.model_ids;
@@ -1108,6 +1118,8 @@ export async function start_turn(
   const { params } = write;
   if (!params || typeof params !== "object" || "prepare" in write || "ticket" in write
       || !write.ack || typeof write.current !== "function" || !write.current()) throw notSubmitted;
+  if ("effort" in params && (!write.ack.capabilities.includes("turn_effort")
+    || !write.ack.capabilities.includes("turn_selection") || params.profile_ref || !params.effort)) throw notSubmitted;
   if (params.driver === "antigravity" && (!write.ack.capabilities.includes("official_local_auth")
     || !write.ack.capabilities.includes("turn_selection") || params.handoff || params.attachments)) throw notSubmitted;
   if (requiresTurnTicket(write.ack, params)) {

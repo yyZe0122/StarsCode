@@ -167,11 +167,23 @@ func mergeFields(dst, patch Fields, kind string) {
 	if kind == "provider" && patch["model_efforts"] == nil && (patch["model_ids"] != nil || patch["driver"] != nil) {
 		retainModelEfforts(dst, patch)
 	}
-	if kind == "provider" && patch["supported_efforts"] == nil && (patch["model_ids"] != nil || patch["driver"] != nil) {
-		ids := modelIDs(patch["model_ids"])
-		if efforts, ok := dst["supported_efforts"].(Fields); ok {
+	if kind == "provider" && patch["supported_efforts"] == nil && dst["supported_efforts"] != nil {
+		// Discovery belongs to the program and login scope that supplied it.
+		// A replacement source can publish its own list in this same edit.
+		for _, key := range []string{"driver", "executable", "auth_mode"} {
+			before, _ := dst[key].(string)
+			if key == "auth_mode" && before == "" {
+				before = "isolated" // default for both Codex and Claude
+			}
+			if value, changed := patch[key]; changed && value != before {
+				delete(dst, "supported_efforts")
+				break
+			}
+		}
+		if ids := modelIDs(patch["model_ids"]); ids != nil {
+			efforts, _ := dst["supported_efforts"].(Fields)
 			for key := range efforts {
-				if ids != nil && !slices.Contains(ids, key) {
+				if !slices.Contains(ids, key) {
 					delete(efforts, key)
 				}
 			}

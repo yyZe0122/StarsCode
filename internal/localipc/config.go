@@ -86,6 +86,7 @@ type CatalogItem struct {
 	Driver       string              `json:"driver"`
 	Model        string              `json:"model,omitempty"`
 	Name         string              `json:"name,omitempty"`
+	Efforts      []string            `json:"efforts,omitempty"`
 	Manual       bool                `json:"manual"`
 	Capabilities CatalogCapabilities `json:"capabilities"`
 }
@@ -209,6 +210,40 @@ func (h HelloAck) SupportsAntigravity() bool {
 	return h.supportsTurnSelection() && h.supportsConfig(OfficialLocalAuth)
 }
 
+func (p StartTurnParams) usesTurnEffort() bool      { return p.Effort != nil }
+func (p PrepareHandoffParams) usesTurnEffort() bool { return p.Effort != nil }
+
+func (p ConfigInitParams) usesTurnEffort() bool {
+	_, set := p.Provider.Fields["supported_efforts"]
+	return set
+}
+
+func (p ConfigApplyParams) usesTurnEffort() bool {
+	return slices.ContainsFunc(p.Ops, func(op providerconfig.Operation) bool {
+		_, set := op.Fields["supported_efforts"]
+		return set
+	})
+}
+
+// Enforce the extra capability on requests (including frozen retries) and
+// reject unsolicited fields on replies. Base command capabilities still apply.
+func lacksTurnEffort(capabilities []string, params any) bool {
+	if slices.Contains(capabilities, TurnEffort) {
+		return false
+	}
+	switch p := params.(type) {
+	case interface{ usesTurnEffort() bool }:
+		return p.usesTurnEffort()
+	case ConfigCatalogResult:
+		return slices.ContainsFunc(p.Catalog.Items, func(item CatalogItem) bool { return item.Efforts != nil })
+	case ConfigGetResult:
+		return p.Config.Provider != nil && p.Config.Provider.SupportedEfforts != nil
+	case RootViewResult:
+		return p.RootView.Effort != "" || p.RootView.EffortLocked != nil
+	}
+	return false
+}
+
 func lacksOfficialAuth(capabilities []string, params any) bool {
 	if p, ok := params.(interface{ usesModelEfforts() bool }); ok && p.usesModelEfforts() {
 		return !allowsInspection(capabilities, OfficialModelsDiscover)
@@ -230,15 +265,32 @@ func (c *serverConn) dispatchConfig(req Request, capability string) error {
 	if capability == ModelRules {
 		return c.dispatchModelRule(req, params)
 	}
-	if lacksOfficialAuth(c.capabilities, params) {
+	if lacksOfficialAuth(c.capabilities, params) || lacksTurnEffort(c.capabilities, params) {
 		c.reply(errorReply(req.RequestID, "unsupported_command"))
 		return nil
 	}
 	switch p := params.(type) {
 	case ConfigCatalogParams:
-		c.readCommand(req.RequestID, func() (any, error) { return c.server.catalog.ConfigCatalog(p) })
+		c.readCommand(req.RequestID, func() (any, error) {
+			r, err := c.server.catalog.ConfigCatalog(p)
+			if lacksTurnEffort(c.capabilities, r) {
+				r.Catalog.Items = slices.Clone(r.Catalog.Items)
+				for i := range r.Catalog.Items {
+					r.Catalog.Items[i].Efforts = nil
+				}
+			}
+			return r, err
+		})
 	case ConfigGetParams:
-		c.readCommand(req.RequestID, func() (any, error) { return c.server.manage.ConfigGet(p) })
+		c.readCommand(req.RequestID, func() (any, error) {
+			r, err := c.server.manage.ConfigGet(p)
+			if lacksTurnEffort(c.capabilities, r) {
+				provider := *r.Config.Provider
+				provider.SupportedEfforts = nil
+				r.Config.Provider = &provider
+			}
+			return r, err
+		})
 	default:
 		req.Params = params
 		r, code := c.server.registerWrite(req)
@@ -333,7 +385,8 @@ func decodeConfigParams(method string, raw json.RawMessage) (any, error) {
 			}
 			_, listed := op.Fields["model_ids"]
 			_, efforts := op.Fields["model_efforts"]
-			if (listed || efforts) && (op.Op != "put_provider" || !op.Fields.ValidProviderModelIDs(true)) {
+			_, supported := op.Fields["supported_efforts"]
+			if (listed || efforts || supported) && (op.Op != "put_provider" || !op.Fields.ValidProviderModelIDs(true)) {
 				return nil, errConfigParams
 			}
 		}
@@ -430,6 +483,22 @@ func decodeConfigResult(o object, frameBytes int) (any, error) {
 		if (p.View != "saved" || p.Basis != "saved") && (p.View != "running" || p.Basis != "running" && p.Basis != "prospective") || p.Items == nil {
 			return nil, errConfigParams
 		}
+		for _, item := range p.Items {
+			if item.Efforts == nil {
+				continue
+			}
+			if item.Model == "" || (item.Driver != driver.NativeID && item.Driver != providerconfig.CodexDriver && item.Driver != providerconfig.ClaudeDriver) {
+				return nil, errConfigParams
+			}
+			seen := make(map[string]bool, len(item.Efforts))
+			for _, level := range item.Efforts {
+				if level == "" || seen[level] || !strings.HasPrefix(item.Model, item.ProviderID+"/") ||
+					!(CandidateStep{Driver: item.Driver, Model: item.Model, Effort: level}).validTarget(false) {
+					return nil, errConfigParams
+				}
+				seen[level] = true
+			}
+		}
 		return r, nil
 	}
 	var r ConfigGetResult
@@ -446,6 +515,17 @@ func strictConfigResult(raw []byte, value any) error {
 	var fields providerconfig.Fields
 	if json.Unmarshal(raw, &fields) != nil || !pairedSurrogates(raw) {
 		return errConfigParams
+	}
+	if _, ok := value.(*CatalogPage); ok {
+		items, _ := fields["items"].([]any)
+		for _, item := range items {
+			row, _ := item.(providerconfig.Fields)
+			for name, levels := range row {
+				if strings.EqualFold(name, "efforts") && (name != "efforts" || levels == nil) {
+					return errConfigParams
+				}
+			}
+		}
 	}
 	if _, ok := value.(*ConfigView); ok {
 		provider, _ := fields["provider"].(providerconfig.Fields)

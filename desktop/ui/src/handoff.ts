@@ -127,11 +127,12 @@ export function createHandoff(session: ThreadSession, inputField: HTMLTextAreaEl
     const ack = negotiated();
     const revision = draft.revision;
     const edits = { ...draft.edits };
+    const effort = draft.effort;
     // Every new event replaces the projection view. An edit also has a new
     // identity, even if the user changes a field back to its original value.
     page.valid = () => valid() && session.root === root && session.caughtUp && !draft.attachment && !session.deleteBlocked
       && negotiated() === ack && !!ack?.capabilities.includes("turn_selection") && !draft.sending && draft.unresolvedAt === undefined
-      && draft.revision === revision
+      && draft.revision === revision && draft.effort === effort && prepare.effort === effort?.value
       && draft.edits.input === edits.input && draft.edits.input?.value === input && choices.every((key) => draft.edits[key] === edits[key]);
 
     const info = element("div");
@@ -149,6 +150,7 @@ export function createHandoff(session: ThreadSession, inputField: HTMLTextAreaEl
     const confirm = element("button", "确认交接并发送", "primary");
     actions.append(refresh, confirm);
     card.append(element("p", `工作区 ${prepare.workspace}\n树 ID ${root.tree_id}\n上一轮 ID ${root.run_id}`),
+      ...(ack?.capabilities.includes("turn_effort") ? [element("p", "目标强度 · " + (prepare.effort ?? "模型默认"))] : []),
       info, label, status, element("h3", "下一轮任务"), element("p", input, "sent"),
       element("p", "确认后将在目标后端新建会话，发送以上交接正文和任务。"), actions);
 

@@ -31,6 +31,7 @@ export interface ProfileChoice {
 
 export interface Draft {
   edits: Partial<Record<Field, { value: string }>>;
+  effort?: { driver: string; model: string; value: string };
   profile?: ProfileChoice;
   attachment?: MediaDraft;
   revision?: number;
@@ -110,7 +111,7 @@ export function nextTurn(session: ThreadSession, draft: Draft, profiled: boolean
   if (attachment && !/\P{White_Space}/u.test(params.input)) params.input = "";
   if (profile) {
     if (!currentProfile(session, profile)) return "恒星选择已失效，请重新核对并选用，或清除恒星。";
-    if (choices.some(key => edits[key])) return "恒星模板与手动选择不能同时使用，请先清除选择。";
+    if (draft.effort || choices.some(key => edits[key])) return "恒星模板与手动选择不能同时使用，请先清除选择。";
     if (profile.driver === "antigravity") {
       const error = antigravityProblem(connection.negotiated);
       if (error) return error;
@@ -158,6 +159,17 @@ export function nextTurn(session: ThreadSession, draft: Draft, profiled: boolean
     }
   }
   const ref = params.model ?? source?.model;
+  if (draft.effort) {
+    const { capabilities } = connection.negotiated;
+    if (!capabilities.includes("turn_effort") || !capabilities.includes("turn_selection") || !capabilities.includes("config_catalog")) {
+      return "缺少强度权限，请重连或恢复默认。";
+    }
+    if (profiled || selectedTree && root?.effort_locked !== false) return "强度已锁定或未核实，请恢复默认。";
+    if (driver !== draft.effort.driver || ref !== draft.effort.model) return "目标模型已变化，草稿已保留。请重新选择强度。";
+    params.driver = driver;
+    params.model = ref;
+    params.effort = draft.effort.value;
+  }
   if (params.provider && (params.provider.trim() !== params.provider
     || (ref && params.provider !== ref.split("/", 1)[0]))) {
     return "提供方须与完整模型引用的前缀一致。";
@@ -181,6 +193,7 @@ export function nextTurn(session: ThreadSession, draft: Draft, profiled: boolean
     const prepare: HandoffRequest["prepare"] = { workspace, tree_id: selectedTree, driver, model: params.model };
     if (params.provider) prepare.provider = params.provider;
     if (params.mode) prepare.mode = params.mode;
+    if (params.effort) prepare.effort = params.effort;
     return { input: params.input, prepare };
   }
   return params;

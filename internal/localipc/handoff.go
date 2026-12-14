@@ -19,6 +19,7 @@ type PrepareHandoffParams struct {
 	Model     string  `json:"model"`
 	Provider  *string `json:"provider,omitempty"`
 	Mode      *string `json:"mode,omitempty"`
+	Effort    *string `json:"effort,omitempty"`
 	Body      *string `json:"body,omitempty"`
 
 	NoProfileCandidates bool `json:"-"`
@@ -85,8 +86,11 @@ func decodePrepareHandoff(o object) (PrepareHandoffParams, error) {
 	var p PrepareHandoffParams
 	var body *unicodeText
 	if err := o.decode(map[string]any{"workspace": &p.Workspace, "tree_id": &p.TreeID, "driver": &p.Driver, "model": &p.Model},
-		map[string]any{"provider": &p.Provider, "mode": &p.Mode, "body": &body}); err != nil {
+		map[string]any{"provider": &p.Provider, "mode": &p.Mode, "effort": &p.Effort, "body": &body}); err != nil {
 		return p, err
+	}
+	if p.Effort != nil && !pairedSurrogates(o["effort"]) {
+		return p, errFrameUTF8
 	}
 	if body != nil {
 		p.Body = new(string(*body))

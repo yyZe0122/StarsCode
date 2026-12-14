@@ -56,6 +56,7 @@ export type Capability =
   | "task_history"
   | "tree"
   | "turn_handoff"
+  | "turn_effort"
   | "turn_selection"
   | "workflow_model_selection"
   | "workflows_control"
@@ -202,6 +203,8 @@ export interface RootReply {
 }
 
 export interface RootView extends RunParams {
+  effort?: string;
+  effort_locked?: boolean;
   start_seq: Sequence;
   head_seq: Sequence;
   state: RunState;
@@ -357,6 +360,7 @@ export type CatalogPage = {
 );
 
 export interface CatalogItem {
+  efforts?: string[];
   provider_id: string;
   driver: string;
   model?: string;
@@ -490,6 +494,7 @@ export interface WorkflowStartParams extends WorkflowStart {
 }
 
 export interface StartTurnParams {
+  effort?: string;
   workspace: string;
   input: string;
   profile_ref?: ProfileRef;
@@ -544,6 +549,7 @@ export type InteractionDetail = RunParams & {
 );
 
 export interface PrepareHandoffParams extends RootViewParams {
+  effort?: string;
   driver: string;
   model: string;
   provider?: string;

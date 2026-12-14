@@ -67,8 +67,9 @@ export class ThreadProjection {
     return children.length && children.length === row.children.length ? children : null;
   }
 
-  needsView(event: TreeEvent): boolean {
+  needsView(event: TreeEvent, effort: boolean): boolean {
     if (this.ahead) return false;
+    if (effort && (event.type === "run.started" || event.type === "handoff.applied")) return true;
     const row = event.payload as RecordData;
     if (event.type === "candidate.switched") return row.task_id === this.view.tree_id;
     if (event.type === "handoff.applied") return !this.target;
@@ -85,8 +86,9 @@ export class ThreadProjection {
 
   apply(event: TreeEvent, check?: RootView) {
     if (check) {
-      if (check.tree_id !== this.view.tree_id || check.run_id !== this.view.run_id
-        || check.start_seq !== this.view.start_seq
+      const starting = event.type === "run.started";
+      if (check.tree_id !== this.view.tree_id || check.run_id !== (starting ? (event.payload as RecordData).run_id : this.view.run_id)
+        || check.start_seq !== (starting ? event.seq : this.view.start_seq)
         || BigInt(check.head_seq) < BigInt(event.seq)) throw new Error("任务状态已变化，正在重新打开线程。");
       this.ahead = check;
     }
@@ -103,9 +105,17 @@ export class ThreadProjection {
       if (target?.reason === "selected" && (target.driver !== this.ahead.selection.driver
         || target.model !== this.ahead.selection.model)) throw new Error("根任务候选与生效模型不符。");
       this.view.tree_state = this.ahead.tree_state;
+      this.syncEffort(this.ahead);
       this.view.pending = this.ahead.pending;
       this.ahead = null;
     }
+  }
+
+  private syncEffort(view: RootView) {
+    if (view.effort) this.view.effort = view.effort;
+    else delete this.view.effort;
+    if (view.effort_locked !== undefined) this.view.effort_locked = view.effort_locked;
+    else delete this.view.effort_locked;
   }
 
   private candidate(event: TreeEvent, row: RecordData) {
@@ -152,7 +162,10 @@ export class ThreadProjection {
         this.target = row.selection;
         this.view.selection = row.handoff.source.selection;
         this.view.handoff_state = "pending";
+        this.syncEffort(root);
       } else {
+        if (this.ahead && this.ahead.selection.model === row.selection.model
+            && this.ahead.selection.driver === row.selection.driver) this.syncEffort(this.ahead);
         delete this.target;
       }
       return;
@@ -166,6 +179,7 @@ export class ThreadProjection {
           // The public switch payload has no binding. Keep the original run,
           // admission and cursor, even when the view already covers later events.
           root.selection = this.ahead.selection;
+          this.syncEffort(this.ahead);
         }
         break;
       case "run.finished":
@@ -180,6 +194,7 @@ export class ThreadProjection {
           || (!this.target && this.ahead?.handoff_state !== "applied")) throw new Error("交接回执与当前轮次不符。");
         root.selection = this.target ?? this.ahead!.selection;
         root.handoff_state = "applied";
+        if (this.ahead) this.syncEffort(this.ahead);
         break;
       case "task.admitted": {
         const prior = root.tree_state.find((node) => node.task_id === task_id);

@@ -1,5 +1,5 @@
 import { officialProducts, officialPrograms, presets } from "./model-presets";
-import { canDiscover, localProduct, officialDiscovery } from "./official-discovery";
+import { canDiscover, discoveredEfforts, localProduct, officialDiscovery } from "./official-discovery";
 import { officialSetup } from "./official-setup";
 import { setupModels, validSecret } from "./setup-models";
 import { element } from "./turn";
@@ -365,6 +365,7 @@ export function createFirstSetup(form: HTMLFormElement, connection: () => Negoti
     const effort = models.effort();
     if (effort && !canDiscover(connection())) return invalid(models.modelInput(), "本次连接无法保存推理强度，请重新连接或清除偏好。");
     const current = live.result();
+    const supported = segment && list && discoveredEfforts(connection(), current, [segment]);
     if (effort && current?.state === "ok" && !current.models.some(m => m.id === segment && m.efforts?.includes(effort))) {
       return invalid(models.modelInput(), "当前程序未列出这个档位，请重新选择推理强度或沿用官方设置。");
     }
@@ -378,6 +379,7 @@ export function createFirstSetup(form: HTMLFormElement, connection: () => Negoti
     }
     return { driver, executable, ...auth, ...(driver === "acp" ? { acp_profile: "kimi-code" as const } : {}),
       ...(segment && list ? { model_ids: [segment] } : {}),
+      ...(supported ? { supported_efforts: supported } : {}),
       ...(effort ? { model_efforts: { [segment]: effort } } : {}),
       ...(Object.keys(env).length ? { env } : {}) };
   }

@@ -473,7 +473,7 @@ async fn handoff_preview_and_confirmation_use_typed_requests() {
     let fixture = Fixture::new();
     let bridge = fixture.bridge();
     let mut server = fixture.server(true);
-    connected(&bridge, &mut server, &["turn_selection", "turn_handoff"]).await;
+    connected(&bridge, &mut server, &["turn_selection", "turn_handoff", "turn_effort"]).await;
     let commands = async {
         assert!(bridge.get_turn_handoff(target()).await.unwrap().is_none());
         let draft = bridge
@@ -482,6 +482,7 @@ async fn handoff_preview_and_confirmation_use_typed_requests() {
                 tree_id: TREE.parse().unwrap(),
                 driver: "native".into(),
                 model: "test/chat".into(),
+                effort: Some("high".into()),
                 provider: None,
                 mode: None,
                 body: Some("中文摘要".into()),
@@ -492,6 +493,7 @@ async fn handoff_preview_and_confirmation_use_typed_requests() {
         turn.session_id = Some(TREE.parse().unwrap());
         turn.driver = Some("native".into());
         turn.model = Some("test/chat".into());
+        turn.effort = Some("high".into());
         turn.handoff = Some(HandoffConfirmation {
             confirmed: false,
             base_seq: draft.base_seq,
@@ -517,6 +519,7 @@ async fn handoff_preview_and_confirmation_use_typed_requests() {
             let preview = read_json(&mut server).await;
             assert_eq!(preview["method"], "prepare_handoff");
             assert_eq!(preview["params"]["body"], "中文摘要");
+            assert_eq!(preview["params"]["effort"], "high");
             let selection = root_view_value(5)["root_view"]["selection"].clone();
             let sha = "a".repeat(64);
             send(&mut server, result(&preview["request_id"], json!({
@@ -525,6 +528,7 @@ async fn handoff_preview_and_confirmation_use_typed_requests() {
         }))).await;
             let start = read_json(&mut server).await;
             assert_eq!(start["method"], "start_turn");
+            assert_eq!(start["params"]["effort"], preview["params"]["effort"]);
             assert_eq!(
                 start["params"]["handoff"],
                 json!({

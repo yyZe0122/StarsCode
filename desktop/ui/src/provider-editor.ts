@@ -1,6 +1,6 @@
 import { firstTurnHint, invalid, officialLogin, pathError, requestPaths, validBaseURL, validOfficialId, validProgram } from "./first-setup";
 import { acpProducts, officialProducts, officialPrograms } from "./model-presets";
-import { localProduct, officialDiscovery } from "./official-discovery";
+import { discoveredEfforts, localProduct, officialDiscovery } from "./official-discovery";
 import { officialRows } from "./official-list";
 import { element } from "./turn";
 import type {
@@ -254,6 +254,10 @@ function officialFields(root: HTMLElement, provider: ProviderView, connection: (
     if (program.value !== program.defaultValue || fields.driver) {
       if (!validProgram(driver, program.value)) return invalid(program, "请按当前后端填写程序名或绝对路径，不能包含 .. 路径段。");
       if (program.value !== program.defaultValue) fields.executable = program.value;
+    }
+    if ((fields.driver || fields.executable || fields.auth_mode) && provider.model_ids?.length) {
+      const supported = discoveredEfforts(connection(), live?.result(), provider.model_ids);
+      if (supported) fields.supported_efforts = supported;
     }
     const selected = driver === "acp" ? profile.value as keyof typeof acpProducts | "" : "";
     if (selected !== (provider?.acp_profile ?? "")) fields.acp_profile = selected;

@@ -57,6 +57,14 @@ fn sensitive(value: &str) -> bool {
     })
 }
 
+pub(in crate::wire) fn turn_effort(driver: &str, value: &str) -> bool {
+    valid_effort(driver, value)
+        && !value.contains(['\\', '{', '}'])
+        && !value.contains(":/")
+        && !value.chars().any(char::is_control)
+        && !sensitive(value)
+}
+
 impl CandidateStep {
     fn valid_target(&self, child: bool) -> bool {
         let driver = self.driver.as_str();
@@ -64,11 +72,7 @@ impl CandidateStep {
             || !child && matches!(driver, "acp" | "antigravity"))
             && valid_model(&self.model)
             && !sensitive(&self.model)
-            && (self.effort.is_empty() || valid_effort(driver, &self.effort)
-                && !self.effort.contains(['\\', '{', '}'])
-                && !self.effort.contains(":/")
-                && !self.effort.chars().any(char::is_control)
-                && !sensitive(&self.effort))
+            && (self.effort.is_empty() || turn_effort(driver, &self.effort))
     }
 
     fn rejected(&self) -> bool {

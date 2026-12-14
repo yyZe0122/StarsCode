@@ -560,6 +560,7 @@ async fn recover_real_approval(executable: &Path, pair: &FixtureCorePair) {
                 session_id: None,
                 provider: None,
                 model: None,
+                effort: None,
                 mode: None,
                 role: None,
                 handoff: None,

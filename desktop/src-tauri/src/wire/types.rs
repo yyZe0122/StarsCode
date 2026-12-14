@@ -259,6 +259,7 @@ pub enum Capability {
     TaskCancel,
     TaskHistory,
     Tree,
+    TurnEffort,
     TurnHandoff,
     TurnSelection,
     WorkflowModelSelection,
@@ -304,6 +305,7 @@ impl Capability {
         Self::TaskCancel,
         Self::TaskHistory,
         Self::Tree,
+        Self::TurnEffort,
         Self::TurnHandoff,
         Self::TurnSelection,
         Self::WorkflowModelSelection,
@@ -349,6 +351,7 @@ impl Capability {
             Self::TaskCancel => "task_cancel",
             Self::TaskHistory => "task_history",
             Self::Tree => "tree",
+            Self::TurnEffort => "turn_effort",
             Self::TurnHandoff => "turn_handoff",
             Self::TurnSelection => "turn_selection",
             Self::WorkflowModelSelection => "workflow_model_selection",
@@ -463,6 +466,7 @@ macro_rules! wire_object {
 
 mod candidate;
 pub use candidate::{CandidateNotice, CandidateStep};
+pub(super) use candidate::turn_effort as valid_turn_effort;
 mod config;
 pub use config::*;
 mod history;
@@ -685,6 +689,8 @@ profiles::profile_object!(
     StartTurnParams {
         workspace: String,
         input: String,
+        #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+        effort: Option<String>,
         #[serde(
             default,
             deserialize_with = "present",
@@ -743,11 +749,17 @@ impl StartTurnParams {
         self.driver.is_some()
             || self.provider.is_some()
             || self.model.is_some()
+            || self.effort.is_some()
             || self.mode.is_some()
             || self.role.is_some()
     }
 
     pub(super) fn validate(&self, media: bool) -> BridgeResult<()> {
+        if self.effort.as_ref().is_some_and(|value| {
+            !valid_turn_effort(self.driver.as_deref().unwrap_or("native"), value)
+        }) {
+            return Err(BridgeError::invalid("invalid turn effort"));
+        }
         if media || self.attachments.is_some() {
             self.validate_media_turn()?;
         }
@@ -838,6 +850,8 @@ wire_object!(
 
 wire_object!(
     pub struct PrepareHandoffParams {
+        #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+        effort: Option<String>,
         workspace: String,
         tree_id: CoreId,
         driver: String,
@@ -1022,6 +1036,8 @@ wire_object!(
             skip_serializing_if = "Option::is_none"
         )]
         name: Option<String>,
+        #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+        efforts: Option<Vec<String>>,
         manual: bool,
         capabilities: CatalogCapabilities,
     }
@@ -1115,6 +1131,10 @@ wire_object!(
             skip_serializing_if = "Option::is_none"
         )]
         handoff_state: Option<HandoffState>,
+        #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+        effort: Option<String>,
+        #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+        effort_locked: Option<bool>,
         tree_state: Vec<TreeNode>,
         pending: Vec<Pending>,
         root_reply: RootReply,
@@ -1474,6 +1494,11 @@ impl CatalogPage {
                     provider == item.provider_id && !model.is_empty()
                 })
             });
+            if item.efforts.as_ref().is_some_and(|levels| {
+                item.model.is_none() || !config::valid_levels(&item.driver, levels)
+            }) {
+                return Err(BridgeError::protocol("invalid catalog efforts"));
+            }
             if item.provider_id.is_empty() || item.driver.is_empty() || !model_valid {
                 return Err(BridgeError::protocol("invalid catalog item"));
             }
@@ -1496,6 +1521,9 @@ impl RootView {
             return Err(BridgeError::protocol("invalid root view state or bounds"));
         }
         self.selection.validate_root_binding()?;
+        if self.effort.as_ref().is_some_and(|value| !valid_turn_effort(&self.selection.driver, value)) {
+            return Err(BridgeError::protocol("invalid root effort"));
+        }
         let mut nodes = HashMap::new();
         for node in &self.tree_state {
             let parent_valid = if node.task_id == self.tree_id.as_str() {

@@ -363,7 +363,7 @@ func checkRequestParams(method string, params any) error {
 		})
 	case PrepareHandoff:
 		return checkTypedRequestParams(params, func(p PrepareHandoffParams) error {
-			for _, value := range []*string{p.Provider, p.Mode, p.Body} {
+			for _, value := range []*string{p.Provider, p.Mode, p.Effort, p.Body} {
 				if value != nil && !utf8.ValidString(*value) {
 					return errFrameUTF8
 				}
@@ -389,7 +389,7 @@ func checkRequestParams(method string, params any) error {
 			if err := p.ValidateTimeout(); err != nil {
 				return err
 			}
-			for _, value := range []*string{p.SessionID, p.Driver, p.Provider, p.Model, p.Mode, p.Role} {
+			for _, value := range []*string{p.SessionID, p.Driver, p.Provider, p.Model, p.Mode, p.Role, p.Effort} {
 				if value != nil && !utf8.ValidString(*value) {
 					return errFrameUTF8
 				}
