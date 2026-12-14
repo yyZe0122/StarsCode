@@ -376,7 +376,10 @@ func (c *Core) admitLocked(t *turnTree, r *turn, parent ParentRef, work driver.T
 	if err != nil {
 		return none, selectionFailure(err)
 	}
-	if owner.adapter.kind != inProcessDriver && (!s.rulesReady(parent.TaskID) || !s.taskTools(parent.TaskID).TaskRegistered) {
+	// Only official threads have a frozen host-tool registration. Native
+	// checks depth and the parent's effective permission in childPolicy.
+	if owner.adapter.kind != inProcessDriver && !s.rulesReady(parent.TaskID) ||
+		owner.adapter.kind == officialDriver && !s.taskTools(parent.TaskID).TaskRegistered {
 		return none, selectionFailure(driver.PermissionUnsupported)
 	}
 	req, deadline := work.Spec, work.Deadline
