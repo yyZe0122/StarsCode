@@ -28,7 +28,7 @@ interface Page {
   cursor: Cursor;
   first: Sequence;
   last: Sequence;
-  rows: HTMLElement;
+  page: TaskHistoryPage;
   candidates: ReturnType<typeof candidateRows>;
 }
 
@@ -41,7 +41,7 @@ function matches(page: TaskHistoryPage, params: TaskHistoryParams, call?: Invoca
 }
 
 export function createTaskHistory(session: ThreadSession): () => void {
-  const dialog = document.querySelector<HTMLDialogElement>("#task-panel")!;
+  const card = document.querySelector<HTMLDetailsElement>("#task-card")!;
   const inspector = document.getElementById("inspector")!;
   const title = inspector.querySelector("h2")!;
   const tasks = document.getElementById("tasks")!;
@@ -74,6 +74,8 @@ export function createTaskHistory(session: ThreadSession): () => void {
   let location: Location;
   const parents: Location[] = [];
   const pages: Page[] = [];
+  const inputs = new Map<string, HTMLElement>();
+  const open = new Set<string>();
   let busy = false;
   let earlier = false;
   let later = false;
@@ -85,7 +87,7 @@ export function createTaskHistory(session: ThreadSession): () => void {
   }
 
   function current() {
-    return dialog.open && snapshot !== undefined
+    return card.open && snapshot !== undefined
       && snapshot.connection === session.connection && snapshot.generation === session.generation
       && snapshot.base.workspace === session.workspace && snapshot.base.tree_id === session.selectedTree && available();
   }
@@ -97,20 +99,24 @@ export function createTaskHistory(session: ThreadSession): () => void {
     const restore = trigger.isConnected && snapshot.generation === session.generation;
     snapshot = undefined;
     parents.length = pages.length = 0;
+    inputs.clear();
+    open.clear();
     viewport.replaceChildren();
     ids.replaceChildren();
     history.hidden = true;
     inspector.classList.remove("reading-history");
     title.textContent = "任务树";
     inspector.scrollTop = restore ? scrollTop : 0;
-    if (inside && dialog.open) {
-      const target = restore && available() ? trigger : document.getElementById("close-inspector")!;
+    if (inside && card.open) {
+      const target = restore && available() ? trigger : card.querySelector("summary")!;
       target.focus();
     }
   }
 
   function show(next: Location) {
     location = next;
+    inputs.clear();
+    open.clear();
     pages.length = 0;
     earlier = later = false;
     viewport.replaceChildren();
@@ -146,21 +152,29 @@ export function createTaskHistory(session: ThreadSession): () => void {
     const top = viewport.getBoundingClientRect().top;
     // A continuation heading can disappear when the preceding page arrives.
     return Array.from(viewport.querySelectorAll<HTMLElement>("[data-seq]"))
-      .find(node => node.getBoundingClientRect().bottom > top);
+      .find(node => {
+        if (node.matches(".output-body, details[open]") && node.querySelector("[data-seq]")) {
+          const summary = node.querySelector("summary");
+          return summary && summary.getBoundingClientRect().bottom > top;
+        }
+        return node.getBoundingClientRect().bottom > top;
+      });
   }
 
   function resize(change: () => void, prepend = false) {
     const node = anchor();
     const before = node ? offset(node) : 0;
     change();
-    if (node?.isConnected) viewport.scrollTop += offset(node) - before;
+    const target = node && (node.isConnected ? node : viewport.querySelector<HTMLElement>(`[data-seq="${node.dataset.seq}"]`));
+    if (target) viewport.scrollTop += offset(target) - before;
     else viewport.scrollTop = prepend ? viewport.scrollHeight : 0;
   }
 
   // A trail retains only the clicked link and the original request cursor,
   // never parent pages, expanded input text or live task references.
   function visit(call: Invocation, trigger: HTMLButtonElement) {
-    const { cursor } = pages.find(page => page.rows.contains(trigger))!;
+    const seq = BigInt(trigger.closest<HTMLElement>("[data-seq]")!.dataset.seq!);
+    const { cursor } = pages.find(page => BigInt(page.first) <= seq && seq <= BigInt(page.last))!;
     const bookmark = { cursor, link: trigger.dataset.link!, offset: offset(trigger) };
     if (call.task_id === location.task_id) {
       show({ task_id: call.task_id, call, list: bookmark });
@@ -174,8 +188,10 @@ export function createTaskHistory(session: ThreadSession): () => void {
     const first = page.next_before_seq!;
     const last = page.next_after_seq!;
     const prepend = direction === "older";
-    const evict = pages.length === 3 ? pages[prepend ? 2 : 0].rows : undefined;
-    if (evict && evict.contains(anchor() ?? null) && !evict.contains(requested ?? null)) {
+    const evict = pages.length === 3 ? pages[prepend ? 2 : 0] : undefined;
+    const evicted = (node?: HTMLElement) => node && evict && BigInt(node.dataset.seq!) >= BigInt(evict.first)
+      && BigInt(node.dataset.seq!) <= BigInt(evict.last);
+    if (evicted(anchor()) && !evicted(requested)) {
       return "阅读位置已变，请重新翻页。";
     }
     const candidates = candidateRows(page.records);
@@ -183,7 +199,7 @@ export function createTaskHistory(session: ThreadSession): () => void {
       const prior = pages.flatMap(p => p.candidates);
       checkCandidatePages(prepend ? first : pages[0].first, prepend ? candidates.concat(prior) : prior.concat(candidates));
     }
-    const rows = taskRows(snapshot!.base.workspace, page, current, resize, visit);
+    const rows = element("div", "", "task-pages");
     // Returning to a parent can start from a previously read interior page.
     if (direction === "first") {
       earlier = first !== "1";
@@ -192,9 +208,20 @@ export function createTaskHistory(session: ThreadSession): () => void {
     if (cursor && "after_seq" in cursor) later = page.has_more;
     else earlier = page.has_more;
     resize(() => {
+      const focus = document.activeElement;
+      const focused = focus instanceof HTMLElement && viewport.contains(focus) && focus !== viewport ? focus : undefined;
+      const seq = focused?.closest<HTMLElement>("[data-seq]")?.dataset.seq;
+      const offsets = new Map<string, number>();
+      viewport.querySelectorAll("pre").forEach(pre => {
+        if (pre.scrollLeft) offsets.set(pre.dataset.anchor!, pre.scrollLeft);
+      });
+      viewport.querySelectorAll<HTMLDetailsElement>("details[data-seq]").forEach(fold => {
+        const remember = (id: string) => fold.open ? open.add(id) : open.delete(id);
+        remember(fold.dataset.seq!);
+        fold.querySelectorAll<HTMLElement>("[data-seq]").forEach(item => remember(item.dataset.seq!));
+      });
       if (evict) {
-        if (evict.contains(document.activeElement)) viewport.focus({ preventScroll: true });
-        evict.remove();
+        for (const row of evict.page.records) inputs.delete(row.seq);
         if (prepend) {
           pages.pop();
           later = true;
@@ -203,21 +230,27 @@ export function createTaskHistory(session: ThreadSession): () => void {
           earlier = true;
         }
       }
-      const entry = { first, last, cursor, rows, candidates };
-      if (prepend) {
-        pages.unshift(entry);
-        viewport.prepend(rows);
-      } else {
-        pages.push(entry);
-        viewport.append(rows);
-      }
-      let previous = "";
-      viewport.querySelectorAll<HTMLElement>("[data-invocation]").forEach(node => {
-        const duplicate = previous === node.dataset.invocation;
-        if (duplicate && node.contains(document.activeElement)) viewport.focus({ preventScroll: true });
-        node.hidden = duplicate;
-        previous = node.dataset.invocation!;
+      const entry = { first, last, cursor, page, candidates };
+      if (prepend) pages.unshift(entry);
+      else pages.push(entry);
+      const joined = { ...page, records: pages.flatMap(item => item.page.records) };
+      rows.append(taskRows(snapshot!.base.workspace, joined, current, resize, visit, inputs));
+      viewport.replaceChildren(rows);
+      rows.querySelectorAll<HTMLDetailsElement>("details[data-seq]").forEach(fold => {
+        fold.open = open.has(fold.dataset.seq!) || Array.from(fold.querySelectorAll<HTMLElement>("[data-seq]"))
+          .some(item => open.has(item.dataset.seq!));
       });
+      let restore: HTMLElement | undefined;
+      rows.querySelectorAll("pre").forEach(pre => {
+        const key = pre.dataset.anchor!;
+        if (offsets.has(key)) pre.scrollLeft = offsets.get(key)!;
+        if (key && key === focused?.dataset.anchor) restore = pre;
+      });
+      if (focused) {
+        if (focused.dataset.link) restore = rows.querySelector<HTMLElement>(`[data-link="${focused.dataset.link}"]`) ?? undefined;
+        else if (!restore && seq) restore = rows.querySelector<HTMLElement>(`[data-seq="${seq}"]`)?.closest("details")?.querySelector("summary") ?? undefined;
+        (restore ?? viewport).focus({ preventScroll: true });
+      }
     }, prepend);
     if (direction === "first") {
       const mark = location.resume;
@@ -265,7 +298,7 @@ export function createTaskHistory(session: ThreadSession): () => void {
 
   tasks.addEventListener("click", event => {
     const trigger = (event.target as Element).closest<HTMLButtonElement>(".task-history-open");
-    if (!trigger || !available()) return;
+    if (!trigger || !card.open || !available()) return;
     const { connection, generation, workspace, root } = session;
     const { tree_id, head_seq } = root!;
     snapshot = { connection, generation, base: { workspace, tree_id, head_seq }, trigger, scrollTop: inspector.scrollTop };
@@ -273,6 +306,7 @@ export function createTaskHistory(session: ThreadSession): () => void {
     title.textContent = "任务历史 · 只读";
     history.hidden = false;
     show({ task_id: trigger.dataset.taskId! });
+    history.scrollIntoView({ block: "nearest" });
   });
   tree.onclick = leave;
   parent.onclick = () => show(parents.pop()!);
@@ -289,7 +323,7 @@ export function createTaskHistory(session: ThreadSession): () => void {
       newer.click();
     }
   };
-  dialog.addEventListener("close", () => { if (!dialog.open) leave(); });
+  card.addEventListener("toggle", () => { if (!card.open) leave(); });
 
   return () => {
     tasks.classList.toggle("history-enabled", available());

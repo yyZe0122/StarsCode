@@ -8,7 +8,7 @@ import type { ApprovalDecision, BridgeError, InteractionDetail, Pending, RootVie
 import "./interactions.css";
 
 type Answer = { decision: ApprovalDecision } | { answer: string };
-type QuestionDraft = { tree: string; text: string; selected: number[] };
+type QuestionDraft = { tree: string; text: string; selected: number[]; lineage: string };
 
 function element<K extends keyof HTMLElementTagNameMap>(tag: K, text = "", className = "") {
   const node = document.createElement(tag);
@@ -81,7 +81,9 @@ function fields(detail: InteractionDetail, submit: (response: Answer) => void,
   }
 
   content.append(element("p", detail.question, "interaction-text"));
-  const draft = drafts.get(key);
+  const lineage = detail.lineage.map(entry => entry.task_id + "/" + entry.admission_seq).join(">");
+  const saved = drafts.get(key);
+  const draft = saved?.lineage === lineage ? saved : undefined;
   const options = detail.options ?? [];
   const choices = options.map((text, index) => {
     const input = element("input");
@@ -115,7 +117,7 @@ function fields(detail: InteractionDetail, submit: (response: Answer) => void,
   }
   group.oninput = () => {
     const selected = choices.flatMap((option, index) => option.checked ? [index] : []);
-    if (input.value || selected.length) drafts.set(key, { tree: detail.tree_id, text: input.value, selected });
+    if (input.value || selected.length) drafts.set(key, { tree: detail.tree_id, text: input.value, selected, lineage });
     else drafts.delete(key);
     validate();
   };
@@ -138,18 +140,15 @@ interface Card {
   status: HTMLParagraphElement;
   retry: HTMLButtonElement;
   detail?: InteractionDetail;
-  gate?: WorkflowSnapshot;
   submitted?: boolean;
   expired?: boolean;
 }
 
 export function createInteractions(session: ThreadSession, viewer: MediaViewer) {
   const panel = document.getElementById("pending-view")!;
-  const dialog = panel.closest("dialog")!;
   const banner = document.getElementById("pending")!;
   const trigger = document.querySelector<HTMLButtonElement>("#inspect-pending")!;
   const count = document.querySelector("#pending-count")!;
-  const badge = document.getElementById("pending-total")!;
   const summary = document.getElementById("pending-summary")!;
   const hint = document.getElementById("pending-reason")!;
   const items = document.querySelector<HTMLElement>("#items")!;
@@ -162,7 +161,7 @@ export function createInteractions(session: ThreadSession, viewer: MediaViewer) 
   const learned = new Map<string, Sequence>();
   // Writes can outlive the view that dispatched them, including an A → B → A switch.
   const sending = new Set<string>();
-  const reminders = new Map<HTMLElement, string>();
+  const reminders = new Map<HTMLElement, { tree: string; workspace: string }>();
   let generation = -1;
   let instance = "";
   let run: string | undefined;
@@ -174,15 +173,18 @@ export function createInteractions(session: ThreadSession, viewer: MediaViewer) 
   let displayed: InteractionDetail | undefined;
   let connectionAtLoad = session.connection;
   const pictures = element("div");
-  // Progress can also show verified media, never a second approval form.
-  const drawerImages = element("div");
-  document.getElementById("workflow-gate")!.append(drawerImages);
+  trigger.onclick = () => {
+    const target = active?.toggle ?? items.querySelector<HTMLButtonElement>("li > button:enabled");
+    if (target && !target.disabled && !active && items.childElementCount === 1) return target.click();
+    const focus = !target || target.disabled ? panel : target;
+    focus.focus({ preventScroll: true });
+    focus.scrollIntoView({ block: "center" });
+  };
 
   function clearImages() {
     displayed = undefined;
     pictures.remove();
     pictures.replaceChildren();
-    drawerImages.replaceChildren();
     viewer.update();
   }
 
@@ -190,7 +192,7 @@ export function createInteractions(session: ThreadSession, viewer: MediaViewer) 
     const card = active;
     const detail = card?.detail;
     const { connection } = session;
-    const source = workflow ?? card?.gate;
+    const source = workflow;
     if (!card || !current(card) || detail?.kind !== "approval" || (!detail.media && !source) || readOnlyReason()
       || session.deleteBlocked || connection.status !== "connected" || connection !== connectionAtLoad
       || card.submitted || sending.has(card.key)) {
@@ -207,10 +209,8 @@ export function createInteractions(session: ThreadSession, viewer: MediaViewer) 
     }
     if (!media.length) return;
     displayed = detail;
-    const gate = workflow?.state.in_flight && workflow.nodes.get(workflow.state.in_flight);
     for (const { ref, label, generated } of media) {
       pictures.append(viewer.row(ref, label, generated, ack));
-      if (gate && gate.interaction_id === detail.id) drawerImages.append(viewer.row(ref, label, generated, ack));
     }
     if (!source && media.some(item => !videoMime(item.ref.mime))
         && ack.capabilities.includes("workflows_view") && ack.capabilities.includes("media_export")) {
@@ -221,10 +221,17 @@ export function createInteractions(session: ThreadSession, viewer: MediaViewer) 
 
   function progress(view: WorkflowSnapshot | undefined) {
     if (view === workflow) return;
-    const previous = workflow ?? active?.gate;
+    const previous = workflow;
     workflow = view;
-    if (view) for (const card of cards.values()) delete card.gate;
     clearImages();
+    // A lost lease retires every ordinary pending item in that run, even
+    // when our first graph snapshot already carried the resolution request.
+    if (view?.pending?.kind === "lost_run" && view.workspace === session.workspace
+      && view.tree_id === session.selectedTree && view.instance_id === instance && view.pending.run_id === run) {
+      for (const card of cards.values()) if (!card.expired) expire(card);
+      render();
+      return;
+    }
     // A graph delta may retire a gate before its ordinary tree event arrives.
     const old = previous?.state.in_flight && previous.nodes.get(previous.state.in_flight);
     const next = view?.state.in_flight && view.nodes.get(view.state.in_flight);
@@ -258,13 +265,22 @@ export function createInteractions(session: ThreadSession, viewer: MediaViewer) 
   }
 
   function valid(card: Card, detail: InteractionDetail) {
-    return matches(session.root!, card.item, detail, new Map([...learned, ...session.admission]));
+    if (!matches(session.root!, card.item, detail, new Map([...learned, ...session.admission]))) return false;
+    const view = workflow;
+    if (!view || view.workspace !== session.workspace || view.tree_id !== detail.tree_id
+      || view.instance_id !== instance || BigInt(view.state_seq) < BigInt(detail.id)) return true;
+    if (view.pending?.kind === "lost_run" && view.pending.run_id === detail.run_id) return false;
+    const gate = view.state.in_flight && view.nodes.get(view.state.in_flight);
+    if (!gate || gate.interaction_id !== detail.id) return true;
+    return detail.kind === "approval" && !view.pending && gate.status === "waiting"
+      && view.state.run_id === detail.run_id && gate.run_id === detail.run_id
+      && gate.task_id === detail.task_id && gate.admission_seq === detail.lineage[0].admission_seq
+      && view.graph.nodes.some(n => n.node_id === gate.node_id && n.kind === "human_gate");
   }
 
   function expire(card: Card) {
     card.expired = true;
     drafts.delete(card.key);
-    delete card.gate;
     if (displayed && displayed === card.detail) clearImages();
     if (card.row.contains(document.activeElement)) {
       const next = card.row.nextElementSibling ?? card.row.previousElementSibling;
@@ -274,7 +290,7 @@ export function createInteractions(session: ThreadSession, viewer: MediaViewer) 
     if (active === card) active = query = undefined;
   }
 
-  function unknown(detail: InteractionDetail, error: unknown) {
+  function unknown(detail: InteractionDetail, workspace: string, core: string, error: unknown) {
     const note = element("div", "", "interaction-receipt");
     const dismiss = element("button", "已核实，关闭提示");
     dismiss.onclick = () => {
@@ -289,19 +305,27 @@ export function createInteractions(session: ThreadSession, viewer: MediaViewer) 
     note.tabIndex = 0;
     note.append(element("p", `${kind} #${detail.id} 应答结果未知。请核实待项，切勿重复提交。
 ${describe(error)}
-树 ${detail.tree_id} · 轮次 ${detail.run_id} · 任务 ${detail.task_id}`), dismiss);
-    reminders.set(note, detail.tree_id);
+实例 ${core} · 树 ${detail.tree_id} · 轮次 ${detail.run_id} · 任务 ${detail.task_id}`), dismiss);
+    reminders.set(note, { tree: detail.tree_id, workspace });
     receipts.append(note);
   }
 
   async function submit(card: Card, detail: InteractionDetail, response: Answer) {
-    if (!dialog.open || panel.hidden || active !== card || card.detail !== detail || !current(card) || readOnlyReason()
+    if (panel.hidden || active !== card || card.detail !== detail || !current(card) || readOnlyReason()
+      || session.connection !== connectionAtLoad
       || card.submitted || sending.has(card.key)) return;
-    if (!valid(card, detail)) {
+    const { workspace, connection } = session;
+    if (connection.status !== "connected") return;
+    if (!valid(card, detail) || (detail.kind === "approval" && !gateMedia(detail, workspace, connection.negotiated, workflow))) {
       invalidate(card, "任务路径或准入序号已变化，请重新核实。");
       return;
     }
     const { tree_id, task_id, id } = detail;
+    // The same pending item can be mounted again while its receipt is in flight.
+    const mounted = () => {
+      const node = cards.get(card.key);
+      return node && current(node) ? node : undefined;
+    };
     sending.add(card.key);
     card.toggle.focus({ preventScroll: true });
     card.status.textContent = "正在提交应答…";
@@ -313,17 +337,20 @@ ${describe(error)}
         await answer_question({ params: { tree_id, task_id, question_id: id, answer: response.answer } });
         drafts.delete(card.key);
       }
-      if (current(card)) {
-        card.submitted = true;
-        card.status.textContent = "已提交，等待 Core 更新。";
+      const target = mounted();
+      if (target) {
+        target.submitted = true;
+        target.retry.hidden = true;
+        target.status.textContent = "已提交，等待 Core 更新。";
       }
     } catch (error) {
       const code = (error as BridgeError)?.code;
-      if (code === "run_unresolved") unknown(detail, error);
-      if (!current(card)) return;
-      if (code === "interaction_not_pending") expire(card);
-      else if (code === "run_unresolved") invalidate(card, `应答结果未知，请重新核实。\n${describe(error)}`);
-      else card.status.textContent = describe(error);
+      if (code === "run_unresolved" && !session.isRemoved(tree_id)) unknown(detail, workspace, connection.negotiated.instance_id, error);
+      const target = mounted();
+      if (!target) return;
+      if (code === "interaction_not_pending") expire(target);
+      else if (code === "run_unresolved") invalidate(target, `应答结果未知，请重新核实。\n${describe(error)}`);
+      else target.status.textContent = describe(error);
     } finally {
       sending.delete(card.key);
       render();
@@ -377,19 +404,17 @@ ${describe(error)}
       if (!card.detail) void load(card);
     }
     card.toggle.focus({ preventScroll: true });
-    card.row.scrollIntoView({ block: "nearest" });
+    card.toggle.scrollIntoView({ block: "center" });
   }
 
   function approval(view: WorkflowSnapshot, id: string) {
-    if (view.workspace !== session.workspace || view.instance_id !== instance || view.state.run_id !== run) return;
+    if (view !== workflow || view.workspace !== session.workspace || view.tree_id !== session.selectedTree
+      || view.instance_id !== instance || view.state.run_id !== run) return;
     const card = Array.from(cards.values()).find(({ item }) => item.kind === "approval"
       && item.task_id === view.tree_id && item.id === id);
     if (!card || !current(card) || readOnlyReason() || card.submitted || sending.has(card.key)) return;
     return () => {
-      // Closing progress retires its stream. Keep the verified source only
-      // for this gate, so its media still gets checked against the graph.
-      card.gate = view;
-      clearImages();
+      if (workflow !== view || !current(card) || readOnlyReason()) return;
       expand(card);
       syncImages();
     };
@@ -431,7 +456,9 @@ ${describe(error)}
   }
 
   function render() {
-    for (const [note, tree] of reminders) note.hidden = tree !== session.selectedTree;
+    for (const [note, target] of reminders) {
+      note.hidden = target.tree !== session.selectedTree || target.workspace !== session.workspace;
+    }
     const total = items.childElementCount;
     let approvals = 0;
     for (const card of cards.values()) {
@@ -441,11 +468,9 @@ ${describe(error)}
     const breakdown = kinds.filter(Boolean).join("、");
     const label = `${total} · 当前轮 ${breakdown}`;
     if (!total && document.activeElement === trigger) document.getElementById("inspect")!.focus();
-    banner.hidden = !total;
+    panel.hidden = banner.hidden = !total;
     if (count.textContent !== label) count.textContent = label;
-    badge.textContent = String(total);
-    badge.classList.toggle("has-items", total > 0);
-    summary.textContent = breakdown || "当前轮暂无待处理的审批或问题。";
+    summary.textContent = `当前轮 · ${breakdown} · ${run ?? ""}`;
     if (readOnly) {
       if (items.contains(document.activeElement)) panel.focus({ preventScroll: true });
       active = query = undefined;
@@ -484,9 +509,10 @@ ${describe(error)}
       connectionAtLoad = connection;
       query = undefined;
       for (const card of cards.values()) {
-        delete card.gate;
-        if (card.detail?.kind === "approval" || active === card && !card.detail) {
-          invalidate(card, "连接已变化，请重新核实。");
+        if (card.detail || active === card) invalidate(card, "连接已变化，请重新核实。");
+        if (card.submitted) {
+          card.status.textContent = "已提交，等待 Core 更新。";
+          card.retry.hidden = true;
         }
       }
     } else if (pending === root?.pending && readOnly === reason) return syncImages();
@@ -495,7 +521,7 @@ ${describe(error)}
       pending = root.pending;
       const keys = new Set<string>();
       for (const item of pending) {
-        const key = JSON.stringify([root.tree_id, root.run_id, item.task_id, item.kind, item.id]);
+        const key = JSON.stringify([instance, session.workspace, root.tree_id, root.run_id, item.task_id, item.kind, item.id]);
         keys.add(key);
         if (!cards.has(key)) add(item, key);
       }
@@ -513,6 +539,10 @@ ${describe(error)}
 
   function forgetTree(tree: string) {
     for (const [key, draft] of drafts) if (draft.tree === tree) drafts.delete(key);
+    for (const [note, target] of reminders) if (target.tree === tree) {
+      reminders.delete(note);
+      note.remove();
+    }
   }
   return { update, progress, approval, forgetTree };
 }

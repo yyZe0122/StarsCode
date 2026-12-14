@@ -1,4 +1,3 @@
-import { bindDrawer, type createInspector } from "./inspector";
 import type { createInteractions } from "./interactions";
 import type { ThreadSession } from "./session";
 import { element } from "./turn";
@@ -35,10 +34,10 @@ function setText(target: HTMLElement, value: string) {
   if (target.textContent !== value) target.textContent = value;
 }
 
-export function createWorkflowProgress(session: ThreadSession, inspector: ReturnType<typeof createInspector>,
+export function createWorkflowProgress(session: ThreadSession,
   controls: WorkflowControls, interactions: ReturnType<typeof createInteractions>) {
   const trigger = document.querySelector<HTMLButtonElement>("#inspect-workflow")!;
-  const panel = document.querySelector<HTMLDialogElement>("#workflow-progress")!;
+  const panel = document.getElementById("workflow-progress")!;
   const dismiss = document.querySelector<HTMLButtonElement>("#workflow-close")!;
   const reload = document.querySelector<HTMLButtonElement>("#workflow-refresh")!;
   const body = document.getElementById("workflow-progress-body")!;
@@ -50,7 +49,6 @@ export function createWorkflowProgress(session: ThreadSession, inspector: Return
   const execution = document.getElementById("workflow-execution")!;
   const gate = document.getElementById("workflow-gate")!;
   const approval = gate.querySelector("button")!;
-  const show = bindDrawer(panel, close, () => close(true));
   if (controls) document.getElementById("workflow-progress-controls")!.append(controls.element);
 
   let stream: WorkflowStream | undefined;
@@ -81,7 +79,7 @@ export function createWorkflowProgress(session: ThreadSession, inspector: Return
     controls?.update(value, () => {
       if (owner === stream && original === connection && value === writable) refresh();
     });
-    if (panel.open && focused && !focused.isConnected) dismiss.focus({ preventScroll: true });
+    if (!panel.hidden && focused && !focused.isConnected) dismiss.focus({ preventScroll: true });
   }
 
   function clearHistory() {
@@ -102,6 +100,7 @@ export function createWorkflowProgress(session: ThreadSession, inspector: Return
     body.hidden = true;
     panel.append(history.section);
     history.open();
+    history.section.scrollIntoView({ block: "nearest" });
   }
 
   // A gate uses its root admission. Only the existing approval card can
@@ -133,8 +132,6 @@ export function createWorkflowProgress(session: ThreadSession, inspector: Return
       if (snapshot?.nodes.get(n.node_id) !== n) return;
       const open = gateCard(n);
       if (!open) return;
-      close();
-      inspector.openPending(trigger);
       open();
     };
   }
@@ -199,6 +196,8 @@ export function createWorkflowProgress(session: ThreadSession, inspector: Return
   function sync(changed = false) {
     const connected = session.connection.status === "connected";
     const active = connected && phase === "following";
+    if (snapshot) setText(trigger, active && snapshot.pending
+      ? snapshot.pending.kind === "lost_run" ? "待裁决" : "待决策" : "工作流进度");
     const readable = active && allowed("task_history") && snapshot?.pending?.kind !== "lost_run";
     const disabled = !allowed("workflows_view") || phase === "reading";
     if (disabled && document.activeElement === reload) dismiss.focus({ preventScroll: true });
@@ -213,8 +212,8 @@ export function createWorkflowProgress(session: ThreadSession, inspector: Return
     if (snapshot && (changed || canRead !== readable)) rows!.update(snapshot, readable);
     canRead = readable;
     identity.hidden = !snapshot;
-    syncGate();
     interactions.progress(active && allowed("workflows_view") ? snapshot : undefined);
+    syncGate();
     syncControls(active && !session.deleteBlocked && allowed("workflows_control") ? snapshot : undefined);
     body.hidden = !!history || (!snapshot && (!controls || controls.element.hidden));
   }
@@ -228,14 +227,15 @@ export function createWorkflowProgress(session: ThreadSession, inspector: Return
     syncControls(undefined, true);
     clearGraph();
     trigger.setAttribute("aria-expanded", "false");
-    panel.close();
+    setText(trigger, session.workflowTree ? "工作流进度" : "核实工作流");
+    panel.hidden = true;
     if (restore) trigger.focus();
   }
 
   function update() {
     const { selectedTree, workspace } = session;
     trigger.hidden = !workspace || !selectedTree;
-    setText(trigger, session.workflowTree ? "工作流进度" : "核实工作流");
+    if (!snapshot) setText(trigger, session.workflowTree ? "工作流进度" : "核实工作流");
     if (!stream) return;
     if (stream.workspace !== workspace || stream.tree_id !== selectedTree || session.isRemoved(selectedTree)
       || session.connection.status === "closed") return close();
@@ -249,16 +249,24 @@ export function createWorkflowProgress(session: ThreadSession, inspector: Return
   }
 
   trigger.onclick = () => {
-    if (stream) return close(true);
-    inspector.hide();
+    if (stream) {
+      panel.scrollIntoView({ block: "start" });
+      return dismiss.focus({ preventScroll: true });
+    }
+    panel.hidden = false;
     stream = new WorkflowStream(session.workspace, session.selectedTree, render);
     update();
-    show();
+    panel.scrollIntoView({ block: "start" });
     trigger.setAttribute("aria-expanded", "true");
-    dismiss.focus();
+    dismiss.focus({ preventScroll: true });
   };
   reload.onclick = () => stream?.refresh(true);
   dismiss.onclick = () => close(true);
-  panel.onclose = () => { if (!panel.open) close(true); };
+  panel.onkeydown = event => {
+    if (event.key !== "Escape" || event.defaultPrevented || event.isComposing || event.keyCode === 229
+      || (event.target as Element).closest("details[open]")) return;
+    event.preventDefault();
+    if (!event.repeat) close(true);
+  };
   return { update, close, refresh };
 }

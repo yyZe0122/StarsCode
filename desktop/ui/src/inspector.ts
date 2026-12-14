@@ -1,8 +1,8 @@
 import type { ThreadSession } from "./session";
 import { createWorkspaceDiff } from "./workspace-diff";
 
-// Side panels can stay beside the editor, but need a modal drawer when narrow.
-export function bindDrawer(panel: HTMLDialogElement, hide: () => void, dismiss: () => void) {
+// Only the read-only project diff uses a side panel.
+function bindDrawer(panel: HTMLDialogElement, hide: () => void, dismiss: () => void) {
   const drawer = matchMedia("(width < 70rem)");
   function show() {
     if (drawer.matches) panel.showModal();
@@ -22,7 +22,7 @@ export function bindDrawer(panel: HTMLDialogElement, hide: () => void, dismiss: 
   // Changing modality requires reopening the same dialog. Wait for nested
   // previews and confirmations first, and never cover a focused editor.
   function resize() {
-    if (!panel.open || document.querySelector("dialog:modal:not(#task-panel, #workflow-progress)")) return;
+    if (!panel.open || document.querySelector("dialog:modal:not(#diff-panel)")) return;
     const modal = panel.matches(":modal");
     if (modal && document.activeElement === document.body) panel.querySelector<HTMLButtonElement>("header button.icon")!.focus();
     if (modal === drawer.matches) return;
@@ -37,99 +37,73 @@ export function bindDrawer(panel: HTMLDialogElement, hide: () => void, dismiss: 
   return show;
 }
 
-export function createInspector(session: ThreadSession, closeProgress: () => void) {
-  const panel = document.querySelector<HTMLDialogElement>("#task-panel")!;
-  const show = bindDrawer(panel, hide, close);
-  const tasks = document.getElementById("inspect")!;
-  const pending = document.getElementById("inspect-pending")!;
+export function createInspector(session: ThreadSession) {
+  const panel = document.querySelector<HTMLDialogElement>("#diff-panel")!;
   const changes = document.getElementById("inspect-diff")!;
   const diff = createWorkspaceDiff(session);
-  const tabs = document.getElementById("inspector-tabs")!;
-  const taskTab = document.getElementById("tasks-tab")!;
-  const pendingTab = document.getElementById("pending-tab")!;
-  const diffTab = document.getElementById("diff-tab")!;
-  const entries = [[taskTab, tasks], [pendingTab, pending], [diffTab, changes]];
-  let active: HTMLElement | undefined;
-  let origin = tasks;
-
-  function select(tab: HTMLElement) {
-    if (tab.hidden || active === tab) return;
-    active = tab;
-    for (const [item, trigger] of entries) {
-      const selected = item === tab;
-      trigger.setAttribute("aria-expanded", String(selected));
-      item.setAttribute("aria-selected", String(selected));
-      item.tabIndex = selected ? 0 : -1;
-      document.getElementById(item.getAttribute("aria-controls")!)!.hidden = !selected;
-    }
-    document.getElementById("binding")!.hidden = tab === diffTab;
-    if (tab === diffTab) diff.open();
-    else diff.clear();
-  }
-
-  function open(tab: HTMLElement, from: HTMLElement) {
-    if (tab.hidden) return;
-    origin = from;
-    select(tab);
-    if (!panel.open) show();
-    tab.focus({ preventScroll: true });
-  }
+  const show = bindDrawer(panel, hide, close);
+  const tasks = document.getElementById("inspect")!;
+  const card = document.querySelector<HTMLDetailsElement>("#task-card")!;
+  const summary = card.querySelector("summary")!;
+  let generation = -1;
 
   function hide() {
-    active = undefined;
     diff.clear();
     panel.close();
-    for (const [, trigger] of entries) trigger.setAttribute("aria-expanded", "false");
+    changes.setAttribute("aria-expanded", "false");
   }
 
   function close() {
     hide();
-    const target = [origin, tasks, changes, document.getElementById("retry")!, document.getElementById("connection")!]
+    const target = [changes, tasks, document.getElementById("retry")!, document.getElementById("connection")!]
       .find(trigger => !trigger.closest("[hidden]") && !trigger.matches(":disabled"));
     target?.focus();
   }
 
   function update() {
-    const focused = panel.contains(document.activeElement);
-    taskTab.hidden = pendingTab.hidden = !session.root;
-    changes.hidden = diffTab.hidden = !diff.available();
-    if (active && (active.hidden || active === diffTab && !diff.current())) {
-      if (focused) close();
+    changes.hidden = !diff.available();
+    if (panel.open && (changes.hidden || !diff.current())) {
+      if (panel.contains(document.activeElement)) close();
       else hide();
     }
-  }
-
-  function toggle(tab: HTMLElement, from: HTMLElement) {
-    if (panel.open && active === tab) {
-      hide();
-      from.focus();
-    } else {
-      closeProgress();
-      open(tab, from);
+    if (generation !== session.generation) {
+      generation = session.generation;
+      card.open = false;
     }
+    card.hidden = !session.root || (!card.open && session.root.tree_state.length <= 1);
   }
 
-  for (const [tab, trigger] of entries) {
-    trigger.onclick = () => toggle(tab, trigger);
-    tab.onclick = () => select(tab);
-  }
-  tabs.onkeydown = event => {
-    if (event.isComposing || !active) return;
-    const visible = entries.map(([item]) => item).filter(item => !item.hidden);
-    const index = visible.indexOf(active);
-    const tab = event.key === "Home" ? visible[0] : event.key === "End" ? visible.at(-1)
-      : event.key === "ArrowLeft" ? visible.at(index - 1)
-      : event.key === "ArrowRight" ? visible[(index + 1) % visible.length] : undefined;
-    if (!tab) return;
-    event.preventDefault();
-    select(tab);
-    tab.focus();
+  changes.onclick = () => {
+    if (panel.open) return close();
+    changes.setAttribute("aria-expanded", "true");
+    show();
+    diff.open();
+    document.getElementById("diff-view")!.focus({ preventScroll: true });
   };
   document.getElementById("close-inspector")!.onclick = close;
-  panel.addEventListener("close", () => { if (!panel.open && active) close(); });
-  panel.addEventListener("focusin", event => {
+  tasks.onclick = () => {
+    card.hidden = false;
+    card.open = true;
+    summary.focus({ preventScroll: true });
+    card.scrollIntoView({ block: "start" });
+  };
+  card.ontoggle = () => {
+    tasks.setAttribute("aria-expanded", String(card.open));
+    if (!card.open && (session.root?.tree_state.length ?? 0) <= 1) {
+      if (card.contains(document.activeElement)) tasks.focus();
+      card.hidden = true;
+    }
+  };
+  card.onkeydown = event => {
+    if (event.key !== "Escape" || event.defaultPrevented || event.isComposing || event.keyCode === 229
+      || (event.target as Element).closest("details[open]") !== card) return;
+    event.preventDefault();
+    card.open = false;
+    tasks.focus();
+  };
+  card.addEventListener("focusin", event => {
     const target = event.target;
     if (target instanceof HTMLElement && target.matches("code[tabindex]")) window.getSelection()?.selectAllChildren(target);
   });
-  return { update, hide, openPending: (from: HTMLElement) => open(pendingTab, from) };
+  return { update };
 }

@@ -128,11 +128,11 @@
         </div>
         <span id="run-state" class="state" hidden></span>
         <button id="inspect-workflow" class="quiet" aria-controls="workflow-progress" aria-expanded="false" hidden>核实工作流</button>
-        <button id="inspect" class="quiet" aria-controls="task-panel" aria-expanded="false" title="当前轮次与任务树" hidden>
+        <button id="inspect" class="quiet" aria-controls="task-card" aria-expanded="false" title="定位当前轮任务树" hidden>
           <svg aria-hidden="true" viewBox="0 0 20 20"><rect x="2" y="3" width="16" height="14" rx="2"/><path d="M12 3v14M5 7h4M5 10h3"/></svg>
           任务 <span id="task-count"></span>
         </button>
-        <button id="inspect-diff" class="quiet" aria-controls="task-panel" aria-expanded="false" title="只读查看当前项目的 Git 改动" hidden>项目改动</button>
+        <button id="inspect-diff" class="quiet" aria-controls="diff-panel" aria-expanded="false" title="只读查看当前项目的 Git 改动" hidden>项目改动</button>
         <button id="connection" class="quiet" popovertarget="details" title="本机 Core 握手详情" disabled>
           <span id="status" role="status">正在连接</span>
         </button>
@@ -158,26 +158,10 @@
       </div>
       <div id="interaction-receipts"></div>
 
-      <section id="empty">
-        <svg aria-hidden="true" viewBox="0 0 96 56" width="96" height="56" fill="currentColor">
-          <path fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" opacity=".42" d="m22 16-13 13 13 13m52-26 13 13-13 13"/>
-          <path d="M46 6C50 24 51 25 69 29C51 33 50 34 46 52C42 34 41 33 23 29C41 25 42 24 46 6ZM63 2Q64 10 72 11Q64 12 63 20Q62 12 54 11Q62 10 63 2Z"/>
-        </svg>
-        <h2 id="empty-title"></h2>
-        <p id="empty-hint"></p>
-        <div class="empty-actions">
-          <button id="empty-picker" class="primary" form="workspace-form" type="button" disabled>
-            <svg aria-hidden="true" viewBox="0 0 20 20"><path d="M2 15V5a1.5 1.5 0 0 1 1.5-1.5H8L10 6h5.5A1.5 1.5 0 0 1 17 7.5V9M2 15l2.5-6H19l-2.5 6.5a1.5 1.5 0 0 1-1.4 1H3.5A1.5 1.5 0 0 1 2 15Z"/></svg>
-            打开项目
-          </button>
-          <button id="empty-action" type="button"></button>
-        </div>
-      </section>
-
       <article id="thread" aria-labelledby="title" hidden>
         <section id="output" aria-labelledby="output-title">
-          <div class="line">
-            <h3 id="output-title">根输出</h3>
+          <div class="line" id="history-actions">
+            <h3 id="output-title">对话</h3>
             <button id="history-older" class="quiet" disabled>更早</button>
             <button id="history-newer" class="quiet" disabled>更晚</button>
             <button id="output-latest" class="quiet">回到底部</button>
@@ -191,85 +175,96 @@
           </details>
           <p id="history-scope" hidden>只读轮次 <code id="history-id"></code><br>仅显示打开会话时已提交的输出。任务、待项和操作仍对应当前轮次。</p>
           <div id="output-scroll" tabindex="0" role="region" aria-labelledby="output-title"
-               aria-description="滚动至顶部后按 Page Up 加载更早历史，至底部后按 Page Down 加载更晚历史。"></div>
+               aria-description="滚动至顶部后按 Page Up 加载更早历史，至底部后按 Page Down 加载更晚历史。">
+            <div id="transcript"></div>
+            <div id="conversation-cards">
+              <details id="task-card" class="chat-card" hidden>
+                <summary>当前任务 <span id="task-total"></span> · 轮次 <code id="task-run"></code></summary>
+                <details id="binding">
+                  <summary>当前轮 <code id="current-run"></code> · 模型与 ID</summary>
+                  <dl class="fields">
+                    <dt>树 ID</dt><dd><code id="tree-id" tabindex="0"></code></dd>
+                    <dt>轮次 ID</dt><dd><code id="run-id" tabindex="0"></code></dd>
+                    <dt>模型</dt><dd><code id="model" tabindex="0"></code></dd>
+                    <dt>绑定</dt><dd id="selection"></dd>
+                    <dt>提供方</dt><dd id="provider"></dd>
+                    <dt>请求模式</dt><dd id="mode"></dd>
+                    <dt>权限位</dt><dd id="permission"></dd>
+                    <dt>后端引用</dt><dd><code id="backend" tabindex="0"></code></dd>
+                  </dl>
+                </details>
+                <section id="inspector" aria-label="当前任务与历史" tabindex="0">
+                  <div class="line">
+                    <h2>任务树</h2>
+                    <span id="stream" role="status"></span>
+                  </div>
+                  <ul id="tasks"></ul>
+                </section>
+              </details>
+              <section class="chat-card" hidden id="workflow-progress" aria-labelledby="workflow-progress-title">
+                <header class="line">
+                  <h2 id="workflow-progress-title">工作流进度</h2>
+                  <button id="workflow-refresh" class="quiet">重新核实</button>
+                  <button id="workflow-close" class="quiet icon" aria-label="关闭工作流进度" title="关闭工作流进度">
+                    <svg aria-hidden="true" viewBox="0 0 20 20"><path d="m5 5 10 10M15 5 5 15"/></svg>
+                  </button>
+                </header>
+                <p id="workflow-follow" role="status"></p>
+                <section id="workflow-progress-body" tabindex="0" aria-label="执行图与节点进度">
+                  <h3 id="workflow-outcome"></h3>
+                  <p id="workflow-budget"></p>
+                  <details id="workflow-identity">
+                    <summary>实例与冻结额度</summary>
+                    <div></div>
+                  </details>
+                  <div id="workflow-blocker"></div>
+                  <div id="workflow-progress-controls"></div>
+                  <div id="workflow-gate" hidden>
+                    <p></p>
+                    <button class="quiet">前往审批卡片</button>
+                  </div>
+                  <div id="workflow-execution"></div>
+                </section>
+              </section>
+              <section id="pending-view" class="chat-card" aria-labelledby="pending-summary" tabindex="0" hidden>
+                <h2 id="pending-summary"></h2>
+                <p id="pending-reason" role="status" hidden></p>
+                <ul id="items"></ul>
+              </section>
+            </div>
+          </div>
           <p id="history-status" role="status"></p>
         </section>
         <section id="pending" aria-label="当前轮待处理" hidden>
-          <button id="inspect-pending" aria-controls="task-panel" aria-expanded="false">
+          <button id="inspect-pending" aria-controls="pending-view">
             待处理 <span id="pending-count" aria-live="polite"></span>
             <svg aria-hidden="true" viewBox="0 0 20 20"><path d="m7 4 6 6-6 6"/></svg>
           </button>
         </section>
       </article>
+      <div id="compose-stage">
+        <section id="empty">
+          <h2 id="empty-title"></h2>
+          <p id="empty-hint"></p>
+          <div class="empty-actions">
+            <button id="empty-picker" class="primary" form="workspace-form" type="button" disabled>
+              <svg aria-hidden="true" viewBox="0 0 20 20"><path d="M2 15V5a1.5 1.5 0 0 1 1.5-1.5H8L10 6h5.5A1.5 1.5 0 0 1 17 7.5V9M2 15l2.5-6H19l-2.5 6.5a1.5 1.5 0 0 1-1.4 1H3.5A1.5 1.5 0 0 1 2 15Z"/></svg>
+              打开项目
+            </button>
+            <button id="empty-action" type="button"></button>
+          </div>
+        </section>
+      </div>
     </main>
 
-    <dialog id="workflow-progress" aria-labelledby="workflow-progress-title">
+    <dialog id="diff-panel" aria-label="只读项目改动">
       <header class="line">
-        <h2 id="workflow-progress-title">工作流进度</h2>
-        <button id="workflow-refresh" class="quiet">重新核实</button>
-        <button id="workflow-close" class="quiet icon" aria-label="关闭工作流进度" title="关闭工作流进度">
-          <svg aria-hidden="true" viewBox="0 0 20 20"><path d="m5 5 10 10M15 5 5 15"/></svg>
-        </button>
-      </header>
-      <p id="workflow-follow" role="status"></p>
-      <section id="workflow-progress-body" tabindex="0" aria-label="执行图与节点进度">
-        <h3 id="workflow-outcome"></h3>
-        <p id="workflow-budget"></p>
-        <details id="workflow-identity">
-          <summary>实例与冻结额度</summary>
-          <div></div>
-        </details>
-        <div id="workflow-blocker"></div>
-        <div id="workflow-progress-controls"></div>
-        <div id="workflow-gate" hidden>
-          <p></p>
-          <button class="quiet">前往审批卡片</button>
-        </div>
-        <div id="workflow-execution"></div>
-      </section>
-    </dialog>
-
-    <dialog id="task-panel" aria-label="侧面板">
-      <header class="line">
-        <div id="inspector-tabs" role="tablist" aria-label="侧面板视图">
-          <button id="tasks-tab" class="quiet" role="tab" aria-controls="inspector" aria-selected="true">
-            任务 <span id="task-total"></span>
-          </button>
-          <button id="pending-tab" class="quiet" role="tab" aria-controls="pending-view" aria-selected="false" tabindex="-1">
-            待处理 <span id="pending-total">0</span>
-          </button>
-          <button id="diff-tab" class="quiet" role="tab" aria-controls="diff-view" aria-selected="false" tabindex="-1" hidden>项目改动</button>
-        </div>
+        <h2>项目改动</h2>
         <button id="close-inspector" class="quiet icon" aria-label="关闭侧面板" title="关闭侧面板">
           <svg aria-hidden="true" viewBox="0 0 20 20"><path d="m5 5 10 10M15 5 5 15"/></svg>
         </button>
       </header>
-      <details id="binding">
-        <summary>当前轮 <code id="current-run"></code> · 模型与 ID</summary>
-        <dl class="fields">
-          <dt>树 ID</dt><dd><code id="tree-id" tabindex="0"></code></dd>
-          <dt>轮次 ID</dt><dd><code id="run-id" tabindex="0"></code></dd>
-          <dt>模型</dt><dd><code id="model" tabindex="0"></code></dd>
-          <dt>绑定</dt><dd id="selection"></dd>
-          <dt>提供方</dt><dd id="provider"></dd>
-          <dt>请求模式</dt><dd id="mode"></dd>
-          <dt>权限位</dt><dd id="permission"></dd>
-          <dt>后端引用</dt><dd><code id="backend" tabindex="0"></code></dd>
-        </dl>
-      </details>
-      <section id="inspector" role="tabpanel" aria-labelledby="tasks-tab" tabindex="0">
-        <div class="line">
-          <h2>任务树</h2>
-          <span id="stream" role="status"></span>
-        </div>
-        <ul id="tasks"></ul>
-      </section>
-      <section id="pending-view" role="tabpanel" aria-labelledby="pending-tab" tabindex="0" hidden>
-        <h2 id="pending-summary"></h2>
-        <p id="pending-reason" role="status" hidden></p>
-        <ul id="items"></ul>
-      </section>
-      <section id="diff-view" role="tabpanel" aria-labelledby="diff-tab" tabindex="0" hidden>
+      <section id="diff-view" aria-label="Git 改动预览" tabindex="0">
         <div class="line">
           <h2>Git 工作树 · 只读</h2>
           <button id="diff-refresh" class="quiet">刷新</button>

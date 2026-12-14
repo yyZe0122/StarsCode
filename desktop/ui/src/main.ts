@@ -55,7 +55,7 @@ const names: Record<Capability, string> = {
   list_roots: "根线程列表",
   media_attachments: "上传图片、查询归属和发送附件",
   media_video_input: "与 media_attachments 同时授权后支持短视频输入、种子和追问",
-  media_output: "本轮绘图和工作流行星绘图",
+  media_output: "图片生成与工作流行星绘图",
   media_read: "读取生成图和已授权的待审图片、视频",
   media_export: "将生成图另存为工作区新文件",
   workspace_diff: "只读查看项目的 Git 改动",
@@ -108,15 +108,15 @@ const pickerError = element("workspace-picker-error");
 const treeForm = element<HTMLFormElement>("tree-form");
 const newThread = element<HTMLButtonElement>("new-thread");
 const retry = element<HTMLButtonElement>("retry");
-const roots = element("roots");
+const empty = element("empty");
 const navigation = element("navigation");
 const project = element<HTMLButtonElement>("project");
 const byId = element<HTMLDetailsElement>("by-id");
 const emptyAction = element<HTMLButtonElement>("empty-action");
 const narrow = matchMedia("(max-width: 42rem)");
 const inspect = element<HTMLButtonElement>("inspect");
-const inspector = createInspector(session, () => { progress.close(); });
-const progress = createWorkflowProgress(session, inspector, createWorkflowControls(session), interactions);
+const inspector = createInspector(session);
+const progress = createWorkflowProgress(session, createWorkflowControls(session), interactions);
 const draft = element<HTMLTextAreaElement>("draft");
 let connection: ConnectionState | undefined;
 let manualWorkspace = "";
@@ -238,9 +238,10 @@ function renderEmpty() {
   const title = element("empty-title");
   const hint = element("empty-hint");
   const { selectedTree, loading } = session;
+  hint.removeAttribute("title");
   emptyPicker.hidden = !!session.workspace;
   emptyAction.classList.toggle("quiet", !session.workspace);
-  emptyAction.hidden = !!selectedTree && loading;
+  emptyAction.hidden = selectedTree ? loading : !!session.workspace;
   emptyAction.disabled = !!session.workspace && session.connection.status !== "connected";
   if (selectedTree) {
     title.textContent = loading ? "正在打开会话…" : "暂时无法读取会话";
@@ -248,18 +249,9 @@ function renderEmpty() {
     emptyAction.textContent = "重新打开会话";
     emptyAction.onclick = () => openTree(selectedTree);
   } else if (session.workspace) {
-    title.textContent = "想在这个项目里做什么？";
-    hint.textContent = "在下方描述任务，发送后才会创建新会话。";
-    emptyAction.textContent = "打开已有会话";
-    emptyAction.onclick = () => {
-      setNavigation(true);
-      const recent = roots.querySelector<HTMLButtonElement>("li:not([hidden]) .session-row");
-      if (recent) recent.focus();
-      else {
-        byId.open = true;
-        treeInput.focus();
-      }
-    };
+    title.textContent = "我们来做些什么？";
+    hint.textContent = projectName(session.workspace);
+    hint.title = session.workspace;
   } else {
     title.textContent = "从哪个项目开始？";
     hint.textContent = "选择项目文件夹，开始新对话或继续上次的工作。";
@@ -274,7 +266,7 @@ function renderEmpty() {
 
 function renderThread(root: RootView) {
   if (previous?.run_id !== root.run_id || previous.tree_id !== root.tree_id) {
-    element("current-run").textContent = shortId(root.run_id);
+    element("task-run").textContent = element("current-run").textContent = shortId(root.run_id);
     element("tree-id").textContent = root.tree_id;
     element("run-id").textContent = root.run_id;
   }
@@ -285,7 +277,7 @@ function renderThread(root: RootView) {
     const selection = root.selection;
     element("model").textContent = selection.model;
     const active = element("active-model");
-    active.textContent = `当前 · ${selection.model}`;
+    active.textContent = selection.model;
     active.title = `当前 · ${selection.driver} · ${selection.model} · 职责 ${selection.role}`;
     element("effective-mode").textContent = selection.effective_mode;
     element("selection").textContent =
@@ -312,11 +304,17 @@ function render(event?: TreeEvent) {
     message("notice", session.notice);
     inspect.hidden = element("run-state").hidden = element("context").hidden = !root;
     if (!root && previous) element<HTMLDetailsElement>("binding").open = false;
-    inspector.update();
-    element("empty").hidden = !!root;
-    element("thread").hidden = !root;
-    if (!root) renderEmpty();
+    const selected = !!session.selectedTree;
+    empty.hidden = !!root;
+    element("thread").hidden = !selected;
+    element("history-actions").hidden = element("history-search").hidden = !root;
+    if (!root) {
+      if (selected && empty.parentElement !== element("output-scroll")) element("transcript").before(empty);
+      if (!selected && empty.parentElement !== element("compose-stage")) element("compose-stage").prepend(empty);
+      renderEmpty();
+    }
   }
+  inspector.update();
   if (root) renderThread(root);
   else if (previous) renderTree(null, previous);
   updateTaskHistory();
@@ -329,6 +327,18 @@ function render(event?: TreeEvent) {
   media.update();
   previous = root;
 }
+
+// A held key must not accept a confirmation that just replaced its trigger.
+const cards = element("conversation-cards");
+cards.addEventListener("keydown", event => {
+  if (event.repeat && event.key === "Enter" && event.target instanceof HTMLButtonElement) event.preventDefault();
+}, true);
+cards.addEventListener("click", event => {
+  if (event.detail > 1 && (event.target as Element).closest("button")) {
+    event.preventDefault();
+    event.stopPropagation();
+  }
+}, true);
 
 picker.onclick = emptyPicker.onclick = createWorkspacePicker(session, picker, openWorkspace);
 workspaceForm.onsubmit = (event) => {

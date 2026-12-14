@@ -4,12 +4,16 @@ import {
   type Direction, type RunFinish, type RunStart,
 } from "./history";
 import { InputMessages } from "./history-input";
+import { MarkdownReply } from "./markdown";
+import { ToolActivity } from "./tool-activity";
 import type { MediaViewer } from "./media-view";
 import type { ThreadSession } from "./session";
 import { showState } from "./tree";
 import type { BridgeError, Negotiated, RootHistoryRecord, RootReply, Sequence, TreeEvent } from "./types";
 
 const viewport = document.querySelector<HTMLElement>("#output-scroll")!;
+const transcript = document.getElementById("transcript")!;
+const cards = document.getElementById("conversation-cards")!;
 const older = document.querySelector<HTMLButtonElement>("#history-older")!;
 const newer = document.querySelector<HTMLButtonElement>("#history-newer")!;
 const latest = document.querySelector<HTMLButtonElement>("#output-latest")!;
@@ -34,76 +38,18 @@ function atBottom() {
   return viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight <= 1;
 }
 
-function codeBlock(anchor: string) {
-  const block = document.createElement("pre");
-  block.dataset.anchor = anchor;
-  block.tabIndex = 0;
-  return block;
+function readingCard() {
+  const { top, bottom } = viewport.getBoundingClientRect();
+  const rect = cards.getBoundingClientRect();
+  return rect.height && rect.top < bottom && rect.bottom > top ? { offset: rect.top - top } : undefined;
 }
 
-// Keep the original text, including fence lines. Only the layout changes.
-// A candidate fence can span several deltas, even across a page boundary.
-class Reply {
-  readonly body = document.createElement("div");
-  private code?: HTMLPreElement;
-  private fence = "";
-  private partial?: HTMLSpanElement;
-  private lineStart = true;
-  private offset = 0;
-  private seq = "";
-  private blocks = 0;
+function restoreCards(anchor: { offset: number }) {
+  viewport.scrollTop += cards.getBoundingClientRect().top - viewport.getBoundingClientRect().top - anchor.offset;
+}
 
-  constructor() {
-    this.body.className = "output-body";
-  }
-
-  append(seq: string, text: string) {
-    const from = this.seq === seq ? this.offset : 0;
-    if (this.seq !== seq) this.blocks = 0;
-    this.seq = seq;
-    this.offset = text.length;
-    let first: HTMLElement | undefined;
-    let destination: HTMLElement | undefined;
-    let data = "";
-    function flush() {
-      if (!destination) return;
-      if (destination.firstChild) (destination.firstChild as Text).appendData(data);
-      else destination.textContent = data;
-      data = "";
-    }
-    for (const part of text.slice(from).split(/(?<=\n)/)) {
-      const complete = part.endsWith("\n");
-      const line = (this.partial?.textContent ?? "") + part;
-      const pending = this.lineStart && !complete && /^ {0,3}((`+|~+)[ \t\r]*)?$/.test(line);
-      const marker = this.lineStart && !pending && /^ {0,3}(`{3,}|~{3,})(.*)/.exec(line);
-      const closing = this.code && marker && marker[1].startsWith(this.fence) && !marker[2].trim();
-      if (pending && !this.partial) {
-        this.partial = document.createElement("span");
-        (this.code ?? this.body).append(this.partial);
-      } else if (!this.code && marker) {
-        this.fence = marker[1];
-        this.code = codeBlock(`${seq}-${this.blocks++}`);
-        if (this.partial) this.code.append(this.partial);
-        this.body.append(this.code);
-      }
-      const block = this.partial ?? this.code ?? this.body;
-      let span = block.lastElementChild as HTMLElement | null;
-      if (span?.dataset.seq !== seq) {
-        span = document.createElement("span");
-        span.dataset.seq = seq;
-        block.append(span);
-      }
-      if (span !== destination) flush();
-      destination = span;
-      data += part;
-      first ??= span;
-      if (closing) delete this.code;
-      if (!pending) delete this.partial;
-      this.lineStart = complete || pending;
-    }
-    flush();
-    return first!;
-  }
+function following() {
+  return atBottom() && !cards.contains(document.activeElement);
 }
 
 // A sequence identifies one source within this generation's tree. A text
@@ -118,7 +64,8 @@ class OutputList {
   private revision = 0;
   private run = "";
   private last: RootHistoryRecord | undefined;
-  private reply?: Reply;
+  private reply?: MarkdownReply;
+  private activity?: ToolActivity;
 
   constructor(private readonly viewer: MediaViewer) {}
 
@@ -146,7 +93,7 @@ class OutputList {
     if (failed) this.mediaRows.set(row, line("output-note", "未能核实本轮图片，可重新打开会话查看历史。"));
     const end = this.sources.get(row.seq);
     const node = this.picture(row);
-    if (end && node) this.resize(() => end.after(node), atBottom());
+    if (end && node) this.resize(() => end.after(node), following());
   }
 
   clear() {
@@ -157,11 +104,12 @@ class OutputList {
   }
 
   private clearRows() {
-    viewport.replaceChildren();
+    transcript.replaceChildren();
     this.sources.clear();
     this.run = "";
     this.last = undefined;
     delete this.reply;
+    delete this.activity;
   }
 
   private position(node: HTMLElement) {
@@ -183,9 +131,11 @@ class OutputList {
   }
 
   resize(change: () => void, follow = false) {
-    const anchor = follow ? undefined : this.anchor();
+    const card = !follow && readingCard();
+    const anchor = follow || card ? undefined : this.anchor();
     change();
     if (follow) viewport.scrollTop = viewport.scrollHeight;
+    else if (card) restoreCards(card);
     else if (anchor) {
       const source = this.sources.get(anchor.seq)!;
       viewport.scrollTop += this.position(source).top - viewport.getBoundingClientRect().top - anchor.offset;
@@ -199,48 +149,33 @@ class OutputList {
     this.resize(() => {
       pending.replaceWith(row);
       this.sources.set(record.seq, row);
-    }, atBottom());
+    }, following());
   }
 
   private readingAnchor(history: HistoryWindow, excerpt: Excerpt) {
-    const body = viewport.querySelector(".output-excerpt");
+    const body = transcript.querySelector(".output-excerpt");
     if (!body || !excerpt.text) return this.anchor();
-    const { top, bottom } = viewport.getBoundingClientRect();
-    const range = document.createRange();
-    range.selectNodeContents(body);
-    if (range.getBoundingClientRect().bottom <= top) return this.anchor();
+    const { top } = viewport.getBoundingClientRect();
+    if (body.getBoundingClientRect().bottom <= top) return this.anchor();
     if (!history.ready) return { scrollTop: viewport.scrollTop };
 
-    // The excerpt concatenates only this run's root deltas. The first page
-    // ends at the same head, but may start partway through that reply.
+    // Markdown delimiters do not occupy text nodes. Locate the visible
+    // source line in the raw excerpt, then map it to the loaded deltas.
     const deltas = history.pages[0]?.records.filter(record =>
       record.run_id === excerpt.run_id && record.type === "delta" && record.text) ?? [];
     if (!deltas.length) return { scrollTop: 0 };
     const text = deltas.map(record => record.text).join("");
     let start = excerpt.truncated ? 0 : excerpt.text.length - text.length;
     if (start >= 0 && text.startsWith(excerpt.text.slice(start))) {
-      // Measure the matching span before thinking and tools split the text.
-      const nodes = document.createTreeWalker(body, NodeFilter.SHOW_TEXT);
-      let node = nodes.nextNode() as Text;
-      let offset = 0;
-      function locate(index: number) {
-        while (index > offset + node.length) {
-          offset += node.length;
-          node = nodes.nextNode() as Text;
+      const lines = Array.from(body.querySelectorAll(".md-line"));
+      const index = lines.findIndex(node => node.getBoundingClientRect().bottom > top);
+      if (index >= 0) {
+        const offset = lines[index].getBoundingClientRect().top - top;
+        const position = excerpt.text.split("\n", index).reduce((n, line) => n + line.length + 1, 0);
+        for (const record of deltas) {
+          start += record.text!.length;
+          if (start > position) return { seq: record.seq, offset };
         }
-        return index - offset;
-      }
-      for (const record of deltas) {
-        const end = Math.min(start + record.text!.length, excerpt.text.length);
-        const left = locate(start);
-        range.setStart(node, left);
-        const right = locate(end);
-        range.setEnd(node, right);
-        const box = range.getBoundingClientRect();
-        if (box.top >= bottom) break;
-        if (box.bottom > top) return { seq: record.seq, offset: box.top - top };
-        if (end === excerpt.text.length) break;
-        start = end;
       }
     }
     return { seq: deltas[0].seq, offset: 0 };
@@ -275,21 +210,22 @@ class OutputList {
   }
 
   rebuild(history: HistoryWindow, live: LiveTail, excerpt: Excerpt, follow: boolean) {
-    const anchor = follow ? undefined : this.readingAnchor(history, excerpt);
+    const card = !follow && readingCard();
+    const anchor = follow || card ? undefined : this.readingAnchor(history, excerpt);
     const focus = this.remember();
-    const focused = viewport.contains(document.activeElement) ? (document.activeElement as HTMLElement).dataset.anchor : undefined;
+    const focused = transcript.contains(document.activeElement) ? (document.activeElement as HTMLElement).dataset.anchor : undefined;
     const offsets = new Map<string, number>();
-    viewport.querySelectorAll("pre").forEach(block => {
+    transcript.querySelectorAll("pre").forEach(block => {
       if (block.scrollLeft) offsets.set(block.dataset.anchor!, block.scrollLeft);
     });
     this.clearRows();
     if (!history.ready && (excerpt.text || excerpt.truncated)) {
       this.run = excerpt.run_id;
       const label = excerpt.truncated ? "回复节选 · 已截断" : "回复节选";
-      const reply = new Reply();
+      const reply = new MarkdownReply();
       reply.body.classList.add("output-excerpt");
       reply.append(excerpt.run_id, excerpt.text);
-      viewport.append(this.heading(excerpt.run_id, label), reply.body);
+      transcript.append(this.heading(excerpt.run_id, label), reply.body);
     }
     for (const page of history.pages) {
       for (const record of page.records) this.append(record);
@@ -300,8 +236,9 @@ class OutputList {
         for (const seq of this.folds.keys()) {
           if (BigInt(seq) > BigInt(history.base.head_seq) && BigInt(seq) < first) this.folds.delete(seq);
         }
-        viewport.append(line("output-note", "较早的实时输出已截断，重新打开会话可读取历史。"));
+        transcript.append(line("output-note", "较早的实时输出已截断，重新打开会话可读取历史。"));
         this.last = undefined;
+        delete this.activity;
       }
       for (const record of live.records) this.append(record);
     }
@@ -309,7 +246,7 @@ class OutputList {
     this.viewer.update();
     this.restore();
     let target: HTMLElement | undefined;
-    viewport.querySelectorAll<HTMLElement>("[data-anchor]").forEach(node => {
+    transcript.querySelectorAll<HTMLElement>("[data-anchor]").forEach(node => {
       const key = node.dataset.anchor!;
       if (key === focused) target = node;
       if (offsets.has(key)) node.scrollLeft = offsets.get(key)!;
@@ -320,6 +257,7 @@ class OutputList {
       (target ?? summary ?? viewport).focus({ preventScroll: true });
     }
     if (follow) viewport.scrollTop = viewport.scrollHeight;
+    else if (card) restoreCards(card);
     else if (anchor && "scrollTop" in anchor) viewport.scrollTop = anchor.scrollTop;
     else if (anchor) {
       const source = this.sources.get(anchor.seq);
@@ -348,58 +286,53 @@ class OutputList {
       const heading = this.heading(run_id, time);
       if (record.type === "run.started") {
         const input = this.inputs?.render(record);
-        if (input) viewport.append(input);
+        if (input) transcript.append(input);
         this.sources.set(seq, input ?? heading);
       }
-      viewport.append(heading);
+      transcript.append(heading);
     }
     this.last = record;
+    if (type !== "tool_start" && type !== "tool_progress" && type !== "tool_end") delete this.activity;
     if (record.candidate) {
       const notice = candidateNotice(record.candidate);
       // Keep the original input placeholder as the admission's replacement target.
       if (type === "candidate.switched") this.sources.set(seq, notice);
-      viewport.append(notice);
+      transcript.append(notice);
     }
     if (type === "candidate.switched") return;
     if (type === "run.started" || type === "assistant_end") return;
     if (type === "model_fallback") {
       const notice = modelFallbackNotice(text);
       this.sources.set(seq, notice);
-      viewport.append(notice);
+      transcript.append(notice);
       return;
     }
     if (type === "run.finished") {
       const end = line("state output-end", "");
       showState(end, record.state!);
       this.sources.set(seq, end);
-      viewport.append(end);
+      transcript.append(end);
       const picture = this.picture(record);
-      if (picture) viewport.append(picture);
+      if (picture) transcript.append(picture);
       return;
     }
     if (type === "delta" || type === "thinking") {
       if (previous?.type !== type || previous.run_id !== run_id) {
-        this.reply = new Reply();
+        this.reply = new MarkdownReply();
         if (type === "thinking") this.disclosure("思考", this.reply.body);
-        else viewport.append(this.reply.body);
+        else transcript.append(this.reply.body);
       }
       this.sources.set(seq, this.reply!.append(seq, text ?? ""));
       return;
     }
-    // Tool calls may overlap and have no call identifier. Each event keeps
-    // its own sequence, label and text, even across a history/live boundary.
-    const kind = { tool_start: "调用", tool_progress: "进度", tool_end: "结果" }[type];
-    const label = kind + " · " + (record.tool || "未命名工具");
-    if (text && record.tool !== "ask_user") {
-      const content = codeBlock(seq);
-      content.textContent = text;
-      const fold = this.disclosure(label, content);
-      this.sources.set(seq, fold);
-    } else {
-      const item = line("output-meta", label);
-      this.sources.set(seq, item);
-      viewport.append(item);
+    let row = this.activity?.append(record);
+    if (!row) {
+      this.activity = new ToolActivity();
+      row = this.activity.append(record)!;
+      transcript.append(this.activity.fold);
     }
+    this.sources.set(seq, row);
+    if (this.activity!.isolated) delete this.activity;
   }
 
   private heading(run: string, label: string) {
@@ -421,7 +354,7 @@ class OutputList {
     const summary = document.createElement("summary");
     summary.textContent = label;
     fold.append(summary, body);
-    viewport.append(fold);
+    transcript.append(fold);
     return fold;
   }
 }
@@ -442,11 +375,13 @@ export class RootOutput {
     scope.tabIndex = status.tabIndex = 0;
     // The composer and pending items share the window with the conversation.
     // Resizing their rows should only move readers who were already following.
-    viewport.onscroll = () => { this.follow = atBottom(); };
-    viewport.addEventListener("toggle", () => { this.follow = atBottom(); }, true);
-    new ResizeObserver(() => {
-      if (this.follow) viewport.scrollTop = viewport.scrollHeight;
-    }).observe(viewport);
+    viewport.onscroll = () => { this.follow = following(); };
+    viewport.addEventListener("toggle", () => { this.follow = following(); }, true);
+    const resize = new ResizeObserver(() => {
+      if (this.follow && !cards.contains(document.activeElement)) viewport.scrollTop = viewport.scrollHeight;
+    });
+    resize.observe(viewport);
+    resize.observe(cards);
     older.onclick = () => void this.read(this.history!.ready ? "older" : "first");
     newer.onclick = () => void this.read("newer");
     latest.onclick = () => {
@@ -479,6 +414,9 @@ export class RootOutput {
     };
     runInput.oninput = () => runInput.setCustomValidity("");
     viewport.onkeydown = (event) => {
+      if (event.isComposing || event.keyCode === 229 || event.defaultPrevented) return;
+      const target = event.target as HTMLElement;
+      if (target !== viewport && !transcript.contains(target)) return;
       if (event.key === "Escape") {
         const fold = (event.target as HTMLElement).closest("details[open]");
         if (fold) {
@@ -512,6 +450,8 @@ export class RootOutput {
       this.error = "";
       this.follow = true;
       this.list.clear();
+      status.textContent = "";
+      scope.hidden = true;
       search.open = false;
       runInput.value = "";
       runInput.setCustomValidity("");
@@ -520,7 +460,7 @@ export class RootOutput {
     if (!this.history) {
       this.history = new HistoryWindow({ workspace, tree_id: root.tree_id, head_seq: root.head_seq });
       this.excerpt = { ...root.root_reply, run_id: root.run_id };
-      this.list.rebuild(this.history, this.live, this.excerpt, true);
+      this.list.rebuild(this.history, this.live, this.excerpt, !cards.contains(document.activeElement));
     }
     if (!event) {
       const { connection, subscribed } = this.session;
@@ -531,7 +471,7 @@ export class RootOutput {
           ? new InputMessages(connection, this.history.base, change => this.list.resize(change)) : undefined;
         this.list.bindMedia(ack);
         if (this.history.ready || this.live.records.length) {
-          this.list.rebuild(this.history, this.live, this.excerpt, atBottom());
+          this.list.rebuild(this.history, this.live, this.excerpt, following());
         }
       }
       return this.controls();
@@ -543,11 +483,13 @@ export class RootOutput {
     if ((record.type === "run.started" && this.list.inputs)
       || (this.list.mediaAck && this.list.missingMedia(record))) queueMicrotask(() => this.controls());
     if (this.history.newer || this.history.base.run_id) return;
-    this.follow = atBottom();
+    this.follow = following();
     if (trimmed) this.list.rebuild(this.history, this.live, this.excerpt, this.follow);
     else {
+      const card = !this.follow && readingCard();
       this.list.append(this.live.records.at(-1)!);
       if (this.follow) viewport.scrollTop = viewport.scrollHeight;
+      else if (card) restoreCards(card);
     }
   }
 
@@ -622,7 +564,7 @@ export class RootOutput {
       inputs.failed.add(start);
     }
     if (live && this.live.accountInput(start) && !history.newer && !history.base.run_id) {
-      this.list.rebuild(history, this.live, this.excerpt, atBottom());
+      this.list.rebuild(history, this.live, this.excerpt, following());
     } else this.list.replaceInput(start);
   }
 
@@ -654,12 +596,12 @@ export class RootOutput {
       // evicted. In that case leave the visible window and its cursors intact.
       if (page.next_before_seq && target.evicts(direction, this.list.anchor()?.seq)
         && !target.evicts(direction, requested?.seq)) return;
-      const follow = switching || (direction === "first" && atBottom());
+      const follow = switching || (direction === "first" && following());
       if (mediaAck) for (const row of page.records) this.list.checked.add(row);
       target.insert(direction, page);
       this.history = target;
       this.list.rebuild(target, this.live, this.excerpt, follow);
-      this.follow = atBottom();
+      this.follow = following();
       if (switching) {
         const reading = search.contains(document.activeElement);
         search.open = false;

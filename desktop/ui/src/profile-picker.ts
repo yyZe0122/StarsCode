@@ -8,7 +8,7 @@ import "./profile-picker.css";
 const layers = { global: "全局", workspace: "工作区", project: "项目" };
 
 export function createProfilePicker(session: ThreadSession, panel: HTMLElement, currentDraft: () => Draft,
-  changed: () => void, watchProfile: WatchProfile) {
+  changed: () => void, watchProfile: WatchProfile, returnTo: HTMLElement) {
   const trigger = element("button", "", "quiet profile-trigger");
   trigger.setAttribute("aria-haspopup", "dialog");
   const clear = element("button", "清除角色", "quiet profile-clear");
@@ -31,7 +31,7 @@ export function createProfilePicker(session: ThreadSession, panel: HTMLElement, 
     if (active && !active.valid()) {
       active.dismiss();
       if (!trigger.hidden && trigger.disabled) {
-        (clear.hidden || clear.disabled ? panel.querySelector<HTMLTextAreaElement>("#draft")! : clear).focus();
+        returnTo.focus();
       }
     }
   }
@@ -134,10 +134,13 @@ export function createProfilePicker(session: ThreadSession, panel: HTMLElement, 
         choose.onclick = () => {
           if (!canSelect()) return;
           dismiss();
-          draft.profile = { ref, label, driver, model, ack, workspace, generation };
+          draft.profile = {
+            ref, label, effectiveMode: effective_mode, permission: result.selection.effective_permission,
+            driver, model, ack, workspace, generation,
+          };
           delete draft.error;
           changed();
-          trigger.focus();
+          returnTo.focus();
         };
       } catch (error) {
         if (!reader.current()) return;
@@ -202,7 +205,7 @@ export function createProfilePicker(session: ThreadSession, panel: HTMLElement, 
     close.onclick = () => {
       dismiss();
       changed();
-      trigger.focus();
+      returnTo.focus();
     };
     dialog.oncancel = event => {
       event.preventDefault();

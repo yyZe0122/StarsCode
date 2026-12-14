@@ -6,40 +6,11 @@
   color: var(--accent);
   background: var(--tint);
 }
-body:has(#workflow-progress[open]:not(:modal)) #details {
-  right: calc(var(--task-width) + 0.75rem);
-}
-@supports not (position-anchor: --session-trigger) {
-  body:has(#workflow-progress[open]:not(:modal)) .session-actions {
-    right: calc(var(--task-width) + var(--gutter));
-  }
-}
 #workflow-progress {
-  position: static;
-  flex: none;
-  width: var(--task-width);
-  height: 100%;
-  max-height: none;
-  max-width: 100%;
-  margin: 0;
-  padding: 0;
-  color: inherit;
-  background: var(--side);
-  border: 0;
-  border-left: 1px solid var(--line);
-}
-#workflow-progress[open] {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   grid-template-rows: auto auto minmax(0, 1fr);
 }
-#workflow-progress:modal {
-  position: fixed;
-  inset: 0 0 0 auto;
-  width: min(25rem, 100% - 1.5rem);
-  box-shadow: -8px 0 32px #10101821;
-}
-#workflow-progress::backdrop { background: #13131b62; }
 #workflow-progress > header {
   min-height: 3.5rem;
   padding: 0.375rem 0.625rem 0.375rem 1rem;
@@ -58,8 +29,8 @@ body:has(#workflow-progress[open]:not(:modal)) #details {
   color: var(--warn);
 }
 #workflow-progress-body {
+  max-height: min(62vh, 40rem);
   overflow: auto;
-  overscroll-behavior: contain;
   outline-offset: -2px;
   padding: 0.375rem 1rem 1.25rem;
   scrollbar-gutter: stable;
@@ -73,7 +44,7 @@ body:has(#workflow-progress[open]:not(:modal)) #details {
 }
 #workflow-identity p, .progress-pending p, .progress-definition p { margin-top: 0.375rem; }
 #workflow-identity p { unicode-bidi: plaintext; }
-#workflow-progress code {
+#workflow-progress code:not(.output-body code) {
   display: block;
   user-select: all;
   font-size: 0.75rem;
@@ -123,6 +94,7 @@ body:has(#workflow-progress[open]:not(:modal)) #details {
   grid-template-columns: minmax(0, 1fr);
   grid-template-rows: auto auto auto minmax(0, 1fr);
   padding-inline: 1rem;
+  max-height: min(62vh, 40rem);
   min-height: 0;
 }
 .progress-history .line { flex-wrap: wrap; gap: 0.25rem; }

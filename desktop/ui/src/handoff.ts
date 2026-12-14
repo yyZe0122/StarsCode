@@ -53,9 +53,10 @@ function matches(record: PreparedHandoff, root: RootView, { prepare }: HandoffRe
     && /^[0-9a-f]{64}$/.test(record.sha256) && /^[0-9a-f]{64}$/.test(record.confirmation_sha256);
 }
 
-export function createHandoff(session: ThreadSession, panel: HTMLElement, submit: (params: StartTurnParams) => void) {
-  const details = element("button", "交接详情", "quiet");
-  let active: { dialog: HTMLDialogElement; valid: () => boolean; refresh: () => void } | undefined;
+export function createHandoff(session: ThreadSession, inputField: HTMLTextAreaElement, submit: (params: StartTurnParams) => void) {
+  const panel = document.getElementById("conversation-cards")!;
+  const details = element("button", "查询交接记录", "quiet");
+  let active: { card: HTMLElement; valid: () => boolean; refresh: () => void; close: () => void } | undefined;
 
   function negotiated() {
     const { connection } = session;
@@ -67,28 +68,42 @@ export function createHandoff(session: ThreadSession, panel: HTMLElement, submit
   function open(title: string) {
     const { generation, root, workspace } = session;
     const instance = negotiated()?.instance_id;
-    if (active?.dialog.open || !instance || !root) return;
-    const dialog = element("dialog", "", "handoff");
-    dialog.setAttribute("aria-label", title);
+    if (!instance || !root) return;
+    if (active) {
+      active.card.scrollIntoView({ block: "start" });
+      active.card.focus({ preventScroll: true });
+      return;
+    }
+    const card = element("section", "", "chat-card handoff");
+    card.tabIndex = -1;
+    card.setAttribute("aria-label", title);
     const header = element("div", "", "line");
-    const close = element("button", "关闭");
-    close.onclick = () => dialog.close();
+    const close = element("button", "关闭", "quiet");
     header.append(element("h2", title), close);
-    dialog.append(header);
-    panel.append(dialog);
+    card.append(header);
+    panel.append(card);
     const page = {
-      dialog, root,
-      valid: () => dialog.open && negotiated()?.instance_id === instance
+      root, card,
+      valid: () => active?.card === card && negotiated()?.instance_id === instance
         && session.generation === generation && session.workspace === workspace
         && session.selectedTree === root.tree_id && session.root?.run_id === root.run_id,
       refresh() {},
+      close() {
+        if (active?.card !== card) return;
+        active = undefined;
+        if (card.contains(document.activeElement)) inputField.focus({ preventScroll: true });
+        card.remove();
+      },
     };
     active = page;
-    dialog.onclose = () => {
-      if (active === page) active = undefined;
-      dialog.remove();
+    close.onclick = page.close;
+    card.onkeydown = event => {
+      if (event.key !== "Escape" || event.isComposing || event.keyCode === 229) return;
+      event.preventDefault();
+      page.close();
     };
-    dialog.showModal();
+    close.focus({ preventScroll: true });
+    card.scrollIntoView({ block: "start" });
     return page;
   }
 
@@ -96,19 +111,19 @@ export function createHandoff(session: ThreadSession, panel: HTMLElement, submit
     const state = session.root?.handoff_state;
     details.hidden = !session.root || session.workflowTree;
     details.disabled = !negotiated();
-    const label = state ? `交接详情 · ${states[state]}` : "交接详情";
+    const label = state ? `交接 · ${states[state]}` : "查询交接记录";
     if (details.textContent !== label) details.textContent = label;
-    if (!active?.dialog.open) return;
+    if (!active) return;
     if (active.valid()) active.refresh();
-    else active.dialog.close();
+    else active.close();
   }
 
   function preview(request: HandoffRequest, draft: Draft) {
     if (draft.attachment || session.deleteBlocked) return;
     const page = open("交接预览");
     if (!page) return;
-    const { root, dialog, valid } = page;
-    const { prepare, input, drawing } = request;
+    const { root, card, valid } = page;
+    const { prepare, input } = request;
     const ack = negotiated();
     const revision = draft.revision;
     const edits = { ...draft.edits };
@@ -116,7 +131,7 @@ export function createHandoff(session: ThreadSession, panel: HTMLElement, submit
     // identity, even if the user changes a field back to its original value.
     page.valid = () => valid() && session.root === root && session.caughtUp && !draft.attachment && !session.deleteBlocked
       && negotiated() === ack && !!ack?.capabilities.includes("turn_selection") && !draft.sending && draft.unresolvedAt === undefined
-      && draft.revision === revision && drawing === !!draft.drawing?.enabled && (!drawing || ack.capabilities.includes("media_output"))
+      && draft.revision === revision
       && draft.edits.input === edits.input && draft.edits.input?.value === input && choices.every((key) => draft.edits[key] === edits[key]);
 
     const info = element("div");
@@ -133,9 +148,8 @@ export function createHandoff(session: ThreadSession, panel: HTMLElement, submit
     const refresh = element("button", "重新准备");
     const confirm = element("button", "确认交接并发送", "primary");
     actions.append(refresh, confirm);
-    dialog.append(element("p", `工作区 ${prepare.workspace}\n树 ID ${root.tree_id}\n上一轮 ID ${root.run_id}`),
+    card.append(element("p", `工作区 ${prepare.workspace}\n树 ID ${root.tree_id}\n上一轮 ID ${root.run_id}`),
       info, label, status, element("h3", "下一轮任务"), element("p", input, "sent"),
-      element("p", drawing ? "本轮绘图已开启。将在目标 Native 模型请求生成一张 WebP 图片。" : "本轮绘图已关闭。"),
       element("p", "确认后将在目标后端新建会话，发送以上交接正文和任务。"), actions);
 
     let prepared: PreparedHandoff | undefined;
@@ -183,17 +197,18 @@ export function createHandoff(session: ThreadSession, panel: HTMLElement, submit
       if (!prepared || !page.valid() || !matches(prepared, root, request)) return;
       const { tree_id, ...target } = prepare;
       const { base_seq, body, confirmation_sha256 } = prepared;
-      dialog.close();
-      submit({ ...target, input, session_id: tree_id, ...(drawing ? { output_modality: "image" } : {}),
+      page.close();
+      submit({ ...target, input, session_id: tree_id,
         handoff: { confirmed: true, base_seq, body, confirmation_sha256 } });
     };
     void load();
   }
 
   details.onclick = () => {
-    const page = open("交接详情 · 只读");
+    details.closest<HTMLElement>(":popover-open")?.hidePopover();
+    const page = open("交接记录 · 只读");
     if (!page) return;
-    const { root, dialog } = page;
+    const { root, card } = page;
     const form = element("form", "", "line");
     const current = element("button", "查看当前轮");
     current.type = "button";
@@ -206,7 +221,7 @@ export function createHandoff(session: ThreadSession, panel: HTMLElement, submit
     const scope = element("p");
     const result = element("div");
     result.setAttribute("role", "status");
-    dialog.append(element("p", `树 ID ${root.tree_id}。查询不会改变当前轮次或下一轮选择。`), form, scope, result);
+    card.append(element("p", `树 ID ${root.tree_id}。查询不会改变当前轮次或下一轮选择。`), form, scope, result);
     let query: RunParams | undefined;
     let observed = root.handoff_state;
     const read = async (run_id: string) => {

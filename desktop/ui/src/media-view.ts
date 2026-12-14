@@ -198,8 +198,7 @@ export class MediaViewer {
       if (canvas) canvas.width = canvas.height = 0;
       dialog.remove();
       if (document.activeElement === document.body) {
-        document.querySelector<HTMLElement>("#workflow-progress:modal #workflow-close")?.focus();
-        if (document.activeElement === document.body) document.getElementById("output-scroll")!.focus({ preventScroll: true });
+        document.getElementById("output-scroll")!.focus({ preventScroll: true });
       }
     };
     document.body.append(dialog);

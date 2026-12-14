@@ -16,6 +16,16 @@ import "./composer.css";
 // available for verification even after the running controls disappear.
 type ComposerDraft = Draft & { cancelNotice?: string; checkingModel?: boolean; inherited?: TurnModel; readOnlyReason?: string };
 
+function icon(path: string) {
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("aria-hidden", "true");
+  const shape = document.createElementNS(svg.namespaceURI, "path");
+  shape.setAttribute("d", path);
+  svg.append(shape);
+  return svg;
+}
+
 function select(...values: string[]) {
   const menu = element("select");
   menu.append(new Option("不指定", ""), ...values.map((value) => new Option(value, value)));
@@ -39,7 +49,7 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
   const panel = element("section", "", "composer");
   panel.setAttribute("aria-label", "轮次控制");
   const last = element("details", "", "last");
-  const receipt = element("summary", "本窗口已发送");
+  const receipt = element("summary", "最近一次发送回执");
   const sentIds = element("p", "", "hint");
   const sent = element("p", "", "sent");
   last.append(receipt, sentIds, sent);
@@ -47,15 +57,17 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
   const models = element("div", "", "model-choice");
   const active = element("p", "", "hint");
   const planned = element("p");
-  const restore = element("button", "恢复继承", "quiet restore-model");
-  const manual = element("button", "选项", "quiet manual");
-  const settings = element("div", "", "settings");
+  const restore = element("button", "撤销换模", "quiet restore-model");
+  const manual = element("button", "", "quiet access");
+  const permission = element("span");
+  manual.append(icon("M12 2 4 5v6c0 5 4 9 8 11 4-2 8-6 8-11V5z M9 12l2 2 4-4"), permission);
+  const settings = element("section", "", "turn-settings");
   settings.id = "turn-settings";
-  settings.tabIndex = 0;
-  settings.setAttribute("role", "region");
-  settings.setAttribute("aria-label", "轮次选项与完整绑定");
+  settings.popover = "auto";
+  settings.tabIndex = -1;
+  settings.setAttribute("aria-label", "模式、角色与完整绑定");
+  manual.popoverTargetElement = settings;
   manual.setAttribute("aria-controls", settings.id);
-  manual.setAttribute("aria-label", "轮次选项与完整绑定");
   const note = element("p", "", "hint");
   const fields = element("div", "", "choices");
   const reset = element("button", "清除选择", "quiet");
@@ -74,28 +86,27 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
   controls.mode.setAttribute("aria-label", "下一轮请求模式");
   controls.mode.title = "下一轮请求模式";
   for (const key of choices) {
-    if (key === "mode") continue;
     const label = element("label", labels[key]);
     label.append(controls[key]);
     fields.append(label);
   }
   const caption = element("div", "", "line");
-  const heading = element("h3", "轮次选项");
-  caption.append(heading, reset);
-  settings.append(caption, active, planned, fields, note);
-
-  function showSettings(open: boolean, forProfile = false) {
-    settings.hidden = !open;
-    manual.setAttribute("aria-expanded", String(open));
-    if (open) {
-      settings.scrollTop = 0;
-      heading.textContent = forProfile ? "选用角色模板前请先清除选择" : draft.profile ? "角色绑定" : "轮次选项";
-    }
-  }
-  manual.onclick = () => {
-    showSettings(settings.hidden);
-    if (!settings.hidden) settings.focus();
+  const heading = element("h3", "模式与绑定");
+  const done = element("button", "完成", "quiet");
+  done.onclick = () => {
+    settings.hidePopover();
+    manual.focus();
   };
+  caption.append(heading, done);
+  const roleActions = element("div", "", "line role-actions");
+  settings.append(caption, active, planned, roleActions, fields, note, last);
+
+  function showSettings(open: boolean) {
+    if (open) {
+      if (!settings.matches(":popover-open")) settings.showPopover();
+      settings.scrollTop = 0;
+    } else if (settings.matches(":popover-open")) settings.hidePopover();
+  }
   // Only a successful first-turn receipt identifies a template-bound tree.
   // A cold root_view exposes the binding, not its origin.
   const profiledTrees = new Set<string>();
@@ -106,25 +117,31 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
     edited();
   }, () => {
     showSettings(true);
-    if (controls.model.disabled) manual.focus();
-    else controls.model.focus();
+    settings.focus();
   });
   picker.trigger.onclick = () => {
     showSettings(false);
     if (main?.message) refreshMain(true);
   };
-  const roles = createProfilePicker(session, panel, () => draft, update, watchProfile);
+  const roles = createProfilePicker(session, panel, () => draft, edited, watchProfile, manual);
   roles.trigger.onclick = () => {
     if (picker.menu.matches(":popover-open")) picker.menu.hidePopover();
     if (choices.some(key => draft.edits[key])) {
-      showSettings(true, true);
+      showSettings(true);
+      heading.textContent = "选用角色前请先清除选择";
       reset.focus();
       return;
     }
     showSettings(false);
     roles.open();
   };
-  models.append(picker.trigger, restore, roles.trigger, roles.clear);
+  const profileModel = element("button", "", "quiet profile-model");
+  profileModel.popoverTargetElement = settings;
+  const effort = element("span", "", "turn-effort");
+  // A turn-specific effort belongs beside the model. Only render a value
+  // when the negotiated turn selection supplies it.
+  models.append(picker.trigger, profileModel, effort);
+  roleActions.append(roles.trigger, roles.clear, restore, reset);
 
   const editor = element("div", "", "editor");
   const status = element("div", "", "turn-status");
@@ -136,16 +153,12 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
   const check = element("button");
   const cancel = element("button", "取消当前整轮", "cancel");
   const send = element("button", "", "primary send");
-  const draw = element("button", "本轮绘图", "quiet draw");
-  draw.onclick = () => {
-    if (draw.disabled || session.workflowTree || session.deleteBlocked) return;
-    draft.drawing = { enabled: !draft.drawing?.enabled };
-    edited();
-  };
+  send.append(icon("M12 20V4m-7 7 7-7 7 7"));
   hint.setAttribute("role", "status");
   feedback.setAttribute("role", "status");
   feedback.tabIndex = 0;
-  const handoff = createHandoff(session, panel, submit);
+  const handoff = createHandoff(session, input, submit);
+  settings.append(handoff.details);
   const attachments = createMediaPicker(() => {
     const { generation, connection } = session;
     const owner = draft;
@@ -162,23 +175,28 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
     if (session.deleteBlocked) return;
     delete draft.attachment;
     edited();
-  }, input);
-  activity.append(last, workflowRecords, mediaRecords, handoff.details, check, cancel);
+  }, input, icon("M20.5 11.2 11 20.7a6 6 0 0 1-8.5-8.5l10-10a4 4 0 0 1 5.7 5.7l-9.4 9.4a2 2 0 0 1-2.8-2.8l8.7-8.7"));
+  const archive = element("div", "", "project-records");
+  archive.append(workflowRecords, mediaRecords);
+  document.getElementById("browser")!.append(archive);
+  activity.append(check, cancel);
   messages.append(feedback, hint);
-  status.append(activity, messages);
-  actions.append(attachments.pick, models, controls.mode, draw, manual, send, picker.menu);
-  editor.append(attachments.row, input, actions, settings);
-  const dialog = element("dialog");
-  dialog.setAttribute("aria-label", "确认取消整轮");
+  status.append(messages, activity);
+  actions.append(attachments.pick, models, send, picker.menu);
+  editor.append(attachments.row, input, actions);
+  const card = element("section", "", "chat-card cancel-run");
+  card.hidden = true;
+  card.setAttribute("aria-label", "确认取消整轮");
   const identity = element("p");
   const keep = element("button", "继续运行");
   const confirm = element("button", "确认取消整轮", "cancel");
   const buttons = element("div", "", "line");
   buttons.append(keep, confirm);
-  dialog.append(element("h3", "请求取消当前轮次及其所有子任务？"), identity, buttons);
-  panel.append(status, editor, dialog);
+  card.append(element("h3", "取消当前轮次及其所有活动子任务？"), identity, buttons);
+  document.getElementById("conversation-cards")!.append(card);
+  panel.append(status, editor, manual, settings);
   panel.hidden = true;
-  document.querySelector("main")!.append(panel);
+  document.getElementById("compose-stage")!.append(panel);
 
   // Keep aliases separate while editing, but retire every alias on removal.
   const drafts = new Map<string, Map<string, ComposerDraft>>();
@@ -264,13 +282,13 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
 
   function canCancel() {
     const { root } = session;
-    return session.caughtUp && root?.state === "running" && root.tree_id === session.selectedTree
+    return !session.deleteBlocked && session.caughtUp && root?.state === "running" && root.tree_id === session.selectedTree
       && !(draft.cancel?.run === root.run_id && draft.cancel.blocked);
   }
 
   function confirmedTarget() {
     const { connection, generation, root } = session;
-    return target && dialog.open && connection.status === "connected"
+    return target && !card.hidden && connection.status === "connected"
       && target.instance === connection.negotiated.instance_id && target.generation === generation
       && target.tree_id === root?.tree_id && target.run_id === root.run_id && canCancel();
   }
@@ -288,7 +306,8 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
     panel.hidden = !workspace || connection.status === "closed";
     if (panel.hidden) {
       if (draft) roles.update();
-      if (dialog.open) dialog.close();
+      showSettings(false);
+      card.hidden = true;
       return;
     }
     const group = draftsFor(selectedTree);
@@ -299,7 +318,7 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
       last.open = false;
       showSettings(false);
     }
-    if (dialog.open && !confirmedTarget()) dialog.close();
+    if (!card.hidden && !confirmedTarget()) closeCancel();
     for (const name of names) {
       const value = draft.edits[name]?.value ?? "";
       if (controls[name].value !== value) controls[name].value = value;
@@ -313,28 +332,24 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
     // Keep that text copyable without offering a normal turn.
     editor.hidden = workflowTree && !draft.edits.input && !draft.attachment;
     actions.hidden = workflowTree;
-    picker.trigger.hidden = controls.mode.hidden = fields.hidden = reset.hidden = stagedRole;
-    if (!settings.hidden && !selected.length) heading.textContent = stagedRole ? "角色绑定" : "轮次选项";
+    manual.hidden = workflowTree;
+    picker.trigger.hidden = fields.hidden = reset.hidden = stagedRole;
+    profileModel.hidden = !stagedRole;
+    if (!selected.length || !settings.matches(":popover-open")) heading.textContent = stagedRole ? "角色绑定" : "模式与绑定";
     const capable = connection.status !== "connected" || connection.negotiated.capabilities.includes("turn_selection");
     antigravity.disabled = connection.status !== "connected" || !!antigravityProblem(connection.negotiated);
     // Keep the confirmed draft copyable, but do not accept edits a late
     // delete receipt would discard. The lock follows this tree across views.
     const deleting = session.deleteBlocked;
     if (deleting && draft.sending) draft.revision = (draft.revision ?? 0) + 1;
-    const drawing = !!draft.drawing?.enabled;
     const video = draft.attachment && videoMime(draft.attachment.file.type);
     const canVideo = connection.status === "connected" && supportsVideoInput(connection.negotiated);
     attachments.render(draft.attachment, connection.status === "connected" && connection.negotiated.capabilities.includes("media_attachments"),
-      deleting || workflowTree, canVideo && !drawing ? "both" : "image");
-    const canDraw = connection.status === "connected" && connection.negotiated.capabilities.includes("media_output");
-    draw.disabled = deleting || workflowTree || (!drawing && (!canDraw || !!video));
-    draw.setAttribute("aria-pressed", String(drawing));
-    draw.classList.toggle("staged", drawing);
-    draw.title = video ? "视频不能与绘图同发。" : canDraw ? "本轮请求生成一张 WebP 图片，需要 Native Responses 模型开启 imageOutput。" : "本次连接未授予 media_output。";
+      deleting || workflowTree, canVideo ? "both" : "image");
     input.readOnly = deleting || workflowTree;
     manual.disabled = deleting || workflowTree;
     picker.trigger.disabled = manual.disabled || stagedRole;
-    if (deleting && picker.menu.matches(":popover-open")) picker.menu.hidePopover();
+    if ((deleting || workflowTree) && picker.menu.matches(":popover-open")) picker.menu.hidePopover();
     for (const name of choices) controls[name].disabled = deleting || stagedRole || workflowTree || !capable
       || (profiled && (name === "mode" || name === "role"));
     reset.disabled = deleting || stagedRole || workflowTree || !selected.length;
@@ -346,13 +361,20 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
     const source = root?.selection;
     const driver = controls.driver.value || source?.driver || (controls.model.value ? "native" : binding?.driver);
     const model = controls.model.value || (selectedTree ? source?.model ?? "等待同步" : binding?.model ?? (main?.message ? "待核对" : "Core 默认"));
-    const mode = selectedTree ? `沿用 ${source?.requested_mode ?? "模式"}` : "默认 agent";
+    const mode = selectedTree ? `当前 · ${source?.requested_mode ?? "待核实"}` : "默认 · agent";
     if (controls.mode.options[0].text !== mode) controls.mode.options[0].text = mode;
     const selection = selected.map((name) => `${labels[name]} ${controls[name].value}`).join(" · ");
     const { trigger, label } = picker;
     const origin = !controls.model.value && binding ? sources[binding.basis] : "";
-    const prefix = selectedTree ? staged ? "下轮" : "下轮沿用" : staged ? "本次" : "主模型";
-    show(label, `${prefix} · ${model}`);
+    const prefix = selectedTree ? "下一轮" : staged ? "本次" : "主模型";
+    const display = draft.profile?.model || model;
+    const name = display.slice(display.indexOf("/") + 1) || display;
+    show(label, name);
+    profileModel.disabled = deleting || workflowTree;
+    if (draft.profile) {
+      show(profileModel, `${draft.profile.ref.profile_id} · ${name}`);
+      profileModel.title = draft.profile.label;
+    }
     const role = controls.role.value || source?.role || (!selectedTree && "general");
     show(active, source ? `当前 · ${source.driver} · ${source.model} · 职责 ${source.role} · 生效模式 ${source.effective_mode}` : "");
     show(planned, draft.profile ? `角色预检 · ${draft.profile.driver} · ${draft.profile.label}\n版本 ${draft.profile.ref.revision}`
@@ -360,8 +382,16 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
     trigger.title = [active.textContent, planned.textContent, selection, !staged && main?.message].filter(Boolean).join("\n");
     trigger.setAttribute("aria-label", `选择下一轮模型，${trigger.title}`);
     trigger.classList.toggle("staged", !!staged);
-    manual.title = stagedRole ? "查看角色预检时的绑定" : "查看绑定或手填后端、模型、实例和职责";
-    manual.classList.toggle("staged", !!(controls.role.value || (!controls.model.value && controls.provider.value)));
+    const effective = draft.profile?.effectiveMode ?? (role === "explore" ? "plan" :
+      controls.mode.value || source?.effective_mode || (selectedTree ? "" : "agent"));
+    const changed = !!source && effective !== source.effective_mode;
+    const bits = draft.profile?.permission ?? (!changed && !staged ? source?.effective_permission : undefined);
+    const access = !effective ? "权限待核实" : effective === "plan" ? "只读" : bits === undefined ? "代理模式"
+      : (bits & 1) ? "可写入" : "受限代理";
+    show(permission, (changed ? "下轮 · " : "") + access);
+    manual.title = [active.textContent, planned.textContent, bits !== undefined ? "权限位 " + bits : "", "模式、角色、手填模型与回执"].filter(Boolean).join("\n");
+    manual.setAttribute("aria-label", `${permission.textContent}，${manual.title}`);
+    manual.classList.toggle("staged", changed || !!controls.role.value);
     const inherited = profiled ? "此会话沿用冻结角色和请求模式，普通续轮不能换模型。切换后端需先交接。"
       : selectedTree ? "留空沿用当前绑定，续轮不能更换根角色。" : "留空继承主模型及其后端，默认职责为 general。";
     show(note, stagedRole ? "角色决定模型、模式和职责。清除角色后可手动选择。" : capable ? `${inherited}手填模型时请核对后端和实例。explore 始终只读。`
@@ -383,25 +413,26 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
     }
     const cancellation = draft.cancel;
     const cancelMessage = cancellation?.message && !root ? `轮次 ${cancellation.run} · ${cancellation.message}` : cancellation?.message;
-    show(hint, typeof next === "string" ? (next === draft.error ? "" : next)
-      : drawing ? "本轮生成一张 WebP（最多 512 KiB）。需 Native Responses 开启 imageOutput，角色须允许图片输出。"
-        + (draft.attachment ? "附图还需 imageInput 和图片输入权限。" : "")
+    const drafting = root?.state === "running" && !waiting && !workflowTree && !deleting && session.caughtUp && !draft.sending;
+    show(hint, typeof next === "string" ? (next === draft.error || drafting ? "" : next)
       : preview ? "先核对交接正文，确认后才会发送下一轮。"
       : (draft.profile?.driver ?? driver) === "antigravity" ? "Antigravity CLI 仅支持无额外系统规则的文本对话。需现场批准的操作默认拒绝，已有官方策略仍生效。"
       : video ? "可只发视频或附问题。需 Native Gemini 开启 videoInput，角色须允许视频。最多 8 MiB、60 秒，追问时会回放原视频。"
       : draft.attachment ? "可只发图片。发送时上传原图，需 Native Chat 或 Responses 模型开启 imageInput，角色也须允许图片。" : "");
-    show(feedback, [draft.error, draft.cancelNotice, cancelMessage].filter(Boolean).join("\n"));
+    const delivery = root?.handoff_state === "unconfirmed" || root?.handoff_state === "pending" ? handoff.details.textContent : "";
+    show(feedback, [draft.error, draft.cancelNotice, cancelMessage, delivery].filter(Boolean).join("\n"));
     check.hidden = !waiting && !draft.cancelNotice;
     check.disabled = connection.status !== "connected" || session.loading;
     if (!check.hidden) check.textContent = mustReopen() ? "重新核实会话"
       : waiting ? "已核实，恢复发送" : "已核实，关闭提示";
-    cancel.hidden = root?.state !== "running";
+    cancel.hidden = root?.state !== "running" || !card.hidden;
     cancel.disabled = !canCancel();
     input.setAttribute("aria-label", workflowTree ? "未发送的普通草稿，只读" : selectedTree ? "下一轮草稿" : "新对话草稿");
-    input.placeholder = !cancel.hidden ? "起草下一轮任务，当前轮结束后手动发送"
+    input.placeholder = root?.state === "running" ? "起草下一轮任务，当前轮结束后手动发送"
       : preview ? "输入任务，Ctrl+Enter 准备交接" : draft.attachment ? "添加说明（可选），Ctrl+Enter 发送附件" : "描述任务，Ctrl+Enter 发送";
-    show(send, preview ? "准备交接" : selectedTree ? "发送下一轮" : "新建并发送");
-    send.title = `${send.textContent} (Ctrl+Enter)`;
+    const action = preview ? "准备交接" : selectedTree ? "发送下一轮" : "新建并发送";
+    send.title = `${action} (Ctrl+Enter)`;
+    send.setAttribute("aria-label", action);
     send.disabled = typeof next === "string" || !hasInput(next.input);
   }
 
@@ -418,7 +449,7 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
     if (reset.disabled) return;
     for (const name of choices) delete draft.edits[name];
     edited();
-    manual.focus();
+    settings.focus();
   };
   restore.onclick = () => {
     if (restore.hidden || restore.disabled || session.deleteBlocked || session.workflowTree || draft.profile) return;
@@ -427,6 +458,7 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
     delete draft.edits.provider;
     refreshMain(true);
     edited();
+    showSettings(false);
     picker.trigger.focus();
   };
   check.onclick = () => {
@@ -452,7 +484,8 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
       try {
         const { result, canSelect } = await createProfileReader(session, current).preflight(profile.ref);
         if (!current()) return false;
-        if (result.state === "allowed" && canSelect() && sameModel(profile, result.selection)) return true;
+        if (result.state === "allowed" && canSelect() && sameModel(profile, result.selection)
+          && profile.effectiveMode === result.selection.effective_mode && profile.permission === result.selection.effective_permission) return true;
         profile.invalid = true;
         owner.error = "角色的模型或准入条件已变化，草稿已保留。请重新预检并选用角色。"
           + (result.state === "blocked" ? " " + (modelHint(result.reason) || result.reason) : "");
@@ -489,18 +522,17 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
     const { generation, connection, root, selectedTree } = session;
     if (session.workflowTree || session.deleteBlocked || draft.sending || connection.status !== "connected") return;
     const owner = draft;
-    const { profile, attachment, drawing, revision } = owner;
+    const { profile, attachment, revision } = owner;
     const submitted = { ...owner.edits };
     const inherited = !profile && !submitted.model && !selectedTree ? main?.binding : undefined;
-    if (profile?.ref !== params.profile_ref || (attachment && (params.handoff || videoMime(attachment.file.type) && params.output_modality))
-      || !!drawing?.enabled !== !!params.output_modality) return;
+    if (profile?.ref !== params.profile_ref || (attachment && params.handoff)) return;
     const ack = connection.negotiated;
     const current = () => session.connection === connection && connection.negotiated === ack
       && generation === session.generation && params.workspace === session.workspace
       && session.selectedTree === selectedTree && session.root === root && !session.workflowTree
       && !session.deleteBlocked && !session.loading && (!selectedTree || (session.caughtUp
         && root?.tree_id === selectedTree && root.state !== "running" && !session.isRemoved(selectedTree)))
-      && draft === owner && owner.revision === revision && owner.attachment === attachment && owner.drawing === drawing
+      && draft === owner && owner.revision === revision && owner.attachment === attachment
       && owner.profile === profile && (!profile || currentProfile(session, profile))
       && (!inherited || main?.binding === inherited)
       && names.every(key => owner.edits[key] === submitted[key]);
@@ -539,7 +571,6 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
       }
       if (profile && owner.profile === profile) delete owner.profile;
       if (attachment && owner.attachment === attachment) delete owner.attachment;
-      if (owner.drawing === drawing) delete owner.drawing;
       if (session.isRemoved(result.tree_id)) return;
       const archived = hasInputHistory(connection) || hasInputHistory(session.connection);
       const sent = { ...result, input: archived ? "" : params.input, previous: root?.run_id ?? "" };
@@ -553,7 +584,7 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
       if (profile) profiledTrees.add(result.tree_id);
       const group = draftsFor(result.tree_id);
       if (sameInstance && generation === session.generation && draft === owner
-        && (!(profile || attachment || params.output_modality) || connection === session.connection)) {
+        && (!(profile || attachment) || connection === session.connection)) {
         draftsFor("").delete(params.workspace);
         owner.sent = sent;
         group.set(params.workspace, owner);
@@ -581,10 +612,10 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
           + writeError(error).message;
         return;
       }
-      if (attachment || params.output_modality || videoFollowup(ack, params)) {
+      if (attachment || videoFollowup(ack, params)) {
         const failure = error as BridgeError;
         const { code, request_id } = failure;
-        const action = params.output_modality ? "绘图" : attachment ? "附件发送" : "续轮";
+        const action = attachment ? "附件发送" : "续轮";
         const info = [code, request_id].filter(Boolean).join(" · ");
         if (uncertainWrites.has(code)) {
           owner.unresolvedAt = generation;
@@ -593,10 +624,9 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
           owner.error = "本轮未投递，请核对连接、草稿和选择。转义后完整请求也须符合 1 MiB 限制。";
         } else {
           if (profile && (code === "instance_changed" || profileRejected(code))) profile.invalid = true;
-          const hint = attachment ? mediaFailure(attachment, failure) : !params.output_modality && code === "modality_unsupported"
+          const hint = attachment ? mediaFailure(attachment, failure) : code === "modality_unsupported"
             ? "请核对模型、冻结角色和需要回放的历史附件。" : "";
-          const output = params.output_modality && code === "modality_unsupported" ? "请核对实际模型的 imageOutput、角色输出权限及待回放的输入。" : "";
-          owner.error = [action + "被拒绝。", modelHint(code), output, hint || attachment?.invalid, info].filter(Boolean).join(" ");
+          owner.error = [action + "被拒绝。", modelHint(code), hint || attachment?.invalid, info].filter(Boolean).join(" ");
         }
         return;
       }
@@ -629,7 +659,7 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
     const next = nextRequest();
     if (typeof next === "string" || !hasInput(next.input)) return;
     const videoReplay = !("prepare" in next) && session.connection.status === "connected" && videoFollowup(session.connection.negotiated, next);
-    if ((draft.attachment || draft.drawing?.enabled || videoReplay) && /[\uD800-\uDFFF]/u.test(next.input)) {
+    if ((draft.attachment || videoReplay) && /[\uD800-\uDFFF]/u.test(next.input)) {
       draft.error = "正文包含无效的 Unicode 字符。";
       update();
       return;
@@ -640,7 +670,6 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
       return;
     }
     if ("prepare" in next) {
-      // A delayed catalog check must not open a second modal over Settings.
       if (document.querySelector("dialog:modal")) {
         draft.error = "请关闭当前面板，核对草稿后再准备交接。";
         update();
@@ -658,28 +687,45 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
     if (event.isComposing || event.keyCode === 229) return;
     if (event.repeat && event.key === "Enter" && event.target instanceof HTMLButtonElement) event.preventDefault();
     if (event.key !== "Escape" || (event.target as Element).closest("dialog")) return;
-    if (!settings.hidden && editor.contains(event.target as Node)) {
+    if (settings.matches(":popover-open") && settings.contains(event.target as Node) && !last.open) {
+      event.preventDefault();
       showSettings(false);
       manual.focus();
     } else if (last.open && last.contains(event.target as Node)) {
+      event.preventDefault();
       last.open = false;
       receipt.focus();
     }
   };
 
+  function closeCancel() {
+    const restore = card.contains(document.activeElement);
+    target = undefined;
+    card.hidden = true;
+    cancel.hidden = session.root?.state !== "running";
+    if (restore) (cancel.hidden || cancel.disabled ? input : cancel).focus({ preventScroll: true });
+  }
   cancel.onclick = () => {
     const { connection, generation, root } = session;
     if (connection.status !== "connected" || !root || !canCancel()) return;
     const { tree_id, run_id } = root;
     target = { tree_id, run_id, generation, instance: connection.negotiated.instance_id };
     identity.textContent = `树 ID ${tree_id}\n轮次 ID ${run_id}`;
-    dialog.showModal();
+    card.hidden = false;
+    cancel.hidden = true;
+    keep.focus({ preventScroll: true });
+    card.scrollIntoView({ block: "nearest" });
   };
-  keep.onclick = () => dialog.close();
+  keep.onclick = closeCancel;
+  card.onkeydown = event => {
+    if (event.key !== "Escape" || event.isComposing || event.keyCode === 229) return;
+    event.preventDefault();
+    closeCancel();
+  };
   confirm.onclick = async () => {
     if (!target || !confirmedTarget()) return;
     const { tree_id, run_id } = target;
-    dialog.close();
+    closeCancel();
     (session.workflowTree ? cancel : input).focus();
     const request = { run: run_id, message: "正在请求取消…", blocked: true };
     const owner = draft;

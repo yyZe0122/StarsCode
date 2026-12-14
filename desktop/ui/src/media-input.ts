@@ -51,10 +51,11 @@ export function mediaProblem(item: MediaDraft, ack: Negotiated, required?: "imag
 
 // Each explicit choice opens a fresh single-file input. Cancelling retains the draft.
 export function createMediaPicker(
-  begin: () => ((file: File) => void) | undefined, clear: () => void, focus: HTMLElement,
+  begin: () => ((file: File) => void) | undefined, clear: () => void, focus: HTMLElement, icon?: SVGSVGElement,
 ) {
   let kind: keyof typeof accept = "image";
   const pick = element("button", "添加图片", "quiet image-pick");
+  if (icon) pick.replaceChildren(icon);
   const row = element("div", "", "image-file");
   row.setAttribute("role", "status");
   const name = element("bdi");
@@ -86,7 +87,8 @@ export function createMediaPicker(
     pick.disabled = locked || !enabled;
     pick.title = enabled ? "选择" + limits[kind] + "，提交时才上传。" : "本次连接不支持此附件。";
     const title = (item ? "重选" : "添加") + labels[kind];
-    if (pick.textContent !== title) pick.textContent = title;
+    if (icon) pick.setAttribute("aria-label", title);
+    else if (pick.textContent !== title) pick.textContent = title;
     row.hidden = !item;
     remove.disabled = locked;
     const label = item?.file.name ?? "";

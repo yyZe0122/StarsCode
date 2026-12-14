@@ -26,7 +26,7 @@
   max-height: 45vh;
 }
 @supports not (position-anchor: --session-trigger) {
-  body:has(#task-panel[open]:not(:modal)) .session-actions { right: calc(var(--task-width) + var(--gutter)); }
+  body:has(#diff-panel[open]:not(:modal)) .session-actions { right: calc(var(--task-width) + var(--gutter)); }
 }
 @supports (position-anchor: --session-trigger) {
   .session-actions {

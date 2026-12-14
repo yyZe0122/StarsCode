@@ -35,47 +35,58 @@ interface Receipt {
 
 export function createTaskCancel(session: ThreadSession): () => void {
   const tasks = document.getElementById("tasks")!;
-  const alerts = document.querySelector<HTMLElement>("main .alerts")!;
-  const dialog = element("dialog", "", "task-cancel-dialog");
+  const notices = document.getElementById("interaction-receipts")!;
+  const tree = document.querySelector<HTMLDetailsElement>("#task-card")!;
+  const card = element("section", "", "task-cancel-card");
   const title = element("h2", "取消这次子任务？");
   title.id = "task-cancel-title";
-  dialog.setAttribute("aria-labelledby", title.id);
+  card.setAttribute("aria-labelledby", title.id);
   const scope = element("div");
   scope.id = "task-cancel-scope";
-  dialog.setAttribute("aria-describedby", scope.id);
+  card.setAttribute("aria-describedby", scope.id);
   const run = element("code");
   const path = element("code");
   const status = element("p");
   status.setAttribute("role", "status");
   const keep = element("button", "返回任务树");
-  keep.autofocus = true;
   const confirm = element("button", "确认取消本次调用");
   const actions = element("div", "", "line");
   actions.append(keep, confirm);
   scope.append(element("p", "轮次 ID"), run, element("p", "任务路径"), path, status,
     element("p", "只取消本次调用及其所有活动后代。父任务和兄弟分支继续运行。"));
-  dialog.append(title, scope, actions);
-  document.body.append(dialog);
+  card.append(title, scope, actions);
+  let origin: HTMLButtonElement;
 
   const requests = new Map<string, Receipt>();
   let choice: { current: () => boolean; guard: WriteGuard; params?: CancelTaskParams } | undefined;
 
   function ready() {
     const { connection, root } = session;
-    return connection.status === "connected" && connection.negotiated.capabilities.includes("task_cancel")
+    return !session.deleteBlocked && connection.status === "connected" && connection.negotiated.capabilities.includes("task_cancel")
       && session.caughtUp && root?.tree_id === session.selectedTree && root.state === "running";
   }
 
   function close() {
     choice = undefined;
-    dialog.close();
+    if (card.contains(document.activeElement)) (origin.isConnected ? origin : tree.querySelector("summary")!).focus({ preventScroll: true });
+    card.remove();
   }
   keep.onclick = close;
-  dialog.oncancel = close;
+  card.onkeydown = event => {
+    if (event.key !== "Escape" || event.isComposing || event.keyCode === 229) return;
+    event.preventDefault();
+    close();
+  };
+  tree.addEventListener("toggle", () => { if (!tree.open) close(); });
+  tasks.addEventListener("click", event => {
+    if (choice && (event.target as Element).closest(".task-history-open")) close();
+  });
 
-  async function choose(task_id: string) {
+  async function choose(task_id: string, button: HTMLButtonElement) {
     const { connection, generation, workspace, root } = session;
-    if (connection.status !== "connected" || !root || !ready() || dialog.open) return;
+    if (connection.status !== "connected" || !root || !ready() || !tree.open) return;
+    close();
+    origin = button;
     const route = pathTo(root, task_id);
     if (!route) return;
     const { tree_id, run_id, head_seq, start_seq } = root;
@@ -89,13 +100,15 @@ export function createTaskCancel(session: ThreadSession): () => void {
       && session.connection === connection && session.generation === generation && session.workspace === workspace
       && session.root?.tree_id === tree_id && session.root.run_id === run_id
       && session.admission.get(task_id) === known && pathTo(session.root, task_id) === route;
-    const current = (): boolean => choice?.current === current && dialog.open && sameCall();
+    const current = (): boolean => choice?.current === current && tree.open && card.isConnected && sameCall();
     choice = { current, guard: { ack: connection.negotiated, current: sameCall } };
     run.textContent = run_id;
     path.textContent = route;
     status.textContent = "正在核实本次调用…";
     confirm.disabled = true;
-    dialog.showModal();
+    button.closest(".task")!.after(card);
+    keep.focus({ preventScroll: true });
+    card.scrollIntoView({ block: "nearest" });
 
     let admission_seq = known;
     if (!known) {
@@ -147,7 +160,7 @@ export function createTaskCancel(session: ThreadSession): () => void {
     note.append(check, progress);
     receipt.notice = note;
     receipt.label = "请核实";
-    tasks.before(note);
+    notices.append(note);
 
     if (error?.code === "write_not_submitted") {
       result.textContent = "取消请求未提交。请核对当前连接和任务，再重新确认。";
@@ -229,15 +242,7 @@ export function createTaskCancel(session: ThreadSession): () => void {
         requests.delete(id);
         continue;
       }
-      // Reopening the selected tree can fail after a disconnect. Its request
-      // ID must remain accessible even while the inspector is unavailable.
-      const note = receipt.notice;
-      if (note) {
-        const fallback = !root && session.selectedTree === tree_id && session.workspace === receipt.params.workspace;
-        note.hidden = !fallback && root?.tree_id !== tree_id;
-        if (fallback && note.parentElement !== alerts) alerts.append(note);
-        else if (root?.tree_id === tree_id && note.parentElement === alerts) tasks.before(note);
-      }
+      if (receipt.notice) receipt.notice.hidden = session.selectedTree !== tree_id || receipt.params.workspace !== session.workspace;
       if (root?.tree_id !== tree_id) continue;
       const node = nodes.get(task_id);
       const admission = known.get(task_id);
@@ -261,7 +266,7 @@ export function createTaskCancel(session: ThreadSession): () => void {
       const disabled = !allowed || blocked.has(id) || (!known.has(id) && !history);
       if (button && button === document.activeElement && (!visible || disabled)) {
         const fallback = tasks.classList.contains("history-enabled") && row.querySelector<HTMLButtonElement>(".task-history-open");
-        (fallback || document.getElementById("close-inspector")!).focus({ preventScroll: true });
+        (fallback || tree.querySelector("summary")!).focus({ preventScroll: true });
       }
       if (!visible) {
         button?.remove();
@@ -269,8 +274,7 @@ export function createTaskCancel(session: ThreadSession): () => void {
       }
       if (!button) {
         button = element("button", "", "quiet task-cancel-open");
-        button.setAttribute("aria-haspopup", "dialog");
-        button.onclick = () => void choose(id);
+        button.onclick = () => void choose(id, button!);
         row.append(button);
       }
       const label = blocked.get(id) ?? "取消调用…";

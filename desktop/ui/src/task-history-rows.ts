@@ -1,6 +1,8 @@
 import { candidateNotice } from "./candidate-notice";
 import { modelFallbackNotice } from "./history";
 import { readText } from "./history-input";
+import { MarkdownReply } from "./markdown";
+import { ToolActivity } from "./tool-activity";
 import { showState } from "./tree";
 import { element } from "./turn";
 import type { HistoryInput, HistoryInputReadParams, LineageEntry, TaskHistoryPage, TaskHistoryRecord } from "./types";
@@ -67,22 +69,13 @@ function eventRow(row: Exclude<TaskHistoryRecord, { input: HistoryInput } | { ch
   switch (row.type) {
     case "candidate.switched":
       return candidateNotice(row.candidate);
-    case "delta":
-      return element("span", row.text, "task-text");
-    case "assistant_end":
-      return element("p", row.text, "task-text");
+    case "assistant_end": {
+      const reply = new MarkdownReply();
+      reply.append(row.seq, row.text ?? "");
+      return reply.body;
+    }
     case "model_fallback":
       return modelFallbackNotice(row.text);
-    case "thinking":
-      return fold("思考", element("p", row.text, "task-text"));
-    case "tool_start":
-    case "tool_progress":
-    case "tool_end": {
-      const action = { tool_start: "调用", tool_progress: "进度", tool_end: "结果" }[row.type];
-      const label = action + " · " + (row.tool || "未命名工具");
-      return row.tool !== "ask_user" && row.text
-        ? fold(label, element("pre", row.text, "task-text")) : element("p", label, "task-note");
-    }
     case "task_start":
       return element("p", "开始执行", "task-note");
     case "task.cancel_requested":
@@ -97,19 +90,22 @@ function eventRow(row: Exclude<TaskHistoryRecord, { input: HistoryInput } | { ch
   }
 }
 
-// Keep disclosures in their original page while either edge of the window moves.
+// Group records across page boundaries only within this exact invocation.
 export function taskRows(
   workspace: string, page: TaskHistoryPage, current: () => boolean,
   resize: (change: () => void) => void, visit: (call: Invocation, trigger: HTMLButtonElement) => void,
+  inputs = new Map<string, HTMLElement>(),
 ) {
   const { tree_id, task_id, head_seq } = page;
   const rows = element("div", "", "task-records");
   let previous: TaskHistoryRecord | undefined;
+  let activity: ToolActivity | undefined;
+  let reply: MarkdownReply | undefined;
   for (const row of page.records) {
     const { run_id, admission_seq, seq } = row;
     if (!page.admission_seq && previous?.admission_seq !== admission_seq) {
       const heading = element("div", "", "task-invocation");
-      heading.dataset.invocation = run_id + "/" + admission_seq;
+      heading.dataset.seq = seq;
       const root = task_id === tree_id;
       const time = element("time", new Date(row.at).toLocaleString("zh-CN", { hour12: false }));
       time.dateTime = row.at;
@@ -120,8 +116,28 @@ export function taskRows(
         element("code", run_id), seq === admission_seq ? time : element("span", "接上页"));
       rows.append(heading);
     }
-    if (row.type === "thinking" && previous?.type === "thinking") {
-      rows.lastElementChild!.querySelector("p")!.append(row.text ?? "");
+    if (row.type === "tool_start" || row.type === "tool_progress" || row.type === "tool_end") {
+      if (!activity?.append(row)) {
+        activity = new ToolActivity();
+        activity.fold.dataset.seq = seq;
+        activity.append(row);
+        rows.append(activity.fold);
+      }
+      if (activity.isolated) activity = undefined;
+      previous = row;
+      continue;
+    }
+    activity = undefined;
+    if (row.type === "thinking" || row.type === "delta") {
+      if (!reply || previous?.type !== row.type || previous.run_id !== run_id || previous.admission_seq !== admission_seq) {
+        reply = new MarkdownReply();
+        const block = row.type === "thinking" ? fold("思考", reply.body) : reply.body;
+        block.dataset.seq = seq;
+        rows.append(block);
+      }
+      const line = reply.append(seq, row.text ?? "");
+      line.dataset.seq ??= seq;
+      previous = row;
       continue;
     }
     let node: HTMLElement;
@@ -133,9 +149,10 @@ export function taskRows(
       child.onclick = () => visit({ run_id, ...row.child }, child);
       node = child;
     } else if (row.type === "run.started" || row.type === "task.admitted") {
-      node = inputRow(row.input, { workspace, tree_id, run_id, task_id, admission_seq, head_seq }, current, resize);
+      node = inputs.get(seq) ?? inputRow(row.input, { workspace, tree_id, run_id, task_id, admission_seq, head_seq }, current, resize);
+      inputs.set(seq, node);
     } else {
-      node = eventRow(row);
+      node = eventRow(row)!;
     }
     if (row.type !== "candidate.switched" && "candidate" in row && row.candidate) {
       const group = element("div");

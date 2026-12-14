@@ -6,7 +6,7 @@ import type { BridgeError, Negotiated, PrepareHandoffParams, ProfileRef, RunPara
 
 export const choices = ["driver", "model", "mode", "provider", "role"] as const;
 export type Field = "input" | typeof choices[number];
-export type HandoffRequest = { input: string; prepare: Omit<PrepareHandoffParams, "body">; drawing: boolean };
+export type HandoffRequest = { input: string; prepare: Omit<PrepareHandoffParams, "body"> };
 
 export function element<K extends keyof HTMLElementTagNameMap>(tag: K, text = "", className = "") {
   const node = document.createElement(tag);
@@ -19,6 +19,8 @@ export function element<K extends keyof HTMLElementTagNameMap>(tag: K, text = ""
 export interface ProfileChoice {
   ref: ProfileRef;
   label: string;
+  effectiveMode: string;
+  permission: number;
   driver: string;
   model: string;
   ack: Negotiated;
@@ -31,7 +33,6 @@ export interface Draft {
   edits: Partial<Record<Field, { value: string }>>;
   profile?: ProfileChoice;
   attachment?: MediaDraft;
-  drawing?: { enabled: boolean };
   revision?: number;
   sending?: boolean;
   sent?: RunParams & { input: string; previous: string };
@@ -106,11 +107,6 @@ export function nextTurn(session: ThreadSession, draft: Draft, profiled: boolean
 
   const { edits, profile, attachment } = draft;
   const params: StartTurnParams = { workspace, input: edits.input?.value ?? "" };
-  if (draft.drawing?.enabled) {
-    if (attachment && videoMime(attachment.file.type)) return "视频不能与绘图同发。请移除视频或关闭本轮绘图。";
-    if (!connection.negotiated.capabilities.includes("media_output")) return "本次连接不支持绘图。请重新连接或关闭本轮绘图。";
-    params.output_modality = "image";
-  }
   if (attachment && !/\P{White_Space}/u.test(params.input)) params.input = "";
   if (profile) {
     if (!currentProfile(session, profile)) return "角色选择已失效，请重新核对并选用，或清除角色。";
@@ -118,7 +114,7 @@ export function nextTurn(session: ThreadSession, draft: Draft, profiled: boolean
     if (profile.driver === "antigravity") {
       const error = antigravityProblem(connection.negotiated);
       if (error) return error;
-      if (attachment || params.output_modality) return "Antigravity CLI 只支持文本，请移除附件并关闭绘图。";
+      if (attachment) return "Antigravity CLI 只支持文本，请移除附件。";
     }
     return { ...params, profile_ref: profile.ref };
   }
@@ -170,7 +166,6 @@ export function nextTurn(session: ThreadSession, draft: Draft, profiled: boolean
   if (handoff && attachment) return "交接只转交确认后的文字。请先移除附件，或保留当前绑定。";
   if (attachment && driver !== "native") return videoMime(attachment.file.type)
     ? "短视频需要支持 videoInput 的 Native Gemini 模型。" : "图片需要支持 imageInput 的 Native Chat 或 Responses 模型。";
-  if (params.output_modality && driver !== "native") return "绘图需选择 Native Responses 模型。请核对目标后端或关闭本轮绘图。";
   if (profiled && source && (mode !== source.requested_mode || (!handoff && ref !== source.model))) {
     return "此会话沿用冻结角色的请求模式，普通续轮须保留当前模型。请清除选择或新建对话。";
   }
@@ -186,7 +181,7 @@ export function nextTurn(session: ThreadSession, draft: Draft, profiled: boolean
     const prepare: HandoffRequest["prepare"] = { workspace, tree_id: selectedTree, driver, model: params.model };
     if (params.provider) prepare.provider = params.provider;
     if (params.mode) prepare.mode = params.mode;
-    return { input: params.input, prepare, drawing: !!params.output_modality };
+    return { input: params.input, prepare };
   }
   return params;
 }

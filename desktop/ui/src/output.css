@@ -79,14 +79,23 @@
   padding: 1rem 0.4375rem 1.25rem;
   outline-offset: -2px;
 }
-#output-scroll:empty::before {
+#thread:has(#history-actions:not([hidden])) #transcript:empty::before {
   content: "暂无回复";
   display: block;
   color: var(--muted);
   text-align: center;
   font-size: 0.8125rem;
 }
-#output-scroll > * + * { margin-top: 0.5625rem; }
+#history-scope:not([hidden]) ~ #output-scroll #conversation-cards:has(> :not([hidden]))::before {
+  content: "当前轮次";
+  display: block;
+  margin-top: 1.125rem;
+  padding-top: 0.75rem;
+  border-top: 1px solid var(--line);
+  font-size: 0.75rem;
+  color: var(--muted);
+}
+#transcript > * + * { margin-top: 0.5625rem; }
 #output-scroll .output-user {
   width: fit-content;
   max-width: 88%;
@@ -97,7 +106,7 @@
   font-size: 0.9375rem;
   line-height: 1.7;
 }
-#output-scroll > * + .output-user { margin-top: 1.625rem; }
+#transcript > * + .output-user { margin-top: 1.625rem; }
 #output-scroll p.output-user, #output-scroll .output-user p {
   white-space: pre-wrap;
   unicode-bidi: plaintext;
@@ -138,14 +147,14 @@
   font-size: inherit;
 }
 #output-scroll .output-run code:focus { max-width: 100%; }
-#output-scroll .output-body {
+.output-body {
   white-space: pre-wrap;
   unicode-bidi: plaintext;
   font-size: 0.9375rem;
   line-height: 1.75;
 }
-#output-scroll > .output-body + .output-body { margin-top: 0.25rem; }
-#output-scroll pre {
+#transcript > .output-body + .output-body { margin-top: 0.25rem; }
+.output-body pre, .output-tools pre {
   max-width: 100%;
   overflow-x: auto;
   scrollbar-width: thin;
@@ -185,20 +194,16 @@
 .candidate-notice.exhausted :is(strong, div:last-child) { color: var(--warn); }
 .task > .candidate-notice { grid-column: 1 / -1; }
 #output-scroll .output-end { font-size: 0.75rem; margin-top: 0.75rem; }
-#output-scroll .output-meta, #output-scroll summary {
+#transcript summary {
   font-size: 0.8125rem;
   line-height: 1.75;
   unicode-bidi: plaintext;
 }
-#output-scroll .output-meta {
-  padding-left: 1rem;
-  color: var(--muted);
-}
-#output-scroll summary { width: fit-content; max-width: 100%; }
-#output-scroll summary::marker { font-size: 0.75em; }
-#output-scroll :is(.output-meta, details) + :is(.output-meta, details):not(.output-user) { margin-top: 0.125rem; }
-#output-scroll details[open] > summary { color: var(--accent); }
-#output-scroll details .output-body {
+#transcript summary { width: fit-content; max-width: 100%; }
+#transcript summary::marker { font-size: 0.75em; }
+#transcript details + details:not(.output-user) { margin-top: 0.125rem; }
+#transcript details[open] > summary { color: var(--accent); }
+#transcript details .output-body {
   margin-block: 0.375rem 0.625rem;
   padding-left: 0.875rem;
   border-left: 2px solid var(--line);
@@ -206,6 +211,56 @@
   font-size: 0.875rem;
 }
 
+.output-body .md-line:empty { height: 0.625em; }
+.output-body .md-line:empty + .md-line:empty { height: 0; }
+.output-body :is(h1, h2, h3, h4, h5, h6) {
+  display: block;
+  margin: 0.65em 0 0.3em;
+  font-size: 1.05em;
+  font-weight: 650;
+  line-height: 1.45;
+  letter-spacing: -0.015em;
+}
+.output-body h1 { font-size: 1.35em; }
+.output-body h2 { font-size: 1.2em; }
+.output-body .md-line:first-child > :is(h1, h2, h3, h4, h5, h6) { margin-top: 0; }
+.output-body strong { font-weight: 650; }
+.output-body :is(ol, ul) { margin: 0.125rem 0; padding-inline-start: 1.65em; }
+.output-body ul { list-style: disc; }
+.output-body li { padding-left: 0.15rem; }
+.output-body li::marker { color: var(--muted); }
+.output-body .nested { margin-inline-start: 1.25em; }
+.output-body blockquote {
+  padding-inline-start: 0.875rem;
+  margin: 0;
+  border-left: 3px solid var(--line);
+  color: var(--muted);
+}
+.output-body hr { border: none; border-top: 1px solid var(--line); margin: 0.875rem 0; }
+.output-body :not(pre) > code {
+  padding: 0.125em 0.3125em;
+  font: 0.9em/1.5 var(--mono);
+  border-radius: 0.3125rem;
+  background: var(--hover);
+  white-space: break-spaces;
+}
+.output-body pre code { font: inherit; }
+.md-reference { color: var(--accent); }
+.md-address { color: var(--muted); font-size: 0.85em; }
+.output-tools { min-width: 0; }
+.output-tools summary { color: var(--muted); font-variant-numeric: tabular-nums; }
+.output-tools ol {
+  margin: 0.3125rem 0 0.625rem 0.3125rem;
+  padding: 0 0 0 0.875rem;
+  border-inline-start: 2px solid var(--line);
+  list-style: none;
+  font-size: 0.8125rem;
+}
+.output-tools li { padding-block: 0.25rem; }
+.output-tools li > span { color: var(--muted); margin-right: 0.625rem; }
+.output-tools pre { margin-block: 0.375rem; max-height: 35vh; overflow: auto; }
+#transcript .tool-warning summary, .task-records .tool-warning summary { color: var(--warn); font-weight: 600; }
+.tool-warning { padding: 0.25rem 0.625rem; border-radius: 0.5rem; background: var(--note); }
 @container (width < 29rem) {
   #output > .line { gap: 0; }
   #output > .line .quiet, #history-search summary { padding-inline: 0.3125rem; }

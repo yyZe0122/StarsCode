@@ -119,7 +119,7 @@ export function createModelPicker(session: ThreadSession, currentDraft: () => Dr
     const header = element("div", "", "model-header");
     const title = element("h3", selectedTree ? "选择下一轮模型" : "选择本次模型");
     const readOnly = connection.status === "connected" && !connection.negotiated.capabilities.includes("turn_selection");
-    const byHand = element("button", readOnly ? "查看或清除选择" : "手填模型", "quiet");
+    const byHand = element("button", readOnly ? "查看或清除选择" : selectedTree ? "模式与手填" : "角色、模式与手填", "quiet");
     byHand.onclick = () => {
       if (!valid()) return;
       menu.hidePopover();
