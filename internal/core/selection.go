@@ -165,7 +165,9 @@ func (c *Core) checkRootModel(snapshot *providerconfig.Snapshot, params localipc
 	if err != nil {
 		return err
 	}
-	if selected.Model == "" || selected.Model == snapshot.Main {
+	// An explicit selection gets the same model-specific diagnostics even
+	// when it names the default. Implicit defaults remain a config error.
+	if selected.Model == "" || (selected.Model == snapshot.Main && params.Model == nil) {
 		return localipc.CommandError("config_error")
 	}
 	adapter, known := c.drivers.lookup(selected.Driver)
