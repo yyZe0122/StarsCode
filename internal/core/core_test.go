@@ -260,14 +260,14 @@ func TestCoreEndpointStartupAndReacquire(t *testing.T) {
 	var winner *Core
 	for range cap(results) {
 		got := <-results
-		switch got.err {
-		case nil:
+		switch {
+		case got.err == nil:
 			t.Cleanup(func() { _ = got.core.Close() })
 			if winner != nil {
 				t.Fatal("more than one listener acquired the endpoint")
 			}
 			winner = got.core
-		case endpoint.ErrAlreadyRunning:
+		case errors.Is(got.err, endpoint.ErrAlreadyRunning):
 		default:
 			t.Fatal(got.err)
 		}
