@@ -138,11 +138,9 @@ func (c *Client) CloseContext(ctx context.Context) error {
 func (c *Client) closeStdio(ctx context.Context) error {
 	defer c.process.Release()
 	defer c.output.Close()
-	// Interrupt a pending RPC without sending EOF to the server before
-	// the process tree has been targeted.
-	if err := c.stdin.SetWriteDeadline(time.Now()); err != nil {
-		_ = c.stdin.Close()
-	}
+	// Interrupt a pending write when possible. On pipes without deadlines,
+	// closing stdin here could let the server exit before taskkill targets it.
+	_ = c.stdin.SetWriteDeadline(time.Now())
 	canDrain := c.output.SetReadDeadline(time.Now()) == nil
 	if !canDrain {
 		_ = c.output.Close()

@@ -957,4 +957,6 @@ Core 的 `cancel_run(tree_id, run_id)` 取消整轮。进程内的 `Core.CancelS
 
 Engine 关闭先封住新运行和 MCP 连接发布，通知正在运行的任务树，并在缓存锁外并发关闭已缓存的连接。`Engine.CloseBy(D)` 接收绝对截止时间，每个任务树使用自身收尾截止与 `D` 中较早的时间。Engine 确认全部写入者在宽限内退出后才关闭 Store。若截止时仍有写入者，返回收尾超时并保留 Store。并发和重复关闭共享同一次结果。[Engine 生命周期](../../internal/agent/engine.go)
 
+关闭本机 stdio MCP 服务时，客户端先尝试中断进行中的读写，再请求终止进程树，随后关闭输入管道并等待退出。即使 Windows 写管道不支持截止时间，也会保留输入端到进程树终止请求结束，避免服务因提前读到 EOF 而先行退出。若只能回收根进程、等待超时或输出管道仍被占用，诊断会保留实际回收范围与错误。[stdio MCP 关停](../../internal/mcp/stdio.go)
+
 Core TUI 将已提交的事件投影为根输出块、任务树状态和人工待项。`Ctrl+O` 浏览根输出，`F5` 查看多级任务树，`F6` 查看人工待项。运行中的输入作为所属树的下一轮草稿，终态后由用户按 Enter 发送。[TUI 快捷键](usage.md#快捷键与命令) · [流事件投影](../../internal/tui/core_stream.go)
