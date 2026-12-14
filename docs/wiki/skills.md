@@ -16,7 +16,9 @@
 
 索引和单份 Markdown 各限 128 KiB，须为有效 UTF-8。索引格式错误、命中目标缺失或不可读、规则路径含符号链接或重定向、块标记无效或指令扫描拒收时，以 `rules_error` 阻断调用。保存或读取角色模板时先扫描完整提示词并解析块，截断部分也会检查。仅告警的内容仍可使用。模板相关错误不回显提示词。[模板检查](../../internal/agentprofile/store.go)
 
-Native 绑定角色模板时用中性的 StarsCode 身份，保留模式和工具限制。第一条 system 消息将非空规则放在技能目录之前。Codex 禁用仓库规则自动发现，通过 `thread/inject_items` 投递当轮规则或清空声明。Claude 禁用外部设置来源自动发现，通过 `initialize.appendSystemPrompt` 投递当轮规则或空串。Core 确认非空包的 `rules.applied` 回执后才派发推理。Kimi Code 2.9.1 在打开或续接前拒绝非空包。[Native 提示词](../../internal/agent/prompt.go) · [Codex app-server 驱动](architecture.md#codex-app-server-驱动) · [Claude Code 官方 CLI 驱动](architecture.md#claude-code-官方-cli-驱动) · [规则回执](database.md#轮次绑定与规则记录)
+Native 绑定角色模板时用中性的 StarsCode 身份，保留模式和工具限制。第一条 system 消息将非空规则放在技能目录之前。Codex 禁用仓库规则自动发现，通过 `thread/inject_items` 投递当轮规则或清空声明。Claude 禁用外部设置来源自动发现，通过 `initialize.appendSystemPrompt` 投递当轮内容。Core 确认非空规则包的 `rules.applied` 回执后才派发推理。Kimi Code 2.9.1 在打开或续接前拒绝非空包。[Native 提示词](../../internal/agent/prompt.go) · [Codex app-server 驱动](architecture.md#codex-app-server-驱动) · [Claude Code 官方 CLI 驱动](architecture.md#claude-code-官方-cli-驱动) · [规则回执](database.md#轮次绑定与规则记录)
+
+可派发的普通调用每次都会刷新[分工说明与角色目录](tools.md#普通任务分派)。Native 把它放在第二条动态 system 消息中，Codex 放在当轮 developer 消息的首个 `input_text` 中，非空规则正文单独占一项。Claude 初始化时把目录段放在规则正文之前，规则为空时可只发送目录段。目录与用户输入分开，不计入规则哈希，空规则仍不签发回执。续轮沿用已确认的官方工具注册状态。
 
 ## 文件技能
 

@@ -22,9 +22,11 @@ protocol 推荐使用上表规范名，与 JSON Schema 一致。运行时 protoc
 | Anthropic | `anthropic`、`anthropic-compatible`、`claude` |
 | Gemini | `gemini`、`google`、`google-generative-ai` |
 
+这里的 Gemini 是 Native 通过 HTTP 调用的 Gemini API。要使用本机 Gemini 登录，请单独配置 [Antigravity CLI](configuration.md#antigravity-cli-实例)（`driver: "antigravity"`）。它通过本机官方程序处理普通文本对话，选模时可通过 `agy` [获取模型与强度](configuration.md#官方-cli-版本检查)，也可使用已保存的引用、离线建议或手填名称。
+
 ## 图片与短视频
 
-Native 按[所选模型的开关](configuration.md#http-provider)和实际协议处理媒体。Anthropic Messages、Codex、Claude 和 ACP 不接收这些媒体输入，也不能绘图。上传只在 Core 暂存。执行时适配器按本次授权取回并校验原件，流式和非流式调用使用相同的输入映射。
+Native 按[所选模型的开关](configuration.md#http-provider)和实际协议处理媒体。Anthropic Messages、Codex、Claude、ACP 和 Antigravity CLI 不接收这些媒体输入，也不能绘图。上传只在 Core 暂存。执行时适配器按本次授权取回并校验原件，流式和非流式调用使用相同的输入映射。
 
 | 协议 | 模型开关 | 请求内容 |
 | --- | --- | --- |
@@ -34,13 +36,13 @@ Native 按[所选模型的开关](configuration.md#http-provider)和实际协议
 
 **识图。** `image/png`、`image/jpeg`、`image/webp` 单张最多 512 KiB。Core 核对 MIME 和文件头魔数，不解码像素。两种 OpenAI 协议仅在编码请求时构造 `data:<mime>;base64,…`。服务拒图时不会去图重试。[图片校验](../../pkg/providerapi/media.go) · [图片编码](../../internal/providers/internal/providerhttp/image.go)
 
-**绘图。** 普通根轮显式指定 `output_modality="image"`，或由行星的图片输出端口触发。Responses 使用 `store=false`，只提供 `image_generation` 工具并强制选用它，指定 `action=generate` 和 `output_format=webp`。`Stream` 和 `Complete` 均只发一次非流式请求。顶层状态须为 `completed`，且恰有一个 `completed` 的 `image_generation_call`。严格解码 `result` 并核对格式及 WebP 魔数，成图仍限 512 KiB。拒绝、截断、部分图或多图均不发布。适配器返回随附文字和用量，图片单独交给 Core，绘图响应不写入 `Replay`。普通 Responses 调用和原生压缩会拒绝意外的图像块。[绘图响应](../../internal/providers/openairesponses/generation.go) · [输出校验](../../internal/providers/openairesponses/image.go)
+**绘图。** 普通根轮在桌面端打开[本轮绘图](installation.md#绘图预览与另存)后显式指定 `output_modality="image"`。工作流独立按行星的图片输出端口触发绘图。Responses 使用 `store=false`，只提供 `image_generation` 工具并强制选用它，指定 `action=generate` 和 `output_format=webp`。`Stream` 和 `Complete` 均只发一次非流式请求。顶层状态须为 `completed`，且恰有一个 `completed` 的 `image_generation_call`。严格解码 `result` 并核对格式及 WebP 魔数，成图仍限 512 KiB。拒绝、截断、部分图或多图均不发布。适配器返回随附文字和用量，图片单独交给 Core，绘图响应不写入 `Replay`。普通 Responses 调用和原生压缩会拒绝意外的图像块。[绘图响应](../../internal/providers/openairesponses/generation.go) · [输出校验](../../internal/providers/openairesponses/image.go)
 
-**视频理解。** 单个 MP4 或 WebM 最多 8 MiB、60 秒，须通过[容器检查](database.md#媒体副本)。不转码、不本地抽帧、不调用 Files API，也不生成视频。Gemini 含视频请求的**完整 UTF-8 JSON 最多 12 MiB**，包括全部历史视频的 Base64、转义文本、系统提示、工具和 Schema。编码前按空数据请求体加各视频 `4 × ceil(bytes / 3)` 预估，发送前复核实际长度，超限不发请求。收到媒体块或视频载荷回显时，在发出该帧增量或保存回放前拒绝。[视频编码与校验](../../internal/providers/gemini/video.go)
+**视频理解。** 桌面端可[上传视频并追问](installation.md#发送短视频与追问)。单个 MP4 或 WebM 最多 8 MiB、60 秒，须通过[容器检查](database.md#媒体副本)。不转码、不本地抽帧、不调用 Files API，也不生成视频。续轮即使只输入文字也会回放当前绑定下的用户视频。Gemini 含视频请求的**完整 UTF-8 JSON 最多 12 MiB**，包括全部历史视频的 Base64、转义文本、系统提示、工具和 Schema。编码前按空数据请求体加各视频 `4 × ceil(bytes / 3)` 预估，发送前复核实际长度，超限不发请求。收到媒体块或视频载荷回显时，在发出该帧增量或保存回放前拒绝。[视频编码与校验](../../internal/providers/gemini/video.go)
 
 ## 认证与装配
 
-[启动快照](../../internal/providerconfig/snapshot.go)一次解析 provider 的密钥和请求头，并记录解析错误；[工厂](../../internal/providers/factory.go)把已解析的 `APIKey` 和 headers 直接交给适配器。请求期间不再读取 env 或密钥文件，首次使用其他模型也沿用同一快照。主模型和已启用功能的角色依赖必须通过本地配置解析，其他受影响模型选择时返回原因；修改配置或密钥后需重启。
+构建[配置快照](../../internal/providerconfig/snapshot.go)时一次解析 provider 的密钥和请求头，并记录解析错误。[工厂](../../internal/providers/factory.go)把已解析的 `APIKey` 和 headers 直接交给适配器。同一轮内不再读取 env 或密钥文件，首次使用其他模型也沿用该轮快照。后续轮次重新核对配置和凭据引用，仅轮换密钥时使用新值，进程环境变量优先。Core 在向后端发送历史前核验[连接身份](database.md#轮次绑定与规则记录)。缺少未使用的默认 HTTP 模型凭据时，可明确选择其他可用模型。所选模型和已启用功能的角色依赖仍须通过本地配置解析。
 
 Engine 启动时创建主模型适配器，其余按需创建并复用。`starscode config validate` 不创建适配器、不请求服务，因此不能确认远端认证、模型能力或服务兼容性。
 
@@ -49,6 +51,26 @@ Engine 启动时创建主模型适配器，其余按需创建并复用。`starsc
 配置了 API 密钥、自定义请求头或带查询参数的请求路径时，适配器用本地诊断替换 HTTP 和流式错误中的服务端原文，未识别的结束原因显示为 `unknown`。错误仍保留可用的 HTTP 状态码、错误分类、重试信息和上下文超限标记。此处理只针对诊断信息，模型正常输出的正文保持原样。[错误处理](../../internal/providers/internal/providerhttp/http.go) · [流式错误与结束原因](../../internal/providers/internal/providerhttp/stream.go)
 
 ## 实例探测与模型发现
+
+在 Windows 桌面端点“设置”，[打开已保存的实例](configuration.md#检查实例与发现模型)。“本机检查”和“联网检查（列表首页）”分别对应本地和远端探测。“联网发现模型”单独查询候选，选择后须在模型编辑器另行保存。CLI 和 TUI 不请求这些检查，[`starscode models refresh`](usage.md#模型列表与刷新) 只刷新公共限额缓存。
+
+### 保存前查询预置模型
+
+首次设置或新建实例时，选定下表中的预置并提供密钥后，桌面端可通过持久 Core 的 IPC 1.7 可选能力 `preset_models_discover` 自动查询一次账号模型列表。查询无需已有配置或主模型。自定义地址不走这条命令。已保存的实例仍用 `provider_models_discover`，有管理权限时须带上保存版本。
+
+| `preset_id` | 保存时的 `protocol` | 固定的 `options.baseURL` |
+| --- | --- | --- |
+| `openai-chat` | `openai-chat` | `https://api.openai.com` |
+| `openai-responses` | `openai-responses` | `https://api.openai.com` |
+| `anthropic` | `anthropic-messages` | `https://api.anthropic.com` |
+| `gemini` | `gemini-generate-content` | `https://generativelanguage.googleapis.com` |
+| `deepseek` | `openai-chat` | `https://api.deepseek.com/v1` |
+
+命令只接受 `preset_id`、本次输入的非空单行 `api_key`，以及可选整数 `timeout_ms`（1–10000，默认 5000）。密钥不得含首尾空白或控制字符。Core 按[固定预置](../../internal/providerconfig/inspection.go)构造 GET，不接受地址、请求头、变量名或文件引用。所有分页共用截止时间，可单独取消。密钥只用于本次查询，诊断只记录结果码和可用的候选数量。发现不发起推理、不保存密钥或列表，也不改配置。明确保存时另行绑定[本地凭据](configuration.md#桌面凭据)。
+
+成功回执的 `preset_models_discover` 对象含 `preset_id`、UTC 时间 `checked_at`、`state`、`ids` 和可选的固定原因码 `reason`。两种发现命令共用下述列表路径、分页限制和结果状态。
+
+### 已保存实例的探测与发现
 
 `provider_probe` 默认 `scope=local`，分别报告 `config`、`executable`、`network` 和 `auth`。每项都含 `state`（`ok`、`failed`、`unknown` 或 `unsupported`）和 `checked_at`，可另带原因码 `reason`。未执行的检查时间为 `null`。
 
@@ -67,13 +89,15 @@ Engine 启动时创建主模型适配器，其余按需创建并复用。`starsc
 
 401 表示认证失败（`failed`，`auth_required`）。匿名或兼容网关查询成功，或收到 403、429、5xx 时，认证仍为 `unknown`。404、405、501 的 `auth.reason` 为 `unsupported`。发现命令也用固定码报告错误，如 `forbidden`、`rate_limited`、`remote_unavailable` 和 `redirect_blocked`。
 
-每页解压后最多 512 KiB，一次发现最多读取 8 页，返回最多 512 个唯一 ID。过滤空值、含空白或控制字符的 ID、URL、超过 256 字节的 ID 和凭据回显。保留大小写和 `vendor/model` 等层级，按原值去重排序。缺少必需游标或游标循环返回 `response_invalid`，单页超限返回 `response_too_large`，失败不返回部分列表。
+每页解压后最多 512 KiB，一次发现最多读取 8 页，返回最多 512 个唯一 ID。过滤空值、含空白或控制字符的 ID、URL、超过 256 字节的 ID 和凭据回显。保留大小写和 `vendor/model` 等层级，按原值去重排序。缺少必需游标、游标循环或待发送的游标含凭据时返回 `response_invalid`，单页超限返回 `response_too_large`，失败不返回部分列表。
 
-完整结果为 `complete`，合法空表返回 `ids=[]`。受页数或数量限制未取完时为 `truncated`。若选择官方 Agent 实例，或列表接口返回 404、405、501，结果为 `unsupported`。发现结果仅供选择，列出某个 ID 无法证明模型可用或支持特定推理能力。[候选过滤与分页](../../internal/providers/discovery.go) · [保存模型](configuration.md#http-provider)
+完整结果为 `complete`，合法空表返回 `ids=[]`。受页数或数量限制未取完时为 `truncated`。若选择官方 Agent 实例，或列表接口返回 404、405、501，结果为 `unsupported`。发现结果仅供选择，列出某个 ID 无法证明模型可用或支持特定推理能力。[候选过滤与分页](../../internal/providers/discovery.go) · [桌面选择与保存](configuration.md#检查实例与发现模型) · [通过 IPC 保存模型](configuration.md#http-provider)
 
 ## 路径与请求参数
 
-baseURL 必须为绝对 HTTP(S)，不得带 userinfo、查询参数或 fragment。completionPath 是以 `/` 开头的路径，可带查询参数；与基址路径拼接时只消除重复的 `/v1`。Gemini 基址通常只写服务根，自定义路径必须含 `{model}` 和 `:generateContent`；流式调用替换为 `:streamGenerateContent?alt=sse`。
+baseURL 必须为绝对 HTTP(S)，不得带 userinfo、查询参数或 fragment。completionPath 是以 `/` 开头的路径，可带查询参数。与基址路径拼接时只消除重复的 `/v1`。Gemini 基址通常只写服务根，自定义路径必须含 `{model}` 和 `:generateContent`。流式调用替换为 `:streamGenerateContent?alt=sse`。
+
+建议通过 `apiKey` 或认证请求头配置凭据。手写查询串时，常见认证参数（如 `api_key`、`api_token`、`auth_token`、`access_token`）的原值和 URL 解码值用于敏感内容检查。连接摘要只记录这类参数的名称及是否有值，单独轮换密钥后可继续使用原会话。`api-version` 等路由参数仍参与地址核验。自定义参数名请先核对[识别范围](../../internal/providerconfig/credential_match.go)。
 
 headers 覆盖同名默认头。Anthropic 默认版本头为 `2023-06-01`，可用 anthropicVersion 覆盖。
 
@@ -114,6 +138,8 @@ Responses 使用 `store=false`。模型项显式设 `nativeCompaction=true` 且�
 
 切换 provider 或模型时使用最多 12,000 UTF-8 字节的文字备份。优先完整保留旧摘要与本次重点，剩余空间用于本批记录的可见摘录。必保文字放不下时改用通用摘要。完整原始对话仍保存在会话日志中。原生压缩默认关闭，支持情况取决于服务端。
 
-绘图和含视频的请求一经发送或发送结果不明，本次尝试都不自动重发。禁用重定向重放、网络重试和溢出压缩后重试，也不会删掉视频降级。其他请求仅在尚未向前端交付任何事件时重试可恢复错误，最多额外两次。等待遵循 Retry-After，超过 30 秒则返回错误供用户后续处理。已输出的中断响应保存为部分文本，不重放已执行的工具。流必须收到协议终态才算完成。
+绘图和含视频的请求一经发送或发送结果不明，本次尝试都不自动重发。禁用重定向重放、网络重试和溢出压缩后重试，也不会删掉视频降级。普通可重试请求仅在尚未向前端交付任何事件时重试可恢复错误，最多额外两次。等待遵循 Retry-After，超过 30 秒则返回错误供用户后续处理。已输出的中断响应保存为部分文本，不重放已执行的工具。流必须收到协议终态才算完成。
+
+**角色候选的单次尝试**关闭上述常规重试和重定向重放。仅首次推理尚未收到任何流事件时，Native 才会检查完整读完并成功关闭的 HTTP 429 错误响应。上限为 16 KiB。OpenAI 兼容协议识别 `rate_limit_exceeded` 和 `insufficient_quota`，Anthropic Messages 识别 `rate_limit_error`，Gemini 还要求 `RESOURCE_EXHAUSTED` 带有可核对的 `QuotaFailure` 明细。仅有状态码、错误文本或重试建议不足以确认请求未执行。流中报错、断连或取消都不能据此切换候选。[响应判定](../../internal/providers/internal/providerhttp/rejection.go) · [首次推理](../../internal/agent/execution.go)
 
 源码：[有界 SSE](../../internal/providers/internal/providerhttp/stream.go)、[原生压缩](../../internal/providers/openairesponses/compact.go)、[重试与工具调度](../../internal/agent/execution.go)。

@@ -78,9 +78,17 @@ Core 路径的 `question` 须含非空白正文，最多 4 KiB。`options` 可�
 
 Core TUI 的 `F6` 面板显示根轮和子任务的审批或提问卡片及发起来源。用 `←` / `→` 切卡，`↑` / `↓` 选择决定、选项或手输答案行，Space 勾选多选项，Enter 提交。Esc 收起面板，持久 TUI 断开后可从另一客户端应答同一待项。让槽等待及重新获槽前只暂停发起调用的有效计时，墙钟截止继续计时。[TUI 快捷键](usage.md#快捷键与命令) · [卡片按键](../../internal/tui/core_interaction_keys.go)
 
-普通任务树中的 Native、Codex 和 Claude 父节点使用同一组 `task` 参数。有效权限含 `Task` 且当前深度小于 `max_depth` 的子节点可继续委派。Core 先提交准入，再在子节点获槽并绑定工作区后打开 Native 私有会话、Codex 官方线程或 Claude 官方会话。TUI 按 `F5` 可查看多级任务树。[Core 任务树准入](architecture.md#core-任务树准入) · [Native 子会话](../../internal/agent/feature_task.go)
+### 普通任务分派
 
-三种宿主任务工具都可用 `profile_ref={scope,profile_id,revision}` 选择[行星模板](configuration.md#角色模板)。只使用显式提供的完整引用。模板的 `role` 决定 `task.kind`，绑定决定模型，`inherit` 或 `isolated` 决定目录。额外传的 `kind`、`model` 和 `worktree` 须与选择一致。用 `task_id` 续接时可省略引用，不能补绑或更换模板。Core 始终核验真实父调用的委派权。[参数解析](../../internal/driver/task.go) · [模板准入](../../internal/core/profile_child.go)
+普通任务树中的 Native、Codex 和 Claude 父节点使用同一组 `task` 参数。默认只有主 Agent 可以派发任务。将 `chat.task.max_depth` 设为 2–8 后，有效权限含 `Task` 且深度低于上限的子节点可继续委派。Core 先提交准入，再在子节点获槽并绑定工作区后打开 Native 私有会话、Codex 官方线程或 Claude 官方会话。TUI 按 `F5` 可查看多级任务树。[Core 任务树准入](architecture.md#core-任务树准入) · [Native 子会话](../../internal/agent/feature_task.go)
+
+主 Agent 可以自行完成任务，也可以选择分工、安排先后并汇总结果。每次可派发的普通调用都会收到[当轮目录](../../internal/core/task_directory.go)。用 `kind` 指定职责，或复制完整的 `profile_ref={scope,profile_id,revision}` 选择[行星模板](configuration.md#角色模板)。Core 不会按职责名猜选模板。
+
+目录最多列出 32 个职责和 16 个行星。Native 宿主工具的 `kind` 选项直接沿用当轮目录经过过滤和截取的职责列表。Core 按 ID 升序检查全局与工作区合并后的前 50 个 ID，只列出在任务树所属工作区生效、支持文本输入输出且符合当前父调用约束的行星。每项显示完整引用、职责、生效模式和目录策略。条目超限或扫描提前停止时标记 `truncated`。目录不含模板正文、路径或凭据。[目录格式](../../internal/driver/task_directory.go) · [投递方式](skills.md#运行规则)
+
+普通任务用模板新建子节点时，只接受 `global` 和 `workspace` 的有效行星。项目角色保留给用户手选和工作流。即使提供完整有效的 `project` 引用，普通派发也会被拒绝。项目覆盖同 ID 的角色后，被遮蔽的版本同样不可用。派发时 Core 重新核验父调用、作用域、ID 和版本。目录生成后模板已改版时，旧引用会被拒绝。原父节点仍可按 `task_id` 续接已冻结的版本。
+
+使用模板时只需给出任务内容和完整引用。模板的 `role` 决定 `task.kind`，绑定决定模型，`inherit` 或 `isolated` 决定目录。额外传的 `kind`、`model` 和 `worktree` 须与选择一致，不能用 `model` 跳过候选。续接时可省略引用，不能补绑或更换模板。[参数解析](../../internal/driver/task.go) · [模板准入](../../internal/core/profile_child.go)
 
 `worktree` 是可选布尔值。未选模板的新子任务省略或传 `false` 时继承父任务的实际目录。Native、Codex 或 Claude 父节点可传 `true`，为 Native 子节点向持久化 Core 申请同级 worktree。首次分配要求父任务有 `Task` 且子节点的有效权限含 `FileWrite`。Native 的 `plan` 模式和 `explore` 角色可共享已有目录。隔离目录禁止嵌套申请，禁用 Shell 和 MCP。Codex 和 Claude 子节点要求使用非隔离工作区。`--ephemeral` 对 `true` 返回 `worktree_requires_persistent_host`。续接时省略 `worktree` 沿用已绑定工作区，显式改变模式返回 `worktree_binding_mismatch`。[Core 同级 worktree](architecture.md#core-同级-worktree)
 
@@ -129,6 +137,12 @@ Core 在树锁内核对根租约、图版本、唯一委派边、全部 `precede
 权限审批核对活动会话和工具调用证据。Kimi Code 的 `Read`、`Glob` 和 `Grep` 对应只读审批，`Write`、`Edit` 对应 `FileWrite`，`Bash` 对应 `Shell`。客户端通过 Core 的 `answer_approval` 作单次批准或拒绝。`tool_start` 和 `tool_end` 仅投影工具类别，审批摘要使用工具名与目标路径或工作目录，原始命令及文件差异不作为账本正文。ACP 没有宿主 `ask_user` 入口。[审批分类](../../internal/driver/acp/permission.go) · [摘要与归属](../../internal/driver/acp/approval.go) · [事件投影](../../internal/driver/acp/projection.go) · [Core 人工交互](architecture.md#core-人工交互)
 
 ACP 根轮须具备 `FileWrite | Shell | MCP`，启动请求发送 `mcpServers: []`。StarsCode 的 `mcp.servers` 和宿主 `task` 工具均不注入 ACP，实例认证根的 `mcp.json` 会阻止启动。内建 `Agent` 的调用属于 Kimi Code 自身。Core 只接收 ACP 根轮，宿主 `task` 若选择 ACP 子节点会返回 `permission_unsupported`。[Kimi Code 实例配置](configuration.md#kimi-code-acp-实例) · [Core 任务树准入](architecture.md#core-任务树准入)
+
+## Antigravity CLI 工具与审批
+
+[Antigravity CLI](architecture.md#antigravity-cli-驱动) 只运行普通文本根轮，不提供宿主 `task` 或审批桥，也不能作为子节点、工作流节点或交接目标。Core 要求 `agent` 模式和完整的 `FileWrite | Shell | MCP` 权限。请先在官方 CLI 的 `/config` 中选择 Default。[实例配置](configuration.md#antigravity-cli-实例)
+
+工具由官方程序按[官方权限策略](https://antigravity.google/docs/permissions/?tab=cli)处理，已有允许或拒绝规则仍可生效。需要现场确认的请求在无界面模式下默认拒绝，StarsCode 不自动批准，也不会显示该请求的审批卡。拒绝后程序仍可能正常结束并返回文字。请核对实际结果，不能仅凭回复或退出码判断文件已修改或命令已执行。[无界面权限与退出码](https://antigravity.google/docs/cli/headless/)
 
 ## MCP
 

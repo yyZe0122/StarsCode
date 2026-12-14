@@ -24,17 +24,23 @@
 
 `starscode models refresh` 先匿名请求 [models.dev 公共目录](configuration.md#模型元数据)，再读取本地配置。stdout 仍只输出上述列表。目录过小或缓存写入失败时，stderr 分别提示 `warning: catalog_too_small` 或 `warning: cache_write_failed`，随后继续列出模型。下载或响应校验失败时，命令向 stderr 报错并退出，不输出列表。
 
-这两个 CLI 命令都不会查询 Provider 的远端模型列表。TUI 的 `/model` 使用本地候选，也支持手输。远端候选由 [Core IPC](architecture.md#实例检查与元数据刷新) 单独提供。
+这两个 CLI 命令都不会查询 Provider 的远端模型列表。`starscode models refresh` 直接刷新本地缓存，不经过 Core，也不更新已加载的运行快照。TUI 的 `/model` 每次打开时读取本地候选，缺少默认 HTTP 密钥时仍可选择其他模型。列表只供参考，手填或点选的目标都由 Core 在发送时核验。轮次 CLI 和 TUI 均不请求[实例检查与元数据刷新](architecture.md#实例检查与元数据刷新)相关的 IPC 能力。
+
+[Windows 桌面端](installation.md#选择下一轮模型)在对话和工作流启动时读取配置预览或运行快照，编辑角色或节点时读取已保存的目录。可以翻页并搜索当前页。在已有会话中选择器只提供本地候选，不探测账号。在新对话和工作流中点具体的预置 HTTP 实例时，窗口会在权限、凭据和版本满足条件后查询一次账号列表。官方 Agent 显示已添加模型、已绑定引用及离线建议，也可手填。在新对话或工作流中选中本机登录的 Codex、Claude Code 或 Antigravity CLI 实例时，有权限的窗口还会通过官方程序查询模型及强度，可能联网，不发送对话。切换对话主模型仅修改草稿，新增模型键需在[设置](configuration.md#检查实例与发现模型)中另行保存。
+
+要更改默认模型，可在桌面端左侧点“设置”。连接支持 `config_manage` 的 Core 后，缺少配置时会提示[首次设置](installation.md#配置与启动)。已有配置时可在“管理实例与模型”中[修改连接、模型和用途绑定](configuration.md#桌面设置)，再单独[保存本地凭据](configuration.md#桌面凭据)。新会话立即使用已保存的配置。已有会话默认沿用原绑定，仅轮换密钥时下轮使用新值，进程环境变量优先。已开始的轮次不受影响。
+
+**续聊受阻时**，请按提示处理。`session_binding_missing` 表示这段历史缺少连接身份摘要，只能查看。请在 TUI 用 `/new` 新建会话，或执行不带 `--session` 和 `--continue` 的 `starscode run`。`session_connection_changed` 表示原连接已删除，或地址、实际模型、认证范围已变化。请恢复原连接或新建会话。客户端不会自动重发。
 
 ### 持久轮次
 
-`run`、`attach`、`cancel` 和临时 CLI 协商 IPC 1.6，要求 `tree`、`turn_selection`、`turn_rules`、`human_interactions` 和 `latest_root`。持久 CLI 使用 `STARSCODE_HOME` 定位并按需启动本机 Core。首次启动 Core 或使用临时 CLI 需要已有配置。缺少配置时，用同一个 `STARSCODE_HOME` 执行 `starscode config validate`，再填写所需配置。[配置加载](configuration.md#加载与密钥) · [本机 IPC 线协议](architecture.md#本机-ipc-线协议)
+`run`、`attach`、`cancel` 和临时 CLI 协商 IPC 1.6–1.7，要求 `tree`、`turn_selection`、`turn_rules`、`human_interactions` 和 `latest_root`。持久 CLI 使用 `STARSCODE_HOME` 定位并按需启动本机 Core。首次启动 Core 或使用临时 CLI 需要已有配置。缺少配置时，用同一个 `STARSCODE_HOME` 执行 `starscode config validate`，再填写所需配置。[配置加载](configuration.md#加载与密钥) · [本机 IPC 线协议](architecture.md#本机-ipc-线协议)
 
 `run` 的参数必须放在任务文本前。`--session`、`--continue` 和 `--ephemeral` 只能选一个。
 
 | 参数 | 行为 |
 | --- | --- |
-| `--driver native\|codex\|claude\|acp` | `run` 选择后端。新根默认 `native`，续轮默认沿用绑定 |
+| `--driver native\|codex\|claude\|acp\|antigravity` | `run` 选择后端。新根默认 `native`，续轮默认沿用绑定 |
 | `--mode agent` / `--mode plan` | 新根默认 `agent`，续轮默认沿用保存值 |
 | `--model provider/model` | 新根默认使用配置的 `model`，续轮默认沿用绑定 |
 | `--session T` | 续接当前工作区的指定 v2 根树，`T` 须为 32 位小写十六进制 ID |
@@ -42,7 +48,7 @@
 | `--ephemeral` | 在 CLI 进程内运行一个临时 Native Core |
 | `--json` | `run` 或 `attach` 输出 JSON Lines |
 
-`--model` 只选择会话模型，不跳过全局启动快照检查；配置的主模型和已启用功能依赖仍须满足[启动条件](configuration.md)。
+`--model` 仅影响本次选择。全局默认的 HTTP 模型缺少密钥时，可用 `--driver` 和 `--model` 明确选择其他可用模型。所选模型、全局配置和已启用功能依赖仍须满足[启动条件](configuration.md#加载与密钥)。
 
 ```sh
 starscode run --continue "继续分析配置加载过程"
@@ -50,6 +56,10 @@ starscode run --ephemeral --mode plan --json "总结当前工作区的修改"
 starscode attach T R
 starscode cancel T R
 ```
+
+从命令行使用本机 Gemini，先按[Antigravity CLI 实例](configuration.md#antigravity-cli-实例)配置本机登录和 `/config` 中的 Default 模式。例如，实例 ID 为 `gemini-local` 时可运行 `starscode run --driver antigravity --model gemini-local/gemini-4-neon-medium "说明项目目录结构"`。模型名只是[官方示例](https://antigravity.google/docs/cli/headless/)，须由账号实际支持。新根未传 `--driver` 时默认仍为 Native。
+
+Antigravity CLI 要求 IPC 1.7 的 `turn_selection` 和 `official_local_auth`。仅支持持久化 `agent` 普通文本根轮，最终规则须为空。需要现场批准的操作默认拒绝，不在 StarsCode 中等待应答。续轮请用 `--session T` 指定宿主树并沿用原绑定。若首轮结果无法确认，请先核实，不能按最近的官方会话猜测续接。[运行限制](installation.md#配置与启动) · [续接机制](architecture.md#antigravity-cli-驱动)
 
 Core 受理 `run` 后，CLI 在 stderr 打印启动收据中的树 ID `T` 和轮次 ID `R`。用这对 ID 接管或取消 v2 轮次，两者都须为 32 位小写十六进制。Ctrl+C、SIGTERM、连接 EOF 或输出写入失败只结束持久 CLI 的跟随。若 stderr 可写，CLI 会提示带实际 ID 的接管和取消命令。`cancel` 的成功回执表示已受理该请求，最终状态由 Core 提交。
 
@@ -65,7 +75,7 @@ Native 任务文本可使用技能或模板，例如 `starscode run "/review 当
 
 `starscode`、`starscode [TUI flags]` 和 `starscode tui [flags]` 使用相同的 Core TUI 入口。stdin 和 stdout 都须连接终端。任一重定向时会在探测 Core 端点或创建日志前报错，并提示脚本使用 `starscode run`。帮助可以重定向，TUI 参数后多传位置参数会报用法错误。
 
-持久模式连接同一 `STARSCODE_HOME`（默认 `~/.starscode`）的本机 Core，需要时启动后台进程。`--config-dir` 是内部 `core serve` 的专用参数。Core TUI 协商 IPC 1.7，必需 `tree` 和 `root_view`，可选 `latest_root`、`list_roots`、`turn_selection`、`human_interactions`、`turn_handoff` 和 `root_history`。缺少 `root_history` 时保留回复节选和实时订阅。其他可选操作缺少所需能力时提示 `unsupported_command`。[能力矩阵](architecture.md#本机-ipc-线协议)
+持久模式连接同一 `STARSCODE_HOME`（默认 `~/.starscode`）的本机 Core，需要时启动后台进程。`--config-dir` 是内部 `core serve` 的专用参数。Core TUI 协商 IPC 1.7，必需 `tree` 和 `root_view`，可选 `latest_root`、`list_roots`、`turn_selection`、`human_interactions`、`turn_handoff`、`root_history`、`official_local_auth`、`profile_model_candidates` 和 `model_fallback_notice`。缺少 `root_history` 时保留回复节选和实时订阅。其他可选操作缺少所需能力时提示 `unsupported_command`。[能力矩阵](architecture.md#本机-ipc-线协议)
 
 | 参数 | 行为 |
 | --- | --- |
@@ -97,7 +107,7 @@ Native 任务文本可使用技能或模板，例如 `starscode run "/review 当
 
 输入 `/` 可浏览内置命令。选择候选后按 Enter 补全，再按 Enter 提交。`/skills`、文件技能及 `chat.commands` 模板补全用于 Native，按下一轮暂存的后端或当前绑定读取本地候选。
 
-活动轮期间的文本保留为所属树的下一轮草稿。收到终态后，按 Enter 发送。模型和模式也按树暂存，由下一次提交使用。在空闲根轮边界发送时，切换后端或变更官方实例、模型会打开交接确认面板。Native、Codex 与 Claude 支持交接，ACP 的交接请求返回 `handoff_unsupported`。在交接预览中按 `e` 编辑摘要，按 Enter 重新准备，再用 `←` / `→` 选择是否确认并按 Enter 执行。[根轮交接与后端切换](architecture.md#根轮交接与后端切换)
+活动轮期间的文本保留为所属树的下一轮草稿。收到终态后，按 Enter 发送。模型和模式也按树暂存，由下一次提交使用。在空闲根轮边界发送时，切换后端或变更官方实例、模型会打开交接确认面板。Native、Codex 与 Claude 支持交接，ACP 和 Antigravity CLI 的交接请求返回 `handoff_unsupported`。在交接预览中按 `e` 编辑摘要，按 Enter 重新准备，再用 `←` / `→` 选择是否确认并按 Enter 执行。[根轮交接与后端切换](architecture.md#根轮交接与后端切换)
 
 审批和提问来自根轮或子任务。用 `↑` / `↓` 选择审批决定、问题选项或手输答案行，多选时按 Space 勾选，按 Enter 提交。已输入的答案优先于选项。[人工交互](architecture.md#core-人工交互)
 
@@ -108,6 +118,10 @@ Native 任务文本可使用技能或模板，例如 `starscode run "/review 当
 可以逐页浏览同一棵树各轮已提交的根回复、思考和工具记录。用 `/resume T R` 指定轮次时，历史限定在该轮。窗口最多驻留 3 页历史，淘汰时同步释放该页的原始记录和渲染行。插页时保留当前阅读位置和输出块的折叠态。停在旧页时，后台收到的新输出只保留有界尾部。原先位于最新输出底部时，视图才会随新输出滚底。
 
 流式正文和思考通过 50 ms 定时器合并刷新，增量绘制变化的尾部和可见区域。收到 `assistant_end` 时，TUI 将当前回复段定稿为 Markdown。[TUI 历史窗口与流式绘制](architecture.md#tui-历史窗口与流式绘制)
+
+本次连接协商到 IPC 1.7 的 `profile_model_candidates` 时，普通角色首次调用的模型选择、切换和耗尽会单独显示。根任务可在实时流和根历史查看。按 `F5` 选中子任务可查看该次调用实时收到的最近一条候选提示，用 `PgUp`、`PgDn` 滚动详情。重建首屏快照时不会从当前模型反推子任务的选择过程。完整的子任务历史可在桌面端查看。
+
+提示按角色声明顺序从 `#1` 编号，列出后端、完整模型引用、实际档位和跳过原因。档位显示“不传”时，本次不传显式档位。切换提示列出最近被拒绝的模型、限流或配额不足的原因以及随后选用的模型。候选用尽会提示 `profile_candidates_exhausted`。Claude Code 的官方回退另行显示，保留 StarsCode 原有选择。
 
 ### 退出与取消
 
@@ -125,17 +139,29 @@ Native 任务文本可使用技能或模板，例如 `starscode run "/review 当
 
 TUI 的 `/sessions` 按最近活动列出当前工作区的根树。`PgUp` 浏览默认根历史，不取回归档输入。`F5` 用于查看任务树。用 Esc 确认取消或执行 `starscode cancel T R` 时，取消范围是整轮。
 
-CLI、TUI 和桌面端没有附件上传、绘图、媒体预览或导出入口。若原 Native 会话需回放视频，纯文字追问也要用协商了视频能力的 [IPC 1.7 客户端](architecture.md#会话媒体)。跨后端交接只传确认过的文字。
+Windows 桌面端可分别使用下表中的能力。轮次 CLI 和 TUI 均不请求这些能力。
 
-工作流实例可跨多个轮次。`--session` 和 `--continue` 不能向工作流树追加普通轮次，取消某一轮也不会终止整个实例。CLI、TUI 和桌面端均未接入工作流启动、图查看和挂起决策。使用 Go 客户端通过[本机 IPC](architecture.md#工作流运行与控制)操作，人工门仍走[审批接口](architecture.md#core-人工交互)。
+| 能力 | 桌面操作 |
+| --- | --- |
+| `workspace_index` | 在[左侧栏](installation.md#查看线程与任务树)跨项目浏览，按标题打开会话。 |
+| `workspace_diff` | 在桌面端[查看项目改动](installation.md#查看项目改动)，按需读取所选 Git 工作树的清单与单文件差异。 |
+| `session_manage` | 会话空闲时，从顶部“⋯”[改名或永久删除](installation.md#改名与删除会话)。若清理未完成，请在本窗口的原项目下继续清理，关窗后桌面不保留续清提示。 |
+| `task_history` | 在右侧“任务”中[逐级查看历次调用](installation.md#逐级查看任务历史)。同时有 `root_history` 时，中间对话区也显示[已归档的用户输入](installation.md#阅读根输出与历史)。长文本展开后分片读取。“本窗口已发送”只反映本窗口的发送回执。 |
+| `task_cancel` | 在当前任务树中[取消一次子任务调用](installation.md#取消与结果核实)及其活动后代。核对轮次、任务路径和准入序号，等待最终状态。父任务和兄弟分支继续运行。 |
 
-跨工作区浏览、查看会话标题、改名、删除、读取归档输入与历次任务、取消单次子任务调用均通过本机 IPC 和 Go 客户端提供。CLI、TUI 和桌面端均无对应入口。[工作区与会话管理](architecture.md#工作区与会话管理) · [任务历史与取消](architecture.md#任务历史与取消)
+轮次 CLI 和 TUI 可以协商角色的模型候选能力，浏览、编辑和手选[角色模板](architecture.md#模板接口与预检)请使用桌面端。要创建或预检模板，在 Windows 桌面端点左侧[“角色”](configuration.md#浏览与预检角色)。要以恒星开始会话，在“新对话”输入区点[“选择角色”](installation.md#在新对话中选用角色)。从终端续接这类会话时，省略模型、后端和模式参数即可沿用当前绑定。普通续轮不能改动冻结角色的职责、请求模式或模型绑定。
+
+CLI 和 TUI 没有附件上传、绘图、媒体预览或导出入口。Windows 桌面端可[发送图片](installation.md#发送图片)、[发送短视频与追问](installation.md#发送短视频与追问)及[绘图、预览与另存](installation.md#绘图预览与另存)。若原 Native 会话需回放视频，纯文字追问也要用协商了视频能力的 [IPC 1.7 客户端](architecture.md#会话媒体)。跨后端交接只传确认过的文字。
+
+轮次 CLI 和 TUI 不请求工作流模板、启动、进度或控制能力。工作流实例可跨多个轮次。`--session` 和 `--continue` 不能向工作流树追加普通轮次，取消某一轮也不会终止整个实例。人工门可在 TUI 按 `F6` 通过[审批接口](architecture.md#core-人工交互)应答。
+
+在 Windows 桌面端点左侧[“工作流”](installation.md#管理工作流模板)可编辑模板图、逐节点预检和[启动含文本、图片或视频种子、绘图行星的工作流](installation.md#启动工作流)。用原项目与树 ID [查看进度与待审视频](installation.md#查看工作流进度)、[处理决策](installation.md#处理工作流决策)或[裁决失租轮次](installation.md#裁决失租轮次)。Go 客户端也可使用对应的[本机 IPC 接口](architecture.md#工作流运行与控制)。
 
 ## 诊断日志
 
 持久 TUI 将自身诊断追加到 `<config>/starscode.log`，启动错误写入 stderr。Core 在 `<config>/platform/v2/logs/` 单独保存[脱敏诊断日志](database.md#core-诊断日志)。使用 `--ephemeral` 时，Core 诊断只保留在当前进程的内存中，退出即释放。
 
-轮次 CLI（IPC 1.6）和 TUI（IPC 1.7）均不请求 `diagnostics_logs`。`run --json` 和 `attach --json` 的轮次事件不含诊断流。`starscode models refresh` [独立刷新缓存](#模型列表与刷新)，不经过 Core。查询和订阅诊断需使用[独立的本机 IPC 连接](architecture.md#诊断日志查询与订阅)，当前桌面端也未接入。
+轮次 CLI（IPC 1.6–1.7）和 TUI（IPC 1.7）均不请求 `diagnostics_logs`。`run --json` 和 `attach --json` 的轮次事件不含诊断流。在 Windows 桌面端点顶部“已连接” → [“诊断日志”](installation.md#查看诊断日志)，可按级别、组件和树 ID 筛选持久 Core 的记录，翻页、跟随或断线后补读。窗口通过[独立的本机 IPC 连接](architecture.md#诊断日志查询与订阅)查询和订阅，无法查看终端进程内的临时日志。
 
 ## JSON 事件
 
@@ -143,12 +169,14 @@ CLI、TUI 和桌面端没有附件上传、绘图、媒体预览或导出入口�
 | --- | --- |
 | `session` | `id` 为本次轮次所属的 v2 树 ID |
 | `delta`、`thinking`、`info` | `text`：正文、思考或运行信息 |
+| `model_fallback` | Claude 官方程序报告模型回退。`text` 为 `session`（主会话）或 `local`（局部回复）。普通文本模式将提示写到标准错误，标准输出只保留原回复 |
+| `run.started`、`task.admitted`、`candidate.switched` | 仅在收到角色初选或切换提示时输出。`candidate` 含原准入序号字符串 `admission_seq`、来源 `source=profile` 和有序 `steps`。子任务带 `task_id` |
 | `usage` | `usage` 包含 token 与可选缓存用量。自动压缩的 `purpose` 为 `compact` |
 | `assistant_end` | 当前 assistant 响应已保存，不表示任务结束 |
 | `tool_start`、`tool_progress`、`tool_end` | `tool` 为工具名，`text` 为 JSON 参数或结果 / 错误观察 |
 | `task_start`、`task_end` | `task_id` 标识子任务，`text` 提供开始信息或结果，`task_end` 可带终态 `state` |
 | `done` | `session_id`；失败时附加 `error` |
 
-子任务事件带 `task_id`。JSON 按顺序输出目标轮的 Driver 事件，确认终态后输出一条 `done`。Native 轮失败且 Core 未提供错误正文时，`done.error` 提供通用失败原因。准备或流传输阶段出错时可能没有 `session` 或 `done`。[Provider 协议](provider-protocols.md)
+子任务事件带 `task_id`。JSON 按顺序输出目标轮的 Driver 事件和候选提示，确认终态后输出一条 `done`。普通模式的候选提示写入 stderr。协商到 `profile_model_candidates` 时，每个 `steps` 元素依次含 `driver`、`model`、`effort`、`reason`，重复项另有 `duplicate_of` 指向先前的声明序号。已准入后候选用尽，子任务在原 `task_end`、根任务在 `done` 上附同形 `candidate`。其余 Native 轮失败且 Core 未提供错误正文时，`done.error` 提供通用失败原因。准备或流传输阶段出错时可能没有 `session` 或 `done`。[Provider 协议](provider-protocols.md)
 
 订阅历史淘汰后，文本模式仅在复查确认目标轮仍活动时显示根回复快照，并在 stderr 标注 `Truncated`。目标轮已结束时报告该轮终态。`--json` 遇到历史淘汰会报告事件流不完整并返回非零。输出写入失败时返回首次写入错误，`done` 可能无法交付。[本机 IPC 线协议](architecture.md#本机-ipc-线协议)
