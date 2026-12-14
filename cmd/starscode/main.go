@@ -16,6 +16,7 @@ import (
 
 	"github.com/mattn/go-isatty"
 	"github.com/yyZe0122/starscode/v2/internal/driver"
+	"github.com/yyZe0122/starscode/v2/internal/localipc/endpoint"
 	"github.com/yyZe0122/starscode/v2/internal/modelcatalog"
 	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
 	"github.com/yyZe0122/starscode/v2/internal/session"
@@ -50,14 +51,7 @@ func main() {
 	}
 }
 func homeDir() (string, error) {
-	if dir := strings.TrimSpace(os.Getenv("STARSCODE_HOME")); dir != "" {
-		return filepath.Abs(dir)
-	}
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return "", err
-	}
-	return filepath.Join(home, ".starscode"), nil
+	return endpoint.TerminalHome()
 }
 
 const usage = `starscode — local coding agent

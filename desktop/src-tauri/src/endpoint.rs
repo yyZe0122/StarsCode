@@ -34,7 +34,7 @@ use crate::wire::types::{BridgeError, BridgeResult, lower_hex};
 use identity::Identity;
 use pipe::Pipe;
 
-const PIPE_PREFIX: &str = r"\\.\pipe\starscode-core-v1-";
+const PIPE_PREFIX: &str = r"\\.\pipe\starscode-desktop-core-v1-";
 const DIAL_BUDGET: Duration = Duration::from_secs(5);
 const STARTUP_BUDGET: Duration = Duration::from_secs(10);
 
@@ -66,31 +66,8 @@ impl Endpoint {
     }
 
     pub(crate) fn from_environment() -> BridgeResult<Self> {
-        let home = std::env::var("STARSCODE_HOME").or_else(|err| match err {
-            std::env::VarError::NotPresent => Ok(String::new()),
-            err => Err(BridgeError::local(
-                "invalid_config_directory",
-                err.to_string(),
-            )),
-        })?;
-        if !home.trim().is_empty() {
-            return Self::resolve_directory(home.trim(), true);
-        }
-        let home = std::env::home_dir()
-            .ok_or_else(|| {
-                BridgeError::local(
-                    "invalid_config_directory",
-                    "user home directory unavailable",
-                )
-            })?
-            .join(".starscode");
-        let home = home.to_str().ok_or_else(|| {
-            BridgeError::local(
-                "invalid_config_directory",
-                "user home directory is not Unicode",
-            )
-        })?;
-        Self::resolve_directory(home, true)
+        let home = product_home("STARSCODE_DESKTOP_HOME", ".starscode-desktop")?;
+        Self::resolve_directory(&home, true)
     }
 
     pub(crate) fn resolve(config_dir: &str) -> BridgeResult<Self> {
@@ -100,9 +77,9 @@ impl Endpoint {
     fn resolve_directory(config_dir: &str, create_home: bool) -> BridgeResult<Self> {
         let identity = Identity::current().map_err(identity_error)?;
         let create_for = create_home.then_some(identity.user.as_str());
-        let directory = directory::canonical(config_dir, create_for).map_err(|err| {
-            BridgeError::local("invalid_config_directory", format!("{config_dir}: {err}"))
-        })?;
+        let terminal = product_home("STARSCODE_HOME", ".starscode")?;
+        let directory = directory::desktop(config_dir, &terminal, create_for)
+            .map_err(|err| BridgeError::local("invalid_config_directory", err.to_string()))?;
         let key = endpoint_key(&identity.user, &directory);
         let name = wide(&format!("{PIPE_PREFIX}{key}")).expect("derived pipe name contains no NUL");
         Ok(Self {
@@ -260,6 +237,30 @@ impl Endpoint {
     }
 }
 
+fn product_home(variable: &str, default_name: &str) -> BridgeResult<String> {
+    match std::env::var(variable) {
+        Ok(value) if !value.trim().is_empty() => return Ok(value.trim().to_owned()),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            return Err(BridgeError::local(
+                "invalid_config_directory",
+                format!("{variable} is not Unicode"),
+            ));
+        }
+        _ => {}
+    }
+    // Match os.UserHomeDir on Windows, including a missing USERPROFILE.
+    let profile = std::env::var("USERPROFILE")
+        .ok()
+        .filter(|home| !home.is_empty())
+        .ok_or_else(|| {
+            BridgeError::local(
+                "invalid_config_directory",
+                "user home directory unavailable",
+            )
+        })?;
+    Ok(format!(r"{profile}\{default_name}"))
+}
+
 struct Startup {
     deadline: Instant,
     done: watch::Sender<Option<BridgeResult<()>>>,
@@ -365,7 +366,7 @@ fn verify_paired_core(executable: &Path, directory: &Path, expected: &str) -> io
 
 fn launch(executable: &Path, directory: &Path, _verified: File) -> BridgeResult<()> {
     Command::new(executable)
-        .args(["core", "serve", "--config-dir"])
+        .arg("--desktop-core")
         .arg(directory)
         .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)
         .stdin(Stdio::null())

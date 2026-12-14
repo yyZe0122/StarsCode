@@ -48,7 +48,7 @@ VIAddVersionKey /LANG=2052 "ProductVersion" "${VERSION}"
     ${OrIf} $1 == 183
         !insertmacro Fail "无法独占安装目录。请等待其他安装或卸载完成。"
     ${EndIf}
-    MessageBox MB_OKCANCEL|MB_ICONINFORMATION "即将${action} ${PRODUCT} ${VERSION}。$\r$\n$INSTDIR$\r$\n$\r$\n请退出所有客户端，等待活动轮结束和本机 Core 正常退出后再继续。" /SD IDCANCEL IDOK +2
+    MessageBox MB_OKCANCEL|MB_ICONINFORMATION "即将${action} ${PRODUCT} ${VERSION}。$\r$\n$INSTDIR$\r$\n$\r$\n请先结束活动轮，退出所有桌面窗口，等待桌面 Core 正常退出后再继续。" /SD IDCANCEL IDOK +2
     Abort
 !macroend
 

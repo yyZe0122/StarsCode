@@ -1,12 +1,13 @@
 [CmdletBinding()]
 param(
     [ValidateSet('format', 'lint', 'check', 'build', 'install', 'uninstall', 'all')]
-    [string]$Action = 'all',
-
-    [string]$InstallDir = $env:STARSCODE_INSTALL_DIR
+    [string]$Action = 'all'
 )
 
 $ErrorActionPreference = 'Stop'
+if ($Action -in 'install', 'uninstall') {
+    throw 'Use the terminal branch for standalone CLI/TUI installation.'
+}
 $Root = Split-Path -Parent $PSScriptRoot
 
 $Go = (Get-Command go -ErrorAction SilentlyContinue).Source
@@ -39,8 +40,6 @@ $env:GOPATH = Join-Path $CacheRoot 'gopath'
 $env:GOTELEMETRY = 'off'
 $env:CGO_ENABLED = '0'
 New-Item -ItemType Directory -Force -Path $env:GOCACHE, $env:GOMODCACHE, $env:GOPATH | Out-Null
-
-$Commands = @('starscode')
 
 function Invoke-Go {
     param([Parameter(Mandatory)][string[]]$Arguments)
@@ -103,46 +102,16 @@ function Invoke-Check {
 function Invoke-Build {
     $binDirectory = Join-Path $Root 'bin'
     New-Item -ItemType Directory -Force -Path $binDirectory | Out-Null
-    foreach ($command in $Commands) {
-        Invoke-Go -Arguments @('build', '-trimpath', '-o', (Join-Path $binDirectory "$command.exe"), "./cmd/$command")
+    $saved = $env:GOOS, $env:GOARCH, $env:GOWORK
+    try {
+        $env:GOOS = 'windows'
+        $env:GOARCH = 'amd64'
+        $env:GOWORK = 'off'
+        Invoke-Go -Arguments @('build', '-mod=readonly', '-trimpath', '-o',
+            (Join-Path $binDirectory 'starscode-desktop-core.exe'), './cmd/starscode-desktop-core')
+    } finally {
+        $env:GOOS, $env:GOARCH, $env:GOWORK = $saved
     }
-}
-
-function Get-InstallDirectory {
-    if (-not [string]::IsNullOrWhiteSpace($InstallDir)) {
-        return $InstallDir
-    }
-    if (-not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
-        return (Join-Path $env:LOCALAPPDATA 'Programs\StarsCode\bin')
-    }
-    return (Join-Path $env:USERPROFILE 'StarsCode\bin')
-}
-
-function Invoke-Install {
-    Invoke-Build
-    $destination = Get-InstallDirectory
-    New-Item -ItemType Directory -Force -Path $destination | Out-Null
-    $binDirectory = Join-Path $Root 'bin'
-    foreach ($name in @('starscode.exe')) {
-        Copy-Item -LiteralPath (Join-Path $binDirectory $name) -Destination (Join-Path $destination $name) -Force
-    }
-    Write-Host "Installed to $destination : starscode"
-    $pathEntries = $env:PATH -split ';'
-    if ($pathEntries -notcontains $destination) {
-        Write-Host "Add to PATH (or open a new terminal after user install.ps1 PATH update):"
-        Write-Host "  $destination"
-    }
-}
-
-function Invoke-Uninstall {
-    $destination = Get-InstallDirectory
-    foreach ($name in @('starscode.exe')) {
-        $path = Join-Path $destination $name
-        if (Test-Path -LiteralPath $path) {
-            Remove-Item -LiteralPath $path -Force
-        }
-    }
-    Write-Host "Removed from $destination : starscode"
 }
 
 Push-Location $Root
@@ -160,17 +129,9 @@ try {
         'build' {
             Invoke-Build
         }
-        'install' {
-            Invoke-Install
-        }
-        'uninstall' {
-            Invoke-Uninstall
-        }
         'all' {
             Invoke-Check
             Invoke-Build
-            & (Join-Path $Root 'bin/starscode.exe') version
-            if ($LASTEXITCODE -ne 0) { throw 'starscode version failed' }
         }
     }
 }

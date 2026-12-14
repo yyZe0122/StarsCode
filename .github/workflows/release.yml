@@ -22,6 +22,7 @@ jobs:
     outputs:
       artifact-id: ${{ steps.upload.outputs.artifact-id }}
       sha256: ${{ steps.package.outputs.sha256 }}
+      commit: ${{ steps.package.outputs.commit }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -68,6 +69,7 @@ jobs:
             throw "Expected a nonempty $name."
           }
           $sha256 = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
+          "commit=$(git rev-parse --verify HEAD)" >> $env:GITHUB_OUTPUT
           "path=$path" >> $env:GITHUB_OUTPUT
           "sha256=$sha256" >> $env:GITHUB_OUTPUT
 
@@ -89,6 +91,7 @@ jobs:
     timeout-minutes: 45
     env:
       CGO_ENABLED: "0"
+      GOWORK: "off"
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -134,6 +137,26 @@ jobs:
             }
           }
 
+      - name: Check out the exact terminal commit from the validated tag
+        run: |
+          locked="$(git show HEAD:packaging/terminal.sha)"
+          git worktree add --detach .cache/release-terminal "$locked"
+          test "$(git -C .cache/release-terminal rev-parse HEAD)" = "$locked"
+
+      - name: Set up Go for the pinned terminal module
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: .cache/release-terminal/go.mod
+          cache-dependency-path: .cache/release-terminal/go.sum
+          cache: true
+
+      - name: Verify the terminal module and build inputs
+        working-directory: .cache/release-terminal
+        run: |
+          go mod verify
+          go mod tidy -diff
+          make check
+
       - name: Set up GoReleaser
         uses: goreleaser/goreleaser-action@v7
         with:
@@ -154,6 +177,7 @@ jobs:
         run: bash scripts/publish-release.sh "$GITHUB_REF_NAME" --ci-publish
         env:
           DESKTOP_SHA256: ${{ needs.desktop.outputs.sha256 }}
+          DESKTOP_COMMIT: ${{ needs.desktop.outputs.commit }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           # Optional; absent means GitHub assets only, without tap/bucket updates.
           PACKAGE_GITHUB_TOKEN: ${{ secrets.PACKAGE_GITHUB_TOKEN }}

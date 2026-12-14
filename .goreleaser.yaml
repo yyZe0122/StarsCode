@@ -4,6 +4,9 @@ project_name: starscode
 
 builds:
   - id: starscode
+    # The release tag and configuration belong to main. Only the detached,
+    # verified terminal checkout supplies Go code, module files and payloads.
+    dir: .cache/release-terminal
     main: ./cmd/starscode
     binary: starscode
     env:
@@ -17,13 +20,15 @@ builds:
       - arm64
     flags:
       - -trimpath
+      - -mod=readonly
+      - -buildvcs=true
     ldflags:
       - >-
         -s -w
         -X github.com/yyZe0122/starscode/v2/internal/version.Version={{ .Version }}
-        -X github.com/yyZe0122/starscode/v2/internal/version.Commit={{ .Commit }}
-        -X github.com/yyZe0122/starscode/v2/internal/version.Date={{ .CommitDate }}
-    mod_timestamp: "{{ .CommitTimestamp }}"
+        -X github.com/yyZe0122/starscode/v2/internal/version.Commit={{ .Env.TERMINAL_COMMIT }}
+        -X github.com/yyZe0122/starscode/v2/internal/version.Date={{ .Env.TERMINAL_DATE }}
+    mod_timestamp: "{{ .Env.TERMINAL_TIMESTAMP }}"
 
 
 archives:
@@ -39,22 +44,25 @@ archives:
         formats:
           - zip
     files:
-      - README.md
-      - README.zh.md
-      - LICENSE
-      - src: configs/agent.json.example
+      - src: .cache/release-terminal/README.md
+        strip_parent: true
+      - src: .cache/release-terminal/README.zh.md
+        strip_parent: true
+      - src: .cache/release-terminal/LICENSE
+        strip_parent: true
+      - src: .cache/release-terminal/configs/agent.json.example
         dst: configs
         strip_parent: true
-      - src: configs/agent.schema.json
+      - src: .cache/release-terminal/configs/agent.schema.json
         dst: configs
         strip_parent: true
-      - src: packaging/scripts/install-user.sh
+      - src: .cache/release-terminal/packaging/scripts/install-user.sh
         dst: packaging/scripts
         strip_parent: true
-      - src: packaging/scripts/uninstall.sh
+      - src: .cache/release-terminal/packaging/scripts/uninstall.sh
         dst: packaging/scripts
         strip_parent: true
-      - src: packaging/scripts/install.ps1
+      - src: .cache/release-terminal/packaging/scripts/install.ps1
         dst: packaging/scripts
         strip_parent: true
 
@@ -71,6 +79,7 @@ release:
   # v2.18.3 renders this after refreshing checksums and before creating the draft.
   # Emit no text on success. On mismatch, missingkey=error stops publication.
   header: |-
+    {{- if or (ne .Commit .Env.DESKTOP_COMMIT) (ne .Tag .Env.GORELEASER_CURRENT_TAG) }}{{ .InvalidReleaseSource }}{{ end -}}
     {{- $expected := printf "%s  %s\n" .Env.DESKTOP_SHA256 (base .Env.DESKTOP_INSTALLER) -}}
     {{- $emptySHA256 := "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" -}}
     {{- range $name := split .Env.GO_ARCHIVES " " -}}

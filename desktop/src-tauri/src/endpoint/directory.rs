@@ -31,6 +31,66 @@ const EXTENDED_UNC: &str = r"\\?\UNC\";
 const DEVICE: &str = r"\\.\";
 const VOLUME: &str = r"\\?\Volume";
 
+pub(super) fn desktop(path: &str, terminal: &str, create_for: Option<&str>) -> io::Result<String> {
+    let terminal = prospective_home(terminal)?;
+    let conflict = || {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "STARSCODE_DESKTOP_HOME and STARSCODE_HOME must be different directories",
+        )
+    };
+    // Check aliases even when both leaves are missing, before creating parents.
+    if create_for.is_some() && prospective_home(path)? == terminal {
+        return Err(conflict());
+    }
+    let directory = canonical(path, create_for)?;
+    if directory == terminal {
+        return Err(conflict());
+    }
+    Ok(directory)
+}
+
+// Resolve existing parents by handle (including junctions). Missing components
+// use their parent's case rules. A dangling link is never a missing directory.
+fn prospective_home(path: &str) -> io::Result<String> {
+    let path = normalize(path)?;
+    validate(&path)?;
+    let mut parent = Path::new(&path);
+    let mut suffix = Vec::new();
+    loop {
+        let name = parent.to_str().ok_or_else(invalid_path)?;
+        match std::fs::symlink_metadata(parent) {
+            Ok(_) => {
+                let mut result = canonical(name, None)?;
+                if !suffix.is_empty() {
+                    let handle = open_directory(name, None)?;
+                    let sensitive = is_case_sensitive(handle.as_raw_handle())?;
+                    for part in suffix.into_iter().rev() {
+                        if !result.ends_with('\\') {
+                            result.push('\\');
+                        }
+                        if sensitive {
+                            result.push_str(part);
+                        } else {
+                            result.push_str(&invariant_upper(part)?);
+                        }
+                    }
+                }
+                return Ok(result);
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                let leaf = parent
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .ok_or_else(invalid_path)?;
+                suffix.push(leaf);
+                parent = parent.parent().ok_or_else(invalid_path)?;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
 pub(super) fn canonical(path: &str, create_for: Option<&str>) -> io::Result<String> {
     let path = normalize(path)?;
     let directory = open_directory(&path, create_for)?;

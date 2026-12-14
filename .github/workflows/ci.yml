@@ -41,7 +41,7 @@ jobs:
               exit 1
             }
           }
-      - name: Build starscode
+      - name: Build Windows x64 desktop Core
         shell: pwsh
         run: ./scripts/dev.ps1 -Action build
 
@@ -68,7 +68,7 @@ jobs:
         run: |
           go mod verify
           go mod tidy -diff
-      - name: CGo-free native build
+      - name: Cross-compile the Windows x64 desktop Core
         env:
           CGO_ENABLED: "0"
         run: make build
