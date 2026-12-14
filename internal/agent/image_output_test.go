@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"testing"
@@ -11,6 +12,39 @@ import (
 	"github.com/yyZe0122/starscode/v2/internal/session"
 	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
+
+func TestDrawingRejectsInlineMediaBeforeHistory(t *testing.T) {
+	const raw = `{"prompt":"use \u0064ata:image\/png;base64,QUJD"}`
+	check := func(msg providerapi.Message) {
+		t.Helper()
+		if len(msg.ToolCalls) != 1 || msg.ToolCalls[0].Arguments != "{}" || msg.Replay != nil {
+			t.Error("drawing payload retained in tool arguments or provider replay")
+		}
+	}
+	calls := 0
+	e, root := newMemoryTestEngine(t, runBinding(runTestProvider{stream: func(_ context.Context, req providerapi.CompletionRequest, h providerapi.StreamHandler) error {
+		calls++
+		if calls == 1 {
+			return providerapi.EmitResponse(providerapi.CompletionResponse{
+				Outcome: providerapi.CompletionComplete, FinishReason: "tool_use",
+				ToolCalls: []providerapi.ToolCall{{ID: "draw", Name: "generate_image", Arguments: raw}},
+				Replay:    &providerapi.Replay{Provider: "anthropic", Model: "model", Data: json.RawMessage(`[{"type":"tool_use","input":` + raw + `}]`)},
+			}, h)
+		}
+		check(req.Messages[len(req.Messages)-2])
+		return respond(h, "done")
+	}}))
+	_, err := e.Run(t.Context(), root.ID, "draw", RunOptions{
+		GenerateImage: func(context.Context, driver.ImageArguments, func(context.Context) error) (providerapi.Usage, error) {
+			t.Error("inline media passed to drawing callback")
+			return providerapi.Usage{}, driver.InvalidSelection
+		},
+	})
+	if err != nil || calls != 2 {
+		t.Fatalf("calls=%d, err=%v", calls, err)
+	}
+	check(sessionRecords(t, e, root.ID)[1].Message)
+}
 
 func TestImageOutputHistory(t *testing.T) {
 	const webp = "RIFF....WEBPprivate"

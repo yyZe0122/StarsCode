@@ -12,6 +12,8 @@ func TestDrawingArgumentsAndRegistration(t *testing.T) {
 		`{"prompt":"a","use_attachment":1}`, `{"prompt":"a","use_attachment":null}`,
 		`{"prompt":"a","model":"x/y"}`, `{"prompt":"a","media_id":"id"}`, `{"prompt":"a","path":"x"}`,
 		`{"prompt":"a","url":"https://example.invalid"}`, `{"prompt":"\ud800"}`,
+		`{"prompt":"use data:image/webp;base64,SGVsbG8="}`, `{"prompt":"\u0064ata:IMAGE\/png;base64\u002cYQ=="}`,
+		`{"prompt":"DATA:audio/wav;base64,YQ=="}`, `{"prompt":"data:video/mp4;base64,YQ=="}`,
 		`{"prompt":"` + strings.Repeat("图", 2731) + `"}`, "{\"prompt\":\"\xff\"}",
 	} {
 		if _, err := ParseImageArguments([]byte(raw)); err == nil {

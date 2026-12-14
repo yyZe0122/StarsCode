@@ -25,8 +25,12 @@ type ImageArguments struct {
 	UseAttachment bool
 }
 
+// Validate decoded text before Native saves the tool call and provider replay.
+var inlineMediaURL = regexp.MustCompile(`(?i)data:(?:image|audio|video)/[^,\s]+,`)
+
 func (a ImageArguments) Valid() bool {
-	return len(a.Prompt) <= 8192 && utf8.ValidString(a.Prompt) && strings.TrimSpace(a.Prompt) != ""
+	return len(a.Prompt) <= 8192 && utf8.ValidString(a.Prompt) && strings.TrimSpace(a.Prompt) != "" &&
+		!inlineMediaURL.MatchString(a.Prompt)
 }
 
 // Match complete escapes first so a lone surrogate cannot be converted to
