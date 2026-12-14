@@ -38,7 +38,13 @@ func (p *hostedTaskPlan) ready() bool {
 type hostedTaskKey struct{}
 
 func (e *Engine) registerTask(r *tools.Registry, s session.Session, options RunOptions, budget *runBudget) {
-	if !e.Config.TaskEnabled() || options.Tasks.Dispatch == nil || options.WorkflowPlanet {
+	if !e.Config.TaskEnabled() || options.WorkflowPlanet {
+		return
+	}
+	if options.Tasks.Dispatch == nil {
+		if !options.Tasks.WorkflowStar && options.Tasks.Parent == (driver.ParentRef{}) {
+			e.registerDirectTask(r, s, options, budget)
+		}
 		return
 	}
 	if options.Tasks.WorkflowStar {
@@ -128,6 +134,74 @@ func (e *Engine) registerTask(r *tools.Registry, s session.Session, options RunO
 		}
 		return tools.Result{}, nil
 	}})
+}
+
+// Direct Native runs have a fixed local target and no host admission. Keep
+// this path separate so a rejected host request can never run locally.
+func (e *Engine) registerDirectTask(r *tools.Registry, s session.Session, options RunOptions, budget *runBudget) {
+	roles := []string{driver.RoleGeneral, driver.RoleExplore}
+	if e.Config.WebEnabled() {
+		roles = append(roles, driver.RoleWeb)
+	}
+	kinds, _ := json.Marshal(append(roles, e.taskRoles...))
+	r.Register(tools.Tool{
+		Name: "task", ReadOnly: true, RootOnly: true, Effects: driver.Task,
+		Description: "Run a local leaf child. Explore is always read-only and children inherit plan restrictions. At most two independent tasks run together. Resume your own child with its task_id and prompt only.",
+		Schema: tools.Schema(`{"prompt":{"type":"string","minLength":1},"kind":{"type":"string","enum":`+string(kinds)+`},
+			"task_id":{"type":"string","minLength":1},"independent":{"type":"boolean"},
+			"worktree":{"type":"boolean","enum":[false],"description":"Only a shared workspace is available."}}`, "prompt"),
+		Handler: func(ctx context.Context, env tools.Env, raw json.RawMessage) (any, error) {
+			a, err := driver.ParseTaskArguments(raw)
+			if err != nil {
+				return nil, err
+			}
+			if a.Worktree != nil && *a.Worktree {
+				return nil, driver.WorktreeRequiresHost
+			}
+			selection, err := e.selectTask(ctx, s, env, options.Tasks, a)
+			if err != nil {
+				return nil, err
+			}
+			rules, err := e.resolveRules(s.Workspace, selection)
+			if err != nil {
+				return nil, err
+			}
+			if a.ID == "" {
+				child, err := e.store.Create(ctx, session.Session{
+					ParentID: s.ID, Kind: selection.Role, Workspace: s.Workspace, Mode: session.Mode(selection.Mode), Model: selection.Model,
+				})
+				if err != nil {
+					return nil, err
+				}
+				selection.BackendRef = child.ID
+			}
+			id := selection.BackendRef
+			childOptions := RunOptions{
+				Selection: &selection, Rules: &rules,
+				Emit: func(event Event) { event.TaskID = id; options.emit(event) },
+				taskStart: func() (driver.RuleReceipt, error) {
+					options.emit(Event{Type: "task_start", TaskID: id, Text: selection.Role})
+					return nil, nil
+				},
+				taskEnd: func(err error) {
+					status := "completed"
+					if err != nil {
+						status = err.Error()
+					}
+					options.emit(Event{Type: "task_end", TaskID: id, Text: status})
+				},
+			}
+			if options.Ask != nil {
+				childOptions.Ask = func(ctx context.Context, q Question) (string, error) { q.TaskID = id; return options.Ask(ctx, q) }
+			}
+			var text string
+			runErr := runExpiry(ctx)
+			if runErr == nil {
+				text, runErr = e.run(ctx, id, a.Prompt, childOptions, budget)
+			}
+			return taskResult(driver.AdmittedNode{ParentRef: driver.ParentRef{TaskID: id}}, text, runContextError(ctx, runErr)), nil
+		},
+	})
 }
 
 func taskResult(node driver.AdmittedNode, text string, err error) tools.Result {

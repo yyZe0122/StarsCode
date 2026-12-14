@@ -15,8 +15,8 @@ import (
 	"github.com/yyZe0122/starscode/v2/internal/session"
 )
 
-// The writer appends the private fields last. Remove just that suffix from
-// the committed bytes, independently of Core's typed subscription projection.
+// Remove the exact private values from the committed bytes independently
+// of Core's typed projection. All remaining public bytes must match.
 func expectedTreePayload(t *testing.T, row session.TreeEvent) json.RawMessage {
 	t.Helper()
 	if row.Type != runStarted && row.Type != taskAdmitted {
@@ -26,15 +26,25 @@ func expectedTreePayload(t *testing.T, row session.TreeEvent) json.RawMessage {
 	if err := json.Unmarshal(row.Payload, &fields); err != nil {
 		t.Fatal(err)
 	}
+	payload := row.Payload
+	for _, name := range []string{"official_scope", "session_binding", "candidate_count"} {
+		if value := fields[name]; value != nil {
+			before, after, found := bytes.Cut(payload, []byte(`,"`+name+`":`+string(value)))
+			if !found {
+				t.Fatalf("invalid %s at seq %d", name, row.Seq)
+			}
+			payload = append(bytes.Clone(before), after...)
+		}
+	}
 	input := fields["input"]
 	if input == nil && fields["input_version"] == nil {
-		return row.Payload
+		return payload
 	}
 	suffix := `,"input":` + string(input) + "}"
 	if row.Type == runStarted {
 		suffix = `,"input_version":1` + suffix
 	}
-	public, ok := bytes.CutSuffix(row.Payload, []byte(suffix))
+	public, ok := bytes.CutSuffix(payload, []byte(suffix))
 	if !ok || len(input) == 0 || input[0] != '{' || row.Type == taskAdmitted && fields["input_version"] != nil {
 		t.Fatalf("invalid private fields at seq %d", row.Seq)
 	}

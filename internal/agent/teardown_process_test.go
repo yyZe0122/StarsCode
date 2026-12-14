@@ -855,7 +855,11 @@ func TestTaskResumeReusesMCPProcessAndState(t *testing.T) {
 			states = append(states, state)
 			return respond(h, "done")
 		}
-		args, _ := json.Marshal(map[string]string{"prompt": "increment server state", "task_id": taskID})
+		fields := map[string]string{"prompt": "increment server state"}
+		if taskID != "" {
+			fields["task_id"] = taskID
+		}
+		args, _ := json.Marshal(fields)
 		return respond(h, "", providerapi.ToolCall{ID: last.Content, Name: "task", Arguments: string(args)})
 	}}
 	engine, item := newMemoryTestEngine(t, runBinding(parent))

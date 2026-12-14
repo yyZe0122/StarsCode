@@ -69,12 +69,23 @@ func TestNativeTaskToolInputPrivacy(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		var identity string
 		switch r := record.(type) {
+		case startRecord:
+			identity = r.Binding.Identity
 		case taskAdmissionRecord:
+			identity = r.Binding.Identity
 			states = append(states, r.Input.State)
 		case outputRecord:
 			if e := r.Event; e.Tool != "" {
 				stored = append(stored, display{e.Type, e.Tool, e.Text})
+			}
+		}
+		if row.Type == runStarted || row.Type == taskAdmitted {
+			if identity == "" || !bytes.Contains(row.Payload, []byte(`"session_binding":`)) ||
+				bytes.Contains(got.Event.Payload, []byte(`"session_binding"`)) || bytes.Contains(got.Event.Payload, []byte(`"identity_sha256"`)) ||
+				bytes.Contains(got.Event.Payload, []byte(identity)) {
+				t.Fatalf("missing private binding or leaked binding at %d", row.Seq)
 			}
 		}
 	}

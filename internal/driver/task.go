@@ -108,8 +108,11 @@ func ParseTaskArguments(raw json.RawMessage) (TaskArguments, error) {
 		return invalid, InvalidSelection
 	}
 	if id != nil {
-		if !SelectionValue(*id) || args.ProfileRef != nil || args.Model != nil || args.Kind != nil || args.Worktree != nil || args.Effort != nil {
+		if !SelectionValue(*id) || args.ProfileRef != nil || args.Model != nil || args.Kind != nil || args.Effort != nil {
 			return invalid, BindingMismatch
+		}
+		if args.Worktree != nil {
+			return invalid, WorktreeBindingMismatch
 		}
 		args.ID = *id
 	}

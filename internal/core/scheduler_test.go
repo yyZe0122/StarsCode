@@ -169,6 +169,26 @@ func TestSchedulerInvocationLeaseRejectsStaleCallbacks(t *testing.T) {
 		entered := make(chan hooks, 2)
 		release := make(chan struct{}, 1)
 		spec := taskSpec(driver.NativeID, driver.Agent)
+		// The controlled root does not run a Native inference loop. Deliver
+		// its actual nonempty bundle before dispatching the first child.
+		if data, err := run.tasks.ListModels(run.ctx, driver.ListModelsArguments{}); err == nil || data != "" {
+			t.Fatal("model directory available before root rules receipt")
+		}
+		_, err := run.tasks.Admit(run.ctx, spec)
+		taskFailure(t, err, driver.PermissionUnsupported)
+		tree := c.tree(start.TreeID)
+		defer c.releaseTree(tree)
+		root := tree.lease.Load().root
+		tree.mu.Lock()
+		selected := tree.state.calls[root.ref.TaskID].selection
+		tree.mu.Unlock()
+		rules, err := providerconfig.ResolveRules(config, dir, selected)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := c.ruleReceipt(root, root.ref.Seq)(rules.SHA256()); err != nil {
+			t.Fatal(err)
+		}
 		execute := func(ctx context.Context, node AdmittedNode, opts driver.TurnOptions) (string, error) {
 			rules, err := providerconfig.ResolveRules(config, dir, node.Selection)
 			if err != nil {
@@ -204,6 +224,9 @@ func TestSchedulerInvocationLeaseRejectsStaleCallbacks(t *testing.T) {
 			t.Fatalf("resume did not get its own admission: %+v / %+v", first.node, current.node)
 		}
 		before := taskTreeView(t, c, start.TreeID)
+		if data, err := first.opts.Tasks.ListModels(t.Context(), driver.ListModelsArguments{}); err == nil || data != "" {
+			t.Fatal("stale child call retained model discovery after resume")
+		}
 		first.opts.Emit(driver.Event{Type: "delta", Text: "late output"})
 		first.opts.Emit(driver.Event{Type: "task_end", State: driver.TaskCancelled})
 		if err := first.receipt(first.hash); err == nil {

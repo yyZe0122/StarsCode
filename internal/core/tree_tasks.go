@@ -416,6 +416,9 @@ func (c *Core) admitLocked(t *turnTree, r *turn, parent ParentRef, work driver.T
 		}
 	}
 	caller := s.childParent(parent.TaskID, owner.adapter)
+	// Skip the directory's projected step check. Live admission checks the
+	// driver below, after permissions and the actual ancestor budgets.
+	caller.limitedSteps = false
 	if planet != nil {
 		caller.candidate = s.planetCandidate(planet.node.NodeID)
 		if caller.candidate == nil {

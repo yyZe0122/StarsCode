@@ -21,7 +21,7 @@ func TestWorkflowTaskNative(t *testing.T) {
 	const seed = `{"action":"seed","state_seq":"1","outputs":[{"port_id":"src","type_id":"doc","modality":"text","text":"private data"}]}`
 	e, parent := newMemoryTestEngine(t, runBinding(runTestProvider{stream: func(_ context.Context, req providerapi.CompletionRequest, h providerapi.StreamHandler) error {
 		if req.Messages[len(req.Messages)-1].Role == providerapi.RoleUser {
-			if strings.Contains(req.Messages[1].Content, "Use task only") || !slices.ContainsFunc(req.Tools, func(tool providerapi.ToolDefinition) bool {
+			if strings.Contains(req.Messages[1].Content, driver.TaskGuidance) || !slices.ContainsFunc(req.Tools, func(tool providerapi.ToolDefinition) bool {
 				return tool.Name == "task" && string(tool.InputSchema) == driver.WorkflowTaskSchema
 			}) {
 				t.Fatal("missing workflow tool or conflicting delegation hint")

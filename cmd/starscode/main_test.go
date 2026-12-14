@@ -427,7 +427,7 @@ func TestRunTurnOutputAndResume(t *testing.T) {
 		{"type": "usage", "task_id": childID, "usage": usage},
 		{"type": "assistant_end", "task_id": childID},
 		{"type": "task_end", "task_id": childID, "text": "completed", "state": "completed"},
-		{"type": "tool_end", "tool": "task", "text": fmt.Sprintf(`{"result":"child response","task_id":%q}`, childID)},
+		{"type": "tool_end", "tool": "task", "text": fmt.Sprintf(`{"driver":"native","effort":"","model":"test/saved","result":"child response","task_id":%q}`, childID)},
 		{"type": "delta", "text": "root finishes"},
 		{"type": "usage", "usage": usage},
 		{"type": "assistant_end"},

@@ -64,8 +64,8 @@ func TestRunEphemeralDirectTasksKeepTwoWorkersAndLeafPermission(t *testing.T) {
 		}
 		last := req.Messages[len(req.Messages)-1]
 		for _, def := range req.Tools {
-			if def.Name == "task" {
-				t.Error("direct leaf was offered task")
+			if def.Name == "task" || def.Name == "list_models" {
+				t.Errorf("direct leaf was offered %s", def.Name)
 			}
 		}
 		if last.Role == providerapi.RoleUser {
@@ -522,7 +522,7 @@ func TestRunTaskRejectsForeignTaskID(t *testing.T) {
 	}
 	body := toolResultBody(t, ownerRecords[2].Message)
 	childID := body["task_id"]
-	if childID == "" || body["result"] != "child finished" || childRequests != 1 {
+	if len(body) != 2 || childID == "" || body["result"] != "child finished" || childRequests != 1 {
 		t.Fatalf("owning parent's task result = %+v, child requests = %d", body, childRequests)
 	}
 	before, err := engine.GetSession(ctx, childID)

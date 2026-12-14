@@ -15,13 +15,19 @@ func TestTaskProfileRef(t *testing.T) {
 	want := ProfileRef{Scope: WorkspaceScope, ProfileID: "review_v2", Revision: strings.Repeat("0f", 32)}
 	raw, _ := json.Marshal(want)
 	ref := string(raw)
-	args, err := ParseTaskArguments([]byte(`{"prompt":" inspect ","task_id":"old","kind":"explore","model":"work/vendor/model",
-		"independent":true,"worktree":false,"profile_ref":` + ref + `}`))
-	spec := args.Spec()
-	if err != nil || args.Prompt != " inspect " || !args.Independent || spec.TaskID != "old" ||
-		spec.ProfileRef == nil || *spec.ProfileRef != want || spec.Worktree == nil || *spec.Worktree ||
-		spec.Selection != (Selection{Role: "explore", Model: "work/vendor/model"}) {
-		t.Fatalf("changed task arguments: %+v, %v", spec, err)
+	args, err := ParseTaskArguments([]byte(`{"prompt":" inspect ","independent":true,"profile_ref":` + ref + `}`))
+	if err != nil || args.Prompt != " inspect " || !args.Independent || args.ProfileRef == nil ||
+		*args.ProfileRef != want || args.Spec() != (NodeSpec{ProfileRef: args.ProfileRef}) {
+		t.Fatalf("changed profile arguments: %+v, %v", args, err)
+	}
+	project := strings.Replace(ref, "workspace", "project", 1)
+	if _, err := ParseTaskArguments([]byte(`{"prompt":"inspect","profile_ref":` + project + `}`)); err != PermissionUnsupported {
+		t.Fatalf("project profile accepted: %v", err)
+	}
+	for _, extra := range []string{`"task_id":"old"`, `"kind":"explore"`, `"model":"work/vendor/model"`, `"effort":"high"`, `"worktree":false`} {
+		if _, err := ParseTaskArguments([]byte(`{"prompt":"inspect","profile_ref":` + ref + `,` + extra + `}`)); err == nil {
+			t.Errorf("profile with %s accepted", extra)
+		}
 	}
 	for _, value := range []string{
 		`null`, `[]`, `{}`, ref + `,"\u0070rofile_ref":` + ref,
@@ -34,6 +40,65 @@ func TestTaskProfileRef(t *testing.T) {
 		got, err := ParseTaskArguments([]byte(`{"prompt":"inspect","profile_ref":` + value + `}`))
 		if err != InvalidSelection || got != (TaskArguments{}) {
 			t.Errorf("invalid profile_ref %s returned %+v, %v", value, got, err)
+		}
+	}
+}
+
+func TestTaskModelChoiceAndResume(t *testing.T) {
+	raw := []byte(`{"prompt":" inspect ","kind":"explore","model":"work/vendor/model","effort":"high","independent":true,"worktree":false}`)
+	args, err := ParseTaskArguments(raw)
+	spec := args.Spec()
+	if err != nil || args.Prompt != " inspect " || !args.Independent || spec.TaskID != "" || spec.ProfileRef != nil ||
+		spec.Worktree == nil || *spec.Worktree || spec.Effort == nil || *spec.Effort != "high" ||
+		spec.Selection != (Selection{Role: "explore", Model: "work/vendor/model"}) {
+		t.Fatalf("changed task arguments: %+v, %v", spec, err)
+	}
+	hosted, err := ParseHostedTask(raw, false)
+	if err != nil || hosted.Spec.Selection != spec.Selection || hosted.Spec.Effort == nil || *hosted.Spec.Effort != "high" {
+		t.Fatalf("hosted task changed the choice: %+v, %v", hosted, err)
+	}
+	resume, err := ParseTaskArguments([]byte(`{"prompt":"inspect","task_id":"old","independent":true}`))
+	if err != nil || !resume.Independent || resume.Spec() != (NodeSpec{TaskID: "old"}) {
+		t.Fatalf("changed resume arguments: %+v, %v", resume, err)
+	}
+	for _, fields := range []string{
+		`"model":""`, `"model":"alias"`, `"model":"test/"`, `"effort":""`, `"effort":" low"`, `"effort":null`,
+		`"effort":"high","\u0065ffort":"low"`, `"model":"test/x","model":"test/y"`, `"driver":"native"`, `"provider":"test"`,
+		`"task_id":""`, `"task_id":"old","model":"test/x"`, `"task_id":"old","kind":"general"`,
+		`"task_id":"old","effort":"low"`,
+	} {
+		raw := []byte(`{"prompt":"inspect",` + fields + `}`)
+		if got, err := ParseTaskArguments(raw); err == nil || got != (TaskArguments{}) {
+			t.Errorf("accepted invalid arguments %s", fields)
+		}
+		if _, err := ParseHostedTask(raw, false); err == nil {
+			t.Errorf("accepted invalid hosted arguments %s", fields)
+		}
+	}
+	for _, value := range []string{"false", "true"} {
+		raw := []byte(`{"prompt":"inspect","task_id":"old","worktree":` + value + `}`)
+		if got, err := ParseTaskArguments(raw); err != WorktreeBindingMismatch || got != (TaskArguments{}) {
+			t.Errorf("resume accepted a worktree choice or lost its binding error: %v", err)
+		}
+		if _, err := ParseHostedTask(raw, false); err != WorktreeBindingMismatch {
+			t.Errorf("hosted resume lost its worktree binding error: %v", err)
+		}
+	}
+}
+
+func TestListModelsArguments(t *testing.T) {
+	for raw, want := range map[string]ListModelsArguments{
+		`{}`: {Kind: RoleGeneral},
+		`{"kind":"explore","offset":32,"worktree":true}`: {Kind: RoleExplore, Offset: 32, Worktree: true},
+	} {
+		if got, err := ParseListModelsArguments([]byte(raw)); err != nil || got != want {
+			t.Fatalf("list_models(%s) = %+v, %v", raw, got, err)
+		}
+	}
+	for _, raw := range []string{`null`, `[]`, `{"kind":""}`, `{"worktree":null}`, `{"offset":-1}`, `{"offset":0.5}`,
+		`{"offset":1,"\u006fffset":0}`, `{"model":"test/x"}`, `{"driver":"native"}`} {
+		if _, err := ParseListModelsArguments([]byte(raw)); err != InvalidSelection {
+			t.Errorf("list_models(%s) = %v", raw, err)
 		}
 	}
 }
@@ -54,7 +119,7 @@ func TestTaskProfileRefSchema(t *testing.T) {
 	p := schema.Properties
 	if schema.Type != "object" || schema.AdditionalProperties == nil || *schema.AdditionalProperties || len(p) != 3 ||
 		!slices.Equal(schema.Required, []string{"scope", "profile_id", "revision"}) ||
-		p["scope"].Type != "string" || !slices.Equal(p["scope"].Enum, []Scope{GlobalScope, WorkspaceScope, ProjectScope}) ||
+		p["scope"].Type != "string" || !slices.Equal(p["scope"].Enum, []Scope{GlobalScope, WorkspaceScope}) ||
 		p["profile_id"].Type != "string" || p["profile_id"].Pattern != rolePattern.String() ||
 		p["revision"].Type != "string" || p["revision"].Pattern != profileRevision.String() {
 		t.Fatalf("task profile_ref schema disagrees with ProfileRef: %+v", schema)

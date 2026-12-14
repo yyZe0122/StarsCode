@@ -128,8 +128,13 @@ func (c *Core) planChild(snapshot *providerconfig.Snapshot, parent childParent, 
 	if req.Effort != nil && (resume || profile != nil || parent.workflow || !driver.SelectionValue(*req.Effort)) {
 		return none, driver.InvalidSelection
 	}
-	if !parent.workflow && req.ProfileRef != nil && (req.Selection.Role != "" || req.Selection.Model != "" || req.Worktree != nil) {
-		return none, driver.BindingMismatch
+	if !parent.workflow && req.ProfileRef != nil {
+		if req.Worktree != nil {
+			return none, driver.WorktreeBindingMismatch
+		}
+		if req.Selection.Role != "" || req.Selection.Model != "" {
+			return none, driver.BindingMismatch
+		}
 	}
 	if resume {
 		if err := c.verifySession(snapshot, first.selection, first.binding); err != nil {
@@ -178,7 +183,10 @@ func (c *Core) planChild(snapshot *providerconfig.Snapshot, parent childParent, 
 		return none, err
 	}
 	selected, adapter := plan.selection, plan.adapter
-	if !resume && profile == nil && (requested.Model != "" || req.Effort != nil) {
+	// All task tools supply at most a model reference. Only an internal
+	// NodeSpec can name an already selected driver and its backing model.
+	toolModel := requested.Driver == "" && requested.Model != ""
+	if !resume && profile == nil && (toolModel || req.Effort != nil) {
 		if err := checkTaskTarget(snapshot, selected, req.Effort); err != nil {
 			return none, err
 		}
@@ -216,11 +224,14 @@ func (c *Core) planChild(snapshot *providerconfig.Snapshot, parent childParent, 
 		return none, err
 	}
 	evidence.Candidate = pick
+	// Only published drivers have a replayable effort and host-tool
+	// record. Internal adapters retain their own connection evidence.
+	_, published := publishedV2DriverRules[selected.Driver]
 	if resume {
 		evidence.Effort, evidence.HostTools = first.binding.Effort, first.binding.HostTools
-	} else {
+	} else if published {
 		evidence.HostTools = newHostTools(adapter, selected, parent.workflow)
-		if profile == nil && adapter.kind != inProcessDriver {
+		if profile == nil {
 			effort := binding.effort
 			if req.Effort != nil {
 				effort = *req.Effort
@@ -228,7 +239,7 @@ func (c *Core) planChild(snapshot *providerconfig.Snapshot, parent childParent, 
 			evidence.Effort = &effort
 		}
 	}
-	if adapter.kind != inProcessDriver && !parent.workflow {
+	if published && !parent.workflow {
 		step := candidateStep{Driver: selected.Driver, Model: selected.Model, Effort: binding.effort}
 		if effort := evidence.childEffort(); effort != nil {
 			step.Effort = *effort

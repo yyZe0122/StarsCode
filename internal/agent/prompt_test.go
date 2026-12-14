@@ -113,7 +113,7 @@ func TestRunKeepsSystemMessagesAcrossStepsAndOverflow(t *testing.T) {
 					}
 				}
 				for _, part := range []string{"UTC date: " + firstDate, "Workspace: " + s.Workspace, "Model: " + s.Model,
-					"Mode: agent.", "Agent tools execute directly", "Use task only"} {
+					"Mode: agent.", "Agent tools execute directly", driver.TaskGuidance} {
 					if !strings.Contains(dynamic, part) || strings.Contains(stable, part) {
 						t.Fatalf("expected %q only in the runtime system message", part)
 					}
@@ -195,9 +195,13 @@ func TestRunDelegationHintFollowsEffectiveTaskPermission(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			p := runTestProvider{stream: func(_ context.Context, req providerapi.CompletionRequest, h providerapi.StreamHandler) error {
-				hint := strings.Contains(req.Messages[1].Content, "Use task only")
+				prompt := req.Messages[1].Content
+				hint := strings.Contains(prompt, driver.TaskGuidance)
 				tool := slices.ContainsFunc(req.Tools, func(tool providerapi.ToolDefinition) bool { return tool.Name == "task" })
-				if hint != test.want || tool != test.want || !strings.Contains(req.Messages[1].Content, "Plan mode is read-only.") {
+				if hint != test.want || tool != test.want || !strings.Contains(prompt, "Plan mode is read-only.") ||
+					strings.Contains(prompt, "You cannot delegate") == test.want || strings.Contains(prompt, "list_models") ||
+					strings.Contains(prompt, "StarsCode subagent.") != test.child || strings.Contains(prompt, "StarsCode main agent.") == test.child ||
+					!strings.Contains(prompt, `{"driver":"native","mode":"plan","model":"test/model","role":"general"}`) {
 					t.Errorf("task hint=%t, task tool=%t, prompt=%q", hint, tool, req.Messages[1].Content)
 				}
 				return respond(h, "done")

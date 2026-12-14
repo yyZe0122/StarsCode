@@ -92,7 +92,7 @@ func TestRunProfileSystemMessages(t *testing.T) {
 			if rules.SHA256() != digest || rules.Summary().Bytes != len(test.want) || !slices.Equal(receipts, wantReceipts) {
 				t.Fatalf("captured hash %s, summary %+v, receipts %v", digest, rules.Summary(), receipts)
 			}
-			for _, part := range []string{"Role: reviewer.", "Plan mode is read-only.", "Use task only"} {
+			for _, part := range []string{"Role: reviewer.", "Plan mode is read-only.", driver.TaskGuidance} {
 				if !strings.Contains(messages[1].Content, part) {
 					t.Errorf("missing %q in %q", part, messages[1].Content)
 				}
@@ -215,7 +215,7 @@ func TestHostedTaskProfileWorktreeReceipt(t *testing.T) {
 	messages := requests[0].Messages
 	if !strings.HasSuffix(messages[0].Content, "\n\n"+final.Text) || strings.Contains(messages[0].Content, "a local coding agent") ||
 		!strings.Contains(messages[1].Content, "Workspace: "+node.Workspace) || !strings.Contains(messages[1].Content, "Agent tools execute directly") ||
-		!strings.Contains(messages[1].Content, "Shell and MCP are unavailable.") || strings.Contains(messages[1].Content, "Use task only") {
+		!strings.Contains(messages[1].Content, "Shell and MCP are unavailable.") || strings.Contains(messages[1].Content, driver.TaskGuidance) {
 		t.Fatalf("unexpected worktree system messages: %+v", messages[:2])
 	}
 	options.TaskRules = nil

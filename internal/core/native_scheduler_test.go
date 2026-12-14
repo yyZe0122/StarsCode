@@ -51,7 +51,7 @@ func TestNativeSchedulerSingleSlotRunsThreeLevels(t *testing.T) {
 		requests = append(requests, first)
 		mu.Unlock()
 		if hasSchedulerTool(request, "write") || hasSchedulerTool(request, "shell") ||
-			hasSchedulerTool(request, "task") != (first != "C") {
+			hasSchedulerTool(request, "task") != (first != "C") || hasSchedulerTool(request, "list_models") != (first != "C") {
 			t.Errorf("wrong tool permissions for %s: %+v", first, request.Tools)
 		}
 		if last.Role == providerapi.RoleTool {
@@ -156,15 +156,18 @@ func TestNativeSchedulerDepthZeroRejectsForgedTask(t *testing.T) {
 	var calls atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		request, first, last := schedulerRequest(t, r)
-		if hasSchedulerTool(request, "task") || first != "root" {
+		if hasSchedulerTool(request, "task") || hasSchedulerTool(request, "list_models") || first != "root" {
 			t.Errorf("depth-zero request exposed task or executed a child: %s", first)
 		}
 		if calls.Add(1) == 1 {
-			writeSelectionReply(w, "", providerapi.ToolCall{ID: "forged", Name: "task", Arguments: `{"prompt":"never run"}`})
+			writeSelectionReply(w, "", providerapi.ToolCall{ID: "forged", Name: "task", Arguments: `{"prompt":"never run"}`},
+				providerapi.ToolCall{ID: "directory", Name: "list_models", Arguments: `{}`})
 			return
 		}
-		if last.Role != providerapi.RoleTool || !strings.Contains(last.Content, "unavailable") {
-			t.Errorf("forged task did not return a denied tool result: %+v", last)
+		task := request.Messages[len(request.Messages)-2]
+		if task.Role != providerapi.RoleTool || task.ToolCallID != "forged" || !strings.Contains(task.Content, "unavailable") ||
+			last.Role != providerapi.RoleTool || last.ToolCallID != "directory" || last.Content != `{"error":"invalid_selection"}` {
+			t.Errorf("forged calls did not return denied tool results: %+v, %+v", task, last)
 		}
 		writeSelectionReply(w, "root result")
 	}))

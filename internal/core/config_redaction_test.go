@@ -80,7 +80,8 @@ func TestNativeCredentialFailureRedaction(t *testing.T) {
 		"main":{"options":{"baseURL":%[1]q}},
 		"locked":{"options":{"baseURL":%[1]q,"apiKey":"{file:missing-file-sentinel}"},"models":{"child":{}}},
 		"locked-header":{"options":{"baseURL":%[1]q,"headers":{"Authorization":"{file:missing-file-sentinel}"}}},
-		"remote":{"options":{"baseURL":%[1]q,"apiKey":"{env:%[2]s}","headers":{"X-Token":%[3]q}}}},
+		"remote":{"options":{"baseURL":%[1]q,"apiKey":"{env:%[2]s}","headers":{"X-Token":%[3]q}},
+			"models":{"http":{},"stream":{}}}},
 		"chat":{"web":{"enabled":false},"skills":{"enabled":false},"compaction":{"enabled":false}},"mcp":{"enabled":false}}`, server.URL, key, header))
 	listener := newTestListener()
 	c := startTestCore(t, config, listener, nil, openNative)
@@ -115,7 +116,9 @@ func TestNativeCredentialFailureRedaction(t *testing.T) {
 	awaitTurn(t, listener, run, completed)
 	select {
 	case messages := <-observed:
-		want := map[string]string{"file": "model_unavailable", "http": "authentication", "stream": "protocol"}
+		// An explicit task target outside the available catalog must not
+		// disclose which credential is missing. The client error is checked above.
+		want := map[string]string{"file": "unknown_model", "http": "authentication", "stream": "protocol"}
 		for _, m := range messages {
 			check("parent request", m.Content)
 			if m.Role == providerapi.RoleTool && strings.Contains(m.Content, want[m.ToolCallID]) {
