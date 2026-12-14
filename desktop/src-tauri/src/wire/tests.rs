@@ -18,6 +18,52 @@ fn event(payload: Value) -> Value {
     })
 }
 
+#[test]
+fn media_output_is_not_a_turn_parameter() {
+    for (name, value) in [
+        ("output_modality", json!("image")),
+        ("media_output", json!(true)),
+    ] {
+        let mut params = json!({"workspace":"work", "input":"hello"});
+        params[name] = value;
+        assert!(serde_json::from_str::<StartTurnParams>(&params.to_string()).is_err());
+    }
+}
+
+#[test]
+fn media_output_binding_round_trips_through_settings_and_catalog() {
+    let target = "art/nested/draw";
+    let bindings = json!({"image":target,"web":"chat/web"});
+    let config = json!({"state":"editable","main":"chat/main","models":bindings,
+        "saved_revision":"r","runtime_revision":null,"restart_required":false,"active_file":"agent.json"});
+    let Frame::Result(_, reply) =
+        parse(&json!({"kind":"result","request_id":"get","value":{"config":config}})).unwrap()
+    else {
+        panic!("expected config_get");
+    };
+    let Reply::ConfigGet(view) = *reply else {
+        panic!("expected configuration view")
+    };
+    assert_eq!(serde_json::to_value(view).unwrap(), config);
+    let catalog = json!({"view":"running","basis":"prospective","main":"chat/main","models":bindings,"items":[]});
+    let Frame::Result(_, reply) =
+        parse(&json!({"kind":"result","request_id":"catalog","value":{"catalog":catalog}}))
+            .unwrap()
+    else {
+        panic!("expected config_catalog");
+    };
+    let Reply::ConfigCatalog(page) = *reply else {
+        panic!("expected catalog page")
+    };
+    assert_eq!(serde_json::to_value(page).unwrap(), catalog);
+    for reference in [target, "", "malformed"] {
+        let raw = json!({"expected_revision":"r","ops":[{"op":"set_binding","slot":"image","ref":reference}]});
+        let apply: ConfigApplyParams = serde_json::from_str(&raw.to_string()).unwrap();
+        assert_eq!(apply.validate().is_ok(), reference != "malformed");
+        assert_eq!(serde_json::to_value(apply).unwrap(), raw);
+    }
+}
+
 #[tokio::test]
 async fn fragmented_header_and_coalesced_frames_keep_unicode_and_integer_precision() {
     let (mut rx, mut tx) = duplex(4096);

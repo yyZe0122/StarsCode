@@ -12,6 +12,90 @@ import (
 
 type mediaOutputReceiptHost struct{ receiptHost }
 
+func TestMediaOutputRejectsUnrelatedStartReceipts(t *testing.T) {
+	ctx := testContext(t)
+	conn, peer := pipePair(t, ctx)
+	caps := []string{localipc.MediaOutput}
+	opening := async(func() (*coreclient.Client, error) {
+		return coreclient.Open(ctx, conn, coreclient.Handshake{MaxMinor: 7, Capabilities: caps}, nil)
+	})
+	readFrame(t, peer)
+	sendFrame(t, peer, localipc.HelloAck{Major: 1, Minor: 7, Capabilities: caps, InstanceID: instance})
+	opened := wait(t, ctx, opening)
+	if opened.err != nil {
+		t.Fatal(opened.err)
+	}
+	defer opened.value.Close()
+	for _, value := range []any{localipc.StartTurnResult{TreeID: treeB, RunID: runID},
+		localipc.StartTurnResult{TreeID: treeA, RunID: "invalid"}, localipc.Empty{}, nil} {
+		done := async(func() (*coreclient.Client, error) {
+			_, next, err := opened.value.StartTurn(ctx, localipc.StartTurnParams{Workspace: "/w", Input: "hello", SessionID: new(treeA)})
+			return next, err
+		})
+		id := readRequest(t, peer, "start_turn").RequestID
+		if value == nil {
+			sendFrame(t, peer, localipc.Error{RequestID: id, Code: "rules_error", Detail: "private"})
+		} else {
+			sendFrame(t, peer, localipc.Result{RequestID: id, Value: value})
+		}
+		if got := wait(t, ctx, done); got.value != nil || got.err != (localipc.Error{RequestID: id, Code: "run_unresolved"}) {
+			t.Fatal("accepted unrelated or unsafe start receipt", got.err)
+		}
+	}
+}
+
+func TestMediaOutputStartRecovery(t *testing.T) {
+	for _, name := range []string{"same", "lost", "gained", "restarted", "second loss"} {
+		t.Run(name, func(t *testing.T) {
+			ctx := testContext(t)
+			host, captured := &receiptHost{}, &capturedWrites{}
+			caps := []string{localipc.MediaOutput}
+			offered := coreclient.Handshake{MaxMinor: 7, OptionalCapabilities: caps}
+			firstCaps := caps
+			if name == "gained" {
+				firstCaps = nil
+			}
+			first := newReceiptServer(t, instance, host, firstCaps)
+			c, err := coreclient.Open(ctx, receiptPipe(t, ctx, first, captured, true), offered, func(ctx context.Context) (net.Conn, error) {
+				retry := first
+				switch name {
+				case "lost":
+					retry = newReceiptServer(t, instance, host, nil)
+				case "gained":
+					retry = newReceiptServer(t, instance, host, caps)
+				case "restarted":
+					retry = newReceiptServer(t, nextInstance, host, caps)
+				}
+				return receiptPipe(t, ctx, retry, captured, name == "second loss"), nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer c.Close()
+			got, next, err := c.StartTurn(ctx, localipc.StartTurnParams{Workspace: "/w", Input: "hello"})
+			if host.executions.Load() != 1 || len(captured.hellos) != 2 || !bytes.Equal(captured.hellos[0], captured.hellos[1]) {
+				t.Fatal("changed handshake or repeated execution")
+			}
+			req := mustSessionRequest(t, captured.requests[0])
+			if name == "same" || name == "second loss" {
+				if len(captured.requests) != 2 || !bytes.Equal(captured.requests[0], captured.requests[1]) {
+					t.Fatal("recovery changed the request")
+				}
+			} else if len(captured.requests) != 1 {
+				t.Fatal("retried with a different instance or permission")
+			}
+			if name == "same" {
+				if next == nil || err != nil || got.RunID != runID {
+					t.Fatal("missing start receipt", err)
+				}
+				_ = next.Close()
+			} else if e := checkCode(t, err, "run_unresolved"); next != nil || e.RequestID != req.RequestID || name != "gained" && e.Detail != "" {
+				t.Fatal("unsafe recovery failure", err)
+			}
+		})
+	}
+}
+
 func (h *mediaOutputReceiptHost) MediaRead(context.Context, localipc.MediaReadParams) (localipc.MediaReadResult, error) {
 	return localipc.MediaReadResult{}, h.execute()
 }

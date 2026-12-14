@@ -4,8 +4,10 @@ import { element } from "./turn";
 import type { ConfigOperation, ConfigSlot, ConfigView } from "./types";
 
 const names = {
-  main: "默认主模型", subagent: "子任务", compact: "上下文压缩", web: "网页任务",
-};
+  main: "默认主模型", subagent: "子任务", compact: "上下文压缩", web: "网页任务", image: "专用绘图模型",
+} satisfies Record<ConfigSlot, string>;
+
+export const drawingNotice = "对话中按需绘图，优先用专用模型。留空时仅用支持绘图的当前模型。绘图模型会收到绘图指令和本轮选用的图片，可能另行计费。失败后不会自动换模型。";
 
 type Deletion = Extract<ConfigOperation, { op: "delete_provider" | "delete_model" }>;
 
@@ -16,7 +18,7 @@ export function bindingFields(root: HTMLElement, view: ConfigView, removed?: (re
   for (const slot of Object.keys(names) as ConfigSlot[]) {
     const ref = slot === "main" ? view.main : view.models?.[slot] ?? "";
     if (removed && !removed(ref)) continue;
-    const field = input(ref, slot === "main" ? "实例 ID/模型键" : "留空使用回退模型");
+    const field = input(ref, slot === "main" ? "实例 ID/模型键" : slot === "image" ? "留空仅用当前模型" : "留空使用回退模型");
     field.required = slot === "main";
     if (field.required && mainModel) field.value = mainModel;
     const group = label(names[slot] + (field.required ? " · 必填" : ""), field);
@@ -25,11 +27,15 @@ export function bindingFields(root: HTMLElement, view: ConfigView, removed?: (re
       previous.append(element("bdi", ref));
       group.append(previous);
     }
-    (removed || field.required ? root : optional).append(group);
+    const target = removed || field.required ? root : optional;
+    target.append(group);
+    if (slot === "image") {
+      target.append(element("p", "专用模型须为已开启图片输出（imageOutput）的 Native Responses 模型。" + drawingNotice, "setup-hint"));
+    }
     entries.push({ slot, field });
   }
   if (!removed) root.append(optional);
-  if (!entries.length) root.append(element("p", "主模型和三个用途槽均未引用此项。", "setup-hint"));
+  if (!entries.length) root.append(element("p", "主模型和高级用途均未引用此项。", "setup-hint"));
   else root.append(element("p", "填完整引用，如 router/vendor/model。上下文压缩仅支持 HTTP，ACP 和 Antigravity 仅可作主模型。", "setup-hint"));
 
   return (): ConfigOperation[] | undefined => {

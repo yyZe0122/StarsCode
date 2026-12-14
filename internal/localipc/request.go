@@ -99,19 +99,18 @@ type LatestRootResult struct {
 }
 
 type StartTurnParams struct {
-	Workspace      string               `json:"workspace"`
-	Input          string               `json:"input"`
-	SessionID      *string              `json:"session_id,omitempty"`
-	Driver         *string              `json:"driver,omitempty"`
-	Provider       *string              `json:"provider,omitempty"`
-	Model          *string              `json:"model,omitempty"`
-	Mode           *string              `json:"mode,omitempty"`
-	Role           *string              `json:"role,omitempty"`
-	TimeoutMS      *int                 `json:"timeout_ms,omitempty"`
-	Handoff        *HandoffConfirmation `json:"handoff,omitempty"`
-	ProfileRef     *driver.ProfileRef   `json:"profile_ref,omitempty"`
-	Attachments    *[1]MediaAttachment  `json:"attachments,omitempty"`
-	OutputModality string               `json:"output_modality,omitempty"`
+	Workspace   string               `json:"workspace"`
+	Input       string               `json:"input"`
+	SessionID   *string              `json:"session_id,omitempty"`
+	Driver      *string              `json:"driver,omitempty"`
+	Provider    *string              `json:"provider,omitempty"`
+	Model       *string              `json:"model,omitempty"`
+	Mode        *string              `json:"mode,omitempty"`
+	Role        *string              `json:"role,omitempty"`
+	TimeoutMS   *int                 `json:"timeout_ms,omitempty"`
+	Handoff     *HandoffConfirmation `json:"handoff,omitempty"`
+	ProfileRef  *driver.ProfileRef   `json:"profile_ref,omitempty"`
+	Attachments *[1]MediaAttachment  `json:"attachments,omitempty"`
 
 	VideoInput          bool `json:"-"` // Negotiated by the server.
 	MediaOutput         bool `json:"-"` // Negotiated by the server.
@@ -343,7 +342,7 @@ func decodeRequest(o object, mode requestParamsMode, frameBytes int) (Frame, err
 	var err error
 	if req.Method == methodStartTurn {
 		params, err = parseTurnFields(raw)
-		media := hasAttachments(params) || params["output_modality"] != nil
+		media := hasAttachments(params)
 		if params["profile_ref"] != nil || media {
 			if params["profile_ref"] != nil && frameBytes > MaxPayloadBytes {
 				err = ErrFrameSize
@@ -415,9 +414,6 @@ func decodeParams(method string, o object, raw json.RawMessage) (any, error) {
 		return decodeWorkflowStartParams(o)
 	case methodStartTurn:
 		var p StartTurnParams
-		if o["output_modality"] != nil && (o.take("output_modality", &p.OutputModality) != nil || p.OutputModality != "image") {
-			return nil, errMediaParams
-		}
 		if raw := o["attachments"]; raw != nil {
 			if o["handoff"] != nil {
 				return nil, errMediaParams
@@ -731,6 +727,7 @@ func signature(req Request) requestSignature {
 type receipt struct {
 	signature         requestSignature
 	videoInput        bool // Keep the original permission for opaque attachment and session IDs.
+	mediaOutput       bool // Not part of the wire parameters or their signature.
 	antigravity       bool
 	profileCandidates bool
 	done              chan struct{}
@@ -764,17 +761,19 @@ func (s *Server) WaitWrites(ctx context.Context) error {
 
 func (s *Server) registerWrite(req Request) (*receipt, string) {
 	key := signature(req)
-	var videoInput, antigravity, profileCandidates bool
+	var videoInput, mediaOutput, antigravity, profileCandidates bool
 	switch p := req.Params.(type) {
 	case ModelRuleSaveParams:
 		profileCandidates = p.Draft.ProfileRef != nil && !p.Draft.NoProfileCandidates
 		antigravity = p.Draft.ProfileRef != nil && !p.Draft.NoAntigravity
 	case StartTurnParams:
 		videoInput = p.VideoInput && p.MayUseVideo()
-		profileCandidates = !p.NoProfileCandidates && p.MayUseProfileCandidates()
+		mediaOutput = p.MediaOutput
+		profileCandidates = !p.NoProfileCandidates && (mediaOutput || p.MayUseProfileCandidates())
 		antigravity = !p.NoAntigravity && (p.MayUseAntigravity() || profileCandidates)
 	case WorkflowStartParams:
 		videoInput = p.SeedAttachment != nil && p.VideoInput
+		mediaOutput = p.MediaOutput
 		profileCandidates = !p.NoProfileCandidates
 	case WorkflowDecideParams:
 		profileCandidates = p.Action != "terminate" && !p.NoProfileCandidates
@@ -785,8 +784,11 @@ func (s *Server) registerWrite(req Request) (*receipt, string) {
 		if existing.signature != key {
 			return nil, "request_id_conflict"
 		}
-		if existing.videoInput && !videoInput || existing.antigravity && !antigravity ||
-			existing.profileCandidates && !profileCandidates {
+		// A drawing-capable start must recover with identical grants. Other
+		// writes retain the original rule that a retry must not lose access.
+		changed := func(before, after bool) bool { return before != after && (mediaOutput || before) }
+		if existing.mediaOutput != mediaOutput || changed(existing.videoInput, videoInput) ||
+			changed(existing.antigravity, antigravity) || changed(existing.profileCandidates, profileCandidates) {
 			return nil, "unsupported_command"
 		}
 		return existing, ""
@@ -795,7 +797,8 @@ func (s *Server) registerWrite(req Request) (*receipt, string) {
 		s.writeMu.Unlock()
 		return nil, "idempotency_full"
 	}
-	r := &receipt{signature: key, videoInput: videoInput, antigravity: antigravity, profileCandidates: profileCandidates, done: make(chan struct{})}
+	r := &receipt{signature: key, videoInput: videoInput, mediaOutput: mediaOutput,
+		antigravity: antigravity, profileCandidates: profileCandidates, done: make(chan struct{})}
 	s.writes[req.RequestID] = r
 	s.writeMu.Unlock()
 
@@ -838,7 +841,7 @@ func executeWrite(host Host, req Request) (any, error) {
 		return Empty{}, workflowControlError(host.(workflowsControlHost).WorkflowResolveRun(p))
 	case StartTurnParams:
 		result, err := host.StartTurn(p)
-		if p.ProfileRef != nil || p.NeedsMediaPrivacy(p.VideoInput) {
+		if p.ProfileRef != nil || p.NeedsMediaPrivacy(p.VideoInput, p.MediaOutput) {
 			return result, profileUseError(err)
 		}
 		return result, err

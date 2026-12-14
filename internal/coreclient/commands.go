@@ -106,7 +106,8 @@ func (c *Client) StartTurn(ctx context.Context, params localipc.StartTurnParams)
 	params.ProfileRef = copyOptional(params.ProfileRef)
 	params.Attachments = copyOptional(params.Attachments)
 	v, next, err := write[localipc.StartTurnResult](ctx, c, "start_turn", params)
-	if params.ProfileRef != nil || params.NeedsMediaPrivacy(c.Negotiated().SupportsVideoInput()) {
+	ack := c.Negotiated()
+	if params.ProfileRef != nil || params.NeedsMediaPrivacy(ack.SupportsVideoInput(), ack.SupportsMediaOutput()) {
 		err = profileUseError(err)
 	}
 	return v, next, err
@@ -169,10 +170,11 @@ func write[T any](ctx context.Context, c *Client, method string, params any) (T,
 		}
 		return value, c, nil
 	}
-	turn, _ := params.(localipc.StartTurnParams)
+	turn, starting := params.(localipc.StartTurnParams)
 	before := c.Negotiated()
 	videoUpload := method == localipc.MediaUploadBegin || method == localipc.MediaUploadChunk || method == localipc.MediaUploadCommit
-	privateWrite := videoUpload || method == localipc.MediaUpload || method == localipc.MediaExport || turn.NeedsMediaPrivacy(before.SupportsVideoInput()) ||
+	privateWrite := videoUpload || method == localipc.MediaUpload || method == localipc.MediaExport ||
+		starting && (turn.ProfileRef != nil || turn.NeedsMediaPrivacy(before.SupportsVideoInput(), before.SupportsMediaOutput())) ||
 		method == localipc.CancelTask || method == localipc.RenameRoot || method == localipc.DeleteRoot ||
 		method == localipc.ProfileSave || method == localipc.ProfileArchive || method == localipc.ProfileDelete ||
 		method == localipc.WorkflowSave || method == localipc.WorkflowArchive || method == localipc.WorkflowDelete || method == localipc.WorkflowStart ||
@@ -205,25 +207,27 @@ func write[T any](ctx context.Context, c *Client, method string, params any) (T,
 	after := next.Negotiated()
 	if after.InstanceID != before.InstanceID {
 		_ = next.Close()
-		if privateWrite {
+		if privateWrite && !starting {
 			return zero, nil, localipc.Error{RequestID: id, Code: "instance_changed"}
 		}
 		return unresolved("the Core instance changed")
 	}
-	// An attachment or resumed session may include video. Do not change
-	// its negotiated permission when redialing for a receipt.
+	// Even plain text can authorize drawing or replay video. Neither
+	// permission may change while recovering a start receipt.
 	workflow, _ := params.(localipc.WorkflowStartParams)
-	if (turn.MayUseVideo() || workflow.SeedAttachment != nil) && before.SupportsVideoInput() != after.SupportsVideoInput() {
+	if (starting || method == localipc.WorkflowStart) && before.SupportsMediaOutput() != after.SupportsMediaOutput() ||
+		(turn.MayUseVideo() || workflow.SeedAttachment != nil) && before.SupportsVideoInput() != after.SupportsVideoInput() {
 		_ = next.Close()
 		return unresolved("media capabilities changed")
 	}
-	profileCandidates := turn.MayUseProfileCandidates() && before.SupportsProfileModelCandidates()
+	mayUseCandidates := turn.MayUseProfileCandidates() || starting && before.SupportsMediaOutput()
+	profileCandidates := mayUseCandidates && before.SupportsProfileModelCandidates()
 	if (turn.MayUseAntigravity() || profileCandidates) && before.SupportsAntigravity() != after.SupportsAntigravity() {
 		_ = next.Close()
 		return unresolved("official login capability changed")
 	}
 	decision, deciding := params.(localipc.WorkflowDecideParams)
-	if (turn.MayUseProfileCandidates() || method == localipc.WorkflowStart || deciding && decision.Action != "terminate") &&
+	if (mayUseCandidates || method == localipc.WorkflowStart || deciding && decision.Action != "terminate") &&
 		before.SupportsProfileModelCandidates() != after.SupportsProfileModelCandidates() {
 		_ = next.Close()
 		return unresolved("profile model capability changed")

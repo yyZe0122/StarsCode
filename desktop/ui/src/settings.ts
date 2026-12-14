@@ -1,5 +1,5 @@
 import { config_apply, config_get, config_init, credential_set, type WriteGuard } from "./bridge";
-import { createBindingEditor } from "./binding-editor";
+import { createBindingEditor, drawingNotice } from "./binding-editor";
 import { createCredentialEditor, credentialBindings, submittedBindings } from "./credential-editor";
 import { createFirstSetup, firstTurnHint } from "./first-setup";
 import { createModelEditor } from "./model-editor";
@@ -47,9 +47,10 @@ function renderOverview(view: ConfigView) {
   byId("settings-saved-revision").textContent = view.saved_revision;
   byId("settings-runtime-revision").textContent = runtime_revision ?? "尚未加载";
   byId("binding-main").textContent = view.main || "未配置";
-  for (const slot of ["subagent", "compact", "web"] as const) {
+  for (const slot of ["subagent", "compact", "web", "image"] as const) {
     byId("binding-" + slot).textContent = models?.[slot] || "未指定";
   }
+  byId("binding-image-notice").textContent = drawingNotice;
 }
 
 function canEdit(view: ConfigView) {

@@ -166,7 +166,6 @@ impl Fixture {
             handoff: None,
             profile_ref: None,
             attachments: None,
-            output_modality: None,
         }
     }
 }

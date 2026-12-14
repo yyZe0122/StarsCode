@@ -735,8 +735,6 @@ profiles::profile_object!(
         profile_ref: Option<ProfileRef>,
         #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
         attachments: Option<[MediaAttachment; 1]>,
-        #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
-        output_modality: Option<OutputModality>,
     }
 );
 
@@ -749,8 +747,8 @@ impl StartTurnParams {
             || self.role.is_some()
     }
 
-    pub(super) fn validate(&self, video_replay: bool) -> BridgeResult<()> {
-        if video_replay || self.attachments.is_some() || self.output_modality.is_some() {
+    pub(super) fn validate(&self, media: bool) -> BridgeResult<()> {
+        if media || self.attachments.is_some() {
             self.validate_media_turn()?;
         }
         if self.attachments.is_none() && self.input.trim().is_empty() {
@@ -999,6 +997,12 @@ wire_object!(
             skip_serializing_if = "Option::is_none"
         )]
         web: Option<String>,
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        image: Option<String>,
     }
 );
 

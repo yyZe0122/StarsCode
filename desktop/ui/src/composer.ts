@@ -1,4 +1,4 @@
-import { cancel_run, start_turn, videoFollowup } from "./bridge";
+import { cancel_run, requiresTurnTicket, start_turn } from "./bridge";
 import { supportsVideoInput, videoMime } from "./types";
 import { createHandoff } from "./handoff";
 import { hasInputHistory } from "./history";
@@ -520,13 +520,14 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
 
   async function submit(params: StartTurnParams) {
     const { generation, connection, root, selectedTree } = session;
-    if (session.workflowTree || session.deleteBlocked || draft.sending || connection.status !== "connected") return;
+    if (session.workflowTree || session.deleteBlocked || draft.sending || draft.unresolvedAt !== undefined || connection.status !== "connected") return;
     const owner = draft;
     const { profile, attachment, revision } = owner;
     const submitted = { ...owner.edits };
     const inherited = !profile && !submitted.model && !selectedTree ? main?.binding : undefined;
     if (profile?.ref !== params.profile_ref || (attachment && params.handoff)) return;
     const ack = connection.negotiated;
+    const ticketed = !!attachment || requiresTurnTicket(ack, params);
     const current = () => session.connection === connection && connection.negotiated === ack
       && generation === session.generation && params.workspace === session.workspace
       && session.selectedTree === selectedTree && session.root === root && !session.workflowTree
@@ -584,7 +585,7 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
       if (profile) profiledTrees.add(result.tree_id);
       const group = draftsFor(result.tree_id);
       if (sameInstance && generation === session.generation && draft === owner
-        && (!(profile || attachment) || connection === session.connection)) {
+        && (!ticketed || connection === session.connection)) {
         draftsFor("").delete(params.workspace);
         owner.sent = sent;
         group.set(params.workspace, owner);
@@ -612,35 +613,25 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
           + writeError(error).message;
         return;
       }
-      if (attachment || videoFollowup(ack, params)) {
+      if (ticketed) {
         const failure = error as BridgeError;
         const { code, request_id } = failure;
-        const action = attachment ? "附件发送" : "续轮";
+        const action = attachment ? "附件发送" : profile ? "恒星首发" : params.handoff ? "交接发送" : selectedTree ? "续轮" : "发送";
         const info = [code, request_id].filter(Boolean).join(" · ");
-        if (uncertainWrites.has(code)) {
+        if (uncertainWrites.has(code) || code === "protocol_error") {
           owner.unresolvedAt = generation;
           owner.error = action + "结果未知，请先在原项目或其他端核实，切勿重复发送。\n" + info;
         } else if (code === "write_not_submitted") {
           owner.error = "本轮未投递，请核对连接、草稿和选择。转义后完整请求也须符合 1 MiB 限制。";
         } else {
           if (profile && (code === "instance_changed" || profileRejected(code))) profile.invalid = true;
+          if (profile && !attachment) {
+            owner.error = "恒星首发被拒绝。" + profileProblem(error);
+            return;
+          }
           const hint = attachment ? mediaFailure(attachment, failure) : code === "modality_unsupported"
             ? "请核对模型、已绑定恒星和需要回放的历史附件。" : "";
           owner.error = [action + "被拒绝。", modelHint(code), hint || attachment?.invalid, info].filter(Boolean).join(" ");
-        }
-        return;
-      }
-      if (profile) {
-        const failure = error as BridgeError | null;
-        const code = failure?.code;
-        if (failure?.code === "run_unresolved") {
-          owner.unresolvedAt = generation;
-          owner.error = `恒星首发结果未知，请刷新原项目的会话列表或在其他端核实，切勿重复发送。\nrun_unresolved · ${failure.request_id}`;
-        } else if (code === "write_not_submitted") {
-          owner.error = "恒星首发未投递。请核对当前连接、草稿及恒星选择后再发送。";
-        } else {
-          if (code === "instance_changed" || profileRejected(code)) profile.invalid = true;
-          owner.error = "恒星首发被拒绝。" + profileProblem(error);
         }
         return;
       }
@@ -658,8 +649,7 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
     if (send.disabled) return;
     const next = nextRequest();
     if (typeof next === "string" || !hasInput(next.input)) return;
-    const videoReplay = !("prepare" in next) && session.connection.status === "connected" && videoFollowup(session.connection.negotiated, next);
-    if ((draft.attachment || videoReplay) && /[\uD800-\uDFFF]/u.test(next.input)) {
+    if (/[\uD800-\uDFFF]/u.test(next.input)) {
       draft.error = "正文包含无效的 Unicode 字符。";
       update();
       return;

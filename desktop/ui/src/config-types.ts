@@ -52,7 +52,8 @@ export type ConfigGetParams =
   | { provider_id?: never; model_key?: never }
   | { provider_id: string; model_key?: string };
 
-export type ConfigSlot = "main" | "subagent" | "compact" | "web";
+export type ConfigSlot = "main" | "subagent" | "compact" | "web" | "image";
+export type CatalogBindings = Partial<Record<Exclude<ConfigSlot, "main">, string>>;
 export type OfficialDriver = "codex" | "claude" | "acp" | "antigravity";
 export type AuthMode = "local" | "isolated";
 export type ProviderLocale = { LANG?: string; LC_ALL?: string };
@@ -210,7 +211,7 @@ export interface ConfigView extends ConfigWriteReceipt {
   active_file: ConfigFile | null;
   runtime_revision: string | null;
   main: string;
-  models?: Partial<Record<Exclude<ConfigSlot, "main">, string>>;
+  models?: CatalogBindings;
   provider?: ProviderView;
   model?: ModelFields;
   diagnostic?: ConfigDiagnostic;

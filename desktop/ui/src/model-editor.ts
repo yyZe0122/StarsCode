@@ -59,7 +59,7 @@ export function createModelEditor(id: string, key: string, view: ConfigView) {
     element("p", "仅在对应的窗口或上限为 0 或未填写时使用。", "setup-hint"),
     row(label("limit.context", numbers.context), label("limit.output", numbers.output)));
   fields.append(limits, row(label("响应格式 · Chat", format), label("原生压缩 · Responses", flags.nativeCompaction)),
-    element("h3", "媒体能力"), element("p", "仅开启服务支持的能力。识图适用于 Chat 和 Responses，绘图适用于 Responses，视频适用于 Gemini。", "setup-hint"),
+    element("h3", "媒体能力"), element("p", "仅开启服务支持的能力。识图适用于 Chat 和 Responses，视频适用于 Gemini。Responses 开启图片输出后可按需绘图，可能另行计费。高级用途绑定中的专用绘图模型优先。", "setup-hint"),
     row(label("图片输入", flags.imageInput), label("图片输出", flags.imageOutput), label("视频输入", flags.videoInput)));
   const bindings = element("details");
   bindings.append(element("summary", "同时调整用途绑定"));

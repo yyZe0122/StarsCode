@@ -368,7 +368,8 @@ async fn real_go_core_cold_election_framing_snapshot_history_and_write_receipts(
     );
 
     let (started, receipt) = drop_go_receipt(&config.ep, "start_turn", async |bridge| {
-        bridge.start_turn(workspace.start()).await
+        let ticket = bridge.reserve_turn_start(&ack.instance_id)?;
+        bridge.start_reserved_turn(ticket, workspace.start()).await
     })
     .await;
     let started = started.unwrap();
@@ -542,27 +543,30 @@ async fn recover_real_approval(executable: &Path, pair: &FixtureCorePair) {
     let config = config.to_str().unwrap();
     let endpoint = Endpoint::resolve(config).unwrap();
     let bridge = Bridge::with_fixture_core(config, executable, pair).unwrap();
-    within(bridge.connect()).await.unwrap();
+    let ack = within(bridge.connect()).await.unwrap();
     let _core = CoreProcess::verified(
         endpoint.dial().await.unwrap().fixture_server_pid(),
         executable,
     );
     let workspace = work.to_str().unwrap().to_owned();
+    let ticket = bridge.reserve_turn_start(&ack.instance_id).unwrap();
     let started = bridge
-        .start_turn(StartTurnParams {
-            workspace: workspace.clone(),
-            input: "Approve one offline fixture command".into(),
-            driver: Some("codex".into()),
-            session_id: None,
-            provider: None,
-            model: None,
-            mode: None,
-            role: None,
-            handoff: None,
-            profile_ref: None,
-            attachments: None,
-            output_modality: None,
-        })
+        .start_reserved_turn(
+            ticket,
+            StartTurnParams {
+                workspace: workspace.clone(),
+                input: "Approve one offline fixture command".into(),
+                driver: Some("codex".into()),
+                session_id: None,
+                provider: None,
+                model: None,
+                mode: None,
+                role: None,
+                handoff: None,
+                profile_ref: None,
+                attachments: None,
+            },
+        )
         .await
         .unwrap();
     let params = RootViewParams {

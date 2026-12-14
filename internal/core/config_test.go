@@ -308,6 +308,38 @@ func TestEphemeralDoesNotAcceptManagedWrites(t *testing.T) {
 	}
 }
 
+func TestConfigImageBindingProjection(t *testing.T) {
+	dir := configHome(t)
+	writeSelectionConfig(t, dir, `{"model":"art/chat","provider":{
+		"art":{"protocol":"openai-responses","options":{"baseURL":"https://example.invalid"},
+		"models":{"chat":{},"nested/draw":{"imageOutput":true}}}}}`)
+	c := startTestCore(t, dir, newTestListener(), nil, memoryFactory)
+	bind := func(ref string) error {
+		_, err := c.ConfigApply(localipc.ConfigApplyParams{ExpectedRevision: currentView(t, c).SavedRevision,
+			Ops: []providerconfig.Operation{{Op: "set_binding", Slot: "image", Ref: &ref}}})
+		return err
+	}
+	requireCode(t, bind("art/chat"), "config_invalid")
+	for _, ref := range []string{"art/nested/draw", ""} {
+		if err := bind(ref); err != nil {
+			t.Fatal(err)
+		}
+		view, err := c.ConfigGet(localipc.ConfigGetParams{ProviderID: "art", ModelKey: "nested/draw"})
+		if err != nil || view.Config.Models["image"] != ref || view.Config.Model == nil || !view.Config.Model.ImageOutput {
+			t.Fatal("config_get lost drawing binding or model capability", err)
+		}
+		if _, err := c.loadSnapshot(); err != nil {
+			t.Fatal(err)
+		}
+		for _, source := range []string{"saved", "running"} {
+			page, err := c.ConfigCatalog(localipc.ConfigCatalogParams{View: source})
+			if err != nil || page.Catalog.Basis != source || page.Catalog.Models["image"] != ref || page.Catalog.Main != "art/chat" {
+				t.Fatal("wrong image binding in catalog", source, err)
+			}
+		}
+	}
+}
+
 func TestCatalogAdmissionAndPaging(t *testing.T) {
 	dir := configHome(t)
 	program, _ := json.Marshal(filepath.Join(dir, "kimi"))

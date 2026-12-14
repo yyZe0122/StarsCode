@@ -54,7 +54,7 @@ func TestMediaOutputNegotiation(t *testing.T) {
 			t.Fatalf("wrong negotiation: %v", err)
 		}
 		for method, raw := range map[string]string{
-			MediaRead: "null", MediaExport: "[]", methodStartTurn: `{"x":0,"x":1,"output_\u006dodality":null}`,
+			MediaRead: "null", MediaExport: "[]",
 			RootHistory: `{"include_media":true,"include_media":false}`,
 		} {
 			sendConfigRaw(t, peer, otherTree, method, raw)
@@ -88,19 +88,74 @@ func TestMediaOutputNegotiation(t *testing.T) {
 		t.Fatal("lost workflow permission")
 	}
 	h.start = func(p StartTurnParams) (StartTurnResult, error) {
-		if p.OutputModality != "image" {
-			t.Error("lost explicit image request")
+		if !p.MediaOutput {
+			t.Error("lost negotiated permission")
 		}
 		return StartTurnResult{testTree, otherTree}, nil
 	}
-	turn := StartTurnParams{Workspace: "/w", Input: "draw", OutputModality: "image"}
+	turn := StartTurnParams{Workspace: "/w", Input: "hello"}
 	sendClient(t, c, "turn", methodStartTurn, turn)
 	if _, ok := mustClientRead(t, c).(Result); !ok {
 		t.Fatal("output required an unrelated capability")
 	}
-	turn.OutputModality = ""
+	turn.Input = "changed"
 	sendClient(t, c, "turn", methodStartTurn, turn)
 	mustError(t, mustClientRead(t, c), "turn", "request_id_conflict")
+}
+
+func TestMediaOutputStartReceipts(t *testing.T) {
+	h := &mediaTestHost{}
+	h.start = func(p StartTurnParams) (StartTurnResult, error) {
+		if p.MediaOutput != (p.Input != "legacy") {
+			t.Error("start permission did not come from this connection")
+		}
+		return StartTurnResult{}, testRulesDetail{CommandError("rules_error"), "/private/marker"}
+	}
+	caps := []string{TurnSelection, TurnHandoff, TurnRules, AgentProfilesUse, MediaAttachments, MediaOutput}
+	s := testServer(t, h, append(caps, ProfileModelCandidates)...)
+	weak, _ := inspectionClient(t, s, caps[:len(caps)-1]...)
+	first, _ := inspectionClient(t, s, caps...)
+	second, _ := inspectionClient(t, s, caps...)
+	expanded, _ := inspectionClient(t, s, append(caps, ProfileModelCandidates)...)
+	turn := StartTurnParams{Workspace: "/w", Input: "legacy", MediaOutput: true}
+	raw := mustEncode(t, Request{testInstance, "legacy", methodStartTurn, turn})[frameHeaderSize:]
+	for _, field := range []string{`"output_modality":"image"`, `"media_output":true`, `"media_\u006futput":false`} {
+		if _, err := decodeFrame(bytes.Replace(raw, []byte(`"input":`), []byte(field+`,"input":`), 1)); err == nil {
+			t.Fatal("accepted client-supplied drawing parameter", field)
+		}
+	}
+	sendClient(t, weak, "legacy", methodStartTurn, turn)
+	if got := mustClientRead(t, weak).(Error); got.Code != "rules_error" || got.Detail != "/private/marker" {
+		t.Fatal("ordinary turn_rules diagnostics changed", got)
+	}
+	sendClient(t, first, "legacy", methodStartTurn, turn)
+	mustError(t, mustClientRead(t, first), "legacy", "unsupported_command")
+
+	for id, p := range map[string]StartTurnParams{
+		"text":       {},
+		"profile":    {ProfileRef: new(preflightParams().Ref)},
+		"attachment": {Attachments: &[1]MediaAttachment{{otherTree}}},
+		"handoff": {SessionID: new(testTree), Driver: new("codex"), Model: new("work/model"),
+			Handoff: &HandoffConfirmation{Confirmed: true, BaseSeq: 1, Body: "summary", ConfirmationSHA256: indexKey}},
+	} {
+		p.Workspace, p.Input = "/w", id
+		for _, client := range []*Client{first, second} {
+			sendClient(t, client, id, methodStartTurn, p)
+			if got := mustClientRead(t, client); got != (Error{RequestID: id, Code: "rules_error"}) {
+				t.Fatalf("unsafe %s receipt: %#v", id, got)
+			}
+		}
+		for _, other := range []*Client{weak, expanded} {
+			sendClient(t, other, id, methodStartTurn, p)
+			mustError(t, mustClientRead(t, other), id, "unsupported_command")
+		}
+		if s.writes[id].detailedBytes != nil {
+			t.Fatal("retained private details", id)
+		}
+	}
+	if h.calls.Load() != 5 {
+		t.Fatal("retrieving a receipt resubmitted a turn")
+	}
 }
 
 func TestMediaReferencesRequireOptIn(t *testing.T) {

@@ -231,8 +231,10 @@ function mediaWrite(method: keyof ReservedWrites) {
   return videoUpload(method) || method === "media_upload" || method === "media_export";
 }
 
-export function videoFollowup(ack: Wire.Negotiated, params: Wire.StartTurnParams) {
-  return !!params.session_id && !params.handoff && supportsVideoInput(ack);
+// Drawing is negotiated per connection, including text-only and handoff turns.
+export function requiresTurnTicket(ack: Wire.Negotiated, params: Wire.StartTurnParams) {
+  return ack.capabilities.includes("media_output") || "profile_ref" in params || "attachments" in params
+    || !!params.session_id && !params.handoff && supportsVideoInput(ack);
 }
 
 function startAllowed(ack: Wire.Negotiated, params: ReservedParams) {
@@ -240,10 +242,9 @@ function startAllowed(ack: Wire.Negotiated, params: ReservedParams) {
   const has = (cap: Wire.Capability) => ack.capabilities.includes(cap);
   if (params.driver === "antigravity" && !has("official_local_auth")) return false;
   if (params.attachments && !has("media_attachments")) return false;
-  if (params.output_modality && !has("media_output")) return false;
   if (params.handoff && (!has("turn_selection") || !has("turn_handoff"))) return false;
   if (params.profile_ref) return has("agent_profiles_use") && has("turn_selection");
-  return !!(params.attachments || params.output_modality || videoFollowup(ack, params)) && (has("turn_selection")
+  return requiresTurnTicket(ack, params) && (has("turn_selection")
     || !["driver", "model", "provider", "mode", "role"].some(key => key in params));
 }
 
@@ -1101,7 +1102,6 @@ export async function media_export(write: WriteParams<Wire.MediaExportParams>, r
   return request_id;
 }
 
-// Ordinary continuations can replay video even when the new input is text.
 export async function start_turn(
   write: WriteParams<Wire.StartTurnParams>,
 ): Promise<Wire.StartTurnResult> {
@@ -1109,15 +1109,14 @@ export async function start_turn(
   if (!params || typeof params !== "object" || "prepare" in write || "ticket" in write
       || !write.ack || typeof write.current !== "function" || !write.current()) throw notSubmitted;
   if (params.driver === "antigravity" && (!write.ack.capabilities.includes("official_local_auth")
-    || !write.ack.capabilities.includes("turn_selection") || params.handoff || params.attachments || params.output_modality)) throw notSubmitted;
-  if ("profile_ref" in params || "attachments" in params || "output_modality" in params || videoFollowup(write.ack, params)) {
-    if (("output_modality" in params && params.output_modality !== "image")
-        || ("handoff" in params && (!params.output_modality || !!params.attachments || !params.handoff?.confirmed))
+    || !write.ack.capabilities.includes("turn_selection") || params.handoff || params.attachments)) throw notSubmitted;
+  if (requiresTurnTicket(write.ack, params)) {
+    if (("handoff" in params && (!!params.attachments || !params.handoff?.confirmed))
         || ("profile_ref" in params && !params.profile_ref)
         || ("attachments" in params && (!Array.isArray(params.attachments) || params.attachments.length !== 1
           || !mediaId(params.attachments[0]?.media_id)))
         || (params.profile_ref && Object.keys(params).some((key) =>
-          !["workspace", "input", "profile_ref", "attachments", "output_modality"].includes(key)))) throw notSubmitted;
+          !["workspace", "input", "profile_ref", "attachments"].includes(key)))) throw notSubmitted;
     return reservedWrite("start_turn", write);
   }
   return invoke<Wire.StartTurnResult>("start_turn", { params });

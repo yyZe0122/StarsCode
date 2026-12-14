@@ -73,8 +73,8 @@ func (p StartTurnParams) MayUseVideo() bool {
 }
 
 // NeedsMediaPrivacy applies the same redaction on both sides of the wire.
-func (p StartTurnParams) NeedsMediaPrivacy(videoInput bool) bool {
-	return p.Attachments != nil || p.OutputModality != "" || videoInput && p.MayUseVideo()
+func (p StartTurnParams) NeedsMediaPrivacy(videoInput, mediaOutput bool) bool {
+	return mediaOutput || p.Attachments != nil || videoInput && p.MayUseVideo()
 }
 
 func videoMIME(mime string) bool {

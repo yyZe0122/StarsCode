@@ -46,6 +46,10 @@ func (h HelloAck) supportsTurnSelection() bool {
 	return h.Minor >= 1 && slices.Contains(h.Capabilities, TurnSelection)
 }
 
+func (h HelloAck) SupportsMediaOutput() bool {
+	return h.Minor >= 7 && slices.Contains(h.Capabilities, MediaOutput)
+}
+
 func (h HelloAck) supportsTurnRules() bool {
 	return h.Minor >= 2 && slices.Contains(h.Capabilities, TurnRules)
 }
@@ -415,6 +419,7 @@ func (s *Server) serve(conn net.Conn, logsOnly bool) error {
 		rootHistory: ack.supportsRootHistory(), catalog: ack.supportsConfig(ConfigCatalog), manage: ack.supportsConfig(ConfigManage),
 		profileCandidates: ack.SupportsProfileModelCandidates(),
 		videoInput:        ack.SupportsVideoInput(),
+		mediaOutput:       ack.SupportsMediaOutput(),
 		subscriptions:     make(map[string]*tree), requests: make(map[string]localReceipt),
 		wake: make(chan struct{}, 1), done: make(chan struct{}),
 	}
@@ -500,6 +505,7 @@ type serverConn struct {
 	catalog           bool
 	manage            bool
 	videoInput        bool
+	mediaOutput       bool
 	profileCandidates bool
 
 	// Tree subscriptions belong to the reader. On a dedicated logs connection
@@ -590,7 +596,6 @@ func (c *serverConn) dispatch(ctx context.Context, req Request) error {
 		media != "" && !slices.Contains(c.capabilities, media) ||
 		media == MediaVideoInput && !c.videoInput ||
 		hasAttachments(turn.fields) && !slices.Contains(c.capabilities, MediaAttachments) ||
-		turn.fields["output_modality"] != nil && !slices.Contains(c.capabilities, MediaOutput) ||
 		req.Method == WorkflowStart && !slices.Contains(c.capabilities, WorkflowsRun) ||
 		workflowViewMethod(req.Method) && !slices.Contains(c.capabilities, WorkflowsView) ||
 		workflowControlMethod(req.Method) && !slices.Contains(c.capabilities, WorkflowsControl) ||
@@ -891,6 +896,7 @@ func (c *serverConn) dispatch(ctx context.Context, req Request) error {
 				return nil
 			}
 			p.VideoInput = c.videoInput
+			p.MediaOutput = c.mediaOutput
 			p.NoProfileCandidates = !c.profileCandidates
 			// A candidate list can name another driver even on a turn that
 			// explicitly selects one, or in a later child admission.
@@ -911,7 +917,7 @@ func (c *serverConn) dispatch(ctx context.Context, req Request) error {
 			if err != nil {
 				return err
 			}
-			params.MediaOutput = slices.Contains(c.capabilities, MediaOutput)
+			params.MediaOutput = c.mediaOutput
 			params.VideoInput = c.videoInput
 			params.NoProfileCandidates = !c.profileCandidates
 			req.Params = params
@@ -1298,6 +1304,9 @@ type Client struct {
 	privateRequests sync.Map // request ID -> method or expected private reply
 }
 
+// A protected continuation can only be acknowledged on its original tree.
+type mediaTurnReply struct{ treeID string }
+
 func NewClient(conn net.Conn, hello Hello) (_ *Client, err error) {
 	wire := frameConn{Conn: conn, now: time.Now}
 	deadline := wire.now().Add(frameTimeout)
@@ -1487,13 +1496,18 @@ func (c *Client) Send(id, method string, params any) error {
 			return err
 		}
 	}
-	mediaTurn := false
+	var mediaTurn *mediaTurnReply
 	if method == methodStartTurn {
 		if err := checkTypedRequestParams(params, func(p StartTurnParams) error {
-			mediaTurn = p.NeedsMediaPrivacy(c.ack.SupportsVideoInput())
+			if p.NeedsMediaPrivacy(c.ack.SupportsVideoInput(), c.ack.SupportsMediaOutput()) {
+				mediaTurn = &mediaTurnReply{}
+				if p.SessionID != nil {
+					mediaTurn.treeID = *p.SessionID
+				}
+			}
 			if p.hasSelection() && !c.ack.supportsTurnSelection() || p.TimeoutMS != nil && !c.ack.supportsTurnDeadline() ||
 				p.Handoff != nil && !c.ack.supportsTurnHandoff() || p.ProfileRef != nil && !c.ack.supportsProfileUse() ||
-				p.Attachments != nil && !attachments || p.OutputModality != "" && !slices.Contains(c.ack.Capabilities, MediaOutput) {
+				p.Attachments != nil && !attachments {
 				return Error{RequestID: id, Code: "unsupported_command"}
 			}
 			if p.ProfileRef != nil {
@@ -1532,7 +1546,9 @@ func (c *Client) Send(id, method string, params any) error {
 		c.privateRequests.Store(id, taskHistory)
 	} else if method == GetInteraction && readMedia {
 		c.privateRequests.Store(id, interaction)
-	} else if taskHistoryMethod(method) || sessionManageMethod(method) || method == WorkflowStart || workflowControlMethod(method) || mediaTurn {
+	} else if mediaTurn != nil {
+		c.privateRequests.Store(id, *mediaTurn)
+	} else if taskHistoryMethod(method) || sessionManageMethod(method) || method == WorkflowStart || workflowControlMethod(method) {
 		c.privateRequests.Store(id, method)
 	} else if workflowViewMethod(method) {
 		c.privateRequests.Store(id, params.(interface{ viewReply() workflowViewReply }).viewReply())
@@ -1628,7 +1644,15 @@ func (c *Client) Read() (Frame, error) {
 				}
 				return f, nil
 			}
-			if method == WorkflowStart || method == methodStartTurn {
+			if want, ok := method.(mediaTurnReply); ok {
+				started, ok := f.Value.(StartTurnResult)
+				if !ok || frameBytes > maxReceiptBytes || !hexIDPattern.MatchString(started.RunID) ||
+					want.treeID != "" && started.TreeID != want.treeID {
+					return Error{RequestID: f.RequestID, Code: "run_unresolved"}, nil
+				}
+				return f, nil
+			}
+			if method == WorkflowStart {
 				if _, ok := f.Value.(StartTurnResult); !ok || frameBytes > maxReceiptBytes {
 					return Error{RequestID: f.RequestID, Code: "protocol_error"}, nil
 				}
@@ -1715,7 +1739,11 @@ func (c *Client) Read() (Frame, error) {
 					return Error{RequestID: f.RequestID, Code: "protocol_error"}, nil
 				}
 				f = SafeWorkspaceDiffError(f)
-			} else if want, ok := method.(mediaReply); ok || method == methodStartTurn {
+			} else if _, ok := method.(mediaTurnReply); ok {
+				if frameBytes > maxReceiptBytes || SafeProfileUseError(f) != f {
+					return Error{RequestID: f.RequestID, Code: "run_unresolved"}, nil
+				}
+			} else if want, ok := method.(mediaReply); ok {
 				if want.method == MediaRead && frameBytes > MaxPayloadBytes ||
 					want.method != MediaRead && want.method != MediaStat && frameBytes > maxReceiptBytes {
 					return Error{RequestID: f.RequestID, Code: "protocol_error"}, nil

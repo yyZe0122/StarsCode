@@ -407,7 +407,7 @@ func checkRequestParams(method string, params any) error {
 			if p.Attachments != nil && !utf8.ValidString(p.Attachments[0].MediaID) {
 				return errFrameUTF8
 			}
-			return checkFrameStrings(p.Workspace, p.Input, p.OutputModality)
+			return checkFrameStrings(p.Workspace, p.Input)
 		})
 	case methodApproval:
 		return checkTypedRequestParams(params, func(p ApprovalParams) error {

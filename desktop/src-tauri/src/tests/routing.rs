@@ -541,6 +541,173 @@ async fn handoff_preview_and_confirmation_use_typed_requests() {
 }
 
 #[tokio::test]
+async fn media_output_requires_one_ticket_even_for_text_and_handoff() {
+    let fixture = Fixture::new();
+    let bridge = fixture.bridge();
+    let mut server = fixture.server(true);
+    connected(
+        &bridge,
+        &mut server,
+        &["media_output", "turn_selection", "turn_handoff"],
+    )
+    .await;
+    let instance = FIRST.parse().unwrap();
+    assert!(within(bridge.start_turn(fixture.start())).await.is_err());
+    // An output grant neither authorizes attachments nor grants profile use.
+    for extra in [
+        json!({"attachments":[{"media_id":TREE}]}),
+        json!({"profile_ref":{"scope":"global","profile_id":"writer","revision":"b".repeat(64)}}),
+    ] {
+        let mut params = serde_json::to_value(fixture.start()).unwrap();
+        params
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let turn = serde_json::from_value(params).unwrap();
+        let ticket = bridge.reserve_turn_start(&instance).unwrap();
+        assert_eq!(
+            within(bridge.start_reserved_turn(ticket, turn))
+                .await
+                .unwrap_err()
+                .code,
+            "write_not_submitted"
+        );
+    }
+    for driver in [None, Some("codex"), Some("claude"), Some("native")] {
+        let mut turn = fixture.start();
+        if let Some(driver) = driver {
+            turn.session_id = Some(TREE.parse().unwrap());
+            turn.driver = Some(driver.into());
+            turn.model = Some("chat/model".into());
+            turn.handoff = Some(HandoffConfirmation {
+                confirmed: true,
+                base_seq: "1".parse().unwrap(),
+                body: "summary".into(),
+                confirmation_sha256: "b".repeat(64),
+            });
+        }
+        let ticket = bridge.reserve_turn_start(&instance).unwrap();
+        let peer = async {
+            let frame = read_json(&mut server).await;
+            assert_eq!(frame["method"], "start_turn");
+            assert_eq!(frame["request_id"], ticket.as_str());
+            assert_eq!(frame["params"], serde_json::to_value(&turn).unwrap());
+            let tree = if driver == Some("native") {
+                SECOND
+            } else {
+                TREE
+            };
+            send(
+                &mut server,
+                result(&frame["request_id"], json!({"tree_id":tree,"run_id":RUN})),
+            )
+            .await;
+        };
+        let call = bridge.start_reserved_turn(ticket.clone(), turn.clone());
+        let (reply, ()) = tokio::join!(within(call), peer);
+        if driver == Some("native") {
+            let failure = reply.unwrap_err();
+            assert_eq!(failure.code, "run_unresolved");
+            assert_eq!(failure.request_id.as_ref(), Some(&ticket));
+        } else {
+            assert_eq!(reply.unwrap().tree_id.as_str(), TREE);
+        }
+        assert_eq!(
+            bridge
+                .start_reserved_turn(ticket, turn)
+                .await
+                .unwrap_err()
+                .code,
+            "write_not_submitted"
+        );
+    }
+}
+
+#[tokio::test]
+async fn media_output_text_receipt_recovery_freezes_permission_and_request() {
+    for case in [
+        "same",
+        "lost",
+        "gained",
+        "second loss",
+        "changed instance",
+        "private detail",
+    ] {
+        let fixture = Fixture::new();
+        let bridge = fixture.bridge();
+        let mut first = fixture.server(true);
+        let caps = &["media_output"][..];
+        connected(
+            &bridge,
+            &mut first,
+            if case == "gained" { &[] } else { caps },
+        )
+        .await;
+        let mut next = fixture.server(false);
+        let peer = async {
+            let raw = read_bytes(&mut first).await;
+            let request = body(&raw);
+            let id = &request["request_id"];
+            assert_eq!(
+                request["params"],
+                json!({"input":"中文问题","workspace":fixture.workspace()})
+            );
+            if case == "private detail" {
+                send(
+                    &mut first,
+                    json!({"kind":"error","request_id":id,"code":"rules_error","detail":"private"}),
+                )
+                .await;
+                return request;
+            }
+            drop(first);
+            handshake(
+                &mut next,
+                if case == "changed instance" {
+                    SECOND
+                } else {
+                    FIRST
+                },
+                if case == "lost" { &[] } else { caps },
+            )
+            .await;
+            if matches!(case, "same" | "second loss") {
+                assert_eq!(read_bytes(&mut next).await, raw);
+                if case == "same" {
+                    send(&mut next, result(id, json!({"tree_id":TREE,"run_id":RUN}))).await;
+                } else {
+                    next.disconnect().unwrap();
+                }
+            }
+            request
+        };
+        let call = async {
+            if case == "gained" {
+                bridge.start_turn(fixture.start()).await
+            } else {
+                let ticket = bridge.reserve_turn_start(&FIRST.parse().unwrap()).unwrap();
+                bridge.start_reserved_turn(ticket, fixture.start()).await
+            }
+        };
+        let (reply, request) = tokio::join!(within(call), peer);
+        if case == "same" {
+            assert_eq!(reply.unwrap().run_id.as_str(), RUN);
+        } else {
+            let error = reply.unwrap_err();
+            assert_eq!(error.code, "run_unresolved", "{case}");
+            assert_eq!(error.request_id.unwrap().as_str(), request["request_id"]);
+            if case != "gained" {
+                assert!(error.detail.is_none());
+            }
+        }
+        if matches!(case, "lost" | "gained" | "changed instance") {
+            // The next frame must belong to an explicit read, never a start replay.
+            view(&bridge, &fixture, &mut next, 1).await;
+        }
+    }
+}
+
+#[tokio::test]
 async fn all_four_writes_recover_once_by_identical_id_and_parameters() {
     let caps = ["human_interactions", "turn_selection"];
     for method in [

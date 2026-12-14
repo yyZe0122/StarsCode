@@ -294,9 +294,9 @@ impl Command {
         }
     }
 
-    pub(crate) fn is_reserved_start(&self, video: bool) -> bool {
+    pub(crate) fn is_reserved_start(&self, ack: &Negotiated) -> bool {
         matches!(self, Self::StartTurn(p) if p.profile_ref.is_some() || p.attachments.is_some()
-            || p.output_modality.is_some() || video && self.may_use_video())
+            || ack.supports(Capability::MediaOutput) || ack.supports_video_input() && self.may_use_video())
     }
 
     pub(crate) fn is_video_upload(&self) -> bool {
@@ -361,9 +361,9 @@ impl Command {
                 "media_attachments required",
             ));
         }
-        let drawing = matches!(self, Self::StartTurn(p) if p.output_modality.is_some())
-            || matches!(self, Self::WorkflowStart(p) if p.requires_image_output);
-        if drawing && !ack.supports(MediaOutput) {
+        if matches!(self, Self::WorkflowStart(p) if p.requires_image_output)
+            && !ack.supports(MediaOutput)
+        {
             return Err(BridgeError::local(
                 "unsupported_command",
                 "media_output required",
@@ -527,9 +527,10 @@ impl Command {
             Self::MediaRead(params) => params.validate(),
             Self::MediaExport(params) => params.validate(),
             Self::MediaStat(params) => validate_profile_workspace(Some(&params.workspace), None),
-            Self::StartTurn(params) => params.validate(
-                self.may_use_video() && ack.is_some_and(Negotiated::supports_video_input),
-            ),
+            Self::StartTurn(params) => params.validate(ack.is_some_and(|ack| {
+                ack.supports(Capability::MediaOutput)
+                    || self.may_use_video() && ack.supports_video_input()
+            })),
             _ => Ok(()),
         }
     }

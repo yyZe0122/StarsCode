@@ -15,13 +15,6 @@ const UPLOAD_CHUNK: usize = 256 << 10;
 const MAX_CHUNK: usize = 65536;
 
 wire_enum!(
-    #[derive(Clone, Copy, Serialize)]
-    pub enum OutputModality {
-        Image => "image",
-    }
-);
-
-wire_enum!(
     #[derive(Clone, Copy, PartialEq, Eq, Serialize)]
     pub enum ImageMime {
         Png => "image/png",
@@ -373,17 +366,15 @@ impl StartTurnParams {
         if self.handoff.as_ref().is_some_and(|h| {
             self.attachments.is_some()
                 || self.session_id.is_none()
-                || self.driver.as_deref() != Some("native")
+                || !matches!(self.driver.as_deref(), Some("native" | "codex" | "claude"))
                 || self.model.is_none()
                 || self.role.is_some()
                 || h.base_seq == super::Sequence::ZERO
                 || h.body.trim().is_empty()
                 || h.body.len() > 8192
                 || !digest(&h.confirmation_sha256)
-        }) || self.output_modality.is_some()
-            && self.driver.as_deref().is_some_and(|d| d != "native")
-            || self.input.len() > crate::wire::MAX_PAYLOAD
-            // A text continuation is also validated here on video-capable connections.
+        }) || self.input.len() > crate::wire::MAX_PAYLOAD
+            // Text turns may also replay video or authorize a drawing tool.
             || !matches!(
                 self.driver.as_deref(),
                 None | Some("native" | "codex" | "claude" | "acp" | "antigravity")

@@ -1,3 +1,4 @@
+import type { CatalogBindings } from "./config-types";
 import type { ProfileRef } from "./profile-types";
 import type { WorkflowDiagnostic, WorkflowStartParams as WorkflowStart } from "./workflow-types";
 
@@ -346,7 +347,7 @@ export interface ConfigCatalogParams {
 
 export type CatalogPage = {
   main: string;
-  models?: Partial<Record<"subagent" | "compact" | "web", string>>;
+  models?: CatalogBindings;
   items: CatalogItem[];
   // Opaque to the desktop. Return unchanged with the same view.
   next_cursor?: string;
@@ -493,7 +494,6 @@ export interface StartTurnParams {
   input: string;
   profile_ref?: ProfileRef;
   attachments?: [MediaAttachment];
-  output_modality?: "image";
   session_id?: CoreId;
   driver?: string;
   provider?: string;

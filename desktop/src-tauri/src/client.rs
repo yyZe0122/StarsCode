@@ -136,8 +136,7 @@ impl Client {
                 .ok_or_else(|| BridgeError::local("instance_changed", "stale write reservation"))?;
             routes.reservations.remove(index).unwrap().0
         };
-        if matches!(&command, Command::StartTurn(_))
-            && !command.is_reserved_start(self.negotiated.supports_video_input())
+        if matches!(&command, Command::StartTurn(_)) && !command.is_reserved_start(&self.negotiated)
         {
             return Err(BridgeError::invalid("unexpected start_turn ticket"));
         }
@@ -234,18 +233,32 @@ impl Client {
 
     pub(crate) async fn exchange(&self, request: &FrozenRequest) -> Result<Reply, ExchangeError> {
         let id = &request.id;
-        if self.negotiated.instance_id != request.instance {
+        if self.negotiated.instance_id != request.ack.instance_id {
             return Err(ExchangeError::Unsent(
                 BridgeError::local("instance_changed", "Core instance changed").with_id(id.clone()),
             ));
         }
-        // A receipt retry must neither gain nor lose permission to send
-        // video, even on a text-only continuation with unknown history.
-        if request.command.may_use_video()
-            && request.video != self.negotiated.supports_video_input()
+        // These permissions affect admission without appearing in the frozen
+        // parameters. Even plain text can register a drawing tool.
+        let changed = |cap| request.ack.supports(cap) != self.negotiated.supports(cap);
+        let official = |ack: &Negotiated| {
+            ack.supports(Capability::TurnSelection) && ack.supports(Capability::OfficialLocalAuth)
+        };
+        let start_changed = match request.command.as_ref() {
+            Command::StartTurn(_) | Command::WorkflowStart(_) => {
+                changed(Capability::MediaOutput)
+                    || changed(Capability::ProfileModelCandidates)
+                    || matches!(request.command.as_ref(), Command::StartTurn(_))
+                        && official(&request.ack) != official(&self.negotiated)
+            }
+            _ => false,
+        };
+        if start_changed
+            || request.command.may_use_video()
+                && request.ack.supports_video_input() != self.negotiated.supports_video_input()
         {
             return Err(ExchangeError::Unsent(
-                BridgeError::local("unsupported_command", "video permission changed")
+                BridgeError::local("unsupported_command", "start permissions changed")
                     .with_id(id.clone()),
             ));
         }
@@ -268,7 +281,8 @@ impl Client {
                     tx,
                     started: started.clone(),
                     command: request.command.clone(),
-                    video: request.video,
+                    video: self.negotiated.supports_video_input(),
+                    reserved_start: request.command.is_reserved_start(&self.negotiated),
                     model_fallback_notice: self
                         .negotiated
                         .supports(Capability::ModelFallbackNotice),
@@ -409,15 +423,14 @@ impl Drop for Inspection<'_> {
 pub(crate) struct FrozenRequest {
     pub(crate) id: RequestId,
     pub(crate) command: Arc<Command>,
-    instance: CoreId,
-    video: bool,
+    ack: Negotiated,
     bytes: Arc<[u8]>,
 }
 
 impl FrozenRequest {
     pub(crate) fn new(ack: &Negotiated, command: Command) -> BridgeResult<Self> {
         // A reserved write may only use the original ID consumed by take_write.
-        if command.is_reserved_start(ack.supports_video_input())
+        if command.is_reserved_start(ack)
             || command.is_video_upload()
             || matches!(
                 &command,
@@ -449,8 +462,7 @@ impl FrozenRequest {
         Ok(Self {
             id,
             command: Arc::new(command),
-            instance: ack.instance_id.clone(),
-            video: ack.supports_video_input(),
+            ack: ack.clone(),
             bytes,
         })
     }
@@ -544,6 +556,7 @@ struct Routes {
 
 struct Waiter {
     video: bool,
+    reserved_start: bool,
     model_fallback_notice: bool,
     tx: oneshot::Sender<BridgeResult<Reply>>,
     started: Arc<AtomicBool>,
@@ -751,9 +764,7 @@ impl Router {
                     Some(media_chunk_or_commit_error)
                 }
                 Command::MediaExport(_) => Some(media_export_receipt_error),
-                command if command.is_reserved_start(waiter.video) => {
-                    Some(profile_use_receipt_error)
-                }
+                _ if waiter.reserved_start => Some(profile_use_receipt_error),
                 _ => None,
             };
             let workflow_write = waiter.command.is_workflow_write();

@@ -103,6 +103,7 @@ wire_enum!(
         Subagent => "subagent",
         Compact => "compact",
         Web => "web",
+        Image => "image",
     }
 );
 
