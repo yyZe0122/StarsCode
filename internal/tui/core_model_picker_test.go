@@ -77,7 +77,7 @@ func tuiWritePickerConfig(t *testing.T, dir, executable string) {
 	}
 	raw := fmt.Sprintf(`{
 		"model":"router/vendor/model",
-		"models":{"compact":"build-room/shared"},
+		"models":{"subagent":"build-room/shared"},
 		"provider":{
 			"desk":{"driver":"claude","executable":%[1]s},
 			"build-room":{"driver":"codex","executable":%[1]s},
