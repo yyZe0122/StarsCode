@@ -47,10 +47,15 @@ func (s *candidateStep) UnmarshalJSON(raw []byte) error {
 }
 
 func (s candidateStep) valid() bool {
+	return s.validEffort() && workflow.ValidModel(s.Model) && !sensitiveInputFormat.MatchString(s.Model)
+}
+
+// An ordinary turn records only the effort alongside its existing selection.
+// Candidate directories additionally validate the model they disclose.
+func (s candidateStep) validEffort() bool {
 	b := agentprofile.Binding{Driver: s.Driver, Model: s.Model, Effort: s.Effort}
 	_, known := publishedV2DriverRules[s.Driver]
-	return known && b.Valid() && workflow.ValidModel(s.Model) && !sensitiveInputFormat.MatchString(s.Model) &&
-		!sensitiveInputFormat.MatchString(s.Effort) && !strings.ContainsAny(s.Effort, "\\{}") &&
+	return known && b.Valid() && !sensitiveInputFormat.MatchString(s.Effort) && !strings.ContainsAny(s.Effort, "\\{}") &&
 		!strings.Contains(s.Effort, ":/") && !strings.ContainsFunc(s.Effort, unicode.IsControl)
 }
 

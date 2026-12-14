@@ -184,17 +184,30 @@ func (want profileUseReply) matches(value any) bool {
 	return false
 }
 
-func profileUseCode(code string) bool {
+func startTurnCode(code string) bool {
 	switch driver.SelectionError(code) {
 	case driver.InvalidHandoff, driver.HandoffUnsupported, driver.HandoffContextOverflow, driver.HandoffUnconfirmed,
-		"media_not_found", "media_quota_exceeded", "invalid_media",
-		"unsupported_command", "invalid_offset", "export_conflict", "invalid_path", "permission_denied", "interaction_not_pending",
+		"media_not_found", "unsupported_command",
 		"invalid_input", "invalid_timeout", "unsupported_session", "workspace_mismatch", "run_busy", "run_unresolved",
 		"engine_error", "deadline_exceeded", "auth_required", "unknown_session",
 		"session_binding_missing", "session_connection_changed":
 		return true
 	}
 	return profileBlockedReason(code)
+}
+
+// A sanitized error from another method cannot settle a protected start_turn.
+func validStartTurnError(e Error) bool {
+	return e == (Error{RequestID: e.RequestID, Code: e.Code}) &&
+		(startTurnCode(e.Code) || SafeProfileError(e).Code == e.Code)
+}
+
+func profileUseCode(code string) bool {
+	switch code {
+	case "media_quota_exceeded", "invalid_media", "invalid_offset", "export_conflict", "invalid_path", "permission_denied", "interaction_not_pending":
+		return true
+	}
+	return startTurnCode(code)
 }
 
 // Private receipts must never retain DetailedError, even with turn_rules.

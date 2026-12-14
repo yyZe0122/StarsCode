@@ -94,7 +94,7 @@ func (b sessionBinding) validateAdmission(selected driver.Selection, root bool) 
 		return err
 	}
 	if b.ExplicitEffort && b.TurnEffort == "" || b.TurnEffort != "" && (!root || b.Identity == "" || b.Candidate != nil ||
-		!(candidateStep{Driver: selected.Driver, Model: selected.Model, Effort: b.TurnEffort}).valid()) {
+		!(candidateStep{Driver: selected.Driver, Model: selected.Model, Effort: b.TurnEffort}).validEffort()) {
 		return driver.BindingMismatch
 	}
 	if b.Effort != nil && (root || b.Identity == "" || b.Candidate != nil ||

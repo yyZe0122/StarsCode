@@ -43,9 +43,11 @@ func TestTurnEffortSnapshotAndColdResume(t *testing.T) {
 	}))
 	defer server.Close()
 	defer unblock()
+	// A local endpoint's placeholder key can also occur in the model name.
+	// Neither inheriting nor overriding the effort publishes a new model name.
 	configure := func(preference string) {
 		writeSelectionConfig(t, config, fmt.Sprintf(`{"model":"test/vendor/key","provider":{
-            "test":{"protocol":"openai-chat","options":{"baseURL":%q},
+            "test":{"protocol":"openai-chat","options":{"baseURL":%q,"apiKey":"vendor"},
                 "models":{"vendor/key":{"id":"wire","reasoningEffort":%q},"other":{"id":"wire","reasoningEffort":"high"}},
                 "supported_efforts":{"vendor/key":["low","high"]}}},
             "chat":{"task":{"max_concurrency":2},"compaction":{"enabled":false},"web":{"enabled":false},"skills":{"enabled":false}},

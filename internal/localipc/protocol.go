@@ -1640,6 +1640,14 @@ func (c *Client) Read() (Frame, error) {
 		switch f := frame.(type) {
 		case Result:
 			method, _ := c.privateRequests.LoadAndDelete(f.RequestID)
+			if want, ok := method.(mediaTurnReply); ok {
+				started, ok := f.Value.(StartTurnResult)
+				if !ok || frameBytes > maxReceiptBytes || !hexIDPattern.MatchString(started.RunID) ||
+					want.treeID != "" && started.TreeID != want.treeID {
+					return Error{RequestID: f.RequestID, Code: "run_unresolved"}, nil
+				}
+				return f, nil
+			}
 			if lacksTurnEffort(c.ack.Capabilities, f.Value) {
 				return Error{RequestID: f.RequestID, Code: "protocol_error"}, nil
 			}
@@ -1649,14 +1657,6 @@ func (c *Client) Read() (Frame, error) {
 				}
 				if v, ok := f.Value.(ProfileGetResult); ok && !c.ack.SupportsProfileModelCandidates() && v.Profile.UsesModelCandidates() {
 					return Error{RequestID: f.RequestID, Code: "unsupported_command"}, nil
-				}
-				return f, nil
-			}
-			if want, ok := method.(mediaTurnReply); ok {
-				started, ok := f.Value.(StartTurnResult)
-				if !ok || frameBytes > maxReceiptBytes || !hexIDPattern.MatchString(started.RunID) ||
-					want.treeID != "" && started.TreeID != want.treeID {
-					return Error{RequestID: f.RequestID, Code: "run_unresolved"}, nil
 				}
 				return f, nil
 			}
@@ -1748,7 +1748,7 @@ func (c *Client) Read() (Frame, error) {
 				}
 				f = SafeWorkspaceDiffError(f)
 			} else if _, ok := method.(mediaTurnReply); ok {
-				if frameBytes > maxReceiptBytes || SafeProfileUseError(f) != f {
+				if frameBytes > maxReceiptBytes || !validStartTurnError(f) {
 					return Error{RequestID: f.RequestID, Code: "run_unresolved"}, nil
 				}
 			} else if want, ok := method.(mediaReply); ok {

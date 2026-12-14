@@ -27,19 +27,26 @@ func TestMediaOutputRejectsUnrelatedStartReceipts(t *testing.T) {
 	}
 	defer opened.value.Close()
 	for _, value := range []any{localipc.StartTurnResult{TreeID: treeB, RunID: runID},
-		localipc.StartTurnResult{TreeID: treeA, RunID: "invalid"}, localipc.Empty{}, nil} {
+		localipc.StartTurnResult{TreeID: treeA, RunID: "invalid"}, localipc.Empty{},
+		localipc.Error{Code: "rules_error", Detail: "private"},
+		localipc.Error{Code: "export_conflict"}, localipc.Error{Code: "invalid_offset"},
+		localipc.Error{Code: "interaction_not_pending"}, localipc.Error{Code: "media_quota_exceeded"},
+		localipc.ConfigCatalogResult{Catalog: localipc.CatalogPage{View: "saved", Basis: "saved", Main: "work/m",
+			Items: []localipc.CatalogItem{{ProviderID: "work", Driver: "claude", Model: "work/m", Efforts: []string{"high"}}}}},
+	} {
 		done := async(func() (*coreclient.Client, error) {
 			_, next, err := opened.value.StartTurn(ctx, localipc.StartTurnParams{Workspace: "/w", Input: "hello", SessionID: new(treeA)})
 			return next, err
 		})
 		id := readRequest(t, peer, "start_turn").RequestID
-		if value == nil {
-			sendFrame(t, peer, localipc.Error{RequestID: id, Code: "rules_error", Detail: "private"})
+		if rejection, ok := value.(localipc.Error); ok {
+			rejection.RequestID = id
+			sendFrame(t, peer, rejection)
 		} else {
 			sendFrame(t, peer, localipc.Result{RequestID: id, Value: value})
 		}
 		if got := wait(t, ctx, done); got.value != nil || got.err != (localipc.Error{RequestID: id, Code: "run_unresolved"}) {
-			t.Fatal("accepted unrelated or unsafe start receipt", got.err)
+			t.Errorf("accepted unrelated or unsafe start receipt %+v: %v", value, got.err)
 		}
 	}
 }

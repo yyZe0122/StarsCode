@@ -298,7 +298,8 @@ func (c *Core) admitRoot(snapshot *providerconfig.Snapshot, params localipc.Star
 			effort = *params.Effort
 			choice.evidence.ExplicitEffort = true
 		}
-		if effort != "" && !(candidateStep{Driver: selected.Driver, Model: selected.Model, Effort: effort}).safe(snapshot) {
+		step := candidateStep{Driver: selected.Driver, Model: selected.Model, Effort: effort}
+		if effort != "" && (!step.validEffort() || snapshot.ContainsCredential(effort)) {
 			return rootChoice{}, selectionFailure(driver.InvalidSelection)
 		}
 		choice.evidence.TurnEffort = effort
