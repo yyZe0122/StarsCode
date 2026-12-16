@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"os"
@@ -126,6 +127,41 @@ func requireWorktreeAbsent(t *testing.T, repo, path, key string) {
 	}
 }
 
+// Observe the scheduler's original result independently of Native's tool reply.
+func captureWorktreeTask(t *testing.T, c *Core) *atomic.Pointer[driver.TaskResult] {
+	var result atomic.Pointer[driver.TaskResult]
+	bind := c.bindInteractions
+	c.bindInteractions = func(call *scheduledCall, opts *driver.TurnOptions) {
+		bind(call, opts)
+		if call.parent != nil {
+			return
+		}
+		dispatch := opts.Tasks.Dispatch
+		opts.Tasks.Dispatch = func(ctx context.Context, work []driver.TaskWork) ([]driver.TaskResult, error) {
+			out, err := dispatch(ctx, work)
+			if len(out) != 1 || !result.CompareAndSwap(nil, &out[0]) {
+				t.Errorf("expected one worktree task, got %+v, %v", out, err)
+			}
+			return out, err
+		}
+	}
+	return &result
+}
+
+func requireWorktreeStartFailure(t *testing.T, out *driver.TaskResult, raw, id, code string) {
+	t.Helper()
+	if out == nil || out.Node.TaskID != id || out.StartReason != code || out.Err == nil {
+		t.Fatalf("expected task %s to fail before start with %s, got %+v", id, code, out)
+	}
+	want := map[string]string{"task_id": id, "driver": driver.NativeID, "model": "test/model", "effort": "", "error": code, "result": ""}
+	if out.Node.WorktreeKey != "" {
+		want["worktree_key"], want["base_commit"] = out.Node.WorktreeKey, out.Node.BaseCommit
+	}
+	if !maps.Equal(worktreeResultBody(t, raw), want) {
+		t.Fatalf("unexpected Native startup failure receipt: %s, want %v", raw, want)
+	}
+}
+
 func cancelWorktreeCall(t *testing.T, c *Core, call *scheduledCall) time.Time {
 	t.Helper()
 	if err := c.CancelSubtree(call.ref); err != nil {
@@ -201,6 +237,7 @@ func TestWorktreeTargetedRollbackAfterCheckoutFailureOrCancellation(t *testing.T
 				}
 			}}
 			c, l := startWorktreeFixtureCore(t, config, log, hooks)
+			captured := captureWorktreeTask(t, c)
 			run := worktreeStart(t, c, repo, "root", nil)
 			if writerListener != nil {
 				conn, err := writerListener.AcceptTCP()
@@ -228,16 +265,26 @@ func TestWorktreeTargetedRollbackAfterCheckoutFailureOrCancellation(t *testing.T
 			_, allocations := worktreeRows(t, log, run.TreeID)
 			store := nativeV2Store(t, config)
 			result := worktreeResults(t, store, run.TreeID)["partial"]
-			if len(allocations) != 0 || dispatched.Load() != 0 || !strings.Contains(result, string(errWorktreeCheckout)) {
+			out := captured.Load()
+			if len(allocations) != 0 || dispatched.Load() != 0 || out == nil || out.Executed || !errors.Is(out.Err, errWorktreeCheckout) {
 				t.Fatalf("partial checkout outcome = %v, dispatches %d, parent result %s", allocations, dispatched.Load(), result)
 			}
-			if writerConn.Load() != nil {
-				if !strings.Contains(result, "exit status 19") {
-					t.Fatalf("fixture root failure was not observed: %s", result)
+			if mode == "cancel" {
+				// Cancellation is a separate terminal state without a startup reason.
+				body := worktreeResultBody(t, result)
+				code, _, _ := strings.Cut(body["error"], ":")
+				if !errors.Is(out.Err, context.Canceled) || body["task_id"] != id || code != string(errWorktreeCheckout) {
+					t.Fatalf("cancelled checkout = %v, parent result %s", out.Err, result)
 				}
-				if !writerClosedBeforeRollback.Load() {
-					t.Fatal("descendant writer was still alive when rollback started")
+			} else {
+				requireWorktreeStartFailure(t, out, result, id, "worktree_checkout_failed")
+				var exit *exec.ExitError
+				if !errors.As(out.Err, &exit) || exit.ExitCode() != 19 {
+					t.Fatalf("fixture root did not exit with status 19: %v", out.Err)
 				}
+			}
+			if mode == "fail with writer" && !writerClosedBeforeRollback.Load() {
+				t.Fatal("descendant writer was still alive when rollback started")
 			}
 			if _, err := store.Get(t.Context(), id); !errors.Is(err, os.ErrNotExist) {
 				t.Fatalf("failed checkout created a Native child session: %v", err)
@@ -483,11 +530,15 @@ func TestWorktreeConfirmedBeforeNativeSessionCanResume(t *testing.T) {
 		t.Fatal(err)
 	}
 	c, l = startWorktreeFixtureCore(t, config, log, hooks)
+	captured := captureWorktreeTask(t, c)
 	lost := worktreeStart(t, c, repo, "lost", &first.TreeID)
 	awaitTurn(t, l, lost, completed)
 	failure := worktreeResults(t, store, first.TreeID)["lost"]
-	if !strings.Contains(failure, "private task session "+allocation.TaskID+" is missing") || childRequests.Load() != 1 {
-		t.Fatalf("missing started session was not reported: %s", failure)
+	out := captured.Load()
+	requireWorktreeStartFailure(t, out, failure, allocation.TaskID, "task_start_failed")
+	if !out.Executed || !errors.Is(out.Err, os.ErrNotExist) || !strings.Contains(out.Err.Error(), "private task session "+allocation.TaskID+" is missing") ||
+		out.Node.WorktreeKey != allocation.Key || out.Node.BaseCommit != allocation.OID || childRequests.Load() != 1 {
+		t.Fatalf("missing started session: %+v, child requests %d", out, childRequests.Load())
 	}
 	if _, err := store.Get(t.Context(), allocation.TaskID); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("started session was recreated: %v", err)
@@ -543,12 +594,18 @@ func TestWorktreeRefusesExistingTargetAndExternalCheckoutFilter(t *testing.T) {
 					}
 				},
 			})
+			captured := captureWorktreeTask(t, c)
 			run := worktreeStart(t, c, repo, "root", nil)
 			awaitTurn(t, l, run, completed)
 			admitted, allocated := worktreeRows(t, log, run.TreeID)
 			result := worktreeResults(t, nativeV2Store(t, config), run.TreeID)["rejected"]
-			if len(admitted) != 1 || len(allocated) != 0 || unexpected.Load() != 0 || !strings.Contains(result, string(errWorktreeCheckout)) {
+			if len(admitted) != 1 || len(allocated) != 0 || unexpected.Load() != 0 {
 				t.Fatalf("precheckout refusal = %s / %+v / %+v / %d calls", result, admitted, allocated, unexpected.Load())
+			}
+			out := captured.Load()
+			requireWorktreeStartFailure(t, out, result, admitted[0].TaskID, "worktree_checkout_failed")
+			if out.Executed || !errors.Is(out.Err, errWorktreeCheckout) {
+				t.Fatalf("expected refusal before execution, got %+v", out)
 			}
 			key := admitted[0].Worktree.Key
 			dir := worktreePath(config, key)
@@ -560,8 +617,8 @@ func TestWorktreeRefusesExistingTargetAndExternalCheckoutFilter(t *testing.T) {
 					t.Fatalf("existing target acquired a Git registration: %v", err)
 				}
 			} else {
-				if !strings.Contains(result, "external Git filter") {
-					t.Errorf("checkout filter refusal = %s", result)
+				if !strings.Contains(out.Err.Error(), "external Git filter") {
+					t.Errorf("checkout filter refusal = %v", out.Err)
 				}
 				requireWorktreeAbsent(t, repo, dir, key)
 			}
