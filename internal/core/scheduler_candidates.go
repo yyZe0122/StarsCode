@@ -209,7 +209,7 @@ func (c *Core) prepareCandidate(call *scheduledCall, q *profileCandidates, pick 
 	if node == nil {
 		base := rootCandidate{selection: pick.selection(q.template), profile: profile, template: &q.template,
 			limit: &current.selection.Permission, limits: limits, candidate: pick}
-		params := localipc.StartTurnParams{NoAntigravity: r.profileAccess.noAntigravity, MediaOutput: drawingAllowed}
+		params := localipc.StartTurnParams{PromptLanguage: r.promptLanguage, NoAntigravity: r.profileAccess.noAntigravity, MediaOutput: drawingAllowed}
 		if media := r.rootInputMedia; media != nil {
 			params.Attachments = &[1]localipc.MediaAttachment{{MediaID: media.MediaID}}
 		}
@@ -247,12 +247,14 @@ func (c *Core) prepareCandidate(call *scheduledCall, q *profileCandidates, pick 
 		}
 	}
 	selected := choice.binding.selection
-	rules, err := c.resolveProfileRules(node.Workspace, selected, choice.adapter.kind, profile.Ref, q.template.InitialPrompt)
+	rules, err := c.resolveProfileRules(r.promptLanguage, node.Workspace, selected, choice.adapter.kind, profile.Ref, q.template.InitialPrompt)
 	if err != nil {
 		return none, err
 	}
 	spec := driver.TurnSpec{Workspace: node.Workspace, Selection: selected, ModelID: choice.binding.modelID,
-		CompactModel: choice.evidence.Compact.Model, Effort: pick.effort(), Rules: rules,
+		PromptLanguage:  r.promptLanguage,
+		RequireApproval: choice.evidence.PermissionMode == "approval",
+		CompactModel:    choice.evidence.Compact.Model, Effort: pick.effort(), Rules: rules,
 		HostTools: choice.evidence.HostTools, Child: true}
 	return candidateAttempt{spec: spec, adapter: choice.adapter, binding: choice.binding, evidence: choice.evidence}, nil
 }
@@ -267,6 +269,7 @@ func (c *Core) openCandidate(call *scheduledCall, next *candidateAttempt) (err e
 		parent := t.state.childParent(ref.TaskID, adapter)
 		t.mu.Unlock()
 		parent.selection = next.spec.Selection
+		parent.requireApproval = next.spec.RequireApproval
 		next.spec.Directory = c.taskDirectory(call.ctx, r.snapshot, r.profileAccess, parent)
 	}
 	var w *workspace
@@ -337,6 +340,10 @@ func (c *Core) commitCandidate(call *scheduledCall, next *candidateAttempt) erro
 		return err
 	}
 	next.start = t.state.view.Seq
+	if call.parent == nil {
+		call.run.rootDirectory = next.spec.Directory
+	}
+	call.directory = next.spec.Directory
 	c.mu.Lock()
 	call.adapter, call.binding = next.adapter, next.binding
 	c.mu.Unlock()

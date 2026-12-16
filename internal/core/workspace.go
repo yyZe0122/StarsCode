@@ -335,6 +335,9 @@ func (c *Core) acquireTurnSnapshot(bound bool, check func(*providerconfig.Snapsh
 			}
 		}
 	}
+	if slices.ContainsFunc(snapshot.TaskRoles(), c.privateRoleLocked) {
+		return nil, localipc.CommandError("config_error")
+	}
 	// A cached version may have been admitted for a different session
 	// whose frozen compact target did not need the current slot.
 	if !bound && snapshot.CompactCredentialsMissing() {

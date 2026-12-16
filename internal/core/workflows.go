@@ -69,6 +69,14 @@ func (c *Core) WorkflowGet(ctx context.Context, p localipc.WorkflowGetParams) (l
 
 func (c *Core) WorkflowSave(ctx context.Context, p localipc.WorkflowSaveParams) (localipc.WorkflowWriteResult, error) {
 	return c.writeWorkflow(ctx, p.Workspace, p.Scope, func(store workflow.Store) (workflow.Receipt, error) {
+		// A model diagnostic can expose a node ID before the physical save.
+		withhold := c.shouldWithholdInput
+		if p.Scope == driver.ProjectScope {
+			withhold = store.PrivateName
+		}
+		if p.Workflow.ContainsID(withhold) {
+			return workflow.Receipt{}, workflow.ErrInvalid
+		}
 		if slices.ContainsFunc(p.Workflow.Nodes, func(n workflow.Node) bool { return n.Model != "" }) {
 			data, _, _, err := c.catalogSource("saved")
 			if err != nil {

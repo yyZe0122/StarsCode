@@ -34,13 +34,20 @@ func (s *treeState) checkOfficialStart(row startRecord, rule v2DriverRule) error
 	if selected.Driver == v2Antigravity {
 		_, model, _ := driver.SplitModelRef(selected.Model)
 		if row.OfficialScope == "" || row.Rules == nil || row.Rules.Bytes != 0 ||
-			row.hasWorkflowHeader() || row.WorkflowAttempt != nil || row.Handoff != nil ||
+			row.hasWorkflowHeader() || row.WorkflowAttempt != nil ||
 			strings.HasPrefix(model, "-") || strings.ContainsFunc(model, unicode.IsControl) ||
 			known && bound.agyConversationID == "" {
 			return errors.New("invalid Antigravity root binding or missing conversation")
 		}
 	}
 	return nil
+}
+
+func (s *treeState) bindConversation(selected driver.Selection, id string) {
+	key := identityOf(selected)
+	bound := s.rootBackends[key]
+	bound.agyConversationID = id
+	s.rootBackends[key] = bound
 }
 
 func (s *treeState) checkConversation(row finishRecord) error {

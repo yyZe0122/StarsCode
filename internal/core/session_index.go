@@ -20,8 +20,9 @@ type indexedWorkspace struct {
 
 type indexedSession struct {
 	session.TreeSummary
-	headSeq int64
-	input   *inputRecord
+	headSeq   int64
+	input     *inputRecord
+	workspace sessionWorkspace
 }
 
 // The key is derived from the verified directory identity, never its spelling.
@@ -67,6 +68,7 @@ func (c *Core) indexSessions(ctx context.Context, workspace string) ([]indexedSe
 	trees := make([]indexedSession, 0)
 	partial, err := c.scanSessionIndex(ctx, func(_ string, actual os.FileInfo, actualID string, tree indexedSession) {
 		if id == actualID && os.SameFile(info, actual) {
+			tree.workspace = sessionWorkspace{info, id}
 			trees = append(trees, tree)
 		}
 	})

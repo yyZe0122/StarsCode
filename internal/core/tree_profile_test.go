@@ -71,6 +71,7 @@ func TestTreeProfileStrictMetadata(t *testing.T) {
 	tree := session.NewID()
 	root, child := treeInputFixture(t, tree, 1)
 	p := treeProfileTemplate(agentprofile.Star, "")
+	p.ProfileID = "../star"
 	p.PermissionCeiling = []string{}
 	root.Selection.Mode, root.Selection.Permission = driver.Plan, 0
 	root.Profile, root.Rules = treeProfileRecords(t, p, root.Selection, "", "")
@@ -99,7 +100,7 @@ func TestTreeProfileStrictMetadata(t *testing.T) {
 		reject(`"profile":{`, `"profile":{"initial_prompt":"PRIVATE",`)
 		reject(`"scope":"global"`, `"scope":"project","\u0073cope":"global"`)
 		reject(`"scope":"global"`, `"scope":"repository"`)
-		reject(`"profile_id":"star"`, `"profile_id":"../star"`)
+		reject(`"profile_id":"../star"`, `"profile_id":"../star\u0000"`)
 		reject(`"revision":`, `"path":"PRIVATE","revision":`)
 		reject(`"role":"general","mode":`, `"role":null,"mode":`)
 		reject(`"permission_ceiling":0,`, "")
@@ -237,7 +238,7 @@ func TestTreeProfileFrozenRootAndHandoff(t *testing.T) {
 	}
 	confirm := func(target startRecord) startRecord {
 		h := handoffRecord{Source: s.rootBinding(), BaseSeq: s.view.Seq, Bytes: payload.Bytes(), SHA256: payload.SHA256()}
-		h.ConfirmationSHA256 = h.digest(target.InstanceID, tree, target.Workspace, target.WorkspaceID, driver.Selection(target.Selection))
+		h.ConfirmationSHA256 = h.digest(target.InstanceID, tree, target.Workspace, target.WorkspaceID, driver.Selection(target.Selection), target.PromptLanguage)
 		target.Handoff = &h
 		return target
 	}

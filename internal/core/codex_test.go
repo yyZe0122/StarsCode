@@ -107,6 +107,10 @@ type codexCase struct {
 }
 
 func (install coreFixtureInstall) scenario(t *testing.T, behavior, configFields string) *codexCase {
+	return install.codexScenario(t, behavior, configFields, false)
+}
+
+func (install coreFixtureInstall) codexScenario(t *testing.T, behavior, configFields string, approval bool) *codexCase {
 	t.Helper()
 	base, err := os.MkdirTemp(install.root, "case-")
 	if err != nil {
@@ -118,6 +122,7 @@ func (install coreFixtureInstall) scenario(t *testing.T, behavior, configFields 
 			t.Fatal(err)
 		}
 	}
+	f.setup.Approval = approval
 	f.writeConfig(t, install.path, configFields)
 	f.setBehavior(t, behavior)
 	f.log, err = session.OpenTreeLog(f.config)
@@ -127,10 +132,17 @@ func (install coreFixtureInstall) scenario(t *testing.T, behavior, configFields 
 	return f
 }
 
+func approvalField(approval bool) string {
+	if approval {
+		return `,"permission_mode":"approval"`
+	}
+	return ""
+}
+
 func (f *codexCase) writeConfig(t *testing.T, executable, fields string) {
 	t.Helper()
 	writeSelectionConfig(t, f.config, fmt.Sprintf(`{"model":"work/vendor/model","provider":{
-		"work":{"driver":"codex","executable":%q},"alt":{"driver":"codex","executable":%q}}%s}`, executable, executable, fields))
+		"work":{"driver":"codex","executable":%q%s},"alt":{"driver":"codex","executable":%q%s}}%s}`, executable, approvalField(f.setup.Approval), executable, approvalField(f.setup.Approval), fields))
 }
 
 func (f *codexCase) setBehavior(t *testing.T, behavior string) {
@@ -409,12 +421,12 @@ func TestCodexStartupAndAdmission(t *testing.T) {
 
 func TestCodexManagedApprovalPolicyUnion(t *testing.T) {
 	install := newCodexInstall(t)
-	for _, test := range []struct{ behavior, rejection string }{
-		{"approval-list-mixed", ""},
-		{"approval-list-empty", ""},
-		{"approval-list-granular", "managed requirements conflict"},
-		{"approval-list-other", "managed requirements conflict"},
-		{"approval-list-malformed", "invalid Codex granular approval policy"},
+	for _, test := range []struct{ behavior, code, rejection string }{
+		{"approval-list-mixed", "", ""},
+		{"approval-list-empty", "", ""},
+		{"approval-list-granular", "official_permission_unavailable", "official_permission_unavailable"},
+		{"approval-list-other", "official_permission_unavailable", "official_permission_unavailable"},
+		{"approval-list-malformed", "engine_error", "invalid Codex granular approval policy"},
 	} {
 		t.Run(test.behavior, func(t *testing.T) {
 			f := install.scenario(t, test.behavior, "")
@@ -427,7 +439,7 @@ func TestCodexManagedApprovalPolicyUnion(t *testing.T) {
 				f.finish(t, run, completed)
 				return
 			}
-			requireCode(t, err, "engine_error")
+			requireCode(t, err, localipc.CommandError(test.code))
 			methods := f.methods(t)
 			if !strings.Contains(err.Error(), test.rejection) || slices.Contains(methods, "thread/start") ||
 				countMethod(methods, "launch") != 1 || countMethod(methods, "eof") != 1 {
@@ -448,7 +460,7 @@ func countMethod(methods []string, method string) int {
 }
 
 func TestCodexIsolatedThreadBindingAndRestart(t *testing.T) {
-	f := newCodexInstall(t).scenario(t, "", "")
+	f := newCodexInstall(t).codexScenario(t, "", "", true)
 	t.Setenv("STARSCODE_FIXTURE_SECRET", "host-only-secret")
 	t.Setenv("OPENAI_API_KEY", "host-only-key")
 	c, _ := f.core(t, f.log, allowFixturePolicy)
@@ -535,7 +547,13 @@ func TestCodexIsolatedThreadBindingAndRestart(t *testing.T) {
 	c.bindInteractions = bind
 
 	persisted := filepath.Join(f.config, "platform", "v2", "auth", "codex", "work", ".fixture-thread")
-	for _, behavior := range []string{"wrong-id", "busy", "wrong-model", "wrong-cwd", "wrong-policy", "wide-network", "wide-roots", "wrong-root", "wide-tmp", "deleted"} {
+	for _, tc := range []struct{ behavior, code string }{
+		{"wrong-id", "engine_error"}, {"busy", "engine_error"}, {"wrong-model", "engine_error"}, {"wrong-cwd", "engine_error"},
+		{"wrong-policy", "official_permission_unavailable"}, {"wide-network", "official_permission_unavailable"},
+		{"wide-roots", "official_permission_unavailable"}, {"wrong-root", "official_permission_unavailable"},
+		{"wide-tmp", "official_permission_unavailable"}, {"deleted", "engine_error"},
+	} {
+		behavior := tc.behavior
 		t.Run(behavior, func(t *testing.T) {
 			f.setBehavior(t, behavior)
 			if behavior == "deleted" {
@@ -545,7 +563,7 @@ func TestCodexIsolatedThreadBindingAndRestart(t *testing.T) {
 			}
 			before := len(f.methods(t))
 			_, err := c.StartTurn(params)
-			requireCode(t, err, "engine_error")
+			requireCode(t, err, localipc.CommandError(tc.code))
 			methods := f.methods(t)[before:]
 			if countMethod(methods, "thread/resume") != 1 || countMethod(methods, "eof") != 1 ||
 				slices.Contains(methods, "thread/start") || slices.Contains(methods, "turn/start") {
@@ -676,7 +694,7 @@ func codexOutputs(t *testing.T, events []session.TreeEvent) map[string][]outputR
 	for _, row := range events {
 		if row.Type == driverOutput {
 			var output outputRecord
-			if err := json.Unmarshal(row.Payload, &output); err != nil {
+			if err := json.Unmarshal(expectedTreePayload(t, row), &output); err != nil {
 				t.Fatal(err)
 			}
 			out[output.RunID] = append(out[output.RunID], output)
@@ -723,6 +741,9 @@ func captureCodexRun(t *testing.T, listener *testListener, run localipc.StartTur
 			var output outputRecord
 			if err := json.Unmarshal(frame.Event.Payload, &output); err != nil {
 				t.Fatal(err)
+			}
+			if output.Shared != nil {
+				t.Fatal("private source evidence reached the subscriber")
 			}
 			out = append(out, output)
 		case runFinished:

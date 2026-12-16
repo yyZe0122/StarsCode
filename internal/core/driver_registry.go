@@ -42,6 +42,8 @@ type driverBinding struct {
 	selection                     driver.Selection
 	modelID                       string
 	effort                        string
+	permissionMode                string
+	acpMode                       string
 	protocol, address, authFields string
 	scope                         officialScope
 	profile                       *acpProfileRecord
@@ -191,14 +193,14 @@ func resolveOfficial(c *Core, snapshot *providerconfig.Snapshot, selected driver
 		return driverBinding{}, instance, err
 	}
 	var scope string
-	if instance.AuthMode() == "local" && (instance.Driver() == codex.ID || instance.ACPProfile() == providerconfig.KimiCodeACPProfile) {
+	if instance.AuthMode() == "local" && (instance.Driver() == codex.ID || instance.Driver() == acp.ID) {
 		scope, err = agentenv.OfficialScopeContext(c.life, instance, c.configDir, c.inspectionWorkspaces())
 	} else {
 		scope, err = agentenv.OfficialScope(instance)
 	}
 	selected.Provider = provider
 	return driverBinding{selection: selected, modelID: model, effort: instance.ModelEffort(model), scope: officialScope(scope),
-		protocol: instance.ACPProfile(), address: instance.AuthMode()}, instance, err
+		protocol: instance.ACPProfile(), address: instance.AuthMode(), permissionMode: instance.PermissionMode()}, instance, err
 }
 
 func prepareAntigravity(c *Core, snapshot *providerconfig.Snapshot, selected driver.Selection) (driverBinding, error) {
@@ -214,7 +216,7 @@ func prepareAntigravity(c *Core, snapshot *providerconfig.Snapshot, selected dri
 				return nil, driver.BindingMismatch
 			}
 		}
-		return antigravity.NewDriver(instance, c.configDir, !c.log.Persistent(), conversation, c.shouldWithholdInput), nil
+		return antigravity.NewDriver(instance, c.configDir, !c.log.Persistent(), string(binding.scope), conversation, c.shouldWithholdInput), nil
 	}
 	return binding, nil
 }
@@ -251,6 +253,7 @@ func prepareACP(c *Core, snapshot *providerconfig.Snapshot, selected driver.Sele
 		return driverBinding{}, fmt.Errorf("%w: provider[%q].acp_profile: ACP has no verified authentication directory mapping", providerconfig.ConfigError, instance.ID())
 	}
 	binding.profile = &acpProfileRecord{Name: profile.Name, Version: profile.Version}
+	binding.acpMode = instance.ACPMode()
 	binding.bind = func(_ *workspace, ref string, saved *rootBackend) (driver.Driver, error) {
 		if saved != nil && saved.acpProfile != *binding.profile {
 			return nil, driver.BindingMismatch

@@ -217,6 +217,17 @@ func TestRootViewHandoffFollowsCommittedDelivery(t *testing.T) {
 		synctest.Wait()
 		check(failing, failed, localipc.HandoffUnconfirmed, before.Selection)
 
+		// No receipt after RunTurn means the target may have received the
+		// input. Exercise each cancellation boundary on its own root.
+		nextSource := func() {
+			handoffWireError(t, callWire(t, peer, "retry", localipc.PrepareHandoff, to), "retry", string(driver.HandoffUnconfirmed))
+			run, call := openInteractionRoot(t, c, sourceDriver, localipc.StartTurnParams{Workspace: dir})
+			call.finish <- struct{}{}
+			synctest.Wait()
+			p.TreeID, to.TreeID = run.TreeID, run.TreeID
+			before = rootViewWire(t, peer, p)
+		}
+		nextSource()
 		cancelledBefore, _ := begin("before-receipt-cancel")
 		if err := c.CancelRun(localipc.RunParams(cancelledBefore)); err != nil {
 			t.Fatal(err)
@@ -224,6 +235,7 @@ func TestRootViewHandoffFollowsCommittedDelivery(t *testing.T) {
 		synctest.Wait()
 		check(cancelledBefore, cancelled, localipc.HandoffUnconfirmed, before.Selection)
 
+		nextSource()
 		switched, call := begin("applied-cancel")
 		target := handoffQueryRun(t, peer, switched).Target
 		if target.Driver != "target" || target.BackendRef == "" || target.BackendRef == before.Selection.BackendRef {

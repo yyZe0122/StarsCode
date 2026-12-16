@@ -24,6 +24,9 @@ type workflowOutputSource struct {
 
 func (o *workflowOutputSource) UnmarshalJSON(raw []byte) error {
 	var text, path json.RawMessage
+	if !driver.ValidJSONUnicode(raw) {
+		return workflow.ErrInvalid
+	}
 	if err := decodeRecordFields(raw, map[string]any{
 		"port_id": &o.port.PortID, "type_id": &o.port.TypeID, "modality": &o.port.Modality,
 	}, map[string]any{"text": &text, "path": &path}); err != nil {

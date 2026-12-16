@@ -12,6 +12,7 @@ import (
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
+	"github.com/yyZe0122/starscode/v2/internal/promptlang"
 	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
 )
 
@@ -87,7 +88,7 @@ func (r *rulesRecord) mentionsProfile() bool {
 	return false
 }
 
-func (r *rulesRecord) validate(driverID string, ref driver.ProfileRef, history v2DriverRules) error {
+func (r *rulesRecord) validate(driverID string, ref driver.ProfileRef, lang promptlang.Language, history v2DriverRules) error {
 	if r.Sources == nil || r.Overrides == nil || !ruleHashPattern.MatchString(r.SHA256) {
 		return errors.New("invalid committed rules summary")
 	}
@@ -121,7 +122,7 @@ func (r *rulesRecord) validate(driverID string, ref driver.ProfileRef, history v
 		previous = to
 		lastOverride[override.Name] = override.To
 	}
-	remaining, wrapping := driver.MaxRuleRunes, len(providerconfig.AgentsPreamble)
+	remaining, wrapping := driver.MaxRuleRunes, len(providerconfig.RulesPreamble(lang, r.Sources))
 	truncated := false
 	for _, source := range slices.Backward(r.Sources) {
 		if source.KeptRunes != min(remaining, source.MergedRunes) {
@@ -131,9 +132,6 @@ func (r *rulesRecord) validate(driverID string, ref driver.ProfileRef, history v
 		truncated = truncated || source.KeptRunes < source.MergedRunes
 		if source.KeptRunes > 0 {
 			wrapping += len("\n\n### \n") + len(source.Level)
-			if source.Level == driver.ProfileRules {
-				wrapping += len(providerconfig.ProfilePreambleSuffix)
-			}
 		}
 	}
 	kept := driver.MaxRuleRunes - remaining
@@ -157,7 +155,7 @@ func (r *rulesRecord) validate(driverID string, ref driver.ProfileRef, history v
 func validRuleSource(source driver.RuleSource, ref driver.ProfileRef) bool {
 	if source.Level == driver.ProfileRules {
 		return ref.Valid() && source.ProfileRef != nil && *source.ProfileRef == ref &&
-			source.File == "profile-"+ref.ProfileID+".json"
+			source.File == driver.ProfileFileName(ref.ProfileID)
 	}
 	if source.ProfileRef != nil {
 		return false
@@ -180,7 +178,7 @@ func (s *treeState) checkRootRules(row startRecord, history v2DriverRules) error
 	if row.Selection.Driver == "" {
 		return errors.New("committed root rules require a selection")
 	}
-	return row.Rules.validate(row.Selection.Driver, row.Profile.Ref, history)
+	return row.Rules.validate(row.Selection.Driver, row.Profile.Ref, row.PromptLanguage, history)
 }
 
 func (s *treeState) nativeTaskStart(e driver.Event) bool {
@@ -195,13 +193,13 @@ func (s *treeState) checkTaskRules(row outputRecord, history v2DriverRules) erro
 		if row.Rules == nil {
 			return fmt.Errorf("missing committed %s child rules", history[driverID].name)
 		}
-		return row.Rules.validate(driverID, s.nodes[row.Event.TaskID].profile.Ref, history)
+		return row.Rules.validate(driverID, s.nodes[row.Event.TaskID].profile.Ref, s.promptLanguage, history)
 	}
 	if s.nativeTaskStart(row.Event) && s.recordedRules {
 		if row.Rules == nil {
 			return errors.New("missing committed native task rules")
 		}
-		return row.Rules.validate(driver.NativeID, s.nodes[row.Event.TaskID].profile.Ref, history)
+		return row.Rules.validate(driver.NativeID, s.nodes[row.Event.TaskID].profile.Ref, s.promptLanguage, history)
 	}
 	if row.Rules != nil {
 		return errors.New("unexpected committed task rules")
@@ -216,9 +214,12 @@ func (s *treeState) checkRulesReceipt(row rulesReceiptRecord) error {
 	if s.schedulerVersion != 0 && (s.calls[row.TaskID].state != running || s.cancelledScope(row.TaskID)) {
 		return errors.New("rules receipt requires a running task")
 	}
+	if a := s.handoffs[row.RunID]; row.TaskID == s.view.TreeID && a.record.Action == "replace" && a.product == nil {
+		return driver.InvalidHandoff
+	}
 	selected := s.calls[row.TaskID].selection
-	if s.rootBackends[identityOf(selected)].acpProfile.Name == v2KimiProfile {
-		return errors.New("kimi-code cannot acknowledge nonempty system rules")
+	if s.rootBackends[identityOf(selected)].acpProfile.Name != "" {
+		return errors.New("named ACP profiles cannot acknowledge nonempty system rules")
 	}
 	method := driver.NativeSystemPrompt
 	if selected.Driver != "" && selected.Driver != driver.NativeID {
@@ -261,7 +262,7 @@ func (s *treeState) rulesReady(taskID string) bool {
 			}
 			if taskID == s.view.TreeID {
 				bound := s.rootBackends[identityOf(s.calls[taskID].selection)]
-				if bound.acpProfile.Name == v2KimiProfile && !bound.ruleFree {
+				if bound.acpProfile.Name != "" && !bound.ruleFree {
 					return false
 				}
 			}

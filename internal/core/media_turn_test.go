@@ -139,8 +139,13 @@ func TestMediaTurnHandoff(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitTaskLease(t, c, first)
-	to := localipc.PrepareHandoffParams{Workspace: dir, TreeID: first.TreeID, Driver: "target", Model: "test/model"}
+	to := localipc.PrepareHandoffParams{Workspace: dir, TreeID: first.TreeID, Driver: "target", Model: "test/model", PromptLanguage: "zh"}
 	var prepared localipc.PrepareHandoffResult
+	english := to
+	english.PromptLanguage = ""
+	if preview, err := c.PrepareHandoff(english); err != nil || !strings.HasPrefix(preview.Body, "Original image not transferred.\n") {
+		t.Fatal("missing default English notice", err)
+	}
 	for _, body := range []*string{nil, new("edited")} {
 		to.Body = body
 		prepared, err = c.PrepareHandoff(to)
@@ -229,6 +234,7 @@ func TestMediaTurnWorkflowSeed(t *testing.T) {
 	star.OutputModalities, planet.InputModalities = []string{"image"}, []string{"image"}
 	save := workflowForCore(t, config, star, planet)
 	port := []workflow.Port{{PortID: "pic", TypeID: "photo", Modality: "image"}}
+	save.Workflow.Nodes[1].Model = "test/text"
 	save.Workflow.Nodes[1].Outputs, save.Workflow.Nodes[2].Inputs = port, port
 	save.Workflow.Edges = append(save.Workflow.Edges, workflow.Edge{
 		EdgeID: "photo", Kind: workflow.Artifact, From: "star", To: "planet", OutputPort: "pic", InputPort: "pic",

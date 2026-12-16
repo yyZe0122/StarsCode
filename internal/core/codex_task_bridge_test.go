@@ -19,13 +19,14 @@ import (
 )
 
 func TestCodexHostSerialQueueAndBufferedNotifications(t *testing.T) {
-	first := fixtureTask(`42`, `{"prompt":"first","independent":true}`)
+	first := fixtureTask(`42`, `{"prompt":"first","kind":"explore","independent":true}`)
 	first.Fault = "null-namespace"
-	second := fixtureTask(`"42"`, `{"prompt":"second","independent":true}`)
+	second := fixtureTask(`"42"`, `{"prompt":"second","kind":"explore","independent":true}`)
 	second.CallID = "item-second"
 	f := newCodexTaskFixture(t, map[string]codexfixture.HostTurn{"queue": {
 		Calls: []codexfixture.HostCall{first, second}, Behavior: "interleave", Tokens: 17, Text: "ordered parent text",
 	}})
+	f.setup.Approval = true
 	provider := worktreeProvider(t, func(w http.ResponseWriter, _ *http.Request, _ selectionWireRequest, input string, last providerapi.Message) {
 		if input == "first" && last.Role == providerapi.RoleUser {
 			writeSelectionReply(w, "", worktreeTool("ask_user", "gate", `{"question":"release first child"}`))
@@ -156,6 +157,7 @@ func TestCodexHostRejectsMalformedAndUnownedCalls(t *testing.T) {
 				turn.Behavior = mode
 			}
 			f := newCodexTaskFixture(t, map[string]codexfixture.HostTurn{"reject": turn})
+			f.setup.Approval = mode == "duplicate-rpc-queued"
 			var nativeCalls atomic.Int32
 			provider := worktreeProvider(t, func(_ http.ResponseWriter, r *http.Request, _ selectionWireRequest, input string, _ providerapi.Message) {
 				nativeCalls.Add(1)

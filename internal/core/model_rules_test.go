@@ -10,6 +10,7 @@ import (
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
+	"github.com/yyZe0122/starscode/v2/internal/promptlang"
 	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
 )
 
@@ -57,6 +58,17 @@ func TestModelRuleIPCPreviewConflictAndReceipt(t *testing.T) {
 		t.Fatalf("preview: %+v", before)
 	}
 	change := localipc.ModelRuleSaveParams{Draft: draft, PreviewRevision: before.PreviewRevision}
+	draft.PromptLanguage = promptlang.ZH
+	change.Draft = draft
+	if got := privateReply("changedLanguage", localipc.ModelRuleSave, change); got != (localipc.Error{RequestID: "changedLanguage", Code: "config_conflict"}) {
+		t.Fatalf("old preview accepted in another language: %#v", got)
+	}
+	localized := preview("localized")
+	if localized.ExpectedRevision != before.ExpectedRevision || localized.PreviewRevision == before.PreviewRevision ||
+		localized.SHA256 == before.SHA256 || localized.Sources[1].File != before.Sources[1].File {
+		t.Fatalf("wrong language scope for preview: %+v", localized)
+	}
+	change.PreviewRevision = localized.PreviewRevision
 	if err := os.WriteFile(filepath.Join(home, providerconfig.AgentsFilename), []byte("updated "+secret), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -84,8 +96,8 @@ func TestModelRuleIPCPreviewConflictAndReceipt(t *testing.T) {
 	} else {
 		requireCode(t, err, "config_conflict")
 	}
-	actual, err := providerconfig.ResolveRulesWithProfile(home, workspace, driver.Selection{Model: target.Model, Provider: "router", Driver: driver.NativeID, Role: "reviewer"}, ref, profile.Profile.InitialPrompt, nil)
-	if err != nil || actual.SHA256() != after.SHA256 {
+	actual, err := providerconfig.ResolveRulesFor(promptlang.ZH, home, workspace, driver.Selection{Model: target.Model, Provider: "router", Driver: driver.NativeID, Role: "reviewer"}, &ref, profile.Profile.InitialPrompt, nil)
+	if err != nil || actual.SHA256() != after.SHA256 || len(actual.Text) != after.Bytes {
 		t.Fatalf("next invocation diverged: %v", err)
 	}
 	target.Scope = driver.GlobalScope
@@ -140,5 +152,22 @@ func TestModelRuleScopeAndUnsupportedDriver(t *testing.T) {
 	requireCode(t, err, "permission_unsupported")
 	if _, err := os.Stat(filepath.Join(home, "agents")); !os.IsNotExist(err) {
 		t.Fatalf("unsupported write: %v", err)
+	}
+	draft.Text, draft.PromptLanguage = "", promptlang.EN
+	empty, err := c.ModelRulePreview(draft)
+	if err != nil || empty.Preview.Blocked || empty.Preview.SHA256 != emptyRuleHash {
+		t.Fatalf("empty preview: %+v, %v", empty, err)
+	}
+	draft.PromptLanguage = promptlang.ZH
+	zh, err := c.ModelRulePreview(draft)
+	if err != nil || zh.Preview.Blocked || zh.Preview.SHA256 != emptyRuleHash || zh.Preview.PreviewRevision == empty.Preview.PreviewRevision {
+		t.Fatalf("language change with empty rules: %+v, %v", zh, err)
+	}
+	_, err = c.ModelRuleSave(localipc.ModelRuleSaveParams{Draft: draft, PreviewRevision: empty.Preview.PreviewRevision})
+	requireCode(t, err, "config_conflict")
+	writeCoreRule(t, home, providerconfig.AgentsFilename, "<!-- starscode:defaults -->\n")
+	blocked, err := c.ModelRulePreview(draft)
+	if err != nil || !blocked.Preview.Blocked || blocked.Preview.Bytes == 0 {
+		t.Fatalf("driver accepted nonempty defaults: %+v, %v", blocked, err)
 	}
 }

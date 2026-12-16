@@ -177,6 +177,7 @@ func TestCodexHostIsolatedNativeChildAndInheritedRefusals(t *testing.T) {
 
 func TestCodexHostUnboundAndCompetingResumes(t *testing.T) {
 	f := newCodexTaskFixture(t, map[string]codexfixture.HostTurn{"bound": {Behavior: "approval"}})
+	f.setup.Approval = true
 	firstGate, release := make(chan struct{}), make(chan struct{})
 	unblock := sync.OnceFunc(func() { close(release) })
 	checkGate := make(chan chan struct{}, 1)
@@ -202,14 +203,14 @@ func TestCodexHostUnboundAndCompetingResumes(t *testing.T) {
 		case input == "misbound" && last.Role == providerapi.RoleUser:
 			writeSelectionReply(w, "", worktreeTask("resume", fmt.Sprintf(`{"prompt":"wrong binding","task_id":%q}`, *bound.Load())))
 		case input == "misbound":
-			if !strings.Contains(last.Content, "incompatible thread binding") {
+			if !strings.Contains(last.Content, "task_start_failed") {
 				t.Errorf("wrong official thread was not rejected: %q", last.Content)
 			}
 			writeSelectionReply(w, "rejected")
 		case last.Role == providerapi.RoleUser:
 			writeSelectionReply(w, "", worktreeTask("unbound", fmt.Sprintf(`{"prompt":"refused","task_id":%q}`, *target.Load())))
 		case last.ToolCallID == "unbound":
-			if !strings.Contains(last.Content, "binding_mismatch") {
+			if !strings.Contains(last.Content, string(driver.TaskNotResumable)) {
 				t.Errorf("unconfirmed official thread reached resume: %q", last.Content)
 			}
 			writeSelectionReply(w, "", worktreeTask("bound", `{"prompt":"bound","model":"work/vendor/model"}`))

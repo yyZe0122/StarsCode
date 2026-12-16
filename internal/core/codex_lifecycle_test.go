@@ -12,7 +12,6 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
-	"testing/synctest"
 	"time"
 
 	"github.com/yyZe0122/starscode/v2/internal/core/testdata/codexfixture"
@@ -40,7 +39,7 @@ func TestCodexServerRequestsAndTerminalStates(t *testing.T) {
 		{"overlong", failed, "exceeds 1 MiB", "", false},
 	} {
 		t.Run(test.behavior, func(t *testing.T) {
-			f := install.scenario(t, test.behavior, "")
+			f := install.codexScenario(t, test.behavior, "", strings.HasSuffix(test.behavior, "-approval"))
 			c, _ := f.core(t, f.log, allowFixturePolicy)
 			run := f.start(t, c, f.params())
 			finish := f.finish(t, run, test.state)
@@ -76,7 +75,7 @@ func TestCodexRejectedRequestSurvivesLateCancellation(t *testing.T) {
 	install := newCodexInstall(t)
 	for _, trigger := range []string{"CancelRun", "Core.Close"} {
 		t.Run(trigger, func(t *testing.T) {
-			f := install.scenario(t, "approval-hold-exit", "")
+			f := install.codexScenario(t, "approval-hold-exit", "", true)
 			c, _ := f.core(t, f.log, allowFixturePolicy)
 			run := f.start(t, c, f.params())
 			f.awaitMethod(t, "server-reply")
@@ -253,58 +252,60 @@ func TestCodexPolicyWaitIsBoundedByStartupAndClose(t *testing.T) {
 	install := newCodexInstall(t)
 	for _, trigger := range []string{"startup deadline", "Core.Close"} {
 		t.Run(trigger, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				f := install.scenario(t, "", "")
-				f.write(t, "requirements.toml", "cli_auth_credentials_store = 'file'")
-				resolving := make(chan time.Time, 1)
-				release := make(chan struct{})
-				defer close(release)
-				c, _ := f.core(t, f.log, func(ctx context.Context) error {
-					return agentenv.CheckCodexPolicyFile(ctx, func() (string, error) {
-						deadline, _ := ctx.Deadline()
-						resolving <- deadline
-						<-release
-						return filepath.Join(f.work, "requirements.toml"), nil
-					})
+			// The version probe launches a real child. A synthetic clock can
+			// expire its cleanup deadline before the OS reports process exit.
+			f := install.scenario(t, "", "")
+			f.write(t, "requirements.toml", "cli_auth_credentials_store = 'file'")
+			resolving := make(chan time.Time, 1)
+			release := make(chan struct{})
+			defer close(release)
+			c, _ := f.core(t, f.log, func(ctx context.Context) error {
+				return agentenv.CheckCodexPolicyFile(ctx, func() (string, error) {
+					deadline, _ := ctx.Deadline()
+					resolving <- deadline
+					<-release
+					return filepath.Join(f.work, "requirements.toml"), nil
 				})
-				started := make(chan error, 1)
-				go func() {
-					_, err := c.StartTurn(f.params())
-					started <- err
-				}()
-				var deadline time.Time
-				select {
-				case deadline = <-resolving:
-					if deadline.IsZero() {
-						t.Fatal("policy source did not receive the shared startup deadline")
-					}
-				case <-time.After(8 * time.Second):
-					t.Fatal("Codex never reached the blocked policy source")
-				}
-				code, cause := localipc.CommandError("engine_error"), context.DeadlineExceeded
-				if trigger == "Core.Close" {
-					code, cause = errClosing, nil
-					deadline = time.Now().Add(closeGrace)
-					if err := c.Close(); err != nil {
-						t.Fatal(err)
-					}
-				}
-				select {
-				case err := <-started:
-					requireCode(t, err, code)
-					if cause != nil && !errors.Is(err, cause) {
-						t.Fatalf("startup returned %v, want %v", err, cause)
-					}
-					if time.Now().After(deadline.Add(500 * time.Millisecond)) {
-						t.Fatal("policy check returned after its startup or shutdown cutoff")
-					}
-				case <-time.After(time.Until(deadline.Add(500 * time.Millisecond))):
-					t.Fatal("StartTurn waited for the blocked policy source")
-				}
-				if methods := f.methods(t); !slices.Equal(methods, []string{"version"}) {
-					t.Fatalf("blocked preflight reached app-server: %v", methods)
-				}
 			})
+			started := make(chan error, 1)
+			go func() {
+				_, err := c.StartTurn(f.params())
+				started <- err
+			}()
+			var deadline time.Time
+			select {
+			case deadline = <-resolving:
+				if deadline.IsZero() {
+					t.Fatal("policy source did not receive the shared startup deadline")
+				}
+			case err := <-started:
+				t.Fatalf("StartTurn returned before checking policy: %v (fixture trace %v)", err, f.methods(t))
+			case <-time.After(8 * time.Second):
+				t.Fatal("Codex never reached the blocked policy source")
+			}
+			code, cause := localipc.CommandError("engine_error"), context.DeadlineExceeded
+			if trigger == "Core.Close" {
+				code, cause = errClosing, nil
+				deadline = time.Now().Add(closeGrace)
+				if err := c.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			select {
+			case err := <-started:
+				requireCode(t, err, code)
+				if cause != nil && !errors.Is(err, cause) {
+					t.Fatalf("startup returned %v, want %v", err, cause)
+				}
+				if time.Now().After(deadline.Add(500 * time.Millisecond)) {
+					t.Fatal("policy check returned after its startup or shutdown cutoff")
+				}
+			case <-time.After(time.Until(deadline.Add(500 * time.Millisecond))):
+				t.Fatal("StartTurn waited for the blocked policy source")
+			}
+			if methods := f.methods(t); !slices.Equal(methods, []string{"version"}) {
+				t.Fatalf("blocked preflight reached app-server: %v", methods)
+			}
 		})
 	}
 }

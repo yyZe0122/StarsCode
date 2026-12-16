@@ -85,16 +85,19 @@ func TestMediaCapabilitiesWorkflowSelection(t *testing.T) {
 	if err != nil || len(check.Nodes) != 3 || check.Nodes[1].Reason != "parent_call_required" || check.Nodes[2].State != "allowed" || c.snapshot != nil {
 		t.Fatalf("seed required model media or preflight pinned a snapshot: %+v, %v", check, err)
 	}
-	wf := workflowTurn{ref: ref}
-	root, err := c.chooseWorkflowRoot(dir, &wf)
-	if err != nil || root.spec.Selection.Model != "r/text" || root.template == nil {
+	wf := workflowTurn{ref: ref, mainModel: "r/text"}
+	roots, err := c.chooseWorkflowRoot(dir, &wf, "zh")
+	if err != nil || len(roots) != 1 || roots[0].spec.Selection.Model != "r/text" || roots[0].template == nil {
 		t.Fatalf("seed did not freeze: %v", err)
+	}
+	if roots[0].spec.PromptLanguage != "zh" {
+		t.Fatal("workflow admission lost the launch language")
 	}
 	if _, _, err := c.workflowSnapshots.Read(ref, wf.digest); err != nil {
 		t.Fatal(err)
 	}
 	n, _ := wf.graph.Node("planet")
-	parent := childParent{selection: root.spec.Selection, adapter: root.adapter, limits: root.limits, workflow: true, workflowModel: "r/text"}
+	parent := childParent{selection: roots[0].spec.Selection, adapter: roots[0].adapter, limits: roots[0].limits, workflow: true, workflowModel: "r/text"}
 	override := NodeSpec{Selection: driver.Selection{Model: "chat/m"}}
 	child, err := c.prepareChild(c.snapshot, parent, override, taskNode{}, "", &planet)
 	if err != nil {

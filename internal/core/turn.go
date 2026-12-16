@@ -2,7 +2,9 @@ package core
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"slices"
@@ -14,8 +16,10 @@ import (
 	"github.com/yyZe0122/starscode/v2/internal/agentprofile"
 	"github.com/yyZe0122/starscode/v2/internal/diagnostics"
 	"github.com/yyZe0122/starscode/v2/internal/driver"
+	"github.com/yyZe0122/starscode/v2/internal/driver/codex"
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
 	"github.com/yyZe0122/starscode/v2/internal/platform/proctree"
+	"github.com/yyZe0122/starscode/v2/internal/promptlang"
 	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
 	"github.com/yyZe0122/starscode/v2/internal/session"
 	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
@@ -23,6 +27,7 @@ import (
 
 type turn struct {
 	id               string
+	promptLanguage   promptlang.Language
 	tree             *turnTree
 	workspace        string
 	workspaceID      string
@@ -31,10 +36,16 @@ type turn struct {
 	snapshot         *providerconfig.Snapshot
 	profileAccess    profileAccess
 	rootCandidates   *profileCandidates
+	rootDirectory    driver.TaskDirectory
 	root             *scheduledCall // protected by Core.mu
+	progress         bool
+	material         *importMaterial
 	calls            map[string]*scheduledCall
 	cancellations    []*scheduledCall
 	workflowProfiles map[driver.ProfileRef]agentprofile.ProfileV1 // immutable during this run
+	steerReady       chan struct{}
+	steerInputs      map[string]liveSteer // protected by the tree lock
+	steered          bool
 	rootInputMedia   *providerapi.MediaRef
 	rootMedia        []providerapi.MediaRef // authorized replay and input for this root only
 }
@@ -43,7 +54,11 @@ func (c *Core) StartTurn(params localipc.StartTurnParams) (localipc.StartTurnRes
 	return c.startTurn(params, nil)
 }
 
-func (c *Core) startTurn(params localipc.StartTurnParams, wf *workflowTurn) (_ localipc.StartTurnResult, resultErr error) {
+func (c *Core) startTurn(params localipc.StartTurnParams, wf *workflowTurn) (localipc.StartTurnResult, error) {
+	return c.startTurnWithSteers(params, wf, nil)
+}
+
+func (c *Core) startTurnWithSteers(params localipc.StartTurnParams, wf *workflowTurn, next *steerContinuation) (_ localipc.StartTurnResult, resultErr error) {
 	var noRun localipc.StartTurnResult
 	if !c.beginActivity() {
 		c.recordTurnDiagnostic(diagnostics.TurnStart, nil, diagnostics.Cancelled)
@@ -64,6 +79,9 @@ func (c *Core) startTurn(params localipc.StartTurnParams, wf *workflowTurn) (_ l
 		(params.Attachments == nil && strings.TrimSpace(params.Input) == "") {
 		return noRun, localipc.CommandError("invalid_input")
 	}
+	if params.Attachments != nil && len(params.Attachments) != 1 {
+		return noRun, localipc.CommandError("invalid_input")
+	}
 	if err := params.ValidateTimeout(); err != nil {
 		return noRun, commandError("invalid_timeout", err)
 	}
@@ -75,7 +93,12 @@ func (c *Core) startTurn(params localipc.StartTurnParams, wf *workflowTurn) (_ l
 		if params.SessionID == nil || !h.Confirmed || params.Attachments != nil {
 			return noRun, selectionFailure(driver.InvalidHandoff)
 		}
-		confirmed, err := driver.NewHandoff(h.Body)
+		if h.Context == nil && (h.Action != "" || h.ConfirmNew) || h.Context != nil &&
+			(h.Context.InputBytes != len(params.Input) || h.Context.InputSHA256 != fmt.Sprintf("%x", sha256.Sum256([]byte(params.Input))) ||
+				h.Action == "" || (h.Action == "replace") != h.ConfirmNew) {
+			return noRun, selectionFailure(driver.InvalidHandoff)
+		}
+		confirmed, err := driver.NewHandoffFor(params.PromptLanguage, h.Body)
 		if err != nil {
 			return noRun, selectionFailure(err)
 		}
@@ -87,25 +110,26 @@ func (c *Core) startTurn(params localipc.StartTurnParams, wf *workflowTurn) (_ l
 	}
 
 	var (
-		w          *workspace
-		snapshot   *providerconfig.Snapshot
-		binding    sessionBinding
-		t          *turnTree
-		treeID     string
-		handle     driver.Handle
-		reclaim    *proctree.CleanupError
-		adapter    driverAdapter
-		selection  driver.Selection
-		rules      rulesRecord
-		limits     treeLimits
-		budget     budgetRecord
-		handoff    *handoffRecord
-		acpProfile *acpProfileRecord
-		scope      officialScope
-		profile    profileRecord
-		candidates *profileCandidates
-		media      rootMediaAdmission
-		accepted   bool
+		w             *workspace
+		snapshot      *providerconfig.Snapshot
+		binding       sessionBinding
+		t             *turnTree
+		treeID        string
+		handle        driver.Handle
+		reclaim       *proctree.CleanupError
+		adapter       driverAdapter
+		selection     driver.Selection
+		rules         rulesRecord
+		limits        treeLimits
+		budget        budgetRecord
+		handoff       *handoffRecord
+		acpProfile    *acpProfileRecord
+		scope         officialScope
+		profile       profileRecord
+		candidates    *profileCandidates
+		rootDirectory driver.TaskDirectory
+		media         rootMediaAdmission
+		accepted      bool
 	)
 	var closeCtx context.Context = c.cutoff
 	var stopClose context.CancelFunc
@@ -124,7 +148,11 @@ func (c *Core) startTurn(params localipc.StartTurnParams, wf *workflowTurn) (_ l
 		if t != nil {
 			if r != nil && !accepted {
 				t.mu.Lock()
-				t.lease.Store(nil)
+				if next != nil {
+					t.lease.Store(next.owner)
+				} else {
+					t.lease.Store(nil)
+				}
 				t.mu.Unlock()
 			}
 			c.releaseTree(t)
@@ -139,21 +167,38 @@ func (c *Core) startTurn(params localipc.StartTurnParams, wf *workflowTurn) (_ l
 		}
 	}()
 	if fresh {
-		var choice rootChoice
+		var roots []rootChoice
 		if wf != nil {
-			choice, err = c.chooseWorkflowRoot(path, wf)
+			roots, err = c.chooseWorkflowRoot(path, wf, params.PromptLanguage)
 		} else {
-			choice, err = c.chooseRoot(params, path, driver.Selection{}, nil, treeLimits{}, false)
+			roots, err = c.chooseRoot(params, path, driver.Selection{}, nil, treeLimits{}, false)
 		}
 		if err != nil {
 			return noRun, err
 		}
-		snapshot = choice.snapshot
-		candidates = choice.candidates
-		binding = choice.evidence
-		if err := media.prepare(c, id, nil, choice, params, wf); err != nil {
+		snapshot = roots[0].snapshot
+		roots, err = media.prepareFresh(c, id, roots, params, wf)
+		if err != nil {
 			return noRun, err
 		}
+		choice := roots[0]
+		if len(roots) > 1 {
+			if !workspaceMatches(path, info, id) {
+				return noRun, workspaceChanged(path)
+			}
+			choice, err = c.routeStar(roots, params, media.ref)
+			if err != nil {
+				return noRun, err
+			}
+			if !workspaceMatches(path, info, id) {
+				return noRun, workspaceChanged(path)
+			}
+		}
+		if wf != nil {
+			wf.models = choice.planets
+		}
+		candidates = choice.candidates
+		binding = choice.evidence
 		selection = choice.spec.Selection
 		adapter = choice.adapter
 		rules = rulesRecord(choice.spec.Rules.Summary())
@@ -174,6 +219,7 @@ func (c *Core) startTurn(params localipc.StartTurnParams, wf *workflowTurn) (_ l
 			return noRun, selectionFailure(err)
 		}
 		c.setRootDirectory(&choice, turnProfileAccess(params), id, 1)
+		rootDirectory = choice.spec.Directory
 		if c.life.Err() != nil {
 			return noRun, errClosing
 		}
@@ -198,7 +244,11 @@ func (c *Core) startTurn(params localipc.StartTurnParams, wf *workflowTurn) (_ l
 		}
 	}
 	t = c.tree(treeID)
-	r, err = c.claimTurn(t, fresh, path, info, id, wf)
+	var reserved *turn
+	if next != nil {
+		reserved = next.owner
+	}
+	r, err = c.claimTurn(t, fresh, path, info, id, wf, reserved, params.PromptLanguage)
 	if err != nil {
 		return noRun, err
 	}
@@ -207,6 +257,9 @@ func (c *Core) startTurn(params localipc.StartTurnParams, wf *workflowTurn) (_ l
 	if !fresh {
 		state := t.state
 		checkedSeq = state.view.Seq
+		if payload == nil && state.sharedWithdrawn(state.selection) {
+			return noRun, errContextWithdrawn
+		}
 		if wf != nil && wf.previousRunID != "" {
 			wf.admissionOnly = true
 		}
@@ -260,20 +313,31 @@ func (c *Core) startTurn(params localipc.StartTurnParams, wf *workflowTurn) (_ l
 		var choice rootChoice
 		var saved *rootBackend
 		if payload != nil {
-			if params.Handoff.BaseSeq != state.view.Seq || !strings.HasPrefix(params.Handoff.Body, state.handoffMediaNotice()) ||
+			if params.Handoff.BaseSeq != state.view.Seq || !strings.HasPrefix(params.Handoff.Body, state.handoffMediaNotice(params.PromptLanguage)) ||
 				c.shouldWithholdInput(params.Handoff.Body) {
 				return noRun, selectionFailure(driver.InvalidHandoff)
 			}
-			choice, err = c.chooseHandoff(snapshot, state, params)
+			h := params.Handoff
+			prepared, err := c.buildHandoff(t, snapshot, params, h.Context, &h.Body, false)
 			if err != nil {
 				return noRun, err
 			}
-			record := c.prepareHandoffRecord(state, choice.spec.Selection, *payload).forBinding(choice.binding.scope, choice.evidence)
-			if record.ConfirmationSHA256 != params.Handoff.ConfirmationSHA256 {
+			choice, handoff = prepared.choice, &prepared.record
+			if handoff.Action != h.Action || handoff.ConfirmationSHA256 != h.ConfirmationSHA256 || prepared.body != h.Body {
 				return noRun, selectionFailure(driver.InvalidHandoff)
 			}
-			handoff = &record
+			if prepared.material != nil {
+				r.material = prepared.material
+				payload = nil
+			}
+			if handoff.Action == "resume" {
+				previous = driver.Selection(handoff.Previous.Selection)
+				saved = new(state.rootBackends[identityOf(previous)])
+			}
 		} else {
+			if state.sharedWithdrawn(previous) {
+				return noRun, errContextWithdrawn
+			}
 			previousAdapter, known := c.drivers.lookup(previous.Driver)
 			if !known {
 				return noRun, selectionFailure(driver.UnknownDriver)
@@ -287,7 +351,7 @@ func (c *Core) startTurn(params localipc.StartTurnParams, wf *workflowTurn) (_ l
 				previous.Permission = bound.permission
 			}
 			if wf != nil {
-				choice, err = c.resumeWorkflowRoot(snapshot, state, previous, wf)
+				choice, err = c.resumeWorkflowRoot(snapshot, state, previous, wf, r.promptLanguage)
 			} else {
 				choice, err = c.chooseExistingRoot(snapshot, state, params, previous, limits, false)
 			}
@@ -299,6 +363,13 @@ func (c *Core) startTurn(params localipc.StartTurnParams, wf *workflowTurn) (_ l
 		acpProfile = choice.binding.profile
 		scope = choice.binding.scope
 		binding = choice.evidence
+		// Compare queued steering against the effective drawing permission for this history.
+		if wf == nil && saved != nil && binding.Drawing.Active && slices.ContainsFunc(state.rootMedia(previous), providerapi.MediaRef.IsVideo) {
+			binding.Drawing.Active = false
+		}
+		if next != nil && (!state.sameSteerBinding(choice.spec.Selection, binding) || !state.steerCredentials(next.owner.snapshot, snapshot)) {
+			return noRun, errConnectionChanged
+		}
 		if saved != nil && (saved.scope != scope || previous.Model == choice.spec.Selection.Model && !saved.binding.same(binding)) {
 			return noRun, errConnectionChanged
 		}
@@ -307,38 +378,68 @@ func (c *Core) startTurn(params localipc.StartTurnParams, wf *workflowTurn) (_ l
 		if err := state.checkTreeFit(limits); err != nil {
 			return noRun, selectionFailure(err)
 		}
-		if err := media.prepare(c, id, state, choice, params, wf); err != nil {
-			return noRun, err
-		}
-		selection = choice.spec.Selection
-		if handoff != nil && adapter.kind == nativeDriver {
-			w, err = c.workspace(state.workspace, info, id, snapshot)
-			if errors.Is(err, errInvalidWorkspace) {
-				return noRun, errWorkspaceMismatch
-			}
-			if err != nil {
+		if wf == nil {
+			if err := media.prepareResume(c, id, state, choice, params); err != nil {
 				return noRun, err
 			}
-			choice.spec.Workspace = w.path
 		}
-		backend, err := choice.binding.bind(w, selection.BackendRef, saved)
-		if err != nil {
-			return noRun, selectionFailure(err)
-		}
-		if acpProfile != nil && saved != nil && !saved.ruleFree {
-			return noRun, selectionFailure(driver.RulesError)
-		}
+		selection = choice.spec.Selection
 		c.setRootDirectory(&choice, turnProfileAccess(params), state.workspaceID, len(state.nodes))
-		if c.life.Err() != nil {
+		rootDirectory = choice.spec.Directory
+		head := state.view.Seq
+		// The lease reserves this admission. Driver startup and the Native
+		// workspace factory may block and must not hold the tree lock.
+		t.mu.Unlock()
+		err = func() error {
+			defer t.mu.Lock()
+			if handoff != nil && adapter.kind == nativeDriver {
+				w, err = c.workspace(r.workspace, info, id, snapshot)
+				if errors.Is(err, errInvalidWorkspace) {
+					return errWorkspaceMismatch
+				}
+				if err != nil {
+					return err
+				}
+				choice.spec.Workspace = w.path
+			}
+			backend, err := choice.binding.bind(w, selection.BackendRef, saved)
+			if err != nil {
+				return selectionFailure(err)
+			}
+			if acpProfile != nil && saved != nil && !saved.ruleFree {
+				return selectionFailure(driver.RulesError)
+			}
+			if c.life.Err() != nil {
+				return errClosing
+			}
+			if saved == nil {
+				handle, err = backend.Open(c.life, choice.spec)
+			} else {
+				choice.spec.PriorUsage = saved.usage
+				choice.spec.PriorToolsSHA256 = saved.toolsSHA256
+				choice.spec.RegistrationLanguage = saved.registrationLanguage
+				handle, err = backend.Resume(c.life, previous.BackendRef, choice.spec)
+			}
+			return err
+		}()
+		if t.problem != nil {
+			return noRun, t.problem
+		}
+		if t.lease.Load() != r || c.life.Err() != nil {
 			return noRun, errClosing
 		}
-		if handoff != nil {
-			handle, err = backend.Open(c.life, choice.spec)
-		} else {
-			choice.spec.PriorUsage = saved.usage
-			handle, err = backend.Resume(c.life, previous.BackendRef, choice.spec)
+		state, syncErr := c.syncTree(c.life, t, nil)
+		if syncErr != nil {
+			return noRun, syncErr
+		}
+		if state.view.Seq != head || state.active != "" {
+			return noRun, errHeadConflict
 		}
 		if err != nil {
+			if choice.spec.ResumeHandoff != nil && errors.Is(err, driver.HandoffResumeUnverified) &&
+				!errors.Is(err, driver.HandoffUnconfirmed) && !officialPermissionUnavailable(err) {
+				t.unverified = handoff
+			}
 			reclaim = c.driverStartCleanup(handle, adapter.id, err)
 			if wf != nil && wf.admissionOnly {
 				wf.admissionOnly = handle == nil && reclaim == nil && workflowLaunchRejected(adapter.id, err)
@@ -349,7 +450,7 @@ func (c *Core) startTurn(params localipc.StartTurnParams, wf *workflowTurn) (_ l
 			wf.admissionOnly = false
 		}
 		selection.BackendRef = handle.Ref()
-		if handoff != nil {
+		if saved == nil {
 			if !adapter.validRef(selection.BackendRef) || state.backendRefUsed("", selection, scope) {
 				return noRun, selectionFailure(driver.BindingMismatch)
 			}
@@ -358,9 +459,14 @@ func (c *Core) startTurn(params localipc.StartTurnParams, wf *workflowTurn) (_ l
 		}
 		rules = rulesRecord(choice.spec.Rules.Summary())
 	}
-	input, err := c.admissionInput(r, treeID, params.Input)
-	if err != nil {
-		return noRun, err
+	var input *inputRecord
+	if next != nil && next.withheld {
+		input = &inputRecord{Kind: inputUser, State: inputWithheld}
+	} else {
+		input, err = c.admissionInput(r, treeID, params.Input)
+		if err != nil {
+			return noRun, err
+		}
 	}
 	if !workspaceMatches(path, info, id) || (w != nil && !workspaceMatches(w.path, info, id)) {
 		if w != nil {
@@ -374,16 +480,23 @@ func (c *Core) startTurn(params localipc.StartTurnParams, wf *workflowTurn) (_ l
 	if !adapter.validRef(selection.BackendRef) {
 		return noRun, c.driverFailure(errors.New("driver returned an invalid backend reference"))
 	}
+	if wf == nil && media.ref != nil && media.ref.IsVideo() {
+		binding.Drawing.Active = false
+	}
 	started := startRecord{
 		RunID: r.id, InstanceID: c.instance, Workspace: r.workspace, WorkspaceID: r.workspaceID,
-		Selection: selectionRecord(selection), Profile: profile, Handoff: handoff, Rules: &rules, Limits: &limits, Budget: &budget, SchedulerVersion: schedulerVersion,
+		PromptLanguage: r.promptLanguage,
+		Selection:      selectionRecord(selection), Profile: profile, Handoff: handoff, Rules: &rules, Limits: &limits, Budget: &budget, SchedulerVersion: schedulerVersion,
 		WorktreeVersion: worktreeVersion, InteractionVersion: interactionVersion, ACPProfile: acpProfile,
 		InputVersion: inputVersion, Input: input, Media: media.ref, OfficialScope: scope, Binding: binding,
 		CandidateCount: candidates.count(),
 	}
-	if wf == nil && binding.Drawing.Active && (media.ref != nil && media.ref.IsVideo() ||
-		slices.ContainsFunc(t.state.rootMedia(selection), providerapi.MediaRef.IsVideo)) {
-		started.Binding.Drawing.Active = false
+	r.progress = wf == nil && profile == (profileRecord{}) && (selection.Driver == driver.NativeID || selection.Driver == codex.ID)
+	if r.progress && selection.Driver == codex.ID && (fresh || handoff != nil && handoff.Action != "resume") {
+		started.CodexToolsSHA256 = codex.ToolsSHA256(binding.registeredTools(selection), r.promptLanguage)
+	}
+	if next != nil {
+		started.SteeredFrom = &next.source
 	}
 	executionInput := params.Input
 	if wf != nil {
@@ -441,6 +554,7 @@ func (c *Core) startTurn(params localipc.StartTurnParams, wf *workflowTurn) (_ l
 	}
 	r.engine, r.snapshot = w, snapshot
 	r.rootCandidates = candidates
+	r.rootDirectory = rootDirectory
 	r.profileAccess = turnProfileAccess(params)
 	if wf != nil {
 		r.profileAccess = wf.access
@@ -449,6 +563,7 @@ func (c *Core) startTurn(params localipc.StartTurnParams, wf *workflowTurn) (_ l
 		r.rootInputMedia = started.Media
 		r.rootMedia = t.state.rootMedia(selection)
 	}
+	r.configureSteering(started)
 	accepted = true
 	c.recordTurnDiagnostic(diagnostics.TurnStart, r, diagnostics.OK)
 	c.startScheduled(r, t.state.view.Seq, at, budget, handle, executionInput, adapter, payload)
@@ -486,11 +601,11 @@ func (c *Core) driverFailure(err error) error {
 }
 
 func (c *Core) claim(t *turnTree, fresh bool, path string, info os.FileInfo, id string) (*turn, error) {
-	return c.claimTurn(t, fresh, path, info, id, nil)
+	return c.claimTurn(t, fresh, path, info, id, nil, nil, "")
 }
 
-func (c *Core) claimTurn(t *turnTree, fresh bool, path string, info os.FileInfo, id string, wf *workflowTurn) (*turn, error) {
-	if current := t.lease.Load(); !fresh && current != nil {
+func (c *Core) claimTurn(t *turnTree, fresh bool, path string, info os.FileInfo, id string, wf *workflowTurn, reserved *turn, lang promptlang.Language) (*turn, error) {
+	if current := t.lease.Load(); !fresh && current != nil && current != reserved {
 		// A competing request must see the lease even when its owner is
 		// still holding the tree lock to commit an event.
 		if current.workspaceID != id || !workspaceMatches(current.workspace, info, id) {
@@ -516,7 +631,7 @@ func (c *Core) claimTurn(t *turnTree, fresh bool, path string, info os.FileInfo,
 		if state.workspaceID != id || !workspaceMatches(state.workspace, info, id) {
 			return nil, errWorkspaceMismatch
 		}
-		if t.lease.Load() != nil {
+		if t.lease.Load() != reserved || reserved != nil && (state.lastRun != reserved.id || state.instance != c.instance) {
 			return nil, errRunBusy
 		}
 		if state.rootEvidence().Identity == "" {
@@ -530,7 +645,7 @@ func (c *Core) claimTurn(t *turnTree, fresh bool, path string, info os.FileInfo,
 		}
 		path = state.workspace
 	}
-	r := &turn{id: session.NewID(), tree: t, workspace: path, workspaceID: id}
+	r := &turn{id: session.NewID(), tree: t, workspace: path, workspaceID: id, promptLanguage: lang}
 	t.lease.Store(r)
 	return r, nil
 }

@@ -85,6 +85,8 @@ type childParent struct {
 	workflowModel string
 	rulesReady    bool
 	limitedSteps  bool
+	// Effective policy for this call, including ancestor restrictions.
+	requireApproval bool
 }
 
 func (s *treeState) childParent(id string, adapter driverAdapter) childParent {
@@ -93,7 +95,8 @@ func (s *treeState) childParent(id string, adapter driverAdapter) childParent {
 		workspace: s.workspace, workspaceID: s.workspaceID,
 		selection: call.selection, adapter: adapter, limits: s.limits, depth: node.depth, nodes: len(s.nodes),
 		isolated: node.worktreeOwner != "", rulesReady: adapter.kind != officialDriver || s.rulesReady(id),
-		limitedSteps: call.budget.LimitedSteps, workflow: s.workflow != nil, workflowModel: s.firstRoot.Model,
+		requireApproval: call.requireApproval,
+		limitedSteps:    call.budget.LimitedSteps, workflow: s.workflow != nil, workflowModel: s.firstRoot.Model,
 	}
 }
 
@@ -116,12 +119,29 @@ func (c *Core) prepareChild(snapshot *providerconfig.Snapshot, parent childParen
 	if parent.adapter.kind == officialDriver && !parent.rulesReady {
 		return childChoice{}, fmt.Errorf("%s task admission requires confirmed per-turn rules", parent.adapter.name)
 	}
-	return c.planChild(snapshot, parent, req, first, id, profile)
+	return c.planChild(c.life, snapshot, parent, req, first, id, profile)
 }
 
 // An advisory directory is prepared before official initialization can
 // acknowledge the rules. Only prepareChild may authorize an actual request.
-func (c *Core) planChild(snapshot *providerconfig.Snapshot, parent childParent, req NodeSpec, first taskNode, id string, profile *agentprofile.ProfileV1) (childChoice, error) {
+func (c *Core) planChild(ctx context.Context, snapshot *providerconfig.Snapshot, parent childParent, req NodeSpec, first taskNode, id string, profile *agentprofile.ProfileV1) (childChoice, error) {
+	if !parent.workflow && req.TaskID == "" && profile != nil && profile.Binding.Slot == agentprofile.DefaultSlot &&
+		parent.candidate == nil && req.Selection.Model == "" {
+		// Omission accepts the first legal preference, just as in preflight.
+		// This only examines local options before a single admission.
+		var choice childChoice
+		_, err := c.preflightPlanetCandidate(ctx, snapshot, parent.workspace, *profile, parent.selection.Model, "", func(pick *profileCandidate) error {
+			parent.candidate = pick
+			var err error
+			choice, err = c.planSelectedChild(ctx, snapshot, parent, req, first, id, profile)
+			return err
+		})
+		return choice, err
+	}
+	return c.planSelectedChild(ctx, snapshot, parent, req, first, id, profile)
+}
+
+func (c *Core) planSelectedChild(ctx context.Context, snapshot *providerconfig.Snapshot, parent childParent, req NodeSpec, first taskNode, id string, profile *agentprofile.ProfileV1) (childChoice, error) {
 	var none childChoice
 	resume := req.TaskID != ""
 	isolate := req.Worktree != nil && *req.Worktree
@@ -132,9 +152,12 @@ func (c *Core) planChild(snapshot *providerconfig.Snapshot, parent childParent, 
 		if req.Worktree != nil {
 			return none, driver.WorktreeBindingMismatch
 		}
-		if req.Selection.Role != "" || req.Selection.Model != "" {
+		if req.Selection.Role != "" || req.Selection.Model != "" && profile.Binding.Slot != agentprofile.DefaultSlot {
 			return none, driver.BindingMismatch
 		}
+	}
+	if resume && profile != nil && req.Selection.Model != "" {
+		return none, driver.BindingMismatch
 	}
 	if resume {
 		if err := c.verifySession(snapshot, first.selection, first.binding); err != nil {
@@ -152,9 +175,9 @@ func (c *Core) planChild(snapshot *providerconfig.Snapshot, parent childParent, 
 		if resume {
 			pick = first.binding.Candidate
 		} else if pick == nil {
-			parentModel, override := parent.selection.Model, ""
+			parentModel, override := parent.selection.Model, requested.Model
 			if parent.workflow {
-				parentModel, override = parent.workflowModel, requested.Model
+				parentModel = parent.workflowModel
 			}
 			var q *profileCandidates
 			var err error
@@ -169,7 +192,7 @@ func (c *Core) planChild(snapshot *providerconfig.Snapshot, parent childParent, 
 		if !pick.matches(*profile) {
 			return none, errStorage
 		}
-		selected, err := childProfileSelection(*profile, requested, parent, first.selection, pick)
+		selected, err := childProfileSelection(*profile, requested, first.selection, pick)
 		if err != nil {
 			return none, err
 		}
@@ -191,9 +214,17 @@ func (c *Core) planChild(snapshot *providerconfig.Snapshot, parent childParent, 
 			return none, err
 		}
 	}
+	if !resume && !parent.workflow && profile != nil && requested.Model != "" {
+		if err := c.checkPlanetTarget(ctx, snapshot, parent.workspace, selected); err != nil {
+			return none, err
+		}
+	}
 	binding, err := adapter.prepare(c, snapshot, selected)
 	if err != nil {
 		return none, err
+	}
+	if adapter.kind == officialDriver && (parent.requireApproval || first.binding.PermissionMode == "approval") {
+		binding.permissionMode = "approval"
 	}
 	if resume {
 		if first.scope != binding.scope {
@@ -306,6 +337,11 @@ func (c *Core) childPolicy(snapshot *providerconfig.Snapshot, parent childParent
 	if err != nil {
 		return none, err
 	}
+	// Native has no per-operation approval bridge. Read-only tasks remain
+	// eligible, but a writable Native child would bypass the parent's policy.
+	if parent.requireApproval && adapter.kind == nativeDriver && selected.Permission&driver.MutatingEffects != 0 {
+		return none, driver.PermissionUnsupported
+	}
 	if isolate && !resume {
 		if !c.log.Persistent() {
 			return none, driver.WorktreeRequiresHost
@@ -320,10 +356,7 @@ func (c *Core) childPolicy(snapshot *providerconfig.Snapshot, parent childParent
 	return childPlan{selection: selected, adapter: adapter, mode: mode}, nil
 }
 
-func childProfileSelection(p agentprofile.ProfileV1, requested driver.Selection, parent childParent, first driver.Selection, pick *profileCandidate) (driver.Selection, error) {
-	if parent.workflow && first.Driver != "" && requested.Model != "" {
-		return driver.Selection{}, driver.BindingMismatch
-	}
+func childProfileSelection(p agentprofile.ProfileV1, requested, first driver.Selection, pick *profileCandidate) (driver.Selection, error) {
 	selected := pick.selection(p)
 	if first.Driver != "" {
 		if !sameTaskBinding(first, selected) {

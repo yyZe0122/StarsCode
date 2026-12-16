@@ -2,6 +2,7 @@ package core
 
 import (
 	"errors"
+	"slices"
 	"strings"
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
@@ -83,8 +84,8 @@ func workflowProfileRecord(p workflow.ExecutionProfile) profileRecord {
 	return profileRecord{p.Ref, p.Kind, p.Role, p.Mode, p.PermissionCeiling, p.Worktree}
 }
 
-// Pin every resolved planet in graph order, including those that will
-// not run until a later supervisor turn.
+// Pin launch choices in graph order. A first automatic assignment or a
+// human amendment can replace one entry before its task is bound.
 type workflowPlanetModel struct {
 	NodeID  string         `json:"node_id"`
 	Driver  string         `json:"driver"`
@@ -114,10 +115,54 @@ func (s *treeState) checkPlanetBinding(id string, selected driver.Selection, b s
 	return errConnectionChanged
 }
 
+func (s *treeState) replacePlanetModel(m workflowPlanetModel) {
+	s.workflowModels = slices.Clone(s.workflowModels)
+	for i, original := range s.workflowModels {
+		if original.NodeID == m.NodeID {
+			s.workflowModels[i] = m
+			return
+		}
+	}
+}
+
+// The admission already owns the connection and selected candidate. Keep
+// only the same private subset as a launch choice in the workflow projection.
+func (row taskAdmissionRecord) planetModel() workflowPlanetModel {
+	return workflowPlanetModel{
+		NodeID: row.WorkflowAttempt.NodeID, Driver: row.Selection.Driver, Model: row.Selection.Model,
+		Binding: sessionBinding{Identity: row.Binding.Identity, AuthFields: row.Binding.AuthFields, Candidate: row.Binding.Candidate},
+	}
+}
+
+func (s *treeState) checkStepBinding(n workflow.Node, row taskAdmissionRecord) error {
+	if row.WorkflowModel != nil {
+		m := row.planetModel()
+		prior := s.planetCandidate(n.NodeID)
+		if row.Op != "create" || row.Source != hostTask || row.Binding.Identity == "" ||
+			!canAssignPlanet(s.workflow, n) || prior == nil || prior.Source != "default" ||
+			*row.WorkflowModel != m.Model || !validPlanetModelRef(m.Model, row.Selection.Role) || !m.validCandidate("default") {
+			return driver.BindingMismatch
+		}
+		// A new target has its own identity. Naming the original model
+		// never authorizes a new connection or a different effort for it.
+		if m.Model != prior.selected().Model {
+			return nil
+		}
+	}
+	if row.Binding.Identity != "" && s.checkPlanetBinding(n.NodeID, driver.Selection(row.Selection), row.Binding) != nil {
+		return driver.BindingMismatch
+	}
+	want := s.workflowPlanetSpec(n, "").Selection
+	if want.Model != "" && want.Model != row.Selection.Model || want.Driver != "" && want.Driver != row.Selection.Driver {
+		return driver.BindingMismatch
+	}
+	return nil
+}
+
 func (m workflowPlanetModel) validCandidate(source string) bool {
 	pick := m.Binding.Candidate
 	return publishedV2DriverRules[m.Driver].canBeChild && m.Binding.ConfigEffects == 0 && m.Binding.Compact == (compactBinding{}) &&
-		m.Binding.Effort == nil && m.Binding.TurnEffort == "" && !m.Binding.ExplicitEffort &&
+		m.Binding.Effort == nil && m.Binding.TurnEffort == "" && !m.Binding.ExplicitEffort && m.Binding.PermissionMode == "" && m.Binding.ACPModeSHA256 == "" &&
 		m.Binding.HostTools == (driver.HostTools{}) && m.Binding.Drawing == (drawingBinding{}) &&
 		pick.validate(true, driver.Selection{Driver: m.Driver, Model: m.Model}) == nil && pick.Source == source
 }
@@ -204,6 +249,9 @@ func (s *treeState) projectWorkflowStart(seq int64, row startRecord) (*workflow.
 	if row.WorkflowControl != nil {
 		return r.StartControlled(seq, row.RunID, a.Attempt, *row.WorkflowControl)
 	}
+	if s.workflow != nil && row.PromptLanguage != s.promptLanguage {
+		return nil, errors.New("automatic workflow continuation changed prompt language")
+	}
 	return r.Start(seq, row.RunID, a.Attempt)
 }
 
@@ -243,7 +291,7 @@ func (s *treeState) projectWorkflow(seq int64, record any) (*workflow.Runtime, e
 		return s.projectWorkflowStart(seq, row)
 	case taskAdmissionRecord:
 		a := row.WorkflowAttempt
-		if r == nil && a == nil {
+		if r == nil && a == nil && row.WorkflowModel == nil {
 			return nil, nil
 		}
 		root := workflowCallRecord{s.view.TreeID, row.RunID, row.ParentID, row.ParentSeq}
@@ -252,12 +300,8 @@ func (s *treeState) projectWorkflow(seq int64, record any) (*workflow.Runtime, e
 			return nil, errors.New("invalid workflow child admission")
 		}
 		node, _ := r.Graph.Node(a.NodeID)
-		if row.Binding.Identity != "" && s.checkPlanetBinding(a.NodeID, driver.Selection(row.Selection), row.Binding) != nil {
-			return nil, driver.BindingMismatch
-		}
-		want := s.workflowPlanetSpec(node, "").Selection
-		if want.Model != "" && want.Model != row.Selection.Model || want.Driver != "" && want.Driver != row.Selection.Driver {
-			return nil, driver.BindingMismatch
+		if err := s.checkStepBinding(node, row); err != nil {
+			return nil, err
 		}
 		if err := s.checkWorkflowInputMedia(a.Inputs, row.Media); err != nil {
 			return nil, err

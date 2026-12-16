@@ -19,7 +19,10 @@ import (
 // of Core's typed projection. All remaining public bytes must match.
 func expectedTreePayload(t *testing.T, row session.TreeEvent) json.RawMessage {
 	t.Helper()
-	if row.Type != runStarted && row.Type != taskAdmitted {
+	if row.Type == backendProgress || row.Type == contextChanged {
+		return json.RawMessage(`{}`)
+	}
+	if row.Type != runStarted && row.Type != taskAdmitted && row.Type != driverOutput {
 		return row.Payload
 	}
 	var fields map[string]json.RawMessage
@@ -27,7 +30,7 @@ func expectedTreePayload(t *testing.T, row session.TreeEvent) json.RawMessage {
 		t.Fatal(err)
 	}
 	payload := row.Payload
-	for _, name := range []string{"official_scope", "session_binding", "candidate_count"} {
+	for _, name := range []string{"prompt_language", "official_scope", "session_binding", "candidate_count", "codex_tools_sha256", "shared"} {
 		if value := fields[name]; value != nil {
 			before, after, found := bytes.Cut(payload, []byte(`,"`+name+`":`+string(value)))
 			if !found {
@@ -79,6 +82,7 @@ func treeInputFixture(t *testing.T, treeID string, seq int64) (startRecord, task
 
 func TestTreeInputStrictFields(t *testing.T) {
 	root, child := treeInputFixture(t, session.NewID(), 1)
+	root.PromptLanguage = "zh"
 	for typ, record := range map[string]any{runStarted: root, taskAdmitted: child} {
 		raw, err := json.Marshal(record)
 		if err != nil {
@@ -119,6 +123,9 @@ func TestTreeInputStrictFields(t *testing.T) {
 			}
 		}
 		if typ == runStarted {
+			for _, value := range []string{`""`, "null", "0", `"system"`, `"zh-CN"`, `"en","prompt_language":"zh"`} {
+				reject(`"prompt_language":"zh"`, `"prompt_language":`+value)
+			}
 			for _, value := range []string{"0", "2", "-1", "null", "1.0", `"1"`, `1,"input_version":1`} {
 				reject(`"input_version":1`, `"input_version":`+value)
 			}
@@ -236,6 +243,7 @@ func TestTreeInputAdmissionChecks(t *testing.T) {
 func TestTreeInputCommitAndReplay(t *testing.T) {
 	treeID := session.NewID()
 	root, child := treeInputFixture(t, treeID, 3)
+	root.PromptLanguage = "zh"
 	text := "SENSITIVE-中文" + strings.Repeat("<\n", session.MaxTreeInputBytes/2-10)
 	prompt := strings.Repeat("界", session.MaxTreeInputBytes/3)
 	body, err := session.NewTreeInput(treeID, root.RunID, treeID, 3, text)
@@ -277,6 +285,7 @@ func TestTreeInputCommitAndReplay(t *testing.T) {
 	}
 	old := rootViewRecordedStart(t, root.Workspace, treeID)
 	old.Selection = root.Selection
+	old.PromptLanguage = "en" // Also redact a start with no other private fields.
 	commit(runStarted, old)
 	commit(runFinished, finishRecord{RunID: old.RunID, State: completed})
 	warm, live := startRootViewReader(t, t.TempDir(), log, hook.confirm)
@@ -309,8 +318,8 @@ func TestTreeInputCommitAndReplay(t *testing.T) {
 		var got *inputRecord
 		switch r := record.(type) {
 		case startRecord:
-			if r.InputVersion != 1 {
-				t.Fatal("missing root input version")
+			if r.InputVersion != 1 || r.PromptLanguage != root.PromptLanguage {
+				t.Fatal("missing private root version or prompt language")
 			}
 			got = r.Input
 		case taskAdmissionRecord:

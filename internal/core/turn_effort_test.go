@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
 	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
 )
@@ -213,6 +214,12 @@ func TestTurnEffortHandoffDigestAndDelivery(t *testing.T) {
 		view := rootViewWire(t, peer, p)
 		if i == 0 && view.Effort != "medium" || i == 1 && view.Effort != "high" {
 			t.Fatal("wrong effort across delivery boundary")
+		}
+		if i == 0 {
+			handoffWireError(t, callWire(t, peer, "uncertain", localipc.PrepareHandoff, to), "uncertain", string(driver.HandoffUnconfirmed))
+			source = handoffStart(t, peer, "other-source", f.nativeParams("second source", nil))
+			handoffFinish(t, c, l, source, completed)
+			p.TreeID, to.TreeID = source.TreeID, source.TreeID
 		}
 	}
 	if err := c.Close(); err != nil {

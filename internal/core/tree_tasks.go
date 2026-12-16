@@ -57,6 +57,7 @@ type taskAdmissionRecord struct {
 	WorktreeMode    string                 `json:"worktree_mode,omitempty"`
 	Worktree        *worktreeBinding       `json:"worktree,omitempty"`
 	WorkflowAttempt *workflowAttemptRecord `json:"workflow_attempt,omitempty"`
+	WorkflowModel   *string                `json:"workflow_model,omitempty"`
 	Media           *providerapi.MediaRef  `json:"media,omitempty"`
 	Input           *inputRecord           `json:"input,omitempty"`
 }
@@ -73,6 +74,7 @@ func (r *taskAdmissionRecord) UnmarshalJSON(raw []byte) error {
 		"session_binding":  &r.Binding,
 		"candidate_count":  &count,
 		"workflow_attempt": &r.WorkflowAttempt,
+		"workflow_model":   &r.WorkflowModel,
 		"media":            &r.Media,
 		"first_deadline":   &r.FirstDeadline, "worktree_mode": &r.WorktreeMode, "worktree": &r.Worktree, "input": &r.Input,
 	})
@@ -104,6 +106,7 @@ type taskNode struct {
 }
 
 type taskCall struct {
+	requireApproval bool
 	seq             int64
 	parentSeq       int64
 	state           string
@@ -246,6 +249,10 @@ func (s *treeState) checkAdmission(row taskAdmissionRecord, history v2DriverRule
 	}
 	if err := row.Binding.validateAdmission(next, false); err != nil {
 		return err
+	}
+	if (s.calls[row.ParentID].requireApproval || first.binding.PermissionMode == "approval") &&
+		!row.Binding.honorsApproval(next) {
+		return driver.PermissionEscalation
 	}
 	if row.OfficialScope != "" && (!rule.official || !ruleHashPattern.MatchString(string(row.OfficialScope))) ||
 		exists && row.OfficialScope != first.scope {
@@ -416,27 +423,26 @@ func (c *Core) admitLocked(t *turnTree, r *turn, parent ParentRef, work driver.T
 		}
 	}
 	caller := s.childParent(parent.TaskID, owner.adapter)
-	// Skip the directory's projected step check. Live admission checks the
-	// driver below, after permissions and the actual ancestor budgets.
-	caller.limitedSteps = false
-	if planet != nil {
-		caller.candidate = s.planetCandidate(planet.node.NodeID)
-		if caller.candidate == nil {
-			return none, errStorage
-		}
+	// Automatic preferences must skip a driver incompatible with the
+	// parent step limit. The live ancestor budgets are sampled again below.
+	automatic := planet == nil && op == "create" && profile != nil && profile.Binding.Slot == agentprofile.DefaultSlot
+	if !automatic {
+		caller.limitedSteps = false
 	}
-	choice, err := c.prepareChild(snapshot, caller, req, first, id, profile)
+	var choice childChoice
+	if planet != nil {
+		choice, err = c.preparePlanetStep(callCtx, r, caller, req, id, profile, planet.node, planet.model)
+	} else {
+		choice, err = c.prepareChild(snapshot, caller, req, first, id, profile)
+	}
 	if err != nil {
 		return none, selectionFailure(err)
 	}
+	if automatic && !owner.directory.AutoModel(ref) {
+		return none, selectionFailure(driver.PermissionUnsupported)
+	}
 	adapter, selected := choice.adapter, choice.binding.selection
 	if planet != nil {
-		if err := s.checkPlanetBinding(planet.node.NodeID, selected, choice.evidence); err != nil {
-			return none, err
-		}
-		if err := c.checkWorkflowMedia(snapshot, selected, profile, planet.node); err != nil {
-			return none, selectionFailure(err)
-		}
 		if owner.adapter.kind == nativeDriver && adapter.kind == nativeDriver && work.RunWorkflow == nil {
 			// A separate Native segment would reset the supervisor's step meter.
 			return none, selectionFailure(driver.InvalidSelection)
@@ -530,6 +536,9 @@ func (c *Core) admitLocked(t *turnTree, r *turn, parent ParentRef, work driver.T
 	if planet != nil {
 		call := ParentRef{TreeID: t.id, RunID: r.id, TaskID: id, Seq: s.view.Seq + 1}
 		row.WorkflowAttempt = recordWorkflowAttempt(call, planet.attempt)
+		if planet.model != "" {
+			row.WorkflowModel = &planet.model
+		}
 		row.Media = planet.media
 	}
 	if err := c.commitWithConfirmation(owner.ctx, owner.cleanup, t, taskAdmitted, row); err != nil {
@@ -683,7 +692,10 @@ func (c *Core) chooseChild(snapshot *providerconfig.Snapshot, adapter driverAdap
 	if official {
 		selected.BackendRef = ""
 		if req.TaskID != "" {
-			if !first.started || !adapter.validRef(first.selection.BackendRef) {
+			if !first.started {
+				return driver.Selection{}, driver.TaskNotResumable
+			}
+			if !adapter.validRef(first.selection.BackendRef) {
 				return driver.Selection{}, driver.BindingMismatch
 			}
 			if selected.Permission != first.selection.Permission {

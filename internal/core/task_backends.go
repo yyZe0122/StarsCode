@@ -13,12 +13,14 @@ func (c *Core) runBoundChild(child childDispatch, node *AdmittedNode, work drive
 	call := child.call
 	selected, adapter := node.Selection, call.adapter
 	official := adapter.kind == officialDriver
-	rules, err := c.resolveProfileRules(node.Workspace, selected, adapter.kind, child.profileRef, child.initialPrompt)
+	rules, err := c.resolveProfileRules(call.run.promptLanguage, node.Workspace, selected, adapter.kind, child.profileRef, child.initialPrompt)
 	if err != nil {
 		return "", nil, err
 	}
 	spec := driver.TurnSpec{Workspace: node.Workspace, Selection: selected, ModelID: call.binding.modelID, Rules: rules, Effort: node.Effort,
-		Child: true, WorkflowPlanet: opts.WorkflowPlanet, Directory: opts.Tasks.Directory}
+		PromptLanguage:  opts.PromptLanguage,
+		RequireApproval: call.binding.permissionMode == "approval",
+		Child:           true, WorkflowPlanet: opts.WorkflowPlanet, Directory: opts.Tasks.Directory}
 	t := call.run.tree
 	t.mu.Lock()
 	binding := t.state.nodes[node.TaskID]

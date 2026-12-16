@@ -36,8 +36,8 @@ func TestCodexApprovalYieldsAndWaitsForSlotWithClocks(t *testing.T) {
 			if mode == "revoked" {
 				behavior = "approval-revoked"
 			}
-			f := install.scenario(t, behavior, `,"chat":{"max_duration":"2200ms","task":{"max_concurrency":1}}`)
-			other := install.scenario(t, "hold", "")
+			f := install.codexScenario(t, behavior, `,"chat":{"max_duration":"2200ms","task":{"max_concurrency":1}}`, true)
+			other := install.codexScenario(t, "hold", "", true)
 			other.config, other.log = f.config, f.log
 			other.setBehavior(t, "hold")
 			c, l := f.core(t, f.log, allowFixturePolicy)
@@ -130,7 +130,7 @@ func TestCodexWaitingApprovalCancellationAndBackendFailure(t *testing.T) {
 		{"file target drift", "approval-file-drift", failed, "changed its approval targets", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f := install.scenario(t, tc.behavior, "")
+			f := install.codexScenario(t, tc.behavior, "", true)
 			var listener net.Listener
 			if tc.descendants {
 				var err error
@@ -205,7 +205,7 @@ func TestCodexCancelsInteractionAppendWhileReading(t *testing.T) {
 		{"close", "approval-hold", cancelled, "context canceled"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			f := install.scenario(t, test.behavior, "")
+			f := install.codexScenario(t, test.behavior, "", true)
 			enter := make(chan struct{})
 			log := logHook{TreeLog: f.log, append: func(ctx context.Context, id string, seq int64, kind string, payload json.RawMessage) (session.TreeEvent, error) {
 				if kind == interactionRequested {

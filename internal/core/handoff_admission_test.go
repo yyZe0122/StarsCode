@@ -58,7 +58,7 @@ func TestHandoffConfirmationAuthorizesOneTurnAtOneHead(t *testing.T) {
 		bad.Body = &invalid
 		handoffWireError(t, callWire(t, peer, "invalid-body", localipc.PrepareHandoff, bad), "invalid-body", "invalid_handoff")
 	}
-	reject("8k-plus-one", "invalid_handoff", func(p *localipc.StartTurnParams) { p.Handoff.Body = maxHandoffBody() + "<" })
+	reject("5mib-plus-one", "invalid_handoff", func(p *localipc.StartTurnParams) { p.Handoff.Body = maxHandoffBody() + "<" })
 	writeCoreRule(t, f.work, ".starscode/AGENTS.md", "<!-- starscode:end -->")
 	rulesReply := handoffWireError(t, callWire(t, detailPeer, "rules-error", "start_turn", params), "rules-error", "rules_error")
 	if err := os.RemoveAll(filepath.Join(f.work, ".starscode")); err != nil {

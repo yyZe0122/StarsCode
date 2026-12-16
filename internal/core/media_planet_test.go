@@ -40,7 +40,7 @@ func TestWorkflowPlanetSeedMedia(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	run, err := c.WorkflowStart(localipc.WorkflowStartParams{Workspace: dir, Input: "start",
+	run, err := c.WorkflowStart(localipc.WorkflowStartParams{Workspace: dir, Input: "start", MainModel: "test/text",
 		Ref:            workflow.Ref{Scope: save.Scope, WorkflowID: save.WorkflowID, Revision: saved.WorkflowWrite.Revision},
 		SeedAttachment: &localipc.SeedAttachment{PortID: "photo", MediaID: up.MediaID}})
 	if err != nil {

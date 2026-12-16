@@ -30,6 +30,10 @@ type scheduledCall struct {
 	meter    driver.BudgetMeter      // protected by turnTree.mu
 	image    *imageGeneration        // one invocation's private output
 
+	directory     driver.TaskDirectory // this attempt's advertised profiles, protected by turnTree.mu
+	childFinal    *sharedExcerpt       // verified terminal answer for this attempt, protected by turnTree.mu
+	recallQueries int                  // Includes empty results. Protected by turnTree.mu.
+
 	resume            chan struct{}
 	grantedAt         time.Time
 	meterDeadline     time.Time

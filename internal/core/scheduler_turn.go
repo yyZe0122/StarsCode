@@ -37,6 +37,7 @@ func (c *Core) runScheduledRoot(root *scheduledCall, ready <-chan struct{}, hand
 	defer c.endActivity()
 	r, t := root.run, root.run.tree
 	var runErr error
+	var invoked bool
 	var exhausted *candidateExhaustion
 	if c.waitSlot(root, ready) {
 		runErr = c.markRunning(root)
@@ -50,16 +51,36 @@ func (c *Core) runScheduledRoot(root *scheduledCall, ready <-chan struct{}, hand
 			handle, exhausted, runErr = c.runCandidateRoot(root, handle, input)
 		} else if runErr == nil && c.canExecute(root) {
 			opts := c.turnOptions(root)
+			opts.Steered = r.steered
+			if r.steerReady != nil {
+				opts.Steering = &driver.Steering{Ready: r.steerReady, Claim: func() (*driver.Steer, error) { return c.claimSteer(r) }}
+			}
 			opts.Media = r.rootInputMedia
 			opts.ReadMedia = c.mediaReader(root, r.rootMedia...)
-			if root.adapter.kind != inProcessDriver || handoff != nil {
+			if root.adapter.kind != inProcessDriver || handoff != nil || r.material != nil {
 				opts.RulesApplied = c.ruleReceipt(root, root.ref.Seq)
 			}
-			if handoff != nil {
+			if handoff != nil || r.material != nil {
 				opts.Handoff = handoff
-				opts.HandoffApplied = c.handoffReceipt(root, handle.Ref())
+				opts.HandoffApplied = c.handoffReceipt(root, handle)
 			}
-			_, runErr = handle.RunTurn(root.ctx, input, opts)
+			if r.progress {
+				opts.CommitProgress = c.progressReceipt(root, handle)
+			}
+			if r.material != nil {
+				resolve := c.importResolver(root, handle.Ref())
+				if root.adapter.kind == nativeDriver {
+					opts.ResolveImport = resolve
+				} else {
+					var product driver.Handoff
+					product, runErr = resolve(root.ctx, nil, nil)
+					opts.Handoff = &product
+				}
+			}
+			if runErr == nil && c.canExecute(root) {
+				invoked = true
+				_, runErr = handle.RunTurn(root.ctx, input, opts)
+			}
 		}
 	}
 	var generated *providerapi.MediaRef
@@ -85,6 +106,9 @@ func (c *Core) runScheduledRoot(root *scheduledCall, ready <-chan struct{}, hand
 			}
 		}
 		finish.Error = boundedTurnError(runErr)
+		if r.steered && finish.Error != "" {
+			finish.Error = "steered_turn_failed"
+		}
 		if r.workflowProfiles != nil {
 			// Backend errors can quote the supervisor's private input.
 			if finish.Error != "" {
@@ -95,8 +119,9 @@ func (c *Core) runScheduledRoot(root *scheduledCall, ready <-chan struct{}, hand
 			}
 		}
 	}
-	if handoff != nil {
-		finish.Error = handoffFinishError(runErr)
+	// Some official CLIs report the effective policy only after accepting input.
+	if state == failed && r.workflowProfiles == nil && officialPermissionUnavailable(runErr) {
+		finish.Error = string(driver.OfficialPermissionUnavailable)
 	}
 
 	t.mu.Lock()
@@ -107,9 +132,17 @@ func (c *Core) runScheduledRoot(root *scheduledCall, ready <-chan struct{}, hand
 		if state == completed && t.state.calls[root.ref.TaskID].state != running {
 			state = failed
 		}
-		if state == completed && !t.state.handoffReady() {
-			state = failed
-			finish.Error = string(driver.HandoffUnconfirmed)
+		if handoff != nil || r.material != nil {
+			ready := t.state.handoffReady()
+			if r.material != nil {
+				// A Native engine enters RunTurn before resolving the import.
+				// Only a sealed product could have reached either destination.
+				invoked = t.state.handoffs[r.id].product != nil
+			}
+			finish.Error = handoffFinishError(runErr, invoked, ready)
+			if state == completed && !ready {
+				state = failed
+			}
 		}
 		finish.State = state
 		if state == failed && root.reason == "" {
@@ -117,9 +150,7 @@ func (c *Core) runScheduledRoot(root *scheduledCall, ready <-chan struct{}, hand
 		}
 		if state == completed {
 			finish.Media = generated
-			if reporter, ok := handle.(interface{ ConversationID() string }); ok && root.adapter.id == v2Antigravity {
-				finish.AgyConversationID = reporter.ConversationID()
-			}
+			finish.AgyConversationID = conversationID(root, handle)
 		}
 		_, finishErr = c.commitCleanup(root, runFinished, finish)
 		if finishErr == errAppendDeadline {
@@ -134,15 +165,23 @@ func (c *Core) runScheduledRoot(root *scheduledCall, ready <-chan struct{}, hand
 		t.problemRecorded = true
 	}
 	c.mu.Lock()
-	resume := finishErr == nil && !c.closing && t.lease.Load() == r && t.state.canResumeWorkflow(c.instance, r.id)
+	canResume := finishErr == nil && !c.closing && t.lease.Load() == r
+	resume := canResume && t.state.canResumeWorkflow(c.instance, r.id)
+	params, next := r.continuation()
+	clear(r.steerInputs)
 	c.retireCallLocked(root)
 	delete(c.turns, r)
-	t.lease.Store(nil)
+	if !canResume || next == nil {
+		t.lease.Store(nil)
+	}
 	c.grantSlotsLocked()
 	c.mu.Unlock()
 	t.mu.Unlock()
 	if r.engine != nil {
 		c.releaseWorkspace(r.engine)
+	}
+	if canResume && next != nil {
+		c.resumeSteers(params, next)
 	}
 	c.releaseSnapshot(r.snapshot)
 	if resume {
@@ -154,12 +193,16 @@ const maxTurnErrorBytes = 1024
 
 const handoffTurnFailed = "handoff_turn_failed"
 
-func handoffFinishError(err error) string {
+func handoffFinishError(err error, invoked, applied bool) string {
 	switch {
-	case errors.Is(err, driver.HandoffUnconfirmed):
-		return string(driver.HandoffUnconfirmed)
-	case errors.Is(err, driver.HandoffContextOverflow):
+	case !applied && errors.Is(err, driver.HandoffResumeUnverified) && !errors.Is(err, driver.HandoffUnconfirmed):
+		return string(driver.HandoffResumeUnverified)
+	case !applied && errors.Is(err, driver.HandoffContextOverflow) && !errors.Is(err, driver.HandoffUnconfirmed):
 		return string(driver.HandoffContextOverflow)
+	case !applied && invoked:
+		return string(driver.HandoffUnconfirmed)
+	case officialPermissionUnavailable(err):
+		return string(driver.OfficialPermissionUnavailable)
 	case err == nil, errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
 		return ""
 	default:
@@ -171,9 +214,9 @@ func validHandoffFinishError(state, detail string, applied bool) bool {
 	switch detail {
 	case "":
 		return true
-	case string(driver.HandoffContextOverflow), string(driver.HandoffUnconfirmed):
+	case string(driver.HandoffResumeUnverified), string(driver.HandoffContextOverflow), string(driver.HandoffUnconfirmed):
 		return state != completed && !applied
-	case handoffTurnFailed:
+	case handoffTurnFailed, string(driver.OfficialPermissionUnavailable):
 		return state != completed
 	default:
 		return false
@@ -199,7 +242,8 @@ func (c *Core) turnOptions(call *scheduledCall) driver.TurnOptions {
 func (c *Core) optionsWithDirectory(call *scheduledCall, directory *driver.TaskDirectory) driver.TurnOptions {
 	r, t, ref := call.run, call.run.tree, call.ref
 	opts := driver.TurnOptions{
-		Emit: func(event driver.Event) { c.emit(call, event) },
+		PromptLanguage: r.promptLanguage,
+		Emit:           func(event driver.Event) { c.emit(call, event) },
 		TaskStarted: func(summary driver.RuleSummary) (driver.RuleReceipt, error) {
 			t.mu.Lock()
 			defer t.mu.Unlock()
@@ -271,14 +315,39 @@ func (c *Core) optionsWithDirectory(call *scheduledCall, directory *driver.TaskD
 		c.requestImage(call, &opts)
 	} else if directory != nil {
 		opts.Tasks.Directory = *directory
-	} else if r.workflowProfiles == nil && (call.parent != nil || call.adapter.kind != officialDriver) {
-		// Official roots already received their directory before opening.
+	} else if call.parent == nil && call.adapter.kind == officialDriver {
+		opts.Tasks.Directory = r.rootDirectory
+	} else if r.workflowProfiles == nil {
 		// Copy the committed policy, then inspect templates outside the lock.
 		t.mu.Lock()
 		parent := t.state.childParent(ref.TaskID, call.adapter)
 		t.mu.Unlock()
 		opts.Tasks.Directory = c.taskDirectory(call.ctx, r.snapshot, r.profileAccess, parent)
 	}
+	t.mu.Lock()
+	call.directory = opts.Tasks.Directory
+	if call == r.root && call.parent == nil && call.adapter.caps.ContextRecall && t.state.allowsShared() && opts.WriteImage == nil {
+		opts.RecallContext = c.recallContext(call)
+	}
+	if call.parent == r.root && call.parent != nil && t.state.allowsShared() {
+		call.childFinal = nil
+		attempt := len(t.state.calls[ref.TaskID].rejectedTargets)
+		opts.ChildFinal = func(answer string) {
+			t.mu.Lock()
+			defer t.mu.Unlock()
+			projected := t.state.calls[ref.TaskID]
+			if t.lease.Load() != r || projected.seq != ref.Seq || projected.state != running ||
+				len(projected.rejectedTargets) != attempt || !c.canExecute(call) {
+				return
+			}
+			if call.childFinal != nil {
+				*call.childFinal = sharedExcerpt{}
+				return
+			}
+			call.childFinal = new(c.privateSharedProse(answer))
+		}
+	}
+	t.mu.Unlock()
 	if c.bindInteractions != nil && call.adapter.id != v2Antigravity {
 		c.bindInteractions(call, &opts)
 	}
@@ -311,7 +380,7 @@ func (c *Core) markRunning(call *scheduledCall) error {
 
 func (c *Core) emit(call *scheduledCall, event driver.Event) {
 	t, ref := call.run.tree, call.ref
-	if event.Purpose == "image" || event.Type == "task_start" || event.Type == "task_end" || event.TaskID != "" && event.TaskID != ref.TaskID {
+	if event.Type == "steer" || event.Purpose == "image" || event.Type == "task_start" || event.Type == "task_end" || event.TaskID != "" && event.TaskID != ref.TaskID {
 		return
 	}
 	if !c.canExecute(call) {
@@ -320,6 +389,11 @@ func (c *Core) emit(call *scheduledCall, event driver.Event) {
 	if call.adapter.kind == nativeDriver && (privateQuestionEvent(event) || c.withholdTaskArguments(event)) {
 		event.Text = ""
 	}
+	if recallTool(event.Tool) {
+		event.Text, event.ToolEvidence = "", nil
+	}
+	evidence := event.ToolEvidence
+	event.ToolEvidence = nil
 	record := outputRecord{RunID: ref.RunID, Event: event}
 	if call.parent != nil {
 		record.Event.TaskID = ref.TaskID
@@ -328,6 +402,9 @@ func (c *Core) emit(call *scheduledCall, event driver.Event) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.state.checkTaskOutput(record, c.history) == nil {
+		if call.parent == nil && event.Type == "tool_end" && event.Tool != "task" && evidence != nil {
+			record.Shared = c.sharedTool(t.state, *evidence)
+		}
 		_ = c.commitRunning(call, driverOutput, record)
 	}
 }
@@ -366,13 +443,35 @@ func (c *Core) ruleReceipt(call *scheduledCall, startSeq int64) driver.RuleRecei
 	}
 }
 
-func (c *Core) handoffReceipt(call *scheduledCall, backendRef string) driver.HandoffReceipt {
+func conversationID(call *scheduledCall, handle driver.Handle) string {
+	if reporter, ok := handle.(interface{ ConversationID() string }); ok && call.adapter.id == v2Antigravity {
+		return reporter.ConversationID()
+	}
+	return ""
+}
+
+func (c *Core) handoffReceipt(call *scheduledCall, handle driver.Handle) driver.HandoffReceipt {
+	backendRef := handle.Ref()
 	return func(sha256 string) error {
+		conversation := conversationID(call, handle)
 		t, ref := call.run.tree, call.ref
 		t.mu.Lock()
 		defer t.mu.Unlock()
 		return c.commitRunning(call, handoffApplied, handoffReceiptRecord{
 			RunID: ref.RunID, TaskID: ref.TaskID, StartSeq: ref.Seq, BackendRef: backendRef, SHA256: sha256,
+			AgyConversationID: conversation,
+		})
+	}
+}
+
+func (c *Core) progressReceipt(call *scheduledCall, handle driver.Handle) func(driver.ResumePoint) error {
+	ref, backend := call.ref, handle.Ref()
+	return func(point driver.ResumePoint) error {
+		t := call.run.tree
+		t.mu.Lock()
+		defer t.mu.Unlock()
+		return c.commitRunning(call, backendProgress, progressRecord{
+			RunID: ref.RunID, TaskID: ref.TaskID, StartSeq: ref.Seq, BackendRef: backend, Point: point,
 		})
 	}
 }
@@ -534,7 +633,7 @@ func (c *Core) runScheduledChild(child childDispatch, work driver.TaskWork, batc
 			if child.planet.generateImage {
 				call.image = new(imageGeneration)
 			}
-			work.Prompt, out.Err = c.workflowPlanetPrompt(call.ctx, call.ref.TreeID, child.planet)
+			work.Prompt, out.Err = c.workflowPlanetPrompt(call.ctx, call.ref.TreeID, child.planet, call.run.promptLanguage)
 		}
 		if out.Err == nil && call.adapter.kind == inProcessDriver {
 			out.Err = c.markRunning(call)
@@ -542,7 +641,7 @@ func (c *Core) runScheduledChild(child childDispatch, work driver.TaskWork, batc
 		var taskRules *driver.RuleBundle
 		if out.Err == nil && call.adapter.kind == nativeDriver && child.profileRef != (driver.ProfileRef{}) && c.canExecute(call) {
 			var rules driver.RuleBundle
-			rules, out.Err = c.resolveProfileRules(out.Node.Workspace, out.Node.Selection, nativeDriver, child.profileRef, child.initialPrompt)
+			rules, out.Err = c.resolveProfileRules(call.run.promptLanguage, out.Node.Workspace, out.Node.Selection, nativeDriver, child.profileRef, child.initialPrompt)
 			taskRules = &rules
 		}
 		if out.Err == nil && c.canExecute(call) {
@@ -703,6 +802,34 @@ func (c *Core) finishChild(call *scheduledCall, state string, out driver.TaskRes
 	c.finishChildResult(call, state, out, finish, outputRecord{})
 }
 
+// Only classify typed causes. Driver, file and process errors can contain
+// private details, including when joined with a shutdown error.
+func taskStartReason(err error) string {
+	if code := launchFailureCode(err); code != "" {
+		return string(code)
+	}
+	switch {
+	case errors.Is(err, driver.RulesError):
+		return string(driver.RulesError)
+	case errors.Is(err, driver.WorktreeUnresolved):
+		return string(driver.WorktreeUnresolved)
+	case errors.Is(err, context.DeadlineExceeded):
+		return "deadline_exceeded"
+	case errors.Is(err, driver.TaskBudgetExceeded):
+		return string(driver.TaskBudgetExceeded)
+	case errors.Is(err, driver.BindingMismatch):
+		return string(driver.BindingMismatch)
+	case errors.Is(err, errWorktreeRoot):
+		return string(errWorktreeRoot)
+	case errors.Is(err, errWorktreeCheckout):
+		return string(errWorktreeCheckout)
+	case errors.Is(err, errWorktreeLost):
+		return string(errWorktreeLost)
+	default:
+		return "task_start_failed"
+	}
+}
+
 // The tree lock covers the terminal event and any publication it carries.
 func (c *Core) finishChildResult(call *scheduledCall, state string, out driver.TaskResult, finish finishRecord, publication outputRecord) {
 	t, ref := call.run.tree, call.ref
@@ -710,10 +837,19 @@ func (c *Core) finishChildResult(call *scheduledCall, state string, out driver.T
 	if cause := context.Cause(call.ctx); cause != nil && !errors.Is(out.Err, cause) {
 		out.Err = errors.Join(out.Err, cause)
 	}
+	projected := t.state.calls[ref.TaskID]
+	if !projected.started {
+		if state == completed {
+			state = failed
+			out.Err = errors.New("child returned without recording its actual start")
+		}
+		if state == failed {
+			out.StartReason = taskStartReason(out.Err)
+		}
+	}
 	if t.problem == nil {
 		var typ string
 		var record any
-		projected := t.state.calls[ref.TaskID]
 		if projected.started {
 			if state == completed && projected.state != running {
 				state = failed
@@ -740,14 +876,15 @@ func (c *Core) finishChildResult(call *scheduledCall, state string, out driver.T
 			if state == failed && call.reason == "" {
 				end.CandidateExhausted = finish.CandidateExhausted
 			}
+			if !planet && state == completed && out.Err == nil && out.Executed && !t.state.cancelledScope(ref.TaskID) &&
+				call.childFinal != nil && call.childFinal.text != "" && t.state.canShareChild(ref.TaskID) {
+				end.Shared = t.state.childEvidence(ref.TaskID, *call.childFinal)
+			}
+			call.childFinal = nil
 			typ, record = driverOutput, end
 		} else {
-			if state == completed {
-				state = failed
-				out.Err = errors.New("child returned without recording its actual start")
-			}
 			typ, record = taskState, taskStateRecord{
-				RunID: ref.RunID, TaskID: ref.TaskID, Seq: ref.Seq, State: state,
+				RunID: ref.RunID, TaskID: ref.TaskID, Seq: ref.Seq, State: state, Reason: out.StartReason,
 			}
 		}
 		expired, err := c.commitCleanup(call, typ, record)
@@ -780,6 +917,18 @@ func (c *Core) finishChildResult(call *scheduledCall, state string, out driver.T
 	c.grantSlotsLocked()
 	c.mu.Unlock()
 	if call.settle != nil {
+		// Cancellation can win while the official process is still starting.
+		// Do not send any joined launch diagnostics back with that cancellation.
+		if state == cancelled && !projected.started && call.adapter.kind == officialDriver {
+			switch cause := context.Cause(call.ctx); {
+			case errors.Is(cause, context.DeadlineExceeded):
+				out.Err = context.DeadlineExceeded
+			case errors.Is(cause, driver.TaskBudgetExceeded):
+				out.Err = driver.TaskBudgetExceeded
+			default:
+				out.Err = context.Canceled
+			}
+		}
 		call.settle(out)
 	}
 }

@@ -28,6 +28,7 @@ func rejectWorkflowBatch(batch []driver.TaskWork) ([]driver.TaskResult, error) {
 
 func (c *Core) dispatchWorkflow(ctx context.Context, root *scheduledCall, batch []driver.TaskWork) ([]driver.TaskResult, error) {
 	if len(batch) != 1 || batch[0].Workflow == nil || batch[0].Spec != (driver.NodeSpec{}) ||
+		batch[0].Workflow.Model != "" && batch[0].Workflow.Action != "step" ||
 		batch[0].Prompt != "" || batch[0].Run != nil {
 		return rejectWorkflowBatch(batch)
 	}
@@ -58,11 +59,20 @@ func (c *Core) dispatchWorkflow(ctx context.Context, root *scheduledCall, batch 
 
 	work := batch[0]
 	action := work.Workflow
-	var after string
+	var after, models string
 	var err error
 	switch {
 	case !work.Deadline.IsZero() && !time.Now().Before(work.Deadline):
 		err = context.DeadlineExceeded
+	case action.Action == "state" && action.NodeID != "":
+		query := ctx
+		if !work.Deadline.IsZero() {
+			var cancel context.CancelFunc
+			query, cancel = context.WithDeadline(ctx, work.Deadline)
+			defer cancel()
+		}
+		models, err = c.workflowModelPage(query, root, action.NodeID, action.AfterID)
+		err = workflowStepError(err)
 	case action.Action == "state":
 		after = action.AfterID
 	case action.StateSeq != s.workflow.StateSeq:
@@ -78,6 +88,9 @@ func (c *Core) dispatchWorkflow(ctx context.Context, root *scheduledCall, batch 
 	}
 	if t.lease.Load() != root.run || !c.canExecute(root) {
 		return nil, interactionCancellation(root)
+	}
+	if err == nil && models != "" {
+		return []driver.TaskResult{{Text: models}}, nil
 	}
 	// Even a rejected choice (including premature completion) returns the
 	// current frontier. Never pass a planet reply or an approval to the star.
@@ -111,7 +124,7 @@ func (c *Core) applyWorkflowAction(ctx context.Context, root *scheduledCall, wor
 			if err != nil {
 				return err
 			}
-			return workflowStepError(results[0].Err)
+			return workflowStepError(results[0].ForTool().Err)
 		}
 	}
 	if !work.Deadline.IsZero() {
@@ -141,7 +154,7 @@ func (c *Core) applyWorkflowAction(ctx context.Context, root *scheduledCall, wor
 		}
 		return c.commitRunning(root, workflowCompleteRequested, workflowCompleteRecord{Root: call})
 	case "step":
-		if a.TaskID != "" {
+		if a.TaskID != "" || a.Model != "" {
 			return driver.TaskParentMismatch
 		}
 		if c.bindInteractions == nil {
@@ -207,9 +220,9 @@ func (s *treeState) workflowGateDetail(gate workflow.Gate) (localipc.Interaction
 
 func workflowGateSummary(gate workflow.Gate) string {
 	var summary strings.Builder
-	fmt.Fprintf(&summary, "Review workflow gate %s. Allow to approve or deny to request changes.\nInput artifacts (%d)", gate.NodeID, len(gate.Inputs))
+	fmt.Fprintf(&summary, "Review workflow gate %q. Allow to approve or deny to request changes.\nInput artifacts (%d)", gate.NodeID, len(gate.Inputs))
 	for i, in := range gate.Inputs {
-		line := fmt.Sprintf("\n%s.%s (attempt %d) -> %s (%s, %d bytes, SHA-256 %s)",
+		line := fmt.Sprintf("\n%q.%q (attempt %d) -> %q (%q, %d bytes, SHA-256 %s)",
 			in.NodeID, in.OutputPort, in.AttemptNo, in.InputPort, in.TypeID, in.Bytes, in.SHA256)
 		remaining := fmt.Sprintf("\n%d more artifacts", len(gate.Inputs)-i)
 		if summary.Len()+len(line)+len(remaining) > interactionTextLimit {

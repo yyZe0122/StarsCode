@@ -4,13 +4,10 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
-	"slices"
-	"strings"
-	"unicode/utf8"
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
-	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
+	"github.com/yyZe0122/starscode/v2/internal/promptlang"
 )
 
 func (c *Core) PrepareHandoff(params localipc.PrepareHandoffParams) (localipc.PrepareHandoffResult, error) {
@@ -56,117 +53,74 @@ func (c *Core) PrepareHandoff(params localipc.PrepareHandoffParams) (localipc.Pr
 		return result, errRunUnresolved
 	}
 	target := localipc.StartTurnParams{Workspace: path, Driver: &params.Driver, Model: &params.Model, Provider: params.Provider, Mode: params.Mode, Effort: params.Effort,
+		PromptLanguage: params.PromptLanguage,
+		MediaOutput:    params.MediaOutput, VideoInput: params.VideoInput, AllowRecall: params.AllowRecall,
 		NoProfileCandidates: params.NoProfileCandidates, NoAntigravity: params.NoAntigravity}
 	snapshot, err := c.acquireBoundSnapshot(state, target, nil, true)
 	if err != nil {
 		return result, err
 	}
 	defer c.releaseSnapshot(snapshot)
-	choice, err := c.chooseHandoff(snapshot, state, target)
+	prepared, err := c.buildHandoff(t, snapshot, target, params.Context, params.Body, params.NoInputHistory)
 	if err != nil {
 		return result, err
 	}
-	body := ""
-	if params.Body == nil {
-		body = state.handoffDraft()
-	} else {
-		body = *params.Body
-	}
-	if notice := state.handoffMediaNotice(); !strings.HasPrefix(body, notice) && strings.TrimSpace(body) != "" {
-		body = notice + body
-	}
-	if c.shouldWithholdInput(body) {
+	if !c.server.BindHandoffTree(params) {
 		return result, selectionFailure(driver.InvalidHandoff)
 	}
-	payload, err := driver.NewHandoff(body)
-	if err != nil {
-		return result, selectionFailure(err)
-	}
-	record := c.prepareHandoffRecord(state, choice.spec.Selection, payload).forBinding(choice.binding.scope, choice.evidence)
-	return localipc.PrepareHandoffResult{HandoffMetadata: record.view(choice.spec.Selection), Body: body}, nil
+	return localipc.PrepareHandoffResult{HandoffMetadata: prepared.record.view(prepared.choice.spec.Selection),
+		Body: prepared.body, Plan: prepared.plan}, nil
 }
 
-func (c *Core) chooseHandoff(snapshot *providerconfig.Snapshot, state *treeState, params localipc.StartTurnParams) (rootChoice, error) {
+func (c *Core) checkHandoffTarget(state *treeState, params localipc.StartTurnParams) (driver.Selection, error) {
 	if state.workflow != nil || !state.handoffBoundary() || params.Driver == nil || params.Model == nil {
-		return rootChoice{}, selectionFailure(driver.InvalidHandoff)
+		return driver.Selection{}, selectionFailure(driver.InvalidHandoff)
 	}
 	if err := checkRootSelection(params); err != nil {
-		return rootChoice{}, selectionFailure(err)
+		return driver.Selection{}, selectionFailure(err)
 	}
 	targetAdapter, targetKnown := c.drivers.lookup(*params.Driver)
 	sourceAdapter, sourceKnown := c.drivers.lookup(state.selection.Driver)
 	if !targetKnown || !sourceKnown {
-		return rootChoice{}, selectionFailure(driver.UnknownDriver)
+		return driver.Selection{}, selectionFailure(driver.UnknownDriver)
 	}
 	if !supportsHandoff(targetAdapter) || !supportsHandoff(sourceAdapter) {
-		return rootChoice{}, selectionFailure(driver.HandoffUnsupported)
+		return driver.Selection{}, selectionFailure(driver.HandoffUnsupported)
 	}
-	choice, err := c.chooseExistingRoot(snapshot, state, params, state.selection, state.limits, true)
-	if err != nil {
-		return rootChoice{}, err
+	provider, _, _ := driver.SplitModelRef(*params.Model)
+	target := driver.Selection{Driver: *params.Driver, Model: *params.Model, Provider: provider}
+	if !state.handoffSwitch(target) {
+		return driver.Selection{}, selectionFailure(driver.BindingMismatch)
 	}
-	if !switchesBackend(state.selection, choice.spec.Selection, targetAdapter.kind == nativeDriver) {
-		return rootChoice{}, selectionFailure(driver.BindingMismatch)
-	}
-	return choice, nil
+	return target, nil
 }
 
 func supportsHandoff(adapter driverAdapter) bool {
 	return adapter.caps.SupportsHandoff && adapter.caps.NativeResume
 }
 
-func switchesBackend(source, target driver.Selection, native bool) bool {
-	return source.Driver != target.Driver || (!native && source.Model != target.Model)
+func (s *treeState) handoffSwitch(target driver.Selection) bool {
+	source := s.selection
+	return source.Driver != target.Driver || target.Driver != driver.NativeID && source.Model != target.Model ||
+		sharedKey(source) == sharedKey(target) && s.sharedWithdrawn(source)
 }
 
 // This prefix is part of the confirmed body even when the user replaces
 // the draft. Recheck it on start independently of the client-supplied hash.
-func (s *treeState) handoffMediaNotice() string {
-	var image, video string
-	for _, ref := range s.rootMedia(s.selection) {
-		if ref.IsVideo() {
-			video = "原视频未转交\n"
-		} else {
-			image = "原图未转交\n"
-		}
+func (s *treeState) handoffMediaNotice(lang promptlang.Language) string {
+	var notice string
+	if s.handoffHistory.image {
+		notice += lang.Text("原图未转交\n", "Original image not transferred.\n")
 	}
-	return image + video
-}
-
-func (s *treeState) handoffDraft() string {
-	const excerptBytes = 4 << 10
-	model := s.calls[s.view.TreeID].selection.Model
-	if model == "" {
-		model = s.selection.Model
+	if s.handoffHistory.video {
+		notice += lang.Text("原视频未转交\n", "Original video not transferred.\n")
 	}
-	model, shortened := handoffExcerpt(model, 1024)
-	if shortened {
-		model += " [truncated]"
-	}
-	reply := "(no visible reply)"
-	if i := slices.IndexFunc(s.view.PartialText, func(text localipc.PartialText) bool { return text.TaskID == s.view.TreeID }); i >= 0 {
-		text := s.view.PartialText[i]
-		reply, shortened = handoffExcerpt(text.Text, excerptBytes)
-		if shortened || text.Truncated {
-			reply += "\n[Reply excerpt truncated]"
-		}
-	}
-	return fmt.Sprintf("Previous turn status: %s\nPrevious turn model: %s\n\nVisible reply excerpt:\n%s", s.runs[s.lastRun], model, reply)
-}
-
-func handoffExcerpt(text string, limit int) (string, bool) {
-	if len(text) <= limit {
-		return text, false
-	}
-	for !utf8.RuneStart(text[limit]) {
-		limit--
-	}
-	return text[:limit], true
+	return notice
 }
 
 func (c *Core) prepareHandoffRecord(s *treeState, target driver.Selection, payload driver.Handoff) handoffRecord {
 	record := handoffRecord{Source: s.rootBinding(), BaseSeq: s.view.Seq, Bytes: payload.Bytes(), SHA256: payload.SHA256()}
-	record.ConfirmationSHA256 = record.digest(c.instance, s.view.TreeID, s.workspace, s.workspaceID, target)
+	record.ConfirmationSHA256 = record.digest(c.instance, s.view.TreeID, s.workspace, s.workspaceID, target, payload.PromptLanguage())
 	return record
 }
 
@@ -179,6 +133,12 @@ func (r handoffRecord) forBinding(scope officialScope, b sessionBinding) handoff
 	if b.Identity != "" {
 		r.ConfirmationSHA256 = bindingHash(r.ConfirmationSHA256, b.Identity, b.AuthFields, fmt.Sprint(b.ConfigEffects),
 			b.Compact.Model, b.Compact.CatalogKey, b.Compact.Identity, b.Compact.AuthFields)
+		if b.PermissionMode != "" {
+			r.ConfirmationSHA256 = bindingHash(r.ConfirmationSHA256, "permission_mode", b.PermissionMode)
+		}
+		if b.ACPModeSHA256 != "" {
+			r.ConfirmationSHA256 = bindingHash(r.ConfirmationSHA256, "acp_mode", b.ACPModeSHA256)
+		}
 		if b.Candidate != nil {
 			r.ConfirmationSHA256 = bindingHash(r.ConfirmationSHA256, b.Candidate.selected().Effort)
 		}
@@ -189,25 +149,40 @@ func (r handoffRecord) forBinding(scope officialScope, b sessionBinding) handoff
 			t := d.Dedicated
 			r.ConfirmationSHA256 = bindingHash(r.ConfirmationSHA256, "drawing", fmt.Sprint(d.Self), t.Model, t.CatalogKey, t.Identity, t.AuthFields)
 		}
+		if r.Delivery != nil {
+			tools := fmt.Sprintf("{%t %t %t}", b.HostTools.TaskRegistered, b.HostTools.ListModelsRegistered, b.HostTools.GenerateImageRegistered)
+			r.ConfirmationSHA256 = bindingHash(r.ConfirmationSHA256, "tools", tools, fmt.Sprint(b.Drawing.Active))
+		}
+		if b.HostTools.RecallRegistered {
+			r.ConfirmationSHA256 = bindingHash(r.ConfirmationSHA256, "recall_context", "true")
+		}
 	}
 	return r
 }
 
-func (r handoffRecord) digest(instance, treeID, workspace, workspaceID string, target driver.Selection) string {
-	// The backend reference does not exist at confirmation time.
-	target.BackendRef = ""
+func (r handoffRecord) digest(instance, treeID, workspace, workspaceID string, target driver.Selection, lang promptlang.Language) string {
+	if r.Action != "resume" {
+		target.BackendRef = ""
+	}
 	encoded, _ := json.Marshal(struct {
-		InstanceID  string
-		TreeID      string
-		Workspace   string
-		WorkspaceID string
-		BaseSeq     int64
-		Source      rootBinding
-		Target      driver.Selection
-		Bytes       int
-		SHA256      string
-	}{instance, treeID, workspace, workspaceID, r.BaseSeq, r.Source, target, r.Bytes, r.SHA256})
-	return fmt.Sprintf("%x", sha256.Sum256(encoded))
+		InstanceID     string
+		TreeID         string
+		Workspace      string
+		WorkspaceID    string
+		BaseSeq        int64
+		Source         rootBinding
+		Target         driver.Selection
+		Bytes          int
+		SHA256         string
+		PromptLanguage promptlang.Language `json:"prompt_language,omitempty"`
+	}{instance, treeID, workspace, workspaceID, r.BaseSeq, r.Source, target, r.Bytes, r.SHA256, lang})
+	sum := fmt.Sprintf("%x", sha256.Sum256(encoded))
+	if r.Delivery != nil {
+		r.ConfirmationSHA256 = ""
+		sealed, _ := json.Marshal(r)
+		sum = bindingHash(sum, string(sealed))
+	}
+	return sum
 }
 
 func (r handoffRecord) view(target driver.Selection) localipc.HandoffMetadata {
@@ -264,7 +239,14 @@ func (c *Core) GetTurnHandoff(params localipc.RunParams) (localipc.TurnHandoffRe
 	}
 	if attempt, ok := state.handoffs[params.RunID]; ok {
 		view := localipc.TurnHandoffRecord{HandoffMetadata: attempt.record.view(attempt.target),
-			State: attempt.deliveryState(run), Effective: attempt.record.Source.view()}
+			State: attempt.deliveryState(run), Reason: attempt.reason, Effective: attempt.record.Source.view()}
+		if attempt.record.Action == "replace" {
+			plan := attempt.record.Delivery.Import
+			view.Import = &localipc.HandoffImport{Mode: plan.mode(), Model: plan.Compact.Model}
+			if attempt.product != nil {
+				view.Import.Result = new(*attempt.product)
+			}
+		}
 		if view.State == localipc.HandoffApplied {
 			view.Effective = rootBinding{Seq: attempt.appliedSeq, Selection: selectionRecord(attempt.target)}.view()
 		}

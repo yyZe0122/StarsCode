@@ -10,11 +10,15 @@ import (
 	"github.com/yyZe0122/starscode/v2/internal/driver"
 )
 
-// A present object with both fields empty identifies generic ACP. A named
-// launch records its verified product and version for offline validation.
+// The local-command version identifies the host contract. An agent's
+// self-reported name and version are neither required nor binding evidence.
 type acpProfileRecord struct {
 	Name    string `json:"name"`
 	Version string `json:"version"`
+}
+
+func (p acpProfileRecord) localCommand() bool {
+	return p == (acpProfileRecord{Name: v2LocalCommand, Version: "1"})
 }
 
 func (p *acpProfileRecord) UnmarshalJSON(raw []byte) error {
@@ -32,8 +36,16 @@ func (s *treeState) checkACPProfile(row startRecord, rule v2DriverRule) error {
 	if p == nil {
 		return errors.New("missing committed ACP profile")
 	}
-	if *p != (acpProfileRecord{}) && *p != rule.profile {
-		return errors.New("invalid committed ACP profile or version")
+	if p.localCommand() {
+		_, model, _ := driver.SplitModelRef(row.Selection.Model)
+		identity := bindingHash(v2ACPDriver, row.Selection.Provider, p.Name, "local", model, string(row.OfficialScope))
+		if row.OfficialScope == "" || row.Binding.Identity != identity || row.Binding.AuthFields != "" || row.Binding.PermissionMode != "" ||
+			row.Profile != (profileRecord{}) || row.Media != nil || row.hasWorkflowHeader() || row.WorkflowAttempt != nil ||
+			row.Rules == nil || row.Rules.Bytes != 0 {
+			return errors.New("invalid local-command ACP root")
+		}
+	} else if (*p != (acpProfileRecord{}) && *p != rule.profile) || row.Binding.ACPModeSHA256 != "" || row.Binding.TurnEffort != "" {
+		return errors.New("invalid committed ACP profile, version or selectors")
 	}
 	if bound, known := s.rootBackends[identityOf(driver.Selection(row.Selection))]; known && bound.acpProfile != *p {
 		return errors.New("committed ACP root changed its profile")

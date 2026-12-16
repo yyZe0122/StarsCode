@@ -57,6 +57,10 @@ func (b driverBinding) rootEvidence(snapshot *providerconfig.Snapshot, prior ses
 func (b driverBinding) sessionEvidence(snapshot *providerconfig.Snapshot, prior compactBinding) (sessionBinding, error) {
 	evidence := b.evidence()
 	if b.selection.Driver != driver.NativeID {
+		evidence.PermissionMode = b.permissionMode
+		if b.acpMode != "" {
+			evidence.ACPModeSHA256 = bindingHash(b.acpMode)
+		}
 		return evidence, nil
 	}
 	if prior.Model != "" {

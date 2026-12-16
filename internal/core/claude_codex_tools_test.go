@@ -164,7 +164,7 @@ func TestClaudeCodexDrawingWithoutTask(t *testing.T) {
 			defer server.Close()
 			writeSelectionConfig(t, f.config, fmt.Sprintf(`{"model":"art/paint","models":{"image":"art/paint"},
 				"provider":{"art":{"protocol":"openai-responses","options":{"baseURL":%q},"models":{"paint":{"imageOutput":true}}},
-				"work":{"driver":"codex","executable":%q},"claude-main":{"driver":"claude","executable":%q}},
+				"work":{"driver":"codex","executable":%q},"claude-main":{"driver":"claude","executable":%q,"permission_mode":"approval"}},
 				"mcp":{"enabled":true},"chat":{"task":{"enabled":false},"compaction":{"enabled":false}}}`, server.URL, f.program, f.executable))
 			params := f.params(root, nil)
 			if name == codex.ID {
@@ -264,10 +264,18 @@ func TestClaudeCodexNoNewToolsOnOlderUUID(t *testing.T) {
 				t.Fatal(err)
 			}
 			start.Binding.HostTools = driver.HostTools{}
+			if name == codex.ID {
+				if start.CodexToolsSHA256 != codex.ToolsSHA256(initial, start.PromptLanguage) || countMethod(eventKinds(rows), backendProgress) != 1 {
+					t.Fatal("missing initial registration and completion evidence")
+				}
+				start.CodexToolsSHA256 = ""
+				rows = slices.DeleteFunc(rows, func(r session.TreeEvent) bool { return r.Type == backendProgress })
+			}
 			rows[0] = claudeRow(t, runStarted, start)
 			log := cloneClaudeTree(t, first.TreeID, rows)
 			cold := f.open(t, log)
-			peer, _ = dialClaudePeer(t, cold, 7, "tree", localipc.TurnSelection, localipc.HumanInteractions, localipc.MediaOutput)
+			peer, _ = dialClaudePeer(t, cold, 7, "tree", localipc.TurnSelection, localipc.HumanInteractions, localipc.MediaOutput,
+				localipc.SharedContext, localipc.TurnHandoff, localipc.RootHistory, localipc.TaskHistory)
 			params.Input, params.SessionID = "resume", &first.TreeID
 			next := handoffStart(t, peer, "resume", params)
 			finishClaudeCase(t, cold, peer, next, completed)
@@ -300,7 +308,7 @@ func TestClaudeCodexNoNewToolsOnOlderUUID(t *testing.T) {
 					t.Fatalf("new SDK tools on old session: %v", tools)
 				}
 			}
-			if strings.Contains(header, "list_models") || strings.Contains(header, "generate_image") || !strings.Contains(header, "task to delegate") {
+			if strings.Contains(header, "list_models") || strings.Contains(header, "generate_image") || strings.Contains(header, "recall_context") || !strings.Contains(header, "task to delegate") {
 				t.Fatal("prompt advertised a tool that the original UUID did not provide")
 			}
 			rows = readTree(t, log, first.TreeID)
@@ -309,6 +317,9 @@ func TestClaudeCodexNoNewToolsOnOlderUUID(t *testing.T) {
 				t.Fatal("missing committed resume")
 			}
 			resume := claudeRecord[startRecord](t, rows[i])
+			if resume.CodexToolsSHA256 != "" || slices.Contains(eventKinds(rows), backendProgress) {
+				t.Fatal("ordinary continuation manufactured missing registration evidence")
+			}
 			if resume.Selection.BackendRef != start.Selection.BackendRef || resume.Binding.HostTools != (driver.HostTools{}) || resume.Binding.Drawing.Allowed {
 				t.Fatal("resume silently granted new tools")
 			}

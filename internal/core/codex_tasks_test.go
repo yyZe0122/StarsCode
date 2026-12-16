@@ -28,16 +28,16 @@ func newCodexTaskFixture(t *testing.T, turns map[string]codexfixture.HostTurn) c
 	install := newCodexInstall(t)
 	f := install.scenario(t, "", "")
 	f.setup.HostTurns = turns
-	f.setBehavior(t, "")
 	return codexTaskFixture{f, install.path}
 }
 
 func (f codexTaskFixture) configFor(t *testing.T, url, chat, subagent string, mcp bool) {
 	t.Helper()
+	f.setBehavior(t, f.setup.Behavior)
 	writeSelectionConfig(t, f.config, fmt.Sprintf(`{"model":"test/vendor/native","models":{"subagent":%q},"roles":["reviewer"],
 		"provider":{"test":{"protocol":"openai-chat","options":{"baseURL":%q},"models":{"vendor/native":{}}},
-		"work":{"driver":"codex","executable":%q,"model_ids":["vendor/model","vendor/one","vendor/two","vendor/other"]},"alt":{"driver":"codex","executable":%q}},
-		"mcp":{"enabled":%t},"chat":%s}`, subagent, url, f.program, f.program, mcp, chat))
+		"work":{"driver":"codex","executable":%q%s,"model_ids":["vendor/model","vendor/one","vendor/two","vendor/other"]},"alt":{"driver":"codex","executable":%q%s}},
+		"mcp":{"enabled":%t},"chat":%s}`, subagent, url, f.program, approvalField(f.setup.Approval), f.program, approvalField(f.setup.Approval), mcp, chat))
 }
 
 func (f codexTaskFixture) open(t *testing.T, log treeLog, hooks worktreeTestHooks) (*Core, *testListener) {
@@ -351,6 +351,7 @@ func TestCodexHostThirdLevelApprovalSingleConsumption(t *testing.T) {
 		"middle":  {Calls: []codexfixture.HostCall{fixtureTask(`"leaf"`, `{"prompt":"approve"}`)}, Text: "delegated"},
 		"approve": {Behavior: "approval"},
 	})
+	f.setup.Approval = true
 	provider := worktreeProvider(t, func(w http.ResponseWriter, _ *http.Request, _ selectionWireRequest, _ string, last providerapi.Message) {
 		if last.Role == providerapi.RoleUser {
 			writeSelectionReply(w, "", worktreeTask("delegate", `{"prompt":"middle"}`))

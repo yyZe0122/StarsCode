@@ -43,7 +43,7 @@ func (c *Core) renamedTitle(ctx context.Context, tree indexedSession) (string, e
 				}
 				continue
 			}
-			if latest.Seq == 0 || row.Type == workflowTerminated || row.Type == workflowResumeRejected {
+			if latest.Seq == 0 || row.Type == workflowTerminated || row.Type == workflowResumeRejected || row.Type == contextChanged {
 				continue
 			}
 			if row.Type != runFinished {

@@ -37,13 +37,18 @@ const (
 type claudeCase struct {
 	*handoffCase
 	executable string
+	approval   bool
 	gitCalls   atomic.Int32
 }
 
 func newClaudeCase(t *testing.T, respond func(http.ResponseWriter, string, providerapi.Message)) *claudeCase {
+	return newClaudePolicyCase(t, false, respond)
+}
+
+func newClaudePolicyCase(t *testing.T, approval bool, respond func(http.ResponseWriter, string, providerapi.Message)) *claudeCase {
 	t.Helper()
 	install := claudeFixture.get(t, "claudefixture", "../driver/claude/testdata/claudefixture")
-	f := &claudeCase{handoffCase: newHandoffCase(t, respond), executable: install.path}
+	f := &claudeCase{handoffCase: newHandoffCase(t, respond), executable: install.path, approval: approval}
 	f.configure(t, schedulerChat(1, 2, 12, 0), true)
 	f.mode(t, claudeInstance, "turn-simple")
 	return f
@@ -53,10 +58,10 @@ func (f *claudeCase) configure(t *testing.T, chat string, mcp bool) {
 	t.Helper()
 	writeSelectionConfig(t, f.config, fmt.Sprintf(`{"model":"test/vendor/native","models":{"subagent":%q},"provider":{
 		"test":{"protocol":"openai-chat","options":{"baseURL":%q},"models":{"vendor/native":{}}},
-		"work":{"driver":"codex","executable":%q,"model_ids":["vendor/model"]},
-		%q:{"driver":"claude","executable":%q,"model_ids":["alpha","vendor/alpha"]},%q:{"driver":"claude","executable":%q}},
+		"work":{"driver":"codex","executable":%q%s,"model_ids":["vendor/model"]},
+		%q:{"driver":"claude","executable":%q%s,"model_ids":["alpha","vendor/alpha"]},%q:{"driver":"claude","executable":%q}},
 		"mcp":{"enabled":%t},"chat":%s}`,
-		claudeModel, f.url, f.program, claudeInstance, f.executable, claudeAlt, f.executable, mcp, chat))
+		claudeModel, f.url, f.program, approvalField(f.setup.Approval), claudeInstance, f.executable, approvalField(f.approval), claudeAlt, f.executable, mcp, chat))
 }
 
 func (f *claudeCase) authRoot(instance string) string {

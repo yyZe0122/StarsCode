@@ -37,6 +37,7 @@ func TestCodexHostAbortCascadesWithOneCutoff(t *testing.T) {
 				"run":            {Calls: []codexfixture.HostCall{fixtureTask(`"pending"`, callArgs)}, Behavior: behavior},
 				"official child": {Behavior: "approval"},
 			})
+			f.setup.Approval = trigger == "eof"
 			provider := worktreeProvider(t, func(w http.ResponseWriter, _ *http.Request, _ selectionWireRequest, _ string, _ providerapi.Message) {
 				writeSelectionReply(w, "", worktreeTool("ask_user", "ask", `{"question":"waiting child"}`))
 			})
@@ -111,6 +112,7 @@ func TestCodexHostWithdrawsQueuedAndAdmittedWork(t *testing.T) {
 			f := newCodexTaskFixture(t, map[string]codexfixture.HostTurn{"run": {
 				Calls: []codexfixture.HostCall{fixtureTask(`"withdrawn"`, `{"prompt":"must not start"}`)}, Behavior: behavior,
 			}})
+			f.setup.Approval = stage == "queued"
 			provider := worktreeProvider(t, func(w http.ResponseWriter, _ *http.Request, _ selectionWireRequest, _ string, _ providerapi.Message) {
 				t.Error("a withdrawn child reached the Native provider")
 				writeSelectionReply(w, "unexpected")

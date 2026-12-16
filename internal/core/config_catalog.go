@@ -83,7 +83,8 @@ func (c *Core) ConfigCatalog(p localipc.ConfigCatalogParams) (result localipc.Co
 			if key != "" {
 				item.Model = inst.ID + "/" + key
 				for _, level := range inst.Efforts[key] {
-					if (candidateStep{Driver: inst.Driver, Model: item.Model, Effort: level}).valid() {
+					step := localipc.CandidateStep{Driver: inst.Driver, Model: item.Model, Effort: level}
+					if level != "" && step.ValidTurnTarget() {
 						item.Efforts = append(item.Efforts, level)
 					}
 				}
@@ -163,9 +164,12 @@ func (c *Core) catalogCapabilities(data providerconfig.CatalogData, inst provide
 		Child: root, HostTasks: root, Resume: root, Handoff: root}
 	if requiresEmptyRules && root.State == "allowed" {
 		out.Root = localipc.Capability{State: "conditional", Reason: "empty_rules_required"}
-		out.Resume = out.Root
+		out.Resume, out.Handoff = out.Root, out.Root
 		if inst.Driver == providerconfig.ACPDriver {
 			out.Resume.Conditions = []string{"verified_rule_free_session"}
+			if inst.Profile == providerconfig.LocalCommandACPProfile {
+				out.Resume.Conditions = append(out.Resume.Conditions, "acp_resume_required")
+			}
 		}
 	}
 	if !caps.NativeResume {

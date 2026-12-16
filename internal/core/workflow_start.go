@@ -9,6 +9,7 @@ import (
 	"github.com/yyZe0122/starscode/v2/internal/agentprofile"
 	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
+	"github.com/yyZe0122/starscode/v2/internal/promptlang"
 	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
 	"github.com/yyZe0122/starscode/v2/internal/workflow"
 )
@@ -22,7 +23,7 @@ type workflowTurn struct {
 	seed          *localipc.SeedAttachment
 	noMediaOutput bool
 	previousRunID string
-	admissionOnly bool // automatic claim, still known to be before backend session binding
+	admissionOnly bool // automatic claim, still known to precede delivery of the turn
 	control       *workflow.Control
 	controlInput  string
 	attempt       workflow.Attempt
@@ -34,7 +35,7 @@ type workflowTurn struct {
 }
 
 func (c *Core) WorkflowStart(params localipc.WorkflowStartParams) (localipc.StartTurnResult, error) {
-	return c.startTurn(localipc.StartTurnParams{Workspace: params.Workspace, Input: params.Input, VideoInput: params.VideoInput},
+	return c.startTurn(localipc.StartTurnParams{Workspace: params.Workspace, Input: params.Input, VideoInput: params.VideoInput, PromptLanguage: params.PromptLanguage},
 		&workflowTurn{access: profileAccess{noCandidates: params.NoProfileCandidates, noAntigravity: true},
 			ref: params.Ref, mainModel: params.MainModel, seed: params.SeedAttachment, noMediaOutput: !params.MediaOutput})
 }
@@ -58,88 +59,47 @@ func (wf *workflowTurn) seedModality() (string, error) {
 	return "", nil
 }
 
-func (c *Core) chooseWorkflowRoot(path string, wf *workflowTurn) (_ rootChoice, resultErr error) {
+func (c *Core) chooseWorkflowRoot(path string, wf *workflowTurn, lang promptlang.Language) (_ []rootChoice, resultErr error) {
 	w, err := c.resolveWorkflow(c.life, path, wf.ref, wf.mainModel)
 	if err != nil {
 		if errors.Is(err, driver.ProfileConflict) {
-			return rootChoice{}, selectionFailure(err)
+			return nil, selectionFailure(err)
 		}
-		return rootChoice{}, err
+		return nil, err
 	}
+	w.promptLanguage = lang
 	if err := w.checkAccess(wf.access); err != nil {
-		return rootChoice{}, err
+		return nil, err
 	}
 	if wf.noMediaOutput {
 		for _, n := range w.graph.Nodes {
 			if n.Kind == workflow.Planet && slices.ContainsFunc(n.Outputs, func(p workflow.Port) bool { return p.Modality == agentprofile.Image }) {
-				return rootChoice{}, localipc.CommandError("unsupported_command")
+				return nil, localipc.CommandError("unsupported_command")
 			}
 		}
 	}
 	if c.bindInteractions == nil && slices.ContainsFunc(w.graph.Nodes, func(n workflow.Node) bool { return n.Kind == workflow.HumanGate }) {
-		return rootChoice{}, selectionFailure(driver.ApprovalUnavailable)
+		return nil, selectionFailure(driver.ApprovalUnavailable)
 	}
 	star := *w.star.ProfileRef
-	var base rootCandidate
-	var picks map[string]*profileCandidate
 	snapshot, err := c.acquireSnapshot(func(snapshot *providerconfig.Snapshot) error {
-		base, err = c.profileRootCandidate(snapshot, w.workspace, star, *w.profiles[star], &w.star)
-		if err != nil {
-			return err
-		}
-		if err := c.checkRootModel(snapshot, localipc.StartTurnParams{}, base, false); err != nil {
-			return err
-		}
-		picks = make(map[string]*profileCandidate)
-		for _, n := range w.graph.Nodes {
-			if n.Kind != workflow.Planet {
-				continue
-			}
-			p := *w.profiles[*n.ProfileRef]
-			pick, _, err := c.firstProfileCandidate(snapshot, w.workspace, p, base.selection.Model, n.Model)
-			if err != nil {
-				return selectionFailure(err)
-			}
-			picks[n.NodeID] = pick
-			if err := checkLocalModel(snapshot, pick.selection(p)); err != nil {
-				return err
-			}
-		}
-		return nil
+		return c.checkProfileRootModel(snapshot, w.workspace, star, *w.profiles[star], localipc.StartTurnParams{PromptLanguage: lang}, &w.star)
 	})
 	if err != nil {
-		return rootChoice{}, err
+		return nil, err
 	}
 	defer func() {
 		if resultErr != nil {
 			c.releaseSnapshot(snapshot)
 		}
 	}()
-	if base.candidate == nil {
-		base, err = c.profileRootCandidate(snapshot, w.workspace, star, *w.profiles[star], &w.star)
-		if err != nil {
-			return rootChoice{}, err
-		}
+	// Host templates also contribute identifiers to model-visible state pages.
+	if w.graph.ContainsID(c.shouldWithholdInput) {
+		return nil, localipc.CommandError("workflow_invalid")
 	}
-	root, err := c.admitRoot(snapshot, localipc.StartTurnParams{}, w.workspace, base, false)
+	roots, _, err := c.workflowRoots(c.life, snapshot, w)
 	if err != nil {
-		return rootChoice{}, err
-	}
-	var models []workflowPlanetModel
-	for _, n := range w.graph.Nodes {
-		if n.Kind != workflow.Planet {
-			continue
-		}
-		p := w.profiles[*n.ProfileRef]
-		choice, _, err := c.preflightPlanet(snapshot, root, w.workspace, n, *p, picks[n.NodeID])
-		if err != nil {
-			var code localipc.CommandError
-			if errors.As(err, &code) {
-				return rootChoice{}, err
-			}
-			return rootChoice{}, selectionFailure(err)
-		}
-		models = append(models, planetModel(n.NodeID, choice))
+		return nil, err
 	}
 	// Derive both representations from the exact same successful resolution.
 	// No per-profile store participates in workflow execution.
@@ -149,15 +109,14 @@ func (c *Core) chooseWorkflowRoot(path string, wf *workflowTurn) (_ rootChoice, 
 	}
 	graph, err := workflow.NewExecutionGraph(w.graph, profiles)
 	if err != nil {
-		return rootChoice{}, workflowFailure(err)
+		return nil, workflowFailure(err)
 	}
 	digest, err := c.workflowSnapshots.Freeze(wf.ref, w.graph, profiles)
 	if err != nil {
-		return rootChoice{}, errStorage
+		return nil, errStorage
 	}
-	wf.graph, wf.digest, wf.profiles, wf.models = &graph, digest, profiles, models
-	root.spec.WorkflowStar = true
-	return root, nil
+	wf.graph, wf.digest, wf.profiles = &graph, digest, profiles
+	return roots, nil
 }
 
 // Check at lease acquisition and again after the Native session lookup.
@@ -199,7 +158,7 @@ func (wf *workflowTurn) rootSelection(s *treeState, previous driver.Selection) d
 	return previous
 }
 
-func (c *Core) resumeWorkflowRoot(snapshot *providerconfig.Snapshot, s *treeState, previous driver.Selection, wf *workflowTurn) (rootChoice, error) {
+func (c *Core) resumeWorkflowRoot(snapshot *providerconfig.Snapshot, s *treeState, previous driver.Selection, wf *workflowTurn, lang promptlang.Language) (rootChoice, error) {
 	w, profiles, err := c.workflowSnapshots.Read(s.workflowRef, s.workflowDigest)
 	if err != nil {
 		return rootChoice{}, errStorage
@@ -207,6 +166,9 @@ func (c *Core) resumeWorkflowRoot(snapshot *providerconfig.Snapshot, s *treeStat
 	graph, err := workflow.NewExecutionGraph(w, profiles)
 	if err != nil || !reflect.DeepEqual(graph, s.workflow.Graph) {
 		return rootChoice{}, errStorage
+	}
+	if w.ContainsID(c.shouldWithholdInput) {
+		return rootChoice{}, localipc.CommandError("credential_unavailable")
 	}
 	for _, p := range profiles {
 		if err := wf.access.check(p); err != nil {
@@ -223,7 +185,7 @@ func (c *Core) resumeWorkflowRoot(snapshot *providerconfig.Snapshot, s *treeStat
 	}
 	previous = wf.rootSelection(s, previous)
 	p := profiles[s.rootProfile.Ref]
-	root, err := c.admitExistingProfile(snapshot, s, localipc.StartTurnParams{}, previous, s.limits, false, p)
+	root, err := c.admitExistingProfile(snapshot, s, localipc.StartTurnParams{PromptLanguage: lang}, previous, s.limits, false, p)
 	if err != nil {
 		return rootChoice{}, err
 	}
@@ -284,18 +246,17 @@ func (r *turn) workflowProfile(ref driver.ProfileRef) (*agentprofile.ProfileV1, 
 	return &p, nil
 }
 
-// Both official supervisors return ConfigError from local launch checks
-// (installation, version, credential policy) before binding the session.
-// An arbitrary Resume error cannot establish that boundary.
+// Only explicit launch and policy rejections from Resume precede delivery
+// of the turn. A timeout or an arbitrary transport error is inconclusive.
 func workflowLaunchRejected(id string, err error) bool {
 	return (id == providerconfig.CodexDriver || id == providerconfig.ClaudeDriver) &&
-		errors.Is(err, providerconfig.ConfigError) && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded)
+		launchFailureCode(err) != "" && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded)
 }
 
 func (c *Core) continueWorkflow(r *turn) {
 	t := r.tree
 	next := &workflowTurn{access: r.profileAccess, previousRunID: r.id}
-	_, err := c.startTurn(localipc.StartTurnParams{Workspace: r.workspace, SessionID: &t.id}, next)
+	_, err := c.startTurn(localipc.StartTurnParams{Workspace: r.workspace, SessionID: &t.id, PromptLanguage: r.promptLanguage}, next)
 	if err == nil || !next.admissionOnly {
 		return
 	}

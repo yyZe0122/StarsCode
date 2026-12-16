@@ -10,15 +10,17 @@ import (
 	"github.com/yyZe0122/starscode/v2/internal/agentprofile"
 	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
+	"github.com/yyZe0122/starscode/v2/internal/promptlang"
 	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
 	"github.com/yyZe0122/starscode/v2/internal/workflow"
 )
 
 type resolvedWorkflow struct {
-	workspace string
-	graph     workflow.WorkflowV1
-	star      workflow.Node
-	profiles  map[driver.ProfileRef]*agentprofile.ProfileV1
+	workspace      string
+	promptLanguage promptlang.Language
+	graph          workflow.WorkflowV1
+	star           workflow.Node
+	profiles       map[driver.ProfileRef]*agentprofile.ProfileV1
 }
 
 func (w resolvedWorkflow) checkAccess(access profileAccess) error {
@@ -92,6 +94,7 @@ func (c *Core) WorkflowPreflight(ctx context.Context, params localipc.WorkflowPr
 	}
 	defer c.endActivity()
 	w, err := c.resolveWorkflow(ctx, params.Workspace, params.Ref, params.MainModel)
+	w.promptLanguage = params.PromptLanguage
 	if err != nil && !errors.Is(err, driver.ProfileConflict) {
 		return result, err
 	}
@@ -99,33 +102,78 @@ func (c *Core) WorkflowPreflight(ctx context.Context, params localipc.WorkflowPr
 		return result, err
 	}
 	snapshot, basis := c.preflightSnapshot()
-	// Node order is canonical by ID. Resolve the star first, even when it
-	// follows its planets, and never invent an all-effects parent.
-	var root rootChoice
+	_, result.Nodes, err = c.workflowRoots(ctx, snapshot, w)
+	if err != nil && result.Nodes == nil {
+		return localipc.WorkflowPreflightResult{}, err
+	}
+	result.Ref, result.Basis = params.Ref, basis
+	return result, c.templateReadError(ctx, nil)
+}
+
+// A viable supervisor must be able to delegate every node under its own
+// effective policy. Keep one coherent graph for diagnostics, never combine
+// successful rows from different parents into a fictitious approval.
+func (c *Core) workflowRoots(ctx context.Context, snapshot *providerconfig.Snapshot, w resolvedWorkflow) ([]rootChoice, []localipc.WorkflowNodePreflight, error) {
+	var roots []rootChoice
 	var starPick *profileCandidate
 	var rootErr error
-	var parentModel string
 	starRef := *w.star.ProfileRef
 	if p := w.profiles[starRef]; p != nil && snapshot != nil {
-		root, starPick, rootErr = c.chooseProfileRoot(snapshot, w.workspace, starRef, *p, localipc.StartTurnParams{}, &w.star)
-		// A rejected star can still identify a default-slot planet's driver.
-		// Only the admitted choice below can supply permissions.
-		if starPick != nil {
-			parentModel = starPick.selected().Model
-		} else if len(p.Fallbacks) == 0 {
-			parentModel = profileModel(snapshot, *p, "", w.star.Model)
+		roots, starPick, rootErr = c.profileRoots(ctx, snapshot, w.workspace, starRef, *p, localipc.StartTurnParams{PromptLanguage: w.promptLanguage}, &w.star)
+	}
+	if len(roots) == 0 {
+		// Still diagnose independent nodes when the star cannot be admitted.
+		roots = []rootChoice{{spec: driver.TurnSpec{PromptLanguage: w.promptLanguage}}}
+	}
+	var valid []rootChoice
+	var report []localipc.WorkflowNodePreflight
+	var failure error
+	for _, root := range roots {
+		rows, models, err := c.workflowNodes(ctx, snapshot, w, root, starPick, rootErr)
+		if rows == nil {
+			return nil, nil, err
+		}
+		if report == nil {
+			report, failure = rows, err
+		}
+		if err == nil {
+			if len(valid) == 0 {
+				report = rows
+			}
+			root.planets = models
+			root.spec.WorkflowStar = true
+			valid = append(valid, root)
 		}
 	}
-	result = localipc.WorkflowPreflightResult{Ref: params.Ref, Basis: basis}
+	if len(valid) != 0 {
+		return valid, report, nil
+	}
+	return nil, report, failure
+}
+
+func (c *Core) workflowNodes(ctx context.Context, snapshot *providerconfig.Snapshot, w resolvedWorkflow, root rootChoice, starPick *profileCandidate, rootErr error) ([]localipc.WorkflowNodePreflight, []workflowPlanetModel, error) {
+	parentModel := root.spec.Selection.Model
+	if parentModel != "" {
+		starPick = root.evidence.Candidate
+	} else if starPick != nil {
+		parentModel = starPick.selected().Model
+	} else if p := w.profiles[*w.star.ProfileRef]; p != nil && snapshot != nil && len(p.Fallbacks) == 0 {
+		parentModel = profileModel(snapshot, *p, "", w.star.Model)
+	}
+	var rows []localipc.WorkflowNodePreflight
+	var models []workflowPlanetModel
+	failure := rootErr
+	delegation := workflowDelegationReason(snapshot, root)
 	for _, n := range w.graph.Nodes {
 		if err := c.templateReadError(ctx, nil); err != nil {
-			return localipc.WorkflowPreflightResult{}, err
+			return nil, nil, err
 		}
 		row := localipc.WorkflowNodePreflight{NodeID: n.NodeID}
 		if n.Kind == workflow.HumanGate {
 			row.State, row.Reason = "conditional", "human_approval_required"
 		} else if p := w.profiles[*n.ProfileRef]; p == nil {
 			row.State, row.Reason = "blocked", string(driver.ProfileConflict)
+			failure = localipc.CommandError(driver.ProfileConflict)
 		} else {
 			if n.Kind == workflow.Star {
 				n = w.star
@@ -138,16 +186,22 @@ func (c *Core) WorkflowPreflight(ctx context.Context, params localipc.WorkflowPr
 			case n.Kind == workflow.Star:
 				row.State, row.Reason, check = "allowed", "supported", rootErr
 				pick = starPick
+				if check == nil && (!root.adapter.caps.HostTasks || root.spec.Selection.Permission&driver.Task == 0) {
+					check = driver.PermissionUnsupported
+				}
+			case root.spec.Selection.Driver == "":
+				row.State, row.Reason = "conditional", "parent_call_required"
+				pick, check = c.checkUnparentedProfile(ctx, snapshot, w.workspace, *p, parentModel, &n)
 			default:
 				row.State = "conditional"
-				if root.spec.Selection.Driver == "" {
-					row.Reason = "parent_call_required"
-					pick, check = c.checkUnparentedProfile(snapshot, w.workspace, *p, parentModel, &n)
-				} else {
-					pick, _, check = c.firstProfileCandidate(snapshot, w.workspace, *p, parentModel, n.Model)
-					if check == nil {
-						_, row.Reason, check = c.preflightPlanet(snapshot, root, w.workspace, n, *p, pick)
-					}
+				var choice childChoice
+				pick, check = c.preflightPlanetCandidate(ctx, snapshot, w.workspace, *p, parentModel, n.Model, func(candidate *profileCandidate) error {
+					var err error
+					choice, row.Reason, err = c.preflightPlanet(snapshot, root, w.workspace, n, *p, candidate)
+					return err
+				})
+				if check == nil {
+					models = append(models, planetModel(n.NodeID, choice))
 				}
 			}
 			if pick != nil {
@@ -161,14 +215,73 @@ func (c *Core) WorkflowPreflight(ctx context.Context, params localipc.WorkflowPr
 					errors.As(selectionFailure(check), &code)
 				}
 				if code == "engine_error" {
-					return localipc.WorkflowPreflightResult{}, errStorage
+					return nil, nil, errStorage
 				}
 				row.State, row.Reason = "blocked", string(code)
+				if n.Kind == workflow.Planet && delegation != "" && pick != nil {
+					switch driver.SelectionError(code) {
+					case driver.PermissionEscalation, driver.TreeDepthLimit, driver.TreeNodeLimit:
+						row.Reason = c.blockedPlanetReason(snapshot, root, n, *p, pick)
+					}
+				}
+				if failure == nil {
+					failure = code
+				}
+			}
+			// Node quota is enforced on the first child, not on root
+			// admission. Explain it here without changing failure.
+			if n.Kind == workflow.Star && delegation != "" {
+				row.State, row.Reason = "blocked", delegation
 			}
 		}
-		result.Nodes = append(result.Nodes, row)
+		rows = append(rows, row)
 	}
-	return result, c.templateReadError(ctx, nil)
+	return rows, models, failure
+}
+
+// Explain the effective Task bit on this candidate, not on the first model
+// in the catalog. A rejected root retains its own admission error.
+func workflowDelegationReason(snapshot *providerconfig.Snapshot, root rootChoice) string {
+	switch {
+	case root.spec.Selection.Driver == "":
+		return ""
+	case !root.adapter.caps.HostTasks:
+		return "host_tasks_unsupported"
+	case !snapshot.Chat.TaskEnabled():
+		return "task_disabled"
+	case root.limits.MaxDepth == 0:
+		return string(driver.TreeDepthLimit)
+	case root.spec.Selection.Permission&driver.Task == 0:
+		return "star_task_missing"
+	case root.limits.MaxTreeNodes <= 1:
+		return string(driver.TreeNodeLimit)
+	}
+	return ""
+}
+
+// The delegation gate precedes child permission and media checks. Diagnose
+// those on the same failed pick, without granting Task or trying another
+// model. This result never enters admission or the frozen bindings.
+func (c *Core) blockedPlanetReason(snapshot *providerconfig.Snapshot, root rootChoice, n workflow.Node, p agentprofile.ProfileV1, pick *profileCandidate) string {
+	selected := pick.selection(p)
+	adapter := c.drivers[selected.Driver]
+	ancestor := root.spec.Selection
+	ancestor.Permission &= p.Permissions() &^ driver.Task
+	selected, err := c.chooseChild(snapshot, adapter, NodeSpec{Selection: selected}, selected, ancestor, taskNode{}, "",
+		root.limits.MaxDepth == 1, p.Worktree == agentprofile.Isolated)
+	if err == nil && root.spec.RequireApproval && adapter.kind == nativeDriver && selected.Permission&driver.MutatingEffects != 0 {
+		err = driver.PermissionUnsupported
+	}
+	if err == nil {
+		err = c.checkWorkflowMedia(snapshot, selected, &p, n)
+	}
+	if err != nil {
+		var code localipc.CommandError
+		if errors.As(selectionFailure(err), &code) && code != "engine_error" {
+			return string(code)
+		}
+	}
+	return "parent_delegation_blocked"
 }
 
 // Project the driver independently of admission so a rejected mode, role or
@@ -190,7 +303,7 @@ func (c *Core) preflightPlanet(snapshot *providerconfig.Snapshot, root rootChoic
 		workspace: workspace, candidate: candidate,
 		selection: root.spec.Selection, adapter: root.adapter, limits: root.limits,
 		nodes: 1, rulesReady: true, limitedSteps: root.budget.LimitedSteps,
-		workflow: true, workflowModel: root.spec.Selection.Model,
+		workflow: true, workflowModel: root.spec.Selection.Model, requireApproval: root.spec.RequireApproval,
 	}
 	req := NodeSpec{Selection: driver.Selection{Model: n.Model}}
 	choice, err := c.prepareChild(snapshot, parent, req, taskNode{}, "", &p)
@@ -201,6 +314,14 @@ func (c *Core) preflightPlanet(snapshot *providerconfig.Snapshot, root rootChoic
 	if err := c.checkWorkflowMedia(snapshot, selected, &p, n); err != nil {
 		return choice, "", err
 	}
+	// Compare only effects the planet could otherwise use. A workflow
+	// planet never delegates, and plan, isolation and global settings
+	// restrict it independently of its parent.
+	requested := p.Permissions() & driver.MutatingEffects & providerconfig.EffectPermissions(snapshot.Chat, snapshot.MCP)
+	if p.Mode == driver.Plan || p.Role == driver.RoleExplore {
+		requested = 0
+	}
+	reason := "parent_call_required"
 	if choice.mode == isolateWorktree {
 		// Reject known nesting and missing Git roots without running Git.
 		// The checkout, commit and its own project rules remain unverified.
@@ -215,8 +336,13 @@ func (c *Core) preflightPlanet(snapshot *providerconfig.Snapshot, root rootChoic
 		if err != nil || !entry.IsDir() && !entry.Mode().IsRegular() {
 			return choice, "", errWorktreeRepository
 		}
-		return choice, "worktree_check_required", nil
+		requested &^= driver.WorktreeForbiddenEffects
+		reason = "worktree_check_required"
+	} else {
+		_, err = c.resolveProfileRules(root.spec.PromptLanguage, workspace, selected, choice.adapter.kind, *n.ProfileRef, p.InitialPrompt)
 	}
-	_, err = c.resolveProfileRules(workspace, selected, choice.adapter.kind, *n.ProfileRef, p.InitialPrompt)
-	return choice, "parent_call_required", err
+	if requested&^parent.selection.Permission != 0 {
+		reason = "parent_permission_narrowed"
+	}
+	return choice, reason, err
 }

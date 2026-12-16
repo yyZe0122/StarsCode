@@ -35,12 +35,14 @@ const (
 
 type Scenario struct {
 	Config            string
+	Approval          bool
 	Behavior          string
 	Child             string
 	UsageReplay       string
 	HostTurns         map[string]HostTurn
 	RecordTurnHistory bool
 	ReuseThread       string
+	UniqueThreads     bool
 }
 
 type Record struct {
@@ -107,10 +109,13 @@ func Run(exe string, args []string) error {
 	}
 	wantArgs := []string{"-c", `cli_auth_credentials_store="file"`, "-c", `mcp_oauth_credentials_store="file"`,
 		"-c", "project_doc_max_bytes=0", "-c", "agents.enabled=false", "-c", "features.multi_agent_v2=false",
-		"-c", "features.tool_call_mcp_elicitation=true", "-c", "features.default_mode_request_user_input=true",
-		"-c", "sandbox_workspace_write.network_access=false", "-c", "sandbox_workspace_write.writable_roots=[]",
-		"-c", "sandbox_workspace_write.exclude_tmpdir_env_var=true", "-c", "sandbox_workspace_write.exclude_slash_tmp=true",
-		"app-server", "--listen", "stdio://", "--strict-config"}
+		"-c", "features.tool_call_mcp_elicitation=true", "-c", "features.default_mode_request_user_input=true"}
+	if setup.Approval {
+		wantArgs = append(wantArgs,
+			"-c", "sandbox_workspace_write.network_access=false", "-c", "sandbox_workspace_write.writable_roots=[]",
+			"-c", "sandbox_workspace_write.exclude_tmpdir_env_var=true", "-c", "sandbox_workspace_write.exclude_slash_tmp=true")
+	}
+	wantArgs = append(wantArgs, "app-server", "--listen", "stdio://", "--strict-config")
 	if !slices.Equal(args, wantArgs) {
 		return errors.New("app-server argv mismatch")
 	}
@@ -176,6 +181,7 @@ type fakeCodexServer struct {
 	asyncRequest        *fixtureRequest
 	registered          map[string]bool
 	hostTurn            bool
+	listCount           int
 }
 
 func (f *fakeCodexServer) receive() (fakeCodexRPC, error) {
@@ -218,6 +224,10 @@ func (f *fakeCodexServer) announce(method string, extra map[string]any) error {
 
 func (f *fakeCodexServer) serve() error {
 	var initialized bool
+	sandbox, approval := "danger-full-access", "never"
+	if f.setup.Approval {
+		sandbox, approval = "workspace-write", "untrusted"
+	}
 	for {
 		msg, err := f.receive()
 		if err == io.EOF {
@@ -315,8 +325,8 @@ func (f *fakeCodexServer) serve() error {
 			}
 		case "thread/start":
 			cwd, _ := os.Getwd()
-			if params.Cwd != cwd || params.Sandbox != "workspace-write" ||
-				params.Approval != "untrusted" || params.Reviewer != "user" || params.Model == "" {
+			if params.Cwd != cwd || params.Sandbox != sandbox ||
+				params.Approval != approval || params.Reviewer != "user" || params.Model == "" {
 				return errors.New("invalid thread/start policy")
 			}
 			if f.setup.Behavior == "request-during-bind" {
@@ -329,8 +339,11 @@ func (f *fakeCodexServer) serve() error {
 				}
 				continue
 			}
-			if f.setup.HostTurns != nil {
+			if f.setup.HostTurns != nil || f.setup.UniqueThreads {
 				f.ref = newFixtureThread()
+			}
+			if err := f.saveTurns(nil); err != nil {
+				return err
 			}
 			if err := f.setHostRegistration(params.DynamicTools); err != nil {
 				return err
@@ -344,12 +357,14 @@ func (f *fakeCodexServer) serve() error {
 			if err := f.bind(msg, params.Model); err != nil {
 				return err
 			}
-		case "thread/resume":
-			if f.setup.HostTurns != nil && len(params.Thread) == 36 && filepath.Base(params.Thread) == params.Thread {
-				f.ref = params.Thread
+		case "thread/turns/list":
+			if err := f.listTurns(msg, params.Thread); err != nil {
+				return err
 			}
+		case "thread/resume":
+			f.selectThread(params.Thread)
 			if params.Thread != f.ref || !params.Exclude || params.Model != "" || params.Cwd != "" || params.DynamicTools != nil ||
-				params.Sandbox != "workspace-write" || params.Approval != "untrusted" || params.Reviewer != "user" {
+				params.Sandbox != sandbox || params.Approval != approval || params.Reviewer != "user" {
 				return errors.New("invalid thread/resume binding")
 			}
 			model, err := os.ReadFile(f.threadPath())
@@ -380,14 +395,20 @@ func (f *fakeCodexServer) serve() error {
 				}
 			}
 			f.turnID = fakeCodexTurnNext
+			if turns, err := f.readTurns(); err == nil && len(turns) != 0 && turns[0].ID != fakeCodexTurn {
+				f.turnID = newFixtureThread()
+			}
 		case "thread/inject_items":
 			if params.Thread != f.ref || len(params.Items) != 1 || params.Items[0].Role != "developer" || params.Items[0].Type != "message" {
 				return errors.New("expected one developer item on the bound thread")
 			}
 			content := params.Items[0].Content
-			if len(content) < 1 || len(content) > 2 || content[0].Type != "input_text" || !strings.Contains(content[0].Text, "following turn") ||
-				(len(content) == 1 && !strings.Contains(content[0].Text, "clear all previous")) ||
-				(len(content) == 2 && (content[1].Type != "input_text" || !strings.Contains(content[0].Text, "supersede all previous"))) {
+			if len(content) < 1 || len(content) > 2 || content[0].Type != "input_text" ||
+				(len(content) == 1 && !strings.HasSuffix(content[0].Text, "For the immediately following turn, clear all previous StarsCode rules. There are no StarsCode rules for this turn.") &&
+					!strings.HasSuffix(content[0].Text, "仅对紧接的这一轮清空此前所有 StarsCode 规则。本轮没有 StarsCode 规则。")) ||
+				(len(content) == 2 && (content[1].Type != "input_text" ||
+					!strings.HasSuffix(content[0].Text, "StarsCode rules for the immediately following turn only. These rules supersede all previous StarsCode rules.") &&
+						!strings.HasSuffix(content[0].Text, "以下 StarsCode 规则仅适用于紧接的这一轮，取代此前所有 StarsCode 规则。"))) {
 				return errors.New("invalid turn-only developer input")
 			}
 			row := Record{Method: "inject", Thread: f.ref, Header: content[0].Text}
@@ -443,6 +464,9 @@ func (f *fakeCodexServer) serve() error {
 			if params.Thread != f.ref {
 				return errors.New("turn started on another thread")
 			}
+			if err := f.updateTurn("inProgress"); err != nil {
+				return err
+			}
 			if f.setup.RecordTurnHistory {
 				if err := AppendRecord(f.threadPath()+".history", entry); err != nil {
 					return err
@@ -472,7 +496,7 @@ func newFixtureThread() string {
 
 func (f *fakeCodexServer) threadPath() string {
 	name := ".fixture-thread"
-	if f.setup.HostTurns != nil {
+	if f.setup.HostTurns != nil || f.setup.UniqueThreads {
 		name += "-" + f.ref
 	}
 	return filepath.Join(f.home, name)
@@ -484,15 +508,15 @@ func (f *fakeCodexServer) requirements() any {
 	case "bad-requirements":
 		return json.RawMessage(`{"featureRequirements":{"multi_agent_v2":true}}`)
 	case "approval-list-mixed":
-		return json.RawMessage(`{"allowedApprovalPolicies":["untrusted",` + granular + `]}`)
+		return json.RawMessage(`{"allowedApprovalPolicies":["never",` + granular + `]}`)
 	case "approval-list-empty":
 		return json.RawMessage(`{"allowedApprovalPolicies":[]}`)
 	case "approval-list-granular":
 		return json.RawMessage(`{"allowedApprovalPolicies":[` + granular + `]}`)
 	case "approval-list-other":
-		return json.RawMessage(`{"allowedApprovalPolicies":["on-request","never"]}`)
+		return json.RawMessage(`{"allowedApprovalPolicies":["on-request","untrusted"]}`)
 	case "approval-list-malformed":
-		return json.RawMessage(`{"allowedApprovalPolicies":["untrusted",{"granular":{"sandbox_approval":true}}]}`)
+		return json.RawMessage(`{"allowedApprovalPolicies":["never",{"granular":{"sandbox_approval":true}}]}`)
 	}
 	return nil
 }
@@ -530,9 +554,13 @@ func (f *fakeCodexServer) bind(msg fakeCodexRPC, model string) error {
 	cwd, _ := os.Getwd()
 	ref, state := f.ref, "idle"
 	parent := ""
-	sandbox, reviewer := "workspaceWrite", "user"
-	roots := []string{}
-	network, excludeTmp := false, true
+	approval, reviewer := "never", "user"
+	sandbox := map[string]any{"type": "dangerFullAccess"}
+	if f.setup.Approval {
+		approval = "untrusted"
+		sandbox = map[string]any{"type": "workspaceWrite", "networkAccess": false, "writableRoots": []string{},
+			"excludeTmpdirEnvVar": true, "excludeSlashTmp": true}
+	}
 	switch f.setup.Behavior {
 	case "busy":
 		state = "active"
@@ -547,23 +575,21 @@ func (f *fakeCodexServer) bind(msg fakeCodexRPC, model string) error {
 	case "wrong-cwd":
 		cwd = filepath.Dir(cwd)
 	case "wrong-policy":
-		sandbox, reviewer = "dangerFullAccess", "autoReview"
+		sandbox, reviewer = map[string]any{"type": "dangerFullAccess"}, "autoReview"
 	case "wide-network":
-		network = true
+		sandbox["networkAccess"] = true
 	case "wide-roots":
-		roots = []string{cwd, filepath.Dir(cwd)}
+		sandbox["writableRoots"] = []string{cwd, filepath.Dir(cwd)}
 	case "wrong-root":
-		roots = []string{filepath.Dir(cwd)}
+		sandbox["writableRoots"] = []string{filepath.Dir(cwd)}
 	case "explicit-workspace-root":
-		roots = []string{cwd}
+		sandbox["writableRoots"] = []string{cwd}
 	case "wide-tmp":
-		excludeTmp = false
+		sandbox["excludeTmpdirEnvVar"] = false
 	}
 	return f.reply(msg, map[string]any{
-		"thread": map[string]any{"id": ref, "status": map[string]string{"type": state}, "cwd": cwd, "model": model, "ephemeral": false, "parentThreadId": parent},
-		"cwd":    cwd, "model": model, "approvalPolicy": "untrusted", "approvalsReviewer": reviewer,
-		"sandbox": map[string]any{"type": sandbox, "networkAccess": network, "writableRoots": roots,
-			"excludeTmpdirEnvVar": excludeTmp, "excludeSlashTmp": true},
+		"thread": map[string]any{"id": ref, "status": map[string]string{"type": state}, "cwd": cwd, "model": model, "ephemeral": false, "parentThreadId": parent, "cliVersion": "0.171.0"},
+		"cwd":    cwd, "model": model, "approvalPolicy": approval, "approvalsReviewer": reviewer, "sandbox": sandbox,
 	})
 }
 
@@ -663,6 +689,9 @@ func (f *fakeCodexServer) startTurn(msg fakeCodexRPC, input string) error {
 }
 
 func (f *fakeCodexServer) terminal(state string) error {
+	if err := f.updateTurn(state); err != nil {
+		return err
+	}
 	return f.announce("turn/completed", map[string]any{"turn": map[string]any{
 		"id": f.turnID, "status": state, "error": RPCSentinel,
 	}})

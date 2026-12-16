@@ -236,6 +236,8 @@ func TestClaudeSingleSlotMixedTreeInteractions(t *testing.T) {
 			if leaf == codex.ID {
 				model, kind, answer = "work/vendor/model", localipc.ApprovalKind, "allow"
 				f.setup.HostTurns[prompt] = codexfixture.HostTurn{Behavior: "approval"}
+				f.setup.Approval = true
+				f.configure(t, schedulerChat(1, 2, 12, 0), true)
 				f.setBehavior(t, "")
 			}
 			actions := append([]claudeAction{{Init: "default"}}, claudeTask("dispatch", "leaf-call", "opaque-id", claudeFrame{"prompt": prompt, "model": model})...)
@@ -418,7 +420,7 @@ func TestClaudeChildColdResumeKeepsBindingAndRegistration(t *testing.T) {
 						writeSelectionReply(w, "", worktreeTask("resume", fmt.Sprintf(`{"prompt":"again","task_id":%q}`, childID)))
 						return
 					}
-					if input == "wrong UUID" && !strings.Contains(last.Content, "Claude Code") {
+					if input == "wrong UUID" && !strings.Contains(last.Content, "task_start_failed") {
 						t.Errorf("wrong UUID did not reach the Native parent as a binding failure: %q", last.Content)
 					}
 				case "try from sibling":
@@ -490,7 +492,7 @@ func TestClaudeChildColdResumeKeepsBindingAndRegistration(t *testing.T) {
 			parent := codexRootCall(t, cold, probe).ref
 			before := len(f.events(t, ""))
 			_, err = cold.AdmitChild(parent, NodeSpec{TaskID: unbound.TaskID})
-			taskFailure(t, err, driver.BindingMismatch)
+			taskFailure(t, err, driver.TaskNotResumable)
 			_, err = cold.AdmitChild(parent, NodeSpec{TaskID: childID, Selection: driver.Selection{BackendRef: "25b8502b-277d-47bb-b26e-20d2f7803bc9"}})
 			taskFailure(t, err, driver.BindingMismatch)
 			_, err = cold.AdmitChild(parent, NodeSpec{TaskID: childID, Selection: driver.Selection{Provider: claudeAlt}})
@@ -617,14 +619,14 @@ func claudeWithdraw(request string) claudeAction {
 
 func TestClaudeTaskApprovalAndQueuedWithdrawal(t *testing.T) {
 	var executions atomic.Int32
-	f := newClaudeCase(t, func(w http.ResponseWriter, input string, _ providerapi.Message) {
+	f := newClaudePolicyCase(t, true, func(w http.ResponseWriter, input string, _ providerapi.Message) {
 		if input != "same input" {
 			t.Errorf("withdrawn task reached Native: %q", input)
 		}
 		executions.Add(1)
 		writeSelectionReply(w, "task completed")
 	})
-	args := claudeFrame{"prompt": "same input", "model": "test/vendor/native", "independent": true}
+	args := claudeFrame{"prompt": "same input", "model": "test/vendor/native", "kind": "explore", "independent": true}
 	approval := claudeRequest("approved-tool", claudeTaskTool, args)
 	approval[1].Frame["request"].(claudeFrame)["mcp_server"] = claudeFrame{"name": "starscode", "source": "sdk"}
 	actions := append([]claudeAction{{Init: "default"}}, approval...)

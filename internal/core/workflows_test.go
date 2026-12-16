@@ -63,7 +63,7 @@ func TestWorkflowPreflightIPC(t *testing.T) {
 		{NodeID: "image", Driver: "native", State: "blocked", Reason: "modality_unsupported"},
 		{NodeID: "isolated", Driver: "native", State: "conditional", Reason: "worktree_check_required"},
 		{NodeID: "plain", Driver: "native", State: "conditional", Reason: "parent_call_required"},
-		{NodeID: "planet", Driver: "acp", State: "blocked", Reason: "permission_unsupported"},
+		{NodeID: "planet", Driver: "native", State: "conditional", Reason: "parent_call_required"},
 		{NodeID: "star", Driver: "native", State: "allowed", Reason: "supported"},
 	}
 	check := func(basis string) {
@@ -86,7 +86,6 @@ func TestWorkflowPreflightIPC(t *testing.T) {
 	writeChildProfile(t, config, driver.GlobalScope, claude)
 	want[0].Driver, want[0].Reason = "", "profile_conflict"
 	want[1].Reason = "unknown_provider"
-	want[6] = localipc.WorkflowNodePreflight{NodeID: "planet", Driver: "native", State: "conditional", Reason: "parent_call_required"}
 	check("prospective")
 	get := localipc.WorkflowGetParams{Scope: receipt.Scope, WorkflowID: receipt.WorkflowID}
 	got := resultWire[localipc.WorkflowGetResult](t, callWire(t, peer, "get", localipc.WorkflowGet, get), "get")
@@ -136,7 +135,8 @@ func TestWorkflowEphemeralCeiling(t *testing.T) {
 	}
 	q := localipc.WorkflowPreflightParams{Workspace: dir, Ref: workflow.Ref{Scope: p.Scope, WorkflowID: p.WorkflowID, Revision: page.Workflows[0].Revision}}
 	got := resultWire[localipc.WorkflowPreflightResult](t, callWire(t, peer, "check", localipc.WorkflowPreflight, q), "check")
-	if len(got.Nodes) != 3 || got.Nodes[1] != (localipc.WorkflowNodePreflight{NodeID: "planet", Driver: "native", State: "blocked", Reason: "permission_escalation"}) {
+	if len(got.Nodes) != 3 || got.Nodes[1] != (localipc.WorkflowNodePreflight{NodeID: "planet", Driver: "native", State: "blocked", Reason: "parent_delegation_blocked"}) ||
+		got.Nodes[2] != (localipc.WorkflowNodePreflight{NodeID: "star", Driver: "native", State: "blocked", Reason: "star_task_missing"}) {
 		t.Fatalf("delegation exceeded root permission ceiling: %+v", got)
 	}
 	_, err = c.WorkflowSave(t.Context(), p)

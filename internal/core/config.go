@@ -2,14 +2,19 @@ package core
 
 import (
 	"errors"
+	"slices"
 
 	"github.com/yyZe0122/starscode/v2/internal/diagnostics"
+	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
 	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
 )
 
 // Never attach paths, parsed values or system errors to management receipts.
 func configFailure(err error) error {
+	if err == localipc.CommandError("unsupported_command") {
+		return err
+	}
 	for _, code := range []error{providerconfig.ErrConflict, providerconfig.ErrUnsafe, providerconfig.ErrExists,
 		providerconfig.ErrInvalid, providerconfig.ErrInUse, providerconfig.ErrCredential, providerconfig.ErrShared} {
 		if errors.Is(err, code) {
@@ -26,6 +31,21 @@ func (c *Core) readConfigInputs() (providerconfig.Inputs, error) {
 func (c *Core) configReceipt(in providerconfig.Inputs) localipc.ConfigWriteReceipt {
 	saved := in.Revision(c.configKey[:])
 	return localipc.ConfigWriteReceipt{SavedRevision: saved}
+}
+
+// In addition to the saved file, guard credentials still in use by older
+// turns. The caller already holds configMu, as it does for publication.
+func (c *Core) privateRoleLocked(role string) bool {
+	if sensitiveInputFormat.MatchString(role) || c.savedCreds.ContainsCredential(role) ||
+		c.snapshot != nil && c.snapshot.ContainsCredential(role) {
+		return true
+	}
+	for live := range c.inUse {
+		if live != c.snapshot && live.ContainsCredential(role) {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *Core) recordConfig(op diagnostics.Operation, err error, id diagnostics.ProviderID) {
@@ -61,7 +81,19 @@ func (c *Core) ConfigGet(p localipc.ConfigGetParams) (result localipc.ConfigGetR
 		return result, configFailure(err)
 	}
 	receipt := c.configReceipt(in)
-	result.Config = localipc.ConfigView{Inspection: in.Inspect(p.ProviderID, p.ModelKey), SavedRevision: receipt.SavedRevision, RestartRequired: receipt.RestartRequired}
+	result.Config = localipc.ConfigView{SavedRevision: receipt.SavedRevision, RestartRequired: receipt.RestartRequired}
+	if p.Roles {
+		if p.ProviderID != "" || p.ModelKey != "" {
+			return result, localipc.CommandError("config_invalid")
+		}
+		view := in.InspectRoles()
+		if slices.ContainsFunc(view.Roles, c.privateRoleLocked) {
+			return result, localipc.CommandError("config_invalid")
+		}
+		result.Config.Inspection = view
+	} else {
+		result.Config.Inspection = in.Inspect(p.ProviderID, p.ModelKey)
+	}
 	if c.runtimeRevision == receipt.SavedRevision && in.ReferencesCurrent(c.snapshot) {
 		result.Config.RuntimeRevision = new(c.runtimeRevision)
 	}
@@ -102,8 +134,49 @@ func (c *Core) saveConfig(expected string, init bool, edit func(providerconfig.I
 	return result, nil
 }
 
+// A sparse patch, deletion or binding can name a saved command without
+// repeating its profile. Follow profile changes in the same atomic batch.
+func authorizeConfigApply(in providerconfig.Inputs, p localipc.ConfigApplyParams) error {
+	if !p.NoLocalCommand && !p.NoOfficialModels && !p.NoTurnEffort {
+		return nil
+	}
+	local := in.LocalCommandProviders()
+	for _, op := range p.Ops {
+		id := op.ProviderID
+		if op.Op == "set_binding" && op.Ref != nil {
+			id, _, _ = driver.SplitModelRef(*op.Ref)
+		}
+		if local[id] && p.NoLocalCommand {
+			return localipc.CommandError("unsupported_command")
+		}
+		switch op.Op {
+		case "delete_provider":
+			delete(local, id)
+		case "put_provider":
+			if profile, supplied := op.Fields["acp_profile"]; supplied {
+				local[id] = profile == providerconfig.LocalCommandACPProfile
+			}
+			_, efforts := op.Fields["model_efforts"]
+			if local[id] {
+				if p.NoLocalCommand || efforts && p.NoTurnEffort {
+					return localipc.CommandError("unsupported_command")
+				}
+			} else if efforts && p.NoOfficialModels {
+				return localipc.CommandError("unsupported_command")
+			}
+		}
+	}
+	return nil
+}
+
 func (c *Core) ConfigApply(p localipc.ConfigApplyParams) (localipc.ConfigWriteResult, error) {
 	result, err := c.saveConfig(p.ExpectedRevision, false, func(in providerconfig.Inputs) (providerconfig.Inputs, error) {
+		if len(p.Ops) == 1 && p.Ops[0].Op == "add_role" && c.privateRoleLocked(p.Ops[0].Role) {
+			return in, providerconfig.ErrInvalid
+		}
+		if err := authorizeConfigApply(in, p); err != nil {
+			return in, err
+		}
 		return in.Apply(p.Ops)
 	})
 	var id diagnostics.ProviderID

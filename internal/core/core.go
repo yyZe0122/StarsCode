@@ -196,18 +196,19 @@ func assembleCore(configDir string, drivers driverRegistry, options startOptions
 	rand.Read(c.configKey[:])
 	c.inUse = make(map[*providerconfig.Snapshot]snapshotUse)
 	capabilities := []string{
-		"tree", localipc.TurnSelection, localipc.TurnEffort, localipc.TurnRules, localipc.TurnDeadline, localipc.HumanInteractions, localipc.TurnHandoff,
+		"tree", localipc.TurnSelection, localipc.TurnEffort, localipc.TurnRules, localipc.TurnDeadline, localipc.HumanInteractions, localipc.TurnHandoff, localipc.SharedContext,
 		localipc.LatestRoot, localipc.RootView, localipc.ListRoots, localipc.RootHistory, localipc.ConfigCatalog, localipc.DiagnosticsLogs,
-		localipc.TaskCancel, localipc.WorkspaceIndex, localipc.TaskHistory, localipc.SessionManage,
-		localipc.AgentProfilesRead, localipc.AgentProfilesUse, localipc.ProfileModelCandidates,
+		localipc.TaskCancel, localipc.WorkspaceIndex, localipc.SessionAgentStatus, localipc.TaskHistory, localipc.TurnSteering, localipc.SessionManage,
+		localipc.AgentProfilesRead, localipc.AgentProfilesUse, localipc.ProfileModelCandidates, localipc.ProfileUsage,
 		localipc.WorkflowsRead, localipc.WorkflowsUse, localipc.WorkflowsRun, localipc.WorkflowsControl, localipc.WorkflowsView,
-		localipc.WorkflowModelSelection,
+		localipc.WorkflowModelSelection, localipc.ListWorkflowRuns,
 		localipc.MediaAttachments, localipc.MediaRead, localipc.MediaOutput, localipc.MediaVideoInput,
 	}
 	if !ephemeral {
 		capabilities = append(capabilities, localipc.WorkspaceDiff, localipc.MediaExport, localipc.ConfigManage, localipc.ModelRules, localipc.OfficialLocalAuth, localipc.AgentProfilesManage, localipc.WorkflowsManage,
 			localipc.ProviderProbe, localipc.ProviderModelsDiscover, localipc.PresetModelsDiscover, localipc.ModelMetadataRefresh,
-			localipc.OfficialCLICheck, localipc.OfficialSetupCheck, localipc.OfficialModelsDiscover, localipc.ModelFallbackNotice)
+			localipc.OfficialCLICheck, localipc.OfficialSetupCheck, localipc.OfficialModelsDiscover, localipc.ModelFallbackNotice,
+			localipc.ACPLocalCommand, localipc.ACPInspect)
 	}
 	server, err := localipc.NewServer(c.instance, capabilities, c)
 	if err != nil {

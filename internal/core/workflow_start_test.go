@@ -66,7 +66,7 @@ func TestWorkflowStartFrozenSuccessor(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	q := localipc.WorkflowStartParams{Workspace: dir, Input: "first instruction",
+	q := localipc.WorkflowStartParams{Workspace: dir, Input: "first instruction", PromptLanguage: "zh",
 		Ref: workflow.Ref{Scope: save.Scope, WorkflowID: save.WorkflowID, Revision: got.WorkflowWrite.Revision}}
 	peer := versionedPeer(t, listener, 7, localipc.WorkflowsRun)
 	start := func() localipc.StartTurnResult {
@@ -77,7 +77,7 @@ func TestWorkflowStartFrozenSuccessor(t *testing.T) {
 		select {
 		case call := <-calls:
 			var page workflowPage
-			if !call.opts.Tasks.WorkflowStar || !strings.Contains(call.opts.Rules.Text, star.InitialPrompt) ||
+			if call.opts.PromptLanguage != q.PromptLanguage || !call.opts.Tasks.WorkflowStar || !strings.Contains(call.opts.Rules.Text, star.InitialPrompt) ||
 				json.Unmarshal([]byte(call.input), &page) != nil || page.StateSeq != call.opts.Tasks.Parent.Seq {
 				t.Fatalf("wrong supervisor context: %s", call.input)
 			}
@@ -142,6 +142,7 @@ func TestWorkflowStartFrozenSuccessor(t *testing.T) {
 		}
 	}
 	if len(starts) != 2 || starts[0].WorkflowRef != q.Ref || starts[0].WorkflowGraph == nil || starts[0].Input.Ref == nil ||
+		starts[0].PromptLanguage != q.PromptLanguage || starts[1].PromptLanguage != q.PromptLanguage ||
 		starts[1].hasWorkflowHeader() || starts[1].WorkflowAttempt.AttemptNo != 2 || starts[1].Input.State != inputUnrecorded ||
 		tree.state.workflow.NeedsDecision == nil || tree.state.workflow.NeedsDecision.Reason != workflow.NoProgress {
 		t.Fatal("wrong workflow bindings, input archive or stopping condition")

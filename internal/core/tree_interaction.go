@@ -108,7 +108,8 @@ func (s *treeState) projectInteractionRequest(view localipc.TreeView, row intera
 			return bad, errors.New("invalid committed approval request")
 		}
 	case localipc.QuestionKind:
-		if history[call.selection.Driver].approvalOnly || row.Effects != nil || row.OptionCount == nil || *row.OptionCount < 0 ||
+		approvalOnly := history[call.selection.Driver].approvalOnly && !s.rootBackends[identityOf(call.selection)].acpProfile.localCommand()
+		if approvalOnly || row.Effects != nil || row.OptionCount == nil || *row.OptionCount < 0 ||
 			*row.OptionCount > maxQuestionOptions || row.Multiple == nil {
 			return bad, errors.New("invalid committed question request")
 		}

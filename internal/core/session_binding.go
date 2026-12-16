@@ -31,6 +31,8 @@ type sessionBinding struct {
 	Effort         *string           `json:"effort,omitempty"`      // ordinary child only, including frozen omission
 	TurnEffort     string            `json:"turn_effort,omitempty"` // effective ordinary root value for this admission only
 	ExplicitEffort bool              `json:"explicit_effort,omitempty"`
+	PermissionMode string            `json:"permission_mode,omitempty"` // official invocation only, never part of connection identity
+	ACPModeSHA256  string            `json:"acp_mode_sha256,omitempty"` // native selector, not a host permission
 	HostTools      driver.HostTools  `json:"host_tools,omitzero"`
 }
 
@@ -39,10 +41,19 @@ func (b sessionBinding) same(other sessionBinding) bool {
 	b.Drawing.Active, other.Drawing.Active = false, false
 	b.TurnEffort, other.TurnEffort = "", ""
 	b.ExplicitEffort, other.ExplicitEffort = false, false
+	b.PermissionMode, other.PermissionMode = "", ""
+	b.ACPModeSHA256, other.ACPModeSHA256 = "", ""
 	p, q := b.Candidate, other.Candidate
 	left, right := b.Effort, other.Effort
 	b.Candidate, other.Candidate, b.Effort, other.Effort = nil, nil, nil, nil
 	return b == other && p.equal(q) && (left == right || left != nil && right != nil && *left == *right)
+}
+
+func (b sessionBinding) honorsApproval(selected driver.Selection) bool {
+	if selected.Driver == driver.NativeID {
+		return selected.Permission&driver.MutatingEffects == 0
+	}
+	return b.PermissionMode == "approval"
 }
 
 func (b sessionBinding) childEffort() *string {
@@ -70,19 +81,24 @@ func (b sessionBinding) registeredTools(selected driver.Selection) driver.HostTo
 }
 
 func (b *sessionBinding) UnmarshalJSON(raw []byte) error {
-	var fields *string
+	var fields, mode *string
 	if err := decodeRecordFields(raw, map[string]any{"identity_sha256": &b.Identity}, map[string]any{
 		"auth_fields_sha256": &fields, "config_effects": &b.ConfigEffects, "compact": &b.Compact, "candidate": &b.Candidate,
 		"turn_effort": &b.TurnEffort, "explicit_effort": &b.ExplicitEffort,
+		"permission_mode": &b.PermissionMode, "acp_mode_sha256": &mode,
 		"effort": &b.Effort, "host_tools": &b.HostTools, "drawing": &b.Drawing,
 	}); err != nil {
 		return err
 	}
-	if !ruleHashPattern.MatchString(b.Identity) || fields != nil && !ruleHashPattern.MatchString(*fields) {
+	if !ruleHashPattern.MatchString(b.Identity) || fields != nil && !ruleHashPattern.MatchString(*fields) ||
+		mode != nil && !ruleHashPattern.MatchString(*mode) {
 		return errors.New("invalid session binding")
 	}
 	if fields != nil {
 		b.AuthFields = *fields
+	}
+	if mode != nil {
+		b.ACPModeSHA256 = *mode
 	}
 	return nil
 }
@@ -90,11 +106,18 @@ func (b *sessionBinding) UnmarshalJSON(raw []byte) error {
 // Only root starts carry the tree-wide configuration ceiling. The
 // per-call permission can be smaller, including zero in plan mode.
 func (b sessionBinding) validateAdmission(selected driver.Selection, root bool) error {
+	if b.ACPModeSHA256 != "" && (!root || selected.Driver != v2ACPDriver || !ruleHashPattern.MatchString(b.ACPModeSHA256)) {
+		return driver.BindingMismatch
+	}
+	if b.PermissionMode != "" && (b.Identity == "" || !publishedV2DriverRules[selected.Driver].official ||
+		b.PermissionMode != "full" && b.PermissionMode != "approval") {
+		return driver.BindingMismatch
+	}
 	if err := b.checkDrawing(selected, root); err != nil {
 		return err
 	}
 	if b.ExplicitEffort && b.TurnEffort == "" || b.TurnEffort != "" && (!root || b.Identity == "" || b.Candidate != nil ||
-		!(candidateStep{Driver: selected.Driver, Model: selected.Model, Effort: b.TurnEffort}).validEffort()) {
+		!(candidateStep{Driver: selected.Driver, Model: selected.Model, Effort: b.TurnEffort}).validTurnEffort()) {
 		return driver.BindingMismatch
 	}
 	if b.Effort != nil && (root || b.Identity == "" || b.Candidate != nil ||
@@ -103,9 +126,10 @@ func (b sessionBinding) validateAdmission(selected driver.Selection, root bool) 
 	}
 	if b.HostTools != (driver.HostTools{}) {
 		rule := publishedV2DriverRules[selected.Driver]
-		if b.Identity == "" || !rule.official || !rule.hostTasks ||
-			b.HostTools.TaskRegistered != (selected.Permission&driver.Task != 0) ||
-			b.HostTools.ListModelsRegistered && !b.HostTools.TaskRegistered {
+		spec := driver.TurnSpec{Selection: selected, HostTools: b.HostTools, Child: !root}
+		if b.Identity == "" || spec.CheckHostTools() != nil ||
+			b.HostTools.RecallRegistered && (!rule.contextRecall || b.Candidate != nil) ||
+			selected.Driver != driver.NativeID && (!rule.official || !rule.hostTasks) {
 			return driver.BindingMismatch
 		}
 	}

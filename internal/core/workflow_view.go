@@ -172,9 +172,8 @@ func (v workflowSnapshot) page(p localipc.WorkflowViewParams) (localipc.Workflow
 	return localipc.WorkflowViewResult{}, localipc.CommandError("receipt_too_large")
 }
 
-// Only public execution metadata crosses the wire. The graph's canonical
-// edge and node order also gives the lexical order of the complete keys.
-func (v workflowSnapshot) items() []localipc.WorkflowItem {
+// The list and full graph share exactly the same decision and lease state.
+func (v workflowSnapshot) status() (workflow.Actions, localipc.WorkflowState, *localipc.WorkflowPending) {
 	r := v.Runtime
 	a := r.Actions()
 	remaining := a.RemainingAttempts
@@ -183,6 +182,18 @@ func (v workflowSnapshot) items() []localipc.WorkflowItem {
 		// but report only attempts actually spent.
 		a = r.DecisionActions()
 	}
+	return a, localipc.WorkflowState{
+		RunID: r.Root.RunID, InFlight: r.InFlight, TotalAttempts: r.TotalAttempts, RemainingAttempts: remaining,
+		CanSeed: a.CanSeed, CanComplete: a.CanComplete, CompleteRequested: r.CompleteRequested,
+		Completed: r.Completed, Terminated: r.Terminated,
+	}, v.pending(a, remaining)
+}
+
+// Only public execution metadata crosses the wire. The graph's canonical
+// edge and node order also gives the lexical order of the complete keys.
+func (v workflowSnapshot) items() []localipc.WorkflowItem {
+	r := v.Runtime
+	a, state, pending := v.status()
 	items := make([]localipc.WorkflowItem, 0, len(r.Graph.Edges)+len(r.Graph.Nodes)+3)
 	for _, e := range r.Graph.Edges {
 		// Every non-rework input is mandatory at admission, including
@@ -212,14 +223,10 @@ func (v workflowSnapshot) items() []localipc.WorkflowItem {
 			Inputs: s.Inputs, Outputs: s.Outputs, OutputAttemptNo: s.OutputAttemptNo,
 		}})
 	}
-	if pending := v.pending(a, remaining); pending != nil {
+	if pending != nil {
 		items = append(items, localipc.WorkflowItem{Key: "pending", Pending: pending})
 	}
-	return append(items, localipc.WorkflowItem{Key: "state", State: &localipc.WorkflowState{
-		RunID: r.Root.RunID, InFlight: r.InFlight, TotalAttempts: r.TotalAttempts, RemainingAttempts: remaining,
-		CanSeed: a.CanSeed, CanComplete: a.CanComplete, CompleteRequested: r.CompleteRequested,
-		Completed: r.Completed, Terminated: r.Terminated,
-	}})
+	return append(items, localipc.WorkflowItem{Key: "state", State: &state})
 }
 
 func (v workflowSnapshot) pending(a workflow.Actions, remaining int) *localipc.WorkflowPending {

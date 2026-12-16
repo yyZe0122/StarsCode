@@ -29,7 +29,7 @@ func TestClaudeBackendInterruptionReclaimsAndClearsPending(t *testing.T) {
 		{name: "without usage", omitUsage: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f := newClaudeCase(t, nil)
+			f := newClaudePolicyCase(t, tc.pending, nil)
 			writeCoreRule(t, f.config, "AGENTS.md", "Rules must be applied before the interruption.")
 			f.mode(t, claudeInstance, "turn-result-interrupted")
 			wantUsage := providerapi.TokenCount(26)
@@ -158,7 +158,7 @@ func cloneClaudeTree(t *testing.T, treeID string, rows []session.TreeEvent) *ses
 }
 
 func TestClaudeColdUnfinishedInteractionCannotBeConsumed(t *testing.T) {
-	f := newClaudeCase(t, nil)
+	f := newClaudePolicyCase(t, true, nil)
 	f.script(t, append(claudeApprovalScript(), claudeAction{Reply: "shell"}, claudeResult("completed"))...)
 	hot := f.open(t, f.log)
 	run := handoffStart(t, claudePeer(t, hot), "start", f.params("old generation pending", nil))
@@ -206,7 +206,7 @@ func claudeRow(t *testing.T, kind string, record any) session.TreeEvent {
 }
 
 func TestClaudeColdRejectsCorruptJournal(t *testing.T) {
-	f := newClaudeCase(t, nil)
+	f := newClaudePolicyCase(t, true, nil)
 	f.script(t, append(claudeApprovalScript(), claudeAction{Reply: "shell"}, claudeResult("completed"))...)
 	hot := f.open(t, f.log)
 	peer := claudePeer(t, hot)
@@ -260,7 +260,7 @@ func TestClaudeColdRejectsCorruptJournal(t *testing.T) {
 		edit(&record)
 		if record.Handoff != nil {
 			record.Handoff.ConfirmationSHA256 = record.Handoff.digest(record.InstanceID, source.TreeID, record.Workspace, record.WorkspaceID,
-				driver.Selection(record.Selection))
+				driver.Selection(record.Selection), record.PromptLanguage)
 		}
 		return claudeRow(t, runStarted, record)
 	}

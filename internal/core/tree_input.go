@@ -22,9 +22,10 @@ const (
 )
 
 type inputRecord struct {
-	Kind  string                `json:"kind"`
-	State string                `json:"state"`
-	Ref   *session.TreeInputRef `json:"ref,omitempty"`
+	Kind         string                `json:"kind"`
+	State        string                `json:"state"`
+	Ref          *session.TreeInputRef `json:"ref,omitempty"`
+	SharedPrefix bool                  `json:"shared_prefix,omitempty"` // Share only the prose before code or output.
 
 	body *session.TreeInput // only for the admission's AppendEvent
 }
@@ -39,7 +40,7 @@ func (in *inputRecord) UnmarshalJSON(raw []byte) error {
 	var ref json.RawMessage
 	if err := decodeRecordFields(raw, map[string]any{
 		"kind": &record.Kind, "state": &record.State,
-	}, map[string]any{"ref": &ref}); err != nil {
+	}, map[string]any{"ref": &ref, "shared_prefix": &record.SharedPrefix}); err != nil {
 		return err
 	}
 	if ref != nil {
@@ -82,7 +83,7 @@ func (in *inputRecord) check(version int, kind string, admission ParentRef) erro
 	}
 	switch in.State {
 	case inputWithheld, inputUnrecorded:
-		if in.Ref != nil {
+		if in.Ref != nil || in.SharedPrefix {
 			return errors.New("unexpected committed input reference")
 		}
 		return nil
@@ -99,6 +100,13 @@ func (in *inputRecord) check(version int, kind string, admission ParentRef) erro
 		r.TaskID != admission.TaskID || r.AdmissionSeq != admission.Seq {
 		return errors.New("invalid committed input binding")
 	}
+	if in.SharedPrefix {
+		longUser := kind == inputUser && r.Bytes > sharedPartBytes
+		excerpt := (kind == "correct" || kind == "child") && r.Bytes <= sharedPartBytes
+		if !longUser && !excerpt {
+			return errors.New("invalid shared input prefix")
+		}
+	}
 	return nil
 }
 
@@ -112,6 +120,11 @@ func (in *inputRecord) appendContext(ctx context.Context) (context.Context, erro
 	return session.WithTreeInput(ctx, *in.body), nil
 }
 
+type steerNotice struct {
+	RunID   string `json:"run_id"`
+	SteerID string `json:"steer_id"`
+}
+
 // Only the public copy is sized and published. Keep the original bytes for
 // storage and confirmation, including when replay catches up a seeded tree.
 func checkedTreePayload(view treeProjection, typ string, original any, raw json.RawMessage) (json.RawMessage, *inputRecord, error) {
@@ -120,12 +133,38 @@ func checkedTreePayload(view treeProjection, typ string, original any, raw json.
 	var expected string
 	var encode bool
 	switch row := record.(type) {
+	case recallRecord:
+		expected, raw = contextRecall, json.RawMessage(`{}`)
+	case receivedRecord:
+		expected, raw = contextReceived, json.RawMessage(`{}`)
+	case compactedRecord:
+		expected, raw = handoffCompacted, json.RawMessage("{}")
+	case progressRecord:
+		expected, raw = backendProgress, json.RawMessage(`{}`)
+	case contextChange:
+		expected, input, encode = contextChanged, row.Input, true
+		record = struct{}{}
+	case steerQueuedRecord:
+		expected, encode, input = steerQueued, true, row.Input
+		record = steerNotice{row.RunID, row.SteerID}
+	case steerStateRecord:
+		expected, encode = steerState, true
+		record = steerNotice{row.RunID, row.SteerID}
 	case renameRecord:
 		expected = rootRenamed
 		raw = json.RawMessage(`{}`)
 	case startRecord:
-		expected, encode = runStarted, row.WorkflowAttempt != nil || row.WorkflowControl != nil || row.WorkflowAmendment != nil || row.Media != nil || row.SeedPortID != "" || row.OutputModality != "" || row.OfficialScope != "" || row.Binding.Identity != "" || row.CandidateCount != 0
+		expected, encode = runStarted, row.PromptLanguage != "" || row.SteeredFrom != nil || row.WorkflowAttempt != nil || row.WorkflowControl != nil || row.WorkflowAmendment != nil || row.Media != nil || row.SeedPortID != "" || row.OutputModality != "" || row.OfficialScope != "" || row.Binding.Identity != "" || row.CandidateCount != 0
+		row.PromptLanguage = ""
 		row.CandidateCount = 0
+		row.CodexToolsSHA256 = ""
+		if row.Handoff != nil {
+			h := row.Handoff
+			row.Handoff = &handoffRecord{Source: h.Source, BaseSeq: h.BaseSeq, Bytes: h.Bytes, SHA256: h.SHA256, ConfirmationSHA256: h.ConfirmationSHA256}
+			encode = true
+		}
+		steered := row.SteeredFrom != nil
+		row.SteeredFrom = nil
 		row.Binding = sessionBinding{}
 		row.OfficialScope = ""
 		input = row.Input
@@ -135,14 +174,18 @@ func checkedTreePayload(view treeProjection, typ string, original any, raw json.
 		row.WorkflowGraph, row.WorkflowAttempt, row.WorkflowControl = nil, nil, nil
 		row.WorkflowModels = nil
 		row.WorkflowAmendment = nil
-		record = row
+		record = struct {
+			startRecord
+			Steered bool `json:"steered,omitempty"`
+		}{row, steered}
 	case taskAdmissionRecord:
-		expected, encode = taskAdmitted, row.WorkflowAttempt != nil || row.Media != nil || row.OfficialScope != "" || row.Binding.Identity != "" || row.CandidateCount != 0
+		expected, encode = taskAdmitted, row.WorkflowAttempt != nil || row.WorkflowModel != nil || row.Media != nil || row.OfficialScope != "" || row.Binding.Identity != "" || row.CandidateCount != 0
 		row.CandidateCount = 0
 		row.Binding = sessionBinding{}
 		row.OfficialScope = ""
 		input = row.Input
 		row.Input, row.WorkflowAttempt, row.Media = nil, nil, nil
+		row.WorkflowModel = nil
 		record = row
 	case candidateSwitchRecord:
 		// The sequence is public. Only authorized connections receive the
@@ -154,6 +197,9 @@ func checkedTreePayload(view treeProjection, typ string, original any, raw json.
 		}{row.RunID, row.TaskID}
 	case outputRecord:
 		expected, encode = driverOutput, row.Outputs != nil || row.Review != "" || row.Media != nil
+		if row.Shared != nil {
+			encode, input, row.Shared = true, row.Shared.Input, nil
+		}
 		if row.CandidateExhausted != nil {
 			encode = true
 			row.CandidateExhausted = nil
@@ -182,7 +228,7 @@ func checkedTreePayload(view treeProjection, typ string, original any, raw json.
 	case workflowTerminatedRecord:
 		expected, raw = workflowTerminated, json.RawMessage(`{}`)
 	case taskStateRecord:
-		expected = taskState
+		expected, encode = taskState, row.Reason != ""
 	case taskCancelRecord:
 		expected = taskCancel
 	case interactionAnswerRecord:
@@ -190,7 +236,9 @@ func checkedTreePayload(view treeProjection, typ string, original any, raw json.
 	case rulesReceiptRecord:
 		expected = rulesApplied
 	case handoffReceiptRecord:
-		expected = handoffApplied
+		expected, encode = handoffApplied, row.AgyConversationID != ""
+		row.AgyConversationID = ""
+		record = row
 	case worktreeAllocationRecord:
 		expected = worktreeAllocated
 	default:

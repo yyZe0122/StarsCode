@@ -27,6 +27,7 @@ type taskStateRecord struct {
 	TaskID   string  `json:"task_id"`
 	Seq      int64   `json:"admission_seq"`
 	State    string  `json:"state"`
+	Reason   string  `json:"reason,omitempty"`
 	Children []int64 `json:"children,omitempty"`
 }
 
@@ -103,6 +104,9 @@ func (s *treeState) projectTaskState(view localipc.TreeView, row taskStateRecord
 	}
 	if row.State != waiting && row.Children != nil {
 		return bad, errors.New("only a waiting call can name a batch")
+	}
+	if row.Reason != "" && (row.State != failed || !driver.ValidTaskStartReason(row.Reason)) {
+		return bad, errors.New("invalid task startup failure reason")
 	}
 	switch row.State {
 	case waiting:

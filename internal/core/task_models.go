@@ -5,21 +5,38 @@ import (
 	"encoding/json"
 	"math"
 	"slices"
+	"strconv"
 	"strings"
 
+	"github.com/yyZe0122/starscode/v2/internal/agentprofile"
 	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
+	"github.com/yyZe0122/starscode/v2/internal/workflow"
 )
 
 type taskModel struct {
-	Model   string   `json:"model"`
-	Driver  string   `json:"driver"`
-	Efforts []string `json:"efforts"`
+	Model       string      `json:"model"`
+	Driver      string      `json:"driver"`
+	Efforts     []string    `json:"efforts"`
+	Mode        driver.Mode `json:"mode,omitempty"`
+	Write       bool        `json:"file_write,omitempty"`
+	Shell       bool        `json:"shell,omitempty"`
+	MCP         bool        `json:"mcp,omitempty"`
+	Delegate    bool        `json:"delegate,omitempty"`
+	Approval    bool        `json:"approval_required,omitempty"`
+	Preselected bool        `json:"preselected,omitempty"`
 }
 
 type taskModelPage struct {
-	Models     []taskModel `json:"models"`
-	NextOffset int         `json:"next_offset,omitempty"`
+	Models      []taskModel           `json:"models"`
+	NextOffset  int                   `json:"next_offset,omitempty"`
+	StateSeq    int64                 `json:"state_seq,omitempty,string"`
+	NodeID      string                `json:"node_id,omitempty"`
+	NextAfterID string                `json:"next_after_id,omitempty"`
+	Role        string                `json:"role,omitempty"`
+	Worktree    agentprofile.Worktree `json:"worktree,omitempty"`
+	Input       string                `json:"input,omitempty"`
+	Output      string                `json:"output,omitempty"`
 }
 
 const taskModelPageBytes = 10000 // smaller of the Native and official tool limits
@@ -65,6 +82,25 @@ func checkTaskTarget(snapshot *providerconfig.Snapshot, selected driver.Selectio
 	return driver.UnknownModel
 }
 
+// Keep the existing model ceiling and allow for a maximally escaped node ID
+// plus the actual role. The remaining 512 bytes cover flags, enums and cursor.
+func validPlanetModelRef(ref, role string) bool {
+	raw, _ := json.Marshal(ref)
+	encodedRole, _ := json.Marshal(role)
+	reserve := max(1024, 512+64*6+len(encodedRole))
+	return len(raw) <= taskModelPageBytes-reserve && !strings.ContainsAny(ref, "?#")
+}
+
+func (c *Core) checkPlanetTarget(ctx context.Context, snapshot *providerconfig.Snapshot, workspace string, selected driver.Selection) error {
+	if err := checkTaskTarget(snapshot, selected, nil); err != nil {
+		return err
+	}
+	if !validPlanetModelRef(selected.Model, selected.Role) || c.shouldWithholdInput(selected.Model) {
+		return driver.UnknownModel
+	}
+	return c.checkAutomaticTarget(ctx, snapshot, workspace, selected)
+}
+
 func (s *treeState) taskTools(id string) driver.HostTools {
 	selected := s.calls[id].selection
 	if selected.Driver == driver.NativeID && selected.Permission&driver.Task != 0 {
@@ -93,10 +129,14 @@ func (c *Core) listTaskModels(ctx context.Context, call *scheduledCall, attempt 
 		!s.taskTools(ref.TaskID).ListModelsRegistered {
 		return "", driver.PermissionUnsupported
 	}
-	if args.Kind == "" {
+	if args.ProfileRef != nil {
+		if args.Kind != "" || args.Worktree || !call.directory.AutoModel(*args.ProfileRef) {
+			return "", driver.InvalidSelection
+		}
+	} else if args.Kind == "" {
 		args.Kind = driver.RoleGeneral
 	}
-	if args.Offset < 0 || !driver.ValidRole(args.Kind) || !r.snapshot.HasRole(args.Kind) {
+	if args.Offset < 0 || args.ProfileRef == nil && (!driver.ValidRole(args.Kind) || !r.snapshot.HasRole(args.Kind)) {
 		return "", driver.InvalidSelection
 	}
 	at, budget := c.sampleBudget(r, s, path)
@@ -104,6 +144,9 @@ func (c *Core) listTaskModels(ctx context.Context, call *scheduledCall, attempt 
 		return "", driver.TaskBudgetExceeded
 	}
 	parent.limitedSteps = budget.LimitedSteps
+	if args.ProfileRef != nil {
+		return c.listPlanetModels(ctx, call, parent, *args.ProfileRef, nil, args.Offset)
+	}
 	rows := []taskModel{}
 	for _, inst := range r.snapshot.Catalog().Instances {
 		for key := range inst.Models {
@@ -121,16 +164,97 @@ func (c *Core) listTaskModels(ctx context.Context, call *scheduledCall, attempt 
 		}
 	}
 	slices.SortFunc(rows, func(a, b taskModel) int { return strings.Compare(a.Model, b.Model) })
-	start := min(args.Offset, len(rows))
+	return taskModelPage{Models: rows}.encode(args.Offset)
+}
+
+// Both tools list only exact entries in the current snapshot. Derive the
+// effective effects from admission, never from a model's advertised name.
+func (c *Core) listPlanetModels(ctx context.Context, call *scheduledCall, parent childParent, ref driver.ProfileRef, node *workflow.Node, offset int) (string, error) {
+	r, s := call.run, call.run.tree.state
+	req := NodeSpec{ProfileRef: &ref}
+	p, _, err := c.childProfile(ctx, r, call.ref.TaskID, req, taskNode{})
+	if err != nil {
+		return "", err
+	}
+	if p.Kind != agentprofile.Planet || p.Binding.Slot != agentprofile.DefaultSlot || c.shouldWithholdInput(p.Role) {
+		return "", driver.BindingMismatch
+	}
+	page := taskModelPage{Models: []taskModel{}, Role: p.Role, Worktree: p.Worktree, Input: agentprofile.Text, Output: agentprofile.Text}
+	var preferred string
+	if node != nil {
+		page.StateSeq, page.NodeID = s.workflow.StateSeq, node.NodeID
+		preferred = s.workflowPlanetSpec(*node, "").Selection.Model
+		need, err := node.MediaRequirements()
+		if err != nil {
+			return "", err
+		}
+		if need.Input != "" {
+			page.Input = need.Input
+		}
+		if need.Output != "" {
+			page.Output = need.Output
+		}
+	}
+	// Snapshot.Models is sorted and deduplicated. One extra match suffices
+	// to know whether another page exists.
+	for _, model := range r.snapshot.Models {
+		if ctx.Err() != nil || call.ctx.Err() != nil {
+			return "", context.Canceled
+		}
+		req.Selection.Model = model.ID
+		var choice childChoice
+		if node == nil {
+			choice, err = c.planChild(ctx, r.snapshot, parent, req, taskNode{}, "", p)
+		} else {
+			choice, err = c.preparePlanetStep(ctx, r, parent, req, "", p, *node, model.ID)
+		}
+		if err != nil {
+			continue
+		}
+		x := choice.binding.selection
+		page.Models = append(page.Models, taskModel{
+			Model: x.Model, Driver: x.Driver, Efforts: []string{}, Mode: x.Mode,
+			Write: x.Permission&driver.FileWrite != 0, Shell: x.Permission&driver.Shell != 0,
+			MCP: x.Permission&driver.MCP != 0, Delegate: x.Permission&driver.Task != 0,
+			Approval: choice.evidence.PermissionMode == "approval", Preselected: x.Model == preferred,
+		})
+		if len(page.Models)-offset > 32 {
+			break
+		}
+	}
+	if !c.canExecute(call) || ctx.Err() != nil {
+		return "", driver.TaskParentMismatch
+	}
+	return page.encode(offset)
+}
+
+func (p taskModelPage) encode(offset int) (string, error) {
+	rows := p.Models
+	if p.NodeID != "" && offset > 0 && offset >= len(rows) {
+		return "", driver.InvalidSelection
+	}
+	start := min(offset, len(rows))
 	end := min(start+32, len(rows))
 	for {
-		page := taskModelPage{Models: rows[start:end]}
+		page := p
+		page.Models = rows[start:end]
 		if end < len(rows) {
-			page.NextOffset = end
+			if p.NodeID == "" {
+				page.NextOffset = end
+			} else {
+				page.NextAfterID = strconv.Itoa(end)
+			}
 		}
-		data, _ := json.Marshal(page)
+		data, err := json.Marshal(page)
+		if err != nil {
+			return "", err
+		}
 		if len(data) <= taskModelPageBytes {
 			return string(data), nil
+		}
+		// An empty page with the same cursor would strand the caller.
+		if end <= start+1 {
+			return "", driver.InvalidSelection
 		}
 		end--
 	}

@@ -251,7 +251,7 @@ func (q *taskHistoryQuery) outputAdmission(ctx context.Context, row outputRecord
 func (c *Core) projectTaskHistory(ctx context.Context, q *taskHistoryQuery, row session.TreeEvent) (localipc.TaskHistoryRecord, bool, error) {
 	var r localipc.TaskHistoryRecord
 	switch row.Type {
-	case runStarted, runFinished, taskAdmitted, candidateSwitched, taskState, taskCancel, driverOutput:
+	case runStarted, runFinished, taskAdmitted, candidateSwitched, taskState, taskCancel, driverOutput, steerState:
 	default:
 		return r, false, nil
 	}
@@ -266,6 +266,18 @@ func (c *Core) projectTaskHistory(ctx context.Context, q *taskHistoryQuery, row 
 			return r, false, nil
 		}
 		r.RunID, r.AdmissionSeq = v.RunID, row.Seq
+		r.Steered = q.Steering && v.SteeredFrom != nil
+	case steerStateRecord:
+		if !q.Steering || v.State != steerApplied || q.TaskID != q.TreeID {
+			return r, false, nil
+		}
+		e, err := q.tree.appliedSteer(ctx, v, row.Seq)
+		if err != nil || q.AdmissionSeq != nil && e.StartSeq != *q.AdmissionSeq {
+			return r, false, err
+		}
+		r.Type, r.RunID, r.SteerID, r.AdmissionSeq = localipc.SteerApplied, v.RunID, v.SteerID, e.StartSeq
+		r.Input, err = c.projectInput(ctx, e.Input)
+		return r, true, err
 	case finishRecord:
 		if q.TaskID != q.TreeID {
 			return r, false, nil
@@ -292,7 +304,7 @@ func (c *Core) projectTaskHistory(ctx context.Context, q *taskHistoryQuery, row 
 		if v.TaskID != q.TaskID {
 			return r, false, nil
 		}
-		r.RunID, r.AdmissionSeq, r.State = v.RunID, v.Seq, v.State
+		r.RunID, r.AdmissionSeq, r.State, r.Reason = v.RunID, v.Seq, v.State, v.Reason
 	case taskCancelRecord:
 		if v.TaskID != q.TaskID {
 			return r, false, nil

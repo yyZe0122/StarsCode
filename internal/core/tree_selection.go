@@ -64,6 +64,10 @@ func decodeRecordFields(raw []byte, required, optional map[string]any) error {
 		if bytes.Equal(value, []byte("null")) {
 			return fmt.Errorf("null Core record field %q", key)
 		}
+		// Selections and frozen profile records must retain the same exact role.
+		if key == "role" && !driver.ValidJSONUnicode(value) {
+			return errors.New("invalid Unicode in committed role")
+		}
 		if err := json.Unmarshal(value, field); err != nil {
 			return fmt.Errorf("Core record field %q: %w", key, err)
 		}
@@ -104,11 +108,21 @@ func (s *treeState) checkRootSelection(row startRecord, history v2DriverRules) e
 	if err := row.Binding.validateAdmission(next, true); err != nil {
 		return err
 	}
+	if row.Binding.HostTools.RecallRegistered && (row.Profile != (profileRecord{}) || s.workflow != nil ||
+		row.hasWorkflowHeader() || row.WorkflowAttempt != nil || row.OutputModality != "" || row.InputVersion != inputVersion) {
+		return driver.BindingMismatch
+	}
+	if row.Handoff == nil && previous.Driver != "" && row.Binding.HostTools.RecallRegistered != s.rootEvidence().HostTools.RecallRegistered {
+		return driver.BindingMismatch
+	}
 	if (s.workflow != nil || row.hasWorkflowHeader()) && (row.Binding.HostTools.ListModelsRegistered || row.Binding.Drawing.Allowed) {
 		return driver.BindingMismatch
 	}
 	if previous.Driver != "" {
 		before, after := s.rootEvidence().Drawing, row.Binding.Drawing
+		if row.Handoff != nil && row.Handoff.Action == "resume" {
+			before = s.rootBackends[identityOf(next)].binding.Drawing
+		}
 		if after.Allowed && !before.Allowed || row.Handoff == nil &&
 			(after.Allowed != before.Allowed || after.Dedicated != before.Dedicated) {
 			return driver.BindingMismatch
@@ -188,6 +202,9 @@ func (s *treeState) checkRootSelection(row startRecord, history v2DriverRules) e
 	}
 	if row.Handoff != nil {
 		return s.checkHandoffStart(row, next, history)
+	}
+	if previous.Driver != "" && s.sharedWithdrawn(previous) {
+		return errContextWithdrawn
 	}
 	model := previous.Model
 	if s.workflow != nil {

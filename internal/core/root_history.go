@@ -24,7 +24,7 @@ func (c *Core) RootHistory(ctx context.Context, p localipc.RootHistoryParams) (l
 	}
 	defer c.endActivity()
 
-	enhanced := p.IncludeInput || p.IncludeMedia || p.ProfileModelCandidates
+	enhanced := p.IncludeInput || p.IncludeMedia || p.ProfileModelCandidates || p.Steering
 	_, info, workspaceID, err := resolveWorkspace(p.Workspace)
 	if err != nil {
 		if enhanced {
@@ -312,7 +312,7 @@ func historyFrame(result any) ([]byte, error) {
 func (c *Core) projectRootHistory(ctx context.Context, p localipc.RootHistoryParams, row session.TreeEvent) (localipc.RootHistoryRecord, bool, error) {
 	var display localipc.RootHistoryRecord
 	switch row.Type {
-	case runStarted, runFinished, driverOutput, candidateSwitched:
+	case runStarted, runFinished, driverOutput, candidateSwitched, steerState:
 	default:
 		return display, false, nil
 	}
@@ -322,7 +322,25 @@ func (c *Core) projectRootHistory(ctx context.Context, p localipc.RootHistoryPar
 	}
 	display.Seq, display.At = row.Seq, row.At
 	switch value := record.(type) {
+	case steerStateRecord:
+		if !p.Steering || value.State != steerApplied {
+			return display, false, nil
+		}
+		display.Type, display.RunID, display.SteerID = localipc.SteerApplied, value.RunID, value.SteerID
+		if p.IncludeInput {
+			t := c.tree(p.TreeID)
+			defer c.releaseTree(t)
+			e, err := t.appliedSteer(ctx, value, row.Seq)
+			if err != nil {
+				return display, false, err
+			}
+			display.Input, err = c.projectInput(ctx, e.Input)
+			if err != nil {
+				return display, false, err
+			}
+		}
 	case startRecord:
+		display.Steered = p.Steering && value.SteeredFrom != nil
 		display.Type, display.RunID = row.Type, value.RunID
 		if p.IncludeInput {
 			display.Input, err = c.projectHistoryInput(ctx, p.TreeID, row.Seq, value)
@@ -337,6 +355,9 @@ func (c *Core) projectRootHistory(ctx context.Context, p localipc.RootHistoryPar
 		display.Type, display.RunID = row.Type, value.RunID
 	case finishRecord:
 		display.Type, display.RunID, display.State = row.Type, value.RunID, value.State
+		if value.State == failed && value.Error == string(driver.OfficialPermissionUnavailable) {
+			display.Reason = value.Error
+		}
 		if p.IncludeMedia && value.State == completed {
 			display.Media = value.Media
 		}

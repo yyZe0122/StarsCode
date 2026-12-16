@@ -23,7 +23,7 @@ func (c *Core) setRootDirectory(choice *rootChoice, access profileAccess, worksp
 	choice.spec.Directory = c.taskDirectory(c.life, choice.snapshot, access, childParent{
 		workspace: choice.spec.Workspace, workspaceID: workspaceID, selection: choice.spec.Selection,
 		adapter: choice.adapter, limits: choice.limits, nodes: nodes, limitedSteps: choice.budget.LimitedSteps,
-		workflow: choice.spec.WorkflowStar,
+		workflow: choice.spec.WorkflowStar, requireApproval: choice.spec.RequireApproval,
 	})
 }
 
@@ -91,12 +91,13 @@ func (c *Core) taskPlanets(ctx context.Context, snapshot *providerconfig.Snapsho
 			continue
 		}
 		ref := driver.ProfileRef{Scope: row.Scope, ProfileID: id, Revision: row.Revision}
-		choice, err := c.planChild(snapshot, parent, NodeSpec{ProfileRef: &ref}, taskNode{}, "", &p)
+		choice, err := c.planChild(ctx, snapshot, parent, NodeSpec{ProfileRef: &ref}, taskNode{}, "", &p)
 		if err != nil || choice.mode == isolateWorktree && !canIsolate() {
 			continue
 		}
 		planets = append(planets, driver.TaskPlanet{
 			ProfileRef: ref, Role: p.Role, Mode: choice.binding.selection.Mode, Worktree: choice.mode,
+			AutoModel: p.Binding.Slot == agentprofile.DefaultSlot,
 		})
 	}
 	return planets, truncated

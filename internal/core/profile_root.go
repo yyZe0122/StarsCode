@@ -1,20 +1,20 @@
 package core
 
 import (
+	"context"
+	"strings"
+
 	"github.com/yyZe0122/starscode/v2/internal/agentprofile"
 	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
+	"github.com/yyZe0122/starscode/v2/internal/platform/agentenv"
 	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
 	"github.com/yyZe0122/starscode/v2/internal/workflow"
 )
 
-func (c *Core) profileRootCandidate(snapshot *providerconfig.Snapshot, workspace string, ref driver.ProfileRef, p agentprofile.ProfileV1, star *workflow.Node) (rootCandidate, error) {
+func (c *Core) profileRootCandidate(snapshot *providerconfig.Snapshot, workspace string, ref driver.ProfileRef, p agentprofile.ProfileV1, star *workflow.Node, override string) (rootCandidate, error) {
 	if p.Kind != agentprofile.Star || p.Worktree != agentprofile.Inherit {
 		return rootCandidate{}, selectionFailure(driver.InvalidSelection)
-	}
-	var override string
-	if star != nil {
-		override = star.Model
 	}
 	pick, q, err := c.firstProfileCandidate(snapshot, workspace, p, "", override)
 	if err != nil {
@@ -25,18 +25,95 @@ func (c *Core) profileRootCandidate(snapshot *providerconfig.Snapshot, workspace
 	}, nil
 }
 
-// First admission and preflight use the same snapshot-based checks. The
-// caller owns freezing the template, binding the backend and opening a turn.
-func (c *Core) chooseProfileRoot(snapshot *providerconfig.Snapshot, workspace string, ref driver.ProfileRef, p agentprofile.ProfileV1, params localipc.StartTurnParams, star *workflow.Node) (rootChoice, *profileCandidate, error) {
-	if snapshot.CompactCredentialsMissing() {
-		return rootChoice{}, nil, localipc.CommandError("config_error")
+// Only explicit catalog references are eligible for automatic selection.
+// A manual provider's arbitrary passthrough names are not catalog entries.
+func profileTargets(snapshot *providerconfig.Snapshot, p agentprofile.ProfileV1, parent, override string) []string {
+	if p.Binding.Slot != agentprofile.DefaultSlot || override != "" {
+		return []string{override}
 	}
-	base, err := c.profileRootCandidate(snapshot, workspace, ref, p, star)
+	preferred := profileModel(snapshot, p, parent, "")
+	var refs []string
+	for _, model := range snapshot.Models {
+		if strings.ContainsAny(model.ID, "?#") {
+			continue
+		}
+		refs = append(refs, model.ID)
+		if model.ID == preferred {
+			refs[0], refs[len(refs)-1] = model.ID, refs[0]
+		}
+	}
+	return refs
+}
+
+// Only inspect local availability. Preflight must not open an official
+// process or prepare authentication directories.
+func (c *Core) checkAutomaticTarget(ctx context.Context, snapshot *providerconfig.Snapshot, workspace string, selected driver.Selection) error {
+	if selected.Driver == driver.NativeID {
+		return nil
+	}
+	instance, err := snapshot.OfficialInstance(selected.Driver, selected.Provider)
 	if err != nil {
-		return rootChoice{}, nil, err
+		return err
 	}
-	choice, err := c.admitRoot(snapshot, params, workspace, base, false)
-	return choice, base.candidate, err
+	probe, err := agentenv.ProbeExecutable(ctx, instance, c.configDir, append(c.inspectionWorkspaces(), workspace))
+	if err != nil {
+		return err
+	}
+	if probe.State != "ok" {
+		return driver.ModelUnavailable
+	}
+	return nil
+}
+
+func rootOverride(p agentprofile.ProfileV1, params localipc.StartTurnParams, star *workflow.Node) string {
+	if star != nil {
+		return star.Model
+	}
+	if p.Binding.Slot == agentprofile.DefaultSlot && params.Model != nil {
+		return *params.Model
+	}
+	return ""
+}
+
+// Preflight may display the first admissible example. Only startTurn can
+// choose between multiple admitted models, after reserving any upload.
+func (c *Core) profileRoots(ctx context.Context, snapshot *providerconfig.Snapshot, workspace string, ref driver.ProfileRef, p agentprofile.ProfileV1, params localipc.StartTurnParams, star *workflow.Node) ([]rootChoice, *profileCandidate, error) {
+	if snapshot.CompactCredentialsMissing() {
+		return nil, nil, localipc.CommandError("config_error")
+	}
+	override := rootOverride(p, params, star)
+	var roots []rootChoice
+	var first *profileCandidate
+	var problem error
+	for _, model := range profileTargets(snapshot, p, "", override) {
+		if ctx.Err() != nil {
+			return nil, nil, ctx.Err()
+		}
+		base, err := c.profileRootCandidate(snapshot, workspace, ref, p, star, model)
+		var choice rootChoice
+		if err == nil {
+			choice, err = c.admitRoot(snapshot, params, workspace, base, false)
+		}
+		if err == nil && p.Binding.Slot == agentprofile.DefaultSlot && override == "" {
+			if check := c.checkAutomaticTarget(ctx, snapshot, workspace, choice.spec.Selection); check != nil {
+				err = selectionFailure(check)
+			}
+		}
+		if err != nil {
+			if problem == nil {
+				first, problem = base.candidate, err
+			}
+			continue
+		}
+		roots = append(roots, choice)
+	}
+	if len(roots) != 0 {
+		return roots, roots[0].evidence.Candidate, nil
+	}
+	if problem == nil {
+		problem = localipc.CommandError(driver.ModelUnavailable)
+	}
+	return nil, first, problem
 }
 
 func (c *Core) chooseExistingRoot(snapshot *providerconfig.Snapshot, state *treeState, params localipc.StartTurnParams, previous driver.Selection, limits treeLimits, handoff bool) (rootChoice, error) {

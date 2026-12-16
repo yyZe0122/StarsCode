@@ -73,7 +73,7 @@ func TestClaudeIPCApprovalYieldsAndResumes(t *testing.T) {
 		t.Run(map[bool]string{false: "reacquire slot", true: "absolute deadline"}[timeout], func(t *testing.T) {
 			entered, unblock := make(chan struct{}), make(chan struct{})
 			release := sync.OnceFunc(func() { close(unblock) })
-			f := newClaudeCase(t, func(w http.ResponseWriter, input string, _ providerapi.Message) {
+			f := newClaudePolicyCase(t, true, func(w http.ResponseWriter, input string, _ providerapi.Message) {
 				if input == "occupy the released slot" {
 					close(entered)
 					<-unblock

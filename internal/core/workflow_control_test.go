@@ -28,15 +28,21 @@ func TestWorkflowControlRetry(t *testing.T) {
 		t.Fatal(err)
 	}
 	ref := workflow.Ref{Scope: save.Scope, WorkflowID: save.WorkflowID, Revision: saved.WorkflowWrite.Revision}
-	run, err := c.WorkflowStart(localipc.WorkflowStartParams{Workspace: dir, Ref: ref, Input: "start"})
+	run, err := c.WorkflowStart(localipc.WorkflowStartParams{Workspace: dir, Ref: ref, Input: "start", PromptLanguage: "zh"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	step := func(root driverCall, retry bool) {
 		t.Helper()
+		if !retry && root.lang != "zh" || retry && root.lang != "en" {
+			t.Fatalf("supervisor language %q on retry=%t", root.lang, retry)
+		}
 		a := driver.WorkflowAction{Action: "step", StateSeq: root.tasks.Parent.Seq, NodeID: "planet"}
 		out, err := root.tasks.Dispatch(root.ctx, []driver.TaskWork{{Workflow: &a,
 			RunWorkflow: func(_ context.Context, _ AdmittedNode, prompt string, create bool, opts driver.TurnOptions) (string, error) {
+				if opts.PromptLanguage != root.lang {
+					t.Error("planet did not inherit the current supervisor language")
+				}
 				if create == retry || strings.Contains(prompt, "SENSITIVE") != retry {
 					t.Error("wrong child binding or control input")
 				}
@@ -64,7 +70,7 @@ func TestWorkflowControlRetry(t *testing.T) {
 	c, _, calls = startTaskTreeCore(t, config, log, store)
 	tree := c.tree(run.TreeID)
 	defer c.releaseTree(tree)
-	p := localipc.WorkflowDecideParams{Workspace: dir, TreeID: run.TreeID, PendingID: r.PendingID(), ExpectedStateSeq: r.StateSeq, Action: "continue"}
+	p := localipc.WorkflowDecideParams{Workspace: dir, TreeID: run.TreeID, PendingID: r.PendingID(), ExpectedStateSeq: r.StateSeq, Action: "continue", PromptLanguage: "en"}
 	requireCode(t, c.WorkflowDecide(p), errWorkflowDecisionConflict)
 	p.Action = "amend"
 	p.Args = localipc.WorkflowDecisionArgs{MaxTotalAttempts: new(4), NodeID: "planet", Model: "test/model", Input: "SENSITIVE"}
@@ -121,7 +127,7 @@ func TestWorkflowControlModelAndTerminate(t *testing.T) {
 	defer conn.Close()
 	calls := make(chan driverCall, 1)
 	c.factory = registryTestEngine(calls)
-	run, err := c.WorkflowStart(localipc.WorkflowStartParams{Workspace: dir, Ref: ref, Input: "start"})
+	run, err := c.WorkflowStart(localipc.WorkflowStartParams{Workspace: dir, Ref: ref, Input: "start", MainModel: "test/model"})
 	if err != nil {
 		t.Fatal(err)
 	}

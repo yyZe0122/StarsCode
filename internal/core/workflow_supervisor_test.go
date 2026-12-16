@@ -104,7 +104,7 @@ func TestWorkflowSupervisorGate(t *testing.T) {
 			synctest.Wait()
 			p := wantPending(t, c, root.tasks.Parent, localipc.ApprovalKind)
 			detail, err := c.GetInteraction(p)
-			if err != nil || *detail.Interaction.Effects != 0 || !strings.Contains(detail.Interaction.Summary, "planet.doc") ||
+			if err != nil || *detail.Interaction.Effects != 0 || !strings.Contains(detail.Interaction.Summary, `"planet"."doc"`) ||
 				strings.Contains(detail.Interaction.Summary, "PRIVATE") || len(detail.Interaction.Lineage) != 1 {
 				t.Fatalf("gate detail: %+v, %v", detail, err)
 			}

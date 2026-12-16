@@ -55,7 +55,7 @@ func (f *fakeCodexServer) setHostRegistration(raw json.RawMessage) error {
 	if err := json.Unmarshal(raw, &list); err != nil || len(list) == 0 {
 		return errors.New("expected a nonempty dynamic tool registration")
 	}
-	for _, tool := range list {
+	for i, tool := range list {
 		schema := tool.InputSchema
 		if tool.Type != "function" || tool.Description == "" || tool.Namespace != nil || f.registered[tool.Name] ||
 			tool.DeferLoading == nil || *tool.DeferLoading || schema.Type != "object" ||
@@ -68,15 +68,21 @@ func (f *fakeCodexServer) setHostRegistration(raw json.RawMessage) error {
 		case "task":
 			if f.setup.Behavior == "workflow" {
 				required = []string{"action"}
-				properties = map[string]string{"action": "string", "state_seq": "string", "after_id": "string", "node_id": "string", "task_id": "string", "edge_id": "string", "review_seq": "string", "outputs": "array"}
+				properties = map[string]string{"action": "string", "state_seq": "string", "after_id": "string", "node_id": "string", "task_id": "string", "model": "string", "edge_id": "string", "review_seq": "string", "outputs": "array"}
 			} else {
 				properties = map[string]string{"prompt": "string", "kind": "string", "model": "string", "effort": "string", "task_id": "string", "independent": "boolean", "worktree": "boolean", "profile_ref": "object"}
 			}
 		case "list_models":
 			required = nil
-			properties = map[string]string{"kind": "string", "worktree": "boolean", "offset": "integer"}
+			properties = map[string]string{"profile_ref": "object", "kind": "string", "worktree": "boolean", "offset": "integer"}
 		case "generate_image":
 			properties = map[string]string{"prompt": "string", "use_attachment": "boolean"}
+		case "recall_context":
+			if i != len(list)-1 || schema.Required != nil {
+				return errors.New("unexpected recall registration order or required fields")
+			}
+			required = nil
+			properties = map[string]string{"run_id": "string", "path": "string", "keyword": "string", "ref": "string", "offset": "integer"}
 		default:
 			return errors.New("unexpected registered tool")
 		}
@@ -168,6 +174,10 @@ func (f *fakeCodexServer) receiveHostResponse(req fixtureRequest, call HostCall,
 		if json.Unmarshal([]byte(text), &page) != nil || page.Models == nil {
 			return errors.New("invalid model directory response content")
 		}
+	} else if call.tool() == "recall_context" {
+		if err := checkRecallResponse(text, call.Expect == "failure"); err != nil {
+			return err
+		}
 	} else {
 		var body map[string]string
 		if json.Unmarshal([]byte(text), &body) != nil || (call.Expect == "failure") != (body["error"] != "") ||
@@ -179,7 +189,46 @@ func (f *fakeCodexServer) receiveHostResponse(req fixtureRequest, call HostCall,
 	if err := f.recordInteractionReply(req, reply); err != nil {
 		return err
 	}
+	if call.tool() == "recall_context" && call.Expect != "failure" && call.Fault != "no-echo" {
+		return f.announce("item/completed", map[string]any{"item": map[string]any{
+			"type": "dynamicToolCall", "id": call.CallID, "tool": call.tool(), "status": "completed",
+			"success": true, "contentItems": content,
+		}})
+	}
 	return f.finishHostItem(call)
+}
+
+func checkRecallResponse(text string, failed bool) error {
+	invalid := errors.New("invalid recall response")
+	if failed {
+		var body map[string]string
+		if json.Unmarshal([]byte(text), &body) != nil || body["error"] != "context_recall_failed" || body["result"] != "" {
+			return invalid
+		}
+		return nil
+	}
+	var page struct {
+		Items []struct {
+			Ref     string `json:"ref"`
+			Run     string `json:"run_id"`
+			Kind    string `json:"kind"`
+			Path    string `json:"path"`
+			Excerpt string `json:"excerpt"`
+		} `json:"items"`
+		Next *int `json:"next_offset"`
+	}
+	decoder := json.NewDecoder(strings.NewReader(text))
+	decoder.DisallowUnknownFields()
+	if len(text) > 10000 || !json.Valid([]byte(text)) || decoder.Decode(&page) != nil || page.Items == nil ||
+		len(page.Items) > 8 || page.Next != nil && (*page.Next < len(page.Items) || len(page.Items) == 0) {
+		return invalid
+	}
+	for _, item := range page.Items {
+		if item.Ref == "" || item.Run == "" || item.Kind == "" || item.Excerpt == "" {
+			return invalid
+		}
+	}
+	return nil
 }
 
 func (f *fakeCodexServer) runWorkflow(input string) error {
@@ -308,7 +357,11 @@ func (f *fakeCodexServer) runHostTurn(turn HostTurn) error {
 		return err
 	}
 	if turn.Text != "" {
-		if err := f.announce("item/completed", map[string]any{"item": map[string]string{"id": "host-result", "type": "agentMessage", "text": turn.Text}}); err != nil {
+		phase := "final_answer"
+		if turn.Behavior == "commentary" {
+			phase = "commentary"
+		}
+		if err := f.announce("item/completed", map[string]any{"item": map[string]string{"id": "host-result", "type": "agentMessage", "phase": phase, "text": turn.Text}}); err != nil {
 			return err
 		}
 	}

@@ -7,6 +7,7 @@ import (
 
 	"github.com/yyZe0122/starscode/v2/internal/agentprofile"
 	"github.com/yyZe0122/starscode/v2/internal/driver"
+	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
 	"github.com/yyZe0122/starscode/v2/internal/workflow"
 )
 
@@ -52,6 +53,13 @@ func (s candidateStep) valid() bool {
 
 // An ordinary turn records only the effort alongside its existing selection.
 // Candidate directories additionally validate the model they disclose.
+func (s candidateStep) validTurnEffort() bool {
+	if s.Driver == v2ACPDriver {
+		return providerconfig.ValidACPThoughtLevel(s.Effort)
+	}
+	return s.validEffort()
+}
+
 func (s candidateStep) validEffort() bool {
 	b := agentprofile.Binding{Driver: s.Driver, Model: s.Model, Effort: s.Effort}
 	_, known := publishedV2DriverRules[s.Driver]

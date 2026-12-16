@@ -8,7 +8,9 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
+	"github.com/yyZe0122/starscode/v2/internal/session"
 )
 
 // ListWorkspaces groups all verified roots before applying the exclusive cursor.
@@ -64,6 +66,9 @@ func (c *Core) ListSessions(ctx context.Context, p localipc.ListSessionsParams) 
 		return localipc.ListSessionsResult{}, localipc.CommandError("protocol_error")
 	}
 	trees, partial, err := c.indexSessions(ctx, p.Workspace)
+	if p.AgentStatus && errors.Is(err, session.ErrTreeCorrupt) {
+		partial, err = true, nil
+	}
 	if err != nil {
 		return localipc.ListSessionsResult{}, err
 	}
@@ -89,13 +94,25 @@ func (c *Core) ListSessions(ctx context.Context, p localipc.ListSessionsParams) 
 			page.Truncated, page.NextAfterID = true, page.Sessions[limit-1].TreeID
 			break
 		}
-		title, err := c.sessionTitle(ctx, tree)
+		row := localipc.SessionSummary{
+			TreeID: tree.TreeID, UpdatedAt: tree.UpdatedAt.Format(time.RFC3339Nano), HeadSeq: tree.headSeq,
+		}
+		if p.AgentStatus {
+			err = c.sessionStatus(ctx, tree, &row)
+			if err != nil {
+				// A damaged or concurrently removed tree cannot vouch for
+				// its title, binding or state. Keep the original page cursor.
+				page.Partial = true
+				row.Title, row.Agent, row.State = "会话 "+tree.TreeID[:8], "unknown", "unknown"
+				err = nil
+			}
+		} else {
+			row.Title, err = c.sessionTitle(ctx, tree)
+		}
 		if err := c.indexPageError(ctx, err); err != nil {
 			return localipc.ListSessionsResult{}, err
 		}
-		page.Sessions = append(page.Sessions, localipc.SessionSummary{
-			TreeID: tree.TreeID, Title: title, UpdatedAt: tree.UpdatedAt.Format(time.RFC3339Nano), HeadSeq: tree.headSeq,
-		})
+		page.Sessions = append(page.Sessions, row)
 	}
 	// Even 50 maximally escaped 64-rune titles fit in one frame.
 	_, err = localipc.EncodeFrame(localipc.Result{RequestID: longestHistoryRequestID, Value: page})
@@ -118,12 +135,73 @@ func (c *Core) indexPageError(ctx context.Context, err error) error {
 	return nil
 }
 
+func (c *Core) sessionStatus(ctx context.Context, tree indexedSession, row *localipc.SessionSummary) error {
+	var latest session.TreeEvent
+	var renamed string
+	s, err := c.replayExecution(ctx, executionHead{tree.TreeSummary, tree.headSeq}, func(_ *treeState, event session.TreeEvent, record any) error {
+		if event.Seq == 1 {
+			start := record.(startRecord)
+			if !tree.workspace.matches(start.Workspace, start.WorkspaceID) {
+				return errStorage
+			}
+		}
+		if rename, ok := record.(renameRecord); ok {
+			latest, renamed = event, rename.Title
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if latest.Seq != 0 {
+		if _, err := c.confirmStoredEvent(ctx, tree.TreeID, latest); err != nil {
+			return err
+		}
+	}
+	row.Title, err = c.sessionLabel(ctx, tree, renamed)
+	if err != nil {
+		return err
+	}
+	// Only the effective binding advances on an applied handoff or a
+	// committed candidate switch. The latest start may be an attempt.
+	row.Agent = "unknown"
+	switch s.selection.Driver {
+	case driver.NativeID, "codex", "claude", v2Antigravity:
+		row.Agent = s.selection.Driver
+	case v2ACPDriver:
+		p := s.rootBackends[identityOf(s.selection)].acpProfile
+		if p.localCommand() || p.Name == v2KimiProfile && p == c.history[v2ACPDriver].profile {
+			row.Agent = p.Name
+		}
+	}
+	row.State = s.runs[s.lastRun]
+	if row.State == running {
+		t := c.tree(tree.TreeID)
+		lease := t.lease.Load()
+		c.releaseTree(t)
+		switch {
+		case s.instance != c.instance && lease == nil:
+			row.State = "unresolved"
+		case s.instance != c.instance || lease == nil || lease.id != s.active:
+			// The live tree may already have advanced beyond this prefix.
+			row.State = "unknown"
+		case len(s.view.Pending) > 0:
+			row.State = waiting
+		}
+	}
+	return nil
+}
+
 func (c *Core) sessionTitle(ctx context.Context, tree indexedSession) (string, error) {
-	fallback := "会话 " + tree.TreeID[:8]
 	renamed, err := c.renamedTitle(ctx, tree)
 	if err != nil {
 		return "", err
 	}
+	return c.sessionLabel(ctx, tree, renamed)
+}
+
+func (c *Core) sessionLabel(ctx context.Context, tree indexedSession, renamed string) (string, error) {
+	fallback := "会话 " + tree.TreeID[:8]
 	if renamed != "" {
 		if c.shouldWithholdInput(renamed) {
 			return fallback, nil

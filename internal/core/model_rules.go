@@ -148,7 +148,7 @@ func (c *Core) editModelRule(p localipc.ModelRuleDraft, preview string) (out loc
 		}
 		selected.Role = template.Role
 	}
-	change, err := rule.Prepare(p.Text, selected, p.ProfileRef, template.InitialPrompt, func(result injectscan.Result) {
+	change, err := rule.Prepare(p.PromptLanguage, p.Text, selected, p.ProfileRef, template.InitialPrompt, func(result injectscan.Result) {
 		out.Warning = out.Warning || result == injectscan.MarkerDetected
 		c.recordScan(result)
 	})

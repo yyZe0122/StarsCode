@@ -269,6 +269,7 @@ func TestProfileRootAdmissionBeforeFreezeAndOpen(t *testing.T) {
 		})
 	}
 	p := treeProfileTemplate(agentprofile.Star, "")
+	p.Binding = agentprofile.Binding{Driver: driver.NativeID, Model: "test/model"}
 	ref := writeRootProfile(t, config, p)
 	for _, params := range []localipc.StartTurnParams{
 		{Driver: new("claude")}, {Model: new("test/other")}, {Provider: new("alternate")},
@@ -320,6 +321,15 @@ func TestProfileRootHandoffFollowsReceipt(t *testing.T) {
 	bad.Effort = new("high")
 	_, err = c.PrepareHandoff(bad)
 	requireCode(t, err, "binding_mismatch")
+	probe := to
+	probe.Context = contextQuestion("continue")
+	preview, err := c.PrepareHandoff(probe)
+	if err != nil || preview.Plan != nil || len(preview.Body) > 4096 || bytes.Contains([]byte(preview.Body), []byte("PRIVATE")) {
+		t.Fatalf("frozen role probe escaped restricted preview: %+v, %v", preview, err)
+	}
+	probe.Context.Fresh = true
+	_, err = c.PrepareHandoff(probe)
+	requireCode(t, err, "invalid_shared_context")
 	var effective localipc.HandoffSelection
 	for i, behavior := range []string{"handoff-lost-ack", "failed", ""} {
 		f.setBehavior(t, behavior)

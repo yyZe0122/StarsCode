@@ -124,7 +124,7 @@ func TestNativeSelectionBindingAndColdContinuation(t *testing.T) {
 	}
 	defaultProvider, router := provider("default"), provider("router")
 	writeSelectionConfig(t, config, fmt.Sprintf(`{
-		"model":"default/chat","roles":["reviewer"],"provider":{
+		"model":"default/chat","roles":["reviewer","Reviewer","reviewer "],"provider":{
 		"default":{"options":{"baseURL":%q,"apiKey":"test-default","headers":{"X-Test":"hidden-default-header"}},"models":{"chat":{"id":"wire-default"}}},
 		"router":{"options":{"baseURL":%q,"apiKey":"test-router","headers":{"X-Test":"hidden-router-header"}},"models":{"vendor/chat":{"id":"wire-router"}}},
 		"pass":{"options":{"baseURL":%q}}},"chat":{"compaction":{"enabled":false},"task":{"enabled":false}}}`, defaultProvider.URL, router.URL, router.URL))
@@ -166,6 +166,8 @@ func TestNativeSelectionBindingAndColdContinuation(t *testing.T) {
 	}{
 		{localipc.StartTurnParams{Driver: new("other")}, "binding_mismatch"},
 		{localipc.StartTurnParams{Role: new("general")}, "binding_mismatch"},
+		{localipc.StartTurnParams{Role: new("Reviewer")}, "binding_mismatch"},
+		{localipc.StartTurnParams{Role: new("reviewer ")}, "binding_mismatch"},
 		{localipc.StartTurnParams{Provider: new("default")}, "invalid_selection"},
 	} {
 		p := tc.params
@@ -364,7 +366,7 @@ func TestSelectionRejectionsBeforeSessionOrModelRequest(t *testing.T) {
 }
 
 func TestInvalidTaskRoleDeclarationsAreConfigErrors(t *testing.T) {
-	for _, roles := range []string{`["reviewer","reviewer"]`, `["general"]`, `["explore"]`, `["web"]`, `["Reviewer"]`, `["reviewer "]`, `[null]`, `null`, `"reviewer"`} {
+	for _, roles := range []string{`["reviewer","reviewer"]`, `["general"]`, `["explore"]`, `["web"]`, `["Reviewer\n"]`, `[" \u3000"]`, `[null]`, `null`, `"reviewer"`} {
 		t.Run(roles, func(t *testing.T) {
 			config, dir := t.TempDir(), t.TempDir()
 			writeSelectionConfig(t, config, `{"model":"test/chat","provider":{"test":{"options":{"baseURL":"http://127.0.0.1"}}},"roles":`+roles+`}`)

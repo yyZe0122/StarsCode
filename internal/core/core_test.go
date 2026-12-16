@@ -89,7 +89,10 @@ func (e *testEngine) Run(ctx context.Context, id, input string, options agent.Ru
 	if e.run == nil {
 		return "", nil
 	}
-	return e.run(ctx, driver.TurnRequest{SessionID: id, Input: input}, driver.TurnOptions{Emit: options.Emit, Tasks: options.Tasks})
+	return e.run(ctx, driver.TurnRequest{SessionID: id, Input: input}, driver.TurnOptions{
+		PromptLanguage: options.PromptLanguage,
+		Emit:           options.Emit, Tasks: options.Tasks, RecallContext: options.RecallContext, CommitProgress: options.CommitProgress,
+	})
 }
 
 func (e *testEngine) CloseBy(deadline time.Time) error {

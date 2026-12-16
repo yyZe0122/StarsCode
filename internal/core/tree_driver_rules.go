@@ -24,6 +24,7 @@ type v2DriverRule struct {
 	reclaim            bool // Non-official handles with a published reclamation record.
 	canBeChild         bool
 	hostTasks          bool
+	contextRecall      bool
 	handoff            bool
 	requireInteraction bool
 	approvalOnly       bool
@@ -34,9 +35,10 @@ type v2DriverRule struct {
 }
 
 const (
-	v2ACPDriver   = "acp"
-	v2KimiProfile = "kimi-code"
-	v2Antigravity = "antigravity"
+	v2ACPDriver    = "acp"
+	v2KimiProfile  = "kimi-code"
+	v2LocalCommand = "local-command"
+	v2Antigravity  = "antigravity"
 )
 
 type v2DriverRules map[string]v2DriverRule
@@ -47,18 +49,18 @@ var v2OfficialRef = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3
 // runtime registry, the supported launch profiles and the current capabilities.
 var publishedV2DriverRules = v2DriverRules{
 	driver.NativeID: {
-		name: "Native", canBeChild: true, hostTasks: true, handoff: true, validRef: idPattern.MatchString,
+		name: "Native", canBeChild: true, hostTasks: true, contextRecall: true, handoff: true, validRef: idPattern.MatchString,
 	},
 	"codex": {
-		name: "Codex", official: true, canBeChild: true, hostTasks: true, handoff: true,
+		name: "Codex", official: true, canBeChild: true, hostTasks: true, contextRecall: true, handoff: true,
 		validRef: v2OfficialRef.MatchString, checkSelection: checkV2OfficialSelection, usage: v2AdditiveUsage,
 	},
 	"claude": {
-		name: "Claude Code", official: true, canBeChild: true, hostTasks: true, handoff: true, requireInteraction: true,
+		name: "Claude Code", official: true, canBeChild: true, hostTasks: true, contextRecall: true, handoff: true, requireInteraction: true,
 		validRef: v2OfficialRef.MatchString, checkSelection: checkV2OfficialSelection, usage: v2InterruptedUsage,
 	},
 	v2ACPDriver: {
-		name: "ACP", official: true, requireInteraction: true, approvalOnly: true, usage: v2NoUsage,
+		name: "ACP", official: true, handoff: true, requireInteraction: true, approvalOnly: true, usage: v2NoUsage,
 		profile: acpProfileRecord{Name: v2KimiProfile, Version: "2.9.1"},
 		validRef: func(ref string) bool {
 			return ref != "" && len(ref) <= 4<<10 && utf8.ValidString(ref) && !strings.ContainsFunc(ref, unicode.IsControl)
@@ -66,7 +68,7 @@ var publishedV2DriverRules = v2DriverRules{
 		checkSelection: checkV2RootOnlySelection,
 	},
 	v2Antigravity: {
-		name: "Antigravity CLI", official: true, usage: v2NoUsage,
+		name: "Antigravity CLI", official: true, handoff: true, usage: v2NoUsage,
 		validRef: idPattern.MatchString, checkSelection: checkV2RootOnlySelection,
 	},
 }

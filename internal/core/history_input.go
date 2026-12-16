@@ -129,12 +129,17 @@ func (c *Core) projectHistoryInput(ctx context.Context, treeID string, seq int64
 	if err != nil {
 		return nil, err
 	}
+	return c.projectInput(ctx, input)
+}
+
+func (c *Core) projectInput(ctx context.Context, input *inputRecord) (*localipc.HistoryInput, error) {
 	view := &localipc.HistoryInput{Kind: input.Kind, State: input.State}
 	if input.Ref == nil {
 		return view, nil
 	}
 	view.Bytes = input.Ref.Bytes
 	if view.Bytes <= localipc.HistoryInputInlineBytes {
+		var err error
 		view.Text, err = c.historyInputText(ctx, input)
 		if err != nil {
 			return nil, err

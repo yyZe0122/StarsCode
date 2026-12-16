@@ -143,7 +143,7 @@ func TestACPCoreChildAdmissionBlocksExplicitAndInferredDrivers(t *testing.T) {
 	requireNoACPCoreDir(t, config, "auth")
 }
 
-func TestACPCoreHandoffBlockedInBothDirections(t *testing.T) {
+func TestACPCoreHandoffInBothDirections(t *testing.T) {
 	for _, edge := range []struct{ source, target, model string }{
 		{acp.ID, driver.NativeID, "test/model"},
 		{acp.ID, codex.ID, "codex/chat"},
@@ -195,18 +195,21 @@ func TestACPCoreHandoffBlockedInBothDirections(t *testing.T) {
 				}
 			}
 			p := localipc.PrepareHandoffParams{TreeID: treeID, Workspace: workspace, Driver: edge.target, Model: edge.model}
-			_, err = c.PrepareHandoff(p)
-			taskFailure(t, err, driver.HandoffUnsupported)
+			prepared, err := c.PrepareHandoff(p)
+			if err != nil || prepared.BaseSeq != 3 || prepared.Source.Selection.Driver != edge.source ||
+				prepared.Target.Driver != edge.target || prepared.Target.Model != edge.model {
+				t.Fatalf("prepare handoff = %+v, %v", prepared, err)
+			}
 			start := localipc.StartTurnParams{Workspace: workspace, SessionID: &treeID, Driver: &p.Driver, Model: &p.Model,
 				Input: "new prompt", Handoff: &localipc.HandoffConfirmation{BaseSeq: 3, Body: "original handoff", Confirmed: true}}
 			_, err = c.StartTurn(start)
-			taskFailure(t, err, driver.HandoffUnsupported)
+			taskFailure(t, err, driver.InvalidHandoff)
 			if got := taskTreeView(t, c, treeID).Seq; got != 3 {
 				t.Fatalf("handoff changed the tree head to %d", got)
 			}
 			requireNoACPCoreDir(t, config, "auth")
 
-			// Replay the same unsupported edge with a valid digest and source.
+			// Replay the same edge with a valid digest and source.
 			target := acpJournalStart(t, config, workspace, treeID, edge.target)
 			target.InstanceID = c.InstanceID()
 			target.Selection.Model = edge.model
@@ -221,17 +224,16 @@ func TestACPCoreHandoffBlockedInBothDirections(t *testing.T) {
 			}
 			tree := c.tree(treeID)
 			tree.mu.Lock()
-			forged := c.prepareHandoffRecord(tree.state, driver.Selection(target.Selection), payload).forBinding(target.OfficialScope, target.Binding)
+			record := c.prepareHandoffRecord(tree.state, driver.Selection(target.Selection), payload).forBinding(target.OfficialScope, target.Binding)
 			tree.mu.Unlock()
 			c.releaseTree(tree)
-			target.Handoff = &forged
+			target.Handoff = &record
 			row := claudeRow(t, runStarted, target)
 			if _, err := (handoffSeedLog{log}).AppendEvent(t.Context(), treeID, 3, row.Type, row.Payload); err != nil {
 				t.Fatal(err)
 			}
 			cold := startTestCore(t, config, newTestListener(), log, noACPBackend(t))
-			_, err = cold.Status(localipc.RunParams{TreeID: treeID, RunID: begin.RunID})
-			requireCode(t, err, errStorage)
+			requireStatus(t, cold, localipc.RunParams{TreeID: treeID, RunID: begin.RunID}, completed)
 		})
 	}
 }

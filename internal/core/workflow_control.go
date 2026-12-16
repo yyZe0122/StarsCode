@@ -33,7 +33,7 @@ func (c *Core) WorkflowDecide(p localipc.WorkflowDecideParams) error {
 		return c.commitWorkflowEnd(p.Workspace, p.TreeID, workflowTerminatedRecord{Control: control})
 	}
 	// A decision starts a new run under the deciding connection's grant.
-	_, err := c.startTurn(localipc.StartTurnParams{Workspace: p.Workspace, SessionID: &p.TreeID},
+	_, err := c.startTurn(localipc.StartTurnParams{Workspace: p.Workspace, SessionID: &p.TreeID, PromptLanguage: p.PromptLanguage},
 		&workflowTurn{access: profileAccess{noCandidates: p.NoProfileCandidates, noAntigravity: true}, control: &control, controlInput: a.Input})
 	return workflowControlResult(err)
 }
@@ -100,10 +100,10 @@ func (c *Core) commitWorkflowEnd(workspace, treeID string, row any) error {
 	return workflowControlResult(err)
 }
 
-// The dot keeps the private input outside the namespace of declared ports.
+// A private input is never addressed by a user-declared port.
 func workflowControlInput(treeID, nodeID string, attempt int, digest string, size int) session.TreeArtifactRef {
 	return session.TreeArtifactRef{
 		TreeID: treeID, NodeID: nodeID, AttemptNo: attempt,
-		PortID: "control.input", SHA256: digest, Bytes: size,
+		ControlInput: true, SHA256: digest, Bytes: size,
 	}
 }

@@ -142,11 +142,12 @@ func TestProfileChildFrozenReferenceAndEmptyBundle(t *testing.T) {
 	}
 	reject(NodeSpec{ProfileRef: &stale}, "profile_conflict")
 	for _, conflict := range []driver.Selection{
-		{Role: driver.RoleExplore}, {Model: "test/other"}, {Provider: "different"},
+		{Role: driver.RoleExplore}, {Provider: "different"},
 		{Driver: "codex"}, {RequestedMode: driver.Plan}, {Mode: driver.Agent}, {BackendRef: session.NewID()},
 	} {
 		reject(NodeSpec{ProfileRef: &ref, Selection: conflict}, "binding_mismatch")
 	}
+	reject(NodeSpec{ProfileRef: &ref, Selection: driver.Selection{Model: "test/other"}}, "unknown_model")
 	reject(NodeSpec{ProfileRef: &ref, Permission: new(driver.FileWrite)}, "permission_escalation")
 	reject(NodeSpec{ProfileRef: &ref, Selection: driver.Selection{Permission: driver.Task}}, "permission_escalation")
 	reject(NodeSpec{ProfileRef: &ref, Worktree: new(true)}, "worktree_binding_mismatch")
@@ -246,7 +247,7 @@ func TestProfileChildDriverGates(t *testing.T) {
 	p := treeProfileTemplate(agentprofile.Star, "")
 	reject(p, driver.InvalidSelection)
 	p.Kind = agentprofile.Planet
-	reject(p, driver.PermissionUnsupported) // default slot is ACP
+	reject(p, driver.PermissionUnsupported) // The new automatic profile was absent from this turn's directory.
 	p.Binding = agentprofile.Binding{Driver: driver.NativeID, Model: acpTestModel}
 	reject(p, driver.BindingMismatch)
 	p.Binding.Model = "test/model"

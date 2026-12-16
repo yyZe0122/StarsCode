@@ -18,7 +18,7 @@ func TestCodexSandboxAndPreTurnRequests(t *testing.T) {
 	for _, behavior := range []string{"wide-network", "wide-roots", "wrong-root", "wide-tmp", "explicit-workspace-root",
 		"request-during-initialize", "request-during-bind", "request-during-rules", "early-overflow", "early-overflow-count"} {
 		t.Run(behavior, func(t *testing.T) {
-			f := install.scenario(t, behavior, "")
+			f := install.codexScenario(t, behavior, "", true)
 			c, _ := f.core(t, f.log, allowFixturePolicy)
 			if behavior == "explicit-workspace-root" {
 				run := f.start(t, c, f.params())
@@ -41,23 +41,26 @@ func TestCodexSandboxAndPreTurnRequests(t *testing.T) {
 				return
 			}
 			_, err := c.StartTurn(f.params())
-			requireCode(t, err, "engine_error")
 			if slices.Contains(f.methods(t), "turn/start") {
 				t.Fatalf("startup rejection reached turn/start: %v", f.methods(t))
 			}
 			if strings.HasPrefix(behavior, "request-") {
+				requireCode(t, err, "engine_error")
 				if !strings.Contains(err.Error(), "unsupported server request") || len(codexReplies(t, f)) != 1 {
 					t.Fatalf("pre-turn request did not get a correlated refusal: %v, %v", err, f.trace(t))
 				}
-			} else if !strings.Contains(err.Error(), "incompatible thread binding") {
-				t.Fatalf("wrong sandbox rejection: %v", err)
+			} else {
+				requireCode(t, err, "official_permission_unavailable")
+				if !strings.Contains(err.Error(), "official_permission_unavailable") {
+					t.Fatalf("wrong sandbox rejection: %v", err)
+				}
 			}
 		})
 	}
 }
 
 func TestCodexEarlyRequestWaitsForTurnBinding(t *testing.T) {
-	f := newCodexInstall(t).scenario(t, "early-valid", "")
+	f := newCodexInstall(t).codexScenario(t, "early-valid", "", true)
 	c, _ := f.core(t, f.log, allowFixturePolicy)
 	run := f.start(t, c, f.params())
 	f.awaitMethod(t, "server-request")
@@ -78,7 +81,7 @@ func TestCodexEarlyRequestWaitsForTurnBinding(t *testing.T) {
 }
 
 func TestCodexColdInteractionReplayRejectsOldDecisionsAndDamagedLedger(t *testing.T) {
-	f := newCodexInstall(t).scenario(t, "approval-hold", "")
+	f := newCodexInstall(t).codexScenario(t, "approval-hold", "", true)
 	hot, _ := f.core(t, f.log, allowFixturePolicy)
 	run := f.start(t, hot, f.params())
 	p := awaitCodexInteraction(t, hot, run, localipc.ApprovalKind, "")

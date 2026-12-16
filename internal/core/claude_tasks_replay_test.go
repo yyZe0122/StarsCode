@@ -40,7 +40,7 @@ func (f *claudeCase) scriptNextProcess(t *testing.T, gate string, actions ...cla
 }
 
 func TestClaudeTaskUsageIsBindingLocalAndReplays(t *testing.T) {
-	f := newClaudeCase(t, nil)
+	f := newClaudePolicyCase(t, true, nil)
 	writeCoreRule(t, f.config, "AGENTS.md", "Confirm the rule summary for each Claude invocation.")
 	root := append([]claudeAction{{Init: "default"}, {Signal: "start-a"}, {Wait: "start-a"}},
 		claudeTask("a", "first", 11, claudeFrame{"prompt": "sibling A"})...)
@@ -276,7 +276,7 @@ func checkClaudeTaskCorruption(t *testing.T, f *claudeCase, first, second locali
 func TestClaudeTaskEndConfirmationSharesCancellationCutoff(t *testing.T) {
 	for _, confirmationSucceeds := range []bool{true, false} {
 		t.Run(map[bool]string{true: "confirmed once", false: "cannot confirm"}[confirmationSucceeds], func(t *testing.T) {
-			f := newClaudeCase(t, nil)
+			f := newClaudePolicyCase(t, true, nil)
 			actions := append([]claudeAction{{Init: "default"}, {Descendant: true}, {Signal: "start-middle"}, {Wait: "start-middle"}},
 				claudeTask("dispatch", "middle", 1, claudeFrame{"prompt": "middle input"})...)
 			child := append([]claudeAction{{Init: "default"}, {Descendant: true}}, claudeRequest("pending", "Bash",

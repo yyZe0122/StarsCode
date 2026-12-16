@@ -9,6 +9,7 @@ import (
 	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
 	"github.com/yyZe0122/starscode/v2/internal/platform/agentenv"
+	"github.com/yyZe0122/starscode/v2/internal/promptlang"
 	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
 )
 
@@ -106,8 +107,15 @@ func newProfileCandidates(snapshot *providerconfig.Snapshot, p agentprofile.Prof
 		if err != nil {
 			return nil, err
 		}
-		if override != "" && !workflowModelAvailable(snapshot.Catalog(), model) {
-			return nil, driver.UnknownModel
+		if override != "" {
+			// Automatic selection visits the sorted snapshot directory. Avoid
+			// rebuilding the entire catalog for each model on every graph node.
+			_, listed := slices.BinarySearchFunc(snapshot.Models, model, func(m providerconfig.ModelRef, ref string) int {
+				return cmp.Compare(m.ID, ref)
+			})
+			if !listed && !workflowModelAvailable(snapshot.Catalog(), model) {
+				return nil, driver.UnknownModel
+			}
 		}
 		q.source, q.items[0] = "default", agentprofile.Binding{Driver: id, Model: model}
 	}
@@ -242,6 +250,9 @@ func (c *Core) resolveCandidate(snapshot *providerconfig.Snapshot, workspace str
 		if err != nil {
 			return key, err
 		}
+		if instance.ACPProfile() == providerconfig.LocalCommandACPProfile {
+			return key, driver.PermissionUnsupported
+		}
 		step.Effort = cmp.Or(step.Effort, instance.ModelEffort(model))
 		if ordered {
 			probe, err := agentenv.ProbeExecutable(c.life, instance, c.configDir, append(c.inspectionWorkspaces(), workspace))
@@ -271,16 +282,14 @@ func (b driverBinding) manualCandidate(snapshot *providerconfig.Snapshot, source
 	return &profileCandidate{Source: source, Steps: []candidateStep{step}}, nil
 }
 
-func (c *Core) resolveProfileRules(workspace string, selected driver.Selection, kind driverKind, ref driver.ProfileRef, prompt string) (driver.RuleBundle, error) {
-	var rules driver.RuleBundle
-	var err error
-	if ref == (driver.ProfileRef{}) {
-		rules, err = providerconfig.ResolveRulesWithObserver(c.configDir, workspace, selected, c.recordScan)
-	} else {
-		rules, err = providerconfig.ResolveRulesWithProfile(c.configDir, workspace, selected, ref, prompt, c.recordScan)
+func (c *Core) resolveProfileRules(lang promptlang.Language, workspace string, selected driver.Selection, kind driverKind, ref driver.ProfileRef, prompt string) (driver.RuleBundle, error) {
+	var profile *driver.ProfileRef
+	if ref != (driver.ProfileRef{}) {
+		profile = &ref
 	}
+	rules, err := providerconfig.ResolveRulesFor(lang, c.configDir, workspace, selected, profile, prompt, c.recordScan)
 	if err != nil {
-		if ref != (driver.ProfileRef{}) {
+		if profile != nil {
 			// Parser details can include names taken from the frozen prompt.
 			return driver.RuleBundle{}, driver.RulesError
 		}

@@ -42,7 +42,8 @@ func TestClaudeHandoffRoundTripRulesUsageAndColdQueries(t *testing.T) {
 		return row, err
 	}}
 	c := f.open(t, log)
-	peer := claudePeer(t, c)
+	peer, _ := dialClaudePeer(t, c, 7, "tree", localipc.TurnSelection, localipc.TurnRules, localipc.HumanInteractions,
+		localipc.TurnHandoff, localipc.TurnDeadline, localipc.SharedContext, localipc.RootHistory, localipc.TaskHistory)
 	first := handoffStart(t, peer, "native", f.nativeParams("initial Native", nil))
 	finishClaudeCase(t, c, peer, first, completed)
 	runs := []localipc.StartTurnResult{first}
@@ -52,15 +53,25 @@ func TestClaudeHandoffRoundTripRulesUsageAndColdQueries(t *testing.T) {
 	switchTo := func(id, driverID, model, input string) localipc.StartTurnResult {
 		t.Helper()
 		to := f.switchParams(first.TreeID, driverID, model, &body)
+		to.Context = contextQuestion(input)
 		beforeClaude, beforeCodex, beforeNative := len(f.events(t, "")), len(f.trace(t)), len(f.requestsSeen())
 		head := taskTreeView(t, c, first.TreeID).Seq
-		proposal := handoffPrepare(t, peer, to)
-		params := confirmedHandoff(to, proposal, input)
-		if id == "to-claude" {
-			assertClaudeUnsupported(t, c, 4, []string{localipc.TurnSelection, localipc.TurnHandoff}, localipc.PrepareHandoff, to)
-			assertClaudeUnsupported(t, c, 5, []string{localipc.TurnSelection}, "start_turn", params)
+		action, reason := "open", ""
+		switch id {
+		case "back-claude":
+			action, reason = "replace", "resume_unsupported"
+		case "back-native":
+			action = "resume"
 		}
-		if proposal.BaseSeq != head || proposal.Target.BackendRef != "" || taskTreeView(t, c, first.TreeID).Seq != head ||
+		proposal := sharedPreview(t, peer, to, action, reason)
+		params := sharedConfirmation(to, proposal, input)
+		if id == "to-claude" {
+			plain := to
+			plain.Context = nil
+			assertClaudeUnsupported(t, c, 4, []string{localipc.TurnSelection, localipc.TurnHandoff}, localipc.PrepareHandoff, plain)
+			assertClaudeUnsupported(t, c, 5, []string{localipc.TurnSelection}, "start_turn", confirmedHandoff(plain, proposal, input))
+		}
+		if proposal.BaseSeq != head || taskTreeView(t, c, first.TreeID).Seq != head ||
 			len(f.events(t, "")) != beforeClaude || len(f.trace(t)) != beforeCodex || len(f.requestsSeen()) != beforeNative {
 			t.Fatal("handoff preparation or an unnegotiated command changed the tree or launched a backend")
 		}
@@ -69,13 +80,21 @@ func TestClaudeHandoffRoundTripRulesUsageAndColdQueries(t *testing.T) {
 		record := handoffQueryRun(t, peer, run)
 		assertHandoffBinding(t, record, proposal.Source.Selection, true)
 		if run.TreeID != first.TreeID || record.Target.Driver != driverID || record.Target.Model != model ||
-			record.Target.BackendRef == "" || seen[record.Target.BackendRef] {
-			t.Fatalf("handoff did not open a new binding on the original tree: %+v", record)
+			record.Target.BackendRef == "" || seen[record.Target.BackendRef] != (action == "resume") ||
+			action == "resume" && (proposal.Target.BackendRef != first.TreeID || record.Target.BackendRef != first.TreeID) {
+			t.Fatalf("handoff used the wrong binding on the original tree: %+v", record)
 		}
 		if driverID == claude.ID {
 			requireClaudeReclaimed(t, finish)
 			if !claude.ValidSessionID(record.Target.BackendRef) || record.Target.Permission != uint8(driver.AllEffects) {
 				t.Fatalf("invalid Claude binding: %+v", record.Target)
+			}
+			expected := body
+			if action == "replace" {
+				expected = "User annotations (quoted):\n" + handoffQuote(body) + "\n" + importHeading + handoffQuote(sharedEmpty)
+				if record.Import == nil || record.Import.Result == nil || record.Import.Result.Reason != "empty" || record.Import.Result.Attempted {
+					t.Fatal("manual edits must bypass the summary model")
+				}
 			}
 			trace := f.events(t, "")[beforeClaude:]
 			var wanted = map[string]int{"probe": 1, "session": 1, "initialize": 1, "input:user": 1}
@@ -84,7 +103,7 @@ func TestClaudeHandoffRoundTripRulesUsageAndColdQueries(t *testing.T) {
 					wanted[item.Kind]--
 				}
 				if item.Kind == "input:user" && (item.SessionID != record.Target.BackendRef || !item.ClientComposed ||
-					item.Content != handoffMessage(body, input)) {
+					item.Content != handoffMessage(expected, input)) {
 					t.Fatalf("Claude received the wrong synthetic message: %+v", item)
 				}
 			}
@@ -173,8 +192,8 @@ func TestClaudeHandoffRoundTripRulesUsageAndColdQueries(t *testing.T) {
 		t.Fatalf("wrong Codex binding calls: %v", calls)
 	}
 	if requests := f.requestsSeen(); len(requests) != 2 || !slices.Equal(userMessages(requests[1]),
-		[]string{handoffMessage(body, "return to Native")}) {
-		t.Fatal("switch back to Native reused the original private session")
+		[]string{"initial Native", handoffMessage(body, "return to Native")}) {
+		t.Fatal("switch back to Native lost or duplicated the original private context")
 	}
 	assertHandoffJSONL(t, f.handoffCase, first.TreeID)
 
@@ -215,7 +234,8 @@ func TestClaudeHandoffRoundTripRulesUsageAndColdQueries(t *testing.T) {
 	}
 	beforeClaude, beforeCodex, beforeNative := len(f.events(t, "")), len(f.trace(t)), f.engines.Load()
 	c = f.open(t, f.log)
-	peer = claudePeer(t, c)
+	peer, _ = dialClaudePeer(t, c, 7, "tree", localipc.TurnSelection, localipc.TurnRules, localipc.HumanInteractions,
+		localipc.TurnHandoff, localipc.TurnDeadline, localipc.SharedContext, localipc.RootHistory, localipc.TaskHistory)
 	if got := queryAll(peer); !reflect.DeepEqual(got, projected) {
 		t.Fatalf("cold rule and handoff queries differ: %+v", got)
 	}

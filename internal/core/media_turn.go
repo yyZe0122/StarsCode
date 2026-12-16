@@ -37,27 +37,46 @@ func (m *rootMediaAdmission) reserve(c *Core, key, treeID, mediaID string, video
 	return nil
 }
 
-// The caller releases any reservation on failure. Existing trees are
-// checked under their lock, against the binding before a model change.
-func (m *rootMediaAdmission) prepare(c *Core, workspaceID string, state *treeState, choice rootChoice, p localipc.StartTurnParams, wf *workflowTurn) error {
+// Reserve a fresh upload once, before any paid selection. Only the local
+// admission sees the reference. A workflow seed is a host-only transfer.
+func (m *rootMediaAdmission) prepareFresh(c *Core, workspaceID string, roots []rootChoice, p localipc.StartTurnParams, wf *workflowTurn) ([]rootChoice, error) {
+	key := workspaceKey(workspaceID)
 	if wf != nil {
-		// The graph already checked the star and the consuming planets.
-		// A seed is a host transfer, never a supervisor model input.
-		if state != nil {
-			return nil
-		}
 		modality, err := wf.seedModality()
 		if err != nil || wf.seed == nil {
-			return err
+			return roots, err
 		}
-		return m.reserve(c, workspaceKey(workspaceID), "", wf.seed.MediaID, p.VideoInput, modality)
+		return roots, m.reserve(c, key, "", wf.seed.MediaID, p.VideoInput, modality)
 	}
+	if p.Attachments == nil {
+		return roots, nil // admitRoot already checked text input and output.
+	}
+	if err := m.reserve(c, key, "", p.Attachments[0].MediaID, p.VideoInput, ""); err != nil {
+		return nil, err
+	}
+	var problem error
+	valid := roots[:0]
+	for _, choice := range roots {
+		if err := c.checkMediaCapabilities(choice.snapshot, choice.spec.Selection, choice.template, nil, m.ref, ""); err != nil {
+			problem = err
+			continue
+		}
+		valid = append(valid, choice)
+	}
+	if len(valid) == 0 {
+		return nil, selectionFailure(problem)
+	}
+	return valid, nil
+}
+
+// Existing trees are checked under their lock against the prior binding.
+func (m *rootMediaAdmission) prepareResume(c *Core, workspaceID string, state *treeState, choice rootChoice, p localipc.StartTurnParams) error {
 	var treeID string
 	var committed map[string]providerapi.MediaRef
 	var replay []providerapi.MediaRef
-	if state != nil && p.Handoff == nil {
+	if choice.spec.Selection.BackendRef != "" {
 		treeID, committed = state.view.TreeID, state.media
-		replay = state.rootMedia(state.selection)
+		replay = state.rootMedia(choice.spec.Selection)
 		if !p.VideoInput && slices.ContainsFunc(replay, providerapi.MediaRef.IsVideo) {
 			return errVideoNotNegotiated
 		}

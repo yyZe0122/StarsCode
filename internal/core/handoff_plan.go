@@ -1,0 +1,330 @@
+package core
+
+import (
+	"fmt"
+	"slices"
+	"strings"
+
+	"github.com/yyZe0122/starscode/v2/internal/contextpack"
+	"github.com/yyZe0122/starscode/v2/internal/driver"
+	"github.com/yyZe0122/starscode/v2/internal/driver/codex"
+	"github.com/yyZe0122/starscode/v2/internal/localipc"
+	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
+	"github.com/yyZe0122/starscode/v2/internal/session"
+	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
+)
+
+const errContextWithdrawn = localipc.CommandError("context_withdrawn")
+
+type handoffPreparation struct {
+	choice   rootChoice
+	record   handoffRecord
+	plan     *localipc.HandoffPlan
+	body     string
+	material *importMaterial
+}
+
+// Both preview and admission run under the tree lock. Only admission holds
+// the turn lease. Neither step writes the draft or opens a backend.
+func (c *Core) buildHandoff(t *turnTree, snapshot *providerconfig.Snapshot, params localipc.StartTurnParams, request *localipc.HandoffContext, edited *string, noHistory bool) (handoffPreparation, error) {
+	var p handoffPreparation
+	s := t.state
+	target, err := c.checkHandoffTarget(s, params)
+	if err != nil {
+		return p, err
+	}
+	if request != nil {
+		if request.InputBytes < 1 || request.InputBytes > session.MaxTreeInputBytes || !ruleHashPattern.MatchString(request.InputSHA256) {
+			return p, errInvalidShared
+		}
+		if !s.allowsShared() {
+			if s.rootProfile == (profileRecord{}) || params.Handoff != nil || request.Fresh || len(request.Include)+len(request.Exclude) != 0 {
+				return p, errInvalidShared
+			}
+			// A plain probe of a frozen role follows the restricted preview path.
+			request = nil
+		} else if noHistory {
+			return p, errInvalidShared
+		}
+	}
+	if request != nil {
+		p.record.RequestSHA256 = handoffQuestion(request.InputBytes, request.InputSHA256)
+	}
+	if err := s.checkHandoffAccess(target, p.record.RequestSHA256); err != nil {
+		return p, selectionFailure(err)
+	}
+	if request == nil {
+		p.choice, err = c.chooseExistingRoot(snapshot, s, params, s.selection, s.limits, true)
+		if err != nil {
+			return p, err
+		}
+		if edited == nil {
+			p.body, err = c.handoffDraft(s, p.choice.spec.PromptLanguage, p.choice.spec.Selection.Permission, !noHistory && s.rootProfile == (profileRecord{}))
+			if err != nil {
+				return p, err
+			}
+		} else {
+			p.body = *edited
+		}
+		if notice := s.handoffMediaNotice(p.choice.spec.PromptLanguage); !strings.HasPrefix(p.body, notice) && strings.TrimSpace(p.body) != "" {
+			p.body = notice + p.body
+		}
+		if c.shouldWithholdInput(p.body) {
+			return p, selectionFailure(driver.InvalidHandoff)
+		}
+	} else {
+		ctx := *request
+		p.choice, err = c.sharedHandoffChoice(t, snapshot, params, target, &ctx, &p.record)
+		if err != nil {
+			return p, err
+		}
+		p.record.RulesSHA256 = p.choice.spec.Rules.SHA256()
+		budget := driver.MaxHandoffBytes
+		if p.record.Action == "replace" {
+			p.material, err = c.newImportMaterial(s, p.choice)
+		} else {
+			budget, err = s.handoffBudget(p.choice, ctx.InputBytes)
+		}
+		if err != nil {
+			return p, err
+		}
+		p.plan = new(localipc.HandoffPlan)
+		refBudget := p.manifestBudget(s)
+		p.body, *p.plan, p.record.Delivery, err = c.selectSharedDraft(s, p.choice.spec.PromptLanguage, p.choice.spec.Selection, p.record.Action, p.record.Reason, ctx, edited, budget, p.material, refBudget)
+		if err != nil {
+			return p, err
+		}
+		p.record.Delivery.PolicySHA256 = handoffPolicy(p.choice, *request, params.AllowRecall, p.material)
+		p.record.Delivery.BudgetSHA256 = p.choice.budget.handoffHash()
+	}
+	selected := p.choice.spec.Selection
+	if sharedKey(selected) != sharedKey(target) {
+		return p, selectionFailure(driver.BindingMismatch)
+	}
+	payload, err := driver.NewHandoffFor(p.choice.spec.PromptLanguage, p.body)
+	if err != nil {
+		return p, selectionFailure(err)
+	}
+	r := &p.record
+	r.Source, r.BaseSeq, r.Bytes, r.SHA256 = s.rootBinding(), s.view.Seq, payload.Bytes(), payload.SHA256()
+	r.ConfirmationSHA256 = r.digest(c.instance, s.view.TreeID, s.workspace, s.workspaceID, selected, payload.PromptLanguage())
+	p.record = r.forBinding(p.choice.binding.scope, p.choice.evidence)
+	return p, nil
+}
+
+// Do not save a bare hash of a withheld input, even as part of a receipt.
+func handoffQuestion(size int, digest string) string {
+	return bindingHash("handoff request", fmt.Sprint(size), digest)
+}
+
+func (s *treeState) checkHandoffAccess(target driver.Selection, request string) error {
+	if !s.allowsShared() {
+		return nil
+	}
+	for _, a := range s.handoffs {
+		if a.reason == string(driver.HandoffUnconfirmed) && (a.record.Source.Seq == s.selectionSeq ||
+			sharedKey(a.target) == sharedKey(target) || request != "" && a.record.RequestSHA256 == request) {
+			return driver.HandoffUnconfirmed
+		}
+	}
+	if request == "" {
+		if _, ok := s.sharedTarget(target); ok || s.sharedRestricted() {
+			return driver.InvalidHandoff
+		}
+	}
+	return nil
+}
+
+func (s *treeState) replacementReason(old rootBinding, point driver.ResumePoint) string {
+	previous := driver.Selection(old.Selection)
+	switch {
+	case s.sharedWithdrawn(previous):
+		return string(errContextWithdrawn)
+	case previous.Driver != driver.NativeID && previous.Driver != codex.ID:
+		return "resume_unsupported"
+	case point == (driver.ResumePoint{}):
+		return "resume_point_missing"
+	default:
+		return ""
+	}
+}
+
+func (c *Core) sharedHandoffChoice(t *turnTree, snapshot *providerconfig.Snapshot, params localipc.StartTurnParams, target driver.Selection, request *localipc.HandoffContext, h *handoffRecord) (rootChoice, error) {
+	s := t.state
+	source := s.rootEvidence()
+	if source.PermissionMode == "approval" {
+		instance, err := snapshot.OfficialInstance(s.selection.Driver, s.selection.Provider)
+		if err != nil || instance.PermissionMode() != "approval" {
+			return rootChoice{}, selectionFailure(driver.PermissionUnsupported)
+		}
+	}
+	if source.HostTools.RecallRegistered && !params.AllowRecall || source.HostTools.GenerateImageRegistered && !params.MediaOutput {
+		return rootChoice{}, selectionFailure(driver.PermissionUnsupported)
+	}
+	old, point, resumeErr := s.resumeTarget(target)
+	if old.Seq == 0 {
+		if request.Fresh {
+			return rootChoice{}, errInvalidShared
+		}
+		h.Action = "open"
+		return c.chooseExistingRoot(snapshot, s, params, s.selection, s.limits, true)
+	}
+	previous := driver.Selection(old.Selection)
+	bound := s.rootBackends[identityOf(previous)]
+	if err := c.verifySession(snapshot, previous, bound.binding); err != nil {
+		return rootChoice{}, err
+	}
+	if d := bound.binding.Drawing.Dedicated; d.Model != "" {
+		if err := c.verifyCompact(snapshot, d); err != nil {
+			return rootChoice{}, err
+		}
+		if _, err := c.drawingModel(snapshot, d.Model); err != nil {
+			return rootChoice{}, bindingFailure(err)
+		}
+	}
+	// Always validate the old connection and its effective tool ceiling before
+	// offering a replacement. An unavailable permission cannot authorize Open.
+	choice, err := c.admitRoot(snapshot, params, s.workspace, rootCandidate{
+		selection: previous, prior: bound.binding, limit: s.rootPermissionLimit(), limits: s.limits,
+	}, false)
+	if err != nil {
+		return rootChoice{}, err
+	}
+	if bound.binding.PermissionMode == "approval" && choice.evidence.PermissionMode != "approval" {
+		return rootChoice{}, selectionFailure(driver.PermissionUnsupported)
+	}
+	if choice.binding.scope != bound.scope || !bound.binding.same(choice.evidence) ||
+		choice.binding.profile != nil && *choice.binding.profile != bound.acpProfile {
+		return rootChoice{}, errConnectionChanged
+	}
+	if previous.Driver == codex.ID && (bound.toolsSHA256 != "" || choice.spec.RecallRegistered) && bound.toolsSHA256 != codex.ToolsSHA256(choice.spec.HostTools, bound.registrationLanguage) {
+		return rootChoice{}, selectionFailure(driver.BindingMismatch)
+	}
+	h.Previous = &old
+	if resumeErr != nil {
+		h.Reason = s.replacementReason(old, point)
+	}
+	if request.Fresh {
+		retry := t.unverified
+		if retry == nil || retry.BaseSeq != s.view.Seq {
+			attempt := s.handoffs[s.lastRun]
+			if !attempt.permitsFresh() || s.runEnds[s.lastRun] != s.view.Seq {
+				return rootChoice{}, errInvalidShared
+			}
+			retry = &attempt.record
+		}
+		if h.Reason != "" || retry.Source != s.rootBinding() || retry.Previous == nil || *retry.Previous != old || retry.RequestSHA256 != h.RequestSHA256 {
+			return rootChoice{}, errInvalidShared
+		}
+		h.Reason = string(driver.HandoffResumeUnverified)
+		request.Exclude = slices.Clone(request.Exclude)
+		for _, ref := range retry.Delivery.Skipped {
+			if !slices.Contains(request.Include, ref) && !slices.Contains(request.Exclude, ref) {
+				request.Exclude = append(request.Exclude, ref)
+			}
+		}
+	}
+	if h.Reason != "" {
+		var media rootMediaAdmission
+		if err := media.prepareResume(c, s.workspaceID, s, choice, params); err != nil {
+			return rootChoice{}, err
+		}
+		h.Action = "replace"
+		open, err := c.chooseExistingRoot(snapshot, s, params, s.selection, s.limits, true)
+		if err == nil && previous.Driver != driver.NativeID && open.spec.Selection.Permission != bound.permission {
+			return rootChoice{}, selectionFailure(driver.PermissionUnsupported)
+		}
+		return open, err
+	}
+	h.Action, h.Point = "resume", &point
+	choice.spec.ResumeHandoff = &point
+	if slices.ContainsFunc(s.rootMedia(previous), providerapi.MediaRef.IsVideo) {
+		choice.evidence.Drawing.Active = false
+	}
+	if params.Handoff == nil {
+		var media rootMediaAdmission
+		if err := media.prepareResume(c, s.workspaceID, s, choice, params); err != nil {
+			return rootChoice{}, err
+		}
+	}
+	return choice, nil
+}
+
+// Only Native has a resolved local context window. The other backends own
+// their budgets. For Native reserve framing, instructions and tools, then
+// estimate retained history from committed inputs, handoffs and replies.
+// Its leased first request is still checked against the real packed history.
+func (s *treeState) handoffBudget(choice rootChoice, inputBytes int) (int, error) {
+	spec := choice.spec
+	if spec.Selection.Driver != driver.NativeID {
+		return driver.MaxHandoffBytes, nil
+	}
+	model, err := choice.snapshot.Resolve(spec.Selection.Model)
+	if err != nil {
+		return 0, bindingFailure(err)
+	}
+	window := contextpack.UsableWindow(model.ContextWindow, model.MaxTokens, 0)
+	if !window.Known {
+		return driver.MaxHandoffBytes, nil
+	}
+	const framingAndTools = 2048
+	reserve := int64(framingAndTools)
+	if spec.ResumeHandoff != nil {
+		if measured := s.rootBackends[identityOf(spec.Selection)].nativeTokens; measured > 0 {
+			// The last main request already included tools, media and the
+			// retained history. Earlier turns may have been summarized.
+			reserve = max(reserve, measured)
+		} else {
+			reserve += s.estimateNativeHistory(spec.Selection)
+		}
+	}
+	tokens := max(0, window.Tokens-contextpack.EstimateText(spec.Rules.Text))
+	// The preview knows the new question's byte count, not its text. Three
+	// UTF-8 bytes per token covers both ASCII and CJK in the local estimator.
+	budget := int(min(max(tokens-reserve, 0), driver.MaxHandoffBytes)*3) - inputBytes
+	return min(budget, driver.MaxHandoffBytes), nil
+}
+
+func (s *treeState) estimateNativeHistory(selected driver.Selection) int64 {
+	id := identityOf(selected)
+	var tokens int64
+	for run, shared := range s.shared.runs {
+		if shared.owner != id {
+			continue
+		}
+		attempt := s.handoffs[run]
+		size := attempt.record.Bytes
+		if attempt.product != nil {
+			size = attempt.product.Bytes
+		}
+		tokens += int64(size+2)/3 + 2*contextpack.PerMessageOverhead
+		for _, input := range shared.inputs {
+			if input.TaskID == s.view.TreeID {
+				tokens += (int64(input.Bytes) + 2) / 3
+			}
+		}
+	}
+	for _, src := range s.shared.sources {
+		if src.kind == "reply" && s.shared.runs[src.run].owner == id {
+			tokens += contextpack.EstimateText(src.reply.Text)
+		}
+	}
+	for _, media := range s.rootMedia(selected) {
+		if media.IsVideo() {
+			tokens += 512 + 512*((media.DurationMS+999)/1000)
+		} else {
+			tokens += 1024
+		}
+	}
+	return tokens
+}
+
+func (a handoffAttempt) permitsFresh() bool {
+	return a.appliedSeq == 0 && (a.reason == string(driver.HandoffResumeUnverified) ||
+		a.record.Action == "replace" && a.record.Reason == string(driver.HandoffResumeUnverified) &&
+			(a.reason == string(driver.HandoffContextOverflow) || a.product == nil && a.reason == ""))
+}
+
+func (b budgetRecord) handoffHash() string {
+	return bindingHash(fmt.Sprint(b.Duration, b.LimitedSteps, b.Steps))
+}

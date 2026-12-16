@@ -1,14 +1,42 @@
 package core
 
 import (
+	"context"
+	"encoding/hex"
 	"encoding/json"
 	"slices"
+	"strconv"
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/workflow"
 )
 
 const workflowPageBytes = 10_000
+
+// A separate state page keeps model catalogs out of the ordinary frontier,
+// including when many planets become ready at once. The tree lock is held.
+func (c *Core) workflowModelPage(ctx context.Context, root *scheduledCall, nodeID, after string) (string, error) {
+	s := root.run.tree.state
+	n, ok := s.workflow.Graph.Node(nodeID)
+	if !ok || !canAssignPlanet(s.workflow, n) || !slices.Contains(s.workflow.Actions().Ready, nodeID) {
+		return "", driver.BindingMismatch
+	}
+	var offset int
+	if after != "" {
+		next, err := strconv.Atoi(after)
+		if err != nil || next <= 0 || strconv.Itoa(next) != after {
+			return "", driver.InvalidSelection
+		}
+		offset = next
+	}
+	at, budget := c.sampleBudget(root.run, s, []string{root.ref.TaskID})
+	if !budget.available(at) {
+		return "", driver.TaskBudgetExceeded
+	}
+	parent := s.childParent(root.ref.TaskID, root.adapter)
+	parent.limitedSteps = budget.LimitedSteps
+	return c.listPlanetModels(ctx, root, parent, *n.ProfileRef, &n, offset)
+}
 
 type workflowPage struct {
 	StateSeq          int64                 `json:"state_seq,string"`
@@ -39,6 +67,7 @@ type workflowPageNode struct {
 	AdmissionSeq int64         `json:"admission_seq,omitempty,string"`
 	Review       string        `json:"review,omitempty"`
 	ReviewSeq    int64         `json:"review_seq,omitempty,string"`
+	AutoModel    bool          `json:"auto_model,omitempty"`
 }
 
 type workflowPageRework struct {
@@ -110,6 +139,9 @@ func makeWorkflowPage(r *workflow.Runtime, a workflow.Actions, afterID string, l
 	}
 	// Nodes, edges and ports are canonical by ID. Give each output its own
 	// position so even one producer with many ports can span multiple pages.
+	// Hex keeps UTF-8 order and makes "/" an unambiguous separator that
+	// sorts before every encoded byte, including when one ID prefixes another.
+	segment := func(id string) string { return hex.EncodeToString([]byte(id)) }
 	found, last := afterID == "", ""
 	take := func(key string) bool {
 		if !found {
@@ -126,12 +158,13 @@ func makeWorkflowPage(r *workflow.Runtime, a workflow.Actions, afterID string, l
 	}
 	for _, n := range r.Graph.Nodes {
 		id := n.NodeID
-		if !take("node/" + id) {
+		if !take("node/" + segment(id)) {
 			continue
 		}
 		s := r.Nodes[id]
-		p.Nodes = append(p.Nodes, workflowPageNode{id, n.Kind, s.Status, s.Valid, s.TaskID, s.AttemptNo, s.AdmissionSeq, s.Review, s.ReviewSeq})
-		if slices.Contains(a.Ready, id) {
+		ready := slices.Contains(a.Ready, id)
+		p.Nodes = append(p.Nodes, workflowPageNode{id, n.Kind, s.Status, s.Valid, s.TaskID, s.AttemptNo, s.AdmissionSeq, s.Review, s.ReviewSeq, ready && canAssignPlanet(r, n)})
+		if ready {
 			p.Ready = append(p.Ready, id)
 		}
 		if slices.Contains(a.Unmet, id) {
@@ -142,7 +175,7 @@ func makeWorkflowPage(r *workflow.Runtime, a workflow.Actions, afterID string, l
 		}
 	}
 	for _, e := range r.Graph.Edges {
-		if e.Kind != workflow.Rework || !take("rework/"+e.EdgeID) {
+		if e.Kind != workflow.Rework || !take("rework/"+segment(e.EdgeID)) {
 			continue
 		}
 		p.RemainingReworks[e.EdgeID] = a.RemainingReworks[e.EdgeID]
@@ -156,7 +189,7 @@ func makeWorkflowPage(r *workflow.Runtime, a workflow.Actions, afterID string, l
 	if a.CanSeed {
 		star, _ := r.Graph.Node(p.StarID)
 		for _, port := range star.Outputs {
-			if take("seed/" + port.PortID) {
+			if take("seed/" + segment(port.PortID)) {
 				p.SeedOutputs = append(p.SeedOutputs, port)
 			}
 		}
@@ -164,7 +197,7 @@ func makeWorkflowPage(r *workflow.Runtime, a workflow.Actions, afterID string, l
 	for _, n := range r.Graph.Nodes {
 		s := r.Nodes[n.NodeID]
 		for _, output := range s.Outputs {
-			if take("version/" + n.NodeID + "/" + output.PortID) {
+			if take("version/" + segment(n.NodeID) + "/" + segment(output.PortID)) {
 				p.Artifacts = append(p.Artifacts, workflowPageOutput{n.NodeID, s.OutputAttemptNo, s.Valid, workflowPublishedOutput(output)})
 			}
 		}

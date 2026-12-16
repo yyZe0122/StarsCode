@@ -116,6 +116,9 @@ func TestTreeWorkflowCommitReplay(t *testing.T) {
 	root.RunID, root.Input = session.NewID(), &inputRecord{Kind: inputUser, State: inputUnrecorded}
 	projectProfileRow(t, s, runStarted, root, false)
 	root.WorkflowAttempt = recordWorkflowAttempt(ParentRef{TreeID: id, RunID: root.RunID, TaskID: id, Seq: s.view.Seq + 1}, workflow.Attempt{NodeID: "star", AttemptNo: 2})
+	bad = root
+	bad.PromptLanguage = "zh"
+	projectProfileRow(t, s, runStarted, bad, false)
 	commit(runStarted, root)
 	slot.RunID, slot.Seq = root.RunID, s.view.Seq
 	commit(taskState, slot)

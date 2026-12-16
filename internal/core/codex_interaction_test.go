@@ -95,7 +95,7 @@ func codexReplies(t *testing.T, f *codexCase) []codexfixture.Record {
 }
 
 func TestCodexNativeApprovalsSerializeOneTimeEffects(t *testing.T) {
-	f := newCodexInstall(t).scenario(t, "approval-sequence", "")
+	f := newCodexInstall(t).codexScenario(t, "approval-sequence", "", true)
 	c, l := f.core(t, f.log, allowFixturePolicy)
 	peer := versionedPeer(t, l, 4, localipc.HumanInteractions)
 	run := f.start(t, c, f.params())
@@ -162,7 +162,7 @@ func TestCodexNativeCommandDenialCancelsTurn(t *testing.T) {
 		{"approval-sequence", `12`},
 	} {
 		t.Run(test.behavior, func(t *testing.T) {
-			f := install.scenario(t, test.behavior, "")
+			f := install.codexScenario(t, test.behavior, "", true)
 			c, _ := f.core(t, f.log, allowFixturePolicy)
 			run := f.start(t, c, f.params())
 			if test.behavior == "approval-sequence" {
@@ -186,7 +186,7 @@ func TestCodexNativeCommandDenialCancelsTurn(t *testing.T) {
 }
 
 func TestCodexConcurrentNotificationsSurviveApproval(t *testing.T) {
-	f := newCodexInstall(t).scenario(t, "approval-with-notifications", "")
+	f := newCodexInstall(t).codexScenario(t, "approval-with-notifications", "", true)
 	c, listener := f.core(t, f.log, allowFixturePolicy)
 	run := f.start(t, c, f.params())
 	captured := captureCodexRun(t, listener, run, func() {
@@ -237,7 +237,7 @@ func TestCodexConcurrentNotificationsSurviveApproval(t *testing.T) {
 }
 
 func TestCodexMCPApprovalRejectsRepeatForSameItem(t *testing.T) {
-	f := newCodexInstall(t).scenario(t, "mcp-repeat-request", "")
+	f := newCodexInstall(t).codexScenario(t, "mcp-repeat-request", "", true)
 	c, _ := f.core(t, f.log, allowFixturePolicy)
 	run := f.start(t, c, f.params())
 	p := awaitCodexInteraction(t, c, run, localipc.ApprovalKind, "")
@@ -299,7 +299,7 @@ func TestCodexRejectsInvalidNativeInteractionGroups(t *testing.T) {
 		{"unsupported:execCommandApproval", `{"code":-32601,"message":"Unsupported server request"}`},
 	} {
 		t.Run(test.behavior, func(t *testing.T) {
-			f := install.scenario(t, test.behavior, "")
+			f := install.codexScenario(t, test.behavior, "", true)
 			c, _ := f.core(t, f.log, allowFixturePolicy)
 			run := f.start(t, c, f.params())
 			state, cancelCount := failed, 1
@@ -348,7 +348,7 @@ func TestCodexQuestionGroupOverIPC(t *testing.T) {
 }
 
 func TestCodexIPCReconnectAndCompetingDecisions(t *testing.T) {
-	f := newCodexInstall(t).scenario(t, "approval-hold", "")
+	f := newCodexInstall(t).codexScenario(t, "approval-hold", "", true)
 	c, l := f.core(t, f.log, allowFixturePolicy)
 	a := versionedPeer(t, l, 4, "tree", localipc.TurnSelection, localipc.HumanInteractions)
 	run := resultWire[localipc.StartTurnResult](t, callWire(t, a, "start", "start_turn", f.params()), "start")

@@ -21,6 +21,7 @@ import (
 	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
 	"github.com/yyZe0122/starscode/v2/internal/platform/proctree"
+	"github.com/yyZe0122/starscode/v2/internal/promptlang"
 	"github.com/yyZe0122/starscode/v2/internal/session"
 	"github.com/yyZe0122/starscode/v2/internal/workflow"
 	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
@@ -36,6 +37,7 @@ const (
 	driverOutput      = "driver.event"
 	rulesApplied      = "rules.applied"
 	handoffApplied    = "handoff.applied"
+	backendProgress   = "backend.progress"
 	runFinished       = "run.finished"
 	rootRenamed       = "root.renamed"
 
@@ -70,9 +72,11 @@ type treeLog interface {
 	OpenReplay(context.Context, string, int64) (*session.TreeReplay, error)
 	FirstEvent(context.Context, string) (session.TreeEvent, error)
 	ReadPage(context.Context, string, int64, int64, int) ([]session.TreeEvent, error)
+	WalkTreePrefix(context.Context, string, int64, func(session.TreeEvent) error) error
 	LatestTreeID(context.Context, func(session.TreeEvent) (bool, error)) (string, bool, error)
 	ListTrees(context.Context, func(session.TreeEvent) (bool, error)) (session.TreeList, error)
 	ScanTreeHeads(context.Context, func(string, session.TreeEvent) (bool, error), func(session.TreeSummary, int64)) (bool, error)
+	ScanExecutionHeads(context.Context, func(string, session.TreeEvent) (bool, error), func(session.TreeSummary, int64)) (bool, error)
 	ReadTreeInput(context.Context, session.TreeInputRef) (string, error)
 	WriteTreeArtifact(context.Context, session.TreeArtifactRef, string) error
 	ReadTreeArtifact(context.Context, session.TreeArtifactRef) (string, error)
@@ -87,6 +91,7 @@ type turnTree struct {
 	state           *treeState
 	seeded          bool
 	graph           *workflowHistory
+	unverified      *handoffRecord       // Resume rejected before run.started, valid at this head only.
 	lease           atomic.Pointer[turn] // assigned under mu, also read by contenders
 	problem         error
 	problemRecorded bool
@@ -117,6 +122,7 @@ type treeState struct {
 	active             string
 	instance           string
 	lastRun            string
+	promptLanguage     promptlang.Language // From the latest committed run.started.
 	runs               map[string]string
 	runEnds            map[string]int64
 	selection          driver.Selection
@@ -125,7 +131,13 @@ type treeState struct {
 	firstBinding       sessionBinding
 	rootProfile        profileRecord
 	rootBackends       map[backendIdentity]rootBackend
+	codexTurns         map[codexTurn]bool
 	handoffs           map[string]handoffAttempt
+	handoffHistory     handoffHistory
+	shared             sharedContextState
+	steers             map[string]steerEntry
+	pendingSteers      []string
+	steerMedia         bool
 	limits             treeLimits
 	nodes              map[string]taskNode        // permanent parent edges and first ceilings
 	calls              map[string]taskCall        // current run only
@@ -149,12 +161,15 @@ type treeState struct {
 
 type startRecord struct {
 	RunID              string                   `json:"run_id"`
+	PromptLanguage     promptlang.Language      `json:"prompt_language,omitempty"`
 	InstanceID         string                   `json:"instance_id"`
 	Workspace          string                   `json:"workspace"`
 	WorkspaceID        string                   `json:"workspace_id"`
 	Selection          selectionRecord          `json:"selection,omitzero"`
 	Profile            profileRecord            `json:"profile,omitzero"`
+	SteeredFrom        *steerSource             `json:"steered_from,omitempty"`
 	Handoff            *handoffRecord           `json:"handoff,omitempty"`
+	CodexToolsSHA256   string                   `json:"codex_tools_sha256,omitempty"`
 	Rules              *rulesRecord             `json:"rules,omitempty"`
 	Limits             *treeLimits              `json:"tree_limits,omitempty"`
 	Budget             *budgetRecord            `json:"budget,omitempty"`
@@ -189,6 +204,7 @@ type outputRecord struct {
 	CandidateExhausted *candidateExhaustion  `json:"candidate_exhausted,omitempty"`
 	RunID              string                `json:"run_id"`
 	Event              driver.Event          `json:"event"`
+	Shared             *sharedEvidence       `json:"shared,omitempty"`
 	Selection          selectionRecord       `json:"selection,omitzero"`
 	Rules              *rulesRecord          `json:"rules,omitempty"`
 	AdmissionSeq       *int64                `json:"admission_seq,omitempty"`
@@ -246,7 +262,7 @@ func (c *Core) retainTree(t *turnTree) {
 // Drop the projection but keep the same lock until the last releaseTree.
 func (c *Core) invalidateTree(t *turnTree) {
 	t.dropWorkflowHistory()
-	t.state, t.seeded = emptyTree(t.id), false
+	t.state, t.seeded, t.unverified = emptyTree(t.id), false, nil
 	c.mu.Lock()
 	t.cached = false
 	c.mu.Unlock()
@@ -279,7 +295,7 @@ func emptyTree(id string) *treeState {
 	return &treeState{
 		view: localipc.TreeView{TreeID: id}, runs: make(map[string]string), nodes: make(map[string]taskNode),
 		ruleStarts: make(map[string][]turnRuleStart), rootBackends: make(map[backendIdentity]rootBackend),
-		handoffs: make(map[string]handoffAttempt), runEnds: make(map[string]int64),
+		steers: make(map[string]steerEntry), handoffs: make(map[string]handoffAttempt), runEnds: make(map[string]int64),
 		media: make(map[string]providerapi.MediaRef), rootMediaIDs: make(map[string][]string),
 		generatedImages: make(map[string]bool), workflowMedia: make(map[workflowMediaVersion]string),
 	}
@@ -334,12 +350,17 @@ func (c *Core) syncTreeChecked(ctx context.Context, t *turnTree, matchWorkspace 
 		}
 		if t.seeded && len(pending) == 0 {
 			draft := *state
+			draft.shared = state.shared.clone()
+			draft.steers = maps.Clone(state.steers)
+			draft.pendingSteers = slices.Clone(state.pendingSteers)
+			draft.handoffHistory.recent[0].steers = slices.Clip(state.handoffHistory.recent[0].steers)
 			draft.runs = maps.Clone(state.runs)
 			draft.runEnds = maps.Clone(state.runEnds)
 			draft.nodes = maps.Clone(state.nodes)
 			draft.calls = maps.Clone(state.calls)
 			draft.ruleStarts = maps.Clone(state.ruleStarts)
 			draft.rootBackends = maps.Clone(state.rootBackends)
+			draft.codexTurns = maps.Clone(state.codexTurns)
 			draft.handoffs = maps.Clone(state.handoffs)
 			draft.media = maps.Clone(state.media)
 			draft.generatedImages = maps.Clone(state.generatedImages)
@@ -462,28 +483,78 @@ func (e *strictDriverEvent) UnmarshalJSON(raw []byte) error {
 }
 
 func decodeVersionedTreeRecord(row session.TreeEvent, interactions int) (any, error) {
+	// These envelopes carry identifiers outside the nested template codecs,
+	// including seed ports, attempt nodes, model assignments and rework edges.
+	if (row.Type == runStarted || row.Type == taskAdmitted || row.Type == workflowReworked || row.Type == backendProgress || row.Type == handoffCompacted || row.Type == contextRecall) && !driver.ValidJSONUnicode(row.Payload) {
+		return nil, errors.New("invalid Unicode in committed admission or workflow record")
+	}
 	switch row.Type {
+	case contextRecall:
+		var record recallRecord
+		err := decodeRecordFields(row.Payload, map[string]any{
+			"run_id": &record.RunID, "task_id": &record.TaskID, "start_seq": &record.StartSeq,
+			"backend_ref": &record.BackendRef, "refs": &record.Refs,
+		}, nil)
+		return record, err
+	case contextReceived:
+		var record receivedRecord
+		err := decodeRecordFields(row.Payload, map[string]any{"recall_seq": &record.RecallSeq}, nil)
+		return record, err
+	case handoffCompacted:
+		var record compactedRecord
+		err := json.Unmarshal(row.Payload, &record)
+		return record, err
+	case backendProgress:
+		var record progressRecord
+		err := decodeRecordFields(row.Payload, map[string]any{
+			"run_id": &record.RunID, "task_id": &record.TaskID, "start_seq": &record.StartSeq,
+			"backend_ref": &record.BackendRef, "point": &record.Point,
+		}, nil)
+		return record, err
+	case contextChanged:
+		var record contextChange
+		err := decodeRecordFields(row.Payload, map[string]any{
+			"run_id": &record.RunID, "task_id": &record.TaskID, "admission_seq": &record.AdmissionSeq,
+			"ref": &record.Ref, "op": &record.Op,
+		}, map[string]any{"input": &record.Input})
+		return record, err
+	case steerQueued:
+		var r steerQueuedRecord
+		err := decodeRecordFields(row.Payload, map[string]any{"run_id": &r.RunID, "steer_id": &r.SteerID, "start_seq": &r.StartSeq, "binding_seq": &r.BindingSeq, "input": &r.Input}, nil)
+		return r, err
+	case steerState:
+		var r steerStateRecord
+		err := decodeRecordFields(row.Payload, map[string]any{"run_id": &r.RunID, "steer_id": &r.SteerID, "state": &r.State}, nil)
+		return r, err
 	case rootRenamed:
 		return decodeRename(row.Payload)
 	case runStarted:
 		var record startRecord
 		var version, worktrees, interactions, inputs, graphVersion, count *int
-		var digest, seedPortID, outputModality *string
+		var digest, seedPortID, outputModality, codexTools *string
 		err := decodeRecordFields(row.Payload, map[string]any{
 			"run_id": &record.RunID, "instance_id": &record.InstanceID,
 			"workspace": &record.Workspace, "workspace_id": &record.WorkspaceID,
 		}, map[string]any{"selection": &record.Selection, "profile": &record.Profile, "rules": &record.Rules, "tree_limits": &record.Limits,
 			"budget": &record.Budget, "scheduler_version": &version, "worktree_version": &worktrees,
-			"interaction_version": &interactions, "handoff": &record.Handoff, "acp_profile": &record.ACPProfile,
-			"official_scope":   &record.OfficialScope,
-			"session_binding":  &record.Binding,
-			"candidate_count":  &count,
-			"workflow_version": &graphVersion, "workflow_ref": &record.WorkflowRef, "workflow_digest": &digest,
+			"interaction_version": &interactions, "handoff": &record.Handoff, "steered_from": &record.SteeredFrom, "acp_profile": &record.ACPProfile,
+			"official_scope":     &record.OfficialScope,
+			"session_binding":    &record.Binding,
+			"codex_tools_sha256": &codexTools,
+			"prompt_language":    &record.PromptLanguage,
+			"candidate_count":    &count,
+			"workflow_version":   &graphVersion, "workflow_ref": &record.WorkflowRef, "workflow_digest": &digest,
 			"workflow_graph": &record.WorkflowGraph, "workflow_attempt": &record.WorkflowAttempt,
 			"workflow_models": &record.WorkflowModels, "workflow_control": &record.WorkflowControl,
 			"workflow_amendment": &record.WorkflowAmendment,
 			"media":              &record.Media, "seed_port_id": &seedPortID, "output_modality": &outputModality,
 			"input_version": &inputs, "input": &record.Input})
+		if err == nil && codexTools != nil {
+			if !ruleHashPattern.MatchString(*codexTools) {
+				return nil, errors.New("invalid committed Codex registration digest")
+			}
+			record.CodexToolsSHA256 = *codexTools
+		}
 		if err == nil && count != nil {
 			if *count < 2 {
 				return nil, driver.BindingMismatch
@@ -590,6 +661,7 @@ func decodeVersionedTreeRecord(row session.TreeEvent, interactions int) (any, er
 		}
 		err := decodeRecordFields(row.Payload, map[string]any{"run_id": &record.RunID, "event": event},
 			map[string]any{"selection": &record.Selection, "rules": &record.Rules, "admission_seq": &record.AdmissionSeq,
+				"shared":              &record.Shared,
 				"candidate_exhausted": &record.CandidateExhausted,
 				"outputs":             &record.Outputs, "review": &review, "media": &record.Media,
 				"reclaim_scope": &record.ReclaimScope, "reclaim_error": &record.ReclaimError, "backend_interrupted": &record.BackendInterrupted})
@@ -602,9 +674,16 @@ func decodeVersionedTreeRecord(row session.TreeEvent, interactions int) (any, er
 		return record, err
 	case taskState:
 		var record taskStateRecord
+		var reason *string
 		err := decodeRecordFields(row.Payload, map[string]any{
 			"run_id": &record.RunID, "task_id": &record.TaskID, "admission_seq": &record.Seq, "state": &record.State,
-		}, map[string]any{"children": &record.Children})
+		}, map[string]any{"children": &record.Children, "reason": &reason})
+		if err == nil && reason != nil {
+			if record.State != failed || !driver.ValidTaskStartReason(*reason) {
+				return nil, errors.New("invalid task startup failure reason")
+			}
+			record.Reason = *reason
+		}
 		return record, err
 	case taskCancel:
 		var record taskCancelRecord
@@ -630,11 +709,25 @@ func decodeVersionedTreeRecord(row session.TreeEvent, interactions int) (any, er
 		return record, err
 	case handoffApplied:
 		var record handoffReceiptRecord
+		var ref json.RawMessage
+		var conversation *string
 		err := decodeRecordFields(row.Payload, map[string]any{
 			"run_id": &record.RunID, "task_id": &record.TaskID, "start_seq": &record.StartSeq,
-			"backend_ref": &record.BackendRef, "sha256": &record.SHA256,
-		}, nil)
-		return record, err
+			"backend_ref": &ref, "sha256": &record.SHA256,
+		}, map[string]any{"agy_conversation_id": &conversation})
+		if err != nil {
+			return nil, err
+		}
+		if json.Unmarshal(ref, &record.BackendRef) != nil || !losslessBackendRef(ref, record.BackendRef) {
+			return nil, errors.New("invalid committed handoff backend reference")
+		}
+		if conversation != nil {
+			if !v2OfficialRef.MatchString(*conversation) {
+				return nil, errors.New("invalid Antigravity conversation ID")
+			}
+			record.AgyConversationID = *conversation
+		}
+		return record, nil
 	case runFinished:
 		var record finishRecord
 		var usage *strictUsage
@@ -767,14 +860,14 @@ func (c *Core) commitTreeRecord(ctx context.Context, t *turnTree, typ string, re
 			return false, err
 		}
 		if event.Seq == 0 {
-			if typ == rootRenamed && errors.Is(err, session.ErrTreeSeqConflict) {
+			if (typ == rootRenamed || typ == contextChanged) && errors.Is(err, session.ErrTreeSeqConflict) {
 				return false, errHeadConflict
 			}
 			if stopped := treeAppendContextError(ctx); stopped != nil && (errors.Is(err, stopped) || errors.Is(err, ctx.Err()) ||
 				errors.Is(stopped, context.DeadlineExceeded) && errors.Is(err, context.DeadlineExceeded)) {
 				return false, stopped
 			}
-			if typ == handoffApplied {
+			if typ == handoffApplied || typ == handoffCompacted {
 				return false, err
 			}
 		}
@@ -813,7 +906,7 @@ func checkFrames(view localipc.TreeView, typ string, payload json.RawMessage, re
 	if _, err := localipc.EncodeFrame(localipc.Event{SubscriptionID: longestSubscription, Event: ipcEvent(view.TreeID, event, record)}); err != nil {
 		return err
 	}
-	if typ != runFinished && typ != rootRenamed && typ != workflowResumeRejected && typ != workflowTerminated {
+	if typ != runFinished && typ != rootRenamed && typ != contextChanged && typ != workflowResumeRejected && typ != workflowTerminated {
 		if view.Seq == math.MaxInt64 {
 			return errors.New("tree cannot reserve a terminal sequence")
 		}
@@ -875,6 +968,34 @@ func (s *treeState) projectView(seq int64, record any, history v2DriverRules) (l
 	view := s.view
 	view.Seq = seq
 	switch row := record.(type) {
+	case recallRecord:
+		if err := s.checkRecall(row); err != nil {
+			return bad, err
+		}
+	case receivedRecord:
+		if !s.canReceive(row.RecallSeq) {
+			return bad, errInvalidShared
+		}
+	case compactedRecord:
+		if plan := s.pendingImport(row); plan == nil || !plan.permits(row.HandoffImportResult) {
+			return bad, driver.InvalidHandoff
+		}
+	case progressRecord:
+		if err := s.checkProgress(row); err != nil {
+			return bad, err
+		}
+	case contextChange:
+		if err := s.checkContextChange(seq, row); err != nil {
+			return bad, err
+		}
+	case steerQueuedRecord:
+		if err := s.checkSteerQueued(seq, row); err != nil {
+			return bad, err
+		}
+	case steerStateRecord:
+		if err := s.checkSteerState(row); err != nil {
+			return bad, err
+		}
 	case renameRecord:
 		if s.lastRun == "" || s.active != "" || !localipc.ValidSessionTitle(row.Title) {
 			return bad, errors.New("invalid idle root rename")
@@ -884,7 +1005,13 @@ func (s *treeState) projectView(seq int64, record any, history v2DriverRules) (l
 			(s.workspace != "" && (row.Workspace != s.workspace || row.WorkspaceID != s.workspaceID)) {
 			return bad, errors.New("invalid run start")
 		}
+		if err := s.checkSteerSource(row); err != nil {
+			return bad, err
+		}
 		if err := s.checkRootSelection(row, history); err != nil {
+			return bad, err
+		}
+		if err := s.checkProgressStart(row); err != nil {
 			return bad, err
 		}
 		if err := s.checkRootRules(row, history); err != nil {
@@ -1036,6 +1163,9 @@ func (s *treeState) projectView(seq int64, record any, history v2DriverRules) (l
 				}
 			}
 		}
+		if err := s.checkSharedEvidence(seq, row); err != nil {
+			return bad, err
+		}
 		view = s.projectOutput(view, e)
 	case rulesReceiptRecord:
 		if err := s.checkRulesReceipt(row); err != nil {
@@ -1093,7 +1223,14 @@ func (s *treeState) checkRunFinishDetails(row finishRecord, history v2DriverRule
 	if (row.State == completed || row.BackendInterrupted) && !s.handoffReady() {
 		return errors.New("completed or backend-interrupted handoff run requires a delivery receipt")
 	}
-	_, handoff := s.handoffs[row.RunID]
+	attempt, handoff := s.handoffs[row.RunID]
+	if handoff && row.Error == string(driver.HandoffResumeUnverified) && attempt.record.Action != "resume" {
+		return errors.New("unverified resume without a recovery target")
+	}
+	if handoff && attempt.record.Action == "replace" && attempt.appliedSeq == 0 &&
+		(row.Error == string(driver.HandoffUnconfirmed)) != (attempt.product != nil && row.Error != string(driver.HandoffContextOverflow)) {
+		return driver.InvalidHandoff
+	}
 	if handoff && !validHandoffFinishError(row.State, row.Error, s.handoffReady()) {
 		return errors.New("invalid committed handoff error")
 	}
@@ -1109,6 +1246,16 @@ func (s *treeState) checkRunFinishDetails(row finishRecord, history v2DriverRule
 		return err
 	}
 	if !rule.official {
+		// A rejected Native candidate keeps its binding if the next official
+		// driver refuses the requested policy before the switch is committed.
+		if !handoff && row.State == failed && row.Error == string(driver.OfficialPermissionUnavailable) &&
+			!row.BackendInterrupted && row.CandidateExhausted == nil {
+			call := s.calls[root]
+			ref := ParentRef{TreeID: root, RunID: row.RunID, TaskID: root, Seq: call.seq}
+			if pick := s.rejectedCandidate(ref); pick != nil && len(pick.Steps) < call.candidateCount {
+				return nil
+			}
+		}
 		if (!handoff && row.Error != "") || row.BackendInterrupted {
 			return errors.New("unexpected official driver run finish details")
 		}
@@ -1195,24 +1342,49 @@ func (s *treeState) apply(view treeProjection, record any, history v2DriverRules
 	previous := s.workflow
 	s.view, s.workflow = view.TreeView, view.workflow
 	switch row := record.(type) {
+	case recallRecord:
+		s.applyRecall(view.Seq, row)
+	case receivedRecord:
+		s.applyReceived(row.RecallSeq)
+	case compactedRecord:
+		a := s.handoffs[row.RunID]
+		a.product = new(row.HandoffImportResult)
+		s.handoffs[row.RunID] = a
+	case progressRecord:
+		key := identityOf(s.selection)
+		bound := s.rootBackends[key]
+		bound.point, bound.progressRun = row.Point, row.RunID
+		s.rootBackends[key] = bound
+		if row.Point.TurnID != "" {
+			if s.codexTurns == nil {
+				s.codexTurns = make(map[codexTurn]bool)
+			}
+			s.codexTurns[codexTurn{key, row.Point.TurnID}] = true
+		}
+	case contextChange:
+		s.applyContextChange(view.Seq, row)
+	case steerQueuedRecord:
+		row.Input = new(*row.Input)
+		row.Input.body = nil
+		s.steers[row.SteerID] = steerEntry{steerQueuedRecord: row, seq: view.Seq, updated: view.Seq, state: queued}
+		s.pendingSteers = append(s.pendingSteers, row.SteerID)
+	case steerStateRecord:
+		s.applySteerState(view.Seq, row.SteerID, row.State, "")
 	case startRecord:
+		s.steerMedia = row.Media != nil
+		s.startSteers(view.Seq, row)
 		if row.WorkflowVersion != 0 {
 			s.workflowRef, s.workflowDigest, s.workflowModels = row.WorkflowRef, row.WorkflowDigest, row.WorkflowModels
 		}
 		if m := row.WorkflowAmendment; m != nil {
-			s.workflowModels = slices.Clone(s.workflowModels)
-			for i, original := range s.workflowModels {
-				if original.NodeID == m.NodeID {
-					s.workflowModels[i] = *m
-					break
-				}
-			}
+			s.replacePlanetModel(*m)
 		}
 		s.workspace = row.Workspace
 		s.workspaceID = row.WorkspaceID
 		s.active = row.RunID
 		s.instance = row.InstanceID
 		s.lastRun = row.RunID
+		s.promptLanguage = row.PromptLanguage
 		s.runs[row.RunID] = running
 		selected := driver.Selection(row.Selection)
 		s.rememberRootBackend(selected, row)
@@ -1225,8 +1397,14 @@ func (s *treeState) apply(view treeProjection, record any, history v2DriverRules
 			}
 		}
 		if row.Handoff != nil {
-			s.handoffs[row.RunID] = handoffAttempt{record: *row.Handoff, target: selected}
+			a := handoffAttempt{record: *row.Handoff, target: selected, binding: row.Binding}
+			if row.Input != nil {
+				a.input = *row.Input
+				a.input.body = nil
+			}
+			s.handoffs[row.RunID] = a
 		} else {
+			s.handoffHistory.start(row)
 			s.setRootBinding(view.Seq, selected)
 		}
 		s.schedulerVersion = row.SchedulerVersion
@@ -1236,7 +1414,7 @@ func (s *treeState) apply(view treeProjection, record any, history v2DriverRules
 		s.recordedRules = row.Rules != nil
 		s.ruleStarts[row.RunID] = []turnRuleStart{{seq: view.Seq, taskID: view.TreeID, rules: row.Rules}}
 		root := taskCall{seq: view.Seq, state: view.TreeState[0].State, selection: selected, generateImage: row.OutputModality == agentprofile.Image,
-			candidateCount: row.CandidateCount}
+			candidateCount: row.CandidateCount, requireApproval: row.Binding.PermissionMode == "approval"}
 		if row.Limits != nil {
 			s.limits = *row.Limits
 			root.budget = *row.Budget
@@ -1247,7 +1425,14 @@ func (s *treeState) apply(view treeProjection, record any, history v2DriverRules
 			s.firstBinding = row.Binding
 			s.rootProfile = row.Profile
 		}
+		if row.Handoff == nil {
+			s.startSharedRun()
+		}
 	case taskAdmissionRecord:
+		s.shared.addDependency(row.RunID, row.Input)
+		if row.WorkflowModel != nil {
+			s.replacePlanetModel(row.planetModel())
+		}
 		s.noteCandidateEffect(row.ParentID)
 		node := s.nodes[row.TaskID]
 		if node.budget.Duration == 0 {
@@ -1276,7 +1461,8 @@ func (s *treeState) apply(view treeProjection, record any, history v2DriverRules
 		}
 		s.nodes[row.TaskID] = node
 		s.calls[row.TaskID] = taskCall{seq: view.Seq, parentSeq: row.ParentSeq, state: admitted,
-			selection: driver.Selection(row.Selection), budget: row.Budget, candidateCount: row.CandidateCount}
+			selection: driver.Selection(row.Selection), budget: row.Budget, candidateCount: row.CandidateCount,
+			requireApproval: row.Binding.PermissionMode == "approval"}
 	case candidateSwitchRecord:
 		s.applyCandidateSwitch(view.Seq, row)
 	case worktreeAllocationRecord:
@@ -1285,6 +1471,9 @@ func (s *treeState) apply(view treeProjection, record any, history v2DriverRules
 		s.nodes[row.TaskID] = node
 	case taskStateRecord:
 		call := s.calls[row.TaskID]
+		if row.State == failed || row.State == cancelled {
+			s.addChildSource(view.Seq, row.TaskID, row.State, nil)
+		}
 		if row.State == running {
 			call.started = true
 			call.interaction = localipc.Pending{}
@@ -1316,6 +1505,7 @@ func (s *treeState) apply(view treeProjection, record any, history v2DriverRules
 			s.bindWorkflowMedia(s.workflow.Graph.StarID(), *s.seedMedia)
 		}
 	case outputRecord:
+		s.addSharedEvidence(view.Seq, row)
 		if row.Media != nil {
 			s.bindWorkflowMedia(previous.InFlight, *row.Media)
 		}
@@ -1328,6 +1518,14 @@ func (s *treeState) apply(view treeProjection, record any, history v2DriverRules
 		if row.Event.Purpose == "image" {
 			call.imageGenerated = true
 			s.calls[id] = call
+		} else if id == view.TreeID && call.selection.Driver == driver.NativeID && row.Event.Type == "usage" && row.Event.Purpose == "" && s.allowsShared() {
+			key := identityOf(call.selection)
+			bound := s.rootBackends[key]
+			bound.nativeTokens = 0
+			if u := row.Event.Usage; u != nil && u.PromptTokens() > 0 {
+				bound.nativeTokens = int64(max(u.TotalTokens, u.PromptTokens()))
+			}
+			s.rootBackends[key] = bound
 		} else if rule.official && (row.Event.Type == "usage" || row.Event.Type == "task_end" && row.Event.Usage != nil) {
 			s.recordBackendUsage(id, row.Event.Usage)
 			if rule.usage == v2InterruptedUsage {
@@ -1372,14 +1570,36 @@ func (s *treeState) apply(view treeProjection, record any, history v2DriverRules
 	case handoffReceiptRecord:
 		attempt := s.handoffs[row.RunID]
 		attempt.appliedSeq = view.Seq
+		s.handoffHistory.start(startRecord{Input: &attempt.input})
+		attempt.input = inputRecord{}
 		s.handoffs[row.RunID] = attempt
-		s.setRootBinding(view.Seq, attempt.target)
-	case finishRecord:
 		if row.AgyConversationID != "" {
-			key := identityOf(s.calls[view.TreeID].selection)
-			bound := s.rootBackends[key]
-			bound.agyConversationID = row.AgyConversationID
-			s.rootBackends[key] = bound
+			s.bindConversation(attempt.target, row.AgyConversationID)
+		}
+		key := identityOf(attempt.target)
+		bound := s.rootBackends[key]
+		bound.binding = attempt.binding
+		s.rootBackends[key] = bound
+		s.setRootBinding(view.Seq, attempt.target)
+		if s.allowsShared() {
+			s.applySharedDelivery(attempt.target, attempt.record.Delivery)
+		}
+		s.startSharedRun()
+	case finishRecord:
+		if attempt, ok := s.handoffs[row.RunID]; ok && attempt.appliedSeq == 0 {
+			switch row.Error {
+			case string(driver.HandoffResumeUnverified), string(driver.HandoffContextOverflow), string(driver.HandoffUnconfirmed):
+				attempt.reason = row.Error
+			}
+			s.handoffs[row.RunID] = attempt
+		}
+		s.finishSteers(view.Seq, row)
+		if s.handoffReady() {
+			s.handoffHistory.finish(s.view, row)
+		}
+		s.finishSharedRun(row)
+		if row.AgyConversationID != "" {
+			s.bindConversation(s.calls[view.TreeID].selection, row.AgyConversationID)
 		}
 		if row.Media != nil {
 			s.bindGeneratedImage(*row.Media)

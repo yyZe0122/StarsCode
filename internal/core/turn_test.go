@@ -22,21 +22,26 @@ import (
 	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
 	"github.com/yyZe0122/starscode/v2/internal/localipc/endpoint"
+	"github.com/yyZe0122/starscode/v2/internal/promptlang"
 	"github.com/yyZe0122/starscode/v2/internal/session"
 )
 
 type driverCall struct {
-	ctx     context.Context
-	request driver.TurnRequest
-	emit    func(driver.Event)
-	tasks   driver.TaskHooks
-	finish  chan error
+	ctx      context.Context
+	lang     promptlang.Language
+	request  driver.TurnRequest
+	emit     func(driver.Event)
+	tasks    driver.TaskHooks
+	recall   driver.RecallContext
+	progress func(driver.ResumePoint) error
+	finish   chan error
 }
 
 func controlledRunner(calls chan<- driverCall) func(context.Context, driver.TurnRequest, driver.TurnOptions) (string, error) {
 	return func(ctx context.Context, request driver.TurnRequest, options driver.TurnOptions) (string, error) {
 		finish := make(chan error, 1)
-		calls <- driverCall{ctx: ctx, request: request, emit: options.Emit, tasks: options.Tasks, finish: finish}
+		calls <- driverCall{ctx: ctx, lang: options.PromptLanguage, request: request, emit: options.Emit, tasks: options.Tasks,
+			recall: options.RecallContext, progress: options.CommitProgress, finish: finish}
 		return "", <-finish
 	}
 }

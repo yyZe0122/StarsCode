@@ -114,7 +114,7 @@ func TestV2DriverReplayAndIPCVersionsWithoutExecutors(t *testing.T) {
 	}
 	confirmation := func(row startRecord) *handoffRecord {
 		h := confirmed
-		h.ConfirmationSHA256 = h.digest(row.InstanceID, tree, row.Workspace, row.WorkspaceID, driver.Selection(row.Selection))
+		h.ConfirmationSHA256 = h.digest(row.InstanceID, tree, row.Workspace, row.WorkspaceID, driver.Selection(row.Selection), row.PromptLanguage)
 		return &h
 	}
 	target.Handoff = confirmation(target)
@@ -241,7 +241,7 @@ func TestV2DriverReplayAndIPCVersionsWithoutExecutors(t *testing.T) {
 	badChild.Selection.BackendRef = ""
 	badHandoff := target
 	acpStart := acpJournalStart(t, config, dir, tree, acp.ID)
-	badHandoff.Selection, badHandoff.ACPProfile = acpStart.Selection, acpStart.ACPProfile
+	badHandoff.Selection = acpStart.Selection
 	badHandoff.Handoff = confirmation(badHandoff)
 	badUsage := finish
 	badUsage.Usage = &providerapi.Usage{InputTokens: 1, TotalTokens: 1}
@@ -255,7 +255,7 @@ func TestV2DriverReplayAndIPCVersionsWithoutExecutors(t *testing.T) {
 		{"parent permission", 3, claudeRow(t, runStarted, badParent), "task permissions"},
 		{"child reference", 8, claudeRow(t, driverOutput, badRef), "incompatible official binding"},
 		{"ACP child", 6, claudeRow(t, taskAdmitted, badChild), "ACP cannot be admitted"},
-		{"ACP handoff", 3, claudeRow(t, runStarted, badHandoff), "handoff target"},
+		{"ACP handoff without profile", 3, claudeRow(t, runStarted, badHandoff), "ACP handoff requires a verified profile and empty rules"},
 		{"terminal usage", 12, claudeRow(t, runFinished, badUsage), "finish usage"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

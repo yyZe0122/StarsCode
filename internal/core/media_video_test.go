@@ -129,6 +129,7 @@ func TestMediaVideoWorkflowSeed(t *testing.T) {
 	star.OutputModalities, planet.InputModalities = []string{"video"}, []string{"video"}
 	save := workflowForCore(t, config, star, planet)
 	port := []workflow.Port{{PortID: "clip", TypeID: "source", Modality: "video"}}
+	save.Workflow.Nodes[1].Model = "g/text"
 	save.Workflow.Nodes[1].Outputs, save.Workflow.Nodes[2].Inputs = port, port
 	save.Workflow.Edges = append(save.Workflow.Edges, workflow.Edge{
 		EdgeID: "clip", Kind: workflow.Artifact, From: "star", To: "planet", OutputPort: "clip", InputPort: "clip",

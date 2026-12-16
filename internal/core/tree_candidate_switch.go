@@ -124,6 +124,9 @@ func (s *treeState) checkCandidateSwitch(row candidateSwitchRecord, history v2Dr
 		return err
 	}
 	profile, ancestor, prior := node.profile, s.calls[node.parent].selection.Permission, node.binding
+	if !root && s.calls[node.parent].requireApproval && !row.Binding.honorsApproval(next) {
+		return driver.PermissionEscalation
+	}
 	if root {
 		profile, ancestor, prior = s.rootProfile, driver.AllEffects, s.rootEvidence()
 		before, after := prior.Drawing, row.Binding.Drawing
@@ -152,10 +155,11 @@ func (s *treeState) checkCandidateSwitch(row candidateSwitchRecord, history v2Dr
 	if err := profile.checkSelection(next, call.selection, ancestor); err != nil {
 		return err
 	}
-	if err := row.Rules.validate(next.Driver, profile.Ref, history); err != nil {
+	if err := row.Rules.validate(next.Driver, profile.Ref, s.promptLanguage, history); err != nil {
 		return err
 	}
-	start := startRecord{Selection: row.Selection, OfficialScope: row.OfficialScope, ACPProfile: row.ACPProfile, Rules: row.Rules}
+	start := startRecord{Selection: row.Selection, Profile: profile, Binding: row.Binding,
+		OfficialScope: row.OfficialScope, ACPProfile: row.ACPProfile, Rules: row.Rules}
 	if err := s.checkOfficialStart(start, rule); err != nil {
 		return err
 	}
@@ -177,6 +181,7 @@ func (s *treeState) applyCandidateSwitch(seq int64, row candidateSwitchRecord) {
 	}
 	call.rejectedTargets = append(call.rejectedTargets, prior.candidateTarget())
 	call.selection = driver.Selection(row.Selection)
+	call.requireApproval = row.Binding.PermissionMode == "approval"
 	// Lower only this invocation's ceiling. The Native request already
 	// charged each shared ancestor. The permanent node keeps its first cap.
 	if call.budget.LimitedSteps {
@@ -185,7 +190,8 @@ func (s *treeState) applyCandidateSwitch(seq int64, row candidateSwitchRecord) {
 	s.calls[row.TaskID] = call
 	if row.TaskID == s.view.TreeID {
 		s.rememberRootBackend(call.selection, startRecord{
-			Binding: row.Binding, OfficialScope: row.OfficialScope, ACPProfile: row.ACPProfile, Rules: row.Rules,
+			PromptLanguage: s.promptLanguage,
+			Binding:        row.Binding, OfficialScope: row.OfficialScope, ACPProfile: row.ACPProfile, Rules: row.Rules,
 		})
 		s.setRootBinding(seq, call.selection)
 		if ids := s.rootMediaIDs[old.BackendRef]; len(ids) != 0 {
