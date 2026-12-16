@@ -1,4 +1,5 @@
 import { t, locale } from "./i18n";
+import { agentNames, showAgent, statusNames } from "./agent-mark";
 import type { NavigationList, SessionEntry, ThreadSession } from "./session";
 import { element } from "./turn";
 import type { WorkspaceSummary } from "./types";
@@ -48,14 +49,18 @@ function projectRow(open: (path: string) => void) {
   return { item, update };
 }
 
-function sessionRow(id: string, open: (id: string) => void) {
+function sessionRow(id: string, open: (id: string) => void, session: ThreadSession) {
   const item = element("li");
   const button = element("button", "", "quiet session-row");
   const name = element("span", "", "nav-name");
   const time = element("time");
   button.value = id;
   button.onclick = () => open(id);
-  button.append(name, time);
+  const info = element("span", "", "session-status");
+  const agent = element("span");
+  const state = element("span", "", "state");
+  info.append(agent, state);
+  button.append(name, time, info);
 
   // Selection works with the normal copy shortcut, without clipboard permissions.
   const reveal = element("button", t("树 ID", "Tree ID"), "quiet reveal-id");
@@ -82,15 +87,35 @@ function sessionRow(id: string, open: (id: string) => void) {
     updated(time, row.updated_at);
     const title = "title" in row ? row.title : shortId(id);
     name.textContent = title;
-    button.title = `${title}\n${id}\n${time.title}`;
-    button.setAttribute("aria-label", button.title);
     reveal.setAttribute("aria-label", `${reveal.title} · ${title}`);
   }
-  return { item, update };
+  function sync() {
+    const status = session.statusFor(id);
+    const offline = session.connection.status !== "connected";
+    const stale = offline || (session.selectedTree === id ? !session.caughtUp : session.sessions?.stale);
+    button.disabled = offline;
+    info.hidden = !status;
+    let detail = "";
+    if (status) {
+      showAgent(agent, status.agent);
+      const text = (stale ? t("上次 · ", "Last · ") : "") + statusNames[status.state];
+      if (state.textContent !== text) {
+        state.dataset.state = status.state;
+        state.textContent = text;
+      }
+      detail = agentNames[status.agent] + " · " + text;
+    }
+    const title = [name.textContent, detail, id, time.title].filter(Boolean).join("\n");
+    if (button.title !== title) {
+      button.title = title;
+      button.setAttribute("aria-label", title);
+    }
+  }
+  return { item, update, sync };
 }
 
 function listView<T extends { updated_at: string }>(section: string, label: string,
-  load: (more: boolean) => void, row: (key: string) => { item: HTMLLIElement; update: (data: T) => void }) {
+  load: (more: boolean) => void, row: (key: string) => { item: HTMLLIElement; update: (data: T) => void; sync?(): void }) {
   const panel = byId(section);
   const rows = panel.querySelector("ul")!;
   const viewport = rows.parentElement!;
@@ -105,7 +130,7 @@ function listView<T extends { updated_at: string }>(section: string, label: stri
   refresh.onclick = () => { if (!current?.busy) load(false); };
   next.onclick = () => { if (current && !current.busy) load(!!current.next && current.failed !== "refresh"); };
 
-  return (list: NavigationList<T> | null, selected: string, query: string, switchable = false) => {
+  function render(list: NavigationList<T> | null, selected: string, query: string, switchable = false, offline = false) {
     panel.hidden = !list;
     current = list;
     const active = document.activeElement;
@@ -142,6 +167,7 @@ function listView<T extends { updated_at: string }>(section: string, label: stri
     if (!list) return;
     let visible = 0;
     rows.querySelectorAll<HTMLButtonElement>("li > button:first-child").forEach((button) => {
+      rendered.get(button.value)?.sync?.();
       const hidden = !!query && !button.value.toLowerCase().includes(query)
         && !button.querySelector(".nav-name")!.textContent!.toLowerCase().includes(query);
       button.parentElement!.hidden = hidden;
@@ -150,20 +176,23 @@ function listView<T extends { updated_at: string }>(section: string, label: stri
     });
     const size = list.items.size;
     count.textContent = (query ? `${visible.toLocaleString(locale)}/${size.toLocaleString(locale)}` : size.toLocaleString(locale)) + (list.truncated ? "+" : "");
-    refresh.setAttribute("aria-disabled", String(list.busy));
-    next.setAttribute("aria-disabled", String(list.busy));
+    next.disabled = refresh.disabled = offline;
+    refresh.setAttribute("aria-disabled", String(offline || list.busy));
+    next.setAttribute("aria-disabled", String(offline || list.busy));
     if (!list.busy && !list.failed && !list.next && document.activeElement === next) refresh.focus({ preventScroll: true });
     next.hidden = !list.failed && !list.next && document.activeElement !== next;
     next.textContent = list.failed ? (locale === "zh-CN" ? `重试加载${label}` : `Retry loading ${label}`)
       : list.busy ? t("正在加载…", "Loading…")
       : (locale === "zh-CN" ? `加载更多${label}` : `Load more ${label}`);
     const notes: string[] = [];
+    if (offline) notes.push(size ? t("连接中断，显示上次核实的会话。", "Disconnected. Showing last verified conversations.")
+      : t("连接中断，无法核实会话列表。", "Disconnected. Cannot verify conversations."));
     if (list.busy && !size) notes.push(t("正在读取…", "Reading…"));
     if (list.failed) notes.push(locale === "zh-CN" ? `${label}读取失败。` : `Couldn’t load ${label}.`);
     if (list.partial) notes.push(t("部分记录无法读取。", "Some records could not be read."));
     if (list.truncated) notes.push(list.recent ? t("仅列出最近 50 个会话。", "Only the 50 most recent conversations are listed.")
       : t("未列全，仅已加载项按更新时间排序。", "Partial list. Loaded items are sorted by last update."));
-    if (!size && !list.busy && !list.failed) {
+    if (!size && !list.busy && !list.failed && !offline) {
       notes.push(list.partial
         ? (locale === "zh-CN" ? `未读到可用${label}。` : `Couldn’t read any usable ${label}.`)
         : (locale === "zh-CN" ? `暂无${label}。` : `No ${label} yet.`));
@@ -177,7 +206,8 @@ function listView<T extends { updated_at: string }>(section: string, label: stri
     if (anchor?.isConnected && !anchor.hasAttribute("hidden")) {
       viewport.scrollTop += anchor.getBoundingClientRect().top - viewport.getBoundingClientRect().top - offset;
     }
-  };
+  }
+  return { render, sync: (id: string) => rendered.get(id)?.sync?.() };
 }
 
 export function createNavigation(session: ThreadSession, openWorkspace: (path: string) => void, openTree: (id: string) => void) {
@@ -186,7 +216,7 @@ export function createNavigation(session: ThreadSession, openWorkspace: (path: s
   const projects = listView<WorkspaceSummary>("projects", t("项目", "projects"),
     (more) => void session.loadProjects(more), () => projectRow(openWorkspace));
   const sessions = listView<SessionEntry>("sessions", t("会话", "conversations"),
-    (more) => void session.loadSessions(more), (id) => sessionRow(id, openTree));
+    (more) => void session.loadSessions(more), (id) => sessionRow(id, openTree, session));
   let path = "";
   source.onclick = () => {
     byId("refresh").focus();
@@ -204,12 +234,12 @@ export function createNavigation(session: ThreadSession, openWorkspace: (path: s
     if (path !== workspace || search.hidden) search.value = "";
     path = workspace;
     const query = search.value.trim().toLowerCase();
-    projects(session.projects, workspace, query);
-    sessions(session.sessions, selectedTree, query, hasIndex && hasRecent);
+    projects.render(session.projects, workspace, query);
+    sessions.render(session.sessions, selectedTree, query, hasIndex && hasRecent, session.connection.status !== "connected");
     const recent = session.sessions?.recent;
     byId("session-label").textContent = recent ? t("最近会话", "Recent conversations") : t("会话", "Conversations");
     source.textContent = recent ? t("切回标题列表", "Show titles") : t("改看最近会话", "Show recent conversations");
     byId("manual-info").hidden = !workspace || session.connection.status !== "connected" || hasIndex || hasRecent;
   }
-  return render;
+  return { render, syncSelected: () => sessions.sync(session.selectedTree) };
 }

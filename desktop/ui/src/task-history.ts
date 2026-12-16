@@ -41,7 +41,7 @@ function matches(page: TaskHistoryPage, params: TaskHistoryParams, call?: Invoca
     && (!call || page.records.every(row => row.run_id === call.run_id && row.admission_seq === call.admission_seq));
 }
 
-export function createTaskHistory(session: ThreadSession): () => void {
+export function createTaskHistory(session: ThreadSession) {
   const card = document.querySelector<HTMLDetailsElement>("#task-card")!;
   const inspector = document.getElementById("inspector")!;
   const title = inspector.querySelector("h2")!;
@@ -203,7 +203,7 @@ export function createTaskHistory(session: ThreadSession): () => void {
     const rows = element("div", "", "task-pages");
     // Returning to a parent can start from a previously read interior page.
     if (direction === "first") {
-      earlier = first !== "1";
+      earlier = first !== (page.admission_seq ?? "1");
       later = last !== page.head_seq;
     }
     if (cursor && "after_seq" in cursor) later = page.has_more;
@@ -213,7 +213,7 @@ export function createTaskHistory(session: ThreadSession): () => void {
       const focused = focus instanceof HTMLElement && viewport.contains(focus) && focus !== viewport ? focus : undefined;
       const seq = focused?.closest<HTMLElement>("[data-seq]")?.dataset.seq;
       const offsets = new Map<string, number>();
-      viewport.querySelectorAll("pre").forEach(pre => {
+      viewport.querySelectorAll<HTMLElement>("pre, .md-table").forEach(pre => {
         if (pre.scrollLeft) offsets.set(pre.dataset.anchor!, pre.scrollLeft);
       });
       viewport.querySelectorAll<HTMLDetailsElement>("details[data-seq]").forEach(fold => {
@@ -242,7 +242,7 @@ export function createTaskHistory(session: ThreadSession): () => void {
           .some(item => open.has(item.dataset.seq!));
       });
       let restore: HTMLElement | undefined;
-      rows.querySelectorAll("pre").forEach(pre => {
+      rows.querySelectorAll<HTMLElement>("pre, .md-table").forEach(pre => {
         const key = pre.dataset.anchor!;
         if (offsets.has(key)) pre.scrollLeft = offsets.get(key)!;
         if (key && key === focused?.dataset.anchor) restore = pre;
@@ -268,10 +268,13 @@ export function createTaskHistory(session: ThreadSession): () => void {
   async function read(direction: Direction) {
     if (busy || !current()) return;
     const target = location;
-    const cursor = direction === "older" ? { before_seq: pages[0].first }
-      : direction === "newer" ? { after_seq: pages.at(-1)!.last } : target.resume?.cursor;
-    const params: TaskHistoryParams = { ...snapshot!.base, task_id: target.task_id, ...cursor };
-    if (target.call) params.admission_seq = target.call.admission_seq;
+    // A physical page at the head may contain only unrelated shell events.
+    // Enter a pinned call at its admission, even if it never started.
+    const base = snapshot!.base;
+    const child = target.task_id !== base.tree_id;
+    let cursor: Cursor = direction === "older" ? { before_seq: pages[0].first }
+      : direction === "newer" ? { after_seq: pages.at(-1)!.last } : target.resume ? target.resume.cursor
+      : child && target.call ? { after_seq: (BigInt(target.call.admission_seq) - 1n).toString() } : undefined;
     const requested = anchor();
     if (document.activeElement === older || document.activeElement === newer) viewport.focus({ preventScroll: true });
     busy = true;
@@ -279,12 +282,23 @@ export function createTaskHistory(session: ThreadSession): () => void {
     let message = "";
     let failed = false;
     try {
-      const page = await task_history({ params });
-      if (!current() || target !== location) return;
-      if (!matches(page, params, target.call) || !page.next_before_seq || !page.next_after_seq) {
-        throw new Error(t("任务历史页与请求不符。", "Task history page does not match the request."));
+      // A cold snapshot has no admission numbers. On an explicit child
+      // history click, skip unrelated trailing pages at this fixed head.
+      for (;;) {
+        const params: TaskHistoryParams = { ...base, task_id: target.task_id, ...cursor };
+        if (target.call) params.admission_seq = target.call.admission_seq;
+        const page = await task_history({ params });
+        if (!current() || target !== location) return;
+        if (!matches(page, params, target.call) || !page.next_before_seq || !page.next_after_seq) {
+          throw new Error(t("任务历史页与请求不符。", "Task history page does not match the request."));
+        }
+        if (direction === "first" && child && !target.call && !target.resume && !page.records.length && page.has_more) {
+          cursor = { before_seq: page.next_before_seq };
+          continue;
+        }
+        message = insert(page, cursor, direction, requested);
+        break;
       }
-      message = insert(page, cursor, direction, requested);
     } catch {
       failed = true;
       message = t("读取失败，请重试。", "Could not load. Try again.");
@@ -306,7 +320,9 @@ export function createTaskHistory(session: ThreadSession): () => void {
     inspector.classList.add("reading-history");
     title.textContent = t("任务历史 · 只读", "Task history · Read-only");
     history.hidden = false;
-    show({ task_id: trigger.dataset.taskId! });
+    const task_id = trigger.dataset.taskId!;
+    const admission_seq = task_id !== tree_id && session.admission.get(task_id);
+    show(admission_seq ? { task_id, call: { run_id: root!.run_id, task_id, admission_seq } } : { task_id });
     history.scrollIntoView({ block: "nearest" });
   });
   tree.onclick = leave;
@@ -326,8 +342,9 @@ export function createTaskHistory(session: ThreadSession): () => void {
   };
   card.addEventListener("toggle", () => { if (!card.open) leave(); });
 
-  return () => {
+  function update() {
     tasks.classList.toggle("history-enabled", available());
     if (snapshot && !current()) leave();
-  };
+  }
+  return { update, leave };
 }

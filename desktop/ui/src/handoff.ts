@@ -1,20 +1,21 @@
 import { t, locale } from "./i18n";
-import { get_turn_handoff, prepare_handoff } from "./bridge";
+import { get_turn_handoff, prepare_handoff, type WriteGuard } from "./bridge";
+import { sharedBrowser } from "./shared-context";
+import { questionDigest, sameSelection, supportsShared } from "./shared-wire";
+import { confirmation, matchesReceipt, nextPreparation, observeReceipt, type PreparedTransfer } from "./handoff-recovery";
+import { importPreview, importStatus } from "./handoff-import";
+import { createChoice } from "./choice";
+import { loadedTurns } from "./output";
 import type { ThreadSession } from "./session";
-import { choices, element, writeError, type Draft, type HandoffRequest } from "./turn";
-import type { HandoffSelection, PreparedHandoff, RootView, RunParams, StartTurnParams, TurnHandoff } from "./types";
+import { choices, element, modelHint, writeError, type Draft, type HandoffRequest } from "./turn";
+import { maxHandoffBytes } from "./types";
+import type { BridgeError, HandoffContext, HandoffSelection, PreparedHandoff, RootView, RunParams, StartTurnParams, TurnHandoff } from "./types";
 
 const states = {
   pending: t("等待投递回执，源绑定仍生效", "Awaiting delivery receipt, source binding still active"),
   unconfirmed: t("投递未确认，保留源绑定", "Delivery unconfirmed, source binding retained"),
   applied: t("交接已生效，使用目标绑定", "Handoff active, using the target binding"),
 };
-
-function sameSelection(a: HandoffSelection, b: HandoffSelection) {
-  return a.driver === b.driver && a.provider === b.provider && a.model === b.model && a.role === b.role
-    && a.requested_mode === b.requested_mode && a.effective_mode === b.effective_mode
-    && a.effective_permission === b.effective_permission && a.backend_ref === b.backend_ref;
-}
 
 function binding(title: string, selection: HandoffSelection) {
   const box = element("section");
@@ -33,33 +34,65 @@ function metadata(record: PreparedHandoff | TurnHandoff) {
   const bindings = element("div", "", "bindings");
   bindings.append(binding(t(`源绑定 · 序号 ${source.seq}`, `Source binding · Sequence ${source.seq}`), source.selection), binding(t("交接目标", "Handoff target"), target));
   const size = bytes.toLocaleString(locale);
-  const hashes = element("p", t(`树头 ${base_seq} · 正文 ${size} 字节\nSHA-256  ${sha256}\n确认 SHA-256  ${confirmation_sha256}`,
-    `Tree head ${base_seq} · Body ${size} bytes\nSHA-256  ${sha256}\nConfirmation SHA-256  ${confirmation_sha256}`));
-  return [bindings, hashes];
+  const hashes = element("p", t(`树头 ${base_seq} · 确认材料 ${size} 字节\n材料 SHA-256  ${sha256}\n确认 SHA-256  ${confirmation_sha256}`,
+    `Tree head ${base_seq} · Reviewed material ${size} bytes\nMaterial SHA-256  ${sha256}\nConfirmation SHA-256  ${confirmation_sha256}`));
+  if (!("state" in record) || !record.import) return [bindings, hashes];
+  const { model, result } = record.import;
+  const route = model ? t(`预定压缩模型 ${model}`, `Planned compression model ${model}`) : t("预定本地精简", "Planned local compaction");
+  const outcome = [route, importStatus(record)];
+  if (result) outcome.push(result.attempted ? t("已调用压缩模型", "Compression model called")
+    : t("未调用压缩模型", "No compression model call"), t("成品 SHA-256  ", "Final SHA-256  ") + result.sha256);
+  return [bindings, hashes, element("p", outcome.join("\n"), "handoff-route")];
 }
 
 const encoder = new TextEncoder();
 
-function validBody(body: string, bytes: number) {
-  return bytes <= 8192 && /\P{White_Space}/u.test(body) && !/[\uD800-\uDFFF]/u.test(body);
+function byteCount(bytes: number) {
+  const count = `${bytes.toLocaleString(locale)} / ${maxHandoffBytes.toLocaleString(locale)}`;
+  return t(`${count} 字节 · `, `${count} bytes · `);
 }
 
-function matches(record: PreparedHandoff, root: RootView, { prepare }: HandoffRequest) {
+function validBody(body: string, bytes: number) {
+  return bytes <= maxHandoffBytes && /\P{White_Space}/u.test(body) && !/[\uD800-\uDFFF]/u.test(body);
+}
+
+function matches(record: PreparedHandoff, root: RootView, { prepare, expected }: HandoffRequest) {
   const { source, target, body, bytes, base_seq } = record;
-  const mode = prepare.mode ?? root.selection.requested_mode;
-  return base_seq === root.head_seq && BigInt(source.seq) > 0n && BigInt(source.seq) <= BigInt(base_seq)
+  // Resumption inherits the target's own prior mode unless explicitly overridden.
+  const mode = prepare.mode ?? (record.plan?.action === "resume" ? target.requested_mode : root.selection.requested_mode);
+  return prepare.tree_id === root.tree_id && (!expected || record.plan?.reason === expected)
+    && (!root.effort_locked || !record.plan)
+    && base_seq === root.head_seq && BigInt(source.seq) > 0n && BigInt(source.seq) <= BigInt(base_seq)
     && sameSelection(source.selection, root.selection)
-    && target.driver === prepare.driver && target.model === prepare.model
+    && (record.plan?.action === "resume" || !target.backend_ref) && target.driver === prepare.driver && target.model === prepare.model
     && target.provider === prepare.model.split("/", 1)[0] && target.role === root.selection.role
     && target.requested_mode === mode && (mode !== "plan" || target.effective_mode === "plan")
     && validBody(body, bytes) && bytes === encoder.encode(body).length
     && /^[0-9a-f]{64}$/.test(record.sha256) && /^[0-9a-f]{64}$/.test(record.confirmation_sha256);
 }
 
-export function createHandoff(session: ThreadSession, inputField: HTMLTextAreaElement, submit: (params: StartTurnParams) => void) {
+export async function prepareTransfer(request: HandoffRequest, root: RootView, guard: WriteGuard, body?: string): Promise<PreparedTransfer> {
+  const context = request.context ?? (supportsShared(guard.ack) ? await questionDigest(request.input) : undefined);
+  const params = { ...request.prepare, ...(context && { context }), ...(body !== undefined && { body }) };
+  const record = await prepare_handoff({ params, ...guard });
+  if (!guard.current() || !matches(record, root, request)
+    || context && root.effort_locked === false && !record.plan) throw new Error(t("交接与当前绑定、目标或树头不符，请重新核实会话。",
+    "The handoff does not match the current binding, target or tree head. Recheck the conversation."));
+  return record.plan && context ? { record, context } : { record };
+}
+
+export function transferTarget({ input, prepare }: HandoffRequest): StartTurnParams {
+  const { tree_id, ...target } = prepare;
+  return { ...target, input, session_id: tree_id };
+}
+
+export function createHandoff(session: ThreadSession, inputField: HTMLTextAreaElement,
+  submit: (params: StartTurnParams, transfer: HandoffRequest) => void, currentHash: () => string | undefined) {
   const panel = document.getElementById("conversation-cards")!;
   const details = element("button", t("查询交接记录", "Look up handoff"), "quiet");
-  let active: { card: HTMLElement; valid: () => boolean; refresh: () => void; close: () => void } | undefined;
+  const materials = element("button", t("资料", "Context"), "quiet shared-open");
+  materials.title = t("查找与管理本对话的共享资料", "Find and manage shared context for this chat");
+  let active: { card: HTMLElement; valid: () => boolean; refresh: (compacted: boolean) => void; close: () => void; preview: boolean } | undefined;
 
   function negotiated() {
     const { connection } = session;
@@ -68,10 +101,11 @@ export function createHandoff(session: ThreadSession, inputField: HTMLTextAreaEl
     }
   }
 
-  function open(title: string) {
+  function open(title: string, preview = false) {
     const { generation, root, workspace } = session;
-    const instance = negotiated()?.instance_id;
-    if (!instance || !root) return;
+    const ack = negotiated();
+    if (!ack || !root) return;
+    const instance = ack.instance_id;
     if (active) {
       active.card.scrollIntoView({ block: "start" });
       active.card.focus({ preventScroll: true });
@@ -82,15 +116,16 @@ export function createHandoff(session: ThreadSession, inputField: HTMLTextAreaEl
     card.setAttribute("aria-label", title);
     const header = element("div", "", "line");
     const close = element("button", t("关闭", "Close"), "quiet");
+    if (preview) close.textContent = t("取消交接", "Cancel handoff");
     header.append(element("h2", title), close);
     card.append(header);
     panel.append(card);
     const page = {
-      root, card,
-      valid: () => active?.card === card && negotiated()?.instance_id === instance
+      root, card, preview,
+      valid: () => active?.card === card && card.isConnected && negotiated() === ack && ack.instance_id === instance
         && session.generation === generation && session.workspace === workspace
         && session.selectedTree === root.tree_id && session.root?.run_id === root.run_id,
-      refresh() {},
+      refresh(_compacted: boolean) {},
       close() {
         if (active?.card !== card) return;
         active = undefined;
@@ -101,7 +136,7 @@ export function createHandoff(session: ThreadSession, inputField: HTMLTextAreaEl
     active = page;
     close.onclick = page.close;
     card.onkeydown = event => {
-      if (event.key !== "Escape" || event.isComposing || event.keyCode === 229) return;
+      if (event.defaultPrevented || event.key !== "Escape" || event.isComposing || event.keyCode === 229) return;
       event.preventDefault();
       page.close();
     };
@@ -110,41 +145,59 @@ export function createHandoff(session: ThreadSession, inputField: HTMLTextAreaEl
     return page;
   }
 
-  function update() {
+  function update(compacted = false) {
     const state = session.root?.handoff_state;
+    const ack = negotiated();
+    materials.hidden = !session.root || session.root.effort_locked === true || !ack || !supportsShared(ack);
+    materials.disabled = !session.caughtUp || session.deleteBlocked;
     details.hidden = !session.root || session.workflowTree;
     details.disabled = !negotiated();
     const label = state ? t(`交接 · ${states[state]}`, `Handoff · ${states[state]}`) : t("查询交接记录", "Look up handoff");
     if (details.textContent !== label) details.textContent = label;
     if (!active) return;
-    if (active.valid()) active.refresh();
+    if (active.valid()) active.refresh(compacted);
     else active.close();
   }
 
-  function preview(request: HandoffRequest, draft: Draft) {
+  materials.onclick = () => {
+    const ack = negotiated();
+    if (materials.hidden || materials.disabled || !ack || !supportsShared(ack)) return;
+    const page = open(t("对话资料", "Conversation context"));
+    if (!page) return;
+    const valid = page.valid;
+    page.valid = () => valid() && session.root === page.root && session.caughtUp && !session.deleteBlocked && supportsShared(ack);
+    page.card.append(sharedBrowser(session, page.root, { ack, current: page.valid }));
+  };
+
+  function preview(request: HandoffRequest, draft: Draft, initial?: PreparedTransfer) {
     if (draft.attachment || session.deleteBlocked) return;
-    const page = open(t("交接预览", "Handoff preview"));
+    if (active && !active.preview) active.close();
+    const page = open(t("交接预览", "Handoff preview"), true);
     if (!page) return;
     const { root, card, valid } = page;
     const { prepare, input } = request;
-    const ack = negotiated();
+    const ack = negotiated()!;
+    const shared = supportsShared(ack);
     const revision = draft.revision;
     const edits = { ...draft.edits };
     const effort = draft.effort;
     // Every new event replaces the projection view. An edit also has a new
     // identity, even if the user changes a field back to its original value.
     page.valid = () => valid() && session.root === root && session.caughtUp && !draft.attachment && !session.deleteBlocked
-      && negotiated() === ack && !!ack?.capabilities.includes("turn_selection") && !draft.sending && draft.unresolvedAt === undefined
+      && prepare.workspace === session.workspace && prepare.tree_id === root.tree_id
+      && negotiated() === ack && supportsShared(ack) === shared && ack.capabilities.includes("turn_selection") && !draft.sending && draft.unresolvedAt === undefined
       && draft.revision === revision && draft.effort === effort && prepare.effort === effort?.value
       && draft.edits.input === edits.input && draft.edits.input?.value === input && choices.every((key) => draft.edits[key] === edits[key]);
+    if (!page.valid() || initial && !matches(initial.record, root, request)) return page.close();
 
     const info = element("div");
-    const label = element("label", t("交接正文", "Handoff text"));
+    const label = element("label");
+    const caption = element("span");
     const editor = element("textarea");
     editor.rows = 7;
     editor.autocomplete = "off";
     editor.spellcheck = false;
-    label.append(editor);
+    label.append(caption, editor);
     label.hidden = true;
     const status = element("p", "", "feedback");
     status.setAttribute("role", "status");
@@ -152,65 +205,156 @@ export function createHandoff(session: ThreadSession, inputField: HTMLTextAreaEl
     const refresh = element("button", t("重新准备", "Prepare again"));
     const confirm = element("button", t("确认交接并发送", "Confirm handoff and send"), "primary");
     actions.append(refresh, confirm);
-    card.append(element("p", t(`工作区 ${prepare.workspace}\n树 ID ${root.tree_id}\n上一轮 ID ${root.run_id}`,
-      `Workspace ${prepare.workspace}\nTree ID ${root.tree_id}\nPrevious turn ID ${root.run_id}`)),
-      ...(ack?.capabilities.includes("turn_effort") ? [element("p", t("目标强度 · ", "Target effort · ") + (prepare.effort ?? t("模型默认", "Model default")))] : []),
-      info, label, status, element("h3", t("下一轮任务", "Next task")), element("p", input, "sent"),
-      element("p", t("确认后将在目标后端新建会话，发送以上交接正文和任务。",
-        "Confirm to start a conversation on the target driver and send the handoff text and task above.")), actions);
+    const route = element("p", "", "handoff-route");
+    route.append(element("bdi", root.selection.model), " → ", element("strong", prepare.model));
+    if (ack?.capabilities.includes("turn_effort")) {
+      route.append(" · ", prepare.effort ?? t("默认强度", "Default effort"));
+    }
+    const details = element("details");
+    details.append(element("summary", t("工作区、权限与交接详情", "Workspace, permissions and handoff details")),
+      element("p", t(`工作区 ${prepare.workspace}\n树 ID ${root.tree_id}\n上一轮 ID ${root.run_id}`,
+        `Workspace ${prepare.workspace}\nTree ID ${root.tree_id}\nPrevious turn ID ${root.run_id}`)), info);
+    const contextArea = element("div");
+    const outcome = element("p", "", "handoff-reason");
+    const previous = element("details");
+    previous.hidden = true;
+    const cancel = element("button", t("取消", "Cancel"), "quiet");
+    cancel.onclick = page.close;
+    actions.prepend(cancel);
+    card.append(route, outcome, details, contextArea, previous, label, status, element("h3", t("下一轮任务", "Next task")), element("p", input, "sent"), actions);
 
-    let prepared: PreparedHandoff | undefined;
+    let prepared: PreparedTransfer | undefined;
+    let selection: HandoffContext | undefined;
+    let edited = false;
+    let custom = false;
+    let original = request.editedBody;
+    let loading = false;
+    let version = 0;
     function edit() {
-      if (prepared) {
-        prepared = undefined;
-        info.lastElementChild!.remove();
-      }
+      ++version;
+      edited = true;
+      loading = false;
+      contextArea.replaceChildren();
+      info.replaceChildren();
+      outcome.textContent = t("已修改材料，原预览失效。", "Material edited. The previous preview has expired.");
       confirm.disabled = true;
       const bytes = encoder.encode(editor.value).length;
       refresh.disabled = !validBody(editor.value, bytes);
-      const size = bytes.toLocaleString(locale);
-      status.textContent = t(`${size} / 8,192 字节 · `, `${size} / 8,192 bytes · `) + (refresh.disabled
-        ? t("请填写非空白 UTF-8 正文且不要超过字节上限。", "Enter nonblank UTF-8 text within the byte limit.") : t("正文已修改，请重新准备并核对返回内容。", "The text changed. Prepare again and review the returned text."));
+      status.textContent = byteCount(bytes) + (refresh.disabled
+        ? t("请填写非空白 UTF-8 正文且不要超过字节上限。", "Enter nonblank UTF-8 text within the byte limit.")
+        : t("请重新准备。删改编号引用会排除原片段。手写内容仅给最终目标。", "Prepare again. Changing a numbered quote excludes its original fragment. Only the final target receives your own text."));
     }
     editor.oninput = edit;
 
+    const display = (result: PreparedTransfer) => {
+      prepared = result;
+      selection = undefined;
+      edited = false;
+      const { record, context } = result;
+      const { plan } = record;
+      info.replaceChildren(...metadata(record));
+      contextArea.replaceChildren();
+      const replace = plan?.action === "replace";
+      confirm.textContent = replace ? t("压缩并新开会话", "Compact and start a new session") : t("确认交接并发送", "Confirm handoff and send");
+      caption.textContent = replace ? t("确认材料（可编辑）", "Material to review and edit") : t("交接正文", "Handoff text");
+      const reason = plan?.reason === "resume_unsupported"
+        ? t("此后端无法可靠核实原线程的末轮。", "This driver cannot reliably verify the last turn of the original thread.")
+        : modelHint(plan?.reason);
+      outcome.textContent = replace ? reason + t(" 当前绑定保留。取消不会发送。\n", " The current binding stays active. Cancel to leave the message unsent.\n")
+        + importPreview(plan.import!)
+        : plan?.action === "resume" ? t("发送前核实原线程，仅补充选定的资料。", "Verify the original thread before sending the selected context.")
+        : t("确认后将在目标后端新建会话。", "Confirmation starts a conversation on the target driver.");
+      if (plan && context) {
+        const area = element("div", "", "shared-plan");
+        const { skipped, omitted_count: omitted } = plan;
+        const refs = plan.import?.refs ?? plan.sent;
+        const selected = replace ? t(`导入范围 ${refs.length} 片`, `${refs.length} fragments for compaction`)
+          : t(`发送 ${refs.length}`, `${refs.length} to send`);
+        const count = element("p", selected + t(` · 排除 ${skipped.length} · 省略 ${omitted}`,
+          ` · ${skipped.length} excluded · ${omitted} omitted`));
+        const items = element("details");
+        items.append(element("summary", t("按目标查看与选排资料", "Review and choose context for this target")));
+        const selectedLabel = replace ? t("纳入压缩", "Included for compaction") : t("将发送", "Will send");
+        for (const [title, list] of [[selectedLabel, refs], [t("签收后持续排除", "Stay excluded after delivery"), skipped]] as const) {
+          if (list.length) items.append(element("code", title + " · " + list.join("  ")));
+        }
+        const current = () => page.valid() && prepared === result && !edited && !loading;
+        items.ontoggle = () => {
+          if (!items.open || !current() || items.querySelector(".shared-browser")) return;
+          const { driver, model, requested_mode } = record.target;
+          items.append(sharedBrowser(session, root, { ack, current }, {
+            target: { driver, model, action: plan.action, mode: requested_mode }, context, plan,
+            onChange(next) {
+              selection = next;
+              editor.readOnly = confirm.disabled = true;
+              refresh.disabled = false;
+              refresh.textContent = custom ? t("按选排重建，替换手改文字", "Rebuild and replace custom text") : t("重新准备", "Prepare again");
+              status.textContent = t("上方为旧预览。重建保留删项，手改原稿可复制。", "The preview above is outdated. Rebuilding keeps exclusions. Custom text remains available to copy.");
+            },
+          }));
+        };
+        area.append(count, element("p", t("支持查回的主 Agent 仍可检索省略的资料。若不想提供，请明确排除。",
+          "The main agent may retrieve omitted context if supported. Exclude fragments to withhold them.")), items);
+        contextArea.append(area);
+      }
+      // Preserve the exact wire bytes, including line endings normalized by the textarea.
+      editor.value = record.body;
+      previous.hidden = !original || original === record.body;
+      if (!previous.hidden) {
+        const copy = element("textarea");
+        copy.readOnly = true;
+        copy.value = original!;
+        copy.setAttribute("aria-label", t("手改原稿", "Previous edits"));
+        previous.replaceChildren(element("summary", t("查看手改原稿（仅供复制，不会自动发送）", "Previous edits for copying only. They won’t be sent automatically.")), copy);
+      }
+      editor.scrollTop = 0;
+      label.hidden = editor.readOnly = confirm.disabled = false;
+      refresh.disabled = true;
+      refresh.textContent = t("重新准备", "Prepare again");
+      status.textContent = byteCount(record.bytes) + t("修改正文后须重新准备。", "Prepare again after editing the text.");
+    }
+
     const load = async () => {
-      if (refresh.disabled || !page.valid()) return;
-      editor.readOnly = confirm.disabled = refresh.disabled = true;
+      if (loading || refresh.disabled || !page.valid()) return;
+      const rev = ++version;
+      const current = () => page.valid() && rev === version;
+      loading = editor.readOnly = confirm.disabled = refresh.disabled = true;
+      contextArea.inert = true;
       status.textContent = t("正在准备交接…", "Preparing handoff…");
       try {
-        const params = label.hidden ? prepare : { ...prepare, body: editor.value };
-        const record = await prepare_handoff({ params });
-        if (!page.valid()) return;
-        if (!matches(record, root, request)) throw new Error(t("预览与当前绑定、目标或树头不符，请重新核实线程。",
-          "The preview does not match the current binding, target or tree head. Recheck the conversation."));
-        prepared = record;
-        info.replaceChildren(...metadata(record));
-        // Core may prepend a media notice. Preserve its exact bytes, including
-        // line endings which the textarea normalizes for display.
-        editor.value = record.body;
-        editor.scrollTop = 0;
-        label.hidden = confirm.disabled = false;
-        status.textContent = "body" in params && params.body !== record.body
-          ? t("Core 已补充正文，请重新核对完整内容。", "Core added text. Review the entire message again.") : t("修改正文后须重新准备。", "Prepare again after editing the text.");
+        const body = edited ? editor.value : undefined;
+        const context = selection ?? prepared?.context;
+        const next = context ? { ...request, context } : request;
+        const result = await prepareTransfer(next, root, { ack, current }, body);
+        if (!current()) return;
+        if (selection && custom) original = prepared?.record.body;
+        custom = edited || original === result.record.body;
+        display(result);
+        if (body !== undefined && body !== result.record.body) status.textContent = byteCount(result.record.bytes)
+          + t("Core 已补充正文，请重新核对完整内容。", "Core added text. Review the entire message again.");
       } catch (error) {
-        if (!page.valid()) return;
-        status.textContent = t("准备失败 · ", "Preparation failed · ") + writeError(error).message;
+        if (!current()) return;
+        const hint = !label.hidden && (error as BridgeError | null)?.code === "invalid_handoff"
+          ? t("请保留完整编号块或整块删除，媒体提示也计入正文上限。", "Keep or remove entire numbered blocks. The limit includes media notices.") : "";
+        status.textContent = t("准备失败 · ", "Preparation failed · ") + [writeError(error).message, hint].filter(Boolean).join(" · ");
         refresh.disabled = false;
       } finally {
-        editor.readOnly = false;
+        if (current()) {
+          loading = contextArea.inert = false;
+          editor.readOnly = !!selection;
+        }
       }
-    };
+    }
     refresh.onclick = load;
-    confirm.onclick = () => {
-      if (!prepared || !page.valid() || !matches(prepared, root, request)) return;
-      const { tree_id, ...target } = prepare;
-      const { base_seq, body, confirmation_sha256 } = prepared;
+    confirm.onclick = event => {
+      if (event.detail > 1 || confirm.disabled || loading || edited || selection || !prepared || !page.valid()
+        || !matches(prepared.record, root, request)) return;
+      const params = { ...transferTarget(request), handoff: confirmation(prepared, prepared.record.plan?.action === "replace") };
       page.close();
-      submit({ ...target, input, session_id: tree_id,
-        handoff: { confirmed: true, base_seq, body, confirmation_sha256 } });
+      submit(params, nextPreparation(request, prepared, custom));
     };
-    void load();
+    if (initial) display(initial);
+    else void load();
   }
 
   details.onclick = () => {
@@ -218,6 +362,7 @@ export function createHandoff(session: ThreadSession, inputField: HTMLTextAreaEl
     const page = open(t("交接记录 · 只读", "Handoff record · Read-only"));
     if (!page) return;
     const { root, card } = page;
+    const ack = negotiated()!;
     const form = element("form", "", "line");
     const current = element("button", t("查看当前轮", "View current turn"));
     current.type = "button";
@@ -226,7 +371,16 @@ export function createHandoff(session: ThreadSession, inputField: HTMLTextAreaEl
     id.setAttribute("aria-label", t("指定交接轮次 ID", "Turn ID for handoff lookup"));
     id.autocomplete = "off";
     id.spellcheck = false;
-    form.append(current, id, element("button", t("只读查询", "Look up")));
+    const choice = createChoice({
+      label: t("选择已加载轮次", "Choose loaded turn"), value: () => "",
+      items: () => loadedTurns(session, true), current: page.valid,
+      onPick(value) {
+        id.value = value;
+        id.dispatchEvent(new Event("input"));
+        id.focus();
+      },
+    });
+    form.append(current, choice.root, id, element("button", t("只读查询", "Look up")));
     const scope = element("p");
     const result = element("div");
     result.setAttribute("role", "status");
@@ -237,12 +391,20 @@ export function createHandoff(session: ThreadSession, inputField: HTMLTextAreaEl
     const read = async (run_id: string) => {
       if (!page.valid()) return;
       const params = { tree_id: root.tree_id, run_id };
+      const head = session.root!.head_seq;
+      const current = () => query === params && page.valid() && session.root?.head_seq === head;
       query = params;
       scope.textContent = `${run_id === root.run_id ? t("当前轮", "Current turn") : t("指定轮（只读）", "Specified turn (read-only)")} · ${run_id}`;
       result.replaceChildren(t("正在读取交接详情…", "Loading handoff details…"));
       try {
-        const record = await get_turn_handoff({ params });
-        if (query !== params || !page.valid()) return;
+        const record = await get_turn_handoff({ params, ack, current });
+        if (!current()) return;
+        const expected = currentHash();
+        if (run_id === root.run_id && (!record ? !!session.root!.handoff_state
+          : supportsShared(ack) ? !observeReceipt(session.root!, record, expected)
+          : !matchesReceipt(session.root!, record, undefined, false) || expected && expected !== record.confirmation_sha256)) {
+          throw new Error(t("回执与当前交接不符，请重新核实。", "Receipt does not match the current handoff. Check again."));
+        }
         if (!record) return result.replaceChildren(t("普通轮次，无交接记录。", "Regular turn, no handoff."));
         const effective = record.effective_binding;
         const applied = record.state === "applied";
@@ -250,14 +412,19 @@ export function createHandoff(session: ThreadSession, inputField: HTMLTextAreaEl
           throw new Error(t("交接状态与生效绑定不符。", "Handoff status does not match the active binding."));
         }
         result.replaceChildren(element("h3", t(`${states[record.state]} · 生效序号 ${effective.seq}`,
-          `${states[record.state]} · Effective sequence ${effective.seq}`)), ...metadata(record));
+          `${states[record.state]} · Effective sequence ${effective.seq}`)),
+          ...(record.state === "unconfirmed" && (record.reason || !record.import || record.import.result)
+            ? [element("p", modelHint(record.reason ?? "handoff_delivery_unconfirmed"), "handoff-reason")] : []),
+          ...metadata(record));
       } catch (error) {
-        if (query === params && page.valid()) result.replaceChildren(t("读取失败 · ", "Could not load · ") + writeError(error).message);
+        if (query === params && page.valid()) result.replaceChildren(current()
+          ? t("读取失败 · ", "Could not load · ") + writeError(error).message
+          : t("会话已更新，请重新查询。", "Conversation updated. Look up the record again."));
       }
     };
-    page.refresh = () => {
+    page.refresh = compacted => {
       const state = session.root!.handoff_state;
-      if (state === observed) return;
+      if (state === observed && !compacted) return;
       observed = state;
       if (query?.run_id === root.run_id) void read(root.run_id);
     };
@@ -284,5 +451,5 @@ export function createHandoff(session: ThreadSession, inputField: HTMLTextAreaEl
     void read(root.run_id);
   };
 
-  return { update, preview, details };
+  return { update, preview, details, materials, invalidate: () => active?.close(), get reviewing() { return active?.preview === true; } };
 }

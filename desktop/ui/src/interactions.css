@@ -152,6 +152,12 @@
   border-radius: 0.5625rem;
 }
 #items .interaction-deny { color: var(--error); }
+#items .interaction-diff {
+  color: var(--accent);
+  font-size: 0.8125rem;
+  background: var(--side);
+}
+#items .interaction-diff::after { content: "›"; font-size: 1rem; line-height: 1; }
 #items .interaction-allow { color: var(--ok); border-color: currentColor; font-weight: 600; }
 #items .interaction-allow:enabled:hover { background: color-mix(in srgb, var(--ok) 10%, var(--surface)); }
 #items p[role="status"]:not(:empty) { padding: 0.625rem 1rem; color: var(--warn); }

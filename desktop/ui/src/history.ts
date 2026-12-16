@@ -40,7 +40,8 @@ export class HistoryWindow {
     // The bridge validates each page internally. Also require contiguous
     // physical ranges here, including pages with no visible records.
     if (page.tree_id !== params.tree_id || page.head_seq !== params.head_seq || page.run_id !== params.run_id
-      || page.records.some(row => row.type === "run.started" && (includeInput ? row.input?.kind !== "user" : !!row.input))
+      || page.records.some(row => (row.type === "run.started" || row.type === "steer.applied")
+        && (includeInput ? row.input?.kind !== "user" : !!row.input))
       || page.records.some(row => row.media && (!includeMedia || row.type !== "run.finished"
         || row.state !== "completed" || row.media.tree_id !== params.tree_id || row.media.mime !== "image/webp"))
       || (first && last && (
@@ -84,15 +85,33 @@ export class HistoryWindow {
 
 // At this run's admission head, the selected run covers exactly one row.
 // This query has its own head and never updates the browsing window.
-export async function readStartInput({ workspace, tree_id }: RootViewParams, { run_id, seq }: RunStart) {
+export async function readRunStart({ workspace, tree_id }: RootViewParams, { run_id, seq }: Pick<RunStart, "run_id" | "seq">,
+  includeInput: boolean) {
   const start = new HistoryWindow({ workspace, tree_id, head_seq: seq, run_id });
-  const page = await start.read("first", true);
+  const page = await start.read("first", includeInput);
   const [row] = page.records;
   if (page.records.length !== 1 || page.has_more || page.next_before_seq !== seq || page.next_after_seq !== seq
-    || row.type !== "run.started" || row.seq !== seq || row.run_id !== run_id || !row.input) {
-    throw new Error(t("未能核实本轮输入。", "Could not verify this turn's input."));
+    || row.type !== "run.started" || row.seq !== seq || row.run_id !== run_id) {
+    throw new Error(t("未能核实本轮起始记录。", "Could not verify the start of this turn."));
   }
-  return row.input;
+  return row;
+}
+
+// The state push contains no outcome or input. Only an applied state has
+// a visible history row, at this exact physical sequence.
+export async function readSteer({ workspace, tree_id }: RootViewParams, { seq, payload }: TreeEvent) {
+  const { run_id, steer_id } = payload as { run_id: string; steer_id: string };
+  const page = await root_history({ params: {
+    workspace, tree_id, head_seq: seq, after_seq: (BigInt(seq) - 1n).toString(), include_input: true,
+  } });
+  const [row] = page.records;
+  if (page.tree_id !== tree_id || page.run_id || page.head_seq !== seq || page.has_more
+    || page.next_before_seq !== seq || page.next_after_seq !== seq || page.records.length > 1
+    || row && (row.type !== "steer.applied" || row.seq !== seq || row.run_id !== run_id
+      || row.steer_id !== steer_id || row.input?.kind !== "user")) {
+    throw new Error(t("未能核实引导记录。", "Could not verify this guidance."));
+  }
+  if (row?.type === "steer.applied") return row;
 }
 
 // Live events never disclose references. Ask for exactly the committed
@@ -115,15 +134,20 @@ export async function readFinishMedia({ workspace, tree_id }: RootViewParams, { 
 // fields also present in the ordinary root_history projection.
 export function rootRecord({ seq, at, type, payload, candidate }: TreeEvent, root: RootView): RootHistoryRecord | undefined {
   if (type !== "run.started" && type !== "run.finished" && type !== "candidate.switched" && type !== "driver.event") return;
-  const { run_id, task_id, event } = payload as {
+  const { run_id, task_id, event, error, steered } = payload as {
     run_id: string;
+    steered?: true;
     task_id?: string;
+    error?: string;
     event: { task_id?: string; type: string; tool?: string; text?: string };
   };
   if (run_id !== root.run_id) return;
   const base = { seq, at, run_id };
-  if (type === "run.started") return { ...base, type, ...(candidate && { candidate }) };
-  if (type === "run.finished") return { ...base, type, state: root.state, ...(candidate && { candidate }) };
+  if (type === "run.started") return { ...base, type, ...(candidate && { candidate }), ...(steered && { steered }) };
+  if (type === "run.finished") {
+    const reason = root.state === "failed" && error === "official_permission_unavailable" ? error : undefined;
+    return { ...base, type, state: root.state, ...(candidate && { candidate }), ...(reason && { reason }) };
+  }
   if (type === "candidate.switched") {
     if (task_id === root.tree_id && candidate) return { ...base, type, candidate };
     return;
@@ -169,19 +193,37 @@ function recordUnits(row: RootHistoryRecord) {
 // their stable reading anchor and never join across an end marker or tool.
 export class LiveTail {
   readonly records: RootHistoryRecord[] = [];
+  readonly pendingSteers = new Set<TreeEvent>();
   truncated = false;
   private units = 0;
+  private split = false;
+
+  markSteer(event: TreeEvent) {
+    this.pendingSteers.add(event);
+    this.split = true;
+  }
 
   append(record: RootHistoryRecord) {
     const last = this.records.at(-1);
     this.units += recordUnits(record);
     if ((record.type === "delta" || record.type === "thinking") && last?.type === record.type
-      && last.run_id === record.run_id && last.text!.length + record.text!.length <= 4096) {
+      && last.run_id === record.run_id && last.text!.length + record.text!.length <= 4096
+      && !this.split) {
       last.text += record.text!;
     } else {
       this.records.push(record);
     }
+    this.split = false;
     return this.trim();
+  }
+
+  insertSteer(row: Extract<RootHistoryRecord, { type: "steer.applied" }>) {
+    // Deltas, tool output and even the next turn can precede this read.
+    const index = this.records.findIndex(r => BigInt(r.seq) >= BigInt(row.seq));
+    if (index === 0 && this.truncated || index >= 0 && this.records[index].seq === row.seq) return;
+    this.records.splice(index < 0 ? this.records.length : index, 0, row);
+    this.units += recordUnits(row);
+    this.trim();
   }
 
   accountInput(record: RunStart) {

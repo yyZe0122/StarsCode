@@ -1,6 +1,9 @@
 import { invoke, SERIALIZE_TO_IPC_FN, type Channel } from "@tauri-apps/api/core";
+import { validBusinessId } from "./business-id";
 import { logsErrorCodes } from "./diagnostics-types";
+import { language } from "./i18n";
 import { inspectionErrorCodes, officialSetupPolicies } from "./inspection-types";
+import { officialPrograms } from "./model-presets";
 import {
   mediaChunkOrCommitErrorCodes, mediaExportErrorCodes, mediaUploadErrorCodes, profileErrorCodes, profileStartErrorCodes, profileWriteErrorCodes,
   profileUsesAntigravity, usesProfileCandidates,
@@ -9,8 +12,9 @@ import {
   validNodeModel, validWorkflowModel, validWorkflowPreflightNode, workflowDiagnosticFields, workflowDiagnosticReasons, workflowErrorCodes,
 } from "./workflow-types";
 import { workflowViewErrorCodes } from "./workflow-view-types";
+import { questionDigest, supportsShared, validHandoffStart, validPage, validPrepare, validPreview, validRead, validReceipt, validUpdate } from "./shared-wire";
 import type * as Wire from "./types";
-import { maxVideoBytes, supportsVideoInput, videoChunkBytes, videoMime } from "./types";
+import { maxHandoffBytes, maxVideoBytes, supportsSteering, supportsVideoInput, validPromptLanguage, videoChunkBytes, videoMime } from "./types";
 
 type Params<T> = { params: T };
 
@@ -24,8 +28,28 @@ export function pick_workspace() {
   return invoke<string | null>("pick_workspace");
 }
 
-export function open_project_page() {
-  return invoke<void>("open_project_page");
+export interface WorkflowWorkspace {
+  path: string;
+  exists: boolean;
+}
+
+export async function workflow_global_workspace({ action }: { action: "preview" | "prepare" }) {
+  const result = await invoke<WorkflowWorkspace>("workflow_global_workspace", { action });
+  if (!result || typeof result.path !== "string" || !/^[a-z]:\\.*\\StarsCode\\Workspaces\\[0-9a-f]{64}$/i.test(result.path)
+      || typeof result.exists !== "boolean" || action === "prepare" && !result.exists) {
+    throw { code: "protocol_error" } satisfies Wire.BridgeError;
+  }
+  return result;
+}
+
+export type PathKind = "program" | "acp_argument" | "image_export";
+
+export function pick_path({ kind }: { kind: PathKind }) {
+  return invoke<string | null>("pick_path", { kind });
+}
+
+export function open_project_page(page?: "issues") {
+  return invoke<void>("open_project_page", page ? { page } : {});
 }
 
 export function list_roots({ params }: Params<Wire.ListRootsParams>) {
@@ -38,6 +62,14 @@ export function list_workspaces({ params }: Params<Wire.ListWorkspacesParams>) {
 
 export function list_sessions({ params }: Params<Wire.ListSessionsParams>) {
   return invoke<Wire.ListSessionsResult>("list_sessions", { params });
+}
+
+export function profile_usage({ params }: Params<Wire.ProfileUsageParams>): Promise<Wire.UsagePage> {
+  return invoke<Wire.UsagePage>("profile_usage", { params });
+}
+
+export function list_workflow_runs({ params }: Params<Wire.ListWorkflowRunsParams>): Promise<Wire.WorkflowRunsPage> {
+  return invoke<Wire.WorkflowRunsPage>("list_workflow_runs", { params });
 }
 
 export function rename_root(write: WriteParams<Wire.RenameRootParams>): Promise<void> {
@@ -53,7 +85,7 @@ export function root_view({ params }: Params<Wire.RootViewParams>) {
 }
 
 function readOnce<T>(method: "root_history" | "get_interaction" | "media_stat" | "media_read" | "workspace_diff"
-  | "model_rule_get" | "model_rule_preview",
+  | "model_rule_get" | "model_rule_preview" | "get_turn_steers" | "read_shared_context" | "prepare_handoff" | "get_turn_handoff",
   payload: { params: string; expected_instance?: Wire.CoreId }) {
   let sent = false;
   return invoke<T>(method, {
@@ -84,6 +116,18 @@ export async function workspace_diff({ params, ack, current }: WriteParams<Wire.
 
 export function root_history({ params }: Params<Wire.RootHistoryParams>) {
   return readOnce<Wire.RootHistoryPage>("root_history", { params: JSON.stringify(params) });
+}
+
+export function get_turn_steers({ params }: Params<Wire.GetTurnSteersParams>) {
+  return readOnce<Wire.TurnSteersResult>("get_turn_steers", { params: JSON.stringify(params) });
+}
+
+export function steer_turn(write: WriteParams<Wire.SteerTurnParams>, remember: (id: Wire.RequestId) => void) {
+  return reservedWrite("steer_turn", write, remember);
+}
+
+export function withdraw_steer(write: WriteParams<Wire.WithdrawSteerParams>, remember: (id: Wire.RequestId) => void) {
+  return reservedWrite("withdraw_steer", write, remember);
 }
 
 export function task_history({ params }: Params<Wire.TaskHistoryParams>): Promise<Wire.TaskHistoryPage> {
@@ -119,7 +163,7 @@ export async function model_rule_get({ params, ack, current }: WriteParams<Wire.
 export async function model_rule_preview({ params, ack, current }: WriteParams<Wire.ModelRuleDraft>) {
   if (!current() || !ruleAllowed(ack, params)) throw { code: "unsupported_command" };
   const summary = await readOnce<Wire.ModelRuleSummary>("model_rule_preview", {
-    expected_instance: ack.instance_id, params: JSON.stringify(params),
+    expected_instance: ack.instance_id, params: JSON.stringify(withPromptLanguage(params)),
   });
   if (!current() || summary.expected_revision !== params.expected_revision) throw { code: "invalid_result" };
   return summary;
@@ -147,6 +191,9 @@ type ReservedWrites = ConfigWrites & {
   rename_root: Wire.RenameRootParams;
   delete_root: Wire.DeleteRootParams;
   cancel_task: Wire.CancelTaskParams;
+  update_shared_context: Wire.UpdateSharedContextParams;
+  steer_turn: Wire.SteerTurnParams;
+  withdraw_steer: Wire.WithdrawSteerParams;
   profile_save: Wire.ProfileSaveParams;
   profile_archive: Wire.ProfileArchiveParams;
   profile_delete: Wire.ProfileDeleteParams;
@@ -181,6 +228,7 @@ type TemplateReceipts = {
   media_upload_commit: Wire.MediaUploadCommitResult;
   media_export: Wire.MediaExportResult;
   start_turn: Wire.StartTurnResult;
+  steer_turn: Wire.SteerTurnResult;
 };
 
 export interface WriteGuard {
@@ -191,10 +239,49 @@ export interface WriteGuard {
 type WriteParams<T> = Params<T> & WriteGuard;
 const notSubmitted = { code: "write_not_submitted" } satisfies Wire.BridgeError;
 
+// Use the language resolved at window creation, never the live preference or a draft override.
+function withPromptLanguage<T extends object>(params: T, failure: Wire.BridgeError = { code: "invalid_argument" }) {
+  if (!validPromptLanguage(params)) throw failure;
+  return { ...params, prompt_language: language };
+}
+
+function writeParams(method: keyof ReservedWrites, params: ReservedParams): ReservedParams {
+  if (method === "model_rule_save" && "draft" in params) {
+    if ("prompt_language" in params) throw notSubmitted;
+    return { ...params, draft: withPromptLanguage(params.draft, notSubmitted) };
+  }
+  if (method === "workflow_start" && "requires_image_output" in params) {
+    return { ...params, params: withPromptLanguage(params.params, notSubmitted) };
+  }
+  if (method === "start_turn" || method === "workflow_decide") return withPromptLanguage(params, notSubmitted);
+  return params;
+}
+
+const steeringErrors = new Set(["steer_stale", "steer_full", "steer_not_withdrawable", "invalid_input",
+  "request_id_conflict", "not_found", "invalid_workspace", "unsupported_session", "unsupported_command", "core_closing"]);
+
+function steerReceipt(value: unknown, ticket: string, params: ReservedParams) {
+  return typeof value === "object" && value !== null && Object.keys(value).length === 2
+    && "steer_id" in value && value.steer_id === ticket && "queued_seq" in value
+    && typeof value.queued_seq === "string" && /^[1-9]\d{0,18}$/.test(value.queued_seq)
+    && BigInt(value.queued_seq) <= 9223372036854775807n && "start_seq" in params
+    && BigInt(value.queued_seq) > BigInt(params.start_seq) && BigInt(value.queued_seq) > BigInt(params.binding_seq);
+}
+
 function startReceipt(value: unknown): value is Wire.StartTurnResult {
   return typeof value === "object" && value !== null && Object.keys(value).length === 2
     && "tree_id" in value && typeof value.tree_id === "string" && /^[0-9a-f]{32}$/.test(value.tree_id)
     && "run_id" in value && typeof value.run_id === "string" && /^[0-9a-f]{32}$/.test(value.run_id);
+}
+
+function configReceipt(value: unknown): value is Wire.ConfigWriteReceipt {
+  return typeof value === "object" && value !== null && Object.keys(value).length === 2
+    && "saved_revision" in value && typeof value.saved_revision === "string" && !!value.saved_revision
+    && "restart_required" in value && typeof value.restart_required === "boolean";
+}
+
+function isConfigEdit(method: keyof ReservedWrites) {
+  return method === "config_init" || method === "config_apply";
 }
 
 function isWorkflowWrite(method: keyof ReservedWrites) {
@@ -231,19 +318,19 @@ function mediaWrite(method: keyof ReservedWrites) {
   return videoUpload(method) || method === "media_upload" || method === "media_export";
 }
 
-// Drawing is negotiated per connection, including text-only and handoff turns.
+// Drawing and recall are negotiated per connection, including text-only turns.
 export function requiresTurnTicket(ack: Wire.Negotiated, params: Wire.StartTurnParams) {
-  return ack.capabilities.includes("media_output") || "profile_ref" in params || "attachments" in params
+  return supportsShared(ack) || !!params.handoff?.context || ack.capabilities.includes("media_output") || "profile_ref" in params || "attachments" in params
     || !!params.session_id && !params.handoff && supportsVideoInput(ack);
 }
 
 function startAllowed(ack: Wire.Negotiated, params: ReservedParams) {
-  if (!("input" in params) || "workflow_ref" in params) return false;
+  if (!("input" in params) || "workflow_ref" in params || "start_seq" in params) return false;
   const has = (cap: Wire.Capability) => ack.capabilities.includes(cap);
   if (params.driver === "antigravity" && !has("official_local_auth")) return false;
   if (params.effort && !has("turn_effort")) return false;
   if (params.attachments && !has("media_attachments")) return false;
-  if (params.handoff && (!has("turn_selection") || !has("turn_handoff"))) return false;
+  if (params.handoff && !validHandoffStart(params, ack)) return false;
   if (params.profile_ref) return has("agent_profiles_use") && has("turn_selection");
   return requiresTurnTicket(ack, params) && (has("turn_selection")
     || !["driver", "model", "provider", "mode", "role", "effort"].some(key => key in params));
@@ -251,24 +338,33 @@ function startAllowed(ack: Wire.Negotiated, params: ReservedParams) {
 
 // Rust checks the canonical save digest. Keep the ticket until the WebView
 // has also verified the physical target and the method-specific result.
-function workflowReceipt(method: keyof ReservedWrites, params: ReservedParams, value: unknown) {
-  if (!("workflow_id" in params) || !value || typeof value !== "object" || Array.isArray(value)
-      || !("scope" in value) || value.scope !== params.scope
-      || !("workflow_id" in value) || value.workflow_id !== params.workflow_id || !("revision" in value)) return false;
+function templateReceipt(method: keyof ReservedWrites, params: ReservedParams, value: unknown) {
+  if (!("scope" in params) || !value || typeof value !== "object" || Array.isArray(value)
+      || !("scope" in value) || value.scope !== params.scope || !("revision" in value)) return false;
+  let state: Wire.ProfileState | undefined;
+  if (method === "profile_save") {
+    if (!("profile_id" in params) || !("profile_id" in value) || value.profile_id !== params.profile_id) return false;
+    state = params.profile?.state;
+  } else {
+    if (!("workflow_id" in params) || !("workflow_id" in value) || value.workflow_id !== params.workflow_id) return false;
+    state = method === "workflow_archive" ? "archived" : params.workflow?.state;
+  }
   if (method === "workflow_delete") return Object.keys(value).length === 3 && value.revision === "absent";
   return Object.keys(value).length === 4 && typeof value.revision === "string" && /^[0-9a-f]{64}$/.test(value.revision)
-    && "state" in value && (value.state === "active" || value.state === "archived")
-    && value.state === (method === "workflow_archive" ? "archived" : params.workflow?.state);
+    && "state" in value && (value.state === "active" || value.state === "archived") && value.state === state;
 }
 
 function invokeWriteOnce<T>(
   method: keyof ReservedWrites,
-  payload: { prepare: Wire.CoreId } | { ticket: Wire.RequestId; params: ReservedParams },
+  payload: { prepare: Wire.CoreId } | { ticket: Wire.RequestId; params: ReservedParams } | Params<Wire.StartTurnParams>,
 ) {
   const request_id = "ticket" in payload ? payload.ticket : undefined;
+  const unresolved: Wire.BridgeError = request_id ? { code: "run_unresolved", request_id } : { code: "run_unresolved" };
   const start = method === "start_turn" || method === "workflow_start";
   const control = isWorkflowControl(method);
-  const strict = start || control || mediaWrite(method) || method === "model_rule_save";
+  const config = isConfigEdit(method);
+  const strict = config || start || control || mediaWrite(method) || method === "model_rule_save"
+    || method === "update_shared_context" || method === "steer_turn" || method === "withdraw_steer";
   let pending: typeof payload | undefined = payload;
   let fallback = false;
   return invoke<T>(method, {
@@ -278,40 +374,44 @@ function invokeWriteOnce<T>(
       const once = pending;
       pending = undefined;
       fallback = once === undefined;
-      // Keep graph targets and template references intact until strict Rust decoding.
-      if (once && "ticket" in once
+      // Keep the original fields intact until strict Rust decoding.
+      if (once && "params" in once
           && (method === "profile_save" || isWorkflowWrite(method) || strict)) {
-        return { ticket: once.ticket, params: JSON.stringify(once.params) };
+        return { ...once, params: JSON.stringify(once.params) };
       }
       return once ?? {};
     },
   }).then((result) => {
     // An empty Core receipt becomes Rust () and therefore JSON null in Tauri.
     if ((fallback && (strict || isWorkflowWrite(method)))
-        || (control && request_id && result !== null)
-        || (start && "ticket" in payload && (!startReceipt(result)
+        || (config && request_id && !configReceipt(result))
+        || ((control || method === "withdraw_steer" || method === "update_shared_context") && request_id && result !== null)
+        || (method === "steer_turn" && "ticket" in payload && !steerReceipt(result, payload.ticket, payload.params))
+        || (start && "params" in payload && (!startReceipt(result)
           || ("session_id" in payload.params && payload.params.session_id !== result.tree_id)))) {
-      if (!request_id) throw notSubmitted;
-      throw { code: "run_unresolved", request_id } satisfies Wire.BridgeError;
+      if ("prepare" in payload) throw notSubmitted;
+      throw unresolved;
     }
     return result;
   }, (error: unknown) => {
     // Preparation never carries business parameters or sends a Core frame.
-    if (!request_id) throw notSubmitted;
+    if ("prepare" in payload) throw notSubmitted;
     // Only a structured error from the original command can settle a write.
     if (!fallback && typeof error === "object" && error !== null && "code" in error && typeof error.code === "string") {
-      if (strict && Object.keys(error).some(key => key !== "code" && key !== "request_id")) {
-        throw { code: "run_unresolved", request_id } satisfies Wire.BridgeError;
+      if (!("ticket" in payload)) throw error;
+      if (strict && Object.keys(error).some(key => key !== "code" && key !== "request_id")
+          || config && "request_id" in error && error.request_id !== request_id) {
+        throw unresolved;
       }
       if (isWorkflowWrite(method) && (Object.keys(error).some(key => !["code", "request_id", "diagnostic"].includes(key))
           || "diagnostic" in error && (error.code !== "workflow_invalid"
             || !workflowDiagnostic(error.diagnostic as Wire.WorkflowDiagnostic)))) {
-        throw { code: "run_unresolved", request_id } satisfies Wire.BridgeError;
+        throw unresolved;
       }
       if (!("request_id" in error) && (error.code === "not_connected" || error.code === "invalid_argument")) throw notSubmitted;
       throw error;
     }
-    throw { code: "run_unresolved", request_id } satisfies Wire.BridgeError;
+    throw unresolved;
   });
 }
 
@@ -324,10 +424,17 @@ async function reservedWrite<M extends keyof ReservedWrites>(
   const starting = method === "workflow_start";
   const control = isWorkflowControl(method);
   const rule = method === "model_rule_save";
-  const guarded = rule || workflow || starting || control || method === "profile_save" || method === "profile_archive" || method === "profile_delete"
+  const config = isConfigEdit(method);
+  const steering = method === "steer_turn" || method === "withdraw_steer";
+  const sharedEdit = method === "update_shared_context";
+  const recall = supportsShared(ack);
+  const guarded = sharedEdit || config || rule || workflow || starting || control || steering || method === "profile_save" || method === "profile_archive" || method === "profile_delete"
     || method === "start_turn" || mediaWrite(method);
   const authorized = () => write.ack === ack && ack.instance_id === instance && ack.major === 1 && ack.minor === 7
-    && (rule ? "draft" in params && ruleAllowed(ack, params.draft)
+    && (method !== "start_turn" && method !== "steer_turn" || supportsShared(ack) === recall)
+    && (sharedEdit ? supportsShared(ack) : config ? configAllowed(ack, params)
+      : steering ? supportsSteering(ack)
+      : rule ? "draft" in params && ruleAllowed(ack, params.draft)
       : control ? ack.capabilities.includes("workflows_control")
       : starting ? ack.capabilities.includes("workflows_run") && "requires_image_output" in params
         && mainModelAllowed(ack, params.params)
@@ -343,27 +450,31 @@ async function reservedWrite<M extends keyof ReservedWrites>(
   if (guarded && (!current() || !authorized())) throw notSubmitted;
   // Freeze the confirmation before yielding. The view can expire while
   // Rust reserves a single-use ID on the confirmed Core instance.
-  const snapshot = structuredClone(params);
+  const snapshot = structuredClone(writeParams(method, params));
   const ticket = await invokeWriteOnce<Wire.RequestId>(method, { prepare: instance });
   if (!current() || (guarded && (!authorized() || typeof ticket !== "string" || !/^[0-9a-f]{32}$/.test(ticket)))
-      || ((rule || workflow || control || starting || method === "profile_save" || method === "start_turn" || mediaWrite(method))
-        && JSON.stringify(snapshot) !== JSON.stringify(write.params))) {
+      || ((sharedEdit || config || rule || workflow || control || starting || steering || method === "profile_save" || method === "start_turn" || mediaWrite(method))
+        && JSON.stringify(snapshot) !== JSON.stringify(writeParams(method, write.params)))) {
     throw notSubmitted;
   }
   type Receipt = M extends keyof ConfigWrites ? Wire.ConfigWriteReceipt
     : M extends keyof TemplateReceipts ? TemplateReceipts[M] : void;
+  // A committed steering event can beat its receipt. Keep the original ID
+  // before dispatch so even an interrupted submission can be looked up.
+  if (steering) rememberTicket?.(ticket);
   const result = invokeWriteOnce<Receipt>(method, { ticket, params: snapshot });
-  if (!guarded) return result;
+  if (!guarded || config) return result;
   return result.then((receipt) => {
-    if (rule && !ruleReceipt(snapshot, receipt) || workflow && !workflowReceipt(method, snapshot, receipt)) {
+    if (rule && !ruleReceipt(snapshot, receipt)
+        || (workflow || method === "profile_save") && !templateReceipt(method, snapshot, receipt)) {
       throw { code: "run_unresolved", request_id: ticket } satisfies Wire.BridgeError;
     }
-    rememberTicket?.(ticket);
+    if (!steering) rememberTicket?.(ticket);
     return receipt;
   }, (error: unknown) => {
     const failure = error as Wire.BridgeError | null;
     if (failure?.code === "write_not_submitted" && failure.request_id === undefined) throw notSubmitted;
-    const codes = rule ? modelRuleErrors : control ? workflowControlErrors : starting ? workflowStartErrors : workflow ? workflowWriteErrors
+    const codes = sharedEdit ? sharedErrors : steering ? steeringErrors : rule ? modelRuleErrors : control ? workflowControlErrors : starting ? workflowStartErrors : workflow ? workflowWriteErrors
       : method === "media_upload_chunk" || method === "media_upload_commit" ? mediaChunkOrCommitErrors
       : method === "media_upload" || method === "media_upload_begin" ? mediaUploadErrors : method === "media_export" ? mediaExportErrors
       : method === "start_turn" ? profileStartErrors : profileWriteErrors;
@@ -375,8 +486,12 @@ async function reservedWrite<M extends keyof ReservedWrites>(
   });
 }
 
-function canManageConfig(ack: Wire.Negotiated) {
-  return ack.major === 1 && ack.minor === 7 && ack.capabilities.includes("config_manage");
+function configAllowed(ack: Wire.Negotiated, params: ReservedParams) {
+  if (!ack.capabilities.includes("config_manage")) return false;
+  if ("main" in params) return providerFieldsAllowed(ack, params.provider.fields, false);
+  return "ops" in params && params.ops.every(op => op.op === "add_role"
+    ? params.ops.length === 1 && validBusinessId(op.role) && !["general", "explore", "web"].includes(op.role)
+    : op.op !== "put_provider" || providerFieldsAllowed(ack, op.fields, true));
 }
 
 function validOfficialModelId(id: string) {
@@ -384,47 +499,69 @@ function validOfficialModelId(id: string) {
     && !id.split("/").includes("..");
 }
 
+export function canConfigureACP(ack?: Wire.Negotiated) {
+  return ack?.major === 1 && ack.minor === 7 && ack.capabilities.includes("config_manage")
+    && ack.capabilities.includes("official_local_auth") && ack.capabilities.includes("acp_local_command");
+}
+
+export function validThoughtLevel(level: string) {
+  return typeof level === "string" && /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/.test(level);
+}
+
 function providerFieldsAllowed(ack: Wire.Negotiated, fields: Wire.ProviderFields, patch: boolean) {
-  const catalog = "model_ids" in fields || "model_efforts" in fields;
-  if ((fields.driver === "antigravity" || "auth_mode" in fields || catalog)
+  const command = fields.acp_profile === "local-command" || "acp_args" in fields || "acp_mode" in fields
+    || (patch && fields.driver === "acp" && !("acp_profile" in fields) && ("model_efforts" in fields || "supported_efforts" in fields));
+  if (command && (!canConfigureACP(ack)
+    || ((!patch || "driver" in fields) && fields.driver !== "acp")
+    || ((!patch || "acp_profile" in fields) && fields.acp_profile !== "local-command")
+    || ((!patch || "auth_mode" in fields) && fields.auth_mode !== "local")
+    || ((!patch || "executable" in fields) && (!fields.executable || /[\0\p{Cs}]/u.test(fields.executable)))
+    || "permission_mode" in fields
+    || ("acp_args" in fields && (!Array.isArray(fields.acp_args)
+      || fields.acp_args.some(arg => typeof arg !== "string" || /[\0\p{Cs}]/u.test(arg))))
+    || ("acp_mode" in fields && (typeof fields.acp_mode !== "string" || !patch && !fields.acp_mode
+      || /^\p{White_Space}|\p{White_Space}$|[\p{Cc}\p{Cs}]/u.test(fields.acp_mode))))) return false;
+  if ("model_ids" in fields && (!Array.isArray(fields.model_ids) || fields.model_ids.length > 128
+    || new Set(fields.model_ids).size !== fields.model_ids.length || !fields.model_ids.every(validOfficialModelId))) return false;
+  const ids = fields.model_ids ?? (command && !patch ? ["@default"] : undefined);
+  const official = command || "permission_mode" in fields || "model_ids" in fields || "model_efforts" in fields;
+  if ((fields.driver === "antigravity" || "auth_mode" in fields || official)
     && !ack.capabilities.includes("official_local_auth")) return false;
+  if ("permission_mode" in fields && fields.permission_mode !== "full" && fields.permission_mode !== "approval") return false;
   if ("supported_efforts" in fields) {
     const levels = fields.supported_efforts;
     if (!ack.capabilities.includes("turn_effort") || !levels || typeof levels !== "object" || Array.isArray(levels)
-        || fields.driver === "acp" || fields.driver === "antigravity"
+        || !command && fields.driver === "acp" || fields.driver === "antigravity"
         || Object.entries(levels).some(([id, values]) => !validOfficialModelId(id)
-          || fields.model_ids && !fields.model_ids.includes(id)
+          || ids && !ids.includes(id)
           || !Array.isArray(values) || new Set(values).size !== values.length
-          || !values.every(value => typeof value === "string" && !!value && value === value.trim()))) return false;
+          || !values.every(value => command ? validThoughtLevel(value) : typeof value === "string" && !!value && value === value.trim()))) return false;
   }
-  if (!catalog) return true;
-  if ((!patch && !fields.driver) || "type" in fields || "protocol" in fields || "options" in fields || "models" in fields) return false;
-  const ids = fields.model_ids;
-  if ("model_ids" in fields && (!Array.isArray(ids) || ids.length > 128 || new Set(ids).size !== ids.length
-    || !ids.every(validOfficialModelId))) return false;
+  if (!official) return true;
+  if ((!patch || "driver" in fields) && (!fields.driver || !Object.hasOwn(officialPrograms, fields.driver))) return false;
+  if ("type" in fields || "protocol" in fields || "options" in fields || "models" in fields) return false;
   if (!("model_efforts" in fields)) return true;
   const efforts = fields.model_efforts;
-  if (!ack.capabilities.includes("official_models_discover")
-    || (fields.driver !== undefined && fields.driver !== "codex" && fields.driver !== "claude")
+  if ((!command && (!ack.capabilities.includes("official_models_discover")
+      || (fields.driver !== undefined && fields.driver !== "codex" && fields.driver !== "claude")))
+    || command && !ack.capabilities.includes("turn_effort")
     || !efforts || typeof efforts !== "object" || Array.isArray(efforts)) return false;
   const prototype = Object.getPrototypeOf(efforts);
   if (prototype !== Object.prototype && prototype !== null) return false;
   const entries = Object.entries(efforts);
   return entries.length <= 128 && entries.every(([id, effort]) =>
     (ids ? ids.includes(id) : patch && validOfficialModelId(id))
-    && (["low", "medium", "high", "xhigh", "max"].includes(effort)
+    && (command ? validThoughtLevel(effort) && (fields.supported_efforts
+      ? Object.hasOwn(fields.supported_efforts, id) && fields.supported_efforts[id].includes(effort) : patch)
+      : ["low", "medium", "high", "xhigh", "max"].includes(effort)
       || fields.driver !== "claude" && ["none", "minimal", "ultra", "persistent"].includes(effort)));
 }
 
-export async function config_init(write: WriteParams<Wire.ConfigInitParams>) {
-  const fields = write.params.provider.fields;
-  if (!canManageConfig(write.ack) || !providerFieldsAllowed(write.ack, fields, false)) throw notSubmitted;
+export function config_init(write: WriteParams<Wire.ConfigInitParams>) {
   return reservedWrite("config_init", write);
 }
 
-export async function config_apply(write: WriteParams<Wire.ConfigApplyParams>) {
-  if (!canManageConfig(write.ack)
-    || write.params.ops.some(op => op.op === "put_provider" && !providerFieldsAllowed(write.ack, op.fields, true))) throw notSubmitted;
+export function config_apply(write: WriteParams<Wire.ConfigApplyParams>) {
   return reservedWrite("config_apply", write);
 }
 
@@ -439,6 +576,7 @@ export function credential_delete(write: WriteParams<Wire.CredentialDeleteParams
 export type { OfficialModelsDiscoverParams, OfficialModelsDiscoverReport, OfficialProgram, OfficialModel } from "./inspection-types";
 
 type Inspections = {
+  acp_inspect: { params: Wire.ACPInspectParams; report: Wire.ACPInspectReport };
   provider_probe: { params: Wire.ProviderProbeParams; report: Wire.ProviderProbeReport };
   provider_models_discover: { params: Wire.ProviderModelsDiscoverParams; report: Wire.ProviderModelsDiscoverReport };
   preset_models_discover: { params: Wire.PresetModelsDiscoverParams; report: Wire.PresetModelsDiscoverReport };
@@ -491,6 +629,17 @@ function inspectionParams(method: InspectionMethod, params: InspectionParams): I
   const options: Wire.ModelMetadataRefreshParams = {};
   if (params.timeout_ms !== undefined) options.timeout_ms = params.timeout_ms;
   if (method === "model_metadata_refresh") return options;
+  if (method === "acp_inspect") {
+    if (!("workspace" in params) || Object.keys(params).some(k => !["workspace", "provider_id", "expected_revision", "timeout_ms"].includes(k))
+        || typeof params.provider_id !== "string" || !/^[a-z][a-z0-9_-]{0,63}$/.test(params.provider_id)
+        || typeof params.expected_revision !== "string" || !/^[0-9a-f]{64}$/.test(params.expected_revision)
+        || typeof params.workspace !== "string" || !/^(?:[a-zA-Z]:[\\/]|[\\/]{2}[^\\/]+[\\/][^\\/]+)/.test(params.workspace)
+        || /[\0\p{Cs}]/u.test(params.workspace) || (params.timeout_ms !== undefined
+          && (!Number.isInteger(params.timeout_ms) || params.timeout_ms < 1 || params.timeout_ms > 10000))) {
+      throw { code: "invalid_argument" } satisfies Wire.BridgeError;
+    }
+    return { ...options, provider_id: params.provider_id, expected_revision: params.expected_revision, workspace: params.workspace };
+  }
   if (method === "official_setup_check") {
     const timeout = options.timeout_ms;
     if (!("product" in params) || (params.product !== "codex" && params.product !== "antigravity") ||
@@ -533,7 +682,8 @@ async function invokeInspectionOnce<T>(
         return once ?? {};
       },
     });
-    if (!fallback && (!ticket || (result !== null && typeof result === "object" && "checked_at" in result))) {
+    if (!fallback && (!ticket || (result !== null && typeof result === "object"
+        && (method === "acp_inspect" ? "protocol_version" in result : "checked_at" in result)))) {
       return result;
     }
   } catch (error: unknown) {
@@ -593,12 +743,45 @@ function validOfficialModels(params: Wire.OfficialModelsDiscoverParams, report: 
   }
 }
 
+// Rust checks the strict object shape and filters private data before crossing into the WebView.
+function validACPReport(params: Wire.ACPInspectParams, report: Wire.ACPInspectReport) {
+  if (params.provider_id !== report.provider_id || params.expected_revision !== report.expected_revision
+      || !Array.isArray(report.options) || report.options.length > 1024) return false;
+  if (report.state === "failed") return report.protocol_version === 0 && !report.options.length
+    && report.agent_name === undefined && report.agent_version === undefined && report.resume_method === undefined;
+  const encoder = new TextEncoder();
+  const text = (s: string) => validOfficialModelId(s) && !/\p{Cf}/u.test(s) && encoder.encode(s).length <= 256;
+  const ids = new Set<string>();
+  return report.state === "ok" && report.protocol_version === 1
+    && (report.resume_method === undefined || report.resume_method === "session/load" || report.resume_method === "session/resume")
+    && (report.agent_name === undefined || text(report.agent_name))
+    && (report.agent_version === undefined || text(report.agent_version))
+    && report.options.every(option => {
+      if (!option || !text(option.id) || ids.has(option.id) || !text(option.name)
+          || option.category !== undefined && !text(option.category)
+          || !Array.isArray(option.values) || !option.values.length || option.values.length > 1024) return false;
+      ids.add(option.id);
+      const values = new Set<string>();
+      for (const v of option.values) {
+        if (!v || !text(v.value) || values.has(v.value) || !text(v.name)) return false;
+        values.add(v.value);
+      }
+      return values.has(option.current_value);
+    });
+}
+
 function checkInspectionReport(
   method: InspectionMethod,
   params: InspectionParams,
   report: Inspections[InspectionMethod]["report"],
   ticket: Wire.RequestId,
 ) {
+  if (method === "acp_inspect") {
+    if (!("workspace" in params) || !("protocol_version" in report) || !validACPReport(params, report)) {
+      throw { code: "protocol_error" } satisfies Wire.BridgeError;
+    }
+    return;
+  }
   if (method === "official_models_discover") {
     if (!("product" in params) || !("programs" in report) || !validOfficialModels(params, report)) {
       throw { code: "protocol_error" } satisfies Wire.BridgeError;
@@ -642,6 +825,7 @@ async function inspect<M extends InspectionMethod>(
   const instance = ack.instance_id;
   if (signal.aborted || !current()) throw { code: "cancelled" } satisfies Wire.BridgeError;
   const allowed = () => ack.major === 1 && ack.minor === 7 && ack.capabilities.includes(method) &&
+    (method !== "acp_inspect" || canConfigureACP(ack)) &&
     (method !== "official_models_discover" ||
       (ack.capabilities.includes("config_manage") && ack.capabilities.includes("official_local_auth")));
   if (!allowed()) {
@@ -661,6 +845,7 @@ async function inspect<M extends InspectionMethod>(
   const expired = () => {
     if (signal.aborted || call.ack !== ack || ack.instance_id !== instance || !allowed() || !current()) return true;
     const selected: InspectionParams = call.params;
+    if ("workspace" in params && (!("workspace" in selected) || selected.workspace !== params.workspace)) return true;
     if ("product" in params) {
       if (!("product" in selected) || !sameOfficialTarget(params, selected)) return true;
       return ("installation_id" in selected ? selected.installation_id : undefined) !==
@@ -681,7 +866,7 @@ async function inspect<M extends InspectionMethod>(
     // Cancellation only closes this ticket's connection. Await the original
     // result even on abort: a refresh may already have published the cache.
     const report = await invokeInspectionOnce<Inspections[M]["report"]>(method, { ticket, params });
-    if ((method === "official_setup_check" || method === "official_models_discover") && expired()) {
+    if ((method === "acp_inspect" || method === "official_setup_check" || method === "official_models_discover") && expired()) {
       throw { code: "cancelled" } satisfies Wire.BridgeError;
     }
     checkInspectionReport(method, params, report, ticket);
@@ -711,6 +896,10 @@ export function official_setup_check(call: InspectionCall<Wire.OfficialSetupChec
   return inspect("official_setup_check", call);
 }
 
+export function acp_inspect(call: InspectionCall<Wire.ACPInspectParams>) {
+  return inspect("acp_inspect", call);
+}
+
 export function official_models_discover(call: InspectionCall<Wire.OfficialModelsDiscoverParams>): Promise<Wire.OfficialModelsDiscoverReport> {
   return inspect("official_models_discover", call);
 }
@@ -737,6 +926,7 @@ const localWriteErrors = new Set([
 const profileWriteErrors = new Set<string>(profileWriteErrorCodes);
 const modelRuleErrors = new Set<string>([...profileStartErrorCodes, "config_conflict"]);
 const profileStartErrors = new Set<string>(profileStartErrorCodes);
+const sharedErrors = new Set([...profileStartErrors, "invalid_cursor", "invalid_path", "head_conflict", "permission_denied"]);
 const mediaUploadErrors = new Set<string>(mediaUploadErrorCodes);
 const mediaChunkOrCommitErrors = new Set<string>(mediaChunkOrCommitErrorCodes);
 const mediaExportErrors = new Set<string>(mediaExportErrorCodes);
@@ -768,15 +958,16 @@ export function profile_delete(write: WriteParams<Wire.ProfileDeleteParams>) {
   return reservedWrite("profile_delete", write);
 }
 
-export function profile_preflight({ params }: Params<Wire.ProfilePreflightParams>) {
-  return invoke<Wire.ProfilePreflightResult>("profile_preflight", { params }).catch(profileFailure);
+export async function profile_preflight({ params }: Params<Wire.ProfilePreflightParams>) {
+  return invoke<Wire.ProfilePreflightResult>("profile_preflight", {
+    params: JSON.stringify(withPromptLanguage(params)),
+  }).catch(profileFailure);
 }
 
 const workflowErrors = new Set<string>(workflowErrorCodes);
 const workflowWriteErrors = new Set<string>(workflowErrorCodes.filter((code) => !localWriteErrors.has(code)));
 const workflowStartErrors = new Set([...profileStartErrors, ...workflowWriteErrors, "invalid_media"]);
 const workflowControlErrors = new Set([...workflowStartErrors, "workflow_decision_conflict"]);
-const workflowId = /^[a-z][a-z0-9_-]{0,63}$/;
 
 function workflowDiagnostic(value: Wire.WorkflowDiagnostic | undefined): Wire.WorkflowDiagnostic | undefined {
   if (!value || typeof value !== "object" || Array.isArray(value)
@@ -784,11 +975,11 @@ function workflowDiagnostic(value: Wire.WorkflowDiagnostic | undefined): Wire.Wo
   const { field, reason, node_id, edge_id } = value;
   if (!workflowDiagnosticFields.includes(field) || !workflowDiagnosticReasons.includes(reason)) return;
   if (node_id !== undefined) {
-    if (edge_id !== undefined || typeof node_id !== "string" || !workflowId.test(node_id)) return;
+    if (edge_id !== undefined || !validBusinessId(node_id)) return;
     return { field, reason, node_id };
   }
   if (edge_id !== undefined) {
-    if (typeof edge_id !== "string" || !workflowId.test(edge_id)) return;
+    if (!validBusinessId(edge_id)) return;
     return { field, reason, edge_id };
   }
   return { field, reason };
@@ -832,10 +1023,10 @@ export async function workflow_start(
   write: WriteParams<Wire.WorkflowStartParams> & { requiresImageOutput: boolean }, rememberTicket?: (id: Wire.RequestId) => void,
 ): Promise<Wire.StartTurnResult> {
   const { params } = write;
-  if (!write.ack || typeof write.current !== "function" || !params?.workflow_ref
-      || Object.keys(params).some(key => !["workspace", "workflow_ref", "input", "main_model", "seed_attachment"].includes(key))
+  if (!write.ack || typeof write.current !== "function" || !params?.workflow_ref || !validBusinessId(params.workflow_ref.workflow_id)
+      || Object.keys(params).some(key => !["workspace", "workflow_ref", "input", "main_model", "seed_attachment", "prompt_language"].includes(key))
       || ("seed_attachment" in params && (!params.seed_attachment
-        || !workflowId.test(params.seed_attachment.port_id) || !mediaId(params.seed_attachment.media_id)))
+        || !validBusinessId(params.seed_attachment.port_id) || !mediaId(params.seed_attachment.media_id)))
       || Object.keys(params.workflow_ref).some(key => !["scope", "workflow_id", "revision"].includes(key))) {
     throw notSubmitted;
   }
@@ -861,20 +1052,21 @@ export async function workflow_preflight({
       || "main_model" in params && !ack.capabilities.includes("workflow_model_selection")) {
     throw { code: "unsupported_command" } satisfies Wire.BridgeError;
   }
-  if (!mainModelAllowed(ack, params) || Object.keys(params).some(k => !["workspace", "workflow_ref", "main_model"].includes(k))
+  if (!mainModelAllowed(ack, params) || !params.workflow_ref || !validBusinessId(params.workflow_ref.workflow_id)
+      || Object.keys(params).some(k => !["workspace", "workflow_ref", "main_model", "prompt_language"].includes(k))
       || !Array.isArray(expected_node_ids) || expected_node_ids.length < 1 || expected_node_ids.length > 64) {
     throw { code: "invalid_argument" } satisfies Wire.BridgeError;
   }
   const remaining = new Set<Wire.WorkflowId>();
   for (const id of expected_node_ids) {
-    if (typeof id !== "string" || !workflowId.test(id) || remaining.has(id)) {
+    if (!validBusinessId(id) || remaining.has(id)) {
       throw { code: "invalid_argument" } satisfies Wire.BridgeError;
     }
     remaining.add(id);
   }
   const workflow_ref = { ...params.workflow_ref };
   const result = await invoke<Wire.WorkflowPreflightResult>("workflow_preflight", {
-    params: { ...params, workflow_ref },
+    params: JSON.stringify(withPromptLanguage({ ...params, workflow_ref })),
   }).catch(workflowFailure);
   const ref = result?.workflow_ref;
   if (!ref || Object.keys(ref).length !== 3 || ref.scope !== workflow_ref.scope || ref.workflow_id !== workflow_ref.workflow_id
@@ -1118,20 +1310,30 @@ export async function start_turn(
   const { params } = write;
   if (!params || typeof params !== "object" || "prepare" in write || "ticket" in write
       || !write.ack || typeof write.current !== "function" || !write.current()) throw notSubmitted;
+  if ("role" in params && (params.role === "web" || !validBusinessId(params.role))) throw notSubmitted;
   if ("effort" in params && (!write.ack.capabilities.includes("turn_effort")
     || !write.ack.capabilities.includes("turn_selection") || params.profile_ref || !params.effort)) throw notSubmitted;
   if (params.driver === "antigravity" && (!write.ack.capabilities.includes("official_local_auth")
-    || !write.ack.capabilities.includes("turn_selection") || params.handoff || params.attachments)) throw notSubmitted;
+    || !write.ack.capabilities.includes("turn_selection") || params.attachments)) throw notSubmitted;
+  if ("handoff" in params) {
+    const h = params.handoff;
+    if (!validHandoffStart(params, write.ack)) throw notSubmitted;
+    if (h.context) {
+      const digest = await questionDigest(params.input);
+      if (h.context.input_bytes !== digest.input_bytes || h.context.input_sha256 !== digest.input_sha256 || !write.current()) throw notSubmitted;
+    }
+  }
   if (requiresTurnTicket(write.ack, params)) {
-    if (("handoff" in params && (!!params.attachments || !params.handoff?.confirmed))
-        || ("profile_ref" in params && !params.profile_ref)
+    if (("profile_ref" in params && !params.profile_ref)
         || ("attachments" in params && (!Array.isArray(params.attachments) || params.attachments.length !== 1
           || !mediaId(params.attachments[0]?.media_id)))
         || (params.profile_ref && Object.keys(params).some((key) =>
-          !["workspace", "input", "profile_ref", "attachments"].includes(key)))) throw notSubmitted;
+          !["workspace", "input", "profile_ref", "attachments", "prompt_language"].includes(key)))) throw notSubmitted;
     return reservedWrite("start_turn", write);
   }
-  return invoke<Wire.StartTurnResult>("start_turn", { params });
+  const request = withPromptLanguage(params, notSubmitted);
+  if (params.handoff) return invokeWriteOnce<Wire.StartTurnResult>("start_turn", { params: request });
+  return invoke<Wire.StartTurnResult>("start_turn", { params: JSON.stringify(request) });
 }
 
 export function cancel_run({ params }: Params<Wire.RunParams>) {
@@ -1154,11 +1356,44 @@ export function answer_question({ params }: Params<Wire.QuestionParams>) {
   return invoke<void>("answer_question", { params });
 }
 
-export async function prepare_handoff({ params }: Params<Wire.PrepareHandoffParams>) {
-  if (params.driver === "antigravity") throw notSubmitted;
-  return invoke<Wire.PreparedHandoff>("prepare_handoff", { params });
+async function handoffRead<T>(method: "read_shared_context" | "prepare_handoff" | "get_turn_handoff", params: object, ack: Wire.Negotiated) {
+  try {
+    return await readOnce<T>(method, { expected_instance: ack.instance_id, params: JSON.stringify(params) });
+  } catch (error) {
+    const code = (error as Wire.BridgeError | null)?.code;
+    throw { code: code && (sharedErrors.has(code) || profileErrors.has(code)) ? code : "command_failed" } satisfies Wire.BridgeError;
+  }
 }
 
-export function get_turn_handoff({ params }: Params<Wire.RunParams>) {
-  return invoke<Wire.TurnHandoff | null>("get_turn_handoff", { params });
+export async function read_shared_context({ params, ack, current }: WriteParams<Wire.ReadSharedContextParams>) {
+  if (!current() || !validRead(params, ack)) throw { code: "invalid_shared_context" };
+  const page = await handoffRead<Wire.SharedContextPage>("read_shared_context", params.target ? withPromptLanguage(params) : params, ack);
+  if (!current() || !validRead(params, ack) || !validPage(page, params)) throw { code: "invalid_result" };
+  return page;
+}
+
+export function update_shared_context(write: WriteParams<Wire.UpdateSharedContextParams>) {
+  if (!validUpdate(write.params)) throw notSubmitted;
+  return reservedWrite("update_shared_context", write);
+}
+
+export async function prepare_handoff({ params, ack, current }: WriteParams<Wire.PrepareHandoffParams>) {
+  if (!current() || !validPrepare(params, ack)) throw { code: "invalid_handoff" };
+  const instance = ack.instance_id;
+  const record = await handoffRead<Wire.PreparedHandoff>("prepare_handoff", withPromptLanguage(params), ack);
+  if (!current() || !validPrepare(params, ack) || !validPreview(record, params)
+    || (await questionDigest(record.body, maxHandoffBytes)).input_sha256 !== record.sha256
+    || !current() || ack.instance_id !== instance) throw { code: "invalid_result" };
+  return record;
+}
+
+export async function get_turn_handoff({ params, ack, current }: WriteParams<Wire.RunParams>) {
+  if (!current() || !ack.capabilities.includes("turn_handoff") || Object.keys(params).length !== 2
+    || !mediaId(params.tree_id) || !mediaId(params.run_id)) throw { code: "invalid_handoff" };
+  const { tree_id, run_id } = params;
+  const instance = ack.instance_id;
+  const record = await handoffRead<Wire.TurnHandoff | null>("get_turn_handoff", params, ack);
+  if (!current() || ack.instance_id !== instance || params.tree_id !== tree_id || params.run_id !== run_id || !ack.capabilities.includes("turn_handoff")
+    || record !== null && !validReceipt(record, ack)) throw { code: "invalid_result" };
+  return record;
 }

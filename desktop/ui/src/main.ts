@@ -1,4 +1,5 @@
 import { t, locale, localizePage } from "./i18n";
+import { showAgent, statusNames } from "./agent-mark";
 import { createComposer } from "./composer";
 import { createControlCenter } from "./control-center";
 import { createInspector } from "./inspector";
@@ -10,11 +11,12 @@ import { ThreadSession } from "./session";
 import { createSessionActions } from "./session-actions";
 import { createTaskCancel } from "./task-cancel";
 import { createTaskHistory } from "./task-history";
-import { renderTree, showState } from "./tree";
+import { renderTree } from "./tree";
 import type { BridgeError, Capability, ConnectionState, RootView, TreeEvent } from "./types";
 import { createWorkflowControls } from "./workflow-controls";
 import { createWorkflowProgress } from "./workflow-progress";
 import { createWorkflowStart } from "./workflow-start";
+import { createWorkbench } from "./workbench";
 import { createWorkspacePicker } from "./workspace-picker";
 
 localizePage();
@@ -30,11 +32,13 @@ const names: Record<Capability, string> = {
   agent_profiles_manage: t("管理恒星与行星模板", "Manage star and planet profiles"),
   agent_profiles_read: t("读取恒星与行星模板", "Read star and planet profiles"),
   agent_profiles_use: t("恒星与行星预检、恒星选用", "Check profiles and choose a star"),
+  profile_usage: t("本机所有项目的角色用量", "Local role usage across all projects"),
+  list_workflow_runs: t("当前项目的群星执行概览", "Workflow runs for the current project"),
   profile_model_candidates: t("恒星与行星首选、备用模型、推理强度与切换记录",
     "Primary and backup models, reasoning effort and model switches for stars and planets"),
   workflow_model_selection: t("选择群星系统节点和本次主模型",
     "Choose models for workflow nodes and a main model for this run"),
-  workflows_control: t("群星系统挂起决策与失租裁决", "Resolve paused workflows and lost leases"),
+  workflows_control: t("处理暂停的群星流程和中断的轮次", "Resolve paused workflows and interrupted turns"),
   workflows_manage: t("管理群星系统模板", "Manage workflow templates"),
   workflows_read: t("读取群星系统模板", "Read workflow templates"),
   workflows_run: t("新建并运行群星系统", "Create and run workflows"),
@@ -48,6 +52,8 @@ const names: Record<Capability, string> = {
   preset_models_discover: t("预置提供方模型发现", "Discover models from preset providers"),
   model_metadata_refresh: t("公共模型限额刷新", "Refresh public model limits"),
   official_cli_check: t("官方 CLI 版本检查", "Check official CLI versions"),
+  acp_local_command: t("配置本机 ACP 程序", "Configure local ACP programs"),
+  acp_inspect: t("手动检查已保存的 ACP 程序", "Inspect saved ACP programs on request"),
   official_local_auth: t("官方程序本机登录", "Use local sign-in for official programs"),
   official_models_discover: t("查询本机官方程序的模型和推理强度",
     "Query models and reasoning levels from local official programs"),
@@ -55,6 +61,7 @@ const names: Record<Capability, string> = {
   official_setup_check: t("添加模型前检查本机程序和配置",
     "Check local programs and settings before adding a model"),
   tree: t("任务树", "Task tree"),
+  shared_context: t("共享资料与交接计划", "Shared context and handoff plans"),
   root_view: t("根线程首屏", "Initial view of the root thread"),
   latest_root: t("最近根线程", "Most recent root thread"),
   list_roots: t("根线程列表", "List root threads"),
@@ -67,11 +74,13 @@ const names: Record<Capability, string> = {
   media_export: t("将生成图另存为工作区新文件", "Save a generated image as a new workspace file"),
   workspace_diff: t("只读查看项目的 Git 改动", "View project Git changes (read-only)"),
   workspace_index: t("项目与会话索引", "Project and conversation index"),
+  session_agent_status: t("会话的生效 Agent 与最近轮次状态", "Effective agent and latest turn status"),
   session_manage: t("会话管理", "Manage conversations"),
   root_history: t("根线程历史", "Root thread history"),
   task_cancel: t("取消单次子任务", "Cancel one subtask call"),
   task_history: t("任务历史与归档输入", "Task history and archived inputs"),
   turn_selection: t("轮次选择", "Turn selection"),
+  turn_steering: t("运行中发送、查看和撤回文字引导", "Send, view and withdraw guidance during a turn"),
   turn_effort: t("本轮推理强度", "Reasoning effort for this turn"),
   human_interactions: t("审批与提问", "Approvals and questions"),
   turn_handoff: t("轮次交接", "Turn handoff"),
@@ -91,18 +100,24 @@ const session = new ThreadSession(render, (tree) => {
   composer.forgetTree(tree);
   starts.forgetTree(tree);
   interactions.forgetTree(tree);
+  workbench.removed();
   if (session.selectedTree === tree && treeInput.value.trim() === tree) treeInput.value = "";
 });
 const updateLists = createNavigation(session, openWorkspace, openTree);
 const updateSessionActions = createSessionActions(session);
-const updateTaskHistory = createTaskHistory(session);
+const taskHistory = createTaskHistory(session);
 const updateTaskCancel = createTaskCancel(session);
 const media = new MediaViewer(session);
-const output = new RootOutput(session, media);
-const starts = createWorkflowStart(session, openTree);
+const starts = createWorkflowStart(session, openTree, path => openWorkspace(path, true));
 const composer = createComposer(session, starts.records, media.records);
-const interactions = createInteractions(session, media);
-const updateControlCenter = createControlCenter(session, composer, starts);
+const output = new RootOutput(session, media, composer.pinHistory);
+const inspector = createInspector(session, taskHistory.leave);
+const interactions = createInteractions(session, media, inspector);
+const workbench = createWorkbench(session, composer.watchProfile, starts, inspectRun, () => {
+  setNavigation(true);
+  editPath(true);
+}, inspector.hideDiff);
+const updateControlCenter = createControlCenter(session, composer, workbench.manageProfiles);
 const workspace = element<HTMLInputElement>("workspace");
 const treeInput = element<HTMLInputElement>("tree-input");
 const workspaceForm = element<HTMLFormElement>("workspace-form");
@@ -120,12 +135,13 @@ const byId = element<HTMLDetailsElement>("by-id");
 const emptyAction = element<HTMLButtonElement>("empty-action");
 const narrow = matchMedia("(max-width: 42rem)");
 const inspect = element<HTMLButtonElement>("inspect");
-const inspector = createInspector(session);
-const progress = createWorkflowProgress(session, createWorkflowControls(session), interactions);
+const progress = createWorkflowProgress(session, createWorkflowControls(session), interactions, workbench.follow);
 const draft = element<HTMLTextAreaElement>("draft");
 let connection: ConnectionState | undefined;
 let manualWorkspace = "";
 let previous: RootView | null = null;
+let caughtUp = false;
+let previousAgent = session.currentAgent;
 
 function setNavigation(open: boolean) {
   navigation.hidden = !open;
@@ -155,7 +171,7 @@ function focusDraft() {
   }
 }
 
-function openWorkspace(path: string) {
+function openWorkspace(path: string, fromWorkflow = false) {
   if (session.connection.status !== "connected") return;
   const before = session.generation;
   workspace.value = path;
@@ -167,13 +183,23 @@ function openWorkspace(path: string) {
   }
   editPath(false);
   treeInput.value = "";
-  focusDraft();
+  if (!fromWorkflow) focusDraft();
 }
 
 function openTree(id: string) {
+  workbench.agent();
   const before = session.generation;
   void session.openTree(id);
   if (session.generation !== before) focusDraft();
+}
+
+function inspectRun(id: string) {
+  workbench.agent();
+  if (narrow.matches) setNavigation(false);
+  if (session.selectedTree !== id || (!session.loading && !session.root)) void session.openTree(id);
+  // Selection is synchronous. Progress can still be verified independently
+  // when root_view is unavailable, including during lost lease resolution.
+  if (session.selectedTree === id) progress.open();
 }
 
 const connectionHints = new Map([
@@ -248,7 +274,7 @@ function renderNavigation() {
   if (ready && !canList && manualWorkspace !== workspace) byId.open = true;
   manualWorkspace = ready && !canList ? workspace : "";
 
-  updateLists();
+  updateLists.render();
 }
 
 function showOpenAction() {
@@ -280,6 +306,7 @@ function renderEmpty() {
     showOpenAction();
     emptyAction.onclick = () => {
       setNavigation(true);
+      workbench.agent();
       workspace.focus();
       if (workspace.value.trim() && session.connection.status === "connected") workspaceForm.requestSubmit();
     };
@@ -288,13 +315,20 @@ function renderEmpty() {
 
 function renderThread(root: RootView) {
   if (previous?.run_id !== root.run_id || previous.tree_id !== root.tree_id) {
-    element("task-run").textContent = element("current-run").textContent = shortId(root.run_id);
+    element("current-run").textContent = shortId(root.run_id);
     element("tree-id").textContent = root.tree_id;
     element("run-id").textContent = root.run_id;
   }
   message("stream", session.connection.status !== "connected" ? t("跟随已暂停", "Live updates paused")
     : session.caughtUp ? t("实时跟随任务状态", "Following task status") : session.loading || session.subscribed ? t("正在同步…", "Syncing…") : t("未订阅", "Not subscribed"));
-  showState(element("run-state"), root.state);
+  const state = element("run-state");
+  const latest = session.currentState;
+  const label = (session.caughtUp ? "" : t("上次 · ", "Last · ")) + statusNames[latest];
+  if (state.textContent !== label) {
+    state.dataset.state = latest;
+    state.textContent = label;
+  }
+  showAgent(element("active-agent"), session.currentAgent);
   if (root.selection !== previous?.selection || root.effort !== previous?.effort || root.effort_locked !== previous?.effort_locked) {
     const selection = root.selection;
     element("model").textContent = selection.model;
@@ -314,11 +348,28 @@ function renderThread(root: RootView) {
     element("permission").textContent = String(selection.effective_permission);
     element("backend").textContent = selection.backend_ref ?? t("无", "None");
   }
-  renderTree(root, previous);
+  renderTree(root, previous, session.admission, session.currentAgent);
 }
 
 function render(event?: TreeEvent) {
   const { root } = session;
+  const live = !!event && caughtUp && session.caughtUp;
+  caughtUp = session.caughtUp;
+  // A calibration can update the tree or expire a form even on a delta.
+  // Only skip unchanged controls after checking the applied projection.
+  if (live && event?.type === "driver.event" && !event.candidate && root?.state === "running"
+      && !session.workflowTree && root.run_id === previous?.run_id && root.tree_state === previous.tree_state
+      && root.pending === previous.pending && root.effort === previous.effort && root.effort_locked === previous.effort_locked
+      && session.currentAgent === previousAgent) {
+    const { type } = (event.payload as { event: { type: string } }).event;
+    if (type === "delta" || type === "thinking" || type === "tool_progress") {
+      output.render(event, true);
+      composer.followOutput();
+      previous = root;
+      return;
+    }
+  }
+  if (event) updateLists.syncSelected();
   if (!event) {
     if (connection !== session.connection) {
       connection = session.connection;
@@ -343,15 +394,17 @@ function render(event?: TreeEvent) {
   inspector.update();
   if (root) renderThread(root);
   else if (previous) renderTree(null, previous);
-  updateTaskHistory();
+  taskHistory.update();
   updateTaskCancel();
   updateSessionActions();
-  output.render(event);
-  composer.update();
-  interactions.update();
+  output.render(event, live);
+  composer.update(event);
+  interactions.update(live && event?.type === "interaction.requested");
   progress.update();
+  workbench.update(event?.type === "run.finished");
   media.update();
   previous = root;
+  previousAgent = session.currentAgent;
 }
 
 // A held key must not accept a confirmation that just replaced its trigger.
@@ -382,7 +435,7 @@ treeForm.onsubmit = (event) => {
 project.onclick = () => editPath(workspaceForm.hidden);
 element("expand").onclick = () => {
   setNavigation(true);
-  (workspaceForm.hidden ? project : workspace).focus();
+  workbench.focus();
 };
 element("collapse").onclick = collapseNavigation;
 navigation.onkeydown = (event) => {

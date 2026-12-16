@@ -35,7 +35,7 @@ function visible(text: string, code = false) {
   });
 }
 
-function previewContent(preview: DiffPreview) {
+function previewContent(preview: DiffPreview, navigation: HTMLElement) {
   if (preview.kind !== "text") {
     return element("p", {
       binary: t("二进制或非 UTF-8 内容，无法预览。", "Binary or non-UTF-8 content. Preview unavailable."),
@@ -45,14 +45,37 @@ function previewContent(preview: DiffPreview) {
   }
   const patch = element("pre");
   patch.tabIndex = 0;
-  patch.setAttribute("aria-label", t("文本差异，加号表示新增，减号表示删除", "Text diff, plus indicates additions and minus indicates deletions"));
-  const lines = visible(preview.text, true).split("\n");
-  for (const [index, line] of lines.entries()) {
-    const style = line.startsWith("+") ? "diff-add" : line.startsWith("-") ? "diff-remove"
-      : line.startsWith("@@ ") ? "diff-hunk" : "";
-    const text = line + (index + 1 < lines.length ? "\n" : "");
-    patch.append(style ? element("span", text, style) : text);
+  patch.setAttribute("aria-label", t("旧行号、新行号与差异，加号表示新增，减号表示删除",
+    "Old line, new line and diff. Plus indicates additions and minus indicates deletions."));
+  // Core supplies one file's unified hunks, starting at the first @@.
+  // Respect each new range. A no-newline marker consumes neither side.
+  let oldLine = 0;
+  let newLine = 0;
+  let added = 0;
+  let removed = 0;
+  const body = element("span", "", "diff-lines");
+  for (const line of visible(preview.text, true).replace(/\n$/, "").split("\n")) {
+    const range = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(line);
+    if (range) {
+      oldLine = Number(range[1]);
+      newLine = Number(range[2]);
+    }
+    const add = line.startsWith("+");
+    const remove = line.startsWith("-");
+    const context = line.startsWith(" ");
+    if (add) added++;
+    if (remove) removed++;
+    const row = element("span", "", add ? "diff-add" : remove ? "diff-remove" : range ? "diff-hunk" : "");
+    const gutter = element("span", "", "diff-gutter");
+    gutter.append(element("span", range ? t("旧", "Old") : context || remove ? String(oldLine++) : ""),
+      element("span", range ? t("新", "New") : context || add ? String(newLine++) : ""));
+    row.append(gutter, element("bdi", line));
+    body.append(row);
   }
+  patch.append(body);
+  const stats = element("span", "", "diff-stats");
+  stats.append(element("span", "+" + added, "diff-add"), element("span", "−" + removed, "diff-remove"));
+  navigation.prepend(stats);
   return patch;
 }
 
@@ -61,6 +84,7 @@ export function createWorkspaceDiff(session: ThreadSession) {
   const refresh = document.getElementById("diff-refresh")!;
   const status = document.getElementById("diff-status")!;
   const list = document.getElementById("diff-list")!;
+  const selection = document.getElementById("chat-diff-selection")!;
   let ownsView: (() => boolean) | undefined;
   let request = 0;
 
@@ -79,6 +103,7 @@ export function createWorkspaceDiff(session: ThreadSession) {
     ownsView = undefined;
     request++;
     status.textContent = "";
+    selection.replaceChildren();
     list.replaceChildren();
   }
 
@@ -93,6 +118,7 @@ export function createWorkspaceDiff(session: ThreadSession) {
   }
 
   function toggle(button: HTMLButtonElement, choice: Choice) {
+    selection.replaceChildren();
     const expanded = list.querySelector("button[aria-expanded=true]");
     expanded?.setAttribute("aria-expanded", "false");
     list.querySelector(".diff-preview")?.remove();
@@ -104,12 +130,14 @@ export function createWorkspaceDiff(session: ThreadSession) {
     loading.setAttribute("role", "status");
     button.setAttribute("aria-expanded", "true");
     button.after(loading);
+    button.scrollIntoView({ block: "nearest" });
     void read(choice);
   }
 
-  function tracked(group: Group, entry: DiffEntry, preview?: DiffPreview) {
+  function tracked(group: Group, entry: DiffEntry, title: string) {
     const row = element("li");
     const label = element("span", statusNames[entry.status], "diff-label");
+    label.dataset.status = entry.status;
     const name = element("bdi", visible(entry.path));
     const id = entry.entry_id;
     if (!id) {
@@ -120,16 +148,43 @@ export function createWorkspaceDiff(session: ThreadSession) {
     }
     const button = element("button", "", "quiet diff-file");
     button.dataset.entry = id;
+    button.dataset.group = title;
     button.append(label, name);
-    button.setAttribute("aria-expanded", String(preview?.entry_id === id));
+    button.setAttribute("aria-label", [title, label.textContent, name.textContent].join(" · "));
+    button.setAttribute("aria-expanded", "false");
     button.onclick = () => toggle(button, { group, path: entry.path, id });
     row.append(button);
-    if (preview?.entry_id === id) {
-      const content = previewContent(preview);
-      content.classList.add("diff-preview");
-      row.append(content);
-    }
     return row;
+  }
+
+  function previewFile(preview: DiffPreview) {
+    // The fresh list determines both neighbours. Even identical paths in
+    // different groups have separate opaque entry IDs.
+    const buttons = Array.from(list.querySelectorAll<HTMLButtonElement>("button[data-entry]"));
+    const index = buttons.findIndex(item => item.dataset.entry === preview.entry_id);
+    const selected = buttons[index];
+    const box = element("div", "", "diff-preview");
+    const navigation = element("div", "", "diff-nav");
+    const step = (label: string, target: HTMLButtonElement | undefined) => {
+      const button = element("button", label, "quiet");
+      button.type = "button";
+      button.disabled = !target;
+      if (target) button.onclick = () => {
+        target.focus({ preventScroll: true });
+        target.click();
+      };
+      return button;
+    };
+    navigation.append(element("span", selected.dataset.group, "diff-group"), step(t("上个文件", "Previous file"), buttons[index - 1]),
+      step(t("下个文件", "Next file"), buttons[index + 1]));
+    box.append(navigation, previewContent(preview, navigation));
+    selected.setAttribute("aria-expanded", "true");
+    selected.after(box);
+    const file = element("bdi", selected.dataset.group + " · " + selected.querySelector("bdi")!.textContent);
+    file.title = file.textContent!;
+    selection.append(file);
+    const stats = navigation.querySelector(".diff-stats");
+    if (stats) selection.append(stats.cloneNode(true));
   }
 
   function display(page: WorkspaceDiffPage) {
@@ -146,7 +201,7 @@ export function createWorkspaceDiff(session: ThreadSession) {
         const heading = element("h3", title + " · " + items.length);
         heading.append(element("span", scope));
         const files = element("ul");
-        for (const entry of items) files.append(tracked(group, entry, page.preview));
+        for (const entry of items) files.append(tracked(group, entry, title));
         contents.append(heading, files);
       }
       const files = element("ul");
@@ -156,10 +211,13 @@ export function createWorkspaceDiff(session: ThreadSession) {
     // A preview comes with a fresh list. Restore only focus still inside the old list.
     const focused = list.querySelector<HTMLButtonElement>("button:focus")?.dataset.entry;
     list.replaceChildren(contents);
+    if (page.preview) previewFile(page.preview);
     if (focused) {
-      const next = Array.from(list.querySelectorAll("button")).find(button => button.dataset.entry === focused);
-      (next ?? refresh).focus();
-      if (next && page.preview?.entry_id === focused) next.nextElementSibling!.scrollIntoView({ block: "nearest" });
+      const next = Array.from(list.querySelectorAll<HTMLButtonElement>("button[data-entry]")).find(button => button.dataset.entry === focused);
+      const target = next ?? refresh;
+      target.focus({ preventScroll: true });
+      const selected = next && page.preview?.entry_id === focused;
+      (selected ? target.parentElement! : target).scrollIntoView({ block: "nearest" });
     }
   }
 
@@ -169,6 +227,7 @@ export function createWorkspaceDiff(session: ThreadSession) {
     const ticket = ++request;
     const valid = () => ticket === request && current();
     if (!choice) {
+      selection.replaceChildren();
       list.replaceChildren();
       status.className = "";
       status.textContent = t("正在读取项目改动…", "Loading project changes…");
@@ -184,6 +243,7 @@ export function createWorkspaceDiff(session: ThreadSession) {
     } catch (error) {
       if (!valid()) return;
       if (list.contains(document.activeElement)) refresh.focus();
+      selection.replaceChildren();
       list.replaceChildren();
       status.className = "diff-error";
       status.textContent = errors.get((error as BridgeError | null)?.code ?? "") ?? t("无法读取项目改动，请稍后刷新。", "Could not load project changes. Refresh later.");

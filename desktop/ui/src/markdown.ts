@@ -57,6 +57,54 @@ function block(text: string) {
   return line;
 }
 
+// Scan the same code spans as inline(). Escaped pipes are cell content,
+// including inside code. Skip optional outer pipes, but keep empty cells.
+function pipeCells(value: string) {
+  if (!value.includes("|")) return;
+  const text = value.trim();
+  const cells: string[] = [];
+  const scan = /\\.|\x60+|\|/g;
+  let start = text.startsWith("|") ? 1 : 0;
+  scan.lastIndex = start;
+  for (let hit; (hit = scan.exec(text));) {
+    const token = hit[0];
+    if (token[0] === "\x60") {
+      const end = text.indexOf(token, scan.lastIndex);
+      if (end > scan.lastIndex) scan.lastIndex = end + token.length;
+    } else if (token === "|") {
+      cells.push(text.slice(start, hit.index).trim());
+      start = scan.lastIndex;
+    }
+  }
+  if (!start) return;
+  if (start < text.length) cells.push(text.slice(start).trim());
+  return cells;
+}
+
+function tableRow(cells: string[], align: string[], source?: HTMLElement) {
+  const row = element("tr");
+  cells.forEach((text, index) => {
+    const cell = element(source ? "td" : "th");
+    if (!source) cell.scope = "col";
+    cell.style.textAlign = align[index];
+    // The first cell retains the existing source node for scroll anchors.
+    const content = !index && source ? source : cell;
+    if (content === source) cell.append(content);
+    inline(content, text.replace(/\\\|/g, "|"));
+    row.append(cell);
+  });
+  return row;
+}
+
+// Preserve selection in a growing plain line or code span. A delimiter can
+// change the meaning of earlier characters and still goes through the parser.
+function extendText(host: Element, text: string) {
+  const node = host.firstChild;
+  if (!(node instanceof Text) || node.nextSibling || !text.startsWith(node.data)) return false;
+  if (node.length < text.length) node.appendData(text.slice(node.length));
+  return true;
+}
+
 // Keep a stable source anchor per line. Only the unfinished line is reparsed
 // as deltas arrive. A closing fence is meaningful only on a line of its own.
 export class MarkdownReply {
@@ -65,9 +113,48 @@ export class MarkdownReply {
   private line?: HTMLElement;
   private fence = "";
   private code?: HTMLElement;
+  private header?: { line: HTMLElement; value: string; cells: string[]; key: string };
+  private table?: { rows: HTMLTableSectionElement; align: string[] };
   private sequence = "";
   private offset = 0;
   private blocks = 0;
+
+  private prose(line: HTMLElement, value: string, complete: boolean, seq: string) {
+    const paragraph = line.firstElementChild;
+    if (!this.header && !this.table && paragraph?.tagName === "P"
+        && !/[|\\*_`~\[]/.test(value) && !/^\s*(?:[#>+-]|\d{1,9}[.)])/.test(value)
+        && extendText(paragraph, value)) return;
+    const cells = pipeCells(value);
+    const header = this.header;
+    if (complete) delete this.header;
+    line.replaceChildren();
+    if (this.table && cells && cells.length === this.table.align.length) {
+      this.table.rows.append(tableRow(cells, this.table.align, line));
+      return;
+    }
+    if (complete) delete this.table;
+    if (header && cells && cells.length === header.cells.length && cells.every(cell => /^:?-+:?$/.test(cell))) {
+      const align = cells.map(cell => cell.endsWith(":") ? cell.startsWith(":") ? "center" : "right" : "left");
+      const view = element("div", "", "md-table");
+      view.tabIndex = 0;
+      view.dataset.anchor = header.key;
+      view.setAttribute("role", "region");
+      view.setAttribute("aria-label", t("表格，可横向滚动", "Table, horizontally scrollable"));
+      const table = element("table");
+      table.createTHead().append(tableRow(header.cells, align));
+      const rows = table.createTBody();
+      view.append(line, table);
+      header.line.replaceChildren(view);
+      if (complete) this.table = { rows, align };
+      return;
+    }
+    if (!value.trim()) return;
+    const content = block(value);
+    line.append(content);
+    if (complete && cells?.length && content.tagName === "P") {
+      this.header = { line, value, cells, key: seq + "-table-" + this.blocks++ };
+    }
+  }
 
   append(seq: string, text: string) {
     const start = this.sequence === seq ? this.offset : 0;
@@ -87,10 +174,19 @@ export class MarkdownReply {
       }
       const line = this.line;
       first ??= line;
+      // A delta can extend a previously valid separator or data row. Undo
+      // only its provisional layout before interpreting the longer line.
+      if (!this.code && line.parentElement !== this.body) {
+        const row = line.closest("tr");
+        this.body.append(line);
+        if (row) row.remove();
+        else this.header!.line.replaceChildren(block(this.header!.value));
+      }
       const marker = /^ {0,3}(\x60{3,}|~{3,})(.*)$/.exec(value);
       if (this.code) {
         const closing = marker && marker[1].startsWith(this.fence) && !marker[2].trim();
-        line.textContent = closing ? "" : value + (complete ? "\n" : "");
+        const source = closing ? "" : value + (complete ? "\n" : "");
+        if (!extendText(line, source)) line.textContent = source;
         if (closing && complete) delete this.code;
       } else if (marker && (marker[1][0] !== "\x60" || !marker[2].includes("\x60"))) {
         const pre = element("pre");
@@ -102,13 +198,13 @@ export class MarkdownReply {
         pre.append(code);
         line.replaceChildren(pre);
         if (complete) {
+          delete this.table;
+          delete this.header;
           this.blocks++;
           this.fence = marker[1];
           this.code = code;
         }
-      } else if (value.trim()) {
-        line.replaceChildren(block(value));
-      } else line.replaceChildren();
+      } else this.prose(line, value, complete, seq);
       if (!complete) break;
       delete this.line;
       this.pending = "";

@@ -1,6 +1,7 @@
 import { answer_approval, answer_question, get_interaction } from "./bridge";
 import { t, locale } from "./i18n";
 import { resizePending } from "./output";
+import { reveal } from "./motion";
 import { gateMedia } from "./media-gate";
 import { videoMime } from "./types";
 import type { MediaViewer } from "./media-view";
@@ -167,7 +168,7 @@ interface Card {
   error?: string;
 }
 
-export function createInteractions(session: ThreadSession, viewer: MediaViewer) {
+export function createInteractions(session: ThreadSession, viewer: MediaViewer, inspector: { reviewButton(): HTMLButtonElement | undefined }) {
   const panel = document.getElementById("pending-view")!;
   const banner = document.getElementById("pending")!;
   const trigger = document.querySelector<HTMLButtonElement>("#inspect-pending")!;
@@ -408,7 +409,12 @@ export function createInteractions(session: ThreadSession, viewer: MediaViewer) 
         delete card.query;
         card.detail = detail;
         card.status.textContent = "";
-        card.body.prepend(fields(detail, response => void submit(card, detail, response), state));
+        const form = fields(detail, response => void submit(card, detail, response), state);
+        if (detail.kind === "approval") {
+          const review = inspector.reviewButton();
+          if (review) form.querySelector(".interaction-content")!.append(review);
+        }
+        card.body.prepend(form);
         syncImages(card);
         refresh(card);
         return card.body.hidden ? undefined : card.row;
@@ -436,8 +442,10 @@ export function createInteractions(session: ThreadSession, viewer: MediaViewer) 
 
   function expand(card: Card) {
     if (!current(card)) return;
+    const collapsed = card.state.collapsed;
     card.state.collapsed = false;
     refresh(card);
+    if (collapsed) reveal(card.body, "message");
     card.toggle.focus({ preventScroll: true });
     card.row.scrollIntoView({ block: card.row.offsetHeight > output.clientHeight ? "start" : "nearest" });
   }
@@ -562,7 +570,7 @@ export function createInteractions(session: ThreadSession, viewer: MediaViewer) 
     hint.textContent = readOnly;
   }
 
-  function update() {
+  function update(liveRequest = false) {
     const { root, connection } = session;
     const nextInstance = connection.status === "connected" ? connection.negotiated.instance_id : instance;
     const reason = readOnlyReason();
@@ -599,6 +607,7 @@ export function createInteractions(session: ThreadSession, viewer: MediaViewer) 
           states.set(key, state);
           if (!cards.has(key) && !state.retired) {
             const card = add(item, key, state);
+            if (liveRequest && !reset && !reason) reveal(card.row, "message");
             first ??= card.row;
           }
         }

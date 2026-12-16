@@ -1,6 +1,8 @@
 import { t, locale } from "./i18n";
 import { history_input_read } from "./bridge";
 import type { RunStart } from "./history";
+import { markGuidance, recordedSteer, steerText } from "./steer-card";
+import { supportsSteering } from "./types";
 import type { ConnectionState, HistoryInputReadParams, RootHistoryRecord, RootViewParams, Sequence } from "./types";
 
 const encoder = new TextEncoder();
@@ -54,7 +56,16 @@ export class InputMessages {
     }
   }
 
-  render(row: RunStart) {
+  render(row: RunStart | Extract<RootHistoryRecord, { type: "steer.applied" }>) {
+    if (row.type === "steer.applied") {
+      return markGuidance(message(steerText(row.input), !recordedSteer(row.input)), row.seq, false);
+    }
+    const content = this.content(row);
+    return row.steered && this.connection.status === "connected" && supportsSteering(this.connection.negotiated)
+      ? markGuidance(content, row.seq, true) : content;
+  }
+
+  private content(row: RunStart) {
     const { input, run_id, seq } = row;
     if (!input) return message(this.failed.has(row) ? t("用户输入读取失败", "Could not load user input") : t("正在读取用户输入…", "Loading user input…"), true);
     if (input.state !== "recorded") {

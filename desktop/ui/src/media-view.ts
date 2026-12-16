@@ -1,6 +1,7 @@
 import { t, locale } from "./i18n";
 import { media_export, media_read, type WriteGuard } from "./bridge";
 import { uncertainWrites } from "./media-input";
+import { pathButton } from "./path-picker";
 import type { ThreadSession } from "./session";
 import { element } from "./turn";
 import { supportsVideoInput, videoMime, type BridgeError, type MediaRef, type Negotiated } from "./types";
@@ -108,6 +109,23 @@ function relativeName(path: string) {
     && !/^(con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³]) *(?:\.|$)/i.test(part));
 }
 
+function pathKey(path: string) {
+  return path.replaceAll("\\", "/").toLowerCase();
+}
+
+function projectFile(workspace: string, selected: string) {
+  // Check the absolute path before removing separators. A drive root needs
+  // its slash, while a UNC share root can arrive with or without one.
+  const root = workspace.replaceAll("\\", "/");
+  if (!/^(?:[a-z]:\/|\/\/[^/?.][^/]*\/[^/]+(?:\/|$))/i.test(root)) return;
+  const parts = selected.split(/[\\/]/);
+  const base = root.replace(/\/+$/, "").split("/");
+  if (parts.length <= base.length || !base.every((part, i) =>
+    part !== "." && part !== ".." && part.toLowerCase() === parts[i].toLowerCase())) return;
+  const relative = parts.slice(base.length).join("/");
+  return relativeName(relative) && /\.webp$/i.test(relative) ? relative : undefined;
+}
+
 interface ExportRecord {
   workspace: string;
   ref: MediaRef;
@@ -185,7 +203,11 @@ export class MediaViewer {
     dialog.append(header, body);
     const current = () => dialog.open && this.active?.dialog === dialog && valid();
     const dismiss = () => {
+      if (this.active?.dialog === dialog) delete this.active;
       releaseVideo(body);
+      const canvas = body.querySelector("canvas");
+      if (canvas) canvas.width = canvas.height = 0;
+      body.replaceChildren();
       dialog.close();
     };
     close.onclick = dismiss;
@@ -195,10 +217,7 @@ export class MediaViewer {
     };
     this.active = { dialog, current, close: dismiss };
     dialog.onclose = () => {
-      releaseVideo(body);
       if (this.active?.dialog === dialog) delete this.active;
-      const canvas = dialog.querySelector("canvas");
-      if (canvas) canvas.width = canvas.height = 0;
       dialog.remove();
       if (document.activeElement === document.body) {
         document.getElementById("output-scroll")!.focus({ preventScroll: true });
@@ -231,12 +250,13 @@ export class MediaViewer {
       body.append(element("p", info), element("code", "SHA-256 " + ref.sha256));
       void preview(body, workspace, ref, { ack, current });
     };
-    if (generated && !video && ack.capabilities.includes("media_export")) {
+    if (generated && ref.mime === "image/webp" && ack.capabilities.includes("media_export")) {
       const save = element("button", t("另存…", "Save as…"), "quiet");
       save.setAttribute("aria-haspopup", "dialog");
-      save.onclick = () => {
-        if (!valid()) return;
-        const { body, current } = this.open(t("另存生成图", "Save generated image"), valid);
+      const canExport = () => valid() && ack.capabilities.includes("media_export");
+      save.onclick = event => {
+        if (!event.isTrusted || event.detail > 1 || !canExport()) return;
+        const { body, current } = this.open(t("另存生成图", "Save generated image"), canExport);
         body.append(element("p", info), element("code", "SHA-256 " + ref.sha256));
         this.destination(body, workspace, ref, { ack, current });
       };
@@ -248,6 +268,7 @@ export class MediaViewer {
   private destination(body: HTMLElement, workspace: string, ref: MediaRef, guard: WriteGuard) {
     const label = element("label", t("相对新文件名", "New relative file path"));
     const input = element("input");
+    input.value = "starscode-" + Math.floor(Date.now() / 1000) + ".webp";
     input.placeholder = t("例如 images/result.webp", "e.g. images/result.webp");
     input.autocomplete = "off";
     input.spellcheck = false;
@@ -255,27 +276,42 @@ export class MediaViewer {
     const confirm = element("button", t("确认新建文件", "Confirm new file"), "primary");
     const status = element("p");
     status.setAttribute("role", "status");
-    body.append(element("p", t("工作区\n", "Workspace\n") + workspace), element("p", t("只在已有目录新建文件，保留原始格式，不覆盖同名文件。",
-      "Creates a file in an existing folder, preserving the original format. Existing files are never overwritten.")),
-      label, status, confirm);
+    const choose = pathButton(input, "image_export", () => guard.current() ? guard.ack : undefined, path => {
+      const relative = path && projectFile(workspace, path);
+      if (!relative) {
+        confirm.disabled = true;
+        status.textContent = path ? t("请选择当前项目内的新 WebP 文件。", "Choose a new WebP file inside this project.")
+          : t("无法选择目标，请在已有目录中使用新的 .webp 文件名，或手动输入相对路径。",
+            "Couldn’t select a destination. Choose a new .webp name in an existing folder or enter a relative path.");
+        return;
+      }
+      input.value = relative;
+      validate();
+      input.focus();
+    });
+    body.append(element("p", t("工作区\n", "Workspace\n") + workspace), element("p", t("在当前项目的已有目录中选择新文件或填写相对路径。确认后才新建 WebP 文件，不覆盖同名文件。",
+      "Choose a new file in an existing project folder or enter a relative path. Confirmation creates a WebP file. Existing files are never overwritten.")),
+      choose, label, status, confirm);
     const blocked = () => [...this.exports].find(record =>
       (record.status === "pending" || record.status === "unknown") &&
       ((record.ref.tree_id === ref.tree_id && record.ref.media_id === ref.media_id)
-        || (record.ref.workspace_key === ref.workspace_key && record.path === input.value)));
+        || (record.ref.workspace_key === ref.workspace_key && pathKey(record.path) === pathKey(input.value))));
     const validate = () => {
       const lock = blocked();
+      choose.disabled = input.readOnly = !!lock && lock.ref.tree_id === ref.tree_id && lock.ref.media_id === ref.media_id;
       confirm.disabled = !!lock || !relativeName(input.value);
       status.textContent = lock ? describe(lock) : confirm.disabled && input.value ? t("请核对相对路径，不能越出工作区、使用设备名或私有目录。",
         "Check the relative path. Stay inside the workspace and avoid device names and private folders.") : "";
     };
     input.oninput = validate;
     validate();
-    confirm.onclick = async () => {
-      if (confirm.disabled || !guard.current() || blocked() || !relativeName(input.value)) return;
+    confirm.onclick = async event => {
+      if (!event.isTrusted || event.detail > 1 || confirm.disabled || choose.hasAttribute("aria-busy")
+        || !guard.current() || blocked() || !relativeName(input.value)) return;
       const path = input.value;
       const record: ExportRecord = { workspace, ref, path, status: "pending", message: t("正在等待另存回执…", "Waiting for save receipt…") };
       this.exports.add(record);
-      input.readOnly = confirm.disabled = true;
+      choose.disabled = input.readOnly = confirm.disabled = true;
       status.textContent = record.message;
       this.update();
       try {
@@ -299,10 +335,11 @@ export class MediaViewer {
       if (!guard.current()) return;
       status.textContent = record.message;
       if (record.status === "rejected") {
-        input.readOnly = false;
+        choose.disabled = input.readOnly = false;
         input.focus();
       } else body.focus();
     };
-    input.focus();
+    if (choose.disabled) body.focus();
+    else choose.focus();
   }
 }

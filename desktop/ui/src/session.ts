@@ -3,13 +3,16 @@ import { Channel, isTauri } from "@tauri-apps/api/core";
 import {
   connection_state, list_roots, list_sessions, list_workspaces, root_view, subscribe_applied, subscribe_open, unsubscribe,
 } from "./bridge";
-import { ThreadProjection } from "./projection";
+import { driverAgent, type Agent } from "./agent-mark";
+import { ThreadProjection, type ProjectedRoot } from "./projection";
+import { supportsSessionStatus, supportsSteering, validSessionStatus } from "./types";
 import type {
   BridgeError, ConnectionState, DeleteRootParams, RequestId, RootSummary, RootView, RootViewParams, Sequence, SessionSummary,
-  SubscriptionFrame, TreeEvent, WorkspaceSummary,
+  SessionState, SubscriptionFrame, TreeEvent, WorkspaceSummary,
 } from "./types";
 
 export type SessionEntry = SessionSummary | RootSummary;
+type VerifiedStatus = { head_seq: Sequence; agent: Agent; state: SessionState };
 
 export interface SessionTarget extends RootViewParams {
   connection: Extract<ConnectionState, { status: "connected" }>;
@@ -35,6 +38,7 @@ export class NavigationList<T extends { updated_at: string }> {
   next = "";
   truncated = false;
   partial = false;
+  stale = false;
   busy = false;
   failed: false | "refresh" | "more" = false;
   request = 0;
@@ -76,8 +80,11 @@ export class ThreadSession {
   private observer?: Channel<ConnectionState>;
   private instance = "";
   private effortAccess = false;
+  private steeringAccess = false;
   private candidateAccess = false;
   private candidateHistory = false;
+  private statusAccess = false;
+  private readonly verified = new Map<string, VerifiedStatus>();
   private tree = "";
   private opening = false;
   private following = false;
@@ -100,6 +107,7 @@ export class ThreadSession {
     return this.connection.status === "connected" && this.connection.negotiated.capabilities.includes("list_roots");
   }
   get subscribed(): boolean { return this.connection.status === "connected" && this.following; }
+  get steeringGranted(): boolean { return this.steeringAccess; }
   get selectedTree(): string { return this.tree; }
   get workflowTree(): boolean { return this.workflowTrees.has(this.tree); }
   get deleteBlocked(): boolean { return this.deleting.has(this.tree); }
@@ -115,8 +123,47 @@ export class ThreadSession {
       .filter(Boolean).join("\n");
   }
   private set notice(value: string) { this.message = value; }
-  get root(): RootView | null { return this.projection?.view ?? null; }
+  get root(): ProjectedRoot | null { return this.projection?.view ?? null; }
   get admission(): ReadonlyMap<string, Sequence> { return this.projection?.admission ?? new Map(); }
+
+  get currentAgent(): Agent {
+    const projection = this.projection;
+    if (!projection) return "unknown";
+    const { tree_id, selection, head_seq } = projection.view;
+    // A page can identify an ACP profile only within this observed binding.
+    const row = this.sessions?.items.get(tree_id);
+    const profile = this.statusAccess && row && "agent" in row && BigInt(row.head_seq) >= BigInt(projection.bindingHead)
+      && BigInt(row.head_seq) <= BigInt(head_seq) ? row.agent : undefined;
+    return driverAgent(selection.driver, this.statusAccess ? profile ?? projection.acpProfile : undefined);
+  }
+
+  get currentState(): SessionState {
+    const root = this.root;
+    return root?.state === "running" && root.pending.length ? "waiting" : root?.state ?? "unknown";
+  }
+
+  // The workflow graph can retain an older attempt of the same task.
+  callAgent(tree: string, run?: string, task?: string, admission?: Sequence) {
+    const root = this.root;
+    if (!root || root.tree_id !== tree || root.run_id !== run || !task || !admission) return;
+    if (task === tree) return root.start_seq === admission ? this.currentAgent : undefined;
+    const driver = root.taskDrivers?.get(task);
+    const seq = this.admission.get(task) ?? root.candidates?.get(task)?.admission_seq;
+    if (driver && seq === admission) return driverAgent(driver);
+  }
+
+  statusFor(tree: string): VerifiedStatus | undefined {
+    const row = this.sessions?.items.get(tree);
+    let status = this.verified.get(tree);
+    if (row && "agent" in row && row.agent && row.state && (!status || BigInt(row.head_seq) >= BigInt(status.head_seq))) {
+      status = { head_seq: row.head_seq, agent: row.agent, state: row.state };
+    }
+    const root = this.root;
+    if (root?.tree_id === tree && (!status || BigInt(root.head_seq) >= BigInt(status.head_seq))) {
+      return { head_seq: root.head_seq, agent: this.currentAgent, state: this.currentState };
+    }
+    return status;
+  }
 
   // Only a start receipt or a verified workflow view establishes ownership.
   // Tree IDs survive supervisor turns, reconnects and workspace path aliases.
@@ -156,6 +203,7 @@ export class ThreadSession {
     this.deleting.delete(tree_id);
     this.removed.add(tree_id);
     this.workflowTrees.delete(tree_id);
+    this.verified.delete(tree_id);
     this.onRemove(tree_id);
     const listed = this.sessions?.items.has(tree_id);
     if (listed && this.sessions) {
@@ -202,7 +250,11 @@ export class ThreadSession {
     this.connection = state;
     if (state.status !== "connected") {
       this.projects = null;
-      this.sessions = null;
+      if (this.sessions) {
+        this.sessions.request++;
+        this.sessions.busy = false;
+        this.sessions.stale = true;
+      }
       if (!this.stream && this.opening) this.reset(this.tree);
       this.onChange();
       return;
@@ -215,12 +267,21 @@ export class ThreadSession {
     // A different projection cannot resume the old live tail or accept its
     // outstanding history reads, even when the Core instance has not changed.
     const effort = capabilities.includes("turn_effort");
-    const projectionChanged = candidates !== this.candidateAccess || history !== this.candidateHistory || effort !== this.effortAccess;
+    const steering = supportsSteering(state.negotiated);
+    const status = supportsSessionStatus(state.negotiated);
+    const statusChanged = status !== this.statusAccess;
+    this.statusAccess = status;
+    const projectionChanged = candidates !== this.candidateAccess || history !== this.candidateHistory
+      || effort !== this.effortAccess || steering !== this.steeringAccess;
+    this.steeringAccess = steering;
     this.effortAccess = effort;
     this.candidateAccess = candidates;
     this.candidateHistory = history;
     if (changed || !this.hasIndex) this.projects = null;
-    if (changed || !(this.sessions?.recent ? this.hasRecent : this.hasIndex)) this.sessions = null;
+    if (changed || statusChanged || !(this.sessions?.recent ? this.hasRecent : this.hasIndex)) {
+      this.sessions = null;
+      this.verified.clear();
+    }
     if (changed || projectionChanged || (!this.stream && !this.opening)) {
       if (this.tree) void this.open(this.tree, "");
       else if (changed) this.reset();
@@ -238,6 +299,7 @@ export class ThreadSession {
     this.reset();
     this.workspace = path;
     this.sessions = null;
+    this.verified.clear();
     void this.loadSessions();
   }
 
@@ -263,13 +325,16 @@ export class ThreadSession {
     }
     if (!this.sessions || this.sessions.recent !== recent) this.sessions = new NavigationList<SessionEntry>(recent);
     const list = this.sessions;
-    return this.loadList(list, more, () => this.sessions === list, async (after) => {
+    const owner = this.connection;
+    const status = this.statusAccess;
+    return this.loadList(list, more, () => this.sessions === list && this.connection === owner, async (after) => {
       if (recent) {
         const page = await list_roots({ params: { workspace } });
         return { ...page, rows: page.roots, next: undefined };
       }
       const params = after ? { workspace, after_id: after } : { workspace };
       const page = await list_sessions({ params });
+      if (!page.sessions.every(row => validSessionStatus(row, status))) throw { code: "protocol_error" };
       return { ...page, rows: page.sessions, next: page.next_after_id };
     });
   }
@@ -295,7 +360,9 @@ export class ThreadSession {
         if (!current() || list.request !== request) return;
         for (const row of page.rows) {
           through = "workspace_key" in row ? row.workspace_key : "tree_id" in row ? row.tree_id : row.root_id;
-          items.set(through, row);
+          const prior = list.items.get(through);
+          items.set(through, prior && "head_seq" in prior && "head_seq" in row
+            && BigInt(prior.head_seq) > BigInt(row.head_seq) ? prior : row);
         }
         partial ||= page.partial;
         after = page.truncated ? page.next ?? "" : "";
@@ -308,6 +375,7 @@ export class ThreadSession {
           return x === y ? a.localeCompare(b) : x > y ? -1 : 1;
         }));
         list.through = through;
+        if (!more) list.stale = false;
         list.partial = partial;
         list.truncated = page.truncated;
         list.next = after;
@@ -316,6 +384,7 @@ export class ThreadSession {
     } catch {
       if (!current() || list.request !== request) return;
       list.failed = more ? "more" : "refresh";
+      if (!more) list.stale = true;
     }
     list.busy = false;
     this.onChange();
@@ -470,6 +539,9 @@ export class ThreadSession {
   }
 
   private reset(tree = "", recovering = true) {
+    if (this.statusAccess && this.root && this.sessions && !this.sessions.recent && !this.isRemoved(this.tree)) {
+      this.verified.set(this.tree, this.statusFor(this.tree)!);
+    }
     this.lastRun = tree && recovering ? this.root?.run_id ?? this.lastRun : "";
     this.generation++;
     if (this.stream?.logical) retire(this.stream.logical);
@@ -492,6 +564,7 @@ export class ThreadSession {
     this.reset();
     this.projects = null;
     this.sessions = null;
+    this.verified.clear();
     this.connection = { status: "closed" };
     this.onChange();
   }

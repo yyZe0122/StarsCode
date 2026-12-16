@@ -1,7 +1,7 @@
 import { t } from "./i18n";
 import { followsCandidate } from "./candidate-notice";
 import type {
-  CandidateNotice, HandoffSelection, LineageEntry, Pending, RootView, RunState, Sequence, TreeEvent,
+  CandidateNotice, HandoffImport, HandoffSelection, LineageEntry, Pending, RootView, RunState, Sequence, TreeEvent,
 } from "./types";
 
 // The bridge validates the envelope. Only these fields of the raw Core records
@@ -11,7 +11,8 @@ interface RecordData extends Pending {
   parent_task_id: string;
   state: string;
   selection: HandoffSelection;
-  handoff?: { source: { selection: HandoffSelection } };
+  acp_profile?: { name: string; version: string };
+  handoff?: { source: { selection: HandoffSelection }; confirmation_sha256: string };
   children: unknown[];
   lineage: LineageEntry[];
   event: { type: string; task_id?: string; state: string };
@@ -29,8 +30,13 @@ function terminal(state: string): state is Exclude<RunState, "running"> {
 // A committed request closes the branch for further cancellation, but does
 // not change any task's state. The initial root view has no such information.
 export interface ProjectedRoot extends RootView {
+  handoffConfirmation?: string;
+  // The private event proves a product exists. Only a matching read supplies its metadata.
+  handoffProduct?: true | HandoffImport;
   cancelRequests?: ReadonlySet<string>;
   candidates?: ReadonlyMap<string, CandidateNotice>;
+  taskDrivers?: ReadonlyMap<string, string>;
+  failedBeforeStart?: ReadonlySet<string>;
 }
 
 export class ThreadProjection {
@@ -38,11 +44,15 @@ export class ThreadProjection {
   private readonly cancelled = new Set<string>();
   private readonly batches = new Map<string, Set<string>>();
   private target?: HandoffSelection;
+  private targetProfile: string | undefined;
+  acpProfile: string | undefined;
   private ahead: RootView | null = null;
   private readonly initialHead: Sequence;
+  bindingHead: Sequence;
 
   constructor(public view: ProjectedRoot) {
     this.initialHead = view.head_seq;
+    this.bindingHead = view.head_seq;
     this.admission.set(view.tree_id, view.start_seq);
   }
 
@@ -86,6 +96,19 @@ export class ThreadProjection {
   }
 
   apply(event: TreeEvent, check?: RootView) {
+    if (event.type === "run.started") {
+      const row = event.payload as RecordData;
+      const h = row.handoff;
+      if ("import" in row || h && (typeof h.confirmation_sha256 !== "string" || !/^[0-9a-f]{64}$/.test(h.confirmation_sha256)
+        || Object.keys(h).some(key => !["source", "base_seq", "bytes", "sha256", "confirmation_sha256"].includes(key)))) {
+        throw new Error(t("交接起始记录无效。", "Invalid handoff start record."));
+      }
+    }
+    if (["context.changed", "backend.progress", "context.recall", "context.received", "handoff.compacted"].includes(event.type)
+      && (!event.payload || typeof event.payload !== "object" || Array.isArray(event.payload)
+        || Object.keys(event.payload).length || event.candidate)) {
+      throw new Error(t("资料或进度事件格式无效。", "Invalid context or progress event."));
+    }
     if (check) {
       const starting = event.type === "run.started";
       if (check.tree_id !== this.view.tree_id || check.run_id !== (starting ? (event.payload as RecordData).run_id : this.view.run_id)
@@ -94,6 +117,9 @@ export class ThreadProjection {
       this.ahead = check;
     }
     this.view = { ...this.view, head_seq: event.seq };
+    if (event.type === "handoff.compacted" && this.view.handoff_state === "pending") {
+      this.view.handoffProduct ??= true;
+    }
     if (projected.has(event.type)) {
       const row = event.payload as RecordData;
       this.project(event, row);
@@ -117,6 +143,14 @@ export class ThreadProjection {
     else delete this.view.effort;
     if (view.effort_locked !== undefined) this.view.effort_locked = view.effort_locked;
     else delete this.view.effort_locked;
+  }
+
+  private taskDriver(id: string, driver?: string) {
+    if (this.view.taskDrivers?.get(id) === driver) return;
+    const drivers = new Map(this.view.taskDrivers);
+    if (driver) drivers.set(id, driver);
+    else drivers.delete(id);
+    this.view.taskDrivers = drivers;
   }
 
   private candidate(event: TreeEvent, row: RecordData) {
@@ -159,12 +193,17 @@ export class ThreadProjection {
       this.admission.set(root.tree_id, event.seq);
       this.cancelled.clear();
       this.batches.clear();
+      const profile = row.selection.driver === "acp" && row.acp_profile?.version ? row.acp_profile.name : undefined;
       if (row.handoff) {
+        this.view.handoffConfirmation = row.handoff.confirmation_sha256;
         this.target = row.selection;
+        this.targetProfile = profile;
         this.view.selection = row.handoff.source.selection;
         this.view.handoff_state = "pending";
         this.syncEffort(root);
       } else {
+        this.bindingHead = event.seq;
+        this.acpProfile = profile;
         if (this.ahead && this.ahead.selection.model === row.selection.model
             && this.ahead.selection.driver === row.selection.driver) this.syncEffort(this.ahead);
         delete this.target;
@@ -180,7 +219,13 @@ export class ThreadProjection {
           // The public switch payload has no binding. Keep the original run,
           // admission and cursor, even when the view already covers later events.
           root.selection = this.ahead.selection;
+          this.bindingHead = event.seq;
+          this.acpProfile = undefined;
           this.syncEffort(this.ahead);
+        } else {
+          // A switch without candidate access invalidates the old identity.
+          const step = event.candidate?.steps.at(-1);
+          this.taskDriver(task_id, step?.reason === "selected" ? step.driver : undefined);
         }
         break;
       case "run.finished":
@@ -194,6 +239,8 @@ export class ThreadProjection {
         if (root.handoff_state !== "pending" || task_id !== root.tree_id
           || (!this.target && this.ahead?.handoff_state !== "applied")) throw new Error(t("交接回执与当前轮次不符。", "Handoff receipt does not match this turn."));
         root.selection = this.target ?? this.ahead!.selection;
+        this.bindingHead = event.seq;
+        this.acpProfile = this.targetProfile;
         root.handoff_state = "applied";
         if (this.ahead) this.syncEffort(this.ahead);
         break;
@@ -204,7 +251,13 @@ export class ThreadProjection {
           throw new Error(t("子任务准入与当前任务树不符。", "Subtask admission does not match the task tree."));
         }
         this.admission.set(task_id, event.seq);
+        this.taskDriver(task_id, row.selection?.driver);
         this.cancelled.delete(task_id);
+        if (root.failedBeforeStart?.has(task_id)) {
+          const failures = new Set(root.failedBeforeStart);
+          failures.delete(task_id);
+          root.failedBeforeStart = failures;
+        }
         const node = { task_id, parent_task_id, state: "admitted" };
         root.tree_state = prior ? root.tree_state.map((item) => item === prior ? node : item)
           : [...root.tree_state, node];
@@ -220,6 +273,11 @@ export class ThreadProjection {
           }
         }
         this.setState(task_id, state);
+        // Only this terminal record, never task_end or a failed snapshot,
+        // proves the child did not start. A new admission resets the evidence.
+        if (state === "failed" && task_id !== root.tree_id) {
+          root.failedBeforeStart = new Set(root.failedBeforeStart).add(task_id);
+        }
         break;
       case "task.cancel_requested":
         this.node(task_id);
@@ -234,7 +292,10 @@ export class ThreadProjection {
       case "driver.event": {
         const driver = row.event;
         if (!driver.task_id || driver.task_id === root.tree_id) break;
-        if (driver.type === "task_start") this.setState(driver.task_id, "running");
+        if (driver.type === "task_start") {
+          if (row.selection?.driver) this.taskDriver(driver.task_id, row.selection.driver);
+          this.setState(driver.task_id, "running");
+        }
         if (driver.type === "task_end") {
           if (!terminal(driver.state)) throw new Error(t("子任务终态无效。", "Invalid final subtask status."));
           this.setState(driver.task_id, driver.state);

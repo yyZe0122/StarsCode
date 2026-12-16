@@ -1,15 +1,19 @@
 import { t, locale } from "./i18n";
 import { candidateNotice } from "./candidate-notice";
+import { createChoice, type ChoiceItem } from "./choice";
 import {
-  hasInputHistory, HistoryWindow, LiveTail, mediaHistory, modelFallbackNotice, readFinishMedia, readStartInput, rootRecord,
+  hasInputHistory, HistoryWindow, LiveTail, mediaHistory, modelFallbackNotice, readFinishMedia, readRunStart, readSteer, rootRecord,
   type Direction, type RunFinish, type RunStart,
 } from "./history";
 import { InputMessages } from "./history-input";
 import { MarkdownReply } from "./markdown";
+import { reveal } from "./motion";
+import { ReplyActivity } from "./reply-activity";
 import { ToolActivity } from "./tool-activity";
 import type { MediaViewer } from "./media-view";
 import type { ThreadSession } from "./session";
 import { showState } from "./tree";
+import { modelHint } from "./turn";
 import type { BridgeError, Negotiated, RootHistoryRecord, RootReply, Sequence, TreeEvent } from "./types";
 
 const viewport = document.querySelector<HTMLElement>("#output-scroll")!;
@@ -28,6 +32,14 @@ const pinnedId = document.querySelector<HTMLElement>("#history-id")!;
 type Excerpt = RootReply & { run_id: string };
 type Fold = { open: boolean; revision: number };
 
+// Expose only IDs in the current, bounded output window. Handoff can also
+// look up newer live turns. History itself retains the original fixed head.
+const turns = new WeakMap<ThreadSession, (live: boolean) => ChoiceItem[]>();
+
+export function loadedTurns(session: ThreadSession, live: boolean) {
+  return turns.get(session)?.(live) ?? [];
+}
+
 function line(className: string, text: string) {
   const item = document.createElement("p");
   item.className = className;
@@ -42,6 +54,9 @@ function atBottom() {
 function readingCard() {
   const { top, bottom } = viewport.getBoundingClientRect();
   const rect = cards.getBoundingClientRect();
+  // A sliver of the cards at the bottom does not mean the reader has
+  // stopped reading the transcript above them.
+  if (rect.top > top && !cards.contains(document.activeElement)) return;
   return rect.height && rect.top < bottom && rect.bottom > top ? { offset: rect.top - top } : undefined;
 }
 
@@ -54,7 +69,22 @@ function restoreCards(anchor: { offset: number }) {
 let followBottom = true;
 
 function following() {
-  return !latest.classList.contains("return-live") && atBottom() && !cards.contains(document.activeElement);
+  return !latest.classList.contains("return-live") && !cards.contains(document.activeElement)
+    && (viewport.clientHeight ? atBottom() : followBottom);
+}
+
+// Docking the diff can reflow the entire transcript. Keep the first visible
+// line or card in place without moving focus or changing the history window.
+export function resizeConversation(change: () => void) {
+  const follow = following();
+  const top = viewport.getBoundingClientRect().top;
+  const anchor = follow ? undefined : Array.from(viewport.querySelectorAll(".md-line, #transcript > :not(.output-body), #items > li, .chat-card:not(#pending-view)"))
+    .find(node => node.getBoundingClientRect().bottom > top);
+  const before = anchor?.getBoundingClientRect().top;
+  change();
+  if (follow) viewport.scrollTop = viewport.scrollHeight;
+  else if (anchor && before !== undefined) viewport.scrollTop += anchor.getBoundingClientRect().top - before;
+  followBottom = following();
 }
 
 export function resizePending(change: () => HTMLElement | undefined) {
@@ -65,9 +95,10 @@ export function resizePending(change: () => HTMLElement | undefined) {
     const rect = row.getBoundingClientRect();
     return rect.height > 0 && rect.top < bottom && rect.bottom > top;
   };
-  const focused = document.activeElement?.closest("#items > li");
+  const selector = "#items > li, .steer-row";
+  const focused = document.activeElement?.closest(selector);
   const anchor = follow ? undefined : focused && visible(focused) ? focused
-    : Array.from(cards.querySelectorAll("#items > li")).find(visible);
+    : Array.from(cards.querySelectorAll(selector)).find(visible);
   const before = anchor?.getBoundingClientRect().top;
   const first = change();
   if (follow && first?.isConnected) {
@@ -82,19 +113,24 @@ export function resizePending(change: () => HTMLElement | undefined) {
 // A sequence identifies one source within this generation's tree. A text
 // block can start on a different page after a prepend or an eviction.
 class OutputList {
+  readonly replyActivity: ReplyActivity;
   inputs: InputMessages | undefined;
   mediaAck: Negotiated | undefined;
   readonly checked = new WeakSet<RootHistoryRecord>();
   private mediaRows = new WeakMap<RunFinish, HTMLElement>();
   private readonly sources = new Map<Sequence, HTMLElement>();
+  private readonly delivered = new Set<string>();
   private readonly folds = new Map<Sequence, Fold>();
   private revision = 0;
   private run = "";
+  private start?: RunStart;
   private last: RootHistoryRecord | undefined;
   private reply?: MarkdownReply;
   private activity?: ToolActivity;
 
-  constructor(private readonly viewer: MediaViewer) {}
+  constructor(private readonly viewer: MediaViewer, session: ThreadSession) {
+    this.replyActivity = new ReplyActivity(session, cards, change => this.resize(change, following()));
+  }
 
   bindMedia(ack: Negotiated | undefined) {
     this.mediaAck = ack;
@@ -125,6 +161,7 @@ class OutputList {
   }
 
   clear() {
+    this.replyActivity.clear();
     this.inputs = undefined;
     this.bindMedia(undefined);
     this.folds.clear();
@@ -134,7 +171,9 @@ class OutputList {
   private clearRows() {
     transcript.replaceChildren();
     this.sources.clear();
+    this.delivered.clear();
     this.run = "";
+    delete this.start;
     this.last = undefined;
     delete this.reply;
     delete this.activity;
@@ -243,7 +282,7 @@ class OutputList {
     const focus = this.remember();
     const focused = transcript.contains(document.activeElement) ? (document.activeElement as HTMLElement).dataset.anchor : undefined;
     const offsets = new Map<string, number>();
-    transcript.querySelectorAll("pre").forEach(block => {
+    transcript.querySelectorAll<HTMLElement>("pre, .md-table").forEach(block => {
       if (block.scrollLeft) offsets.set(block.dataset.anchor!, block.scrollLeft);
     });
     this.clearRows();
@@ -299,8 +338,19 @@ class OutputList {
     }
   }
 
-  append(record: RootHistoryRecord) {
+  renderedAfter(seq: Sequence) {
+    return this.last && BigInt(this.last.seq) > BigInt(seq);
+  }
+
+  finishTime(row: RunFinish) {
+    const duration = this.replyActivity.duration(row, this.start);
+    const end = this.sources.get(row.seq);
+    if (end && duration) this.resize(() => end.append(" · " + duration), following());
+  }
+
+  append(record: RootHistoryRecord, fresh = false) {
     const { seq, type, text, run_id } = record;
+    if (type === "steer.applied" && this.delivered.has(record.steer_id)) return;
     const previous = this.last;
     if (record === previous) {
       // LiveTail extended the last text chunk in place.
@@ -314,8 +364,12 @@ class OutputList {
       });
       const heading = this.heading(run_id, time);
       if (record.type === "run.started") {
+        this.start = record;
         const input = this.inputs?.render(record);
-        if (input) transcript.append(input);
+        if (input) {
+          transcript.append(input);
+          if (fresh) reveal(input, "message");
+        }
         this.sources.set(seq, input ?? heading);
       }
       transcript.append(heading);
@@ -329,6 +383,16 @@ class OutputList {
       transcript.append(notice);
     }
     if (type === "candidate.switched") return;
+    if (type === "steer.applied") {
+      if (this.inputs) {
+        this.delivered.add(record.steer_id);
+        const card = this.inputs.render(record);
+        this.sources.set(seq, card);
+        transcript.append(card);
+        if (fresh) reveal(card, "message");
+      }
+      return;
+    }
     if (type === "run.started" || type === "assistant_end") return;
     if (type === "model_fallback") {
       const notice = modelFallbackNotice(text);
@@ -339,8 +403,11 @@ class OutputList {
     if (type === "run.finished") {
       const end = line("state output-end", "");
       showState(end, record.state!);
+      const duration = this.replyActivity.duration(record, this.start);
+      if (duration) end.append(" · " + duration);
       this.sources.set(seq, end);
       transcript.append(end);
+      if (record.reason) transcript.append(line("failure", modelHint(record.reason)));
       const picture = this.picture(record);
       if (picture) transcript.append(picture);
       return;
@@ -348,8 +415,9 @@ class OutputList {
     if (type === "delta" || type === "thinking") {
       if (previous?.type !== type || previous.run_id !== run_id) {
         this.reply = new MarkdownReply();
-        if (type === "thinking") this.disclosure(t("思考", "Thinking"), this.reply.body);
-        else transcript.append(this.reply.body);
+        const node = type === "thinking" ? this.disclosure(t("思考", "Thinking"), this.reply.body) : this.reply.body;
+        if (type === "delta") transcript.append(node);
+        if (fresh) reveal(node, "message");
       }
       this.sources.set(seq, this.reply!.append(seq, text ?? ""));
       return;
@@ -393,13 +461,31 @@ export class RootOutput {
   private history: HistoryWindow | undefined;
   private excerpt!: Excerpt;
   private live = new LiveTail();
+  private frame?: number;
+  private readonly pending = new Map<RootHistoryRecord, boolean>();
+  private readonly freshSteers = new WeakSet<TreeEvent>();
+  private rebuildPending = false;
   private readonly list: OutputList;
   private busy = false;
   private filling?: Promise<void>;
   private error = "";
+  private readonly turnChoice;
+  private queryEdit = 0;
 
-  constructor(private readonly session: ThreadSession, viewer: MediaViewer) {
-    this.list = new OutputList(viewer);
+  constructor(private readonly session: ThreadSession, viewer: MediaViewer, private readonly pin: (run: string) => void) {
+    this.list = new OutputList(viewer, session);
+    turns.set(session, live => this.turns(live));
+    this.turnChoice = createChoice({
+      label: t("选择已加载轮次", "Choose loaded turn"),
+      value: () => "", items: () => this.turns(false),
+      current: () => this.available && !this.busy && search.open && this.generation === session.generation,
+      onPick(value) {
+        runInput.value = value;
+        runInput.dispatchEvent(new Event("input"));
+        runInput.focus();
+      },
+    });
+    form.before(this.turnChoice.root);
     scope.tabIndex = status.tabIndex = 0;
     // The composer and pending items share the window with the conversation.
     // Resizing their rows should only move readers who were already following.
@@ -417,8 +503,9 @@ export class RootOutput {
     latest.onclick = () => {
       if (this.history!.base.run_id || this.history!.newer) {
         this.history = this.current();
+        this.pin("");
         this.error = "";
-        this.list.rebuild(this.history, this.live, this.excerpt, true);
+        this.rebuild(true);
         this.controls();
       }
       viewport.scrollTop = viewport.scrollHeight;
@@ -442,7 +529,10 @@ export class RootOutput {
       }
       void this.read("first", new HistoryWindow({ ...this.history!.base, run_id }));
     };
-    runInput.oninput = () => runInput.setCustomValidity("");
+    runInput.oninput = () => {
+      this.queryEdit++;
+      runInput.setCustomValidity("");
+    };
     viewport.onkeydown = (event) => {
       if (event.isComposing || event.keyCode === 229 || event.defaultPrevented) return;
       const target = event.target as HTMLElement;
@@ -471,10 +561,74 @@ export class RootOutput {
     return new HistoryWindow({ workspace, tree_id, head_seq });
   }
 
-  render(event?: TreeEvent) {
+  private turns(live: boolean): ChoiceItem[] {
+    const { generation, workspace, root, selectedTree, connection } = this.session;
+    const history = this.history;
+    if (!history || !root || generation !== this.generation || connection.status !== "connected"
+        || workspace !== history.base.workspace || selectedTree !== history.base.tree_id || root.tree_id !== selectedTree) return [];
+    const items = new Map<string, ChoiceItem>();
+    function add(value: string, detail: string) {
+      if (!items.has(value)) items.set(value, { value, label: value, detail });
+    }
+    if (live || root.run_id === this.excerpt.run_id) add(root.run_id, t("当前轮", "Current turn"));
+    if (this.available) {
+      add(this.excerpt.run_id, t("打开会话时的轮次", "Turn at opening"));
+      const rows = history.pages.flatMap(page => page.records);
+      if (live) rows.push(...this.live.records);
+      for (const record of rows.reverse()) {
+        if (!items.has(record.run_id)) add(record.run_id, new Date(record.at).toLocaleString(locale));
+      }
+    }
+    return Array.from(items.values());
+  }
+
+  private cancelFrame() {
+    if (this.frame !== undefined) cancelAnimationFrame(this.frame);
+    delete this.frame;
+    this.pending.clear();
+    this.rebuildPending = false;
+  }
+
+  private rebuild(follow: boolean) {
+    // A page change already includes the complete, synchronously applied tail.
+    this.cancelFrame();
+    this.list.replyActivity.update(this.history!);
+    this.list.rebuild(this.history!, this.live, this.excerpt, follow);
+  }
+
+  // LiveTail merges short chunks in place. Paint each changed record once
+  // per frame, in sequence order even if a guidance lookup has overtaken it.
+  private paint(record?: RootHistoryRecord, fresh = false) {
+    const history = this.history!;
+    if (history.newer || history.base.run_id) return;
+    if (!record) {
+      this.rebuildPending = true;
+      this.pending.clear();
+    } else if (!this.rebuildPending && !this.pending.has(record)) this.pending.set(record, fresh);
+    if (this.frame !== undefined) return;
+    const frame = this.frame = requestAnimationFrame(() => {
+      if (this.frame !== frame || this.history !== history || this.generation !== this.session.generation) return;
+      delete this.frame;
+      followBottom = following();
+      if (this.rebuildPending) return this.rebuild(followBottom);
+      const card = !followBottom && readingCard();
+      for (const row of this.live.records) {
+        const animate = this.pending.get(row);
+        if (animate !== undefined) this.list.append(row, animate);
+      }
+      this.pending.clear();
+      if (followBottom) viewport.scrollTop = viewport.scrollHeight;
+      else if (card) restoreCards(card);
+    });
+  }
+
+  render(event?: TreeEvent, fresh = false) {
     const { generation, workspace, root } = this.session;
     if (this.generation !== generation) {
+      this.cancelFrame();
+      this.turnChoice.close();
       this.generation = generation;
+      if (this.history?.base.run_id) this.pin("");
       this.history = undefined;
       this.live = new LiveTail();
       this.error = "";
@@ -491,37 +645,41 @@ export class RootOutput {
     if (!this.history) {
       this.history = new HistoryWindow({ workspace, tree_id: root.tree_id, head_seq: root.head_seq });
       this.excerpt = { ...root.root_reply, run_id: root.run_id };
-      this.list.rebuild(this.history, this.live, this.excerpt, !cards.contains(document.activeElement));
+      this.rebuild(!cards.contains(document.activeElement));
     }
     if (!event) {
+      this.list.replyActivity.update(this.history);
       const { connection, subscribed } = this.session;
-      const enabled = subscribed && hasInputHistory(connection);
+      const enabled = subscribed && !this.session.deleteBlocked && hasInputHistory(connection);
       const ack = subscribed && !this.session.deleteBlocked ? mediaHistory(connection) : undefined;
       if (this.list.inputs?.connection !== (enabled ? connection : undefined) || this.list.mediaAck !== ack) {
         this.list.inputs = enabled
           ? new InputMessages(connection, this.history.base, change => this.list.resize(change)) : undefined;
         this.list.bindMedia(ack);
         if (this.history.ready || this.live.records.length) {
-          this.list.rebuild(this.history, this.live, this.excerpt, following());
+          this.rebuild(following());
         }
       }
       return this.controls();
     }
     const record = rootRecord(event, root);
+    // The last catch-up frame can be an event with no visible output.
+    if (this.list.replyActivity.update(this.history, record, event.type)) queueMicrotask(() => this.controls());
+    if (event.type === "steer.state" && root.state === "running"
+        && (event.payload as { run_id: string }).run_id === root.run_id
+        && BigInt(event.seq) > BigInt(this.history.base.head_seq)
+        && this.session.steeringGranted) {
+      this.live.markSteer(event);
+      if (fresh) this.freshSteers.add(event);
+      queueMicrotask(() => this.controls());
+      return;
+    }
     if (!record || BigInt(record.seq) <= BigInt(this.history.base.head_seq)) return;
     const trimmed = this.live.append(record);
     // Let the subscription acknowledge this frame before starting any read.
     if ((record.type === "run.started" && this.list.inputs)
       || (this.list.mediaAck && this.list.missingMedia(record))) queueMicrotask(() => this.controls());
-    if (this.history.newer || this.history.base.run_id) return;
-    followBottom = following();
-    if (trimmed) this.list.rebuild(this.history, this.live, this.excerpt, followBottom);
-    else {
-      const card = !followBottom && readingCard();
-      this.list.append(this.live.records.at(-1)!);
-      if (followBottom) viewport.scrollTop = viewport.scrollHeight;
-      else if (card) restoreCards(card);
-    }
+    this.paint(trimmed ? undefined : this.live.records.at(-1), fresh);
   }
 
   private get available() {
@@ -539,12 +697,18 @@ export class RootOutput {
     // Use the same single page slot for live admissions, including starts
     // received while reading an older run or before the first page arrived.
     const { inputs, mediaAck } = this.list;
-    if ((inputs || mediaAck) && !this.busy && !this.filling) {
+    if (this.available && !this.busy && !this.filling) {
       const records = [...this.live.records, ...history.pages.flatMap(page => page.records)];
       const start = inputs && records.find(inputs.missing);
+      const steer = inputs && this.live.pendingSteers.values().next().value;
       const end = mediaAck && records.find(this.list.missingMedia);
       const fill = inputs && start ? this.fillInput(history, inputs, start)
-        : mediaAck && end ? this.fillMedia(history, mediaAck, end) : undefined;
+        : inputs && steer ? this.fillSteer(history, inputs, steer)
+        : mediaAck && end ? this.fillMedia(history, mediaAck, end)
+        : this.list.replyActivity.recover(history, run => {
+          const finish = this.live.records.find(row => row.run_id === run && row.type === "run.finished");
+          if (finish?.type === "run.finished") this.list.finishTime(finish);
+        });
       if (fill) {
         this.filling = fill.finally(() => {
           delete this.filling;
@@ -554,6 +718,8 @@ export class RootOutput {
     }
     const pinned = history.base.run_id;
     const disabled = this.busy || !this.available;
+    this.turnChoice.trigger.disabled = disabled;
+    if (disabled) this.turnChoice.close();
     older.textContent = !history.ready && this.error ? t("重试", "Retry") : t("更早", "Older");
     older.disabled = disabled || (history.ready && !history.older);
     newer.disabled = disabled || !history.newer;
@@ -582,20 +748,40 @@ export class RootOutput {
     }
   }
 
+  private async fillSteer(history: HistoryWindow, inputs: InputMessages, event: TreeEvent) {
+    const current = () => this.history === history && this.list.inputs === inputs;
+    try {
+      const row = await readSteer(history.base, event);
+      if (!current() || !row) return;
+      const first = this.live.records[0];
+      this.live.insertSteer(row);
+      if (first && !this.live.records.includes(first)) this.paint();
+      else if (this.live.records.includes(row)) {
+        // Only a late insertion into already parsed Markdown needs regrouping.
+        this.paint(this.list.renderedAfter(row.seq) ? undefined : row, this.freshSteers.has(event));
+      }
+    } catch {
+      if (current()) this.error = t("引导记录读取失败，请重新打开会话核实。", "Could not read guidance. Reopen the conversation to verify.");
+    } finally {
+      if (current()) this.live.pendingSteers.delete(event);
+    }
+  }
+
   private async fillInput(history: HistoryWindow, inputs: InputMessages, start: RunStart) {
     const live = BigInt(start.seq) > BigInt(history.base.head_seq);
     const current = () => this.history === history && this.list.inputs === inputs
       && (!live || this.live.records.includes(start));
     try {
-      const input = await readStartInput(history.base, start);
+      const { input, steered } = await readRunStart(history.base, start, true);
       if (!current()) return;
-      start.input = input;
+      start.input = input!;
+      if (steered) start.steered = true;
     } catch {
       if (!current()) return;
       inputs.failed.add(start);
     }
     if (live && this.live.accountInput(start) && !history.newer && !history.base.run_id) {
-      this.list.rebuild(history, this.live, this.excerpt, following());
+      this.rebuild(following());
     } else this.list.replaceInput(start);
   }
 
@@ -606,9 +792,10 @@ export class RootOutput {
     const { inputs, mediaAck } = this.list;
     const requested = this.list.anchor();
     const switching = target !== original;
+    const queryEdit = this.queryEdit;
     const current = () => this.history === original && this.available && this.session.connection === connection
       && this.list.inputs === inputs && this.list.mediaAck === mediaAck
-      && (!switching || (search.open && target.base.run_id === runInput.value.trim()));
+      && (!switching || (search.open && queryEdit === this.queryEdit && target.base.run_id === runInput.value.trim()));
     if (document.activeElement === older || document.activeElement === newer) viewport.focus({ preventScroll: true });
     if (switching && document.activeElement === form.querySelector("button")) runInput.focus();
     this.busy = true;
@@ -631,9 +818,11 @@ export class RootOutput {
       if (mediaAck) for (const row of page.records) this.list.checked.add(row);
       target.insert(direction, page);
       this.history = target;
-      this.list.rebuild(target, this.live, this.excerpt, follow);
+      this.list.replyActivity.page(page.records);
+      this.rebuild(follow);
       followBottom = following();
       if (switching) {
+        this.pin(target.base.run_id ?? "");
         const reading = search.contains(document.activeElement);
         search.open = false;
         if (reading) search.querySelector("summary")!.focus();

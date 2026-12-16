@@ -1,0 +1,237 @@
+import { validBusinessId } from "./business-id";
+import { maxContextRefs, maxHandoffBytes, maxInputBytes, validPromptLanguage } from "./types";
+import type {
+  Capability, HandoffConfirmation, HandoffContext, HandoffImport, HandoffImportPlan, HandoffPlan, HandoffSelection, Negotiated,
+  PrepareHandoffParams, PreparedHandoff, ReadSharedContextParams, SharedContextPage,
+  StartTurnParams, TurnHandoff, UpdateSharedContextParams,
+} from "./types";
+
+const shared: Capability[] = ["shared_context", "turn_selection", "turn_handoff", "root_history", "task_history"];
+export function supportsShared(ack: Negotiated) {
+  return ack.major === 1 && ack.minor === 7 && shared.every(cap => ack.capabilities.includes(cap));
+}
+
+const encoder = new TextEncoder();
+const maxSeq = 9223372036854775807n;
+const actions = ["open", "resume", "replace"];
+const replacements = ["handoff_resume_unverified", "resume_point_missing", "resume_unsupported", "context_withdrawn"];
+const drivers = ["native", "codex", "claude", "acp", "antigravity"];
+
+function fields(value: object, required: string[], optional: string[] = []) {
+  return !!value && typeof value === "object" && !Array.isArray(value)
+    && required.every(k => Object.hasOwn(value, k))
+    && Object.entries(value).every(([k, v]) => (required.includes(k) || optional.includes(k)) && v != null);
+}
+
+function id(s: string) {
+  return typeof s === "string" && /^[0-9a-f]{32}$/.test(s);
+}
+
+function hash(s: string) {
+  return typeof s === "string" && /^[0-9a-f]{64}$/.test(s);
+}
+
+function text(s: string) {
+  return typeof s === "string" && !/[\uD800-\uDFFF]/u.test(s) && /\P{White_Space}/u.test(s);
+}
+
+function seq(s: string) {
+  return typeof s === "string" && /^[1-9]\d{0,18}$/.test(s) && BigInt(s) <= maxSeq;
+}
+
+function ref(s: string, head: bigint) {
+  if (typeof s !== "string") return false;
+  const parts = s.split(":");
+  return parts.length === 3 && parts.every(seq) && BigInt(parts[0]) <= BigInt(parts[1]) && BigInt(parts[1]) <= head;
+}
+
+function refs(a: string[], b: string[], head: bigint) {
+  if (!Array.isArray(a) || !Array.isArray(b) || a.length + b.length > maxContextRefs) return false;
+  const both = [...a, ...b];
+  return new Set(both).size === both.length && both.every(s => ref(s, head));
+}
+
+function path(s: string) {
+  return text(s) && encoder.encode(s).length <= 1024 && !/[\p{Cc}\\:]/u.test(s)
+    && s.split("/").every(p => !!p && !/[. ]$/.test(p) && !/^(\.git|git~1)$/i.test(p));
+}
+
+function validModel(driver: string, model: string) {
+  if (!drivers.includes(driver) || !text(model)) return false;
+  const slash = model.indexOf("/");
+  const key = model.slice(slash + 1);
+  return slash > 0 && model.slice(0, slash).trim() === model.slice(0, slash) && !!key && key.trim() === key;
+}
+
+function target(driver: string, model: string, ack: Negotiated) {
+  return validModel(driver, model) && (driver !== "antigravity" || ack.capabilities.includes("official_local_auth"));
+}
+
+export function validRead(q: ReadSharedContextParams, ack: Negotiated) {
+  return supportsShared(ack) && fields(q, ["workspace", "tree_id", "head_seq"], ["target", "run_id", "path", "keyword", "cursor", "prompt_language"])
+    && validPromptLanguage(q)
+    && text(q.workspace) && id(q.tree_id) && seq(q.head_seq)
+    && (!("target" in q) || fields(q.target, ["driver", "model", "action", "mode"]) && actions.includes(q.target.action)
+      && ["plan", "agent"].includes(q.target.mode) && target(q.target.driver, q.target.model, ack))
+    && (!("run_id" in q) || id(q.run_id)) && (!("path" in q) || path(q.path))
+    && (!("keyword" in q) || text(q.keyword)) && (!("cursor" in q) || text(q.cursor));
+}
+
+export function validUpdate(q: UpdateSharedContextParams) {
+  return fields(q, ["workspace", "tree_id", "base_head_seq", "ref", "op"], ["text"]) && text(q.workspace)
+    && id(q.tree_id) && seq(q.base_head_seq) && ref(q.ref, BigInt(q.base_head_seq))
+    && (q.op === "correct" ? "text" in q && text(q.text) && encoder.encode(q.text).length <= 4096
+      : !("text" in q) && ["pin", "unpin", "confirm", "withdraw", "exclude", "restore"].includes(q.op));
+}
+
+export function validPage(page: SharedContextPage, q: ReadSharedContextParams) {
+  const seen = new Set<string>();
+  return fields(page, ["head_seq", "items"], ["next_cursor"]) && page.head_seq === q.head_seq && seq(page.head_seq)
+    && Array.isArray(page.items) && (!("next_cursor" in page) || page.items.length > 0 && text(page.next_cursor) && page.next_cursor !== q.cursor)
+    && page.items.every(i => {
+      if (!fields(i, ["ref", "run_id", "task_id", "admission_seq", "kind", "state", "pinned", "confirmed"], ["path", "excerpt"])
+        || !ref(i.ref, BigInt(q.head_seq)) || seen.has(i.ref) || !id(i.run_id) || !id(i.task_id)
+        || q.run_id && q.run_id !== i.run_id || (i.kind === "child") === (i.task_id === q.tree_id)
+        || !seq(i.admission_seq) || BigInt(i.admission_seq) > BigInt(i.ref.split(":")[0])
+        || !["input", "steer", "reply", "tool", "child"].includes(i.kind)
+        || typeof i.pinned !== "boolean" || typeof i.confirmed !== "boolean") return false;
+      seen.add(i.ref);
+      if (i.state === "excluded") return !q.keyword && !q.path && !i.pinned && !i.confirmed && !("path" in i) && !("excerpt" in i);
+      return (i.state === "eligible" || i.state === "known" && q.target?.action === "resume")
+        && (!q.path || q.path === i.path) && (!("path" in i) || i.kind === "tool" && path(i.path))
+        && (!("excerpt" in i) || typeof i.excerpt === "string" && i.excerpt.length > 0
+          && !/[\uD800-\uDFFF]/u.test(i.excerpt) && encoder.encode(i.excerpt).length <= 4096);
+    });
+}
+
+export async function questionDigest(input: string, limit = maxInputBytes) {
+  const bytes = encoder.encode(input);
+  if (!text(input) || bytes.length > limit) throw { code: "invalid_input" };
+  const sha = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+  return { input_bytes: bytes.length, input_sha256: Array.from(sha, b => b.toString(16).padStart(2, "0")).join("") };
+}
+
+function validContext(c: HandoffContext, head = maxSeq) {
+  return fields(c, ["input_bytes", "input_sha256"], ["include", "exclude", "fresh"])
+    && Number.isInteger(c.input_bytes) && c.input_bytes >= 1 && c.input_bytes <= maxInputBytes && hash(c.input_sha256)
+    && (!("fresh" in c) || typeof c.fresh === "boolean") && refs(c.include ?? [], c.exclude ?? [], head);
+}
+
+export function validPrepare(p: PrepareHandoffParams, ack: Negotiated) {
+  return fields(p, ["workspace", "tree_id", "driver", "model"], ["provider", "mode", "effort", "body", "context", "prompt_language"])
+    && validPromptLanguage(p)
+    && ack.capabilities.includes("turn_handoff") && ack.capabilities.includes("turn_selection")
+    && text(p.workspace) && id(p.tree_id) && target(p.driver, p.model, ack)
+    && (!("provider" in p) || p.provider === p.model.split("/", 1)[0]) && (!("mode" in p) || ["plan", "agent"].includes(p.mode))
+    && (!("effort" in p) || ack.capabilities.includes("turn_effort") && text(p.effort))
+    && (!("body" in p) || text(p.body) && encoder.encode(p.body).length <= maxHandoffBytes)
+    && (!("context" in p) || supportsShared(ack) && validContext(p.context));
+}
+
+export function sameSelection(a: HandoffSelection, b: HandoffSelection) {
+  return a.driver === b.driver && a.provider === b.provider && a.model === b.model && a.role === b.role
+    && a.requested_mode === b.requested_mode && a.effective_mode === b.effective_mode
+    && a.effective_permission === b.effective_permission && a.backend_ref === b.backend_ref;
+}
+
+function selection(s: HandoffSelection) {
+  return fields(s, ["driver", "provider", "model", "role", "requested_mode", "effective_mode", "effective_permission"], ["backend_ref"])
+    && validModel(s.driver, s.model) && s.provider === s.model.split("/", 1)[0] && validBusinessId(s.role) && s.role !== "web"
+    && ["plan", "agent"].includes(s.requested_mode) && ["plan", "agent"].includes(s.effective_mode)
+    && (s.requested_mode !== "plan" && s.role !== "explore" || s.effective_mode === "plan")
+    && Number.isInteger(s.effective_permission) && s.effective_permission >= 0 && s.effective_permission <= 15
+    && (s.effective_mode !== "plan" || !(s.effective_permission & 7))
+    && (!("backend_ref" in s) || text(s.backend_ref));
+}
+
+const metadata = ["source", "target", "base_seq", "bytes", "sha256", "confirmation_sha256"];
+function validMetadata(v: PreparedHandoff | TurnHandoff) {
+  return fields(v.source, ["seq", "selection"]) && selection(v.source.selection) && !!v.source.selection.backend_ref
+    && selection(v.target) && v.source.selection.role === v.target.role
+    && seq(v.base_seq) && seq(v.source.seq) && BigInt(v.source.seq) <= BigInt(v.base_seq)
+    && Number.isInteger(v.bytes) && v.bytes > 0 && v.bytes <= maxHandoffBytes && hash(v.sha256) && hash(v.confirmation_sha256);
+}
+
+function importRoute(route: HandoffImport | HandoffImportPlan) {
+  return route.mode === "model" ? !!route.model && validModel("native", route.model)
+    : route.mode === "local" && !("model" in route);
+}
+
+function validImportPlan(plan: HandoffImportPlan) {
+  return fields(plan, ["refs", "mode"], ["model", "reason"]) && importRoute(plan) && Array.isArray(plan.refs)
+    && (plan.mode === "model" ? plan.refs.length > 0 && !("reason" in plan)
+      : !("reason" in plan) || plan.reason === "unavailable" || plan.reason === "empty" && !plan.refs.length);
+}
+
+function validImport(route: HandoffImport, applied: boolean) {
+  if (!fields(route, ["mode"], ["model", "result"]) || !importRoute(route)) return false;
+  const r = route.result;
+  if (!r) return !applied;
+  if (!fields(r, ["mode", "attempted", "bytes", "sha256"], ["reason"])
+    || !Number.isInteger(r.bytes) || r.bytes < 1 || r.bytes > maxHandoffBytes || !hash(r.sha256)
+    || typeof r.attempted !== "boolean") return false;
+  if (r.mode === "model") return route.mode === "model" && r.attempted && !("reason" in r);
+  if (r.mode !== "local") return false;
+  if (route.mode === "local") return !r.attempted && (!("reason" in r) || r.reason === "empty" || r.reason === "unavailable");
+  return r.reason === "overflow" || (r.attempted ? r.reason === "failed" || r.reason === "invalid" : r.reason === "unavailable");
+}
+
+export function validPreview(v: PreparedHandoff, p: PrepareHandoffParams) {
+  if (!fields(v, [...metadata, "body"], ["plan"]) || !validMetadata(v) || !text(v.body) || encoder.encode(v.body).length !== v.bytes
+    || v.target.driver !== p.driver || v.target.model !== p.model || p.mode && v.target.requested_mode !== p.mode
+    || !!v.target.backend_ref !== (v.plan?.action === "resume")) return false;
+  const c = p.context;
+  const plan = v.plan;
+  if (!("plan" in v)) return !c?.fresh && !c?.include?.length && !c?.exclude?.length;
+  if (!c || !validContext(c, BigInt(v.base_seq)) || !plan
+    || !fields(plan, ["action", "sent", "skipped", "omitted_count"], ["reason", "import"])
+    || !actions.includes(plan.action) || !Number.isSafeInteger(plan.omitted_count) || plan.omitted_count < 0) return false;
+  if (plan.action === "replace") {
+    const source = v.source.selection;
+    if (!plan.reason || !replacements.includes(plan.reason) || !plan.import || !validImportPlan(plan.import)
+      || !Array.isArray(plan.sent) || plan.sent.length || !!c.fresh !== (plan.reason === "handoff_resume_unverified")
+      || source.driver === v.target.driver && (source.model === v.target.model
+        ? plan.reason !== "context_withdrawn" : source.driver === "native")) return false;
+  } else if ("reason" in plan || "import" in plan || c.fresh) return false;
+  const selected = plan.import?.refs ?? plan.sent;
+  return refs(selected, plan.skipped, BigInt(v.base_seq))
+    && (c.exclude ?? []).every(r => plan.skipped.includes(r))
+    && (c.include ?? []).every(r => selected.includes(r) || !!p.body && plan.skipped.includes(r));
+}
+
+export function validReceipt(v: TurnHandoff, ack: Negotiated) {
+  return fields(v, [...metadata, "state", "effective_binding"], ["reason", "import"]) && validMetadata(v)
+    && (!("import" in v) || supportsShared(ack) && v.reason !== "handoff_resume_unverified"
+      && validImport(v.import, v.state === "applied"))
+    && fields(v.effective_binding, ["seq", "selection"]) && seq(v.effective_binding.seq) && selection(v.effective_binding.selection)
+    && (!("reason" in v) || supportsShared(ack) && v.state === "unconfirmed"
+      && ["handoff_resume_unverified", "handoff_context_overflow", "handoff_delivery_unconfirmed"].includes(v.reason))
+    && (v.state === "applied" ? !!v.target.backend_ref && BigInt(v.effective_binding.seq) > BigInt(v.base_seq)
+      && sameSelection(v.target, v.effective_binding.selection) : ["pending", "unconfirmed"].includes(v.state)
+      && v.effective_binding.seq === v.source.seq && sameSelection(v.source.selection, v.effective_binding.selection));
+}
+
+export function validConfirmation(h: HandoffConfirmation, ack: Negotiated) {
+  if (!fields(h, ["confirmed", "base_seq", "body", "confirmation_sha256"], ["context", "action", "confirm_new"])
+    || h.confirmed !== true || !seq(h.base_seq) || !text(h.body) || encoder.encode(h.body).length > maxHandoffBytes || !hash(h.confirmation_sha256)) return false;
+  if (!("context" in h)) return !("action" in h) && !("confirm_new" in h);
+  return supportsShared(ack) && validContext(h.context, BigInt(h.base_seq)) && !!h.action && actions.includes(h.action)
+    && (h.action === "replace" ? h.confirm_new === true : !("confirm_new" in h) && !h.context.fresh);
+}
+
+export function validHandoffStart(p: StartTurnParams, ack: Negotiated) {
+  if (!fields(p, ["workspace", "session_id", "driver", "model", "input", "handoff"], ["provider", "mode", "effort", "prompt_language"])
+    || !p.handoff || !p.driver || !p.model || !p.session_id || !text(p.input) || encoder.encode(p.input).length > maxInputBytes
+    || !validConfirmation(p.handoff, ack)) return false;
+  const { session_id, input, handoff, ...binding } = p;
+  return validPrepare({ ...binding, tree_id: session_id, driver: p.driver, model: p.model }, ack);
+}
+
+// A subsequent automatic draft must keep deletions made in the editor, even
+// when an explicitly included block was deleted before the last preparation.
+export function withSkips(context: HandoffContext, plan: HandoffPlan): HandoffContext {
+  const exclude = new Set([...(context.exclude ?? []), ...plan.skipped]);
+  const include = context.include?.filter(r => !exclude.has(r)) ?? [];
+  return { input_bytes: context.input_bytes, input_sha256: context.input_sha256,
+    ...(context.fresh && { fresh: true }), ...(include.length && { include }), ...(exclude.size && { exclude: [...exclude] }) };
+}

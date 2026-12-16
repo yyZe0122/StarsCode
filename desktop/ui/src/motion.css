@@ -1,0 +1,62 @@
+:root {
+  --motion-feedback: 140ms cubic-bezier(.2,0,0,1);
+  --motion-ease: cubic-bezier(.22,1,.36,1);
+  --motion-choice: 165ms var(--motion-ease);
+  --motion-page: 200ms var(--motion-ease);
+  --motion-panel: 240ms var(--motion-ease);
+  --motion-exit: 135ms cubic-bezier(.4,0,1,1);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  :where(button, summary, input, textarea, select, .editor, .model-row, .state,
+         .interaction-badge, #profiles-scopes span, #workflows-scopes span) {
+    transition: background-color var(--motion-feedback), color var(--motion-feedback),
+      border-color var(--motion-feedback), box-shadow var(--motion-feedback);
+  }
+  :where(.actions .send, .empty-actions button, .steer-toggle):active:enabled {
+    scale: .97;
+  }
+  :where(.actions .send, .empty-actions button, .steer-toggle) {
+    transition: background-color var(--motion-feedback), color var(--motion-feedback),
+      border-color var(--motion-feedback), box-shadow var(--motion-feedback), scale var(--motion-feedback);
+  }
+  .panel-link svg:last-child, #project svg:last-child, .task .branch::before,
+  #subtask-summary::after, #items li > button::before, button.diff-file::after,
+  .progress-nodes > details > summary strong::before, .log-scroll details summary::before {
+    transition: transform var(--motion-feedback);
+  }
+  .steer-toggle svg { transition: fill var(--motion-feedback); }
+  .motion-message { animation: arrive-message var(--motion-choice); }
+  .motion-page { animation: enter-page var(--motion-page); }
+  .motion-choice { animation: reveal-choice var(--motion-choice); }
+  @keyframes arrive-message { from { opacity: .45; } }
+  @keyframes enter-page { from { opacity: .6; } }
+  @keyframes reveal-choice { from { opacity: .55; translate: 3px 0; } }
+
+  /* Keep native popovers, anchored menus and canvas coordinates in place.
+     Layout and hit testing switch immediately, including during dismissal. */
+  [popover]:popover-open { transition: opacity var(--motion-choice); }
+  dialog[open], dialog[open]::backdrop { transition: opacity var(--motion-panel); }
+  #diff-panel[open] { transition: opacity var(--motion-panel), translate var(--motion-panel); }
+  :is(.media-view, .session-dialog, .settings-conflict)[open] {
+    transition: opacity var(--motion-panel), scale var(--motion-panel);
+  }
+  @starting-style {
+    [popover]:popover-open { opacity: 0; }
+    dialog[open], dialog[open]::backdrop { opacity: 0; }
+    #diff-panel[open] { translate: 6px 0; }
+    :is(.media-view, .session-dialog, .settings-conflict)[open] { scale: .987; }
+  }
+
+  /* Only the static session commands may linger, without keyboard or
+     pointer access. Editors, previews and dynamic menus close immediately. */
+  @supports (interactivity: inert) and (transition-behavior: allow-discrete) {
+    .session-actions:not(:popover-open) {
+      interactivity: inert;
+      pointer-events: none;
+      opacity: 0;
+      transition: opacity var(--motion-exit), display var(--motion-exit) allow-discrete,
+        overlay var(--motion-exit) allow-discrete;
+    }
+  }
+}

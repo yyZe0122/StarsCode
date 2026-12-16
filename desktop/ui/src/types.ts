@@ -1,6 +1,7 @@
 import type { CatalogBindings } from "./config-types";
-import type { ProfileRef } from "./profile-types";
-import type { WorkflowDiagnostic, WorkflowStartParams as WorkflowStart } from "./workflow-types";
+import type { ProfileId, ProfileKind, ProfileRef, ProfileScope } from "./profile-types";
+import type { WorkflowDiagnostic, WorkflowRef, WorkflowStartParams as WorkflowStart } from "./workflow-types";
+import type { WorkflowNodeState, WorkflowPending, WorkflowRunState } from "./workflow-view-types";
 
 export type * from "./config-types";
 export type * from "./diagnostics-types";
@@ -15,6 +16,14 @@ export type WorkspaceKey = string;
 export type RequestId = string;
 // Tree sequences are canonical decimal strings, including values above Number.MAX_SAFE_INTEGER.
 export type Sequence = string;
+
+export interface PromptParams {
+  prompt_language?: "zh" | "en";
+}
+
+export function validPromptLanguage(params: object) {
+  return !("prompt_language" in params) || params.prompt_language === "zh" || params.prompt_language === "en";
+}
 
 export interface BridgeError {
   code: string;
@@ -35,6 +44,7 @@ export type Capability =
   | "human_interactions"
   | "latest_root"
   | "list_roots"
+  | "list_workflow_runs"
   | "media_attachments"
   | "media_export"
   | "media_output"
@@ -42,22 +52,28 @@ export type Capability =
   | "media_video_input"
   | "model_metadata_refresh"
   | "official_cli_check"
+  | "acp_local_command"
+  | "acp_inspect"
   | "official_local_auth"
   | "official_models_discover"
   | "model_fallback_notice"
   | "official_setup_check"
   | "preset_models_discover"
+  | "profile_usage"
   | "provider_models_discover"
   | "provider_probe"
   | "root_history"
   | "root_view"
+  | "session_agent_status"
   | "session_manage"
+  | "shared_context"
   | "task_cancel"
   | "task_history"
   | "tree"
   | "turn_handoff"
   | "turn_effort"
   | "turn_selection"
+  | "turn_steering"
   | "workflow_model_selection"
   | "workflows_control"
   | "workflows_manage"
@@ -122,6 +138,45 @@ export interface ListSessionsParams {
   limit?: number;
 }
 
+export type ProfileUsageParams = Omit<ListSessionsParams, "workspace">;
+export type ListWorkflowRunsParams = ListSessionsParams;
+
+export interface ProfileUsage {
+  kind: ProfileKind;
+  scope: ProfileScope;
+  profile_id: ProfileId;
+  workspace_key?: WorkspaceKey;
+  calls: string;
+  reported_calls: string;
+  total_tokens?: string;
+}
+
+export interface WorkflowRun {
+  tree_id: CoreId;
+  head_seq: Sequence;
+  state_seq: Sequence;
+  updated_at: string;
+  workflow_ref: WorkflowRef;
+  last_run_id: CoreId;
+  state: WorkflowRunState;
+  interaction_pending: boolean;
+  pending?: WorkflowPending;
+  current?: Pick<WorkflowNodeState, "node_id" | "status" | "attempt_no" | "task_id" | "run_id" | "admission_seq">;
+}
+
+// Cursors advance by tree, even when none of the scanned trees contributed a row.
+export interface UsagePage {
+  usage: ProfileUsage[];
+  partial: boolean;
+  next_after_id?: CoreId;
+}
+
+export interface WorkflowRunsPage {
+  runs: WorkflowRun[];
+  partial: boolean;
+  next_after_id?: CoreId;
+}
+
 export interface WorkspaceDiffParams {
   workspace: string;
   entry_id?: string;
@@ -145,11 +200,29 @@ export interface WorkspaceDiffPage {
   preview?: DiffPreview;
 }
 
+const sessionAgents = ["native", "codex", "claude", "antigravity", "kimi-code", "local-command", "unknown"] as const;
+const sessionStates = ["running", "waiting", "completed", "failed", "cancelled", "unresolved", "unknown"] as const;
+export type SessionAgent = typeof sessionAgents[number];
+export type SessionState = typeof sessionStates[number];
+
 export interface SessionSummary {
   tree_id: CoreId;
   title: string;
   updated_at: string;
   head_seq: Sequence;
+  agent?: SessionAgent;
+  state?: SessionState;
+}
+
+export function supportsSessionStatus(ack: Negotiated) {
+  return ack.major === 1 && ack.minor === 7 && ack.capabilities.includes("workspace_index")
+    && ack.capabilities.includes("root_view") && ack.capabilities.includes("session_agent_status");
+}
+
+export function validSessionStatus(row: SessionSummary, granted: boolean) {
+  if (!granted) return !("agent" in row || "state" in row);
+  return row.agent !== undefined && sessionAgents.includes(row.agent)
+    && row.state !== undefined && sessionStates.includes(row.state);
 }
 
 export type ListSessionsResult = {
@@ -181,6 +254,50 @@ export interface RunParams {
 
 export interface CancelTaskParams extends RunParams, LineageEntry {
   workspace: string;
+}
+
+export function supportsSteering(ack: Negotiated) {
+  return ack.major === 1 && ack.minor === 7 && ack.capabilities.includes("turn_steering")
+    && ack.capabilities.includes("root_history") && ack.capabilities.includes("task_history");
+}
+
+export interface SteerTurnParams extends RunParams {
+  workspace: string;
+  start_seq: Sequence;
+  binding_seq: Sequence;
+  input: string;
+}
+
+export interface SteerTurnResult {
+  steer_id: RequestId;
+  queued_seq: Sequence;
+}
+
+export interface WithdrawSteerParams extends RunParams {
+  workspace: string;
+  steer_id: RequestId;
+}
+
+export interface GetTurnSteersParams extends RootViewParams {
+  run_id?: CoreId;
+  steer_id?: RequestId;
+}
+
+export type SteerItem = SteerTurnResult & {
+  updated_seq: Sequence;
+  input?: HistoryInput & { kind: "user" };
+} & (
+  | { state: "queued" | "sending" | "deferred" | "applied" | "unknown" | "held" | "withdrawn"; target_run_id?: never }
+  | { state: "continued"; target_run_id: CoreId }
+);
+
+export interface TurnSteersResult {
+  head_seq: Sequence;
+  run_id: CoreId;
+  start_seq: Sequence;
+  binding_seq: Sequence;
+  mode: "live" | "queue" | "disabled";
+  items: SteerItem[];
 }
 
 export type RunState = "running" | "completed" | "failed" | "cancelled";
@@ -234,6 +351,7 @@ export type TaskHistoryParams = RootViewParams & {
 
 export type HistoryRecordType =
   | "run.started"
+  | "steer.applied"
   | "run.finished"
   | "candidate.switched"
   | "delta"
@@ -289,11 +407,12 @@ export type RootHistoryRecord = {
   tool?: string;
   state?: RunState;
 } & (
-  | { type: "run.started"; candidate?: CandidateNotice; input?: HistoryInput & { kind: "user" }; media?: never }
-  | { type: "run.finished"; candidate?: CandidateNotice; input?: never; media?: MediaRef }
+  | { type: "run.started"; steered?: true; candidate?: CandidateNotice; input?: HistoryInput & { kind: "user" }; media?: never }
+  | { type: "steer.applied"; steer_id: RequestId; candidate?: never; input?: HistoryInput & { kind: "user" }; media?: never }
+  | { type: "run.finished"; candidate?: CandidateNotice; input?: never; media?: MediaRef; reason?: "official_permission_unavailable" }
   | { type: "candidate.switched"; candidate: CandidateNotice; input?: never; media?: never }
   | (ModelFallback & { candidate?: never; input?: never; media?: never })
-  | { type: Exclude<HistoryRecordType, "run.started" | "run.finished" | "candidate.switched" | "model_fallback">;
+  | { type: Exclude<HistoryRecordType, "run.started" | "steer.applied" | "run.finished" | "candidate.switched" | "model_fallback">;
       candidate?: never; input?: never; media?: never }
 );
 
@@ -314,12 +433,20 @@ export type TaskHistoryRecord = {
   // Always the invocation of the page's task. A child link has its own admission.
   admission_seq: Sequence;
 } & (
-  | { type: "run.started"; input: HistoryInput & { kind: "user" }; candidate?: CandidateNotice }
+  | { type: "run.started"; steered?: true; input: HistoryInput & { kind: "user" }; candidate?: CandidateNotice }
+  | { type: "steer.applied"; steer_id: RequestId; input: HistoryInput & { kind: "user" } }
   | { type: "task.admitted"; input: HistoryInput & { kind: "delegation" }; candidate?: CandidateNotice }
   | { type: "candidate.switched"; candidate: CandidateNotice }
   | { type: "child.admitted"; child: LineageEntry }
   | { type: "task_start" }
-  | { type: "task.state"; state: "running" | "waiting" | "failed" | "cancelled" }
+  | { type: "task.state"; state: "running" | "waiting" | "cancelled" }
+  | {
+      type: "task.state";
+      state: "failed";
+      reason?: "runtime_directory_error" | "official_permission_unavailable" | "config_error"
+        | "rules_error" | "deadline_exceeded" | "task_budget_exceeded" | "binding_mismatch" | "task_start_failed"
+        | "worktree_unresolved" | "worktree_checkout_failed" | "worktree_unavailable" | "worktree_invalid_root";
+    }
   | {
       type: "task.cancel_requested";
       reason: "cancel_run" | "core_closing" | "cancel_subtree" | "deadline" | "failed" | "backend_interrupted";
@@ -443,6 +570,9 @@ export function videoMime(mime: string): mime is VideoMime {
   return mime === "video/mp4" || mime === "video/webm";
 }
 
+export const maxInputBytes = 1 << 20;
+export const maxHandoffBytes = 5 << 20;
+export const maxContextRefs = 2048;
 export const maxVideoBytes = 8 * 1024 * 1024;
 export const videoChunkBytes = 256 * 1024;
 
@@ -493,7 +623,7 @@ export interface WorkflowStartParams extends WorkflowStart {
   seed_attachment?: MediaAttachment & { port_id: string };
 }
 
-export interface StartTurnParams {
+export interface StartTurnParams extends PromptParams {
   effort?: string;
   workspace: string;
   input: string;
@@ -548,7 +678,92 @@ export type InteractionDetail = RunParams & {
   | { kind: "question"; question: string; options?: string[]; multiple: boolean }
 );
 
-export interface PrepareHandoffParams extends RootViewParams {
+export type HandoffAction = "open" | "resume" | "replace";
+export type ReplaceReason = "context_withdrawn" | "resume_unsupported" | "resume_point_missing" | "handoff_resume_unverified";
+export type DeliveryReason = "handoff_resume_unverified" | "handoff_context_overflow" | "handoff_delivery_unconfirmed";
+
+export interface SharedContextTarget {
+  driver: string;
+  model: string;
+  action: HandoffAction;
+  mode: HandoffSelection["requested_mode"];
+}
+
+export interface ReadSharedContextParams extends RootViewParams, PromptParams {
+  head_seq: Sequence;
+  target?: SharedContextTarget;
+  run_id?: CoreId;
+  path?: string;
+  keyword?: string;
+  cursor?: string;
+}
+
+export interface SharedContextItem {
+  ref: string;
+  run_id: CoreId;
+  task_id: CoreId;
+  admission_seq: Sequence;
+  kind: "input" | "steer" | "reply" | "tool" | "child";
+  state: "known" | "eligible" | "excluded";
+  pinned: boolean;
+  confirmed: boolean;
+  path?: string;
+  excerpt?: string;
+}
+
+export interface SharedContextPage {
+  head_seq: Sequence;
+  items: SharedContextItem[];
+  next_cursor?: string;
+}
+
+export interface UpdateSharedContextParams extends RootViewParams {
+  base_head_seq: Sequence;
+  ref: string;
+  op: "pin" | "unpin" | "confirm" | "correct" | "withdraw" | "exclude" | "restore";
+  text?: string;
+}
+
+export interface HandoffContext {
+  input_bytes: number;
+  input_sha256: string;
+  include?: string[];
+  exclude?: string[];
+  fresh?: boolean;
+}
+
+export type ImportReason = "empty" | "unavailable" | "failed" | "invalid" | "overflow";
+
+export interface HandoffImportPlan {
+  refs: string[];
+  mode: "local" | "model";
+  model?: string;
+  reason?: "empty" | "unavailable";
+}
+
+export interface HandoffImport {
+  mode: "local" | "model";
+  model?: string;
+  result?: {
+    mode: "local" | "model";
+    attempted: boolean;
+    reason?: ImportReason;
+    bytes: number;
+    sha256: string;
+  };
+}
+
+export interface HandoffPlan {
+  action: HandoffAction;
+  reason?: ReplaceReason;
+  import?: HandoffImportPlan;
+  sent: string[];
+  skipped: string[];
+  omitted_count: number;
+}
+
+export interface PrepareHandoffParams extends RootViewParams, PromptParams {
+  context?: HandoffContext;
   effort?: string;
   driver: string;
   model: string;
@@ -558,6 +773,9 @@ export interface PrepareHandoffParams extends RootViewParams {
 }
 
 export interface HandoffConfirmation {
+  context?: HandoffContext;
+  action?: HandoffAction;
+  confirm_new?: true;
   confirmed: true;
   base_seq: Sequence;
   body: string;
@@ -571,7 +789,7 @@ export interface HandoffSelection {
   provider: string;
   model: string;
   role: string;
-  requested_mode: string;
+  requested_mode: "agent" | "plan";
   effective_mode: string;
   effective_permission: number;
   backend_ref?: string;
@@ -582,7 +800,7 @@ export interface HandoffBinding {
   selection: HandoffSelection;
 }
 
-interface HandoffMetadata {
+export interface HandoffMetadata {
   source: HandoffBinding;
   target: HandoffSelection;
   base_seq: Sequence;
@@ -592,10 +810,13 @@ interface HandoffMetadata {
 }
 
 export interface PreparedHandoff extends HandoffMetadata {
+  plan?: HandoffPlan;
   body: string;
 }
 
 export interface TurnHandoff extends HandoffMetadata {
+  reason?: DeliveryReason;
+  import?: HandoffImport;
   state: HandoffState;
   effective_binding: HandoffBinding;
 }

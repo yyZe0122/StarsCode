@@ -2,10 +2,12 @@ import { t, locale } from "./i18n";
 import { candidateNotice } from "./candidate-notice";
 import { modelFallbackNotice } from "./history";
 import { readText } from "./history-input";
+import { markGuidance, recordedSteer, steerText } from "./steer-card";
 import { MarkdownReply } from "./markdown";
 import { ToolActivity } from "./tool-activity";
 import { showState } from "./tree";
-import { element } from "./turn";
+import { element, modelHint } from "./turn";
+import { workflowBlockedReasons } from "./workflow-types";
 import type { HistoryInput, HistoryInputReadParams, LineageEntry, TaskHistoryPage, TaskHistoryRecord } from "./types";
 
 export type Invocation = LineageEntry & { run_id: string };
@@ -86,7 +88,15 @@ function eventRow(row: Exclude<TaskHistoryRecord, { input: HistoryInput } | { ch
     case "run.finished":
     case "task_end": {
       const state = element("p", "", "state");
-      showState(state, row.state);
+      showState(state, row.state, row.type === "task.state" && row.state === "failed");
+      if (row.type === "task.state" && row.state === "failed" && row.reason) {
+        const code = row.reason;
+        const hint = code === "deadline_exceeded" ? t("启动超时", "Startup timed out")
+          : code === "task_start_failed" ? t("未能确认子任务已启动", "Subtask startup could not be confirmed")
+          : code === "runtime_directory_error" || code === "official_permission_unavailable" || code === "config_error"
+            ? modelHint(code) : workflowBlockedReasons[code];
+        state.append(" · ", hint, element("code", code));
+      }
       return state;
     }
   }
@@ -100,11 +110,16 @@ export function taskRows(
 ) {
   const { tree_id, task_id, head_seq } = page;
   const rows = element("div", "", "task-records");
+  const delivered = new Set<string>();
   let previous: TaskHistoryRecord | undefined;
   let activity: ToolActivity | undefined;
   let reply: MarkdownReply | undefined;
   for (const row of page.records) {
     const { run_id, admission_seq, seq } = row;
+    if (row.type === "steer.applied") {
+      if (task_id !== tree_id || delivered.has(row.steer_id)) continue;
+      delivered.add(row.steer_id);
+    }
     if (!page.admission_seq && previous?.admission_seq !== admission_seq) {
       const heading = element("div", "", "task-invocation");
       heading.dataset.seq = seq;
@@ -150,9 +165,15 @@ export function taskRows(
       // The outer admission belongs to this page's task, not its child.
       child.onclick = () => visit({ run_id, ...row.child }, child);
       node = child;
+    } else if (row.type === "steer.applied") {
+      node = recordedSteer(row.input)
+        ? inputRow(row.input, { workspace, tree_id, run_id, task_id, admission_seq, head_seq }, current, resize)
+        : element("p", steerText(row.input), "task-note");
+      markGuidance(node, seq, false);
     } else if (row.type === "run.started" || row.type === "task.admitted") {
       node = inputs.get(seq) ?? inputRow(row.input, { workspace, tree_id, run_id, task_id, admission_seq, head_seq }, current, resize);
       inputs.set(seq, node);
+      if (task_id === tree_id && row.type === "run.started" && row.steered) markGuidance(node, seq, true);
     } else {
       node = eventRow(row)!;
     }

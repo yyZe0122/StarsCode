@@ -1,0 +1,41 @@
+/* The live row replaces the empty-transcript hint before the first word. */
+#thread #output-scroll #transcript:empty:has(+ .reply-activity:not([hidden]))::before {
+  display: none;
+}
+
+.reply-activity {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding-block-start: 0.75rem;
+  color: var(--muted);
+  font-size: 0.8125rem;
+  line-height: 1.5;
+  white-space: nowrap;
+}
+.reply-activity::before {
+  content: "";
+  flex: 0 0 0.75rem;
+  height: 0.75rem;
+  background: var(--accent);
+  clip-path: polygon(50% 0, 64% 36%, 100% 50%, 64% 64%, 50% 100%, 36% 64%, 0 50%, 36% 36%);
+}
+.reply-activity [role="status"] {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-weight: 500;
+}
+.reply-activity [role="timer"] {
+  font: 0.75rem/1.5 var(--mono);
+}
+.reply-activity [role="timer"], .output-end { font-variant-numeric: tabular-nums; }
+
+@media (prefers-reduced-motion: no-preference) {
+  .reply-activity:not([hidden])::before {
+    animation: reply-pulse 1.8s ease-in-out infinite;
+  }
+  @keyframes reply-pulse {
+    0%, 100% { opacity: .5; transform: scale(.8); }
+    50% { opacity: 1; transform: scale(1); }
+  }
+}

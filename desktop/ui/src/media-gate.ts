@@ -1,3 +1,4 @@
+import { compareBusinessIds } from "./business-id";
 import { t } from "./i18n";
 import { supportsVideoInput, videoMime, type InteractionDetail, type MediaRef, type Negotiated } from "./types";
 import type { WorkflowSnapshot } from "./workflow-stream";
@@ -29,7 +30,7 @@ export function gateMedia(detail: Approval, workspace: string, ack: Negotiated, 
   // Core sorts by input port before filtering video for this connection.
   // Equal digests and fan-out are legal. Never join by digest alone.
   const inputs = (gate.inputs ?? []).filter(i => i.modality === "image" || i.modality === "video" && canVideo)
-    .sort((a, b) => a.input_port < b.input_port ? -1 : a.input_port > b.input_port ? 1 : 0);
+    .sort((a, b) => compareBusinessIds(a.input_port, b.input_port));
   if (inputs.length !== media.length) return;
   const items: Item[] = [];
   let videoSeed: MediaRef | undefined;

@@ -1,0 +1,521 @@
+import { supportsShared } from "./shared-wire";
+import { get_turn_steers, steer_turn, withdraw_steer } from "./bridge";
+import { t } from "./i18n";
+import { resizePending } from "./output";
+import type { ProjectedRoot } from "./projection";
+import type { ThreadSession } from "./session";
+import { recordedSteer, steerLabel, steerText } from "./steer-card";
+import { element, type Draft } from "./turn";
+import { supportsSteering, type BridgeError, type ConnectionState, type SteerItem, type TreeEvent, type TurnSteersResult } from "./types";
+import "./steering.css";
+
+const queued = t("排队引导将在本轮正常结束后合并发送，可能另计费。", "Queued guidance sends together after a successful turn. Extra charges may apply.");
+const statuses = {
+  queued: t("排队中", "Queued"),
+  sending: t("正在投递", "Sending"),
+  deferred: t("排队中 · 下一轮", "Queued for next turn"),
+  applied: t("已送达本轮", "Delivered this turn"),
+  unknown: t("投递结果待核实，不会自动重发", "Delivery unconfirmed. No automatic retry."),
+  held: t("已暂停，不会自动发送", "Paused. Won’t send automatically."),
+  withdrawn: t("已撤回", "Withdrawn"),
+  continued: t("已进入下一轮", "Included in the next turn"),
+};
+
+type Edit = { value: string; target: string };
+type Write = {
+  instance: string;
+  shared: boolean;
+  run: string;
+  start: string;
+  edit?: Edit;
+  withdraw?: string;
+  ticket?: string;
+  unknown?: boolean;
+  checked?: boolean;
+};
+type Local = {
+  editing?: boolean;
+  edit?: Edit;
+  write?: Write;
+  message?: string;
+};
+type View = {
+  connection: Extract<ConnectionState, { status: "connected" }>;
+  generation: number;
+  workspace: string;
+  tree_id: string;
+  run: string;
+  start: string;
+  owner: Local;
+  snapshot?: TurnSteersResult;
+  past?: TurnSteersResult;
+  refreshPast?: boolean;
+  pastFailed?: boolean;
+  reading?: boolean;
+  dirty?: boolean;
+  failed?: boolean;
+};
+
+function withdrawable(item: SteerItem) {
+  return item.state === "queued" || item.state === "deferred" || item.state === "held";
+}
+
+function problem(code: string) {
+  switch (code) {
+    case "steer_stale": return t("轮次或模型已变化，请核对当前轮再引导。", "The turn or model changed. Check the current turn before sending.");
+    case "steer_full": return t("已有 16 条待处理引导，请稍后再发。", "16 guidance messages are pending. Wait before sending more.");
+    case "steer_not_withdrawable": return t("已无法撤回，请查看最新状态。", "Can no longer withdraw. Check the latest status.");
+    case "write_not_submitted": return t("未提交，请核对连接、轮次和文字。", "Not submitted. Check the connection, turn and text.");
+    default: return t("引导操作被拒绝", "Guidance request rejected") + " · " + code;
+  }
+}
+
+export function createSteering(session: ThreadSession, input: HTMLTextAreaElement, update: () => void) {
+  // Composer owns one draft object per workspace and tree. Guidance keeps
+  // its own text, never the regular selection, attachment or upload state.
+  const locals = new WeakMap<Draft, Local>();
+  let draft: Draft & { readOnlyReason?: string };
+  let local: Local;
+  let view: View | undefined;
+  let editing = false;
+  let pinned = "";
+  const strip = element("div", "", "steer-strip");
+  const actions = element("div", "", "steer-line");
+  const toggle = element("button", "", "steer-toggle");
+  toggle.type = "button";
+  toggle.append(steerLabel());
+  toggle.setAttribute("aria-controls", input.id);
+  const retarget = element("button", t("改为引导当前轮", "Use for current turn"), "quiet");
+  const restore = element("button", t("移到草稿", "Move to draft"), "quiet");
+  const verify = element("button", t("重新核实", "Recheck"), "quiet");
+  const unlock = element("button", t("已自行核实", "Verified manually"), "quiet");
+  const dismiss = element("button", t("关闭提示", "Dismiss"), "quiet");
+  const hint = element("p", queued, "steer-warning");
+  hint.setAttribute("role", "status");
+  const notice = element("p", "", "feedback");
+  notice.setAttribute("role", "status");
+  hint.id = "steer-hint";
+  actions.append(retarget, restore, verify, unlock, dismiss);
+  strip.append(hint, notice, actions);
+  const items = element("section", "", "steer-queue");
+  const rows = new Map<string, ReturnType<typeof pendingRow>>();
+  items.hidden = true;
+  items.setAttribute("aria-label", t("引导状态", "Guidance status"));
+  document.getElementById("conversation-cards")!.append(items);
+
+  function current(v: View) {
+    return view === v && v.connection === session.connection && v.generation === session.generation
+      && v.workspace === session.workspace && v.tree_id === session.selectedTree && local === v.owner
+      && v.run === (session.root?.run_id ?? "") && v.start === (session.root?.start_seq ?? "")
+      && session.steeringGranted && supportsSteering(v.connection.negotiated)
+      && !session.deleteBlocked && !session.workflowTree && !session.isRemoved(v.tree_id)
+      && (session.root ? session.caughtUp && session.root.tree_id === v.tree_id : !session.loading);
+  }
+
+  function destination() {
+    const s = view?.snapshot;
+    const root: ProjectedRoot | null = session.root;
+    if (!view || !current(view) || !s || s.mode === "disabled" || view.failed
+        || root?.state !== "running" || root.cancelRequests?.has(view.tree_id)
+        || draft.sending || draft.cancel?.blocked || draft.unresolvedAt !== undefined || draft.readOnlyReason
+        || BigInt(s.binding_seq) > BigInt(root.head_seq)) return "";
+    return [view.connection.negotiated.instance_id, supportsShared(view.connection.negotiated), s.run_id, s.start_seq, s.binding_seq].join("/");
+  }
+
+  function settle(owner: Local, op: Write) {
+    if (owner.write !== op) return;
+    if (op.edit && owner.edit === op.edit) delete owner.edit;
+    delete owner.write;
+    delete owner.message;
+  }
+
+  // A receipt may be lost after commit, or the new turn may already be on
+  // screen. Use only the original IDs for verification. Never repeat a write.
+  async function reconcile(v: View, snapshot: TurnSteersResult) {
+    const op = v.owner.write;
+    if (!op?.ticket) return;
+    const ack = v.connection.negotiated;
+    if (op.instance !== ack.instance_id || op.shared !== supportsShared(ack)) {
+      op.checked = false;
+      v.owner.message = t("连接或资料授权已变，请在原连接核实引导回执。", "Connection or context access changed. Check the guidance receipt on the original connection.");
+      return;
+    }
+    const steer_id = op.withdraw ?? op.ticket;
+    let result = snapshot;
+    if (op.unknown && (op.run !== result.run_id || !result.items.some(item => item.steer_id === steer_id))) {
+      result = await get_turn_steers({ params: { workspace: v.workspace, tree_id: v.tree_id, run_id: op.run, steer_id } });
+    }
+    if (!current(v) || op !== v.owner.write || result.run_id !== op.run || result.start_seq !== op.start
+      || op.instance !== ack.instance_id || op.shared !== supportsShared(ack)) return;
+    const row = result.items.find(item => item.steer_id === steer_id);
+    if (row && (!op.withdraw || row.state === "withdrawn" || op.unknown && !withdrawable(row))) {
+      settle(v.owner, op);
+      if (result !== snapshot || op.withdraw) v.owner.message = statuses[row.state] + " · " + steer_id;
+    } else if (op.unknown) op.checked = true;
+  }
+
+  // Coalesce pushes while a read is in flight. Typing, tool progress and
+  // assistant deltas neither invalidate the target nor trigger a query.
+  async function refresh(v: View) {
+    if (!current(v)) return;
+    if (v.reading) {
+      v.dirty = true;
+      return;
+    }
+    v.reading = true;
+    try {
+      do {
+        v.dirty = false;
+        const { workspace, tree_id, run } = v;
+        const minimum = session.root?.head_seq;
+        const snapshot = await get_turn_steers({ params: { workspace, tree_id, ...(run && { run_id: run }) } });
+        if (!current(v)) return;
+        if (run && (snapshot.run_id !== run || snapshot.start_seq !== v.start)
+          || minimum && BigInt(snapshot.head_seq) < BigInt(minimum)
+          || v.snapshot && BigInt(snapshot.head_seq) < BigInt(v.snapshot.head_seq)) throw new Error();
+        if (v.dirty) continue;
+        await reconcile(v, snapshot);
+        if (!current(v)) return;
+        if (v.dirty) continue;
+        v.snapshot = snapshot;
+        v.failed = false;
+        renderItems(v);
+        // Pinned history is read-only. Its unresolved items remain actionable
+        // separately, with their own original run ID and live permissions.
+        const past = pinned;
+        if (past && past !== snapshot.run_id && (!v.past || v.refreshPast)) {
+          try {
+            delete v.refreshPast;
+            const page = await get_turn_steers({ params: { workspace, tree_id, run_id: past } });
+            if (!current(v)) return;
+            if (pinned === past && !v.dirty) {
+              if (page.run_id !== past || BigInt(page.head_seq) < BigInt(snapshot.head_seq)) throw new Error();
+              v.past = page;
+              v.pastFailed = false;
+              renderItems(v);
+            } else if (pinned === past) v.refreshPast = true;
+          } catch {
+            if (current(v) && pinned === past) {
+              delete v.past;
+              v.pastFailed = true;
+              renderItems(v);
+            }
+          }
+        }
+      } while (v.dirty);
+    } catch {
+      if (current(v)) {
+        v.failed = true;
+        delete v.past;
+        delete v.snapshot;
+        renderItems(v);
+      }
+    } finally {
+      v.reading = false;
+      if (current(v)) {
+        if (v.dirty) void refresh(v);
+        update();
+      }
+    }
+  }
+
+  function request(v: View) {
+    // Send the stream acknowledgement first.
+    queueMicrotask(() => void refresh(v));
+  }
+
+  function sync(event?: TreeEvent) {
+    const { generation, connection, workspace, selectedTree: tree_id, root } = session;
+    if (view && !current(view)) {
+      if (view.owner.write) delete view.owner.write.checked;
+      if (view.owner === local && view.run !== root?.run_id) delete local.message;
+      delete view.snapshot;
+      delete view.past;
+      renderItems(view);
+      view = undefined;
+    }
+    if (!view) {
+      if (!tree_id || !workspace || connection.status !== "connected" || !session.steeringGranted || !supportsSteering(connection.negotiated)
+          || session.workflowTree || session.deleteBlocked || session.isRemoved(tree_id)
+          || (root ? !session.caughtUp || root.tree_id !== tree_id : session.loading)) return;
+      view = { generation, connection, workspace, tree_id, run: root?.run_id ?? "", start: root?.start_seq ?? "", owner: local };
+      request(view);
+      return;
+    }
+    if (!event) return;
+    const row = event.payload as { run_id?: string; task_id?: string };
+    if (event.type === "run.finished" || event.type === "handoff.applied"
+        || (event.type === "candidate.switched" || event.type === "task.cancel_requested") && row.task_id === tree_id) {
+      delete view.snapshot;
+      request(view);
+    } else if ((event.type === "steer.queued" || event.type === "steer.state")
+        && (row.run_id === view.run || row.run_id === local.write?.run || row.run_id === pinned)) {
+      if (row.run_id === pinned) view.refreshPast = true;
+      request(view);
+    }
+  }
+
+  function moveToDraft(text: string) {
+    const prior = draft.edits.input?.value;
+    draft.edits.input = { value: prior ? prior + "\n" + text : text };
+    draft.revision = (draft.revision ?? 0) + 1;
+    local.editing = false;
+    update();
+    input.focus();
+  }
+
+  function pendingRow(item: SteerItem) {
+    const row = element("div", "", "steer-row");
+    const details = element("details");
+    const summary = element("summary");
+    const status = element("span");
+    const origin = element("code");
+    const text = element("p", "", "steer-text");
+    const take = element("button", t("取回到草稿", "Copy to draft"), "quiet");
+    const withdraw = element("button", t("撤回", "Withdraw"), "quiet steer-withdraw");
+    const number = " #" + item.queued_seq;
+    summary.append(steerLabel(), number, status, origin);
+    details.append(summary, text);
+    take.setAttribute("aria-label", take.textContent + number);
+    withdraw.setAttribute("aria-label", t("撤回引导", "Withdraw guidance") + number);
+    row.append(details, take, withdraw);
+    return { row, summary, status, origin, text, take, withdraw };
+  }
+
+  // Keep a disclosure and its controls mounted for the lifetime of one
+  // pending delivery. An updated snapshot only changes text and authority.
+  function renderItems(v: View) {
+    const pending = new Map<string, { snapshot: TurnSteersResult; item: SteerItem }>();
+    for (const snapshot of [v.snapshot, v.past]) {
+      if (!snapshot) continue;
+      for (const item of snapshot.items) {
+        if (item.state === "applied" || item.state === "continued" || item.state === "withdrawn") continue;
+        pending.set(snapshot.run_id + "/" + item.steer_id, { snapshot, item });
+      }
+    }
+    if (!pending.size && !rows.size) return;
+    resizePending(() => {
+      let restoreFocus = false;
+      for (const [id, card] of rows) {
+        if (pending.has(id)) continue;
+        restoreFocus ||= card.row.contains(document.activeElement);
+        card.row.remove();
+        rows.delete(id);
+      }
+      let index = 0;
+      for (const [id, { snapshot, item }] of pending) {
+        const card = rows.get(id) ?? pendingRow(item);
+        rows.set(id, card);
+        const { row, summary, status, origin, text, take, withdraw } = card;
+        if (items.children[index] !== row) items.insertBefore(row, items.children[index] ?? null);
+        index++;
+        const message = item.state === "queued" && snapshot.mode === "live"
+          ? t("等待投递", "Awaiting delivery") : statuses[item.state];
+        if (status.textContent !== message) status.textContent = message;
+        status.classList.toggle("steer-warning", item.state === "unknown" || item.state === "held");
+        const source = [v.past === snapshot && t("指定轮次 ", "Selected turn ") + snapshot.run_id,
+          item.state === "unknown" && item.steer_id].filter(Boolean).join(" · ");
+        if (origin.textContent !== source) origin.textContent = source;
+        const body = steerText(item.input);
+        if (text.textContent !== body) text.textContent = body;
+        const valid = () => current(v) && !!v.snapshot && (v.snapshot === snapshot || v.past === snapshot);
+        const recover = item.state === "held" && recordedSteer(item.input);
+        if ((document.activeElement === take && !recover) || (document.activeElement === withdraw && !withdrawable(item))) {
+          summary.focus({ preventScroll: true });
+        }
+        take.hidden = !recover;
+        take.onclick = () => { if (recover && valid()) moveToDraft(recover); };
+        withdraw.hidden = !withdrawable(item);
+        withdraw.onclick = () => {
+          if (withdrawable(item) && valid() && !local.write) void submit(v, snapshot, item);
+        };
+      }
+      items.hidden = !rows.size;
+      if (restoreFocus) (items.querySelector("summary") ?? input).focus({ preventScroll: true });
+      return undefined;
+    });
+  }
+
+  function validation() {
+    const items = view?.snapshot?.items;
+    if (items?.length === 16 && items.every(item => item.state === "queued" || item.state === "deferred" || item.state === "sending")) {
+      return problem("steer_full");
+    }
+    const text = local.edit?.value;
+    if (!text) return "";
+    if (/[\uD800-\uDFFF]/u.test(text)) return t("文字包含无效的 Unicode 字符。", "Invalid Unicode in guidance.");
+    if (text.length > 8192 || new TextEncoder().encode(text).length > 8192) {
+      return t("每条引导最多 8192 个 UTF-8 字节。", "Limit each message to 8192 UTF-8 bytes.");
+    }
+    return "";
+  }
+
+  function canSend() {
+    return editing && !!local.edit && !!local.edit.target && local.edit.target === destination()
+      && !local.write && /\P{White_Space}/u.test(local.edit.value) && !validation();
+  }
+
+  async function submit(v: View, s: TurnSteersResult, item?: SteerItem) {
+    const { workspace, tree_id, connection, owner } = v;
+    const { run_id, start_seq, binding_seq } = s;
+    const ack = connection.negotiated;
+    const op: Write = { run: run_id, start: start_seq, instance: ack.instance_id, shared: supportsShared(ack) };
+    if (item) op.withdraw = item.steer_id;
+    else op.edit = owner.edit!;
+    owner.write = op;
+    delete owner.message;
+    const remember = (id: string) => { op.ticket = id; };
+    const valid = () => current(v) && owner.write === op && !v.failed && (item
+      ? v.snapshot === s || v.past === s
+      : editing && owner.edit === op.edit && destination() === op.edit!.target && v.snapshot?.mode === s.mode);
+    update();
+    try {
+      if (item) {
+        await withdraw_steer({ ack, current: valid, params: { workspace, tree_id, run_id, steer_id: item.steer_id } }, remember);
+      } else {
+        const params = { workspace, tree_id, run_id, start_seq, binding_seq, input: op.edit!.value };
+        await steer_turn({ ack, current: valid, params }, remember);
+      }
+      if (owner.write !== op) return;
+      if (current(v)) {
+        settle(owner, op);
+        if (item) owner.message = statuses.withdrawn;
+      } else op.unknown = true;
+    } catch (error) {
+      if (owner.write !== op) return;
+      const code = (error as BridgeError | null)?.code;
+      if (op.ticket && (code === "run_unresolved" || !code)) op.unknown = true;
+      else {
+        delete owner.write;
+        if (current(v)) owner.message = problem(code ?? "write_not_submitted");
+      }
+    } finally {
+      if (view?.owner === owner) {
+        if (op.run === pinned) view.refreshPast = true;
+        request(view);
+      }
+      update();
+    }
+  }
+
+  toggle.onclick = event => {
+    if (event.detail > 1 || toggle.hidden || toggle.disabled) return;
+    local.editing = !editing;
+    update();
+    input.focus();
+  };
+  restore.onclick = () => {
+    if (!local.edit || local.write || session.deleteBlocked) return;
+    const text = local.edit.value;
+    delete local.edit;
+    moveToDraft(text);
+  };
+  retarget.onclick = () => {
+    if (!destination() || !local.edit || local.write) return;
+    local.edit = { value: local.edit.value, target: destination() };
+    update();
+    input.focus();
+  };
+  verify.onclick = () => {
+    if (!view) return;
+    view.refreshPast = true;
+    void refresh(view);
+  };
+  dismiss.onclick = () => {
+    delete local.message;
+    update();
+  };
+  unlock.onclick = event => {
+    if (event.detail > 1 || !local.write?.checked || !view || !current(view) || view.reading || view.failed) return;
+    delete local.write;
+    update();
+  };
+
+  function render(owner: Draft, event?: TreeEvent) {
+    draft = owner;
+    local = locals.get(owner) ?? {};
+    locals.set(owner, local);
+    sync(event);
+    const target = destination();
+    const enabled = !!target;
+    if (!local.edit && !local.write && (session.root?.state !== "running" || !session.steeringGranted
+        || view?.snapshot?.mode === "disabled")) delete local.editing;
+    editing = !session.workflowTree && (local.editing ?? (enabled && !owner.edits.input && !owner.attachment));
+    const s = view?.snapshot;
+    const stale = !!local.edit && local.edit.target !== target;
+    const op = local.write;
+    const busy = !!op && !op.unknown;
+    const next = enabled && s?.mode === "queue";
+    const problemItem = [s, view?.past].some(page => page?.items.some(item => item.state === "unknown"));
+    const queuedItems = s?.items.some(item => item.state === "deferred" || item.state === "queued" && s.mode === "queue");
+    const action = editing ? t("切换到下一轮草稿", "Switch to next turn draft")
+      : local.edit ? t("返回引导草稿", "Resume guidance draft") : t("切换到引导", "Switch to guidance");
+    const method = !enabled || stale ? t("原目标已变化或暂不可用", "Original turn changed or unavailable")
+      : next ? t("排队引导", "Queue guidance") : t("本轮引导", "Guide this turn");
+    const explanation = t("仅发送文字，沿用当前模型。Ctrl+Enter 发送。", "Text only, using the current model. Ctrl+Enter to send.");
+    const label = [method, action, explanation, enabled && !next && t("若转为排队，续轮可能另计费。", "Queued follow-ups may cost extra.")]
+      .filter(Boolean).join(" · ");
+    toggle.hidden = session.workflowTree || !(editing || enabled || local.edit);
+    toggle.disabled = session.deleteBlocked;
+    toggle.setAttribute("aria-pressed", String(editing));
+    if (toggle.title !== label) {
+      toggle.title = label;
+      toggle.setAttribute("aria-label", t("引导", "Guidance") + " · " + label);
+    }
+    restore.hidden = !editing || !stale || !!op || session.deleteBlocked;
+    retarget.hidden = !editing || !enabled || !stale || !!op;
+    verify.hidden = !view || !(view.failed || view.pastFailed || op?.unknown || problemItem);
+    verify.disabled = !!view?.reading;
+    unlock.hidden = !op?.checked || !view || !!view.failed;
+    unlock.disabled = !!view?.reading;
+    dismiss.hidden = !local.message;
+    actions.hidden = restore.hidden && retarget.hidden && verify.hidden && unlock.hidden && dismiss.hidden;
+    hint.hidden = !(next && editing && !stale || queuedItems);
+    const message = [
+      editing && stale && method,
+      view?.failed && t("引导状态读取失败。", "Could not load guidance."),
+      view?.pastFailed && t("指定轮次的引导读取失败。", "Could not load guidance for the selected turn."),
+      op?.unknown && [(op.withdraw ? t("撤回结果待核实", "Withdrawal unconfirmed") : t("提交结果待核实", "Submission unconfirmed")),
+        op.ticket, op.run, t("请勿重复提交。", "Do not resubmit.")].join(" · "),
+      busy && (op.withdraw ? t("正在撤回…", "Withdrawing…") : t("等待受理…", "Awaiting receipt…")),
+      local.message, editing && validation(),
+    ].filter(Boolean).join("\n");
+    if (notice.textContent !== message) notice.textContent = message;
+    notice.hidden = !message;
+    strip.hidden = session.workflowTree || hint.hidden && notice.hidden && actions.hidden;
+    for (const { withdraw } of rows.values()) {
+      withdraw.setAttribute("aria-disabled", String(!!op || !view?.snapshot));
+    }
+  }
+
+  return {
+    strip, toggle, render,
+    pinHistory(run: string) {
+      if (pinned === run) return;
+      pinned = run;
+      if (!view || !current(view)) return;
+      delete view.past;
+      delete view.pastFailed;
+      renderItems(view);
+      if (run && view.run !== run) request(view);
+      update();
+    },
+    get editing() { return editing; },
+    get value() { return local.edit?.value ?? ""; },
+    get disabled() { return !canSend(); },
+    get queue() { return view?.snapshot?.mode === "queue"; },
+    get warned() { return !hint.hidden; },
+    edit(value: string) {
+      local.editing = true;
+      if (value) local.edit = { value, target: local.edit?.target ?? destination() };
+      else delete local.edit;
+      delete local.message;
+      update();
+    },
+    send() {
+      if (!view?.snapshot || !canSend() || input.value !== local.edit!.value) return;
+      input.focus();
+      void submit(view, view.snapshot);
+    },
+  };
+}

@@ -198,6 +198,12 @@ html:lang(en) #history-scope:not([hidden]) ~ #output-scroll #conversation-cards:
 .candidate-notice.exhausted :is(strong, div:last-child) { color: var(--warn); }
 .task > .candidate-notice { grid-column: 1 / -1; }
 #output-scroll .output-end { font-size: 0.75rem; margin-top: 0.75rem; }
+#transcript .failure {
+  margin-block: 0.25rem 0.75rem;
+  color: var(--error);
+  font-size: 0.875rem;
+  line-height: var(--leading);
+}
 #transcript summary {
   font-size: 0.8125rem;
   line-height: var(--leading);
@@ -249,10 +255,54 @@ html:lang(en) #history-scope:not([hidden]) ~ #output-scroll #conversation-cards:
   white-space: break-spaces;
 }
 .output-body pre code { font: inherit; }
+.md-table {
+  position: relative;
+  max-width: 100%;
+  margin-block: 0.625rem;
+  overflow-x: auto;
+  scrollbar-width: thin;
+  border: 1px solid var(--line);
+  border-radius: 0.625rem;
+}
+.md-table > .md-line { position: absolute; top: 0; }
+.md-table table {
+  border-spacing: 0;
+  width: 100%;
+  font-size: 0.9375em;
+  line-height: var(--leading);
+}
+.md-table :is(th, td) {
+  min-width: 5rem;
+  vertical-align: top;
+  padding: 0.4375rem 0.6875rem;
+  white-space: normal;
+  overflow-wrap: break-word;
+  unicode-bidi: plaintext;
+}
+.md-table th { font-weight: 600; background: var(--side); }
+.md-table td { border-top: 1px solid var(--line); }
+.md-table :is(th, td) + :is(th, td) { border-inline-start: 1px solid var(--line); }
+.md-table tbody tr:hover { background: color-mix(in srgb, var(--tint) 40%, transparent); }
+.output-body .md-table .md-line:empty { height: 0; }
+.output-body .md-table code { white-space: pre; }
 .md-reference { color: var(--accent); }
 .md-address { color: var(--muted); font-size: 0.85em; }
 .output-tools { min-width: 0; }
 .output-tools summary { color: var(--muted); font-variant-numeric: tabular-nums; }
+.output-tools summary bdi {
+  display: inline-block;
+  vertical-align: bottom;
+  max-width: min(32ch, 100%);
+  margin-inline-start: 0.5rem;
+  padding-inline: 0.375rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--muted);
+  background: var(--side);
+  border-radius: 0.3125rem;
+  font: 0.75rem/1.75 var(--mono);
+}
 .output-tools ol {
   margin: 0.3125rem 0 0.625rem 0.3125rem;
   padding: 0 0 0 0.875rem;

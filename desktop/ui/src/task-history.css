@@ -61,6 +61,7 @@
   color: var(--muted);
   text-align: center;
 }
+#task-history .state[data-state="failed"] { color: var(--error); font-weight: 600; }
 #task-history .error { color: var(--error); }
 .task-history-scroll {
   border-top: 1px solid var(--line);
