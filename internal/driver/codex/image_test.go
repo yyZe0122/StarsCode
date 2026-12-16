@@ -13,7 +13,7 @@ import (
 )
 
 func TestDrawingDynamicRegistration(t *testing.T) {
-	launch := agentenv.Launch{Dir: t.TempDir()}
+	launch := agentenv.Launch{Dir: t.TempDir(), CodexFullAccess: true}
 	for _, ref := range []string{"", "019c0000-0000-7000-8000-000000000001"} {
 		reader, writer := io.Pipe()
 		rpc := transport{process: &proctree.InteractiveProcess{Process: &proctree.Process{}, Stdin: writer},
@@ -23,7 +23,7 @@ func TestDrawingDynamicRegistration(t *testing.T) {
 		go func() {
 			defer close(done)
 			defer writer.Close()
-			_, _ = rpc.bindThread(ctx, ref, launch, "model", false, false, nil, generateImageToolDefinition)
+			_, _ = rpc.bindThread(ctx, ref, launch, "model", dynamicTools(driver.HostTools{GenerateImageRegistered: true}, false, ""), nil, "")
 		}()
 		var req struct {
 			Method string
@@ -37,7 +37,7 @@ func TestDrawingDynamicRegistration(t *testing.T) {
 		reader.Close()
 		<-done
 		defs := req.Params.DynamicTools
-		if err != nil || req.Params.ApprovalPolicy != "untrusted" ||
+		if err != nil || req.Params.ApprovalPolicy != "never" ||
 			ref == "" && (req.Method != "thread/start" || len(defs) != 1 || defs[0].Name != "generate_image") ||
 			ref != "" && (req.Method != "thread/resume" || defs != nil) {
 			t.Fatal("wrong start/resume dynamic registration or approval policy", err)
@@ -50,7 +50,7 @@ func TestDrawingDynamicCall(t *testing.T) {
 		Name        string
 		InputSchema json.RawMessage
 	}
-	if json.Unmarshal(generateImageToolDefinition, &definition) != nil || definition.Name != "generate_image" ||
+	if json.Unmarshal(dynamicTools(driver.HostTools{GenerateImageRegistered: true}, false, "")[0], &definition) != nil || definition.Name != "generate_image" ||
 		string(definition.InputSchema) != driver.GenerateImageSchema {
 		t.Fatal("invalid dynamic tool")
 	}

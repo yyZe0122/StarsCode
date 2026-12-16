@@ -26,7 +26,7 @@ func DiscoverModels(ctx context.Context, launch agentenv.Launch) (models []agent
 	if err := ctx.Err(); err != nil {
 		return nil, "unknown", err
 	}
-	p, err := startManaged(launchCommand(launch,
+	p, _, err := startManaged(launchCommand(launch,
 		"-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
 		"--setting-sources=", "--strict-mcp-config", "--no-session-persistence", "--tools", ""))
 	if err != nil {

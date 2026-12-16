@@ -20,6 +20,7 @@ import (
 	"github.com/yyZe0122/starscode/v2/internal/platform/agentenv"
 	"github.com/yyZe0122/starscode/v2/internal/platform/pathsecurity"
 	"github.com/yyZe0122/starscode/v2/internal/platform/proctree"
+	"github.com/yyZe0122/starscode/v2/internal/promptlang"
 	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
 	"github.com/yyZe0122/starscode/v2/internal/version"
 )
@@ -28,7 +29,6 @@ const (
 	ID                 = providerconfig.CodexDriver
 	LimitedSteps       = driver.SelectionError("step_limit_unsupported")
 	startupWait        = 10 * time.Second
-	approvalPolicy     = "untrusted"
 	approvalsReviewer  = "user"
 	clientName         = "starscode"
 	projectDocMaxBytes = 0
@@ -60,7 +60,7 @@ func (Driver) Describe() driver.Capabilities {
 	return driver.Capabilities{
 		Modes: []driver.Mode{driver.Agent}, Effects: driver.AllEffects, CanBeChild: true, HostTasks: true,
 		NativeResume: true, NeedsApprovalBridge: true,
-		SupportsHandoff: true,
+		SupportsHandoff: true, ContextRecall: true,
 	}
 }
 
@@ -88,6 +88,9 @@ func (d Driver) Resume(ctx context.Context, backendRef string, spec driver.TurnS
 	if !ValidThreadID(backendRef) || backendRef != spec.Selection.BackendRef {
 		return nil, driver.BindingMismatch
 	}
+	if spec.ResumeHandoff != nil {
+		spec.ResumeHandoff = new(*spec.ResumeHandoff)
+	}
 	return d.bind(ctx, backendRef, spec)
 }
 
@@ -96,6 +99,15 @@ func (d Driver) bind(ctx context.Context, ref string, spec driver.TurnSpec) (_ d
 		return nil, err
 	}
 	if err := spec.CheckHostTools(); err != nil {
+		return nil, err
+	}
+	registration := spec.PromptLanguage
+	if ref != "" {
+		registration = spec.RegistrationLanguage
+	}
+	tools := dynamicTools(spec.HostTools, spec.WorkflowStar, registration)
+	digest, err := registrationDigest(ref, spec, tools)
+	if err != nil {
 		return nil, err
 	}
 	provider, model, ok := driver.SplitModelRef(spec.Selection.Model)
@@ -121,6 +133,9 @@ func (d Driver) bind(ctx context.Context, ref string, spec driver.TurnSpec) (_ d
 	if launch.OfficialScope != d.scope {
 		return nil, driver.BindingMismatch
 	}
+	if spec.RequireApproval {
+		launch.CodexFullAccess = false
+	}
 	rpc, err := startAppServer(startup, launch, d.policy)
 	if err != nil {
 		return nil, err
@@ -133,23 +148,24 @@ func (d Driver) bind(ctx context.Context, ref string, spec driver.TurnSpec) (_ d
 		}
 	}()
 	h := &Handle{rpc: rpc, ref: ref, workspace: launch.Dir, permission: spec.Selection.Permission, rules: spec.Rules,
-		delegation: spec.InvocationPrompt(""),
-		resuming:   ref != "", taskRegistered: spec.TaskRegistered, listModelsRegistered: spec.ListModelsRegistered,
-		generateImageRegistered: spec.GenerateImageRegistered, workflowStar: spec.WorkflowStar, effort: effort}
-	var additional []json.RawMessage
-	if spec.ListModelsRegistered {
-		additional = append(additional, listModelsToolDefinition)
-	}
-	if spec.GenerateImageRegistered {
-		additional = append(additional, generateImageToolDefinition)
-	}
+		promptLanguage: spec.PromptLanguage, delegation: spec.InvocationPrompt(""), toolsSHA256: digest,
+		resuming: ref != "", taskRegistered: spec.TaskRegistered, listModelsRegistered: spec.ListModelsRegistered,
+		generateImageRegistered: spec.GenerateImageRegistered, recallRegistered: spec.RecallRegistered, workflowStar: spec.WorkflowStar, effort: effort}
 	if h.resuming {
 		h.usageBase = tokenCounts{
 			Total: spec.PriorUsage.TotalTokens, Input: spec.PriorUsage.PromptTokens(), Output: spec.PriorUsage.OutputTokens,
 			Cached: spec.PriorUsage.CacheReadTokens, Write: spec.PriorUsage.CacheWriteTokens,
 		}
 	}
-	thread, err := rpc.bindThread(startup, ref, launch, model, h.taskRegistered, h.workflowStar, h.observeResumeUsage, additional...)
+	if spec.ResumeHandoff != nil {
+		h.resumeTurn = spec.ResumeHandoff.TurnID
+		// Apply the requested policy to notifications even before resume replies.
+		rpc.policy = threadPolicy{id: ref, cwd: launch.Dir, approval: launch.CodexApprovalPolicy(), full: launch.CodexFullAccess, resumeModel: model}
+		if err := h.verifyTurns(startup, ""); err != nil {
+			return nil, err
+		}
+	}
+	thread, err := rpc.bindThread(startup, ref, launch, model, tools, h.observeBeforeTurn, spec.PromptLanguage)
 	if err != nil {
 		return nil, err
 	}
@@ -168,13 +184,16 @@ func startAppServer(ctx context.Context, launch agentenv.Launch, policy func(con
 		policy = launch.CheckCodexCredentialPolicy
 	}
 	if err := policy(ctx); err != nil {
+		if errors.Is(err, driver.OfficialPermissionUnavailable) {
+			return nil, driver.OfficialPermissionUnavailable
+		}
 		return nil, err
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	args := launch.ArgsPrefix
-	if launch.LocalAuth {
+	if launch.LocalAuth || launch.CodexRoute {
 		// Keep a persisted remote-control preference from attaching other
 		// clients to the host's dedicated stdio app-server.
 		launch.Env = append(launch.Env, "CODEX_INTERNAL_APP_SERVER_REMOTE_CONTROL_DISABLED=1")
@@ -190,12 +209,12 @@ func startAppServer(ctx context.Context, launch agentenv.Launch, policy func(con
 		"-c", "project_doc_max_bytes=0",
 		"-c", "agents.enabled=false",
 		"-c", "features.multi_agent_v2=false",
-		"-c", "features."+mcpElicitation+"=true",
-		"-c", "features."+defaultUserInput+"=true",
+		"-c", fmt.Sprintf("features.%s=%t", mcpElicitation, !launch.CodexRoute),
+		"-c", fmt.Sprintf("features.%s=%t", defaultUserInput, !launch.CodexRoute),
 	)
-	if launch.CodexDiscovery {
+	if launch.CodexDiscovery || launch.CodexRoute {
 		args = append(args, "-c", fmt.Sprintf("sandbox_mode=%q", launch.CodexSandboxMode()), "-c", "notify=[]", "-c", "analytics.enabled=false")
-	} else {
+	} else if !launch.CodexFullAccess {
 		args = append(args,
 			"-c", "sandbox_workspace_write.network_access=false",
 			"-c", "sandbox_workspace_write.writable_roots=[]",
@@ -206,7 +225,7 @@ func startAppServer(ctx context.Context, launch agentenv.Launch, policy func(con
 	args = append(args, "app-server", "--listen", "stdio://", "--strict-config")
 	cmd := exec.Command(launch.Path, args...)
 	cmd.Dir, cmd.Env = launch.Dir, launch.Env
-	rpc, err := openTransport(cmd)
+	rpc, err := openTransport(cmd, launch.CodexRoute)
 	if err != nil {
 		return nil, err
 	}
@@ -225,7 +244,7 @@ type initResponse struct {
 
 func (t *transport) initialize(ctx context.Context, launch agentenv.Launch) error {
 	capabilities := map[string]bool{"experimentalApi": true}
-	if launch.LocalAuth {
+	if launch.LocalAuth || launch.CodexRoute {
 		// Never let initialization trigger automatic gateway browser login.
 		capabilities["explicitGatewayOauth"] = true
 	}
@@ -254,12 +273,12 @@ func (t *transport) initialize(ctx context.Context, launch agentenv.Launch) erro
 	if err := t.checkRequirements(ctx, launch); err != nil {
 		return err
 	}
-	if launch.LocalAuth {
+	if launch.LocalAuth || launch.CodexRoute {
 		if err := t.checkProvider(ctx, launch.CodexProvider); err != nil {
 			return err
 		}
 	}
-	if launch.LocalAuth && !launch.CodexDiscovery && runtime.GOOS == "windows" {
+	if launch.LocalAuth && launch.CodexSandboxMode() == "workspace-write" && runtime.GOOS == "windows" {
 		data, err := t.call(ctx, "windowsSandbox/readiness", nil, nil, nil)
 		if err != nil {
 			return err
@@ -268,7 +287,7 @@ func (t *transport) initialize(ctx context.Context, launch agentenv.Launch) erro
 			Status string `json:"status"`
 		}
 		if json.Unmarshal(data, &readiness) != nil || readiness.Status != "ready" {
-			return errors.New("Codex Windows sandbox is not ready")
+			return fmt.Errorf("%w: Codex Windows sandbox is not ready", driver.OfficialPermissionUnavailable)
 		}
 	}
 	return nil
@@ -319,7 +338,7 @@ func (t *transport) checkConfig(ctx context.Context, launch agentenv.Launch) err
 		return errors.New("invalid Codex config/read response")
 	}
 	cfg := response.Config
-	if launch.LocalAuth {
+	if launch.LocalAuth || launch.CodexRoute {
 		if !launch.CodexProvider.MatchesConfig(cfg.ModelProvider, cfg.OpenAIBaseURL, cfg.ModelProviders) ||
 			cfg.ChatGPTBaseURL != nil && *cfg.ChatGPTBaseURL != chatGPTBaseURL {
 			return errors.New("Codex effective configuration conflicts with the selected provider")
@@ -329,7 +348,7 @@ func (t *transport) checkConfig(ctx context.Context, launch agentenv.Launch) err
 			!requiredFlag(cfg.Features.Apps, false) || !requiredFlag(cfg.Features.SkipSkills, true) {
 			return errors.New("Codex effective configuration conflicts with the local integration policy")
 		}
-		if launch.CodexDiscovery {
+		if launch.CodexDiscovery || launch.CodexRoute {
 			if cfg.SandboxMode != launch.CodexSandboxMode() || len(cfg.Notify) > 0 ||
 				!requiredFlag(cfg.CheckForUpdate, false) || !requiredFlag(cfg.Analytics.Enabled, false) {
 				return errors.New("Codex model discovery requires read-only settings and disabled background integrations")
@@ -343,16 +362,19 @@ func (t *transport) checkConfig(ctx context.Context, launch agentenv.Launch) err
 	}
 	if cfg.AuthStore != launch.CodexAuthStore || cfg.MCPStore != credentialStore ||
 		cfg.DocsBytes == nil || *cfg.DocsBytes != projectDocMaxBytes ||
-		!requiredFlag(cfg.Agents.Enabled, false) || !multiAgentDisabled(cfg.Features.MultiAgentV2) ||
-		!requiredFlag(cfg.Features.MCPElicit, true) || !requiredFlag(cfg.Features.UserInput, true) {
+		!requiredFlag(cfg.Agents.Enabled, false) || !featureDisabled(cfg.Features.MultiAgentV2) ||
+		!requiredFlag(cfg.Features.MCPElicit, !launch.CodexRoute) || !requiredFlag(cfg.Features.UserInput, !launch.CodexRoute) {
 		return errors.New("Codex effective configuration disagrees with the fixed runtime policy")
+	}
+	if launch.CodexRoute {
+		return checkRouteConfig(result, launch)
 	}
 	return nil
 }
 
-// A CLI boolean overlay on an existing multi_agent_v2 table preserves its
+// A CLI boolean overlay on an existing feature table preserves its
 // other keys and sets the nested enabled flag in config/read.
-func multiAgentDisabled(raw json.RawMessage) bool {
+func featureDisabled(raw json.RawMessage) bool {
 	if string(raw) == "false" {
 		return true
 	}
@@ -377,12 +399,20 @@ func (t *transport) checkProvider(ctx context.Context, provider agentenv.CodexPr
 	if json.Unmarshal(data, &result) != nil || result.DefaultID != provider.ID {
 		return errors.New("Codex returned an unexpected default provider")
 	}
+	found := false
 	for _, entry := range result.Data {
-		if entry.ID == provider.ID && entry.BaseURL == provider.BaseURL {
-			return nil
+		if entry.ID != provider.ID {
+			continue
 		}
+		if t.routing && (found || entry.BaseURL != provider.BaseURL) {
+			return errRoute
+		}
+		found = found || entry.BaseURL == provider.BaseURL
 	}
-	return errors.New("Codex did not confirm the selected provider endpoint")
+	if !found {
+		return errors.New("Codex did not confirm the selected provider endpoint")
+	}
+	return nil
 }
 
 func requiredFlag(got *bool, want bool) bool {
@@ -416,13 +446,13 @@ func (t *transport) checkRequirements(ctx context.Context, launch agentenv.Launc
 	if json.Unmarshal(data, &response) != nil || json.Unmarshal(response.Requirements, &required) != nil {
 		return fmt.Errorf("invalid Codex %s response", method)
 	}
-	approvalAllowed, err := allowsUntrusted(required.ApprovalPolicies)
+	approvalAllowed, err := allowsApproval(required.ApprovalPolicies, launch.CodexApprovalPolicy())
 	if err != nil {
 		return fmt.Errorf("invalid Codex %s response: %w", method, err)
 	}
 	mcpEnabled, mcpSpecified := required.Features[mcpElicitation]
 	inputEnabled, inputSpecified := required.Features[defaultUserInput]
-	if launch.LocalAuth {
+	if launch.LocalAuth || launch.CodexRoute {
 		provider := launch.CodexProvider.ID
 		if required.AllowLocal != nil && !*required.AllowLocal ||
 			required.ModelProvider != nil && *required.ModelProvider != provider ||
@@ -436,25 +466,34 @@ func (t *transport) checkRequirements(ctx context.Context, launch agentenv.Launc
 			return errors.New("Codex managed requirements enable external integrations")
 		}
 	}
+	if !approvalAllowed || !allowed(required.ApprovalsReviewer, approvalsReviewer) ||
+		!allowed(required.Sandboxes, launch.CodexSandboxMode()) {
+		return driver.OfficialPermissionUnavailable
+	}
 	if (required.AuthStore != nil && *required.AuthStore != launch.CodexAuthStore) ||
 		(required.MCPStore != nil && *required.MCPStore != credentialStore) ||
-		!approvalAllowed || !allowed(required.ApprovalsReviewer, approvalsReviewer) ||
-		!allowed(required.Sandboxes, launch.CodexSandboxMode()) || required.Features["multi_agent_v2"] ||
-		(mcpSpecified && !mcpEnabled) || (inputSpecified && !inputEnabled) {
+		required.Features["multi_agent_v2"] ||
+		(mcpSpecified && mcpEnabled == launch.CodexRoute) || (inputSpecified && inputEnabled == launch.CodexRoute) {
 		return errors.New("Codex managed requirements conflict with the fixed runtime policy")
+	}
+	if launch.CodexRoute {
+		return checkRouteRequirements(response.Requirements, required.Features, launch.CodexVersion)
 	}
 	return nil
 }
 
 func allowsUntrusted(policies []json.RawMessage) (bool, error) {
+	return allowsApproval(policies, "untrusted")
+}
+
+func allowsApproval(policies []json.RawMessage, want string) (bool, error) {
 	allowed := len(policies) == 0
 	for _, policy := range policies {
 		var name string
 		if err := json.Unmarshal(policy, &name); err == nil {
 			switch name {
-			case approvalPolicy:
-				allowed = true
-			case "on-request", "never":
+			case "untrusted", "on-request", "never":
+				allowed = allowed || name == want
 			default:
 				return false, errors.New("unknown Codex approval policy")
 			}
@@ -496,7 +535,7 @@ type bindingResponse struct {
 	Cwd               string        `json:"cwd"`
 	WorkspaceRoots    []string      `json:"runtimeWorkspaceRoots"`
 	Model             string        `json:"model"`
-	ApprovalPolicy    string        `json:"approvalPolicy"`
+	ApprovalPolicy    any           `json:"approvalPolicy"` // a granular object never matches a requested string
 	ApprovalsReviewer string        `json:"approvalsReviewer"`
 	Sandbox           sandboxPolicy `json:"sandbox"`
 }
@@ -525,16 +564,16 @@ func (s sandboxPolicy) workspaceOnly(cwd string) bool {
 	return err == nil && samePath(root, cwd) && samePath(resolved, cwd)
 }
 
-func (t *transport) bindThread(ctx context.Context, ref string, launch agentenv.Launch, model string, taskRegistered, workflowStar bool, onNotification func(rpcMessage) error, additional ...json.RawMessage) (string, error) {
+func (t *transport) bindThread(ctx context.Context, ref string, launch agentenv.Launch, model string, tools []json.RawMessage, onNotification func(rpcMessage) error, lang promptlang.Language) (string, error) {
 	cwd := launch.Dir
 	method := "thread/start"
 	// 0.177.4 can default to auto_review. Keep the typed RPC overrides on
 	// start and resume. "untrusted" is invalid as a public TOML setting.
 	params := map[string]any{
 		"sandbox":        launch.CodexSandboxMode(),
-		"approvalPolicy": approvalPolicy, "approvalsReviewer": approvalsReviewer,
+		"approvalPolicy": launch.CodexApprovalPolicy(), "approvalsReviewer": approvalsReviewer,
 	}
-	if launch.LocalAuth {
+	if launch.LocalAuth || launch.CodexRoute {
 		// A provider override alone can reset a resumed thread to its default model.
 		params["modelProvider"] = launch.CodexProvider.ID
 	}
@@ -543,17 +582,13 @@ func (t *transport) bindThread(ctx context.Context, ref string, launch agentenv.
 	}
 	if ref == "" {
 		params["cwd"] = cwd
-		var tools []json.RawMessage
-		if taskRegistered {
-			primary := taskToolDefinition
-			if workflowStar {
-				primary = workflowTaskToolDefinition
-			}
-			if err := json.Unmarshal(primary, &tools); err != nil {
-				return "", err
-			}
+		if launch.CodexRoute {
+			params["ephemeral"] = true
+			params["environments"] = []any{}
+			params["experimentalRawEvents"] = true
+			params["baseInstructions"] = driver.ModelSelectionPrompt(lang)
 		}
-		if tools = append(tools, additional...); len(tools) != 0 {
+		if len(tools) != 0 {
 			params["dynamicTools"] = tools
 		}
 	} else {
@@ -569,12 +604,9 @@ func (t *transport) bindThread(ctx context.Context, ref string, launch agentenv.
 		return "", fmt.Errorf("invalid Codex %s response", method)
 	}
 	thread := reply.Thread
-	if launch.LocalAuth && (reply.ModelProvider != launch.CodexProvider.ID || thread.ModelProvider != launch.CodexProvider.ID ||
-		thread.CLIVersion != launch.CodexVersion) {
+	if thread.CLIVersion != launch.CodexVersion || (launch.LocalAuth || launch.CodexRoute) &&
+		(reply.ModelProvider != launch.CodexProvider.ID || thread.ModelProvider != launch.CodexProvider.ID) {
 		return "", fmt.Errorf("Codex %s returned an unexpected provider or thread version", method)
-	}
-	if thread.Status.Type != "idle" {
-		return "", fmt.Errorf("Codex %s did not return an idle thread", method)
 	}
 	for _, root := range reply.WorkspaceRoots {
 		if !samePath(root, cwd) {
@@ -582,12 +614,81 @@ func (t *transport) bindThread(ctx context.Context, ref string, launch agentenv.
 		}
 	}
 	if !ValidThreadID(thread.ID) || (ref != "" && thread.ID != ref) || thread.Parent != "" ||
-		thread.Ephemeral == nil || *thread.Ephemeral || !samePath(reply.Cwd, cwd) || !samePath(thread.Cwd, cwd) ||
-		reply.Model != model || (thread.Model != "" && thread.Model != model) ||
-		reply.ApprovalPolicy != approvalPolicy || reply.ApprovalsReviewer != approvalsReviewer || !reply.Sandbox.workspaceOnly(cwd) {
+		!requiredFlag(thread.Ephemeral, launch.CodexRoute) || !samePath(reply.Cwd, cwd) || !samePath(thread.Cwd, cwd) ||
+		reply.Model != model || (thread.Model != "" && thread.Model != model) {
 		return "", fmt.Errorf("Codex %s returned an incompatible thread binding", method)
 	}
+	policy := threadPolicy{id: thread.ID, cwd: cwd, approval: launch.CodexApprovalPolicy(), full: launch.CodexFullAccess, resumeModel: t.policy.resumeModel}
+	if launch.CodexRoute {
+		if !isolatedThread(raw) || thread.Model != model {
+			return "", errRoute
+		}
+		policy.routeModel, policy.routeProvider = model, reply.ModelProvider
+	}
+	if !policy.matches(reply.ApprovalPolicy, reply.ApprovalsReviewer, reply.Sandbox) {
+		return "", driver.OfficialPermissionUnavailable
+	}
+	if thread.Status.Type != "idle" {
+		if policy.resumeModel != "" {
+			return "", driver.HandoffResumeUnverified
+		}
+		return "", fmt.Errorf("Codex %s did not return an idle thread", method)
+	}
+	t.policy = policy
 	return thread.ID, nil
+}
+
+type threadPolicy struct {
+	id, cwd, approval         string
+	resumeModel               string
+	full                      bool
+	routeModel, routeProvider string
+}
+
+func (p threadPolicy) matches(approval any, reviewer string, s sandboxPolicy) bool {
+	if approval != p.approval || reviewer != approvalsReviewer {
+		return false
+	}
+	if p.routeModel != "" {
+		return s.Type == "readOnly" && requiredFlag(s.NetworkAccess, false) && len(s.WritableRoots) == 0
+	}
+	if p.full {
+		return s.Type == "dangerFullAccess" && s.WritableRoots == nil && s.NetworkAccess == nil &&
+			s.ExcludeTmpdirEnvVar == nil && s.ExcludeSlashTmp == nil
+	}
+	return s.workspaceOnly(p.cwd)
+}
+
+// The settings notification uses sandboxPolicy instead of the thread
+// binding's sandbox field. Check it before dispatching any further calls.
+func (p threadPolicy) checkUpdate(raw json.RawMessage) error {
+	var update struct {
+		ThreadID string `json:"threadId"`
+		Settings struct {
+			Cwd          string            `json:"cwd"`
+			Model        string            `json:"model"`
+			Provider     string            `json:"modelProvider"`
+			Environments []json.RawMessage `json:"environments"`
+			Approval     any               `json:"approvalPolicy"`
+			Reviewer     string            `json:"approvalsReviewer"`
+			Sandbox      sandboxPolicy     `json:"sandboxPolicy"`
+		} `json:"threadSettings"`
+	}
+	if json.Unmarshal(raw, &update) != nil || update.ThreadID == "" {
+		return driver.OfficialPermissionUnavailable
+	}
+	s := update.Settings
+	if p.routeModel != "" && (update.ThreadID != p.id || s.Model != p.routeModel || s.Provider != p.routeProvider ||
+		s.Environments == nil || len(s.Environments) != 0) {
+		return errRoute
+	}
+	if update.ThreadID == p.id && (!samePath(s.Cwd, p.cwd) || !p.matches(s.Approval, s.Reviewer, s.Sandbox)) {
+		return driver.OfficialPermissionUnavailable
+	}
+	if update.ThreadID == p.id && p.resumeModel != "" && s.Model != "" && s.Model != p.resumeModel {
+		return driver.BindingMismatch
+	}
+	return nil
 }
 
 func samePath(reported, expected string) bool {
@@ -595,6 +696,7 @@ func samePath(reported, expected string) bool {
 }
 
 type Handle struct {
+	promptLanguage          promptlang.Language
 	rpc                     *transport
 	ref                     string
 	workspace               string
@@ -603,9 +705,12 @@ type Handle struct {
 	rules                   driver.RuleBundle
 	delegation              string
 	resuming                bool
+	resumeTurn              string
+	toolsSHA256             string
 	taskRegistered          bool
 	listModelsRegistered    bool
 	generateImageRegistered bool
+	recallRegistered        bool
 	workflowStar            bool
 	usageBase               tokenCounts
 	ran                     atomic.Bool

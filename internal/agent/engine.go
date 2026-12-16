@@ -14,6 +14,7 @@ import (
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/injectscan"
+	"github.com/yyZe0122/starscode/v2/internal/promptlang"
 	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
 	"github.com/yyZe0122/starscode/v2/internal/providers"
 	"github.com/yyZe0122/starscode/v2/internal/session"
@@ -66,9 +67,13 @@ type Question struct {
 type Event = driver.Event
 
 type RunOptions struct {
-	Emit  func(Event)
-	Ask   func(context.Context, Question) (string, error)
-	Inbox <-chan string
+	PromptLanguage promptlang.Language
+
+	Emit     func(Event)
+	Ask      func(context.Context, Question) (string, error)
+	Inbox    <-chan string
+	Steering *driver.Steering
+	Steered  bool
 
 	Effort              *string
 	Candidate           bool
@@ -79,13 +84,18 @@ type RunOptions struct {
 	ReadMedia      func(context.Context, providerapi.MediaRef) ([]byte, error)
 	WriteImage     func(context.Context, []byte) (providerapi.MediaRef, error)
 	GenerateImage  driver.ImageGenerator
+	RecallContext  driver.RecallContext
 	WorkflowPlanet bool
 	Selection      *driver.Selection
 	Tasks          driver.TaskHooks
 	Rules          *driver.RuleBundle
 	RulesApplied   driver.RuleReceipt
 	Handoff        *driver.Handoff
+	ResolveImport  driver.ResolveImport
 	HandoffApplied driver.HandoffReceipt
+	ResumeHandoff  *driver.ResumePoint
+	CommitProgress func(driver.ResumePoint) error
+	ChildFinal     func(string)
 	taskStart      func() (driver.RuleReceipt, error)
 	taskEnd        func(error)
 	taskParentID   string
@@ -268,8 +278,8 @@ func (e *Engine) resolve(ref string) (binding, error) {
 	return e.bindModel(*resolved)
 }
 
-func (e *Engine) resolveRules(workspace string, selected driver.Selection) (driver.RuleBundle, error) {
-	return providerconfig.ResolveRulesWithObserver(e.ConfigDir, workspace, selected, e.observeScan)
+func (e *Engine) resolveRules(lang promptlang.Language, workspace string, selected driver.Selection) (driver.RuleBundle, error) {
+	return providerconfig.ResolveRulesFor(lang, e.ConfigDir, workspace, selected, nil, "", e.observeScan)
 }
 
 // PrepareModel validates the chosen adapter locally and caches it for Run.

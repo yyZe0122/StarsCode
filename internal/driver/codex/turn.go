@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/platform/proctree"
@@ -28,6 +29,84 @@ type inputText struct {
 	Text string `json:"text"`
 }
 
+type turnStartParams struct {
+	ThreadID  string       `json:"threadId"`
+	Input     [1]inputText `json:"input"`
+	Effort    string       `json:"effort,omitempty"`
+	handoff   bool
+	requestID string
+}
+
+type echoedItem struct {
+	Type    string          `json:"type"`
+	Content json.RawMessage `json:"content"`
+}
+
+func (item echoedItem) matches(input string, size int) bool {
+	var content []struct {
+		Type string          `json:"type"`
+		Text json.RawMessage `json:"text"`
+	}
+	if item.Type != "userMessage" || json.Unmarshal(item.Content, &content) != nil ||
+		len(content) != 1 || content[0].Type != "text" {
+		return false
+	}
+	var text string
+	body := content[0].Text
+	return size-len(body) <= maxRPCLine && json.Unmarshal(body, &text) == nil && text == input &&
+		(!strings.ContainsRune(text, utf8.RuneError) || driver.ValidJSONUnicode(body))
+}
+
+// Only the echoed text may use the extra space. Keep turn ownership so the
+// normal start-response and early-notice checks still run before the receipt.
+func (start *turnStartParams) compactEcho(m *rpcMessage, size int) bool {
+	raw := &m.Params
+	switch m.Method {
+	case "":
+		if string(m.ID) != start.requestID || m.Error != nil {
+			return false
+		}
+		raw = &m.Result
+	case "item/started", "item/completed", "turn/started", "turn/completed":
+		if m.ID != nil {
+			return false
+		}
+	default:
+		return false
+	}
+	var notice struct {
+		turnRef
+		Item echoedItem `json:"item"`
+		Turn struct {
+			turnState
+			Items []echoedItem `json:"items"`
+		} `json:"turn"`
+	}
+	if json.Unmarshal(*raw, &notice) != nil || (m.Method != "" || notice.ThreadID != "") && notice.ThreadID != start.ThreadID {
+		return false
+	}
+	if m.Method == "item/started" || m.Method == "item/completed" {
+		if !validItemID(notice.TurnID) || !notice.Item.matches(start.Input[0].Text, size) {
+			return false
+		}
+		*raw, _ = json.Marshal(notice.turnRef)
+		return true
+	}
+	if !validItemID(notice.Turn.ID) {
+		return false
+	}
+	for _, entry := range notice.Turn.Items {
+		if entry.matches(start.Input[0].Text, size) {
+			*raw, _ = json.Marshal(struct {
+				ThreadID string    `json:"threadId,omitempty"`
+				Turn     turnState `json:"turn"`
+			}{notice.ThreadID, notice.Turn.turnState})
+			return true
+		}
+	}
+	return false
+}
+
 type injectedMessage struct {
 	Type    string      `json:"type"`
 	Role    string      `json:"role"`
@@ -40,21 +119,26 @@ const (
 )
 
 func (h *Handle) injectRules(ctx context.Context, opts driver.TurnOptions) error {
-	content := []inputText{{Type: "input_text", Text: rulesClear}}
+	content := []inputText{{Type: "input_text", Text: h.promptLanguage.Text("仅对紧接的这一轮清空此前所有 StarsCode 规则。本轮没有 StarsCode 规则。", rulesClear)}}
 	if h.rules.Text != "" {
 		if opts.RulesApplied == nil {
 			return errors.New("Codex requires a rule receipt callback")
 		}
-		content = []inputText{{"input_text", rulesReplace}, {"input_text", h.rules.Text}}
+		content = []inputText{{"input_text", h.promptLanguage.Text("以下 StarsCode 规则仅适用于紧接的这一轮，取代此前所有 StarsCode 规则。", rulesReplace)}, {"input_text", h.rules.Text}}
 	}
 	// Keep the rules in their own input_text. The turn header is refreshed
 	// even when clearing rules on a resumed thread with a frozen tool list.
-	if h.delegation != "" && !opts.Tasks.WorkflowStar && !opts.WorkflowPlanet {
+	if h.workflowStar && h.resuming {
+		// A resumed thread keeps the original tool description, even after
+		// the user switches languages for a new supervision turn.
+		guidance, _ := driver.HostToolText(h.promptLanguage, "task", true)
+		content[0].Text = guidance + "\n\n" + content[0].Text
+	} else if h.delegation != "" && !opts.Tasks.WorkflowStar && !opts.WorkflowPlanet {
 		content[0].Text = h.delegation + "\n\n" + content[0].Text
 	}
 	receipt, err := h.rpc.call(ctx, "thread/inject_items", map[string]any{
 		"threadId": h.ref, "items": []injectedMessage{{Type: "message", Role: "developer", Content: content}},
-	}, h.observeResumeUsage, nil)
+	}, h.observeBeforeTurn, nil)
 	if err != nil {
 		return err
 	}
@@ -80,8 +164,13 @@ func (h *Handle) RunTurn(ctx context.Context, input string, opts driver.TurnOpti
 	if h.workflowStar != opts.Tasks.WorkflowStar || !h.hostTools().Ready(opts) {
 		return "", driver.PermissionUnsupported
 	}
+	if opts.ResolveImport != nil || h.resumeTurn != "" && opts.Handoff == nil {
+		return "", driver.InvalidHandoff
+	}
 	if opts.Handoff != nil {
-		if h.resuming || opts.HandoffApplied == nil || opts.Handoff.Bytes() == 0 {
+		if h.resuming && h.resumeTurn == "" || opts.HandoffApplied == nil || opts.Handoff.Bytes() == 0 ||
+			opts.Media != nil || opts.WorkflowPlanet || opts.Tasks.WorkflowStar ||
+			!driver.ValidHandoffInput(input) {
 			return "", driver.InvalidHandoff
 		}
 		input = opts.Handoff.UserMessage(input)
@@ -116,6 +205,9 @@ func (h *Handle) RunTurn(ctx context.Context, input string, opts driver.TurnOpti
 			text = ""
 		}
 	}()
+	if err := h.verifyTurns(ctx, ""); err != nil {
+		return "", err
+	}
 	if err := h.injectRules(ctx, opts); err != nil {
 		return "", err
 	}
@@ -135,15 +227,20 @@ func (h *Handle) RunTurn(ctx context.Context, input string, opts driver.TurnOpti
 		var cancel context.CancelFunc
 		startCtx, cancel = context.WithTimeout(ctx, startupWait)
 		defer cancel()
+		defer h.rpc.handoff.Store(nil)
 	}
-	params := map[string]any{
-		"threadId": h.ref, "input": []inputText{{Type: "text", Text: input}},
+	params := turnStartParams{
+		ThreadID: h.ref, Input: [1]inputText{{Type: "text", Text: input}},
+		Effort: h.effort, handoff: opts.Handoff != nil,
 	}
-	if h.effort != "" {
-		params["effort"] = h.effort
+	if err := h.verifyTurns(startCtx, ""); err != nil {
+		return "", err
 	}
 	raw, err := h.rpc.call(startCtx, "turn/start", params, func(message rpcMessage) error {
 		earlyStart := message.Method == "turn/started"
+		if h.resumeTurn != "" && (message.Method == "thread/rollback" || message.Method == "thread/rolledBack") && unexpectedTurn(message, h.ref, "") {
+			return errors.New("Codex thread rolled back during handoff")
+		}
 		if !earlyStart && !projectedMethod(message.Method) && message.Method != requestResolved {
 			return nil
 		}
@@ -160,7 +257,7 @@ func (h *Handle) RunTurn(ctx context.Context, input string, opts driver.TurnOpti
 		if earlyStart {
 			// A start notification on the bound, previously idle thread
 			// supplies an interrupt target while its response is in flight.
-			if !validItemID(owner.Turn.ID) || owner.Turn.Status != "inProgress" ||
+			if !validItemID(owner.Turn.ID) || owner.Turn.ID == h.resumeTurn || owner.Turn.Status != "inProgress" ||
 				(earlyTurn != "" && earlyTurn != owner.Turn.ID) {
 				h.active.Store(nil)
 				return errors.New("invalid early Codex turn identity")
@@ -178,9 +275,11 @@ func (h *Handle) RunTurn(ctx context.Context, input string, opts driver.TurnOpti
 		return "", err
 	}
 	var reply struct {
-		Turn turnState `json:"turn"`
+		Turn     turnState `json:"turn"`
+		ThreadID string    `json:"threadId"`
 	}
-	if json.Unmarshal(raw, &reply) != nil || !validItemID(reply.Turn.ID) || reply.Turn.Status != "inProgress" {
+	if json.Unmarshal(raw, &reply) != nil || !validItemID(reply.Turn.ID) || reply.Turn.Status != "inProgress" ||
+		reply.ThreadID != "" && reply.ThreadID != h.ref || reply.Turn.ID == h.resumeTurn {
 		return "", turnStartFailure(opts.Handoff, "invalid Codex turn/start response")
 	}
 	if earlyTurn != "" && reply.Turn.ID != earlyTurn {
@@ -202,14 +301,25 @@ func (h *Handle) RunTurn(ctx context.Context, input string, opts driver.TurnOpti
 		emit = func(driver.Event) {}
 	}
 	turn := turnProjection{
-		threadID: h.ref, turnID: reply.Turn.ID, items: make(map[string]*projectedItem),
-		total: h.usageBase, emit: emit, workflowPlanet: opts.WorkflowPlanet,
+		steering: opts.Steering,
+		threadID: h.ref, turnID: reply.Turn.ID, items: make(map[string]*projectedItem), workspace: h.workspace,
+		total: h.usageBase, emit: emit, workflowPlanet: opts.WorkflowPlanet, childFinal: opts.ChildFinal != nil && !opts.WorkflowPlanet,
 	}
 	jobs, answers, done := startInteractionWorker(work, opts)
 	workerDone = done
 	err = h.receiveTurn(work, &turn, pending, jobs, answers, opts.Tasks)
 	if opts.WorkflowPlanet {
 		return turn.final, err
+	}
+	if err == nil {
+		h.rpc.handoff.Store(nil)
+		err = h.verifyTurns(work, turn.turnID)
+	}
+	if err == nil && opts.CommitProgress != nil && h.toolsSHA256 != "" {
+		err = opts.CommitProgress(driver.ResumePoint{TurnID: turn.turnID, ToolsSHA256: h.toolsSHA256})
+	}
+	if err == nil && turn.childFinal && turn.final != "" {
+		opts.ChildFinal(turn.final)
 	}
 	return turn.text.String(), err
 }
@@ -257,12 +367,15 @@ func projectedMethod(method string) bool {
 }
 
 type turnProjection struct {
+	steering         *driver.Steering
 	threadID, turnID string
+	workspace        string
 	items            map[string]*projectedItem
 	total            tokenCounts
 	emit             func(driver.Event)
 	text             strings.Builder
 	workflowPlanet   bool
+	childFinal       bool
 	finalItem        *projectedItem
 	final            string
 }

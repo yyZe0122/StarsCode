@@ -18,7 +18,7 @@ func TestCodexTaskProfileRef(t *testing.T) {
 			Properties map[string]json.RawMessage
 		}
 	}
-	if json.Unmarshal(taskToolDefinition, &defs) != nil || len(defs) != 1 || defs[0].Type != "function" || defs[0].Name != "task" ||
+	if json.Unmarshal(taskDefinitions(false), &defs) != nil || len(defs) != 1 || defs[0].Type != "function" || defs[0].Name != "task" ||
 		!slices.Equal(defs[0].InputSchema.Required, []string{"prompt"}) ||
 		string(defs[0].InputSchema.Properties["profile_ref"]) != driver.TaskProfileRefSchema {
 		t.Fatal("unexpected dynamic task tool definition")

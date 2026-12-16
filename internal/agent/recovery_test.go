@@ -705,7 +705,7 @@ data: {"type":"message_stop"}
 				}
 			}
 			catalog, _ := engine.Skills(s.Workspace)
-			system := systemMessages(s, catalog, 0, &driver.RuleBundle{}, providerconfig.EffectPermissions(engine.Config, engine.mcp))
+			system := systemMessages("", s, catalog, 0, &driver.RuleBundle{}, providerconfig.EffectPermissions(engine.Config, engine.mcp))
 			messages, historyStart := appendHistory(system, s, records, b.config)
 			if historyStart != 2 || len(messages) != 3 || messages[2].Role != providerapi.RoleUser {
 				t.Fatalf("request view includes empty assistant history: %+v", messages)

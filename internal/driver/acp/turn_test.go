@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -125,11 +126,11 @@ func TestTurnProjectionOrderAndRedaction(t *testing.T) {
 	}
 	want := []driver.Event{
 		{Type: "delta", Text: "same"}, {Type: "thinking", Text: "thought"}, {Type: "delta", Text: "same"},
-		{Type: "tool_start", Tool: "read"}, {Type: "tool_end", Tool: "read"},
-		{Type: "tool_start", Tool: "other"}, {Type: "tool_end", Tool: "other"},
+		{Type: "tool_start", Tool: "read"}, {Type: "tool_end", Tool: "read", ToolEvidence: &driver.ToolEvidence{Kind: "read", State: "completed"}},
+		{Type: "tool_start", Tool: "other"}, {Type: "tool_end", Tool: "other", ToolEvidence: &driver.ToolEvidence{Kind: "other", State: "failed"}},
 	}
 	out := events.snapshot()
-	if len(out) <= len(want)+1 || !slices.Equal(out[:len(want)], want) {
+	if len(out) <= len(want)+1 || !reflect.DeepEqual(out[:len(want)], want) {
 		t.Fatalf("projected %d events, expected first %d in protocol order and segmented delta", len(out), len(want))
 	}
 	var joined strings.Builder

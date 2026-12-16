@@ -19,6 +19,7 @@ type taskInvocation struct {
 	work   driver.TaskWork
 	models *driver.ListModelsArguments
 	image  *driver.ImageArguments
+	recall *driver.RecallArgs
 }
 
 func (h *Handle) mcpInteraction(ctx context.Context, turn *turnProjection, state *turnInteractions, frame streamFrame) (interactionJob, error) {
@@ -39,13 +40,13 @@ func (h *Handle) mcpInteraction(ctx context.Context, turn *turnProjection, state
 		json.Unmarshal(rawParams["name"], &name) != nil || !h.hostTools.Allows(name) ||
 		json.Unmarshal(rawParams["_meta"], &meta) != nil ||
 		json.Unmarshal(meta["claudecode/toolUseId"], &toolID) != nil || !controlID.MatchString(toolID) {
-		job.reply = taskReply(frame.RequestID, m.ID, driver.TaskResult{Err: driver.InvalidSelection})
+		job.reply = h.taskReply(frame.RequestID, m.ID, driver.TaskResult{Err: driver.InvalidSelection})
 		return job, nil
 	}
 	rawArgs := rawParams["arguments"]
-	fingerprint, ok := inputFingerprint(rawArgs)
+	fingerprint, ok := toolFingerprint(hostMCPPrefix+name, rawArgs)
 	if !ok {
-		job.reply = taskReply(frame.RequestID, m.ID, driver.TaskResult{Err: driver.InvalidSelection})
+		job.reply = h.taskReply(frame.RequestID, m.ID, driver.TaskResult{Err: driver.InvalidSelection})
 		return job, nil
 	}
 	job.toolID, job.name, job.fingerprint = toolID, hostMCPPrefix+name, fingerprint
@@ -66,11 +67,15 @@ func (h *Handle) mcpInteraction(ctx context.Context, turn *turnProjection, state
 	}
 	if !frame.handoffReady || !frame.taskPolicyReady ||
 		((h.taskApprovalRequired[job.name] || state.toolIDs[job.toolID]) && !state.taskApproved[job.toolID]) {
-		job.reply = taskReply(frame.RequestID, m.ID, driver.TaskResult{Err: driver.PermissionUnsupported})
+		job.reply = h.taskReply(frame.RequestID, m.ID, driver.TaskResult{Err: driver.PermissionUnsupported})
 		return job, nil
 	}
 	invocation := &taskInvocation{id: m.ID}
-	if name == "generate_image" {
+	if name == "recall_context" {
+		var args driver.RecallArgs
+		args, err = driver.ParseRecallArgs(rawArgs)
+		invocation.recall = &args
+	} else if name == "generate_image" {
 		var args driver.ImageArguments
 		args, err = driver.ParseImageArguments(rawArgs)
 		invocation.image = &args
@@ -85,7 +90,7 @@ func (h *Handle) mcpInteraction(ctx context.Context, turn *turnProjection, state
 		if err != driver.BindingMismatch && err != driver.WorktreeBindingMismatch {
 			err = driver.InvalidSelection
 		}
-		job.reply = taskReply(frame.RequestID, m.ID, driver.TaskResult{Err: err})
+		job.reply = h.taskReply(frame.RequestID, m.ID, driver.TaskResult{Err: err})
 		return job, nil
 	}
 	invocation.work.Deadline = job.deadline
@@ -116,7 +121,8 @@ func dispatchTask(ctx context.Context, dispatch func(context.Context, []driver.T
 	return results[0], nil
 }
 
-func taskReply(requestID string, id json.RawMessage, out driver.TaskResult) any {
+func (h *Handle) taskReply(requestID string, id json.RawMessage, out driver.TaskResult) any {
+	out = out.ForToolIn(h.promptLanguage)
 	data := map[string]string{"result": boundTaskText(out.Text)}
 	out.Node.AddReceipt(data)
 	if out.Err != nil {
@@ -137,6 +143,9 @@ func taskReply(requestID string, id json.RawMessage, out driver.TaskResult) any 
 	text, _ := json.Marshal(data)
 	if out.Err == nil && out.Models != "" {
 		text = []byte(out.Models)
+	}
+	if out.Err == nil && out.Recall != nil {
+		text = []byte(out.Recall.JSON)
 	}
 	return mcpResponse(requestID, mcpReply{JSONRPC: "2.0", ID: id, Result: map[string]any{
 		"content": []map[string]string{{"type": "text", "text": string(text)}}, "isError": out.Err != nil,

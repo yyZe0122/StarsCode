@@ -2,6 +2,7 @@ package acp
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -9,7 +10,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"github.com/yyZe0122/starscode/v2/internal/driver"
+	"github.com/yyZe0122/starscode/v2/internal/version"
 )
 
 const (
@@ -220,8 +221,28 @@ func pairedSurrogates(raw []byte) bool {
 }
 
 type sessionCapabilities struct {
-	resumeMethod string
-	systemPrompt bool
+	resumeMethod  string
+	systemPrompt  bool
+	name, version string
+}
+
+func (t *transport) initialize(ctx context.Context, forms bool) (sessionCapabilities, error) {
+	client := map[string]any{}
+	if forms {
+		client["elicitation"] = map[string]any{"form": struct{}{}}
+	}
+	raw, err := t.call(ctx, "initialize", map[string]any{
+		"protocolVersion":    1,
+		"clientInfo":         map[string]string{"name": "starscode", "title": "StarsCode", "version": version.Version},
+		"clientCapabilities": client,
+	}, func(m rpcMessage) error {
+		_, err := checkUpdateSession(m, "")
+		return err
+	})
+	if err != nil {
+		return sessionCapabilities{}, err
+	}
+	return initializeResult(raw)
 }
 
 func initializeResult(raw json.RawMessage) (sessionCapabilities, error) {
@@ -233,14 +254,27 @@ func initializeResult(raw json.RawMessage) (sessionCapabilities, error) {
 	if protocol != 1 {
 		return sessionCapabilities{}, errors.New("unsupported protocol version")
 	}
-	return resumeCapability(fields["agentCapabilities"])
+	caps, err := resumeCapability(fields["agentCapabilities"])
+	// Optional display metadata is never used for trust or version gating.
+	if info, ok := decodeObject(fields["agentInfo"]); ok {
+		caps.name = displayString(info["name"])
+		caps.version = displayString(info["version"])
+	}
+	return caps, err
+}
+
+func displayString(raw json.RawMessage) string {
+	if value, ok := readString(raw); ok && len(value) <= 256 && permissionToken(value) {
+		return value
+	}
+	return ""
 }
 
 func resumeCapability(raw json.RawMessage) (sessionCapabilities, error) {
 	var result sessionCapabilities
 	// An omitted agentCapabilities has the v1 default of no optional support.
 	if raw == nil {
-		return result, driver.ResumeUnsupported
+		return result, nil
 	}
 	invalid := errors.New("invalid agent capabilities")
 	caps, ok := capabilityObject(raw)
@@ -275,9 +309,6 @@ func resumeCapability(raw json.RawMessage) (sessionCapabilities, error) {
 		if hasToken(session["resume"], '{') {
 			result.resumeMethod = "session/resume"
 		}
-	}
-	if result.resumeMethod == "" {
-		return result, driver.ResumeUnsupported
 	}
 	return result, nil
 }

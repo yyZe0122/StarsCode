@@ -11,6 +11,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
+	"github.com/yyZe0122/starscode/v2/internal/driver/evidence"
 )
 
 const (
@@ -38,6 +39,7 @@ type turnProjection struct {
 	out                   *turnOutput
 	workspace             string
 	kimi                  bool
+	instance, lastUsage   string // non-empty instance denotes local-command
 	priorTools, idleTurns map[string]struct{}
 	turnID                string
 	staging               bool
@@ -76,8 +78,28 @@ func (p *turnProjection) update(fields map[string]json.RawMessage) error {
 		if !unsignedCount(fields["used"]) || !unsignedCount(fields["size"]) {
 			return errUsageUpdate
 		}
+		if p.instance != "" {
+			return p.contextSnapshot(fields)
+		}
 	}
 	return nil
+}
+
+func (p *turnProjection) contextSnapshot(fields map[string]json.RawMessage) error {
+	text := string(fields["used"]) + " / " + string(fields["size"]) + " tokens"
+	if cost, ok := decodeObject(fields["cost"]); ok {
+		currency, _ := readString(cost["currency"])
+		var amount float64
+		if len(currency) == 3 && strings.IndexFunc(currency, func(r rune) bool { return r < 'A' || r > 'Z' }) < 0 &&
+			!absentOrNull(cost["amount"]) && json.Unmarshal(cost["amount"], &amount) == nil && amount >= 0 {
+			text += " · session cost " + strconv.FormatFloat(amount, 'g', -1, 64) + " " + currency
+		}
+	}
+	if text == p.lastUsage {
+		return nil
+	}
+	p.lastUsage = text
+	return p.publish(driver.Event{Type: "tool_progress", Tool: "ACP context", Text: text})
 }
 
 func unsignedCount(raw json.RawMessage) bool {
@@ -175,12 +197,27 @@ func (p *turnProjection) tool(fields map[string]json.RawMessage, create bool) er
 		return errToolUpdate
 	}
 	tool, exists := p.tools[id]
+	if p.instance != "" {
+		if !permissionToken(id) || create && exists {
+			return errToolUpdate
+		}
+		if p.knownOutsidePrompt(id) {
+			return nil
+		}
+		evidence := tool.evidence.localUpdate(fields)
+		if evidence.invalid || create && evidence.title == "" {
+			return errToolUpdate
+		}
+		// Input and display fields can be populated incrementally. The
+		// receiver compares every update with an outstanding decision.
+		tool.evidence = evidence
+	}
 	if !exists {
 		if !create {
 			return errToolUpdate
 		}
 		kind, _ := readString(fields["kind"])
-		tool = toolProjection{label: toolLabel(kind), status: "pending", owned: !p.knownOutsidePrompt(id)}
+		tool.label, tool.status, tool.owned = toolLabel(kind), "pending", !p.knownOutsidePrompt(id)
 		if p.kimi && tool.owned && p.turnID == "" {
 			p.turnID = kimiTurnID(id)
 		}
@@ -188,7 +225,7 @@ func (p *turnProjection) tool(fields map[string]json.RawMessage, create bool) er
 			return err
 		}
 	}
-	if !terminalToolStatus(tool.status) && !terminalToolStatus(status) &&
+	if p.instance == "" && !terminalToolStatus(tool.status) && !terminalToolStatus(status) &&
 		(create || fields["rawInput"] != nil || fields["locations"] != nil || fields["kind"] != nil || fields["content"] != nil || fields["title"] != nil) {
 		evidence := readToolEvidence(fields, p.workspace, false)
 		// A lazily created call can acquire its actual kind on start.
@@ -204,7 +241,34 @@ func (p *turnProjection) tool(fields map[string]json.RawMessage, create bool) er
 			return errToolUpdate
 		}
 	case terminalToolStatus(status):
-		if err := p.publish(driver.Event{Type: "tool_end", Tool: tool.label}); err != nil {
+		event := driver.Event{Type: "tool_end", Tool: tool.label}
+		if tool.owned && tool.label != "think" {
+			kind := tool.label
+			switch kind {
+			case "execute":
+				kind = "shell"
+			case "fetch":
+				kind = "web"
+			case "delete", "move":
+				kind = "write"
+			case "read", "edit", "search":
+			default:
+				kind = "other"
+			}
+			proof := &driver.ToolEvidence{Kind: kind, State: status}
+			if p.instance == "" && status == "completed" && (kind == "read" || kind == "edit") {
+				target := tool.evidence
+				target.merge(readToolEvidence(fields, p.workspace, false))
+				if !target.invalid && target.kind == tool.label {
+					proof.Path = evidence.RelativeFile(p.workspace, target.path)
+				}
+			}
+			event.ToolEvidence = proof
+		}
+		if p.instance != "" {
+			event.Text = status
+		}
+		if err := p.publish(event); err != nil {
 			return err
 		}
 		tool.status = status

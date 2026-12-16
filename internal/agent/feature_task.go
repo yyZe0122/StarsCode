@@ -10,6 +10,7 @@ import (
 	"sync"
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
+	"github.com/yyZe0122/starscode/v2/internal/promptlang"
 	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
 	"github.com/yyZe0122/starscode/v2/internal/session"
 	"github.com/yyZe0122/starscode/v2/internal/tools"
@@ -19,7 +20,7 @@ import (
 func NativeCapabilities() driver.Capabilities {
 	return driver.Capabilities{
 		Modes: []driver.Mode{driver.Agent, driver.Plan}, Effects: driver.AllEffects,
-		StrictPlan: true, NativeResume: true,
+		StrictPlan: true, NativeResume: true, ContextRecall: true,
 		ImageInput: true, ImageOutput: true, VideoInput: true,
 	}
 }
@@ -47,10 +48,12 @@ func (e *Engine) registerTask(r *tools.Registry, s session.Session, options RunO
 		}
 		return
 	}
+	lang := options.PromptLanguage
+	description, schema := driver.HostToolText(lang, "task", options.Tasks.WorkflowStar)
 	if options.Tasks.WorkflowStar {
 		r.Register(tools.Tool{
 			Name: "task", ReadOnly: true, RootOnly: true, Effects: driver.Task,
-			Description: driver.WorkflowTaskDescription, Schema: json.RawMessage(driver.WorkflowTaskSchema),
+			Description: description, Schema: json.RawMessage(schema),
 			Handler: func(ctx context.Context, _ tools.Env, raw json.RawMessage) (any, error) {
 				plan, ok := ctx.Value(hostedTaskKey{}).(*hostedTaskPlan)
 				if !ok {
@@ -77,9 +80,10 @@ func (e *Engine) registerTask(r *tools.Registry, s session.Session, options RunO
 		return
 	}
 	if options.Tasks.ListModels != nil {
+		description, schema := driver.HostToolText(lang, "list_models", false)
 		r.Register(tools.Tool{
 			Name: "list_models", ReadOnly: true, Effects: driver.Task,
-			Description: driver.ListModelsDescription, Schema: json.RawMessage(driver.ListModelsSchema),
+			Description: description, Schema: json.RawMessage(schema),
 			Handler: func(ctx context.Context, _ tools.Env, raw json.RawMessage) (any, error) {
 				args, err := driver.ParseListModelsArguments(raw)
 				if err != nil {
@@ -90,8 +94,9 @@ func (e *Engine) registerTask(r *tools.Registry, s session.Session, options RunO
 			},
 		})
 	}
-	r.Register(tools.Tool{Name: "task", ReadOnly: true, Effects: driver.Task, Description: driver.TaskDescription, Schema: json.RawMessage(options.Tasks.Directory.NativeTaskSchema()), Handler: func(ctx context.Context, env tools.Env, raw json.RawMessage) (any, error) {
-		a, err := driver.ParseTaskArguments(raw)
+	schema = options.Tasks.Directory.NativeTaskSchemaFor(lang)
+	r.Register(tools.Tool{Name: "task", ReadOnly: true, Effects: driver.Task, Description: description, Schema: json.RawMessage(schema), Handler: func(ctx context.Context, env tools.Env, raw json.RawMessage) (any, error) {
+		a, err := driver.ParseTaskArgumentsFor(lang, raw)
 		if err != nil {
 			return nil, err
 		}
@@ -118,7 +123,7 @@ func (e *Engine) registerTask(r *tools.Registry, s session.Session, options RunO
 			// Only preflight inherited defaults. Explicit choices must pass
 			// Core's catalog check before resolving a client or project rules.
 			if selected, err := e.selectTask(ctx, s, env, driver.TaskHooks{}, a); err == nil {
-				resolved, err := e.resolveRules(s.Workspace, selected)
+				resolved, err := e.resolveRules(lang, s.Workspace, selected)
 				if err != nil {
 					return nil, err
 				}
@@ -144,14 +149,16 @@ func (e *Engine) registerDirectTask(r *tools.Registry, s session.Session, option
 		roles = append(roles, driver.RoleWeb)
 	}
 	kinds, _ := json.Marshal(append(roles, e.taskRoles...))
+	lang := options.PromptLanguage
 	r.Register(tools.Tool{
 		Name: "task", ReadOnly: true, RootOnly: true, Effects: driver.Task,
-		Description: "Run a local leaf child. Explore is always read-only and children inherit plan restrictions. At most two independent tasks run together. Resume your own child with its task_id and prompt only.",
+		Description: lang.Text("执行本地叶子任务。explore 始终只读，子任务继承 plan 限制。最多同时执行两个独立任务。续接自己的子任务时只传 task_id 和 prompt。",
+			"Run a local leaf child. Explore is always read-only and children inherit plan restrictions. At most two independent tasks run together. Resume your own child with its task_id and prompt only."),
 		Schema: tools.Schema(`{"prompt":{"type":"string","minLength":1},"kind":{"type":"string","enum":`+string(kinds)+`},
 			"task_id":{"type":"string","minLength":1},"independent":{"type":"boolean"},
-			"worktree":{"type":"boolean","enum":[false],"description":"Only a shared workspace is available."}}`, "prompt"),
+			"worktree":{"type":"boolean","enum":[false],"description":"`+lang.Text("只能使用共享工作区。", "Only a shared workspace is available.")+`"}}`, "prompt"),
 		Handler: func(ctx context.Context, env tools.Env, raw json.RawMessage) (any, error) {
-			a, err := driver.ParseTaskArguments(raw)
+			a, err := driver.ParseTaskArgumentsFor(lang, raw)
 			if err != nil {
 				return nil, err
 			}
@@ -162,7 +169,7 @@ func (e *Engine) registerDirectTask(r *tools.Registry, s session.Session, option
 			if err != nil {
 				return nil, err
 			}
-			rules, err := e.resolveRules(s.Workspace, selection)
+			rules, err := e.resolveRules(lang, s.Workspace, selection)
 			if err != nil {
 				return nil, err
 			}
@@ -177,7 +184,8 @@ func (e *Engine) registerDirectTask(r *tools.Registry, s session.Session, option
 			}
 			id := selection.BackendRef
 			childOptions := RunOptions{
-				Selection: &selection, Rules: &rules,
+				PromptLanguage: lang,
+				Selection:      &selection, Rules: &rules,
 				Emit: func(event Event) { event.TaskID = id; options.emit(event) },
 				taskStart: func() (driver.RuleReceipt, error) {
 					options.emit(Event{Type: "task_start", TaskID: id, Text: selection.Role})
@@ -199,21 +207,26 @@ func (e *Engine) registerDirectTask(r *tools.Registry, s session.Session, option
 			if runErr == nil {
 				text, runErr = e.run(ctx, id, a.Prompt, childOptions, budget)
 			}
-			return taskResult(driver.AdmittedNode{ParentRef: driver.ParentRef{TaskID: id}}, text, runContextError(ctx, runErr)), nil
+			return taskResult(lang, driver.TaskResult{
+				Node: driver.AdmittedNode{ParentRef: driver.ParentRef{TaskID: id}},
+				Text: text, Err: runContextError(ctx, runErr),
+			}), nil
 		},
 	})
 }
 
-func taskResult(node driver.AdmittedNode, text string, err error) tools.Result {
+func taskResult(lang promptlang.Language, out driver.TaskResult) tools.Result {
+	out = out.ForToolIn(lang)
+	node, text, err := out.Node, out.Text, out.Err
 	result := map[string]string{"result": text}
 	if err != nil {
 		result["error"] = err.Error()
 	}
 	digestInput, _ := json.Marshal(result)
 	node.AddReceipt(result)
-	result["result"] = tools.BoundText(text, 10000)
+	result["result"] = tools.BoundTextFor(lang, text, 10000)
 	if err != nil {
-		result["error"] = tools.BoundText(err.Error(), 1000)
+		result["error"] = tools.BoundTextFor(lang, err.Error(), 1000)
 	}
 	encoded, _ := json.Marshal(result)
 	return tools.Result{Text: string(encoded), Failed: err != nil, Digest: sha256.Sum256(digestInput)}
@@ -259,6 +272,9 @@ func (e *Engine) runTaskSession(ctx context.Context, node driver.AdmittedNode, p
 	if err := runExpiry(ctx); err != nil {
 		return "", err
 	}
+	if turn.ResolveImport != nil {
+		return "", driver.InvalidHandoff
+	}
 	if turn.Candidate && (!create || node.CreateMissingSession || turn.WorkflowPlanet || turn.Tasks.WorkflowStar) {
 		return "", driver.InvalidSelection
 	}
@@ -282,7 +298,7 @@ func (e *Engine) runTaskSession(ctx context.Context, node driver.AdmittedNode, p
 	if turn.TaskRules != nil {
 		rules = turn.TaskRules
 	} else if rules == nil {
-		resolved, err := e.resolveRules(workspace, selected)
+		resolved, err := e.resolveRules(turn.PromptLanguage, workspace, selected)
 		if err != nil {
 			return "", err
 		}
@@ -318,7 +334,8 @@ func (e *Engine) runTaskSession(ctx context.Context, node driver.AdmittedNode, p
 		}
 	}
 	options := RunOptions{
-		Selection: &selected, Rules: rules, Emit: turn.Emit, Tasks: turn.Tasks, taskParentID: node.ParentTaskID,
+		PromptLanguage: turn.PromptLanguage,
+		Selection:      &selected, Rules: rules, Emit: turn.Emit, Tasks: turn.Tasks, taskParentID: node.ParentTaskID, ChildFinal: turn.ChildFinal,
 		CompactModel: node.CompactModel, Effort: node.Effort, Candidate: turn.Candidate,
 		Media: turn.Media, ReadMedia: turn.ReadMedia, WriteImage: turn.WriteImage, WorkflowPlanet: turn.WorkflowPlanet,
 		taskWorkspace: workspace, worktree: root,
@@ -361,7 +378,7 @@ func (e *Engine) reuseCandidateTask(ctx context.Context, node driver.AdmittedNod
 }
 
 func (e *Engine) selectTask(ctx context.Context, parent session.Session, env tools.Env, hooks driver.TaskHooks, req taskRequest) (driver.Selection, error) {
-	if req.Kind != nil && !driver.SelectionValue(*req.Kind) {
+	if req.Kind != nil && !driver.ValidRole(*req.Kind) {
 		return driver.Selection{}, driver.InvalidSelection
 	}
 	if req.Model != nil {
@@ -427,7 +444,7 @@ func (e *Engine) selectTask(ctx context.Context, parent session.Session, env too
 	if req.ID != "" && req.Kind != nil && *req.Kind != selection.Role {
 		return driver.Selection{}, driver.BindingMismatch
 	}
-	if !driver.SelectionValue(selection.Role) {
+	if !driver.ValidRole(selection.Role) {
 		return driver.Selection{}, driver.InvalidSelection
 	}
 	if !driver.BuiltinRole(selection.Role) && !slices.Contains(e.taskRoles, selection.Role) {

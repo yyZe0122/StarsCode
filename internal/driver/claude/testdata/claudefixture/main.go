@@ -152,6 +152,9 @@ func run(args []string) error {
 	if err != nil {
 		return err
 	}
+	if test.Mode == "route" {
+		return runRoute(in, ref, cwd, init)
+	}
 	hooks := init.Request.Hooks["SessionStart"]
 	if init.Type != "control_request" || init.RequestID == "" || init.Request.Subtype != "initialize" ||
 		len(hooks) != 1 || len(hooks[0].CallbackIDs) != 1 || hooks[0].CallbackIDs[0] == "" {

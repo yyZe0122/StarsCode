@@ -8,6 +8,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os/exec"
 	"sync/atomic"
@@ -30,9 +31,17 @@ var (
 	errStdoutEOF     = errors.New("unexpected ACP stdout EOF")
 	errClosing       = errors.New("ACP session is closing")
 	errInvalidFrame  = errors.New("invalid ACP JSON-RPC frame")
+	errAgentRejected = errors.New("ACP Agent rejected the request")
 	errClientRequest = errors.New("ACP Agent requested an unsupported client operation")
 	errStdin         = errors.New("could not write ACP stdin")
 )
+
+// A session/load replays history before any prompt (window zero).
+// A handoff may echo text only in its own session/prompt window.
+type userReplay struct {
+	ref    string
+	window int64
+}
 
 type transport struct {
 	process  *proctree.InteractiveProcess
@@ -45,6 +54,7 @@ type transport struct {
 	usedIDs      map[int64]struct{}
 	rpcIDs       inboundRPCIDs
 	promptWindow atomic.Int64
+	replay       atomic.Pointer[userReplay]
 	failed       chan struct{} // publishes readFailure
 	readFailure  driver.Cancellation
 	stopping     chan struct{}
@@ -118,6 +128,10 @@ func (t *transport) readStdout() {
 		source.first = reader.Buffered() == 0
 		source.frame = source.batch
 		line, err := reader.ReadSlice('\n')
+		replay := t.replay.Load()
+		if err == bufio.ErrBufferFull && replay != nil && replay.window == source.frame {
+			line, err = driver.ReadHandoffLine(reader, line)
+		}
 		switch {
 		case err == bufio.ErrBufferFull:
 			t.failRead(errors.New("ACP stdout line exceeds 1 MiB"))
@@ -133,6 +147,13 @@ func (t *transport) readStdout() {
 				t.failRead(errInvalidFrame)
 				return
 			}
+			if len(line) > maxProtocolLine {
+				if !replay.matches(m, len(line)) {
+					t.failRead(errors.New("ACP stdout line exceeds 1 MiB"))
+					return
+				}
+				continue // Never queue a history chunk or count it as prompt evidence.
+			}
 			m.window = source.frame
 			select {
 			case t.incoming <- m:
@@ -143,6 +164,21 @@ func (t *transport) readStdout() {
 		}
 		return
 	}
+}
+
+func (r *userReplay) matches(m rpcMessage, size int) bool {
+	if m.method != "session/update" || m.id != nil {
+		return false
+	}
+	update, err := checkUpdateSession(m, r.ref)
+	kind, _ := readString(update["sessionUpdate"])
+	if err != nil || kind != "user_message_chunk" {
+		return false
+	}
+	content, ok := decodeObject(update["content"])
+	format, _ := readString(content["type"])
+	text := content["text"]
+	return ok && format == "text" && hasToken(text, '"') && size-len(text) <= maxProtocolLine && pairedSurrogates(text)
 }
 
 // Keep already buffered idle bytes in their original window, even if the
@@ -194,7 +230,7 @@ func (t *transport) call(ctx context.Context, method string, params any, checkUp
 			return nil, err
 		}
 		switch {
-		case m.method != "" && (m.id != nil || m.method == permissionMethod):
+		case m.method != "" && (m.id != nil || m.method == permissionMethod || m.method == elicitationMethod):
 			return nil, t.reject(m)
 		case m.method != "":
 			if err := checkUpdate(m); err != nil {
@@ -210,7 +246,7 @@ func (t *transport) call(ctx context.Context, method string, params any, checkUp
 			case unknownSession:
 				return nil, ErrUnknownSession
 			default:
-				return nil, errors.New("ACP Agent rejected the request")
+				return nil, errAgentRejected
 			}
 		}
 	}
@@ -224,18 +260,22 @@ func (t *transport) reject(m rpcMessage) error {
 	}
 	ctx, cancel := t.budget.protocolContext()
 	defer cancel()
-	_, err := t.replyError(ctx, m.id, func(rpcMessage) {})
+	_, err := t.replyError(ctx, m.id, m.method == elicitationMethod, func(rpcMessage) {})
 	if err != nil {
 		failure.Cause = errors.Join(errClientRequest, err)
 	}
 	return failure
 }
 
-func (t *transport) replyError(ctx context.Context, id json.RawMessage, receive func(rpcMessage)) (bool, error) {
+func (t *transport) replyError(ctx context.Context, id json.RawMessage, invalidParams bool, receive func(rpcMessage)) (bool, error) {
 	ctx, cancel := context.WithTimeout(ctx, replyWait)
 	defer cancel()
+	failure := rpcError{Code: methodNotFound, Message: "Method not found"}
+	if invalidParams {
+		failure = rpcError{Code: -32602, Message: "Invalid params"}
+	}
 	return t.write(ctx, rpcRejection{
-		Version: rpcVersion, ID: id, Error: rpcError{Code: methodNotFound, Message: "Method not found"},
+		Version: rpcVersion, ID: id, Error: failure,
 	}, receive)
 }
 
@@ -245,14 +285,20 @@ func (t *transport) send(ctx context.Context, frame any) (bool, error) {
 
 func (t *transport) write(ctx context.Context, frame any, receive func(rpcMessage)) (bool, error) {
 	return t.writeWhile(ctx, receive, func() error {
-		wire, err := encodeFrame(frame)
+		request, prompt := frame.(rpcRequest)
+		prompt = prompt && request.Method == "session/prompt"
+		limit := maxProtocolLine
+		if replay := t.replay.Load(); prompt && replay != nil && replay.window == request.ID {
+			limit = driver.MaxHandoffLineBytes
+		}
+		wire, err := encodeFrame(frame, limit)
 		if err != nil {
 			return err
 		}
 		if err := t.checkLive(ctx); err != nil {
 			return err
 		}
-		if request, ok := frame.(rpcRequest); ok && request.Method == "session/prompt" {
+		if prompt {
 			// A peer can speak while reading the body. A complete ACP frame only
 			// becomes available to it once it can read the final newline.
 			body, delimiter := wire[:len(wire)-1], wire[len(wire)-1:]
@@ -271,12 +317,17 @@ func (t *transport) write(ctx context.Context, frame any, receive func(rpcMessag
 	})
 }
 
-func encodeFrame(frame any) ([]byte, error) {
+func encodeFrame(frame any, limit int) ([]byte, error) {
 	var data bytes.Buffer
 	enc := json.NewEncoder(&data)
 	enc.SetEscapeHTML(false)
 	if err := enc.Encode(frame); err != nil {
 		return nil, errStdin
+	}
+	// Include the trailing newline and any JSON escaping before writing even
+	// the first part of a prompt or approval response.
+	if data.Len() > limit {
+		return nil, fmt.Errorf("ACP stdin line exceeds %d MiB", limit>>20)
 	}
 	return data.Bytes(), nil
 }

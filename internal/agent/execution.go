@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -122,7 +124,7 @@ func (e *Engine) executeTools(ctx context.Context, id, token string, registry *t
 	results := make([]tools.Result, len(calls))
 	dispatched := make([]bool, len(calls))
 	emitTool := func(kind, name, text string) {
-		if options.Tasks.WorkflowStar && name == "task" || name == "generate_image" && kind == "tool_start" {
+		if privateRecall(name) || options.Tasks.WorkflowStar && name == "task" || name == "generate_image" && kind == "tool_start" {
 			text = ""
 		}
 		options.emit(Event{Type: kind, Tool: name, Text: text})
@@ -138,6 +140,11 @@ func (e *Engine) executeTools(ctx context.Context, id, token string, registry *t
 		}
 		dispatched[index] = true
 		callEnv := env
+		if privateRecall(call.Name) {
+			callEnv.Evidence = nil
+		} else if !env.Child && !options.Tasks.WorkflowStar && !options.WorkflowPlanet && strings.TrimSpace(call.ID) != "" {
+			callEnv.Evidence = new(driver.ToolEvidence)
+		}
 		callEnv.Progress = func(text string) { emitTool("tool_progress", call.Name, text) }
 		toolCtx := ctx
 		if plan != nil {
@@ -147,7 +154,11 @@ func (e *Engine) executeTools(ctx context.Context, id, token string, registry *t
 		if err != nil {
 			// Registry errors may quote untrusted field names. A directory
 			// reply exposes only selection codes, never the raw error.
-			if call.Name == "list_models" || call.Name == "generate_image" {
+			if privateRecall(call.Name) {
+				if err != driver.InvalidSelection {
+					err = driver.RecallFailed
+				}
+			} else if call.Name == "list_models" || call.Name == "generate_image" {
 				code, ok := errors.AsType[driver.SelectionError](err)
 				if !ok {
 					code = driver.InvalidSelection
@@ -160,7 +171,25 @@ func (e *Engine) executeTools(ctx context.Context, id, token string, registry *t
 			return
 		}
 		results[index] = result
-		emitTool("tool_end", call.Name, result.Text)
+		if proof := callEnv.Evidence; proof != nil && proof.Kind != "" {
+			proof.State = "completed"
+			if result.Failed {
+				proof.State = "failed"
+				switch {
+				case errors.Is(err, os.ErrNotExist):
+					proof.Reason = "not_found"
+				case errors.Is(err, os.ErrPermission):
+					proof.Reason = "permission_denied"
+				case errors.Is(err, context.DeadlineExceeded):
+					proof.Reason = "timeout"
+				case errors.Is(err, context.Canceled):
+					proof.Reason = "cancelled"
+				}
+			}
+			options.emit(Event{Type: "tool_end", Tool: call.Name, Text: result.Text, ToolEvidence: proof})
+		} else {
+			emitTool("tool_end", call.Name, result.Text)
+		}
 	}
 	var saveErr error
 	stopSaving := false
@@ -169,17 +198,28 @@ func (e *Engine) executeTools(ctx context.Context, id, token string, registry *t
 			return false
 		}
 		if !dispatched[index] {
-			text := `{"error":"not_executed","status":"not_executed","detail":"the turn ended before this tool was dispatched"}`
+			detail := options.PromptLanguage.Text("本轮结束时尚未派发此工具。", "the turn ended before this tool was dispatched")
 			if saveErr != nil {
-				text = `{"error":"not_executed","status":"not_executed","detail":"not executed because a previous tool result could not be saved"}`
+				detail = options.PromptLanguage.Text("之前的工具结果未能保存，因此未执行此工具。", "not executed because a previous tool result could not be saved")
 			}
-			results[index] = tools.Result{Text: text}
+			results[index] = tools.Result{Text: `{"error":"not_executed","status":"not_executed","detail":"` + detail + `"}`}
 		}
 		call := calls[index]
 		message := providerapi.Message{Role: providerapi.RoleTool, ToolCallID: call.ID, Content: results[index].Text}
 		if err := e.saveResult(ctx, id, token, message, results[index].Usage); err != nil {
-			saveErr = errors.Join(saveErr, fmt.Errorf("save tool result %q: %w", call.ID, err))
+			if privateRecall(call.Name) {
+				saveErr = errors.Join(saveErr, driver.RecallFailed)
+			} else {
+				saveErr = errors.Join(saveErr, fmt.Errorf("save tool result %q: %w", call.ID, err))
+			}
 			stopSaving = errors.Is(err, session.ErrBusy) || errors.Is(err, context.DeadlineExceeded)
+		} else if page := results[index].Recall; page != nil && page.Received != nil && !runExpired(ctx) {
+			// Stream accumulation rejects blank IDs and Run rejects duplicate
+			// IDs before saving the assistant batch. Preserve that exact pairing.
+			results[index].Recall = nil
+			if call.Name != "recall_context" || results[index].Failed || page.JSON != message.Content || page.Received() != nil {
+				saveErr = errors.Join(saveErr, driver.RecallFailed)
+			}
 		}
 		return saveErr == nil
 	}
@@ -229,14 +269,14 @@ func (e *Engine) executeTools(ctx context.Context, id, token string, registry *t
 							return
 						}
 						switch {
-						case plan.work.Workflow != nil && outcome.Text != "":
-							// A state page or gate decision has no child task ID.
-							results[index] = taskResult(outcome.Node, outcome.Text, outcome.Err)
+						case plan.work.Workflow != nil && outcome.Text != "", errors.Is(outcome.Err, driver.TaskNotResumable):
+							// Workflow replies and rejected resumes have no new admission.
+							results[index] = taskResult(options.PromptLanguage, outcome)
 						case outcome.Node.TaskID == "" && outcome.Err != nil:
 							results[index] = failedToolResult(outcome.Err)
 						case outcome.Node.TaskID != "" && (outcome.Executed || !runExpired(ctx) ||
 							outcome.Node.WorktreeKey != "" || errors.Is(outcome.Err, driver.WorktreeUnresolved)):
-							results[index] = taskResult(outcome.Node, outcome.Text, outcome.Err)
+							results[index] = taskResult(options.PromptLanguage, outcome)
 						default:
 							dispatched[index] = false
 						}
@@ -315,6 +355,10 @@ func (e *Engine) executeTools(ctx context.Context, id, token string, registry *t
 		i = end
 	}
 	return results, saveErr
+}
+
+func privateRecall(name string) bool {
+	return name == "recall_context" || name == "mcp__starscode__recall_context"
 }
 
 func failedToolResult(err error) tools.Result {

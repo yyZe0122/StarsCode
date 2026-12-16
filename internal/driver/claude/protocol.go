@@ -99,6 +99,7 @@ func fallbackScope(line []byte) string {
 type initializeResponse struct {
 	Subtype   string `json:"subtype"`
 	RequestID string `json:"request_id"`
+	Error     string `json:"error"`
 	Response  struct {
 		Version string `json:"claude_code_version"`
 	} `json:"response"`
@@ -115,23 +116,34 @@ type hookCallback struct {
 	} `json:"input"`
 }
 
-func bindSession(work, startup context.Context, cmd *exec.Cmd, ref, cwd, source string, spec driver.TurnSpec) (*Handle, error) {
-	p, err := startManaged(cmd)
+func bindSession(work, startup context.Context, cmd *exec.Cmd, ref, cwd, source, permissionMode string, spec driver.TurnSpec) (*Handle, error) {
+	p, refused, err := startManaged(cmd)
 	if err != nil {
 		return nil, err
 	}
 	h := newHandle(work, p, ref)
+	h.permissionMode = permissionMode
 	h.workspace, h.rules, h.resuming = cwd, spec.Rules, source == "resume"
-	h.hostTools, h.workflowStar = spec.HostTools, spec.WorkflowStar
+	h.hostTools, h.workflowStar, h.promptLanguage = spec.HostTools, spec.WorkflowStar, spec.PromptLanguage
 	frames, bound := make(chan streamFrame), make(chan struct{})
 	go h.readStdout(frames, bound)
 	if err := h.initialize(startup, frames, cwd, source, spec.InvocationPrompt(hostMCPPrefix)); err != nil {
+		cleanup, cancel := failureCleanup(startup)
+		defer cancel()
+		stopped := h.shutdown(cleanup)
+		if permissionMode == "bypassPermissions" && workError(startup) == nil {
+			select {
+			case blocked := <-refused:
+				if blocked {
+					err = errPermissionPolicy
+				}
+			case <-cleanup.Done():
+			}
+		}
 		if cause := workError(work); cause != nil {
 			err = cause
 		}
-		cleanup, cancel := failureCleanup(startup)
-		defer cancel()
-		return nil, errors.Join(fmt.Errorf("Claude Code session binding: %w", err), h.shutdown(cleanup))
+		return nil, errors.Join(fmt.Errorf("Claude Code session binding: %w", err), stopped)
 	}
 	close(bound)
 	return h, nil
@@ -168,7 +180,13 @@ func (h *Handle) initialize(ctx context.Context, frames <-chan streamFrame, cwd,
 		case "control_response":
 			var reply initializeResponse
 			if initialized || !frame.rootControl(h.ref) || json.Unmarshal(frame.Response, &reply) != nil ||
-				reply.RequestID != initializeID || reply.Subtype != "success" {
+				reply.RequestID != initializeID {
+				return errors.New("invalid or rejected Claude Code initialize response")
+			}
+			if reply.Subtype != "success" {
+				if h.permissionMode == "bypassPermissions" && bypassRefused(reply.Error) {
+					return errPermissionPolicy
+				}
 				return errors.New("invalid or rejected Claude Code initialize response")
 			}
 			if reply.Response.Version != PinnedVersion {

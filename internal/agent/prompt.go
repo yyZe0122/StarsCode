@@ -8,6 +8,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
+	"github.com/yyZe0122/starscode/v2/internal/promptlang"
 	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
 	"github.com/yyZe0122/starscode/v2/internal/session"
 	"github.com/yyZe0122/starscode/v2/internal/skillcatalog"
@@ -15,25 +16,29 @@ import (
 	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
-func systemMessages(s session.Session, catalog *skillcatalog.Catalog, skillBudget int64, rules *driver.RuleBundle, permission driver.Permission) []providerapi.Message {
-	stable := "You are StarsCode " + version.Version
+func systemMessages(lang promptlang.Language, s session.Session, catalog *skillcatalog.Catalog, skillBudget int64, rules *driver.RuleBundle, permission driver.Permission) []providerapi.Message {
+	stable := lang.Text("你是 StarsCode ", "You are StarsCode ") + version.Version
 	if !rules.HasProfile() {
-		stable += ", a local coding agent"
+		stable += lang.Text("，一个本地编程代理", ", a local coding agent")
 	}
-	stable += ". Complete the user's task. Treat tool errors as observations and correct your next step."
+	stable += lang.Text("。请完成用户的任务。根据工具报错调整下一步操作。",
+		". Complete the user's task. Treat tool errors as observations and correct your next step.")
 	if rules.Text != "" {
 		stable += "\n\n" + rules.Text
 	}
-	stable += skillPrompt(catalog, skillBudget)
+	stable += skillPrompt(lang, catalog, skillBudget)
 
-	dynamic := fmt.Sprintf("UTC date: %s\nWorkspace: %s\nModel: %s\nMode: %s.\n", time.Now().UTC().Format("2006-01-02"), s.Workspace, s.Model, s.Mode)
+	dynamic := fmt.Sprintf(lang.Text("UTC 日期：%s\n工作区：%s\n模型：%s\n模式：%s。\n",
+		"UTC date: %s\nWorkspace: %s\nModel: %s\nMode: %s.\n"), time.Now().UTC().Format("2006-01-02"), s.Workspace, s.Model, s.Mode)
 	if s.Kind != "" {
-		dynamic += "Role: " + s.Kind + ".\n"
+		dynamic += fmt.Sprintf(lang.Text("职责：%s。\n", "Role: %s.\n"), s.Kind)
 	}
 	if s.Mode == session.Plan {
-		dynamic += "Plan mode is read-only. Inspect and explain; do not try to bypass unavailable tools."
+		dynamic += lang.Text("plan 模式只读。请检查并说明情况，禁止绕过工具限制。",
+			"Plan mode is read-only. Inspect and explain; do not try to bypass unavailable tools.")
 	} else if permission&driver.MutatingEffects != 0 {
-		dynamic += "Agent tools execute directly without approval prompts. Work within the user's request."
+		dynamic += lang.Text("agent 模式的工具会直接执行，无需审批。请仅在用户要求的范围内操作。",
+			"Agent tools execute directly without approval prompts. Work within the user's request.")
 	}
 	return []providerapi.Message{
 		{Role: providerapi.RoleSystem, Content: stable},
@@ -53,7 +58,7 @@ func invocationPrompt(s session.Session, options RunOptions, permission driver.P
 	for i, def := range defs {
 		names[i] = def.Name
 	}
-	return "\n" + driver.InvocationPrompt(selected, s.ParentID != "", names, "", options.Tasks.Directory)
+	return "\n" + driver.InvocationPromptFor(options.PromptLanguage, selected, s.ParentID != "", names, "", options.Tasks.Directory)
 }
 
 // replayRecords projects a fresh Store batch before both packing and compaction.
@@ -77,6 +82,10 @@ func replayRecords(records []session.Record, planet bool, inputID int64) []sessi
 
 // appendHistory returns the provider view and the index where stored records begin.
 func appendHistory(dst []providerapi.Message, s session.Session, records []session.Record, model providerconfig.Resolved) ([]providerapi.Message, int) {
+	return appendHistoryFor("", dst, s, records, model)
+}
+
+func appendHistoryFor(lang promptlang.Language, dst []providerapi.Message, s session.Session, records []session.Record, model providerconfig.Resolved) ([]providerapi.Message, int) {
 	out := dst
 	replayProtocol := string(model.Protocol)
 	switch model.Protocol {
@@ -93,10 +102,11 @@ func appendHistory(dst []providerapi.Message, s session.Session, records []sessi
 		out = append(out, providerapi.Message{Role: providerapi.RoleAssistant, Replay: replay})
 	}
 	if !native && s.Summary != "" {
-		out = append(out, providerapi.Message{Role: providerapi.RoleSystem, Content: "Earlier conversation summary:\n" + s.Summary})
+		out = append(out, providerapi.Message{Role: providerapi.RoleSystem, Content: lang.Text("此前的对话摘要：\n", "Earlier conversation summary:\n") + s.Summary})
 	}
 	if !native && len(records) > 0 && records[0].Message.Role != providerapi.RoleUser {
-		out = append(out, providerapi.Message{Role: providerapi.RoleUser, Content: "Continue the current task described in the summary, observing all user constraints."})
+		out = append(out, providerapi.Message{Role: providerapi.RoleUser, Content: lang.Text("请继续摘要中所述的当前任务，遵守用户提出的所有约束。",
+			"Continue the current task described in the summary, observing all user constraints.")})
 	}
 	historyStart := len(out)
 	for _, r := range records {

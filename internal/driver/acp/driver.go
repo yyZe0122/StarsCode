@@ -18,7 +18,6 @@ import (
 	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/platform/agentenv"
 	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
-	"github.com/yyZe0122/starscode/v2/internal/version"
 )
 
 const (
@@ -50,7 +49,7 @@ var _ driver.Driver = Driver{}
 func NewDriver(instance providerconfig.OfficialInstance, configDir string, ephemeral bool, scope string) Driver {
 	return Driver{
 		instance: instance, configDir: configDir, ephemeral: ephemeral, scope: scope,
-		prepareLaunch: agentenv.Prepare, ruleOrigins: &sync.Map{},
+		ruleOrigins: &sync.Map{},
 	}
 }
 
@@ -64,7 +63,7 @@ func (d Driver) WithVerifiedRuleFreeRef(ref string) Driver {
 func (Driver) Describe() driver.Capabilities {
 	return driver.Capabilities{
 		Modes: []driver.Mode{driver.Agent}, Effects: driver.MutatingEffects,
-		NeedsApprovalBridge: true, NativeResume: true, CanBeChild: false, HostTasks: false,
+		NeedsApprovalBridge: true, NativeResume: true, SupportsHandoff: true,
 	}
 }
 
@@ -100,7 +99,18 @@ func (d Driver) Resume(ctx context.Context, ref string, spec driver.TurnSpec) (d
 }
 
 func (d Driver) checkBinding(spec driver.TurnSpec) error {
-	if spec.EffectiveEffort("") != "" {
+	if d.instance.ACPProfile() == providerconfig.LocalCommandACPProfile {
+		if spec.Child || spec.WorkflowPlanet || spec.WorkflowStar || spec.RequireApproval {
+			return driver.PermissionUnsupported
+		}
+		if spec.Rules.Text != "" {
+			return driver.RulesError
+		}
+		effort := spec.EffectiveEffort(d.instance.ModelEffort(spec.ModelID))
+		if effort != "" && !providerconfig.ValidACPThoughtLevel(effort) {
+			return driver.InvalidSelection
+		}
+	} else if spec.EffectiveEffort("") != "" {
 		return driver.InvalidSelection
 	}
 	if d.ephemeral {
@@ -108,7 +118,7 @@ func (d Driver) checkBinding(spec driver.TurnSpec) error {
 	}
 	s := spec.Selection
 	provider, model, ok := driver.SplitModelRef(s.Model)
-	if !ok || d.instance.Driver() != ID || s.Driver != ID || !driver.ValidRole(d.instance.ID()) ||
+	if !ok || d.instance.Driver() != ID || s.Driver != ID || !driver.ValidMachineID(d.instance.ID()) ||
 		provider != d.instance.ID() || provider != s.Provider || model != spec.ModelID ||
 		strings.ContainsFunc(model, unicode.IsControl) {
 		return driver.BindingMismatch
@@ -128,8 +138,11 @@ func (d Driver) checkBinding(spec driver.TurnSpec) error {
 var errWorkspace = errors.New("ACP requires a verified absolute workspace directory")
 
 func verifyLaunch(workspace string, launch agentenv.Launch) error {
-	if !filepath.IsAbs(launch.Path) {
+	if !filepath.IsAbs(launch.Path) || !utf8.ValidString(launch.Path) {
 		return errors.New("ACP requires a prepared absolute executable path")
+	}
+	if launch.Env == nil {
+		return errors.New("ACP requires a prepared child environment")
 	}
 	if !filepath.IsAbs(launch.Dir) || !utf8.ValidString(launch.Dir) {
 		return errWorkspace
@@ -146,6 +159,9 @@ func verifyLaunch(workspace string, launch agentenv.Launch) error {
 }
 
 func (d Driver) bind(work context.Context, ref string, spec driver.TurnSpec) (driver.Handle, error) {
+	if spec.ResumeHandoff != nil {
+		return nil, driver.HandoffResumeUnverified
+	}
 	if err := d.checkBinding(spec); err != nil {
 		return nil, err
 	}
@@ -154,7 +170,13 @@ func (d Driver) bind(work context.Context, ref string, spec driver.TurnSpec) (dr
 	if err := contextError(startup); err != nil {
 		return nil, err
 	}
-	launch, err := d.prepareLaunch(d.instance, d.configDir, spec.Workspace, d.ephemeral)
+	var launch agentenv.Launch
+	var err error
+	if d.prepareLaunch == nil {
+		launch, err = agentenv.PrepareContext(startup, d.instance, d.configDir, spec.Workspace, d.ephemeral)
+	} else {
+		launch, err = d.prepareLaunch(d.instance, d.configDir, spec.Workspace, d.ephemeral)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -204,20 +226,13 @@ func (d Driver) bindSession(startup context.Context, t *transport, launch agente
 		}
 	}()
 
-	raw, err := t.call(startup, method, map[string]any{
-		"protocolVersion":    1,
-		"clientInfo":         map[string]string{"name": "starscode", "title": "StarsCode", "version": version.Version},
-		"clientCapabilities": struct{}{},
-	}, func(m rpcMessage) error {
-		_, err := checkUpdateSession(m, "")
-		return err
-	})
+	local := d.instance.ACPProfile() == providerconfig.LocalCommandACPProfile
+	caps, err := t.initialize(startup, local)
 	if err != nil {
 		return nil, err
 	}
-	caps, err := initializeResult(raw)
-	if err != nil {
-		return nil, err
+	if caps.resumeMethod == "" && (ref != "" || !local) {
+		return nil, driver.ResumeUnsupported
 	}
 
 	method = "session/new"
@@ -226,14 +241,53 @@ func (d Driver) bindSession(startup context.Context, t *transport, launch agente
 		method = caps.resumeMethod
 	}
 	params.SystemPrompt, err = d.planRules(launch, ref, caps.systemPrompt, spec.Rules)
+	if local && err != nil {
+		return nil, err
+	}
 	h := &Handle{
-		transport: t, turns: make(chan turnRequest), modelID: spec.ModelID,
+		transport: t, turns: make(chan turnRequest), modelID: spec.ModelID, resuming: ref != "",
 		rules: spec.Rules, ruleErr: err,
 		workspace: launch.Dir, kimi: d.instance.ACPProfile() == providerconfig.KimiCodeACPProfile,
 		priorTools: make(map[string]struct{}), idleTurns: make(map[string]struct{}),
 	}
+	if h.kimi {
+		h.modeID = "yolo"
+		if d.instance.PermissionMode() == "approval" {
+			h.modeID = kimiDefaultMode
+		}
+	}
+	if local {
+		h.local = &localSelection{instance: d.instance.ID(), mode: d.instance.ACPMode(),
+			effort: spec.EffectiveEffort(d.instance.ModelEffort(spec.ModelID))}
+	}
+	fields, err := h.openSession(startup, method, params)
+	if err != nil {
+		return nil, err
+	}
+	if h.kimi {
+		if err := h.checkKimiMode(fields); err != nil {
+			return nil, err
+		}
+	}
+	if ref == "" {
+		d.rememberRules(launch, h.ref, params.SystemPrompt == nil)
+	}
+	if local {
+		h.local.options, h.modelErr = readOptions(fields["configOptions"])
+	} else {
+		h.model, h.modelErr = readModel(fields["configOptions"], spec.ModelID)
+	}
+	return h, nil
+}
+
+func (h *Handle) openSession(startup context.Context, method string, params sessionParams) (map[string]json.RawMessage, error) {
+	ref := params.SessionID
+	if method == "session/load" {
+		h.transport.replay.Store(&userReplay{ref: ref})
+		defer h.transport.replay.Store(nil)
+	}
 	var earlyRef string
-	raw, err = t.call(startup, method, params, func(m rpcMessage) error {
+	raw, err := h.transport.call(startup, method, params, func(m rpcMessage) error {
 		if m.method != "session/update" {
 			return nil
 		}
@@ -262,23 +316,12 @@ func (d Driver) bindSession(startup context.Context, t *transport, launch agente
 	if earlyRef != "" && earlyRef != boundRef {
 		return nil, errSessionUpdateID
 	}
-	fields, _ := decodeObject(raw)
-	if h.kimi {
-		confirmed, err := checkKimiMode(fields)
-		if err != nil {
-			return nil, err
-		}
-		h.modeConfirmed = h.modeConfirmed || confirmed
-	}
-	if err := t.checkLive(startup); err != nil {
+	if err := h.transport.checkLive(startup); err != nil {
 		return nil, err
 	}
-	if ref == "" {
-		d.rememberRules(launch, boundRef, params.SystemPrompt == nil)
-	}
 	h.ref = boundRef
-	h.model, h.modelErr = readModel(fields["configOptions"], spec.ModelID)
-	return h, nil
+	fields, _ := decodeObject(raw)
+	return fields, nil
 }
 
 type sessionParams struct {
@@ -310,6 +353,7 @@ func sessionResult(raw json.RawMessage, ref string) (string, error) {
 type Handle struct {
 	transport *transport
 	ref       string
+	resuming  bool
 	turns     chan turnRequest
 	ran       atomic.Bool
 
@@ -317,11 +361,12 @@ type Handle struct {
 	modelID               string
 	model                 modelSelector
 	modelErr              error
-	modeConfirmed         bool
+	modeID, mode          string // requested and currently expected ACP mode
 	rules                 driver.RuleBundle
 	ruleErr               error
 	workspace             string
 	kimi                  bool
+	local                 *localSelection
 	priorTools, idleTurns map[string]struct{}
 }
 

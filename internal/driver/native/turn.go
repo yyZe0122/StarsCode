@@ -21,10 +21,12 @@ func NewTurnRunner(engine *agent.Engine) (driver.TurnRunner, error) {
 }
 
 func (r turnRunner) RunTurn(ctx context.Context, req driver.TurnRequest, opts driver.TurnOptions) (string, error) {
-	if opts.Candidate {
+	if opts.Candidate || opts.RecallContext != nil || opts.ResolveImport != nil {
 		return "", driver.InvalidSelection // No new-session proof on this entry point.
 	}
 	return r.run(ctx, req.SessionID, req.Input, agent.RunOptions{
+		PromptLanguage: opts.PromptLanguage,
+		Steering:       opts.Steering, Steered: opts.Steered,
 		Emit: opts.Emit, Ask: nativeAsk(opts.Ask),
 		Media: opts.Media, ReadMedia: opts.ReadMedia, WriteImage: opts.WriteImage, GenerateImage: opts.GenerateImage, WorkflowPlanet: opts.WorkflowPlanet,
 	})
@@ -58,6 +60,12 @@ func (Driver) Describe() driver.Capabilities {
 }
 
 func (d Driver) Open(ctx context.Context, spec driver.TurnSpec) (driver.Handle, error) {
+	if err := spec.CheckHostTools(); err != nil {
+		return nil, err
+	}
+	if spec.ResumeHandoff != nil {
+		return nil, driver.InvalidHandoff
+	}
 	if spec.Selection.BackendRef != "" {
 		return nil, driver.BindingMismatch
 	}
@@ -67,10 +75,22 @@ func (d Driver) Open(ctx context.Context, spec driver.TurnSpec) (driver.Handle, 
 	}
 	handle := d.handle(ref, spec)
 	handle.opened = true
+	handle.canImport = !spec.Child && !spec.WorkflowPlanet && !spec.WorkflowStar && !spec.Rules.HasProfile()
 	return handle, nil
 }
 
 func (d Driver) Resume(ctx context.Context, ref string, spec driver.TurnSpec) (driver.Handle, error) {
+	if err := spec.CheckHostTools(); err != nil {
+		return nil, err
+	}
+	if point := spec.ResumeHandoff; point != nil {
+		if spec.Child || spec.WorkflowPlanet || spec.WorkflowStar || ref == "" || ref != spec.Selection.BackendRef {
+			return nil, driver.BindingMismatch
+		}
+		if !point.ValidFor(driver.NativeID) {
+			return nil, driver.HandoffResumeUnverified
+		}
+	}
 	// Core has checked ownership of this private root. The run will acquire
 	// its Engine session lease before it uses the new selection.
 	if err := ctx.Err(); err != nil {
@@ -81,7 +101,10 @@ func (d Driver) Resume(ctx context.Context, ref string, spec driver.TurnSpec) (d
 
 func (d Driver) handle(ref string, spec driver.TurnSpec) turnHandle {
 	spec.Selection.BackendRef = ref
-	h := turnHandle{engine: d.engine, selection: spec.Selection, compactModel: spec.CompactModel, rules: spec.Rules}
+	h := turnHandle{engine: d.engine, selection: spec.Selection, compactModel: spec.CompactModel, rules: spec.Rules, tools: spec.HostTools}
+	if spec.ResumeHandoff != nil {
+		h.resumeHandoff = new(*spec.ResumeHandoff)
+	}
 	if spec.Effort != nil {
 		h.effort = new(*spec.Effort)
 	}
@@ -89,29 +112,43 @@ func (d Driver) handle(ref string, spec driver.TurnSpec) turnHandle {
 }
 
 type turnHandle struct {
-	engine       Engine
-	selection    driver.Selection
-	compactModel string
-	effort       *string
-	rules        driver.RuleBundle
-	opened       bool
+	engine        Engine
+	tools         driver.HostTools
+	selection     driver.Selection
+	compactModel  string
+	effort        *string
+	rules         driver.RuleBundle
+	opened        bool
+	canImport     bool
+	resumeHandoff *driver.ResumePoint
 }
 
 func (h turnHandle) Ref() string { return h.selection.BackendRef }
 
 func (h turnHandle) RunTurn(ctx context.Context, input string, opts driver.TurnOptions) (string, error) {
+	if !h.tools.Ready(opts) {
+		return "", driver.PermissionUnsupported
+	}
 	if opts.Candidate && !h.opened {
 		return "", driver.InvalidSelection
 	}
-	if opts.Handoff != nil && (!h.opened || opts.Media != nil) {
+	if opts.ResolveImport != nil && (!h.canImport || opts.Handoff != nil || opts.Media != nil || opts.WriteImage != nil ||
+		opts.HandoffApplied == nil || opts.Candidate || opts.Steered || opts.WorkflowPlanet || opts.Tasks.WorkflowStar ||
+		opts.Tasks.Parent.TaskID != opts.Tasks.Parent.TreeID) {
+		return "", driver.InvalidHandoff
+	}
+	if h.resumeHandoff != nil && opts.Handoff == nil || opts.Handoff != nil && (!h.opened && h.resumeHandoff == nil || opts.Media != nil) {
 		return "", driver.InvalidHandoff
 	}
 	return h.engine.Run(ctx, h.Ref(), input, agent.RunOptions{
+		PromptLanguage: opts.PromptLanguage,
+		Steering:       opts.Steering, Steered: opts.Steered,
 		Emit: opts.Emit, Ask: nativeAsk(opts.Ask), Selection: &h.selection, Tasks: opts.Tasks, Rules: &h.rules,
-		CompactModel: h.compactModel,
-		Effort:       h.effort, Candidate: opts.Candidate, CandidateRootBudget: opts.CandidateRootBudget,
+		CompactModel: h.compactModel, RecallContext: opts.RecallContext,
+		Effort: h.effort, Candidate: opts.Candidate, CandidateRootBudget: opts.CandidateRootBudget,
 		Media: opts.Media, ReadMedia: opts.ReadMedia, WriteImage: opts.WriteImage, GenerateImage: opts.GenerateImage, WorkflowPlanet: opts.WorkflowPlanet,
-		RulesApplied: opts.RulesApplied, Handoff: opts.Handoff, HandoffApplied: opts.HandoffApplied,
+		RulesApplied: opts.RulesApplied, Handoff: opts.Handoff, ResolveImport: opts.ResolveImport, HandoffApplied: opts.HandoffApplied,
+		ResumeHandoff: h.resumeHandoff, CommitProgress: opts.CommitProgress, ChildFinal: opts.ChildFinal,
 	})
 }
 

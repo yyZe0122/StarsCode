@@ -30,7 +30,7 @@ func TestClaudeModelFallbackProjection(t *testing.T) {
 	local.Frame["scope"] = "local"
 	result := finishTurn("completed")
 	result.Frame["result"] = "complete artifact"
-	f := scriptedFixture(t, initPolicy(), session, session, deltaFrame("answer"), sticky, local, local, result)
+	f := scriptedPolicyFixture(t, false, initPolicy(), session, session, deltaFrame("answer"), sticky, local, local, result)
 	var ref string
 	for _, planet := range []bool{false, true} {
 		h := f.bindTurn(t, t.Context(), ref, driver.RuleBundle{})
@@ -54,8 +54,8 @@ func TestClaudeModelFallbackProjection(t *testing.T) {
 	}
 	sessions := f.eventsOf(t, "session")
 	if len(f.eventsOf(t, "input:user")) != 2 || len(sessions) != 2 ||
-		!slices.Equal(sessions[0].Args, wantSessionArgs("--session-id="+ref)) ||
-		!slices.Equal(sessions[1].Args, wantSessionArgs("--resume="+ref)) {
+		!slices.Equal(sessions[0].Args, wantSessionArgs("--session-id="+ref, "bypassPermissions")) ||
+		!slices.Equal(sessions[1].Args, wantSessionArgs("--resume="+ref, "bypassPermissions")) {
 		t.Fatal("fallback changed the model, session or number of user frames")
 	}
 }
@@ -80,7 +80,7 @@ func TestClaudeModelFallbackIgnoresUnverifiedFrames(t *testing.T) {
 	result := finishTurn("completed")
 	result.Frame["modelUsage"] = wireObject{"other-model": wireObject{"inputTokens": 9000}}
 	script = append(script, deltaFrame("ok"), result, fallbackFrame("sticky"))
-	h := scriptedFixture(t, script...).open(t)
+	h := scriptedPolicyFixture(t, false, script...).open(t)
 	var events []driver.Event
 	got, err := runWithBridge(h, t.Context(), turnInput, driver.TurnOptions{Emit: func(e driver.Event) {
 		events = append(events, e)

@@ -89,6 +89,10 @@ type fixtureEvent struct {
 }
 
 func newFixture(t *testing.T, mode string) fixture {
+	return newClaudeFixture(t, mode, false)
+}
+
+func newClaudeFixture(t *testing.T, mode string, approval bool) fixture {
 	t.Helper()
 	root, err := os.MkdirTemp(fixtureRoot, "case-")
 	if err != nil {
@@ -101,11 +105,15 @@ func newFixture(t *testing.T, mode string) fixture {
 			t.Fatal(err)
 		}
 	}
+	permission := ""
+	if approval {
+		permission = `,"permission_mode":"approval"`
+	}
 	config := fmt.Sprintf(`{"model":"work/%s","provider":{
-		"work":{"driver":"claude","executable":%s,"env":{"LANG":"C"}},
+		"work":{"driver":"claude","executable":%s%s,"env":{"LANG":"C"}},
 		"sibling":{"driver":"claude","executable":%s,"env":{"LANG":"fixture-isolation-sentinel-sibling-locale"}},
 		"other":{"driver":"codex","executable":%s}
-	}}`, testModel, jsonString(fixtureBinary), jsonString(fixtureBinary), jsonString(fixtureBinary))
+	}}`, testModel, jsonString(fixtureBinary), permission, jsonString(fixtureBinary), jsonString(fixtureBinary))
 	writeTestFile(t, filepath.Join(f.configDir, providerconfig.Filename), []byte(config), 0o600)
 	writeTestFile(t, filepath.Join(f.configDir, providerconfig.EnvFilename), []byte("ANTHROPIC_API_KEY=fixture-isolation-sentinel-env-file\n"), 0o600)
 	f.snapshot, err = providerconfig.LoadSnapshot(f.configDir)
@@ -335,7 +343,7 @@ func TestLaunchIsolationAndArguments(t *testing.T) {
 		}
 		wantArgs := []string{"--version"}
 		if item.Kind == "session" {
-			wantArgs = wantSessionArgs("--session-id=" + h.Ref())
+			wantArgs = wantSessionArgs("--session-id="+h.Ref(), "bypassPermissions")
 		}
 		if !slices.Equal(item.Args, wantArgs) {
 			t.Errorf("%s args = %v, want %v", item.Kind, item.Args, wantArgs)
@@ -406,7 +414,7 @@ func TestOpenCloseAndResumeEmptySession(t *testing.T) {
 				}
 			}
 			f.checkStopped(t, 2, 2)
-			f.checkResumeArgument(t, ref)
+			f.checkResumeArgument(t, ref, "bypassPermissions")
 		})
 	}
 }
@@ -418,7 +426,7 @@ func TestResumeRejectsUnknownOrChangedBinding(t *testing.T) {
 	if kinds := f.events(t); !slices.ContainsFunc(kinds, func(item fixtureEvent) bool { return item.Kind == "unknown_session" }) {
 		t.Fatal("fixture did not reject the unknown session")
 	}
-	f.checkResumeArgument(t, unknownUUID)
+	f.checkResumeArgument(t, unknownUUID, "bypassPermissions")
 	if _, err := os.Stat(filepath.Join(f.authRoot, "fixture-sessions")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("unknown resume created a session: %v", err)
 	}
@@ -429,19 +437,19 @@ func TestResumeRejectsUnknownOrChangedBinding(t *testing.T) {
 			f.setMode(t, mode)
 			h, err := f.backend().Resume(t.Context(), opened.Ref(), f.spec(opened.Ref()))
 			requireFailure(t, h, err, nil, "SessionStart identity")
-			f.checkResumeArgument(t, opened.Ref())
+			f.checkResumeArgument(t, opened.Ref(), "bypassPermissions")
 		})
 	}
 	f.checkStopped(t, 4, 4)
 }
 
-func (f fixture) checkResumeArgument(t *testing.T, ref string) {
+func (f fixture) checkResumeArgument(t *testing.T, ref, permission string) {
 	t.Helper()
 	for _, item := range slices.Backward(f.events(t)) {
 		if item.Kind != "session" {
 			continue
 		}
-		if want := wantSessionArgs("--resume=" + ref); !slices.Equal(item.Args, want) {
+		if want := wantSessionArgs("--resume="+ref, permission); !slices.Equal(item.Args, want) {
 			t.Errorf("Resume args = %v, want %v", item.Args, want)
 		}
 		return
@@ -449,14 +457,14 @@ func (f fixture) checkResumeArgument(t *testing.T, ref string) {
 	t.Fatal("missing resume launch receipt")
 }
 
-func wantSessionArgs(sessionArg string) []string {
+func wantSessionArgs(sessionArg, permission string) []string {
 	tools := "Bash,Write,Edit,NotebookEdit,Read,Glob,Grep,AskUserQuestion"
 	if runtime.GOOS == "windows" {
 		tools += ",PowerShell"
 	}
 	return []string{"-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
 		"--include-partial-messages", "--replay-user-messages", "--setting-sources=", "--strict-mcp-config",
-		"--permission-mode", "default", "--permission-prompt-tool", "stdio",
+		"--permission-mode", permission, "--permission-prompt-tool", "stdio",
 		"--tools", tools, "--disallowedTools", "Agent,Task,Workflow,SendMessage,mcp__*",
 		"--model", testModel, sessionArg}
 }

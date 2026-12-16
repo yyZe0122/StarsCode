@@ -65,7 +65,7 @@ func (f *peer) runTurn(ref string) error {
 			return err
 		}
 		f.in = bufio.NewScanner(io.MultiReader(bytes.NewReader(prefix), os.Stdin))
-		f.in.Buffer(make([]byte, 4096), 2*limit)
+		f.in.Buffer(make([]byte, 4096), maxHandoffLine)
 	}
 	prompt, err := f.read()
 	if err == nil && prompt.Method == "session/set_config_option" {

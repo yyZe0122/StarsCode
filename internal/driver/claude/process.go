@@ -17,6 +17,7 @@ import (
 	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/platform/agentenv"
 	"github.com/yyZe0122/starscode/v2/internal/platform/proctree"
+	"github.com/yyZe0122/starscode/v2/internal/promptlang"
 	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
@@ -37,21 +38,34 @@ func launchCommand(launch agentenv.Launch, args ...string) *exec.Cmd {
 	return cmd
 }
 
-func startManaged(cmd *exec.Cmd) (*proctree.InteractiveProcess, error) {
+func startManaged(cmd *exec.Cmd) (*proctree.InteractiveProcess, <-chan bool, error) {
 	p, err := proctree.StartInteractive(cmd)
 	if err != nil {
-		return nil, errors.New("could not start managed Claude Code process")
+		return nil, nil, errors.New("could not start managed Claude Code process")
 	}
-	// Drain stderr with bounded scratch space. Child diagnostics can contain secrets.
-	go func() { _, _ = io.Copy(io.Discard, p.Stderr) }()
-	return p, nil
+	// A restricted CLI can refuse bypass before the first JSON frame.
+	// Only the refusal bit may escape stderr, which can contain secrets.
+	refused := make(chan bool, 1)
+	go func() {
+		scanner := bufio.NewScanner(io.LimitReader(p.Stderr, 8<<10))
+		blocked := false
+		for scanner.Scan() {
+			if bypassRefused(scanner.Text()) {
+				blocked = true
+				break
+			}
+		}
+		refused <- blocked
+		_, _ = io.Copy(io.Discard, p.Stderr)
+	}()
+	return p, refused, nil
 }
 
 func probeVersion(ctx context.Context, launch agentenv.Launch) (err error) {
 	if err := workError(ctx); err != nil {
 		return err
 	}
-	p, err := startManaged(launchCommand(launch, "--version"))
+	p, _, err := startManaged(launchCommand(launch, "--version"))
 	if err != nil {
 		return err
 	}
@@ -103,8 +117,10 @@ type queuedTurnFrame struct {
 }
 
 type Handle struct {
+	promptLanguage       promptlang.Language
 	ref                  string
 	workspace            string
+	permissionMode       string
 	hostTools            driver.HostTools
 	workflowStar         bool
 	taskApprovalRequired map[string]bool
@@ -226,12 +242,31 @@ read:
 		userComplete := h.userComplete.Load()
 		receivedAt := time.Now()
 		handoffReady := h.handoffReady.Load()
+		user := h.turnUser.Load()
+		if readErr == bufio.ErrBufferFull && user != nil && (user.ClientComposed || h.resuming && !turnStarted) {
+			line, readErr = driver.ReadHandoffLine(r, line)
+		}
 		frame, err := h.decodeFrame(line, readErr)
 		if err != nil {
 			if err != io.EOF {
 				h.failStream(err)
 			}
 			break
+		}
+		size := len(line)
+		verifiedEcho := false
+		if size > maxProtocolLine {
+			text, ok := frame.replayText(size)
+			if !ok || !frame.rootOf(h.ref) || !ValidSessionID(frame.UUID) ||
+				!user.ClientComposed && frame.UUID == user.UUID ||
+				user.ClientComposed && (frame.UUID != user.UUID || !frame.belongsToUser(user.UUID) || text != user.Message.Content) {
+				h.failStream(errors.New("Claude Code stdout line exceeds 1 MiB"))
+				break
+			}
+			if !user.ClientComposed || !userComplete || turnStarted {
+				continue // History, an early echo or a duplicate cannot start this turn.
+			}
+			verifiedEcho = true
 		}
 		if err := h.observePolicy(frame); err != nil {
 			h.failStream(err)
@@ -266,7 +301,6 @@ read:
 		case <-h.stopping:
 			continue
 		}
-		user := h.turnUser.Load()
 		fresh := user != nil && !h.resuming && !user.ClientComposed && userComplete
 		switch frame.Type {
 		case "control_request", "control_cancel_request":
@@ -323,13 +357,17 @@ read:
 			}
 		case "stream_event", "assistant", "result", "user":
 			if user == nil || !frame.rootOf(h.ref) || !frame.belongsToUser(user.UUID) ||
-				(frame.IsReplay && frame.Type != "user") {
+				(frame.IsReplay && (frame.Type != "user" || user.ClientComposed && turnStarted)) {
 				continue
 			}
 			if !turnStarted {
 				switch {
-				case frame.replays(user):
+				case verifiedEcho || userComplete && frame.replays(user, size):
 					turnStarted = true
+					if user.ClientComposed {
+						frame = streamFrame{Type: "user", UUID: user.UUID, IsReplay: true}
+						size = len(user.UUID) + len(frame.Type) + 1
+					}
 				case fresh && frame.Type != "user":
 					// Fresh sessions can stream ahead of their replay.
 					turnStarted = true
@@ -343,7 +381,7 @@ read:
 		default:
 			continue
 		}
-		if err := h.enqueueTurnFrame(frame, len(line)); err != nil {
+		if err := h.enqueueTurnFrame(frame, size); err != nil {
 			h.failStream(err)
 			break read
 		}
@@ -393,8 +431,12 @@ func (h *Handle) decodeFrame(line []byte, err error) (frame streamFrame, _ error
 }
 
 func encodeFrame(message any) ([]byte, error) {
+	limit := maxProtocolLine
+	if user, ok := message.(*userFrame); ok && user.ClientComposed {
+		limit = driver.MaxHandoffLineBytes
+	}
 	line, err := json.Marshal(message)
-	if err != nil || len(line)+1 > maxProtocolLine {
+	if err != nil || len(line)+1 > limit {
 		return nil, errors.New("invalid or oversized Claude Code input frame")
 	}
 	return line, nil

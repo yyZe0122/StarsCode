@@ -21,7 +21,7 @@ func approvalScript(t *testing.T, kimi bool, steps func(fixture) []permissionSte
 	f := newFixture(t, scenario{})
 	s := turnScenario("permissions")
 	if kimi {
-		f = namedKimi(t, f)
+		f = namedKimi(t, f, true)
 		s.SessionResult = bindingResult(opaqueRef, kimiModeOptions(testModel, "mode", "mode", kimiDefaultMode))
 	}
 	s.PermissionSteps = steps(f)
@@ -148,8 +148,8 @@ func TestACPVerifiedRuleFreeRefOnFreshDriver(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := turnScenario("script")
-			s.SessionResult = bindingResult("", kimiModeOptions(testModel, "mode", "mode", kimiDefaultMode))
-			f := namedKimi(t, newFixture(t, s))
+			s.SessionResult = bindingResult("", kimiModeOptions(testModel, "mode", "mode", "yolo"))
+			f := namedKimi(t, newFixture(t, s), false)
 			spec := f.spec(opaqueRef)
 			if tc.rules != "" {
 				spec.Rules = rulesBundle(tc.rules)

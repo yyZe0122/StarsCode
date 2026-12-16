@@ -10,19 +10,30 @@ import (
 	"time"
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
+	"github.com/yyZe0122/starscode/v2/internal/promptlang"
 	"github.com/yyZe0122/starscode/v2/internal/session"
 	"github.com/yyZe0122/starscode/v2/internal/tools"
 	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
 func TestWorkflowTaskNative(t *testing.T) {
+	for _, lang := range []promptlang.Language{"", promptlang.ZH, promptlang.EN} {
+		t.Run(string(lang), func(t *testing.T) { testWorkflowTaskNative(t, lang) })
+	}
+}
+
+func testWorkflowTaskNative(t *testing.T, lang promptlang.Language) {
+	description, schema := driver.WorkflowTaskDescription, driver.WorkflowTaskSchema
+	if lang == promptlang.ZH {
+		description, schema = driver.HostToolText(lang, "task", true)
+	}
 	const prefix = `{"state_seq":"1","page":"`
 	page := prefix + strings.Repeat("x", 10000-len(prefix)-2) + `"}`
 	const seed = `{"action":"seed","state_seq":"1","outputs":[{"port_id":"src","type_id":"doc","modality":"text","text":"private data"}]}`
 	e, parent := newMemoryTestEngine(t, runBinding(runTestProvider{stream: func(_ context.Context, req providerapi.CompletionRequest, h providerapi.StreamHandler) error {
 		if req.Messages[len(req.Messages)-1].Role == providerapi.RoleUser {
-			if strings.Contains(req.Messages[1].Content, driver.TaskGuidance) || !slices.ContainsFunc(req.Tools, func(tool providerapi.ToolDefinition) bool {
-				return tool.Name == "task" && string(tool.InputSchema) == driver.WorkflowTaskSchema
+			if strings.Contains(req.Messages[1].Content, driver.TaskGuidance) || strings.Contains(req.Messages[1].Content, "StarsCode 主代理") || !slices.ContainsFunc(req.Tools, func(tool providerapi.ToolDefinition) bool {
+				return tool.Name == "task" && tool.Description == description && string(tool.InputSchema) == schema
 			}) {
 				t.Fatal("missing workflow tool or conflicting delegation hint")
 			}
@@ -45,7 +56,7 @@ func TestWorkflowTaskNative(t *testing.T) {
 	}}))
 	e.Config.Task = nil
 	var actions []string
-	opts := RunOptions{Tasks: driver.TaskHooks{WorkflowStar: true, Dispatch: func(_ context.Context, batch []driver.TaskWork) ([]driver.TaskResult, error) {
+	opts := RunOptions{PromptLanguage: lang, Tasks: driver.TaskHooks{WorkflowStar: true, Dispatch: func(_ context.Context, batch []driver.TaskWork) ([]driver.TaskResult, error) {
 		if len(batch) != 1 || batch[0].Workflow == nil || batch[0].Run != nil || batch[0].Deadline.IsZero() || batch[0].Prompt != "" {
 			t.Fatalf("unexpected workflow batch: %+v", batch)
 		}
@@ -62,7 +73,7 @@ func TestWorkflowTaskNative(t *testing.T) {
 	}}
 	registry := e.registry(parent, opts, nil, nil)
 	for _, env := range []tools.Env{{Permission: new(driver.Permission)}, {Child: true}} {
-		if _, err := registry.Execute(t.Context(), env, "task", json.RawMessage(seed)); err == nil || !strings.Contains(err.Error(), "unavailable") {
+		if _, err := registry.Execute(t.Context(), env, "task", json.RawMessage(seed)); err == nil || !strings.Contains(err.Error(), lang.Text("不可用", "unavailable")) {
 			t.Errorf("workflow permission check: %v", err)
 		}
 	}

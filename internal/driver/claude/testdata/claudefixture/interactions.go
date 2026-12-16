@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"time"
 )
@@ -76,13 +77,18 @@ func sendTurnInit(ref, mode string, hostTools []string) error {
 	if runtime.GOOS == "windows" && mode != "turn-init-no-powershell" {
 		names = append(names, "PowerShell")
 	}
-	permissionMode := "default"
+	i := slices.Index(os.Args, "--permission-mode")
+	if i < 0 || i+1 == len(os.Args) || os.Args[i+1] != "default" && os.Args[i+1] != "bypassPermissions" {
+		return errors.New("invalid fixture permission mode")
+	}
+	permissionMode := os.Args[i+1]
 	servers := []map[string]string{}
 	if len(hostTools) != 0 {
 		servers = append(servers, map[string]string{"name": "starscode", "source": "sdk", "status": "connected"})
 		for _, tool := range hostTools {
 			if mode == "task-missing-tool" && tool == "mcp__starscode__task" ||
 				mode == "missing-list-models" && tool == "mcp__starscode__list_models" ||
+				mode == "missing-recall" && tool == "mcp__starscode__recall_context" ||
 				mode == "missing-generate-image" && tool == "mcp__starscode__generate_image" {
 				continue
 			}

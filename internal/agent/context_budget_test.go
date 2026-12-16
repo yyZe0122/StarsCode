@@ -157,7 +157,7 @@ func budgetTestPrompt(engine *Engine, s session.Session, options RunOptions) ([]
 	toolTokens := contextpack.EstimateTools(defs)
 	model := engine.providers[s.Model].config
 	window := contextpack.UsableWindow(model.ContextWindow, model.MaxTokens, 0)
-	system := systemMessages(s, catalog, skillCatalogBudget(window, toolTokens), &driver.RuleBundle{}, permission)
+	system := systemMessages("", s, catalog, skillCatalogBudget(window, toolTokens), &driver.RuleBundle{}, permission)
 	system[1].Content += invocationPrompt(s, options, permission, defs)
 	return system, toolTokens
 }

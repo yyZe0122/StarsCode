@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"runtime"
 	"slices"
 	"strings"
@@ -12,13 +13,18 @@ import (
 )
 
 const (
-	permissionMode       = "default"
 	permissionRulesID    = "permission-rules-1"
 	disallowedDelegation = "Agent,Task,Workflow,SendMessage"
 	disallowedTools      = disallowedDelegation + ",mcp__*"
 )
 
-var errPermissionPolicy = errors.New("Claude Code reported an incompatible permission policy")
+var errPermissionPolicy = fmt.Errorf("%w: Claude Code reported an incompatible permission policy", driver.OfficialPermissionUnavailable)
+
+func bypassRefused(message string) bool {
+	return strings.Contains(message, "--dangerously-skip-permissions cannot be used") ||
+		strings.Contains(message, "bypassPermissions not supported in restricted mode") ||
+		strings.Contains(message, "disableBypassPermissionsMode")
+}
 
 var builtinTools = []string{"Bash", "Write", "Edit", "NotebookEdit", "Read", "Glob", "Grep", "AskUserQuestion"}
 
@@ -112,8 +118,9 @@ func (h *Handle) verifyPermissionRules(raw json.RawMessage) error {
 		}
 		switch rule.Behavior {
 		case "allow":
-			// A rule marked inactive by managed policy confers no grant.
-			if !rule.NotInEffect || !*state.ManagedOnly {
+			// Allow rules have no effect in bypassPermissions. In default
+			// mode only a rule deactivated by managed policy is safe.
+			if h.permissionMode != "bypassPermissions" && (!rule.NotInEffect || !*state.ManagedOnly) {
 				return errPermissionPolicy
 			}
 		case "deny":
@@ -162,11 +169,11 @@ func (h *Handle) observePolicy(frame streamFrame) error {
 	}
 	switch frame.Subtype {
 	case "status":
-		if frame.PermissionMode != "" && frame.PermissionMode != permissionMode {
+		if frame.PermissionMode != "" && frame.PermissionMode != h.permissionMode {
 			return errPermissionPolicy
 		}
 	case "init":
-		if frame.PermissionMode != permissionMode || len(frame.Tools) == 0 || !h.verifyMCPServers(frame.MCPServers) ||
+		if frame.PermissionMode != h.permissionMode || len(frame.Tools) == 0 || !h.verifyMCPServers(frame.MCPServers) ||
 			(frame.Cwd != "" && !sameWorkspace(frame.Cwd, h.workspace)) {
 			return errPermissionPolicy
 		}

@@ -55,8 +55,10 @@ func (h *Handle) interactionWorker(ctx context.Context, opts driver.TurnOptions)
 				var answer bridgeAnswer
 				switch {
 				case step.task != nil:
-					if step.task.image != nil {
-						answer.task = opts.GenerateImage.Hosted(ctx, *step.task.image, step.task.work.Deadline)
+					if step.task.recall != nil {
+						answer.task = opts.RecallContext.Hosted(ctx, *step.task.recall, step.task.work.Deadline)
+					} else if step.task.image != nil {
+						answer.task = opts.GenerateImage.Hosted(ctx, *step.task.image, step.task.work.Deadline, opts.PromptLanguage)
 					} else if step.task.models != nil {
 						answer.task = opts.Tasks.ModelPage(ctx, *step.task.models, step.task.work.Deadline)
 					} else {
@@ -285,7 +287,7 @@ func (h *Handle) receiveTurn(ctx context.Context, turn *turnProjection, opts dri
 					// A cancellation or tool result may have arrived during Emit.
 					continue
 				}
-				if err := h.deliverDecision(ctx, &state, steps); err != nil {
+				if err := h.deliverDecision(ctx, turn, &state, steps); err != nil {
 					return err
 				}
 			}
@@ -517,10 +519,18 @@ func (h *Handle) checkDecision(ctx context.Context, turn *turnProjection, state 
 	return h.checkLive(ctx)
 }
 
-func (h *Handle) deliverDecision(ctx context.Context, state *turnInteractions, steps chan<- bridgeStep) error {
+func (h *Handle) deliverDecision(ctx context.Context, turn *turnProjection, state *turnInteractions, steps chan<- bridgeStep) error {
 	active, answer := state.active, *state.answer
 	state.answer = nil
 	if active.job.task != nil {
+		if page := answer.task.Recall; active.job.task.recall != nil && page != nil && page.Received != nil {
+			turn.tools[active.job.toolID].recall = page.Receipt(ctx, active.job.deadline, func() error {
+				if state.active == active {
+					return state.settleWrite(ctx, errUnresolved)
+				}
+				return nil
+			})
+		}
 		var err error
 		state.write, err = h.beginResponse(ctx, answer.task, active.job)
 		return err
@@ -548,10 +558,11 @@ func (h *Handle) deliverDecision(ctx context.Context, state *turnInteractions, s
 	} else {
 		switch answer.decision {
 		case driver.Allow:
-			active.taskAllowed = active.job.name == hostTaskTool || active.job.name == hostListModelsTool || active.job.name == hostGenerateImageTool
+			active.taskAllowed = active.job.name == hostTaskTool || active.job.name == hostListModelsTool ||
+				active.job.name == hostGenerateImageTool || active.job.name == hostRecallTool
 			payload = map[string]any{"behavior": "allow", "updatedInput": active.job.input}
 		case driver.Deny:
-			payload = map[string]string{"behavior": "deny", "message": "User denied this operation"}
+			payload = map[string]string{"behavior": "deny", "message": h.promptLanguage.Text("用户拒绝了此操作。", "User denied this operation")}
 		default:
 			return errors.New("Claude Code received an invalid decision from the approval bridge")
 		}
@@ -628,7 +639,7 @@ func (h *Handle) writeResponse(ctx context.Context, write *responseWrite, messag
 	var result driver.TaskResult
 	if job.task != nil {
 		result = message.(driver.TaskResult)
-		message = taskReply(job.requestID, job.task.id, result)
+		message = h.taskReply(job.requestID, job.task.id, result)
 	}
 	line, err := encodeFrame(message)
 	if err != nil {
@@ -643,7 +654,7 @@ func (h *Handle) writeResponse(ctx context.Context, write *responseWrite, messag
 			id = job.task.id
 		}
 		result.Err, result.Text = context.DeadlineExceeded, ""
-		line, err = encodeFrame(taskReply(job.requestID, id, result))
+		line, err = encodeFrame(h.taskReply(job.requestID, id, result))
 		if err != nil {
 			return err
 		}

@@ -9,6 +9,7 @@ import (
 	"io"
 	"os/exec"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/platform/proctree"
+	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
 )
 
 const (
@@ -82,10 +84,13 @@ func (m rpcMessage) serverRequest() bool { return m.Method != "" && m.ID != nil 
 var errAppServerExit = errors.New("unexpected EOF or exit from Codex app-server")
 
 type transport struct {
+	policy          threadPolicy
+	routing         bool
 	process         *proctree.InteractiveProcess
 	incoming        chan rpcRead
 	writeSlot       chan struct{}
 	nextID          atomic.Int64
+	handoff         atomic.Pointer[turnStartParams]
 	draining        chan struct{}
 	drainOnce       sync.Once
 	reapOnce        sync.Once
@@ -99,12 +104,13 @@ type transport struct {
 	stopExitCleanup atomic.Pointer[context.CancelFunc]
 }
 
-func openTransport(cmd *exec.Cmd) (*transport, error) {
+func openTransport(cmd *exec.Cmd, routing bool) (*transport, error) {
 	process, err := proctree.StartInteractive(cmd)
 	if err != nil {
 		return nil, errors.New("could not start managed Codex app-server")
 	}
 	t := &transport{
+		routing: routing,
 		process: process, incoming: make(chan rpcRead, 1), writeSlot: make(chan struct{}, 1),
 		draining: make(chan struct{}), stdoutEnd: make(chan struct{}), stderrEnd: make(chan struct{}),
 	}
@@ -144,6 +150,7 @@ func (t *transport) readStdout() {
 	defer close(t.stdoutEnd)
 	defer close(t.incoming)
 	r := bufio.NewReaderSize(t.process.Stdout, maxRPCLine)
+	remaining := 4 * maxRPCLine
 	drain := func() {
 		if _, err := io.Copy(io.Discard, r); err != nil {
 			t.stdoutErr = errors.New("drain Codex stdout: pipe error")
@@ -157,7 +164,15 @@ func (t *transport) readStdout() {
 		default:
 		}
 		line, err := r.ReadSlice('\n')
+		start := t.handoff.Load()
+		if err == bufio.ErrBufferFull && start != nil {
+			line, err = driver.ReadHandoffLine(r, line)
+		}
 		var read rpcRead
+		var fields providerconfig.Fields
+		if t.routing {
+			remaining -= len(line)
+		}
 		switch {
 		case errors.Is(err, bufio.ErrBufferFull):
 			read.err = errors.New("Codex protocol line exceeds 1 MiB")
@@ -169,8 +184,18 @@ func (t *transport) readStdout() {
 		case err != nil:
 			t.stdoutErr = errors.New("read Codex stdout: pipe error")
 			read.err = t.stdoutErr
+		case t.routing && (remaining < 0 || fields.UnmarshalJSON(line) != nil):
+			read.err = errRoute
 		case !utf8.Valid(line) || json.Unmarshal(line, &read.message) != nil || !read.message.valid():
 			read.err = errors.New("invalid Codex RPC message")
+		case start != nil && (len(line) > maxRPCLine || read.message.Method == "item/started" || read.message.Method == "item/completed"):
+			// Two sub-limit user echoes can also crowd out early replies.
+			if !start.compactEcho(&read.message, len(line)) && len(line) > maxRPCLine {
+				read.err = errors.New("Codex protocol line exceeds 1 MiB")
+			}
+		}
+		if read.err != nil {
+			read.message = rpcMessage{}
 		}
 		select {
 		case t.incoming <- read:
@@ -231,8 +256,16 @@ func (t *transport) beginSend(ctx context.Context, message any, try bool) (*pipe
 	if err != nil {
 		return nil, errors.New("encode Codex RPC message")
 	}
-	if len(line)+1 > maxRPCLine {
-		return nil, errors.New("Codex request exceeds the 1 MiB protocol line limit")
+	limit := maxRPCLine
+	if req, ok := message.(rpcRequest); ok && req.Method == "turn/start" {
+		if start, ok := req.Params.(turnStartParams); ok && start.handoff {
+			limit = driver.MaxHandoffLineBytes
+			start.requestID = strconv.FormatInt(req.ID, 10)
+			t.handoff.Store(&start)
+		}
+	}
+	if len(line)+1 > limit {
+		return nil, fmt.Errorf("Codex request exceeds the %d MiB protocol line limit", limit>>20)
 	}
 	if try {
 		select {
@@ -317,6 +350,9 @@ func (t *transport) received(read rpcRead, ok bool) (rpcMessage, error) {
 	if !ok {
 		return rpcMessage{}, t.exitFailure()
 	}
+	if read.err == nil && t.policy.id != "" && read.message.Method == "thread/settings/updated" && !read.message.serverRequest() {
+		read.err = t.policy.checkUpdate(read.message.Params)
+	}
 	return read.message, read.err
 }
 
@@ -332,6 +368,9 @@ func (t *transport) call(ctx context.Context, method string, params any, onNotif
 			return nil, fmt.Errorf("Codex %s: %w", method, err)
 		}
 		if message.serverRequest() {
+			if t.routing {
+				return nil, errRoute
+			}
 			if onRequest == nil {
 				return nil, fmt.Errorf("Codex %s: %w", method, t.rejectRequest(ctx, message, nil))
 			}
@@ -341,6 +380,9 @@ func (t *transport) call(ctx context.Context, method string, params any, onNotif
 			continue
 		}
 		if message.Method != "" {
+			if t.routing && onNotification == nil && !routeBackground(message) {
+				return nil, errRoute
+			}
 			if onNotification != nil {
 				if err := onNotification(message); err != nil {
 					return nil, err
@@ -350,11 +392,37 @@ func (t *transport) call(ctx context.Context, method string, params any, onNotif
 		}
 		if string(message.ID) == want {
 			if message.Error != nil {
+				if (method == "thread/start" || method == "thread/resume" || method == "thread/turns/list" || method == "turn/start") && permissionRefusal(message.Error) {
+					return nil, driver.OfficialPermissionUnavailable
+				}
 				return nil, fmt.Errorf("Codex rejected %s", method)
 			}
 			return message.Result, nil
 		}
+		if method == "thread/turns/list" {
+			return nil, errors.New("Codex returned an unrelated thread/turns/list response")
+		}
+		if t.routing {
+			return nil, errRoute
+		}
 	}
+}
+
+// A managed-policy refusal can precede the binding response. Never
+// propagate the server message, which can include local configuration.
+func permissionRefusal(raw json.RawMessage) bool {
+	var rejected struct {
+		Message string `json:"message"`
+	}
+	if json.Unmarshal(raw, &rejected) != nil {
+		return false
+	}
+	for _, field := range []string{"approval_policy", "approvals_reviewer", "sandbox_mode", "permission_profile"} {
+		if strings.Contains(rejected.Message, field) {
+			return true
+		}
+	}
+	return false
 }
 
 func (t *transport) sealTurn(ctx context.Context, reason error) error {

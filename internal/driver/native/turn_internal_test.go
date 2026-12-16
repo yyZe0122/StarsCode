@@ -70,6 +70,9 @@ func TestRunTurnCallsEngineOnceOnFailure(t *testing.T) {
 			var engineErr error
 			runner.run = func(ctx context.Context, id, input string, opts agent.RunOptions) (string, error) {
 				calls++
+				if opts.PromptLanguage != "zh" {
+					t.Errorf("Engine.Run language = %q, want zh", opts.PromptLanguage)
+				}
 				if ctx != test.ctx || id != req.SessionID || input != req.Input {
 					t.Errorf("Engine.Run received ctx = %v, session ID = %q, input = %q; want original ctx, %q, %q", ctx, id, input, req.SessionID, req.Input)
 				}
@@ -82,7 +85,7 @@ func TestRunTurnCallsEngineOnceOnFailure(t *testing.T) {
 				engineErr = err
 				return text, err
 			}
-			text, err := runner.RunTurn(test.ctx, req, driver.TurnOptions{Emit: emit})
+			text, err := runner.RunTurn(test.ctx, req, driver.TurnOptions{Emit: emit, PromptLanguage: "zh"})
 			if calls != 1 {
 				t.Fatalf("Engine.Run called %d times, want 1", calls)
 			}

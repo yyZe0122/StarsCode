@@ -58,6 +58,7 @@ type serverInteraction struct {
 	taskError  error
 	models     *driver.ListModelsArguments
 	image      *driver.ImageArguments
+	recall     *driver.RecallArgs
 	verify     func() bool // evaluates the reader's current item bindings
 }
 
@@ -391,8 +392,11 @@ type rpcResult struct {
 func (r serverInteraction) answer(ctx context.Context, opts driver.TurnOptions) (any, error) {
 	switch r.message.Method {
 	case taskCall:
+		if r.recall != nil && r.task != nil {
+			return opts.RecallContext.Hosted(ctx, *r.recall, r.task.Deadline), nil
+		}
 		if r.image != nil && r.task != nil {
-			return opts.GenerateImage.Hosted(ctx, *r.image, r.task.Deadline), nil
+			return opts.GenerateImage.Hosted(ctx, *r.image, r.task.Deadline, opts.PromptLanguage), nil
 		}
 		return r.answerTask(ctx, opts.Tasks)
 	case permissionApproval:

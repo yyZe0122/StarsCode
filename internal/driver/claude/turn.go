@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -99,8 +100,11 @@ func (h *Handle) RunTurn(ctx context.Context, input string, opts driver.TurnOpti
 	if h.workflowStar != opts.Tasks.WorkflowStar || !h.hostTools.Ready(opts) {
 		return "", driver.PermissionUnsupported
 	}
+	if opts.ResolveImport != nil {
+		return "", driver.InvalidHandoff
+	}
 	if opts.Handoff != nil {
-		if h.resuming || opts.HandoffApplied == nil || opts.Handoff.Bytes() == 0 {
+		if h.resuming || opts.HandoffApplied == nil || opts.Handoff.Bytes() == 0 || !driver.ValidHandoffInput(input) {
 			return "", driver.InvalidHandoff
 		}
 		input = opts.Handoff.UserMessage(input)
@@ -141,7 +145,7 @@ func (h *Handle) RunTurn(ctx context.Context, input string, opts driver.TurnOpti
 	turn := turnProjection{
 		publish: opts.Emit, streamed: make(map[int][]byte),
 		tools: make(map[string]*toolCall), partialTools: make(map[int]*toolCall),
-		hostTools: h.hostTools, workflowPlanet: opts.WorkflowPlanet,
+		hostTools: h.hostTools, workflowPlanet: opts.WorkflowPlanet, workspace: h.workspace,
 	}
 	err = h.receiveTurn(work, &turn, opts, func(reason error, action turnFailure) error {
 		sealOnce.Do(func() {
@@ -163,6 +167,9 @@ func (h *Handle) RunTurn(ctx context.Context, input string, opts driver.TurnOpti
 	if opts.WorkflowPlanet {
 		return turn.final, err
 	}
+	if err == nil && opts.ChildFinal != nil && turn.final != "" && workError(work) == nil {
+		opts.ChildFinal(turn.final)
+	}
 	return turn.text.String(), err
 }
 
@@ -175,9 +182,13 @@ func (h *Handle) deliverUser(ctx context.Context, user *userFrame, opts driver.T
 	if err := h.send(delivery, user, true); err != nil {
 		return unconfirmed(err)
 	}
-	// The stdout reader forwards the matching echo as the first turn frame.
-	if _, err := h.nextTurn(delivery); err != nil {
+	// The reader checks the entire echo before queuing just its identity.
+	ack, err := h.nextTurn(delivery)
+	if err != nil {
 		return unconfirmed(err)
+	}
+	if ack.Type != "user" || !ack.IsReplay || ack.UUID != user.UUID {
+		return driver.HandoffUnconfirmed
 	}
 	if err := opts.HandoffApplied(opts.Handoff.SHA256()); err != nil {
 		return receiptError{kind: "handoff", cause: err}
@@ -186,21 +197,36 @@ func (h *Handle) deliverUser(ctx context.Context, user *userFrame, opts driver.T
 	return nil
 }
 
-func (f streamFrame) replays(user *userFrame) bool {
-	if f.Type != "user" || !f.IsReplay || f.UUID != user.UUID {
+func (f streamFrame) replays(user *userFrame, size int) bool {
+	if f.UUID != user.UUID {
 		return false
 	}
+	text, ok := f.replayText(size)
+	return ok && text == user.Message.Content
+}
+
+func (f streamFrame) replayText(size int) (string, bool) {
 	var message wireMessage
-	if json.Unmarshal(f.Message, &message) != nil || message.Role != user.Message.Role {
-		return false
+	if f.Type != "user" || !f.IsReplay || json.Unmarshal(f.Message, &message) != nil || message.Role != "user" {
+		return "", false
+	}
+	raw := message.Content
+	if len(raw) > 0 && raw[0] == '[' {
+		var blocks []struct {
+			Type string
+			Text json.RawMessage
+		}
+		if json.Unmarshal(raw, &blocks) != nil || len(blocks) != 1 || blocks[0].Type != "text" {
+			return "", false
+		}
+		raw = blocks[0].Text
 	}
 	var text string
-	if json.Unmarshal(message.Content, &text) == nil {
-		return text == user.Message.Content
+	if size-len(raw) > maxProtocolLine || len(raw) == 0 || raw[0] != '"' || json.Unmarshal(raw, &text) != nil ||
+		strings.ContainsRune(text, utf8.RuneError) && !driver.ValidJSONUnicode(raw) {
+		return "", false
 	}
-	var blocks []contentBlock
-	return json.Unmarshal(message.Content, &blocks) == nil && len(blocks) == 1 &&
-		blocks[0].Type == "text" && blocks[0].Text == user.Message.Content
+	return text, true
 }
 
 func unconfirmed(err error) error { return fmt.Errorf("%w: %w", driver.HandoffUnconfirmed, err) }

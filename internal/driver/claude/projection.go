@@ -9,6 +9,8 @@ import (
 	"strings"
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
+	"github.com/yyZe0122/starscode/v2/internal/driver/evidence"
+	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
 	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
@@ -24,6 +26,7 @@ type contentBlock struct {
 	Name      string          `json:"name"`
 	Input     json.RawMessage `json:"input"`
 	ToolUseID string          `json:"tool_use_id"`
+	IsError   json.RawMessage `json:"is_error"`
 }
 
 type turnProjection struct {
@@ -37,16 +40,19 @@ type turnProjection struct {
 	lastStop       int
 	stoppedBlock   bool
 	hostTools      driver.HostTools
+	workspace      string
 }
 
 type toolCall struct {
 	name            string
+	file            string
 	index           int
 	initialInput    json.RawMessage
 	inputDeltas     []byte
 	fingerprint     [sha256.Size]byte
 	complete, ended bool
 	taskCalled      bool
+	recall          func(string) error
 }
 
 func (p *turnProjection) emit(event driver.Event) {
@@ -163,7 +169,7 @@ func (p *turnProjection) assistant(raw json.RawMessage) error {
 }
 
 func (p *turnProjection) completeTool(index int, block contentBlock) error {
-	fingerprint, ok := inputFingerprint(block.Input)
+	fingerprint, ok := toolFingerprint(block.Name, block.Input)
 	if !ok || !controlID.MatchString(block.ID) || !allowedTool(block.Name, p.hostTools) {
 		return errToolOwnership
 	}
@@ -176,22 +182,35 @@ func (p *turnProjection) completeTool(index int, block contentBlock) error {
 		p.tools[block.ID] = tool
 	} else {
 		if tool.complete || tool.ended || tool.name != block.Name || tool.index != index ||
-			!consistentToolInput(tool.initialInput, fingerprint, true) ||
-			!consistentToolInput(tool.inputDeltas, fingerprint, false) {
+			!consistentToolInput(block.Name, tool.initialInput, fingerprint, true) ||
+			!consistentToolInput(block.Name, tool.inputDeltas, fingerprint, false) {
 			return errToolOwnership
 		}
 		tool.initialInput, tool.inputDeltas = nil, nil
 		delete(p.partialTools, index)
 	}
 	tool.complete, tool.fingerprint = true, fingerprint
+	switch block.Name {
+	case "Read", "Write", "Edit", "NotebookEdit":
+		var args map[string]json.RawMessage
+		if json.Unmarshal(block.Input, &args) == nil {
+			key := "file_path"
+			if block.Name == "NotebookEdit" {
+				key = "notebook_path"
+			}
+			if path, ok := inputString(args[key]); ok && len(path) <= 4096 {
+				tool.file = path
+			}
+		}
+	}
 	return nil
 }
 
-func consistentToolInput(raw []byte, want [sha256.Size]byte, allowPlaceholder bool) bool {
+func consistentToolInput(name string, raw []byte, want [sha256.Size]byte, allowPlaceholder bool) bool {
 	if len(raw) == 0 {
 		return true
 	}
-	fingerprint, ok := inputFingerprint(raw)
+	fingerprint, ok := toolFingerprint(name, raw)
 	if allowPlaceholder && fingerprint == sha256.Sum256([]byte("{}")) {
 		return ok
 	}
@@ -231,11 +250,85 @@ func (p *turnProjection) toolResults(raw json.RawMessage) error {
 			continue
 		}
 		if tool.complete && !tool.ended {
-			p.emit(driver.Event{Type: "tool_end", Tool: tool.name})
+			if receive := tool.recall; receive != nil {
+				tool.recall = nil
+				if err := receive(recallEcho(raw, block.ToolUseID)); err != nil {
+					return err
+				}
+			}
+			p.emit(driver.Event{Type: "tool_end", Tool: tool.name, ToolEvidence: tool.settlement(p.workspace, block.IsError)})
 		}
 		tool.ended = true
 	}
 	return nil
+}
+
+func recallEcho(raw json.RawMessage, id string) string {
+	var message providerconfig.Fields
+	if message.UnmarshalJSON(raw) != nil || message["role"] != "user" {
+		return ""
+	}
+	blocks, _ := message["content"].([]any)
+	var text string
+	for _, entry := range blocks {
+		block, _ := entry.(providerconfig.Fields)
+		if block["type"] != "tool_result" || block["tool_use_id"] != id {
+			continue
+		}
+		if text != "" || block["is_error"] != false {
+			return ""
+		}
+		switch content := block["content"].(type) {
+		case string:
+			text = content
+		case []any:
+			if len(content) != 1 {
+				return ""
+			}
+			part, _ := content[0].(providerconfig.Fields)
+			if len(part) != 2 || part["type"] != "text" {
+				return ""
+			}
+			text, _ = part["text"].(string)
+		}
+		if text == "" {
+			return ""
+		}
+	}
+	return text
+}
+
+func (t *toolCall) settlement(workspace string, failed json.RawMessage) *driver.ToolEvidence {
+	var kind string
+	switch t.name {
+	case "Read":
+		kind = "read"
+	case "Write":
+		kind = "write"
+	case "Edit", "NotebookEdit":
+		kind = "edit"
+	case "Bash", "PowerShell":
+		kind = "shell"
+	case "Glob", "Grep":
+		kind = "search"
+	case hostListModelsTool:
+		kind = "list_models"
+	case hostGenerateImageTool:
+		kind = "generate_image"
+	default:
+		return nil // Questions and task results use their own channels.
+	}
+	proof := &driver.ToolEvidence{Kind: kind}
+	switch string(failed) {
+	case "true":
+		proof.State = "failed"
+	case "", "false":
+		proof.State = "completed"
+		proof.Path = evidence.RelativeFile(workspace, t.file)
+	default:
+		proof.State = "unknown"
+	}
+	return proof
 }
 
 type resultUsage struct {
@@ -285,8 +378,11 @@ func (p *turnProjection) finish(frame streamFrame) error {
 		if frame.Subtype == "success" && !*frame.IsError {
 			// An assistant frame can contain just one stopped block. Only the
 			// successful result carries the invocation's complete answer.
-			if p.workflowPlanet && (json.Unmarshal(frame.Result, &p.final) != nil || p.final == "") {
-				return errors.New("Claude Code result lacks a complete final answer")
+			if json.Unmarshal(frame.Result, &p.final) != nil || p.final == "" {
+				p.final = ""
+				if p.workflowPlanet {
+					return errors.New("Claude Code result lacks a complete final answer")
+				}
 			}
 			return nil
 		}

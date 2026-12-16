@@ -48,7 +48,7 @@ func NewDriver(instance providerconfig.OfficialInstance, configDir string, ephem
 func (Driver) Describe() driver.Capabilities {
 	return driver.Capabilities{
 		Modes: []driver.Mode{driver.Agent}, Effects: driver.MutatingEffects | driver.Task,
-		CanBeChild: true, HostTasks: true, NativeResume: true, NeedsApprovalBridge: true, SupportsHandoff: true,
+		CanBeChild: true, HostTasks: true, NativeResume: true, NeedsApprovalBridge: true, SupportsHandoff: true, ContextRecall: true,
 	}
 }
 
@@ -84,6 +84,9 @@ func (d Driver) Resume(ctx context.Context, backendRef string, spec driver.TurnS
 }
 
 func (d Driver) bind(ctx context.Context, ref string, spec driver.TurnSpec) (driver.Handle, error) {
+	if spec.ResumeHandoff != nil {
+		return nil, driver.HandoffResumeUnverified
+	}
 	if d.ephemeral {
 		return nil, fmt.Errorf("%w: Claude Code requires persistent authentication", providerconfig.ConfigError)
 	}
@@ -94,7 +97,7 @@ func (d Driver) bind(ctx context.Context, ref string, spec driver.TurnSpec) (dri
 		return nil, err
 	}
 	provider, model, ok := driver.SplitModelRef(spec.Selection.Model)
-	if !ok || d.instance.Driver() != ID || !driver.ValidRole(d.instance.ID()) ||
+	if !ok || d.instance.Driver() != ID || !driver.ValidMachineID(d.instance.ID()) ||
 		provider != d.instance.ID() || provider != spec.Selection.Provider || model != spec.ModelID || !ValidModelID(model) {
 		return nil, driver.BindingMismatch
 	}
@@ -127,6 +130,10 @@ func (d Driver) bind(ctx context.Context, ref string, spec driver.TurnSpec) (dri
 		source, sessionFlag = "startup", "--session-id="
 	}
 	denied := disallowedTools
+	permissionMode := "bypassPermissions"
+	if spec.RequireApproval || d.instance.PermissionMode() == "approval" {
+		permissionMode = "default"
+	}
 	args := launch.ArgsPrefix
 	if spec.HostTools != (driver.HostTools{}) {
 		denied = disallowedDelegation
@@ -144,7 +151,7 @@ func (d Driver) bind(ctx context.Context, ref string, spec driver.TurnSpec) (dri
 	if effort != "" {
 		args = append(args, "--effort", effort)
 	}
-	h, err := bindSession(ctx, startup, launchCommand(launch, args...), ref, launch.Dir, source, spec)
+	h, err := bindSession(ctx, startup, launchCommand(launch, args...), ref, launch.Dir, source, permissionMode, spec)
 	if err != nil {
 		return nil, err
 	}

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
@@ -33,14 +34,17 @@ func validHostedQuestionJSON(raw json.RawMessage) bool {
 
 // Optional capabilities are assembled explicitly; the file/shell registry remains the core.
 func (e *Engine) registry(s session.Session, options RunOptions, catalog *skillcatalog.Catalog, budget *runBudget) *tools.Registry {
-	r := tools.NewWithFileVersions(&e.fileVersions)
+	lang := options.PromptLanguage
+	r := tools.NewFor(lang, &e.fileVersions)
 	e.registerWeb(r)
-	e.registerSkills(r, catalog)
+	e.registerSkills(lang, r, catalog)
 	if options.Ask != nil {
-		r.Register(tools.Tool{Name: "ask_user", ReadOnly: true, Description: "Ask the user a focused question, optionally with choices or multiple selections.", Schema: tools.Schema(`{"question":{"type":"string"},"options":{"type":"array","items":{"type":"string"}},"multiple":{"type":"boolean"}}`, "question"), Handler: func(ctx context.Context, env tools.Env, raw json.RawMessage) (any, error) {
+		description := lang.Text("向用户提出一个具体问题，可提供选项或允许多选。", "Ask the user a focused question, optionally with choices or multiple selections.")
+		schema := tools.Schema(`{"question":{"type":"string"},"options":{"type":"array","items":{"type":"string"}},"multiple":{"type":"boolean"}}`, "question")
+		r.Register(tools.Tool{Name: "ask_user", ReadOnly: true, Description: description, Schema: schema, Handler: func(ctx context.Context, env tools.Env, raw json.RawMessage) (any, error) {
 			hosted := options.Tasks.BindInteractionClock != nil
 			if hosted && !validHostedQuestionJSON(raw) {
-				return nil, errors.New("question arguments must be UTF-8")
+				return nil, errors.New(lang.Text("提问参数必须使用 UTF-8 编码", "question arguments must be UTF-8"))
 			}
 			var args struct {
 				Question string    `json:"question"`
@@ -51,14 +55,14 @@ func (e *Engine) registry(s session.Session, options RunOptions, catalog *skillc
 				return nil, err
 			}
 			if strings.TrimSpace(args.Question) == "" || len(args.Options) > 12 {
-				return nil, errors.New("question is required; at most 12 options")
+				return nil, errors.New(lang.Text("必须提供 question，最多可有 12 个选项", "question is required; at most 12 options"))
 			}
 			q := Question{Question: args.Question, Multiple: args.Multiple}
 			if args.Options != nil {
 				q.Options = make([]string, len(args.Options))
 				for i, option := range args.Options {
 					if option == nil {
-						return nil, fmt.Errorf("options[%d] must be a string", i)
+						return nil, fmt.Errorf(lang.Text("options[%d] 必须是字符串", "options[%d] must be a string"), i)
 					}
 					q.Options[i] = *option
 				}
@@ -74,20 +78,48 @@ func (e *Engine) registry(s session.Session, options RunOptions, catalog *skillc
 		}})
 	}
 	e.registerTask(r, s, options, budget)
+	if options.RecallContext != nil && s.ParentID == "" && options.Tasks.Parent.TaskID == options.Tasks.Parent.TreeID &&
+		!options.Tasks.WorkflowStar && !options.WorkflowPlanet && !options.Candidate && options.WriteImage == nil {
+		description, schema := driver.HostToolText(lang, "recall_context", false)
+		r.Register(tools.Tool{
+			Name: "recall_context", ReadOnly: true, RootOnly: true,
+			Description: description, Schema: json.RawMessage(schema),
+			Handler: func(ctx context.Context, _ tools.Env, raw json.RawMessage) (any, error) {
+				args, err := driver.ParseRecallArgs(raw)
+				if err != nil {
+					return nil, err
+				}
+				page, err := options.RecallContext.Read(ctx, args)
+				if received := page.Received; received != nil {
+					// Execute cancels its context on return. Keep only the absolute
+					// cutoff while the engine appends the result under its lease.
+					deadline, _ := ctx.Deadline()
+					page.Received = func() error {
+						if !time.Now().Before(deadline) {
+							return nil
+						}
+						return received()
+					}
+				}
+				return tools.Result{Text: page.JSON, Recall: &page}, err
+			},
+		})
+	}
 	if options.GenerateImage != nil && s.ParentID == "" && !options.Tasks.WorkflowStar && !options.WorkflowPlanet && options.WriteImage == nil {
+		description, schema := driver.HostToolText(lang, "generate_image", false)
 		r.Register(tools.Tool{
 			Name: "generate_image", ReadOnly: true, RootOnly: true,
-			Description: driver.GenerateImageDescription, Schema: json.RawMessage(driver.GenerateImageSchema),
+			Description: description, Schema: json.RawMessage(schema),
 			Handler: func(ctx context.Context, _ tools.Env, raw json.RawMessage) (any, error) {
 				args, err := driver.ParseImageArguments(raw)
 				if err != nil {
 					return nil, err
 				}
 				usage, err := options.GenerateImage(ctx, args, budget.claim)
-				return tools.Result{Text: driver.ImageGenerated, Usage: usage}, err
+				return tools.Result{Text: driver.ImageGeneratedText(lang), Usage: usage}, err
 			},
 		})
 	}
-	e.registerMCP(r)
+	e.registerMCP(lang, r)
 	return r
 }

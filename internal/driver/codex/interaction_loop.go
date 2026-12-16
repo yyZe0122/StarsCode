@@ -49,6 +49,7 @@ func startInteractionWorker(ctx context.Context, opts driver.TurnOptions) (chan<
 }
 
 type turnInteractions struct {
+	steer         steerRPC
 	tasks         driver.TaskHooks
 	pending       []serverInteraction
 	bytes         int
@@ -139,6 +140,9 @@ func (h *Handle) requireWrittenReply(ctx context.Context, state *turnInteraction
 func (h *Handle) receiveTurn(ctx context.Context, turn *turnProjection, early []rpcMessage, jobs chan<- serverInteraction, answers <-chan interactionAnswer, tasks driver.TaskHooks) (err error) {
 	state := turnInteractions{seen: make(map[rpcID]json.RawMessage), callbacks: make(map[requestIdentity]bool), tasks: tasks}
 	defer func() {
+		if settleErr := state.steer.end(); settleErr != nil {
+			err = errors.Join(err, settleErr)
+		}
 		if err != nil && state.write != nil {
 			err = errors.Join(err, state.pollWrite())
 			if state.write == nil {
@@ -212,7 +216,11 @@ func (h *Handle) receiveTurn(ctx context.Context, turn *turnProjection, early []
 			if err := h.handleTurnRead(ctx, turn, &state, read, ok); err != nil {
 				return err
 			}
-			continue
+			// A continuous stream of deltas must also give steering and its
+			// timeout a chance to run. Preserve priority for server requests.
+			if turn.steering == nil || state.completed || state.active != nil || len(state.pending) != 0 {
+				continue
+			}
 		default:
 		}
 		select {
@@ -229,7 +237,7 @@ func (h *Handle) receiveTurn(ctx context.Context, turn *turnProjection, early []
 			state.pending[0], state.pending = serverInteraction{}, state.pending[1:]
 			state.active = &job
 			jobs <- job
-		case state.answer != nil:
+		case state.answer != nil && state.steer.write == nil:
 			job, answer := state.active, *state.answer
 			state.answer = nil
 			if answer.err != nil {
@@ -245,7 +253,16 @@ func (h *Handle) receiveTurn(ctx context.Context, turn *turnProjection, early []
 				return err
 			}
 			if result, ok := answer.value.(driver.TaskResult); ok {
-				answer.value = job.taskResponse(result)
+				reply := job.taskResponse(result, h.promptLanguage)
+				answer.value = reply
+				if job.recall != nil && reply.Success && result.Recall.Received != nil {
+					turn.items[job.identity.item].recall = result.Recall.Receipt(ctx, job.task.Deadline, func() error {
+						if state.active == job {
+							return h.requireWrittenReply(ctx, &state, driver.RecallFailed)
+						}
+						return nil
+					})
+				}
 			}
 			if decision, ok := answer.value.(map[string]string); ok && decision["decision"] == "cancel" {
 				state.deniedCancel = true
@@ -255,7 +272,26 @@ func (h *Handle) receiveTurn(ctx context.Context, turn *turnProjection, early []
 				return fmt.Errorf("Codex server response write failed: %w", err)
 			}
 		}
+		var steerReady <-chan struct{}
+		if turn.steering != nil && state.steer.item == nil && state.steer.write == nil && state.active == nil && len(state.pending) == 0 && !state.deniedCancel {
+			steerReady = turn.steering.Ready
+		}
 		select {
+		case <-steerReady:
+			if err := state.steer.start(ctx, h.rpc, turn); err != nil {
+				return err
+			}
+		case writeErr := <-state.steer.written():
+			if err := state.steer.finishWrite(writeErr); err != nil {
+				return err
+			}
+		case <-state.steer.timeout:
+			if state.steer.write != nil && !state.steer.write.done.Load() {
+				return errors.New("Codex steering write timed out")
+			}
+			if err := state.steer.end(); err != nil {
+				return err
+			}
 		case <-ctx.Done():
 			return context.Cause(ctx)
 		case <-h.rpc.process.Done():
@@ -287,6 +323,9 @@ func (h *Handle) handleTurnRead(ctx context.Context, turn *turnProjection, state
 func (h *Handle) handleTurnMessage(ctx context.Context, turn *turnProjection, state *turnInteractions, message rpcMessage) error {
 	if err := workError(ctx); err != nil {
 		return err
+	}
+	if message.Method == "" && state.steer.item != nil && string(message.ID) == state.steer.id {
+		return state.steer.response(turn.turnID, message)
 	}
 	if message.serverRequest() {
 		key, _ := parseRPCID(message.ID) // validated by the transport
@@ -327,6 +366,10 @@ func (h *Handle) handleTurnMessage(ctx context.Context, turn *turnProjection, st
 	}
 	if message.Method == requestResolved {
 		return h.observeResolution(ctx, state, message)
+	}
+	if h.resumeTurn != "" && unexpectedTurn(message, turn.threadID, turn.turnID) {
+		h.active.Store(nil)
+		return errors.New("Codex thread changed during a delivered handoff")
 	}
 	done, err := turn.project(message)
 	if done {

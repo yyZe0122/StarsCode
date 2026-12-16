@@ -189,7 +189,7 @@ func TestTurnProjectionFiltersAndDeduplicates(t *testing.T) {
 	closeTree(t, h)
 	want := []driver.Event{
 		{Type: "delta", Text: "流"}, {Type: "delta", Text: "式"}, {Type: "delta", Text: "补全"},
-		{Type: "tool_start", Tool: "Read"}, {Type: "tool_end", Tool: "Read"},
+		{Type: "tool_start", Tool: "Read"}, {Type: "tool_end", Tool: "Read", ToolEvidence: &driver.ToolEvidence{Kind: "read", State: "completed"}},
 		{Type: "delta", Text: "，流式"}, {Type: "delta", Text: "补全"}, {Type: "delta", Text: "。"},
 		{Type: "usage", Usage: &providerapi.Usage{InputTokens: 11, OutputTokens: 7, CacheReadTokens: 5, CacheWriteTokens: 3, TotalTokens: 26}},
 	}
@@ -225,7 +225,7 @@ func TestTurnProjectionDeduplicatesTextByBlockIndex(t *testing.T) {
 		{Type: "delta", Text: "A"}, {Type: "delta", Text: "X"},
 		{Type: "delta", Text: "B"}, {Type: "delta", Text: "Y"},
 		{Type: "tool_start", Tool: "Read"},
-		{Type: "delta", Text: "!"}, {Type: "delta", Text: "Z"}, {Type: "tool_end", Tool: "Read"},
+		{Type: "delta", Text: "!"}, {Type: "delta", Text: "Z"}, {Type: "tool_end", Tool: "Read", ToolEvidence: &driver.ToolEvidence{Kind: "read", State: "completed"}},
 		// The peer streamed D before the complete assistant frame supplied E.
 		{Type: "delta", Text: "C"}, {Type: "delta", Text: "D"}, {Type: "delta", Text: "E"},
 		{Type: "usage", Usage: &providerapi.Usage{InputTokens: 11, OutputTokens: 7, CacheReadTokens: 5, CacheWriteTokens: 3, TotalTokens: 26}},

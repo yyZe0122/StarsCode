@@ -284,7 +284,7 @@ func requireTreeClose(t *testing.T, h *Handle) {
 func TestDescribe(t *testing.T) {
 	caps := (Driver{}).Describe()
 	if !slices.Equal(caps.Modes, []driver.Mode{driver.Agent}) || caps.Effects != driver.MutatingEffects ||
-		caps.StrictPlan || !caps.NeedsApprovalBridge || caps.HostTasks || !caps.NativeResume || caps.SupportsHandoff {
+		caps.StrictPlan || !caps.NeedsApprovalBridge || caps.HostTasks || !caps.NativeResume || !caps.SupportsHandoff {
 		t.Fatalf("capabilities = %+v", caps)
 	}
 }

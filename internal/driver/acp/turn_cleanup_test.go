@@ -6,7 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"slices"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -49,7 +49,7 @@ func TestTurnCancelDrainsTailAndKeepsOutcome(t *testing.T) {
 				t.Fatalf("cancelled turn = %+v, pending events = %d", result, len(projected))
 			}
 			tail := []driver.Event{<-projected, <-projected}
-			if !slices.Equal(tail, []driver.Event{{Type: "tool_end", Tool: "read"}, {Type: "delta", Text: " tail"}}) {
+			if !reflect.DeepEqual(tail, []driver.Event{{Type: "tool_end", Tool: "read", ToolEvidence: &driver.ToolEvidence{Kind: "read", State: "completed"}}, {Type: "delta", Text: " tail"}}) {
 				t.Fatalf("cancel tail = %+v", tail)
 			}
 			requireTreeClose(t, h)
@@ -128,7 +128,7 @@ func TestCancelDoesNotAppendToPartiallyWrittenPrompt(t *testing.T) {
 	stdin := auditStdin(h)
 	work, cancel := context.WithCancelCause(t.Context())
 	defer cancel(nil)
-	done := runAsync(h, work, strings.Repeat("input ", maxProtocolLine), driver.TurnOptions{})
+	done := runAsync(h, work, strings.Repeat("input ", maxProtocolLine/8), driver.TurnOptions{})
 	f.waitEvent(t, "partial-prompt", "")
 	at := time.Now()
 	cancel(driver.Cancellation{At: at, Cause: context.Canceled})

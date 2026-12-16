@@ -263,7 +263,7 @@ func TestSkillPromptFitsCompleteCatalogEntries(t *testing.T) {
 		{"zero budget", 0, ""},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			got := skillPrompt(catalog, test.budget)
+			got := skillPrompt("", catalog, test.budget)
 			if got != test.wantPrompt || contextpack.EstimateText(got) > test.budget {
 				t.Fatalf("catalog at %d tokens = %q, want %q", test.budget, got, test.wantPrompt)
 			}
@@ -330,7 +330,7 @@ func TestRunSkillPromptBudget(t *testing.T) {
 			// The catalog can fit its notice even when the full turn cannot fit.
 			window := contextpack.UsableWindow(model.config.ContextWindow, model.config.MaxTokens, 0)
 			budget := skillCatalogBudget(window, toolTokens)
-			if got := skillPrompt(catalog, budget); budget != test.wantBudget || got != test.wantPrompt {
+			if got := skillPrompt("", catalog, budget); budget != test.wantBudget || got != test.wantPrompt {
 				t.Fatalf("skill allowance and prompt = %d, %q, want %d, %q", budget, got, test.wantBudget, test.wantPrompt)
 			}
 			engine.providers[s.Model] = model

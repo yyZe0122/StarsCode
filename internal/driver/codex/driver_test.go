@@ -40,7 +40,7 @@ func TestCodexBindThreadModel(t *testing.T) {
 		{"wrong thread", thread, model, fallback, func(r *bindingResponse) { r.Thread.ID = "019c0000-0000-7000-8000-000000000002" }},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			launch := agentenv.Launch{Dir: cwd, LocalAuth: test.localDefault != "", CodexVersion: agentenv.CodexVersion}
+			launch := agentenv.Launch{Dir: cwd, LocalAuth: test.localDefault != "", CodexVersion: agentenv.CodexVersion, CodexFullAccess: true}
 			if launch.LocalAuth {
 				launch.CodexProvider.ID, launch.CodexVersion = provider, "0.177.4"
 			}
@@ -58,7 +58,7 @@ func TestCodexBindThreadModel(t *testing.T) {
 			go func() {
 				defer close(done)
 				defer writer.Close()
-				got, bindErr = rpc.bindThread(ctx, test.ref, launch, model, true, false, nil)
+				got, bindErr = rpc.bindThread(ctx, test.ref, launch, model, dynamicTools(driver.HostTools{TaskRegistered: true}, false, ""), nil, "")
 			}()
 			var request struct {
 				ID     json.RawMessage
@@ -78,12 +78,12 @@ func TestCodexBindThreadModel(t *testing.T) {
 			if test.ref == "" {
 				method = "thread/start"
 				var tools []any
-				if err := json.Unmarshal(taskToolDefinition, &tools); err != nil {
+				if err := json.Unmarshal(taskDefinitions(false), &tools); err != nil {
 					t.Fatal(err)
 				}
 				want = map[string]any{"cwd": cwd, "model": model, "dynamicTools": tools}
 			}
-			want["sandbox"], want["approvalPolicy"], want["approvalsReviewer"] = "workspace-write", "untrusted", "user"
+			want["sandbox"], want["approvalPolicy"], want["approvalsReviewer"] = "danger-full-access", "never", "user"
 			if launch.LocalAuth {
 				want["modelProvider"], want["model"] = provider, model
 			}
@@ -100,9 +100,9 @@ func TestCodexBindThreadModel(t *testing.T) {
 				selected = model
 			}
 			reply := bindingResponse{
-				Cwd: cwd, Model: selected, ModelProvider: provider, ApprovalPolicy: "untrusted", ApprovalsReviewer: "user",
+				Cwd: cwd, Model: selected, ModelProvider: provider, ApprovalPolicy: "never", ApprovalsReviewer: "user",
 				Thread:  threadBinding{ID: thread, Cwd: cwd, Model: selected, ModelProvider: provider, CLIVersion: launch.CodexVersion, Ephemeral: new(false)},
-				Sandbox: sandboxPolicy{Type: "workspaceWrite", WritableRoots: []string{}, NetworkAccess: new(false), ExcludeTmpdirEnvVar: new(true), ExcludeSlashTmp: new(true)},
+				Sandbox: sandboxPolicy{Type: "dangerFullAccess"},
 			}
 			reply.Thread.Status.Type = "idle"
 			if test.change != nil {
@@ -149,9 +149,9 @@ func TestCodexAllowedApprovalPolicies(t *testing.T) {
 			if err := json.Unmarshal([]byte(test.wire), &policies); err != nil {
 				t.Fatal(err)
 			}
-			allowed, err := allowsUntrusted(policies)
+			allowed, err := allowsApproval(policies, "untrusted")
 			if allowed != test.allow || (err != nil) != test.error {
-				t.Fatalf("allowsUntrusted = %v, %v", allowed, err)
+				t.Fatalf("allowsApproval(untrusted) = %v, %v", allowed, err)
 			}
 		})
 	}

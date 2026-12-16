@@ -37,16 +37,17 @@ type Driver struct {
 	instance     providerconfig.OfficialInstance
 	configDir    string
 	ephemeral    bool
+	scope        string
 	conversation string
 	withhold     func(string) bool
 }
 
-func NewDriver(instance providerconfig.OfficialInstance, configDir string, ephemeral bool, conversation string, withhold func(string) bool) Driver {
-	return Driver{instance: instance, configDir: configDir, ephemeral: ephemeral, conversation: conversation, withhold: withhold}
+func NewDriver(instance providerconfig.OfficialInstance, configDir string, ephemeral bool, scope, conversation string, withhold func(string) bool) Driver {
+	return Driver{instance: instance, configDir: configDir, ephemeral: ephemeral, scope: scope, conversation: conversation, withhold: withhold}
 }
 
 func (Driver) Describe() driver.Capabilities {
-	return driver.Capabilities{Modes: []driver.Mode{driver.Agent}, Effects: driver.MutatingEffects, NativeResume: true}
+	return driver.Capabilities{Modes: []driver.Mode{driver.Agent}, Effects: driver.MutatingEffects, NativeResume: true, SupportsHandoff: true}
 }
 
 func CheckSelection(s driver.Selection) error {
@@ -84,6 +85,9 @@ func (d Driver) Resume(ctx context.Context, ref string, spec driver.TurnSpec) (d
 }
 
 func (d Driver) bind(ctx context.Context, ref string, spec driver.TurnSpec) (driver.Handle, error) {
+	if spec.ResumeHandoff != nil {
+		return nil, driver.HandoffResumeUnverified
+	}
 	if spec.EffectiveEffort("") != "" {
 		return nil, driver.InvalidSelection
 	}
@@ -105,10 +109,18 @@ func (d Driver) bind(ctx context.Context, ref string, spec driver.TurnSpec) (dri
 	if err != nil {
 		return nil, err
 	}
+	if launch.OfficialScope != d.scope {
+		return nil, driver.BindingMismatch
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	args := []string{"--input-format", "stream-json", "--output-format", "stream-json", "--disable-slash-commands", "--model", model}
+	mode := "request-review"
+	if d.instance.PermissionMode() == "full" {
+		args = append(args, "--dangerously-skip-permissions")
+		mode = "always-proceed"
+	}
 	if d.conversation != "" {
 		args = append(args, "--conversation", d.conversation)
 	}
@@ -119,11 +131,12 @@ func (d Driver) bind(ctx context.Context, ref string, spec driver.TurnSpec) (dri
 		return nil, errors.New("could not start managed Antigravity CLI")
 	}
 	go io.Copy(io.Discard, p.Stderr)
-	return &Handle{ref: ref, model: model, workspace: launch.Dir, resume: d.conversation, process: p, withhold: d.withhold}, nil
+	return &Handle{ref: ref, model: model, workspace: launch.Dir, resume: d.conversation, permissionMode: mode, process: p, withhold: d.withhold}, nil
 }
 
 type Handle struct {
 	ref, model, workspace, resume string
+	permissionMode                string
 	process                       *proctree.InteractiveProcess
 	withhold                      func(string) bool
 	ran                           atomic.Bool
@@ -134,21 +147,67 @@ type Handle struct {
 func (h *Handle) Ref() string          { return h.ref }
 func (h *Handle) ReclaimScope() string { return h.scope }
 
-// ConversationID is private host state. Only a completed turn can commit it.
+// ConversationID is private host state, available at handoff or completion.
 func (h *Handle) ConversationID() string { return h.confirmed }
 
 func (h *Handle) RunTurn(ctx context.Context, input string, opts driver.TurnOptions) (string, error) {
-	if opts.Media != nil || opts.WriteImage != nil || opts.Handoff != nil ||
+	if opts.ResolveImport != nil {
+		return "", driver.InvalidHandoff
+	}
+	if opts.Media != nil || opts.WriteImage != nil || opts.RecallContext != nil ||
 		opts.WorkflowPlanet || opts.Tasks.WorkflowStar || opts.Tasks.Parent.TaskID != opts.Tasks.Parent.TreeID {
 		return "", driver.PermissionUnsupported
 	}
-	if !utf8.ValidString(input) || strings.TrimSpace(input) == "" || len(input) > maxFrame {
+	if opts.Handoff != nil && (h.resume != "" || opts.HandoffApplied == nil || opts.Handoff.Bytes() == 0) {
+		return "", driver.InvalidHandoff
+	}
+	line, err := encodeUser(input, opts.Handoff)
+	if err != nil || !h.ran.CompareAndSwap(false, true) {
 		return "", errInput
+	}
+	answer, err := h.exchange(ctx, line)
+	if err != nil {
+		if opts.Handoff != nil && ctx.Err() == nil {
+			return "", errors.Join(driver.HandoffUnconfirmed, err)
+		}
+		return "", err
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	h.confirmed = answer.id
+	if opts.Handoff != nil {
+		if err := opts.HandoffApplied(opts.Handoff.SHA256()); err != nil {
+			h.confirmed = ""
+			return "", err
+		}
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+	}
+	if opts.Emit != nil {
+		opts.Emit(driver.Event{Type: "delta", Text: answer.text})
+	}
+	return answer.text, nil
+}
+
+func encodeUser(input string, handoff *driver.Handoff) ([]byte, error) {
+	if !utf8.ValidString(input) || strings.TrimSpace(input) == "" || len(input) > maxFrame {
+		return nil, errInput
+	}
+	limit := maxFrame
+	if handoff != nil {
+		input = handoff.UserMessage(input)
+		limit = driver.MaxHandoffLineBytes
 	}
 	line, err := json.Marshal(map[string]any{"event": "user", "message": map[string]string{"content": input}})
-	if err != nil || len(line)+1 > maxFrame || !h.ran.CompareAndSwap(false, true) {
-		return "", errInput
+	if err != nil || len(line)+1 > limit {
+		return nil, errInput
 	}
+	return line, nil
+}
+
+func (h *Handle) exchange(ctx context.Context, line []byte) (reply, error) {
 	p := h.process
 	p.ShutdownOnCancel(ctx)
 	// Both pipes may fill before the peer has consumed the whole prompt.
@@ -167,41 +226,37 @@ func (h *Handle) RunTurn(ctx context.Context, input string, opts driver.TurnOpti
 	}()
 	output := make(chan reply, 1)
 	go func() {
-		output <- readStream(p.Stdout, h.workspace, h.model, h.resume)
+		output <- readStream(p.Stdout, h.workspace, h.model, h.resume, h.permissionMode)
 		_, _ = io.Copy(io.Discard, p.Stdout)
 	}()
 	var answer reply
 	for written != nil || output != nil {
 		select {
 		case <-ctx.Done():
-			return "", ctx.Err()
+			return reply{}, ctx.Err()
 		case err := <-written:
 			if err != nil {
-				return "", err
+				return reply{}, err
 			}
 			written = nil
 		case answer = <-output:
 			if answer.err != nil {
-				return "", answer.err
+				return reply{}, answer.err
 			}
 			output = nil
 		}
 	}
 	state, err := p.WaitContext(ctx)
 	if ctx.Err() != nil {
-		return "", ctx.Err()
+		return reply{}, ctx.Err()
 	}
 	if err != nil || !state.Success() {
-		return "", errExit
+		return reply{}, errExit
 	}
-	if strings.Contains(answer.text, answer.id) || h.withhold(answer.text) {
-		return "", errors.New("Antigravity reply withheld because it contains private data")
+	if strings.Contains(strings.ToLower(answer.text), answer.id) || h.withhold(answer.text) {
+		return reply{}, errors.New("Antigravity reply withheld because it contains private data")
 	}
-	h.confirmed = answer.id
-	if opts.Emit != nil {
-		opts.Emit(driver.Event{Type: "delta", Text: answer.text})
-	}
-	return answer.text, nil
+	return answer, nil
 }
 
 func (h *Handle) Close(ctx context.Context) error {

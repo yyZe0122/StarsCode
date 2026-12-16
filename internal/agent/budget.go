@@ -259,6 +259,14 @@ func newRunBudget(ctx context.Context, config providerconfig.ChatConfig) (contex
 
 // claim admits one logical model request. Standalone compaction has no turn budget.
 func (b *runBudget) claim(ctx context.Context) error {
+	return b.claimStep(ctx, false)
+}
+
+func (b *runBudget) claimImport(ctx context.Context) error {
+	return b.claimStep(ctx, true)
+}
+
+func (b *runBudget) claimStep(ctx context.Context, reserveMain bool) error {
 	if b == nil {
 		return runExpiry(ctx)
 	}
@@ -272,6 +280,9 @@ func (b *runBudget) claim(ctx context.Context) error {
 	quota, _ := ctx.Value(taskBudgetKey{}).(*taskQuota)
 	if err := contextExpiry(ctx); err != nil {
 		return runContextError(ctx, err)
+	}
+	if reserveMain && b.maxIterations > 0 && b.stepsLeft <= 1 {
+		return driver.ErrImportBudget
 	}
 	if b.maxIterations > 0 && b.stepsLeft == 0 {
 		return fmt.Errorf("turn reached %w=%d; send another message to continue", errMaxIterations, b.maxIterations)

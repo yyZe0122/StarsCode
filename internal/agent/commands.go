@@ -5,14 +5,15 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/yyZe0122/starscode/v2/internal/promptlang"
 	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
 	"github.com/yyZe0122/starscode/v2/internal/skillcatalog"
 )
 
-func (e *Engine) expandInput(text string, catalog *skillcatalog.Catalog) (string, error) {
+func (e *Engine) expandInput(lang promptlang.Language, text string, catalog *skillcatalog.Catalog) (string, error) {
 	if command, ok := strings.CutPrefix(text, "/"); ok {
 		var err error
-		text, err = e.expandCommand(command, catalog)
+		text, err = e.expandCommand(lang, command, catalog)
 		if err != nil {
 			return "", err
 		}
@@ -23,12 +24,12 @@ func (e *Engine) expandInput(text string, catalog *skillcatalog.Catalog) (string
 	return text, nil
 }
 
-func (e *Engine) expandCommand(command string, catalog *skillcatalog.Catalog) (string, error) {
+func (e *Engine) expandCommand(lang promptlang.Language, command string, catalog *skillcatalog.Catalog) (string, error) {
 	id, args, _ := strings.Cut(command, " ")
 	if cmd, ok := e.Config.LookupCommand(id); ok {
 		return providerconfig.ExpandChatCommandTemplate(cmd.Template, args), nil
 	}
-	text, err := expandSkill(catalog, command, id)
+	text, err := expandSkill(lang, catalog, command, id)
 	if errors.Is(err, skillcatalog.ErrSkillNotFound) {
 		return "", fmt.Errorf("unknown command /%s", id)
 	}

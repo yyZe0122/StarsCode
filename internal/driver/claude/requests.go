@@ -14,6 +14,7 @@ import (
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/platform/pathsecurity"
+	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
 )
 
 const (
@@ -91,7 +92,7 @@ func (h *Handle) parseToolRequest(frame streamFrame) (toolRequest, error) {
 	case "asyncAgent", "sandboxOverride", "classifier", "safetyCheck":
 		return rejected, errControlRequest
 	}
-	fingerprint, ok := inputFingerprint(request.Input)
+	fingerprint, ok := toolFingerprint(request.Tool, request.Input)
 	if !ok {
 		return rejected, errControlRequest
 	}
@@ -99,6 +100,20 @@ func (h *Handle) parseToolRequest(frame streamFrame) (toolRequest, error) {
 		requestID: frame.RequestID, toolID: request.ToolID, name: request.Tool,
 		input: request.Input, fingerprint: fingerprint,
 	}, nil
+}
+
+func toolFingerprint(name string, raw []byte) ([sha256.Size]byte, bool) {
+	if name != hostRecallTool {
+		return inputFingerprint(raw)
+	}
+	// For recall, duplicate keys and lossy numeric offsets cannot be normalized
+	// into the approved query.
+	var input providerconfig.Fields
+	if input.UnmarshalJSON(raw) != nil {
+		return [sha256.Size]byte{}, false
+	}
+	canonical, err := json.Marshal(input)
+	return sha256.Sum256(canonical), err == nil
 }
 
 func inputFingerprint(raw []byte) ([sha256.Size]byte, bool) {
@@ -114,6 +129,13 @@ func inputFingerprint(raw []byte) ([sha256.Size]byte, bool) {
 
 func (h *Handle) prepareInteraction(job interactionJob) (interactionJob, error) {
 	request := job.toolRequest
+	if request.name == hostRecallTool {
+		if _, err := driver.ParseRecallArgs(request.input); err != nil {
+			return job, errControlRequest
+		}
+		job.approval = driver.ApprovalRequest{Summary: "Read authorized historical excerpts from this StarsCode conversation"}
+		return job, nil
+	}
 	if request.name == hostGenerateImageTool {
 		if _, err := driver.ParseImageArguments(request.input); err != nil {
 			return job, errControlRequest

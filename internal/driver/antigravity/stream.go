@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
 )
 
@@ -26,7 +27,7 @@ type reply struct {
 
 // The init ID is on the envelope. Step and result IDs are in the payload.
 // Never project tool details, deltas, errors or cumulative session counters.
-func readStream(stdout io.Reader, workspace, model, resume string) reply {
+func readStream(stdout io.Reader, workspace, model, resume, permissionMode string) reply {
 	bad := reply{err: errStream}
 	reader := bufio.NewReaderSize(stdout, maxFrame)
 	var result reply
@@ -60,15 +61,21 @@ func readStream(stdout io.Reader, workspace, model, resume string) reply {
 			cwd, _ := payload["cwd"].(string)
 			rel, err := filepath.Rel(workspace, cwd)
 			if !conversationPattern.MatchString(result.id) || resume != "" && result.id != resume ||
-				!filepath.IsAbs(cwd) || err != nil || rel != "." || payload["permission_mode"] != "request-review" ||
+				!filepath.IsAbs(cwd) || err != nil || rel != "." ||
 				payload["model"] != model || payload["agent"] != nil || payload["json_schema"] != nil {
 				return bad
+			}
+			if payload["permission_mode"] != permissionMode {
+				return reply{err: driver.OfficialPermissionUnavailable}
 			}
 		} else if payload["conversation_id"] != result.id {
 			return bad
 		}
 		for _, fields := range []providerconfig.Fields{frame, payload} {
-			for key, expected := range map[string]string{"conversation_id": result.id, "model": model, "permission_mode": "request-review"} {
+			if mode, present := fields["permission_mode"]; present && mode != permissionMode {
+				return reply{err: driver.OfficialPermissionUnavailable}
+			}
+			for key, expected := range map[string]string{"conversation_id": result.id, "model": model} {
 				if value, present := fields[key]; present && value != expected {
 					return bad
 				}

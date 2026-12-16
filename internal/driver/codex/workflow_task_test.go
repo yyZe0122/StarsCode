@@ -15,7 +15,7 @@ func TestWorkflowTaskCodex(t *testing.T) {
 		Name        string
 		InputSchema json.RawMessage
 	}
-	if json.Unmarshal(workflowTaskToolDefinition, &defs) != nil || len(defs) != 1 || defs[0].Name != "task" || string(defs[0].InputSchema) != driver.WorkflowTaskSchema {
+	if json.Unmarshal(taskDefinitions(true), &defs) != nil || len(defs) != 1 || defs[0].Name != "task" || string(defs[0].InputSchema) != driver.WorkflowTaskSchema {
 		t.Fatal("unexpected workflow tool definition")
 	}
 	turn := turnProjection{threadID: "thread", turnID: "turn", items: map[string]*projectedItem{}}
@@ -51,7 +51,7 @@ func TestWorkflowTaskCodex(t *testing.T) {
 		t.Fatalf("workflow binding: %v", err)
 	}
 	out, err := req.answerTask(t.Context(), hooks)
-	reply := req.taskResponse(out)
+	reply := req.taskResponse(out, "")
 	var data map[string]string
 	if err != nil || calls != 1 || !reply.Success || len(reply.Content) != 1 || json.Unmarshal([]byte(reply.Content[0].Text), &data) != nil || data["result"] != page || data["task_id"] != "" {
 		t.Fatalf("workflow page was lost or truncated: %v", err)

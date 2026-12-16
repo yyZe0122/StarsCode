@@ -139,7 +139,7 @@ func TestPermissionRejectsBindingHistoryAndIdleTools(t *testing.T) {
 				s.BindingUpdates = prior
 			}
 			s.PermissionSteps = []permissionStep{{Frames: []json.RawMessage{readCall(tool), readPermissionFrame("old", tool)}, Read: 1, Action: "end_turn"}}
-			f := namedKimi(t, newFixture(t, s))
+			f := namedKimi(t, newFixture(t, s), true)
 			h := bindTestTurn(t, f.backend().WithVerifiedRuleFreeRef(ref), f.spec(ref))
 			if tc.idle {
 				f.waitEvent(t, "idle-written", "")
@@ -165,7 +165,7 @@ func TestPermissionUsesFullToolIDForLoadHistory(t *testing.T) {
 	s.SessionResult = bindingResult("", kimiModeOptions(testModel, "mode", "mode", kimiDefaultMode))
 	s.HistoryUpdates = []json.RawMessage{asJSON(fileCall("21:historical-tool", "read", "notes.txt"))}
 	s.PermissionSteps = []permissionStep{{Frames: []json.RawMessage{readCall(active), readPermissionFrame(10, active)}, Read: 1, Action: "end_turn"}}
-	f := namedKimi(t, newFixture(t, s))
+	f := namedKimi(t, newFixture(t, s), true)
 	h := bindTestTurn(t, f.backend().WithVerifiedRuleFreeRef(opaqueRef), f.spec(opaqueRef))
 	_, err := h.RunTurn(t.Context(), turnInput, driver.TurnOptions{Approve: func(context.Context, driver.ApprovalRequest) (driver.ApprovalDecision, error) {
 		return driver.Allow, nil

@@ -60,8 +60,20 @@ func (e *Engine) Run(ctx context.Context, id, input string, options RunOptions) 
 }
 
 func (e *Engine) run(ctx context.Context, id, input string, options RunOptions, budget *runBudget) (_ string, err error) {
+	firstHandoff := options.Handoff != nil || options.ResolveImport != nil
+	if firstHandoff && !driver.ValidHandoffInput(input) {
+		return "", driver.InvalidHandoff
+	}
+	if options.ResolveImport != nil && (options.Handoff != nil || options.ResumeHandoff != nil || options.Candidate ||
+		options.Steered || options.WriteImage != nil || options.taskParentID != "" || options.Tasks.Parent.TaskID != options.Tasks.Parent.TreeID ||
+		options.Selection == nil || options.Selection.Driver != driver.NativeID || options.Selection.BackendRef != id) {
+		return "", driver.InvalidHandoff
+	}
 	token, release, err := e.acquireSession(ctx, id)
 	if err != nil {
+		if options.ResumeHandoff != nil && ctx.Err() == nil {
+			return "", driver.HandoffResumeUnverified
+		}
 		if options.taskParentID != "" && errors.Is(err, os.ErrNotExist) {
 			return "", fmt.Errorf("private task session %s is missing: %w", id, err)
 		}
@@ -78,7 +90,19 @@ func (e *Engine) run(ctx context.Context, id, input string, options RunOptions, 
 	}()
 	s, err := e.store.Get(ctx, id)
 	if err != nil {
+		if options.ResumeHandoff != nil && ctx.Err() == nil {
+			return "", driver.HandoffResumeUnverified
+		}
 		return "", err
+	}
+	if want := options.ResumeHandoff; want != nil {
+		if options.Handoff == nil || options.taskParentID != "" || options.Selection == nil || options.Selection.BackendRef != id {
+			return "", driver.InvalidHandoff
+		}
+		point, err := e.rootProgress(ctx, id, token, s)
+		if err != nil || point != *want {
+			return "", driver.HandoffResumeUnverified
+		}
 	}
 	if options.taskParentID != "" {
 		if s.ParentID != options.taskParentID || s.Workspace != options.taskWorkspace {
@@ -125,17 +149,18 @@ func (e *Engine) run(ctx context.Context, id, input string, options RunOptions, 
 			return "", driver.InvalidSelection
 		}
 	}
-	if options.Candidate && (options.Handoff != nil || options.Inbox != nil || options.WorkflowPlanet ||
+	if options.Candidate && (options.Handoff != nil || options.Inbox != nil || options.Steering != nil || options.Steered || options.WorkflowPlanet ||
 		options.Tasks.WorkflowStar || s.SummaryThrough != 0) {
 		return "", driver.InvalidSelection
 	}
+	lang := options.PromptLanguage
 	rules := options.Rules
 	if rules == nil {
 		role := s.Kind
 		if role == "" {
 			role = driver.RoleGeneral
 		}
-		resolved, err := e.resolveRules(s.Workspace, driver.Selection{
+		resolved, err := e.resolveRules(lang, s.Workspace, driver.Selection{
 			Driver: driver.NativeID, Provider: b.config.ProviderID, Model: b.config.SelectionRef, Role: role,
 		})
 		if err != nil {
@@ -163,19 +188,21 @@ func (e *Engine) run(ctx context.Context, id, input string, options RunOptions, 
 	if !options.Candidate {
 		reportSkills()
 	}
-	input, err = e.expandInput(input, catalog)
-	if err != nil {
-		return "", err
+	if !options.Steered {
+		input, err = e.expandInput(lang, input, catalog)
+		if err != nil {
+			return "", err
+		}
 	}
 	if input == "" && options.Media == nil {
 		return "", errMessageRequired
 	}
-	firstHandoff := options.Handoff != nil
 	if firstHandoff {
-		if options.Media != nil || s.ParentID != "" || options.HandoffApplied == nil || options.Handoff.Bytes() == 0 {
+		if options.Media != nil || s.ParentID != "" || options.HandoffApplied == nil || options.Handoff != nil && options.Handoff.Bytes() == 0 ||
+			options.Inbox != nil || options.WorkflowPlanet || options.Tasks.WorkflowStar || rules.Text != "" && confirmRules == nil ||
+			options.ResolveImport != nil && rules.HasProfile() {
 			return "", driver.InvalidHandoff
 		}
-		input = options.Handoff.UserMessage(input)
 	}
 	user := providerapi.Message{Role: providerapi.RoleUser, Content: input}
 	if options.Media != nil {
@@ -184,8 +211,8 @@ func (e *Engine) run(ctx context.Context, id, input string, options RunOptions, 
 			return "", err
 		}
 	}
-	if !options.Candidate {
-		if err := e.recoverToolResults(ctx, s, token); err != nil {
+	if !options.Candidate && !firstHandoff {
+		if err := e.recoverToolResultsFor(ctx, s, token, options.PromptLanguage); err != nil {
 			return "", err
 		}
 	}
@@ -209,7 +236,7 @@ func (e *Engine) run(ctx context.Context, id, input string, options RunOptions, 
 			reportSkills()
 			return nil
 		}
-	} else {
+	} else if !firstHandoff {
 		inputID, err = e.store.AppendWithLease(ctx, id, token, user, providerapi.Usage{})
 		if err != nil {
 			return "", err
@@ -225,10 +252,11 @@ func (e *Engine) run(ctx context.Context, id, input string, options RunOptions, 
 	}
 	toolTokens := contextpack.EstimateTools(defs)
 	inputWindow := contextpack.UsableWindow(b.config.ContextWindow, b.config.MaxTokens, 0)
-	system := systemMessages(s, catalog, skillCatalogBudget(inputWindow, toolTokens), rules, permission)
+	system := systemMessages(lang, s, catalog, skillCatalogBudget(inputWindow, toolTokens), rules, permission)
 	system[1].Content += invocationPrompt(s, options, permission, defs)
 	if options.worktree != nil {
-		system[1].Content += "\nThis task uses an isolated worktree. Use workspace-relative file paths. Shell and MCP are unavailable."
+		system[1].Content += lang.Text("\n本任务使用独立工作树。请使用相对于工作区的文件路径。Shell 和 MCP 不可用。",
+			"\nThis task uses an isolated worktree. Use workspace-relative file paths. Shell and MCP are unavailable.")
 	}
 	key := calibrationKey{b.config.ProviderID, b.config.ModelID, requestMain}
 	if env.Child {
@@ -237,6 +265,26 @@ func (e *Engine) run(ctx context.Context, id, input string, options RunOptions, 
 	var records []session.Record
 	after := s.SummaryThrough
 	last := ""
+	complete := func() error {
+		if err := runExpiry(ctx); err != nil {
+			return err
+		}
+		if options.CommitProgress != nil {
+			current, err := e.store.Get(ctx, id)
+			if err != nil {
+				return err
+			}
+			point, err := e.rootProgress(ctx, id, token, current)
+			if err != nil {
+				return err
+			}
+			return options.CommitProgress(point)
+		}
+		if options.ChildFinal != nil && options.taskParentID != "" && !options.WorkflowPlanet && last != "" {
+			options.ChildFinal(last)
+		}
+		return nil
+	}
 	overflowAttempted, retryingOverflow := false, false
 	repeats := repeatWindow{limit: e.Config.RepeatLimit}
 	if repeats.limit <= 0 {
@@ -256,7 +304,7 @@ func (e *Engine) run(ctx context.Context, id, input string, options RunOptions, 
 					options.Inbox = nil
 					continue
 				}
-				text, err = e.expandInput(text, catalog)
+				text, err = e.expandInput(lang, text, catalog)
 				if err != nil {
 					return last, err
 				}
@@ -274,8 +322,31 @@ func (e *Engine) run(ctx context.Context, id, input string, options RunOptions, 
 			}
 		}
 	collected:
+		// Core steering has its own receipt. Never expand a command here or
+		// duplicate its private input on the driver event stream.
+		for !firstHandoff && options.Steering != nil {
+			if err = runExpiry(ctx); err != nil {
+				return last, err
+			}
+			steer, claimErr := options.Steering.Claim()
+			if claimErr != nil {
+				return last, claimErr
+			}
+			if steer == nil {
+				break
+			}
+			_, err = e.store.AppendWithLease(ctx, id, token, providerapi.Message{Role: providerapi.RoleUser, Content: steer.Text}, providerapi.Usage{})
+			if err != nil {
+				return last, errors.Join(err, steer.Settle(driver.SteerUnknown))
+			}
+			if err = steer.Settle(driver.SteerApplied); err != nil {
+				return last, err
+			}
+			needsSteering = false
+			repeats.batches = repeats.batches[:0]
+		}
 		if needsSteering {
-			return last, runExpiry(ctx)
+			return last, complete()
 		}
 		if repeats.repeated(1) || repeats.repeated(2) {
 			return last, fmt.Errorf("turn stopped after repeated tool batches (repeat_limit=%d); send another message to continue", repeats.limit)
@@ -284,7 +355,7 @@ func (e *Engine) run(ctx context.Context, id, input string, options RunOptions, 
 		if err != nil {
 			return last, err
 		}
-		if acceptInput != nil && len(next) != 0 {
+		if (acceptInput != nil || firstHandoff && options.ResumeHandoff == nil) && (len(next) != 0 || s.SummaryThrough != 0) {
 			return last, driver.BindingMismatch
 		}
 		if len(next) > 0 {
@@ -294,15 +365,12 @@ func (e *Engine) run(ctx context.Context, id, input string, options RunOptions, 
 		for len(records) > 0 && records[0].ID <= s.SummaryThrough {
 			records = records[1:]
 		}
-		messages, historyStart := appendHistory(system, s, records, b.config)
+		messages, historyStart := appendHistoryFor(lang, system, s, records, b.config)
 		if acceptInput != nil {
 			messages = append(messages, user)
 		}
 		window := e.messageBudget(inputWindow, key, toolTokens)
-		if firstHandoff && window.Known && contextpack.EstimateMessages(messages) > window.Tokens {
-			return last, driver.HandoffContextOverflow
-		}
-		if window.Known && window.Tokens == 0 {
+		if !firstHandoff && window.Known && window.Tokens == 0 {
 			return last, errors.New("output limit and tool definitions leave no input budget in the model context window")
 		}
 		// Compute floor(3*B/4) without overflowing a large window.
@@ -320,21 +388,52 @@ func (e *Engine) run(ctx context.Context, id, input string, options RunOptions, 
 				for len(records) > 0 && records[0].ID <= s.SummaryThrough {
 					records = records[1:]
 				}
-				messages, historyStart = appendHistory(system, s, records, b.config)
+				messages, historyStart = appendHistoryFor(lang, system, s, records, b.config)
 				options.emit(Event{Type: "info", Text: "Context compacted"})
 			}
 		}
 		retryingOverflow = false
-		packed := contextpack.Pack(messages, contextpack.PackOptions{Budget: window, HistoryStart: historyStart})
-		if packed.OverBudget {
-			return last, errors.New("current turn exceeds the model context window; use a model with a larger window")
+		var packed contextpack.PackResult
+		if firstHandoff {
+			// Pair tool results, but preserve the entire verified history and
+			// pending input. Pack would trim even a large in-budget answer.
+			packed.Messages = contextpack.RepairToolMessagesFor(options.PromptLanguage, messages)
+			packed.EstimateTokens = contextpack.EstimateMessages(packed.Messages)
+			if options.ResolveImport != nil {
+				fits := func(h driver.Handoff) bool {
+					trial := providerapi.Message{Role: providerapi.RoleUser, Content: h.UserMessage(input)}
+					return h.Bytes() != 0 && (!window.Known || packed.EstimateTokens+contextpack.EstimateMessage(trial) <= window.Tokens)
+				}
+				product, err := options.ResolveImport(ctx, fits, budget.claimImport)
+				if err != nil {
+					return last, err
+				}
+				if err := runExpiry(ctx); err != nil {
+					return last, err
+				}
+				if product.Bytes() == 0 {
+					return last, driver.InvalidHandoff
+				}
+				options.Handoff, options.ResolveImport = &product, nil
+			}
+			user.Content = options.Handoff.UserMessage(input)
+			packed.Messages = append(packed.Messages, user)
+			packed.EstimateTokens += contextpack.EstimateMessage(user)
+			if window.Known && packed.EstimateTokens > window.Tokens {
+				return last, driver.HandoffContextOverflow
+			}
+		} else {
+			packed = contextpack.Pack(messages, contextpack.PackOptions{PromptLanguage: options.PromptLanguage, Budget: window, HistoryStart: historyStart})
+			if packed.OverBudget {
+				return last, errors.New("current turn exceeds the model context window; use a model with a larger window")
+			}
 		}
 		if err := budget.claim(ctx); err != nil {
 			return last, err
 		}
 		request := providerapi.CompletionRequest{
 			Model: b.config.ModelID, Messages: packed.Messages, Tools: defs, MaxOutputTokens: b.config.MaxTokens,
-			ReadMedia: options.ReadMedia, SingleAttempt: options.Candidate,
+			ReadMedia: options.ReadMedia, SingleAttempt: options.Candidate || firstHandoff,
 		}
 		if options.Effort != nil {
 			request.ReasoningEffort, request.ReasoningEffortSet = *options.Effort, true
@@ -354,6 +453,9 @@ func (e *Engine) run(ctx context.Context, id, input string, options RunOptions, 
 		}
 		if firstHandoff {
 			if err := runExpiry(ctx); err != nil {
+				return last, err
+			}
+			if _, err := e.store.AppendWithLease(ctx, id, token, user, providerapi.Usage{}); err != nil {
 				return last, err
 			}
 			if err := options.HandoffApplied(options.Handoff.SHA256()); err != nil {
@@ -446,7 +548,7 @@ func (e *Engine) run(ctx context.Context, id, input string, options RunOptions, 
 		}
 		if request.WriteImage != nil {
 			// A queued steering message must not trigger a second generation.
-			return last, runExpiry(ctx)
+			return last, complete()
 		}
 		// A committed terminal response still needs its undispatched results
 		// when the deadline passed during the append.

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
 )
@@ -19,43 +20,21 @@ var (
 	errModelOptions   = fmt.Errorf("%w: ACP model selection is missing or invalid", driver.ModelUnavailable)
 	errModelSet       = fmt.Errorf("%w: ACP model selection was not confirmed", driver.ModelUnavailable)
 	errModelDrift     = fmt.Errorf("%w: ACP model selection changed", driver.ModelUnavailable)
-	errPermissionMode = fmt.Errorf("%w: ACP Kimi permission mode must be default", driver.PermissionUnsupported)
+	errPermissionMode = fmt.Errorf("%w: Kimi Code did not confirm the requested permission mode", driver.OfficialPermissionUnavailable)
 )
 
 func readModel(raw json.RawMessage, target string) (modelSelector, error) {
-	var items []json.RawMessage
-	if !hasToken(raw, '[') || json.Unmarshal(raw, &items) != nil {
-		return modelSelector{}, errModelOptions
+	options, err := readOptions(raw)
+	if err != nil {
+		return modelSelector{}, err
 	}
-	ids := make(map[string]bool, len(items))
 	var model modelSelector
-	for _, item := range items {
-		fields, ok := capabilityObject(item)
-		id, validID := readString(fields["id"])
-		kind, validKind := readString(fields["type"])
-		category, validCategory := readString(fields["category"])
-		_, named := readString(fields["name"])
-		if !ok || !validID || id == "" || ids[id] || !validKind || kind == "" || !named ||
-			(!validCategory && !absentOrNull(fields["category"])) || !optionalString(fields["description"]) {
-			return modelSelector{}, errModelOptions
-		}
-		ids[id] = true
-		if kind != "select" {
-			if kind == "boolean" && (string(fields["currentValue"]) != "true" && string(fields["currentValue"]) != "false") {
+	for _, option := range options {
+		if option.Category == "model" {
+			if model.id != "" || !option.contains(target) {
 				return modelSelector{}, errModelOptions
 			}
-			continue
-		}
-		values, valid := selectValues(fields["options"])
-		current, hasCurrent := readString(fields["currentValue"])
-		if !valid || !hasCurrent || !values[current] {
-			return modelSelector{}, errModelOptions
-		}
-		if category == "model" {
-			if model.id != "" || !values[target] {
-				return modelSelector{}, errModelOptions
-			}
-			model = modelSelector{id: id, current: current}
+			model = modelSelector{id: option.ID, current: option.CurrentValue}
 		}
 	}
 	if model.id == "" {
@@ -64,12 +43,66 @@ func readModel(raw json.RawMessage, target string) (modelSelector, error) {
 	return model, nil
 }
 
-func selectValues(raw json.RawMessage) (map[string]bool, bool) {
+func (o SelectOption) contains(target string) bool {
+	return slices.ContainsFunc(o.Values, func(v SelectValue) bool { return v.Value == target })
+}
+
+func readOptions(raw json.RawMessage) ([]SelectOption, error) {
+	options := []SelectOption{}
+	if absentOrNull(raw) {
+		return options, nil
+	}
+	var items []json.RawMessage
+	if !hasToken(raw, '[') || json.Unmarshal(raw, &items) != nil {
+		return nil, errModelOptions
+	}
+	ids := make(map[string]bool, len(items))
+	for _, item := range items {
+		fields, ok := capabilityObject(item)
+		id, validID := readString(fields["id"])
+		kind, validKind := readString(fields["type"])
+		category, validCategory := readString(fields["category"])
+		name, named := readString(fields["name"])
+		if !ok || !validID || id == "" || ids[id] || !validKind || kind == "" || !named ||
+			(!validCategory && !absentOrNull(fields["category"])) || !optionalString(fields["description"]) {
+			return nil, errModelOptions
+		}
+		ids[id] = true
+		if kind != "select" {
+			if kind == "boolean" && (string(fields["currentValue"]) != "true" && string(fields["currentValue"]) != "false") {
+				return nil, errModelOptions
+			}
+			continue
+		}
+		values, valid := selectValues(fields["options"])
+		current, hasCurrent := readString(fields["currentValue"])
+		option := SelectOption{ID: id, Name: name, Category: category, CurrentValue: current, Values: values}
+		if !valid || !hasCurrent || !option.contains(current) {
+			return nil, errModelOptions
+		}
+		options = append(options, option)
+	}
+	return options, nil
+}
+
+func selectValues(raw json.RawMessage) ([]SelectValue, bool) {
 	var items []json.RawMessage
 	if !hasToken(raw, '[') || json.Unmarshal(raw, &items) != nil || len(items) == 0 {
 		return nil, false
 	}
-	values, groups := make(map[string]bool), make(map[string]bool)
+	var values []SelectValue
+	seen, groups := make(map[string]bool), make(map[string]bool)
+	add := func(fields map[string]json.RawMessage) bool {
+		value, valid := readString(fields["value"])
+		name, named := readString(fields["name"])
+		if !valid || !named || seen[value] || fields["group"] != nil || fields["options"] != nil ||
+			!optionalString(fields["description"]) {
+			return false
+		}
+		seen[value] = true
+		values = append(values, SelectValue{Value: value, Name: name})
+		return true
+	}
 	var grouped bool
 	for i, item := range items {
 		fields, ok := capabilityObject(item)
@@ -84,7 +117,7 @@ func selectValues(raw json.RawMessage) (map[string]bool, bool) {
 			return nil, false
 		}
 		if !grouped {
-			if !addSelectValue(fields, values) {
+			if !add(fields) {
 				return nil, false
 			}
 			continue
@@ -99,7 +132,7 @@ func selectValues(raw json.RawMessage) (map[string]bool, bool) {
 		groups[id] = true
 		for _, raw := range members {
 			member, ok := capabilityObject(raw)
-			if !ok || !addSelectValue(member, values) {
+			if !ok || !add(member) {
 				return nil, false
 			}
 		}
@@ -107,107 +140,168 @@ func selectValues(raw json.RawMessage) (map[string]bool, bool) {
 	return values, true
 }
 
-func addSelectValue(fields map[string]json.RawMessage, values map[string]bool) bool {
-	value, valid := readString(fields["value"])
-	_, named := readString(fields["name"])
-	if !valid || !named || values[value] || fields["group"] != nil || fields["options"] != nil ||
-		!optionalString(fields["description"]) {
-		return false
-	}
-	values[value] = true
-	return true
-}
-
 func absentOrNull(raw json.RawMessage) bool { return raw == nil || string(raw) == "null" }
 
 func optionalString(raw json.RawMessage) bool { return absentOrNull(raw) || hasToken(raw, '"') }
 
-func checkKimiMode(fields map[string]json.RawMessage) (confirmed bool, err error) {
-	if raw := fields["modes"]; !absentOrNull(raw) {
-		modes, ok := decodeObject(raw)
-		current, _ := readString(modes["currentModeId"])
-		if !ok || current != kimiDefaultMode {
-			return false, errPermissionMode
-		}
-		confirmed = true
-	}
+// Kimi 2.9.1 publishes a full configOptions list at binding, on each
+// setter response and in config_option_update. Only that selector proves
+// that the requested option is available.
+func (h *Handle) checkKimiMode(fields map[string]json.RawMessage) error {
 	var items []json.RawMessage
-	if raw := fields["configOptions"]; !absentOrNull(raw) && json.Unmarshal(raw, &items) != nil {
-		return false, errPermissionMode
+	if json.Unmarshal(fields["configOptions"], &items) != nil {
+		return errPermissionMode
 	}
-	found := false
+	var selected string
 	for _, item := range items {
-		option, _ := decodeObject(item)
+		option, ok := capabilityObject(item)
 		id, _ := readString(option["id"])
 		category, _ := readString(option["category"])
 		if id != "mode" && category != "mode" {
 			continue
 		}
 		kind, _ := readString(option["type"])
-		current, _ := readString(option["currentValue"])
-		if found || kind != "select" || current != kimiDefaultMode {
-			return false, errPermissionMode
+		current, valid := readString(option["currentValue"])
+		values, selectable := selectValues(option["options"])
+		choices := SelectOption{Values: values}
+		if !ok || selected != "" || id != "mode" || category != "mode" || kind != "select" ||
+			!valid || current == "" || !selectable || !choices.contains(current) || !choices.contains(h.modeID) {
+			return errPermissionMode
 		}
-		found = true
+		selected = current
 	}
-	return confirmed || found, nil
+	if raw := fields["modes"]; !absentOrNull(raw) {
+		var modes struct {
+			Current   string `json:"currentModeId"`
+			Available []struct {
+				ID string `json:"id"`
+			} `json:"availableModes"`
+		}
+		if json.Unmarshal(raw, &modes) != nil || modes.Current != selected {
+			return errPermissionMode
+		}
+		var current, target bool
+		for _, mode := range modes.Available {
+			current = current || mode.ID == selected
+			target = target || mode.ID == h.modeID
+		}
+		if modes.Available != nil && (!current || !target) {
+			return errPermissionMode
+		}
+	}
+	return h.observeMode(selected)
 }
 
-func (h *Handle) confirmModel(ctx context.Context) error {
-	if h.model.current == h.modelID {
-		return nil
+func (h *Handle) observeMode(current string) error {
+	switch current {
+	case kimiDefaultMode, "plan", "auto", "yolo":
+	default:
+		return errPermissionMode
 	}
+	if h.mode != "" && current != h.mode {
+		return errPermissionMode
+	}
+	h.mode = current
+	return nil
+}
+
+func (h *Handle) confirmSelection(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, startupWait)
 	defer cancel()
+	if h.local != nil {
+		return h.confirmLocalOptions(ctx)
+	}
+	if h.model.current != h.modelID {
+		h.model.current = h.modelID
+		if err := h.setOption(ctx, h.model.id, h.modelID); err != nil {
+			return err
+		}
+	}
+	if h.kimi && h.mode != h.modeID {
+		// During this one transition both live notifications and the
+		// response must name the new mode. A failed setter ends the turn.
+		h.mode = h.modeID
+		return h.setOption(ctx, "mode", h.modeID)
+	}
+	return nil
+}
+
+func (h *Handle) setOption(ctx context.Context, id, value string) error {
 	raw, err := h.transport.call(ctx, "session/set_config_option", map[string]string{
-		"sessionId": h.ref, "configId": h.model.id, "value": h.modelID,
+		"sessionId": h.ref, "configId": id, "value": value,
 	}, func(m rpcMessage) error {
 		return h.idleMessage(m, true)
 	})
 	if err != nil {
+		if h.kimi && id == "mode" {
+			if errors.Is(err, errAgentRejected) {
+				return errPermissionMode
+			}
+			return err
+		}
+		if errors.Is(err, errPermissionMode) {
+			return err
+		}
 		return errors.Join(errModelSet, err)
 	}
 	fields, _ := decodeObject(raw)
-	if h.kimi {
-		confirmed, err := checkKimiMode(fields)
-		if err != nil {
+	if h.local != nil {
+		if _, err := sessionResult(raw, h.ref); err != nil {
 			return err
 		}
-		h.modeConfirmed = h.modeConfirmed || confirmed
+		if err := h.local.observe(fields["configOptions"]); err != nil {
+			return errors.Join(errModelSet, err)
+		}
+		return nil
+	}
+	if h.kimi {
+		if err := h.checkKimiMode(fields); err != nil {
+			return err
+		}
 	}
 	model, err := readModel(fields["configOptions"], h.modelID)
-	if err != nil || model.id != h.model.id || model.current != h.modelID {
+	if err != nil || model != h.model {
 		return errModelSet
 	}
-	h.model = model
 	return nil
 }
 
 func (h *Handle) checkSelectionUpdate(update map[string]json.RawMessage) error {
 	kind, _ := readString(update["sessionUpdate"])
+	if h.local != nil {
+		switch kind {
+		case "current_mode_update":
+			if mode, ok := h.local.selected["mode"]; ok {
+				current, valid := readString(update["currentModeId"])
+				if !valid || current != mode.current {
+					return errModelDrift
+				}
+			}
+		case "config_option_update":
+			return h.local.observe(update["configOptions"])
+		}
+		return nil
+	}
 	if h.kimi {
 		switch kind {
 		case "current_mode_update":
-			current, _ := readString(update["currentModeId"])
-			if current != kimiDefaultMode {
+			current, ok := readString(update["currentModeId"])
+			if !ok {
 				return errPermissionMode
 			}
-			h.modeConfirmed = true
+			return h.observeMode(current)
 		case "config_option_update":
-			confirmed, err := checkKimiMode(update)
-			if err != nil {
+			if err := h.checkKimiMode(update); err != nil {
 				return err
 			}
-			h.modeConfirmed = h.modeConfirmed || confirmed
 		}
 	}
-	if kind != "config_option_update" || h.modelErr != nil || h.model.current != h.modelID {
+	if kind != "config_option_update" || h.modelErr != nil || h.model.id == "" {
 		return nil
 	}
 	model, err := readModel(update["configOptions"], h.modelID)
-	if err != nil || model.id != h.model.id || model.current != h.modelID {
+	if err != nil || model != h.model {
 		return errModelDrift
 	}
-	h.model = model
 	return nil
 }

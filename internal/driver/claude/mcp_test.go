@@ -164,7 +164,7 @@ func TestClaudeHostTaskRegistrationAndFrozenResume(t *testing.T) {
 			}
 			for i, item := range f.eventsOf(t, "session") {
 				sessionArg := []string{"--session-id=" + ref, "--resume=" + ref}[i]
-				want := wantSessionArgs(sessionArg)
+				want := wantSessionArgs(sessionArg, "bypassPermissions")
 				if registered {
 					want[slices.Index(want, "--disallowedTools")+1] = "Agent,Task,Workflow,SendMessage"
 					want = append([]string{"--mcp-config", taskMCPConfig}, want...)
@@ -198,7 +198,7 @@ func TestClaudeHostTaskRejectsIncompatiblePolicy(t *testing.T) {
 		{"deny", hostTaskTool}, {"deny", hostTaskTool + "(worktree:true)"}, {"allow", hostTaskTool},
 	} {
 		t.Run(tc.behavior+" "+tc.rule, func(t *testing.T) {
-			f := newFixture(t, "turn-normal")
+			f := newClaudeFixture(t, "turn-normal", true)
 			withTaskRule(t, f, "turn-normal", tc.behavior, tc.rule, false)
 			spec := f.spec("")
 			spec.Selection.Permission, spec.TaskRegistered = driver.AllEffects, true

@@ -61,7 +61,7 @@ func kimiModeOptions(model, id, category, current string) json.RawMessage {
 func kimiModeState(current string) map[string]any {
 	return map[string]any{
 		"currentModeId":  current,
-		"availableModes": []map[string]string{{"id": "default", "name": "Default"}, {"id": "auto", "name": "Auto"}},
+		"availableModes": []map[string]string{{"id": "default", "name": "Default"}, {"id": "auto", "name": "Auto"}, {"id": "yolo", "name": "YOLO"}},
 	}
 }
 
@@ -106,7 +106,7 @@ func TestKimiRejectsNonDefaultPermissionModeAtBinding(t *testing.T) {
 				result["modes"] = tc.modes
 			}
 			s.SessionResult = asJSON(result)
-			f := namedKimi(t, newFixture(t, s))
+			f := namedKimi(t, newFixture(t, s), true)
 			d := f.backend().WithVerifiedRuleFreeRef(ref)
 			var h driver.Handle
 			var err error
@@ -123,20 +123,19 @@ func TestKimiRejectsNonDefaultPermissionModeAtBinding(t *testing.T) {
 
 func TestKimiRequiresDefaultModeBeforePrompt(t *testing.T) {
 	t.Run("missing mode evidence", func(t *testing.T) {
-		f := namedKimi(t, newFixture(t, turnScenario("script")))
-		h := f.open(t, t.Context())
-		text, err := h.RunTurn(t.Context(), turnInput, driver.TurnOptions{Approve: unexpectedFixtureApproval})
-		assertTurnError(t, text, err, errPermissionMode)
-		requireTreeClose(t, h)
+		f := namedKimi(t, newFixture(t, turnScenario("script")), true)
+		h, err := f.backend().Open(t.Context(), f.spec(""))
+		requireFailure(t, h, err, errPermissionMode, "session/new")
 		f.requests(t, "initialize", "session/new")
 	})
 	t.Run("binding mode notification preserved", func(t *testing.T) {
 		s := turnScenario("script")
+		s.SessionResult = bindingResult(opaqueRef, kimiModeOptions(testModel, "mode", "mode", kimiDefaultMode))
 		s.BindingUpdates = []json.RawMessage{asJSON(map[string]any{
 			"sessionUpdate": "current_mode_update",
 			"currentModeId": kimiDefaultMode,
 		})}
-		f := namedKimi(t, newFixture(t, s))
+		f := namedKimi(t, newFixture(t, s), true)
 		h := f.open(t, t.Context())
 		if _, err := h.RunTurn(t.Context(), turnInput, driver.TurnOptions{Approve: unexpectedFixtureApproval}); err != nil {
 			t.Fatal(err)
@@ -147,29 +146,27 @@ func TestKimiRequiresDefaultModeBeforePrompt(t *testing.T) {
 }
 
 func TestKimiChecksPermissionModeThroughModelSetter(t *testing.T) {
-	options := func(model, mode string) json.RawMessage {
-		if mode == "" {
-			return flatOptions(model)
-		}
-		return kimiModeOptions(model, "mode", "mode", mode)
+	options := func(mode string) json.RawMessage {
+		return kimiModeOptions(testModel, "mode", "mode", mode)
 	}
 	for _, tc := range []struct {
-		name, binding, final, notice string
-		valid                        bool
+		name          string
+		final, notice json.RawMessage
+		valid         bool
 	}{
-		{name: "default retained", binding: "default", final: "default", notice: "default", valid: true},
-		{name: "setter response confirms mode", final: "default", valid: true},
-		{name: "setter notification confirms mode", notice: "default", valid: true},
-		{name: "model-only update preserves mode", binding: "default", valid: true},
-		{name: "setter response drift", binding: "default", final: "yolo", notice: "default"},
-		{name: "setter notification drift", binding: "default", final: "default", notice: "auto"},
+		{name: "default retained", final: options("default"), notice: options("default"), valid: true},
+		{name: "setter response confirms mode", final: options("default"), valid: true},
+		{name: "setter notification alone cannot confirm mode", final: flatOptions(testModel), notice: options("default")},
+		{name: "model-only update lacks mode", final: options("default"), notice: flatOptions(testModel)},
+		{name: "setter response drift", final: options("yolo"), notice: options("default")},
+		{name: "setter notification drift", final: options("default"), notice: options("auto")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := turnScenario("script")
-			s.SessionResult = bindingResult(opaqueRef, options(otherModel, tc.binding))
-			s.SetResult = bindingResult("", options(testModel, tc.final))
-			s.SetNotice = options(testModel, tc.notice)
-			f := namedKimi(t, newFixture(t, s))
+			s.SessionResult = bindingResult(opaqueRef, kimiModeOptions(otherModel, "mode", "mode", kimiDefaultMode))
+			s.SetResult = bindingResult("", tc.final)
+			s.SetNotice = tc.notice
+			f := namedKimi(t, newFixture(t, s), true)
 			h := f.open(t, t.Context())
 			text, err := h.RunTurn(t.Context(), turnInput, driver.TurnOptions{Approve: unexpectedFixtureApproval})
 			methods := []string{"initialize", "session/new", "session/set_config_option"}
@@ -508,11 +505,11 @@ func TestRuleDeliveryFailClosed(t *testing.T) {
 			s := turnScenario("script")
 			s.InitializeResult, s.Rules = json.RawMessage(tc.init), tc.mode
 			if tc.kimi {
-				s.SessionResult = bindingResult(opaqueRef, kimiModeOptions(testModel, "mode", "mode", kimiDefaultMode))
+				s.SessionResult = bindingResult(opaqueRef, kimiModeOptions(testModel, "mode", "mode", "yolo"))
 			}
 			f := newFixture(t, s)
 			if tc.kimi {
-				f = namedKimi(t, f)
+				f = namedKimi(t, f, false)
 			}
 			d := f.backend()
 			d.fixtureRules = tc.path
@@ -557,12 +554,16 @@ func TestRuleDeliveryFailClosed(t *testing.T) {
 	}
 }
 
-func namedKimi(t *testing.T, f fixture) fixture {
+func namedKimi(t *testing.T, f fixture, approval bool) fixture {
 	t.Helper()
+	work := map[string]string{"driver": ID, "executable": fixtureBinary, "acp_profile": "kimi-code"}
+	if approval {
+		work["permission_mode"] = "approval"
+	}
 	writeJSON(t, filepath.Join(f.configDir, providerconfig.Filename), map[string]any{
 		"model": "work/" + testModel,
 		"provider": map[string]map[string]string{
-			"work": {"driver": ID, "executable": fixtureBinary, "acp_profile": "kimi-code"},
+			"work": work,
 		},
 	})
 	snapshot, err := providerconfig.LoadSnapshot(f.configDir)
@@ -584,9 +585,9 @@ func TestKimiEmptyRulesOnVerifiedNewAndResume(t *testing.T) {
 	s := turnScenario("script")
 	s.Rules = "replace"
 	s.SessionResult = asJSON(wireObject{
-		"sessionId": opaqueRef, "modes": kimiModeState(kimiDefaultMode), "configOptions": flatOptions(testModel),
+		"sessionId": opaqueRef, "modes": kimiModeState("yolo"), "configOptions": kimiModeOptions(testModel, "mode", "mode", "yolo"),
 	})
-	f := namedKimi(t, newFixture(t, s))
+	f := namedKimi(t, newFixture(t, s), false)
 	d := f.backend()
 	h := bindTestTurn(t, d, f.spec(""))
 	opts := driver.TurnOptions{Approve: unexpectedFixtureApproval, RulesApplied: func(string) error {
@@ -603,7 +604,7 @@ func TestKimiEmptyRulesOnVerifiedNewAndResume(t *testing.T) {
 	if err := os.Remove(filepath.Join(f.workspace, "events.jsonl")); err != nil {
 		t.Fatal(err)
 	}
-	s.SessionResult = bindingResult("", kimiModeOptions(testModel, "mode", "mode", kimiDefaultMode))
+	s.SessionResult = bindingResult("", kimiModeOptions(testModel, "mode", "mode", "yolo"))
 	writeJSON(t, filepath.Join(f.workspace, "scenario.json"), s)
 	h = bindTestTurn(t, d, f.spec(h.Ref()))
 	if _, err := h.RunTurn(t.Context(), turnInput, opts); err != nil {

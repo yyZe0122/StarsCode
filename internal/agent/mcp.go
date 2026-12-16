@@ -10,6 +10,7 @@ import (
 	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/mcp"
 	"github.com/yyZe0122/starscode/v2/internal/platform/proctree"
+	"github.com/yyZe0122/starscode/v2/internal/promptlang"
 	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
 	"github.com/yyZe0122/starscode/v2/internal/tools"
 )
@@ -132,12 +133,14 @@ func (e *Engine) dropMCP(ctx context.Context, id, name string, client *mcpConnec
 	return client.closeForRun(ctx)
 }
 
-func (e *Engine) registerMCP(r *tools.Registry) {
+func (e *Engine) registerMCP(lang promptlang.Language, r *tools.Registry) {
 	if !e.mcp.IsEnabled() {
 		return
 	}
 	for name, server := range e.mcp.Servers {
-		r.Register(tools.Tool{Name: "mcp_" + name, Effects: driver.MCP, Description: "MCP server " + name + ". Omit tool to list its tools and schemas; otherwise call tool with arguments. Available only in agent mode.", Schema: tools.Schema(`{"tool":{"type":"string"},"arguments":{"type":"object"}}`), Handler: func(ctx context.Context, env tools.Env, raw json.RawMessage) (any, error) {
+		description := fmt.Sprintf(lang.Text("MCP 服务 %s。省略 tool 可列出其工具和参数结构，否则用 arguments 调用指定的 tool。仅在 agent 模式可用。",
+			"MCP server %s. Omit tool to list its tools and schemas; otherwise call tool with arguments. Available only in agent mode."), name)
+		r.Register(tools.Tool{Name: "mcp_" + name, Effects: driver.MCP, Description: description, Schema: tools.Schema(`{"tool":{"type":"string"},"arguments":{"type":"object"}}`), Handler: func(ctx context.Context, env tools.Env, raw json.RawMessage) (any, error) {
 			var a struct {
 				Tool      string          `json:"tool"`
 				Arguments json.RawMessage `json:"arguments"`

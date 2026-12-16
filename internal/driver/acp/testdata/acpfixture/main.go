@@ -13,9 +13,10 @@ import (
 )
 
 const (
-	secret  = "acp-fixture-secret-sentinel"
-	session = "  agent/会话:+🚀#3  "
-	limit   = 1 << 20
+	secret         = "acp-fixture-secret-sentinel"
+	session        = "  agent/会话:+🚀#3  "
+	limit          = 1 << 20
+	maxHandoffLine = 37 * limit
 )
 
 type scenario struct {
@@ -72,7 +73,7 @@ func run() error {
 		return err
 	}
 	f := &peer{in: bufio.NewScanner(os.Stdin)}
-	f.in.Buffer(make([]byte, 4096), 2*limit)
+	f.in.Buffer(make([]byte, 4096), maxHandoffLine)
 	if err := json.Unmarshal(data, &f.scenario); err != nil {
 		return err
 	}

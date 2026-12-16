@@ -80,25 +80,25 @@ func TestTemplateMatchDoesNotReadSkillBody(t *testing.T) {
 		"review": {Template: "lower $ARGUMENTS"},
 		"Review": {Template: "upper $ARGUMENTS"},
 	}
-	if got, err := engine.expandInput("/review now", catalog); err != nil || got != "lower now" {
+	if got, err := engine.expandInput("", "/review now", catalog); err != nil || got != "lower now" {
 		t.Fatalf("exact lowercase = %q, %v", got, err)
 	}
-	if got, err := engine.expandInput("/Review now", catalog); err != nil || got != "upper now" {
+	if got, err := engine.expandInput("", "/Review now", catalog); err != nil || got != "upper now" {
 		t.Fatalf("exact mixed case = %q, %v", got, err)
 	}
 	delete(engine.Config.Commands, "Review")
-	if got, err := engine.expandInput("/REVIEW now", catalog); err != nil || got != "lower now" {
+	if got, err := engine.expandInput("", "/REVIEW now", catalog); err != nil || got != "lower now" {
 		t.Fatalf("case-insensitive template = %q, %v", got, err)
 	}
 	engine.Config.Commands["review"] = providerconfig.ChatCommandConfig{Template: " \t$0\n"}
-	if got, err := engine.expandInput("/review", catalog); err != nil || got != "" {
+	if got, err := engine.expandInput("", "/review", catalog); err != nil || got != "" {
 		t.Fatalf("blank template with broken skill = %q, %v", got, err)
 	}
 	delete(engine.Config.Commands, "review")
-	if got, err := engine.expandInput("/review", catalog); got != "" || !errors.Is(err, skillcatalog.ErrInvalidSkill) || err.Error() != readErr.Error() {
+	if got, err := engine.expandInput("", "/review", catalog); got != "" || !errors.Is(err, skillcatalog.ErrInvalidSkill) || err.Error() != readErr.Error() {
 		t.Fatalf("skill error = %q, %v, want %v", got, err, readErr)
 	}
-	if got, err := engine.expandInput("/REVIEW", catalog); got != "" || err == nil || err.Error() != "unknown command /REVIEW" {
+	if got, err := engine.expandInput("", "/REVIEW", catalog); got != "" || err == nil || err.Error() != "unknown command /REVIEW" {
 		t.Fatalf("nonmatching skill case = %q, %v", got, err)
 	}
 }
@@ -118,15 +118,15 @@ func TestExpandCommandWithSpacesInSkillID(t *testing.T) {
 		{"/code review fix bug", "Use skill code review:\nReview body\n\nfix bug"},
 		{"/code review deep fix bug", "Use skill code review deep:\nDeep review body\n\nfix bug"},
 	} {
-		if got, err := engine.expandInput(test.input, catalog); err != nil || got != test.want {
+		if got, err := engine.expandInput("", test.input, catalog); err != nil || got != test.want {
 			t.Errorf("expand %q = %q, %v, want %q", test.input, got, err, test.want)
 		}
 	}
-	if got, err := engine.expandInput("/code reviewer", catalog); got != "" || err == nil || err.Error() != "unknown command /code" {
+	if got, err := engine.expandInput("", "/code reviewer", catalog); got != "" || err == nil || err.Error() != "unknown command /code" {
 		t.Errorf("partial skill ID = %q, %v", got, err)
 	}
 	engine.Config.Commands = map[string]providerconfig.ChatCommandConfig{"code": {Template: "Template: $ARGUMENTS"}}
-	if got, err := engine.expandInput("/code review", catalog); err != nil || got != "Template: review" {
+	if got, err := engine.expandInput("", "/code review", catalog); err != nil || got != "Template: review" {
 		t.Errorf("first-word template = %q, %v", got, err)
 	}
 	delete(engine.Config.Commands, "code")
@@ -135,7 +135,7 @@ func TestExpandCommandWithSpacesInSkillID(t *testing.T) {
 	if len(diagnostics) != 0 {
 		t.Fatal(diagnostics)
 	}
-	if got, err := engine.expandInput("/code review", catalog); err != nil || got != "Use skill code:\nCode body\n\nreview" {
+	if got, err := engine.expandInput("", "/code review", catalog); err != nil || got != "Use skill code:\nCode body\n\nreview" {
 		t.Errorf("first-word skill = %q, %v", got, err)
 	}
 }

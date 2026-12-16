@@ -30,9 +30,11 @@ var (
 
 type permissionRequest struct {
 	id              json.RawMessage
+	form            *elicitationForm
 	toolID          string
 	allowID, denyID string
 	evidence        toolEvidence
+	presentedTool   toolEvidence
 	by              time.Time
 	presented       driver.ApprovalRequest
 }
@@ -65,7 +67,7 @@ func inboundRPCKey(m rpcMessage) (string, bool) {
 	case string(m.id) == "null":
 		// Unsupported operations can echo null in an error. An approval
 		// needs a string or integer ID to identify its decision.
-		return "null", m.method != permissionMethod
+		return "null", m.method != permissionMethod && m.method != elicitationMethod
 	case hasToken(m.id, '"'):
 		id, valid := readString(m.id)
 		return "s" + id, valid
@@ -80,7 +82,7 @@ func permissionFields(m rpcMessage, ref string) (map[string]json.RawMessage, boo
 	return fields, !m.badParams && ok && valid && id == ref
 }
 
-func readPermission(m rpcMessage, ref, workspace string, kimi bool) (*permissionRequest, error) {
+func readPermission(m rpcMessage, ref, workspace string, kimi, local bool) (*permissionRequest, error) {
 	fields, ok := permissionFields(m, ref)
 	tool, valid := decodeObject(fields["toolCall"])
 	id, hasID := readString(tool["toolCallId"])
@@ -91,6 +93,13 @@ func readPermission(m rpcMessage, ref, workspace string, kimi bool) (*permission
 	status, _ := readString(tool["status"])
 	if status != "pending" && status != "in_progress" && !absentOrNull(tool["status"]) {
 		return nil, errPermission
+	}
+	if local {
+		evidence := toolEvidence{}.localUpdate(tool)
+		if evidence.invalid {
+			return nil, errPermission
+		}
+		return &permissionRequest{id: m.id, toolID: id, allowID: allow, denyID: deny, evidence: evidence}, nil
 	}
 	name, named := readString(tool["title"])
 	_, _, known := approvalAction(name)
@@ -180,13 +189,15 @@ func forbiddenApprovalAction(name string) bool {
 }
 
 type toolEvidence struct {
-	name, kind, path, cwd string
-	input, command, diff  [sha256.Size]byte
-	invalid               bool
+	name, title, kind, path, cwd string
+	input, command, diff         [sha256.Size]byte
+	locations, content           [sha256.Size]byte
+	invalid                      bool
 }
 
 func (e *toolEvidence) merge(other toolEvidence) {
 	compatible := mergeEvidence(&e.name, other.name) && mergeEvidence(&e.kind, other.kind) &&
+		mergeEvidence(&e.title, other.title) && mergeEvidence(&e.locations, other.locations) && mergeEvidence(&e.content, other.content) &&
 		mergeEvidence(&e.path, other.path) && mergeEvidence(&e.cwd, other.cwd) &&
 		mergeEvidence(&e.input, other.input) && mergeEvidence(&e.command, other.command) &&
 		mergeEvidence(&e.diff, other.diff)
@@ -199,6 +210,77 @@ func mergeEvidence[T comparable](prior *T, incoming T) bool {
 		*prior = incoming
 	}
 	return incoming == zero || *prior == incoming
+}
+
+func fingerprint(raw json.RawMessage) [sha256.Size]byte {
+	var value any
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
+	_ = decoder.Decode(&value) // Already validated by the frame decoder.
+	canonical, _ := json.Marshal(value)
+	return sha256.Sum256(canonical)
+}
+
+// ACP tools have arbitrary names and input schemas. Only compare opaque
+// arguments and display the agent's title for this live tool to the user.
+func (e toolEvidence) localUpdate(fields map[string]json.RawMessage) toolEvidence {
+	for key, dest := range map[string]*string{"kind": &e.kind, "title": &e.title, "name": &e.name} {
+		if raw := fields[key]; !absentOrNull(raw) {
+			text, ok := readString(raw)
+			if !ok || strings.TrimSpace(text) == "" || key != "title" && !permissionToken(text) {
+				return toolEvidence{invalid: true}
+			}
+			*dest = text
+		}
+	}
+	for key, dest := range map[string]*[sha256.Size]byte{"rawInput": &e.input, "locations": &e.locations, "content": &e.content} {
+		if raw := fields[key]; !absentOrNull(raw) {
+			if key != "rawInput" && !hasToken(raw, '[') {
+				return toolEvidence{invalid: true}
+			}
+			*dest = fingerprint(raw)
+		}
+	}
+	return e
+}
+
+func (p *promptTurn) localApproval(observed toolEvidence, job *permissionRequest) (driver.ApprovalRequest, bool, error) {
+	combined := observed
+	// A display title can refine a tool-name placeholder. Require the
+	// same programmatic name and the same input for that refinement.
+	if observed.name != "" && observed.title == observed.name && observed.name == job.evidence.name &&
+		observed.input != ([sha256.Size]byte{}) && observed.input == job.evidence.input && job.evidence.title != "" {
+		combined.title = job.evidence.title
+	}
+	combined.merge(job.evidence)
+	if combined.invalid || job.presented.Summary != "" && observed != job.presentedTool {
+		return driver.ApprovalRequest{}, false, errPermission
+	}
+	if observed.title == "" {
+		return driver.ApprovalRequest{}, false, nil
+	}
+	kind := toolLabel(combined.kind)
+	var effects driver.Permission
+	switch kind {
+	case "read", "search", "think":
+	case "edit", "delete", "move":
+		effects = driver.FileWrite
+	case "execute":
+		effects = driver.Shell
+	default:
+		// No narrower effect can be established for an unknown operation.
+		effects = driver.MutatingEffects
+	}
+	summary := "ACP " + p.instance + " · " + kind
+	if combined.name != "" && combined.name != combined.title {
+		summary += " · " + strconv.Quote(combined.name)
+	}
+	summary += " · " + strconv.Quote(combined.title)
+	if len(summary) > maxApprovalSummary {
+		return driver.ApprovalRequest{}, false, errPermission
+	}
+	job.presentedTool = observed
+	return driver.ApprovalRequest{Effects: effects, Summary: summary}, true, nil
 }
 
 func readToolEvidence(fields map[string]json.RawMessage, workspace string, permission bool) toolEvidence {
@@ -218,12 +300,7 @@ func readToolEvidence(fields map[string]json.RawMessage, workspace string, permi
 			return result
 		}
 		// Keep a comparison value for later updates, without retaining arguments.
-		var value any
-		decoder := json.NewDecoder(bytes.NewReader(raw))
-		decoder.UseNumber()
-		_ = decoder.Decode(&value) // The object has already been decoded.
-		canonical, _ := json.Marshal(value)
-		result.input = sha256.Sum256(canonical)
+		result.input = fingerprint(raw)
 		result.addPath(&result.path, input["path"], workspace)
 		result.addPath(&result.path, input["file_path"], workspace)
 		result.addPath(&result.cwd, input["cwd"], workspace)

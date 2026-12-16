@@ -27,8 +27,12 @@ type fixtureAction struct {
 }
 
 func scriptedFixture(t *testing.T, actions ...fixtureAction) fixture {
+	return scriptedPolicyFixture(t, true, actions...)
+}
+
+func scriptedPolicyFixture(t *testing.T, approval bool, actions ...fixtureAction) fixture {
 	t.Helper()
-	f := newFixture(t, "turn-script")
+	f := newClaudeFixture(t, "turn-script", approval)
 	data, err := json.Marshal(actions)
 	if err != nil {
 		t.Fatal(err)
@@ -124,7 +128,7 @@ func TestClaudePermissionStrategyOnOpenAndResume(t *testing.T) {
 	for _, mode := range []string{"policy-allow", "policy-extra-directory", "policy-missing-deny", "policy-withheld",
 		"policy-settings-error", "policy-wrong-id", "policy-wrong-session", "policy-child-response", "policy-replayed-response"} {
 		t.Run(mode, func(t *testing.T) {
-			f := newFixture(t, "")
+			f := newClaudeFixture(t, "", true)
 			h := f.open(t)
 			closeTree(t, h)
 			f.setMode(t, mode)
@@ -132,7 +136,7 @@ func TestClaudePermissionStrategyOnOpenAndResume(t *testing.T) {
 			requireFailure(t, opened, err, errPermissionPolicy, "session binding")
 			resumed, err := f.backend().Resume(t.Context(), h.Ref(), f.spec(h.Ref()))
 			requireFailure(t, resumed, err, errPermissionPolicy, "session binding")
-			f.checkResumeArgument(t, h.Ref())
+			f.checkResumeArgument(t, h.Ref(), "default")
 			f.checkStopped(t, 3, 3)
 			if len(f.eventsOf(t, "input:user")) != 0 || len(f.decisions(t)) != 0 {
 				t.Fatal("incompatible effective policy reached turn execution")
@@ -151,7 +155,7 @@ func TestClaudePermissionStrategyOnOpenAndResume(t *testing.T) {
 		})
 	}
 	t.Run("inactive rule cannot grant permission", func(t *testing.T) {
-		f := newFixture(t, "policy-inactive")
+		f := newClaudeFixture(t, "policy-inactive", true)
 		closeTree(t, f.open(t))
 	})
 }

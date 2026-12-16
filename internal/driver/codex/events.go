@@ -8,6 +8,8 @@ import (
 	"unicode/utf8"
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
+	"github.com/yyZe0122/starscode/v2/internal/driver/evidence"
+	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
 	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
@@ -18,6 +20,7 @@ type itemNotice struct {
 	Phase     json.RawMessage   `json:"phase"`
 	Summary   []string          `json:"summary"`
 	Status    string            `json:"status"`
+	ExitCode  *int              `json:"exitCode"`
 	Source    string            `json:"source"`
 	Cwd       string            `json:"cwd"`
 	Process   string            `json:"processId"`
@@ -46,6 +49,7 @@ type projectedItem struct {
 	changes  []fileChange
 	mcp      mcpTarget
 	parts    map[int]*strings.Builder
+	recall   func(string) error
 }
 
 type commandTarget struct{ cwd, processID string }
@@ -92,7 +96,18 @@ func (p *turnProjection) project(message rpcMessage) (bool, error) {
 			return false, errors.New("invalid Codex turn completion status")
 		}
 	case "item/started", "item/completed":
-		return false, p.lifecycle(n.Item, message.Method == "item/completed")
+		done := message.Method == "item/completed"
+		if err := p.lifecycle(n.Item, done); err != nil {
+			return false, err
+		}
+		if done && n.Item.Type == dynamicToolItem && n.Item.Tool == "recall_context" {
+			item := p.items[n.Item.ID]
+			if receive := item.recall; receive != nil {
+				item.recall = nil
+				return false, receive(p.recallEcho(message.Params, n.Item.ID))
+			}
+		}
+		return false, nil
 	case "item/agentMessage/delta":
 		return false, p.delta(n.ItemID, "agentMessage", 0, n.Delta)
 	case "item/reasoning/summaryTextDelta":
@@ -107,6 +122,26 @@ func (p *turnProjection) project(message rpcMessage) (bool, error) {
 		return false, p.usage(n.TokenUsage)
 	}
 	return false, nil
+}
+
+// A completion without an unambiguous, successful full echo is not a receipt.
+func (p *turnProjection) recallEcho(raw json.RawMessage, id string) string {
+	var fields providerconfig.Fields
+	if fields.UnmarshalJSON(raw) != nil || fields["threadId"] != p.threadID || fields["turnId"] != p.turnID {
+		return ""
+	}
+	item, _ := fields["item"].(providerconfig.Fields)
+	content, _ := item["contentItems"].([]any)
+	if item["type"] != dynamicToolItem || item["id"] != id || item["tool"] != "recall_context" ||
+		item["namespace"] != nil || item["status"] != "completed" || item["success"] != true || len(content) != 1 {
+		return ""
+	}
+	block, _ := content[0].(providerconfig.Fields)
+	if len(block) != 2 || block["type"] != "inputText" {
+		return ""
+	}
+	text, _ := block["text"].(string)
+	return text
 }
 
 func toolName(kind string) string {
@@ -133,9 +168,12 @@ func (p *turnProjection) item(id, kind string) (*projectedItem, error) {
 	if !exists {
 		item = &projectedItem{kind: kind}
 		p.items[id] = item
-		if p.workflowPlanet {
+		if p.workflowPlanet || p.childFinal {
 			// Later work invalidates an earlier answer, even if the new message never completes.
 			p.final = ""
+			if p.childFinal {
+				p.finalItem = nil
+			}
 			if kind == "agentMessage" {
 				p.finalItem = item
 			}
@@ -181,7 +219,7 @@ func (p *turnProjection) lifecycle(n itemNotice, done bool) error {
 	case "agentMessage":
 		if !item.silent {
 			err = p.finishText(item, 0, n.Text)
-			if err == nil && item == p.finalItem {
+			if err == nil && item == p.finalItem && (!p.childFinal || string(n.Phase) == `"final_answer"`) {
 				p.final = n.Text
 			}
 		}
@@ -197,7 +235,22 @@ func (p *turnProjection) lifecycle(n itemNotice, done bool) error {
 		case "completed", "failed", "declined", "interrupted":
 			status = n.Status
 		}
-		p.emit(driver.Event{Type: "tool_end", Tool: name, Text: status})
+		proof := &driver.ToolEvidence{Kind: name, State: status}
+		if status == "" {
+			proof.State = "unknown"
+		} else if name == "shell" && (status == "completed" || status == "failed") {
+			proof.ExitCode = n.ExitCode
+			if n.ExitCode != nil && *n.ExitCode != 0 {
+				proof.State, proof.Reason = "failed", "nonzero_exit"
+			}
+		} else if name == "write" && status == "completed" && len(n.Changes) == 1 &&
+			(!item.started || reflect.DeepEqual(item.changes, n.Changes)) {
+			change := n.Changes[0]
+			if (change.Kind.Type == "add" || change.Kind.Type == "update") && change.Kind.Move == nil {
+				proof.Path = evidence.RelativeFile(p.workspace, change.Path)
+			}
+		}
+		p.emit(driver.Event{Type: "tool_end", Tool: name, Text: status, ToolEvidence: proof})
 	}
 	item.finished, item.parts = true, nil
 	return err

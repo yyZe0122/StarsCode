@@ -14,9 +14,11 @@ import (
 // Only the prompt receiver mutates these bindings or writes a response.
 type promptTurn struct {
 	turnProjection
-	pending []*permissionRequest
-	rpcIDs  inboundRPCIDs
-	toolIDs map[string]*permissionRequest // nil after a reply, reserved for the prompt
+	canAsk       bool
+	applyHandoff func() error
+	pending      []*permissionRequest
+	rpcIDs       inboundRPCIDs
+	toolIDs      map[string]*permissionRequest // nil after a reply, reserved for the prompt
 }
 
 type inboundRPCIDs map[string]struct{}
@@ -34,7 +36,7 @@ func (p *promptTurn) enqueue(m rpcMessage, ref string, inWindow bool) promptEnd 
 	if !inWindow {
 		return permissionFault(m.id, errPermission)
 	}
-	job, err := readPermission(m, ref, p.workspace, p.kimi)
+	job, err := readPermission(m, ref, p.workspace, p.kimi, p.instance != "")
 	if err != nil {
 		return permissionFault(m.id, err)
 	}
@@ -73,6 +75,15 @@ func (p *promptTurn) evidenceDeadline() (time.Time, promptEnd) {
 }
 
 func (p *promptTurn) approval(job *permissionRequest) (req driver.ApprovalRequest, ready bool, err error) {
+	if job.form != nil {
+		if id := job.form.tool; id != "" {
+			tool := p.tools[id]
+			if !tool.owned || terminalToolStatus(tool.status) || tool.evidence.invalid {
+				return req, false, errPermission
+			}
+		}
+		return req, true, nil
+	}
 	if p.knownOutsidePrompt(job.toolID) {
 		return req, false, errPermission
 	}
@@ -84,6 +95,9 @@ func (p *promptTurn) approval(job *permissionRequest) (req driver.ApprovalReques
 		return req, false, errPermission
 	}
 	observed := tool.evidence
+	if p.instance != "" {
+		return p.localApproval(observed, job)
+	}
 	if observed.kind == "other" && observed.input == ([sha256.Size]byte{}) && observed.path == "" {
 		// The locked agent can announce a pending tool before it knows its kind.
 		observed.kind = ""
@@ -150,17 +164,27 @@ func (p *promptTurn) receiveCancelled(m rpcMessage, ref string) error {
 	if len(p.pending) == maxPendingApprovals {
 		return errPendingApprovals
 	}
-	p.pending = append(p.pending, &permissionRequest{id: m.id})
+	job := &permissionRequest{id: m.id}
+	if m.method == elicitationMethod {
+		job.form = &elicitationForm{}
+	}
+	p.pending = append(p.pending, job)
 	return nil
+}
+
+type approvalJob struct {
+	approval driver.ApprovalRequest
+	form     *elicitationForm
 }
 
 type approvalAnswer struct {
 	decision driver.ApprovalDecision
+	form     formAnswer
 	err      error
 }
 
-func (h *Handle) approvalWorker(ctx context.Context, approve func(context.Context, driver.ApprovalRequest) (driver.ApprovalDecision, error)) (chan<- driver.ApprovalRequest, <-chan approvalAnswer) {
-	jobs := make(chan driver.ApprovalRequest)
+func (h *Handle) approvalWorker(ctx context.Context, opts driver.TurnOptions) (chan<- approvalJob, <-chan approvalAnswer) {
+	jobs := make(chan approvalJob)
 	answers := make(chan approvalAnswer, 1)
 	go func() {
 		for {
@@ -172,8 +196,13 @@ func (h *Handle) approvalWorker(ctx context.Context, approve func(context.Contex
 					answers <- approvalAnswer{err: err}
 					return
 				}
-				decision, err := approve(ctx, req)
-				answers <- approvalAnswer{decision, err}
+				var answer approvalAnswer
+				if req.form != nil {
+					answer.form, answer.err = req.form.ask(ctx, opts.Ask)
+				} else {
+					answer.decision, answer.err = opts.Approve(ctx, req.approval)
+				}
+				answers <- answer
 			}
 		}
 	}()
@@ -185,15 +214,20 @@ func (h *Handle) deliverApproval(ctx, work context.Context, id int64, turn *prom
 	if !turn.staging || answer.err != nil {
 		return promptEnd{err: errApprovalBridge}
 	}
-	option := job.allowID
-	switch answer.decision {
-	case driver.Allow:
-	case driver.Deny:
-		option = job.denyID
-	default:
-		return promptEnd{err: errApprovalBridge}
+	var frame any
+	if job.form != nil {
+		frame = formResult(job.id, answer.form)
+	} else {
+		switch answer.decision {
+		case driver.Allow:
+			frame = permissionResult(job.id, job.allowID)
+		case driver.Deny:
+			frame = permissionResult(job.id, job.denyID)
+		default:
+			return promptEnd{err: errApprovalBridge}
+		}
 	}
-	wire, err := encodeFrame(permissionResult(job.id, option))
+	wire, err := encodeFrame(frame, maxProtocolLine)
 	if err != nil {
 		return promptEnd{err: err}
 	}
@@ -294,7 +328,9 @@ func (h *Handle) deliverApproval(ctx, work context.Context, id int64, turn *prom
 	if complete {
 		turn.pending[0] = nil
 		turn.pending = turn.pending[1:]
-		turn.toolIDs[job.toolID] = nil
+		if job.form == nil {
+			turn.toolIDs[job.toolID] = nil
+		}
 	}
 	if end.terminal() {
 		end.unsafeWrite = !complete
