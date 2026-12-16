@@ -1,0 +1,113 @@
+.workflow-presets {
+  display: grid;
+  grid-template-columns: clamp(11.5rem, 23%, 16rem) minmax(0, 1fr);
+  min-height: 100%;
+  overflow-wrap: anywhere;
+  background: var(--surface);
+}
+.preset-list {
+  display: flex;
+  flex-direction: column;
+  gap: .25rem;
+  padding: .875rem .625rem;
+  border-right: 1px solid var(--line);
+  background: var(--side);
+}
+.preset-list button {
+  display: flex;
+  align-items: center;
+  gap: .625rem;
+  justify-content: flex-start;
+  text-align: start;
+  min-height: 2.75rem;
+  padding: .625rem .75rem;
+  background: transparent;
+  border: 1px solid transparent;
+  box-shadow: none;
+  white-space: normal;
+}
+.preset-list svg, .preset-step svg { flex: none; width: 1.125rem; height: 1.125rem; color: var(--accent); }
+.preset-list button[aria-pressed=true] {
+  font-weight: 600;
+  color: var(--accent);
+  background: var(--tint);
+  border-color: color-mix(in srgb, var(--accent) 38%, transparent);
+}
+.preset-list button[aria-pressed=true]::after { margin-left: auto; content: "✓"; }
+.preset-content, .preset-discard {
+  min-width: 0;
+  padding: clamp(.875rem, 2vw, 1.5rem);
+  display: flex;
+  flex-direction: column;
+  align-items: start;
+  gap: .875rem;
+  font-size: .875rem;
+}
+.preset-content:focus-visible { outline-offset: -3px; }
+.preset-content > :is(div, details, label, footer, p) { width: 100%; min-width: 0; }
+.preset-overview { display: grid; gap: .5rem; }
+.preset-title, .preset-route, .preset-step, .preset-content footer, .workflow-presets label {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .5rem;
+}
+.preset-title h3, .preset-content > h3 { font-size: 1.25rem; font-weight: 650; }
+.preset-badge { font-size: .75rem; font-weight: 600; padding: .125rem .5rem; border-radius: 1rem; }
+.preset-badge.safe { color: var(--ok); background: color-mix(in srgb, var(--ok) 9%, var(--surface)); }
+.preset-badge.warning { color: var(--warn); background: var(--note); }
+.preset-route { gap: .4rem; margin-block: .375rem; }
+.preset-step {
+  gap: .375rem;
+  border: 1px solid var(--line);
+  background: var(--side);
+  border-radius: .625rem;
+  padding: .5rem .625rem;
+}
+.preset-step strong { font-weight: 550; }
+.preset-arrow { color: var(--muted); }
+.preset-step small { color: var(--ok); font-weight: 600; font-size: .75rem; }
+.preset-step .new { color: var(--accent); }
+.preset-effects, .preset-status { font-size: .8125rem; color: var(--warn); }
+.preset-effects:empty, .preset-status:empty { display: none; }
+.preset-content > label { font-weight: 600; }
+.workflow-presets :is(input:not([type=checkbox]), textarea, select) {
+  flex: 1 1 14rem;
+  min-width: 0;
+  max-width: 100%;
+  border: 1px solid var(--control-border);
+  border-radius: .5rem;
+  padding: .5rem .625rem;
+  background: var(--editor);
+  font-weight: 400;
+}
+.workflow-presets textarea {
+  flex-basis: 100%;
+  min-height: 5rem;
+  padding: .625rem .75rem;
+  resize: vertical;
+  font: inherit;
+  font-weight: 400;
+}
+.preset-form summary { color: var(--accent); font-weight: 550; }
+.preset-form > * + *, .preset-results > * + *, .preset-role > div > * { margin-top: .625rem; }
+.preset-role { border-top: 1px solid var(--line); padding-top: .75rem; }
+.preset-role > label, .preset-order { font-weight: 600; }
+.preset-role .line { flex-wrap: wrap; }
+.preset-role input[type=checkbox] { order: -1; flex: none; min-height: 0; }
+.preset-order, .preset-results > p { white-space: pre-wrap; unicode-bidi: plaintext; user-select: text; }
+.preset-content footer {
+  justify-content: flex-end;
+  margin-top: auto;
+  padding-top: .875rem;
+  border-top: 1px solid var(--line);
+}
+.preset-content footer .workflow-muted { flex: 1 1 12rem; font-size: .8125rem; }
+.preset-content footer button { padding: .5rem .875rem; }
+.preset-content footer button:not(.primary) { border-color: var(--control-border); }
+@media (max-width: 44rem) {
+  .workflow-presets { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto 1fr; }
+  .preset-list { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 10rem), 1fr)); border: 0; border-bottom: 1px solid var(--line); }
+  .preset-list button { min-height: 2rem; padding: .375rem; }
+  .preset-content footer .workflow-muted { flex-basis: 100%; }
+}

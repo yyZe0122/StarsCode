@@ -1,14 +1,16 @@
+import { businessIdHint, setupBusinessIdInput, validBusinessId } from "./business-id";
 import { t, locale } from "./i18n";
 import { input, label, select } from "./provider-editor";
 import { element } from "./turn";
 import type {
   WorkflowDiagnosticField, WorkflowEdge, WorkflowEdgeKind, WorkflowNode, WorkflowPort, WorkflowV1,
 } from "./types";
-import { workflowId, type WorkflowDraft } from "./workflow-draft";
+import type { WorkflowDraft } from "./workflow-draft";
+import { nextWorkflowId } from "./workflow-fields";
 
 export const edgeKinds = { delegate: t("委派", "Delegation"), precedes: t("前置", "Prerequisite"), artifact: t("产物", "Artifact"), rework: t("返工", "Rework") };
 export const nodeKinds = { star: t("恒星", "Star"), planet: t("行星", "Planet"), human_gate: t("人工门", "Human gate") };
-const modalities = { text: t("文本", "Text"), image: t("图片", "Image"), video: t("视频", "Video") };
+export const modalities = { text: t("文本", "Text"), image: t("图片", "Image"), video: t("视频", "Video") };
 
 // References are by ID, but a physical declaration can contain duplicate
 // rows. Keep every row editable and resolve only unambiguous references.
@@ -17,7 +19,7 @@ export function uniqueNodes(graph: WorkflowV1) {
   const seen = new Set<string>();
   for (const node of graph.nodes) {
     const id = node.node_id;
-    if (!workflowId.test(id)) continue;
+    if (!validBusinessId(id)) continue;
     if (seen.has(id)) nodes.delete(id);
     else nodes.set(id, node);
     seen.add(id);
@@ -26,7 +28,7 @@ export function uniqueNodes(graph: WorkflowV1) {
 }
 
 function port(ports: WorkflowPort[] | undefined, id: string | undefined) {
-  const matches = ports?.filter(p => p.port_id === id && workflowId.test(p.port_id));
+  const matches = ports?.filter(p => p.port_id === id && validBusinessId(p.port_id));
   return matches?.length === 1 ? matches[0] : undefined;
 }
 
@@ -54,12 +56,11 @@ function successors(edges: WorkflowEdge[], start: string, nodes: Map<string, Wor
   return seen;
 }
 
-function checkEdge(graph: WorkflowV1, nodes: Map<string, WorkflowNode>, edge: WorkflowEdge, original?: WorkflowEdge): Issue | undefined {
+export function checkEdge(graph: WorkflowV1, nodes: Map<string, WorkflowNode>, edge: WorkflowEdge, original?: WorkflowEdge): Issue | undefined {
   const fail = (field: WorkflowDiagnosticField, message: string) => ({ edge, field, message });
   const others = graph.edges.filter(e => e !== original);
   const { edge_id, kind, from, to, output_port, input_port, on, max_reworks } = edge;
-  if (!workflowId.test(edge_id)) return fail("edge_id", t("ID 须以小写字母开头，只含小写字母、数字、下划线和连字符，最多 64 位。",
-    "The ID must start with a lowercase letter and contain only lowercase letters, digits, underscores and hyphens (up to 64 characters)."));
+  if (!validBusinessId(edge_id)) return fail("edge_id", t("连线 ID · ", "Edge ID · ") + businessIdHint);
   if (others.some(e => e.edge_id === edge_id)) return fail("edge_id", t("连线 ID 重复。", "Duplicate edge ID."));
   const source = nodes.get(from);
   const target = nodes.get(to);
@@ -104,8 +105,8 @@ function checkEdge(graph: WorkflowV1, nodes: Map<string, WorkflowNode>, edge: Wo
   if (kind === "artifact") {
     const out = port(source.outputs, output_port);
     const into = port(target.inputs, input_port);
-    if (source.kind === "human_gate" || !out || !workflowId.test(out.type_id)) return fail("output_port", t("请选择有效且唯一的输出端口。", "Choose a valid, unique output port."));
-    if (!into || !workflowId.test(into.type_id)) return fail("input_port", t("请选择有效且唯一的输入端口。", "Choose a valid, unique input port."));
+    if (source.kind === "human_gate" || !out || !validBusinessId(out.type_id)) return fail("output_port", t("请选择有效且唯一的输出端口。", "Choose a valid, unique output port."));
+    if (!into || !validBusinessId(into.type_id)) return fail("input_port", t("请选择有效且唯一的输入端口。", "Choose a valid, unique input port."));
     if (out.type_id !== into.type_id || out.modality !== into.modality) return fail("input_port", t("两端的类型 ID 和模态须一致。", "Type IDs and modalities must match at both ends."));
     if (others.some(e => e.kind === kind && e.to === to && e.input_port === input_port)) {
       return fail("input_port", t("该输入端口已有生产者。输出端口可连接多个不同输入。",
@@ -160,15 +161,30 @@ function button(text: string, click: () => void, style = "") {
   return control;
 }
 
-function choices(field: HTMLSelectElement, rows: [string, string][], value: string) {
+function choices(field: HTMLSelectElement, rows: [string, string][], value: string, preserve = false) {
   field.replaceChildren(new Option(t("请选择", "Select"), ""));
   for (const [id, text] of rows) field.add(new Option(text, id));
-  if (value && !rows.some(([id]) => id === value)) {
-    const missing = new Option(value + t("（缺失或重复）", " (missing or duplicate)"), value);
+  if (value && !rows.some(([id]) => id === value) && preserve) {
+    const missing = new Option(value + t("（不可用，请重选）", " (unavailable, choose again)"), value);
     missing.disabled = true;
     field.add(missing);
   }
-  field.value = value;
+  field.value = preserve || rows.some(([id]) => id === value) ? value : rows.length === 1 ? rows[0][0] : "";
+}
+
+export function availablePorts(ports: WorkflowPort[] = []) {
+  const seen = new Set<string>();
+  const unique = new Map<string, WorkflowPort>();
+  for (const p of ports) {
+    if (seen.has(p.port_id)) unique.delete(p.port_id);
+    else if (validBusinessId(p.port_id) && validBusinessId(p.type_id)) unique.set(p.port_id, p);
+    seen.add(p.port_id);
+  }
+  return Array.from(unique.values());
+}
+
+function matches(output: WorkflowPort, input: WorkflowPort) {
+  return output.type_id === input.type_id && output.modality === input.modality;
 }
 
 interface EdgeOptions {
@@ -212,21 +228,21 @@ export function createWorkflowEdges(draft: WorkflowDraft, options: EdgeOptions) 
     const header = element("h3", original ? t("编辑连线 #", "Edit edge #") + (index + 1) : t("添加连线", "Add edge"));
     const kind = select(edgeKinds);
     kind.value = original?.kind ?? "delegate";
-    const id = input(original?.edge_id);
+    const id = input(original?.edge_id ?? nextWorkflowId("edge", graph.edges.map(e => e.edge_id)));
     id.required = true;
+    setupBusinessIdInput(id);
     const from = element("select");
     const to = element("select");
-    const rows: [string, string][] = Array.from(nodes, ([key, n]) => [key, nodeKinds[n.kind] + " · " + key]);
-    choices(from, rows, original?.from ?? "");
-    choices(to, rows, original?.to ?? "");
     const output = element("select");
     const into = element("select");
     const ports = element("div", "", "workflow-edit-row");
     ports.append(label(t("输出端口", "Output ports"), output), label(t("输入端口", "Input ports"), into));
-    const limit = input(String(original?.max_reworks ?? 1));
-    limit.type = "number";
-    limit.min = "1";
-    limit.max = String(Math.min(8, graph.limits.max_reworks_per_edge));
+    const limit = element("select");
+    const ceiling = Math.min(8, graph.limits.max_reworks_per_edge);
+    const limits: [string, string][] = [];
+    for (let n = 1; n <= ceiling; n++) limits.push([String(n), String(n)]);
+    choices(limit, limits, String(original?.max_reworks ?? (ceiling > 0 ? 1 : "")), true);
+    limit.options[0].disabled = true;
     const budget = label(t("返工次数 · 触发条件 changes_requested", "Rework limit · Triggered by changes_requested"), limit);
     const note = element("p", "", "workflow-muted");
     const problem = element("p", "", "workflow-link-warning");
@@ -247,18 +263,68 @@ export function createWorkflowEdges(draft: WorkflowDraft, options: EdgeOptions) 
       form.append(element("p", description(original, index), "workflow-muted"));
       actions.append(button(t("删除…", "Delete…"), remove, "workflow-link-delete"));
     }
-    form.append(note, endpoints, line, ports, budget, problem, actions);
+    form.append(note, line, endpoints, ports, budget, problem, actions);
     let picking = from;
     let deletion: HTMLElement | undefined;
-    function portOptions(node: WorkflowNode | undefined, side: "inputs" | "outputs", target: HTMLSelectElement, value = "") {
-      const items = node?.[side] ?? [];
-      const counts = new Map<string, number>();
-      for (const p of items) counts.set(p.port_id, (counts.get(p.port_id) ?? 0) + 1);
-      const available = items.filter(p => workflowId.test(p.port_id) && counts.get(p.port_id) === 1);
-      choices(target, available.map(p => [p.port_id, p.port_id + " · " + p.type_id + " · " + modalities[p.modality]]), value);
+    const others = graph.edges.filter(edge => edge !== original);
+    const occupied = new Set(others.filter(e => e.kind === "artifact").map(e => JSON.stringify([e.to, e.input_port])));
+    const rows = Array.from(nodes.values());
+    const inputs = new Map(rows.map(n => [n, availablePorts(n.inputs).filter(p => !occupied.has(JSON.stringify([n.node_id, p.port_id])))] as const));
+    const reversed = others.map(e => ({ ...e, from: e.to, to: e.from }));
+    const upstream = new Map(rows.map(n => [n, successors(reversed, n.node_id, nodes)] as const));
+    function targetsFor(source: WorkflowNode, relation: string) {
+      const incoming = upstream.get(source)!;
+      return rows.filter(n => {
+        if (n === source || n.kind === "star") return false;
+        if (relation === "delegate") return n.kind === "planet" && !others.some(e => e.kind === "delegate" && e.to === n.node_id);
+        if (relation === "rework") return n.kind === "planet" && incoming.has(n.node_id)
+          && !others.some(e => e.kind === "rework" && e.from === source.node_id && e.to === n.node_id);
+        return !incoming.has(n.node_id);
+      });
     }
-    portOptions(nodes.get(from.value), "outputs", output, original?.output_port);
-    portOptions(nodes.get(to.value), "inputs", into, original?.input_port);
+    const outputChoices = new Map(rows.map(source => {
+      const targets = targetsFor(source, "artifact");
+      return [source, availablePorts(source.outputs).filter(p => targets.some(n => inputs.get(n)!.some(q => matches(p, q))))] as const;
+    }));
+    const nodeRow = (n: WorkflowNode): [string, string] => [n.node_id, nodeKinds[n.kind] + " · " + n.node_id];
+    const portRow = (p: WorkflowPort): [string, string] => [p.port_id, p.port_id + " · " + p.type_id + " · " + modalities[p.modality]];
+
+    function link(control?: HTMLSelectElement) {
+      // Preserve an invalid physical edge on open. Only an explicit change
+      // can replace it, and a port ID is meaningful only on its owner.
+      const saved = control ? undefined : original;
+      const preserve = !!saved;
+      const relation = kind.value;
+      const sourceRows = rows.filter(n => {
+        if (relation === "delegate") return n.kind === "star";
+        if (relation === "rework") return n.kind !== "star";
+        return !graph.terminal_ids.includes(n.node_id)
+          && (relation !== "artifact" || n.kind !== "human_gate" && outputChoices.get(n)!.length > 0);
+      });
+      const previous = saved?.from ?? from.value;
+      if (!control || control === kind) choices(from, sourceRows.map(nodeRow), previous, preserve);
+      const source = sourceRows.find(n => n.node_id === from.value);
+      const targets = source ? targetsFor(source, relation) : [];
+      const artifact = relation === "artifact";
+      const out = artifact && source ? outputChoices.get(source)! : [];
+      const oldOut = saved ? saved.output_port ?? "" : control === from || previous !== from.value ? "" : output.value;
+      choices(output, out.map(portRow), oldOut, preserve);
+      const selected = out.find(p => p.port_id === output.value);
+      const compatible = (n: WorkflowNode) => inputs.get(n)!.filter(p => selected ? matches(selected, p) : out.some(q => matches(q, p)));
+      const candidates = artifact ? targets.filter(n => compatible(n).length) : targets;
+      const oldTo = saved?.to ?? to.value;
+      choices(to, candidates.map(nodeRow), oldTo, preserve);
+      const target = candidates.find(n => n.node_id === to.value);
+      const oldIn = saved ? saved.input_port ?? "" : control === to || oldTo !== to.value ? "" : into.value;
+      choices(into, artifact && target ? compatible(target).map(portRow) : [], oldIn, preserve);
+      if (!preserve && artifact && target && !selected) {
+        const match = inputs.get(target)!.find(p => p.port_id === into.value);
+        const available = out.filter(p => match ? matches(p, match) : inputs.get(target)!.some(q => matches(p, q)));
+        if (available.length === 1) output.value = available[0].port_id;
+      }
+      picking = source && (!target || control === from) ? to : from;
+    }
+    link();
 
     // Construct the requested variant once. Never carry stale ports or
     // rework attributes across a kind change or rewrite an untouched row.
@@ -269,7 +335,7 @@ export function createWorkflowEdges(draft: WorkflowDraft, options: EdgeOptions) 
         edge.input_port = into.value;
       } else if (edge.kind === "rework") {
         edge.on = "changes_requested";
-        edge.max_reworks = limit.valueAsNumber;
+        edge.max_reworks = Number(limit.value);
       }
       return edge;
     }
@@ -290,15 +356,11 @@ export function createWorkflowEdges(draft: WorkflowDraft, options: EdgeOptions) 
         ? t("可在画布点选起点，或使用下拉框。Esc 取消。", "Choose the source on the canvas or from the dropdown. Press Esc to cancel.")
         : t("可在画布点选目标，或使用下拉框。Esc 取消。", "Choose the target on the canvas or from the dropdown. Press Esc to cancel.");
       const issue = checkEdge(graph, nodes, edge, original);
-      problem.textContent = issue?.message ?? "";
+      const noPorts = edge.kind === "artifact" && !Array.from(from.options).some(o => o.value && !o.disabled);
+      problem.textContent = noPorts ? t("没有可连接的端口。请检查两端的类型 ID、模态、依赖方向及输入端口占用。",
+        "No compatible ports. Check type IDs, modalities, dependency direction and whether input ports are already connected.") : issue?.message ?? "";
       accept.disabled = !!issue;
       options.highlight(edge, original);
-    }
-
-    function endpoint(control: HTMLSelectElement) {
-      if (control === from) portOptions(nodes.get(control.value), "outputs", output);
-      else portOptions(nodes.get(control.value), "inputs", into);
-      picking = control === from ? to : from;
     }
 
     function pick(node: WorkflowNode) {
@@ -307,9 +369,14 @@ export function createWorkflowEdges(draft: WorkflowDraft, options: EdgeOptions) 
         accept.disabled = true;
         return;
       }
+      if (!Array.from(picking.options).some(option => !option.disabled && option.value === node.node_id)) {
+        problem.textContent = t("当前端点不可用，请核对关系、前置和端口类型。", "This endpoint is unavailable. Check the relationship, prerequisites and port types.");
+        accept.disabled = true;
+        return;
+      }
       if (picking.value !== node.node_id) {
         picking.value = node.node_id;
-        endpoint(picking);
+        link(picking);
         return preview(true);
       }
       picking = picking === from ? to : from;
@@ -359,7 +426,7 @@ export function createWorkflowEdges(draft: WorkflowDraft, options: EdgeOptions) 
     active = { focus, pick, cancel: () => finish(original) };
     for (const control of [kind, id, from, to, output, into, limit]) {
       control.oninput = () => {
-        if (control === from || control === to) endpoint(control);
+        if (control === from || control === to || control === kind || control === output || control === into) link(control);
         preview(true);
       };
     }

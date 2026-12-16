@@ -1,7 +1,8 @@
 import { t } from "./i18n";
+import type { PromptParams } from "./types";
 import type {
   ProfileBlockedReason, ProfileId, ProfileKind, ProfileModality, ProfileRef, ProfileRevision, ProfileScope, ProfileState,
-  ProfilesListParams,
+  ProfilesListParams, WorkflowPresetKey,
 } from "./profile-types";
 
 export type WorkflowId = ProfileId;
@@ -71,7 +72,7 @@ export type WorkflowDeleteReceipt = {
 
 export type WorkflowWriteReceipt = WorkflowSaveReceipt | WorkflowDeleteReceipt;
 
-export interface WorkflowPreflightParams {
+export interface WorkflowPreflightParams extends PromptParams {
   workspace: string;
   workflow_ref: WorkflowRef;
   main_model?: string;
@@ -81,11 +82,14 @@ export interface WorkflowStartParams extends WorkflowPreflightParams {
   input: string;
 }
 
+type WorkflowBlockedReason = ProfileBlockedReason | "profile_conflict" | "star_task_missing" | "task_disabled"
+  | "host_tasks_unsupported" | "parent_delegation_blocked";
+
 export type WorkflowNodePreflight = { node_id: WorkflowId } & (
   | { state: "allowed"; reason: "supported"; driver: string }
   | { state: "conditional"; reason: "human_approval_required"; driver?: never }
-  | { state: "conditional"; reason: "parent_call_required" | "worktree_check_required"; driver?: string }
-  | { state: "blocked"; reason: "profile_conflict" | ProfileBlockedReason; driver?: string }
+  | { state: "conditional"; reason: "parent_call_required" | "worktree_check_required" | "parent_permission_narrowed"; driver?: string }
+  | { state: "blocked"; reason: WorkflowBlockedReason; driver?: string }
 );
 
 export interface WorkflowPreflightResult {
@@ -95,8 +99,12 @@ export interface WorkflowPreflightResult {
 }
 
 // The bridge and the report use the same closed set of rejection reasons.
-export const workflowBlockedReasons: Record<ProfileBlockedReason | "profile_conflict", string> = {
+export const workflowBlockedReasons: Record<WorkflowBlockedReason, string> = {
   profile_conflict: t("模板版本已失效或被遮蔽", "Template version is invalid or overridden"),
+  star_task_missing: t("恒星缺少 Task（派发任务）权限", "The star lacks Task permission (Delegate tasks)"),
+  task_disabled: t("全局任务委派已关闭，请检查 chat.task.enabled", "Delegation is disabled globally. Check chat.task.enabled"),
+  host_tasks_unsupported: t("恒星后端不支持宿主委派，请改选支持委派的模型", "The star driver cannot host tasks. Choose a model that supports delegation"),
+  parent_delegation_blocked: t("恒星无法委派，行星因此被阻断。请先处理恒星的预检项", "The star cannot delegate to this planet. Resolve the star's preflight issue first"),
   invalid_selection: t("模板或模型选择无效", "Invalid template or model selection"),
   unknown_driver: t("后端未注册", "Driver not registered"),
   unknown_provider: t("未找到提供方实例", "Provider instance not found"),
@@ -140,7 +148,7 @@ export function validWorkflowPreflightNode(node: WorkflowNodePreflight) {
   switch (node.state) {
     case "allowed": return node.reason === "supported" && !!node.driver;
     case "conditional": return node.reason === "human_approval_required" && !("driver" in node)
-      || node.reason === "parent_call_required" || node.reason === "worktree_check_required";
+      || node.reason === "parent_call_required" || node.reason === "worktree_check_required" || node.reason === "parent_permission_narrowed";
     case "blocked": return typeof node.reason === "string" && Object.hasOwn(workflowBlockedReasons, node.reason);
     default: return false;
   }
@@ -155,6 +163,7 @@ export interface WorkflowV1 {
   edges: WorkflowEdge[];
   terminal_ids: WorkflowId[];
   limits: WorkflowLimits;
+  workflow_preset?: WorkflowPresetKey;
 }
 
 export type WorkflowNodeKind = ProfileKind | "human_gate";

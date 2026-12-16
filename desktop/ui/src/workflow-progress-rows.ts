@@ -1,4 +1,6 @@
 import { t, locale } from "./i18n";
+import { showAgent } from "./agent-mark";
+import type { ThreadSession } from "./session";
 import { task_history } from "./bridge";
 import { taskRows, type Invocation } from "./task-history-rows";
 import { element } from "./turn";
@@ -22,17 +24,21 @@ const reasons = {
   no_progress: t("本轮未取得进展", "No progress this turn"), run_cancelled: t("本轮已取消", "Turn canceled"),
 };
 const actions = {
-  continue: t("继续", "Continue"), terminate: t("终止实例", "Terminate instance"), redirect: t("重定向", "Redirect"), amend: t("改参后继续", "Apply changes and continue"), resolve_run: t("裁决失租轮次", "Resolve lost turn"),
+  continue: t("继续", "Continue"), terminate: t("终止实例", "Terminate instance"), redirect: t("重定向", "Redirect"), amend: t("改参后继续", "Apply changes and continue"), resolve_run: t("处理已中断的轮次", "Resolve interrupted turn"),
 };
 
 function line(text: string) {
   return element("p", text, "progress-note");
 }
 
+export function pendingReason(pending: WorkflowPending) {
+  return pending.kind === "lost_run" ? t("原执行进程已不再管理这一轮。请先核对文件和外部操作的实际结果。",
+    "The original process no longer owns this turn. Check files and external actions before deciding how to proceed.") : reasons[pending.reason];
+}
+
 export function pendingSummary(pending: WorkflowPending) {
   const block = element("section", "", "progress-pending");
-  const reason = pending.kind === "lost_run" ? t("原轮失租，请先核对外部操作的实际结果",
-    "The original turn lost its lease. Check the actual results of external actions first") : reasons[pending.reason];
+  const reason = pendingReason(pending);
   const location = [pending.node_id && t("节点 ", "Node ") + pending.node_id, pending.edge_id && t("边 ", "Edge ") + pending.edge_id,
     pending.attempt_no && t("尝试 #", "Attempt #") + pending.attempt_no, pending.review_seq && t("审阅 #", "Review #") + pending.review_seq];
   block.append(element("strong", reason));
@@ -62,7 +68,7 @@ function declaration(node: ExecutionNode, graph: ExecutionGraph) {
       && p.ref.revision === ref.revision)!;
     const scope = { global: t("全局", "Global"), workspace: t("工作区", "Workspace"), project: t("项目", "Project") }[ref.scope];
     const binding = node.model ? t("图中指定 ", "Set in workflow · ") + node.model + (node.kind === "star" ? t("（启动时可另选）", " (can be changed at launch)") : "") : profile.default_slot
-      ? node.kind === "star" ? t("启动时确定主模型", "Primary model selected at launch") : t("按用途回退到首次恒星模型", "Use the model for this role, falling back to the first star model") : t("模板固定模型", "Model fixed by template");
+      ? node.kind === "star" ? t("自动分配 · 主模型在启动时选择", "Automatic · Chosen by the main model at launch") : t("自动分配 · 恒星在首次派发时选择", "Automatic · Chosen by the star on first dispatch") : t("模板固定模型", "Model fixed by template");
     const directory = profile.worktree === "inherit" ? t("继承工作目录", "Inherit working directory") : t("独立工作树", "Isolated worktree");
     body.append(line(`${scope} · ${node.kind === "star" ? t("恒星", "Star") : t("行星", "Planet")} · ${ref.profile_id} · ${profile.role}`), element("code", ref.revision),
       line((locale === "zh-CN"
@@ -135,7 +141,8 @@ function attempt(n: WorkflowNodeState, node: ExecutionNode, view: WorkflowSnapsh
 }
 
 // Keep the disclosure and the history trigger mounted across graph updates.
-export function createProgressRows(graph: ExecutionGraph, visit: (n: WorkflowNodeState, button: HTMLButtonElement) => void) {
+export function createProgressRows(graph: ExecutionGraph, visit: (n: WorkflowNodeState, button: HTMLButtonElement) => void,
+  session: ThreadSession) {
   const list = element("div", "", "progress-nodes");
   let previous: WorkflowSnapshot | undefined;
   const ordered = [...graph.nodes].sort((a, b) => Number(b.kind === "star") - Number(a.kind === "star"));
@@ -143,9 +150,10 @@ export function createProgressRows(graph: ExecutionGraph, visit: (n: WorkflowNod
     const details = element("details");
     const heading = element("summary");
     const status = element("span", "", "state");
+    const agent = element("span");
     const note = element("span", "", "progress-note");
     const meta = [kinds[node.kind], node.required && t("必需", "Required"), graph.terminal_ids.includes(node.node_id) && t("终点", "Terminal")];
-    heading.append(element("strong", node.node_id), status, element("span", meta.filter(Boolean).join(" · ")), note);
+    heading.append(element("strong", node.node_id), status, element("span", meta.filter(Boolean).join(" · ")), agent, note);
     const history = element("button", node.kind === "planet" ? t("查看本次调用", "View this call") : t("查看本轮记录", "View turn history"), "quiet");
     const body = element("div");
     const incoming = graph.edges.filter(e => e.to === node.node_id);
@@ -162,6 +170,8 @@ export function createProgressRows(graph: ExecutionGraph, visit: (n: WorkflowNod
     history.onclick = () => visit(current, history);
     return (view: WorkflowSnapshot, canRead: boolean) => {
       const n = view.nodes.get(node.node_id)!;
+      showAgent(agent, node.kind === "human_gate" ? undefined
+        : session.callAgent(view.tree_id, n.run_id, n.task_id, n.admission_seq));
       const sourceChanged = incoming.some(e => view.nodes.get(e.from) !== previous?.nodes.get(e.from));
       if (n !== current || (sourceChanged && n.inputs?.length)) {
         current = n;

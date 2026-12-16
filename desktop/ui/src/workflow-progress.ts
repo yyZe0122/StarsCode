@@ -15,7 +15,7 @@ export interface WorkflowControls {
 function outcome({ state, pending }: WorkflowSnapshot) {
   if (state.completed) return t("群星系统已完成", "Workflow completed");
   if (state.terminated) return t("群星系统已终止", "Workflow terminated");
-  if (pending) return pending.kind === "lost_run" ? t("等待失租裁决", "Awaiting resolution of a lost turn") : t("等待人工决策", "Awaiting a human decision");
+  if (pending) return pending.kind === "lost_run" ? t("执行中断 · 待核实", "Interrupted · Check results") : t("等待人工决策", "Awaiting a human decision");
   if (state.in_flight) return t("正在处理 · ", "Processing · ") + state.in_flight;
   if (state.complete_requested) return t("已请求完成，等待本轮结算", "Completion requested. Waiting for this turn to finish");
   if (state.can_complete) return t("已满足完成条件", "Ready to complete");
@@ -37,7 +37,8 @@ function setText(target: HTMLElement, value: string) {
 }
 
 export function createWorkflowProgress(session: ThreadSession,
-  controls: WorkflowControls, interactions: ReturnType<typeof createInteractions>) {
+  controls: WorkflowControls, interactions: ReturnType<typeof createInteractions>,
+  onFollow: (snapshot: WorkflowSnapshot) => void) {
   const trigger = document.querySelector<HTMLButtonElement>("#inspect-workflow")!;
   const panel = document.getElementById("workflow-progress")!;
   const dismiss = document.querySelector<HTMLButtonElement>("#workflow-close")!;
@@ -55,6 +56,7 @@ export function createWorkflowProgress(session: ThreadSession,
 
   let stream: WorkflowStream | undefined;
   let snapshot: WorkflowSnapshot | undefined;
+  let followed: WorkflowSnapshot | undefined;
   let rows: ReturnType<typeof createProgressRows> | undefined;
   let history: ReturnType<typeof invocationHistory> | undefined;
   let connection: ConnectionState | undefined;
@@ -62,6 +64,9 @@ export function createWorkflowProgress(session: ThreadSession,
   let error: WorkflowViewError | undefined;
   let writable: WorkflowSnapshot | undefined;
   let canRead = false;
+  let displayedDrivers = session.root?.taskDrivers;
+  let displayedAgent = session.currentAgent;
+  let displayedRun = session.root?.run_id;
 
   function allowed(name: Capability) {
     const state = session.connection;
@@ -125,7 +130,7 @@ export function createWorkflowProgress(session: ThreadSession,
     if (!n || n.status !== "waiting") return;
     const lost = snapshot?.pending?.kind === "lost_run";
     const card = gateCard(n);
-    const tip = lost ? t("旧轮已失租，不能应答此审批。", "The earlier turn lost its lease. You cannot answer this approval request.")
+    const tip = lost ? t("原执行进程已断开，此审批无法继续。", "The original process disconnected. This approval is no longer available.")
       : !allowed("human_interactions") ? t("请在有审批权限的客户端处理。", "Use a client with approval permission.")
       : card ? t("在待处理卡片中选择允许本次以放行，或拒绝以要求修改。",
         "On the Pending card, choose “Allow once” to proceed or “Deny” to request changes.") : t("等待当前轮与待审批卡片核实。", "Waiting for the current turn and approval card to sync.");
@@ -196,7 +201,7 @@ export function createWorkflowProgress(session: ThreadSession,
       if (state.complete_requested) ids.append(element("p", t("已请求完成", "Completion requested")));
       blocker.replaceChildren(...(view.pending ? [pendingSummary(view.pending)] : []));
       if (!rows) {
-        rows = createProgressRows(graph, visit);
+        rows = createProgressRows(graph, visit, session);
         execution.replaceChildren(element("h3", (locale === "zh-CN"
           ? `冻结执行图 · ${graph.nodes.length} 个节点 · ${graph.edges.length} 条边`
           : `Frozen execution graph · Nodes ${graph.nodes.length} · Edges ${graph.edges.length}`)),
@@ -208,6 +213,10 @@ export function createWorkflowProgress(session: ThreadSession,
     if (first) body.scrollTop = 0;
     if (anchor && offset !== undefined) body.scrollTop += anchor.getBoundingClientRect().top - offset;
     if (changed && view) session.markWorkflowTree(view.tree_id);
+    if (view && next === "following" && view !== followed) {
+      followed = view;
+      onFollow(view);
+    }
   }
 
   function sync(changed = false) {
@@ -226,7 +235,15 @@ export function createWorkflowProgress(session: ThreadSession,
     const text = [error ? failure(error) : status, lock, snapshot && (locale === "zh-CN" ? `图版本 #${snapshot.state_seq}` : `Graph version #${snapshot.state_seq}`)];
     setText(message, text.filter(Boolean).join(" · "));
     message.dataset.phase = phase;
-    if (snapshot && (changed || canRead !== readable)) rows!.update(snapshot, readable);
+    const drivers = session.root?.taskDrivers;
+    const agent = session.currentAgent;
+    if (snapshot && (changed || canRead !== readable || displayedDrivers !== drivers
+      || displayedAgent !== agent || displayedRun !== session.root?.run_id)) {
+      rows!.update(snapshot, readable);
+      displayedDrivers = drivers;
+      displayedAgent = agent;
+      displayedRun = session.root?.run_id;
+    }
     canRead = readable;
     identity.hidden = !snapshot;
     interactions.progress(active && allowed("workflows_view") ? snapshot : undefined);
@@ -239,7 +256,7 @@ export function createWorkflowProgress(session: ThreadSession,
     if (!stream) return;
     stream.close();
     stream = undefined;
-    snapshot = connection = undefined;
+    followed = snapshot = connection = undefined;
     interactions.progress(undefined);
     syncControls(undefined, true);
     clearGraph();
@@ -265,8 +282,10 @@ export function createWorkflowProgress(session: ThreadSession,
     sync();
   }
 
-  trigger.onclick = () => {
+  function open() {
+    if (!session.workspace || !session.selectedTree || session.isRemoved(session.selectedTree)) return;
     if (stream) {
+      if (phase === "failed") stream.refresh(true);
       panel.scrollIntoView({ block: "start" });
       return dismiss.focus({ preventScroll: true });
     }
@@ -276,7 +295,8 @@ export function createWorkflowProgress(session: ThreadSession,
     panel.scrollIntoView({ block: "start" });
     trigger.setAttribute("aria-expanded", "true");
     dismiss.focus({ preventScroll: true });
-  };
+  }
+  trigger.onclick = open;
   reload.onclick = () => stream?.refresh(true);
   dismiss.onclick = () => close(true);
   panel.onkeydown = event => {
@@ -285,5 +305,5 @@ export function createWorkflowProgress(session: ThreadSession,
     event.preventDefault();
     if (!event.repeat) close(true);
   };
-  return { update, close, refresh };
+  return { update, close, refresh, open };
 }

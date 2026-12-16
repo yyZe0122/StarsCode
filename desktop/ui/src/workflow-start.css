@@ -32,8 +32,8 @@
 }
 .workflow-start-body:focus-visible { outline-offset: -2px; }
 .workflow-start :is(p, code) { white-space: pre-wrap; unicode-bidi: plaintext; }
-.workflow-start :is(section, li, .workflow-start-receipt) { margin-top: 0.625rem; }
-.workflow-start :is(li, .workflow-start-target, .workflow-start-receipt) {
+.workflow-start-body :is(section, li, .workflow-start-receipt) { margin-top: 0.625rem; }
+.workflow-start-body :is(li, .workflow-start-target, .workflow-start-receipt) {
   padding: 0.5rem 0.75rem;
   border-radius: 0.5rem;
   background: var(--side);
@@ -45,13 +45,29 @@
 }
 .workflow-start :is(.workflow-start-receipt button, p + p, .workflow-start-warning) { margin-top: 0.375rem; }
 .workflow-start-warning { color: var(--warn); }
+.workflow-start .workflow-start-target { overflow-wrap: anywhere; }
+.workflow-start .workflow-start-target > strong { white-space: pre-wrap; unicode-bidi: plaintext; }
+.workflow-start .workflow-report button:disabled { opacity: 1; cursor: default; }
+.workflow-start .workflow-workspace { margin-bottom: 0.5rem; }
+.workflow-workspace, .workflow-workspace .line {
+  display: flex;
+  gap: 0.375rem;
+  align-items: center;
+  flex-wrap: wrap;
+}
+.workflow-workspace > p:first-child { flex: 1 1 14rem; min-width: 0; }
+.workflow-workspace bdi { display: block; color: var(--muted); overflow-wrap: anywhere; user-select: text; }
+.workflow-workspace > p:empty { display: none; }
+.workflow-workspace > .workflow-start-warning, .workflow-global-confirm { flex-basis: 100%; overflow-wrap: anywhere; }
+.workflow-global-confirm p { margin-block: 0.375rem; }
+.workflow-workspace button { font-size: 0.8125rem; }
 .workflow-start > footer {
   border-top: 1px solid var(--line);
   max-height: 62vh;
   overflow: auto;
 }
 .workflow-start .workflow-model { margin-bottom: 0.375rem; }
-.workflow-start > footer .line { flex-wrap: wrap; }
+.workflow-start > footer > .line { flex-wrap: wrap; }
 .workflow-start > footer .image-pick { font-size: inherit; }
 .workflow-start > footer .image-file { max-width: 100%; }
 .workflow-start textarea {
@@ -67,7 +83,7 @@
   font-weight: 400;
   resize: none;
 }
-.workflow-start > footer p {
+.workflow-start > footer p:not(:where(.choice-menu *)) {
   flex: 1 1 12rem;
   min-width: 0;
   color: var(--muted);
@@ -75,6 +91,6 @@
   overflow: auto;
 }
 @media (max-width: 32rem) {
-  .workflow-start > footer .line p { flex-basis: 100%; order: -1; }
-  .workflow-start > footer .primary { margin-left: auto; }
+  .workflow-start > footer > .line p { flex-basis: 100%; order: -1; }
+  .workflow-start > footer > .line .primary { margin-left: auto; }
 }

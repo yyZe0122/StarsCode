@@ -1,15 +1,20 @@
+import { compareBusinessIds } from "./business-id";
 import { t, locale } from "./i18n";
 import { workflow_get, workflow_preflight, workflows_list } from "./bridge";
 import type { ThreadSession } from "./session";
 import { element } from "./turn";
 import type {
-  BridgeError, Capability, ConnectionState, ProfileScope, WorkflowGetResult, WorkflowRef, WorkflowSummary,
+  BridgeError, Capability, ConnectionState, Negotiated, ProfileScope, WorkflowGetResult, WorkflowRef, WorkflowSummary,
   WorkflowsListParams,
 } from "./types";
 import { workflowDetail, workflowSource } from "./workflow-detail";
 import { diagnosticText, workflowProblem, workflowReport, type WorkflowLocation } from "./workflow-diagnostics";
 import { openWorkflowManagement, type WorkflowAction, type WorkflowCheck } from "./workflow-management";
+import { openWorkflowPresets } from "./workflow-preset-library";
+import type { createWorkflowStart } from "./workflow-start";
 import "./workflows.css";
+
+export type WorkflowTab = "presets" | "mine";
 
 export interface WorkflowSelection {
   readonly workspace: string;
@@ -22,6 +27,7 @@ export interface WorkflowSelection {
 }
 
 interface WorkflowDetailActions {
+  direct: ReturnType<typeof createWorkflowStart>["direct"];
   mount(item: WorkflowSelection, actions: HTMLElement, generation: () => number | undefined, dismiss: () => void): void;
   reset(): void;
 }
@@ -45,20 +51,22 @@ async function read(workspace: string, scope: ProfileScope | undefined, ref: Wor
 }
 
 export function createWorkflows(session: ThreadSession, extra: WorkflowDetailActions, onStarted: () => void) {
-  const entry = byId<HTMLButtonElement>("open-workflows");
-  const settingsEntry = byId<HTMLButtonElement>("settings-workflows");
+  const entry = byId<HTMLButtonElement>("manage-workflows");
   const panel = byId<HTMLElement>("workflows-panel");
   const path = byId("workflows-workspace");
   const context = byId("workflows-context");
-  const close = byId("settings-close");
   const back = byId("workflows-back");
-  const scopes = panel.querySelectorAll<HTMLInputElement>("input[name=workflow-scope]");
+  const mine = byId("workflows-mine");
+  const host = byId("workflow-presets-host");
+  const presetsTab = byId<HTMLButtonElement>("workflows-tab-presets");
+  const mineTab = byId<HTMLButtonElement>("workflows-tab-mine");
+  const advanced = byId<HTMLDetailsElement>("workflows-advanced");
+  const filter = byId<HTMLSelectElement>("workflows-filter");
   const page = byId("workflows-page");
   const list = byId("workflows-list");
   const detail = byId("workflow-detail");
   const refreshButton = byId<HTMLButtonElement>("workflows-refresh");
-  const create = element("button", t("新建", "Create"), "quiet");
-  refreshButton.before(create);
+  const create = byId<HTMLButtonElement>("workflows-create");
   const notice = element("div", "", "line workflow-notice");
   const message = element("p");
   message.setAttribute("role", "status");
@@ -74,38 +82,46 @@ export function createWorkflows(session: ThreadSession, extra: WorkflowDetailAct
   let scope: ProfileScope | undefined;
   let workspace = "";
   let connection: ConnectionState | undefined;
+  let negotiated: Negotiated | undefined;
+  let access = "";
+  let generation = session.generation;
   let selected: WorkflowSelection | undefined;
   let epoch = 0;
   let previewEpoch = 0;
   let editGeneration = 0;
   let management: ReturnType<typeof openWorkflowManagement> | undefined;
+  let presets: ReturnType<typeof openWorkflowPresets> | undefined;
+  let autoSelect = false;
 
   function supports(capability: Capability) {
     const live = session.connection;
-    return live.status === "connected" && live === connection && workspace === session.workspace
+    return live.status === "connected" && live === connection && live.negotiated === negotiated
+      && workspace === session.workspace && generation === session.generation
       && live.negotiated.major === 1 && live.negotiated.minor === 7 && live.negotiated.capabilities.includes(capability);
   }
 
   function controls() {
-    settingsEntry.disabled = entry.disabled = !management && !supports("workflows_read") && !supports("workflows_manage");
-    create.hidden = !scope || !supports("workflows_manage");
-    create.disabled = !!management;
+    entry.disabled = !management && !presets && !supports("workflows_read") && !supports("workflows_manage");
+    presetsTab.disabled = !!management;
+    create.hidden = !supports("workflows_manage");
+    create.disabled = !!management || !!presets && !mine.hidden;
     detail.querySelectorAll<HTMLButtonElement>(".workflow-actions button").forEach(button => {
-      button.disabled = !!management;
+      button.disabled = !!management || !!presets;
     });
   }
 
   function manage(action: WorkflowAction, trigger: HTMLButtonElement, item?: WorkflowSelection, check?: WorkflowCheck) {
-    if (panel.hidden || management || !scope || connection?.status !== "connected" || !supports("workflows_manage")) return;
+    if (panel.hidden || management || presets || connection?.status !== "connected" || !supports("workflows_manage")) return;
     if (action !== "create" && (!item || item !== selected || !item.current() || item.scope !== scope
-        || item.ref.scope !== scope || item.saved.scope !== scope || item.saved.workflow.workflow_id !== item.ref.workflow_id
+        || (scope && item.ref.scope !== scope) || item.saved.scope !== item.ref.scope || item.saved.workflow.workflow_id !== item.ref.workflow_id
         || item.saved.revision !== item.ref.revision)) return;
+    autoSelect = false;
     if (action === "create" && !selected && panel.classList.contains("inspecting")) {
       // Retire an unfinished detail read before it can invalidate the new form.
       reset();
       directory();
     }
-    const layer = scope;
+    const layer = item?.ref.scope ?? "global";
     const original = workspace;
     const opened = epoch;
     // The dialog keeps its own physical layer and ID. A new grant covers
@@ -124,13 +140,13 @@ export function createWorkflows(session: ThreadSession, extra: WorkflowDetailAct
     ++editGeneration;
     detail.querySelector(".workflow-preview")?.replaceChildren();
     management = openWorkflowManagement({
-      panel, session, action, scope, workspace, saved: item?.saved, authorize, check,
+      panel, session, action, scope: layer, workspace, saved: item?.saved, authorize, check,
       suspend(text, focus) {
         message.textContent = text;
         notice.hidden = false;
         if (focus) resume.focus();
       },
-      finish(reload) {
+      finish(reload, targetScope) {
         management = undefined;
         notice.hidden = true;
         controls();
@@ -138,27 +154,24 @@ export function createWorkflows(session: ThreadSession, extra: WorkflowDetailAct
         if (!panel.hidden && workspace === original) {
           if (reload && opened === epoch) refresh();
           else if (opened === epoch) return trigger.focus();
-          else if (reload && !panel.classList.contains("inspecting") && (!scope || layer === scope)) void load();
+          else if (reload && !panel.classList.contains("inspecting") && (!scope || targetScope === scope)) void load();
         }
-        if (!panel.hidden) (refreshButton.disabled ? close : refreshButton).focus();
+        if (!panel.hidden) mineTab.focus();
       },
     });
     controls();
   }
-  create.onclick = () => manage("create", create);
-  resume.onclick = () => management?.resume();
+  resume.onclick = () => {
+    if (presets) showPresets();
+    else management?.resume();
+  };
 
   function actions(item: WorkflowSelection, view: ReturnType<typeof workflowDetail>, check?: WorkflowCheck) {
     if (!supports("workflows_manage")) return;
-    if (!item.scope) {
-      const layer = { global: t("全局", "Global"), workspace: t("工作区", "Workspace"), project: t("项目", "Project") }[item.ref.scope];
-      view.hint.after(element("p", (locale === "zh-CN" ? `切到「${layer}」可编辑或撤下此版本。` : `Switch to “${layer}” to edit or remove this version.`), "workflow-muted"));
-      return;
-    }
     const bar = element("div", "", "line workflow-actions");
     function add(action: WorkflowAction, text: string) {
       const button = element("button", text);
-      button.disabled = !!management;
+      button.disabled = !!management || !!presets;
       button.onclick = () => manage(action, button, item, check);
       bar.append(button);
     }
@@ -176,7 +189,7 @@ export function createWorkflows(session: ThreadSession, extra: WorkflowDetailAct
     selected = undefined;
     const token = ++epoch;
     management?.update();
-    return () => !panel.hidden && token === epoch && supports("workflows_read");
+    return () => !panel.hidden && !mine.hidden && token === epoch && supports("workflows_read");
   }
 
   function unavailable(error: unknown) {
@@ -193,8 +206,8 @@ export function createWorkflows(session: ThreadSession, extra: WorkflowDetailAct
     const { workspace, ref: workflow_ref } = item;
     const { hint, actions, output } = view;
     const unavailable = row.state === "archived" ? t("已归档的群星系统不能预检。", "Archived workflows cannot run preflight.")
-      : row.shadowed_by ? t("此版本已被遮蔽，请从有效列表重选。",
-        "Another version overrides this one. Select it again from the Effective list.")
+      : row.shadowed_by ? t("此版本已被遮蔽，请在高级筛选中选择「当前生效」。",
+        "This version is overridden. Choose Effective workflows in Advanced filters.")
       : !workspace ? t("请先打开项目，再预检有效版本。", "Open a project before running preflight on the effective version.")
       : !supports("workflows_use") ? t("本次连接不支持群星系统预检。", "This connection does not support workflow preflight.") : undefined;
     if (unavailable !== undefined) {
@@ -220,7 +233,7 @@ export function createWorkflows(session: ThreadSession, extra: WorkflowDetailAct
           ack: session.connection.negotiated, params: { workspace, workflow_ref },
           expected_node_ids: saved.workflow.nodes.map(n => n.node_id),
         });
-        if (current()) destination.replaceChildren(workflowReport(result, target => current() && locate(target)));
+        if (current()) destination.replaceChildren(workflowReport(result, saved.workflow, target => current() && locate(target)));
       } catch (error) {
         if (!current()) return;
         const code = (error as BridgeError)?.code;
@@ -240,7 +253,7 @@ export function createWorkflows(session: ThreadSession, extra: WorkflowDetailAct
   }
 
   async function inspect(row: WorkflowSummary, button: HTMLButtonElement, jump: boolean) {
-    if (panel.hidden || !list.contains(button) || !supports("workflows_read")) return;
+    if (panel.hidden || mine.hidden || !list.contains(button) || !supports("workflows_read")) return;
     const current = reset();
     const ref = { scope: row.scope, workflow_id: row.workflow_id, revision: row.revision };
     list.querySelector("[aria-current]")?.removeAttribute("aria-current");
@@ -306,12 +319,10 @@ export function createWorkflows(session: ThreadSession, extra: WorkflowDetailAct
     row?.removeAttribute("aria-current");
     detail.scrollTop = 0;
     context.classList.toggle("warning", scope === "project");
-    context.textContent = !workspace ? t("打开项目后可查看工作区、项目和有效版本，并预检群星系统。",
-      "Open a project to see workspace, project and effective versions and run workflow preflight.")
+    context.textContent = !workspace ? t("当前仅显示全局工作流。打开项目后可预检和运行。", "Only global workflows are shown. Open a project to run preflight or start a workflow.")
       : scope === "project" ? t("项目群星系统可随 Git 分享，请勿包含凭据或宿主配置。覆盖同名活动图只能改显示名、布局或降低预算。",
         "Project workflows can be shared via Git. Omit credentials and host settings. When overriding an active workflow with the same ID, you may only change its display name or layout, or lower its limits.")
-      : !scope && supports("workflows_manage") ? t("切到全局、工作区或项目，可新建或编辑该层的群星系统。",
-        "Switch to Global, Workspace or Project to create or edit workflows in that scope.") : "";
+      : "";
     const help = scope ? t("可查看此层的归档、被遮蔽或失效版本。", "View archived, overridden or invalid versions in this scope.")
       : t("同一 ID 依次取项目、工作区、全局中首个已启用的版本。",
         "For each ID, the first active version wins in this order · Project, Workspace, Global.");
@@ -320,7 +331,7 @@ export function createWorkflows(session: ThreadSession, extra: WorkflowDetailAct
   }
 
   async function load() {
-    if (panel.hidden) return;
+    if (panel.hidden || mine.hidden) return;
     const focused = document.activeElement;
     const returnFocus = list.contains(focused) || detail.contains(focused) || focused === next || focused === prev || focused === back;
     const readable = supports("workflows_read");
@@ -328,7 +339,7 @@ export function createWorkflows(session: ThreadSession, extra: WorkflowDetailAct
     directory();
     controls();
     refreshButton.disabled = !readable;
-    if (!readable) close.focus();
+    if (!readable && !panel.querySelector("dialog[open]")) mineTab.focus();
     else if (returnFocus) refreshButton.focus();
     list.replaceChildren();
     list.scrollTop = 0;
@@ -347,15 +358,22 @@ export function createWorkflows(session: ThreadSession, extra: WorkflowDetailAct
       if (cursors.length) params.after_id = cursors[cursors.length - 1];
       const result = await workflows_list({ params });
       if (!current()) return;
+      if (typeof result.truncated !== "boolean" || !Array.isArray(result.workflows) || (!result.truncated && result.next_after_id !== undefined)
+          || (result.truncated && compareBusinessIds(result.next_after_id, params.after_id ?? "") <= 0)
+          || result.workflows.some(row => (scope ? row.scope !== scope : row.state !== "active" || row.shadowed_by)
+            || !["global", "workspace", "project"].includes(row.scope) || !/^[a-f0-9]{64}$/.test(row.revision))) {
+        throw { code: "protocol_error" };
+      }
       page.textContent = (locale === "zh-CN"
         ? `第 ${cursors.length + 1} 页 · ${result.workflows.length} 项`
         : `Page ${cursors.length + 1} · Items ${result.workflows.length}`);
       list.append(...result.workflows.map(rowItem));
       if (!result.workflows.length) {
+        if (autoSelect && !scope && !cursors.length && !result.truncated && !management) return showPresets();
         list.append(element("li", t("本页没有群星系统。", "No workflows on this page."), "workflow-muted"));
-        detail.replaceChildren(element("h3", t("创建群星系统", "Create workflow")),
-          element("p", t("先在「恒星与行星」准备模板，再到画布连接节点、选择模型，保存后可在项目中预检和启动。",
-            "Prepare templates in Stars and planets, then connect nodes and choose models on the canvas. Save to run preflight and start the workflow in a project."), "workflow-muted"));
+        detail.replaceChildren(element("h3", t("本页没有工作流", "No workflows on this page")),
+          element("p", t("可浏览内置预设，或用高级筛选查找归档和被遮蔽的版本。",
+            "Browse built-in presets or use advanced filters to find archived and overridden versions."), "workflow-muted"));
       }
       if (result.truncated) after = result.next_after_id;
       next.disabled = !result.truncated;
@@ -368,47 +386,133 @@ export function createWorkflows(session: ThreadSession, extra: WorkflowDetailAct
       item.append(workflowProblem(error), retry);
       list.append(item);
     }
+    autoSelect = false;
     prev.disabled = !cursors.length;
   }
 
   function refresh() {
+    autoSelect = false;
     cursors.length = 0;
     void load();
   }
 
-  function begin() {
-    path.textContent = path.title = workspace || t("未打开项目", "No project open");
-    scope = workspace && supports("workflows_read") ? undefined : "global";
-    scopes.forEach(input => {
-      input.disabled = (!workspace && input.value !== "global") || (!supports("workflows_read")
-        && (!input.value || !supports("workflows_manage")));
-      input.checked = input.value === (scope ?? "");
-    });
-    refresh();
+  function selectTab(tab: WorkflowTab) {
+    host.hidden = tab !== "presets";
+    mine.hidden = tab !== "mine";
+    for (const button of [presetsTab, mineTab]) {
+      const active = button === (mine.hidden ? presetsTab : mineTab);
+      button.setAttribute("aria-selected", String(active));
+      button.tabIndex = active ? 0 : -1;
+    }
+    controls();
+  }
+
+  function begin(initial = false) {
+    selectTab("mine");
+    scope = workspace ? undefined : "global";
+    advanced.hidden = !workspace || !supports("workflows_read");
+    advanced.open = false;
+    filter.value = scope ?? "";
+    autoSelect = initial && !management && !presets && !!workspace;
+    cursors.length = 0;
+    void load();
+  }
+
+  function showPresets() {
+    if (panel.hidden || management || presets && !presets.suspended) return;
+    autoSelect = false;
+    reset();
+    scope = undefined;
+    ++editGeneration;
+    panel.classList.remove("inspecting");
+    list.replaceChildren();
+    detail.replaceChildren();
+    context.textContent = "";
+    selectTab("presets");
+    host.scrollTop = 0;
+    if (presets) {
+      notice.hidden = true;
+      return presets.resume();
+    }
+    const instance = openWorkflowPresets(host, session, showMine, () => {
+      if (presets !== instance) return;
+      presets = undefined;
+      notice.hidden = true;
+      begin();
+      mineTab.focus();
+    }, extra, onStarted);
+    presets = instance;
+    presetsTab.focus();
+  }
+
+  function leavePresets() {
+    if (!presets) return true;
+    if (!presets.dismiss()) return false;
+    // A pending write still owns its draft and the shared action slot even
+    // when the catalog closes so the user can reconnect or change projects.
+    if (presets.suspended) {
+      host.hidden = true;
+      message.textContent = t("预设写入待核实。请在原项目恢复读取权限后查看操作。",
+        "Preset write pending verification. View the action in the original project with read access.");
+      notice.hidden = false;
+    } else {
+      presets = undefined;
+      notice.hidden = true;
+    }
+    return true;
+  }
+
+  function showMine() {
+    autoSelect = false;
+    if (panel.hidden || !mine.hidden || !leavePresets()) return;
+    begin();
+    (notice.hidden ? mineTab : resume).focus();
   }
 
   function dismiss() {
+    if (!leavePresets()) return false;
     reset();
     panel.hidden = true;
     list.replaceChildren();
     detail.replaceChildren();
+    controls();
+    return true;
   }
 
-  function open() {
+  function open(tab: WorkflowTab = "mine") {
     panel.hidden = false;
-    begin();
-    (notice.hidden ? panel.querySelector<HTMLInputElement>("input:checked:enabled") ?? close : resume).focus();
+    if (tab === "presets" && !management) return showPresets();
+    begin(true);
+    (notice.hidden ? mineTab : resume).focus();
   }
+  create.onclick = () => {
+    if (panel.hidden || management || !supports("workflows_manage")) return;
+    if (presets) {
+      showMine();
+      if (presets) return;
+    }
+    manage("create", create);
+  };
+  presetsTab.onclick = showPresets;
+  mineTab.onclick = showMine;
+  mine.addEventListener("focusin", () => { autoSelect = false; });
+  mineTab.onkeydown = presetsTab.onkeydown = event => {
+    if (event.isComposing || event.repeat) return;
+    const target = event.key === "Home" ? presetsTab : event.key === "End" ? mineTab
+      : event.key === "ArrowLeft" || event.key === "ArrowRight" ? (mine.hidden ? mineTab : presetsTab) : undefined;
+    if (!target) return;
+    event.preventDefault();
+    target.click();
+  };
   back.onclick = () => {
     reset();
     (directory() ?? refreshButton).focus();
   };
-  scopes.forEach(input => {
-    input.onchange = () => {
-      scope = (input.value || undefined) as ProfileScope | undefined;
-      refresh();
-    };
-  });
+  filter.onchange = () => {
+    if (!workspace || mine.hidden || !supports("workflows_read")) return;
+    scope = (filter.value || undefined) as ProfileScope | undefined;
+    refresh();
+  };
   refreshButton.onclick = refresh;
   prev.onclick = () => {
     cursors.pop();
@@ -430,12 +534,21 @@ export function createWorkflows(session: ThreadSession, extra: WorkflowDetailAct
   };
 
   function update() {
-    if (connection === session.connection && workspace === session.workspace) return;
+    const ack = session.connection.status === "connected" ? session.connection.negotiated : undefined;
+    const rights = ack ? [ack.instance_id, ack.major, ack.minor, ...ack.capabilities].join(" ") : "";
+    if (connection === session.connection && workspace === session.workspace && negotiated === ack
+        && generation === session.generation && access === rights) return;
     connection = session.connection;
+    negotiated = ack;
+    access = rights;
+    generation = session.generation;
     workspace = session.workspace;
+    path.textContent = path.title = workspace || t("未打开项目", "No project open");
     controls();
-    settingsEntry.title = entry.title = connection.status !== "connected" ? t("请先连接本机 Core。", "Connect to the local Core first.")
+    entry.title = connection.status !== "connected" ? t("请先连接本机 Core。", "Connect to the local Core first.")
       : !supports("workflows_read") && !supports("workflows_manage") ? t("本次连接不支持群星系统目录或管理。", "This connection cannot browse or manage workflows.") : t("群星系统模板", "Workflow templates");
+    presets?.update();
+    if (presets && !presets.suspended) return;
     if (!panel.hidden) begin();
     else management?.update();
   }
@@ -443,6 +556,6 @@ export function createWorkflows(session: ThreadSession, extra: WorkflowDetailAct
   return { open, dismiss, update, refresh, get workspace() { return workspace; }, get scope() { return scope; },
     // No saved selection is exposed during management. Even a cancelled edit
     // invalidates a confirmation captured before the editor opened.
-    get editGeneration() { return management ? undefined : editGeneration; },
+    get editGeneration() { return management || presets ? undefined : editGeneration; },
     get selected() { return !management && selected?.current() ? selected : undefined; } };
 }

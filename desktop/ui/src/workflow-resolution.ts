@@ -17,7 +17,7 @@ function checkbox(body: HTMLElement, text: string) {
 
 export function resolutionEditor(view: WorkflowSnapshot) {
   const body = element("div");
-  body.append(element("h3", t("裁决失租轮次", "Resolve lost turn")),
+  body.append(element("h3", t("处理已中断的轮次", "Resolve interrupted turn")),
     element("p", t("请先核对原轮对文件、命令和外部服务的影响。裁决不能证明进程已回收，也不会补记成功或自动续跑。",
       "Check the effects of the original turn on files, commands and external services. Resolving the turn cannot confirm that processes exited. It will neither record success nor resume automatically."), "control-warning"));
   const running = element("ul");

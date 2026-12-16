@@ -64,8 +64,8 @@ function nodeView(node: WorkflowNode, graph: WorkflowV1) {
   }
   if (node.kind !== "human_gate") {
     fields.model = field(list, t("节点模型", "Node model"), node.model ?? (node.kind === "star"
-      ? t("继承模板绑定或主模型", "Inherit the template binding or primary model") : t("继承模板绑定或按用途回退到首次恒星模型",
-        "Inherit the template binding or use the model for this role, falling back to the first star model")));
+      ? t("优先使用模板指定的模型，留空由主模型选择", "Use the template model or let the main model choose")
+      : t("优先使用模板指定的模型，留空由恒星在首次派发时选择", "Use the template model or let the star choose on first dispatch")));
   }
   if (required !== undefined) fields.required = field(list, t("必经阶段", "Required stage"), required ? t("是", "Yes") : t("否", "No"));
   if (max_retries !== undefined) fields.max_retries = field(list, t("重试上限", "Retry limit"), String(max_retries));
@@ -126,7 +126,6 @@ function edgeView(edge: WorkflowEdge) {
 
 function group(label: string, children: HTMLElement[]) {
   const block = element("details", "", "workflow-group");
-  block.open = true;
   block.append(element("summary", label), ...children);
   return block;
 }
@@ -159,6 +158,7 @@ export function workflowDetail(saved: WorkflowGetResult, row: WorkflowSummary) {
   const nodeRows = graph.nodes.map(n => nodeView(n, graph));
   const edgeRows = graph.edges.map(edgeView);
   const nodeList = group((locale === "zh-CN" ? `节点 · ${nodeRows.length}` : `Nodes · ${nodeRows.length}`), nodeRows.map(n => n.body));
+  nodeList.open = true;
   const edgeList = group((locale === "zh-CN" ? `连线 · ${edgeRows.length}` : `Edges · ${edgeRows.length}`), edgeRows.map(e => e.body));
   fields.nodes = nodeList.querySelector("summary")!;
   fields.edges = edgeList.querySelector("summary")!;

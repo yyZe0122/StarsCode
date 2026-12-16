@@ -23,6 +23,8 @@
   border-bottom: 1px solid var(--line);
 }
 .profile-management-body {
+  width: min(100%, 50rem);
+  margin-inline: auto;
   overflow: auto;
   overscroll-behavior: contain;
   scrollbar-width: thin;
@@ -43,6 +45,7 @@
   padding: 0.625rem 0.75rem;
   margin: 0 0.25rem 0.75rem;
   background: var(--side);
+  line-height: 1.65;
   border-radius: 0.5rem;
 }
 .profile-management .profile-editor:disabled :is(input, textarea, select) {

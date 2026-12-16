@@ -1,4 +1,5 @@
 import { t } from "./i18n";
+import type { PromptParams } from "./types";
 export type ProfileId = string;
 export type ProfileRevision = string;
 export type ProfileScope = "global" | "workspace" | "project";
@@ -8,6 +9,7 @@ export type ProfileMode = "plan" | "agent";
 export type ProfileWorktree = "inherit" | "isolated";
 export type ProfilePermission = "file_write" | "mcp" | "shell" | "task";
 export type ProfileModality = "image" | "text" | "video";
+export type WorkflowPresetKey = "quick" | "review" | "fix" | "delivery" | "fullstack" | "docs";
 
 export interface ProfileRef {
   scope: ProfileScope;
@@ -27,9 +29,11 @@ export type ProfilesListParams = ProfileReadTarget & {
 
 export interface ProfileSummary extends ProfileRef {
   display_name: string;
+  kind?: ProfileKind;
   state: ProfileState;
   shadows?: ProfileScope[];
   shadowed_by?: ProfileScope;
+  workflow_preset?: WorkflowPresetKey;
 }
 
 export type ProfilesListResult = { profiles: ProfileSummary[] } & (
@@ -66,6 +70,7 @@ export interface ProfileV1 {
   // The bridge expands omitted modalities to the text default.
   input_modalities: ProfileModality[];
   output_modalities: ProfileModality[];
+  workflow_preset?: WorkflowPresetKey;
 }
 
 type ProfileModels = Pick<ProfileV1, "binding" | "fallbacks">;
@@ -123,7 +128,7 @@ export type ProfileDeleteReceipt = {
 
 export type ProfileWriteReceipt = ProfileSaveReceipt | ProfileDeleteReceipt;
 
-export interface ProfilePreflightParams {
+export interface ProfilePreflightParams extends PromptParams {
   workspace: string;
   ref: ProfileRef;
 }
@@ -182,10 +187,11 @@ export const profileWriteErrorCodes = [
 ] as const;
 export const profileStartErrorCodes = [
   ...profileWriteErrorCodes, "media_not_found", ...blockedReasons,
+  "invalid_shared_context", "context_withdrawn", "handoff_resume_unverified",
   "invalid_handoff", "handoff_unsupported", "handoff_context_overflow", "handoff_delivery_unconfirmed",
   "invalid_input", "invalid_timeout", "unsupported_session", "workspace_mismatch", "run_busy",
-  "session_binding_missing", "session_connection_changed",
-  "engine_error", "deadline_exceeded", "auth_required", "unknown_session",
+  "session_binding_missing", "session_connection_changed", "runtime_directory_error", "official_permission_unavailable",
+  "engine_error", "deadline_exceeded", "auth_required", "unknown_session", "model_route_failed",
 ] as const;
 
 export const profileErrorCodes = [

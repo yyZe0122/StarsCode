@@ -170,12 +170,14 @@ export function createWorkflowControls(session: ThreadSession) {
       const root = session.root;
       return root?.tree_id === tree_id && root.run_id === pending.run_id && root.selection.driver === "native";
     };
-    const editor = pending.kind === "needs_decision" ? decisionEditor(view, pending, native) : resolutionEditor(view);
+    let editId = 0;
+    const editor = pending.kind === "needs_decision" ? decisionEditor(view, pending, native, {
+      ack: panel.ack, current: () => active === panel && authorized(panel) && !form.disabled, generation: () => editId,
+    }) : resolutionEditor(view);
     const check = element("button", t("核对操作", "Review action"));
     const preview = element("div", "", "control-preview");
     preview.setAttribute("role", "status");
     form.append(editor.body, check, preview);
-    let editId = 0;
     function invalidate() {
       editId++;
       preview.replaceChildren();
@@ -215,7 +217,7 @@ export function createWorkflowControls(session: ThreadSession) {
         invalidate();
         check.focus();
       };
-      confirm.onclick = () => {
+      confirm.onclick = async () => {
         if (form.disabled || active !== panel) return;
         if (!current()) {
           invalidate();
@@ -223,6 +225,16 @@ export function createWorkflowControls(session: ThreadSession) {
           return;
         }
         confirm.disabled = true;
+        if ("verifyModel" in editor && "action" in choice && choice.action === "amend" && choice.args.model) {
+          const verified = await editor.verifyModel(current);
+          if (active !== panel || revision !== editId || form.disabled) return;
+          if (!verified || !current()) {
+            invalidate();
+            preview.append(element("p", t("模型、权限或决策条件已变化，或目录不可用。请重新选择并核对。",
+              "Model, permissions or decision changed, or catalog unavailable. Choose and review again."), "control-warning"));
+            return;
+          }
+        }
         void submit(panel, record, params, current).finally(() => {
           if (active === panel) invalidate();
         });

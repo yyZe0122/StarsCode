@@ -5,6 +5,8 @@ import type {
   WorkflowNodePreflight, WorkflowPreflightResult, WorkflowV1,
 } from "./types";
 import { workflowBlockedReasons, workflowErrorCodes } from "./workflow-types";
+import { nodeKinds, uniqueNodes } from "./workflow-edges";
+import { hasTaskSummary } from "./workflow-summary";
 
 export type WorkflowLocation = {
   field?: WorkflowDiagnosticField;
@@ -118,27 +120,83 @@ export function workflowProblem(error: unknown, render?: (d: WorkflowDiagnostic)
 }
 
 const reasons: Record<WorkflowNodePreflight["reason"], string> = {
+  ...workflowBlockedReasons,
   supported: t("支持本节点", "Supported for this node"),
   parent_call_required: t("待实际父调用确认", "Requires verification against the actual parent call"),
+  parent_permission_narrowed: t("允许委派，但恒星收窄了行星权限。角色上限不保证生效，请逐项核对所需权限",
+    "Delegation is possible, but the star limits this planet. Its profile ceiling is not guaranteed. Check each required permission"),
   worktree_check_required: t("待核验独立检出", "Isolated worktree check pending"),
   human_approval_required: t("需人工审批", "Human approval required"),
-  ...workflowBlockedReasons,
+  profile_conflict: t("角色版本已失效或被遮蔽，请核对来源层并重选当前生效的角色版本",
+    "This profile is stale or overridden. Check its scope and reselect the effective version"),
+  tree_depth_limit: t("委派至少需要一层子任务，请检查 chat.task.max_depth", "Delegation needs at least one child level. Check chat.task.max_depth"),
+  tree_node_limit: t("恒星已占一个节点，请检查 chat.task.max_tree_nodes", "The star already uses one node. Check chat.task.max_tree_nodes"),
+  strict_plan_unsupported: t("模型无法强制只读，请核对恒星和行星权限，改选支持只读的模型",
+    "The model cannot enforce read-only access. Check star and planet permissions and choose a model that supports read-only mode"),
+  approval_unavailable: t("审批通道不可用，请检查 Core 审批支持或更换模型", "Approval is unavailable. Check Core approval support or choose another model"),
 };
 
-export function workflowReport(result: WorkflowPreflightResult, locate: (target: WorkflowLocation) => boolean) {
+function preflightField(reason: WorkflowNodePreflight["reason"]): WorkflowDiagnosticField {
+  switch (reason) {
+    case "supported": case "profile_conflict": case "star_task_missing": case "parent_permission_narrowed":
+    case "parent_delegation_blocked": case "permission_unsupported": case "permission_escalation":
+    case "profile_candidates_exhausted": case "unknown_role":
+      return "profile_ref";
+    case "host_tasks_unsupported": case "strict_plan_unsupported": case "approval_unavailable":
+    case "model_unavailable": case "unknown_driver": case "unknown_provider": case "unknown_model":
+    case "invalid_selection": case "binding_mismatch": case "modality_unsupported":
+      return "model";
+    default:
+      return "node_id";
+  }
+}
+
+// Summary delivery is a property of the saved edges, independent of
+// preflight access. Keep the original node objects for the port checks.
+export function missingTaskSummaries(graph: WorkflowV1) {
+  const star = graph.nodes.find(n => n.kind === "star");
+  return star ? graph.nodes.filter(node => node.kind === "planet" && !hasTaskSummary(graph, star, node)) : [];
+}
+
+export function workflowReport(result: WorkflowPreflightResult, graph: WorkflowV1, locate?: (target: WorkflowLocation) => boolean) {
   const report = element("section", "", "workflow-report");
   const basis = result.basis === "running" ? t("新会话已加载", "Configuration loaded for new conversations") : t("新会话预览，启动时重新核对", "Preview for new conversations. Core checks again at launch");
   report.append(element("h3", (locale === "zh-CN" ? `逐节点预检 · ${basis}` : `Node preflight · ${basis}`)));
+  const nodes = uniqueNodes(graph);
+  const missing = missingTaskSummaries(graph);
+  const layer = { global: t("全局", "Global"), workspace: t("工作区", "Workspace"), project: t("项目", "Project") }[result.workflow_ref.scope];
+  if (locate) report.append(element("p", locale === "zh-CN"
+    ? `点结果定位。如需改绑，请在「${layer}」层编辑此图，重选角色版本或模型后保存并重新预检。`
+    : `Select a result to locate it. To change the profile version or model, edit this workflow in “${layer}”, save and run preflight again.`, "workflow-muted"));
+  if (result.nodes.some(row => row.reason === "star_task_missing" || row.reason === "parent_permission_narrowed")) {
+    report.append(element("p", t("在「恒星与行星 → 角色管理」核对权限。Native 只读协调可用 general + plan + Task。explore 始终只读，只补 Task 也不能让行星使用 Shell。若验证需要 Shell，请改绑 general + agent 且有 Task 和 Shell 的恒星。恒星自身也能执行 Shell。",
+      "Check permissions in Stars and planets → Manage roles. For read-only Native coordination use general + plan + Task. If verification needs Shell, adding Task to a read-only star is insufficient. The explore role stays read-only. Choose a general + agent star with Task and Shell. The star can also run shell commands."), "workflow-impact"));
+  }
   const states = { allowed: t("允许", "Allowed"), conditional: t("有条件", "Conditional"), blocked: t("已拒绝", "Blocked") };
   for (const { node_id, driver, state, reason } of result.nodes) {
+    const node = nodes.get(node_id)!;
     const button = element("button", "", "quiet");
+    button.type = "button";
     button.dataset.state = state;
     const explanation = modelHint(reason) || reasons[reason];
-    button.append(element("strong", states[state]), element("code", node_id), element("span", driver ? t("后端 ", "Driver ") + driver : "—"),
+    const label = [nodeKinds[node.kind], node_id, node.profile_ref?.profile_id].filter(Boolean).join(" · ");
+    button.append(element("strong", states[state]), element("code", label), element("span", driver ? t("后端 ", "Driver ") + driver : "—"),
       element("span", locale === "zh-CN" ? `${explanation}（${reason}）` : `${explanation} (${reason})`));
-    button.title = t("定位节点 ", "Locate node ") + node_id;
-    button.onclick = () => locate(reason === "profile_conflict" ? { node_id, field: "profile_ref" } : { node_id });
+    if (locate) {
+      button.title = t("定位节点 ", "Locate node ") + node_id;
+      button.onclick = () => locate({ node_id, field: preflightField(reason) });
+    } else button.disabled = true;
     report.append(button);
+    if (missing.includes(node)) {
+      const hint = element("button", "", "quiet");
+      hint.type = "button";
+      hint.append(element("strong", t("提示", "Note")), element("code", node_id), element("span", "task_summary"),
+        element("span", t("未连接任务摘要。定位此行星，在画布点「补任务摘要」。缺少摘要不阻止启动，补线不会授予权限。",
+          "No task summary is connected. Locate this planet and choose Add task summary on the canvas. This is optional and grants no permissions.")));
+      if (locate) hint.onclick = () => locate({ node_id, field: "edges" });
+      else hint.disabled = true;
+      report.append(hint);
+    }
   }
   return report;
 }

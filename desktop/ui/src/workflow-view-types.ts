@@ -117,6 +117,10 @@ export interface WorkflowEdgeState {
 }
 
 export const workflowResumeRejections = {
+  runtime_directory_error: t("无法使用本机 Codex 运行目录，请检查目录和访问权限",
+    "Cannot use the local Codex runtime directories. Check their location and permissions"),
+  official_permission_unavailable: t("官方程序未确认所选权限，请核对连接的权限模式和官方策略",
+    "The official agent did not confirm the requested permissions. Check the connection’s permission mode and the official policy"),
   session_connection_changed: t("原连接已删除，或服务地址、实际模型、认证范围已变化",
     "The original connection was removed, or the endpoint, actual model or authentication scope changed"),
   config_error: t("配置检查未通过，请核对连接、密钥和已启用的功能",

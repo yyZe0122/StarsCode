@@ -1,16 +1,21 @@
+import { compareBusinessIds } from "./business-id";
 import { t, locale } from "./i18n";
 import { profile_get, profile_preflight, profiles_list } from "./bridge";
+import type { ProfileDraft } from "./profile-editor";
 import { openProfileManagement, type ProfileAction } from "./profile-management";
+import { existingPreset, kindNames, limits, presets } from "./profile-presets";
 import { profileErrorCodes, profileModelLabels, usesProfileCandidates } from "./profile-types";
+import { label, select } from "./provider-editor";
 import type { ThreadSession } from "./session";
 import { element, modelHint } from "./turn";
 import type {
-  BridgeError, Capability, ConnectionState, ProfileMode, ProfilePermission, ProfilePreflightResult, ProfileRef,
-  ProfileScope, ProfileSummary, ProfilesListParams, ProfileV1,
+  BridgeError, Capability, ConnectionState, ProfileKind, ProfileMode, ProfilePermission, ProfilePreflightResult, ProfileRef,
+  ProfileScope, ProfileSummary, ProfilesListParams, ProfilesListResult, ProfileV1,
 } from "./types";
+import { workflowPresets } from "./workflow-presets";
 import "./profiles.css";
 
-const layers = { global: t("全局", "Global"), workspace: t("工作区", "Workspace"), project: t("项目", "Project") };
+export const layers = { global: t("全局", "Global"), workspace: t("工作区", "Workspace"), project: t("项目", "Project") };
 const priority = { global: 0, workspace: 1, project: 2 };
 const modes: Record<ProfileMode, string> = { plan: t("只读 (plan)", "Read-only (plan)"), agent: t("执行 (agent)", "Execute (agent)") };
 const modalities = { text: t("文本", "Text"), image: t("图片", "Image"), video: t("视频", "Video") };
@@ -123,8 +128,8 @@ export function createProfileReader(session: ThreadSession, active: () => boolea
     if (!current()) throw { code: "instance_changed" };
     // Only the covered ID range can establish absence. A physical row can
     // identify a higher winner's scope without disclosing its revision.
-    if (watched && watched.ref.profile_id > (afterId ?? "")
-      && (!page.truncated || watched.ref.profile_id <= page.next_after_id)) {
+    if (watched && compareBusinessIds(watched.ref.profile_id, afterId ?? "") > 0
+      && (!page.truncated || compareBusinessIds(watched.ref.profile_id, page.next_after_id) <= 0)) {
       const { ref } = watched;
       const row = page.profiles.find(item => item.profile_id === ref.profile_id);
       if (!row || row.state === "archived") {
@@ -214,6 +219,31 @@ function source(row: ProfileSummary) {
   return `${layers[row.scope]} · ${state}`;
 }
 
+const originLabel = t("群星预设来源", "Workflow preset");
+const unmarked = t("未标注", "Unmarked");
+
+function presetName(item: ProfileSummary | ProfileV1) {
+  return workflowPresets.find(preset => preset.key === item.workflow_preset)?.name ?? unmarked;
+}
+
+// Filter summaries only. Core can return short pages to fit the frame budget.
+// Look one match ahead, then resume after the last displayed ID.
+export async function profileDirectoryPage(list: (after?: string) => Promise<ProfilesListResult>,
+  filter: string, after?: string): Promise<ProfilesListResult> {
+  if (!filter) return list(after);
+  const profiles: ProfileSummary[] = [];
+  for (;;) {
+    const page = await list(after);
+    for (const row of page.profiles) {
+      if ((row.workflow_preset ?? "unmarked") !== filter) continue;
+      if (profiles.length === 50) return { profiles, truncated: true, next_after_id: profiles.at(-1)!.profile_id };
+      profiles.push(row);
+    }
+    if (!page.truncated) return { profiles, truncated: false };
+    after = page.next_after_id;
+  }
+}
+
 export function effects(mask: number) {
   const names = permissions.filter((_, i) => mask & (1 << i)).map(([, name]) => name);
   return `${mask} · ${names.join(t("、", ", ")) || t("四项全禁", "All four denied")}`;
@@ -232,7 +262,7 @@ function fields(...pairs: [string, string | HTMLElement][]) {
 
 export function profileDescription({ ref, profile }: ProfileDetail) {
   const binding = profile.binding.slot === "default"
-    ? profile.kind === "star" ? t("默认主模型", "Default primary model") : t("默认子任务模型，可回退到父模型", "Default subtask model, with the parent model as fallback")
+    ? profile.kind === "star" ? t("自动分配 · 主模型在首发时选择", "Automatic · Chosen by the main model at launch") : t("自动分配 · 上级模型在首次派发时选择", "Automatic · Chosen by the parent on first dispatch")
     : element("div", profileModelLabels(profile).join("\n"), "profile-models");
   const revision = element("code", ref.revision);
   revision.tabIndex = 0;
@@ -241,6 +271,8 @@ export function profileDescription({ ref, profile }: ProfileDetail) {
   prompt.tabIndex = 0;
   const info = fields(
     [t("来源", "Source"), `${layers[ref.scope]} · ${ref.profile_id}`], [t("版本", "Version"), revision],
+    [originLabel, presetName(profile) + (profile.workflow_preset
+      ? t("（仅为来源声明，请核对当前配置和权限）", " (declared origin only, check current settings and permissions)") : "")],
     [t("种类与职责", "Kind and role"), `${profile.kind === "star" ? t("恒星", "Star") : t("行星", "Planet")} · ${profile.role}`],
     [t("模型绑定", "Model binding"), binding], [t("请求模式", "Requested mode"), modes[profile.mode]], [t("权限上限", "Permission limits"), effects(permissionMask(profile))],
     [t("工作目录", "Working directory"), profile.worktree === "inherit" ? t("继承", "Inherited") : t("独立检出", "Isolated worktree")],
@@ -321,18 +353,32 @@ function byId<T extends HTMLElement = HTMLElement>(id: string) {
 }
 
 export function createProfiles(session: ThreadSession, watchProfile: WatchProfile) {
-  const entry = byId<HTMLButtonElement>("open-profiles");
-  const settingsEntry = byId<HTMLButtonElement>("settings-profiles");
+  const entry = byId<HTMLButtonElement>("manage-profiles");
   const panel = byId<HTMLElement>("profiles-panel");
-  const close = byId<HTMLButtonElement>("settings-close");
+  const close = byId<HTMLButtonElement>("catalog-close");
   const path = byId("profiles-workspace");
   const scopes = panel.querySelectorAll<HTMLInputElement>("input[name=profile-scope]");
   const page = byId("profiles-page");
   const list = byId("profiles-list");
   const detail = byId("profile-detail");
   const refreshButton = byId<HTMLButtonElement>("profiles-refresh");
-  const create = element("button", t("新建", "Create"), "quiet profile-create");
-  refreshButton.before(create);
+  const directory = panel.querySelector<HTMLElement>(".profiles-layout")!;
+  const library = element("section", "", "profile-library");
+  library.id = "profile-library";
+  library.hidden = true;
+  library.tabIndex = -1;
+  const browse = element("button", t("预设库", "Presets"));
+  browse.setAttribute("aria-controls", library.id);
+  panel.querySelector("header")!.append(browse);
+  directory.after(library);
+  const kinds = ["star", "planet"] as const;
+  const create = element("div", "", "line profile-create");
+  create.append(...kinds.map(createButton));
+  const origin = select({ "": t("全部", "All"), unmarked, ...Object.fromEntries(workflowPresets.map(p => [p.key, p.name])) });
+  const filter = label(originLabel, origin);
+  filter.className = "profile-origin";
+  origin.onchange = refresh;
+  refreshButton.after(filter, create);
   const notice = element("div", "", "line profile-notice");
   const message = element("p");
   message.setAttribute("role", "status");
@@ -357,14 +403,10 @@ export function createProfiles(session: ThreadSession, watchProfile: WatchProfil
   function updateEntry() {
     const read = supports(session.connection, "agent_profiles_read");
     const write = supports(session.connection, "agent_profiles_manage");
-    entry.disabled = !read && !write;
+    entry.disabled = !read && !write && !management;
     entry.title = session.connection.status !== "connected" ? t("请先连接本机 Core。", "Connect to the local Core first.")
       : entry.disabled ? t("本次连接不支持管理或查看恒星与行星。", "This connection cannot manage or view stars and planets.") : t("恒星与行星模板", "Star and planet templates");
-    const focused = settingsEntry === document.activeElement;
-    settingsEntry.disabled = entry.disabled && !management;
-    settingsEntry.title = entry.title;
-    byId<HTMLButtonElement>("settings-ceiling").disabled = settingsEntry.disabled;
-    if (focused && settingsEntry.disabled) byId("settings-title").focus();
+    byId<HTMLButtonElement>("settings-ceiling").disabled = entry.disabled;
     byId("settings-profile-state").textContent = management ? t("有待核实的模板操作。", "A template action needs verification.")
       : entry.disabled ? entry.title : !read ? t("仅可新建。", "Create only.") : write ? ""
       : workspace && supports(session.connection, "agent_profiles_use") ? t("可查看和预检。", "View and run preflight.") : t("仅可查看。", "View only.");
@@ -377,7 +419,9 @@ export function createProfiles(session: ThreadSession, watchProfile: WatchProfil
 
   function controls() {
     create.hidden = !canManage();
-    create.disabled = !!management;
+    browse.disabled = !!management;
+    create.querySelectorAll("button").forEach(button => { button.disabled = !!management; });
+    library.querySelectorAll("button").forEach(button => { button.disabled = !!management; });
     detail.querySelectorAll<HTMLButtonElement>(".profile-actions button").forEach(button => {
       button.hidden = !canManage();
       button.disabled = !!management;
@@ -412,7 +456,7 @@ export function createProfiles(session: ThreadSession, watchProfile: WatchProfil
     }
   }
 
-  function manage(action: ProfileAction, trigger: HTMLButtonElement, item?: typeof selected) {
+  function manage(action: ProfileAction, trigger: HTMLButtonElement, item?: typeof selected, draft?: ProfileDraft) {
     if (management || panel.hidden || !scope || !canManage() || connection?.status !== "connected"
       || connection !== session.connection || workspace !== session.workspace) return;
     if (action !== "create" && (!item || item !== selected || !item.current() || item.ref.scope !== scope
@@ -430,6 +474,7 @@ export function createProfiles(session: ThreadSession, watchProfile: WatchProfil
     announce("");
     management = openProfileManagement({
       panel, session, action, scope, workspace, ack: owner.negotiated, item, current, sameDirectory,
+      draft: draft ?? { kind: item!.profile.kind },
       describe: profileDescription, problem: profileProblem,
       suspend(text, focus) {
         announce(text, true);
@@ -456,13 +501,122 @@ export function createProfiles(session: ThreadSession, watchProfile: WatchProfil
           if (reload) refresh();
           else return trigger.focus();
         }
-        if (returnFocus) (refreshButton.disabled ? close : refreshButton).focus();
+        if (returnFocus) (library.hidden ? refreshButton.disabled ? close : refreshButton : browse).focus();
       },
     });
     controls();
   }
 
-  create.onclick = () => manage("create", create);
+  function createButton(kind: ProfileKind) {
+    const button = element("button", kind === "star" ? t("新建恒星", "New star") : t("新建行星", "New planet"), "quiet");
+    button.onclick = event => {
+      if (event.detail <= 1 && button.isConnected) manage("create", button, undefined, { kind });
+    };
+    return button;
+  }
+
+  function showLibrary(open: boolean) {
+    library.hidden = !open;
+    directory.hidden = open;
+    browse.textContent = open ? t("返回目录", "Back to catalog") : t("预设库", "Presets");
+    browse.setAttribute("aria-expanded", String(open));
+    if (!open) library.replaceChildren();
+    else {
+      list.replaceChildren();
+      detail.replaceChildren();
+    }
+  }
+
+  async function loadLibrary() {
+    const token = ++pageEpoch;
+    resetSelection();
+    if (!management) announce("");
+    const current = () => !panel.hidden && !library.hidden && pageEpoch === token;
+    const reader = createProfileReader(session, current, watchProfile(workspace));
+    const heading = element("div", "", "line");
+    const title = element("h3", t("预设库", "Presets"));
+    const reload = element("button", t("刷新", "Refresh"), "quiet");
+    reload.onclick = () => { library.focus(); refresh(); };
+    heading.append(title, reload);
+    const hint = element("p", !scope
+      ? t("选择全局、工作区或项目后可新建。有效列表只显示生效版本。", "Choose Global, Workspace or Project to create a role. Effective shows active versions only.")
+      : !canManage() ? t("当前连接只能浏览。", "This connection is read-only.")
+      : scope === "project" ? t("项目角色可随 Git 分享，仅供手选或群星使用。", "Project roles can be shared via Git and used manually or in workflows.")
+      : t("同名项打开原配置，停用后可恢复。", "Matching roles open their saved settings and can be restored after disabling."), "profile-hint");
+    hint.prepend(t("预设默认关闭，自动分配模型。", "Presets start disabled with automatic models. "));
+    const status = element("p", "", "profile-hint");
+    status.setAttribute("role", "status");
+    const groups = element("div");
+    library.replaceChildren(heading, hint, status, groups);
+    library.scrollTop = 0;
+    const rows: ProfileSummary[] = [];
+    function render() {
+      for (const kind of kinds) {
+        const section = element("section");
+        const heading = element("div", "", "line");
+        heading.append(element("h4", kindNames[kind]));
+        if (canManage()) heading.append(createButton(kind));
+        const grid = element("div", "", "profile-preset-grid");
+        for (const preset of presets.filter(p => p.kind === kind)) {
+          const row = existingPreset(preset, rows);
+          const card = element("article");
+          const action = element("button", "", "quiet");
+          if (row) {
+            card.append(element("strong", preset.name), element("bdi", row.display_name + " · " + row.profile_id),
+              element("span", source(row)));
+            action.textContent = t("查看已有配置", "View saved role");
+            action.onclick = event => {
+              if (event.detail > 1 || !reader.current() || management) return;
+              showLibrary(false);
+              begin(row, false);
+            };
+          } else {
+            card.append(element("strong", preset.name), element("span", preset.prompt),
+              element("span", preset.role + " · " + (preset.permissions.length ? limits(preset.permissions) : t("只读", "Read-only"))));
+            action.textContent = t("启用预设…", "Enable preset…");
+            action.onclick = event => {
+              if (event.detail <= 1 && current()) manage("create", action, undefined, { kind, preset });
+            };
+          }
+          if (row || canManage()) card.append(action);
+          grid.append(card);
+        }
+        section.append(heading, grid);
+        groups.append(section);
+      }
+      controls();
+    }
+    if (!reader.current()) {
+      status.textContent = canManage() ? t("无法读取已有角色。仅可按新 ID 创建，冲突时不会覆盖。", "Saved roles are not readable. Only unused IDs can be created. Conflicts never overwrite a file.") : entry.title;
+      render();
+      return;
+    }
+    status.textContent = t("正在核对本层角色…", "Checking roles in this scope…");
+    try {
+      // Summaries only. A name or an archived file on a later page must
+      // still be treated as existing. Read its body only on explicit open.
+      let after: string | undefined;
+      do {
+        const result = await reader.list(scope, after);
+        if (!reader.current()) return;
+        rows.push(...result.profiles);
+        after = result.next_after_id;
+      } while (after);
+      status.textContent = "";
+      render();
+    } catch (error) {
+      if (reader.current()) {
+        status.className = "profile-error";
+        status.textContent = profileProblem(error);
+      }
+    }
+  }
+  browse.onclick = () => {
+    if (management) return;
+    showLibrary(library.hidden);
+    refresh();
+    if (!library.hidden) library.focus();
+  };
   resume.onclick = () => management?.resume();
 
   function actions(item: NonNullable<typeof selected>) {
@@ -480,8 +634,8 @@ export function createProfiles(session: ThreadSession, watchProfile: WatchProfil
       bar.append(button);
     }
     add("save", t("编辑", "Edit"));
-    if (item.profile.state === "active") add("archive", t("归档…", "Archive…"));
-    else add("restore", t("恢复…", "Restore…"));
+    if (item.profile.state === "active") add("archive", t("停用并归档…", "Disable and archive…"));
+    else add("restore", t("恢复启用…", "Reactivate…"));
     add("delete", t("永久删除…", "Delete permanently…"));
     return bar;
   }
@@ -492,7 +646,7 @@ export function createProfiles(session: ThreadSession, watchProfile: WatchProfil
     return ++epoch;
   }
 
-  async function inspect(row: ProfileSummary, button: HTMLButtonElement) {
+  async function inspect(row: ProfileSummary, button: HTMLButtonElement, edit = false) {
     if (panel.hidden || !list.contains(button)) return;
     if (!management) announce("");
     const token = resetSelection(row);
@@ -505,9 +659,12 @@ export function createProfiles(session: ThreadSession, watchProfile: WatchProfil
     try {
       const item = await reader.get(row, scope);
       if (!reader.current()) return;
+      if (item.profile.state !== row.state || row.kind && item.profile.kind !== row.kind ||
+        item.profile.workflow_preset !== row.workflow_preset) throw { code: "profile_conflict" };
       selected = { ...item, workspace, current: reader.current };
       detail.replaceChildren(element("h3", item.profile.display_name, "profile-name"),
         element("p", source(row), "profile-hint"), actions(selected), preview(row, reader, refresh), profileDescription(item));
+      if (edit && document.activeElement === detail) manage("save", button, selected);
     } catch (error) {
       if (reader.current()) detail.replaceChildren(element("p", profileProblem(error), "profile-error"));
     }
@@ -517,7 +674,8 @@ export function createProfiles(session: ThreadSession, watchProfile: WatchProfil
     const item = element("li");
     const button = element("button", "", "quiet");
     button.append(element("span", row.display_name), element("code", row.profile_id),
-      element("span", source(row)), element("code", row.revision.slice(0, 12)));
+      element("span", source(row)), element("span", originLabel + " · " + presetName(row), "profile-preset"),
+      element("code", row.revision.slice(0, 12)));
     button.title = `${row.profile_id}\n${row.revision}`;
     button.value = row.profile_id;
     if (inspected && sameProfile(row, inspected)) button.setAttribute("aria-current", "true");
@@ -537,6 +695,7 @@ export function createProfiles(session: ThreadSession, watchProfile: WatchProfil
     }
     prev.disabled = next.disabled = true;
     refreshButton.disabled = !readable;
+    origin.disabled = !readable;
     controls();
     list.replaceChildren();
     list.scrollTop = detail.scrollTop = 0;
@@ -567,7 +726,7 @@ export function createProfiles(session: ThreadSession, watchProfile: WatchProfil
     }
     page.textContent = t("正在读取…", "Loading…");
     try {
-      const result = await reader.list(scope, cursors[index]);
+      const result = await profileDirectoryPage(after => reader.list(scope, after), origin.value, cursors[index]);
       if (!reader.current()) return;
       cursors.length = index + 1;
       if (result.truncated) cursors.push(result.next_after_id);
@@ -580,7 +739,7 @@ export function createProfiles(session: ThreadSession, watchProfile: WatchProfil
       if (focusId) (listedButton(focusId) ?? refreshButton).focus({ preventScroll: true });
       // A truncated page cannot prove that a row pushed past its end is gone.
       if (inspected && !list.querySelector("[aria-current]")
-        && (!result.truncated || inspected.profile_id <= result.next_after_id)) {
+        && (!result.truncated || compareBusinessIds(inspected.profile_id, result.next_after_id) <= 0)) {
         resetSelection();
         if (detail.contains(focused)) detail.focus({ preventScroll: true });
         detail.replaceChildren(element("p", profileProblem({ code: "profile_conflict" }), "profile-error"));
@@ -589,7 +748,8 @@ export function createProfiles(session: ThreadSession, watchProfile: WatchProfil
         ? `第 ${index + 1} 页 · ${result.profiles.length} 项`
         : `Page ${index + 1} · Items ${result.profiles.length}`);
       if (!result.profiles.length) detail.replaceChildren(
-        element("h3", t("本页还没有恒星或行星", "No stars or planets on this page")),
+        element("h3", origin.value ? t("没有符合此来源的角色", "No roles match this preset filter")
+          : t("本页还没有恒星或行星", "No stars or planets on this page")),
         element("p", t("恒星可以发起对话、分派任务，行星负责执行子任务。",
           "Stars start conversations and delegate tasks. Planets carry out subtasks."), "profile-hint"),
         element("p", hint, "profile-hint"));
@@ -610,34 +770,48 @@ export function createProfiles(session: ThreadSession, watchProfile: WatchProfil
   }
 
   function refresh() {
-    void load(0);
+    if (library.hidden) void load(0);
+    else void loadLibrary();
   }
 
-  function begin() {
-    if (entry.disabled) close.focus();
+  function begin(target?: ProfileScope | ProfileSummary, edit = true) {
+    origin.value = "";
+    if (entry.disabled && !panel.querySelector("dialog[open]")) close.focus();
     path.textContent = path.title = workspace || t("未打开项目", "No project open");
-    scope = workspace && supports(session.connection, "agent_profiles_read") ? undefined : "global";
+    scope = typeof target === "object" ? target.scope : target ?? (workspace && supports(session.connection, "agent_profiles_read") ? undefined : "global");
     scopes.forEach(input => {
       input.disabled = entry.disabled || (!workspace && input.value !== "global")
         || (!input.value && !supports(session.connection, "agent_profiles_read"));
       input.checked = input.value === (scope ?? "");
     });
-    refresh();
+    if (typeof target === "object") {
+      // An exact physical read is independent of directory page boundaries.
+      // Never fall through to a different revision or the effective winner.
+      pageEpoch++;
+      resetPage(0, true, "");
+      page.textContent = t("当前角色", "Selected role");
+      const item = rowButton(target);
+      list.append(item);
+      void inspect(target, item.querySelector("button")!, edit);
+    } else refresh();
   }
 
   function dismiss() {
     pageEpoch++;
     resetSelection();
     panel.hidden = true;
+    showLibrary(false);
     list.replaceChildren();
     detail.replaceChildren();
   }
 
-  function open() {
+  function open(target?: ProfileScope | ProfileSummary) {
     panel.hidden = false;
-    begin();
+    showLibrary(!management && typeof target === "string");
+    begin(management ? undefined : target);
     if (management) resume.focus();
-    else panel.querySelector<HTMLInputElement>("input:checked")!.focus();
+    else if (typeof target === "string") library.focus();
+    else if (!target) (panel.querySelector<HTMLInputElement>("input:checked:enabled") ?? close).focus();
   }
   scopes.forEach(input => {
     input.onchange = () => {

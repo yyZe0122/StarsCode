@@ -1,13 +1,14 @@
+import { businessIdHint, validBusinessId } from "./business-id";
 import { t } from "./i18n";
 import type {
   ProfileScope, WorkflowDiagnosticField, WorkflowNode, WorkflowPort, WorkflowV1,
 } from "./types";
 import { validNodeModel } from "./workflow-types";
+import type { WorkflowPick } from "./workflow-model-choice";
 
 export type PortDirection = "inputs" | "outputs";
 export type PortTarget = { direction: PortDirection; port: WorkflowPort };
 
-export const workflowId = /^[a-z][a-z0-9_-]{0,63}$/;
 const priority = { global: 0, workspace: 1, project: 2 };
 
 // Keep row identity throughout an edit. An ID in a physical declaration may
@@ -68,9 +69,6 @@ export interface WorkflowDraftIssue {
   terminal?: number;
 }
 
-const idHint = t("须以小写字母开头，只含小写字母、数字、下划线和连字符，最多 64 位。",
-  "must start with a lowercase letter and contain only lowercase letters, digits, underscores and hyphens (up to 64 characters).");
-
 function inRange(value: number, min: number, max: number) {
   return Number.isInteger(value) && value >= min && value <= max;
 }
@@ -78,7 +76,7 @@ function inRange(value: number, min: number, max: number) {
 // Only local form constraints. Core checks the complete graph, effective
 // budgets, project overrides and active profiles on save.
 function validate(graph: WorkflowV1, scope: ProfileScope): WorkflowDraftIssue | undefined {
-  if (!workflowId.test(graph.workflow_id)) return { field: "workflow_id", message: t("群星系统 ID ", "Workflow ID ") + idHint };
+  if (!validBusinessId(graph.workflow_id)) return { field: "workflow_id", message: t("群星系统 ID · ", "Workflow ID · ") + businessIdHint };
   if (!/\P{White_Space}/u.test(graph.display_name)) return { field: "display_name", message: t("请填写显示名。", "Enter a display name.") };
   const { limits, nodes, terminal_ids, edges } = graph;
   if (!inRange(limits.default_node_retries, 0, 8)) return { field: "default_node_retries", message: t("默认重试须为 0–8 的整数。", "Default retries must be an integer from 0 to 8.") };
@@ -91,15 +89,15 @@ function validate(graph: WorkflowV1, scope: ProfileScope): WorkflowDraftIssue | 
   const ids = new Set<string>();
   for (const node of nodes) {
     const { node_id, kind, profile_ref: ref, max_retries } = node;
-    if (!workflowId.test(node_id)) return { node, field: "node_id", message: t("节点 ID ", "Node ID ") + idHint };
+    if (!validBusinessId(node_id)) return { node, field: "node_id", message: t("节点 ID · ", "Node ID · ") + businessIdHint };
     if (ids.has(node_id)) return { node, field: "node_id", message: t("节点 ID 重复，改名不会转移同名引用。",
       "Duplicate node ID. Renaming this node will leave references to the shared ID unchanged.") };
     ids.add(node_id);
     if (!validNodeModel(node)) return { node, field: "model",
-      message: kind === "human_gate" ? t("人工门不能指定模型。", "Human gates cannot specify a model.") : t("请使用完整的 实例/模型 引用，或恢复继承。", "Enter a full instance/model reference or restore inheritance.") };
+      message: kind === "human_gate" ? t("人工门不能指定模型。", "Human gates cannot specify a model.") : t("请使用完整的 实例/模型 引用，或清除节点模型。", "Enter a full instance/model reference or clear the node model.") };
     if (kind === "human_gate") {
       if (ref) return { node, field: "profile_ref", message: t("人工门不能绑定模板。", "Human gates cannot have a template.") };
-    } else if (!ref || !workflowId.test(ref.profile_id) || !/^[0-9a-f]{64}$/.test(ref.revision)
+    } else if (!ref || !validBusinessId(ref.profile_id) || !/^[0-9a-f]{64}$/.test(ref.revision)
         || !(priority[ref.scope] <= priority[scope])) {
       return { node, field: "profile_ref", message: t("请选择本层或更低层的同类模板。", "Choose a template of the same kind in this scope or a lower one.") };
     }
@@ -116,10 +114,10 @@ function validate(graph: WorkflowV1, scope: ProfileScope): WorkflowDraftIssue | 
       }
       const seen = new Set<string>();
       for (const port of ports) {
-        if (!workflowId.test(port.port_id)) return { node, port, field: "port_id", message: t("端口 ID ", "Port ID ") + idHint };
+        if (!validBusinessId(port.port_id)) return { node, port, field: "port_id", message: t("端口 ID · ", "Port ID · ") + businessIdHint };
         if (seen.has(port.port_id)) return { node, port, field: "port_id", message: t("同方向端口 ID 重复，改名不会转移同名引用。",
           "Duplicate port ID in this direction. Renaming this port will leave references to the shared ID unchanged.") };
-        if (!workflowId.test(port.type_id)) return { node, port, field: "type_id", message: t("类型 ID ", "Type ID ") + idHint };
+        if (!validBusinessId(port.type_id)) return { node, port, field: "type_id", message: t("类型 ID · ", "Type ID · ") + businessIdHint };
         seen.add(port.port_id);
       }
     }
@@ -135,7 +133,11 @@ function validate(graph: WorkflowV1, scope: ProfileScope): WorkflowDraftIssue | 
     seen.add(id);
   }
   if (edges.length < 1 || edges.length > 256) return { field: "edges", message: t("请设置 1–256 条连线。", "Add between 1 and 256 edges.") };
+  return checkWorkflowSize(graph);
+}
 
+export function checkWorkflowSize(graph: WorkflowV1): WorkflowDraftIssue | undefined {
+  const { nodes, limits } = graph;
   // Include defaults and Go's string escaping in the normalized size, without
   // changing inherited retry limits in the draft or the submitted declaration.
   const normalized = nodes.map(n => ({
@@ -156,7 +158,7 @@ export function terminalChoices(graph: WorkflowV1) {
   const choices = new Set<string>();
   for (const { node_id, kind } of graph.nodes) {
     if (ids.has(node_id)) choices.delete(node_id);
-    else if (kind !== "star" && workflowId.test(node_id)) choices.add(node_id);
+    else if (kind !== "star" && validBusinessId(node_id)) choices.add(node_id);
     ids.add(node_id);
   }
   for (const edge of graph.edges) {
@@ -175,12 +177,32 @@ export function createWorkflowDraft(scope: ProfileScope, saved?: WorkflowV1) {
   };
   const original = JSON.stringify(graph);
   const fixedId = saved?.workflow_id;
+  const picks = new WeakMap<WorkflowNode, WorkflowPick>();
+  function model(node: WorkflowNode): WorkflowPick | undefined {
+    if (node.model === undefined) return;
+    const pick = picks.get(node);
+    return pick?.model === node.model ? pick : { model: node.model };
+  }
+  function setModel(node: WorkflowNode, value: WorkflowPick | undefined) {
+    if (value) {
+      picks.set(node, value);
+      node.model = value.model;
+    } else {
+      picks.delete(node);
+      delete node.model;
+    }
+  }
   const listeners = new Set<() => void>();
   let generation = 0;
   let closed = false;
   function changed() {
     generation++;
     listeners.forEach(listener => listener());
+  }
+  function setScope(next: ProfileScope) {
+    if (closed || saved || next === scope) return;
+    scope = next;
+    changed();
   }
   function onChange(listener: () => void) {
     listeners.add(listener);
@@ -205,7 +227,7 @@ export function createWorkflowDraft(scope: ProfileScope, saved?: WorkflowV1) {
     listeners.clear();
   }
   return {
-    graph, scope, creating: !saved, changed, onChange, check, read, close,
+    graph, get scope() { return scope; }, setScope, creating: !saved, changed, onChange, check, read, close, model, setModel,
     generation: () => generation, dirty: () => JSON.stringify(graph) !== original,
     current: (version: number) => !closed && generation === version,
   };

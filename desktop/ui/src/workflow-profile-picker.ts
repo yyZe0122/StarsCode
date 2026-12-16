@@ -1,3 +1,4 @@
+import { compareBusinessIds } from "./business-id";
 import { t, locale } from "./i18n";
 import { createProfileReader, profileDescription, profileProblem, sameProfile } from "./profiles";
 import { profileUsesAntigravity } from "./profile-types";
@@ -12,7 +13,7 @@ const scopes: ProfileScope[] = ["project", "workspace", "global"];
 type Declaration = Pick<ProfileV1, "kind" | "binding" | "fallbacks" | "input_modalities" | "output_modalities">;
 
 function key(ref: ProfileRef) {
-  return [ref.scope, ref.profile_id, ref.revision].join("/");
+  return JSON.stringify([ref.scope, ref.profile_id, ref.revision]);
 }
 
 function mismatch(node: WorkflowNode, profile: Declaration) {
@@ -26,19 +27,22 @@ function mismatch(node: WorkflowNode, profile: Declaration) {
 
 // An ID is safe to expose only after every participating layer has covered
 // it. A truncated physical page can be short, even when another layer is full.
-async function directory(reader: ReturnType<typeof createProfileReader>, ceiling: ProfileScope, after?: string) {
+export async function workflowProfilePage(reader: ReturnType<typeof createProfileReader>, ceiling: ProfileScope, after?: string) {
   const winners = new Map<string, ProfileSummary>();
+  const occupied: string[] = [];
   let next: string | undefined;
   for (const scope of scopes.slice(scopes.indexOf(ceiling))) {
     const page = await reader.list(scope, after);
-    if (page.truncated && (!next || page.next_after_id < next)) next = page.next_after_id;
+    if (page.truncated && compareBusinessIds(page.next_after_id, after ?? "") <= 0) throw { code: "protocol_error" };
+    if (page.truncated && (!next || compareBusinessIds(page.next_after_id, next) < 0)) next = page.next_after_id;
     for (const row of page.profiles) {
+      occupied.push(row.profile_id);
       if (row.state === "active" && !winners.has(row.profile_id)) winners.set(row.profile_id, row);
     }
   }
-  const ids = Array.from(winners.keys()).filter(id => !next || id <= next).sort();
+  const ids = Array.from(winners.keys()).filter(id => !next || compareBusinessIds(id, next) <= 0).sort(compareBusinessIds);
   if (ids.length > 50) next = ids[49];
-  return { rows: ids.slice(0, 50).map(id => winners.get(id)!), next };
+  return { rows: ids.slice(0, 50).map(id => winners.get(id)!), next, occupied };
 }
 
 export function createWorkflowProfilePicker(session: ThreadSession) {
@@ -132,7 +136,7 @@ export function createWorkflowProfilePicker(session: ThreadSession) {
           choose.disabled = true;
           status.textContent = t("正在复核各层活动版本…", "Rechecking active versions across scopes…");
           try {
-            const page = await directory(reader, scope, cursors[index]);
+            const page = await workflowProfilePage(reader, scope, cursors[index]);
             if (!reader.current()) return;
             if (!page.rows.some(r => sameProfile(ref, r))) throw { code: "profile_conflict" };
             cancel();
@@ -160,7 +164,7 @@ export function createWorkflowProfilePicker(session: ThreadSession) {
         "Choose a template to see details. For each ID, only the highest-priority active version in this scope or below is listed.");
       status.textContent = t("按节点种类及已声明的端口模态核对。", "Check the node kind and declared port modalities.");
       try {
-        const page = await directory(reader, scope, cursors[index]);
+        const page = await workflowProfilePage(reader, scope, cursors[index]);
         if (!reader.current()) return;
         cursors.length = index + 1;
         if (page.next) cursors.push(page.next);

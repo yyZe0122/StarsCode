@@ -1,8 +1,10 @@
+import { compareBusinessIds } from "./business-id";
 import { t } from "./i18n";
 import { element } from "./turn";
 import type { WorkflowEdge, WorkflowLayout, WorkflowNode, WorkflowV1 } from "./types";
 import type { WorkflowDraft } from "./workflow-draft";
 import { edgeKinds, nodeKinds, uniqueNodes } from "./workflow-edges";
+import { hasTaskSummary, summaryLabel } from "./workflow-summary";
 
 const width = 136;
 const height = 76;
@@ -22,7 +24,7 @@ function arrange(graph: WorkflowV1) {
     for (;;) {
       const row = Math.floor(slot / columns);
       const column = slot++ % columns;
-      const x = (row % 2 ? columns - 1 - column : column) * (width + 92);
+      const x = (row % 2 ? columns - 1 - column : column) * (width + 120);
       const y = row * (height + 88);
       if (Array.from(positions.values()).some(p => Math.abs(p.x - x) < width + 12 && Math.abs(p.y - y) < height + 12)) continue;
       positions.set(node, { x, y });
@@ -39,34 +41,47 @@ function svg<K extends keyof SVGElementTagNameMap>(name: K, attributes: Record<s
 }
 
 // Clip the curve to each card and orient the arrow along its final tangent.
-function connection(a: WorkflowLayout, b: WorkflowLayout, bend: number, text: string) {
-  const dx = b.x - a.x;
-  const dy = b.y - a.y;
-  const distance = Math.hypot(dx, dy);
-  const cx = a.x + dx / 2 - bend * dy / distance;
-  const cy = a.y + dy / 2 + bend * dx / distance;
-  function border(point: WorkflowLayout) {
-    const x = cx - point.x;
-    const y = cy - point.y;
-    const scale = Math.min((width / 2 + 3) / Math.abs(x), (height / 2 + 3) / Math.abs(y));
-    return { x: point.x + x * scale, y: point.y + y * scale };
-  }
-  const start = border(a);
-  const end = border(b);
-  const angle = Math.atan2(end.y - cy, end.x - cx) * 180 / Math.PI;
-  const d = "M " + start.x + " " + start.y + " Q " + cx + " " + cy + " " + end.x + " " + end.y;
+function connection(text: string) {
   const group = svg("g");
-  const label = svg("text", { x: (start.x + 2 * cx + end.x) / 4, y: (start.y + 2 * cy + end.y) / 4 });
+  const wire = svg("path", { class: "workflow-wire" });
+  const hit = svg("path", { class: "workflow-wire-hit" });
+  const arrow = svg("path", { d: "M0 0 L-10 -5 L-10 5 Z" });
+  const label = svg("text");
   label.textContent = text;
-  group.append(svg("path", { d, class: "workflow-wire" }), svg("path", { d, class: "workflow-wire-hit" }),
-    svg("path", { d: "M0 0 L-10 -5 L-10 5 Z", transform: "translate(" + end.x + " " + end.y + ") rotate(" + angle + ")" }), label);
-  return group;
+  group.append(wire, hit, arrow, label);
+  function place(a: WorkflowLayout, b: WorkflowLayout, bend: number) {
+    const dx = b.x - a.x;
+    const dy = b.y - a.y;
+    const distance = Math.hypot(dx, dy);
+    group.style.display = distance ? "" : "none";
+    if (!distance) return;
+    const cx = a.x + dx / 2 - bend * dy / distance;
+    const cy = a.y + dy / 2 + bend * dx / distance;
+    function border(point: WorkflowLayout) {
+      const x = cx - point.x;
+      const y = cy - point.y;
+      const scale = Math.min((width / 2 + 3) / Math.abs(x), (height / 2 + 3) / Math.abs(y));
+      return { x: point.x + x * scale, y: point.y + y * scale };
+    }
+    const start = border(a);
+    const end = border(b);
+    const angle = Math.atan2(end.y - cy, end.x - cx) * 180 / Math.PI;
+    const d = "M " + start.x + " " + start.y + " Q " + cx + " " + cy + " " + end.x + " " + end.y;
+    wire.setAttribute("d", d);
+    hit.setAttribute("d", d);
+    arrow.setAttribute("transform", "translate(" + end.x + " " + end.y + ") rotate(" + angle + ")");
+    label.setAttribute("x", String((start.x + 2 * cx + end.x) / 4));
+    label.setAttribute("y", String((start.y + 2 * cy + end.y) / 4));
+  }
+  return { group, place };
 }
 
 interface CanvasOptions {
   current(): boolean;
   connecting(): boolean;
   select(node: WorkflowNode): void;
+  connect(node: WorkflowNode, pointer?: MouseEvent): void;
+  preview(node: WorkflowNode): void;
   edit(edge: WorkflowEdge): void;
 }
 
@@ -75,13 +90,16 @@ export function createWorkflowCanvas(draft: WorkflowDraft, options: CanvasOption
   const viewport = element("div", "", "workflow-canvas");
   viewport.tabIndex = 0;
   viewport.setAttribute("role", "region");
-  viewport.setAttribute("aria-label", t("群星系统画布。选中节点后拖动或按方向键移动，按住 Shift 微调。",
-    "Workflow canvas. Select a node, then drag it or use the arrow keys to move it. Hold Shift for smaller steps."));
+  viewport.setAttribute("aria-label", t("群星系统画布。右键或 Shift+F10 开始连线。拖动或按方向键移动，按住 Shift 微调。",
+    "Workflow canvas. Right-click or press Shift+F10 to connect. Drag or use arrow keys to move. Hold Shift for smaller steps."));
   const board = element("div", "", "workflow-board");
   const lines = svg("svg", { "aria-hidden": "true" });
   const empty = element("p", t("在节点属性中添加恒星和行星，再用连线指定委派与依赖。",
     "Add a star and planets in Node properties, then connect them to define delegation and dependencies."), "workflow-canvas-empty");
-  board.append(lines);
+  const rubber = svg("path", { class: "workflow-wire-preview" });
+  const overlay = svg("svg", { "aria-hidden": "true", class: "workflow-canvas-overlay" });
+  overlay.append(rubber);
+  board.append(lines, overlay);
   viewport.append(empty, board);
   const cards = new Map<WorkflowNode, HTMLButtonElement>();
   let positions = arrange(graph);
@@ -96,6 +114,21 @@ export function createWorkflowCanvas(draft: WorkflowDraft, options: CanvasOption
     return { x: x + origin.x, y: y + origin.y };
   }
 
+  const redraw = new Map<WorkflowNode, (() => void)[]>();
+
+  function preview(source?: WorkflowNode, point?: WorkflowLayout) {
+    if (!source || !point) {
+      rubber.removeAttribute("d");
+      return;
+    }
+    const a = position(source);
+    const dx = point.x - a.x;
+    const dy = point.y - a.y;
+    const bend = Math.max(40, Math.abs(dx) / 2) * (dx < 0 ? -1 : 1);
+    rubber.setAttribute("d", "M " + a.x + " " + a.y + " C " + (a.x + bend) + " " + a.y
+      + " " + (point.x - bend) + " " + (a.y + dy) + " " + point.x + " " + point.y);
+  }
+
   function draw() {
     const nodes = uniqueNodes(graph);
     const edges = graph.edges.filter(e => e !== replacing);
@@ -104,23 +137,35 @@ export function createWorkflowCanvas(draft: WorkflowDraft, options: CanvasOption
     for (const edge of edges) {
       const { from, to } = edge;
       if (from === to || !nodes.has(from) || !nodes.has(to)) continue;
-      const key = from < to ? from + "/" + to : to + "/" + from;
+      const key = JSON.stringify(compareBusinessIds(from, to) < 0 ? [from, to] : [to, from]);
       if (!groups.has(key)) groups.set(key, []);
       groups.get(key)!.push(edge);
     }
     lines.replaceChildren();
+    redraw.clear();
+    for (const node of nodes.values()) redraw.set(node, []);
     let active: SVGGElement | undefined;
     for (const group of groups.values()) {
-      group.forEach((edge, i) => {
-        const a = position(nodes.get(edge.from)!);
-        const b = position(nodes.get(edge.to)!);
-        if (a.x === b.x && a.y === b.y) return;
-        const offset = (i - (group.length - 1) / 2) * Math.min(44, 140 / group.length);
+      const delegate = group.find(e => e.kind === "delegate" && graph.edges.includes(e));
+      const summary = delegate && group.find(e => e.kind === "artifact" && e.from === delegate.from && e.to === delegate.to
+        && e.input_port === "task_summary" && graph.edges.includes(e));
+      const merged = delegate && summary && hasTaskSummary(graph, nodes.get(delegate.from)!, nodes.get(delegate.to)!);
+      const visible = merged ? group.filter(e => e !== summary) : group;
+      visible.forEach((edge, i) => {
+        const from = nodes.get(edge.from)!;
+        const to = nodes.get(edge.to)!;
+        const offset = (i - (visible.length - 1) / 2) * Math.min(44, 140 / visible.length);
+        const bend = compareBusinessIds(edge.from, edge.to) < 0 ? offset : -offset;
+        const pair = merged && edge === delegate;
         const index = graph.edges.indexOf(edge);
-        const text = edgeKinds[edge.kind] + (index < 0 ? "" : " " + (index + 1));
-        const path = connection(a, b, edge.from < edge.to ? offset : -offset, text);
-        path.dataset.kind = edge.kind;
-        if (edge === highlighted) {
+        const text = pair ? summaryLabel : edgeKinds[edge.kind] + (index < 0 ? "" : " " + (index + 1));
+        const { group: path, place } = connection(text);
+        const refresh = () => place(position(from), position(to), bend);
+        refresh();
+        redraw.get(from)!.push(refresh);
+        redraw.get(to)!.push(refresh);
+        path.dataset.kind = pair ? "summary" : edge.kind;
+        if (edge === highlighted || pair && summary === highlighted) {
           active = path;
           path.classList.add("selected");
         }
@@ -165,10 +210,22 @@ export function createWorkflowCanvas(draft: WorkflowDraft, options: CanvasOption
       }
       reveal(node);
     }
+    card.setAttribute("aria-keyshortcuts", "Shift+F10");
+    card.oncontextmenu = event => {
+      event.preventDefault();
+      if (!options.current() || cancelDrag) return;
+      options.connect(node, event);
+    };
+    card.onfocus = () => options.preview(node);
     card.onclick = event => {
-      if (options.current() && (!dragged || event.detail === 0)) options.select(node);
+      if (event.detail <= 1 && options.current() && (!dragged || event.detail === 0)) options.select(node);
     };
     card.onkeydown = event => {
+      if (!event.isComposing && (event.key === "ContextMenu" || event.shiftKey && event.key === "F10")) {
+        event.preventDefault();
+        if (!event.repeat && options.current() && !cancelDrag) options.connect(node);
+        return;
+      }
       if (event.key === "Escape" && cancelDrag) {
         event.preventDefault();
         cancelDrag();
@@ -191,33 +248,52 @@ export function createWorkflowCanvas(draft: WorkflowDraft, options: CanvasOption
       const start = positions.get(node)!;
       const { pointerId, clientX, clientY } = event;
       const { scrollLeft, scrollTop } = viewport;
+      const generation = draft.generation();
+      const current = () => draft.current(generation) && options.current() && !options.connecting();
+      let frame = 0;
       card.setPointerCapture(pointerId);
-      card.onpointermove = move => {
-        if (move.pointerId !== pointerId || !options.current()) return;
+      function paint() {
+        place(node, card);
+        redraw.get(node)?.forEach(refresh => refresh());
+      }
+      function moveToPointer(move: PointerEvent) {
         const dx = move.clientX - clientX + viewport.scrollLeft - scrollLeft;
         const dy = move.clientY - clientY + viewport.scrollTop - scrollTop;
         if (!dragged && Math.hypot(dx, dy) < 4) return;
         dragged = true;
         positions.set(node, { x: clamp(start.x + dx), y: clamp(start.y + dy) });
-        place(node, card);
-        draw();
+      }
+      card.onpointermove = move => {
+        if (move.pointerId !== pointerId) return;
+        if (!current()) return finish(false);
+        moveToPointer(move);
+        if (!dragged || frame) return;
+        frame = requestAnimationFrame(() => {
+          frame = 0;
+          if (current()) paint();
+          else finish(false);
+        });
       };
       function finish(commit: boolean) {
+        if (frame) cancelAnimationFrame(frame);
         cancelDrag = undefined;
-        card.onpointermove = card.onpointerup = card.onlostpointercapture = null;
+        card.onpointermove = card.onpointerup = card.onpointercancel = card.onlostpointercapture = null;
         if (card.hasPointerCapture(pointerId)) card.releasePointerCapture(pointerId);
         const next = positions.get(node)!;
-        if (commit && dragged && options.current() && (next.x !== start.x || next.y !== start.y)) {
+        if (commit && dragged && current() && (next.x !== start.x || next.y !== start.y)) {
           moveTo(next);
         } else if (dragged) {
           positions.set(node, start);
-          place(node, card);
-          draw();
+          paint();
         }
       }
       cancelDrag = () => finish(false);
-      card.onpointerup = up => { if (up.pointerId === pointerId) finish(true); };
-      card.onlostpointercapture = () => finish(false);
+      card.onpointerup = up => {
+        if (up.pointerId !== pointerId) return;
+        moveToPointer(up);
+        finish(true);
+      };
+      card.onpointercancel = card.onlostpointercapture = () => finish(false);
     };
     return card;
   }
@@ -273,5 +349,5 @@ export function createWorkflowCanvas(draft: WorkflowDraft, options: CanvasOption
     reveal(node);
   }
 
-  return { viewport, update, reveal, focus, highlight, close: () => cancelDrag?.() };
+  return { viewport, board, cards, position, preview, update, reveal, focus, highlight, cancelDrag: () => cancelDrag?.() };
 }

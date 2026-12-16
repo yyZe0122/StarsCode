@@ -1,4 +1,4 @@
-import type { CoreId, Sequence, WorkflowId } from "./types";
+import type { CoreId, PromptParams, Sequence, WorkflowId } from "./types";
 
 interface WorkflowControlTarget {
   workspace: string;
@@ -28,7 +28,7 @@ export type WorkflowDecision =
   | { action: "redirect"; args: WorkflowRedirect }
   | { action: "amend"; args: WorkflowAmendment };
 
-export type WorkflowDecideParams = WorkflowControlTarget & WorkflowDecision;
+export type WorkflowDecideParams = WorkflowControlTarget & WorkflowDecision & PromptParams;
 
 export interface WorkflowResolveRunParams extends WorkflowControlTarget {
   run_id: CoreId;

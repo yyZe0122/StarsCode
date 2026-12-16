@@ -1,3 +1,5 @@
+import { setupBusinessIdInput, validBusinessId } from "./business-id";
+import { createChoice } from "./choice";
 import { t } from "./i18n";
 import { input, label, select } from "./provider-editor";
 import type { ThreadSession } from "./session";
@@ -11,6 +13,7 @@ import {
   type WorkflowDraft, type WorkflowDraftIssue,
 } from "./workflow-draft";
 import { createWorkflowModelPicker } from "./workflow-model-picker";
+import { attemptChoices, nextWorkflowId } from "./workflow-fields";
 import "./workflow-node-editor.css";
 
 const layers = { global: t("全局", "Global"), workspace: t("工作区", "Workspace"), project: t("项目", "Project") };
@@ -58,9 +61,7 @@ function group(title: string) {
 function identifier(value: string) {
   const field = input(value);
   field.required = true;
-  field.pattern = "[a-z][a-z0-9_\\-]{0,63}";
-  field.title = t("小写字母开头，只含小写字母、数字、下划线和连字符，最多 64 位",
-    "Start with a lowercase letter. Use up to 64 lowercase letters, digits, underscores or hyphens");
+  setupBusinessIdInput(field);
   return field;
 }
 
@@ -69,8 +70,10 @@ function retries(value: number | undefined, inherit = false) {
   const field = element("select");
   if (inherit) field.add(new Option(t("沿用默认值", "Use default"), ""));
   for (let i = 0; i <= 8; i++) field.add(new Option(String(i), String(i)));
-  if (value !== undefined && !(value >= 0 && value <= 8)) {
-    field.add(new Option(String(value) + t("（超出范围）", " (out of range)"), String(value)));
+  if (value !== undefined && !(Number.isInteger(value) && value >= 0 && value <= 8)) {
+    const invalid = new Option(String(value) + t("（超出范围）", " (out of range)"), String(value));
+    invalid.disabled = true;
+    field.add(invalid);
   }
   field.value = String(value ?? "");
   return field;
@@ -86,7 +89,7 @@ function updateOptions(field: HTMLSelectElement, labels: string[]) {
 }
 
 export function createWorkflowNodeEditor(draft: WorkflowDraft, options: WorkflowNodeEditorOptions) {
-  const { graph, scope, changed } = draft;
+  const { graph, changed } = draft;
   const fields = element("fieldset", "", "workflow-node-editor");
   const heading = element("legend");
   const issue = button("", () => {
@@ -95,15 +98,18 @@ export function createWorkflowNodeEditor(draft: WorkflowDraft, options: Workflow
   });
   issue.className = "quiet workflow-edit-issue";
   fields.append(heading, issue);
-  if (scope === "project") fields.append(element("p",
+  const shared = element("p",
     t("项目群星系统可随 Git 分享，请勿填写凭据或宿主配置。覆盖同名活动图只能改显示名、布局或降低预算。",
-      "Project workflows can be shared via Git. Omit credentials and host settings. When overriding an active workflow with the same ID, you may only change its display name or layout, or lower its limits."), "workflow-edit-note"));
+      "Project workflows can be shared via Git. Omit credentials and host settings. When overriding an active workflow with the same ID, you may only change its display name or layout, or lower its limits."), "workflow-edit-note");
+  shared.setAttribute("role", "status");
 
-  const header = group(t("群星系统与预算", "Workflow and limits"));
+  const header = group(t("模板信息", "Template details"));
+  const budget = group(t("尝试与返工上限", "Attempt and rework limits"));
   header.open = draft.creating;
   const id = identifier(graph.workflow_id);
   id.readOnly = !draft.creating;
-  id.oninput = () => { graph.workflow_id = id.value; changed(); };
+  let followName = draft.creating;
+  id.oninput = () => { followName = false; graph.workflow_id = id.value; changed(); };
   const name = element("textarea");
   name.rows = 1;
   name.autocomplete = "off";
@@ -115,21 +121,22 @@ export function createWorkflowNodeEditor(draft: WorkflowDraft, options: Workflow
   name.oninput = () => {
     // Textareas normalize CRLF even when the original name is unchanged.
     graph.display_name = name.value === shownName ? originalName : name.value;
+    if (followName) graph.workflow_id = id.value = validBusinessId(name.value) ? name.value : "";
     changed();
   };
   const limits = graph.limits;
   const defaults = retries(limits.default_node_retries);
   const reworks = retries(limits.max_reworks_per_edge);
   const total = input(String(limits.max_total_attempts));
-  total.type = "number";
   total.required = true;
-  total.min = "1";
-  total.max = "1024";
   defaults.oninput = () => { limits.default_node_retries = Number(defaults.value); changed(); };
   reworks.oninput = () => { limits.max_reworks_per_edge = Number(reworks.value); changed(); };
   total.oninput = () => { limits.max_total_attempts = total.valueAsNumber; changed(); };
-  header.append(row(label(id.readOnly ? t("群星系统 ID · 只读", "Workflow ID · read-only") : t("群星系统 ID", "Workflow ID"), id), label(t("显示名", "Display name"), name)),
+  header.append(row(label(t("显示名", "Display name"), name),
+    label(id.readOnly ? t("群星系统 ID · 只读", "Workflow ID · read-only") : t("群星系统 ID · 默认同名", "Workflow ID · defaults to name"), id)));
+  budget.append(
     row(label(t("默认重试", "Default retries"), defaults), label(t("单边返工上限", "Rework limit per edge"), reworks), label(t("总尝试上限", "Total attempt limit"), total)),
+    attemptChoices(total, 1),
     element("p", t("总尝试为 1–1024，至少覆盖恒星一次、各终点及其前置中的每颗行星各一次。",
       "Set 1–1,024 attempts. Allow at least one for the star and one for each planet that is a terminal or a prerequisite of a terminal.")));
 
@@ -155,7 +162,20 @@ export function createWorkflowNodeEditor(draft: WorkflowDraft, options: Workflow
   const properties = element("div", "", "workflow-edit-properties");
   const nodes = element("div", "", "workflow-edit-actions");
   nodes.append(addStar, addPlanet, addGate);
-  fields.append(header, terminalGroup, nodes, label(t("编辑节点", "Edit node"), picker), properties);
+  fields.append(header);
+  if (draft.creating && options.session.workspace) {
+    const advanced = group(t("高级选项", "Advanced options"));
+    const scope = select(layers);
+    scope.value = draft.scope;
+    scope.onchange = () => {
+      if (available()) draft.setScope(scope.value as ProfileScope);
+      scope.value = draft.scope;
+    };
+    advanced.append(label(t("保存范围", "Save in"), scope),
+      element("p", t("切换范围将保留草稿，重新核对已绑定的角色。", "Changing scope keeps the draft and rechecks bound roles.")));
+    fields.append(advanced);
+  }
+  fields.append(shared, budget, terminalGroup, nodes, label(t("编辑节点", "Edit node"), picker), properties);
   const graphFields: Fields = {
     workflow: name, workflow_id: id, display_name: name, schema_version: heading, state: heading, nodes: picker,
     terminal_ids: terminals, limits: defaults, default_node_retries: defaults, max_reworks_per_edge: reworks,
@@ -235,13 +255,31 @@ export function createWorkflowNodeEditor(draft: WorkflowDraft, options: Workflow
     return field;
   }
 
+  function portTypes(node: WorkflowNode, direction: PortDirection) {
+    const pairs = new Map<string, WorkflowPort>();
+    const opposite = direction === "inputs" ? "outputs" : "inputs";
+    // Suggest a compatible endpoint on another node first.
+    for (const side of [opposite, direction] as const) {
+      for (const owner of graph.nodes) {
+        if (owner === node && side === opposite) continue;
+        for (const p of owner[side] ?? []) {
+          if (validBusinessId(p.type_id)) pairs.set(JSON.stringify([p.type_id, p.modality]), p);
+        }
+      }
+    }
+    for (const p of node[opposite] ?? []) {
+      if (validBusinessId(p.type_id)) pairs.set(JSON.stringify([p.type_id, p.modality]), p);
+    }
+    return pairs;
+  }
+
   function ports(node: WorkflowNode, direction: PortDirection) {
     const allowed = direction === "inputs" ? node.kind !== "star" : node.kind !== "human_gate";
     const items = node[direction] ?? [];
     if (!allowed && !items.length) return;
     const title = directions[direction] + t("端口", " port");
-    const group = element("fieldset");
-    const legend = element("legend", title + " · " + items.length);
+    const group = element("details");
+    const legend = element("summary", title + " · " + items.length);
     group.append(legend);
     nodeFields[direction] = legend;
     nodeFields.ports ??= legend;
@@ -255,17 +293,60 @@ export function createWorkflowNodeEditor(draft: WorkflowDraft, options: Workflow
       const type = identifier(port.type_id);
       const modality = select(modalities);
       modality.value = port.modality;
-      type.oninput = () => { port.type_id = type.value; changed(); };
-      modality.oninput = () => { port.modality = modality.value as WorkflowPort["modality"]; changed(); };
-      portFields.set(port, { port_id: id, type_id: type, modality });
+      const custom = label(t("自定义类型 ID", "Custom type ID"), type);
+      custom.hidden = validBusinessId(port.type_id);
+      const types = createChoice({
+        label: t("选择或新建类型", "Choose or create a type"),
+        value: () => validBusinessId(port.type_id) ? JSON.stringify([port.type_id, port.modality]) : "",
+        items: () => Array.from(portTypes(node, direction), ([value, p]) => ({
+          value, label: p.type_id, detail: modalities[p.modality],
+        })),
+        current: () => available() && selected === node && properties.contains(type),
+        onPick(value) {
+          const match = portTypes(node, direction).get(value)!;
+          port.type_id = type.value = match.type_id;
+          port.modality = match.modality;
+          modality.value = match.modality;
+          custom.hidden = true;
+          changed();
+        },
+        onOpen: ({ search }) => setupBusinessIdInput(search),
+        createLabel: t("自定义类型…", "Custom type…"),
+        onCreate(query) {
+          custom.hidden = false;
+          if (query) {
+            type.value = query;
+            type.dispatchEvent(new Event("input"));
+          }
+          type.focus();
+          type.select();
+        },
+      });
+      type.oninput = () => { port.type_id = type.value; types.refresh(); changed(); };
+      modality.oninput = () => { port.modality = modality.value as WorkflowPort["modality"]; types.refresh(); changed(); };
+      portFields.set(port, { port_id: id, type_id: types.trigger, modality });
       const removePort = button(t("移除端口…", "Remove port…"), () => remove(node, target));
       removePort.setAttribute("aria-label", (direction === "inputs"
         ? t("移除输入端口 #", "Remove input port #") : t("移除输出端口 #", "Remove output port #")) + (index + 1));
-      group.append(row(label("#" + (index + 1) + t(" 端口 ID", " Port ID"), id), label(t("类型 ID", "Type ID"), type), label(t("模态", "Modality"), modality), removePort));
+      const typeField = element("div", t("类型 ID", "Type ID"), "workflow-port-type");
+      typeField.append(types.root);
+      group.append(row(label("#" + (index + 1) + t(" 端口 ID", " Port ID"), id),
+        typeField, label(t("模态", "Modality"), modality), removePort), custom);
     }
     if (allowed) {
       const add = button(direction === "inputs" ? t("添加输入端口", "Add input port") : t("添加输出端口", "Add output port"), () => {
-        const port: WorkflowPort = { port_id: "", type_id: "", modality: "text" };
+        const incoming = direction === "inputs";
+        const reserved = items.map(p => p.port_id);
+        for (const edge of graph.edges) {
+          if ((incoming ? edge.to : edge.from) !== node.node_id) continue;
+          const ref = incoming ? edge.input_port : edge.output_port;
+          if (ref) reserved.push(ref);
+        }
+        const match = portTypes(node, direction).values().next().value;
+        const port: WorkflowPort = {
+          port_id: nextWorkflowId(incoming ? "input" : "output", reserved),
+          type_id: match?.type_id ?? "text", modality: match?.modality ?? "text",
+        };
         (node[direction] ??= []).push(port);
         renderNode();
         changed();
@@ -274,7 +355,20 @@ export function createWorkflowNodeEditor(draft: WorkflowDraft, options: Workflow
       group.append(add);
       if (!items.length) nodeFields[direction] = add;
     }
-    properties.append(group);
+    portGroups.append(group);
+  }
+
+  const portGroups = element("div", "", "workflow-port-groups");
+  function refreshPorts(node: WorkflowNode) {
+    const expanded = Array.from(portGroups.children, group => (group as HTMLDetailsElement).open);
+    portGroups.replaceChildren();
+    portFields.clear();
+    delete nodeFields.inputs;
+    delete nodeFields.outputs;
+    delete nodeFields.ports;
+    ports(node, "inputs");
+    ports(node, "outputs");
+    Array.from(portGroups.children).forEach((group, i) => { (group as HTMLDetailsElement).open = !!expanded[i]; });
   }
 
   function role(node: WorkflowNode) {
@@ -299,7 +393,7 @@ export function createWorkflowNodeEditor(draft: WorkflowDraft, options: Workflow
           && properties.contains(pick) && available();
         if (!current()) return;
         options.pickProfile!({
-          scope, node: structuredClone(node), trigger: pick, current,
+          scope: draft.scope, node: structuredClone(node), trigger: pick, current,
           choose({ scope, profile_id, revision }) {
             if (!current()) return false;
             node.profile_ref = { scope, profile_id, revision };
@@ -368,11 +462,10 @@ export function createWorkflowNodeEditor(draft: WorkflowDraft, options: Workflow
     role(node);
     if (node.kind !== "human_gate") {
       const picker: ReturnType<typeof createWorkflowModelPicker> = createWorkflowModelPicker(options.session, {
-        view: "saved", node, value: () => node.model,
+        view: "saved", node, value: () => draft.model(node), generation: draft.generation,
         current: () => available() && selected === node && picker === modelPicker,
         change(value) {
-          if (value === undefined) delete node.model;
-          else node.model = value;
+          draft.setModel(node, value);
           kind.disabled = !!node.profile_ref || node.model !== undefined;
           kindHint.hidden = !kind.disabled;
           changed();
@@ -409,8 +502,9 @@ export function createWorkflowNodeEditor(draft: WorkflowDraft, options: Workflow
     } else if (node.max_retries !== undefined) {
       removeAttribute(node, "max_retries", t("仅行星可设重试上限", "Only planets can have a retry limit"));
     }
-    ports(node, "inputs");
-    ports(node, "outputs");
+    portGroups.replaceChildren();
+    refreshPorts(node);
+    properties.append(portGroups);
   }
 
   function removeAttribute(node: WorkflowNode, key: "required" | "max_retries", hint: string) {
@@ -425,7 +519,8 @@ export function createWorkflowNodeEditor(draft: WorkflowDraft, options: Workflow
   }
 
   function addNode(kind: WorkflowNodeKind) {
-    const node = { kind, node_id: "" };
+    const reserved = [...graph.nodes.map(n => n.node_id), ...graph.terminal_ids, ...graph.edges.flatMap(e => [e.from, e.to])];
+    const node = { kind, node_id: nextWorkflowId(kind, reserved) };
     graph.nodes.push(node);
     selected = node;
     renderNode();
@@ -439,7 +534,8 @@ export function createWorkflowNodeEditor(draft: WorkflowDraft, options: Workflow
   function update() {
     dismiss();
     const state = draft.creating ? t("新建", "Create") : graph.state === "active" ? t("已启用", "Active") : t("已归档", "Archived");
-    heading.textContent = layers[scope] + t("群星系统 · ", " workflow · ") + state + t(" · 格式 v1", " · Format v1") + (draft.creating || draft.dirty() ? t(" · 未保存", " · Unsaved") : "");
+    shared.hidden = draft.scope !== "project";
+    heading.textContent = layers[draft.scope] + t("群星系统 · ", " workflow · ") + state + t(" · 格式 v1", " · Format v1") + (draft.creating || draft.dirty() ? t(" · 未保存", " · Unsaved") : "");
     const problem = draft.check();
     issue.hidden = !problem;
     issue.textContent = problem ? (problem.node ? t("节点 #", "Node #") + (graph.nodes.indexOf(problem.node) + 1) + " · " : "") + problem.message : "";
@@ -462,6 +558,10 @@ export function createWorkflowNodeEditor(draft: WorkflowDraft, options: Workflow
     removeTerminal.disabled = terminals.length === 0;
     terminalGroup.querySelector("summary")!.textContent = t("终点 · ", "Terminals · ") + terminals.length;
     if (!selected) return;
+    // A quick connection can add/remove ports without changing the
+    // selection. Keep the model picker and its current read intact.
+    const ports = [...selected.inputs ?? [], ...selected.outputs ?? []];
+    if (portFields.size !== ports.length || ports.some(port => !portFields.has(port))) refreshPorts(selected);
     const kind = nodeFields.kind as HTMLSelectElement;
     kind.options[0].disabled = selected.kind !== "star" && hasStar;
     const terminal = nodeFields.terminal_ids as HTMLButtonElement;
@@ -546,7 +646,7 @@ export function createWorkflowNodeEditor(draft: WorkflowDraft, options: Workflow
     fields.replaceChildren();
   }
   return {
-    fields, focus: () => focus(draft.creating ? id : name), focusNode, locate, close,
+    fields, focus: () => focus(name), focusNode, locate, close,
     refreshModel: () => void modelPicker?.refresh(),
     get selected() { return selected; },
     read: () => available() ? draft.read(show) : undefined,

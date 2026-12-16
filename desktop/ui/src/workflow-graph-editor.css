@@ -27,6 +27,11 @@
   background: var(--tint);
 }
 .workflow-graph-toolbar button:last-child { margin-left: auto; }
+.workflow-graph-toolbar .workflow-summary-repair {
+  color: var(--warn);
+  border-color: var(--warn);
+  background: var(--note);
+}
 .workflow-graph-editor .workflow-graph-problem {
   justify-content: start;
   max-height: 3.5rem;
@@ -50,12 +55,15 @@
 /* The shared issue button above the canvas also works with the panel closed. */
 .workflow-graph-content .workflow-node-editor > .workflow-edit-issue { display: none; }
 .workflow-graph-drawing {
+  position: relative;
   display: grid;
   grid-template-rows: minmax(0, 1fr) auto;
   min-width: 0;
   min-height: 0;
 }
 .workflow-graph-hint {
+  max-height: 4rem;
+  overflow: auto;
   padding: 0.375rem 0.625rem;
   border-top: 1px solid var(--line);
   color: var(--muted);
@@ -89,6 +97,13 @@
   isolation: isolate;
 }
 .workflow-board > svg { position: absolute; inset: 0; width: 100%; height: 100%; }
+.workflow-canvas-overlay { pointer-events: none; }
+.workflow-wire-preview {
+  fill: none;
+  stroke: var(--accent);
+  stroke-width: 3;
+  stroke-linecap: round;
+}
 .workflow-board g { cursor: pointer; color: var(--muted); fill: currentColor; }
 .workflow-wire, .workflow-wire-hit {
   fill: none;
@@ -98,6 +113,8 @@
 .workflow-wire-hit { stroke: transparent; stroke-width: 14; }
 .workflow-board [data-kind="delegate"] .workflow-wire { stroke-dasharray: 3 4; }
 .workflow-board [data-kind="artifact"] .workflow-wire { stroke-width: 3; }
+.workflow-board [data-kind="summary"] .workflow-wire { stroke-width: 3; }
+.workflow-board [data-kind="summary"] text { font-size: 11px; }
 .workflow-board [data-kind="rework"] .workflow-wire { stroke-dasharray: 10 4; }
 .workflow-board text {
   font-size: 12px;
@@ -141,6 +158,57 @@
 html:lang(en) .workflow-card.link-source span:first-child::before { content: "Source · "; }
 html:lang(en) .workflow-card.link-target span:first-child::before { content: "Target · "; }
 .workflow-card:focus { z-index: 2; }
+.workflow-canvas.connecting .workflow-board g { pointer-events: none; }
+.workflow-canvas.connecting { cursor: crosshair; }
+.workflow-canvas.connecting .workflow-card:not(.link-target, .link-source) {
+  cursor: not-allowed;
+  border-color: var(--line);
+  color: var(--muted);
+  background: var(--surface);
+  box-shadow: none;
+}
+.workflow-canvas.connecting .link-source { cursor: crosshair; }
+.workflow-canvas.connecting .link-target {
+  cursor: pointer;
+  background: var(--surface);
+  border-style: dashed;
+  box-shadow: none;
+}
+.workflow-canvas.connecting .link-target.link-hover {
+  background: var(--tint);
+  border-style: solid;
+  box-shadow: inset 0 0 0 1px var(--accent);
+}
+.workflow-connect-menu {
+  position: absolute;
+  z-index: 3;
+  width: min(18rem, 100% - 8px);
+  max-height: min(18rem, 100% - 8px);
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 0.375rem;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 0.625rem;
+  box-shadow: 0 6px 20px #10101824;
+}
+.workflow-connect-menu button {
+  width: 100%;
+  text-align: left;
+  justify-content: start;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  border-color: transparent;
+}
+.workflow-connect-menu button:last-child { color: var(--muted); }
+@media (prefers-reduced-motion: no-preference) {
+  .workflow-card, .workflow-connect-menu button {
+    transition: background-color 140ms cubic-bezier(.2,0,0,1), border-color 140ms cubic-bezier(.2,0,0,1);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .workflow-card, .workflow-connect-menu button { transition: none; }
+}
 .workflow-graph-editor :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .workflow-graph-editor .workflow-canvas:focus-visible { outline-offset: -2px; }
 .workflow-links { padding: 0.625rem; }

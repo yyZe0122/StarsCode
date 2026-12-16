@@ -1,9 +1,12 @@
 import { t, locale } from "./i18n";
 import { profile_archive, profile_delete, profile_get, profile_save, type WriteGuard } from "./bridge";
-import { catalogModel } from "./model-candidates";
-import { createProfileEditor } from "./profile-editor";
+import { verifyProfile } from "./profile-bindings";
+import { createProfileEditor, type ProfileDraft } from "./profile-editor";
+import { automaticHint } from "./profile-models";
+import { kindNames, limits } from "./profile-presets";
 import { profileModelLabels, profileUsesAntigravity, usesProfileCandidates } from "./profile-types";
 import type { ProfileDetail } from "./profiles";
+import { canManageRoles, showRoleCheck } from "./role-choice";
 import type { ThreadSession } from "./session";
 import { element } from "./turn";
 import type {
@@ -11,7 +14,7 @@ import type {
 } from "./types";
 import "./profile-management.css";
 
-const labels = { create: t("新建", "Create"), save: t("保存", "Save"), archive: t("归档", "Archive"), restore: t("恢复", "Restore"), delete: t("永久删除", "Delete permanently") };
+const labels = { create: t("新建", "Create"), save: t("保存", "Save"), archive: t("停用并归档", "Disable and archive"), restore: t("恢复启用", "Reactivate"), delete: t("永久删除", "Delete permanently") };
 const layers = { global: t("全局", "Global"), workspace: t("工作区", "Workspace"), project: t("项目", "Project") };
 export type ProfileAction = keyof typeof labels;
 
@@ -22,6 +25,7 @@ interface Management extends WriteGuard {
   workspace: string;
   scope: ProfileScope;
   item: ProfileDetail | undefined;
+  draft: ProfileDraft;
   sameDirectory: () => boolean;
   onWritten: (receipt: ProfileWriteReceipt) => void;
   describe: (item: ProfileDetail) => HTMLElement;
@@ -77,6 +81,8 @@ export function openProfileManagement(options: Management) {
   status.tabIndex = -1;
   status.setAttribute("role", "status");
   const comparison = element("section", "", "profile-comparison");
+  const roleCheck = element("section", "", "profile-write-status");
+  roleCheck.hidden = true;
   const buttons = element("div", "", "line profile-management-buttons");
   dialog.append(heading, body, buttons);
   panel.append(dialog);
@@ -86,8 +92,8 @@ export function openProfileManagement(options: Management) {
   const available = () => !closed && dialog.open && options.current() && ack.instance_id === instance
     && session.connection.status === "connected" && session.connection.negotiated === ack
     && ack.capabilities.includes("agent_profiles_manage");
-  const editor = action === "create" || action === "save"
-    ? createProfileEditor(scope, item?.profile, { ack, current: available }) : undefined;
+  const editor = action === "create" || action === "save" || action === "restore"
+    ? createProfileEditor(scope, item?.profile, options.draft, action === "restore", { ack, current: available }) : undefined;
   // Disabled textareas cannot be traversed or scrolled with the keyboard.
   // Keep the controls intact and expose their full text during comparison.
   const texts = Array.from(editor?.fields.querySelectorAll("textarea") ?? [], field => {
@@ -99,6 +105,7 @@ export function openProfileManagement(options: Management) {
   });
   const generation = () => editor?.generation() ?? 0;
   let revision = item?.ref.revision ?? "absent";
+  let base = item?.profile;
   let id = item?.ref.profile_id ?? "";
   let confirmed: { version: number; profile: ProfileV1 | undefined } | undefined;
   let writing = false;
@@ -109,7 +116,7 @@ export function openProfileManagement(options: Management) {
   let discard = false;
   let message = "";
 
-  body.append(identity, warning, status, comparison, models);
+  body.append(identity, warning, status, roleCheck, comparison, models);
   if (editor) body.append(editor.fields);
   else body.append(element("p", item!.profile.display_name, "profile-name"), describe(item!));
 
@@ -127,13 +134,14 @@ export function openProfileManagement(options: Management) {
   };
 
   function render() {
-    const name = labels[action];
+    const name = action === "create" && confirmed?.profile?.state === "active" ? t("新建并启用", "Create and enable") : labels[action];
     const locked = !available();
     const pending = writing || review === "unknown" && !latest;
     heading.textContent = discard ? t("放弃未保存的模板草稿？", "Discard the unsaved template?") : review ? t("核对模板版本", "Check template version")
       : saved ? t("模板操作已完成", "Template update complete") : confirmed ? (locale === "zh-CN" ? `确认${name}模板？` : `Confirm template action · ${name}`) : (locale === "zh-CN"
-        ? `${layers[scope]}模板 · ${action === "save" ? "编辑" : name}`
-        : `${layers[scope]} template · ${action === "save" ? "Edit" : name}`);
+        ? `${action === "save" ? "编辑" : name}${kindNames[options.draft.kind]} · ${layers[scope]}`
+        : `${action === "save" ? "Edit" : name} ${kindNames[options.draft.kind]} · ${layers[scope]}`);
+    identity.hidden = !!editor && !confirmed && !review && !locked;
     identity.replaceChildren(element("dt", t("工作区", "Workspace")), element("dd", workspace || t("未打开项目", "No project open")),
       element("dt", t("物理层", "Storage scope")), element("dd", layers[scope]));
     if (id) identity.append(element("dt", t("模板 ID", "Template ID")), element("dd", id),
@@ -143,12 +151,33 @@ export function openProfileManagement(options: Management) {
     const profile = confirmed?.profile;
     models.hidden = !editor || !profile || !!saved;
     if (editor && profile) {
-      const bindings = profile.binding.slot ? t("默认槽", "Default slot")
+      const bindings = profile.binding.slot ? t("自动分配", "Automatic")
         : profileModelLabels(profile, ack.capabilities.includes("profile_model_candidates")).join("\n");
-      models.textContent = t("本次写入的模型绑定\n", "Model binding to save\n") + bindings;
-      if (profile.binding.slot && item && usesProfileCandidates(item.profile)) {
-        warning.textContent += t(" 保存为默认槽会移除原有指定模型、备用项和强度。",
-          " Using the default slot removes the explicit model, fallbacks and effort settings.");
+      const active = profile.state === "active";
+      const permissions = profile.permission_ceiling;
+      const original = options.draft.preset?.permissions ?? item?.profile.permission_ceiling ?? [];
+      const removed = original.filter(key => !permissions.includes(key));
+      const readonly = profile.mode === "plan" || profile.role === "explore" || !permissions.some(key => key !== "task");
+      const risks = [
+        profile.kind === "star" && t("为下级预选的写入和 Shell 也授权恒星自身。", "Write and Shell permissions for descendants also apply to this star."),
+        t("Shell 可改写文件。实际权限受祖先、项目覆盖和后端限制，缺项不会自动补齐。", "Shell can modify files. Ancestors, project overrides and drivers can narrow permissions. No permissions are added automatically."),
+        readonly && t("只读限制生效，不能写文件、使用 Shell 或 MCP。", "Read-only restrictions block file writes, Shell and MCP."),
+        removed.length && t("以下权限已取消，相关操作受限 · ", "Operations limited by removed permissions · ") + limits(removed),
+        profile.kind === "star" && !permissions.includes("task") && t("没有派发权限，不能发起子任务。", "Without delegation permission, this star cannot start subtasks."),
+        profile.worktree === "isolated" && t("独立检出禁用 Shell 和 MCP。", "Isolated worktrees disable Shell and MCP."),
+        scope === "project" && t("项目角色不能用于普通自动派发。", "Project roles are excluded from automatic dispatch in ordinary chats."),
+      ];
+      models.textContent = [
+        [kindNames[profile.kind], profile.display_name, profile.role, active ? t("启用", "Enabled") : t("停用 · 归档", "Disabled · Archived")].join(" · "),
+        profile.mode + " · " + t("权限上限 ", "Permission limits · ") + limits(permissions),
+        bindings,
+        profile.binding.slot && automaticHint(profile.kind),
+        active && risks.filter(Boolean).join(" "),
+        t("预检不发送选模请求，保存不会启动任务。", "Preflight sends no selection request. Saving does not start a task."),
+      ].filter(Boolean).join("\n");
+      if (profile.binding.slot && item && !item.profile.binding.slot) {
+        warning.textContent += t(" 改为自动分配会移除原有指定模型、备用项和强度。",
+          " Automatic assignment removes the explicit model, fallbacks and effort settings.");
       }
     }
     if (scope === "project" && (action === "create" || action === "save" || action === "restore")) {
@@ -185,12 +214,18 @@ export function openProfileManagement(options: Management) {
       const check = button(checking ? t("正在重读…", "Reloading…") : t("重读原目标", "Reload original target"), verify);
       check.disabled = checking || !canCheck();
       if (review === "conflict" && latest && editor && !locked && (action === "create"
-        || latest !== "absent" && latest.profile.state === item!.profile.state)) {
+        || action === "save" && latest !== "absent" && latest.profile.state === item!.profile.state)) {
         button(action === "create" ? t("保留草稿，修改 ID", "Keep draft and change ID") : t("保留草稿，改用此版本编辑", "Keep draft and edit this version"), retain);
       }
     } else if (!locked) {
       if (!confirmed) button(`${name}…`, prepare, "primary");
-      else button((locale === "zh-CN" ? `确认${name}` : `Confirm · ${name}`), submit, action === "delete" ? "profile-danger" : "primary");
+      else {
+        if (editor && profile?.state === "active") button(t("调整权限", "Adjust permissions"), () => {
+          back();
+          editor.adjust();
+        });
+        button((locale === "zh-CN" ? `确认${name}` : `Confirm · ${name}`), submit, action === "delete" ? "profile-danger" : "primary");
+      }
     }
   }
 
@@ -252,9 +287,9 @@ export function openProfileManagement(options: Management) {
 
   function prepare() {
     if (!available() || writing || review || saved || discard) return;
-    const profile = editor ? editor.read() : action === "restore" ? { ...item!.profile, state: "active" as const } : undefined;
+    const profile = editor?.read(base);
     if (editor && !profile) return;
-    if (profile && (usesProfileCandidates(profile) && !ack.capabilities.includes("profile_model_candidates")
+    if (profile && ((usesProfileCandidates(profile) || item && usesProfileCandidates(item.profile)) && !ack.capabilities.includes("profile_model_candidates")
       || profileUsesAntigravity(profile) && !ack.capabilities.includes("official_local_auth"))) {
       message = t("本次连接缺少写入此模板模型绑定的权限。请重新连接支持相应能力的 Core。",
         "This connection cannot write the template’s model binding. Connect to a Core that supports it.");
@@ -281,17 +316,13 @@ export function openProfileManagement(options: Management) {
     status.focus();
     const unavailableModel = new Error();
     try {
-      // A different client may have replaced a pass-through instance with a
-      // fixed table since the pick. Preserve explicitly hand-entered bindings.
-      if (editor && draft.profile && !draft.profile.binding.slot) {
-        const bindings = [draft.profile.binding, ...(draft.profile.fallbacks ?? [])];
-        const verified = new Map<string, string>();
-        for (const [index, binding] of bindings.entries()) {
-          if (!editor.fromDirectory(binding, index) || verified.get(binding.model) === binding.driver) continue;
-          const selected = await catalogModel("saved", current, binding.model).catch(() => undefined);
-          if (!current()) throw { code: "write_not_submitted" };
-          if (!selected || selected.driver !== binding.driver) throw unavailableModel;
-          verified.set(binding.model, binding.driver);
+      if (editor && draft.profile) {
+        const problem = await verifyProfile(draft.profile, { ack, current }, editor.evidence())
+          .catch(() => t("无法读取本机配置或模型目录。", "Could not read the local configuration or model catalog."));
+        if (!current()) throw { code: "write_not_submitted" };
+        if (problem) {
+          unavailableModel.message = problem;
+          throw unavailableModel;
         }
       }
       const receipt = action === "archive" ? await profile_archive({ params, ack, current })
@@ -301,7 +332,8 @@ export function openProfileManagement(options: Management) {
       options.onWritten(receipt);
       const summary = (locale === "zh-CN"
         ? `${layers[scope]}模板 ${id} 已${labels[action]}。`
-        : `${layers[scope]} template ${id} · Action completed · ${labels[action]}.`);
+        : `${layers[scope]} template ${id} · Action completed · ${labels[action]}.`)
+        + (action === "create" ? receipt.state === "active" ? t(" 已启用。", " Enabled.") : t(" 已归档。", " Archived.") : "");
       saved = { profile_id: id, summary };
       // Only a verified receipt can outlive the original detail selection.
       if (options.sameDirectory() && draft.version === generation()) return finish();
@@ -311,8 +343,7 @@ export function openProfileManagement(options: Management) {
       const code = failure?.code;
       const request = failure?.request_id;
       const suffix = typeof request === "string" && /^[0-9a-f]{32}$/.test(request) ? (locale === "zh-CN" ? ` 请求 ID ${request}` : ` Request ID ${request}`) : "";
-      if (error === unavailableModel) message = t("无法在已保存目录中确认所选模型，模板未提交。请重新打开目录核对。",
-        "The saved model catalog could not confirm your selection. The template was not submitted. Reopen the catalog and check the model.");
+      if (error === unavailableModel) message = t("模板未提交。", "Template not submitted. ") + unavailableModel.message;
       else if (code === "write_not_submitted") message = t("本次操作未提交，请核对目标后重新确认。", "Nothing was submitted. Check the target and confirm again.");
       else if (code === "profile_conflict") {
         review = "conflict";
@@ -370,7 +401,10 @@ export function openProfileManagement(options: Management) {
       comparison.append(element("h3", (locale === "zh-CN" ? `当前文件 · ${state}` : `Current file · ${state}`)), element("p", profile.display_name, "profile-name"),
         describe({ ref: { scope, profile_id: id, revision }, profile }));
       latest = result;
-      if (review === "conflict" && action === "save" && profile.state !== item!.profile.state) {
+      if (review === "conflict" && action === "restore") {
+        comparison.append(element("p", t("归档版本已变化，请返回目录核对最新内容后再恢复。",
+          "The archived version changed. Reopen the latest role from the catalog before restoring.")));
+      } else if (review === "conflict" && action === "save" && profile.state !== item!.profile.state) {
         comparison.append(element("p", t("启用状态已变化，请返回目录重新选择。",
           "The activation status changed. Go back to the catalog and select the template again.")));
       }
@@ -389,7 +423,10 @@ export function openProfileManagement(options: Management) {
 
   function retain() {
     if (!available() || !latest || review !== "conflict") return;
-    if (action === "save" && latest !== "absent") revision = latest.revision;
+    if (action === "save" && latest !== "absent") {
+      revision = latest.revision;
+      base = latest.profile;
+    }
     id = item?.ref.profile_id ?? "";
     latest = confirmed = review = undefined;
     comparison.replaceChildren();
@@ -398,6 +435,17 @@ export function openProfileManagement(options: Management) {
         "All draft fields were kept. Saving again replaces the entire version you just reviewed.");
     render();
     editor!.focus();
+  }
+
+  // Only this read outside the disabled fieldset can use a new connection.
+  function refreshRoleCheck() {
+    roleCheck.replaceChildren();
+    const registration = options.draft.roleRegistration;
+    roleCheck.hidden = !registration || available();
+    if (!registration || roleCheck.hidden) return;
+    const owner = session.connection;
+    showRoleCheck(roleCheck, registration, () => !closed && dialog.open && !panel.hidden && owner === session.connection
+      && workspace === session.workspace && owner.status === "connected" && canManageRoles(owner.negotiated));
   }
 
   function update() {
@@ -409,6 +457,7 @@ export function openProfileManagement(options: Management) {
     if (dialog.open) {
       const focus = buttons.contains(document.activeElement) || editor?.fields.contains(document.activeElement);
       render();
+      refreshRoleCheck();
       if (focus) focusStart();
     }
   }
@@ -417,11 +466,13 @@ export function openProfileManagement(options: Management) {
     if (closed || dialog.open || panel.hidden) return;
     dialog.show();
     render();
+    refreshRoleCheck();
     focusStart();
   }
 
   resume();
-  if (editor) editor.focus();
+  if (editor && action === "restore") editor.adjust();
+  else if (editor) editor.focus();
   else prepare();
   return { resume, update };
 }

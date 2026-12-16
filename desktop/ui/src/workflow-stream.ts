@@ -1,4 +1,5 @@
 import { Channel } from "@tauri-apps/api/core";
+import { compareBusinessIds } from "./business-id";
 import { unsubscribe, workflow_applied, workflow_subscribe, workflow_view } from "./bridge";
 import { workflowResumeRejections, workflowViewErrorCodes } from "./workflow-view-types";
 import { validNodeModel } from "./workflow-types";
@@ -149,7 +150,7 @@ function assemble(at: Boundary, changes: WorkflowChange[], base?: WorkflowSnapsh
   check(changes.length && changes.length <= maxKeys);
   for (const item of changes) {
     const { key } = item;
-    check(key > previous && Object.keys(item).length === 2);
+    check(compareBusinessIds(key, previous) > 0 && Object.keys(item).length === 2);
     previous = key;
     if (item.deleted) {
       check(base);
@@ -300,7 +301,7 @@ export class WorkflowStream {
       at ??= { workspace, tree_id, instance_id, head_seq, state_seq };
       check(page.tree_id === tree_id && at.head_seq === head_seq && at.state_seq === state_seq
         && sequence(state_seq) <= sequence(head_seq) && page.items.length > 0 && page.items.length <= 64
-        && page.items[0].key > (params.after_key ?? "") && items.length + page.items.length <= maxKeys);
+        && compareBusinessIds(page.items[0].key, params.after_key ?? "") > 0 && items.length + page.items.length <= maxKeys);
       items.push(...page.items);
       if (next_after_key === undefined) break;
       check(next_after_key === items.at(-1)!.key && items.length < maxKeys);

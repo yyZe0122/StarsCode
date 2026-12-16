@@ -2,7 +2,7 @@ import { t, locale } from "./i18n";
 import { createProfileReader, profileDescription, profileProblem, profileReport, sameProfile, type WatchProfile } from "./profiles";
 import { profileUsesAntigravity } from "./profile-types";
 import type { ThreadSession } from "./session";
-import { antigravityProblem, choices, currentProfile, element, profileAck, type Draft } from "./turn";
+import { antigravityProblem, automaticStarHint, choices, currentProfile, element, profileAck, type Draft } from "./turn";
 import type { ProfileSummary } from "./types";
 import "./profile-picker.css";
 
@@ -134,16 +134,18 @@ export function createProfilePicker(session: ThreadSession, panel: HTMLElement, 
           status.textContent = problem;
           return;
         }
-        const label = [layers[ref.scope], ref.profile_id, effective_mode, basis, model].join(" · ");
+        const automatic = profile.binding.slot === "default";
+        const label = [layers[ref.scope], ref.profile_id, effective_mode, basis, automatic ? t("自动选择", "Automatic") : model].join(" · ");
         status.textContent = (locale === "zh-CN"
           ? `${basis} · 预检允许。请核对来源、提示词和权限。选用只修改草稿，发送时再次核准。`
           : `${basis} · Preflight passed. Check the source, prompt and permissions. Selecting a star only updates the draft. Core checks again when you send.`);
+        if (automatic) status.textContent += " " + automaticStarHint;
         choose.disabled = false;
         choose.onclick = () => {
           if (!canSelect()) return;
           dismiss();
           draft.profile = {
-            ref, label, effectiveMode: effective_mode, permission: result.selection.effective_permission,
+            ref, label, automatic, effectiveMode: effective_mode, permission: result.selection.effective_permission,
             driver, model, ack, workspace, generation,
           };
           delete draft.error;

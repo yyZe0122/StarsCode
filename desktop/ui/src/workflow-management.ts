@@ -8,8 +8,10 @@ import type {
 } from "./types";
 import { workflowDetail } from "./workflow-detail";
 import { diagnosticText, resolveWorkflowLocation, workflowProblem, type WorkflowLocation } from "./workflow-diagnostics";
-import { createWorkflowDraft, workflowId } from "./workflow-draft";
+import { validBusinessId } from "./business-id";
+import { createWorkflowDraft } from "./workflow-draft";
 import { createWorkflowGraphEditor } from "./workflow-graph-editor";
+import { verifyWorkflowModels } from "./workflow-model-choice";
 import "./workflow-management.css";
 
 const labels = { create: t("新建", "Create"), save: t("保存", "Save"), archive: t("归档", "Archive"), restore: t("恢复", "Restore"), delete: t("永久删除", "Delete permanently") };
@@ -30,7 +32,7 @@ interface Management {
   check: WorkflowCheck | undefined;
   authorize(): WriteGuard | undefined;
   suspend(text: string, focus: boolean): void;
-  finish(reload: boolean): void;
+  finish(reload: boolean, scope: ProfileScope): void;
 }
 
 function impact(action: WorkflowAction, scope: ProfileScope, archived: boolean) {
@@ -63,7 +65,8 @@ type FileVersion = WorkflowGetResult | "absent";
 // One dialog owns the original physical target, including while a request is
 // suspended. Never reconstruct the editor from a receipt or a directory row.
 export function openWorkflowManagement(options: Management) {
-  const { panel, session, workspace, scope, action, saved } = options;
+  const { panel, session, workspace, action, saved } = options;
+  let scope = options.scope;
   let grant = options.authorize()!;
   let check = options.check;
   const name = labels[action];
@@ -95,7 +98,7 @@ export function openWorkflowManagement(options: Management) {
   let epoch = 0;
   let revision = saved?.revision ?? "absent";
   let id = saved?.workflow.workflow_id ?? "";
-  let occupiedId: string | undefined;
+  let occupied: { id: string; scope: ProfileScope } | undefined;
   let proposal: { generation: number; workflow: WorkflowV1 | undefined } | undefined;
   let receipt: WorkflowWriteReceipt | undefined;
   let reviewView: ReturnType<typeof workflowDetail> | undefined;
@@ -109,7 +112,7 @@ export function openWorkflowManagement(options: Management) {
   if (editor) dialog.append(editor.fields);
   const generation = () => draft?.generation() ?? 0;
   const changed = () => !!draft && (draft.creating || draft.dirty() || revision !== saved?.revision);
-  const unnamed = () => phase === "review" && action === "create" && !workflowId.test(id);
+  const unnamed = () => phase === "review" && action === "create" && !validBusinessId(id);
   let preview: HTMLButtonElement | undefined;
 
   // Unsubmitted, unnamed creations have no file to read. All other drafts
@@ -256,7 +259,7 @@ export function openWorkflowManagement(options: Management) {
     dialog.close();
     dialog.remove();
     options.finish(phase === "done" || phase === "review" || phase === "unknown"
-      || !!saved && revision !== saved.revision);
+      || !!saved && revision !== saved.revision, scope);
   }
 
   function notify(focus: boolean) {
@@ -324,6 +327,7 @@ export function openWorkflowManagement(options: Management) {
   }
 
   draft?.onChange(() => {
+    scope = draft.scope;
     ++epoch;
     output.replaceChildren();
     if (phase === "confirm") {
@@ -340,7 +344,7 @@ export function openWorkflowManagement(options: Management) {
     const workflow = editor ? editor.read() : action === "restore"
       ? { ...structuredClone(saved!.workflow), state: "active" as const } : undefined;
     if (editor && !workflow) return;
-    if (workflow && workflow.workflow_id === occupiedId) {
+    if (workflow && occupied?.scope === scope && workflow.workflow_id === occupied.id) {
       output.textContent = t("此 ID 已有文件，请改用其他 ID 新建。",
         "A file with this ID already exists. Use a different ID to create the workflow.");
       editor!.locate({ field: "workflow_id" });
@@ -367,13 +371,31 @@ export function openWorkflowManagement(options: Management) {
       ? { scope, workflow_id: id, expected_revision: revision }
       : { workspace, scope, workflow_id: id, expected_revision: revision };
     const current = () => available() && grant.ack === ack && token === epoch && phase === "writing" && proposal === confirmed
-      && generation() === confirmed.generation && id === params.workflow_id && revision === params.expected_revision;
+      && generation() === confirmed.generation && scope === params.scope && id === params.workflow_id && revision === params.expected_revision;
     phase = "writing";
     message = locale === "zh-CN" ? `正在等待${name}回执…` : `Waiting for confirmation · ${name}…`;
     output.replaceChildren();
     show();
     body.focus();
     try {
+      if (draft && confirmed.workflow) {
+        const picks = draft.graph.nodes.flatMap(node => {
+          const pick = draft.model(node);
+          return pick?.driver ? [{ kind: node.kind, pick }] : [];
+        });
+        if (picks.length && !await verifyWorkflowModels(ack, "saved", current, picks)) {
+          if (!current()) throw { code: "write_not_submitted" };
+          phase = "edit";
+          proposal = undefined;
+          comparison.replaceChildren();
+          output.textContent = t("节点模型、后端或可用权限已变化，或无法核实目录。请重新选择模型后保存。",
+            "The node model, driver or permissions changed, or the catalog could not be verified. Reselect the model before saving.");
+          show();
+          editor!.refreshModel();
+          output.focus();
+          return;
+        }
+      }
       // The bridge verifies the ticket, physical target, revision and state.
       receipt = action === "archive" ? await workflow_archive({ params, ack, current })
         : action === "delete" ? await workflow_delete({ params, ack, current })
@@ -442,7 +464,7 @@ export function openWorkflowManagement(options: Management) {
   }
 
   async function verify() {
-    if (verifying || !readable() || !workflowId.test(id)) return;
+    if (verifying || !readable() || !validBusinessId(id)) return;
     const token = ++epoch;
     const owner = session.connection;
     const target = id;
@@ -488,15 +510,22 @@ export function openWorkflowManagement(options: Management) {
     if (!dialog.open || !fresh) return;
     const file = latest?.file;
     grant = fresh;
-    occupiedId = !saved && file && file !== "absent" ? id : undefined;
-    if (saved && file && file !== "absent") revision = file.revision;
+    occupied = !saved && file && file !== "absent" ? { id, scope } : undefined;
+    if (saved && file && file !== "absent") {
+      revision = file.revision;
+      // The source belongs to the physical version, not the editable fields.
+      const source = file.workflow.workflow_preset;
+      if (source === undefined) delete draft!.graph.workflow_preset;
+      else draft!.graph.workflow_preset = source;
+      draft!.changed();
+    }
     ++epoch;
     discard = false;
     latest = proposal = undefined;
     phase = "edit";
     comparison.replaceChildren();
-    output.textContent = saved ? t("保留了全部草稿字段，请手动合并。再次保存将整份替换刚核对的版本。",
-      "All draft fields were kept. Merge your changes manually. Saving again replaces the entire version you just reviewed.")
+    output.textContent = saved ? t("已保留草稿中的编辑，预设来源沿用刚核对的版本。请手动合并，再次保存将整份替换该版本。",
+      "Your edits were kept with the reviewed version’s preset source. Merge your changes manually before replacing that version.")
       : file && file !== "absent" ? t("此 ID 已有文件，请改用其他 ID 新建。",
         "A file with this ID already exists. Use a different ID to create the workflow.")
       : t("已保留新建草稿。请核对群星系统 ID 和图，重新确认新建。",
