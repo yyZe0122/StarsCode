@@ -22,7 +22,7 @@ protocol 推荐使用上表规范名，与 JSON Schema 一致。运行时 protoc
 | Anthropic | `anthropic`、`anthropic-compatible`、`claude` |
 | Gemini | `gemini`、`google`、`google-generative-ai` |
 
-这里的 Gemini 是 Native 通过 HTTP 调用的 Gemini API。要使用本机 Gemini 登录，请单独配置 [Antigravity CLI](configuration.md#antigravity-cli-实例)（`driver: "antigravity"`）。它通过本机官方程序处理普通文本对话，选模时可通过 `agy` [获取模型与强度](configuration.md#官方-cli-版本检查)，也可使用已保存的引用、离线建议或手填名称。
+这里的 Gemini 是 Native 通过 HTTP 调用的 Gemini API。[Gemini CLI 的 ACP 预设](configuration.md#通用-acp-程序)使用自行安装的程序和该程序的登录。也可以单独配置 [Antigravity CLI](configuration.md#antigravity-cli-实例)（`driver: "antigravity"`）。它通过本机官方程序处理普通文本对话，选模时可通过 `agy` [获取模型与强度](configuration.md#官方-cli-版本检查)，也可使用已保存的引用、离线建议或手填名称。
 
 ## 图片与短视频
 
@@ -77,7 +77,7 @@ Engine 启动时创建主模型适配器，其余按需创建并复用。`starsc
 `provider_probe` 默认 `scope=local`，分别报告 `config`、`executable`、`network` 和 `auth`。每项都含 `state`（`ok`、`failed`、`unknown` 或 `unsupported`）和 `checked_at`，可另带原因码 `reason`。未执行的检查时间为 `null`。
 
 - HTTP 实例在本地校验已保存的地址、请求头及凭据引用。`executable` 为 `unsupported`，未联网时 `network` 和 `auth` 为 `unknown`。凭据引用无法解析时，`config` 为 `failed`，原因是 `credential_unavailable`，不发送请求。
-- 官方 Agent 实例只检查声明和程序位置。即使指定 `scope=remote`，网络和认证仍为 `unsupported`，不启动程序或验证登录。程序位置检查不判断[官方 CLI 版本](configuration.md#官方-cli-版本检查)。
+- `provider_probe` 对本机程序只检查声明和程序位置。即使指定 `scope=remote`，网络和认证仍为 `unsupported`，不启动程序或验证登录。程序位置检查不判断[官方 CLI 版本](configuration.md#官方-cli-版本检查)。另行点[“检查程序”](configuration.md#通用-acp-程序)会启动通用 ACP 实例。
 
 对 HTTP 实例，`scope=remote` 只读取模型列表首页，`provider_models_discover` 则按协议读取候选。两者都只用 GET 查询列表，不调用推理接口。请求沿用该实例的 `baseURL`、认证和合法覆盖头，保留基路径，末段已有对应的 `v1` 或 `v1beta` 时只拼一次。基址不得含用户信息、查询串或片段。禁止覆盖请求目标或方法，也禁止代理认证头。忽略 `completionPath`，不跟随重定向、`Link` 或响应中的下一页 URL。
 
@@ -131,6 +131,17 @@ Chat 用 `choice.index=0` 定位正文、思考和工具调用。单候选可以
 Chat 收到 `event: error` 或含非空错误对象的帧时返回服务错误。Anthropic 的内容块事件必须提供索引，所有块都必须在 `message_delta` 报告 `stop_reason` 前关闭，并收到 `message_stop` 才完成流。Gemini 的 `promptFeedback.blockReason` 直接结束被拦截的输入。候选给出 `finishReason` 后只接收用量更新，服务端响应体自然结束且通过 SSE 长度检查后才交付终态。传输中断或本地读取超限会报错并阻止工具交付，即使已收到 `STOP`。
 
 Responses 的终态事件与响应状态冲突时会报协议错误。`incomplete` 使用 `incomplete_details.reason` 报告原因。拒绝事件、`content_part` 和 `output_item` 的 `added` 或 `done` 帧、最终快照都可登记拒绝。空拒绝也会拦截同批工具，最终快照省略拒绝块时仍保留拒绝终态。拒绝正文按输出索引和内容索引合并，避免重复展示各帧携带的同一段正文。消息项和工具项在 `response.output_item.done` 或最终快照中给出显式非完成状态时，整批按非完整处理。工具项加入时给出 `in_progress` 以外的显式非完成状态也会拦截整批。
+
+## 交接与导入摘要
+
+StarsCode 按[本轮语言](skills.md#自带提示词的语言)生成交接消息中的媒体提示、来源标签、引用警示和空白或裁剪说明。日常压缩和导入用的摘要指令、本地摘录提示也随之切换。原片段、用户手注和模型返回的摘要保留原文。按实际编码后的字节数和模型窗口核对限额。[交接正文](../../internal/driver/handoff.go) · [资料片段](../../internal/core/shared_draft.go) · [日常压缩](../../internal/agent/compact.go)
+
+[交接](architecture.md#根轮交接与后端切换)只转交带引用标记的文字。首次发送筛选后的历史，复用已核实的原线程时补差。只有明确确认替代会话后，才会执行[压缩导入](configuration.md#交接时的压缩)。若委托压缩模型，会单独发送文本摘要请求，与日常文本摘要及下文 Responses 原生压缩分开。
+
+- 仅启用压缩且显式指定 `models.compact` 时，才可能向该 Native 模型发出一次 `Complete`，设置 `SingleAttempt=true`，可能额外计费。即使最终目标是官方程序，压缩也只走确认过的 Native 路由。请求只含本轮的内置摘要指令与重建核对过的完整编号块。新问题及其摘要、手写文字、运行规则、工具、媒体、思考和私有回放数据均不作为摘要输入。
+- 预留输出后整个输入放不下则不调用。独立超时、调用失败、返回空白、未完整结束、包含工具调用或敏感内容、摘要过大时，丢弃结果，用同一范围在本机精简，不换模型、不重试。父轮超时、取消、租约或授权失效则停止。摘要用量不并入目标后端的原生累计。[单次请求与结果校验](../../internal/core/scheduler_import.go) · [本地摘录](../../internal/contextpack/import.go)
+- Native 只展开本轮新问题，将历史或精简成品作为不可信引文一并传入。首个交接请求按实际组包检查已知窗口，完整保留原线程历史、规则、工具、问题和输出预留，不做自动压缩、裁剪或超限重试。`handoff.applied` 证明本地目标会话已接受消息，不能据此判断远端 Provider 已处理请求。[首包与签收](../../internal/agent/loop.go)
+- 交接历史最多 5 MiB，新问题独立最多 1 MiB。IPC 的 31/37 MiB [编码上限](architecture.md#轮次交接请求)只为特定帧预留 JSON 转义空间，无法扩大模型窗口。官方程序各按本身的回执规则核验，实际接受的输入可能更少。
 
 ## 原始状态、压缩与错误
 
