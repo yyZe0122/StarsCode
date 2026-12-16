@@ -6,6 +6,7 @@ import (
 )
 
 type historyReply struct {
+	head        int64 // Shared excerpts must also be current at send admission.
 	id          string
 	tree        *tree
 	removedCode string
@@ -35,11 +36,15 @@ func (c *serverConn) readHistory(ctx context.Context, id, treeID string, run fun
 func (c *serverConn) readTreeReply(ctx context.Context, id, treeID, removedCode string, run func(context.Context) (any, error)) {
 	h := &historyReply{id: id, removedCode: removedCode}
 	ctx = context.WithValue(ctx, historyReplyKey{}, h)
-	c.readReply(id, h, func() (any, error) {
+	c.readReply(id, h, false, func() (any, error) {
 		// A host with pre-seeded trees can use the original generation
 		// directly. Never look up a replacement after the host returns.
 		c.server.BindHistoryTree(ctx, treeID)
 		value, err := run(ctx)
+		if page, ok := value.(ReadSharedContextResult); ok {
+			h.head = page.SharedContext.HeadSeq
+			h.removedCode = "head_conflict"
+		}
 		// Standalone history hosts may have no trees. A server that can
 		// delete must have a binding even on a read-only connection.
 		if err == nil && h.tree == nil && slices.Contains(c.server.capabilities, SessionManage) {

@@ -52,7 +52,7 @@ func takeWorkflowDiagnostic(o object, dst **workflow.ValidationError) bool {
 	var d workflow.ValidationError
 	fields, err := parseObject(raw)
 	if err != nil || fields.decode(map[string]any{"field": &d.Field, "reason": &d.Reason},
-		map[string]any{"node_id": &d.NodeID, "edge_id": &d.EdgeID}) != nil ||
+		map[string]any{"node_id": (*unicodeText)(&d.NodeID), "edge_id": (*unicodeText)(&d.EdgeID)}) != nil ||
 		fields["node_id"] != nil && d.NodeID == "" || fields["edge_id"] != nil && d.EdgeID == "" || !validWorkflowDiagnostic(&d) {
 		return false
 	}

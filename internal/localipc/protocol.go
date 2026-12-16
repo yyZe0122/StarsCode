@@ -26,6 +26,7 @@ const (
 	ModelFallbackNotice = "model_fallback_notice"
 	frameTimeout        = 5 * time.Second
 	maxControlReplies   = 32
+	maxHandoffPreviews  = 2
 )
 
 var errSlowClient = errors.New("localipc: connection send queue is full")
@@ -196,6 +197,7 @@ type Server struct {
 	checkCLI     officialCLICheckHost
 	checkSetup   officialSetupCheckHost
 	cliModels    officialModelsDiscoverHost
+	acpInspector acpInspectHost
 	logs         logsHost
 	now          func() time.Time
 
@@ -239,6 +241,12 @@ func NewServer(instanceID string, capabilities []string, host Host) (*Server, er
 	if slices.Contains(capabilities, ListRoots) && !hasListRoots {
 		return nil, errors.New("localipc: list_roots requires a root list query host")
 	}
+	if _, ok := host.(sharedContextHost); slices.Contains(capabilities, SharedContext) && (!ok || !allowsSharedContext(capabilities)) {
+		return nil, errors.New("localipc: shared_context requires shared context, selection, handoff and history")
+	}
+	if _, ok := host.(steeringHost); slices.Contains(capabilities, TurnSteering) && (!ok || !allowsSteering(capabilities)) {
+		return nil, errors.New("localipc: turn_steering requires steering and history hosts")
+	}
 	rootHistory, hasRootHistory := host.(rootHistoryHost)
 	if slices.Contains(capabilities, RootHistory) && !hasRootHistory {
 		return nil, errors.New("localipc: root_history requires a root history query host")
@@ -250,6 +258,15 @@ func NewServer(instanceID string, capabilities []string, host Host) (*Server, er
 	index, hasIndex := host.(workspaceIndexHost)
 	if slices.Contains(capabilities, WorkspaceIndex) && !hasIndex {
 		return nil, errors.New("localipc: workspace_index requires workspace and session queries")
+	}
+	if slices.Contains(capabilities, SessionAgentStatus) && !allowsSessionAgentStatus(capabilities) {
+		return nil, errors.New("localipc: session_agent_status requires workspace_index and root_view")
+	}
+	if _, ok := host.(profileUsageHost); slices.Contains(capabilities, ProfileUsage) && !ok {
+		return nil, errors.New("localipc: profile_usage requires a profile usage query host")
+	}
+	if _, ok := host.(workflowRunsHost); slices.Contains(capabilities, ListWorkflowRuns) && !ok {
+		return nil, errors.New("localipc: list_workflow_runs requires a workflow run query host")
 	}
 	if _, ok := host.(workspaceDiffHost); slices.Contains(capabilities, WorkspaceDiff) && !ok {
 		return nil, errors.New("localipc: workspace_diff requires a workspace diff query host")
@@ -314,13 +331,15 @@ func NewServer(instanceID string, capabilities []string, host Host) (*Server, er
 	checkCLI, _ := host.(officialCLICheckHost)
 	checkSetup, _ := host.(officialSetupCheckHost)
 	officialModels, _ := host.(officialModelsDiscoverHost)
+	acpInspector, _ := host.(acpInspectHost)
 	if slices.Contains(capabilities, ProviderProbe) && probe == nil ||
 		slices.Contains(capabilities, ProviderModelsDiscover) && discover == nil ||
 		slices.Contains(capabilities, PresetModelsDiscover) && preset == nil ||
 		slices.Contains(capabilities, ModelMetadataRefresh) && refresh == nil ||
 		slices.Contains(capabilities, OfficialCLICheck) && checkCLI == nil ||
 		slices.Contains(capabilities, OfficialSetupCheck) && checkSetup == nil ||
-		slices.Contains(capabilities, OfficialModelsDiscover) && officialModels == nil {
+		slices.Contains(capabilities, OfficialModelsDiscover) && officialModels == nil ||
+		slices.Contains(capabilities, ACPInspect) && acpInspector == nil {
 		return nil, errors.New("localipc: missing host for inspection capability")
 	}
 	logs, _ := host.(logsHost)
@@ -337,21 +356,26 @@ func NewServer(instanceID string, capabilities []string, host Host) (*Server, er
 		instanceID: instanceID, capabilities: capabilities, host: host, rules: rules, interactions: interactions,
 		handoffs: handoffs, latestRoot: latestRoot, rootView: rootView, listRoots: listRoots, rootHistory: rootHistory, now: time.Now,
 		catalog: catalog, manage: manage, probe: probe, discover: discover, preset: preset, refresh: refresh, checkCLI: checkCLI,
-		checkSetup: checkSetup, cliModels: officialModels, logs: logs, index: index, taskHistory: taskHistory, writes: make(map[string]*receipt),
+		checkSetup: checkSetup, cliModels: officialModels, acpInspector: acpInspector, logs: logs, index: index, taskHistory: taskHistory, writes: make(map[string]*receipt),
 	}, nil
 }
 
 type frameConn struct {
 	net.Conn
-	now  func() time.Time
-	logs logsMode
+	now                       func() time.Time
+	logs                      logsMode
+	readPayload, writePayload int
 }
 
 func (c frameConn) readHandshake(deadline time.Time) (Frame, error) {
 	if err := c.SetReadDeadline(deadline); err != nil {
 		return nil, err
 	}
-	return ReadFrame(c.Conn)
+	var header [frameHeaderSize]byte
+	if _, err := io.ReadFull(c.Conn, header[:]); err != nil {
+		return nil, err
+	}
+	return readBodyLimit(c.Conn, header, MaxPayloadBytes, decodeFrame)
 }
 
 func (c frameConn) readReady(decode func([]byte) (Frame, error)) (Frame, error) {
@@ -368,8 +392,8 @@ func (c frameConn) readReady(decode func([]byte) (Frame, error)) (Frame, error) 
 	if _, err := io.ReadFull(c.Conn, header[1:]); err != nil {
 		return nil, partialFrameError(err)
 	}
-	return readBody(c.Conn, header, func(body []byte) (Frame, error) {
-		if len(body)+frameHeaderSize > c.frameLimit() {
+	return readBodyLimit(c.Conn, header, max(c.readPayload, MaxPayloadBytes), func(body []byte) (Frame, error) {
+		if c.logs == logsDedicated && len(body)+frameHeaderSize > LogsFrameBytes {
 			return nil, ErrFrameSize
 		}
 		return decode(body)
@@ -384,7 +408,7 @@ func (c frameConn) write(raw []byte, handshakeDeadline time.Time) error {
 }
 
 func (c frameConn) prepareWrite(raw []byte, handshakeDeadline time.Time) error {
-	if len(raw) > c.frameLimit() {
+	if len(raw) > c.frameLimit(c.writePayload) {
 		return ErrFrameSize
 	}
 	deadline := c.now().Add(frameTimeout)
@@ -413,6 +437,9 @@ func (s *Server) serve(conn net.Conn, logsOnly bool) error {
 		return err
 	}
 	wire.logs = ack.logsMode()
+	if ack.supportsTurnHandoff() && ack.supportsTurnSelection() {
+		wire.readPayload, wire.writePayload = MaxHandoffStartPayloadBytes, MaxHandoffPreviewPayloadBytes
+	}
 	c := &serverConn{
 		server: s, wire: wire, capabilities: ack.Capabilities, selection: ack.supportsTurnSelection(), rules: ack.supportsTurnRules(),
 		deadline: ack.supportsTurnDeadline(), interactions: ack.supportsHumanInteractions(), handoff: ack.supportsTurnHandoff(),
@@ -421,6 +448,8 @@ func (s *Server) serve(conn net.Conn, logsOnly bool) error {
 		profileCandidates: ack.SupportsProfileModelCandidates(),
 		videoInput:        ack.SupportsVideoInput(),
 		mediaOutput:       ack.SupportsMediaOutput(),
+		allowRecall:       ack.SupportsSharedContext(),
+		previewBusy:       make(chan struct{}, maxControlReplies),
 		subscriptions:     make(map[string]*tree), requests: make(map[string]localReceipt),
 		wake: make(chan struct{}, 1), done: make(chan struct{}),
 	}
@@ -450,12 +479,21 @@ func (s *Server) handshake(wire frameConn, logsOnly bool) (HelloAck, error) {
 			return name == TurnSelection && ack.Minor < 1 || name == TurnRules && ack.Minor < 2 ||
 				name == TurnDeadline && ack.Minor < 3 || name == HumanInteractions && ack.Minor < 4 ||
 				name == TurnHandoff && ack.Minor < 5 || name == LatestRoot && ack.Minor < 6 ||
-				(name == TurnEffort || name == RootView || name == ListRoots || name == RootHistory || name == ConfigCatalog || name == ConfigManage || name == ModelRules ||
-					inspectionMethod(name) || name == DiagnosticsLogs || name == TaskCancel || name == WorkspaceIndex || name == WorkspaceDiff || name == ModelFallbackNotice ||
+				(name == TurnSteering || name == TurnEffort || name == RootView || name == ListRoots || name == RootHistory || name == ConfigCatalog || name == ConfigManage || name == ModelRules ||
+					inspectionMethod(name) || executionIndexMethod(name) || name == DiagnosticsLogs || name == TaskCancel || name == WorkspaceIndex || name == SessionAgentStatus || name == WorkspaceDiff || name == ModelFallbackNotice ||
 					name == TaskHistory || name == SessionManage || name == AgentProfilesRead || name == AgentProfilesManage ||
 					name == AgentProfilesUse || name == ProfileModelCandidates || name == WorkflowsRead || name == WorkflowsManage || name == WorkflowsUse ||
-					name == WorkflowsRun || name == WorkflowsControl || name == WorkflowsView || name == WorkflowModelSelection || name == OfficialLocalAuth || mediaCapabilityName(name)) && ack.Minor < 7
+					name == WorkflowsRun || name == WorkflowsControl || name == WorkflowsView || name == WorkflowModelSelection || name == OfficialLocalAuth || name == ACPLocalCommand || mediaCapabilityName(name)) && ack.Minor < 7
 		})
+		if !ack.SupportsSharedContext() {
+			ack.Capabilities = slices.DeleteFunc(ack.Capabilities, func(name string) bool { return name == SharedContext })
+		}
+		if !allowsSteering(ack.Capabilities) {
+			ack.Capabilities = slices.DeleteFunc(ack.Capabilities, func(name string) bool { return name == TurnSteering })
+		}
+		if !allowsSessionAgentStatus(ack.Capabilities) {
+			ack.Capabilities = slices.DeleteFunc(ack.Capabilities, func(name string) bool { return name == SessionAgentStatus })
+		}
 		if logsOnly && ack.logsMode() != logsDedicated {
 			return HelloAck{}, failHandshake(wire, deadline, Error{Code: "protocol_error"})
 		}
@@ -480,6 +518,8 @@ type localReceipt struct {
 
 type outbound struct {
 	reply       []byte
+	preview     bool
+	previewBusy bool
 	logControl  *Request
 	tree        *tree
 	id          string
@@ -487,6 +527,7 @@ type outbound struct {
 	live        routedFrame
 	sent        chan struct{} // A workflow reader waits for its previous frame.
 	removedCode string
+	head        int64
 	terminal    bool
 }
 
@@ -507,6 +548,7 @@ type serverConn struct {
 	manage            bool
 	videoInput        bool
 	mediaOutput       bool
+	allowRecall       bool
 	profileCandidates bool
 
 	// Tree subscriptions belong to the reader. On a dedicated logs connection
@@ -520,6 +562,8 @@ type serverConn struct {
 	mu              sync.Mutex
 	queue           []outbound
 	controls        int
+	previews        int
+	previewBusy     chan struct{}
 	liveFrames      int
 	liveBytes       int
 	workflowReaders int
@@ -592,7 +636,9 @@ func (c *serverConn) dispatch(ctx context.Context, req Request) error {
 	workflows := workflowCapability(req.Method)
 	media := mediaCapability(req.Method)
 	turn, gatedStart := req.Params.(gatedTurnFields)
-	if profiles != "" && !slices.Contains(c.capabilities, profiles) ||
+	if !allowsSharedContext(c.capabilities) && (sharedContextMethod(req.Method) || hasSharedHandoffFields(turn.fields["handoff"])) ||
+		steeringMethod(req.Method) && !allowsSteering(c.capabilities) || !executionIndexAllowed(req.Method, c.capabilities) ||
+		profiles != "" && !slices.Contains(c.capabilities, profiles) ||
 		workflows != "" && !slices.Contains(c.capabilities, workflows) ||
 		media != "" && !slices.Contains(c.capabilities, media) ||
 		media == MediaVideoInput && !c.videoInput ||
@@ -602,7 +648,7 @@ func (c *serverConn) dispatch(ctx context.Context, req Request) error {
 		workflowControlMethod(req.Method) && !slices.Contains(c.capabilities, WorkflowsControl) ||
 		(req.Method == ProfilePreflight || turn.fields["profile_ref"] != nil) && !slices.Contains(c.capabilities, AgentProfilesUse) ||
 		turn.fields["effort"] != nil && !slices.Contains(c.capabilities, TurnEffort) ||
-		gatedStart && (!c.selection && turn.hasSelection() || turn.fields["handoff"] != nil && !c.handoff || turn.fields["timeout_ms"] != nil && !c.deadline) ||
+		gatedStart && (!c.selection && turn.hasSelection() || turn.fields["handoff"] != nil && (!c.handoff || !c.selection) || turn.fields["timeout_ms"] != nil && !c.deadline) ||
 		req.Method == CancelTask && !slices.Contains(c.capabilities, TaskCancel) ||
 		sessionManageMethod(req.Method) && !slices.Contains(c.capabilities, SessionManage) ||
 		taskHistoryMethod(req.Method) && !slices.Contains(c.capabilities, TaskHistory) ||
@@ -641,7 +687,7 @@ func (c *serverConn) dispatch(ctx context.Context, req Request) error {
 		if turn.err != nil {
 			return turn.err
 		}
-		params, err := decodeParams(req.Method, turn.fields, nil)
+		params, err := decodeStartTurn(turn.fields, turn.payloadBytes)
 		if err != nil {
 			return err
 		}
@@ -690,7 +736,7 @@ func (c *serverConn) dispatch(ctx context.Context, req Request) error {
 		}
 		if profiles == AgentProfilesRead {
 			c.readCommand(req.RequestID, func() (any, error) {
-				return readProfile(ctx, c.server.host.(profilesReadHost), req.RequestID, params, c.profileCandidates)
+				return readProfile(ctx, c.server.host.(profilesReadHost), req.RequestID, params, c.profileCandidates, slices.Contains(c.capabilities, ProfileUsage))
 			})
 			return nil
 		}
@@ -725,8 +771,14 @@ func (c *serverConn) dispatch(ctx context.Context, req Request) error {
 	if workspaceIndexMethod(req.Method) {
 		return c.dispatchWorkspaceIndex(ctx, req)
 	}
+	if executionIndexMethod(req.Method) {
+		return c.dispatchExecutionIndex(ctx, req)
+	}
 	if req.Method == WorkspaceDiff {
 		return c.dispatchWorkspaceDiff(ctx, req)
+	}
+	if steeringMethod(req.Method) {
+		return c.dispatchSteering(ctx, req)
 	}
 	if taskHistoryMethod(req.Method) {
 		return c.dispatchTaskHistory(ctx, req)
@@ -741,9 +793,20 @@ func (c *serverConn) dispatch(ctx context.Context, req Request) error {
 		c.reply(errorReply(req.RequestID, "unsupported_command"))
 		return nil
 	}
-	raw, deferred := req.Params.(object)
-	if handoffQuery(req.Method) || req.Method == methodStartTurn && deferred {
-		if !c.handoff || req.Method == PrepareHandoff && (!c.selection || raw["effort"] != nil && !slices.Contains(c.capabilities, TurnEffort)) {
+	if sharedContextMethod(req.Method) {
+		o, err := parseObject(req.Params.(json.RawMessage))
+		if err != nil {
+			return errSharedContext
+		}
+		req.Params, err = decodeParams(req.Method, o, nil)
+		if err != nil {
+			return err
+		}
+	}
+	if handoffQuery(req.Method) {
+		raw := req.Params.(object)
+		if !c.handoff || req.Method == PrepareHandoff && (!c.selection || raw["effort"] != nil && !slices.Contains(c.capabilities, TurnEffort) ||
+			raw["context"] != nil && !allowsSharedContext(c.capabilities)) {
 			c.reply(errorReply(req.RequestID, "unsupported_command"))
 			return nil
 		}
@@ -846,12 +909,13 @@ func (c *serverConn) dispatch(ctx context.Context, req Request) error {
 		}
 		params.ModelFallbackNotice = slices.Contains(c.capabilities, ModelFallbackNotice)
 		params.ProfileModelCandidates = c.profileCandidates
+		params.Steering = allowsSteering(c.capabilities)
 		c.readHistory(ctx, req.RequestID, params.TreeID, func(ctx context.Context) (any, error) {
 			result, err := c.server.rootHistory.RootHistory(ctx, params)
 			if err == nil && !result.Matches(params) {
 				return nil, CommandError("invalid_result")
 			}
-			if params.IncludeInput || params.IncludeMedia || params.ProfileModelCandidates {
+			if params.IncludeInput || params.IncludeMedia || params.ProfileModelCandidates || params.Steering {
 				return result, historyError(err)
 			}
 			return result, err
@@ -881,18 +945,35 @@ func (c *serverConn) dispatch(ctx context.Context, req Request) error {
 			}
 			return v, profileUseError(err)
 		})
+	case ReadSharedContext:
+		c.readSharedContext(ctx, req.RequestID, req.Params.(ReadSharedContextParams))
 	case PrepareHandoff:
 		p := req.Params.(PrepareHandoffParams)
+		if p.Body != nil && !validHandoffBody(*p.Body) {
+			c.reply(errorReply(req.RequestID, "invalid_handoff"))
+			return nil
+		}
 		p.NoProfileCandidates = !c.profileCandidates
 		p.NoAntigravity = !slices.Contains(c.capabilities, OfficialLocalAuth)
-		c.readCommand(req.RequestID, func() (any, error) {
-			return c.server.handoffs.PrepareHandoff(p)
-		})
+		p.NoInputHistory = !c.rootHistory || !slices.Contains(c.capabilities, TaskHistory)
+		p.AllowRecall = c.allowRecall
+		p.MediaOutput = c.mediaOutput
+		p.VideoInput = c.videoInput
+		c.readHandoffPreview(req.RequestID, p)
 	case GetTurnHandoff:
 		c.readCommand(req.RequestID, func() (any, error) {
-			return c.server.handoffs.GetTurnHandoff(req.Params.(RunParams))
+			v, err := c.server.handoffs.GetTurnHandoff(req.Params.(RunParams))
+			if allowsSharedContext(c.capabilities) {
+				return v, sharedContextError(err)
+			}
+			if v.Handoff != nil {
+				record := *v.Handoff
+				record.Reason, record.Import = "", nil
+				v.Handoff = &record
+			}
+			return v, err
 		})
-	case methodStartTurn, methodCancelRun, CancelTask, RenameRoot, DeleteRoot, methodApproval, methodQuestion,
+	case methodStartTurn, UpdateSharedContext, methodCancelRun, CancelTask, RenameRoot, DeleteRoot, methodApproval, methodQuestion,
 		ProfileSave, ProfileArchive, ProfileDelete, WorkflowSave, WorkflowArchive, WorkflowDelete, WorkflowStart,
 		WorkflowDecide, WorkflowResolveRun, MediaUpload, MediaUploadBegin, MediaUploadChunk, MediaUploadCommit, MediaExport:
 		if p, ok := req.Params.(StartTurnParams); ok {
@@ -902,6 +983,7 @@ func (c *serverConn) dispatch(ctx context.Context, req Request) error {
 			}
 			p.VideoInput = c.videoInput
 			p.MediaOutput = c.mediaOutput
+			p.AllowRecall = c.allowRecall
 			p.NoProfileCandidates = !c.profileCandidates
 			// A candidate list can name another driver even on a turn that
 			// explicitly selects one, or in a later child admission.
@@ -974,20 +1056,36 @@ func (c *serverConn) dispatch(ctx context.Context, req Request) error {
 }
 
 func (c *serverConn) readCommand(id string, run func() (any, error)) {
-	c.readReply(id, nil, run)
+	c.readReply(id, nil, false, run)
 }
 
-func (c *serverConn) readReply(id string, history *historyReply, run func() (any, error)) {
-	r := &receipt{done: make(chan struct{})}
+func (c *serverConn) readReply(id string, history *historyReply, preview bool, run func() (any, error)) {
+	r := &receipt{done: make(chan struct{}), preview: preview}
 	if c.waitReply(r) {
 		go func() {
 			value, err := run()
 			if err == nil {
 				r.history = history
 			}
-			r.bytes, r.detailedBytes = encodeReply(id, value, err, c.wire.frameLimit())
+			limit := MaxPayloadBytes
+			if preview && err == nil {
+				limit = MaxHandoffPreviewPayloadBytes
+			}
+			r.bytes, r.detailedBytes = encodeReply(id, value, err, c.wire.frameLimit(limit))
 			close(r.done)
 		}()
+	} else if preview {
+		// Bound the small busy replies separately. Backpressure the reader
+		// on a flood without consuming a control slot or starting more work.
+		select {
+		case c.previewBusy <- struct{}{}:
+			c.mu.Lock()
+			if c.endErr == nil && !c.rejecting {
+				c.pushLocked(outbound{reply: errorReply(id, "run_busy"), previewBusy: true})
+			}
+			c.mu.Unlock()
+		case <-c.done:
+		}
 	}
 }
 
@@ -1029,16 +1127,23 @@ func (c *serverConn) reply(raw []byte) []byte {
 func (c *serverConn) enqueueControl(job outbound) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if !c.reserveControlLocked() {
+	if !c.reserveControlLocked(false) {
 		return false
 	}
 	c.pushLocked(job)
 	return true
 }
 
-func (c *serverConn) reserveControlLocked() bool {
+func (c *serverConn) reserveControlLocked(preview bool) bool {
 	if c.endErr != nil || c.rejecting {
 		return false
+	}
+	if preview {
+		if c.previews == maxHandoffPreviews {
+			return false
+		}
+		c.previews++
+		return true
 	}
 	if c.controls == maxControlReplies {
 		c.stopLocked(errSlowClient)
@@ -1052,7 +1157,7 @@ func (c *serverConn) reserveControlLocked() bool {
 // peer, even if the host is still executing the shared command.
 func (c *serverConn) waitReply(r *receipt) bool {
 	c.mu.Lock()
-	reserved := c.reserveControlLocked()
+	reserved := c.reserveControlLocked(r.preview)
 	c.mu.Unlock()
 	if !reserved {
 		return false
@@ -1073,12 +1178,13 @@ func (c *serverConn) waitReply(r *receipt) bool {
 }
 
 func (c *serverConn) enqueueReserved(r *receipt) {
-	job := outbound{reply: r.bytes}
+	job := outbound{reply: r.bytes, preview: r.preview}
 	if c.rules && len(r.detailedBytes) != 0 {
 		job.reply = r.detailedBytes
 	}
 	if h := r.history; h != nil {
 		job.tree, job.id, job.removedCode = h.tree, h.id, h.removedCode
+		job.head = h.head
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -1188,7 +1294,7 @@ func (c *serverConn) next() (outbound, bool) {
 			c.queue = c.queue[1:]
 			if job.live.tail != nil || job.sent != nil {
 				c.releaseLiveLocked(job)
-			} else if !job.terminal {
+			} else if !job.terminal && !job.preview && !job.previewBusy {
 				c.controls--
 			}
 			c.mu.Unlock()
@@ -1236,6 +1342,14 @@ func (c *serverConn) writeLoop() {
 			c.stop(err)
 			return
 		}
+		if job.preview {
+			// Even a dequeued preview may still block on a slow peer.
+			c.mu.Lock()
+			c.previews--
+			c.mu.Unlock()
+		} else if job.previewBusy {
+			<-c.previewBusy
+		}
 		if job.sent != nil {
 			job.sent <- struct{}{}
 		}
@@ -1254,10 +1368,10 @@ func (c *serverConn) writeOutbound(job outbound) error {
 		return c.wire.write(job.reply, time.Time{})
 	}
 	if job.live.tail != nil {
-		_, err := c.writeTreeFrame(job.tree, job.live.bytes(job.id))
+		_, err := c.writeTreeFrame(job.tree, job.live.bytes(job.id), 0)
 		return err
 	}
-	if sent, err := c.writeTreeFrame(job.tree, job.reply); err != nil {
+	if sent, err := c.writeTreeFrame(job.tree, job.reply, job.head); err != nil {
 		return err
 	} else if !sent {
 		if job.removedCode != "" {
@@ -1269,7 +1383,7 @@ func (c *serverConn) writeOutbound(job outbound) error {
 		if !c.isSending() {
 			break
 		}
-		if sent, err := c.writeTreeFrame(job.tree, frame.bytes(job.id)); err != nil || !sent {
+		if sent, err := c.writeTreeFrame(job.tree, frame.bytes(job.id), 0); err != nil || !sent {
 			return err
 		}
 	}
@@ -1279,13 +1393,13 @@ func (c *serverConn) writeOutbound(job outbound) error {
 // Check each frame after encoding and deadline setup, including a prefix the
 // writer has already dequeued. Admission under the tree lock starts the send.
 // Never hold that lock across transport I/O or charge a move to a write timeout.
-func (c *serverConn) writeTreeFrame(t *tree, raw []byte) (bool, error) {
+func (c *serverConn) writeTreeFrame(t *tree, raw []byte, head int64) (bool, error) {
 	for !t.removed.Load() {
 		if err := c.wire.prepareWrite(raw, time.Time{}); err != nil {
 			return false, err
 		}
 		if t.mu.TryLock() {
-			removed := t.removed.Load()
+			removed := t.removed.Load() || head != 0 && t.head != head
 			t.mu.Unlock()
 			if removed {
 				break
@@ -1310,7 +1424,10 @@ type Client struct {
 }
 
 // A protected continuation can only be acknowledged on its original tree.
-type mediaTurnReply struct{ treeID string }
+type turnReply struct {
+	treeID       string
+	mediaPrivacy bool
+}
 
 func NewClient(conn net.Conn, hello Hello) (_ *Client, err error) {
 	wire := frameConn{Conn: conn, now: time.Now}
@@ -1350,13 +1467,23 @@ func NewClient(conn net.Conn, hello Hello) (_ *Client, err error) {
 		// An older peer may echo the name as an opaque capability.
 		if f.Minor < 7 {
 			f.Capabilities = slices.DeleteFunc(f.Capabilities, func(name string) bool {
-				return name == TurnEffort || inspectionMethod(name) || name == ModelRules || name == DiagnosticsLogs || name == TaskCancel || name == WorkspaceIndex || name == WorkspaceDiff || name == TaskHistory || name == SessionManage ||
+				return name == SharedContext || name == TurnSteering || name == TurnEffort || inspectionMethod(name) || executionIndexMethod(name) || name == ModelRules || name == DiagnosticsLogs || name == TaskCancel || name == WorkspaceIndex || name == SessionAgentStatus || name == WorkspaceDiff || name == TaskHistory || name == SessionManage ||
 					name == AgentProfilesRead || name == AgentProfilesManage || name == AgentProfilesUse || name == ProfileModelCandidates ||
 					name == WorkflowsRead || name == WorkflowsManage || name == WorkflowsUse || name == WorkflowsRun || name == WorkflowsControl || name == WorkflowsView ||
-					name == WorkflowModelSelection || name == OfficialLocalAuth || name == ModelFallbackNotice || mediaCapabilityName(name)
+					name == WorkflowModelSelection || name == OfficialLocalAuth || name == ACPLocalCommand || name == ModelFallbackNotice || mediaCapabilityName(name)
 			})
 		}
+		if slices.Contains(f.Capabilities, SharedContext) && !f.SupportsSharedContext() ||
+			slices.Contains(f.Capabilities, TurnSteering) && !allowsSteering(f.Capabilities) {
+			return nil, Error{Code: "protocol_error"}
+		}
+		if slices.Contains(f.Capabilities, SessionAgentStatus) && !allowsSessionAgentStatus(f.Capabilities) {
+			return nil, Error{Code: "protocol_error"}
+		}
 		wire.logs = f.logsMode()
+		if f.supportsTurnHandoff() && f.supportsTurnSelection() {
+			wire.readPayload, wire.writePayload = MaxHandoffPreviewPayloadBytes, MaxHandoffStartPayloadBytes
+		}
 		return &Client{wire: wire, ack: f}, nil
 	}
 	return nil, Error{Code: "protocol_error"}
@@ -1374,7 +1501,9 @@ func (c *Client) Send(id, method string, params any) error {
 	media := mediaCapability(method)
 	attachments := slices.Contains(c.ack.Capabilities, MediaAttachments)
 	readMedia := slices.Contains(c.ack.Capabilities, MediaRead)
-	if profiles != "" && (c.ack.Minor < 7 || !slices.Contains(c.ack.Capabilities, profiles)) ||
+	if sharedContextMethod(method) && !c.ack.SupportsSharedContext() ||
+		steeringMethod(method) && !c.ack.SupportsTurnSteering() || !executionIndexAllowed(method, c.ack.Capabilities) ||
+		profiles != "" && (c.ack.Minor < 7 || !slices.Contains(c.ack.Capabilities, profiles)) ||
 		workflows != "" && (c.ack.Minor < 7 || !slices.Contains(c.ack.Capabilities, workflows)) ||
 		media != "" && !slices.Contains(c.ack.Capabilities, media) ||
 		media == MediaVideoInput && !c.ack.SupportsVideoInput() ||
@@ -1407,11 +1536,23 @@ func (c *Client) Send(id, method string, params any) error {
 	if method == ListRoots && !c.ack.supportsListRoots() {
 		return Error{RequestID: id, Code: "unsupported_command"}
 	}
+	steering := steeringReply{method: method, id: id}
+	if method == SteerTurn {
+		if err := checkTypedRequestParams(params, func(p SteerTurnParams) error { steering.after = max(p.StartSeq, p.BindingSeq); return nil }); err != nil {
+			return err
+		}
+	}
+	if method == GetTurnSteers {
+		if err := checkTypedRequestParams(params, func(p GetTurnSteersParams) error { steering.run, steering.id = p.RunID, p.SteerID; return nil }); err != nil {
+			return err
+		}
+	}
 	var taskHistory TaskHistoryParams
 	if method == TaskHistory {
 		if err := checkTypedRequestParams(params, func(p TaskHistoryParams) error {
 			taskHistory = p
 			taskHistory.Workspace = ""
+			taskHistory.Steering = c.ack.SupportsTurnSteering()
 			taskHistory.ModelFallbackNotice = c.ack.SupportsModelFallbackNotice()
 			taskHistory.ProfileModelCandidates = c.ack.SupportsProfileModelCandidates()
 			if p.AdmissionSeq != nil {
@@ -1437,8 +1578,9 @@ func (c *Client) Send(id, method string, params any) error {
 			if p.IncludeInput && !c.ack.supportsTaskHistory() || p.IncludeMedia && !readMedia {
 				return Error{RequestID: id, Code: "unsupported_command"}
 			}
-			if p.IncludeInput || p.IncludeMedia || c.ack.SupportsProfileModelCandidates() {
+			if p.IncludeInput || p.IncludeMedia || c.ack.SupportsProfileModelCandidates() || c.ack.SupportsTurnSteering() {
 				history = p
+				history.Steering = c.ack.SupportsTurnSteering()
 				history.ModelFallbackNotice = c.ack.SupportsModelFallbackNotice()
 				history.ProfileModelCandidates = c.ack.SupportsProfileModelCandidates()
 				history.Workspace = ""
@@ -1472,6 +1614,31 @@ func (c *Client) Send(id, method string, params any) error {
 	if handoffQuery(method) && (!c.ack.supportsTurnHandoff() || method == PrepareHandoff && !c.ack.supportsTurnSelection()) {
 		return Error{RequestID: id, Code: "unsupported_command"}
 	}
+	var shared sharedContextReply
+	if method == UpdateSharedContext || method == GetTurnHandoff && c.ack.SupportsSharedContext() {
+		shared.method = method
+	}
+	if method == ReadSharedContext {
+		if err := checkTypedRequestParams(params, func(p ReadSharedContextParams) error {
+			shared = p.sharedReply()
+			return nil
+		}); err != nil {
+			return err
+		}
+	}
+	if method == PrepareHandoff {
+		if err := checkTypedRequestParams(params, func(p PrepareHandoffParams) error {
+			if p.Context != nil {
+				if !c.ack.SupportsSharedContext() {
+					return Error{RequestID: id, Code: "unsupported_command"}
+				}
+				shared = p.previewReply()
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+	}
 	if method == ProfileSave && !c.ack.SupportsProfileModelCandidates() {
 		if err := checkTypedRequestParams(params, func(p ProfileSaveParams) error {
 			if p.Profile.UsesModelCandidates() {
@@ -1501,17 +1668,21 @@ func (c *Client) Send(id, method string, params any) error {
 			return err
 		}
 	}
-	var mediaTurn *mediaTurnReply
+	var turn *turnReply
 	if method == methodStartTurn {
 		if err := checkTypedRequestParams(params, func(p StartTurnParams) error {
-			if p.NeedsMediaPrivacy(c.ack.SupportsVideoInput(), c.ack.SupportsMediaOutput()) {
-				mediaTurn = &mediaTurnReply{}
+			if h := p.Handoff; h != nil && (h.Context != nil || h.Action != "" || h.ConfirmNew) && !c.ack.SupportsSharedContext() {
+				return Error{RequestID: id, Code: "unsupported_command"}
+			}
+			private := p.NeedsMediaPrivacy(c.ack.SupportsVideoInput(), c.ack.SupportsMediaOutput()) || p.Handoff != nil && p.Handoff.Context != nil
+			if private || p.Handoff != nil && p.ProfileRef == nil {
+				turn = &turnReply{mediaPrivacy: private}
 				if p.SessionID != nil {
-					mediaTurn.treeID = *p.SessionID
+					turn.treeID = *p.SessionID
 				}
 			}
 			if p.hasSelection() && !c.ack.supportsTurnSelection() || p.TimeoutMS != nil && !c.ack.supportsTurnDeadline() ||
-				p.Handoff != nil && !c.ack.supportsTurnHandoff() || p.ProfileRef != nil && !c.ack.supportsProfileUse() ||
+				p.Handoff != nil && (!c.ack.supportsTurnHandoff() || !c.ack.supportsTurnSelection()) || p.ProfileRef != nil && !c.ack.supportsProfileUse() ||
 				p.Attachments != nil && !attachments {
 				return Error{RequestID: id, Code: "unsupported_command"}
 			}
@@ -1523,7 +1694,7 @@ func (c *Client) Send(id, method string, params any) error {
 			return err
 		}
 	}
-	frame, err := EncodeFrame(Request{InstanceID: c.ack.InstanceID, RequestID: id, Method: method, Params: params})
+	frame, err := encodeFrame(Request{InstanceID: c.ack.InstanceID, RequestID: id, Method: method, Params: params}, sendParams)
 	if err != nil {
 		return err
 	}
@@ -1539,21 +1710,29 @@ func (c *Client) Send(id, method string, params any) error {
 	}
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
-	if configCapability(method) == ModelRules {
+	if method == ConfigGet {
+		c.privateRequests.Store(id, params.(interface{ configReply() configGetReply }).configReply())
+	} else if configCapability(method) == ModelRules {
 		c.privateRequests.Store(id, params.(interface{ ruleReply() modelRuleReply }).ruleReply())
 	} else if media != "" {
 		c.privateRequests.Store(id, params.(interface{ mediaReply() mediaReply }).mediaReply())
 	} else if method == WorkspaceDiff {
 		c.privateRequests.Store(id, params.(interface{ diffReply() workspaceDiffReply }).diffReply())
-	} else if history.IncludeInput || history.IncludeMedia || history.ProfileModelCandidates {
+	} else if executionIndexMethod(method) {
+		c.privateRequests.Store(id, params.(interface{ indexReply() executionIndexReply }).indexReply())
+	} else if steeringMethod(method) {
+		c.privateRequests.Store(id, steering)
+	} else if history.IncludeInput || history.IncludeMedia || history.ProfileModelCandidates || history.Steering {
 		c.privateRequests.Store(id, history)
 	} else if method == TaskHistory {
 		c.privateRequests.Store(id, taskHistory)
+	} else if shared.method != "" {
+		c.privateRequests.Store(id, shared)
 	} else if method == GetInteraction && readMedia {
 		c.privateRequests.Store(id, interaction)
-	} else if mediaTurn != nil {
-		c.privateRequests.Store(id, *mediaTurn)
-	} else if taskHistoryMethod(method) || sessionManageMethod(method) || method == WorkflowStart || workflowControlMethod(method) {
+	} else if turn != nil {
+		c.privateRequests.Store(id, *turn)
+	} else if method == PrepareHandoff || taskHistoryMethod(method) || sessionManageMethod(method) || method == ListSessions || method == WorkflowStart || workflowControlMethod(method) {
 		c.privateRequests.Store(id, method)
 	} else if workflowViewMethod(method) {
 		c.privateRequests.Store(id, params.(interface{ viewReply() workflowViewReply }).viewReply())
@@ -1595,6 +1774,14 @@ func (c *Client) ListWorkspaces(id string, params ListWorkspacesParams) error {
 // ListSessions sends a read-only query for one page of sessions in a workspace.
 func (c *Client) ListSessions(id string, params ListSessionsParams) error {
 	return c.Send(id, ListSessions, params)
+}
+
+func (c *Client) ProfileUsage(id string, params ProfileUsageParams) error {
+	return c.Send(id, ProfileUsage, params)
+}
+
+func (c *Client) ListWorkflowRuns(id string, params ListWorkflowRunsParams) error {
+	return c.Send(id, ListWorkflowRuns, params)
 }
 
 func (c *Client) WorkspaceDiff(id string, params WorkspaceDiffParams) error {
@@ -1640,15 +1827,36 @@ func (c *Client) Read() (Frame, error) {
 		switch f := frame.(type) {
 		case Result:
 			method, _ := c.privateRequests.LoadAndDelete(f.RequestID)
-			if want, ok := method.(mediaTurnReply); ok {
+			if want, ok := method.(turnReply); ok {
 				started, ok := f.Value.(StartTurnResult)
-				if !ok || frameBytes > maxReceiptBytes || !hexIDPattern.MatchString(started.RunID) ||
+				if !ok || frameBytes > maxReceiptBytes || started.RunID == "" || want.mediaPrivacy && !hexIDPattern.MatchString(started.RunID) ||
 					want.treeID != "" && started.TreeID != want.treeID {
 					return Error{RequestID: f.RequestID, Code: "run_unresolved"}, nil
 				}
 				return f, nil
 			}
-			if lacksTurnEffort(c.ack.Capabilities, f.Value) {
+			if want, ok := method.(sharedContextReply); ok {
+				if !want.matches(f.Value) || want.method == UpdateSharedContext && frameBytes > maxReceiptBytes {
+					if want.method == UpdateSharedContext {
+						return Error{RequestID: f.RequestID, Code: "run_unresolved"}, nil
+					}
+					return Error{RequestID: f.RequestID, Code: "protocol_error"}, nil
+				}
+				return f, nil
+			}
+			if v, preview := f.Value.(PrepareHandoffResult); preview != (method == PrepareHandoff) || v.Plan != nil {
+				return Error{RequestID: f.RequestID, Code: "protocol_error"}, nil
+			}
+			if v, ok := f.Value.(TurnHandoffResult); ok && v.Handoff != nil && (v.Handoff.Reason != "" || v.Handoff.Import != nil) {
+				return Error{RequestID: f.RequestID, Code: "protocol_error"}, nil
+			}
+			if page, ok := f.Value.(ListSessionsResult); ok || method == ListSessions {
+				if !ok || method != ListSessions || !page.matchesStatus(allowsSessionAgentStatus(c.ack.Capabilities)) {
+					return Error{RequestID: f.RequestID, Code: "protocol_error"}, nil
+				}
+				return f, nil
+			}
+			if lacksTurnEffort(c.ack.Capabilities, f.Value) || lacksOfficialAuth(c.ack.Capabilities, f.Value) {
 				return Error{RequestID: f.RequestID, Code: "protocol_error"}, nil
 			}
 			if want, ok := method.(interface{ matches(any) bool }); ok {
@@ -1678,10 +1886,10 @@ func (c *Client) Read() (Frame, error) {
 				}
 			}
 			switch value := f.Value.(type) {
-			case ModelRuleGetResult, ModelRulePreviewResult, ModelRuleSaveResult,
+			case ConfigGetResult, ModelRuleGetResult, ModelRulePreviewResult, ModelRuleSaveResult,
 				ProfileGetResult, ProfilePreflightResult, WorkflowsListResult, WorkflowGetResult, WorkflowWriteResult, WorkflowPreflightResult,
-				WorkflowViewResult, WorkflowSubscribeResult, MediaUploadResult, MediaUploadBeginResult, MediaUploadChunkResult,
-				MediaUploadCommitResult, MediaStatResult, MediaReadResult, MediaExportResult, WorkspaceDiffResult, TaskHistoryResult:
+				WorkflowViewResult, WorkflowSubscribeResult, UsagePage, WorkflowRunsPage, MediaUploadResult, MediaUploadBeginResult, MediaUploadChunkResult,
+				MediaUploadCommitResult, MediaStatResult, MediaReadResult, MediaExportResult, WorkspaceDiffResult, TaskHistoryResult, ReadSharedContextResult, SteerTurnResult, TurnSteersResult:
 				// Private replies belong to their outstanding requests.
 				return Error{RequestID: f.RequestID, Code: "protocol_error"}, nil
 			case HistoryInputReadResult:
@@ -1689,7 +1897,7 @@ func (c *Client) Read() (Frame, error) {
 					return f, nil
 				}
 			case RootHistoryResult:
-				if !dedicated && value.matchesOptions(false, false, c.ack.SupportsModelFallbackNotice(), false) {
+				if !dedicated && value.matchesOptions(false, false, c.ack.SupportsModelFallbackNotice(), false, false) {
 					return f, nil
 				}
 			case InteractionResult:
@@ -1727,6 +1935,15 @@ func (c *Client) Read() (Frame, error) {
 			}
 		case Error:
 			method, _ := c.privateRequests.LoadAndDelete(f.RequestID)
+			if want, ok := method.(sharedContextReply); ok {
+				if want.method == UpdateSharedContext && frameBytes > maxReceiptBytes {
+					return Error{RequestID: f.RequestID, Code: "run_unresolved"}, nil
+				}
+				f = SafeSharedContextError(f)
+			}
+			if _, ok := method.(steeringReply); ok {
+				f.Detail = ""
+			}
 			if _, ok := method.(RootHistoryParams); ok {
 				method = RootHistory
 			}
@@ -1742,13 +1959,15 @@ func (c *Client) Read() (Frame, error) {
 				} else {
 					f = SafeProfileUseError(f)
 				}
+			} else if _, ok := method.(executionIndexReply); ok || method == ListSessions {
+				f = SafeIndexError(f)
 			} else if _, ok := method.(workspaceDiffReply); ok {
 				if frameBytes+maxRequestID-len(f.RequestID) > MaxPayloadBytes {
 					return Error{RequestID: f.RequestID, Code: "protocol_error"}, nil
 				}
 				f = SafeWorkspaceDiffError(f)
-			} else if _, ok := method.(mediaTurnReply); ok {
-				if frameBytes > maxReceiptBytes || !validStartTurnError(f) {
+			} else if want, ok := method.(turnReply); ok {
+				if frameBytes > maxReceiptBytes || want.mediaPrivacy && !validStartTurnError(f) || f.Diagnostic != nil {
 					return Error{RequestID: f.RequestID, Code: "run_unresolved"}, nil
 				}
 			} else if want, ok := method.(mediaReply); ok {

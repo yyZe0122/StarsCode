@@ -171,7 +171,7 @@ func decodeWorkflowViewParams(method string, raw json.RawMessage) (any, error) {
 		}
 		return s, nil
 	}
-	if len(o) != 0 && (o.decode(map[string]any{"head_seq": (*wireSequence)(&p.HeadSeq), "after_key": &p.AfterKey}, nil) != nil ||
+	if len(o) != 0 && (o.decode(map[string]any{"head_seq": (*wireSequence)(&p.HeadSeq), "after_key": (*unicodeText)(&p.AfterKey)}, nil) != nil ||
 		p.HeadSeq == 0 || !validWorkflowKey(p.AfterKey)) {
 		return nil, errWorkflowParams
 	}

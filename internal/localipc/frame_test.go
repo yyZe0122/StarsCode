@@ -47,7 +47,7 @@ func mustRead(t *testing.T, r io.Reader) Frame {
 }
 
 func TestFrameLengthAndTransportBoundaries(t *testing.T) {
-	for _, n := range []uint32{0, MaxPayloadBytes + 1, math.MaxUint32} {
+	for _, n := range []uint32{0, MaxHandoffStartPayloadBytes + 1, math.MaxUint32} {
 		var header [frameHeaderSize]byte
 		binary.BigEndian.PutUint32(header[:], n)
 		frame, err := ReadFrame(bytes.NewReader(header[:]))

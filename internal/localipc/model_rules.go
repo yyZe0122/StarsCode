@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
+	"github.com/yyZe0122/starscode/v2/internal/promptlang"
 )
 
 const (
@@ -28,12 +29,13 @@ type ModelRuleTarget struct {
 }
 
 type ModelRuleDraft struct {
-	Target              ModelRuleTarget    `json:"target"`
-	ExpectedRevision    string             `json:"expected_revision"`
-	Text                string             `json:"text"`
-	ProfileRef          *driver.ProfileRef `json:"profile_ref,omitempty"`
-	NoProfileCandidates bool               `json:"-"`
-	NoAntigravity       bool               `json:"-"`
+	PromptLanguage      promptlang.Language `json:"prompt_language,omitempty"`
+	Target              ModelRuleTarget     `json:"target"`
+	ExpectedRevision    string              `json:"expected_revision"`
+	Text                string              `json:"text"`
+	ProfileRef          *driver.ProfileRef  `json:"profile_ref,omitempty"`
+	NoProfileCandidates bool                `json:"-"`
+	NoAntigravity       bool                `json:"-"`
 }
 
 type ModelRuleSaveParams struct {
@@ -103,7 +105,8 @@ func decodeRuleDraft(raw json.RawMessage) (ModelRuleDraft, error) {
 	var target json.RawMessage
 	o, err := parseObject(raw)
 	if err != nil || o.decode(map[string]any{"target": &target, "expected_revision": &p.ExpectedRevision, "text": &p.Text},
-		map[string]any{"profile_ref": &p.ProfileRef}) != nil || !driver.ValidProfileRevision(p.ExpectedRevision) || len(p.Text) > driver.MaxRuleFileBytes {
+		map[string]any{"profile_ref": &p.ProfileRef, "prompt_language": &p.PromptLanguage}) != nil ||
+		!driver.ValidProfileRevision(p.ExpectedRevision) || len(p.Text) > driver.MaxRuleFileBytes {
 		return p, errConfigParams
 	}
 	p.Target, err = decodeRuleTarget(target)

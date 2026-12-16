@@ -26,6 +26,7 @@ type RootHistoryParams struct {
 	IncludeMedia           bool   `json:"include_media,omitempty"`
 	ModelFallbackNotice    bool   `json:"-"` // Set from the connection, never a request option.
 	ProfileModelCandidates bool   `json:"-"`
+	Steering               bool   `json:"-"`
 }
 
 type RootHistoryResult struct {
@@ -43,6 +44,8 @@ type RootHistoryPage struct {
 }
 
 type RootHistoryRecord struct {
+	SteerID   string                `json:"steer_id,omitempty"`
+	Steered   bool                  `json:"steered,omitempty"`
 	Seq       int64                 `json:"seq,string"`
 	At        string                `json:"at"`
 	RunID     string                `json:"run_id"`
@@ -51,6 +54,7 @@ type RootHistoryRecord struct {
 	Text      string                `json:"text,omitempty"`
 	Tool      string                `json:"tool,omitempty"`
 	State     string                `json:"state,omitempty"`
+	Reason    string                `json:"reason,omitempty"`
 	Input     *HistoryInput         `json:"input,omitempty"`
 	Media     *providerapi.MediaRef `json:"media,omitempty"`
 }
@@ -152,12 +156,15 @@ func (r *RootHistoryRecord) UnmarshalJSON(raw []byte) error {
 	optional := historyDisplayFields(r.Type, &r.Text, &r.Tool)
 	switch r.Type {
 	case "run.started":
-		optional = map[string]any{"input": &r.Input, "candidate": &r.Candidate}
+		optional = map[string]any{"input": &r.Input, "candidate": &r.Candidate, "steered": &r.Steered}
+	case SteerApplied:
+		required["steer_id"] = &r.SteerID
+		optional = map[string]any{"input": &r.Input}
 	case CandidateSwitched:
 		required["candidate"] = &r.Candidate
 	case "run.finished":
 		required["state"] = &r.State
-		optional = map[string]any{"candidate": &r.Candidate}
+		optional = map[string]any{"candidate": &r.Candidate, "reason": &r.Reason}
 		if o["media"] != nil {
 			ref, err := decodeMediaRef(o["media"])
 			if err != nil {
@@ -167,7 +174,13 @@ func (r *RootHistoryRecord) UnmarshalJSON(raw []byte) error {
 			delete(o, "media")
 		}
 	}
-	return o.decode(required, optional)
+	if err := o.decode(required, optional); err != nil {
+		return err
+	}
+	if o["steered"] != nil && !r.Steered {
+		return errSteering
+	}
+	return nil
 }
 
 func historyDisplayFields(kind string, text, tool *string) map[string]any {
@@ -189,7 +202,7 @@ func (p RootHistoryParams) matches(value any) bool {
 func (v RootHistoryResult) Matches(p RootHistoryParams) bool {
 	page := v.RootHistory
 	if page.TreeID != p.TreeID || page.HeadSeq != p.HeadSeq || page.RunID != p.RunID ||
-		!v.matchesOptions(p.IncludeInput, p.IncludeMedia, p.ModelFallbackNotice, p.ProfileModelCandidates) {
+		!v.matchesOptions(p.IncludeInput, p.IncludeMedia, p.ModelFallbackNotice, p.ProfileModelCandidates, p.Steering) {
 		return false
 	}
 	if !p.IncludeInput && !p.IncludeMedia && !p.ProfileModelCandidates || page.NextBeforeSeq == 0 {
@@ -200,9 +213,9 @@ func (v RootHistoryResult) Matches(p RootHistoryParams) bool {
 		(p.AfterSeq == nil || page.NextBeforeSeq > *p.AfterSeq)
 }
 
-func (v RootHistoryResult) matchesOptions(input, media, notices, candidates bool) bool {
+func (v RootHistoryResult) matchesOptions(input, media, notices, candidates, steering bool) bool {
 	for _, r := range v.RootHistory.Records {
-		if (r.Input != nil) != (input && r.Type == "run.started") || r.Media != nil && !media ||
+		if (r.Input != nil) != (input && (r.Type == "run.started" || r.Type == SteerApplied)) || !steering && (r.Type == SteerApplied || r.Steered) || r.Media != nil && !media ||
 			r.Type == driver.ModelFallback && !notices || r.Candidate != nil && !candidates {
 			return false
 		}
@@ -253,11 +266,17 @@ func validHistoryRange(head, first, last int64, more bool, count int) bool {
 }
 
 func (r RootHistoryRecord) validateContent() error {
+	if r.Reason != "" && (r.Type != "run.finished" || r.State != string(driver.TaskFailed) || r.Reason != string(driver.OfficialPermissionUnavailable)) {
+		return errors.New("localipc: invalid root failure reason")
+	}
 	if !r.Candidate.valid(r.Type, r.Seq, r.State, false) {
 		return errCandidate
 	}
+	if r.Steered && r.Type != "run.started" || r.Type != SteerApplied && r.SteerID != "" || r.Type == SteerApplied && (!validRequestID(r.SteerID) || r.Input != nil && r.Input.Bytes > HistoryInputInlineBytes) {
+		return errSteering
+	}
 	if r.Input != nil {
-		if r.Type != "run.started" || r.Input.Kind != "user" {
+		if r.Type != "run.started" && r.Type != SteerApplied || r.Input.Kind != "user" {
 			return errors.New("localipc: invalid root history input")
 		}
 		if err := r.Input.validate(); err != nil {
@@ -265,7 +284,7 @@ func (r RootHistoryRecord) validateContent() error {
 		}
 	}
 	switch r.Type {
-	case "run.started", CandidateSwitched:
+	case "run.started", CandidateSwitched, SteerApplied:
 		if r.Text == "" && r.Tool == "" && r.State == "" {
 			return nil
 		}

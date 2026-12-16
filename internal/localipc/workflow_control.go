@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
+	"github.com/yyZe0122/starscode/v2/internal/promptlang"
 	"github.com/yyZe0122/starscode/v2/internal/workflow"
 )
 
@@ -25,6 +26,7 @@ func workflowControlMethod(method string) bool {
 }
 
 type WorkflowDecideParams struct {
+	PromptLanguage   promptlang.Language  `json:"prompt_language,omitempty"`
 	Workspace        string               `json:"workspace"`
 	TreeID           string               `json:"tree_id"`
 	PendingID        string               `json:"pending_id"`
@@ -72,7 +74,8 @@ func decodeWorkflowControlParams(method string, raw json.RawMessage) (any, error
 	switch method {
 	case WorkflowDecide:
 		var args json.RawMessage
-		if o.decode(map[string]any{"action": &p.Action, "args": &args}, nil) != nil || !p.Args.decode(p.Action, args) {
+		if o.decode(map[string]any{"action": &p.Action, "args": &args}, map[string]any{"prompt_language": &p.PromptLanguage}) != nil ||
+			!p.Args.decode(p.Action, args) {
 			return nil, errWorkflowParams
 		}
 		return p, nil
@@ -100,14 +103,14 @@ func (a *WorkflowDecisionArgs) decode(action string, raw json.RawMessage) bool {
 		return len(o) == 0
 	case "redirect":
 		if o["node_id"] != nil {
-			return o.decode(map[string]any{"node_id": &a.NodeID}, nil) == nil && driver.ValidProfileID(a.NodeID)
+			return o.decode(map[string]any{"node_id": (*unicodeText)(&a.NodeID)}, nil) == nil && driver.ValidProfileID(a.NodeID)
 		}
-		return o.decode(map[string]any{"edge_id": &a.EdgeID, "review_seq": (*wireSequence)(&a.ReviewSeq)}, nil) == nil &&
+		return o.decode(map[string]any{"edge_id": (*unicodeText)(&a.EdgeID), "review_seq": (*wireSequence)(&a.ReviewSeq)}, nil) == nil &&
 			driver.ValidProfileID(a.EdgeID) && a.ReviewSeq > 0
 	case "amend":
 		if len(o) == 0 || o.decode(nil, map[string]any{
 			"max_total_attempts": &a.MaxTotalAttempts, "max_retries": (*workflowLimits)(&a.MaxRetries),
-			"max_reworks": (*workflowLimits)(&a.MaxReworks), "node_id": &a.NodeID,
+			"max_reworks": (*workflowLimits)(&a.MaxReworks), "node_id": (*unicodeText)(&a.NodeID),
 			"model": (*unicodeText)(&a.Model), "input": (*unicodeText)(&a.Input),
 		}) != nil {
 			return false
@@ -135,7 +138,7 @@ type workflowLimits map[string]int
 
 func (limits *workflowLimits) UnmarshalJSON(raw []byte) error {
 	o, err := parseObject(raw)
-	if err != nil || len(o) == 0 {
+	if err != nil || len(o) == 0 || !driver.ValidJSONUnicode(raw) {
 		return errWorkflowParams
 	}
 	values := make(workflowLimits, len(o))

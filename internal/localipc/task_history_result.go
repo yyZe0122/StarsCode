@@ -26,6 +26,8 @@ type TaskHistoryPage struct {
 // AdmissionSeq always identifies the invocation of the page's task. On
 // child.admitted, Child identifies the direct child in the same RunID.
 type TaskHistoryRecord struct {
+	SteerID      string           `json:"steer_id,omitempty"`
+	Steered      bool             `json:"steered,omitempty"`
 	Seq          int64            `json:"seq,string"`
 	At           string           `json:"at"`
 	RunID        string           `json:"run_id"`
@@ -93,6 +95,12 @@ func (r *TaskHistoryRecord) UnmarshalJSON(raw []byte) error {
 	case "run.started", "task.admitted":
 		required["input"] = &r.Input
 		optional = map[string]any{"candidate": &r.Candidate}
+		if r.Type == "run.started" {
+			optional["steered"] = &r.Steered
+		}
+	case SteerApplied:
+		required["steer_id"] = &r.SteerID
+		required["input"] = &r.Input
 	case CandidateSwitched:
 		required["candidate"] = &r.Candidate
 	case "child.admitted":
@@ -102,10 +110,12 @@ func (r *TaskHistoryRecord) UnmarshalJSON(raw []byte) error {
 		required["state"] = &r.State
 	case "task.state":
 		required["state"] = &r.State
+		optional = map[string]any{"reason": &r.Reason}
 	case "task.cancel_requested":
 		required["reason"] = &r.Reason
 	}
-	if o.decode(required, optional) != nil {
+	if o.decode(required, optional) != nil || o["steered"] != nil && !r.Steered || r.Type == "task.state" && o["reason"] != nil &&
+		(r.State != "failed" || !driver.ValidTaskStartReason(r.Reason)) {
 		return errTaskHistoryPage
 	}
 	return nil
@@ -148,6 +158,16 @@ func (r TaskHistoryRecord) validateContent(p TaskHistoryPage) error {
 	if !r.Candidate.valid(r.Type, r.Seq, r.State, !root) || r.Candidate != nil && r.Candidate.AdmissionSeq != r.AdmissionSeq {
 		return errTaskHistoryPage
 	}
+	if r.Steered && r.Type != "run.started" || r.Type != SteerApplied && r.SteerID != "" {
+		return errTaskHistoryPage
+	}
+	if r.Type == SteerApplied {
+		if !root || r.AdmissionSeq == r.Seq || !validRequestID(r.SteerID) || r.Input == nil || r.Input.Kind != "user" ||
+			r.Input.Bytes > HistoryInputInlineBytes || r.Child != nil || r.Text != "" || r.Tool != "" || r.State != "" || r.Reason != "" {
+			return errTaskHistoryPage
+		}
+		return r.Input.validate()
+	}
 	if r.AdmissionSeq == r.Seq {
 		if r.Input == nil || r.Child != nil || r.Text != "" || r.Tool != "" || r.State != "" || r.Reason != "" ||
 			root && (r.Type != "run.started" || r.Input.Kind != "user") ||
@@ -157,7 +177,7 @@ func (r TaskHistoryRecord) validateContent(p TaskHistoryPage) error {
 		return r.Input.validate()
 	}
 	if r.Input != nil || r.Child != nil && r.Type != "child.admitted" ||
-		r.Reason != "" && r.Type != "task.cancel_requested" ||
+		r.Reason != "" && r.Type != "task.cancel_requested" && r.Type != "task.state" ||
 		r.State != "" && r.Type != "task.state" && r.Type != "run.finished" && r.Type != "task_end" {
 		return errTaskHistoryPage
 	}
@@ -174,6 +194,9 @@ func (r TaskHistoryRecord) validateContent(p TaskHistoryPage) error {
 		valid = !root
 	case "task.state":
 		valid = r.State == "running" || r.State == "waiting" || !root && (r.State == "failed" || r.State == "cancelled")
+		if r.Reason != "" {
+			valid = !root && r.State == "failed" && driver.ValidTaskStartReason(r.Reason)
+		}
 	case "task.cancel_requested":
 		switch r.Reason {
 		case "cancel_run", "core_closing":
@@ -190,9 +213,9 @@ func (r TaskHistoryRecord) validateContent(p TaskHistoryPage) error {
 	return nil
 }
 
-func (v TaskHistoryResult) matchesNotices(notices, candidates bool) bool {
+func (v TaskHistoryResult) matchesNotices(notices, candidates, steering bool) bool {
 	return !slices.ContainsFunc(v.TaskHistory.Records, func(r TaskHistoryRecord) bool {
-		return r.Type == driver.ModelFallback && !notices || r.Candidate != nil && !candidates
+		return !steering && (r.Type == SteerApplied || r.Steered) || r.Type == driver.ModelFallback && !notices || r.Candidate != nil && !candidates
 	})
 }
 
@@ -205,7 +228,7 @@ func (p TaskHistoryParams) matches(value any) bool {
 func (v TaskHistoryResult) Matches(p TaskHistoryParams) bool {
 	page := v.TaskHistory
 	if page.TreeID != p.TreeID || page.TaskID != p.TaskID || page.HeadSeq != p.HeadSeq ||
-		!v.matchesNotices(p.ModelFallbackNotice, p.ProfileModelCandidates) ||
+		!v.matchesNotices(p.ModelFallbackNotice, p.ProfileModelCandidates, p.Steering) ||
 		p.BeforeSeq != nil && *p.BeforeSeq > p.HeadSeq ||
 		(page.AdmissionSeq == nil) != (p.AdmissionSeq == nil) ||
 		p.AdmissionSeq != nil && *page.AdmissionSeq != *p.AdmissionSeq {

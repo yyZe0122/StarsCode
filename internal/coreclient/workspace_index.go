@@ -23,6 +23,16 @@ func (c *Client) ListSessions(ctx context.Context, p localipc.ListSessionsParams
 	return result, workspaceIndexError(err)
 }
 
+func (c *Client) ProfileUsage(ctx context.Context, p localipc.ProfileUsageParams) (localipc.UsagePage, error) {
+	result, _, err := query[localipc.UsagePage](ctx, c, localipc.ProfileUsage, p)
+	return result, workspaceIndexError(err)
+}
+
+func (c *Client) ListWorkflowRuns(ctx context.Context, p localipc.ListWorkflowRunsParams) (localipc.WorkflowRunsPage, error) {
+	result, _, err := query[localipc.WorkflowRunsPage](ctx, c, localipc.ListWorkflowRuns, p)
+	return result, workspaceIndexError(err)
+}
+
 // Paths and titles can appear in peer diagnostics and transport errors.
 func workspaceIndexError(err error) error {
 	switch err {
@@ -30,11 +40,5 @@ func workspaceIndexError(err error) error {
 		return err
 	}
 	problem, _ := err.(localipc.Error)
-	switch problem.Code {
-	case "unsupported_command", "instance_changed", "protocol_error", "invalid_workspace",
-		"core_closing", "storage_error", "invalid_result", "receipt_too_large":
-	default:
-		problem.Code = "command_failed"
-	}
-	return localipc.Error{RequestID: problem.RequestID, Code: problem.Code}
+	return localipc.SafeIndexError(problem)
 }

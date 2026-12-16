@@ -155,13 +155,13 @@ func decodeProfileParams(method string, raw json.RawMessage) (profileParams, err
 	}
 	if method == ProfilesList {
 		p := ProfilesListParams{Workspace: workspace, Scope: scope, Limit: ProfilesListLimit}
-		if o.decode(nil, map[string]any{"after_id": &p.AfterID, "limit": &p.Limit}) != nil ||
+		if o.decode(nil, map[string]any{"after_id": (*unicodeText)(&p.AfterID), "limit": &p.Limit}) != nil ||
 			o["after_id"] != nil && !driver.ValidProfileID(p.AfterID) || p.Limit < 1 || p.Limit > ProfilesListLimit {
 			return nil, errProfileParams
 		}
 		return p, nil
 	}
-	if o.take("profile_id", &id) != nil || !driver.ValidProfileID(id) {
+	if o.take("profile_id", (*unicodeText)(&id)) != nil || !driver.ValidProfileID(id) {
 		return nil, errProfileParams
 	}
 	if method == ProfileGet {
@@ -195,7 +195,7 @@ func decodeProfileParams(method string, raw json.RawMessage) (profileParams, err
 	return nil, errProfileParams
 }
 
-func readProfile(ctx context.Context, host profilesReadHost, id string, params profileParams, candidates bool) (any, error) {
+func readProfile(ctx context.Context, host profilesReadHost, id string, params profileParams, candidates, usage bool) (any, error) {
 	if p, ok := params.(ProfilesListParams); ok {
 		page, err := host.ProfilesList(ctx, p)
 		if err != nil {
@@ -203,6 +203,12 @@ func readProfile(ctx context.Context, host profilesReadHost, id string, params p
 		}
 		if !p.reply().matches(page) {
 			return nil, CommandError("invalid_result")
+		}
+		// Usage cards need the role kind, never the full profile prompt.
+		if !usage {
+			for i := range page.Profiles {
+				page.Profiles[i].Kind = ""
+			}
 		}
 		return page.fit(id)
 	}

@@ -72,7 +72,7 @@ func (s *WorkflowSummary) UnmarshalJSON(raw []byte) error {
 	o, err := parseObject(raw)
 	var row WorkflowSummary
 	if err != nil || !takeWorkflowDiagnostic(o, &row.Diagnostic) || o.decode(map[string]any{
-		"workflow_id": &row.WorkflowID, "display_name": (*unicodeText)(&row.DisplayName),
+		"workflow_id": (*unicodeText)(&row.WorkflowID), "display_name": (*unicodeText)(&row.DisplayName),
 		"scope": &row.Scope, "revision": &row.Revision, "state": &row.State,
 	}, map[string]any{"shadows": &row.Shadows, "shadowed_by": &row.ShadowedBy}) != nil ||
 		o["shadows"] != nil && len(row.Shadows) == 0 || o["shadowed_by"] != nil && row.ShadowedBy == "" {
@@ -102,7 +102,7 @@ func (v WorkflowsListResult) validate() error {
 func (n *WorkflowNodePreflight) UnmarshalJSON(raw []byte) error {
 	o, err := parseObject(raw)
 	var node WorkflowNodePreflight
-	if err != nil || o.decode(map[string]any{"node_id": &node.NodeID, "state": &node.State, "reason": &node.Reason},
+	if err != nil || o.decode(map[string]any{"node_id": (*unicodeText)(&node.NodeID), "state": &node.State, "reason": &node.Reason},
 		map[string]any{"driver": &node.Driver}) != nil || o["driver"] != nil && !tokenPattern.MatchString(node.Driver) ||
 		!driver.ValidProfileID(node.NodeID) {
 		return errWorkflowResult
@@ -113,13 +113,22 @@ func (n *WorkflowNodePreflight) UnmarshalJSON(raw []byte) error {
 			return errWorkflowResult
 		}
 	case "conditional":
-		if node.Reason != "parent_call_required" && node.Reason != "worktree_check_required" && node.Reason != "human_approval_required" ||
-			node.Reason == "human_approval_required" && node.Driver != "" {
+		switch node.Reason {
+		case "parent_call_required", "worktree_check_required", "parent_permission_narrowed":
+		case "human_approval_required":
+			if node.Driver != "" {
+				return errWorkflowResult
+			}
+		default:
 			return errWorkflowResult
 		}
 	case "blocked":
-		if node.Reason != "profile_conflict" && !profileBlockedReason(node.Reason) {
-			return errWorkflowResult
+		switch node.Reason {
+		case "profile_conflict", "star_task_missing", "task_disabled", "host_tasks_unsupported", "parent_delegation_blocked":
+		default:
+			if !profileBlockedReason(node.Reason) {
+				return errWorkflowResult
+			}
 		}
 	default:
 		return errWorkflowResult
@@ -133,7 +142,7 @@ func decodeWorkflowResult(o object, frameBytes int) (any, error) {
 	case o["workflows"] != nil:
 		var v WorkflowsListResult
 		if o.decode(map[string]any{"workflows": &v.Workflows, "truncated": &v.Truncated},
-			map[string]any{"next_after_id": &v.NextAfterID}) != nil || (o["next_after_id"] != nil) != v.Truncated {
+			map[string]any{"next_after_id": (*unicodeText)(&v.NextAfterID)}) != nil || (o["next_after_id"] != nil) != v.Truncated {
 			return nil, errWorkflowResult
 		}
 		return v, v.validate()
@@ -170,7 +179,7 @@ func decodeWorkflowResult(o object, frameBytes int) (any, error) {
 	var r WorkflowWriteReceipt
 	fields, err := parseObject(o["workflow_write"])
 	if len(o) != 1 || err != nil || fields.decode(map[string]any{
-		"scope": &r.Scope, "workflow_id": &r.WorkflowID, "revision": &r.Revision,
+		"scope": &r.Scope, "workflow_id": (*unicodeText)(&r.WorkflowID), "revision": &r.Revision,
 	}, map[string]any{"state": &r.State}) != nil || !r.Scope.Valid() || !driver.ValidProfileID(r.WorkflowID) {
 		return nil, errWorkflowResult
 	}

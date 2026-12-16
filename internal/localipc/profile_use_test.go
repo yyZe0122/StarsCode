@@ -136,6 +136,15 @@ func TestProfileUseStrictReferencesAndParentIdentity(t *testing.T) {
 		!bytes.Contains(wire, []byte(`"admission_seq":"9223372036854775807"`)) {
 		t.Fatal("lost parent identity")
 	}
+	p.Ref.ProfileID = "../id"
+	for _, frame := range []Request{
+		{testInstance, "a", ProfilePreflight, p},
+		{testInstance, "a", methodStartTurn, StartTurnParams{Workspace: "w", Input: "i", ProfileRef: &p.Ref}},
+	} {
+		if got := mustRead(t, bytes.NewReader(mustEncode(t, frame))); !reflect.DeepEqual(got, frame) {
+			t.Fatalf("changed profile reference: %#v", got)
+		}
+	}
 	for _, arg := range []any{(*ProfilePreflightParams)(nil), ProfileGetParams{}, json.RawMessage("{}")} {
 		if _, err := EncodeFrame(Request{testInstance, "a", ProfilePreflight, arg}); err == nil {
 			t.Fatal("accepted unrelated parameter type")
@@ -166,7 +175,7 @@ func TestProfileUseStrictReferencesAndParentIdentity(t *testing.T) {
 		bad[ProfilePreflight] = append(bad[ProfilePreflight], prefix+`,`+extra+`}`, prefix+parent+`"1",`+extra+`}}`)
 	}
 	for _, r := range []string{"null", "[]", "{}", strings.Replace(ref, "project", "unknown", 1),
-		strings.Replace(ref, "review", "../id", 1), strings.Replace(ref, indexKey, strings.Repeat("F", 64), 1),
+		strings.Replace(ref, "review", `../id\u0000`, 1), strings.Replace(ref, indexKey, strings.Repeat("F", 64), 1),
 		strings.Replace(ref, "scope", "Scope", 1), `{"\u0073cope":"global",` + ref[1:], `{"initial_prompt":"private",` + ref[1:]} {
 		bad[ProfilePreflight] = append(bad[ProfilePreflight], `{"workspace":"w","ref":`+r+`}`)
 		bad[methodStartTurn] = append(bad[methodStartTurn], `{"workspace":"w","input":"i","profile_ref":`+r+`}`)
@@ -337,7 +346,7 @@ func TestProfileStartSignsWholeReferenceAndComposesOptions(t *testing.T) {
 		sendClient(t, c, "same", methodStartTurn, other)
 		mustError(t, mustClientRead(t, c), "same", "request_id_conflict")
 	}
-	p.Input, p.TimeoutMS, p.Handoff = "combined", new(42), &HandoffConfirmation{Confirmed: true, BaseSeq: 1}
+	p.Input, p.TimeoutMS, p.Handoff = "combined", new(42), &HandoffConfirmation{Confirmed: true, BaseSeq: 1, Body: "summary"}
 	sendClient(t, c, "extra", methodStartTurn, &p)
 	if _, ok := mustClientRead(t, c).(Result); !ok || h.calls.Load() != 2 || len(s.writes) != 2 {
 		t.Fatal("wrong write count or composed gates")

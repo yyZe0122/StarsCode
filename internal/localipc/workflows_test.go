@@ -127,8 +127,12 @@ func TestWorkflowStrictCodecAndDiagnostics(t *testing.T) {
 	if h.calls.Load() != 1 {
 		t.Fatal("re-executed rejected save")
 	}
+	location := workflow.ValidationError{EdgeID: "../path", Field: "edge_id", Reason: "duplicate edge"}
+	if got, ok := workflowError(&location).(*workflow.ValidationError); !ok || *got != location {
+		t.Fatal("lost exact edge ID in diagnostic")
+	}
 	for _, bad := range []*workflow.ValidationError{
-		{EdgeID: "../path", Field: "edge_id", Reason: "duplicate edge"},
+		{EdgeID: "../path\n", Field: "edge_id", Reason: "duplicate edge"},
 		{NodeID: "star", Field: "api_key", Reason: "profile_conflict"},
 		{NodeID: "star", Field: "profile_ref", Reason: "private"},
 	} {

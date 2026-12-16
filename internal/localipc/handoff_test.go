@@ -1,6 +1,7 @@
 package localipc
 
 import (
+	"crypto/sha256"
 	"fmt"
 	"strings"
 	"testing"
@@ -11,7 +12,7 @@ type handoffTestHost struct{ fakeHost }
 func (h *handoffTestHost) PrepareHandoff(p PrepareHandoffParams) (PrepareHandoffResult, error) {
 	h.calls.Add(1)
 	return PrepareHandoffResult{
-		HandoffMetadata: HandoffMetadata{BaseSeq: 1, Bytes: len(*p.Body)},
+		HandoffMetadata: HandoffMetadata{BaseSeq: 1, Bytes: len(*p.Body), SHA256: fmt.Sprintf("%x", sha256.Sum256([]byte(*p.Body)))},
 		Body:            *p.Body,
 	}, nil
 }
@@ -19,6 +20,38 @@ func (h *handoffTestHost) PrepareHandoff(p PrepareHandoffParams) (PrepareHandoff
 func (h *handoffTestHost) GetTurnHandoff(RunParams) (TurnHandoffResult, error) {
 	h.calls.Add(1)
 	return TurnHandoffResult{}, nil
+}
+
+type handoffMediaHost struct {
+	handoffTestHost
+	mediaHost
+	mediaVideoHost
+	preview chan PrepareHandoffParams
+}
+
+func (h *handoffMediaHost) PrepareHandoff(p PrepareHandoffParams) (PrepareHandoffResult, error) {
+	h.preview <- p
+	return h.handoffTestHost.PrepareHandoff(p)
+}
+
+func TestHandoffPreviewUsesNegotiatedMediaGrants(t *testing.T) {
+	host := &handoffMediaHost{preview: make(chan PrepareHandoffParams, 1)}
+	s := testServer(t, host, TurnSelection, TurnHandoff, MediaAttachments, MediaVideoInput, MediaOutput)
+	for _, grants := range [][]string{nil, {MediaOutput}, {MediaAttachments, MediaVideoInput}, {MediaOutput, MediaAttachments, MediaVideoInput}} {
+		c, _ := inspectionClient(t, s, append([]string{TurnSelection, TurnHandoff}, grants...)...)
+		video, drawing := c.Negotiated().SupportsVideoInput(), c.Negotiated().SupportsMediaOutput()
+		sendClient(t, c, "prepare", PrepareHandoff, PrepareHandoffParams{
+			Workspace: "work", TreeID: testTree, Driver: "codex", Model: "desk/model", Body: new("text"),
+			VideoInput: !video, MediaOutput: !drawing,
+		})
+		if _, ok := mustClientRead(t, c).(Result); !ok {
+			t.Fatalf("preview failed for %v", grants)
+		}
+		if p := <-host.preview; p.VideoInput != video || p.MediaOutput != drawing {
+			t.Fatalf("grants %v gave video=%t drawing=%t", grants, p.VideoInput, p.MediaOutput)
+		}
+		_ = c.Close()
+	}
 }
 
 func TestHandoffNegotiationGatesCommandsBeforeFramesAndReceipts(t *testing.T) {

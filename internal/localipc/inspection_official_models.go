@@ -33,7 +33,7 @@ type OfficialModelsDiscoverParams struct {
 
 func validDiscoveryTarget(product, id, revision string) bool {
 	return (ValidOfficialSetupProduct(product) || product == providerconfig.ClaudeDriver) &&
-		(id == "" && revision == "" || driver.ValidRole(id) && officialDigest.MatchString(revision))
+		(id == "" && revision == "" || driver.ValidMachineID(id) && officialDigest.MatchString(revision))
 }
 
 func (p OfficialModelsDiscoverParams) Valid() bool {

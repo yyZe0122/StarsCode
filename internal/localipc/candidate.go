@@ -11,6 +11,7 @@ import (
 
 	"github.com/yyZe0122/starscode/v2/internal/agentprofile"
 	"github.com/yyZe0122/starscode/v2/internal/driver"
+	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
 	"github.com/yyZe0122/starscode/v2/internal/workflow"
 )
 
@@ -63,6 +64,16 @@ func (s *CandidateStep) UnmarshalJSON(raw []byte) error {
 var sensitiveCandidate = regexp.MustCompile(
 	`(?i)\b(?:authorization|cookie|api-?key|x-auth|(?:x|auth|access|private|api)-token)["']?[ \t]*:[ \t]*["']?[^\s"']` +
 		`|-----BEGIN (?:[a-z0-9-]+ )*PRIVATE KEY(?: BLOCK)?-----|data:(?:image|audio|video)/[^,\s]+,`)
+
+// ValidTurnTarget checks a published model and effort pair. An ACP thought
+// level is only meaningful for an ordinary root, never a template candidate.
+func (s CandidateStep) ValidTurnTarget() bool {
+	if s.Driver == providerconfig.ACPDriver {
+		return providerconfig.ValidACPThoughtLevel(s.Effort) && workflow.ValidModel(s.Model) &&
+			!sensitiveCandidate.MatchString(s.Model)
+	}
+	return s.validTarget(false)
+}
 
 func (s CandidateStep) validTarget(child bool) bool {
 	switch s.Driver {
@@ -193,6 +204,9 @@ func readEventValue(d *json.Decoder, raw []byte) (object, error) {
 			}
 			key := name.(string)
 			switch key {
+			case "shared", "shared_context", "shared_delivery", "resume_handoff", "resume_point",
+				"input_sha256", "tools_sha256", "native_sha256", "sent", "skipped", "import":
+				return nil, errSharedContext
 			case "candidate", "candidate_count", "candidate_exhausted", "session_binding", "initial_prompt", "fallbacks":
 				return nil, errCandidate
 			}
@@ -235,6 +249,16 @@ func (e TreeEvent) validateCandidate() error {
 		p, err = readEventValue(d, raw)
 		if err != nil {
 			return err
+		}
+	}
+	if e.Type == "task.state" && p["reason"] != nil {
+		var run, task, state, reason string
+		var admission int64
+		if p.decode(map[string]any{
+			"run_id": &run, "task_id": &task, "admission_seq": &admission, "state": &state, "reason": &reason,
+		}, nil) != nil || !hexIDPattern.MatchString(run) || !hexIDPattern.MatchString(task) || task == e.TreeID ||
+			admission < 1 || admission >= e.Seq || state != "failed" || !driver.ValidTaskStartReason(reason) {
+			return errors.New("localipc: invalid task startup failure reason")
 		}
 	}
 	n := e.Candidate

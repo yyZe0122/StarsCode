@@ -123,8 +123,13 @@ func decodeInspectionResult(value object, method string) (any, error) {
 	raw := value[method]
 	o, err := parseObject(raw)
 	var source InspectionSource
-	if len(value) != 1 || err != nil || !pairedSurrogates(raw) ||
-		o.take("checked_at", &source.CheckedAt) != nil || !validTimestamp(source.CheckedAt) {
+	if len(value) != 1 || err != nil || !pairedSurrogates(raw) {
+		return nil, errInspectionResult
+	}
+	if method == ACPInspect {
+		return decodeACPInspectReport(o)
+	}
+	if o.take("checked_at", &source.CheckedAt) != nil || !validTimestamp(source.CheckedAt) {
 		return nil, errInspectionResult
 	}
 	if method == ModelMetadataRefresh {

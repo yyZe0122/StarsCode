@@ -15,6 +15,7 @@ const (
 	ConfigCatalog     = "config_catalog"
 	ConfigManage      = "config_manage"
 	OfficialLocalAuth = "official_local_auth"
+	ACPLocalCommand   = "acp_local_command"
 	ConfigGet         = "config_get"
 	ConfigApply       = "config_apply"
 	ConfigInit        = "config_init"
@@ -42,11 +43,29 @@ type ConfigCatalogParams struct {
 type ConfigGetParams struct {
 	ProviderID string `json:"provider_id,omitempty"`
 	ModelKey   string `json:"model_key,omitempty"`
+	Roles      bool   `json:"roles,omitempty"`
+}
+
+// An editable view from a peer that ignored the request must not look like
+// an empty registry. Ordinary reads must not expose the registry either.
+type configGetReply struct{ roles bool }
+
+func (p ConfigGetParams) configReply() configGetReply { return configGetReply{roles: p.Roles} }
+
+func (p configGetReply) matches(value any) bool {
+	r, ok := value.(ConfigGetResult)
+	return ok && (!p.roles || r.Config.Provider == nil && r.Config.Model == nil) &&
+		(r.Config.Roles != nil) == (p.roles && r.Config.State == "editable")
 }
 
 type ConfigApplyParams struct {
 	ExpectedRevision string                     `json:"expected_revision"`
 	Ops              []providerconfig.Operation `json:"ops"`
+	// Sparse edits can inherit the profile. Core checks the saved declaration
+	// under its revision lock using only these connection-derived restrictions.
+	NoLocalCommand   bool `json:"-"`
+	NoOfficialModels bool `json:"-"`
+	NoTurnEffort     bool `json:"-"`
 }
 
 type ConfigInitParams struct {
@@ -150,41 +169,56 @@ var errConfigParams = errors.New("localipc: invalid configuration parameters")
 
 // Check the actual declaration, including sparse edits and values frozen as
 // json.RawMessage by coreclient for idempotent receipt recovery.
-func usesOfficialFields(fields providerconfig.Fields) bool {
-	if _, present := fields["auth_mode"]; present {
+func configStringField(fields providerconfig.Fields, key string) string {
+	if raw, ok := fields[key].(json.RawMessage); ok {
+		var value string
+		_ = json.Unmarshal(raw, &value)
+		return value
+	}
+	value, _ := fields[key].(string)
+	return value
+}
+
+func allowsLocalCommand(capabilities []string) bool {
+	return slices.Contains(capabilities, ConfigManage) && slices.Contains(capabilities, OfficialLocalAuth) &&
+		slices.Contains(capabilities, ACPLocalCommand)
+}
+
+func localCommandFields(fields providerconfig.Fields) bool {
+	_, args := fields["acp_args"]
+	_, mode := fields["acp_mode"]
+	if args || mode || configStringField(fields, "acp_profile") == providerconfig.LocalCommandACPProfile {
 		return true
 	}
-	if _, present := fields["model_ids"]; present {
-		return true
+	// Only local-command supports effort settings on the ACP driver.
+	_, levels := fields["supported_efforts"]
+	_, prefs := fields["model_efforts"]
+	return (levels || prefs) && configStringField(fields, "driver") == providerconfig.ACPDriver
+}
+
+func lacksProviderAccess(capabilities []string, fields providerconfig.Fields, patch bool) bool {
+	if localCommandFields(fields) {
+		return !allowsLocalCommand(capabilities)
 	}
-	value, present := fields["driver"]
-	if !present {
-		return false
+	id := configStringField(fields, "driver")
+	if _, present := fields["model_efforts"]; present && !allowsInspection(capabilities, OfficialModelsDiscover) {
+		// An omitted profile can still refer to a local command. Resolve
+		// the actual backend before merging each edit, inside Core.
+		return !patch || id != "" || !allowsLocalCommand(capabilities) || !slices.Contains(capabilities, TurnEffort)
 	}
-	raw, err := json.Marshal(value)
-	var id string
-	return err == nil && json.Unmarshal(raw, &id) == nil && id == providerconfig.AntigravityDriver
+	_, auth := fields["auth_mode"]
+	_, permission := fields["permission_mode"]
+	_, models := fields["model_ids"]
+	return (auth || permission || models || id == providerconfig.AntigravityDriver) && !slices.Contains(capabilities, OfficialLocalAuth)
 }
 
-func (p ConfigInitParams) usesOfficialAuth() bool {
-	return usesOfficialFields(p.Provider.Fields)
+func (p ConfigInitParams) lacksProviderAccess(capabilities []string) bool {
+	return lacksProviderAccess(capabilities, p.Provider.Fields, false)
 }
 
-func (p ConfigApplyParams) usesOfficialAuth() bool {
+func (p ConfigApplyParams) lacksProviderAccess(capabilities []string) bool {
 	return slices.ContainsFunc(p.Ops, func(op providerconfig.Operation) bool {
-		return op.Op == "put_provider" && usesOfficialFields(op.Fields)
-	})
-}
-
-func (p ConfigInitParams) usesModelEfforts() bool {
-	_, present := p.Provider.Fields["model_efforts"]
-	return present
-}
-
-func (p ConfigApplyParams) usesModelEfforts() bool {
-	return slices.ContainsFunc(p.Ops, func(op providerconfig.Operation) bool {
-		_, present := op.Fields["model_efforts"]
-		return op.Op == "put_provider" && present
+		return op.Op == "put_provider" && lacksProviderAccess(capabilities, op.Fields, true)
 	})
 }
 
@@ -213,15 +247,19 @@ func (h HelloAck) SupportsAntigravity() bool {
 func (p StartTurnParams) usesTurnEffort() bool      { return p.Effort != nil }
 func (p PrepareHandoffParams) usesTurnEffort() bool { return p.Effort != nil }
 
+func configUsesTurnEffort(fields providerconfig.Fields) bool {
+	_, levels := fields["supported_efforts"]
+	_, prefs := fields["model_efforts"]
+	return levels || prefs && localCommandFields(fields)
+}
+
 func (p ConfigInitParams) usesTurnEffort() bool {
-	_, set := p.Provider.Fields["supported_efforts"]
-	return set
+	return configUsesTurnEffort(p.Provider.Fields)
 }
 
 func (p ConfigApplyParams) usesTurnEffort() bool {
 	return slices.ContainsFunc(p.Ops, func(op providerconfig.Operation) bool {
-		_, set := op.Fields["supported_efforts"]
-		return set
+		return configUsesTurnEffort(op.Fields)
 	})
 }
 
@@ -237,7 +275,8 @@ func lacksTurnEffort(capabilities []string, params any) bool {
 	case ConfigCatalogResult:
 		return slices.ContainsFunc(p.Catalog.Items, func(item CatalogItem) bool { return item.Efforts != nil })
 	case ConfigGetResult:
-		return p.Config.Provider != nil && p.Config.Provider.SupportedEfforts != nil
+		v := p.Config.Provider
+		return v != nil && (v.SupportedEfforts != nil || v.ACPProfile == providerconfig.LocalCommandACPProfile && v.ModelEfforts != nil)
 	case RootViewResult:
 		return p.RootView.Effort != "" || p.RootView.EffortLocked != nil
 	}
@@ -245,8 +284,14 @@ func lacksTurnEffort(capabilities []string, params any) bool {
 }
 
 func lacksOfficialAuth(capabilities []string, params any) bool {
-	if p, ok := params.(interface{ usesModelEfforts() bool }); ok && p.usesModelEfforts() {
-		return !allowsInspection(capabilities, OfficialModelsDiscover)
+	switch p := params.(type) {
+	case interface{ lacksProviderAccess([]string) bool }:
+		return p.lacksProviderAccess(capabilities)
+	case ConfigGetResult:
+		v := p.Config.Provider
+		return v != nil && (v.ACPProfile == providerconfig.LocalCommandACPProfile || v.ACPArgs != nil || v.ACPMode != "") && !allowsLocalCommand(capabilities)
+	case ACPInspectResult:
+		return !allowsInspection(capabilities, ACPInspect)
 	}
 	p, ok := params.(interface{ usesOfficialAuth() bool })
 	return ok && !slices.Contains(capabilities, OfficialLocalAuth) && p.usesOfficialAuth()
@@ -284,14 +329,29 @@ func (c *serverConn) dispatchConfig(req Request, capability string) error {
 	case ConfigGetParams:
 		c.readCommand(req.RequestID, func() (any, error) {
 			r, err := c.server.manage.ConfigGet(p)
+			if err == nil && !p.configReply().matches(r) {
+				return nil, CommandError("invalid_result")
+			}
+			if lacksOfficialAuth(c.capabilities, r) {
+				return nil, CommandError("unsupported_command")
+			}
 			if lacksTurnEffort(c.capabilities, r) {
 				provider := *r.Config.Provider
 				provider.SupportedEfforts = nil
+				if provider.ACPProfile == providerconfig.LocalCommandACPProfile {
+					provider.ModelEfforts = nil
+				}
 				r.Config.Provider = &provider
 			}
 			return r, err
 		})
 	default:
+		if edit, ok := params.(ConfigApplyParams); ok {
+			edit.NoLocalCommand = !allowsLocalCommand(c.capabilities)
+			edit.NoOfficialModels = !allowsInspection(c.capabilities, OfficialModelsDiscover)
+			edit.NoTurnEffort = !slices.Contains(c.capabilities, TurnEffort)
+			params = edit
+		}
 		req.Params = params
 		r, code := c.server.registerWrite(req)
 		if code != "" {
@@ -330,6 +390,12 @@ func decodeConfigParams(method string, raw json.RawMessage) (any, error) {
 		return p, nil
 	case ConfigGet:
 		var p ConfigGetParams
+		if fields["roles"] != nil {
+			if fields.decode(map[string]any{"roles": &p.Roles}, nil) != nil || !p.Roles {
+				return nil, errConfigParams
+			}
+			return p, nil
+		}
 		if err := fields.decode(nil, map[string]any{"provider_id": &p.ProviderID, "model_key": &p.ModelKey}); err != nil ||
 			fields["provider_id"] != nil && p.ProviderID == "" || fields["model_key"] != nil && (p.ModelKey == "" || p.ProviderID == "") {
 			return nil, errConfigParams
@@ -349,7 +415,7 @@ func decodeConfigParams(method string, raw json.RawMessage) (any, error) {
 		}
 		provider, err := parseObject(raw)
 		if err != nil || provider.decode(map[string]any{"id": &p.Provider.ID, "fields": &p.Provider.Fields}, nil) != nil ||
-			!p.Provider.Fields.ValidProviderModelIDs(false) {
+			!p.Provider.Fields.ValidProviderSettings(false) {
 			return nil, errConfigParams
 		}
 		return p, nil
@@ -367,6 +433,11 @@ func decodeConfigParams(method string, raw json.RawMessage) (any, error) {
 			}
 			args := map[string]any{}
 			switch op.Op {
+			case "add_role":
+				if len(raw) != 1 {
+					return nil, errConfigParams
+				}
+				args["role"] = &op.Role
 			case "put_provider", "delete_provider", "put_model", "delete_model":
 				args["provider_id"] = &op.ProviderID
 				if strings.HasSuffix(op.Op, "_model") {
@@ -380,13 +451,14 @@ func decodeConfigParams(method string, raw json.RawMessage) (any, error) {
 			default:
 				return nil, errConfigParams
 			}
-			if o.decode(args, nil) != nil {
+			if o.decode(args, nil) != nil || op.Op == "add_role" && !providerconfig.ValidCustomRole(op.Role) {
 				return nil, errConfigParams
 			}
 			_, listed := op.Fields["model_ids"]
 			_, efforts := op.Fields["model_efforts"]
 			_, supported := op.Fields["supported_efforts"]
-			if (listed || efforts || supported) && (op.Op != "put_provider" || !op.Fields.ValidProviderModelIDs(true)) {
+			_, permission := op.Fields["permission_mode"]
+			if (listed || efforts || supported || permission || localCommandFields(op.Fields)) && (op.Op != "put_provider" || !op.Fields.ValidProviderSettings(true)) {
 				return nil, errConfigParams
 			}
 		}
@@ -437,7 +509,7 @@ func checkConfigParams(method string, params any) error {
 	case ConfigApply:
 		return checkTypedRequestParams(params, func(p ConfigApplyParams) error {
 			for _, op := range p.Ops {
-				if err := checkFrameStrings(op.Op, op.Slot, op.ProviderID, op.ModelKey); err != nil {
+				if err := checkFrameStrings(op.Op, op.Slot, op.ProviderID, op.ModelKey, op.Role); err != nil {
 					return err
 				}
 				if op.Ref != nil && checkFrameStrings(*op.Ref) != nil {
@@ -487,13 +559,13 @@ func decodeConfigResult(o object, frameBytes int) (any, error) {
 			if item.Efforts == nil {
 				continue
 			}
-			if item.Model == "" || (item.Driver != driver.NativeID && item.Driver != providerconfig.CodexDriver && item.Driver != providerconfig.ClaudeDriver) {
+			if item.Model == "" || (item.Driver != driver.NativeID && item.Driver != providerconfig.CodexDriver && item.Driver != providerconfig.ClaudeDriver && item.Driver != providerconfig.ACPDriver) {
 				return nil, errConfigParams
 			}
 			seen := make(map[string]bool, len(item.Efforts))
 			for _, level := range item.Efforts {
 				if level == "" || seen[level] || !strings.HasPrefix(item.Model, item.ProviderID+"/") ||
-					!(CandidateStep{Driver: item.Driver, Model: item.Model, Effort: level}).validTarget(false) {
+					!(CandidateStep{Driver: item.Driver, Model: item.Model, Effort: level}).ValidTurnTarget() {
 					return nil, errConfigParams
 				}
 				seen[level] = true
@@ -506,6 +578,9 @@ func decodeConfigResult(o object, frameBytes int) (any, error) {
 		return nil, err
 	}
 	if r.Config.SavedRevision == "" || !slices.Contains([]string{"missing", "editable", "invalid"}, r.Config.State) {
+		return nil, errConfigParams
+	}
+	if r.Config.Roles != nil && (r.Config.State != "editable" || r.Config.Provider != nil || r.Config.Model != nil || !slices.IsSorted(r.Config.Roles)) {
 		return nil, errConfigParams
 	}
 	return r, nil
@@ -540,7 +615,8 @@ func strictConfigResult(raw []byte, value any) error {
 		}
 		_, listed := provider["model_ids"]
 		_, efforts := provider["model_efforts"]
-		if !provider.ValidProviderModelIDs(false) || (listed || efforts) && fields["model"] != nil {
+		_, permission := provider["permission_mode"]
+		if !provider.ValidProviderSettings(false) || (listed || efforts || permission || localCommandFields(provider)) && fields["model"] != nil {
 			return errConfigParams
 		}
 	}

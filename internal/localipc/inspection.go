@@ -19,6 +19,7 @@ const (
 	OfficialCLICheck       = "official_cli_check"
 	OfficialSetupCheck     = "official_setup_check"
 	OfficialModelsDiscover = "official_models_discover"
+	ACPInspect             = "acp_inspect"
 )
 
 type providerProbeHost interface {
@@ -95,10 +96,13 @@ func ValidOfficialSetupProduct(product string) bool {
 
 func inspectionMethod(method string) bool {
 	return method == ProviderProbe || method == ProviderModelsDiscover || method == PresetModelsDiscover ||
-		method == ModelMetadataRefresh || method == OfficialCLICheck || method == OfficialSetupCheck || method == OfficialModelsDiscover
+		method == ModelMetadataRefresh || method == OfficialCLICheck || method == OfficialSetupCheck || method == OfficialModelsDiscover || method == ACPInspect
 }
 
 func allowsInspection(capabilities []string, method string) bool {
+	if method == ACPInspect {
+		return slices.Contains(capabilities, ACPInspect) && allowsLocalCommand(capabilities)
+	}
 	return slices.Contains(capabilities, method) && (method != OfficialModelsDiscover ||
 		slices.Contains(capabilities, ConfigManage) && slices.Contains(capabilities, OfficialLocalAuth))
 }
@@ -116,6 +120,9 @@ func decodeInspectionParams(method string, raw json.RawMessage) (any, error) {
 	}
 	if method == OfficialModelsDiscover {
 		return decodeOfficialModelsParams(fields)
+	}
+	if method == ACPInspect {
+		return decodeACPInspectParams(fields)
 	}
 	var id, revision, key string
 	var upstream bool
@@ -203,6 +210,12 @@ func (c *serverConn) dispatchInspection(ctx context.Context, req Request) error 
 				return nil, CommandError("invalid_result")
 			}
 			return result, err
+		case ACPInspectParams:
+			result, err := runInspection(ctx, p.TimeoutMS, p, c.server.acpInspector.ACPInspect)
+			if err == nil && !result.ACPInspect.Matches(p) {
+				return nil, CommandError("invalid_result")
+			}
+			return result, err
 		}
 		panic("localipc: unregistered inspection parameters")
 	})
@@ -213,6 +226,9 @@ func runInspection[P, R any](ctx context.Context, timeoutMS int, p P, run func(c
 	ctx, cancel := context.WithTimeout(ctx, time.Duration(timeoutMS)*time.Millisecond)
 	defer cancel()
 	result, err := run(ctx, p)
+	if _, inspecting := any(p).(ACPInspectParams); inspecting && err == nil {
+		err = ctx.Err()
+	}
 	if err == nil {
 		// A completed cache publication stays successful even if cancellation races the reply.
 		return result, nil
@@ -223,7 +239,7 @@ func runInspection[P, R any](ctx context.Context, timeoutMS int, p P, run func(c
 	case errors.As(err, &code):
 		switch code {
 		case "inspection_busy", "core_closing", "cancelled", "unknown_provider", "config_conflict",
-			"config_io_error", "config_unsafe", "unsupported_command":
+			"config_io_error", "config_unsafe", "unsupported_command", errInvalidWorkspace:
 			return result, code
 		}
 		if inspectionReason(string(code)) {

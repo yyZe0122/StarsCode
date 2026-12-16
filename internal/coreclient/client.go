@@ -109,6 +109,11 @@ func open(ctx, handshakeCtx context.Context, conn net.Conn, handshake Handshake,
 		return nil, ctxErr
 	}
 	if err != nil {
+		// Only a fully decoded handshake can be a mismatched acknowledgment.
+		// Never retry a rejected length header with the larger handoff limit.
+		if rejection, ok := err.(localipc.Error); !ok || rejection.Code != "protocol_error" {
+			return nil, err
+		}
 		if frame, decodeErr := localipc.ReadFrame(&handshakeReply); decodeErr == nil {
 			if ack, ok := frame.(localipc.HelloAck); ok && ack.Major != localipc.ProtocolMajor {
 				return nil, localipc.Error{Code: "version_mismatch", SupportedMajor: &ack.Major}

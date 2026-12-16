@@ -27,6 +27,7 @@ type TaskHistoryParams struct {
 	AfterSeq               *int64 `json:"after_seq,string,omitempty"`
 	ModelFallbackNotice    bool   `json:"-"` // Set from the connection, never a request option.
 	ProfileModelCandidates bool   `json:"-"`
+	Steering               bool   `json:"-"`
 }
 
 func taskHistoryMethod(method string) bool {
@@ -62,6 +63,7 @@ func (c *serverConn) dispatchTaskHistory(ctx context.Context, req Request) error
 	if p, ok := params.(TaskHistoryParams); ok {
 		p.ModelFallbackNotice = slices.Contains(c.capabilities, ModelFallbackNotice)
 		p.ProfileModelCandidates = c.profileCandidates
+		p.Steering = allowsSteering(c.capabilities)
 		c.readHistory(ctx, req.RequestID, p.TreeID, func(ctx context.Context) (any, error) {
 			result, err := c.server.taskHistory.TaskHistory(ctx, p)
 			if err == nil && !result.Matches(p) {

@@ -130,6 +130,12 @@ func TestProfilesIndependentGatesBeforeParams(t *testing.T) {
 func TestProfilesStrictParams(t *testing.T) {
 	h := &profileTestHost{}
 	s := testServer(t, h, AgentProfilesRead, AgentProfilesManage)
+	for _, req := range []Request{
+		{testInstance, "a", ProfilesList, ProfilesListParams{Workspace: "/w", AfterID: "../id", Limit: ProfilesListLimit}},
+		{testInstance, "a", ProfileGet, ProfileGetParams{Workspace: "/w", ProfileID: "Review"}},
+	} {
+		requireFrameRoundTrip(t, req, req)
+	}
 	const global = `"scope":"global","profile_id":"review"`
 	const create = global + `,"expected_revision":"absent"`
 	const save = `{` + create + `,"profile":` + profileBody + `}`
@@ -143,8 +149,8 @@ func TestProfilesStrictParams(t *testing.T) {
 	for method, bad := range map[string][]string{
 		ProfilesList: {`{}`, `{"scope":"workspace"}`, `{"workspace":""}`, `{"workspace":"\ud800"}`,
 			`{"scope":"global","workspace":""}`, `{"workspace":"/w","scope":""}`, `{"scope":"global","after_id":""}`,
-			`{"workspace":"/w","limit":0}`, `{"workspace":"/w","limit":51}`, `{"workspace":"/w","after_id":"../id"}`},
-		ProfileGet: {`{"profile_id":"review"}`, `{"workspace":"/w","profile_id":"Review"}`, `{` + global + `,"scope":"global"}`,
+			`{"workspace":"/w","limit":0}`, `{"workspace":"/w","limit":51}`, `{"workspace":"/w","after_id":"../id\n"}`},
+		ProfileGet: {`{"profile_id":"review"}`, `{"workspace":"/w","profile_id":"Review\u0000"}`, `{` + global + `,"scope":"global"}`,
 			`{"scope":"effective","workspace":"/w","profile_id":"review"}`, `{` + create + `}`},
 		ProfileSave:    badSave,
 		ProfileArchive: {`{` + create + `}`, `{` + global + `}`, `{` + global + `,"expected_revision":"` + strings.Repeat("A", 64) + `"}`},

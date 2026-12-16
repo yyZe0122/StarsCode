@@ -22,7 +22,7 @@ const (
 )
 
 var (
-	ErrFrameSize = errors.New("localipc: payload size outside 1..1048576 bytes")
+	ErrFrameSize = errors.New("localipc: payload size outside the allowed range for this frame")
 	errFrameUTF8 = errors.New("localipc: outbound frame contains invalid UTF-8")
 
 	hexIDPattern = regexp.MustCompile("^[0-9a-f]{32}$")
@@ -44,8 +44,14 @@ func ReadFrame(r io.Reader) (Frame, error) {
 }
 
 func readBody(r io.Reader, header [frameHeaderSize]byte, decode func([]byte) (Frame, error)) (Frame, error) {
+	// An unbound stream can carry either direction. The decoder checks the
+	// actual kind, method, and encoded handoff fields within this outer bound.
+	return readBodyLimit(r, header, MaxHandoffStartPayloadBytes, decode)
+}
+
+func readBodyLimit(r io.Reader, header [frameHeaderSize]byte, limit int, decode func([]byte) (Frame, error)) (Frame, error) {
 	n := binary.BigEndian.Uint32(header[:])
-	if n == 0 || n > MaxPayloadBytes {
+	if n == 0 || n > uint32(limit) {
 		return nil, ErrFrameSize
 	}
 	body := make([]byte, n)
@@ -73,6 +79,11 @@ func writeBytes(w io.Writer, raw []byte) error {
 
 // EncodeFrame validates and returns a complete frame, including its header.
 func EncodeFrame(frame Frame) ([]byte, error) {
+	return encodeFrame(frame, strictParams)
+}
+
+func encodeFrame(frame Frame, mode requestParamsMode) ([]byte, error) {
+	limit := MaxPayloadBytes
 	switch m := frame.(type) {
 	case Event:
 		if err := checkFrameStrings(m.SubscriptionID, m.Event.TreeID, m.Event.At, m.Event.Type); err != nil {
@@ -123,12 +134,22 @@ func EncodeFrame(frame Frame) ([]byte, error) {
 		if err := checkRequestParams(m.Method, m.Params); err != nil {
 			return nil, err
 		}
+		switch m.Method {
+		case PrepareHandoff:
+			limit = MaxHandoffPreviewPayloadBytes
+		case methodStartTurn:
+			limit = MaxHandoffStartPayloadBytes
+		}
 	case Result:
 		if !utf8.ValidString(m.RequestID) {
 			return nil, errFrameUTF8
 		}
 		if err := checkResultValue(m.Value); err != nil {
 			return nil, err
+		}
+		switch m.Value.(type) {
+		case PrepareHandoffResult, *PrepareHandoffResult:
+			limit = MaxHandoffPreviewPayloadBytes
 		}
 	case Error:
 		if err := checkFrameStrings(m.RequestID, m.Code, m.Detail); err != nil {
@@ -154,11 +175,11 @@ func EncodeFrame(frame Frame) ([]byte, error) {
 		return nil, err
 	}
 	prefix := fmt.Sprintf(`{"kind":%q,`, frame.frameKind())
-	if len(prefix)+len(body)-1 > MaxPayloadBytes {
+	if len(prefix)+len(body)-1 > limit {
 		return nil, ErrFrameSize
 	}
 	payload := append([]byte(prefix), body[1:]...)
-	if _, err := decodeFrame(payload); err != nil {
+	if _, err := decodeWireFrame(payload, mode); err != nil {
 		return nil, err
 	}
 	return framedPayload(payload), nil
@@ -311,6 +332,10 @@ func checkRequestParams(method string, params any) error {
 		return checkTypedRequestParams(params, func(p OfficialSetupCheckParams) error {
 			return checkFrameStrings(p.Product)
 		})
+	case ACPInspect:
+		return checkTypedRequestParams(params, func(p ACPInspectParams) error {
+			return checkFrameStrings(p.ProviderID, p.ExpectedRevision, p.Workspace)
+		})
 	case OfficialModelsDiscover:
 		return checkTypedRequestParams(params, func(p OfficialModelsDiscoverParams) error {
 			return checkFrameStrings(p.Product, p.InstallationID, p.ProviderID, p.ExpectedRevision)
@@ -329,13 +354,38 @@ func checkRequestParams(method string, params any) error {
 		return checkTypedRequestParams(params, func(p ListSessionsParams) error {
 			return checkFrameStrings(p.Workspace, p.AfterID)
 		})
+	case ProfileUsage:
+		return checkTypedRequestParams(params, func(p ProfileUsageParams) error { return checkFrameStrings(p.AfterID) })
+	case ListWorkflowRuns:
+		return checkTypedRequestParams(params, func(p ListWorkflowRunsParams) error {
+			return checkFrameStrings(p.Workspace, p.AfterID)
+		})
 	case WorkspaceDiff:
 		return checkTypedRequestParams(params, func(p WorkspaceDiffParams) error {
 			return checkFrameStrings(p.Workspace, p.EntryID)
 		})
+	case SteerTurn:
+		return checkTypedRequestParams(params, func(p SteerTurnParams) error { return checkFrameStrings(p.Workspace, p.TreeID, p.RunID, p.Input) })
+	case WithdrawSteer:
+		return checkTypedRequestParams(params, func(p WithdrawSteerParams) error { return checkFrameStrings(p.Workspace, p.TreeID, p.RunID, p.SteerID) })
+	case GetTurnSteers:
+		return checkTypedRequestParams(params, func(p GetTurnSteersParams) error { return checkFrameStrings(p.Workspace, p.TreeID, p.RunID, p.SteerID) })
 	case RootHistory:
 		return checkTypedRequestParams(params, func(p RootHistoryParams) error {
 			return checkFrameStrings(p.Workspace, p.TreeID, p.RunID)
+		})
+	case ReadSharedContext:
+		return checkTypedRequestParams(params, func(p ReadSharedContextParams) error {
+			if p.Target != nil {
+				if err := checkFrameStrings(p.Target.Driver, p.Target.Model, p.Target.Action); err != nil {
+					return err
+				}
+			}
+			return checkFrameStrings(p.Workspace, p.TreeID, p.RunID, p.Path, p.Keyword, p.Cursor)
+		})
+	case UpdateSharedContext:
+		return checkTypedRequestParams(params, func(p UpdateSharedContextParams) error {
+			return checkFrameStrings(p.Workspace, p.TreeID, p.Ref, p.Op, p.Text)
 		})
 	case TaskHistory:
 		return checkTypedRequestParams(params, func(p TaskHistoryParams) error {
@@ -560,6 +610,15 @@ func checkResultValue(value any) error {
 		if v != nil {
 			return checkResultValue(*v)
 		}
+	case ACPInspectResult:
+		if !v.ACPInspect.Valid() {
+			return errInspectionResult
+		}
+		return nil
+	case *ACPInspectResult:
+		if v != nil {
+			return checkResultValue(*v)
+		}
 	case OfficialModelsDiscoverResult:
 		if !v.OfficialModelsDiscover.Valid() {
 			return errInspectionResult
@@ -573,7 +632,9 @@ func checkResultValue(value any) error {
 		return checkFrameStrings(v.Rule.Model, v.Rule.Driver, v.Rule.Text)
 	case ModelRulePreviewResult, ModelRuleSaveResult:
 		return nil
-	case ConfigCatalogResult, ConfigGetResult, ConfigWriteResult:
+	case ConfigGetResult:
+		return checkFrameStrings(v.Config.Roles...)
+	case ConfigCatalogResult, ConfigWriteResult:
 		return nil // The complete typed payload is checked by decodeConfigResult.
 	case *ConfigCatalogResult:
 		if v != nil {
@@ -685,11 +746,33 @@ func checkResultValue(value any) error {
 		if v != nil {
 			return checkResultValue(*v)
 		}
+	case UsagePage, WorkflowRunsPage:
+		return nil // The strict execution index codec validates the complete result.
+	case *UsagePage:
+		if v != nil {
+			return checkResultValue(*v)
+		}
+	case *WorkflowRunsPage:
+		if v != nil {
+			return checkResultValue(*v)
+		}
 	case WorkspaceDiffResult:
 		return v.WorkspaceDiff.validate()
 	case *WorkspaceDiffResult:
 		if v != nil {
 			return checkResultValue(*v)
+		}
+	case SteerTurnResult:
+		return v.validate()
+	case *SteerTurnResult:
+		if v != nil {
+			return v.validate()
+		}
+	case TurnSteersResult:
+		return v.validate()
+	case *TurnSteersResult:
+		if v != nil {
+			return v.validate()
 		}
 	case RootHistoryResult:
 		return v.RootHistory.validate()
@@ -735,7 +818,23 @@ func checkResultValue(value any) error {
 		if v != nil {
 			return checkResultValue(*v)
 		}
+	case ReadSharedContextResult:
+		for _, item := range v.SharedContext.Items {
+			if err := checkFrameStrings(item.Path, item.Excerpt); err != nil {
+				return err
+			}
+		}
+		return checkFrameStrings(v.SharedContext.NextCursor)
+	case *ReadSharedContextResult:
+		if v != nil {
+			return checkResultValue(*v)
+		}
 	case PrepareHandoffResult:
+		if v.Plan != nil && v.Plan.Import != nil {
+			if err := checkFrameStrings(v.Plan.Import.Model); err != nil {
+				return err
+			}
+		}
 		if err := checkHandoffMetadata(v.HandoffMetadata); err != nil {
 			return err
 		}
@@ -747,6 +846,11 @@ func checkResultValue(value any) error {
 	case TurnHandoffResult:
 		if v.Handoff == nil {
 			return nil
+		}
+		if v.Handoff.Import != nil {
+			if err := checkFrameStrings(v.Handoff.Import.Model); err != nil {
+				return err
+			}
 		}
 		if err := checkHandoffMetadata(v.Handoff.HandoffMetadata); err != nil {
 			return err
@@ -779,6 +883,10 @@ func validatePayload(payload []byte) error {
 	if len(payload) == 0 || len(payload) > MaxPayloadBytes {
 		return ErrFrameSize
 	}
+	return validateJSON(payload)
+}
+
+func validateJSON(payload []byte) error {
 	// Validate the entire JSON value at once, including the nesting of any
 	// opaque payload within its enclosing event and frame.
 	if !utf8.Valid(payload) || !json.Valid(payload) {
@@ -800,7 +908,10 @@ func decodeLogsServerFrame(payload []byte) (Frame, error) {
 }
 
 func decodeWireFrame(payload []byte, mode requestParamsMode) (Frame, error) {
-	if err := validatePayload(payload); err != nil {
+	if len(payload) == 0 || len(payload) > MaxHandoffStartPayloadBytes {
+		return nil, ErrFrameSize
+	}
+	if err := validateJSON(payload); err != nil {
 		return nil, err
 	}
 	fields, err := parseObject(payload)
@@ -810,6 +921,9 @@ func decodeWireFrame(payload []byte, mode requestParamsMode) (Frame, error) {
 	var kind string
 	if err := fields.take("kind", &kind); err != nil {
 		return nil, err
+	}
+	if len(payload) > MaxPayloadBytes && kind != "request" && kind != "result" {
+		return nil, ErrFrameSize
 	}
 	frameBytes := len(payload) + frameHeaderSize
 	switch kind {

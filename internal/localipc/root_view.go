@@ -126,7 +126,7 @@ func (v RootViewSnapshot) validate() error {
 		return errors.New("localipc: invalid root view handoff state")
 	}
 	s := v.Selection
-	if v.Effort != "" && !(CandidateStep{Driver: s.Driver, Model: s.Model, Effort: v.Effort}).validTarget(false) {
+	if v.Effort != "" && !(CandidateStep{Driver: s.Driver, Model: s.Model, Effort: v.Effort}).ValidTurnTarget() {
 		return errors.New("localipc: invalid root view effort")
 	}
 	if err := checkHandoffSelection(s); err != nil {

@@ -3,7 +3,9 @@ package coreclient_test
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"reflect"
@@ -120,10 +122,11 @@ func TestTurnEffortRecoveryFreezesChoiceAndGrant(t *testing.T) {
 		host := &receiptHost{}
 		server := newReceiptServer(t, instance, host, caps)
 		capture := &capturedWrites{}
-		params := localipc.StartTurnParams{Workspace: t.TempDir(), Input: "task", Effort: new("high")}
+		params := localipc.StartTurnParams{Workspace: t.TempDir(), Input: "task", Effort: new("high"), PromptLanguage: "zh"}
 		h := coreclient.Handshake{MaxMinor: 7, MinMinor: 7, Capabilities: caps[:1], OptionalCapabilities: caps[1:]}
 		client, err := coreclient.Open(ctx, receiptPipe(t, ctx, server, capture, true), h, func(ctx context.Context) (net.Conn, error) {
 			*params.Effort = "low"
+			params.PromptLanguage = "en"
 			if loseGrant {
 				server = newReceiptServer(t, instance, host, caps[:1])
 			}
@@ -144,6 +147,9 @@ func TestTurnEffortRecoveryFreezesChoiceAndGrant(t *testing.T) {
 			}
 		} else if err != nil || next == nil || len(capture.requests) != 2 || !bytes.Equal(capture.requests[0], capture.requests[1]) {
 			t.Fatal("effort changed on receipt recovery", err)
+		}
+		if !bytes.Contains(capture.requests[0], []byte(`"prompt_language":"zh"`)) {
+			t.Fatal("lost original prompt language")
 		}
 		if host.executions.Load() != 1 {
 			t.Fatal("turn executed more than once")
@@ -522,7 +528,9 @@ func TestHandoffAndWritesWhileSubscriptionIsActive(t *testing.T) {
 	sendFrame(t, peer, event(id, treeA, 1))
 	sendFrame(t, peer, localipc.Result{RequestID: questionReq.RequestID, Value: localipc.Empty{}})
 	sendFrame(t, peer, localipc.Result{RequestID: approvalReq.RequestID, Value: localipc.Empty{}})
-	sendFrame(t, peer, localipc.Result{RequestID: handoffReq.RequestID, Value: localipc.PrepareHandoffResult{Body: "draft"}})
+	sendFrame(t, peer, localipc.Result{RequestID: handoffReq.RequestID, Value: localipc.PrepareHandoffResult{
+		HandoffMetadata: localipc.HandoffMetadata{Bytes: len("draft"), SHA256: fmt.Sprintf("%x", sha256.Sum256([]byte("draft")))}, Body: "draft",
+	}})
 	for _, done := range []<-chan outcome[*coreclient.Client]{approval, question, cancel} {
 		if got := wait(t, ctx, done); got.err != nil || got.value != client {
 			t.Fatalf("write while streaming = %+v", got)

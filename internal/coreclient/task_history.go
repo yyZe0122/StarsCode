@@ -9,6 +9,7 @@ import (
 
 // TaskHistory returns one page of the requested node's committed history.
 func (c *Client) TaskHistory(ctx context.Context, p localipc.TaskHistoryParams) (localipc.TaskHistoryResult, error) {
+	p.Steering = c.Negotiated().SupportsTurnSteering()
 	p.ModelFallbackNotice = c.Negotiated().SupportsModelFallbackNotice()
 	p.ProfileModelCandidates = c.Negotiated().SupportsProfileModelCandidates()
 	result, _, err := query[localipc.TaskHistoryResult](ctx, c, localipc.TaskHistory, p)

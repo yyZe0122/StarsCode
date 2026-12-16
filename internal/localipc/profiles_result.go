@@ -20,13 +20,15 @@ type ProfilesListResult struct {
 // A hidden physical row names the winner instead. Archived rows participate
 // in neither relation and are only returned by physical-scope queries.
 type ProfileSummary struct {
-	ProfileID   string             `json:"profile_id"`
-	DisplayName string             `json:"display_name"`
-	Scope       driver.Scope       `json:"scope"`
-	Revision    string             `json:"revision"`
-	State       agentprofile.State `json:"state"`
-	Shadows     []driver.Scope     `json:"shadows,omitempty"`
-	ShadowedBy  driver.Scope       `json:"shadowed_by,omitempty"`
+	ProfileID      string             `json:"profile_id"`
+	DisplayName    string             `json:"display_name"`
+	Kind           agentprofile.Kind  `json:"kind,omitempty"`
+	Scope          driver.Scope       `json:"scope"`
+	Revision       string             `json:"revision"`
+	State          agentprofile.State `json:"state"`
+	Shadows        []driver.Scope     `json:"shadows,omitempty"`
+	ShadowedBy     driver.Scope       `json:"shadowed_by,omitempty"`
+	WorkflowPreset string             `json:"workflow_preset,omitempty"`
 }
 
 type ProfileGetResult struct {
@@ -60,9 +62,13 @@ func (s *ProfileSummary) UnmarshalJSON(raw []byte) error {
 	o, err := parseObject(raw)
 	var item ProfileSummary
 	if err != nil || o.decode(map[string]any{
-		"profile_id": &item.ProfileID, "display_name": (*unicodeText)(&item.DisplayName),
+		"profile_id": (*unicodeText)(&item.ProfileID), "display_name": (*unicodeText)(&item.DisplayName),
 		"scope": &item.Scope, "revision": &item.Revision, "state": &item.State,
-	}, map[string]any{"shadows": &item.Shadows, "shadowed_by": &item.ShadowedBy}) != nil ||
+	}, map[string]any{
+		"kind": &item.Kind, "shadows": &item.Shadows, "shadowed_by": &item.ShadowedBy, "workflow_preset": &item.WorkflowPreset,
+	}) != nil ||
+		o["kind"] != nil && item.Kind != agentprofile.Star && item.Kind != agentprofile.Planet ||
+		o["workflow_preset"] != nil && !agentprofile.ValidWorkflowPreset(item.WorkflowPreset) ||
 		o["shadows"] != nil && len(item.Shadows) == 0 || o["shadowed_by"] != nil && item.ShadowedBy == "" {
 		return errProfileResult
 	}
@@ -77,7 +83,8 @@ func (v ProfilesListResult) validate() error {
 			return err
 		}
 		if item.ProfileID <= last || !driver.ValidProfileID(item.ProfileID) || !driver.ValidProfileRevision(item.Revision) ||
-			!item.Scope.Valid() || strings.TrimSpace(item.DisplayName) == "" || !item.validLayers() {
+			!item.Scope.Valid() || strings.TrimSpace(item.DisplayName) == "" || !item.validLayers() ||
+			item.WorkflowPreset != "" && !agentprofile.ValidWorkflowPreset(item.WorkflowPreset) {
 			return errProfileResult
 		}
 		last = item.ProfileID
@@ -116,7 +123,7 @@ func decodeProfileResult(o object, frameBytes int) (any, error) {
 	if o["profiles"] != nil {
 		var v ProfilesListResult
 		if o.decode(map[string]any{"profiles": &v.Profiles, "truncated": &v.Truncated},
-			map[string]any{"next_after_id": &v.NextAfterID}) != nil || (o["next_after_id"] != nil) != v.Truncated {
+			map[string]any{"next_after_id": (*unicodeText)(&v.NextAfterID)}) != nil || (o["next_after_id"] != nil) != v.Truncated {
 			return nil, errProfileResult
 		}
 		return v, v.validate()
@@ -135,7 +142,7 @@ func decodeProfileResult(o object, frameBytes int) (any, error) {
 	var r ProfileWriteReceipt
 	fields, err := parseObject(o["profile_write"])
 	if len(o) != 1 || err != nil || fields.decode(map[string]any{
-		"scope": &r.Scope, "profile_id": &r.ProfileID, "revision": &r.Revision,
+		"scope": &r.Scope, "profile_id": (*unicodeText)(&r.ProfileID), "revision": &r.Revision,
 	}, map[string]any{"state": &r.State}) != nil || !r.Scope.Valid() || !driver.ValidProfileID(r.ProfileID) {
 		return nil, errProfileResult
 	}

@@ -189,6 +189,20 @@ func validateEvent(e TreeEvent) error {
 	if e.Seq <= 0 || !validTimestamp(e.At) || !validLabel(e.Type) {
 		return errors.New("localipc: invalid event sequence, timestamp or type")
 	}
+	switch e.Type {
+	case "backend.progress", "context.changed", "context.recall", "context.received", "handoff.compacted":
+		o, err := parseObject(e.Payload)
+		if err != nil || len(o) != 0 || e.Candidate != nil {
+			return errSharedContext
+		}
+	}
+	if e.Type == "steer.queued" || e.Type == "steer.state" {
+		var run, id string
+		o, err := parseObject(e.Payload)
+		if err != nil || o.decode(map[string]any{"run_id": &run, "steer_id": &id}, nil) != nil || !hexIDPattern.MatchString(run) || !validRequestID(id) {
+			return errSteering
+		}
+	}
 	return e.validateCandidate()
 }
 

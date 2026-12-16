@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
+	"github.com/yyZe0122/starscode/v2/internal/promptlang"
 	"github.com/yyZe0122/starscode/v2/internal/workflow"
 )
 
@@ -71,9 +72,10 @@ type WorkflowArchiveParams struct {
 type WorkflowDeleteParams WorkflowArchiveParams
 
 type WorkflowPreflightParams struct {
-	Workspace string       `json:"workspace"`
-	Ref       workflow.Ref `json:"workflow_ref"`
-	MainModel string       `json:"main_model,omitempty"`
+	PromptLanguage promptlang.Language `json:"prompt_language,omitempty"`
+	Workspace      string              `json:"workspace"`
+	Ref            workflow.Ref        `json:"workflow_ref"`
+	MainModel      string              `json:"main_model,omitempty"`
 
 	NoProfileCandidates bool `json:"-"`
 }
@@ -164,19 +166,20 @@ func decodeWorkflowParams(method string, raw json.RawMessage) (workflowParams, e
 	switch method {
 	case WorkflowPreflight:
 		p := WorkflowPreflightParams{Workspace: workspace}
-		if o.take("workflow_ref", &p.Ref) != nil || !takeWorkflowMainModel(o, &p.MainModel) || len(o) != 0 {
+		if !takeWorkflowMainModel(o, &p.MainModel) ||
+			o.decode(map[string]any{"workflow_ref": &p.Ref}, map[string]any{"prompt_language": &p.PromptLanguage}) != nil {
 			return nil, errWorkflowParams
 		}
 		return p, nil
 	case WorkflowsList:
 		p := WorkflowsListParams{Workspace: workspace, Scope: scope, Limit: WorkflowsListLimit}
-		if o.decode(nil, map[string]any{"after_id": &p.AfterID, "limit": &p.Limit}) != nil ||
+		if o.decode(nil, map[string]any{"after_id": (*unicodeText)(&p.AfterID), "limit": &p.Limit}) != nil ||
 			o["after_id"] != nil && !driver.ValidProfileID(p.AfterID) || p.Limit < 1 || p.Limit > WorkflowsListLimit {
 			return nil, errWorkflowParams
 		}
 		return p, nil
 	}
-	if o.take("workflow_id", &id) != nil || !driver.ValidProfileID(id) {
+	if o.take("workflow_id", (*unicodeText)(&id)) != nil || !driver.ValidProfileID(id) {
 		return nil, errWorkflowParams
 	}
 	if method == WorkflowGet && len(o) == 0 {

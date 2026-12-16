@@ -1,0 +1,166 @@
+package coreclient_test
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"errors"
+	"fmt"
+	"net"
+	"strings"
+	"testing"
+
+	"github.com/yyZe0122/starscode/v2/internal/coreclient"
+	"github.com/yyZe0122/starscode/v2/internal/localipc"
+)
+
+type sharedReceiptHost struct {
+	receiptHost
+	interfaceForUnusedSharedQueries
+}
+
+type interfaceForUnusedSharedQueries interface {
+	WithdrawSteer(localipc.WithdrawSteerParams) error
+	GetTurnSteers(context.Context, localipc.GetTurnSteersParams) (localipc.TurnSteersResult, error)
+	RootHistory(context.Context, localipc.RootHistoryParams) (localipc.RootHistoryResult, error)
+	TaskHistory(context.Context, localipc.TaskHistoryParams) (localipc.TaskHistoryResult, error)
+	HistoryInputRead(context.Context, localipc.HistoryInputReadParams) (localipc.HistoryInputReadResult, error)
+	ReadSharedContext(context.Context, localipc.ReadSharedContextParams) (localipc.ReadSharedContextResult, error)
+	PrepareHandoff(localipc.PrepareHandoffParams) (localipc.PrepareHandoffResult, error)
+	GetTurnHandoff(localipc.RunParams) (localipc.TurnHandoffResult, error)
+}
+
+func (h *sharedReceiptHost) UpdateSharedContext(context.Context, localipc.UpdateSharedContextParams) error {
+	return h.execute()
+}
+
+func (h *sharedReceiptHost) SteerTurn(id string, _ localipc.SteerTurnParams) (localipc.SteerTurnResult, error) {
+	return localipc.SteerTurnResult{SteerID: id, QueuedSeq: 2}, h.execute()
+}
+
+func TestRecallGrantDriftStopsPlainWriteRecovery(t *testing.T) {
+	caps := []string{localipc.TurnSelection, localipc.TurnHandoff, localipc.TaskHistory, localipc.RootHistory, localipc.TurnSteering, localipc.SharedContext}
+	for _, steer := range []bool{false, true} {
+		for _, allowed := range []bool{false, true} {
+			t.Run(fmt.Sprintf("steer=%t/allowed=%t", steer, allowed), func(t *testing.T) {
+				ctx, host, capture := testContext(t), &sharedReceiptHost{}, &capturedWrites{}
+				connect := func(allow, drop bool) net.Conn {
+					t.Helper()
+					grants := caps
+					if !allow {
+						grants = caps[:len(caps)-1]
+					}
+					server, err := localipc.NewServer(instance, grants, host)
+					if err != nil {
+						t.Fatal(err)
+					}
+					return receiptPipe(t, ctx, server, capture, drop)
+				}
+				h := coreclient.Handshake{MinMinor: 7, MaxMinor: 7, OptionalCapabilities: caps}
+				client, err := coreclient.Open(ctx, connect(allowed, true), h, func(context.Context) (net.Conn, error) { return connect(!allowed, false), nil })
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer client.Close()
+				var next *coreclient.Client
+				if steer {
+					_, next, err = client.SteerTurn(ctx, localipc.SteerTurnParams{Workspace: "work", TreeID: treeA, RunID: runID, StartSeq: 1, BindingSeq: 1, Input: "steer"})
+				} else {
+					_, next, err = client.StartTurn(ctx, localipc.StartTurnParams{Workspace: "work", Input: "start"})
+				}
+				checkCode(t, err, "run_unresolved")
+				if next != nil || len(capture.requests) != 1 || host.executions.Load() != 1 {
+					t.Fatal("reissued a write after recall grant drift")
+				}
+			})
+		}
+	}
+}
+
+func TestSharedWriteRecoveryFreezesSelectionAndGrant(t *testing.T) {
+	caps := []string{localipc.TurnSelection, localipc.TurnHandoff, localipc.TaskHistory, localipc.RootHistory, localipc.SharedContext}
+	for _, action := range []string{"resume", "replace", "update"} {
+		for _, lost := range []string{"", "capability", "instance"} {
+			t.Run(fmt.Sprintf("%s/lost=%s", action, lost), func(t *testing.T) {
+				ctx := testContext(t)
+				host := &sharedReceiptHost{}
+				server, err := localipc.NewServer(instance, caps, host)
+				if err != nil {
+					t.Fatal(err)
+				}
+				capture := &capturedWrites{}
+				h := coreclient.Handshake{MinMinor: 7, MaxMinor: 7, OptionalCapabilities: caps}
+				choice := &localipc.HandoffContext{InputBytes: 1, InputSHA256: fmt.Sprintf("%x", sha256.Sum256([]byte("q"))), Include: []string{"1:1:1"}, Exclude: []string{"2:3:1"}}
+				client, err := coreclient.Open(ctx, receiptPipe(t, ctx, server, capture, true), h, func(ctx context.Context) (net.Conn, error) {
+					choice.Include[0], choice.Exclude[0], choice.Fresh = "2:2:1", "3:3:1", true
+					if lost != "" {
+						id, grants := instance, caps
+						if lost == "capability" {
+							grants = caps[:4]
+						} else {
+							id = treeA
+						}
+						var err error
+						server, err = localipc.NewServer(id, grants, host)
+						if err != nil {
+							return nil, err
+						}
+					}
+					return receiptPipe(t, ctx, server, capture, false), nil
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer client.Close()
+				var next *coreclient.Client
+				if action == "update" {
+					next, err = client.UpdateSharedContext(ctx, localipc.UpdateSharedContextParams{Workspace: "work", TreeID: treeA, BaseHeadSeq: 3, Op: "correct", Text: "sensitive draft", Ref: "2:3:1"})
+				} else {
+					_, next, err = client.StartTurn(ctx, localipc.StartTurnParams{Workspace: "work", SessionID: new(treeA), Driver: new("codex"), Model: new("desk/model"), Input: "q",
+						Handoff: &localipc.HandoffConfirmation{Action: action, ConfirmNew: action == "replace", Context: choice, Confirmed: true, BaseSeq: 3, Body: "history", ConfirmationSHA256: strings.Repeat("a", 64)}})
+				}
+				if next != nil {
+					defer next.Close()
+				}
+				if lost != "" {
+					checkCode(t, err, "run_unresolved")
+					if next != nil || len(capture.requests) != 1 {
+						t.Fatal("sent after changed grant or instance")
+					}
+				} else if err != nil || next == nil || len(capture.requests) != 2 || !bytes.Equal(capture.requests[0], capture.requests[1]) {
+					t.Fatal("receipt retrieval changed request", err)
+				}
+				if host.executions.Load() != 1 {
+					t.Fatal("expected one accepted write")
+				}
+			})
+		}
+	}
+}
+
+func TestHandoffCancelledPreviewIgnoresLateResult(t *testing.T) {
+	ctx := testContext(t)
+	client, peer := openPeer(t, ctx)
+	p := localipc.PrepareHandoffParams{TreeID: treeA, Workspace: "work", Driver: "native", Model: "test/model"}
+	child, cancel := context.WithCancel(ctx)
+	defer cancel()
+	first := async(func() (localipc.PrepareHandoffResult, error) { return client.PrepareHandoff(child, p) })
+	old := readRequest(t, peer, localipc.PrepareHandoff)
+	cancel()
+	if got := wait(t, ctx, first); !errors.Is(got.err, context.Canceled) {
+		t.Fatalf("cancelled preview: %v", got.err)
+	}
+	second := async(func() (localipc.PrepareHandoffResult, error) { return client.PrepareHandoff(ctx, p) })
+	current := readRequest(t, peer, localipc.PrepareHandoff)
+	if old.RequestID == current.RequestID {
+		t.Fatal("reused a cancelled preview ID")
+	}
+	for _, reply := range []struct{ id, text string }{{old.RequestID, strings.Repeat("x", 1<<20)}, {current.RequestID, "new"}} {
+		sendFrame(t, peer, localipc.Result{RequestID: reply.id, Value: localipc.PrepareHandoffResult{
+			HandoffMetadata: localipc.HandoffMetadata{Bytes: len(reply.text), SHA256: fmt.Sprintf("%x", sha256.Sum256([]byte(reply.text)))}, Body: reply.text,
+		}})
+	}
+	if got := wait(t, ctx, second); got.err != nil || got.value.Body != "new" {
+		t.Fatalf("next preview length %d: %v", len(got.value.Body), got.err)
+	}
+}

@@ -197,8 +197,8 @@ func TestWorkspaceIndexStrictResults(t *testing.T) {
 	}
 	w := WorkspaceSummary{indexKey, "/工作区", testAt, 1}
 	w2 := WorkspaceSummary{indexOther, "/other", testAt, 3}
-	s := SessionSummary{testTree, strings.Repeat("😀", 64), testAt, math.MaxInt64}
-	s2 := SessionSummary{otherTree, "第二项", testAt, 1}
+	s := SessionSummary{TreeID: testTree, Title: strings.Repeat("😀", 64), UpdatedAt: testAt, HeadSeq: math.MaxInt64}
+	s2 := SessionSummary{TreeID: otherTree, Title: "第二项", UpdatedAt: testAt, HeadSeq: 1}
 	good := Result{"a", ListSessionsResult{Sessions: []SessionSummary{s, s2}, Truncated: true, Partial: true, NextAfterID: otherTree}}
 	raw := mustEncode(t, good)
 	if !bytes.Contains(raw, []byte(`"head_seq":"9223372036854775807"`)) || !reflect.DeepEqual(mustRead(t, bytes.NewReader(raw)), good) {
@@ -214,11 +214,11 @@ func TestWorkspaceIndexStrictResults(t *testing.T) {
 		ListWorkspacesResult{Workspaces: []WorkspaceSummary{w}, NextAfterKey: indexKey},
 		ListSessionsResult{Sessions: []SessionSummary{s2, s}},
 		ListSessionsResult{Sessions: []SessionSummary{s, s}},
-		ListSessionsResult{Sessions: []SessionSummary{{testTree, "title", testAt, 0}}},
-		ListSessionsResult{Sessions: []SessionSummary{{testTree, "title", "2026-01-01T00:00:00+00:00", 1}}},
-		ListSessionsResult{Sessions: []SessionSummary{{strings.ToUpper(testTree), "title", testAt, 1}}},
-		ListSessionsResult{Sessions: []SessionSummary{{testTree, s.Title + "x", testAt, 1}}},
-		ListSessionsResult{Sessions: []SessionSummary{{testTree, "line\nbreak", testAt, 1}}},
+		ListSessionsResult{Sessions: []SessionSummary{{TreeID: testTree, Title: "title", UpdatedAt: testAt, HeadSeq: 0}}},
+		ListSessionsResult{Sessions: []SessionSummary{{TreeID: testTree, Title: "title", UpdatedAt: "2026-01-01T00:00:00+00:00", HeadSeq: 1}}},
+		ListSessionsResult{Sessions: []SessionSummary{{TreeID: strings.ToUpper(testTree), Title: "title", UpdatedAt: testAt, HeadSeq: 1}}},
+		ListSessionsResult{Sessions: []SessionSummary{{TreeID: testTree, Title: s.Title + "x", UpdatedAt: testAt, HeadSeq: 1}}},
+		ListSessionsResult{Sessions: []SessionSummary{{TreeID: testTree, Title: "line\nbreak", UpdatedAt: testAt, HeadSeq: 1}}},
 		ListSessionsResult{Sessions: []SessionSummary{s}, Truncated: true},
 		ListSessionsResult{Sessions: []SessionSummary{s}, Truncated: true, NextAfterID: otherTree},
 		ListSessionsResult{Truncated: true, NextAfterID: testTree},
@@ -233,7 +233,7 @@ func TestWorkspaceIndexStrictResults(t *testing.T) {
 		}
 	}
 	requireInvalidFrameUTF8(t, Result{"a", ListWorkspacesResult{Workspaces: []WorkspaceSummary{{indexKey, "\xff", testAt, 1}}}})
-	requireInvalidFrameUTF8(t, Result{"a", ListSessionsResult{Sessions: []SessionSummary{{testTree, "\xff", testAt, 1}}}})
+	requireInvalidFrameUTF8(t, Result{"a", ListSessionsResult{Sessions: []SessionSummary{{TreeID: testTree, Title: "\xff", UpdatedAt: testAt, HeadSeq: 1}}}})
 	bad := []string{
 		`"workspaces":null`, `"workspaces":[null]`, `"sessions":null`, `"sessions":[],"sessions":[]`,
 		`"sessions":[],"next_after_id":""`, `"workspaces":[],"next_after_key":null`,
@@ -257,7 +257,7 @@ func TestWorkspaceIndexPagesReuseRequestID(t *testing.T) {
 	var sessions []SessionSummary
 	for i := 1; i <= 51; i++ {
 		workspaces = append(workspaces, WorkspaceSummary{fmt.Sprintf("%064x", i), fmt.Sprintf("/项目/%d", i), testAt, i})
-		sessions = append(sessions, SessionSummary{fmt.Sprintf("%032x", i), fmt.Sprintf("会话 %d", i), testAt, int64(i)})
+		sessions = append(sessions, SessionSummary{TreeID: fmt.Sprintf("%032x", i), Title: fmt.Sprintf("会话 %d", i), UpdatedAt: testAt, HeadSeq: int64(i)})
 	}
 	for _, value := range []any{ListWorkspacesResult{Workspaces: workspaces}, ListSessionsResult{Sessions: sessions}} {
 		requireRejectedFrame(t, Result{"a", value}, func(err error) bool { return err != nil })
@@ -320,13 +320,13 @@ func TestWorkspaceIndexPagesReuseRequestID(t *testing.T) {
 
 func TestWorkspaceIndexChecksHostWindowAndStripsErrors(t *testing.T) {
 	w := WorkspaceSummary{indexKey, "/work", testAt, 1}
-	summary := SessionSummary{testTree, "标题", testAt, 1}
+	summary := SessionSummary{TreeID: testTree, Title: "标题", UpdatedAt: testAt, HeadSeq: 1}
 	h := &workspaceIndexTestHost{
 		workspaces: func(context.Context, ListWorkspacesParams) (ListWorkspacesResult, error) {
 			return ListWorkspacesResult{Workspaces: []WorkspaceSummary{w}}, nil
 		},
 		sessions: func(context.Context, ListSessionsParams) (ListSessionsResult, error) {
-			return ListSessionsResult{Sessions: []SessionSummary{summary, {otherTree, "标题", testAt, 2}}}, nil
+			return ListSessionsResult{Sessions: []SessionSummary{summary, {TreeID: otherTree, Title: "标题", UpdatedAt: testAt, HeadSeq: 2}}}, nil
 		},
 	}
 	s := testServer(t, h, WorkspaceIndex)

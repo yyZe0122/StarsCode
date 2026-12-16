@@ -78,6 +78,10 @@ func TestWorkflowStartStrictParams(t *testing.T) {
 	if got := mustRead(t, bytes.NewReader(raw)).(Request); got.Method != "workflow_start" || got.Params != p {
 		t.Fatal("lost exact workflow reference or input")
 	}
+	mapped := p
+	mapped.Ref.WorkflowID = "../demo"
+	frame := Request{testInstance, "a", WorkflowStart, mapped}
+	requireFrameRoundTrip(t, frame, frame)
 	for _, field := range []*string{&p.Input, &p.Workspace, &p.Ref.WorkflowID, &p.Ref.Revision} {
 		*field = "\xff"
 		requireInvalidFrameUTF8(t, req)
@@ -100,7 +104,7 @@ func TestWorkflowStartStrictParams(t *testing.T) {
 		prefix + "}", prefix + `,"input":null}`, prefix + `,"input":"a","\u0069nput":"b"}`,
 		prefix + `,"input":"task","session_id":"s"}`, prefix + `,"input":"\ud800"}`,
 		strings.Replace(valid, "/w", `\udfff`, 1), strings.Replace(valid, "/w", `\u0000`, 1),
-		strings.Replace(valid, indexKey, "absent", 1), strings.Replace(valid, "demo", "../demo", 1),
+		strings.Replace(valid, indexKey, "absent", 1), strings.Replace(valid, "demo", `../demo\u0000`, 1),
 		strings.Replace(valid, "project", "unknown", 1), strings.Replace(valid, `"scope"`, `"scope":"global","scope"`, 1),
 	} {
 		_, peer := inspectionClient(t, s, WorkflowsRun)

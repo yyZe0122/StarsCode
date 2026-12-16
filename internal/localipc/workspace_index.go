@@ -6,15 +6,17 @@ import (
 	"encoding/json"
 	"errors"
 	"regexp"
+	"slices"
 	"strings"
 	"unicode"
 	"unicode/utf8"
 )
 
 const (
-	WorkspaceIndex = "workspace_index"
-	ListWorkspaces = "list_workspaces"
-	ListSessions   = "list_sessions"
+	WorkspaceIndex     = "workspace_index"
+	SessionAgentStatus = "session_agent_status"
+	ListWorkspaces     = "list_workspaces"
+	ListSessions       = "list_sessions"
 
 	WorkspaceIndexLimit = 50
 )
@@ -35,6 +37,8 @@ type ListSessionsParams struct {
 	Workspace string `json:"workspace"`
 	AfterID   string `json:"after_id,omitempty"`
 	Limit     int    `json:"limit,omitempty"`
+	// Granted by the connection, never supplied in query parameters.
+	AgentStatus bool `json:"-"`
 }
 
 type ListWorkspacesResult struct {
@@ -63,6 +67,12 @@ type SessionSummary struct {
 	Title     string `json:"title"`
 	UpdatedAt string `json:"updated_at"`
 	HeadSeq   int64  `json:"head_seq,string"`
+	Agent     string `json:"agent,omitempty"`
+	State     string `json:"state,omitempty"`
+}
+
+func allowsSessionAgentStatus(caps []string) bool {
+	return slices.Contains(caps, SessionAgentStatus) && slices.Contains(caps, WorkspaceIndex) && slices.Contains(caps, RootView)
 }
 
 var (
@@ -146,10 +156,40 @@ func (s *SessionSummary) UnmarshalJSON(raw []byte) error {
 	if err != nil {
 		return err
 	}
-	return o.decode(map[string]any{
+	if err := o.decode(map[string]any{
 		"tree_id": &s.TreeID, "title": (*unicodeText)(&s.Title),
 		"updated_at": &s.UpdatedAt, "head_seq": (*wireSequence)(&s.HeadSeq),
-	}, nil)
+	}, map[string]any{"agent": &s.Agent, "state": &s.State}); err != nil {
+		return err
+	}
+	if (o["agent"] != nil) != (s.Agent != "") || (o["state"] != nil) != (s.State != "") || !s.validStatus() {
+		return errIndexPage
+	}
+	return nil
+}
+
+func (s SessionSummary) validStatus() bool {
+	switch s.Agent {
+	case "":
+		return s.State == ""
+	case "native", "codex", "claude", "antigravity", "kimi-code", "local-command", "unknown":
+	default:
+		return false
+	}
+	switch s.State {
+	case "running", "waiting", "completed", "failed", "cancelled", "unresolved", "unknown":
+		return true
+	}
+	return false
+}
+
+func (v ListSessionsResult) matchesStatus(granted bool) bool {
+	for _, row := range v.Sessions {
+		if (row.Agent != "") != granted || (row.State != "") != granted {
+			return false
+		}
+	}
+	return true
 }
 
 func (v ListWorkspacesResult) validate() error {
@@ -173,7 +213,7 @@ func (v ListSessionsResult) validate() error {
 		if err := checkFrameStrings(s.Title); err != nil {
 			return err
 		}
-		if !hexIDPattern.MatchString(s.TreeID) || s.TreeID <= last || !validTimestamp(s.UpdatedAt) || s.HeadSeq < 1 ||
+		if !s.validStatus() || !hexIDPattern.MatchString(s.TreeID) || s.TreeID <= last || !validTimestamp(s.UpdatedAt) || s.HeadSeq < 1 ||
 			strings.TrimSpace(s.Title) == "" || utf8.RuneCountInString(s.Title) > 64 ||
 			strings.IndexFunc(s.Title, unicode.IsControl) >= 0 || strings.ContainsAny(s.Title, "\u2028\u2029") {
 			return errIndexPage
@@ -223,8 +263,9 @@ func (c *serverConn) dispatchWorkspaceIndex(ctx context.Context, req Request) er
 			return result, workspaceIndexError(err)
 		}
 		p := params.(ListSessionsParams)
+		p.AgentStatus = allowsSessionAgentStatus(c.capabilities)
 		result, err := c.server.index.ListSessions(ctx, p)
-		if err == nil && !result.Matches(p) {
+		if err == nil && (!result.Matches(p) || !result.matchesStatus(p.AgentStatus)) {
 			return nil, CommandError("invalid_result")
 		}
 		return result, workspaceIndexError(err)

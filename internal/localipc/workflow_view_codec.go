@@ -26,7 +26,7 @@ func decodeWorkflowViewResult(v object, id string) (any, error) {
 	o, err := parseObject(v[WorkflowView])
 	if err != nil || o.decode(map[string]any{
 		"tree_id": &p.TreeID, "head_seq": (*wireSequence)(&p.HeadSeq), "state_seq": (*wireSequence)(&p.StateSeq), "items": &p.Items,
-	}, map[string]any{"next_after_key": &p.NextAfterKey}) != nil ||
+	}, map[string]any{"next_after_key": (*unicodeText)(&p.NextAfterKey)}) != nil ||
 		!hexIDPattern.MatchString(p.TreeID) || p.StateSeq == 0 || p.StateSeq > p.HeadSeq ||
 		!validWorkflowItems(p.Items, p.TreeID, p.StateSeq, false) || o["next_after_key"] != nil && p.NextAfterKey != p.Items[len(p.Items)-1].Key {
 		return nil, errWorkflowResult
@@ -84,7 +84,7 @@ func validWorkflowItems(items []WorkflowItem, treeID string, seq int64, delta bo
 func (i *WorkflowItem) UnmarshalJSON(raw []byte) error {
 	var v WorkflowItem
 	o, err := parseObject(raw)
-	if err != nil || o.take("key", &v.Key) != nil || len(o) != 1 || !validWorkflowKey(v.Key) {
+	if err != nil || o.take("key", (*unicodeText)(&v.Key)) != nil || len(o) != 1 || !validWorkflowKey(v.Key) {
 		return errWorkflowResult
 	}
 	switch {
@@ -120,7 +120,7 @@ func (s *WorkflowState) UnmarshalJSON(raw []byte) error {
 		"total_attempts": &s.TotalAttempts, "remaining_attempts": &s.RemainingAttempts,
 		"can_seed": &s.CanSeed, "can_complete": &s.CanComplete, "complete_requested": &s.CompleteRequested,
 		"completed": &s.Completed, "terminated": &s.Terminated,
-	}, map[string]any{"run_id": &s.RunID, "in_flight": &s.InFlight}) != nil ||
+	}, map[string]any{"run_id": &s.RunID, "in_flight": (*unicodeText)(&s.InFlight)}) != nil ||
 		o["run_id"] != nil && !hexIDPattern.MatchString(s.RunID) || o["in_flight"] != nil && !driver.ValidProfileID(s.InFlight) ||
 		s.TotalAttempts < 0 || s.TotalAttempts > 1024 || s.RemainingAttempts < 0 || s.RemainingAttempts > 1024-s.TotalAttempts ||
 		s.Completed && s.Terminated {
@@ -132,7 +132,7 @@ func (s *WorkflowState) UnmarshalJSON(raw []byte) error {
 func (n *WorkflowNode) UnmarshalJSON(raw []byte) error {
 	o, err := parseObject(raw)
 	if err != nil || o.decode(map[string]any{
-		"node_id": &n.NodeID, "status": &n.Status, "valid": &n.Valid, "attempt_no": &n.AttemptNo,
+		"node_id": (*unicodeText)(&n.NodeID), "status": &n.Status, "valid": &n.Valid, "attempt_no": &n.AttemptNo,
 		"retries": &n.Retries, "remaining_retries": &n.RemainingRetries, "ready": &n.Ready, "unmet": &n.Unmet,
 		"cancel_requested": &n.CancelRequested,
 	}, map[string]any{
@@ -179,7 +179,7 @@ func (n *WorkflowNode) UnmarshalJSON(raw []byte) error {
 func (e *WorkflowEdge) UnmarshalJSON(raw []byte) error {
 	o, err := parseObject(raw)
 	if err != nil || o.decode(map[string]any{
-		"edge_id": &e.EdgeID, "traversed": &e.Traversed, "reworks": &e.Reworks, "remaining_reworks": &e.RemainingReworks,
+		"edge_id": (*unicodeText)(&e.EdgeID), "traversed": &e.Traversed, "reworks": &e.Reworks, "remaining_reworks": &e.RemainingReworks,
 	}, map[string]any{"review_seq": (*wireSequence)(&e.ReviewSeq)}) != nil ||
 		e.Reworks < 0 || e.Reworks > 8 || e.RemainingReworks < 0 || e.RemainingReworks > 8-e.Reworks {
 		return errWorkflowResult
@@ -192,7 +192,7 @@ func (p *WorkflowPending) UnmarshalJSON(raw []byte) error {
 	if err != nil || o.decode(map[string]any{
 		"kind": &p.Kind, "pending_id": &p.PendingID, "run_id": &p.RunID, "actions": &p.Actions,
 	}, map[string]any{
-		"reason": &p.Reason, "node_id": &p.NodeID, "edge_id": &p.EdgeID, "attempt_no": &p.AttemptNo, "review_seq": (*wireSequence)(&p.ReviewSeq),
+		"reason": &p.Reason, "node_id": (*unicodeText)(&p.NodeID), "edge_id": (*unicodeText)(&p.EdgeID), "attempt_no": &p.AttemptNo, "review_seq": (*wireSequence)(&p.ReviewSeq),
 	}) != nil || !hexIDPattern.MatchString(p.PendingID) || !hexIDPattern.MatchString(p.RunID) ||
 		o["node_id"] != nil && !driver.ValidProfileID(p.NodeID) || o["edge_id"] != nil && !driver.ValidProfileID(p.EdgeID) ||
 		p.AttemptNo < 0 || p.AttemptNo > 1024 || len(p.Actions) == 0 {

@@ -78,6 +78,17 @@ func (c *Client) OfficialModelsDiscover(ctx context.Context, p localipc.Official
 	return result, inspectionError(err)
 }
 
+func (c *Client) ACPInspect(ctx context.Context, p localipc.ACPInspectParams) (localipc.ACPInspectResult, error) {
+	result, _, err := query[localipc.ACPInspectResult](ctx, c, localipc.ACPInspect, p)
+	if ctx.Err() != nil {
+		return localipc.ACPInspectResult{}, ctx.Err()
+	}
+	if err == nil && !result.ACPInspect.Matches(p) {
+		return localipc.ACPInspectResult{}, localipc.Error{Code: "invalid_result"}
+	}
+	return result, inspectionError(err)
+}
+
 // Only expose stable IPC codes and local cancellation or shutdown signals.
 // Transport errors and diagnostic details may contain paths or request data.
 func inspectionError(err error) error {
@@ -96,7 +107,7 @@ func inspectionError(err error) error {
 			"config_io_error", "config_unsafe", "config_invalid", "credential_unavailable", "auth_required",
 			"unsupported", "unsupported_profile", "unsupported_driver", "executable_missing", "executable_unsafe",
 			"executable_unknown", "forbidden", "rate_limited", "remote_unavailable", "redirect_blocked",
-			"response_invalid", "response_too_large":
+			"response_invalid", "response_too_large", "invalid_workspace":
 		default:
 			problem.Code = "command_failed"
 		}

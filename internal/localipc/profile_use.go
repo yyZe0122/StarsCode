@@ -9,6 +9,7 @@ import (
 	"unicode"
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
+	"github.com/yyZe0122/starscode/v2/internal/promptlang"
 )
 
 const (
@@ -32,14 +33,16 @@ func (p StartTurnParams) MayUseProfileCandidates() bool {
 // Profile and media turns can require several independent capabilities.
 // Defer the strict object error and field decoding until after all gates.
 type gatedTurnFields struct {
-	fields object
-	err    error
+	fields       object
+	err          error
+	payloadBytes int
 }
 
 type ProfilePreflightParams struct {
-	Workspace string                  `json:"workspace"`
-	Ref       driver.ProfileRef       `json:"ref"`
-	Parent    *ProfilePreflightParent `json:"parent,omitempty"`
+	PromptLanguage promptlang.Language     `json:"prompt_language,omitempty"`
+	Workspace      string                  `json:"workspace"`
+	Ref            driver.ProfileRef       `json:"ref"`
+	Parent         *ProfilePreflightParent `json:"parent,omitempty"`
 
 	NoProfileCandidates bool `json:"-"`
 	NoAntigravity       bool `json:"-"`
@@ -58,7 +61,8 @@ func decodeProfilePreflightParams(raw json.RawMessage) (ProfilePreflightParams, 
 	var parent json.RawMessage
 	o, err := parseObject(raw)
 	if err != nil || o.decode(map[string]any{"workspace": (*unicodeText)(&p.Workspace), "ref": &p.Ref},
-		map[string]any{"parent": &parent}) != nil || strings.TrimSpace(p.Workspace) == "" || strings.ContainsRune(p.Workspace, 0) {
+		map[string]any{"parent": &parent, "prompt_language": &p.PromptLanguage}) != nil ||
+		strings.TrimSpace(p.Workspace) == "" || strings.ContainsRune(p.Workspace, 0) {
 		return ProfilePreflightParams{}, errProfileParams
 	}
 	if parent != nil {
@@ -187,10 +191,12 @@ func (want profileUseReply) matches(value any) bool {
 func startTurnCode(code string) bool {
 	switch driver.SelectionError(code) {
 	case driver.InvalidHandoff, driver.HandoffUnsupported, driver.HandoffContextOverflow, driver.HandoffUnconfirmed,
+		"handoff_resume_unverified", "context_withdrawn", "invalid_shared_context",
 		"media_not_found", "unsupported_command",
 		"invalid_input", "invalid_timeout", "unsupported_session", "workspace_mismatch", "run_busy", "run_unresolved",
 		"engine_error", "deadline_exceeded", "auth_required", "unknown_session",
-		"session_binding_missing", "session_connection_changed":
+		"session_binding_missing", "session_connection_changed", "runtime_directory_error", "official_permission_unavailable",
+		"model_route_failed":
 		return true
 	}
 	return profileBlockedReason(code)

@@ -33,13 +33,14 @@ func (c *Client) ListRoots(ctx context.Context, params localipc.ListRootsParams)
 }
 
 func (c *Client) RootHistory(ctx context.Context, params localipc.RootHistoryParams) (localipc.RootHistoryResult, error) {
+	params.Steering = c.Negotiated().SupportsTurnSteering()
 	params.ModelFallbackNotice = c.Negotiated().SupportsModelFallbackNotice()
 	params.ProfileModelCandidates = c.Negotiated().SupportsProfileModelCandidates()
 	value, _, err := query[localipc.RootHistoryResult](ctx, c, localipc.RootHistory, params)
 	if err == nil && !value.Matches(params) {
 		return localipc.RootHistoryResult{}, localipc.Error{Code: "protocol_error"}
 	}
-	if params.IncludeInput || params.IncludeMedia || params.ProfileModelCandidates {
+	if params.IncludeInput || params.IncludeMedia || params.ProfileModelCandidates || params.Steering {
 		return value, historyError(err)
 	}
 	return value, err
@@ -60,12 +61,40 @@ func (c *Client) GetInteraction(ctx context.Context, params localipc.Interaction
 
 func (c *Client) PrepareHandoff(ctx context.Context, params localipc.PrepareHandoffParams) (localipc.PrepareHandoffResult, error) {
 	value, _, err := query[localipc.PrepareHandoffResult](ctx, c, localipc.PrepareHandoff, params)
+	if params.Context != nil {
+		err = sharedContextError(err)
+	}
 	return value, err
 }
 
 func (c *Client) GetTurnHandoff(ctx context.Context, params localipc.RunParams) (localipc.TurnHandoffResult, error) {
 	value, _, err := query[localipc.TurnHandoffResult](ctx, c, localipc.GetTurnHandoff, params)
+	if c.Negotiated().SupportsSharedContext() {
+		err = sharedContextError(err)
+	}
 	return value, err
+}
+
+func (c *Client) ReadSharedContext(ctx context.Context, p localipc.ReadSharedContextParams) (localipc.ReadSharedContextResult, error) {
+	v, _, err := query[localipc.ReadSharedContextResult](ctx, c, localipc.ReadSharedContext, p)
+	if err == nil && !v.Matches(p) {
+		return localipc.ReadSharedContextResult{}, localipc.Error{Code: "protocol_error"}
+	}
+	return v, sharedContextError(err)
+}
+
+func (c *Client) UpdateSharedContext(ctx context.Context, p localipc.UpdateSharedContextParams) (*Client, error) {
+	_, next, err := write[localipc.Empty](ctx, c, localipc.UpdateSharedContext, p)
+	return next, sharedContextError(err)
+}
+
+func sharedContextError(err error) error {
+	switch err {
+	case nil, context.Canceled, context.DeadlineExceeded, net.ErrClosed, ErrSlowConsumer:
+		return err
+	}
+	problem, _ := err.(localipc.Error)
+	return localipc.SafeSharedContextError(problem)
 }
 
 func query[T any](ctx context.Context, c *Client, method string, params any) (T, Receipt, error) {
@@ -104,14 +133,46 @@ func (c *Client) StartTurn(ctx context.Context, params localipc.StartTurnParams)
 	params.Role = copyOptional(params.Role)
 	params.TimeoutMS = copyOptional(params.TimeoutMS)
 	params.Handoff = copyOptional(params.Handoff)
+	if h := params.Handoff; h != nil && h.Context != nil {
+		h.Context = copyOptional(h.Context)
+		h.Context.Include = slices.Clone(h.Context.Include)
+		h.Context.Exclude = slices.Clone(h.Context.Exclude)
+	}
 	params.ProfileRef = copyOptional(params.ProfileRef)
 	params.Attachments = copyOptional(params.Attachments)
 	v, next, err := write[localipc.StartTurnResult](ctx, c, "start_turn", params)
 	ack := c.Negotiated()
-	if params.ProfileRef != nil || params.NeedsMediaPrivacy(ack.SupportsVideoInput(), ack.SupportsMediaOutput()) {
+	if params.Handoff != nil && params.Handoff.Context != nil {
+		err = sharedContextError(err)
+	} else if params.ProfileRef != nil || params.NeedsMediaPrivacy(ack.SupportsVideoInput(), ack.SupportsMediaOutput()) {
 		err = profileUseError(err)
 	}
 	return v, next, err
+}
+
+func (c *Client) SteerTurn(ctx context.Context, p localipc.SteerTurnParams) (localipc.SteerTurnResult, *Client, error) {
+	result, next, err := write[localipc.SteerTurnResult](ctx, c, localipc.SteerTurn, p)
+	return result, next, steeringError(err)
+}
+
+func (c *Client) WithdrawSteer(ctx context.Context, p localipc.WithdrawSteerParams) (*Client, error) {
+	_, next, err := write[localipc.Empty](ctx, c, localipc.WithdrawSteer, p)
+	return next, steeringError(err)
+}
+
+func (c *Client) GetTurnSteers(ctx context.Context, p localipc.GetTurnSteersParams) (localipc.TurnSteersResult, error) {
+	value, _, err := query[localipc.TurnSteersResult](ctx, c, localipc.GetTurnSteers, p)
+	return value, historyError(err)
+}
+
+func steeringError(err error) error {
+	if e, ok := err.(localipc.Error); ok {
+		switch e.Code {
+		case "steer_stale", "steer_full", "steer_not_withdrawable", "invalid_input", "request_id_conflict", "idempotency_full":
+			return localipc.Error{RequestID: e.RequestID, Code: e.Code}
+		}
+	}
+	return historyError(err)
 }
 
 // CancelRun returns the client carrying the successful receipt.
@@ -174,9 +235,10 @@ func write[T any](ctx context.Context, c *Client, method string, params any) (T,
 	turn, starting := params.(localipc.StartTurnParams)
 	before := c.Negotiated()
 	videoUpload := method == localipc.MediaUploadBegin || method == localipc.MediaUploadChunk || method == localipc.MediaUploadCommit
-	privateWrite := videoUpload || method == localipc.MediaUpload || method == localipc.MediaExport ||
+	shared := method == localipc.UpdateSharedContext || turn.Handoff != nil && turn.Handoff.Context != nil
+	privateWrite := shared || videoUpload || method == localipc.MediaUpload || method == localipc.MediaExport ||
 		starting && (turn.ProfileRef != nil || turn.NeedsMediaPrivacy(before.SupportsVideoInput(), before.SupportsMediaOutput())) ||
-		method == localipc.CancelTask || method == localipc.RenameRoot || method == localipc.DeleteRoot ||
+		method == localipc.SteerTurn || method == localipc.WithdrawSteer || method == localipc.CancelTask || method == localipc.RenameRoot || method == localipc.DeleteRoot ||
 		method == localipc.ProfileSave || method == localipc.ProfileArchive || method == localipc.ProfileDelete ||
 		method == localipc.WorkflowSave || method == localipc.WorkflowArchive || method == localipc.WorkflowDelete || method == localipc.WorkflowStart ||
 		method == localipc.WorkflowDecide || method == localipc.WorkflowResolveRun ||
@@ -208,7 +270,7 @@ func write[T any](ctx context.Context, c *Client, method string, params any) (T,
 	after := next.Negotiated()
 	if after.InstanceID != before.InstanceID {
 		_ = next.Close()
-		if privateWrite && !starting {
+		if privateWrite && !starting && !shared {
 			return zero, nil, localipc.Error{RequestID: id, Code: "instance_changed"}
 		}
 		return unresolved("the Core instance changed")
@@ -216,8 +278,17 @@ func write[T any](ctx context.Context, c *Client, method string, params any) (T,
 	// Even plain text can authorize drawing or replay video. Neither
 	// permission may change while recovering a start receipt.
 	workflow, _ := params.(localipc.WorkflowStartParams)
+	if shared && !after.SupportsSharedContext() || (starting || method == localipc.SteerTurn) && before.SupportsSharedContext() != after.SupportsSharedContext() {
+		_ = next.Close()
+		return unresolved("shared context capability changed")
+	}
+	if method == localipc.SteerTurn && (!after.SupportsTurnSteering() || before.SupportsVideoInput() != after.SupportsVideoInput() || before.SupportsMediaOutput() != after.SupportsMediaOutput() ||
+		before.SupportsProfileModelCandidates() != after.SupportsProfileModelCandidates() || before.SupportsAntigravity() != after.SupportsAntigravity()) {
+		_ = next.Close()
+		return unresolved("steering capabilities changed")
+	}
 	if (starting || method == localipc.WorkflowStart) && before.SupportsMediaOutput() != after.SupportsMediaOutput() ||
-		(turn.MayUseVideo() || workflow.SeedAttachment != nil) && before.SupportsVideoInput() != after.SupportsVideoInput() {
+		(turn.MayUseVideo() || turn.Handoff != nil || workflow.SeedAttachment != nil) && before.SupportsVideoInput() != after.SupportsVideoInput() {
 		_ = next.Close()
 		return unresolved("media capabilities changed")
 	}

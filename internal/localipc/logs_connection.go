@@ -48,11 +48,11 @@ func (m logsMode) gate(method string) string {
 }
 
 // Shared frames such as ping and cursor_ahead follow the negotiated connection.
-func (c frameConn) frameLimit() int {
+func (c frameConn) frameLimit(payloadBytes int) int {
 	if c.logs == logsDedicated {
 		return LogsFrameBytes
 	}
-	return MaxPayloadBytes + frameHeaderSize
+	return max(MaxPayloadBytes, payloadBytes) + frameHeaderSize
 }
 
 // Matches applies the same exact filters to historical and live records.
