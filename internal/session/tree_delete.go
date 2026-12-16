@@ -15,12 +15,8 @@ func (l *TreeLog) deleteDir(workspaceID, treeID string, headSeq int64) (string, 
 	if !l.Persistent() || workspaceID == "" || !utf8.ValidString(workspaceID) || !treeIDPattern.MatchString(treeID) || headSeq < 1 {
 		return "", ErrInvalidTreeInput
 	}
-	v2 := filepath.Dir(l.dir)
-	platform := filepath.Dir(v2)
-	for _, path := range []string{filepath.Dir(platform), platform, v2, l.dir} {
-		if err := checkTreeInputDir(path, false); err != nil {
-			return "", err
-		}
+	if err := l.checkTreeRoot(); err != nil {
+		return "", err
 	}
 	return filepath.Join(l.dir, ".delete-"+treeID), nil
 }
@@ -37,7 +33,7 @@ func (l *TreeLog) StageTreeDelete(ctx context.Context, workspaceID, treeID strin
 		return false, err
 	}
 	dir := filepath.Join(l.dir, treeID)
-	if err := checkTreeScanFiles(dir, treeID); err != nil {
+	if err := l.checkTreeScanFiles(ctx, dir, treeID); err != nil {
 		return false, err
 	}
 	lock, err := l.lockTreeIO(ctx, dir, treeID, true)

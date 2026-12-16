@@ -30,11 +30,15 @@ func openIOLock(path string, exclusive bool) (*os.File, error) {
 }
 
 func tryFileLock(file *os.File, exclusive bool) error {
+	return tryLockByte(file, 0, exclusive)
+}
+
+func tryLockByte(file *os.File, offset uint32, exclusive bool) error {
 	flags := uint32(windows.LOCKFILE_FAIL_IMMEDIATELY)
 	if exclusive {
 		flags |= windows.LOCKFILE_EXCLUSIVE_LOCK
 	}
-	var region windows.Overlapped
+	region := windows.Overlapped{Offset: offset}
 	err := windows.LockFileEx(windows.Handle(file.Fd()), flags, 0, 1, 0, &region)
 	if errors.Is(err, windows.ERROR_LOCK_VIOLATION) {
 		return ErrBusy
@@ -46,8 +50,12 @@ func tryFileLock(file *os.File, exclusive bool) error {
 }
 
 func unlockFile(file *os.File) error {
-	var region windows.Overlapped
-	return errors.Join(windows.UnlockFileEx(windows.Handle(file.Fd()), 0, 1, 0, &region), file.Close())
+	return errors.Join(unlockFileByte(file, 0), file.Close())
+}
+
+func unlockFileByte(file *os.File, offset uint32) error {
+	region := windows.Overlapped{Offset: offset}
+	return windows.UnlockFileEx(windows.Handle(file.Fd()), 0, 1, 0, &region)
 }
 
 func syncDir(string) error { return nil }

@@ -3,6 +3,7 @@
 package session
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 )
@@ -20,6 +21,10 @@ func ensureTreeRoot(dir string, syncDirectory func(string) error) error {
 		dir = filepath.Dir(dir)
 	}
 	return nil
+}
+
+func (l *TreeLog) withTreeCommitLock(_ context.Context, _ string, _ *os.File, use func() error) error {
+	return use()
 }
 
 func replaceTreeCommit(from, to string) error { return replaceMeta(from, to) }

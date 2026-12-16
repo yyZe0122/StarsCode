@@ -25,22 +25,7 @@ func lockIO(ctx context.Context, path string, exclusive bool) (*os.File, error) 
 	if err != nil {
 		return nil, err
 	}
-	err = tryFileLock(file, exclusive)
-	if errors.Is(err, ErrBusy) {
-		ticker := time.NewTicker(10 * time.Millisecond)
-		defer ticker.Stop()
-		for errors.Is(err, ErrBusy) {
-			select {
-			case <-ctx.Done():
-				err = context.Cause(ctx)
-			case <-ticker.C:
-				if err = ioContextErr(ctx); err == nil {
-					err = tryFileLock(file, exclusive)
-				}
-			}
-		}
-	}
-	if err != nil {
+	if err := waitFileLock(ctx, func() error { return tryFileLock(file, exclusive) }); err != nil {
 		_ = file.Close()
 		return nil, err
 	}
@@ -48,4 +33,26 @@ func lockIO(ctx context.Context, path string, exclusive bool) (*os.File, error) 
 		return nil, errors.Join(err, unlockFile(file))
 	}
 	return file, nil
+}
+
+func waitFileLock(ctx context.Context, try func() error) error {
+	err := try()
+	if !errors.Is(err, ErrBusy) {
+		return err
+	}
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return context.Cause(ctx)
+		case <-ticker.C:
+			if err := ioContextErr(ctx); err != nil {
+				return err
+			}
+			if err := try(); !errors.Is(err, ErrBusy) {
+				return err
+			}
+		}
+	}
 }

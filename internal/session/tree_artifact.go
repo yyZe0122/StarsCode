@@ -92,7 +92,7 @@ func (l *TreeLog) WriteTreeArtifact(ctx context.Context, ref TreeArtifactRef, te
 	}
 
 	treeDir := filepath.Join(l.dir, ref.TreeID)
-	if checkTreeScanFiles(treeDir, ref.TreeID) != nil {
+	if l.checkTreeRoot() != nil || l.checkTreeScanFiles(ctx, treeDir, ref.TreeID) != nil {
 		return errTreeArtifact
 	}
 	dir, err := l.treeInputDir(treeDir, true)

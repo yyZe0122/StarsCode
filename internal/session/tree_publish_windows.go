@@ -1,6 +1,7 @@
 package session
 
 import (
+	"context"
 	"errors"
 	"io/fs"
 	"os"
@@ -36,6 +37,31 @@ func ensureTreeRoot(dir string, _ func(string) error) error {
 		return errors.Join(err, cleanupErr)
 	}
 	return nil
+}
+
+// Even a delete-sharing attribute handle can block MoveFileEx. Preflight
+// readers release byte 1 before waiting on byte 0. Only the writer, already
+// holding byte 0, takes byte 1 exclusively on the same handle.
+func (l *TreeLog) withTreeCommitLock(ctx context.Context, dir string, writer *os.File, use func() error) error {
+	lock := writer
+	if writer == nil {
+		var err error
+		lock, err = openIOLock(filepath.Join(dir, ioLockName), false)
+		if err != nil {
+			return err
+		}
+		defer lock.Close()
+	}
+	wait, cancel := context.WithTimeout(ctx, l.lockTimeout)
+	defer cancel()
+	if err := waitFileLock(wait, func() error { return tryLockByte(lock, 1, writer != nil) }); err != nil {
+		return err
+	}
+	defer unlockFileByte(lock, 1)
+	if err := ioContextErr(wait); err != nil {
+		return err
+	}
+	return use()
 }
 
 func replaceTreeCommit(from, to string) error {
