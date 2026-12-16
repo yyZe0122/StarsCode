@@ -11,5 +11,6 @@
   "permission_ceiling": [],
   "worktree": "inherit",
   "input_modalities": ["text"],
-  "output_modalities": ["text"]
+  "output_modalities": ["text"],
+  "workflow_preset": "review"
 }

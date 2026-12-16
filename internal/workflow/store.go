@@ -3,7 +3,6 @@ package workflow
 import (
 	"context"
 	"errors"
-	"regexp"
 	"slices"
 
 	"github.com/yyZe0122/starscode/v2/internal/agentprofile"
@@ -48,33 +47,47 @@ type Summary struct {
 	Diagnostic  *ValidationError
 }
 
-// Only the display name is free text. Check identifiers too, including dangling
-// references in a checked-in graph that may be returned for repair.
-var privateName = regexp.MustCompile(`(?i)\{(?:env|file):|\\|[a-z]:/|(?:^|[\s=:"'(])(?:[.~]{0,2}/\S|--?[a-z0-9])`)
-
-func (s Store) shareable(w WorkflowV1) bool {
-	if s.withhold == nil || privateName.MatchString(w.DisplayName) || s.withhold(w.DisplayName) || s.withhold(w.WorkflowID) {
-		return false
+// ContainsID checks the original spellings, including dangling references in
+// a graph that may be returned for repair.
+func (w WorkflowV1) ContainsID(match func(string) bool) bool {
+	if match(w.WorkflowID) {
+		return true
 	}
 	for _, n := range w.Nodes {
-		if s.withhold(n.NodeID) || n.Model != "" && s.withhold(n.Model) ||
-			n.ProfileRef != nil && (s.withhold(n.ProfileRef.ProfileID) || s.withhold(n.ProfileRef.Revision)) {
-			return false
+		if match(n.NodeID) || n.ProfileRef != nil && match(n.ProfileRef.ProfileID) {
+			return true
 		}
 		for _, ports := range [][]Port{n.Inputs, n.Outputs} {
 			for _, p := range ports {
-				if s.withhold(p.PortID) || s.withhold(p.TypeID) {
-					return false
+				if match(p.PortID) || match(p.TypeID) {
+					return true
 				}
 			}
 		}
 	}
 	for _, e := range w.Edges {
-		if s.withhold(e.EdgeID) || s.withhold(e.From) || s.withhold(e.To) || s.withhold(e.OutputPort) || s.withhold(e.InputPort) {
+		if match(e.EdgeID) || match(e.From) || match(e.To) || match(e.OutputPort) || match(e.InputPort) {
+			return true
+		}
+	}
+	return slices.ContainsFunc(w.TerminalIDs, match)
+}
+
+// PrivateName applies the same project checks before a diagnostic can name a node.
+func (s Store) PrivateName(name string) bool {
+	return templatestore.PrivateName(name, s.withhold)
+}
+
+func (s Store) shareable(w WorkflowV1) bool {
+	if s.PrivateName(w.DisplayName) || w.ContainsID(s.PrivateName) || w.WorkflowPreset != "" && s.withhold(w.WorkflowPreset) {
+		return false
+	}
+	for _, n := range w.Nodes {
+		if n.Model != "" && s.withhold(n.Model) || n.ProfileRef != nil && s.withhold(n.ProfileRef.Revision) {
 			return false
 		}
 	}
-	return !slices.ContainsFunc(w.TerminalIDs, s.withhold)
+	return true
 }
 
 func (s Store) decode(scope driver.Scope, id string, raw []byte) (WorkflowV1, error) {

@@ -10,7 +10,7 @@
   ],
   "properties": {
     "schema_version": {"const": 1},
-    "profile_id": {"$ref": "#/$defs/identifier", "description": "Use the filename profile-<profile_id>.json."},
+    "profile_id": {"$ref": "#/$defs/identifier", "description": "Use profile-<stem>.json. IDs matching ^[a-z][a-z0-9_-]{0,63}$ are literal stems. Otherwise use an underscore followed by the lowercase hexadecimal SHA-256 of the original UTF-8 ID."},
     "display_name": {"type": "string", "pattern": "\\S"},
     "state": {"enum": ["active", "archived"]},
     "kind": {"enum": ["star", "planet"]},
@@ -45,7 +45,11 @@
     },
     "worktree": {"enum": ["inherit", "isolated"]},
     "input_modalities": {"$ref": "#/$defs/modalities"},
-    "output_modalities": {"$ref": "#/$defs/modalities"}
+    "output_modalities": {"$ref": "#/$defs/modalities"},
+    "workflow_preset": {
+      "enum": ["quick", "review", "fix", "delivery", "fullstack", "docs"],
+      "description": "Optional declared origin of a role created for a workflow preset. Keep it unchanged when editing. It grants no permissions and does not establish compatibility."
+    }
   },
   "dependentSchemas": {
     "fallbacks": {"properties": {"binding": {"$ref": "#/$defs/explicitBinding"}}}
@@ -72,7 +76,14 @@
     }
   ],
   "$defs": {
-    "identifier": {"type": "string", "pattern": "^[a-z][a-z0-9_-]{0,63}$"},
+    "identifier": {
+      "type": "string",
+      "description": "Use the original Unicode spelling, including case and spaces. Count code points without normalization.",
+      "minLength": 1,
+      "maxLength": 64,
+      "pattern": "[^\\u0020\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]",
+      "not": {"pattern": "[\\u0000-\\u001f\\u007f-\\u009f\\ud800-\\udfff]"}
+    },
     "explicitBinding": {
       "type": "object",
       "additionalProperties": false,

@@ -39,6 +39,7 @@ func (r *Runtime) LostPendingID(originalInstanceID string) string {
 func IsResumeRejection(reason string) bool {
 	switch reason {
 	case "session_connection_changed", "config_error", "credential_unavailable", "model_unavailable",
+		"runtime_directory_error", "official_permission_unavailable",
 		"unknown_provider", "unknown_model", "unknown_role", "permission_unsupported", "step_limit_unsupported":
 		return true
 	}

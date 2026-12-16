@@ -55,23 +55,26 @@ func (s Store) validate(scope driver.Scope, p ProfileV1) error {
 		}
 		return driver.RulesError
 	}
-	if scope == driver.ProjectScope {
-		if s.checks.Withhold == nil {
-			return ErrInvalid
-		}
-		private := func(text string) bool {
-			return configReference.MatchString(text) || s.checks.Withhold(text)
-		}
-		if private(p.ProfileID) || private(p.DisplayName) || private(p.Role) || private(p.InitialPrompt) {
-			return ErrInvalid
-		}
-		for _, b := range p.Bindings() {
-			if private(b.Driver) || private(b.Model) || b.Effort != "" && private(b.Effort) {
-				return ErrInvalid
-			}
-		}
+	if scope == driver.ProjectScope && !s.shareable(p) {
+		return ErrInvalid
 	}
 	return nil
+}
+
+func (s Store) shareable(p ProfileV1) bool {
+	private := func(text string) bool {
+		return configReference.MatchString(text) || s.checks.Withhold(text)
+	}
+	if templatestore.PrivateName(p.ProfileID, s.checks.Withhold) || templatestore.PrivateName(p.Role, s.checks.Withhold) ||
+		private(p.DisplayName) || private(p.InitialPrompt) || p.WorkflowPreset != "" && private(p.WorkflowPreset) {
+		return false
+	}
+	for _, b := range p.Bindings() {
+		if private(b.Driver) || private(b.Model) || b.Effort != "" && private(b.Effort) {
+			return false
+		}
+	}
+	return true
 }
 
 func (s Store) decode(scope driver.Scope, id string, raw []byte) (ProfileV1, error) {
@@ -133,13 +136,15 @@ func (s Store) ResolveThrough(ceiling driver.Scope, ref driver.ProfileRef) (Prof
 }
 
 type Summary struct {
-	ProfileID   string
-	DisplayName string
-	Scope       driver.Scope
-	Revision    string
-	State       State
-	Shadows     []driver.Scope
-	ShadowedBy  driver.Scope
+	ProfileID      string
+	DisplayName    string
+	Kind           Kind
+	Scope          driver.Scope
+	Revision       string
+	State          State
+	Shadows        []driver.Scope
+	ShadowedBy     driver.Scope
+	WorkflowPreset string
 }
 
 func (l Layers) physical(scope driver.Scope) *ProfileV1 {
@@ -180,7 +185,8 @@ func (s Store) Get(scope driver.Scope, id string) (ProfileV1, Summary, error) {
 			return ProfileV1{}, Summary{}, ErrInvalid
 		}
 	}
-	row := Summary{ProfileID: id, DisplayName: p.DisplayName, Scope: ref.Scope, Revision: ref.Revision, State: p.State}
+	row := Summary{ProfileID: id, DisplayName: p.DisplayName, Kind: p.Kind, Scope: ref.Scope,
+		Revision: ref.Revision, State: p.State, WorkflowPreset: p.WorkflowPreset}
 	if ref.Scope == winner.Scope {
 		for _, lower := range []driver.Scope{driver.GlobalScope, driver.WorkspaceScope} {
 			if lower == winner.Scope {

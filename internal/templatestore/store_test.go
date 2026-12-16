@@ -3,6 +3,8 @@ package templatestore
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -71,10 +73,24 @@ func TestLayersAndEnumeration(t *testing.T) {
 			}
 			expectFile(t, filepath.Join(dir, "profile-"+id+".json"), []byte(scope))
 		}
+		want := []string{"a", "a-", "z"}
+		for _, id := range []string{"../other", "a/b", "a\\b", "a:stream", "A", "設計 / 🪐"} {
+			body := fmt.Sprintf(`{"profile_id":%q}`, id)
+			if err := s.Mutate(scope, id, create(body)); err != nil {
+				t.Fatal(err)
+			}
+			name := fmt.Sprintf("profile-_%x.json", sha256.Sum256([]byte(id)))
+			expectFile(t, filepath.Join(dir, name), []byte(body))
+			if raw, ok, err := s.Read(scope, id); err != nil || !ok || string(raw) != body {
+				t.Fatalf("read mapped %s %q: %q, %v", scope, id, raw, err)
+			}
+			want = append(want, id)
+		}
+		slices.Sort(want)
 		for _, name := range []string{"profile-x.json.bak", "profile-9.json", "profile-B.json", "x.json", ".profile-1.tmp"} {
 			writeFixture(t, filepath.Join(dir, name), nil)
 		}
-		if ids, err := s.List(scope); err != nil || !slices.Equal(ids, []string{"a", "a-", "z"}) {
+		if ids, err := s.List(scope); err != nil || !slices.Equal(ids, want) {
 			t.Fatalf("list %s: %v, %v", scope, ids, err)
 		}
 	}
@@ -161,7 +177,7 @@ func TestReadOnlyAndInvalidTargets(t *testing.T) {
 		if err := ro.Mutate(scope, "a", nil); err != ErrReadOnly {
 			t.Fatalf("read-only write: %v", err)
 		}
-		for _, id := range []string{"", "../other", "a/b", "a\\b", "a:stream", "A", strings.Repeat("a", 65)} {
+		for _, id := range []string{"", " \u3000", "a\x00b", "a\nb", "a\u0085b", "\xff", strings.Repeat("a", 65), strings.Repeat("星", 65)} {
 			if _, _, err := rw.Read(scope, id); err != driver.InvalidSelection {
 				t.Fatalf("read invalid ID %q: %v", id, err)
 			}

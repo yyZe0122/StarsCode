@@ -3,10 +3,12 @@ package templatestore
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 
@@ -24,6 +26,14 @@ var (
 	ErrStorage  = errors.New("template storage failed")
 	ErrTooLarge = errors.New("template exceeds 128 KiB")
 )
+
+// Project declarations can be checked into source control. Keep host paths,
+// configuration expansions and launch arguments out of their names.
+var privateName = regexp.MustCompile(`(?i)\{(?:env|file):|\\|[a-z]:/|(?:^|[\s=:"'(])(?:[.~]{0,2}/\S|--?[a-z0-9])`)
+
+func PrivateName(name string, withhold func(string) bool) bool {
+	return withhold == nil || privateName.MatchString(name) || withhold(name)
+}
 
 type Store struct {
 	config, workspace, key string
@@ -67,22 +77,66 @@ func (s Store) List(scope driver.Scope) ([]string, error) {
 	}
 	var ids []string
 	for _, entry := range entries {
-		id, hasPrefix := strings.CutPrefix(entry.Name(), s.kind+"-")
-		id, hasSuffix := strings.CutSuffix(id, suffix)
-		if !hasPrefix || !hasSuffix || !driver.ValidProfileID(id) {
+		stem, hasPrefix := strings.CutPrefix(entry.Name(), s.kind+"-")
+		stem, hasSuffix := strings.CutSuffix(stem, suffix)
+		if !hasPrefix || !hasSuffix {
+			continue
+		}
+		digest, mapped := strings.CutPrefix(stem, "_")
+		if mapped && !driver.ValidProfileRevision(digest) || !mapped && !driver.ValidMachineID(stem) {
 			continue
 		}
 		file, err := openRegular(filepath.Join(dir, entry.Name()), false)
 		if err != nil {
 			return nil, err
 		}
-		if file != nil {
-			file.Close()
-			ids = append(ids, id)
+		if file == nil {
+			continue
 		}
+		id := stem
+		if mapped {
+			raw, err := readTemplate(file)
+			if err != nil {
+				return nil, err
+			}
+			id = declaredID(raw, s.kind+"_id")
+			if !driver.ValidProfileID(id) || driver.TemplateFileID(id) != stem {
+				return nil, ErrUnsafe
+			}
+		} else {
+			file.Close()
+		}
+		ids = append(ids, id)
 	}
 	slices.Sort(ids)
 	return ids, nil
+}
+
+// Discover only the exact top-level ID. A struct or map decode could accept
+// case aliases or repeated IDs. The layer reader validates the full document.
+func declaredID(raw []byte, field string) string {
+	d := json.NewDecoder(bytes.NewReader(raw))
+	if tok, err := d.Token(); err != nil || tok != json.Delim('{') || !json.Valid(raw) || !driver.ValidJSONUnicode(raw) {
+		return ""
+	}
+	var id string
+	for d.More() {
+		key, err := d.Token()
+		if err != nil {
+			return ""
+		}
+		if key == field {
+			if id != "" || d.Decode(&id) != nil || id == "" {
+				return ""
+			}
+		} else {
+			var skip json.RawMessage
+			if d.Decode(&skip) != nil {
+				return ""
+			}
+		}
+	}
+	return id
 }
 
 // Read distinguishes an absent file from an empty or unreadable one.
@@ -94,19 +148,24 @@ func (s Store) Read(scope driver.Scope, id string) (raw []byte, exists bool, err
 	if err != nil || dir == "" {
 		return nil, false, err
 	}
-	file, err := openRegular(filepath.Join(dir, s.kind+"-"+id+suffix), false)
+	file, err := openRegular(filepath.Join(dir, s.kind+"-"+driver.TemplateFileID(id)+suffix), false)
 	if err != nil || file == nil {
 		return nil, false, err
 	}
+	raw, err = readTemplate(file)
+	return raw, err == nil, err
+}
+
+func readTemplate(file *os.File) ([]byte, error) {
 	defer file.Close()
-	raw, err = io.ReadAll(io.LimitReader(file, maxBytes+1))
+	raw, err := io.ReadAll(io.LimitReader(file, maxBytes+1))
 	if err != nil {
-		return nil, false, ErrStorage
+		return nil, ErrStorage
 	}
 	if len(raw) > maxBytes {
-		return nil, false, ErrTooLarge
+		return nil, ErrTooLarge
 	}
-	return raw, true, nil
+	return raw, nil
 }
 
 // Change specifies either a complete replacement or an explicit deletion.
@@ -130,7 +189,8 @@ func (s Store) Mutate(scope driver.Scope, id string, edit func(raw []byte, exist
 	}
 	// The stable sibling stays in place across replacements, deletions and
 	// process exits. Different configuration roots share a project's lock.
-	lock, err := openRegular(filepath.Join(dir, "."+s.kind+"-"+id+".lock"), true)
+	base := s.kind + "-" + driver.TemplateFileID(id)
+	lock, err := openRegular(filepath.Join(dir, "."+base+".lock"), true)
 	if err != nil {
 		return err
 	}
@@ -192,7 +252,7 @@ func (s Store) Mutate(scope driver.Scope, id string, edit func(raw []byte, exist
 	if exists != found || !bytes.Equal(before, current) {
 		return driver.ProfileConflict
 	}
-	path := filepath.Join(dir, s.kind+"-"+id+suffix)
+	path := filepath.Join(dir, base+suffix)
 	switch {
 	case change.Delete:
 		err = os.Remove(path)

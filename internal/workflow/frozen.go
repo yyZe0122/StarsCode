@@ -15,9 +15,10 @@ import (
 	"github.com/yyZe0122/starscode/v2/internal/session"
 )
 
-// At most one profile per graph node. Each wrapper, including its exact
-// reference (64-byte ID and revision), fits in 256 bytes.
-const maxFrozenBytes = MaxWorkflowBytes + 256 + 64*(agentprofile.MaxProfileBytes+256)
+// Each wrapper includes one ID (up to six JSON bytes per code point),
+// a scope, a revision and fixed field names. Check the final encoded bytes.
+const frozenWrapperBytes = 256 + 64*6
+const maxFrozenBytes = MaxWorkflowBytes + frozenWrapperBytes + 64*(agentprofile.MaxProfileBytes+frozenWrapperBytes)
 
 var errFrozenWorkflow = errors.New("workflow: missing, unsafe or damaged snapshot")
 

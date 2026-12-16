@@ -78,6 +78,10 @@ func TestProfileStrictObject(t *testing.T) {
 	replace := func(old, next string) string { return strings.Replace(minimal, old, next, 1) }
 	add := func(field string) string { return "{" + field + "," + minimal[1:] }
 	binding := func(fields string) string { return replace(`"slot":"default"`, fields) }
+	original := strings.Replace(replace("review", "../a"), "reviewer", "Reviewer", 1)
+	if p, err := Decode([]byte(original)); err != nil || p.ProfileID != "../a" || p.Role != "Reviewer" {
+		t.Fatalf("changed profile ID or role: %+v, %v", p, err)
+	}
 	for name, raw := range map[string]string{
 		"not object": `[]`, "trailing": minimal + `{}`, "incomplete": minimal[:len(minimal)-1],
 		"utf8": replace("Review", "\xff"), "surrogate": replace("Review", `\ud800`),
@@ -86,7 +90,7 @@ func TestProfileStrictObject(t *testing.T) {
 		"extra scope": add(`"scope":"project"`), "extra revision": add(`"revision":"absent"`),
 		"duplicate escaped key": add(`"\u0072ole":"general"`), "case alias": replace("role", "Role"),
 		"credential": add(`"apiKey":"secret"`), "env": add(`"env":{}`),
-		"id": replace("review", "../a"), "kind": replace("planet", "child"), "role": replace("reviewer", "Reviewer"),
+		"id": replace("review", `../a\u0000`), "kind": replace("planet", "child"), "role": replace("reviewer", `\u3000`),
 		"state": replace("active", "disabled"), "mode": replace("plan", "read"), "worktree": replace("inherit", "shared"),
 		"missing permissions": replace(`"permission_ceiling":[],`, ""), "null permissions": replace("[]", "null"),
 		"permission": replace("[]", `["write"]`), "repeated permission": replace("[]", `["task","task"]`),

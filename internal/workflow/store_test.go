@@ -150,6 +150,12 @@ func TestWorkflowStoreProjectEdit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	edgeID := w.Edges[0].EdgeID
+	w.Edges[0].EdgeID = "../path"
+	if _, err := s.Save(project, id, fixed.Revision, w); err != ErrInvalid {
+		t.Fatalf("unsafe project edge ID reached graph validation: %v", err)
+	}
+	w.Edges[0].EdgeID = edgeID
 	for _, name := range []string{"synthetic", "{env:SECRET}", "/home/private", "tool --option"} {
 		w.DisplayName = name
 		if _, err := s.Save(project, id, fixed.Revision, w); !errors.Is(err, ErrInvalid) || strings.Contains(err.Error(), name) {
@@ -177,7 +183,8 @@ func TestWorkflowStoreProjectEdit(t *testing.T) {
 
 func TestWorkflowStoreReadOnly(t *testing.T) {
 	config, work := t.TempDir(), t.TempDir()
-	s, err := NewStore(config, work, strings.Repeat("a", 64), false, agentprofile.Checks{})
+	checks := agentprofile.Checks{Withhold: func(string) bool { return false }}
+	s, err := NewStore(config, work, strings.Repeat("a", 64), false, checks)
 	if err != nil {
 		t.Fatal(err)
 	}

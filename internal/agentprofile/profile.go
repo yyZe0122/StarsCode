@@ -83,6 +83,16 @@ type ProfileV1 struct {
 	Worktree          Worktree    `json:"worktree"`
 	InputModalities   []string    `json:"input_modalities"`
 	OutputModalities  []string    `json:"output_modalities"`
+	WorkflowPreset    string      `json:"workflow_preset,omitempty"`
+}
+
+// ValidWorkflowPreset checks a declared origin, never an execution capability.
+func ValidWorkflowPreset(key string) bool {
+	switch key {
+	case "quick", "review", "fix", "delivery", "fullstack", "docs":
+		return true
+	}
+	return false
 }
 
 // UsesModelCandidates includes an explicit effort even without fallbacks.
@@ -154,6 +164,8 @@ func (p ProfileV1) normalize() (ProfileV1, error) {
 		return ProfileV1{}, errors.New("profile: invalid worktree")
 	case p.PermissionCeiling == nil:
 		return ProfileV1{}, errors.New("profile: missing permission_ceiling")
+	case p.WorkflowPreset != "" && !ValidWorkflowPreset(p.WorkflowPreset):
+		return ProfileV1{}, errors.New("profile: invalid workflow_preset")
 	}
 	if p.Fallbacks != nil {
 		if len(p.Fallbacks) == 0 || p.Binding.Slot != "" {

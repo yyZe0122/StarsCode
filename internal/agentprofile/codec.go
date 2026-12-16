@@ -6,15 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"regexp"
-	"unicode/utf8"
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
 )
-
-// Consume escaped backslashes and complete surrogate pairs before matching
-// lone surrogates. encoding/json would silently replace the latter with U+FFFD.
-var unicodeEscapes = regexp.MustCompile(`(?i)\\\\|\\u(?:d[89ab][0-9a-f]{2}\\ud[c-f][0-9a-f]{2}|d[89a-f][0-9a-f]{2})`)
 
 // Decode checks the entire file, including surrounding whitespace, before
 // decoding. Use this entry point when the bytes come from standalone storage.
@@ -22,13 +16,8 @@ func Decode(raw []byte) (ProfileV1, error) {
 	if len(raw) > MaxProfileBytes {
 		return ProfileV1{}, errors.New("profile: JSON exceeds 128 KiB")
 	}
-	if !utf8.Valid(raw) || !json.Valid(raw) {
+	if !json.Valid(raw) || !driver.ValidJSONUnicode(raw) {
 		return ProfileV1{}, errors.New("profile: expected one UTF-8 JSON object")
-	}
-	for _, escape := range unicodeEscapes.FindAll(raw, -1) {
-		if len(escape) == len(`\ud800`) {
-			return ProfileV1{}, errors.New("profile: invalid Unicode escape")
-		}
 	}
 	var p ProfileV1
 	fields := map[string]any{
@@ -36,6 +25,7 @@ func Decode(raw []byte) (ProfileV1, error) {
 		"state": &p.State, "kind": &p.Kind, "role": &p.Role, "initial_prompt": &p.InitialPrompt,
 		"binding": &p.Binding, "fallbacks": &p.Fallbacks, "mode": &p.Mode, "permission_ceiling": &p.PermissionCeiling,
 		"worktree": &p.Worktree, "input_modalities": &p.InputModalities, "output_modalities": &p.OutputModalities,
+		"workflow_preset": &p.WorkflowPreset,
 	}
 	if err := decodeFields(raw, fields); err != nil {
 		return ProfileV1{}, err
@@ -43,6 +33,7 @@ func Decode(raw []byte) (ProfileV1, error) {
 	delete(fields, "fallbacks")
 	delete(fields, "input_modalities")
 	delete(fields, "output_modalities")
+	delete(fields, "workflow_preset")
 	for name := range fields {
 		return ProfileV1{}, fmt.Errorf("profile: missing %s", name)
 	}

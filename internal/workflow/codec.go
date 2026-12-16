@@ -5,7 +5,6 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
-	"regexp"
 	"slices"
 	"strings"
 	"unicode/utf8"
@@ -25,26 +24,18 @@ func (r *Ref) UnmarshalJSON(raw []byte) error {
 	return nil
 }
 
-// Skip escaped backslashes and paired surrogates. A lone surrogate would
-// otherwise be silently replaced with U+FFFD before computing the revision.
-var unicodeEscapes = regexp.MustCompile(`(?i)\\\\|\\u(?:d[89ab][0-9a-f]{2}\\ud[c-f][0-9a-f]{2}|d[89a-f][0-9a-f]{2})`)
-
 // Decode accepts a bounded, strictly typed declaration for physical reads.
 // Save and preflight must also call Validate and resolve each profile.
 func Decode(raw []byte) (WorkflowV1, error) {
 	if len(raw) > MaxWorkflowBytes || !utf8.Valid(raw) || !json.Valid(raw) {
 		return WorkflowV1{}, invalid("workflow", "expected one UTF-8 object within 128 KiB")
 	}
-	for _, escape := range unicodeEscapes.FindAll(raw, -1) {
-		if len(escape) == 6 {
-			return WorkflowV1{}, invalid("workflow", "invalid Unicode escape")
-		}
-	}
 	var w WorkflowV1
 	if err := decodeFields(raw, map[string]any{
 		"schema_version": &w.SchemaVersion, "workflow_id": &w.WorkflowID, "display_name": &w.DisplayName,
 		"state": &w.State, "nodes": &w.Nodes, "edges": &w.Edges, "terminal_ids": &w.TerminalIDs, "limits": &w.Limits,
-	}); err != nil {
+		"workflow_preset": &w.WorkflowPreset,
+	}, "workflow_preset"); err != nil {
 		return WorkflowV1{}, err
 	}
 	normalized, _, err := w.canonical()
@@ -62,7 +53,7 @@ func (w *WorkflowV1) UnmarshalJSON(raw []byte) error {
 // raw is one syntax-checked value. Consume exact, non-null fields only once.
 func decodeFields(raw []byte, fields map[string]any, optional ...string) error {
 	d := json.NewDecoder(bytes.NewReader(raw))
-	if tok, err := d.Token(); err != nil || tok != json.Delim('{') {
+	if tok, err := d.Token(); err != nil || tok != json.Delim('{') || !driver.ValidJSONUnicode(raw) {
 		return invalid("object", "expected an object")
 	}
 	for d.More() {
@@ -191,6 +182,8 @@ func (w *WorkflowV1) normalize() error {
 		return invalid("display_name", "invalid name")
 	case w.State != Active && w.State != Archived:
 		return invalid("state", "invalid state")
+	case w.WorkflowPreset != "" && !agentprofile.ValidWorkflowPreset(w.WorkflowPreset):
+		return invalid("workflow_preset", "invalid value")
 	case w.Nodes == nil || len(w.Nodes) > 64:
 		return invalid("nodes", "expected at most 64 nodes")
 	case w.Edges == nil || len(w.Edges) > 256:

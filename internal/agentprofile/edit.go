@@ -43,6 +43,11 @@ func (s Store) mutate(scope driver.Scope, id, expected string, op operation, nex
 	if !driver.ValidProfileRevision(expected) && !(expected == Absent && op == save) {
 		return Receipt{}, driver.InvalidSelection
 	}
+	// Validate project data before creating a directory or persistent lock.
+	if scope == driver.ProjectScope && (op == save && !s.shareable(next) ||
+		op != save && templatestore.PrivateName(id, s.checks.Withhold)) {
+		return Receipt{}, ErrInvalid
+	}
 	receipt := Receipt{Scope: scope, ProfileID: id}
 	err := s.files.Mutate(scope, id, func(raw []byte, exists bool) (templatestore.Change, error) {
 		if exists && expected == Absent || !exists && expected != Absent {
@@ -80,6 +85,11 @@ func (s Store) mutate(scope driver.Scope, id, expected string, op operation, nex
 			}
 			receipt.State = Archived
 		case save:
+			// The client hashes the complete replacement. Never silently add
+			// or drop a declaration when editing an existing physical file.
+			if exists && current.WorkflowPreset != next.WorkflowPreset {
+				return templatestore.Change{}, ErrInvalid
+			}
 			// A full replacement can remove fields absent from the request.
 			if s.NoModelCandidates && (current.UsesModelCandidates() || next.UsesModelCandidates()) {
 				return templatestore.Change{}, ErrModelCandidates

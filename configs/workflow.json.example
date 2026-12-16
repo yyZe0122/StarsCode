@@ -38,5 +38,6 @@
     {"edge_id": "supply", "kind": "artifact", "from": "draft", "to": "publish", "output_port": "draft", "input_port": "article"}
   ],
   "terminal_ids": ["publish"],
-  "limits": {"default_node_retries": 0, "max_reworks_per_edge": 2, "max_total_attempts": 64}
+  "limits": {"default_node_retries": 0, "max_reworks_per_edge": 2, "max_total_attempts": 64},
+  "workflow_preset": "docs"
 }

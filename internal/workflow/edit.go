@@ -44,8 +44,9 @@ func (s Store) mutate(scope driver.Scope, id, expected string, op operation, nex
 	if !driver.ValidProfileRevision(expected) && !(op == save && expected == Absent) {
 		return Receipt{}, driver.InvalidSelection
 	}
-	// The persistent sibling lock also contains the ID.
-	if scope == driver.ProjectScope && s.withhold != nil && s.withhold(id) {
+	// Validate project data before creating a directory or persistent lock.
+	if scope == driver.ProjectScope && (op == save && !s.shareable(next) ||
+		op != save && s.PrivateName(id)) {
 		return Receipt{}, ErrInvalid
 	}
 	receipt := Receipt{Scope: scope, WorkflowID: id}
@@ -68,6 +69,10 @@ func (s Store) mutate(scope driver.Scope, id, expected string, op operation, nex
 			// Withdrawal needs only the physical version. Stale dependencies
 			// and changed host constraints must not prevent it.
 			switch op {
+			case save:
+				if current.WorkflowPreset != next.WorkflowPreset {
+					return templatestore.Change{}, ErrInvalid
+				}
 			case remove:
 				receipt.Revision = Absent
 				return templatestore.Change{Delete: true}, nil
@@ -97,16 +102,11 @@ func (s Store) mutate(scope driver.Scope, id, expected string, op operation, nex
 
 func (s Store) validateSave(scope driver.Scope, w WorkflowV1) error {
 	var host layers
-	if scope == driver.ProjectScope {
-		if !s.shareable(w) {
-			return ErrInvalid
-		}
-		if w.State == Active {
-			var err error
-			host, err = s.load(w.WorkflowID, driver.WorkspaceScope)
-			if err != nil {
-				return err
-			}
+	if scope == driver.ProjectScope && w.State == Active {
+		var err error
+		host, err = s.load(w.WorkflowID, driver.WorkspaceScope)
+		if err != nil {
+			return err
 		}
 	}
 	if err := host.validate(scope, w); err != nil {

@@ -43,14 +43,15 @@ func (r Ref) Valid() bool {
 
 // Field order is part of the revision. The host supplies scope and revision.
 type WorkflowV1 struct {
-	SchemaVersion int      `json:"schema_version"`
-	WorkflowID    string   `json:"workflow_id"`
-	DisplayName   string   `json:"display_name"`
-	State         State    `json:"state"`
-	Nodes         []Node   `json:"nodes"`
-	Edges         []Edge   `json:"edges"`
-	TerminalIDs   []string `json:"terminal_ids"`
-	Limits        Limits   `json:"limits"`
+	SchemaVersion  int      `json:"schema_version"`
+	WorkflowID     string   `json:"workflow_id"`
+	DisplayName    string   `json:"display_name"`
+	State          State    `json:"state"`
+	Nodes          []Node   `json:"nodes"`
+	Edges          []Edge   `json:"edges"`
+	TerminalIDs    []string `json:"terminal_ids"`
+	Limits         Limits   `json:"limits"`
+	WorkflowPreset string   `json:"workflow_preset,omitempty"`
 }
 
 type Node struct {
