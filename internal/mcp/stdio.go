@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -85,7 +86,12 @@ func Start(ctx context.Context, config ServerConfig) (*Client, error) {
 	var process *proctree.Process
 	startErr := ctx.Err()
 	if startErr == nil {
-		process, startErr = proctree.Start(cmd)
+		if runtime.GOOS == "windows" {
+			// Keep descendants in the Job even if the server exits before Close.
+			process, startErr = proctree.StartTracked(cmd)
+		} else {
+			process, startErr = proctree.Start(cmd)
+		}
 	}
 	_ = childStdin.Close()
 	_ = childStdout.Close()
@@ -135,17 +141,35 @@ func (c *Client) CloseContext(ctx context.Context) error {
 	return err
 }
 
+// The Job samples Deadline before falling back to its own budget. Keep the
+// shared close timer's cancellation and expose earlier deadlines from joiners.
+type stdioCleanupContext struct {
+	context.Context
+	state *closeState
+}
+
+func (c stdioCleanupContext) Deadline() (time.Time, bool) {
+	return c.state.cleanupDeadline(), true
+}
+
+func (c *closeState) processContext(ctx context.Context) context.Context {
+	if runtime.GOOS == "windows" {
+		return stdioCleanupContext{ctx, c}
+	}
+	return ctx
+}
+
 func (c *Client) closeStdio(ctx context.Context) error {
 	defer c.process.Release()
 	defer c.output.Close()
-	// Interrupt a pending write when possible. On pipes without deadlines,
-	// closing stdin here could let the server exit before taskkill targets it.
+	// Interrupt a pending write when possible, but keep stdin open until
+	// tree termination has run even on pipes without write deadlines.
 	_ = c.stdin.SetWriteDeadline(time.Now())
 	canDrain := c.output.SetReadDeadline(time.Now()) == nil
 	if !canDrain {
 		_ = c.output.Close()
 	}
-	termination := c.process.TerminateContext(ctx)
+	termination := c.process.TerminateContext(c.closing.processContext(ctx))
 	_ = c.stdin.Close()
 	_, waitErr := c.process.WaitContext(ctx)
 	var exitErr *exec.ExitError

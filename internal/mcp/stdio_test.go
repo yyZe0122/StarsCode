@@ -471,6 +471,9 @@ func TestStdioProcessHelper(t *testing.T) {
 		holdStdioPipe(t, ready)
 		os.Exit(0)
 	}
+	if mode == "with-child" {
+		startStdioTestChild(t, ready)
+	}
 	serveStdioTestRequests(t, mode, ready)
 }
 
