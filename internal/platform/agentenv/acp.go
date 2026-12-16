@@ -2,13 +2,19 @@ package agentenv
 
 import (
 	"context"
+	"crypto/sha256"
+	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
 
 	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
 )
 
 const (
-	kimiCodeVersion = "2.9.1"
+	localCommandVersion = "1" // Host contract, independent of the program's reported version.
+	kimiCodeVersion     = "2.9.1"
 	// The guide is for running the verified program as `acp --login` from a
 	// neutral directory with the same isolated instance environment.
 	kimiCodeLoginGuide = "kimi-code-acp-login"
@@ -30,15 +36,18 @@ type ACPProfile struct {
 	LoginGuide   string
 }
 
-// DescribeACPProfile returns the pinned product's static limits by value.
+// DescribeACPProfile returns the host's static limits. Runtime support is
+// negotiated with the selected program when opening the session.
 func DescribeACPProfile(name string) (ACPProfile, bool) {
-	if name != providerconfig.KimiCodeACPProfile {
+	limits := ACPCapabilityLimits{NativeResume: true, NeedsApprovalBridge: true, SupportsHandoff: true}
+	switch name {
+	case providerconfig.KimiCodeACPProfile:
+		return ACPProfile{Name: name, Version: kimiCodeVersion, LoginGuide: kimiCodeLoginGuide, Capabilities: limits}, true
+	case providerconfig.LocalCommandACPProfile:
+		return ACPProfile{Name: name, Version: localCommandVersion, Capabilities: limits}, true
+	default:
 		return ACPProfile{}, false
 	}
-	return ACPProfile{
-		Name: name, Version: kimiCodeVersion, LoginGuide: kimiCodeLoginGuide,
-		Capabilities: ACPCapabilityLimits{NativeResume: true, NeedsApprovalBridge: true},
-	}, true
 }
 
 type ACPAuthDiagnostic struct {
@@ -56,13 +65,49 @@ func (d ACPAuthDiagnostic) Error() string {
 // ACPLoginDiagnostic uses only the validated declaration and static guide.
 func ACPLoginDiagnostic(instance providerconfig.OfficialInstance) (ACPAuthDiagnostic, bool) {
 	profile, ok := DescribeACPProfile(instance.ACPProfile())
-	if !ok {
+	if !ok || profile.LoginGuide == "" {
 		return ACPAuthDiagnostic{}, false
 	}
 	return ACPAuthDiagnostic{
 		Code: "auth_required", InstanceID: instance.ID(), Profile: profile.Name,
 		Version: profile.Version, Guide: profile.LoginGuide,
 	}, true
+}
+
+// The user selects a local program and its literal argv. Resolve the same
+// file and home for binding and launch, without reading product credentials.
+func localCommand(ctx context.Context, instance providerconfig.OfficialInstance, blocked []string) (Launch, error) {
+	if !filepath.IsAbs(instance.Executable()) {
+		return Launch{}, launchError(instance, "executable", errors.New("local-command requires an absolute path"))
+	}
+	path, program, err := locateExecutable(ctx, instance, blocked, nil)
+	if ctx.Err() != nil {
+		return Launch{}, ctx.Err()
+	}
+	if err != nil {
+		return Launch{}, launchError(instance, "executable", err)
+	}
+	home, err := os.UserHomeDir()
+	if err == nil {
+		home, err = realDirectory(home)
+	}
+	if err != nil || insideAny(blocked, home) {
+		return Launch{}, launchError(instance, "local authentication", errors.New("cannot use the current user's home directory"))
+	}
+	data, err := localCommandDataEnv()
+	if err != nil {
+		return Launch{}, launchError(instance, "local authentication", err)
+	}
+	args := instance.ACPArgs()
+	// Paths and arguments cannot contain NUL. Preserve even empty arguments
+	// and keep aliases of the same command in one session namespace.
+	parts := []string{instance.ACPProfile(), localCommandVersion, instance.AuthMode(), home, program}
+	parts = append(parts, data...)
+	scope := sha256.Sum256([]byte(strings.Join(append(parts, args...), "\x00")))
+	return Launch{
+		Path: program, ArgsPrefix: args, AuthDir: home, LocalAuth: true, OfficialScope: fmt.Sprintf("%x", scope),
+		Env: append([]string{"HOME=" + home, "USERPROFILE=" + home, "PATH=" + path}, data...),
+	}, nil
 }
 
 // Package tests can supply the digest of an offline native fixture.

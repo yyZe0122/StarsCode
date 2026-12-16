@@ -18,6 +18,9 @@ import (
 
 type directoryPolicy struct{ uid uint32 }
 
+func (*directoryPolicy) allowCodexSandbox([]launchDirectory) {}
+func (directoryPolicy) isCodexRuntime(launchDirectory) bool  { return false }
+
 func currentUserDirectories() (directoryPolicy, error) {
 	return directoryPolicy{uid: uint32(os.Geteuid())}, nil
 }
@@ -99,6 +102,8 @@ func (p directoryPolicy) checkOAuthLock(path string) error {
 	}
 	return checkPrivateACL(path)
 }
+
+func localCommandDataEnv() ([]string, error) { return nil, nil }
 
 func appendSystemEnv(env []string) ([]string, error) { return env, nil }
 

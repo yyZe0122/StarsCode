@@ -95,20 +95,22 @@ func EnsureAgentsFile(configDir string) (created bool, err error) {
 	if !errors.Is(statErr, os.ErrNotExist) {
 		return false, ruleError(driver.GlobalRules, AgentsFilename, statErr)
 	}
-	if err := os.WriteFile(path, []byte(defaultAgentsMarkdown), 0o600); err != nil {
+	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if errors.Is(err, os.ErrExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("create AGENTS.md %s: %w", path, err)
+	}
+	_, err = file.WriteString(defaultRulesMarker + "\n")
+	if closeErr := file.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
 		return false, fmt.Errorf("write AGENTS.md %s: %w", path, err)
 	}
 	return true, nil
 }
-
-const defaultAgentsMarkdown = `# Agent rules
-
-1. 按用户目标完成工作，先查看现有实现，再做必要的修改。
-2. plan 只读分析；agent 直接执行工具，不逐次请求授权。
-3. 简洁说明结果、验证方法和仍未解决的问题。
-4. 不覆盖用户已有改动；遇到影响任务方向的信息缺口，用 ask_user 澄清。
-5. 专项流程可用 skills_list / skill_view 加载；文件操作优先使用 read / write / edit，命令使用 shell。
-`
 
 // defaultConfigTemplate is written when ConfigDir has no config and nothing to migrate.
 // Keys use {env:…}; no literal secrets.

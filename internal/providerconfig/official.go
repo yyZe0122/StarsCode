@@ -7,9 +7,11 @@ import (
 	"fmt"
 	"maps"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
 )
@@ -20,7 +22,9 @@ const (
 	ACPDriver         = "acp"
 	AntigravityDriver = "antigravity"
 
-	KimiCodeACPProfile = "kimi-code"
+	KimiCodeACPProfile     = "kimi-code"
+	LocalCommandACPProfile = "local-command"
+	acpDefaultModelID      = "@default"
 )
 
 var ConfigError = errors.New("config_error")
@@ -28,6 +32,9 @@ var ConfigError = errors.New("config_error")
 // OfficialInstance is a validated declaration from the host configuration.
 type OfficialInstance struct {
 	id, driver, executable, acpProfile, authMode string
+	acpArgs                                      []string
+	acpMode                                      string
+	permissionMode                               string
 	env                                          map[string]string
 	modelEfforts                                 map[string]string
 }
@@ -36,6 +43,19 @@ func (i OfficialInstance) ID() string         { return i.id }
 func (i OfficialInstance) Driver() string     { return i.driver }
 func (i OfficialInstance) Executable() string { return i.executable }
 func (i OfficialInstance) ACPProfile() string { return i.acpProfile }
+func (i OfficialInstance) ACPArgs() []string  { return slices.Clone(i.acpArgs) }
+func (i OfficialInstance) ACPMode() string    { return i.acpMode }
+
+// PermissionMode is the requested policy for this snapshot, independent of login identity.
+func (i OfficialInstance) PermissionMode() string {
+	if i.acpProfile == LocalCommandACPProfile {
+		return ""
+	}
+	if i.permissionMode == "" {
+		return "full"
+	}
+	return i.permissionMode
+}
 
 // ModelEffort looks up the raw model ID. An empty string leaves the official setting in effect.
 func (i OfficialInstance) ModelEffort(model string) string { return i.modelEfforts[model] }
@@ -68,7 +88,8 @@ func (s *Snapshot) OfficialInstance(driverID, id string) (OfficialInstance, erro
 func (p Provider) officialInstance(id string) OfficialInstance {
 	return OfficialInstance{
 		id: id, driver: p.Driver, executable: p.Executable, acpProfile: p.ACPProfile, authMode: p.AuthMode,
-		env: maps.Clone(p.Env), modelEfforts: maps.Clone(p.ModelEfforts),
+		acpArgs: slices.Clone(p.ACPArgs), acpMode: p.ACPMode,
+		permissionMode: p.PermissionMode, env: maps.Clone(p.Env), modelEfforts: maps.Clone(p.ModelEfforts),
 	}
 }
 
@@ -94,10 +115,11 @@ func (p *configuredProviders) UnmarshalJSON(raw []byte) error {
 		_, hasEnv := fields["env"]
 		_, hasACPProfile := fields["acp_profile"]
 		_, hasAuthMode := fields["auth_mode"]
+		_, hasPermissionMode := fields["permission_mode"]
 		_, hasModelIDs := fields["model_ids"]
 		_, hasModelEfforts := fields["model_efforts"]
 		var provider Provider
-		if hasDriver || hasExecutable || hasEnv || hasACPProfile || hasAuthMode || hasModelIDs || hasModelEfforts {
+		if hasDriver || hasExecutable || hasEnv || hasACPProfile || hasAuthMode || hasPermissionMode || hasModelIDs || hasModelEfforts {
 			provider, err = decodeOfficial(id, entryPath, fields)
 		} else {
 			hasOptions := false
@@ -132,8 +154,11 @@ func (p *configuredProviders) UnmarshalJSON(raw []byte) error {
 		if raw, exists := fields["supported_efforts"]; exists {
 			var values Fields
 			if json.Unmarshal(raw, &values) != nil || !provider.setSupportedEfforts(values, true) {
-				return providerFieldError(id, "supported_efforts", "requires unique supported levels for exact configured OpenAI-compatible, Codex or Claude model keys")
+				return providerFieldError(id, "supported_efforts", "requires unique supported levels for exact configured OpenAI-compatible, Codex, Claude or local-command model keys")
 			}
+		}
+		if hasModelEfforts && !provider.validModelEfforts(false) {
+			return providerFieldError(id, "model_efforts", "requires supported levels for IDs in model_ids and, for local-command, a match in supported_efforts")
 		}
 		next[id] = provider
 	}
@@ -143,6 +168,10 @@ func (p *configuredProviders) UnmarshalJSON(raw []byte) error {
 
 func officialDriver(id string) bool {
 	return id == CodexDriver || id == ClaudeDriver || id == ACPDriver || id == AntigravityDriver
+}
+
+func validPermissionMode(mode string) bool {
+	return mode == "full" || mode == "approval"
 }
 
 func decodeOfficial(id, path string, fields map[string]json.RawMessage) (Provider, error) {
@@ -155,16 +184,20 @@ func decodeOfficial(id, path string, fields map[string]json.RawMessage) (Provide
 		}
 		var ok bool
 		profile, ok = configString(raw)
-		if !ok || profile != KimiCodeACPProfile {
+		if !ok || profile != KimiCodeACPProfile && profile != LocalCommandACPProfile {
 			return Provider{}, invalid("acp_profile", "requires a supported ACP profile")
 		}
 	}
-	if !driver.ValidRole(id) || reservedInstanceID(id) {
+	if !driver.ValidMachineID(id) || reservedInstanceID(id) {
 		return Provider{}, fmt.Errorf("%w: %s: invalid official instance ID", ConfigError, path)
 	}
 	for key := range fields {
 		switch key {
-		case "driver", "executable", "env", "acp_profile", "auth_mode", "model_ids", "model_efforts", "supported_efforts":
+		case "driver", "executable", "env", "acp_profile", "auth_mode", "permission_mode", "model_ids", "model_efforts", "supported_efforts":
+		case "acp_args", "acp_mode":
+			if profile != LocalCommandACPProfile {
+				return Provider{}, invalid(key, "requires the local-command ACP profile")
+			}
 		default:
 			return Provider{}, invalid(key, "unsupported field for an official instance")
 		}
@@ -187,10 +220,42 @@ func decodeOfficial(id, path string, fields map[string]json.RawMessage) (Provide
 		}
 		provider.AuthMode = mode
 	}
+	if profile == LocalCommandACPProfile {
+		if provider.AuthMode != "local" {
+			return Provider{}, invalid("auth_mode", "local-command requires explicit local authentication")
+		}
+		if _, present := fields["permission_mode"]; present {
+			return Provider{}, invalid("permission_mode", "local-command uses the program's own ACP mode")
+		}
+		if raw, present := fields["acp_args"]; present {
+			var args any
+			if json.Unmarshal(raw, &args) == nil {
+				provider.ACPArgs = acpArgs(args)
+			}
+			if provider.ACPArgs == nil {
+				return Provider{}, invalid("acp_args", "requires an array of literal strings without NUL")
+			}
+		}
+		if raw, present := fields["acp_mode"]; present {
+			provider.ACPMode, _ = configString(raw)
+			if !validACPMode(provider.ACPMode) {
+				return Provider{}, invalid("acp_mode", "requires a nonempty native mode ID without padding or control characters")
+			}
+		}
+	}
+	if raw, present := fields["permission_mode"]; present {
+		mode, _ := configString(raw)
+		if !validPermissionMode(mode) {
+			return Provider{}, invalid("permission_mode", "requires full or approval")
+		}
+		provider.PermissionMode = mode
+	}
 	if raw, present := fields["model_ids"]; present {
 		if json.Unmarshal(raw, &provider.ModelIDs) != nil || !validOfficialModelIDs(provider.ModelIDs) {
 			return Provider{}, invalid("model_ids", "requires an array of at most 128 unique, nonempty model IDs without paths or references")
 		}
+	} else if profile == LocalCommandACPProfile {
+		provider.ModelIDs = []string{acpDefaultModelID}
 	}
 	if raw, present := fields["model_efforts"]; present {
 		var efforts Fields
@@ -198,9 +263,6 @@ func decodeOfficial(id, path string, fields map[string]json.RawMessage) (Provide
 			return Provider{}, invalid("model_efforts", "requires an object with unique model IDs")
 		}
 		provider.ModelEfforts = modelEfforts(efforts)
-		if !validOfficialModelEfforts(driverID, provider.ModelIDs, provider.ModelEfforts, false) {
-			return Provider{}, invalid("model_efforts", "requires supported Codex or Claude effort levels for IDs in model_ids")
-		}
 	}
 	if raw, ok := fields["env"]; ok {
 		locale, err := configObject(raw, path+".env")
@@ -218,6 +280,20 @@ func decodeOfficial(id, path string, fields map[string]json.RawMessage) (Provide
 		}
 	}
 	return provider, nil
+}
+
+func acpArgs(value any) []string {
+	args := stringList(value)
+	for _, arg := range args {
+		if !utf8.ValidString(arg) || strings.ContainsRune(arg, 0) {
+			return nil
+		}
+	}
+	return args
+}
+
+func validACPMode(mode string) bool {
+	return driver.SelectionValue(mode) && !strings.ContainsFunc(mode, unicode.IsControl)
 }
 
 // Keep each product's complete ID, including namespaces such as kimi-code/.
@@ -242,16 +318,29 @@ func validOfficialModelIDs(ids []string) bool {
 	return true
 }
 
-// A sparse edit can inherit the driver or the list. Recheck both on the merged declaration.
-func validOfficialModelEfforts(driverID string, ids []string, efforts map[string]string, patch bool) bool {
-	if efforts == nil || len(efforts) > 128 || driverID != CodexDriver && driverID != ClaudeDriver && !(patch && driverID == "") {
+var acpThoughtLevel = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$`)
+
+// ValidACPThoughtLevel checks only the public option ID. A command must
+// also offer the selected value for this model at runtime.
+func ValidACPThoughtLevel(level string) bool { return acpThoughtLevel.MatchString(level) }
+
+func (p Provider) supportsModelEfforts() bool {
+	return p.Driver == CodexDriver || p.Driver == ClaudeDriver ||
+		p.Driver == ACPDriver && p.ACPProfile == LocalCommandACPProfile
+}
+
+// A sparse edit can inherit the driver, list and reported levels. Recheck
+// all three on the merged declaration.
+func (p Provider) validModelEfforts(patch bool) bool {
+	if p.ModelEfforts == nil || len(p.ModelEfforts) > 128 || !p.supportsModelEfforts() && !(patch && p.Driver == "") {
 		return false
 	}
-	for id, effort := range efforts {
-		if !validOfficialModelID(id) || (ids != nil || !patch) && !slices.Contains(ids, id) {
+	for id, effort := range p.ModelEfforts {
+		if !validOfficialModelID(id) || (p.ModelIDs != nil || !patch) && !slices.Contains(p.ModelIDs, id) {
 			return false
 		}
-		if !validOfficialEffort(driverID, effort) {
+		if !validOfficialEffort(p.Driver, effort) ||
+			p.Driver == ACPDriver && (p.SupportedEfforts != nil || !patch) && !slices.Contains(p.SupportedEfforts[id], effort) {
 			return false
 		}
 	}
@@ -259,6 +348,10 @@ func validOfficialModelEfforts(driverID string, ids []string, efforts map[string
 }
 
 func validOfficialEffort(driverID, effort string) bool {
+	if driverID == ACPDriver || driverID == "" {
+		// An unspecified driver in a sparse preference edit may be ACP.
+		return ValidACPThoughtLevel(effort)
+	}
 	switch effort {
 	case "low", "medium", "high", "xhigh", "max":
 		return true
@@ -274,7 +367,7 @@ func (p *Provider) setSupportedEfforts(fields Fields, checkKeys bool) bool {
 		if err != nil || protocol != ProtocolOpenAIChat && protocol != ProtocolOpenAIResponses {
 			return false
 		}
-	} else if p.Driver != CodexDriver && p.Driver != ClaudeDriver {
+	} else if !p.supportsModelEfforts() {
 		return false
 	}
 	p.SupportedEfforts = make(map[string][]string, len(fields))
@@ -303,7 +396,7 @@ func (p *Provider) setSupportedEfforts(fields Fields, checkKeys bool) bool {
 }
 
 func providerFieldError(id, field, reason string) error {
-	if !driver.ValidRole(field) {
+	if !driver.ValidMachineID(field) {
 		field = fmt.Sprintf("%q", field)
 	}
 	return fmt.Errorf("%w: provider[%q].%s: %s", ConfigError, id, field, reason)

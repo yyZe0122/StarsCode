@@ -4,7 +4,7 @@
   "models": {
     "image": ""
   },
-  "roles": ["reviewer"],
+  "roles": ["reviewer", "主代理", "設計 / 🪐"],
   "provider": {
     "deepseek1": {
       "type": "openai-compatible",
@@ -25,6 +25,7 @@
     "codex-work": {
       "driver": "codex",
       "auth_mode": "isolated",
+      "permission_mode": "full",
       "executable": "codex",
       "model_ids": ["gpt-6.2-sol", "gpt-6-luna"],
       "model_efforts": {"gpt-6.2-sol": "high"},
@@ -36,6 +37,7 @@
     "gemini-local": {
       "driver": "antigravity",
       "executable": "agy",
+      "permission_mode": "full",
       "auth_mode": "local"
     }
   },

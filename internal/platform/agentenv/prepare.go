@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/platform/pathsecurity"
 	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
 )
@@ -24,7 +25,14 @@ type Launch struct {
 	CodexAuthStore string
 	CodexProvider  CodexProvider
 	CodexDiscovery bool
+	CodexRoute     bool
+	// A child may narrow this launch without changing the instance.
+	CodexFullAccess bool
 }
+
+// ErrRuntimeDirectory identifies a failure preparing a local Codex runtime
+// directory on Windows without disclosing paths or account information.
+var ErrRuntimeDirectory = fmt.Errorf("%w: cannot prepare a local Codex runtime directory", providerconfig.ConfigError)
 
 var startupPATH = os.Getenv("PATH")
 var startupLocale = func() map[string]string {
@@ -53,6 +61,7 @@ func PrepareContext(ctx context.Context, instance providerconfig.OfficialInstanc
 	var codexStore string
 	local := instance.AuthMode() == "local"
 	kimiCode := instance.ACPProfile() == providerconfig.KimiCodeACPProfile
+	command := instance.ACPProfile() == providerconfig.LocalCommandACPProfile
 	switch instance.Driver() {
 	case providerconfig.CodexDriver:
 		authVariable = "CODEX_HOME"
@@ -65,11 +74,12 @@ func PrepareContext(ctx context.Context, instance providerconfig.OfficialInstanc
 		authVariable = "CLAUDE_CONFIG_DIR"
 		credentialFiles = []string{".credentials.json", ".claude.json", "settings.json"}
 	case providerconfig.ACPDriver:
-		if !kimiCode {
+		if kimiCode {
+			authVariable = "KIMI_CODE_HOME"
+			args = []string{"acp"}
+		} else if !command {
 			return Launch{}, launchError(instance, "acp_profile", errors.New("ACP has no verified authentication directory mapping"))
 		}
-		authVariable = "KIMI_CODE_HOME"
-		args = []string{"acp"}
 	case providerconfig.AntigravityDriver:
 		// Uses the OS keyring and the default Gemini profile.
 	default:
@@ -95,6 +105,18 @@ func PrepareContext(ctx context.Context, instance providerconfig.OfficialInstanc
 		return Launch{}, launchError(instance, "system directories", err)
 	}
 	blocked := append(system, dir, auth)
+	if command {
+		launch, err := localCommand(ctx, instance, blocked)
+		if err != nil {
+			return Launch{}, err
+		}
+		launch.Dir = dir
+		launch.Env, err = appendLaunchEnv(instance, launch.Env)
+		if err != nil {
+			return Launch{}, err
+		}
+		return launch, nil
+	}
 	var login localLogin
 	if local {
 		login, err = localProfile(instance)
@@ -191,6 +213,7 @@ func PrepareContext(ctx context.Context, instance providerconfig.OfficialInstanc
 	if kimiCode {
 		env = append(env, "KIMI_CODE_NO_AUTO_UPDATE=1")
 	}
+	runtimeStart := len(dirs)
 	for _, location := range []struct{ key, name string }{
 		{"XDG_CONFIG_HOME", "xdg-config"}, {"XDG_DATA_HOME", "xdg-data"}, {"XDG_CACHE_HOME", "xdg-cache"},
 		{"XDG_STATE_HOME", "xdg-state"}, {"XDG_RUNTIME_DIR", "xdg-runtime"},
@@ -200,22 +223,14 @@ func PrepareContext(ctx context.Context, instance providerconfig.OfficialInstanc
 		dirs = append(dirs, launchDirectory{path, true})
 		env = append(env, location.key+"="+path)
 	}
+	if local && instance.Driver() == providerconfig.CodexDriver {
+		policy.allowCodexSandbox(dirs[runtimeStart:])
+	}
 	tmp := filepath.Join(root, "tmp")
 	env = append(env, "TEMP="+tmp, "TMP="+tmp)
-	for _, name := range []string{"LANG", "LC_ALL"} {
-		if value, ok := instance.Locale(name); ok {
-			if value == "{env:"+name+"}" {
-				value, ok = startupLocale[name]
-				if !ok {
-					return Launch{}, launchError(instance, "env."+name, errors.New("startup environment variable is unavailable"))
-				}
-			}
-			env = append(env, name+"="+value)
-		}
-	}
-	env, err = appendSystemEnv(env)
+	env, err = appendLaunchEnv(instance, env)
 	if err != nil {
-		return Launch{}, launchError(instance, "system environment", err)
+		return Launch{}, err
 	}
 	var missing []launchDirectory
 	for _, entry := range dirs {
@@ -223,7 +238,7 @@ func PrepareContext(ctx context.Context, instance providerconfig.OfficialInstanc
 		if errors.Is(err, os.ErrNotExist) {
 			missing = append(missing, entry)
 		} else if err != nil {
-			return Launch{}, launchError(instance, "authentication directory "+filepath.Base(entry.path), err)
+			return Launch{}, policy.directoryError(instance, entry, err)
 		}
 	}
 	if err := pathsecurity.CheckOutsideGit(root); err != nil {
@@ -248,7 +263,7 @@ func PrepareContext(ctx context.Context, instance providerconfig.OfficialInstanc
 	}
 	for _, entry := range missing {
 		if err := policy.ensureDirectory(entry); err != nil {
-			return Launch{}, launchError(instance, "authentication directory "+filepath.Base(entry.path), err)
+			return Launch{}, policy.directoryError(instance, entry, err)
 		}
 	}
 	launch := Launch{
@@ -258,11 +273,31 @@ func PrepareContext(ctx context.Context, instance providerconfig.OfficialInstanc
 	if instance.Driver() == providerconfig.CodexDriver {
 		launch.CodexVersion = release
 		launch.CodexProvider = login.codexProvider
+		launch.CodexFullAccess = instance.PermissionMode() == "full"
 	}
 	if local {
 		launch.OfficialScope = login.scope(release)
 	}
 	return launch, nil
+}
+
+func appendLaunchEnv(instance providerconfig.OfficialInstance, env []string) ([]string, error) {
+	for _, name := range []string{"LANG", "LC_ALL"} {
+		if value, ok := instance.Locale(name); ok {
+			if value == "{env:"+name+"}" {
+				value, ok = startupLocale[name]
+				if !ok {
+					return nil, launchError(instance, "env."+name, errors.New("startup environment variable is unavailable"))
+				}
+			}
+			env = append(env, name+"="+value)
+		}
+	}
+	env, err := appendSystemEnv(env)
+	if err != nil {
+		return nil, launchError(instance, "system environment", err)
+	}
+	return env, nil
 }
 
 func (p directoryPolicy) checkAuthFile(path string, local bool) error {
@@ -275,6 +310,13 @@ func (p directoryPolicy) checkAuthFile(path string, local bool) error {
 type launchDirectory struct {
 	path    string
 	private bool
+}
+
+func (p directoryPolicy) directoryError(instance providerconfig.OfficialInstance, entry launchDirectory, err error) error {
+	if p.isCodexRuntime(entry) {
+		return ErrRuntimeDirectory
+	}
+	return launchError(instance, "authentication directory "+filepath.Base(entry.path), err)
 }
 
 func (p directoryPolicy) ensureDirectory(entry launchDirectory) error {
@@ -305,6 +347,9 @@ func resolvedSystemDirectories() ([]string, error) {
 }
 
 func launchError(instance providerconfig.OfficialInstance, field string, err error) error {
+	if errors.Is(err, driver.OfficialPermissionUnavailable) {
+		return driver.OfficialPermissionUnavailable
+	}
 	// Path operations and OS APIs can include the configured value in an
 	// error. Keep their system cause without putting a path in diagnostics.
 	var pathErr *os.PathError

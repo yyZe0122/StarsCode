@@ -18,7 +18,10 @@ type ProviderView struct {
 	Driver           string              `json:"driver,omitempty"`
 	Executable       string              `json:"executable,omitempty"`
 	ACPProfile       string              `json:"acp_profile,omitempty"`
+	ACPArgs          []string            `json:"acp_args,omitzero"`
+	ACPMode          string              `json:"acp_mode,omitempty"`
 	AuthMode         string              `json:"auth_mode,omitempty"`
+	PermissionMode   string              `json:"permission_mode,omitempty"`
 	ModelIDs         []string            `json:"model_ids,omitzero"`
 	ModelEfforts     map[string]string   `json:"model_efforts,omitzero"`
 	SupportedEfforts map[string][]string `json:"supported_efforts,omitzero"`
@@ -48,6 +51,7 @@ type Inspection struct {
 	State      string            `json:"state"`
 	Main       string            `json:"main"`
 	Models     map[string]string `json:"models,omitempty"`
+	Roles      taskRoles         `json:"roles,omitzero"`
 	Provider   *ProviderView     `json:"provider,omitempty"`
 	Model      *Model            `json:"model,omitempty"`
 	Diagnostic *Diagnostic       `json:"diagnostic,omitempty"`
@@ -71,6 +75,14 @@ func displayURL(raw string) (string, bool) {
 }
 
 func (in Inputs) Inspect(id, key string) Inspection {
+	return in.inspect(id, key, false)
+}
+
+func (in Inputs) InspectRoles() Inspection {
+	return in.inspect("", "", true)
+}
+
+func (in Inputs) inspect(id, key string, roles bool) Inspection {
 	if in.Active == "" {
 		return Inspection{State: "missing"}
 	}
@@ -106,6 +118,13 @@ func (in Inputs) Inspect(id, key string) Inspection {
 	} else if envErr != nil {
 		view.State = "invalid"
 		view.Diagnostic = &Diagnostic{File: EnvFilename, Code: "invalid_env"}
+	} else if roles {
+		values := configValues{dir: in.dir, env: env}
+		if len(f.Roles) != 0 && slices.ContainsFunc(f.Roles, values.profileCredentials(f).contains) {
+			return Inspection{State: "invalid", Diagnostic: &Diagnostic{File: in.Active, Code: "invalid_fields"}}
+		}
+		view.Roles = append(taskRoles{}, f.Roles...)
+		slices.Sort(view.Roles)
 	}
 	view.Main, view.Models = f.Model, f.Models
 	p, ok := f.Provider[id]
@@ -116,6 +135,9 @@ func (in Inputs) Inspect(id, key string) Inspection {
 	view.Provider = provider
 	provider.SupportedEfforts = p.SupportedEfforts
 	if p.Driver != "" {
+		provider.ACPArgs = p.ACPArgs
+		provider.ACPMode = p.ACPMode
+		provider.PermissionMode = p.PermissionMode
 		provider.ModelIDs = p.ModelIDs
 		provider.ModelEfforts = p.ModelEfforts
 		return view

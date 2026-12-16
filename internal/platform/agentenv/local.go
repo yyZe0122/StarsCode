@@ -23,12 +23,13 @@ type localLogin struct {
 	codexProvider      CodexProvider
 	codexDiscoveryArgs []string
 	discovery          bool
+	fullAccess         bool
 }
 
 // Resolve only the selected product's own location. A configured override
 // must be usable as-is; never silently select the default account instead.
 func localProfile(instance providerconfig.OfficialInstance) (localLogin, error) {
-	login := localLogin{product: officialProduct(instance)}
+	login := localLogin{product: officialProduct(instance), fullAccess: instance.PermissionMode() == "full"}
 	var variable, name string
 	switch login.product {
 	case providerconfig.CodexDriver:
@@ -93,6 +94,14 @@ func OfficialScope(instance providerconfig.OfficialInstance) (string, error) {
 func OfficialScopeContext(ctx context.Context, instance providerconfig.OfficialInstance, configDir string, workspaces []string) (string, error) {
 	if instance.AuthMode() == "isolated" {
 		return "", nil
+	}
+	if instance.ACPProfile() == providerconfig.LocalCommandACPProfile {
+		dirs, err := inspectionDirectories(ctx, configDir, workspaces)
+		if err != nil {
+			return "", launchError(instance, "executable exclusions", err)
+		}
+		launch, err := localCommand(ctx, instance, dirs.blocked())
+		return launch.OfficialScope, err
 	}
 	login, err := localProfile(instance)
 	if err != nil {

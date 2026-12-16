@@ -24,6 +24,21 @@ type Operation struct {
 	Fields     Fields  `json:"fields,omitzero"`
 	Slot       string  `json:"slot,omitempty"`
 	Ref        *string `json:"ref,omitempty"`
+	Role       string  `json:"role,omitempty"`
+}
+
+// LocalCommandProviders indexes the original document, including entries
+// that cannot be projected as a validated settings view during repair.
+func (in Inputs) LocalCommandProviders() map[string]bool {
+	doc, _, _ := decodeObject(in.config)
+	providers, _ := doc["provider"].(Fields)
+	ids := make(map[string]bool)
+	for id, raw := range providers {
+		if entry, ok := raw.(Fields); ok && entry.hasLocalCommandSettings() {
+			ids[id] = true
+		}
+	}
+	return ids
 }
 
 func (in Inputs) Init(provider NewProvider, main string) (Inputs, error) {
@@ -44,11 +59,28 @@ func (in Inputs) Apply(ops []Operation) (Inputs, error) {
 	if err != nil || len(ops) == 0 {
 		return in, ErrInvalid
 	}
+	if op := ops[0]; len(ops) == 1 && op.Op == "add_role" {
+		if !ValidCustomRole(op.Role) || op.ProviderID != "" || op.ModelKey != "" || op.Fields != nil || op.Slot != "" || op.Ref != nil {
+			return in, ErrInvalid
+		}
+		roles := stringList(doc["roles"])
+		if _, present := doc["roles"]; present && roles == nil {
+			return in, ErrInvalid
+		}
+		roles = append(roles, op.Role)
+		match, err := in.ProfileCredentialMatcher()
+		if err != nil || slices.ContainsFunc(roles, match) {
+			return in, ErrInvalid
+		}
+		// The final serialized file also checks exact duplicates before publish.
+		doc["roles"] = roles
+		return in.save(doc, false, nil)
+	}
 	providers := doc.object("provider")
 	refs := originalReferences(doc, providers)
 	for _, op := range ops {
 		id, key := op.ProviderID, op.ModelKey
-		if op.Op != "set_binding" && !validID(id) {
+		if op.Role != "" || op.Op != "set_binding" && !validID(id) {
 			return in, ErrInvalid
 		}
 		switch op.Op {
@@ -58,9 +90,11 @@ func (in Inputs) Apply(ops []Operation) (Inputs, error) {
 			}
 			provider := providers.object(id)
 			mergeFields(provider, op.Fields, "provider")
-			// A later operation must not hide an invalid preference for an
-			// inherited driver or an ID missing from the current list.
-			if (op.Fields["model_efforts"] != nil || op.Fields["supported_efforts"] != nil) && !provider.ValidProviderModelIDs(false) {
+			// Check inherited driver and model constraints before a later
+			// operation can hide an invalid edit.
+			if (op.Fields["permission_mode"] != nil || op.Fields["model_efforts"] != nil || op.Fields["supported_efforts"] != nil ||
+				provider.hasLocalCommandSettings()) &&
+				!provider.ValidProviderSettings(false) {
 				return in, ErrInvalid
 			}
 		case "delete_provider":
@@ -164,23 +198,22 @@ func (o Fields) object(key string) Fields {
 // Only change supplied fields, including individual headers and model limits.
 // An empty credential removes the reference, never the corresponding env entry.
 func mergeFields(dst, patch Fields, kind string) {
-	if kind == "provider" && patch["model_efforts"] == nil && (patch["model_ids"] != nil || patch["driver"] != nil) {
-		retainModelEfforts(dst, patch)
-	}
-	if kind == "provider" && patch["supported_efforts"] == nil && dst["supported_efforts"] != nil {
-		// Discovery belongs to the program and login scope that supplied it.
-		// A replacement source can publish its own list in this same edit.
-		for _, key := range []string{"driver", "executable", "auth_mode"} {
-			before, _ := dst[key].(string)
-			if key == "auth_mode" && before == "" {
-				before = "isolated" // default for both Codex and Claude
-			}
-			if value, changed := patch[key]; changed && value != before {
-				delete(dst, "supported_efforts")
-				break
+	if kind == "provider" {
+		local := dst["acp_profile"] == LocalCommandACPProfile || patch["acp_profile"] == LocalCommandACPProfile
+		// A replacement source can publish its own choices in the same edit.
+		// Local commands also bind their preferences to those exact choices.
+		if effortSourceChanged(dst, patch) {
+			delete(dst, "supported_efforts")
+			if local {
+				delete(dst, "model_efforts")
 			}
 		}
-		if ids := modelIDs(patch["model_ids"]); ids != nil {
+		if patch["model_efforts"] == nil && (patch["model_ids"] != nil || patch["driver"] != nil || local && patch["supported_efforts"] != nil) {
+			retainModelEfforts(dst, patch)
+		}
+	}
+	if kind == "provider" && patch["supported_efforts"] == nil && dst["supported_efforts"] != nil {
+		if ids := stringList(patch["model_ids"]); ids != nil {
 			efforts, _ := dst["supported_efforts"].(Fields)
 			for key := range efforts {
 				if !slices.Contains(ids, key) {
@@ -211,6 +244,23 @@ func mergeFields(dst, patch Fields, kind string) {
 			dst[k] = v
 		}
 	}
+	if kind == "provider" && patch["acp_mode"] == "" && dst["acp_profile"] == LocalCommandACPProfile {
+		delete(dst, "acp_mode")
+	}
+}
+
+func effortSourceChanged(dst, patch Fields) bool {
+	for _, key := range []string{"driver", "acp_profile", "executable", "auth_mode"} {
+		before, _ := dst[key].(string)
+		if key == "auth_mode" && before == "" {
+			before = "isolated" // default for both Codex and Claude
+		}
+		if value, changed := patch[key]; changed && value != before {
+			return true
+		}
+	}
+	// Different arguments may select different adapters under one interpreter.
+	return patch["acp_args"] != nil && !slices.Equal(stringList(dst["acp_args"]), stringList(patch["acp_args"]))
 }
 
 func supportedEffortFields(value any) Fields {
@@ -228,10 +278,22 @@ func retainModelEfforts(dst, patch Fields) {
 	if efforts == nil {
 		return
 	}
-	if ids := modelIDs(patch["model_ids"]); ids != nil {
-		for _, id := range modelIDs(dst["model_ids"]) {
+	if ids := stringList(patch["model_ids"]); ids != nil {
+		previous := stringList(dst["model_ids"])
+		if _, listed := dst["model_ids"]; !listed && dst["acp_profile"] == LocalCommandACPProfile {
+			previous = []string{acpDefaultModelID}
+		}
+		for _, id := range previous {
 			if !slices.Contains(ids, id) {
 				delete(efforts, id)
+			}
+		}
+	}
+	if dst["acp_profile"] == LocalCommandACPProfile && patch["supported_efforts"] != nil {
+		levels := supportedEffortFields(patch["supported_efforts"])
+		for key, level := range efforts {
+			if !slices.Contains(stringList(levels[key]), level) {
+				delete(efforts, key)
 			}
 		}
 	}
@@ -287,17 +349,22 @@ func validHeaders(headers Fields, patch bool) bool {
 }
 
 // JSON edits contain []any and Fields. Direct callers may supply typed values.
-func modelIDs(value any) []string {
+// Reject null entries, which []string decoding would coerce to empty arguments.
+func stringList(value any) []string {
 	if ids, ok := value.([]string); ok {
 		return ids
 	}
 	raw, _ := value.([]any)
-	if raw == nil || len(raw) > 128 {
+	if raw == nil {
 		return nil
 	}
 	ids := make([]string, len(raw))
 	for i, item := range raw {
-		ids[i], _ = item.(string)
+		s, ok := item.(string)
+		if !ok {
+			return nil
+		}
+		ids[i] = s
 	}
 	return ids
 }
@@ -317,12 +384,71 @@ func modelEfforts(value any) map[string]string {
 	return efforts
 }
 
-// ValidProviderModelIDs checks the list and effort keys in a declaration, view or sparse edit.
-func (fields Fields) ValidProviderModelIDs(patch bool) bool {
+func (fields Fields) hasLocalCommandSettings() bool {
+	_, args := fields["acp_args"]
+	_, mode := fields["acp_mode"]
+	return args || mode || fields["acp_profile"] == LocalCommandACPProfile
+}
+
+// A sparse edit may inherit the driver, profile, program and login. Never
+// inherit permission_mode or HTTP settings into a local command.
+func (fields Fields) validLocalCommandSettings(patch bool) bool {
+	for key, want := range map[string]string{"driver": ACPDriver, "acp_profile": LocalCommandACPProfile, "auth_mode": "local"} {
+		if value, present := fields[key]; (present || !patch) && value != want {
+			return false
+		}
+	}
+	if value, present := fields["executable"]; present || !patch {
+		program, _ := value.(string)
+		if !validOfficialExecutable(ACPDriver, program) {
+			return false
+		}
+	}
+	for _, key := range []string{"permission_mode", "type", "protocol", "options", "models"} {
+		if _, present := fields[key]; present {
+			return false
+		}
+	}
+	if value, present := fields["acp_args"]; present && acpArgs(value) == nil {
+		return false
+	}
+	if value, present := fields["acp_mode"]; present {
+		mode, ok := value.(string)
+		return ok && (patch && mode == "" || validACPMode(mode))
+	}
+	return true
+}
+
+// ValidProviderSettings checks launch and model settings in a declaration, view or sparse edit.
+func (fields Fields) ValidProviderSettings(patch bool) bool {
+	if fields.hasLocalCommandSettings() && !fields.validLocalCommandSettings(patch) {
+		return false
+	}
 	value, listed := fields["model_ids"]
 	efforts, configured := fields["model_efforts"]
+	permission, requested := fields["permission_mode"]
+	if requested {
+		mode, _ := permission.(string)
+		if !validPermissionMode(mode) {
+			return false
+		}
+	}
 	raw, set := fields["driver"]
 	id, _ := raw.(string)
+	p := Provider{Driver: id, ModelIDs: stringList(value)}
+	p.ACPProfile, _ = fields["acp_profile"].(string)
+	if !patch && !listed && p.ACPProfile == LocalCommandACPProfile {
+		p.ModelIDs = []string{acpDefaultModelID}
+	}
+	if patch {
+		if !set && (fields.hasLocalCommandSettings() || p.ACPProfile != "") {
+			p.Driver = ACPDriver
+		}
+		// Only local-command can inherit model efforts on the ACP driver.
+		if _, specified := fields["acp_profile"]; !specified && p.Driver == ACPDriver {
+			p.ACPProfile = LocalCommandACPProfile
+		}
+	}
 	if levels, present := fields["supported_efforts"]; present {
 		values := supportedEffortFields(levels)
 		if values == nil {
@@ -330,14 +456,13 @@ func (fields Fields) ValidProviderModelIDs(patch bool) bool {
 		}
 		// A sparse edit or a management view need not include the Native
 		// catalog. The decoder checks exact keys against the merged file.
-		p := Provider{Driver: id, ModelIDs: modelIDs(value)}
 		p.Protocol, _ = fields["protocol"].(string)
 		p.Type, _ = fields["type"].(string)
-		if !p.setSupportedEfforts(values, id != "" && (!patch || listed)) {
+		if !p.setSupportedEfforts(values, p.Driver != "" && (!patch || listed)) {
 			return false
 		}
 	}
-	if !listed && !configured {
+	if !listed && !configured && !requested {
 		return true
 	}
 	if (set || !patch) && !officialDriver(id) {
@@ -348,9 +473,8 @@ func (fields Fields) ValidProviderModelIDs(patch bool) bool {
 			return false
 		}
 	}
-	ids := modelIDs(value)
-	return (!listed || validOfficialModelIDs(ids)) &&
-		(!configured || validOfficialModelEfforts(id, ids, modelEfforts(efforts), patch))
+	p.ModelEfforts = modelEfforts(efforts)
+	return (!listed || validOfficialModelIDs(p.ModelIDs)) && (!configured || p.validModelEfforts(patch))
 }
 
 func validPatch(fields Fields, kind string) bool {
@@ -360,11 +484,12 @@ func validPatch(fields Fields, kind string) bool {
 	if kind == "headers" {
 		return validHeaders(fields, true)
 	}
-	if kind == "provider" && !fields.ValidProviderModelIDs(true) {
+	if kind == "provider" && !fields.ValidProviderSettings(true) {
 		return false
 	}
 	for k, v := range fields {
-		if kind == "provider" && (k == "model_ids" || k == "model_efforts" || k == "supported_efforts") {
+		if kind == "provider" && (k == "permission_mode" || k == "model_ids" || k == "model_efforts" || k == "supported_efforts" ||
+			k == "acp_args" || k == "acp_mode") {
 			continue
 		}
 		child, object := v.(Fields)

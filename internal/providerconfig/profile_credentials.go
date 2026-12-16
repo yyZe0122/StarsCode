@@ -9,9 +9,8 @@ import (
 // ProfileCredentialMatcher checks project text against saved bindings without
 // building a runtime snapshot. Only the host configuration supplies references.
 func (in Inputs) ProfileCredentialMatcher() (func(string) bool, error) {
-	known := make(credentialValues)
 	if in.Active == "" {
-		return known.contains, nil
+		return credentialValues(nil).contains, nil
 	}
 	if _, _, err := decodeObject(in.config); err != nil {
 		return nil, ErrInvalid
@@ -25,10 +24,17 @@ func (in Inputs) ProfileCredentialMatcher() (func(string) bool, error) {
 		return nil, ErrInvalid
 	}
 	values := configValues{dir: in.dir, env: env}
+	return values.profileCredentials(file).contains, nil
+}
+
+// Roles and profiles share the same privacy boundary. Runtime callers reuse
+// the snapshot's reference cache so validation and execution see one value.
+func (values configValues) profileCredentials(file File) credentialValues {
+	known := make(credentialValues)
 	collect := func(source string, add func(string)) {
 		// Keep the saved value even when the process overrides this key.
 		if key, ok := placeholder(strings.TrimSpace(source), "env"); ok {
-			add(strings.TrimSpace(env[envKey(key)]))
+			add(strings.TrimSpace(values.env[envKey(key)]))
 		}
 		// A missing credential must not hide other bindings or require a
 		// runnable main model just to edit a template.
@@ -61,7 +67,7 @@ func (in Inputs) ProfileCredentialMatcher() (func(string) bool, error) {
 			}
 		}
 	}
-	return known.contains, nil
+	return known
 }
 
 // Match the pasted spelling as well as the decoded password, as in buildSnapshot.

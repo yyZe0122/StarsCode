@@ -15,6 +15,7 @@ import (
 	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/injectscan"
 	"github.com/yyZe0122/starscode/v2/internal/platform/pathsecurity"
+	"github.com/yyZe0122/starscode/v2/internal/promptlang"
 )
 
 // ModelRule holds a single physical model document. Keys never enter paths.
@@ -156,7 +157,7 @@ func ReadModelRule(config, workspace, basis string, scope driver.Scope, model st
 	if !found {
 		return r, driver.RulesError
 	}
-	_, err = parseRuleDocument(r.Text(), driver.RuleSource{}, observe)
+	_, err = parseRuleDocument(r.Text(), driver.RuleSource{}, "", observe)
 	if err != nil {
 		return r, driver.RulesError
 	}
@@ -194,7 +195,7 @@ type ModelRuleChange struct {
 func (change ModelRuleChange) PreviewRevision() string     { return change.preview }
 func (change ModelRuleChange) Summary() driver.RuleSummary { return change.summary.Clone() }
 
-func (r ModelRule) Prepare(text string, selected driver.Selection, ref *driver.ProfileRef, prompt string, observe injectscan.Observer) (ModelRuleChange, error) {
+func (r ModelRule) Prepare(lang promptlang.Language, text string, selected driver.Selection, ref *driver.ProfileRef, prompt string, observe injectscan.Observer) (ModelRuleChange, error) {
 	change := ModelRuleChange{original: r, text: text, alias: r.alias}
 	if selected.Model != r.model || len(text) > driver.MaxRuleFileBytes || !utf8.ValidString(text) || ref != nil && !ref.Valid() {
 		return change, ErrInvalid
@@ -226,18 +227,18 @@ func (r ModelRule) Prepare(text string, selected driver.Selection, ref *driver.P
 		}
 	}
 	source := driver.RuleSource{Level: level, File: "agents/" + change.alias + "/" + AgentsFilename}
-	doc, err := parseRuleDocument(ruleText(text), source, observe)
+	doc, err := parseRuleDocument(ruleText(text), source, lang, observe)
 	if err != nil {
 		return change, ErrInvalid
 	}
 	draft := modelRulePreview{document: doc, inputs: sha256.New()}
-	bundle, err := resolveRules(r.config, r.workspace, selected, ref, prompt, observe, &draft)
+	bundle, err := resolveRules(lang, r.config, r.workspace, selected, ref, prompt, observe, &draft)
 	if err != nil {
 		return change, err
 	}
 	change.summary = bundle.Summary()
 	summary, _ := json.Marshal(change.summary)
-	change.preview = ruleDigest(r.Revision(), text, selected.Driver, selected.Role, hex.EncodeToString(draft.inputs.Sum(nil)), string(summary))
+	change.preview = ruleDigest(r.Revision(), text, selected.Driver, selected.Role, string(lang), hex.EncodeToString(draft.inputs.Sum(nil)), string(summary))
 	return change, nil
 }
 

@@ -39,7 +39,7 @@ func TestModelRuleSharedAliasPreviewMatchesNextInvocation(t *testing.T) {
 	}
 	prompt := "profile\n" + namedRule("style", "template")
 	text := "new body\n" + namedRule("style", "global")
-	change, err := rule.Prepare(text, selected, &ref, prompt, nil)
+	change, err := rule.Prepare("", text, selected, &ref, prompt, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -78,7 +78,7 @@ func TestModelRuleProjectCreationAndConflict(t *testing.T) {
 	read := func() ModelRule { return modelDocument(t, config, workspace, driver.ProjectScope, model) }
 	prepare := func(text string) ModelRuleChange {
 		t.Helper()
-		change, err := read().Prepare(text, selected, nil, "", nil)
+		change, err := read().Prepare("", text, selected, nil, "", nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -133,7 +133,7 @@ func TestModelRuleConcurrentIndexPublication(t *testing.T) {
 	for i, model := range []string{"p/Chat", "p/chat"} {
 		doc := modelDocument(t, config, workspace, driver.ProjectScope, model)
 		sel := driver.Selection{Driver: driver.NativeID, Provider: "p", Model: model}
-		change, err := doc.Prepare(model, sel, nil, "", nil)
+		change, err := doc.Prepare("", model, sel, nil, "", nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -219,7 +219,7 @@ func TestModelRuleRejectsUnsafeAndInvalidInputs(t *testing.T) {
 		t.Fatal(err)
 	}
 	doc := modelDocument(t, config, workspace, driver.GlobalScope, model)
-	if _, err := doc.Prepare("draft", driver.Selection{Driver: driver.NativeID, Model: model}, nil, "", nil); !errors.Is(err, ErrUnsafe) {
+	if _, err := doc.Prepare("", "draft", driver.Selection{Driver: driver.NativeID, Model: model}, nil, "", nil); !errors.Is(err, ErrUnsafe) {
 		t.Fatalf("linked project default in preview: %v", err)
 	}
 	if _, err := ReadModelRule(filepath.Join(workspace, ".starscode"), workspace, "catalog", driver.ProjectScope, model, nil); !errors.Is(err, ErrUnsafe) {
@@ -228,7 +228,7 @@ func TestModelRuleRejectsUnsafeAndInvalidInputs(t *testing.T) {
 	global := modelDocument(t, config, "", driver.GlobalScope, model)
 	selected := driver.Selection{Driver: driver.NativeID, Model: model}
 	for _, bad := range []string{"\xff", "<!-- starscode:block unfinished -->", strings.Repeat("x", driver.MaxRuleFileBytes+1)} {
-		if _, err := global.Prepare(bad, selected, nil, "", nil); !errors.Is(err, ErrInvalid) {
+		if _, err := global.Prepare("", bad, selected, nil, "", nil); !errors.Is(err, ErrInvalid) {
 			t.Errorf("accepted invalid document: %v", err)
 		}
 	}

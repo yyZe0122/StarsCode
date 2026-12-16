@@ -61,7 +61,8 @@ func checkSetupPolicy(ctx context.Context, instance providerconfig.OfficialInsta
 	if login.product == providerconfig.CodexDriver {
 		// The macOS managed-preference bridge starts a process. Leave that
 		// check to startup and keep inspection limited to local files.
-		launch := Launch{LocalAuth: true, CodexAuthStore: login.codexStore, CodexProvider: login.codexProvider}
+		launch := Launch{LocalAuth: true, CodexAuthStore: login.codexStore, CodexProvider: login.codexProvider,
+			CodexFullAccess: instance.PermissionMode() == "full"}
 		return readCodexPolicyFiles(ctx, codexPolicyFiles, launch.verifyCodexPolicy)
 	}
 	return nil

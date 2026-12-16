@@ -539,14 +539,8 @@ func TestEnsureConfigWritesDefaultWhenEmpty(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(raw), "plan 只读分析") {
-		t.Fatalf("default AGENTS.md missing rules: %s", raw)
-	}
-	if !strings.Contains(string(raw), "agent 直接执行工具") {
-		t.Fatalf("default AGENTS.md missing direct execution semantics: %s", raw)
-	}
-	if strings.Contains(string(raw), "\t4.") || strings.Contains(string(raw), "\t5.") {
-		t.Fatalf("default AGENTS.md has indented list items: %s", raw)
+	if string(raw) != "<!-- starscode:defaults -->\n" {
+		t.Fatalf("new AGENTS.md should contain only the defaults marker: %q", raw)
 	}
 	created, err := EnsureAgentsFile(root)
 	if err != nil || created {

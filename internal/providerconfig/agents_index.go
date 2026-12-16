@@ -13,6 +13,9 @@ import (
 type ruleIndex map[string]map[string]string
 
 func parseRuleIndex(text string) (ruleIndex, error) {
+	if !driver.ValidJSONUnicode([]byte(text)) {
+		return nil, errors.New("invalid Unicode in rules index")
+	}
 	index := make(ruleIndex)
 	d := json.NewDecoder(strings.NewReader(text))
 	d.UseNumber()

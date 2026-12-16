@@ -99,7 +99,7 @@ func inspectLocation(ctx context.Context, instance providerconfig.OfficialInstan
 	switch instance.Driver() {
 	case providerconfig.CodexDriver, providerconfig.ClaudeDriver, providerconfig.AntigravityDriver:
 	case providerconfig.ACPDriver:
-		if instance.ACPProfile() != providerconfig.KimiCodeACPProfile {
+		if _, supported := DescribeACPProfile(instance.ACPProfile()); !supported {
 			return "", ExecutableProbe{"unsupported", "unsupported_profile"}
 		}
 	default:
@@ -114,7 +114,7 @@ func inspectLocation(ctx context.Context, instance providerconfig.OfficialInstan
 		return "", unknown
 	}
 	blocked := dirs.blocked()
-	if instance.AuthMode() == "local" {
+	if instance.AuthMode() == "local" && instance.ACPProfile() != providerconfig.LocalCommandACPProfile {
 		login, err := localProfile(instance)
 		if err != nil {
 			return "", unknown
@@ -135,6 +135,13 @@ func inspectLocation(ctx context.Context, instance providerconfig.OfficialInstan
 // the selected program or prepares an authentication or home directory. Only
 // context cancellation and deadline expiry are returned as operation errors.
 func CheckLocalCLI(ctx context.Context, instance providerconfig.OfficialInstance, configDir string, workspaces []string) (LocalCLI, error) {
+	if instance.ACPProfile() == providerconfig.LocalCommandACPProfile {
+		// A host contract has no upstream release or pinned CLI version.
+		if err := ctx.Err(); err != nil {
+			return LocalCLI{}, err
+		}
+		return LocalCLI{State: "unsupported", SHA256: "not_applicable", Reason: "unsupported_profile"}, nil
+	}
 	program, probe := inspectLocation(ctx, instance, configDir, workspaces)
 	if err := ctx.Err(); err != nil {
 		return LocalCLI{}, err

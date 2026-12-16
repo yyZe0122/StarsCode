@@ -39,7 +39,7 @@ type productionACP struct {
 	log                   *session.TreeLog
 }
 
-func newProductionACP(t *testing.T, base, program, duration string) productionACP {
+func newProductionACP(t *testing.T, base, program, duration string, approval bool) productionACP {
 	t.Helper()
 	dir, err := os.MkdirTemp(base, "core-")
 	if err != nil {
@@ -51,7 +51,7 @@ func newProductionACP(t *testing.T, base, program, duration string) productionAC
 			t.Fatal(err)
 		}
 	}
-	f.configure(t, program, duration, true)
+	f.configure(t, program, duration, true, approval)
 	f.log, err = session.OpenTreeLog(f.config)
 	if err != nil {
 		t.Fatal(err)
@@ -59,9 +59,12 @@ func newProductionACP(t *testing.T, base, program, duration string) productionAC
 	return f
 }
 
-func (f productionACP) configure(t *testing.T, program, duration string, mcp bool) {
+func (f productionACP) configure(t *testing.T, program, duration string, mcp, approval bool) {
 	t.Helper()
 	official := acpObject{"driver": "acp", "acp_profile": "kimi-code", "executable": program}
+	if approval {
+		official["permission_mode"] = "approval"
+	}
 	writeACPJSON(t, filepath.Join(f.config, providerconfig.Filename), acpObject{
 		"model": "kimi/" + fixtureModel, "provider": acpObject{"kimi": official, "alternate": official},
 		"chat": acpObject{"max_duration": duration, "task": acpObject{"max_concurrency": 1}}, "mcp": acpObject{"enabled": mcp},
@@ -102,11 +105,15 @@ func writeACPJSON(t *testing.T, path string, value any) {
 	writeACPFile(t, path, string(raw))
 }
 
-func fixtureScenario(turn string) acpObject {
+func fixtureScenario(turn, mode string) acpObject {
 	return acpObject{"Turn": turn, "SessionResult": acpObject{
-		"sessionId": fixtureRef, "modes": acpObject{"currentModeId": "default"},
-		"configOptions": []acpObject{{"id": "model", "type": "select", "category": "model", "name": "Model",
-			"currentValue": fixtureModel, "options": []acpObject{{"value": fixtureModel, "name": "Fixture model"}}}},
+		"sessionId": fixtureRef, "modes": acpObject{"currentModeId": mode},
+		"configOptions": []acpObject{
+			{"id": "model", "type": "select", "category": "model", "name": "Model",
+				"currentValue": fixtureModel, "options": []acpObject{{"value": fixtureModel, "name": "Fixture model"}}},
+			{"id": "mode", "type": "select", "category": "mode", "name": "Mode",
+				"currentValue": mode, "options": []acpObject{{"value": "default", "name": "Default"}, {"value": "auto", "name": "Auto"}, {"value": "yolo", "name": "YOLO"}}},
+		},
 	}}
 }
 
@@ -367,8 +374,8 @@ func testACPApprovalIPC(t *testing.T, base, program string, timeout bool) {
 	if timeout {
 		duration = "30s"
 	}
-	f := newProductionACP(t, base, program, duration)
-	scenario := fixtureScenario("permissions")
+	f := newProductionACP(t, base, program, duration, true)
+	scenario := fixtureScenario("permissions", "default")
 	output := acpObject{"Frames": []acpObject{acpUpdate(acpText(" then buffered output"))}, "Signal": "tail-written"}
 	queuedOutput := acpObject{"Frames": []acpObject{acpUpdate(acpText(" and queued output"))}, "Signal": "queued-tail-written"}
 	after := acpObject{"Read": 1, "Action": "end_turn"}
@@ -378,7 +385,7 @@ func testACPApprovalIPC(t *testing.T, base, program string, timeout bool) {
 	scenario["PermissionSteps"] = []acpObject{requestFixtureApproval(), {"Gate": "tail"}, output,
 		{"Gate": "queued"}, queuedOutput, after}
 	writeACPJSON(t, filepath.Join(f.work, "scenario.json"), scenario)
-	writeACPJSON(t, filepath.Join(f.blocker, "scenario.json"), fixtureScenario("gated"))
+	writeACPJSON(t, filepath.Join(f.blocker, "scenario.json"), fixtureScenario("gated", "default"))
 	c := f.start(t)
 	a, _ := acpPeer(t, c, 4, acpIPCCaps)
 	begin := f.params(nil)
@@ -521,8 +528,8 @@ func requireACPRule(t *testing.T, peer *localipc.Client, run localipc.StartTurnR
 }
 
 func testACPRuleOrigins(t *testing.T, base, program string) {
-	f := newProductionACP(t, base, program, "30s")
-	scenario := fixtureScenario("script")
+	f := newProductionACP(t, base, program, "30s", false)
+	scenario := fixtureScenario("script", "yolo")
 	scenario["Updates"] = []acpObject{{"sessionUpdate": "usage_update", "used": 32, "size": 128}}
 	scenarioPath := filepath.Join(f.work, "scenario.json")
 	writeACPJSON(t, scenarioPath, scenario)
@@ -556,7 +563,7 @@ func testACPRuleOrigins(t *testing.T, base, program string) {
 		t.Fatal(err)
 	}
 
-	f.configure(t, program, "30s", false)
+	f.configure(t, program, "30s", false, false)
 	limited := f.start(t)
 	peer, _ = acpPeer(t, limited, 4, acpIPCCaps)
 	before := acpTrace(t, f.work)
@@ -567,7 +574,7 @@ func testACPRuleOrigins(t *testing.T, base, program string) {
 	if err := limited.Close(); err != nil {
 		t.Fatal(err)
 	}
-	f.configure(t, program, "30s", true)
+	f.configure(t, program, "30s", true, false)
 
 	cold := f.start(t)
 	peer, _ = acpPeer(t, cold, 4, acpIPCCaps)
@@ -683,7 +690,7 @@ oauth_host = "https://auth.kimi.ai"
 	policy := filepath.Join(home, "config.toml")
 	writeACPFile(t, filepath.Join(home, "region"), "global")
 	local := func() productionACP {
-		f := newProductionACP(t, base, program, "30s")
+		f := newProductionACP(t, base, program, "30s", false)
 		writeACPJSON(t, filepath.Join(f.config, providerconfig.Filename), acpObject{
 			"model": "kimi/" + fixtureModel, "provider": acpObject{
 				"kimi":     acpObject{"driver": "acp", "acp_profile": "kimi-code", "executable": program, "auth_mode": "local"},
@@ -693,7 +700,7 @@ oauth_host = "https://auth.kimi.ai"
 		return f
 	}
 	f := local()
-	writeACPJSON(t, filepath.Join(f.work, "scenario.json"), fixtureScenario("script"))
+	writeACPJSON(t, filepath.Join(f.work, "scenario.json"), fixtureScenario("script", "yolo"))
 	hot := f.start(t)
 	peer, _ := acpPeer(t, hot, 7, acpIPCCaps)
 	// A marker alone is not evidence of a managed login.
@@ -805,7 +812,7 @@ key = "oauth/kimi-code"`,
 }
 
 func testACPPrepareRefusals(t *testing.T, base, program string) {
-	f := newProductionACP(t, base, program, "30s")
+	f := newProductionACP(t, base, program, "30s", false)
 	snapshot, err := providerconfig.LoadSnapshot(f.config)
 	if err != nil {
 		t.Fatal(err)
@@ -845,8 +852,8 @@ func testACPPrepareRefusals(t *testing.T, base, program string) {
 }
 
 func testACPBackendInterruption(t *testing.T, base, program string) {
-	f := newProductionACP(t, base, program, "30s")
-	scenario := fixtureScenario("permissions")
+	f := newProductionACP(t, base, program, "30s", true)
+	scenario := fixtureScenario("permissions", "default")
 	scenario["PermissionSteps"] = []acpObject{requestFixtureApproval(), {"Gate": "interrupt", "Action": "cancelled"}}
 	writeACPJSON(t, filepath.Join(f.work, "scenario.json"), scenario)
 	c := f.start(t)
@@ -868,8 +875,8 @@ func testACPBackendInterruption(t *testing.T, base, program string) {
 }
 
 func testACPOldPending(t *testing.T, base, program string) {
-	f := newProductionACP(t, base, program, "30s")
-	scenario := fixtureScenario("permissions")
+	f := newProductionACP(t, base, program, "30s", true)
+	scenario := fixtureScenario("permissions", "default")
 	scenario["PermissionSteps"] = []acpObject{requestFixtureApproval(), {"Read": 2, "Action": "cancelled"}}
 	writeACPJSON(t, filepath.Join(f.work, "scenario.json"), scenario)
 	hot := f.start(t)
@@ -877,7 +884,7 @@ func testACPOldPending(t *testing.T, base, program string) {
 	run := acpResult[localipc.StartTurnResult](t, callACPIPC(t, peer, "start", "start_turn", f.params(nil)), "start")
 	pending := f.pending(t, run)
 	rows := acpJournal(t, f.log, run.TreeID)
-	old := newProductionACP(t, base, program, "30s")
+	old := newProductionACP(t, base, program, "30s", true)
 	for _, row := range rows {
 		if _, err := old.log.AppendEvent(t.Context(), run.TreeID, row.Seq-1, row.Type, row.Payload); err != nil {
 			t.Fatal(err)

@@ -152,8 +152,8 @@ func TestACPProfileSchema(t *testing.T) {
 	}
 	official := schema.Definitions.Official
 	allowed := official.Properties["acp_profile"].Enum
-	if len(allowed) != 1 || allowed[0] != KimiCodeACPProfile || official.DependentSchemas["acp_profile"].Properties["driver"].Const != ACPDriver {
-		t.Fatal("official schema must restrict the profile to kimi-code and ACP")
+	if len(allowed) != 2 || allowed[0] != KimiCodeACPProfile || allowed[1] != LocalCommandACPProfile || official.DependentSchemas["acp_profile"].Properties["driver"].Const != ACPDriver {
+		t.Fatal("official schema must restrict ACP profiles to kimi-code and local-command")
 	}
 	for _, required := range official.Required {
 		if required == "acp_profile" {

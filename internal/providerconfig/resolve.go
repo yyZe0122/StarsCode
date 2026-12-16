@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 
@@ -15,20 +16,26 @@ import (
 	"github.com/yyZe0122/starscode/v2/internal/modelcatalog"
 )
 
+var roleReference = regexp.MustCompile(`\{(?:env|file):[^}]+\}`)
+
+// A task role can be shown in prompts and history. Never accept credential
+// references or quote a rejected name in configuration diagnostics.
+func ValidCustomRole(role string) bool {
+	return driver.ValidRole(role) && !driver.BuiltinRole(role) && !roleReference.MatchString(role)
+}
+
 func (r *taskRoles) UnmarshalJSON(data []byte) error {
 	var roles []string
-	if err := json.Unmarshal(data, &roles); err != nil || roles == nil {
+	if !driver.ValidJSONUnicode(data) || json.Unmarshal(data, &roles) != nil || roles == nil {
 		return errors.New("roles must be an array of task role names")
 	}
 	seen := make(map[string]bool, len(roles))
 	for _, role := range roles {
-		switch {
-		case !driver.ValidRole(role):
-			return fmt.Errorf("roles: %q must match ^[a-z][a-z0-9_-]{0,63}$", role)
-		case driver.BuiltinRole(role):
-			return fmt.Errorf("roles: %q is a built-in role", role)
-		case seen[role]:
-			return fmt.Errorf("roles: duplicate role %q", role)
+		if !ValidCustomRole(role) {
+			return errors.New("roles: invalid or reserved task role")
+		}
+		if seen[role] {
+			return errors.New("roles: duplicate task role")
 		}
 		seen[role] = true
 	}

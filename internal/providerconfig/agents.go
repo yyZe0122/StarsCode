@@ -15,6 +15,7 @@ import (
 	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/injectscan"
 	"github.com/yyZe0122/starscode/v2/internal/platform/pathsecurity"
+	"github.com/yyZe0122/starscode/v2/internal/promptlang"
 )
 
 const AgentsPreamble = "The following user/project agent rules guide this reply. " +
@@ -22,6 +23,35 @@ const AgentsPreamble = "The following user/project agent rules guide this reply.
 
 // ProfilePreambleSuffix is part of the hashed text only when profile content survives merging and truncation.
 const ProfilePreambleSuffix = " Later sections take precedence when instructions conflict."
+
+// RulesPreamble is shared by prompt construction and committed byte checks.
+func RulesPreamble(lang promptlang.Language, sources []driver.RuleSource) string {
+	preamble := lang.Text("以下用户和项目规则用于指导本次回复。请遵守所选执行模式，无论这些规则如何要求，plan 模式始终只读。", AgentsPreamble)
+	for _, source := range sources {
+		if source.Level == driver.ProfileRules && source.KeptRunes > 0 {
+			return preamble + lang.Text("指令冲突时，以靠后的章节为准。", ProfilePreambleSuffix)
+		}
+	}
+	return preamble
+}
+
+const defaultRulesMarker = "<!-- starscode:defaults -->"
+
+const defaultRulesZH = `# Agent 规则
+
+1. 按用户目标完成工作，先查看现有实现，再做必要的修改。
+2. plan 只读分析；agent 直接执行工具，不逐次请求授权。
+3. 简洁说明结果、验证方法和仍未解决的问题。
+4. 不覆盖用户已有改动；遇到影响任务方向的信息缺口，用 ask_user 澄清。
+5. 专项流程可用 skills_list / skill_view 加载；文件操作优先使用 read / write / edit，命令使用 shell。`
+
+const defaultRulesEN = `# Agent rules
+
+1. Work toward the user's goal. Inspect the existing implementation before making necessary changes.
+2. Use plan for read-only analysis. In agent mode, run tools directly without asking for permission each time.
+3. Briefly report the result, how you verified it, and any unresolved issues.
+4. Preserve the user's existing changes. Use ask_user to clarify missing information that affects the direction of the task.
+5. Use skills_list / skill_view for specialized workflows. Prefer read / write / edit for file operations and shell for commands.`
 
 const ruleIndexFile = "agents/index.json"
 
@@ -44,12 +74,12 @@ func ResolveRules(configDir, workspace string, selection driver.Selection) (driv
 
 // ResolveRulesWithObserver reports each rule document's scan before merging.
 func ResolveRulesWithObserver(configDir, workspace string, selection driver.Selection, observe injectscan.Observer) (driver.RuleBundle, error) {
-	return resolveRules(configDir, workspace, selection, nil, "", observe, nil)
+	return ResolveRulesFor("", configDir, workspace, selection, nil, "", observe)
 }
 
 // ValidateProfilePrompt checks the full initial prompt when reading or saving a profile.
 func ValidateProfilePrompt(text string, observe injectscan.Observer) error {
-	if _, err := parseRuleDocument(text, driver.RuleSource{Level: driver.ProfileRules}, observe); err != nil {
+	if _, err := parseRuleDocument(text, driver.RuleSource{Level: driver.ProfileRules}, "", observe); err != nil {
 		return ruleError(driver.ProfileRules, "initial_prompt", err)
 	}
 	return nil
@@ -57,13 +87,18 @@ func ValidateProfilePrompt(text string, observe injectscan.Observer) error {
 
 // ResolveRulesWithProfile takes the host-verified reference and its matching initial prompt.
 func ResolveRulesWithProfile(configDir, workspace string, selection driver.Selection, ref driver.ProfileRef, initialPrompt string, observe injectscan.Observer) (driver.RuleBundle, error) {
-	if !ref.Valid() {
-		return driver.RuleBundle{}, driver.InvalidSelection
-	}
-	return resolveRules(configDir, workspace, selection, &ref, initialPrompt, observe, nil)
+	return ResolveRulesFor("", configDir, workspace, selection, &ref, initialPrompt, observe)
 }
 
-func resolveRules(configDir, workspace string, selection driver.Selection, ref *driver.ProfileRef, initialPrompt string, observe injectscan.Observer, draft *modelRulePreview) (driver.RuleBundle, error) {
+// ResolveRulesFor renders built-in instructions for this invocation only.
+func ResolveRulesFor(lang promptlang.Language, configDir, workspace string, selection driver.Selection, ref *driver.ProfileRef, initialPrompt string, observe injectscan.Observer) (driver.RuleBundle, error) {
+	if ref != nil && !ref.Valid() {
+		return driver.RuleBundle{}, driver.InvalidSelection
+	}
+	return resolveRules(lang, configDir, workspace, selection, ref, initialPrompt, observe, nil)
+}
+
+func resolveRules(lang promptlang.Language, configDir, workspace string, selection driver.Selection, ref *driver.ProfileRef, initialPrompt string, observe injectscan.Observer, draft *modelRulePreview) (driver.RuleBundle, error) {
 	var documents []ruleDocument
 	keys := [3]string{selection.Provider, selection.Model, selection.Role}
 	for _, scope := range []struct {
@@ -74,8 +109,8 @@ func resolveRules(configDir, workspace string, selection driver.Selection, ref *
 		{workspace, [4]driver.RuleLevel{driver.ProjectRules, driver.ProjectProviderRules, driver.ProjectModelRules, driver.ProjectRoleRules}},
 	} {
 		if scope.levels[0] == driver.ProjectRules && ref != nil {
-			source := driver.RuleSource{Level: driver.ProfileRules, File: "profile-" + ref.ProfileID + ".json", ProfileRef: ref}
-			doc, err := parseRuleDocument(initialPrompt, source, observe)
+			source := driver.RuleSource{Level: driver.ProfileRules, File: driver.ProfileFileName(ref.ProfileID), ProfileRef: ref}
+			doc, err := parseRuleDocument(initialPrompt, source, lang, observe)
 			if err != nil {
 				return driver.RuleBundle{}, ruleError(source.Level, source.File, err)
 			}
@@ -97,7 +132,7 @@ func resolveRules(configDir, workspace string, selection driver.Selection, ref *
 				continue
 			}
 		}
-		sources, err := readRuleScope(root, scope.levels, keys, observe, draft)
+		sources, err := readRuleScope(root, scope.levels, keys, lang, observe, draft)
 		if err != nil {
 			return driver.RuleBundle{}, err
 		}
@@ -106,10 +141,10 @@ func resolveRules(configDir, workspace string, selection driver.Selection, ref *
 	if draft != nil {
 		documents = draft.apply(documents)
 	}
-	return mergeRules(documents, selection.Driver)
+	return mergeRules(documents, selection.Driver, lang)
 }
 
-func readRuleScope(root string, levels [4]driver.RuleLevel, keys [3]string, observe injectscan.Observer, draft *modelRulePreview) ([]ruleDocument, error) {
+func readRuleScope(root string, levels [4]driver.RuleLevel, keys [3]string, lang promptlang.Language, observe injectscan.Observer, draft *modelRulePreview) ([]ruleDocument, error) {
 	var documents []ruleDocument
 	add := func(root, file string, level driver.RuleLevel, required bool) error {
 		text, found, err := readRuleFile(root, AgentsFilename)
@@ -126,7 +161,7 @@ func readRuleScope(root string, levels [4]driver.RuleLevel, keys [3]string, obse
 					return nil
 				}
 			}
-			doc, err := parseRuleDocument(ruleText(text), driver.RuleSource{Level: level, File: file}, observe)
+			doc, err := parseRuleDocument(ruleText(text), driver.RuleSource{Level: level, File: file}, lang, observe)
 			if err != nil {
 				return ruleError(level, file, err)
 			}
@@ -256,17 +291,22 @@ func readRuleFile(dir, name string) (string, bool, error) {
 	return string(raw), true, nil
 }
 
-func parseRuleDocument(text string, source driver.RuleSource, observe injectscan.Observer) (ruleDocument, error) {
+func parseRuleDocument(text string, source driver.RuleSource, lang promptlang.Language, observe injectscan.Observer) (ruleDocument, error) {
 	text = strings.ReplaceAll(text, "\r\n", "\n")
+	doc := ruleDocument{source: source, lines: strings.Split(text, "\n")}
+	if source.Level == driver.GlobalRules && doc.lines[0] == defaultRulesMarker {
+		// Keep one entry per physical line for block offsets and diagnostics.
+		doc.lines[0] = lang.Text(defaultRulesZH, defaultRulesEN)
+		text = strings.Join(doc.lines, "\n")
+	}
 	if err := injectscan.ScanWithObserver(text, observe); err != nil {
 		return ruleDocument{}, err
 	}
-	doc := ruleDocument{source: source, lines: strings.Split(text, "\n")}
 	seen := make(map[string]bool)
 	var current ruleBlock
 	for i, raw := range doc.lines {
 		line := strings.Trim(raw, " \t")
-		if !strings.HasPrefix(line, "<!-- starscode:") {
+		if !strings.HasPrefix(line, "<!-- starscode:") || line == defaultRulesMarker {
 			continue
 		}
 		if line == "<!-- starscode:end -->" {
@@ -298,7 +338,7 @@ func parseRuleDocument(text string, source driver.RuleSource, observe injectscan
 	return doc, nil
 }
 
-func mergeRules(documents []ruleDocument, driverID string) (driver.RuleBundle, error) {
+func mergeRules(documents []ruleDocument, driverID string, lang promptlang.Language) (driver.RuleBundle, error) {
 	summary := driver.RuleSummary{
 		Sources: make([]driver.RuleSource, len(documents)), Overrides: []driver.RuleOverride{},
 		Delivery: driver.RuleDelivery{Method: driver.NativeSystemPrompt, State: driver.RulesPrepared},
@@ -317,7 +357,6 @@ func mergeRules(documents []ruleDocument, driverID string) (driver.RuleBundle, e
 	}
 	bodies := make([]string, len(documents))
 	remaining := driver.MaxRuleRunes
-	preamble := AgentsPreamble
 	for i := len(documents) - 1; i >= 0; i-- {
 		doc := documents[i]
 		var lines []string
@@ -333,8 +372,8 @@ func mergeRules(documents []ruleDocument, driverID string) (driver.RuleBundle, e
 		body := []rune(strings.TrimSpace(strings.Join(lines, "\n")))
 		source := doc.source
 		source.MergedRunes, source.KeptRunes = len(body), min(len(body), remaining)
-		if source.Level == driver.ProfileRules && source.KeptRunes > 0 {
-			preamble += ProfilePreambleSuffix
+		if source.MergedRunes > driver.MaxRuleFileBytes {
+			return driver.RuleBundle{}, ruleError(source.Level, source.File, fmt.Errorf("expanded rules exceed %d runes", driver.MaxRuleFileBytes))
 		}
 		summary.Truncated = summary.Truncated || source.KeptRunes < source.MergedRunes
 		remaining -= source.KeptRunes
@@ -344,7 +383,7 @@ func mergeRules(documents []ruleDocument, driverID string) (driver.RuleBundle, e
 	for i, body := range bodies {
 		if body != "" {
 			if text.Len() == 0 {
-				text.WriteString(preamble)
+				text.WriteString(RulesPreamble(lang, summary.Sources))
 			}
 			text.WriteString("\n\n### " + string(summary.Sources[i].Level) + "\n" + body)
 		}

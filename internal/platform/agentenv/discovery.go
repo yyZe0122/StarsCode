@@ -25,6 +25,52 @@ func PrepareDiscovery(ctx context.Context, instance providerconfig.OfficialInsta
 	if !filepath.IsAbs(instance.Executable()) {
 		return Launch{}, nil, providerconfig.ConfigError
 	}
+	return prepareLocalQuery(ctx, instance, configDir, workspaces)
+}
+
+// PrepareRoute keeps the selected login and executable. The real project
+// remains an exclusion during preparation, never the process directory.
+func PrepareRoute(ctx context.Context, instance providerconfig.OfficialInstance, configDir, workspace string, workspaces []string) (Launch, func(), error) {
+	if instance.Driver() != providerconfig.CodexDriver && instance.Driver() != providerconfig.ClaudeDriver {
+		return Launch{}, nil, providerconfig.ConfigError
+	}
+	if instance.AuthMode() == "local" {
+		return prepareLocalQuery(ctx, instance, configDir, append(workspaces, workspace))
+	}
+	launch, err := PrepareContext(ctx, instance, configDir, workspace, false)
+	if err != nil {
+		return Launch{}, nil, err
+	}
+	policy, err := currentUserDirectories()
+	if err != nil {
+		return Launch{}, nil, err
+	}
+	// Isolated logins can have their own user config, including MCP servers.
+	// Apply the same integration exclusions without changing the auth scope.
+	login := localLogin{product: instance.Driver(), root: launch.AuthDir, discovery: true}
+	if err := waitCodexPolicy(ctx, func() error { return policy.checkLocalPolicy(&login) }); err != nil {
+		return Launch{}, nil, err
+	}
+	if login.product == providerconfig.CodexDriver {
+		if login.codexStore != launch.CodexAuthStore {
+			return Launch{}, nil, providerconfig.ConfigError
+		}
+		launch.CodexProvider = login.codexProvider
+		launch.ArgsPrefix = append(launch.ArgsPrefix, login.codexDiscoveryArgs...)
+	}
+	dirs, err := inspectionDirectories(ctx, configDir, append(workspaces, workspace))
+	if err != nil {
+		return Launch{}, nil, err
+	}
+	root, cleanup, err := policy.queryRoot(ctx, instance, dirs)
+	if err != nil {
+		return Launch{}, nil, err
+	}
+	launch.Dir = filepath.Join(root, "cwd")
+	return launch, cleanup, nil
+}
+
+func prepareLocalQuery(ctx context.Context, instance providerconfig.OfficialInstance, configDir string, workspaces []string) (Launch, func(), error) {
 	dirs, login, err := discoveryLocations(ctx, instance, configDir, workspaces)
 	if err != nil {
 		return Launch{}, nil, err
@@ -91,31 +137,8 @@ func PrepareDiscovery(ctx context.Context, instance providerconfig.OfficialInsta
 		env = append(env, key+"="+value)
 	}
 
-	// Keep the empty working directory separate from all writable state.
-	// Never reuse another query's HOME, caches or temporary directory.
-	if err := ctx.Err(); err != nil {
-		return Launch{}, nil, err
-	}
-	if insideAny(dirs.workspaces, dirs.config) || insideAny(dirs.system, dirs.config) || pathsecurity.CheckOutsideGit(dirs.config) != nil {
-		return Launch{}, nil, providerconfig.ConfigError
-	}
-	root := filepath.Join(dirs.config, ".official-models-"+rand.Text())
-	if err := policy.createPrivateDirectory(root); err != nil {
-		return Launch{}, nil, launchError(instance, "query directory", err)
-	}
-	cleanup := func() { _ = os.RemoveAll(root) }
-	if err := policy.checkDirectory(root, true); err != nil {
-		cleanup()
-		return Launch{}, nil, launchError(instance, "query directory", err)
-	}
-	for _, name := range []string{"cwd", "home", "tmp", "config", "cache", "data", "runtime", "state", "appdata", "localappdata"} {
-		if err := policy.ensureDirectory(launchDirectory{filepath.Join(root, name), true}); err != nil {
-			cleanup()
-			return Launch{}, nil, launchError(instance, "query directory", err)
-		}
-	}
-	if err := ctx.Err(); err != nil {
-		cleanup()
+	root, cleanup, err := policy.queryRoot(ctx, instance, dirs)
+	if err != nil {
 		return Launch{}, nil, err
 	}
 	home := login.home
@@ -147,4 +170,34 @@ func PrepareDiscovery(ctx context.Context, instance providerconfig.OfficialInsta
 		launch.ArgsPrefix = login.codexDiscoveryArgs
 	}
 	return launch, cleanup, nil
+}
+
+// Keep the empty working directory separate from all writable state.
+func (policy directoryPolicy) queryRoot(ctx context.Context, instance providerconfig.OfficialInstance, dirs inspectionDirs) (string, func(), error) {
+	if err := ctx.Err(); err != nil {
+		return "", nil, err
+	}
+	if insideAny(dirs.workspaces, dirs.config) || insideAny(dirs.system, dirs.config) || pathsecurity.CheckOutsideGit(dirs.config) != nil {
+		return "", nil, providerconfig.ConfigError
+	}
+	root := filepath.Join(dirs.config, ".official-models-"+rand.Text())
+	if err := policy.createPrivateDirectory(root); err != nil {
+		return "", nil, launchError(instance, "query directory", err)
+	}
+	cleanup := func() { _ = os.RemoveAll(root) }
+	if err := policy.checkDirectory(root, true); err != nil {
+		cleanup()
+		return "", nil, launchError(instance, "query directory", err)
+	}
+	for _, name := range []string{"cwd", "home", "tmp", "config", "cache", "data", "runtime", "state", "appdata", "localappdata"} {
+		if err := policy.ensureDirectory(launchDirectory{filepath.Join(root, name), true}); err != nil {
+			cleanup()
+			return "", nil, launchError(instance, "query directory", err)
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		cleanup()
+		return "", nil, err
+	}
+	return root, cleanup, nil
 }

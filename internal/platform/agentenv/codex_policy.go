@@ -13,6 +13,8 @@ import (
 	"time"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/yyZe0122/starscode/v2/internal/driver"
 )
 
 const maxPolicyDepth = 64
@@ -97,10 +99,19 @@ func (l Launch) verifyCodexPolicy(data []byte) error {
 	if err != nil {
 		return err
 	}
-	if err := root.checkCodex(l.LocalAuth); err != nil {
+	if err := root.checkCodex(l.LocalAuth || l.CodexRoute); err != nil {
 		return err
 	}
-	if l.LocalAuth {
+	for setting, required := range map[string]string{
+		"allowed_approval_policies":   l.CodexApprovalPolicy(),
+		"allowed_approvals_reviewers": "user",
+		"allowed_sandbox_modes":       l.CodexSandboxMode(),
+	} {
+		if value := root.fields[setting]; value != nil && !slices.Contains(value.items, required) {
+			return fmt.Errorf("%w: managed %s conflicts with Codex runtime policy", driver.OfficialPermissionUnavailable, setting)
+		}
+	}
+	if l.LocalAuth || l.CodexRoute {
 		if err := root.checkLocalRequirements(l); err != nil {
 			return err
 		}
@@ -152,10 +163,20 @@ func (root *policyNode) checkCodex(local bool) error {
 
 // CodexSandboxMode is shared by the managed policy check and app-server.
 func (l Launch) CodexSandboxMode() string {
-	if l.CodexDiscovery {
+	if l.CodexDiscovery || l.CodexRoute {
 		return "read-only"
 	}
+	if l.CodexFullAccess {
+		return "danger-full-access"
+	}
 	return "workspace-write"
+}
+
+func (l Launch) CodexApprovalPolicy() string {
+	if l.CodexFullAccess && !l.CodexDiscovery && !l.CodexRoute {
+		return "never"
+	}
+	return "untrusted"
 }
 
 func (root *policyNode) checkLocalRequirements(launch Launch) error {
@@ -175,15 +196,6 @@ func (root *policyNode) checkLocalRequirements(launch Launch) error {
 	if allow := root.fields["allow_local"]; allow != nil && allow.text != "true" {
 		return errors.New("managed requirements forbid local Codex sessions")
 	}
-	for setting, required := range map[string]string{
-		"allowed_approval_policies":   "untrusted",
-		"allowed_approvals_reviewers": "user",
-		"allowed_sandbox_modes":       launch.CodexSandboxMode(),
-	} {
-		if value := root.fields[setting]; value != nil && !slices.Contains(value.items, required) {
-			return fmt.Errorf("managed %s conflicts with Codex runtime policy", setting)
-		}
-	}
 	for _, name := range []string{"features", "feature_requirements"} {
 		features := root.fields[name]
 		if features == nil {
@@ -197,8 +209,9 @@ func (root *policyNode) checkLocalRequirements(launch Launch) error {
 				return errIntegrationsConflict
 			}
 		}
+		interactive := strconv.FormatBool(!launch.CodexRoute)
 		for key, want := range map[string]string{"multi_agent_v2": "false", "skip_host_skill_discovery": "true",
-			"tool_call_mcp_elicitation": "true", "default_mode_request_user_input": "true"} {
+			"tool_call_mcp_elicitation": interactive, "default_mode_request_user_input": interactive} {
 			if value := features.fields[key]; value != nil && value.text != want {
 				return errors.New("managed features conflict with Codex runtime policy")
 			}

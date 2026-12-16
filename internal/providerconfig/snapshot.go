@@ -87,6 +87,9 @@ func buildSnapshot(path string, file File, env map[string]string, observeCatalog
 	base := filepath.Dir(path)
 	snapshot.references = make(map[string]resolvedReference)
 	values := configValues{dir: base, env: env, references: snapshot.references}
+	if len(file.Roles) != 0 && slices.ContainsFunc(file.Roles, values.profileCredentials(file).contains) {
+		return nil, ErrInvalid
+	}
 	snapshot.credentials = make(credentialValues)
 	for name, provider := range file.Provider {
 		if provider.Driver != "" {

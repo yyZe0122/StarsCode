@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"unsafe"
 
@@ -14,8 +15,9 @@ import (
 const directoryAccess = windows.STANDARD_RIGHTS_REQUIRED | windows.SYNCHRONIZE | 0x1ff
 
 type directoryPolicy struct {
-	user     *windows.SID
-	security *windows.SECURITY_DESCRIPTOR
+	user         *windows.SID
+	security     *windows.SECURITY_DESCRIPTOR
+	codexRuntime []launchDirectory
 }
 
 func currentUserDirectories() (directoryPolicy, error) {
@@ -25,7 +27,15 @@ func currentUserDirectories() (directoryPolicy, error) {
 	}
 	sid := user.User.Sid.String()
 	security, err := windows.SecurityDescriptorFromString("O:" + sid + "D:P(A;OICI;FA;;;" + sid + ")")
-	return directoryPolicy{user.User.Sid, security}, err
+	return directoryPolicy{user: user.User.Sid, security: security}, err
+}
+
+func (p *directoryPolicy) allowCodexSandbox(dirs []launchDirectory) {
+	p.codexRuntime = dirs
+}
+
+func (p directoryPolicy) isCodexRuntime(entry launchDirectory) bool {
+	return slices.Contains(p.codexRuntime, entry)
 }
 
 func (p directoryPolicy) createPrivateDirectory(path string) error {
@@ -71,12 +81,25 @@ func (p directoryPolicy) checkDirectoryDACL(path string, private, allowInherited
 	if err != nil {
 		return err
 	}
-	if dacl.AceCount != 1 || (!allowInherited && control&windows.SE_DACL_PROTECTED == 0) {
+	withSandbox := !allowInherited && dacl.AceCount == 2 && p.isCodexRuntime(launchDirectory{path, private})
+	if (dacl.AceCount != 1 && !withSandbox) || (!allowInherited && control&windows.SE_DACL_PROTECTED == 0) {
 		return errors.New("directory requires a private DACL granting access only to the current user SID")
 	}
 	var ace *windows.ACCESS_ALLOWED_ACE
 	if err := windows.GetAce(dacl, 0, &ace); err != nil {
 		return err
+	}
+	if withSandbox {
+		var sandbox *windows.ACCESS_ALLOWED_ACE
+		if err := windows.GetAce(dacl, 1, &sandbox); err != nil {
+			return err
+		}
+		if ace.Header.AceType == windows.ACCESS_ALLOWED_ACE_TYPE && ace.Mask != directoryAccess {
+			ace, sandbox = sandbox, ace
+		}
+		if !codexSandboxACE(sandbox) {
+			return ErrRuntimeDirectory
+		}
 	}
 	flags := ace.Header.AceFlags
 	if allowInherited {
@@ -87,6 +110,22 @@ func (p directoryPolicy) checkDirectoryDACL(path string, private, allowInherited
 		return errors.New("directory requires an inheritable full-access ACE for the current user SID")
 	}
 	return nil
+}
+
+func codexSandboxACE(ace *windows.ACCESS_ALLOWED_ACE) bool {
+	if ace.Header.AceType != windows.ACCESS_ALLOWED_ACE_TYPE ||
+		ace.Header.AceFlags != windows.OBJECT_INHERIT_ACE|windows.CONTAINER_INHERIT_ACE ||
+		ace.Mask != windows.FILE_GENERIC_READ|windows.FILE_GENERIC_EXECUTE {
+		return false
+	}
+	// Qualify the account on this machine so a domain group cannot substitute.
+	machine, err := windows.ComputerName()
+	if err != nil {
+		return false
+	}
+	group, domain, kind, err := windows.LookupSID("", machine+`\CodexSandboxUsers`)
+	return err == nil && kind == windows.SidTypeAlias && strings.EqualFold(domain, machine) &&
+		group.Equals((*windows.SID)(unsafe.Pointer(&ace.SidStart)))
 }
 
 func (p directoryPolicy) checkOAuthLock(path string) error {
@@ -214,6 +253,20 @@ func openDirectEntry(path string, access uint32) (windows.Handle, windows.ByHand
 		return windows.InvalidHandle, info, err
 	}
 	return handle, info, nil
+}
+
+// Windows CLIs often find their sign-in state through UserConfigDir or
+// UserCacheDir. Use the OS folders, independent of inherited overrides.
+func localCommandDataEnv() ([]string, error) {
+	roaming, err := windows.KnownFolderPath(windows.FOLDERID_RoamingAppData, windows.KF_FLAG_DEFAULT)
+	if err != nil {
+		return nil, err
+	}
+	local, err := windows.KnownFolderPath(windows.FOLDERID_LocalAppData, windows.KF_FLAG_DEFAULT)
+	if err != nil {
+		return nil, err
+	}
+	return []string{"APPDATA=" + roaming, "LOCALAPPDATA=" + local}, nil
 }
 
 func appendSystemEnv(env []string) ([]string, error) {

@@ -286,7 +286,7 @@ func TestKimiCodeProfileAndLoginDiagnostic(t *testing.T) {
 	profile, ok := DescribeACPProfile(a.ACPProfile())
 	if !ok || profile != (ACPProfile{
 		Name: "kimi-code", Version: "2.9.1", LoginGuide: "kimi-code-acp-login",
-		Capabilities: ACPCapabilityLimits{NativeResume: true, NeedsApprovalBridge: true},
+		Capabilities: ACPCapabilityLimits{NativeResume: true, NeedsApprovalBridge: true, SupportsHandoff: true},
 	}) {
 		t.Fatalf("unexpected pinned profile: %+v", profile)
 	}

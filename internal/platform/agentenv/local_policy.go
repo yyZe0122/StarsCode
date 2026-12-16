@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
 )
 
@@ -196,7 +197,7 @@ func (p directoryPolicy) checkAntigravityPolicy(login localLogin) error {
 			if !errors.Is(err, os.ErrNotExist) {
 				return err
 			}
-			if name == cli && !login.discovery {
+			if name == cli && !login.discovery && !login.fullAccess {
 				return errAntigravityMode
 			}
 			continue
@@ -232,7 +233,7 @@ func (p directoryPolicy) checkAntigravityPolicy(login localLogin) error {
 			return err
 		}
 		if name == cli && !login.discovery {
-			if err := checkAntigravityMode(fields); err != nil {
+			if err := checkAntigravityMode(fields, login.fullAccess); err != nil {
 				return err
 			}
 		}
@@ -244,12 +245,12 @@ func (p directoryPolicy) checkAntigravityPolicy(login localLogin) error {
 	return nil
 }
 
-var errAntigravityMode = errors.New("select default Agent Mode in Antigravity /config (agentMode must be an explicit empty string)")
+var errAntigravityMode = fmt.Errorf("%w: select default Agent Mode in Antigravity /config (agentMode must be an explicit empty string)", driver.OfficialPermissionUnavailable)
 
 // https://antigravity.google/docs/cli/modes/ and /cli/headless/: since
 // 1.5.7 an omitted agentMode can implicitly enable auto even with the
 // default toolPermission. Explicit per-action allow/ask/deny rules still apply.
-func checkAntigravityMode(fields providerconfig.Fields) error {
+func checkAntigravityMode(fields providerconfig.Fields, full bool) error {
 	for key := range fields {
 		for _, name := range []string{"agentMode", "toolPermission", "artifactReviewPolicy", "allowNonWorkspaceAccess"} {
 			if key != name && strings.EqualFold(key, name) {
@@ -257,17 +258,23 @@ func checkAntigravityMode(fields providerconfig.Fields) error {
 			}
 		}
 	}
-	if fields["agentMode"] != "" {
+	mode, present := fields["agentMode"]
+	if full {
+		// The run flag overrides ordinary defaults. Never override a plan.
+		if present && mode != "" && mode != "auto" && mode != "accept-edits" {
+			return driver.OfficialPermissionUnavailable
+		}
+	} else if mode != "" {
 		return errAntigravityMode
 	}
-	if value, ok := fields["toolPermission"]; ok && value != "request-review" {
-		return errors.New("Antigravity toolPermission must be request-review")
+	if value, ok := fields["toolPermission"]; ok && value != "request-review" && !(full && value == "always-proceed") {
+		return driver.OfficialPermissionUnavailable
 	}
 	if value, ok := fields["artifactReviewPolicy"]; ok && value != "asks-for-review" && value != "agent-decides" {
-		return errors.New("Antigravity must retain artifact review")
+		return fmt.Errorf("%w: Antigravity must retain artifact review", driver.OfficialPermissionUnavailable)
 	}
 	if value, ok := fields["allowNonWorkspaceAccess"]; ok && value != false {
-		return errors.New("Antigravity must retain workspace boundaries")
+		return fmt.Errorf("%w: Antigravity must retain workspace boundaries", driver.OfficialPermissionUnavailable)
 	}
 	return nil
 }
@@ -329,11 +336,13 @@ func (root *policyNode) checkKimi() (string, error) {
 	}
 	for _, name := range []string{"yolo", "default_yolo"} {
 		if flag := root.fields[name]; flag != nil && flag.text != "false" {
-			return "", errors.New("Kimi Code requires manual permission mode")
+			return "", driver.OfficialPermissionUnavailable
 		}
 	}
-	if mode := root.fields["default_permission_mode"]; mode != nil && mode.text != "manual" {
-		return "", errors.New("Kimi Code requires manual permission mode")
+	// A user default is only the initial ACP selection. Machine and project
+	// policy exclusions still apply before the process starts.
+	if mode := root.fields["default_permission_mode"]; mode != nil && mode.text != "manual" && mode.text != "auto" && mode.text != "yolo" {
+		return "", driver.OfficialPermissionUnavailable
 	}
 	// Only the managed login and its two built-in service endpoints may use
 	// the official credential reference. No key, environment or OAuth override.

@@ -12,8 +12,8 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"unicode/utf8"
 
+	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/injectscan"
 	"github.com/yyZe0122/starscode/v2/internal/modelcatalog"
 )
@@ -184,7 +184,7 @@ func (f *Fields) UnmarshalJSON(data []byte) error {
 }
 
 func decodeObject(data []byte) (Fields, int64, error) {
-	if len(data) > maxConfigBytes || !utf8.Valid(data) {
+	if len(data) > maxConfigBytes || !driver.ValidJSONUnicode(data) {
 		return nil, 1, ErrInvalid
 	}
 	dec := json.NewDecoder(bytes.NewReader(data))
