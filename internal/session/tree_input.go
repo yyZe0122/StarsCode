@@ -20,7 +20,8 @@ var (
 	errTreeInputWrite = errors.New("cannot publish private tree input")
 )
 
-// TreeInputRef binds the exact UTF-8 bytes to one admission.
+// TreeInputRef binds exact UTF-8 bytes to one event. AdmissionSeq is the
+// sequence carrying this reference, including for private settlement text.
 type TreeInputRef struct {
 	TreeID       string `json:"tree_id"`
 	RunID        string `json:"run_id"`

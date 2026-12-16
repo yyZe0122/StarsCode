@@ -13,8 +13,10 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
+	"github.com/yyZe0122/starscode/v2/internal/promptlang"
 	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
@@ -26,6 +28,7 @@ type Env struct {
 	Permission *driver.Permission
 	Worktree   *os.Root
 	Progress   func(string)
+	Evidence   *driver.ToolEvidence // Private to this invocation, populated before output truncation.
 
 	// ObserveReclaim must not block. Only explicit shell teardown reports a result.
 	ObserveReclaim func(scope string, cleanupFailed bool)
@@ -36,7 +39,8 @@ type Result struct {
 	Text   string
 	Failed bool
 	Digest [sha256.Size]byte
-	Usage  providerapi.Usage `json:"-"` // billed host request, separate from the tool reply
+	Usage  providerapi.Usage    `json:"-"` // billed host request, separate from the tool reply
+	Recall *driver.RecallResult `json:"-"` // private receipt for the exact page saved under the lease
 }
 
 // JSONResult marks structured failures that still have a normal tool response body.
@@ -61,6 +65,7 @@ type Tool struct {
 }
 type Registry struct {
 	tools     map[string]Tool
+	lang      promptlang.Language // Fixed when this invocation's tools are registered.
 	Timeout   time.Duration
 	MaxOutput int
 }
@@ -71,13 +76,18 @@ func New() *Registry {
 
 // NewWithFileVersions shares file proofs with other registries using versions.
 func NewWithFileVersions(versions *FileVersions) *Registry {
-	r := &Registry{tools: map[string]Tool{}, Timeout: 10 * time.Minute, MaxOutput: 64000}
+	return NewFor("", versions)
+}
+
+// NewFor renders tool definitions for one invocation. Only file proofs are shared.
+func NewFor(lang promptlang.Language, versions *FileVersions) *Registry {
+	r := &Registry{tools: map[string]Tool{}, lang: lang, Timeout: 10 * time.Minute, MaxOutput: 64000}
 	r.registerRead(versions)
 	r.files(versions)
 	r.search()
 	r.Register(Tool{
 		Name:        "shell",
-		Description: "Execute a shell command in the workspace. Includes stdout, stderr and exit code.",
+		Description: lang.Text("在工作区执行 shell 命令，返回标准输出、标准错误和退出码。", "Execute a shell command in the workspace. Includes stdout, stderr and exit code."),
 		Schema:      Schema(`{"command":{"type":"string"},"timeout_seconds":{"type":"integer","minimum":1,"maximum":600}}`, "command"),
 		Effects:     driver.Shell,
 		Handler: func(ctx context.Context, env Env, raw json.RawMessage) (any, error) {
@@ -105,7 +115,7 @@ func (r *Registry) Register(t Tool) {
 func (r *Registry) Definitions(env Env) []providerapi.ToolDefinition {
 	var out []providerapi.ToolDefinition
 	for _, t := range r.tools {
-		if t.denied(env) != "" {
+		if t.denied(r.lang, env) != "" {
 			continue
 		}
 		out = append(out, providerapi.ToolDefinition{Name: t.Name, Description: t.Description, InputSchema: t.Schema})
@@ -114,18 +124,18 @@ func (r *Registry) Definitions(env Env) []providerapi.ToolDefinition {
 	return out
 }
 
-func (t Tool) denied(env Env) string {
+func (t Tool) denied(lang promptlang.Language, env Env) string {
 	if env.Worktree != nil && t.Effects&driver.WorktreeForbiddenEffects != 0 {
-		return " is unavailable in an isolated worktree"
+		return lang.Text(" 在独立工作树中不可用", " is unavailable in an isolated worktree")
 	}
 	if env.ReadOnly && !t.ReadOnly {
-		return " is unavailable in plan mode"
+		return lang.Text(" 在 plan 模式下不可用", " is unavailable in plan mode")
 	}
 	if env.Child && t.RootOnly {
-		return " is unavailable in child sessions"
+		return lang.Text(" 在子会话中不可用", " is unavailable in child sessions")
 	}
 	if env.Permission != nil && t.Effects&^*env.Permission != 0 {
-		return " is unavailable under the turn's permissions"
+		return lang.Text(" 在本轮权限下不可用", " is unavailable under the turn's permissions")
 	}
 	return ""
 }
@@ -133,12 +143,31 @@ func (t Tool) denied(env Env) string {
 func (r *Registry) Execute(ctx context.Context, env Env, name string, args json.RawMessage) (Result, error) {
 	t, ok := r.tools[name]
 	if !ok {
-		return Result{}, fmt.Errorf("unknown tool %q", name)
+		return Result{}, fmt.Errorf(r.lang.Text("未知工具 %q", "unknown tool %q"), name)
 	}
-	if reason := t.denied(env); reason != "" {
+	if env.Evidence != nil {
+		// Only registered names classify a tool. Never copy a model-supplied
+		// name or a configured MCP server identifier into shared evidence.
+		switch t.Name {
+		case "read", "write", "edit", "shell", "generate_image", "list_models":
+			env.Evidence.Kind = t.Name
+		case "grep", "glob":
+			env.Evidence.Kind = "search"
+		case "web_search", "web_extract":
+			env.Evidence.Kind = "web"
+		default:
+			if t.Effects&driver.MCP != 0 {
+				env.Evidence.Kind = "mcp"
+			}
+		}
+	}
+	if reason := t.denied(r.lang, env); reason != "" {
 		return Result{}, errors.New(name + reason)
 	}
-	if err := validateArguments(args, t.Schema); err != nil {
+	if err := validateArguments(r.lang, args, t.Schema); err != nil {
+		if name == "recall_context" {
+			return Result{}, driver.InvalidSelection
+		}
 		return Result{}, err
 	}
 	if name != "ask_user" {
@@ -154,10 +183,13 @@ func (r *Registry) Execute(ctx context.Context, env Env, name string, args json.
 		return Result{}, err
 	}
 	if result, ok := value.(Result); ok {
+		if name == "recall_context" && (len(result.Text) > r.MaxOutput || ctx.Err() != nil) {
+			return Result{}, driver.RecallFailed
+		}
 		if result.Digest == ([sha256.Size]byte{}) {
 			result.Digest = sha256.Sum256([]byte(result.Text))
 		}
-		result.Text = BoundText(result.Text, r.MaxOutput)
+		result.Text = BoundTextFor(r.lang, result.Text, r.MaxOutput)
 		return result, nil
 	}
 	structured, ok := value.(JSONResult)
@@ -176,7 +208,10 @@ func (r *Registry) Execute(ctx context.Context, env Env, name string, args json.
 		}
 	}
 	if len(b) > r.MaxOutput {
-		b, _ = json.Marshal(map[string]any{"truncated": true, "output": BoundText(string(b), r.MaxOutput/2-128)})
+		b, _ = json.Marshal(map[string]any{"truncated": true, "output": BoundTextFor(r.lang, string(b), r.MaxOutput/2-128)})
+		if len(b) > r.MaxOutput {
+			return Result{}, errors.New(r.lang.Text("工具输出额度不足以容纳截断结果的 JSON 结构", "tool output budget cannot fit the truncation envelope"))
+		}
 	}
 
 	return Result{Text: string(b), Failed: structured.Failed, Digest: digest}, nil
@@ -184,10 +219,10 @@ func (r *Registry) Execute(ctx context.Context, env Env, name string, args json.
 
 // Validate the top-level contract before any effect. Concrete handlers validate
 // field types and semantics; this is deliberately not a JSON Schema interpreter.
-func validateArguments(raw, schema json.RawMessage) error {
+func validateArguments(lang promptlang.Language, raw, schema json.RawMessage) error {
 	var fields map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &fields); err != nil || fields == nil {
-		return errors.New("tool arguments must be a JSON object")
+		return errors.New(lang.Text("工具参数必须是 JSON 对象", "tool arguments must be a JSON object"))
 	}
 	var contract struct {
 		Required   []string                   `json:"required"`
@@ -199,31 +234,45 @@ func validateArguments(raw, schema json.RawMessage) error {
 	for _, name := range contract.Required {
 		v, ok := fields[name]
 		if !ok || bytes.Equal(bytes.TrimSpace(v), []byte("null")) {
-			return fmt.Errorf("%s is required and cannot be null", name)
+			return fmt.Errorf(lang.Text("%s 为必填参数，不能是 null", "%s is required and cannot be null"), name)
 		}
 	}
 	for name, value := range fields {
 		if _, ok := contract.Properties[name]; !ok {
-			return fmt.Errorf("unknown argument %q", name)
+			return fmt.Errorf(lang.Text("未知参数 %q", "unknown argument %q"), name)
 		}
 		if bytes.Equal(bytes.TrimSpace(value), []byte("null")) {
-			return fmt.Errorf("%s cannot be null; omit optional arguments", name)
+			return fmt.Errorf(lang.Text("%s 不能是 null，不需要的可选参数请省略", "%s cannot be null; omit optional arguments"), name)
 		}
 	}
 	return nil
 }
 
 func BoundText(text string, limit int) string {
+	return BoundTextFor("", text, limit)
+}
+
+// BoundTextFor limits the final UTF-8 bytes, including the omission marker.
+func BoundTextFor(lang promptlang.Language, text string, limit int) string {
+	if limit <= 0 {
+		return ""
+	}
 	if len(text) <= limit {
 		return text
 	}
-	marker := "\n... output truncated ...\n"
-	n := max(0, (limit-len(marker))/2)
+	marker := lang.Text("\n... 输出已截断 ...\n", "\n... output truncated ...\n")
+	if limit < len(marker) {
+		for limit > 0 && !utf8.RuneStart(text[limit]) {
+			limit--
+		}
+		return text[:limit]
+	}
+	n := (limit - len(marker)) / 2
 	head, tail := n, len(text)-n
-	for head > 0 && (text[head]&0xc0) == 0x80 {
+	for head > 0 && !utf8.RuneStart(text[head]) {
 		head--
 	}
-	for tail < len(text) && (text[tail]&0xc0) == 0x80 {
+	for tail < len(text) && !utf8.RuneStart(text[tail]) {
 		tail++
 	}
 	return text[:head] + marker + text[tail:]

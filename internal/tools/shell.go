@@ -319,6 +319,25 @@ func executeShell(ctx context.Context, cmd *exec.Cmd, reader io.ReadCloser, writ
 		case <-timer.C:
 		}
 	}
+	if env.Evidence != nil {
+		if code >= 0 {
+			env.Evidence.ExitCode = &code
+		}
+		// Only locally assigned status codes. The diagnostics and output
+		// remain private even when they are short.
+		switch result["status"] {
+		case "pipe_wait_timeout", "tool_timeout", "deadline_exceeded":
+			env.Evidence.Reason = "timeout"
+		case "canceled":
+			env.Evidence.Reason = "cancelled"
+		case "output_read_error":
+			env.Evidence.Reason = "tool_failed"
+		default:
+			if code > 0 {
+				env.Evidence.Reason = "nonzero_exit"
+			}
+		}
+	}
 	return output.result(result, code, maxOutput), nil
 }
 

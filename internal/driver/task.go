@@ -7,7 +7,8 @@ import (
 	"errors"
 	"strings"
 	"time"
-	"unicode/utf8"
+
+	"github.com/yyZe0122/starscode/v2/internal/promptlang"
 )
 
 // ParentRef identifies one admission in an active run. The host supplies it.
@@ -83,14 +84,30 @@ type TaskArguments struct {
 	Worktree    *bool
 }
 
+func taskIdentifierSchema(lang promptlang.Language) string {
+	return `{"type":"string","minLength":1,"maxLength":64,"description":"` + lang.Text(
+		"原样复制 Unicode 标识，保留空格和大小写。禁止控制字符和空白名称。",
+		"Copy the exact Unicode identifier, including spaces and case. No control characters or blank names.") + `"}`
+}
+
 // TaskProfileRefSchema is the optional profile_ref property of hosted task tools.
-const TaskProfileRefSchema = `{"type":"object","description":"Use only an explicitly supplied child profile reference. Do not infer its fields.",
+var TaskProfileRefSchema = taskProfileRefSchema(promptlang.EN)
+
+func taskProfileRefSchema(lang promptlang.Language) string {
+	return `{"type":"object","description":"` + lang.Text(
+		"只使用明确提供的子任务角色模板引用，禁止推测字段。",
+		"Use only an explicitly supplied child profile reference. Do not infer its fields.") + `",
 "required":["scope","profile_id","revision"],"additionalProperties":false,"properties":{
 "scope":{"type":"string","enum":["global","workspace"]},
-"profile_id":{"type":"string","pattern":"^[a-z][a-z0-9_-]{0,63}$"},
+"profile_id":` + taskIdentifierSchema(lang) + `,
 "revision":{"type":"string","pattern":"^[0-9a-f]{64}$"}}}`
+}
 
 func ParseTaskArguments(raw json.RawMessage) (TaskArguments, error) {
+	return ParseTaskArgumentsFor(promptlang.EN, raw)
+}
+
+func ParseTaskArgumentsFor(lang promptlang.Language, raw json.RawMessage) (TaskArguments, error) {
 	var args TaskArguments
 	var invalid TaskArguments
 	var id *string
@@ -102,7 +119,7 @@ func ParseTaskArguments(raw json.RawMessage) (TaskArguments, error) {
 		return invalid, err
 	}
 	if strings.TrimSpace(args.Prompt) == "" {
-		return invalid, errors.New("prompt is required")
+		return invalid, errors.New(lang.Text("必须提供非空白的 prompt", "prompt is required"))
 	}
 	if args.Kind != nil && !ValidRole(*args.Kind) || args.Effort != nil && !SelectionValue(*args.Effort) {
 		return invalid, InvalidSelection
@@ -120,7 +137,7 @@ func ParseTaskArguments(raw json.RawMessage) (TaskArguments, error) {
 		if args.ProfileRef.Scope == ProjectScope {
 			return invalid, PermissionUnsupported
 		}
-		if args.Kind != nil || args.Model != nil || args.Effort != nil || args.Worktree != nil {
+		if args.Kind != nil || args.Effort != nil || args.Worktree != nil {
 			return invalid, InvalidSelection
 		}
 	}
@@ -136,7 +153,7 @@ func ParseTaskArguments(raw json.RawMessage) (TaskArguments, error) {
 // optional keys were omitted, even when their zero values are meaningful.
 func decodeTaskFields(raw json.RawMessage, fields map[string]any) error {
 	d := json.NewDecoder(bytes.NewReader(raw))
-	if token, err := d.Token(); err != nil || token != json.Delim('{') || !utf8.Valid(raw) || !json.Valid(raw) {
+	if token, err := d.Token(); err != nil || token != json.Delim('{') || !json.Valid(raw) || !ValidJSONUnicode(raw) {
 		return InvalidSelection
 	}
 	for d.More() {
@@ -203,11 +220,54 @@ type TaskWork struct {
 }
 
 type TaskResult struct {
-	Node     AdmittedNode
-	Text     string
-	Models   string // complete, bounded list_models JSON for an official tool reply
-	Err      error
-	Executed bool
+	Node        AdmittedNode
+	Text        string
+	Models      string        // complete, bounded list_models JSON for an official tool reply
+	Recall      *RecallResult `json:"-"` // private recall page, never a child result
+	Err         error
+	Executed    bool   // entered the executor, not proof of a committed task_start
+	StartReason string // safe pre-start failure code, independent of the internal error chain
+}
+
+// ValidTaskStartReason is shared by the tree log, subscriptions and task history.
+func ValidTaskStartReason(reason string) bool {
+	switch reason {
+	case "runtime_directory_error", string(OfficialPermissionUnavailable), "config_error",
+		string(RulesError), "deadline_exceeded", string(TaskBudgetExceeded), string(BindingMismatch), "task_start_failed",
+		string(WorktreeUnresolved), "worktree_checkout_failed", "worktree_unavailable", "worktree_invalid_root":
+		return true
+	}
+	return false
+}
+
+// ForTool keeps startup diagnostics out of model input. An official admission
+// has no backend reference until task_start. A resume keeps its original one.
+func (r TaskResult) ForTool() TaskResult {
+	return r.ForToolIn(promptlang.EN)
+}
+
+func (r TaskResult) ForToolIn(lang promptlang.Language) TaskResult {
+	unbound := lang.Text("未能确认官方会话。此 task_id 只能用于查询历史。禁止用它续接、编造 UUID 或自动重新提交任务。",
+		"No official session was confirmed. This task_id is for history only. Do not resume it, invent a UUID, or automatically resubmit the task.")
+	if r.StartReason == "" {
+		if r.Node.TaskID == "" && r.Text == "" && errors.Is(r.Err, TaskNotResumable) {
+			r.Text, r.Err = unbound, TaskNotResumable
+		}
+		return r
+	}
+	if !ValidTaskStartReason(r.StartReason) {
+		r.StartReason = "task_start_failed"
+	}
+	r.Text, r.Err = "", SelectionError(r.StartReason)
+	if r.Node.Selection.Driver != NativeID {
+		if r.Node.Selection.BackendRef == "" {
+			r.Text = unbound
+		} else {
+			r.Text = lang.Text("无法续接官方会话。请保留原 task_id，禁止自动重新提交任务。",
+				"The official session could not be resumed. Keep the original task_id. Do not automatically resubmit the task.")
+		}
+	}
+	return r
 }
 
 type TaskTerminal string
@@ -233,6 +293,7 @@ func (c Cancellation) Unwrap() error { return c.Cause }
 
 const (
 	TaskParentMismatch      SelectionError = "task_parent_mismatch"
+	TaskNotResumable        SelectionError = "task_not_resumable"
 	TreeDepthLimit          SelectionError = "tree_depth_limit"
 	TreeNodeLimit           SelectionError = "tree_node_limit"
 	TaskBudgetExceeded      SelectionError = "task_budget_exceeded"

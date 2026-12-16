@@ -336,6 +336,48 @@ func (s *Store) writeReady(ctx context.Context, id, token string) error {
 	return s.ready(ctx)
 }
 
+// TailWithLease reads the actual last message, including when it is already
+// covered by a summary. Never hold mu while waiting for the file's I/O lock.
+func (s *Store) TailWithLease(ctx context.Context, id, token string) (Record, error) {
+	s.mu.RLock()
+	if err := s.writeReady(ctx, id, token); err != nil {
+		s.mu.RUnlock()
+		return Record{}, err
+	}
+	if s.memory != nil {
+		defer s.mu.RUnlock()
+		records := s.memory[id].records
+		if len(records) == 0 {
+			return Record{}, nil
+		}
+		last := records[len(records)-1]
+		last.Message = cloneMessage(last.Message)
+		return last, nil
+	}
+	s.mu.RUnlock()
+	log, meta, err := s.fileView(ctx, id)
+	if err != nil {
+		return Record{}, err
+	}
+	defer log.Close()
+	var last Record
+	if meta.LastMessageID > 0 {
+		err = log.reverseMessages(ctx, log.end, meta.LastMessageID, meta.LastMessageID-1, func(r Record, _, _ int64) bool {
+			last = r
+			return false
+		})
+		if err != nil {
+			return Record{}, err
+		}
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if err := s.writeReady(ctx, id, token); err != nil {
+		return Record{}, err
+	}
+	return last, nil
+}
+
 func (s *Store) Records(ctx context.Context, id string, after int64) ([]Record, error) {
 	unlock, err := s.readLock(ctx)
 	if err != nil {

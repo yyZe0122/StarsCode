@@ -71,10 +71,11 @@ func (p searchReport) result(maxBytes int) (JSONResult, error) {
 }
 
 func (r *Registry) search() {
+	lang := r.lang
 	schema := Schema(`{"path":{"type":"string"},"pattern":{"type":"string","minLength":1},"limit":{"type":"integer","minimum":1,"maximum":1000,"default":100},"respect_gitignore":{"type":"boolean","default":true}}`, "pattern")
 	for _, tool := range []struct{ name, description string }{
-		{"glob", "Find workspace files by glob. ** matches nested directories. Respects .gitignore by default."},
-		{"grep", "Search UTF-8 workspace files by Go regular expression. Respects .gitignore by default."},
+		{"glob", lang.Text("用 glob 模式查找工作区文件。** 匹配嵌套目录。默认遵循 .gitignore。", "Find workspace files by glob. ** matches nested directories. Respects .gitignore by default.")},
+		{"grep", lang.Text("用 Go 正则表达式搜索工作区中的 UTF-8 文件。默认遵循 .gitignore。", "Search UTF-8 workspace files by Go regular expression. Respects .gitignore by default.")},
 	} {
 		r.Register(Tool{Name: tool.name, Description: tool.description, ReadOnly: true, Schema: schema, Handler: func(ctx context.Context, env Env, raw json.RawMessage) (any, error) {
 			return runSearch(ctx, env, raw, tool.name == "grep", r.MaxOutput)

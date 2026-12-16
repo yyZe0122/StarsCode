@@ -123,11 +123,13 @@ type readPage struct {
 }
 
 func (r *Registry) registerRead(versions *FileVersions) {
+	lang := r.lang
 	r.Register(Tool{
-		Name:        "read",
-		Description: "Read a bounded UTF-8 page. The default uses a 1-based line offset and records the full SHA-256 for files up to 8 MiB. Use page_only for a fast page, or offset_bytes (start at 0, then use next_offset_bytes) for direct byte paging without a write proof.",
-		ReadOnly:    true,
-		Schema:      Schema(`{"path":{"type":"string"},"offset":{"type":"integer","minimum":1},"limit":{"type":"integer","minimum":1},"page_only":{"type":"boolean"},"offset_bytes":{"type":"integer","minimum":0}}`, "path"),
+		Name: "read",
+		Description: lang.Text("分页读取 UTF-8 文本。默认行号从 1 开始，对不超过 8 MiB 的文件记录完整 SHA-256。可用 page_only 快速读取，或用 offset_bytes 按字节翻页（从 0 开始，之后用 next_offset_bytes），这两种方式均不生成写入证明。",
+			"Read a bounded UTF-8 page. The default uses a 1-based line offset and records the full SHA-256 for files up to 8 MiB. Use page_only for a fast page, or offset_bytes (start at 0, then use next_offset_bytes) for direct byte paging without a write proof."),
+		ReadOnly: true,
+		Schema:   Schema(`{"path":{"type":"string"},"offset":{"type":"integer","minimum":1},"limit":{"type":"integer","minimum":1},"page_only":{"type":"boolean"},"offset_bytes":{"type":"integer","minimum":0}}`, "path"),
 		Handler: func(ctx context.Context, env Env, raw json.RawMessage) (any, error) {
 			args, err := parseReadArgs(raw)
 			if err != nil {
@@ -163,6 +165,7 @@ func (r *Registry) registerRead(versions *FileVersions) {
 					return nil, err
 				}
 			}
+			env.recordFile(source, page.SHA256)
 			return page, nil
 		},
 	})

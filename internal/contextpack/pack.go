@@ -5,6 +5,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/yyZe0122/starscode/v2/internal/promptlang"
 	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
@@ -12,11 +13,11 @@ import (
 const (
 	DefaultToolProtectTokens int64 = 40_000
 	DefaultToolReclaimMin    int64 = 20_000
-	toolClearPlaceholderFmt        = "[cleared tool result: id=%s; full output retained in local history]"
 )
 
 // PackOptions controls deterministic provider-view packing.
 type PackOptions struct {
+	PromptLanguage promptlang.Language
 	// Budget limits the estimated tokens of the packed message list when known.
 	Budget Budget
 	// HistoryStart is the index of the first stored message for counting dropped turns.
@@ -52,7 +53,7 @@ func Pack(messages []providerapi.Message, opt PackOptions) PackResult {
 		opt.ToolReclaimMin = DefaultToolReclaimMin
 	}
 
-	out := RepairToolMessages(messages)
+	out := RepairToolMessagesFor(opt.PromptLanguage, messages)
 	prefix := textPrefix(out)
 	var result PackResult
 
@@ -61,14 +62,14 @@ func Pack(messages []providerapi.Message, opt PackOptions) PackResult {
 		switch out[i].Role {
 		case providerapi.RoleTool:
 			before := out[i].Content
-			out[i].Content = trimRunes(out[i].Content, opt.MaxToolResultRunes)
+			out[i].Content = trimRunes(opt.PromptLanguage, out[i].Content, opt.MaxToolResultRunes)
 			if out[i].Content != before {
 				result.TrimmedBodies++
 			}
 		case providerapi.RoleAssistant:
 			if len(out[i].ToolCalls) == 0 && out[i].Replay == nil {
 				before := out[i].Content
-				out[i].Content = trimRunes(out[i].Content, opt.MaxToolResultRunes)
+				out[i].Content = trimRunes(opt.PromptLanguage, out[i].Content, opt.MaxToolResultRunes)
 				if out[i].Content != before {
 					result.TrimmedBodies++
 				}
@@ -80,7 +81,7 @@ func Pack(messages []providerapi.Message, opt PackOptions) PackResult {
 	if opt.Budget.Known && result.EstimateTokens > opt.Budget.Tokens {
 		budget := opt.Budget.Tokens
 		// L2: clear older tool results if reclaim is worthwhile.
-		result.ClearedTools = clearOldToolResults(prefix, min(opt.ToolProtectTokens, budget/3), min(opt.ToolReclaimMin, budget/4))
+		result.ClearedTools = clearOldToolResults(opt.PromptLanguage, prefix, min(opt.ToolProtectTokens, budget/3), min(opt.ToolReclaimMin, budget/4))
 		if result.ClearedTools > 0 {
 			result.EstimateTokens = EstimateMessages(out)
 		}
@@ -110,7 +111,7 @@ func cloneMessages(in []providerapi.Message) []providerapi.Message {
 	return out
 }
 
-func clearOldToolResults(messages []providerapi.Message, protect, reclaimMin int64) int {
+func clearOldToolResults(lang promptlang.Language, messages []providerapi.Message, protect, reclaimMin int64) int {
 	// Walk newest→oldest tool messages; protect newest protect tokens; clear older if reclaim > reclaimMin.
 	type idxEst struct {
 		i           int
@@ -128,7 +129,7 @@ func clearOldToolResults(messages []providerapi.Message, protect, reclaimMin int
 			id = "?"
 		}
 		cleared := messages[i]
-		cleared.Content = fmt.Sprintf(toolClearPlaceholderFmt, id)
+		cleared.Content = fmt.Sprintf(lang.Text("[已清除工具结果，id=%s，完整输出保留在本地历史中]", "[cleared tool result: id=%s; full output retained in local history]"), id)
 		est := EstimateMessage(messages[i])
 		tools = append(tools, idxEst{i: i, est: est, reclaim: max(0, est-EstimateMessage(cleared)), placeholder: cleared.Content})
 	}
@@ -192,9 +193,7 @@ func dropOldestTurns(messages []providerapi.Message, budget, tokens int64, histo
 	return messages, dropped, tokens
 }
 
-const trimMarkerFmt = "\n...[trimmed %d runes for provider context]...\n"
-
-func trimRunes(content string, maxRunes int) string {
+func trimRunes(lang promptlang.Language, content string, maxRunes int) string {
 	if maxRunes < 16 {
 		maxRunes = 16
 	}
@@ -202,6 +201,7 @@ func trimRunes(content string, maxRunes int) string {
 	if len(runes) <= maxRunes {
 		return content
 	}
+	trimMarkerFmt := lang.Text("\n...[为适应模型上下文已省略 %d 个字符]...\n", "\n...[trimmed %d runes for provider context]...\n")
 	marker := fmt.Sprintf(trimMarkerFmt, len(runes))
 	markerLen := utf8.RuneCountInString(marker)
 	if markerLen >= maxRunes {

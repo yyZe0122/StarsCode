@@ -5,6 +5,8 @@ import (
 	"slices"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/yyZe0122/starscode/v2/internal/promptlang"
 )
 
 const (
@@ -14,9 +16,18 @@ const (
 	RoleWeb     = "web"
 )
 
+// ModelSelectionPrompt is shared by the isolated official model queries.
+func ModelSelectionPrompt(lang promptlang.Language) string {
+	return lang.Text("从给定候选中选择一个模型。只返回要求的 JSON 对象。禁止执行任务或调用工具。",
+		"Select one model from the supplied candidates. Return only the requested JSON object. Never perform the task or invoke tools.")
+}
+
 var rolePattern = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,63}$`)
 
-func ValidRole(role string) bool { return rolePattern.MatchString(role) }
+// Official instances and diagnostic keys keep the original ASCII grammar.
+func ValidMachineID(id string) bool { return rolePattern.MatchString(id) }
+
+func ValidRole(role string) bool { return ValidProfileID(role) }
 
 func BuiltinRole(role string) bool {
 	return role == RoleGeneral || role == RoleExplore || role == RoleWeb
@@ -62,6 +73,7 @@ type Capabilities struct {
 	NeedsApprovalBridge bool
 	CanBeChild          bool
 	HostTasks           bool
+	ContextRecall       bool
 	NativeResume        bool
 	SupportsHandoff     bool
 	ImageInput          bool
@@ -98,6 +110,8 @@ const (
 	PermissionUnsupported SelectionError = "permission_unsupported"
 	ApprovalUnavailable   SelectionError = "approval_unavailable"
 	ResumeUnsupported     SelectionError = "resume_unsupported"
+
+	OfficialPermissionUnavailable SelectionError = "official_permission_unavailable"
 )
 
 type Admission struct {

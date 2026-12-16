@@ -67,9 +67,9 @@ func TestWorkflowTaskSchema(t *testing.T) {
 		Required             []string
 		AdditionalProperties *bool
 		Properties           map[string]struct {
-			Type    string
-			Enum    []string
-			Pattern string
+			Type, Pattern        string
+			MinLength, MaxLength int
+			Enum                 []string
 		}
 	}
 	if err := json.Unmarshal([]byte(WorkflowTaskSchema), &schema); err != nil {
@@ -77,10 +77,15 @@ func TestWorkflowTaskSchema(t *testing.T) {
 	}
 	p := schema.Properties
 	if schema.AdditionalProperties == nil || *schema.AdditionalProperties || !slices.Equal(schema.Required, []string{"action"}) ||
-		len(p) != 8 || !slices.Equal(p["action"].Enum, []string{"state", "seed", "step", "rework", "complete"}) ||
+		len(p) != 9 || p["model"].Type != "string" || !slices.Equal(p["action"].Enum, []string{"state", "seed", "step", "rework", "complete"}) ||
 		p["outputs"].Type != "array" || p["state_seq"].Type != "string" || p["review_seq"].Type != "string" ||
-		p["node_id"].Pattern != rolePattern.String() || p["edge_id"].Pattern != rolePattern.String() ||
 		p["task_id"].Type != "string" || p["after_id"].Type != "string" {
 		t.Fatal("workflow task schema disagrees with the supervisor grammar")
+	}
+	for _, key := range []string{"node_id", "edge_id"} {
+		id := p[key]
+		if id.Type != "string" || id.Pattern != "" || id.MinLength != 1 || id.MaxLength != 64 {
+			t.Fatalf("wrong workflow %s schema: %+v", key, id)
+		}
 	}
 }

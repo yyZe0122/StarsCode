@@ -15,7 +15,7 @@ import (
 )
 
 // Compact returns the entire canonical window, never just its encrypted item.
-func (p *Provider) Compact(ctx context.Context, request providerapi.CompletionRequest, focus string) (*providerapi.Replay, providerapi.Usage, error) {
+func (p *Provider) Compact(ctx context.Context, request providerapi.CompletionRequest, instructions string) (*providerapi.Replay, providerapi.Usage, error) {
 	if request.WriteImage != nil || providerhttp.HasMedia(request.Messages) {
 		return nil, providerapi.Usage{}, errors.New("native compaction cannot include media")
 	}
@@ -28,8 +28,8 @@ func (p *Provider) Compact(ctx context.Context, request providerapi.CompletionRe
 		return nil, providerapi.Usage{}, err
 	}
 	payload := map[string]any{"model": request.Model, "input": body["input"]}
-	if strings.TrimSpace(focus) != "" {
-		payload["instructions"] = "Preserve the user's task and constraints. Compaction focus: " + focus
+	if strings.TrimSpace(instructions) != "" {
+		payload["instructions"] = instructions
 	}
 	raw, err = json.Marshal(payload)
 	if err != nil {

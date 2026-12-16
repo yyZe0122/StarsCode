@@ -308,9 +308,6 @@ func (l *TreeLog) scanFileTrees(ctx context.Context, matchFirst treeMatch, visit
 				continue
 			}
 			last, err := l.fileTreeTime(ctx, id, matchFirst, checkLinks)
-			if checkLinks && errors.Is(err, fs.ErrNotExist) {
-				continue // Removed after enumeration. Missing files within a tree are corruption.
-			}
 			if err := visit(id, last, err); err != nil {
 				return err
 			}

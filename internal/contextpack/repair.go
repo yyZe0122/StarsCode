@@ -4,11 +4,16 @@ import (
 	"encoding/json"
 	"strings"
 
+	"github.com/yyZe0122/starscode/v2/internal/promptlang"
 	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
 // UnknownToolResult records a missing result from an interrupted tool batch.
 func UnknownToolResult(call providerapi.ToolCall) providerapi.Message {
+	return UnknownToolResultFor("", call)
+}
+
+func UnknownToolResultFor(lang promptlang.Language, call providerapi.ToolCall) providerapi.Message {
 	name := strings.TrimSpace(call.Name)
 	if name == "" {
 		name = "unknown"
@@ -17,7 +22,8 @@ func UnknownToolResult(call providerapi.ToolCall) providerapi.Message {
 		"error":  "orphan_tool_call",
 		"status": "outcome_unknown",
 		"tool":   name,
-		"hint":   "Previous run ended before this tool result was recorded; external side effects are unknown. Verify actual state before retrying.",
+		"hint": lang.Text("上次运行在记录此工具结果前已结束。工具是否对外部环境产生影响尚不明确，重试前请核实实际状态。",
+			"Previous run ended before this tool result was recorded; external side effects are unknown. Verify actual state before retrying."),
 	})
 	return providerapi.Message{Role: providerapi.RoleTool, ToolCallID: call.ID, Content: string(body)}
 }
@@ -26,6 +32,10 @@ func UnknownToolResult(call providerapi.ToolCall) providerapi.Message {
 // It drops unmatched results and fills missing results at the batch boundary.
 // Returns a new view without mutating the input messages or tool calls.
 func RepairToolMessages(messages []providerapi.Message) []providerapi.Message {
+	return RepairToolMessagesFor("", messages)
+}
+
+func RepairToolMessagesFor(lang promptlang.Language, messages []providerapi.Message) []providerapi.Message {
 	if len(messages) == 0 {
 		return messages
 	}
@@ -41,7 +51,7 @@ func RepairToolMessages(messages []providerapi.Message) []providerapi.Message {
 				continue
 			}
 			if result.Role == "" {
-				result = UnknownToolResult(call)
+				result = UnknownToolResultFor(lang, call)
 			}
 			out = append(out, result)
 			delete(results, id)

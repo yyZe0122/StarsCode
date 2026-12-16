@@ -8,6 +8,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/yyZe0122/starscode/v2/internal/promptlang"
 	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
@@ -19,6 +20,10 @@ const GenerateImageSchema = `{"type":"object","required":["prompt"],"additionalP
 
 const ImageGenerated = "Image staged privately. Preview requires successful completion of this turn."
 const ImageGenerationFailed SelectionError = "image_generation_failed"
+
+func ImageGeneratedText(lang promptlang.Language) string {
+	return lang.Text("图片已私下暂存，本轮成功完成后方可预览。", ImageGenerated)
+}
 
 type ImageArguments struct {
 	Prompt        string
@@ -54,7 +59,7 @@ func ParseImageArguments(raw json.RawMessage) (ImageArguments, error) {
 // Official backends admit only turns without a logical step limit.
 type ImageGenerator func(ctx context.Context, args ImageArguments, claim func(context.Context) error) (providerapi.Usage, error)
 
-func (generate ImageGenerator) Hosted(ctx context.Context, args ImageArguments, deadline time.Time) TaskResult {
+func (generate ImageGenerator) Hosted(ctx context.Context, args ImageArguments, deadline time.Time, lang promptlang.Language) TaskResult {
 	if generate == nil {
 		return TaskResult{Err: PermissionUnsupported}
 	}
@@ -63,5 +68,5 @@ func (generate ImageGenerator) Hosted(ctx context.Context, args ImageArguments, 
 	if _, err := generate(ctx, args, nil); err != nil {
 		return TaskResult{Err: err}
 	}
-	return TaskResult{Text: ImageGenerated}
+	return TaskResult{Text: ImageGeneratedText(lang)}
 }

@@ -13,7 +13,12 @@ func TestProfileRef(t *testing.T) {
 	if err != nil || json.Unmarshal(raw, &got) != nil || got != ref || !got.Valid() {
 		t.Fatalf("reference round trip: %+v, %v", got, err)
 	}
-	for _, id := range []string{"", "A", "0x", "../x", "a/b", "x\n", ref.ProfileID + "a"} {
+	for _, id := range []string{"A", "0x", "../x", "a/b", "主代理", " 設計 / 🪐 ", strings.Repeat("🪐", 64)} {
+		if !ValidProfileID(id) || ValidMachineID(id) {
+			t.Errorf("expected user-defined but not machine ID %q", id)
+		}
+	}
+	for _, id := range []string{"", " \u3000", "\xff", "x\n", ref.ProfileID + "a", strings.Repeat("🪐", 65)} {
 		if ValidProfileID(id) {
 			t.Errorf("accepted profile_id %q", id)
 		}

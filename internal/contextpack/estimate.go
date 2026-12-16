@@ -7,6 +7,7 @@ import (
 	"strings"
 	"unicode"
 
+	"github.com/yyZe0122/starscode/v2/internal/promptlang"
 	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
@@ -102,14 +103,31 @@ func EstimateTools(tools []providerapi.ToolDefinition) int64 {
 	return EstimateText(string(raw))
 }
 
+// RoleLabel formats prose only. Wire roles and tool names stay unchanged.
+func RoleLabel(lang promptlang.Language, role providerapi.Role) string {
+	if lang == promptlang.ZH {
+		switch role {
+		case providerapi.RoleUser:
+			return "用户："
+		case providerapi.RoleAssistant:
+			return "助手："
+		case providerapi.RoleTool:
+			return "工具："
+		case providerapi.RoleSystem:
+			return "系统："
+		}
+	}
+	return string(role) + ": "
+}
+
 // ExtractiveSummary builds a non-LLM summary from head messages (fallback).
 // Lines are selected newest-first so recent paths/errors survive a tight rune budget,
 // then emitted oldest-first for readable chronology.
-func ExtractiveSummary(head []providerapi.Message, maxRunes int) string {
+func ExtractiveSummary(lang promptlang.Language, head []providerapi.Message, maxRunes int) string {
 	if maxRunes < 256 {
 		maxRunes = 256
 	}
-	const preface = "Session context summary (local extractive; prior turns compacted):\n"
+	preface := lang.Text("会话上下文摘要（本地摘录，之前的对话已压缩）：\n", "Session context summary (local extractive; prior turns compacted):\n")
 	budget := maxRunes - len([]rune(preface))
 	if budget < 64 {
 		budget = 64
@@ -118,13 +136,13 @@ func ExtractiveSummary(head []providerapi.Message, maxRunes int) string {
 	used := 0
 	for i := len(head) - 1; i >= 0; i-- {
 		msg := head[i]
-		text := string(msg.Role) + ": " + truncateRunes(msg.Content, 240)
+		text := RoleLabel(lang, msg.Role) + extractiveExcerpt(msg.Content)
 		if msg.Role == providerapi.RoleAssistant && len(msg.ToolCalls) > 0 {
 			names := make([]string, 0, len(msg.ToolCalls))
 			for _, tc := range msg.ToolCalls {
 				names = append(names, tc.Name)
 			}
-			text += " tools=" + strings.Join(names, ",")
+			text += lang.Text(" 工具：", " tools=") + strings.Join(names, ",")
 		}
 		need := len([]rune(text)) + 1
 		if used+need > budget && len(selected) > 0 {
@@ -147,6 +165,10 @@ func ExtractiveSummary(head []providerapi.Message, maxRunes int) string {
 		b.WriteByte('\n')
 	}
 	return truncateRunes(b.String(), maxRunes)
+}
+
+func extractiveExcerpt(text string) string {
+	return truncateRunes(text, 240)
 }
 
 func truncateRunes(s string, max int) string {

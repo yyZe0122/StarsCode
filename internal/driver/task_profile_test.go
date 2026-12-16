@@ -15,16 +15,16 @@ func TestTaskProfileRef(t *testing.T) {
 	want := ProfileRef{Scope: WorkspaceScope, ProfileID: "review_v2", Revision: strings.Repeat("0f", 32)}
 	raw, _ := json.Marshal(want)
 	ref := string(raw)
-	args, err := ParseTaskArguments([]byte(`{"prompt":" inspect ","independent":true,"profile_ref":` + ref + `}`))
+	args, err := ParseTaskArguments([]byte(`{"prompt":" inspect ","independent":true,"profile_ref":` + ref + `,"model":"work/vendor/model"}`))
 	if err != nil || args.Prompt != " inspect " || !args.Independent || args.ProfileRef == nil ||
-		*args.ProfileRef != want || args.Spec() != (NodeSpec{ProfileRef: args.ProfileRef}) {
+		*args.ProfileRef != want || args.Spec() != (NodeSpec{ProfileRef: args.ProfileRef, Selection: Selection{Model: "work/vendor/model"}}) {
 		t.Fatalf("changed profile arguments: %+v, %v", args, err)
 	}
 	project := strings.Replace(ref, "workspace", "project", 1)
 	if _, err := ParseTaskArguments([]byte(`{"prompt":"inspect","profile_ref":` + project + `}`)); err != PermissionUnsupported {
 		t.Fatalf("project profile accepted: %v", err)
 	}
-	for _, extra := range []string{`"task_id":"old"`, `"kind":"explore"`, `"model":"work/vendor/model"`, `"effort":"high"`, `"worktree":false`} {
+	for _, extra := range []string{`"task_id":"old"`, `"kind":"explore"`, `"model":"alias"`, `"effort":"high"`, `"worktree":false`} {
 		if _, err := ParseTaskArguments([]byte(`{"prompt":"inspect","profile_ref":` + ref + `,` + extra + `}`)); err == nil {
 			t.Errorf("profile with %s accepted", extra)
 		}
@@ -32,7 +32,7 @@ func TestTaskProfileRef(t *testing.T) {
 	for _, value := range []string{
 		`null`, `[]`, `{}`, ref + `,"\u0070rofile_ref":` + ref,
 		strings.Replace(ref, "workspace", "other", 1),
-		strings.Replace(ref, "review_v2", "../review", 1),
+		strings.Replace(ref, "review_v2", `../review\u0000`, 1),
 		strings.Replace(ref, want.Revision, "absent", 1),
 		strings.Replace(ref, `"scope":`, `"scope":"global","\u0073cope":`, 1),
 		strings.Replace(ref, `"scope":`, `"initial_prompt":"secret","scope":`, 1),
@@ -40,6 +40,14 @@ func TestTaskProfileRef(t *testing.T) {
 		got, err := ParseTaskArguments([]byte(`{"prompt":"inspect","profile_ref":` + value + `}`))
 		if err != InvalidSelection || got != (TaskArguments{}) {
 			t.Errorf("invalid profile_ref %s returned %+v, %v", value, got, err)
+		}
+	}
+	for _, id := range []string{"../review", " 設計 / 🪐 ", strings.Repeat("星", 64)} {
+		value := strings.Replace(ref, "review_v2", id, 1)
+		got, err := ParseTaskArguments([]byte(`{"prompt":"inspect","profile_ref":` + value + `}`))
+		want.ProfileID = id
+		if err != nil || got.ProfileRef == nil || *got.ProfileRef != want {
+			t.Errorf("profile_ref %s returned %+v, %v", value, got, err)
 		}
 	}
 }
@@ -109,8 +117,9 @@ func TestTaskProfileRefSchema(t *testing.T) {
 		Required             []string
 		AdditionalProperties *bool
 		Properties           map[string]struct {
-			Type, Pattern string
-			Enum          []Scope
+			Type, Pattern        string
+			MinLength, MaxLength int
+			Enum                 []Scope
 		}
 	}
 	if err := json.Unmarshal([]byte(TaskProfileRefSchema), &schema); err != nil {
@@ -120,7 +129,8 @@ func TestTaskProfileRefSchema(t *testing.T) {
 	if schema.Type != "object" || schema.AdditionalProperties == nil || *schema.AdditionalProperties || len(p) != 3 ||
 		!slices.Equal(schema.Required, []string{"scope", "profile_id", "revision"}) ||
 		p["scope"].Type != "string" || !slices.Equal(p["scope"].Enum, []Scope{GlobalScope, WorkspaceScope}) ||
-		p["profile_id"].Type != "string" || p["profile_id"].Pattern != rolePattern.String() ||
+		p["profile_id"].Type != "string" || p["profile_id"].Pattern != "" ||
+		p["profile_id"].MinLength != 1 || p["profile_id"].MaxLength != 64 ||
 		p["revision"].Type != "string" || p["revision"].Pattern != profileRevision.String() {
 		t.Fatalf("task profile_ref schema disagrees with ProfileRef: %+v", schema)
 	}

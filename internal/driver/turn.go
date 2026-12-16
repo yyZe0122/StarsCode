@@ -4,6 +4,7 @@ import (
 	"context"
 	"time"
 
+	"github.com/yyZe0122/starscode/v2/internal/promptlang"
 	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
@@ -15,6 +16,14 @@ type Event struct {
 	Tool    string             `json:"tool,omitempty"`
 	Usage   *providerapi.Usage `json:"usage,omitempty"`
 	State   TaskTerminal       `json:"state,omitempty"`
+	// Only the live host sees this settlement. The event and its replay
+	// never carry the proof or the original tool result through this field.
+	ToolEvidence *ToolEvidence `json:"-"`
+}
+
+type ToolEvidence struct {
+	Kind, State, Path, SHA256, Reason string
+	ExitCode                          *int
 }
 
 const ModelFallback = "model_fallback"
@@ -22,7 +31,7 @@ const ModelFallback = "model_fallback"
 // IsModelFallback recognizes only the public scope marker, never a provider message.
 func (e Event) IsModelFallback() bool {
 	return e.Type == ModelFallback && (e.Text == "session" || e.Text == "local") &&
-		e.Purpose == "" && e.Tool == "" && e.Usage == nil && e.State == ""
+		e.Purpose == "" && e.Tool == "" && e.Usage == nil && e.State == "" && e.ToolEvidence == nil
 }
 
 type TurnRequest struct {
@@ -30,8 +39,31 @@ type TurnRequest struct {
 	Input     string
 }
 
+// A claim is durable before the driver sees its text. Once claimed it must
+// be settled exactly once, even if the transport disappears.
+type SteerOutcome string
+
+const (
+	SteerApplied  SteerOutcome = "applied"
+	SteerDeferred SteerOutcome = "deferred" // definitely not delivered
+	SteerUnknown  SteerOutcome = "unknown"
+)
+
+type Steer struct {
+	Text   string
+	Settle func(SteerOutcome) error
+}
+type Steering struct {
+	Ready <-chan struct{}
+	Claim func() (*Steer, error)
+}
+
 type TurnOptions struct {
-	Emit func(Event)
+	PromptLanguage promptlang.Language
+
+	Steering *Steering
+	Steered  bool // Already accepted literal follow-up, never a slash command.
+	Emit     func(Event)
 	// Candidate is set only for a new node's initial candidate attempts.
 	// Native disables replay for the entire attempt, including after tools.
 	Candidate bool
@@ -47,6 +79,7 @@ type TurnOptions struct {
 	WriteImage func(context.Context, []byte) (providerapi.MediaRef, error)
 	// GenerateImage is an optional tool for the current ordinary root only.
 	GenerateImage ImageGenerator
+	RecallContext RecallContext
 	// Approve returns the decision for the operation that made this request.
 	Approve func(context.Context, ApprovalRequest) (ApprovalDecision, error)
 	// Ask returns the response to this invocation's question.
@@ -57,7 +90,10 @@ type TurnOptions struct {
 	TaskRules      *RuleBundle // Final Native child rules from the host, including an explicit empty bundle.
 	TaskStarted    func(RuleSummary) (RuleReceipt, error)
 	Handoff        *Handoff
+	ResolveImport  ResolveImport // New Native root only, mutually exclusive with Handoff.
 	HandoffApplied HandoffReceipt
+	CommitProgress func(ResumePoint) error
+	ChildFinal     func(string) // Complete terminal answer, independent of streamed text.
 }
 
 type ApprovalRequest struct {
@@ -90,20 +126,27 @@ type Driver interface {
 }
 
 type TurnSpec struct {
+	PromptLanguage       promptlang.Language
+	RegistrationLanguage promptlang.Language // Frozen when an official thread registered its tools.
+
 	Workspace    string
 	Selection    Selection
 	ModelID      string // provider wire ID, independent of Selection.Model
 	CompactModel string // admitted Native summary recipient, as a full model reference
+	// RequireApproval includes any narrower limit inherited from the parent.
+	RequireApproval bool
 	// Effort is the resolved per-call choice. nil inherits the current
 	// preference. A pointer to "" freezes omission of the wire parameter.
-	Effort         *string
-	Rules          RuleBundle
-	PriorUsage     providerapi.Usage // committed usage of the bound thread before a resume
-	HostTools                        // frozen registration on an official resume
-	Child          bool
-	WorkflowPlanet bool
-	WorkflowStar   bool          // host-selected task schema for the workflow root
-	Directory      TaskDirectory // current invocation only, before official Open or Resume
+	Effort           *string
+	Rules            RuleBundle
+	PriorUsage       providerapi.Usage // committed usage of the bound thread before a resume
+	ResumeHandoff    *ResumePoint      // Only a handoff to an existing root.
+	PriorToolsSHA256 string            // Frozen Codex registration evidence for ordinary continuation.
+	HostTools                          // frozen registration on this backend reference
+	Child            bool
+	WorkflowPlanet   bool
+	WorkflowStar     bool          // host-selected task schema for the workflow root
+	Directory        TaskDirectory // current invocation only, before official Open or Resume
 }
 
 func (s TurnSpec) EffectiveEffort(preference string) string {

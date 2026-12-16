@@ -7,25 +7,30 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"unicode/utf8"
+
+	"github.com/yyZe0122/starscode/v2/internal/driver"
 )
 
 // TreeArtifactRef identifies a private version, independently of the tree's
 // admission inputs. Only Core can authorize a read from a pinned input.
 type TreeArtifactRef struct {
-	TreeID    string
-	NodeID    string
-	AttemptNo int
-	PortID    string
-	SHA256    string
-	Bytes     int
+	TreeID       string
+	NodeID       string
+	AttemptNo    int
+	PortID       string
+	ControlInput bool // Host-only input has no user port.
+	SHA256       string
+	Bytes        int
 }
 
 var errTreeArtifact = fmt.Errorf("%w: missing, unsafe or damaged tree artifact", ErrTreeCorrupt)
 
 func (r TreeArtifactRef) valid() bool {
-	return treeIDPattern.MatchString(r.TreeID) && treeTypePattern.MatchString(r.NodeID) &&
-		r.AttemptNo > 0 && treeTypePattern.MatchString(r.PortID) && treeInputSHA256.MatchString(r.SHA256) &&
+	return treeIDPattern.MatchString(r.TreeID) && driver.ValidProfileID(r.NodeID) &&
+		r.AttemptNo > 0 && (r.ControlInput && r.PortID == "" || !r.ControlInput && driver.ValidProfileID(r.PortID)) &&
+		treeInputSHA256.MatchString(r.SHA256) &&
 		r.Bytes >= 0 && r.Bytes <= MaxTreeInputBytes
 }
 
@@ -33,8 +38,16 @@ func (r TreeArtifactRef) matches(text string) bool {
 	return len(text) == r.Bytes && utf8.ValidString(text) && treeInputDigest([]byte(text)) == r.SHA256
 }
 
+// Escape separators and the private namespace marker in user segments only.
+// Existing literal IDs and the host's control.input keep their exact digest.
+var artifactSegment = strings.NewReplacer("%", "%25", "/", "%2F", ".", "%2E")
+
 func (r TreeArtifactRef) fileName() string {
-	return treeInputDigest(fmt.Appendf(nil, "artifact/%s/%s/%d/%s/%s", r.TreeID, r.NodeID, r.AttemptNo, r.PortID, r.SHA256))
+	port := artifactSegment.Replace(r.PortID)
+	if r.ControlInput {
+		port = "control.input"
+	}
+	return treeInputDigest(fmt.Appendf(nil, "artifact/%s/%s/%d/%s/%s", r.TreeID, artifactSegment.Replace(r.NodeID), r.AttemptNo, port, r.SHA256))
 }
 
 func (l *TreeLog) lockArtifactTree(ctx context.Context, id string) (*memoryTree, error) {

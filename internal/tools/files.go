@@ -17,6 +17,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
+	"github.com/yyZe0122/starscode/v2/internal/driver/evidence"
 )
 
 // Serialize built-in mutations and the registration of read snapshots.
@@ -133,15 +134,18 @@ func renameOrLinkNewFile(source, target string, rename func(string, string) erro
 }
 
 func (r *Registry) files(versions *FileVersions) {
-	const expectedSHA256Schema = `{"type":"string","description":"64 hexadecimal digits from a full file SHA-256"}`
+	lang := r.lang
+	expectedSHA256Schema := `{"type":"string","description":"` + lang.Text("整个文件的 SHA-256，含 64 个十六进制数字", "64 hexadecimal digits from a full file SHA-256") + `"}`
 	for _, name := range []string{"write", "edit"} {
 		properties := `{"path":{"type":"string"},"expected_sha256":` + expectedSHA256Schema + `,"content":{"type":"string"}}`
 		required := []string{"path", "content"}
-		description := "Create a UTF-8 file exclusively, or replace an existing file after reading it in this session or providing expected_sha256."
+		description := lang.Text("以独占方式创建 UTF-8 文件。替换已有文件前，须在本会话中读取文件或提供 expected_sha256。",
+			"Create a UTF-8 file exclusively, or replace an existing file after reading it in this session or providing expected_sha256.")
 		if name == "edit" {
 			properties = `{"path":{"type":"string"},"expected_sha256":` + expectedSHA256Schema + `,"old_text":{"type":"string"},"new_text":{"type":"string"},"all":{"type":"boolean"}}`
 			required = []string{"path", "old_text", "new_text"}
-			description = "Replace exact text after reading the file in this session or providing expected_sha256. Ambiguous matches fail unless all=true."
+			description = lang.Text("在本会话中读取文件或提供 expected_sha256 后，精确替换文本。匹配多处时，只有设置 all=true 才能替换。",
+				"Replace exact text after reading the file in this session or providing expected_sha256. Ambiguous matches fail unless all=true.")
 		}
 		r.Register(Tool{Name: name, Description: description, Schema: Schema(properties, required...), Effects: driver.FileWrite, Handler: func(ctx context.Context, e Env, raw json.RawMessage) (any, error) {
 			var a struct {
@@ -273,8 +277,17 @@ func (r *Registry) files(versions *FileVersions) {
 			if err != nil {
 				return nil, err
 			}
+			e.recordFile(targetPath, hash)
 			return map[string]any{"path": e.displayFilePath(p), "sha256": hash, "diff": changePreview(string(b), a.Content)}, nil
 		}})
+	}
+}
+
+func (e Env) recordFile(path, hash string) {
+	if e.Evidence != nil {
+		if rel := evidence.RelativeFile(e.Workspace, path); rel != "" {
+			e.Evidence.Path, e.Evidence.SHA256 = rel, hash
+		}
 	}
 }
 

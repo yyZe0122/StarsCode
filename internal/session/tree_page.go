@@ -77,6 +77,44 @@ func (l *TreeLog) FirstEvent(ctx context.Context, id string) (TreeEvent, error) 
 	return page[0], nil
 }
 
+// WalkTreePrefix validates an entire fixed prefix as it is consumed. Unlike a
+// seekable replay it does not need a preliminary scan or a line index. The
+// caller must discard its projection on error, including concurrent deletion.
+func (l *TreeLog) WalkTreePrefix(ctx context.Context, id string, head int64, visit func(TreeEvent) error) error {
+	r, err := l.openPageSnapshot(ctx, id)
+	if err != nil {
+		return err
+	}
+	defer r.Close()
+	if head < 1 || head > r.head.Seq {
+		return ErrTreeCorrupt
+	}
+	for r.after < head {
+		rows, err := r.Next(ctx, int(min(head-r.after, treeMaxPageEvents)))
+		if err != nil {
+			return err
+		}
+		for _, row := range rows {
+			if err := visit(row); err != nil {
+				return err
+			}
+		}
+	}
+	if head == r.head.Seq && r.offset != r.head.End {
+		return ErrTreeCorrupt
+	}
+	// An open file or in-memory slice can outlive its entry in the tree log.
+	current, err := l.openPageSnapshot(ctx, id)
+	if err != nil {
+		return err
+	}
+	defer current.Close()
+	if current.head.Seq < head || current.head.Seq == head && current.head.End != r.offset {
+		return ErrTreeCorrupt
+	}
+	return ioContextErr(ctx)
+}
+
 // ReadPage returns up to 64 consecutive rows at or below the fixed head.
 // A zero limit checks the committed boundary for an empty page.
 func (l *TreeLog) ReadPage(ctx context.Context, id string, head, first int64, limit int) ([]TreeEvent, error) {
