@@ -1,0 +1,205 @@
+package tui
+
+import (
+	"slices"
+
+	tea "charm.land/bubbletea/v2"
+	"github.com/yyZe0122/starscode/v2/internal/localipc"
+)
+
+// Keep the submitted question until an authoritative outcome is available.
+// A new preview always gets a new digest. Never replay a start confirmation.
+type coreSharedAttempt struct {
+	turn                localipc.RunParams
+	instance, input     string
+	meta                localipc.HandoffMetadata
+	action, mode, model string
+	localReason         string
+	selection           coreTurnSelection
+	context             localipc.HandoffContext
+}
+
+func contextWithSkips(ctx localipc.HandoffContext, plan *localipc.HandoffPlan) localipc.HandoffContext {
+	ctx.Include, ctx.Exclude = slices.Clone(ctx.Include), slices.Clone(ctx.Exclude)
+	for _, ref := range plan.Skipped {
+		ctx.Include = removeSharedRef(ctx.Include, ref)
+		if !slices.Contains(ctx.Exclude, ref) {
+			ctx.Exclude = append(ctx.Exclude, ref)
+		}
+	}
+	return ctx
+}
+
+func removeSharedRef(list []string, ref string) []string {
+	if i := slices.Index(list, ref); i >= 0 {
+		return slices.Delete(list, i, i+1)
+	}
+	return list
+}
+
+func (m *coreModel) finishSharedStart(w *coreWork) tea.Cmd {
+	a := w.attempt
+	if w.result.err == nil {
+		if a != nil && w.result.started.RunID == m.root.RunID && w.result.started.TreeID == m.root.TreeID &&
+			a.instance == m.client.Negotiated().InstanceID {
+			a.turn = m.turnView().RunParams
+			m.attempt = a
+			if m.root.HandoffState == localipc.HandoffUnconfirmed {
+				return m.refreshHandoffInfo()
+			}
+		}
+		return nil
+	}
+	if !m.client.Negotiated().SupportsSharedContext() || w.turn != m.turnView() || m.hasPanel() ||
+		a != nil && (a.instance != m.client.Negotiated().InstanceID || a.meta.Source.Selection != m.binding.selection) ||
+		!m.readyToWrite() || m.input.Value() != w.input || w.selection != m.selections[m.draftKey] ||
+		w.handoffBase != 0 && w.handoffBase != m.root.HeadSeq {
+		return nil
+	}
+	switch coreErrorCode(w.result.err) {
+	case "context_withdrawn":
+		if a == nil && w.handoffBase == 0 {
+			// Withdrawal is already proven by the tree. Fresh is reserved
+			// for a failed live resume check with an unsent request.
+			return m.openHandoff(w.input, w.selection)
+		}
+	case "handoff_resume_unverified":
+		if a != nil && a.action == "resume" {
+			return m.reprepareHandoff(a, w.input, "handoff_resume_unverified")
+		}
+	case "handoff_context_overflow":
+		if a != nil {
+			return m.reprepareHandoff(a, w.input, "handoff_context_overflow")
+		}
+	}
+	return nil
+}
+
+func (m *coreModel) matchesSharedAttempt(p *coreHandoffInfo) bool {
+	r := p.record
+	if r.BaseSeq != m.root.StartSeq-1 || r.State != m.root.HandoffState || r.Effective.Selection != m.root.Selection ||
+		r.State == localipc.HandoffApplied && (r.Effective.Seq <= m.root.StartSeq || r.Effective.Seq > m.root.HeadSeq) ||
+		r.State == localipc.HandoffUnconfirmed && p.head != m.root.HeadSeq ||
+		r.Import != nil && m.root.EffortLocked != nil && *m.root.EffortLocked {
+		return false
+	}
+	if m.binding.runID == p.turn.RunID && (m.binding.selection != r.Effective.Selection ||
+		m.binding.handoffTarget.BackendRef != "" && m.binding.handoffTarget != r.Target ||
+		m.binding.compacted && (r.Import == nil || r.Import.Result == nil) ||
+		m.binding.confirmation != "" && m.binding.confirmation != r.ConfirmationSHA256) {
+		return false
+	}
+	// A sealed product cannot disappear or change on the terminal lookup.
+	if product := m.handoffOutcomes[p.turn.RunParams].product; product != nil &&
+		(r.Import == nil || r.Import.Result == nil || *product != *r.Import.Result) {
+		return false
+	}
+	a := m.attempt
+	if a == nil || a.turn != p.turn.RunParams {
+		return true
+	}
+	// A newly opened target gets its backend reference only after confirmation.
+	actual := r.HandoffMetadata
+	if a.meta.Target.BackendRef == "" {
+		actual.Target.BackendRef = ""
+	}
+	return a.instance == p.instance && a.meta == actual && (a.action == "replace") == (r.Import != nil) &&
+		(r.Import == nil || a.mode == r.Import.Mode && a.model == r.Import.Model &&
+			(a.mode != "local" || r.Import.Result == nil || r.Import.Result.Reason == a.localReason)) &&
+		(r.Reason != "handoff_resume_unverified" || a.action == "resume")
+}
+
+const importIncomplete = "import_incomplete"
+
+func unsentHandoff(reason string) bool {
+	return reason == "handoff_resume_unverified" || reason == "handoff_context_overflow" || reason == importIncomplete
+}
+
+func (m *coreModel) checkSharedReceipt(p *coreHandoffInfo) {
+	r := p.record
+	if !m.client.Negotiated().SupportsSharedContext() || r.State != localipc.HandoffUnconfirmed ||
+		p.head != m.root.HeadSeq || !m.handoffBoundary() || m.root.HandoffState != r.State ||
+		m.root.State != "failed" && m.root.State != "cancelled" || r.Source != r.Effective || r.Source.Selection != m.binding.selection {
+		return
+	}
+	a := m.attempt
+	original := a != nil && a.turn == p.turn.RunParams && a.meta.ConfirmationSHA256 == r.ConfirmationSHA256 && a.instance == p.instance
+	reason := r.Reason
+	if reason == "" {
+		reason = "handoff_delivery_unconfirmed"
+		if original && r.Import != nil && r.Import.Result == nil {
+			reason = importIncomplete
+		}
+	}
+	outcome := m.handoffOutcomes[p.turn.RunParams]
+	if outcome.reason == "" {
+		outcome.reason = reason
+		m.handoffOutcomes[p.turn.RunParams] = outcome
+	}
+	if outcome.reason != reason || !unsentHandoff(reason) {
+		outcome.reason = "handoff_delivery_unconfirmed"
+		m.handoffOutcomes[p.turn.RunParams] = outcome
+		p.notice = "投递未知，请核实原回执，勿重发或改投"
+		return
+	}
+	if !original {
+		return
+	}
+	if m.input.Value() == "" && m.selections[m.draftKey] == (coreTurnSelection{}) {
+		m.input.SetValue(a.input)
+		m.input.CursorEnd()
+		m.saveSelection(m.draftKey, a.selection)
+		p.notice = "未投递，已恢复原问题与目标"
+	} else if m.input.Value() != a.input || m.selections[m.draftKey] != a.selection {
+		p.notice = "未投递，已保留较新的草稿和选择。清空后重开详情可恢复原问题"
+	}
+	if p == m.importInfo {
+		m.notice = p.notice
+	}
+}
+
+func (m *coreModel) canRetryHandoff(p *coreHandoffInfo) bool {
+	a := m.attempt
+	return a != nil && p.record != nil && p == m.handoffInfo &&
+		a.turn == p.turn.RunParams && p.turn == m.turnView() && p.head == m.root.HeadSeq &&
+		a.instance == p.instance && a.instance == m.client.Negotiated().InstanceID &&
+		p.record.State == localipc.HandoffUnconfirmed && m.matchesSharedAttempt(p) && unsentHandoff(m.handoffOutcomes[a.turn].reason) &&
+		m.root.HandoffState == p.record.State && m.handoffBoundary() && m.readyToWrite() &&
+		a.input == m.input.Value() && a.selection == m.selections[m.draftKey] && m.client.Negotiated().SupportsSharedContext()
+}
+
+func (m *coreModel) retryHandoff(p *coreHandoffInfo) tea.Cmd {
+	if !m.canRetryHandoff(p) {
+		return nil
+	}
+	a := m.attempt
+	return m.reprepareHandoff(a, a.input, m.handoffOutcomes[a.turn].reason)
+}
+
+func (m *coreModel) reprepareHandoff(a *coreSharedAttempt, input, reason string) tea.Cmd {
+	choices := a.context
+	// A failed replacement retains the live check that authorized fresh.
+	// Withdrawal and ordinary budget failures do not create that authority.
+	if reason == "handoff_resume_unverified" {
+		choices.Fresh = true
+	}
+	return m.prepareSwitch(input, a.selection, &choices)
+}
+
+func sharedReason(code string) string {
+	switch code {
+	case "context_withdrawn":
+		return "原线程已收到撤回资料，无法抹去外部副本"
+	case "resume_unsupported":
+		return "该后端不支持核实原线程末轮"
+	case "resume_point_missing":
+		return "缺少可靠的原线程末轮记录"
+	case "handoff_resume_unverified":
+		return "无法核实原线程，可能已改动、回退或无法找到"
+	case "handoff_context_overflow":
+		return "窗口不足，请减少资料或缩短问题"
+	case "handoff_delivery_unconfirmed":
+		return "投递未知，勿重复发送或改投"
+	}
+	return ""
+}

@@ -7,6 +7,7 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
+	"github.com/yyZe0122/starscode/v2/internal/localipc"
 )
 
 var muted = lipgloss.NewStyle().Foreground(lipgloss.Color("8"))
@@ -23,6 +24,7 @@ const (
 )
 
 func (m *coreModel) setPanel(mode corePanelMode) {
+	m.stopShared()
 	m.stopSessions()
 	m.modelPicker = nil
 	if m.handoff != nil {
@@ -53,7 +55,7 @@ func (m *coreModel) togglePanel(mode corePanelMode) {
 }
 
 func (m *coreModel) hasPanel() bool {
-	return m.panel != "" || m.sessions != nil || m.modelPicker != nil || m.handoff != nil || m.handoffInfo != nil || m.panelMode != coreNoPanel
+	return m.panel != "" || m.sessions != nil || m.modelPicker != nil || m.handoff != nil || m.handoffInfo != nil || m.shared != nil || m.panelMode != coreNoPanel
 }
 
 func (m *coreModel) closePanel() bool {
@@ -69,6 +71,9 @@ func (m *coreModel) closePanel() bool {
 }
 
 func (m *coreModel) panelText() string {
+	if p := m.shared; p != nil {
+		return m.pagedPanel(m.sharedRows(p), p.scroll, m.sharedActions(p))
+	}
 	if p := m.handoff; p != nil {
 		return m.pagedPanel(m.handoffRows(p), p.scroll, m.handoffActions(p))
 	}
@@ -159,11 +164,20 @@ func (m *coreModel) selectionText() string {
 	current := "当前 · Core 默认"
 	if source.Driver != "" {
 		current = strings.Join([]string{"当前", source.Driver, source.Model, source.Mode}, " · ")
+		if source.Role != "" {
+			current += " · 职责「" + source.Role + "」"
+		}
 	}
 	if label := coreHandoffLabel(m.binding.handoffState); label != "" {
 		current += " · " + label
 	}
 	lines := []string{current}
+	if m.binding.handoffState != "" && m.client.Negotiated().SupportsSharedContext() {
+		turn := localipc.RunParams{TreeID: m.root.TreeID, RunID: m.binding.runID}
+		if text := m.handoffOutcomes[turn].summary; text != "" {
+			lines = append(lines, text)
+		}
+	}
 	next := m.selections[m.draftKey]
 	if next != (coreTurnSelection{}) {
 		fields := []string{"下一轮"}
@@ -176,6 +190,9 @@ func (m *coreModel) selectionText() string {
 		}
 		if next.mode != nil {
 			fields = append(fields, string(*next.mode))
+		}
+		if next.role != nil {
+			fields = append(fields, "职责「"+*next.role+"」")
 		}
 		if next.needsHandoff(source) {
 			fields = append(fields, "需交接确认")
@@ -233,6 +250,9 @@ func (m *coreModel) View() tea.View {
 	}
 	if id := m.root.RunID; id != "" {
 		footer = append(footer, "轮次 "+id[:min(8, len(id))], "F7 交接详情")
+		if m.client.Negotiated().SupportsSharedContext() {
+			footer = append(footer, "F8 共享资料")
+		}
 	}
 	before := m.viewportView() + "\n"
 	if panel := m.panelText(); panel != "" {
@@ -254,6 +274,8 @@ func (m *coreModel) View() tea.View {
 
 func (m *coreModel) keyHints() string {
 	switch {
+	case m.shared != nil:
+		return m.sharedHints(m.shared)
 	case m.handoff != nil:
 		if m.handoff.stop != nil || m.handoff.stale {
 			return "Esc 放弃"
@@ -266,6 +288,9 @@ func (m *coreModel) keyHints() string {
 		}
 		return "←→ 选择 · Enter 执行 · e 编辑 · PgUp/PgDn 滚动 · Esc 放弃"
 	case m.handoffInfo != nil:
+		if m.canRetryHandoff(m.handoffInfo) {
+			return "n 重新预览 · PgUp/PgDn 滚动 · Esc/F7 收起"
+		}
 		return "PgUp/PgDn 滚动 · Esc/F7 收起"
 	case m.panelMode == coreInteractionPanel:
 		return m.interactionHints()

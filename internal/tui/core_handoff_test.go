@@ -128,7 +128,7 @@ func TestCoreTUIHandoffPreparationBoundary(t *testing.T) {
 			if tc.handoff {
 				result := tuiHandoffResult(root, tc.to, tc.model, "draft")
 				m.Update(w.prepare(t, result, nil, nil))
-				tuiViewContains(t, m, "来源 "+tc.from+" · "+tc.bound, "→ "+tc.to+" · "+tc.model, "请求 agent", "生效 agent", "base_seq 3", "5 / 8192", "› 放弃")
+				tuiViewContains(t, m, "来源 "+tc.from+" · "+tc.bound, "→ "+tc.to+" · "+tc.model, "请求 agent", "生效 agent", "base_seq 3", "5 / 5242880", "› 放弃")
 				if _, cmd := m.Update(tea.KeyPressMsg{Code: tea.KeyEnter, IsRepeat: true}); cmd != nil || m.handoff == nil {
 					t.Fatal("repeated Enter consumed the preview")
 				}
@@ -256,14 +256,14 @@ func TestCoreTUIHandoffEditsExactBytesAndDiscards(t *testing.T) {
 	space := driver.MaxHandoffBytes - len(prefix) - len(suffix)
 	body := prefix + strings.Repeat("译", space/3) + strings.Repeat("x", space%3) + suffix
 	m.Update(tea.PasteMsg{Content: body + "!"})
-	if tuiPress(m, tea.KeyEnter) != nil || len(m.handoff.editor.text) != 8193 {
-		t.Fatal("8193 bytes escaped the editor")
+	if tuiPress(m, tea.KeyEnter) != nil || len(m.handoff.editor.text) != driver.MaxHandoffBytes+1 {
+		t.Fatal("oversize body escaped the editor")
 	}
-	tuiViewContains(t, m, "8193 / 8192", "invalid_handoff")
+	tuiViewContains(t, m, "5242881 / 5242880", "invalid_handoff")
 	tuiPress(m, tea.KeyBackspace)
 	exact := tuiHandoffResult(root, "codex", "desk/one", body)
 	m.Update(w.prepare(t, exact, new("agent"), &body))
-	tuiViewContains(t, m, "/summary", "8192 / 8192")
+	tuiViewContains(t, m, "/summary", "5242880 / 5242880")
 	if strings.Contains(m.panelText(), "\x1b") {
 		t.Fatal("the preview left a raw escape")
 	}
@@ -440,7 +440,7 @@ func TestCoreTUIHandoffEvictionReloadsEffectiveBinding(t *testing.T) {
 	stream := tuiReplyRoot(t, m, w.peer, m.Init(), root)
 	sub := tuiRequest(t, w.peer, "subscribe")
 	tuiSend(t, w.peer, localipc.Result{RequestID: sub.RequestID, Value: localipc.SubscribeResult{Mode: "snapshot", HeadSeq: 80}})
-	tuiViewContains(t, m, "当前 · native · fixture/two · agent · 交接待投递")
+	tuiViewContains(t, m, "当前 · native · fixture/two · agent · 职责「general」 · 交接待投递")
 	tuiSend(t, w.peer, localipc.Snapshot{SubscriptionID: sub.RequestID, View: localipc.TreeView{TreeID: tuiTreeA, Seq: 80}})
 	load := tuiStep(t, m, stream)
 	if m.root.HeadSeq != 4 || m.binding.handoffState != localipc.HandoffPending {
@@ -450,5 +450,5 @@ func TestCoreTUIHandoffEvictionReloadsEffectiveBinding(t *testing.T) {
 	root.HandoffState = localipc.HandoffApplied
 	tuiReplyRoot(t, m, w.peer, load, root)
 	tuiSubscribe(t, w.peer, tuiTreeA, 80, 80)
-	tuiViewContains(t, m, "事件历史已截断", "当前 · codex · desk/one · agent · 交接已生效", "cancelled")
+	tuiViewContains(t, m, "事件历史已截断", "当前 · codex · desk/one · agent · 职责「general」 · 交接已生效", "cancelled")
 }

@@ -13,6 +13,7 @@ import (
 type coreTurnSelection struct {
 	model *coreModelTarget
 	mode  *driver.Mode
+	role  *string
 }
 
 type coreModelTarget struct {
@@ -57,6 +58,9 @@ func (m *coreModel) consumeSelection(w *coreWork) {
 	}
 	if selection.mode == w.selection.mode {
 		selection.mode = nil
+	}
+	if selection.role == w.selection.role {
+		selection.role = nil
 	}
 	m.saveSelection(w.draftKey, selection)
 }

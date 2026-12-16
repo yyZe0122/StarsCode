@@ -62,8 +62,8 @@ func homeDir() (string, error) {
 
 const usage = `starscode — local coding agent
 
-  starscode [tui] [--mode agent|plan] [--model provider/model] [--session ID|--continue|--ephemeral]
-  starscode run [--driver native|codex|claude|acp|antigravity] [--model provider/model] [--mode agent|plan] [--session T|--continue|--ephemeral] [--json] "objective"
+  starscode [tui] [--mode agent|plan] [--model provider/model] [--role NAME] [--session ID|--continue|--ephemeral]
+  starscode run [--driver native|codex|claude|acp|antigravity] [--model provider/model] [--mode agent|plan] [--role NAME] [--session T|--continue|--ephemeral] [--json] "objective"
   starscode attach [--json] T R
   starscode cancel T R
   starscode models [refresh]
@@ -73,6 +73,8 @@ const usage = `starscode — local coding agent
 
 Configuration: $STARSCODE_HOME or ~/.starscode. No daemon is required.
 Agent mode executes tools directly. Plan mode is read-only. Type / in the TUI to browse commands.
+Use --role with general, explore (read-only), or an exact configured name. Use --role=-NAME for a leading dash.
+A session keeps its initial role.
 `
 
 func splitCommand(args []string) (string, []string) {
@@ -169,6 +171,7 @@ type agentRunOptions struct {
 	mode         session.Mode
 	explicitMode bool
 	modelRef     string
+	role         string
 	sessionID    string
 	resume       bool
 	ephemeral    bool
@@ -224,6 +227,27 @@ func parseAgentOptions(command string, args []string, errOut io.Writer) (agentRu
 			return rejectValue(errors.New("model must use provider/model format"))
 		}
 		options.modelRef = value
+		return nil
+	})
+	flags.Func("role", "general, explore or a configured role", func(value string) error {
+		if options.role != "" {
+			return rejectValue(errors.New("--role may only be specified once"))
+		}
+		if !driver.ValidRole(value) {
+			return rejectValue(errors.New("--role requires a valid role name"))
+		}
+		// A separate value must not swallow the next flag. With '=' the
+		// last argument consumed by FlagSet contains the option itself.
+		if strings.HasPrefix(value, "-") {
+			arg := args[len(args)-flags.NArg()-1]
+			if arg != "--role="+value && arg != "-role="+value {
+				return rejectValue(errors.New("use --role=-NAME for a role beginning with a dash"))
+			}
+		}
+		if value == driver.RoleWeb {
+			return rejectValue(errors.New("web is only available to child tasks"))
+		}
+		options.role = value
 		return nil
 	})
 	var explicitSession bool

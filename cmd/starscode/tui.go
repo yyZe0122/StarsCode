@@ -44,7 +44,7 @@ func runTUI(ctx context.Context, args []string, out, errOut io.Writer, isTermina
 	cfg := tui.CoreConfig{
 		ConfigDir: dir, Workspace: cwd, Persistent: !options.ephemeral,
 		Target:       tui.CoreTarget{TreeID: options.sessionID, Continue: options.resume},
-		InitialModel: options.modelRef, Input: os.Stdin, Output: output,
+		InitialModel: options.modelRef, InitialRole: options.role, Input: os.Stdin, Output: output,
 	}
 	if options.explicitMode {
 		cfg.InitialMode = driver.Mode(options.mode)
@@ -73,7 +73,7 @@ func runTUICore(ctx context.Context, cfg tui.CoreConfig, errOut io.Writer, conne
 		OptionalCapabilities: []string{
 			localipc.OfficialLocalAuth, localipc.ProfileModelCandidates,
 			localipc.LatestRoot, localipc.ListRoots, localipc.TurnSelection, localipc.HumanInteractions, localipc.TurnHandoff,
-			localipc.RootHistory, localipc.ModelFallbackNotice,
+			localipc.RootHistory, localipc.TaskHistory, localipc.SharedContext, localipc.ModelFallbackNotice,
 		},
 	}, cfg.Redial)
 	if err != nil {

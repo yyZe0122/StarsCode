@@ -56,6 +56,8 @@ func (m *coreModel) follow() tea.Cmd {
 }
 
 func (m *coreModel) detach() {
+	m.stopImport()
+	m.stopShared()
 	m.stopHistoryQuery()
 	m.stopPaint()
 	m.stopTreeQuery()
@@ -238,6 +240,10 @@ func (m *coreModel) applyStream(msg coreStreamMsg) tea.Cmd {
 			return m.rebuildView()
 		}
 		m.root.HeadSeq = frame.Event.Seq
+		if m.shared != nil {
+			m.stopShared()
+			m.notice = "会话已更新，按 F8 重新读取共享资料"
+		}
 		treeChanged := m.applyTreeAtHead()
 		textOnly = effect == coreEventText && !treeChanged
 	}
@@ -274,7 +280,8 @@ type coreEventData struct {
 	Selection    localipc.HandoffSelection `json:"selection"`
 	Event        driver.Event              `json:"event"`
 	Handoff      *struct {
-		Source struct {
+		ConfirmationSHA256 string `json:"confirmation_sha256"`
+		Source             struct {
 			Selection localipc.HandoffSelection `json:"selection"`
 		} `json:"source"`
 	} `json:"handoff"`
@@ -290,6 +297,11 @@ const (
 
 func (m *coreModel) projectEvent(event localipc.TreeEvent) (coreEventEffect, error) {
 	switch event.Type {
+	case "handoff.compacted":
+		if m.binding.handoffState == localipc.HandoffPending {
+			m.binding.compacted = true
+		}
+		return coreEventOther, nil
 	case "run.started", "run.finished", localipc.CandidateSwitched, "driver.event", "handoff.applied", "task.admitted", "task.state", "task.cancel_requested", "interaction.requested", "interaction.answered":
 	default:
 		return coreEventOther, nil
@@ -305,6 +317,7 @@ func (m *coreModel) projectEvent(event localipc.TreeEvent) (coreEventEffect, err
 		}
 		m.binding = coreRootBinding{runID: row.RunID, selection: row.Selection, running: true}
 		if row.Handoff != nil {
+			m.binding.confirmation = row.Handoff.ConfirmationSHA256
 			m.binding.selection = row.Handoff.Source.Selection
 			m.binding.handoffTarget = row.Selection
 			m.binding.handoffState = localipc.HandoffPending
@@ -474,6 +487,9 @@ func (m *coreModel) finishRun(runID, state, detail string) {
 		m.notice = detail
 	} else if m.root.State == state && detail != "" {
 		m.notice = detail
+	}
+	if m.root.HandoffState == localipc.HandoffUnconfirmed && m.client.Negotiated().SupportsSharedContext() {
+		m.notice = "交接投递未确认，按 F7 核实原回执，请勿重复发送"
 	}
 	if m.root.State == state {
 		m.sealOutput()

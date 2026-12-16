@@ -23,7 +23,7 @@ import (
 )
 
 var tuiOffer = localipc.Hello{Major: 1, Minor: 7, Capabilities: []string{
-	"human_interactions", "latest_root", "list_roots", "model_fallback_notice", "official_local_auth", "profile_model_candidates", "root_history", "root_view", "tree", "turn_handoff", "turn_selection",
+	"human_interactions", "latest_root", "list_roots", "model_fallback_notice", "official_local_auth", "profile_model_candidates", "root_history", "root_view", "shared_context", "task_history", "tree", "turn_handoff", "turn_selection",
 }}
 
 func fixtureTUICommand(ctx context.Context, args []string, errOut io.Writer, connector coreConnector, render coreTUIRun) error {
@@ -201,6 +201,9 @@ func TestTUIHandshakeRequiresOnlyTreeAndRootView(t *testing.T) {
 			t.Chdir(workspace)
 			conn, peer := fixtureTUIPipe(t, ctx)
 			caps := slices.DeleteFunc(slices.Clone(tuiOffer.Capabilities), func(cap string) bool { return cap == tc.missing })
+			if !(localipc.HelloAck{Minor: tc.minor, Capabilities: caps}).SupportsSharedContext() {
+				caps = slices.DeleteFunc(caps, func(cap string) bool { return cap == localipc.SharedContext })
+			}
 			render := func(ctx context.Context, cfg tui.CoreConfig) (tui.CoreExit, error) {
 				if tc.code != "" {
 					return tui.CoreExit{}, errors.New("renderer started after failed negotiation")
@@ -240,12 +243,20 @@ func checkTUIOptionalGate(t *testing.T, ctx context.Context, cfg tui.CoreConfig,
 	c := cfg.Client
 	target := localipc.RunParams{TreeID: fixtureTree, RunID: fixtureRun}
 	var failures []error
+	if !c.Negotiated().SupportsSharedContext() {
+		_, readErr := c.ReadSharedContext(ctx, localipc.ReadSharedContextParams{Workspace: cfg.Workspace, TreeID: fixtureTree, HeadSeq: 1})
+		_, updateErr := c.UpdateSharedContext(ctx, localipc.UpdateSharedContextParams{Workspace: cfg.Workspace, TreeID: fixtureTree, BaseHeadSeq: 1, Ref: "1:1:1", Op: "pin"})
+		failures = append(failures, readErr, updateErr)
+	}
 	switch missing {
 	case localipc.LatestRoot:
 		_, err := c.LatestRoot(ctx, localipc.LatestRootParams{Workspace: cfg.Workspace})
 		failures = append(failures, err)
 	case localipc.ListRoots:
 		_, err := c.ListRoots(ctx, localipc.ListRootsParams{Workspace: cfg.Workspace})
+		failures = append(failures, err)
+	case localipc.TaskHistory:
+		_, err := c.TaskHistory(ctx, localipc.TaskHistoryParams{Workspace: cfg.Workspace, TreeID: fixtureTree, TaskID: fixtureTree, HeadSeq: 1})
 		failures = append(failures, err)
 	case localipc.RootHistory:
 		_, err := c.RootHistory(ctx, localipc.RootHistoryParams{Workspace: cfg.Workspace, TreeID: fixtureTree, HeadSeq: 1})
@@ -375,7 +386,7 @@ func TestTUIEntryAndTakeoverAfterTerminalRestoration(t *testing.T) {
 			go func() { done <- fixtureTUICommand(ctx, tc.args, diagnostics, connector, render) }()
 			ack := localipc.HelloAck{Major: 1, Minor: 7, Capabilities: tuiOffer.Capabilities, InstanceID: fixtureInstance}
 			if tc.reconnect {
-				ack.Capabilities = slices.DeleteFunc(slices.Clone(ack.Capabilities), func(cap string) bool { return cap == localipc.RootHistory })
+				ack.Capabilities = slices.DeleteFunc(slices.Clone(ack.Capabilities), func(cap string) bool { return cap == localipc.RootHistory || cap == localipc.SharedContext })
 			}
 			tuiPeerAck(t, peer, ack)
 			if tc.target.Continue {

@@ -46,7 +46,7 @@ func runTurnCommand(ctx context.Context, command string, args []string, out, err
 		return err
 	}
 	defer connection.close(&resultErr)
-	client, err := openTurnIPC(ctx, connection)
+	client, err := openTurnIPC(ctx, connection, command)
 	if err != nil {
 		return err
 	}
@@ -104,6 +104,9 @@ func startTurn(ctx context.Context, client *coreclient.Client, workspace string,
 	if options.modelRef != "" {
 		params.Model = &options.modelRef
 	}
+	if options.role != "" {
+		params.Role = &options.role
+	}
 	if options.explicitMode {
 		params.Mode = new(string(options.mode))
 	}
@@ -133,6 +136,12 @@ func startTurn(ctx context.Context, client *coreclient.Client, workspace string,
 				err = fmt.Errorf("%w: history is read-only because the connection identity is missing. Start a new session without --session or --continue", err)
 			case "session_connection_changed":
 				err = fmt.Errorf("%w: session paused because the original connection was removed or its endpoint, model or authentication scope changed. Restore it or start a new session. No automatic retry", err)
+			case "resume_unsupported":
+				err = fmt.Errorf("%w: the program cannot resume this session. Existing history is preserved. Start a new session without --session or --continue. No automatic retry", err)
+			case "runtime_directory_error":
+				err = fmt.Errorf("%w: cannot use the local Codex runtime directories. Check their location and permissions", err)
+			case "official_permission_unavailable":
+				err = fmt.Errorf("%w: the official agent could not confirm the requested permissions. Check the connection's permission mode and the official policy", err)
 			}
 		}
 		return target, client, err

@@ -63,7 +63,7 @@ func TestCoreConnectionFirstDialChecksConfigOnlyWhenLaunching(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer closeTestCoreConnection(t, connection)
-		client, err := openTurnIPC(ctx, connection)
+		client, err := openTurnIPC(ctx, connection, "run")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -143,9 +143,12 @@ func TestEphemeralCoreConnectionsStayIsolatedWithPersistentCore(t *testing.T) {
 		if connection.conn.LocalAddr().Network() != "pipe" {
 			t.Fatalf("ephemeral transport = %v, want net.Pipe", connection.conn.LocalAddr())
 		}
-		client, err := openTurnIPC(ctx, connection)
+		client, err := openTurnIPC(ctx, connection, "run")
 		if err != nil {
 			t.Fatal(err)
+		}
+		if !client.Negotiated().SupportsSharedContext() {
+			t.Fatal("run did not negotiate the optional recall grant")
 		}
 		t.Cleanup(func() { _ = client.Close() })
 		target, client, err := startTurn(ctx, client, workspace, agentRunOptions{objective: "isolated"}, io.Discard)

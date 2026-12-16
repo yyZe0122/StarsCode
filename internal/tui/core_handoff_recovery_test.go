@@ -278,7 +278,7 @@ func TestCoreTUIHandoffResumeKeepsAppliedBinding(t *testing.T) {
 	w.applyEvent(t, tuiEvent(t, turn.TreeID, startSeq, "run.started", map[string]any{
 		"run_id": turn.RunID, "selection": prepared.Target, "handoff": prepared.HandoffMetadata,
 	}))
-	tuiViewContains(t, m, "当前 · native · fixture/two · agent · 交接待投递")
+	tuiViewContains(t, m, "当前 · native · fixture/two · agent · 职责「general」 · 交接待投递")
 	stale := tuiRoot(turn.TreeID, turn.RunID, "running", "", startSeq, startSeq)
 	stale.Selection, stale.HandoffState = source.Selection, localipc.HandoffPending
 	load := tuiSelectionSlash(m, "/resume "+turn.TreeID+" "+turn.RunID)
@@ -289,7 +289,7 @@ func TestCoreTUIHandoffResumeKeepsAppliedBinding(t *testing.T) {
 	w.applyEvent(t, tuiEvent(t, turn.TreeID, appliedSeq, "handoff.applied", map[string]any{
 		"run_id": turn.RunID, "task_id": turn.TreeID, "start_seq": startSeq, "backend_ref": prepared.Target.BackendRef, "sha256": prepared.SHA256,
 	}))
-	const footer = "当前 · codex · desk/one · agent · 交接已生效"
+	const footer = "当前 · codex · desk/one · agent · 职责「general」 · 交接已生效"
 	tuiViewContains(t, m, footer)
 	tuiSend(t, w.peer, localipc.Result{RequestID: req.RequestID, Value: localipc.RootViewResult{RootView: stale}})
 	tuiStep(t, m, load)
@@ -646,7 +646,7 @@ func TestCoreTUIHandoffCommittedDeliveryAndColdDetails(t *testing.T) {
 			if delivered {
 				binding, state = "codex · desk/one", localipc.HandoffApplied
 			}
-			want := "当前 · " + binding + " · agent · " + coreHandoffLabel(state)
+			want := "当前 · " + binding + " · agent · 职责「general」 · " + coreHandoffLabel(state)
 			tuiViewContains(t, m, "cancelled", want)
 			cold := open()
 			tuiStep(t, cold, cold.Init())

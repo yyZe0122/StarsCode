@@ -37,6 +37,7 @@ type CoreConfig struct {
 	Target       CoreTarget
 	Redial       coreclient.Redial
 	InitialModel string      // empty leaves the model unset
+	InitialRole  string      // exact name for the initial draft
 	InitialMode  driver.Mode // empty leaves the mode unset
 	Input        io.Reader
 	Output       io.Writer
@@ -116,6 +117,8 @@ type coreRootBinding struct {
 	runID                    string
 	selection, handoffTarget localipc.HandoffSelection
 	handoffState             string
+	confirmation             string
+	compacted                bool
 	running                  bool
 }
 
@@ -153,6 +156,9 @@ type coreModel struct {
 	slashReads  sync.RWMutex
 	handoff     *coreHandoffPanel
 	handoffInfo *coreHandoffInfo
+	importInfo  *coreHandoffInfo
+	shared      *coreSharedPanel
+	attempt     *coreSharedAttempt
 	tasks       coreTaskTree
 	treeSync    coreTreeSync
 	output      coreOutput
@@ -193,6 +199,9 @@ func newCoreModel(ctx context.Context, cfg CoreConfig) *coreModel {
 
 func (m *coreModel) Init() tea.Cmd {
 	next := m.enterView(m.cfg.Target)
+	if role := m.cfg.InitialRole; role != "" {
+		m.saveSelection(m.draftKey, coreTurnSelection{role: &role})
+	}
 	if mode := m.cfg.InitialMode; mode != "" {
 		m.stageMode(mode)
 	}
@@ -245,6 +254,7 @@ func (m *coreModel) enterView(target CoreTarget) tea.Cmd {
 
 func (m *coreModel) resetView(target CoreTarget) {
 	hadHandoff := m.handoff != nil
+	m.attempt = nil
 	m.setPanel(coreNoPanel)
 	m.gen++
 	m.slash = coreSlashState{}
@@ -356,10 +366,18 @@ func (m *coreModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.applyHandoffPrepared(msg)
 	case coreHandoffInfoReply:
 		m.applyHandoffInfo(msg)
+	case coreSharedReply:
+		m.applyShared(msg)
 	case coreSlashReply:
 		m.applySlashCatalog(msg)
 	case tea.PasteMsg:
-		if card := m.currentInteraction(); card != nil {
+		if p := m.shared; p != nil {
+			if p.editor != nil {
+				p.editor.insert(msg.Content)
+				p.notice = ""
+				m.refresh(false)
+			}
+		} else if card := m.currentInteraction(); card != nil {
 			if m.canEditInteraction(card) && card.manuallyFocused() {
 				card.editor.insert(msg.Content)
 				card.notice = ""
@@ -387,7 +405,7 @@ func (m *coreModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			cmd = m.updateChatInput(msg)
 		}
 	}
-	return m, tea.Batch(cmd, m.checkInteraction(), m.updateSlash())
+	return m, tea.Batch(cmd, m.checkInteraction(), m.checkImport(), m.updateSlash())
 }
 
 func (m *coreModel) coreKey(msg tea.KeyPressMsg) tea.Cmd {
@@ -419,10 +437,21 @@ func (m *coreModel) coreKey(msg tea.KeyPressMsg) tea.Cmd {
 		return nil
 	case "f7":
 		return m.openHandoffInfo()
+	case "f8":
+		return m.openShared()
 	case "ctrl+o":
 		m.togglePanel(coreOutputPanel)
 		return nil
 	case "esc":
+		if p := m.shared; p != nil {
+			if p.edit != "" {
+				p.editor, p.edit, p.notice = nil, "", ""
+			} else {
+				m.stopShared()
+			}
+			m.refresh(false)
+			return nil
+		}
 		if m.closePanel() || m.dismissSlash() {
 			return nil
 		}
@@ -442,10 +471,16 @@ func (m *coreModel) coreKey(msg tea.KeyPressMsg) tea.Cmd {
 		m.modelPickerKey(msg)
 		return nil
 	}
+	if p := m.shared; p != nil {
+		return m.sharedKey(p, msg)
+	}
 	if p := m.handoff; p != nil {
 		return m.handoffKey(p, msg)
 	}
 	if p := m.handoffInfo; p != nil {
+		if pressed == "n" {
+			return m.retryHandoff(p)
+		}
 		m.scrollPanel(&p.scroll, pressed, m.handoffInfoRows(p), nil)
 		return nil
 	}
@@ -565,6 +600,29 @@ func (m *coreModel) startTurn(input string) tea.Cmd {
 	}
 	c := m.client
 	selection := m.selections[m.draftKey]
+	if selection.role != nil && m.root.TreeID != "" && *selection.role != m.binding.selection.Role {
+		m.selectionNotice("binding_mismatch · 续轮不能更换职责")
+		return nil
+	}
+	if m.binding.handoffState == localipc.HandoffUnconfirmed && (c.Negotiated().SupportsSharedContext() || m.attempt != nil) {
+		if m.root.RunID != m.binding.runID {
+			m.selectionNotice("最近一轮投递未确认，请打开最新轮次后按 F7 核实")
+			return nil
+		}
+		outcome := m.handoffOutcomes[m.turnView().RunParams]
+		a := m.attempt
+		if !c.Negotiated().SupportsSharedContext() || !unsentHandoff(outcome.reason) ||
+			outcome.reason == importIncomplete && (a == nil || a.turn != m.turnView().RunParams) {
+			return m.openHandoffInfo()
+		}
+		if a != nil && a.turn == m.turnView().RunParams && a.selection == selection {
+			if a.instance != c.Negotiated().InstanceID || a.meta.Source.Selection != m.binding.selection ||
+				(a.context.Fresh || outcome.reason == "handoff_resume_unverified") && a.input != input {
+				return m.openHandoffInfo()
+			}
+			return m.reprepareHandoff(a, input, outcome.reason)
+		}
+	}
 	if selection.needsHandoff(m.binding.selection) {
 		return m.openHandoff(input, selection)
 	}
@@ -575,7 +633,7 @@ func (m *coreModel) startTurn(input string) tea.Cmd {
 		m.selectionNotice("unsupported_command · Core 未启用 turn_selection")
 		return nil
 	}
-	params := localipc.StartTurnParams{Workspace: m.cfg.Workspace, Input: input}
+	params := localipc.StartTurnParams{Workspace: m.cfg.Workspace, Input: input, Role: selection.role}
 	if m.root.TreeID != "" {
 		params.SessionID = new(m.root.TreeID)
 	}
@@ -602,6 +660,7 @@ func (m *coreModel) sendTurn(params localipc.StartTurnParams, selection coreTurn
 	if params.Handoff != nil {
 		work.handoffBase = params.Handoff.BaseSeq
 	}
+	work.turn = m.turnView()
 	cmd := m.begin(work, func(ctx context.Context) coreWorkResult {
 		started, next, err := c.StartTurn(ctx, params)
 		if err == nil && (!coreID.MatchString(started.RunID) || params.SessionID != nil && *params.SessionID != started.TreeID) {
@@ -678,6 +737,8 @@ func (m *coreModel) installRoot(root localipc.RootViewSnapshot, keepOutput bool)
 	m.stopTreeQuery()
 	m.treeSync = coreTreeSync{treeSeq: root.HeadSeq}
 	if !sameRun {
+		m.stopImport()
+		m.attempt = nil
 		if w := m.resumeWork(); w != nil && w.turn == m.turnView() && !m.supportsRootHistory() {
 			// Leave the current run's blocks with the pending exact lookup.
 			w.priorOutput = m.output.blocks

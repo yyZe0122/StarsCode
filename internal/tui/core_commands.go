@@ -23,6 +23,7 @@ const (
 	coreResume
 	coreListSessions
 	coreAnswer
+	coreUpdateShared
 )
 
 // There is one command that can replace the connection at a time. The stream
@@ -37,6 +38,7 @@ type coreWork struct {
 	selection   coreTurnSelection
 	prevRun     string
 	handoffBase int64 // confirmed tree head, zero for an ordinary start
+	attempt     *coreSharedAttempt
 	target      CoreTarget
 	picker      *coreSessionPicker
 	priorOutput []coreOutputBlock // retained by Update until an exact resume completes
@@ -96,6 +98,7 @@ func (m *coreModel) finishWork(w *coreWork) tea.Cmd {
 	if reconnected {
 		m.detach()
 		if r.instanceChanged {
+			m.attempt = nil
 			clear(m.handoffOutcomes)
 			m.stopHandoffInfo()
 			if w.kind == coreResume && w.picker == m.sessions {
@@ -194,6 +197,18 @@ func (m *coreModel) finishWork(w *coreWork) tea.Cmd {
 				}
 				m.acceptStart(r.started, w.prevRun, replayAfter)
 			}
+			infoCmd = m.finishSharedStart(w)
+		case coreUpdateShared:
+			if w.turn == m.turnView() {
+				if r.err == nil {
+					m.notice = "共享资料已更新，按 F8 重新读取"
+				} else {
+					m.writeError(r.err)
+					if coreErrorCode(r.err) == "run_unresolved" {
+						m.notice = "共享资料更改结果未知，请重新打开会话核实，勿重复提交"
+					}
+				}
+			}
 		case coreCancel:
 			if w.turn == m.turnView() && m.root.State == "running" {
 				if r.err == nil {
@@ -244,6 +259,12 @@ func (m *coreModel) restoreRejectedDraft(w *coreWork) {
 		return
 	}
 	switch code {
+	case "handoff_delivery_unconfirmed":
+		if current && !late {
+			m.notice = "交接投递未知，请重新打开会话后按 F7 核实，勿重复发送或改投"
+			m.phase = coreBlocked
+			m.detach()
+		}
 	case "run_unresolved":
 		if late || !current {
 			m.notice = fmt.Sprintf("run_unresolved · 会话 %.8s 的交接结果未知", w.draftKey)
@@ -265,12 +286,30 @@ func (m *coreModel) restoreRejectedDraft(w *coreWork) {
 
 func coreTurnError(err error) string {
 	switch code := coreErrorCode(err); code {
+	case "head_conflict", "invalid_cursor":
+		return "共享资料已更新，请按 F8 重新读取 · " + code
+	case "invalid_shared_context":
+		return "共享资料或选排不可用，请核对权限、排除项和当前版本 · " + code
+	case "handoff_delivery_unconfirmed":
+		return "交接投递未知，按 F7 核实，勿重复发送 · " + code
+	case "handoff_context_overflow":
+		return "交接超出上下文窗口，请减少资料或缩短问题 · " + code
+	case "handoff_resume_unverified":
+		return "无法核实原线程末轮，交接暂停 · " + code
+	case "context_withdrawn":
+		return "原线程含撤回资料，不能继续使用，外部已收到的副本无法抹去 · " + code
 	case "profile_candidates_exhausted":
 		return "角色候选模型已用尽，请检查角色配置和可用额度 · " + code
 	case "session_binding_missing":
 		return "缺少连接身份摘要，历史只读。请用 /new 新建会话 · " + code
 	case "session_connection_changed":
 		return "原连接已删除或地址、模型、认证范围已变，续聊暂停。请恢复原连接或用 /new 新建，不会自动重发 · " + code
+	case string(driver.ResumeUnsupported):
+		return "程序不支持恢复会话，已有历史会保留。可换模型交接或用 /new 新建，不会自动重发 · " + code
+	case "runtime_directory_error":
+		return "无法使用本机 Codex 运行目录，请检查目录和访问权限 · " + code
+	case "official_permission_unavailable":
+		return "官方程序未确认所选权限，请核对连接的权限模式和官方策略 · " + code
 	default:
 		return err.Error()
 	}

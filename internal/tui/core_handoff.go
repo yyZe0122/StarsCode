@@ -2,7 +2,10 @@ package tui
 
 import (
 	"context"
+	"crypto/sha256"
+	"fmt"
 	"slices"
+	"unicode/utf8"
 
 	tea "charm.land/bubbletea/v2"
 	"github.com/yyZe0122/starscode/v2/internal/driver"
@@ -17,8 +20,14 @@ type coreHandoffPanel struct {
 	input     string
 	selection coreTurnSelection
 	params    localipc.PrepareHandoffParams
+	head      int64
+	request   uint64
+	edited    bool
 	stop      context.CancelFunc
 	prepared  *localipc.PrepareHandoffResult
+	rows      []string
+	rowsWidth int
+	rowsReady bool
 	editor    *coreAnswerEditor
 	scroll    int
 	confirm   bool
@@ -27,9 +36,10 @@ type coreHandoffPanel struct {
 }
 
 type coreHandoffPrepared struct {
-	panel  *coreHandoffPanel
-	result localipc.PrepareHandoffResult
-	err    error
+	panel   *coreHandoffPanel
+	request uint64
+	result  localipc.PrepareHandoffResult
+	err     error
 }
 
 func (p *coreHandoffPanel) stopPrepare() {
@@ -46,6 +56,10 @@ func (m *coreModel) handoffBoundary() bool {
 }
 
 func (m *coreModel) openHandoff(input string, selection coreTurnSelection) tea.Cmd {
+	return m.prepareSwitch(input, selection, nil)
+}
+
+func (m *coreModel) prepareSwitch(input string, selection coreTurnSelection, choices *localipc.HandoffContext) tea.Cmd {
 	ack := m.client.Negotiated()
 	switch {
 	case ack.Minor < 1 || !slices.Contains(ack.Capabilities, localipc.TurnSelection):
@@ -56,16 +70,30 @@ func (m *coreModel) openHandoff(input string, selection coreTurnSelection) tea.C
 		m.selectionNotice("run_busy · 当前根轮仍在运行")
 	case !m.handoffBoundary():
 		m.selectionNotice("invalid_handoff · 请在最新根轮结束后准备交接")
+	case len(input) > driver.MaxHandoffInputBytes || !utf8.ValidString(input):
+		m.selectionNotice(fmt.Sprintf("invalid_input · 新问题须为 UTF-8，最多 %d 字节", driver.MaxHandoffInputBytes))
+	case choices != nil && !ack.SupportsSharedContext():
+		m.selectionNotice("unsupported_command · 不支持共享资料，无法新开线程")
 	default:
 		params := localipc.PrepareHandoffParams{
 			Workspace: m.cfg.Workspace, TreeID: m.root.TreeID,
-			Driver: selection.model.targetDriver(m.binding.selection.Driver), Model: selection.model.ref,
+			Driver: m.binding.selection.Driver, Model: m.binding.selection.Model,
+		}
+		if target := selection.model; target != nil {
+			params.Driver, params.Model = target.targetDriver(params.Driver), target.ref
+		}
+		if ack.SupportsSharedContext() {
+			params.Context = &localipc.HandoffContext{InputBytes: len(input), InputSHA256: fmt.Sprintf("%x", sha256.Sum256([]byte(input)))}
+			if choices != nil {
+				params.Context.Fresh = choices.Fresh
+				params.Context.Include, params.Context.Exclude = choices.Include, choices.Exclude
+			}
 		}
 		if selection.mode != nil {
 			params.Mode = new(string(*selection.mode))
 		}
 		m.setPanel(coreNoPanel)
-		p := &coreHandoffPanel{turn: m.turnView(), instance: ack.InstanceID, input: input, selection: selection, params: params}
+		p := &coreHandoffPanel{turn: m.turnView(), instance: ack.InstanceID, input: input, selection: selection, params: params, head: m.root.HeadSeq}
 		m.handoff = p
 		m.notice = ""
 		return m.prepareHandoff(p, nil)
@@ -74,6 +102,11 @@ func (m *coreModel) openHandoff(input string, selection coreTurnSelection) tea.C
 }
 
 func (m *coreModel) prepareHandoff(p *coreHandoffPanel, body *string) tea.Cmd {
+	p.stopPrepare()
+	p.request++
+	request := p.request
+	p.edited = body != nil
+	p.rows = nil
 	p.prepared, p.confirm, p.scroll, p.notice = nil, false, 0, ""
 	ctx, stop := context.WithCancel(m.ctx)
 	p.stop = stop
@@ -83,13 +116,13 @@ func (m *coreModel) prepareHandoff(p *coreHandoffPanel, body *string) tea.Cmd {
 	return func() tea.Msg {
 		defer stop()
 		result, err := c.PrepareHandoff(ctx, params)
-		return coreHandoffPrepared{p, result, err}
+		return coreHandoffPrepared{p, request, result, err}
 	}
 }
 
 func (m *coreModel) applyHandoffPrepared(msg coreHandoffPrepared) {
 	p := msg.panel
-	if p != m.handoff || p.stop == nil {
+	if p != m.handoff || p.stop == nil || msg.request != p.request {
 		return
 	}
 	p.stopPrepare()
@@ -98,12 +131,14 @@ func (m *coreModel) applyHandoffPrepared(msg coreHandoffPrepared) {
 	case msg.err != nil:
 		p.notice = coreTurnError(msg.err)
 	default:
-		_, err := driver.NewHandoff(result.Body)
-		if err != nil || result.Bytes != len(result.Body) || result.ConfirmationSHA256 == "" ||
+		body, err := driver.NewHandoff(result.Body)
+		if err != nil || result.Bytes != len(result.Body) || result.SHA256 != body.SHA256() || !driver.ValidProfileRevision(result.ConfirmationSHA256) ||
 			result.Source.Seq < 1 || result.Source.Seq > result.BaseSeq ||
 			result.Target.Driver != p.params.Driver || result.Target.Model != p.params.Model ||
 			(p.params.Mode != nil && result.Target.RequestedMode != *p.params.Mode) {
 			m.invalidateHandoff("invalid_handoff · Core 返回的交接预览与请求不符")
+		} else if p.params.Context != nil && result.BaseSeq != p.head {
+			m.invalidateHandoff("")
 		} else {
 			p.prepared, p.editor = &result, nil
 		}
@@ -114,7 +149,9 @@ func (m *coreModel) applyHandoffPrepared(msg coreHandoffPrepared) {
 
 func (m *coreModel) invalidateHandoff(reason string) {
 	if p := m.handoff; p != nil && !p.stale {
+		m.stopShared()
 		p.stopPrepare()
+		p.rows = nil
 		p.prepared, p.editor, p.confirm, p.stale, p.scroll = nil, nil, false, true, 0
 		p.notice = coreHandoffStale
 		if reason != "" {
@@ -129,6 +166,7 @@ func (m *coreModel) reconcileHandoff() {
 		case m.binding.running:
 			m.invalidateHandoff("run_busy · 当前根轮已开始")
 		case p.turn != m.turnView() || p.instance != m.client.Negotiated().InstanceID ||
+			p.params.Context != nil && (m.root.HeadSeq != p.head || !m.client.Negotiated().SupportsSharedContext()) ||
 			p.selection != m.selections[m.draftKey] || p.input != m.input.Value() || !m.handoffBoundary():
 			m.invalidateHandoff("")
 		case p.prepared != nil:
@@ -143,7 +181,7 @@ func (m *coreModel) reconcileHandoff() {
 
 func (m *coreModel) handoffReady(p *coreHandoffPanel) bool {
 	// The existing subscription applies the missing prefix when preparation is ahead.
-	return p.prepared != nil && m.root.HeadSeq == p.prepared.BaseSeq && m.readyToWrite()
+	return p == m.handoff && !p.stale && p.prepared != nil && m.root.HeadSeq == p.prepared.BaseSeq && m.readyToWrite()
 }
 
 func (m *coreModel) handoffKey(p *coreHandoffPanel, msg tea.KeyPressMsg) tea.Cmd {
@@ -162,7 +200,7 @@ func (m *coreModel) handoffKey(p *coreHandoffPanel, msg tea.KeyPressMsg) tea.Cmd
 			if _, err := driver.NewHandoff(body); err == nil {
 				return m.prepareHandoff(p, &body)
 			}
-			p.notice = "invalid_handoff · 正文须为非空白 UTF-8，最多 8192 字节"
+			p.notice = fmt.Sprintf("invalid_handoff · 正文须为非空白 UTF-8，最多 %d 字节", driver.MaxHandoffBytes)
 		case "ctrl+u":
 			*p.editor = coreAnswerEditor{}
 			p.notice = ""
@@ -192,6 +230,7 @@ func (m *coreModel) handoffKey(p *coreHandoffPanel, msg tea.KeyPressMsg) tea.Cmd
 		if m.handoffReady(p) {
 			body := p.prepared.Body
 			p.editor = &coreAnswerEditor{text: body, cursor: len(body)}
+			p.rows = nil
 			p.prepared, p.confirm, p.scroll = nil, false, 0
 		}
 	default:
@@ -211,22 +250,39 @@ func (m *coreModel) confirmHandoff(p *coreHandoffPanel) tea.Cmd {
 	request, result := p.params, p.prepared
 	params := localipc.StartTurnParams{
 		Workspace: request.Workspace, SessionID: &request.TreeID, Input: p.input,
-		Driver: &request.Driver, Model: &request.Model, Provider: request.Provider, Mode: request.Mode,
+		Driver: &request.Driver, Model: &request.Model, Provider: request.Provider, Mode: request.Mode, Role: p.selection.role,
 		Handoff: &localipc.HandoffConfirmation{
 			Confirmed: true, BaseSeq: result.BaseSeq, Body: result.Body, ConfirmationSHA256: result.ConfirmationSHA256,
 		},
 	}
+	if plan := result.Plan; plan != nil {
+		params.Handoff.Context = request.Context
+		params.Handoff.Action = plan.Action
+		params.Handoff.ConfirmNew = plan.Action == "replace"
+	}
 	m.setPanel(coreNoPanel)
-	return m.sendTurn(params, p.selection)
+	cmd := m.sendTurn(params, p.selection)
+	if result.Plan != nil {
+		a := &coreSharedAttempt{input: p.input, selection: p.selection, instance: p.instance, meta: result.HandoffMetadata,
+			action: result.Plan.Action, context: contextWithSkips(*request.Context, result.Plan)}
+		if route := result.Plan.Import; route != nil {
+			a.mode, a.model, a.localReason = route.Mode, route.Model, route.Reason
+		}
+		m.work.attempt = a
+	}
+	return cmd
 }
 
 type coreHandoffInfo struct {
-	turn    coreRunView
-	stop    context.CancelFunc
-	loading bool
-	record  *localipc.TurnHandoffRecord
-	notice  string
-	scroll  int
+	turn     coreRunView
+	instance string
+	state    string
+	head     int64
+	stop     context.CancelFunc
+	loading  bool
+	record   *localipc.TurnHandoffRecord
+	notice   string
+	scroll   int
 }
 
 type coreHandoffInfoReply struct {
@@ -261,10 +317,16 @@ func (m *coreModel) refreshHandoffInfo() tea.Cmd {
 
 func (m *coreModel) queryHandoffInfo(turn coreRunView, scroll int) tea.Cmd {
 	m.stopHandoffInfo()
-	ctx, stop := context.WithCancel(m.ctx)
-	p := &coreHandoffInfo{turn: turn, stop: stop, loading: true, notice: "正在读取交接详情", scroll: scroll}
+	p := &coreHandoffInfo{turn: turn, notice: "正在读取交接详情", scroll: scroll}
 	m.handoffInfo = p
 	m.refresh(false)
+	return m.readHandoffInfo(p)
+}
+
+func (m *coreModel) readHandoffInfo(p *coreHandoffInfo) tea.Cmd {
+	ctx, stop := context.WithCancel(m.ctx)
+	p.stop, p.loading = stop, true
+	p.instance, p.head, p.state = m.client.Negotiated().InstanceID, m.root.HeadSeq, m.root.HandoffState
 	c := m.client
 	return func() tea.Msg {
 		defer stop()
@@ -282,7 +344,7 @@ func (m *coreModel) stopHandoffInfo() {
 
 func (m *coreModel) applyHandoffInfo(msg coreHandoffInfoReply) {
 	p := msg.panel
-	if p != m.handoffInfo || p.turn != m.turnView() {
+	if p != m.handoffInfo && p != m.importInfo || p.turn != m.turnView() || !p.loading || p.instance != m.client.Negotiated().InstanceID {
 		return
 	}
 	p.loading, p.record, p.notice = false, msg.Handoff, ""
@@ -291,14 +353,36 @@ func (m *coreModel) applyHandoffInfo(msg coreHandoffInfoReply) {
 		p.notice = msg.err.Error()
 	case p.record == nil:
 		p.notice = "此轮无交接记录"
+	case m.client.Negotiated().SupportsSharedContext() && !m.matchesSharedAttempt(p):
+		if p.state == localipc.HandoffUnconfirmed && p.head == m.root.HeadSeq {
+			outcome := m.handoffOutcomes[p.turn.RunParams]
+			outcome.reason = "handoff_delivery_unconfirmed"
+			outcome.summary = "回执与原请求不符 · 投递未知，勿重发或改投"
+			m.handoffOutcomes[p.turn.RunParams] = outcome
+		}
+		p.record = nil
+		p.notice = "交接详情已失效或与原请求不符，请重新核实"
 	default:
-		m.observeHandoffOutcome(p.turn.RunParams, p.record.State, p.record.Effective)
+		r := p.record
+		m.observeHandoffOutcome(p.turn.RunParams, r.State, r.Effective)
+		if r.State == localipc.HandoffUnconfirmed {
+			m.checkSharedReceipt(p)
+		}
+		if r.Import != nil && (r.Import.Result != nil || r.State == localipc.HandoffUnconfirmed) {
+			m.reportImport(p)
+		}
+	}
+	if p == m.importInfo && p.record == nil {
+		m.notice = "未能核实压缩结果，按 F7 查询原回执，勿重复发送"
 	}
 	m.refresh(false)
 }
 
 type coreHandoffOutcome struct {
 	state     string
+	reason    string
+	summary   string
+	product   *localipc.HandoffImportResult
 	effective localipc.HandoffBinding
 }
 
@@ -309,7 +393,10 @@ func (m *coreModel) observeHandoffOutcome(turn localipc.RunParams, state string,
 	switch state {
 	case localipc.HandoffApplied:
 		if outcome.state != state {
-			outcome = coreHandoffOutcome{state: state}
+			if outcome.state == localipc.HandoffUnconfirmed {
+				outcome.summary = ""
+			}
+			outcome.state, outcome.reason, outcome.effective = state, "", localipc.HandoffBinding{}
 		}
 		if outcome.effective.Seq == 0 && effective.Seq > 0 {
 			outcome.effective.Seq = effective.Seq
@@ -321,7 +408,7 @@ func (m *coreModel) observeHandoffOutcome(turn localipc.RunParams, state string,
 		}
 	case localipc.HandoffUnconfirmed:
 		if outcome.state == "" {
-			outcome = coreHandoffOutcome{state: state, effective: effective}
+			outcome.state, outcome.effective = state, effective
 		}
 	}
 	if outcome.state == "" {
@@ -333,7 +420,11 @@ func (m *coreModel) observeHandoffOutcome(turn localipc.RunParams, state string,
 	}
 	if p := m.handoffInfo; p != nil && p.turn.RunParams == turn && p.record != nil {
 		if outcome.state == localipc.HandoffApplied {
-			if outcome.effective.Seq > 0 {
+			p.record.Reason = ""
+			if p.record.Import != nil && p.record.Import.Result == nil {
+				p.record = nil
+				p.notice = "交接已生效，压缩结果正在核实"
+			} else if outcome.effective.Seq > 0 {
 				if outcome.effective.Selection.Driver == "" {
 					outcome.effective.Selection = p.record.Target
 				}

@@ -191,7 +191,7 @@ func TestCLISilentSubscriptionReportsTreeCommitFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer closeTestCoreConnection(t, connection)
-	client, err := openTurnIPC(ctx, connection)
+	client, err := openTurnIPC(ctx, connection, "run")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -259,7 +259,7 @@ func TestCLISilentSubscriptionKeepsFollowingAndPreservesFrameOrder(t *testing.T)
 			server = newFixtureTurnServer(t, fixtureInstance, host)
 			seedFixtureTree(t, server, 1)
 			ctx := fixtureTurnContext(t)
-			client, err := openTurnIPC(ctx, &coreConnection{conn: connectFixtureTurnServer(t, server, false)})
+			client, err := openTurnIPC(ctx, &coreConnection{conn: connectFixtureTurnServer(t, server, false)}, "attach")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -334,7 +334,7 @@ func TestCLIStatusPrefixPreservesOutputAndFailureAfterPeerClose(t *testing.T) {
 			var out, diagnostics bytes.Buffer
 			done := make(chan error, 1)
 			go func() {
-				client, err := openTurnIPC(ctx, &coreConnection{conn: conn})
+				client, err := openTurnIPC(ctx, &coreConnection{conn: conn}, "attach")
 				if err != nil {
 					done <- err
 					return
