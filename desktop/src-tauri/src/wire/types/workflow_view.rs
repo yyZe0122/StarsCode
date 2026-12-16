@@ -527,7 +527,7 @@ profile_object!(WorkflowPending {
 });
 
 impl WorkflowPending {
-    fn valid(&self, seq: Sequence) -> bool {
+    pub(super) fn valid(&self, seq: Sequence) -> bool {
         use WorkflowAction::ResolveRun;
         if self.attempt_no.is_some_and(|n| n > 1024) || self.review_seq.is_some_and(|s| s > seq) {
             return false;
@@ -545,6 +545,8 @@ impl WorkflowPending {
                     self.reason.as_deref(),
                     Some(
                         "session_connection_changed"
+                            | "runtime_directory_error"
+                            | "official_permission_unavailable"
                             | "config_error"
                             | "credential_unavailable"
                             | "model_unavailable"

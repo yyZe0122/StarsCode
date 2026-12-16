@@ -2,12 +2,13 @@ use std::collections::{HashMap, VecDeque, hash_map::Entry};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 
 use crate::wire::types::*;
 use crate::wire::{self, Command, Frame, Reply, Stream};
 
 const MAX_STREAM_FRAMES: usize = 96;
+const MAX_HANDOFF_PREVIEWS: usize = 2;
 const MAX_WRITE_RESERVATIONS: usize = 32;
 const MAX_INSPECTION_TICKETS: usize = 32;
 
@@ -15,6 +16,7 @@ pub(crate) struct Client {
     pub(crate) negotiated: Negotiated,
     router: Arc<Router>,
     writes: mpsc::Sender<Packet>,
+    previews: Semaphore,
 }
 
 impl Client {
@@ -30,6 +32,7 @@ impl Client {
             negotiated,
             router,
             writes,
+            previews: Semaphore::new(MAX_HANDOFF_PREVIEWS),
         }))
     }
 
@@ -51,6 +54,14 @@ impl Client {
     }
 
     pub(crate) async fn query(&self, command: Command) -> BridgeResult<Reply> {
+        // Cover the frozen request, writer backlog and uncollected reply.
+        let _preview = if matches!(command, Command::PrepareHandoff(_)) {
+            Some(self.previews.try_acquire().map_err(|_| {
+                BridgeError::local("slow_consumer", "too many pending handoff previews")
+            })?)
+        } else {
+            None
+        };
         let request = FrozenRequest::new(&self.negotiated, command)?;
         self.exchange(&request)
             .await
@@ -72,6 +83,8 @@ impl Client {
         }
         let capabilities = match (capability, method) {
             (Capability::AgentProfilesUse, "start_turn") => PROFILE_START_CAPABILITIES,
+            (Capability::SharedContext, "update_shared_context" | "start_turn") => SHARED_CAPABILITIES,
+            (Capability::TurnSteering, "steer_turn" | "withdraw_steer") => STEERING_CAPABILITIES,
             (
                 Capability::MediaVideoInput,
                 "media_upload_begin" | "media_upload_chunk" | "media_upload_commit",
@@ -162,8 +175,10 @@ impl Client {
                 | Capability::ModelMetadataRefresh
                 | Capability::OfficialCliCheck
                 | Capability::OfficialSetupCheck
+                | Capability::AcpInspect
                 | Capability::OfficialModelsDiscover
         ) || !self.negotiated.supports(capability)
+            || capability == Capability::AcpInspect && !self.negotiated.supports_local_command()
             || capability == Capability::OfficialModelsDiscover
                 && (!self.negotiated.supports(Capability::ConfigManage)
                     || !self.negotiated.supports(Capability::OfficialLocalAuth))
@@ -251,9 +266,15 @@ impl Client {
                     || matches!(request.command.as_ref(), Command::StartTurn(_))
                         && official(&request.ack) != official(&self.negotiated)
             }
+            Command::UpdateSharedContext(_) => changed(Capability::OfficialLocalAuth),
             _ => false,
         };
+        let recall_changed = matches!(
+            request.command.as_ref(),
+            Command::StartTurn(_) | Command::SteerTurn(_)
+        ) && request.ack.supports_shared_context() != self.negotiated.supports_shared_context();
         if start_changed
+            || recall_changed
             || request.command.may_use_video()
                 && request.ack.supports_video_input() != self.negotiated.supports_video_input()
         {
@@ -283,6 +304,7 @@ impl Client {
                     command: request.command.clone(),
                     video: self.negotiated.supports_video_input(),
                     reserved_start: request.command.is_reserved_start(&self.negotiated),
+                    local_command: self.negotiated.supports_local_command(),
                     turn_effort: self.negotiated.supports(Capability::TurnEffort),
                     model_fallback_notice: self
                         .negotiated
@@ -432,6 +454,7 @@ impl FrozenRequest {
     pub(crate) fn new(ack: &Negotiated, command: Command) -> BridgeResult<Self> {
         // A reserved write may only use the original ID consumed by take_write.
         if command.is_reserved_start(ack)
+            || matches!(&command, Command::SteerTurn(_) | Command::WithdrawSteer(_) | Command::UpdateSharedContext(_))
             || command.is_video_upload()
             || matches!(
                 &command,
@@ -558,6 +581,7 @@ struct Routes {
 struct Waiter {
     video: bool,
     reserved_start: bool,
+    local_command: bool,
     turn_effort: bool,
     model_fallback_notice: bool,
     tx: oneshot::Sender<BridgeResult<Reply>>,
@@ -652,8 +676,24 @@ impl Router {
         }
     }
 
+    fn preview_pending(&self) -> bool {
+        self.routes.lock().unwrap().replies.values().any(|waiter| {
+            matches!(waiter.command.as_ref(), Command::PrepareHandoff(_))
+                && waiter.started.load(Ordering::Acquire)
+        })
+    }
+
     fn route(&self, frame: Frame, frame_size: usize) -> BridgeResult<()> {
         let mut routes = self.routes.lock().unwrap();
+        if let Frame::Result(id, reply) = &frame
+            && matches!(
+                reply.as_ref(),
+                Reply::PrepareHandoff(_) | Reply::SharedContext(_) | Reply::TurnHandoff(_)
+            )
+            && !routes.replies.get(id).is_some_and(|waiter| waiter.command.accepts(reply))
+        {
+            return Err(BridgeError::protocol("unexpected handoff or shared context reply"));
+        }
         // Graph reads and stream failures share codes with write receipts.
         // Only the registered ID tells us whether the write limit applies.
         if frame_size > wire::MAX_RECEIPT
@@ -758,6 +798,8 @@ impl Router {
             // Error frames carry no method. Only the registered command can
             // decide whether an error actually settles this write.
             let private_error: Option<fn(&str) -> bool> = match waiter.command.as_ref() {
+                Command::UpdateSharedContext(_) => Some(shared_receipt_error),
+                Command::SteerTurn(_) | Command::WithdrawSteer(_) => Some(steer_receipt_error),
                 Command::ModelRuleSave(_) => Some(model_rule_receipt_error),
                 Command::MediaUpload(_) | Command::MediaUploadBegin(_) => {
                     Some(media_upload_receipt_error)
@@ -766,7 +808,9 @@ impl Router {
                     Some(media_chunk_or_commit_error)
                 }
                 Command::MediaExport(_) => Some(media_export_receipt_error),
-                _ if waiter.reserved_start => Some(profile_use_receipt_error),
+                Command::StartTurn(p) if waiter.reserved_start || p.handoff.is_some() => {
+                    Some(profile_use_receipt_error)
+                }
                 _ => None,
             };
             let workflow_write = waiter.command.is_workflow_write();
@@ -775,6 +819,7 @@ impl Router {
             let reply = match result {
                 Ok(reply)
                     if waiter.command.accepts(&reply)
+                        && (waiter.local_command || !reply.contains_local_command())
                         && (waiter.turn_effort || !reply.contains_turn_effort())
                         && (waiter.video || !reply.contains_video())
                         && (waiter.model_fallback_notice || !reply.contains_model_fallback())
@@ -790,8 +835,15 @@ impl Router {
                         && err.supported_major.is_none()
                         && err.diagnostic.is_none() =>
                 {
-                    if matches!(waiter.command.as_ref(), Command::ModelRuleSave(_)) {
+                    if matches!(waiter.command.as_ref(), Command::UpdateSharedContext(_)) {
+                        Err(shared_error(err.with_id(local_id)))
+                    } else if matches!(waiter.command.as_ref(), Command::ModelRuleSave(_)) {
                         Err(model_rule_error(err.with_id(local_id)))
+                    } else if matches!(
+                        waiter.command.as_ref(),
+                        Command::SteerTurn(_) | Command::WithdrawSteer(_)
+                    ) {
+                        Err(steering_error(err.with_id(local_id)))
                     } else {
                         Err(profile_use_error(err.with_id(local_id)))
                     }
@@ -1038,9 +1090,12 @@ async fn pump(io: Stream, router: Arc<Router>, mut input: mpsc::Receiver<Packet>
         reason = router.disconnected() => reason,
         reason = async {
             loop {
-                let frame = wire::read_ready_sized(&mut read).await;
+                let frame = wire::read_ready_sized(&mut read, || router.preview_pending()).await;
                 if let Err(err) = frame.and_then(|(frame, size)| {
                     frame.check_candidates(&ack)?;
+                    frame.check_steering(&ack)?;
+                    frame.check_shared_context(&ack)?;
+                    frame.check_session_status(&ack)?;
                     router.route(frame, size)
                 }) {
                     break err;

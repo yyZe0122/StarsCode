@@ -1,0 +1,480 @@
+use super::*;
+use sha2::{Digest, Sha256};
+
+fn result(value: Value) -> Value {
+    json!({"kind":"result","request_id":"req","value":value})
+}
+
+fn ack() -> Negotiated {
+    Negotiated {
+        major: 1,
+        minor: 7,
+        capabilities: SHARED_CAPABILITIES.to_vec(),
+        instance_id: INSTANCE.parse().unwrap(),
+    }
+}
+
+fn query() -> Value {
+    json!({"workspace":"work","tree_id":TREE,"head_seq":"9","target":{"driver":"codex","model":"test/a/b","action":"resume","mode":"agent"}})
+}
+
+#[test]
+fn context_target_requires_only_the_requested_mode() {
+    let mut page = query();
+    for mode in ["agent", "plan"] {
+        page["target"]["mode"] = json!(mode);
+        let read: ReadSharedContextParams = serde_json::from_value(page.clone()).unwrap();
+        read.validate().unwrap();
+        assert_eq!(serde_json::to_value(read).unwrap(), page);
+    }
+    for mode in [json!(null), json!(""), json!("Agent"), json!(1)] {
+        page["target"]["mode"] = mode;
+        assert!(serde_json::from_value::<ReadSharedContextParams>(page.clone()).is_err());
+    }
+    page["target"].as_object_mut().unwrap().remove("mode");
+    assert!(serde_json::from_value::<ReadSharedContextParams>(page.clone()).is_err());
+    page.as_object_mut().unwrap().remove("target");
+    let read: ReadSharedContextParams = serde_json::from_value(page.clone()).unwrap();
+    read.validate().unwrap();
+    assert_eq!(serde_json::to_value(read).unwrap(), page);
+    for field in ["effective_mode", "effective_permission", "backend_ref"] {
+        let mut bad = query();
+        bad["target"][field] = json!("unexpected");
+        assert!(serde_json::from_value::<ReadSharedContextParams>(bad).is_err());
+    }
+}
+
+fn context(input: &str) -> Value {
+    json!({"input_bytes":input.len(),"input_sha256":lower_hex(&Sha256::digest(input.as_bytes())),
+           "include":["2:3:1"],"exclude":["4:4:1"]})
+}
+
+fn preview() -> Value {
+    let source = json!({"driver":"native","provider":"test","model":"test/m","role":"general",
+        "requested_mode":"agent","effective_mode":"agent","effective_permission":15,"backend_ref":"native"});
+    let mut target = source.clone();
+    target["driver"] = json!("codex");
+    target["model"] = json!("test/a/b");
+    target.as_object_mut().unwrap().remove("backend_ref");
+    json!({"source":{"seq":"2","selection":source},"target":target,"base_seq":"9","body":"summary",
+        "bytes":7,"sha256":lower_hex(&Sha256::digest(b"summary")),"confirmation_sha256":"b".repeat(64),
+        "plan":{"action":"replace","reason":"resume_point_missing","sent":[],"skipped":["4:4:1"],"omitted_count":2,
+            "import":{"mode":"model","model":"compact/provider/name","refs":["2:3:1"]}}})
+}
+
+#[test]
+fn grants_and_private_event_shapes() {
+    let read = Command::ReadSharedContext(serde_json::from_value(query()).unwrap());
+    for &missing in SHARED_CAPABILITIES {
+        let mut granted = ack();
+        granted.capabilities.retain(|cap| *cap != missing);
+        assert!(!granted.supports_shared_context());
+        assert!(read.require_capabilities(&granted).is_err());
+        assert!(
+            parse(&result(preview()))
+                .unwrap()
+                .check_shared_context(&granted)
+                .is_err()
+        );
+        if missing != Capability::SharedContext {
+            let mut names: Vec<_> = granted.capabilities.iter().map(|c| c.name()).collect();
+            names.extend(["root_view", "tree"]);
+            let Frame::HelloAck(raw)=parse(&json!({"kind":"hello_ack","major":1,"minor":7,"instance_id":INSTANCE,"capabilities":names})).unwrap() else {panic!()};
+            assert_eq!(verify_ack(raw).unwrap_err().code, "protocol_error");
+        }
+    }
+    let mut anti = query();
+    anti["target"]["driver"] = json!("antigravity");
+    let read = Command::ReadSharedContext(serde_json::from_value(anti).unwrap());
+    assert!(read.require_capabilities(&ack()).is_err());
+    let mut granted = ack();
+    granted.capabilities.push(Capability::OfficialLocalAuth);
+    read.require_capabilities(&granted).unwrap();
+    for payload in [
+        json!({"import":{"refs":[]}}),
+        json!({"handoff":{"import":{"model":"private"}}}),
+        json!({"handoff":{"delivery":{"import":{}}}}),
+    ] {
+        let mut frame = event(payload);
+        frame["event"]["type"] = json!("run.started");
+        assert!(parse(&frame).is_err());
+    }
+    for kind in [
+        "context.changed",
+        "backend.progress",
+        "context.recall",
+        "context.received",
+        "handoff.compacted",
+    ] {
+        let mut frame = event(json!({}));
+        frame["event"]["type"] = json!(kind);
+        parse(&frame).unwrap();
+        for payload in [
+            json!({"ref":"1:1:1"}),
+            json!({"point":"private"}),
+            json!([]),
+            json!(null),
+        ] {
+            frame["event"]["payload"] = payload;
+            assert!(parse(&frame).is_err());
+        }
+    }
+}
+
+#[test]
+fn excluded_markers_are_never_search_results_or_content() {
+    let marker = json!({"run_id":INSTANCE,"task_id":TREE,"ref":"2:3:1","admission_seq":"2",
+        "kind":"tool","state":"excluded","pinned":false,"confirmed":false});
+    let page = |item: &Value| {
+        result(json!({"shared_context":{"head_seq":"9","items":[item],"next_cursor":"next"}}))
+    };
+    let Frame::Result(_, reply) = parse(&page(&marker)).unwrap() else {
+        panic!()
+    };
+    let read = |p| Command::ReadSharedContext(serde_json::from_value(p).unwrap());
+    assert!(read(query()).accepts(&reply));
+    for (key, value) in [
+        ("keyword", "secret"),
+        ("path", "file"),
+        ("head_seq", "8"),
+        ("run_id", TREE),
+        ("tree_id", INSTANCE),
+        ("cursor", "next"),
+    ] {
+        let mut q = query();
+        q[key] = json!(value);
+        assert!(!read(q).accepts(&reply));
+    }
+    for (key, value) in [
+        ("path", json!("secret")),
+        ("excerpt", json!("secret")),
+        ("excerpt", json!(null)),
+        ("pinned", json!(true)),
+        ("kind", json!("other")),
+        ("ref", json!("2:1:2")),
+        ("ref", json!("2:10:1")),
+        ("ref", json!("02:3:1")),
+        ("ref", json!("2:3:0")),
+        ("ref", json!("2:3:1:2")),
+        ("admission_seq", json!(2)),
+        ("backend_ref", json!("private")),
+    ] {
+        let mut item = marker.clone();
+        item[key] = value;
+        assert!(parse(&page(&item)).is_err(), "{key}");
+    }
+    for value in ["../file", "x\\y", ".git/file", "/absolute", "x:y"] {
+        let mut q = query();
+        q["path"] = json!(value);
+        assert!(read(q).validate(None).is_err());
+    }
+}
+
+#[test]
+fn strict_plan_probe_and_delivery_reason() {
+    let mut p: PrepareHandoffParams =
+        serde_json::from_value(json!({"tree_id":TREE,"workspace":"work",
+        "driver":"codex","model":"test/a/b","context":context("q")}))
+        .unwrap();
+    let v = preview();
+    let Frame::Result(_, reply) = parse(&result(v.clone())).unwrap() else {
+        panic!()
+    };
+    assert!(Command::PrepareHandoff(p.clone()).accepts(&reply));
+    let mut fresh = p.clone();
+    fresh.context.as_mut().unwrap().fresh = Some(true);
+    assert!(!Command::PrepareHandoff(fresh).accepts(&reply));
+    p.context = None;
+    assert!(!Command::PrepareHandoff(p.clone()).accepts(&reply));
+    let mut frozen = v.clone();
+    frozen.as_object_mut().unwrap().remove("plan");
+    let Frame::Result(_, restricted) = parse(&result(frozen)).unwrap() else {
+        panic!()
+    };
+    let mut c = context("q");
+    p.context = Some(serde_json::from_value(c.clone()).unwrap());
+    assert!(!Command::PrepareHandoff(p.clone()).accepts(&restricted));
+    c.as_object_mut().unwrap().remove("include");
+    c.as_object_mut().unwrap().remove("exclude");
+    p.context = Some(serde_json::from_value(c).unwrap());
+    assert!(Command::PrepareHandoff(p).accepts(&restricted));
+    for (key, bad) in [
+        ("action", json!("open")),
+        ("reason", json!("arbitrary")),
+        ("sent", json!(["4:4:1"])),
+        ("skipped", json!(["4:10:1"])),
+        ("omitted_count", json!(-1)),
+        ("point", json!({})),
+        ("import", json!(null)),
+        ("import", json!({"refs":[],"mode":"model","model":"c/m"})),
+        ("import", json!({"refs":["4:4:1"],"mode":"local"})),
+        ("import", json!({"refs":["2:3:1"],"mode":"model"})),
+        (
+            "import",
+            json!({"refs":["2:3:1"],"mode":"local","model":"c/m"}),
+        ),
+        (
+            "import",
+            json!({"refs":["2:3:1"],"mode":"model","model":"wrong"}),
+        ),
+        (
+            "import",
+            json!({"refs":["2:3:1"],"mode":"local","reason":"failed"}),
+        ),
+        (
+            "import",
+            json!({"refs":["2:3:1"],"mode":"local","reason":"empty"}),
+        ),
+        (
+            "import",
+            json!({"refs":["2:3:1"],"mode":"local","result":{}}),
+        ),
+    ] {
+        let mut modified = v.clone();
+        modified["plan"][key] = bad;
+        assert!(parse(&result(modified)).is_err(), "{key}");
+    }
+    let mut receipt = v;
+    receipt.as_object_mut().unwrap().remove("plan");
+    receipt.as_object_mut().unwrap().remove("body");
+    receipt["state"] = json!("unconfirmed");
+    receipt["effective_binding"] = receipt["source"].clone();
+    receipt["reason"] = json!("handoff_resume_unverified");
+    parse(&result(json!({"handoff":receipt})))
+        .unwrap()
+        .check_shared_context(&ack())
+        .unwrap();
+    receipt["state"] = json!("pending");
+    assert!(parse(&result(json!({"handoff":receipt}))).is_err());
+    receipt["state"] = json!("unconfirmed");
+    receipt["reason"] = json!("private");
+    assert!(parse(&result(json!({"handoff":receipt}))).is_err());
+}
+
+#[test]
+fn replacement_manifest_and_confirmation_boundary() {
+    let mut v = preview();
+    v["plan"].as_object_mut().unwrap().remove("import");
+    assert!(parse(&result(v.clone())).is_err());
+    v["plan"]["import"] = json!({"refs":[],"mode":"local","reason":"empty"});
+    parse(&result(v.clone())).unwrap();
+    let refs = (1..2048).map(|n| format!("2:3:{n}")).collect::<Vec<_>>();
+    v["plan"]["import"] = json!({"refs":refs,"mode":"local","reason":"unavailable"});
+    parse(&result(v.clone())).unwrap();
+    let mut c = context("q");
+    c["include"] = json!(refs);
+    let p =
+        json!({"tree_id":TREE,"workspace":"work","driver":"codex","model":"test/a/b","context":c});
+    let mut q: PrepareHandoffParams = serde_json::from_value(p).unwrap();
+    q.validate().unwrap();
+    q.context
+        .as_mut()
+        .unwrap()
+        .include
+        .as_mut()
+        .unwrap()
+        .push("2:3:2048".into());
+    assert!(q.validate().is_err());
+    v["plan"]["import"]["refs"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!("2:3:2048"));
+    assert!(parse(&result(v.clone())).is_err());
+    v["plan"]["import"]["refs"] = json!(["2:3:1", "2:3:1"]);
+    assert!(parse(&result(v.clone())).is_err());
+    v["plan"]["import"]["refs"] = json!(["2:3:1"]);
+    v["target"] = v["source"]["selection"].clone();
+    v["target"].as_object_mut().unwrap().remove("backend_ref");
+    assert!(parse(&result(v.clone())).is_err());
+    v["plan"]["reason"] = json!("context_withdrawn");
+    parse(&result(v.clone())).unwrap();
+    for key in ["import", "model", "result", "backend_ref", "sha256"] {
+        let mut h = json!({"confirmed":true,"base_seq":"9","body":"original","confirmation_sha256":"b".repeat(64),
+            "action":"replace","context":context("q"),"confirm_new":true});
+        h[key] = json!("forged");
+        assert!(serde_json::from_value::<HandoffConfirmation>(h).is_err());
+    }
+}
+
+#[test]
+fn import_result_must_agree_with_route_and_delivery() {
+    let mut r = preview();
+    r.as_object_mut().unwrap().remove("plan");
+    r.as_object_mut().unwrap().remove("body");
+    r["target"]["backend_ref"] = json!("new");
+    r["effective_binding"] = r["source"].clone();
+    r["state"] = json!("pending");
+    r["import"] = json!({"mode":"model","model":"compact/provider/name"});
+    let receipt = |v: &Value| parse(&result(json!({"handoff":v})));
+    let pending = receipt(&r).unwrap();
+    let mut restricted = ack();
+    restricted
+        .capabilities
+        .retain(|c| *c != Capability::SharedContext);
+    assert!(pending.check_shared_context(&restricted).is_err());
+    r["state"] = json!("unconfirmed");
+    receipt(&r).unwrap();
+    r["reason"] = json!("handoff_resume_unverified");
+    assert!(receipt(&r).is_err());
+    r.as_object_mut().unwrap().remove("reason");
+    r["state"] = json!("applied");
+    r["effective_binding"] = json!({"seq":"12","selection":r["target"]});
+    assert!(receipt(&r).is_err());
+    let product =
+        json!({"mode":"model","attempted":true,"bytes":MAX_HANDOFF_BODY,"sha256":"c".repeat(64)});
+    r["import"]["result"] = product.clone();
+    receipt(&r).unwrap();
+    for (field, value) in [
+        ("attempted", json!(false)),
+        ("attempted", json!(null)),
+        ("mode", json!("local")),
+        ("reason", json!("failed")),
+        ("sha256", json!("A".repeat(64))),
+        ("bytes", json!(0)),
+        ("bytes", json!(MAX_HANDOFF_BODY + 1)),
+        ("body", json!("private")),
+    ] {
+        let mut bad = r.clone();
+        bad["import"]["result"][field] = value;
+        assert!(receipt(&bad).is_err(), "{field}");
+    }
+    for (reason, attempted) in [
+        ("failed", true),
+        ("invalid", true),
+        ("overflow", true),
+        ("overflow", false),
+        ("unavailable", false),
+    ] {
+        r["import"]["result"] = json!({"mode":"local","attempted":attempted,"reason":reason,"bytes":3,"sha256":"c".repeat(64)});
+        receipt(&r).unwrap();
+    }
+    r["import"] = json!({"mode":"local","result":product});
+    assert!(receipt(&r).is_err());
+    r["import"]["result"] = json!({"mode":"local","attempted":false,"reason":"empty","bytes":3,"sha256":"c".repeat(64)});
+    receipt(&r).unwrap();
+    r["import"]["result"]["reason"] = json!("failed");
+    assert!(receipt(&r).is_err());
+}
+
+#[test]
+fn confirmation_question_and_manifest_are_bound_even_at_both_limits() {
+    let input = "\x01".repeat(MAX_PAYLOAD);
+    let args = json!({"workspace":std::env::temp_dir(),"session_id":TREE,"driver":"codex","model":"test/a/b","input":input,
+        "handoff":{"confirmed":true,"base_seq":"9","body":"\x02".repeat(MAX_HANDOFF_BODY),
+        "confirmation_sha256":"b".repeat(64),"context":context(&input),"action":"replace","confirm_new":true}});
+    let cmd = Command::StartTurn(serde_json::from_value(args.clone()).unwrap());
+    let bytes = encode_request(&ack(), &"req".parse().unwrap(), &cmd).unwrap();
+    let content = 6 * (MAX_PAYLOAD + MAX_HANDOFF_BODY);
+    assert_eq!(MAX_PREVIEW_PAYLOAD, 31 << 20);
+    assert_eq!(content + MAX_PAYLOAD, 37 << 20);
+    assert!(bytes.len() > content && bytes.len() <= content + MAX_PAYLOAD + 4);
+    let Command::StartTurn(mut oversized) = cmd else {
+        unreachable!()
+    };
+    oversized.input.push('x');
+    assert!(oversized.validate(false).is_err());
+    oversized.input.pop();
+    oversized.handoff.as_mut().unwrap().body.push('x');
+    assert!(oversized.validate(false).is_err());
+    let mut p = args;
+    p["input"] = json!("q");
+    p["handoff"]["body"] = json!("summary");
+    p["handoff"]["context"] = context("q");
+    for (key, bad) in [
+        ("action", json!("resume")),
+        ("confirm_new", json!(false)),
+        ("base_seq", json!("3")),
+        ("body", json!(" ")),
+        ("context", context("wrong")),
+    ] {
+        let mut modified = p.clone();
+        modified["handoff"][key] = bad;
+        assert!(
+            Command::StartTurn(serde_json::from_value(modified).unwrap())
+                .validate(Some(&ack()))
+                .is_err(),
+            "{key}"
+        );
+    }
+    p["handoff"].as_object_mut().unwrap().remove("confirm_new");
+    assert!(
+        Command::StartTurn(serde_json::from_value(p).unwrap())
+            .validate(None)
+            .is_err()
+    );
+}
+
+#[test]
+fn extra_room_is_only_for_escaped_handoff_text() {
+    let id = "req".parse().unwrap();
+    let mut v = preview();
+    let text = format!("{}中", "x".repeat(MAX_HANDOFF_BODY - 3));
+    v["body"] = json!(text);
+    v["bytes"] = json!(text.len());
+    v["sha256"] = json!(lower_hex(&Sha256::digest(text.as_bytes())));
+    let mut raw = serde_json::to_vec(&result(v.clone())).unwrap();
+    let envelope = MAX_PAYLOAD + text.len();
+    raw.resize(envelope, b' ');
+    decode(&raw).unwrap();
+    raw.push(b' ');
+    assert!(decode(&raw).is_err());
+    v["body"] = json!(format!("{text}x"));
+    v["bytes"] = json!(MAX_HANDOFF_BODY + 1);
+    v["sha256"] = json!(lower_hex(&Sha256::digest(format!("{text}x").as_bytes())));
+    assert!(decode(&serde_json::to_vec(&result(v)).unwrap()).is_err());
+    let mut q: PrepareHandoffParams = serde_json::from_value(json!({
+        "workspace":"work","tree_id":TREE,"driver":"codex","model":"p/m","body":text
+    }))
+    .unwrap();
+    q.validate().unwrap();
+    q.body.as_mut().unwrap().push('x');
+    assert!(q.validate().is_err());
+    q.body = Some("body".into());
+    q.workspace = "w".repeat(MAX_PAYLOAD);
+    assert!(encode_request(&ack(), &id, &Command::PrepareHandoff(q)).is_err());
+    let ordinary = json!({"workspace":"work","input":"x".repeat(MAX_PAYLOAD)});
+    assert!(
+        encode_request(
+            &ack(),
+            &id,
+            &Command::StartTurn(serde_json::from_value(ordinary).unwrap())
+        )
+        .is_err()
+    );
+    let invalid = br#"{"tree_id":"11111111111111111111111111111111","workspace":"work","driver":"codex","model":"p/m","body":"\uD800"}"#;
+    assert!(serde_json::from_slice::<PrepareHandoffParams>(invalid).is_err());
+}
+
+#[test]
+fn corrections_are_bounded_and_errors_are_safe() {
+    let mut update = json!({"workspace":"work","tree_id":TREE,"base_head_seq":"9","ref":"1:7:1","op":"correct","text":"x".repeat(4096)});
+    let valid = |v: &Value| {
+        serde_json::from_value::<UpdateSharedContextParams>(v.clone())
+            .unwrap()
+            .validate()
+            .is_ok()
+    };
+    assert!(valid(&update));
+    update["text"] = json!("中".repeat(1366));
+    assert!(!valid(&update));
+    update["text"] = json!(" ");
+    assert!(!valid(&update));
+    update["op"] = json!("withdraw");
+    assert!(!valid(&update));
+    update.as_object_mut().unwrap().remove("text");
+    assert!(valid(&update));
+    for code in [
+        "context_withdrawn",
+        "handoff_resume_unverified",
+        "invalid_shared_context",
+        "head_conflict",
+    ] {
+        let err = shared_error(BridgeError::local(code, "private"));
+        assert_eq!(err.code, code);
+        assert!(err.detail.is_none());
+    }
+    assert_eq!(
+        shared_error(BridgeError::local("private", "secret")).code,
+        "command_failed"
+    );
+}

@@ -3,7 +3,7 @@ use std::fmt;
 
 use serde::{Deserialize, Deserializer, Serialize, de};
 
-use super::{BridgeError, BridgeResult, CatalogBindings, deserialize_object, present};
+use super::{BridgeError, BridgeResult, CatalogBindings, ProfileId, deserialize_object, present};
 use crate::wire::Fields as WireFields;
 
 // Only omitted fields mean "keep". A present field must have its declared
@@ -52,6 +52,8 @@ config_request!(ConfigGetParams {
     provider_id: Option<String>,
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     model_key: Option<String>,
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    roles: Option<bool>,
 });
 
 config_request!(ConfigInitParams {
@@ -110,6 +112,9 @@ wire_enum!(
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", try_from = "WireFields")]
 pub enum ConfigOperation {
+    AddRole {
+        role: ProfileId,
+    },
     PutProvider {
         provider_id: String,
         fields: ProviderFields,
@@ -140,6 +145,9 @@ impl TryFrom<WireFields> for ConfigOperation {
 
     fn try_from(mut args: WireFields) -> BridgeResult<Self> {
         let op = match args.take::<String>("op")?.as_str() {
+            "add_role" => Self::AddRole {
+                role: args.take("role")?,
+            },
             "put_provider" => Self::PutProvider {
                 provider_id: args.take("provider_id")?,
                 fields: args.take("fields")?,
@@ -185,14 +193,25 @@ wire_enum!(
     }
 );
 
+wire_enum!(
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+    pub enum PermissionMode {
+        Full => "full",
+        Approval => "approval",
+    }
+);
+
 config_object!(ProviderFields {} optional {
     driver: OfficialDriver => "driver",
     auth_mode: AuthMode => "auth_mode",
+    permission_mode: PermissionMode => "permission_mode",
     model_ids: Vec<String> => "model_ids",
     model_efforts: BTreeMap<String, String> => "model_efforts",
     supported_efforts: BTreeMap<String, Vec<String>> => "supported_efforts",
     executable: String => "executable",
     acp_profile: String => "acp_profile",
+    acp_args: Vec<String> => "acp_args",
+    acp_mode: String => "acp_mode",
     env: ProviderLocale => "env",
     provider_type: String => "type",
     protocol: String => "protocol",
@@ -293,6 +312,7 @@ config_object!(ConfigView {
     restart_required: bool,
 } optional {
     models: CatalogBindings => "models",
+    roles: Vec<ProfileId> => "roles",
     provider: ProviderView => "provider",
     model: ModelFields => "model",
     diagnostic: ConfigDiagnostic => "diagnostic",
@@ -303,11 +323,14 @@ config_object!(ProviderView {
 } optional {
     driver: OfficialDriver => "driver",
     auth_mode: AuthMode => "auth_mode",
+    permission_mode: PermissionMode => "permission_mode",
     model_ids: Vec<String> => "model_ids",
     model_efforts: BTreeMap<String, String> => "model_efforts",
     supported_efforts: BTreeMap<String, Vec<String>> => "supported_efforts",
     executable: String => "executable",
     acp_profile: String => "acp_profile",
+    acp_args: Vec<String> => "acp_args",
+    acp_mode: String => "acp_mode",
     env: ProviderLocale => "env",
     provider_type: String => "type",
     protocol: String => "protocol",
@@ -386,7 +409,10 @@ pub(crate) fn config_receipt_error(code: &str) -> bool {
 
 impl ConfigGetParams {
     pub(crate) fn validate(&self) -> BridgeResult<()> {
-        if self.provider_id.as_deref() == Some("")
+        if self
+            .roles
+            .is_some_and(|roles| !roles || self.provider_id.is_some())
+            || self.provider_id.as_deref() == Some("")
             || self
                 .model_key
                 .as_ref()
@@ -427,7 +453,7 @@ impl ConfigApplyParams {
     pub(crate) fn validate(&self) -> BridgeResult<()> {
         if self.expected_revision.is_empty()
             || self.ops.is_empty()
-            || !self.ops.iter().all(ConfigOperation::valid)
+            || !self.ops.iter().all(|op| op.valid(self.ops.len() == 1))
         {
             return Err(BridgeError::invalid("invalid configuration edit"));
         }
@@ -467,9 +493,22 @@ impl CredentialDeleteParams {
     }
 }
 
+fn custom_role(role: &ProfileId) -> bool {
+    let name = role.as_str();
+    !matches!(name, "general" | "explore" | "web")
+        && !["{env:", "{file:"].into_iter().any(|prefix| {
+            name.match_indices(prefix).any(|(start, _)| {
+                name[start + prefix.len()..]
+                    .find('}')
+                    .is_some_and(|end| end > 0)
+            })
+        })
+}
+
 impl ConfigOperation {
-    fn valid(&self) -> bool {
+    fn valid(&self, standalone: bool) -> bool {
         match self {
+            Self::AddRole { role } => standalone && custom_role(role),
             Self::PutProvider {
                 provider_id: id,
                 fields,
@@ -537,8 +576,10 @@ fn valid_raw_id(id: &str) -> bool {
 
 pub(super) fn valid_levels(driver: &str, levels: &[String]) -> bool {
     let mut seen = std::collections::HashSet::new();
-    matches!(driver, "native" | "codex" | "claude")
-        && levels.iter().all(|value| seen.insert(value) && super::valid_turn_effort(driver, value))
+    matches!(driver, "native" | "codex" | "claude" | "acp")
+        && levels
+            .iter()
+            .all(|value| seen.insert(value) && super::valid_turn_effort(driver, value))
 }
 
 fn valid_supported_efforts(
@@ -552,11 +593,15 @@ fn valid_supported_efforts(
         None => "native",
         Some(OfficialDriver::Codex) => "codex",
         Some(OfficialDriver::Claude) => "claude",
+        Some(OfficialDriver::Acp) => "acp",
         _ => return false,
     };
     levels.iter().all(|(id, values)| {
         valid_raw_id(id)
-            && (driver.is_none() || ids.map_or(patch, |ids| ids.contains(id)))
+            && (driver.is_none()
+                || ids.map_or(patch || name == "acp" && id == "@default", |ids| {
+                    ids.contains(id)
+                }))
             && valid_levels(name, values)
     })
 }
@@ -565,6 +610,7 @@ fn valid_official_models(
     driver: Option<OfficialDriver>,
     ids: Option<&[String]>,
     efforts: Option<&BTreeMap<String, String>>,
+    levels: Option<&BTreeMap<String, Vec<String>>>,
     patch: bool,
 ) -> bool {
     if !patch && driver.is_none() && (ids.is_some() || efforts.is_some()) {
@@ -579,33 +625,114 @@ fn valid_official_models(
     let Some(efforts) = efforts else {
         return true;
     };
-    !matches!(
-        driver,
-        Some(OfficialDriver::Acp | OfficialDriver::Antigravity)
-    ) && efforts.len() <= 128
+    let acp = driver == Some(OfficialDriver::Acp);
+    driver != Some(OfficialDriver::Antigravity)
+        && efforts.len() <= 128
         && efforts.iter().all(|(id, effort)| {
-            // Only a patch may inherit the saved list or product from Core.
-            (seen.contains(id) || patch && ids.is_none() && valid_raw_id(id))
-                && match effort.as_str() {
-                    "low" | "medium" | "high" | "xhigh" | "max" => true,
-                    "none" | "minimal" | "ultra" | "persistent" => {
-                        driver != Some(OfficialDriver::Claude)
-                    }
-                    _ => false,
+            let inherited = ids.is_none() && (patch && valid_raw_id(id) || acp && id == "@default");
+            if !seen.contains(id) && !inherited {
+                return false;
+            }
+            match driver {
+                Some(OfficialDriver::Acp) => {
+                    super::valid_turn_effort("acp", effort)
+                        && levels.map_or(patch, |map| {
+                            map.get(id).is_some_and(|list| list.contains(effort))
+                        })
                 }
+                Some(OfficialDriver::Codex) => super::valid_turn_effort("codex", effort),
+                Some(OfficialDriver::Claude) => super::valid_turn_effort("claude", effort),
+                None => patch && super::valid_turn_effort("acp", effort),
+                _ => false,
+            }
+        })
+}
+
+fn valid_local_command(
+    program: Option<&str>,
+    args: Option<&[String]>,
+    mode: Option<&str>,
+    patch: bool,
+) -> bool {
+    program.map_or(patch, |path| {
+        std::path::Path::new(path).is_absolute()
+            && !path.contains('\0')
+            && !path.split(std::path::is_separator).any(|s| s == "..")
+    }) && args.is_none_or(|args| args.iter().all(|arg| !arg.contains('\0')))
+        && mode.is_none_or(|mode| {
+            patch && mode.is_empty() || selection(mode) && !mode.chars().any(char::is_control)
         })
 }
 
 impl ProviderFields {
+    pub(crate) fn uses_local_command(&self) -> bool {
+        self.acp_profile.as_deref() == Some("local-command")
+            || self.acp_args.is_some()
+            || self.acp_mode.is_some()
+            || self.driver == Some(OfficialDriver::Acp)
+                && self.acp_profile.is_none()
+                && (self.supported_efforts.is_some() || self.model_efforts.is_some())
+    }
+
+    pub(crate) fn uses_turn_effort(&self) -> bool {
+        self.supported_efforts.is_some()
+            || self.model_efforts.is_some() && self.uses_local_command()
+    }
+
+    pub(crate) fn requires_discovery(&self, local_allowed: bool) -> bool {
+        self.model_efforts.is_some()
+            && !self.uses_local_command()
+            && (self.driver.is_some() || !local_allowed)
+    }
+
     pub(crate) fn uses_official_auth(&self) -> bool {
         self.auth_mode.is_some()
+            || self.permission_mode.is_some()
             || self.model_ids.is_some()
             || self.model_efforts.is_some()
             || self.driver == Some(OfficialDriver::Antigravity)
     }
 
     fn valid(&self, patch: bool) -> bool {
-        let official = self.driver.is_some()
+        let local = self.uses_local_command();
+        if local
+            && (self.driver.map_or(!patch, |d| d != OfficialDriver::Acp)
+                || self
+                    .acp_profile
+                    .as_deref()
+                    .map_or(!patch, |s| s != "local-command")
+                || self
+                    .auth_mode
+                    .map_or(!patch, |mode| mode != AuthMode::Local)
+                || self.permission_mode.is_some()
+                || !valid_local_command(
+                    self.executable.as_deref(),
+                    self.acp_args.as_deref(),
+                    self.acp_mode.as_deref(),
+                    patch,
+                ))
+        {
+            return false;
+        }
+        let driver = if local {
+            Some(OfficialDriver::Acp)
+        } else {
+            self.driver
+        };
+        let ids = self.model_ids.as_deref();
+        if !local {
+            match self.acp_profile.as_deref() {
+                None => {}
+                Some("") if patch => {}
+                Some("kimi-code")
+                    if driver.map_or(patch, |d| d == OfficialDriver::Acp)
+                        && self.supported_efforts.is_none()
+                        && self.model_efforts.is_none() => {}
+                _ => return false,
+            }
+        }
+        let official = local
+            || self.driver.is_some()
             || self.uses_official_auth()
             || self.executable.is_some()
             || self.acp_profile.is_some()
@@ -615,11 +742,13 @@ impl ProviderFields {
             || self.options.is_some()
             || self.models.is_some();
         !(official && http)
-            && valid_supported_efforts(self.driver, self.model_ids.as_deref(), self.supported_efforts.as_ref(), patch)
+            && (patch || self.permission_mode.is_none() || self.driver.is_some())
+            && valid_supported_efforts(driver, ids, self.supported_efforts.as_ref(), patch)
             && valid_official_models(
-                self.driver,
-                self.model_ids.as_deref(),
+                driver,
+                ids,
                 self.model_efforts.as_ref(),
+                self.supported_efforts.as_ref(),
                 patch,
             )
             && (self.driver != Some(OfficialDriver::Antigravity)
@@ -689,6 +818,8 @@ impl ConfigView {
             .as_ref()
             .is_none_or(|p| params.provider_id.as_ref() == Some(&p.id))
             && (self.model.is_none() || params.model_key.is_some())
+            && self.roles.is_some()
+                == (params.roles == Some(true) && self.state == ConfigState::Editable)
     }
 
     pub(crate) fn validate(&self) -> BridgeResult<()> {
@@ -712,6 +843,15 @@ impl ConfigView {
         };
         if !state_valid
             || self.saved_revision.is_empty()
+            || self.roles.as_ref().is_some_and(|roles| {
+                self.state != ConfigState::Editable
+                    || self.provider.is_some()
+                    || self.model.is_some()
+                    || !roles.iter().all(custom_role)
+                    || !roles
+                        .windows(2)
+                        .all(|pair| pair[0].as_str() < pair[1].as_str())
+            })
             || self.runtime_revision.as_deref() == Some("")
             || self.restart_required
                 != self
@@ -746,8 +886,40 @@ impl ConfigDiagnostic {
 }
 
 impl ProviderView {
+    pub(crate) fn local_command(&self) -> bool {
+        self.acp_profile.as_deref() == Some("local-command")
+    }
+
     fn valid(&self) -> bool {
-        if !valid_supported_efforts(self.driver, self.model_ids.as_deref(), self.supported_efforts.as_ref(), false) {
+        if self.local_command() {
+            if self.driver != Some(OfficialDriver::Acp)
+                || self.auth_mode != Some(AuthMode::Local)
+                || self.id.len() > 64
+                || self.id.contains('.')
+                || !crate::wire::token(&self.id)
+                || self.permission_mode.is_some()
+                || !valid_local_command(
+                    self.executable.as_deref(),
+                    self.acp_args.as_deref(),
+                    self.acp_mode.as_deref(),
+                    false,
+                )
+            {
+                return false;
+            }
+        } else if self.acp_args.is_some()
+            || self.acp_mode.is_some()
+            || self.driver == Some(OfficialDriver::Acp)
+                && (self.model_efforts.is_some() || self.supported_efforts.is_some())
+        {
+            return false;
+        }
+        if !valid_supported_efforts(
+            self.driver,
+            self.model_ids.as_deref(),
+            self.supported_efforts.as_ref(),
+            false,
+        ) {
             return false;
         }
         match (self.driver, &self.options) {
@@ -759,19 +931,20 @@ impl ProviderView {
                         self.driver,
                         self.model_ids.as_deref(),
                         self.model_efforts.as_ref(),
+                        self.supported_efforts.as_ref(),
                         false,
                     )
                     && (driver != OfficialDriver::Antigravity
                         || self.auth_mode != Some(AuthMode::Isolated))
                     && self.env.as_ref().is_none_or(ProviderLocale::valid)
-                    && self
-                        .acp_profile
-                        .as_ref()
-                        .is_none_or(|p| driver == OfficialDriver::Acp && p == "kimi-code")
+                    && self.acp_profile.as_ref().is_none_or(|p| {
+                        driver == OfficialDriver::Acp && (p == "kimi-code" || self.local_command())
+                    })
             }
             (None, Some(opts)) => {
                 self.executable.is_none()
                     && self.auth_mode.is_none()
+                    && self.permission_mode.is_none()
                     && self.model_ids.is_none()
                     && self.model_efforts.is_none()
                     && self.env.is_none()

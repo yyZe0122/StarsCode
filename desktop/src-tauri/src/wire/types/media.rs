@@ -366,12 +366,11 @@ impl StartTurnParams {
         if self.handoff.as_ref().is_some_and(|h| {
             self.attachments.is_some()
                 || self.session_id.is_none()
-                || !matches!(self.driver.as_deref(), Some("native" | "codex" | "claude"))
+                || self.driver.is_none()
                 || self.model.is_none()
                 || self.role.is_some()
                 || h.base_seq == super::Sequence::ZERO
-                || h.body.trim().is_empty()
-                || h.body.len() > 8192
+                || !super::valid_handoff_body(&h.body)
                 || !digest(&h.confirmation_sha256)
         }) || self.input.len() > crate::wire::MAX_PAYLOAD
             // Text turns may also replay video or authorize a drawing tool.
@@ -381,10 +380,6 @@ impl StartTurnParams {
             )
             || self.driver.as_deref() == Some("antigravity") && self.attachments.is_some()
             || !matches!(self.mode.as_deref(), None | Some("agent" | "plan"))
-            || self
-                .role
-                .as_deref()
-                .is_some_and(|role| role == "web" || role.parse::<ProfileId>().is_err())
             || self.provider.as_deref().is_some_and(|s| !selection(s))
             || self.model.as_ref().is_some_and(|s| {
                 !s.split_once('/').is_some_and(|(provider, model)| {

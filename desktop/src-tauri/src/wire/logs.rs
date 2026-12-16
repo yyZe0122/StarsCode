@@ -87,7 +87,7 @@ pub(crate) async fn negotiate(
         io.write_all(&offer).await.map_err(|_| transport())?;
         let mut header = [0; 4];
         io.read_exact(&mut header).await.map_err(|_| transport())?;
-        super::read_body(io, header).await
+        super::read_body(io, header, MAX_PAYLOAD).await
     })
     .await
     .map_err(|_| transport())?

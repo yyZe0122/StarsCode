@@ -10,6 +10,8 @@ use super::{
 use crate::wire::{Fields, MAX_RECEIPT};
 
 profile_object!(WorkflowDecideParams {
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    prompt_language: Option<super::PromptLanguage>,
     workspace: String,
     tree_id: CoreId,
     pending_id: CoreId,

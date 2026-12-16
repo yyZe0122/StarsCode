@@ -1,12 +1,15 @@
 use serde::{Deserialize, Deserializer, Serialize, de};
 
+use super::super::Fields;
 use super::{
-    BridgeError, BridgeResult, CandidateNotice, CoreId, LineageEntry, Sequence,
-    candidate::{CandidateChain, Stage}, deserialize_object, history_bounds,
-    matches_history_cursors, present, valid_timestamp,
+    BridgeError, BridgeResult, CandidateNotice, CoreId, LineageEntry, RequestId, Sequence,
+    TreeEvent,
+    candidate::{CandidateChain, Stage},
+    decode_json, deserialize_object, history_bounds, matches_history_cursors, present,
+    valid_timestamp,
 };
 
-const INLINE_BYTES: usize = 8 << 10;
+pub(super) const INLINE_BYTES: usize = 8 << 10;
 const CHUNK_BYTES: usize = 64 << 10;
 const MAX_INPUT_BYTES: usize = 1 << 20;
 
@@ -46,6 +49,10 @@ wire_object!(
 );
 
 impl HistoryInput {
+    pub(super) fn valid_steer(&self) -> bool {
+        self.valid_for(HistoryInputKind::User) && self.bytes.is_none_or(|n| n <= INLINE_BYTES)
+    }
+
     pub(super) fn valid_for(&self, kind: HistoryInputKind) -> bool {
         use HistoryInputState::*;
         if self.kind != kind || kind == HistoryInputKind::User && self.state == Truncated {
@@ -142,6 +149,7 @@ wire_enum!(
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
     pub enum TaskHistoryRecordType {
         RunStarted => "run.started",
+        SteerApplied => "steer.applied",
         RunFinished => "run.finished",
         TaskAdmitted => "task.admitted",
         CandidateSwitched => "candidate.switched",
@@ -168,6 +176,18 @@ wire_object!(
         admission_seq: Sequence,
         #[serde(rename = "type")]
         record_type: TaskHistoryRecordType,
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        steer_id: Option<RequestId>,
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        steered: Option<bool>,
         #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
         candidate: Option<CandidateNotice>,
         #[serde(
@@ -278,6 +298,45 @@ impl TaskHistoryPage {
     }
 }
 
+fn valid_task_start_reason(code: &str) -> bool {
+    matches!(
+        code,
+        "runtime_directory_error"
+            | "official_permission_unavailable"
+            | "config_error"
+            | "rules_error"
+            | "deadline_exceeded"
+            | "task_budget_exceeded"
+            | "binding_mismatch"
+            | "task_start_failed"
+            | "worktree_unresolved"
+            | "worktree_checkout_failed"
+            | "worktree_unavailable"
+            | "worktree_invalid_root"
+    )
+}
+
+impl TreeEvent {
+    pub(crate) fn validate_task_state(&self, tree: &CoreId) -> BridgeResult<()> {
+        if self.event_type == "task.state" {
+            let mut payload: Fields = decode_json(&self.payload)?;
+            if let Some(reason) = payload.optional::<String>("reason")? {
+                payload.take::<CoreId>("run_id")?;
+                let admission = payload.take::<u64>("admission_seq")?;
+                if !(1..self.seq.get()).contains(&admission)
+                    || !valid_task_start_reason(&reason)
+                    || payload.take::<String>("state")? != "failed"
+                    || &payload.take::<CoreId>("task_id")? == tree
+                {
+                    return Err(BridgeError::protocol("invalid task startup failure reason"));
+                }
+                payload.finish()?;
+            }
+        }
+        Ok(())
+    }
+}
+
 impl TaskHistoryRecord {
     // A page can start inside a call. Only a new admission may switch calls.
     fn follows(&self, previous: &Self) -> bool {
@@ -292,9 +351,13 @@ impl TaskHistoryRecord {
         let admission = matches!(self.record_type, RunStarted | TaskAdmitted);
         let tool = matches!(self.record_type, ToolStart | ToolProgress | ToolEnd);
         if (self.admission_seq == self.seq) != admission
-            || !admission && self.input.is_some()
+            || !admission && self.record_type != SteerApplied && self.input.is_some()
+            || self.steer_id.is_some() != (self.record_type == SteerApplied)
+            || self
+                .steered
+                .is_some_and(|v| !v || self.record_type != RunStarted)
             || self.record_type != ChildAdmitted && self.child.is_some()
-            || self.record_type != TaskCancelRequested && self.reason.is_some()
+            || !matches!(self.record_type, TaskCancelRequested | TaskState) && self.reason.is_some()
             || !matches!(self.record_type, RunFinished | TaskEnd | TaskState)
                 && self.state.is_some()
             || !tool && self.tool.is_some()
@@ -308,6 +371,7 @@ impl TaskHistoryRecord {
             return false;
         }
         match self.record_type {
+            SteerApplied => root && self.input.as_ref().is_some_and(HistoryInput::valid_steer),
             RunStarted => {
                 root && self
                     .input
@@ -337,8 +401,11 @@ impl TaskHistoryRecord {
             TaskStart => !root,
             CandidateSwitched => self.candidate.is_some(),
             TaskState => match self.state.as_deref() {
-                Some("running" | "waiting") => true,
-                Some("failed" | "cancelled") => !root,
+                Some("running" | "waiting") => self.reason.is_none(),
+                Some("cancelled") => !root && self.reason.is_none(),
+                Some("failed") => {
+                    !root && self.reason.as_deref().is_none_or(valid_task_start_reason)
+                }
                 _ => false,
             },
             TaskCancelRequested => match self.reason.as_deref() {

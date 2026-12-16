@@ -147,6 +147,19 @@ fn is_workspace_key(text: &str) -> bool {
     is_lower_hex(text, 64)
 }
 
+// A Rust str already excludes invalid Unicode. Preserve the original spelling
+// for equality, UTF-8 ordering and references, including surrounding spaces.
+fn valid_business_id(text: &str) -> bool {
+    text.len() <= 64 * 4
+        && text.chars().count() <= 64
+        && text.chars().any(|ch| !ch.is_whitespace())
+        && !text.chars().any(char::is_control)
+}
+
+fn valid_root_role(role: &str) -> bool {
+    role != "web" && valid_business_id(role)
+}
+
 fn is_request_id(text: &str) -> bool {
     (1..=64).contains(&text.len())
         && text
@@ -237,6 +250,7 @@ pub enum Capability {
     HumanInteractions,
     LatestRoot,
     ListRoots,
+    ListWorkflowRuns,
     MediaAttachments,
     MediaExport,
     MediaOutput,
@@ -245,23 +259,29 @@ pub enum Capability {
     ModelMetadataRefresh,
     ModelRules,
     OfficialCliCheck,
+    AcpLocalCommand,
+    AcpInspect,
     OfficialLocalAuth,
     OfficialModelsDiscover,
     ModelFallbackNotice,
     OfficialSetupCheck,
     PresetModelsDiscover,
     ProfileModelCandidates,
+    ProfileUsage,
     ProviderModelsDiscover,
     ProviderProbe,
     RootHistory,
     RootView,
+    SessionAgentStatus,
     SessionManage,
+    SharedContext,
     TaskCancel,
     TaskHistory,
     Tree,
     TurnEffort,
     TurnHandoff,
     TurnSelection,
+    TurnSteering,
     WorkflowModelSelection,
     WorkflowsControl,
     WorkflowsManage,
@@ -283,6 +303,7 @@ impl Capability {
         Self::HumanInteractions,
         Self::LatestRoot,
         Self::ListRoots,
+        Self::ListWorkflowRuns,
         Self::MediaAttachments,
         Self::MediaExport,
         Self::MediaOutput,
@@ -291,23 +312,29 @@ impl Capability {
         Self::ModelMetadataRefresh,
         Self::ModelRules,
         Self::OfficialCliCheck,
+        Self::AcpLocalCommand,
+        Self::AcpInspect,
         Self::OfficialLocalAuth,
         Self::OfficialModelsDiscover,
         Self::ModelFallbackNotice,
         Self::OfficialSetupCheck,
         Self::PresetModelsDiscover,
         Self::ProfileModelCandidates,
+        Self::ProfileUsage,
         Self::ProviderModelsDiscover,
         Self::ProviderProbe,
         Self::RootHistory,
         Self::RootView,
+        Self::SessionAgentStatus,
         Self::SessionManage,
+        Self::SharedContext,
         Self::TaskCancel,
         Self::TaskHistory,
         Self::Tree,
         Self::TurnEffort,
         Self::TurnHandoff,
         Self::TurnSelection,
+        Self::TurnSteering,
         Self::WorkflowModelSelection,
         Self::WorkflowsControl,
         Self::WorkflowsManage,
@@ -329,6 +356,7 @@ impl Capability {
             Self::HumanInteractions => "human_interactions",
             Self::LatestRoot => "latest_root",
             Self::ListRoots => "list_roots",
+            Self::ListWorkflowRuns => "list_workflow_runs",
             Self::MediaAttachments => "media_attachments",
             Self::MediaExport => "media_export",
             Self::MediaOutput => "media_output",
@@ -337,23 +365,29 @@ impl Capability {
             Self::ModelMetadataRefresh => "model_metadata_refresh",
             Self::ModelRules => "model_rules",
             Self::OfficialCliCheck => "official_cli_check",
+            Self::AcpLocalCommand => "acp_local_command",
+            Self::AcpInspect => "acp_inspect",
             Self::OfficialLocalAuth => "official_local_auth",
             Self::OfficialModelsDiscover => "official_models_discover",
             Self::ModelFallbackNotice => "model_fallback_notice",
             Self::OfficialSetupCheck => "official_setup_check",
             Self::PresetModelsDiscover => "preset_models_discover",
             Self::ProfileModelCandidates => "profile_model_candidates",
+            Self::ProfileUsage => "profile_usage",
             Self::ProviderModelsDiscover => "provider_models_discover",
             Self::ProviderProbe => "provider_probe",
             Self::RootHistory => "root_history",
             Self::RootView => "root_view",
+            Self::SessionAgentStatus => "session_agent_status",
             Self::SessionManage => "session_manage",
+            Self::SharedContext => "shared_context",
             Self::TaskCancel => "task_cancel",
             Self::TaskHistory => "task_history",
             Self::Tree => "tree",
             Self::TurnEffort => "turn_effort",
             Self::TurnHandoff => "turn_handoff",
             Self::TurnSelection => "turn_selection",
+            Self::TurnSteering => "turn_steering",
             Self::WorkflowModelSelection => "workflow_model_selection",
             Self::WorkflowsControl => "workflows_control",
             Self::WorkflowsManage => "workflows_manage",
@@ -378,6 +412,12 @@ pub struct Negotiated {
 impl Negotiated {
     pub fn supports(&self, capability: Capability) -> bool {
         self.capabilities.contains(&capability)
+    }
+
+    pub(crate) fn supports_local_command(&self) -> bool {
+        self.supports(Capability::ConfigManage)
+            && self.supports(Capability::OfficialLocalAuth)
+            && self.supports(Capability::AcpLocalCommand)
     }
 
     pub fn supports_video_input(&self) -> bool {
@@ -469,6 +509,8 @@ pub use candidate::{CandidateNotice, CandidateStep};
 pub(super) use candidate::turn_effort as valid_turn_effort;
 mod config;
 pub use config::*;
+mod execution_index;
+pub use execution_index::*;
 mod history;
 pub use history::*;
 mod inspection;
@@ -481,6 +523,10 @@ mod model_rules;
 pub use model_rules::*;
 mod profiles;
 pub use profiles::*;
+mod shared_context;
+pub use shared_context::*;
+mod steering;
+pub use steering::*;
 mod workflow_control;
 pub use workflow_control::*;
 mod workflow_view;
@@ -685,8 +731,18 @@ wire_object!(
 pub(crate) const PROFILE_START_CAPABILITIES: &[Capability] =
     &[Capability::AgentProfilesUse, Capability::TurnSelection];
 
+wire_enum!(
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+    pub enum PromptLanguage {
+        Zh => "zh",
+        En => "en",
+    }
+);
+
 profiles::profile_object!(
     StartTurnParams {
+        #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+        prompt_language: Option<PromptLanguage>,
         workspace: String,
         input: String,
         #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
@@ -755,12 +811,19 @@ impl StartTurnParams {
     }
 
     pub(super) fn validate(&self, media: bool) -> BridgeResult<()> {
+        if self
+            .role
+            .as_deref()
+            .is_some_and(|role| !valid_root_role(role))
+        {
+            return Err(BridgeError::invalid("invalid root role"));
+        }
         if self.effort.as_ref().is_some_and(|value| {
             !valid_turn_effort(self.driver.as_deref().unwrap_or("native"), value)
         }) {
             return Err(BridgeError::invalid("invalid turn effort"));
         }
-        if media || self.attachments.is_some() {
+        if media || self.attachments.is_some() || self.handoff.is_some() {
             self.validate_media_turn()?;
         }
         if self.attachments.is_none() && self.input.trim().is_empty() {
@@ -774,7 +837,7 @@ impl StartTurnParams {
         } else if self
             .handoff
             .as_ref()
-            .is_some_and(|handoff| !handoff.confirmed)
+            .is_some_and(|handoff| !handoff.confirmed || !handoff.matches(&self.input))
         {
             return Err(BridgeError::invalid("handoff must be explicitly confirmed"));
         }
@@ -784,12 +847,22 @@ impl StartTurnParams {
 
 wire_object!(
     pub struct HandoffConfirmation {
+        #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+        context: Option<HandoffContext>,
+        #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+        action: Option<HandoffAction>,
+        #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+        confirm_new: Option<bool>,
         confirmed: bool,
         base_seq: Sequence,
         body: String,
         confirmation_sha256: String,
     }
 );
+
+fn valid_handoff_body(body: &str) -> bool {
+    body.len() <= super::MAX_HANDOFF_BODY && !body.trim().is_empty()
+}
 
 wire_object!(
     pub struct RunParams {
@@ -851,6 +924,10 @@ wire_object!(
 wire_object!(
     pub struct PrepareHandoffParams {
         #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+        prompt_language: Option<PromptLanguage>,
+        #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+        context: Option<HandoffContext>,
+        #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
         effort: Option<String>,
         workspace: String,
         tree_id: CoreId,
@@ -876,6 +953,28 @@ wire_object!(
         body: Option<String>,
     }
 );
+
+impl PrepareHandoffParams {
+    pub(super) fn validate(&self) -> BridgeResult<()> {
+        if !self.valid_target() || self
+            .body
+            .as_deref()
+            .is_some_and(|body| !valid_handoff_body(body))
+        {
+            return Err(BridgeError::invalid(
+                "handoff body must be nonblank and at most 5 MiB",
+            ));
+        }
+        if self
+            .effort
+            .as_ref()
+            .is_some_and(|v| !valid_turn_effort(&self.driver, v))
+        {
+            return Err(BridgeError::invalid("invalid handoff effort"));
+        }
+        Ok(())
+    }
+}
 
 wire_object!(
     pub struct SubscribeParams {
@@ -952,12 +1051,50 @@ wire_object!(
         next_after_id: Option<CoreId>,
     }
 );
+wire_enum!(
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+    pub enum SessionAgent {
+        Native => "native",
+        Codex => "codex",
+        Claude => "claude",
+        Antigravity => "antigravity",
+        KimiCode => "kimi-code",
+        LocalCommand => "local-command",
+        Unknown => "unknown",
+    }
+);
+
+wire_enum!(
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+    pub enum SessionState {
+        Running => "running",
+        Waiting => "waiting",
+        Completed => "completed",
+        Failed => "failed",
+        Cancelled => "cancelled",
+        Unresolved => "unresolved",
+        Unknown => "unknown",
+    }
+);
+
 wire_object!(
     pub struct SessionSummary {
         tree_id: CoreId,
         title: String,
         updated_at: String,
         head_seq: Sequence,
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        agent: Option<SessionAgent>,
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        state: Option<SessionState>,
     }
 );
 
@@ -1179,6 +1316,7 @@ wire_enum!(
     #[derive(Debug, Clone, Copy, Serialize)]
     pub enum HistoryRecordType {
         RunStarted => "run.started",
+        SteerApplied => "steer.applied",
         RunFinished => "run.finished",
         CandidateSwitched => "candidate.switched",
         Delta => "delta",
@@ -1198,6 +1336,12 @@ profiles::profile_object!(
         run_id: CoreId,
         #[serde(rename = "type")]
         record_type: HistoryRecordType,
+        #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+        steer_id: Option<RequestId>,
+        #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+        steered: Option<bool>,
+        #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
         #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
         candidate: Option<CandidateNotice>,
         #[serde(
@@ -1287,11 +1431,22 @@ wire_enum!(
     }
 );
 
+// Root views, handoff previews and historical handoffs share this wire field.
+fn root_role<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    let role = String::deserialize(deserializer)?;
+    if !valid_root_role(&role) {
+        return Err(de::Error::custom("invalid root role"));
+    }
+    Ok(role)
+}
+
 wire_object!(
+    #[derive(PartialEq, Eq)]
     pub struct HandoffSelection {
         driver: String,
         provider: String,
         model: String,
+        #[serde(deserialize_with = "root_role")]
         role: String,
         requested_mode: String,
         effective_mode: String,
@@ -1306,6 +1461,7 @@ wire_object!(
 );
 
 wire_object!(
+    #[derive(PartialEq, Eq)]
     pub struct HandoffBinding {
         seq: Sequence,
         selection: HandoffSelection,
@@ -1313,6 +1469,8 @@ wire_object!(
 );
 wire_object!(
     pub struct PreparedHandoff {
+        #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+        plan: Option<HandoffPlan>,
         source: HandoffBinding,
         target: HandoffSelection,
         base_seq: Sequence,
@@ -1322,8 +1480,31 @@ wire_object!(
         body: String,
     }
 );
+
+impl PreparedHandoff {
+    pub(super) fn validate(&self) -> BridgeResult<()> {
+        use sha2::{Digest, Sha256};
+        if self.source.seq == Sequence::ZERO || self.source.seq > self.base_seq
+            || !self.source.selection.valid_handoff_to(&self.target)
+            || self.target.backend_ref.is_some() != self.plan.as_ref().is_some_and(|p| p.action == HandoffAction::Resume)
+            || self.plan.as_ref().is_some_and(|p| !p.valid(self))
+            || !valid_handoff_body(&self.body)
+            || self.bytes != self.body.len()
+            || self.sha256 != lower_hex(&Sha256::digest(self.body.as_bytes()))
+            || !is_lower_hex(&self.confirmation_sha256, 64)
+        {
+            return Err(BridgeError::protocol("invalid handoff preview"));
+        }
+        Ok(())
+    }
+}
+
 wire_object!(
     pub struct TurnHandoff {
+        #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+        import: Option<HandoffImport>,
+        #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
         source: HandoffBinding,
         target: HandoffSelection,
         base_seq: Sequence,
@@ -1451,6 +1632,7 @@ impl ListSessionsResult {
                 || valid_timestamp(&entry.updated_at).is_none()
                 || entry.head_seq == Sequence::ZERO
                 || !valid_session_title(&entry.title)
+                || entry.agent.is_some() != entry.state.is_some()
             {
                 return Err(BridgeError::protocol("invalid list_sessions entry"));
             }
@@ -1564,31 +1746,31 @@ impl RootView {
 }
 
 impl HandoffSelection {
-    fn validate_root_binding(&self) -> BridgeResult<()> {
+    fn valid_selection(&self) -> bool {
         let selection_value = |value: &str| !value.is_empty() && value.trim() == value;
         let model_valid = self.model.split_once('/').is_some_and(|(provider, model)| {
             selection_value(provider) && selection_value(model) && provider == self.provider
         });
-        let role_valid = self.role.len() <= 64
-            && self
-                .role
-                .as_bytes()
-                .first()
-                .is_some_and(u8::is_ascii_lowercase)
-            && self
-                .role
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"_-".contains(&b));
-        if !model_valid
-            || !selection_value(&self.driver)
-            || !role_valid
-            || !matches!(self.requested_mode.as_str(), "agent" | "plan")
-            || !matches!(self.effective_mode.as_str(), "agent" | "plan")
-            || self.effective_permission & !0b1111 != 0
-            || self.requested_mode == "plan" && self.effective_mode != "plan"
-            || self.effective_mode == "plan" && self.effective_permission & 0b0111 != 0
-            || self.backend_ref.as_deref().unwrap_or_default().is_empty()
-        {
+        model_valid
+            && selection_value(&self.driver)
+            && matches!(self.requested_mode.as_str(), "agent" | "plan")
+            && matches!(self.effective_mode.as_str(), "agent" | "plan")
+            && self.effective_permission & !0b1111 == 0
+            && (self.effective_mode == "plan" || (self.requested_mode != "plan" && self.role != "explore"))
+            && (self.effective_mode != "plan" || self.effective_permission & 0b0111 == 0)
+            && self.backend_ref.as_ref().is_none_or(|r| !r.trim().is_empty())
+    }
+
+    fn valid_handoff_to(&self, target: &Self) -> bool {
+        shared_context::handoff_driver(&self.driver)
+            && shared_context::handoff_driver(&target.driver)
+            && self.validate_root_binding().is_ok()
+            && target.valid_selection()
+            && self.role == target.role
+    }
+
+    fn validate_root_binding(&self) -> BridgeResult<()> {
+        if !self.valid_selection() || self.backend_ref.is_none() {
             return Err(BridgeError::protocol("invalid root view selection"));
         }
         Ok(())
@@ -1721,6 +1903,14 @@ impl RootHistoryPage {
         let mut admission = None;
         for record in &self.records {
             use HistoryRecordType::*;
+            if let Some(reason) = &record.reason {
+                if !matches!(record.record_type, RunFinished)
+                    || record.state != Some(RunState::Failed)
+                    || reason != "official_permission_unavailable"
+                {
+                    return Err(BridgeError::protocol("invalid root failure reason"));
+                }
+            }
             // Even an ordinary start without a notice ends the preceding candidate chain.
             if matches!(record.record_type, RunStarted) {
                 admission = Some((&record.run_id, record.seq));
@@ -1740,7 +1930,7 @@ impl RootHistoryPage {
             }
             let fields_valid = match record.record_type {
                 CandidateSwitched if record.candidate.is_none() => false,
-                RunStarted | CandidateSwitched => {
+                RunStarted | CandidateSwitched | SteerApplied => {
                     record.text.is_none() && record.tool.is_none() && record.state.is_none()
                 }
                 RunFinished => {
@@ -1761,16 +1951,24 @@ impl RootHistoryPage {
                 }
             };
             if !fields_valid
+                || record.steer_id.is_some() != matches!(record.record_type, SteerApplied)
+                || record
+                    .steered
+                    .is_some_and(|v| !v || !matches!(record.record_type, RunStarted))
                 || record.media.as_ref().is_some_and(|media| {
                     !matches!(record.record_type, RunFinished)
                         || record.state != Some(RunState::Completed)
                         || media.mime != MediaMime::Webp
                         || !media.valid_for(&self.tree_id)
                 })
-                || record.input.as_ref().is_some_and(|input| {
-                    !matches!(record.record_type, RunStarted)
-                        || !input.valid_for(HistoryInputKind::User)
-                })
+                || record
+                    .input
+                    .as_ref()
+                    .is_some_and(|input| match record.record_type {
+                        RunStarted => !input.valid_for(HistoryInputKind::User),
+                        SteerApplied => !input.valid_steer(),
+                        _ => true,
+                    })
                 || record.seq.get() <= previous
                 || record.seq > last
                 || self.run_id.as_ref().is_some_and(|id| id != &record.run_id)
@@ -1791,7 +1989,10 @@ impl RootHistoryPage {
                 record.media.is_some() && !params.include_media
                     || record.input.is_some()
                         != (params.include_input
-                            && matches!(record.record_type, HistoryRecordType::RunStarted))
+                            && matches!(
+                                record.record_type,
+                                HistoryRecordType::RunStarted | HistoryRecordType::SteerApplied
+                            ))
             })
         {
             return false;

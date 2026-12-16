@@ -526,7 +526,7 @@ async fn recover_real_approval(executable: &Path, pair: &FixtureCorePair) {
     fs::write(
         work.join(".codex-fixture.json"),
         json!({
-            "Config":config_spelling,"Behavior":"approval-hold",
+            "Config":config_spelling,"Behavior":"approval-hold","Approval":true,
         })
         .to_string(),
     )
@@ -534,7 +534,7 @@ async fn recover_real_approval(executable: &Path, pair: &FixtureCorePair) {
     fs::write(
         config.join("agent.json"),
         json!({
-            "model":"work/vendor/model","provider":{"work":{"driver":"codex","executable":driver}}
+            "model":"work/vendor/model","provider":{"work":{"driver":"codex","executable":driver,"permission_mode":"approval"}}
         })
         .to_string(),
     )
@@ -554,6 +554,7 @@ async fn recover_real_approval(executable: &Path, pair: &FixtureCorePair) {
         .start_reserved_turn(
             ticket,
             StartTurnParams {
+                prompt_language: None,
                 workspace: workspace.clone(),
                 input: "Approve one offline fixture command".into(),
                 driver: Some("codex".into()),

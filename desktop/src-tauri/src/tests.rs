@@ -38,11 +38,15 @@ pub(crate) async fn within<F: Future>(operation: F) -> F::Output {
 }
 
 pub(crate) async fn read_bytes(io: &mut (impl AsyncRead + Unpin)) -> Vec<u8> {
+    read_bytes_limited(io, wire::MAX_PAYLOAD).await
+}
+
+async fn read_bytes_limited(io: &mut (impl AsyncRead + Unpin), limit: usize) -> Vec<u8> {
     within(async {
         let mut header = [0_u8; 4];
         io.read_exact(&mut header).await.unwrap();
         let length = u32::from_be_bytes(header) as usize;
-        assert!((1..=wire::MAX_PAYLOAD).contains(&length));
+        assert!((1..=limit).contains(&length));
         let mut raw = header.to_vec();
         raw.resize(4 + length, 0);
         io.read_exact(&mut raw[4..]).await.unwrap();
@@ -155,6 +159,7 @@ impl Fixture {
 
     fn start(&self) -> StartTurnParams {
         StartTurnParams {
+            prompt_language: None,
             workspace: self.workspace(),
             input: "中文问题".into(),
             session_id: None,
@@ -194,6 +199,7 @@ async fn handshake(server: &mut NamedPipeServer, instance_id: &str, optional: &[
             "human_interactions",
             "latest_root",
             "list_roots",
+            "list_workflow_runs",
             "media_attachments",
             "media_export",
             "media_output",
@@ -202,23 +208,29 @@ async fn handshake(server: &mut NamedPipeServer, instance_id: &str, optional: &[
             "model_metadata_refresh",
             "model_rules",
             "official_cli_check",
+            "acp_local_command",
+            "acp_inspect",
             "official_local_auth",
             "official_models_discover",
             "model_fallback_notice",
             "official_setup_check",
             "preset_models_discover",
             "profile_model_candidates",
+            "profile_usage",
             "provider_models_discover",
             "provider_probe",
             "root_history",
             "root_view",
+            "session_agent_status",
             "session_manage",
+            "shared_context",
             "task_cancel",
             "task_history",
             "tree",
             "turn_effort",
             "turn_handoff",
             "turn_selection",
+            "turn_steering",
             "workflow_model_selection",
             "workflows_control",
             "workflows_manage",

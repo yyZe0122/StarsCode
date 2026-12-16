@@ -5,21 +5,17 @@ use serde_json::value::RawValue;
 
 use super::{
     BridgeError, BridgeResult, CatalogCapabilityState, WORKSPACE_INDEX_LIMIT, deserialize_object,
-    is_lower_hex, present, validate_index_limit, validate_index_page,
+    is_lower_hex, present, valid_business_id, validate_index_limit, validate_index_page,
 };
 use crate::wire::token;
 
 pub(crate) const MAX_PROFILE_BYTES: usize = 128 << 10;
 
-fn identifier(value: &str) -> bool {
-    value.len() <= 64 && token(value) && !value.contains('.')
-}
-
 fn revision(value: &str) -> bool {
     is_lower_hex(value, 64)
 }
 
-id_type!(ProfileId, identifier, "invalid profile identifier");
+id_type!(ProfileId, valid_business_id, "invalid profile identifier");
 id_type!(ProfileRevision, revision, "invalid profile revision");
 
 // Only save preconditions and deletion receipts can name an absent file.
@@ -35,7 +31,7 @@ id_type!(
 
 // Declaration order is the precedence order, from lowest to highest.
 wire_enum!(
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
     pub enum ProfileScope {
         Global => "global",
         Workspace => "workspace",
@@ -48,6 +44,18 @@ wire_enum!(
     pub enum ProfileState {
         Active => "active",
         Archived => "archived",
+    }
+);
+
+wire_enum!(
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+    pub enum WorkflowPreset {
+        Quick => "quick",
+        Review => "review",
+        Fix => "fix",
+        Delivery => "delivery",
+        Fullstack => "fullstack",
+        Docs => "docs",
     }
 );
 
@@ -153,6 +161,8 @@ profile_object!(ProfileArchiveParams {
 pub type ProfileDeleteParams = ProfileArchiveParams;
 
 profile_object!(ProfilePreflightParams {
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    prompt_language: Option<super::PromptLanguage>,
     workspace: String,
     #[serde(rename = "ref")]
     profile_ref: ProfileRef,
@@ -214,6 +224,8 @@ profile_object!(ProfilesListResult {
 profile_object!(ProfileSummary {
     profile_id: ProfileId,
     display_name: String,
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    kind: Option<ProfileKind>,
     scope: ProfileScope,
     revision: ProfileRevision,
     state: ProfileState,
@@ -221,6 +233,8 @@ profile_object!(ProfileSummary {
     shadows: Option<Vec<ProfileScope>>,
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     shadowed_by: Option<ProfileScope>,
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    workflow_preset: Option<WorkflowPreset>,
 });
 
 impl ProfileSummary {
@@ -273,7 +287,7 @@ impl ProfilesListResult {
 }
 
 wire_enum!(
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
     pub enum ProfileKind {
         Star => "star",
         Planet => "planet",
@@ -387,6 +401,8 @@ profile_object!(ProfileV1 {
     input_modalities: Vec<ProfileModality>,
     #[serde(default = "text_modalities")]
     output_modalities: Vec<ProfileModality>,
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    workflow_preset: Option<WorkflowPreset>,
 });
 
 impl ProfileV1 {
@@ -422,7 +438,7 @@ impl ProfileV1 {
         self.output_modalities.sort_unstable();
         if self.schema_version != 1
             || self.display_name.trim().is_empty()
-            || !identifier(&self.role)
+            || !valid_business_id(&self.role)
             || !self.valid_bindings()
             || !self.permission_ceiling.is_sorted_by(|a, b| a < b)
             || self.input_modalities.is_empty()
@@ -570,7 +586,7 @@ impl ProfileSelection {
         let requires_plan = self.requested_mode == ProfileMode::Plan || self.role == "explore";
         provider == self.provider
             && token(&self.driver)
-            && identifier(&self.role)
+            && valid_business_id(&self.role)
             && self.effective_permission & !ceiling == 0
             && (!requires_plan || self.effective_mode == ProfileMode::Plan)
             && (self.effective_mode != ProfileMode::Plan || self.effective_permission & 0b0111 == 0)
@@ -737,6 +753,9 @@ pub(crate) fn profile_use_receipt_error(code: &str) -> bool {
         || matches!(
             code,
             "invalid_handoff"
+                | "invalid_shared_context"
+                | "handoff_resume_unverified"
+                | "context_withdrawn"
                 | "handoff_unsupported"
                 | "handoff_context_overflow"
                 | "handoff_delivery_unconfirmed"
@@ -745,6 +764,9 @@ pub(crate) fn profile_use_receipt_error(code: &str) -> bool {
                 | "unsupported_session"
                 | "session_binding_missing"
                 | "session_connection_changed"
+                | "runtime_directory_error"
+                | "official_permission_unavailable"
+                | "model_route_failed"
                 | "workspace_mismatch"
                 | "run_busy"
                 | "engine_error"
@@ -768,4 +790,45 @@ pub(crate) fn profile_use_error(mut error: BridgeError) -> BridgeError {
         return error;
     }
     profile_error(error)
+}
+
+#[test]
+fn workflow_preset_wire() {
+    use super::WorkflowV1;
+
+    // Match the Go canonical fixtures byte for byte, with or without an origin.
+    const PROFILE: &str = r#"{"schema_version":1,"profile_id":"role","display_name":"Role","state":"active","kind":"planet","role":"general","initial_prompt":"","binding":{"slot":"default"},"mode":"plan","permission_ceiling":[],"worktree":"inherit","input_modalities":["text"],"output_modalities":["text"]}"#;
+    const GRAPH: &str = r#"{"schema_version":1,"workflow_id":"flow","display_name":"Flow","state":"active","nodes":[],"edges":[],"terminal_ids":[],"limits":{"default_node_retries":0,"max_reworks_per_edge":0,"max_total_attempts":8}}"#;
+    const ROW: &str = r#"{"profile_id":"role","display_name":"Role","kind":"planet","scope":"global","revision":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","state":"active"}"#;
+    let append = |base: &str, value: &str| {
+        format!(r#"{},"workflow_preset":{}}}"#, &base[..base.len() - 1], value)
+    };
+    for key in ["", "quick", "review", "fix", "delivery", "fullstack", "docs"] {
+        let input = |base: &str| match key {
+            "" => base.to_owned(),
+            _ => append(base, &format!(r#""{key}""#)),
+        };
+        let mut profile: ProfileV1 = serde_json::from_str(&input(PROFILE)).unwrap();
+        let mut graph: WorkflowV1 = serde_json::from_str(&input(GRAPH)).unwrap();
+        let row: ProfileSummary = serde_json::from_str(&input(ROW)).unwrap();
+        assert_eq!(profile.canonical().unwrap(), input(PROFILE));
+        assert_eq!(graph.canonical().unwrap(), input(GRAPH));
+        assert_eq!(serde_json::to_string(&row).unwrap(), input(ROW));
+    }
+    for value in [
+        r#""""#,
+        "null",
+        "false",
+        "42",
+        "[]",
+        r#"{"quick":null}"#,
+        r#""Review""#,
+        r#"" docs""#,
+        r#""other""#,
+        r#""docs","workflow_\u0070reset":"review""#,
+    ] {
+        assert!(serde_json::from_str::<ProfileV1>(&append(PROFILE, value)).is_err());
+        assert!(serde_json::from_str::<WorkflowV1>(&append(GRAPH, value)).is_err());
+        assert!(serde_json::from_str::<ProfileSummary>(&append(ROW, value)).is_err());
+    }
 }

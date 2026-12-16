@@ -1,4 +1,6 @@
 use super::*;
+
+mod shared;
 use serde_json::{Value, json};
 use tokio::io::duplex;
 
@@ -16,6 +18,50 @@ fn event(payload: Value) -> Value {
         "event": {"seq": "9007199254740993", "at": "2026-01-02T03:04:05.123456789Z",
             "type": "delta", "payload": payload},
     })
+}
+
+#[test]
+fn prompt_language_is_a_strict_optional_request_field() {
+    fn check<T: serde::de::DeserializeOwned + serde::Serialize>(mut params: Value) {
+        let round_trip = |v: &Value| {
+            let decoded = serde_json::from_str::<T>(&v.to_string()).unwrap();
+            assert_eq!(&serde_json::to_value(decoded).unwrap(), v);
+        };
+        round_trip(&params);
+        let nested = params.get("draft").is_some();
+        if nested {
+            let mut misplaced = params.clone();
+            misplaced["prompt_language"] = json!("zh");
+            assert!(serde_json::from_value::<T>(misplaced).is_err());
+        }
+        for lang in ["en", "zh"] {
+            let target = if nested { &mut params["draft"] } else { &mut params };
+            target["prompt_language"] = json!(lang);
+            round_trip(&params);
+        }
+        for bad in [
+            "null", r#""""#, r#""system""#, r#""zh-CN""#, r#""EN""#, "false",
+            r#"{"zh":null}"#, r#""zh","prompt_\u006canguage":"en""#,
+        ] {
+            let raw = params.to_string().replace(r#""prompt_language":"zh""#, &format!(r#""prompt_language":{bad}"#));
+            assert!(serde_json::from_str::<T>(&raw).is_err(), "accepted {bad}");
+        }
+    }
+    let profile = json!({"scope":"global","profile_id":"star","revision":"a".repeat(64)});
+    let workflow = json!({"scope":"global","workflow_id":"demo","revision":"b".repeat(64)});
+    let rule = json!({"target":{"scope":"global","model":"p/chat"},"expected_revision":"c".repeat(64),"text":"原文"});
+    check::<StartTurnParams>(json!({"workspace":"work","input":"原文"}));
+    check::<StartTurnParams>(json!({"workspace":"work","input":"原文","profile_ref":profile}));
+    check::<PrepareHandoffParams>(json!({"workspace":"work","tree_id":TREE,"driver":"codex","model":"p/chat"}));
+    check::<ReadSharedContextParams>(json!({"workspace":"work","tree_id":TREE,"head_seq":"7",
+        "target":{"driver":"codex","model":"p/chat","action":"open","mode":"plan"}}));
+    check::<ProfilePreflightParams>(json!({"workspace":"work","ref":profile}));
+    check::<WorkflowPreflightParams>(json!({"workspace":"work","workflow_ref":workflow}));
+    check::<WorkflowStartParams>(json!({"workspace":"work","workflow_ref":workflow,"input":"原文"}));
+    check::<WorkflowDecideParams>(json!({"workspace":"work","tree_id":TREE,"pending_id":INSTANCE,
+        "expected_state_seq":"7","action":"continue","args":{}}));
+    check::<ModelRuleDraft>(rule.clone());
+    check::<ModelRuleSaveParams>(json!({"draft":rule,"preview_revision":"d".repeat(64)}));
 }
 
 #[test]
@@ -301,6 +347,12 @@ fn negotiated_capabilities_are_bounded_by_the_original_offer() {
         (
             1,
             7,
+            vec!["tree", "root_view", "session_agent_status"],
+            "protocol_error",
+        ),
+        (
+            1,
+            7,
             vec!["tree", "root_view", "turn_rules"],
             "protocol_error",
         ),
@@ -326,6 +378,7 @@ fn negotiated_capabilities_are_bounded_by_the_original_offer() {
             "human_interactions",
             "latest_root",
             "list_roots",
+            "list_workflow_runs",
             "media_attachments",
             "media_export",
             "media_output",
@@ -334,23 +387,29 @@ fn negotiated_capabilities_are_bounded_by_the_original_offer() {
             "model_metadata_refresh",
             "model_rules",
             "official_cli_check",
+            "acp_local_command",
+            "acp_inspect",
             "official_local_auth",
             "official_models_discover",
             "model_fallback_notice",
             "official_setup_check",
             "preset_models_discover",
             "profile_model_candidates",
+            "profile_usage",
             "provider_models_discover",
             "provider_probe",
             "root_history",
             "root_view",
+            "session_agent_status",
             "session_manage",
+            "shared_context",
             "task_cancel",
             "task_history",
             "tree",
             "turn_effort",
             "turn_handoff",
             "turn_selection",
+            "turn_steering",
             "workflow_model_selection",
             "workflows_control",
             "workflows_manage",

@@ -16,6 +16,8 @@ use tokio::time::timeout;
 use types::*;
 
 pub(crate) const MAX_PAYLOAD: usize = 1 << 20;
+pub(crate) const MAX_HANDOFF_BODY: usize = 5 << 20;
+const MAX_PREVIEW_PAYLOAD: usize = MAX_PAYLOAD + 6 * MAX_HANDOFF_BODY;
 pub(crate) const MAX_RECEIPT: usize = 1 << 10; // Includes the four-byte length header.
 pub(crate) const FRAME_TIMEOUT: Duration = Duration::from_secs(5);
 const MAJOR: u32 = 1;
@@ -39,6 +41,63 @@ pub(crate) enum Frame {
 }
 
 impl Frame {
+    pub(crate) fn check_session_status(&self, ack: &Negotiated) -> BridgeResult<()> {
+        if let Self::Result(_, reply) = self
+            && let Reply::ListSessions(page) = reply.as_ref()
+        {
+            let granted = ack.supports(Capability::SessionAgentStatus);
+            if !ack.supports(Capability::WorkspaceIndex)
+                || page
+                    .sessions
+                    .iter()
+                    .any(|row| row.agent.is_some() != granted)
+            {
+                return Err(BridgeError::protocol("session status capability mismatch"));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_shared_context(&self, ack: &Negotiated) -> BridgeResult<()> {
+        if let Self::Result(_, reply) = self {
+            let shared = match reply.as_ref() {
+                Reply::SharedContext(_) => true,
+                Reply::PrepareHandoff(v) => v.plan.is_some(),
+                Reply::TurnHandoff(Some(v)) => v.reason.is_some() || v.import.is_some(),
+                _ => false,
+            };
+            if shared && !ack.supports_shared_context() {
+                return Err(BridgeError::protocol("shared context capability mismatch"));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_steering(&self, ack: &Negotiated) -> BridgeResult<()> {
+        if ack.supports(Capability::TurnSteering) {
+            return Ok(());
+        }
+        let restricted = match self {
+            Self::Result(_, reply) => match reply.as_ref() {
+                Reply::SteerTurn(_) | Reply::TurnSteers(_) => true,
+                Reply::RootHistory(page) => page
+                    .records
+                    .iter()
+                    .any(|row| row.steer_id.is_some() || row.steered.is_some()),
+                Reply::TaskHistory(page) => page
+                    .records
+                    .iter()
+                    .any(|row| row.steer_id.is_some() || row.steered.is_some()),
+                _ => false,
+            },
+            _ => false,
+        };
+        if restricted {
+            return Err(BridgeError::protocol("steering capability mismatch"));
+        }
+        Ok(())
+    }
+
     // Validate against this pipe's ACK before routing, including late frames
     // whose request or subscription has already been retired.
     pub(crate) fn check_candidates(&self, ack: &Negotiated) -> BridgeResult<()> {
@@ -79,6 +138,8 @@ pub(crate) enum Reply {
     ListRoots(ListRootsResult),
     ListWorkspaces(ListWorkspacesResult),
     ListSessions(ListSessionsResult),
+    ProfileUsage(UsagePage),
+    ListWorkflowRuns(WorkflowRunsPage),
     WorkspaceDiff(WorkspaceDiffPage),
     RootView(RootView),
     RootHistory(RootHistoryPage),
@@ -96,6 +157,7 @@ pub(crate) enum Reply {
     ModelMetadataRefresh(ModelMetadataRefreshReport),
     OfficialCliCheck(OfficialCliCheckReport),
     OfficialSetupCheck(OfficialSetupCheckReport),
+    AcpInspect(AcpInspectReport),
     OfficialModelsDiscover(OfficialModelsDiscoverReport),
     ProfilesList(ProfilesListResult),
     ProfileGet(Box<ProfileGetResult>),
@@ -115,18 +177,27 @@ pub(crate) enum Reply {
     MediaRead(MediaReadResult),
     MediaExport(MediaExportResult),
     StartTurn(StartTurnResult),
+    SteerTurn(SteerTurnResult),
+    TurnSteers(TurnSteersResult),
     Subscribe(SubscriptionBoundary),
     Interaction(InteractionDetail),
+    SharedContext(SharedContextPage),
     PrepareHandoff(PreparedHandoff),
     TurnHandoff(Option<TurnHandoff>),
 }
 
 impl Reply {
+    pub(crate) fn contains_local_command(&self) -> bool {
+        matches!(self, Self::ConfigGet(view) if view.provider.as_ref().is_some_and(ProviderView::local_command))
+    }
+
     pub(crate) fn contains_turn_effort(&self) -> bool {
         match self {
             Self::RootView(view) => view.effort.is_some() || view.effort_locked.is_some(),
             Self::ConfigCatalog(page) => page.items.iter().any(|item| item.efforts.is_some()),
-            Self::ConfigGet(view) => view.provider.as_ref().is_some_and(|p| p.supported_efforts.is_some()),
+            Self::ConfigGet(view) => view.provider.as_ref().is_some_and(|p| {
+                p.supported_efforts.is_some() || p.local_command() && p.model_efforts.is_some()
+            }),
             _ => false,
         }
     }
@@ -164,6 +235,8 @@ pub(crate) enum Command {
     ListRoots(ListRootsParams),
     ListWorkspaces(ListWorkspacesParams),
     ListSessions(ListSessionsParams),
+    ProfileUsage(ProfileUsageParams),
+    ListWorkflowRuns(ListWorkflowRunsParams),
     WorkspaceDiff(WorkspaceDiffParams),
     RenameRoot(RenameRootParams),
     DeleteRoot(DeleteRootParams),
@@ -186,6 +259,7 @@ pub(crate) enum Command {
     ModelMetadataRefresh(ModelMetadataRefreshParams),
     OfficialCliCheck(OfficialCliCheckParams),
     OfficialSetupCheck(OfficialSetupCheckParams),
+    AcpInspect(AcpInspectParams),
     OfficialModelsDiscover(OfficialModelsDiscoverParams),
     ProfilesList(ProfilesListParams),
     ProfileGet(ProfileGetParams),
@@ -212,6 +286,9 @@ pub(crate) enum Command {
     MediaRead(MediaReadParams),
     MediaExport(MediaExportParams),
     StartTurn(StartTurnParams),
+    SteerTurn(SteerTurnParams),
+    WithdrawSteer(WithdrawSteerParams),
+    GetTurnSteers(GetTurnSteersParams),
     CancelRun(RunParams),
     CancelTask(CancelTaskParams),
     Subscribe(SubscribeParams),
@@ -219,6 +296,8 @@ pub(crate) enum Command {
     GetInteraction(InteractionParams),
     AnswerApproval(ApprovalParams),
     AnswerQuestion(QuestionParams),
+    ReadSharedContext(ReadSharedContextParams),
+    UpdateSharedContext(UpdateSharedContextParams),
     PrepareHandoff(PrepareHandoffParams),
     GetTurnHandoff(RunParams),
 }
@@ -229,6 +308,8 @@ impl Command {
             Self::ListRoots(_) => "list_roots",
             Self::ListWorkspaces(_) => "list_workspaces",
             Self::ListSessions(_) => "list_sessions",
+            Self::ProfileUsage(_) => Capability::ProfileUsage.name(),
+            Self::ListWorkflowRuns(_) => Capability::ListWorkflowRuns.name(),
             Self::WorkspaceDiff(_) => Capability::WorkspaceDiff.name(),
             Self::RenameRoot(_) => "rename_root",
             Self::DeleteRoot(_) => "delete_root",
@@ -251,6 +332,7 @@ impl Command {
             Self::ModelMetadataRefresh(_) => Capability::ModelMetadataRefresh.name(),
             Self::OfficialCliCheck(_) => Capability::OfficialCliCheck.name(),
             Self::OfficialSetupCheck(_) => Capability::OfficialSetupCheck.name(),
+            Self::AcpInspect(_) => Capability::AcpInspect.name(),
             Self::OfficialModelsDiscover(_) => Capability::OfficialModelsDiscover.name(),
             Self::ProfilesList(_) => "profiles_list",
             Self::ProfileGet(_) => "profile_get",
@@ -277,6 +359,9 @@ impl Command {
             Self::MediaRead(_) => "media_read",
             Self::MediaExport(_) => "media_export",
             Self::StartTurn(_) => "start_turn",
+            Self::SteerTurn(_) => "steer_turn",
+            Self::WithdrawSteer(_) => "withdraw_steer",
+            Self::GetTurnSteers(_) => "get_turn_steers",
             Self::CancelRun(_) => "cancel_run",
             Self::CancelTask(_) => "cancel_task",
             Self::Subscribe(_) => "subscribe",
@@ -284,6 +369,8 @@ impl Command {
             Self::GetInteraction(_) => "get_interaction",
             Self::AnswerApproval(_) => "answer_approval",
             Self::AnswerQuestion(_) => "answer_question",
+            Self::ReadSharedContext(_) => "read_shared_context",
+            Self::UpdateSharedContext(_) => "update_shared_context",
             Self::PrepareHandoff(_) => "prepare_handoff",
             Self::GetTurnHandoff(_) => "get_turn_handoff",
         }
@@ -305,6 +392,7 @@ impl Command {
 
     pub(crate) fn is_reserved_start(&self, ack: &Negotiated) -> bool {
         matches!(self, Self::StartTurn(p) if p.profile_ref.is_some() || p.attachments.is_some()
+            || ack.supports_shared_context() || p.handoff.as_ref().is_some_and(|h| h.context.is_some())
             || ack.supports(Capability::MediaOutput) || ack.supports_video_input() && self.may_use_video())
     }
 
@@ -335,10 +423,20 @@ impl Command {
 
     pub(crate) fn require_capabilities(&self, ack: &Negotiated) -> BridgeResult<()> {
         use Capability::*;
-        let effort = match self {
-            Self::ConfigInit(p) => p.provider.fields.supported_efforts.is_some(),
+        let local_command = match self {
+            Self::ConfigInit(p) => p.provider.fields.uses_local_command(),
             Self::ConfigApply(p) => p.ops.iter().any(|op| {
-                matches!(op, ConfigOperation::PutProvider { fields, .. } if fields.supported_efforts.is_some())
+                matches!(op, ConfigOperation::PutProvider { fields, .. } if fields.uses_local_command())
+            }),
+            _ => false,
+        };
+        if local_command && !ack.supports_local_command() {
+            return Err(BridgeError::local("unsupported_command", "local ACP unavailable"));
+        }
+        let effort = match self {
+            Self::ConfigInit(p) => p.provider.fields.uses_turn_effort(),
+            Self::ConfigApply(p) => p.ops.iter().any(|op| {
+                matches!(op, ConfigOperation::PutProvider { fields, .. } if fields.uses_turn_effort())
             }),
             Self::PrepareHandoff(p) => p.effort.is_some(),
             Self::StartTurn(p) => p.effort.is_some(),
@@ -347,12 +445,14 @@ impl Command {
         if effort && !ack.supports(TurnEffort) {
             return Err(BridgeError::local("unsupported_command", "turn_effort required"));
         }
+        let local_efforts = ack.supports_local_command() && ack.supports(TurnEffort);
         let official_auth = match self {
             Self::ConfigInit(p) => p.provider.fields.uses_official_auth(),
             Self::ConfigApply(p) => p.ops.iter().any(|op| {
                 matches!(op, ConfigOperation::PutProvider { fields, .. } if fields.uses_official_auth())
             }),
             Self::ProfileSave(p) => p.profile.uses_antigravity(),
+            Self::ReadSharedContext(p) => p.target.as_ref().is_some_and(|t| t.driver == "antigravity"),
             Self::PrepareHandoff(p) => p.driver == "antigravity",
             Self::StartTurn(p) => p.driver.as_deref() == Some("antigravity"),
             _ => false,
@@ -401,9 +501,14 @@ impl Command {
             Self::MediaExport(_) => &[MediaExport],
             Self::ListRoots(_) => &[ListRoots],
             Self::ListWorkspaces(_) | Self::ListSessions(_) => &[WorkspaceIndex],
+            Self::ProfileUsage(_) => &[ProfileUsage, AgentProfilesRead],
+            Self::ListWorkflowRuns(_) => &[ListWorkflowRuns, WorkspaceIndex, WorkflowsView],
             Self::WorkspaceDiff(_) => &[WorkspaceDiff],
             Self::RenameRoot(_) | Self::DeleteRoot(_) => &[SessionManage],
             Self::CancelTask(_) => &[TaskCancel],
+            Self::SteerTurn(_) | Self::WithdrawSteer(_) | Self::GetTurnSteers(_) => {
+                STEERING_CAPABILITIES
+            }
             Self::RootHistory(params) if params.include_input => &[RootHistory, TaskHistory],
             Self::RootHistory(_) => &[RootHistory],
             Self::TaskHistory(_) | Self::HistoryInputRead(_) => &[TaskHistory],
@@ -411,12 +516,12 @@ impl Command {
             Self::ModelRulePreview(p) | Self::ModelRuleSave(ModelRuleSaveParams { draft: p, .. })
                 if p.profile_ref.is_some() => &[ModelRules, AgentProfilesRead, AgentProfilesUse],
             Self::ModelRuleGet(_) | Self::ModelRulePreview(_) | Self::ModelRuleSave(_) => &[ModelRules],
-            Self::ConfigInit(p) if p.provider.fields.model_efforts.is_some() => {
+            Self::ConfigInit(p) if p.provider.fields.requires_discovery(false) => {
                 &[ConfigManage, OfficialModelsDiscover]
             }
             Self::ConfigApply(p)
                 if p.ops.iter().any(|op| {
-                    matches!(op, ConfigOperation::PutProvider { fields, .. } if fields.model_efforts.is_some())
+                    matches!(op, ConfigOperation::PutProvider { fields, .. } if fields.requires_discovery(local_efforts))
                 }) =>
             {
                 &[ConfigManage, OfficialModelsDiscover]
@@ -432,6 +537,7 @@ impl Command {
             Self::ModelMetadataRefresh(_) => &[ModelMetadataRefresh],
             Self::OfficialCliCheck(_) => &[OfficialCliCheck],
             Self::OfficialSetupCheck(_) => &[OfficialSetupCheck],
+            Self::AcpInspect(_) => &[AcpInspect, AcpLocalCommand, ConfigManage, OfficialLocalAuth],
             Self::OfficialModelsDiscover(_) => {
                 &[OfficialModelsDiscover, ConfigManage, OfficialLocalAuth]
             }
@@ -463,6 +569,9 @@ impl Command {
             Self::GetInteraction(_) | Self::AnswerApproval(_) | Self::AnswerQuestion(_) => {
                 &[HumanInteractions]
             }
+            Self::ReadSharedContext(_) | Self::UpdateSharedContext(_) => SHARED_CAPABILITIES,
+            Self::PrepareHandoff(p) if p.context.is_some() => SHARED_CAPABILITIES,
+            Self::StartTurn(p) if p.handoff.as_ref().is_some_and(|h| h.context.is_some()) => SHARED_CAPABILITIES,
             Self::PrepareHandoff(_) => &[TurnSelection, TurnHandoff],
             Self::GetTurnHandoff(_) => &[TurnHandoff],
             Self::StartTurn(params) if params.profile_ref.is_some() => PROFILE_START_CAPABILITIES,
@@ -484,8 +593,9 @@ impl Command {
     fn validate(&self, ack: Option<&Negotiated>) -> BridgeResult<()> {
         match self {
             Self::ListWorkspaces(params) => validate_index_limit(params.limit),
+            Self::ProfileUsage(params) => validate_index_limit(params.limit),
             Self::WorkspaceDiff(params) => params.validate(),
-            Self::ListSessions(params) => {
+            Self::ListSessions(params) | Self::ListWorkflowRuns(params) => {
                 if params.workspace.is_empty() {
                     return Err(BridgeError::invalid("workspace cannot be empty"));
                 }
@@ -521,6 +631,7 @@ impl Command {
             Self::ModelMetadataRefresh(params) => params.validate(),
             Self::OfficialCliCheck(params) => params.validate(ack),
             Self::OfficialSetupCheck(params) => params.validate(),
+            Self::AcpInspect(params) => params.validate(),
             Self::OfficialModelsDiscover(params) => params.validate(),
             Self::ProfilesList(params) | Self::WorkflowsList(params) => params.validate(),
             Self::ProfileGet(params) => params.validate(),
@@ -538,6 +649,13 @@ impl Command {
             Self::WorkflowResolveRun(params) => params.validate(),
             Self::RootHistory(params) => params.validate(),
             Self::TaskHistory(params) => params.validate(),
+            Self::SteerTurn(params) => params.validate(),
+            Self::WithdrawSteer(params) if params.workspace.trim().is_empty() => {
+                Err(BridgeError::invalid("missing steering workspace"))
+            }
+            Self::GetTurnSteers(params) if params.workspace.trim().is_empty() => {
+                Err(BridgeError::invalid("missing steering workspace"))
+            }
             Self::HistoryInputRead(params) => params.validate(),
             Self::MediaUpload(params) => params.validate(),
             Self::MediaUploadBegin(params) => params.validate(),
@@ -548,9 +666,9 @@ impl Command {
             Self::MediaRead(params) => params.validate(),
             Self::MediaExport(params) => params.validate(),
             Self::MediaStat(params) => validate_profile_workspace(Some(&params.workspace), None),
-            Self::PrepareHandoff(p) if p.effort.as_ref().is_some_and(|v| !types::valid_turn_effort(&p.driver, v)) => {
-                Err(BridgeError::invalid("invalid handoff effort"))
-            }
+            Self::ReadSharedContext(params) => params.validate(),
+            Self::UpdateSharedContext(params) => params.validate(),
+            Self::PrepareHandoff(params) => params.validate(),
             Self::StartTurn(params) => params.validate(ack.is_some_and(|ack| {
                 ack.supports(Capability::MediaOutput)
                     || self.may_use_video() && ack.supports_video_input()
@@ -560,6 +678,11 @@ impl Command {
     }
 
     fn check_frame_size(&self, frame_size: usize, id: &RequestId) -> BridgeResult<()> {
+        if frame_size > MAX_PAYLOAD
+            && matches!(self, Self::ProfileUsage(_) | Self::ListWorkflowRuns(_))
+        {
+            return Err(BridgeError::invalid("execution index frame exceeds 1 MiB"));
+        }
         if matches!(self, Self::WorkspaceDiff(_)) && !fits_longest_id(frame_size, id) {
             return Err(BridgeError::protocol("oversized workspace diff request"));
         }
@@ -589,16 +712,21 @@ impl Command {
                 | Self::WorkflowResolveRun(_)
                 | Self::CancelRun(_)
                 | Self::CancelTask(_)
+                | Self::WithdrawSteer(_)
+                | Self::UpdateSharedContext(_)
                 | Self::Unsubscribe(_)
                 | Self::AnswerApproval(_)
                 | Self::AnswerQuestion(_),
                 Reply::Empty,
             )
             | (Self::Subscribe(_), Reply::Subscribe(_))
-            | (Self::PrepareHandoff(_), Reply::PrepareHandoff(_))
             | (Self::GetTurnHandoff(_), Reply::TurnHandoff(_)) => true,
+            (Self::ReadSharedContext(params), Reply::SharedContext(page)) => page.matches(params),
+            (Self::PrepareHandoff(params), Reply::PrepareHandoff(preview)) => params.matches(preview),
             (Self::ListWorkspaces(params), Reply::ListWorkspaces(page)) => page.matches(params),
             (Self::ListSessions(params), Reply::ListSessions(page)) => page.matches(params),
+            (Self::ProfileUsage(params), Reply::ProfileUsage(page)) => page.matches(params),
+            (Self::ListWorkflowRuns(params), Reply::ListWorkflowRuns(page)) => page.matches(params),
             (Self::WorkspaceDiff(params), Reply::WorkspaceDiff(page)) => params.matches(page),
             (Self::RootView(params), Reply::RootView(view)) => view.tree_id == params.tree_id,
             (Self::ConfigCatalog(params), Reply::ConfigCatalog(page)) => page.view == params.view,
@@ -624,6 +752,7 @@ impl Command {
             (Self::OfficialSetupCheck(params), Reply::OfficialSetupCheck(report)) => {
                 report.matches(params)
             }
+            (Self::AcpInspect(params), Reply::AcpInspect(report)) => report.matches(params),
             (Self::OfficialModelsDiscover(params), Reply::OfficialModelsDiscover(report)) => {
                 report.matches(params)
             }
@@ -665,6 +794,10 @@ impl Command {
             ) => true,
             (Self::RootHistory(params), Reply::RootHistory(page)) => page.matches(params),
             (Self::TaskHistory(params), Reply::TaskHistory(page)) => page.matches(params),
+            (Self::GetTurnSteers(params), Reply::TurnSteers(page)) => page.matches(params),
+            (Self::SteerTurn(params), Reply::SteerTurn(receipt)) => {
+                receipt.queued_seq > params.start_seq && receipt.queued_seq > params.binding_seq
+            }
             (Self::HistoryInputRead(params), Reply::HistoryInputRead(chunk)) => {
                 chunk.matches(params)
             }
@@ -714,12 +847,25 @@ pub(crate) fn encode_request(
         command: &'a Command,
     }
     command.validate(Some(ack))?;
-    let frame = encode(&Request {
+    // Only the escaped contents of the validated strings get extra room.
+    // Quotes, keys and all other fields still share the original 1 MiB.
+    // At most six encoded bytes per input byte gives 31 MiB / 37 MiB.
+    let escaped = |text: &str| serde_json::to_vec(text).expect("valid JSON string").len() - 2;
+    let extra = match command {
+        Command::PrepareHandoff(p) => p.body.as_deref().map_or(0, escaped),
+        Command::StartTurn(p) => p
+            .handoff
+            .as_ref()
+            .map_or(0, |h| escaped(&h.body) + escaped(&p.input)),
+        _ => 0,
+    };
+    let request = Request {
         kind: "request",
         instance_id: &ack.instance_id,
         request_id: id,
         command,
-    })?;
+    };
+    let frame = encode_limited(&request, MAX_PAYLOAD + extra)?;
     command.check_frame_size(frame.len(), id)?;
     Ok(frame)
 }
@@ -741,13 +887,15 @@ fn hello() -> BridgeResult<Vec<u8>> {
 }
 
 pub(crate) fn encode(value: &impl Serialize) -> BridgeResult<Vec<u8>> {
+    encode_limited(value, MAX_PAYLOAD)
+}
+
+fn encode_limited(value: &impl Serialize, limit: usize) -> BridgeResult<Vec<u8>> {
     let mut raw = vec![0_u8; 4];
     serde_json::to_writer(&mut raw, value).map_err(|err| BridgeError::invalid(err.to_string()))?;
     let size = raw.len() - 4;
-    if !(1..=MAX_PAYLOAD).contains(&size) {
-        return Err(BridgeError::invalid(
-            "IPC payload length outside 1..=1048576",
-        ));
+    if !(1..=limit).contains(&size) {
+        return Err(BridgeError::invalid("IPC payload exceeds its size limit"));
     }
     raw[..4].copy_from_slice(&(size as u32).to_be_bytes());
     Ok(raw)
@@ -766,7 +914,7 @@ pub(crate) async fn negotiate(io: &mut Stream) -> BridgeResult<Negotiated> {
             .await
             .map_err(BridgeError::transport)?;
         // No ID is local yet, and decoder errors may quote untrusted fields.
-        read_body(io, header).await.map_err(|err| {
+        read_body(io, header, MAX_PAYLOAD).await.map_err(|err| {
             if err.request_id.is_some() || err.code == "protocol_error" {
                 BridgeError::protocol("unexpected reply during handshake")
             } else {
@@ -828,6 +976,25 @@ fn verify_ack(ack: Ack) -> BridgeResult<Negotiated> {
             ));
         }
     }
+    if capabilities.contains(&Capability::SessionAgentStatus)
+        && !capabilities.contains(&Capability::WorkspaceIndex)
+    {
+        return Err(BridgeError::protocol(
+            "session status requires workspace index",
+        ));
+    }
+    if capabilities.contains(&Capability::SharedContext)
+        && !SHARED_CAPABILITIES.iter().all(|cap| capabilities.contains(cap))
+    {
+        return Err(BridgeError::protocol("shared context requires handoff, selection and history"));
+    }
+    if capabilities.contains(&Capability::TurnSteering)
+        && !STEERING_CAPABILITIES
+            .iter()
+            .all(|cap| capabilities.contains(cap))
+    {
+        return Err(BridgeError::protocol("turn steering requires history"));
+    }
     Ok(Negotiated {
         major: ack.major,
         minor: ack.minor,
@@ -838,13 +1005,14 @@ fn verify_ack(ack: Ack) -> BridgeResult<Negotiated> {
 
 #[cfg(test)]
 pub(crate) async fn read_ready(io: &mut (impl AsyncRead + Unpin)) -> BridgeResult<Frame> {
-    read_ready_sized(io).await.map(|(frame, _)| frame)
+    read_ready_sized(io, || false).await.map(|(frame, _)| frame)
 }
 
 // The router needs the exact size including the header for write errors.
 // Re-encoding a decoded error would lose whitespace, escapes and redacted fields.
 pub(crate) async fn read_ready_sized(
     io: &mut (impl AsyncRead + Unpin),
+    preview_pending: impl FnOnce() -> bool,
 ) -> BridgeResult<(Frame, usize)> {
     let mut header = [0_u8; 4];
     io.read_exact(&mut header[..1])
@@ -854,19 +1022,27 @@ pub(crate) async fn read_ready_sized(
         io.read_exact(&mut header[1..])
             .await
             .map_err(BridgeError::transport)?;
-        let frame = read_body(io, header).await?;
-        Ok((frame, u32::from_be_bytes(header) as usize + header.len()))
+        let size = u32::from_be_bytes(header) as usize;
+        let limit = if size > MAX_PAYLOAD && preview_pending() {
+            MAX_PREVIEW_PAYLOAD
+        } else {
+            MAX_PAYLOAD
+        };
+        let frame = read_body(io, header, limit).await?;
+        Ok((frame, size + header.len()))
     })
     .await
     .map_err(|_| BridgeError::local("transport_error", "IPC frame read timed out"))?
 }
 
-async fn read_body(io: &mut (impl AsyncRead + Unpin), header: [u8; 4]) -> BridgeResult<Frame> {
+async fn read_body(
+    io: &mut (impl AsyncRead + Unpin),
+    header: [u8; 4],
+    limit: usize,
+) -> BridgeResult<Frame> {
     let size = u32::from_be_bytes(header) as usize;
-    if !(1..=MAX_PAYLOAD).contains(&size) {
-        return Err(BridgeError::protocol(
-            "IPC payload length outside 1..=1048576",
-        ));
+    if !(1..=limit).contains(&size) {
+        return Err(BridgeError::protocol("invalid IPC payload length"));
     }
     let mut body = vec![0; size];
     io.read_exact(&mut body)
@@ -952,16 +1128,17 @@ fn versions(fields: &mut Fields) -> BridgeResult<(u32, u32, Vec<String>)> {
 }
 
 pub(crate) fn decode(body: &[u8]) -> BridgeResult<Frame> {
-    if !(1..=MAX_PAYLOAD).contains(&body.len()) {
-        return Err(BridgeError::protocol(
-            "IPC payload length outside 1..=1048576",
-        ));
+    if !(1..=MAX_PREVIEW_PAYLOAD).contains(&body.len()) {
+        return Err(BridgeError::protocol("invalid IPC payload length"));
     }
     // RawValue can skip decoding strings, so validate UTF-8 before any field is retained.
     std::str::from_utf8(body).map_err(|err| BridgeError::protocol(err.to_string()))?;
     let mut fields: Fields =
         serde_json::from_slice(body).map_err(|err| BridgeError::protocol(err.to_string()))?;
     let kind: String = fields.take("kind")?;
+    if body.len() > MAX_PAYLOAD && kind != "result" {
+        return Err(BridgeError::protocol("oversized IPC frame"));
+    }
     let frame = match kind.as_str() {
         "hello" => {
             versions(&mut fields)?;
@@ -987,12 +1164,19 @@ pub(crate) fn decode(body: &[u8]) -> BridgeResult<Frame> {
             return request
                 .map(|()| Frame::Request)
                 .map_err(|err| match method.as_str() {
+                    "read_shared_context" | "update_shared_context" | "prepare_handoff" | "get_turn_handoff" => {
+                        shared_error(err.with_id(id))
+                    }
                     "workspace_diff" => workspace_diff_error(err.with_id(id)),
+                    "steer_turn" | "withdraw_steer" | "get_turn_steers" => {
+                        steering_error(err.with_id(id))
+                    }
                     "rename_root" | "delete_root" | "cancel_task" => {
                         session_manage_error(err.with_id(id))
                     }
                     "preset_models_discover"
                     | "official_setup_check"
+                    | "acp_inspect"
                     | "official_models_discover" => inspection_error(err),
                     "profiles_list" | "profile_get" => profile_error(err),
                     "profile_save" | "profile_archive" | "profile_delete" => {
@@ -1076,6 +1260,42 @@ pub(crate) fn decode(body: &[u8]) -> BridgeResult<Frame> {
             }
             // Inspect opaque objects without translating JSON numbers or re-encoding the payload.
             decode_json::<UniqueKeys<true>>(&event.payload)?;
+            if matches!(
+                event.event_type.as_str(),
+                "context.changed" | "backend.progress" | "context.recall" | "context.received" | "handoff.compacted"
+            ) {
+                if event.candidate.is_some() {
+                    return Err(BridgeError::protocol("unexpected private event metadata"));
+                }
+                decode_json::<Fields>(&event.payload)?.finish()?;
+            } else if event.event_type.starts_with("steer.") {
+                if !matches!(event.event_type.as_str(), "steer.queued" | "steer.state") {
+                    return Err(BridgeError::protocol("invalid steering event"));
+                }
+                let mut payload: Fields = decode_json(&event.payload)?;
+                payload.take::<CoreId>("run_id")?;
+                payload.take::<RequestId>("steer_id")?;
+                payload.finish()?;
+            } else if event.event_type == "run.started" {
+                let mut payload: Fields = decode_json(&event.payload)?;
+                // The private delivery plan must never reach the WebView.
+                if let Some(mut handoff) = payload.optional::<Fields>("handoff")? {
+                    for key in ["source", "base_seq", "bytes", "sha256", "confirmation_sha256"] {
+                        handoff.0.remove(key);
+                    }
+                    handoff.finish()?;
+                }
+                if payload.optional::<bool>("steered")? == Some(false)
+                    || payload.0.contains_key("input")
+                    || payload.0.contains_key("import")
+                    || payload.0.contains_key("steered_from")
+                {
+                    return Err(BridgeError::protocol("invalid turn start payload"));
+                }
+            }
+            event
+                .validate_task_state(&tree)
+                .map_err(|_| BridgeError::protocol("invalid task state event"))?;
             event.validate_candidate(&tree)
                 .map_err(|_| BridgeError::protocol("invalid candidate event"))?;
             Frame::Event(id, tree, event)
@@ -1112,6 +1332,8 @@ fn decode_command(
         "list_roots" => Command::ListRoots(decode_json(raw)?),
         "list_workspaces" => Command::ListWorkspaces(decode_json(raw)?),
         "list_sessions" => Command::ListSessions(decode_json(raw)?),
+        "profile_usage" => Command::ProfileUsage(decode_json(raw)?),
+        "list_workflow_runs" => Command::ListWorkflowRuns(decode_json(raw)?),
         "workspace_diff" => Command::WorkspaceDiff(decode_json(raw)?),
         "rename_root" => Command::RenameRoot(decode_json(raw)?),
         "delete_root" => Command::DeleteRoot(decode_json(raw)?),
@@ -1134,6 +1356,7 @@ fn decode_command(
         "model_metadata_refresh" => Command::ModelMetadataRefresh(decode_json(raw)?),
         "official_cli_check" => Command::OfficialCliCheck(decode_json(raw)?),
         "official_setup_check" => Command::OfficialSetupCheck(decode_json(raw)?),
+        "acp_inspect" => Command::AcpInspect(decode_json(raw)?),
         "official_models_discover" => Command::OfficialModelsDiscover(decode_json(raw)?),
         "profiles_list" => Command::ProfilesList(decode_json(raw)?),
         "profile_get" => Command::ProfileGet(decode_json(raw)?),
@@ -1160,6 +1383,9 @@ fn decode_command(
         "media_read" => Command::MediaRead(decode_json(raw)?),
         "media_export" => Command::MediaExport(decode_json(raw)?),
         "start_turn" => Command::StartTurn(decode_json(raw)?),
+        "steer_turn" => Command::SteerTurn(decode_json(raw)?),
+        "withdraw_steer" => Command::WithdrawSteer(decode_json(raw)?),
+        "get_turn_steers" => Command::GetTurnSteers(decode_json(raw)?),
         "cancel_run" => Command::CancelRun(decode_json(raw)?),
         "cancel_task" => Command::CancelTask(decode_json(raw)?),
         "subscribe" => Command::Subscribe(decode_json(raw)?),
@@ -1167,6 +1393,8 @@ fn decode_command(
         "get_interaction" => Command::GetInteraction(decode_json(raw)?),
         "answer_approval" => Command::AnswerApproval(decode_json(raw)?),
         "answer_question" => Command::AnswerQuestion(decode_json(raw)?),
+        "read_shared_context" => Command::ReadSharedContext(decode_json(raw)?),
+        "update_shared_context" => Command::UpdateSharedContext(decode_json(raw)?),
         "prepare_handoff" => Command::PrepareHandoff(decode_json(raw)?),
         "get_turn_handoff" => Command::GetTurnHandoff(decode_json(raw)?),
         _ => {
@@ -1202,6 +1430,42 @@ fn inspection_report<T: DeserializeOwned>(
 
 fn decode_reply(raw: &RawValue, frame_size: usize, id: &RequestId) -> BridgeResult<Reply> {
     let mut fields: Fields = decode_json(raw)?;
+    // Charge the original wire representation, including whitespace and
+    // escapes. A large result must decode as a strict handoff preview.
+    if frame_size > MAX_PAYLOAD + 4 || fields.0.contains_key("source") {
+        let preview: PreparedHandoff =
+            decode_json(raw).map_err(|_| BridgeError::protocol("invalid handoff preview"))?;
+        let escaped = fields.0["body"].get().len() - 2;
+        if frame_size > 4 + MAX_PAYLOAD + escaped {
+            return Err(BridgeError::protocol("oversized handoff preview envelope"));
+        }
+        preview.validate()?;
+        return Ok(Reply::PrepareHandoff(preview));
+    }
+    if fields.0.contains_key("shared_context") {
+        let invalid = || BridgeError::protocol("invalid shared context page");
+        let page: SharedContextPage = fields.take("shared_context").map_err(|_| invalid())?;
+        if !fields.0.is_empty() || !page.valid() {
+            return Err(invalid());
+        }
+        return Ok(Reply::SharedContext(page));
+    }
+    if fields.0.contains_key("queued_seq") {
+        let invalid = || BridgeError::protocol("invalid steering receipt");
+        let receipt: SteerTurnResult = decode_json(raw).map_err(|_| invalid())?;
+        if receipt.steer_id != *id || receipt.queued_seq.get() < 2 || frame_size > MAX_RECEIPT {
+            return Err(invalid());
+        }
+        return Ok(Reply::SteerTurn(receipt));
+    }
+    if fields.0.contains_key("binding_seq") {
+        let invalid = || BridgeError::protocol("invalid steering snapshot");
+        let page: TurnSteersResult = decode_json(raw).map_err(|_| invalid())?;
+        if frame_size > MAX_PAYLOAD || !page.valid() {
+            return Err(invalid());
+        }
+        return Ok(Reply::TurnSteers(page));
+    }
     if fields.0.contains_key("workspace_diff") {
         let invalid = || BridgeError::protocol("invalid workspace diff result");
         if fields.0.len() != 1 || !fits_longest_id(frame_size, id) {
@@ -1438,6 +1702,8 @@ fn decode_reply(raw: &RawValue, frame_size: usize, id: &RequestId) -> BridgeResu
         Reply::OfficialCliCheck(inspection_report(&report, OfficialCliCheckReport::valid)?)
     } else if let Some(report) = fields.0.remove("official_setup_check") {
         Reply::OfficialSetupCheck(inspection_report(&report, OfficialSetupCheckReport::valid)?)
+    } else if let Some(report) = fields.0.remove("acp_inspect") {
+        Reply::AcpInspect(inspection_report(&report, AcpInspectReport::valid)?)
     } else if let Some(report) = fields.0.remove("official_models_discover") {
         Reply::OfficialModelsDiscover(inspection_report(
             &report,
@@ -1447,6 +1713,18 @@ fn decode_reply(raw: &RawValue, frame_size: usize, id: &RequestId) -> BridgeResu
         let list: ListRootsResult = decode_json(raw)?;
         list.validate()?;
         return Ok(Reply::ListRoots(list));
+    } else if fields.0.contains_key("usage") || fields.0.contains_key("runs") {
+        if frame_size > MAX_PAYLOAD {
+            return Err(BridgeError::protocol("oversized execution index result"));
+        }
+        if fields.0.contains_key("usage") {
+            let page: UsagePage = decode_json(raw)?;
+            page.validate()?;
+            return Ok(Reply::ProfileUsage(page));
+        }
+        let page: WorkflowRunsPage = decode_json(raw)?;
+        page.validate()?;
+        return Ok(Reply::ListWorkflowRuns(page));
     } else if fields.0.contains_key("workspaces") || fields.0.contains_key("sessions") {
         if frame_size > MAX_PAYLOAD {
             return Err(BridgeError::protocol(
@@ -1478,10 +1756,13 @@ fn decode_reply(raw: &RawValue, frame_size: usize, id: &RequestId) -> BridgeResu
         }
         detail.validate()?;
         Reply::Interaction(detail)
-    } else if fields.0.contains_key("source") {
-        return Ok(Reply::PrepareHandoff(decode_json(raw)?));
     } else if fields.0.contains_key("handoff") {
-        Reply::TurnHandoff(fields.take("handoff")?)
+        let record: Option<TurnHandoff> = fields.take("handoff")
+            .map_err(|_| BridgeError::protocol("invalid handoff receipt"))?;
+        if record.as_ref().is_some_and(|r| !r.valid()) {
+            return Err(BridgeError::protocol("invalid handoff receipt"));
+        }
+        Reply::TurnHandoff(record)
     } else if fields.0.contains_key("tree_id") {
         if frame_size > MAX_RECEIPT {
             return Err(BridgeError::protocol("oversized start_turn receipt"));

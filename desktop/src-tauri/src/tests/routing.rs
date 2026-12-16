@@ -1,4 +1,6 @@
 use super::*;
+
+mod shared;
 use crate::{
     ApprovalDecision, ApprovalParams, ConnectionState, HandoffConfirmation, PrepareHandoffParams,
     QuestionParams, RootHistoryParams, Sequence, SubscribeParams, SubscriptionFrame,
@@ -470,14 +472,24 @@ async fn handshake_rejections_close_real_pipe_before_business_requests() {
 
 #[tokio::test]
 async fn handoff_preview_and_confirmation_use_typed_requests() {
+    use sha2::{Digest, Sha256};
+
     let fixture = Fixture::new();
     let bridge = fixture.bridge();
     let mut server = fixture.server(true);
     connected(&bridge, &mut server, &["turn_selection", "turn_handoff", "turn_effort"]).await;
+    let summary = format!(
+        "中文摘要{}",
+        "\x01".repeat(wire::MAX_HANDOFF_BODY - "中文摘要".len())
+    );
+    let input = "\x02".repeat(wire::MAX_PAYLOAD);
     let commands = async {
-        assert!(bridge.get_turn_handoff(target()).await.unwrap().is_none());
+        let instance = FIRST.parse().unwrap();
+        assert!(bridge.get_turn_handoff(&instance, target()).await.unwrap().is_none());
         let draft = bridge
-            .prepare_handoff(PrepareHandoffParams {
+            .prepare_handoff(&instance, PrepareHandoffParams {
+                prompt_language: Some(crate::PromptLanguage::Zh),
+                context: None,
                 workspace: fixture.workspace(),
                 tree_id: TREE.parse().unwrap(),
                 driver: "native".into(),
@@ -485,16 +497,21 @@ async fn handoff_preview_and_confirmation_use_typed_requests() {
                 effort: Some("high".into()),
                 provider: None,
                 mode: None,
-                body: Some("中文摘要".into()),
+                body: Some(summary.clone()),
             })
             .await
             .unwrap();
         let mut turn = fixture.start();
+        turn.prompt_language = Some(crate::PromptLanguage::Zh);
+        turn.input = input.clone();
         turn.session_id = Some(TREE.parse().unwrap());
         turn.driver = Some("native".into());
         turn.model = Some("test/chat".into());
         turn.effort = Some("high".into());
         turn.handoff = Some(HandoffConfirmation {
+            context: None,
+            action: None,
+            confirm_new: None,
             confirmed: false,
             base_seq: draft.base_seq,
             body: draft.body,
@@ -516,23 +533,32 @@ async fn handoff_preview_and_confirmation_use_typed_requests() {
                 result(&lookup["request_id"], json!({"handoff":null})),
             )
             .await;
-            let preview = read_json(&mut server).await;
+            let preview = body(&read_bytes_limited(&mut server, 31 << 20).await);
             assert_eq!(preview["method"], "prepare_handoff");
-            assert_eq!(preview["params"]["body"], "中文摘要");
+            assert_eq!(preview["params"]["prompt_language"], "zh");
+            assert_eq!(preview["params"]["body"], summary);
             assert_eq!(preview["params"]["effort"], "high");
             let selection = root_view_value(5)["root_view"]["selection"].clone();
+            let mut target = selection.clone();
+            target.as_object_mut().unwrap().remove("backend_ref");
             let sha = "a".repeat(64);
-            send(&mut server, result(&preview["request_id"], json!({
-            "source":{"seq":"5","selection":selection},"target":selection,"base_seq":"5",
-            "bytes":12,"sha256":sha,"confirmation_sha256":sha,"body":"中文摘要",
-        }))).await;
-            let start = read_json(&mut server).await;
+            let value = json!({
+                "source":{"seq":"5","selection":selection},"target":target,"base_seq":"5",
+                "bytes":summary.len(),"sha256":wire::types::lower_hex(&Sha256::digest(summary.as_bytes())),
+                "confirmation_sha256":sha,"body":summary,
+            });
+            let reply = serde_json::to_vec(&result(&preview["request_id"], value)).unwrap();
+            server.write_u32(reply.len() as u32).await.unwrap();
+            server.write_all(&reply).await.unwrap();
+            let start = body(&read_bytes_limited(&mut server, 37 << 20).await);
             assert_eq!(start["method"], "start_turn");
+            assert_eq!(start["params"]["prompt_language"], "zh");
+            assert_eq!(start["params"]["input"], input);
             assert_eq!(start["params"]["effort"], preview["params"]["effort"]);
             assert_eq!(
                 start["params"]["handoff"],
                 json!({
-                    "confirmed":true,"base_seq":"5","confirmation_sha256":sha,"body":"中文摘要",
+                    "confirmed":true,"base_seq":"5","confirmation_sha256":sha,"body":summary,
                 })
             );
             send(
@@ -552,7 +578,7 @@ async fn media_output_requires_one_ticket_even_for_text_and_handoff() {
     connected(
         &bridge,
         &mut server,
-        &["media_output", "turn_selection", "turn_handoff"],
+        &["media_output", "turn_selection", "turn_handoff", "official_local_auth"],
     )
     .await;
     let instance = FIRST.parse().unwrap();
@@ -577,13 +603,23 @@ async fn media_output_requires_one_ticket_even_for_text_and_handoff() {
             "write_not_submitted"
         );
     }
-    for driver in [None, Some("codex"), Some("claude"), Some("native")] {
+    for driver in [
+        None,
+        Some("codex"),
+        Some("claude"),
+        Some("native"),
+        Some("acp"),
+        Some("antigravity"),
+    ] {
         let mut turn = fixture.start();
         if let Some(driver) = driver {
             turn.session_id = Some(TREE.parse().unwrap());
             turn.driver = Some(driver.into());
             turn.model = Some("chat/model".into());
             turn.handoff = Some(HandoffConfirmation {
+                context: None,
+                action: None,
+                confirm_new: None,
                 confirmed: true,
                 base_seq: "1".parse().unwrap(),
                 body: "summary".into(),
@@ -654,7 +690,7 @@ async fn media_output_text_receipt_recovery_freezes_permission_and_request() {
             let id = &request["request_id"];
             assert_eq!(
                 request["params"],
-                json!({"input":"中文问题","workspace":fixture.workspace()})
+                json!({"input":"中文问题","workspace":fixture.workspace(),"prompt_language":"en"})
             );
             if case == "private detail" {
                 send(
@@ -686,11 +722,13 @@ async fn media_output_text_receipt_recovery_freezes_permission_and_request() {
             request
         };
         let call = async {
+            let mut turn = fixture.start();
+            turn.prompt_language = Some(crate::PromptLanguage::En);
             if case == "gained" {
-                bridge.start_turn(fixture.start()).await
+                bridge.start_turn(turn).await
             } else {
                 let ticket = bridge.reserve_turn_start(&FIRST.parse().unwrap()).unwrap();
-                bridge.start_reserved_turn(ticket, fixture.start()).await
+                bridge.start_reserved_turn(ticket, turn).await
             }
         };
         let (reply, request) = tokio::join!(within(call), peer);

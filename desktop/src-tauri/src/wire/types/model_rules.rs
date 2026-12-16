@@ -1,6 +1,7 @@
-use std::fmt;
+use std::{fmt, str::FromStr};
 
 use serde::{Deserialize, Deserializer, Serialize, de};
+use sha2::{Digest, Sha256};
 
 use super::{
     BridgeError, BridgeResult, ProfileId, ProfileRef, ProfileRevision, ProfileScope,
@@ -8,6 +9,20 @@ use super::{
 };
 
 const MAX_RULE_BYTES: usize = 128 << 10;
+
+fn simple_identifier(value: &str) -> bool {
+    value.len() <= 64 && crate::wire::token(value) && !value.contains('.')
+}
+
+id_type!(RuleBlockName, simple_identifier, "invalid rule block name");
+
+fn matches_profile_file(file: &str, id: &str) -> bool {
+    if simple_identifier(id) {
+        return file == format!("profile-{id}.json");
+    }
+    let digest = super::lower_hex(&Sha256::digest(id.as_bytes()));
+    file == format!("profile-_{digest}.json")
+}
 
 profile_object!(ModelRuleTarget {
     scope: ProfileScope,
@@ -17,6 +32,8 @@ profile_object!(ModelRuleTarget {
 });
 
 profile_object!(ModelRuleDraft {
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    prompt_language: Option<super::PromptLanguage>,
     target: ModelRuleTarget,
     expected_revision: ProfileRevision,
     text: String,
@@ -69,7 +86,7 @@ profile_object!(RuleSource {
 });
 
 profile_object!(RuleOverride {
-    name: ProfileId,
+    name: RuleBlockName,
     from: RuleLevel,
     to: RuleLevel,
     cleared: bool,
@@ -123,7 +140,7 @@ impl RuleSource {
         }
         if let Some(reference) = &self.profile_ref {
             return self.level == RuleLevel::Profile
-                && self.file == format!("profile-{}.json", reference.profile_id.as_str());
+                && matches_profile_file(&self.file, reference.profile_id.as_str());
         }
         if matches!(self.level, RuleLevel::Global | RuleLevel::Project) {
             return self.file == "AGENTS.md";

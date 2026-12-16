@@ -8,7 +8,7 @@ use super::{
     ProfileRef, ProfileRevision, ProfileScope, ProfileState, ProfileWriteRevision,
     ProfilesListParams, SeedAttachment, WORKSPACE_INDEX_LIMIT, deserialize_object, present,
     profile_use_error, profile_use_receipt_error,
-    profiles::{blocked_reason, profile_object},
+    profiles::{WorkflowPreset, blocked_reason, profile_object},
     validate_index_page, validate_profile_workspace,
 };
 use crate::wire::{MAX_PAYLOAD, MAX_RECEIPT, token};
@@ -86,6 +86,8 @@ impl WorkflowArchiveParams {
 }
 
 profile_object!(WorkflowPreflightParams {
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    prompt_language: Option<super::PromptLanguage>,
     workspace: String,
     workflow_ref: WorkflowRef,
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
@@ -121,6 +123,8 @@ impl WorkflowPreflightParams {
 }
 
 profile_object!(WorkflowStartParams {
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    prompt_language: Option<super::PromptLanguage>,
     workspace: String,
     workflow_ref: WorkflowRef,
     input: String,
@@ -255,6 +259,8 @@ profile_object!(WorkflowV1 {
     edges: Vec<WorkflowEdge>,
     terminal_ids: Vec<WorkflowId>,
     limits: WorkflowLimits,
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    workflow_preset: Option<WorkflowPreset>,
 });
 
 profile_object!(WorkflowNode {
@@ -498,8 +504,19 @@ impl WorkflowNodePreflight {
         match (self.state, self.reason.as_str()) {
             (Allowed, "supported") => self.driver.is_some(),
             (Conditional, "human_approval_required") => self.driver.is_none(),
-            (Conditional, "parent_call_required" | "worktree_check_required") => true,
-            (Blocked, reason) => reason == "profile_conflict" || blocked_reason(reason),
+            (
+                Conditional,
+                "parent_call_required" | "worktree_check_required" | "parent_permission_narrowed",
+            ) => true,
+            (
+                Blocked,
+                "profile_conflict"
+                | "star_task_missing"
+                | "task_disabled"
+                | "host_tasks_unsupported"
+                | "parent_delegation_blocked",
+            ) => true,
+            (Blocked, reason) => blocked_reason(reason),
             _ => false,
         }
     }
@@ -518,6 +535,32 @@ impl WorkflowPreflightResult {
         }
         Ok(())
     }
+}
+
+#[test]
+fn workflow_preflight_reasons_are_scoped_to_their_state() {
+    let row = |state: &str, reason: &str| {
+        let node: WorkflowNodePreflight = serde_json::from_value(serde_json::json!({
+            "node_id": "stage", "driver": "native", "state": state, "reason": reason
+        }))
+        .unwrap();
+        node.valid()
+    };
+    for reason in [
+        "star_task_missing",
+        "task_disabled",
+        "host_tasks_unsupported",
+        "parent_delegation_blocked",
+        "tree_depth_limit",
+        "tree_node_limit",
+    ] {
+        assert!(row("blocked", reason));
+        assert!(!row("conditional", reason));
+    }
+    assert!(row("conditional", "parent_permission_narrowed"));
+    assert!(!row("blocked", "parent_permission_narrowed"));
+    assert!(!row("blocked", "unknown_reason"));
+    assert!(!blocked_reason("star_task_missing"));
 }
 
 // Keep peer codes separate from local connection and argument failures.

@@ -127,26 +127,37 @@ fn open_project_page(
     use windows::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
     use windows::core::w;
 
-    if !matches!(request.body(), InvokeBody::Json(serde_json::Value::Object(args)) if args.is_empty())
-        || desktop.page.lock().unwrap().is_none()
-    {
+    if desktop.page.lock().unwrap().is_none() {
         return Err("invalid_argument");
     }
     // Keep the URL and verb in the native command. No caller input reaches the shell.
-    let result = unsafe {
-        ShellExecuteW(
-            None,
-            w!("open"),
-            w!("https://github.com/yyZe0122/StarsCode"),
-            None,
-            None,
-            SW_SHOWNORMAL,
-        )
+    let url = match request.body() {
+        InvokeBody::Json(serde_json::Value::Object(args)) if args.is_empty() => {
+            w!("https://github.com/yyZe0122/StarsCode")
+        }
+        InvokeBody::Json(serde_json::Value::Object(args))
+            if args.len() == 1
+                && args.get("page").and_then(serde_json::Value::as_str) == Some("issues") =>
+        {
+            w!("https://github.com/yyZe0122/StarsCode/issues")
+        }
+        _ => return Err("invalid_argument"),
     };
+    let result = unsafe { ShellExecuteW(None, w!("open"), url, None, None, SW_SHOWNORMAL) };
     if result.0 as isize <= 32 {
         return Err("open_project_failed");
     }
     Ok(())
+}
+
+fn picker_error(code: &str) -> BridgeError {
+    BridgeError {
+        code: code.into(),
+        request_id: None,
+        detail: None,
+        supported_major: None,
+        diagnostic: None,
+    }
 }
 
 #[tauri::command]
@@ -155,34 +166,139 @@ async fn pick_workspace(
     window: tauri::Window,
     request: Request<'_>,
 ) -> BridgeResult<Option<String>> {
-    let error = |code: &str| BridgeError {
-        code: code.into(),
-        request_id: None,
-        detail: None,
-        supported_major: None,
-        diagnostic: None,
-    };
     if !matches!(request.body(), InvokeBody::Json(serde_json::Value::Object(args)) if args.is_empty())
     {
-        return Err(error("invalid_argument"));
+        return Err(picker_error("invalid_argument"));
     }
+    pick(desktop, window, picker::Kind::Workspace).await
+}
+
+#[derive(Serialize)]
+struct WorkflowWorkspace {
+    path: String,
+    exists: bool,
+}
+
+fn prepare_workspace(body: &InvokeBody) -> BridgeResult<bool> {
+    if let InvokeBody::Json(serde_json::Value::Object(args)) = body {
+        if args.len() == 1 {
+            match args.get("action").and_then(serde_json::Value::as_str) {
+                Some("preview") => return Ok(false),
+                Some("prepare") => return Ok(true),
+                _ => {}
+            }
+        }
+    }
+    Err(picker_error("invalid_argument"))
+}
+
+#[tauri::command]
+async fn workflow_global_workspace(
+    desktop: State<'_, Desktop>,
+    window: tauri::Window,
+    request: Request<'_>,
+) -> BridgeResult<WorkflowWorkspace> {
+    let prepare = prepare_workspace(request.body())?;
+    let bridge = desktop.bridge()?;
+    if !matches!(&*bridge.connection_state().borrow(), ConnectionState::Connected { .. }) {
+        return Err(picker_error("not_connected"));
+    }
+    let failed = || picker_error("workflow_workspace_unavailable");
+    let local = window.path().local_data_dir().map_err(|_| failed())?;
+    let (path, exists) = bridge
+        .workflow_global_workspace(&local, prepare)
+        .map_err(|_| failed())?;
+    Ok(WorkflowWorkspace {
+        path: path.into_os_string().into_string().map_err(|_| failed())?,
+        exists,
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn workflow_global_workspace_only_accepts_a_fixed_action() {
+    use serde_json::json;
+    let parse = |args| prepare_workspace(&InvokeBody::Json(args));
+    assert!(!parse(json!({"action":"preview"})).unwrap());
+    assert!(parse(json!({"action":"prepare"})).unwrap());
+    for bad in [
+        json!(null),
+        json!({}),
+        json!({"action":"create"}),
+        json!({"action":true}),
+        json!({"action":"prepare","path":"other"}),
+        json!({"action":"preview","extra":null}),
+    ] {
+        assert_eq!(parse(bad).unwrap_err().code, "invalid_argument");
+    }
+    assert!(prepare_workspace(&InvokeBody::Raw(vec![])).is_err());
+}
+
+#[tauri::command]
+async fn pick_path(
+    desktop: State<'_, Desktop>,
+    window: tauri::Window,
+    request: Request<'_>,
+) -> BridgeResult<Option<String>> {
+    let kind = match request.body() {
+        InvokeBody::Json(serde_json::Value::Object(args)) if args.len() == 1 => {
+            match args.get("kind").and_then(serde_json::Value::as_str) {
+                Some("program") => picker::Kind::Program,
+                Some("acp_argument") => picker::Kind::AcpArgument,
+                Some("image_export") => picker::Kind::ImageExport,
+                _ => return Err(picker_error("invalid_argument")),
+            }
+        }
+        _ => return Err(picker_error("invalid_argument")),
+    };
+    pick(desktop, window, kind).await
+}
+
+async fn pick(
+    desktop: State<'_, Desktop>,
+    window: tauri::Window,
+    kind: picker::Kind,
+) -> BridgeResult<Option<String>> {
+    use picker::Kind;
+
     let state = desktop.bridge()?.connection_state();
-    if !matches!(*state.borrow(), ConnectionState::Connected { .. }) {
-        return Ok(None);
+    {
+        let snapshot = state.borrow();
+        let ConnectionState::Connected { negotiated } = &*snapshot else {
+            return Ok(None);
+        };
+        let allowed = match kind {
+            Kind::Workspace => true,
+            Kind::Program | Kind::AcpArgument => {
+                negotiated.supports(Capability::ConfigManage)
+                    && negotiated.supports(Capability::OfficialLocalAuth)
+                    && (kind == Kind::Program || negotiated.supports(Capability::AcpLocalCommand))
+            }
+            Kind::ImageExport => negotiated.supports(Capability::MediaExport),
+        };
+        if !allowed {
+            return Err(picker_error("unsupported_command"));
+        }
     }
     let Ok(guard) = desktop.picker.clone().try_lock_owned() else {
         return Ok(None);
     };
+    let failure = match kind {
+        Kind::Workspace => "workspace_picker_failed",
+        _ => "path_picker_failed",
+    };
+    let pending = state.clone();
     let result = tokio::task::spawn_blocking(move || {
         // Keep the slot until the native dialog closes, even if the page goes away.
         let _guard = guard;
-        let owner = window
-            .hwnd()
-            .map_err(|_| error("workspace_picker_failed"))?;
-        picker::show(owner).map_err(|_| error("workspace_picker_failed"))
+        let owner = window.hwnd().map_err(|_| picker_error(failure))?;
+        if !matches!(pending.has_changed(), Ok(false)) {
+            return Ok(None);
+        }
+        picker::show(owner, kind).map_err(|_| picker_error(failure))
     })
     .await
-    .map_err(|_| error("workspace_picker_failed"))?;
+    .map_err(|_| picker_error(failure))?;
     // A page replacement closes its bridge. A reconnect can reuse the same instance ID.
     if !matches!(state.has_changed(), Ok(false)) {
         return Ok(None);
@@ -240,6 +356,8 @@ macro_rules! bridge_command {
 bridge_command!(list_roots, ListRootsParams, ListRootsResult);
 bridge_command!(list_workspaces, ListWorkspacesParams, ListWorkspacesResult);
 bridge_command!(list_sessions, ListSessionsParams, ListSessionsResult);
+bridge_command!(profile_usage, ProfileUsageParams, UsagePage);
+bridge_command!(list_workflow_runs, ListWorkflowRunsParams, WorkflowRunsPage);
 bridge_command!(root_view, RootViewParams, RootView);
 bridge_command!(task_history, TaskHistoryParams, TaskHistoryPage);
 bridge_command!(
@@ -251,23 +369,28 @@ bridge_command!(config_catalog, ConfigCatalogParams, CatalogPage);
 bridge_command!(config_get, ConfigGetParams, ConfigView);
 bridge_command!(profiles_list, ProfilesListParams, ProfilesListResult);
 bridge_command!(profile_get, ProfileGetParams, ProfileGetResult);
-bridge_command!(
-    profile_preflight,
-    ProfilePreflightParams,
-    ProfilePreflightResult
-);
 bridge_command!(workflows_list, WorkflowsListParams, WorkflowsListResult);
 bridge_command!(workflow_get, WorkflowGetParams, WorkflowGetResult);
-bridge_command!(
-    workflow_preflight,
-    WorkflowPreflightParams,
-    WorkflowPreflightResult
-);
 bridge_command!(cancel_run, RunParams, ());
 bridge_command!(answer_approval, ApprovalParams, ());
 bridge_command!(answer_question, QuestionParams, ());
-bridge_command!(prepare_handoff, PrepareHandoffParams, PreparedHandoff);
-bridge_command!(get_turn_handoff, RunParams, Option<TurnHandoff>);
+#[tauri::command]
+async fn read_shared_context(desktop: State<'_, Desktop>, request: Request<'_>) -> BridgeResult<SharedContextPage> {
+    let (instance, params) = private_query(request)?;
+    desktop.bridge()?.read_shared_context(&instance, params).await
+}
+
+#[tauri::command]
+async fn prepare_handoff(desktop: State<'_, Desktop>, request: Request<'_>) -> BridgeResult<PreparedHandoff> {
+    let (instance, params) = private_query(request)?;
+    desktop.bridge()?.prepare_handoff(&instance, params).await
+}
+
+#[tauri::command]
+async fn get_turn_handoff(desktop: State<'_, Desktop>, request: Request<'_>) -> BridgeResult<Option<TurnHandoff>> {
+    let (instance, params) = private_query(request)?;
+    desktop.bridge()?.get_turn_handoff(&instance, params).await
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -341,7 +464,7 @@ async fn profile_save(
     }
 }
 
-// Preserve the original JSON for strict decoding of graph and video writes.
+// Preserve the original JSON so duplicate fields reach the strict decoder.
 macro_rules! strict_write_command {
     ($name:ident, $params:ty, $reserve:ident, $result:ty) => {
         #[tauri::command]
@@ -474,6 +597,33 @@ fn read_params<P: serde::de::DeserializeOwned>(request: Request<'_>) -> BridgeRe
         return serde_json::from_str(raw).map_err(|_| invalid_write());
     }
     Err(invalid_write())
+}
+
+#[tauri::command]
+async fn profile_preflight(
+    desktop: State<'_, Desktop>,
+    request: Request<'_>,
+) -> BridgeResult<ProfilePreflightResult> {
+    desktop.bridge()?.profile_preflight(read_params(request)?).await
+}
+
+#[tauri::command]
+async fn workflow_preflight(
+    desktop: State<'_, Desktop>,
+    request: Request<'_>,
+) -> BridgeResult<WorkflowPreflightResult> {
+    desktop.bridge()?.workflow_preflight(read_params(request)?).await
+}
+
+#[tauri::command]
+async fn get_turn_steers(
+    desktop: State<'_, Desktop>,
+    request: Request<'_>,
+) -> BridgeResult<TurnSteersResult> {
+    desktop
+        .bridge()?
+        .get_turn_steers(read_params(request)?)
+        .await
 }
 
 #[tauri::command]
@@ -614,11 +764,10 @@ async fn start_turn(
     // Only the exact { params } envelope can take the ordinary, unticketed path.
     if let InvokeBody::Json(serde_json::Value::Object(args)) = request.body()
         && args.len() == 1
-        && let Some(params) = args.get("params")
+        && args.contains_key("params")
     {
-        let params = StartTurnParams::deserialize(params).map_err(|_| invalid_write())?;
         return bridge
-            .start_turn(params)
+            .start_turn(read_params(request)?)
             .await
             .map(WriteResponse::Submitted);
     }
@@ -661,13 +810,21 @@ macro_rules! write_command {
 write_command!(rename_root, RenameRootParams, reserve_session_write, ());
 write_command!(delete_root, DeleteRootParams, reserve_session_write, ());
 write_command!(cancel_task, CancelTaskParams, reserve_task_cancel, ());
-write_command!(
+strict_write_command!(
+    steer_turn,
+    SteerTurnParams,
+    reserve_steering,
+    SteerTurnResult
+);
+strict_write_command!(withdraw_steer, WithdrawSteerParams, reserve_steering, ());
+strict_write_command!(update_shared_context, UpdateSharedContextParams, reserve_shared_context, ());
+strict_write_command!(
     config_init,
     ConfigInitParams,
     reserve_config_write,
     ConfigWriteReceipt
 );
-write_command!(
+strict_write_command!(
     config_apply,
     ConfigApplyParams,
     reserve_config_write,
@@ -794,6 +951,7 @@ inspection_command!(
     OfficialSetupCheckParams,
     OfficialSetupCheckReport
 );
+inspection_command!(acp_inspect, AcpInspect, AcpInspectParams, AcpInspectReport);
 inspection_command!(
     official_models_discover,
     OfficialModelsDiscover,
@@ -895,10 +1053,14 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         .invoke_handler(main_only(tauri::generate_handler![
             connection_state,
             pick_workspace,
+            workflow_global_workspace,
+            pick_path,
             open_project_page,
             list_roots,
             list_workspaces,
             list_sessions,
+            profile_usage,
+            list_workflow_runs,
             workspace_diff,
             rename_root,
             delete_root,
@@ -921,6 +1083,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             model_metadata_refresh,
             official_cli_check,
             official_setup_check,
+            acp_inspect,
             official_models_discover,
             profiles_list,
             profile_get,
@@ -955,11 +1118,16 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             media_read,
             media_export,
             start_turn,
+            steer_turn,
+            withdraw_steer,
+            get_turn_steers,
             cancel_run,
             cancel_task,
             get_interaction,
             answer_approval,
             answer_question,
+            read_shared_context,
+            update_shared_context,
             prepare_handoff,
             get_turn_handoff,
         ]))

@@ -121,6 +121,17 @@ impl Bridge {
         self.inner.state.subscribe()
     }
 
+    /// Only the native host supplies the current user's LocalAppData directory.
+    pub fn workflow_global_workspace(
+        &self,
+        local: &std::path::Path,
+        prepare: bool,
+    ) -> std::io::Result<(PathBuf, bool)> {
+        self.inner
+            .endpoint
+            .workflow_workspace(local, &self.inner.executable, prepare)
+    }
+
     /// Releases IPC and subscriptions. Core owns the lifetime of running turns.
     pub fn close(&self) {
         self.inner.close();
@@ -153,6 +164,31 @@ impl Bridge {
     ) -> BridgeResult<ListSessionsResult> {
         let Reply::ListSessions(page) = self
             .query(Command::ListSessions(params))
+            .await
+            .map_err(index_error)?
+        else {
+            unreachable!()
+        };
+        Ok(page)
+    }
+
+    pub async fn profile_usage(&self, params: ProfileUsageParams) -> BridgeResult<UsagePage> {
+        let Reply::ProfileUsage(page) = self
+            .query(Command::ProfileUsage(params))
+            .await
+            .map_err(index_error)?
+        else {
+            unreachable!()
+        };
+        Ok(page)
+    }
+
+    pub async fn list_workflow_runs(
+        &self,
+        params: ListWorkflowRunsParams,
+    ) -> BridgeResult<WorkflowRunsPage> {
+        let Reply::ListWorkflowRuns(page) = self
+            .query(Command::ListWorkflowRuns(params))
             .await
             .map_err(index_error)?
         else {
@@ -213,6 +249,52 @@ impl Bridge {
     ) -> BridgeResult<()> {
         self.session_write(ticket, Command::DeleteRoot(params))
             .await
+    }
+
+    pub fn reserve_steering(
+        &self,
+        method: &'static str,
+        instance: &CoreId,
+    ) -> BridgeResult<RequestId> {
+        self.inner
+            .current()
+            .and_then(|client| client.reserve_write(Capability::TurnSteering, method, instance))
+            .map_err(steering_error)
+    }
+
+    pub async fn steer_turn(
+        &self,
+        ticket: RequestId,
+        params: SteerTurnParams,
+    ) -> BridgeResult<SteerTurnResult> {
+        let Reply::SteerTurn(result) = self
+            .submit_write(ticket, Command::SteerTurn(params), steering_error)
+            .await?
+        else {
+            unreachable!()
+        };
+        Ok(result)
+    }
+
+    pub async fn withdraw_steer(
+        &self,
+        ticket: RequestId,
+        params: WithdrawSteerParams,
+    ) -> BridgeResult<()> {
+        self.submit_write(ticket, Command::WithdrawSteer(params), steering_error)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn get_turn_steers(
+        &self,
+        params: GetTurnSteersParams,
+    ) -> BridgeResult<TurnSteersResult> {
+        let Reply::TurnSteers(result) = self.history_page(Command::GetTurnSteers(params)).await?
+        else {
+            unreachable!()
+        };
+        Ok(result)
     }
 
     pub fn reserve_task_cancel(
@@ -282,14 +364,19 @@ impl Bridge {
 
     async fn history_page(&self, command: Command) -> BridgeResult<Reply> {
         let client = self.inner.current().map_err(history_error)?;
-        let candidates = client.negotiated.supports(Capability::ProfileModelCandidates);
-        if !candidates && matches!(&command, Command::RootHistory(p) if !p.include_input && !p.include_media) {
+        let restricted = client
+            .negotiated
+            .supports(Capability::ProfileModelCandidates)
+            || client.negotiated.supports(Capability::TurnSteering);
+        if !restricted
+            && matches!(&command, Command::RootHistory(p) if !p.include_input && !p.include_media)
+        {
             return client.query(command).await;
         }
         let reply = client.query(command).await.map_err(history_error)?;
         // The reply may already have left the router when a new ACK retires
         // this connection. Never deliver its projection under the new grant.
-        if candidates && !Arc::ptr_eq(&client, &self.inner.current().map_err(history_error)?) {
+        if restricted && !Arc::ptr_eq(&client, &self.inner.current().map_err(history_error)?) {
             return Err(history_error(BridgeError::local("not_connected", "")));
         }
         Ok(reply)
@@ -1002,6 +1089,8 @@ impl Bridge {
                     Capability::MediaAttachments
                 } else if client.negotiated.supports(Capability::MediaOutput) {
                     Capability::MediaOutput
+                } else if client.negotiated.supports_shared_context() {
+                    Capability::SharedContext
                 } else {
                     Capability::AgentProfilesUse
                 };
@@ -1069,19 +1158,75 @@ impl Bridge {
         Ok(())
     }
 
+    pub fn reserve_shared_context(
+        &self,
+        method: &'static str,
+        instance: &CoreId,
+    ) -> BridgeResult<RequestId> {
+        self.inner.current()
+            .and_then(|client| client.reserve_write(Capability::SharedContext, method, instance))
+            .map_err(shared_error)
+    }
+
+    pub async fn update_shared_context(
+        &self,
+        ticket: RequestId,
+        params: UpdateSharedContextParams,
+    ) -> BridgeResult<()> {
+        self.submit_write(ticket, Command::UpdateSharedContext(params), shared_error)
+            .await?;
+        Ok(())
+    }
+
+    async fn handoff_query(&self, instance: &CoreId, command: Command) -> BridgeResult<Reply> {
+        let client = self.inner.current().map_err(shared_error)?;
+        if &client.negotiated.instance_id != instance {
+            return Err(shared_error(BridgeError::local("instance_changed", "")));
+        }
+        let reply = client.query(command).await.map_err(shared_error)?;
+        if !Arc::ptr_eq(&client, &self.inner.current().map_err(shared_error)?) {
+            return Err(shared_error(BridgeError::local("instance_changed", "")));
+        }
+        Ok(reply)
+    }
+
+    pub async fn read_shared_context(
+        &self,
+        instance: &CoreId,
+        params: ReadSharedContextParams,
+    ) -> BridgeResult<SharedContextPage> {
+        let Reply::SharedContext(page) = self
+            .handoff_query(instance, Command::ReadSharedContext(params))
+            .await?
+        else {
+            unreachable!()
+        };
+        Ok(page)
+    }
+
     pub async fn prepare_handoff(
         &self,
+        instance: &CoreId,
         params: PrepareHandoffParams,
     ) -> BridgeResult<PreparedHandoff> {
-        let Reply::PrepareHandoff(result) = self.query(Command::PrepareHandoff(params)).await?
+        let Reply::PrepareHandoff(result) = self
+            .handoff_query(instance, Command::PrepareHandoff(params))
+            .await?
         else {
             unreachable!()
         };
         Ok(result)
     }
 
-    pub async fn get_turn_handoff(&self, params: RunParams) -> BridgeResult<Option<TurnHandoff>> {
-        let Reply::TurnHandoff(result) = self.query(Command::GetTurnHandoff(params)).await? else {
+    pub async fn get_turn_handoff(
+        &self,
+        instance: &CoreId,
+        params: RunParams,
+    ) -> BridgeResult<Option<TurnHandoff>> {
+        let Reply::TurnHandoff(result) = self
+            .handoff_query(instance, Command::GetTurnHandoff(params))
+            .await?
+        else {
             unreachable!()
         };
         Ok(result)
@@ -1145,7 +1290,10 @@ impl Bridge {
         if lost.code != "transport_error"
             || matches!(
                 request.command.as_ref(),
-                Command::CredentialSet(_) | Command::ModelRuleSave(_)
+                Command::CredentialSet(_)
+                    | Command::ModelRuleSave(_)
+                    | Command::SteerTurn(_)
+                    | Command::WithdrawSteer(_)
             )
         {
             return Err(unresolved(&lost));

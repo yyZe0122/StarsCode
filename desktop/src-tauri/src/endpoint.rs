@@ -1,6 +1,7 @@
 mod directory;
 mod identity;
 mod pipe;
+mod workspace;
 #[cfg(test)]
 mod tests;
 

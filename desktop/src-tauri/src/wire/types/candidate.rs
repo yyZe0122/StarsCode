@@ -37,7 +37,7 @@ pub(super) enum Stage {
 }
 
 // Only public model references and effective efforts are displayable.
-fn sensitive(value: &str) -> bool {
+pub(super) fn sensitive(value: &str) -> bool {
     let lower = value.to_ascii_lowercase();
     if lower.contains("-----begin ") && lower.contains("private key")
         || ["data:image/", "data:audio/", "data:video/"]
@@ -58,6 +58,11 @@ fn sensitive(value: &str) -> bool {
 }
 
 pub(in crate::wire) fn turn_effort(driver: &str, value: &str) -> bool {
+    if driver == "acp" {
+        return value.len() <= 64
+            && value.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+            && value.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b));
+    }
     valid_effort(driver, value)
         && !value.contains(['\\', '{', '}'])
         && !value.contains(":/")
@@ -72,7 +77,7 @@ impl CandidateStep {
             || !child && matches!(driver, "acp" | "antigravity"))
             && valid_model(&self.model)
             && !sensitive(&self.model)
-            && (self.effort.is_empty() || turn_effort(driver, &self.effort))
+            && (self.effort.is_empty() || driver != "acp" && turn_effort(driver, &self.effort))
     }
 
     fn rejected(&self) -> bool {

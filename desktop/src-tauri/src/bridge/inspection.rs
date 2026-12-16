@@ -111,6 +111,18 @@ impl Bridge {
         Ok(report)
     }
 
+    pub async fn acp_inspect(
+        &self,
+        ticket: RequestId,
+        params: AcpInspectParams,
+    ) -> BridgeResult<AcpInspectReport> {
+        let Reply::AcpInspect(report) = self.inspect(ticket, Command::AcpInspect(params)).await?
+        else {
+            unreachable!()
+        };
+        Ok(report)
+    }
+
     pub async fn official_models_discover(
         &self,
         ticket: RequestId,

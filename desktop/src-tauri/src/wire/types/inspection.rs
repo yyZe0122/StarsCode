@@ -203,6 +203,7 @@ pub(crate) fn inspection_peer_code(code: &str) -> bool {
                 | "inspection_busy"
                 | "core_closing"
                 | "cancelled"
+                | "invalid_workspace"
                 | "unknown_provider"
                 | "config_conflict"
                 | "config_io_error"
@@ -609,6 +610,94 @@ fn valid_discovery_target(id: Option<&str>, revision: Option<&str>) -> bool {
                 && super::is_lower_hex(revision, 64)
         }
         _ => false,
+    }
+}
+
+inspection_object!(AcpInspectParams {
+    provider_id: String,
+    expected_revision: String,
+    workspace: String,
+} optional {
+    timeout_ms: u16,
+});
+
+impl AcpInspectParams {
+    pub(crate) fn validate(&self) -> BridgeResult<()> {
+        if !valid_discovery_target(Some(&self.provider_id), Some(&self.expected_revision))
+            || !std::path::Path::new(&self.workspace).is_absolute()
+            || self.workspace.contains('\0')
+        {
+            return Err(BridgeError::invalid("invalid ACP inspection target"));
+        }
+        validate_timeout(self.timeout_ms)
+    }
+}
+
+inspection_object!(AcpSelectValue {
+    value: String,
+    name: String,
+} optional {});
+
+inspection_object!(AcpSelectOption {
+    id: String,
+    name: String,
+    current_value: String,
+    values: Vec<AcpSelectValue>,
+} optional {
+    category: String,
+});
+
+inspection_object!(AcpInspectReport {
+    provider_id: String,
+    expected_revision: String,
+    state: String,
+    protocol_version: u8,
+    options: Vec<AcpSelectOption>,
+} optional {
+    agent_name: String,
+    agent_version: String,
+    resume_method: String,
+});
+
+impl AcpInspectReport {
+    pub(crate) fn matches(&self, params: &AcpInspectParams) -> bool {
+        self.provider_id == params.provider_id && self.expected_revision == params.expected_revision
+    }
+
+    pub(crate) fn valid(&self) -> bool {
+        if !valid_discovery_target(Some(&self.provider_id), Some(&self.expected_revision)) {
+            return false;
+        }
+        if self.state == "failed" {
+            return self.protocol_version == 0
+                && self.agent_name.is_none()
+                && self.agent_version.is_none()
+                && self.resume_method.is_none()
+                && self.options.is_empty();
+        }
+        let text = |s: &str| official_text(s) && !super::candidate::sensitive(s);
+        let mut ids = std::collections::HashSet::new();
+        self.state == "ok"
+            && self.protocol_version == 1
+            && self.agent_name.as_deref().is_none_or(text)
+            && self.agent_version.as_deref().is_none_or(text)
+            && matches!(
+                self.resume_method.as_deref(),
+                None | Some("session/resume" | "session/load")
+            )
+            && self.options.len() <= 1024
+            && self.options.iter().all(|option| {
+                let mut values = std::collections::HashSet::new();
+                text(&option.id)
+                    && ids.insert(&option.id)
+                    && text(&option.name)
+                    && option.category.as_deref().is_none_or(text)
+                    && (1..=1024).contains(&option.values.len())
+                    && option.values.iter().all(|item| {
+                        text(&item.value) && text(&item.name) && values.insert(item.value.as_str())
+                    })
+                    && values.contains(option.current_value.as_str())
+            })
     }
 }
 
