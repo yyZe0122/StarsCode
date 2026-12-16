@@ -1,9 +1,12 @@
 import { t, locale } from "./i18n";
+import { createChoice, type ChoiceItem } from "./choice";
 import { DiagnosticsStream, logComponents, logLevels } from "./diagnostics-stream";
 import type { DiagnosticsChange, DiagnosticsRow, DiagnosticsView } from "./diagnostics-stream";
+import type { ThreadSession } from "./session";
 import { element } from "./turn";
 import type { ConnectionState, LogsError } from "./types";
 import "./diagnostics.css";
+import "./reference-choices.css";
 
 const logTime = new Intl.DateTimeFormat(locale, {
   timeZone: "UTC", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false,
@@ -110,7 +113,7 @@ function label(text: string, control: HTMLElement) {
   return field;
 }
 
-export function createDiagnostics() {
+export function createDiagnostics(session: ThreadSession) {
   const details = document.getElementById("details")!;
   const reconnect = document.getElementById("retry")!;
   const trigger = element("button", t("诊断日志", "Diagnostics"), "quiet log-open");
@@ -135,10 +138,53 @@ export function createDiagnostics() {
   const tree = element("input");
   tree.placeholder = t("可选，32 位小写十六进制", "Optional, 32 lowercase hex digits");
   tree.spellcheck = false;
+  let logs: Readonly<DiagnosticsView> | undefined;
+  let project = "";
+  function syncProject() {
+    if (project === session.workspace) return false;
+    project = session.workspace;
+    tree.value = "";
+    tree.setCustomValidity("");
+    return true;
+  }
+  function knownTrees() {
+    const items = new Map<string, ChoiceItem>();
+    const { sessions, root, selectedTree, connection } = session;
+    if (connection.status !== "connected" || panel.hidden || project !== session.workspace) return [];
+    function add(value: string, detail: string) {
+      if (!items.has(value) && !session.isRemoved(value)) items.set(value, { value, label: value, detail });
+    }
+    if (root && root.tree_id === selectedTree) add(selectedTree, t("当前会话", "Current conversation"));
+    if (sessions && (sessions.recent ? session.hasRecent : session.hasIndex)) {
+      for (const [id, row] of sessions.items) {
+        add(id, ("title" in row && row.title) || t("当前项目已加载会话", "Loaded conversation in current project"));
+      }
+    }
+    if (logs?.phase === "live") {
+      for (const row of [...logs.history, ...logs.tail].reverse()) {
+        if ("seq" in row && row.tree_id) add(row.tree_id, t("已加载日志 · 所有项目", "Loaded logs · All projects"));
+      }
+    }
+    return Array.from(items.values());
+  }
+  const known = createChoice({
+    label: t("选择树", "Choose tree"), value: () => "", items: knownTrees,
+    current: () => !panel.hidden && session.connection.status === "connected" && project === session.workspace,
+    onPick(id) {
+      tree.value = id;
+      tree.setCustomValidity("");
+      tree.focus();
+    },
+  });
+  known.menu.addEventListener("beforetoggle", event => {
+    if (event.newState === "open") syncProject();
+  }, true);
+  const treeField = element("div", "", "log-tree");
+  treeField.append(label(t("树 ID", "Tree ID"), tree), known.root);
   const apply = element("button", t("应用筛选", "Apply filters"), "primary");
   const clear = element("button", t("清除筛选", "Clear filters"), "quiet");
   clear.type = "button";
-  form.append(label(t("级别", "Level"), level), label(t("组件", "Component"), component), label(t("树 ID", "Tree ID"), tree), apply, clear);
+  form.append(label(t("级别", "Level"), level), label(t("组件", "Component"), component), treeField, apply, clear);
 
   const tools = element("div", "", "line log-tools");
   const status = element("span");
@@ -250,6 +296,7 @@ export function createDiagnostics() {
   }
 
   function render(view: Readonly<DiagnosticsView>, change: DiagnosticsChange) {
+    logs = view;
     const focus = document.activeElement;
     const follow = change === "latest" || (change === "tail" && !view.newer && atBottom());
     const shifting = change === "older" || change === "newer"
@@ -292,11 +339,14 @@ export function createDiagnostics() {
   }
 
   function open() {
+    syncProject();
     panel.hidden = false;
     stream.open();
     level.focus();
   }
   function dismiss() {
+    known.close();
+    logs = undefined;
     stream.close();
     panel.hidden = true;
     history.replaceChildren();
@@ -309,6 +359,10 @@ export function createDiagnostics() {
   form.onsubmit = event => {
     event.preventDefault();
     if (apply.ariaDisabled === "true") return;
+    if (syncProject()) {
+      tree.focus();
+      return;
+    }
     if (!stream.open({ level: level.value, component: component.value, tree_id: tree.value })) {
       tree.setCustomValidity(t("请输入 32 位小写十六进制树 ID，或留空。",
         "Enter a 32-digit lowercase hexadecimal tree ID or leave blank."));
@@ -317,6 +371,7 @@ export function createDiagnostics() {
   };
   clear.onclick = () => {
     if (clear.ariaDisabled === "true") return;
+    syncProject();
     form.reset();
     tree.setCustomValidity("");
     stream.open();
@@ -336,6 +391,9 @@ export function createDiagnostics() {
   return {
     trigger, open, dismiss,
     connectionChanged(state: ConnectionState) {
+      known.close();
+      logs = undefined;
+      known.trigger.disabled = state.status !== "connected";
       stream.connectionChanged(state);
     },
   };

@@ -1,4 +1,5 @@
 import type { ProfileRef } from "./profile-types";
+import type { PromptParams } from "./types";
 
 export interface ModelRuleTarget {
   scope: "global" | "project";
@@ -14,7 +15,7 @@ export interface ModelRuleView extends Pick<ModelRuleTarget, "scope" | "model"> 
   shared: boolean;
 }
 
-export interface ModelRuleDraft {
+export interface ModelRuleDraft extends PromptParams {
   target: ModelRuleTarget;
   expected_revision: string;
   text: string;
@@ -49,13 +50,14 @@ export interface ModelRuleReceipt {
 }
 
 export type ConfigGetParams =
-  | { provider_id?: never; model_key?: never }
-  | { provider_id: string; model_key?: string };
+  | { provider_id?: never; model_key?: never; roles?: true }
+  | { provider_id: string; model_key?: string; roles?: never };
 
 export type ConfigSlot = "main" | "subagent" | "compact" | "web" | "image";
 export type CatalogBindings = Partial<Record<Exclude<ConfigSlot, "main">, string>>;
 export type OfficialDriver = "codex" | "claude" | "acp" | "antigravity";
 export type AuthMode = "local" | "isolated";
+export type PermissionMode = "full" | "approval";
 export type ProviderLocale = { LANG?: string; LC_ALL?: string };
 
 export interface ModelFields {
@@ -93,10 +95,13 @@ export interface HttpProviderFields {
   models?: Record<string, ModelFields>;
   driver?: never;
   auth_mode?: never;
+  permission_mode?: never;
   model_ids?: never;
   model_efforts?: never;
   executable?: never;
   acp_profile?: never;
+  acp_args?: never;
+  acp_mode?: never;
   env?: never;
 }
 
@@ -104,12 +109,15 @@ export interface OfficialProviderFields {
   supported_efforts?: Record<string, string[]>;
   driver?: OfficialDriver;
   auth_mode?: AuthMode;
+  permission_mode?: PermissionMode;
   // Replace the local list of raw IDs. Omit to keep it or send [] to clear.
   model_ids?: string[];
   // Replace preferences keyed by raw model ID. Omit to keep them or send {} to clear.
   model_efforts?: Record<string, string>;
   executable?: string;
-  acp_profile?: "kimi-code" | "";
+  acp_profile?: "kimi-code" | "local-command" | "";
+  acp_args?: string[];
+  acp_mode?: string;
   env?: ProviderLocale;
   type?: never;
   protocol?: never;
@@ -126,6 +134,7 @@ export interface ConfigInitParams {
 }
 
 export type ConfigOperation =
+  | { op: "add_role"; role: string } // Must be the only operation in the request.
   | { op: "put_provider"; provider_id: string; fields: ProviderFields }
   | { op: "delete_provider"; provider_id: string }
   | { op: "put_model"; provider_id: string; model_key: string; fields: ModelFields }
@@ -175,19 +184,25 @@ export type ProviderView = { id: string; supported_efforts?: Record<string, stri
       options: OptionsView;
       driver?: never;
       auth_mode?: never;
+      permission_mode?: never;
       model_ids?: never;
       model_efforts?: never;
       executable?: never;
       acp_profile?: never;
+      acp_args?: never;
+      acp_mode?: never;
       env?: never;
     }
   | {
       driver: OfficialDriver;
       auth_mode?: AuthMode;
+      permission_mode?: PermissionMode;
       model_ids?: string[];
       model_efforts?: Record<string, string>;
       executable: string;
-      acp_profile?: "kimi-code";
+      acp_profile?: "kimi-code" | "local-command";
+      acp_args?: string[];
+      acp_mode?: string;
       env?: ProviderLocale;
       type?: never;
       protocol?: never;
@@ -214,6 +229,7 @@ export interface ConfigView extends ConfigWriteReceipt {
   runtime_revision: string | null;
   main: string;
   models?: CatalogBindings;
+  roles?: string[]; // Present only on an editable response to { roles: true }.
   provider?: ProviderView;
   model?: ModelFields;
   diagnostic?: ConfigDiagnostic;

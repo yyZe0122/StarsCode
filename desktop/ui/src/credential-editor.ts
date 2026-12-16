@@ -55,10 +55,12 @@ export function createCredentialEditor(bindings: Binding[], revision: string, se
   const save = element("button", "", "primary");
   const remove = element("button", t("删除本地值…", "Delete local value…"), "quiet");
   const confirm = element("button", t("确认删除本地值", "Confirm deletion"), "quiet delete-check");
-  const cancel = element("button", t("取消", "Cancel"));
+  const cancel = element("button", t("取消", "Cancel"), "model-back");
   const warning = element("p", "", "warning");
   const actions = element("div", "", "line");
-  actions.append(save, remove, cancel, confirm);
+  const deletion = element("div", "", "model-actions");
+  deletion.append(cancel, confirm);
+  actions.append(save, remove, deletion);
   const controls = element("fieldset");
   controls.append(label(t("凭据目标", "Credential target"), choose), state, field, warning, actions);
   const notice = element("p", "", "warning");
@@ -73,7 +75,7 @@ export function createCredentialEditor(bindings: Binding[], revision: string, se
   function clear() {
     password.value = "";
     password.setCustomValidity("");
-    cancel.hidden = confirm.hidden = warning.hidden = true;
+    deletion.hidden = warning.hidden = true;
     field.hidden = save.hidden = false;
   }
 
@@ -117,13 +119,18 @@ export function createCredentialEditor(bindings: Binding[], revision: string, se
   remove.onclick = () => {
     clear();
     field.hidden = save.hidden = remove.hidden = true;
-    cancel.hidden = confirm.hidden = warning.hidden = false;
+    deletion.hidden = warning.hidden = false;
     warning.textContent = (locale === "zh-CN"
       ? `只删除本机 env 中的 ${bindings[selected].key}，不会解除引用，也不影响进程环境覆盖。`
       : `Only ${bindings[selected].key} will be removed from the local env file. References and process environment overrides will remain.`);
     cancel.focus();
   };
   cancel.onclick = () => { showSelection(); remove.focus(); };
+  fields.onkeydown = event => {
+    if (event.key !== "Escape" || deletion.hidden) return;
+    event.preventDefault();
+    if (!event.isComposing && event.keyCode !== 229 && !event.repeat) cancel.click();
+  };
   save.onclick = (event) => { if (event.detail <= 1) submit(false); };
   confirm.onclick = (event) => { if (event.detail <= 1) submit(true); };
 
@@ -143,7 +150,7 @@ export function createCredentialEditor(bindings: Binding[], revision: string, se
   };
 
   function write(deleting: boolean, guard: WriteGuard) {
-    if (fields.disabled || controls.disabled || (deleting ? confirm.hidden : save.hidden)) return;
+    if (fields.disabled || controls.disabled || (deleting ? deletion.hidden : save.hidden)) return;
     if (selected !== choose.selectedIndex) return showSelection();
     const binding = bindings[selected];
     const { target, key } = binding;
@@ -152,17 +159,18 @@ export function createCredentialEditor(bindings: Binding[], revision: string, se
     const name = fieldName(target) + " · " + key;
     if (deleting) {
       clear();
-      return { name, pending: credential_delete({ params, ack: guard.ack, current }) };
+      return { binding, name, pending: credential_delete({ params, ack: guard.ack, current }) };
     }
     const value = password.value;
     if (!value || value.trim() !== value || /[\0\r\n]/.test(value)) return rejectValue();
     clear();
-    return { name, pending: credential_set({ params: { ...params, value }, ack: guard.ack, current }) };
+    return { binding, name, pending: credential_set({ params: { ...params, value }, ack: guard.ack, current }) };
   }
   password.oninput = () => password.setCustomValidity("");
   controls.disabled = controls.hidden = true;
   return {
     fields, heading, params: { provider_id }, secondStep, clear, verify, invalidate, write,
+    ready: () => !stale && !controls.disabled && !password.value && deletion.hidden,
     hasSecret: () => !!password.value,
     saved(next: string) { revision = next; },
   };

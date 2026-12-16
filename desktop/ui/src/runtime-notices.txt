@@ -1,0 +1,117 @@
+MIT License
+
+charm.land/bubbles/v2 v2.1.1
+Copyright (c) 2020-2026 Charmbracelet, Inc.
+https://raw.githubusercontent.com/charmbracelet/bubbles/v2.1.1/LICENSE
+
+charm.land/bubbletea/v2 v2.0.9
+Copyright (c) 2020-2026 Charmbracelet, Inc.
+https://raw.githubusercontent.com/charmbracelet/bubbletea/v2.0.9/LICENSE
+
+charm.land/glamour/v2 v2.0.1
+Copyright (c) 2019-2023 Charmbracelet, Inc
+https://raw.githubusercontent.com/charmbracelet/glamour/v2.0.1/LICENSE
+
+charm.land/lipgloss/v2 v2.0.5
+Copyright (c) 2021-2026 Charmbracelet, Inc.
+https://raw.githubusercontent.com/charmbracelet/lipgloss/v2.0.5/LICENSE
+
+github.com/charmbracelet/x/ansi v0.11.7
+Copyright (c) 2023 Charmbracelet, Inc.
+https://raw.githubusercontent.com/charmbracelet/x/ansi/v0.11.7/LICENSE
+
+github.com/mattn/go-isatty v0.0.20
+Copyright (c) Yasuhiro MATSUMOTO <mattn.jp@gmail.com>
+https://raw.githubusercontent.com/mattn/go-isatty/v0.0.20/LICENSE
+
+tokio 1.54.1
+Copyright (c) Tokio Contributors
+https://raw.githubusercontent.com/tokio-rs/tokio/tokio-1.54.1/tokio/LICENSE
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+
+BSD-3-Clause
+
+Go · golang.org/x/net v0.39.0 · golang.org/x/sys v0.46.0 · golang.org/x/text v0.30.0
+https://raw.githubusercontent.com/golang/go/go1.26.0/LICENSE
+https://raw.githubusercontent.com/golang/net/v0.39.0/LICENSE
+https://raw.githubusercontent.com/golang/sys/v0.46.0/LICENSE
+https://raw.githubusercontent.com/golang/text/v0.30.0/LICENSE
+
+Copyright 2009 The Go Authors.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are
+met:
+
+   * Redistributions of source code must retain the above copyright
+notice, this list of conditions and the following disclaimer.
+   * Redistributions in binary form must reproduce the above
+copyright notice, this list of conditions and the following disclaimer
+in the documentation and/or other materials provided with the
+distribution.
+   * Neither the name of Google LLC nor the names of its
+contributors may be used to endorse or promote products derived from
+this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+"AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+
+Apache-2.0 OR MIT
+
+@tauri-apps/api 2.13.0
+https://github.com/tauri-apps/tauri/blob/tauri-v2.13.1/packages/api/package.json
+
+base64 0.23.1
+https://github.com/marshallpierce/rust-base64/blob/v0.23.1/Cargo.toml
+
+getrandom 0.4.4
+https://github.com/rust-random/getrandom/blob/v0.4.4/Cargo.toml
+
+serde 1.0.230
+https://github.com/serde-rs/serde/blob/v1.0.230/serde/Cargo.toml
+
+serde_json 1.0.157
+https://github.com/serde-rs/json/blob/v1.0.157/Cargo.toml
+
+sha2 0.11.3
+https://github.com/RustCrypto/hashes/blob/sha2-v0.11.3/sha2/Cargo.toml
+
+tauri 2.13.1
+https://github.com/tauri-apps/tauri/blob/tauri-v2.13.1/Cargo.toml
+
+time 0.3.55
+https://github.com/time-rs/time/blob/v0.3.55/Cargo.toml
+
+windows 0.62.2
+https://docs.rs/crate/windows/0.62.2/source/Cargo.toml
+
+windows-sys 0.61.2
+https://docs.rs/crate/windows-sys/0.61.2/source/Cargo.toml

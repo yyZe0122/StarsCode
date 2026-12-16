@@ -2,6 +2,8 @@ import { t, locale } from "./i18n";
 import { bindingFields } from "./binding-editor";
 import { invalid } from "./first-setup";
 import { editorForm, input, label, row, select } from "./provider-editor";
+import { httpProtocol, offer, values, type SavedCatalog } from "./settings-choices";
+import { localModels, presetFor } from "./model-presets";
 import { element } from "./turn";
 import type { ConfigOperation, ConfigView, ModelFields } from "./types";
 
@@ -21,8 +23,11 @@ function capability(value?: boolean) {
   return field;
 }
 
-export function createModelEditor(id: string, key: string, view: ConfigView) {
+export function createModelEditor(id: string, key: string, view: ConfigView, catalog?: SavedCatalog,
+  discovered: readonly string[] = []) {
   const saved = view.model;
+  const provider = view.provider!;
+  const protocol = httpProtocol(provider);
   const form = editorForm(saved ? t("编辑模型", "Edit model") : t("新建模型", "New model"), id + "/" + key);
   const { fields } = form;
   const ref = id + "/" + key;
@@ -66,16 +71,61 @@ export function createModelEditor(id: string, key: string, view: ConfigView) {
     element("h3", t("媒体能力", "Media capabilities")), element("p", t("仅开启服务支持的能力。识图适用于 Chat 和 Responses，视频适用于 Gemini。Responses 开启图片输出后可按需绘图，可能另行计费。高级用途绑定中的专用绘图模型优先。",
       "Enable only what the service supports. Chat and Responses accept images. Gemini accepts video. Responses can draw on demand with image output enabled. Extra charges may apply. A dedicated drawing model in advanced assignments takes priority."), "setup-hint"),
     row(label(t("图片输入", "Image input"), flags.imageInput), label(t("图片输出", "Image output"), flags.imageOutput), label(t("视频输入", "Video input"), flags.videoInput)));
+  const preset = presetFor(provider);
+  let keys: string[] = [];
+  offer(text.id, t("API 模型 ID", "API model ID"), () =>
+    values([key, saved?.id ?? "", ...(catalog?.connection() ? keys : []), ...discovered, ...(preset ? localModels(preset) : [])],
+      t("默认 · 使用模型键", "Default · Use model key")), {
+    async load(live) {
+      if (!catalog) return;
+      const page = await catalog.read();
+      if (live()) keys = page.items.flatMap(item =>
+        item.provider_id === id && item.model ? [item.model.slice(id.length + 1)] : []);
+    },
+  });
+  const supported = new Map(Object.entries(provider.supported_efforts ?? {})).get(key) ?? [];
+  const openAI = protocol === "openai-chat" || protocol === "openai-responses";
+  // Keep an existing incompatible declaration visible and repairable.
+  format.disabled = protocol !== "openai-chat" && !currentFormat;
+  flags.nativeCompaction.disabled = protocol !== "openai-responses" && !saved?.nativeCompaction;
+  flags.imageInput.disabled = !openAI && !saved?.imageInput;
+  flags.imageOutput.disabled = protocol !== "openai-responses" && !saved?.imageOutput;
+  flags.videoInput.disabled = protocol !== "gemini-generate-content" && !saved?.videoInput;
+  const effort = text.reasoningEffort;
+  const levels = values(openAI ? supported : [], t("继承默认", "Inherit default"));
+  if (effort.value && !levels.some(item => item.value === effort.value)) {
+    levels.push({ value: effort.value, label: effort.value + t(" · 未核实", " · Unverified"), disabled: true });
+  }
+  const pref = offer(effort, t("推理强度", "Reasoning effort"), () => levels, { custom: openAI && !supported.length });
+  pref.trigger.disabled = !openAI && !effort.value;
+  for (const [name, field] of Object.entries(numbers)) {
+    const temperature = name === "temperature";
+    const context = name === "context" || name === "contextWindow";
+    const common = temperature ? ["0", "0.2", "0.5", "0.7", "1", "1.5", "2"]
+      : context ? ["8192", "32768", "65536", "128000", "200000", "1000000"] : ["1024", "2048", "4096", "8192", "16384", "32768"];
+    const options = values([...common, field.defaultValue]);
+    if (field.defaultValue) options.shift();
+    if (!temperature && field.defaultValue) {
+      if (field.defaultValue === "0") options.pop();
+      options.unshift({ value: "0", label: t("恢复默认", "Restore default") });
+    }
+    offer(field, temperature ? t("温度 · 0–2", "Temperature · 0–2") : name, () => options);
+  }
   const bindings = element("details");
   bindings.append(element("summary", t("同时调整用途绑定", "Update assignments too")));
-  const readBindings = saved ? undefined : bindingFields(bindings, view);
-  const binding = bindings.querySelector<HTMLInputElement>("input[required]");
-  if (binding) {
+  const assignments = saved ? undefined : bindingFields(bindings, view, catalog, {
+    id, ref, draws: () => protocol === "openai-responses" && flags.imageOutput.value === "true",
+  });
+  if (assignments?.mainChoice) {
+    const choice = assignments.mainChoice;
+    const binding = bindings.querySelector<HTMLInputElement>("input[required]")!;
     let previous = binding.value;
     main.onchange = () => {
       if (main.checked) previous = binding.value;
       binding.value = main.checked ? ref : previous;
       binding.readOnly = main.checked;
+      choice.trigger.disabled = main.checked;
+      binding.dispatchEvent(new Event("input", { bubbles: true }));
     };
   }
   if (!saved) fields.append(element("p", t("首次添加模型后，该实例仅接受目录中的模型。请同时调整其他透传引用。",
@@ -112,7 +162,7 @@ export function createModelEditor(id: string, key: string, view: ConfigView) {
       if (value && value !== saved?.[name]?.toString()) patch[name] = value === "true";
     }
     if (saved && !Object.keys(patch).length && !main.checked) return form.inform();
-    const changes = readBindings ? readBindings() : [];
+    const changes = assignments ? assignments.read() : [];
     if (!changes) return;
     if (saved && main.checked) changes.push({ op: "set_binding", slot: "main", ref });
     if (!saved || Object.keys(patch).length) changes.unshift({ op: "put_model", provider_id: id, model_key: key, fields: patch });

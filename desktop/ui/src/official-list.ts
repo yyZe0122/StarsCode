@@ -49,7 +49,7 @@ export function officialRows({ driver, models, row, efforts, change }: OfficialL
       continue;
     }
     const selected = efforts.get(model.id);
-    if ((driver !== "codex" && driver !== "claude") || (!model.efforts?.length && !selected)) {
+    if ((driver !== "codex" && driver !== "claude" && driver !== "acp") || (!model.efforts?.length && !selected)) {
       rows.push(item);
       continue;
     }

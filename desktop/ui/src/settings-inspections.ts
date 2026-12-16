@@ -3,11 +3,13 @@ import { invalid } from "./first-setup";
 import { createMetadataRefresh, createOfficialCLICheck, metadataRefreshReceipts } from "./inspection-updates";
 import { canDiscover } from "./official-discovery";
 import { input } from "./provider-editor";
+import { readCatalog } from "./model-candidates";
+import { instanceChoice } from "./settings-choices";
 import { createProviderInspection, type ProviderInspectionOptions } from "./provider-inspection";
 import { element } from "./turn";
-import type { Capability, Negotiated } from "./types";
+import type { Capability, Negotiated, OfficialCLICheckReport } from "./types";
 
-type Target = Omit<ProviderInspectionOptions, "ack" | "current">;
+type Target = Omit<ProviderInspectionOptions, "ack" | "current"> & { version?: (report?: OfficialCLICheckReport) => void };
 type Saved = Target & { expected_revision: string; official: boolean };
 
 export function createSettingsInspections(overview: HTMLElement, directory: HTMLFieldSetElement) {
@@ -72,6 +74,7 @@ export function createSettingsInspections(overview: HTMLElement, directory: HTML
 
     function select(target: Target) {
       resetTarget();
+      if (target.provider?.acp_profile === "local-command") return;
       if (target.provider) {
         const panel = createProviderInspection({ ack, current, ...target });
         targets.append(panel.element);
@@ -93,8 +96,9 @@ export function createSettingsInspections(overview: HTMLElement, directory: HTML
           items.length > 0 && (locale === "zh-CN" ? `打开已保存的实例后，可${names}。` : `Open a saved instance to ${names}.`),
           discover && t("打开已配置凭据的预置 HTTP 实例时，将自动查询该账号的模型列表。",
             "Opening a preset HTTP instance with credentials automatically queries its account’s model list."),
-          canDiscover(ack) && t("打开支持查询的本机官方实例时，将通过已保存的程序获取模型，可能联网。",
-            "Opening a supported local official instance fetches models through the saved program and may use the network."),
+          canDiscover(ack) && t("打开支持查询的内置本机程序时会获取模型，可能联网。",
+            "Opening supported built-in local connections retrieves models and may use the network."),
+          has("acp_local_command") && t("其他 ACP 程序仅在你手动检查时启动。", "Other ACP programs start only on explicit checks here."),
         ].filter(Boolean).join(t("", " "));
         hint.hidden = false;
         if (saved) select(saved);
@@ -122,7 +126,18 @@ export function createSettingsInspections(overview: HTMLElement, directory: HTML
         id.onkeydown = event => {
           if (event.key === "Enter" && !event.repeat && !event.isComposing) chooseTarget();
         };
-        row.append(id, choose);
+        const manual = element("details");
+        manual.append(element("summary", t("按实例 ID 检查", "Check by instance ID")), id, choose);
+        if (has("config_catalog")) {
+          const picker = instanceChoice(t("选择已保存的连接", "Choose a saved connection"), current,
+            live => readCatalog("saved", live), value => {
+              id.value = value;
+              id.setCustomValidity("");
+              chooseTarget();
+            });
+          row.append(picker.root);
+        } else manual.open = true;
+        row.append(manual);
         const note = !items.length ? t("结果仅供查看。", "Results are read-only.")
           : locale === "zh-CN" ? `选择已保存的实例后，可${names}。结果仅供查看。`
           : `Select a saved instance to ${names}. Results are read-only.`;

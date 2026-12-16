@@ -1,11 +1,14 @@
 import { t, locale } from "./i18n";
-import { config_catalog, model_rule_get, model_rule_preview, model_rule_save, profiles_list } from "./bridge";
+import { model_rule_get, model_rule_preview, model_rule_save, profiles_list } from "./bridge";
+import { createModelChoice, type ModelSelection } from "./model-choice";
+import { readCatalog, resolveCatalogItem } from "./model-candidates";
 import { element } from "./turn";
 import type {
   BridgeError, ConnectionState, ModelRuleDraft, ModelRuleSummary, ModelRuleTarget, ModelRuleView,
   Negotiated, ProfileRef, RuleLevel,
 } from "./types";
 import "./model-prompts.css";
+import "./reference-choices.css";
 
 const levels: Record<RuleLevel, string> = {
   global: t("全局默认", "Global default"), "global/provider": t("全局服务商", "Global provider"),
@@ -82,15 +85,17 @@ export function createModelPrompts() {
   const project = new Option(t("当前项目", "Current project"), "project");
   scope.append(new Option(t("全局", "Global"), "global"), project);
   const model = element("input");
-  const options = element("datalist");
-  options.id = "model-prompt-options";
-  model.setAttribute("list", options.id);
+  const selector = element("div", "", "mp-model");
+  const manual = element("details");
   model.placeholder = t("服务商/模型", "Provider/model");
   model.spellcheck = false;
   model.autocomplete = "off";
   const read = element("button", t("读取", "Load"));
   const reset = element("button", t("更换目标", "Change target"), "quiet");
-  controls.append(field(t("作用范围", "Scope"), scope), field(t("完整模型引用 · 区分大小写", "Full model reference · Case-sensitive"), model), options, read, reset);
+  manual.append(element("summary", t("手填完整引用", "Enter full reference")),
+    field(t("完整模型引用 · 区分大小写", "Full model reference · Case-sensitive"), model));
+  selector.append(manual);
+  controls.append(field(t("作用范围", "Scope"), scope), selector, read, reset);
   const includeProject = element("input");
   includeProject.type = "checkbox";
   const context = field(t("预览时包含当前项目", "Include current project in preview"), includeProject);
@@ -151,6 +156,8 @@ export function createModelPrompts() {
   let workspace = "";
   let generation = 0;
   let modelEdited = false;
+  let picked: ModelSelection | undefined;
+  let picker: ReturnType<typeof createModelChoice> | undefined;
   let target: ModelRuleTarget | undefined;
   let view: ModelRuleView | undefined;
   let latest: ModelRuleView | undefined;
@@ -176,6 +183,10 @@ export function createModelPrompts() {
     location.textContent = projectScope ? t("项目 · ", "Project · ") + path + t("（.starscode）", " (.starscode)")
       : t("全局 · 所有项目", "Global · All projects") + (path && includeProject.checked ? t(" · 预览项目 ", " · Preview project ") + path : "");
     scope.disabled = model.disabled = includeProject.disabled = !!view || busy;
+    if (picker) {
+      picker.trigger.disabled = model.disabled;
+      picker.refresh();
+    }
     read.textContent = view ? t("重新读取", "Reload") : t("读取", "Load");
     read.disabled = busy || !online() || !model.value.trim() || !!latest
       || (!!target?.workspace && target.workspace !== workspace);
@@ -230,33 +241,19 @@ export function createModelPrompts() {
   async function loadOptions(session: Negotiated, epoch: number) {
     const current = () => generation === epoch && ack === session;
     if (session.capabilities.includes("config_catalog")) {
-      // A cursor is tied to one saved revision. Publish only a complete set.
-      for (let attempt = 0; attempt < 2; attempt++) {
-        const choices = document.createDocumentFragment();
-        let main = "";
-        let cursor: string | undefined;
-        try {
-          do {
-            const page = await config_catalog({ params: { view: "saved", ...(cursor ? { cursor } : {}) } });
-            if (!current()) return;
-            if (page.view !== "saved" || page.basis !== "saved") throw new Error();
-            if (!cursor) main = page.main;
-            for (const item of page.items) {
-              if (item.model) choices.append(new Option(item.name || item.driver, item.model));
-              else if (item.manual) choices.append(new Option(t("手填模型 · ", "Enter model manually · ") + item.driver, item.provider_id + "/"));
-            }
-            cursor = page.next_cursor;
-          } while (cursor);
-          options.replaceChildren(choices);
-          if (!modelEdited && !model.value && !busy && !view) model.value = main;
+      const catalog = await readCatalog("saved", current).catch(() => undefined);
+      if (!current()) return;
+      if (!catalog) {
+        catalogNote.textContent = t("模型目录不可用，可手动填写完整模型引用。",
+          "Catalog unavailable. Enter the full model reference manually.");
+        if (!view && !modelEdited) manual.open = true;
+      } else if (!modelEdited && !model.value && !busy && !view) {
+        const item = resolveCatalogItem(catalog, catalog.main);
+        if (item?.configured) {
+          picked = { model: item.model, driver: item.driver, provider: item.provider_id };
+          model.value = item.model;
           refresh();
-        } catch (error) {
-          if (!current()) return;
-          if (!attempt && (error as BridgeError)?.code === "config_conflict") continue;
-          catalogNote.textContent = t("模型目录不可用，可手动填写完整模型引用。",
-            "Catalog unavailable. Enter the full model reference manually.");
         }
-        break;
       }
     }
     if (!current() || !workspace || !session.capabilities.includes("agent_profiles_read")
@@ -280,13 +277,46 @@ export function createModelPrompts() {
     }
   }
 
+  function mountPicker() {
+    picker?.close();
+    picker?.root.remove();
+    picker = undefined;
+    const session = ack;
+    manual.open = !online() || !session?.capabilities.includes("config_catalog");
+    if (manual.open || !session) return;
+    const epoch = generation;
+    picker = createModelChoice({
+      ack: session, view: "saved", effortMode: "inherit", canCreate: true,
+      label: t("选择已配置模型", "Choose configured model"),
+      current: () => ack === session && generation === epoch && !busy && !view && !!online(),
+      value: () => picked ?? (model.value ? { model: model.value } : {}),
+      // Offline suggestions are not configured keys. The exact-entry path
+      // below still allows Core to check an open model table.
+      allow: item => item.configured !== false,
+      describe: item => item.configured === false ? t("尚未配置", "Not configured") : "",
+      onPick(next) {
+        modelEdited = true;
+        picked = next;
+        model.value = next.model;
+        manual.open = false;
+        clearPreview();
+        message();
+        refresh();
+      },
+    });
+    picker.menu.addEventListener("beforetoggle", event => {
+      if (event.newState === "open") modelEdited = true;
+    });
+    selector.prepend(picker.root);
+  }
+
   function update(connection: ConnectionState, path: string) {
     ++generation;
     ack = connection.status === "connected" ? connection.negotiated : undefined;
     workspace = path;
     profiles = [];
     profile.replaceChildren(new Option(t("不使用模板", "No profile"), "0"));
-    options.replaceChildren();
+    picked = undefined;
     catalogNote.textContent = "";
     updatePending();
     if (view) {
@@ -305,6 +335,7 @@ export function createModelPrompts() {
       modelEdited = false;
       message();
     }
+    mountPicker();
     if (!online()) message(ack ? t("当前 Core 未提供模型提示词功能。", "This Core doesn’t support model prompts.") : t("请先连接 Core。", "Connect to Core first."), true);
     else if (ack) void loadOptions(ack, generation);
     refresh();
@@ -336,6 +367,7 @@ export function createModelPrompts() {
       ...(workspace && (scope.value === "project" || includeProject.checked) ? { workspace } : {}),
     };
     if (selection.workspace && selection.workspace !== workspace) return;
+    picker?.close();
     busy = true;
     confirm.hidden = true;
     message(action === "save" ? t("正在保存…", "Saving…") : action === "read" ? t("正在读取…", "Reading…") : t("正在合成…", "Combining rules…"));
@@ -344,6 +376,11 @@ export function createModelPrompts() {
       if (action === "read") {
         const saved = await model_rule_get({ params: selection, ack, current });
         if (!current()) return;
+        if (!view && picked && picked.driver !== saved.driver) {
+          message(t("模型后端已变化，请重新选择并核对。", "The model driver changed. Choose and review the model again."), true);
+          return;
+        }
+        if (picked && picked.driver !== saved.driver) picked = undefined;
         target = selection;
         if ((dirty() || ticket) && normalize(saved.text) !== body.value) {
           latest = saved;
@@ -386,8 +423,9 @@ export function createModelPrompts() {
         if (code === "profile_conflict" && ack && current()) {
           profiles = [];
           profile.replaceChildren(new Option(t("不使用模板", "No profile"), "0"));
-          options.replaceChildren();
-          void loadOptions(ack, ++generation);
+          generation++;
+          mountPicker();
+          void loadOptions(ack, generation);
         }
         if (action === "save" && failure?.request_id) {
           ticket = failure.request_id;
@@ -406,8 +444,18 @@ export function createModelPrompts() {
   }
 
   model.onfocus = () => model.select();
-  model.oninput = () => { modelEdited = true; refresh(); };
-  scope.onchange = includeProject.onchange = refresh;
+  model.oninput = () => {
+    picker?.close();
+    picked = undefined;
+    modelEdited = true;
+    clearPreview();
+    refresh();
+  };
+  scope.onchange = includeProject.onchange = () => {
+    picker?.close();
+    clearPreview();
+    refresh();
+  };
   body.oninput = profile.onchange = () => {
     clearPreview();
     if (!verify) message();
@@ -426,7 +474,8 @@ export function createModelPrompts() {
     if (!workspace) scope.value = "global";
     includeProject.checked = !!workspace;
     refresh();
-    model.focus();
+    if (picker) picker.focus();
+    else model.focus();
   }
   discard.onclick = resetTarget;
   reset.onclick = () => { if (leave()) resetTarget(); };
@@ -435,7 +484,10 @@ export function createModelPrompts() {
     ack = undefined;
     workspace = model.value = catalogNote.textContent = location.textContent = mapping.textContent = "";
     profiles = [];
-    options.replaceChildren();
+    picker?.close();
+    picker?.root.remove();
+    picker = undefined;
+    picked = undefined;
     pending.replaceChildren();
     profile.replaceChildren();
     clearEditor();

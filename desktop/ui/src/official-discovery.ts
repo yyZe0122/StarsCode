@@ -127,8 +127,9 @@ export function officialDiscovery({ connection, product, saved, program, models,
   function clear(switched = false) {
     pending?.abort();
     pending = undefined;
-    if (report || switched) models?.([], switched);
+    const hadReport = !!report;
     report = undefined;
+    if (hadReport || switched) models?.([], switched);
     status.classList.remove("warning");
     status.textContent = "";
     retry.textContent = t("获取模型", "Fetch models");

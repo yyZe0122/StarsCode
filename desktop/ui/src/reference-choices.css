@@ -1,0 +1,11 @@
+.model-prompts > .mp-row > label:first-child { flex: 0 1 auto; }
+.model-prompts .mp-model { flex: 1 1 12rem; min-width: 0; }
+.model-prompts .mp-model > details { margin-top: 0.25rem; font-size: 0.8125rem; }
+.model-prompts .mp-model > details > label { margin-top: 0.25rem; }
+
+#diagnostics-panel .log-tree { display: flex; align-items: center; flex-wrap: wrap; gap: 0.25rem; }
+#diagnostics-panel .log-tree label { min-width: 0; flex: 1 1 9rem; }
+#diagnostics-panel .log-tree .choice-trigger { color: var(--accent); }
+@container settings (max-width: 32rem) {
+  #diagnostics-panel:lang(en) .log-tree { grid-column: 1 / -1; justify-content: space-between; }
+}

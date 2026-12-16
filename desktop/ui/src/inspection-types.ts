@@ -31,6 +31,32 @@ export interface OfficialSetupCheckParams {
   timeout_ms?: number;
 }
 
+export interface ACPInspectParams {
+  provider_id: string;
+  expected_revision: string;
+  workspace: string;
+  timeout_ms?: number;
+}
+
+export interface ACPSelectOption {
+  id: string;
+  name: string;
+  category?: string;
+  current_value: string;
+  values: { value: string; name: string }[];
+}
+
+export interface ACPInspectReport {
+  provider_id: string;
+  expected_revision: string;
+  state: "ok" | "failed";
+  protocol_version: 1 | 0;
+  agent_name?: string;
+  agent_version?: string;
+  resume_method?: "session/resume" | "session/load";
+  options: ACPSelectOption[];
+}
+
 export type OfficialModelsProduct = OfficialSetupProduct | "claude";
 
 export interface OfficialModelsDiscoverParams {
@@ -83,7 +109,7 @@ export const inspectionErrorCodes = [
   ...reasons, "version_mismatch", "protocol_error", "unsupported_command", "instance_changed",
   "run_unresolved", "command_failed", "invalid_result", "receipt_too_large", "inspection_busy",
   "core_closing", "cancelled", "unknown_provider", "config_conflict", "config_io_error", "config_unsafe",
-  "invalid_argument", "not_connected", "closed", "not_running", "identity_mismatch", "transport_error",
+  "invalid_workspace", "invalid_argument", "not_connected", "closed", "not_running", "identity_mismatch", "transport_error",
   "random_failed", "slow_consumer", "request_id_conflict",
 ] as const;
 

@@ -1,3 +1,4 @@
+import { t } from "./i18n";
 import type { OfficialDriver, PresetId, ProviderView } from "./types";
 
 // Keep these exact strings in step with Core's ModelListPreset. A custom
@@ -18,19 +19,32 @@ export function presetFor(provider: ProviderView): PresetId | undefined {
     provider.protocol === presets[id].protocol && opts.baseURL === presets[id].baseURL);
 }
 
+// Match Core's normalizeProtocol for model capabilities. Account discovery
+// still requires the exact preset checked above.
+export function httpProtocol(provider: ProviderView) {
+  const raw = (provider.protocol?.trim() || provider.type?.trim() || "openai-chat").toLowerCase();
+  if (["openai-responses", "openai", "responses"].includes(raw)) return "openai-responses";
+  if (["openai-chat", "openai-chat-completions", "chat-completions", "openai-compatible", "openai-compat",
+    "ollama", "lmstudio", "llamacpp", "vllm", "litellm"].includes(raw)) return "openai-chat";
+  if (["anthropic", "anthropic-compatible", "claude"].includes(raw)) return "anthropic-messages";
+  if (["gemini", "google", "google-generative-ai"].includes(raw)) return "gemini-generate-content";
+  return raw;
+}
+
 export const officialPrograms: Record<OfficialDriver, string> = {
   codex: "codex", claude: "claude", acp: "", antigravity: "agy",
 };
 
 export const acpProducts = {
   "kimi-code": "Kimi Code",
-} satisfies Record<NonNullable<ProviderView["acp_profile"]>, string>;
+} as const;
 
 export const officialProducts = {
   codex: "Codex",
   claude: "Claude Code",
   antigravity: "Antigravity CLI · Gemini",
   ...acpProducts,
+  "local-command": t("其他 ACP 程序", "Other ACP program"),
 } as const;
 
 export type OfficialProduct = keyof typeof officialProducts;
@@ -50,6 +64,7 @@ const suggestions: Record<PresetId | OfficialProduct, readonly string[]> = {
   codex: ["gpt-6.2-sol", "gpt-6-luna"],
   claude: ["sonnet", "opus", "haiku"],
   "kimi-code": ["kimi-code/kimi-for-coding"],
+  "local-command": ["@default"],
   // https://antigravity.google/docs/cli/headless/#select-a-model-effort-or-agent
   antigravity: ["gemini-4-neon-medium", "gemini-4-neon-high", "gemini-4-neon-xhigh", "gemini-4-carbon-medium"],
 };

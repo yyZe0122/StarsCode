@@ -1,10 +1,13 @@
+import { reveal } from "./motion";
 import { t } from "./i18n";
+import { agentNames, driverAgent, markModel } from "./agent-mark";
 import { config_catalog, config_get, provider_models_discover } from "./bridge";
-import { localModels, officialProducts, presetFor, presets, productFor } from "./model-presets";
+import { httpProtocol, localModels, officialProducts, presetFor, presets, productFor } from "./model-presets";
 import { canDiscover, discoverOfficial, localProduct, officialSummary } from "./official-discovery";
 import { officialRows } from "./official-list";
 import { discoverySummary, inspectionProblem } from "./provider-inspection";
 import { element } from "./turn";
+import { choiceButton as button, modelActions, moveChoice } from "./choice";
 import type { BridgeError, CatalogItem, CatalogPage, CatalogView, Negotiated, OfficialModel } from "./types";
 import "./model-picker.css";
 
@@ -17,37 +20,59 @@ export async function catalog(view: CatalogView, cursor?: string) {
   return page;
 }
 
-// The first page names the default but its driver can be on a later page.
-// Cursors are bound to the basis and revision, including local credentials.
-export async function catalogModel(view: CatalogView, current: () => boolean, ref?: string, restart = true): Promise<TurnModel | undefined> {
+// Cursors bind a view, source and revision. Never publish a partial batch.
+export async function readCatalog(view: CatalogView, current: () => boolean, progress?: (pages: number) => void,
+  restart = true): Promise<CatalogPage | undefined> {
+  const items = new Map<string, CatalogItem>();
+  let first: CatalogPage | undefined;
   let cursor: string | undefined;
-  let first: CatalogPage["basis"] | undefined;
-  let manual: TurnModel | undefined;
+  let pages = 0;
   try {
     do {
+      if (!current()) return;
       const page = await catalog(view, cursor);
       if (!current()) return;
-      if (first && first !== page.basis) throw { code: "config_conflict" };
-      first = page.basis;
-      const model = ref ?? page.main;
-      if (!model) return;
-      const provider = model.split("/", 1)[0];
-      const item = page.items.find(row => row.model === model);
-      if (item) return { model, driver: item.driver, provider: item.provider_id, basis: page.basis,
-        ...(item.efforts && { efforts: item.efforts }) };
-      // A manual instance may also list explicit models on a later page.
-      const fallback = page.items.find(row => row.manual && row.provider_id === provider);
-      if (fallback) manual = { model, driver: fallback.driver, provider, basis: page.basis };
+      first ??= page;
+      if (first.basis !== page.basis || first.main !== page.main) throw { code: "config_conflict" };
+      for (const item of page.items) items.set(identity(item), item);
       cursor = page.next_cursor;
+      if (cursor) progress?.(++pages);
     } while (cursor);
-    return manual;
+    delete first.next_cursor;
+    first.items = Array.from(items.values());
+    return first;
   } catch (error) {
-    if (restart && current() && (error as BridgeError)?.code === "config_conflict") return catalogModel(view, current, ref, false);
+    if (restart && current() && (error as BridgeError)?.code === "config_conflict") return readCatalog(view, current, progress, false);
     throw error;
   }
 }
 
+function identity(item: Pick<CatalogItem, "driver" | "model" | "provider_id">) {
+  return JSON.stringify([item.driver, item.model ?? item.provider_id + "/"]);
+}
+
+export type ModelItem = CatalogItem & { model: string; configured?: boolean };
+
+export function resolveCatalogItem(page: CatalogPage, model: string): ModelItem | undefined {
+  const slash = model.indexOf("/");
+  if (slash <= 0 || slash === model.length - 1) return;
+  const provider_id = model.slice(0, slash);
+  const exact = page.items.find(row => row.model === model && row.provider_id === provider_id);
+  if (exact) return { ...exact, model, configured: true };
+  const instance = page.items.find(row => row.manual && row.provider_id === provider_id);
+  if (instance) return { driver: instance.driver, provider_id, model, capabilities: instance.capabilities, manual: true, configured: false };
+}
+
+export async function catalogModel(view: CatalogView, current: () => boolean, ref?: string, restart = true): Promise<TurnModel | undefined> {
+  const page = await readCatalog(view, current, undefined, restart);
+  if (!page) return;
+  const item = resolveCatalogItem(page, ref ?? page.main);
+  if (item) return { item, model: item.model, driver: item.driver, provider: item.provider_id, basis: page.basis,
+    ...(item.efforts && { efforts: item.efforts }) };
+}
+
 export interface TurnModel {
+  item?: ModelItem;
   efforts?: string[];
   model: string;
   driver: string;
@@ -59,21 +84,14 @@ export function sameModel(a: Pick<TurnModel, "model" | "driver">, b: Pick<TurnMo
   return a.model === b.model && a.driver === b.driver;
 }
 
-type Candidate = CatalogItem & { model: string; source: string };
-
-function allowedModels(page: CatalogPage, allowDriver?: (driver: string) => boolean) {
-  const rows = allowDriver ? page.items.filter(item => allowDriver(item.driver)) : page.items;
-  const manual = new Set(rows.filter(item => item.manual).map(item => item.provider_id));
-  const keys = new Set(rows.map(item => item.model));
-  return (model: string) => keys.has(model) || manual.has(model.split("/", 1)[0]);
-}
+export type Candidate = ModelItem & { source: string; configured: boolean; agent?: string; protocol?: string; preference?: string; reported?: string[] };
 
 function candidates(page: CatalogPage, instance: CatalogItem | undefined, local: readonly string[], remote: string[],
   official: ReadonlyMap<string, OfficialModel>) {
   const rows = new Map<string, Candidate>();
   for (const item of page.items) {
-    if (!item.model || instance && item.provider_id !== instance.provider_id) continue;
-    rows.set(item.model, { ...item, model: item.model, source: t("已配置", "Configured") });
+    if (!item.model || instance && (item.provider_id !== instance.provider_id || item.driver !== instance.driver)) continue;
+    rows.set(identity(item), { ...item, model: item.model, configured: true, source: t("已配置", "Configured") });
   }
   // Keep configured keys (including aliases) intact. An API ID is never a
   // substitute for a missing key in a non-empty table.
@@ -82,51 +100,88 @@ function candidates(page: CatalogPage, instance: CatalogItem | undefined, local:
     function add(ids: readonly string[], source: string) {
       for (const id of ids) {
         const model = provider_id + "/" + id;
-        if (!rows.has(model)) rows.set(model, { model, provider_id, driver, capabilities, source, manual: true });
+        const key = identity({ driver, model, provider_id });
+        if (!rows.has(key)) rows.set(key, { model, provider_id, driver, capabilities, source, manual: true, configured: false });
       }
     }
-    for (const { id, name } of official.values()) {
+    for (const { id, name, efforts } of official.values()) {
       const model = provider_id + "/" + id;
-      const saved = rows.get(model);
+      const key = identity({ driver, model, provider_id });
+      const saved = rows.get(key);
       const source = saved ? t("已配置 · 程序返回", "Configured · Reported by program") : t("程序返回", "Reported by program");
-      rows.set(model, { ...(saved ?? { model, provider_id, driver, capabilities, manual: true }), name: name ?? "", source });
+      rows.set(key, { ...(saved ?? { model, provider_id, driver, capabilities, manual: true, configured: false }),
+        name: name ?? saved?.name ?? "", source, ...(efforts && { reported: efforts }) });
     }
     add(remote, t("远端账号列表", "Remote account list"));
-    add(local, t("离线建议", "Offline suggestions"));
+    add(local, driver === "acp" && local.includes("@default") ? t("程序默认", "Program default") : t("离线建议", "Offline suggestions"));
   }
   return rows;
 }
 
-function button(text: string) {
-  const control = element("button", text, "quiet");
-  control.type = "button";
-  return control;
+const memory = new Map<string, string[]>();
+
+function preference(key: "favorites" | "recent") {
+  const storage = "starscode.models." + key;
+  if (!memory.has(storage)) {
+    try {
+      const saved: unknown = JSON.parse(localStorage.getItem(storage) ?? "[]");
+      if (Array.isArray(saved)) memory.set(storage, saved.filter(value => typeof value === "string"));
+    } catch { /* Storage can be unavailable in the WebView. */ }
+  }
+  const keys = memory.get(storage) ?? [];
+  function record(item: Candidate, remove = false) {
+    if (!item.configured) return;
+    const id = identity(item);
+    const next = (memory.get(storage) ?? []).filter(value => value !== id);
+    if (!remove) next.unshift(id);
+    if (key === "recent") next.length = Math.min(16, next.length);
+    memory.set(storage, next);
+    try { localStorage.setItem(storage, JSON.stringify(next)); } catch { /* Keep the window's list. */ }
+  }
+  return { keys, record };
+}
+
+export function rememberModel(item: Candidate) {
+  preference("recent").record(item);
 }
 
 interface Directory {
   ack: Negotiated;
   view: CatalogView;
+  close(): void;
   current(): boolean;
   row(item: Candidate, main: string): HTMLButtonElement;
   allowDriver?(driver: string): boolean;
   readOnly?: boolean;
   continuation?: boolean;
-  manual?: { valid(model: string): boolean; select(model: string): void };
+  manual?: { valid(model: string): boolean; select(model: string, item?: ModelItem): void };
+  discover?: boolean;
+  inspect?: boolean;
+  details?(item: Candidate): ((custom: (action?: HTMLButtonElement) => void) => HTMLElement) | undefined;
+  allowManual?(item: ModelItem): boolean;
+  create?(provider?: string): void;
 }
 
-export function createModelDirectory({ ack, view, current, row, allowDriver, readOnly, continuation, manual }: Directory) {
+export function createModelDirectory({ ack, view, close: dismiss, current, row, allowDriver, readOnly, continuation, manual,
+  discover = true, inspect, details, create, allowManual }: Directory) {
   const root = element("section", "", "model-directory");
+  const body = element("div", "", "model-browser");
+  const sidebar = element("nav", "", "model-sidebar");
+  sidebar.setAttribute("aria-label", t("筛选模型", "Filter models"));
+  const center = element("div", "", "model-center");
+  const side = element("section", "", "model-efforts");
   const search = element("input");
   search.type = "search";
   search.autocomplete = "off";
   search.spellcheck = false;
-  search.placeholder = manual ? t("搜索本页，或手填 实例/模型", "Search page or enter instance/model") : t("搜索本页的实例、模型或后端", "Search this page by instance, model or driver");
+  search.placeholder = manual ? t("搜索全部，或手填 实例/模型", "Search all or enter instance/model") : t("搜索实例、模型或后端", "Search instances, models or drivers");
   search.setAttribute("aria-label", search.placeholder);
   search.autofocus = true;
-  const apply = button(t("使用手填", "Use manual entry"));
+  const apply = button(t("使用手填", "Use manual entry"), "primary");
   apply.hidden = !manual;
+  const actions = modelActions(backOrClose, apply);
   const entry = element("div", "", "line");
-  entry.append(search, apply);
+  entry.append(search);
   const status = element("div", "", "catalog-status");
   status.setAttribute("role", "status");
   const context = element("div", "", "model-context");
@@ -136,21 +191,22 @@ export function createModelDirectory({ ack, view, current, row, allowDriver, rea
   const retry = button(t("重新获取", "Fetch again"));
   context.append(back, target, cancel, retry);
   const list = element("ul", "", "model-list");
-  list.tabIndex = 0;
   const nav = element("div", "", "model-navigation");
   const count = element("span");
-  const previous = button(t("上一页", "Previous"));
-  const next = button(t("下一页", "Next"));
   const refresh = button(t("刷新", "Refresh"));
-  nav.append(count, previous, next, refresh);
-  root.append(entry, context, status, list, nav);
+  const existing = button(t("添加到已有实例", "Add to instance"));
+  const fresh = button(t("新建连接", "New connection"));
+  nav.append(count, refresh);
+  if (create) nav.append(existing, fresh);
+  center.append(entry, context, list);
+  body.append(sidebar, center, side);
+  root.append(body, status, nav);
 
-  const cursors: (string | undefined)[] = [undefined];
-  let index = 0;
   let page: CatalogPage | undefined;
-  let accepts: (model: string) => boolean;
   let revision: string | undefined;
   let instance: CatalogItem | undefined;
+  let agent: string | undefined;
+  let protocol: string | undefined;
   let local: readonly string[] = [];
   let remote: string[] = [];
   let official = new Map<string, OfficialModel>();
@@ -158,98 +214,239 @@ export function createModelDirectory({ ack, view, current, row, allowDriver, rea
   let request = 0;
   let pending: AbortController | undefined;
   let loading = false;
+  let section: "all" | "favorites" | "recent" = "all";
+  let highlighted: HTMLButtonElement | undefined;
   const live = () => root.isConnected && current();
-  const canRead = ack.capabilities.includes("config_catalog");
-  const manage = !continuation && !readOnly && ack.major === 1 && ack.minor === 7 && ack.capabilities.includes("config_manage");
+  const canRead = () => ack.capabilities.includes("config_catalog");
+  const manage = () => (discover || inspect) && !continuation && !readOnly && ack.major === 1 && ack.minor === 7
+    && canRead() && ack.capabilities.includes("config_manage");
 
   function reset() {
     request++;
     pending?.abort();
     pending = undefined;
     instance = undefined;
+    agent = protocol = undefined;
     local = [];
     remote = [];
     official.clear();
     efforts.clear();
     context.hidden = cancel.hidden = retry.hidden = true;
+    section = "all";
+    existing.disabled = true;
+    existing.title = t("请先选择实例", "Select an instance first");
+    clearDetails();
+  }
+
+  function clearDetails() {
+    highlighted?.removeAttribute("data-highlight");
+    highlighted = undefined;
+    side.hidden = true;
+    side.replaceChildren();
+    delete body.dataset.detail;
+    setCustomAction();
+  }
+
+  function setCustomAction(action?: HTMLButtonElement) {
+    apply.nextElementSibling?.remove();
+    apply.hidden = !manual || !!action || !!body.dataset.detail;
+    if (action) actions.append(action);
+  }
+
+  side.addEventListener("focusin", () => {
+    body.dataset.detail = "true";
+    apply.hidden = true;
+  });
+
+  function openDetails() {
+    if (side.hidden) return;
+    body.dataset.detail = "true";
+    reveal(side, "choice");
+    side.querySelector<HTMLElement>("button:enabled")?.focus();
+  }
+
+  function returnToList() {
+    const target = highlighted ?? search;
+    clearDetails();
+    target.focus();
+  }
+
+  function backOrClose() {
+    if (body.dataset.detail) returnToList();
+    else dismiss();
   }
 
   function filter() {
     const text = search.value;
     const needle = text.trim().toLowerCase();
-    apply.disabled = loading || !manual?.valid(text) || !!page && !accepts(text)
+    const manualItem = page && manual?.valid(text) ? resolveCatalogItem(page, text) : undefined;
+    apply.disabled = loading || !manual?.valid(text) || canRead() && !manualItem
+      || !!manualItem && (!!allowDriver && !allowDriver(manualItem.driver) || !!allowManual && !allowManual(manualItem))
       || !!instance && !text.startsWith(instance.provider_id + "/");
     if (!page || loading) return;
-    const items: HTMLLIElement[] = [];
-    const focus = list.contains(document.activeElement) ? document.activeElement?.getAttribute("data-model") : null;
+    const focus = list.contains(document.activeElement) ? (document.activeElement as HTMLElement).dataset.model : undefined;
+    const prior = highlighted?.dataset.model;
+    clearDetails();
+    const items: HTMLElement[] = [];
+    const highlights = new Map<HTMLButtonElement, () => void>();
     const add = (choice: HTMLElement) => {
       const li = element("li");
       li.append(choice);
       items.push(li);
     };
-    const groups = new Set<string>();
-    const group = (item: CatalogItem) => {
-      const { provider_id, driver } = item;
-      if (instance || groups.has(provider_id)) return;
-      groups.add(provider_id);
-      const pick = button("");
-      pick.className = "quiet model-instance";
-      const label = driver === "native" ? t("HTTP 直连", "Direct HTTP") : t("官方 Agent", "Official agent");
-      pick.append(element("bdi", provider_id), element("small", label + " · " + driver + "  ›"));
-      pick.onclick = event => {
-        if (event.isTrusted && event.detail <= 1 && live() && list.contains(pick)) void enter(item);
-      };
-      add(pick);
-    };
+    const favorites = preference("favorites");
     const rows = candidates(page, instance, local, remote, official);
+    if (manualItem && !apply.disabled && section === "all" && !rows.has(identity(manualItem))) {
+      rows.set(identity(manualItem), { ...manualItem, configured: false, source: t("手填 · 透传", "Manual · Pass-through") });
+    }
     const main = page.main;
-    const choice = (item: Candidate, model?: OfficialModel) => {
-      if (![item.provider_id, item.model, item.name, item.driver, item.source, model?.efforts?.join(" ")]
+    const choice = (item: Candidate) => {
+      if (![item.provider_id, item.model, item.name, item.driver, item.source, item.efforts?.join(" ")]
         .join(" ").toLowerCase().includes(needle)) return;
-      group(item);
+      if (agent) item.agent = agent;
+      if (protocol) item.protocol = protocol;
+      const pref = efforts.get(item.model.slice(item.provider_id.length + 1));
+      if (pref) item.preference = pref;
       const pick = row(item, main);
       pick.type = "button";
+      pick.classList.add("choice-model");
       pick.dataset.model = item.model;
-      pick.disabled ||= !accepts(item.model);
-      return pick;
+      markModel(pick, driverAgent(item.driver, item.agent));
+      pick.disabled ||= !!readOnly || !!allowDriver && !allowDriver(item.driver);
+      if (section !== "all" && pick.disabled) return;
+      const pair = element("div", "", "model-row");
+      pair.append(pick);
+      const detail = !pick.disabled && details?.(item);
+      const highlight = (interacting = false) => {
+        if (highlighted === pick || !live() || !list.contains(pick)) return;
+        const changed = highlighted ? highlighted.dataset.model !== item.model : prior !== item.model;
+        clearDetails();
+        highlighted = pick;
+        pick.dataset.highlight = "true";
+        if (!detail) return;
+        side.append(detail(setCustomAction));
+        side.hidden = false;
+        if (interacting && changed && side.getClientRects().length) reveal(side, "choice");
+      };
+      pick.onfocus = () => highlight(true);
+      pair.onpointerenter = event => { if (event.pointerType === "mouse" && !side.contains(document.activeElement)) highlight(true); };
+      if (!pick.disabled && item.configured) {
+        const favorite = favorites.keys.includes(identity(item));
+        const star = button(favorite ? "★" : "☆", "quiet model-favorite");
+        star.title = (favorite ? t("取消收藏", "Remove favorite") : t("收藏", "Favorite")) + " · " + item.model;
+        star.setAttribute("aria-label", star.title);
+        star.setAttribute("aria-pressed", String(favorite));
+        star.onclick = () => {
+          if (!live() || !list.contains(star)) return;
+          favorites.record(item, favorite);
+          filter();
+          search.focus();
+        };
+        pair.append(star);
+      }
+      if (detail) {
+        const more = button("›", "quiet model-more");
+        more.title = t("选择推理强度", "Choose reasoning effort") + " · " + item.model;
+        more.setAttribute("aria-label", more.title);
+        more.onclick = () => { highlight(); openDetails(); };
+        pair.append(more);
+      }
+      // The active row can be restored without stealing keyboard focus.
+      highlights.set(pick, highlight);
+      return pair;
     };
-    if (instance && (official.size || efforts.size)) {
-      const prefix = instance.provider_id + "/";
-      const models = Array.from(rows.keys(), ref => {
-        const id = ref.slice(prefix.length);
-        return official.get(id) ?? { id };
+    if (instance && official.size) {
+      const selected = instance;
+      const models = Array.from(rows.values(), item => {
+        const id = item.model.slice(selected.provider_id.length + 1);
+        const report = official.get(id);
+        return { id, ...(report?.name && { name: report.name }), ...(report?.hidden && { hidden: true }) };
       });
-      officialRows({ driver: instance.driver, models, efforts, row: model => choice(rows.get(prefix + model.id)!, model) }).forEach(add);
+      const byId = new Map(Array.from(rows.values(), item => [item.model.slice(selected.provider_id.length + 1), item] as const));
+      officialRows({ driver: instance.driver, models, efforts: new Map(), row: model => choice(byId.get(model.id)!) }).forEach(add);
     } else {
-      for (const item of rows.values()) {
-        const pick = choice(item);
-        if (pick) add(pick);
+      const visible = section === "all" ? rows.values() : preference(section).keys.map(key => rows.get(key));
+      let group = "";
+      for (const item of visible) {
+        if (!item) continue;
+        const pair = choice(item);
+        if (!pair) continue;
+        if (!instance && section === "all" && group !== item.provider_id) {
+          group = item.provider_id;
+          add(element("h3", item.driver + " · " + group, "model-group"));
+        }
+        add(pair);
       }
     }
-    for (const item of page.items) {
-      if (!item.model && [item.provider_id, item.driver].join(" ").toLowerCase().includes(needle)) group(item);
-    }
-    if (!items.length) items.push(element("li", needle ? t("本页没有匹配项。", "No matches on this page.") : t("暂无候选，可手填完整模型引用。", "No candidates. Enter a full model reference.")));
+    if (!items.length) items.push(element("li", needle ? t("没有匹配项。", "No matches.")
+      : section !== "all" ? t("当前目录暂无可用记录。", "No available entries in this catalog.")
+      : t("尚无模型，选择实例查看候选。", "No models yet. Select an instance for suggestions.")));
     list.replaceChildren(...items);
-    const restoreFocus = focus && Array.from(list.querySelectorAll<HTMLButtonElement>("button[data-model]"))
-      .find(button => button.dataset.model === focus);
-    if (restoreFocus) {
-      for (let group = restoreFocus.closest("details"); group; group = group.parentElement?.closest("details") ?? null) group.open = true;
-      restoreFocus.focus();
-    } else list.scrollTop = 0;
+    const buttons = Array.from(list.querySelectorAll<HTMLButtonElement>(".choice-model:enabled"));
+    const restore = focus && buttons.find(button => button.dataset.model === focus);
+    if (restore) {
+      for (let group = restore.closest("details"); group; group = group.parentElement?.closest("details") ?? null) group.open = true;
+      restore.focus();
+    } else {
+      const available = buttons.filter(button => !button.closest("details:not([open])"));
+      const selected = needle ? available[0] : available.find(button => button.dataset.model === prior)
+        ?? available.find(button => button.hasAttribute("aria-current")) ?? available[0];
+      if (selected) highlights.get(selected)?.();
+      list.scrollTop = 0;
+      if (selected && !needle) selected.scrollIntoView({ block: "nearest" });
+    }
+  }
+
+  function categories() {
+    if (!page) return;
+    sidebar.replaceChildren();
+    function tab(text: string, active: boolean, select: () => void) {
+      const control = button(text);
+      if (active) control.setAttribute("aria-current", "true");
+      control.onclick = event => {
+        if (!event.isTrusted || event.detail > 1 || !live() || !sidebar.contains(control)) return;
+        select();
+      };
+      sidebar.append(control);
+      return control;
+    }
+    for (const [key, name] of [["all", t("全部", "All")], ["favorites", t("★ 收藏", "★ Favorites")],
+      ["recent", t("最近选用", "Recent")]] as const) {
+      tab(name, !instance && section === key, () => {
+        reset();
+        section = key;
+        search.value = "";
+        showPage();
+        search.focus();
+      });
+    }
+    const groups = new Map<string, Map<string, CatalogItem>>();
+    for (const item of page.items) {
+      const group = groups.get(item.driver) ?? new Map<string, CatalogItem>();
+      if (!group.has(item.provider_id)) group.set(item.provider_id, item);
+      groups.set(item.driver, group);
+    }
+    for (const [driver, group] of groups) {
+      const identity = driverAgent(driver);
+      sidebar.append(element("h3", agentNames[identity]));
+      for (const item of group.values()) {
+        const control = tab(item.provider_id, instance === item, () => { if (instance !== item) void enter(item); });
+        markModel(control, identity);
+        control.title = agentNames[identity] + " · " + item.provider_id;
+        control.setAttribute("aria-label", control.title);
+      }
+    }
   }
 
   function showPage() {
     if (!page) return;
-    const hint = readOnly ? t("本次连接不支持轮次选择", "This connection cannot change turn settings")
-      : continuation ? t("目录仅供换模参考，不查询账号。续聊由 Core 核对原绑定",
-        "The catalog is for model selection only. No account lookup. Core verifies the original binding on resume")
-      : manage && (canDiscover(ack) || ack.capabilities.includes("provider_models_discover"))
-        ? t("点实例查看候选，支持查询的来源可能联网", "Choose an instance to see candidates. Supported sources may go online") : t("点实例查看本地候选", "Choose an instance to see local candidates");
+    const hint = readOnly ? t("当前目录只读", "Read-only catalog")
+      : continuation ? t("续聊仅显示本地候选，Core 核对原绑定", "Local suggestions only. Core verifies the original binding")
+      : discover && manage() && (canDiscover(ack) || ack.capabilities.includes("provider_models_discover"))
+        ? t("点实例查看候选，支持查询的来源可能联网", "Select an instance for suggestions. Supported sources may go online") : t("点实例查看本地候选", "Select an instance for local suggestions");
     status.textContent = hint + (page.basis === "prospective" && !continuation ? t("。启动时会重新核对", ". Checked again at launch") : "");
-    count.textContent = sources[page.basis] + t(` · 第 ${index + 1} 页`, ` · Page ${index + 1}`);
-    count.title = page.view === "saved" ? t("编辑使用已保存的目录", "Editing uses the saved catalog") : t("新会话使用保存的配置，已有会话保留原绑定",
-      "New conversations use saved settings. Existing conversations keep their bindings");
+    count.textContent = sources[page.basis];
+    categories();
     filter();
   }
 
@@ -259,9 +456,12 @@ export function createModelDirectory({ ack, view, current, row, allowDriver, rea
     reset();
     const { provider_id, driver } = item;
     const id = request;
-    const valid = () => request === id && live() && !document.hidden && !context.hidden;
+    const valid = () => request === id && live() && !document.hidden && !context.hidden && !!manage();
     instance = item;
     context.hidden = false;
+    categories();
+    existing.disabled = !!allowDriver && !allowDriver(driver);
+    existing.title = provider_id;
     target.textContent = provider_id + " · " + driver;
     if (!again) search.value = "";
     search.focus();
@@ -274,16 +474,15 @@ export function createModelDirectory({ ack, view, current, row, allowDriver, rea
       local = localModels(driver);
     }
     filter();
-    if (!manage || !revision) {
-      tell(continuation ? t("续聊只显示本地候选，不查询账号", "Resume shows local candidates only. No account lookup") : t("无法核对实例配置，仅显示本地候选，不保证账号权限",
-        "Could not verify instance settings. Showing local candidates only. Account access is unverified"));
+    if (!manage() || !revision || allowDriver && !allowDriver(driver)) {
+      tell(t("仅显示本地候选，不查询账号", "Local candidates only. No account lookup"));
       return;
     }
     const expected_revision = revision;
     const controller = new AbortController();
     pending = controller;
     cancel.hidden = false;
-    let canRetry = driver === "native" ? ack.capabilities.includes("provider_models_discover") : canDiscover(ack);
+    let canRetry = discover && (driver === "native" ? ack.capabilities.includes("provider_models_discover") : canDiscover(ack));
     tell(t("正在核对本机配置…", "Checking local settings…"));
     try {
       const config = await config_get({ params: { provider_id } });
@@ -294,17 +493,23 @@ export function createModelDirectory({ ack, view, current, row, allowDriver, rea
         || !provider || provider.id !== provider_id || (provider.driver ?? "native") !== driver
         || page.view === "running" && (page.basis === "running" ? config.runtime_revision !== expected_revision
           : config.runtime_revision !== null)) {
-        tell(t("配置或加载状态已变化，请刷新目录", "Settings or loading status changed. Refresh the catalog"));
-        return;
+        return void load(0, true);
       }
+      agent = provider.acp_profile;
+      if (driver === "native") protocol = httpProtocol(provider);
       const product = productFor(provider);
       if (product) {
         target.textContent = provider_id + " · " + officialProducts[product];
         local = localModels(product);
         efforts = new Map(Object.entries(provider.model_efforts ?? {}));
         filter();
+        if (product === "local-command") {
+          tell(t("仅显示本机目录。@default 使用程序默认模型，检查程序请前往已添加的连接。",
+            "Local catalog only. @default uses the program default. Check the program under Saved connections."));
+          return;
+        }
         const selected = localProduct(provider.driver, provider.auth_mode);
-        if (!selected || !canDiscover(ack) || !item.manual || allowDriver && !allowDriver(driver)) {
+        if (!discover || !selected || !canDiscover(ack) || !item.manual || allowDriver && !allowDriver(driver)) {
           tell(t("仅显示本地候选，不保证账号权限", "Local candidates only. Account access is unverified"));
           return;
         }
@@ -320,6 +525,7 @@ export function createModelDirectory({ ack, view, current, row, allowDriver, rea
       }
       const preset = presetFor(provider);
       if (!preset || driver !== "native" || !provider.options) {
+        filter();
         tell(t("仅显示目录项，自定义直连可在设置中手动发现", "Catalog entries only. Use Settings to discover custom direct connections manually"));
         return;
       }
@@ -327,6 +533,10 @@ export function createModelDirectory({ ack, view, current, row, allowDriver, rea
       target.textContent = provider_id + " · " + name + " · " + baseURL;
       local = localModels(preset);
       filter();
+      if (!discover) {
+        tell(t("仅显示本地候选，不查询账号", "Local candidates only. No account lookup"));
+        return;
+      }
       const key = provider.options.apiKey;
       const ready = key.source === "literal" || key.source === "file"
         || key.source === "env" && key.key && (key.local_set || key.process_override);
@@ -340,15 +550,15 @@ export function createModelDirectory({ ack, view, current, row, allowDriver, rea
         params: { provider_id, expected_revision } });
       if (!valid()) return;
       const latest = await config_get({ params: { provider_id } });
-      if (!valid()) return;
+      if (!valid() || !ack.capabilities.includes("provider_models_discover")) return;
       if (latest.saved_revision !== expected_revision || view === "running" && latest.runtime_revision !== config.runtime_revision) {
-        tell(t("配置或凭据已变化，请刷新目录", "Settings or credentials changed. Refresh the catalog"));
-        return;
+        return void load(0, true);
       }
       remote = report.ids;
       tell(discoverySummary(report));
       filter();
     } catch (error) {
+      if (valid() && (error as BridgeError)?.code === "config_conflict") return void load(0, true);
       if (valid()) tell(inspectionProblem(error));
     } finally {
       if (valid()) {
@@ -361,11 +571,12 @@ export function createModelDirectory({ ack, view, current, row, allowDriver, rea
   }
 
   function stop() {
-    if (!pending && !official.size) return;
+    if (!pending && !official.size && !remote.length) return;
     request++;
     pending?.abort();
     pending = undefined;
     official.clear();
+    remote = [];
     filter();
     if (!document.hidden) search.focus();
     cancel.hidden = true;
@@ -378,71 +589,112 @@ export function createModelDirectory({ ack, view, current, row, allowDriver, rea
   };
   back.onclick = () => { reset(); search.value = ""; showPage(); search.focus(); };
   search.oninput = event => { event.stopPropagation(); filter(); };
-  apply.onclick = () => { if (live() && !apply.disabled) manual?.select(search.value); };
+  apply.onclick = () => {
+    if (!live() || apply.disabled || !manual?.valid(search.value)) return;
+    const item = page && resolveCatalogItem(page, search.value);
+    if (!canRead() || item && (!allowManual || allowManual(item))) manual.select(search.value, item);
+  };
+  fresh.onclick = event => { if (event.isTrusted && event.detail <= 1 && live()) create?.(); };
+  existing.onclick = event => {
+    if (event.isTrusted && event.detail <= 1 && instance && live() && !existing.disabled) create?.(instance.provider_id);
+  };
   root.onkeydown = event => {
-    if (event.isComposing) return;
+    if (event.isComposing || event.keyCode === 229) return;
     if (event.repeat && (event.key === "Enter" || event.key === " " && event.target !== search)) {
       event.preventDefault();
       return;
     }
-    if (event.target === search && event.key === "Enter" && !apply.disabled) apply.click();
-    if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
-    if (event.target !== search && !list.contains(event.target as Node)) return;
-    event.preventDefault();
-    const buttons = Array.from(list.querySelectorAll<HTMLElement>("button:enabled, summary"))
-      .filter(control => control.getClientRects().length > 0);
-    const pos = buttons.indexOf(event.target as HTMLElement);
-    if (event.key === "ArrowUp") (buttons[pos - 1] ?? search).focus();
-    else buttons[pos + 1]?.focus();
+    const target = event.target as HTMLElement;
+    // Keep caret navigation intact when the user has typed a search.
+    if (event.key === "ArrowLeft" && (list.contains(target) || target === search && !search.value)) {
+      event.preventDefault();
+      sidebar.querySelector<HTMLButtonElement>("button[aria-current]")?.focus();
+      return;
+    }
+    if (event.key === "ArrowRight" && (sidebar.contains(target) || target === search && !search.value)) {
+      event.preventDefault();
+      (highlighted && !highlighted.disabled ? highlighted : search).focus();
+      return;
+    }
+    if (side.contains(target) && event.key === "ArrowLeft" && !(event.target instanceof HTMLInputElement)) {
+      event.preventDefault();
+      returnToList();
+      return;
+    }
+    if (event.key === "ArrowRight" && list.contains(target) && !side.hidden) {
+      event.preventDefault();
+      openDetails();
+      return;
+    }
+    if (target instanceof HTMLButtonElement && (sidebar.contains(target) || side.contains(target))
+        && (event.key === "ArrowDown" || event.key === "ArrowUp")) {
+      event.preventDefault();
+      const group = sidebar.contains(target) ? sidebar : side;
+      const buttons = Array.from(group.querySelectorAll<HTMLButtonElement>("button:enabled")).filter(control => control.getClientRects().length);
+      buttons[buttons.indexOf(target) + (event.key === "ArrowDown" ? 1 : -1)]?.focus();
+      return;
+    }
+    if (event.target === search && event.key === "Enter" && !apply.disabled) {
+      event.preventDefault();
+      apply.click();
+      return;
+    }
+    if (event.target === search && event.key === "Enter" && highlighted && !highlighted.disabled) {
+      event.preventDefault();
+      highlighted.click();
+      return;
+    }
+    moveChoice(event, search, list, ".choice-model:enabled, summary");
   };
 
-  async function load(to = 0, restarted = false): Promise<void> {
+  async function load(_to = 0, restarted = false): Promise<void> {
     reset();
     const id = request;
-    const valid = () => id === request && live();
-    const cursor = cursors[to];
-    loading = canRead;
-    previous.disabled = next.disabled = refresh.disabled = true;
-    nav.hidden = !canRead;
+    const valid = () => id === request && live() && canRead();
+    page = undefined;
+    revision = undefined;
+    loading = canRead();
+    refresh.disabled = true;
+    nav.hidden = !loading;
+    sidebar.replaceChildren();
     list.replaceChildren();
     count.textContent = "";
     filter();
-    status.textContent = canRead ? t("正在读取本机模型目录…", "Reading the local model catalog…") : t("无目录权限，可手填完整引用，由 Core 核对。",
-      "No catalog access. Enter a full reference for Core to verify.");
-    if (!canRead) return;
+    status.textContent = loading ? t("正在读取本机模型目录…", "Reading the local model catalog…") : manual
+      ? t("无目录权限，可手填完整引用，由 Core 核对。", "No catalog access. Enter a full reference for Core to verify.")
+      : t("本次连接没有目录权限。", "This connection cannot read the model catalog.");
+    if (!loading) return;
     try {
-      // The catalog carries an opaque cursor but no revision. Pin the saved
-      // revision before reading page one, without looking up any account.
-      if (!cursor && manage) {
-        const saved = await config_get({ params: {} }).then(config => config.saved_revision, () => undefined);
+      // Pin the saved revision for an explicit instance lookup. The catalog
+      // itself returns opaque cursors, never a revision.
+      if (manage()) {
+        revision = await config_get({ params: {} }).then(config => config.saved_revision, () => undefined);
         if (!valid()) return;
-        revision = saved;
       }
-      const result = await catalog(view, cursor);
-      if (!valid()) return;
-      if (cursor && result.basis !== page?.basis) return load(0, true);
+      const result = await readCatalog(view, valid, n => {
+        status.textContent = t(`已读取 ${n} 页，目录仍在加载…`, `Read ${n} pages. Still loading the catalog…`);
+      }, false);
+      if (!valid() || !result) return;
+      if (revision && manage()) {
+        const saved = await config_get({ params: {} }).catch(() => undefined);
+        if (!valid()) return;
+        if (!saved) revision = undefined;
+        else if (saved.saved_revision !== revision) throw { code: "config_conflict" };
+      }
       page = result;
-      index = to;
-      accepts = allowedModels(page, allowDriver);
-      cursors.length = index + 1;
-      if (page.next_cursor) cursors.push(page.next_cursor);
-      previous.disabled = !index;
-      next.disabled = !page.next_cursor;
       loading = false;
       showPage();
-      if (restarted) status.textContent = t("目录已变化，已返回首页。 ", "Catalog changed. Returned to the first page. ") + status.textContent;
+      if (restarted) status.textContent = t("目录已变化，已重新加载。 ", "Catalog changed and reloaded. ") + status.textContent;
     } catch (error) {
       if (!valid()) return;
       if (!restarted && (error as BridgeError)?.code === "config_conflict") return load(0, true);
       page = undefined;
       loading = false;
       filter();
-      status.textContent = t("目录读取失败，请刷新或手填完整引用。", "Could not read the catalog. Refresh or enter a full reference.");
+      status.textContent = t("未能完整读取目录，请刷新。", "Could not load the complete catalog. Refresh to retry.");
     }
     refresh.disabled = false;
   }
-  previous.onclick = () => { search.focus(); void load(index - 1); };
-  next.onclick = () => { search.focus(); void load(index + 1); };
   refresh.onclick = () => { search.focus(); void load(); };
   document.addEventListener("visibilitychange", stop);
   window.addEventListener("pagehide", stop);
@@ -452,5 +704,5 @@ export function createModelDirectory({ ack, view, current, row, allowDriver, rea
     window.removeEventListener("pagehide", stop);
     root.remove();
   }
-  return { root, search, load, close };
+  return { root, search, actions, backOrClose, load, close };
 }

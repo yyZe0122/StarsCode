@@ -1,4 +1,6 @@
 import { t, locale } from "./i18n";
+import { createChoice, type ChoiceItem } from "./choice";
+import { loadChoices, type SavedSource } from "./settings-choices";
 import { preset_models_discover } from "./bridge";
 import { localModels, officialProducts, presets, type OfficialProduct } from "./model-presets";
 import { modelLabel, officialRows } from "./official-list";
@@ -12,7 +14,7 @@ export function validSecret(value: string) {
 }
 
 export function setupModels(
-  form: HTMLFormElement, connection: () => Negotiated | undefined, changed: () => void,
+  form: HTMLFormElement, connection: () => Negotiated | undefined, changed: () => void, sourceOf: SavedSource,
 ) {
   const password = form.querySelector<HTMLInputElement>("#setup-password")!;
   const choices = form.querySelector<HTMLSelectElement>("#setup-models")!;
@@ -32,6 +34,33 @@ export function setupModels(
   const efforts = new Map<string, string>();
   const radios = new Map<string, HTMLInputElement>();
   const manualEntry = () => !list.hidden || choices.selectedOptions[0] === manual;
+  let saved: ChoiceItem[] = [];
+  const reuse = createChoice({
+    label: t("从已保存的连接选模型名", "Reuse a model name from saved connections"),
+    value: () => "", items: () => saved, modelMenu: true,
+    current: () => !!connection() && !!sourceOf(),
+    onOpen(panel) {
+      const source = sourceOf();
+      if (!source) return;
+      void loadChoices(panel, async () => {
+        const page = await source.read();
+        if (!panel.current()) return;
+        const driver = product === "kimi-code" ? "acp" : product && Object.hasOwn(officialProducts, product) ? product : "native";
+        saved = page.items.flatMap(item => {
+          if (item.driver !== driver || !item.model) return [];
+          const value = item.model.slice(item.provider_id.length + 1);
+          return [{ value, label: value, detail: item.provider_id }];
+        });
+      });
+    },
+    onPick(value) {
+      if (list.hidden) manual.selected = true;
+      field.value = value;
+      sync();
+      field.dispatchEvent(new Event("input", { bubbles: true }));
+    },
+  });
+  list.before(reuse.root);
   function sync() {
     field.closest("label")!.hidden = !manualEntry();
     choices.setCustomValidity("");
@@ -128,6 +157,8 @@ export function setupModels(
     product = next;
     preset = automatic;
     efforts.clear();
+    saved = [];
+    reuse.root.hidden = !sourceOf();
     radios.clear();
     list.replaceChildren();
     list.hidden = next !== "codex" && next !== "claude" && next !== "antigravity";

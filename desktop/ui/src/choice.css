@@ -1,0 +1,84 @@
+.choice-field {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+.choice-field .choice-trigger {
+  width: 100%;
+  justify-content: space-between;
+  padding: 0.375rem 0.625rem;
+  text-align: start;
+  white-space: pre-wrap;
+  unicode-bidi: plaintext;
+  font-weight: 500;
+}
+.choice-trigger::after {
+  content: "";
+  flex: none;
+  margin: 0 0.1875rem 0.1875rem;
+  width: 0.375rem;
+  height: 0.375rem;
+  border-right: 1.5px solid;
+  border-bottom: 1.5px solid;
+  transform: rotate(45deg);
+  color: var(--muted);
+}
+.choice-menu {
+  position: fixed;
+  inset: 0;
+  margin: auto;
+  width: min(26rem, 100vw - 1.5rem);
+  max-height: min(34rem, 100vh - 2rem);
+  height: fit-content;
+  padding: 0.625rem;
+  background: var(--surface);
+  color: inherit;
+  border: 1px solid var(--line);
+  box-shadow: 0 12px 44px #10101826;
+  border-radius: 0.875rem;
+  font-size: 0.8125rem;
+  font-weight: 400;
+  overflow: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+}
+.choice-menu:popover-open { display: flex; flex-direction: column; gap: 0.375rem; }
+.choice-menu .line { display: flex; flex-wrap: nowrap; min-width: 0; }
+.choice-menu .line input { width: auto; min-width: 0; flex: 1; margin: 0; background: var(--side); }
+.choice-menu .line button { width: auto; flex: none; }
+.choice-menu .quiet { color: var(--accent); }
+.choice-list {
+  min-height: 3rem;
+  overflow: auto;
+  scrollbar-width: thin;
+  overscroll-behavior: contain;
+}
+.choice-list h3, .choice-list p, .choice-extra p:not(:empty), .choice-receipt:not(:empty) {
+  display: block;
+  padding: 0.375rem 0.5rem;
+  font-size: 0.75rem;
+  line-height: 1.45;
+  color: var(--muted);
+  unicode-bidi: plaintext;
+  white-space: pre-wrap;
+}
+.choice-receipt:empty, .choice-extra:empty { display: none; }
+.choice-list .choice-item {
+  display: grid;
+  justify-items: start;
+  justify-content: stretch;
+  text-align: start;
+  gap: 0.0625rem;
+  color: inherit;
+  width: 100%;
+  padding: 0.375rem 0.5rem;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  outline-offset: -2px;
+}
+.choice-item small { color: var(--muted); font-size: 0.75rem; unicode-bidi: plaintext; }
+.choice-list .choice-item[aria-current] { color: var(--accent); background: var(--tint); }
+.choice-extra { border-top: 1px solid var(--line); padding-top: 0.375rem; }
+.choice-extra .primary { color: var(--on-accent); }
+.choice-extra .line { flex-wrap: wrap; }
+.choice-extra .line input { flex-basis: 9rem; }

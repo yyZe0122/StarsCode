@@ -7,7 +7,8 @@ import type { Negotiated, OfficialSetupCheckReport, OfficialSetupProduct } from 
 
 const policies = {
   unchecked: t("未检查本机配置。", "Local configuration not checked."),
-  compatible: t("本机默认配置未发现冲突。", "No conflicts found in the default local configuration."),
+  compatible: t("默认完全授权预检未发现本机配置冲突。发起对话时再核对所选权限。",
+    "No local conflicts found for the default full access request. Your selected permissions are checked when you start a turn."),
   profile_missing: t("未找到官方程序的本机配置。请先在对应 CLI 中确认登录。",
     "No local configuration found for the official program. Confirm sign-in in its CLI."),
   provider_conflict: t("请核对本机服务商与模型配置是否符合程序要求。",
@@ -16,8 +17,8 @@ const policies = {
     "Review local integrations, hooks and execution policies."),
   default_mode_required: t("尚未明确使用默认审批模式。请在 agy 的 /config 中将 Agent Mode 设为 Default。",
     "Default approval mode hasn’t been explicitly selected. Set Agent Mode to Default in agy’s /config."),
-  policy_conflict: t("本机配置或机器策略不符合要求，请核对官方设置。",
-    "Local configuration or machine policy is incompatible. Check the official program settings."),
+  policy_conflict: t("默认完全授权预检发现本机配置或机器策略冲突。请核对官方设置，也可选择按需审批。",
+    "The default full access check found a local configuration or policy conflict. Check the program settings or choose Ask for approval."),
 };
 
 function describe({ local, product, verified_version, policy }: OfficialSetupCheckReport) {

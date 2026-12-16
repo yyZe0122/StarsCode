@@ -12,7 +12,9 @@ interface Options {
   current: () => boolean;
 }
 
-type Target = Pick<OfficialCLICheckParams, "provider_id" | "expected_revision">;
+type Target = Pick<OfficialCLICheckParams, "provider_id" | "expected_revision"> & {
+  version?: (report?: OfficialCLICheckReport) => void;
+};
 type Panel = { element: HTMLElement; dispose(): void };
 
 const unconfirmed = t("公共模型限额刷新结果未确认。缓存可能已更新，请先核实，勿重复刷新。",
@@ -138,9 +140,9 @@ export function createMetadataRefresh(options: Options): Panel {
   return createPanel(options);
 }
 
-export function createOfficialCLICheck({ ack, current, provider_id, expected_revision }: Options & Target): Panel {
+export function createOfficialCLICheck({ ack, current, provider_id, expected_revision, version }: Options & Target): Panel {
   const target = expected_revision === undefined ? { provider_id } : { provider_id, expected_revision };
-  return createPanel({ ack, current }, target);
+  return createPanel({ ack, current }, { ...target, ...(version && { version }) });
 }
 
 function createPanel({ ack, current }: Options, target?: Target): Panel {
@@ -200,7 +202,8 @@ function createPanel({ ack, current }: Options, target?: Target): Panel {
     for (const control of controls) control.disabled = true;
     try {
       const report = target
-        ? await official_cli_check({ ...call, params: { ...target, check_upstream: upstream } })
+        ? await official_cli_check({ ...call, params: { provider_id: target.provider_id, check_upstream: upstream,
+          ...(target.expected_revision && { expected_revision: target.expected_revision }) } })
         : await model_metadata_refresh({ ...call, params: {} });
       // A confirmed publication can race cancellation. Use the original receipt.
       if (!call.current()) return;
@@ -212,6 +215,7 @@ function createPanel({ ack, current }: Options, target?: Target): Panel {
         status.classList.toggle("warning", failed);
         status.textContent = failed ? t("上游查询失败，已保留本机检查结果。", "Upstream query failed. Local results retained.") : name;
         result.replaceChildren(versionResult(report));
+        target?.version?.(report);
       }
     } catch (error) {
       const failure = error as BridgeError | null;
@@ -225,7 +229,10 @@ function createPanel({ ack, current }: Options, target?: Target): Panel {
         status.textContent = "";
         return;
       }
-      if (code === "config_conflict" || code === "unknown_provider") result.replaceChildren();
+      if (code === "config_conflict" || code === "unknown_provider") {
+        result.replaceChildren();
+        target?.version?.();
+      }
       status.classList.add("warning");
       const message = unresolved ? unconfirmed : name + " · " + (messages.get(code) ?? t("未能取得检查结果。", "Couldn’t get the check results."));
       status.textContent = message + (request ? t("\n本机请求 ID  ", "\nLocal request ID  ") + request : "")
@@ -253,6 +260,7 @@ function createPanel({ ack, current }: Options, target?: Target): Panel {
     element: root,
     dispose() {
       disposed = true;
+      target?.version?.();
       pending?.abort();
       root.remove();
     },

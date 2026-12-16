@@ -1,8 +1,12 @@
 import { t } from "./i18n";
-import { firstTurnHint, invalid, officialLogin, pathError, requestPaths, validBaseURL, validOfficialId, validProgram } from "./first-setup";
+import { firstTurnHint, invalid, officialConnection, pathError, requestPaths, validBaseURL, validOfficialId, validProgram } from "./first-setup";
+import { commandFields } from "./acp-command";
+import { canConfigureACP } from "./bridge";
 import { acpProducts, officialProducts, officialPrograms } from "./model-presets";
 import { discoveredEfforts, localProduct, officialDiscovery } from "./official-discovery";
 import { officialRows } from "./official-list";
+import { filePicker } from "./path-picker";
+import { httpProtocol, offerOption, type SavedSource } from "./settings-choices";
 import { element } from "./turn";
 import type {
   ConfigOperation, CredentialRef, CredentialView, HttpProviderFields, Negotiated, OfficialDriver, OfficialProviderFields,
@@ -47,7 +51,7 @@ export function source(view: CredentialView) {
 }
 
 // First setup already has its own optional API key field.
-export function references(root: HTMLElement, provider?: { saved: OptionsView | undefined; changed: () => void }) {
+export function references(root: HTMLElement, sourceOf: SavedSource, provider?: { saved: OptionsView | undefined; changed: () => void }) {
   const saved = provider?.saved;
   const area = element("div", "", "provider-references");
   const add = element("button", t("添加请求头", "Add header"), "quiet");
@@ -80,7 +84,9 @@ export function references(root: HTMLElement, provider?: { saved: OptionsView | 
       };
       action.value = "bind";
       block.append(row(label(t("请求头名称", "Header name"), header), env), cancel);
+      offerOption(header, "header", sourceOf);
     }
+    offerOption(key, "key", sourceOf, () => view?.key ? [view.key] : []);
     area.append(block);
     const entry = { name, action, key, header };
     return entry;
@@ -92,7 +98,7 @@ export function references(root: HTMLElement, provider?: { saved: OptionsView | 
     entries.add(entry);
     if (provider) provider.changed();
     else area.dispatchEvent(new Event("input", { bubbles: true }));
-    entry.header.focus();
+    entry.header.closest("label")!.querySelector("button")!.focus();
   };
 
   return (options: OptionsFields) => {
@@ -125,7 +131,7 @@ export function references(root: HTMLElement, provider?: { saved: OptionsView | 
   };
 }
 
-function httpFields(root: HTMLElement, provider: ProviderView, changed: () => void) {
+function httpFields(root: HTMLElement, provider: ProviderView, changed: () => void, sourceOf: SavedSource) {
   const saved = provider.options;
   const protocol = select({
     "openai-chat": "OpenAI Chat Completions", "openai-responses": "OpenAI Responses",
@@ -140,7 +146,7 @@ function httpFields(root: HTMLElement, provider: ProviderView, changed: () => vo
 
   // One flag covers both URL projections. A displayed origin is never an edit.
   const masked = saved?.url_redacted;
-  function address(name: string, value = "") {
+  function address(name: string, option: "baseURL" | "completionPath", value = "") {
     const field = input(masked ? "" : value);
     const group = element("div");
     const toggle = element("input");
@@ -150,18 +156,20 @@ function httpFields(root: HTMLElement, provider: ProviderView, changed: () => vo
       replace.className = "provider-replace";
       group.append(replace, element("p", t("显示值 · ", "Displayed value · ") + (value || t("无", "None")), "setup-hint"));
       field.disabled = true;
-      toggle.onchange = () => { field.disabled = !toggle.checked; };
+      toggle.onchange = () => { choice.trigger.disabled = field.disabled = !toggle.checked; };
     }
     group.append(label(name, field));
+    const choice = offerOption(field, option, sourceOf, () => option === "completionPath" && field.placeholder.startsWith("/") ? [field.placeholder] : []);
+    choice.trigger.disabled = field.disabled;
     return { group, field, edited: () => masked ? toggle.checked : field.value !== field.defaultValue };
   }
   if (masked) root.append(element("p", t("地址或路径已脱敏。仅勾选要替换的项，重填路径时留空可恢复默认。",
     "The URL or path is redacted. Select only the items you want to replace. Leave a replacement path blank to restore the default."), "setup-hint"));
-  const url = address(t("API 基址", "API base URL"), saved?.baseURL);
-  const path = address(t("请求路径", "Request path"), saved?.completionPath);
+  const url = address(t("API 基址", "API base URL"), "baseURL", saved?.baseURL);
+  const path = address(t("请求路径", "Request path"), "completionPath", saved?.completionPath);
   url.field.placeholder = "https://…";
   function selectedProtocol() {
-    const choice = protocol.value === "keep" ? provider.protocol ?? provider.type : protocol.value;
+    const choice = protocol.value === "keep" ? httpProtocol(provider) : protocol.value;
     return choice || "openai-chat";
   }
   const updatePath = () => {
@@ -177,7 +185,8 @@ function httpFields(root: HTMLElement, provider: ProviderView, changed: () => vo
   }
   const version = input(saved?.anthropicVersion, t("默认 2023-06-01", "Default 2023-06-01"));
   root.append(row(url.group, path.group), row(label(t("响应格式（仅 Chat）", "Response format (Chat only)"), format), label(t("Anthropic 版本", "Anthropic version"), version)));
-  const readReferences = references(root, { saved, changed });
+  offerOption(version, "anthropicVersion", sourceOf);
+  const readReferences = references(root, sourceOf, { saved, changed });
 
   return (): HttpProviderFields | undefined => {
     const fields: HttpProviderFields = {};
@@ -211,9 +220,10 @@ function httpFields(root: HTMLElement, provider: ProviderView, changed: () => vo
 }
 
 function officialFields(root: HTMLElement, provider: ProviderView, connection: () => Negotiated | undefined,
-  driverField: HTMLSelectElement, revision?: string) {
-  const login = officialLogin(root, connection, provider);
+  driverField: HTMLSelectElement, sourceOf: SavedSource, revision?: string) {
+  const login = officialConnection(root, connection, provider);
   const program = input(provider.executable);
+  const picker = filePicker(program, connection, "official");
   const profile = select({ ...acpProducts, "": t("不指定（无法启动 ACP）", "Unspecified (ACP can’t start)") });
   if (provider.driver === "acp") profile.value = provider.acp_profile ?? "";
   const product = label(t("ACP 产品", "ACP product"), profile);
@@ -246,12 +256,16 @@ function officialFields(root: HTMLElement, provider: ProviderView, connection: (
       field.addEventListener("change", event => { if (event.isTrusted) void live.update(true); });
     }
   }
-  root.append(label(t("本机可执行程序", "Local executable"), program), hint, product, row(label("LANG", locales.LANG), label("LC_ALL", locales.LC_ALL)),
+  root.append(label(t("本机可执行程序", "Local executable"), program), picker.button, picker.status, hint, product,
+    row(label("LANG", locales.LANG), label("LC_ALL", locales.LC_ALL)),
     element("p", t("语言项只接受字面量或同名引用，如 {env:LANG}。清空原值会写入空字符串。",
       "Enter a literal language value or a same-name reference such as {env:LANG}. Clearing the original value writes an empty string."), "setup-hint"));
+  offerOption(locales.LANG, "LANG", sourceOf);
+  offerOption(locales.LC_ALL, "LC_ALL", sourceOf);
 
   function show(driver: OfficialDriver) {
     login.show(driver);
+    picker.sync();
     product.hidden = driver !== "acp";
     program.placeholder = driver === "acp" ? t("本机原生程序的绝对路径", "Absolute path to a local native executable")
       : officialPrograms[driver] + t(" 或本机原生程序的绝对路径", " or an absolute local executable path");
@@ -290,7 +304,7 @@ function officialFields(root: HTMLElement, provider: ProviderView, connection: (
     if (Object.keys(env).length) fields.env = env;
     return fields;
   }
-  return { show, read, live };
+  return { show, read, live, permissionBlocked: login.permissions.blocked };
 }
 
 export function editorForm(title: string, target?: string) {
@@ -320,9 +334,21 @@ export function editorForm(title: string, target?: string) {
 }
 
 export function createProviderEditor(id: string, provider: ProviderView, connection: () => Negotiated | undefined,
-  revision?: string) {
+  revision?: string, sourceOf: SavedSource = () => undefined) {
   const form = editorForm(t("编辑实例", "Edit instance"), id);
   const { fields } = form;
+  if (provider.acp_profile === "local-command") {
+    const command = commandFields(connection, provider);
+    fields.append(command.root, element("p", t("更换程序或参数会清除旧强度，保留模型和模式。请重新检查后开始新对话。切换到内置程序请另加连接。",
+      "Changing the program or arguments clears effort settings and keeps models and mode. Recheck before starting a new chat. Add a separate connection for a built-in program."), "setup-hint"));
+    function operations(): ConfigOperation[] | undefined {
+      const patch = command.read();
+      if (!patch) return;
+      if (!patch.executable) return form.inform();
+      return [{ op: "put_provider", provider_id: id, fields: patch }];
+    }
+    return { ...form, operations, syncConnection: command.sync, permissionBlocked: () => !canConfigureACP(connection()) };
+  }
   const driver = select({ native: t("HTTP 直连", "Direct HTTP"), codex: "Codex", claude: "Claude Code", acp: "ACP", antigravity: officialProducts.antigravity });
   if (provider.driver) {
     driver.remove(0);
@@ -331,8 +357,8 @@ export function createProviderEditor(id: string, provider: ProviderView, connect
   }
   const http = element("fieldset");
   const official = element("fieldset");
-  const readHttp = provider.driver ? undefined : httpFields(http, provider, form.changed);
-  const agent = provider.options ? undefined : officialFields(official, provider, connection, driver, revision);
+  const readHttp = provider.driver ? undefined : httpFields(http, provider, form.changed, sourceOf);
+  const agent = provider.options ? undefined : officialFields(official, provider, connection, driver, sourceOf, revision);
   if (readHttp) fields.append(http);
   if (agent) fields.append(official);
   function switchDriver() {
@@ -353,5 +379,6 @@ export function createProviderEditor(id: string, provider: ProviderView, connect
     if (!Object.keys(patch).length) return form.inform();
     return [{ op: "put_provider", provider_id: id, fields: patch }];
   }
-  return { ...form, operations, ...(agent ? { syncLogin: switchDriver } : {}), ...(agent?.live ? { live: agent.live } : {}) };
+  return { ...form, operations, ...(agent ? { syncConnection: switchDriver, permissionBlocked: agent.permissionBlocked } : {}),
+    ...(agent?.live ? { live: agent.live } : {}) };
 }

@@ -1,5 +1,7 @@
+import { agentCapabilities } from "./agent-capabilities";
+import { commandModels } from "./acp-models";
 import { t } from "./i18n";
-import { invalid, officialModelError } from "./first-setup";
+import { invalid, officialModelError, officialPermissions } from "./first-setup";
 import { localModels, productFor } from "./model-presets";
 import { canDiscover, discoveredEfforts, localProduct, officialDiscovery } from "./official-discovery";
 import { modelLabel, officialRows } from "./official-list";
@@ -8,9 +10,13 @@ import { element } from "./turn";
 import type { ConfigOperation, ConfigView, Negotiated, OfficialModel, OfficialProviderFields, ProviderView } from "./types";
 
 export function createOfficialModels(provider: ProviderView, view: ConfigView,
-  connection: () => Negotiated | undefined, requested = "") {
+  connection: () => Negotiated | undefined, workspace: () => string, requested = "") {
+  if (provider.acp_profile === "local-command") return commandModels(provider, view, connection, workspace, requested);
+  const info = agentCapabilities(provider, connection);
   const form = editorForm(t("官方模型目录", "Official model catalog"), provider.id);
   const { fields } = form;
+  const permissions = officialPermissions(connection, provider);
+  fields.append(info.root, permissions.label, permissions.hint);
   // The paged catalog includes bindings. Only the selected config_get view
   // describes the full, ordered list this patch may replace.
   const saved = provider.model_ids ?? [];
@@ -21,7 +27,9 @@ export function createOfficialModels(provider: ProviderView, view: ConfigView,
   const local = product ? localModels(product) : [];
   const checked = new Set(saved);
   const original = new Map(Object.entries(provider.model_efforts ?? {}));
+  const supported = new Map(Object.entries(provider.supported_efforts ?? {}));
   const efforts = new Map(original);
+  let canReuseEffort = false;
   const custom = input("", t("可含斜线，如 vendor/model", "Slashes allowed, e.g. vendor/model"));
   const list = element("div", "", "official-models");
   const entries = new Map<string, HTMLInputElement>();
@@ -42,11 +50,17 @@ export function createOfficialModels(provider: ProviderView, view: ConfigView,
   render([]);
 
   function render(models: OfficialModel[]) {
+    canReuseEffort = canDiscover(connection());
+    info.models(live.result());
     const available = new Map(models.map(model => [model.id, model]));
     const ids = new Set([...saved, ...bound, ...checked, ...available.keys(), ...local]);
+    const report = live.result();
+    const reported = report?.state === "ok" || report?.state === "empty";
     entries.clear();
     list.replaceChildren(...officialRows({
-      driver: provider.driver!, models: Array.from(ids, id => available.get(id) ?? { id }), efforts,
+      driver: provider.driver!, models: Array.from(ids, id => available.get(id) ?? {
+        id, efforts: !reported && canReuseEffort ? supported.get(id) ?? [] : [],
+      }), efforts,
       row(model) {
         const { id } = model;
         const toggle = element("input");
@@ -93,7 +107,8 @@ export function createOfficialModels(provider: ProviderView, view: ConfigView,
     }
     if (next.length > 128) return form.inform(t("每个官方实例最多可添加 128 项，请先移出部分模型。",
       "Each official instance can have up to 128 models. Remove some first."));
-    const patch: OfficialProviderFields = {};
+    const patch: OfficialProviderFields | undefined = permissions.read();
+    if (!patch) return;
     if (next.length !== saved.length || next.some((id, i) => id !== saved[i])) patch.model_ids = next;
     const preferences = new Map([...efforts].filter(([id]) => next.includes(id)));
     if (preferences.size !== original.size || [...preferences].some(([id, value]) => original.get(id) !== value)) {
@@ -101,7 +116,7 @@ export function createOfficialModels(provider: ProviderView, view: ConfigView,
         "This connection can’t save reasoning effort. Reconnect before saving."));
       const report = live.result();
       for (const [id, value] of preferences) {
-        if (value !== original.get(id) && report?.state === "ok"
+        if (value !== original.get(id) && (report?.state === "ok" || report?.state === "empty")
           && !report.models.some(model => model.id === id && model.efforts?.includes(value))) {
           return form.inform(id + t(" 未列出这个档位，请重新选择推理强度或沿用官方设置。",
             " didn’t list this reasoning level. Choose another level or use the program default."));
@@ -109,10 +124,20 @@ export function createOfficialModels(provider: ProviderView, view: ConfigView,
       }
       patch.model_efforts = Object.fromEntries(preferences);
     }
-    const supported = discoveredEfforts(connection(), live.result(), next, provider.supported_efforts);
-    if (supported) patch.supported_efforts = supported;
+    // A permissions-only edit must not replace saved levels with a discovery result.
+    if (!patch.permission_mode || patch.model_ids || patch.model_efforts) {
+      const supported = discoveredEfforts(connection(), live.result(), next, provider.supported_efforts);
+      if (supported) patch.supported_efforts = supported;
+    }
     if (!Object.keys(patch).length) return form.inform();
     return [{ op: "put_provider", provider_id: provider.id, fields: patch }];
   }
-  return { ...form, operations, live };
+  return { ...form, operations, live, version: info.version,
+    modelIds: () => [...checked, ...(custom.value ? [custom.value] : [])],
+    syncConnection() {
+      if (canReuseEffort !== canDiscover(connection())) render(live.result()?.models ?? []);
+      permissions.show(provider.driver!);
+      info.render();
+    },
+  };
 }

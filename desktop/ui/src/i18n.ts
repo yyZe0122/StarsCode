@@ -25,7 +25,7 @@ function systemLanguage() {
 
 // Keep module-level labels, formatters and later updates in the same language.
 const preference = languagePreference();
-const language = preference === "system" ? systemLanguage() : preference;
+export const language = preference === "system" ? systemLanguage() : preference;
 export const locale: "zh-CN" | "en-US" = language === "zh" ? "zh-CN" : "en-US";
 
 export function t(zh: string, en: string): string {

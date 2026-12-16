@@ -1,5 +1,7 @@
 import { t, locale } from "./i18n";
 import { provider_models_discover, provider_probe } from "./bridge";
+import { createChoice, type ChoiceItem } from "./choice";
+import { loadChoices, type SavedCatalog } from "./settings-choices";
 import { localModels, presetFor, presets } from "./model-presets";
 import { element } from "./turn";
 import type {
@@ -15,7 +17,8 @@ export interface ProviderInspectionOptions {
   provider?: ProviderView;
   discover?: boolean;
   current: () => boolean;
-  onSelect?: (model_key: string, saved_revision: string) => void;
+  catalog?: SavedCatalog;
+  onSelect?: (model_key: string, saved_revision: string, discovered: readonly string[], configured?: boolean) => void;
 }
 
 const reasons: Record<InspectionReason, string> = {
@@ -46,6 +49,7 @@ const errors = new Map(Object.entries({
   config_io_error: t("无法读取配置，请检查文件和访问权限",
     "Can’t read the configuration. Check the file and permissions"),
   config_unsafe: t("配置文件未通过安全检查", "Configuration file failed a safety check"),
+  invalid_workspace: t("当前项目无效，请重新打开项目", "The current project is invalid. Reopen it"),
   invalid_argument: t("请核对实例 ID 和保存版本", "Check the instance ID and saved version"),
   unsupported_command: t("本次连接不支持这项检查", "This connection doesn’t support this check"),
   instance_changed: t("本机 Core 已更换，请重新选择实例",
@@ -100,7 +104,7 @@ export function discoverySummary({ state, ids, reason }: ProviderModelsDiscoverR
 const labels = { local: t("本机检查", "Check locally"), remote: t("联网检查（列表首页）", "Check online (first page)"), discover: t("联网发现模型", "Discover models online") };
 
 export function createProviderInspection({
-  ack, provider_id, expected_revision, current, onSelect, provider, discover: entered,
+  ack, provider_id, expected_revision, current, onSelect, provider, catalog, discover: entered,
 }: ProviderInspectionOptions): { element: HTMLElement; dispose(): void } {
   const root = element("section", "", "provider-inspection");
   const heading = element("h3", t("检查已保存的实例 · ", "Check saved instance · "));
@@ -123,6 +127,8 @@ export function createProviderInspection({
   let pending: AbortController | undefined;
   let disposed = false;
   const live = () => !disposed && root.isConnected && current();
+  let discovered: readonly string[] = [];
+  let refreshChoices: (() => void) | undefined;
 
   function button(label: string, click: (node: HTMLButtonElement) => void) {
     const node = element("button", label);
@@ -138,8 +144,8 @@ export function createProviderInspection({
 
   function candidates(container: HTMLElement, ids: readonly string[], revision: string, title: string) {
     const select = manage ? onSelect : undefined;
-    const hint = select ? t("选择后可核对设置，另点「保存模型」才会写入。",
-      "Review the settings after selecting a model. Only Save model writes changes.") : t("本次仅供查看。", "View only.");
+    const hint = select ? t("选择后可核对设置，确认保存才会写入。",
+      "Review the settings after selecting a model. Only saving writes changes.") : t("本次仅供查看。", "View only.");
     const list = element("ul");
     list.setAttribute("aria-label", title);
     if (!select) list.tabIndex = 0;
@@ -155,7 +161,7 @@ export function createProviderInspection({
       if (select) {
         const edit = button("", () => {
           if (!root.contains(list)) return;
-          select(id, revision);
+          select(id, revision, discovered);
         });
         edit.className = "quiet";
         edit.append(key, element("span", t("选择", "Select")));
@@ -175,6 +181,65 @@ export function createProviderInspection({
   cancel.hidden = true;
   const controls: HTMLButtonElement[] = [];
 
+  function chooseModel(select: NonNullable<typeof onSelect>, revision: string) {
+    let saved: ChoiceItem[] = [];
+    const manual = element("div", "", "line");
+    const key = element("input");
+    key.autocomplete = "off";
+    key.spellcheck = false;
+    key.placeholder = t("自定义模型键，如 vendor/model", "Custom model key, e.g. vendor/model");
+    key.setAttribute("aria-label", key.placeholder);
+    const submit = () => {
+      if (!live()) return;
+      if (!key.value || key.value !== key.value.trim() || /\p{Cc}/u.test(key.value)) {
+        key.setCustomValidity(t("请填写有效的模型键。", "Enter a valid model key."));
+        key.reportValidity();
+        return;
+      }
+      select(key.value, revision, discovered);
+    };
+    const open = button(t("打开或新增", "Open or add"), submit);
+    key.oninput = () => key.setCustomValidity("");
+    key.onkeydown = event => {
+      if (event.key === "Enter" && !event.repeat && !event.isComposing) submit();
+    };
+    manual.hidden = true;
+    manual.append(key, open);
+    const picker = createChoice({
+      label: t("选择或新增模型", "Choose or add a model"), value: "", current: live, modelMenu: true,
+      items() {
+        const rows = new Map(saved.map(row => [row.value, row]));
+        for (const [ids, group] of [[discovered, t("账号发现", "Account models")],
+          [suggestions, t("离线建议", "Offline suggestions")]] as const) {
+          for (const value of ids) if (!rows.has(value)) rows.set(value, { value, label: value, group });
+        }
+        return [...rows.values()];
+      },
+      onPick: value => select(value, revision, discovered, saved.some(item => item.value === value)),
+      createLabel: t("自定义模型键…", "Custom model key…"),
+      onCreate(query) {
+        manual.hidden = false;
+        if (query) key.value = query;
+        key.focus();
+      },
+      onOpen(panel) {
+        refreshChoices = () => { if (panel.current()) panel.refresh(); };
+        if (!catalog) return;
+        void loadChoices(panel, async () => {
+          const page = await catalog.read();
+          if (!panel.current()) return;
+          saved = page.items.flatMap(item => {
+            if (item.provider_id !== provider_id || !item.model) return [];
+            const value = item.model.slice(provider_id.length + 1);
+            const group = item.manual ? t("透传绑定", "Pass-through bindings") : t("已配置", "Configured");
+            return [{ value, label: value, group, detail: item.name ?? "" }];
+          });
+        });
+      },
+    });
+    root.append(picker.root, manual);
+  }
+
   async function run(action: keyof typeof labels, trigger: HTMLButtonElement, automatic = false) {
     if (pending || automatic && document.hidden) return;
     const controller = new AbortController();
@@ -183,6 +248,10 @@ export function createProviderInspection({
     if (automatic) document.addEventListener("visibilitychange", onHide);
     const call = { ack, current: () => pending === controller && live() && (!automatic || !document.hidden), signal: controller.signal };
     const name = labels[action];
+    if (action === "discover") {
+      discovered = [];
+      refreshChoices?.();
+    }
     result.replaceChildren();
     status.classList.remove("warning");
     status.textContent = (locale === "zh-CN" ? `正在${name}…` : `${name}…`);
@@ -196,6 +265,9 @@ export function createProviderInspection({
       if (!call.current() || controller.signal.aborted) return;
       status.textContent = `${name} · ${localTime(report.checked_at)}`;
       if ("ids" in report) {
+        if (expected_revision && report.saved_revision !== expected_revision) throw { code: "config_conflict" };
+        discovered = report.ids;
+        refreshChoices?.();
         status.textContent += " · " + discoverySummary(report);
         if (report.ids.length) candidates(result, report.ids, report.saved_revision, t("远端账号列表", "Remote account models"));
       } else {
@@ -217,12 +289,14 @@ export function createProviderInspection({
     }
   }
 
-  root.hidden = (!probe && !discover && !suggestions.length) || ack.major !== 1 || ack.minor !== 7;
+  const edit = manage && provider?.options && onSelect;
+  root.hidden = (!probe && !discover && !suggestions.length && !edit) || ack.major !== 1 || ack.minor !== 7;
   root.append(heading);
   if (manage && !expected_revision?.trim()) {
     root.append(element("p", t("请刷新设置并重新选择已保存的实例。",
       "Refresh settings and select a saved instance again."), "setup-hint"));
   } else {
+    if (edit && expected_revision) chooseModel(edit, expected_revision);
     if (probe) {
       controls.push(button(labels.local, node => void run("local", node)));
       if (!provider?.driver) controls.push(button(labels.remote, node => void run("remote", node)));
