@@ -1,69 +1,49 @@
-# StarsCode
+![StarsCode](docs/assets/hero.svg)
 
-**Gemini turns a screen recording into requirements. Codex writes the code. Claude Code reviews it.**
+**StarsCode is a local-first coding workbench where multiple agents plan, implement and review changes together.**
 
-StarsCode pairs its **Native agent** with **official coding agents**. Connect directly to model APIs, customize each model’s instructions, and automate delivery with reusable **Constellation workflows**.
+[简体中文](README.zh.md) · [Wiki](docs/wiki/README.md) · [Releases](https://github.com/yyZe0122/StarsCode/releases) · [Changelog](docs/history/changelog/) · [Security](SECURITY.md)
 
-[简体中文](README.zh.md) · [Download v2.1.0](#download-v210) · [Release notes](docs/history/changelog/v2.1.0.md#highlights) · [Wiki](docs/wiki/README.md)
+## Core Capabilities
 
-> **Permission change in v2.1.0.** Codex, Claude Code, Kimi Code and Antigravity CLI now request **full access by default**, including existing connections without `permission_mode`. They may run commands as your OS user and write outside the workspace. Check [each connection](docs/wiki/configuration.md#官方连接权限) before sending a task. To request approval, select **Ask for approval** and save. The change takes effect on the next turn.
+- **Work with multiple agents.** Connect the Native agent directly to model APIs, use official coding agents or add a trusted local ACP program. Follow each subtask in the task tree and inspect Git diffs alongside the conversation.
+- **Reuse a Constellation workflow.** Start from a preset or connect roles on the [canvas](docs/wiki/installation.md#管理工作流模板). Choose a model for each step or let StarsCode select one. Set dependencies, review loops and optional human checkpoints.
+- **Switch agents in one conversation.** In a regular chat without a role template, [preview and edit shared context](docs/wiki/installation.md#管理共享资料) before handing off text. Attachments stay behind. Authorized lead agents can retrieve excerpts in read-only mode.
+- **Set prompts, permissions and usage access.** Write [per-model instructions](docs/wiki/skills.md#模型提示词) and limit tools by [role](docs/wiki/configuration.md#角色模板). Check [Codex and Antigravity quotas](docs/wiki/installation.md#用量与配额) on demand and inspect model calls and cache hit rates. Usage access is on by default and can be disabled per instance. Quotas are never polled in the background.
+- **Move between desktop and terminal.** The lightweight Windows app uses WebView2, defaults to dark mode and offers six light and dark palettes, autosave and quick navigation with `Ctrl+K`. Close the window and [take over a running task in the TUI](docs/wiki/usage.md#跨端续聊与接管) on the same machine with the same account and configuration.
 
-> **Local execution, no remote control.** StarsCode schedules tasks and stores conversations on your machine. It sends no usage statistics to the maintainers. Your chosen cloud models, official agents, and online tools may send task data to their services. [Security and privacy](SECURITY.md)
+## Constellation Workflows
 
-## Three agents, one CSV export
+![Gemini coordinates a CSV export. Codex implements it and Claude Code reviews it. Changes can go back to Codex before an optional human checkpoint.](docs/assets/constellation-workflow.svg)
 
-1. **Gemini (Native)** reviews a [screen recording](docs/wiki/installation.md#发送短视频与追问) and the codebase. It determines that the CSV should include only orders the user can access that match the active filters.
-2. **Codex** implements the export, adds tests, and runs them.
-3. **Claude Code** spots a missing status filter and sends the change back to Codex. After a successful review, the workflow delivers the code, change summary, and test results.
+1. **Gemini defines the acceptance criteria.** In a regular Native chat, ask Gemini to analyze a [short screen recording](docs/wiki/installation.md#发送短视频与追问). Use its written criteria to [start the workflow](docs/wiki/installation.md#启动工作流). The Gemini **star** assigns the work. The CSV should include only orders the user can see that match the active filters.
+2. **Codex implements and tests the export.** The first **planet** reuses the order list’s access checks and filters, adds tests and sends the changed paths and results to the reviewer.
+3. **Claude Code reviews independently.** Ask the second planet to review without editing. If it finds a missing status filter, it sends the task back to Codex. After approval, an optional human checkpoint lets you inspect the diff, summary and test results before accepting the work.
 
-Swap the roles so Claude Code implements and Codex reviews, or let the lead agent delegate. In a regular chat, Gemini can also call your configured [image generation model](docs/wiki/installation.md#绘图预览与另存) to create illustrations.
+## Supported Agents
 
-**Kimi Code and Antigravity CLI** can also handle standalone tasks. They currently support neither subtask delegation nor Constellation workflows. [Compare agent capabilities](docs/wiki/architecture.md#core-driver-注册与能力)
+| Agent | Delegate / run subtasks | Constellation | Strict `plan` | Approval bridge required | Recall context |
+| --- | --- | --- | --- | --- | --- |
+| Native API | Yes / Yes | Yes | Yes | No | Yes |
+| Codex | Yes / Yes | Yes | No | Yes | Yes |
+| Claude Code | Yes / Yes | Yes | No | Yes | Yes |
+| [Generic ACP](docs/wiki/configuration.md#通用-acp-程序) | Conditional / Conditional | No | No | Yes | No |
+| Kimi Code (ACP) | Root only | No | No | Yes | No |
+| Antigravity CLI | Root only | No | No | No | No |
 
-## Automate delivery with Constellation
+All six support [text handoff](docs/wiki/installation.md#预览与确认交接) between regular chat turns. Resuming an earlier thread requires verification and, for generic ACP, negotiated resume support. Agent handoff is unavailable in workflows.
 
-Save roles, dependencies, and review loops on the [workflow canvas](docs/wiki/installation.md#管理工作流模板). A **star** coordinates the work. Each **planet** runs a step and passes its output along.
+Delegation requires `Task` permission. Generic ACP subtasks require a shared workspace, no role template and a parent that does not require approval. Both ACP variants and Antigravity CLI require an empty effective rule set. Antigravity CLI accepts text only and denies operations that need live approval. [Driver capabilities and limits](docs/wiki/architecture.md#core-driver-注册与能力)
 
-With sufficient permissions and no required approvals, the workflow runs unattended. Add a checkpoint wherever you want to approve changes or request revisions.
+## Local-First & Permissions
 
-## Per-model prompts and roles
+The local Go Core starts on demand, schedules tasks, saves conversations and exits when idle. StarsCode has no remote-control endpoint, cloud relay or usage telemetry. It separates official agent environments by instance and keeps credentials separate in isolated sign-in mode. Your chosen providers, agents and online tools may send task data to their services. A configured [compaction model](docs/wiki/configuration.md#交接时的压缩) may receive selected excerpts in a separately billed request. [Security and privacy](SECURITY.md)
 
-Give each model [standing instructions](docs/wiki/skills.md#模型提示词). Ask your reviewer for a file path and reproduction steps with every finding. In the orders project, add a rule to check export permissions.
+**Codex, Claude Code, Kimi Code and Antigravity CLI request full access by default.** They can run commands as your OS user and write outside the workspace. Before sending a task, you can select **Ask for approval** in [each connection](docs/wiki/configuration.md#官方连接权限). The agent decides when to ask. Only Native `plan` enforces read-only execution. Generic ACP programs manage their own permissions.
 
-Choose a primary model, fallbacks, reasoning effort, and tool permissions for each [role](docs/wiki/configuration.md#角色模板). Keep Native in read-only mode for analysis and grant write access to the implementer.
+## Install
 
-## Desktop and terminal handoff
-
-The lightweight Windows app uses the system WebView2 runtime. Its local Core starts on demand and exits when idle. Close the window and [pick up a running task in the terminal](docs/wiki/usage.md#跨端续聊与接管) on the same machine with the same account and configuration.
-
-## What’s new in v2.1.0
-
-### Start a workflow from the home page
-
-- **[Run a saved workflow](docs/wiki/installation.md#启动工作流)**. Choose **Run…** next to an enabled workflow, even before its first run. Choose a project or the dedicated global folder, check the path, enter the task and select **Create and run**. StarsCode creates a missing global folder only when you select **Create and use this folder**.
-- **[Try one of six built-in presets](docs/wiki/installation.md#管理工作流模板)**. Open **Workflows → Use preset** and choose a workflow such as **Independent review**. **Enable only** saves the workflow and any missing roles without calling a model. **Enable and run** starts it if preflight allows. Choose **Run** to reuse an existing match. If several match, pick one first.
-- **[Manage templates and permissions](docs/wiki/configuration.md#从群星预设新建)**. Presets reuse matching roles. Review the star’s own write and Shell permissions. Shell commands can change files. New templates default to Global. Change the scope in **Advanced options**. Git may share project templates. On the [canvas](docs/wiki/configuration.md#快捷连线), right-click a star and select a planet to delegate and pass a task summary.
-- **[Choose a role](docs/wiki/configuration.md#新建与编辑角色)**. All 12 role presets start disabled and use automatic model assignment by default. Filter roles by **Workflow preset**. The label grants no permissions. Register a custom role name in your language and select it with [`run --role` or `tui --role`](docs/wiki/usage.md#持久轮次).
-- **[Assign models automatically](docs/wiki/configuration.md#自动分配模型)**. When a star starts with several eligible models, StarsCode may send a task excerpt to your primary model in **one extra billable request**. It skips this request for a single candidate or a fixed model. The lead agent assigns models to planets directly.
-
-### Follow conversations and tasks
-
-- **[Switch desktop views](docs/wiki/installation.md#切换工作台)**. Chat in **Agent**, track project runs in **Workflows** and review role usage across local projects in **Stars and planets**. Jump to [failed subtasks](docs/wiki/installation.md#逐级查看任务历史) and [inspect read-only Git diffs with line numbers](docs/wiki/installation.md#查看项目改动) from chat or an approval card.
-- **[Follow the current turn](docs/wiki/installation.md#阅读根输出与历史)**. Look for **Working** and a timer below the latest message while you wait for the first words. If the start time is unavailable, **Observed** shows how long this window has followed the turn. Streaming updates skip repeated animations.
-- **Windows reliability.** Fixed a [history read conflict](docs/wiki/database.md#v2-树事件日志) that could leave a finished turn marked as running, and a shutdown issue that could leave local MCP processes holding ports.
-- **[Send guidance mid-turn](docs/wiki/installation.md#运行中发送引导)**. In a regular text chat, select **Guidance** to switch drafts and press `Ctrl+Enter` to send. Withdraw queued items individually. After a successful turn, the remaining items start one follow-up that **may cost extra**. StarsCode never automatically resends an unconfirmed delivery.
-- **[Choose a model](docs/wiki/installation.md#选择下一轮模型)**. Search across connections, reuse favorites and recent picks, or choose reasoning effort for a turn. Leave the picker or add form in one step and keep your chat draft. [Built-in prompts](docs/wiki/skills.md#自带提示词的语言) follow the language of the window that starts the turn. Terminal prompts default to English. Your text stays intact.
-
-### Switch agents in one conversation
-
-- **[Connect other ACP programs](docs/wiki/configuration.md#通用-acp-程序)**. In **Settings → Add model**, choose OpenCode, GitHub Copilot CLI, Gemini CLI or a custom program. Install a trusted program separately. It runs as your OS user and manages its own sign-in and permissions. Use it for regular text chats without a role template.
-- **[Hand off a text conversation](docs/wiki/installation.md#预览与确认交接)**. In a regular chat without a role template, the first handoff includes selected history. Attachments stay behind. Returning to a verified Native or Codex thread sends only what it missed. If verification fails, cancel or choose **Compact and start a new session**.
-- **[Check compaction costs](docs/wiki/configuration.md#交接时的压缩)**. Automatic compaction is on by default. Once you confirm a new session, your chosen compression model may receive selected excerpts in a **separately billed request**. StarsCode compacts the same material locally if no model is selected, automatic compaction is off or the call fails.
-- **[Manage shared context](docs/wiki/installation.md#管理共享资料)**. Use **Context** on desktop or `F8` in the TUI to find, confirm, correct, exclude or permanently withdraw material. Authorized Native, Codex and Claude Code lead agents can [look up excerpts](docs/wiki/tools.md#查回共享资料) in read-only mode. Handoffs allow up to 5 MiB of history plus 1 MiB for the new request, subject to the target’s context window.
-
-## Download v2.1.0
-
-[Windows x64 desktop installer (unsigned)](https://github.com/yyZe0122/StarsCode/releases/download/v2.1.0/starscode-desktop_2.1.0_windows_amd64_unsigned.exe) · [SHA-256 checksums](https://github.com/yyZe0122/StarsCode/releases/download/v2.1.0/checksums.txt) · [Release page](https://github.com/yyZe0122/StarsCode/releases/tag/v2.1.0)
+[Latest stable release · v2.1.0](https://github.com/yyZe0122/StarsCode/releases/tag/v2.1.0) · [Windows x64 desktop installer (unsigned)](https://github.com/yyZe0122/StarsCode/releases/download/v2.1.0/starscode-desktop_2.1.0_windows_amd64_unsigned.exe)
 
 | Terminal | x64 | arm64 |
 | --- | --- | --- |
@@ -71,8 +51,8 @@ The lightweight Windows app uses the system WebView2 runtime. Its local Core sta
 | macOS | [tar.gz](https://github.com/yyZe0122/StarsCode/releases/download/v2.1.0/starscode_2.1.0_darwin_amd64.tar.gz) | [tar.gz](https://github.com/yyZe0122/StarsCode/releases/download/v2.1.0/starscode_2.1.0_darwin_arm64.tar.gz) |
 | Linux | [tar.gz](https://github.com/yyZe0122/StarsCode/releases/download/v2.1.0/starscode_2.1.0_linux_amd64.tar.gz) | [tar.gz](https://github.com/yyZe0122/StarsCode/releases/download/v2.1.0/starscode_2.1.0_linux_arm64.tar.gz) |
 
-Verify SHA-256 before installation. See the [installation guide](docs/wiki/installation.md) for setup and source builds.
+Verify the download against the [SHA-256 checksums](https://github.com/yyZe0122/StarsCode/releases/download/v2.1.0/checksums.txt) before installation. This page describes the current source tree. See the [installation guide](docs/wiki/installation.md) for setup or [build from source](docs/wiki/installation.md#从源码构建) for the latest desktop features.
 
-**[Before upgrading from v2.0.0](docs/wiki/installation.md#升级前核对)**, finish active turns, close all clients, wait for Core to exit and back up your configuration and conversations. Use the full desktop installer and update any standalone terminal to the same version. Older v2 history without a connection identity record is read-only. If you’re moving from v1, keep your old configuration separate, set up your models again and start a new conversation. v1 sessions are incompatible with v2.
+## Documentation
 
-[Wiki](docs/wiki/README.md) · [Apache-2.0 License](LICENSE) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)
+[Wiki](docs/wiki/README.md) · [Changelog](docs/history/changelog/) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Apache-2.0 License](LICENSE)
