@@ -4,6 +4,14 @@
 
 `starscode tui --session T` 按当前工作区打开 v2 根树视图并等待输入；`starscode run --session T "任务"` 则在该工作区的普通根树上直接发起新轮。TUI 的会话选择器显示工作区最近活跃的最多 50 棵根树。指定轮次可用 `/resume T R` 查看，或用 `starscode attach T R` 跟随。子会话由原父节点通过 `task_id` 续接。[CLI 与 TUI 使用说明](usage.md)
 
+## 模型调用与独立选模
+
+v2.2 开发版按实际发起的调用记录用量。树内 `model.called` 以树 ID 和事件序号标识调用，绑定轮次、任务、准入序号、执行时的实例、模型引用、实际模型 ID 和用途。独立摘要计量用 `model.measured` 指回调用序号。公开订阅中二者的载荷均为 `{}`，仍按序确认。用量增量按调用归并，压缩、绘图与主线程分开。普通结束与中断结算按各自已确认的记录统计。预检、排队和未启动的请求不计入调用。[调用记录](../../internal/core/tree_model.go) · [投影与分页](../../internal/core/model_usage.go)
+
+自动选模成功进入新树时，计量随首条 `run.started` 提交，随会话删除。已发起但未能提交首条树记录的选模调用（包括失败）写入 `<config>/platform/v2/routing/`。独立记录以调用 ID 去重，保存时间、工作区键、模型归属、用途、输入计量口径、失败标志和上报用量，不保存提示词或对话正文。查询时独立选模与树使用不同游标前缀合并扫描，损坏或不可读记录使结果标为不完整。[选模归属](../../internal/core/turn.go) · [独立选模存储](../../internal/session/routing_usage.go)
+
+`--ephemeral` 的任务树、独立选模记录和模型用量汇总均使用内存，运行数据零落盘，退出时释放。临时 Core 提供 `model_usage`，不开放官方配额和 Git 摘要。持久 Core 的官方配额也仅短期保留在内存。[Core 装配](../../internal/core/core.go) · [配额边界](architecture.md#官方配额查询)
+
 ## Native 会话文件
 
 | 文件 | 用途 |
@@ -17,15 +25,17 @@
 
 ## 媒体副本
 
-[图片和视频上传](architecture.md#会话媒体)进入当前 Core 的内存暂存区。图片核对 PNG、JPEG 或 WebP 魔数与声明 MIME。视频只解析容器元数据，不解码画面。`video/mp4` 须以带兼容品牌的 `ftyp` 开头，含视频轨、非空 `mdat` 和可用的影片时长。`video/webm` 须有 `DocType=webm` 的 EBML 头、视频轨和对应的非空数据块。时长须大于零且不超过 60 秒，`duration_ms` 向上取整。[MP4](../../internal/session/media_video_mp4.go) · [WebM](../../internal/session/media_video_webm.go)
+[图片和视频上传](architecture.md#会话媒体)进入当前 Core 的暂存区。持久 Core 将分片上传写入私有的 `<config>/platform/v2/media-staging/`，临时 Core 使用内存。图片核对 PNG、JPEG 或 WebP 魔数与声明 MIME。视频只解析容器元数据，不解码画面。`video/mp4` 须以带兼容品牌的 `ftyp` 开头，含视频轨、非空 `mdat` 和可用的影片时长。`video/webm` 须有 `DocType=webm` 的 EBML 头、视频轨和对应的非空数据块。时长须大于零且不超过 60 秒，`duration_ms` 向上取整。[MP4](../../internal/session/media_video_mp4.go) · [WebM](../../internal/session/media_video_webm.go)
 
-每代 Core 的视频上传预留、待认领图片和视频、绘图候选共用 **16 MiB、64 项**，超额返回 `media_quota_exceeded`。未完成上传从初始化起限 10 分钟，分片不续期。图片上传成功或视频提交成功后，须在 10 分钟内认领。同一暂存 ID 只能由一棵树认领。暂存不跨 Core 重启，重取回执不会恢复过期对象。[配额与认领](../../internal/session/media.go) · [视频提交](../../internal/session/media_video.go)
+每代 Core 的分片上传预留、待认领图片和视频、绘图候选共用配额。持久 Core 限 **1 GiB、128 项**，临时 Core 限 **16 MiB、64 项**，超额返回 `media_quota_exceeded`。未完成上传从初始化起限 10 分钟，分片不续期。内联图片上传成功或分片提交成功后，须在 10 分钟内认领。同一暂存 ID 只能由一棵树认领。暂存不跨 Core 重启，重取回执不会恢复过期对象。[配额与认领](../../internal/session/media.go) · [分片提交](../../internal/session/media_video.go)
 
-持久 Core 先在 `<config>/platform/v2/media/<workspace_key>/<tree_id>/<media_id>` 原子发布不可变副本，再提交绑定记录并释放暂存额度。`workspace_key` 来自已核验的工作区身份。Unix 私有目录和文件权限分别为 `0700`、`0600`，Windows 使用当前用户 SID 的私有 DACL。临时 Core 只用内存，已绑定项也占上述配额，退出时释放，不提供导出。[副本读写](../../internal/session/media_file.go) · [Core 装配](../../internal/core/core.go)
+持久 Core 先在 `<config>/platform/v2/media/<workspace_key>/<tree_id>/<media_id>` 原子发布不可变副本，再提交绑定记录并释放暂存额度。`workspace_key` 来自已核验的工作区身份。Unix 私有目录和文件权限分别为 `0700`、`0600`，Windows 使用当前用户 SID 的私有 DACL。临时 Core 只用内存，已绑定项也占临时 Core 配额，退出时释放，不提供导出。[副本读写](../../internal/session/media_file.go) · [Core 装配](../../internal/core/core.go)
 
-- 根输入和工作流种子随 `run.started` 绑定，行星在 `task.admitted` 固定输入。生成图须随根的成功 `run.finished` 或行星的成功 `task_end` 提交才可见。文件或 Native 私有消息单独存在不能授权读取。[输入绑定](../../internal/core/tree_media.go) · [输出绑定](../../internal/core/tree_media_output.go)
+普通轮次在付费选模前核验整批新上传的归属、长度和摘要，在同一把锁内复核全部暂存 ID 后一次认领。副本在单次树日志追加前发布。明确失败会撤销本批候选，追加确认或结果不明时消费本批 ID。引用同树已绑定的附件不会改变原件的归属和生命周期。[批量认领](../../internal/session/media_batch.go) · [根轮准入](../../internal/core/media_turn.go)
+
+- 根输入和工作流种子随 `run.started` 绑定。单件写 `media`，多图按输入顺序写 `attachments`，两者互斥。行星在 `task.admitted` 固定输入。生成图须随根的成功 `run.finished` 或行星的成功 `task_end` 提交才可见。文件或 Native 私有消息单独存在不能授权读取。[输入绑定](../../internal/core/tree_media.go) · [输出绑定](../../internal/core/tree_media_output.go)
 - 普通根轮可以没有生成图。绘图请求和返回的图片先受本次根调用的授权与归属约束，只有生成成功且根轮以 `completed` 提交时才能出现一张新的输出引用。失败、取消、未确认提交或仅有暂存文件都不能证明生成成功。工作流图片继续随行星产物版本处理。[根输出提交](../../internal/core/tree_media_output.go) · [绘图调用](../../internal/core/drawing.go)
-- 带媒体的 Native 消息使用可选 `text` 块和一个 `image_ref` 或 `video_ref`，助手只可带生成图。引用含归属、ID、MIME、字节数、SHA-256 和视频时长。媒体原件、Base64 和 data URL 不写入会话历史、`Replay`、树事件、订阅或诊断。普通订阅也不附媒体引用。[消息格式](../../pkg/providerapi/media.go) · [订阅过滤](../../internal/core/tree_input.go)
+- 带媒体的 Native 消息使用可选 `text` 块，后接 1–64 个有序 `image_ref` 或一个 `video_ref`，助手只可带一张生成图。引用含归属、ID、MIME、字节数、SHA-256 和视频时长。媒体原件、Base64 和 data URL 不写入会话历史、`Replay`、树事件、订阅或诊断。普通订阅也不附媒体引用。[消息格式](../../pkg/providerapi/media.go) · [订阅过滤](../../internal/core/tree_input.go)
 - 已绑定引用仅限原工作区和原树。跨树访问与未知 ID 均返回 `media_not_found`。冷历史只读提交元数据。执行、分片读取和导出核对完整副本，缺件或损坏返回 `storage_error`。[媒体查询](../../internal/core/media.go) · [分片读取](../../internal/core/media_read.go)
 - 桌面[预览图片](installation.md#绘图预览与另存)和[播放待审视频](installation.md#查看工作流进度)仅在内存里重组和解码，不另建文件。视频播放地址只在当前预览期间有效。显式另存的生成图属于工作区，删除会话不会清理它。桌面端只在当前窗口保留另存结果提示。[另存核验](../../internal/core/media_export.go)
 
@@ -34,6 +44,10 @@
 `starscode tui --ephemeral` 和 `starscode run --ephemeral` 各有一个进程内 Native Core，树日志和 Native Store 均在内存中。临时模式只读现有配置，不创建树目录、会话目录、端点锁或运行日志文件，退出时释放内存且无接管提示。临时 TUI 的 `/new`、`/sessions`、`/resume` 共用该实例。临时 TUI 启用根任务和子任务的 `ask_user`，临时 CLI 默认关闭。工作区工具权限由 `--mode` 控制。[内存树日志](../../internal/session/tree_memory.go) · [内存会话存储](../../internal/session/memory.go) · [临时 Core](../../internal/core/ephemeral.go)
 
 ## 写入、恢复与检查
+
+**提供方与检查结果。** [提供方基本设置](configuration.md#桌面设置)随活动配置文件保存。显示名称不替代实例 ID，停用不删除原绑定、历史、凭据和登录目录。用量授权只记录开关。[账户查询](../../internal/core/inspection_account.go)的脱敏结果只用于当前连接，不写任务树、模型目录、诊断日志或可重取的回执。窗口切换目标时丢弃账户结果。 通用 ACP 检查结果不自动写入配置。桌面按连接、项目、实例和配置修订暂存识图声明，认证失败后保留的握手信息不能证明已登录。
+
+[更新预览](../../internal/core/inspection_cli_update.go)只在本代 Core 内存中保留最近的计划，五分钟后过期。确认时按计划号和配置修订核验，在执行前消费计划。重启、超时或新预览可使旧计划失效。更新操作会改动实际安装，不提供可重放的写回执。断连时先检查本机版本，不能从本地历史推断安装是否成功。
 
 文件存储和内存存储在写入前校验文本的 UTF-8 以及回放数据的 JSON，文件存储还会校验编码后的事件行。新会话先在临时目录写入并同步日志和锁文件。Linux 和 macOS 准备会话根目录时从内到外同步新建目录和最近已存在的祖先目录，根目录已存在时同步自身和父目录。重命名发布前同步临时会话目录，发布后再次同步会话根目录。Windows 使用带 `MOVEFILE_WRITE_THROUGH` 的 `MoveFileEx` 在会话根目录内重命名发布目录。
 
@@ -67,6 +81,8 @@ Core 用一个后台写入协程处理容量为 256 的队列。业务不等待�
 每行是含 LF 最多 4 KiB 的 UTF-8 JSON。必有 `seq`、`at`、`level`、`component`、`operation` 和 `result`。`at` 使用 UTC RFC3339Nano，排序按从 1 递增的 `seq`。文件和 IPC 中的序号均为非负 `int64` 范围的十进制字符串，不带正负号或多余前导零。级别限 `debug`、`info`、`warn`、`error`。[记录格式](../../internal/diagnostics/entry.go) · [编解码](../../internal/diagnostics/codec.go)
 
 可选字段包括非负 `duration_ms`、宿主确认的 `instance_id`、`tree_id`、`run_id`、`task_id` 及脱敏的 `provider_id`。Core 用每代随机密钥对已解析的 Provider 标识计算 HMAC-SHA256，取前 16 字节转成 32 位小写十六进制，只能在同代关联。未知实例省略该字段。`attrs` 只允许非负 `count`、`http_status`（100–599）、`driver`（`native`、`codex`、`claude`、`acp`）及 `reclaim_scope`。
+
+失败记录可带 [`failure`](../../pkg/providerapi/failure.go) 对象。类别、错误码、来源、阶段与可重试提示须匹配规定组合，附加信息限允许的配置文件标识、偏移、HTTP 状态、RPC 码、退出码或重试等待秒数。成功或已取消的诊断记录不携带该对象。[校验与记录](../../internal/diagnostics/entry.go)
 
 记录入队和磁盘读回都按白名单校验。诊断中不含凭据、认证头、URL、路径、提示词、规则正文、审批与问答内容、工具参数和输出、媒体、原始标准流或底层错误文本。IPC 只发送重新编码的记录。
 
@@ -215,7 +231,7 @@ Codex 与 Claude 的宿主 `tree_id` 和子节点 `task_id` 由 Core 分配，`b
 
 官方子节点的首次 `task_start` 才能证明建立了可续接的会话。首次启动失败且没有绑定时，按该 ID 续接返回 `task_not_resumable`。后续恢复失败不会清除先前的绑定，不能只根据最近一次失败判断节点是否可续接。[续接选择](../../internal/core/tree_tasks.go)
 
-`session_binding.host_tools` 记录官方 UUID 实际登记的 `task`、`list_models`、`generate_image` 和 `recall_context`。Native 在该集合中只记录查回授权。旧记录缺少该集合时，已提交的官方 `Task` 权限最多能证明原来的 `task`，不能推断注册过目录、绘图或查回工具。续接不补注册。若当前连接无法满足原注册工具的授权，Core 拒绝续接，例如已注册绘图工具的官方 UUID 无法在缺少 `media_output` 的连接上继续发轮。历史查看和订阅不新增执行权限。[注册记录](../../internal/driver/host_tools.go) · [原绑定恢复](../../internal/core/session_binding.go)
+`session_binding.host_tools` 记录官方会话实际登记的 `task`、`list_models`、`generate_image` 和 `recall_context`。通用 ACP 仅使用任务与目录注册，Kimi Code 不登记宿主任务。Native 在该集合中只记录查回授权。旧记录缺少该集合时，已提交的官方 `Task` 权限最多能证明原来的 `task`，不能推断注册过目录、绘图或查回工具。续接不补注册。若当前连接无法满足原注册工具的授权，Core 拒绝续接，例如已注册绘图工具的官方 UUID 无法在缺少 `media_output` 的连接上继续发轮。历史查看和订阅不新增执行权限。[注册记录](../../internal/driver/host_tools.go) · [原绑定恢复](../../internal/core/session_binding.go)
 
 Claude 官方回退通过已有 `driver.event` 保存。`event.type` 为 `model_fallback`，`event.text` 只保存 `session` 或 `local`。这条提示不保存官方说明、分类、请求标识或原始模型名，不改变会话绑定。实时订阅沿用驱动事件。根会话和任务历史仅向已协商 `model_fallback_notice` 的客户端显示该提示。
 
@@ -260,11 +276,11 @@ Native 的 `delivery.method` 为 `native_system_prompt`，Codex、Claude 和 ACP
 
 已知状态按线程、来源版本和片段记录。原线程已收的输入、引导和自身回复只在原版本算已知。工具和子任务已结算不代表线程已读。交接时签收完整编号块才把相应原片记为目标已知。压缩导入的范围只记为可能已暴露，原片仍可按权限手选或查回。手改文字无法逐片归属时，撤回检查按可能接触过历史来源处理。目标排除按后端、实例、模型和来源片段持续到显式选回并签收，换新引用也会继承。已接触撤回来源的绑定不能普通续聊、自动接收引导或恢复交接。[交付清单](../../internal/core/shared_draft.go) · [成品校验](../../internal/core/tree_import.go)
 
-历史正文和导入成品各限 5 MiB，不写入树日志或快照。根输入仅归档本轮新问题，独立限 1 MiB，沿用隐去规则。后端可能保存合成消息。选入原片或压缩范围与排除项合计最多 2048 片，引用互斥且不重复，最终树行含封装、CRC 和 LF 仍限 256 KiB。树日志序号为 JSON 整数。普通订阅只为 `context.changed`、`context.recall`、`context.received`、`backend.progress` 和 `handoff.compacted` 发布 `{}` 占序，起始与工具事件剥离相关私有字段。[订阅投影](../../internal/core/tree_input.go) · [交接结果查询](architecture.md#压缩结果与签收)
+历史正文和导入成品各限 5 MiB，不写入树日志或快照。根输入仅归档本轮新问题，独立限 1 MiB，沿用隐去规则。后端可能保存合成消息。选入原片或压缩范围与排除项合计最多 2048 片，引用互斥且不重复，最终树行含封装、CRC 和 LF 仍限 256 KiB。树日志序号为 JSON 整数。普通订阅只为 `context.changed`、`context.recall`、`context.received`、`backend.progress`、`backend.baseline`、`handoff.compacted`、`model.called` 和 `model.measured` 发布 `{}` 占序，起始与工具事件剥离相关私有字段。[订阅投影](../../internal/core/tree_input.go) · [交接结果查询](architecture.md#压缩结果与签收)
 
 ### 任务树准入与重放
 
-`run.started` 保存 `scheduler_version=1`、冻结的 `tree_limits`（`max_depth`、`max_tree_nodes`）和本轮根 `budget`。根节点初始投影为 `queued`，轮级状态在 `run.finished` 前投影为 `running`。预算记录用 `duration_ns` 保存整数纳秒，省略 `steps` 时步数不限，可选 `deadline` 使用以 `Z` 结尾的 UTC RFC3339Nano。Claude 和 ACP 根轮始终要求 `interaction_version=1`，官方根轮和子任务均要求不限步数。冷重放拒绝 ACP、Antigravity 子节点。作为交接目标时须满足各自的普通根轮约束，ACP 还须匹配已验证的 ACP profile 和空规则摘要。[根轮记录](../../internal/core/tree.go) · [预算格式](../../internal/core/tree_budget.go) · [子节点校验](../../internal/core/tree_tasks.go) · [交接校验](../../internal/core/tree_handoff.go)
+`run.started` 保存 `scheduler_version=1`、冻结的 `tree_limits`（`max_depth`、`max_tree_nodes`）和本轮根 `budget`。根节点初始投影为 `queued`，轮级状态在 `run.finished` 前投影为 `running`。预算记录用 `duration_ns` 保存整数纳秒，省略 `steps` 时步数不限，可选 `deadline` 使用以 `Z` 结尾的 UTC RFC3339Nano。Claude 和 ACP 根轮始终要求 `interaction_version=1`，官方根轮和子任务均要求不限步数。冷重放拒绝 Kimi Code、Antigravity 子节点。ACP 子节点须是无模板的普通 `local-command` 绑定，核对本机作用域、绑定身份、树上限以及 `Task` 权限与工具注册的一致性。作为交接目标时须满足各自的普通根轮约束，ACP 还须匹配已验证的 ACP profile 和空规则摘要。[根轮记录](../../internal/core/tree.go) · [预算格式](../../internal/core/tree_budget.go) · [子节点校验](../../internal/core/tree_tasks.go) · [交接校验](../../internal/core/tree_handoff.go)
 
 每次子节点准入提交一条 `task.admitted` 并投影为 `admitted`。`run_id`、`task_id`、`parent_task_id`、`parent_seq` 和 `depth` 记录运行、节点和父边。`op` 为 `create` 或 `resume`，当前 `source` 为 `host`，旧 Native 同步叶子记录为 `native_sync`。`selection` 保存本次选择和有效权限。`sampled_at`、`remaining`、`budget` 分别保存 UTC 采样时间、采样余量和有效预算。节点首次获准显式绝对截止时另记 `first_deadline`。[准入记录](../../internal/core/tree_tasks.go)
 
@@ -276,13 +292,15 @@ Native 的 `delivery.method` 为 `native_system_prompt`，Codex、Claude 和 ACP
 
 普通根轮可能在投递后才收到权限拒绝，也可能在尝试从 Native 切换到官方备用模型时遇到权限拒绝。后一种情况保留已生效的 Native 绑定。两种情况下，失败的 `run.finished.error` 记录 `official_permission_unavailable`。[根历史](../../internal/core/root_history.go)仅将该固定值投影为 `reason`，不展示原始错误。不会自动重投。
 
-官方根节点的 `run.finished` 与已启动子节点的 `driver.event`（`task_end`）均记录 `reclaim_scope`，按实测结果取 `tree`、`root_only` 或 `unconfirmed`。ACP 根轮在 Driver `Close` 返回后读取 `ReclaimScope` 并写入终态。`root_only` 和 `unconfirmed` 必须记录 `reclaim_error`，存在回收错误的调用不能记为 `completed`。调用错误分别写入 `error` 或 `event.text`，各错误字段限 1024 UTF-8 字节。[轮次收尾](../../internal/core/scheduler_turn.go) · [终态校验](../../internal/core/tree.go) · [回收范围](architecture.md#受管子进程启动与回收)
+官方根节点的 `run.finished` 与已启动子节点的 `driver.event`（`task_end`）均记录 `reclaim_scope`，按实测结果取 `tree`、`root_only` 或 `unconfirmed`。ACP 调用在 Driver `Close` 返回后读取 `ReclaimScope` 并写入终态。`root_only` 和 `unconfirmed` 必须记录 `reclaim_error`，存在回收错误的调用不能记为 `completed`。调用错误分别写入 `error` 或 `event.text`，各错误字段限 1024 UTF-8 字节。[轮次收尾](../../internal/core/scheduler_turn.go) · [终态校验](../../internal/core/tree.go) · [回收范围](architecture.md#受管子进程启动与回收)
 
 官方后端主动中断记为 `cancelled` 并带 `backend_interrupted=true`。调用须已启动且规则就绪，交接轮须有投递回执。取消标记的 `reason` 为 `backend_interrupted`。仍在 `running` 且没有活动子节点和人工待项的根调用可直接提交终态。已启动子节点的终态标记须与当次取消原因一致。[取消标记与终态](../../internal/core/tree_scheduler.go) · [根轮取消记录](../../internal/core/scheduler.go)
 
-Claude 每次调用至多提交一条用量增量。普通结果的用量写在 `driver.event`（`usage`）。官方中断携带的用量随根轮的 `run.finished.usage` 或子节点的 `task_end`（`event.usage`）一起提交。冷重放拒绝增量重复、中断前已提交普通用量、非中断终态附带用量、负数、累计溢出及非零费用。总 token 数须等于输入、输出、缓存读和缓存写之和。[Claude 用量投影](../../internal/driver/claude/projection.go) · [用量与终态校验](../../internal/core/tree.go)
+Claude 每次调用至多提交一条用量增量。普通结果的用量写在 `driver.event`（`usage`）。官方中断携带的用量随根轮的 `run.finished.usage` 或子节点的 `task_end`（`event.usage`）一起提交。冷重放拒绝增量重复、中断前已提交普通用量、非中断终态附带用量、负数、累计溢出及非美元费用。总 token 数须等于输入、输出、缓存读和缓存写之和。推理 token 不另加一次。已知费用按美元的百万分之一记录，累计快照不可直接重复计入。[Claude 用量投影](../../internal/driver/claude/usage.go) · [用量与终态校验](../../internal/core/tree.go)
 
 ACP 的 `usage_update` 是上下文窗口快照，通用程序还可能报告会话累计费用。Core 不写入该 Driver 的逐轮计费 `usage` 事件或终态用量，重放也拒绝这些记录。[ACP 用量处理](../../internal/driver/acp/projection.go) · [用量与终态校验](../../internal/core/tree.go)
+
+`context_usage`、`plan`、`commands` 和 `notification` 通过 `driver.event` 保存。上下文只属于有效根调用，记录轮次、绑定序号与事件时间，窗口读数独立于账单。每条只能含与类型对应的快照，不与正文、工具或用量混用。Core 在提交和冷重放时核对能力、字段、列表和文本上限。实时任务树按任务与类型更新，历史对话不把它们当作回答。[事件约束](../../internal/driver/snapshots.go) · [事件校验](../../internal/core/tree.go)
 
 新格式的子任务 `driver.event` 以 `admission_seq` 绑定本次 `task.admitted`，同一节点续接后使用新的序号。`task_start` 保存实际启动时的 `selection` 和 `rules`，`rules.applied.start_seq` 指向该条 `task_start`。`TreeView.TreeState` 投影本轮节点，`ParentTaskID` 对应实际父节点。[树状态投影](../../internal/core/tree.go) · [规则回执校验](../../internal/core/tree_rules.go)
 

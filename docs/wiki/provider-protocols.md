@@ -22,21 +22,25 @@ protocol 推荐使用上表规范名，与 JSON Schema 一致。运行时 protoc
 | Anthropic | `anthropic`、`anthropic-compatible`、`claude` |
 | Gemini | `gemini`、`google`、`google-generative-ai` |
 
-这里的 Gemini 是 Native 通过 HTTP 调用的 Gemini API。[Gemini CLI 的 ACP 预设](configuration.md#通用-acp-程序)使用自行安装的程序和该程序的登录。也可以单独配置 [Antigravity CLI](configuration.md#antigravity-cli-实例)（`driver: "antigravity"`）。它通过本机官方程序处理普通文本对话，选模时可通过 `agy` [获取模型与强度](configuration.md#官方-cli-版本检查)，也可使用已保存的引用、离线建议或手填名称。
+这里的 Gemini 是 Native 通过 HTTP 调用的 Gemini API。[Gemini CLI 的 ACP 预设](configuration.md#通用-acp-程序)使用自行安装的程序和该程序的登录。也可以单独配置 [Antigravity CLI](configuration.md#antigravity-cli-实例)（`driver: "antigravity"`）。它通过本机官方程序处理普通文本对话，选模时可通过 `agy` [获取模型与强度](configuration.md#官方-cli-版本检查)，也可使用已保存的引用、离线建议或手填名称。 桌面“官方 Agent”分组中的 Gemini CLI (ACP) 只提供 `--acp` 参数预设，按 `local-command` 核对程序与参数。它不获得内置程序的版本验证、账户查询或安装更新权限。
 
 ## 图片与短视频
 
-Native 按[所选模型的开关](configuration.md#http-provider)和实际协议处理媒体。Anthropic Messages、Codex、Claude、ACP 和 Antigravity CLI 不直接接收这些媒体输入。Codex 和 Claude Code 可在普通根轮借已注册的宿主工具请求专用 Native 模型绘图。上传只在 Core 暂存。执行时适配器按本次授权取回并校验原件，流式和非流式调用使用相同的输入映射。
+普通轮次可按顺序发送一组非空的 PNG、JPEG 或 WebP，或一段短视频。上传只在 Core 暂存。后端按本次授权取回并校验原件。Native 使用[所选模型的开关](configuration.md#http-provider)，流式和非流式使用相同的输入映射。表中的请求限额按实际编码后的整条消息或请求计算，包括文字、Base64 和随请求回放的历史。各项上限不能直接相乘。
 
-| 协议 | 模型开关 | 请求内容 |
-| --- | --- | --- |
-| `openai-chat` | `imageInput` | 用户消息先放可选 `text`，再放 `image_url.url` |
-| `openai-responses` | `imageInput`、`imageOutput` | 输入为可选 `input_text` 后接 `input_image.image_url`。绘图请求使用 `image_generation` |
-| `gemini-generate-content` | `videoInput` | 可选文字后接 `inlineData`，含 `mimeType` 和原视频的标准 Base64。`videoMetadata` 指定 `fps=1`，`endOffset` 取核验时长 |
+| 后端 | 每轮图片数 × 单张上限 | 含图请求上限 | 图片编码 |
+| --- | --- | --- | --- |
+| `openai-chat` | 64 × 10 MiB | 50 MiB | 可选 `text` 后接 `image_url.url` 数据 URL |
+| `openai-responses` | 64 × 10 MiB | 50 MiB | 可选 `input_text` 后接 `input_image.image_url` 数据 URL |
+| `anthropic-messages` | 64 × 5 MiB | 32 MiB | `image.source`，含 `type=base64`、`media_type` 和 `data` |
+| `gemini-generate-content` | 64 × 10 MiB | 20 MiB | `inlineData`，含 `mimeType` 和 Base64 `data` |
+| Codex | 16 × 10 MiB | 本地文件引用 | `localImage` 使用本轮私有临时副本，结束时清理 |
+| Claude Code | 16 × 5 MiB | 20 MiB | `stream-json` 用户消息中的 Base64 图片块，计入行尾 |
+| ACP | 64 × 10 MiB | 32 MiB | `session/prompt` 图片块，须在握手中声明 `promptCapabilities.image` |
 
-**识图。** `image/png`、`image/jpeg`、`image/webp` 单张最多 512 KiB。Core 核对 MIME 和文件头魔数，不解码像素。两种 OpenAI 协议仅在编码请求时构造 `data:<mime>;base64,…`。服务拒图时不会去图重试。[图片校验](../../pkg/providerapi/media.go) · [图片编码](../../internal/providers/internal/providerhttp/image.go)
+**识图**。四种 Native 协议均须显式启用 `imageInput`。Core 核对 MIME 和文件头魔数，不解码像素。程序后端只获得本轮授权的图片，ACP 的[桌面选图上限](installation.md#发送图片)还取决于检查结果。Antigravity Headless 只收文字。服务拒图时不会去图重试。[图片校验](../../pkg/providerapi/media.go) · [协议上限](../../internal/providerconfig/media.go) · [图片编码](../../internal/providers/internal/providerhttp/image.go)
 
-**绘图请求**。普通对话保留聊天协议和工具循环。主模型可按需调用 [`generate_image`](tools.md#按需绘图)。Core 最多发起一次独立绘图请求，只发送绘图指令以及通过 `use_attachment=true` 明确选用的本轮用户图，不自动携带整段历史、规则包或工具记录。绘图服务可能另行计费。专用 `models.image` 优先，只有未设置时才允许符合相同条件的会话模型自绘。专用目标不可用或请求失败均不会换模型。工作流单独由行星的图片输出端口触发。
+**绘图请求**。普通对话保留聊天协议和工具循环。主模型可按需调用 [`generate_image`](tools.md#按需绘图)。Core 最多发起一次独立绘图请求，只发送绘图指令以及通过 `use_attachment=true` 明确选用的本轮用户图（本轮须恰有一张），不自动携带整段历史、规则包或工具记录。绘图服务可能另行计费。专用 `models.image` 优先，只有未设置时才允许符合相同条件的会话模型自绘。专用目标不可用或请求失败均不会换模型。工作流单独由行星的图片输出端口触发。
 
 绘图目标必须是启用 `imageOutput` 的 Native `openai-responses` 模型。独立绘图请求使用 `store=false`，只提供 `image_generation` 工具并强制选用它，指定 `action=generate` 和 `output_format=webp`。`Stream` 和 `Complete` 均只发一次非流式请求。顶层状态须为 `completed`，且恰有一个 `completed` 的 `image_generation_call`。严格解码 `result` 并核对格式及 WebP 魔数，成图仍限 512 KiB。拒绝、截断、部分图或多图均不发布。适配器返回随附文字和用量，普通绘图工具只反馈状态，图片单独交给 Core，绘图响应不写入 `Replay`。普通 Responses 调用和原生压缩会拒绝意外的图像块。[绘图响应](../../internal/providers/openairesponses/generation.go) · [输出校验](../../internal/providers/openairesponses/image.go)
 
@@ -54,11 +58,11 @@ Engine 启动时创建主模型适配器，其余按需创建并复用。`starsc
 
 ## 实例探测与模型发现
 
-在 Windows 桌面端点“设置”，[打开已保存的实例](configuration.md#检查实例与发现模型)。“本机检查”和“联网检查（列表首页）”分别对应本地和远端探测。“联网发现模型”单独查询候选，选择后须在模型编辑器另行保存。CLI 和 TUI 不请求这些检查，[`starscode models refresh`](usage.md#模型列表与刷新) 只刷新公共限额缓存。
+在 Windows 桌面端点“设置 → 提供方”，[打开已保存的实例](configuration.md#检查实例与发现模型)。“本机检查”和“联网检查（列表首页）”分别对应本地和远端探测。“联网发现模型”单独查询候选，选择后须在模型编辑器另行保存。CLI 和 TUI 不请求这些检查，[`starscode models refresh`](usage.md#模型列表与刷新) 只刷新公共限额缓存。
 
 ### 保存前查询预置模型
 
-首次设置或新建实例时，选定下表中的预置并提供密钥后，桌面端可通过持久 Core 的 IPC 1.7 可选能力 `preset_models_discover` 自动查询一次账号模型列表。查询无需已有配置或主模型。自定义地址不走这条命令。已保存的实例仍用 `provider_models_discover`，有管理权限时须带上保存版本。
+首次设置或新建实例时，选定下表中的预置并提供密钥后，点“获取账号模型”，桌面端才通过持久 Core 的 IPC 1.7 可选能力 `preset_models_discover` 查询一次账号模型列表。查询无需已有配置或主模型。自定义地址不走这条命令。已保存的实例仍用 `provider_models_discover`，有管理权限时须带上保存版本。
 
 | `preset_id` | 保存时的 `protocol` | 固定的 `options.baseURL` |
 | --- | --- | --- |
@@ -77,7 +81,8 @@ Engine 启动时创建主模型适配器，其余按需创建并复用。`starsc
 `provider_probe` 默认 `scope=local`，分别报告 `config`、`executable`、`network` 和 `auth`。每项都含 `state`（`ok`、`failed`、`unknown` 或 `unsupported`）和 `checked_at`，可另带原因码 `reason`。未执行的检查时间为 `null`。
 
 - HTTP 实例在本地校验已保存的地址、请求头及凭据引用。`executable` 为 `unsupported`，未联网时 `network` 和 `auth` 为 `unknown`。凭据引用无法解析时，`config` 为 `failed`，原因是 `credential_unavailable`，不发送请求。
-- `provider_probe` 对本机程序只检查声明和程序位置。即使指定 `scope=remote`，网络和认证仍为 `unsupported`，不启动程序或验证登录。程序位置检查不判断[官方 CLI 版本](configuration.md#官方-cli-版本检查)。另行点[“检查程序”](configuration.md#通用-acp-程序)会启动通用 ACP 实例。
+- `provider_probe` 对本机程序只检查声明和程序位置。即使指定 `scope=remote`，网络和认证仍为 `unsupported`，不启动程序或验证登录。程序位置检查不判断[官方 CLI 版本](configuration.md#官方-cli-版本检查)。另行点[“检查程序”](configuration.md#通用-acp-程序)会启动通用 ACP 实例。 `acp_inspect` 以协议版本 1 握手，优先使用已声明的 `session/options`，否则创建空会话，并在支持时调用 `session/close`。检查不发提示词、不注册宿主任务，也不会代为登录。[检查报告](architecture.md#实例检查与元数据刷新)
+- 版本对照、[只读账户和安装更新](configuration.md#官方-cli-版本检查)各走独立命令。账户查询按实例与修订读取 Codex 或 Claude Code 的脱敏摘要。更新按共享安装聚合，确认仅引用预览计划。以上操作都不接受任意 HTTP 地址或临时程序参数。`usage_access` 本身不会访问服务。
 
 对 HTTP 实例，`scope=remote` 只读取模型列表首页，`provider_models_discover` 则按协议读取候选。两者都只用 GET 查询列表，不调用推理接口。请求沿用该实例的 `baseURL`、认证和合法覆盖头，保留基路径，末段已有对应的 `v1` 或 `v1beta` 时只拼一次。基址不得含用户信息、查询串或片段。禁止覆盖请求目标或方法，也禁止代理认证头。忽略 `completionPath`，不跟随重定向、`Link` 或响应中的下一页 URL。
 
@@ -145,7 +150,15 @@ StarsCode 按[本轮语言](skills.md#自带提示词的语言)生成交接消�
 
 ## 原始状态、压缩与错误
 
+[结构化失败](../../pkg/providerapi/failure.go)用固定的类别、来源、阶段和错误码区分配置、凭据、程序、认证、网络、HTTP 和协议问题。网络错误来自请求链路可确认的证据，不能从单个状态码推断具体账户或代理故障。可选的 HTTP、RPC、进程退出码及等待时间供定位使用，不透传认证头、响应正文或原始进程输出。`retryable` 仅供显示，重试与候选切换仍遵守下文限制。
+
 统一消息分别保存正文、可展示思考、工具调用和协议原始回传块。普通 Responses 回复保留 reasoning 的 encrypted_content 与完整 output。Anthropic 保留 thinking、redacted_thinking 和 signature。Gemini 保留通过媒体检查的原始非空对象 part，包括 thoughtSignature 和未映射的扩展字段。Chat 保留兼容服务的 reasoning_content。回传要求 provider、协议和实际模型均匹配。无正文和工具调用的历史 assistant 记录只有当前模型可回放时才发送。Anthropic 只含空文本块的旧记录也会跳过。Gemini 按用量字段更新 token 计数，尾帧中省略的字段沿用前值。
+
+OpenAI Chat Completions 流式请求带 `stream_options.include_usage=true`。服务在打开事件流前明确拒绝这个参数且允许安全重发时，可去掉该参数再发一次。它与响应格式降级共用一次机会。单次请求、视频请求或带绘图写入回调的请求不做此降级。[流式请求](../../internal/providers/openai/provider.go) · [分模型统计](architecture.md#模型用量查询)
+
+用量中保留后端实际报告的字段，区分缺失与零值。缓存读写、推理和费用口径依后端而定。Claude Code 的 SDK 模型明细与总费用是快照，续接时只有能核对上次金额且累计值未回退，才可计算费用差额。上下文窗口、限流通知、账户配额和 ACP 会话累计费用均不计作单轮 token 或费用增量。[Claude 用量](../../internal/driver/claude/usage.go) · [协议用量](../../internal/providers/internal/providerhttp/usage.go)
+
+Codex 驱动可合并限额更新，Claude Code 在限流拒绝时仅投影不含窗口、比例或重置时间细节的通用提醒。Antigravity 的配额读取与普通对话分开。桌面保存用量访问授权不会自动查询账户配额，读取由[官方配额页与状态卡](installation.md#用量与配额)按需触发。[Codex 限额](../../internal/driver/codex/rate_limits.go) · [Claude 限流](../../internal/driver/claude/rate_limit.go) · [Antigravity 配额](../../internal/driver/antigravity/usage.go)
 
 Responses 使用 `store=false`。模型项显式设 `nativeCompaction=true` 且待回放窗口不含媒体时，按原调用顺序配对工具结果后请求对应的 `/responses/compact`。返回的 `output` 须为非空数组，每项须为含精确键名 `type` 的对象，类型值须为非空白字符串。任一元素无效都会使整窗返回协议错误。合法窗口保留未知类型、扩展字段、密文和原顺序，可用于同 provider、协议和实际模型的下一次请求。
 
