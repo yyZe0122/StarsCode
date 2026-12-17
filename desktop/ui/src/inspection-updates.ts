@@ -1,4 +1,5 @@
 import { t, locale } from "./i18n";
+import { failureSlot } from "./failure";
 import { model_metadata_refresh, official_cli_check } from "./bridge";
 import { officialProducts } from "./model-presets";
 import { element } from "./turn";
@@ -87,7 +88,7 @@ function cacheResult(report: ModelMetadataRefreshReport) {
   return list;
 }
 
-function versionResult(report: OfficialCLICheckReport) {
+export function versionResult(report: OfficialCLICheckReport) {
   const { product, local, verified_version, compatibility, upstream, update_available } = report;
   const products = { ...officialProducts, acp: "ACP", "": t("不支持此实例", "Unsupported instance") };
   const states = {
@@ -128,7 +129,8 @@ function versionResult(report: OfficialCLICheckReport) {
   row(t("StarsCode 已验证", "Verified by StarsCode"), verified_version || t("无", "None"));
   row(t("兼容性", "Compatibility"), compatibilityText[compatibility]);
   const release = upstream.state === "available" ? upstream.version : releases[upstream.state];
-  const reason = upstream.reason && messages.get(upstream.reason);
+  const unknown429 = report.failure?.category === "unclassified" && report.failure.code === "http_unknown" && report.failure.http_status === 429;
+  const reason = upstream.reason && !(unknown429 && upstream.reason === "rate_limited") && messages.get(upstream.reason);
   row(t("上游版本", "Upstream version"), reason ? release + " · " + reason : release);
   if (upstream.checked_at !== null) row(t("查询时间", "Checked at"), localTime(upstream.checked_at));
   row(t("版本比较", "Comparison"), update_available === null ? t("无法比较", "Can’t compare")
@@ -159,6 +161,7 @@ function createPanel({ ack, current }: Options, target?: Target): Panel {
   actions.setAttribute("role", "group");
   actions.setAttribute("aria-label", heading.textContent);
   const status = element("p", "", "setup-hint");
+  const problem = failureSlot("diagnostics");
   status.setAttribute("role", "status");
   const result = element("div");
   let pending: AbortController | undefined;
@@ -195,6 +198,7 @@ function createPanel({ ack, current }: Options, target?: Target): Panel {
     const call = { ack, current: () => pending === controller && live(), signal: controller.signal };
     const name = trigger.textContent;
     if (!upstream) result.replaceChildren();
+    problem.show();
     status.classList.remove("warning");
     status.textContent = (locale === "zh-CN" ? `正在${name}…` : `${name}…`);
     cancel.hidden = false;
@@ -215,6 +219,7 @@ function createPanel({ ack, current }: Options, target?: Target): Panel {
         status.classList.toggle("warning", failed);
         status.textContent = failed ? t("上游查询失败，已保留本机检查结果。", "Upstream query failed. Local results retained.") : name;
         result.replaceChildren(versionResult(report));
+        problem.show(report.failure);
         target?.version?.(report);
       }
     } catch (error) {
@@ -234,6 +239,7 @@ function createPanel({ ack, current }: Options, target?: Target): Panel {
         target?.version?.();
       }
       status.classList.add("warning");
+      problem.show(failure?.failure);
       const message = unresolved ? unconfirmed : name + " · " + (messages.get(code) ?? t("未能取得检查结果。", "Couldn’t get the check results."));
       status.textContent = message + (request ? t("\n本机请求 ID  ", "\nLocal request ID  ") + request : "")
         + (result.childElementCount ? t("\n以下为上一次的检查结果。", "\nPrevious results are shown below.") : "");
@@ -254,7 +260,7 @@ function createPanel({ ack, current }: Options, target?: Target): Panel {
     root.append(element("p", t("请刷新设置并重新选择已保存的实例。",
       "Refresh settings and select a saved instance again."), "setup-hint"));
   } else {
-    root.append(element("p", hint, "setup-hint"), actions, status, result);
+    root.append(element("p", hint, "setup-hint"), actions, status, problem.host, result);
   }
   return {
     element: root,

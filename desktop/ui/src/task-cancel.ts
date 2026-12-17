@@ -1,4 +1,5 @@
 import { t } from "./i18n";
+import { failureCapsule } from "./failure";
 import { cancel_task, root_view, type WriteGuard } from "./bridge";
 import type { ProjectedRoot } from "./projection";
 import type { ThreadSession } from "./session";
@@ -49,7 +50,7 @@ export function createTaskCancel(session: ThreadSession): () => void {
   const tasks = document.getElementById("tasks")!;
   const notices = document.getElementById("interaction-receipts")!;
   const tree = document.querySelector<HTMLDetailsElement>("#task-card")!;
-  const card = element("section", "", "task-cancel-card");
+  const card = element("dialog", "", "task-cancel-card");
   const title = element("h2", t("取消这次子任务？", "Cancel this subtask call?"));
   title.id = "task-cancel-title";
   card.setAttribute("aria-labelledby", title.id);
@@ -61,14 +62,14 @@ export function createTaskCancel(session: ThreadSession): () => void {
   const status = element("p");
   status.setAttribute("role", "status");
   const keep = element("button", t("返回任务树", "Back to task tree"));
-  const confirm = element("button", t("确认取消本次调用", "Cancel this call"));
+  const confirm = element("button", t("确认取消本次调用", "Cancel this call"), "danger");
   const actions = element("div", "", "line");
   actions.append(keep, confirm);
   scope.append(element("p", t("轮次 ID", "Turn ID")), run, element("p", t("任务路径", "Task path")), path, status,
     element("p", t("只取消本次调用及其所有活动后代。父任务和兄弟分支继续运行。",
       "Cancels this call and all its active descendants. The parent and sibling branches keep running.")));
   card.append(title, scope, actions);
-  let origin: HTMLButtonElement;
+  keep.autofocus = true;
 
   const requests = new Map<string, Receipt>();
   let choice: { current: () => boolean; guard: WriteGuard; params?: CancelTaskParams } | undefined;
@@ -80,13 +81,16 @@ export function createTaskCancel(session: ThreadSession): () => void {
   }
 
   function close() {
+    const focused = card.contains(document.activeElement);
     choice = undefined;
-    if (card.contains(document.activeElement)) (origin.isConnected ? origin : tree.querySelector("summary")!).focus({ preventScroll: true });
+    card.close();
     card.remove();
+    if (focused && document.activeElement === document.body) {
+      (tree.open ? tree.querySelector("summary")! : document.getElementById("activity-trigger")!).focus({ preventScroll: true });
+    }
   }
   keep.onclick = close;
-  card.onkeydown = event => {
-    if (event.key !== "Escape" || event.isComposing || event.keyCode === 229) return;
+  card.oncancel = event => {
     event.preventDefault();
     close();
   };
@@ -99,7 +103,7 @@ export function createTaskCancel(session: ThreadSession): () => void {
     const { connection, generation, workspace, root } = session;
     if (connection.status !== "connected" || !root || !ready() || !tree.open) return;
     close();
-    origin = button;
+    if (!button.isConnected) return;
     const route = pathTo(root, task_id);
     if (!route) return;
     const { tree_id, run_id, head_seq, start_seq } = root;
@@ -113,15 +117,14 @@ export function createTaskCancel(session: ThreadSession): () => void {
       && session.connection === connection && session.generation === generation && session.workspace === workspace
       && session.root?.tree_id === tree_id && session.root.run_id === run_id
       && session.admission.get(task_id) === known && pathTo(session.root, task_id) === route;
-    const current = (): boolean => choice?.current === current && tree.open && card.isConnected && sameCall();
+    const current = (): boolean => choice?.current === current && tree.open && card.open && card.isConnected && sameCall();
     choice = { current, guard: { ack: connection.negotiated, current: sameCall } };
     run.textContent = run_id;
     path.textContent = route;
     status.textContent = t("正在核实本次调用…", "Checking this call…");
     confirm.disabled = true;
-    button.closest(".task")!.after(card);
-    keep.focus({ preventScroll: true });
-    card.scrollIntoView({ block: "nearest" });
+    document.body.append(card);
+    card.showModal();
 
     let admission_seq = known;
     if (!known) {
@@ -167,6 +170,7 @@ export function createTaskCancel(session: ThreadSession): () => void {
     detail.append(element("summary", t(`子任务 #${admission_seq}`, `Subtask #${admission_seq}`)), t("轮次 ID", "Turn ID"), element("code", run_id),
       t("任务 ID", "Task ID"), element("code", task_id));
     note.append(detail, result);
+    if (error?.failure) note.append(failureCapsule(error.failure));
     const id = error?.request_id;
     if (typeof id === "string" && /^[A-Za-z0-9_.:-]{1,64}$/.test(id)) note.append(t("请求 ID", "Request ID"), element("code", id));
     const progress = element("p");
@@ -289,7 +293,7 @@ export function createTaskCancel(session: ThreadSession): () => void {
         return;
       }
       if (!button) {
-        button = element("button", "", "quiet task-cancel-open");
+        button = element("button", "", "danger-outline task-cancel-open");
         button.onclick = () => void choose(id, button!);
         row.append(button);
       }

@@ -3,7 +3,11 @@ import { languageKey, languagePreference, t } from "./i18n";
 import "./appearance.css";
 
 const key = "starscode.appearance";
-const themes = { system: t("跟随系统", "System"), light: t("浅色", "Light"), dark: t("深色", "Dark") };
+export const palettes = {
+  obsidian: ["dark", "曜石黑", "Obsidian"], midnight: ["dark", "深蓝夜", "Midnight"], "warm-dark": ["dark", "暖炭棕", "Warm Dark"],
+  paper: ["light", "素纸白", "Paper"], "warm-light": ["light", "暖象牙", "Warm Light"], mist: ["light", "青岚灰", "Mist"],
+} as const;
+export type Theme = keyof typeof palettes | "system";
 const uiFonts = {
   system: t("系统默认", "System default"), segoe: "Segoe UI", yahei: "Microsoft YaHei UI", deng: "DengXian",
   noto: "Noto Sans SC", source: "Source Han Sans SC", inter: "Inter",
@@ -14,7 +18,7 @@ const codeFonts = {
 };
 const sizes = [14, 15, 16, 17, 18, 19, 20];
 const spacing = [1.4, 1.5, 1.6, 1.7, 1.8, 1.9, 2];
-const defaults = { theme: "system", ui: "system", code: "system", size: 16, line: 1.7 } as const;
+const defaults = { theme: "obsidian", ui: "system", code: "system", size: 16, line: 1.7 } as const;
 
 function choice<T extends Record<string, string>>(options: T, value: unknown): keyof T & string {
   return typeof value === "string" && Object.hasOwn(options, value) ? value : "system";
@@ -23,7 +27,8 @@ function choice<T extends Record<string, string>>(options: T, value: unknown): k
 function preferences(data: unknown) {
   const source = data && typeof data === "object" ? data as Record<string, unknown> : {};
   return {
-    theme: choice(themes, source.theme),
+    theme: (source.theme === "system" || typeof source.theme === "string" && Object.hasOwn(palettes, source.theme)
+      ? source.theme : source.theme === "light" ? "paper" : defaults.theme) as Theme,
     ui: choice(uiFonts, source.ui),
     code: choice(codeFonts, source.code),
     size: sizes.find(n => n === source.size) ?? defaults.size,
@@ -31,7 +36,7 @@ function preferences(data: unknown) {
   };
 }
 
-export function createAppearance(page: HTMLElement) {
+export function createAppearance(page: HTMLElement, saved: (error?: string) => void) {
   const root = document.documentElement;
   const system = matchMedia("(prefers-color-scheme: dark)");
   const status = element("p");
@@ -44,7 +49,9 @@ export function createAppearance(page: HTMLElement) {
   }
 
   function applyTheme() {
-    root.dataset.theme = value.theme === "system" ? (system.matches ? "dark" : "light") : value.theme;
+    const palette = value.theme === "system" ? (system.matches ? "obsidian" : "paper") : value.theme;
+    root.dataset.palette = palette;
+    root.dataset.theme = palettes[palette][0];
   }
   function apply() {
     applyTheme();
@@ -58,21 +65,38 @@ export function createAppearance(page: HTMLElement) {
   apply();
   system.addEventListener("change", applyTheme);
 
-  const group = element("fieldset");
-  group.append(element("legend", t("主题", "Theme")));
-  for (const [id, text] of Object.entries(themes)) {
-    const label = element("label");
-    const radio = element("input");
-    radio.type = "radio";
-    radio.name = "theme";
-    radio.value = id;
-    radio.checked = value.theme === id;
-    const preview = element("span", "", "theme-preview");
-    preview.dataset.theme = id;
-    preview.append(element("i"), element("i"));
-    label.append(radio, preview, text);
-    group.append(label);
+  const group = element("div", "", "palette-groups");
+  const radios = new Map<Theme, HTMLInputElement>();
+  function radio(id: Theme) {
+    const input = element("input");
+    input.type = "radio";
+    input.name = "theme";
+    input.value = id;
+    input.checked = value.theme === id;
+    radios.set(id, input);
+    return input;
   }
+  const auto = element("label", "", "system-theme");
+  auto.append(radio("system"), t("跟随系统", "Follow system"), element("small", "Obsidian / Paper"));
+  group.append(auto);
+  for (const mode of ["dark", "light"]) {
+    const options = element("fieldset");
+    options.append(element("legend", mode === "dark" ? t("深色", "Dark") : t("浅色", "Light")));
+    for (const id of Object.keys(palettes) as (keyof typeof palettes)[]) {
+      const [theme, zh, en] = palettes[id];
+      if (theme !== mode) continue;
+      const label = element("label");
+      const preview = element("span", "", "theme-preview");
+      preview.dataset.palette = id;
+      preview.append(element("i"), element("i"), element("i"));
+      const name = element("span", t(zh, en));
+      name.append(element("small", t(en, zh)));
+      label.append(radio(id), preview, name);
+      options.append(label);
+    }
+    group.append(options);
+  }
+  page.append(group);
   function select(label: string, entries: Record<string, string>, selected: string | number, parent: HTMLElement = fonts) {
     const field = element("label", label, "appearance-field");
     const menu = element("select");
@@ -102,7 +126,7 @@ export function createAppearance(page: HTMLElement) {
   sample.append(element("strong", "StarsCode"), element("p", t("在这里预览对话文字和代码。", "Preview chat text and code here.")),
     element("code", 'const project = "StarsCode"'));
   const reset = element("button", t("恢复默认外观", "Reset appearance"), "quiet");
-  page.append(languageStatus, group, element("h3", t("字体与排版", "Typography")), fonts,
+  page.append(languageStatus, element("h3", t("字体与排版", "Typography")), fonts,
     element("p", t("仅使用本机已安装的字体，缺少时使用系统默认字体。",
       "Only installed fonts are used. Missing fonts fall back to the system default.")), sample, reset, status);
 
@@ -110,9 +134,11 @@ export function createAppearance(page: HTMLElement) {
     apply();
     try {
       localStorage.setItem(key, JSON.stringify(value));
-      status.textContent = t("外观已保存到本机。", "Appearance saved on this device.");
+      status.textContent = "";
+      saved();
     } catch {
       status.textContent = t("本机存储不可用，外观仅在本次打开时生效。", "Storage unavailable. Appearance changes apply only to this window.");
+      saved(status.textContent);
     }
   }
   page.onchange = event => {
@@ -122,10 +148,12 @@ export function createAppearance(page: HTMLElement) {
       try {
         localStorage.setItem(languageKey, selected);
         savedLanguage = selected;
+        saved();
         languageStatus.textContent = t("语言偏好已保存。", "Language saved. ") + reminder;
       } catch {
         language.value = savedLanguage;
         languageStatus.textContent = t("本机存储不可用，语言偏好未保存。", "Storage unavailable. Language preference was not saved.");
+        saved(languageStatus.textContent);
       }
       return;
     }
@@ -135,10 +163,15 @@ export function createAppearance(page: HTMLElement) {
   };
   reset.onclick = () => {
     value = preferences(defaults);
-    group.querySelector<HTMLInputElement>('input[value="system"]')!.checked = true;
+    radios.get(defaults.theme)!.checked = true;
     ui.value = code.value = "system";
     size.value = String(value.size);
     line.value = String(value.line);
+    save();
+  };
+  return (theme: Theme) => {
+    radios.get(theme)!.checked = true;
+    value.theme = theme;
     save();
   };
 }

@@ -1,5 +1,6 @@
 import { compareBusinessIds } from "./business-id";
 import { t, locale } from "./i18n";
+import { failureCapsule, failureOf } from "./failure";
 import { profile_get, profile_preflight, profiles_list } from "./bridge";
 import type { ProfileDraft } from "./profile-editor";
 import { openProfileManagement, type ProfileAction } from "./profile-management";
@@ -293,6 +294,7 @@ export function profileReport(result: ProfilePreflightResult, profile: ProfileV1
     element("p", (locale === "zh-CN"
       ? `${reasons[result.reason]}（${result.reason}）`
       : `${reasons[result.reason]} (${result.reason})`)));
+  if (result.failure) report.append(failureCapsule(result.failure));
   const selected = result.selection;
   const values: [string, string][] = [[t("权限上限", "Permission limits"), effects(result.permission_ceiling)]];
   if (selected) {
@@ -337,6 +339,8 @@ function preview(row: ProfileSummary, reader: ReturnType<typeof createProfileRea
     } catch (error) {
       if (!reader.current()) return;
       output.replaceChildren(element("p", profileProblem(error), "profile-error"));
+      const failure = failureOf(error);
+      if (failure) output.append(failureCapsule(failure));
       const code = (error as BridgeError)?.code;
       if (code === "profile_conflict" || code === "not_found") {
         check.textContent = t("刷新目录", "Refresh catalog");
@@ -628,7 +632,7 @@ export function createProfiles(session: ThreadSession, watchProfile: WatchProfil
     const bar = element("div", "", "line profile-actions");
     if (!canManage()) return bar;
     function add(action: ProfileAction, text: string) {
-      const button = element("button", text);
+      const button = element("button", text, action === "delete" ? "danger-outline" : "");
       button.disabled = !!management;
       button.onclick = () => manage(action, button, item);
       bar.append(button);

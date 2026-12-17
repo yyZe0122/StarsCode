@@ -1,9 +1,10 @@
 import { t, locale } from "./i18n";
+import { failureCapsule, failureSlot } from "./failure";
 import { workflow_get, workflow_preflight, workflow_start, type WriteGuard } from "./bridge";
-import { createMediaPicker, mediaFailure, mediaProblem, stageMedia, uncertainWrites as uncertain, type MediaDraft } from "./media-input";
+import { createMediaPicker, mediaFailure, mediaProblem, stageMedia, type MediaDraft } from "./media-input";
 import type { ThreadSession } from "./session";
 import { supportsVideoInput, videoMime } from "./types";
-import { automaticStarHint, element, modelHint } from "./turn";
+import { automaticStarHint, element, modelHint, uncertainWrites as uncertain } from "./turn";
 import type { BridgeError, WorkflowGetResult, Negotiated, RequestId, StartTurnResult, WorkflowPreflightResult, WorkflowRef, WorkflowStartParams, WorkflowV1 } from "./types";
 import { diagnosticText, missingTaskSummaries, workflowProblem, workflowReport } from "./workflow-diagnostics";
 import { createWorkflowModelPicker } from "./workflow-model-picker";
@@ -220,6 +221,7 @@ export function createWorkflowStart(session: ThreadSession, openTree: (id: strin
         const failure = draft.failure;
         const warning = message(draft);
         if (warning) section.append(element("p", warning, "workflow-start-warning"));
+        if (failure?.failure) section.append(failureCapsule(failure.failure));
         if (failure && uncertain.has(failure.code)) {
           const confirm = element("button", t("已核实原项目或其他端，解除启动锁定", "I checked the original project or another client · Unlock launch"));
           confirm.onclick = () => {
@@ -286,6 +288,7 @@ export function createWorkflowStart(session: ThreadSession, openTree: (id: strin
       && ack.capabilities.includes("workflows_run") && ack.capabilities.includes("workflows_read")
       && draft.edit === edit && draft.input === input && draft.mainModel === mainModel && draft.attachment === attachment;
     if (!sameWorkspace(workspace, draft.workspace) || locked(draft) || !confirmed() || inputProblem(input) || !!seed !== !!attachment) return false;
+    if (attachment && mediaProblem(attachment, ack, seed?.modality)) return false;
     const params: WorkflowStartParams = { workspace, workflow_ref: ref, input };
     if (mainModel) params.main_model = mainModel.model;
     draft.pending = true;
@@ -463,6 +466,7 @@ export function createWorkflowStart(session: ThreadSession, openTree: (id: strin
     label.append(input);
     const bar = element("div", "", "line");
     const feedback = element("p");
+    const launchFailure = failureSlot();
     feedback.setAttribute("role", "status");
     feedback.tabIndex = 0;
     const send = element("button", t("新建并运行", "Create and run"), "primary");
@@ -486,47 +490,51 @@ export function createWorkflowStart(session: ThreadSession, openTree: (id: strin
       changed(draft);
     }
     const attachments = createMediaPicker(() => {
-      if (!current() || !seed || !ack.capabilities.includes("media_attachments")
+      if (!current() || !seed || locked(draft) || completed || !ack.capabilities.includes("media_attachments")
           || seed.modality === "video" && !supportsVideoInput(ack)) return;
       const edit = draft.edit;
-      return file => {
-        if (!current() || edit !== draft.edit) return;
-        draft.attachment = { file, instance: ack.instance_id };
-        editSeed();
-        input.focus();
+      const port = seed;
+      return {
+        ack,
+        current: () => current() && !locked(draft) && !completed
+          && sameRef(ref, draft.ref) && port.port === seed?.port && port.modality === seed.modality,
+        unchanged: () => edit === draft.edit,
       };
-    }, () => {
-      if (!current()) return;
-      delete draft.attachment;
+    }, items => {
+      if (!current() || locked(draft) || completed) return;
+      if (items.length === 1) draft.attachment = items[0];
+      else if (!items.length) delete draft.attachment;
+      else return;
       editSeed();
-    }, input);
+    }, input, render);
     bar.append(attachments.pick, feedback, recheck, send);
-    footer.append(label, modelRow, attachments.row, bar);
+    footer.append(label, modelRow, attachments.row, bar, launchFailure.host);
     dialog.append(footer);
     let ready = false;
     let note = "";
     function render() {
       if (input.value !== draft.input) input.value = draft.input;
       const locked = draft.failure && uncertain.has(draft.failure.code);
+      const frozen = draft.pending || !!locked || completed;
       const video = seed?.modality === "video";
       const canUpload = video ? supportsVideoInput(ack) : ack.capabilities.includes("media_attachments");
       attachments.pick.hidden = !seed;
-      attachments.render(draft.attachment, canUpload && !!seed, !!locked, seed?.modality ?? "image");
+      attachments.render(draft.attachment ? [draft.attachment] : [], canUpload && seed ? ack : undefined, frozen, seed?.modality ?? "image");
       const seedProblem = !seed ? "" : !canUpload
         ? video ? t("视频种子需要 media_attachments 和 media_video_input 权限。",
           "Video seeds require media_attachments and media_video_input permissions.") : t("图片种子需要 media_attachments 权限。", "Image seeds require media_attachments permission.")
         : draft.attachment ? mediaProblem(draft.attachment, ack, seed.modality)
         : t("请为恒星端口 ", "For star port ") + seed.port + (video ? t(" 选择 MP4 或 WebM，最多 8 MiB、60 秒。", ", choose an MP4 or WebM video up to 8 MiB and 60 seconds.") : t(" 选择 PNG、JPEG 或 WebP 图片，最多 512 KiB。", ", choose a PNG, JPEG or WebP image up to 512 KiB."));
-      const frozen = draft.pending || !!locked || completed;
       model?.setBusy(frozen);
       recheck.disabled = !available || checking || frozen;
       const modelProblem = draft.mainModel !== undefined && model && !model.valid() ? t("本次主模型不可用，请重新核对或清除本次指定。",
         "The primary model for this run is unavailable. Check again or clear your selection.") : "";
       const problem = modelProblem || seedProblem || inputProblem(draft.input);
-      send.disabled = !ready || checkedModel !== draft.mainModel || frozen || !!problem;
+      send.disabled = !ready || checkedModel !== draft.mainModel || frozen || attachments.checking || !!problem;
       const status = message(draft);
-      feedback.textContent = locked ? status + t("\n请在对话区的「群星启动待核实」中核实解锁。",
-        "\nUse “Verify workflow launch” in the conversation to check the result and unlock.")
+      launchFailure.show(draft.failure?.failure);
+      feedback.textContent = locked ? status + t("\n请在顶部「通知与回执」中打开「群星启动待核实」核实解锁。",
+        "\nOpen “Verify workflow launch” under “Notifications and receipts” to check the result and unlock.")
         : !draft.pending && seedProblem && status && !status.includes(seedProblem) ? seedProblem + "\n" + status
         : status || note || problem || (ready ? t("确认后将新建群星系统会话。", "Confirm to start a new workflow conversation.") : t("须先核对上方的启动条件。", "Check the launch requirements above first."));
     }
@@ -543,7 +551,7 @@ export function createWorkflowStart(session: ThreadSession, openTree: (id: strin
       void verify();
     };
     async function confirm() {
-      if (!current() || targets.picking || footer.inert || !ready || draft.pending || send.disabled || inputProblem(draft.input)
+      if (!current() || targets.picking || footer.inert || !ready || draft.pending || attachments.checking || send.disabled || inputProblem(draft.input)
           || checkedModel !== draft.mainModel || !model?.valid()) return;
       const attachment = draft.attachment;
       if (!!seed !== !!attachment || (attachment && mediaProblem(attachment, ack, seed?.modality))) return;
@@ -553,8 +561,8 @@ export function createWorkflowStart(session: ThreadSession, openTree: (id: strin
       ready = false;
       completed = await submit(draft, { ack, current: valid }, model.confirmMain, dismiss, checkedReport, requiresImageOutput, seed, render);
       if (completed) {
-        note = t("已启动，新草稿已保留。请在对话区查看「群星草稿与回执」，再次启动须重新打开面板。",
-          "Workflow started. Your new draft was kept. See “Workflow drafts and receipts” in the conversation. Reopen the panel to launch again.");
+        note = t("已启动，新草稿已保留。请在顶部「通知与回执」中查看「群星草稿与回执」，再次启动须重新打开面板。",
+          "Workflow started. Your new draft was kept. See “Workflow drafts and receipts” under “Notifications and receipts”. Reopen the panel to launch again.");
       } else ready = draft.failure?.code === "write_not_submitted" || !!draft.mediaError;
       if (current()) render();
     }
@@ -573,6 +581,7 @@ export function createWorkflowStart(session: ThreadSession, openTree: (id: strin
 
     active = { dialog, draft, current, render };
     dialog.addEventListener("close", () => {
+      attachments.reset();
       model?.close();
       if (active?.dialog === dialog) {
         active = undefined;

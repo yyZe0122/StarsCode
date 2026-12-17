@@ -1,21 +1,33 @@
-#pending { flex: none; min-width: 0; }
+#pending { flex: none; }
 #inspect-pending {
-  width: 100%;
-  justify-content: start;
-  text-align: left;
-  padding: 0.3125rem 0.75rem;
-  font-size: 0.8125rem;
   font-weight: 600;
   background: var(--note);
   color: var(--warn);
-  border: 1px solid transparent;
-  border-radius: 0.625rem;
+  border-color: color-mix(in srgb, var(--warn) 35%, transparent);
 }
-#inspect-pending:hover { border-color: color-mix(in srgb, var(--warn) 35%, transparent); }
-#inspect-pending svg { margin-left: auto; }
-#pending-count { font-weight: 400; font-variant-numeric: tabular-nums; }
-#pending-view { border: 0; background: transparent; font-size: 0.8125rem; }
-#pending-summary { margin: 0 0 0.5rem 0.125rem; color: var(--muted); }
+#inspect-pending:hover { border-color: currentColor; }
+#inspect-pending[aria-expanded="true"] svg { transform: rotate(90deg); }
+#pending-view {
+  position: absolute;
+  bottom: calc(var(--tools-height) + 0.25rem);
+  inset-inline: 0;
+  z-index: 2;
+  max-height: min(52vh, 32rem, 100% - var(--tools-height) - 0.5rem);
+  overflow: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scroll-padding-top: 3rem;
+  padding: 0 0.625rem 0.625rem;
+  color: inherit;
+  background: var(--raised);
+  border: 1px solid var(--edge);
+  border-radius: var(--radius-overlay);
+  box-shadow: var(--shadow-overlay);
+  font-size: 0.8125rem;
+}
+/* An explicit gate jump keeps the workflow subscription alive underneath. */
+#pending-view:focus-within { z-index: 4; }
+#pending-summary { color: var(--muted); margin-left: 0.375rem; }
 #pending-reason {
   padding: 0.375rem 0.875rem;
   color: var(--warn);
@@ -31,8 +43,8 @@
   --wash: var(--tint);
   background: var(--surface);
   border: 1px solid color-mix(in srgb, var(--mark) 23%, var(--line));
-  border-radius: 0.9375rem;
-  box-shadow: 0 0.125rem 0.625rem rgb(0 0 0 / 4%);
+  border-radius: var(--radius-card);
+  box-shadow: var(--shadow-card);
   scroll-margin-block: 0.25rem;
 }
 #items li.approval { --mark: var(--warn); --wash: var(--note); }
@@ -149,29 +161,26 @@
 #items .line button, #items .interaction-body > button, #interaction-receipts button {
   min-height: 2rem;
   padding: 0.3125rem 0.875rem;
-  border-radius: 0.5625rem;
+  border-radius: var(--radius-control);
 }
-#items .interaction-deny { color: var(--error); }
 #items .interaction-diff {
   color: var(--accent);
   font-size: 0.8125rem;
   background: var(--side);
 }
 #items .interaction-diff::after { content: "›"; font-size: 1rem; line-height: 1; }
-#items .interaction-allow { color: var(--ok); border-color: currentColor; font-weight: 600; }
-#items .interaction-allow:enabled:hover { background: color-mix(in srgb, var(--ok) 10%, var(--surface)); }
 #items p[role="status"]:not(:empty) { padding: 0.625rem 1rem; color: var(--warn); }
 #items .interaction-body > button { margin: 0 1rem 0.625rem; max-width: calc(100% - 2rem); }
 #interaction-receipts .interaction-receipt {
-  display: flex;
-  align-items: start;
-  gap: 0.625rem;
-  padding: 0.375rem 0.75rem;
+  display: grid;
+  gap: 0.375rem;
+  white-space: pre-wrap;
+  padding: 0.625rem 0.75rem;
   font-size: 0.8125rem;
   color: var(--warn);
   background: var(--note);
 }
-#interaction-receipts button { position: sticky; top: 0; margin-left: auto; }
+#interaction-receipts button { margin-left: auto; white-space: normal; }
 
 @media (max-height: 680px) {
   #items li > button, #items .line { padding-block: 0.375rem; }

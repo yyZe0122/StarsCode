@@ -187,7 +187,9 @@ export function createQuickConnect(draft: WorkflowDraft, canvas: Canvas, hint: H
         });
         menu.append(option);
       }
-      menu.append(button(t("取消", "Cancel"), () => { if (current()) cancel(true); }));
+      const stop = button(t("取消", "Cancel"), () => { if (current()) cancel(true); });
+      stop.classList.add("quiet");
+      menu.append(stop);
       menu.hidden = false;
       menu.scrollTop = 0;
       schedule();

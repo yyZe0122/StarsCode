@@ -6,10 +6,10 @@
   max-height: min(38rem, 70vh);
   padding: 0.625rem;
   border: 1px solid var(--line);
-  border-radius: 1rem;
+  border-radius: var(--radius-overlay);
   background: var(--surface);
   color: inherit;
-  box-shadow: 0 8px 32px #10101826;
+  box-shadow: var(--shadow-overlay);
   overflow: auto;
 }
 .choice-menu.model-picker {

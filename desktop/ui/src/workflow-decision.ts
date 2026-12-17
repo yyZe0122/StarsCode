@@ -240,5 +240,5 @@ export function decisionEditor(
   function read() {
     return chosen && action.value === chosen && pending.actions.includes(chosen) ? build() : t("请选择操作。", "Choose an action.");
   }
-  return { body, read, verifyModel: (current: () => boolean) => amend?.verifyModel(current) ?? true };
+  return { body, read, terminating: () => action.value === "terminate", verifyModel: (current: () => boolean) => amend?.verifyModel(current) ?? true };
 }

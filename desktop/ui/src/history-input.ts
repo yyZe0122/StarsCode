@@ -98,11 +98,15 @@ export class InputMessages {
       const id = ++request;
       const current = () => request === id && fold.isConnected && fold.open;
       body.textContent = "";
+      delete body.dataset.recorded;
       if (!current()) return;
       body.textContent = t("正在读取…", "Loading…");
       try {
         const full = await readText(target, bytes, current);
-        if (full !== undefined && current()) this.resize(() => { body.textContent = full; });
+        if (full !== undefined && current()) this.resize(() => {
+          body.textContent = full;
+          body.dataset.recorded = "true";
+        });
       } catch {
         if (current()) this.resize(() => { body.textContent = t("用户输入读取失败，请收起后重新展开。",
           "Could not load user input. Collapse and reopen to try again."); });

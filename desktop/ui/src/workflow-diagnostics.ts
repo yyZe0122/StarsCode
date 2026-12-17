@@ -1,4 +1,5 @@
 import { t, locale } from "./i18n";
+import { failureCapsule } from "./failure";
 import { element, modelHint } from "./turn";
 import type {
   BridgeError, WorkflowDiagnostic, WorkflowDiagnosticField, WorkflowDiagnosticReason,
@@ -112,6 +113,7 @@ export function workflowProblem(error: unknown, render?: (d: WorkflowDiagnostic)
   const id = request && /^[0-9a-f]{32}$/.test(request) ? request : "";
   const problem = element("div", [message, code, id].filter(Boolean).join(" · "), "workflow-error");
   problem.setAttribute("role", "alert");
+  if (failure?.failure) problem.append(failureCapsule(failure.failure));
   const diagnostic = failure?.diagnostic;
   if (id && code === "workflow_invalid" && diagnostic) {
     problem.append(render ? render(diagnostic) : element("p", diagnosticText(diagnostic)));
@@ -173,7 +175,7 @@ export function workflowReport(result: WorkflowPreflightResult, graph: WorkflowV
       "Check permissions in Stars and planets → Manage roles. For read-only Native coordination use general + plan + Task. If verification needs Shell, adding Task to a read-only star is insufficient. The explore role stays read-only. Choose a general + agent star with Task and Shell. The star can also run shell commands."), "workflow-impact"));
   }
   const states = { allowed: t("允许", "Allowed"), conditional: t("有条件", "Conditional"), blocked: t("已拒绝", "Blocked") };
-  for (const { node_id, driver, state, reason } of result.nodes) {
+  for (const { node_id, driver, state, reason, failure } of result.nodes) {
     const node = nodes.get(node_id)!;
     const button = element("button", "", "quiet");
     button.type = "button";
@@ -187,6 +189,7 @@ export function workflowReport(result: WorkflowPreflightResult, graph: WorkflowV
       button.onclick = () => locate({ node_id, field: preflightField(reason) });
     } else button.disabled = true;
     report.append(button);
+    if (failure) report.append(failureCapsule(failure));
     if (missing.includes(node)) {
       const hint = element("button", "", "quiet");
       hint.type = "button";

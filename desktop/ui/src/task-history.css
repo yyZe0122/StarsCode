@@ -12,8 +12,8 @@
   min-height: 1.75rem;
   padding: 0.1875rem 0.375rem;
   font-size: 0.8125rem;
-  color: var(--accent);
 }
+#tasks .task-history-open, #task-history button { color: var(--accent); }
 
 #task-card:has(#inspector.reading-history:not([hidden])) #binding { display: none; }
 #inspector.reading-history {

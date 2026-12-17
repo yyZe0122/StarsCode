@@ -114,7 +114,7 @@
 .profile-actions { margin-block: 0.75rem; flex-wrap: wrap; }
 .profile-actions:empty { display: none; }
 .profile-actions button:first-child { color: var(--accent); }
-.profile-actions button:last-child { margin-left: auto; color: var(--error); }
+.profile-actions .danger-outline { margin-left: auto; }
 .profile-hint { margin-top: 0.25rem; color: var(--muted); }
 .profile-error { margin-block: 0.625rem; color: var(--error); }
 .profile-check { margin-block: 0.75rem; gap: 0.75rem; }

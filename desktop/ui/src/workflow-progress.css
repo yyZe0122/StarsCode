@@ -1,5 +1,4 @@
 #inspect-workflow {
-  padding-inline: 0.5rem;
   color: var(--muted);
 }
 #inspect-workflow[aria-expanded="true"] {
@@ -18,8 +17,9 @@
   flex-wrap: wrap;
 }
 #workflow-refresh { margin-left: auto; }
-#workflow-close { color: var(--muted); }
 #workflow-follow {
+  max-height: 23vh;
+  overflow: auto;
   padding: 0.625rem 1rem;
   font-size: 0.8125rem;
   color: var(--muted);
@@ -29,7 +29,7 @@
   color: var(--warn);
 }
 #workflow-progress-body {
-  max-height: min(62vh, 40rem);
+  min-height: 0;
   overflow: auto;
   outline-offset: -2px;
   padding: 0.375rem 1rem 1.25rem;
@@ -94,7 +94,6 @@
   grid-template-columns: minmax(0, 1fr);
   grid-template-rows: auto auto auto minmax(0, 1fr);
   padding-inline: 1rem;
-  max-height: min(62vh, 40rem);
   min-height: 0;
 }
 .progress-history .line { flex-wrap: wrap; gap: 0.25rem; }
@@ -105,5 +104,4 @@
 
 @media (width < 76rem) {
   .toolbar:has(#inspect-workflow:not([hidden])) { gap: 0.25rem; }
-  #inspect-workflow:not([hidden]) ~ #inspect svg { display: none; }
 }

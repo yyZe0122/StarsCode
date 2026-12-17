@@ -1,6 +1,5 @@
 import { answer_approval, answer_question, get_interaction } from "./bridge";
 import { t, locale } from "./i18n";
-import { resizePending } from "./output";
 import { reveal } from "./motion";
 import { gateMedia } from "./media-gate";
 import { videoMime } from "./types";
@@ -87,8 +86,8 @@ function fields(detail: InteractionDetail, submit: (response: Answer) => void, s
     const gate = element("p", t("允许本次将放行，拒绝将要求修改。", "Allow once to proceed or deny to request changes."),
       "interaction-gate");
     content.append(element("p", detail.summary, "interaction-text"), impact, gate);
-    const deny = element("button", t("拒绝", "Deny"), "interaction-deny");
-    const allow = element("button", t("允许本次", "Allow once"), "interaction-allow");
+    const deny = element("button", t("拒绝", "Deny"), "danger-outline");
+    const allow = element("button", t("允许本次", "Allow once"), "success");
     deny.onclick = () => submit({ decision: "deny" });
     allow.onclick = () => submit({ decision: "allow" });
     actions.append(deny, allow);
@@ -193,9 +192,31 @@ export function createInteractions(session: ThreadSession, viewer: MediaViewer, 
   let workflow: WorkflowSnapshot | undefined;
   let connectionAtLoad = session.connection;
 
+  let foldedRun: string | undefined;
+  let gateOrigin: HTMLElement | undefined;
+  function visibility() {
+    panel.hidden = banner.hidden || foldedRun === run;
+    trigger.setAttribute("aria-expanded", String(!panel.hidden));
+  }
+  function collapse() {
+    foldedRun = run;
+    visibility();
+    const origin = gateOrigin?.getClientRects().length ? gateOrigin : trigger;
+    gateOrigin = undefined;
+    origin.focus({ preventScroll: true });
+  }
   trigger.onclick = () => {
-    const first = cards.values().next().value;
-    if (first) expand(first);
+    gateOrigin = undefined;
+    if (!panel.hidden) return collapse();
+    foldedRun = undefined;
+    visibility();
+    panel.focus({ preventScroll: true });
+  };
+  document.getElementById("collapse-pending")!.onclick = collapse;
+  panel.onkeydown = event => {
+    if (event.key !== "Escape" || event.isComposing || event.defaultPrevented || event.keyCode === 229) return;
+    event.preventDefault();
+    collapse();
   };
 
   function clearImages(card: Card) {
@@ -233,24 +254,22 @@ export function createInteractions(session: ThreadSession, viewer: MediaViewer, 
     if (view === workflow) return;
     const previous = workflow;
     workflow = view;
+    if (!view) gateOrigin = undefined;
     const old = previous?.state.in_flight && previous.nodes.get(previous.state.in_flight);
     const next = view?.state.in_flight && view.nodes.get(view.state.in_flight);
     // The graph may retire a gate before the ordinary tree event arrives.
     const retired = view && previous && old && old.status === "waiting" && view.workspace === previous.workspace
       && view.tree_id === previous.tree_id && view.instance_id === previous.instance_id
       && (!next || next.status !== "waiting" || view.pending || next.interaction_id !== old.interaction_id);
-    resizePending(() => {
-      for (const card of cards.values()) {
-        if (retired && card.item.kind === "approval" && run === old.run_id
-          && card.item.task_id === old.task_id && card.item.id === old.interaction_id) expire(card);
-        else {
-          clearImages(card);
-          syncImages(card);
-        }
+    for (const card of cards.values()) {
+      if (retired && card.item.kind === "approval" && run === old.run_id
+        && card.item.task_id === old.task_id && card.item.id === old.interaction_id) expire(card);
+      else {
+        clearImages(card);
+        syncImages(card);
       }
-      render();
-      return undefined;
-    });
+    }
+    render();
   }
 
   function current(card: Card) {
@@ -325,7 +344,7 @@ export function createInteractions(session: ThreadSession, viewer: MediaViewer, 
   async function submit(card: Card, detail: InteractionDetail, response: Answer) {
     const { workspace, connection } = session;
     const { state } = card;
-    if (panel.hidden || card.body.hidden || card.detail !== detail || !current(card) || readOnlyReason()
+    if (panel.hidden || !panel.getClientRects().length || card.body.hidden || card.detail !== detail || !current(card) || readOnlyReason()
       || connection !== connectionAtLoad || connection.status !== "connected" || state.write) return;
     if (!valid(card, detail) || (detail.kind === "approval" && !gateMedia(detail, workspace, connection.negotiated, workflow))) {
       invalidate(card, t("任务路径或准入序号已变化，请重新核实。", "The task path or admission has changed. Check again."));
@@ -359,13 +378,10 @@ export function createInteractions(session: ThreadSession, viewer: MediaViewer, 
     // original item owns it, even if the original DOM is gone.
     const target = cards.get(card.key);
     if (target?.state !== state) return;
-    resizePending(() => {
-      if (state.retired) expire(target);
-      else if (state.write) discardDetails(target);
-      else if (failure) target.status.textContent = failure;
-      render();
-      return undefined;
-    });
+    if (state.retired) expire(target);
+    else if (state.write) discardDetails(target);
+    else if (failure) target.status.textContent = failure;
+    render();
   }
 
   function discardDetails(card: Card) {
@@ -398,40 +414,34 @@ export function createInteractions(session: ThreadSession, viewer: MediaViewer, 
     try {
       const detail = await get_interaction({ params: { tree_id: session.selectedTree, task_id, kind, id } });
       if (!fresh()) return;
-      resizePending(() => {
-        if (!valid(card, detail)) {
-          invalidate(card, t("待项身份或任务路径不符，请重新核实。", "Item identity or task path mismatch. Check again."));
-          return undefined;
-        }
-        for (const entry of detail.lineage) learned.set(entry.task_id, entry.admission_seq);
-        // Unknown answers require an explicit, successful read of this very item.
-        delete state.write;
-        delete card.query;
-        card.detail = detail;
-        card.status.textContent = "";
-        const form = fields(detail, response => void submit(card, detail, response), state);
-        if (detail.kind === "approval") {
-          const review = inspector.reviewButton();
-          if (review) form.querySelector(".interaction-content")!.append(review);
-        }
-        card.body.prepend(form);
-        syncImages(card);
-        refresh(card);
-        return card.body.hidden ? undefined : card.row;
-      });
+      if (!valid(card, detail)) {
+        invalidate(card, t("待项身份或任务路径不符，请重新核实。", "Item identity or task path mismatch. Check again."));
+        return;
+      }
+      for (const entry of detail.lineage) learned.set(entry.task_id, entry.admission_seq);
+      // Unknown answers require an explicit, successful read of this very item.
+      delete state.write;
+      delete card.query;
+      card.detail = detail;
+      card.status.textContent = "";
+      const form = fields(detail, response => void submit(card, detail, response), state);
+      if (detail.kind === "approval") {
+        const review = inspector.reviewButton();
+        if (review) form.querySelector(".interaction-content")!.append(review);
+      }
+      card.body.prepend(form);
+      syncImages(card);
+      refresh(card);
     } catch (error) {
       if (!fresh()) return;
       const code = (error as BridgeError)?.code;
-      resizePending(() => {
-        if (code === "interaction_not_pending") {
-          expire(card);
-          render();
-        } else {
-          const hint = code === "run_unresolved" ? t("轮次状态未知，请重新核实。\n", "Turn status unknown. Check again.\n") : "";
-          invalidate(card, hint + describe(error));
-        }
-        return undefined;
-      });
+      if (code === "interaction_not_pending") {
+        expire(card);
+        render();
+      } else {
+        const hint = code === "run_unresolved" ? t("轮次状态未知，请重新核实。\n", "Turn status unknown. Check again.\n") : "";
+        invalidate(card, hint + describe(error));
+      }
     } finally {
       delete state.reading;
       // A refreshed view may have waited for this old read to settle.
@@ -442,12 +452,18 @@ export function createInteractions(session: ThreadSession, viewer: MediaViewer, 
 
   function expand(card: Card) {
     if (!current(card)) return;
+    foldedRun = undefined;
+    visibility();
     const collapsed = card.state.collapsed;
     card.state.collapsed = false;
     refresh(card);
     if (collapsed) reveal(card.body, "message");
     card.toggle.focus({ preventScroll: true });
-    card.row.scrollIntoView({ block: card.row.offsetHeight > output.clientHeight ? "start" : "nearest" });
+    const header = panel.querySelector("header")!.getBoundingClientRect();
+    const row = card.row.getBoundingClientRect();
+    if (row.top < header.bottom || row.bottom > panel.getBoundingClientRect().bottom) {
+      panel.scrollTop += row.top - header.bottom;
+    }
   }
 
   function approval(view: WorkflowSnapshot, id: string) {
@@ -457,7 +473,9 @@ export function createInteractions(session: ThreadSession, viewer: MediaViewer, 
       && item.task_id === view.tree_id && item.id === id);
     if (!card || !current(card) || readOnlyReason()) return;
     return () => {
-      if (workflow === view && !readOnlyReason()) expand(card);
+      if (workflow !== view || readOnlyReason()) return;
+      gateOrigin = document.querySelector<HTMLElement>("#workflow-gate button")!;
+      expand(card);
     };
   }
 
@@ -491,9 +509,13 @@ export function createInteractions(session: ThreadSession, viewer: MediaViewer, 
       viewer.update();
     };
     row.onkeydown = event => {
-      if (event.key !== "Escape" || event.isComposing || event.keyCode === 229 || state.collapsed) return;
+      if (event.key !== "Escape" || event.defaultPrevented || event.isComposing || event.keyCode === 229 || state.collapsed) return;
       event.preventDefault();
-      if (!event.repeat) toggle.click();
+      const fold = (event.target as Element).closest("details[open]");
+      if (fold) {
+        fold.removeAttribute("open");
+        fold.querySelector("summary")!.focus({ preventScroll: true });
+      } else toggle.click();
     };
     body.append(status, retry);
     row.append(toggle, body);
@@ -560,9 +582,15 @@ export function createInteractions(session: ThreadSession, viewer: MediaViewer, 
       approvals && (approvals + t(" 项审批", approvals === 1 ? " approval" : " approvals")),
       questions && (questions + t(" 个问题", questions === 1 ? " question" : " questions")),
     ].filter(Boolean).join(t("、", ", "));
-    const label = total + t(" · 当前轮 ", " · Current turn · ") + breakdown;
+    const label = t(`待处理 ${total} 项`, `${total} pending`);
+    trigger.title = breakdown;
     if (!total && (document.activeElement === trigger || panel.contains(document.activeElement))) output.focus({ preventScroll: true });
-    panel.hidden = banner.hidden = !total;
+    banner.hidden = !total;
+    if (!total) {
+      gateOrigin = undefined;
+      if (session.root || !session.selectedTree) foldedRun = undefined;
+    }
+    visibility();
     if (count.textContent !== label) count.textContent = label;
     summary.textContent = t("当前轮 · ", "Current turn · ") + breakdown;
     summary.title = run ?? "";
@@ -577,46 +605,42 @@ export function createInteractions(session: ThreadSession, viewer: MediaViewer, 
     const reset = generation !== session.generation || workspaceAtLoad !== session.workspace
       || instance !== nextInstance || run !== root?.run_id;
     if (!reset && connectionAtLoad === connection && readOnly === reason && pending === root?.pending) return;
-    resizePending(() => {
-      let first: HTMLElement | undefined;
-      if (reset) {
-        if (instance !== nextInstance) states.clear();
-        if (items.contains(document.activeElement)) output.focus({ preventScroll: true });
-        generation = session.generation;
-        workspaceAtLoad = session.workspace;
-        instance = nextInstance;
-        run = root?.run_id;
-        pending = undefined;
-        cards.clear();
-        learned.clear();
-        items.replaceChildren();
-        viewer.update();
-      } else if (connectionAtLoad !== connection || reason) {
-        for (const card of cards.values()) discardDetails(card);
-        learned.clear();
-      }
-      connectionAtLoad = connection;
-      readOnly = reason;
-      if (root && pending !== root.pending) {
-        pending = root.pending;
-        const keys = new Set<string>();
-        for (const item of pending) {
-          const key = JSON.stringify([instance, root.tree_id, root.run_id, item.task_id, item.kind, item.id]);
-          keys.add(key);
-          const state = states.get(key) ?? { tree: root.tree_id };
-          states.set(key, state);
-          if (!cards.has(key) && !state.retired) {
-            const card = add(item, key, state);
-            if (liveRequest && !reset && !reason) reveal(card.row, "message");
-            first ??= card.row;
-          }
+    if (reset) {
+      if (instance !== nextInstance || workspaceAtLoad !== session.workspace || root && foldedRun !== root.run_id) foldedRun = undefined;
+      if (instance !== nextInstance) states.clear();
+      if (items.contains(document.activeElement)) output.focus({ preventScroll: true });
+      generation = session.generation;
+      workspaceAtLoad = session.workspace;
+      instance = nextInstance;
+      run = root?.run_id;
+      pending = undefined;
+      cards.clear();
+      learned.clear();
+      items.replaceChildren();
+      viewer.update();
+    } else if (connectionAtLoad !== connection || reason) {
+      for (const card of cards.values()) discardDetails(card);
+      learned.clear();
+    }
+    connectionAtLoad = connection;
+    readOnly = reason;
+    if (root && pending !== root.pending) {
+      pending = root.pending;
+      const keys = new Set<string>();
+      for (const item of pending) {
+        const key = JSON.stringify([instance, root.tree_id, root.run_id, item.task_id, item.kind, item.id]);
+        keys.add(key);
+        const state = states.get(key) ?? { tree: root.tree_id };
+        states.set(key, state);
+        if (!cards.has(key) && !state.retired) {
+          const card = add(item, key, state);
+          if (liveRequest && !reset && !reason) reveal(card.row, "message");
         }
-        for (const [key, card] of cards) if (!keys.has(key)) expire(card);
-        for (const [key, state] of states) if (state.tree === root.tree_id && !keys.has(key)) states.delete(key);
       }
-      render();
-      return first;
-    });
+      for (const [key, card] of cards) if (!keys.has(key)) expire(card);
+      for (const [key, state] of states) if (state.tree === root.tree_id && !keys.has(key)) states.delete(key);
+    }
+    render();
   }
 
   function forgetTree(tree: string) {

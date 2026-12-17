@@ -1,5 +1,5 @@
 import { t } from "./i18n";
-import type { PromptParams } from "./types";
+import type { Failure, PromptParams } from "./types";
 import type {
   ProfileBlockedReason, ProfileId, ProfileKind, ProfileModality, ProfileRef, ProfileRevision, ProfileScope, ProfileState,
   ProfilesListParams, WorkflowPresetKey,
@@ -85,7 +85,7 @@ export interface WorkflowStartParams extends WorkflowPreflightParams {
 type WorkflowBlockedReason = ProfileBlockedReason | "profile_conflict" | "star_task_missing" | "task_disabled"
   | "host_tasks_unsupported" | "parent_delegation_blocked";
 
-export type WorkflowNodePreflight = { node_id: WorkflowId } & (
+export type WorkflowNodePreflight = { node_id: WorkflowId; failure?: Failure } & (
   | { state: "allowed"; reason: "supported"; driver: string }
   | { state: "conditional"; reason: "human_approval_required"; driver?: never }
   | { state: "conditional"; reason: "parent_call_required" | "worktree_check_required" | "parent_permission_narrowed"; driver?: string }
@@ -143,7 +143,8 @@ export const workflowBlockedReasons: Record<WorkflowBlockedReason, string> = {
 };
 
 export function validWorkflowPreflightNode(node: WorkflowNodePreflight) {
-  if (Object.keys(node).some(k => !["node_id", "driver", "state", "reason"].includes(k))
+  if (Object.keys(node).some(k => !["node_id", "driver", "state", "reason", "failure"].includes(k))
+      || "failure" in node && node.state !== "blocked"
       || "driver" in node && (typeof node.driver !== "string" || !/^[a-z][a-z0-9_.-]*$/.test(node.driver))) return false;
   switch (node.state) {
     case "allowed": return node.reason === "supported" && !!node.driver;

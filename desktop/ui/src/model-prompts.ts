@@ -1,3 +1,5 @@
+import { failureOf, failureSlot } from "./failure";
+import type { SettingsSaves } from "./settings-autosave";
 import { t, locale } from "./i18n";
 import { model_rule_get, model_rule_preview, model_rule_save, profiles_list } from "./bridge";
 import { createModelChoice, type ModelSelection } from "./model-choice";
@@ -73,7 +75,7 @@ function renderSummary(root: HTMLElement, preview: ModelRuleSummary) {
     truncated ? "mp-warning" : ""), element("code", sha256 ? "SHA-256 " + sha256 : t("空规则", "Empty rules")));
 }
 
-export function createModelPrompts() {
+export function createModelPrompts(saves: SettingsSaves) {
   const root = element("section", "", "model-prompts");
   function field(name: string, control: HTMLElement) {
     const label = element("label", name);
@@ -120,7 +122,7 @@ export function createModelPrompts() {
   const profile = element("select");
   const profileLabel = field(t("搭配恒星或行星预览", "Preview with a star or planet"), profile);
   const preview = element("button", t("预览", "Preview"));
-  const save = element("button", t("保存", "Save"), "primary");
+  const save = element("button", t("确认清空正文", "Confirm clear prompt"), "danger");
   const actions = element("div", "", "mp-row");
   actions.append(profileLabel, preview, save);
   const note = element("div", "", "mp-row");
@@ -139,18 +141,21 @@ export function createModelPrompts() {
   }
   const status = element("p");
   status.setAttribute("role", "status");
+  const failure = failureSlot("diagnostics");
   const summary = element("section", "", "mp-summary");
   const compare = element("div", "", "mp-compare");
   const disk = element("textarea");
   disk.readOnly = true;
   const keep = element("button", t("保留草稿，基于新版本编辑", "Keep draft and edit against the new version"));
-  const accept = element("button", t("放弃草稿，采用已保存内容", "Discard draft and use saved content"), "quiet");
+  const accept = element("button", t("放弃草稿，采用已保存内容", "Discard draft and use saved content"), "warning");
   compare.append(field(t("重新读取的正文", "Reloaded content"), disk), keep, accept);
-  const confirm = element("div", "", "mp-row");
-  const discard = element("button", t("放弃草稿", "Discard draft"), "quiet");
+  const confirm = element("dialog", "", "prompt-discard");
+  confirm.setAttribute("aria-label", t("放弃草稿", "Discard draft"));
+  const discard = element("button", t("放弃草稿", "Discard draft"), "danger");
   const cancel = element("button", t("继续编辑", "Keep editing"));
-  confirm.append(element("strong", t("尚有未保存的编辑", "Unsaved changes")), discard, cancel);
-  root.append(pending, controls, context, location, catalogNote, edit, status, confirm, compare, summary);
+  cancel.autofocus = true;
+  confirm.append(element("strong", t("尚有未保存的编辑", "Unsaved changes")), cancel, discard);
+  root.append(pending, controls, context, location, catalogNote, edit, status, failure.host, confirm, compare, summary);
 
   let ack: Negotiated | undefined;
   let workspace = "";
@@ -163,6 +168,7 @@ export function createModelPrompts() {
   let latest: ModelRuleView | undefined;
   let result: ModelRuleSummary | undefined;
   let busy = false;
+  let autosaving = false;
   let verify = false;
   let ticket = "";
   let profiles: ProfileRef[] = [];
@@ -192,7 +198,7 @@ export function createModelPrompts() {
       || (!!target?.workspace && target.workspace !== workspace);
     reset.hidden = edit.hidden = !view;
     reset.disabled = busy;
-    body.readOnly = busy;
+    body.readOnly = busy && !autosaving || !!saves.blocked();
     profileLabel.hidden = !target?.workspace;
     profile.disabled = busy || verify || profiles.length === 0;
     const bytes = new TextEncoder().encode(body.value).length;
@@ -200,8 +206,10 @@ export function createModelPrompts() {
     count.textContent = (dirty() ? t("已修改 · ", "Edited · ") : "")
       + bytes.toLocaleString(locale) + " / " + (131072).toLocaleString(locale) + t(" 字节", " bytes");
     count.classList.toggle("mp-warning", invalid);
+    body.setAttribute("aria-invalid", String(invalid));
     preview.disabled = busy || !view || !online() || invalid || verify;
-    save.disabled = preview.disabled || !dirty() || !result || result.blocked;
+    save.hidden = !view?.text || !!body.value;
+    save.disabled = preview.disabled || !dirty() || !!saves.blocked();
     compare.hidden = !latest;
     summary.hidden = !result;
     if (view) mapping.textContent = view.driver + " · " + (view.shared ? t("多处共用正文，保存将为此模型创建独立副本。",
@@ -213,10 +221,11 @@ export function createModelPrompts() {
   function clearPreview() {
     result = undefined;
     summary.replaceChildren();
-    confirm.hidden = true;
+    confirm.close();
   }
 
   function clearEditor() {
+    failure.show();
     clearPreview();
     target = view = latest = undefined;
     verify = false;
@@ -233,8 +242,7 @@ export function createModelPrompts() {
       return false;
     }
     if (!dirty() && !ticket) return true;
-    confirm.hidden = false;
-    cancel.focus();
+    confirm.showModal();
     return false;
   }
 
@@ -311,6 +319,7 @@ export function createModelPrompts() {
   }
 
   function update(connection: ConnectionState, path: string) {
+    if (view) saves.cancel();
     ++generation;
     ack = connection.status === "connected" ? connection.negotiated : undefined;
     workspace = path;
@@ -349,12 +358,15 @@ export function createModelPrompts() {
       }
     }
     updatePending();
+    if (!unresolved.size) saves.verified("prompt");
+    failure.show();
     if (!retain) body.value = saved.text;
     latest = undefined;
     disk.value = ticket = "";
     verify = false;
     clearPreview();
-    message(retain ? t("已保留草稿。请重新预览后再保存。", "Draft retained. Preview again before saving.") : t("已读取。", "Loaded."));
+    message(retain ? t("草稿已保留。继续编辑后才会自动保存。", "Draft retained. Edit it to resume autosaving.") : t("已读取。", "Loaded."));
+    if (retain) saves.draft();
     refresh();
   }
 
@@ -367,9 +379,15 @@ export function createModelPrompts() {
       ...(workspace && (scope.value === "project" || includeProject.checked) ? { workspace } : {}),
     };
     if (selection.workspace && selection.workspace !== workspace) return;
+    const write = action === "save";
+    if (write && (verify || !dirty() || saves.blocked())) return;
+    const text = body.value;
+    let submitted = false;
     picker?.close();
+    autosaving = write;
+    failure.show();
     busy = true;
-    confirm.hidden = true;
+    confirm.close();
     message(action === "save" ? t("正在保存…", "Saving…") : action === "read" ? t("正在读取…", "Reading…") : t("正在合成…", "Combining rules…"));
     refresh();
     try {
@@ -395,28 +413,29 @@ export function createModelPrompts() {
       if (!view || verify) return;
       const ref = profiles[profile.selectedIndex - 1];
       const draft: ModelRuleDraft = {
-        target: selection, expected_revision: view.revision, text: body.value,
+        target: selection, expected_revision: view.revision, text,
         ...(ref && selection.workspace ? { profile_ref: ref } : {}),
       };
-      if (action === "preview") {
-        clearPreview();
-        const next = await model_rule_preview({ params: draft, ack, current });
-        if (!current()) return;
-        result = next;
-        renderSummary(summary, next);
-        message(next.blocked ? t("当前驱动限制了保存。", "The current driver restricts saving.") : t("已生成预览。", "Preview ready."), next.blocked);
-      } else if (result && !result.blocked && dirty()) {
+      clearPreview();
+      const next = await model_rule_preview({ params: draft, ack, current });
+      if (!current() || body.value !== text) return;
+      result = next;
+      renderSummary(summary, next);
+      message(next.blocked ? t("当前驱动限制了保存。", "The current driver restricts saving.") : t("已生成预览。", "Preview ready."), next.blocked);
+      if (write && next.blocked) saves.fail(status.textContent!);
+      if (write && !result.blocked && dirty()) {
+        submitted = true;
         const saved = await model_rule_save({ params: { draft, preview_revision: result.preview_revision }, ack, current });
         if (!current()) return;
         view = { ...view, revision: saved.revision, text: draft.text.replace(/^\uFEFF/, ""), shared: false, mapped: true };
-        body.value = view.text;
-        clearPreview();
+        if (body.value === draft.text && body.value !== view.text) body.value = view.text;
         message(t("已保存。下次调用将重新读取规则。", "Saved. Rules will be reloaded on the next call."));
       }
     } catch (error) {
-      const failure = error as BridgeError | null;
-      if (!current() && (action !== "save" || !view)) return;
-      const code = failure?.code ?? "";
+      if (!current() && !submitted) return;
+      failure.show(failureOf(error));
+      const failureInfo = error as BridgeError | null;
+      const code = failureInfo?.code ?? "";
       if (code === "run_unresolved" || code === "config_conflict" || code === "instance_changed" || code === "profile_conflict") {
         verify = true;
         clearPreview();
@@ -427,8 +446,8 @@ export function createModelPrompts() {
           mountPicker();
           void loadOptions(ack, generation);
         }
-        if (action === "save" && failure?.request_id) {
-          ticket = failure.request_id;
+        if (submitted) {
+          ticket = failureInfo?.request_id ?? t("编号未知", "ID unavailable");
           if (code === "run_unresolved") {
             unresolved.set(ticket, selection);
             updatePending();
@@ -437,8 +456,16 @@ export function createModelPrompts() {
       }
       message(messages.get(code) || t("操作未完成，请检查连接、目录和配置后重新读取。",
         "Operation incomplete. Check the connection, directory and configuration, then reload."), true);
+      if (write) {
+        const unknown = submitted && code === "run_unresolved";
+        if ((submitted || code === "config_conflict") && !unknown && current() && view && body.value === text) {
+          body.value = view.text;
+          clearPreview();
+        }
+        saves.fail(status.textContent!, unknown ? "prompt" : undefined);
+      }
     } finally {
-      busy = false;
+      autosaving = busy = false;
       refresh();
     }
   }
@@ -456,20 +483,47 @@ export function createModelPrompts() {
     clearPreview();
     refresh();
   };
-  body.oninput = profile.onchange = () => {
+  function schedule() {
+    if (verify || saves.blocked() || !view) return;
+    if (body.getAttribute("aria-invalid") === "true" || !body.value && view.text) {
+      saves.discardText();
+      saves.status(body.value ? t("请检查正文长度与字符。", "Check prompt size and characters.") : t("请确认清空正文。", "Confirm clearing this prompt."));
+      return;
+    }
+    const text = body.value;
+    const epoch = generation;
+    saves.schedule(() => saves.enqueue(async () => {
+      if (epoch !== generation || text !== body.value) return;
+      if (text) await run("save");
+      else if (view?.text) saves.status(t("请确认清空正文。", "Confirm clearing this prompt."));
+    }), false);
+  }
+  body.oninput = event => {
     clearPreview();
     if (!verify) message();
     refresh();
+    if (event instanceof InputEvent && event.isComposing) saves.discardText();
+    else schedule();
   };
-  read.onclick = () => run("read");
-  preview.onclick = () => run("preview");
+  body.onblur = () => saves.flush();
+  profile.onchange = () => {
+    clearPreview();
+    refresh();
+    if (dirty()) schedule();
+  };
+  read.onclick = () => { if (!saves.pending()) void run("read"); };
+  preview.onclick = () => { if (!saves.pending()) void run("preview"); };
   save.onclick = event => {
-    if (event.isTrusted && event.detail < 2 && !save.disabled) void run("save");
+    if (event.isTrusted && event.detail < 2 && !save.disabled && !save.hidden) {
+      saves.enqueue(async () => { if (!body.value) await run("save"); });
+    }
   };
   keep.onclick = () => { if (latest) useLatest(latest, true); };
   accept.onclick = () => { if (latest) useLatest(latest, false); };
-  cancel.onclick = () => { confirm.hidden = true; body.focus(); };
+  cancel.onclick = () => { confirm.close(); body.focus(); };
   function resetTarget() {
+    saves.discardText();
+    saves.status();
     clearEditor();
     if (!workspace) scope.value = "global";
     includeProject.checked = !!workspace;
@@ -480,6 +534,7 @@ export function createModelPrompts() {
   discard.onclick = resetTarget;
   reset.onclick = () => { if (leave()) resetTarget(); };
   function close() {
+    saves.discardText();
     ++generation;
     ack = undefined;
     workspace = model.value = catalogNote.textContent = location.textContent = mapping.textContent = "";

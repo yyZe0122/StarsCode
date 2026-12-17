@@ -76,11 +76,15 @@ function message(r: Receipt) {
 export function createWorkflowControls(session: ThreadSession) {
   const section = element("section", "", "workflow-controls");
   section.hidden = true;
+  const notice = element("div", "", "interaction-receipt");
+  notice.hidden = true;
+  document.getElementById("interaction-receipts")!.append(notice);
   const feedback = element("div");
   feedback.setAttribute("role", "status");
   feedback.tabIndex = -1;
   const form = element("fieldset");
-  section.append(feedback, form);
+  const dialog = element("dialog", "", "control-confirm");
+  section.append(feedback, form, dialog);
   // Tree IDs are stable across path aliases and Core restarts.
   const receipts = new Map<string, Receipt>();
   let active: Panel | undefined;
@@ -93,7 +97,19 @@ export function createWorkflowControls(session: ThreadSession) {
       && !session.deleteBlocked && !session.isRemoved(selectedTree);
   }
 
+  function updateReceipt() {
+    const record = receipts.get(session.selectedTree);
+    const hidden = !record || record.workspace !== session.workspace || session.isRemoved(session.selectedTree);
+    if (notice.hidden !== hidden) notice.hidden = hidden;
+    if (!record || notice.hidden) return;
+    const text = [record.operation, message(record), record.error?.code, record.error?.request_id,
+      record.status === "unknown" && identity(record),
+      t("打开群星进度核实。", "Open workflow progress to verify.")].filter(Boolean).join("\n");
+    if (notice.textContent !== text) notice.textContent = text;
+  }
+
   function status(panel?: Panel) {
+    updateReceipt();
     const stored = receipts.get(session.selectedTree);
     const record = panel || stored?.workspace === session.workspace ? stored : undefined;
     section.hidden = !panel && !record;
@@ -180,9 +196,12 @@ export function createWorkflowControls(session: ThreadSession) {
     form.append(editor.body, check, preview);
     function invalidate() {
       editId++;
+      dialog.close();
+      check.classList.toggle("danger-outline", editor.terminating());
       preview.replaceChildren();
       check.hidden = false;
     }
+    invalidate();
     form.oninput = form.onchange = invalidate;
     check.onclick = () => {
       if (active !== panel || !authorized(panel) || form.disabled) return;
@@ -210,15 +229,25 @@ export function createWorkflowControls(session: ThreadSession) {
           : pending.kind === "lost_run" && view.state.run_id === record.run && pending.actions[0] === "resolve_run");
       const back = element("button", t("返回修改", "Back to editing"));
       const terminate = "action" in choice ? choice.action === "terminate" : choice.terminate;
-      const confirm = element("button", t("确认", "Confirm · ") + record.operation, terminate ? "control-danger" : "primary");
-      check.hidden = true;
-      preview.append(element("p", identity(record)), element("p", describe(params)), back, confirm);
+      const confirm = element("button", t("确认", "Confirm · ") + record.operation, terminate ? "danger" : "primary");
+      const summary = [element("p", identity(record)), element("p", describe(params)), back, confirm];
+      if (terminate) {
+        dialog.setAttribute("aria-label", record.operation);
+        back.autofocus = true;
+        dialog.replaceChildren(...summary);
+        dialog.oncancel = event => { event.preventDefault(); invalidate(); };
+        dialog.showModal();
+      } else {
+        check.hidden = true;
+        preview.append(...summary);
+        back.focus();
+      }
       back.onclick = () => {
         invalidate();
         check.focus();
       };
       confirm.onclick = async () => {
-        if (form.disabled || active !== panel) return;
+        if (form.disabled || active !== panel || (terminate && !dialog.open)) return;
         if (!current()) {
           invalidate();
           preview.append(element("p", t("条件已变化，请重新核对。", "Conditions changed. Review the action again."), "control-warning"));
@@ -235,16 +264,18 @@ export function createWorkflowControls(session: ThreadSession) {
             return;
           }
         }
+        dialog.close();
         void submit(panel, record, params, current).finally(() => {
           if (active === panel) invalidate();
         });
         feedback.focus();
       };
-      back.focus();
     };
   }
 
   function update(view: WorkflowSnapshot | undefined, refresh: () => void) {
+    dialog.close();
+    dialog.replaceChildren();
     const { connection } = session;
     const panel = view && connection.status === "connected" ? { view, refresh, ack: connection.negotiated } : undefined;
     active = panel && authorized(panel) ? panel : undefined;
@@ -255,5 +286,5 @@ export function createWorkflowControls(session: ThreadSession) {
     } else edit(active);
     status(active);
   }
-  return { element: section, update };
+  return { element: section, update, updateReceipt };
 }

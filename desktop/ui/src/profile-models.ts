@@ -62,8 +62,8 @@ export function profileModels(source: ProfileV1 | undefined, guard: WriteGuard, 
     const heading = element("div", "", "line profile-candidate-actions");
     heading.append(element("strong", title));
     if (drafts.length > 1) {
-      const action = (name: string, to: number, disabled = false) => {
-        const button = choiceButton(name);
+      const action = (name: string, to: number, disabled = false, style = "quiet") => {
+        const button = choiceButton(name, style);
         button.disabled = disabled;
         button.setAttribute("aria-label", name + " · " + title);
         button.onclick = event => { if (event.detail <= 1 && !disabled && live()) move(index, to); };
@@ -71,7 +71,7 @@ export function profileModels(source: ProfileV1 | undefined, guard: WriteGuard, 
       };
       action(t("上移", "Move up"), index - 1, !index);
       action(t("下移", "Move down"), index + 1, index === drafts.length - 1);
-      action(t("移除", "Remove"), -1);
+      action(t("移除", "Remove"), -1, false, "danger-outline");
     }
     const status = element("p", "", "profile-binding-status");
     const inherit = choiceButton(t("改为继承强度", "Use inherited effort"));

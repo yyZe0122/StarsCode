@@ -1,4 +1,5 @@
 import { t, locale } from "./i18n";
+import { failureOf, failureSlot } from "./failure";
 import { official_setup_check } from "./bridge";
 import { officialPrograms } from "./model-presets";
 import { officialSlot } from "./official-discovery";
@@ -56,6 +57,8 @@ function describe({ local, product, verified_version, policy }: OfficialSetupChe
 export function officialSetup(root: HTMLElement, connection: () => Negotiated | undefined,
   target: () => OfficialSetupProduct | undefined) {
   const status = root.querySelector("p")!;
+  const problem = failureSlot("diagnostics");
+  root.append(problem.host);
   const action = root.querySelector("button")!;
   let pending: AbortController | undefined;
 
@@ -64,6 +67,7 @@ export function officialSetup(root: HTMLElement, connection: () => Negotiated | 
     pending = undefined;
     root.hidden = true;
     status.textContent = "";
+    problem.show();
     status.classList.remove("warning");
     action.textContent = t("检查本机", "Check installation");
   }
@@ -77,6 +81,7 @@ export function officialSetup(root: HTMLElement, connection: () => Negotiated | 
     root.hidden = false;
     action.hidden = !ack.capabilities.includes("official_setup_check");
     if (action.hidden) {
+      problem.show();
       status.textContent = t("本次连接不支持检查默认配置。",
         "This connection can’t check the default configuration.");
       return;
@@ -87,6 +92,7 @@ export function officialSetup(root: HTMLElement, connection: () => Negotiated | 
     const current = () => pending === controller && !controller.signal.aborted && connection() === ack
       && target() === product && !document.hidden && !root.hidden && root.isConnected;
     action.textContent = t("取消检查", "Cancel check");
+    problem.show();
     status.classList.remove("warning");
     status.textContent = t("正在只读检查本机程序和默认配置…",
       "Checking the local program and default configuration without changes…");
@@ -95,10 +101,12 @@ export function officialSetup(root: HTMLElement, connection: () => Negotiated | 
         official_setup_check({ ack, current, signal: controller.signal, params: { product, timeout_ms: 5000 } }));
       if (!current()) return;
       status.textContent = describe(report);
+      problem.show(report.failure);
       status.classList.toggle("warning", report.policy !== "compatible");
     } catch (error) {
       if (!current()) return;
       status.textContent = inspectionProblem(error) + t("。可离线保存。", ". You can save offline.");
+      problem.show(failureOf(error));
       status.classList.add("warning");
     } finally {
       if (current()) {

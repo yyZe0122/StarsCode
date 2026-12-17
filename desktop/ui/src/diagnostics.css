@@ -35,12 +35,12 @@
   background: transparent;
   color: var(--muted);
 }
-#diagnostics-panel .quiet[aria-disabled="false"]:hover, #diagnostics-panel .log-tools button:last-child[aria-disabled="false"] {
+#diagnostics-panel .quiet[aria-disabled="false"]:hover, #diagnostics-panel .log-latest[aria-disabled="false"] {
   color: var(--accent);
 }
 .log-tools { gap: 0.25rem; padding-block: 0.5rem; flex-wrap: wrap; }
 .log-tools button { padding-inline: 0.5rem; }
-.log-tools button:first-of-type { margin-left: 0.25rem; color: var(--accent); }
+.log-tools .log-retry { margin-left: 0.25rem; color: var(--accent); }
 #diagnostics-panel footer {
   min-height: 2.625rem;
   padding-block: 0.625rem;

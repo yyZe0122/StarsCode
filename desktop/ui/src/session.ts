@@ -8,7 +8,7 @@ import { ThreadProjection, type ProjectedRoot } from "./projection";
 import { supportsSessionStatus, supportsSteering, validSessionStatus } from "./types";
 import type {
   BridgeError, ConnectionState, DeleteRootParams, RequestId, RootSummary, RootView, RootViewParams, Sequence, SessionSummary,
-  SessionState, SubscriptionFrame, TreeEvent, WorkspaceSummary,
+  SessionState, SubscriptionFrame, TreeEvent, TurnSteersResult, WorkspaceSummary,
 } from "./types";
 
 export type SessionEntry = SessionSummary | RootSummary;
@@ -124,6 +124,22 @@ export class ThreadSession {
   }
   private set notice(value: string) { this.message = value; }
   get root(): ProjectedRoot | null { return this.projection?.view ?? null; }
+  get bindingSeq() { return this.projection?.bindingSeq; }
+  confirmBinding({ run_id, start_seq, binding_seq }: TurnSteersResult) {
+    if (this.projection?.confirmInitialBinding(run_id, start_seq, binding_seq)) this.onChange();
+  }
+
+  // The head advances on every delta. Only a new projection, turn or
+  // effective binding should invalidate an otherwise current usage view.
+  selectionGuard() {
+    const { connection, generation, workspace, selectedTree, root, bindingSeq } = this;
+    const instance = connection.status === "connected" ? connection.negotiated.instance_id : "";
+    return () => this.connection === connection && this.generation === generation &&
+      (connection.status !== "connected" || connection.negotiated.instance_id === instance) &&
+      this.workspace === workspace && this.selectedTree === selectedTree && this.bindingSeq === bindingSeq &&
+      this.root?.run_id === root?.run_id && this.root?.selection.provider === root?.selection.provider &&
+      this.root?.selection.model === root?.selection.model && this.root?.handoff_state === root?.handoff_state;
+  }
   get admission(): ReadonlyMap<string, Sequence> { return this.projection?.admission ?? new Map(); }
 
   get currentAgent(): Agent {
@@ -246,6 +262,7 @@ export class ThreadSession {
 
   private observe(state: ConnectionState) {
     if (state.status === "closed") return this.close();
+    this.projection?.clearContext();
     if (this.connection.status === "connected" && state.status !== "connected") this.following = false;
     this.connection = state;
     if (state.status !== "connected") {
@@ -519,6 +536,7 @@ export class ThreadSession {
       const code = (error as BridgeError)?.code;
       if (awaitingBridge && (code === "subscription_closed" || code === "transport_error" || code === "not_connected")) {
         // The bridge will send another boundary on reconnect, or end the stream.
+        this.projection?.clearContext();
         this.following = false;
         this.onChange();
         return;

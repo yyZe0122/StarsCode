@@ -25,18 +25,20 @@ function capability(value?: boolean) {
 
 export function createModelEditor(id: string, key: string, view: ConfigView, catalog?: SavedCatalog,
   discovered: readonly string[] = []) {
-  const saved = view.model;
+  const saved = structuredClone(view.model);
   const provider = view.provider!;
   const protocol = httpProtocol(provider);
   const form = editorForm(saved ? t("编辑模型", "Edit model") : t("新建模型", "New model"), id + "/" + key);
   const { fields } = form;
   const ref = id + "/" + key;
+  const enabled = provider.enabled !== false;
   const main = element("input");
   main.type = "checkbox";
   const changeMain = label(t("同时设为主模型", "Also set as main model"), main);
   changeMain.className = "provider-replace";
-  if (view.main !== ref) fields.append(changeMain);
-  else fields.append(element("p", t("当前主模型", "Current main model"), "setup-hint"));
+  if (view.main === ref) fields.append(element("p", t("当前主模型", "Current main model"), "setup-hint"));
+  else if (enabled) fields.append(changeMain);
+  else fields.append(element("p", t("实例已停用，重新启用后才能设为默认主模型。", "This instance is disabled. Enable it before setting it as the main model."), "setup-hint"));
   if (saved?.id && saved.id !== key) {
     fields.append(element("p", locale === "zh-CN"
       ? `这是已配置的模型别名。保留 API 模型 ID 将继续使用 ${saved.id}。`
@@ -68,8 +70,8 @@ export function createModelEditor(id: string, key: string, view: ConfigView, cat
       "Used only if the corresponding window or limit is zero or blank."), "setup-hint"),
     row(label("limit.context", numbers.context), label("limit.output", numbers.output)));
   fields.append(limits, row(label(t("响应格式 · Chat", "Response format · Chat"), format), label(t("原生压缩 · Responses", "Native compaction · Responses"), flags.nativeCompaction)),
-    element("h3", t("媒体能力", "Media capabilities")), element("p", t("仅开启服务支持的能力。识图适用于 Chat 和 Responses，视频适用于 Gemini。Responses 开启图片输出后可按需绘图，可能另行计费。高级用途绑定中的专用绘图模型优先。",
-      "Enable only what the service supports. Chat and Responses accept images. Gemini accepts video. Responses can draw on demand with image output enabled. Extra charges may apply. A dedicated drawing model in advanced assignments takes priority."), "setup-hint"),
+    element("h3", t("媒体能力", "Media capabilities")), element("p", t("仅开启模型支持的能力。Chat、Responses、Anthropic 和 Gemini 每轮最多 64 张图片，单张上限 10 MiB（Anthropic 为 5 MiB）。实际可发数量还取决于请求总量。视频仅限 Gemini。Responses 开启图片输出后可按需绘图，可能另行计费。高级用途绑定中的专用绘图模型优先。",
+      "Enable only what the model supports. Chat, Responses, Anthropic and Gemini allow up to 64 images per turn, 10 MiB each (5 MiB for Anthropic), subject to total request limits. Only Gemini accepts video. Responses can draw on demand with image output enabled. Extra charges may apply. A dedicated drawing model in advanced assignments takes priority."), "setup-hint"),
     row(label(t("图片输入", "Image input"), flags.imageInput), label(t("图片输出", "Image output"), flags.imageOutput), label(t("视频输入", "Video input"), flags.videoInput)));
   const preset = presetFor(provider);
   let keys: string[] = [];
@@ -88,7 +90,7 @@ export function createModelEditor(id: string, key: string, view: ConfigView, cat
   // Keep an existing incompatible declaration visible and repairable.
   format.disabled = protocol !== "openai-chat" && !currentFormat;
   flags.nativeCompaction.disabled = protocol !== "openai-responses" && !saved?.nativeCompaction;
-  flags.imageInput.disabled = !openAI && !saved?.imageInput;
+  flags.imageInput.disabled = !openAI && protocol !== "anthropic-messages" && protocol !== "gemini-generate-content" && !saved?.imageInput;
   flags.imageOutput.disabled = protocol !== "openai-responses" && !saved?.imageOutput;
   flags.videoInput.disabled = protocol !== "gemini-generate-content" && !saved?.videoInput;
   const effort = text.reasoningEffort;
@@ -114,7 +116,7 @@ export function createModelEditor(id: string, key: string, view: ConfigView, cat
   const bindings = element("details");
   bindings.append(element("summary", t("同时调整用途绑定", "Update assignments too")));
   const assignments = saved ? undefined : bindingFields(bindings, view, catalog, {
-    id, ref, draws: () => protocol === "openai-responses" && flags.imageOutput.value === "true",
+    id, ref, enabled, draws: () => protocol === "openai-responses" && flags.imageOutput.value === "true",
   });
   if (assignments?.mainChoice) {
     const choice = assignments.mainChoice;
@@ -139,7 +141,7 @@ export function createModelEditor(id: string, key: string, view: ConfigView, cat
       if (field.value.includes("{file:")) return invalid(field, t("模型字段不接受文件引用。", "Model fields can’t contain file references."));
       patch[name] = field.value;
     }
-    if (format.value !== currentFormat) patch.responseFormat = format.value;
+    if (format.value !== (saved?.responseFormat ?? "")) patch.responseFormat = format.value;
     for (const name of Object.keys(numbers) as (keyof typeof numbers)[]) {
       const field = numbers[name];
       if (!field.validity.badInput && field.value === field.defaultValue) continue;
@@ -161,12 +163,26 @@ export function createModelEditor(id: string, key: string, view: ConfigView, cat
       const { value } = flags[name];
       if (value && value !== saved?.[name]?.toString()) patch[name] = value === "true";
     }
-    if (saved && !Object.keys(patch).length && !main.checked) return form.inform();
+    const setMain = saved && enabled && main.checked && !main.defaultChecked;
+    if (saved && !Object.keys(patch).length && !setMain) return form.inform();
     const changes = assignments ? assignments.read() : [];
     if (!changes) return;
-    if (saved && main.checked) changes.push({ op: "set_binding", slot: "main", ref });
+    if (setMain) changes.push({ op: "set_binding", slot: "main", ref });
     if (!saved || Object.keys(patch).length) changes.unshift({ op: "put_model", provider_id: id, model_key: key, fields: patch });
     return changes;
   }
-  return { ...form, operations };
+  function stage(ops: ConfigOperation[]) {
+    for (const op of ops) {
+      if (op.op === "put_model" && saved) {
+        const limit = { ...saved.limit, ...op.fields.limit };
+        Object.assign(saved, op.fields);
+        if (op.fields.limit) saved.limit = limit;
+        for (const [name, field] of Object.entries(flags)) {
+          if (Object.hasOwn(op.fields, name)) field.querySelector('option[value=""]')?.remove();
+        }
+      }
+      if (op.op === "set_binding" && op.slot === "main") main.disabled = true;
+    }
+  }
+  return { ...form, operations, stage };
 }

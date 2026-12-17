@@ -261,11 +261,11 @@ export function createWorkflowEdges(draft: WorkflowDraft, options: EdgeOptions) 
     form.replaceChildren(header);
     if (original) {
       form.append(element("p", description(original, index), "workflow-muted"));
-      actions.append(button(t("删除…", "Delete…"), remove, "workflow-link-delete"));
+      actions.append(button(t("删除…", "Delete…"), remove, "danger-outline workflow-link-delete"));
     }
     form.append(note, line, endpoints, ports, budget, problem, actions);
     let picking = from;
-    let deletion: HTMLElement | undefined;
+    let deletion: HTMLDialogElement | undefined;
     const others = graph.edges.filter(edge => edge !== original);
     const occupied = new Set(others.filter(e => e.kind === "artifact").map(e => JSON.stringify([e.to, e.input_port])));
     const rows = Array.from(nodes.values());
@@ -344,8 +344,8 @@ export function createWorkflowEdges(draft: WorkflowDraft, options: EdgeOptions) 
       // An in-progress edit invalidates a previous save confirmation even
       // when the user types the old value back. Apply only on confirmation.
       if (changed) {
+        deletion?.close();
         deletion?.remove();
-        actions.hidden = false;
         draft.changed();
       }
       const edge = value();
@@ -410,17 +410,23 @@ export function createWorkflowEdges(draft: WorkflowDraft, options: EdgeOptions) 
 
     function remove() {
       const warning = element("p", t("确认删除此连线？保留节点、端口和终点。", "Delete this edge? Nodes, ports and terminals will be kept."), "workflow-link-warning");
-      const cancel = button(t("保留连线", "Keep edge"), () => { confirmation.remove(); actions.hidden = false; focus(); });
-      const confirmation = element("div", "", "workflow-edit-actions");
+      const cancel = button(t("保留连线", "Keep edge"), () => {
+        confirmation.close();
+        confirmation.remove();
+      });
+      const confirmation = element("dialog", "", "workflow-edit-confirm");
+      confirmation.setAttribute("aria-label", warning.textContent!);
+      confirmation.oncancel = event => { event.preventDefault(); cancel.click(); };
+      cancel.autofocus = true;
       confirmation.append(warning, cancel, button(t("确认删除", "Confirm deletion"), () => {
-        if (!options.current() || !form.contains(confirmation) || graph.edges[index] !== original) return;
+        if (!confirmation.open || !options.current() || !form.contains(confirmation) || graph.edges[index] !== original) return;
+        confirmation.close();
         graph.edges.splice(index, 1);
         finish(graph.edges[Math.min(index, graph.edges.length - 1)], true);
-      }, "workflow-link-delete"));
-      actions.hidden = true;
+      }, "danger"));
       deletion = confirmation;
       form.append(confirmation);
-      cancel.focus();
+      confirmation.showModal();
     }
 
     active = { focus, pick, cancel: () => finish(original) };

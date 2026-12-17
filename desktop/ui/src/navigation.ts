@@ -1,6 +1,7 @@
 import { t, locale } from "./i18n";
 import { agentNames, showAgent, statusNames } from "./agent-mark";
 import type { NavigationList, SessionEntry, ThreadSession } from "./session";
+import { iconButton, starIcon } from "./star-icons";
 import { element } from "./turn";
 import type { WorkspaceSummary } from "./types";
 
@@ -33,14 +34,19 @@ function projectRow(open: (path: string) => void) {
   const name = element("span", "", "nav-name");
   const count = element("span", "", "tree-count");
   const time = element("time");
-  const path = element("span", "", "nav-path");
-  button.onclick = () => open(button.value);
-  button.append(name, count, time, path);
-  item.append(button);
+  const tools = element("div", "", "project-actions");
+  const add = iconButton(element("button", "", "quiet icon"), "plus", t("新对话", "New conversation"));
+  button.setAttribute("aria-expanded", "false");
+  button.onclick = add.onclick = () => open(button.value);
+  button.append(starIcon("chevron"), name, count);
+  tools.append(add);
+  item.className = "project-line";
+  item.append(button, tools);
   function update(row: WorkspaceSummary) {
     updated(time, row.updated_at);
     name.textContent = projectName(row.workspace);
-    path.textContent = button.value = row.workspace;
+    button.value = row.workspace;
+    add.setAttribute("aria-label", add.title + " · " + row.workspace);
     count.textContent = row.tree_count.toLocaleString(locale);
     count.title = (locale === "zh-CN" ? `${count.textContent} 个会话` : `Conversations · ${count.textContent}`);
     button.title = `${row.workspace}\n${count.title} · ${time.title}`;
@@ -118,19 +124,17 @@ function listView<T extends { updated_at: string }>(section: string, label: stri
   load: (more: boolean) => void, row: (key: string) => { item: HTMLLIElement; update: (data: T) => void; sync?(): void }) {
   const panel = byId(section);
   const rows = panel.querySelector("ul")!;
-  const viewport = rows.parentElement!;
+  const viewport = rows.closest<HTMLElement>(".nav-scroll")!;
   const rendered = new Map<string, ReturnType<typeof row>>();
   const status = panel.querySelector("p")!;
-  const count = panel.querySelector(".nav-count")!;
-  const refresh = panel.querySelector<HTMLButtonElement>(".icon")!;
+  const refresh = byId<HTMLButtonElement>("project-refresh");
   const next = panel.querySelector<HTMLButtonElement>(".more")!;
   const source = panel.querySelector<HTMLButtonElement>("#session-source");
   let shown: Map<string, T> | undefined;
   let current: NavigationList<T> | null = null;
-  refresh.onclick = () => { if (!current?.busy) load(false); };
   next.onclick = () => { if (current && !current.busy) load(!!current.next && current.failed !== "refresh"); };
 
-  function render(list: NavigationList<T> | null, selected: string, query: string, switchable = false, offline = false) {
+  function render(list: NavigationList<T> | null, selected: string, offline: boolean, switchable = false) {
     panel.hidden = !list;
     current = list;
     const active = document.activeElement;
@@ -165,19 +169,16 @@ function listView<T extends { updated_at: string }>(section: string, label: stri
       shown = list?.items;
     }
     if (!list) return;
-    let visible = 0;
-    rows.querySelectorAll<HTMLButtonElement>("li > button:first-child").forEach((button) => {
-      rendered.get(button.value)?.sync?.();
-      const hidden = !!query && !button.value.toLowerCase().includes(query)
-        && !button.querySelector(".nav-name")!.textContent!.toLowerCase().includes(query);
-      button.parentElement!.hidden = hidden;
-      button.setAttribute("aria-current", String(button.value === selected));
-      if (!hidden) visible++;
-    });
+    for (const [key, view] of rendered) {
+      view.sync?.();
+      const button = view.item.querySelector("button")!;
+      if (section === "projects") {
+        view.item.hidden = button.value === selected;
+        view.item.querySelectorAll("button").forEach(control => { control.disabled = offline; });
+      } else button.setAttribute("aria-current", String(key === selected));
+    }
     const size = list.items.size;
-    count.textContent = (query ? `${visible.toLocaleString(locale)}/${size.toLocaleString(locale)}` : size.toLocaleString(locale)) + (list.truncated ? "+" : "");
-    next.disabled = refresh.disabled = offline;
-    refresh.setAttribute("aria-disabled", String(offline || list.busy));
+    next.disabled = offline;
     next.setAttribute("aria-disabled", String(offline || list.busy));
     if (!list.busy && !list.failed && !list.next && document.activeElement === next) refresh.focus({ preventScroll: true });
     next.hidden = !list.failed && !list.next && document.activeElement !== next;
@@ -192,12 +193,11 @@ function listView<T extends { updated_at: string }>(section: string, label: stri
     if (list.partial) notes.push(t("部分记录无法读取。", "Some records could not be read."));
     if (list.truncated) notes.push(list.recent ? t("仅列出最近 50 个会话。", "Only the 50 most recent conversations are listed.")
       : t("未列全，仅已加载项按更新时间排序。", "Partial list. Loaded items are sorted by last update."));
-    if (!size && !list.busy && !list.failed && !offline) {
+    if (!size && !list.busy && !list.failed && !offline && (section !== "projects" || !selected)) {
       notes.push(list.partial
         ? (locale === "zh-CN" ? `未读到可用${label}。` : `Couldn’t read any usable ${label}.`)
         : (locale === "zh-CN" ? `暂无${label}。` : `No ${label} yet.`));
     }
-    if (size && !visible) notes.push(locale === "zh-CN" ? `已加载的${label}中无匹配项。` : `No matches in loaded ${label}.`);
     const notice = notes.join(t("", " "));
     if (status.textContent !== notice) status.textContent = notice;
     status.hidden = !notes.length;
@@ -211,7 +211,22 @@ function listView<T extends { updated_at: string }>(section: string, label: stri
 }
 
 export function createNavigation(session: ThreadSession, openWorkspace: (path: string) => void, openTree: (id: string) => void) {
-  const search = byId<HTMLInputElement>("nav-search");
+  const toggle = byId<HTMLButtonElement>("project-toggle");
+  toggle.prepend(starIcon("chevron"));
+  const children = byId("project-children");
+  const viewport = children.closest(".nav-scroll")!;
+  const refresh = iconButton(byId("project-refresh"), "refresh", t("刷新项目和会话", "Refresh projects and chats"));
+  iconButton(byId("project"), "plus", t("打开项目", "Open project"));
+  iconButton(byId("open-editor"), "editor", t("在外部编辑器中打开", "Open in external editor"));
+  iconButton(byId("new-thread"), "plus", t("新对话", "New conversation"));
+  function expand(open: boolean) {
+    children.hidden = !open;
+    toggle.setAttribute("aria-expanded", String(open));
+  }
+  toggle.onclick = () => expand(children.hidden);
+  refresh.onclick = () => {
+    if (!session.projects?.busy && !session.sessions?.busy) session.refreshRoots();
+  };
   const source = byId<HTMLButtonElement>("session-source");
   const projects = listView<WorkspaceSummary>("projects", t("项目", "projects"),
     (more) => void session.loadProjects(more), () => projectRow(openWorkspace));
@@ -219,27 +234,33 @@ export function createNavigation(session: ThreadSession, openWorkspace: (path: s
     (more) => void session.loadSessions(more), (id) => sessionRow(id, openTree, session));
   let path = "";
   source.onclick = () => {
-    byId("refresh").focus();
+    refresh.focus();
     void session.loadSessions(false, !session.sessions?.recent);
   };
-  search.oninput = render;
-  search.onkeydown = (event) => {
-    if (event.key === "Escape" && search.value && !event.isComposing) event.stopPropagation();
-  };
-
+  let tree = "";
   function render() {
     const { workspace, selectedTree, hasIndex, hasRecent } = session;
-    search.hidden = !hasIndex && !(workspace && hasRecent);
-    search.placeholder = !workspace ? t("搜索已加载项目", "Search loaded projects") : hasIndex ? t("搜索已加载项目与会话", "Search loaded items") : t("搜索最近会话的树 ID", "Search recent tree IDs");
-    if (path !== workspace || search.hidden) search.value = "";
-    path = workspace;
-    const query = search.value.trim().toLowerCase();
-    projects.render(session.projects, workspace, query);
-    sessions.render(session.sessions, selectedTree, query, hasIndex && hasRecent, session.connection.status !== "connected");
+    const offline = session.connection.status !== "connected";
+    refresh.hidden = !hasIndex && !(hasRecent && workspace);
+    refresh.disabled = offline;
+    refresh.setAttribute("aria-disabled", String(!!(session.projects?.busy || session.sessions?.busy)));
+    byId("current-project").hidden = !workspace;
+    toggle.title = workspace;
+    toggle.setAttribute("aria-label", workspace);
+    byId("current-workspace").textContent = projectName(workspace);
+    const size = session.sessions?.items.size;
     const recent = session.sessions?.recent;
-    byId("session-label").textContent = recent ? t("最近会话", "Recent conversations") : t("会话", "Conversations");
+    const count = byId("count");
+    count.textContent = size === undefined ? "" : size.toLocaleString(locale) + (session.sessions?.truncated ? "+" : "");
+    count.title = recent ? t("最近会话", "Recent conversations") : t("已加载会话", "Loaded conversations");
+    if (workspace !== path || selectedTree !== tree) expand(true);
+    if (workspace !== path) viewport.scrollTop = 0;
+    path = workspace;
+    tree = selectedTree;
+    projects.render(session.projects, workspace, offline);
+    sessions.render(session.sessions, selectedTree, offline, hasIndex && hasRecent);
     source.textContent = recent ? t("切回标题列表", "Show titles") : t("改看最近会话", "Show recent conversations");
     byId("manual-info").hidden = !workspace || session.connection.status !== "connected" || hasIndex || hasRecent;
   }
-  return { render, syncSelected: () => sessions.sync(session.selectedTree) };
+  return { render, expand: () => expand(true), syncSelected: () => sessions.sync(session.selectedTree) };
 }

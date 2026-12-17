@@ -152,6 +152,7 @@ export function openWorkflowPresets(host: HTMLElement, session: ThreadSession, s
       content.hidden = false;
       next();
     });
+    drop.className = "danger";
     discard.replaceChildren(element("p", t("放弃未保存的预设更改？已建项会保留。", "Discard unsaved changes? Completed saves will remain.")), keep, drop);
     discard.hidden = false;
     content.hidden = true;

@@ -2,6 +2,17 @@
 // https://github.com/tabler/tabler-icons/tree/v3.58.0/icons/outline
 // Joined absolute subpaths and replaced the SVG wrappers with a shared, decorative DOM element.
 const paths = {
+  // Additional strokes for the desktop controls.
+  editor: "M12 4H4v16h16v-8M14 3h7v7M11 13 21 3",
+  search: "M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0M15 15l6 6",
+  bell: "M5 10a7 7 0 0 1 14 0v3l2 4H3l2-4zM10 20q2 2 4 0",
+  diff: "M4 7h9M8.5 2.5v9M11 17h9",
+  down: "M12 4v16M5 13l7 7 7-7",
+  copy: "M8 8h12v13H8zM4 16V3h12",
+  info: "M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0M12 11v5m0-9v.1",
+  handoff: "M4 18v-2a7 7 0 0 1 7-7h9m-5-5 5 5-5 5",
+  check: "m4 12 5 5L20 6",
+  close: "M6 6l12 12M18 6 6 18",
   agent: "M6 6a2 2 0 0 1 2 -2h8a2 2 0 0 1 2 2v4a2 2 0 0 1 -2 2h-8a2 2 0 0 1 -2 -2l0 -4 M12 2v2 M9 12v9 M15 12v9 M5 16l4 -2 M15 14l4 2 M9 18h6 M10 8v.01 M14 8v.01", // robot.svg
   workflow: "M3 17a2 2 0 0 1 2 -2h2a2 2 0 0 1 2 2v2a2 2 0 0 1 -2 2h-2a2 2 0 0 1 -2 -2l0 -2 M15 17a2 2 0 0 1 2 -2h2a2 2 0 0 1 2 2v2a2 2 0 0 1 -2 2h-2a2 2 0 0 1 -2 -2l0 -2 M9 5a2 2 0 0 1 2 -2h2a2 2 0 0 1 2 2v2a2 2 0 0 1 -2 2h-2a2 2 0 0 1 -2 -2l0 -2 M6 15v-1a2 2 0 0 1 2 -2h8a2 2 0 0 1 2 2v1 M12 9l0 3", // sitemap.svg
   star: "M12 17.75l-6.172 3.245l1.179 -6.873l-5 -4.867l6.9 -1l3.086 -6.253l3.086 6.253l6.9 1l-5 4.867l1.179 6.873l-6.158 -3.245",
@@ -33,4 +44,11 @@ export function starIcon(name: keyof typeof paths): SVGSVGElement {
   path.setAttribute("d", paths[name]);
   svg.append(path);
   return svg;
+}
+
+export function iconButton(button: HTMLButtonElement, name: keyof typeof paths, title: string) {
+  button.title = title;
+  button.setAttribute("aria-label", title);
+  button.replaceChildren(starIcon(name));
+  return button;
 }

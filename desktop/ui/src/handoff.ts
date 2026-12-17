@@ -1,6 +1,7 @@
 import { t, locale } from "./i18n";
+import { failureCapsule, failureOf, failureSlot } from "./failure";
 import { get_turn_handoff, prepare_handoff, type WriteGuard } from "./bridge";
-import { sharedBrowser } from "./shared-context";
+import { sharedBrowser, updateSharedReceipts } from "./shared-context";
 import { questionDigest, sameSelection, supportsShared } from "./shared-wire";
 import { confirmation, matchesReceipt, nextPreparation, observeReceipt, type PreparedTransfer } from "./handoff-recovery";
 import { importPreview, importStatus } from "./handoff-import";
@@ -88,7 +89,6 @@ export function transferTarget({ input, prepare }: HandoffRequest): StartTurnPar
 
 export function createHandoff(session: ThreadSession, inputField: HTMLTextAreaElement,
   submit: (params: StartTurnParams, transfer: HandoffRequest) => void, currentHash: () => string | undefined) {
-  const panel = document.getElementById("conversation-cards")!;
   const details = element("button", t("查询交接记录", "Look up handoff"), "quiet");
   const materials = element("button", t("资料", "Context"), "quiet shared-open");
   materials.title = t("查找与管理本对话的共享资料", "Find and manage shared context for this chat");
@@ -107,45 +107,45 @@ export function createHandoff(session: ThreadSession, inputField: HTMLTextAreaEl
     if (!ack || !root) return;
     const instance = ack.instance_id;
     if (active) {
-      active.card.scrollIntoView({ block: "start" });
       active.card.focus({ preventScroll: true });
       return;
     }
-    const card = element("section", "", "chat-card handoff");
-    card.tabIndex = -1;
+    const card = element("dialog", "", "handoff");
     card.setAttribute("aria-label", title);
     const header = element("div", "", "line");
     const close = element("button", t("关闭", "Close"), "quiet");
     if (preview) close.textContent = t("取消交接", "Cancel handoff");
     header.append(element("h2", title), close);
     card.append(header);
-    panel.append(card);
+    document.body.append(card);
     const page = {
       root, card, preview,
-      valid: () => active?.card === card && card.isConnected && negotiated() === ack && ack.instance_id === instance
+      valid: () => active?.card === card && card.open && card.isConnected && negotiated() === ack && ack.instance_id === instance
         && session.generation === generation && session.workspace === workspace
         && session.selectedTree === root.tree_id && session.root?.run_id === root.run_id,
       refresh(_compacted: boolean) {},
       close() {
         if (active?.card !== card) return;
         active = undefined;
-        if (card.contains(document.activeElement)) inputField.focus({ preventScroll: true });
+        card.querySelectorAll<HTMLDialogElement>("dialog[open]").forEach(child => child.close());
+        card.close();
+        if (document.activeElement === document.body) inputField.focus({ preventScroll: true });
         card.remove();
       },
     };
     active = page;
     close.onclick = page.close;
-    card.onkeydown = event => {
-      if (event.defaultPrevented || event.key !== "Escape" || event.isComposing || event.keyCode === 229) return;
+    card.oncancel = event => {
       event.preventDefault();
       page.close();
     };
-    close.focus({ preventScroll: true });
-    card.scrollIntoView({ block: "start" });
+    close.autofocus = true;
+    card.showModal();
     return page;
   }
 
   function update(compacted = false) {
+    updateSharedReceipts(session);
     const state = session.root?.handoff_state;
     const ack = negotiated();
     materials.hidden = !session.root || session.root.effort_locked === true || !ack || !supportsShared(ack);
@@ -200,6 +200,7 @@ export function createHandoff(session: ThreadSession, inputField: HTMLTextAreaEl
     label.append(caption, editor);
     label.hidden = true;
     const status = element("p", "", "feedback");
+    const problem = failureSlot();
     status.setAttribute("role", "status");
     const actions = element("div", "", "line");
     const refresh = element("button", t("重新准备", "Prepare again"));
@@ -221,7 +222,7 @@ export function createHandoff(session: ThreadSession, inputField: HTMLTextAreaEl
     const cancel = element("button", t("取消", "Cancel"), "quiet");
     cancel.onclick = page.close;
     actions.prepend(cancel);
-    card.append(route, outcome, details, contextArea, previous, label, status, element("h3", t("下一轮任务", "Next task")), element("p", input, "sent"), actions);
+    card.append(route, outcome, details, contextArea, previous, label, status, problem.host, element("h3", t("下一轮任务", "Next task")), element("p", input, "sent"), actions);
 
     let prepared: PreparedTransfer | undefined;
     let selection: HandoffContext | undefined;
@@ -231,6 +232,7 @@ export function createHandoff(session: ThreadSession, inputField: HTMLTextAreaEl
     let loading = false;
     let version = 0;
     function edit() {
+      problem.show();
       ++version;
       edited = true;
       loading = false;
@@ -255,6 +257,7 @@ export function createHandoff(session: ThreadSession, inputField: HTMLTextAreaEl
       info.replaceChildren(...metadata(record));
       contextArea.replaceChildren();
       const replace = plan?.action === "replace";
+      confirm.className = replace ? "warning" : "primary";
       confirm.textContent = replace ? t("压缩并新开会话", "Compact and start a new session") : t("确认交接并发送", "Confirm handoff and send");
       caption.textContent = replace ? t("确认材料（可编辑）", "Material to review and edit") : t("交接正文", "Handoff text");
       const reason = plan?.reason === "resume_unsupported"
@@ -288,6 +291,7 @@ export function createHandoff(session: ThreadSession, inputField: HTMLTextAreaEl
               selection = next;
               editor.readOnly = confirm.disabled = true;
               refresh.disabled = false;
+              refresh.classList.toggle("warning", custom);
               refresh.textContent = custom ? t("按选排重建，替换手改文字", "Rebuild and replace custom text") : t("重新准备", "Prepare again");
               status.textContent = t("上方为旧预览。重建保留删项，手改原稿可复制。", "The preview above is outdated. Rebuilding keeps exclusions. Custom text remains available to copy.");
             },
@@ -310,6 +314,7 @@ export function createHandoff(session: ThreadSession, inputField: HTMLTextAreaEl
       editor.scrollTop = 0;
       label.hidden = editor.readOnly = confirm.disabled = false;
       refresh.disabled = true;
+      refresh.classList.remove("warning");
       refresh.textContent = t("重新准备", "Prepare again");
       status.textContent = byteCount(record.bytes) + t("修改正文后须重新准备。", "Prepare again after editing the text.");
     }
@@ -321,6 +326,7 @@ export function createHandoff(session: ThreadSession, inputField: HTMLTextAreaEl
       loading = editor.readOnly = confirm.disabled = refresh.disabled = true;
       contextArea.inert = true;
       status.textContent = t("正在准备交接…", "Preparing handoff…");
+      problem.show();
       try {
         const body = edited ? editor.value : undefined;
         const context = selection ?? prepared?.context;
@@ -337,6 +343,7 @@ export function createHandoff(session: ThreadSession, inputField: HTMLTextAreaEl
         const hint = !label.hidden && (error as BridgeError | null)?.code === "invalid_handoff"
           ? t("请保留完整编号块或整块删除，媒体提示也计入正文上限。", "Keep or remove entire numbered blocks. The limit includes media notices.") : "";
         status.textContent = t("准备失败 · ", "Preparation failed · ") + [writeError(error).message, hint].filter(Boolean).join(" · ");
+        problem.show(failureOf(error));
         refresh.disabled = false;
       } finally {
         if (current()) {
@@ -417,9 +424,11 @@ export function createHandoff(session: ThreadSession, inputField: HTMLTextAreaEl
             ? [element("p", modelHint(record.reason ?? "handoff_delivery_unconfirmed"), "handoff-reason")] : []),
           ...metadata(record));
       } catch (error) {
-        if (query === params && page.valid()) result.replaceChildren(current()
-          ? t("读取失败 · ", "Could not load · ") + writeError(error).message
-          : t("会话已更新，请重新查询。", "Conversation updated. Look up the record again."));
+        if (query !== params || !page.valid()) return;
+        if (!current()) return result.replaceChildren(t("会话已更新，请重新查询。", "Conversation updated. Look up the record again."));
+        result.replaceChildren(t("读取失败 · ", "Could not load · ") + writeError(error).message);
+        const failure = failureOf(error);
+        if (failure) result.append(failureCapsule(failure));
       }
     };
     page.refresh = compacted => {

@@ -4,22 +4,47 @@
 }
 
 .reply-activity {
+  padding-top: 0.75rem;
+  color: var(--muted);
+  font-size: 0.8125rem;
+}
+.reply-activity > summary {
   display: flex;
   align-items: center;
   gap: 0.5rem;
-  padding-block-start: 0.75rem;
-  color: var(--muted);
-  font-size: 0.8125rem;
+  width: fit-content;
+  max-width: 100%;
+  border-radius: 1.125rem;
+  background: var(--side);
+  border: 1px solid var(--line);
+  padding: 0.3125rem 0.75rem;
   line-height: 1.5;
   white-space: nowrap;
 }
-.reply-activity::before {
+.reply-activity > summary::before {
   content: "";
-  flex: 0 0 0.75rem;
-  height: 0.75rem;
+  flex: none;
+  width: 0.5rem;
+  height: 0.5rem;
+  border-radius: 50%;
   background: var(--accent);
-  clip-path: polygon(50% 0, 64% 36%, 100% 50%, 64% 64%, 50% 100%, 36% 64%, 0 50%, 36% 36%);
 }
+.reply-activity.has-warning > summary::before { background: var(--warn); }
+.reply-activity > summary svg { flex: none; }
+.reply-activity[open] > summary svg { transform: rotate(180deg); }
+.reply-activity > code {
+  display: block;
+  margin-block: 0.5rem;
+  font-size: 0.75rem;
+  user-select: all;
+}
+.reply-activity > ul > li {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+.reply-activity .tool-warning summary { color: var(--warn); }
 .reply-activity [role="status"] {
   overflow: hidden;
   text-overflow: ellipsis;
@@ -31,7 +56,7 @@
 .reply-activity [role="timer"], .output-end { font-variant-numeric: tabular-nums; }
 
 @media (prefers-reduced-motion: no-preference) {
-  .reply-activity:not([hidden])::before {
+  .reply-activity:not([hidden]) > summary::before {
     animation: reply-pulse 1.8s ease-in-out infinite;
   }
   @keyframes reply-pulse {

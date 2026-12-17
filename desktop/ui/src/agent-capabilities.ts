@@ -4,7 +4,7 @@ import { validThoughtLevel } from "./bridge";
 import { managedByProgram } from "./acp-command";
 import { permissionNames } from "./first-setup";
 import { officialProducts, productFor } from "./model-presets";
-import { element } from "./turn";
+import { antigravityImageHint, element } from "./turn";
 import type { ACPInspectReport, Capability, Negotiated, OfficialCLICheckReport, OfficialModelsDiscoverReport, ProviderView } from "./types";
 
 const supported = t("支持", "Supported");
@@ -57,7 +57,7 @@ export function agentCapabilities(provider: ProviderView, connection: () => Nego
     const has = (cap: Capability) => !!ack?.capabilities.includes(cap);
     const installed = discovery?.programs.find(item => item.id === discovery?.installation_id);
     const current = probe;
-    const reported = current?.state === "ok";
+    const reported = !!current?.capabilities;
     const local = cli?.local;
     const number = reported ? current.agent_version : local ? local.version : installed?.version;
     const source = reported ? t("程序自报", "Self-reported") : local ? t("本机检查", "Local check") : installed
@@ -83,18 +83,18 @@ export function agentCapabilities(provider: ProviderView, connection: () => Nego
     row(t("权限", "Permissions"), access, command ? t("原生模式不代表固定权限", "Native modes have no assumed permissions")
       : t("下方可调整，保存后从下轮生效", "Change below for the next turn after saving"));
     row(t("对话", "Chat"), product ? conditional : unavailable, managed
-      ? t("持久化 agent 文本对话，不限步数", "Persistent agent text chat without step limits")
-      : t("持久化 agent 文本主对话，宿主规则为空，不限步数", "Persistent agent text root, no host rules or step limit"));
+      ? t("持久化 agent 对话，不限步数", "Persistent agent chat without step limits")
+      : t("持久化 agent 对话，宿主规则为空，不限步数", "Persistent agent chat without host rules or step limits"));
     row(t("严格只读", "Strict read-only"), unavailable);
     row(t("模型", "Models"), product ? supported : unavailable, command
       ? t("@default 沿用程序默认，可手填或检查后选择", "@default uses the program default. Enter IDs or check to select")
       : t("可手填，列表不保证账号权限", "Manual IDs accepted. Account access unverified"));
     if (command) {
-      row(t("程序模式", "Program mode"), !reported ? unknown : option(current, "mode") ? supported : unavailable,
+      row(t("程序模式", "Program mode"), current?.state !== "ok" ? unknown : option(current, "mode") ? supported : unavailable,
         provider.acp_mode ?? t("程序默认", "Program default"));
     }
     const savedLevels = Object.values(provider.supported_efforts ?? {}).some(values => values.length);
-    const levels = command && !savedLevels ? !reported ? unknown : currentLevels(current) ? conditional : unavailable : conditional;
+    const levels = command && !savedLevels ? current?.state !== "ok" ? unknown : currentLevels(current) ? conditional : unavailable : conditional;
     row(t("推理强度", "Reasoning effort"), (command || managed) && has("turn_effort") ? levels : unavailable,
       agy ? t("使用对应档位的完整模型名", "Use the full model name for each variant")
       : command || managed ? t("仅限对应模型的已保存档位", "Only saved levels for the exact model") : "");
@@ -108,12 +108,23 @@ export function agentCapabilities(provider: ProviderView, connection: () => Nego
         : t("程序实际发出的可核验请求需你决定", "Decide verified requests sent by the program"));
     row(t("提问", "Questions"), (managed || command) && has("human_interactions") ? conditional : unavailable,
       command ? t("简单表单逐项回答，可拒答，复核后提交", "Simple forms support decline and review before submission") : "");
-    row(t("用量", "Usage"), managed || command ? conditional : unavailable,
-      command ? t("仅展示上下文和可选的会话费用快照，不计作单轮账单", "Context and optional session cost snapshots only, no per-turn billing")
+    row(t("用量", "Usage"), managed || provider.driver === "acp" ? conditional : unavailable,
+      provider.driver === "acp" ? t("仅展示上下文和可选的会话费用快照，不计作单轮账单", "Context and optional session cost snapshots only, no per-turn billing")
         : managed ? t("按程序回报统计", "As reported by the program") : "");
-    row(t("媒体", "Media"), managed && has("media_output") ? conditional : unavailable,
-      managed ? t("仅可调用已启用的专用绘图工具，不接收附件", "Configured drawing tool only. No attachments") : t("纯文本", "Text only"));
-    row(t("宿主子任务", "Host subtasks"), managed ? conditional : unavailable);
+    const image = current?.capabilities?.image;
+    row(t("图片输入", "Image input"), !product || agy || !has("media_attachments") || image === false ? unavailable : conditional,
+      agy ? antigravityImageHint
+      : product === "codex" ? t("每轮最多 16 张，单张 10 MiB", "Up to 16 per turn, 10 MiB each")
+      : product === "claude" ? t("每轮最多 16 张，单张 5 MiB，编码后整条消息最多 20 MiB", "Up to 16 per turn, 5 MiB each, 20 MiB per encoded message")
+      : image === false ? t("本次握手未声明图片输入", "Image input was not advertised")
+      : image ? t("已声明 promptCapabilities.image，每轮最多 64 张，单张 10 MiB，编码后请求最多 32 MiB。以实际会话为准。",
+        "Advertised promptCapabilities.image. Up to 64 per turn, 10 MiB each, 32 MiB per encoded request, subject to session negotiation.")
+      : t("按会话的 promptCapabilities.image 协商，未确认时桌面最多 1 张、5 MiB",
+        "Negotiated via promptCapabilities.image. Until confirmed, the desktop allows one image up to 5 MiB."));
+    row(t("专用绘图工具", "Drawing tool"), managed && has("media_output") ? conditional : unavailable);
+    row(t("宿主子任务", "Host subtasks"), managed || command ? conditional : unavailable,
+      command ? t("普通对话可通过 stdio MCP 派发，也可作为无模板子任务。受权限和任务树预算限制。",
+        "Regular chats can delegate via stdio MCP or run as a subtask without a profile, subject to permissions and task limits.") : "");
     row(t("群星工作流", "Workflows"), managed && has("workflows_run") ? conditional : unavailable);
     row(t("隔离首发选模", "Isolated first-turn selection"), managed ? conditional : unavailable,
       command ? t("仅无模板对话", "Chats without templates only") : "");

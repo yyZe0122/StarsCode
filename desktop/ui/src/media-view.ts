@@ -1,9 +1,8 @@
 import { t, locale } from "./i18n";
 import { media_export, media_read, type WriteGuard } from "./bridge";
-import { uncertainWrites } from "./media-input";
 import { pathButton } from "./path-picker";
 import type { ThreadSession } from "./session";
-import { element } from "./turn";
+import { element, uncertainWrites } from "./turn";
 import { supportsVideoInput, videoMime, type BridgeError, type MediaRef, type Negotiated } from "./types";
 import "./media-view.css";
 
@@ -47,6 +46,88 @@ function releaseVideo(body: HTMLElement) {
   URL.revokeObjectURL(url);
 }
 
+// Serialize decodes across picker batches, view changes and previews. A
+// cancelled view may still have one browser decode in flight.
+let imageQueue = Promise.resolve();
+export function drawImage(blob: Blob, canvas: HTMLCanvasElement, current: () => boolean, limit = 2048) {
+  const work = imageQueue.then(() => current() ? paint(blob, canvas, current, limit) : undefined);
+  imageQueue = work.then(() => {}, () => {});
+  return work;
+}
+
+async function paint(blob: Blob, canvas: HTMLCanvasElement, current: () => boolean, limit: number) {
+  const bitmap = await createImageBitmap(blob);
+  try {
+    if (!current()) return;
+    const scale = Math.min(1, limit / Math.max(bitmap.width, bitmap.height));
+    canvas.width = Math.max(1, Math.round(bitmap.width * scale));
+    canvas.height = Math.max(1, Math.round(bitmap.height * scale));
+    canvas.getContext("2d")!.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+    return bitmap.width + " × " + bitmap.height;
+  } finally {
+    bitmap.close();
+  }
+}
+
+// Only the explicit compression action calls this. Keep the source File
+// unchanged until the user has seen and accepted the encoded result.
+export async function compressImage(file: File, limit: number, current: () => boolean) {
+  let canvas = element("canvas");
+  try {
+    if (!await drawImage(file, canvas, current, 4096)) return;
+    for (let step = 0; step < 10 && current(); step++) {
+      const blob = await new Promise<Blob | null>(resolve => canvas.toBlob(resolve, "image/webp", 0.88));
+      if (!current() || !blob || blob.type !== "image/webp") return;
+      if (blob.size && blob.size <= limit) {
+        return new File([blob], file.name.replace(/\.[^.]*$/, "") + ".webp", { type: blob.type });
+      }
+      const next = element("canvas");
+      next.width = Math.max(1, Math.floor(canvas.width * 0.75));
+      next.height = Math.max(1, Math.floor(canvas.height * 0.75));
+      next.getContext("2d")!.drawImage(canvas, 0, 0, next.width, next.height);
+      canvas.width = canvas.height = 0;
+      canvas = next;
+    }
+  } finally {
+    canvas.width = canvas.height = 0;
+  }
+}
+
+function imageCanvas(label: string) {
+  const canvas = element("canvas");
+  canvas.setAttribute("role", "img");
+  canvas.setAttribute("aria-label", label);
+  return canvas;
+}
+
+export function previewDraft(file: File, valid: () => boolean, confirm?: () => void) {
+  const title = t("预览草稿图片", "Preview draft image");
+  const view = openMediaDialog(title, valid);
+  const status = element("p", t("正在读取本地图片…", "Reading the local image…"));
+  status.setAttribute("role", "status");
+  const canvas = imageCanvas(title);
+  canvas.hidden = true;
+  view.body.append(status, canvas);
+  void drawImage(file, canvas, view.current).then(dimensions => {
+    if (!dimensions || !view.current()) return;
+    const bytes = file.size.toLocaleString(locale) + t(" 字节", " bytes");
+    status.textContent = [dimensions, bytes, confirm ? t("已压缩为 WebP", "Compressed to WebP") : t("本地文件", "Local file")].join(" · ");
+    if (confirm) {
+      const apply = element("button", t("使用压缩图", "Use compressed image"), "primary");
+      apply.onclick = () => {
+        if (!view.current()) return;
+        view.close();
+        confirm();
+      };
+      status.append(" ", apply);
+    }
+    canvas.hidden = false;
+  }, () => {
+    if (view.current()) status.textContent = t("无法解码本地图片，请重新选择。", "Could not decode the local image. Select it again.");
+  });
+  return view;
+}
+
 async function preview(body: HTMLElement, workspace: string, ref: MediaRef, guard: WriteGuard) {
   const video = videoMime(ref.mime);
   const kind = video ? t("视频", "video") : t("图片", "image");
@@ -77,21 +158,13 @@ async function preview(body: HTMLElement, workspace: string, ref: MediaRef, guar
       body.append(player);
       return;
     }
-    const bitmap = await createImageBitmap(blob);
-    try {
-      if (!guard.current()) return;
-      const canvas = element("canvas");
-      canvas.setAttribute("role", "img");
-      canvas.setAttribute("aria-label", t("已校验的图片", "Verified image"));
-      const scale = Math.min(1, 2048 / Math.max(bitmap.width, bitmap.height));
-      canvas.width = Math.max(1, Math.round(bitmap.width * scale));
-      canvas.height = Math.max(1, Math.round(bitmap.height * scale));
-      canvas.getContext("2d")!.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
-      status.textContent = bitmap.width + " × " + bitmap.height + t(" · SHA-256 已核对", " · SHA-256 verified");
-      body.append(canvas);
-    } finally {
-      bitmap.close();
-    }
+    const canvas = imageCanvas(t("已校验的图片", "Verified image"));
+    canvas.hidden = true;
+    body.append(canvas);
+    const dimensions = await drawImage(blob, canvas, guard.current);
+    if (!dimensions || !guard.current()) return;
+    status.textContent = dimensions + t(" · SHA-256 已核对", " · SHA-256 verified");
+    canvas.hidden = false;
   } catch (error) {
     if (!guard.current()) return;
     const code = (error as BridgeError)?.code;
@@ -137,6 +210,41 @@ interface ExportRecord {
 function describe(record: ExportRecord) {
   const { workspace, path, message, ref } = record;
   return [workspace, path, t("树 ID ", "Tree ID ") + ref.tree_id, "SHA-256 " + ref.sha256, message].join("\n");
+}
+
+function openMediaDialog(title: string, valid: () => boolean) {
+  const dialog = element("dialog", "", "media-view");
+  dialog.setAttribute("aria-label", title);
+  const header = element("header", "", "line");
+  const close = element("button", t("关闭", "Close"), "quiet");
+  close.autofocus = true;
+  header.append(element("h2", title), close);
+  const body = element("section");
+  body.tabIndex = 0;
+  dialog.append(header, body);
+  const current = () => dialog.open && valid();
+  const release = () => {
+    releaseVideo(body);
+    const canvas = body.querySelector("canvas");
+    if (canvas) canvas.width = canvas.height = 0;
+    body.replaceChildren();
+  };
+  const dismiss = () => {
+    release();
+    dialog.close();
+  };
+  close.onclick = dismiss;
+  dialog.oncancel = event => {
+    event.preventDefault();
+    dismiss();
+  };
+  dialog.onclose = () => {
+    release();
+    dialog.remove();
+  };
+  document.body.append(dialog);
+  dialog.showModal();
+  return { dialog, body, current, close: dismiss };
 }
 
 // One dialog owns the only active read. Durable effects are tracked separately
@@ -193,40 +301,15 @@ export class MediaViewer {
 
   private open(title: string, valid: () => boolean) {
     this.active?.close();
-    const dialog = element("dialog", "", "media-view");
-    dialog.setAttribute("aria-label", title);
-    const header = element("header", "", "line");
-    const close = element("button", t("关闭", "Close"));
-    header.append(element("h2", title), close);
-    const body = element("section");
-    body.tabIndex = 0;
-    dialog.append(header, body);
-    const current = () => dialog.open && this.active?.dialog === dialog && valid();
-    const dismiss = () => {
-      if (this.active?.dialog === dialog) delete this.active;
-      releaseVideo(body);
-      const canvas = body.querySelector("canvas");
-      if (canvas) canvas.width = canvas.height = 0;
-      body.replaceChildren();
-      dialog.close();
-    };
-    close.onclick = dismiss;
-    dialog.oncancel = event => {
-      event.preventDefault();
-      dismiss();
-    };
-    this.active = { dialog, current, close: dismiss };
-    dialog.onclose = () => {
-      if (this.active?.dialog === dialog) delete this.active;
-      dialog.remove();
+    const view = openMediaDialog(title, valid);
+    this.active = view;
+    view.dialog.addEventListener("close", () => {
+      if (this.active === view) delete this.active;
       if (document.activeElement === document.body) {
         document.getElementById("output-scroll")!.focus({ preventScroll: true });
       }
-    };
-    document.body.append(dialog);
-    dialog.showModal();
-    close.focus();
-    return { dialog, body, current };
+    });
+    return view;
   }
 
   row(ref: MediaRef, label: string, generated: boolean, ack: Negotiated) {

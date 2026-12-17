@@ -1,7 +1,9 @@
 import { t } from "./i18n";
 import { driverAgent, showAgent, type Agent } from "./agent-mark";
 import { candidateNotice } from "./candidate-notice";
-import type { ProjectedRoot } from "./projection";
+import { failureCapsule } from "./failure";
+import type { DriverSnapshots, ProjectedRoot } from "./projection";
+import { element } from "./turn";
 import type { TreeNode } from "./types";
 
 const states: Record<string, string> = {
@@ -28,6 +30,25 @@ const taskActive = document.querySelector("#task-active")!;
 const taskFailed = document.getElementById("task-failed")!;
 const taskTotal = document.querySelector("#task-total")!;
 const branches = new Map<string, ReturnType<typeof addTask>>();
+
+function renderSnapshots(panel: HTMLDetailsElement, snapshots?: DriverSnapshots) {
+  const { context_usage: usage, plan, commands, notification } = snapshots ?? {};
+  const lines: string[] = [];
+  if (usage) {
+    lines.push(t("上下文", "Context") + " · " + usage.used_tokens + " / " + usage.window_tokens);
+  }
+  if (notification) lines.push(t("最新通知", "Latest notice") + " · " + notification.level + "\n" + notification.message);
+  if (plan?.entries.length) {
+    const status = { pending: t("待办", "Pending"), in_progress: t("进行中", "In progress"), completed: t("已完成", "Completed") };
+    lines.push(t("计划", "Plan"), ...plan.entries.map(e => [status[e.status], e.priority, e.content].filter(Boolean).join(" · ")));
+  }
+  if (commands?.commands.length) {
+    lines.push(t("程序命令（仅展示）", "Program commands (display only)"),
+      ...commands.commands.map(c => [c.name, c.description, c.input_hint].filter(Boolean).join(" · ")));
+  }
+  panel.hidden = !lines.length;
+  panel.lastElementChild!.textContent = lines.join("\n");
+}
 
 function addTask(node: TreeNode) {
   const item = document.createElement("li");
@@ -65,9 +86,12 @@ function addTask(node: TreeNode) {
   history.dataset.taskId = node.task_id;
   history.title = name;
   actions.append(history);
-  row.append(toggle, state, identity, actions);
+  const snapshots = element("details", "", "driver-snapshots");
+  snapshots.hidden = true;
+  snapshots.append(element("summary", t("程序动态", "Agent updates")), element("div"));
+  row.append(toggle, state, identity, actions, snapshots);
   item.append(row, children);
-  return { item, row, children, state, history, agent };
+  return { item, row, children, state, history, agent, snapshots };
 }
 
 export function renderTree(root: ProjectedRoot | null, previous: ProjectedRoot | null,
@@ -82,7 +106,9 @@ export function renderTree(root: ProjectedRoot | null, previous: ProjectedRoot |
     }
   }
   if (root.tree_state === previous?.tree_state && root.candidates === previous?.candidates
-    && root.taskDrivers === previous?.taskDrivers && branches.get(root.tree_id)?.agent.dataset.agent === currentAgent) return;
+    && root.snapshots === previous?.snapshots
+    && root.taskDrivers === previous?.taskDrivers && root.taskFailures === previous?.taskFailures
+    && branches.get(root.tree_id)?.agent.dataset.agent === currentAgent) return;
 
   let active = 0;
   let failed = 0;
@@ -114,6 +140,13 @@ export function renderTree(root: ProjectedRoot | null, previous: ProjectedRoot |
       branch.history.setAttribute("aria-label", branch.history.title + " · " + action);
     }
     const notice = root.candidates?.get(node.task_id);
+    const snapshots = root.snapshots?.get(node.task_id);
+    if (snapshots !== previous?.snapshots?.get(node.task_id)) renderSnapshots(branch.snapshots, snapshots);
+    const failure = root.taskFailures?.get(node.task_id);
+    if (failure !== previous?.taskFailures?.get(node.task_id)) {
+      branch.row.querySelector(".failure-capsule")?.remove();
+      if (failure && node.state === "failed") branch.row.append(failureCapsule(failure));
+    }
     if (notice !== previous?.candidates?.get(node.task_id)) {
       branch.row.querySelector(".candidate-notice")?.remove();
       if (notice) branch.row.append(candidateNotice(notice));
@@ -128,6 +161,7 @@ export function renderTree(root: ProjectedRoot | null, previous: ProjectedRoot |
   const failure = failed && beforeStart === failed ? t(`启动前失败 ${failed}`, `${failed} failed before start`)
     : t(`失败 ${failed}`, `${failed} failed`);
   if (taskFailed.textContent !== failure) taskFailed.textContent = failure;
+  summary.title = [taskCount.textContent, taskActive.textContent, failure].join(" · ");
   summary.classList.toggle("has-failures", !!failed);
   taskTotal.textContent = total ? " · " + (failed ? failure : taskCount.textContent) : "";
 }

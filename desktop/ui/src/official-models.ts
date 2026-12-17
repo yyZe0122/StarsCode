@@ -4,8 +4,9 @@ import { t } from "./i18n";
 import { invalid, officialModelError, officialPermissions } from "./first-setup";
 import { localModels, productFor } from "./model-presets";
 import { canDiscover, discoveredEfforts, localProduct, officialDiscovery } from "./official-discovery";
-import { modelLabel, officialRows } from "./official-list";
+import { modelCatalog, modelLabel, officialRows } from "./official-list";
 import { editorForm, input, label } from "./provider-editor";
+import { providerMetadata } from "./provider-metadata";
 import { element } from "./turn";
 import type { ConfigOperation, ConfigView, Negotiated, OfficialModel, OfficialProviderFields, ProviderView } from "./types";
 
@@ -13,35 +14,37 @@ export function createOfficialModels(provider: ProviderView, view: ConfigView,
   connection: () => Negotiated | undefined, workspace: () => string, requested = "") {
   if (provider.acp_profile === "local-command") return commandModels(provider, view, connection, workspace, requested);
   const info = agentCapabilities(provider, connection);
-  const form = editorForm(t("官方模型目录", "Official model catalog"), provider.id);
+  const form = editorForm(provider.display_name || provider.id);
   const { fields } = form;
   const permissions = officialPermissions(connection, provider);
-  fields.append(info.root, permissions.label, permissions.hint);
+  const metadata = providerMetadata(provider);
+  const catalog = element("h3", t("模型目录", "Model catalog"));
+  const help = element("span", "?", "setting-help");
+  help.tabIndex = 0;
+  help.title = t("最多 128 项。移出模型会清除对应强度，已有绑定保留。离线建议不代表账号权限。",
+    "Up to 128 models. Removing a model clears its effort and keeps assignments. Offline suggestions don’t guarantee account access.");
+  help.setAttribute("aria-label", help.title);
+  catalog.append(help);
+  fields.append(metadata.root, info.root, permissions.label, permissions.hint, catalog);
   // The paged catalog includes bindings. Only the selected config_get view
   // describes the full, ordered list this patch may replace.
-  const saved = provider.model_ids ?? [];
   const prefix = provider.id + "/";
   const bound = new Set([view.main, ...Object.values(view.models ?? {})]
     .filter(ref => ref.startsWith(prefix)).map(ref => ref.slice(prefix.length)));
   const product = productFor(provider);
   const local = product ? localModels(product) : [];
-  const checked = new Set(saved);
-  const original = new Map(Object.entries(provider.model_efforts ?? {}));
-  const supported = new Map(Object.entries(provider.supported_efforts ?? {}));
-  const efforts = new Map(original);
   let canReuseEffort = false;
   const custom = input("", t("可含斜线，如 vendor/model", "Slashes allowed, e.g. vendor/model"));
+  const models = modelCatalog(provider, custom, () => render(live.result()?.models ?? []));
+  const { saved, checked, original, efforts, supported } = models;
+  custom.className = "catalog-entry";
   const list = element("div", "", "official-models");
   const entries = new Map<string, HTMLInputElement>();
   const live = officialDiscovery({
     connection, saved: { provider, revision: view.saved_revision },
     product: () => localProduct(provider.driver, provider.auth_mode), models: render,
   });
-  fields.append(live.root, element("p", t("勾选要保留的模型。移出目录会清除对应强度，主模型和其他绑定不变。",
-    "Select models to keep. Removing a model from the catalog clears its reasoning effort. The main model and other bindings stay unchanged."), "setup-hint"),
-    list, label(t("手填模型 ID（不含实例前缀）", "Enter model ID without the instance prefix"), custom),
-    element("p", t("最多 128 项。离线建议来自官方文档，不代表账号权限。切换主模型请保存后返回「已添加」，点模型旁的「设为默认」。",
-      "Up to 128 entries. Suggestions come from official documentation and don’t guarantee account access. To change the main model, save, return to Saved connections and click Set as default beside the model."), "setup-hint"));
+  fields.append(live.root, list, label(t("手填模型 ID", "Custom model ID"), custom));
   if (requested && !saved.includes(requested)) {
     if (bound.has(requested) || local.includes(requested)) checked.add(requested);
     else custom.value = requested;
@@ -65,7 +68,9 @@ export function createOfficialModels(provider: ProviderView, view: ConfigView,
         const { id } = model;
         const toggle = element("input");
         toggle.type = "checkbox";
+        toggle.value = id;
         toggle.checked = checked.has(id);
+        toggle.defaultChecked = saved.includes(id);
         toggle.oninput = () => {
           if (toggle.checked) checked.add(id);
           else checked.delete(id);
@@ -125,14 +130,20 @@ export function createOfficialModels(provider: ProviderView, view: ConfigView,
       patch.model_efforts = Object.fromEntries(preferences);
     }
     // A permissions-only edit must not replace saved levels with a discovery result.
-    if (!patch.permission_mode || patch.model_ids || patch.model_efforts) {
-      const supported = discoveredEfforts(connection(), live.result(), next, provider.supported_efforts);
-      if (supported) patch.supported_efforts = supported;
+    Object.assign(patch, metadata.read());
+    if (!Object.keys(patch).length || patch.model_ids || patch.model_efforts) {
+      const levels = discoveredEfforts(connection(), live.result(), next, Object.fromEntries(supported));
+      if (levels) patch.supported_efforts = levels;
     }
     if (!Object.keys(patch).length) return form.inform();
     return [{ op: "put_provider", provider_id: provider.id, fields: patch }];
   }
-  return { ...form, operations, live, version: info.version,
+  function stage(ops: ConfigOperation[]) {
+    metadata.stage();
+    permissions.stage();
+    models.stage(ops);
+  }
+  return { ...form, operations, live, stage, removal: models.removal, version: info.version,
     modelIds: () => [...checked, ...(custom.value ? [custom.value] : [])],
     syncConnection() {
       if (canReuseEffort !== canDiscover(connection())) render(live.result()?.models ?? []);

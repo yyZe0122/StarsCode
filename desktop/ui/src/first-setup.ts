@@ -5,6 +5,7 @@ import { canConfigureACP } from "./bridge";
 import { officialProducts, officialPrograms, presets } from "./model-presets";
 import { canDiscover, discoveredEfforts, localProduct, officialDiscovery } from "./official-discovery";
 import { officialSetup } from "./official-setup";
+import { providerMetadata } from "./provider-metadata";
 import { filePicker } from "./path-picker";
 import { setupModels, validSecret } from "./setup-models";
 import { instanceChoice, offerOption, type SavedSource } from "./settings-choices";
@@ -22,8 +23,8 @@ export const requestPaths: Record<string, string> = {
 };
 
 export function firstTurnHint(driver: OfficialDriver) {
-  if (driver === "antigravity") return t("需安装 Antigravity CLI 1.5.30（agy）。仅支持无额外系统规则的 agent 文本对话。",
-    "Install Antigravity CLI 1.5.30 (agy). Only text chat in agent mode without extra system rules is supported.");
+  if (driver === "antigravity") return t("需安装 Antigravity CLI 1.5.30（agy）。Headless 仅支持无额外系统规则的 agent 文本对话。发送图片请使用支持图片的 ACP 会话。",
+    "Install Antigravity CLI 1.5.30 (agy). Headless supports text only in agent mode without extra system rules. Use an image-capable ACP session for images.");
   return (locale === "zh-CN"
     ? `首轮请核对主模型和对应后端（${driver}），使用 agent 模式。`
     : `For the first turn, verify the main model and backend (${driver}), then use agent mode.`);
@@ -76,8 +77,15 @@ export const permissionNames: Record<PermissionMode, string> = {
 export function officialPermissions(connection: () => Negotiated | undefined, saved?: ProviderView) {
   const label = element("label", t("连接权限", "Connection permissions"));
   const mode = element("select");
+  const help = element("span", "?", "setting-help");
+  if (saved) {
+    const title = element("span", label.textContent!);
+    help.tabIndex = 0;
+    title.append(help);
+    label.replaceChildren(title);
+  }
   mode.append(new Option(permissionNames.full, "full"), new Option(permissionNames.approval, "approval"));
-  const original = saved?.permission_mode ?? "full";
+  let original = saved?.permission_mode ?? "full";
   mode.value = original;
   label.append(mode);
   const hint = element("p", "", "setup-hint permission-hint");
@@ -103,6 +111,9 @@ export function officialPermissions(connection: () => Negotiated | undefined, sa
     hint.classList.toggle("warning", full || blocked());
     hint.textContent = text;
     mode.setAttribute("aria-description", text);
+    help.title = mode.title = text;
+    help.setAttribute("aria-label", text);
+    hint.hidden = !!saved && !mode.disabled;
     mode.onchange = () => show(driver);
   }
 
@@ -117,7 +128,7 @@ export function officialPermissions(connection: () => Negotiated | undefined, sa
     }
     return { permission_mode: selected };
   }
-  return { label, mode, hint, read, show, blocked, reset() { mode.value = original; } };
+  return { label, mode, hint, read, show, blocked, stage() { original = mode.value as PermissionMode; }, reset() { mode.value = original; } };
 }
 
 export function officialConnection(root: HTMLElement, connection: () => Negotiated | undefined, saved?: ProviderView) {
@@ -131,7 +142,7 @@ export function officialConnection(root: HTMLElement, connection: () => Negotiat
   const permissions = officialPermissions(connection, saved);
   root.prepend(label, hint, permissions.label, permissions.hint);
   const implicit = (driver: OfficialDriver) => driver === "antigravity" ? "local" : "isolated";
-  const original = saved?.auth_mode ?? (saved?.driver ? implicit(saved.driver) : "local");
+  let original = saved?.auth_mode ?? (saved?.driver ? implicit(saved.driver) : "local");
   mode.value = original;
   let useImplicitIsolation = false;
   const available = () => connection()?.capabilities.includes("official_local_auth");
@@ -160,6 +171,8 @@ export function officialConnection(root: HTMLElement, connection: () => Negotiat
         " Isolated sign-in requires Codex CLI 0.171.0.") : "")
         + (local.disabled ? t("本次连接只支持默认隔离，不写登录方式。",
           " Only default isolation is available. No sign-in method will be written.") : "");
+    mode.title = hint.textContent;
+    hint.hidden = !!saved && !local.disabled && (!onlyLocal || mode.value === "local");
     mode.onchange = () => {
       useImplicitIsolation = !available() && mode.value === "isolated";
       show(driver);
@@ -182,7 +195,9 @@ export function officialConnection(root: HTMLElement, connection: () => Negotiat
     return unchanged ? access : { auth_mode: selected, ...access };
   }
   return {
-    show, read, mode, permissions, implicitIsolation: () => useImplicitIsolation,
+    show, read, mode, permissions,
+    stage() { original = mode.value as AuthMode; permissions.stage(); },
+    implicitIsolation: () => useImplicitIsolation,
     reset() { mode.value = original; useImplicitIsolation = false; permissions.reset(); },
   };
 }
@@ -193,13 +208,18 @@ export function invalid(input: HTMLInputElement | HTMLSelectElement, message: st
     details.open = true;
   }
   input.setCustomValidity(message);
-  input.reportValidity();
+  if (input.closest("#settings-editor")) {
+    const hint = element("small", message, "field-error");
+    hint.setAttribute("role", "alert");
+    input.after(hint);
+    input.setAttribute("aria-invalid", "true");
+  } else input.reportValidity();
   return undefined;
 }
 
 export function createFirstSetup(form: HTMLFormElement, connection: () => Negotiated | undefined,
   buildHeaders: (root: HTMLElement, sourceOf: SavedSource) => (options: OptionsFields) => boolean | undefined,
-  sourceOf: SavedSource, reuse: (id: string) => void, selecting: () => boolean) {
+  sourceOf: SavedSource, reuse: (id: string) => void, selecting: () => boolean, protect: (next: () => void) => boolean) {
   const get = <T extends HTMLElement = HTMLElement>(name: string) => form.querySelector<T>("#setup-" + name)!;
   const input = (name: string) => get<HTMLInputElement>(name);
   const sources = get("sources");
@@ -226,6 +246,8 @@ export function createFirstSetup(form: HTMLFormElement, connection: () => Negoti
   program.closest("label")!.after(picker.button, picker.status);
   const location = get<HTMLDetailsElement>("program");
   const selection = get<HTMLFieldSetElement>("selection");
+  let metadata = providerMetadata();
+  selection.prepend(metadata.root);
   const options = get<HTMLFieldSetElement>("options");
   const locales = get<HTMLFieldSetElement>("locales");
   const advanced = get<HTMLDetailsElement>("advanced");
@@ -255,6 +277,7 @@ export function createFirstSetup(form: HTMLFormElement, connection: () => Negoti
   });
   location.before(live.root);
 
+  const sourcesById = new Map<string, () => void>();
   function sourceGroup(title: string, hint: string, items: Record<string, string>) {
     const section = element("section");
     const buttons = element("div", "", "source-list");
@@ -263,15 +286,17 @@ export function createFirstSetup(form: HTMLFormElement, connection: () => Negoti
       markModel(button, Object.hasOwn(officialProducts, value) ? value as keyof typeof officialProducts
         : Object.hasOwn(commandPresets, value) ? "local-command" : "native");
       button.type = "button";
-      button.onclick = event => {
-        if (!event.isTrusted || event.detail > 1 || !connection() || provider) return;
+      sourcesById.set(value, () => {
+        if (!connection() || provider) return;
         provider = value;
         sourceButton = button;
         get("provider-name").textContent = title + " · " + name;
         chooseProvider();
         sources.dispatchEvent(new Event("input", { bubbles: true }));
         (adapter ? command.program : preset ? models.password : provider === "custom" ? protocol : login.mode.disabled ? login.permissions.mode : login.mode).focus();
-        if (!adapter) void live.update(true);
+      });
+      button.onclick = event => {
+        if (event.isTrusted && event.detail <= 1) sourcesById.get(value)!();
       };
       buttons.append(button);
     }
@@ -279,11 +304,12 @@ export function createFirstSetup(form: HTMLFormElement, connection: () => Negoti
     sources.append(section);
   }
   const { "local-command": other, ...builtins } = officialProducts;
-  sourceGroup(t("本机官方程序", "Local official program"), t("先在官方程序登录。选择支持查询的程序后，会获取该程序的版本和模型，可能联网。",
-    "Sign in to the program first. Selecting a supported program fetches its version and models and may use the network."), builtins);
-  sourceGroup(other, t("预设只填入启动参数。请自行安装程序，保存后可在「已添加」中手动检查。",
-    "Presets only fill in arguments. Install the program separately. After saving, check it manually under Saved connections."),
-    Object.fromEntries(Object.entries(commandPresets).map(([id, preset]) => [id, preset.name])));
+  sourceGroup(t("官方 Agent", "Official agents"), t("按需点击获取模型，可能联网。Gemini CLI 使用通用 ACP，仅预填参数，需单独确认信任。",
+    "Fetch models on request. This may go online. Gemini CLI uses generic ACP with preset arguments and requires explicit trust."),
+    { ...builtins, "gemini-cli": "Gemini CLI (ACP)" });
+  sourceGroup(other, t("预设只填入启动参数。请自行安装程序，保存后在「提供方」中手动检查。",
+    "Presets only fill in arguments. Install the program separately. Check it manually under Providers after saving."),
+    Object.fromEntries(Object.entries(commandPresets).filter(([id]) => id !== "gemini-cli").map(([id, preset]) => [id, preset.name])));
   sourceGroup(t("API 直连", "Direct API"), t("使用账号密钥接入服务，也可填写自定义地址。",
     "Connect with an API key or enter a custom URL."), {
     ...Object.fromEntries(Object.entries(presets).map(([id, preset]) => [id, preset.name])),
@@ -291,10 +317,14 @@ export function createFirstSetup(form: HTMLFormElement, connection: () => Negoti
   });
   change.onclick = event => {
     if (event.detail > 1 || !connection() || !provider) return;
-    provider = "";
-    chooseProvider();
-    sources.dispatchEvent(new Event("input", { bubbles: true }));
-    sourceButton.focus();
+    const reset = () => {
+      if (!connection()) return;
+      provider = "";
+      chooseProvider();
+      sources.dispatchEvent(new Event("input", { bubbles: true }));
+      sourceButton.focus();
+    };
+    if (!protect(reset)) reset();
   };
 
   function automatic() {
@@ -314,8 +344,6 @@ export function createFirstSetup(form: HTMLFormElement, connection: () => Negoti
           ? `可选择可信的 .exe，也可填写 ${officialPrograms[driver]} 或绝对路径。自选路径请保存后再查询。`
           : `Choose a trusted .exe or enter ${officialPrograms[driver]} or an absolute path. Save a custom path before querying.`;
     }
-    // A path edit commits on change. Don't offer a retry under the pointer
-    // while blur is about to turn that same button into Cancel.
     if (document.hidden || document.activeElement !== program) {
       void live.update();
       void check.update();
@@ -328,6 +356,8 @@ export function createFirstSetup(form: HTMLFormElement, connection: () => Negoti
     const mainOnly = noList && initial && login.implicitIsolation();
     if (!form.hidden) {
       save.hidden = !provider;
+      save.className = adapter || !official.hidden && login.permissions.mode.value === "full" || !initial && bind
+        ? "warning" : "primary";
       if (ack) save.disabled = adapter ? !canConfigureACP(ack) : !official.hidden && login.permissions.blocked();
     }
     save.textContent = selecting() ? t("保存并选用", "Save and use")
@@ -351,8 +381,8 @@ export function createFirstSetup(form: HTMLFormElement, connection: () => Negoti
       : selecting() ? t("请选择要保存并选用的模型。", "Choose a model to save and use.")
       : t("不选模型时只添加连接，保留模型名透传。原主模型不变。",
         "Leave the model blank to add just the connection. Model names will pass through and the main model will stay the same.");
-    const fetch = automatic() ? t("输入密钥后按回车或移到模型框，将向上方地址查询一次账号模型。",
-      "After entering your key, press Enter or move to the model field to query this account’s models once at the URL above.") : t("自定义配置请保存后按需联网发现。",
+    const fetch = automatic() ? t("输入密钥后，点「获取账号模型」向上方地址查询。",
+      "After entering your key, click Fetch account models to query the URL above.") : t("自定义配置请保存后按需联网发现。",
       "For custom settings, save first, then discover models online as needed.");
     get("key-hint").textContent = fetch + (secret
       ? t("确认添加后再保存本地密钥，不覆盖已有值。",
@@ -380,6 +410,9 @@ export function createFirstSetup(form: HTMLFormElement, connection: () => Negoti
   }
   function chooseProvider() {
     live.reset();
+    const fresh = providerMetadata();
+    metadata.root.replaceWith(fresh.root);
+    metadata = fresh;
     const value = provider;
     sources.hidden = !!value;
     reusePicker.root.hidden = !!value || initial || !!requested || selecting() || !sourceOf();
@@ -431,7 +464,6 @@ export function createFirstSetup(form: HTMLFormElement, connection: () => Negoti
   form.addEventListener("change", event => {
     if (event.target !== login.mode && event.target !== program) return;
     update();
-    if (event.isTrusted) void live.update(true);
   });
   form.oninput = event => {
     dirty = !!provider || !!requested;
@@ -533,6 +565,7 @@ export function createFirstSetup(form: HTMLFormElement, connection: () => Negoti
     const fields = adapter ? command.read() : driver === "native" ? httpFields() : officialFields(driver, name, segment);
     if (adapter && fields?.driver === "acp") fields.model_ids = ["@default"];
     if (!fields) return;
+    Object.assign(fields, metadata.read());
     const ref = name + "/" + segment;
     if (initial) return { expected_revision, provider: { id: name, fields }, main: ref };
     const ops: ConfigOperation[] = [{ op: "put_provider", provider_id: name, fields }];
@@ -562,8 +595,8 @@ export function createFirstSetup(form: HTMLFormElement, connection: () => Negoti
     duplicate() {
       advanced.open = true;
       id.focus();
-      invalid(id, t("此 ID 已被占用。可在「已添加」中复用连接，或改用其他 ID。",
-        "That ID is taken. Reuse a connection in Saved connections or choose a different ID."));
+      invalid(id, t("此 ID 已被占用。可在「提供方」中复用连接，或改用其他 ID。",
+        "That ID is taken. Reuse a connection in Providers or choose a different ID."));
     },
   };
 }

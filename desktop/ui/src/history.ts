@@ -3,7 +3,7 @@ import { root_history } from "./bridge";
 import { candidateRows, checkCandidatePages } from "./candidate-notice";
 import { element } from "./turn";
 import type {
-  ConnectionState, ModelFallback, RootHistoryPage, RootHistoryParams, RootHistoryRecord, RootView, RootViewParams, Sequence, TreeEvent,
+  ConnectionState, Failure, ModelFallback, RootHistoryPage, RootHistoryParams, RootHistoryRecord, RootView, RootViewParams, Sequence, TreeEvent,
 } from "./types";
 
 export type Direction = "first" | "older" | "newer";
@@ -29,10 +29,11 @@ export class HistoryWindow {
 
   constructor(readonly base: Pick<RootHistoryParams, "workspace" | "tree_id" | "head_seq" | "run_id">) {}
 
-  async read(direction: Direction, includeInput: boolean, includeMedia = false) {
+  async read(direction: Direction, includeInput: boolean, includeMedia = false, before?: Sequence) {
     const params: RootHistoryParams = { ...this.base };
     if (includeInput) params.include_input = true;
     if (includeMedia) params.include_media = true;
+    if (direction === "first" && before) params.before_seq = before;
     if (direction === "older") params.before_seq = this.pages[0].next_before_seq!;
     if (direction === "newer") params.after_seq = this.pages.at(-1)!.next_after_seq!;
     const page = await root_history({ params });
@@ -47,7 +48,7 @@ export class HistoryWindow {
       || (first && last && (
         (params.before_seq && BigInt(last) + 1n !== BigInt(params.before_seq))
         || (params.after_seq && BigInt(first) !== BigInt(params.after_seq) + 1n)
-        || (direction === "first" && !params.run_id && last !== params.head_seq)
+        || (direction === "first" && !params.before_seq && !params.run_id && last !== params.head_seq)
       ))) throw new Error(t("历史页与请求范围不符。", "History page does not match the requested range."));
     return page;
   }
@@ -134,11 +135,12 @@ export async function readFinishMedia({ workspace, tree_id }: RootViewParams, { 
 // fields also present in the ordinary root_history projection.
 export function rootRecord({ seq, at, type, payload, candidate }: TreeEvent, root: RootView): RootHistoryRecord | undefined {
   if (type !== "run.started" && type !== "run.finished" && type !== "candidate.switched" && type !== "driver.event") return;
-  const { run_id, task_id, event, error, steered } = payload as {
+  const { run_id, task_id, event, error, failure, steered } = payload as {
     run_id: string;
     steered?: true;
     task_id?: string;
     error?: string;
+    failure?: Failure;
     event: { task_id?: string; type: string; tool?: string; text?: string };
   };
   if (run_id !== root.run_id) return;
@@ -146,7 +148,8 @@ export function rootRecord({ seq, at, type, payload, candidate }: TreeEvent, roo
   if (type === "run.started") return { ...base, type, ...(candidate && { candidate }), ...(steered && { steered }) };
   if (type === "run.finished") {
     const reason = root.state === "failed" && error === "official_permission_unavailable" ? error : undefined;
-    return { ...base, type, state: root.state, ...(candidate && { candidate }), ...(reason && { reason }) };
+    return { ...base, type, state: root.state, ...(candidate && { candidate }), ...(reason && { reason }),
+      ...(root.state === "failed" && failure && { failure }) };
   }
   if (type === "candidate.switched") {
     if (task_id === root.tree_id && candidate) return { ...base, type, candidate };

@@ -1,7 +1,6 @@
 import { supportsShared } from "./shared-wire";
 import { get_turn_steers, steer_turn, withdraw_steer } from "./bridge";
 import { t } from "./i18n";
-import { resizePending } from "./output";
 import type { ProjectedRoot } from "./projection";
 import type { ThreadSession } from "./session";
 import { recordedSteer, steerLabel, steerText } from "./steer-card";
@@ -101,7 +100,9 @@ export function createSteering(session: ThreadSession, input: HTMLTextAreaElemen
   const rows = new Map<string, ReturnType<typeof pendingRow>>();
   items.hidden = true;
   items.setAttribute("aria-label", t("引导状态", "Guidance status"));
-  document.getElementById("conversation-cards")!.append(items);
+  const panel = document.getElementById("guidance-panel")!;
+  const queue = document.getElementById("guidance-trigger")!;
+  document.getElementById("guidance")!.append(strip, items);
 
   function current(v: View) {
     return view === v && v.connection === session.connection && v.generation === session.generation
@@ -178,6 +179,7 @@ export function createSteering(session: ThreadSession, input: HTMLTextAreaElemen
         if (!current(v)) return;
         if (v.dirty) continue;
         v.snapshot = snapshot;
+        session.confirmBinding(snapshot);
         v.failed = false;
         renderItems(v);
         // Pinned history is read-only. Its unresolved items remain actionable
@@ -261,6 +263,7 @@ export function createSteering(session: ThreadSession, input: HTMLTextAreaElemen
     draft.revision = (draft.revision ?? 0) + 1;
     local.editing = false;
     update();
+    if (panel.matches(":popover-open")) panel.hidePopover();
     input.focus();
   }
 
@@ -272,7 +275,7 @@ export function createSteering(session: ThreadSession, input: HTMLTextAreaElemen
     const origin = element("code");
     const text = element("p", "", "steer-text");
     const take = element("button", t("取回到草稿", "Copy to draft"), "quiet");
-    const withdraw = element("button", t("撤回", "Withdraw"), "quiet steer-withdraw");
+    const withdraw = element("button", t("撤回", "Withdraw"), "danger steer-withdraw");
     const number = " #" + item.queued_seq;
     summary.append(steerLabel(), number, status, origin);
     details.append(summary, text);
@@ -294,46 +297,43 @@ export function createSteering(session: ThreadSession, input: HTMLTextAreaElemen
       }
     }
     if (!pending.size && !rows.size) return;
-    resizePending(() => {
-      let restoreFocus = false;
-      for (const [id, card] of rows) {
-        if (pending.has(id)) continue;
-        restoreFocus ||= card.row.contains(document.activeElement);
-        card.row.remove();
-        rows.delete(id);
+    let restoreFocus = false;
+    for (const [id, card] of rows) {
+      if (pending.has(id)) continue;
+      restoreFocus ||= card.row.contains(document.activeElement);
+      card.row.remove();
+      rows.delete(id);
+    }
+    let index = 0;
+    for (const [id, { snapshot, item }] of pending) {
+      const card = rows.get(id) ?? pendingRow(item);
+      rows.set(id, card);
+      const { row, summary, status, origin, text, take, withdraw } = card;
+      if (items.children[index] !== row) items.insertBefore(row, items.children[index] ?? null);
+      index++;
+      const message = item.state === "queued" && snapshot.mode === "live"
+        ? t("等待投递", "Awaiting delivery") : statuses[item.state];
+      if (status.textContent !== message) status.textContent = message;
+      status.classList.toggle("steer-warning", item.state === "unknown" || item.state === "held");
+      const source = [v.past === snapshot && t("指定轮次 ", "Selected turn ") + snapshot.run_id,
+        item.state === "unknown" && item.steer_id].filter(Boolean).join(" · ");
+      if (origin.textContent !== source) origin.textContent = source;
+      const body = steerText(item.input);
+      if (text.textContent !== body) text.textContent = body;
+      const valid = () => current(v) && !!v.snapshot && (v.snapshot === snapshot || v.past === snapshot);
+      const recover = item.state === "held" && recordedSteer(item.input);
+      if ((document.activeElement === take && !recover) || (document.activeElement === withdraw && !withdrawable(item))) {
+        summary.focus({ preventScroll: true });
       }
-      let index = 0;
-      for (const [id, { snapshot, item }] of pending) {
-        const card = rows.get(id) ?? pendingRow(item);
-        rows.set(id, card);
-        const { row, summary, status, origin, text, take, withdraw } = card;
-        if (items.children[index] !== row) items.insertBefore(row, items.children[index] ?? null);
-        index++;
-        const message = item.state === "queued" && snapshot.mode === "live"
-          ? t("等待投递", "Awaiting delivery") : statuses[item.state];
-        if (status.textContent !== message) status.textContent = message;
-        status.classList.toggle("steer-warning", item.state === "unknown" || item.state === "held");
-        const source = [v.past === snapshot && t("指定轮次 ", "Selected turn ") + snapshot.run_id,
-          item.state === "unknown" && item.steer_id].filter(Boolean).join(" · ");
-        if (origin.textContent !== source) origin.textContent = source;
-        const body = steerText(item.input);
-        if (text.textContent !== body) text.textContent = body;
-        const valid = () => current(v) && !!v.snapshot && (v.snapshot === snapshot || v.past === snapshot);
-        const recover = item.state === "held" && recordedSteer(item.input);
-        if ((document.activeElement === take && !recover) || (document.activeElement === withdraw && !withdrawable(item))) {
-          summary.focus({ preventScroll: true });
-        }
-        take.hidden = !recover;
-        take.onclick = () => { if (recover && valid()) moveToDraft(recover); };
-        withdraw.hidden = !withdrawable(item);
-        withdraw.onclick = () => {
-          if (withdrawable(item) && valid() && !local.write) void submit(v, snapshot, item);
-        };
-      }
-      items.hidden = !rows.size;
-      if (restoreFocus) (items.querySelector("summary") ?? input).focus({ preventScroll: true });
-      return undefined;
-    });
+      take.hidden = !recover;
+      take.onclick = () => { if (recover && valid()) moveToDraft(recover); };
+      withdraw.hidden = !withdrawable(item);
+      withdraw.onclick = () => {
+        if (withdrawable(item) && valid() && !local.write) void submit(v, snapshot, item);
+      };
+    }
+    items.hidden = !rows.size;
+    if (restoreFocus) (items.querySelector("summary") ?? panel.querySelector("header button") as HTMLElement).focus({ preventScroll: true });
   }
 
   function validation() {
@@ -402,6 +402,7 @@ export function createSteering(session: ThreadSession, input: HTMLTextAreaElemen
     if (event.detail > 1 || toggle.hidden || toggle.disabled) return;
     local.editing = !editing;
     update();
+    if (panel.matches(":popover-open")) panel.hidePopover();
     input.focus();
   };
   restore.onclick = () => {
@@ -414,6 +415,7 @@ export function createSteering(session: ThreadSession, input: HTMLTextAreaElemen
     if (!destination() || !local.edit || local.write) return;
     local.edit = { value: local.edit.value, target: destination() };
     update();
+    if (panel.matches(":popover-open")) panel.hidePopover();
     input.focus();
   };
   verify.onclick = () => {
@@ -483,13 +485,18 @@ export function createSteering(session: ThreadSession, input: HTMLTextAreaElemen
     if (notice.textContent !== message) notice.textContent = message;
     notice.hidden = !message;
     strip.hidden = session.workflowTree || hint.hidden && notice.hidden && actions.hidden;
+    queue.hidden = strip.hidden && items.hidden;
+    const caption = t("引导", "Guidance") + (rows.size ? " · " + rows.size : "");
+    if (queue.textContent !== caption) queue.textContent = caption;
+    queue.classList.toggle("attention", !notice.hidden || !verify.hidden || !unlock.hidden);
+    if (queue.hidden && panel.matches(":popover-open")) panel.hidePopover();
     for (const { withdraw } of rows.values()) {
       withdraw.setAttribute("aria-disabled", String(!!op || !view?.snapshot));
     }
   }
 
   return {
-    strip, toggle, render,
+    toggle, render,
     pinHistory(run: string) {
       if (pinned === run) return;
       pinned = run;

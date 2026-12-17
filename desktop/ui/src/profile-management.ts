@@ -203,7 +203,7 @@ export function openProfileManagement(options: Management) {
     buttons.replaceChildren();
     if (discard) {
       button(t("保留草稿", "Keep draft"), cancelDiscard);
-      button(t("放弃草稿并返回", "Discard draft and go back"), finish, "profile-danger");
+      button(t("放弃草稿并返回", "Discard draft and go back"), finish, "danger");
       return;
     }
     if (pending) button(t("暂时收起", "Hide for now"), suspend);
@@ -224,7 +224,7 @@ export function openProfileManagement(options: Management) {
           back();
           editor.adjust();
         });
-        button((locale === "zh-CN" ? `确认${name}` : `Confirm · ${name}`), submit, action === "delete" ? "profile-danger" : "primary");
+        button((locale === "zh-CN" ? `确认${name}` : `Confirm · ${name}`), submit, action === "delete" ? "danger" : action === "save" ? "warning" : "primary");
       }
     }
   }
@@ -462,9 +462,14 @@ export function openProfileManagement(options: Management) {
     }
   }
 
+  function openDialog() {
+    if (action === "delete") dialog.showModal();
+    else dialog.show();
+  }
+
   function resume() {
     if (closed || dialog.open || panel.hidden) return;
-    dialog.show();
+    openDialog();
     render();
     refreshRoleCheck();
     focusStart();

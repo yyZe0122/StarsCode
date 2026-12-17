@@ -170,7 +170,7 @@ export function createWorkflows(session: ThreadSession, extra: WorkflowDetailAct
     if (!supports("workflows_manage")) return;
     const bar = element("div", "", "line workflow-actions");
     function add(action: WorkflowAction, text: string) {
-      const button = element("button", text);
+      const button = element("button", text, action === "delete" ? "danger-outline" : "");
       button.disabled = !!management || !!presets;
       button.onclick = () => manage(action, button, item, check);
       bar.append(button);

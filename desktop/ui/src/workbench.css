@@ -8,7 +8,7 @@
 }
 #agent-links {
   flex: 1;
-  min-height: 13rem;
+  min-height: 7.75rem;
   margin-bottom: 0.375rem;
   padding: 0.125rem;
 }
@@ -59,9 +59,9 @@
 .group-links button:first-child { color: var(--accent); }
 .group-links svg { width: 0.9375rem; height: 0.9375rem; }
 
-main:not([data-panel="agent"]) :is(.toolbar > .heading, #run-state, #inspect-workflow, #inspect, #inspect-diff, #notice,
+main:not([data-panel="agent"]) :is(.toolbar > .heading, #workspace-status, #run-state, #inspect-workflow, #inspect, #inspect-diff, #notice,
   .session-trigger, .session-actions, .session-receipt),
-main:not([data-panel="agent"]) > :is(#interaction-receipts, #thread, #compose-stage) { display: none; }
+main:not([data-panel="agent"]) :is(#interaction-receipts, #turn-notices, #history-status, #thread, #compose-stage) { display: none; }
 #panel-heading { flex: 1; min-width: 0; }
 #panel-heading h2 { flex: none; font-size: 0.9375rem; }
 #panel-project {
@@ -77,7 +77,7 @@ main:not([data-panel="agent"]) > :is(#interaction-receipts, #thread, #compose-st
 }
 #panel-project::before { content: "/"; margin-right: 0.8125rem; }
 .panel-home {
-  grid-row: 3 / -1;
+  grid-row: 2 / -1;
   margin-inline: calc(-1 * var(--gutter));
   padding-inline: var(--gutter);
   min-height: 0;
@@ -339,5 +339,5 @@ main:not([data-panel="agent"]) > :is(#interaction-receipts, #thread, #compose-st
 @media (max-width: 42rem) {
   #agent-links { flex: none; min-height: 0; }
   #agent-links #browser { flex: none; min-height: 0; }
-  #agent-links .nav-list { max-height: 10rem; }
+  #agent-links .nav-list { max-height: 14rem; }
 }

@@ -1,13 +1,57 @@
 import { t } from "./i18n";
-import { acp_inspect, canConfigureACP, config_get } from "./bridge";
+import { providerMetadata } from "./provider-metadata";
+import { failureOf, failureSlot } from "./failure";
+import { acp_inspect, canConfigureACP, config_get, observeACPImages } from "./bridge";
 import { commandPreview, commandUnavailable } from "./acp-command";
 import { agentCapabilities, currentLevels, option } from "./agent-capabilities";
 import { invalid, officialModelError } from "./first-setup";
-import { modelLabel, officialRows } from "./official-list";
+import { modelCatalog, modelLabel, officialRows } from "./official-list";
 import { editorForm, input, label } from "./provider-editor";
 import { inspectionProblem } from "./provider-inspection";
 import { element } from "./turn";
-import type { ACPInspectReport, ConfigOperation, ConfigView, Negotiated, OfficialProviderFields, ProviderView } from "./types";
+import type { ACPCapabilities, ACPInspectReport, ConfigOperation, ConfigView, Negotiated, OfficialProviderFields, ProviderView } from "./types";
+
+const capabilityNames: Record<keyof ACPCapabilities, string> = {
+  load: t("加载会话", "Load"), resume: t("恢复会话", "Resume"), list: t("列出会话", "List sessions"),
+  close: t("关闭会话", "Close"), delete: t("删除会话", "Delete"), options: t("查询选项", "Session options"),
+  title: t("修改标题", "Set title"), system_prompt: t("系统提示词", "System prompt"),
+  override: t("覆盖系统提示词", "Override system prompt"), additional_directories: t("附加目录", "Additional directories"),
+  image: t("图片输入", "Image input"), audio: t("音频输入", "Audio input"),
+  embedded_context: t("嵌入上下文", "Embedded context"), http: "MCP HTTP", sse: "MCP SSE", logout: t("退出登录", "Logout"),
+};
+
+function showReport(details: HTMLDetailsElement, report?: ACPInspectReport) {
+  details.hidden = !report?.capabilities;
+  details.replaceChildren();
+  if (!report?.capabilities) return;
+  const caps = report.capabilities;
+  const names = Object.keys(capabilityNames) as (keyof ACPCapabilities)[];
+  const group = (value: boolean) => names.filter(k => caps[k] === value).map(k => capabilityNames[k]).join(" · ") || "—";
+  details.append(element("summary", t("ACP 1 · 能力、认证方式与当前选项", "ACP 1 · Capabilities, sign-in methods and current options")),
+    element("p", t("程序声明仅代表本次握手，实际可用功能还取决于宿主权限和会话协商。",
+      "These declarations describe this handshake. Host permissions and the live session determine availability."), "setup-hint"),
+    element("strong", t("已声明", "Advertised")), element("p", group(true)),
+    element("strong", t("未声明", "Not advertised")), element("p", group(false)),
+    element("strong", t("认证方式", "Sign-in methods")));
+  if (!report.auth_methods?.length) details.append(element("p", t("未声明认证方式", "No sign-in methods advertised")));
+  for (const method of report.auth_methods ?? []) {
+    const line = element("p", [method.name, method.id, method.type].join(" · "));
+    if (method.type === "terminal") line.append(t(" · 请在终端登录，此方式不会传给 authenticate。",
+      " · Sign in from a terminal. This method is never sent to authenticate."));
+    details.append(line);
+  }
+  if (!report.options.length) return;
+  details.append(element("strong", t("当前选项", "Current options")));
+  for (const o of report.options) {
+    const label = o.type === "boolean" ? t("布尔值", "Boolean") : o.type === "legacy" ? t("传统接口", "Legacy") : t("选择", "Select");
+    const display = (v: typeof o.values[number]) => v.name === v.value ? v.value : v.name + " · " + v.value;
+    const current = display(o.values.find(v => v.value === o.current_value)!);
+    const choices = element("details");
+    choices.append(element("summary", [o.name, o.id, label, o.category !== o.id && o.category].filter(Boolean).join(" · ") + " = " + current),
+      element("p", o.values.map(display).join(" / ")));
+    details.append(choices);
+  }
+}
 
 export function commandModels(provider: ProviderView, view: ConfigView, connection: () => Negotiated | undefined,
   workspace: () => string, requested = "") {
@@ -22,6 +66,7 @@ export function commandModels(provider: ProviderView, view: ConfigView, connecti
   const actions = element("div", "", "line acp-actions");
   actions.append(check, cancel, project);
   const status = element("p", "", "setup-hint");
+  const problem = failureSlot("diagnostics");
   status.setAttribute("role", "status");
   const warning = element("p", t("检查会在当前项目启动已保存的程序，可能读取本机登录与项目配置、联网或创建空会话。StarsCode 不发任务、不登录。",
     "Checks start the saved program in this project. It may read local sign-in and project settings, go online or create an empty session. StarsCode sends no task and does not sign in."), "setup-hint");
@@ -33,6 +78,7 @@ export function commandModels(provider: ProviderView, view: ConfigView, connecti
     "Modes are defined by the program and may change permissions. Only the native ID is saved. Leave blank for the program default."), "setup-hint");
   const observations = element("details", "", "acp-observations");
   const custom = input("", t("可含斜线，如 vendor/model", "Slashes allowed, e.g. vendor/model"));
+  custom.className = "catalog-entry";
   const list = element("div", "", "official-models");
   const levels = element("input");
   levels.type = "checkbox";
@@ -40,20 +86,20 @@ export function commandModels(provider: ProviderView, view: ConfigView, connecti
   const publish = element("label", "", "acp-trust");
   publish.append(levels, levelText);
   const effortHint = element("p", "", "setup-hint");
-  form.fields.append(info.root, actions, warning, preview, status, observations,
+  const metadata = providerMetadata(provider);
+  form.fields.append(metadata.root, element("h3", t("运行环境与认证", "Runtime and authentication")),
+    info.root, actions, warning, preview, status, problem.host, observations,
     label(t("程序模式", "Program mode"), mode), modeHint,
     element("h3", t("模型与推理强度", "Models and reasoning effort")),
     element("p", t("勾选要保留的模型，最多 128 项。@default 使用程序默认模型。移出目录会清除对应强度，不改变绑定。",
       "Select up to 128 models to keep. @default uses the program default. Removing a model clears its effort and keeps bindings unchanged."), "setup-hint"),
     list, publish, effortHint, label(t("手填模型 ID（不含实例前缀）", "Enter model ID without the instance prefix"), custom));
-  const saved = provider.model_ids ?? [];
+  const models = modelCatalog(provider, custom, render);
+  const { saved, checked, original, efforts, supported } = models;
   const prefix = provider.id + "/";
   const bound = [view.main, ...Object.values(view.models ?? {})].filter(ref => ref.startsWith(prefix)).map(ref => ref.slice(prefix.length));
-  const checked = new Set(saved);
-  const supported = new Map(Object.entries(provider.supported_efforts ?? {}));
-  const original = new Map(Object.entries(provider.model_efforts ?? {}));
-  const efforts = new Map(original);
   let selectedMode = provider.acp_mode ?? "";
+  let previousMode = selectedMode;
   let publishFor: ReturnType<typeof currentLevels>;
   let pending: AbortController | undefined;
   let report: ACPInspectReport | undefined;
@@ -87,11 +133,7 @@ export function commandModels(provider: ProviderView, view: ConfigView, connecti
     mode.setCustomValidity("");
     mode.value = selectedMode;
     mode.disabled = mode.length === 1;
-    observations.hidden = !report?.options.length;
-    observations.replaceChildren(element("summary", t("程序报告的当前选项", "Current options reported by the program")));
-    for (const o of report?.options ?? []) {
-      observations.append(element("p", o.name + " · " + o.id + " = " + o.current_value));
-    }
+    showReport(observations, report);
     const available = new Map(model?.values.map(item => [item.value, item.name]));
     const ids = new Set([...saved, ...bound, ...checked, "@default", ...available.keys()]);
     const entries = new Map<string, HTMLInputElement>();
@@ -121,7 +163,9 @@ export function commandModels(provider: ProviderView, view: ConfigView, connecti
         const id = item.id;
         const toggle = element("input");
         toggle.type = "checkbox";
+        toggle.value = id;
         toggle.checked = checked.has(id);
+        toggle.defaultChecked = saved.includes(id);
         toggle.oninput = () => {
           if (toggle.checked) checked.add(id);
           else {
@@ -161,6 +205,7 @@ export function commandModels(provider: ProviderView, view: ConfigView, connecti
     observedProject = "";
     cancel.hidden = true;
     status.textContent = "";
+    problem.show();
     status.classList.remove("warning");
     render();
   }
@@ -206,14 +251,21 @@ export function commandModels(provider: ProviderView, view: ConfigView, connecti
       if (latest.state !== "editable" || latest.saved_revision !== view.saved_revision
         || latest.provider?.id !== provider.id || latest.provider.acp_profile !== "local-command") throw { code: "config_conflict" };
       report = result;
+      observeACPImages(ack, path, result);
+      problem.show(result.failure);
       status.classList.toggle("warning", result.state !== "ok");
-      status.textContent = result.state === "ok" ? "ACP 1 · " + (result.resume_method ?? t("未声明恢复能力", "Resume not advertised"))
-        : t("检查失败。请核对程序、参数和登录状态。", "Check failed. Review program, arguments and sign-in.");
+      const outcome = result.state === "ok" ? "" : result.reason === "deadline_exceeded" ? t("检查超时", "Check timed out")
+        : result.reason === "rpc_authentication" ? t("需要登录，请按程序要求完成认证后重新检查。", "Sign in with the program and check again.")
+        : t("检查失败", "Check failed");
+      status.textContent = [outcome, result.reason, result.capabilities && "ACP 1",
+        result.capabilities && (result.resume_method ?? t("未声明恢复能力", "Resume not advertised"))].filter(Boolean).join(" · ");
+      observations.open = !!result.capabilities;
       render();
     } catch (error) {
       if (!current()) return;
       status.classList.add("warning");
       const code = (error as { code?: string })?.code;
+      problem.show(failureOf(error));
       status.textContent = code === "unsupported" ? t("仅可检查已保存的通用 ACP 连接。", "Only saved local ACP commands can be checked.")
         : code === "response_invalid" ? t("程序报告无效或含敏感信息。", "The report is invalid or contains sensitive information.")
         : code === "response_too_large" ? t("程序报告超过大小限制。", "The report exceeds the size limit.")
@@ -237,7 +289,7 @@ export function commandModels(provider: ProviderView, view: ConfigView, connecti
   function operations(): ConfigOperation[] | undefined {
     update();
     if (!canConfigureACP(connection())) return form.inform(commandUnavailable);
-    const next = [...checked];
+    const next = [...new Set([...saved, ...checked])].filter(id => checked.has(id));
     if (custom.value) {
       const error = officialModelError("acp", custom.value);
       if (error) return invalid(custom, error);
@@ -247,9 +299,9 @@ export function commandModels(provider: ProviderView, view: ConfigView, connecti
     if (next.length > 128 || next.some(id => officialModelError("acp", id))) {
       return form.inform(t("请选择最多 128 个有效模型 ID。", "Choose up to 128 valid model IDs."));
     }
-    const patch: OfficialProviderFields = {};
+    const patch: OfficialProviderFields = metadata.read();
     if (next.length !== saved.length || next.some((id, i) => id !== saved[i])) patch.model_ids = next;
-    if (selectedMode !== (provider.acp_mode ?? "")) {
+    if (selectedMode !== previousMode) {
       if (selectedMode && !option(report, "mode")?.values.some(v => v.value === selectedMode)) {
         return invalid(mode, t("请重新检查，确认此程序模式仍可用。", "Check again to verify this mode."));
       }
@@ -274,12 +326,23 @@ export function commandModels(provider: ProviderView, view: ConfigView, connecti
       patch.model_efforts = Object.fromEntries(prefs);
     }
     if (!Object.keys(patch).length) return form.inform();
-    patch.acp_profile = "local-command";
-    patch.driver = "acp";
+    if (patch.model_ids || patch.acp_mode !== undefined || patch.model_efforts || patch.supported_efforts) {
+      patch.acp_profile = "local-command";
+      patch.driver = "acp";
+    }
     return [{ op: "put_provider", provider_id: provider.id, fields: patch }];
   }
   render();
-  return { ...form, operations, permissionBlocked: () => !canConfigureACP(connection()),
+  function stage(ops: ConfigOperation[]) {
+    metadata.stage();
+    previousMode = selectedMode;
+    models.stage(ops);
+    if (publishFor) {
+      publishFor = undefined;
+      levels.defaultChecked = levels.checked = false;
+    }
+  }
+  return { ...form, operations, stage, removal: models.removal, permissionBlocked: () => !canConfigureACP(connection()),
     modelIds: () => [...checked, ...(custom.value ? [custom.value] : [])],
     live: { stop, update, result: () => undefined } };
 }

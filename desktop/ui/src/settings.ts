@@ -1,4 +1,5 @@
 import { t, locale } from "./i18n";
+import { failureOf, failureSlot } from "./failure";
 import { managedByProgram } from "./acp-command";
 import { config_apply, config_get, config_init, credential_set, type WriteGuard } from "./bridge";
 import { createBindingEditor, drawingNotice } from "./binding-editor";
@@ -7,17 +8,21 @@ import { createFirstSetup, firstTurnHint, permissionNames } from "./first-setup"
 import { createModelEditor } from "./model-editor";
 import type { createModelPicker } from "./model-picker";
 import { createOfficialModels } from "./official-models";
-import { createProviderEditor, references } from "./provider-editor";
+import { createProviderEditor, credentialRemovalHint, references, type Removal } from "./provider-editor";
+import type { SettingsSaves } from "./settings-autosave";
+import { editorFocus } from "./settings-focus";
+import { actionIcon, createProviderManagement } from "./provider-management";
 import { createSettingsDirectory } from "./settings-directory";
 import { createSettingsInspections } from "./settings-inspections";
 import { savedCatalog, type SavedCatalog } from "./settings-choices";
 import type { ModelCreationRequest } from "./model-choice";
 import { element } from "./turn";
 import type {
-  BridgeError, ConfigApplyParams, ConfigDiagnostic, ConfigGetParams, ConfigInitParams, ConfigView, ConfigWriteReceipt,
-  ConnectionState, Negotiated, OfficialCLICheckReport, OfficialModelsDiscoverReport,
+  BridgeError, ConfigApplyParams, ConfigDiagnostic, ConfigGetParams, ConfigInitParams, ConfigOperation, ConfigView, ConfigWriteReceipt,
+  ConnectionState, Failure, Negotiated, OfficialCLICheckReport, OfficialModelsDiscoverReport,
 } from "./types";
 import "./settings.css";
+import "./providers.css";
 
 function byId<T extends HTMLElement = HTMLElement>(id: string) {
   return document.getElementById(id) as T;
@@ -41,8 +46,8 @@ function renderOverview(view: ConfigView) {
   const remedy = diagnostic?.code === "invalid_fields" ? t("可修复能定位的实例、模型和绑定，其余问题请手动修复原文件后刷新。",
     "You can repair identifiable instances, models and bindings here. Fix other issues in the original file, then refresh.")
     : t("请手动修复原文件后刷新。", "Fix the original file, then refresh.");
-  message(byId("settings-diagnostic"), diagnostic
-    ? `${diagnostic.file} · ${diagnostics[diagnostic.code]}${where}${t("。", ". ")}${remedy}` : "");
+  message(byId("settings-diagnostic"), !diagnostic ? "" : view.failure ? remedy
+    : `${diagnostic.file} · ${diagnostics[diagnostic.code]}${where}${t("。", ". ")}${remedy}`);
   byId("settings-file").textContent = view.active_file ?? t("无", "None");
   byId("settings-runtime").textContent = view.state === "invalid" ? t("请先修复当前配置，新对话不会回退到旧版本",
     "Fix the current configuration first. New conversations won’t fall back to an older version.")
@@ -128,9 +133,11 @@ const errors = new Map([
 
 type SaveResult =
   | { instance: string; receipt: ConfigWriteReceipt; summary: string }
-  | { instance: string; message: string; verify: boolean };
+  | { instance: string; message: string; verify: boolean; failure?: Failure | undefined };
 
-type Draft = Omit<ReturnType<typeof createProviderEditor>, "live" | "syncConnection" | "permissionBlocked"> & {
+type Draft = Omit<ReturnType<typeof createProviderEditor>, "live" | "syncConnection" | "permissionBlocked" | "stage" | "removal"> & {
+  stage?(ops: ConfigOperation[]): void;
+  removal?(ops: ConfigOperation[]): Removal | undefined;
   live?: {
     stop(): void;
     update(discover?: boolean, reuse?: OfficialModelsDiscoverReport): void | Promise<void>;
@@ -148,6 +155,7 @@ type Editor = Draft & {
   revision: string;
   deleting: boolean;
   officialModels: boolean;
+  newModel: boolean;
 };
 
 // Use only known error codes and the request ID, never an exception or peer detail.
@@ -161,20 +169,27 @@ function problem(error: unknown, writing: boolean, uncertain = t("保存结果�
   const verify = unknown || (writing && conflict);
   const reason = unknown ? uncertain : description ?? t("无法读取本机配置，请刷新。", "Can’t read local settings. Refresh to try again.");
   const request = id && /^[A-Za-z0-9_.:-]{1,64}$/.test(id) ? (locale === "zh-CN" ? `\n请求 ID  ${id}` : `\nRequest ID  ${id}`) : "";
-  return { message: reason + request, verify, unknown, conflict };
+  return { message: reason + request, verify, unknown, conflict, failure: failure?.failure };
 }
 
 export function createSettings(links: ReturnType<typeof createModelPicker>["links"],
-  refreshModels: () => void, first: () => void, page: (add: boolean, title: string) => void,
-  workspace: () => string) {
+  refreshModels: () => void, first: () => void, page: (title: string, bindings: boolean) => void,
+  workspace: () => string, saves: SettingsSaves) {
   const panel = byId<HTMLDialogElement>("settings-panel");
   const title = byId("settings-title");
   const providers = byId<HTMLButtonElement>("settings-providers");
   const existing = byId<HTMLButtonElement>("settings-manage");
+  const add = byId<HTMLButtonElement>("provider-add");
   const body = byId("settings-body");
+  const detail = byId("provider-detail");
+  const tools = byId("providers-tools");
   const providersOpen = () => panel.open && !body.hidden;
   const status = byId("settings-status");
   const feedback = byId("settings-result");
+  const configFailure = failureSlot("diagnostics");
+  const saveFailure = failureSlot("diagnostics");
+  status.after(configFailure.host);
+  feedback.after(saveFailure.host);
   const refresh = byId<HTMLButtonElement>("settings-refresh");
   const back = byId<HTMLButtonElement>("settings-back");
   const dismiss = byId<HTMLButtonElement>("settings-dismiss");
@@ -202,31 +217,60 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
   }
   const form = byId<HTMLFormElement>("setup-form");
   const setup = createFirstSetup(form, () => providersOpen() && !form.hidden && !reading && !writing
-    && !needsCheck() && setupCurrent() ? ack : undefined, references, sourceOf, reuse, () => !!creation);
+    && !needsCheck() && setupCurrent() ? ack : undefined, references, sourceOf, reuse, () => !!creation, protect);
   const directory = byId<HTMLFieldSetElement>("settings-directory");
   const host = byId("settings-editor");
   const bindings = byId<HTMLButtonElement>("settings-edit-bindings");
   const manage = element("button", t("管理本地凭据", "Manage local credentials"), "quiet settings-manage");
-  const editInstance = element("button", t("编辑实例", "Edit instance"), "quiet settings-manage");
-  const remove = element("button", "", "quiet settings-remove");
+  const editInstance = element("button", "", "quiet executable-link");
+  const remove = actionIcon("", t("删除实例", "Delete instance"), true);
+  const trash = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  const outline = document.createElementNS(trash.namespaceURI, "path");
+  trash.setAttribute("viewBox", "0 0 20 20");
+  trash.setAttribute("aria-hidden", "true");
+  outline.setAttribute("d", "M3 5h14M8 5V3h4v2M5 5l1 12h8l1-12M8.5 8v6m3-6v6");
+  trash.append(outline);
+  remove.append(trash);
+  const reset = actionIcon("↶", t("恢复已保存的配置", "Restore saved settings"));
+  let assignments = false;
+  let autoSelect = false;
   const comparison = element("div", "", "provider-comparison");
-  const showDirectory = createSettingsDirectory(directory, (params, create) => {
-    if (!providersOpen() || reading || writing || editor || credentials || adding || needsCheck()) return;
-    result = undefined;
-    void load(false, params, create ? "create" : "select");
-  }, () => {
-    if (!providersOpen() || !ack || reading || writing || editor || credentials || adding || needsCheck()
-      || view?.state !== "editable") return;
-    result = undefined;
-    startAdding(ack, view);
-    render();
-    setup.focus();
-  }, model => {
-    if (!providersOpen() || !view || view.state !== "editable" || reading || writing || needsCheck()) return;
-    result = undefined;
-    void load(false, {}, "bindings", model);
-  });
-  const inspections = createSettingsInspections(byId("settings-overview"), directory);
+  function navigate(next: () => void) {
+    if (saves.beforeLeave(() => navigate(next))) return;
+    if (!providersOpen() || reading || writing || needsCheck() || creation) return;
+    const proceed = () => {
+      closeEditor();
+      autoSelect = assignments = false;
+      detail.scrollTop = 0;
+      result = undefined;
+      saves.status();
+      readError = "";
+      readFailure = undefined;
+      next();
+    };
+    if (!protect(proceed)) proceed();
+  }
+  function addProvider() {
+    navigate(() => {
+      if (!ack || view?.state !== "editable") return render();
+      startAdding(ack, view);
+      render();
+      setup.focus();
+    });
+  }
+  add.onclick = providers.onclick = event => { if (event.detail <= 1) addProvider(); };
+  const hub = createSettingsDirectory(directory,
+    (params, create) => navigate(() => void load(false, params, create ? "create" : "select")),
+    model => navigate(() => { assignments = true; void load(false, {}, "bindings", model); }),
+    toggleProvider, id => management.preview(id), firstId => {
+      if (!providersOpen() || assignments || reading || writing || needsCheck() || saves.pending()) return;
+      if (autoSelect && firstId && !editor && !credentials && !adding && !creation && !readError && !result) {
+        autoSelect = false;
+        void load(false, { provider_id: firstId }, "select");
+      } else management.inspect();
+    });
+  const management = createProviderManagement(hub);
+  const inspections = createSettingsInspections();
   let editor: Editor | undefined;
   let adding: { instance: string; revision: string; initial: boolean } | undefined;
   let enterAdd = false;
@@ -241,14 +285,14 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
   let catalogRevision: string | undefined;
   let reading = false;
   let generation = 0;
-  let discoverOnLoad = false;
   document.addEventListener("visibilitychange", () => {
-    if (document.hidden) discoverOnLoad = false;
     if (!form.hidden) setup.update();
     void editor?.live?.update();
   });
   let readError = "";
+  let readFailure: Failure | undefined;
   let writing = false;
+  let confirming = false;
   let result: SaveResult | undefined;
   let prompted = false;
 
@@ -257,13 +301,16 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
   function observeRevision(revision?: string) {
     const changed = revision === undefined || catalogRevision !== undefined && catalogRevision !== revision;
     catalogRevision = revision;
-    if (changed) refreshModels();
+    if (changed) {
+      management.clear();
+      refreshModels();
+    }
   }
 
-  function updateReturnModel() {
+  function updateReturnModel(restore = false) {
     if (!creation || !editor?.modelIds) return;
     const ids = new Set(editor.modelIds());
-    const previous = selected.options.length > 2 ? selected.value : "";
+    const previous = restore || selected.options.length > 2 ? selected.value : "";
     selected.replaceChildren(new Option(t("请选择一个模型", "Choose one model"), ""));
     for (const id of ids) selected.add(new Option(id, id));
     selected.value = ids.size === 1 ? selected.options[1].value : ids.has(previous) ? previous : "";
@@ -271,21 +318,108 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
   }
   function edited() {
     showDraft();
+    if (manualEntry() || credentials || editor?.deleting) saves.draft();
     if (result && "receipt" in result) {
       result = undefined;
       message(feedback, "");
     }
   }
   form.addEventListener("input", edited);
-  host.addEventListener("input", () => {
+  host.addEventListener("input", event => {
+    inspections.invalidate();
+    management.invalidate();
     updateReturnModel();
     edited();
+    if (!automatic()) return;
+    const field = event.target as HTMLInputElement;
+    if (event instanceof InputEvent && event.isComposing) {
+      saves.discardText();
+      return;
+    }
+    if (field.classList.contains("catalog-entry")) {
+      saves.draft();
+      return;
+    }
+    saves.schedule(saveDraft, field instanceof HTMLSelectElement || field.type === "checkbox" || field.hidden);
   });
+  host.addEventListener("focusout", event => {
+    if (event.relatedTarget === reset || !automatic()) return;
+    if ((event.target as Element).classList.contains("catalog-entry")) saves.schedule(saveDraft, true);
+    else saves.flush();
+  });
+  reset.onpointerdown = event => event.preventDefault();
+  function restore() {
+    if (!editor || needsCheck() || writing) return;
+    saves.discardText();
+    if (saves.beforeLeave(restore)) return;
+    const params = editor.params;
+    closeEditor();
+    result = undefined;
+    saves.status();
+    void load(false, params, assignments ? "bindings" : "select");
+  }
+  reset.onclick = restore;
+
+  function confirmRemoval(name: string, title: string, proceed: () => void, rollback?: () => void) {
+    if (confirming) return;
+    confirming = true;
+    const origin = editor;
+    const owner = ack;
+    const dialog = element("dialog", "", "provider-dialog provider-draft");
+    dialog.setAttribute("aria-label", title);
+    const cancel = element("button", t("取消", "Cancel"), "model-back");
+    const confirm = element("button", title, "danger");
+    const actions = element("div", "", "model-actions");
+    cancel.autofocus = true;
+    cancel.onclick = () => finish(false);
+    dialog.oncancel = event => { event.preventDefault(); finish(false); };
+    confirm.onclick = event => {
+      if (!event.isTrusted || event.detail > 1 || !dialog.open) return;
+      finish(true);
+    };
+    actions.append(cancel, confirm);
+    dialog.append(element("h2", title), element("bdi", name, "warning"), actions);
+    function finish(accepted: boolean) {
+      dialog.close();
+      dialog.remove();
+      confirming = false;
+      if (origin !== editor || owner !== ack || !providersOpen() || needsCheck()) return;
+      if (accepted) proceed();
+      else rollback?.();
+    }
+    panel.append(dialog);
+    dialog.showModal();
+  }
+
+  // Both autosave and explicit submission confirm the exact validated patch.
+  // No staged baseline, revision or queued write changes while the dialog is open.
+  function confirmChanges(ops: ConfigOperation[], proceed: () => void) {
+    const origin = editor!;
+    const removal = origin.removal?.(ops);
+    if (!removal) return false;
+    const restore = editorFocus(document.activeElement);
+    saves.draft();
+    message(status, "");
+    confirmRemoval(removal.detail, removal.title, proceed, () => {
+      removal.cancel();
+      updateReturnModel(true);
+      // Keep unrelated edits as drafts. An empty diff clears the dirty flag.
+      origin.operations();
+      if (origin.dirty()) saves.draft();
+      else {
+        saves.status();
+        if (!saves.pending()) renderInspections();
+      }
+      showDraft();
+      if (document.activeElement === document.body && !restore?.()) title.focus({ preventScroll: true });
+    });
+    return true;
+  }
 
   function startAdding(owner: Negotiated, next: ConfigView, id = "") {
     adding = { instance: owner.instance_id, revision: next.saved_revision, initial: next.state === "missing" };
     setup.begin(adding.initial, id);
-    body.scrollTop = 0;
+    detail.scrollTop = 0;
   }
 
   function setupCurrent() {
@@ -299,7 +433,7 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
 
   function hasDraft() {
     return !!credentials || !!adding && setup.dirty()
-      || !!editor && (editor.dirty() || editor.deleting || !!editor.params.model_key && !view?.model);
+      || !!editor && (editor.dirty() || editor.deleting || editor.newModel);
   }
 
   function matches(draft: Editor, next: ConfigView) {
@@ -311,22 +445,30 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
       && !reading && !writing && !needsCheck() ? ack : undefined;
   }
 
-  function renderInspections(discover: boolean) {
+  function renderInspections() {
     inspections.dispose();
-    if (!providersOpen() || !connection || reading || writing) return;
+    management.dispose();
+    if (!providersOpen() || !connection || assignments || reading || writing) return;
     const owner = connection;
     const token = generation;
     const current = () => providersOpen() && connection === owner && token === generation && (!creation || creation.request.current());
     const draft = editor;
     const provider = view?.provider;
+    if (ack && !creation && !needsCheck() && view?.state === "editable" && !adding && !credentials
+      && (!draft || !draft.deleting && !draft.dirty() && matches(draft, view))) {
+      const target = draft && provider && draft.params.provider_id === provider.id && !draft.params.model_key
+        ? { provider, remove, reset, ...(draft.officialModels && { edit: editInstance }),
+          ...(draft.version && { version: draft.version }) } : undefined;
+      management.show(owner, view.saved_revision, current, target);
+    }
     if (!ack || !view || !provider || !draft || draft.params.provider_id !== provider.id || draft.params.model_key
       || draft.deleting || draft.dirty() || credentials || needsCheck() || !matches(draft, view)) {
       return inspections.show(owner, current);
     }
-    const target = { provider_id: provider.id, expected_revision: view.saved_revision, official: !!provider.driver };
+    const target = { provider_id: provider.id, expected_revision: view.saved_revision };
     if (view.state !== "editable") return inspections.show(owner, current, target);
     inspections.show(owner, current, {
-      ...target, provider, discover, ...(catalog && { catalog }), ...(draft.version && { version: draft.version }),
+      ...target, provider, ...(catalog && { catalog }),
       onSelect(model_key, saved_revision, discovered, configured = false) {
         if (!current() || draft !== editor || draft.dirty() || credentials || needsCheck() || saved_revision !== draft.revision) return;
         void load(false, { provider_id: provider.id, model_key }, { revision: saved_revision, discovered, configured });
@@ -334,13 +476,15 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
     });
   }
 
+  form.addEventListener("input", () => { inspections.invalidate(); management.invalidate(); });
   for (const fields of [host, form]) {
-    fields.addEventListener("input", inspections.invalidate);
     // Adding or withdrawing a header changes the draft without an input event.
     fields.addEventListener("click", event => {
       if ((event.target as Element).closest(".provider-references + button, .provider-reference > button")) {
         inspections.invalidate();
+        management.invalidate();
         edited();
+        if (automatic()) saves.schedule(saveDraft, false);
       }
     });
   }
@@ -375,6 +519,11 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
       const rows = ids.map(id => [id, efforts.has(id) && t("推理强度 ", "Reasoning effort ") + efforts.get(id),
         supported.has(id) && t("可选 ", "Available ") + supported.get(id)!.join(t("、", ", "))].filter(Boolean).join(" · "));
       details.append(element("summary", t("核对已保存的官方模型目录（只读）", "Review saved official model catalog (read-only)")),
+        element("p", [
+          t("显示名称 · ", "Display name · ") + (next.provider.display_name || next.provider.id),
+          t("启用 · ", "Enabled · ") + (next.provider.enabled === false ? t("否", "No") : t("是", "Yes")),
+          t("用量访问 · ", "Usage access · ") + (next.provider.usage_access !== false ? t("开启", "On") : t("关闭", "Off")),
+        ].join(" · ")),
         element("p", t("连接权限 · ", "Connection permissions · ") + (next.provider.acp_profile === "local-command"
           ? [managedByProgram, next.provider.acp_mode].filter(Boolean).join(" · ") : permissionNames[next.provider.permission_mode ?? "full"])),
         element("p", rows.join("\n") || t("目录为空。", "Empty catalog.")));
@@ -406,18 +555,119 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
         "\nNew conversations use the saved settings. Existing ones keep their bindings. If you only rotate a key, the next turn uses the new value. Process environment variables take priority."));
   }
 
+  function manualEntry() {
+    return !!adding || !!creation || !!editor?.newModel;
+  }
+
+  function automatic() {
+    return !!editor && !editor.deleting && !manualEntry() && !credentials && !reading && !writing && !confirming
+      && !!view && matches(editor, view) && !needsCheck() && !!ack && providersOpen();
+  }
+
+  function saveDraft(confirmed?: ConfigOperation[]) {
+    if (!automatic() || !editor || !editor.dirty() || saves.blocked() || editor.fields.disabled) return;
+    const ops = confirmed ?? editor.operations();
+    if (!ops) {
+      if (editor.dirty()) {
+        const invalid = editor.fields.querySelector<HTMLInputElement>("input:invalid, select:invalid, textarea:invalid");
+        const reason = invalid?.validationMessage || t("请检查输入内容。", "Check your changes.");
+        message(status, reason);
+        status.classList.add("warning");
+        saves.status(reason);
+      } else {
+        message(status, "");
+        showDraft();
+        if (!saves.pending()) renderInspections();
+      }
+      return;
+    }
+    if (!confirmed && confirmChanges(ops, () => saveDraft(ops))) return;
+    // The next input compares against this queued patch, even if it undoes
+    // the first click before its receipt arrives. Only a receipt advances
+    // the actual revision. A rejected patch discards all dependent changes.
+    editor.staged();
+    editor.stage?.(ops);
+    message(status, "");
+    showDraft();
+    queueConfig(ops);
+  }
+
+  function toggleProvider(provider_id: string, enabled: boolean) {
+    if (!providersOpen() || !ack || view?.state !== "editable" || reading || writing || manualEntry()
+      || confirming || credentials || editor?.deleting || needsCheck() || saves.blocked()) return false;
+    saves.flush();
+    if (editor?.dirty()) return false;
+    const box = editor?.fields.querySelector<HTMLInputElement>(".provider-enabled");
+    if (box && editor?.params.provider_id === provider_id) box.defaultChecked = box.checked = enabled;
+    queueConfig([{ op: "put_provider", provider_id, fields: { enabled } }]);
+    return true;
+  }
+
+  function queueConfig(ops: ConfigOperation[]) {
+    const owner = ack!;
+    const token = generation;
+    const draft = editor;
+    const params = draft?.params ?? {};
+    const advanced = !!view?.provider?.driver && !!draft && !!draft.params.provider_id && !draft.officialModels;
+    const intent = assignments ? "bindings" : advanced ? "advanced" : "select";
+    inspections.invalidate();
+    management.invalidate();
+    result = undefined;
+    message(feedback, "");
+    saveFailure.show();
+    const active = () => token === generation && owner === ack && providersOpen() && editor === draft && !!view;
+    saves.enqueue(async () => {
+      if (!active() || needsCheck()) return;
+      const expected_revision = view!.saved_revision;
+      const guard = writeGuard(owner);
+      let receipt: ConfigWriteReceipt;
+      try {
+        receipt = await config_apply({ ...guard, params: { expected_revision, ops } });
+      } catch (error) {
+        const failure = problem(error, true);
+        const reason = failure.verify ? failure.message : t("保存失败，已恢复原值。", "Save failed. Restored saved values. ") + failure.message;
+        result = { instance: owner.instance_id, verify: failure.verify, message: reason, failure: failure.failure };
+        saves.fail(reason, failure.verify ? "config" : undefined);
+        if (owner === ack && failure.verify) observeRevision();
+        hub.reset();
+        if (active() && !failure.unknown) {
+          closeEditor();
+          // Conflicts also roll back, but keep the verification gate until
+          // the user explicitly requests a fresh read.
+          await load(false, params, intent);
+        } else render();
+        return;
+      }
+      if (!active()) {
+        saves.fail(t("连接已改变，请重新核实配置。", "Connection changed. Verify settings."), "config");
+        result = { instance: owner.instance_id, verify: true, message: t("原连接已确认保存，请核实当前配置。", "Saved on the previous connection. Verify current settings.") };
+        render();
+        return;
+      }
+      view = { ...view!, ...receipt };
+      if (draft) draft.revision = receipt.saved_revision;
+      for (const op of ops) if (op.op === "put_provider" && op.fields.enabled !== undefined) hub.settle(op.provider_id, op.fields.enabled);
+      observeRevision(receipt.saved_revision);
+      if (saves.more() || draft?.dirty()) return;
+      await load(false, params, intent, undefined, true);
+    });
+  }
+
   function showDraft() {
     const dirty = (editor?.dirty() || adding && setup.dirty() || credentials?.hasSecret()) && !writing && !needsCheck();
     message(byId("settings-draft"), dirty ? t("未保存", "Unsaved")
       + (credentials?.hasSecret() || adding && setup.hasSecret() ? t(" · 离开会清空密钥", " · Leaving clears the key") : "") : "");
   }
 
-  function render(discover = false) {
+  function render() {
     const editing = !!editor || !!credentials || !!adding;
     const missing = view?.state === "missing";
     const first = adding?.initial && setupCurrent();
     const check = needsCheck();
     const busy = reading || writing;
+    const blocked = saves.blocked() === "prompt";
+    if (check && saves.blocked() !== "config") saves.fail(outcome(), "config");
+    saves.manual(writing);
     const restart = view?.restart_required ?? (result && "receipt" in result
       && result.instance === ack?.instance_id && result.receipt.restart_required);
     const badge = writing ? t("保存中", "Saving") : check ? t("待核实", "Verify") : readError ? t("读取失败", "Load failed")
@@ -435,21 +685,21 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
     providers.disabled = links.add.disabled = !ack;
     existing.disabled = links.manage.disabled = !ack && !canBrowse && !canInspect && !editing && !writing && !result;
     if (providersOpen()) {
-      page(!!adding || enterAdd, adding?.initial ? t("首次设置", "First setup") : adding || enterAdd ? t("添加模型", "Add model")
-        : credentials ? t("本地凭据", "Local credentials")
-        : editor?.officialModels && view?.provider?.acp_profile === "local-command" ? t("程序与模型", "Program and models")
-        : editor?.officialModels ? t("官方模型目录", "Official model catalog") : editor?.params.model_key ? t("模型设置", "Model settings")
-        : editor?.params.provider_id ? t("连接设置", "Connection settings")
-        : editor ? t("默认模型与用途", "Default model and assignments") : t("已添加的连接与模型", "Saved connections and models"));
+      page(adding?.initial ? t("首次设置", "First setup") : adding || enterAdd ? t("添加提供方", "Add provider")
+        : credentials ? t("本地凭据", "Local credentials") : editor?.params.model_key ? t("模型设置", "Model settings")
+        : assignments ? t("模型用途分配", "Model assignments") : t("智能体提供方", "Agent providers"), assignments);
     }
     feedback.classList.toggle("warning", !!result && "message" in result);
     message(feedback, outcome());
+    saveFailure.show(result && "message" in result ? result.failure : undefined);
+    configFailure.show(readError ? readFailure : reading || adding && view?.provider ? undefined : view?.failure);
     const stale = adding && !setupCurrent() ? t("版本或连接已变化。请核对草稿后返回，重新打开设置。",
       "The version or connection changed. Review your draft, then go back and reopen settings.") : "";
     const readOnly = !ack && canBrowse && !editing && !check && !busy;
     const readOnlyModels = !!editor?.officialModels && !ack?.capabilities.includes("official_local_auth");
     const hint = readOnly ? t("本次连接没有配置管理权限，已添加的模型仅供查看。",
       "No configuration management permission. Saved models are read-only.")
+      : blocked ? t("模型提示词有待核实的保存请求，请先重新读取。", "Reload model prompts to verify the pending save.")
       : writing ? t("正在等待保存回执…", "Waiting for save confirmation…")
       : reading ? t("正在读取本机配置…", "Reading local settings…") : unavailable || readError || stale
       || (readOnlyModels ? t("官方模型目录只读。请重新连接支持 official_local_auth 的 Core 后保存。",
@@ -457,7 +707,8 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
     message(status, hint || (first ? t("首次添加的模型将用作主模型。可稍后配置，添加不会发送任务。",
       "Your first model becomes the main model. You can set it up later. Adding it won’t send a task.") : ""));
     status.classList.toggle("warning", !!readError || !!stale || readOnlyModels);
-    byId("settings-overview").hidden = !readOnly && (!view || (missing && !view.runtime_revision));
+    byId("settings-overview").hidden = !readOnly && (!view || (missing && !view.runtime_revision)
+      || editing && !comparison.childElementCount && !view.diagnostic);
     byId("settings-versions").hidden = !view;
     byId("settings-diagnostic").hidden = !view?.diagnostic;
     byId("settings-file").parentElement!.hidden = !view;
@@ -471,24 +722,30 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
     }
     byId("settings-bindings").hidden = (editing && !comparison.childElementCount) || !view || missing
       || view.diagnostic?.code === "invalid_json" || view.diagnostic?.code === "duplicate_key";
-    bindings.hidden = !!creation || editing || !view || !canEdit(view);
-    bindings.disabled = busy || check;
-    directory.disabled = busy || check;
-    const directoryView = readOnly ? "readonly" : !editing && !check && !busy && view && canEdit(view) ? view : undefined;
-    showDirectory(providersOpen() && !creation ? directoryView : undefined, canBrowse,
-      providersOpen() && !!origin && (reading || editing));
+    bindings.disabled = !ack || !!creation || writing || check || !assignments && (!view || !canEdit(view));
+    directory.disabled = busy || check || blocked;
+    add.hidden = providers.hidden = !view || view.state !== "editable";
+    add.disabled = busy || check || blocked;
+    const directoryView = readOnly ? "readonly" : view && canEdit(view) ? view : undefined;
+    if (!providersOpen() || creation || assignments || editor?.deleting) hub.show(undefined);
+    else if (!busy) hub.show(directoryView, catalog);
+    tools.hidden = directory.hidden;
+    hub.search.disabled = busy || check;
+    hub.select(editor?.params.provider_id ?? credentials?.params.provider_id ?? "", !!editor?.params.provider_id
+      && !editor.params.model_key && !editor.deleting && !creation && !check && !busy && !!view && matches(editor, view));
+    body.classList.toggle("provider-selected", editing || check);
     host.hidden = !editor && !credentials;
     const initial = adding?.initial && (!view || missing);
-    back.hidden = !providersOpen() || !creation && (!editing && !enterAdd && !origin || !!initial || directAdd);
+    back.hidden = !providersOpen() || assignments || !creation && (!editing && !enterAdd && !origin || !!initial || directAdd);
     back.textContent = creation ? t("取消选用", "Cancel selection") : t("返回", "Back");
     back.disabled = writing || check;
-    dismiss.hidden = !back.hidden;
+    dismiss.hidden = !back.hidden || !!editor || !initial && !directAdd;
     dismiss.textContent = writing || check ? t("暂时关闭", "Close for now") : initial ? t("稍后配置", "Set up later")
       : directAdd ? t("返回", "Back") : t("完成", "Done");
     if (editor) {
       const current = editorConnection();
       editor.fields.hidden = !!creation && !editor.officialModels && !editor.params.model_key;
-      editor.fields.disabled = busy || check || !view || !matches(editor, view) || readOnlyModels || (!!(editor.syncConnection || editor.live) && !current);
+      editor.fields.disabled = busy || check || blocked || !view || !matches(editor, view) || readOnlyModels || (!!(editor.syncConnection || editor.live) && !current);
       if (!current) editor.live?.stop();
       else {
         editor.syncConnection?.();
@@ -496,22 +753,22 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
       }
     }
     if (credentials) {
-      credentials.fields.disabled = busy || check || !view || !ack || !providersOpen();
+      credentials.fields.disabled = busy || check || blocked || !view || !ack || !providersOpen();
       if (credentials.fields.disabled) credentials.clear();
     }
     if (!view) comparison.replaceChildren();
     form.hidden = !adding;
-    byId<HTMLFieldSetElement>("setup-fields").disabled = busy || check || !ack || !setupCurrent();
-    save.hidden = form.hidden && !editor;
-    save.disabled = !providersOpen() || busy || check || !ack || !view || (editor ? !matches(editor, view) : !setupCurrent());
+    byId<HTMLFieldSetElement>("setup-fields").disabled = busy || check || blocked || !ack || !setupCurrent();
+    save.hidden = form.hidden && (!editor || !manualEntry() && !editor.deleting);
+    save.disabled = !providersOpen() || busy || check || blocked || !ack || !view || (editor ? !matches(editor, view) : !setupCurrent());
     if (editor) {
       save.textContent = editor.deleting
         ? editor.params.model_key ? t("确认删除模型", "Confirm model deletion") : t("确认删除实例", "Confirm instance deletion")
-        : editor.officialModels && view?.provider?.acp_profile === "local-command" ? t("保存模型与模式", "Save models and mode")
-        : editor.officialModels ? t("保存目录与权限", "Save catalog and permissions")
+        : editor.officialModels ? t("保存提供方", "Save provider")
         : editor.params.model_key ? t("保存模型", "Save model")
         : editor.params.provider_id ? t("保存实例", "Save instance") : t("保存绑定", "Save bindings");
-      remove.textContent = editor.params.model_key ? t("删除模型…", "Delete model…") : t("删除实例…", "Delete instance…");
+      remove.title = editor.params.model_key ? t("删除模型…", "Delete model…") : t("删除实例…", "Delete instance…");
+      remove.setAttribute("aria-label", remove.title);
     } else if (!form.hidden) setup.update();
     editInstance.hidden = !!creation;
     if (creation && editor) {
@@ -527,36 +784,49 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
         message(status, t("以下凭据尚未确认保存，核对后再选用或取消返回。", "These credentials have no confirmed save. Verify them or cancel. ") + keys);
       }
     }
-    save.classList.toggle("deleting", !!editor?.deleting);
+    panel.classList.toggle("confirm-deletion", providersOpen() && !!editor?.deleting);
+    if (form.hidden) save.className = editor?.deleting ? "danger"
+      : editor && (view?.provider || view?.model || !editor.params.provider_id) ? "warning" : "primary";
     editInstance.disabled = save.disabled;
     if (readOnlyModels || editor?.permissionBlocked?.()) save.disabled = true;
-    remove.hidden = !!creation || !editor?.params.provider_id || editor.officialModels || editor.deleting || !(editor.params.model_key ? view?.model : view?.provider);
+    remove.hidden = !!creation || !editor?.params.provider_id || editor.deleting || !(editor.params.model_key ? view?.model : view?.provider);
     manage.disabled = remove.disabled = save.disabled;
-    refresh.hidden = !ack && !check;
+    refresh.hidden = !check && !readError && !!editor && !comparison.childElementCount && view?.state === "editable" || !ack && !check;
+    refresh.title = t("重新读取本机配置", "Reload local settings");
     refresh.disabled = busy || !ack;
-    refresh.textContent = check ? credentials ? t("核实凭据目标", "Verify credential target") : t("核实配置", "Verify configuration") : t("刷新", "Refresh");
+    refresh.textContent = check ? credentials ? t("核实凭据目标", "Verify credential target") : t("核实配置", "Verify configuration") : "↻";
+    if (providersOpen() && result && !check) saves.status("message" in result ? result.message : "");
+    if (readError && providersOpen()) saves.status(readError);
+    body.classList.toggle("provider-overview", !!editor && !!editor.params.provider_id && !editor.params.model_key
+      && (!view?.provider?.driver || editor.officialModels)
+      && !editor.deleting && !creation && !credentials && !check && !directory.hidden);
+    byId("settings-actions").hidden = !providersOpen() || save.hidden && refresh.hidden && dismiss.hidden && back.hidden;
     showDraft();
-    renderInspections(discover);
+    renderInspections();
     if (providersOpen() && !panel.contains(document.activeElement)) title.focus();
   }
 
-  function open(add: boolean, shortcut = false) {
+  function open(add: boolean, shortcut = false, assign = false) {
     if (providersOpen()) {
       if (writing || needsCheck()) return title.focus();
-      if (!add) {
-        if (adding?.initial && setupCurrent()) return setup.focus();
-        if (editor || adding || credentials || enterAdd || origin) return returnToList();
-        return title.focus();
+      if (reading) {
+        generation++;
+        reading = false;
       }
-      if (reading) return title.focus();
-      if (adding) return setup.focus();
+      if (adding?.initial && setupCurrent()) return setup.focus();
       closeEditor();
+      result = undefined;
     }
+    if (!needsCheck()) {
+      assignments = assign;
+      saves.status();
+    }
+    autoSelect = !assignments && !add && !needsCheck();
     body.hidden = byId("settings-actions").hidden = false;
-    body.scrollTop = 0;
+    detail.scrollTop = 0;
     enterAdd = add && !!ack && !editor && !credentials && !writing && !needsCheck();
     directAdd = shortcut && enterAdd;
-    if (ack && !reading && !writing && !needsCheck()) void load();
+    if (ack && !reading && !writing && !needsCheck()) void load(false, undefined, assignments ? "bindings" : "open");
     else render();
     if (!form.hidden && !reading && !writing && !needsCheck()) setup.focus();
     else title.focus();
@@ -565,24 +835,39 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
   // One read per ACK at a time. A reconnect invalidates even a same-instance
   // read, but never clears a draft or resolves an outstanding write.
   async function load(verify = false, params: ConfigGetParams = credentials?.params ?? editor?.params ?? {},
-    intent: "open" | "select" | "reuse" | "create" | "bindings" | "delete"
-      | { revision: string; instance?: true; discovered?: readonly string[]; configured?: boolean } = "open", mainModel?: string) {
+    intent: "open" | "select" | "reuse" | "create" | "bindings" | "delete" | "advanced"
+      | { revision: string; instance?: true; discovered?: readonly string[]; configured?: boolean } = "open", mainModel?: string, reconcile = false) {
     if (!ack || reading || writing) return;
     const owner = ack;
     if (!form.hidden) setup.clear();
     const token = ++generation;
-    const editProgram = typeof intent === "object" && intent.instance;
-    const reuse = editProgram ? editor?.live?.result() : undefined;
-    discoverOnLoad = !document.hidden && (intent === "create" || intent === "select" || !!editProgram);
-    reading = true;
+    reading = !reconcile;
     readError = "";
-    render();
+    readFailure = undefined;
+    if (!reconcile) render();
     const previous = editor;
     const previousSetup = adding;
     const candidate = typeof intent === "object";
+    let restoreFocus: (() => void) | undefined;
     try {
       let next = await config_get({ params });
       if (token !== generation) return;
+      if (reconcile) {
+        if (saves.more() || editor?.dirty()) return;
+        const existing = editor?.fields;
+        if (existing) {
+          const restore = editorFocus(document.activeElement);
+          const expanded = Array.from(existing.querySelectorAll("details"), node => node.open);
+          const scroll = detail.scrollTop;
+          restoreFocus = () => {
+            if (!editor) return;
+            editor.fields.querySelectorAll("details").forEach((node, i) => { if (expanded[i]) node.open = true; });
+            if (restore && !restore()) title.focus({ preventScroll: true });
+            detail.scrollTop = scroll;
+          };
+        }
+        closeEditor();
+      }
       observeRevision(next.saved_revision);
       const { provider_id } = params;
       let { model_key } = params;
@@ -637,6 +922,7 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
       if (adding && !setup.dirty() && !setupCurrent()) closeEditor();
       if (verify && result && "message" in result && result.verify) {
         result.verify = false;
+        saves.verified("config");
         result.message += t("\n已重新读取，原请求未重发。", "\nReloaded. The original request was not resent.");
       }
       renderOverview(next);
@@ -656,14 +942,14 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
         startAdding(owner, next);
       } else if (!adding && canEdit(next)) {
         if (intent === "bindings") draft = createBindingEditor(next, catalog, { mainModel });
-        else if (provider_id && next.provider?.driver && next.state === "editable" && !candidate) {
+        else if (provider_id && next.provider?.driver && next.state === "editable" && !candidate && intent !== "advanced") {
           officialModels = true;
           params = { provider_id };
           draft = createOfficialModels(next.provider, next, editorConnection, workspace,
             create && owner.capabilities.includes("official_local_auth") ? model_key : undefined);
         } else if (provider_id && model_key) {
-          if (next.provider?.driver) readError = t("请打开对应的官方连接选模型，或在「更改默认与用途」中填写完整引用。",
-            "Open the official connection to choose a model or enter a full reference under Change default and assignments.");
+          if (next.provider?.driver) readError = t("请打开对应的官方连接选模型，或在「默认模型与用途绑定」中填写完整引用。",
+            "Open the official connection to choose a model or enter a full reference under Defaults and assignments.");
           else if (!next.provider) readError = t("无法定位此 HTTP 实例，请先核对实例 ID。",
             "Can’t locate this HTTP instance. Check the instance ID first.");
           else if (next.model || create) draft = createModelEditor(provider_id, model_key, next, catalog, candidate ? intent.discovered : undefined);
@@ -678,10 +964,15 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
         }
       }
       if (draft) {
-        editor = { ...draft, params, instance: owner.instance_id, revision: next.saved_revision, deleting: intent === "delete", officialModels };
+        editor = { ...draft, params, instance: owner.instance_id, revision: next.saved_revision, deleting: intent === "delete", officialModels,
+          newModel: !!params.model_key && !next.model };
+        editor.fields.dataset.editorScope = JSON.stringify([editor.instance, params.provider_id, params.model_key, officialModels, editor.deleting]);
         comparison.replaceChildren();
-        host.replaceChildren(comparison, editor.fields, officialModels ? editInstance : remove);
-        if (officialModels) editor.heading.append(editInstance);
+        host.replaceChildren(comparison, editor.fields, remove);
+        if (officialModels) {
+          editInstance.textContent = (next.provider?.executable || t("默认路径", "Default path")) + " ›";
+          editInstance.title = t("编辑运行环境和认证", "Edit runtime and authentication");
+        }
         if (creation && editor.modelIds) {
           selected.replaceChildren();
           updateReturnModel();
@@ -693,6 +984,7 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
             editor.fields.querySelector(".provider-references")!.before(manage);
             manage.onclick = (event) => {
               if (event.detail > 1 || !providersOpen() || manage.disabled || !editor || !view || !matches(editor, view)) return;
+              if (saves.beforeLeave(() => { if (manage.isConnected) manage.click(); })) return;
               if (editor.dirty()) return editor.inform(t("请先保存实例更改，或返回目录放弃草稿后再管理凭据。",
                 "Save instance changes or return to the list to discard the draft before managing credentials."));
               result = undefined;
@@ -705,35 +997,34 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
       if (token !== generation) return;
       if (editor || credentials || !params.provider_id) view = undefined;
       readError = problem(error, false).message;
+      readFailure = failureOf(error);
       if (candidate) readError += t("\n请刷新设置并重新打开实例。", "\nRefresh settings and reopen the instance.");
     }
     reading = false;
     const focusSetup = (enterAdd || adding !== previousSetup) && setupCurrent();
     enterAdd = false;
-    render(discoverOnLoad && !document.hidden);
-    if (editor?.live && editor !== previous && discoverOnLoad && !document.hidden && providersOpen()) {
-      void editor.live.update(true, reuse);
-    }
+    render();
+    restoreFocus?.();
+    if ((mainModel || intent === "create" && editor?.officialModels && editor.dirty()) && automatic()) saves.schedule(saveDraft, true);
     if (focusSetup && providersOpen() && document.activeElement === title) setup.focus();
-    if (editor && editor !== previous && providersOpen() && document.activeElement === title) {
-      body.scrollTop = 0;
+    if (editor?.deleting && editor !== previous && providersOpen()) {
+      detail.scrollTop = 0;
+      back.focus({ preventScroll: true });
+    } else if (editor && editor !== previous && providersOpen() && document.activeElement === title) {
+      detail.scrollTop = 0;
       const chooser = editor.fields.hidden && body.querySelector<HTMLButtonElement>(".provider-inspection .choice-trigger");
       (chooser || editor.heading).focus({ preventScroll: true });
     }
-    if (readError) body.scrollTop = 0;
+    if (readError) detail.scrollTop = 0;
     if (!prompted && view) {
       prompted = true;
       if (view.state === "missing" && !document.querySelector("dialog:modal")) first();
     }
   }
 
-  bindings.onclick = () => {
-    if (!providersOpen() || editor || credentials || adding || reading || writing || needsCheck()) return;
-    result = undefined;
-    void load(false, {}, "bindings");
-  };
   editInstance.onclick = event => {
     if (event.detail > 1 || !providersOpen() || !editor?.officialModels || editInstance.disabled) return;
+    if (saves.beforeLeave(() => { if (editInstance.isConnected) editInstance.click(); })) return;
     if (editor.dirty()) return editor.inform(t("请先保存更改，或返回目录放弃草稿后再编辑实例。",
       "Save changes or return to the list to discard the draft before editing the instance."));
     result = undefined;
@@ -741,6 +1032,7 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
   };
   remove.onclick = (event) => {
     if (event.detail > 1 || !providersOpen() || !editor || remove.disabled || remove.hidden) return;
+    if (saves.beforeLeave(() => { if (remove.isConnected) remove.click(); })) return;
     if (editor.dirty()) return editor.inform(t("请先保存更改，或返回目录放弃草稿后再删除。",
       "Save changes or return to the list to discard the draft before deleting."));
     result = undefined;
@@ -751,7 +1043,7 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
     closeEditor();
     credentials = createCredentialEditor(targets, revision, secondStep, saveCredential);
     host.replaceChildren(credentials.fields);
-    body.scrollTop = 0;
+    detail.scrollTop = 0;
     view = undefined;
     if (needsCheck()) render();
     else void load();
@@ -769,8 +1061,8 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
     };
   }
 
-  async function saveCredential(deleting: boolean) {
-    if (!providersOpen() || !ack || !view || !credentials || reading || writing || needsCheck()) return;
+  async function saveCredential(deleting: boolean, after?: () => void) {
+    if (!providersOpen() || !ack || !view || !credentials || reading || writing || needsCheck() || saves.pending() || saves.blocked()) return;
     const owner = ack;
     const guard = writeGuard(owner);
     const request = credentials.write(deleting, guard);
@@ -779,11 +1071,12 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
     creation?.unconfirmed.add(request.binding);
     writing = true;
     result = undefined;
-    body.scrollTop = 0;
+    detail.scrollTop = 0;
     render();
     try {
       const receipt = await request.pending;
-      if (guard.current() && !deleting) creation?.unconfirmed.delete(request.binding);
+      if (!guard.current()) after = undefined;
+      else if (!deleting) creation?.unconfirmed.delete(request.binding);
       if (owner === ack) credentials.saved(receipt.saved_revision);
       result = { instance, receipt, summary: request.name + (deleting
         ? t(" 的本地值已删除，引用已保留。", " · Local value deleted. Reference retained.")
@@ -798,11 +1091,12 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
       const summary = failure.unknown ? (saved ? t("配置已保存。", "Configuration saved.") : "")
         : deleting ? t("本地凭据未删除。", "Local credentials were not deleted.")
         : saved ? t("配置已保存，凭据未保存。", "Configuration saved. Credentials not saved.") : t("凭据未保存。", "Credentials were not saved.");
-      result = { instance, verify: true, message: `${request.name}\n` + [summary, failure.message].filter(Boolean).join(t("", " ")) };
+      result = { instance, verify: true, failure: failure.failure, message: `${request.name}\n` + [summary, failure.message].filter(Boolean).join(t("", " ")) };
       if (owner === ack && failure.verify) observeRevision();
     }
     writing = false;
     if (!providersOpen() && !needsCheck()) closeEditor();
+    if (after && owner === ack && providersOpen() && "receipt" in result) return continueAfterSave(owner, after);
     if (ack && !needsCheck()) void load();
     else render();
   }
@@ -813,8 +1107,8 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
     const { target, key } = binding;
     const provider_id = target.provider_id;
     const name = (locale === "zh-CN" ? `${provider_id} · API 密钥 · ${key}\n` : `${provider_id} · API key · ${key}\n`);
-    const skipped = (reason: string) => ({
-      instance, verify: true, message: name + t("配置已保存，凭据未保存。", "Configuration saved. Credentials not saved. ") + reason,
+    const skipped = (reason: string, failure?: Failure) => ({
+      instance, verify: true, failure, message: name + t("配置已保存，凭据未保存。", "Configuration saved. Credentials not saved. ") + reason,
     });
     const interrupted = t("连接或页面已变化，请重新打开该实例核对引用。",
       "Connection or page changed. Reopen the instance to verify references.");
@@ -823,7 +1117,7 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
     try {
       confirmed = await config_get({ params: { provider_id } });
     } catch (error) {
-      return skipped(problem(error, false).message);
+      return skipped(problem(error, false).message, failureOf(error));
     }
     if (!guard.current() || !setup.hasSecret()) return skipped(interrupted);
     const ref = confirmed.provider?.options?.apiKey;
@@ -843,8 +1137,8 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
     } catch (error) {
       const failure = problem(error, true, t("凭据保存结果未知，请勿重复提交。「本地已设置」不能证明新值已写入。",
         "Credential save outcome unknown. Don’t submit again. “Set locally” doesn’t prove the new value was written."));
-      return failure.unknown ? { instance, verify: true, message: name + t("配置已保存。", "Configuration saved. ") + failure.message }
-        : skipped(failure.message);
+      return failure.unknown ? { instance, verify: true, failure: failure.failure, message: name + t("配置已保存。", "Configuration saved. ") + failure.message }
+        : skipped(failure.message, failure.failure);
     }
   }
 
@@ -867,11 +1161,20 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
     if (provider.fields.model_ids?.length === 1) return provider.provider_id + "/" + provider.fields.model_ids[0];
   }
 
-  save.onclick = async (event) => {
-    if (event.detail > 1 || save.hidden || save.disabled || !providersOpen() || !ack || !view || reading || writing || needsCheck()) return;
+  save.onclick = event => {
+    if (event.detail > 1) return;
+    if (!editor?.deleting) return void submit();
+    const { provider_id, model_key } = editor.params;
+    const target = [provider_id, model_key].filter(Boolean).join("/");
+    const hint = !model_key && credentialRemovalHint(view?.provider?.options);
+    confirmRemoval(hint ? target + "\n" + hint : target, save.textContent!, () => void submit());
+  };
+
+  async function submit(after?: () => void, confirmed?: ConfigOperation[]) {
+    if (save.hidden || save.disabled || !providersOpen() || !ack || !view || reading || writing || confirming || needsCheck() || saves.pending() || saves.blocked()) return;
     if (creation && !creation.request.current()) {
       message(status, t("来源已变化，请返回原页面重新选择。", "The source changed. Return and choose again."));
-      body.scrollTop = 0;
+      detail.scrollTop = 0;
       return;
     }
     if (credentials) {
@@ -881,17 +1184,18 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
         creation.finish(creation.ref);
       } else {
         message(status, t("请先保存或清空凭据输入，并核对目标。", "Save or clear the credential input and verify the target first."));
-        body.scrollTop = 0;
+        detail.scrollTop = 0;
       }
       return;
     }
     if (editor ? !matches(editor, view) : !setupCurrent()) return;
     if (editor?.officialModels && !ack.capabilities.includes("official_local_auth")) return;
-    const ops = editor?.operations();
+    const ops = confirmed ?? editor?.operations();
     const params = editor ? ops && { expected_revision: editor.revision, ops } : setup.read(view.saved_revision);
     if (!params) return;
     const ref = creation && modelToUse(params);
     if (creation && (!ref || creation.request.provider && !ref.startsWith(creation.request.provider + "/"))) return;
+    if (ops && !confirmed && confirmChanges(ops, () => void submit(after, ops))) return;
     const targets = submittedBindings(params);
     const owner = ack;
     const guard = writeGuard(owner);
@@ -900,7 +1204,7 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
     writing = true;
     readError = "";
     result = undefined;
-    body.scrollTop = 0;
+    detail.scrollTop = 0;
     render();
     // put_provider merges. Never use it to create over an existing ID,
     // including an instance outside the currently visible catalog page.
@@ -933,6 +1237,7 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
           observeRevision();
         }
         readError = t("未提交新连接。", "New connection not submitted. ") + failure.message;
+        readFailure = failure.failure;
         render();
         return;
       }
@@ -949,12 +1254,12 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
         : params.ops[0].op === "put_provider" ? params.ops[0].fields : undefined;
       const command = fields?.acp_profile === "local-command";
       const mode = fields?.permission_mode ?? (!editor && fields?.driver && !command ? "full" : undefined);
-      const access = command ? t("登录与权限由程序管理。可在「已添加」中手动检查程序。", "The program manages sign-in and permissions. Check it manually under Saved connections.")
+      const access = command ? t("登录与权限由程序管理。可在「提供方」中手动检查程序。", "The program manages sign-in and permissions. Check it manually under Providers.")
         : mode ? t("已保存的连接权限 · ", "Saved connection permissions · ") + permissionNames[mode]
         + t("。下轮生效，仍受官方策略限制。", ". Applies from the next turn, subject to official policies.") : "";
-      const summary = command && editor?.officialModels ? t("已保存本机 ACP 设置。主模型和其他绑定不变。", "Local ACP settings saved. Existing bindings are unchanged.")
-        : editor?.officialModels && !mode ? t("官方模型目录已保存。主模型和其他绑定不变，仍可手填模型名。",
-        "Official model catalog saved. The main model and other bindings are unchanged. You can still enter model names manually.")
+      const summary = fields?.enabled === false ? t("提供方已停用。运行中的轮次继续，后续执行和续接已阻止。",
+        "Provider disabled. Active turns continue. New runs and resumptions are blocked.")
+        : editor?.officialModels ? t("提供方已保存。主模型和其他绑定不变。", "Provider saved. The main model and other assignments are unchanged.")
         : editor ? t("配置已保存。", "Configuration saved.") : additionSummary(params);
       result = withSecret ? await saveSetupCredential(guard, configRevision, targets[0], summary)
         : { instance: owner.instance_id, receipt, summary: [summary, access, hint].filter(Boolean).join(t("", " ")) };
@@ -992,9 +1297,53 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
       creation.finish(ref);
       return;
     }
+    if (after && current && "receipt" in result) return continueAfterSave(owner, after);
     if (ack && !needsCheck() && ("receipt" in result || ack !== owner)) void load(false, owner === ack ? selected : undefined);
     else render();
-  };
+  }
+
+  async function continueAfterSave(owner: Negotiated, next: () => void) {
+    closeEditor();
+    const pending = load();
+    const token = generation;
+    await pending;
+    if (providersOpen() && token === generation && ack === owner && view && !needsCheck()) next();
+  }
+
+  // Navigation resumes only on a confirmed write. A conflict, unresolved
+  // receipt or required credential step leaves its own controls in charge.
+  function protect(next: () => void) {
+    if (saves.beforeLeave(() => { if (!protect(next)) next(); }) || confirming) return true;
+    if (writing || needsCheck() || editor?.deleting || !(credentials?.hasSecret() || editor?.dirty() || adding && setup.dirty())) return false;
+    const token = generation;
+    const dialog = element("dialog", "", "provider-dialog provider-draft");
+    const title = t("保留本次更改？", "Keep your changes?");
+    dialog.setAttribute("aria-label", title);
+    const stay = element("button", t("继续编辑", "Keep editing"), "model-back");
+    const discard = element("button", t("放弃更改", "Discard changes"), "danger-outline");
+    const commit = element("button", t("保存", "Save"), "warning");
+    stay.autofocus = true;
+    commit.disabled = reading || !ack || !view || (!credentials && (save.hidden || save.disabled));
+    const actions = element("div", "", "model-actions");
+    actions.append(stay, discard, commit);
+    dialog.append(element("h2", title), element("p", t("放弃后将清除未保存的修改和密钥。",
+      "Discarding clears unsaved changes and any key you entered.")), actions);
+    stay.onclick = () => dialog.close();
+    discard.onclick = () => {
+      dialog.close();
+      if (token === generation && providersOpen()) next();
+    };
+    commit.onclick = () => {
+      dialog.close();
+      if (token !== generation || !providersOpen()) return;
+      if (credentials) void saveCredential(false, next);
+      else void submit(next);
+    };
+    dialog.onclose = () => dialog.remove();
+    panel.append(dialog);
+    dialog.showModal();
+    return true;
+  }
 
   function closeEditor() {
     editor?.live?.stop();
@@ -1013,9 +1362,11 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
 
   function returnToList() {
     generation++;
+    autoSelect = assignments = false;
     reading = enterAdd = false;
+    saves.status();
     closeEditor();
-    body.scrollTop = 0;
+    detail.scrollTop = 0;
     const target = origin;
     if (ack && !view) {
       origin = undefined;
@@ -1026,19 +1377,20 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
     render();
     if (adding) setup.focus();
     else if (target?.isConnected && !target.closest("[hidden]")) target.focus();
-    else if (!directory.hidden) directory.querySelector<HTMLInputElement>("input:not([hidden])")!.focus();
+    else if (!directory.hidden) hub.search.focus();
     else title.focus();
   }
-  function goBack() {
+  function goBack(escape = false) {
+    if (escape && editor && !editor.deleting && !editor.params.model_key && !creation) return false;
     if (!providersOpen() || back.hidden || writing || needsCheck()) return false;
-    if (creation) creation.finish();
-    else returnToList();
+    const next = () => { if (creation) creation.finish(); else returnToList(); };
+    if (!protect(next)) next();
     return true;
   }
   back.onclick = event => {
     if (event.detail <= 1) goBack();
   };
-  function leave() {
+  function leave(navigating = false) {
     creation = undefined;
     selectLabel.remove();
     body.hidden = byId("settings-actions").hidden = back.hidden = true;
@@ -1047,6 +1399,9 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
     enterAdd = directAdd = false;
     origin = undefined;
     inspections.dispose();
+    if (navigating) management.dispose();
+    else management.clear();
+    if (!needsCheck()) assignments = autoSelect = false;
     if (writing || needsCheck()) {
       editor?.live?.stop();
       if (!form.hidden) setup.clear();
@@ -1058,34 +1413,44 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
     if (!ack || ack !== request.ack || reading || writing || needsCheck() || hasDraft() || !request.current()) return false;
     closeEditor();
     result = undefined;
+    autoSelect = assignments = false;
     creation = { request, finish, unconfirmed: new Set() };
     body.hidden = byId("settings-actions").hidden = false;
-    body.scrollTop = 0;
+    detail.scrollTop = 0;
     enterAdd = !request.provider;
     title.focus();
     if (request.provider) void load(false, { provider_id: request.provider }, "reuse");
     else void load();
     return true;
   }
-  window.addEventListener("pagehide", leave);
+  window.addEventListener("pagehide", () => { saves.cancel(); leave(); });
   refresh.onclick = () => {
-    if (!providersOpen()) return;
-    body.scrollTop = 0;
+    if (!providersOpen() || saves.beforeLeave(() => refresh.click())) return;
+    if (!needsCheck() && (adding && setup.hasSecret() || credentials?.hasSecret()) &&
+        protect(() => { closeEditor(); void load(); })) return;
+    detail.scrollTop = 0;
     if (creation && !editor && !credentials && !adding && !needsCheck()) {
       const provider_id = creation.request.provider;
       if (provider_id) return void load(false, { provider_id }, "reuse");
       enterAdd = true;
     }
+    if (needsCheck() && editor && !editor.deleting && !manualEntry()) {
+      const params = editor.params;
+      closeEditor();
+      return void load(true, params, assignments ? "bindings" : "select");
+    }
     void load(needsCheck());
   };
   function update(state: ConnectionState) {
+    if (providersOpen()) saves.cancel();
     generation++;
-    showDirectory(undefined, false);
+    hub.show(undefined);
+    management.clear();
     enterAdd = false;
     origin = undefined;
     if (!form.hidden) setup.clear();
     credentials?.invalidate();
-    if (!writing && !needsCheck() && !hasDraft() && (editor || adding)) closeEditor();
+    if (!writing && !needsCheck() && (editor?.deleting || !hasDraft() && (editor || adding))) closeEditor();
     connection = state.status === "connected" ? state.negotiated : undefined;
     ack = connection?.capabilities.includes("config_manage") ? connection : undefined;
     catalogRevision = undefined;
@@ -1099,7 +1464,7 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
     if (ack && !writing && !needsCheck()) void load();
     else render();
   }
-  return { open, create, leave, goBack, update, workspaceChanged() {
+  return { open, create, leave, goBack, protect, update, closed: management.clear, writing: () => writing, workspaceChanged() {
     if (view?.provider?.acp_profile === "local-command") void editor?.live?.update();
   } };
 }

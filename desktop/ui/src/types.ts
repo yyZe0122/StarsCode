@@ -1,4 +1,4 @@
-import type { CatalogBindings } from "./config-types";
+import type { CatalogBindings, ProviderMetadata } from "./config-types";
 import type { ProfileId, ProfileKind, ProfileRef, ProfileScope } from "./profile-types";
 import type { WorkflowDiagnostic, WorkflowRef, WorkflowStartParams as WorkflowStart } from "./workflow-types";
 import type { WorkflowNodeState, WorkflowPending, WorkflowRunState } from "./workflow-view-types";
@@ -6,6 +6,7 @@ import type { WorkflowNodeState, WorkflowPending, WorkflowRunState } from "./wor
 export type * from "./config-types";
 export type * from "./diagnostics-types";
 export type * from "./inspection-types";
+export type * from "./usage-wire";
 export type * from "./profile-types";
 export type * from "./workflow-types";
 export type * from "./workflow-view-types";
@@ -25,8 +26,29 @@ export function validPromptLanguage(params: object) {
   return !("prompt_language" in params) || params.prompt_language === "zh" || params.prompt_language === "en";
 }
 
+export type FailureCategory =
+  | "config" | "executable" | "version" | "runtime_directory"
+  | "network" | "proxy" | "authentication" | "permission"
+  | "rate_limit" | "quota" | "upstream" | "invalid_request"
+  | "driver" | "unclassified";
+
+export interface Failure {
+  category: FailureCategory;
+  code: string;
+  source: string;
+  stage: string;
+  retryable: boolean;
+  file?: string;
+  offset?: number;
+  http_status?: number;
+  rpc_code?: number;
+  exit_code?: number;
+  retry_after_seconds?: number;
+}
+
 export interface BridgeError {
   code: string;
+  failure?: Failure;
   request_id?: RequestId;
   detail?: string;
   supported_major?: number;
@@ -46,12 +68,16 @@ export type Capability =
   | "list_roots"
   | "list_workflow_runs"
   | "media_attachments"
+  | "media_image_chunked"
   | "media_export"
   | "media_output"
   | "media_read"
   | "media_video_input"
   | "model_metadata_refresh"
   | "official_cli_check"
+  | "official_account_read"
+  | "official_cli_update_preview"
+  | "official_cli_update_apply"
   | "acp_local_command"
   | "acp_inspect"
   | "official_local_auth"
@@ -60,6 +86,8 @@ export type Capability =
   | "official_setup_check"
   | "preset_models_discover"
   | "profile_usage"
+  | "model_usage"
+  | "official_quota_read"
   | "provider_models_discover"
   | "provider_probe"
   | "root_history"
@@ -82,6 +110,7 @@ export type Capability =
   | "workflows_use"
   | "workflows_view"
   | "workspace_diff"
+  | "workspace_git_summary"
   | "workspace_index";
 
 export interface Negotiated {
@@ -409,7 +438,7 @@ export type RootHistoryRecord = {
 } & (
   | { type: "run.started"; steered?: true; candidate?: CandidateNotice; input?: HistoryInput & { kind: "user" }; media?: never }
   | { type: "steer.applied"; steer_id: RequestId; candidate?: never; input?: HistoryInput & { kind: "user" }; media?: never }
-  | { type: "run.finished"; candidate?: CandidateNotice; input?: never; media?: MediaRef; reason?: "official_permission_unavailable" }
+  | { type: "run.finished"; candidate?: CandidateNotice; input?: never; media?: MediaRef; reason?: "official_permission_unavailable"; failure?: Failure }
   | { type: "candidate.switched"; candidate: CandidateNotice; input?: never; media?: never }
   | (ModelFallback & { candidate?: never; input?: never; media?: never })
   | { type: Exclude<HistoryRecordType, "run.started" | "steer.applied" | "run.finished" | "candidate.switched" | "model_fallback">;
@@ -443,6 +472,7 @@ export type TaskHistoryRecord = {
   | {
       type: "task.state";
       state: "failed";
+      failure?: Failure;
       reason?: "runtime_directory_error" | "official_permission_unavailable" | "config_error"
         | "rules_error" | "deadline_exceeded" | "task_budget_exceeded" | "binding_mismatch" | "task_start_failed"
         | "worktree_unresolved" | "worktree_checkout_failed" | "worktree_unavailable" | "worktree_invalid_root";
@@ -451,7 +481,7 @@ export type TaskHistoryRecord = {
       type: "task.cancel_requested";
       reason: "cancel_run" | "core_closing" | "cancel_subtree" | "deadline" | "failed" | "backend_interrupted";
     }
-  | { type: "run.finished" | "task_end"; state: Exclude<RunState, "running">; candidate?: CandidateNotice }
+  | { type: "run.finished" | "task_end"; state: Exclude<RunState, "running">; candidate?: CandidateNotice; failure?: Failure }
   | { type: "delta" | "thinking" | "assistant_end"; text?: string }
   | ModelFallback
   | { type: "tool_start" | "tool_progress" | "tool_end"; tool?: string; text?: string }
@@ -486,7 +516,7 @@ export type CatalogPage = {
   | { view: "running"; basis: "running" | "prospective" }
 );
 
-export interface CatalogItem {
+export interface CatalogItem extends ProviderMetadata {
   efforts?: string[];
   provider_id: string;
   driver: string;
@@ -561,6 +591,15 @@ export interface MediaScope {
 export type ImageMime = "image/png" | "image/jpeg" | "image/webp";
 export type VideoMime = "video/mp4" | "video/webm";
 
+export function supportsImageChunked(ack: Negotiated) {
+  return ack.major === 1 && ack.minor === 7 && ack.capabilities.includes("media_attachments")
+    && ack.capabilities.includes("media_image_chunked");
+}
+
+export function imageMime(mime: unknown): mime is ImageMime {
+  return mime === "image/png" || mime === "image/jpeg" || mime === "image/webp";
+}
+
 export function supportsVideoInput(ack: Negotiated) {
   return ack.major === 1 && ack.minor === 7 && ack.capabilities.includes("media_attachments")
     && ack.capabilities.includes("media_video_input");
@@ -574,7 +613,10 @@ export const maxInputBytes = 1 << 20;
 export const maxHandoffBytes = 5 << 20;
 export const maxContextRefs = 2048;
 export const maxVideoBytes = 8 * 1024 * 1024;
-export const videoChunkBytes = 256 * 1024;
+export const mediaChunkBytes = 256 << 10;
+export const inlineImageBytes = 512 << 10;
+export const maxImageBytes = 10 << 20;
+export const maxImages = 64;
 
 export interface MediaUploadParams extends MediaScope {
   mime: ImageMime;
@@ -592,18 +634,15 @@ export interface MediaUploadResult extends MediaAttachment {
   duration_ms?: never;
 }
 
-export interface VideoMetadata {
-  mime: VideoMime;
-  bytes: number;
-  sha256: string;
-}
-export type MediaUploadBeginParams = MediaScope & VideoMetadata;
+export type MediaMetadata = { mime: ImageMime | VideoMime; bytes: number; sha256: string };
+export type MediaUploadBeginParams = MediaScope & MediaMetadata;
 export type MediaUploadBeginResult = { upload_id: CoreId; next_offset: 0 };
-export type MediaUploadCommitParams = MediaScope & { upload_id: CoreId };
+export type MediaUploadCommitParams = MediaScope & { upload_id: CoreId; mime?: ImageMime };
 export type MediaUploadChunkParams = MediaUploadCommitParams & { offset: number; data_b64: string };
 export type MediaUploadChunkResult = { next_offset: number };
-export type MediaUploadCommitResult = MediaAttachment & VideoMetadata & { duration_ms: number };
-export type MediaReceipt = MediaUploadResult | MediaUploadCommitResult;
+type VideoReceipt = MediaAttachment & MediaMetadata & { mime: VideoMime; duration_ms: number; upload_id?: never };
+export type MediaUploadCommitResult = (MediaUploadResult & { upload_id: CoreId }) | VideoReceipt;
+export type MediaReceipt = MediaUploadResult | VideoReceipt;
 export type MediaStatParams = MediaScope & MediaAttachment;
 export type MediaRef = MediaReceipt & {
   workspace_key: WorkspaceKey;
@@ -628,7 +667,7 @@ export interface StartTurnParams extends PromptParams {
   workspace: string;
   input: string;
   profile_ref?: ProfileRef;
-  attachments?: [MediaAttachment];
+  attachments?: MediaAttachment[];
   session_id?: CoreId;
   driver?: string;
   provider?: string;

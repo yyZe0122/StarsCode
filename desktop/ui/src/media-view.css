@@ -17,12 +17,11 @@
   max-height: calc(100vh - 2rem);
   padding: 0;
   border: 1px solid var(--line);
-  border-radius: 1rem;
+  border-radius: var(--radius-overlay);
   color: inherit;
   background: var(--surface);
 }
 .media-view[open] { display: grid; grid-template-rows: auto minmax(0, 1fr); }
-.media-view::backdrop { background: #13131b62; }
 .media-view header { padding: 0.625rem 1rem; justify-content: space-between; border-bottom: 1px solid var(--line); }
 .media-view section { padding: 1rem; overflow: auto; outline-offset: -2px; }
 .media-view section > * + * { margin-top: 0.75rem; }

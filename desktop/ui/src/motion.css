@@ -20,7 +20,7 @@
     transition: background-color var(--motion-feedback), color var(--motion-feedback),
       border-color var(--motion-feedback), box-shadow var(--motion-feedback), scale var(--motion-feedback);
   }
-  .panel-link svg:last-child, #project svg:last-child, .task .branch::before,
+  .panel-link svg:last-child, .project-row svg, .task .branch::before,
   #subtask-summary::after, #items li > button::before, button.diff-file::after,
   .progress-nodes > details > summary strong::before, .log-scroll details summary::before {
     transition: transform var(--motion-feedback);
@@ -37,15 +37,14 @@
      Layout and hit testing switch immediately, including during dismissal. */
   [popover]:popover-open { transition: opacity var(--motion-choice); }
   dialog[open], dialog[open]::backdrop { transition: opacity var(--motion-panel); }
-  #diff-panel[open] { transition: opacity var(--motion-panel), translate var(--motion-panel); }
-  :is(.media-view, .session-dialog, .settings-conflict)[open] {
-    transition: opacity var(--motion-panel), scale var(--motion-panel);
+  #drawer:not([hidden]), #pending-view:not([hidden]) {
+    transition: opacity var(--motion-panel), translate var(--motion-panel);
   }
   @starting-style {
     [popover]:popover-open { opacity: 0; }
     dialog[open], dialog[open]::backdrop { opacity: 0; }
-    #diff-panel[open] { translate: 6px 0; }
-    :is(.media-view, .session-dialog, .settings-conflict)[open] { scale: .987; }
+    #drawer:not([hidden]) { opacity: 0; translate: 6px 0; }
+    #pending-view:not([hidden]) { opacity: 0; translate: 0 4px; }
   }
 
   /* Only the static session commands may linger, without keyboard or

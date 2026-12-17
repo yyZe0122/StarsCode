@@ -1,0 +1,215 @@
+import { t } from "./i18n";
+import { element } from "./turn";
+import type { BridgeError, Failure, FailureCategory } from "./types";
+import "./failure.css";
+
+const local = t("本地配置与环境", "Local setup");
+const network = t("网络与代理", "Network & proxy");
+const cloud = t("云端与协议", "Service & protocol");
+type Action = "providers" | "diagnostics" | "reconnect";
+
+const groups: Record<FailureCategory, { label: string; action: Action; messages: Record<string, string> }> = {
+  config: { label: local, action: "providers", messages: {
+    invalid_json: t("本地配置的 JSON 格式有误", "Invalid JSON in the local configuration"),
+    duplicate_key: t("本地配置中有重复的键", "Duplicate key in the local configuration"),
+    invalid_fields: t("配置字段或模型绑定无效", "Invalid configuration field or model binding"),
+    invalid_env: t("本地环境变量文件格式有误", "Invalid local environment file"),
+    credential_missing: t("未找到配置引用的凭据，请核对本地凭据", "Referenced credential missing. Check local credentials"),
+    instance_disabled: t("提供方实例已停用", "Provider instance disabled"),
+    config_invalid: t("本地配置未通过校验", "Local configuration validation failed"),
+  } },
+  executable: { label: local, action: "providers", messages: {
+    installation_busy: t("本地安装正在使用中", "Local installation in use"),
+    update_timeout: t("程序更新超时，请核实已安装版本", "Update timed out. Verify the installed version"),
+    update_cancelled: t("程序更新已取消，请核实已安装版本", "Update cancelled. Verify the installed version"),
+    executable_missing: t("找不到本地程序，请核对程序路径", "Local program missing. Check its path"),
+    executable_unsafe: t("本地程序未通过安全检查", "Local program failed security checks"),
+    executable_unavailable: t("无法使用本地程序，请核对路径和权限", "Local program unavailable. Check its path and permissions"),
+  } },
+  version: { label: local, action: "providers", messages: {
+    update_plan_invalid: t("更新计划已失效，请重新检查版本", "Update plan no longer valid. Check versions again"),
+    installation_changed: t("本地安装已变化，请重新检查版本", "Local installation changed. Check versions again"),
+    update_unverified: t("无法核实更新后的程序版本", "Could not verify the program version after the update"),
+    version_mismatch: t("本地程序版本不兼容", "Incompatible local program version"),
+    digest_mismatch: t("本地程序的校验值不匹配", "Local program checksum mismatch"),
+  } },
+  runtime_directory: { label: local, action: "diagnostics", messages: {
+    runtime_directory_error: t("运行目录不可用，请检查目录权限", "Runtime directory unavailable. Check directory permissions"),
+  } },
+  network: { label: network, action: "diagnostics", messages: {
+    dns: t("DNS 域名解析失败", "DNS lookup failed"),
+    connection_refused: t("目标拒绝连接，请核对地址和端口", "Connection refused. Check the address and port"),
+    tls: t("TLS 安全连接失败，请核对证书和地址", "TLS connection failed. Check the certificate and address"),
+    timeout: t("网络请求超时", "Network request timed out"),
+    connection_interrupted: t("网络连接中断", "Network connection interrupted"),
+  } },
+  proxy: { label: network, action: "diagnostics", messages: {
+    proxy_connect: t("无法连接代理，请检查代理设置", "Proxy connection failed. Check the proxy settings"),
+    proxy_authentication: t("代理要求认证，请核对代理凭据", "Proxy authentication required. Check the proxy credentials"),
+  } },
+  authentication: { label: cloud, action: "providers", messages: {
+    not_authenticated: t("本地程序未登录，请核对登录状态", "Agent not signed in. Check the sign-in status"),
+    rpc_authentication: t("RPC 要求认证，请核对程序登录状态", "RPC authentication required. Check the agent sign-in"),
+    http_authentication: t("凭据未通过认证，请核对密钥", "Authentication failed. Check your API key"),
+    stream_authentication: t("服务报告认证失败，请核对凭据", "Service authentication failed. Check your credentials"),
+  } },
+  permission: { label: cloud, action: "providers", messages: {
+    permission_denied: t("程序拒绝了所选权限，请核对权限策略", "Agent denied the requested permissions. Check its policy"),
+    rpc_permission: t("RPC 调用被拒绝，请检查程序权限", "RPC permission denied. Check agent permissions"),
+    http_permission: t("服务拒绝访问，请核对账号和模型权限", "Access denied. Check account and model permissions"),
+    stream_permission: t("服务报告权限不足", "The service reported insufficient permissions"),
+    admission_denied: t("当前权限不满足任务准入要求", "Current permissions do not allow this task"),
+  } },
+  rate_limit: { label: cloud, action: "diagnostics", messages: {
+    http_rate_limit: t("请求已被限流", "Request rate limited"),
+    stream_rate_limit: t("服务在响应流中报告限流", "The service reported a rate limit during streaming"),
+  } },
+  quota: { label: cloud, action: "providers", messages: {
+    http_quota: t("服务确认额度已耗尽，请核对账号用量", "Quota exhausted. Check account usage"),
+    stream_quota: t("服务在响应流中报告额度耗尽", "The service reported exhausted quota during streaming"),
+  } },
+  upstream: { label: cloud, action: "diagnostics", messages: {
+    http_upstream: t("云端服务发生故障", "Upstream service error"),
+    stream_upstream: t("云端服务在响应中途发生故障", "Upstream service failed during streaming"),
+  } },
+  invalid_request: { label: cloud, action: "diagnostics", messages: {
+    http_invalid_request: t("服务拒绝请求，请核对参数和附件", "Request rejected. Check parameters and attachments"),
+    stream_invalid_request: t("服务报告请求无效，请核对参数和附件", "Service reported an invalid request. Check parameters and attachments"),
+    invalid_request: t("请求无效，请核对参数和附件", "Invalid request. Check parameters and attachments"),
+  } },
+  driver: { label: cloud, action: "diagnostics", messages: {
+    rpc_rejected: t("程序拒绝了 RPC 请求", "Agent rejected the RPC request"),
+    process_exit: t("程序进程意外退出", "Agent process exited unexpectedly"),
+    process_start: t("程序进程启动失败", "Agent process failed to start"),
+    protocol_invalid: t("程序协议响应无效，请核对版本", "Invalid agent protocol response. Check the version"),
+    turn_failed: t("程序报告轮次执行失败", "Agent reported a failed turn"),
+  } },
+  unclassified: { label: cloud, action: "diagnostics", messages: {
+    verification_unknown: t("无法核实本地程序", "Could not verify the local program"),
+    driver_unknown: t("程序执行失败，原因未确定", "Agent failed for an unknown reason"),
+    transport_unknown: t("请求传输失败，原因未确定", "Request transport failed for an unknown reason"),
+    http_unknown: t("服务返回异常状态，原因未确定", "Unexpected HTTP response. Cause unknown"),
+    stream_unknown: t("响应流失败，原因未确定", "Response stream failed for an unknown reason"),
+    response_invalid: t("无法解析服务响应", "Could not parse the service response"),
+    command_failed: t("Core 命令失败，原因未确定", "Core command failed for an unknown reason"),
+    turn_unknown: t("轮次执行失败，原因未确定", "Turn failed for an unknown reason"),
+  } },
+};
+
+export function failureOf(error: unknown) {
+  return (error as BridgeError | null)?.failure;
+}
+
+export function failureOrigin(f: Failure) {
+  if (f.source === "agentenv" || f.code === "process_start" || f.code === "process_exit") return local;
+  if (f.code === "transport_unknown") return network;
+  return groups[f.category].label;
+}
+
+// Rust validates the category/code pair and the closed set of public fields.
+// In particular a Retry-After header alone cannot explain an HTTP 429.
+export function failureInfo(f: Failure) {
+  const { action, messages } = groups[f.category];
+  const label = failureOrigin(f);
+  const unknown429 = f.category === "unclassified" && f.code === "http_unknown" && f.http_status === 429;
+  const message = unknown429 ? t("服务未说明拒绝原因", "The service did not specify the cause")
+    : messages[f.code] ?? t("失败原因未确定", "Cause unknown");
+  const wait = f.retry_after_seconds;
+  const summary = [f.http_status && `HTTP ${f.http_status}`, message, f.file,
+    f.offset !== undefined && t(`第 ${f.offset} 字节`, `Byte ${f.offset}`),
+    wait !== undefined && t(`建议等待 ${wait} 秒`, `Suggested wait ${wait} s`)].filter(Boolean).join(" · ");
+  const checkProvider = f.category === "network" && ["dns", "connection_refused", "tls"].includes(f.code)
+    || f.category === "driver" && ["protocol_invalid", "process_start"].includes(f.code)
+    || f.category === "unclassified" && f.code === "verification_unknown";
+  return { label, summary, action: checkProvider ? "providers" as const : action };
+}
+
+export function failureFields(f: Failure) {
+  const fields = element("dl", "", "fields failure-fields");
+  function field(name: string, value?: string | number) {
+    if (value !== undefined) fields.append(element("dt", name), element("dd", String(value)));
+  }
+  field(t("来源", "Origin"), failureOrigin(f));
+  field(t("类别", "Category"), f.category);
+  field(t("细码", "Code"), f.code);
+  field(t("阶段", "Stage"), f.stage);
+  field(t("来源组件", "Component"), f.source);
+  field(t("可重试", "Retryable"), f.retryable ? t("稍后可重试", "Can retry later") : t("否", "No"));
+  field(t("HTTP 状态", "HTTP status"), f.http_status);
+  field(t("RPC 码", "RPC code"), f.rpc_code);
+  field(t("退出码", "Exit code"), f.exit_code);
+  field(t("文件", "File"), f.file);
+  field(t("字节位置", "Byte offset"), f.offset);
+  field(t("建议等待（秒）", "Suggested wait (s)"), f.retry_after_seconds);
+  return fields;
+}
+
+const destinations = {
+  providers: ["settings-manage", t("提供方设置", "Providers")],
+  diagnostics: ["settings-diagnostics", t("诊断日志", "Diagnostics")],
+  reconnect: ["retry", t("重新连接 Core", "Reconnect Core")],
+};
+
+function actionButton(action: Action, close?: () => void) {
+  if (action === "providers" && document.getElementById("settings-manage")!.matches(":disabled")) action = "diagnostics";
+  const [id, text] = destinations[action];
+  const target = document.getElementById(id) as HTMLButtonElement;
+  const button = element("button", text, "quiet failure-action");
+  button.type = "button";
+  button.onclick = event => {
+    // Use the existing navigation and its editor/receipt guards.
+    if (event.detail > 1 || target.disabled || target.closest("[inert]")) return;
+    close?.();
+    target.click();
+  };
+  return button;
+}
+
+export function failureCapsule(f: Failure, destination?: Action) {
+  const { label, summary, action } = failureInfo(f);
+  const target = destination ?? action;
+  const capsule = element("div", "", "failure-capsule");
+  const text = element("span", summary, "failure-summary");
+  text.title = summary;
+  const details = element("button", t("查看详情", "Details"), "quiet");
+  details.type = "button";
+  details.setAttribute("aria-label", details.textContent + " · " + summary);
+  details.setAttribute("aria-haspopup", "dialog");
+  details.onclick = event => {
+    if (event.detail > 1) return;
+    const dialog = element("dialog", "", "failure-dialog");
+    dialog.setAttribute("aria-label", t("失败详情", "Failure details"));
+    const close = element("button", t("关闭", "Close"), "quiet");
+    close.type = "button";
+    close.autofocus = true;
+    close.onclick = event => { if (event.detail <= 1) dialog.close(); };
+    const header = element("header", "", "line");
+    header.append(element("h2", t("失败详情", "Failure details")), close);
+    dialog.append(header, element("p", summary), failureFields(f));
+    if (details.closest("#settings-panel") && document.getElementById("settings-home")!.inert) {
+      dialog.append(element("p", t("请先完成或取消添加模型，再从设置查看诊断日志。",
+        "Finish or cancel model creation before opening Diagnostics in Settings.")));
+    } else dialog.append(actionButton(target, () => dialog.close()));
+    dialog.onclose = () => dialog.remove();
+    dialog.onkeydown = event => event.stopPropagation();
+    // Keep an open receipt popover as the ancestor so Escape returns to its trigger.
+    (details.closest(":popover-open, dialog:modal") ?? document.body).append(dialog);
+    dialog.showModal();
+  };
+  capsule.append(element("strong", label, "failure-origin"), text, details, actionButton(target));
+  return capsule;
+}
+
+// Keep the same controls (and focus) while unrelated stream updates arrive.
+export function failureSlot(destination?: Action) {
+  const host = element("div");
+  host.hidden = true;
+  let shown: Failure | undefined;
+  function show(failure?: Failure) {
+    if (shown === failure) return;
+    shown = failure;
+    host.hidden = !failure;
+    host.replaceChildren(...(failure ? [failureCapsule(failure, destination)] : []));
+  }
+  return { host, show };
+}

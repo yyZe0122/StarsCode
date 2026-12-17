@@ -1,0 +1,97 @@
+import { t } from "./i18n";
+import { createModelUsage } from "./model-usage";
+import { mountQuotas, type QuotaSnapshot } from "./official-quotas";
+import { action } from "./panel-home";
+import type { createProfileUsage } from "./profile-usage";
+import type { ThreadSession } from "./session";
+import { element } from "./turn";
+import "./usage.css";
+
+export function createUsageCenter(session: ThreadSession, roles: ReturnType<typeof createProfileUsage>, snapshot: QuotaSnapshot) {
+  const panel = document.getElementById("usage-home")!;
+  const tabs = Array.from(panel.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
+  const views = tabs.map(tab => document.getElementById(tab.getAttribute("aria-controls")!)!);
+  const models = createModelUsage(session, views[1]);
+  const list = element("div", "", "quota-list");
+  const header = element("div", "", "overview-heading");
+  header.append(element("h2", t("官方配额", "Official Quotas")),
+    action("refresh", t("重新读取实例", "Reload providers"), () => select(0, false, true), "quiet"));
+  views[0].append(header, list);
+  let index = -1;
+  let owner: (() => boolean) | undefined;
+  let dispose: (() => void) | undefined;
+
+  function leave() {
+    owner = undefined;
+    dispose?.();
+    dispose = undefined;
+    if (index === 2) roles.hide();
+    if (index === 1) models.hide();
+    if (index >= 0) views[index].hidden = true;
+  }
+
+  function select(next: number, focus = false, refresh = false) {
+    leave();
+    index = next;
+    panel.hidden = views[index].hidden = false;
+    panel.scrollTop = 0;
+    tabs.forEach((tab, i) => {
+      tab.tabIndex = i === index ? 0 : -1;
+      tab.setAttribute("aria-selected", String(i === index));
+    });
+    if (focus) tabs[index].focus({ preventScroll: true });
+    const valid = session.selectionGuard();
+    owner = valid;
+    const current = () => owner === valid && valid() && !panel.hidden;
+    if (index === 0) dispose = mountQuotas(session, list, current, { refresh }, snapshot);
+    else if (index === 1) models.open(current);
+    else void roles.reload();
+  }
+
+  function invalidate() {
+    if (panel.hidden || index !== 0) return;
+    owner = undefined;
+    dispose?.();
+    dispose = undefined;
+    list.textContent = t("设置或会话已变化。请重新读取实例。", "Settings or session changed. Reload providers to check access.");
+  }
+
+  // Clear before the provider editor can save, switch accounts or update
+  // installations. Closing Settings must never launch an automatic check.
+  const settings = document.getElementById("settings-panel")!;
+  new MutationObserver(() => {
+    if (settings.hasAttribute("open")) {
+      snapshot();
+      invalidate();
+    }
+  }).observe(settings, { attributeFilter: ["open"] });
+
+  tabs.forEach((tab, i) => {
+    tab.onclick = () => { if (i !== index || !owner) select(i, true); };
+    tab.onkeydown = event => {
+      if (event.isComposing) return;
+      const next = event.key === "ArrowLeft" ? (i + 2) % 3 : event.key === "ArrowRight" ? (i + 1) % 3
+        : event.key === "Home" ? 0 : event.key === "End" ? 2 : -1;
+      if (next < 0) return;
+      event.preventDefault();
+      // Manual activation: moving focus must not launch a quota check.
+      tabs.forEach((node, j) => { node.tabIndex = j === next ? 0 : -1; });
+      tabs[next].focus();
+    };
+  });
+
+  function update(changed: boolean, finished: boolean) {
+    if (!panel.hidden && owner && !owner()) {
+      if (index === 0) invalidate();
+      else if (index === 1) select(index);
+      else {
+        owner = session.selectionGuard();
+        if (!changed && !finished) void roles.reload();
+      }
+    }
+    if (changed) roles.reset();
+    else if (finished && !roles.panel.hidden) void roles.reload();
+  }
+
+  return { panel, update, select, hide() { leave(); index = -1; panel.hidden = true; } };
+}

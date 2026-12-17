@@ -1,6 +1,6 @@
 import { t } from "./i18n";
 import { invalid } from "./first-setup";
-import { editorForm, input, label } from "./provider-editor";
+import { credentialRemovalHint, editorForm, input, label } from "./provider-editor";
 import { httpProtocol, offer, type SavedCatalog } from "./settings-choices";
 import type { ChoiceItem } from "./choice";
 import { element } from "./turn";
@@ -16,7 +16,7 @@ export const drawingNotice = t("对话中按需绘图，优先用专用模型。
 
 type Deletion = Extract<ConfigOperation, { op: "delete_provider" | "delete_model" }>;
 
-type PendingModel = { id: string; ref: string; draws(): boolean };
+type PendingModel = { id: string; ref: string; enabled?: boolean; draws(): boolean };
 
 function permits(slot: ConfigSlot, driver: string) {
   if (slot === "main" || driver === "native") return true;
@@ -36,11 +36,11 @@ export function bindingFields(root: HTMLElement, view: ConfigView, catalog?: Sav
   }
   function eligible(slot: ConfigSlot, ref: string) {
     if (removed?.(ref)) return false;
-    if (pending && ref === pending.ref) return slot !== "image" || pending.draws();
+    if (pending && ref === pending.ref) return pending.enabled !== false && (slot !== "image" || pending.draws());
     if (!rows || !catalog?.connection()) return true;
     const id = ref.slice(0, ref.indexOf("/"));
     const instance = rows.find(item => item.provider_id === id);
-    if (!instance || !permits(slot, instance.driver)) return false;
+    if (!instance || instance.enabled === false || !permits(slot, instance.driver)) return false;
     if (pending && instance.manual && id === pending.id) return !!newTarget(ref) && (slot !== "image" || pending.draws());
     if (slot === "image") return drawing?.has(ref) ?? true;
     if (instance.manual || newTarget(ref)) return true;
@@ -79,8 +79,8 @@ export function bindingFields(root: HTMLElement, view: ConfigView, catalog?: Sav
       options.push({ value: pending.ref, label: pending.ref, detail: t("本次新增", "Adding now") });
     }
     if (!catalog?.connection()) return options;
-    for (const { model, driver, name, provider_id, manual } of rows ?? []) {
-      if (!model || removed?.(model) || pending?.ref === model || !permits(slot, driver)) continue;
+    for (const { model, driver, name, provider_id, manual, enabled } of rows ?? []) {
+      if (enabled === false || !model || removed?.(model) || pending?.ref === model || !permits(slot, driver)) continue;
       if (manual && pending?.id === provider_id && !newTarget(model)) continue;
       if (slot === "image" && !drawing?.has(model)) continue;
       options.push({ value: model, label: model, group: provider_id, detail: [driver, name].filter(Boolean).join(" · ") });
@@ -88,6 +88,7 @@ export function bindingFields(root: HTMLElement, view: ConfigView, catalog?: Sav
     return options;
   }
   const optional = element("details");
+  optional.open = !pending;
   optional.append(element("summary", t("高级用途绑定", "Advanced assignments")));
   for (const slot of Object.keys(names) as ConfigSlot[]) {
     const ref = slot === "main" ? view.main : view.models?.[slot] ?? "";
@@ -103,27 +104,27 @@ export function bindingFields(root: HTMLElement, view: ConfigView, catalog?: Sav
       previous.append(element("bdi", ref));
       group.append(previous);
     }
-    const target = removed || field.required ? root : optional;
+    const target = removed || field.required || !pending ? root : optional;
     target.append(group);
     const picker = offer(field, names[slot], () => choices(slot), {
       load: live => load(slot, live), custom: slot !== "image" || !catalog,
       accepts: value => eligible(slot, value),
     });
     if (field.required) mainChoice = picker;
-    if (slot === "compact") {
+    if (slot === "compact" && (pending || removed)) {
       target.append(element("p", t("留空时，Native 日常摘要沿用本段对话的首轮模型，交接资料在本地精简。指定模型并启用自动压缩后，点击「压缩并新开会话」会将选定资料交给它，可能另行计费。",
         "If blank, Native uses this session’s first model for routine summaries and compacts handoffs locally. With a model selected and automatic compaction enabled, confirming a replacement sends the selected material to that model and may cost extra."), "setup-hint"));
     }
-    if (slot === "image") {
+    if (slot === "image" && (pending || removed)) {
       target.append(element("p", t("专用模型须为已开启图片输出（imageOutput）的 Native Responses 模型。",
         "Use a Native Responses model with image output (imageOutput) enabled. ") + drawingNotice, "setup-hint"));
     }
     entries.push({ slot, field });
   }
-  if (!removed) root.append(optional);
+  if (!removed && pending) root.append(optional);
   if (!entries.length) root.append(element("p", t("主模型和高级用途均未引用此项。",
     "No main model or advanced assignment refers to this item."), "setup-hint"));
-  else root.append(element("p", t("压缩模型仅支持 HTTP，ACP 和 Antigravity 仅可作主模型。自定义透传请填完整引用，如 router/vendor/model。",
+  else if (pending || removed) root.append(element("p", t("压缩模型仅支持 HTTP，ACP 和 Antigravity 仅可作主模型。自定义透传请填完整引用，如 router/vendor/model。",
     "Only HTTP models can be assigned to compression. ACP and Antigravity can only be main models. For pass-through, enter a full reference such as router/vendor/model."), "setup-hint"));
 
   if (pending && catalog && entries.some(({ field }) => field.value.startsWith(pending.id + "/"))) {
@@ -159,8 +160,9 @@ export function bindingFields(root: HTMLElement, view: ConfigView, catalog?: Sav
         }
         if (removed?.(ref)) return invalid(field, slot === "main" ? t("主模型必须改绑到其他模型。", "Choose another main model.")
           : t("请改绑到其他模型或清空此项。", "Assign another model or clear this field."));
-        if (!eligible(slot, ref)) return invalid(field, t("此模型不符合用途或已不在目录中，请重新选择。",
-          "This model no longer matches the assignment or catalog. Choose another one."));
+        if ((ref !== field.defaultValue || (pending && pending.enabled !== false && ref.startsWith(pending.id + "/")))
+          && !eligible(slot, ref)) return invalid(field, t("此模型不符合用途、所属实例已停用或已不在目录中，请重新选择。",
+          "This model doesn’t match the assignment, belongs to a disabled instance, or is missing from the catalog. Choose another one."));
       }
       if (ref !== field.defaultValue) ops.push({ op: "set_binding", slot, ref });
     }
@@ -174,27 +176,35 @@ export function createBindingEditor(view: ConfigView, catalog?: SavedCatalog, { 
 } = {}) {
   const model = deletion?.op === "delete_model";
   const target = model ? deletion.provider_id + "/" + deletion.model_key : deletion?.provider_id;
-  const form = editorForm(!deletion ? t("编辑用途绑定", "Edit model assignments") : model ? t("删除模型", "Delete model") : t("删除实例", "Delete instance"), target);
+  const form = editorForm(!deletion ? t("模型用途分配", "Model assignments") : model ? t("删除模型", "Delete model") : t("删除实例", "Delete instance"), target);
   const { fields } = form;
   if (deletion) {
     const scope = model ? t("仅移除此模型条目，保留实例。删除最后一项后，该实例将透传模型名。",
       "Remove this model entry only and keep the instance. Removing its last model allows model names to pass through.")
       : view.provider?.driver ? t("仅移除此官方实例声明，保留登录资料。",
-        "Remove only the declaration for this official instance. Sign-in data is kept.") : t("移除此实例及其全部模型和凭据引用，保留本地密钥。",
-        "Remove the instance, all its models and credential references. Local keys are kept.");
+        "Remove only the declaration for this official instance. Sign-in data is kept.") : t("移除此实例及其全部模型和凭据引用。",
+        "Remove the instance, all its models and credential references.")
+          + credentialRemovalHint(view.provider?.options);
     fields.append(element("p", `${view.active_file} · ${scope}`, "warning"),
       element("h3", t("受影响的绑定（含未启用的用途）", "Affected bindings (including disabled assignments)")),
       element("p", t("请逐项改绑，主模型以外也可清空。所有修改与删除将一起保存。",
         "Reassign each binding or clear optional ones. Changes and deletions are saved together."), "setup-hint"));
   } else {
-    fields.append(element("p", t("已有会话保留原绑定。新对话和交接时新开会话会使用保存后的设置。也可在「已添加」中点模型旁的「设为默认」。",
-      "Existing sessions keep their bindings. Saved settings apply to new sessions, including those opened during handoff. You can also choose Set as default beside a model in Saved connections."), "setup-hint"),
-      element("p", t("未启用的用途也会校验。清空可选项后，子任务沿用当前模型，网页任务优先沿用子任务模型。",
-        "Disabled assignments are also validated. If left blank, subtasks use the current model. Web tasks prefer the subtask model."), "setup-hint"));
+    fields.append(element("p", t("已有会话保留原绑定。新对话和交接时使用以下分配。",
+      "Existing sessions keep their assignments. New conversations and handoffs use the following choices."), "setup-hint"));
   }
   const { read } = bindingFields(fields, view, catalog, undefined, deletion
     ? (ref) => model ? ref === target || ref === alias : ref.startsWith(deletion.provider_id + "/")
     : undefined, mainModel);
+  if (!deletion) {
+    const help = element("details");
+    help.append(element("summary", t("可用模型、回退与用量说明", "Eligible models, fallbacks and usage")),
+      element("p", t("压缩仅支持 HTTP。ACP 与 Antigravity 仅可作主模型。子任务留空时沿用当前模型，网页任务优先沿用子任务模型。",
+        "Compression requires HTTP. ACP and Antigravity are main models only. Subtasks default to the current model and web tasks prefer the subtask model.")),
+      element("p", t("压缩留空时交接资料在本地精简。专用绘图模型须启用 Responses 图片输出。",
+        "Leave compression blank to compact handoffs locally. Dedicated drawing requires Responses with image output.") + drawingNotice));
+    fields.append(help);
+  }
   if (mainModel) form.changed();
   const confirm = element("input");
   if (deletion) {

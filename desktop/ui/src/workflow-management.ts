@@ -208,7 +208,7 @@ export function openWorkflowManagement(options: Management) {
     if (discard) {
       if (retention()) button(t("保留草稿，继续编辑", "Keep draft and continue editing"), retain);
       else button(phase === "edit" ? t("保留草稿", "Keep draft") : t("取消放弃", "Keep editing"), back);
-      button(t("放弃草稿并返回", "Discard draft and go back"), finish, "workflow-danger");
+      button(t("放弃草稿并返回", "Discard draft and go back"), finish, "danger");
     } else if (phase === "writing") {
       button(t("暂时收起", "Hide for now"), suspend);
     } else if (reviewing) {
@@ -243,7 +243,7 @@ export function openWorkflowManagement(options: Management) {
       }
     } else {
       button(editor ? t("继续编辑", "Continue editing") : t("取消", "Cancel"), back);
-      button(t("确认", "Confirm · ") + name, submit, action === "delete" ? "workflow-danger" : "primary").disabled = !available();
+      button(t("确认", "Confirm · ") + name, submit, action === "delete" ? "danger" : action === "save" ? "warning" : "primary").disabled = !available();
     }
   }
 
@@ -563,13 +563,18 @@ export function openWorkflowManagement(options: Management) {
     } else notify(false);
   }
 
+  function openDialog() {
+    if (action === "delete") dialog.showModal();
+    else dialog.show();
+  }
+
   function resume() {
     if (panel.hidden || dialog.open) return;
-    dialog.show();
+    openDialog();
     show();
     focusStart();
   }
-  dialog.show();
+  openDialog();
   if (editor) {
     show();
     if (saved?.diagnostic) output.append(diagnostic(saved.diagnostic));

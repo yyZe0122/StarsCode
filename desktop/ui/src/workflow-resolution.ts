@@ -61,5 +61,5 @@ export function resolutionEditor(view: WorkflowSnapshot) {
     if (!checked.checked) return t("请先核对外部影响并勾选确认。", "Check the external effects and select the checkbox to confirm.");
     return { state: value, confirmed: true, ...(end.checked && { terminate: true }) };
   }
-  return { body, read };
+  return { body, read, terminating: () => end.checked };
 }

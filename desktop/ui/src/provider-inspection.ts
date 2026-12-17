@@ -1,4 +1,5 @@
 import { t, locale } from "./i18n";
+import { failureCapsule, failureOf } from "./failure";
 import { provider_models_discover, provider_probe } from "./bridge";
 import { createChoice, type ChoiceItem } from "./choice";
 import { loadChoices, type SavedCatalog } from "./settings-choices";
@@ -15,7 +16,6 @@ export interface ProviderInspectionOptions {
   provider_id: string;
   expected_revision?: string;
   provider?: ProviderView;
-  discover?: boolean;
   current: () => boolean;
   catalog?: SavedCatalog;
   onSelect?: (model_key: string, saved_revision: string, discovered: readonly string[], configured?: boolean) => void;
@@ -65,7 +65,8 @@ const errors = new Map(Object.entries({
 
 export function inspectionProblem(error: unknown) {
   const failure = error as BridgeError | null;
-  const message = errors.get(failure?.code ?? "") ?? t("未能取得检查结果", "Couldn’t get the check results");
+  const message = failure?.failure ? t("检查失败，请查看详情", "Check failed. See details")
+    : errors.get(failure?.code ?? "") ?? t("未能取得检查结果", "Couldn’t get the check results");
   const id = failure?.request_id;
   return message + (id && /^[A-Za-z0-9_.:-]{1,64}$/.test(id) ? t("\n请求 ID  ", "\nRequest ID  ") + id : "");
 }
@@ -83,7 +84,8 @@ function observations(report: ProviderProbeReport) {
   ] as const) {
     const row = element("dd");
     row.append(element("strong", states[item.state], item.state));
-    if (item.reason) row.append(element("span", reasons[item.reason]));
+    if (item.failure) row.append(failureCapsule(item.failure, "diagnostics"));
+    else if (item.reason) row.append(element("span", reasons[item.reason]));
     row.append(item.checked_at === null ? element("span", t("未执行", "Not run")) : element("time", localTime(item.checked_at)));
     list.append(element("dt", label), row);
   }
@@ -104,7 +106,7 @@ export function discoverySummary({ state, ids, reason }: ProviderModelsDiscoverR
 const labels = { local: t("本机检查", "Check locally"), remote: t("联网检查（列表首页）", "Check online (first page)"), discover: t("联网发现模型", "Discover models online") };
 
 export function createProviderInspection({
-  ack, provider_id, expected_revision, current, onSelect, provider, catalog, discover: entered,
+  ack, provider_id, expected_revision, current, onSelect, provider, catalog,
 }: ProviderInspectionOptions): { element: HTMLElement; dispose(): void } {
   const root = element("section", "", "provider-inspection");
   const heading = element("h3", t("检查已保存的实例 · ", "Check saved instance · "));
@@ -120,9 +122,6 @@ export function createProviderInspection({
   const discover = !provider?.driver && ack.capabilities.includes("provider_models_discover");
   const preset = provider && presetFor(provider);
   const suggestions = preset ? localModels(preset) : [];
-  const key = provider?.options?.apiKey;
-  const hasCredential = key && (key.source === "literal" || key.source === "file" ||
-    key.source === "env" && !!key.key && (key.local_set || key.process_override));
   const params = expected_revision === undefined ? { provider_id } : { provider_id, expected_revision };
   let pending: AbortController | undefined;
   let disposed = false;
@@ -240,13 +239,11 @@ export function createProviderInspection({
     root.append(picker.root, manual);
   }
 
-  async function run(action: keyof typeof labels, trigger: HTMLButtonElement, automatic = false) {
-    if (pending || automatic && document.hidden) return;
+  async function run(action: keyof typeof labels, trigger: HTMLButtonElement) {
+    if (pending || document.hidden) return;
     const controller = new AbortController();
     pending = controller;
-    const onHide = () => { if (document.hidden) controller.abort(); };
-    if (automatic) document.addEventListener("visibilitychange", onHide);
-    const call = { ack, current: () => pending === controller && live() && (!automatic || !document.hidden), signal: controller.signal };
+    const call = { ack, current: () => pending === controller && live(), signal: controller.signal };
     const name = labels[action];
     if (action === "discover") {
       discovered = [];
@@ -269,6 +266,7 @@ export function createProviderInspection({
         discovered = report.ids;
         refreshChoices?.();
         status.textContent += " · " + discoverySummary(report);
+        if (report.failure) result.append(failureCapsule(report.failure, "diagnostics"));
         if (report.ids.length) candidates(result, report.ids, report.saved_revision, t("远端账号列表", "Remote account models"));
       } else {
         result.append(observations(report));
@@ -278,8 +276,9 @@ export function createProviderInspection({
       if (!call.current() || controller.signal.aborted) return;
       status.classList.add("warning");
       status.textContent = name + " · " + inspectionProblem(error);
+      const failure = failureOf(error);
+      if (failure) result.append(failureCapsule(failure, "diagnostics"));
     } finally {
-      if (automatic) document.removeEventListener("visibilitychange", onHide);
       pending = undefined;
       if (controller.signal.aborted) status.textContent = t("已取消本次检查。", "Check canceled.");
       for (const control of controls) control.disabled = false;
@@ -315,13 +314,6 @@ export function createProviderInspection({
       const local = element("div");
       candidates(local, suggestions, expected_revision, t("离线建议 · 内置目录", "Offline suggestions · Built-in catalog"));
       root.append(local);
-    }
-    if (entered && manage && discover && expected_revision && preset && hasCredential) {
-      // Only an explicit directory selection can set entered. A refresh,
-      // reconnect or reopened drawer may rebuild the panel but cannot dial.
-      queueMicrotask(() => {
-        if (live() && !root.hidden) void run("discover", fetchModels, true);
-      });
     }
   }
   return {

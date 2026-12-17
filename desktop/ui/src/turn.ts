@@ -4,8 +4,9 @@ import type { MediaDraft } from "./media-input";
 import type { TurnModel } from "./model-candidates";
 import { videoMime } from "./types";
 import type { ThreadSession } from "./session";
-import type { BridgeError, HandoffContext, HandoffImportPlan, HandoffMetadata, Negotiated, PrepareHandoffParams, ProfileRef, RunParams, StartTurnParams } from "./types";
+import type { BridgeError, Failure, HandoffContext, HandoffImportPlan, HandoffMetadata, Negotiated, PrepareHandoffParams, ProfileModality, ProfileRef, RunParams, StartTurnParams } from "./types";
 
+export const uncertainWrites = new Set(["run_unresolved", "storage_error", "receipt_too_large", "invalid_result", "deadline_exceeded"]);
 export const choices = ["driver", "model", "mode", "provider", "role"] as const;
 export type Field = "input" | typeof choices[number];
 export type HandoffRequest = {
@@ -33,6 +34,7 @@ export interface ProfileChoice {
   ref: ProfileRef;
   label: string;
   automatic: boolean;
+  inputs: ProfileModality[];
   effectiveMode: string;
   permission: number;
   driver: string;
@@ -47,13 +49,15 @@ export interface Draft {
   edits: Partial<Record<Field, { value: string }>>;
   effort?: { driver: string; model: string; value: string };
   profile?: ProfileChoice;
-  attachment?: MediaDraft;
+  // A single ordered selection. Omit it when the last item is removed.
+  attachment?: MediaDraft[];
+  uploadProgress?: string;
   revision?: number;
   sending?: boolean;
   sent?: RunParams & { input: string; previous: string };
-  error?: string;
+  error?: string | { message: string; failure: Failure };
   unresolvedAt?: number;
-  cancel?: { run: string; message: string; blocked: boolean };
+  cancel?: { run: string; message: string; blocked: boolean; failure?: Failure };
 }
 
 export function profileAck(session: ThreadSession) {
@@ -82,16 +86,16 @@ export function modelHint(code?: string) {
     "The program cannot resume this session. Your history is saved. Switch to another model or start a new conversation.");
   if (code === "runtime_directory_error") return t("无法使用本机 Codex 的运行目录。请检查该目录的访问权限，登录凭据可保持不变。",
     "Codex cannot use its local runtime directory. Check the directory permissions. You can leave your sign-in credentials unchanged.");
-  if (code === "official_permission_unavailable") return t("官方 Agent 无法使用所选权限。请核对官方策略。若不允许完全授权，可在「设置 → 已添加 → 编辑实例」中改为「按需审批」。",
-    "The official agent could not use the requested permissions. Check its policy. If full access is unavailable, choose Ask for approval under Settings → Saved connections → Edit instance.");
+  if (code === "official_permission_unavailable") return t("官方 Agent 无法使用所选权限。请核对官方策略。若不允许完全授权，可在「设置 → 提供方 → 编辑实例」中改为「按需审批」。",
+    "The official agent could not use the requested permissions. Check its policy. If full access is unavailable, choose Ask for approval under Settings → Providers → Edit instance.");
   if (code === "session_binding_missing") return t("此会话缺少连接身份摘要，历史仅供查看。请点「新对话」继续。",
     "This conversation has no connection fingerprint. History is read-only. Select “New conversation” to continue.");
   if (code === "session_connection_changed") return t("会话已暂停。原连接已删除，或服务地址、实际模型、认证范围已变化。请恢复原连接或新建对话，不会自动重发。",
     "Conversation paused. The original connection was removed or the endpoint, actual model or authentication scope changed. Restore the original connection or start a new conversation. Nothing will resend automatically.");
-  if (code === "credential_unavailable") return t("凭据不可用。请在「设置 → 已添加」核对原连接的凭据，进程环境变量优先。",
-    "Credentials unavailable. Check the original connection under Settings → Saved connections. Process environment variables take priority.");
-  if (code === "model_unavailable") return t("模型不可用。请在「设置 → 已添加」核对模型和凭据。",
-    "Model unavailable. Check the model and credentials under Settings → Saved connections.");
+  if (code === "credential_unavailable") return t("凭据不可用。请在「设置 → 提供方」核对原连接的凭据，进程环境变量优先。",
+    "Credentials unavailable. Check the original connection under Settings → Providers. Process environment variables take priority.");
+  if (code === "model_unavailable") return t("模型不可用。请在「设置 → 提供方」核对模型和凭据。",
+    "Model unavailable. Check the model and credentials under Settings → Providers.");
   if (code === "profile_candidates_exhausted") return t("此模板的首选和备用模型都不可用。请在「恒星与行星」中核对候选顺序，并检查连接和凭据。",
     "The preferred and fallback models for this profile are unavailable. Check candidate order in Stars and planets, then check connections and credentials.");
   if (code === "config_error") return t("配置检查未通过。请核对所选连接的密钥或登录方式，以及已启用功能的配置。",
@@ -101,9 +105,9 @@ export function modelHint(code?: string) {
 
 export function writeError(error: unknown) {
   if (!error || typeof error !== "object" || !("code" in error)) return { message: String(error), unknown: false };
-  const { code, request_id, detail } = error as BridgeError;
+  const { code, request_id, detail, failure } = error as BridgeError;
   const hint = modelHint(code);
-  const receipt = [code, request_id, detail].filter(Boolean).join(" · ");
+  const receipt = [code, request_id, failure ? undefined : detail].filter(Boolean).join(" · ");
   const message = hint ? hint + "\n" + receipt : receipt;
   return { message, unknown: code === "run_unresolved" };
 }
@@ -122,6 +126,41 @@ export function antigravityProblem(ack: Negotiated) {
   }
 }
 
+// An automatically routed star has no fixed target before admission.
+export function attachmentTarget(session: ThreadSession, draft: Draft, main?: TurnModel) {
+  const { profile, edits } = draft;
+  if (profile?.automatic) return {};
+  const source = session.root?.selection;
+  const driver = profile?.driver ?? edits.driver?.value ?? source?.driver ?? (edits.model ? "native" : main?.driver);
+  const model = profile?.model ?? edits.model?.value ?? source?.model ?? main?.model;
+  return { driver, provider: model?.includes("/") ? model.split("/", 1)[0] : undefined };
+}
+
+export const antigravityImageHint = t("Antigravity Headless 仅支持文本，发送图片请使用支持图片的 ACP 会话。",
+  "Antigravity Headless supports text only. Use an image-capable ACP session for images.");
+
+export function attachmentProblem(session: ThreadSession, draft: Draft, item: MediaDraft, main?: TurnModel) {
+  const { profile, edits } = draft;
+  const video = videoMime(item.file.type);
+  if (profile) {
+    if (!currentProfile(session, profile)) return t("请重新核对并选用恒星。", "Check and select the star again.");
+    if (!profile.inputs.includes(video ? "video" : "image")) return video
+      ? t("所选恒星不接受视频。", "The selected star does not accept video.")
+      : t("所选恒星不接受图片。", "The selected star does not accept images.");
+    if (profile.automatic) return "";
+  }
+  const source = session.root?.selection;
+  const { driver } = attachmentTarget(session, draft, main);
+  if (source && (source.driver !== driver || driver !== "native" && edits.model && edits.model.value !== source.model)) {
+    return t("换模交接只转交文字。请移除附件，或保留当前绑定。",
+      "Handoff transfers text only. Remove the attachment or keep the current binding.");
+  }
+  if (driver === "antigravity") return antigravityImageHint;
+  if (video && driver && driver !== "native") return t("短视频需要支持 videoInput 的 Native Gemini 模型。",
+    "Short video requires a Native Gemini model with videoInput.");
+  return "";
+}
+
 // A continuation inherits its root binding. On a new root Core defaults to
 // Native even for an official main model, so supply the catalog binding.
 export function nextTurn(session: ThreadSession, draft: Draft, profiled: boolean,
@@ -132,12 +171,17 @@ export function nextTurn(session: ThreadSession, draft: Draft, profiled: boolean
   if (!workspace || connection.status !== "connected") return t("连接后才能发送。", "Connect before sending.");
   if (selectedTree ? !session.caughtUp : session.loading) return t("核实线程和工作区后才能发送。",
     "Verify the conversation and workspace before sending.");
-  if (draft.sending) return draft.attachment ? t("正在核对附件并等待启动回执…", "Checking the attachment and waiting for the start receipt…") : t("正在等待启动回执…", "Waiting for the start receipt…");
+  if (draft.uploadProgress) return draft.uploadProgress;
+  if (draft.sending) return t("正在等待启动回执…", "Waiting for the start receipt…");
   if (draft.unresolvedAt !== undefined) return t("请先核实上次发送的结果。", "Verify the last send result first.");
   if (root?.state === "running") return t("当前轮次运行中，结束后可手动发送草稿。", "This turn is active. Send your draft manually once it ends.");
   if (root && root.run_id === draft.sent?.previous) return t("已收到启动回执，正在跟随新轮次…", "Start receipt received. Following the new turn…");
 
   const { edits, profile, attachment } = draft;
+  for (const item of attachment ?? []) {
+    const problem = attachmentProblem(session, draft, item, main);
+    if (problem) return problem;
+  }
   const params: StartTurnParams = { workspace, input: edits.input?.value ?? "" };
   if (attachment && !/\P{White_Space}/u.test(params.input)) params.input = "";
   if (profile) {
@@ -148,7 +192,6 @@ export function nextTurn(session: ThreadSession, draft: Draft, profiled: boolean
     if (!profile.automatic && profile.driver === "antigravity") {
       const error = antigravityProblem(connection.negotiated);
       if (error) return error;
-      if (attachment) return t("Antigravity CLI 只支持文本，请移除附件。", "Antigravity CLI supports text only. Remove the attachment.");
     }
     return { ...params, profile_ref: profile.ref };
   }
@@ -213,11 +256,6 @@ export function nextTurn(session: ThreadSession, draft: Draft, profiled: boolean
     return t("提供方须与完整模型引用的前缀一致。", "Provider must match the prefix of the full model reference.");
   }
   const handoff = source && (source.driver !== driver || (driver !== "native" && ref !== source.model));
-  if (handoff && attachment) return t("换模交接只转交文字。请先移除附件，或保留当前绑定。",
-    "Handoff transfers text only. Remove the attachment or keep the current binding.");
-  if (attachment && driver !== "native") return videoMime(attachment.file.type)
-    ? t("短视频需要支持 videoInput 的 Native Gemini 模型。", "Short video requires a Native Gemini model with videoInput.") : t("图片需要支持 imageInput 的 Native Chat 或 Responses 模型。",
-      "Images require a Native Chat or Responses model with imageInput.");
   if (profiled && source && (mode !== source.requested_mode || (!handoff && ref !== source.model))) {
     return t("此会话沿用已绑定恒星的请求模式，普通续轮须保留当前模型。请清除选择或新建对话。",
       "This conversation uses the star's requested mode. Keep the current model for regular turns. Clear your selection or start a new conversation.");

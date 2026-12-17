@@ -1,7 +1,68 @@
 import { t } from "./i18n";
 import { element } from "./turn";
-import type { OfficialModel } from "./types";
+import type { Removal } from "./provider-editor";
+import type { ConfigOperation, OfficialModel, ProviderView } from "./types";
 import "./official-list.css";
+
+// Both catalogs replace entire lists/maps. Compare against the last queued
+// replacement, never a paged catalog or a mutable discovery result.
+export function modelCatalog(provider: ProviderView, custom: HTMLInputElement, render: () => void) {
+  const saved = [...(provider.model_ids ?? [])];
+  const checked = new Set(saved);
+  const original = new Map(Object.entries(provider.model_efforts ?? {}));
+  const efforts = new Map(original);
+  const supported = new Map(Object.entries(provider.supported_efforts ?? {}));
+
+  function removal(ops: ConfigOperation[]): Removal | undefined {
+    const op = ops[0];
+    if (op.op !== "put_provider") return;
+    const { model_ids, model_efforts } = op.fields;
+    const removed = model_ids ? saved.filter(id => !model_ids.includes(id)) : [];
+    const cleared = model_efforts ? [...original.keys()].filter(id => !Object.hasOwn(model_efforts, id)) : [];
+    if (!removed.length && !cleared.length) return;
+    const detail = (title: string, ids: string[]) => ids.length ? [title, ...ids.map(id => provider.id + "/" + id)] : [];
+    return {
+      title: removed.length ? t("确认从目录移除模型", "Confirm model removal") : t("确认清除自定义推理强度", "Confirm clearing custom reasoning effort"),
+      detail: [...detail(t("移出目录，保留用途绑定", "Remove from catalog and keep assignments"), removed),
+        ...detail(t("清除自定义推理强度", "Clear custom reasoning effort"), cleared)].join("\n"),
+      cancel() {
+        for (const id of removed) checked.add(id);
+        for (const id of cleared) if (!efforts.has(id)) efforts.set(id, original.get(id)!);
+        render();
+      },
+    };
+  }
+
+  function stage(ops: ConfigOperation[]) {
+    const op = ops[0];
+    if (op.op !== "put_provider") return;
+    const { model_ids, model_efforts, supported_efforts } = op.fields;
+    let refresh = false;
+    if (model_ids) {
+      saved.splice(0, saved.length, ...model_ids);
+      for (const id of supported.keys()) if (!saved.includes(id)) supported.delete(id);
+      for (const id of efforts.keys()) if (!saved.includes(id)) {
+        efforts.delete(id);
+        refresh = true;
+      }
+    }
+    if (model_efforts) {
+      original.clear();
+      for (const [id, level] of Object.entries(model_efforts)) original.set(id, level);
+    }
+    if (supported_efforts) {
+      supported.clear();
+      for (const [id, levels] of Object.entries(supported_efforts)) supported.set(id, levels);
+    }
+    if (custom.value && saved.includes(custom.value)) {
+      checked.add(custom.value);
+      custom.defaultValue = custom.value = "";
+      refresh = true;
+    }
+    if (refresh) render();
+  }
+  return { saved, checked, original, efforts, supported, removal, stage };
+}
 
 // Group only variants identified by both the CLI label and the raw slug.
 // The entries inside the fold always retain their exact, selectable IDs.

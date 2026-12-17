@@ -132,6 +132,7 @@ export function createSessionDelete(session: ThreadSession, notice: (params: Del
       const caption = state === "done" ? t("关闭", "Close")
         : cleanup ? (state === "verify" ? t("核实清理…", "Verify cleanup…") : t("继续清理…", "Continue cleanup…"))
         : check?.state === "checked" ? t("已核实，恢复操作", "Verified, resume actions") : check?.state === "checking" ? t("核实中…", "Checking…") : t("核实会话", "Check conversation");
+      action.className = cleanup && state !== "done" ? "danger-outline" : "quiet";
       if (action.textContent !== caption) action.textContent = caption;
     }
   }

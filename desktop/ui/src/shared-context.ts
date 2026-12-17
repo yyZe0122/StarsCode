@@ -27,6 +27,31 @@ const edits: Record<Op, [string, string]> = {
   withdraw: [t("永久撤回", "Withdraw permanently"), t("所有目标均无法再查回。可能收到过这条资料的线程将无法复用，已交付的外部副本无法删除。此操作不可撤销。", "All targets lose access. Threads that may have received it cannot be reused. Copies already delivered cannot be erased. This is permanent.")],
 };
 
+// A request can outlive both the confirmation and the context browser.
+// Keep no draft or excerpt in this registry.
+const writes = new Map<string, { workspace: string; notice: HTMLElement }>();
+
+export function updateSharedReceipts(session: ThreadSession) {
+  for (const [tree, record] of writes) {
+    if (session.isRemoved(tree)) {
+      writes.delete(tree);
+      record.notice.remove();
+    } else record.notice.hidden = tree !== session.selectedTree || record.workspace !== session.workspace;
+  }
+}
+
+function offerUnlock(session: ThreadSession, tree: string, instance: string, notice: HTMLElement) {
+  const unlock = choiceButton(t("已核实原请求，解除锁定", "I verified the original request · Unlock"));
+  unlock.onclick = () => {
+    const record = writes.get(tree);
+    if (record?.notice !== notice || session.selectedTree !== tree || session.workspace !== record.workspace) return;
+    writes.delete(tree);
+    notice.remove();
+    document.getElementById("activity-trigger")!.focus({ preventScroll: true });
+  };
+  notice.append(element("code", instance + " · " + tree), unlock);
+}
+
 type PlanView = {
   target: SharedContextTarget;
   plan: HandoffPlan;
@@ -183,43 +208,66 @@ export function sharedBrowser(session: ThreadSession, root: RootView, guard: Wri
       const ops: Op[] = item.state === "excluded" ? ["restore"] : [item.pinned ? "unpin" : "pin", "correct", "exclude", "withdraw"];
       if (!item.confirmed && item.state !== "excluded") ops.splice(1,0,"confirm");
       for (const op of ops) {
-        const button = choiceButton(edits[op][0]);
+        const button = choiceButton(edits[op][0], op === "withdraw" || op === "exclude" ? "danger-outline" : "quiet");
         button.onclick = () => {
           if (!current() || writing) return;
+          if (writes.has(root.tree_id)) {
+            feedback.textContent = t("上次操作仍在等待回执或核实，请先查看顶部通知。", "A previous change is pending or unverified. Check notifications first.");
+            return;
+          }
           currentEdit?.remove();
-          const edit = element("div", "", "shared-edit");
+          const edit = element("dialog", "", "shared-edit");
+          edit.setAttribute("aria-label", edits[op][0]);
           currentEdit = edit;
           const text = element("textarea");
           text.autocomplete = "off";
           text.spellcheck = false;
           text.setAttribute("aria-label", edits.correct[0]);
           const cancel = choiceButton(t("取消", "Cancel"));
-          const save = choiceButton(t("确认", "Confirm") + " · " + edits[op][0], op === "withdraw" ? "cancel" : "primary");
+          const save = choiceButton(t("确认", "Confirm") + " · " + edits[op][0], op === "withdraw" ? "danger" : op === "correct" ? "warning" : "primary");
           const valid = () => current() && edit.isConnected && currentEdit === edit;
-          cancel.onclick = () => { edit.remove(); button.focus(); };
-          edit.append(element("p", edits[op][1]));
+          cancel.autofocus = op !== "correct";
+          cancel.onclick = () => { edit.close(); edit.remove(); button.focus({ preventScroll: true }); };
+          edit.oncancel = event => { event.preventDefault(); cancel.click(); };
+          edit.append(element("p", edits[op][1]), element("code", ref));
           if (op === "correct") edit.append(text);
           edit.append(cancel, save);
           box.append(edit);
-          (op === "correct" ? text : cancel).focus();
+          edit.showModal();
           save.onclick = async () => {
-            if (!valid() || writing) return;
+            if (!edit.open || !valid() || writing || writes.has(root.tree_id)) return;
             const params = { ...scope, base_head_seq: root.head_seq, ref, op, ...(op === "correct" && { text: text.value }) };
+            edit.close();
             writing = true;
             section.inert = true;
-            feedback.textContent = t("正在保存…", "Saving…");
+            const notice = element("div", "", "interaction-receipt");
+            const result = element("p", t("正在保存…", "Saving…"));
+            feedback.textContent = result.textContent;
+            notice.append(element("strong", edits[op][0] + " · " + ref), result);
+            document.getElementById("interaction-receipts")!.append(notice);
+            const record = { workspace, notice };
+            writes.set(root.tree_id, record);
+            let unresolved = false;
             try {
               await update_shared_context({ params, ack, current: valid });
               if (!current()) return;
               clear();
               feedback.textContent = t("已保存，等待会话同步。", "Saved. Waiting for the conversation to sync.");
             } catch (error) {
-              if (!valid()) return;
               const { message, unknown } = writeError(error);
-              feedback.textContent = (unknown ? t("结果未知，先核对会话，勿重复提交。", "Result unknown. Check this chat before submitting again. ")
+              unresolved = unknown;
+              result.textContent = (unknown ? t("结果未知，先核对会话，勿重复提交。", "Result unknown. Check this chat before submitting again. ")
                 : t("保存失败，请检查内容和树头。", "Could not save. Check the text and tree head. ")) + message;
-              if (unknown) clearActions();
+              if (unknown) offerUnlock(session, root.tree_id, ack.instance_id, notice);
+              if (valid()) {
+                if (unknown) clear();
+                feedback.textContent = unknown ? t("结果未知，请核对资料并在顶部回执中解锁。", "Result unknown. Check the context, then unlock in Receipts.") : result.textContent;
+              }
             } finally {
+              if (!unresolved && writes.get(root.tree_id) === record) {
+                writes.delete(root.tree_id);
+                notice.remove();
+              }
               section.inert = writing = false;
             }
           };
@@ -228,10 +276,6 @@ export function sharedBrowser(session: ThreadSession, root: RootView, guard: Wri
       }
     }
     return box;
-  }
-  function clearActions() {
-    list.replaceChildren();
-    form.inert = more.disabled = true;
   }
   queueMicrotask(() => void read());
   return section;

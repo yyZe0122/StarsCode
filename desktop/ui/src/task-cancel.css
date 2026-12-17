@@ -1,15 +1,3 @@
-#tasks .task-actions button.task-cancel-open {
-  color: var(--error);
-}
-#tasks .task-actions button.task-cancel-open:disabled { color: var(--muted); }
-
-.task-cancel-card {
-  margin: 0.25rem 0 0.5rem;
-  background: var(--side);
-  border: 1px solid var(--line);
-  border-radius: 0.875rem;
-  padding: 0.875rem;
-}
 .task-cancel-card h2 { font-size: 1rem; }
 .task-cancel-card p { margin-top: 0.75rem; }
 .task-cancel-card [role="status"] { font-weight: 600; }
@@ -18,7 +6,6 @@
   justify-content: flex-end;
   margin-top: 1rem;
 }
-.task-cancel-card button:last-child { color: var(--error); }
 .task-cancel-card code, .task-cancel-notice code {
   display: block;
   font-size: 0.8125rem;
@@ -34,4 +21,4 @@
   font-size: 0.8125rem;
   border-radius: 0.5rem;
 }
-.task-cancel-notice button { color: var(--accent); margin-left: -0.6875rem; }
+.task-cancel-notice button { color: var(--accent); }

@@ -9,14 +9,18 @@
   color: inherit;
   background: var(--surface);
   border: 1px solid var(--line);
-  border-radius: 1rem;
-  box-shadow: 0 16px 64px #10101836;
+  border-radius: var(--radius-overlay);
+  box-shadow: var(--shadow-overlay);
 }
-.workflow-management::backdrop { background: #13131b62; }
 .workflow-management[open] {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   grid-template-rows: auto auto minmax(0, 1fr);
+}
+.workflow-management:modal {
+  width: min(42rem, 100vw - 2rem);
+  height: min(38rem, 100vh - 2rem);
+  margin: auto;
 }
 .workflow-management.workflow-discard {
   width: min(36rem, 100vw - 1rem);
@@ -52,8 +56,6 @@ html:lang(en) .workflow-management:has(.workflow-link-form:not([hidden])) > head
   max-height: 12vh;
   overflow: auto;
 }
-.workflow-management .workflow-danger { background: var(--error); color: var(--surface); }
-.workflow-management .workflow-danger:enabled:hover { background: var(--error); filter: brightness(1.1); }
 .workflow-management > .workflow-graph-editor, .workflow-review { grid-row: 3; }
 .workflow-feedback, .workflow-review {
   overflow: auto;

@@ -1,4 +1,5 @@
 import { t, locale } from "./i18n";
+import { failureCapsule, failureOf } from "./failure";
 import { createProfileReader, profileDescription, profileProblem, profileReport, sameProfile, type WatchProfile } from "./profiles";
 import { profileUsesAntigravity } from "./profile-types";
 import type { ThreadSession } from "./session";
@@ -146,7 +147,7 @@ export function createProfilePicker(session: ThreadSession, panel: HTMLElement, 
           dismiss();
           draft.profile = {
             ref, label, automatic, effectiveMode: effective_mode, permission: result.selection.effective_permission,
-            driver, model, ack, workspace, generation,
+            driver, model, ack, workspace, generation, inputs: profile.input_modalities,
           };
           delete draft.error;
           changed();
@@ -155,6 +156,8 @@ export function createProfilePicker(session: ThreadSession, panel: HTMLElement, 
       } catch (error) {
         if (!reader.current()) return;
         detail.replaceChildren(element("p", profileProblem(error), "feedback"));
+        const failure = failureOf(error);
+        if (failure) detail.append(failureCapsule(failure));
         status.textContent = t("无法选用，请刷新后重新核对。", "Cannot select this star. Refresh and check again.");
       }
     }

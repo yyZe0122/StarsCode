@@ -1,5 +1,5 @@
 import type { ProfileRef } from "./profile-types";
-import type { PromptParams } from "./types";
+import type { Failure, PromptParams } from "./types";
 
 export interface ModelRuleTarget {
   scope: "global" | "project";
@@ -87,7 +87,13 @@ export interface OptionsFields {
   headers?: Record<string, CredentialRef>;
 }
 
-export interface HttpProviderFields {
+export interface ProviderMetadata {
+  display_name?: string;
+  enabled?: boolean;
+  usage_access?: boolean;
+}
+
+export interface HttpProviderFields extends ProviderMetadata {
   supported_efforts?: Record<string, string[]>;
   type?: string;
   protocol?: string;
@@ -105,7 +111,7 @@ export interface HttpProviderFields {
   env?: never;
 }
 
-export interface OfficialProviderFields {
+export interface OfficialProviderFields extends ProviderMetadata {
   supported_efforts?: Record<string, string[]>;
   driver?: OfficialDriver;
   auth_mode?: AuthMode;
@@ -177,7 +183,7 @@ export interface OptionsView {
   headers?: Record<string, CredentialView>;
 }
 
-export type ProviderView = { id: string; supported_efforts?: Record<string, string[]> } & (
+export type ProviderView = ProviderMetadata & { id: string; supported_efforts?: Record<string, string[]> } & (
   | {
       type?: string;
       protocol?: string;
@@ -233,4 +239,5 @@ export interface ConfigView extends ConfigWriteReceipt {
   provider?: ProviderView;
   model?: ModelFields;
   diagnostic?: ConfigDiagnostic;
+  failure?: Failure;
 }

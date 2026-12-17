@@ -1,5 +1,6 @@
 import { t, locale } from "./i18n";
 import { createChoice, type ChoiceItem } from "./choice";
+import { failureFields, failureInfo } from "./failure";
 import { DiagnosticsStream, logComponents, logLevels } from "./diagnostics-stream";
 import type { DiagnosticsChange, DiagnosticsRow, DiagnosticsView } from "./diagnostics-stream";
 import type { ThreadSession } from "./session";
@@ -73,10 +74,18 @@ function logRow(row: DiagnosticsRow) {
   field(t("任务 ID", "Task ID"), row.task_id);
   field(t("提供方（仅同代可关联）", "Provider (same Core instance only)"), row.provider_id);
   field(t("后端", "Backend"), row.attrs?.driver);
-  field(t("HTTP 状态", "HTTP status"), row.attrs?.http_status);
+  if (row.attrs?.http_status !== row.failure?.http_status) field(t("HTTP 状态", "HTTP status"), row.attrs?.http_status);
   field(t("数量", "Count"), row.attrs?.count?.toLocaleString(locale));
   field(t("回收范围", "Reclaim scope"), row.attrs?.reclaim_scope);
   item.append(summary, fields);
+  if (row.failure) {
+    const info = failureInfo(row.failure);
+    const cause = element("span", "", "log-failure");
+    cause.append(element("strong", info.label, "failure-origin"), " ", info.summary, " · ",
+      element("code", row.failure.category + "/" + row.failure.code), " · ", element("code", row.failure.stage));
+    summary.append(cause);
+    item.append(failureFields(row.failure));
+  }
   return item;
 }
 
@@ -189,10 +198,10 @@ export function createDiagnostics(session: ThreadSession) {
   const tools = element("div", "", "line log-tools");
   const status = element("span");
   status.setAttribute("role", "status");
-  const retry = element("button", t("重试", "Retry"));
+  const retry = element("button", t("重试", "Retry"), "log-retry");
   const older = element("button", t("较早", "Older"), "quiet log-older");
   const newer = element("button", t("较新", "Newer"), "quiet");
-  const latest = element("button", t("回到实时", "Back to live"), "quiet");
+  const latest = element("button", t("回到实时", "Back to live"), "quiet log-latest");
   tools.append(status, retry, older, newer, latest);
 
   const viewport = element("div", "", "log-scroll");

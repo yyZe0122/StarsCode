@@ -200,7 +200,7 @@ html:lang(en) .workflow-card.link-target span:first-child::before { content: "Ta
   overflow-wrap: anywhere;
   border-color: transparent;
 }
-.workflow-connect-menu button:last-child { color: var(--muted); }
+.workflow-connect-menu button.quiet { color: var(--muted); }
 @media (prefers-reduced-motion: no-preference) {
   .workflow-card, .workflow-connect-menu button {
     transition: background-color 140ms cubic-bezier(.2,0,0,1), border-color 140ms cubic-bezier(.2,0,0,1);
@@ -228,19 +228,18 @@ html:lang(en) .workflow-card.link-target span:first-child::before { content: "Ta
 .workflow-link-form :is(input, select) { width: 100%; min-width: 0; font-weight: 400; }
 .workflow-link-warning { color: var(--warn); }
 .workflow-link-warning:empty { display: none; }
-.workflow-link-delete { margin-left: auto; color: var(--error); }
+.workflow-link-delete { margin-left: auto; }
 .workflow-role-picker {
   width: min(50rem, 100vw - 2rem);
   height: min(38rem, 100vh - 2rem);
   padding: 0;
   border: 1px solid var(--line);
-  border-radius: 1rem;
+  border-radius: var(--radius-overlay);
   color: inherit;
   background: var(--surface);
   overflow: hidden;
   font-size: 0.8125rem;
 }
-.workflow-role-picker::backdrop { background: #13131b62; }
 .workflow-role-picker > * { min-width: 0; }
 @container (max-width: 36rem) {
   .workflow-graph-content:not(.collapsed) { grid-template-columns: minmax(0, 1fr) 55%; }

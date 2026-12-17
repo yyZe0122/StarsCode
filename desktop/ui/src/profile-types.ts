@@ -1,5 +1,5 @@
 import { t } from "./i18n";
-import type { PromptParams } from "./types";
+import type { Failure, PromptParams } from "./types";
 export type ProfileId = string;
 export type ProfileRevision = string;
 export type ProfileScope = "global" | "workspace" | "project";
@@ -157,6 +157,7 @@ const blockedReasons = [
 export type ProfileBlockedReason = typeof blockedReasons[number];
 
 export type ProfilePreflightResult = {
+  failure?: Failure;
   ref: ProfileRef;
   basis: "running" | "prospective";
   // Declared permission mask before admission narrows it.

@@ -17,7 +17,6 @@
 .shared-edit { padding: 0.625rem; background: var(--surface); border-radius: 0.5rem; }
 .shared-edit textarea { margin-top: 0.5rem; width: 100%; min-height: 6rem; }
 .shared-edit button { margin: 0.5rem 0.375rem 0 0; }
-.shared-edit .cancel { color: var(--error); }
 .shared-plan { padding: 0.625rem; background: var(--note); border-radius: 0.5rem; }
 .shared-plan > * + * { margin-top: 0.5rem; }
 .shared-plan code { display: block; max-height: 6rem; overflow: auto; overflow-wrap: anywhere; }

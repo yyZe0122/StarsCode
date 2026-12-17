@@ -11,8 +11,8 @@
   color: inherit;
   background: var(--surface);
   border: 1px solid var(--line);
-  border-radius: 0.875rem;
-  box-shadow: 0 8px 32px #10101826;
+  border-radius: var(--radius-overlay);
+  box-shadow: var(--shadow-overlay);
   overflow: auto;
   overscroll-behavior: contain;
 }
@@ -26,7 +26,7 @@
   max-height: 45vh;
 }
 @supports not (position-anchor: --session-trigger) {
-  body:has(#diff-panel[open]:not(:modal)) .session-actions { right: calc(var(--task-width) + var(--gutter)); }
+  body:has(#drawer.docked:not([hidden])) .session-actions { right: calc(var(--task-width) + var(--gutter)); }
 }
 @supports (position-anchor: --session-trigger) {
   .session-actions {
@@ -42,7 +42,6 @@
   max-height: calc(100vh - 2rem);
   padding: 1.125rem;
 }
-.session-dialog::backdrop { background: #13131b62; }
 .session-dialog h2 { font-size: 1rem; }
 .session-dialog p { margin-top: 0.5rem; white-space: pre-wrap; unicode-bidi: plaintext; }
 .session-rename label { display: block; margin-top: 1rem; }
@@ -63,8 +62,6 @@
 }
 .session-rename:has([aria-invalid="true"]) #rename-hint { color: var(--error); }
 .session-dialog .line { margin-top: 1rem; justify-content: end; flex-wrap: wrap; }
-.session-actions .danger, .session-delete .danger { color: var(--error); }
-.session-delete .danger { border-color: currentColor; }
 .session-delete .fields {
   padding: 0.75rem;
   background: var(--side);
@@ -92,5 +89,6 @@
   color: var(--muted);
 }
 .session-receipt p { flex: 1; min-width: 0; }
-.session-receipt button { color: var(--accent); }
+.session-receipt button { max-width: 48%; }
+.session-receipt button.quiet { color: var(--accent); }
 .session-receipt button[aria-disabled="true"] { cursor: default; color: var(--muted); }

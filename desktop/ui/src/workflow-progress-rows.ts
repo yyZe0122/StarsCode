@@ -215,6 +215,12 @@ export function invocationHistory(view: WorkflowSnapshot, node: WorkflowNodeStat
   heading.append(back, parent, previous, next);
   section.append(heading, identity, status, page);
   back.onclick = leave;
+  section.onkeydown = event => {
+    if (event.key !== "Escape" || event.defaultPrevented || event.isComposing || event.keyCode === 229
+      || (event.target as Element).closest("details[open], dialog, :popover-open")) return;
+    event.preventDefault();
+    leave();
+  };
   parent.onclick = () => {
     const entry = trail.pop()!;
     void read(entry.call, entry.cursor, entry.scroll);

@@ -1,13 +1,24 @@
 import { t } from "./i18n";
 import { followsCandidate } from "./candidate-notice";
 import type {
-  CandidateNotice, HandoffImport, HandoffSelection, LineageEntry, Pending, RootView, RunState, Sequence, TreeEvent,
+  CandidateNotice, Failure, HandoffImport, HandoffSelection, LineageEntry, Pending, RootView, RunState, Sequence, TreeEvent,
 } from "./types";
+
+interface ContextUsage { used_tokens: Sequence; window_tokens: Sequence; estimated: boolean }
+type ContextUsagePayload = ContextUsage | { cleared: true };
+
+export interface DriverSnapshots {
+  context_usage?: ContextUsage & { run_id: string; binding_seq: Sequence; at: string };
+  plan?: { entries: { content: string; status: "pending" | "in_progress" | "completed"; priority?: "high" | "medium" | "low" }[] };
+  commands?: { commands: { name: string; description?: string; input_hint?: string }[] };
+  notification?: { level: "info" | "warning" | "error"; message: string };
+}
 
 // The bridge validates the envelope. Only these fields of the raw Core records
 // participate in the view. Numeric admission_seq / parent_seq can lose precision.
 interface RecordData extends Pending {
   run_id: string;
+  binding_seq?: Sequence;
   parent_task_id: string;
   state: string;
   selection: HandoffSelection;
@@ -15,7 +26,10 @@ interface RecordData extends Pending {
   handoff?: { source: { selection: HandoffSelection }; confirmation_sha256: string };
   children: unknown[];
   lineage: LineageEntry[];
-  event: { type: string; task_id?: string; state: string };
+  event: Omit<DriverSnapshots, "context_usage"> & {
+    type: string; task_id?: string; state: string; purpose?: string; context_usage?: ContextUsagePayload;
+  };
+  failure?: Failure;
 }
 
 const projected = new Set([
@@ -37,6 +51,8 @@ export interface ProjectedRoot extends RootView {
   candidates?: ReadonlyMap<string, CandidateNotice>;
   taskDrivers?: ReadonlyMap<string, string>;
   failedBeforeStart?: ReadonlySet<string>;
+  taskFailures?: ReadonlyMap<string, Failure>;
+  snapshots?: ReadonlyMap<string, DriverSnapshots>;
 }
 
 export class ThreadProjection {
@@ -49,11 +65,36 @@ export class ThreadProjection {
   private ahead: RootView | null = null;
   private readonly initialHead: Sequence;
   bindingHead: Sequence;
+  bindingSeq: Sequence;
 
   constructor(public view: ProjectedRoot) {
     this.initialHead = view.head_seq;
     this.bindingHead = view.head_seq;
+    // The view head includes unrelated records. A normal run binds at its
+    // start. A handoff binds only at the observed application receipt.
+    this.bindingSeq = view.handoff_state ? "" : view.start_seq;
     this.admission.set(view.tree_id, view.start_seq);
+  }
+
+  clearContext() {
+    const id = this.view.tree_id;
+    const previous = this.view.snapshots?.get(id);
+    if (!previous?.context_usage) return;
+    const next = { ...previous };
+    delete next.context_usage;
+    this.view = { ...this.view, snapshots: new Map(this.view.snapshots).set(id, next) };
+  }
+
+  // On a cold open, a switch or applied handoff may predate the first
+  // subscription event. Only accept a verified binding inside that prefix.
+  confirmInitialBinding(run: string, start: Sequence, binding: Sequence) {
+    const root = this.view;
+    if (root.run_id !== run || root.start_seq !== start || root.handoff_state === "pending" || root.handoff_state === "unconfirmed"
+        || BigInt(binding) <= BigInt(start) || BigInt(binding) > BigInt(this.initialHead)
+        || this.bindingSeq && BigInt(binding) <= BigInt(this.bindingSeq)) return false;
+    this.bindingSeq = binding;
+    this.clearContext();
+    return true;
   }
 
   private node(id: string) {
@@ -104,7 +145,8 @@ export class ThreadProjection {
         throw new Error(t("交接起始记录无效。", "Invalid handoff start record."));
       }
     }
-    if (["context.changed", "backend.progress", "context.recall", "context.received", "handoff.compacted"].includes(event.type)
+    if (["context.changed", "backend.progress", "backend.baseline", "context.recall", "context.received", "handoff.compacted",
+      "model.called", "model.measured"].includes(event.type)
       && (!event.payload || typeof event.payload !== "object" || Array.isArray(event.payload)
         || Object.keys(event.payload).length || event.candidate)) {
       throw new Error(t("资料或进度事件格式无效。", "Invalid context or progress event."));
@@ -117,6 +159,7 @@ export class ThreadProjection {
       this.ahead = check;
     }
     this.view = { ...this.view, head_seq: event.seq };
+    if (event.type === "handoff.compacted" || event.type === "context.changed") this.clearContext();
     if (event.type === "handoff.compacted" && this.view.handoff_state === "pending") {
       this.view.handoffProduct ??= true;
     }
@@ -195,6 +238,7 @@ export class ThreadProjection {
       this.batches.clear();
       const profile = row.selection.driver === "acp" && row.acp_profile?.version ? row.acp_profile.name : undefined;
       if (row.handoff) {
+        this.bindingSeq = "";
         this.view.handoffConfirmation = row.handoff.confirmation_sha256;
         this.target = row.selection;
         this.targetProfile = profile;
@@ -203,6 +247,7 @@ export class ThreadProjection {
         this.syncEffort(root);
       } else {
         this.bindingHead = event.seq;
+        this.bindingSeq = event.seq;
         this.acpProfile = profile;
         if (this.ahead && this.ahead.selection.model === row.selection.model
             && this.ahead.selection.driver === row.selection.driver) this.syncEffort(this.ahead);
@@ -210,7 +255,15 @@ export class ThreadProjection {
       }
       return;
     }
-    if (run_id !== root.run_id || root.state !== "running") throw new Error(t("事件与活动轮次不符。", "Event does not match the active turn."));
+    if (run_id !== root.run_id || root.state !== "running") {
+      if (event.type === "driver.event" && row.event.type === "context_usage") return;
+      throw new Error(t("事件与活动轮次不符。", "Event does not match the active turn."));
+    }
+    if ((event.type === "task.admitted" || event.type === "candidate.switched") && root.snapshots?.has(task_id)) {
+      const snapshots = new Map(root.snapshots);
+      snapshots.delete(task_id);
+      root.snapshots = snapshots;
+    }
     switch (event.type) {
       case "candidate.switched":
         if (this.node(task_id).state !== "running") throw new Error(t("候选切换与任务状态不符。", "Candidate switch does not match task status."));
@@ -220,6 +273,7 @@ export class ThreadProjection {
           // admission and cursor, even when the view already covers later events.
           root.selection = this.ahead.selection;
           this.bindingHead = event.seq;
+          this.bindingSeq = event.seq;
           this.acpProfile = undefined;
           this.syncEffort(this.ahead);
         } else {
@@ -233,6 +287,11 @@ export class ThreadProjection {
         root.state = state;
         root.tree_state = root.tree_state.map((node) => terminal(node.state) ? node : { ...node, state });
         root.pending = [];
+        if (state === "failed" && row.failure) {
+          const failures = new Map(root.taskFailures);
+          failures.set(root.tree_id, row.failure);
+          root.taskFailures = failures;
+        }
         if (root.handoff_state === "pending") root.handoff_state = "unconfirmed";
         break;
       case "handoff.applied":
@@ -240,6 +299,7 @@ export class ThreadProjection {
           || (!this.target && this.ahead?.handoff_state !== "applied")) throw new Error(t("交接回执与当前轮次不符。", "Handoff receipt does not match this turn."));
         root.selection = this.target ?? this.ahead!.selection;
         this.bindingHead = event.seq;
+        this.bindingSeq = event.seq;
         this.acpProfile = this.targetProfile;
         root.handoff_state = "applied";
         if (this.ahead) this.syncEffort(this.ahead);
@@ -253,6 +313,11 @@ export class ThreadProjection {
         this.admission.set(task_id, event.seq);
         this.taskDriver(task_id, row.selection?.driver);
         this.cancelled.delete(task_id);
+        if (root.taskFailures?.has(task_id)) {
+          const failures = new Map(root.taskFailures);
+          failures.delete(task_id);
+          root.taskFailures = failures;
+        }
         if (root.failedBeforeStart?.has(task_id)) {
           const failures = new Set(root.failedBeforeStart);
           failures.delete(task_id);
@@ -277,6 +342,7 @@ export class ThreadProjection {
         // proves the child did not start. A new admission resets the evidence.
         if (state === "failed" && task_id !== root.tree_id) {
           root.failedBeforeStart = new Set(root.failedBeforeStart).add(task_id);
+          if (row.failure) root.taskFailures = new Map(root.taskFailures).set(task_id, row.failure);
         }
         break;
       case "task.cancel_requested":
@@ -291,6 +357,36 @@ export class ThreadProjection {
         break;
       case "driver.event": {
         const driver = row.event;
+        const kind = driver.type;
+        // Never turn a command announcement into an action or a window
+        // reading into billable usage. Empty lists replace prior lists.
+        if (kind === "context_usage") {
+          const usage = driver.context_usage;
+          if (driver.task_id !== undefined || !this.bindingSeq || row.binding_seq !== this.bindingSeq
+              || BigInt(row.binding_seq) >= BigInt(event.seq) || root.selection.driver === "native") break;
+          const nonNegative = (value: string) => typeof value === "string" && /^(0|[1-9]\d{0,18})$/.test(value);
+          const positive = (value: string) => typeof value === "string" && /^[1-9]\d{0,18}$/.test(value);
+          if (!usage || "cleared" in usage || usage.estimated !== false || !nonNegative(usage.used_tokens)
+              || !positive(usage.window_tokens) || !Number.isFinite(Date.parse(event.at))) {
+            this.clearContext();
+            break;
+          }
+          const snapshots = new Map(root.snapshots);
+          snapshots.set(root.tree_id, { ...snapshots.get(root.tree_id), context_usage: {
+            used_tokens: usage.used_tokens, window_tokens: usage.window_tokens, estimated: false,
+            run_id, binding_seq: row.binding_seq, at: event.at,
+          } });
+          root.snapshots = snapshots;
+          break;
+        }
+        if (!driver.task_id && (kind === "compact" || kind === "usage" && driver.purpose === "compact")) this.clearContext();
+        if (kind === "plan" || kind === "commands" || kind === "notification") {
+          const id = driver.task_id ?? root.tree_id;
+          const snapshots = new Map(root.snapshots);
+          snapshots.set(id, { ...snapshots.get(id), [kind]: driver[kind] });
+          root.snapshots = snapshots;
+          break;
+        }
         if (!driver.task_id || driver.task_id === root.tree_id) break;
         if (driver.type === "task_start") {
           if (row.selection?.driver) this.taskDriver(driver.task_id, row.selection.driver);
@@ -299,6 +395,9 @@ export class ThreadProjection {
         if (driver.type === "task_end") {
           if (!terminal(driver.state)) throw new Error(t("子任务终态无效。", "Invalid final subtask status."));
           this.setState(driver.task_id, driver.state);
+          if (driver.state === "failed" && row.failure) {
+            root.taskFailures = new Map(root.taskFailures).set(driver.task_id, row.failure);
+          }
         }
         break;
       }

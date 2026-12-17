@@ -1,6 +1,5 @@
 #inspect-diff {
   color: var(--muted);
-  padding-inline: 0.5rem;
 }
 #inspect-diff[aria-expanded="true"] { color: var(--accent); background: var(--tint); }
 #chat-diff-selection {
@@ -8,7 +7,8 @@
   justify-content: end;
   align-items: center;
   gap: 0.4375rem;
-  flex: 1 1 0;
+  flex: none;
+  padding: 0.5rem 0.75rem 0;
   min-width: 0;
   overflow: hidden;
   font-size: 0.75rem;

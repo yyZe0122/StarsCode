@@ -57,9 +57,10 @@
 .steer-line button, .steer-row button {
   min-height: 1.625rem;
   padding: 0.125rem 0.375rem;
-  color: var(--accent);
   font-size: inherit;
 }
+.steer-line .quiet, .steer-row .quiet { color: var(--accent); }
+.steer-strip .feedback { color: var(--warn); }
 .steer-queue {
   margin-block-start: 0.75rem;
   padding: 0.125rem 0.375rem;

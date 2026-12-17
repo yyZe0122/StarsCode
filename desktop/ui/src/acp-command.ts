@@ -48,7 +48,7 @@ export function commandFields(connection: () => Negotiated | undefined, saved?: 
       "The program manages sign-in and permissions. Checks and chats run as your OS user and may read local sign-in and project settings. Arguments are stored locally. Keep secrets out."), "warning"),
     confirm, warning);
   let trusted = "";
-  const original = saved && commandPreview(saved.executable!, saved.acp_args ?? []);
+  let original = saved && commandPreview(saved.executable!, saved.acp_args ?? []);
   // Preserve saved CRLF in untouched entries despite textarea newline normalization.
   const values = new Map<HTMLTextAreaElement, { value: string; file: typeof picker; remove: HTMLButtonElement }>();
   const args = () => [...values].map(([field, { value }]) => field.value === field.defaultValue.replace(/\r\n?/g, "\n") ? value : field.value);
@@ -83,7 +83,7 @@ export function commandFields(connection: () => Negotiated | undefined, saved?: 
     field.autocomplete = "off";
     field.spellcheck = false;
     const file = filePicker(field, connection, "acp");
-    const remove = element("button", t("移除", "Remove"), "quiet");
+    const remove = element("button", t("移除", "Remove"), "danger-outline");
     values.set(field, { value, file, remove });
     remove.type = "button";
     remove.onclick = () => {
@@ -141,5 +141,5 @@ export function commandFields(connection: () => Negotiated | undefined, saved?: 
     }
     return { driver: "acp", acp_profile: "local-command", auth_mode: "local", executable: program.value, acp_args: literal };
   }
-  return { root, program, reset, sync, read };
+  return { root, program, reset, sync, read, stage() { original = signature(); } };
 }

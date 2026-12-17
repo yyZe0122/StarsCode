@@ -34,8 +34,8 @@
   background: var(--surface);
   color: inherit;
   border: 1px solid var(--line);
-  box-shadow: 0 12px 44px #10101826;
-  border-radius: 0.875rem;
+  box-shadow: var(--shadow-overlay);
+  border-radius: var(--radius-overlay);
   font-size: 0.8125rem;
   font-weight: 400;
   overflow: auto;

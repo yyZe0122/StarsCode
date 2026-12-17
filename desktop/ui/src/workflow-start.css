@@ -6,11 +6,10 @@
   color: inherit;
   background: var(--surface);
   border: 1px solid var(--line);
-  border-radius: 1rem;
-  box-shadow: 0 16px 64px #10101836;
+  border-radius: var(--radius-overlay);
+  box-shadow: var(--shadow-overlay);
   font-size: 0.8125rem;
 }
-.workflow-start::backdrop { background: #13131b62; }
 .workflow-start[open] {
   display: flex;
   flex-direction: column;

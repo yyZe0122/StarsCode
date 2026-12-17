@@ -2,16 +2,15 @@
   color: inherit;
   background: var(--surface);
   border: 1px solid var(--line);
-  border-radius: 1rem;
+  border-radius: var(--radius-overlay);
   width: min(40rem, 100vw - 2rem);
   max-width: none;
   max-height: min(44rem, 100vh - 2rem);
   padding: 0;
   overflow: hidden;
-  box-shadow: 0 16px 64px #10101836;
+  box-shadow: var(--shadow-overlay);
   overflow-wrap: anywhere;
 }
-.profile-management::backdrop { background: #13131b62; }
 .profile-management[open] {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
@@ -65,8 +64,6 @@
   overflow: auto;
 }
 .profile-management-buttons button:first-child { margin-right: auto; }
-.profile-management-buttons .profile-danger { background: var(--error); color: var(--surface); }
-.profile-management-buttons .profile-danger:enabled:hover { background: var(--error); filter: brightness(1.1); }
 
 @media (max-width: 32rem) {
   .profile-management { width: calc(100vw - 1rem); max-height: calc(100vh - 1rem); }

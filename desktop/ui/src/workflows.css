@@ -81,7 +81,6 @@
   unicode-bidi: plaintext;
 }
 .workflow-actions { flex-wrap: wrap; margin-block: 0.625rem; }
-.workflow-actions button:last-child { color: var(--error); }
 
 .workflows-layout {
   grid-row: 4;

@@ -53,16 +53,20 @@ export function createCredentialEditor(bindings: Binding[], revision: string, se
   password.spellcheck = false;
   const field = label(t("新的本地值", "New local value"), password);
   const save = element("button", "", "primary");
-  const remove = element("button", t("删除本地值…", "Delete local value…"), "quiet");
-  const confirm = element("button", t("确认删除本地值", "Confirm deletion"), "quiet delete-check");
+  const remove = element("button", t("删除本地值…", "Delete local value…"), "danger-outline");
+  const confirm = element("button", t("确认删除本地值", "Confirm deletion"), "danger");
   const cancel = element("button", t("取消", "Cancel"), "model-back");
   const warning = element("p", "", "warning");
   const actions = element("div", "", "line");
-  const deletion = element("div", "", "model-actions");
-  deletion.append(cancel, confirm);
+  const deletion = element("dialog", "", "credential-confirm");
+  deletion.setAttribute("aria-label", confirm.textContent!);
+  cancel.autofocus = true;
+  const buttons = element("div", "", "model-actions");
+  buttons.append(cancel, confirm);
+  deletion.append(warning, buttons);
   actions.append(save, remove, deletion);
   const controls = element("fieldset");
-  controls.append(label(t("凭据目标", "Credential target"), choose), state, field, warning, actions);
+  controls.append(label(t("凭据目标", "Credential target"), choose), state, field, actions);
   const notice = element("p", "", "warning");
   notice.hidden = true;
   fields.append(heading, notice, controls, element("p",
@@ -75,8 +79,7 @@ export function createCredentialEditor(bindings: Binding[], revision: string, se
   function clear() {
     password.value = "";
     password.setCustomValidity("");
-    deletion.hidden = warning.hidden = true;
-    field.hidden = save.hidden = false;
+    deletion.close();
   }
 
   function showSelection() {
@@ -87,6 +90,7 @@ export function createCredentialEditor(bindings: Binding[], revision: string, se
     state.textContent = fieldName(target) + " · " + source(view);
     password.placeholder = target.field === "headers" ? t("完整请求头值，含所需的认证前缀",
       "Full header value including any required authentication prefix") : t("输入 API 密钥", "Enter API key");
+    save.className = view.local_set ? "warning" : "primary";
     save.textContent = view.local_set ? t("更新本地值", "Update local value") : t("保存本地值", "Save local value");
     remove.hidden = !view.local_set;
   }
@@ -118,19 +122,12 @@ export function createCredentialEditor(bindings: Binding[], revision: string, se
   choose.oninput = choose.onchange = showSelection;
   remove.onclick = () => {
     clear();
-    field.hidden = save.hidden = remove.hidden = true;
-    deletion.hidden = warning.hidden = false;
     warning.textContent = (locale === "zh-CN"
       ? `只删除本机 env 中的 ${bindings[selected].key}，不会解除引用，也不影响进程环境覆盖。`
       : `Only ${bindings[selected].key} will be removed from the local env file. References and process environment overrides will remain.`);
-    cancel.focus();
+    deletion.showModal();
   };
-  cancel.onclick = () => { showSelection(); remove.focus(); };
-  fields.onkeydown = event => {
-    if (event.key !== "Escape" || deletion.hidden) return;
-    event.preventDefault();
-    if (!event.isComposing && event.keyCode !== 229 && !event.repeat) cancel.click();
-  };
+  cancel.onclick = () => deletion.close();
   save.onclick = (event) => { if (event.detail <= 1) submit(false); };
   confirm.onclick = (event) => { if (event.detail <= 1) submit(true); };
 
@@ -150,7 +147,7 @@ export function createCredentialEditor(bindings: Binding[], revision: string, se
   };
 
   function write(deleting: boolean, guard: WriteGuard) {
-    if (fields.disabled || controls.disabled || (deleting ? deletion.hidden : save.hidden)) return;
+    if (fields.disabled || controls.disabled || (deleting ? !deletion.open : save.hidden)) return;
     if (selected !== choose.selectedIndex) return showSelection();
     const binding = bindings[selected];
     const { target, key } = binding;
@@ -170,7 +167,7 @@ export function createCredentialEditor(bindings: Binding[], revision: string, se
   controls.disabled = controls.hidden = true;
   return {
     fields, heading, params: { provider_id }, secondStep, clear, verify, invalidate, write,
-    ready: () => !stale && !controls.disabled && !password.value && deletion.hidden,
+    ready: () => !stale && !controls.disabled && !password.value && !deletion.open,
     hasSecret: () => !!password.value,
     saved(next: string) { revision = next; },
   };

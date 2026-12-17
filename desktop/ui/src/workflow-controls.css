@@ -41,5 +41,4 @@
 .workflow-controls details[open] { border-bottom: 1px solid var(--line); padding-bottom: 0.5rem; }
 .workflow-controls .control-success { color: var(--ok); }
 .workflow-controls .control-warning { color: var(--warn); }
-.workflow-controls .control-danger { border-color: currentColor; color: var(--error); }
 .workflow-controls fieldset:disabled { opacity: 0.65; }

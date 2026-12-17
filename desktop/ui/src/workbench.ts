@@ -1,7 +1,9 @@
 import { locale, t } from "./i18n";
 import { reveal } from "./motion";
+import type { QuotaSnapshot } from "./official-quotas";
 import { projectName } from "./navigation";
 import { createProfileUsage } from "./profile-usage";
+import { createUsageCenter } from "./usage-center";
 import { createProfiles, type WatchProfile } from "./profiles";
 import type { ThreadSession } from "./session";
 import { starIcon } from "./star-icons";
@@ -11,14 +13,14 @@ import type { createWorkflowStart } from "./workflow-start";
 import { createWorkflows, type WorkflowTab } from "./workflows";
 import "./workbench.css";
 
-type Panel = "agent" | "workflow" | "profile";
+type Panel = "agent" | "workflow" | "profile" | "usage";
 
 function byId<T extends HTMLElement = HTMLElement>(id: string) {
   return document.getElementById(id) as T;
 }
 
 export function createWorkbench(session: ThreadSession, watch: WatchProfile, starts: ReturnType<typeof createWorkflowStart>,
-  inspect: (id: string) => void, editProject: () => void, hideDiff: () => void) {
+  inspect: (id: string) => void, editProject: () => void, hideDrawer: () => void, snapshot: QuotaSnapshot) {
   const main = document.querySelector("main")!;
   const heading = byId("panel-heading");
   const project = byId("panel-project");
@@ -28,11 +30,12 @@ export function createWorkbench(session: ThreadSession, watch: WatchProfile, sta
   const profiles = createProfiles(session, watch);
   const workflows = createWorkflows(session, starts, close);
   const usage = createProfileUsage(session, manageProfiles);
+  const center = createUsageCenter(session, usage, snapshot);
   const runs = createWorkflowRuns(session, manageWorkflows, starts, inspect);
   const groups = {
-    agent: byId("open-agent"), workflow: byId("open-workflows"), profile: byId("open-profiles"),
+    agent: byId("open-agent"), workflow: byId("open-workflows"), profile: byId("open-profiles"), usage: byId("open-usage"),
   };
-  const panels = ["agent", "workflow", "profile"] as const;
+  const panels = ["agent", "workflow", "profile", "usage"] as const;
   let active: Panel = "agent";
   let connection: ConnectionState | undefined;
   let workspace = "";
@@ -43,18 +46,22 @@ export function createWorkbench(session: ThreadSession, watch: WatchProfile, sta
   let turn = session.root?.run_id;
 
   function expand(panel: Panel, expanded: boolean) {
+    if (panel === "usage") return;
     groups[panel].setAttribute("aria-expanded", String(expanded));
     byId(panel + "-links").hidden = !expanded;
   }
 
   function show(panel: Panel, toggle = false) {
     if (panel === active) {
+      if (panel === "usage") center.select(0, true);
+      if (panel === "profile" && usage.panel.hidden) center.select(2);
       expand(panel, !toggle || groups[panel].getAttribute("aria-expanded") !== "true");
       return;
     }
-    if (active === "agent") hideDiff();
+    main.querySelectorAll<HTMLElement>(".status-panel:popover-open").forEach(panel => panel.hidePopover());
+    if (active === "agent") hideDrawer();
     else if (active === "workflow") runs.hide();
-    else usage.hide();
+    else center.hide();
     expand(active, false);
     groups[active].removeAttribute("aria-current");
     active = panel;
@@ -67,11 +74,15 @@ export function createWorkbench(session: ThreadSession, watch: WatchProfile, sta
       reveal(byId(byId("thread").hidden ? "compose-stage" : "thread"), "page");
       return;
     }
-    heading.querySelector("h2")!.textContent = groups[active].querySelector("span")!.textContent;
-    const page = active === "workflow" ? runs : usage;
-    page.panel.hidden = false;
-    reveal(page.panel, "page");
-    void page.reload();
+    heading.querySelector("h2")!.textContent = groups[active === "profile" ? "usage" : active].querySelector("span")!.textContent;
+    if (active === "workflow") {
+      runs.panel.hidden = false;
+      reveal(runs.panel, "page");
+      void runs.reload();
+    } else {
+      center.select(active === "profile" ? 2 : 0, active === "usage");
+      reveal(center.panel, "page");
+    }
   }
 
   function chooseProject() {
@@ -136,25 +147,26 @@ export function createWorkbench(session: ThreadSession, watch: WatchProfile, sta
   };
   byId("manage-profiles").onclick = () => manageProfiles();
   byId("manage-workflows").onclick = () => manageWorkflows("mine");
-  byId("show-usage").onclick = () => usage.title.focus();
+  byId("show-usage").onclick = () => { show("profile"); usage.title.focus(); };
   byId("show-runs").onclick = () => runs.title.focus();
   byId("show-usage").prepend(starIcon("usage"));
   byId("show-runs").prepend(starIcon("activity"));
   byId("manage-workflows").prepend(starIcon("workflow"));
   byId("manage-profiles").prepend(starIcon("star"));
+  byId("open-diagnostics").prepend(starIcon("activity"));
   byId("open-settings").prepend(starIcon("settings"));
   for (const kind of panels) {
     const button = groups[kind];
     button.prepend(starIcon(kind === "profile" ? "planet" : kind));
-    button.append(starIcon("chevron"));
+    if (kind !== "usage") button.append(starIcon("chevron"));
     button.onclick = event => { if (event.detail <= 1) show(kind, true); };
     button.onkeydown = event => {
       if (event.isComposing) return;
       const index = panels.indexOf(kind);
-      const next = event.key === "ArrowUp" ? (index + 2) % 3 : event.key === "ArrowDown" ? (index + 1) % 3
-        : event.key === "Home" ? 0 : event.key === "End" ? 2 : -1;
+      const next = event.key === "ArrowUp" ? (index + panels.length - 1) % panels.length : event.key === "ArrowDown" ? (index + 1) % panels.length
+        : event.key === "Home" ? 0 : event.key === "End" ? panels.length - 1 : -1;
       if (next >= 0) groups[panels[next]].focus();
-      else if (event.key === "ArrowRight") show(kind);
+      else if (event.key === "ArrowRight" && kind !== "usage") show(kind);
       else if (event.key === "ArrowLeft") expand(kind, false);
       else if (event.key !== "Enter" || !event.repeat) return;
       event.preventDefault();
@@ -165,6 +177,7 @@ export function createWorkbench(session: ThreadSession, watch: WatchProfile, sta
     profiles.update();
     workflows.update();
     const changed = connection !== session.connection || workspace !== session.workspace;
+    center.update(changed, finished);
     const count = session.caughtUp ? session.root!.pending.length : 0;
     const refreshRuns = summaries !== session.sessions?.items || drivers !== session.root?.taskDrivers
       || agent !== session.currentAgent || turn !== session.root?.run_id || pending !== count;
@@ -180,17 +193,16 @@ export function createWorkbench(session: ThreadSession, watch: WatchProfile, sta
     }
     if (!changed) {
       if (refreshRuns && active === "workflow") runs.render();
-      if (finished && active === "profile") void usage.reload();
       return;
     }
     connection = session.connection;
     workspace = session.workspace;
     updateProject();
     runs.reset();
-    usage.reset();
   }
 
-  return { update, manageProfiles, follow: runs.follow, agent: () => show("agent"),
+  return { update, show, manageProfiles, follow: runs.follow, agent: () => show("agent"),
+    quotas: () => show("usage"),
     focus() { groups[active].focus(); },
     removed() { if (active === "workflow") runs.render(); } };
 }

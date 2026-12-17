@@ -65,7 +65,7 @@ async function readUsage(current: () => boolean) {
   }
 }
 
-async function readProjects(session: ThreadSession, current: () => boolean) {
+export async function readProjects(session: ThreadSession, current: () => boolean) {
   const paths = new Map<string, string>();
   if (!session.hasIndex) return paths;
   let after_key = "";
@@ -232,7 +232,8 @@ export function createProfileUsage(session: ThreadSession, manage: (target?: Pro
       return render();
     }
     render();
-    const current = () => token === epoch && connection === session.connection && workspace === session.workspace && !home.panel.hidden;
+    const owns = session.selectionGuard();
+    const current = () => token === epoch && owns() && !home.panel.hidden;
     const [usage, projects, directory] = await Promise.all([
       readUsage(current), readProjects(session, current), configuredRoles(session, current),
     ]);

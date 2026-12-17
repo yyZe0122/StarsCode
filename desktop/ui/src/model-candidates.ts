@@ -1,5 +1,6 @@
 import { reveal } from "./motion";
 import { t } from "./i18n";
+import { failureCapsule, failureOf } from "./failure";
 import { agentNames, driverAgent, markModel } from "./agent-mark";
 import { config_catalog, config_get, provider_models_discover } from "./bridge";
 import { httpProtocol, localModels, officialProducts, presetFor, presets, productFor } from "./model-presets";
@@ -58,9 +59,9 @@ export function resolveCatalogItem(page: CatalogPage, model: string): ModelItem 
   if (slash <= 0 || slash === model.length - 1) return;
   const provider_id = model.slice(0, slash);
   const exact = page.items.find(row => row.model === model && row.provider_id === provider_id);
-  if (exact) return { ...exact, model, configured: true };
+  if (exact) return exact.enabled === false ? undefined : { ...exact, model, configured: true };
   const instance = page.items.find(row => row.manual && row.provider_id === provider_id);
-  if (instance) return { driver: instance.driver, provider_id, model, capabilities: instance.capabilities, manual: true, configured: false };
+  if (instance && instance.enabled !== false) return { driver: instance.driver, provider_id, model, capabilities: instance.capabilities, manual: true, configured: false };
 }
 
 export async function catalogModel(view: CatalogView, current: () => boolean, ref?: string, restart = true): Promise<TurnModel | undefined> {
@@ -301,7 +302,7 @@ export function createModelDirectory({ ack, view, close: dismiss, current, row, 
     }
     const main = page.main;
     const choice = (item: Candidate) => {
-      if (![item.provider_id, item.model, item.name, item.driver, item.source, item.efforts?.join(" ")]
+      if (![item.provider_id, item.display_name, item.model, item.name, item.driver, item.source, item.efforts?.join(" ")]
         .join(" ").toLowerCase().includes(needle)) return;
       if (agent) item.agent = agent;
       if (protocol) item.protocol = protocol;
@@ -430,9 +431,11 @@ export function createModelDirectory({ ack, view, close: dismiss, current, row, 
       const identity = driverAgent(driver);
       sidebar.append(element("h3", agentNames[identity]));
       for (const item of group.values()) {
-        const control = tab(item.provider_id, instance === item, () => { if (instance !== item) void enter(item); });
+        const label = item.display_name && item.display_name !== item.provider_id
+          ? item.display_name + " · " + item.provider_id : item.provider_id;
+        const control = tab(label, instance === item, () => { if (instance !== item) void enter(item); });
         markModel(control, identity);
-        control.title = agentNames[identity] + " · " + item.provider_id;
+        control.title = agentNames[identity] + " · " + label;
         control.setAttribute("aria-label", control.title);
       }
     }
@@ -466,7 +469,11 @@ export function createModelDirectory({ ack, view, close: dismiss, current, row, 
     if (!again) search.value = "";
     search.focus();
     const note = item.manual ? t("支持透传", "Pass-through supported") : t("只可选已配置的键，新增请到设置保存", "Only configured keys can be selected. Save new ones in Settings");
-    const tell = (message: string) => { status.textContent = note + " · " + message; };
+    const tell = (message: string, source?: unknown) => {
+      status.textContent = note + " · " + message;
+      const failure = failureOf(source);
+      if (failure) status.append(failureCapsule(failure, "diagnostics"));
+    };
     // Catalog entries carry a driver but no login mode. Only seed the
     // offline list here. Inspect the saved declaration before discovery.
     if (driver === "codex" || driver === "claude" || driver === "antigravity") {
@@ -504,8 +511,8 @@ export function createModelDirectory({ ack, view, close: dismiss, current, row, 
         efforts = new Map(Object.entries(provider.model_efforts ?? {}));
         filter();
         if (product === "local-command") {
-          tell(t("仅显示本机目录。@default 使用程序默认模型，检查程序请前往已添加的连接。",
-            "Local catalog only. @default uses the program default. Check the program under Saved connections."));
+          tell(t("仅显示本机目录。@default 使用程序默认模型，检查程序请前往提供方。",
+            "Local catalog only. @default uses the program default. Check the program under Providers."));
           return;
         }
         const selected = localProduct(provider.driver, provider.auth_mode);
@@ -519,7 +526,7 @@ export function createModelDirectory({ ack, view, close: dismiss, current, row, 
           controller.signal, valid, view === "running" ? config.runtime_revision : undefined);
         if (!valid() || !canDiscover(ack)) return;
         official = new Map(report.models.map(model => [model.id, model]));
-        tell(officialSummary(report));
+        tell(officialSummary(report), report);
         filter();
         return;
       }
@@ -555,11 +562,11 @@ export function createModelDirectory({ ack, view, close: dismiss, current, row, 
         return void load(0, true);
       }
       remote = report.ids;
-      tell(discoverySummary(report));
+      tell(discoverySummary(report), report);
       filter();
     } catch (error) {
       if (valid() && (error as BridgeError)?.code === "config_conflict") return void load(0, true);
-      if (valid()) tell(inspectionProblem(error));
+      if (valid()) tell(inspectionProblem(error), error);
     } finally {
       if (valid()) {
         pending = undefined;
@@ -681,7 +688,8 @@ export function createModelDirectory({ ack, view, close: dismiss, current, row, 
         if (!saved) revision = undefined;
         else if (saved.saved_revision !== revision) throw { code: "config_conflict" };
       }
-      page = result;
+      // Disabled instances remain editable in Providers but are never candidates.
+      page = { ...result, items: result.items.filter(item => item.enabled !== false) };
       loading = false;
       showPage();
       if (restarted) status.textContent = t("目录已变化，已重新加载。 ", "Catalog changed and reloaded. ") + status.textContent;
@@ -692,6 +700,8 @@ export function createModelDirectory({ ack, view, close: dismiss, current, row, 
       loading = false;
       filter();
       status.textContent = t("未能完整读取目录，请刷新。", "Could not load the complete catalog. Refresh to retry.");
+      const failure = failureOf(error);
+      if (failure) status.append(failureCapsule(failure));
     }
     refresh.disabled = false;
   }

@@ -1,4 +1,4 @@
-import type { CoreId, OfficialDriver, RequestId, Sequence } from "./types";
+import type { CoreId, Failure, OfficialDriver, RequestId, Sequence } from "./types";
 
 export type LogLevel = "debug" | "info" | "warn" | "error";
 export type LogComponent = "core" | "worktree" | "proctree" | "modelcatalog" | "injectscan" | "config" | "inspection";
@@ -21,6 +21,7 @@ export type LogsQueryParams = { head_seq: Sequence; limit?: number } & (
 );
 
 export interface LogEntry {
+  failure?: Failure;
   seq: Sequence;
   at: string;
   level: LogLevel;

@@ -39,8 +39,8 @@ export interface WorkflowNodeEditorOptions {
   onSelectNode?(node: WorkflowNode | undefined): void;
 }
 
-function button(text: string, click: () => void) {
-  const control = element("button", text);
+function button(text: string, click: () => void, style = "") {
+  const control = element("button", text, style);
   control.type = "button";
   control.onclick = event => { if (event.detail <= 1) click(); };
   return control;
@@ -151,7 +151,7 @@ export function createWorkflowNodeEditor(draft: WorkflowDraft, options: Workflow
       changed();
       (terminals.length ? terminals : terminalGroup.querySelector("summary")!).focus();
     });
-  });
+  }, "danger-outline");
   terminalGroup.append(label(t("已指定的终点", "Selected terminals"), terminals), removeTerminal,
     element("p", t("在节点属性中指定终点。终点不能是恒星，也不能再引出前置或产物连线。",
       "Set terminals in Node properties. A terminal cannot be a star or have outgoing prerequisite or artifact edges.")));
@@ -200,16 +200,16 @@ export function createWorkflowNodeEditor(draft: WorkflowDraft, options: Workflow
     for (const text of lines) list.append(element("li", text));
     const cancel = button(t("取消", "Cancel"), dismiss);
     const accept = button(t("确认移除", "Confirm removal"), () => {
-      if (confirmation !== dialog || !draft.current(version) || !available()) return;
+      if (confirmation !== dialog || !dialog.open || !draft.current(version) || !available()) return;
       dismiss();
       apply();
-    });
+    }, "danger");
     dialog.append(element("h3", title), list, row(cancel, accept));
     dialog.oncancel = event => { event.preventDefault(); dismiss(); };
     confirmation = dialog;
     fields.closest("dialog")!.append(dialog);
-    dialog.show();
-    cancel.focus();
+    cancel.autofocus = true;
+    dialog.showModal();
   }
 
   function dismiss() {
@@ -325,7 +325,7 @@ export function createWorkflowNodeEditor(draft: WorkflowDraft, options: Workflow
       type.oninput = () => { port.type_id = type.value; types.refresh(); changed(); };
       modality.oninput = () => { port.modality = modality.value as WorkflowPort["modality"]; types.refresh(); changed(); };
       portFields.set(port, { port_id: id, type_id: types.trigger, modality });
-      const removePort = button(t("移除端口…", "Remove port…"), () => remove(node, target));
+      const removePort = button(t("移除端口…", "Remove port…"), () => remove(node, target), "danger-outline");
       removePort.setAttribute("aria-label", (direction === "inputs"
         ? t("移除输入端口 #", "Remove input port #") : t("移除输出端口 #", "Remove output port #")) + (index + 1));
       const typeField = element("div", t("类型 ID", "Type ID"), "workflow-port-type");
@@ -416,6 +416,7 @@ export function createWorkflowNodeEditor(draft: WorkflowDraft, options: Workflow
         changed();
         focus(nodeFields.kind!);
       });
+      clear.classList.add("danger-outline");
       if (node.kind === "human_gate") {
         group.append(element("p", t("人工门不能绑定模板。", "Human gates cannot have a template."), "workflow-edit-note"));
         nodeFields.profile_ref = clear;
@@ -454,7 +455,7 @@ export function createWorkflowNodeEditor(draft: WorkflowDraft, options: Workflow
       focus(terminals);
     });
     nodeFields.terminal_ids = terminal;
-    properties.append(row(label(t("节点 ID", "Node ID"), id), label(t("种类", "Kind"), kind)), row(terminal, button(t("移除节点…", "Remove node…"), () => remove(node))));
+    properties.append(row(label(t("节点 ID", "Node ID"), id), label(t("种类", "Kind"), kind)), row(terminal, button(t("移除节点…", "Remove node…"), () => remove(node), "danger-outline")));
     const kindHint = element("p", t("更改种类前请先解除模板绑定并清除节点模型。",
       "Unbind the template and clear the node model before changing the node kind."));
     kindHint.hidden = !kind.disabled;
@@ -514,6 +515,7 @@ export function createWorkflowNodeEditor(draft: WorkflowDraft, options: Workflow
       changed();
       focus(nodeFields.node_id!);
     });
+    clear.classList.add("danger-outline");
     nodeFields[key] = clear;
     properties.append(element("p", hint, "workflow-edit-note"), clear);
   }

@@ -1,3 +1,4 @@
+import type { createInspector } from "./inspector";
 import { t, locale } from "./i18n";
 import type { createInteractions } from "./interactions";
 import type { ThreadSession } from "./session";
@@ -9,6 +10,7 @@ import "./workflow-progress.css";
 
 export interface WorkflowControls {
   element: HTMLElement;
+  updateReceipt(): void;
   update(snapshot: WorkflowSnapshot | undefined, refresh: () => void): void;
 }
 
@@ -38,10 +40,16 @@ function setText(target: HTMLElement, value: string) {
 
 export function createWorkflowProgress(session: ThreadSession,
   controls: WorkflowControls, interactions: ReturnType<typeof createInteractions>,
-  onFollow: (snapshot: WorkflowSnapshot) => void) {
+  onFollow: (snapshot: WorkflowSnapshot) => void, drawer: ReturnType<typeof createInspector>) {
   const trigger = document.querySelector<HTMLButtonElement>("#inspect-workflow")!;
+  function triggerLabel(label: string) {
+    if (trigger.title === label) return;
+    trigger.title = label;
+    trigger.setAttribute("aria-label", label);
+    trigger.classList.toggle("alert-dot", !!snapshot?.pending && label !== t("群星进度", "Workflow progress"));
+  }
   const panel = document.getElementById("workflow-progress")!;
-  const dismiss = document.querySelector<HTMLButtonElement>("#workflow-close")!;
+  const dismiss = document.querySelector<HTMLButtonElement>("#close-inspector")!;
   const reload = document.querySelector<HTMLButtonElement>("#workflow-refresh")!;
   const body = document.getElementById("workflow-progress-body")!;
   const message = document.getElementById("workflow-follow")!;
@@ -82,11 +90,11 @@ export function createWorkflowProgress(session: ThreadSession,
     writable = value;
     const owner = stream;
     const original = connection;
-    const focused = document.activeElement;
+    const focused = panel.contains(document.activeElement) && document.activeElement;
     controls?.update(value, () => {
       if (owner === stream && original === connection && value === writable) refresh();
     });
-    if (!panel.hidden && focused && !focused.isConnected) dismiss.focus({ preventScroll: true });
+    if (!panel.hidden && focused && !focused.isConnected && document.activeElement === document.body) dismiss.focus({ preventScroll: true });
   }
 
   function clearHistory() {
@@ -222,7 +230,7 @@ export function createWorkflowProgress(session: ThreadSession,
   function sync(changed = false) {
     const connected = session.connection.status === "connected";
     const active = connected && phase === "following";
-    if (snapshot) setText(trigger, active && snapshot.pending
+    if (snapshot) triggerLabel(active && snapshot.pending
       ? snapshot.pending.kind === "lost_run" ? t("待裁决", "Resolution pending") : t("待决策", "Decision pending") : t("群星进度", "Workflow progress"));
     const readable = active && allowed("task_history") && snapshot?.pending?.kind !== "lost_run";
     const disabled = !allowed("workflows_view") || phase === "reading";
@@ -252,7 +260,7 @@ export function createWorkflowProgress(session: ThreadSession,
     body.hidden = !!history || (!snapshot && (!controls || controls.element.hidden));
   }
 
-  function close(restore = false) {
+  function release() {
     if (!stream) return;
     stream.close();
     stream = undefined;
@@ -260,19 +268,19 @@ export function createWorkflowProgress(session: ThreadSession,
     interactions.progress(undefined);
     syncControls(undefined, true);
     clearGraph();
-    trigger.setAttribute("aria-expanded", "false");
-    setText(trigger, session.workflowTree ? t("群星进度", "Workflow progress") : t("核实群星", "Check workflow"));
-    panel.hidden = true;
-    if (restore) trigger.focus();
+    triggerLabel(session.workflowTree ? t("群星进度", "Workflow progress") : t("核实群星", "Check workflow"));
   }
 
   function update() {
     const { selectedTree, workspace } = session;
+    controls.updateReceipt();
     trigger.hidden = !workspace || !selectedTree;
-    if (!snapshot) setText(trigger, session.workflowTree ? t("群星进度", "Workflow progress") : t("核实群星", "Check workflow"));
+    if (!snapshot) triggerLabel(session.workflowTree ? t("群星进度", "Workflow progress") : t("核实群星", "Check workflow"));
     if (!stream) return;
     if (stream.workspace !== workspace || stream.tree_id !== selectedTree || session.isRemoved(selectedTree)
-      || session.connection.status === "closed") return close();
+      || session.connection.status === "closed"
+      || session.connection.status === "connected" && (snapshot && snapshot.instance_id !== session.connection.negotiated.instance_id
+        || connection !== session.connection && connection && !allowed("workflows_view"))) return drawer.hide();
     if (connection !== session.connection) {
       connection = session.connection;
       syncControls(undefined, true);
@@ -286,24 +294,14 @@ export function createWorkflowProgress(session: ThreadSession,
     if (!session.workspace || !session.selectedTree || session.isRemoved(session.selectedTree)) return;
     if (stream) {
       if (phase === "failed") stream.refresh(true);
-      panel.scrollIntoView({ block: "start" });
       return dismiss.focus({ preventScroll: true });
     }
-    panel.hidden = false;
+    drawer.show(panel, trigger, t("群星进度", "Workflow progress"), release);
     stream = new WorkflowStream(session.workspace, session.selectedTree, render);
     update();
-    panel.scrollIntoView({ block: "start" });
-    trigger.setAttribute("aria-expanded", "true");
     dismiss.focus({ preventScroll: true });
   }
-  trigger.onclick = open;
+  trigger.onclick = () => stream ? drawer.hide(true) : open();
   reload.onclick = () => stream?.refresh(true);
-  dismiss.onclick = () => close(true);
-  panel.onkeydown = event => {
-    if (event.key !== "Escape" || event.defaultPrevented || event.isComposing || event.keyCode === 229
-      || (event.target as Element).closest("details[open]")) return;
-    event.preventDefault();
-    if (!event.repeat) close(true);
-  };
-  return { update, close, refresh, open };
+  return { update, refresh, open };
 }

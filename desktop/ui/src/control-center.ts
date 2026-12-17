@@ -4,6 +4,7 @@ import { createDiagnostics } from "./diagnostics";
 import { createModelPrompts } from "./model-prompts";
 import { createAppearance } from "./appearance";
 import { effects } from "./profiles";
+import { createSettingsSaves } from "./settings-autosave";
 import { createSettings } from "./settings";
 import { modelActions, modelClose } from "./choice";
 import { registerModelCreator } from "./model-choice";
@@ -25,19 +26,22 @@ export function createControlCenter(session: ThreadSession, composer: ReturnType
   const closeButton = byId<HTMLButtonElement>("settings-close");
   const entry = byId("open-settings");
   const manage = byId<HTMLButtonElement>("settings-manage");
-  const add = byId<HTMLButtonElement>("settings-providers");
   const diagnostics = createDiagnostics(session);
-  const prompts = createModelPrompts();
+  const saves = createSettingsSaves();
+  const bindings = byId<HTMLButtonElement>("settings-edit-bindings");
+  const prompts = createModelPrompts(saves);
   byId("prompts-page").append(prompts.element);
-  createAppearance(byId("appearance-page"));
+  const appearance = createAppearance(byId("appearance-page"), error => {
+    if (panel.open && active?.id === "settings-appearance" && !saves.blocked()) saves.status(error);
+  });
   const links = composer.modelLinks;
-  const models = createSettings(links, composer.refreshModels, () => show(add),
-    (adding, text) => select(adding ? add : manage, text), () => session.workspace);
+  const models = createSettings(links, composer.refreshModels, () => show(manage),
+    (text, assigned) => select(assigned ? bindings : manage, text), () => session.workspace, saves);
   let active: HTMLButtonElement | undefined;
   let connection: ConnectionState | undefined;
   let workspace = "";
   let returnToSource: ((model?: string) => void) | undefined;
-  const isModels = () => active === manage || active === add;
+  const isModels = () => active === manage || active === bindings;
   const openAbout = createAbout(byId("about-page"));
 
   function select(button: HTMLButtonElement, heading: string) {
@@ -67,7 +71,7 @@ export function createControlCenter(session: ThreadSession, composer: ReturnType
       if (!navigating || panel.querySelector("dialog[open]")) return false;
     }
     if (!active) return true;
-    if (isModels()) models.leave();
+    if (isModels()) models.leave(navigating);
     else if (active.id === "settings-prompts") {
       if (!prompts.canLeave()) return false;
       prompts.close();
@@ -78,25 +82,32 @@ export function createControlCenter(session: ThreadSession, composer: ReturnType
     return true;
   }
 
-  function close() {
+  function close(confirmed = false, after?: () => void) {
+    if (saves.beforeLeave(() => close(confirmed, after)) || models.writing()) return;
+    if (!confirmed && isModels() && models.protect(() => close(true, after))) return;
     if (returnToSource) return returnToSource();
     if (!panel.open || !leave()) return;
+    models.closed();
     panel.close();
+    if (after) return after();
     if (document.activeElement === document.body) {
       const retry = byId("retry");
       (retry.hidden ? entry : retry).focus();
     }
   }
 
-  function show(button: HTMLButtonElement, shortcut = false) {
-    if (button.disabled || returnToSource) return;
-    if (isModels() && (button === add || button === manage)) return models.open(button === add);
+  function show(button: HTMLButtonElement, shortcut = false, confirmed = false) {
+    if (button.disabled || returnToSource || saves.beforeLeave(() => show(button, shortcut, confirmed))) return;
+    if (models.writing()) return;
+    if (!confirmed && isModels() && models.protect(() => show(button, shortcut, true))) return;
+    if (isModels() && (button === manage || button === bindings)) return models.open(shortcut, shortcut, button === bindings);
     if (active === button || !leave(true)) return;
+    saves.status();
     select(button, button.textContent!.trim());
     if (!panel.open) panel.showModal();
     title.focus();
     if (isModels()) {
-      models.open(button === add, shortcut);
+      models.open(shortcut, shortcut, button === bindings);
       return;
     }
     const page = byId(button.getAttribute("aria-controls")!);
@@ -111,7 +122,7 @@ export function createControlCenter(session: ThreadSession, composer: ReturnType
   }
 
   registerModelCreator(request => {
-    if (returnToSource || isModels() || !request.current()) return request.onCancel();
+    if (returnToSource || isModels() || saves.pending() || saves.blocked() || !request.current()) return request.onCancel();
     // Keep a source inside Settings (e.g. model prompts) mounted and retain
     // its draft. Other editors remain in their own dialog underneath.
     const previous = active;
@@ -164,9 +175,10 @@ export function createControlCenter(session: ThreadSession, composer: ReturnType
     byId("connection").focus();
     show(byId("settings-diagnostics"));
   };
-  links.add.onclick = links.navigate(() => show(add, true));
+  links.add.onclick = links.navigate(() => show(manage, true));
   links.manage.onclick = links.navigate(() => show(manage));
   nav.querySelectorAll("button").forEach(button => {
+    if (!button.title) button.title = button.textContent!.trim();
     button.onclick = event => { if (event.detail <= 1) show(button); };
   });
   nav.onkeydown = event => {
@@ -181,6 +193,12 @@ export function createControlCenter(session: ThreadSession, composer: ReturnType
     buttons[next].focus();
   };
   byId("settings-dismiss").onclick = closeButton.onclick = event => { if (event.detail <= 1) close(); };
+  // Manual ACP checks can change attachment limits without a config edit.
+  panel.onclose = () => {
+    if (panel.open) return;
+    models.closed();
+    composer.update();
+  };
   panel.onkeydown = event => {
     if (event.key === "Escape" && (event.isComposing || event.keyCode === 229 || event.repeat)) event.preventDefault();
     if (event.key === "Enter" && event.repeat && event.target instanceof HTMLButtonElement) event.preventDefault();
@@ -188,7 +206,7 @@ export function createControlCenter(session: ThreadSession, composer: ReturnType
   panel.oncancel = event => {
     if (event.target !== panel) return;
     event.preventDefault();
-    if (isModels() && !panel.querySelector("dialog[open]") && models.goBack()) return;
+    if (isModels() && !panel.querySelector("dialog[open]") && models.goBack(true)) return;
     close();
   };
   window.addEventListener("pagehide", () => {
@@ -196,7 +214,7 @@ export function createControlCenter(session: ThreadSession, composer: ReturnType
     if (active?.id === "settings-diagnostics") diagnostics.dismiss();
   });
 
-  return function update() {
+  function update() {
     const changed = connection !== session.connection;
     const moved = workspace !== session.workspace;
     workspace = session.workspace;
@@ -209,5 +227,14 @@ export function createControlCenter(session: ThreadSession, composer: ReturnType
     } else if (moved) models.workspaceChanged();
     if (active?.id === "settings-permissions") permissions();
     if ((changed || moved) && active?.id === "settings-prompts") prompts.update(connection, workspace);
-  };
+  }
+  return Object.assign(update, {
+    appearance, show,
+    canNavigate: () => !returnToSource,
+    toWorkbench(run: () => void) {
+      if (returnToSource) return;
+      if (panel.open) close(false, run);
+      else run();
+    },
+  });
 }

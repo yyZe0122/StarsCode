@@ -7,6 +7,7 @@ import { antigravityProblem, choices, element, rootRoleError, type Draft } from 
 import type { CatalogItem, HandoffSelection, Negotiated } from "./types";
 
 const reasons = new Map([
+  ["instance_disabled", t("提供方已停用", "Provider disabled")],
   ["strict_plan_unsupported", t("不支持严格只读", "Strict read-only mode unsupported")],
   ["permission_unsupported", t("不支持所需权限", "Required permissions unsupported")],
   ["approval_unavailable", t("审批通道不可用", "Approval channel unavailable")],
@@ -74,7 +75,7 @@ export function createModelPicker(session: ThreadSession, currentDraft: () => Dr
   const shortcuts = element("nav", "", "model-shortcuts");
   shortcuts.setAttribute("aria-label", t("模型设置", "Model settings"));
   const add = element("button", t("添加模型", "Add model"), "quiet");
-  const manage = element("button", t("管理已添加", "Saved connections"), "quiet");
+  const manage = element("button", t("提供方", "Providers"), "quiet");
   const state = element("span");
   for (const button of [add, manage]) {
     button.setAttribute("aria-haspopup", "dialog");

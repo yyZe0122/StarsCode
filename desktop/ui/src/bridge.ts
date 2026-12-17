@@ -14,7 +14,11 @@ import {
 import { workflowViewErrorCodes } from "./workflow-view-types";
 import { questionDigest, supportsShared, validHandoffStart, validPage, validPrepare, validPreview, validRead, validReceipt, validUpdate } from "./shared-wire";
 import type * as Wire from "./types";
-import { maxHandoffBytes, maxVideoBytes, supportsSteering, supportsVideoInput, validPromptLanguage, videoChunkBytes, videoMime } from "./types";
+import { editorIds, validFilters, validQuota, validSummary, validUsage } from "./usage-wire";
+import {
+  imageMime, inlineImageBytes, maxHandoffBytes, maxImageBytes, maxImages, maxVideoBytes, mediaChunkBytes,
+  supportsImageChunked, supportsSteering, supportsVideoInput, validPromptLanguage, videoMime,
+} from "./types";
 
 type Params<T> = { params: T };
 
@@ -68,6 +72,17 @@ export function profile_usage({ params }: Params<Wire.ProfileUsageParams>): Prom
   return invoke<Wire.UsagePage>("profile_usage", { params });
 }
 
+export async function model_usage({ params, ack, current }: WriteParams<Wire.ModelUsageParams>) {
+  if (!current() || ack.major !== 1 || ack.minor !== 7 || !ack.capabilities.includes("model_usage")) {
+    throw { code: "unsupported_command" } satisfies Wire.BridgeError;
+  }
+  if (!validFilters(params)) throw { code: "invalid_argument" } satisfies Wire.BridgeError;
+  const query = { ...params };
+  const page = await invoke<Wire.ModelUsagePage>("model_usage", { params: query });
+  if (!current() || !validUsage(page, query)) throw { code: "invalid_result" } satisfies Wire.BridgeError;
+  return page;
+}
+
 export function list_workflow_runs({ params }: Params<Wire.ListWorkflowRunsParams>): Promise<Wire.WorkflowRunsPage> {
   return invoke<Wire.WorkflowRunsPage>("list_workflow_runs", { params });
 }
@@ -84,7 +99,7 @@ export function root_view({ params }: Params<Wire.RootViewParams>) {
   return invoke<Wire.RootView>("root_view", { params });
 }
 
-function readOnce<T>(method: "root_history" | "get_interaction" | "media_stat" | "media_read" | "workspace_diff"
+function readOnce<T>(method: "root_history" | "get_interaction" | "media_stat" | "media_read" | "workspace_diff" | "workspace_git_summary"
   | "model_rule_get" | "model_rule_preview" | "get_turn_steers" | "read_shared_context" | "prepare_handoff" | "get_turn_handoff",
   payload: { params: string; expected_instance?: Wire.CoreId }) {
   let sent = false;
@@ -95,6 +110,51 @@ function readOnce<T>(method: "root_history" | "get_interaction" | "media_stat" |
       return payload;
     },
   });
+}
+
+export async function workspace_git_summary({ params: { workspace }, ack, current }: WriteParams<{ workspace: string }>) {
+  if (!current() || ack.major !== 1 || ack.minor !== 7 || !ack.capabilities.includes("workspace_git_summary")) {
+    throw { code: "unsupported_command" } satisfies Wire.BridgeError;
+  }
+  if (!workspace || workspace.includes("\0")) throw { code: "invalid_argument" } satisfies Wire.BridgeError;
+  const page = await readOnce<Wire.GitSummary>("workspace_git_summary", {
+    expected_instance: ack.instance_id, params: JSON.stringify({ workspace }),
+  });
+  if (!current() || !validSummary(page)) throw { code: "invalid_result" } satisfies Wire.BridgeError;
+  return page;
+}
+
+export async function list_external_editors(current: () => boolean) {
+  if (!current()) throw { code: "cancelled" };
+  const list = await invoke<Wire.ExternalEditor[]>("list_external_editors", {});
+  if (!current() || !Array.isArray(list) || list.length > editorIds.length ||
+      !list.every(e => editorIds.includes(e.id) && typeof e.label === "string" && !!e.label && !/\p{Cc}/u.test(e.label)) ||
+      new Set(list.map(e => e.id)).size !== list.length) throw { code: "invalid_result" };
+  return list;
+}
+
+export async function open_in_external_editor(
+  { editor_id, workspace, tree_id, ack, current }: {
+    editor_id: string;
+    workspace: string;
+    tree_id: string;
+    ack: Wire.Negotiated;
+    current: () => boolean;
+  },
+) {
+  if (!current() || !editorIds.includes(editor_id) || !/^[0-9a-f]{32}$/.test(ack.instance_id)
+      || !/^[0-9a-f]{32}$/.test(tree_id) || !/^[a-z]:[\\/]/i.test(workspace) || /[\0\r\n]/.test(workspace)) {
+    throw { code: "invalid_argument" };
+  }
+  let sent = false;
+  const result = await invoke<void>("open_in_external_editor", {
+    [SERIALIZE_TO_IPC_FN]() {
+      if (sent || !current()) return {};
+      sent = true;
+      return { expected_instance: ack.instance_id, tree_id, editor_id, workspace };
+    },
+  });
+  if (!current() || result != null) throw { code: "invalid_result" };
 }
 
 export async function workspace_diff({ params, ack, current }: WriteParams<Wire.WorkspaceDiffParams>) {
@@ -310,12 +370,12 @@ function profileSaveAllowed(ack: Wire.Negotiated, params: ReservedParams) {
     && (!profileUsesAntigravity(params.profile) || ack.capabilities.includes("official_local_auth"));
 }
 
-function videoUpload(method: keyof ReservedWrites) {
+function chunkedUpload(method: keyof ReservedWrites) {
   return method === "media_upload_begin" || method === "media_upload_chunk" || method === "media_upload_commit";
 }
 
 function mediaWrite(method: keyof ReservedWrites) {
-  return videoUpload(method) || method === "media_upload" || method === "media_export";
+  return chunkedUpload(method) || method === "media_upload" || method === "media_export";
 }
 
 // Drawing and recall are negotiated per connection, including text-only turns.
@@ -399,11 +459,13 @@ function invokeWriteOnce<T>(
     // Only a structured error from the original command can settle a write.
     if (!fallback && typeof error === "object" && error !== null && "code" in error && typeof error.code === "string") {
       if (!("ticket" in payload)) throw error;
-      if (strict && Object.keys(error).some(key => key !== "code" && key !== "request_id")
+      // Rust validates the closed Failure object. It cannot identify or settle a write.
+      if ("failure" in error && (!("request_id" in error) || error.request_id !== request_id)
+          || strict && Object.keys(error).some(key => !["code", "request_id", "failure"].includes(key))
           || config && "request_id" in error && error.request_id !== request_id) {
         throw unresolved;
       }
-      if (isWorkflowWrite(method) && (Object.keys(error).some(key => !["code", "request_id", "diagnostic"].includes(key))
+      if (isWorkflowWrite(method) && (Object.keys(error).some(key => !["code", "request_id", "diagnostic", "failure"].includes(key))
           || "diagnostic" in error && (error.code !== "workflow_invalid"
             || !workflowDiagnostic(error.diagnostic as Wire.WorkflowDiagnostic)))) {
         throw unresolved;
@@ -442,7 +504,7 @@ async function reservedWrite<M extends keyof ReservedWrites>(
         && (!params.params.seed_attachment || ack.capabilities.includes("media_attachments"))
       : method === "workflow_save" ? ack.capabilities.includes("workflows_manage") && workflowSaveAllowed(ack, params)
       : method === "profile_save" ? profileSaveAllowed(ack, params)
-      : videoUpload(method) ? supportsVideoInput(ack)
+      : chunkedUpload(method) ? "mime" in params && imageMime(params.mime) ? supportsImageChunked(ack) : supportsVideoInput(ack)
       : method === "media_upload" ? ack.capabilities.includes("media_attachments")
       : method === "media_export" ? ack.capabilities.includes("media_export")
       : method === "start_turn" ? startAllowed(ack, params)
@@ -480,7 +542,7 @@ async function reservedWrite<M extends keyof ReservedWrites>(
       : method === "start_turn" ? profileStartErrors : profileWriteErrors;
     if (failure?.request_id === ticket && codes.has(failure.code)) {
       if (workflow) workflowFailure(failure);
-      throw { code: failure.code, request_id: ticket } satisfies Wire.BridgeError;
+      throw { code: failure.code, request_id: ticket, ...failureField(failure) } satisfies Wire.BridgeError;
     }
     throw { code: "run_unresolved", request_id: ticket } satisfies Wire.BridgeError;
   });
@@ -576,12 +638,16 @@ export function credential_delete(write: WriteParams<Wire.CredentialDeleteParams
 export type { OfficialModelsDiscoverParams, OfficialModelsDiscoverReport, OfficialProgram, OfficialModel } from "./inspection-types";
 
 type Inspections = {
+  official_quota_read: { params: Wire.OfficialQuotaParams; report: Wire.QuotaReport };
   acp_inspect: { params: Wire.ACPInspectParams; report: Wire.ACPInspectReport };
   provider_probe: { params: Wire.ProviderProbeParams; report: Wire.ProviderProbeReport };
   provider_models_discover: { params: Wire.ProviderModelsDiscoverParams; report: Wire.ProviderModelsDiscoverReport };
   preset_models_discover: { params: Wire.PresetModelsDiscoverParams; report: Wire.PresetModelsDiscoverReport };
   model_metadata_refresh: { params: Wire.ModelMetadataRefreshParams; report: Wire.ModelMetadataRefreshReport };
   official_cli_check: { params: Wire.OfficialCLICheckParams; report: Wire.OfficialCLICheckReport };
+  official_account_read: { params: Wire.OfficialAccountReadParams; report: Wire.OfficialAccountReport };
+  official_cli_update_preview: { params: Wire.OfficialCLIUpdatePreviewParams; report: Wire.OfficialCLIUpdateReport };
+  official_cli_update_apply: { params: Wire.OfficialCLIUpdateApplyParams; report: Wire.OfficialCLIUpdateReport };
   official_setup_check: { params: Wire.OfficialSetupCheckParams; report: Wire.OfficialSetupCheckReport };
   official_models_discover: { params: Wire.OfficialModelsDiscoverParams; report: Wire.OfficialModelsDiscoverReport };
 };
@@ -597,6 +663,7 @@ export type InspectionCall<P> = Params<P> & {
 };
 
 const inspectionErrors = new Set<string>(inspectionErrorCodes);
+const management = new Set<InspectionMethod>(["official_account_read", "official_quota_read", "official_cli_update_preview", "official_cli_update_apply"]);
 
 function officialModelsParams(params: Wire.OfficialModelsDiscoverParams): Wire.OfficialModelsDiscoverParams {
   const { product, provider_id, expected_revision, installation_id, timeout_ms } = params;
@@ -629,6 +696,24 @@ function inspectionParams(method: InspectionMethod, params: InspectionParams): I
   const options: Wire.ModelMetadataRefreshParams = {};
   if (params.timeout_ms !== undefined) options.timeout_ms = params.timeout_ms;
   if (method === "model_metadata_refresh") return options;
+  if (management.has(method)) {
+    const apply = method === "official_cli_update_apply";
+    const fields = ["expected_revision", "timeout_ms", apply ? "plan_id" : "provider_id"];
+    if (method === "official_quota_read") {
+      if (!("refresh" in params) || typeof params.refresh !== "boolean") throw { code: "invalid_argument" } satisfies Wire.BridgeError;
+      fields.push("refresh");
+    }
+    const digest = (value: unknown) => typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
+    const timeout = options.timeout_ms;
+    if (Object.keys(params).some(key => !fields.includes(key)) || !("expected_revision" in params)
+        || !digest(params.expected_revision) || timeout !== undefined && (!Number.isInteger(timeout) || timeout < 1 || timeout > (apply ? 180000 : 10000))
+        || (apply ? !("plan_id" in params && digest(params.plan_id))
+          : "provider_id" in params ? typeof params.provider_id !== "string" || !/^[a-z][a-z0-9_-]{0,63}$/.test(params.provider_id)
+          : method !== "official_cli_update_preview")) {
+      throw { code: "invalid_argument" } satisfies Wire.BridgeError;
+    }
+    return { ...params };
+  }
   if (method === "acp_inspect") {
     if (!("workspace" in params) || Object.keys(params).some(k => !["workspace", "provider_id", "expected_revision", "timeout_ms"].includes(k))
         || typeof params.provider_id !== "string" || !/^[a-z][a-z0-9_-]{0,63}$/.test(params.provider_id)
@@ -656,7 +741,7 @@ function inspectionParams(method: InspectionMethod, params: InspectionParams): I
     }
     return { ...options, preset_id: params.preset_id, api_key: params.api_key };
   }
-  if (!("provider_id" in params)) throw { code: "invalid_argument" } satisfies Wire.BridgeError;
+  if (!("provider_id" in params) || !params.provider_id) throw { code: "invalid_argument" } satisfies Wire.BridgeError;
   const target: Wire.ProviderProbeParams & Wire.OfficialCLICheckParams = { ...options, provider_id: params.provider_id };
   if (params.expected_revision !== undefined) target.expected_revision = params.expected_revision;
   if (method === "provider_probe" && "scope" in params) target.scope = params.scope;
@@ -688,13 +773,13 @@ async function invokeInspectionOnce<T>(
     }
   } catch (error: unknown) {
     const failure = error as Wire.BridgeError | null;
-    if (!fallback && failure && inspectionErrors.has(failure.code) && failure.code !== "run_unresolved" &&
+    if (!fallback && failure && inspectionErrors.has(failure.code) && (failure.code !== "run_unresolved" || method === "official_cli_update_apply" && ticket) &&
         (failure.request_id === undefined || failure.request_id === ticket)) {
       const code = failure.code;
-      throw ticket ? { code, request_id: ticket } : { code };
+      throw ticket ? { code, request_id: ticket, ...failureField(failure) } : { code };
     }
   }
-  if (ticket && method === "model_metadata_refresh") {
+  if (ticket && (method === "model_metadata_refresh" || method === "official_cli_update_apply")) {
     throw { code: "run_unresolved", request_id: ticket } satisfies Wire.BridgeError;
   }
   throw { code: "command_failed" } satisfies Wire.BridgeError;
@@ -747,19 +832,36 @@ function validOfficialModels(params: Wire.OfficialModelsDiscoverParams, report: 
 function validACPReport(params: Wire.ACPInspectParams, report: Wire.ACPInspectReport) {
   if (params.provider_id !== report.provider_id || params.expected_revision !== report.expected_revision
       || !Array.isArray(report.options) || report.options.length > 1024) return false;
-  if (report.state === "failed") return report.protocol_version === 0 && !report.options.length
-    && report.agent_name === undefined && report.agent_version === undefined && report.resume_method === undefined;
+  const { capabilities: caps, auth_methods: auth = [], failure, reason } = report;
+  if (!Array.isArray(auth) || auth.length > 1024) return false;
+  if (report.state === "failed") {
+    if (!failure || report.options.length || reason !== failure.code
+        && !(reason === "deadline_exceeded" && failure.code === "command_failed")) return false;
+    if (report.protocol_version === 0) return caps === undefined && !auth.length
+      && report.agent_name === undefined && report.agent_version === undefined && report.resume_method === undefined;
+    if (failure.code !== "rpc_authentication") return false;
+  } else if (report.state !== "ok" || failure !== undefined || !!reason) return false;
+  if (report.protocol_version !== 1 || !caps || caps.override && !caps.system_prompt
+      || report.resume_method !== (caps.resume ? "session/resume" : caps.load ? "session/load" : undefined)) return false;
   const encoder = new TextEncoder();
   const text = (s: string) => validOfficialModelId(s) && !/\p{Cf}/u.test(s) && encoder.encode(s).length <= 256;
+  const methods = new Set<string>();
+  for (const method of auth) {
+    if (!method || !text(method.id) || methods.has(method.id) || !text(method.name) || !text(method.type)) return false;
+    methods.add(method.id);
+  }
   const ids = new Set<string>();
-  return report.state === "ok" && report.protocol_version === 1
-    && (report.resume_method === undefined || report.resume_method === "session/load" || report.resume_method === "session/resume")
-    && (report.agent_name === undefined || text(report.agent_name))
+  return (report.agent_name === undefined || text(report.agent_name))
     && (report.agent_version === undefined || text(report.agent_version))
     && report.options.every(option => {
       if (!option || !text(option.id) || ids.has(option.id) || !text(option.name)
           || option.category !== undefined && !text(option.category)
           || !Array.isArray(option.values) || !option.values.length || option.values.length > 1024) return false;
+      if (option.type === "boolean") {
+        if (option.values.length !== 2 || option.values[0]?.value !== "true" || option.values[1]?.value !== "false") return false;
+      } else if (option.type === "legacy") {
+        if (option.id !== option.category || option.id !== "model" && option.id !== "mode") return false;
+      } else if (option.type !== "select") return false;
       ids.add(option.id);
       const values = new Set<string>();
       for (const v of option.values) {
@@ -776,6 +878,19 @@ function checkInspectionReport(
   report: Inspections[InspectionMethod]["report"],
   ticket: Wire.RequestId,
 ) {
+  if (management.has(method)) {
+    // Rust validates the closed report shape. Match the exact submitted target,
+    // including an omitted ID for a batch and the single-use plan for apply.
+    if ("saved_revision" in report && "expected_revision" in params && report.saved_revision === params.expected_revision) {
+      if (method === "official_quota_read") {
+        if ("refresh" in params && "groups" in report && validQuota(report, params)) return;
+      } else if (method === "official_cli_update_apply") {
+        if ("plan_id" in report && "plan_id" in params && params.plan_id === report.plan_id) return;
+      } else if (report.provider_id === ("provider_id" in params ? params.provider_id : undefined) &&
+          (method === "official_account_read" ? "auth_type" in report : "plan_id" in report)) return;
+    }
+    throw { code: method === "official_cli_update_apply" ? "run_unresolved" : "protocol_error", request_id: ticket } satisfies Wire.BridgeError;
+  }
   if (method === "acp_inspect") {
     if (!("workspace" in params) || !("protocol_version" in report) || !validACPReport(params, report)) {
       throw { code: "protocol_error" } satisfies Wire.BridgeError;
@@ -826,7 +941,7 @@ async function inspect<M extends InspectionMethod>(
   if (signal.aborted || !current()) throw { code: "cancelled" } satisfies Wire.BridgeError;
   const allowed = () => ack.major === 1 && ack.minor === 7 && ack.capabilities.includes(method) &&
     (method !== "acp_inspect" || canConfigureACP(ack)) &&
-    (method !== "official_models_discover" ||
+    (method !== "official_models_discover" && !management.has(method) ||
       (ack.capabilities.includes("config_manage") && ack.capabilities.includes("official_local_auth")));
   if (!allowed()) {
     throw { code: "unsupported_command" } satisfies Wire.BridgeError;
@@ -845,6 +960,12 @@ async function inspect<M extends InspectionMethod>(
   const expired = () => {
     if (signal.aborted || call.ack !== ack || ack.instance_id !== instance || !allowed() || !current()) return true;
     const selected: InspectionParams = call.params;
+    if (management.has(method)) {
+      if ("refresh" in params && (!("refresh" in selected) || params.refresh !== selected.refresh)) return true;
+      return !("expected_revision" in params && "expected_revision" in selected) || params.expected_revision !== selected.expected_revision
+        || ("plan_id" in params ? !("plan_id" in selected) || params.plan_id !== selected.plan_id
+          : ("provider_id" in params ? params.provider_id : undefined) !== ("provider_id" in selected ? selected.provider_id : undefined));
+    }
     if ("workspace" in params && (!("workspace" in selected) || selected.workspace !== params.workspace)) return true;
     if ("product" in params) {
       if (!("product" in selected) || !sameOfficialTarget(params, selected)) return true;
@@ -864,9 +985,9 @@ async function inspect<M extends InspectionMethod>(
   signal.addEventListener("abort", cancel, { once: true });
   try {
     // Cancellation only closes this ticket's connection. Await the original
-    // result even on abort: a refresh may already have published the cache.
+    // result even on abort: a refresh or installation may have completed.
     const report = await invokeInspectionOnce<Inspections[M]["report"]>(method, { ticket, params });
-    if ((method === "acp_inspect" || method === "official_setup_check" || method === "official_models_discover") && expired()) {
+    if (method !== "model_metadata_refresh" && method !== "official_cli_update_apply" && expired()) {
       throw { code: "cancelled" } satisfies Wire.BridgeError;
     }
     checkInspectionReport(method, params, report, ticket);
@@ -878,6 +999,22 @@ async function inspect<M extends InspectionMethod>(
 
 export function provider_probe(call: InspectionCall<Wire.ProviderProbeParams>) {
   return inspect("provider_probe", call);
+}
+
+export function official_account_read(call: InspectionCall<Wire.OfficialAccountReadParams>) {
+  return inspect("official_account_read", call);
+}
+
+export function official_quota_read(call: InspectionCall<Wire.OfficialQuotaParams>) {
+  return inspect("official_quota_read", call);
+}
+
+export function official_cli_update_preview(call: InspectionCall<Wire.OfficialCLIUpdatePreviewParams>) {
+  return inspect("official_cli_update_preview", call);
+}
+
+export function official_cli_update_apply(call: InspectionCall<Wire.OfficialCLIUpdateApplyParams>) {
+  return inspect("official_cli_update_apply", call);
 }
 
 export function provider_models_discover(call: InspectionCall<Wire.ProviderModelsDiscoverParams>) {
@@ -894,6 +1031,24 @@ export function model_metadata_refresh(call: InspectionCall<Wire.ModelMetadataRe
 
 export function official_setup_check(call: InspectionCall<Wire.OfficialSetupCheckParams>): Promise<Wire.OfficialSetupCheckReport> {
   return inspect("official_setup_check", call);
+}
+
+// Reuse only explicit, checked observations. Never start an ACP process
+// to inspect a draft. The live session negotiates its own capabilities.
+const acpImages = new WeakMap<Wire.Negotiated, Map<string, { revision: string; image: boolean }>>();
+
+export function observedImageInput(ack: Wire.Negotiated, workspace: string, provider: string, revision: string) {
+  const observation = acpImages.get(ack)?.get(JSON.stringify([workspace, provider]));
+  return observation?.revision === revision ? observation.image : undefined;
+}
+
+export function observeACPImages(ack: Wire.Negotiated, workspace: string, report: Wire.ACPInspectReport) {
+  const key = JSON.stringify([workspace, report.provider_id]);
+  const byTarget = acpImages.get(ack) ?? new Map();
+  const image = report.capabilities?.image;
+  if (image === undefined) byTarget.delete(key);
+  else byTarget.set(key, { revision: report.expected_revision, image });
+  acpImages.set(ack, byTarget);
 }
 
 export function acp_inspect(call: InspectionCall<Wire.ACPInspectParams>) {
@@ -931,11 +1086,15 @@ const mediaUploadErrors = new Set<string>(mediaUploadErrorCodes);
 const mediaChunkOrCommitErrors = new Set<string>(mediaChunkOrCommitErrorCodes);
 const mediaExportErrors = new Set<string>(mediaExportErrorCodes);
 
+function failureField(error: Wire.BridgeError) {
+  return error.failure && { failure: error.failure };
+}
+
 function profileFailure(error: unknown): never {
   const failure = error as Wire.BridgeError | null;
   if (!failure || !profileErrors.has(failure.code)) throw { code: "command_failed" } satisfies Wire.BridgeError;
   const { code, request_id } = failure;
-  throw typeof request_id === "string" && /^[0-9a-f]{32}$/.test(request_id) ? { code, request_id } : { code };
+  throw typeof request_id === "string" && /^[0-9a-f]{32}$/.test(request_id) ? { code, request_id, ...failureField(failure) } : { code };
 }
 
 export function profiles_list({ params }: Params<Wire.ProfilesListParams>) {
@@ -992,7 +1151,7 @@ function workflowFailure(error: unknown): never {
   // Rust routes the reply to this call and supplies the locally generated ID.
   if (typeof request_id !== "string" || !/^[0-9a-f]{32}$/.test(request_id)) throw { code };
   const diagnostic = code === "workflow_invalid" ? workflowDiagnostic(failure.diagnostic) : undefined;
-  throw diagnostic ? { code, request_id, diagnostic } : { code, request_id };
+  throw { code, request_id, ...(diagnostic && { diagnostic }), ...failureField(failure) };
 }
 
 export function workflows_list({ params }: Params<Wire.WorkflowsListParams>) {
@@ -1219,6 +1378,8 @@ function mediaId(id: unknown): id is Wire.CoreId {
 export async function media_upload(
   write: WriteParams<Wire.MediaUploadParams>, expected: Pick<Wire.MediaUploadResult, "mime" | "bytes" | "sha256">,
 ) {
+  if (!imageMime(expected.mime) || write.params.mime !== expected.mime || !Number.isInteger(expected.bytes)
+      || expected.bytes < 1 || expected.bytes > inlineImageBytes) throw notSubmitted;
   let request_id = "";
   const result = await reservedWrite("media_upload", write, id => { request_id = id; });
   if (!result || !mediaId(result.media_id) || Object.keys(result).length !== 4
@@ -1230,7 +1391,7 @@ export async function media_upload(
 
 export async function media_upload_begin(write: WriteParams<Wire.MediaUploadBeginParams>) {
   const { bytes, mime, sha256 } = write.params;
-  if (!videoMime(mime) || !Number.isInteger(bytes) || bytes < 1 || bytes > maxVideoBytes
+  if (!Number.isInteger(bytes) || bytes < 1 || bytes > (imageMime(mime) ? maxImageBytes : videoMime(mime) ? maxVideoBytes : 0)
       || !/^[0-9a-f]{64}$/.test(sha256)) throw notSubmitted;
   let request_id = "";
   const result = await reservedWrite("media_upload_begin", write, id => { request_id = id; });
@@ -1241,10 +1402,13 @@ export async function media_upload_begin(write: WriteParams<Wire.MediaUploadBegi
 }
 
 export async function media_upload_chunk(write: WriteParams<Wire.MediaUploadChunkParams>, total: number) {
-  const { offset, upload_id, data_b64 } = write.params;
-  const end = Math.min(offset + videoChunkBytes, total);
-  if (!mediaId(upload_id) || !Number.isInteger(total) || total > maxVideoBytes || !Number.isInteger(offset)
-      || offset < 0 || offset >= total || offset % videoChunkBytes || data_b64.length !== Math.ceil((end - offset) / 3) * 4) {
+  const { offset, upload_id, data_b64, mime } = write.params;
+  const size = data_b64.length / 4 * 3 - (data_b64.endsWith("==") ? 2 : data_b64.endsWith("=") ? 1 : 0);
+  const end = offset + size;
+  if (!mediaId(upload_id) || !Number.isInteger(total) || total > (mime ? maxImageBytes : maxVideoBytes)
+      || "mime" in write.params && !imageMime(mime) || !Number.isInteger(offset)
+      || !Number.isInteger(size) || size < 1 || size > mediaChunkBytes || offset < 0 || end > total
+      || !mime && (offset % mediaChunkBytes || size !== Math.min(mediaChunkBytes, total - offset))) {
     throw notSubmitted;
   }
   let request_id = "";
@@ -1255,14 +1419,16 @@ export async function media_upload_chunk(write: WriteParams<Wire.MediaUploadChun
   return result;
 }
 
-export async function media_upload_commit(write: WriteParams<Wire.MediaUploadCommitParams>, expected: Wire.VideoMetadata) {
+export async function media_upload_commit(write: WriteParams<Wire.MediaUploadCommitParams>, expected: Wire.MediaMetadata) {
   const { upload_id } = write.params;
-  if (!mediaId(upload_id)) throw notSubmitted;
+  const video = videoMime(expected.mime);
+  if (!mediaId(upload_id) || (video ? "mime" in write.params : write.params.mime !== expected.mime)) throw notSubmitted;
   let request_id = "";
   const result = await reservedWrite("media_upload_commit", write, id => { request_id = id; });
   if (!result || Object.keys(result).length !== 5 || !mediaId(result.media_id) || result.media_id === upload_id
       || result.mime !== expected.mime || result.bytes !== expected.bytes || result.sha256 !== expected.sha256
-      || !Number.isInteger(result.duration_ms) || result.duration_ms < 1 || result.duration_ms > 60000) {
+      || (video ? !result.duration_ms || !Number.isInteger(result.duration_ms) || result.duration_ms < 1 || result.duration_ms > 60000
+        : result.upload_id !== upload_id)) {
     throw { code: "run_unresolved", request_id } satisfies Wire.BridgeError;
   }
   return result;
@@ -1275,10 +1441,13 @@ export async function media_stat({ params, ack, current }: WriteParams<Wire.Medi
   const payload = { expected_instance: ack.instance_id, params: JSON.stringify(params) };
   const result = await readOnce<Wire.MediaStatResult>("media_stat", payload).catch(profileFailure);
   if (!current()) throw notSubmitted;
-  if (!result || result.media_id !== params.media_id || result.tree_id !== params.tree_id
+  const treeMatches = result?.tree_id === params.tree_id
+    || result?.state === "staged" && result.tree_id === undefined;
+  if (!result || result.media_id !== params.media_id || !treeMatches
       || !/^[0-9a-f]{64}$/.test(result.workspace_key) || !["staged", "bound"].includes(result.state)
       || result.mime !== expected.mime || result.duration_ms !== expected.duration_ms
-      || (result.state === "bound" && !result.tree_id) || Object.keys(result).length !== (params.tree_id ? 7 : 6) + Number(video)) {
+      || (result.state === "bound" && !result.tree_id)
+      || Object.keys(result).length !== (result.tree_id ? 7 : 6) + Number(video)) {
     throw { code: "invalid_result" } satisfies Wire.BridgeError;
   }
   return result;
@@ -1304,6 +1473,16 @@ export async function media_export(write: WriteParams<Wire.MediaExportParams>, r
   return request_id;
 }
 
+function validAttachments(items: Wire.MediaAttachment[] | undefined) {
+  if (!Array.isArray(items) || items.length < 1 || items.length > maxImages) return false;
+  const seen = new Set<Wire.CoreId>();
+  for (const item of items) {
+    if (!mediaId(item?.media_id) || Object.keys(item).length !== 1 || seen.has(item.media_id)) return false;
+    seen.add(item.media_id);
+  }
+  return true;
+}
+
 export async function start_turn(
   write: WriteParams<Wire.StartTurnParams>,
 ): Promise<Wire.StartTurnResult> {
@@ -1325,8 +1504,7 @@ export async function start_turn(
   }
   if (requiresTurnTicket(write.ack, params)) {
     if (("profile_ref" in params && !params.profile_ref)
-        || ("attachments" in params && (!Array.isArray(params.attachments) || params.attachments.length !== 1
-          || !mediaId(params.attachments[0]?.media_id)))
+        || ("attachments" in params && (!validAttachments(params.attachments) || params.handoff))
         || (params.profile_ref && Object.keys(params).some((key) =>
           !["workspace", "input", "profile_ref", "attachments", "prompt_language"].includes(key)))) throw notSubmitted;
     return reservedWrite("start_turn", write);
@@ -1360,8 +1538,11 @@ async function handoffRead<T>(method: "read_shared_context" | "prepare_handoff" 
   try {
     return await readOnce<T>(method, { expected_instance: ack.instance_id, params: JSON.stringify(params) });
   } catch (error) {
-    const code = (error as Wire.BridgeError | null)?.code;
-    throw { code: code && (sharedErrors.has(code) || profileErrors.has(code)) ? code : "command_failed" } satisfies Wire.BridgeError;
+    const problem = error as Wire.BridgeError | null;
+    if (problem && (sharedErrors.has(problem.code) || profileErrors.has(problem.code))) {
+      throw { code: problem.code, ...failureField(problem) } satisfies Wire.BridgeError;
+    }
+    throw { code: "command_failed" } satisfies Wire.BridgeError;
   }
 }
 

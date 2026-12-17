@@ -1,24 +1,21 @@
 import { t, locale } from "./i18n";
 import { invalid } from "./first-setup";
 import { createMetadataRefresh, createOfficialCLICheck, metadataRefreshReceipts } from "./inspection-updates";
-import { canDiscover } from "./official-discovery";
 import { input } from "./provider-editor";
 import { readCatalog } from "./model-candidates";
 import { instanceChoice } from "./settings-choices";
 import { createProviderInspection, type ProviderInspectionOptions } from "./provider-inspection";
 import { element } from "./turn";
-import type { Capability, Negotiated, OfficialCLICheckReport } from "./types";
+import type { Capability, Negotiated } from "./types";
 
-type Target = Omit<ProviderInspectionOptions, "ack" | "current"> & { version?: (report?: OfficialCLICheckReport) => void };
-type Saved = Target & { expected_revision: string; official: boolean };
+type Target = Omit<ProviderInspectionOptions, "ack" | "current">;
+type Saved = Target & { expected_revision: string };
 
-export function createSettingsInspections(overview: HTMLElement, directory: HTMLFieldSetElement) {
+export function createSettingsInspections() {
   const root = element("div", "", "settings-inspections");
-  const hint = element("p", "", "setup-hint");
-  directory.querySelector("legend")!.after(hint);
   // An unresolved refresh can arrive after its controls have been removed.
   document.getElementById("setup-form")!.before(metadataRefreshReceipts);
-  overview.before(root);
+  document.getElementById("provider-models")!.after(root);
   const targets = element("div", "", "inspection-targets");
   const clearTarget: (() => void)[] = [];
   let clearRefresh: (() => void) | undefined;
@@ -37,7 +34,6 @@ export function createSettingsInspections(overview: HTMLElement, directory: HTML
     invalidate();
     clearRefresh = undefined;
     root.replaceChildren();
-    hint.hidden = true;
   }
 
   function show(ack: Negotiated, current: () => boolean, saved?: Saved) {
@@ -77,30 +73,25 @@ export function createSettingsInspections(overview: HTMLElement, directory: HTML
       if (target.provider?.acp_profile === "local-command") return;
       if (target.provider) {
         const panel = createProviderInspection({ ack, current, ...target });
-        targets.append(panel.element);
+        const details = element("details");
+        details.hidden = panel.element.hidden;
+        details.open = !!document.querySelector("#settings-editor > .provider-fields[hidden]");
+        details.append(element("summary", target.provider.driver ? t("本机诊断", "Local diagnostics") : actions), panel.element);
+        targets.append(details);
         clearTarget.push(panel.dispose);
       } else if (checks) clearTarget.push(fold(targets, actions, options => createProviderInspection({ ...options, ...target })));
-      if (cli && (!saved || saved.official)) {
+      if (cli && !saved) {
         clearTarget.push(fold(targets, t("官方 CLI 版本", "Official CLI version"), options => createOfficialCLICheck({ ...options, ...target })));
       }
     }
 
-    if (checks || cli || saved?.provider || canDiscover(ack)) {
+    if (checks || cli || saved?.provider) {
       const items: string[] = [];
       if (probe) items.push(t("检查实例", "check the instance"));
       if (discover) items.push(t("发现 HTTP 模型", "discover HTTP models"));
       if (cli) items.push(t("查看官方 CLI 版本", "view the official CLI version"));
       const names = new Intl.ListFormat(locale).format(items);
       if (has("config_manage")) {
-        hint.textContent = [
-          items.length > 0 && (locale === "zh-CN" ? `打开已保存的实例后，可${names}。` : `Open a saved instance to ${names}.`),
-          discover && t("打开已配置凭据的预置 HTTP 实例时，将自动查询该账号的模型列表。",
-            "Opening a preset HTTP instance with credentials automatically queries its account’s model list."),
-          canDiscover(ack) && t("打开支持查询的内置本机程序时会获取模型，可能联网。",
-            "Opening supported built-in local connections retrieves models and may use the network."),
-          has("acp_local_command") && t("其他 ACP 程序仅在你手动检查时启动。", "Other ACP programs start only on explicit checks here."),
-        ].filter(Boolean).join(t("", " "));
-        hint.hidden = false;
         if (saved) select(saved);
       } else {
         const row = element("div", "", "line");
@@ -145,7 +136,7 @@ export function createSettingsInspections(overview: HTMLElement, directory: HTML
       }
       root.append(targets);
     }
-    if (has("model_metadata_refresh")) clearRefresh = fold(root, t("公共模型限额", "Public model limits"), createMetadataRefresh);
+    if (!saved && has("model_metadata_refresh")) clearRefresh = fold(root, t("公共模型限额", "Public model limits"), createMetadataRefresh);
   }
 
   return { show, invalidate, dispose };

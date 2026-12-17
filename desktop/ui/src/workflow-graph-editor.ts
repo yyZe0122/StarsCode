@@ -136,7 +136,7 @@ export function createWorkflowGraphEditor(draft: WorkflowDraft, session: ThreadS
     else edges.active?.cancel();
   }
   fields.onkeydown = event => {
-    if (event.isComposing || event.key !== "Escape" || !edges.active && !quick.active || !available()) return;
+    if (event.isComposing || event.defaultPrevented || (event.target as Element).closest(".workflow-edit-confirm, :popover-open") || event.key !== "Escape" || !edges.active && !quick.active || !available()) return;
     event.preventDefault();
     event.stopPropagation();
     if (quick.active) quick.cancel(true);

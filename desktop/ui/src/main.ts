@@ -1,5 +1,8 @@
 import { t, locale, localizePage } from "./i18n";
+import { failureSlot } from "./failure";
 import { showAgent, statusNames } from "./agent-mark";
+import { createCommandPalette } from "./command-palette";
+import { iconButton, starIcon } from "./star-icons";
 import { createComposer } from "./composer";
 import { createControlCenter } from "./control-center";
 import { createInspector } from "./inspector";
@@ -17,6 +20,7 @@ import { createWorkflowControls } from "./workflow-controls";
 import { createWorkflowProgress } from "./workflow-progress";
 import { createWorkflowStart } from "./workflow-start";
 import { createWorkbench } from "./workbench";
+import { createWorkspaceStatus } from "./workspace-status";
 import { createWorkspacePicker } from "./workspace-picker";
 
 localizePage();
@@ -33,6 +37,9 @@ const names: Record<Capability, string> = {
   agent_profiles_read: t("读取恒星与行星模板", "Read star and planet profiles"),
   agent_profiles_use: t("恒星与行星预检、恒星选用", "Check profiles and choose a star"),
   profile_usage: t("本机所有项目的角色用量", "Local role usage across all projects"),
+  model_usage: t("本机分模型用量与缓存统计", "Local model usage and cache statistics"),
+  official_quota_read: t("查询已授权实例的官方配额", "Read official quotas for authorized instances"),
+  workspace_git_summary: t("只读查看项目与子仓 Git 摘要", "Read project and subrepository Git summaries"),
   list_workflow_runs: t("当前项目的群星执行概览", "Workflow runs for the current project"),
   profile_model_candidates: t("恒星与行星首选、备用模型、推理强度与切换记录",
     "Primary and backup models, reasoning effort and model switches for stars and planets"),
@@ -52,6 +59,9 @@ const names: Record<Capability, string> = {
   preset_models_discover: t("预置提供方模型发现", "Discover models from preset providers"),
   model_metadata_refresh: t("公共模型限额刷新", "Refresh public model limits"),
   official_cli_check: t("官方 CLI 版本检查", "Check official CLI versions"),
+  official_account_read: t("只读查询官方账户", "Read official account status"),
+  official_cli_update_preview: t("预览官方 CLI 更新", "Preview official CLI updates"),
+  official_cli_update_apply: t("执行已确认的官方 CLI 更新", "Apply confirmed official CLI updates"),
   acp_local_command: t("配置本机 ACP 程序", "Configure local ACP programs"),
   acp_inspect: t("手动检查已保存的 ACP 程序", "Inspect saved ACP programs on request"),
   official_local_auth: t("官方程序本机登录", "Use local sign-in for official programs"),
@@ -66,6 +76,8 @@ const names: Record<Capability, string> = {
   latest_root: t("最近根线程", "Most recent root thread"),
   list_roots: t("根线程列表", "List root threads"),
   media_attachments: t("上传图片、查询归属和发送附件", "Upload images, check ownership and send attachments"),
+  media_image_chunked: t("与 media_attachments 同时授权后可分块上传单张最大 10 MiB 的图片",
+    "With media_attachments, upload images up to 10 MiB each in chunks"),
   media_video_input: t("与 media_attachments 同时授权后支持短视频输入、种子和追问",
     "With media_attachments, use short videos for input, seeds and follow-ups"),
   media_output: t("图片生成与群星系统行星绘图", "Generate images in chat and through workflow planets"),
@@ -101,7 +113,6 @@ const session = new ThreadSession(render, (tree) => {
   starts.forgetTree(tree);
   interactions.forgetTree(tree);
   workbench.removed();
-  if (session.selectedTree === tree && treeInput.value.trim() === tree) treeInput.value = "";
 });
 const updateLists = createNavigation(session, openWorkspace, openTree);
 const updateSessionActions = createSessionActions(session);
@@ -110,38 +121,77 @@ const updateTaskCancel = createTaskCancel(session);
 const media = new MediaViewer(session);
 const starts = createWorkflowStart(session, openTree, path => openWorkspace(path, true));
 const composer = createComposer(session, starts.records, media.records);
-const output = new RootOutput(session, media, composer.pinHistory);
 const inspector = createInspector(session, taskHistory.leave);
+const output = new RootOutput(session, media, composer, inspector);
 const interactions = createInteractions(session, media, inspector);
+const workspaceStatus = createWorkspaceStatus(session, inspector, () => workbench.quotas());
 const workbench = createWorkbench(session, composer.watchProfile, starts, inspectRun, () => {
   setNavigation(true);
   editPath(true);
-}, inspector.hideDiff);
+}, () => {
+  inspector.hide(false);
+  composer.leaveView();
+}, workspaceStatus.snapshot);
 const updateControlCenter = createControlCenter(session, composer, workbench.manageProfiles);
 const workspace = element<HTMLInputElement>("workspace");
-const treeInput = element<HTMLInputElement>("tree-input");
 const workspaceForm = element<HTMLFormElement>("workspace-form");
 const openPath = element<HTMLButtonElement>("open-path");
 const picker = element<HTMLButtonElement>("workspace-picker");
 const emptyPicker = element<HTMLButtonElement>("empty-picker");
 const pickerError = element("workspace-picker-error");
-const treeForm = element<HTMLFormElement>("tree-form");
 const newThread = element<HTMLButtonElement>("new-thread");
 const retry = element<HTMLButtonElement>("retry");
 const empty = element("empty");
 const navigation = element("navigation");
-const project = element<HTMLButtonElement>("project");
-const byId = element<HTMLDetailsElement>("by-id");
 const emptyAction = element<HTMLButtonElement>("empty-action");
 const narrow = matchMedia("(max-width: 42rem)");
 const inspect = element<HTMLButtonElement>("inspect");
-const progress = createWorkflowProgress(session, createWorkflowControls(session), interactions, workbench.follow);
+const progress = createWorkflowProgress(session, createWorkflowControls(session), interactions, workbench.follow, inspector);
 const draft = element<HTMLTextAreaElement>("draft");
 let connection: ConnectionState | undefined;
-let manualWorkspace = "";
 let previous: RootView | null = null;
 let caughtUp = false;
 let previousAgent = session.currentAgent;
+let panelGeneration = session.generation;
+
+const activityPanel = element("activity-panel");
+const connectionFailure = failureSlot("reconnect");
+element("problem").after(connectionFailure.host);
+const activityTrigger = element<HTMLButtonElement>("activity-trigger");
+activityTrigger.append(starIcon("bell"));
+element("inspect-workflow").append(starIcon("planet"));
+iconButton(inspect, "workflow", t("当前轮任务树", "Current task tree"));
+iconButton(element("inspect-diff"), "diff", t("项目改动 · 只读", "Project changes · Read only"));
+iconButton(retry, "refresh", t("重新连接", "Reconnect"));
+element("open-diagnostics").onclick = () => updateControlCenter.show(element("settings-diagnostics"));
+createCommandPalette(session, workbench, updateControlCenter, composer, output, workspaceStatus, {
+  openWorkspace, openTree, newConversation,
+  openProject() { setNavigation(true); editPath(true); },
+  currentProject() { setNavigation(true); updateLists.expand(); element("project-toggle").focus(); },
+});
+const main = document.querySelector("main")!;
+const allClear = activityPanel.querySelector<HTMLElement>(".all-clear")!;
+
+// Receipts and bridge errors can arrive independently of a tree render.
+function updateActivity() {
+  const agent = main.dataset.panel === "agent";
+  const problem = activityPanel.querySelector("#problem:not([hidden]), #workspace-picker-error:not([hidden])");
+  const receipt = activityPanel.querySelector(".project-records button:not([hidden])")
+    || agent && activityPanel.querySelector(".session-receipt:not([hidden]), #interaction-receipts > :not([hidden])");
+  const notice = agent && activityPanel.querySelector("#notice:not([hidden]), #history-status:not(:empty)");
+  const label = problem ? t("告警", "Alerts") : receipt ? t("回执", "Receipts")
+    : notice ? t("提示", "Notices") : t("动态", "Updates");
+  activityTrigger.title = t("通知与回执 · ", "Notifications and receipts · ") + label;
+  activityTrigger.setAttribute("aria-label", activityTrigger.title);
+  const populated = !!(problem || receipt || notice);
+  activityTrigger.classList.toggle("info-dot", populated);
+  activityTrigger.classList.toggle("alert-dot", !!problem);
+  if (allClear.hidden !== populated) allClear.hidden = populated;
+}
+const activityObserver = new MutationObserver(updateActivity);
+activityObserver.observe(activityPanel, { subtree: true, childList: true, attributeFilter: ["hidden"] });
+activityObserver.observe(main, { attributeFilter: ["data-panel"] });
+updateActivity();
 
 function setNavigation(open: boolean) {
   navigation.hidden = !open;
@@ -155,15 +205,16 @@ function collapseNavigation() {
 
 function editPath(edit: boolean) {
   pickerError.hidden = true;
-  workspaceForm.hidden = !edit;
-  project.setAttribute("aria-expanded", String(edit));
-  if (edit) workspace.focus();
+  if (edit) {
+    if (!workspaceForm.matches(":popover-open")) workspaceForm.showPopover();
+    workspace.focus();
+  } else if (workspaceForm.matches(":popover-open")) workspaceForm.hidePopover();
 }
 
 function focusDraft() {
   if (narrow.matches) setNavigation(false);
   if (!session.workflowTree) draft.focus();
-  else if (!starts.records.hidden) starts.records.focus();
+  else if (!starts.records.hidden) activityTrigger.focus();
   else {
     const title = element("title");
     title.tabIndex = -1;
@@ -182,7 +233,6 @@ function openWorkspace(path: string, fromWorkflow = false) {
     return;
   }
   editPath(false);
-  treeInput.value = "";
   if (!fromWorkflow) focusDraft();
 }
 
@@ -217,11 +267,11 @@ const connectionHints = new Map([
   ["closed", t("连接已关闭。", "Connection closed.")],
 ]);
 
-function describeError({ code, detail, supported_major, request_id }: BridgeError) {
+function describeError({ code, detail, supported_major, request_id, failure }: BridgeError) {
   const hint = supported_major === undefined
     ? connectionHints.get(code) ?? t("无法连接本机 Core。", "Can’t connect to the local Core.")
     : locale === "zh-CN" ? `Core 支持的 IPC 主版本为 ${supported_major}。` : `Core supports IPC major version ${supported_major}.`;
-  return [hint, code, detail, request_id].filter(Boolean).join("\n");
+  return [hint, code, failure ? undefined : detail, request_id].filter(Boolean).join("\n");
 }
 
 function renderConnection(state: ConnectionState) {
@@ -230,9 +280,12 @@ function renderConnection(state: ConnectionState) {
   const status = element("status");
   status.dataset.state = state.status;
   status.textContent = labels[state.status];
+  element("connection").title = labels[state.status] + " · " + t("本机 Core 握手详情", "Local Core handshake details");
+  element("connection").setAttribute("aria-label", element("connection").title);
   element<HTMLButtonElement>("connection").disabled = state.status !== "connected";
   retry.hidden = state.status !== "disconnected";
   const error = state.status === "disconnected" && state.error;
+  connectionFailure.show(error ? error.failure : undefined);
   message("problem", error ? describeError(error) : state.status === "disconnected" ? t("已断开与本机 Core 的连接。", "Disconnected from the local Core.") : "");
   if (state.status !== "connected") {
     const details = element("details");
@@ -254,26 +307,12 @@ function renderConnection(state: ConnectionState) {
 function renderNavigation() {
   const { connection, workspace, selectedTree } = session;
   const ready = connection.status === "connected" && !!workspace;
-  const canList = session.hasIndex || session.hasRecent;
-  const current = element("current-workspace");
   const name = projectName(workspace);
-  current.textContent = name;
-  project.title = workspace;
-  project.hidden = !workspace;
-  project.setAttribute("aria-label", (locale === "zh-CN"
-    ? `切换工作区，当前为 ${workspace}`
-    : `Switch workspace. Current workspace is ${workspace}`));
   const entry = session.sessions?.items.get(selectedTree);
   const title = !selectedTree ? t("新对话", "New conversation") : entry && "title" in entry ? entry.title : shortId(selectedTree);
   element("title").textContent = workspace ? `${title} / ${name}` : t("工作区", "Workspace");
   element("title").title = [workspace, selectedTree && title, selectedTree].filter(Boolean).join("\n");
-  treeForm.querySelector("button")!.disabled = !ready;
-  newThread.hidden = !workspace;
-  newThread.setAttribute("aria-current", String(!!workspace && !selectedTree));
-  byId.hidden = !workspace;
-  if (ready && !canList && manualWorkspace !== workspace) byId.open = true;
-  manualWorkspace = ready && !canList ? workspace : "";
-
+  newThread.disabled = !ready;
   updateLists.render();
 }
 
@@ -307,7 +346,7 @@ function renderEmpty() {
     emptyAction.onclick = () => {
       setNavigation(true);
       workbench.agent();
-      workspace.focus();
+      editPath(true);
       if (workspace.value.trim() && session.connection.status === "connected") workspaceForm.requestSubmit();
     };
   }
@@ -326,7 +365,7 @@ function renderThread(root: RootView) {
   const label = (session.caughtUp ? "" : t("上次 · ", "Last · ")) + statusNames[latest];
   if (state.textContent !== label) {
     state.dataset.state = latest;
-    state.textContent = label;
+    state.textContent = state.title = label;
   }
   showAgent(element("active-agent"), session.currentAgent);
   if (root.selection !== previous?.selection || root.effort !== previous?.effort || root.effort_locked !== previous?.effort_locked) {
@@ -353,6 +392,11 @@ function renderThread(root: RootView) {
 
 function render(event?: TreeEvent) {
   const { root } = session;
+  if (panelGeneration !== session.generation) output.rememberPosition();
+  if (panelGeneration !== session.generation || connection !== session.connection) {
+    panelGeneration = session.generation;
+    main.querySelectorAll<HTMLElement>(".status-panel:popover-open").forEach(panel => panel.hidePopover());
+  }
   const live = !!event && caughtUp && session.caughtUp;
   caughtUp = session.caughtUp;
   // A calibration can update the tree or expire a form even on a delta.
@@ -384,7 +428,6 @@ function render(event?: TreeEvent) {
     const selected = !!session.selectedTree;
     empty.hidden = !!root;
     element("thread").hidden = !selected;
-    element("history-actions").hidden = element("history-search").hidden = !root;
     if (!root) {
       if (selected && empty.parentElement !== element("output-scroll")) element("transcript").before(empty);
       if (!selected && empty.parentElement !== element("compose-stage")) element("compose-stage").prepend(empty);
@@ -402,18 +445,29 @@ function render(event?: TreeEvent) {
   interactions.update(live && event?.type === "interaction.requested");
   progress.update();
   workbench.update(event?.type === "run.finished");
+  inspect.classList.toggle("alert-dot", !!root?.pending.length || !!root?.tree_state.some(node => node.state === "failed"));
+  inspect.classList.toggle("info-dot", root?.state === "running");
+  workspaceStatus.update(event?.type === "run.finished");
   media.update();
   previous = root;
   previousAgent = session.currentAgent;
 }
 
+// Native dialogs restore their opener unless it expired or belonged to a
+// popover which was closed by showModal().
+document.addEventListener("close", event => {
+  if (!(event.target instanceof HTMLDialogElement) || document.activeElement !== document.body) return;
+  const parent = document.querySelector<HTMLDialogElement>("dialog:modal");
+  (parent ?? activityTrigger).focus({ preventScroll: true });
+}, true);
+
 // A held key must not accept a confirmation that just replaced its trigger.
-const cards = element("conversation-cards");
-cards.addEventListener("keydown", event => {
+document.addEventListener("keydown", event => {
+  if (event.key === "Escape" && (event.repeat || event.isComposing || event.keyCode === 229)) event.preventDefault();
   if (event.repeat && event.key === "Enter" && event.target instanceof HTMLButtonElement) event.preventDefault();
 }, true);
-cards.addEventListener("click", event => {
-  if (event.detail > 1 && (event.target as Element).closest("button")) {
+document.addEventListener("click", event => {
+  if (event.detail > 1 && (event.target as Element).closest(":is(#pending-view, #turn-tools, #drawer, dialog, .status-panel) button")) {
     event.preventDefault();
     event.stopPropagation();
   }
@@ -428,30 +482,26 @@ workspace.oninput = () => {
   pickerError.hidden = true;
   if (!session.workspace) showOpenAction();
 };
-treeForm.onsubmit = (event) => {
-  event.preventDefault();
-  openTree(treeInput.value);
+workspaceForm.onbeforetoggle = event => {
+  if (event.newState === "open") pickerError.hidden = true;
 };
-project.onclick = () => editPath(workspaceForm.hidden);
 element("expand").onclick = () => {
   setNavigation(true);
   workbench.focus();
 };
 element("collapse").onclick = collapseNavigation;
 navigation.onkeydown = (event) => {
-  if (event.key !== "Escape" || event.isComposing) return;
-  if (workspaceForm.contains(event.target as Node) && session.workspace) {
-    editPath(false);
-    project.focus();
-  } else if (byId.open && byId.contains(event.target as Node)) {
-    byId.open = false;
-    byId.querySelector("summary")!.focus();
-  } else collapseNavigation();
+  if (event.key !== "Escape" || event.defaultPrevented || event.isComposing
+    || (event.target as Element).closest("dialog, :popover-open")) return;
+  collapseNavigation();
 };
 retry.onclick = () => void session.connect();
-newThread.onclick = () => {
+function newConversation() {
+  if (newThread.disabled) return;
+  updateLists.expand();
   if (session.selectedTree) session.newThread();
   focusDraft();
-};
+}
+newThread.onclick = newConversation;
 window.addEventListener("pagehide", () => session.close());
 void session.connect();

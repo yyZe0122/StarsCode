@@ -8,18 +8,55 @@
   margin: auto;
   padding: 0;
   border: 1px solid var(--line);
-  border-radius: 1.125rem;
+  border-radius: var(--radius-overlay);
   background: var(--surface);
   color: inherit;
-  box-shadow: 0 24px 88px #09081d38, 0 2px 12px #10152718;
+  box-shadow: var(--shadow-overlay);
   overflow: hidden;
+}
+#settings-panel {
+  width: 100vw;
+  height: 100dvh;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
 }
 #settings-panel[open] {
   display: grid;
-  grid-template-columns: clamp(10.25rem, 19%, 13.5rem) minmax(0, 1fr);
-  grid-template-rows: minmax(0, 1fr);
+  grid-template: auto minmax(0, 1fr) / clamp(10.75rem, 17%, 13.5rem) minmax(0, 1fr);
 }
-#settings-panel::backdrop, #catalog::backdrop { background: #10101e55; backdrop-filter: blur(3px); }
+#settings-bar {
+  grid-column: 1 / -1;
+  min-width: 0;
+  padding: 0.5rem 1rem;
+  border-bottom: 1px solid var(--line);
+  gap: 1rem;
+}
+#settings-bar #settings-close { padding-inline: 0.5rem; }
+#settings-save-status {
+  flex: none;
+  margin-left: auto;
+  border-radius: 2rem;
+  padding: 0.25rem 0.75rem;
+  color: var(--ok);
+  background: color-mix(in srgb, currentColor 8%, var(--raised));
+  font-size: 0.75rem;
+  font-weight: 500;
+}
+#settings-save-status[data-state="saving"] { color: var(--accent); }
+#settings-save-status[data-state="draft"] { color: var(--warn); }
+#settings-save-status[data-state="error"] { color: var(--error); }
+#settings-panel:has(#providers-tools:not([hidden])) #settings-title {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+#settings-panel :is(input, select, textarea)[aria-invalid="true"] { border-color: var(--error); }
+#settings-panel .field-error { color: var(--error); grid-column: 1 / -1; font-weight: 400; }
+#settings-editor :is(input, select, textarea):invalid { outline: 1px solid var(--error); }
+#settings-panel::backdrop, #catalog::backdrop { background: var(--scrim); backdrop-filter: blur(3px); }
 #settings-home {
   padding: 1.125rem 0.75rem;
   overflow: auto;
@@ -28,7 +65,7 @@
   background: var(--side);
   border-right: 1px solid var(--line);
 }
-#settings-home strong { display: block; margin: 0 0.625rem; font-size: 1rem; font-weight: 600; }
+#settings-home h3:first-child { margin-top: 0.25rem; }
 #settings-home h3 {
   margin: 1.25rem 0.625rem 0.375rem;
   color: var(--muted);
@@ -61,13 +98,14 @@
   min-width: 0;
   display: grid;
   grid-template-columns: minmax(0, 1fr);
-  grid-template-rows: auto minmax(0, 1fr) auto;
+  grid-template-rows: minmax(0, 1fr) auto;
+  min-height: 0;
   container: settings / inline-size;
 }
 #settings-content > * { min-width: 0; min-height: 0; }
-#settings-content > header, #settings-actions { padding: 0.875rem var(--pad); flex-wrap: wrap; }
-#settings-content > header { padding-right: 0.875rem; border-bottom: 1px solid var(--line); flex-wrap: nowrap; }
-#settings-title { min-width: 0; font-size: 1.125rem; margin-right: auto; letter-spacing: -0.015em; }
+#settings-actions { padding: 0.5rem var(--pad); flex-wrap: wrap; max-height: 30vh; overflow: auto; }
+#settings-actions:has(#settings-save[hidden]):has(#settings-back[hidden]):has(#settings-refresh[hidden]) { display: none; }
+#settings-title { min-width: 0; font-size: 1rem; font-weight: 600; }
 #prompts-page { overflow: auto; }
 .settings-page {
   padding: var(--pad);
@@ -99,14 +137,14 @@
 #catalog-title { font-size: 1.0625rem; }
 #catalog-close { color: var(--muted); }
 /* The active editor replaces its directory inside the catalog. */
-#catalog :is(#profiles-panel, #workflows-panel, dialog):has(> dialog[open]) {
+#catalog :is(#profiles-panel, #workflows-panel, dialog):has(> dialog[open]:not(:modal)) {
   display: grid;
   grid-template: minmax(0, 1fr) / minmax(0, 1fr);
 }
-#catalog :is(#profiles-panel, #workflows-panel, dialog):has(> dialog[open]) > :not(dialog) {
+#catalog :is(#profiles-panel, #workflows-panel, dialog):has(> dialog[open]:not(:modal)) > :not(dialog) {
   display: none;
 }
-#catalog dialog[open] {
+#catalog dialog[open]:not(:modal) {
   position: static;
   grid-area: 1 / 1;
   width: 100%;
@@ -129,32 +167,31 @@
 #catalog .workflow-management > header .line { max-height: 22vh; overflow: auto; }
 #catalog .workflow-management > header > div:first-child { min-width: min(100%, 8rem); }
 @media (max-height: 40rem), (max-width: 55rem) {
-  #settings-panel, #catalog { width: calc(100vw - 1.5rem); height: calc(100vh - 1.5rem); }
+  #catalog { width: calc(100vw - 1.5rem); height: calc(100vh - 1.5rem); }
   #settings-content { --pad: 1rem; }
-  #settings-content > header, #settings-actions { padding-block: 0.5rem; }
   #settings-home { padding: 0.625rem 0.5rem; }
   #settings-home h3 { margin-block: 0.75rem 0.25rem; }
   #settings-home button { min-height: 2.125rem; padding-block: 0.3125rem; }
 }
-@media (max-width: 55rem) {
-  #settings-panel[open] { grid-template-columns: 9rem minmax(0, 1fr); }
-  #settings-home button { font-size: 0.8125rem; padding-inline: 0.375rem; gap: 0.4375rem; }
-}
-@media (max-width: 37rem) {
-  #settings-panel[open] { grid-template-columns: min(7rem, 32vw) minmax(0, 1fr); }
-  #settings-home svg { display: none; }
+@media (max-width: 64rem) {
+  #settings-panel[open] { grid-template-columns: 3.75rem minmax(0, 1fr); }
+  #settings-home { padding-inline: 0.5rem; }
+  #settings-home button { justify-content: center; min-height: 2.5rem; }
+  #settings-home button span, #settings-home h3, #settings-provider-state {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+  #settings-home h3 + button:not(:first-of-type) { margin-top: 1rem; }
   #settings-content { --pad: 0.75rem; }
 }
 #settings-save { padding-inline: 1rem; }
-#settings-save.deleting { color: var(--error); border-color: currentColor; background: var(--surface); }
-#settings-save.deleting:enabled:hover { background: var(--hover); }
-#settings-body {
-  overflow: auto;
-  overscroll-behavior: contain;
-  padding: 1.125rem var(--pad) 1.5rem;
-  scrollbar-width: thin;
-  font-size: 0.8125rem;
-}
+#settings-panel.confirm-deletion #settings-content { grid-column: 1 / -1; width: min(42rem, 100%); margin-inline: auto; }
+#settings-panel.confirm-deletion #settings-home { display: none; }
+.credential-confirm .model-actions { margin-top: 0.875rem; justify-content: end; }
+#settings-body { font-size: 0.8125rem; }
 #settings-body :focus-visible { scroll-margin-block: 0.625rem; }
 #settings-body:focus-visible { outline-offset: -2px; }
 #setup-form:not([hidden]) ~ .settings-inspections:not(:empty),
@@ -167,9 +204,9 @@
 }
 #settings-result { color: var(--ok); }
 #settings-status, .setup-hint, #setup-first-turn { color: var(--muted); }
-#settings-body .warning, #settings-diagnostic { color: var(--warn); background: var(--note); }
+#settings-body :not(button).warning, #settings-diagnostic { color: var(--warn); background: var(--note); }
 #settings-result:not([hidden]) + #settings-status { margin-top: 0.625rem; }
-#settings-diagnostic, #settings-body > [role="status"]:has(p:not([hidden])),
+#settings-diagnostic, #provider-detail > [role="status"]:has(p:not([hidden])),
 .metadata-refresh-receipts:not(:empty) { margin-bottom: 0.75rem; }
 #settings-overview {
   display: grid;
@@ -191,7 +228,6 @@
 #settings-bindings { margin-top: 1rem; }
 #settings-bindings h3 { flex: none; font-size: 0.875rem; }
 #binding-main { min-width: 0; white-space: pre-wrap; }
-#settings-edit-bindings { margin-left: auto; color: var(--accent); }
 #settings-body details { margin-top: 0.875rem; }
 #settings-body summary { width: fit-content; }
 #settings-bindings details { margin-top: 0.375rem; }
@@ -216,7 +252,6 @@
   background: var(--side);
 }
 .settings-inspections .provider-inspection ul { background: var(--surface); }
-#settings-directory legend + .setup-hint { margin: 0 0 0.5rem; }
 .settings-conflict { width: min(24rem, 90vw); padding: 1rem; font-size: 0.875rem; }
 .settings-conflict .model-actions { margin-top: 0.875rem; }
 #settings-home[inert] { opacity: 0.55; }
@@ -273,9 +308,6 @@
 #settings-bindings > .line { flex-wrap: wrap; }
 #settings-body #settings-bindings { border: 0; border-radius: 0.625rem; background: var(--side); padding: 0.875rem 1rem; }
 #binding-main { color: var(--accent); font-weight: 600; }
-#settings-directory .directory-entry { display: flex; gap: 0.25rem; align-items: center; }
-#settings-directory .directory-entry .directory-model { flex: 1; min-width: 0; display: grid; justify-items: start; text-align: left; }
-#settings-directory .directory-entry .default-model { color: var(--accent); font-size: 0.75rem; }
 @container settings (max-width: 35rem) {
   .source-list, #settings-body .setup-row, #settings-overview { grid-template-columns: minmax(0, 1fr); }
   #catalog .workflow-role-picker[open] {
@@ -325,55 +357,6 @@
 .setup-hint { margin-top: 0.3125rem; }
 #setup-first-turn { margin-top: 0.875rem; }
 
-#settings-body #settings-directory, #settings-overview:not([hidden]) + #settings-editor {
-  border-top: 1px solid var(--line);
-  margin-top: 1rem;
-  padding-top: 0.75rem;
-}
-#settings-body #settings-directory legend { padding-right: 0.75rem; }
-#settings-directory ul {
-  max-height: 40vh;
-  overflow: auto;
-  scrollbar-width: thin;
-  margin-top: 0.5rem;
-  padding: 0.25rem;
-  border-radius: 0.625rem;
-  background: var(--side);
-}
-#settings-directory ul:empty { display: none; }
-#settings-directory li { padding-block: 0.125rem; }
-#settings-directory li > button {
-  width: 100%;
-  display: grid;
-  grid-template-columns: auto minmax(0, 1fr) fit-content(52%);
-  column-gap: 0.5rem;
-  justify-items: start;
-  text-align: left;
-  padding-inline: 0.5rem;
-  font-weight: 600;
-}
-#settings-directory li button:disabled { opacity: 1; }
-#settings-directory li + li { border-top: 1px solid var(--line); }
-#settings-directory li .directory-model {
-  padding-left: 1.5rem;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 32%);
-  font-weight: 400;
-}
-@container settings (max-width: 32rem) {
-  #settings-directory li > button:lang(en),
-  #settings-directory li .directory-model:lang(en) { grid-template-columns: minmax(0, 1fr); }
-  #settings-directory .directory-model:lang(en) span { text-align: left; justify-self: start; }
-  #settings-directory .directory-entry:lang(en) { flex-wrap: wrap; }
-  #settings-directory .directory-entry:lang(en) .directory-model { flex-basis: 12rem; }
-}
-@container settings (max-width: 22rem) {
-  #settings-directory .directory-entry { flex-direction: column; align-items: stretch; }
-  #settings-directory .directory-entry .directory-model:lang(en) { flex-basis: auto; }
-  #settings-directory .directory-entry .default-model { align-self: end; }
-}
-#settings-directory .directory-model span { text-align: right; justify-self: end; unicode-bidi: plaintext; }
-#settings-directory li span, #settings-directory ul + .line { color: var(--muted); font-weight: 400; }
-#settings-directory ul + .line { justify-content: end; }
 #settings-directory bdi, .provider-fields bdi { white-space: pre-wrap; }
 .official-models {
   margin-top: 0.75rem;
@@ -478,9 +461,9 @@
   .acp-argument button { justify-self: end; }
 }
 .provider-fields label .setup-hint { margin: 0; font-weight: 400; }
-.provider-fields .warning { padding: 0.625rem 0.75rem; border-radius: 0.625rem; }
-.provider-fields .delete-check, .settings-remove { color: var(--error); }
-.settings-remove { margin-top: 1.25rem; }
+.provider-fields :not(button).warning { padding: 0.625rem 0.75rem; border-radius: 0.625rem; }
+.provider-fields .delete-check { color: var(--error); }
+#settings-editor > button.danger-outline { margin-top: 1.25rem; }
 @media (min-width: 35rem) {
   .provider-fields .setup-row:has(> label:nth-child(3)) { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 }
@@ -489,7 +472,7 @@
   color: var(--accent);
 }
 .credential-fields .line { flex-wrap: wrap; margin-block: 0.75rem; }
-.credential-fields .warning { margin-top: 0.625rem; }
+.credential-fields :not(button).warning { margin-top: 0.625rem; }
 .credential-fields input[type=password]::-ms-reveal { display: none; }
 .provider-reference { margin-top: 0.875rem; padding-top: 0.625rem; border-top: 1px solid var(--line); }
 .provider-reference label { margin-top: 0.5rem; }
@@ -510,6 +493,6 @@
   #settings-actions { gap: 0.375rem; padding-inline: 0.875rem; }
 }
 @media (max-height: 38rem) {
-  #settings-body { padding-block: 0.75rem; }
+  #provider-detail { padding-block: 0.75rem; }
   #setup-form, #setup-form label, #setup-form details, .provider-fields label { margin-top: 0.625rem; }
 }

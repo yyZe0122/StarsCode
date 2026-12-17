@@ -1,5 +1,6 @@
 import { t, locale } from "./i18n";
 import { candidateNotice } from "./candidate-notice";
+import { failureCapsule } from "./failure";
 import { modelFallbackNotice } from "./history";
 import { readText } from "./history-input";
 import { markGuidance, recordedSteer, steerText } from "./steer-card";
@@ -89,6 +90,13 @@ function eventRow(row: Exclude<TaskHistoryRecord, { input: HistoryInput } | { ch
     case "task_end": {
       const state = element("p", "", "state");
       showState(state, row.state, row.type === "task.state" && row.state === "failed");
+      if (row.state === "failed" && row.failure) {
+        const group = element("div");
+        const capsule = failureCapsule(row.failure);
+        capsule.querySelectorAll("button").forEach((button, i) => { button.dataset.link = "failure-" + row.seq + "-" + i; });
+        group.append(state, capsule);
+        return group;
+      }
       if (row.type === "task.state" && row.state === "failed" && row.reason) {
         const code = row.reason;
         const hint = code === "deadline_exceeded" ? t("启动超时", "Startup timed out")

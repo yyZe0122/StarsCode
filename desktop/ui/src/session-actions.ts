@@ -66,7 +66,7 @@ export function createSessionActions(session: ThreadSession) {
   const rename = element("button", t("重命名", "Rename"), "quiet");
   rename.setAttribute("aria-haspopup", "dialog");
   rename.autofocus = true;
-  const remove = element("button", t("永久删除…", "Delete permanently…"), "quiet danger");
+  const remove = element("button", t("永久删除…", "Delete permanently…"), "danger-outline");
   remove.setAttribute("aria-haspopup", "dialog");
   const reason = element("p");
   reason.setAttribute("role", "status");

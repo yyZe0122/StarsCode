@@ -1,4 +1,5 @@
 import { t, locale } from "./i18n";
+import { failureOf, failureSlot } from "./failure";
 import { createChoice, type ChoiceItem } from "./choice";
 import { loadChoices, type SavedSource } from "./settings-choices";
 import { preset_models_discover } from "./bridge";
@@ -24,6 +25,8 @@ export function setupModels(
   const title = form.querySelector<HTMLElement>("#setup-manual-title")!;
   const hint = form.querySelector<HTMLElement>("#setup-source")!;
   const status = form.querySelector<HTMLElement>("#setup-discovery")!;
+  const problem = failureSlot("diagnostics");
+  status.after(problem.host);
   const retry = form.querySelector<HTMLButtonElement>("#setup-retry")!;
   const cancel = form.querySelector<HTMLButtonElement>("#setup-cancel")!;
   let product: PresetId | OfficialProduct | undefined;
@@ -147,6 +150,7 @@ export function setupModels(
     attempted = false;
     retry.hidden = cancel.hidden = true;
     status.textContent = "";
+    problem.show();
     status.classList.remove("warning");
     password.setCustomValidity("");
   }
@@ -190,6 +194,7 @@ export function setupModels(
       return;
     }
     attempted = true;
+    problem.show();
     if (!ack.capabilities.includes("preset_models_discover")) {
       status.textContent = t("本次连接不支持保存前查询，可选离线建议。",
         "This connection can’t query before saving. Choose an offline suggestion.");
@@ -209,11 +214,13 @@ export function setupModels(
         params: { preset_id: preset, api_key: password.value, timeout_ms: 5000 } });
       if (!current()) return;
       status.textContent = t("远端账号 · ", "Remote account · ") + discoverySummary(report);
+      problem.show(report.failure);
       populate(report.ids);
     } catch (error) {
       if (!current()) return;
       status.classList.add("warning");
       status.textContent = inspectionProblem(error) + t("。可选离线建议。", ". You can choose an offline suggestion.");
+      problem.show(failureOf(error));
     } finally {
       if (current()) {
         pending = undefined;
@@ -240,14 +247,6 @@ export function setupModels(
     clear();
     password.setCustomValidity(t("请重新输入单行密钥。", "Reenter the key on a single line."));
     password.reportValidity();
-  };
-  password.onkeydown = event => {
-    if (event.key !== "Enter" || event.isComposing) return;
-    event.preventDefault();
-    if (!event.repeat && event.isTrusted) void discover();
-  };
-  password.onblur = event => {
-    if (event.isTrusted && event.relatedTarget === choices) void discover();
   };
   retry.onclick = event => {
     if (!event.isTrusted || event.detail > 1 || pending) return;

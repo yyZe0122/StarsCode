@@ -1,3 +1,5 @@
+import type { Failure } from "./types";
+
 export interface ModelMetadataRefreshParams {
   timeout_ms?: number;
 }
@@ -24,6 +26,61 @@ export interface OfficialCLICheckParams extends ProviderModelsDiscoverParams {
   check_upstream?: boolean;
 }
 
+export interface OfficialAccountReadParams {
+  provider_id: string;
+  expected_revision: string;
+  timeout_ms?: number;
+}
+
+export interface OfficialCLIUpdatePreviewParams {
+  provider_id?: string;
+  expected_revision: string;
+  timeout_ms?: number;
+}
+
+export interface OfficialCLIUpdateApplyParams {
+  plan_id: string;
+  expected_revision: string;
+  timeout_ms?: number;
+}
+
+type ManagementProduct = "codex" | "claude" | "antigravity" | "kimi-code" | "acp";
+
+export interface OfficialAccountReport extends InspectionSource {
+  product: ManagementProduct;
+  state: "ok" | "unknown" | "unsupported" | "signed_out";
+  auth_type: string;
+  plan: string;
+  masked_email?: string;
+  failure?: Failure;
+}
+
+export interface CLIUpdateItem {
+  installation_key: string;
+  provider_ids: string[];
+  product: ManagementProduct;
+  source: "npm" | "desktop" | "configured" | "path" | "unknown";
+  version: string;
+  sha256: LocalCLI["sha256"];
+  target_version: string;
+  state: "updatable" | "manual_only" | "up_to_date" | "unsupported" | "disabled"
+    | "updated" | "failed" | "skipped" | "cancelled" | "unverified";
+  reason: string;
+  guidance: "none" | "confirm_npm" | "official_installer" | "desktop_updater" | "review_settings" | "check_again" | "wait_until_idle";
+  after_version?: string;
+  after_sha256?: LocalCLI["sha256"];
+  failure?: Failure;
+}
+
+export interface OfficialCLIUpdateReport {
+  plan_id: string;
+  provider_id?: string;
+  saved_revision: string;
+  platform: string;
+  checked_at: string;
+  items: CLIUpdateItem[];
+}
+
 export type OfficialSetupProduct = "codex" | "antigravity";
 
 export interface OfficialSetupCheckParams {
@@ -39,6 +96,7 @@ export interface ACPInspectParams {
 }
 
 export interface ACPSelectOption {
+  type: "select" | "boolean" | "legacy";
   id: string;
   name: string;
   category?: string;
@@ -46,7 +104,36 @@ export interface ACPSelectOption {
   values: { value: string; name: string }[];
 }
 
+export interface ACPCapabilities {
+  load: boolean;
+  resume: boolean;
+  list: boolean;
+  close: boolean;
+  delete: boolean;
+  options: boolean;
+  title: boolean;
+  system_prompt: boolean;
+  override: boolean;
+  additional_directories: boolean;
+  image: boolean;
+  audio: boolean;
+  embedded_context: boolean;
+  http: boolean;
+  sse: boolean;
+  logout: boolean;
+}
+
+export interface ACPAuthMethod {
+  id: string;
+  name: string;
+  type: string;
+}
+
 export interface ACPInspectReport {
+  reason?: string;
+  capabilities?: ACPCapabilities;
+  auth_methods?: ACPAuthMethod[];
+  failure?: Failure;
   provider_id: string;
   expected_revision: string;
   state: "ok" | "failed";
@@ -85,6 +172,7 @@ export interface OfficialModel {
 }
 
 export interface OfficialModelsDiscoverReport {
+  failure?: Failure;
   product: OfficialModelsProduct;
   checked_at: string;
   provider_id?: string;
@@ -121,7 +209,7 @@ export interface InspectionSource {
   checked_at: string;
 }
 
-export type ProbeObservation = { reason?: InspectionReason } & (
+export type ProbeObservation = { reason?: InspectionReason; failure?: Failure } & (
   | { state: "ok" | "failed"; checked_at: string }
   | { state: "unknown" | "unsupported"; checked_at: string | null }
 );
@@ -133,7 +221,7 @@ export interface ProviderProbeReport extends InspectionSource {
   auth: ProbeObservation;
 }
 
-type DiscoveryReport = { reason?: InspectionReason } & (
+type DiscoveryReport = { reason?: InspectionReason; failure?: Failure } & (
   | { state: "complete" | "truncated"; ids: string[] }
   | { state: "unsupported"; ids: [] }
 );
@@ -158,6 +246,7 @@ export type UpstreamCLI = { reason?: InspectionReason } & (
 );
 
 export interface OfficialCLICheckReport extends InspectionSource {
+  failure?: Failure;
   product: "codex" | "claude" | "kimi-code" | "acp" | "antigravity" | "";
   local: LocalCLI;
   verified_version: string;
@@ -174,6 +263,7 @@ export const officialSetupPolicies = [
 export type OfficialSetupPolicy = typeof officialSetupPolicies[number];
 
 export interface OfficialSetupCheckReport {
+  failure?: Failure;
   product: OfficialSetupProduct;
   checked_at: string;
   local: LocalCLI;

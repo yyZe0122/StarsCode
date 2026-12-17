@@ -1,4 +1,5 @@
 import { t, locale } from "./i18n";
+import { failureOf, failureSlot } from "./failure";
 import { config_get, official_models_discover } from "./bridge";
 import { officialPrograms } from "./model-presets";
 import { inspectionProblem } from "./provider-inspection";
@@ -113,7 +114,8 @@ export function officialDiscovery({ connection, product, saved, program, models,
     "Lists local installations and queries models through the default program. This may use the network. The draft path changes only after you select a version.");
   retry.type = browse.type = "button";
   line.append(status, retry, browse);
-  root.append(label, line);
+  const problem = failureSlot("diagnostics");
+  root.append(label, line, problem.host);
   root.hidden = label.hidden = browse.hidden = true;
   let pending: AbortController | undefined;
   let report: OfficialModelsDiscoverReport | undefined;
@@ -132,6 +134,7 @@ export function officialDiscovery({ connection, product, saved, program, models,
     if (hadReport || switched) models?.([], switched);
     status.classList.remove("warning");
     status.textContent = "";
+    problem.show();
     retry.textContent = t("获取模型", "Fetch models");
     browse.disabled = false;
     check?.stop();
@@ -181,6 +184,7 @@ export function officialDiscovery({ connection, product, saved, program, models,
       program.value = match.executable;
     }
     showPrograms();
+    problem.show(result.failure);
     status.classList.toggle("warning", !browsing && result.state !== "ok");
     status.textContent = browsing ? programs.some(item => item.state === "verified")
       ? t("请选择要保存的版本，原路径尚未更改。",
@@ -207,7 +211,6 @@ export function officialDiscovery({ connection, product, saved, program, models,
       root.hidden = false;
       status.textContent = t("本次连接不支持查询官方模型或保存强度，可离线填写模型名。",
         "This connection can’t query official models or save reasoning effort. You can enter a model name offline.");
-      if (discover) void check?.update(true);
       return;
     }
     if (manual && !browsing) {
@@ -238,6 +241,7 @@ export function officialDiscovery({ connection, product, saved, program, models,
     retry.hidden = false;
     retry.textContent = t("取消查询", "Cancel query");
     browse.disabled = true;
+    problem.show();
     status.textContent = browsing ? t("正在查找版本并查询默认程序…", "Finding versions and querying the default program…") : t("正在查询本机程序，可能联网，不发送对话…",
       "Querying the local program. This may use the network. No chat messages will be sent…");
     let result: OfficialModelsDiscoverReport | undefined;
@@ -247,6 +251,7 @@ export function officialDiscovery({ connection, product, saved, program, models,
       if (!current()) return;
       status.classList.add("warning");
       status.textContent = inspectionProblem(error) + t("。可离线填写。", ". You can enter a model offline.");
+      problem.show(failureOf(error));
     }
     if (!current()) return;
     pending = undefined;
@@ -254,7 +259,7 @@ export function officialDiscovery({ connection, product, saved, program, models,
     retry.hidden = !!manual;
     retry.textContent = t("重新获取", "Fetch again");
     if (result) show(result, browsing);
-    if (isDefault()) void check?.update(true);
+    if (isDefault()) void check?.update();
   }
 
   choices.oninput = event => {
@@ -266,7 +271,7 @@ export function officialDiscovery({ connection, product, saved, program, models,
     autoProgram = undefined;
     program.value = item.executable;
     program.setCustomValidity("");
-    void update(true);
+    void update();
   };
   browse.onclick = event => {
     if (event.isTrusted && event.detail <= 1 && !pending) void update(true, undefined, true);

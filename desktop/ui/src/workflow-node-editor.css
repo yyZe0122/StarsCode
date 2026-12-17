@@ -83,12 +83,11 @@
   max-height: calc(100vh - 2rem);
   padding: 1rem;
   border: 1px solid var(--line);
-  border-radius: 0.875rem;
+  border-radius: var(--radius-overlay);
   color: inherit;
   background: var(--surface);
   overflow-wrap: anywhere;
 }
-.workflow-edit-confirm::backdrop { background: #13131b62; }
 .workflow-edit-confirm ul {
   max-height: 45vh;
   overflow: auto;
@@ -97,4 +96,3 @@
   scrollbar-width: thin;
 }
 .workflow-edit-confirm li + li { margin-top: 0.3125rem; }
-.workflow-edit-confirm button:last-child { color: var(--error); }
