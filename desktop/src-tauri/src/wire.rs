@@ -139,8 +139,10 @@ pub(crate) enum Reply {
     ListWorkspaces(ListWorkspacesResult),
     ListSessions(ListSessionsResult),
     ProfileUsage(UsagePage),
+    ModelUsage(ModelUsagePage),
     ListWorkflowRuns(WorkflowRunsPage),
     WorkspaceDiff(WorkspaceDiffPage),
+    WorkspaceGitSummary(WorkspaceGitSummaryPage),
     RootView(RootView),
     RootHistory(RootHistoryPage),
     TaskHistory(TaskHistoryPage),
@@ -156,6 +158,10 @@ pub(crate) enum Reply {
     PresetModelsDiscover(PresetModelsDiscoverReport),
     ModelMetadataRefresh(ModelMetadataRefreshReport),
     OfficialCliCheck(OfficialCliCheckReport),
+    OfficialAccountRead(OfficialAccountReport),
+    OfficialQuotaRead(OfficialQuotaReport),
+    OfficialCliUpdatePreview(OfficialCliUpdateReport),
+    OfficialCliUpdateApply(OfficialCliUpdateReport),
     OfficialSetupCheck(OfficialSetupCheckReport),
     AcpInspect(AcpInspectReport),
     OfficialModelsDiscover(OfficialModelsDiscoverReport),
@@ -236,8 +242,10 @@ pub(crate) enum Command {
     ListWorkspaces(ListWorkspacesParams),
     ListSessions(ListSessionsParams),
     ProfileUsage(ProfileUsageParams),
+    ModelUsage(ModelUsageParams),
     ListWorkflowRuns(ListWorkflowRunsParams),
     WorkspaceDiff(WorkspaceDiffParams),
+    WorkspaceGitSummary(WorkspaceGitSummaryParams),
     RenameRoot(RenameRootParams),
     DeleteRoot(DeleteRootParams),
     RootView(RootViewParams),
@@ -258,6 +266,10 @@ pub(crate) enum Command {
     PresetModelsDiscover(PresetModelsDiscoverParams),
     ModelMetadataRefresh(ModelMetadataRefreshParams),
     OfficialCliCheck(OfficialCliCheckParams),
+    OfficialAccountRead(OfficialAccountReadParams),
+    OfficialQuotaRead(OfficialQuotaReadParams),
+    OfficialCliUpdatePreview(OfficialCliUpdatePreviewParams),
+    OfficialCliUpdateApply(OfficialCliUpdateApplyParams),
     OfficialSetupCheck(OfficialSetupCheckParams),
     AcpInspect(AcpInspectParams),
     OfficialModelsDiscover(OfficialModelsDiscoverParams),
@@ -309,8 +321,10 @@ impl Command {
             Self::ListWorkspaces(_) => "list_workspaces",
             Self::ListSessions(_) => "list_sessions",
             Self::ProfileUsage(_) => Capability::ProfileUsage.name(),
+            Self::ModelUsage(_) => Capability::ModelUsage.name(),
             Self::ListWorkflowRuns(_) => Capability::ListWorkflowRuns.name(),
             Self::WorkspaceDiff(_) => Capability::WorkspaceDiff.name(),
+            Self::WorkspaceGitSummary(_) => Capability::WorkspaceGitSummary.name(),
             Self::RenameRoot(_) => "rename_root",
             Self::DeleteRoot(_) => "delete_root",
             Self::RootView(_) => "root_view",
@@ -331,6 +345,10 @@ impl Command {
             Self::PresetModelsDiscover(_) => Capability::PresetModelsDiscover.name(),
             Self::ModelMetadataRefresh(_) => Capability::ModelMetadataRefresh.name(),
             Self::OfficialCliCheck(_) => Capability::OfficialCliCheck.name(),
+            Self::OfficialAccountRead(_) => Capability::OfficialAccountRead.name(),
+            Self::OfficialQuotaRead(_) => Capability::OfficialQuotaRead.name(),
+            Self::OfficialCliUpdatePreview(_) => Capability::OfficialCliUpdatePreview.name(),
+            Self::OfficialCliUpdateApply(_) => Capability::OfficialCliUpdateApply.name(),
             Self::OfficialSetupCheck(_) => Capability::OfficialSetupCheck.name(),
             Self::AcpInspect(_) => Capability::AcpInspect.name(),
             Self::OfficialModelsDiscover(_) => Capability::OfficialModelsDiscover.name(),
@@ -396,11 +414,14 @@ impl Command {
             || ack.supports(Capability::MediaOutput) || ack.supports_video_input() && self.may_use_video())
     }
 
-    pub(crate) fn is_video_upload(&self) -> bool {
-        matches!(
-            self,
-            Self::MediaUploadBegin(_) | Self::MediaUploadChunk(_) | Self::MediaUploadCommit(_)
-        )
+    pub(crate) fn chunked_upload(&self) -> Option<Capability> {
+        let image = match self {
+            Self::MediaUploadBegin(p) => !p.mime.video(),
+            Self::MediaUploadChunk(p) => p.mime.is_some(),
+            Self::MediaUploadCommit(p) => p.mime.is_some(),
+            _ => return None,
+        };
+        Some(if image { Capability::MediaImageChunked } else { Capability::MediaVideoInput })
     }
 
     pub(crate) fn is_workflow(&self) -> bool {
@@ -463,11 +484,10 @@ impl Command {
                 "official_local_auth required",
             ));
         }
-        if self.is_video_upload() && !ack.supports_video_input() {
-            return Err(BridgeError::local(
-                "unsupported_command",
-                "video input unavailable",
-            ));
+        if let Some(required) = self.chunked_upload()
+            && !(ack.supports(MediaAttachments) && ack.supports(required) && ack.minor >= 7)
+        {
+            return Err(BridgeError::local("unsupported_command", "chunked upload unavailable"));
         }
         // Attachment permission is additive to the selected start path.
         let attachment = match self {
@@ -502,8 +522,10 @@ impl Command {
             Self::ListRoots(_) => &[ListRoots],
             Self::ListWorkspaces(_) | Self::ListSessions(_) => &[WorkspaceIndex],
             Self::ProfileUsage(_) => &[ProfileUsage, AgentProfilesRead],
+            Self::ModelUsage(_) => &[ModelUsage],
             Self::ListWorkflowRuns(_) => &[ListWorkflowRuns, WorkspaceIndex, WorkflowsView],
             Self::WorkspaceDiff(_) => &[WorkspaceDiff],
+            Self::WorkspaceGitSummary(_) => &[WorkspaceGitSummary],
             Self::RenameRoot(_) | Self::DeleteRoot(_) => &[SessionManage],
             Self::CancelTask(_) => &[TaskCancel],
             Self::SteerTurn(_) | Self::WithdrawSteer(_) | Self::GetTurnSteers(_) => {
@@ -536,6 +558,16 @@ impl Command {
             Self::PresetModelsDiscover(_) => &[PresetModelsDiscover],
             Self::ModelMetadataRefresh(_) => &[ModelMetadataRefresh],
             Self::OfficialCliCheck(_) => &[OfficialCliCheck],
+            Self::OfficialQuotaRead(_) => &[OfficialQuotaRead, ConfigManage, OfficialLocalAuth],
+            Self::OfficialAccountRead(_) => &[
+                OfficialAccountRead, ConfigManage, OfficialLocalAuth,
+            ],
+            Self::OfficialCliUpdatePreview(_) => &[
+                OfficialCliUpdatePreview, ConfigManage, OfficialLocalAuth,
+            ],
+            Self::OfficialCliUpdateApply(_) => &[
+                OfficialCliUpdateApply, ConfigManage, OfficialLocalAuth,
+            ],
             Self::OfficialSetupCheck(_) => &[OfficialSetupCheck],
             Self::AcpInspect(_) => &[AcpInspect, AcpLocalCommand, ConfigManage, OfficialLocalAuth],
             Self::OfficialModelsDiscover(_) => {
@@ -594,7 +626,9 @@ impl Command {
         match self {
             Self::ListWorkspaces(params) => validate_index_limit(params.limit),
             Self::ProfileUsage(params) => validate_index_limit(params.limit),
+            Self::ModelUsage(params) => params.validate(),
             Self::WorkspaceDiff(params) => params.validate(),
+            Self::WorkspaceGitSummary(params) => params.validate(),
             Self::ListSessions(params) | Self::ListWorkflowRuns(params) => {
                 if params.workspace.is_empty() {
                     return Err(BridgeError::invalid("workspace cannot be empty"));
@@ -630,6 +664,10 @@ impl Command {
             Self::PresetModelsDiscover(params) => params.validate(),
             Self::ModelMetadataRefresh(params) => params.validate(),
             Self::OfficialCliCheck(params) => params.validate(ack),
+            Self::OfficialAccountRead(params) => params.validate(),
+            Self::OfficialQuotaRead(params) => params.validate(),
+            Self::OfficialCliUpdatePreview(params) => params.validate(),
+            Self::OfficialCliUpdateApply(params) => params.validate(),
             Self::OfficialSetupCheck(params) => params.validate(),
             Self::AcpInspect(params) => params.validate(),
             Self::OfficialModelsDiscover(params) => params.validate(),
@@ -679,15 +717,17 @@ impl Command {
 
     fn check_frame_size(&self, frame_size: usize, id: &RequestId) -> BridgeResult<()> {
         if frame_size > MAX_PAYLOAD
-            && matches!(self, Self::ProfileUsage(_) | Self::ListWorkflowRuns(_))
+            && matches!(self, Self::ModelUsage(_) | Self::ProfileUsage(_) | Self::ListWorkflowRuns(_))
         {
             return Err(BridgeError::invalid("execution index frame exceeds 1 MiB"));
         }
-        if matches!(self, Self::WorkspaceDiff(_)) && !fits_longest_id(frame_size, id) {
-            return Err(BridgeError::protocol("oversized workspace diff request"));
+        if matches!(self, Self::WorkspaceDiff(_) | Self::WorkspaceGitSummary(_))
+            && !fits_longest_id(frame_size, id)
+        {
+            return Err(BridgeError::protocol("oversized workspace Git request"));
         }
-        if frame_size > MAX_PAYLOAD && self.is_video_upload() {
-            return Err(BridgeError::invalid("video request frame exceeds 1 MiB"));
+        if frame_size > MAX_PAYLOAD && self.chunked_upload().is_some() {
+            return Err(BridgeError::invalid("media request frame exceeds 1 MiB"));
         }
         if frame_size > MAX_PAYLOAD
             && matches!(self, Self::WorkflowView(_) | Self::WorkflowSubscribe(_))
@@ -705,6 +745,7 @@ impl Command {
     pub(crate) fn accepts(&self, reply: &Reply) -> bool {
         match (self, reply) {
             (Self::ListRoots(_), Reply::ListRoots(_))
+            | (Self::WorkspaceGitSummary(_), Reply::WorkspaceGitSummary(_))
             | (
                 Self::RenameRoot(_)
                 | Self::DeleteRoot(_)
@@ -726,6 +767,7 @@ impl Command {
             (Self::ListWorkspaces(params), Reply::ListWorkspaces(page)) => page.matches(params),
             (Self::ListSessions(params), Reply::ListSessions(page)) => page.matches(params),
             (Self::ProfileUsage(params), Reply::ProfileUsage(page)) => page.matches(params),
+            (Self::ModelUsage(params), Reply::ModelUsage(page)) => page.matches(params),
             (Self::ListWorkflowRuns(params), Reply::ListWorkflowRuns(page)) => page.matches(params),
             (Self::WorkspaceDiff(params), Reply::WorkspaceDiff(page)) => params.matches(page),
             (Self::RootView(params), Reply::RootView(view)) => view.tree_id == params.tree_id,
@@ -748,6 +790,18 @@ impl Command {
             (Self::ModelMetadataRefresh(_), Reply::ModelMetadataRefresh(_)) => true,
             (Self::OfficialCliCheck(params), Reply::OfficialCliCheck(report)) => {
                 report.matches(params)
+            }
+            (Self::OfficialQuotaRead(params), Reply::OfficialQuotaRead(report)) => {
+                params.matches(report)
+            }
+            (Self::OfficialAccountRead(params), Reply::OfficialAccountRead(report)) => {
+                params.matches(report)
+            }
+            (Self::OfficialCliUpdatePreview(params), Reply::OfficialCliUpdatePreview(report)) => {
+                params.matches(report)
+            }
+            (Self::OfficialCliUpdateApply(params), Reply::OfficialCliUpdateApply(report)) => {
+                params.matches(report)
             }
             (Self::OfficialSetupCheck(params), Reply::OfficialSetupCheck(report)) => {
                 report.matches(params)
@@ -811,7 +865,7 @@ impl Command {
                 params.matches(result)
             }
             (Self::MediaUploadCommit(params), Reply::MediaUploadCommit(result)) => {
-                params.upload_id != result.media_id
+                params.matches(result)
             }
             (Self::MediaStat(params), Reply::MediaStat(result)) => params.matches(result),
             (Self::MediaRead(params), Reply::MediaRead(result)) => params.matches(result),
@@ -1167,7 +1221,7 @@ pub(crate) fn decode(body: &[u8]) -> BridgeResult<Frame> {
                     "read_shared_context" | "update_shared_context" | "prepare_handoff" | "get_turn_handoff" => {
                         shared_error(err.with_id(id))
                     }
-                    "workspace_diff" => workspace_diff_error(err.with_id(id)),
+                    "workspace_diff" | "workspace_git_summary" => workspace_diff_error(err.with_id(id)),
                     "steer_turn" | "withdraw_steer" | "get_turn_steers" => {
                         steering_error(err.with_id(id))
                     }
@@ -1176,6 +1230,10 @@ pub(crate) fn decode(body: &[u8]) -> BridgeResult<Frame> {
                     }
                     "preset_models_discover"
                     | "official_setup_check"
+                    | "official_account_read"
+                    | "official_quota_read"
+                    | "official_cli_update_preview"
+                    | "official_cli_update_apply"
                     | "acp_inspect"
                     | "official_models_discover" => inspection_error(err),
                     "profiles_list" | "profile_get" => profile_error(err),
@@ -1262,7 +1320,7 @@ pub(crate) fn decode(body: &[u8]) -> BridgeResult<Frame> {
             decode_json::<UniqueKeys<true>>(&event.payload)?;
             if matches!(
                 event.event_type.as_str(),
-                "context.changed" | "backend.progress" | "context.recall" | "context.received" | "handoff.compacted"
+                "model.called" | "model.measured" | "context.changed" | "backend.progress" | "backend.baseline" | "context.recall" | "context.received" | "handoff.compacted"
             ) {
                 if event.candidate.is_some() {
                     return Err(BridgeError::protocol("unexpected private event metadata"));
@@ -1287,6 +1345,7 @@ pub(crate) fn decode(body: &[u8]) -> BridgeResult<Frame> {
                 }
                 if payload.optional::<bool>("steered")? == Some(false)
                     || payload.0.contains_key("input")
+                    || payload.0.contains_key("routing")
                     || payload.0.contains_key("import")
                     || payload.0.contains_key("steered_from")
                 {
@@ -1333,8 +1392,10 @@ fn decode_command(
         "list_workspaces" => Command::ListWorkspaces(decode_json(raw)?),
         "list_sessions" => Command::ListSessions(decode_json(raw)?),
         "profile_usage" => Command::ProfileUsage(decode_json(raw)?),
+        "model_usage" => Command::ModelUsage(decode_json(raw)?),
         "list_workflow_runs" => Command::ListWorkflowRuns(decode_json(raw)?),
         "workspace_diff" => Command::WorkspaceDiff(decode_json(raw)?),
+        "workspace_git_summary" => Command::WorkspaceGitSummary(decode_json(raw)?),
         "rename_root" => Command::RenameRoot(decode_json(raw)?),
         "delete_root" => Command::DeleteRoot(decode_json(raw)?),
         "root_view" => Command::RootView(decode_json(raw)?),
@@ -1355,6 +1416,10 @@ fn decode_command(
         "preset_models_discover" => Command::PresetModelsDiscover(decode_json(raw)?),
         "model_metadata_refresh" => Command::ModelMetadataRefresh(decode_json(raw)?),
         "official_cli_check" => Command::OfficialCliCheck(decode_json(raw)?),
+        "official_account_read" => Command::OfficialAccountRead(decode_json(raw)?),
+        "official_quota_read" => Command::OfficialQuotaRead(decode_json(raw)?),
+        "official_cli_update_preview" => Command::OfficialCliUpdatePreview(decode_json(raw)?),
+        "official_cli_update_apply" => Command::OfficialCliUpdateApply(decode_json(raw)?),
         "official_setup_check" => Command::OfficialSetupCheck(decode_json(raw)?),
         "acp_inspect" => Command::AcpInspect(decode_json(raw)?),
         "official_models_discover" => Command::OfficialModelsDiscover(decode_json(raw)?),
@@ -1466,6 +1531,17 @@ fn decode_reply(raw: &RawValue, frame_size: usize, id: &RequestId) -> BridgeResu
         }
         return Ok(Reply::TurnSteers(page));
     }
+    if fields.0.contains_key("workspace_git_summary") {
+        let invalid = || BridgeError::protocol("invalid workspace Git summary");
+        if fields.0.len() != 1 || !fits_longest_id(frame_size, id) {
+            return Err(invalid());
+        }
+        let page: WorkspaceGitSummaryPage = fields.take("workspace_git_summary").map_err(|_| invalid())?;
+        if !page.valid() {
+            return Err(invalid());
+        }
+        return Ok(Reply::WorkspaceGitSummary(page));
+    }
     if fields.0.contains_key("workspace_diff") {
         let invalid = || BridgeError::protocol("invalid workspace diff result");
         if fields.0.len() != 1 || !fits_longest_id(frame_size, id) {
@@ -1478,8 +1554,8 @@ fn decode_reply(raw: &RawValue, frame_size: usize, id: &RequestId) -> BridgeResu
         return Ok(Reply::WorkspaceDiff(page));
     }
     // Both history_input_read and media_read also carry next_offset.
-    if fields.0.contains_key("upload_id")
-        || fields.0.len() == 1 && fields.0.contains_key("next_offset")
+    if fields.0.contains_key("next_offset")
+        && (fields.0.contains_key("upload_id") || fields.0.len() == 1)
     {
         let invalid = || BridgeError::protocol("invalid upload progress");
         if frame_size > MAX_RECEIPT {
@@ -1529,7 +1605,7 @@ fn decode_reply(raw: &RawValue, frame_size: usize, id: &RequestId) -> BridgeResu
             }
             return Ok(Reply::MediaExport(result));
         }
-        if fields.0.contains_key("duration_ms") {
+        if fields.0.contains_key("duration_ms") || fields.0.contains_key("upload_id") {
             let result: MediaUploadCommitResult = decode_json(raw).map_err(|_| invalid())?;
             if !result.valid() {
                 return Err(invalid());
@@ -1700,6 +1776,23 @@ fn decode_reply(raw: &RawValue, frame_size: usize, id: &RequestId) -> BridgeResu
         )?)
     } else if let Some(report) = fields.0.remove("official_cli_check") {
         Reply::OfficialCliCheck(inspection_report(&report, OfficialCliCheckReport::valid)?)
+    } else if let Some(report) = fields.0.remove("official_quota_read") {
+        Reply::OfficialQuotaRead(inspection_report(&report, OfficialQuotaReport::valid)?)
+    } else if let Some(report) = fields.0.remove("official_account_read") {
+        Reply::OfficialAccountRead(inspection_report(
+            &report,
+            OfficialAccountReport::valid,
+        )?)
+    } else if let Some(report) = fields.0.remove("official_cli_update_preview") {
+        Reply::OfficialCliUpdatePreview(inspection_report(
+            &report,
+            OfficialCliUpdateReport::valid_preview,
+        )?)
+    } else if let Some(report) = fields.0.remove("official_cli_update_apply") {
+        Reply::OfficialCliUpdateApply(inspection_report(
+            &report,
+            OfficialCliUpdateReport::valid_apply,
+        )?)
     } else if let Some(report) = fields.0.remove("official_setup_check") {
         Reply::OfficialSetupCheck(inspection_report(&report, OfficialSetupCheckReport::valid)?)
     } else if let Some(report) = fields.0.remove("acp_inspect") {
@@ -1713,9 +1806,15 @@ fn decode_reply(raw: &RawValue, frame_size: usize, id: &RequestId) -> BridgeResu
         let list: ListRootsResult = decode_json(raw)?;
         list.validate()?;
         return Ok(Reply::ListRoots(list));
-    } else if fields.0.contains_key("usage") || fields.0.contains_key("runs") {
+    } else if fields.0.contains_key("model_usage") || fields.0.contains_key("usage") || fields.0.contains_key("runs") {
         if frame_size > MAX_PAYLOAD {
             return Err(BridgeError::protocol("oversized execution index result"));
+        }
+        if fields.0.contains_key("model_usage") {
+            decode_json::<UniqueKeys>(raw)?;
+            let page: ModelUsagePage = decode_json(raw)?;
+            page.validate()?;
+            return Ok(Reply::ModelUsage(page));
         }
         if fields.0.contains_key("usage") {
             let page: UsagePage = decode_json(raw)?;
@@ -1784,6 +1883,10 @@ fn decode_error(fields: &mut Fields) -> BridgeResult<BridgeError> {
     let request_id: Option<RequestId> = fields.optional("request_id")?;
     let detail: Option<String> = fields.optional("detail")?;
     let supported_major = fields.optional("supported_major")?;
+    let failure = fields.optional("failure")?;
+    if failure.is_some() && (request_id.is_none() || matches!(code.as_str(), "cancelled" | "core_closing")) {
+        return Err(BridgeError::protocol("invalid command failure"));
+    }
     let scope_valid = match code.as_str() {
         "version_mismatch" => request_id.is_none() && supported_major.is_some(),
         "protocol_error" => supported_major.is_none(),
@@ -1804,6 +1907,7 @@ fn decode_error(fields: &mut Fields) -> BridgeResult<BridgeError> {
         detail,
         supported_major,
         diagnostic: None,
+        failure,
     })
 }
 

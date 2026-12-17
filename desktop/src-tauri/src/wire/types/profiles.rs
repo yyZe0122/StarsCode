@@ -599,6 +599,8 @@ impl ProfileSelection {
 }
 
 profile_object!(ProfilePreflightResult {
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    failure: Option<super::Failure>,
     #[serde(rename = "ref")]
     profile_ref: ProfileRef,
     basis: PreflightBasis,
@@ -621,6 +623,7 @@ impl ProfilePreflightResult {
             _ => false,
         };
         if !valid_reason
+            || self.failure.is_some() && !matches!(self.state, Blocked)
             || self.permission_ceiling & !0b1111 != 0
             || self
                 .selection

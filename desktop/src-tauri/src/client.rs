@@ -86,9 +86,16 @@ impl Client {
             (Capability::SharedContext, "update_shared_context" | "start_turn") => SHARED_CAPABILITIES,
             (Capability::TurnSteering, "steer_turn" | "withdraw_steer") => STEERING_CAPABILITIES,
             (
-                Capability::MediaVideoInput,
+                Capability::MediaAttachments,
                 "media_upload_begin" | "media_upload_chunk" | "media_upload_commit",
-            ) => &[Capability::MediaAttachments, Capability::MediaVideoInput],
+            ) => {
+                // Prepare carries no MIME. The submitted command must pass
+                // the exact capability check against this same connection.
+                if !self.negotiated.supports_image_chunked() && !self.negotiated.supports_video_input() {
+                    return Err(BridgeError::local("unsupported_command", "chunked upload unavailable"));
+                }
+                std::slice::from_ref(&capability)
+            }
             (Capability::MediaAttachments, "media_upload" | "start_turn")
             | (Capability::MediaOutput, "start_turn")
             | (Capability::MediaExport, "media_export")
@@ -174,12 +181,23 @@ impl Client {
                 | Capability::PresetModelsDiscover
                 | Capability::ModelMetadataRefresh
                 | Capability::OfficialCliCheck
+                | Capability::OfficialAccountRead
+                | Capability::OfficialQuotaRead
+                | Capability::OfficialCliUpdatePreview
+                | Capability::OfficialCliUpdateApply
                 | Capability::OfficialSetupCheck
                 | Capability::AcpInspect
                 | Capability::OfficialModelsDiscover
         ) || !self.negotiated.supports(capability)
             || capability == Capability::AcpInspect && !self.negotiated.supports_local_command()
-            || capability == Capability::OfficialModelsDiscover
+            || matches!(
+                capability,
+                Capability::OfficialModelsDiscover
+                    | Capability::OfficialAccountRead
+                    | Capability::OfficialQuotaRead
+                    | Capability::OfficialCliUpdatePreview
+                    | Capability::OfficialCliUpdateApply
+            )
                 && (!self.negotiated.supports(Capability::ConfigManage)
                     || !self.negotiated.supports(Capability::OfficialLocalAuth))
         {
@@ -455,7 +473,7 @@ impl FrozenRequest {
         // A reserved write may only use the original ID consumed by take_write.
         if command.is_reserved_start(ack)
             || matches!(&command, Command::SteerTurn(_) | Command::WithdrawSteer(_) | Command::UpdateSharedContext(_))
-            || command.is_video_upload()
+            || command.chunked_upload().is_some()
             || matches!(
                 &command,
                 Command::MediaUpload(_) | Command::MediaExport(_) | Command::ModelRuleSave(_)
@@ -708,6 +726,7 @@ impl Router {
                     w.command.as_ref(),
                     Command::WorkflowView(_)
                         | Command::WorkspaceDiff(_)
+                        | Command::WorkspaceGitSummary(_)
                         | Command::MediaStat(_)
                         | Command::MediaRead(_)
                         | Command::GetInteraction(_)
@@ -892,11 +911,14 @@ impl Router {
                     ))
                     .with_id(id.clone()))
                 }
-                Err(err) if matches!(waiter.command.as_ref(), Command::WorkspaceDiff(_)) => {
+                Err(err) if matches!(
+                    waiter.command.as_ref(),
+                    Command::WorkspaceDiff(_) | Command::WorkspaceGitSummary(_)
+                ) => {
                     if wire::fits_longest_id(frame_size, &local_id) {
                         Err(workspace_diff_error(err.with_id(local_id)))
                     } else {
-                        Err(BridgeError::protocol("oversized workspace diff error").with_id(local_id))
+                        Err(BridgeError::protocol("oversized workspace Git error").with_id(local_id))
                     }
                 }
                 Err(_)

@@ -202,6 +202,9 @@ wire_enum!(
 );
 
 config_object!(ProviderFields {} optional {
+    display_name: String => "display_name",
+    enabled: bool => "enabled",
+    usage_access: bool => "usage_access",
     driver: OfficialDriver => "driver",
     auth_mode: AuthMode => "auth_mode",
     permission_mode: PermissionMode => "permission_mode",
@@ -316,11 +319,15 @@ config_object!(ConfigView {
     provider: ProviderView => "provider",
     model: ModelFields => "model",
     diagnostic: ConfigDiagnostic => "diagnostic",
+    failure: super::Failure => "failure",
 });
 
 config_object!(ProviderView {
     id: String,
 } optional {
+    display_name: String => "display_name",
+    enabled: bool => "enabled",
+    usage_access: bool => "usage_access",
     driver: OfficialDriver => "driver",
     auth_mode: AuthMode => "auth_mode",
     permission_mode: PermissionMode => "permission_mode",
@@ -842,6 +849,11 @@ impl ConfigView {
                 .is_some_and(|(file, diagnostic)| diagnostic.valid(file)),
         };
         if !state_valid
+            || self.failure.as_ref().is_some_and(|f| match &self.diagnostic {
+                Some(d) => !f.config_matches(&d.file, &d.code, d.offset),
+                None => self.state != ConfigState::Editable
+                    || !self.active_file.is_some_and(|file| f.credential_missing(file.name())),
+            })
             || self.saved_revision.is_empty()
             || self.roles.as_ref().is_some_and(|roles| {
                 self.state != ConfigState::Editable
@@ -867,16 +879,21 @@ impl ConfigView {
     }
 }
 
+impl ConfigFile {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Base => "agent.json",
+            Self::Local => "agent.local.json",
+        }
+    }
+}
+
 impl ConfigDiagnostic {
     fn valid(&self, active: ConfigFile) -> bool {
         if self.code == "invalid_env" {
             return self.file == "env";
         }
-        let name = match active {
-            ConfigFile::Base => "agent.json",
-            ConfigFile::Local => "agent.local.json",
-        };
-        self.file == name
+        self.file == active.name()
             && matches!(
                 self.code.as_str(),
                 "invalid_fields" | "invalid_json" | "duplicate_key"

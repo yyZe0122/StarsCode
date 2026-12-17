@@ -1,5 +1,6 @@
 use super::*;
 
+mod reports;
 mod shared;
 use serde_json::{Value, json};
 use tokio::io::duplex;
@@ -103,6 +104,26 @@ fn turn_effort_requires_a_grant_and_exact_supported_levels() {
     assert!(reply.contains_turn_effort());
     let Reply::ConfigGet(view) = *reply else { panic!("expected config_get") };
     assert_eq!(serde_json::to_value(view).unwrap(), config);
+}
+
+#[test]
+fn turn_accepts_one_to_sixty_four_distinct_attachments() {
+    let validate = |attachments: &[Value]| {
+        let params = json!({
+            "workspace":std::env::temp_dir(), "input":"describe", "attachments":attachments
+        });
+        Command::StartTurn(serde_json::from_value(params).unwrap()).validate(None)
+    };
+    let mut items: Vec<_> = (1..=65)
+        .map(|i| json!({"media_id":format!("{i:032x}")}))
+        .collect();
+    for count in [1, 2, 64] {
+        validate(&items[..count]).unwrap();
+    }
+    assert!(validate(&[]).is_err());
+    assert!(validate(&items).is_err());
+    items[1] = items[0].clone();
+    assert!(validate(&items[..2]).is_err());
 }
 
 #[test]
@@ -272,6 +293,37 @@ fn model_fallback_history_accepts_only_the_two_scopes_and_no_tool_or_body() {
 }
 
 #[test]
+fn context_usage_preserves_zero_and_separates_clear_from_measurements() {
+    let mut frame = event(json!({
+        "run_id":INSTANCE, "binding_seq":"1", "event":{"type":"context_usage"}
+    }));
+    frame["event"]["type"] = json!("driver.event");
+    let reading = json!({"used_tokens":"0","window_tokens":"8192","estimated":false});
+    for usage in [reading.clone(), json!({"cleared":true})] {
+        frame["event"]["payload"]["event"]["context_usage"] = usage.clone();
+        let Frame::Event(_, _, decoded) = parse(&frame).unwrap() else {
+            panic!("expected context event")
+        };
+        let payload: Value = serde_json::from_str(decoded.payload.get()).unwrap();
+        assert_eq!(payload["event"]["context_usage"], usage);
+    }
+    for (key, value) in [
+        ("cleared", json!(true)),
+        ("cleared", json!(false)),
+        ("window_tokens", json!("0")),
+        ("used_tokens", json!(0)),
+        ("estimated", json!(true)),
+    ] {
+        let mut bad = reading.clone();
+        bad[key] = value;
+        frame["event"]["payload"]["event"]["context_usage"] = bad;
+        assert!(parse(&frame).is_err(), "{frame}");
+    }
+    frame["event"]["payload"]["event"]["context_usage"] = json!({"cleared":false});
+    assert!(parse(&frame).is_err());
+}
+
+#[test]
 fn fixed_fields_and_decimals_are_strict_even_when_nested() {
     for malformed in [
         r#"[]"#,
@@ -381,12 +433,17 @@ fn negotiated_capabilities_are_bounded_by_the_original_offer() {
             "list_workflow_runs",
             "media_attachments",
             "media_export",
+            "media_image_chunked",
             "media_output",
             "media_read",
             "media_video_input",
             "model_metadata_refresh",
             "model_rules",
             "official_cli_check",
+            "official_account_read",
+            "official_quota_read",
+            "official_cli_update_preview",
+            "official_cli_update_apply",
             "acp_local_command",
             "acp_inspect",
             "official_local_auth",
@@ -396,6 +453,7 @@ fn negotiated_capabilities_are_bounded_by_the_original_offer() {
             "preset_models_discover",
             "profile_model_candidates",
             "profile_usage",
+            "model_usage",
             "provider_models_discover",
             "provider_probe",
             "root_history",
@@ -418,6 +476,7 @@ fn negotiated_capabilities_are_bounded_by_the_original_offer() {
             "workflows_use",
             "workflows_view",
             "workspace_diff",
+            "workspace_git_summary",
             "workspace_index"
         ])
     );

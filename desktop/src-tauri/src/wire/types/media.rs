@@ -10,6 +10,7 @@ use super::{
 };
 
 const MAX_IMAGE: usize = 512 << 10;
+const MAX_INPUT_IMAGE: usize = 10 << 20;
 const MAX_VIDEO: usize = 8 << 20;
 const UPLOAD_CHUNK: usize = 256 << 10;
 const MAX_CHUNK: usize = 65536;
@@ -25,14 +26,6 @@ wire_enum!(
 
 wire_enum!(
     #[derive(Clone, Copy, PartialEq, Eq, Serialize)]
-    pub enum VideoMime {
-        Mp4 => "video/mp4",
-        Webm => "video/webm",
-    }
-);
-
-wire_enum!(
-    #[derive(Clone, Copy, PartialEq, Eq, Serialize)]
     pub enum MediaMime {
         Png => "image/png",
         Jpeg => "image/jpeg",
@@ -43,6 +36,15 @@ wire_enum!(
 );
 
 impl MediaMime {
+    fn image(self) -> Option<ImageMime> {
+        match self {
+            Self::Png => Some(ImageMime::Png),
+            Self::Jpeg => Some(ImageMime::Jpeg),
+            Self::Webp => Some(ImageMime::Webp),
+            Self::Mp4 | Self::Webm => None,
+        }
+    }
+
     pub(crate) fn video(self) -> bool {
         matches!(self, Self::Mp4 | Self::Webm)
     }
@@ -51,7 +53,7 @@ impl MediaMime {
         if self.video() {
             (1..=MAX_VIDEO).contains(&bytes)
         } else {
-            image_size(bytes)
+            (1..=MAX_INPUT_IMAGE).contains(&bytes)
         }
     }
 
@@ -152,7 +154,7 @@ profile_object!(MediaUploadBeginParams {
     workspace: String,
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     tree_id: Option<CoreId>,
-    mime: VideoMime,
+    mime: MediaMime,
     bytes: usize,
     sha256: MediaDigest,
 });
@@ -167,6 +169,8 @@ profile_object!(MediaUploadChunkParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     tree_id: Option<CoreId>,
     upload_id: CoreId,
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    mime: Option<ImageMime>,
     offset: usize,
     data_b64: MediaData<UPLOAD_CHUNK>,
 });
@@ -178,21 +182,26 @@ profile_object!(MediaUploadCommitParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     tree_id: Option<CoreId>,
     upload_id: CoreId,
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    mime: Option<ImageMime>,
 });
 
 profile_object!(MediaUploadCommitResult {
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    upload_id: Option<CoreId>,
     media_id: CoreId,
-    mime: VideoMime,
+    mime: MediaMime,
     bytes: usize,
     sha256: MediaDigest,
-    duration_ms: usize,
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    duration_ms: Option<usize>,
 });
 
 impl MediaUploadBeginParams {
     pub(crate) fn validate(&self) -> BridgeResult<()> {
         validate_profile_workspace(Some(&self.workspace), None)?;
-        if !(1..=MAX_VIDEO).contains(&self.bytes) {
-            return Err(BridgeError::invalid("invalid video size"));
+        if !self.mime.valid_size(self.bytes) {
+            return Err(BridgeError::invalid("invalid upload size"));
         }
         Ok(())
     }
@@ -202,11 +211,12 @@ impl MediaUploadChunkParams {
     pub(crate) fn validate(&self) -> BridgeResult<()> {
         validate_profile_workspace(Some(&self.workspace), None)?;
         // Core knows which chunk is the tail and the current upload position.
-        if self.offset >= MAX_VIDEO
-            || !self.offset.is_multiple_of(UPLOAD_CHUNK)
+        let limit = if self.mime.is_some() { MAX_INPUT_IMAGE } else { MAX_VIDEO };
+        if self.offset >= limit
+            || self.data_b64.0.len() > limit - self.offset
             || self.data_b64.0.is_empty()
         {
-            return Err(BridgeError::invalid("invalid video chunk"));
+            return Err(BridgeError::invalid("invalid upload chunk"));
         }
         Ok(())
     }
@@ -218,13 +228,23 @@ impl MediaUploadChunkParams {
 
 impl MediaUploadChunkResult {
     pub(crate) fn valid(&self) -> bool {
-        (1..=MAX_VIDEO).contains(&self.next_offset)
+        (1..=MAX_INPUT_IMAGE.max(MAX_VIDEO)).contains(&self.next_offset)
     }
 }
 
 impl MediaUploadCommitResult {
     pub(crate) fn valid(&self) -> bool {
-        (1..=MAX_VIDEO).contains(&self.bytes) && (1..=60000).contains(&self.duration_ms)
+        self.mime.valid_metadata(self.bytes, self.duration_ms)
+            && self.mime.video() == self.upload_id.is_none()
+            && self.upload_id.as_ref() != Some(&self.media_id)
+    }
+}
+
+impl MediaUploadCommitParams {
+    pub(crate) fn matches(&self, result: &MediaUploadCommitResult) -> bool {
+        self.upload_id != result.media_id
+            && self.mime == result.mime.image()
+            && result.upload_id.as_ref() == self.mime.map(|_| &self.upload_id)
     }
 }
 
@@ -250,7 +270,9 @@ profile_object!(MediaStatResult {
 
 impl MediaStatParams {
     pub(crate) fn matches(&self, result: &MediaStatResult) -> bool {
-        self.media_id == result.media_id && self.tree_id == result.tree_id
+        self.media_id == result.media_id
+            && (self.tree_id == result.tree_id
+                || result.state == MediaState::Staged && result.tree_id.is_none())
     }
 }
 
@@ -271,7 +293,9 @@ profile_object!(MediaRef {
 
 impl MediaRef {
     pub(super) fn valid_for(&self, tree: &CoreId) -> bool {
-        &self.tree_id == tree && self.mime.valid_metadata(self.bytes, self.duration_ms)
+        &self.tree_id == tree
+            && self.mime.valid_metadata(self.bytes, self.duration_ms)
+            && (self.mime.video() || image_size(self.bytes))
     }
 }
 
@@ -297,7 +321,7 @@ profile_object!(MediaReadResult {
 impl MediaReadParams {
     pub(crate) fn validate(&self) -> BridgeResult<()> {
         validate_profile_workspace(Some(&self.workspace), None)?;
-        if self.offset > MAX_VIDEO || !(1..=MAX_CHUNK).contains(&self.length) {
+        if self.offset > MAX_INPUT_IMAGE.max(MAX_VIDEO) || !(1..=MAX_CHUNK).contains(&self.length) {
             return Err(BridgeError::invalid("invalid media range"));
         }
         Ok(())
@@ -362,6 +386,12 @@ profile_object!(SeedAttachment {
 impl StartTurnParams {
     pub(super) fn validate_media_turn(&self) -> BridgeResult<()> {
         validate_profile_workspace(Some(&self.workspace), None)?;
+        if let Some(items) = &self.attachments {
+            let mut seen = std::collections::HashSet::new();
+            if !(1..=64).contains(&items.len()) || items.iter().any(|a| !seen.insert(&a.media_id)) {
+                return Err(BridgeError::invalid("invalid media attachments"));
+            }
+        }
         let selection = |s: &str| !s.is_empty() && s.trim() == s;
         if self.handoff.as_ref().is_some_and(|h| {
             self.attachments.is_some()

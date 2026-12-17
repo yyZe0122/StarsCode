@@ -65,25 +65,28 @@ profile_object!(DiffPreview {
 
 impl WorkspaceDiffParams {
     pub(crate) fn validate(&self) -> BridgeResult<()> {
-        let path = &self.workspace;
-        if !Path::new(path).is_absolute()
-            || path.contains('\0')
-            || path.starts_with("//")
-            || cfg!(windows)
-                && (!matches!(path.as_bytes(), [drive, b':', ..] if drive.is_ascii_alphabetic())
-                    || path[2..].contains(':'))
-        {
-            return Err(BridgeError::local(
-                "invalid_workspace",
-                "invalid project path",
-            ));
-        }
-        Ok(())
+        validate_workspace(&self.workspace)
     }
 
     pub(crate) fn matches(&self, page: &WorkspaceDiffPage) -> bool {
         self.entry_id.as_ref() == page.preview.as_ref().map(|p| &p.entry_id)
     }
+}
+
+pub(super) fn validate_workspace(path: &str) -> BridgeResult<()> {
+    if !Path::new(path).is_absolute()
+        || path.contains('\0')
+        || path.starts_with("//")
+        || cfg!(windows)
+            && (!matches!(path.as_bytes(), [drive, b':', ..] if drive.is_ascii_alphabetic())
+                || path[2..].contains(':'))
+    {
+        return Err(BridgeError::local(
+            "invalid_workspace",
+            "invalid project path",
+        ));
+    }
+    Ok(())
 }
 
 fn device_name(part: &str) -> bool {
@@ -186,5 +189,6 @@ pub(crate) fn workspace_diff_error(mut error: BridgeError) -> BridgeError {
     error.detail = None;
     error.diagnostic = None;
     error.supported_major = None;
+    error.failure = None;
     error
 }

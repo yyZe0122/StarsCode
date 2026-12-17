@@ -202,12 +202,17 @@ async fn handshake(server: &mut NamedPipeServer, instance_id: &str, optional: &[
             "list_workflow_runs",
             "media_attachments",
             "media_export",
+            "media_image_chunked",
             "media_output",
             "media_read",
             "media_video_input",
             "model_metadata_refresh",
             "model_rules",
             "official_cli_check",
+            "official_account_read",
+            "official_quota_read",
+            "official_cli_update_preview",
+            "official_cli_update_apply",
             "acp_local_command",
             "acp_inspect",
             "official_local_auth",
@@ -217,6 +222,7 @@ async fn handshake(server: &mut NamedPipeServer, instance_id: &str, optional: &[
             "preset_models_discover",
             "profile_model_candidates",
             "profile_usage",
+            "model_usage",
             "provider_models_discover",
             "provider_probe",
             "root_history",
@@ -239,6 +245,7 @@ async fn handshake(server: &mut NamedPipeServer, instance_id: &str, optional: &[
             "workflows_use",
             "workflows_view",
             "workspace_diff",
+            "workspace_git_summary",
             "workspace_index"
         ])
     );

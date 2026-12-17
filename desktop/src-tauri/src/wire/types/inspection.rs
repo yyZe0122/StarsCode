@@ -93,6 +93,11 @@ macro_rules! provider_params {
 
 provider_params!(ProviderProbeParams { scope: ProbeScope });
 provider_params!(ProviderModelsDiscoverParams {});
+
+mod management;
+pub use management::*;
+mod quota;
+pub use quota::*;
 provider_params!(OfficialCliCheckParams {
     check_upstream: bool,
 });
@@ -251,12 +256,14 @@ inspection_object!(ProbeObservation {
     #[serde(deserialize_with = "Option::deserialize")]
     checked_at: Option<String>,
 } optional {
+    failure: super::Failure,
     reason: String,
 });
 
 impl ProbeObservation {
     fn valid(&self) -> bool {
         (self.state != ProbeState::Ok || self.reason.is_none())
+            && (self.failure.is_none() || matches!(self.state, ProbeState::Failed | ProbeState::Unknown) && self.reason.is_some())
             && self.reason.as_deref().is_none_or(inspection_reason)
             && match &self.checked_at {
                 Some(at) => valid_timestamp(at).is_some(),
@@ -308,12 +315,15 @@ inspection_object!(ProviderModelsDiscoverReport {
     state: DiscoveryState,
     ids: Vec<String>,
 } optional {
+    failure: super::Failure,
     reason: String,
 });
 
 impl ProviderModelsDiscoverReport {
     pub(crate) fn valid(&self) -> bool {
         valid_source(&self.provider_id, &self.saved_revision, &self.checked_at)
+            && self.failure.as_ref().is_none_or(|failure|
+                self.state == DiscoveryState::Unsupported && failure.unsupported_models())
             && valid_discovery(self.state, &self.ids, self.reason.as_deref())
     }
 
@@ -328,12 +338,15 @@ inspection_object!(PresetModelsDiscoverReport {
     state: DiscoveryState,
     ids: Vec<String>,
 } optional {
+    failure: super::Failure,
     reason: String,
 });
 
 impl PresetModelsDiscoverReport {
     pub(crate) fn valid(&self) -> bool {
         valid_timestamp(&self.checked_at).is_some()
+            && self.failure.as_ref().is_none_or(|failure|
+                self.state == DiscoveryState::Unsupported && failure.unsupported_models())
             && valid_discovery(self.state, &self.ids, self.reason.as_deref())
     }
 
@@ -493,7 +506,9 @@ inspection_object!(OfficialCliCheckReport {
     upstream: UpstreamCli,
     #[serde(deserialize_with = "Option::deserialize")]
     update_available: Option<bool>,
-} optional {});
+} optional {
+    failure: super::Failure,
+});
 
 impl OfficialCliCheckReport {
     pub(crate) fn valid(&self) -> bool {
@@ -506,6 +521,7 @@ impl OfficialCliCheckReport {
             && self.local.valid()
             && self.upstream.valid()
             && self.compatibility == expected
+            && (self.failure.is_none() || self.local.state != "detected" || self.compatibility == "unverified" || self.upstream.reason.is_some())
             && self.update_available.is_some()
                 == (self.local.version.is_some() && self.upstream.version.is_some())
             && match self.product.as_str() {
@@ -554,13 +570,16 @@ inspection_object!(OfficialSetupCheckReport {
     local: LocalCli,
     verified_version: String,
     policy: OfficialSetupPolicy,
-} optional {});
+} optional {
+    failure: super::Failure,
+});
 
 impl OfficialSetupCheckReport {
     pub(crate) fn valid(&self) -> bool {
         valid_timestamp(&self.checked_at).is_some()
             && self.local.valid()
             && cli_version(&self.verified_version)
+            && (self.failure.is_none() || self.policy != OfficialSetupPolicy::Compatible)
             && match (self.local.state.as_str(), self.local.sha256.as_str()) {
                 ("detected", "match") => {
                     self.local.version.as_ref() == Some(&self.verified_version)
@@ -639,6 +658,7 @@ inspection_object!(AcpSelectValue {
 } optional {});
 
 inspection_object!(AcpSelectOption {
+    r#type: String,
     id: String,
     name: String,
     current_value: String,
@@ -647,6 +667,31 @@ inspection_object!(AcpSelectOption {
     category: String,
 });
 
+inspection_object!(AcpAuthMethod {
+    id: String,
+    name: String,
+    r#type: String,
+} optional {});
+
+inspection_object!(AcpCapabilities {
+    load: bool,
+    resume: bool,
+    list: bool,
+    close: bool,
+    delete: bool,
+    options: bool,
+    title: bool,
+    system_prompt: bool,
+    r#override: bool,
+    additional_directories: bool,
+    image: bool,
+    audio: bool,
+    embedded_context: bool,
+    http: bool,
+    sse: bool,
+    logout: bool,
+} optional {});
+
 inspection_object!(AcpInspectReport {
     provider_id: String,
     expected_revision: String,
@@ -654,6 +699,10 @@ inspection_object!(AcpInspectReport {
     protocol_version: u8,
     options: Vec<AcpSelectOption>,
 } optional {
+    reason: String,
+    capabilities: AcpCapabilities,
+    auth_methods: Vec<AcpAuthMethod>,
+    failure: super::Failure,
     agent_name: String,
     agent_version: String,
     resume_method: String,
@@ -668,25 +717,64 @@ impl AcpInspectReport {
         if !valid_discovery_target(Some(&self.provider_id), Some(&self.expected_revision)) {
             return false;
         }
+        let auth = self.auth_methods.as_deref().unwrap_or_default();
         if self.state == "failed" {
-            return self.protocol_version == 0
-                && self.agent_name.is_none()
-                && self.agent_version.is_none()
-                && self.resume_method.is_none()
-                && self.options.is_empty();
+            let (Some(failure), Some(reason)) = (&self.failure, self.reason.as_deref()) else {
+                return false;
+            };
+            if !self.options.is_empty()
+                || reason != failure.code()
+                    && !(reason == "deadline_exceeded" && failure.code() == "command_failed")
+            {
+                return false;
+            }
+            // Only authentication refusal after initialize can retain a handshake.
+            if failure.code() != "rpc_authentication" || self.protocol_version == 0 {
+                return self.protocol_version == 0
+                    && self.agent_name.is_none()
+                    && self.agent_version.is_none()
+                    && self.resume_method.is_none()
+                    && self.capabilities.is_none()
+                    && auth.is_empty();
+            }
+        } else if self.state != "ok"
+            || self.failure.is_some()
+            || !self.reason.as_deref().unwrap_or("").is_empty()
+        {
+            return false;
         }
+        let Some(caps) = &self.capabilities else {
+            return false;
+        };
+        let resume = if caps.resume {
+            Some("session/resume")
+        } else if caps.load {
+            Some("session/load")
+        } else {
+            None
+        };
         let text = |s: &str| official_text(s) && !super::candidate::sensitive(s);
+        let mut methods = std::collections::HashSet::new();
         let mut ids = std::collections::HashSet::new();
-        self.state == "ok"
-            && self.protocol_version == 1
+        self.protocol_version == 1
+            && (!caps.r#override || caps.system_prompt)
+            && self.resume_method.as_deref() == resume
             && self.agent_name.as_deref().is_none_or(text)
             && self.agent_version.as_deref().is_none_or(text)
-            && matches!(
-                self.resume_method.as_deref(),
-                None | Some("session/resume" | "session/load")
-            )
+            && auth.len() <= 1024
+            && auth.iter().all(|m| {
+                methods.insert(&m.id) && text(&m.id) && text(&m.name) && text(&m.r#type)
+            })
             && self.options.len() <= 1024
             && self.options.iter().all(|option| {
+                match option.r#type.as_str() {
+                    "select" => {}
+                    "boolean" if matches!(option.values.as_slice(), [a, b]
+                        if a.value == "true" && b.value == "false") => {}
+                    "legacy" if matches!(option.id.as_str(), "model" | "mode")
+                        && option.category.as_ref() == Some(&option.id) => {}
+                    _ => return false,
+                }
                 let mut values = std::collections::HashSet::new();
                 text(&option.id)
                     && ids.insert(&option.id)
@@ -815,6 +903,7 @@ inspection_object!(OfficialModelsDiscoverReport {
     models: Vec<OfficialModel>,
     state: String,
 } optional {
+    failure: super::Failure,
     provider_id: String,
     expected_revision: String,
     installation_id: String,
@@ -824,6 +913,9 @@ inspection_object!(OfficialModelsDiscoverReport {
 impl OfficialModelsDiscoverReport {
     pub(crate) fn valid(&self) -> bool {
         let login = self.login.as_deref();
+        if self.failure.is_some() && matches!(self.state.as_str(), "ok" | "empty") {
+            return false;
+        }
         if !valid_discovery_target(
             self.provider_id.as_deref(),
             self.expected_revision.as_deref(),

@@ -145,6 +145,8 @@ impl Attrs {
 
 wire_object!(
     struct Entry {
+        #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+        failure: Option<super::Failure>,
         seq: Sequence,
         at: String,
         level: LogLevel,
@@ -201,6 +203,7 @@ impl Entry {
         self.seq > Sequence::ZERO
             && valid_timestamp(&self.at).is_some()
             && self.duration_ms.is_none_or(|n| n >= 0)
+            && (self.failure.is_none() || !matches!(self.result.as_str(), "ok" | "cancelled"))
             && self.attrs.as_ref().is_none_or(Attrs::valid)
             && (self.result != "unknown_provider" || self.provider_id.is_none())
             && self.component.allows(&self.operation, &self.result)

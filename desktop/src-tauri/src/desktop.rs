@@ -9,6 +9,8 @@ use tauri::{Manager, State, Webview, WebviewWindowBuilder, WindowEvent, Wry};
 use tokio::sync::{Mutex as AsyncMutex, mpsc, watch};
 use tokio::task::JoinHandle;
 
+use crate::editor;
+
 mod logs;
 mod picker;
 mod workflow;
@@ -54,6 +56,7 @@ impl Desktop {
                 detail: None,
                 supported_major: None,
                 diagnostic: None,
+                failure: None,
             })
     }
 
@@ -150,6 +153,58 @@ fn open_project_page(
     Ok(())
 }
 
+fn editor_args<T: serde::de::DeserializeOwned>(
+    desktop: &Desktop,
+    request: Request<'_>,
+) -> Result<T, &'static str> {
+    if desktop.page.lock().unwrap().is_none() {
+        return Err("invalid_argument");
+    }
+    let InvokeBody::Json(body @ serde_json::Value::Object(_)) = request.body() else {
+        return Err("invalid_argument");
+    };
+    T::deserialize(body).map_err(|_| "invalid_argument")
+}
+
+#[tauri::command]
+async fn list_external_editors(
+    desktop: State<'_, Desktop>,
+    request: Request<'_>,
+) -> Result<Vec<&'static editor::Editor>, &'static str> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Empty {}
+
+    let _: Empty = editor_args(&desktop, request)?;
+    tokio::task::spawn_blocking(editor::list)
+        .await
+        .map_err(|_| "editor_list_failed")
+}
+
+#[tauri::command]
+async fn open_in_external_editor(
+    desktop: State<'_, Desktop>,
+    request: Request<'_>,
+) -> Result<(), &'static str> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Open {
+        expected_instance: CoreId,
+        tree_id: CoreId,
+        editor_id: String,
+        workspace: String,
+    }
+
+    let args: Open = editor_args(&desktop, request)?;
+    let bridge = desktop.bridge().map_err(|_| "invalid_argument")?;
+    if !bridge.verified_session_workspace(&args.expected_instance, &args.tree_id, &args.workspace) {
+        return Err("invalid_argument");
+    }
+    tokio::task::spawn_blocking(move || editor::open(&args.editor_id, &args.workspace))
+        .await
+        .map_err(|_| "editor_launch_failed")?
+}
+
 fn picker_error(code: &str) -> BridgeError {
     BridgeError {
         code: code.into(),
@@ -157,6 +212,7 @@ fn picker_error(code: &str) -> BridgeError {
         detail: None,
         supported_major: None,
         diagnostic: None,
+        failure: None,
     }
 }
 
@@ -357,6 +413,7 @@ bridge_command!(list_roots, ListRootsParams, ListRootsResult);
 bridge_command!(list_workspaces, ListWorkspacesParams, ListWorkspacesResult);
 bridge_command!(list_sessions, ListSessionsParams, ListSessionsResult);
 bridge_command!(profile_usage, ProfileUsageParams, UsagePage);
+bridge_command!(model_usage, ModelUsageParams, ModelUsagePage);
 bridge_command!(list_workflow_runs, ListWorkflowRunsParams, WorkflowRunsPage);
 bridge_command!(root_view, RootViewParams, RootView);
 bridge_command!(task_history, TaskHistoryParams, TaskHistoryPage);
@@ -418,6 +475,7 @@ fn invalid_write() -> BridgeError {
         detail: None,
         supported_major: None,
         diagnostic: None,
+        failure: None,
     }
 }
 
@@ -570,19 +628,19 @@ async fn media_upload(
 strict_write_command!(
     media_upload_begin,
     MediaUploadBeginParams,
-    reserve_video_upload,
+    reserve_chunked_upload,
     MediaUploadBeginResult
 );
 strict_write_command!(
     media_upload_chunk,
     MediaUploadChunkParams,
-    reserve_video_upload,
+    reserve_chunked_upload,
     MediaUploadChunkResult
 );
 strict_write_command!(
     media_upload_commit,
     MediaUploadCommitParams,
-    reserve_video_upload,
+    reserve_chunked_upload,
     MediaUploadCommitResult
 );
 
@@ -666,6 +724,15 @@ async fn workspace_diff(
 ) -> BridgeResult<WorkspaceDiffPage> {
     let (instance, params) = instance_query(request)?;
     desktop.bridge()?.workspace_diff(&instance, &params).await
+}
+
+#[tauri::command]
+async fn workspace_git_summary(
+    desktop: State<'_, Desktop>,
+    request: Request<'_>,
+) -> BridgeResult<WorkspaceGitSummaryPage> {
+    let (instance, params) = instance_query(request)?;
+    desktop.bridge()?.workspace_git_summary(&instance, &params).await
 }
 
 fn private_query<P: serde::de::DeserializeOwned>(
@@ -882,6 +949,7 @@ fn inspection_request<P: serde::de::DeserializeOwned>(
         detail: None,
         supported_major: None,
         diagnostic: None,
+        failure: None,
     };
     let InvokeBody::Json(body @ serde_json::Value::Object(_)) = request.body() else {
         return Err(invalid());
@@ -944,6 +1012,30 @@ inspection_command!(
     OfficialCliCheck,
     OfficialCliCheckParams,
     OfficialCliCheckReport
+);
+inspection_command!(
+    official_quota_read,
+    OfficialQuotaRead,
+    OfficialQuotaReadParams,
+    OfficialQuotaReport
+);
+inspection_command!(
+    official_account_read,
+    OfficialAccountRead,
+    OfficialAccountReadParams,
+    OfficialAccountReport
+);
+inspection_command!(
+    official_cli_update_preview,
+    OfficialCliUpdatePreview,
+    OfficialCliUpdatePreviewParams,
+    OfficialCliUpdateReport
+);
+inspection_command!(
+    official_cli_update_apply,
+    OfficialCliUpdateApply,
+    OfficialCliUpdateApplyParams,
+    OfficialCliUpdateReport
 );
 inspection_command!(
     official_setup_check,
@@ -1056,12 +1148,16 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             workflow_global_workspace,
             pick_path,
             open_project_page,
+            list_external_editors,
+            open_in_external_editor,
             list_roots,
             list_workspaces,
             list_sessions,
             profile_usage,
+            model_usage,
             list_workflow_runs,
             workspace_diff,
+            workspace_git_summary,
             rename_root,
             delete_root,
             root_view,
@@ -1082,6 +1178,10 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             preset_models_discover,
             model_metadata_refresh,
             official_cli_check,
+            official_account_read,
+            official_quota_read,
+            official_cli_update_preview,
+            official_cli_update_apply,
             official_setup_check,
             acp_inspect,
             official_models_discover,

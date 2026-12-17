@@ -488,6 +488,8 @@ profile_object!(WorkflowPreflightResult {
 });
 
 profile_object!(WorkflowNodePreflight {
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    failure: Option<super::Failure>,
     node_id: WorkflowId,
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     driver: Option<String>,
@@ -498,7 +500,9 @@ profile_object!(WorkflowNodePreflight {
 impl WorkflowNodePreflight {
     fn valid(&self) -> bool {
         use CatalogCapabilityState::*;
-        if self.driver.as_deref().is_some_and(|id| !token(id)) {
+        if self.failure.is_some() && !matches!(self.state, Blocked)
+            || self.driver.as_deref().is_some_and(|id| !token(id))
+        {
             return false;
         }
         match (self.state, self.reason.as_str()) {

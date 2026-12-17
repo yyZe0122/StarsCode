@@ -39,6 +39,7 @@ fn error(code: &str) -> BridgeError {
         detail: None,
         supported_major: None,
         diagnostic: None,
+        failure: None,
     }
 }
 

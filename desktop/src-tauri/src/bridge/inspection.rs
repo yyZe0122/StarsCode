@@ -97,6 +97,62 @@ impl Bridge {
         Ok(report)
     }
 
+    pub async fn official_quota_read(
+        &self,
+        ticket: RequestId,
+        params: OfficialQuotaReadParams,
+    ) -> BridgeResult<OfficialQuotaReport> {
+        let Reply::OfficialQuotaRead(report) = self
+            .inspect(ticket, Command::OfficialQuotaRead(params))
+            .await?
+        else {
+            unreachable!()
+        };
+        Ok(report)
+    }
+
+    pub async fn official_account_read(
+        &self,
+        ticket: RequestId,
+        params: OfficialAccountReadParams,
+    ) -> BridgeResult<OfficialAccountReport> {
+        let Reply::OfficialAccountRead(report) = self
+            .inspect(ticket, Command::OfficialAccountRead(params))
+            .await?
+        else {
+            unreachable!()
+        };
+        Ok(report)
+    }
+
+    pub async fn official_cli_update_preview(
+        &self,
+        ticket: RequestId,
+        params: OfficialCliUpdatePreviewParams,
+    ) -> BridgeResult<OfficialCliUpdateReport> {
+        let Reply::OfficialCliUpdatePreview(report) = self
+            .inspect(ticket, Command::OfficialCliUpdatePreview(params))
+            .await?
+        else {
+            unreachable!()
+        };
+        Ok(report)
+    }
+
+    pub async fn official_cli_update_apply(
+        &self,
+        ticket: RequestId,
+        params: OfficialCliUpdateApplyParams,
+    ) -> BridgeResult<OfficialCliUpdateReport> {
+        let Reply::OfficialCliUpdateApply(report) = self
+            .inspect(ticket, Command::OfficialCliUpdateApply(params))
+            .await?
+        else {
+            unreachable!()
+        };
+        Ok(report)
+    }
+
     pub async fn official_setup_check(
         &self,
         ticket: RequestId,
@@ -158,11 +214,14 @@ impl Bridge {
         match short.exchange(&request).await {
             Ok(reply) => Ok(reply),
             Err(ExchangeError::Lost(_))
-                if matches!(request.command.as_ref(), Command::ModelMetadataRefresh(_)) =>
+                if matches!(
+                    request.command.as_ref(),
+                    Command::ModelMetadataRefresh(_) | Command::OfficialCliUpdateApply(_)
+                ) =>
             {
                 Err(failure(BridgeError::local(
                     "run_unresolved",
-                    "refresh receipt lost",
+                    "operation receipt lost",
                 )))
             }
             Err(err) => Err(failure(err.into_error())),

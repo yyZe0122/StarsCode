@@ -19,6 +19,7 @@ fn error(code: &'static str) -> BridgeError {
         detail: None,
         supported_major: None,
         diagnostic: None,
+        failure: None,
     }
 }
 

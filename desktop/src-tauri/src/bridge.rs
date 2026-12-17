@@ -172,6 +172,17 @@ impl Bridge {
         Ok(page)
     }
 
+    pub async fn model_usage(&self, params: ModelUsageParams) -> BridgeResult<ModelUsagePage> {
+        let Reply::ModelUsage(page) = self
+            .query(Command::ModelUsage(params))
+            .await
+            .map_err(index_error)?
+        else {
+            unreachable!()
+        };
+        Ok(page)
+    }
+
     pub async fn profile_usage(&self, params: ProfileUsageParams) -> BridgeResult<UsagePage> {
         let Reply::ProfileUsage(page) = self
             .query(Command::ProfileUsage(params))
@@ -197,21 +208,31 @@ impl Bridge {
         Ok(page)
     }
 
-    pub async fn workspace_diff(
+    fn workspace_git_client(
         &self,
         instance: &CoreId,
-        params: &str,
-    ) -> BridgeResult<WorkspaceDiffPage> {
+        capability: Capability,
+    ) -> BridgeResult<Arc<Client>> {
         let client = self.inner.current().map_err(workspace_diff_error)?;
         let error = |code| workspace_diff_error(BridgeError::local(code, ""));
         if &client.negotiated.instance_id != instance {
             return Err(error("instance_changed"));
         }
-        if !client.negotiated.supports(Capability::WorkspaceDiff) {
+        if !client.negotiated.supports(capability) {
             return Err(error("unsupported_command"));
         }
+        Ok(client)
+    }
+
+    pub async fn workspace_diff(
+        &self,
+        instance: &CoreId,
+        params: &str,
+    ) -> BridgeResult<WorkspaceDiffPage> {
+        let client = self.workspace_git_client(instance, Capability::WorkspaceDiff)?;
         // Decode only after checking the ACK of the client that will send this query.
-        let params = serde_json::from_str(params).map_err(|_| error("protocol_error"))?;
+        let params = serde_json::from_str(params)
+            .map_err(|_| workspace_diff_error(BridgeError::protocol("")))?;
         let Reply::WorkspaceDiff(page) = client
             .query(Command::WorkspaceDiff(params))
             .await
@@ -219,6 +240,52 @@ impl Bridge {
         else {
             unreachable!()
         };
+        Ok(page)
+    }
+
+    pub fn verified_session_workspace(
+        &self,
+        instance: &CoreId,
+        tree_id: &CoreId,
+        workspace: &str,
+    ) -> bool {
+        let Ok(client) = self.inner.current() else {
+            return false;
+        };
+        if &client.negotiated.instance_id != instance {
+            return false;
+        }
+        self.inner
+            .subscriptions
+            .lock()
+            .unwrap()
+            .values()
+            .any(|sub| {
+                !sub.workflow
+                    && sub.tree == *tree_id
+                    && sub.workspace == workspace
+                    && Arc::ptr_eq(&sub.client, &client)
+            })
+    }
+
+    pub async fn workspace_git_summary(
+        &self,
+        instance: &CoreId,
+        params: &str,
+    ) -> BridgeResult<WorkspaceGitSummaryPage> {
+        let client = self.workspace_git_client(instance, Capability::WorkspaceGitSummary)?;
+        let params = serde_json::from_str(params)
+            .map_err(|_| workspace_diff_error(BridgeError::protocol("")))?;
+        let Reply::WorkspaceGitSummary(page) = client
+            .query(Command::WorkspaceGitSummary(params))
+            .await
+            .map_err(workspace_diff_error)?
+        else {
+            unreachable!()
+        };
+        if !Arc::ptr_eq(&client, &self.inner.current().map_err(workspace_diff_error)?) {
+            return Err(workspace_diff_error(BridgeError::local("instance_changed", "")));
+        }
         Ok(page)
     }
 
@@ -767,6 +834,8 @@ impl Bridge {
         let (retire, retired) = watch::channel(false);
         let acknowledged = Arc::new(Notify::new());
         let workflow = matches!(frames, StreamSink::Workflow(_));
+        let sub_tree = tree.clone();
+        let sub_workspace = workspace.clone();
         let stream = SubscriptionTask {
             logical_id: id.clone(),
             tree,
@@ -794,6 +863,8 @@ impl Bridge {
             ActiveSubscription {
                 wire_id: id.clone(),
                 client: client.clone(),
+                tree: sub_tree,
+                workspace: sub_workspace,
                 workflow,
                 allow_reconnect,
                 applied,
@@ -955,14 +1026,14 @@ impl Bridge {
         Ok(result)
     }
 
-    pub fn reserve_video_upload(
+    pub fn reserve_chunked_upload(
         &self,
         method: &'static str,
         instance: &CoreId,
     ) -> BridgeResult<RequestId> {
         self.inner
             .current()
-            .and_then(|client| client.reserve_write(Capability::MediaVideoInput, method, instance))
+            .and_then(|client| client.reserve_write(Capability::MediaAttachments, method, instance))
             .map_err(profile_use_error)
     }
 
@@ -1257,6 +1328,7 @@ impl Bridge {
             detail: None,
             supported_major: None,
             diagnostic: None,
+            failure: None,
         };
         let client = self.inner.current().map_err(unsent)?;
         let request = client.take_write(ticket, command).map_err(unsent)?;
@@ -1657,6 +1729,8 @@ impl Drop for ConnectionAttempt<'_> {
 struct ActiveSubscription {
     wire_id: RequestId,
     client: Arc<Client>,
+    tree: CoreId,
+    workspace: String,
     workflow: bool,
     allow_reconnect: bool,
     applied: Sequence,

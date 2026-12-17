@@ -22,6 +22,8 @@ pub struct BridgeError {
     pub supported_major: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub diagnostic: Option<Box<WorkflowDiagnostic>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failure: Option<Box<Failure>>,
 }
 
 impl BridgeError {
@@ -32,6 +34,7 @@ impl BridgeError {
             detail: Some(detail.into()),
             supported_major: None,
             diagnostic: None,
+            failure: None,
         }
     }
 
@@ -44,7 +47,7 @@ impl BridgeError {
     }
 
     pub(crate) fn transport(error: io::Error) -> Self {
-        Self::local("transport_error", error.to_string())
+        Self::local("transport_error", error.kind().to_string())
     }
 
     pub(crate) fn with_id(mut self, id: RequestId) -> Self {
@@ -253,12 +256,17 @@ pub enum Capability {
     ListWorkflowRuns,
     MediaAttachments,
     MediaExport,
+    MediaImageChunked,
     MediaOutput,
     MediaRead,
     MediaVideoInput,
     ModelMetadataRefresh,
     ModelRules,
     OfficialCliCheck,
+    OfficialAccountRead,
+    OfficialQuotaRead,
+    OfficialCliUpdatePreview,
+    OfficialCliUpdateApply,
     AcpLocalCommand,
     AcpInspect,
     OfficialLocalAuth,
@@ -268,6 +276,7 @@ pub enum Capability {
     PresetModelsDiscover,
     ProfileModelCandidates,
     ProfileUsage,
+    ModelUsage,
     ProviderModelsDiscover,
     ProviderProbe,
     RootHistory,
@@ -290,6 +299,7 @@ pub enum Capability {
     WorkflowsUse,
     WorkflowsView,
     WorkspaceDiff,
+    WorkspaceGitSummary,
     WorkspaceIndex,
 }
 
@@ -306,12 +316,17 @@ impl Capability {
         Self::ListWorkflowRuns,
         Self::MediaAttachments,
         Self::MediaExport,
+        Self::MediaImageChunked,
         Self::MediaOutput,
         Self::MediaRead,
         Self::MediaVideoInput,
         Self::ModelMetadataRefresh,
         Self::ModelRules,
         Self::OfficialCliCheck,
+        Self::OfficialAccountRead,
+        Self::OfficialQuotaRead,
+        Self::OfficialCliUpdatePreview,
+        Self::OfficialCliUpdateApply,
         Self::AcpLocalCommand,
         Self::AcpInspect,
         Self::OfficialLocalAuth,
@@ -321,6 +336,7 @@ impl Capability {
         Self::PresetModelsDiscover,
         Self::ProfileModelCandidates,
         Self::ProfileUsage,
+        Self::ModelUsage,
         Self::ProviderModelsDiscover,
         Self::ProviderProbe,
         Self::RootHistory,
@@ -343,6 +359,7 @@ impl Capability {
         Self::WorkflowsUse,
         Self::WorkflowsView,
         Self::WorkspaceDiff,
+        Self::WorkspaceGitSummary,
         Self::WorkspaceIndex,
     ];
 
@@ -359,12 +376,17 @@ impl Capability {
             Self::ListWorkflowRuns => "list_workflow_runs",
             Self::MediaAttachments => "media_attachments",
             Self::MediaExport => "media_export",
+            Self::MediaImageChunked => "media_image_chunked",
             Self::MediaOutput => "media_output",
             Self::MediaRead => "media_read",
             Self::MediaVideoInput => "media_video_input",
             Self::ModelMetadataRefresh => "model_metadata_refresh",
             Self::ModelRules => "model_rules",
             Self::OfficialCliCheck => "official_cli_check",
+            Self::OfficialAccountRead => "official_account_read",
+            Self::OfficialQuotaRead => "official_quota_read",
+            Self::OfficialCliUpdatePreview => "official_cli_update_preview",
+            Self::OfficialCliUpdateApply => "official_cli_update_apply",
             Self::AcpLocalCommand => "acp_local_command",
             Self::AcpInspect => "acp_inspect",
             Self::OfficialLocalAuth => "official_local_auth",
@@ -374,6 +396,7 @@ impl Capability {
             Self::PresetModelsDiscover => "preset_models_discover",
             Self::ProfileModelCandidates => "profile_model_candidates",
             Self::ProfileUsage => "profile_usage",
+            Self::ModelUsage => "model_usage",
             Self::ProviderModelsDiscover => "provider_models_discover",
             Self::ProviderProbe => "provider_probe",
             Self::RootHistory => "root_history",
@@ -396,6 +419,7 @@ impl Capability {
             Self::WorkflowsUse => "workflows_use",
             Self::WorkflowsView => "workflows_view",
             Self::WorkspaceDiff => "workspace_diff",
+            Self::WorkspaceGitSummary => "workspace_git_summary",
             Self::WorkspaceIndex => "workspace_index",
         }
     }
@@ -418,6 +442,12 @@ impl Negotiated {
         self.supports(Capability::ConfigManage)
             && self.supports(Capability::OfficialLocalAuth)
             && self.supports(Capability::AcpLocalCommand)
+    }
+
+    pub fn supports_image_chunked(&self) -> bool {
+        self.minor >= 7
+            && self.supports(Capability::MediaAttachments)
+            && self.supports(Capability::MediaImageChunked)
     }
 
     pub fn supports_video_input(&self) -> bool {
@@ -507,10 +537,14 @@ macro_rules! wire_object {
 mod candidate;
 pub use candidate::{CandidateNotice, CandidateStep};
 pub(super) use candidate::turn_effort as valid_turn_effort;
+mod failure;
+pub use failure::Failure;
 mod config;
 pub use config::*;
 mod execution_index;
 pub use execution_index::*;
+mod model_usage;
+pub use model_usage::*;
 mod history;
 pub use history::*;
 mod inspection;
@@ -535,6 +569,8 @@ mod workflows;
 pub use workflows::*;
 mod workspace_diff;
 pub use workspace_diff::*;
+mod workspace_git_summary;
+pub use workspace_git_summary::*;
 
 wire_object!(
     pub struct ListRootsParams {
@@ -796,7 +832,7 @@ profiles::profile_object!(
         )]
         profile_ref: Option<ProfileRef>,
         #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
-        attachments: Option<[MediaAttachment; 1]>,
+        attachments: Option<Vec<MediaAttachment>>,
     }
 );
 
@@ -1159,6 +1195,12 @@ wire_object!(
 
 wire_object!(
     pub struct CatalogItem {
+        #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+        display_name: Option<String>,
+        #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+        enabled: Option<bool>,
+        #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+        usage_access: Option<bool>,
         provider_id: String,
         driver: String,
         #[serde(
@@ -1331,6 +1373,8 @@ wire_enum!(
 
 profiles::profile_object!(
     RootHistoryRecord {
+        #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+        failure: Option<Failure>,
         seq: Sequence,
         at: String,
         run_id: CoreId,
@@ -1903,6 +1947,11 @@ impl RootHistoryPage {
         let mut admission = None;
         for record in &self.records {
             use HistoryRecordType::*;
+            if record.failure.is_some()
+                && (!matches!(record.record_type, RunFinished) || record.state != Some(RunState::Failed))
+            {
+                return Err(BridgeError::protocol("invalid root failure"));
+            }
             if let Some(reason) = &record.reason {
                 if !matches!(record.record_type, RunFinished)
                     || record.state != Some(RunState::Failed)

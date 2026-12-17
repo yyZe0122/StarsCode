@@ -2,6 +2,8 @@
 
 #[cfg(windows)]
 mod desktop;
+#[cfg(windows)]
+mod editor;
 
 #[cfg(windows)]
 fn main() -> Result<(), Box<dyn std::error::Error>> {

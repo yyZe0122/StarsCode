@@ -170,6 +170,8 @@ wire_enum!(
 
 wire_object!(
     pub struct TaskHistoryRecord {
+        #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+        failure: Option<super::Failure>,
         seq: Sequence,
         at: String,
         run_id: CoreId,
@@ -316,10 +318,124 @@ fn valid_task_start_reason(code: &str) -> bool {
     )
 }
 
+// Snapshots travel only in driver.event. Keep them out of the paged
+// history enums and check the complete display payload before forwarding.
+fn validate_driver_snapshot(kind: &str, mut event: Fields) -> BridgeResult<()> {
+    const TYPES: [&str; 4] = ["context_usage", "plan", "commands", "notification"];
+    let invalid = || BridgeError::protocol("invalid driver snapshot");
+    if !TYPES.contains(&kind) {
+        return if TYPES.iter().any(|k| event.0.contains_key(*k)) {
+            Err(invalid())
+        } else {
+            Ok(())
+        };
+    }
+    if event.optional::<CoreId>("task_id")?.is_some() && kind == "context_usage" {
+        return Err(invalid());
+    }
+    let mut data: Fields = event.take(kind)?;
+    event.finish()?;
+    let text = |s: &str| s.len() <= 4096 && !s.contains('\0');
+    match kind {
+        "context_usage" => {
+            match data.optional::<bool>("cleared")? {
+                Some(true) => {}
+                Some(false) => return Err(invalid()),
+                None => {
+                    data.take::<Sequence>("used_tokens")?;
+                    if data.take::<Sequence>("window_tokens")? == Sequence::ZERO || data.take::<bool>("estimated")? {
+                        return Err(invalid());
+                    }
+                }
+            }
+        }
+        "notification" => {
+            let message = data.take::<String>("message")?;
+            if !text(&message) || message.trim().is_empty()
+                || !matches!(data.take::<String>("level")?.as_str(), "info" | "warning" | "error")
+            {
+                return Err(invalid());
+            }
+        }
+        "plan" | "commands" => {
+            let rows: Vec<Fields> = data.take(if kind == "plan" { "entries" } else { "commands" })?;
+            if rows.len() > 128 {
+                return Err(invalid());
+            }
+            let mut bytes = 0;
+            let mut names = std::collections::HashSet::new();
+            for mut row in rows {
+                if kind == "plan" {
+                    let content = row.take::<String>("content")?;
+                    if !text(&content) || content.trim().is_empty()
+                        || !matches!(row.take::<String>("status")?.as_str(), "pending" | "in_progress" | "completed")
+                        || !matches!(row.optional::<String>("priority")?.as_deref(), None | Some("high" | "medium" | "low"))
+                    {
+                        return Err(invalid());
+                    }
+                    bytes += content.len();
+                } else {
+                    let name = row.take::<String>("name")?;
+                    let description = row.optional::<String>("description")?.unwrap_or_default();
+                    let hint = row.optional::<String>("input_hint")?.unwrap_or_default();
+                    bytes += name.len() + description.len() + hint.len();
+                    if name.is_empty() || name.len() > 128
+                        || name.chars().any(|c| c.is_control() || c.is_whitespace())
+                        || !names.insert(name) || !text(&description) || !text(&hint)
+                    {
+                        return Err(invalid());
+                    }
+                }
+                row.finish()?;
+            }
+            if bytes > 64 << 10 {
+                return Err(invalid());
+            }
+        }
+        _ => return Err(invalid()),
+    }
+    data.finish()
+}
+
 impl TreeEvent {
     pub(crate) fn validate_task_state(&self, tree: &CoreId) -> BridgeResult<()> {
+        if !matches!(self.event_type.as_str(), "task.state" | "run.finished" | "driver.event" | "model.called" | "model.measured")
+            && !self.payload.get().trim_start().starts_with('{')
+        {
+            return Ok(());
+        }
+        let mut payload: Fields = decode_json(&self.payload)?;
+        if matches!(self.event_type.as_str(), "model.called" | "model.measured") {
+            return payload.finish();
+        }
+        let failure = payload.optional::<super::Failure>("failure")?.is_some();
+        if self.event_type == "driver.event" {
+            let mut event: Fields = payload.take("event")?;
+            let kind = event.take::<String>("type")?;
+            if event.0.contains_key("failure")
+                || failure && (kind != "task_end"
+                    || event.take::<String>("state")? != "failed")
+            {
+                return Err(BridgeError::protocol("invalid driver event failure"));
+            }
+            if kind == "context_usage" {
+                payload.take::<CoreId>("run_id")?;
+                let binding = payload.take::<Sequence>("binding_seq")?;
+                if binding == Sequence::ZERO || binding >= self.seq {
+                    return Err(BridgeError::protocol("invalid context binding"));
+                }
+                payload.finish()?;
+                return validate_driver_snapshot(&kind, event);
+            } else if payload.0.contains_key("binding_seq") {
+                return Err(BridgeError::protocol("unexpected context binding"));
+            }
+            validate_driver_snapshot(&kind, event)?;
+        } else if failure && (!matches!(self.event_type.as_str(), "task.state" | "run.finished")
+            || payload.0.get("state").map(|raw| decode_json::<String>(raw)).transpose()?.as_deref() != Some("failed"))
+        {
+            return Err(BridgeError::protocol("failure requires a failed terminal"));
+        }
         if self.event_type == "task.state" {
-            let mut payload: Fields = decode_json(&self.payload)?;
             if let Some(reason) = payload.optional::<String>("reason")? {
                 payload.take::<CoreId>("run_id")?;
                 let admission = payload.take::<u64>("admission_seq")?;
@@ -350,7 +466,9 @@ impl TaskHistoryRecord {
         let root = page.task_id == page.tree_id;
         let admission = matches!(self.record_type, RunStarted | TaskAdmitted);
         let tool = matches!(self.record_type, ToolStart | ToolProgress | ToolEnd);
-        if (self.admission_seq == self.seq) != admission
+        if self.failure.is_some() && (!matches!(self.record_type, RunFinished | TaskEnd | TaskState)
+            || self.state.as_deref() != Some("failed"))
+            || (self.admission_seq == self.seq) != admission
             || !admission && self.record_type != SteerApplied && self.input.is_some()
             || self.steer_id.is_some() != (self.record_type == SteerApplied)
             || self

@@ -100,6 +100,9 @@ fn grants_and_private_event_shapes() {
         assert!(parse(&frame).is_err());
     }
     for kind in [
+        "model.called",
+        "model.measured",
+        "backend.baseline",
         "context.changed",
         "backend.progress",
         "context.recall",
