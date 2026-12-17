@@ -2,10 +2,8 @@ package claude
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -13,6 +11,7 @@ import (
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/platform/proctree"
+	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
 const interruptWriteWait = 250 * time.Millisecond
@@ -29,11 +28,12 @@ type userFrame struct {
 	ParentToolUseID *string     `json:"parent_tool_use_id"`
 	ClientComposed  bool        `json:"client_composed,omitempty"`
 	Message         userMessage `json:"message"`
+	images          []providerapi.MediaRef
 }
 
 type userMessage struct {
 	Role    string `json:"role"`
-	Content string `json:"content"`
+	Content any    `json:"content"`
 }
 
 type receiptError struct {
@@ -123,7 +123,6 @@ func (h *Handle) RunTurn(ctx context.Context, input string, opts driver.TurnOpti
 		Message: userMessage{Role: "user", Content: input},
 	}
 	h.handoffReady.Store(!user.ClientComposed)
-	h.turnUser.Store(user)
 	if h.rules.Text != "" {
 		var err error
 		if opts.RulesApplied == nil {
@@ -174,12 +173,23 @@ func (h *Handle) RunTurn(ctx context.Context, input string, opts driver.TurnOpti
 }
 
 func (h *Handle) deliverUser(ctx context.Context, user *userFrame, opts driver.TurnOptions) error {
+	line, err := user.inputLine(ctx, opts)
+	if err != nil {
+		if opts.Handoff != nil {
+			return unconfirmed(err)
+		}
+		return err
+	}
+	if err := opts.ModelCall.Start("", h.model, "", false); err != nil {
+		return err
+	}
+	h.turnUser.Store(user)
 	if opts.Handoff == nil {
-		return h.send(ctx, user, true)
+		return h.sendLine(ctx, line, true)
 	}
 	delivery, cancel := context.WithTimeout(ctx, startupWait)
 	defer cancel()
-	if err := h.send(delivery, user, true); err != nil {
+	if err := h.sendLine(delivery, line, true); err != nil {
 		return unconfirmed(err)
 	}
 	// The reader checks the entire echo before queuing just its identity.
@@ -195,38 +205,6 @@ func (h *Handle) deliverUser(ctx context.Context, user *userFrame, opts driver.T
 	}
 	h.handoffReady.Store(true)
 	return nil
-}
-
-func (f streamFrame) replays(user *userFrame, size int) bool {
-	if f.UUID != user.UUID {
-		return false
-	}
-	text, ok := f.replayText(size)
-	return ok && text == user.Message.Content
-}
-
-func (f streamFrame) replayText(size int) (string, bool) {
-	var message wireMessage
-	if f.Type != "user" || !f.IsReplay || json.Unmarshal(f.Message, &message) != nil || message.Role != "user" {
-		return "", false
-	}
-	raw := message.Content
-	if len(raw) > 0 && raw[0] == '[' {
-		var blocks []struct {
-			Type string
-			Text json.RawMessage
-		}
-		if json.Unmarshal(raw, &blocks) != nil || len(blocks) != 1 || blocks[0].Type != "text" {
-			return "", false
-		}
-		raw = blocks[0].Text
-	}
-	var text string
-	if size-len(raw) > maxProtocolLine || len(raw) == 0 || raw[0] != '"' || json.Unmarshal(raw, &text) != nil ||
-		strings.ContainsRune(text, utf8.RuneError) && !driver.ValidJSONUnicode(raw) {
-		return "", false
-	}
-	return text, true
 }
 
 func unconfirmed(err error) error { return fmt.Errorf("%w: %w", driver.HandoffUnconfirmed, err) }

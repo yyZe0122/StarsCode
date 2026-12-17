@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -158,6 +159,14 @@ func (h *Handle) RunTurn(ctx context.Context, input string, opts driver.TurnOpti
 	if !h.ran.CompareAndSwap(false, true) {
 		return "", errors.New("Codex handle already ran a turn")
 	}
+	// Resume happens before Core admits the turn. Publish any recovered
+	// baseline now, then track advances while verifying and injecting rules.
+	if h.resuming && opts.CommitUsageBaseline != nil {
+		h.commitBaseline = opts.CommitUsageBaseline
+		if err := h.commitBaseline(h.ref, h.usageBase.usage(0)); err != nil {
+			return "", err
+		}
+	}
 	if opts.Approve == nil || opts.Ask == nil {
 		return "", driver.ApprovalUnavailable
 	}
@@ -169,11 +178,29 @@ func (h *Handle) RunTurn(ctx context.Context, input string, opts driver.TurnOpti
 	}
 	if opts.Handoff != nil {
 		if h.resuming && h.resumeTurn == "" || opts.HandoffApplied == nil || opts.Handoff.Bytes() == 0 ||
-			opts.Media != nil || opts.WorkflowPlanet || opts.Tasks.WorkflowStar ||
+			opts.Media != nil || len(opts.Attachments) != 0 || opts.WorkflowPlanet || opts.Tasks.WorkflowStar ||
 			!driver.ValidHandoffInput(input) {
 			return "", driver.InvalidHandoff
 		}
 		input = opts.Handoff.UserMessage(input)
+	}
+	refs, err := turnImages(opts)
+	if err != nil {
+		return "", err
+	}
+	var imageDir string
+	if len(refs) != 0 {
+		imageDir, err = os.MkdirTemp("", "starscode-codex-*")
+		if err != nil {
+			return "", errors.New("could not create private Codex image directory")
+		}
+		// Register before transport teardown so cancellation closes the
+		// app-server before removing files it might still be reading.
+		defer func() {
+			if os.RemoveAll(imageDir) != nil {
+				err = errors.Join(err, errors.New("could not remove temporary Codex images"))
+			}
+		}()
 	}
 	h.rpc.failTurn = opts.Tasks.Cancel
 	h.rpc.bindTurnCleanup(ctx)
@@ -205,6 +232,17 @@ func (h *Handle) RunTurn(ctx context.Context, input string, opts driver.TurnOpti
 			text = ""
 		}
 	}()
+	var params any = turnStartParams{
+		ThreadID: h.ref, Input: [1]inputText{{Type: "text", Text: input}},
+		Effort: h.effort, handoff: opts.Handoff != nil,
+	}
+	if len(refs) != 0 {
+		items, err := imageInputs(ctx, imageDir, input, refs, opts.ReadMedia)
+		if err != nil {
+			return "", err
+		}
+		params = imageTurnStartParams{ThreadID: h.ref, Input: items, Effort: h.effort}
+	}
 	if err := h.verifyTurns(ctx, ""); err != nil {
 		return "", err
 	}
@@ -229,14 +267,14 @@ func (h *Handle) RunTurn(ctx context.Context, input string, opts driver.TurnOpti
 		defer cancel()
 		defer h.rpc.handoff.Store(nil)
 	}
-	params := turnStartParams{
-		ThreadID: h.ref, Input: [1]inputText{{Type: "text", Text: input}},
-		Effort: h.effort, handoff: opts.Handoff != nil,
-	}
 	if err := h.verifyTurns(startCtx, ""); err != nil {
 		return "", err
 	}
-	raw, err := h.rpc.call(startCtx, "turn/start", params, func(message rpcMessage) error {
+	h.commitBaseline = nil
+	request := rpcRequest{Method: "turn/start", Params: params, dispatch: func() error {
+		return opts.ModelCall.Start("", "", "", true)
+	}}
+	raw, err := h.rpc.callRequest(startCtx, request, func(message rpcMessage) error {
 		earlyStart := message.Method == "turn/started"
 		if h.resumeTurn != "" && (message.Method == "thread/rollback" || message.Method == "thread/rolledBack") && unexpectedTurn(message, h.ref, "") {
 			return errors.New("Codex thread rolled back during handoff")
@@ -303,7 +341,7 @@ func (h *Handle) RunTurn(ctx context.Context, input string, opts driver.TurnOpti
 	turn := turnProjection{
 		steering: opts.Steering,
 		threadID: h.ref, turnID: reply.Turn.ID, items: make(map[string]*projectedItem), workspace: h.workspace,
-		total: h.usageBase, emit: emit, workflowPlanet: opts.WorkflowPlanet, childFinal: opts.ChildFinal != nil && !opts.WorkflowPlanet,
+		total: h.usageBase, freshUsage: !h.resuming, emit: emit, workflowPlanet: opts.WorkflowPlanet, childFinal: opts.ChildFinal != nil && !opts.WorkflowPlanet,
 	}
 	jobs, answers, done := startInteractionWorker(work, opts)
 	workerDone = done
@@ -372,6 +410,8 @@ type turnProjection struct {
 	workspace        string
 	items            map[string]*projectedItem
 	total            tokenCounts
+	freshUsage       bool
+	hasContext       bool
 	emit             func(driver.Event)
 	text             strings.Builder
 	workflowPlanet   bool

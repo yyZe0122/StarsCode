@@ -3,6 +3,7 @@ package agentenv
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -39,7 +40,7 @@ func TestPrepareKimiCodeRejectsAnyInstanceMCPEntry(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			requireRejectedLaunch(t, a, f.config, f.workspace, false, "external entry mcp.json is present")
+			requireRejectedLaunch(t, a, f.config, f.workspace, false, "runtime_directory_error")
 			after, err := os.Lstat(entry)
 			if err != nil || !os.SameFile(before, after) || before.Mode() != after.Mode() {
 				t.Fatalf("preparation changed the rejected entry: %v", err)
@@ -66,7 +67,7 @@ func TestPrepareKimiCodeRejectsAuthenticationParentLink(t *testing.T) {
 	other := filepath.Join(f.base, "redirected-config")
 	mkdirFixture(t, other)
 	linkTestDirectory(t, filepath.Join(f.config, "platform"), filepath.Join(other, "platform"))
-	requireRejectedLaunch(t, a, other, f.workspace, false, "authentication directory platform")
+	requireRejectedLaunch(t, a, other, f.workspace, false, "runtime_directory_error")
 	requireAbsent(t, f.auth("acp", a.ID()))
 	checkUnchangedKimiCredential(t, marker, "sibling-login", security)
 }
@@ -119,7 +120,14 @@ func TestPrepareKimiCodeRejectsInvalidCredentialFiles(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				requireRejectedLaunch(t, a, f.config, f.workspace, false, "authentication entry: "+test.detail)
+				policy, err := currentUserDirectories()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := policy.checkKimiAuthEntries(alpha.AuthDir, false); err == nil || !strings.Contains(err.Error(), test.detail) {
+					t.Fatalf("expected rejection of %s, got %v", test.detail, err)
+				}
+				requireRejectedLaunch(t, a, f.config, f.workspace, false, "runtime_directory_error")
 				after, err := os.Lstat(entry)
 				if err != nil || !os.SameFile(before, after) || before.Mode() != after.Mode() {
 					t.Fatalf("preparation changed the rejected entry: %v", err)
@@ -172,7 +180,10 @@ func TestPrepareKimiCodeRejectsAdditionalAuthEntryRedirects(t *testing.T) {
 				}
 			}
 			linkTestDirectory(t, filepath.Dir(marker), entry)
-			requireRejectedLaunch(t, a, f.config, f.workspace, false, "authentication entry: "+test.detail)
+			if _, err := policy.checkKimiAuthEntries(alpha, false); err == nil || !strings.Contains(err.Error(), test.detail) {
+				t.Fatalf("expected rejection of %s, got %v", test.detail, err)
+			}
+			requireRejectedLaunch(t, a, f.config, f.workspace, false, "runtime_directory_error")
 			requireAbsent(t, filepath.Join(alpha, "tmp"))
 			checkUnchangedKimiCredential(t, marker, "sibling-login", security)
 		})

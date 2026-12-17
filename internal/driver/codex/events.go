@@ -13,6 +13,23 @@ import (
 	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
+const rateLimitsUpdated = "account/rateLimits/updated"
+
+// Account notices may arrive before turn/start or outside a thread. Only
+// retain typed fields on this transport, never forward the raw notification.
+func (t *transport) observeRateLimits(raw json.RawMessage) {
+	var notice struct {
+		RateLimits *RateLimitSnapshot `json:"rateLimits"`
+	}
+	if json.Unmarshal(raw, &notice) == nil && notice.RateLimits != nil {
+		t.rateLimits.Merge(*notice.RateLimits)
+	}
+}
+
+// RateLimitUpdates returns sparse observations for this handle's account.
+// Read after RunTurn returns, while the RPC reader is no longer projecting.
+func (h *Handle) RateLimitUpdates() AccountRateLimits { return h.rpc.rateLimits }
+
 type itemNotice struct {
 	ID        string            `json:"id"`
 	Type      string            `json:"type"`
@@ -67,7 +84,7 @@ func (p *turnProjection) project(message rpcMessage) (bool, error) {
 		} `json:"turn"`
 	}
 	if json.Unmarshal(message.Params, &owner) != nil {
-		return false, errors.New("invalid Codex turn notification")
+		return false, providerapi.WithFailure(errors.New("invalid Codex turn notification"), providerapi.OfficialFailure(ID, "protocol_invalid"))
 	}
 	id := owner.TurnID
 	if message.Method == "turn/completed" {
@@ -78,22 +95,22 @@ func (p *turnProjection) project(message rpcMessage) (bool, error) {
 	}
 	var n turnNotice
 	if json.Unmarshal(message.Params, &n) != nil {
-		return false, errors.New("invalid Codex notification payload")
+		return false, providerapi.WithFailure(errors.New("invalid Codex notification payload"), providerapi.OfficialFailure(ID, "protocol_invalid"))
 	}
 	switch message.Method {
 	case "turn/completed":
 		switch n.Turn.Status {
 		case "completed":
 			if p.workflowPlanet && p.final == "" {
-				return true, errors.New("Codex turn lacks a complete final answer")
+				return true, providerapi.WithFailure(errors.New("Codex turn lacks a complete final answer"), providerapi.OfficialFailure(ID, "protocol_invalid"))
 			}
 			return true, nil
 		case "failed":
-			return true, errors.New("Codex turn failed")
+			return true, providerapi.WithFailure(errors.New("Codex turn failed"), providerapi.OfficialFailure(ID, "turn_failed"))
 		case "interrupted":
 			return true, ErrInterrupted
 		default:
-			return false, errors.New("invalid Codex turn completion status")
+			return false, providerapi.WithFailure(errors.New("invalid Codex turn completion status"), providerapi.OfficialFailure(ID, "protocol_invalid"))
 		}
 	case "item/started", "item/completed":
 		done := message.Method == "item/completed"
@@ -356,38 +373,114 @@ func (p *turnProjection) emitText(kind, tool, text string) {
 }
 
 type tokenCounts struct {
-	Total  providerapi.TokenCount `json:"totalTokens"`
-	Input  providerapi.TokenCount `json:"inputTokens"`
-	Cached providerapi.TokenCount `json:"cachedInputTokens"`
-	Write  providerapi.TokenCount `json:"cacheWriteInputTokens"`
-	Output providerapi.TokenCount `json:"outputTokens"`
+	Total, Input, Cached, Write, Output, Reasoning providerapi.TokenCount
+}
+
+type tokenBreakdown struct {
+	Total     *providerapi.TokenCount `json:"totalTokens"`
+	Input     *providerapi.TokenCount `json:"inputTokens"`
+	Cached    *providerapi.TokenCount `json:"cachedInputTokens"`
+	Write     *providerapi.TokenCount `json:"cacheWriteInputTokens"`
+	Output    *providerapi.TokenCount `json:"outputTokens"`
+	Reasoning *providerapi.TokenCount `json:"reasoningOutputTokens"`
 }
 
 type tokenUsage struct {
-	Total *tokenCounts `json:"total"`
-	Last  *tokenCounts `json:"last"`
+	Total              *tokenBreakdown        `json:"total"`
+	Last               *tokenBreakdown        `json:"last"`
+	ModelContextWindow providerapi.TokenCount `json:"modelContextWindow"`
 }
 
-func (u *tokenUsage) valid() bool {
-	return u != nil && u.Total != nil && u.Last != nil && u.Total.valid() && u.Last.valid()
+// Omitted counters retain their baseline without becoming reported zeroes.
+func (b tokenBreakdown) counts(base tokenCounts) (tokenCounts, providerapi.UsageFields) {
+	var fields providerapi.UsageFields
+	set := func(dst, src *providerapi.TokenCount, field providerapi.UsageFields) {
+		if src != nil {
+			*dst = *src
+			fields |= field
+		}
+	}
+	set(&base.Total, b.Total, providerapi.UsageTotal)
+	set(&base.Input, b.Input, providerapi.UsageInput)
+	set(&base.Cached, b.Cached, providerapi.UsageCacheRead)
+	set(&base.Write, b.Write, providerapi.UsageCacheWrite)
+	set(&base.Output, b.Output, providerapi.UsageOutput)
+	set(&base.Reasoning, b.Reasoning, providerapi.UsageReasoning)
+	return base, fields
 }
 
 func (a tokenCounts) subtract(b tokenCounts) tokenCounts {
-	return tokenCounts{a.Total - b.Total, a.Input - b.Input, a.Cached - b.Cached, a.Write - b.Write, a.Output - b.Output}
+	return tokenCounts{
+		Total: a.Total - b.Total, Input: a.Input - b.Input, Cached: a.Cached - b.Cached,
+		Write: a.Write - b.Write, Output: a.Output - b.Output, Reasoning: a.Reasoning - b.Reasoning,
+	}
 }
 
 func (u tokenCounts) valid() bool {
-	return u.Total >= 0 && u.Input >= 0 && u.Cached >= 0 && u.Cached <= u.Input &&
-		u.Write >= 0 && u.Write <= u.Input-u.Cached && u.Output >= 0
+	return u.Total >= 0 && u.Input >= 0 && u.Cached >= 0 && u.Write >= 0 && u.Output >= 0 && u.Reasoning >= 0
 }
 
-func (a *tokenCounts) advance(next tokenCounts) tokenCounts {
+func (u tokenCounts) cacheFits() bool {
+	return u.Cached <= u.Input && u.Write <= u.Input-u.Cached
+}
+
+func (u tokenCounts) usage(reported providerapi.UsageFields) providerapi.Usage {
+	return providerapi.Usage{
+		Reported: reported, TotalTokens: u.Total, ReasoningTokens: u.Reasoning,
+		InputTokens: u.Input - u.Cached - u.Write, OutputTokens: u.Output,
+		CacheReadTokens: u.Cached, CacheWriteTokens: u.Write,
+	}
+}
+
+func (a *tokenCounts) advance(notice *tokenUsage) (*providerapi.Usage, tokenCounts, error) {
+	if notice == nil || notice.Total == nil {
+		return nil, tokenCounts{}, invalidUsage()
+	}
+	next, reported := notice.Total.counts(*a)
+	if !next.valid() {
+		return nil, tokenCounts{}, invalidUsage()
+	}
 	delta := next.subtract(*a)
 	if !delta.valid() {
-		return tokenCounts{} // stale per-thread snapshot
+		return nil, tokenCounts{}, nil // stale per-thread snapshot
+	}
+	// The cache must fit both the cumulative input and this increment.
+	// Keep the preceding cache baseline if the new split is impossible.
+	if !delta.cacheFits() {
+		next.Cached, next.Write = a.Cached, a.Write
+		delta.Cached, delta.Write = 0, 0
+		reported &^= providerapi.UsageCacheRead | providerapi.UsageCacheWrite
+	}
+	if delta == (tokenCounts{}) {
+		return nil, tokenCounts{}, nil // A repeated total cannot date the last sample.
 	}
 	*a = next
-	return delta
+	var last tokenCounts
+	if notice.Last != nil {
+		sample, _ := notice.Last.counts(tokenCounts{})
+		if sample.valid() && sample.cacheFits() {
+			last = sample
+		}
+	}
+	return new(delta.usage(reported)), last, nil
+}
+
+// A fresh thread may explicitly report zero. A restored thread's
+// unchanged cumulative total is not evidence of new activity.
+func (a *tokenCounts) turnUsage(notice *tokenUsage, fresh bool) (*providerapi.Usage, tokenCounts, error) {
+	u, last, err := a.advance(notice)
+	if err == nil && u == nil && fresh && *a == (tokenCounts{}) && notice.Last != nil {
+		latest, _ := notice.Last.counts(tokenCounts{})
+		total, fields := notice.Total.counts(tokenCounts{})
+		if latest == (tokenCounts{}) && total == (tokenCounts{}) && fields != 0 {
+			u = &providerapi.Usage{Reported: fields}
+		}
+	}
+	return u, last, err
+}
+
+func invalidUsage() error {
+	return providerapi.WithFailure(errors.New("invalid Codex token usage"), providerapi.OfficialFailure(ID, "protocol_invalid"))
 }
 
 // A bound thread can replay a historical snapshot before accepting any new
@@ -398,31 +491,45 @@ func (h *Handle) observeResumeUsage(message rpcMessage) error {
 	}
 	var owner turnRef
 	if json.Unmarshal(message.Params, &owner) != nil {
-		return errors.New("invalid Codex token usage notification")
+		return providerapi.WithFailure(errors.New("invalid Codex token usage notification"), providerapi.OfficialFailure(ID, "protocol_invalid"))
 	}
 	if owner.ThreadID != h.ref {
 		return nil
 	}
 	var notice turnNotice
-	if !validItemID(owner.TurnID) || json.Unmarshal(message.Params, &notice) != nil || !notice.TokenUsage.valid() {
-		return errors.New("invalid Codex token usage")
+	if !validItemID(owner.TurnID) || json.Unmarshal(message.Params, &notice) != nil {
+		return invalidUsage()
 	}
-	h.usageBase.advance(*notice.TokenUsage.Total)
-	return nil
+	delta, _, err := h.usageBase.advance(notice.TokenUsage)
+	if delta != nil && h.commitBaseline != nil {
+		return h.commitBaseline(h.ref, h.usageBase.usage(0))
+	}
+	return err
 }
 
 func (p *turnProjection) usage(notice *tokenUsage) error {
-	if !notice.valid() {
-		return errors.New("invalid Codex token usage")
-	}
 	// A new turn ID can still carry the previous request's last sample.
-	// Only a cumulative advance belongs to this turn.
-	usage := p.total.advance(*notice.Total)
-	if usage != (tokenCounts{}) {
-		p.emit(driver.Event{Type: "usage", Usage: &providerapi.Usage{
-			TotalTokens: usage.Total, InputTokens: usage.Input - usage.Cached - usage.Write, OutputTokens: usage.Output,
-			CacheReadTokens: usage.Cached, CacheWriteTokens: usage.Write,
+	// Only a cumulative advance contributes to billable usage.
+	usage, last, err := p.total.turnUsage(notice, p.freshUsage)
+	p.freshUsage = false
+	if err != nil {
+		return err
+	}
+	if usage == nil {
+		return nil
+	}
+	p.emit(driver.Event{Type: "usage", Usage: usage})
+	// Codex measures the context window with the last request's total.
+	// Its input count already includes the cached part of the prompt.
+	used := last.Total
+	if used > 0 && used <= usage.TotalTokens && notice.ModelContextWindow > 0 {
+		p.hasContext = true
+		p.emit(driver.Event{Type: driver.EventContextUsage, ContextUsage: &driver.ContextUsage{
+			UsedTokens: used, WindowTokens: notice.ModelContextWindow,
 		}})
+	} else if p.hasContext {
+		p.hasContext = false
+		p.emit(driver.Event{Type: driver.EventContextUsage, ContextUsage: &driver.ContextUsage{Cleared: true}})
 	}
 	return nil
 }

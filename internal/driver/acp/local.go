@@ -11,14 +11,17 @@ import (
 // ProbeResult contains only optional display metadata and the capabilities of
 // this connection. A subsequent turn negotiates its own session from scratch.
 type ProbeResult struct {
-	AgentName       string         `json:"agent_name,omitempty"`
-	AgentVersion    string         `json:"agent_version,omitempty"`
-	ProtocolVersion int            `json:"protocol_version"`
-	ResumeMethod    string         `json:"resume_method,omitempty"`
+	AgentName       string `json:"agent_name,omitempty"`
+	AgentVersion    string `json:"agent_version,omitempty"`
+	ProtocolVersion int    `json:"protocol_version"`
+	ResumeMethod    string `json:"resume_method,omitempty"`
+	Capabilities    Capabilities
+	AuthMethods     []AuthMethod
 	Options         []SelectOption `json:"options"`
 }
 
 type SelectOption struct {
+	Type         string        `json:"type"`
 	ID           string        `json:"id"`
 	Name         string        `json:"name"`
 	Category     string        `json:"category,omitempty"`
@@ -55,23 +58,29 @@ func Probe(ctx context.Context, launch agentenv.Launch) (result ProbeResult, err
 	if err != nil {
 		return ProbeResult{}, err
 	}
-	h := Handle{transport: t, priorTools: make(map[string]struct{})}
-	fields, err := h.openSession(ctx, "session/new", sessionParams{Cwd: launch.Dir})
-	if err != nil {
-		return ProbeResult{}, err
+	result = ProbeResult{AgentName: caps.name, AgentVersion: caps.version, ProtocolVersion: 1,
+		ResumeMethod: caps.resumeMethod, Capabilities: caps.Capabilities, AuthMethods: caps.authMethods}
+	var fields map[string]json.RawMessage
+	if caps.Options {
+		fields, err = t.control(ctx, "session/options", map[string]string{"cwd": launch.Dir})
+	} else {
+		h := Handle{transport: t, priorTools: make(map[string]struct{})}
+		fields, err = h.openSession(ctx, "session/new", sessionParams{Cwd: launch.Dir})
+		if err == nil && caps.Close {
+			_, err = t.control(ctx, "session/close", map[string]string{"sessionId": h.ref})
+		}
 	}
-	options, err := readOptions(fields["configOptions"])
 	if err != nil {
-		return ProbeResult{}, err
+		return result, err
 	}
-	return ProbeResult{AgentName: caps.name, AgentVersion: caps.version, ProtocolVersion: 1,
-		ResumeMethod: caps.resumeMethod, Options: options}, nil
+	result.Options, err = sessionOptions(fields)
+	return result, err
 }
 
 type localSelection struct {
 	instance, mode, effort string
 	options                []SelectOption
-	selected               map[string]modelSelector
+	selected               map[string]SelectOption
 }
 
 func findOption(options []SelectOption, category string) (SelectOption, bool) {
@@ -87,11 +96,23 @@ func findOption(options []SelectOption, category string) (SelectOption, bool) {
 	return found, found.ID != ""
 }
 
-// A setter can change the choices available for the next setting. Resolve
-// against the latest full snapshot and pin every choice already requested.
+// Pin the session's own defaults before even the first idle drain. Setters
+// may refresh available choices, but only their target may change value.
+func (s *localSelection) bindOptions(fields map[string]json.RawMessage) error {
+	options, err := sessionOptions(fields)
+	if err != nil {
+		return err
+	}
+	s.selected = make(map[string]SelectOption, len(options))
+	for _, o := range options {
+		s.selected[o.ID] = o
+	}
+	s.options = options
+	return s.checkCurrent(fields)
+}
+
 func (h *Handle) confirmLocalOptions(ctx context.Context) error {
 	s := h.local
-	s.selected = make(map[string]modelSelector)
 	for _, choice := range []struct{ category, value string }{
 		{"model", h.modelID}, {"mode", s.mode}, {"thought_level", s.effort},
 	} {
@@ -102,22 +123,25 @@ func (h *Handle) confirmLocalOptions(ctx context.Context) error {
 		if !ok || !option.contains(choice.value) {
 			return errModelOptions
 		}
-		s.selected[choice.category] = modelSelector{id: option.ID, current: choice.value}
-		if err := h.setOption(ctx, option.ID, choice.value); err != nil {
+		if option.CurrentValue == choice.value {
+			continue
+		}
+		option.CurrentValue = choice.value
+		s.selected[option.ID] = option
+		if err := h.setLocalOption(ctx, option, choice.value); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (s *localSelection) observe(raw json.RawMessage) error {
-	options, err := readOptions(raw)
-	if err != nil {
-		return err
+func (s *localSelection) accept(options []SelectOption) error {
+	if len(options) != len(s.selected) {
+		return errModelDrift
 	}
-	for category, want := range s.selected {
-		option, ok := findOption(options, category)
-		if !ok || option.ID != want.id || option.CurrentValue != want.current {
+	for _, option := range options {
+		want, ok := s.selected[option.ID]
+		if !ok || option.Category != want.Category || option.Type != want.Type || option.CurrentValue != want.CurrentValue {
 			return errModelDrift
 		}
 	}

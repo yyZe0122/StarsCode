@@ -28,7 +28,8 @@ func (r turnRunner) RunTurn(ctx context.Context, req driver.TurnRequest, opts dr
 		PromptLanguage: opts.PromptLanguage,
 		Steering:       opts.Steering, Steered: opts.Steered,
 		Emit: opts.Emit, Ask: nativeAsk(opts.Ask),
-		Media: opts.Media, ReadMedia: opts.ReadMedia, WriteImage: opts.WriteImage, GenerateImage: opts.GenerateImage, WorkflowPlanet: opts.WorkflowPlanet,
+		Attachments: opts.Attachments, Media: opts.Media, ReadMedia: opts.ReadMedia,
+		WriteImage: opts.WriteImage, GenerateImage: opts.GenerateImage, WorkflowPlanet: opts.WorkflowPlanet,
 	})
 }
 
@@ -132,21 +133,24 @@ func (h turnHandle) RunTurn(ctx context.Context, input string, opts driver.TurnO
 	if opts.Candidate && !h.opened {
 		return "", driver.InvalidSelection
 	}
-	if opts.ResolveImport != nil && (!h.canImport || opts.Handoff != nil || opts.Media != nil || opts.WriteImage != nil ||
+	hasMedia := len(opts.Attachments) != 0 || opts.Media != nil
+	if opts.ResolveImport != nil && (!h.canImport || opts.Handoff != nil || hasMedia || opts.WriteImage != nil ||
 		opts.HandoffApplied == nil || opts.Candidate || opts.Steered || opts.WorkflowPlanet || opts.Tasks.WorkflowStar ||
 		opts.Tasks.Parent.TaskID != opts.Tasks.Parent.TreeID) {
 		return "", driver.InvalidHandoff
 	}
-	if h.resumeHandoff != nil && opts.Handoff == nil || opts.Handoff != nil && (!h.opened && h.resumeHandoff == nil || opts.Media != nil) {
+	if h.resumeHandoff != nil && opts.Handoff == nil || opts.Handoff != nil && (!h.opened && h.resumeHandoff == nil || hasMedia) {
 		return "", driver.InvalidHandoff
 	}
 	return h.engine.Run(ctx, h.Ref(), input, agent.RunOptions{
+		ModelCall:      opts.ModelCall,
 		PromptLanguage: opts.PromptLanguage,
 		Steering:       opts.Steering, Steered: opts.Steered,
 		Emit: opts.Emit, Ask: nativeAsk(opts.Ask), Selection: &h.selection, Tasks: opts.Tasks, Rules: &h.rules,
 		CompactModel: h.compactModel, RecallContext: opts.RecallContext,
 		Effort: h.effort, Candidate: opts.Candidate, CandidateRootBudget: opts.CandidateRootBudget,
-		Media: opts.Media, ReadMedia: opts.ReadMedia, WriteImage: opts.WriteImage, GenerateImage: opts.GenerateImage, WorkflowPlanet: opts.WorkflowPlanet,
+		Attachments: opts.Attachments, Media: opts.Media, ReadMedia: opts.ReadMedia,
+		WriteImage: opts.WriteImage, GenerateImage: opts.GenerateImage, WorkflowPlanet: opts.WorkflowPlanet,
 		RulesApplied: opts.RulesApplied, Handoff: opts.Handoff, ResolveImport: opts.ResolveImport, HandoffApplied: opts.HandoffApplied,
 		ResumeHandoff: h.resumeHandoff, CommitProgress: opts.CommitProgress, ChildFinal: opts.ChildFinal,
 	})

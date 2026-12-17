@@ -76,9 +76,18 @@ type Capabilities struct {
 	ContextRecall       bool
 	NativeResume        bool
 	SupportsHandoff     bool
-	ImageInput          bool
-	ImageOutput         bool
-	VideoInput          bool
+	// ImageInput requires positive count and per-image ceilings. The
+	// optional request ceiling covers the entire encoded payload.
+	ImageInput           bool
+	MaxImagesPerTurn     int
+	MaxImageBytes        int
+	MaxImageRequestBytes int
+	ContextUsage         bool
+	PlanUpdates          bool
+	CommandUpdates       bool
+	Notifications        bool
+	ImageOutput          bool
+	VideoInput           bool
 }
 
 // Selection is the non-sensitive binding recorded for a committed turn.

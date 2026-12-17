@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 
 	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
@@ -41,6 +42,9 @@ func (c LocalCLI) VerifiedVersion(claudeVersion string) string {
 	case providerconfig.KimiCodeACPProfile:
 		return kimiCodeVersion
 	case providerconfig.AntigravityDriver:
+		if c.SHA256 == "match" && runtime.GOOS == "windows" && runtime.GOARCH == "amd64" && antigravityWindowsAMD64[c.Version] != "" {
+			return c.Version
+		}
 		return AntigravityVersion
 	}
 	return ""
@@ -133,7 +137,7 @@ func inspectLocation(ctx context.Context, instance providerconfig.OfficialInstan
 
 // CheckLocalCLI uses the same exclusions as ProbeExecutable. It never executes
 // the selected program or prepares an authentication or home directory. Only
-// context cancellation and deadline expiry are returned as operation errors.
+// interruption and installation lock failures are operation errors.
 func CheckLocalCLI(ctx context.Context, instance providerconfig.OfficialInstance, configDir string, workspaces []string) (LocalCLI, error) {
 	if instance.ACPProfile() == providerconfig.LocalCommandACPProfile {
 		// A host contract has no upstream release or pinned CLI version.
@@ -161,8 +165,10 @@ func CheckLocalCLI(ctx context.Context, instance providerconfig.OfficialInstance
 		return local, nil
 	}
 	if reportDigest {
-		version, err := nativeVersion(ctx, local.Product, program)
+		version, err := inspectNativeVersion(ctx, local.Product, program)
 		switch err {
+		case ErrInstallationBusy, ErrRuntimeDirectory:
+			return LocalCLI{}, err
 		case nil:
 			local.State, local.Version, local.SHA256 = "detected", version, "match"
 		case errNativeMismatch:

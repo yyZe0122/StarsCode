@@ -1,6 +1,7 @@
 package acp
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/driver/evidence"
+	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
 const (
@@ -25,7 +27,7 @@ var (
 	errUsageUpdate  = errors.New("invalid ACP context window usage")
 	errEventBacklog = errors.New("ACP event callback backlog exceeded its limit")
 	errEventTimeout = errors.New("ACP event callback did not finish")
-	errStagedOutput = errors.New("ACP output exceeded the approval buffer limit")
+	errStagedOutput = errors.New("ACP output exceeded the staging buffer limit")
 )
 
 type toolProjection struct {
@@ -35,16 +37,23 @@ type toolProjection struct {
 }
 
 type turnProjection struct {
-	tools                 map[string]toolProjection
-	out                   *turnOutput
-	workspace             string
-	kimi                  bool
-	instance, lastUsage   string // non-empty instance denotes local-command
-	priorTools, idleTurns map[string]struct{}
-	turnID                string
-	staging               bool
-	staged                []driver.Event
-	stagedBytes           int
+	tools                  map[string]toolProjection
+	out                    *turnOutput
+	workspace              string
+	kimi                   bool
+	instance               string // non-empty instance denotes local-command
+	caps                   Capabilities
+	images                 []providerapi.MediaRef
+	taskKey                *string
+	replyTail, thoughtTail string
+	echoed                 bool
+	lastUsage              *driver.ContextUsage
+	lastCost               string
+	priorTools, idleTurns  map[string]struct{}
+	turnID                 string
+	staging                bool
+	staged                 []driver.Event
+	stagedBytes            int
 }
 
 func (p *turnProjection) update(fields map[string]json.RawMessage) error {
@@ -53,53 +62,53 @@ func (p *turnProjection) update(fields map[string]json.RawMessage) error {
 		return errInvalidUpdate
 	}
 	switch kind {
-	case "agent_message_chunk", "agent_thought_chunk":
-		content, ok := decodeObject(fields["content"])
-		contentType, typed := readString(content["type"])
-		if !ok || !typed || contentType == "" {
-			return errInvalidUpdate
-		}
-		if contentType != "text" {
-			return nil
-		}
-		text, ok := readString(content["text"])
-		if !ok {
-			return errInvalidUpdate
-		}
-		event := "delta"
-		if kind == "agent_thought_chunk" {
-			event = "thinking"
-		}
-		return p.text(event, text)
+	case "agent_message_chunk", "agent_thought_chunk", "user_message_chunk":
+		return p.content(kind, fields["content"])
 	case "tool_call", "tool_call_update":
 		return p.tool(fields, kind == "tool_call")
 	case "usage_update":
 		// These are window snapshots, without a turn-scoped billing total.
-		if !unsignedCount(fields["used"]) || !unsignedCount(fields["size"]) {
-			return errUsageUpdate
-		}
-		if p.instance != "" {
-			return p.contextSnapshot(fields)
-		}
+		return p.contextSnapshot(fields)
+	case "available_commands_update", "plan", "current_mode_update", "config_option_update", "session_info_update", "notice":
+		return p.snapshot(kind, fields)
 	}
 	return nil
 }
 
 func (p *turnProjection) contextSnapshot(fields map[string]json.RawMessage) error {
-	text := string(fields["used"]) + " / " + string(fields["size"]) + " tokens"
+	var usage driver.ContextUsage
+	valid := unsignedCount(fields["used"]) && unsignedCount(fields["size"])
+	if !valid || json.Unmarshal(fields["used"], &usage.UsedTokens) != nil || json.Unmarshal(fields["size"], &usage.WindowTokens) != nil || usage.WindowTokens == 0 {
+		// ACP allows uint64 and an unknown (zero) window. Neither is
+		// necessarily representable as an exact Core context snapshot.
+		if p.lastUsage != nil {
+			p.lastUsage = nil
+			if err := p.publish(driver.Event{Type: driver.EventContextUsage, ContextUsage: &driver.ContextUsage{Cleared: true}}); err != nil {
+				return err
+			}
+		}
+		if !valid {
+			return errUsageUpdate
+		}
+	} else if p.lastUsage == nil || *p.lastUsage != usage {
+		p.lastUsage = &usage
+		if err := p.publish(driver.Event{Type: driver.EventContextUsage, ContextUsage: &usage}); err != nil {
+			return err
+		}
+	}
 	if cost, ok := decodeObject(fields["cost"]); ok {
 		currency, _ := readString(cost["currency"])
 		var amount float64
 		if len(currency) == 3 && strings.IndexFunc(currency, func(r rune) bool { return r < 'A' || r > 'Z' }) < 0 &&
 			!absentOrNull(cost["amount"]) && json.Unmarshal(cost["amount"], &amount) == nil && amount >= 0 {
-			text += " · session cost " + strconv.FormatFloat(amount, 'g', -1, 64) + " " + currency
+			text := "ACP session cost " + strconv.FormatFloat(amount, 'g', -1, 64) + " " + currency
+			if text != p.lastCost {
+				p.lastCost = text
+				return p.notify("info", text)
+			}
 		}
 	}
-	if text == p.lastUsage {
-		return nil
-	}
-	p.lastUsage = text
-	return p.publish(driver.Event{Type: "tool_progress", Tool: "ACP context", Text: text})
+	return nil
 }
 
 func unsignedCount(raw json.RawMessage) bool {
@@ -111,6 +120,18 @@ func unsignedCount(raw json.RawMessage) bool {
 }
 
 func (p *turnProjection) text(event, text string) error {
+	// A single displayed credential can span multiple decoded ACP chunks.
+	if p.taskKey != nil {
+		tail := &p.replyTail
+		if event == "thinking" {
+			tail = &p.thoughtTail
+		}
+		joined := *tail + text
+		if strings.Contains(joined, *p.taskKey) {
+			return errInvalidUpdate
+		}
+		*tail = strings.Clone(joined[max(0, len(joined)-len(*p.taskKey)+1):])
+	}
 	for len(text) > eventTextBytes {
 		// Keep worst-case JSON-escaped events below the Core log frame limit.
 		end := eventTextBytes
@@ -129,10 +150,22 @@ func (p *turnProjection) text(event, text string) error {
 }
 
 func (p *turnProjection) publish(event driver.Event) error {
+	if event.IsSnapshot() && !event.ValidSnapshot((Driver{}).Describe()) {
+		return errInvalidUpdate
+	}
+	size := len(event.Text) + len(event.Tool) + len(event.Type) + 64
+	// Check the composed projection too. Streaming text was checked across
+	// chunk boundaries in text() before splitting it into public deltas.
+	if p.staging && event.IsSnapshot() || p.taskKey != nil && event.Type != "delta" && event.Type != "thinking" {
+		raw, err := json.Marshal(event)
+		if err != nil || p.taskKey != nil && bytes.Contains(raw, []byte(*p.taskKey)) {
+			return errInvalidUpdate
+		}
+		size = len(raw)
+	}
 	if !p.staging {
 		return p.out.push(event)
 	}
-	size := len(event.Text) + len(event.Tool) + len(event.Type) + 64
 	if size > maxStagedOutput-p.stagedBytes {
 		return errStagedOutput
 	}
@@ -275,6 +308,11 @@ func (p *turnProjection) tool(fields map[string]json.RawMessage, create bool) er
 	case tool.status == "in_progress" && status == "pending":
 		return errToolUpdate
 	default:
+		if status != tool.status {
+			if err := p.publish(driver.Event{Type: "tool_progress", Tool: tool.label, Text: status}); err != nil {
+				return err
+			}
+		}
 		tool.status = status
 	}
 	p.tools[id] = tool

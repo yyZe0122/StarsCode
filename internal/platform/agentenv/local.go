@@ -112,15 +112,17 @@ func OfficialScopeContext(ctx context.Context, instance providerconfig.OfficialI
 		return "", launchError(instance, "local authentication", err)
 	}
 	version := (LocalCLI{Product: login.product}).VerifiedVersion(ClaudeVersion)
-	if login.product == providerconfig.CodexDriver || login.product == providerconfig.KimiCodeACPProfile {
+	inspectRelease := login.product == providerconfig.AntigravityDriver ||
+		login.product == providerconfig.CodexDriver && runtime.GOOS == "windows" && runtime.GOARCH == "amd64"
+	if inspectRelease || login.product == providerconfig.CodexDriver || login.product == providerconfig.KimiCodeACPProfile {
 		dirs, err := inspectionDirectories(ctx, configDir, workspaces)
 		if err != nil {
 			return "", launchError(instance, "executable exclusions", err)
 		}
-		if login.product == providerconfig.CodexDriver && runtime.GOOS == "windows" && runtime.GOARCH == "amd64" {
+		if inspectRelease {
 			_, program, err := locateExecutable(ctx, instance, append(dirs.blocked(), login.root), nil)
 			if err == nil {
-				version, err = nativeVersion(ctx, login.product, program)
+				version, err = inspectNativeVersion(ctx, login.product, program)
 			}
 			if err != nil {
 				return "", launchError(instance, "executable", err)
@@ -181,6 +183,8 @@ func (p directoryPolicy) checkLocalLogin(l *localLogin, config string, workspace
 	return p.checkLocalPolicy(l)
 }
 
+const antigravityNoUpdate = "AGY_CLI_DISABLE_AUTO_UPDATE=true"
+
 func (l localLogin) environment() ([]string, error) {
 	var env []string
 	switch l.product {
@@ -193,7 +197,7 @@ func (l localLogin) environment() ([]string, error) {
 	case providerconfig.KimiCodeACPProfile:
 		return []string{"KIMI_CODE_WATCH=false"}, nil
 	case providerconfig.AntigravityDriver:
-		env = append(env, "AGY_CLI_DISABLE_AUTO_UPDATE=true")
+		env = append(env, antigravityNoUpdate)
 	}
 	// Linux Secret Service uses the user's session bus. Do not forward an
 	// arbitrary bus address, extra transports or an entire desktop session.

@@ -49,6 +49,8 @@ func (Driver) Describe() driver.Capabilities {
 	return driver.Capabilities{
 		Modes: []driver.Mode{driver.Agent}, Effects: driver.MutatingEffects | driver.Task,
 		CanBeChild: true, HostTasks: true, NativeResume: true, NeedsApprovalBridge: true, SupportsHandoff: true, ContextRecall: true,
+		ImageInput: true, MaxImagesPerTurn: maxImagesPerTurn, MaxImageBytes: maxImageBytes,
+		MaxImageRequestBytes: maxImageRequestBytes, ContextUsage: true, Notifications: true,
 	}
 }
 
@@ -83,7 +85,7 @@ func (d Driver) Resume(ctx context.Context, backendRef string, spec driver.TurnS
 	return d.bind(ctx, backendRef, spec)
 }
 
-func (d Driver) bind(ctx context.Context, ref string, spec driver.TurnSpec) (driver.Handle, error) {
+func (d Driver) bind(ctx context.Context, ref string, spec driver.TurnSpec) (_ driver.Handle, err error) {
 	if spec.ResumeHandoff != nil {
 		return nil, driver.HandoffResumeUnverified
 	}
@@ -117,6 +119,7 @@ func (d Driver) bind(ctx context.Context, ref string, spec driver.TurnSpec) (dri
 	if err != nil {
 		return nil, err
 	}
+	defer launch.Use.ReleaseOnError(&err)
 	if err := probeVersion(startup, launch); err != nil {
 		return nil, fmt.Errorf("%w: Claude Code version probe: %w", providerconfig.ConfigError, err)
 	}
@@ -155,6 +158,7 @@ func (d Driver) bind(ctx context.Context, ref string, spec driver.TurnSpec) (dri
 	if err != nil {
 		return nil, err
 	}
+	h.use = launch.Use
 	return h, nil
 }
 

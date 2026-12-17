@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
+	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
 func TestPrepareRejectsAuthenticationLinksAndWidePermissions(t *testing.T) {
@@ -25,7 +26,7 @@ func TestPrepareRejectsAuthenticationLinksAndWidePermissions(t *testing.T) {
 			a, b := instance(t, snapshot, "codex", "alpha"), instance(t, snapshot, "codex", "beta")
 			if test == "dangling shared component" {
 				linkTestDirectory(t, filepath.Join(f.base, "missing"), filepath.Join(f.config, "platform"))
-				requireRejectedLaunch(t, a, f.config, f.workspace, false, "platform")
+				requireRejectedLaunch(t, a, f.config, f.workspace, false, "runtime_directory_error")
 				requireAbsent(t, filepath.Join(f.base, "missing"))
 				return
 			}
@@ -40,7 +41,7 @@ func TestPrepareRejectsAuthenticationLinksAndWidePermissions(t *testing.T) {
 			marker := filepath.Join(beta, markerName)
 			writeFixture(t, marker, "marker-beta")
 			alpha := f.auth("codex", "alpha")
-			detail := "authentication"
+
 			if test == "instance link" {
 				linkTestDirectory(t, beta, alpha)
 			} else if test == "identity conflict" {
@@ -52,12 +53,12 @@ func TestPrepareRejectsAuthenticationLinksAndWidePermissions(t *testing.T) {
 				switch test {
 				case "credential symlink", "dotenv symlink":
 					linkTestFile(t, marker, filepath.Join(alpha, markerName))
-					detail = "authentication entry " + markerName
+
 				case "credential hardlink", "dotenv hardlink":
 					if err := os.Link(marker, filepath.Join(alpha, markerName)); err != nil {
 						t.Fatal(err)
 					}
-					detail = "authentication entry " + markerName
+
 				case "private child link":
 					if err := os.Remove(filepath.Join(alpha, "tmp")); err != nil {
 						t.Fatal(err)
@@ -69,7 +70,7 @@ func TestPrepareRejectsAuthenticationLinksAndWidePermissions(t *testing.T) {
 			}
 			before := entrySecurity(t, alpha)
 			markerBefore := entrySecurity(t, marker)
-			requireRejectedLaunch(t, a, f.config, f.workspace, false, detail)
+			requireRejectedLaunch(t, a, f.config, f.workspace, false, "runtime_directory_error")
 			if entrySecurity(t, alpha) != before || entrySecurity(t, marker) != markerBefore {
 				t.Fatal("rejection changed directory or credential permissions")
 			}
@@ -93,7 +94,7 @@ func TestPrepareRejectsWideCredentialPermissions(t *testing.T) {
 	writeFixture(t, marker, "login-marker")
 	openCredentialPermissions(t, marker)
 	before := entrySecurity(t, marker)
-	requireRejectedLaunch(t, a, f.config, f.workspace, false, "authentication entry auth.json")
+	requireRejectedLaunch(t, a, f.config, f.workspace, false, "runtime_directory_error")
 	if entrySecurity(t, marker) != before {
 		t.Fatal("rejection changed the credential permissions")
 	}
@@ -138,7 +139,7 @@ func TestPrepareRejectsAuthenticationInsideWorkspaceGitDesktopAndTemp(t *testing
 	mkdirFixture(t, plain)
 	mapped := filepath.Join(f.base, "linked-config")
 	linkTestDirectory(t, plain, mapped)
-	requireRejectedLaunch(t, a, mapped, f.workspace, false, "overlaps the workspace")
+	requireRejectedLaunch(t, a, mapped, f.workspace, false, "runtime_directory_error")
 	requireAbsent(t, filepath.Join(plain, "platform"))
 
 	repo, linked, bare := filepath.Join(f.base, "git-repo"), filepath.Join(f.base, "git-linked"), filepath.Join(f.base, "git-bare")
@@ -153,7 +154,7 @@ func TestPrepareRejectsAuthenticationInsideWorkspaceGitDesktopAndTemp(t *testing
 	for _, root := range []string{repo, linked, bare, filepath.Join(repo, ".git"), filepath.Join(repo, ".git", "worktrees", filepath.Base(linked))} {
 		cfg := filepath.Join(root, "fixture-config")
 		mkdirFixture(t, cfg)
-		requireRejectedLaunch(t, a, cfg, f.workspace, false, "Git")
+		requireRejectedLaunch(t, a, cfg, f.workspace, false, "runtime_directory_error")
 		requireAbsent(t, filepath.Join(cfg, "platform"))
 	}
 
@@ -165,7 +166,7 @@ func TestPrepareRejectsAuthenticationInsideWorkspaceGitDesktopAndTemp(t *testing
 	for _, root := range []string{filepath.Join(home, "Desktop"), t.TempDir()} {
 		cfg := filepath.Join(root, "fixture-config")
 		mkdirFixture(t, cfg)
-		requireRejectedLaunch(t, a, cfg, f.workspace, false, "desktop or temporary")
+		requireRejectedLaunch(t, a, cfg, f.workspace, false, "runtime_directory_error")
 		requireAbsent(t, filepath.Join(cfg, "platform"))
 	}
 
@@ -173,7 +174,7 @@ func TestPrepareRejectsAuthenticationInsideWorkspaceGitDesktopAndTemp(t *testing
 		t.Fatal(err)
 	}
 	root := f.auth("codex", "alpha")
-	requireRejectedLaunch(t, a, f.config, filepath.Join(root, "tmp"), false, "overlaps the workspace")
+	requireRejectedLaunch(t, a, f.config, filepath.Join(root, "tmp"), false, "runtime_directory_error")
 }
 
 func TestPrepareSearchesOnlyVerifiedExecutableLocations(t *testing.T) {
@@ -217,12 +218,12 @@ func TestPrepareSearchesOnlyVerifiedExecutableLocations(t *testing.T) {
 			t.Fatal("the child PATH contains a rejected executable's parent directory")
 		}
 		useStartupPATH(t, linkedFiles)
-		requireRejectedLaunch(t, a, f.config, f.workspace, false, "executable")
+		requireRejectedLaunch(t, a, f.config, f.workspace, false, "executable_unsafe")
 		requireAbsent(t, decoyReceipt)
 	})
 
 	useStartupPATH(t, "", ".", "relative", f.workspace, linkDir)
-	requireRejectedLaunch(t, a, f.config, f.workspace, false, "executable")
+	requireRejectedLaunch(t, a, f.config, f.workspace, false, "executable_missing")
 	explicit := filepath.Join(f.install, name)
 	snapshot = f.snapshot(t, fmt.Sprintf(`"alpha":{"driver":"codex","executable":%q}`, explicit))
 	plan, err = Prepare(instance(t, snapshot, "codex", "alpha"), f.config, f.workspace, false)
@@ -230,15 +231,15 @@ func TestPrepareSearchesOnlyVerifiedExecutableLocations(t *testing.T) {
 		t.Fatalf("explicit installation with unusable startup PATH failed: %v", err)
 	}
 	useStartupPATH(t, f.base)
-	requireRejectedLaunch(t, a, f.config, f.workspace, false, "no executable installation")
+	requireRejectedLaunch(t, a, f.config, f.workspace, false, "executable_missing")
 
 	invalid := filepath.Join(f.base, executableName("not-executable"))
 	writeFixture(t, invalid, "not an executable image")
 	snapshot = f.snapshot(t, fmt.Sprintf(`"alpha":{"driver":"codex","executable":%q}`, invalid))
-	requireRejectedLaunch(t, instance(t, snapshot, "codex", "alpha"), f.config, f.workspace, false, "executable")
+	requireRejectedLaunch(t, instance(t, snapshot, "codex", "alpha"), f.config, f.workspace, false, "executable_unsafe")
 	shell := writeShellWrapper(t, f.base, decoyReceipt)
 	snapshot = f.snapshot(t, fmt.Sprintf(`"alpha":{"driver":"codex","executable":%q}`, shell))
-	requireRejectedLaunch(t, instance(t, snapshot, "codex", "alpha"), f.config, f.workspace, false, "executable")
+	requireRejectedLaunch(t, instance(t, snapshot, "codex", "alpha"), f.config, f.workspace, false, "executable_unsafe")
 	requireAbsent(t, decoyReceipt)
 }
 
@@ -252,13 +253,13 @@ func TestPrepareEphemeralAndUnmappedACPHaveNoSideEffects(t *testing.T) {
 	a, acp, claude := instance(t, snapshot, "codex", "alpha"), instance(t, snapshot, "acp", "protocol"), instance(t, snapshot, "claude", "claude")
 	before := snapshotEntries(t, f.config)
 	for _, configured := range []providerconfig.OfficialInstance{a, acp, claude} {
-		requireRejectedLaunch(t, configured, f.config, f.workspace, true, "ephemeral")
+		requireRejectedLaunch(t, configured, f.config, f.workspace, true, "config_invalid")
 	}
-	requireRejectedLaunch(t, a, filepath.Join(f.base, "missing-config"), "invalid-workspace", true, "ephemeral")
+	requireRejectedLaunch(t, a, filepath.Join(f.base, "missing-config"), "invalid-workspace", true, "config_invalid")
 	if !maps.Equal(before, snapshotEntries(t, f.config)) {
 		t.Fatal("ephemeral preparation created or changed entries")
 	}
-	requireRejectedLaunch(t, acp, f.config, f.workspace, false, "no verified authentication directory mapping")
+	requireRejectedLaunch(t, acp, f.config, f.workspace, false, "config_invalid")
 	requireAbsent(t, filepath.Join(f.config, "platform"))
 
 	if _, err := Prepare(a, f.config, f.workspace, false); err != nil {
@@ -268,7 +269,7 @@ func TestPrepareEphemeralAndUnmappedACPHaveNoSideEffects(t *testing.T) {
 	writeFixture(t, marker, "marker-preserved")
 	before = snapshotEntries(t, f.config)
 	permissions := entrySecurity(t, marker)
-	requireRejectedLaunch(t, a, f.config, f.workspace, true, "ephemeral")
+	requireRejectedLaunch(t, a, f.config, f.workspace, true, "config_invalid")
 	after := snapshotEntries(t, f.config)
 	if !maps.Equal(before, after) {
 		for path, entry := range before {
@@ -289,12 +290,13 @@ func TestPrepareEphemeralAndUnmappedACPHaveNoSideEffects(t *testing.T) {
 	requireAbsent(t, receipt)
 }
 
-func requireRejectedLaunch(t *testing.T, configured providerconfig.OfficialInstance, config, workspace string, ephemeral bool, detail string) {
+func requireRejectedLaunch(t *testing.T, configured providerconfig.OfficialInstance, config, workspace string, ephemeral bool, code string) {
 	t.Helper()
 	launch, err := Prepare(configured, config, workspace, ephemeral)
+	failure := providerapi.FailureOf(err)
 	if launch.Path != "" || launch.Dir != "" || launch.AuthDir != "" || launch.Env != nil || launch.ArgsPrefix != nil ||
-		!errors.Is(err, providerconfig.ConfigError) || !strings.Contains(err.Error(), detail) {
-		t.Fatalf("expected an empty launch and config_error for %s, got %v", detail, err)
+		!errors.Is(err, providerconfig.ConfigError) || failure == nil || failure.Code != code || err.Error() != code {
+		t.Fatalf("expected empty launch and %s, got %v (%+v)", code, err, failure)
 	}
 	if strings.Contains(err.Error(), configured.Executable()) && filepath.IsAbs(configured.Executable()) {
 		t.Fatal("error disclosed the configured executable value")

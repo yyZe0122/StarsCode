@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -39,18 +38,19 @@ func TestTurnCancelDrainsTailAndKeepsOutcome(t *testing.T) {
 			if before != (driver.Event{Type: "delta", Text: "before"}) || start != (driver.Event{Type: "tool_start", Tool: "read"}) {
 				t.Fatalf("before cancel: %+v, %+v", before, start)
 			}
+			if progress := waitForResult(t, projected); progress != (driver.Event{Type: "tool_progress", Tool: "read", Text: "in_progress"}) {
+				t.Fatalf("unexpected progress before cancellation: %+v", progress)
+			}
 			text, err := h.RunTurn(t.Context(), "second prompt", driver.TurnOptions{})
 			assertTurnError(t, text, err, errTurnUsed)
 			at := time.Now()
 			cancel(driver.Cancellation{At: at, Cause: context.Canceled})
 			result := waitForResult(t, done)
 			requireCancellation(t, result.err, at)
-			if result.text != "before tail" || len(projected) != 2 {
+			// Drain the protocol through the prompt response, but never publish
+			// late tool settlements or text after cancellation.
+			if result.text != "before" || len(projected) != 0 {
 				t.Fatalf("cancelled turn = %+v, pending events = %d", result, len(projected))
-			}
-			tail := []driver.Event{<-projected, <-projected}
-			if !reflect.DeepEqual(tail, []driver.Event{{Type: "tool_end", Tool: "read", ToolEvidence: &driver.ToolEvidence{Kind: "read", State: "completed"}}, {Type: "delta", Text: " tail"}}) {
-				t.Fatalf("cancel tail = %+v", tail)
 			}
 			requireTreeClose(t, h)
 			text, err = h.RunTurn(t.Context(), "third prompt", driver.TurnOptions{})

@@ -30,22 +30,22 @@ func TestPrepareValidatesUnixScriptInterpreter(t *testing.T) {
 	for _, test := range []struct {
 		name, shebang string
 		path          []string
-		wantError     string
+		reject        bool
 	}{
-		{"workspace interpreter", workspaceNode, []string{f.install}, "script interpreter: program location"},
-		{"Git interpreter", gitNode, []string{f.install}, "inside a Git working tree"},
-		{"first PATH interpreter points into workspace", "/usr/bin/env node", []string{linked, f.install}, "script interpreter on PATH: program location"},
-		{"complex env flags", "/usr/bin/env -S node --flag", []string{f.install}, "env shebang requires a simple interpreter name"},
-		{"nushell env wrapper", "/usr/bin/env nu", []string{f.install}, "shell wrappers are not executable installations"},
-		{"verified direct interpreter", installedNode, []string{f.install}, ""},
-		{"verified PATH interpreter", "/usr/bin/env node", []string{f.workspace, f.install}, ""},
-		{"verified env split interpreter", "/usr/bin/env -S node", []string{f.install}, ""},
+		{"workspace interpreter", workspaceNode, []string{f.install}, true},
+		{"Git interpreter", gitNode, []string{f.install}, true},
+		{"first PATH interpreter points into workspace", "/usr/bin/env node", []string{linked, f.install}, true},
+		{"complex env flags", "/usr/bin/env -S node --flag", []string{f.install}, true},
+		{"nushell env wrapper", "/usr/bin/env nu", []string{f.install}, true},
+		{"verified direct interpreter", installedNode, []string{f.install}, false},
+		{"verified PATH interpreter", "/usr/bin/env node", []string{f.workspace, f.install}, false},
+		{"verified env split interpreter", "/usr/bin/env -S node", []string{f.install}, false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			useStartupPATH(t, test.path...)
 			writeExecutableFixture(t, script, "#!"+test.shebang+"\n")
-			if test.wantError != "" {
-				requireRejectedLaunch(t, a, f.config, f.workspace, false, test.wantError)
+			if test.reject {
+				requireRejectedLaunch(t, a, f.config, f.workspace, false, "executable_unsafe")
 				return
 			}
 			launch, err := Prepare(a, f.config, f.workspace, false)
@@ -71,7 +71,7 @@ func TestPrepareVerifiesEnvInterpreterOnFinalPATH(t *testing.T) {
 	useStartupPATH(t, discarded, linked, f.install)
 	snapshot := f.snapshot(t, `"alpha":{"driver":"codex","executable":"codex"}`)
 	a := instance(t, snapshot, "codex", "alpha")
-	requireRejectedLaunch(t, a, f.config, f.workspace, false, "script interpreter on PATH: program location")
+	requireRejectedLaunch(t, a, f.config, f.workspace, false, "executable_unsafe")
 	requireAbsent(t, f.auth("codex", "alpha"))
 }
 
@@ -84,15 +84,15 @@ func TestPrepareRejectsUnrecognizedUnixExecutableFormats(t *testing.T) {
 	snapshot := f.snapshot(t, fmt.Sprintf(`"alpha":{"driver":"codex","executable":"codex"},"explicit":{"driver":"codex","executable":%q}`, invalid))
 	bare := instance(t, snapshot, "codex", "alpha")
 	explicit := instance(t, snapshot, "codex", "explicit")
-	for _, test := range []struct{ name, contents, detail string }{
-		{"empty", "", "executable file is empty"},
-		{"plain text", "not an executable\n", "not a Unix executable image or supported script"},
-		{"truncated elf magic", "\x7fELF", "not a Unix executable image or supported script"},
-		{"truncated macho magic", "\xfe\xed\xfa\xcf", "not a Unix executable image or supported script"},
+	for _, test := range []struct{ name, contents string }{
+		{"empty", ""},
+		{"plain text", "not an executable\n"},
+		{"truncated elf magic", "\x7fELF"},
+		{"truncated macho magic", "\xfe\xed\xfa\xcf"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			writeExecutableFixture(t, invalid, test.contents)
-			requireRejectedLaunch(t, explicit, f.config, f.workspace, false, test.detail)
+			requireRejectedLaunch(t, explicit, f.config, f.workspace, false, "executable_unsafe")
 			launch, err := Prepare(bare, f.config, f.workspace, false)
 			if err != nil || launch.Path != filepath.Join(f.install, "codex") || mapEnvironment(t, launch.Env)["PATH"] != f.install {
 				t.Fatalf("expected the next verified installation and a PATH without the rejected candidate: %v", err)
@@ -114,6 +114,6 @@ func TestPrepareKimiCodeRequiresNativeUnixExecutable(t *testing.T) {
 	writeExecutableFixture(t, program, "#!"+interpreter+"\n")
 	setKimiFixtureDigest(t, program)
 	a, _ := kimiInstances(t, f, program)
-	requireRejectedLaunch(t, a, f.config, f.workspace, false, "requires a native executable image")
+	requireRejectedLaunch(t, a, f.config, f.workspace, false, "executable_unsafe")
 	requireAbsent(t, filepath.Join(f.config, "platform"))
 }

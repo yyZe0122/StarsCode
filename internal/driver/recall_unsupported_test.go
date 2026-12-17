@@ -17,9 +17,8 @@ func TestUnsupportedDriversRejectRecall(t *testing.T) {
 		t.Error("unexpected recall")
 		return driver.RecallResult{}, nil
 	}}
-	for _, handle := range []driver.Handle{&acp.Handle{}, &antigravity.Handle{}} {
-		if _, err := handle.RunTurn(t.Context(), "input", opts); err != driver.PermissionUnsupported {
-			t.Fatal(err)
-		}
+	// ACP requires a bound transport. Its rejection is checked with the wire fixture.
+	if _, err := (&antigravity.Handle{}).RunTurn(t.Context(), "input", opts); err != driver.PermissionUnsupported {
+		t.Fatal(err)
 	}
 }

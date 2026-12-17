@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/yyZe0122/starscode/v2/internal/promptlang"
+	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
 // ParentRef identifies one admission in an active run. The host supplies it.
@@ -203,6 +204,28 @@ func (n AdmittedNode) AddReceipt(data map[string]string) {
 	}
 }
 
+// MCPTaskHost is scoped to one invocation. The MCP bridge checks registered
+// tool names and decodes arguments before calling this surface. No process,
+// Core or scheduler object is exposed to the external agent.
+type MCPTaskHost interface {
+	DispatchTask(context.Context, TaskWork) (TaskResult, error)
+	ModelPage(context.Context, ListModelsArguments, time.Time) TaskResult
+}
+
+func (hooks TaskHooks) DispatchTask(ctx context.Context, work TaskWork) (TaskResult, error) {
+	if hooks.Dispatch == nil {
+		return TaskResult{}, PermissionUnsupported
+	}
+	results, err := hooks.Dispatch(ctx, []TaskWork{work})
+	if err != nil {
+		return TaskResult{}, err
+	}
+	if len(results) != 1 {
+		return TaskResult{}, InvalidSelection
+	}
+	return results[0], nil
+}
+
 // TaskWork has passed tool validation. The host selects the driver for a
 // tool prompt. Run lets Native reuse its parent's meter for a Native child.
 type TaskWork struct {
@@ -250,8 +273,21 @@ func (r TaskResult) ForToolIn(lang promptlang.Language) TaskResult {
 	unbound := lang.Text("未能确认官方会话。此 task_id 只能用于查询历史。禁止用它续接、编造 UUID 或自动重新提交任务。",
 		"No official session was confirmed. This task_id is for history only. Do not resume it, invent a UUID, or automatically resubmit the task.")
 	if r.StartReason == "" {
-		if r.Node.TaskID == "" && r.Text == "" && errors.Is(r.Err, TaskNotResumable) {
+		switch {
+		case r.Node.TaskID == "" && r.Text == "" && errors.Is(r.Err, TaskNotResumable):
 			r.Text, r.Err = unbound, TaskNotResumable
+		case errors.Is(r.Err, context.Canceled):
+			r.Err = context.Canceled
+		case errors.Is(r.Err, context.DeadlineExceeded):
+			r.Err = context.DeadlineExceeded
+		case r.Err != nil:
+			if f := providerapi.FailureOf(r.Err); f != nil {
+				r.Err = providerapi.WithFailure(r.Err, f)
+			} else if code, ok := errors.AsType[SelectionError](r.Err); ok {
+				r.Err = code
+			} else {
+				r.Err = providerapi.WithFailure(r.Err, providerapi.NewFailure("turn_unknown"))
+			}
 		}
 		return r
 	}

@@ -11,6 +11,7 @@ import (
 
 	"github.com/yyZe0122/starscode/v2/internal/platform/proctree"
 	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
+	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
 const CodexVersion = "0.171.0"
@@ -25,7 +26,7 @@ func ProbeCodex(ctx context.Context, launch Launch) error {
 	}
 	actual := strings.TrimSuffix(strings.TrimSuffix(string(output), "\n"), "\r")
 	if actual != "codex-cli "+launch.CodexVersion {
-		return fmt.Errorf("%w: expected codex-cli %s", providerconfig.ConfigError, launch.CodexVersion)
+		return providerapi.WithFailure(providerconfig.ConfigError, providerapi.OfficialFailure(providerconfig.CodexDriver, "version_mismatch"))
 	}
 	return nil
 }
@@ -36,7 +37,7 @@ func runLocalProbe(ctx context.Context, cmd *exec.Cmd, name string, limit int64)
 	}
 	p, err := proctree.StartInteractive(cmd)
 	if err != nil {
-		return nil, errors.New("unable to start the managed probe")
+		return nil, providerapi.WithFailure(errors.New("unable to start the managed probe"), providerapi.OfficialFailure(providerconfig.CodexDriver, "process_start"))
 	}
 	stderr := make(chan error, 1)
 	go func() {
@@ -71,13 +72,17 @@ func runLocalProbe(ctx context.Context, cmd *exec.Cmd, name string, limit int64)
 		return nil, ctx.Err()
 	case read := <-out:
 		if read.err != nil || int64(len(read.data)) > limit {
-			return nil, errors.New("invalid or oversized probe output")
+			return nil, providerapi.WithFailure(errors.New("invalid or oversized probe output"), providerapi.OfficialFailure(providerconfig.CodexDriver, "protocol_invalid"))
 		}
-		if _, err := p.WaitContext(ctx); err != nil {
+		if state, err := p.WaitContext(ctx); err != nil {
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
-			return nil, errors.New("probe exited unsuccessfully")
+			f := providerapi.OfficialFailure(providerconfig.CodexDriver, "process_exit")
+			if state != nil {
+				f.ExitCode = new(int32(state.ExitCode()))
+			}
+			return nil, providerapi.WithFailure(errors.New("probe exited unsuccessfully"), f)
 		}
 		return read.data, nil
 	}

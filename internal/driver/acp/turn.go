@@ -11,6 +11,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
+	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
 var errTurnUsed = errors.New("ACP handle already ran a turn")
@@ -30,9 +31,6 @@ type turnResult struct {
 func (h *Handle) RunTurn(ctx context.Context, input string, opts driver.TurnOptions) (string, error) {
 	if !h.ran.CompareAndSwap(false, true) {
 		return "", errTurnUsed
-	}
-	if opts.RecallContext != nil {
-		return "", driver.PermissionUnsupported
 	}
 	req := turnRequest{ctx: ctx, input: input, opts: opts, done: make(chan turnResult, 1)}
 	t := h.transport
@@ -55,6 +53,11 @@ func (h *Handle) serve() {
 		select {
 		case <-t.work.Done():
 		case <-t.closing.Done():
+			if h.caps.Close && t.rootError(nil) == nil && t.work.Err() == nil {
+				ctx, cancel := t.budget.protocolContext()
+				_, t.idleFault = t.control(ctx, "session/close", map[string]string{"sessionId": h.ref})
+				cancel()
+			}
 		case <-t.failed:
 		case m := <-t.incoming:
 			t.idleFault = h.idleMessage(m, !used)
@@ -84,6 +87,9 @@ func (h *Handle) serve() {
 				}
 			}
 		}
+		if h.bridge != nil {
+			h.bridge.close()
+		}
 		_ = t.reclaimAfter(t.work, t.idleFault)
 		return
 	}
@@ -96,7 +102,7 @@ func (h *Handle) idleMessage(m rpcMessage, checkModel bool) error {
 	update, err := checkUpdateSession(m, h.ref)
 	if err == nil && checkModel {
 		h.notePrePromptTool(update, true)
-		err = h.checkSelectionUpdate(update)
+		err = h.beforePrompt(update)
 	}
 	return err
 }
@@ -133,6 +139,9 @@ func (h *Handle) runTurn(req turnRequest) (string, error) {
 
 	if err := h.preparePrompt(ctx, req); err != nil {
 		cancel()
+		if h.bridge != nil {
+			h.bridge.close()
+		}
 		if cause := h.localCancellation(req.ctx); cause != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
 			err = cause
 		}
@@ -141,10 +150,11 @@ func (h *Handle) runTurn(req turnRequest) (string, error) {
 
 	turn := promptTurn{
 		turnProjection: turnProjection{
+			caps: h.caps, images: req.opts.Attachments, taskKey: t.taskKey.Load(),
 			tools: make(map[string]toolProjection), out: startOutput(req.opts.Emit),
 			workspace: h.workspace, kimi: h.kimi, priorTools: h.priorTools, idleTurns: h.idleTurns,
 		},
-		rpcIDs: t.rpcIDs, toolIDs: make(map[string]*permissionRequest),
+		rpcIDs: t.rpcIDs, toolIDs: make(map[string]*permissionRequest), hooks: req.opts.Tasks,
 	}
 	if h.local != nil {
 		turn.instance = h.local.instance
@@ -165,14 +175,35 @@ func (h *Handle) runTurn(req turnRequest) (string, error) {
 			return req.opts.HandoffApplied(handoff.SHA256())
 		}
 	}
-	written, end := h.writePrompt(ctx, id, req.input, &turn)
+	if len(req.opts.Attachments) > 0 {
+		t.replay.Store(&userReplay{ref: h.ref, window: id, images: req.opts.Attachments})
+		defer t.replay.Store(nil)
+	}
+	written, end := h.writePrompt(ctx, id, req.input, &turn, req.opts)
+	if written && end.err == nil && ctx.Err() == nil {
+		for _, update := range h.initial {
+			if end.err = turn.update(update); end.err != nil {
+				break
+			}
+		}
+		h.initial = nil
+	}
 	worker, stopWorker := context.WithCancelCause(ctx)
 	defer stopWorker(nil)
 	if stop := h.promptCancellation(req.ctx, end.buffered); stop.terminal() {
 		end.err, end.localCancel = stop.err, stop.localCancel
 	} else if end.err == nil {
+		if h.bridge != nil {
+			h.bridge.live.Store(turn.applyHandoff == nil)
+		}
 		jobs, answers := h.approvalWorker(worker, req.opts)
 		end = h.receivePrompt(ctx, req.ctx, id, &turn, end.buffered, jobs, answers)
+	}
+	if h.bridge != nil {
+		h.bridge.live.Store(false)
+		if turn.activeTask != nil && end.err == nil {
+			end.err = errUnresolved
+		}
 	}
 	if end.err != nil {
 		if turn.applyHandoff != nil && !end.localCancel {
@@ -186,19 +217,32 @@ func (h *Handle) runTurn(req turnRequest) (string, error) {
 		}
 		at := cleanupStart(req.ctx, end.err)
 		t.budget.start(at)
-		if !end.localCancel && (len(turn.pending) != 0 || errors.Is(end.err, ErrInterrupted)) && req.opts.Tasks.Cancel != nil {
+		if !end.localCancel && (len(turn.pending) != 0 || turn.activeTask != nil || errors.Is(end.err, ErrInterrupted)) && req.opts.Tasks.Cancel != nil {
 			// Core records the original cause before its synchronous approval
 			// callback can observe the worker cancellation.
 			req.opts.Tasks.Cancel(driver.Cancellation{At: at, Cause: end.err})
 		}
 	}
 	stopWorker(end.err)
+	if h.bridge != nil {
+		h.bridge.close()
+	}
 	return h.finishPrompt(ctx, req.ctx, id, written, &turn, end)
 }
 
 func (h *Handle) preparePrompt(ctx context.Context, req turnRequest) error {
-	if opts := req.opts; h.local != nil && (opts.Media != nil || opts.WriteImage != nil || opts.GenerateImage != nil ||
-		opts.WorkflowPlanet || opts.Tasks.WorkflowStar || opts.Tasks.Parent.TaskID != opts.Tasks.Parent.TreeID) {
+	opts := req.opts
+	if opts.Media != nil && (len(opts.Attachments) != 1 || opts.Attachments[0] != *opts.Media) {
+		return driver.ModalityUnsupported
+	}
+	if len(opts.Attachments) > 0 && (!h.caps.Image || opts.ReadMedia == nil || len(opts.Attachments) > providerapi.MaxImagesPerTurn) {
+		return driver.ModalityUnsupported
+	}
+	if h.bridge != nil && !h.bridge.ready(opts) {
+		return driver.PermissionUnsupported
+	}
+	if opts.RecallContext != nil || opts.WriteImage != nil || opts.GenerateImage != nil ||
+		opts.WorkflowPlanet || opts.Tasks.WorkflowStar || h.child != (opts.Tasks.Parent.TaskID != opts.Tasks.Parent.TreeID) {
 		return driver.PermissionUnsupported
 	}
 	if req.opts.Approve == nil {
@@ -217,7 +261,7 @@ func (h *Handle) preparePrompt(ctx context.Context, req turnRequest) error {
 		return driver.InvalidHandoff
 	}
 	if opts := req.opts; opts.Handoff != nil {
-		if h.resuming || opts.HandoffApplied == nil || opts.Handoff.Bytes() == 0 || !driver.ValidHandoffInput(req.input) || opts.Media != nil ||
+		if h.resuming || opts.HandoffApplied == nil || opts.Handoff.Bytes() == 0 || !driver.ValidHandoffInput(req.input) || opts.Media != nil || len(opts.Attachments) != 0 ||
 			opts.WriteImage != nil || opts.WorkflowPlanet || opts.Tasks.WorkflowStar || opts.Tasks.Parent.TaskID != opts.Tasks.Parent.TreeID {
 			return driver.InvalidHandoff
 		}
@@ -344,7 +388,7 @@ func (end promptEnd) withPending(turn *promptTurn) promptEnd {
 	return end
 }
 
-func (h *Handle) writePrompt(ctx context.Context, id int64, input string, turn *promptTurn) (bool, promptEnd) {
+func (h *Handle) writePrompt(ctx context.Context, id int64, input string, turn *promptTurn, opts driver.TurnOptions) (bool, promptEnd) {
 	ctx, abort := context.WithCancel(ctx)
 	defer abort()
 	var end promptEnd
@@ -355,7 +399,32 @@ func (h *Handle) writePrompt(ctx context.Context, id int64, input string, turn *
 	request := rpcRequest{Version: rpcVersion, ID: id, Method: "session/prompt", Params: promptParams{
 		SessionID: h.ref, Prompt: [1]textBlock{{Type: "text", Text: input}},
 	}}
-	written, err := h.transport.write(ctx, request, func(m rpcMessage) {
+	var frame any = request
+	if len(opts.Attachments) > 0 {
+		wire, err := encodeImagePrompt(ctx, request, input, opts)
+		if err != nil {
+			return false, promptEnd{err: err}
+		}
+		frame = imagePrompt{id, wire}
+	}
+	// Image reads can take time. Check notifications that arrived during
+	// encoding against the same pins immediately before touching stdin.
+	modelID := h.modelID
+	if h.local != nil {
+		if err := h.drainIdle(ctx); err != nil {
+			return false, promptEnd{err: err}
+		}
+		if err := h.local.accept(h.local.options); err != nil {
+			return false, promptEnd{err: err}
+		}
+		if model, ok := findOption(h.local.options, "model"); modelID == "@default" && ok && model.Type != "boolean" {
+			modelID = model.CurrentValue
+		}
+	}
+	dispatch := func() error {
+		return opts.ModelCall.Start("", modelID, "", false)
+	}
+	written, err := h.transport.writeFrame(ctx, frame, dispatch, func(m rpcMessage) {
 		if m.window != id {
 			if m.method != "" {
 				end = h.promptFrame(m, id, turn, nil)
@@ -419,6 +488,8 @@ func (h *Handle) receivePrompt(ctx, work context.Context, id int64, turn *prompt
 		}
 	}()
 	var answer *approvalAnswer
+	var settled <-chan driver.TaskResult
+	var result driver.TaskResult
 	for {
 		if end := h.promptCancellation(work, buffered); end.terminal() {
 			return end
@@ -428,7 +499,8 @@ func (h *Handle) receivePrompt(ctx, work context.Context, id int64, turn *prompt
 			expired.buffered = buffered
 			return expired
 		}
-		if len(buffered) == 0 {
+		active := turn.activeTask
+		if len(buffered) == 0 && active == nil {
 			// Give frames already available, especially tool terminal updates,
 			// precedence over opening a ledger item or delivering a decision.
 			if m, ok := t.poll(ctx); ok {
@@ -450,9 +522,33 @@ func (h *Handle) receivePrompt(ctx, work context.Context, id int64, turn *prompt
 		}
 
 		var dispatch chan<- approvalJob
+		var calls <-chan *mcpCall
+		var outputIdle, rootExited <-chan struct{}
+		if h.bridge != nil {
+			ready := turn.applyHandoff == nil && len(turn.pending) == 0
+			h.bridge.live.Store(ready && active == nil)
+			switch {
+			case active != nil && settled != nil:
+				// The child owns the slot. Keep reading and validating ACP
+				// requests, but defer host interactions and buffer all output.
+			case active != nil && turn.out.pending.Load() != 0:
+				outputIdle = turn.out.idle
+			case active != nil && turn.staging:
+				// The last pre-dispatch Emit has returned.
+				settled = h.bridge.start(ctx, active, turn.hooks)
+			case active != nil:
+				// Every staged Emit has returned before the peer gets its reply.
+				h.bridge.live.Store(ready)
+				active.done <- result
+				turn.activeTask = nil
+				result = driver.TaskResult{}
+				continue
+			default:
+				calls = h.bridge.calls
+			}
+		}
 		var request approvalJob
 		var evidenceTimeout <-chan time.Time
-		var outputIdle, rootExited <-chan struct{}
 		if !by.IsZero() {
 			left := time.Until(by)
 			if timer == nil {
@@ -485,7 +581,7 @@ func (h *Handle) receivePrompt(ctx, work context.Context, id int64, turn *prompt
 				}
 				answer = nil
 				continue
-			case turn.staging || !ready:
+			case active != nil || turn.staging || !ready:
 			case turn.out.pending.Load() != 0:
 				outputIdle = turn.out.idle
 			default:
@@ -493,6 +589,18 @@ func (h *Handle) receivePrompt(ctx, work context.Context, id int64, turn *prompt
 			}
 		}
 		select {
+		case call := <-calls:
+			if !h.bridge.live.Load() {
+				call.done <- driver.TaskResult{Err: driver.PermissionUnsupported}
+				continue
+			}
+			turn.activeTask, turn.staging = call, true
+		case result = <-settled:
+			// Dispatch returns after Core reacquires the parent slot.
+			settled = nil
+			if err := turn.publishStaged(); err != nil {
+				return promptEnd{err: err}
+			}
 		case m := <-t.incoming:
 			buffered = append(buffered, m)
 		case <-ctx.Done():
@@ -526,6 +634,9 @@ func (turn *promptTurn) confirmHandoff() error {
 func (h *Handle) promptFrame(m rpcMessage, id int64, turn *promptTurn, settling *permissionRequest) promptEnd {
 	switch {
 	case m.method != "" && (m.id != nil || m.method == permissionMethod || m.method == elicitationMethod):
+		if h.bridge != nil {
+			h.bridge.live.Store(false)
+		}
 		if !turn.rpcIDs.claim(m) {
 			return permissionFault(nil, errPermission)
 		}
@@ -538,15 +649,15 @@ func (h *Handle) promptFrame(m rpcMessage, id int64, turn *promptTurn, settling 
 		return promptEnd{err: errClientRequest, rejectID: m.id}
 	case m.method == "session/update":
 		update, err := checkUpdateSession(m, h.ref)
+		if err == nil && m.window != id {
+			h.notePrePromptTool(update, true)
+			return promptEnd{err: h.beforePrompt(update)}
+		}
 		if err == nil {
 			err = h.checkSelectionUpdate(update)
 		}
 		if err != nil {
 			return promptEnd{err: err}
-		}
-		if m.window != id {
-			h.notePrePromptTool(update, true)
-			return promptEnd{}
 		}
 		toolID := toolUpdateID(update)
 		if turn.applyHandoff != nil && toolID != "" && turn.knownOutsidePrompt(toolID) {
@@ -603,7 +714,7 @@ func (h *Handle) promptFrame(m rpcMessage, id int64, turn *promptTurn, settling 
 
 func promptResponse(m rpcMessage) promptEnd {
 	if m.code != nil {
-		return promptEnd{err: errors.New("ACP Agent rejected the prompt")}
+		return promptEnd{err: rpcFailure(*m.code)}
 	}
 	fields, _ := decodeObject(m.result)
 	reason, _ := readString(fields["stopReason"])
@@ -613,9 +724,9 @@ func promptResponse(m rpcMessage) promptEnd {
 	case "cancelled":
 		return promptEnd{stopped: true, err: ErrInterrupted}
 	case "max_tokens", "max_turn_requests", "refusal":
-		return promptEnd{stopped: true, err: errors.New("ACP prompt stopped: " + reason)}
+		return promptEnd{stopped: true, err: providerapi.WithFailure(errors.New("ACP prompt stopped"), providerapi.OfficialFailure(ID, "turn_failed"))}
 	default:
-		return promptEnd{err: errors.New("ACP prompt has no recognized stop reason")}
+		return promptEnd{err: providerapi.WithFailure(errors.New("ACP prompt has no recognized stop reason"), providerapi.OfficialFailure(ID, "protocol_invalid"))}
 	}
 }
 
@@ -699,11 +810,6 @@ func (h *Handle) cancelAndDrain(ctx context.Context, id int64, turn *promptTurn,
 			turn.out.seal()
 		case m.method == "" && m.numberID == id:
 			stopped = stopped || promptResponse(m).stopped
-		case end.localCancel && !stopped && fault == nil && len(turn.pending) == 0 && !turn.staging:
-			if end := h.promptFrame(m, id, turn, nil); end.err != nil {
-				fault = end.err
-				turn.out.seal()
-			}
 		}
 	}
 	for _, m := range end.buffered {

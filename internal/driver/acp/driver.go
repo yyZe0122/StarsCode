@@ -18,6 +18,7 @@ import (
 	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/platform/agentenv"
 	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
+	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
 const (
@@ -62,7 +63,10 @@ func (d Driver) WithVerifiedRuleFreeRef(ref string) Driver {
 
 func (Driver) Describe() driver.Capabilities {
 	return driver.Capabilities{
-		Modes: []driver.Mode{driver.Agent}, Effects: driver.MutatingEffects,
+		Modes: []driver.Mode{driver.Agent}, Effects: driver.AllEffects, HostTasks: true, CanBeChild: true,
+		ImageInput: true, MaxImagesPerTurn: providerapi.MaxImagesPerTurn, MaxImageBytes: providerapi.MaxInputImageBytes,
+		MaxImageRequestBytes: maxImageRequestBytes,
+		ContextUsage:         true, PlanUpdates: true, CommandUpdates: true, Notifications: true,
 		NeedsApprovalBridge: true, NativeResume: true, SupportsHandoff: true,
 	}
 }
@@ -78,7 +82,7 @@ func CheckSelection(s driver.Selection) error {
 	if s.RequestedMode != driver.Agent || s.Mode != driver.Agent {
 		return driver.InvalidSelection
 	}
-	if s.Permission != driver.MutatingEffects {
+	if s.Permission != driver.MutatingEffects && s.Permission != driver.AllEffects {
 		return driver.PermissionUnsupported
 	}
 	return nil
@@ -100,7 +104,7 @@ func (d Driver) Resume(ctx context.Context, ref string, spec driver.TurnSpec) (d
 
 func (d Driver) checkBinding(spec driver.TurnSpec) error {
 	if d.instance.ACPProfile() == providerconfig.LocalCommandACPProfile {
-		if spec.Child || spec.WorkflowPlanet || spec.WorkflowStar || spec.RequireApproval {
+		if spec.RequireApproval {
 			return driver.PermissionUnsupported
 		}
 		if spec.Rules.Text != "" {
@@ -110,6 +114,8 @@ func (d Driver) checkBinding(spec driver.TurnSpec) error {
 		if effort != "" && !providerconfig.ValidACPThoughtLevel(effort) {
 			return driver.InvalidSelection
 		}
+	} else if spec.Child || spec.TaskRegistered {
+		return driver.PermissionUnsupported
 	} else if spec.EffectiveEffort("") != "" {
 		return driver.InvalidSelection
 	}
@@ -126,7 +132,7 @@ func (d Driver) checkBinding(spec driver.TurnSpec) error {
 	if err := CheckSelection(s); err != nil {
 		return err
 	}
-	if spec.HostTools != (driver.HostTools{}) {
+	if spec.CheckHostTools() != nil || spec.GenerateImageRegistered || spec.RecallRegistered || spec.WorkflowPlanet || spec.WorkflowStar {
 		return driver.PermissionUnsupported
 	}
 	if !filepath.IsAbs(spec.Workspace) || !utf8.ValidString(spec.Workspace) {
@@ -158,7 +164,7 @@ func verifyLaunch(workspace string, launch agentenv.Launch) error {
 	return nil
 }
 
-func (d Driver) bind(work context.Context, ref string, spec driver.TurnSpec) (driver.Handle, error) {
+func (d Driver) bind(work context.Context, ref string, spec driver.TurnSpec) (_ driver.Handle, err error) {
 	if spec.ResumeHandoff != nil {
 		return nil, driver.HandoffResumeUnverified
 	}
@@ -171,7 +177,6 @@ func (d Driver) bind(work context.Context, ref string, spec driver.TurnSpec) (dr
 		return nil, err
 	}
 	var launch agentenv.Launch
-	var err error
 	if d.prepareLaunch == nil {
 		launch, err = agentenv.PrepareContext(startup, d.instance, d.configDir, spec.Workspace, d.ephemeral)
 	} else {
@@ -180,6 +185,7 @@ func (d Driver) bind(work context.Context, ref string, spec driver.TurnSpec) (dr
 	if err != nil {
 		return nil, err
 	}
+	defer launch.Use.ReleaseOnError(&err)
 	if launch.OfficialScope != d.scope {
 		return nil, driver.BindingMismatch
 	}
@@ -200,6 +206,9 @@ func (d Driver) bind(work context.Context, ref string, spec driver.TurnSpec) (dr
 	bound := make(chan binding, 1)
 	go func() {
 		h, err := d.bindSession(startup, t, launch, ref, spec)
+		if err == nil {
+			h.use = launch.Use
+		}
 		bound <- binding{h, err}
 		if err == nil {
 			h.serve()
@@ -219,7 +228,7 @@ func (d Driver) bindSession(startup context.Context, t *transport, launch agente
 			failure := fmt.Errorf("ACP instance %q %s: %w", d.instance.ID(), method, err)
 			if errors.Is(err, ErrAuthRequired) {
 				if diagnostic, ok := agentenv.ACPLoginDiagnostic(d.instance); ok {
-					failure = fmt.Errorf("%w: %w", ErrAuthRequired, diagnostic)
+					failure = fmt.Errorf("%w: %w", err, diagnostic)
 				}
 			}
 			err = errors.Join(failure, t.reclaimAfter(startup, err))
@@ -236,15 +245,16 @@ func (d Driver) bindSession(startup context.Context, t *transport, launch agente
 	}
 
 	method = "session/new"
-	params := sessionParams{Cwd: launch.Dir, MCPServers: [0]struct{}{}, SessionID: ref}
+	params := sessionParams{Cwd: launch.Dir, SessionID: ref}
 	if ref != "" {
 		method = caps.resumeMethod
 	}
-	params.SystemPrompt, err = d.planRules(launch, ref, caps.systemPrompt, spec.Rules)
+	params.SystemPrompt, err = d.planRules(launch, ref, caps.SystemPrompt, spec.Rules)
 	if local && err != nil {
 		return nil, err
 	}
 	h := &Handle{
+		caps: caps.Capabilities, child: spec.Child,
 		transport: t, turns: make(chan turnRequest), modelID: spec.ModelID, resuming: ref != "",
 		rules: spec.Rules, ruleErr: err,
 		workspace: launch.Dir, kimi: d.instance.ACPProfile() == providerconfig.KimiCodeACPProfile,
@@ -260,6 +270,19 @@ func (d Driver) bindSession(startup context.Context, t *transport, launch agente
 		h.local = &localSelection{instance: d.instance.ID(), mode: d.instance.ACPMode(),
 			effort: spec.EffectiveEffort(d.instance.ModelEffort(spec.ModelID))}
 	}
+	if spec.TaskRegistered {
+		var server mcpServer
+		h.bridge, server, err = t.newTaskBridge(spec)
+		if err != nil {
+			return nil, err
+		}
+		defer func() {
+			if err != nil {
+				h.bridge.close()
+			}
+		}()
+		params.MCPServers = []mcpServer{server}
+	}
 	fields, err := h.openSession(startup, method, params)
 	if err != nil {
 		return nil, err
@@ -273,7 +296,19 @@ func (d Driver) bindSession(startup context.Context, t *transport, launch agente
 		d.rememberRules(launch, h.ref, params.SystemPrompt == nil)
 	}
 	if local {
-		h.local.options, h.modelErr = readOptions(fields["configOptions"])
+		h.modelErr = h.local.bindOptions(fields)
+		bound := h.local.options
+		for _, update := range h.initial {
+			if h.modelErr != nil {
+				break
+			}
+			h.modelErr = h.checkSelectionUpdate(update)
+		}
+		// Earlier notifications cannot override the binding's offered choices.
+		h.local.options = bound
+		if errors.Is(h.modelErr, errModelDrift) {
+			return nil, h.modelErr
+		}
 	} else {
 		h.model, h.modelErr = readModel(fields["configOptions"], spec.ModelID)
 	}
@@ -282,10 +317,6 @@ func (d Driver) bindSession(startup context.Context, t *transport, launch agente
 
 func (h *Handle) openSession(startup context.Context, method string, params sessionParams) (map[string]json.RawMessage, error) {
 	ref := params.SessionID
-	if method == "session/load" {
-		h.transport.replay.Store(&userReplay{ref: ref})
-		defer h.transport.replay.Store(nil)
-	}
 	var earlyRef string
 	raw, err := h.transport.call(startup, method, params, func(m rpcMessage) error {
 		if m.method != "session/update" {
@@ -302,7 +333,13 @@ func (h *Handle) openSession(startup context.Context, method string, params sess
 		live := method != "session/load"
 		h.notePrePromptTool(update, live)
 		if live {
-			return h.checkSelectionUpdate(update)
+			return h.beforePrompt(update)
+		}
+		if kind, _ := readString(update["sessionUpdate"]); kind == "user_message_chunk" {
+			block, _ := decodeObject(update["content"])
+			if format, _ := readString(block["type"]); format == "image" && !validHistoryImage(block) {
+				return errInvalidUpdate
+			}
 		}
 		return nil
 	})
@@ -321,12 +358,21 @@ func (h *Handle) openSession(startup context.Context, method string, params sess
 	}
 	h.ref = boundRef
 	fields, _ := decodeObject(raw)
+	// Some adapters announce the initial selector snapshot before replying.
+	// Never source it from replayed history or override an explicit snapshot.
+	if absentOrNull(fields["configOptions"]) && method != "session/load" && !h.kimi {
+		for _, update := range h.initial {
+			if kind, _ := readString(update["sessionUpdate"]); kind == "config_option_update" {
+				fields["configOptions"] = update["configOptions"]
+			}
+		}
+	}
 	return fields, nil
 }
 
 type sessionParams struct {
 	Cwd          string        `json:"cwd"`
-	MCPServers   [0]struct{}   `json:"mcpServers"`
+	MCPServers   mcpServers    `json:"mcpServers"`
 	SessionID    string        `json:"sessionId,omitempty"`
 	SystemPrompt *systemPrompt `json:"systemPrompt,omitempty"`
 }
@@ -347,15 +393,21 @@ func sessionResult(raw json.RawMessage, ref string) (string, error) {
 			return id, nil
 		}
 	}
-	return "", errors.New("invalid session binding result")
+	return "", providerapi.WithFailure(errors.New("invalid session binding result"), providerapi.OfficialFailure(ID, "protocol_invalid"))
 }
 
 type Handle struct {
-	transport *transport
-	ref       string
-	resuming  bool
-	turns     chan turnRequest
-	ran       atomic.Bool
+	caps         Capabilities
+	child        bool
+	bridge       *taskBridge
+	initial      []map[string]json.RawMessage
+	initialBytes int
+	use          agentenv.InstallationUse
+	transport    *transport
+	ref          string
+	resuming     bool
+	turns        chan turnRequest
+	ran          atomic.Bool
 
 	// After binding, only the receiver accesses the model and mode snapshots.
 	modelID               string
@@ -375,6 +427,7 @@ var _ driver.Handle = (*Handle)(nil)
 func (h *Handle) Ref() string { return h.ref }
 
 func (h *Handle) Close(cleanup context.Context) error {
+	defer h.use.Release()
 	t := h.transport
 	if cleanup == nil {
 		cleanup = context.Background()

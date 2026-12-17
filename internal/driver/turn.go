@@ -9,13 +9,17 @@ import (
 )
 
 type Event struct {
-	TaskID  string             `json:"task_id,omitempty"`
-	Purpose string             `json:"purpose,omitempty"`
-	Type    string             `json:"type"`
-	Text    string             `json:"text,omitempty"`
-	Tool    string             `json:"tool,omitempty"`
-	Usage   *providerapi.Usage `json:"usage,omitempty"`
-	State   TaskTerminal       `json:"state,omitempty"`
+	TaskID       string             `json:"task_id,omitempty"`
+	Purpose      string             `json:"purpose,omitempty"`
+	Type         string             `json:"type"`
+	Text         string             `json:"text,omitempty"`
+	Tool         string             `json:"tool,omitempty"`
+	Usage        *providerapi.Usage `json:"usage,omitempty"`
+	ContextUsage *ContextUsage      `json:"context_usage,omitempty"`
+	Plan         *PlanSnapshot      `json:"plan,omitempty"`
+	Commands     *CommandsSnapshot  `json:"commands,omitempty"`
+	Notification *Notification      `json:"notification,omitempty"`
+	State        TaskTerminal       `json:"state,omitempty"`
 	// Only the live host sees this settlement. The event and its replay
 	// never carry the proof or the original tool result through this field.
 	ToolEvidence *ToolEvidence `json:"-"`
@@ -31,7 +35,7 @@ const ModelFallback = "model_fallback"
 // IsModelFallback recognizes only the public scope marker, never a provider message.
 func (e Event) IsModelFallback() bool {
 	return e.Type == ModelFallback && (e.Text == "session" || e.Text == "local") &&
-		e.Purpose == "" && e.Tool == "" && e.Usage == nil && e.State == "" && e.ToolEvidence == nil
+		e.Purpose == "" && e.Tool == "" && e.Usage == nil && !e.IsSnapshot() && e.State == "" && e.ToolEvidence == nil
 }
 
 type TurnRequest struct {
@@ -58,7 +62,25 @@ type Steering struct {
 	Claim func() (*Steer, error)
 }
 
+// ModelCall runs once at dispatch, after local preparation and validation.
+// Official handles use the admitted reference and may supply a resolved alias.
+type ModelCall func(ref, modelID, purpose string, inclusivePrompt bool) error
+
+func (f ModelCall) Start(ref, modelID, purpose string, inclusive bool) error {
+	if f == nil {
+		return nil
+	}
+	return f(ref, modelID, purpose, inclusive)
+}
+
+type RouteUsage struct {
+	Started time.Time
+	ModelID string
+	Usage   providerapi.Usage
+}
+
 type TurnOptions struct {
+	ModelCall      ModelCall
 	PromptLanguage promptlang.Language
 
 	Steering *Steering
@@ -71,10 +93,12 @@ type TurnOptions struct {
 	// rejection consumed one step. Children use AdmittedNode.Budget. The
 	// host context retains the absolute deadline.
 	CandidateRootBudget *TaskBudget
-	// Media is the admitted input. Only the final encoder may call ReadMedia,
-	// which is scoped to this invocation and its authorized history.
-	Media     *providerapi.MediaRef
-	ReadMedia func(context.Context, providerapi.MediaRef) ([]byte, error)
+	// Attachments contains every ordinary input in user order. Media is the
+	// single-item view, also used for a workflow planet. ReadMedia grants
+	// this invocation access only to admitted references and Native replay.
+	Attachments []providerapi.MediaRef
+	Media       *providerapi.MediaRef
+	ReadMedia   func(context.Context, providerapi.MediaRef) ([]byte, error)
 	// WriteImage requests one generated image and stages it for this invocation.
 	WriteImage func(context.Context, []byte) (providerapi.MediaRef, error)
 	// GenerateImage is an optional tool for the current ordinary root only.
@@ -93,7 +117,10 @@ type TurnOptions struct {
 	ResolveImport  ResolveImport // New Native root only, mutually exclusive with Handoff.
 	HandoffApplied HandoffReceipt
 	CommitProgress func(ResumePoint) error
-	ChildFinal     func(string) // Complete terminal answer, independent of streamed text.
+	// Only for a resumed thread, before dispatch. This absolute baseline
+	// includes recovered history and must never be billed as turn usage.
+	CommitUsageBaseline func(backendRef string, total providerapi.Usage) error
+	ChildFinal          func(string) // Complete terminal answer, independent of streamed text.
 }
 
 type ApprovalRequest struct {
@@ -139,7 +166,7 @@ type TurnSpec struct {
 	// preference. A pointer to "" freezes omission of the wire parameter.
 	Effort           *string
 	Rules            RuleBundle
-	PriorUsage       providerapi.Usage // committed usage of the bound thread before a resume
+	PriorUsage       providerapi.Usage // confirmed cumulative baseline of the bound thread
 	ResumeHandoff    *ResumePoint      // Only a handoff to an existing root.
 	PriorToolsSHA256 string            // Frozen Codex registration evidence for ordinary continuation.
 	HostTools                          // frozen registration on this backend reference
@@ -165,9 +192,23 @@ const (
 	CandidateInsufficientQuota candidateRejection = "insufficient_quota"
 )
 
+// CandidateRejection preserves diagnostics only for the exact clean refusal
+// already admitted by the agent. Wrapped or joined errors remain ineligible.
+type candidateFailure struct {
+	reason  candidateRejection
+	failure *providerapi.Failure
+}
+
+func (e candidateFailure) Error() string                              { return e.reason.Error() }
+func (e candidateFailure) StructuredFailure() *providerapi.Failure    { return e.failure }
+func (e candidateRejection) WithFailure(f *providerapi.Failure) error { return candidateFailure{e, f} }
+
 // CandidateRejectionReason accepts only an unambiguous first-request
 // refusal. A cancellation, cleanup error or other joined failure vetoes it.
 func CandidateRejectionReason(err error) string {
+	if rejected, ok := err.(candidateFailure); ok {
+		err = rejected.reason
+	}
 	switch err {
 	case CandidateRateLimited, CandidateInsufficientQuota:
 		return err.Error()

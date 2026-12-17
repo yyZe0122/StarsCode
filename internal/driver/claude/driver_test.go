@@ -20,6 +20,7 @@ import (
 	"github.com/yyZe0122/starscode/v2/internal/platform/pathsecurity"
 	"github.com/yyZe0122/starscode/v2/internal/platform/proctree"
 	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
+	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
 const (
@@ -364,8 +365,8 @@ func TestVersionProbeRejectsUnexpectedOutput(t *testing.T) {
 
 func TestRequiresInitializeAndSessionStart(t *testing.T) {
 	for _, tt := range []struct{ mode, errorText string }{
-		{"init-version", "initialize version"}, {"init-no-version", "initialize version"},
-		{"init-request-id", "initialize response"}, {"init-error", "initialize response"},
+		{"init-version", "version_mismatch"}, {"init-no-version", "version_mismatch"},
+		{"init-request-id", "protocol_invalid"}, {"init-error", "protocol_invalid"},
 		{"missing-binding", "deadline exceeded"}, {"wrong-cwd", "SessionStart identity"}, {"wrong-source", "SessionStart identity"},
 		{"wrong-uuid", "SessionStart identity"}, {"wrong-hook", "unexpected Claude Code control request"},
 		{"early-result", "result before session binding"}, {"tool-request", "unexpected Claude Code control request"},
@@ -477,6 +478,12 @@ func requireFailure(t *testing.T, h driver.Handle, err, cause error, detail stri
 	}
 	if err == nil || cause != nil && !errors.Is(err, cause) || !strings.Contains(err.Error(), detail) {
 		t.Fatalf("launch error = %v, want %v and %q", err, cause, detail)
+	}
+	switch detail {
+	case "protocol_invalid", "process_exit", "version_mismatch":
+		if f := providerapi.FailureOf(err); f == nil || f.Source != ID || f.Code != detail {
+			t.Fatalf("unexpected launch failure: %+v", f)
+		}
 	}
 	var cleanup *proctree.CleanupError
 	if strings.Contains(err.Error(), wireSentinel) || errors.As(err, &cleanup) {

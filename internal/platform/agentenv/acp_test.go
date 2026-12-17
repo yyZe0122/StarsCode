@@ -70,9 +70,9 @@ func TestPrepareACPGatesBeforeProbeOrDirectoryLookup(t *testing.T) {
 	before := snapshotEntries(t, f.config)
 	for _, dirs := range [][2]string{{f.config, f.workspace}, {missing, missing}} {
 		for _, configured := range []providerconfig.OfficialInstance{a, b} {
-			requireRejectedLaunch(t, configured, dirs[0], dirs[1], true, ".ephemeral")
+			requireRejectedLaunch(t, configured, dirs[0], dirs[1], true, "config_invalid")
 		}
-		requireRejectedLaunch(t, b, dirs[0], dirs[1], false, ".acp_profile: ACP has no verified authentication directory mapping")
+		requireRejectedLaunch(t, b, dirs[0], dirs[1], false, "config_invalid")
 	}
 	requireAbsent(t, missing)
 	if !maps.Equal(before, snapshotEntries(t, f.config)) {
@@ -206,14 +206,14 @@ func TestPrepareKimiCodeRejectsWrongExecutableBeforeAuth(t *testing.T) {
 	writeFixture(t, decoy+".decoy", starts)
 	writeFixture(t, program+".decoy", starts)
 	wrapper := writeShellWrapper(t, f.install, starts)
-	for _, test := range []struct{ name, executable, detail string }{
-		{"workspace", decoy, "program location is in the workspace"},
-		{"invalid native image", wrong, "executable"},
-		{"shell wrapper", wrapper, "executable"},
+	for _, test := range []struct{ name, executable string }{
+		{"workspace", decoy},
+		{"invalid native image", wrong},
+		{"shell wrapper", wrapper},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			a, _ := kimiInstances(t, f, test.executable)
-			requireRejectedLaunch(t, a, f.config, f.workspace, false, test.detail)
+			requireRejectedLaunch(t, a, f.config, f.workspace, false, "executable_unsafe")
 			requireAbsent(t, filepath.Join(f.config, "platform"))
 			requireAbsent(t, starts)
 		})
@@ -224,10 +224,10 @@ func TestPrepareKimiCodeRejectsWrongExecutableBeforeAuth(t *testing.T) {
 		t.Error("digest rejection reached the machine policy lookup")
 		return ""
 	}
-	requireRejectedLaunch(t, a, f.config, f.workspace, false, "SHA-256 does not match")
+	requireRejectedLaunch(t, a, f.config, f.workspace, false, "digest_mismatch")
 	requireAbsent(t, filepath.Join(f.config, "platform"))
 	writeFixture(t, filepath.Join(f.config, "platform"), "unchanged sentinel")
-	requireRejectedLaunch(t, a, f.config, f.workspace, false, "SHA-256 does not match")
+	requireRejectedLaunch(t, a, f.config, f.workspace, false, "digest_mismatch")
 	requireAbsent(t, starts)
 	if raw, err := os.ReadFile(filepath.Join(f.config, "platform")); err != nil || string(raw) != "unchanged sentinel" {
 		t.Fatalf("failed digest check altered the pre-existing entry: %v", err)
@@ -252,9 +252,9 @@ func TestPrepareKimiCodeChecksDigestBeforeInspectingExistingAuthRoot(t *testing.
 		t.Fatal(err)
 	}
 	targetBefore := snapshotEntries(t, tmp)
-	requireRejectedLaunch(t, a, f.config, f.workspace, false, "authentication directory: inside a system desktop or temporary directory")
+	requireRejectedLaunch(t, a, f.config, f.workspace, false, "runtime_directory_error")
 	expectedKimiCodeSHA256 = officialKimiCodeSHA256
-	requireRejectedLaunch(t, a, f.config, f.workspace, false, "executable: SHA-256 does not match")
+	requireRejectedLaunch(t, a, f.config, f.workspace, false, "digest_mismatch")
 	after, err := os.Lstat(root)
 	if err != nil || !os.SameFile(before, after) || before.Mode() != after.Mode() || !maps.Equal(targetBefore, snapshotEntries(t, tmp)) {
 		t.Fatalf("executable rejection changed the existing authentication root or its target: %v", err)

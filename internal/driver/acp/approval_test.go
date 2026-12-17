@@ -311,7 +311,7 @@ func TestPermissionsAreSerialAndHoldOutputUntilDelivery(t *testing.T) {
 		Approve: func(ctx context.Context, _ driver.ApprovalRequest) (driver.ApprovalDecision, error) {
 			n := count.Add(1)
 			if n == 1 {
-				want := []driver.Event{{Type: "delta", Text: "prefix"}, {Type: "tool_start", Tool: "read"}}
+				want := []driver.Event{{Type: "delta", Text: "prefix"}, {Type: "tool_start", Tool: "read"}, {Type: "tool_progress", Tool: "read", Text: "in_progress"}}
 				if actual := events.snapshot(); !slices.Equal(actual, want) {
 					t.Errorf("first approval preceded output: %+v", actual)
 				}
@@ -323,7 +323,7 @@ func TestPermissionsAreSerialAndHoldOutputUntilDelivery(t *testing.T) {
 					return driver.Deny, nil
 				}
 			}
-			if actual := events.snapshot(); len(actual) != 5 || actual[2].Text != "after A" || actual[4].Text != "after B" {
+			if actual := events.snapshot(); len(actual) != 7 || actual[3].Text != "after A" || actual[4].Type != "tool_start" || actual[5].Type != "tool_progress" || actual[6].Text != "after B" {
 				t.Errorf("second approval preceded the staged output: %+v", actual)
 			}
 			started <- n
@@ -341,7 +341,7 @@ func TestPermissionsAreSerialAndHoldOutputUntilDelivery(t *testing.T) {
 	}
 	f.releasePermissionGate(t, "second")
 	f.waitEvent(t, "both-requests", "")
-	if len(events.snapshot()) != 2 || count.Load() != 1 {
+	if len(events.snapshot()) != 3 || count.Load() != 1 {
 		t.Fatal("later approvals or output escaped the pending decision")
 	}
 	finishFirst()

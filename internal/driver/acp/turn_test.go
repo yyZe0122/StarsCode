@@ -93,8 +93,8 @@ func TestTurnProjectionOrderAndRedaction(t *testing.T) {
 		messageChunk("agent_message_chunk", "same"),
 		json.RawMessage(`{"sessionUpdate":"agent_message_chunk","content":{"type":"image","text":"` + wireSecret + `"}}`),
 		messageChunk("user_message_chunk", wireSecret),
-		json.RawMessage(`{"sessionUpdate":"plan","entries":[{"content":"` + wireSecret + `"}]}`),
-		json.RawMessage(`{"sessionUpdate":"session_info_update","title":"` + wireSecret + `"}`),
+		json.RawMessage(`{"sessionUpdate":"plan","entries":[{"content":"Review","status":"pending","_meta":{"private":"` + wireSecret + `"}}]}`),
+		json.RawMessage(`{"sessionUpdate":"session_info_update","title":"Review","_meta":{"private":"` + wireSecret + `"}}`),
 		json.RawMessage(`{"sessionUpdate":"available_commands_update","availableCommands":[]}`),
 		json.RawMessage(`{"sessionUpdate":"tool_call","toolCallId":"one","kind":"read","status":"completed","title":"` +
 			wireSecret + `","content":[{"type":"content","content":{"type":"text","text":"` + wireSecret +
@@ -118,7 +118,7 @@ func TestTurnProjectionOrderAndRedaction(t *testing.T) {
 		RulesApplied:   func(string) error { rules.Add(1); return nil },
 		HandoffApplied: func(string) error { handoff.Add(1); return nil },
 	})
-	if err != nil || got != "samesame"+long {
+	if err != nil || got != "samesame[ACP image]"+long {
 		t.Fatalf("turn bytes = %d, error = %v", len(got), err)
 	}
 	if rules.Load() != 0 || handoff.Load() != 0 {
@@ -126,8 +126,13 @@ func TestTurnProjectionOrderAndRedaction(t *testing.T) {
 	}
 	want := []driver.Event{
 		{Type: "delta", Text: "same"}, {Type: "thinking", Text: "thought"}, {Type: "delta", Text: "same"},
+		{Type: "delta", Text: "[ACP image]"},
+		{Type: driver.EventNotification, Notification: &driver.Notification{Level: "info", Message: "ACP user message echoed"}},
+		{Type: driver.EventPlan, Plan: &driver.PlanSnapshot{Entries: []driver.PlanEntry{{Content: "Review", Status: "pending"}}}},
+		{Type: driver.EventNotification, Notification: &driver.Notification{Level: "info", Message: "ACP session title · Review"}},
+		{Type: driver.EventCommands, Commands: &driver.CommandsSnapshot{Commands: []driver.CommandInfo{}}},
 		{Type: "tool_start", Tool: "read"}, {Type: "tool_end", Tool: "read", ToolEvidence: &driver.ToolEvidence{Kind: "read", State: "completed"}},
-		{Type: "tool_start", Tool: "other"}, {Type: "tool_end", Tool: "other", ToolEvidence: &driver.ToolEvidence{Kind: "other", State: "failed"}},
+		{Type: "tool_start", Tool: "other"}, {Type: "tool_progress", Tool: "other", Text: "in_progress"}, {Type: "tool_end", Tool: "other", ToolEvidence: &driver.ToolEvidence{Kind: "other", State: "failed"}},
 	}
 	out := events.snapshot()
 	if len(out) <= len(want)+1 || !reflect.DeepEqual(out[:len(want)], want) {
@@ -321,7 +326,8 @@ func TestTurnWrongSessionAndUnmatchedResponse(t *testing.T) {
 		}
 		f.releaseGate(t)
 		got := waitForResult(t, result)
-		if got.err == nil || !strings.Contains(got.err.Error(), "refusal") {
+		requireACPFailure(t, got.err, "turn_failed")
+		if got.text != "" || strings.Contains(got.err.Error(), "refusal") {
 			t.Fatalf("matching terminal result = %+v", got)
 		}
 		requireTreeClose(t, h)
@@ -400,13 +406,13 @@ func TestTurnStopReasonsAndPrematureEOF(t *testing.T) {
 	}{
 		{name: "end_turn", result: `{"stopReason":"end_turn"}`},
 		{name: "cancelled", result: `{"stopReason":"cancelled"}`, cancelled: true},
-		{name: "max_tokens", result: `{"stopReason":"max_tokens"}`, want: "ACP prompt stopped: max_tokens"},
-		{name: "max_turn_requests", result: `{"stopReason":"max_turn_requests"}`, want: "ACP prompt stopped: max_turn_requests"},
-		{name: "refusal", result: `{"stopReason":"refusal"}`, want: "ACP prompt stopped: refusal"},
-		{name: "unknown", result: `{"stopReason":"` + wireSecret + `"}`, want: "no recognized stop reason", cancelWire: true},
-		{name: "missing", result: `{}`, want: "no recognized stop reason", cancelWire: true},
-		{name: "RPC error", mode: "rpc-error", want: "Agent rejected the prompt", cancelWire: true},
-		{name: "early EOF", mode: "eof", want: "unexpected ACP "},
+		{name: "max_tokens", result: `{"stopReason":"max_tokens"}`, want: "turn_failed"},
+		{name: "max_turn_requests", result: `{"stopReason":"max_turn_requests"}`, want: "turn_failed"},
+		{name: "refusal", result: `{"stopReason":"refusal"}`, want: "turn_failed"},
+		{name: "unknown", result: `{"stopReason":"` + wireSecret + `"}`, want: "protocol_invalid", cancelWire: true},
+		{name: "missing", result: `{}`, want: "protocol_invalid", cancelWire: true},
+		{name: "RPC error", mode: "rpc-error", want: "rpc_rejected", cancelWire: true},
+		{name: "early EOF", mode: "eof", want: "process_exit"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			mode := tc.mode
@@ -428,9 +434,7 @@ func TestTurnStopReasonsAndPrematureEOF(t *testing.T) {
 					t.Fatalf("RunTurn error = %v, want cancellation", err)
 				}
 			case tc.want != "":
-				if err == nil || !strings.Contains(err.Error(), tc.want) {
-					t.Fatalf("RunTurn error = %v, want %q", err, tc.want)
-				}
+				requireACPFailure(t, err, tc.want)
 			case err != nil:
 				t.Fatal(err)
 			}
@@ -468,14 +472,22 @@ func TestWindowUsageIsValidatedWithoutBillingEvents(t *testing.T) {
 		spec := f.spec(h.Ref())
 		spec.PriorUsage.TotalTokens = 42
 		h = bindTestTurn(t, d, spec)
-		text, err := h.RunTurn(t.Context(), turnInput, driver.TurnOptions{Approve: unexpectedFixtureApproval, Emit: func(e driver.Event) {
-			t.Errorf("unexpected event from usage: %+v", e)
-		}})
+		var log eventLog
+		text, err := h.RunTurn(t.Context(), turnInput, driver.TurnOptions{Approve: unexpectedFixtureApproval, Emit: log.emit})
 		if err != nil || text != "" {
 			t.Fatalf("usage-only turn = %q, %v", text, err)
 		}
 		f.waitEvent(t, "post-turn-written", "")
 		requireTreeClose(t, h)
+		want := []driver.Event{
+			{Type: driver.EventContextUsage, ContextUsage: &driver.ContextUsage{UsedTokens: 8, WindowTokens: 100}},
+			{Type: driver.EventNotification, Notification: &driver.Notification{Level: "info", Message: "ACP session cost 1.5 USD"}},
+			{Type: driver.EventContextUsage, ContextUsage: &driver.ContextUsage{UsedTokens: 3, WindowTokens: 100}},
+			{Type: driver.EventContextUsage, ContextUsage: &driver.ContextUsage{Cleared: true}},
+		}
+		if got := log.snapshot(); !reflect.DeepEqual(got, want) {
+			t.Fatalf("unexpected window or billing events: %s", asJSON(got))
+		}
 		f.requests(t, "initialize", "session/load", "session/prompt")
 	})
 	for _, fields := range []string{
@@ -501,5 +513,58 @@ func TestWindowUsageIsValidatedWithoutBillingEvents(t *testing.T) {
 			requireTreeClose(t, h)
 			f.protocolFaultRequests(t)
 		})
+	}
+}
+
+func TestTurnRejectsRecallBeforePrompt(t *testing.T) {
+	f := newFixture(t, turnScenario("script"))
+	h := f.open(t, t.Context())
+	text, err := h.RunTurn(t.Context(), turnInput, driver.TurnOptions{
+		Approve: unexpectedFixtureApproval,
+		RecallContext: func(context.Context, driver.RecallArgs) (driver.RecallResult, error) {
+			t.Error("unexpected recall")
+			return driver.RecallResult{}, nil
+		},
+	})
+	assertTurnError(t, text, err, driver.PermissionUnsupported)
+	requireTreeClose(t, h)
+	f.requests(t, "initialize", "session/new")
+}
+
+func TestTurnTaskKeyEchoRejected(t *testing.T) {
+	key := strings.Repeat("ab12", 16)
+	for _, event := range []string{"delta", "thinking"} {
+		p := turnProjection{taskKey: &key, staging: true}
+		if err := p.text(event, "prefix "+key[:29]); err != nil {
+			t.Fatal(err)
+		}
+		if err := p.text(event, key[29:]+" suffix"); !errors.Is(err, errInvalidUpdate) || len(p.staged) != 1 {
+			t.Fatalf("%s allowed split %s echo", event, relayKey)
+		}
+	}
+	wire := wireUpdate(opaqueRef, asJSON(map[string]any{"sessionUpdate": "plan", "entries": []driver.PlanEntry{{Content: key, Status: "pending"}}}))
+	if _, ok := decodePeerMessage(wire, nil); !ok {
+		t.Fatal("invalid fixture")
+	}
+	if _, ok := decodePeerMessage(wire, &key); ok {
+		t.Fatal("structured task key reached projection")
+	}
+	p := turnProjection{taskKey: &key, staging: true}
+	if err := p.notify("info", key); !errors.Is(err, errInvalidUpdate) || len(p.staged) != 0 {
+		t.Fatal("composed notification leaked the task key")
+	}
+}
+
+func TestContextUsageClearAndResend(t *testing.T) {
+	p := turnProjection{staging: true}
+	for _, size := range []string{"100", "100", "0", "0", "100"} {
+		if err := p.contextSnapshot(map[string]json.RawMessage{"used": json.RawMessage("0"), "size": json.RawMessage(size)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	zero := driver.Event{Type: driver.EventContextUsage, ContextUsage: &driver.ContextUsage{WindowTokens: 100}}
+	clear := driver.Event{Type: driver.EventContextUsage, ContextUsage: &driver.ContextUsage{Cleared: true}}
+	if !reflect.DeepEqual(p.staged, []driver.Event{zero, clear, zero}) || string(asJSON(p.staged[1].ContextUsage)) != `{"cleared":true}` {
+		t.Fatalf("context transitions: %s", asJSON(p.staged))
 	}
 }

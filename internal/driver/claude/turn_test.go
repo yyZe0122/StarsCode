@@ -176,6 +176,17 @@ func TestTurnOpenProjectsReplyBeforeLateReplay(t *testing.T) {
 	hf.checkTurnReclaimed(t, hh, 0, 0)
 }
 
+func fixtureUsage(fresh bool) providerapi.Usage {
+	u := providerapi.Usage{
+		Reported:    providerapi.UsageInput | providerapi.UsageOutput | providerapi.UsageCacheRead | providerapi.UsageCacheWrite | providerapi.UsageTotal,
+		InputTokens: 11, OutputTokens: 7, CacheReadTokens: 5, CacheWriteTokens: 3, TotalTokens: 26,
+	}
+	if fresh {
+		u.Cost = providerapi.Cost{Currency: "USD", Micros: 100000_000000}
+	}
+	return u
+}
+
 func TestTurnProjectionFiltersAndDeduplicates(t *testing.T) {
 	f := newFixture(t, "turn-projection")
 	h := f.open(t)
@@ -191,7 +202,7 @@ func TestTurnProjectionFiltersAndDeduplicates(t *testing.T) {
 		{Type: "delta", Text: "流"}, {Type: "delta", Text: "式"}, {Type: "delta", Text: "补全"},
 		{Type: "tool_start", Tool: "Read"}, {Type: "tool_end", Tool: "Read", ToolEvidence: &driver.ToolEvidence{Kind: "read", State: "completed"}},
 		{Type: "delta", Text: "，流式"}, {Type: "delta", Text: "补全"}, {Type: "delta", Text: "。"},
-		{Type: "usage", Usage: &providerapi.Usage{InputTokens: 11, OutputTokens: 7, CacheReadTokens: 5, CacheWriteTokens: 3, TotalTokens: 26}},
+		{Type: "usage", Usage: new(fixtureUsage(true))},
 	}
 	if actual, _ := json.Marshal(events); strings.Contains(string(actual), wireSentinel) {
 		t.Fatal("fixture secret appeared in projected events")
@@ -228,7 +239,7 @@ func TestTurnProjectionDeduplicatesTextByBlockIndex(t *testing.T) {
 		{Type: "delta", Text: "!"}, {Type: "delta", Text: "Z"}, {Type: "tool_end", Tool: "Read", ToolEvidence: &driver.ToolEvidence{Kind: "read", State: "completed"}},
 		// The peer streamed D before the complete assistant frame supplied E.
 		{Type: "delta", Text: "C"}, {Type: "delta", Text: "D"}, {Type: "delta", Text: "E"},
-		{Type: "usage", Usage: &providerapi.Usage{InputTokens: 11, OutputTokens: 7, CacheReadTokens: 5, CacheWriteTokens: 3, TotalTokens: 26}},
+		{Type: "usage", Usage: new(fixtureUsage(true))},
 	}
 	if !reflect.DeepEqual(events, want) {
 		t.Errorf("events = %#v, want %#v", events, want)
@@ -259,7 +270,7 @@ func TestTurnResumeDiscardsIdleResultsAndEmitsCurrentUsage(t *testing.T) {
 	if text != "收到" || err != nil {
 		t.Fatalf("RunTurn after stale results = %q, %v", text, err)
 	}
-	want := providerapi.Usage{InputTokens: 11, OutputTokens: 7, CacheReadTokens: 5, CacheWriteTokens: 3, TotalTokens: 26}
+	want := fixtureUsage(false)
 	if !slices.Equal(usage, []providerapi.Usage{want}) {
 		t.Errorf("turn usage = %+v, want %+v", usage, want)
 	}
@@ -282,7 +293,7 @@ func TestTurnResumeDiscardsResultDuringUserWrite(t *testing.T) {
 	if text != "收到" || err != nil {
 		t.Fatalf("RunTurn after stale result = %q, %v", text, err)
 	}
-	want := providerapi.Usage{InputTokens: 11, OutputTokens: 7, CacheReadTokens: 5, CacheWriteTokens: 3, TotalTokens: 26}
+	want := fixtureUsage(false)
 	if !slices.Equal(usage, []providerapi.Usage{want}) {
 		t.Errorf("turn usage = %+v, want %+v", usage, want)
 	}

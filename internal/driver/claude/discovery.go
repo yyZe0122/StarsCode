@@ -11,15 +11,16 @@ import (
 	"github.com/yyZe0122/starscode/v2/internal/platform/agentenv"
 	"github.com/yyZe0122/starscode/v2/internal/platform/proctree"
 	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
+	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
-var errModelList = errors.New("invalid Claude Code model discovery response")
+var errModelList = providerapi.WithFailure(errors.New("invalid Claude Code model discovery response"), providerapi.OfficialFailure(ID, "protocol_invalid"))
 
 // DiscoverModels reads the SDK initialize reply without binding a session,
 // registering callbacks or sending a user message.
 func DiscoverModels(ctx context.Context, launch agentenv.Launch) (models []agentenv.OfficialModel, login string, err error) {
 	if !launch.LocalAuth {
-		return nil, "unknown", errors.New("Claude Code discovery requires local authentication")
+		return nil, "unknown", providerapi.WithFailure(providerconfig.ConfigError, providerapi.NewFailure("config_invalid"))
 	}
 	ctx, cancel := context.WithTimeout(ctx, startupWait)
 	defer cancel()
@@ -42,16 +43,16 @@ func DiscoverModels(ctx context.Context, launch agentenv.Launch) (models []agent
 		}()
 		cleanup, stop := proctree.TeardownContext(ctx, proctree.TeardownDeadline(ctx))
 		defer stop()
-		if p.ShutdownContext(cleanup).Err != nil {
-			models, err = nil, errors.New("could not reclaim Claude Code model discovery")
+		if result := p.ShutdownContext(cleanup); result.Err != nil {
+			models, err = nil, errors.Join(err, providerapi.WithFailure(result.Err, providerapi.OfficialFailure(ID, "process_exit")))
 		}
 		if ctx.Err() != nil {
-			models, err = nil, ctx.Err()
+			models, err = nil, errors.Join(err, ctx.Err())
 		}
 	}()
 	const request = `{"type":"control_request","request_id":"models-1","request":{"subtype":"initialize"}}` + "\n"
 	if n, err := io.WriteString(p.Stdin, request); err != nil || n != len(request) {
-		return nil, "unknown", errors.New("could not initialize Claude Code model discovery")
+		return nil, "unknown", errProcessExit
 	}
 	models, err = readModelList(output)
 	return models, "unknown", err
@@ -62,19 +63,25 @@ func readModelList(stdout io.Reader) ([]agentenv.OfficialModel, error) {
 	for {
 		line, err := reader.ReadSlice('\n')
 		var frame providerconfig.Fields
+		if err != nil && !errors.Is(err, bufio.ErrBufferFull) && len(line) == 0 {
+			return nil, errors.Join(errProcessExit, err)
+		}
 		if err != nil || frame.UnmarshalJSON(line) != nil {
 			return nil, errModelList
 		}
 		switch frame["type"] {
-		case "system", "keep_alive":
+		case "system", "keep_alive", "rate_limit_event":
 			continue
 		case "control_response":
 			reply, _ := frame["response"].(providerconfig.Fields)
 			data, _ := reply["response"].(providerconfig.Fields)
 			rows, ok := data["models"].([]any)
-			if reply["request_id"] != "models-1" || reply["subtype"] != "success" ||
-				data["claude_code_version"] != PinnedVersion || !ok || len(rows) > 1024 {
+			version, reported := data["claude_code_version"].(string)
+			if reply["request_id"] != "models-1" || reply["subtype"] != "success" || !reported || version == "" || !ok || len(rows) > 1024 {
 				return nil, errModelList
+			}
+			if version != PinnedVersion {
+				return nil, providerapi.WithFailure(errModelList, providerapi.OfficialFailure(ID, "version_mismatch"))
 			}
 			return projectModels(rows)
 		default:

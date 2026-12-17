@@ -8,6 +8,7 @@ import (
 	"io"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/platform/agentenv"
@@ -19,7 +20,7 @@ var errRoute = errors.New("Claude Code did not confirm an isolated, tool-free mo
 
 // Route runs one non-persistent print request. The prompt is sent only
 // after the pinned CLI has reported its model catalog and hook policy.
-func Route(ctx context.Context, launch agentenv.Launch, model, effort, prompt string, lang promptlang.Language) (answer string, err error) {
+func Route(ctx context.Context, launch agentenv.Launch, model, effort, prompt string, lang promptlang.Language, meter ...*driver.RouteUsage) (answer string, err error) {
 	startup, cancel := context.WithTimeout(ctx, startupWait)
 	defer cancel()
 	launch.Env = append(launch.Env, "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1",
@@ -69,6 +70,10 @@ func Route(ctx context.Context, launch agentenv.Launch, model, effort, prompt st
 		return "", errRoute
 	}
 	user := userFrame{Type: "user", SessionID: ref, UUID: newSessionID(), Message: userMessage{Role: "user", Content: prompt}}
+	if len(meter) > 0 {
+		query.meter = meter[0]
+		query.meter.Started, query.meter.ModelID = time.Now().UTC(), resolved
+	}
 	if query.input.Encode(user) != nil || p.Stdin.Close() != nil {
 		return "", errRoute
 	}
@@ -83,6 +88,7 @@ func Route(ctx context.Context, launch agentenv.Launch, model, effort, prompt st
 }
 
 type routeQuery struct {
+	meter    *driver.RouteUsage
 	ref, cwd string
 	input    *json.Encoder
 	output   *bufio.Reader
@@ -101,6 +107,10 @@ func (q *routeQuery) read() (providerconfig.Fields, error) {
 		}
 		if f["type"] == "keep_alive" || f["type"] == "system" && f["subtype"] == "status" &&
 			(f["permissionMode"] == nil || f["permissionMode"] == "dontAsk") {
+			continue
+		}
+		// Account notices can also surround the isolated control exchange.
+		if f["type"] == "rate_limit_event" && f["session_id"] == q.ref && f["user_message_uuid"] == nil && rateAllowed(f) {
 			continue
 		}
 		return f, nil
@@ -129,18 +139,9 @@ func (q *routeQuery) prepare(model string) (string, error) {
 	if err != nil || init["claude_code_version"] != PinnedVersion || account["apiProvider"] != "firstParty" || !ok {
 		return "", errRoute
 	}
-	// Resolve aliases (sonnet, opus, ...) from this very process. Never
-	// guess a version or select a different entry from the catalog.
-	resolved := model
-	for _, value := range rows {
-		row, _ := value.(providerconfig.Fields)
-		if row["value"] == model && row["resolvedModel"] != nil {
-			id, _ := row["resolvedModel"].(string)
-			if !ValidModelID(id) || resolved != model && resolved != id {
-				return "", errRoute
-			}
-			resolved = id
-		}
+	resolved := resolvedModel(model, rows)
+	if resolved == "" {
+		return "", errRoute
 	}
 	// Safe mode alone still permits administrator-installed hooks.
 	listing, err := q.control("get_hooks_listing")
@@ -158,6 +159,31 @@ func (q *routeQuery) prepare(model string) (string, error) {
 		}
 	}
 	return resolved, nil
+}
+
+// Resolve aliases from this process's own catalog. An ambiguous mapping
+// cannot confirm a selection or identify the current context window.
+func resolvedModel(model string, rows []any) string {
+	var resolved string
+	for _, value := range rows {
+		row, _ := value.(providerconfig.Fields)
+		if row["value"] == model && row["resolvedModel"] != nil {
+			id, _ := row["resolvedModel"].(string)
+			if !ValidModelID(id) || resolved != "" && resolved != id {
+				return ""
+			}
+			resolved = id
+		}
+	}
+	if resolved == "" {
+		return model
+	}
+	return resolved
+}
+
+func rateAllowed(frame providerconfig.Fields) bool {
+	info, _ := frame["rate_limit_info"].(providerconfig.Fields)
+	return info["status"] == "allowed" || info["status"] == "allowed_warning"
 }
 
 func (q *routeQuery) readResult(model, resolved, uuid string) (string, error) {
@@ -178,8 +204,7 @@ func (q *routeQuery) readResult(model, resolved, uuid string) (string, error) {
 			}
 			initialized = true
 		case "rate_limit_event":
-			info, _ := f["rate_limit_info"].(providerconfig.Fields)
-			if info["status"] != "allowed" && info["status"] != "allowed_warning" {
+			if !rateAllowed(f) {
 				return "", errRoute
 			}
 			continue
@@ -205,6 +230,14 @@ func (q *routeQuery) readResult(model, resolved, uuid string) (string, error) {
 				}
 			}
 		case "result":
+			if q.meter != nil {
+				var frame streamFrame
+				if raw, e := json.Marshal(f); e == nil && json.Unmarshal(raw, &frame) == nil {
+					if u, e := new(Handle).resultUsage(frame); e == nil && u != nil {
+						q.meter.Usage = *u
+					}
+				}
+			}
 			result, _ := f["result"].(string)
 			usage, _ := f["modelUsage"].(providerconfig.Fields)
 			if text.Len() == 0 || result != text.String() || f["subtype"] != "success" || f["is_error"] != false || f["num_turns"] != json.Number("1") ||

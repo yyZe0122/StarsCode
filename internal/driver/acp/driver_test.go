@@ -21,6 +21,7 @@ import (
 	"github.com/yyZe0122/starscode/v2/internal/platform/proctree"
 	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
 	"github.com/yyZe0122/starscode/v2/internal/version"
+	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
 const (
@@ -261,11 +262,27 @@ func (f fixture) requests(t *testing.T, methods ...string) []wireMessage {
 	return requests
 }
 
+func requireACPFailure(t *testing.T, err error, code string) {
+	t.Helper()
+	f := providerapi.FailureOf(err)
+	if f == nil || f.Source != ID || f.Code != code || strings.Contains(err.Error(), wireSecret) {
+		t.Fatalf("got %v with failure %+v, want redacted ACP %s", err, f, code)
+	}
+}
+
 func requireFailure(t *testing.T, h driver.Handle, err, want error, message string) {
 	t.Helper()
 	if h != nil {
 		_ = h.Close(context.Background())
 		t.Errorf("binding returned a handle on failure")
+	}
+	switch message {
+	case "version_mismatch", "protocol_invalid", "process_exit":
+		requireACPFailure(t, err, message)
+	case "config_invalid":
+		if f := providerapi.FailureOf(err); f == nil || f.Code != message {
+			t.Fatalf("expected config failure, got %+v", f)
+		}
 	}
 	if err == nil || (want != nil && !errors.Is(err, want)) || !strings.Contains(err.Error(), message) ||
 		strings.Contains(err.Error(), wireSecret) || strings.Contains(err.Error(), "Sign in with") ||
@@ -283,8 +300,10 @@ func requireTreeClose(t *testing.T, h *Handle) {
 
 func TestDescribe(t *testing.T) {
 	caps := (Driver{}).Describe()
-	if !slices.Equal(caps.Modes, []driver.Mode{driver.Agent}) || caps.Effects != driver.MutatingEffects ||
-		caps.StrictPlan || !caps.NeedsApprovalBridge || caps.HostTasks || !caps.NativeResume || !caps.SupportsHandoff {
+	if !slices.Equal(caps.Modes, []driver.Mode{driver.Agent}) || caps.Effects != driver.AllEffects ||
+		caps.StrictPlan || !caps.NeedsApprovalBridge || !caps.HostTasks || !caps.CanBeChild || !caps.NativeResume || !caps.SupportsHandoff ||
+		!caps.ImageInput || caps.MaxImagesPerTurn != 64 || caps.MaxImageBytes != 10<<20 || caps.MaxImageRequestBytes != 32<<20 ||
+		!caps.ContextUsage || !caps.Notifications || !caps.CommandUpdates || !caps.PlanUpdates {
 		t.Fatalf("capabilities = %+v", caps)
 	}
 }
@@ -361,7 +380,7 @@ func TestDefaultLaunchRejectsUnmappedACPBeforeDirectoryAccess(t *testing.T) {
 	spec := f.spec("")
 	spec.Workspace = filepath.Join(f.workspace, "unavailable-workspace")
 	h, err := d.Open(t.Context(), spec)
-	requireFailure(t, h, err, providerconfig.ConfigError, "ACP has no verified authentication directory mapping")
+	requireFailure(t, h, err, providerconfig.ConfigError, "config_invalid")
 	for _, path := range []string{missing, spec.Workspace, filepath.Join(f.configDir, "platform")} {
 		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("default ACP preparation touched %s: %v", path, err)
@@ -408,7 +427,9 @@ func TestInitializeAndOpenWire(t *testing.T) {
 	reqs := f.requests(t, "initialize", "session/new")
 	requireParams(t, reqs[0].Params, map[string]any{
 		"protocolVersion": 1, "clientInfo": map[string]string{"name": "starscode", "title": "StarsCode", "version": version.Version},
-		"clientCapabilities": map[string]any{},
+		"clientCapabilities": map[string]any{"session": map[string]any{
+			"configOptions": map[string]any{"boolean": map[string]any{}}, "notices": map[string]any{},
+		}},
 	})
 	requireParams(t, reqs[1].Params, map[string]any{"cwd": f.workspace, "mcpServers": []string{}})
 	f.checkExited(t)
@@ -443,17 +464,17 @@ func requireParams(t *testing.T, raw json.RawMessage, want any) {
 
 func TestInitializeRejectsIncompatibleVersionAndCapabilities(t *testing.T) {
 	for _, tc := range []struct{ name, result, want string }{
-		{"version two", `{"protocolVersion":2,"agentCapabilities":{}}`, "unsupported protocol version"},
-		{"version zero", `{"protocolVersion":0,"agentCapabilities":{}}`, "unsupported protocol version"},
-		{"version text", `{"protocolVersion":"1","agentCapabilities":{}}`, "invalid initialize result"},
-		{"version missing", `{"agentCapabilities":{"loadSession":true}}`, "invalid initialize result"},
-		{"version null", `{"protocolVersion":null,"agentCapabilities":{"loadSession":true}}`, "invalid initialize result"},
-		{"capabilities array", `{"protocolVersion":1,"agentCapabilities":[]}`, "invalid agent capabilities"},
-		{"capabilities null", `{"protocolVersion":1,"agentCapabilities":null}`, "invalid agent capabilities"},
-		{"invalid load flag", `{"protocolVersion":1,"agentCapabilities":{"loadSession":"true"}}`, "invalid agent capabilities"},
-		{"invalid session capabilities", `{"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":true}}`, "invalid agent capabilities"},
-		{"invalid resume flag", `{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"sessionCapabilities":{"resume":true}}}`, "invalid agent capabilities"},
-		{"invalid resume metadata", `{"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"resume":{"_meta":"invalid"}}}}`, "invalid agent capabilities"},
+		{"version two", `{"protocolVersion":2,"agentCapabilities":{}}`, "version_mismatch"},
+		{"version zero", `{"protocolVersion":0,"agentCapabilities":{}}`, "version_mismatch"},
+		{"version text", `{"protocolVersion":"1","agentCapabilities":{}}`, "protocol_invalid"},
+		{"version missing", `{"agentCapabilities":{"loadSession":true}}`, "protocol_invalid"},
+		{"version null", `{"protocolVersion":null,"agentCapabilities":{"loadSession":true}}`, "protocol_invalid"},
+		{"capabilities array", `{"protocolVersion":1,"agentCapabilities":[]}`, "protocol_invalid"},
+		{"capabilities null", `{"protocolVersion":1,"agentCapabilities":null}`, "protocol_invalid"},
+		{"invalid load flag", `{"protocolVersion":1,"agentCapabilities":{"loadSession":"true"}}`, "protocol_invalid"},
+		{"invalid session capabilities", `{"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":true}}`, "protocol_invalid"},
+		{"invalid resume flag", `{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"sessionCapabilities":{"resume":true}}}`, "protocol_invalid"},
+		{"invalid resume metadata", `{"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"resume":{"_meta":"invalid"}}}}`, "protocol_invalid"},
 		{"duplicate load flag", `{"protocolVersion":1,"agentCapabilities":{"loadSession":false,"loadSession":true}}`, errInvalidFrame.Error()},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -483,7 +504,7 @@ func TestInitializeRejectsMalformedCapabilityFields(t *testing.T) {
 			result := json.RawMessage(`{"protocolVersion":1,"agentCapabilities":{"loadSession":true,` + tc.fields + `}}`)
 			f := newFixture(t, scenario{InitializeResult: result})
 			h, err := f.backend().Open(t.Context(), f.spec(""))
-			requireFailure(t, h, err, nil, "invalid agent capabilities")
+			requireFailure(t, h, err, nil, "protocol_invalid")
 			f.requests(t, "initialize")
 			f.checkExited(t)
 		})
@@ -567,7 +588,7 @@ func TestOpenChecksOpaqueSessionResult(t *testing.T) {
 			f := newFixture(t, scenario{SessionResult: json.RawMessage(tc.result)})
 			h, err := f.backend().Open(t.Context(), f.spec(""))
 			if tc.want == "" {
-				requireFailure(t, h, err, nil, "invalid session binding result")
+				requireFailure(t, h, err, nil, "protocol_invalid")
 			} else {
 				if err != nil || h.Ref() != tc.want {
 					t.Fatalf("Open did not preserve the session ID: %v", err)
@@ -638,8 +659,8 @@ func TestResumeFailuresNeverOpenANewSession(t *testing.T) {
 		{"auth", scenario{Bind: "auth"}, ErrAuthRequired, "session/resume"},
 		{"EOF", scenario{Bind: "eof"}, errStdoutEOF, ""},
 		{"timeout", scenario{Bind: "stall"}, context.DeadlineExceeded, ""},
-		{"null result", scenario{SessionResult: json.RawMessage(`null`)}, nil, "invalid session binding result"},
-		{"wrong returned session", scenario{SessionResult: json.RawMessage(`{"sessionId":"other"}`)}, nil, "invalid session binding result"},
+		{"null result", scenario{SessionResult: json.RawMessage(`null`)}, nil, "protocol_invalid"},
+		{"wrong returned session", scenario{SessionResult: json.RawMessage(`{"sessionId":"other"}`)}, nil, "protocol_invalid"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newFixture(t, tc.script)

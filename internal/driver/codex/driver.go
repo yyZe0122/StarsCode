@@ -23,6 +23,7 @@ import (
 	"github.com/yyZe0122/starscode/v2/internal/promptlang"
 	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
 	"github.com/yyZe0122/starscode/v2/internal/version"
+	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
 const (
@@ -60,7 +61,8 @@ func (Driver) Describe() driver.Capabilities {
 	return driver.Capabilities{
 		Modes: []driver.Mode{driver.Agent}, Effects: driver.AllEffects, CanBeChild: true, HostTasks: true,
 		NativeResume: true, NeedsApprovalBridge: true,
-		SupportsHandoff: true, ContextRecall: true,
+		SupportsHandoff: true, ContextRecall: true, ContextUsage: true,
+		ImageInput: true, MaxImagesPerTurn: maxImagesPerTurn, MaxImageBytes: providerapi.MaxInputImageBytes,
 	}
 }
 
@@ -130,6 +132,7 @@ func (d Driver) bind(ctx context.Context, ref string, spec driver.TurnSpec) (_ d
 	if err != nil {
 		return nil, err
 	}
+	defer launch.Use.ReleaseOnError(&err)
 	if launch.OfficialScope != d.scope {
 		return nil, driver.BindingMismatch
 	}
@@ -147,14 +150,14 @@ func (d Driver) bind(ctx context.Context, ref string, spec driver.TurnSpec) (_ d
 			err = errors.Join(err, reclaimError(rpc.shutdown(cleanup)))
 		}
 	}()
-	h := &Handle{rpc: rpc, ref: ref, workspace: launch.Dir, permission: spec.Selection.Permission, rules: spec.Rules,
+	h := &Handle{use: launch.Use, rpc: rpc, ref: ref, workspace: launch.Dir, permission: spec.Selection.Permission, rules: spec.Rules,
 		promptLanguage: spec.PromptLanguage, delegation: spec.InvocationPrompt(""), toolsSHA256: digest,
 		resuming: ref != "", taskRegistered: spec.TaskRegistered, listModelsRegistered: spec.ListModelsRegistered,
 		generateImageRegistered: spec.GenerateImageRegistered, recallRegistered: spec.RecallRegistered, workflowStar: spec.WorkflowStar, effort: effort}
 	if h.resuming {
 		h.usageBase = tokenCounts{
 			Total: spec.PriorUsage.TotalTokens, Input: spec.PriorUsage.PromptTokens(), Output: spec.PriorUsage.OutputTokens,
-			Cached: spec.PriorUsage.CacheReadTokens, Write: spec.PriorUsage.CacheWriteTokens,
+			Cached: spec.PriorUsage.CacheReadTokens, Write: spec.PriorUsage.CacheWriteTokens, Reasoning: spec.PriorUsage.ReasoningTokens,
 		}
 	}
 	if spec.ResumeHandoff != nil {
@@ -185,7 +188,7 @@ func startAppServer(ctx context.Context, launch agentenv.Launch, policy func(con
 	}
 	if err := policy(ctx); err != nil {
 		if errors.Is(err, driver.OfficialPermissionUnavailable) {
-			return nil, driver.OfficialPermissionUnavailable
+			return nil, providerapi.WithFailure(driver.OfficialPermissionUnavailable, providerapi.OfficialFailure(ID, "permission_denied"))
 		}
 		return nil, err
 	}
@@ -193,7 +196,7 @@ func startAppServer(ctx context.Context, launch agentenv.Launch, policy func(con
 		return nil, err
 	}
 	args := launch.ArgsPrefix
-	if launch.LocalAuth || launch.CodexRoute {
+	if launch.LocalAuth || launch.CodexRoute || launch.CodexDiscovery {
 		// Keep a persisted remote-control preference from attaching other
 		// clients to the host's dedicated stdio app-server.
 		launch.Env = append(launch.Env, "CODEX_INTERNAL_APP_SERVER_REMOTE_CONTROL_DISABLED=1")
@@ -244,7 +247,7 @@ type initResponse struct {
 
 func (t *transport) initialize(ctx context.Context, launch agentenv.Launch) error {
 	capabilities := map[string]bool{"experimentalApi": true}
-	if launch.LocalAuth || launch.CodexRoute {
+	if launch.LocalAuth || launch.CodexRoute || launch.CodexDiscovery {
 		// Never let initialization trigger automatic gateway browser login.
 		capabilities["explicitGatewayOauth"] = true
 	}
@@ -257,12 +260,15 @@ func (t *transport) initialize(ctx context.Context, launch agentenv.Launch) erro
 	}
 	var info initResponse
 	if err := json.Unmarshal(result, &info); err != nil {
-		return errors.New("invalid Codex initialize response")
+		return providerapi.WithFailure(errors.New("invalid Codex initialize response"), providerapi.OfficialFailure(ID, "protocol_invalid"))
 	}
 	product, _, _ := strings.Cut(info.UserAgent, " ")
 	name, build, _ := strings.Cut(product, "/")
-	if name == "" || build != launch.CodexVersion || !samePath(info.CodexHome, launch.AuthDir) {
-		return errors.New("Codex initialize returned an unexpected build version or home")
+	if name != "" && build != "" && build != launch.CodexVersion {
+		return providerapi.WithFailure(providerconfig.ConfigError, providerapi.OfficialFailure(ID, "version_mismatch"))
+	}
+	if name == "" || build == "" || !samePath(info.CodexHome, launch.AuthDir) {
+		return providerapi.WithFailure(providerconfig.ConfigError, providerapi.OfficialFailure(ID, "protocol_invalid"))
 	}
 	if err := t.send(ctx, rpcRequest{Method: "initialized"}, false); err != nil {
 		return fmt.Errorf("Codex initialized: %w", err)
@@ -273,7 +279,7 @@ func (t *transport) initialize(ctx context.Context, launch agentenv.Launch) erro
 	if err := t.checkRequirements(ctx, launch); err != nil {
 		return err
 	}
-	if launch.LocalAuth || launch.CodexRoute {
+	if launch.LocalAuth || launch.CodexRoute || launch.CodexDiscovery {
 		if err := t.checkProvider(ctx, launch.CodexProvider); err != nil {
 			return err
 		}
@@ -287,7 +293,7 @@ func (t *transport) initialize(ctx context.Context, launch agentenv.Launch) erro
 			Status string `json:"status"`
 		}
 		if json.Unmarshal(data, &readiness) != nil || readiness.Status != "ready" {
-			return fmt.Errorf("%w: Codex Windows sandbox is not ready", driver.OfficialPermissionUnavailable)
+			return providerapi.WithFailure(driver.OfficialPermissionUnavailable, providerapi.OfficialFailure(ID, "permission_denied"))
 		}
 	}
 	return nil
@@ -338,7 +344,7 @@ func (t *transport) checkConfig(ctx context.Context, launch agentenv.Launch) err
 		return errors.New("invalid Codex config/read response")
 	}
 	cfg := response.Config
-	if launch.LocalAuth || launch.CodexRoute {
+	if launch.LocalAuth || launch.CodexRoute || launch.CodexDiscovery {
 		if !launch.CodexProvider.MatchesConfig(cfg.ModelProvider, cfg.OpenAIBaseURL, cfg.ModelProviders) ||
 			cfg.ChatGPTBaseURL != nil && *cfg.ChatGPTBaseURL != chatGPTBaseURL {
 			return errors.New("Codex effective configuration conflicts with the selected provider")
@@ -452,7 +458,7 @@ func (t *transport) checkRequirements(ctx context.Context, launch agentenv.Launc
 	}
 	mcpEnabled, mcpSpecified := required.Features[mcpElicitation]
 	inputEnabled, inputSpecified := required.Features[defaultUserInput]
-	if launch.LocalAuth || launch.CodexRoute {
+	if launch.LocalAuth || launch.CodexRoute || launch.CodexDiscovery {
 		provider := launch.CodexProvider.ID
 		if required.AllowLocal != nil && !*required.AllowLocal ||
 			required.ModelProvider != nil && *required.ModelProvider != provider ||
@@ -468,7 +474,7 @@ func (t *transport) checkRequirements(ctx context.Context, launch agentenv.Launc
 	}
 	if !approvalAllowed || !allowed(required.ApprovalsReviewer, approvalsReviewer) ||
 		!allowed(required.Sandboxes, launch.CodexSandboxMode()) {
-		return driver.OfficialPermissionUnavailable
+		return providerapi.WithFailure(driver.OfficialPermissionUnavailable, providerapi.OfficialFailure(ID, "permission_denied"))
 	}
 	if (required.AuthStore != nil && *required.AuthStore != launch.CodexAuthStore) ||
 		(required.MCPStore != nil && *required.MCPStore != credentialStore) ||
@@ -601,22 +607,25 @@ func (t *transport) bindThread(ctx context.Context, ref string, launch agentenv.
 	}
 	var reply bindingResponse
 	if json.Unmarshal(raw, &reply) != nil {
-		return "", fmt.Errorf("invalid Codex %s response", method)
+		return "", providerapi.WithFailure(fmt.Errorf("invalid Codex %s response", method), providerapi.OfficialFailure(ID, "protocol_invalid"))
 	}
 	thread := reply.Thread
-	if thread.CLIVersion != launch.CodexVersion || (launch.LocalAuth || launch.CodexRoute) &&
+	if thread.CLIVersion != launch.CodexVersion {
+		return "", providerapi.WithFailure(providerconfig.ConfigError, providerapi.OfficialFailure(ID, "version_mismatch"))
+	}
+	if (launch.LocalAuth || launch.CodexRoute) &&
 		(reply.ModelProvider != launch.CodexProvider.ID || thread.ModelProvider != launch.CodexProvider.ID) {
-		return "", fmt.Errorf("Codex %s returned an unexpected provider or thread version", method)
+		return "", providerapi.WithFailure(fmt.Errorf("Codex %s returned an unexpected provider", method), providerapi.OfficialFailure(ID, "protocol_invalid"))
 	}
 	for _, root := range reply.WorkspaceRoots {
 		if !samePath(root, cwd) {
-			return "", fmt.Errorf("Codex %s returned an unexpected workspace root", method)
+			return "", providerapi.WithFailure(fmt.Errorf("Codex %s returned an unexpected workspace root", method), providerapi.OfficialFailure(ID, "protocol_invalid"))
 		}
 	}
 	if !ValidThreadID(thread.ID) || (ref != "" && thread.ID != ref) || thread.Parent != "" ||
 		!requiredFlag(thread.Ephemeral, launch.CodexRoute) || !samePath(reply.Cwd, cwd) || !samePath(thread.Cwd, cwd) ||
 		reply.Model != model || (thread.Model != "" && thread.Model != model) {
-		return "", fmt.Errorf("Codex %s returned an incompatible thread binding", method)
+		return "", providerapi.WithFailure(fmt.Errorf("Codex %s returned an incompatible thread binding", method), providerapi.OfficialFailure(ID, "protocol_invalid"))
 	}
 	policy := threadPolicy{id: thread.ID, cwd: cwd, approval: launch.CodexApprovalPolicy(), full: launch.CodexFullAccess, resumeModel: t.policy.resumeModel}
 	if launch.CodexRoute {
@@ -626,7 +635,7 @@ func (t *transport) bindThread(ctx context.Context, ref string, launch agentenv.
 		policy.routeModel, policy.routeProvider = model, reply.ModelProvider
 	}
 	if !policy.matches(reply.ApprovalPolicy, reply.ApprovalsReviewer, reply.Sandbox) {
-		return "", driver.OfficialPermissionUnavailable
+		return "", providerapi.WithFailure(driver.OfficialPermissionUnavailable, providerapi.OfficialFailure(ID, "permission_denied"))
 	}
 	if thread.Status.Type != "idle" {
 		if policy.resumeModel != "" {
@@ -675,7 +684,7 @@ func (p threadPolicy) checkUpdate(raw json.RawMessage) error {
 		} `json:"threadSettings"`
 	}
 	if json.Unmarshal(raw, &update) != nil || update.ThreadID == "" {
-		return driver.OfficialPermissionUnavailable
+		return providerapi.WithFailure(driver.OfficialPermissionUnavailable, providerapi.OfficialFailure(ID, "permission_denied"))
 	}
 	s := update.Settings
 	if p.routeModel != "" && (update.ThreadID != p.id || s.Model != p.routeModel || s.Provider != p.routeProvider ||
@@ -683,7 +692,7 @@ func (p threadPolicy) checkUpdate(raw json.RawMessage) error {
 		return errRoute
 	}
 	if update.ThreadID == p.id && (!samePath(s.Cwd, p.cwd) || !p.matches(s.Approval, s.Reviewer, s.Sandbox)) {
-		return driver.OfficialPermissionUnavailable
+		return providerapi.WithFailure(driver.OfficialPermissionUnavailable, providerapi.OfficialFailure(ID, "permission_denied"))
 	}
 	if update.ThreadID == p.id && p.resumeModel != "" && s.Model != "" && s.Model != p.resumeModel {
 		return driver.BindingMismatch
@@ -696,6 +705,7 @@ func samePath(reported, expected string) bool {
 }
 
 type Handle struct {
+	use                     agentenv.InstallationUse
 	promptLanguage          promptlang.Language
 	rpc                     *transport
 	ref                     string
@@ -713,6 +723,7 @@ type Handle struct {
 	recallRegistered        bool
 	workflowStar            bool
 	usageBase               tokenCounts
+	commitBaseline          func(string, providerapi.Usage) error
 	ran                     atomic.Bool
 	active                  atomic.Pointer[string]
 	stop                    sync.Once
@@ -722,6 +733,7 @@ type Handle struct {
 func (h *Handle) Ref() string { return h.ref }
 
 func (h *Handle) Close(cleanup context.Context) error {
+	defer h.use.Release()
 	h.stop.Do(func() {
 		if turnID := h.active.Load(); turnID != nil {
 			write, cancel := context.WithTimeout(cleanup, replyWait)

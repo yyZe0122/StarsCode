@@ -12,6 +12,7 @@ import (
 	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/platform/agentenv"
 	"github.com/yyZe0122/starscode/v2/internal/platform/proctree"
+	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
 func TestStartupTimeoutReclaimsUnboundSession(t *testing.T) {
@@ -98,10 +99,10 @@ func TestWorkCancellationReclaimsBoundSession(t *testing.T) {
 
 func TestFramingAndRedaction(t *testing.T) {
 	for _, tt := range []struct{ mode, errorText string }{
-		{"malformed", "invalid Claude Code stdout frame"},
-		{"truncated", "truncated Claude Code stdout frame"},
-		{"oversized-line", "stdout line exceeds 1 MiB"},
-		{"stderr-exit", "unexpected exit or EOF"},
+		{"malformed", "protocol_invalid"},
+		{"truncated", "protocol_invalid"},
+		{"oversized-line", "protocol_invalid"},
+		{"stderr-exit", "process_exit"},
 	} {
 		t.Run(tt.mode, func(t *testing.T) {
 			f := newFixture(t, tt.mode)
@@ -123,7 +124,8 @@ func TestCloseReportsBoundStdoutFault(t *testing.T) {
 	writeTestFile(t, filepath.Join(f.workspace, "fixture-emit-malformed"), nil, 0o600)
 	f.waitEvent(t, "malformed_written")
 
-	if err := h.Close(t.Context()); err == nil || !strings.Contains(err.Error(), "invalid Claude Code stdout frame") ||
+	err := h.Close(t.Context())
+	if f := providerapi.FailureOf(err); f == nil || f.Source != ID || f.Code != "protocol_invalid" ||
 		strings.Contains(err.Error(), wireSentinel) || h.ReclaimScope() != proctree.Tree {
 		t.Fatalf("Close returned scope %q and error %v", h.ReclaimScope(), err)
 	}

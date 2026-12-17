@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/yyZe0122/starscode/v2/internal/platform/agentenv"
 	"github.com/yyZe0122/starscode/v2/internal/platform/proctree"
@@ -18,7 +20,7 @@ var errRoute = errors.New("Codex did not confirm an isolated, tool-free model se
 // Route uses a fresh app-server and an ephemeral root. In all pinned versions
 // an explicit empty environments array disables executor access. Omitting the
 // field would attach the local machine, even under a read-only sandbox.
-func Route(ctx context.Context, launch agentenv.Launch, model, effort, prompt string, lang promptlang.Language) (answer string, err error) {
+func Route(ctx context.Context, launch agentenv.Launch, model, effort, prompt string, lang promptlang.Language, meter ...*driver.RouteUsage) (answer string, err error) {
 	launch.CodexRoute, launch.CodexFullAccess = true, false
 	state := filepath.Join(filepath.Dir(launch.Dir), "state")
 	launch.ArgsPrefix = append(launch.ArgsPrefix,
@@ -65,7 +67,15 @@ func Route(ctx context.Context, launch agentenv.Launch, model, effort, prompt st
 		params["effort"] = effort
 	}
 	reply := routeReply{policy: rpc.policy}
-	raw, err := rpc.call(ctx, "turn/start", params, reply.observe, nil)
+	request := rpcRequest{Method: "turn/start", Params: params}
+	if len(meter) > 0 {
+		reply.meter = meter[0]
+		request.dispatch = func() error {
+			reply.meter.Started, reply.meter.ModelID = time.Now().UTC(), model
+			return nil
+		}
+	}
+	raw, err := rpc.callRequest(ctx, request, reply.observe, nil)
 	var started struct {
 		Turn routeTurn `json:"turn"`
 	}
@@ -183,13 +193,17 @@ func routeBackground(m rpcMessage) bool {
 			Reason string `json:"reason"`
 		}
 		return json.Unmarshal(m.Params, &event) == nil && event.Reason == "workspaceRoutingReady"
-	case "account/rateLimits/updated", "app/list/updated", "skills/changed", "remoteControl/status/changed", "deprecationNotice":
+	case rateLimitsUpdated: // Already merged by transport.received, independent of thread ownership.
+		return true
+	case "app/list/updated", "skills/changed", "remoteControl/status/changed", "deprecationNotice":
 		return true
 	}
 	return false
 }
 
 type routeReply struct {
+	meter                  *driver.RouteUsage
+	total                  tokenCounts
 	policy                 threadPolicy
 	turn, item, text       string
 	deltas                 strings.Builder
@@ -261,7 +275,28 @@ func (r *routeReply) observe(m rpcMessage) error {
 			return errRoute
 		}
 		return nil
-	case "thread/readState/changed", "thread/settings/updated", "thread/tokenUsage/updated":
+	case "thread/tokenUsage/updated":
+		if r.meter == nil {
+			return nil
+		}
+		var notice turnNotice
+		if !r.matches(n.TurnID) || json.Unmarshal(m.Params, &notice) != nil {
+			return errRoute
+		}
+		u, _, err := r.total.turnUsage(notice.TokenUsage, r.meter.Usage.Reported == 0)
+		if err != nil {
+			return errRoute
+		}
+		if u != nil {
+			dst := &r.meter.Usage
+			unsplit := dst.UnsplitPrompt() || u.UnsplitPrompt()
+			*dst = r.total.usage(dst.Reported | u.Reported)
+			if unsplit {
+				dst.DiscardCacheRead()
+			}
+		}
+		return nil
+	case "thread/readState/changed", "thread/settings/updated":
 		return nil // settings are checked by transport.received
 	case "turn/started", "turn/completed":
 		if !r.matches(n.Turn.ID) || n.Turn.Error != nil || r.done {

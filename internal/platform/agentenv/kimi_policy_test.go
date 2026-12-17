@@ -4,8 +4,24 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+
+	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
 )
+
+// Check the specific policy at its source. Launch errors only expose the public code.
+func requireKimiPolicyRejection(t *testing.T, f fixture, a providerconfig.OfficialInstance, workspace, detail string) {
+	t.Helper()
+	policy, err := currentUserDirectories()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := policy.checkKimiExternalConfig(workspace); err == nil || !strings.Contains(err.Error(), detail) {
+		t.Fatalf("expected policy rejection for %q, got %v", detail, err)
+	}
+	requireRejectedLaunch(t, a, f.config, workspace, false, "config_invalid")
+}
 
 func TestPrepareKimiCodeRejectsProjectConfig(t *testing.T) {
 	for _, test := range []struct {
@@ -39,8 +55,8 @@ func TestPrepareKimiCodeRejectsProjectConfig(t *testing.T) {
 				mkdirFixture(t, filepath.Dir(entry))
 				writeFixture(t, entry, "external-content-sentinel")
 			}
-			requireRejectedLaunch(t, a, f.config, workspace, false, "project configuration")
-			requireRejectedLaunch(t, a, f.config, workspace, false, test.detail)
+			requireKimiPolicyRejection(t, f, a, workspace, "project configuration")
+			requireKimiPolicyRejection(t, f, a, workspace, test.detail)
 			requireAbsent(t, filepath.Join(f.config, "platform"))
 			requireAbsent(t, receipt)
 		})
@@ -52,7 +68,7 @@ func TestPrepareKimiCodeRejectsUnverifiableProjectConfig(t *testing.T) {
 	a, _ := kimiInstances(t, f, program)
 	dot := filepath.Join(f.workspace, ".kimi-code")
 	linkTestDirectory(t, filepath.Join(f.base, "absent-target"), dot)
-	requireRejectedLaunch(t, a, f.config, f.workspace, false, ".kimi-code: cannot verify configuration directory")
+	requireKimiPolicyRejection(t, f, a, f.workspace, ".kimi-code: cannot verify configuration directory")
 	requireAbsent(t, filepath.Join(f.config, "platform"))
 }
 
@@ -65,7 +81,7 @@ func TestPrepareKimiCodeRejectsMalformedGitPointer(t *testing.T) {
 	mkdirFixture(t, filepath.Join(f.workspace, ".git"))
 	writeFixture(t, filepath.Join(worktree, ".git"), "malformed pointer")
 	writeFixture(t, filepath.Join(f.workspace, ".mcp.json"), "outer-config-sentinel")
-	requireRejectedLaunch(t, a, f.config, workdir, false, "cannot verify the Git root from its .git entry")
+	requireKimiPolicyRejection(t, f, a, workdir, "cannot verify the Git root from its .git entry")
 	requireAbsent(t, filepath.Join(f.config, "platform"))
 }
 
@@ -83,8 +99,8 @@ func TestPrepareKimiCodeChecksLinkedMainCheckout(t *testing.T) {
 			entry := filepath.Join(f.workspace, filepath.FromSlash(relative))
 			mkdirFixture(t, filepath.Dir(entry))
 			writeFixture(t, entry, "main-checkout-sentinel")
-			requireRejectedLaunch(t, a, f.config, workdir, false, "main checkout:")
-			requireRejectedLaunch(t, a, f.config, workdir, false, filepath.Base(entry))
+			requireKimiPolicyRejection(t, f, a, workdir, "main checkout:")
+			requireKimiPolicyRejection(t, f, a, workdir, filepath.Base(entry))
 			requireAbsent(t, filepath.Join(f.config, "platform"))
 			if err := os.Remove(entry); err != nil {
 				t.Fatal(err)
@@ -109,7 +125,7 @@ func TestPrepareKimiCodeChecksLinkedMainCheckout(t *testing.T) {
 			}
 			t.Cleanup(func() { writeFixture(t, test.file, string(original)) })
 			writeFixture(t, test.file, test.contents)
-			requireRejectedLaunch(t, a, f.config, workdir, false, "cannot verify the Git root from its .git entry")
+			requireKimiPolicyRejection(t, f, a, workdir, "cannot verify the Git root from its .git entry")
 			requireAbsent(t, filepath.Join(f.config, "platform"))
 		})
 	}
@@ -135,7 +151,7 @@ func TestPrepareKimiCodeKeepsSubmoduleGitRoot(t *testing.T) {
 		t.Fatalf("a clean submodule was rejected because of its superproject: %v", err)
 	}
 	writeFixture(t, filepath.Join(module, ".mcp.json"), "submodule-config-sentinel")
-	requireRejectedLaunch(t, a, f.config, workdir, false, "external entry .mcp.json")
+	requireKimiPolicyRejection(t, f, a, workdir, "external entry .mcp.json")
 }
 
 func TestPrepareKimiCodeKeepsLinkedWorktreeSubmoduleGitRoot(t *testing.T) {
@@ -171,7 +187,7 @@ func TestPrepareKimiCodeKeepsLinkedWorktreeSubmoduleGitRoot(t *testing.T) {
 				t.Error(err)
 			}
 		})
-		requireRejectedLaunch(t, a, f.config, workdir, false, "external entry .mcp.json")
+		requireKimiPolicyRejection(t, f, a, workdir, "external entry .mcp.json")
 	}
 	t.Run("initialized submodule", checkConfig)
 	t.Run("shared objects", func(t *testing.T) {
@@ -210,7 +226,7 @@ func TestPrepareKimiCodeUsesSeparateProjectConfigRoots(t *testing.T) {
 	}
 	mkdirFixture(t, filepath.Join(f.workspace, ".kimi-code"))
 	writeFixture(t, filepath.Join(f.workspace, ".kimi-code", "mcp.json"), "active-git-root-mcp")
-	requireRejectedLaunch(t, a, f.config, workdir, false, "external entry mcp.json")
+	requireKimiPolicyRejection(t, f, a, workdir, "external entry mcp.json")
 }
 
 func TestPrepareKimiCodeChecksWorkspaceSubtree(t *testing.T) {
@@ -221,7 +237,7 @@ func TestPrepareKimiCodeChecksWorkspaceSubtree(t *testing.T) {
 			entry := filepath.Join(f.workspace, filepath.FromSlash(relative))
 			mkdirFixture(t, filepath.Dir(entry))
 			writeFixture(t, entry, "external-instructions")
-			requireRejectedLaunch(t, a, f.config, f.workspace, false, "external entry")
+			requireKimiPolicyRejection(t, f, a, f.workspace, "external entry")
 			requireAbsent(t, filepath.Join(f.config, "platform"))
 			if err := os.Remove(entry); err != nil {
 				t.Fatal(err)
@@ -238,7 +254,7 @@ func TestPrepareKimiCodeChecksWorkspaceSubtree(t *testing.T) {
 			entry := filepath.Join(f.workspace, filepath.FromSlash(test.relative))
 			mkdirFixture(t, filepath.Dir(entry))
 			linkTestDirectory(t, f.install, entry)
-			requireRejectedLaunch(t, a, f.config, f.workspace, false, test.detail)
+			requireKimiPolicyRejection(t, f, a, f.workspace, test.detail)
 			requireAbsent(t, filepath.Join(f.config, "platform"))
 			if err := os.Remove(entry); err != nil {
 				t.Fatal(err)
@@ -270,7 +286,7 @@ func TestPrepareKimiCodeRejectsMachinePolicyAndPreservesLogin(t *testing.T) {
 	writeFixture(t, entry, "managed-policy-sentinel")
 	receipt := filepath.Join(f.base, "unexpected-start")
 	writeFixture(t, program+".decoy", receipt)
-	requireRejectedLaunch(t, a, f.config, f.workspace, false, "machine policy: external entry policy.toml")
+	requireKimiPolicyRejection(t, f, a, f.workspace, "machine policy: external entry policy.toml")
 	if err := os.Remove(entry); err != nil {
 		t.Fatal(err)
 	}
@@ -279,7 +295,7 @@ func TestPrepareKimiCodeRejectsMachinePolicyAndPreservesLogin(t *testing.T) {
 	}
 	linkTestDirectory(t, filepath.Join(f.base, "absent-machine-root"), policy)
 	kimiCodeManagedRoot = func() string { return filepath.Join(policy, "Code") }
-	requireRejectedLaunch(t, a, f.config, f.workspace, false, "cannot verify the Kimi Code machine policy directory")
+	requireKimiPolicyRejection(t, f, a, f.workspace, "cannot verify the Kimi Code machine policy directory")
 	if !maps.Equal(before, snapshotEntries(t, launch.AuthDir)) || entrySecurity(t, marker) != security {
 		t.Fatal("external policy rejection changed existing credentials")
 	}
@@ -306,7 +322,7 @@ func TestPrepareKimiCodeFiltersManagedPolicyDirectories(t *testing.T) {
 			}
 			policy := filepath.Join(dir, "active"+test.suffix)
 			writeFixture(t, policy, "external-policy-sentinel")
-			requireRejectedLaunch(t, a, f.config, f.workspace, false, "machine policy: "+test.name+": external "+test.suffix+" policy file is present")
+			requireKimiPolicyRejection(t, f, a, f.workspace, "machine policy: "+test.name+": external "+test.suffix+" policy file is present")
 			for _, path := range []string{policy, readme} {
 				if err := os.Remove(path); err != nil {
 					t.Fatal(err)
@@ -314,14 +330,14 @@ func TestPrepareKimiCodeFiltersManagedPolicyDirectories(t *testing.T) {
 			}
 			redirect := filepath.Join(dir, "redirect.txt")
 			linkTestDirectory(t, f.install, redirect)
-			requireRejectedLaunch(t, a, f.config, f.workspace, false, "machine policy: "+test.name+": cannot verify policy directory entry")
+			requireKimiPolicyRejection(t, f, a, f.workspace, "machine policy: "+test.name+": cannot verify policy directory entry")
 			for _, path := range []string{redirect, dir} {
 				if err := os.Remove(path); err != nil {
 					t.Fatal(err)
 				}
 			}
 			linkTestDirectory(t, f.install, dir)
-			requireRejectedLaunch(t, a, f.config, f.workspace, false, "machine policy: "+test.name+": cannot verify policy directory")
+			requireKimiPolicyRejection(t, f, a, f.workspace, "machine policy: "+test.name+": cannot verify policy directory")
 		})
 	}
 }

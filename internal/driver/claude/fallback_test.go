@@ -47,7 +47,7 @@ func TestClaudeModelFallbackProjection(t *testing.T) {
 		if err != nil || got != want || !reflect.DeepEqual(events, []driver.Event{
 			{Type: "model_fallback", Text: "session"}, {Type: "delta", Text: "answer"},
 			{Type: "model_fallback", Text: "local"},
-			{Type: "usage", Usage: &providerapi.Usage{InputTokens: 1, OutputTokens: 2, TotalTokens: 3}},
+			{Type: "usage", Usage: &providerapi.Usage{Reported: providerapi.UsageInput | providerapi.UsageOutput, InputTokens: 1, OutputTokens: 2}},
 		}) {
 			t.Fatalf("reply %q, events %+v, error %v", got, events, err)
 		}
@@ -87,7 +87,7 @@ func TestClaudeModelFallbackIgnoresUnverifiedFrames(t *testing.T) {
 	}})
 	closeTree(t, h)
 	if err != nil || got != "ok" || len(events) != 2 || events[0].Type != "delta" || events[1].Type != "usage" ||
-		events[1].Usage.TotalTokens != 3 {
+		events[1].Usage == nil || *events[1].Usage != (providerapi.Usage{Reported: providerapi.UsageInput | providerapi.UsageOutput, InputTokens: 1, OutputTokens: 2}) {
 		t.Fatalf("unverified notices affected the turn: %q, %+v, %v", got, events, err)
 	}
 }

@@ -44,6 +44,7 @@ func DescribeACPProfile(name string) (ACPProfile, bool) {
 	case providerconfig.KimiCodeACPProfile:
 		return ACPProfile{Name: name, Version: kimiCodeVersion, LoginGuide: kimiCodeLoginGuide, Capabilities: limits}, true
 	case providerconfig.LocalCommandACPProfile:
+		limits.HostTasks = true
 		return ACPProfile{Name: name, Version: localCommandVersion, Capabilities: limits}, true
 	default:
 		return ACPProfile{}, false

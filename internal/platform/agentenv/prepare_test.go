@@ -178,6 +178,8 @@ CLAUDE_CONFIG_DIR=dotenv-claude
 		hostFixture: f.base,
 	}
 	if runtime.GOOS == "windows" {
+		// Installation locks require an existing LocalAppData under the synthetic profile.
+		mkdirFixture(t, filepath.Join(f.base, "AppData", "Local"))
 		variables["PaTh"] = variables["PATH"]
 		variables["lAnG"] = variables["LANG"]
 		variables["oPeNaI_ApI_KeY"] = variables["OPENAI_API_KEY"]

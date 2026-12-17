@@ -18,6 +18,7 @@ import (
 	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/platform/proctree"
 	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
+	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
 const (
@@ -35,9 +36,10 @@ type rpcMessage struct {
 }
 
 type rpcRequest struct {
-	ID     int64  `json:"id,omitempty"`
-	Method string `json:"method"`
-	Params any    `json:"params,omitempty"`
+	ID       int64  `json:"id,omitempty"`
+	Method   string `json:"method"`
+	Params   any    `json:"params,omitempty"`
+	dispatch func() error
 }
 
 type rpcRead struct {
@@ -81,10 +83,11 @@ func parseRPCID(raw json.RawMessage) (rpcID, bool) {
 
 func (m rpcMessage) serverRequest() bool { return m.Method != "" && m.ID != nil }
 
-var errAppServerExit = errors.New("unexpected EOF or exit from Codex app-server")
+var errAppServerExit = providerapi.WithFailure(errors.New("unexpected EOF or exit from Codex app-server"), providerapi.OfficialFailure(ID, "process_exit"))
 
 type transport struct {
 	policy          threadPolicy
+	rateLimits      AccountRateLimits
 	routing         bool
 	process         *proctree.InteractiveProcess
 	incoming        chan rpcRead
@@ -107,7 +110,7 @@ type transport struct {
 func openTransport(cmd *exec.Cmd, routing bool) (*transport, error) {
 	process, err := proctree.StartInteractive(cmd)
 	if err != nil {
-		return nil, errors.New("could not start managed Codex app-server")
+		return nil, providerapi.WithFailure(errors.New("could not start managed Codex app-server"), providerapi.OfficialFailure(ID, "process_start"))
 	}
 	t := &transport{
 		routing: routing,
@@ -175,23 +178,23 @@ func (t *transport) readStdout() {
 		}
 		switch {
 		case errors.Is(err, bufio.ErrBufferFull):
-			read.err = errors.New("Codex protocol line exceeds 1 MiB")
+			read.err = providerapi.WithFailure(errors.New("Codex protocol line exceeds 1 MiB"), providerapi.OfficialFailure(ID, "protocol_invalid"))
 		case err == io.EOF && len(line) == 0:
 			t.exitTime()
 			return
 		case err == io.EOF:
-			read.err = errors.New("truncated Codex protocol line at EOF")
+			read.err = providerapi.WithFailure(errors.New("truncated Codex protocol line at EOF"), providerapi.OfficialFailure(ID, "protocol_invalid"))
 		case err != nil:
 			t.stdoutErr = errors.New("read Codex stdout: pipe error")
 			read.err = t.stdoutErr
 		case t.routing && (remaining < 0 || fields.UnmarshalJSON(line) != nil):
 			read.err = errRoute
 		case !utf8.Valid(line) || json.Unmarshal(line, &read.message) != nil || !read.message.valid():
-			read.err = errors.New("invalid Codex RPC message")
+			read.err = providerapi.WithFailure(errors.New("invalid Codex RPC message"), providerapi.OfficialFailure(ID, "protocol_invalid"))
 		case start != nil && (len(line) > maxRPCLine || read.message.Method == "item/started" || read.message.Method == "item/completed"):
 			// Two sub-limit user echoes can also crowd out early replies.
 			if !start.compactEcho(&read.message, len(line)) && len(line) > maxRPCLine {
-				read.err = errors.New("Codex protocol line exceeds 1 MiB")
+				read.err = providerapi.WithFailure(errors.New("Codex protocol line exceeds 1 MiB"), providerapi.OfficialFailure(ID, "protocol_invalid"))
 			}
 		}
 		if read.err != nil {
@@ -251,13 +254,28 @@ func workError(ctx context.Context) error {
 	return nil
 }
 
+func (t *transport) checkWrite(ctx context.Context) error {
+	if err := workError(ctx); err != nil {
+		return err
+	}
+	select {
+	case <-t.process.Done():
+		return t.exitFailure()
+	case <-t.draining:
+		return errors.New("Codex transport is closing")
+	default:
+		return nil
+	}
+}
+
 func (t *transport) beginSend(ctx context.Context, message any, try bool) (*pipeWrite, error) {
 	line, err := json.Marshal(message)
 	if err != nil {
 		return nil, errors.New("encode Codex RPC message")
 	}
 	limit := maxRPCLine
-	if req, ok := message.(rpcRequest); ok && req.Method == "turn/start" {
+	req, request := message.(rpcRequest)
+	if request && req.Method == "turn/start" {
 		if start, ok := req.Params.(turnStartParams); ok && start.handoff {
 			limit = driver.MaxHandoffLineBytes
 			start.requestID = strconv.FormatInt(req.ID, 10)
@@ -282,22 +300,33 @@ func (t *transport) beginSend(ctx context.Context, message any, try bool) (*pipe
 			return nil, errors.New("Codex transport is closing")
 		}
 	}
+	// Commit a turn synchronously while owning the pipe. The caller can
+	// stop waiting for the write, but must not race a late dispatch receipt.
+	if req.dispatch != nil {
+		if err = t.checkWrite(ctx); err == nil {
+			err = req.dispatch()
+		}
+		if err != nil {
+			<-t.writeSlot
+			return nil, err
+		}
+	}
 	write := &pipeWrite{result: make(chan error, 1)}
 	_, response := message.(rpcResult)
 	go func() {
-		err := workError(ctx)
+		// A metered request has passed the live check. Still honor a
+		// cancellation that arrived while its receipt was committing.
+		var err error
+		if req.dispatch != nil {
+			err = workError(ctx)
+		} else {
+			err = t.checkWrite(ctx)
+		}
 		if err == nil {
-			select {
-			case <-t.process.Done():
-				err = t.exitFailure()
-			case <-t.draining:
-				err = errors.New("Codex transport is closing")
-			default:
-				if !write.state.CompareAndSwap(writeReady, writeSending) {
-					err = errors.New("Codex server response was withdrawn before writing")
-				} else {
-					err = t.writeLine(write, line, response)
-				}
+			if !write.state.CompareAndSwap(writeReady, writeSending) {
+				err = errors.New("Codex server response was withdrawn before writing")
+			} else {
+				err = t.writeLine(write, line, response)
 			}
 		}
 		write.done.Store(true)
@@ -350,18 +379,30 @@ func (t *transport) received(read rpcRead, ok bool) (rpcMessage, error) {
 	if !ok {
 		return rpcMessage{}, t.exitFailure()
 	}
-	if read.err == nil && t.policy.id != "" && read.message.Method == "thread/settings/updated" && !read.message.serverRequest() {
-		read.err = t.policy.checkUpdate(read.message.Params)
+	if read.err == nil && !read.message.serverRequest() {
+		switch read.message.Method {
+		case "thread/settings/updated":
+			if t.policy.id != "" {
+				read.err = t.policy.checkUpdate(read.message.Params)
+			}
+		case rateLimitsUpdated:
+			t.observeRateLimits(read.message.Params)
+		}
 	}
 	return read.message, read.err
 }
 
 func (t *transport) call(ctx context.Context, method string, params any, onNotification func(rpcMessage) error, onRequest func(rpcMessage) error) (json.RawMessage, error) {
-	id := t.nextID.Add(1)
-	if err := t.send(ctx, rpcRequest{ID: id, Method: method, Params: params}, false); err != nil {
+	return t.callRequest(ctx, rpcRequest{Method: method, Params: params}, onNotification, onRequest)
+}
+
+func (t *transport) callRequest(ctx context.Context, req rpcRequest, onNotification func(rpcMessage) error, onRequest func(rpcMessage) error) (json.RawMessage, error) {
+	req.ID = t.nextID.Add(1)
+	method := req.Method
+	if err := t.send(ctx, req, false); err != nil {
 		return nil, fmt.Errorf("Codex %s: %w", method, err)
 	}
-	want := strconv.FormatInt(id, 10)
+	want := strconv.FormatInt(req.ID, 10)
 	for {
 		message, err := t.next(ctx)
 		if err != nil {
@@ -392,15 +433,26 @@ func (t *transport) call(ctx context.Context, method string, params any, onNotif
 		}
 		if string(message.ID) == want {
 			if message.Error != nil {
-				if (method == "thread/start" || method == "thread/resume" || method == "thread/turns/list" || method == "turn/start") && permissionRefusal(message.Error) {
-					return nil, driver.OfficialPermissionUnavailable
+				var fields providerconfig.Fields
+				if fields.UnmarshalJSON(message.Error) != nil {
+					return nil, providerapi.WithFailure(errors.New("invalid Codex RPC error"), providerapi.OfficialFailure(ID, "protocol_invalid"))
 				}
-				return nil, fmt.Errorf("Codex rejected %s", method)
+				f := providerapi.OfficialFailure(ID, "rpc_rejected")
+				cause := fmt.Errorf("Codex rejected %s", method)
+				if (method == "thread/start" || method == "thread/resume" || method == "thread/turns/list" || method == "turn/start") && permissionRefusal(message.Error) {
+					cause, f = driver.OfficialPermissionUnavailable, providerapi.OfficialFailure(ID, "rpc_permission")
+				}
+				if number, ok := fields["code"].(json.Number); ok {
+					if code, err := number.Int64(); err == nil && int64(int32(code)) == code {
+						f.RPCCode = new(int32(code))
+					}
+				}
+				return nil, providerapi.WithFailure(cause, f)
 			}
 			return message.Result, nil
 		}
 		if method == "thread/turns/list" {
-			return nil, errors.New("Codex returned an unrelated thread/turns/list response")
+			return nil, providerapi.WithFailure(errors.New("Codex returned an unrelated thread/turns/list response"), providerapi.OfficialFailure(ID, "protocol_invalid"))
 		}
 		if t.routing {
 			return nil, errRoute

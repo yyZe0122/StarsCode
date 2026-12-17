@@ -25,6 +25,13 @@ const (
 	codexStoreSHA256 = "c30054e1e11e6362f1f4f30ae50b0100cfc37fc5c5ff47a81ba541532fbbd8ef"
 )
 
+// Only the Windows x64 native images have been verified for these releases.
+// Keep the six 1.5.30 pins below separate so a match always identifies one release.
+var antigravityWindowsAMD64 = map[string]string{
+	"1.5.31": "398ebccb80f95b5f181b8217efaa871d32ef98b4675b1d1188327102325e9c8b",
+	"1.5.32": "bf14c83056131bbb96e0c33ce2596483664cfe94cd3702744f1644f41280902a",
+}
+
 // These are hashes of the final native files, not their archives or wrappers.
 var nativeSHA256 = map[string]map[string][]string{
 	// https://github.com/openai/codex/releases/expanded_assets/rust-v0.171.0
@@ -70,6 +77,17 @@ func officialProduct(instance providerconfig.OfficialInstance) string {
 	return instance.Driver()
 }
 
+// Read-only scans take a short shared lock. Launches and installers already
+// hold their own lock across verification and subsequent process cleanup.
+func inspectNativeVersion(ctx context.Context, product, path string) (string, error) {
+	var use InstallationUse
+	if err := use.acquire(path); err != nil {
+		return "", err
+	}
+	defer use.Release()
+	return nativeVersion(ctx, product, path)
+}
+
 // Only the final native image identifies a local release. The package
 // manifest and the CLI's own version string cannot establish that identity.
 func nativeVersion(ctx context.Context, product, path string) (string, error) {
@@ -91,6 +109,13 @@ func nativeVersion(ctx context.Context, product, path string) (string, error) {
 		return "", err
 	}
 	sum := hex.EncodeToString(digest.Sum(nil))
+	if product == providerconfig.AntigravityDriver && platform == "windows/amd64" {
+		for version, hash := range antigravityWindowsAMD64 {
+			if hash == sum {
+				return version, nil
+			}
+		}
+	}
 	if product == providerconfig.CodexDriver && platform == "windows/amd64" {
 		switch sum {
 		case codexWindowsSHA256:

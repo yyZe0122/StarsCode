@@ -99,7 +99,7 @@ func (l Launch) verifyCodexPolicy(data []byte) error {
 	if err != nil {
 		return err
 	}
-	if err := root.checkCodex(l.LocalAuth || l.CodexRoute); err != nil {
+	if err := root.checkCodex(l.LocalAuth || l.CodexRoute || l.CodexDiscovery); err != nil {
 		return err
 	}
 	for setting, required := range map[string]string{
@@ -111,7 +111,7 @@ func (l Launch) verifyCodexPolicy(data []byte) error {
 			return fmt.Errorf("%w: managed %s conflicts with Codex runtime policy", driver.OfficialPermissionUnavailable, setting)
 		}
 	}
-	if l.LocalAuth || l.CodexRoute {
+	if l.LocalAuth || l.CodexRoute || l.CodexDiscovery {
 		if err := root.checkLocalRequirements(l); err != nil {
 			return err
 		}

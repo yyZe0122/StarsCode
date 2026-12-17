@@ -24,6 +24,7 @@ import (
 	"github.com/yyZe0122/starscode/v2/internal/platform/proctree"
 	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
 	"github.com/yyZe0122/starscode/v2/internal/session"
+	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
 const (
@@ -462,7 +463,7 @@ func testACPApprovalIPC(t *testing.T, base, program string, timeout bool) {
 	wantOutcome, wantOption := "selected", option
 	if timeout {
 		finish := f.finish(t, b, run, "cancelled")
-		if finish.Interrupted || !strings.Contains(finish.Error, "deadline exceeded") ||
+		if finish.Interrupted || finish.Error != "turn_failed" ||
 			!slices.Contains(acpFixtureMethods(acpTrace(t, f.work)), "session/cancel") {
 			t.Fatalf("absolute timeout did not take precedence: %+v", finish)
 		}
@@ -827,15 +828,16 @@ func testACPPrepareRefusals(t *testing.T, base, program string) {
 	}
 	c := f.start(t)
 	peer, _ := acpPeer(t, c, 4, acpIPCCaps)
-	for _, tc := range []struct{ name, path, detail string }{
-		{"instance-mcp", filepath.Join(launch.AuthDir, "mcp.json"), "external entry mcp.json is present"},
-		{"workspace-mcp", filepath.Join(f.work, ".mcp.json"), "external entry .mcp.json is present"},
+	for _, tc := range []struct{ name, path, code string }{
+		{"instance-mcp", filepath.Join(launch.AuthDir, "mcp.json"), "runtime_directory_error"},
+		{"workspace-mcp", filepath.Join(f.work, ".mcp.json"), "config_invalid"},
 	} {
 		writeACPFile(t, tc.path, fixtureSecret)
 		frame := callACPIPC(t, peer, tc.name, "start_turn", f.params(nil))
 		acpIPCError(t, frame, tc.name, "config_error")
 		res, err := c.StartTurn(f.params(nil))
-		if res != (localipc.StartTurnResult{}) || err == nil || !strings.Contains(err.Error(), tc.detail) ||
+		failure := providerapi.FailureOf(err)
+		if res != (localipc.StartTurnResult{}) || failure == nil || failure.Code != tc.code ||
 			strings.Contains(err.Error(), fixtureSecret) {
 			t.Fatalf("unexpected preflight result: %+v, %v", res, err)
 		}
@@ -862,7 +864,7 @@ func testACPBackendInterruption(t *testing.T, base, program string) {
 	pending := f.pending(t, run)
 	writeACPFile(t, filepath.Join(f.work, "permission-gate-interrupt"), "independent backend cancellation")
 	finish := f.finish(t, peer, run, "cancelled")
-	if !finish.Interrupted || !strings.Contains(finish.Error, "ACP Agent interrupted the turn") {
+	if !finish.Interrupted || finish.Error != "turn_failed" {
 		t.Fatalf("missing backend interruption evidence: %+v", finish)
 	}
 	acpIPCError(t, callACPIPC(t, peer, "ended", localipc.GetInteraction, pending), "ended", "interaction_not_pending")

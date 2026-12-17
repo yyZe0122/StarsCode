@@ -11,6 +11,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/yyZe0122/starscode/v2/internal/version"
+	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
 const (
@@ -58,6 +59,12 @@ type rpcMessage struct {
 }
 
 func decodeMessage(line []byte) (rpcMessage, bool) {
+	return decodePeerMessage(line, nil)
+}
+
+// Check decoded strings before any projection, approval, task dispatch or
+// session binding can expose a relay credential, even through JSON escapes.
+func decodePeerMessage(line []byte, secret *string) (rpcMessage, bool) {
 	var m rpcMessage
 	if !utf8.Valid(line) {
 		return m, false
@@ -73,7 +80,7 @@ func decodeMessage(line []byte) (rpcMessage, bool) {
 		if hasToken(value, '{') || hasToken(value, '[') {
 			dec := json.NewDecoder(bytes.NewReader(value))
 			dec.UseNumber()
-			if !uniqueJSONKeys(dec) {
+			if !validJSONTokens(dec, secret) {
 				if key == "params" && m.method == permissionMethod {
 					m.badParams = true
 					continue
@@ -140,7 +147,7 @@ func decodeObject(raw []byte) (map[string]json.RawMessage, bool) {
 	return fields, true
 }
 
-func uniqueJSONKeys(dec *json.Decoder) bool {
+func validJSONTokens(dec *json.Decoder, secret *string) bool {
 	token, err := dec.Token()
 	if err != nil {
 		return false
@@ -154,22 +161,23 @@ func uniqueJSONKeys(dec *json.Decoder) bool {
 				return false
 			}
 			key := name.(string)
-			if _, duplicate := seen[key]; duplicate {
+			if _, duplicate := seen[key]; duplicate || secret != nil && strings.Contains(key, *secret) {
 				return false
 			}
 			seen[key] = struct{}{}
-			if !uniqueJSONKeys(dec) {
+			if !validJSONTokens(dec, secret) {
 				return false
 			}
 		}
 	case json.Delim('['):
 		for dec.More() {
-			if !uniqueJSONKeys(dec) {
+			if !validJSONTokens(dec, secret) {
 				return false
 			}
 		}
 	default:
-		return true
+		value, isString := token.(string)
+		return !isString || secret == nil || !strings.Contains(value, *secret)
 	}
 	_, err = dec.Token()
 	return err == nil
@@ -221,13 +229,29 @@ func pairedSurrogates(raw []byte) bool {
 }
 
 type sessionCapabilities struct {
+	Capabilities
+	authMethods   []AuthMethod
 	resumeMethod  string
-	systemPrompt  bool
 	name, version string
 }
 
+// Capabilities is the public, credential-free part of initialize. Anonymous
+// extension metadata, descriptions and terminal command lines stay off IPC.
+type Capabilities struct {
+	Load, Resume, List, Close, Delete, Options, Title bool
+	SystemPrompt, Override, AdditionalDirectories     bool
+	Image, Audio, EmbeddedContext, HTTP, SSE, Logout  bool
+}
+
+type AuthMethod struct {
+	ID, Name, Type string
+}
+
 func (t *transport) initialize(ctx context.Context, forms bool) (sessionCapabilities, error) {
-	client := map[string]any{}
+	client := map[string]any{"session": map[string]any{
+		"configOptions": map[string]any{"boolean": struct{}{}},
+		"notices":       struct{}{},
+	}}
 	if forms {
 		client["elicitation"] = map[string]any{"form": struct{}{}}
 	}
@@ -249,18 +273,48 @@ func initializeResult(raw json.RawMessage) (sessionCapabilities, error) {
 	fields, ok := decodeObject(raw)
 	var protocol uint16
 	if !ok || json.Unmarshal(fields["protocolVersion"], &protocol) != nil || string(fields["protocolVersion"]) == "null" {
-		return sessionCapabilities{}, errors.New("invalid initialize result")
+		return sessionCapabilities{}, providerapi.WithFailure(errors.New("invalid initialize result"), providerapi.OfficialFailure(ID, "protocol_invalid"))
 	}
 	if protocol != 1 {
-		return sessionCapabilities{}, errors.New("unsupported protocol version")
+		return sessionCapabilities{}, providerapi.WithFailure(errors.New("unsupported protocol version"), providerapi.OfficialFailure(ID, "version_mismatch"))
 	}
 	caps, err := resumeCapability(fields["agentCapabilities"])
+	if err == nil {
+		caps.authMethods, err = parseAuthMethods(fields["authMethods"])
+	}
+	if err != nil {
+		return sessionCapabilities{}, providerapi.WithFailure(err, providerapi.OfficialFailure(ID, "protocol_invalid"))
+	}
 	// Optional display metadata is never used for trust or version gating.
 	if info, ok := decodeObject(fields["agentInfo"]); ok {
 		caps.name = displayString(info["name"])
 		caps.version = displayString(info["version"])
 	}
-	return caps, err
+	return caps, nil
+}
+
+func parseAuthMethods(raw json.RawMessage) ([]AuthMethod, error) {
+	var items []json.RawMessage
+	invalid := errors.New("invalid ACP authentication methods")
+	if raw != nil && (!hasToken(raw, '[') || json.Unmarshal(raw, &items) != nil) {
+		return nil, invalid
+	}
+	methods := make([]AuthMethod, 0, len(items))
+	seen := make(map[string]bool)
+	for _, item := range items {
+		fields, ok := capabilityObject(item)
+		id, name := displayString(fields["id"]), displayString(fields["name"])
+		kind := "agent"
+		if fields["type"] != nil {
+			kind = displayString(fields["type"])
+		}
+		if !ok || id == "" || name == "" || kind == "" || seen[id] {
+			return nil, invalid
+		}
+		seen[id] = true
+		methods = append(methods, AuthMethod{id, name, kind})
+	}
+	return methods, nil
 }
 
 func displayString(raw json.RawMessage) string {
@@ -295,9 +349,21 @@ func resumeCapability(raw json.RawMessage) (sessionCapabilities, error) {
 				(group.name == "auth" && !capabilityMarkers(fields, "logout")) {
 				return result, invalid
 			}
+			switch group.name {
+			case "promptCapabilities":
+				result.Image = string(fields["image"]) == "true"
+				result.Audio = string(fields["audio"]) == "true"
+				result.EmbeddedContext = string(fields["embeddedContext"]) == "true"
+			case "mcpCapabilities":
+				result.HTTP = string(fields["http"]) == "true"
+				result.SSE = string(fields["sse"]) == "true"
+			case "auth":
+				result.Logout = hasToken(fields["logout"], '{')
+			}
 		}
 	}
 	if string(caps["loadSession"]) == "true" {
+		result.Load = true
 		result.resumeMethod = "session/load"
 	}
 	if raw := caps["sessionCapabilities"]; raw != nil {
@@ -305,8 +371,18 @@ func resumeCapability(raw json.RawMessage) (sessionCapabilities, error) {
 		if !ok || !validSessionCapabilities(session) {
 			return result, invalid
 		}
-		result.systemPrompt = hasToken(session["systemPrompt"], '{')
-		if hasToken(session["resume"], '{') {
+		result.List = hasToken(session["list"], '{')
+		result.Close = hasToken(session["close"], '{')
+		result.Delete = hasToken(session["delete"], '{')
+		result.Options = hasToken(session["options"], '{')
+		result.Title = hasToken(session["title"], '{')
+		result.AdditionalDirectories = hasToken(session["additionalDirectories"], '{')
+		result.SystemPrompt = hasToken(session["systemPrompt"], '{')
+		prompt, _ := optionalCapabilityObject(session["systemPrompt"])
+		mode, _ := optionalCapabilityObject(prompt["mode"])
+		result.Override = hasToken(mode["override"], '{')
+		result.Resume = hasToken(session["resume"], '{')
+		if result.Resume {
 			result.resumeMethod = "session/resume"
 		}
 	}
@@ -325,7 +401,7 @@ func booleanCapabilities(fields map[string]json.RawMessage, names ...string) boo
 }
 
 func validSessionCapabilities(fields map[string]json.RawMessage) bool {
-	if !capabilityMarkers(fields, "resume", "list", "close", "delete", "additionalDirectories") {
+	if !capabilityMarkers(fields, "resume", "list", "close", "delete", "options", "title", "additionalDirectories") {
 		return false
 	}
 	prompt, ok := optionalCapabilityObject(fields["systemPrompt"])

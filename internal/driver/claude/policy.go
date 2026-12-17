@@ -4,12 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"runtime"
 	"slices"
 	"strings"
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
+	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
 const (
@@ -18,7 +18,7 @@ const (
 	disallowedTools      = disallowedDelegation + ",mcp__*"
 )
 
-var errPermissionPolicy = fmt.Errorf("%w: Claude Code reported an incompatible permission policy", driver.OfficialPermissionUnavailable)
+var errPermissionPolicy = providerapi.WithFailure(driver.OfficialPermissionUnavailable, providerapi.OfficialFailure(ID, "permission_denied"))
 
 func bypassRefused(message string) bool {
 	return strings.Contains(message, "--dangerously-skip-permissions cannot be used") ||
@@ -55,7 +55,7 @@ func (h *Handle) checkPermissionRules(ctx context.Context, frames <-chan streamF
 			return err
 		}
 		switch frame.Type {
-		case "system", "keep_alive":
+		case "system", "keep_alive", "rate_limit_event":
 			continue
 		case "control_request":
 			if frame.mcp == nil {

@@ -143,8 +143,10 @@ func InstalledPrograms(ctx context.Context, instance providerconfig.OfficialInst
 		seen[key] = true
 		p := OfficialProgram{Source: item.source, State: item.state, AppVersion: item.appVersion}
 		if p.State == "" {
-			if release, err := nativeVersion(ctx, login.product, item.path); err == nil {
+			if release, err := inspectNativeVersion(ctx, login.product, item.path); err == nil {
 				p.State, p.Version, p.Executable = "verified", release, item.path
+			} else if err == ErrInstallationBusy || err == ErrRuntimeDirectory {
+				return nil, err
 			} else {
 				p.State = "unverified"
 			}

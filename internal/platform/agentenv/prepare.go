@@ -4,16 +4,18 @@ package agentenv
 import (
 	"context"
 	"errors"
-	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/platform/pathsecurity"
 	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
+	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
 type Launch struct {
+	Use            InstallationUse
 	Path           string
 	ArgsPrefix     []string
 	Dir            string
@@ -28,11 +30,14 @@ type Launch struct {
 	CodexRoute     bool
 	// A child may narrow this launch without changing the instance.
 	CodexFullAccess bool
+
+	AntigravityVersion   string
+	antigravityQueryPath string
 }
 
 // ErrRuntimeDirectory identifies a failure preparing a local Codex runtime
 // directory on Windows without disclosing paths or account information.
-var ErrRuntimeDirectory = fmt.Errorf("%w: cannot prepare a local Codex runtime directory", providerconfig.ConfigError)
+var ErrRuntimeDirectory = providerapi.WithFailure(providerconfig.ConfigError, providerapi.NewFailure("runtime_directory_error"))
 
 var startupPATH = os.Getenv("PATH")
 var startupLocale = func() map[string]string {
@@ -52,7 +57,10 @@ func Prepare(instance providerconfig.OfficialInstance, configDir, workspace stri
 }
 
 // PrepareContext includes local Codex policy discovery in the startup deadline.
-func PrepareContext(ctx context.Context, instance providerconfig.OfficialInstance, configDir, workspace string, ephemeral bool) (Launch, error) {
+// On success the caller releases launch.Use after the last subprocess stops.
+func PrepareContext(ctx context.Context, instance providerconfig.OfficialInstance, configDir, workspace string, ephemeral bool) (_ Launch, err error) {
+	var use InstallationUse
+	defer use.ReleaseOnError(&err)
 	if ephemeral {
 		return Launch{}, launchError(instance, "ephemeral", errors.New("official instances require persistent authentication"))
 	}
@@ -82,6 +90,9 @@ func PrepareContext(ctx context.Context, instance providerconfig.OfficialInstanc
 		}
 	case providerconfig.AntigravityDriver:
 		// Uses the OS keyring and the default Gemini profile.
+		if !local {
+			return Launch{}, providerconfig.ConfigError
+		}
 	default:
 		return Launch{}, launchError(instance, "driver", errors.New("official instance declaration is required"))
 	}
@@ -110,6 +121,10 @@ func PrepareContext(ctx context.Context, instance providerconfig.OfficialInstanc
 		if err != nil {
 			return Launch{}, err
 		}
+		if err := launch.Use.acquire(launch.Path); err != nil {
+			return Launch{}, err
+		}
+		use = launch.Use
 		launch.Dir = dir
 		launch.Env, err = appendLaunchEnv(instance, launch.Env)
 		if err != nil {
@@ -129,10 +144,18 @@ func PrepareContext(ctx context.Context, instance providerconfig.OfficialInstanc
 	if kimiCode || local {
 		if kimiCode {
 			// The Kimi profile requires an absolute, digest-pinned native image.
-			path, executable, err = locateExecutable(ctx, instance, blocked, checkKimiCodeDigest)
+			path, executable, err = locateExecutable(ctx, instance, blocked, func(ctx context.Context, path string) error {
+				if err := use.acquire(path); err != nil {
+					return err
+				}
+				return checkKimiCodeDigest(ctx, path)
+			})
 			release = kimiCodeVersion
 		} else {
 			path, executable, err = locateExecutable(ctx, instance, blocked, nil)
+			if err == nil {
+				err = use.acquire(executable)
+			}
 			if err == nil {
 				release, err = nativeVersion(ctx, officialProduct(instance), executable)
 			}
@@ -260,6 +283,9 @@ func PrepareContext(ctx context.Context, instance providerconfig.OfficialInstanc
 		if err != nil {
 			return Launch{}, launchError(instance, "executable", err)
 		}
+		if err := use.acquire(executable); err != nil {
+			return Launch{}, err
+		}
 	}
 	for _, entry := range missing {
 		if err := policy.ensureDirectory(entry); err != nil {
@@ -267,13 +293,15 @@ func PrepareContext(ctx context.Context, instance providerconfig.OfficialInstanc
 		}
 	}
 	launch := Launch{
-		Path: executable, ArgsPrefix: args, Dir: dir, Env: append(env, "PATH="+path),
+		Use: use, Path: executable, ArgsPrefix: args, Dir: dir, Env: append(env, "PATH="+path),
 		AuthDir: authDir, LocalAuth: local, CodexAuthStore: codexStore,
 	}
 	if instance.Driver() == providerconfig.CodexDriver {
 		launch.CodexVersion = release
 		launch.CodexProvider = login.codexProvider
 		launch.CodexFullAccess = instance.PermissionMode() == "full"
+	} else if instance.Driver() == providerconfig.AntigravityDriver {
+		launch.AntigravityVersion = release
 	}
 	if local {
 		launch.OfficialScope = login.scope(release)
@@ -350,13 +378,24 @@ func launchError(instance providerconfig.OfficialInstance, field string, err err
 	if errors.Is(err, driver.OfficialPermissionUnavailable) {
 		return driver.OfficialPermissionUnavailable
 	}
-	// Path operations and OS APIs can include the configured value in an
-	// error. Keep their system cause without putting a path in diagnostics.
-	var pathErr *os.PathError
-	if errors.As(err, &pathErr) {
-		err = pathErr.Err
+	if f := providerapi.FailureOf(err); f != nil {
+		return providerapi.WithFailure(providerconfig.ConfigError, f)
 	}
-	return fmt.Errorf("%w: provider[%q].%s: %s", providerconfig.ConfigError, instance.ID(), field, err)
+	code := "config_invalid"
+	switch {
+	case errors.Is(err, errNativeMismatch):
+		return providerapi.WithFailure(providerconfig.ConfigError, providerapi.OfficialFailure("agentenv", "digest_mismatch"))
+	case field == "executable":
+		code = "executable_unsafe"
+		if missingExecutable(err) {
+			code = "executable_missing"
+		} else if errors.Is(err, errNativePlatform) {
+			code = "executable_unavailable"
+		}
+	case strings.Contains(field, "directory") || field == "system directories" || field == "workspace" || strings.HasPrefix(field, "authentication entry") || errors.Is(err, os.ErrPermission) || errors.Is(err, ErrRuntimeDirectory):
+		code = "runtime_directory_error"
+	}
+	return providerapi.WithFailure(providerconfig.ConfigError, providerapi.NewFailure(code))
 }
 
 func realDirectory(path string) (string, error) {

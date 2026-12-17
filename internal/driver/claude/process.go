@@ -28,7 +28,7 @@ const (
 )
 
 var (
-	errProcessExit = errors.New("unexpected exit or EOF from Claude Code")
+	errProcessExit = providerapi.WithFailure(errors.New("unexpected exit or EOF from Claude Code"), providerapi.OfficialFailure(ID, "process_exit"))
 	errClosing     = errors.New("Claude Code session is closing")
 )
 
@@ -41,7 +41,7 @@ func launchCommand(launch agentenv.Launch, args ...string) *exec.Cmd {
 func startManaged(cmd *exec.Cmd) (*proctree.InteractiveProcess, <-chan bool, error) {
 	p, err := proctree.StartInteractive(cmd)
 	if err != nil {
-		return nil, nil, errors.New("could not start managed Claude Code process")
+		return nil, nil, providerapi.WithFailure(errors.New("could not start managed Claude Code process"), providerapi.OfficialFailure(ID, "process_start"))
 	}
 	// A restricted CLI can refuse bypass before the first JSON frame.
 	// Only the refusal bit may escape stderr, which can contain secrets.
@@ -92,20 +92,24 @@ func probeVersion(ctx context.Context, launch agentenv.Launch) (err error) {
 		return context.Cause(ctx)
 	case got := <-out:
 		if got.err != nil || len(got.data) > maxVersionBytes {
-			return errors.New("invalid or oversized version output")
+			return providerapi.WithFailure(errors.New("invalid or oversized version output"), providerapi.OfficialFailure(ID, "protocol_invalid"))
 		}
-		if _, err := p.WaitContext(ctx); err != nil {
+		if state, err := p.WaitContext(ctx); err != nil {
 			if cause := workError(ctx); cause != nil {
 				return cause
 			}
-			return errors.New("version probe exited unsuccessfully")
+			f := providerapi.OfficialFailure(ID, "process_exit")
+			if state != nil {
+				f.ExitCode = new(int32(state.ExitCode()))
+			}
+			return providerapi.WithFailure(errors.New("version probe exited unsuccessfully"), f)
 		}
 		version := string(got.data)
 		if line, ok := strings.CutSuffix(version, "\n"); ok {
 			version = strings.TrimSuffix(line, "\r")
 		}
 		if version != PinnedVersion && version != PinnedVersion+" (Claude Code)" {
-			return errors.New("expected Claude Code " + PinnedVersion)
+			return providerapi.WithFailure(errors.New("unexpected Claude version"), providerapi.OfficialFailure(ID, "version_mismatch"))
 		}
 		return workError(ctx)
 	}
@@ -117,8 +121,13 @@ type queuedTurnFrame struct {
 }
 
 type Handle struct {
+	use                  agentenv.InstallationUse
 	promptLanguage       promptlang.Language
 	ref                  string
+	model                string
+	account              agentenv.Account
+	priorCost            providerapi.Cost
+	usageSnapshot        UsageSnapshot
 	workspace            string
 	permissionMode       string
 	hostTools            driver.HostTools
@@ -187,6 +196,7 @@ func (h *Handle) Ref() string { return h.ref }
 func (h *Handle) InterruptedUsage() *providerapi.Usage { return h.interruptedUsage }
 
 func (h *Handle) Close(ctx context.Context) error {
+	defer h.use.Release()
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -243,8 +253,13 @@ read:
 		receivedAt := time.Now()
 		handoffReady := h.handoffReady.Load()
 		user := h.turnUser.Load()
-		if readErr == bufio.ErrBufferFull && user != nil && (user.ClientComposed || h.resuming && !turnStarted) {
-			line, readErr = driver.ReadHandoffLine(r, line)
+		if readErr == bufio.ErrBufferFull && user != nil {
+			switch {
+			case user.ClientComposed || h.resuming && !turnStarted:
+				line, readErr = driver.ReadHandoffLine(r, line)
+			case len(user.images) != 0:
+				line, readErr = user.readImageLine(r, line)
+			}
 		}
 		frame, err := h.decodeFrame(line, readErr)
 		if err != nil {
@@ -255,16 +270,18 @@ read:
 		}
 		size := len(line)
 		verifiedEcho := false
-		if size > maxProtocolLine {
-			text, ok := frame.replayText(size)
-			if !ok || !frame.rootOf(h.ref) || !ValidSessionID(frame.UUID) ||
-				!user.ClientComposed && frame.UUID == user.UUID ||
-				user.ClientComposed && (frame.UUID != user.UUID || !frame.belongsToUser(user.UUID) || text != user.Message.Content) {
-				h.failStream(errors.New("Claude Code stdout line exceeds 1 MiB"))
+		if size > maxProtocolLine || user != nil && len(user.images) != 0 && frame.Type == "user" && frame.IsReplay && frame.UUID == user.UUID {
+			if h.resuming && !turnStarted && frame.UUID != user.UUID && frame.rootOf(h.ref) && ValidSessionID(frame.UUID) {
+				if _, ok := frame.replay(size); ok {
+					continue // A prior text or image message cannot open the gate.
+				}
+			}
+			if !frame.rootOf(h.ref) || !user.ClientComposed && len(user.images) == 0 || !frame.replays(user, size) {
+				h.failStream(providerapi.WithFailure(errReplay, providerapi.OfficialFailure(ID, "protocol_invalid")))
 				break
 			}
-			if !user.ClientComposed || !userComplete || turnStarted {
-				continue // History, an early echo or a duplicate cannot start this turn.
+			if !userComplete || turnStarted {
+				continue // An early echo or a duplicate cannot start this turn.
 			}
 			verifiedEcho = true
 		}
@@ -329,6 +346,12 @@ read:
 				}
 				continue
 			}
+		case "rate_limit_event":
+			// Like a fallback, a quota update cannot establish a new turn.
+			if !turnStarted && !fresh || frame.IsReplay || !frame.rootOf(h.ref) ||
+				!frame.belongsToUser(user.UUID) || frame.UserUUID != "" && frame.UserUUID != user.UUID {
+				continue
+			}
 		case "system":
 			if !frame.rootOf(h.ref) {
 				continue
@@ -364,7 +387,7 @@ read:
 				switch {
 				case verifiedEcho || userComplete && frame.replays(user, size):
 					turnStarted = true
-					if user.ClientComposed {
+					if user.ClientComposed || len(user.images) != 0 {
 						frame = streamFrame{Type: "user", UUID: user.UUID, IsReplay: true}
 						size = len(user.UUID) + len(frame.Type) + 1
 					}
@@ -377,6 +400,8 @@ read:
 				default:
 					continue
 				}
+			} else if frame.IsReplay {
+				continue
 			}
 		default:
 			continue
@@ -409,22 +434,22 @@ func (h *Handle) failStream(err error) {
 func (h *Handle) decodeFrame(line []byte, err error) (frame streamFrame, _ error) {
 	switch {
 	case errors.Is(err, bufio.ErrBufferFull):
-		return frame, errors.New("Claude Code stdout line exceeds 1 MiB")
+		return frame, providerapi.WithFailure(errors.New("Claude Code stdout line exceeds 1 MiB"), providerapi.OfficialFailure(ID, "protocol_invalid"))
 	case err != nil && h.isStopping():
 		return frame, io.EOF
 	case errors.Is(err, io.EOF) && len(line) == 0:
 		return frame, errProcessExit
 	case errors.Is(err, io.EOF):
-		return frame, errors.New("truncated Claude Code stdout frame")
+		return frame, providerapi.WithFailure(errors.New("truncated Claude Code stdout frame"), providerapi.OfficialFailure(ID, "protocol_invalid"))
 	case err != nil:
 		return frame, errors.New("could not read Claude Code stdout")
-	case !utf8.Valid(line) || json.Unmarshal(line, &frame) != nil || frame.Type == "":
+	case !utf8.Valid(line) || frame.decode(line) != nil || frame.Type == "":
 		// A type mismatch in optional notice metadata (e.g. uuid) is
 		// ignorable. Invalid JSON or UTF-8 never populates the envelope.
-		if frame.Type == "system" && frame.Subtype == "model_refusal_fallback" {
+		if frame.Type == "system" && frame.Subtype == "model_refusal_fallback" || frame.Type == "rate_limit_event" {
 			return streamFrame{Type: "system"}, nil
 		}
-		return frame, errors.New("invalid Claude Code stdout frame")
+		return frame, providerapi.WithFailure(errors.New("invalid Claude Code stdout frame"), providerapi.OfficialFailure(ID, "protocol_invalid"))
 	default:
 		return frame, nil
 	}
@@ -450,6 +475,10 @@ func (h *Handle) send(ctx context.Context, message any, startTurn bool) error {
 	if err != nil {
 		return err
 	}
+	return h.sendLine(ctx, line, startTurn)
+}
+
+func (h *Handle) sendLine(ctx context.Context, line []byte, startTurn bool) error {
 	select {
 	case h.writeSlot <- struct{}{}:
 	case <-ctx.Done():

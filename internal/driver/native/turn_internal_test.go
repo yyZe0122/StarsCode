@@ -53,7 +53,7 @@ func TestRunTurnCallsEngineOnceOnFailure(t *testing.T) {
 	}{
 		{"canceled context", canceled, "canceled input", stop.Error()},
 		{"blank input", ctx, " \t\n", "message is required"},
-		{"provider error", ctx, "  rejected input  ", "fixture rejected input"},
+		{"provider error", ctx, "  rejected input  ", "provider rejected the request"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			saved, err := engine.NewSession(t.Context(), session.Plan, engine.Main)

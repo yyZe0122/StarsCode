@@ -8,6 +8,7 @@ import (
 	"slices"
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
+	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
 type modelSelector struct {
@@ -20,7 +21,7 @@ var (
 	errModelOptions   = fmt.Errorf("%w: ACP model selection is missing or invalid", driver.ModelUnavailable)
 	errModelSet       = fmt.Errorf("%w: ACP model selection was not confirmed", driver.ModelUnavailable)
 	errModelDrift     = fmt.Errorf("%w: ACP model selection changed", driver.ModelUnavailable)
-	errPermissionMode = fmt.Errorf("%w: Kimi Code did not confirm the requested permission mode", driver.OfficialPermissionUnavailable)
+	errPermissionMode = providerapi.WithFailure(driver.OfficialPermissionUnavailable, providerapi.OfficialFailure(ID, "permission_denied"))
 )
 
 func readModel(raw json.RawMessage, target string) (modelSelector, error) {
@@ -31,7 +32,7 @@ func readModel(raw json.RawMessage, target string) (modelSelector, error) {
 	var model modelSelector
 	for _, option := range options {
 		if option.Category == "model" {
-			if model.id != "" || !option.contains(target) {
+			if model.id != "" || option.Type != "select" || !option.contains(target) {
 				return modelSelector{}, errModelOptions
 			}
 			model = modelSelector{id: option.ID, current: option.CurrentValue}
@@ -68,15 +69,25 @@ func readOptions(raw json.RawMessage) ([]SelectOption, error) {
 			return nil, errModelOptions
 		}
 		ids[id] = true
+		if kind == "boolean" {
+			current := string(fields["currentValue"])
+			if current != "true" && current != "false" {
+				return nil, errModelOptions
+			}
+			options = append(options, SelectOption{ID: id, Type: kind, Name: name, Category: category,
+				CurrentValue: current, Values: []SelectValue{{"true", "true"}, {"false", "false"}}})
+			continue
+		}
 		if kind != "select" {
-			if kind == "boolean" && (string(fields["currentValue"]) != "true" && string(fields["currentValue"]) != "false") {
+			if category == "model" || category == "mode" || category == "thought_level" ||
+				category == "" && (id == "model" || id == "mode" || id == "thought_level") {
 				return nil, errModelOptions
 			}
 			continue
 		}
 		values, valid := selectValues(fields["options"])
 		current, hasCurrent := readString(fields["currentValue"])
-		option := SelectOption{ID: id, Name: name, Category: category, CurrentValue: current, Values: values}
+		option := SelectOption{ID: id, Type: kind, Name: name, Category: category, CurrentValue: current, Values: values}
 		if !valid || !hasCurrent || !option.contains(current) {
 			return nil, errModelOptions
 		}
@@ -157,6 +168,13 @@ func (h *Handle) checkKimiMode(fields map[string]json.RawMessage) error {
 		option, ok := capabilityObject(item)
 		id, _ := readString(option["id"])
 		category, _ := readString(option["category"])
+		if category == "model" && !absentOrNull(fields["models"]) {
+			legacy, ok := capabilityObject(fields["models"])
+			model, valid := readString(legacy["currentModelId"])
+			if current, has := readString(option["currentValue"]); !ok || !valid || !has || current != model {
+				return errModelDrift
+			}
+		}
 		if id != "mode" && category != "mode" {
 			continue
 		}
@@ -244,16 +262,10 @@ func (h *Handle) setOption(ctx context.Context, id, value string) error {
 		}
 		return errors.Join(errModelSet, err)
 	}
-	fields, _ := decodeObject(raw)
-	if h.local != nil {
-		if _, err := sessionResult(raw, h.ref); err != nil {
-			return err
-		}
-		if err := h.local.observe(fields["configOptions"]); err != nil {
-			return errors.Join(errModelSet, err)
-		}
-		return nil
+	if _, err := sessionResult(raw, h.ref); err != nil {
+		return err
 	}
+	fields, _ := decodeObject(raw)
 	if h.kimi {
 		if err := h.checkKimiMode(fields); err != nil {
 			return err
@@ -269,16 +281,23 @@ func (h *Handle) setOption(ctx context.Context, id, value string) error {
 func (h *Handle) checkSelectionUpdate(update map[string]json.RawMessage) error {
 	kind, _ := readString(update["sessionUpdate"])
 	if h.local != nil {
+		if h.local.selected == nil {
+			// Session creation can send a snapshot before the binding result.
+			// Check those buffered updates against the declared baseline later.
+			return nil
+		}
 		switch kind {
 		case "current_mode_update":
-			if mode, ok := h.local.selected["mode"]; ok {
-				current, valid := readString(update["currentModeId"])
-				if !valid || current != mode.current {
-					return errModelDrift
-				}
+			current := displayString(update["currentModeId"])
+			if current == "" {
+				return errModelDrift
 			}
+			return h.local.checkCurrent(update)
 		case "config_option_update":
-			return h.local.observe(update["configOptions"])
+			if err := h.local.checkCurrent(update); err != nil {
+				return err
+			}
+			return h.local.replace(update["configOptions"])
 		}
 		return nil
 	}

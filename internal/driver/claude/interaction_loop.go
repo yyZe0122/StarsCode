@@ -132,6 +132,9 @@ func (s *turnInteractions) start(next *runningInteraction) {
 
 func (s *turnInteractions) buffer(event driver.Event) {
 	size := len(event.Type) + len(event.Tool) + len(event.Text) + 64
+	if event.Notification != nil {
+		size += len(event.Notification.Message)
+	}
 	if s.outputOverflow || len(s.output) == maxPendingRequests || size > maxBufferedOutput-s.outputSize {
 		s.outputOverflow = true
 		return
@@ -339,8 +342,14 @@ func (h *Handle) handleTurnFrame(ctx context.Context, turn *turnProjection, stat
 		return false, err
 	}
 	switch frame.Type {
+	case "rate_limit_event":
+		if n := rateLimitNotice(frame.RateLimitInfo, h.promptLanguage); n != nil && *n != turn.lastLimit {
+			turn.lastLimit = *n
+			turn.emit(driver.Event{Type: driver.EventNotification, Notification: n})
+		}
 	case "system":
 		if frame.fallbackScope != "" {
+			turn.lastCall = contextReading{}
 			turn.emit(driver.Event{Type: driver.ModelFallback, Text: frame.fallbackScope})
 		}
 	case "control_request":
@@ -354,7 +363,7 @@ func (h *Handle) handleTurnFrame(ctx context.Context, turn *turnProjection, stat
 			return false, err
 		}
 	case "assistant":
-		if err := turn.assistant(frame.Message); err != nil {
+		if err := turn.assistant(frame); err != nil {
 			return false, err
 		}
 	case "user":
@@ -366,7 +375,7 @@ func (h *Handle) handleTurnFrame(ctx context.Context, turn *turnProjection, stat
 	case "result":
 		if frame.IsError != nil && frame.interrupted() {
 			at := time.Now()
-			usage, err := frame.resultUsage()
+			usage, err := h.resultUsage(frame)
 			if err != nil {
 				return true, err
 			}
@@ -386,7 +395,7 @@ func (h *Handle) handleTurnFrame(ctx context.Context, turn *turnProjection, stat
 		if h.initTools.Load() == nil {
 			return true, errPermissionPolicy
 		}
-		return true, turn.finish(frame)
+		return true, h.finish(turn, frame)
 	}
 	if state.outputOverflow {
 		return false, errors.New("Claude Code output exceeded the interaction buffer limit")

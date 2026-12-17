@@ -143,12 +143,12 @@ func TestRPCUnmatchedResponsesCannotCompleteCalls(t *testing.T) {
 
 func TestFramingAndStderrRedaction(t *testing.T) {
 	for _, tc := range []struct{ mode, want string }{
-		{"oversize", "stdout line exceeds 1 MiB"},
-		{"malformed", "invalid ACP JSON-RPC frame"},
-		{"invalid-utf8", "invalid ACP JSON-RPC frame"},
-		{"wrong-jsonrpc", "invalid ACP JSON-RPC frame"},
-		{"truncated", "truncated ACP stdout frame"},
-		{"stderr-exit", "unexpected ACP "},
+		{"oversize", "protocol_invalid"},
+		{"malformed", "protocol_invalid"},
+		{"invalid-utf8", "protocol_invalid"},
+		{"wrong-jsonrpc", "protocol_invalid"},
+		{"truncated", "protocol_invalid"},
+		{"stderr-exit", "process_exit"},
 	} {
 		t.Run(tc.mode, func(t *testing.T) {
 			f := newFixture(t, scenario{Init: tc.mode})

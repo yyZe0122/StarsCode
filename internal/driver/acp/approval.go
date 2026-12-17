@@ -14,6 +14,8 @@ import (
 // Only the prompt receiver mutates these bindings or writes a response.
 type promptTurn struct {
 	turnProjection
+	hooks        driver.TaskHooks
+	activeTask   *mcpCall
 	canAsk       bool
 	applyHandoff func() error
 	pending      []*permissionRequest

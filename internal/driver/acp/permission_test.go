@@ -96,7 +96,7 @@ func TestACPSelectionAndOpaqueRefExports(t *testing.T) {
 		{func(s *driver.Selection) { s.Mode = driver.Plan }, driver.StrictPlanUnsupported},
 		{func(s *driver.Selection) { s.Role = driver.RoleExplore }, driver.StrictPlanUnsupported},
 		{func(s *driver.Selection) { s.Permission &^= driver.MCP }, driver.PermissionUnsupported},
-		{func(s *driver.Selection) { s.Permission |= driver.Task }, driver.PermissionUnsupported},
+		{func(s *driver.Selection) { s.Permission |= driver.Task }, nil},
 	} {
 		candidate := s
 		tc.edit(&candidate)

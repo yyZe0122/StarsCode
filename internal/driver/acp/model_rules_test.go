@@ -373,9 +373,13 @@ func TestEarlyNewSessionUpdateOwnership(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			_, err = h.RunTurn(t.Context(), "input", driver.TurnOptions{Approve: unexpectedFixtureApproval, Emit: func(driver.Event) { t.Error("projected the early notification") }})
+			var log eventLog
+			_, err = h.RunTurn(t.Context(), "input", driver.TurnOptions{Approve: unexpectedFixtureApproval, Emit: log.emit})
 			if err != nil {
 				t.Fatal(err)
+			}
+			if got := log.snapshot(); len(got) != 1 || got[0].Type != driver.EventCommands || got[0].Commands == nil || got[0].Commands.Commands == nil || len(got[0].Commands.Commands) != 0 {
+				t.Fatalf("expected only the bound session's initial command list, got %+v", got)
 			}
 			requireTreeClose(t, h.(*Handle))
 			f.requests(t, "initialize", "session/new", "session/prompt")
@@ -706,4 +710,30 @@ func TestCancellationWhileRuleReceiptIsInFlight(t *testing.T) {
 	requireTreeClose(t, h)
 	f.requests(t, "initialize", "session/new")
 	f.checkExited(t)
+}
+
+func TestLocalDefaultPinsDeclaredModel(t *testing.T) {
+	h := Handle{modelID: "@default", local: &localSelection{}}
+	fields := map[string]json.RawMessage{"configOptions": flatOptions(testModel)}
+	if err := h.local.bindOptions(fields); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.confirmLocalOptions(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if current, ok := findOption(h.local.options, "model"); !ok || current.CurrentValue != testModel {
+		t.Fatal("lost the declared default")
+	}
+	fields["sessionUpdate"] = asJSON("config_option_update")
+	if err := h.checkSelectionUpdate(fields); err != nil {
+		t.Fatal(err)
+	}
+	fields["configOptions"] = flatOptions(otherModel)
+	if err := h.checkSelectionUpdate(fields); !errors.Is(err, errModelDrift) {
+		t.Fatalf("accepted default model drift: %v", err)
+	}
+	fields["currentModelId"] = asJSON(testModel)
+	if err := new(localSelection).bindOptions(fields); !errors.Is(err, errModelDrift) {
+		t.Fatalf("accepted conflicting binding: %v", err)
+	}
 }

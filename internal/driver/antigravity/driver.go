@@ -19,6 +19,7 @@ import (
 	"github.com/yyZe0122/starscode/v2/internal/platform/agentenv"
 	"github.com/yyZe0122/starscode/v2/internal/platform/proctree"
 	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
+	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
 const (
@@ -47,7 +48,7 @@ func NewDriver(instance providerconfig.OfficialInstance, configDir string, ephem
 }
 
 func (Driver) Describe() driver.Capabilities {
-	return driver.Capabilities{Modes: []driver.Mode{driver.Agent}, Effects: driver.MutatingEffects, NativeResume: true, SupportsHandoff: true}
+	return driver.Capabilities{Modes: []driver.Mode{driver.Agent}, Effects: driver.MutatingEffects, NativeResume: true, SupportsHandoff: true, ImageInput: false}
 }
 
 func CheckSelection(s driver.Selection) error {
@@ -84,7 +85,7 @@ func (d Driver) Resume(ctx context.Context, ref string, spec driver.TurnSpec) (d
 	return d.bind(ctx, ref, spec)
 }
 
-func (d Driver) bind(ctx context.Context, ref string, spec driver.TurnSpec) (driver.Handle, error) {
+func (d Driver) bind(ctx context.Context, ref string, spec driver.TurnSpec) (_ driver.Handle, err error) {
 	if spec.ResumeHandoff != nil {
 		return nil, driver.HandoffResumeUnverified
 	}
@@ -105,10 +106,11 @@ func (d Driver) bind(ctx context.Context, ref string, spec driver.TurnSpec) (dri
 		provider != spec.Selection.Provider || model != spec.ModelID || !ValidModelID(model) {
 		return nil, driver.BindingMismatch
 	}
-	launch, err := agentenv.Prepare(d.instance, d.configDir, spec.Workspace, d.ephemeral)
+	launch, err := agentenv.PrepareContext(ctx, d.instance, d.configDir, spec.Workspace, d.ephemeral)
 	if err != nil {
 		return nil, err
 	}
+	defer launch.Use.ReleaseOnError(&err)
 	if launch.OfficialScope != d.scope {
 		return nil, driver.BindingMismatch
 	}
@@ -128,13 +130,14 @@ func (d Driver) bind(ctx context.Context, ref string, spec driver.TurnSpec) (dri
 	cmd.Dir, cmd.Env = launch.Dir, launch.Env
 	p, err := proctree.StartInteractive(cmd)
 	if err != nil {
-		return nil, errors.New("could not start managed Antigravity CLI")
+		return nil, providerapi.WithFailure(errors.New("could not start managed Antigravity CLI"), providerapi.OfficialFailure(ID, "process_start"))
 	}
 	go io.Copy(io.Discard, p.Stderr)
-	return &Handle{ref: ref, model: model, workspace: launch.Dir, resume: d.conversation, permissionMode: mode, process: p, withhold: d.withhold}, nil
+	return &Handle{use: launch.Use, ref: ref, model: model, workspace: launch.Dir, resume: d.conversation, permissionMode: mode, process: p, withhold: d.withhold}, nil
 }
 
 type Handle struct {
+	use                           agentenv.InstallationUse
 	ref, model, workspace, resume string
 	permissionMode                string
 	process                       *proctree.InteractiveProcess
@@ -154,7 +157,7 @@ func (h *Handle) RunTurn(ctx context.Context, input string, opts driver.TurnOpti
 	if opts.ResolveImport != nil {
 		return "", driver.InvalidHandoff
 	}
-	if opts.Media != nil || opts.WriteImage != nil || opts.RecallContext != nil ||
+	if len(opts.Attachments) != 0 || opts.Media != nil || opts.WriteImage != nil || opts.RecallContext != nil ||
 		opts.WorkflowPlanet || opts.Tasks.WorkflowStar || opts.Tasks.Parent.TaskID != opts.Tasks.Parent.TreeID {
 		return "", driver.PermissionUnsupported
 	}
@@ -165,7 +168,16 @@ func (h *Handle) RunTurn(ctx context.Context, input string, opts driver.TurnOpti
 	if err != nil || !h.ran.CompareAndSwap(false, true) {
 		return "", errInput
 	}
-	answer, err := h.exchange(ctx, line)
+	// A handoff needs a confirmed conversation and a committed receipt before
+	// the host accepts any output. Publish its answer only after that receipt.
+	emit := opts.Emit
+	if opts.Handoff != nil {
+		emit = nil
+	}
+	if err := opts.ModelCall.Start("", h.model, "", false); err != nil {
+		return "", err
+	}
+	answer, err := h.exchange(ctx, line, emit)
 	if err != nil {
 		if opts.Handoff != nil && ctx.Err() == nil {
 			return "", errors.Join(driver.HandoffUnconfirmed, err)
@@ -185,8 +197,8 @@ func (h *Handle) RunTurn(ctx context.Context, input string, opts driver.TurnOpti
 			return "", err
 		}
 	}
-	if opts.Emit != nil {
-		opts.Emit(driver.Event{Type: "delta", Text: answer.text})
+	if opts.Emit != nil && answer.sent < len(answer.text) {
+		opts.Emit(driver.Event{Type: "delta", Text: answer.text[answer.sent:]})
 	}
 	return answer.text, nil
 }
@@ -207,7 +219,7 @@ func encodeUser(input string, handoff *driver.Handoff) ([]byte, error) {
 	return line, nil
 }
 
-func (h *Handle) exchange(ctx context.Context, line []byte) (reply, error) {
+func (h *Handle) exchange(ctx context.Context, line []byte, emit func(driver.Event)) (reply, error) {
 	p := h.process
 	p.ShutdownOnCancel(ctx)
 	// Both pipes may fill before the peer has consumed the whole prompt.
@@ -224,42 +236,71 @@ func (h *Handle) exchange(ctx context.Context, line []byte) (reply, error) {
 		}
 		written <- nil
 	}()
+	// Keep host callbacks on the turn goroutine. No callback may outlive a
+	// cancellation or a failed input write while stdout is still draining.
+	steps := make(chan stepUpdate)
+	stopped := make(chan struct{})
+	defer close(stopped)
 	output := make(chan reply, 1)
 	go func() {
-		output <- readStream(p.Stdout, h.workspace, h.model, h.resume, h.permissionMode)
+		output <- h.readStream(p.Stdout, func(step stepUpdate) bool {
+			select {
+			case steps <- step:
+				return true
+			case <-stopped:
+				return false
+			}
+		})
 		_, _ = io.Copy(io.Discard, p.Stdout)
 	}()
 	var answer reply
+	projection := streamProjection{emit: emit, withhold: h.withhold, steps: make(map[int64]stepState)}
 	for written != nil || output != nil {
 		select {
 		case <-ctx.Done():
 			return reply{}, ctx.Err()
 		case err := <-written:
 			if err != nil {
-				return reply{}, err
+				return reply{}, providerapi.WithFailure(err, providerapi.OfficialFailure(ID, "process_exit"))
 			}
 			written = nil
+		case step := <-steps:
+			if err := projection.update(step); err != nil {
+				return reply{}, err
+			}
 		case answer = <-output:
-			if answer.err != nil {
+			if answer.err != nil && answer.err != io.EOF {
 				return reply{}, answer.err
 			}
 			output = nil
 		}
 	}
+	if err := waitForExit(ctx, p); err != nil {
+		return reply{}, err
+	}
+	if answer.err == io.EOF {
+		return reply{}, errStream
+	}
+	return projection.finish(answer)
+}
+
+func waitForExit(ctx context.Context, p *proctree.InteractiveProcess) error {
 	state, err := p.WaitContext(ctx)
 	if ctx.Err() != nil {
-		return reply{}, ctx.Err()
+		return ctx.Err()
 	}
 	if err != nil || !state.Success() {
-		return reply{}, errExit
+		f := providerapi.OfficialFailure(ID, "process_exit")
+		if state != nil {
+			f.ExitCode = new(int32(state.ExitCode()))
+		}
+		return providerapi.WithFailure(errExit, f)
 	}
-	if strings.Contains(strings.ToLower(answer.text), answer.id) || h.withhold(answer.text) {
-		return reply{}, errors.New("Antigravity reply withheld because it contains private data")
-	}
-	return answer, nil
+	return nil
 }
 
 func (h *Handle) Close(ctx context.Context) error {
+	defer h.use.Release()
 	if !h.ran.Load() {
 		// The host may cancel a queued root or reject its start record.
 		go io.Copy(io.Discard, h.process.Stdout)

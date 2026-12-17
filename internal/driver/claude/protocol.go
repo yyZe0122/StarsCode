@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
+	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
+	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
 const (
@@ -37,11 +39,16 @@ type streamFrame struct {
 	TerminalReason  string            `json:"terminal_reason"`
 	Result          json.RawMessage   `json:"result"`
 	Usage           json.RawMessage   `json:"usage"`
+	ModelUsage      json.RawMessage   `json:"modelUsage"`
+	TotalCostUSD    json.RawMessage   `json:"total_cost_usd"`
+	RateLimitInfo   json.RawMessage   `json:"rate_limit_info"`
+	ContextUsage    json.RawMessage   `json:"context_usage"`
 	PermissionMode  string            `json:"permissionMode"`
 	Tools           []string          `json:"tools"`
 	MCPServers      []json.RawMessage `json:"mcp_servers"`
 	Cwd             string            `json:"cwd"`
 	fallbackScope   string
+	echo            *replayContent
 	mcp             *mcpRequest
 	taskPolicyReady bool
 	handoffReady    bool
@@ -97,12 +104,10 @@ func fallbackScope(line []byte) string {
 }
 
 type initializeResponse struct {
-	Subtype   string `json:"subtype"`
-	RequestID string `json:"request_id"`
-	Error     string `json:"error"`
-	Response  struct {
-		Version string `json:"claude_code_version"`
-	} `json:"response"`
+	Subtype   string                `json:"subtype"`
+	RequestID string                `json:"request_id"`
+	Error     string                `json:"error"`
+	Response  providerconfig.Fields `json:"response"`
 }
 
 type hookCallback struct {
@@ -122,6 +127,7 @@ func bindSession(work, startup context.Context, cmd *exec.Cmd, ref, cwd, source,
 		return nil, err
 	}
 	h := newHandle(work, p, ref)
+	h.model, h.priorCost = spec.ModelID, spec.PriorUsage.Cost
 	h.permissionMode = permissionMode
 	h.workspace, h.rules, h.resuming = cwd, spec.Rules, source == "resume"
 	h.hostTools, h.workflowStar, h.promptLanguage = spec.HostTools, spec.WorkflowStar, spec.PromptLanguage
@@ -181,17 +187,21 @@ func (h *Handle) initialize(ctx context.Context, frames <-chan streamFrame, cwd,
 			var reply initializeResponse
 			if initialized || !frame.rootControl(h.ref) || json.Unmarshal(frame.Response, &reply) != nil ||
 				reply.RequestID != initializeID {
-				return errors.New("invalid or rejected Claude Code initialize response")
+				return providerapi.WithFailure(errors.New("invalid or rejected Claude Code initialize response"), providerapi.OfficialFailure(ID, "protocol_invalid"))
 			}
 			if reply.Subtype != "success" {
 				if h.permissionMode == "bypassPermissions" && bypassRefused(reply.Error) {
 					return errPermissionPolicy
 				}
-				return errors.New("invalid or rejected Claude Code initialize response")
+				return providerapi.WithFailure(errors.New("invalid or rejected Claude Code initialize response"), providerapi.OfficialFailure(ID, "protocol_invalid"))
 			}
-			if reply.Response.Version != PinnedVersion {
-				return errors.New("Claude Code initialize version must be " + PinnedVersion)
+			if reply.Response["claude_code_version"] != PinnedVersion {
+				return providerapi.WithFailure(errors.New("unexpected Claude version"), providerapi.OfficialFailure(ID, "version_mismatch"))
 			}
+			account, _ := reply.Response["account"].(providerconfig.Fields)
+			h.account = accountSummary(account)
+			models, _ := reply.Response["models"].([]any)
+			h.model = resolvedModel(h.model, models)
 			initialized = true
 		case "control_request":
 			if frame.mcp != nil {
@@ -218,7 +228,7 @@ func (h *Handle) initialize(ctx context.Context, frames <-chan streamFrame, cwd,
 				return err
 			}
 			identified = true
-		case "system", "keep_alive":
+		case "system", "keep_alive", "rate_limit_event":
 			// Lifecycle notices are not evidence of a binding.
 		case "result":
 			return errors.New("unexpected Claude Code result before session binding")

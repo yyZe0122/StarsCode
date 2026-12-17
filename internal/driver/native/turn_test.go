@@ -29,7 +29,7 @@ func TestNewTurnRunnerRequiresEngine(t *testing.T) {
 func TestRunTurnPreservesEventsAndPlan(t *testing.T) {
 	const input = "  inspect the workspace  "
 	const usage = `"usage":{"prompt_tokens":7,"completion_tokens":3,"total_tokens":10,"prompt_tokens_details":{"cached_tokens":2}}`
-	const eventUsage = `"usage":{"input_tokens":5,"output_tokens":3,"total_tokens":10,"cache_read_tokens":2,"cost":{"currency":"","micros":0}}`
+	const eventUsage = `"usage":{"reported":15,"input_tokens":5,"output_tokens":3,"total_tokens":10,"cache_read_tokens":2,"cost":{"currency":"","micros":0}}`
 	// Keep the child tool batch larger than the compaction tail budget.
 	childText := strings.Repeat("x", 10000)
 	var calls atomic.Int32
@@ -88,7 +88,7 @@ func TestRunTurnPreservesEventsAndPlan(t *testing.T) {
 		`{"task_id":"$child","type":"usage",` + eventUsage + `}`,
 		`{"task_id":"$child","type":"assistant_end"}`,
 		`{"task_id":"$child","type":"tool_start","text":"{\"path\":\"denied.txt\",\"content\":\"denied\"}","tool":"write"}`,
-		`{"task_id":"$child","type":"tool_end","text":"{\"error\":\"write is unavailable in plan mode\"}","tool":"write"}`,
+		`{"task_id":"$child","type":"tool_end","text":"{\"error\":\"tool_failed\"}","tool":"write"}`,
 		`{"task_id":"$child","purpose":"compact","type":"usage",` + eventUsage + `}`,
 		`{"task_id":"$child","type":"delta","text":"child finished"}`,
 		`{"task_id":"$child","type":"usage",` + eventUsage + `}`,
@@ -143,7 +143,9 @@ func TestRunTurnReturnsEngineErrors(t *testing.T) {
 	req := driver.TurnRequest{SessionID: saved.ID, Input: "rejected input"}
 	text, err := runner.RunTurn(ctx, req, options)
 	var providerErr *providerapi.ProviderError
-	if text != "" || !errors.As(err, &providerErr) || providerErr.StatusCode != http.StatusBadRequest || !strings.Contains(err.Error(), "fixture rejected input") {
+	failure := providerapi.FailureOf(err)
+	if text != "" || !errors.As(err, &providerErr) || providerErr.StatusCode != http.StatusBadRequest ||
+		failure == nil || failure.Code != "http_invalid_request" || failure.HTTPStatus != http.StatusBadRequest || strings.Contains(err.Error(), "fixture rejected input") {
 		t.Fatalf("provider failure = %q, %v", text, err)
 	}
 	if count := calls.Load(); count != 1 {

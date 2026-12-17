@@ -12,26 +12,37 @@ import (
 	"github.com/yyZe0122/starscode/v2/internal/platform/agentenv"
 	"github.com/yyZe0122/starscode/v2/internal/platform/proctree"
 	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
+	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
-var errModelList = errors.New("invalid Antigravity CLI model discovery response")
+var errModelList = providerapi.WithFailure(errors.New("invalid Antigravity CLI model discovery response"), providerapi.OfficialFailure(ID, "protocol_invalid"))
 
 // DiscoverModels runs only the models command. Its result says nothing
 // about the login type or the user's permission to run a particular model.
 func DiscoverModels(ctx context.Context, launch agentenv.Launch) (models []agentenv.OfficialModel, login string, err error) {
-	if !launch.LocalAuth {
-		return nil, "unknown", errors.New("Antigravity discovery requires local authentication")
+	raw, err := runQuery(ctx, launch, "--output-format", "json", "models")
+	if err != nil {
+		return nil, "unknown", err
+	}
+	models, err = parseModelList(raw)
+	return models, "unknown", err
+}
+
+// Both commands borrow the instance's verified query launch until teardown.
+func runQuery(ctx context.Context, launch agentenv.Launch, args ...string) (raw []byte, err error) {
+	if !launch.VerifiedAntigravityQuery() {
+		return nil, providerapi.WithFailure(providerconfig.ConfigError, providerapi.NewFailure("config_invalid"))
 	}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	if err := ctx.Err(); err != nil {
-		return nil, "unknown", err
+		return nil, err
 	}
-	cmd := exec.Command(launch.Path, "--output-format", "json", "models")
+	cmd := exec.Command(launch.Path, args...)
 	cmd.Dir, cmd.Env = launch.Dir, launch.Env
 	p, err := proctree.StartInteractive(cmd)
 	if err != nil {
-		return nil, "unknown", errors.New("could not start managed Antigravity CLI")
+		return nil, providerapi.WithFailure(errExit, providerapi.OfficialFailure(ID, "process_start"))
 	}
 	p.ShutdownOnCancel(ctx)
 	go io.Copy(io.Discard, p.Stderr)
@@ -39,25 +50,27 @@ func DiscoverModels(ctx context.Context, launch agentenv.Launch) (models []agent
 		_ = p.Stdout.Close()
 		cleanup, stop := proctree.TeardownContext(ctx, proctree.TeardownDeadline(ctx))
 		defer stop()
-		if p.ShutdownContext(cleanup).Err != nil {
-			models, err = nil, errors.New("could not reclaim Antigravity CLI model discovery")
+		if result := p.ShutdownContext(cleanup); result.Err != nil {
+			raw, err = nil, errors.Join(err, providerapi.WithFailure(errExit, providerapi.OfficialFailure(ID, "process_exit")))
 		}
 		if ctx.Err() != nil {
-			models, err = nil, ctx.Err()
+			raw, err = nil, errors.Join(err, ctx.Err())
 		}
 	}()
-	if p.Stdin.Close() != nil {
-		return nil, "unknown", errors.New("could not close Antigravity CLI input")
+	if err := p.Stdin.Close(); err != nil {
+		return nil, providerapi.WithFailure(errExit, providerapi.OfficialFailure(ID, "process_exit"))
 	}
-	raw, err := io.ReadAll(io.LimitReader(p.Stdout, maxFrame+1))
-	if err != nil || len(raw) > maxFrame {
-		return nil, "unknown", errModelList
+	raw, err = io.ReadAll(io.LimitReader(p.Stdout, maxFrame+1))
+	if err != nil {
+		return nil, providerapi.WithFailure(errExit, providerapi.OfficialFailure(ID, "process_exit"))
 	}
-	if state, err := p.WaitContext(ctx); err != nil || !state.Success() {
-		return nil, "unknown", errors.New("Antigravity CLI model discovery failed")
+	if len(raw) > maxFrame {
+		return nil, errStream
 	}
-	models, err = parseModelList(raw)
-	return models, "unknown", err
+	if err := waitForExit(ctx, p); err != nil {
+		return nil, err
+	}
+	return raw, nil
 }
 
 func parseModelList(raw []byte) ([]agentenv.OfficialModel, error) {

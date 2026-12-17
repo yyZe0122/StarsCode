@@ -5,7 +5,6 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
-	"math"
 	"strings"
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
@@ -41,6 +40,8 @@ type turnProjection struct {
 	stoppedBlock   bool
 	hostTools      driver.HostTools
 	workspace      string
+	lastLimit      driver.Notification
+	lastCall       contextReading
 }
 
 type toolCall struct {
@@ -69,9 +70,11 @@ func (p *turnProjection) delta(text string) {
 
 func (p *turnProjection) partial(raw json.RawMessage) error {
 	var event struct {
-		Type         string       `json:"type"`
-		Index        int          `json:"index"`
-		ContentBlock contentBlock `json:"content_block"`
+		Type         string          `json:"type"`
+		Index        int             `json:"index"`
+		Message      json.RawMessage `json:"message"`
+		Usage        json.RawMessage `json:"usage"`
+		ContentBlock contentBlock    `json:"content_block"`
 		Delta        struct {
 			Type        string `json:"type"`
 			Text        string `json:"text"`
@@ -79,7 +82,7 @@ func (p *turnProjection) partial(raw json.RawMessage) error {
 		} `json:"delta"`
 	}
 	if json.Unmarshal(raw, &event) != nil || event.Type == "" {
-		return errors.New("invalid Claude Code streaming event")
+		return providerapi.WithFailure(errors.New("invalid Claude Code streaming event"), providerapi.OfficialFailure(ID, "protocol_invalid"))
 	}
 	var text string
 	switch event.Type {
@@ -89,6 +92,11 @@ func (p *turnProjection) partial(raw json.RawMessage) error {
 		}
 		clear(p.streamed)
 		p.stoppedBlock = false
+		p.lastCall.start(event.Message)
+	case "message_delta":
+		p.lastCall.update(event.Usage)
+	case "message_stop":
+		p.lastCall.complete = true
 	case "content_block_start":
 		if event.ContentBlock.Type == "text" {
 			text = event.ContentBlock.Text
@@ -121,14 +129,17 @@ func (p *turnProjection) partial(raw json.RawMessage) error {
 	return nil
 }
 
-func (p *turnProjection) assistant(raw json.RawMessage) error {
+func (p *turnProjection) assistant(frame streamFrame) error {
 	var message struct {
+		ID      string         `json:"id"`
+		Model   string         `json:"model"`
 		Role    string         `json:"role"`
 		Content []contentBlock `json:"content"`
 	}
-	if json.Unmarshal(raw, &message) != nil || message.Role != "assistant" || message.Content == nil {
-		return errors.New("invalid Claude Code assistant message")
+	if json.Unmarshal(frame.Message, &message) != nil || message.Role != "assistant" || message.Content == nil {
+		return providerapi.WithFailure(errors.New("invalid Claude Code assistant message"), providerapi.OfficialFailure(ID, "protocol_invalid"))
 	}
+	p.lastCall.observeAssistant(message.ID, message.Model, frame.ContextUsage)
 	firstIndex := 0
 	fragment := len(message.Content) == 1 && p.stoppedBlock
 	if fragment {
@@ -331,42 +342,11 @@ func (t *toolCall) settlement(workspace string, failed json.RawMessage) *driver.
 	return proof
 }
 
-type resultUsage struct {
-	Input      providerapi.TokenCount `json:"input_tokens"`
-	Output     providerapi.TokenCount `json:"output_tokens"`
-	CacheWrite providerapi.TokenCount `json:"cache_creation_input_tokens"`
-	CacheRead  providerapi.TokenCount `json:"cache_read_input_tokens"`
-}
-
-func (f streamFrame) resultUsage() (*providerapi.Usage, error) {
-	if len(f.Usage) == 0 {
-		return nil, nil
-	}
-	var usage *resultUsage
-	if json.Unmarshal(f.Usage, &usage) != nil {
-		return nil, errors.New("invalid Claude Code result usage")
-	}
-	if usage == nil {
-		return nil, nil
-	}
-	var total providerapi.TokenCount
-	for _, count := range []providerapi.TokenCount{usage.Input, usage.Output, usage.CacheWrite, usage.CacheRead} {
-		if count < 0 || count > math.MaxInt64-total {
-			return nil, errors.New("invalid Claude Code result token counts")
-		}
-		total += count
-	}
-	return &providerapi.Usage{
-		InputTokens: usage.Input, OutputTokens: usage.Output, TotalTokens: total,
-		CacheWriteTokens: usage.CacheWrite, CacheReadTokens: usage.CacheRead,
-	}, nil
-}
-
-func (p *turnProjection) finish(frame streamFrame) error {
+func (h *Handle) finish(p *turnProjection, frame streamFrame) error {
 	if frame.IsError == nil {
-		return errors.New("Claude Code result lacks an explicit is_error flag")
+		return providerapi.WithFailure(errors.New("Claude Code result lacks an explicit is_error flag"), providerapi.OfficialFailure(ID, "protocol_invalid"))
 	}
-	usage, err := frame.resultUsage()
+	usage, err := h.resultUsage(frame)
 	if err != nil {
 		return err
 	}
@@ -376,18 +356,21 @@ func (p *turnProjection) finish(frame streamFrame) error {
 	switch frame.TerminalReason {
 	case "", "completed", "end_turn":
 		if frame.Subtype == "success" && !*frame.IsError {
+			if reading := p.lastCall.snapshot(h.model, h.usageSnapshot.Models); reading != nil {
+				p.emit(driver.Event{Type: driver.EventContextUsage, ContextUsage: reading})
+			}
 			// An assistant frame can contain just one stopped block. Only the
 			// successful result carries the invocation's complete answer.
 			if json.Unmarshal(frame.Result, &p.final) != nil || p.final == "" {
 				p.final = ""
 				if p.workflowPlanet {
-					return errors.New("Claude Code result lacks a complete final answer")
+					return providerapi.WithFailure(errors.New("Claude Code result lacks a complete final answer"), providerapi.OfficialFailure(ID, "protocol_invalid"))
 				}
 			}
 			return nil
 		}
 	}
-	return errors.New("Claude Code reported an unsuccessful turn result")
+	return providerapi.WithFailure(errors.New("Claude Code reported an unsuccessful turn result"), providerapi.OfficialFailure(ID, "turn_failed"))
 }
 
 func (f streamFrame) interrupted() bool {

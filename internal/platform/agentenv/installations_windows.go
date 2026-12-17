@@ -9,6 +9,7 @@ import (
 	"strings"
 	"unsafe"
 
+	"github.com/yyZe0122/starscode/v2/internal/platform/pathsecurity"
 	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
 	"golang.org/x/sys/windows"
 )
@@ -170,6 +171,72 @@ func registeredCodexCLI(path string) bool {
 		}
 	}
 	return false
+}
+
+func installationCache() (string, error) {
+	return windows.KnownFolderPath(windows.FOLDERID_LocalAppData, windows.KF_FLAG_DEFAULT)
+}
+
+func lockInstallation(file *os.File, exclusive bool) error {
+	flags := uint32(windows.LOCKFILE_FAIL_IMMEDIATELY)
+	if exclusive {
+		flags |= windows.LOCKFILE_EXCLUSIVE_LOCK
+	}
+	err := windows.LockFileEx(windows.Handle(file.Fd()), flags, 0, 1, 0, &windows.Overlapped{})
+	if errors.Is(err, windows.ERROR_LOCK_VIOLATION) {
+		return ErrInstallationBusy
+	}
+	return err
+}
+
+func unlockInstallation(file *os.File) {
+	_ = windows.UnlockFileEx(windows.Handle(file.Fd()), 0, 1, 0, &windows.Overlapped{})
+	_ = file.Close()
+}
+
+func npmLocations() (prefix, nodeDir string) {
+	roaming, err := windows.KnownFolderPath(windows.FOLDERID_RoamingAppData, windows.KF_FLAG_DEFAULT)
+	if err != nil {
+		return "", ""
+	}
+	programs, err := windows.KnownFolderPath(windows.FOLDERID_ProgramFiles, windows.KF_FLAG_DEFAULT)
+	if err != nil {
+		return "", ""
+	}
+	return filepath.Join(roaming, "npm"), filepath.Join(programs, "nodejs")
+}
+
+// Core leases cover pending launches. Check other running copies too, including
+// a CLI launched by a terminal or another Core sharing the global npm prefix.
+func programInUse(path string) bool {
+	snapshot, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
+	if err != nil {
+		return true
+	}
+	defer windows.CloseHandle(snapshot)
+	var entry windows.ProcessEntry32
+	entry.Size = uint32(unsafe.Sizeof(entry))
+	for err = windows.Process32First(snapshot, &entry); err == nil; err = windows.Process32Next(snapshot, &entry) {
+		if !strings.EqualFold(windows.UTF16ToString(entry.ExeFile[:]), filepath.Base(path)) {
+			continue
+		}
+		h, openErr := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, entry.ProcessID)
+		if openErr != nil {
+			return true
+		}
+		var buf [32768]uint16
+		n := uint32(len(buf))
+		queryErr := windows.QueryFullProcessImageName(h, 0, &buf[0], &n)
+		windows.CloseHandle(h)
+		if queryErr != nil {
+			return true
+		}
+		image, resolveErr := pathsecurity.RealPath(windows.UTF16ToString(buf[:n]))
+		if resolveErr != nil || strings.EqualFold(image, path) {
+			return true
+		}
+	}
+	return !errors.Is(err, windows.ERROR_NO_MORE_FILES)
 }
 
 // Version resources are display metadata only. They never authorize a CLI.
