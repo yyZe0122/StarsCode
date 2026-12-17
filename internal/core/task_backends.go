@@ -29,6 +29,11 @@ func (c *Core) runBoundChild(child childDispatch, node *AdmittedNode, work drive
 	var saved *rootBackend
 	if !child.create {
 		saved = &rootBackend{permission: binding.selection.Permission, usage: binding.usage, scope: binding.scope}
+		if selected.Driver == v2ACPDriver {
+			// Every admitted ACP child is a local command. Its committed
+			// task_start is required to have an empty rules bundle.
+			saved.acpProfile, saved.ruleFree = v2LocalACP, true
+		}
 		spec.PriorUsage = saved.usage
 	}
 	if !c.canExecute(call) {

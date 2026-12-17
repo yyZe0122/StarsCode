@@ -6,6 +6,7 @@ import (
 
 	"github.com/yyZe0122/starscode/v2/internal/agentprofile"
 	"github.com/yyZe0122/starscode/v2/internal/driver"
+	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
 	"github.com/yyZe0122/starscode/v2/internal/workflow"
 	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
@@ -24,7 +25,35 @@ func (s *treeState) rootMedia(selected driver.Selection) []providerapi.MediaRef 
 	return refs
 }
 
-func (s *treeState) checkStartMedia(row startRecord) error {
+func (r startRecord) hasMedia() bool {
+	return r.Media != nil || r.Attachments != nil
+}
+
+func (r startRecord) inputMedia() []providerapi.MediaRef {
+	if r.Media != nil {
+		return []providerapi.MediaRef{*r.Media}
+	}
+	return r.Attachments
+}
+
+// This is the published envelope only. Replay never consults local
+// credentials, current model configuration or transport discovery.
+func (r v2DriverRule) acceptsMedia(refs []providerapi.MediaRef) bool {
+	if len(refs) == 0 {
+		return true
+	}
+	if refs[0].IsVideo() {
+		return len(refs) == 1 && r.extensions.VideoInput
+	}
+	return checkImageLimits(providerconfig.DriverMedia(r.extensions), nil, refs, 0) == nil
+}
+
+func (s *treeState) checkStartMedia(row startRecord, rule v2DriverRule) error {
+	refs := row.inputMedia()
+	if row.Attachments != nil && (row.Media != nil || len(row.Attachments) < 2 || row.WorkflowGraph != nil) ||
+		providerapi.ValidateTurnMedia(refs) != nil {
+		return errors.New("invalid committed attachment list")
+	}
 	if d := row.Binding.Drawing; d.Allowed {
 		if row.OutputModality != "" || row.WorkflowAttempt != nil || row.InputVersion != inputVersion ||
 			row.InteractionVersion != interactionVersion || d.Active && (row.Media != nil && row.Media.IsVideo() ||
@@ -36,19 +65,19 @@ func (s *treeState) checkStartMedia(row startRecord) error {
 		row.WorkflowAttempt != nil || row.InputVersion != inputVersion || row.InteractionVersion != interactionVersion) {
 		return errors.New("invalid committed root image request")
 	}
-	if ref := row.Media; ref != nil {
+	for _, ref := range refs {
 		if ref.Validate() != nil || ref.WorkspaceKey != workspaceKey(row.WorkspaceID) ||
 			ref.TreeID != s.view.TreeID || row.Handoff != nil || row.InputVersion != inputVersion {
 			return errors.New("invalid committed root media")
 		}
-		if prior, ok := s.media[ref.MediaID]; ok && prior != *ref {
+		if prior, ok := s.media[ref.MediaID]; ok && prior != ref {
 			return errors.New("conflicting committed media metadata")
 		}
 	}
 	// Only the initial workflow start carries the graph. Its supervisor
 	// may forward a seed without receiving the media as a model input.
 	if row.WorkflowGraph == nil {
-		if row.SeedPortID != "" || row.Media != nil && (row.WorkflowAttempt != nil || row.Selection.Driver != driver.NativeID) {
+		if row.SeedPortID != "" || row.hasMedia() && (row.WorkflowAttempt != nil || !rule.acceptsMedia(refs)) {
 			return errors.New("unexpected root media or seed port")
 		}
 		return nil
@@ -59,7 +88,7 @@ func (s *treeState) checkStartMedia(row startRecord) error {
 		if p.Modality == agentprofile.Text {
 			continue
 		}
-		if row.Media == nil || p.Modality != mediaInputModality(*row.Media) || portID != "" {
+		if row.Media == nil || !row.Media.IsVideo() && row.Media.Bytes > providerapi.MaxImageBytes || p.Modality != mediaInputModality(*row.Media) || portID != "" {
 			return errors.New("unsupported workflow seed ports")
 		}
 		portID = p.PortID

@@ -55,12 +55,12 @@ func TestNativeInteractionsRootAndGrandchildAcrossIPC(t *testing.T) {
 				}
 				write("", worktreeTool("ask_user", "invalid", `{"question":"private-invalid-question","private-invalid-field":true}`))
 			case "invalid":
-				if !strings.Contains(last.Content, "private-invalid-field") {
+				if last.Content != `{"error":"tool_failed"}` {
 					t.Errorf("expected registry validation to reject invalid arguments, got %s", last.Content)
 				}
 				write("", worktreeTool("ask_user", "invalid-unicode", `{"question":"private-invalid-unicode\ud800"}`))
 			case "invalid-unicode":
-				if !strings.Contains(last.Content, "question arguments must be UTF-8") {
+				if last.Content != `{"error":"tool_failed"}` {
 					t.Errorf("expected ask_user to reject the lone surrogate, got %s", last.Content)
 				}
 				write("", questions[0])
@@ -171,7 +171,7 @@ func TestNativeInteractionsRootAndGrandchildAcrossIPC(t *testing.T) {
 				expected, payload = otherAnswers[i], otherPayload
 			}
 			resultWire[localipc.Empty](t, left, firstID)
-			if right != (localipc.Error{RequestID: secondID, Code: string(errInteractionNotPending)}) {
+			if !matchesCommandError(right, secondID, string(errInteractionNotPending)) {
 				t.Fatalf("second decision = %#v", right)
 			}
 			resultWire[localipc.Empty](t, callWire(t, b, firstID, method, payload), firstID)

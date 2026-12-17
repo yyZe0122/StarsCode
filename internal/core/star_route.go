@@ -12,6 +12,7 @@ import (
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
 	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
 	"github.com/yyZe0122/starscode/v2/internal/providers"
+	"github.com/yyZe0122/starscode/v2/internal/session"
 	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
@@ -100,11 +101,18 @@ func (c *Core) starPrompt(roots []rootChoice, task string, media *providerapi.Me
 
 // Called only from a fresh, idempotent start write with multiple admissible
 // choices. The lease pins the same snapshot from admission through execution.
-func (c *Core) routeStar(roots []rootChoice, p localipc.StartTurnParams, media *providerapi.MediaRef) (rootChoice, error) {
+func (c *Core) routeStar(roots []rootChoice, p localipc.StartTurnParams, media *providerapi.MediaRef, records ...*session.RoutingUsage) (rootChoice, error) {
 	first := roots[0]
 	snapshot := first.snapshot
 	id, err := snapshot.ModelDriver(snapshot.Main)
-	if err != nil || snapshot.MainCredentialsMissing() || id != driver.NativeID && (c.ephemeral || !c.log.Persistent()) ||
+	if err != nil {
+		return rootChoice{}, publicFailure(errStarRoute, err)
+	}
+	if snapshot.MainCredentialsMissing() {
+		_, cause := snapshot.Resolve(snapshot.Main)
+		return rootChoice{}, publicFailure(errStarRoute, cause)
+	}
+	if id != driver.NativeID && (c.ephemeral || !c.log.Persistent()) ||
 		id == providerconfig.AntigravityDriver && p.NoAntigravity {
 		return rootChoice{}, errStarRoute
 	}
@@ -121,14 +129,29 @@ func (c *Core) routeStar(roots []rootChoice, p localipc.StartTurnParams, media *
 	if ctx.Err() != nil {
 		return rootChoice{}, errStarRoute
 	}
+	var meter driver.RouteUsage
+	var record session.RoutingUsage
+	if len(records) > 0 {
+		record = *records[0]
+	}
+	record.Purpose, record.ModelRef, record.Failed = "routing", snapshot.Main, true
+	record.ProviderID, _, _ = driver.SplitModelRef(snapshot.Main)
+	record.Inclusive = id == providerconfig.CodexDriver
+	defer func() {
+		if len(records) > 0 && !meter.Started.IsZero() {
+			record.CallID, record.At = session.NewID(), meter.Started.Format(time.RFC3339Nano)
+			record.ModelID, record.Usage = meter.ModelID, meter.Usage
+			*records[0] = record
+		}
+	}()
 	var reply string
 	if id == driver.NativeID {
-		reply, err = routeNativeStar(ctx, snapshot, prompt)
+		reply, err = routeNativeStar(ctx, snapshot, prompt, &meter, &record.Inclusive)
 	} else {
-		reply, err = c.routeOfficial(ctx, snapshot, first.spec.Workspace, prompt, first.spec.PromptLanguage)
+		reply, err = c.routeOfficial(ctx, snapshot, first.spec.Workspace, prompt, first.spec.PromptLanguage, &meter)
 	}
 	if err != nil || ctx.Err() != nil || len(reply) > 4096 {
-		return rootChoice{}, errStarRoute
+		return rootChoice{}, publicFailure(errStarRoute, err)
 	}
 	var model string
 	raw := []byte(reply)
@@ -137,30 +160,37 @@ func (c *Core) routeStar(roots []rootChoice, p localipc.StartTurnParams, media *
 	}
 	for _, root := range roots {
 		if root.spec.Selection.Model == model {
+			record.Failed = false
 			return root, nil
 		}
 	}
 	return rootChoice{}, errStarRoute
 }
 
-func routeNativeStar(ctx context.Context, snapshot *providerconfig.Snapshot, prompt string) (string, error) {
+func routeNativeStar(ctx context.Context, snapshot *providerconfig.Snapshot, prompt string, meter *driver.RouteUsage, inclusive *bool) (string, error) {
 	model, err := snapshot.Resolve(snapshot.Main)
 	if err != nil {
-		return "", errStarRoute
+		return "", publicFailure(errStarRoute, err)
 	}
 	if _, _, err := nativeConnection(model); err != nil {
-		return "", errStarRoute
+		return "", publicFailure(errStarRoute, err)
 	}
 	provider, err := providers.NewConfigured(*model)
 	if err != nil {
-		return "", errStarRoute
+		return "", publicFailure(errStarRoute, err)
 	}
+	*inclusive = model.Protocol != providerconfig.ProtocolAnthropicMessages
+	ctx = providers.WithModelDispatch(ctx, func() error {
+		meter.Started, meter.ModelID = time.Now().UTC(), model.ModelID
+		return nil
+	})
 	result, err := provider.Complete(ctx, providerapi.CompletionRequest{
 		Model: model.ModelID, SingleAttempt: true, MaxOutputTokens: 1024,
 		Messages: []providerapi.Message{{Role: providerapi.RoleUser, Content: prompt}},
 	})
+	meter.Usage = result.Usage
 	if err != nil || result.Outcome != providerapi.CompletionComplete || len(result.ToolCalls) != 0 {
-		return "", errStarRoute
+		return "", publicFailure(errStarRoute, err)
 	}
 	switch result.FinishReason {
 	case "stop", "completed", "end_turn", "stop_sequence", "STOP":

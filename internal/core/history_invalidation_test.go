@@ -111,7 +111,7 @@ func TestHistoryInvalidationQueuedReplies(t *testing.T) {
 						t.Fatal("failed move changed a queued history reply")
 					}
 				}
-				if got := read(); got != (localipc.Error{RequestID: "invalid", Code: "invalid_cursor"}) {
+				if got := read(); !matchesCommandError(got, "invalid", "invalid_cursor") {
 					t.Fatalf("changed history error: %#v", got)
 				}
 				if page := resultWire[localipc.RootHistoryResult](t, read(), "other").RootHistory; page.Records[1].Text != "other reply" {

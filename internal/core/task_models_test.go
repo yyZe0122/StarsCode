@@ -346,8 +346,8 @@ func TestNativeTaskCandidateReceipts(t *testing.T) {
 		}
 		if body["task_id"] == "" || body["driver"] != driver.NativeID || body["model"] != model || body["effort"] != effort ||
 			key == "switch" && (body["result"] != "success" || body["error"] != "") ||
-			key == "exhaust" && body["error"] != string(errCandidatesExhausted) ||
-			key == "late" && (body["error"] == "" || body["error"] == string(errCandidatesExhausted)) {
+			key == "exhaust" && body["error"] != "http_rate_limit" ||
+			key == "late" && body["error"] != "http_rate_limit" {
 			t.Errorf("wrong candidate receipt for %s: %v", key, body)
 		}
 	}

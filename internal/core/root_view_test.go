@@ -23,7 +23,7 @@ func rootViewWire(t *testing.T, peer *localipc.Client, p localipc.RootViewParams
 
 func requireRootViewWireError(t *testing.T, peer *localipc.Client, p localipc.RootViewParams, code string) {
 	t.Helper()
-	if got := callWire(t, peer, rootViewRequestID, localipc.RootView, p); got != (localipc.Error{RequestID: rootViewRequestID, Code: code}) {
+	if got := callWire(t, peer, rootViewRequestID, localipc.RootView, p); !matchesCommandError(got, rootViewRequestID, code) {
 		t.Fatalf("root_view error = %#v, want %s", got, code)
 	}
 }

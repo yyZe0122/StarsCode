@@ -275,7 +275,7 @@ func (c *Core) planSelectedChild(ctx context.Context, snapshot *providerconfig.S
 		if effort := evidence.childEffort(); effort != nil {
 			step.Effort = *effort
 		}
-		if !step.safe(snapshot) {
+		if !step.safeTaskTarget(snapshot) {
 			return none, driver.InvalidSelection
 		}
 	}
@@ -301,6 +301,10 @@ func (c *Core) childPolicy(snapshot *providerconfig.Snapshot, parent childParent
 		return none, driver.WorktreeBindingMismatch
 	}
 	depth := parent.depth + 1
+	if adapter.id == providerconfig.ACPDriver && (parent.requireApproval || parent.workflow || profile != nil) {
+		// Local commands manage their own approvals and require empty rules.
+		return none, driver.PermissionUnsupported
+	}
 	if depth > parent.limits.MaxDepth {
 		return none, driver.TreeDepthLimit
 	}
@@ -333,7 +337,8 @@ func (c *Core) childPolicy(snapshot *providerconfig.Snapshot, parent childParent
 		// permits ordinary children to host tasks.
 		ancestor.Permission &^= driver.Task
 	}
-	selected, err = c.chooseChild(snapshot, adapter, req, selected, ancestor, first, id, depth == parent.limits.MaxDepth, isolate || parent.isolated)
+	atLimit := depth == parent.limits.MaxDepth || adapter.id == providerconfig.ACPDriver && !resume && parent.nodes+1 >= parent.limits.MaxTreeNodes
+	selected, err = c.chooseChild(snapshot, adapter, req, selected, ancestor, first, id, atLimit, isolate || parent.isolated)
 	if err != nil {
 		return none, err
 	}

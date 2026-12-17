@@ -59,7 +59,10 @@ func requireInspectionDiagnostics(t *testing.T, c *Core, want ...wantInspectionD
 		if w.op == diagnostics.ModelMetadataRefresh {
 			component = "modelcatalog"
 		}
-		fields := diagnostics.Fields{InstanceID: c.InstanceID(), ProviderID: c.hashProvider(w.provider), Attrs: diagnostics.Attrs{Count: w.count}}
+		if e.Failure != nil && (!e.Failure.Valid() || e.Result == diagnostics.OK || e.Result == diagnostics.Cancelled) {
+			t.Fatalf("unexpected inspection failure: %+v", e.Failure)
+		}
+		fields := diagnostics.Fields{InstanceID: c.InstanceID(), Failure: e.Failure, ProviderID: c.hashProvider(w.provider), Attrs: diagnostics.Attrs{Count: w.count}}
 		if e.Component != component || e.Operation != w.op || e.Result != w.result || !reflect.DeepEqual(e.Fields, fields) {
 			t.Fatalf("entry %d: got %s/%s/%s, want %s/%s/%s with confirmed IDs and count", e.Seq, e.Component, e.Operation, e.Result, component, w.op, w.result)
 		}

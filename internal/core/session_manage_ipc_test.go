@@ -15,7 +15,14 @@ import (
 
 func sessionWireError(t *testing.T, peer *localipc.Client, id, method string, p any, code string) {
 	t.Helper()
-	if got := callWire(t, peer, id, method, p); got != (localipc.Error{RequestID: id, Code: code}) {
+	got := callWire(t, peer, id, method, p)
+	if method == localipc.DeleteRoot || method == localipc.RenameRoot || method == localipc.WorkflowSubscribe || method == localipc.WorkflowSave || method == localipc.WorkflowPreflight {
+		if got != (localipc.Error{RequestID: id, Code: code}) {
+			t.Fatalf("%s: private reply = %#v, want %s", method, got, code)
+		}
+		return
+	}
+	if !matchesCommandError(got, id, code) {
 		t.Fatalf("%s: got %#v, want %s without detail", method, got, code)
 	}
 }

@@ -64,8 +64,8 @@ func TestHandoffConfirmationAuthorizesOneTurnAtOneHead(t *testing.T) {
 	if err := os.RemoveAll(filepath.Join(f.work, ".starscode")); err != nil {
 		t.Fatal(err)
 	}
-	if rulesReply.Detail == "" || strings.Contains(rulesReply.Detail, handoffSentinel) {
-		t.Fatalf("expected non-empty detailed error without summary: %q", rulesReply.Detail)
+	if !matchesCommandError(rulesReply, "rules-error", "rules_error") {
+		t.Fatalf("unexpected private rules error: %q", rulesReply.Detail)
 	}
 	resume := f.nativeParams("ordinary Native model change", &first.TreeID)
 	resume.Driver, resume.Model = new(driver.NativeID), new("test/vendor/new")

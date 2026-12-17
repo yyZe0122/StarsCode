@@ -270,6 +270,8 @@ func sameWorkflowDecision(a, b *workflow.Decision) bool {
 // results or fragments of a structured publication into history or snapshots.
 func (s *treeState) workflowEvent(e driver.Event) driver.Event {
 	switch {
+	case e.Type == "usage" && e.Purpose == "compact" && e.Text == "" && e.Tool == "":
+		return e
 	case e.IsModelFallback():
 		return e // The fixed scope is public even for a planet.
 	case e.Type == "task_start":

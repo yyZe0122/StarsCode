@@ -274,7 +274,7 @@ func TestInteractionSameTaskReentryAndCoreGeneration(t *testing.T) {
 		}
 		peer := versionedPeer(t, l, 4, localipc.HumanInteractions)
 		method, params := answerParams(old, "stale")
-		if got := callWire(t, peer, "old-id", method, params); got != (localipc.Error{RequestID: "old-id", Code: string(errInteractionNotPending)}) {
+		if got := callWire(t, peer, "old-id", method, params); !matchesCommandError(got, "old-id", string(errInteractionNotPending)) {
 			t.Fatalf("old ID got %+v", got)
 		}
 		if out := makeInteraction(t.Context(), first.opts, localipc.QuestionKind); out.err == nil || out.value != "" {
@@ -313,10 +313,10 @@ func TestInteractionSameTaskReentryAndCoreGeneration(t *testing.T) {
 		if frame := readWire(t, newClient); frame != (localipc.Error{RequestID: "old-generation", Code: "instance_changed"}) {
 			t.Fatalf("old generation response = %#v", frame)
 		}
-		if frame := callWire(t, newClient, "new-generation", method, params); frame != (localipc.Error{RequestID: "new-generation", Code: string(errRunUnresolved)}) {
+		if frame := callWire(t, newClient, "new-generation", method, params); !matchesCommandError(frame, "new-generation", string(errRunUnresolved)) {
 			t.Fatalf("new generation answered old pending item: %#v", frame)
 		}
-		if frame := callWire(t, newClient, "get", localipc.GetInteraction, current); frame != (localipc.Error{RequestID: "get", Code: string(errRunUnresolved)}) {
+		if frame := callWire(t, newClient, "get", localipc.GetInteraction, current); !matchesCommandError(frame, "get", string(errRunUnresolved)) {
 			t.Fatalf("new generation exposed old details: %#v", frame)
 		}
 		if err := answerFixture(hot, current, "second"); err != nil {

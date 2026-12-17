@@ -169,7 +169,7 @@ func TestLatestRootIDRequeriesCommitsAndIsolatesMemoryStores(t *testing.T) {
 	bad := latestRootStart(t, workspace)
 	bad.WorkspaceID = ""
 	appendSelectionTestRow(t, log, session.NewID(), 0, runStarted, bad)
-	if got := query(); got != (localipc.Error{RequestID: id, Code: "storage_error"}) {
+	if got := query(); !matchesCommandError(got, id, "storage_error") {
 		t.Fatalf("unknown workspace identity = %#v", got)
 	}
 	good := session.NewID()

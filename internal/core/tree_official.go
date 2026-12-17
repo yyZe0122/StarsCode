@@ -43,6 +43,20 @@ func (s *treeState) checkOfficialStart(row startRecord, rule v2DriverRule) error
 	return nil
 }
 
+func validAntigravityOutput(e driver.Event) bool {
+	if e.Purpose != "" || e.Usage != nil || e.IsSnapshot() || e.State != "" {
+		return false
+	}
+	switch e.Type {
+	case "delta":
+		// A whitespace-only fragment can separate two words or code lines.
+		return e.Tool == "" && e.Text != "" && !sensitiveInputFormat.MatchString(e.Text)
+	case "tool_start", "tool_progress", "tool_end":
+		return e.Tool == "Antigravity tool" && e.Text == ""
+	}
+	return false
+}
+
 func (s *treeState) bindConversation(selected driver.Selection, id string) {
 	key := identityOf(selected)
 	bound := s.rootBackends[key]

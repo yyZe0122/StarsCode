@@ -263,6 +263,19 @@ func readCodexTree(t *testing.T, log treeLog, treeID string) []session.TreeEvent
 	}
 }
 
+const codexUsageFields = providerapi.UsageInput | providerapi.UsageOutput | providerapi.UsageTotal | providerapi.UsageCacheRead | providerapi.UsageCacheWrite | providerapi.UsageReasoning
+
+func matchesOfficialFinish(f finishRecord, source, code string) bool {
+	if f.Error != code {
+		return false
+	}
+	if f.State != failed {
+		return f.Failure == nil
+	}
+	return f.Failure != nil && f.Failure.Valid() && f.Failure.Source == source &&
+		(f.Failure.Code == code || code == "turn_failed" && f.Failure.Code == "driver_unknown")
+}
+
 func (f *codexCase) finish(t *testing.T, run localipc.StartTurnResult, state string) finishRecord {
 	t.Helper()
 	var got finishRecord
@@ -346,14 +359,14 @@ func TestCodexStartupAndAdmission(t *testing.T) {
 		{name: "ephemeral", memory: true, code: "config_error", detail: "ephemeral"},
 		{name: "missing instance", change: func(p *localipc.StartTurnParams) { p.Model = new("missing/vendor/model") }, code: "config_error", detail: "official instance"},
 		{name: "wrong program", badProgram: true, code: "config_error", detail: "executable"},
-		{name: "unknown version", behavior: "unknown-version", code: "config_error", detail: "0.171.0", probes: 1},
+		{name: "unknown version", behavior: "unknown-version", code: "config_error", detail: "version_mismatch", probes: 1},
 		{name: "keyring required", policy: "cli_auth_credentials_store = 'keyring'", code: "config_error", detail: "cli_auth_credentials_store must be file", probes: 1},
 		{name: "MCP keyring required", policy: "mcp_oauth_credentials_store = 'keyring'", code: "config_error", detail: "mcp_oauth_credentials_store must be file", probes: 1},
 		{name: "unreadable policy", unreadablePolicy: true, code: "config_error", detail: "cannot read a regular policy file", probes: 1},
 		{name: "illegal policy table", policy: "[network] trailing-text", code: "config_error", detail: "cannot parse managed TOML policy", probes: 1},
 		{name: "empty policy value", policy: "allowed_sandbox_modes =", code: "config_error", detail: "cannot parse managed TOML policy", probes: 1},
-		{name: "handshake version", behavior: "bad-handshake-version", code: "engine_error", detail: "unexpected build", probes: 1, launches: 1},
-		{name: "handshake home", behavior: "bad-handshake-home", code: "engine_error", detail: "or home", probes: 1, launches: 1},
+		{name: "handshake version", behavior: "bad-handshake-version", code: "config_error", detail: "version_mismatch", probes: 1, launches: 1},
+		{name: "handshake home", behavior: "bad-handshake-home", code: "config_error", detail: "protocol_invalid", probes: 1, launches: 1},
 		{name: "effective config", behavior: "bad-config", code: "engine_error", detail: "effective configuration", probes: 1, launches: 1},
 		{name: "MCP elicitation missing", behavior: "no-mcp-elicitation", code: "engine_error", detail: "effective configuration", probes: 1, launches: 1},
 		{name: "user input missing", behavior: "no-user-input", code: "engine_error", detail: "effective configuration", probes: 1, launches: 1},
@@ -785,6 +798,9 @@ func assertCodexProjection(t *testing.T, outputs []outputRecord, resumed bool) {
 			{InputTokens: 11, OutputTokens: 5, TotalTokens: 22, CacheReadTokens: 4, CacheWriteTokens: 2},
 			{InputTokens: 5, OutputTokens: 2, TotalTokens: 9, CacheReadTokens: 1, CacheWriteTokens: 1},
 		}
+	}
+	for i := range want {
+		want[i].Reported = codexUsageFields
 	}
 	if !slices.Equal(usage, want) {
 		t.Fatalf("usage = %+v, want %+v", usage, want)

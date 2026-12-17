@@ -143,7 +143,7 @@ func TestListRootsRequeriesEphemeralCommitsAfterStorageError(t *testing.T) {
 	bad := latestRootStart(t, p.Workspace)
 	bad.WorkspaceID = ""
 	appendSelectionTestRow(t, log, session.NewID(), 0, runStarted, bad)
-	if got := query(); got != (localipc.Error{RequestID: "refresh", Code: "storage_error"}) {
+	if got := query(); !matchesCommandError(got, "refresh", "storage_error") {
 		t.Fatalf("list with only an unclassifiable tree = %#v", got)
 	}
 	root := session.NewID()

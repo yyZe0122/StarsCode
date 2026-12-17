@@ -79,6 +79,23 @@ func (r driverRegistry) lookup(id string) (driverAdapter, bool) {
 	return entry, ok
 }
 
+// Narrow a copy of the shared ACP adapter before permission admission.
+// Kimi uses the same protocol but cannot host tasks or run as a child.
+func (a *driverAdapter) restrictACP(snapshot *providerconfig.Snapshot, model string) error {
+	if a.id != acp.ID {
+		return nil
+	}
+	provider, _, _ := driver.SplitModelRef(model)
+	instance, err := snapshot.OfficialInstance(acp.ID, provider)
+	if err != nil {
+		return err
+	}
+	profile, _ := agentenv.DescribeACPProfile(instance.ACPProfile())
+	a.caps.HostTasks = a.caps.HostTasks && profile.Capabilities.HostTasks
+	a.caps.CanBeChild = a.caps.CanBeChild && profile.Name == providerconfig.LocalCommandACPProfile
+	return nil
+}
+
 func builtinDriverAdapters() []driverAdapter {
 	return []driverAdapter{
 		{
@@ -193,7 +210,7 @@ func resolveOfficial(c *Core, snapshot *providerconfig.Snapshot, selected driver
 		return driverBinding{}, instance, err
 	}
 	var scope string
-	if instance.AuthMode() == "local" && (instance.Driver() == codex.ID || instance.Driver() == acp.ID) {
+	if instance.AuthMode() == "local" && (instance.Driver() == codex.ID || instance.Driver() == acp.ID || instance.Driver() == antigravity.ID) {
 		scope, err = agentenv.OfficialScopeContext(c.life, instance, c.configDir, c.inspectionWorkspaces())
 	} else {
 		scope, err = agentenv.OfficialScope(instance)

@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"slices"
 	"strconv"
@@ -25,6 +26,7 @@ import (
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
 	"github.com/yyZe0122/starscode/v2/internal/localipc/endpoint"
 	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
+	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
 func TestCoreServeSubprocess(t *testing.T) {
@@ -230,8 +232,13 @@ func TestCoreServeAcceptsSetupConnections(t *testing.T) {
 			coreTestCheck(t, peer.Send("turn", "start_turn", localipc.StartTurnParams{Workspace: t.TempDir(), Input: "try"}))
 			reply, err = peer.Read()
 			coreTestCheck(t, err)
-			if reply != (localipc.Error{RequestID: "turn", Code: "config_error"}) {
-				t.Fatalf("unexpected turn response: %v", reply)
+			want := providerapi.NewFailure("config_invalid")
+			if state == "invalid" {
+				want = providerapi.NewFailure("invalid_json")
+				want.File, want.Offset = providerconfig.LocalFilename, 1
+			}
+			if !reflect.DeepEqual(reply, localipc.Error{RequestID: "turn", Code: "config_error", Failure: want}) {
+				t.Fatalf("unexpected turn response: %#v", reply)
 			}
 			coreTestCheck(t, peer.Close())
 			cancel()
@@ -246,11 +253,14 @@ func TestCoreServeAcceptsSetupConnections(t *testing.T) {
 					}
 				}
 			}
-			assertCoreDiagnostics(t, dir, peer.Negotiated().InstanceID,
-				coreTestRecord{diagnostics.ConfigGet, diagnostics.OK},
-				coreTestRecord{diagnostics.SnapshotLoad, diagnostics.Failed},
-				coreTestRecord{diagnostics.TurnStart, diagnostics.Failed},
-				coreTestRecord{diagnostics.CoreStop, diagnostics.OK})
+			get := coreTestRecord{diagnostics.ConfigGet, diagnostics.OK, nil}
+			if state == "invalid" {
+				get.result, get.failure = diagnostics.Failed, want
+			}
+			assertCoreDiagnostics(t, dir, peer.Negotiated().InstanceID, get,
+				coreTestRecord{diagnostics.SnapshotLoad, diagnostics.Failed, want},
+				coreTestRecord{diagnostics.TurnStart, diagnostics.Failed, want},
+				coreTestRecord{diagnostics.CoreStop, diagnostics.OK, nil})
 		})
 	}
 }
@@ -277,6 +287,7 @@ func assertCoreDir(t *testing.T, dir string, want ...string) {
 type coreTestRecord struct {
 	operation diagnostics.Operation
 	result    diagnostics.Result
+	failure   *providerapi.Failure
 }
 
 // These fresh homes have a single persistent writer and no log rotation.
@@ -305,16 +316,16 @@ func assertCoreDiagnostics(t *testing.T, home, instance string, afterStart ...co
 	}
 	data, err := os.ReadFile(path)
 	coreTestCheck(t, err)
-	want := append([]coreTestRecord{{diagnostics.CoreStart, diagnostics.OK}}, afterStart...)
+	want := append([]coreTestRecord{{diagnostics.CoreStart, diagnostics.OK, nil}}, afterStart...)
 	var got []coreTestRecord
 	for line := range bytes.Lines(data) {
 		entry, err := diagnostics.DecodeLine(line)
-		if err != nil || entry.Seq != diagnostics.Sequence(len(got)+1) || entry.Fields != (diagnostics.Fields{InstanceID: instance}) {
+		if err != nil || entry.Seq != diagnostics.Sequence(len(got)+1) || entry.Fields != (diagnostics.Fields{InstanceID: instance, Failure: entry.Fields.Failure}) {
 			t.Fatalf("unexpected persistent diagnostic at line %d: %+v, %v", len(got)+1, entry, err)
 		}
-		got = append(got, coreTestRecord{entry.Operation, entry.Result})
+		got = append(got, coreTestRecord{entry.Operation, entry.Result, entry.Fields.Failure})
 	}
-	if !slices.Equal(got, want) {
+	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("persistent diagnostics = %v, want %v", got, want)
 	}
 	return data

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -47,8 +48,11 @@ func requireTurnDiagnostics(t *testing.T, c *Core, want ...turnDiagnostic) {
 			continue
 		}
 		live, err := c.LogsLive(e.Seq)
-		fields := diagnostics.Fields{InstanceID: c.InstanceID(), TreeID: e.TreeID, RunID: e.RunID}
-		if err != nil || live.IngressDropped != 0 || live.Entry != e || e.Component != "core" || e.Fields != fields {
+		fields := diagnostics.Fields{InstanceID: c.InstanceID(), TreeID: e.TreeID, RunID: e.RunID, Failure: e.Failure}
+		if e.Failure != nil && (!e.Failure.Valid() || e.Result == diagnostics.OK || e.Result == diagnostics.Cancelled) {
+			t.Fatalf("unexpected turn failure: %+v", e.Failure)
+		}
+		if err != nil || live.IngressDropped != 0 || !reflect.DeepEqual(live.Entry, e) || e.Component != "core" || e.Fields != fields {
 			t.Fatalf("unexpected stored or live diagnostic at %d: %v", e.Seq, err)
 		}
 		got = append(got, turnDiagnostic{e.Operation, e.Result, localipc.StartTurnResult{TreeID: e.TreeID, RunID: e.RunID}})
@@ -77,7 +81,7 @@ func TestTurnDiagnosticsReceiptAndReplay(t *testing.T) {
 		unknown := strings.Repeat("a", 32)
 		p := localipc.StartTurnParams{Workspace: dir, Input: "SENSITIVE-input", SessionID: &unknown}
 		for range 2 {
-			if got := callWire(t, peer, "reject", "start_turn", p); got != (localipc.Error{RequestID: "reject", Code: string(errNotFound)}) {
+			if got := callWire(t, peer, "reject", "start_turn", p); !matchesCommandError(got, "reject", string(errNotFound)) {
 				t.Fatalf("unexpected rejection: %+v", got)
 			}
 		}

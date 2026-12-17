@@ -9,6 +9,29 @@ import (
 	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
+// Persistent staging limits apply to the file-backed spool. The in-memory
+// store keeps its own smaller quota, including for ephemeral hosts.
+const (
+	PersistentMediaStageBytes = session.PersistentMediaStageBytes
+	PersistentMediaStageItems = session.PersistentMediaStageItems
+	MediaStageTTL             = session.MediaStageTTL
+)
+
+// The same store owns staged IDs, reservations and reads. Each continuation
+// matches the original scope, next offset and MIME (empty for video).
+type mediaStore interface {
+	StageImage(workspaceKey, treeID, mime string, data []byte) (providerapi.MediaRef, error)
+	Staged(workspaceKey, treeID, mediaID string) (providerapi.MediaRef, error)
+	Reserve(workspaceKey, treeID, mediaID string) (*session.MediaClaim, error)
+	ReserveGeneratedImage(workspaceKey, treeID string, data []byte) (*session.MediaClaim, error)
+	Read(workspaceKey, treeID string, ref providerapi.MediaRef) ([]byte, error)
+	ForgetTree(workspaceKey, treeID string)
+
+	BeginUpload(workspaceKey, treeID, mime string, size int, sha256 string) (string, error)
+	ChunkUpload(workspaceKey, treeID, uploadID, imageMIME string, offset int, data []byte) (int, error)
+	CommitUpload(workspaceKey, treeID, uploadID, imageMIME string) (providerapi.MediaRef, error)
+}
+
 const errMediaNotFound = localipc.CommandError("media_not_found")
 
 func mediaError(err error) error {
@@ -24,6 +47,15 @@ func mediaError(err error) error {
 	default:
 		return errStorage
 	}
+}
+
+// Each creation path runs under an active Core operation, so shutdown can
+// wait for disposal even when the first media item is a generated image.
+func (c *Core) stagingMedia() mediaStore {
+	if store, ok := c.media.(*session.MediaStore); ok {
+		store.BindLifetime(c.life, &c.workers)
+	}
+	return c.media
 }
 
 // Keep the tree pinned through staging or lookup so deletion cannot leave a
@@ -89,7 +121,7 @@ func (c *Core) withMediaScope(ctx context.Context, workspace, treeID string, use
 func (c *Core) MediaUpload(p localipc.MediaUploadParams) (localipc.MediaUploadResult, error) {
 	var result localipc.MediaUploadResult
 	err := c.withMediaScope(c.life, p.Workspace, p.TreeID, func(key string, _ *treeState) error {
-		ref, err := c.media.StageImage(key, p.TreeID, p.MIME, p.Data)
+		ref, err := c.stagingMedia().StageImage(key, p.TreeID, p.MIME, p.Data)
 		if err != nil {
 			return mediaError(err)
 		}
@@ -108,6 +140,9 @@ func (c *Core) MediaStat(ctx context.Context, p localipc.MediaStatParams) (local
 		var bound bool
 		if s != nil {
 			ref, bound = s.media[p.MediaID]
+			if bound && (ref.MediaID != p.MediaID || ref.WorkspaceKey != key || ref.TreeID != p.TreeID || ref.Validate() != nil) {
+				return errStorage
+			}
 		}
 		state := "bound"
 		if !bound {

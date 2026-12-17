@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/yyZe0122/starscode/v2/internal/agentrelease"
@@ -11,6 +12,7 @@ import (
 	"github.com/yyZe0122/starscode/v2/internal/modelcatalog"
 	"github.com/yyZe0122/starscode/v2/internal/platform/agentenv"
 	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
+	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
 func (c *Core) ModelMetadataRefresh(ctx context.Context, p localipc.ModelMetadataRefreshParams) (result localipc.ModelMetadataRefreshResult, err error) {
@@ -84,7 +86,17 @@ func (c *Core) OfficialCLICheck(ctx context.Context, p localipc.OfficialCLICheck
 	default:
 		diag.result = inspectionFailure(local.Reason)
 	}
-	result.OfficialCLICheck = localipc.OfficialCLICheckReport{
+	diag.failure = executableFailure(local.Reason)
+	if compatibility == "unverified" {
+		diag.failure = providerapi.OfficialFailure("agentenv", "version_mismatch")
+	}
+	if diag.failure == nil && upstream.Reason != "" {
+		diag.failure = providerapi.NewFailure("command_failed")
+	}
+	if diag.failure != nil && diag.result == diagnostics.OK {
+		diag.result = diagnostics.Failed
+	}
+	result.OfficialCLICheck = localipc.OfficialCLICheckReport{Failure: diag.failure,
 		InspectionSource: localipc.InspectionSource{
 			ProviderID:    p.ProviderID,
 			SavedRevision: revision,
@@ -126,7 +138,11 @@ func (c *Core) OfficialSetupCheck(ctx context.Context, p localipc.OfficialSetupC
 	default:
 		diag.result = inspectionFailure(local.Reason)
 	}
-	result.OfficialSetupCheck = localipc.OfficialSetupCheckReport{
+	diag.failure = executableFailure(local.Reason)
+	if diag.failure == nil && policy != "compatible" && policy != "unchecked" {
+		diag.failure = providerapi.NewFailure("config_invalid")
+	}
+	result.OfficialSetupCheck = localipc.OfficialSetupCheckReport{Failure: diag.failure,
 		Product:         local.Product,
 		CheckedAt:       time.Now().UTC().Format(time.RFC3339Nano),
 		Local:           localipc.LocalCLI{State: local.State, Version: local.Version, SHA256: local.SHA256},
@@ -140,17 +156,18 @@ func (i *inspection) updateFailure(err error) error {
 	if stopped := i.interrupted(); stopped != nil {
 		return stopped
 	}
+	if code, ok := errors.AsType[localipc.CommandError](err); ok {
+		return publicFailure(code, err)
+	}
 	switch code := err.(type) {
-	case localipc.CommandError:
-		return code
 	case modelcatalog.RefreshError:
 		return localipc.CommandError(code)
 	}
-	switch err {
-	case providerconfig.ErrInvalid:
-		return localipc.CommandError("config_invalid")
-	case providerconfig.ErrCredentialUnavailable:
-		return localipc.CommandError("credential_unavailable")
+	switch {
+	case errors.Is(err, providerconfig.ErrInvalid):
+		return publicFailure("config_invalid", err)
+	case errors.Is(err, providerconfig.ErrCredentialUnavailable):
+		return publicFailure("credential_unavailable", err)
 	}
-	return localipc.CommandError("command_failed")
+	return publicFailure("command_failed", err)
 }

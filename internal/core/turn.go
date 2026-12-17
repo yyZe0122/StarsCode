@@ -46,7 +46,8 @@ type turn struct {
 	steerReady       chan struct{}
 	steerInputs      map[string]liveSteer // protected by the tree lock
 	steered          bool
-	rootInputMedia   *providerapi.MediaRef
+	rootInputBytes   int // escaped prompt size for candidate request limits
+	rootInputMedia   []providerapi.MediaRef
 	rootMedia        []providerapi.MediaRef // authorized replay and input for this root only
 }
 
@@ -68,7 +69,8 @@ func (c *Core) startTurnWithSteers(params localipc.StartTurnParams, wf *workflow
 	var r *turn
 	defer func() {
 		if resultErr != nil {
-			c.recordTurnDiagnostic(diagnostics.TurnStart, r, turnDiagnosticResult(resultErr))
+			code, _ := errors.AsType[localipc.CommandError](resultErr)
+			c.recordTurnDiagnostic(diagnostics.TurnStart, r, turnDiagnosticResult(resultErr), localipc.CommandFailure(code, resultErr))
 		}
 	}()
 	fresh := params.SessionID == nil
@@ -76,10 +78,10 @@ func (c *Core) startTurnWithSteers(params localipc.StartTurnParams, wf *workflow
 		// Successors never archive supervisor state or private control input.
 		params.Input = ""
 	} else if len(params.Input) > session.MaxTreeInputBytes || !utf8.ValidString(params.Input) ||
-		(params.Attachments == nil && strings.TrimSpace(params.Input) == "") {
+		(!params.HasAttachments() && strings.TrimSpace(params.Input) == "") {
 		return noRun, localipc.CommandError("invalid_input")
 	}
-	if params.Attachments != nil && len(params.Attachments) != 1 {
+	if params.ValidateAttachments() != nil || params.HasAttachments() && wf != nil {
 		return noRun, localipc.CommandError("invalid_input")
 	}
 	if err := params.ValidateTimeout(); err != nil {
@@ -89,8 +91,11 @@ func (c *Core) startTurnWithSteers(params localipc.StartTurnParams, wf *workflow
 		return noRun, selectionFailure(err)
 	}
 	var payload *driver.Handoff
+	if params.HasAttachments() && strings.TrimSpace(params.Input) == "" {
+		params.Input = ""
+	}
 	if h := params.Handoff; h != nil {
-		if params.SessionID == nil || !h.Confirmed || params.Attachments != nil {
+		if params.SessionID == nil || !h.Confirmed || params.HasAttachments() {
 			return noRun, selectionFailure(driver.InvalidHandoff)
 		}
 		if h.Context == nil && (h.Action != "" || h.ConfirmNew) || h.Context != nil &&
@@ -134,9 +139,7 @@ func (c *Core) startTurnWithSteers(params localipc.StartTurnParams, wf *workflow
 	var closeCtx context.Context = c.cutoff
 	var stopClose context.CancelFunc
 	defer func() {
-		if media.claim != nil {
-			media.claim.Release()
-		}
+		media.finish(false)
 		if stopClose != nil {
 			defer stopClose()
 		}
@@ -166,6 +169,15 @@ func (c *Core) startTurnWithSteers(params localipc.StartTurnParams, wf *workflow
 			}
 		}
 	}()
+	route := session.RoutingUsage{WorkspaceKey: workspaceKey(id)}
+	defer func() {
+		if route.CallID != "" {
+			route.TreeID = ""
+			if err := c.routing.Save(c.cutoff, route); err != nil {
+				resultErr = commandError(errStorage, err)
+			}
+		}
+	}()
 	if fresh {
 		var roots []rootChoice
 		if wf != nil {
@@ -186,7 +198,7 @@ func (c *Core) startTurnWithSteers(params localipc.StartTurnParams, wf *workflow
 			if !workspaceMatches(path, info, id) {
 				return noRun, workspaceChanged(path)
 			}
-			choice, err = c.routeStar(roots, params, media.ref)
+			choice, err = c.routeStar(roots, params, media.first(), &route)
 			if err != nil {
 				return noRun, err
 			}
@@ -379,7 +391,7 @@ func (c *Core) startTurnWithSteers(params localipc.StartTurnParams, wf *workflow
 			return noRun, selectionFailure(err)
 		}
 		if wf == nil {
-			if err := media.prepareResume(c, id, state, choice, params); err != nil {
+			if err := media.prepareResume(c, id, state, choice, params, w); err != nil {
 				return noRun, err
 			}
 		}
@@ -480,7 +492,7 @@ func (c *Core) startTurnWithSteers(params localipc.StartTurnParams, wf *workflow
 	if !adapter.validRef(selection.BackendRef) {
 		return noRun, c.driverFailure(errors.New("driver returned an invalid backend reference"))
 	}
-	if wf == nil && media.ref != nil && media.ref.IsVideo() {
+	if wf == nil && slices.ContainsFunc(media.refs, providerapi.MediaRef.IsVideo) {
 		binding.Drawing.Active = false
 	}
 	started := startRecord{
@@ -488,8 +500,12 @@ func (c *Core) startTurnWithSteers(params localipc.StartTurnParams, wf *workflow
 		PromptLanguage: r.promptLanguage,
 		Selection:      selectionRecord(selection), Profile: profile, Handoff: handoff, Rules: &rules, Limits: &limits, Budget: &budget, SchedulerVersion: schedulerVersion,
 		WorktreeVersion: worktreeVersion, InteractionVersion: interactionVersion, ACPProfile: acpProfile,
-		InputVersion: inputVersion, Input: input, Media: media.ref, OfficialScope: scope, Binding: binding,
+		InputVersion: inputVersion, Input: input, OfficialScope: scope, Binding: binding,
 		CandidateCount: candidates.count(),
+	}
+	if route.CallID != "" {
+		route.TreeID = treeID
+		started.Route = new(route)
 	}
 	r.progress = wf == nil && profile == (profileRecord{}) && (selection.Driver == driver.NativeID || selection.Driver == codex.ID)
 	if r.progress && selection.Driver == codex.ID && (fresh || handoff != nil && handoff.Action != "resume") {
@@ -514,12 +530,8 @@ func (c *Core) startTurnWithSteers(params localipc.StartTurnParams, wf *workflow
 			}
 		}
 	}
-	if media.claim != nil {
-		ref, err := media.claim.Publish(treeID)
-		if err != nil {
-			return noRun, mediaError(err)
-		}
-		started.Media = &ref
+	if err := media.publish(treeID, &started); err != nil {
+		return noRun, err
 	}
 	if !c.beginActivity() {
 		return noRun, errClosing
@@ -538,10 +550,10 @@ func (c *Core) startTurnWithSteers(params localipc.StartTurnParams, wf *workflow
 	preserve, err := c.commitTreeRecord(appendCtx, t, runStarted, started, func(event session.TreeEvent) (session.TreeEvent, error) {
 		return c.confirmTreeEvent(closeCtx, t, event)
 	})
-	if preserve && media.claim != nil {
-		media.claim.Seal()
-		media.claim = nil
+	if preserve {
+		route.CallID = ""
 	}
+	media.finish(preserve)
 	if err != nil {
 		c.endActivity()
 		if err == context.Canceled {
@@ -560,8 +572,13 @@ func (c *Core) startTurnWithSteers(params localipc.StartTurnParams, wf *workflow
 		r.profileAccess = wf.access
 	}
 	if wf == nil {
-		r.rootInputMedia = started.Media
-		r.rootMedia = t.state.rootMedia(selection)
+		r.rootInputMedia = media.refs
+		if candidates != nil && len(media.refs) != 0 {
+			r.rootInputBytes = imageInputBytes(snapshot, params.Input, true)
+		}
+		if selection.Driver == driver.NativeID {
+			r.rootMedia = append(slices.Clip(media.replay), media.refs...)
+		}
 	}
 	r.configureSteering(started)
 	accepted = true

@@ -30,13 +30,17 @@ func (c *Core) beginInspection(ctx context.Context, providerID string, timeoutMS
 
 // Discovery shares the product's setup slot and, when saved, its provider slot.
 func (c *Core) beginScopedInspection(ctx context.Context, slot, providerID string, timeoutMS int) (*inspection, error) {
+	return c.beginBoundedInspection(ctx, slot, providerID, timeoutMS, 5000, 10000)
+}
+
+func (c *Core) beginBoundedInspection(ctx context.Context, slot, providerID string, timeoutMS, defaultMS, limitMS int) (*inspection, error) {
 	if c.ephemeral {
 		return nil, localipc.CommandError("unsupported_command")
 	}
 	if timeoutMS == 0 {
-		timeoutMS = 5000
+		timeoutMS = defaultMS
 	}
-	if timeoutMS < 1 || timeoutMS > 10000 {
+	if timeoutMS < 1 || timeoutMS > limitMS {
 		return nil, localipc.CommandError("protocol_error")
 	}
 	deadline := time.Now().Add(time.Duration(timeoutMS) * time.Millisecond)
@@ -120,10 +124,10 @@ func (i *inspection) readTarget(expectedRevision string,
 	if stopped := i.interrupted(); stopped != nil {
 		return providerconfig.InspectionTarget{}, "", stopped
 	}
-	switch err {
-	case nil, providerconfig.ErrCredentialUnavailable, providerconfig.ErrInvalid:
+	switch {
+	case err == nil, errors.Is(err, providerconfig.ErrCredentialUnavailable), errors.Is(err, providerconfig.ErrInvalid):
 		return target, revision, err
-	case driver.UnknownProvider:
+	case errors.Is(err, driver.UnknownProvider):
 		return providerconfig.InspectionTarget{}, "", localipc.CommandError(driver.UnknownProvider)
 	default:
 		return providerconfig.InspectionTarget{}, "", configFailure(err)

@@ -56,11 +56,15 @@ func (c *Core) ProfilePreflight(ctx context.Context, params localipc.ProfilePref
 		return result, err
 	}
 	if params.Parent == nil {
-		snapshot, basis = c.preflightSnapshot()
+		snapshot, basis, err = c.preflightInputs()
 	}
 	result = localipc.ProfilePreflightResult{Ref: params.Ref, Basis: basis, PermissionCeiling: p.Permissions()}
 	if snapshot == nil {
 		result.State, result.Reason = "blocked", "config_error"
+		result.Failure = knownFailure(err)
+		if result.Failure == nil {
+			result.Failure = knownFailure(localipc.CommandError("config_error"))
+		}
 		return result, nil
 	}
 
@@ -105,9 +109,10 @@ func (c *Core) ProfilePreflight(ctx context.Context, params localipc.ProfilePref
 			errors.As(selectionFailure(err), &code)
 		}
 		if code == "engine_error" || code == "unsupported_command" {
-			return localipc.ProfilePreflightResult{}, code
+			return localipc.ProfilePreflightResult{}, publicFailure(code, err)
 		}
 		result.State, result.Reason = "blocked", string(code)
+		result.Failure = knownFailure(err)
 	} else if selected.Driver != "" {
 		selected.BackendRef = ""
 		result.Selection = new(handoffSelection(selected))
@@ -118,19 +123,24 @@ func (c *Core) ProfilePreflight(ctx context.Context, params localipc.ProfilePref
 // The first successful execution still chooses the configuration and slot
 // limit. A prospective read owns only its local copy of the inputs.
 func (c *Core) preflightSnapshot() (*providerconfig.Snapshot, string) {
+	snapshot, basis, _ := c.preflightInputs()
+	return snapshot, basis
+}
+
+func (c *Core) preflightInputs() (*providerconfig.Snapshot, string, error) {
 	c.configMu.Lock()
 	defer c.configMu.Unlock()
 	in, err := c.readConfigInputs()
 	if err != nil {
-		return nil, "prospective"
+		return nil, "prospective", err
 	}
 	if c.runtimeRevision == in.Revision(c.configKey[:]) && in.ReferencesCurrent(c.snapshot) {
-		return c.snapshot, "running"
+		return c.snapshot, "running", nil
 	}
 	// Terminal workflow decisions verify existing bindings. New profile
 	// admissions independently require the current compact slot.
-	snapshot, _ := in.ResumeSnapshot()
-	return snapshot, "prospective"
+	snapshot, err := in.ResumeSnapshot()
+	return snapshot, "prospective", err
 }
 
 // The tree lock pins both the committed ancestry and the caller's checkout.
@@ -205,8 +215,8 @@ func (c *Core) preflightPlanetCandidate(ctx context.Context, snapshot *providerc
 // Reject what is already known without inventing a parent model or granting
 // any effects. Only prepareChild may produce an actual child selection.
 func (c *Core) checkUnparentedProfile(ctx context.Context, snapshot *providerconfig.Snapshot, workspace string, p agentprofile.ProfileV1, parentModel string, node *workflow.Node) (*profileCandidate, error) {
-	if snapshot.CompactCredentialsMissing() {
-		return nil, localipc.CommandError("config_error")
+	if err := compactCredentialFailure(snapshot); err != nil {
+		return nil, err
 	}
 	var override string
 	if node == nil {

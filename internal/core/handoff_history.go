@@ -42,8 +42,8 @@ func (h *handoffHistory) start(row startRecord) {
 	copy(h.recent[1:], h.recent[:])
 	h.recent[0] = handoffTurn{input: in}
 	h.count++
-	if row.Media != nil {
-		if row.Media.IsVideo() {
+	for _, ref := range row.inputMedia() {
+		if ref.IsVideo() {
 			h.video = true
 		} else {
 			h.image = true

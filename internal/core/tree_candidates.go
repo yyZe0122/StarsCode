@@ -124,7 +124,7 @@ func (p *profileCandidate) validateAdmission(required bool, selected driver.Sele
 func (p *profileCandidate) validateSteps(rejectedThrough int, child, exhausted bool) error {
 	seen := make(map[agentprofile.Binding]bool)
 	for i, step := range p.Steps {
-		if !step.valid() || child && !publishedV2DriverRules[step.Driver].canBeChild ||
+		if !step.valid() || child && (step.Driver == v2ACPDriver || !publishedV2DriverRules[step.Driver].canBeChild) ||
 			(step.DuplicateOf != 0) != (step.Reason == "duplicate") {
 			return driver.BindingMismatch
 		}

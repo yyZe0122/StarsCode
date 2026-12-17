@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/yyZe0122/starscode/v2/internal/diagnostics"
@@ -9,6 +10,7 @@ import (
 	"github.com/yyZe0122/starscode/v2/internal/platform/agentenv"
 	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
 	"github.com/yyZe0122/starscode/v2/internal/providers"
+	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
 func (c *Core) ProviderProbe(ctx context.Context, p localipc.ProviderProbeParams) (result localipc.ProviderProbeResult, err error) {
@@ -36,17 +38,18 @@ func (c *Core) ProviderProbe(ctx context.Context, p localipc.ProviderProbeParams
 	case err != nil:
 		failure := i.providerFailure(err)
 		// A failed read without a revision cannot describe a saved instance.
-		code, _ := failure.(localipc.CommandError)
+		code, _ := errors.AsType[localipc.CommandError](failure)
 		if revision == "" || (code != "config_invalid" && code != "credential_unavailable") {
 			return result, failure
 		}
+		report.Config.Failure = localipc.CommandFailure(code, failure)
 		report.Config.State, report.Config.Reason = "failed", string(code)
 	case target.Official != nil:
 		probe, err := agentenv.ProbeExecutable(i.ctx, *target.Official, c.configDir, c.inspectionWorkspaces())
 		if err != nil {
 			return result, i.providerFailure(err)
 		}
-		report.Executable = localipc.ProbeObservation{State: probe.State, Reason: probe.Reason}
+		report.Executable = localipc.ProbeObservation{State: probe.State, Reason: probe.Reason, Failure: executableFailure(probe.Reason)}
 		if probe.State != "unsupported" {
 			report.Executable.CheckedAt = new(providerCheckedAt())
 		}
@@ -57,8 +60,8 @@ func (c *Core) ProviderProbe(ctx context.Context, p localipc.ProviderProbeParams
 			return result, i.providerFailure(err)
 		}
 		at := providerCheckedAt()
-		report.Network = localipc.ProbeObservation{State: probe.Network.State, Reason: probe.Network.Reason, CheckedAt: &at}
-		report.Auth = localipc.ProbeObservation{State: probe.Auth.State, Reason: probe.Auth.Reason}
+		report.Network = localipc.ProbeObservation{State: probe.Network.State, Failure: probe.Network.Failure, Reason: probe.Network.Reason, CheckedAt: &at}
+		report.Auth = localipc.ProbeObservation{State: probe.Auth.State, Failure: probe.Auth.Failure, Reason: probe.Auth.Reason}
 		// Only a response from the target can be assessed for authentication.
 		if probe.Network.State == "ok" {
 			report.Auth.CheckedAt = new(at)
@@ -68,6 +71,12 @@ func (c *Core) ProviderProbe(ctx context.Context, p localipc.ProviderProbeParams
 		}
 	}
 	diag.result = probeDiagnostic(report)
+	for _, obs := range []localipc.ProbeObservation{report.Config, report.Executable, report.Network, report.Auth} {
+		if obs.Failure != nil {
+			diag.failure = obs.Failure
+			break
+		}
+	}
 	report.InspectionSource = i.providerSource(revision)
 	result.ProviderProbe = report
 	return result, nil
@@ -91,7 +100,7 @@ func (c *Core) ProviderModelsDiscover(ctx context.Context, p localipc.ProviderMo
 		return result, err
 	}
 	result.ProviderModelsDiscover = localipc.ProviderModelsDiscoverReport{
-		InspectionSource: i.providerSource(revision), State: models.State, IDs: models.IDs,
+		InspectionSource: i.providerSource(revision), State: models.State, IDs: models.IDs, Failure: models.Failure,
 	}
 	return result, nil
 }
@@ -113,7 +122,7 @@ func (c *Core) PresetModelsDiscover(ctx context.Context, p localipc.PresetModels
 		return result, err
 	}
 	result.PresetModelsDiscover = localipc.PresetModelsDiscoverReport{
-		PresetID: p.PresetID, CheckedAt: providerCheckedAt(), State: models.State, IDs: models.IDs,
+		PresetID: p.PresetID, CheckedAt: providerCheckedAt(), State: models.State, IDs: models.IDs, Failure: models.Failure,
 	}
 	return result, nil
 }
@@ -132,7 +141,7 @@ func (i *inspection) discoverModels(target *providerconfig.Resolved, diag *inspe
 	}
 	diag.result, diag.count = diagnostics.OK, new(int64(len(models.IDs)))
 	if models.State == "unsupported" {
-		diag.result = "unsupported"
+		diag.result, diag.failure = "unsupported", models.Failure
 	}
 	return models, nil
 }
@@ -145,19 +154,34 @@ func (i *inspection) providerSource(revision string) localipc.InspectionSource {
 
 func (i *inspection) providerFailure(err error) error {
 	if stopped := i.interrupted(); stopped != nil {
+		if stopped == localipc.CommandError("deadline_exceeded") {
+			return publicFailure("deadline_exceeded", err)
+		}
 		return stopped
 	}
-	switch err {
-	case providerconfig.ErrInvalid:
-		return localipc.CommandError("config_invalid")
-	case providerconfig.ErrCredentialUnavailable:
-		return localipc.CommandError("credential_unavailable")
+	switch {
+	case errors.Is(err, providerconfig.ErrInvalid):
+		return publicFailure("config_invalid", err)
+	case errors.Is(err, providerconfig.ErrCredentialUnavailable):
+		return publicFailure("credential_unavailable", err)
 	}
-	switch code := err.(type) {
-	case localipc.CommandError:
-		return code
-	case providers.ModelListError:
-		return localipc.CommandError(code)
+	if code, ok := errors.AsType[localipc.CommandError](err); ok {
+		return publicFailure(code, err)
 	}
-	return localipc.CommandError("command_failed")
+	if code, ok := errors.AsType[providers.ModelListError](err); ok {
+		return publicFailure(localipc.CommandError(code), err)
+	}
+	return publicFailure("command_failed", err)
+}
+
+func executableFailure(reason string) *providerapi.Failure {
+	switch reason {
+	case "executable_missing", "executable_unsafe":
+		return providerapi.NewFailure(reason)
+	case "sha256_mismatch":
+		return providerapi.OfficialFailure("agentenv", "digest_mismatch")
+	case "executable_unknown", "version_unknown", "sha256_unknown":
+		return providerapi.NewFailure("verification_unknown")
+	}
+	return nil
 }

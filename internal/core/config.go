@@ -8,6 +8,7 @@ import (
 	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
 	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
+	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
 // Never attach paths, parsed values or system errors to management receipts.
@@ -18,7 +19,7 @@ func configFailure(err error) error {
 	for _, code := range []error{providerconfig.ErrConflict, providerconfig.ErrUnsafe, providerconfig.ErrExists,
 		providerconfig.ErrInvalid, providerconfig.ErrInUse, providerconfig.ErrCredential, providerconfig.ErrShared} {
 		if errors.Is(err, code) {
-			return localipc.CommandError(code.Error())
+			return publicFailure(localipc.CommandError(code.Error()), err)
 		}
 	}
 	return localipc.CommandError("config_io_error")
@@ -54,13 +55,13 @@ func (c *Core) recordConfig(op diagnostics.Operation, err error, id diagnostics.
 		return
 	}
 	result := diagnostics.Failed
-	code, _ := err.(localipc.CommandError)
+	code, _ := errors.AsType[localipc.CommandError](err)
 	switch code {
 	case "config_invalid", "config_unsafe", "config_io_error", "config_conflict", "receipt_too_large",
 		"config_exists", "config_in_use", "credential_invalid", "credential_in_use", errClosing:
 		result = diagnostics.Result(code)
 	}
-	c.recordDiagnostic(diagnostics.Warn, op, result, diagnostics.Fields{})
+	c.recordDiagnostic(diagnostics.Warn, op, result, diagnostics.Fields{Failure: knownFailure(err)})
 }
 
 func (c *Core) ConfigGet(p localipc.ConfigGetParams) (result localipc.ConfigGetResult, err error) {
@@ -68,6 +69,10 @@ func (c *Core) ConfigGet(p localipc.ConfigGetParams) (result localipc.ConfigGetR
 		var id diagnostics.ProviderID
 		if provider := result.Config.Provider; provider != nil && result.Config.State == "editable" {
 			id = c.hashProvider(provider.ID)
+		}
+		if f := result.Config.Failure; f != nil {
+			c.recordDiagnostic(diagnostics.Warn, diagnostics.ConfigGet, diagnostics.Failed, diagnostics.Fields{Failure: f})
+			return
 		}
 		c.recordConfig(diagnostics.ConfigGet, err, id)
 	}()
@@ -113,6 +118,9 @@ func (c *Core) saveConfig(expected string, init bool, edit func(providerconfig.I
 	if c.life.Err() != nil {
 		return result, errClosing
 	}
+	if c.installing != "" {
+		return result, providerapi.WithFailure(localipc.CommandError("config_in_use"), providerapi.NewFailure("installation_busy"))
+	}
 	in, err := c.readConfigInputs()
 	if err != nil {
 		return result, configFailure(err)
@@ -127,6 +135,7 @@ func (c *Core) saveConfig(expected string, init bool, edit func(providerconfig.I
 	if err != nil {
 		return result, configFailure(err)
 	}
+	c.invalidateQuotasLocked()
 	result.ConfigWrite = c.configReceipt(next)
 	if c.snapshot != nil && c.runtimeRevision != result.ConfigWrite.SavedRevision {
 		c.publishSnapshotLocked(nil, "")

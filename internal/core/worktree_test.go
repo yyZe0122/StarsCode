@@ -694,7 +694,19 @@ func TestWorktreeAdmissionRejectsInvalidSourcesAndRoots(t *testing.T) {
 			awaitTurn(t, l, run, completed)
 			store := nativeV2Store(t, config)
 			result := worktreeResults(t, store, run.TreeID)["isolate"]
-			if !strings.Contains(result, string(test.code)) || !strings.Contains(result, test.message) {
+			path, _, id, err := resolveWorkspace(test.source)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = c.pinWorktree(t.Context(), &turn{tree: &turnTree{id: run.TreeID}, workspace: path, workspaceID: id}, "isolate")
+			if !errors.Is(err, test.code) || !strings.Contains(err.Error(), test.message) {
+				t.Fatalf("worktree cause = %v", err)
+			}
+			want := "tool_failed"
+			if test.code == errWorktreeRepository {
+				want = "not_found"
+			}
+			if body := worktreeResultBody(t, result); len(body) != 1 || body["error"] != want {
 				t.Errorf("admission result = %s", result)
 			}
 			admissions, allocations := worktreeRows(t, log, run.TreeID)
@@ -863,7 +875,22 @@ func TestWorktreeResumeRetainsResultsAndRejectsRebinding(t *testing.T) {
 		run := worktreeStart(t, c, repo, input, tree)
 		awaitTurn(t, l, run, completed)
 		result := worktreeResults(t, store, run.TreeID)[input]
-		if !strings.Contains(result, want) {
+		if input == "retry" && tree != nil {
+			view := c.tree(first.TreeID)
+			view.mu.Lock()
+			n := view.state.nodes[original.TaskID]
+			view.mu.Unlock()
+			c.releaseTree(view)
+			_, err := c.verifyRetainedWorktree(t.Context(), n)
+			if !errors.Is(err, errWorktreeLost) || !strings.Contains(err.Error(), want) {
+				t.Errorf("retained checkout cause = %v, want %q", err, want)
+			}
+			want = "tool_failed"
+			if errors.Is(err, os.ErrNotExist) {
+				want = "not_found"
+			}
+		}
+		if worktreeResultBody(t, result)["error"] != want {
 			t.Errorf("retry [%s] = %s; want %q", input, result, want)
 		}
 	}

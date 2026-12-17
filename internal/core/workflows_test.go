@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"testing"
 
@@ -12,6 +13,7 @@ import (
 	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
 	"github.com/yyZe0122/starscode/v2/internal/workflow"
+	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
 func workflowForCore(t *testing.T, config string, profiles ...agentprofile.ProfileV1) localipc.WorkflowSaveParams {
@@ -135,8 +137,8 @@ func TestWorkflowEphemeralCeiling(t *testing.T) {
 	}
 	q := localipc.WorkflowPreflightParams{Workspace: dir, Ref: workflow.Ref{Scope: p.Scope, WorkflowID: p.WorkflowID, Revision: page.Workflows[0].Revision}}
 	got := resultWire[localipc.WorkflowPreflightResult](t, callWire(t, peer, "check", localipc.WorkflowPreflight, q), "check")
-	if len(got.Nodes) != 3 || got.Nodes[1] != (localipc.WorkflowNodePreflight{NodeID: "planet", Driver: "native", State: "blocked", Reason: "parent_delegation_blocked"}) ||
-		got.Nodes[2] != (localipc.WorkflowNodePreflight{NodeID: "star", Driver: "native", State: "blocked", Reason: "star_task_missing"}) {
+	if len(got.Nodes) != 3 || !reflect.DeepEqual(got.Nodes[1], localipc.WorkflowNodePreflight{NodeID: "planet", Driver: "native", State: "blocked", Reason: "parent_delegation_blocked", Failure: providerapi.NewFailure("admission_denied")}) ||
+		!reflect.DeepEqual(got.Nodes[2], localipc.WorkflowNodePreflight{NodeID: "star", Driver: "native", State: "blocked", Reason: "star_task_missing", Failure: providerapi.NewFailure("admission_denied")}) {
 		t.Fatalf("delegation exceeded root permission ceiling: %+v", got)
 	}
 	_, err = c.WorkflowSave(t.Context(), p)

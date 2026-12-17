@@ -282,6 +282,7 @@ func (c *Core) projectTaskHistory(ctx context.Context, q *taskHistoryQuery, row 
 		if q.TaskID != q.TreeID {
 			return r, false, nil
 		}
+		r.Failure = v.Failure
 		r.RunID, r.State = v.RunID, v.State
 		r.AdmissionSeq, err = q.start(ctx, v.RunID, q.TreeID, row.Seq)
 	case taskAdmissionRecord:
@@ -304,6 +305,7 @@ func (c *Core) projectTaskHistory(ctx context.Context, q *taskHistoryQuery, row 
 		if v.TaskID != q.TaskID {
 			return r, false, nil
 		}
+		r.Failure = v.Failure
 		r.RunID, r.AdmissionSeq, r.State, r.Reason = v.RunID, v.Seq, v.State, v.Reason
 	case taskCancelRecord:
 		if v.TaskID != q.TaskID {
@@ -322,6 +324,7 @@ func (c *Core) projectTaskHistory(ctx context.Context, q *taskHistoryQuery, row 
 				return r, false, nil
 			}
 			if e.Type == "task_end" {
+				r.Failure = v.Failure
 				r.State = taskEndState(e)
 			}
 		default:

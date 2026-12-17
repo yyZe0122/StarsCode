@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"strings"
 
 	"github.com/yyZe0122/starscode/v2/internal/agentprofile"
 	"github.com/yyZe0122/starscode/v2/internal/driver"
@@ -165,6 +164,9 @@ func (base rootCandidate) requested(params localipc.StartTurnParams, handoff boo
 }
 
 func (base rootCandidate) checkRef(snapshot *providerconfig.Snapshot, selected driver.Selection, adapter driverAdapter, provider *string) error {
+	if _, err := snapshot.ModelDriver(selected.Model); errors.Is(err, providerconfig.ErrInstanceDisabled) {
+		return selectionFailure(err)
+	}
 	if !snapshot.HasRole(selected.Role) {
 		return selectionFailure(driver.UnknownRole)
 	}
@@ -191,7 +193,8 @@ func (c *Core) checkRootModel(snapshot *providerconfig.Snapshot, params localipc
 	// An explicit selection gets the same model-specific diagnostics even
 	// when it names the default. Implicit defaults remain a config error.
 	if selected.Model == "" || (selected.Model == snapshot.Main && params.Model == nil) {
-		return localipc.CommandError("config_error")
+		_, problem := snapshot.Resolve(snapshot.Main)
+		return publicFailure("config_error", problem)
 	}
 	adapter, known := c.drivers.lookup(selected.Driver)
 	if !known {
@@ -211,12 +214,12 @@ func checkLocalModel(snapshot *providerconfig.Snapshot, selected driver.Selectio
 	if selected.Driver == driver.NativeID {
 		if _, err := snapshot.Resolve(selected.Model); err != nil {
 			if code, ok := errors.AsType[driver.SelectionError](err); ok {
-				return localipc.CommandError(code)
+				return publicFailure(localipc.CommandError(code), err)
 			}
-			return localipc.CommandError("config_error")
+			return publicFailure("config_error", err)
 		}
 	} else if _, err := snapshot.OfficialInstance(selected.Driver, provider); err != nil {
-		return localipc.CommandError("config_error")
+		return publicFailure("config_error", err)
 	}
 	return nil
 }
@@ -239,7 +242,7 @@ func (c *Core) admitRoot(snapshot *providerconfig.Snapshot, params localipc.Star
 		if base.star != nil {
 			return rootChoice{}, selectionFailure(driver.PermissionUnsupported)
 		}
-		if params.Attachments != nil {
+		if params.HasAttachments() && !adapter.caps.ImageInput {
 			return rootChoice{}, selectionFailure(driver.ModalityUnsupported)
 		}
 	}
@@ -251,6 +254,9 @@ func (c *Core) admitRoot(snapshot *providerconfig.Snapshot, params localipc.Star
 	}
 	if err := base.checkRef(snapshot, selected, adapter, params.Provider); err != nil {
 		return rootChoice{}, err
+	}
+	if err := adapter.restrictACP(snapshot, selected.Model); err != nil {
+		return rootChoice{}, selectionFailure(err)
 	}
 	if params.Effort != nil {
 		if base.template != nil || base.star != nil {
@@ -265,7 +271,7 @@ func (c *Core) admitRoot(snapshot *providerconfig.Snapshot, params localipc.Star
 		limits.MaxDepth, limits.MaxTreeNodes = snapshot.Chat.TaskLimits()
 	}
 	requested := providerconfig.EffectPermissions(snapshot.Chat, snapshot.MCP)
-	if limits.MaxDepth == 0 || !adapter.caps.HostTasks {
+	if limits.MaxDepth == 0 || !adapter.caps.HostTasks || selected.Driver == providerconfig.ACPDriver && limits.MaxTreeNodes <= 1 {
 		requested &^= driver.Task
 	}
 	if resuming && adapter.kind == officialDriver && previous.Permission&driver.Task == 0 {
@@ -309,7 +315,7 @@ func (c *Core) admitRoot(snapshot *providerconfig.Snapshot, params localipc.Star
 		if base.template != nil || base.star != nil {
 			return rootChoice{}, selectionFailure(driver.PermissionUnsupported)
 		}
-		if params.Attachments != nil {
+		if params.HasAttachments() && !adapter.caps.ImageInput {
 			return rootChoice{}, selectionFailure(driver.ModalityUnsupported)
 		}
 	}
@@ -355,7 +361,7 @@ func (c *Core) admitRoot(snapshot *providerconfig.Snapshot, params localipc.Star
 		err = c.checkWorkflowMedia(snapshot, selected, base.template, *base.star)
 	} else {
 		input := agentprofile.Text
-		if params.Attachments != nil {
+		if params.HasAttachments() {
 			// Only the owner of the staged reference can supply its modality.
 			// Admission rechecks it together with the pending Native replay.
 			input = ""
@@ -435,6 +441,12 @@ func launchFailureCode(err error) localipc.CommandError {
 }
 
 func selectionFailure(err error) error {
+	if errors.Is(err, providerconfig.ErrInstanceDisabled) {
+		return publicFailure("config_error", err)
+	}
+	if _, ok := errors.AsType[localipc.CommandError](err); ok && knownFailure(err) != nil {
+		return err
+	}
 	if code, ok := err.(localipc.CommandError); ok {
 		return code
 	}
@@ -443,19 +455,7 @@ func selectionFailure(err error) error {
 	}
 	var code driver.SelectionError
 	if errors.As(err, &code) {
-		failure := commandError(localipc.CommandError(code), err)
-		if code == driver.RulesError {
-			return rulesCommandError{failure, strings.TrimPrefix(err.Error(), string(code)+": ")}
-		}
-		return failure
+		return commandError(localipc.CommandError(code), err)
 	}
 	return commandError("engine_error", err)
 }
-
-type rulesCommandError struct {
-	error
-	detail string
-}
-
-func (e rulesCommandError) Unwrap() error         { return e.error }
-func (e rulesCommandError) CommandDetail() string { return e.detail }

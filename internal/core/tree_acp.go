@@ -17,8 +17,17 @@ type acpProfileRecord struct {
 	Version string `json:"version"`
 }
 
-func (p acpProfileRecord) localCommand() bool {
-	return p == (acpProfileRecord{Name: v2LocalCommand, Version: "1"})
+var v2LocalACP = acpProfileRecord{Name: v2LocalCommand, Version: "1"}
+
+func (p acpProfileRecord) localCommand() bool { return p == v2LocalACP }
+
+// Only an ordinary local command can participate in host task dispatch.
+// Its binding includes the profile and verified local scope, even on a child.
+func localACPBinding(selected driver.Selection, scope officialScope, b sessionBinding) bool {
+	_, model, _ := driver.SplitModelRef(selected.Model)
+	identity := bindingHash(v2ACPDriver, selected.Provider, v2LocalCommand, "local", model, string(scope))
+	return scope != "" && b.Identity == identity && b.AuthFields == "" && b.PermissionMode == "" &&
+		b.HostTools.TaskRegistered == (selected.Permission&driver.Task != 0)
 }
 
 func (p *acpProfileRecord) UnmarshalJSON(raw []byte) error {
@@ -37,14 +46,13 @@ func (s *treeState) checkACPProfile(row startRecord, rule v2DriverRule) error {
 		return errors.New("missing committed ACP profile")
 	}
 	if p.localCommand() {
-		_, model, _ := driver.SplitModelRef(row.Selection.Model)
-		identity := bindingHash(v2ACPDriver, row.Selection.Provider, p.Name, "local", model, string(row.OfficialScope))
-		if row.OfficialScope == "" || row.Binding.Identity != identity || row.Binding.AuthFields != "" || row.Binding.PermissionMode != "" ||
-			row.Profile != (profileRecord{}) || row.Media != nil || row.hasWorkflowHeader() || row.WorkflowAttempt != nil ||
+		if !localACPBinding(driver.Selection(row.Selection), row.OfficialScope, row.Binding) ||
+			row.Profile != (profileRecord{}) || row.hasWorkflowHeader() || row.WorkflowAttempt != nil ||
 			row.Rules == nil || row.Rules.Bytes != 0 {
 			return errors.New("invalid local-command ACP root")
 		}
-	} else if (*p != (acpProfileRecord{}) && *p != rule.profile) || row.Binding.ACPModeSHA256 != "" || row.Binding.TurnEffort != "" {
+	} else if (*p != (acpProfileRecord{}) && *p != rule.profile) || row.Binding.ACPModeSHA256 != "" || row.Binding.TurnEffort != "" ||
+		row.Selection.Permission&driver.Task != 0 || row.Binding.HostTools != (driver.HostTools{}) {
 		return errors.New("invalid committed ACP profile, version or selectors")
 	}
 	if bound, known := s.rootBackends[identityOf(driver.Selection(row.Selection))]; known && bound.acpProfile != *p {

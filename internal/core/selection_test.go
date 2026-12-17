@@ -243,7 +243,7 @@ func TestExploreRootKeepsFirstPermissionAcrossCoreGenerations(t *testing.T) {
 		last := req.Messages[len(req.Messages)-1]
 		switch {
 		case last.Role == providerapi.RoleTool:
-			if !strings.Contains(last.Content, "task is unavailable under the turn's permissions") {
+			if last.Content != `{"error":"tool_failed"}` {
 				t.Errorf("unexpected task tool result: %s", last.Content)
 			} else {
 				denials.Add(1)
@@ -353,7 +353,12 @@ func TestSelectionRejectionsBeforeSessionOrModelRequest(t *testing.T) {
 	} {
 		tc.p.Workspace, tc.p.Input = dir, "reject me"
 		id := fmt.Sprintf("invalid-%d", i)
-		if got := callWire(t, peer, id, "start_turn", tc.p); got != (localipc.Error{Code: tc.code, RequestID: id}) {
+		got := callWire(t, peer, id, "start_turn", tc.p)
+		if tc.p.Model != nil && *tc.p.Model == "locked/vendor/chat" {
+			if !matchesMissingCredential(got, id) {
+				t.Fatalf("missing credential = %#v", got)
+			}
+		} else if !matchesCommandError(got, id, tc.code) {
 			t.Fatalf("request %d = %#v, want %s", i, got, tc.code)
 		}
 	}

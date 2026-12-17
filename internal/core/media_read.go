@@ -1,11 +1,21 @@
 package core
 
 import (
-	"bytes"
 	"context"
 
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
+	"github.com/yyZe0122/starscode/v2/internal/session"
+	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
+
+func (c *Core) readMediaRange(key, treeID string, ref providerapi.MediaRef, offset, length int) ([]byte, error) {
+	store, ok := c.media.(*session.MediaStore)
+	if !ok {
+		return nil, errStorage
+	}
+	data, err := store.ReadRange(key, treeID, ref, offset, length)
+	return data, mediaError(err)
+}
 
 func (c *Core) MediaRead(ctx context.Context, p localipc.MediaReadParams) (localipc.MediaReadResult, error) {
 	var result localipc.MediaReadResult
@@ -15,7 +25,7 @@ func (c *Core) MediaRead(ctx context.Context, p localipc.MediaReadParams) (local
 			return errMediaNotFound
 		}
 		ref, ok := s.media[p.MediaID]
-		if !ok {
+		if !ok || ref.MediaID != p.MediaID || ref.WorkspaceKey != key || ref.TreeID != p.TreeID {
 			return errMediaNotFound
 		}
 		if !p.VideoInput && ref.IsVideo() {
@@ -24,15 +34,18 @@ func (c *Core) MediaRead(ctx context.Context, p localipc.MediaReadParams) (local
 		if p.Offset < 0 || p.Offset > ref.Bytes || p.Length < 1 || p.Length > localipc.MaxMediaReadBytes {
 			return localipc.CommandError("invalid_offset")
 		}
-		data, err := c.media.Read(key, p.TreeID, ref)
+		end := min(p.Offset+p.Length, ref.Bytes)
+		data, err := c.readMediaRange(key, p.TreeID, ref, p.Offset, end-p.Offset)
 		if err != nil {
-			return mediaError(err)
+			return err
+		}
+		if err := context.Cause(ctx); err != nil {
+			return err
 		}
 		// Keep only the requested bytes in a queued reply, including a non-nil empty EOF.
-		end := min(p.Offset+p.Length, ref.Bytes)
 		result = localipc.MediaReadResult{
 			MediaID: ref.MediaID, MIME: ref.MIME, Bytes: ref.Bytes, SHA256: ref.SHA256,
-			Offset: p.Offset, NextOffset: end, EOF: end == ref.Bytes, Data: bytes.Clone(data[p.Offset:end]),
+			Offset: p.Offset, NextOffset: end, EOF: end == ref.Bytes, Data: data,
 		}
 		return nil
 	})

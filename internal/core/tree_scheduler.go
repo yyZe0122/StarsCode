@@ -7,6 +7,7 @@ import (
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
+	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
 const schedulerVersion = 1
@@ -23,12 +24,13 @@ const (
 )
 
 type taskStateRecord struct {
-	RunID    string  `json:"run_id"`
-	TaskID   string  `json:"task_id"`
-	Seq      int64   `json:"admission_seq"`
-	State    string  `json:"state"`
-	Reason   string  `json:"reason,omitempty"`
-	Children []int64 `json:"children,omitempty"`
+	Failure  *providerapi.Failure `json:"failure,omitempty"`
+	RunID    string               `json:"run_id"`
+	TaskID   string               `json:"task_id"`
+	Seq      int64                `json:"admission_seq"`
+	State    string               `json:"state"`
+	Reason   string               `json:"reason,omitempty"`
+	Children []int64              `json:"children,omitempty"`
 }
 
 type taskCancelRecord struct {

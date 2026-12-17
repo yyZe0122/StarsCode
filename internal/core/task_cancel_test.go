@@ -79,7 +79,7 @@ func TestCancelTaskBranchAndReceipt(t *testing.T) {
 		if branch.ctx.Err() == nil || leaf.ctx.Err() == nil || sibling.ctx.Err() != nil || run.ctx.Err() != nil {
 			t.Fatal("cancellation did not stay within the selected subtree")
 		}
-		if got := callWire(t, peer, "again", localipc.CancelTask, p); got != (localipc.Error{RequestID: "again", Code: "not_found"}) {
+		if got := callWire(t, peer, "again", localipc.CancelTask, p); !matchesCommandError(got, "again", "not_found") {
 			t.Fatalf("already cancelling: %#v", got)
 		}
 		peer.Close()
@@ -105,7 +105,7 @@ func TestCancelTaskBranchAndReceipt(t *testing.T) {
 		if got := callWire(t, retry, id, localipc.CancelTask, p); got != receipt {
 			t.Fatalf("retry lost the acceptance receipt: %#v", got)
 		}
-		if got := callWire(t, retry, "fresh", localipc.CancelTask, p); got != (localipc.Error{RequestID: "fresh", Code: "not_found"}) {
+		if got := callWire(t, retry, "fresh", localipc.CancelTask, p); !matchesCommandError(got, "fresh", "not_found") {
 			t.Fatalf("completed invocation: %#v", got)
 		}
 		requireTaskCancelMarker(t, log, p, cancelSubtree)

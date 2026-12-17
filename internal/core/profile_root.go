@@ -10,6 +10,7 @@ import (
 	"github.com/yyZe0122/starscode/v2/internal/platform/agentenv"
 	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
 	"github.com/yyZe0122/starscode/v2/internal/workflow"
+	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
 func (c *Core) profileRootCandidate(snapshot *providerconfig.Snapshot, workspace string, ref driver.ProfileRef, p agentprofile.ProfileV1, star *workflow.Node, override string) (rootCandidate, error) {
@@ -32,8 +33,14 @@ func profileTargets(snapshot *providerconfig.Snapshot, p agentprofile.ProfileV1,
 		return []string{override}
 	}
 	preferred := profileModel(snapshot, p, parent, "")
+	if _, err := snapshot.ModelDriver(preferred); err == providerconfig.ErrInstanceDisabled {
+		return []string{preferred}
+	}
 	var refs []string
 	for _, model := range snapshot.Models {
+		if _, err := snapshot.ModelDriver(model.ID); err == providerconfig.ErrInstanceDisabled {
+			continue
+		}
 		if strings.ContainsAny(model.ID, "?#") {
 			continue
 		}
@@ -60,6 +67,9 @@ func (c *Core) checkAutomaticTarget(ctx context.Context, snapshot *providerconfi
 		return err
 	}
 	if probe.State != "ok" {
+		if f := executableFailure(probe.Reason); f != nil {
+			return providerapi.WithFailure(driver.ModelUnavailable, f)
+		}
 		return driver.ModelUnavailable
 	}
 	return nil
@@ -78,8 +88,8 @@ func rootOverride(p agentprofile.ProfileV1, params localipc.StartTurnParams, sta
 // Preflight may display the first admissible example. Only startTurn can
 // choose between multiple admitted models, after reserving any upload.
 func (c *Core) profileRoots(ctx context.Context, snapshot *providerconfig.Snapshot, workspace string, ref driver.ProfileRef, p agentprofile.ProfileV1, params localipc.StartTurnParams, star *workflow.Node) ([]rootChoice, *profileCandidate, error) {
-	if snapshot.CompactCredentialsMissing() {
-		return nil, nil, localipc.CommandError("config_error")
+	if err := compactCredentialFailure(snapshot); err != nil {
+		return nil, nil, err
 	}
 	override := rootOverride(p, params, star)
 	var roots []rootChoice

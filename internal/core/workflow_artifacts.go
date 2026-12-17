@@ -118,7 +118,7 @@ func (c *Core) publishWorkflowMediaResult(ctx context.Context, s *treeState, chi
 // Project the host's private reference onto the sole frozen media port.
 // Neither the reference nor its storage key belongs in graph metadata.
 func (s *treeState) workflowMediaOutput(node workflow.Node, ref providerapi.MediaRef) (workflow.Output, error) {
-	if ref.Validate() != nil || ref.TreeID != s.workflow.TreeID || ref.WorkspaceKey != workspaceKey(s.workspaceID) {
+	if ref.Validate() != nil || !ref.IsVideo() && ref.Bytes > providerapi.MaxImageBytes || ref.TreeID != s.workflow.TreeID || ref.WorkspaceKey != workspaceKey(s.workspaceID) {
 		return workflow.Output{}, workflow.ErrInvalid
 	}
 	modality := agentprofile.Image

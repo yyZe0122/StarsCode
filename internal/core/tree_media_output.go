@@ -37,7 +37,7 @@ func (s *treeState) checkFinishMedia(row finishRecord) error {
 	}
 	if ref := row.Media; ref != nil {
 		_, used := s.media[ref.MediaID]
-		if used || !s.rulesReady(root) || ref.Validate() != nil || ref.MIME != "image/webp" ||
+		if used || !s.rulesReady(root) || ref.Validate() != nil || ref.MIME != "image/webp" || ref.Bytes > providerapi.MaxImageBytes ||
 			ref.TreeID != root || ref.WorkspaceKey != workspaceKey(s.workspaceID) {
 			return errors.New("invalid committed root image")
 		}

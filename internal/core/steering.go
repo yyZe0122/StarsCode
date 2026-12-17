@@ -388,7 +388,7 @@ func (c *Core) resumeSteers(p localipc.StartTurnParams, next *steerContinuation)
 
 func (r *turn) configureSteering(start startRecord) {
 	r.steered = start.SteeredFrom != nil
-	if start.WorkflowAttempt == nil && start.Media == nil && start.CandidateCount == 0 &&
+	if start.WorkflowAttempt == nil && !start.hasMedia() && start.CandidateCount == 0 &&
 		(start.Selection.Driver == driver.NativeID || start.Selection.Driver == providerconfig.CodexDriver) {
 		r.steerReady = make(chan struct{}, 1)
 	}

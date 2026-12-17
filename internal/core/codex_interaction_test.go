@@ -205,9 +205,9 @@ func TestCodexConcurrentNotificationsSurviveApproval(t *testing.T) {
 		{Type: "tool_start", Tool: "web"},
 		{Type: "delta", Text: "甲"},
 		{Type: "tool_end", Tool: "web", Text: "completed"},
-		{Type: "usage", Usage: &providerapi.Usage{InputTokens: 7, OutputTokens: 3, TotalTokens: 13, CacheReadTokens: 2, CacheWriteTokens: 1}},
+		{Type: "usage", Usage: &providerapi.Usage{Reported: codexUsageFields, InputTokens: 7, OutputTokens: 3, TotalTokens: 13, CacheReadTokens: 2, CacheWriteTokens: 1}},
 		{Type: "delta", Text: "乙"},
-		{Type: "usage", Usage: &providerapi.Usage{InputTokens: 9, OutputTokens: 3, TotalTokens: 15, CacheReadTokens: 2, CacheWriteTokens: 1}},
+		{Type: "usage", Usage: &providerapi.Usage{Reported: codexUsageFields, InputTokens: 9, OutputTokens: 3, TotalTokens: 15, CacheReadTokens: 2, CacheWriteTokens: 1}},
 	}
 	var live []driver.Event
 	for _, row := range captured {
@@ -244,7 +244,7 @@ func TestCodexMCPApprovalRejectsRepeatForSameItem(t *testing.T) {
 	if err := answerFixture(c, p, "allow"); err != nil {
 		t.Fatal(err)
 	}
-	if finish := f.finish(t, run, failed); !strings.Contains(finish.Error, "repeated an interaction callback") {
+	if finish := f.finish(t, run, failed); !matchesOfficialFinish(finish, "codex", "turn_failed") {
 		t.Fatalf("wrong terminal reason for repeated MCP approval: %+v", finish)
 	}
 	replies := codexReplies(t, f)
@@ -394,7 +394,7 @@ func TestCodexIPCReconnectAndCompetingDecisions(t *testing.T) {
 	}
 	wrongKind := p
 	wrongKind.Kind = localipc.QuestionKind
-	if got := callWire(t, b, "wrong-kind", localipc.GetInteraction, wrongKind); got != (localipc.Error{RequestID: "wrong-kind", Code: "interaction_not_pending"}) {
+	if got := callWire(t, b, "wrong-kind", localipc.GetInteraction, wrongKind); !matchesCommandError(got, "wrong-kind", "interaction_not_pending") {
 		t.Fatalf("wrong kind reached the pending approval: %+v", got)
 	}
 	a = versionedPeer(t, l, 4, localipc.HumanInteractions)
@@ -410,7 +410,7 @@ func TestCodexIPCReconnectAndCompetingDecisions(t *testing.T) {
 		win, lose, winner, loser, winning, changed = lose, win, loser, winner, changed, winning
 	}
 	resultWire[localipc.Empty](t, win, winner)
-	if lose != (localipc.Error{RequestID: loser, Code: "interaction_not_pending"}) {
+	if !matchesCommandError(lose, loser, "interaction_not_pending") {
 		t.Fatalf("competing decision = %+v", lose)
 	}
 	resultWire[localipc.Empty](t, callWire(t, b, winner, method, winning), winner)

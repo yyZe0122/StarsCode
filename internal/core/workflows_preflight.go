@@ -101,10 +101,17 @@ func (c *Core) WorkflowPreflight(ctx context.Context, params localipc.WorkflowPr
 	if err := w.checkAccess(profileAccess{noCandidates: params.NoProfileCandidates, noAntigravity: true}); err != nil {
 		return result, err
 	}
-	snapshot, basis := c.preflightSnapshot()
+	snapshot, basis, configErr := c.preflightInputs()
 	_, result.Nodes, err = c.workflowRoots(ctx, snapshot, w)
 	if err != nil && result.Nodes == nil {
 		return localipc.WorkflowPreflightResult{}, err
+	}
+	if f := knownFailure(configErr); f != nil {
+		for i := range result.Nodes {
+			if result.Nodes[i].Reason == "config_error" {
+				result.Nodes[i].Failure = f
+			}
+		}
 	}
 	result.Ref, result.Basis = params.Ref, basis
 	return result, c.templateReadError(ctx, nil)
@@ -218,6 +225,7 @@ func (c *Core) workflowNodes(ctx context.Context, snapshot *providerconfig.Snaps
 					return nil, nil, errStorage
 				}
 				row.State, row.Reason = "blocked", string(code)
+				row.Failure = knownFailure(check)
 				if n.Kind == workflow.Planet && delegation != "" && pick != nil {
 					switch driver.SelectionError(code) {
 					case driver.PermissionEscalation, driver.TreeDepthLimit, driver.TreeNodeLimit:
@@ -225,7 +233,7 @@ func (c *Core) workflowNodes(ctx context.Context, snapshot *providerconfig.Snaps
 					}
 				}
 				if failure == nil {
-					failure = code
+					failure = publicFailure(code, check)
 				}
 			}
 			// Node quota is enforced on the first child, not on root

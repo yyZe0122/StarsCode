@@ -56,7 +56,7 @@ func TestNativeScanDiagnostics(t *testing.T) {
 					writeSelectionReply(w, "SENSITIVE-child-answer")
 				case 3:
 					var child map[string]string
-					if !strings.Contains(req.Messages[len(req.Messages)-2].Content, "U+200B") ||
+					if req.Messages[len(req.Messages)-2].Content != `{"error":"tool_failed"}` ||
 						json.Unmarshal([]byte(last.Content), &child) != nil || child["task_id"] == "" || child["result"] != "SENSITIVE-child-answer" {
 						t.Error("expected linked text rejection followed by a successful child")
 						return

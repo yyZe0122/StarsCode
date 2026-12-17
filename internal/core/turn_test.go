@@ -24,6 +24,7 @@ import (
 	"github.com/yyZe0122/starscode/v2/internal/localipc/endpoint"
 	"github.com/yyZe0122/starscode/v2/internal/promptlang"
 	"github.com/yyZe0122/starscode/v2/internal/session"
+	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
 type driverCall struct {
@@ -105,12 +106,12 @@ func TestTurnReceiptLeaseCancelAndLateCallbacks(t *testing.T) {
 		params := localipc.RunParams{TreeID: start.TreeID, RunID: start.RunID}
 		requireStatus(t, c, params, running)
 		resume := localipc.StartTurnParams{Workspace: dir, SessionID: &start.TreeID, Input: "next"}
-		if got := callWire(t, b, "race", "start_turn", resume); got != (localipc.Error{RequestID: "race", Code: "run_busy"}) {
+		if got := callWire(t, b, "race", "start_turn", resume); !matchesCommandError(got, "race", "run_busy") {
 			t.Fatalf("competing start = %#v", got)
 		}
 		wrongWorkspace := resume
 		wrongWorkspace.Workspace = other
-		if got := callWire(t, b, "wrong-work", "start_turn", wrongWorkspace); got != (localipc.Error{RequestID: "wrong-work", Code: "workspace_mismatch"}) {
+		if got := callWire(t, b, "wrong-work", "start_turn", wrongWorkspace); !matchesCommandError(got, "wrong-work", "workspace_mismatch") {
 			t.Fatalf("wrong workspace = %#v", got)
 		}
 		wrong := localipc.RunParams{TreeID: start.TreeID, RunID: session.NewID()}
@@ -124,7 +125,7 @@ func TestTurnReceiptLeaseCancelAndLateCallbacks(t *testing.T) {
 			{"answer_approval", localipc.ApprovalParams{TreeID: start.TreeID}},
 			{"answer_question", localipc.QuestionParams{TreeID: start.TreeID}},
 		} {
-			if got := callWire(t, b, cmd.name, cmd.name, cmd.params); got != (localipc.Error{RequestID: cmd.name, Code: string(errInteractionNotPending)}) {
+			if got := callWire(t, b, cmd.name, cmd.name, cmd.params); !matchesCommandError(got, cmd.name, string(errInteractionNotPending)) {
 				t.Fatalf("%s = %#v", cmd.name, got)
 			}
 		}
@@ -150,7 +151,7 @@ func TestTurnReceiptLeaseCancelAndLateCallbacks(t *testing.T) {
 			t.Fatal(err)
 		}
 		<-committing
-		if got := callWire(t, b, "rival", "start_turn", resume); got != (localipc.Error{RequestID: "rival", Code: "run_busy"}) {
+		if got := callWire(t, b, "rival", "start_turn", resume); !matchesCommandError(got, "rival", "run_busy") {
 			t.Fatalf("contender during durable commit = %#v", got)
 		}
 		if len(calls) != 0 {
@@ -240,8 +241,12 @@ func TestNaturalTerminalCommitWinsConcurrentCancel(t *testing.T) {
 				}
 				rows := readTree(t, log, got.TreeID)
 				var terminal finishRecord
+				want := finishRecord{RunID: got.RunID, State: test.state}
+				if test.state == failed {
+					want.Failure = providerapi.NewFailure("turn_unknown")
+				}
 				if !slices.Equal(eventKinds(rows), []string{runStarted, taskState, runFinished}) ||
-					json.Unmarshal(rows[2].Payload, &terminal) != nil || terminal != (finishRecord{RunID: got.RunID, State: test.state}) {
+					json.Unmarshal(rows[2].Payload, &terminal) != nil || !reflect.DeepEqual(terminal, want) {
 					t.Fatalf("terminal commit = %+v, rows = %+v", terminal, rows)
 				}
 				requireStatus(t, c, params, test.state)

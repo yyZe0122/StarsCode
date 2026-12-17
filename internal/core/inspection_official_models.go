@@ -12,6 +12,7 @@ import (
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
 	"github.com/yyZe0122/starscode/v2/internal/platform/agentenv"
 	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
+	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
 func (c *Core) OfficialModelsDiscover(ctx context.Context, p localipc.OfficialModelsDiscoverParams) (result localipc.OfficialModelsDiscoverResult, err error) {
@@ -50,6 +51,8 @@ func (c *Core) OfficialModelsDiscover(ctx context.Context, p localipc.OfficialMo
 	}
 	if scanErr == nil {
 		i.discoverOfficialModels(instance, workspaces, &report)
+	} else {
+		report.Failure = knownFailure(scanErr)
 	}
 	if err := i.interrupted(); err != nil {
 		return result, err
@@ -64,6 +67,17 @@ func (c *Core) OfficialModelsDiscover(ctx context.Context, p localipc.OfficialMo
 	if report.State == "ok" || report.State == "empty" {
 		diag.result, diag.count = diagnostics.OK, new(int64(len(report.Models)))
 	}
+	if diag.result == diagnostics.Failed && report.Failure == nil {
+		switch report.State {
+		case "missing":
+			report.Failure = providerapi.NewFailure("executable_missing")
+		case "signed_out":
+			report.Failure = providerapi.OfficialFailure(p.Product, "not_authenticated")
+		default:
+			report.Failure = providerapi.OfficialFailure(p.Product, "driver_unknown")
+		}
+	}
+	diag.failure = report.Failure
 	result.OfficialModelsDiscover = report
 	return result, nil
 }
@@ -102,6 +116,7 @@ func (i *inspection) discoverOfficialModels(instance providerconfig.OfficialInst
 		report.State = "missing"
 		return
 	case "unsafe":
+		report.Failure = providerapi.NewFailure("executable_unsafe")
 		report.State = "blocked"
 		return
 	case "verified":
@@ -117,13 +132,19 @@ func (i *inspection) discoverOfficialModels(instance providerconfig.OfficialInst
 		instance = instance.WithExecutable(selected.Executable)
 	}
 	launch, cleanup, err := agentenv.PrepareDiscovery(i.ctx, instance, i.core.configDir, workspaces)
+	report.Failure = knownFailure(err)
 	if err != nil {
 		report.State = "blocked"
 		return
 	}
 	defer cleanup()
-	if !launch.LocalAuth || launch.Path != selected.Executable ||
-		report.Product == providerconfig.CodexDriver && launch.CodexVersion != selected.Version {
+	if report.Product == providerconfig.CodexDriver && launch.CodexVersion != selected.Version ||
+		report.Product == providerconfig.AntigravityDriver && launch.AntigravityVersion != selected.Version {
+		report.Failure = providerapi.OfficialFailure(report.Product, "version_mismatch")
+		report.State = "blocked"
+		return
+	}
+	if !launch.LocalAuth || launch.Path != selected.Executable {
 		report.State = "blocked"
 		return
 	}
@@ -136,6 +157,7 @@ func (i *inspection) discoverOfficialModels(instance providerconfig.OfficialInst
 	}
 	models, login, err := discover(i.ctx, launch)
 	report.Login = login
+	report.Failure = knownFailure(err)
 	switch {
 	case login == "none":
 		report.State = "signed_out"

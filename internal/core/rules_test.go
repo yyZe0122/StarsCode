@@ -123,14 +123,13 @@ func TestCoreStartTurnRulesErrorDetailAcrossIPCVersions(t *testing.T) {
 		if !ok || reply.RequestID != id || reply.Code != "rules_error" || received.Len() > 1<<10 {
 			t.Fatalf("1.%d receipt = %#v (%d bytes)", minor, frame, received.Len())
 		}
-		if hasDetail := bytes.Contains(received.Bytes(), []byte(`"detail":`)); hasDetail != (minor == 2) {
+		if hasDetail := bytes.Contains(received.Bytes(), []byte(`"detail":`)); hasDetail {
 			t.Fatalf("1.%d detail on wire = %t", minor, hasDetail)
 		}
 		return reply
 	}
 	first := exchange(2)
-	if !strings.Contains(first.Detail, "project AGENTS.md: line 1: block end without an open block") ||
-		strings.Contains(first.Detail, workspace) || !strings.Contains(first.Error(), first.Detail) {
+	if !matchesCommandError(first, id, "rules_error") {
 		t.Fatalf("detail = %q", first.Detail)
 	}
 	writeCoreRule(t, workspace, source, "\n"+end)
@@ -139,7 +138,7 @@ func TestCoreStartTurnRulesErrorDetailAcrossIPCVersions(t *testing.T) {
 			t.Fatalf("1.%d reconnect detail = %q", minor, got.Detail)
 		}
 	}
-	if got := exchange(2); got != first {
+	if got := exchange(2); !matchesCommandError(got, id, "rules_error") {
 		t.Fatalf("1.2 reconnect after editing rules: %#v, want %#v", got, first)
 	}
 }

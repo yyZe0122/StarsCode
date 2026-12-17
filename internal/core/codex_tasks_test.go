@@ -378,7 +378,7 @@ func TestCodexHostThirdLevelApprovalSingleConsumption(t *testing.T) {
 	}
 	method, answer := answerParams(p, "allow")
 	resultWire[localipc.Empty](t, callWire(t, b, "approved", method, answer), "approved")
-	if got := callWire(t, b, "again", method, answer); got != (localipc.Error{RequestID: "again", Code: "interaction_not_pending"}) {
+	if got := callWire(t, b, "again", method, answer); !matchesCommandError(got, "again", "interaction_not_pending") {
 		t.Fatalf("approval was consumed twice: %+v", got)
 	}
 	awaitTurn(t, l, run, completed)

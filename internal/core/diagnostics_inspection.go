@@ -1,12 +1,16 @@
 package core
 
 import (
+	"errors"
+
 	"github.com/yyZe0122/starscode/v2/internal/diagnostics"
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
 	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
+	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
 type inspectionDiagnostic struct {
+	failure  *providerapi.Failure
 	provider diagnostics.ProviderID
 	result   diagnostics.Result
 	count    *int64
@@ -15,7 +19,7 @@ type inspectionDiagnostic struct {
 // A credential lookup follows a successful declaration lookup. A revision
 // alone is insufficient: even an undecodable config can have one.
 func (i *inspection) diagnosticProvider(targetErr error) diagnostics.ProviderID {
-	if targetErr == nil || targetErr == providerconfig.ErrCredentialUnavailable {
+	if targetErr == nil || errors.Is(targetErr, providerconfig.ErrCredentialUnavailable) {
 		return i.core.hashProvider(i.providerID)
 	}
 	return diagnostics.ProviderID{}
@@ -28,7 +32,8 @@ func (c *Core) finishInspection(i *inspection, op diagnostics.Operation, d inspe
 		defer i.end()
 	}
 	if err != nil {
-		code, _ := err.(localipc.CommandError)
+		code, _ := errors.AsType[localipc.CommandError](err)
+		d.failure = localipc.CommandFailure(code, err)
 		d.result = inspectionFailure(string(code))
 	}
 	level := diagnostics.Warn
@@ -36,7 +41,7 @@ func (c *Core) finishInspection(i *inspection, op diagnostics.Operation, d inspe
 		level = diagnostics.Info
 	}
 	c.recordDiagnostic(level, op, d.result, diagnostics.Fields{
-		ProviderID: d.provider, Attrs: diagnostics.Attrs{Count: d.count},
+		Failure: d.failure, ProviderID: d.provider, Attrs: diagnostics.Attrs{Count: d.count},
 	})
 }
 

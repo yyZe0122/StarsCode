@@ -183,12 +183,12 @@ func TestCodexHostRejectsMalformedAndUnownedCalls(t *testing.T) {
 					}
 				}
 			case "frame-limit":
-				if len(replies) != 0 || !strings.Contains(finish.Error, "line exceeds") {
+				if len(replies) != 0 || !matchesOfficialFinish(finish, "codex", "protocol_invalid") {
 					t.Fatalf("oversized request was not rejected by the transport: %+v / %+v", finish, replies)
 				}
 			case "duplicate-rpc-queued":
 				if len(replies) != 1 || replies[0].ID != call.ID || !strings.Contains(replies[0].Text, `"code":-32602`) ||
-					!strings.Contains(finish.Error, "repeated a server request ID") ||
+					!matchesOfficialFinish(finish, "codex", "turn_failed") ||
 					countMethod(f.methods(t), "unexpected-task-reply") != 0 {
 					t.Fatalf("duplicate RPC had no single associated error: %+v / %+v", finish, f.trace(t))
 				}
@@ -229,7 +229,7 @@ func TestCodexHostDuplicateRPCDoesNotResendWrittenReply(t *testing.T) {
 	replies := codexReplies(t, f.codexCase)
 	admissions, _ := codexTaskRecords(t, f, run)
 	if len(admissions) != 1 || len(replies) != 1 || replies[0].ID != call.ID || taskReply(t, replies[0])["result"] != "child done" ||
-		!strings.Contains(finish.Error, "repeated a server request ID") || countMethod(f.methods(t), "unexpected-task-reply") != 0 {
+		!matchesOfficialFinish(finish, "codex", "turn_failed") || countMethod(f.methods(t), "unexpected-task-reply") != 0 {
 		t.Fatalf("duplicate RPC resent a complete response: %+v / %+v", finish, f.trace(t))
 	}
 }
@@ -263,7 +263,7 @@ func TestCodexHostDoesNotReplyWhenParentRunningCommitFails(t *testing.T) {
 	c, _ := f.open(t, hook, worktreeTestHooks{})
 	run := f.startOfficial(t, c, "run", nil)
 	finish := f.finish(t, run, failed)
-	if !recoveryFault.Load() || !strings.Contains(finish.Error, "storage_error") || len(codexReplies(t, f.codexCase)) != 0 {
+	if !recoveryFault.Load() || !matchesOfficialFinish(finish, "codex", "turn_failed") || len(codexReplies(t, f.codexCase)) != 0 {
 		t.Fatalf("failed parent recovery got a tool result: %+v / %+v", finish, f.trace(t))
 	}
 	_, output := codexTaskRecords(t, f, run)

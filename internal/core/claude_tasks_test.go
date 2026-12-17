@@ -692,10 +692,10 @@ func TestClaudeTaskActiveWithdrawalCancelsDescendants(t *testing.T) {
 	rootDeadline, _ := root.cleanup.Deadline()
 	childDeadline, _ := child.cleanup.Deadline()
 	var cause driver.Cancellation
-	if !strings.Contains(finish.Error, "withdrew") || finish.BackendInterrupted || len(f.decisions(t)) != 0 ||
+	if !matchesOfficialFinish(finish, "claude", "turn_failed") || finish.BackendInterrupted || len(f.decisions(t)) != 0 ||
 		len(ends) != 1 || ends[0].Event.TaskID != p.TaskID || ends[0].Event.State != driver.TaskCancelled ||
 		len(taskTreeView(t, c, run.TreeID).Pending) != 0 || !errors.As(context.Cause(root.ctx), &cause) ||
-		!rootDeadline.Equal(cause.At.Add(closeGrace)) || !childDeadline.Equal(rootDeadline) {
+		!strings.Contains(cause.Error(), "withdrew") || !rootDeadline.Equal(cause.At.Add(closeGrace)) || !childDeadline.Equal(rootDeadline) {
 		t.Fatalf("active withdrawal diverged from the scheduler cutoff or settlement: %+v / %+v", finish, ends)
 	}
 }
@@ -753,7 +753,7 @@ func TestClaudeTaskSettledBeforeParentSlot(t *testing.T) {
 			if !expire {
 				f.write(t, "fixture-withdraw-settled", "release")
 				finish := finishClaudeCase(t, c, peer, run, failed)
-				if len(f.decisions(t)) != 0 || !strings.Contains(finish.Error, "withdrew") {
+				if len(f.decisions(t)) != 0 || !matchesOfficialFinish(finish, "claude", "turn_failed") {
 					t.Fatalf("withdrawn result reached stdin: %+v / %+v", finish, f.decisions(t))
 				}
 			} else {
@@ -818,11 +818,10 @@ func TestClaudeTaskReplySealsOnWriteWithdrawalOrRestoreFailure(t *testing.T) {
 				t.Fatalf("terminal pipe failure rewrote a finished child or sent a reply: %+v / %+v", finish, ends)
 			}
 			if writing {
-				if len(f.events(t, "write-prefix")) != 1 || !strings.Contains(finish.Error, "withdrew") ||
-					!strings.Contains(finish.Error, "write outcome is unknown") {
+				if len(f.events(t, "write-prefix")) != 1 || !matchesOfficialFinish(finish, "claude", "turn_failed") {
 					t.Fatalf("did not seal a partial response: %+v", finish)
 				}
-			} else if restores.Load() != 2 || !strings.Contains(finish.Error, "storage_error") {
+			} else if restores.Load() != 2 || !matchesOfficialFinish(finish, "claude", "turn_failed") {
 				t.Fatalf("failed running commit did not seal the invocation: %+v", finish)
 			}
 		})

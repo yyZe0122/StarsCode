@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/yyZe0122/starscode/v2/internal/driver"
 
 	"github.com/yyZe0122/starscode/v2/internal/session"
 	"github.com/yyZe0122/starscode/v2/internal/workflow"
@@ -133,6 +134,12 @@ func checkedTreePayload(view treeProjection, typ string, original any, raw json.
 	var expected string
 	var encode bool
 	switch row := record.(type) {
+	case usageBaselineRecord:
+		expected, raw = backendBaseline, json.RawMessage("{}")
+	case modelCallRecord:
+		expected, raw = modelCalled, json.RawMessage("{}")
+	case modelMeasureRecord:
+		expected, raw = modelMeasured, json.RawMessage("{}")
 	case recallRecord:
 		expected, raw = contextRecall, json.RawMessage(`{}`)
 	case receivedRecord:
@@ -154,7 +161,11 @@ func checkedTreePayload(view treeProjection, typ string, original any, raw json.
 		expected = rootRenamed
 		raw = json.RawMessage(`{}`)
 	case startRecord:
-		expected, encode = runStarted, row.PromptLanguage != "" || row.SteeredFrom != nil || row.WorkflowAttempt != nil || row.WorkflowControl != nil || row.WorkflowAmendment != nil || row.Media != nil || row.SeedPortID != "" || row.OutputModality != "" || row.OfficialScope != "" || row.Binding.Identity != "" || row.CandidateCount != 0
+		expected, encode = runStarted, row.PromptLanguage != "" || row.SteeredFrom != nil || row.WorkflowAttempt != nil || row.WorkflowControl != nil || row.WorkflowAmendment != nil || row.hasMedia() || row.SeedPortID != "" || row.OutputModality != "" || row.OfficialScope != "" || row.Binding.Identity != "" || row.CandidateCount != 0
+		if row.Route != nil {
+			encode = true
+			row.Route = nil
+		}
 		row.PromptLanguage = ""
 		row.CandidateCount = 0
 		row.CodexToolsSHA256 = ""
@@ -168,7 +179,7 @@ func checkedTreePayload(view treeProjection, typ string, original any, raw json.
 		row.Binding = sessionBinding{}
 		row.OfficialScope = ""
 		input = row.Input
-		row.Media, row.SeedPortID, row.OutputModality = nil, "", ""
+		row.Media, row.Attachments, row.SeedPortID, row.OutputModality = nil, nil, "", ""
 		row.InputVersion, row.Input = 0, nil
 		row.WorkflowVersion, row.WorkflowRef, row.WorkflowDigest = 0, workflow.Ref{}, ""
 		row.WorkflowGraph, row.WorkflowAttempt, row.WorkflowControl = nil, nil, nil
@@ -200,6 +211,12 @@ func checkedTreePayload(view treeProjection, typ string, original any, raw json.
 		if row.Shared != nil {
 			encode, input, row.Shared = true, row.Shared.Input, nil
 		}
+		if row.Event.Type == "task_end" && row.Event.State != driver.TaskCompleted {
+			encode, row.Event.Text = true, string(row.Event.State)
+		}
+		if row.ReclaimError != "" {
+			encode, row.ReclaimError = true, "reclaim_failed"
+		}
 		if row.CandidateExhausted != nil {
 			encode = true
 			row.CandidateExhausted = nil
@@ -215,6 +232,12 @@ func checkedTreePayload(view treeProjection, typ string, original any, raw json.
 		expected, encode = runFinished, row.NeedsDecision != nil || row.WorkflowResolution != nil || row.Media != nil || row.AgyConversationID != "" || row.CandidateExhausted != nil
 		row.CandidateExhausted = nil
 		row.AgyConversationID = ""
+		if row.ReclaimError != "" {
+			encode, row.ReclaimError = true, "reclaim_failed"
+		}
+		if row.Error != "" && !validHandoffFinishError(row.State, row.Error, false) && row.Error != "workflow_turn_failed" && row.Error != "steered_turn_failed" {
+			encode, row.Error = true, "turn_failed"
+		}
 		row.NeedsDecision, row.WorkflowResolution, row.Media = nil, nil, nil
 		record = row
 	case workflowSeedRecord:

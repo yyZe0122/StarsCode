@@ -237,11 +237,11 @@ func TestProcessDiagnosticsCloseEvidence(t *testing.T) {
 	}
 	drain := &proctree.CleanupError{Process: "SENSITIVE-drain", Result: proctree.Termination{Scope: proctree.Tree, Err: context.DeadlineExceeded}}
 	h.err = errors.Join(stream, drain)
-	if err := c.closeHandle(t.Context(), h, "claude", &finish); err != h.err || finish.ReclaimError != drain.Error() {
+	if err := c.closeHandle(t.Context(), h, "claude", &finish); err != h.err || finish.ReclaimError != "turn_failed" {
 		t.Fatalf("lost drain evidence: %+v, %v", finish, err)
 	}
 	h.scope, h.err = proctree.RootOnly, stream
-	if err := c.closeHandle(t.Context(), h, "codex", &finish); err != stream || finish.ReclaimError != stream.Error() {
+	if err := c.closeHandle(t.Context(), h, "codex", &finish); err != stream || finish.ReclaimError != "turn_failed" {
 		t.Fatalf("lost root-only evidence: %+v, %v", finish, err)
 	}
 	if err := c.closeHandle(t.Context(), &h.plainStartHandle, driver.NativeID, nil); err != stream {

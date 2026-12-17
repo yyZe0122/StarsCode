@@ -55,7 +55,7 @@ func TestNativeReclaimDiagnostics(t *testing.T) {
 				t.Error("expected a nonzero exit followed by a tool-local timeout with tree cleanup")
 			}
 		case last.ToolCallID == "echo":
-			if !strings.Contains(prev.Content, "SENSITIVE-raw-error") || !strings.Contains(last.Content, "SENSITIVE-argument") {
+			if prev.Content != `{"error":"tool_failed"}` || !strings.Contains(last.Content, "SENSITIVE-argument") {
 				t.Error("expected an RPC error followed by a successful echo on a fresh connection")
 			}
 		default:

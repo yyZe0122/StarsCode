@@ -354,6 +354,7 @@ func (c *Core) projectRootHistory(ctx context.Context, p localipc.RootHistoryPar
 		}
 		display.Type, display.RunID = row.Type, value.RunID
 	case finishRecord:
+		display.Failure = value.Failure
 		display.Type, display.RunID, display.State = row.Type, value.RunID, value.State
 		if value.State == failed && value.Error == string(driver.OfficialPermissionUnavailable) {
 			display.Reason = value.Error

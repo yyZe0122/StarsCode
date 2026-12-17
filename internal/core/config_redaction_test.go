@@ -100,8 +100,8 @@ func TestNativeCredentialFailureRedaction(t *testing.T) {
 		Target: providerconfig.CredentialTarget{ProviderID: "remote", Field: "apiKey"}, Key: key, Value: secret}
 	resultWire[localipc.ConfigWriteResult](t, call("set", localipc.CredentialSet, set), "set")
 	params := localipc.StartTurnParams{Workspace: workspace, Input: "root", Model: new("locked/child")}
-	if call("reject", "start_turn", params) != (localipc.Error{RequestID: "reject", Code: "model_unavailable"}) {
-		t.Fatal("missing file did not reject model selection")
+	if reply := call("reject", "start_turn", params).(localipc.Error); !matchesMissingCredential(reply, "reject") {
+		t.Fatalf("missing file rejection: %v, %+v", reply, reply.Failure)
 	}
 	for _, ref := range []string{"locked/child", "locked-header/child"} {
 		_, err := c.snapshot.Resolve(ref)
@@ -118,7 +118,7 @@ func TestNativeCredentialFailureRedaction(t *testing.T) {
 	case messages := <-observed:
 		// An explicit task target outside the available catalog must not
 		// disclose which credential is missing. The client error is checked above.
-		want := map[string]string{"file": "unknown_model", "http": "authentication", "stream": "protocol"}
+		want := map[string]string{"file": "unknown_model", "http": "http_authentication", "stream": "stream_unknown"}
 		for _, m := range messages {
 			check("parent request", m.Content)
 			if m.Role == providerapi.RoleTool && strings.Contains(m.Content, want[m.ToolCallID]) {

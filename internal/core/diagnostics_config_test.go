@@ -36,7 +36,7 @@ func TestConfigDiagnosticsIPC(t *testing.T) {
 	}
 	reject := func(id, method string, params any, code string) {
 		t.Helper()
-		if got := callWire(t, peer, id, method, params); got != (localipc.Error{RequestID: id, Code: code}) {
+		if got := callWire(t, peer, id, method, params); !matchesCommandError(got, id, code) {
 			t.Fatalf("%s: expected %s", id, code)
 		}
 	}
@@ -112,7 +112,7 @@ func TestConfigDiagnosticsIPC(t *testing.T) {
 		{diagnostics.ConfigGet, diagnostics.OK, none},
 		{diagnostics.ConfigInit, diagnostics.OK, id},
 		{diagnostics.ConfigInit, "config_exists", none},
-		{diagnostics.ConfigGet, diagnostics.OK, id},
+		{diagnostics.ConfigGet, diagnostics.Failed, none},
 		{diagnostics.ConfigGet, diagnostics.OK, none},
 		{diagnostics.ConfigCatalog, diagnostics.OK, none},
 		{diagnostics.ConfigCatalog, "config_conflict", none},
@@ -123,7 +123,7 @@ func TestConfigDiagnosticsIPC(t *testing.T) {
 		{diagnostics.CredentialSet, diagnostics.OK, id},
 		{diagnostics.CredentialDelete, "credential_invalid", none},
 		{diagnostics.CredentialDelete, diagnostics.OK, id},
-		{diagnostics.ConfigGet, diagnostics.OK, id},
+		{diagnostics.ConfigGet, diagnostics.Failed, none},
 		{diagnostics.ConfigGet, "config_unsafe", none},
 		{diagnostics.CoreStop, diagnostics.OK, none},
 	}
@@ -146,6 +146,9 @@ func TestConfigDiagnosticsIPC(t *testing.T) {
 		}
 		w := want[0]
 		want = want[1:]
+		if w.result == diagnostics.Failed && (e.Failure == nil || e.Failure.Code != "credential_missing" || !e.Failure.Valid()) {
+			t.Fatalf("entry %d: missing credential diagnostic = %+v", i+1, e.Failure)
+		}
 		if e.Component != w.op.Component() || e.Operation != w.op || e.Result != w.result || e.ProviderID != w.id || e.InstanceID != c.InstanceID() {
 			t.Fatalf("entry %d: got %s/%s, expected %s/%s with host identifiers", i+1, e.Operation, e.Result, w.op, w.result)
 		}

@@ -115,7 +115,7 @@ func TestDiagnosticsIPCHistoryAndLiveAcrossRestart(t *testing.T) {
 				t.Fatal("subscription acknowledgement or push emitted diagnostics")
 			}
 			bad := localipc.ConfigCatalogParams{View: "saved", Cursor: "SENTINEL-cursor"}
-			if f := callWire(t, main, "filtered", localipc.ConfigCatalog, bad); f != (localipc.Error{RequestID: "filtered", Code: "config_conflict"}) {
+			if f := callWire(t, main, "filtered", localipc.ConfigCatalog, bad); !matchesCommandError(f, "filtered", "config_conflict") {
 				t.Fatalf("expected a filtered warning, got %v", f)
 			}
 			get("after")
@@ -204,7 +204,9 @@ func TestDiagnosticsIPCUnavailable(t *testing.T) {
 	for method, params := range map[string]any{
 		localipc.LogsQuery: localipc.LogsQueryParams{}, localipc.LogsSubscribe: localipc.LogsSubscribeParams{},
 	} {
-		if f := callWire(t, logs, method, method, params); f != (localipc.Error{RequestID: method, Code: "diagnostics_unavailable"}) {
+		f := callWire(t, logs, method, method, params)
+		want := localipc.Error{RequestID: method, Code: "diagnostics_unavailable"}
+		if method == localipc.LogsSubscribe && f != want || method == localipc.LogsQuery && !matchesCommandError(f, method, want.Code) {
 			t.Fatalf("unexpected diagnostic error for %s: %#v", method, f)
 		}
 	}

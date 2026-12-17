@@ -74,7 +74,7 @@ func (b sessionBinding) registeredTools(selected driver.Selection) driver.HostTo
 	tools := b.HostTools
 	// Before host_tools, Task on a committed official UUID already meant
 	// the task tool was registered. It proves no other registration.
-	if publishedV2DriverRules[selected.Driver].official && selected.Permission&driver.Task != 0 {
+	if selected.Driver != v2ACPDriver && publishedV2DriverRules[selected.Driver].official && selected.Permission&driver.Task != 0 {
 		tools.TaskRegistered = true
 	}
 	return tools
@@ -106,7 +106,7 @@ func (b *sessionBinding) UnmarshalJSON(raw []byte) error {
 // Only root starts carry the tree-wide configuration ceiling. The
 // per-call permission can be smaller, including zero in plan mode.
 func (b sessionBinding) validateAdmission(selected driver.Selection, root bool) error {
-	if b.ACPModeSHA256 != "" && (!root || selected.Driver != v2ACPDriver || !ruleHashPattern.MatchString(b.ACPModeSHA256)) {
+	if b.ACPModeSHA256 != "" && (selected.Driver != v2ACPDriver || !ruleHashPattern.MatchString(b.ACPModeSHA256)) {
 		return driver.BindingMismatch
 	}
 	if b.PermissionMode != "" && (b.Identity == "" || !publishedV2DriverRules[selected.Driver].official ||
@@ -121,7 +121,7 @@ func (b sessionBinding) validateAdmission(selected driver.Selection, root bool) 
 		return driver.BindingMismatch
 	}
 	if b.Effort != nil && (root || b.Identity == "" || b.Candidate != nil ||
-		!(candidateStep{Driver: selected.Driver, Model: selected.Model, Effort: *b.Effort}).valid()) {
+		!(candidateStep{Driver: selected.Driver, Model: selected.Model, Effort: *b.Effort}).validTaskTarget()) {
 		return driver.BindingMismatch
 	}
 	if b.HostTools != (driver.HostTools{}) {
@@ -279,7 +279,9 @@ func (c *Core) acquireBoundSnapshot(s *treeState, params localipc.StartTurnParam
 func checkBoundDriver(snapshot *providerconfig.Snapshot, selected driver.Selection) error {
 	switch selected.Driver {
 	case driver.NativeID, providerconfig.CodexDriver, providerconfig.ClaudeDriver, providerconfig.ACPDriver, providerconfig.AntigravityDriver:
-		if id, err := snapshot.ModelDriver(selected.Model); err != nil || id != selected.Driver {
+		if id, err := snapshot.ModelDriver(selected.Model); errors.Is(err, providerconfig.ErrInstanceDisabled) {
+			return selectionFailure(err)
+		} else if err != nil || id != selected.Driver {
 			return errConnectionChanged
 		}
 	}
@@ -313,9 +315,9 @@ func (c *Core) verifyConnection(snapshot *providerconfig.Snapshot, selected driv
 // without local paths, credential references or inspection details.
 func bindingFailure(err error) error {
 	if code, ok := errors.AsType[localipc.CommandError](selectionFailure(err)); ok {
-		return code
+		return publicFailure(code, err)
 	}
-	return localipc.CommandError("engine_error")
+	return publicFailure("engine_error", err)
 }
 
 func (c *Core) verifyRoot(snapshot *providerconfig.Snapshot, s *treeState) error {

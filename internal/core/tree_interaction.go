@@ -108,7 +108,9 @@ func (s *treeState) projectInteractionRequest(view localipc.TreeView, row intera
 			return bad, errors.New("invalid committed approval request")
 		}
 	case localipc.QuestionKind:
-		approvalOnly := history[call.selection.Driver].approvalOnly && !s.rootBackends[identityOf(call.selection)].acpProfile.localCommand()
+		// Only local-command ACP can be a child and offer a form.
+		approvalOnly := history[call.selection.Driver].approvalOnly && row.TaskID == view.TreeID &&
+			!s.rootBackends[identityOf(call.selection)].acpProfile.localCommand()
 		if approvalOnly || row.Effects != nil || row.OptionCount == nil || *row.OptionCount < 0 ||
 			*row.OptionCount > maxQuestionOptions || row.Multiple == nil {
 			return bad, errors.New("invalid committed question request")

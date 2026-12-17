@@ -9,6 +9,7 @@ import (
 	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
 	"github.com/yyZe0122/starscode/v2/internal/platform/proctree"
+	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
 // The outer scheduler owns the final handle. A rejected Native handle must
@@ -21,8 +22,7 @@ func (c *Core) runCandidateRoot(call *scheduledCall, handle driver.Handle, input
 			return handle, nil, interactionCancellation(call)
 		}
 		opts := c.turnOptions(call)
-		opts.Media = r.rootInputMedia
-		opts.ReadMedia = c.mediaReader(call, r.rootMedia...)
+		c.rootMediaOptions(call, &opts)
 		opts.RulesApplied = c.ruleReceipt(call, start)
 		if call.adapter.kind == nativeDriver {
 			budget, err := c.candidateBudget(call, []string{call.ref.TaskID})
@@ -159,8 +159,12 @@ func (c *Core) advanceCandidate(call *scheduledCall, q *profileCandidates, node 
 		return none, nil, interactionCancellation(call)
 	}
 	if err == errCandidatesExhausted {
+		var cause error = driver.SelectionError(errCandidatesExhausted)
+		if f := providerapi.FailureOf(rejected); f != nil {
+			cause = providerapi.WithFailure(cause, f)
+		}
 		return none, &candidateExhaustion{AdmissionSeq: ref.Seq, Source: q.source, Steps: slices.Clone(q.steps)},
-			driver.SelectionError(errCandidatesExhausted)
+			cause
 	}
 	if err != nil {
 		return none, nil, bindingFailure(err)
@@ -210,18 +214,22 @@ func (c *Core) prepareCandidate(call *scheduledCall, q *profileCandidates, pick 
 		base := rootCandidate{selection: pick.selection(q.template), profile: profile, template: &q.template,
 			limit: &current.selection.Permission, limits: limits, candidate: pick}
 		params := localipc.StartTurnParams{PromptLanguage: r.promptLanguage, NoAntigravity: r.profileAccess.noAntigravity, MediaOutput: drawingAllowed}
-		if media := r.rootInputMedia; media != nil {
-			params.Attachments = &[1]localipc.MediaAttachment{{MediaID: media.MediaID}}
+		var items []localipc.MediaAttachment
+		for _, media := range r.rootInputMedia {
+			items = append(items, localipc.MediaAttachment{MediaID: media.MediaID})
+		}
+		if err := params.SetAttachments(items); err != nil {
+			return none, err
 		}
 		choice, err := c.admitRoot(r.snapshot, params, r.workspace, base, false)
 		if err != nil {
 			return none, err
 		}
-		if err := c.checkMediaCapabilities(r.snapshot, choice.spec.Selection, &q.template, nil, r.rootInputMedia, ""); err != nil {
+		if err := c.checkMediaInputs(choice, nil, r.rootInputMedia, r.rootInputBytes); err != nil {
 			return none, err
 		}
-		if media := r.rootInputMedia; media != nil {
-			if _, err := c.media.Read(workspaceKey(r.workspaceID), ref.TreeID, *media); err != nil {
+		for _, media := range r.rootInputMedia {
+			if _, err := c.media.Read(workspaceKey(r.workspaceID), ref.TreeID, media); err != nil {
 				return none, mediaError(err)
 			}
 		}

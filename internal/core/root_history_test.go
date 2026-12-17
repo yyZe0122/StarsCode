@@ -50,7 +50,7 @@ func (l *historyLogProbe) ReadPage(ctx context.Context, id string, head, first i
 func requireHistoryError(t *testing.T, client *localipc.Client, p localipc.RootHistoryParams, code string) {
 	t.Helper()
 	got := callWire(t, client, historyTestRequest, localipc.RootHistory, p)
-	if got != (localipc.Error{RequestID: historyTestRequest, Code: code}) {
+	if !matchesCommandError(got, historyTestRequest, code) {
 		t.Fatalf("root_history error = %#v, want %q without detail", got, code)
 	}
 }

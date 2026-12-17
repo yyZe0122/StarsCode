@@ -11,6 +11,7 @@ import (
 	"math"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -38,6 +39,7 @@ const (
 	rulesApplied      = "rules.applied"
 	handoffApplied    = "handoff.applied"
 	backendProgress   = "backend.progress"
+	backendBaseline   = "backend.baseline"
 	runFinished       = "run.finished"
 	rootRenamed       = "root.renamed"
 
@@ -160,6 +162,7 @@ type treeState struct {
 }
 
 type startRecord struct {
+	Route              *session.RoutingUsage    `json:"routing,omitempty"`
 	RunID              string                   `json:"run_id"`
 	PromptLanguage     promptlang.Language      `json:"prompt_language,omitempty"`
 	InstanceID         string                   `json:"instance_id"`
@@ -188,7 +191,8 @@ type startRecord struct {
 	WorkflowAmendment  *workflowPlanetModel     `json:"workflow_amendment,omitempty"`
 	WorkflowAttempt    *workflowAttemptRecord   `json:"workflow_attempt,omitempty"`
 	WorkflowControl    *workflow.Control        `json:"workflow_control,omitempty"`
-	Media              *providerapi.MediaRef    `json:"media,omitempty"`
+	Media              *providerapi.MediaRef    `json:"media,omitempty"`       // single input or workflow seed
+	Attachments        []providerapi.MediaRef   `json:"attachments,omitempty"` // ordered ordinary multi-image input
 	SeedPortID         string                   `json:"seed_port_id,omitempty"`
 	OutputModality     string                   `json:"output_modality,omitempty"`
 	InputVersion       int                      `json:"input_version,omitempty"`
@@ -201,6 +205,8 @@ func (r startRecord) validIdentity() bool {
 }
 
 type outputRecord struct {
+	ContextBinding     string                `json:"binding_seq,omitempty"`
+	Failure            *providerapi.Failure  `json:"failure,omitempty"`
 	CandidateExhausted *candidateExhaustion  `json:"candidate_exhausted,omitempty"`
 	RunID              string                `json:"run_id"`
 	Event              driver.Event          `json:"event"`
@@ -217,6 +223,7 @@ type outputRecord struct {
 }
 
 type finishRecord struct {
+	Failure            *providerapi.Failure  `json:"failure,omitempty"`
 	CandidateExhausted *candidateExhaustion  `json:"candidate_exhausted,omitempty"`
 	RunID              string                `json:"run_id"`
 	State              string                `json:"state"`
@@ -448,9 +455,9 @@ func decodeTreeRecord(row session.TreeEvent) (any, error) {
 type strictCost providerapi.Cost
 
 func (c *strictCost) UnmarshalJSON(raw []byte) error {
-	return decodeRecordFields(raw, nil, map[string]any{
+	return decodeRecordFields(raw, map[string]any{
 		"currency": &c.Currency, "micros": &c.Micros,
-	})
+	}, nil)
 }
 
 type strictUsage providerapi.Usage
@@ -460,6 +467,7 @@ func (u *strictUsage) UnmarshalJSON(raw []byte) error {
 	err := decodeRecordFields(raw, nil, map[string]any{
 		"input_tokens": &u.InputTokens, "output_tokens": &u.OutputTokens, "total_tokens": &u.TotalTokens,
 		"cache_read_tokens": &u.CacheReadTokens, "cache_write_tokens": &u.CacheWriteTokens, "cost": &cost,
+		"reported": &u.Reported, "reasoning_tokens": &u.ReasoningTokens,
 	})
 	if err == nil {
 		u.Cost = providerapi.Cost(cost)
@@ -474,6 +482,7 @@ func (e *strictDriverEvent) UnmarshalJSON(raw []byte) error {
 	err := decodeRecordFields(raw, map[string]any{"type": &e.Type}, map[string]any{
 		"task_id": &e.TaskID, "purpose": &e.Purpose, "text": &e.Text,
 		"tool": &e.Tool, "usage": &usage, "state": &e.State,
+		"context_usage": &e.ContextUsage, "plan": &e.Plan, "commands": &e.Commands, "notification": &e.Notification,
 	})
 	if err == nil && usage != nil {
 		u := providerapi.Usage(*usage)
@@ -489,6 +498,25 @@ func decodeVersionedTreeRecord(row session.TreeEvent, interactions int) (any, er
 		return nil, errors.New("invalid Unicode in committed admission or workflow record")
 	}
 	switch row.Type {
+	case backendBaseline:
+		var r usageBaselineRecord
+		err := decodeRecordFields(row.Payload, map[string]any{
+			"run_id": &r.RunID, "task_id": &r.TaskID, "admission_seq": &r.AdmissionSeq,
+			"backend_ref": &r.BackendRef, "total": &r.Total,
+		}, nil)
+		return r, err
+	case modelCalled:
+		var r modelCallRecord
+		if !driver.ValidJSONUnicode(row.Payload) {
+			return nil, driver.BindingMismatch
+		}
+		err := decodeRecordFields(row.Payload, map[string]any{"run_id": &r.RunID, "task_id": &r.TaskID, "admission_seq": &r.AdmissionSeq,
+			"provider_id": &r.ProviderID, "model_ref": &r.ModelRef, "model_id": &r.ModelID, "purpose": &r.Purpose, "inclusive_prompt": &r.Inclusive}, nil)
+		return r, err
+	case modelMeasured:
+		var r modelMeasureRecord
+		err := decodeRecordFields(row.Payload, map[string]any{"call_seq": &r.CallSeq, "usage": &r.Usage}, nil)
+		return r, err
 	case contextRecall:
 		var record recallRecord
 		err := decodeRecordFields(row.Payload, map[string]any{
@@ -535,7 +563,7 @@ func decodeVersionedTreeRecord(row session.TreeEvent, interactions int) (any, er
 		err := decodeRecordFields(row.Payload, map[string]any{
 			"run_id": &record.RunID, "instance_id": &record.InstanceID,
 			"workspace": &record.Workspace, "workspace_id": &record.WorkspaceID,
-		}, map[string]any{"selection": &record.Selection, "profile": &record.Profile, "rules": &record.Rules, "tree_limits": &record.Limits,
+		}, map[string]any{"routing": &record.Route, "selection": &record.Selection, "profile": &record.Profile, "rules": &record.Rules, "tree_limits": &record.Limits,
 			"budget": &record.Budget, "scheduler_version": &version, "worktree_version": &worktrees,
 			"interaction_version": &interactions, "handoff": &record.Handoff, "steered_from": &record.SteeredFrom, "acp_profile": &record.ACPProfile,
 			"official_scope":     &record.OfficialScope,
@@ -547,7 +575,7 @@ func decodeVersionedTreeRecord(row session.TreeEvent, interactions int) (any, er
 			"workflow_graph": &record.WorkflowGraph, "workflow_attempt": &record.WorkflowAttempt,
 			"workflow_models": &record.WorkflowModels, "workflow_control": &record.WorkflowControl,
 			"workflow_amendment": &record.WorkflowAmendment,
-			"media":              &record.Media, "seed_port_id": &seedPortID, "output_modality": &outputModality,
+			"media":              &record.Media, "attachments": &record.Attachments, "seed_port_id": &seedPortID, "output_modality": &outputModality,
 			"input_version": &inputs, "input": &record.Input})
 		if err == nil && codexTools != nil {
 			if !ruleHashPattern.MatchString(*codexTools) {
@@ -661,10 +689,14 @@ func decodeVersionedTreeRecord(row session.TreeEvent, interactions int) (any, er
 		}
 		err := decodeRecordFields(row.Payload, map[string]any{"run_id": &record.RunID, "event": event},
 			map[string]any{"selection": &record.Selection, "rules": &record.Rules, "admission_seq": &record.AdmissionSeq,
+				"binding_seq":         &record.ContextBinding,
 				"shared":              &record.Shared,
-				"candidate_exhausted": &record.CandidateExhausted,
-				"outputs":             &record.Outputs, "review": &review, "media": &record.Media,
+				"candidate_exhausted": &record.CandidateExhausted, "failure": &record.Failure,
+				"outputs": &record.Outputs, "review": &review, "media": &record.Media,
 				"reclaim_scope": &record.ReclaimScope, "reclaim_error": &record.ReclaimError, "backend_interrupted": &record.BackendInterrupted})
+		if record.Failure != nil && (record.Event.Type != "task_end" || record.Event.State != driver.TaskFailed) {
+			return nil, errors.New("failure requires failed child")
+		}
 		if err == nil && review != nil {
 			if *review == "" {
 				return nil, errors.New("empty workflow review")
@@ -677,7 +709,10 @@ func decodeVersionedTreeRecord(row session.TreeEvent, interactions int) (any, er
 		var reason *string
 		err := decodeRecordFields(row.Payload, map[string]any{
 			"run_id": &record.RunID, "task_id": &record.TaskID, "admission_seq": &record.Seq, "state": &record.State,
-		}, map[string]any{"children": &record.Children, "reason": &reason})
+		}, map[string]any{"children": &record.Children, "reason": &reason, "failure": &record.Failure})
+		if record.Failure != nil && record.State != failed {
+			return nil, errors.New("failure requires failed task")
+		}
 		if err == nil && reason != nil {
 			if record.State != failed || !driver.ValidTaskStartReason(*reason) {
 				return nil, errors.New("invalid task startup failure reason")
@@ -735,8 +770,8 @@ func decodeVersionedTreeRecord(row session.TreeEvent, interactions int) (any, er
 		err := decodeRecordFields(row.Payload, map[string]any{"run_id": &record.RunID, "state": &record.State}, map[string]any{
 			"error": &record.Error, "reclaim_scope": &record.ReclaimScope,
 			"agy_conversation_id": &conversation,
-			"candidate_exhausted": &record.CandidateExhausted,
-			"needs_decision":      &record.NeedsDecision, "workflow_resolution": &record.WorkflowResolution, "media": &record.Media,
+			"candidate_exhausted": &record.CandidateExhausted, "failure": &record.Failure,
+			"needs_decision": &record.NeedsDecision, "workflow_resolution": &record.WorkflowResolution, "media": &record.Media,
 			"reclaim_error": &record.ReclaimError, "backend_interrupted": &record.BackendInterrupted, "usage": &usage,
 		})
 		if err == nil && conversation != nil {
@@ -744,6 +779,9 @@ func decodeVersionedTreeRecord(row session.TreeEvent, interactions int) (any, er
 				return nil, errors.New("invalid Antigravity conversation ID")
 			}
 			record.AgyConversationID = *conversation
+		}
+		if record.Failure != nil && record.State != failed {
+			return nil, errors.New("failure requires failed run")
 		}
 		record.Usage = (*providerapi.Usage)(usage)
 		return record, err
@@ -968,6 +1006,19 @@ func (s *treeState) projectView(seq int64, record any, history v2DriverRules) (l
 	view := s.view
 	view.Seq = seq
 	switch row := record.(type) {
+	case usageBaselineRecord:
+		if !s.validUsageBaseline(row) {
+			return bad, driver.BindingMismatch
+		}
+	case modelCallRecord:
+		if !s.validModelCall(row) {
+			return bad, driver.BindingMismatch
+		}
+	case modelMeasureRecord:
+		root := s.calls[view.TreeID]
+		if _, ok := addBackendUsage(providerapi.Usage{}, (*providerapi.Usage)(&row.Usage)); !ok || row.CallSeq <= 0 || row.CallSeq != root.handoffCall || root.state != running || s.handoffReady() {
+			return bad, driver.BindingMismatch
+		}
 	case recallRecord:
 		if err := s.checkRecall(row); err != nil {
 			return bad, err
@@ -1001,6 +1052,9 @@ func (s *treeState) projectView(seq int64, record any, history v2DriverRules) (l
 			return bad, errors.New("invalid idle root rename")
 		}
 	case startRecord:
+		if r := row.Route; r != nil && (seq != 1 || r.TreeID != view.TreeID || r.Failed || r.WorkspaceKey != workspaceKey(row.WorkspaceID) || !validRoute(*r)) {
+			return bad, driver.BindingMismatch
+		}
 		if s.active != "" || s.runs[row.RunID] != "" || !row.validIdentity() ||
 			(s.workspace != "" && (row.Workspace != s.workspace || row.WorkspaceID != s.workspaceID)) {
 			return bad, errors.New("invalid run start")
@@ -1055,7 +1109,7 @@ func (s *treeState) projectView(seq int64, record any, history v2DriverRules) (l
 		if err := row.checkRootInput(view.TreeID, seq); err != nil {
 			return bad, err
 		}
-		if err := s.checkStartMedia(row); err != nil {
+		if err := s.checkStartMedia(row, rule); err != nil {
 			return bad, err
 		}
 		view.TreeState = []localipc.TreeNode{{TaskID: view.TreeID, State: rootState}}
@@ -1074,6 +1128,9 @@ func (s *treeState) projectView(seq int64, record any, history v2DriverRules) (l
 			TaskID: row.TaskID, ParentTaskID: row.ParentID, State: admitted,
 		})
 	case taskStateRecord:
+		if row.Failure != nil && (row.State != failed || !row.Failure.Valid()) {
+			return bad, errors.New("invalid task failure")
+		}
 		return s.projectTaskState(view, row, history)
 	case candidateSwitchRecord:
 		if err := s.checkCandidateSwitch(row, history); err != nil {
@@ -1096,6 +1153,9 @@ func (s *treeState) projectView(seq int64, record any, history v2DriverRules) (l
 		}
 	case outputRecord:
 		e := row.Event
+		if row.Failure != nil && (e.Type != "task_end" || e.State != driver.TaskFailed || !row.Failure.Valid()) {
+			return bad, errors.New("invalid driver event failure")
+		}
 		if s.active == "" || s.active != row.RunID || e.Type == "" || !utf8.ValidString(e.Type) ||
 			!utf8.ValidString(e.TaskID) || !utf8.ValidString(e.Purpose) ||
 			!utf8.ValidString(e.Text) || !utf8.ValidString(e.Tool) {
@@ -1118,9 +1178,31 @@ func (s *treeState) projectView(seq int64, record any, history v2DriverRules) (l
 			}
 		}
 		rule := history[s.calls[id].selection.Driver]
-		if s.calls[id].selection.Driver == v2Antigravity && (e.Type != "delta" || e.Tool != "" ||
-			e.Purpose != "" || strings.TrimSpace(e.Text) == "" || len(view.PartialText) != 0) {
-			return bad, errors.New("invalid or repeated Antigravity output")
+		if e.ContextUsage != nil {
+			if id != view.TreeID || e.TaskID != "" || s.selection.Driver == driver.NativeID ||
+				s.calls[id].selection != s.selection || !s.handoffReady() || s.calls[id].mainCall == 0 ||
+				row.ContextBinding != strconv.FormatInt(s.selectionSeq, 10) {
+				return bad, driver.BindingMismatch
+			}
+		} else if row.ContextBinding != "" {
+			return bad, driver.BindingMismatch
+		}
+		if e.IsSnapshot() && (!e.ValidSnapshot(rule.extensions) || s.schedulerVersion != schedulerVersion ||
+			!s.rulesReady(id) || s.workflow != nil && e.ContextUsage == nil) {
+			return bad, errors.New("invalid or unsupported driver snapshot")
+		}
+		if e.Type == "usage" && e.Purpose != "" && e.Purpose != "image" && (e.Purpose != "compact" || rule.official) {
+			return bad, driver.BindingMismatch
+		}
+		if e.Type == "usage" {
+			if _, ok := addBackendUsage(providerapi.Usage{}, e.Usage); !ok || e.Tool != "" || e.Text != "" {
+				return bad, errors.New("invalid usage receipt")
+			}
+		} else if e.Usage != nil && e.Type != "task_end" {
+			return bad, errors.New("unexpected usage outside receipt")
+		}
+		if s.calls[id].selection.Driver == v2Antigravity && !validAntigravityOutput(e) {
+			return bad, errors.New("invalid Antigravity output")
 		}
 		if rule.usage == v2NoUsage && (e.Type == "usage" || e.Usage != nil) {
 			return bad, fmt.Errorf("%s does not record billable usage", rule.name)
@@ -1176,6 +1258,9 @@ func (s *treeState) projectView(seq int64, record any, history v2DriverRules) (l
 			return bad, err
 		}
 	case finishRecord:
+		if row.Failure != nil && (row.State != failed || !row.Failure.Valid()) {
+			return bad, errors.New("invalid run failure")
+		}
 		if s.active == "" || s.active != row.RunID {
 			return bad, errors.New("run finish does not match the active run")
 		}
@@ -1287,7 +1372,12 @@ func (s *treeState) checkClaudeUsage(id string, usage *providerapi.Usage) error 
 		return errors.New("repeated committed Claude turn usage")
 	}
 	if _, ok := addBackendUsage(s.backendUsage(id), usage); !ok ||
-		usage.TotalTokens-usage.PromptTokens() != usage.OutputTokens || usage.Cost != (providerapi.Cost{}) {
+		usage.Cost.Currency != "" && usage.Cost.Currency != "USD" ||
+		usage.PromptTokens() > math.MaxInt64-usage.OutputTokens ||
+		usage.Has(providerapi.UsageTotal) && usage.TotalTokens-usage.PromptTokens() < usage.OutputTokens {
+		return errors.New("invalid committed Claude usage")
+	}
+	if total, complete := usage.ExclusiveTotal(); complete && (!usage.Has(providerapi.UsageTotal) || usage.TotalTokens != total) {
 		return errors.New("invalid committed Claude usage")
 	}
 	return nil
@@ -1316,9 +1406,18 @@ func (r v2DriverRule) checkReclaim(state, scope, cause string) error {
 }
 
 func addBackendUsage(total providerapi.Usage, delta *providerapi.Usage) (providerapi.Usage, bool) {
-	if delta == nil {
+	if delta == nil || !delta.Reported.Valid() || !delta.Cost.Valid() {
 		return total, false
 	}
+	if delta.Cost.Currency != "" {
+		if total.Cost.Currency != "" && total.Cost.Currency != delta.Cost.Currency ||
+			total.Cost.Micros > math.MaxInt64-delta.Cost.Micros {
+			return total, false
+		}
+		total.Cost.Currency = delta.Cost.Currency
+		total.Cost.Micros += delta.Cost.Micros
+	}
+	total.Reported |= delta.Reported
 	for _, count := range []struct {
 		total *providerapi.TokenCount
 		delta providerapi.TokenCount
@@ -1326,6 +1425,7 @@ func addBackendUsage(total providerapi.Usage, delta *providerapi.Usage) (provide
 		{&total.TotalTokens, delta.TotalTokens},
 		{&total.InputTokens, delta.InputTokens},
 		{&total.OutputTokens, delta.OutputTokens},
+		{&total.ReasoningTokens, delta.ReasoningTokens},
 		{&total.CacheReadTokens, delta.CacheReadTokens},
 		{&total.CacheWriteTokens, delta.CacheWriteTokens},
 	} {
@@ -1342,6 +1442,14 @@ func (s *treeState) apply(view treeProjection, record any, history v2DriverRules
 	previous := s.workflow
 	s.view, s.workflow = view.TreeView, view.workflow
 	switch row := record.(type) {
+	case usageBaselineRecord:
+		s.setBackendUsage(row.TaskID, providerapi.Usage(row.Total))
+	case modelCallRecord:
+		s.applyModelCall(view.Seq, row)
+	case modelMeasureRecord:
+		call := s.calls[view.TreeID]
+		call.handoffCall = -row.CallSeq
+		s.calls[view.TreeID] = call
 	case recallRecord:
 		s.applyRecall(view.Seq, row)
 	case receivedRecord:
@@ -1371,7 +1479,7 @@ func (s *treeState) apply(view treeProjection, record any, history v2DriverRules
 	case steerStateRecord:
 		s.applySteerState(view.Seq, row.SteerID, row.State, "")
 	case startRecord:
-		s.steerMedia = row.Media != nil
+		s.steerMedia = row.hasMedia()
 		s.startSteers(view.Seq, row)
 		if row.WorkflowVersion != 0 {
 			s.workflowRef, s.workflowDigest, s.workflowModels = row.WorkflowRef, row.WorkflowDigest, row.WorkflowModels
@@ -1387,13 +1495,14 @@ func (s *treeState) apply(view treeProjection, record any, history v2DriverRules
 		s.promptLanguage = row.PromptLanguage
 		s.runs[row.RunID] = running
 		selected := driver.Selection(row.Selection)
+		_, resumed := s.rootBackends[identityOf(selected)]
 		s.rememberRootBackend(selected, row)
-		if row.Media != nil {
-			s.media[row.Media.MediaID] = *row.Media
+		for _, ref := range row.inputMedia() {
+			s.media[ref.MediaID] = ref
 			if row.SeedPortID != "" {
-				s.seedMedia, s.seedPortID = new(*row.Media), row.SeedPortID
-			} else {
-				s.rootMediaIDs[selected.BackendRef] = append(s.rootMediaIDs[selected.BackendRef], row.Media.MediaID)
+				s.seedMedia, s.seedPortID = new(ref), row.SeedPortID
+			} else if selected.Driver == driver.NativeID {
+				s.rootMediaIDs[selected.BackendRef] = append(s.rootMediaIDs[selected.BackendRef], ref.MediaID)
 			}
 		}
 		if row.Handoff != nil {
@@ -1413,7 +1522,7 @@ func (s *treeState) apply(view treeProjection, record any, history v2DriverRules
 		s.inputVersion = row.InputVersion
 		s.recordedRules = row.Rules != nil
 		s.ruleStarts[row.RunID] = []turnRuleStart{{seq: view.Seq, taskID: view.TreeID, rules: row.Rules}}
-		root := taskCall{seq: view.Seq, state: view.TreeState[0].State, selection: selected, generateImage: row.OutputModality == agentprofile.Image,
+		root := taskCall{seq: view.Seq, state: view.TreeState[0].State, selection: selected, resumed: resumed, generateImage: row.OutputModality == agentprofile.Image,
 			candidateCount: row.CandidateCount, requireApproval: row.Binding.PermissionMode == "approval"}
 		if row.Limits != nil {
 			s.limits = *row.Limits
@@ -1460,7 +1569,7 @@ func (s *treeState) apply(view treeProjection, record any, history v2DriverRules
 			}
 		}
 		s.nodes[row.TaskID] = node
-		s.calls[row.TaskID] = taskCall{seq: view.Seq, parentSeq: row.ParentSeq, state: admitted,
+		s.calls[row.TaskID] = taskCall{seq: view.Seq, parentSeq: row.ParentSeq, state: admitted, resumed: row.Op == "resume",
 			selection: driver.Selection(row.Selection), budget: row.Budget, candidateCount: row.CandidateCount,
 			requireApproval: row.Binding.PermissionMode == "approval"}
 	case candidateSwitchRecord:
@@ -1526,7 +1635,7 @@ func (s *treeState) apply(view treeProjection, record any, history v2DriverRules
 				bound.nativeTokens = int64(max(u.TotalTokens, u.PromptTokens()))
 			}
 			s.rootBackends[key] = bound
-		} else if rule.official && (row.Event.Type == "usage" || row.Event.Type == "task_end" && row.Event.Usage != nil) {
+		} else if rule.official && row.Event.Purpose == "" && (row.Event.Type == "usage" || row.Event.Type == "task_end" && row.Event.Usage != nil) {
 			s.recordBackendUsage(id, row.Event.Usage)
 			if rule.usage == v2InterruptedUsage {
 				call.usageRecorded = true

@@ -116,7 +116,7 @@ func (s *treeState) checkSteerSource(row startRecord) error {
 	if source == nil {
 		return nil
 	}
-	if s.workflow != nil || row.Handoff != nil || row.Media != nil || row.Input == nil || row.Input.State == inputUnrecorded || source.RunID != s.lastRun || s.runs[source.RunID] != completed ||
+	if s.workflow != nil || row.Handoff != nil || row.hasMedia() || row.Input == nil || row.Input.State == inputUnrecorded || source.RunID != s.lastRun || s.runs[source.RunID] != completed ||
 		row.InstanceID != s.instance || row.PromptLanguage != s.promptLanguage || !s.sameSteerBinding(driver.Selection(row.Selection), row.Binding) ||
 		len(source.IDs) == 0 || !slices.Equal(source.IDs, s.pendingSteers) {
 		return errInvalidSteer

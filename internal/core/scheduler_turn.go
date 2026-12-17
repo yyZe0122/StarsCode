@@ -3,12 +3,12 @@ package core
 import (
 	"context"
 	"errors"
-	"strings"
+	"strconv"
 	"time"
-	"unicode/utf8"
 
 	"github.com/yyZe0122/starscode/v2/internal/diagnostics"
 	"github.com/yyZe0122/starscode/v2/internal/driver"
+	"github.com/yyZe0122/starscode/v2/internal/providers"
 	"github.com/yyZe0122/starscode/v2/internal/session"
 	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
@@ -55,8 +55,7 @@ func (c *Core) runScheduledRoot(root *scheduledCall, ready <-chan struct{}, hand
 			if r.steerReady != nil {
 				opts.Steering = &driver.Steering{Ready: r.steerReady, Claim: func() (*driver.Steer, error) { return c.claimSteer(r) }}
 			}
-			opts.Media = r.rootInputMedia
-			opts.ReadMedia = c.mediaReader(root, r.rootMedia...)
+			c.rootMediaOptions(root, &opts)
 			if root.adapter.kind != inProcessDriver || handoff != nil || r.material != nil {
 				opts.RulesApplied = c.ruleReceipt(root, root.ref.Seq)
 			}
@@ -79,7 +78,14 @@ func (c *Core) runScheduledRoot(root *scheduledCall, ready <-chan struct{}, hand
 			}
 			if runErr == nil && c.canExecute(root) {
 				invoked = true
-				_, runErr = handle.RunTurn(root.ctx, input, opts)
+				var ctx context.Context = root.ctx
+				if root.adapter.kind == nativeDriver && len(opts.Attachments) != 0 && !opts.Attachments[0].IsVideo() {
+					// Candidate roots already defer their input until a stream event.
+					// Ordinary Native turns must pass the provider's full wire
+					// budget before the new image becomes part of private replay.
+					ctx = providers.WithImageReady(session.WithPendingImage(ctx, handle.Ref()))
+				}
+				_, runErr = handle.RunTurn(ctx, input, opts)
 			}
 		}
 	}
@@ -145,6 +151,7 @@ func (c *Core) runScheduledRoot(root *scheduledCall, ready <-chan struct{}, hand
 			}
 		}
 		finish.State = state
+		finish.Failure = terminalFailure(state, root.adapter, errors.Join(runErr, closeErr))
 		if state == failed && root.reason == "" {
 			finish.CandidateExhausted = exhausted
 		}
@@ -160,7 +167,7 @@ func (c *Core) runScheduledRoot(root *scheduledCall, ready <-chan struct{}, hand
 		}
 	}
 	root.image.release()
-	c.recordTurnDiagnostic(diagnostics.TurnFinish, r, turnFinishResult(state, root.reason, finishErr))
+	c.recordTurnDiagnostic(diagnostics.TurnFinish, r, turnFinishResult(state, root.reason, finishErr), finish.Failure)
 	if t.problem != nil && !t.problemRecorded && c.recordShutdownError(t.problem) {
 		t.problemRecorded = true
 	}
@@ -227,12 +234,10 @@ func boundedTurnError(err error) string {
 	if err == nil {
 		return ""
 	}
-	text := strings.ToValidUTF8(err.Error(), "\uFFFD")
-	end := min(len(text), maxTurnErrorBytes)
-	for end < len(text) && !utf8.RuneStart(text[end]) {
-		end--
+	if f := knownFailure(err); f != nil {
+		return f.Code
 	}
-	return text[:end]
+	return "turn_failed"
 }
 
 func (c *Core) turnOptions(call *scheduledCall) driver.TurnOptions {
@@ -243,7 +248,6 @@ func (c *Core) optionsWithDirectory(call *scheduledCall, directory *driver.TaskD
 	r, t, ref := call.run, call.run.tree, call.ref
 	opts := driver.TurnOptions{
 		PromptLanguage: r.promptLanguage,
-		Emit:           func(event driver.Event) { c.emit(call, event) },
 		TaskStarted: func(summary driver.RuleSummary) (driver.RuleReceipt, error) {
 			t.mu.Lock()
 			defer t.mu.Unlock()
@@ -300,9 +304,10 @@ func (c *Core) optionsWithDirectory(call *scheduledCall, directory *driver.TaskD
 	if call.parent == nil && r.workflowProfiles == nil {
 		c.offerDrawing(call, &opts)
 	}
+	var tools driver.HostTools
 	if r.workflowProfiles == nil && (call.image == nil || call.image.optional) && call.adapter.caps.HostTasks {
 		t.mu.Lock()
-		tools := t.state.taskTools(ref.TaskID)
+		tools = t.state.taskTools(ref.TaskID)
 		attempt := len(t.state.calls[ref.TaskID].rejectedTargets)
 		t.mu.Unlock()
 		if tools.ListModelsRegistered {
@@ -325,6 +330,21 @@ func (c *Core) optionsWithDirectory(call *scheduledCall, directory *driver.TaskD
 		opts.Tasks.Directory = c.taskDirectory(call.ctx, r.snapshot, r.profileAccess, parent)
 	}
 	t.mu.Lock()
+	attempt := len(t.state.calls[ref.TaskID].rejectedTargets)
+	opts.ModelCall = c.recordModelCall(call, attempt)
+	opts.CommitUsageBaseline = func(backendRef string, total providerapi.Usage) error {
+		t.mu.Lock()
+		defer t.mu.Unlock()
+		prior := t.state.backendUsage(ref.TaskID)
+		prior.Reported = 0
+		if prior == total {
+			return nil
+		}
+		return c.commitRunning(call, backendBaseline, usageBaselineRecord{
+			RunID: ref.RunID, TaskID: ref.TaskID, AdmissionSeq: ref.Seq, BackendRef: backendRef, Total: strictUsage(total),
+		})
+	}
+	opts.Emit = func(event driver.Event) { c.emitAttempt(call, attempt, event) }
 	call.directory = opts.Tasks.Directory
 	if call == r.root && call.parent == nil && call.adapter.caps.ContextRecall && t.state.allowsShared() && opts.WriteImage == nil {
 		opts.RecallContext = c.recallContext(call)
@@ -350,6 +370,16 @@ func (c *Core) optionsWithDirectory(call *scheduledCall, directory *driver.TaskD
 	t.mu.Unlock()
 	if c.bindInteractions != nil && call.adapter.id != v2Antigravity {
 		c.bindInteractions(call, &opts)
+	}
+	if call.adapter.id == v2ACPDriver {
+		// TaskHooks implements MCPTaskHost. Expose only the registered
+		// operations, never a separate route to admit or look up a child.
+		hooks := driver.TaskHooks{Parent: ref, Cancel: opts.Tasks.Cancel}
+		if tools.TaskRegistered {
+			hooks.Dispatch, hooks.ListModels = opts.Tasks.Dispatch, opts.Tasks.ListModels
+			hooks.Directory, hooks.ToolTimeout = opts.Tasks.Directory, opts.Tasks.ToolTimeout
+		}
+		opts.Tasks = hooks
 	}
 	return opts
 }
@@ -379,7 +409,15 @@ func (c *Core) markRunning(call *scheduledCall) error {
 }
 
 func (c *Core) emit(call *scheduledCall, event driver.Event) {
+	c.emitAttempt(call, -1, event)
+}
+
+func (c *Core) emitAttempt(call *scheduledCall, attempt int, event driver.Event) {
 	t, ref := call.run.tree, call.ref
+	if event.IsSnapshot() && (!event.ValidSnapshot(call.adapter.caps) || call.run.workflowProfiles != nil && event.ContextUsage == nil ||
+		c.withholdSnapshot(event, call.run.rootInputMedia)) {
+		return
+	}
 	if event.Type == "steer" || event.Purpose == "image" || event.Type == "task_start" || event.Type == "task_end" || event.TaskID != "" && event.TaskID != ref.TaskID {
 		return
 	}
@@ -401,6 +439,17 @@ func (c *Core) emit(call *scheduledCall, event driver.Event) {
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	s := t.state
+	current := s.calls[ref.TaskID]
+	if s.active != ref.RunID || current.seq != ref.Seq || attempt >= 0 && len(current.rejectedTargets) != attempt {
+		return
+	}
+	if event.ContextUsage != nil {
+		if ref.TaskID != ref.TreeID || call != call.run.root || event.TaskID != "" || !s.handoffReady() || current.selection != s.selection || current.mainCall == 0 || current.selection.Driver == driver.NativeID {
+			return
+		}
+		record.ContextBinding = strconv.FormatInt(s.selectionSeq, 10)
+	}
 	if t.state.checkTaskOutput(record, c.history) == nil {
 		if call.parent == nil && event.Type == "tool_end" && event.Tool != "task" && evidence != nil {
 			record.Shared = c.sharedTool(t.state, *evidence)
@@ -866,6 +915,7 @@ func (c *Core) finishChildResult(call *scheduledCall, state string, out driver.T
 					end.Outputs, end.Review, end.Media = publication.Outputs, publication.Review, publication.Media
 				}
 			}
+			end.Failure = terminalFailure(state, call.adapter, out.Err)
 			end.Event = driver.Event{Type: "task_end", TaskID: ref.TaskID, State: driver.TaskTerminal(state), Text: state}
 			if finish.BackendInterrupted {
 				end.Event.Usage = finish.Usage
@@ -875,6 +925,9 @@ func (c *Core) finishChildResult(call *scheduledCall, state string, out driver.T
 			}
 			if state == failed && call.reason == "" {
 				end.CandidateExhausted = finish.CandidateExhausted
+				if end.CandidateExhausted != nil {
+					end.Event.Text = string(errCandidatesExhausted)
+				}
 			}
 			if !planet && state == completed && out.Err == nil && out.Executed && !t.state.cancelledScope(ref.TaskID) &&
 				call.childFinal != nil && call.childFinal.text != "" && t.state.canShareChild(ref.TaskID) {
@@ -884,10 +937,20 @@ func (c *Core) finishChildResult(call *scheduledCall, state string, out driver.T
 			typ, record = driverOutput, end
 		} else {
 			typ, record = taskState, taskStateRecord{
-				RunID: ref.RunID, TaskID: ref.TaskID, Seq: ref.Seq, State: state, Reason: out.StartReason,
+				Failure: terminalFailure(state, call.adapter, out.Err), RunID: ref.RunID, TaskID: ref.TaskID, Seq: ref.Seq, State: state, Reason: out.StartReason,
 			}
 		}
 		expired, err := c.commitCleanup(call, typ, record)
+		if err == nil && state == failed {
+			var failure *providerapi.Failure
+			switch row := record.(type) {
+			case outputRecord:
+				failure = row.Failure
+			case taskStateRecord:
+				failure = row.Failure
+			}
+			c.recordDiagnostic(diagnostics.Error, diagnostics.TurnFinish, diagnostics.Failed, diagnostics.Fields{TreeID: t.id, RunID: ref.RunID, TaskID: ref.TaskID, Failure: failure})
+		}
 		if expired && !errors.Is(out.Err, context.DeadlineExceeded) {
 			out.Err = errors.Join(out.Err, context.DeadlineExceeded)
 		}

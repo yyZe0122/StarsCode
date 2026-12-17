@@ -107,7 +107,7 @@ func TestNativeTaskToolInputPrivacy(t *testing.T) {
 		{"task", "", "header result"},
 		{"task", "", "invalid_selection"},
 		{"task", ordinary, "ordinary result"},
-		{"unregistered", other, "unknown tool"},
+		{"unregistered", other, `{"error":"tool_failed"}`},
 	}
 	if page.HasMore || !slices.Equal(stored, shown) || len(shown) != 2*len(want) {
 		t.Fatal("default history did not preserve the committed tool events")

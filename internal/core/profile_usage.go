@@ -82,13 +82,14 @@ func (u treeUsage) observe(s *treeState, record any) error {
 			return errStorage
 		}
 		tokens := delta.TotalTokens
-		if tokens == 0 {
+		if !delta.Has(providerapi.UsageTotal) {
 			if delta.PromptTokens() > math.MaxInt64-delta.OutputTokens {
 				return errStorage
 			}
 			tokens = delta.PromptTokens() + delta.OutputTokens
 		}
-		// Native completion events can carry an empty usage placeholder.
+		// The profile index counts positive token contributions only.
+		// Zero readings and cost-only receipts remain in the tree.
 		if tokens == 0 {
 			return nil
 		}

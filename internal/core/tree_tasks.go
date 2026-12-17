@@ -106,6 +106,8 @@ type taskNode struct {
 }
 
 type taskCall struct {
+	mainCall, compactCall, drawingCall, handoffCall int64 // model.called sequence numbers
+
 	requireApproval bool
 	seq             int64
 	parentSeq       int64
@@ -113,6 +115,7 @@ type taskCall struct {
 	selection       driver.Selection
 	budget          budgetRecord
 	started         bool
+	resumed         bool // the same backend was already bound before this admission
 	candidateCount  int
 	candidateEffect bool
 	rejectedTargets []candidateTarget
@@ -148,7 +151,7 @@ func (s *treeState) checkRootBudget(row startRecord) error {
 	if l.MaxDepth < 0 || l.MaxDepth > providerconfig.MaxTaskDepth ||
 		l.MaxTreeNodes < 1 || l.MaxTreeNodes > providerconfig.MaxTaskTreeNodes ||
 		(s.limits != (treeLimits{}) && s.limits != l) ||
-		(l.MaxDepth == 0 && row.Selection.Permission&driver.Task != 0) {
+		(l.MaxDepth == 0 || row.Selection.Driver == v2ACPDriver && l.MaxTreeNodes == 1) && row.Selection.Permission&driver.Task != 0 {
 		return errors.New("invalid committed tree limits or root permissions")
 	}
 	if b.Duration < time.Second || b.Duration > 24*time.Hour ||
@@ -210,7 +213,7 @@ func (s *treeState) checkAdmission(row taskAdmissionRecord, history v2DriverRule
 	if (parentRule.official || s.calls[row.ParentID].candidateCount != 0) && !s.rulesReady(row.ParentID) {
 		return fmt.Errorf("%s task admission requires confirmed per-turn rules", parentRule.name)
 	}
-	if !parentRule.hostTasks {
+	if !parentRule.hostTasks || parent.Driver == v2ACPDriver && !s.taskTools(row.ParentID).TaskRegistered {
 		return errors.New("committed parent cannot delegate")
 	}
 	first, exists, err := s.childBinding(row.TaskID, row.ParentID, row.Source)
@@ -260,6 +263,11 @@ func (s *treeState) checkAdmission(row taskAdmissionRecord, history v2DriverRule
 	}
 	if known && !rule.canBeChild {
 		return fmt.Errorf("%s cannot be admitted as a child", rule.name)
+	}
+	if next.Driver == v2ACPDriver && (s.workflow != nil || row.Profile != (profileRecord{}) ||
+		!localACPBinding(next, row.OfficialScope, row.Binding) ||
+		!exists && len(s.nodes)+1 >= s.limits.MaxTreeNodes && next.Permission&driver.Task != 0) {
+		return errors.New("ACP cannot be admitted without an eligible local-command binding")
 	}
 	if exists && row.Profile != first.profile {
 		return errors.New("committed task profile changed")
@@ -614,6 +622,9 @@ func (c *Core) selectChild(snapshot *providerconfig.Snapshot, req NodeSpec, pare
 	adapter, ok := c.drivers.lookup(id)
 	if !ok {
 		return driver.Selection{}, driverAdapter{}, driver.UnknownDriver
+	}
+	if err := adapter.restrictACP(snapshot, selected.Model); err != nil {
+		return driver.Selection{}, driverAdapter{}, err
 	}
 	if !adapter.caps.CanBeChild {
 		return driver.Selection{}, driverAdapter{}, driver.PermissionUnsupported

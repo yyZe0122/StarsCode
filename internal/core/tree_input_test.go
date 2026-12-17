@@ -19,7 +19,7 @@ import (
 // of Core's typed projection. All remaining public bytes must match.
 func expectedTreePayload(t *testing.T, row session.TreeEvent) json.RawMessage {
 	t.Helper()
-	if row.Type == backendProgress || row.Type == contextChanged {
+	if row.Type == backendProgress || row.Type == contextChanged || row.Type == modelCalled || row.Type == modelMeasured {
 		return json.RawMessage(`{}`)
 	}
 	if row.Type != runStarted && row.Type != taskAdmitted && row.Type != driverOutput {

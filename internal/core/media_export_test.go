@@ -102,7 +102,7 @@ func TestMediaReadExportCommitted(t *testing.T) {
 		p := save
 		p.RelativePath = path
 		request := session.NewID()
-		if reply := callWire(t, peer, request, localipc.MediaExport, p); reply != (localipc.Error{RequestID: request, Code: "invalid_path"}) {
+		if reply := callWire(t, peer, request, localipc.MediaExport, p); !matchesCommandError(reply, request, "invalid_path") {
 			t.Fatalf("export to %q = %#v", path, reply)
 		}
 	}

@@ -41,7 +41,7 @@ func (c *Core) requestImage(call *scheduledCall, opts *driver.TurnOptions) {
 			g.err = driver.RulesError
 		default:
 			var err error
-			g.claim, err = c.media.ReserveGeneratedImage(workspaceKey(call.run.workspaceID), ref.TreeID, data)
+			g.claim, err = c.stagingMedia().ReserveGeneratedImage(workspaceKey(call.run.workspaceID), ref.TreeID, data)
 			g.err = mediaError(err)
 		}
 		if g.err != nil {

@@ -83,7 +83,7 @@ func TestCodexHostAbortCascadesWithOneCutoff(t *testing.T) {
 				!rootDeadline.Equal(signal.At.Add(closeGrace)) || !childDeadline.Equal(rootDeadline) {
 				t.Fatalf("cleanup deadlines diverged: root %v, child %v, trigger %+v", rootDeadline, childDeadline, signal)
 			}
-			if trigger == "duration" && !strings.Contains(finish.Error, string(driver.TaskBudgetExceeded)) {
+			if trigger == "duration" && (!errors.Is(signal, driver.TaskBudgetExceeded) || !matchesOfficialFinish(finish, "codex", "turn_failed")) {
 				t.Fatalf("waiting for the Native child did not consume effective duration: %+v", finish)
 			}
 			admissions, out := codexTaskRecords(t, f, run)
@@ -146,7 +146,7 @@ func TestCodexHostWithdrawsQueuedAndAdmittedWork(t *testing.T) {
 			if stage == "admitted" {
 				want = 1
 			}
-			if !strings.Contains(finish.Error, "withdrew") || len(admissions) != want || len(taskOutput(out, "task_start")) != 0 ||
+			if !matchesOfficialFinish(finish, "codex", "turn_failed") || len(admissions) != want || len(taskOutput(out, "task_start")) != 0 ||
 				len(codexReplies(t, f.codexCase)) != 0 {
 				t.Fatalf("withdrawal crossed the %s boundary: %+v / %+v / %+v", stage, finish, admissions, f.trace(t))
 			}
@@ -279,10 +279,11 @@ func TestCodexHostWriteWithdrawalDoesNotRetry(t *testing.T) {
 			f.configFor(t, provider.URL, schedulerChat(1, 2, 8, 0), "test/vendor/native", true)
 			c, _ := f.open(t, f.log, worktreeTestHooks{})
 			run := f.startOfficial(t, c, "run", nil)
+			root := codexRootCall(t, c, run)
 			f.awaitMethod(t, "task-response-prefix")
 			f.write(t, ".allow-task-trigger", "go")
 			finish := f.finish(t, run, failed)
-			if !strings.Contains(finish.Error, test.reason) || !strings.Contains(finish.Error, "write outcome is unknown") ||
+			if !matchesOfficialFinish(finish, "codex", "turn_failed") || !strings.Contains(context.Cause(root.ctx).Error(), test.reason) ||
 				countMethod(f.methods(t), "task-response-prefix") != 1 || len(codexReplies(t, f.codexCase)) != 0 {
 				t.Fatalf("uncertain task reply was not kept terminal: %+v / %v", finish, f.methods(t))
 			}

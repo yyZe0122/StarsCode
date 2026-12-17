@@ -14,13 +14,13 @@ import (
 
 // routeOfficial makes a single private selection request outside the task
 // tree. No execution binding, user history, host tools or callbacks are shared.
-func (c *Core) routeOfficial(ctx context.Context, snapshot *providerconfig.Snapshot, workspace, prompt string, lang promptlang.Language) (string, error) {
+func (c *Core) routeOfficial(ctx context.Context, snapshot *providerconfig.Snapshot, workspace, prompt string, lang promptlang.Language, meter *driver.RouteUsage) (string, error) {
 	if ctx.Err() != nil || c.ephemeral || !c.log.Persistent() {
 		return "", errStarRoute
 	}
 	id, err := snapshot.ModelDriver(snapshot.Main)
 	if err != nil {
-		return "", errStarRoute
+		return "", publicFailure(errStarRoute, err)
 	}
 	route := codex.Route
 	switch id {
@@ -36,15 +36,15 @@ func (c *Core) routeOfficial(ctx context.Context, snapshot *providerconfig.Snaps
 	}
 	binding, instance, err := resolveOfficial(c, snapshot, driver.Selection{Driver: id, Model: snapshot.Main})
 	if err != nil {
-		return "", errStarRoute
+		return "", publicFailure(errStarRoute, err)
 	}
 	launch, cleanup, err := agentenv.PrepareRoute(ctx, instance, c.configDir, workspace, c.inspectionWorkspaces())
 	if err != nil {
-		return "", errStarRoute
+		return "", publicFailure(errStarRoute, err)
 	}
 	defer cleanup()
 	if launch.OfficialScope != string(binding.scope) || ctx.Err() != nil {
 		return "", errStarRoute
 	}
-	return route(ctx, launch, binding.modelID, binding.effort, prompt, lang)
+	return route(ctx, launch, binding.modelID, binding.effort, prompt, lang, meter)
 }

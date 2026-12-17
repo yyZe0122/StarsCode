@@ -169,7 +169,7 @@ func (q *profileCandidates) next(c *Core, workspace string, rejected error) (*pr
 			// Even a missing instance cannot turn an ineligible driver
 			// into a way around the template's own restrictions.
 			p, adapter := q.template, c.drivers[step.Driver]
-			if p.Kind == agentprofile.Planet && !adapter.caps.CanBeChild ||
+			if p.Kind == agentprofile.Planet && (step.Driver == v2ACPDriver || !adapter.caps.CanBeChild) ||
 				p.Worktree == agentprofile.Isolated && adapter.kind != nativeDriver {
 				return nil, driver.PermissionUnsupported
 			}
@@ -241,7 +241,8 @@ func (c *Core) resolveCandidate(snapshot *providerconfig.Snapshot, workspace str
 			key.unresolved = true
 		case providerconfig.ErrCredentialMissing:
 			if !ordered {
-				return key, driver.ModelUnavailable
+				_, cause := snapshot.Resolve(step.Model)
+				return key, cause
 			}
 			step.Reason = "credential_missing"
 		}

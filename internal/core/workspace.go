@@ -312,7 +312,7 @@ func (c *Core) acquireTurnSnapshot(bound bool, check func(*providerconfig.Snapsh
 	inputs, err := c.readConfigInputs()
 	if err != nil {
 		attempted = true
-		return nil, localipc.CommandError("config_error")
+		return nil, publicFailure("config_error", err)
 	}
 	revision := inputs.Revision(c.configKey[:])
 	snapshot := c.snapshot
@@ -331,7 +331,7 @@ func (c *Core) acquireTurnSnapshot(bound bool, check func(*providerconfig.Snapsh
 		if snapshot == nil {
 			snapshot, err = inputs.ResumeSnapshot()
 			if err != nil {
-				return nil, localipc.CommandError("config_error")
+				return nil, publicFailure("config_error", err)
 			}
 		}
 	}
@@ -340,12 +340,15 @@ func (c *Core) acquireTurnSnapshot(bound bool, check func(*providerconfig.Snapsh
 	}
 	// A cached version may have been admitted for a different session
 	// whose frozen compact target did not need the current slot.
-	if !bound && snapshot.CompactCredentialsMissing() {
-		return nil, localipc.CommandError("config_error")
+	if !bound {
+		if err := compactCredentialFailure(snapshot); err != nil {
+			return nil, err
+		}
 	}
 	if snapshot.MainCredentialsMissing() {
 		if check == nil {
-			return nil, localipc.CommandError("config_error")
+			_, problem := snapshot.Resolve(snapshot.Main)
+			return nil, publicFailure("config_error", problem)
 		}
 		if err := check(snapshot); err != nil {
 			return nil, err
@@ -353,6 +356,9 @@ func (c *Core) acquireTurnSnapshot(bound bool, check func(*providerconfig.Snapsh
 	}
 	if c.snapshot != snapshot {
 		c.publishSnapshotLocked(snapshot, revision)
+	}
+	if c.installing != "" && snapshotUsesCLI(snapshot, c.installing) {
+		return nil, installationBusy()
 	}
 	use := c.inUse[snapshot]
 	c.inUse[snapshot] = snapshotUse{revision: revision, users: use.users + 1}
@@ -369,5 +375,5 @@ func (c *Core) recordWorkspaceResult(op diagnostics.Operation, err error) {
 	case err != nil:
 		level, result = diagnostics.Error, diagnostics.Failed
 	}
-	c.recordDiagnostic(level, op, result, diagnostics.Fields{})
+	c.recordDiagnostic(level, op, result, diagnostics.Fields{Failure: knownFailure(err)})
 }

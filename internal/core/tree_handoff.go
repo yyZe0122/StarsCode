@@ -323,6 +323,10 @@ func (s *treeState) backendUsage(id string) providerapi.Usage {
 
 func (s *treeState) recordBackendUsage(id string, delta *providerapi.Usage) {
 	usage, _ := addBackendUsage(s.backendUsage(id), delta)
+	s.setBackendUsage(id, usage)
+}
+
+func (s *treeState) setBackendUsage(id string, usage providerapi.Usage) {
 	if id == s.view.TreeID {
 		key := identityOf(s.calls[id].selection)
 		backend := s.rootBackends[key]

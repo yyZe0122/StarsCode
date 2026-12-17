@@ -187,7 +187,7 @@ func TestInteractionDiagnosticsAnswerDeadline(t *testing.T) {
 		synctest.Wait()
 		peer := versionedPeer(t, l, 4, localipc.HumanInteractions)
 		method, p := answerParams(wantPending(t, c, ref, localipc.QuestionKind), "SENSITIVE-late")
-		if got := callWire(t, peer, "late", method, p); got != (localipc.Error{RequestID: "late", Code: string(errInteractionNotPending)}) {
+		if got := callWire(t, peer, "late", method, p); !matchesCommandError(got, "late", string(errInteractionNotPending)) {
 			t.Fatalf("late answer receipt = %#v", got)
 		}
 		if got := <-out; got.value != "" || !errors.Is(got.err, context.DeadlineExceeded) {

@@ -41,6 +41,21 @@ type taskModelPage struct {
 
 const taskModelPageBytes = 10000 // smaller of the Native and official tool limits
 
+// ACP thought levels apply to ordinary tasks, never template candidates.
+func (s candidateStep) validTaskTarget() bool {
+	if s.Driver == v2ACPDriver && s.Effort != "" {
+		if !s.validTurnEffort() {
+			return false
+		}
+		s.Effort = ""
+	}
+	return s.valid()
+}
+
+func (s candidateStep) safeTaskTarget(snapshot *providerconfig.Snapshot) bool {
+	return s.validTaskTarget() && !snapshot.ContainsCredential(s.Model) && !snapshot.ContainsCredential(s.Effort)
+}
+
 // Only explicit entries in this turn's catalog can be selected by name.
 // Do not resolve credentials, follow wire aliases or inspect the backend.
 func catalogTaskModel(snapshot *providerconfig.Snapshot, inst providerconfig.CatalogInstance, key string) (taskModel, bool) {
@@ -48,14 +63,14 @@ func catalogTaskModel(snapshot *providerconfig.Snapshot, inst providerconfig.Cat
 	row := taskModel{Model: ref, Driver: inst.Driver, Efforts: []string{}}
 	_, listed := inst.Models[key]
 	step := candidateStep{Driver: inst.Driver, Model: ref}
-	if !listed || strings.Contains(inst.ID, "/") || !validDriverModelID(inst.Driver, key) ||
+	if !inst.Enabled || !listed || strings.Contains(inst.ID, "/") || !validDriverModelID(inst.Driver, key) ||
 		snapshot.ModelUnavailable(ref) || inst.Driver == driver.NativeID && snapshot.CompactCredentialsMissing() ||
 		!step.safe(snapshot) || strings.ContainsAny(ref, "?#") {
 		return row, false
 	}
 	for _, effort := range inst.Efforts[key] {
 		step.Effort = effort
-		if step.safe(snapshot) && !strings.ContainsAny(effort, "/?#") {
+		if step.safeTaskTarget(snapshot) && !strings.ContainsAny(effort, "/?#") {
 			row.Efforts = append(row.Efforts, effort)
 		}
 	}
@@ -69,6 +84,9 @@ func checkTaskTarget(snapshot *providerconfig.Snapshot, selected driver.Selectio
 	for _, inst := range snapshot.Catalog().Instances {
 		if inst.ID != provider || inst.Driver != selected.Driver {
 			continue
+		}
+		if !inst.Enabled {
+			return providerconfig.ErrInstanceDisabled
 		}
 		row, ok := catalogTaskModel(snapshot, inst, key)
 		if !ok {

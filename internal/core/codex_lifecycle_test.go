@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -15,10 +16,12 @@ import (
 	"time"
 
 	"github.com/yyZe0122/starscode/v2/internal/core/testdata/codexfixture"
+	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
 	"github.com/yyZe0122/starscode/v2/internal/platform/agentenv"
 	"github.com/yyZe0122/starscode/v2/internal/platform/proctree"
 	"github.com/yyZe0122/starscode/v2/internal/session"
+	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
 func TestCodexServerRequestsAndTerminalStates(t *testing.T) {
@@ -27,23 +30,23 @@ func TestCodexServerRequestsAndTerminalStates(t *testing.T) {
 		behavior, state, reason, reply string
 		interrupted                    bool
 	}{
-		{"command-approval", failed, "command approval", `{"decision":"decline"}`, false},
-		{"early-approval", failed, "command approval", `{"decision":"decline"}`, false},
-		{"file-approval", failed, "file approval", `{"decision":"decline"}`, false},
+		{"command-approval", failed, "turn_failed", `{"decision":"decline"}`, false},
+		{"early-approval", failed, "turn_failed", `{"decision":"decline"}`, false},
+		{"file-approval", failed, "turn_failed", `{"decision":"decline"}`, false},
 		{"permissions-approval", completed, "", `{"permissions":{},"scope":"turn"}`, false},
-		{"unknown-request", failed, "unsupported server request", `{"code":-32601,"message":"Unsupported server request"}`, false},
-		{"interrupted", cancelled, "interrupted", "", true},
-		{"failed", failed, "turn failed", "", false},
-		{"eof", failed, "unexpected EOF", "", false},
+		{"unknown-request", failed, "turn_failed", `{"code":-32601,"message":"Unsupported server request"}`, false},
+		{"interrupted", cancelled, "turn_failed", "", true},
+		{"failed", failed, "turn_failed", "", false},
+		{"eof", failed, "process_exit", "", false},
 		{"retry", completed, "", "", false},
-		{"overlong", failed, "exceeds 1 MiB", "", false},
+		{"overlong", failed, "protocol_invalid", "", false},
 	} {
 		t.Run(test.behavior, func(t *testing.T) {
 			f := install.codexScenario(t, test.behavior, "", strings.HasSuffix(test.behavior, "-approval"))
 			c, _ := f.core(t, f.log, allowFixturePolicy)
 			run := f.start(t, c, f.params())
 			finish := f.finish(t, run, test.state)
-			if finish.BackendInterrupted != test.interrupted || !strings.Contains(finish.Error, test.reason) ||
+			if finish.BackendInterrupted != test.interrupted || !matchesOfficialFinish(finish, "codex", test.reason) ||
 				strings.Contains(finish.Error, codexfixture.RPCSentinel) {
 				t.Fatalf("terminal outcome = %+v", finish)
 			}
@@ -100,7 +103,7 @@ func TestCodexRejectedRequestSurvivesLateCancellation(t *testing.T) {
 				}
 			}
 			finish := f.finish(t, run, failed)
-			if !strings.Contains(finish.Error, "command approval") || finish.BackendInterrupted {
+			if !matchesOfficialFinish(finish, "codex", "turn_failed") || finish.BackendInterrupted {
 				t.Fatalf("late cancellation changed the denial outcome: %+v", finish)
 			}
 			var replies []string
@@ -143,13 +146,13 @@ func TestCodexCancelDeadlineAndClose(t *testing.T) {
 		trigger                             string
 		interrupt, descendant               bool
 	}{
-		{"cancel", "hold", "", cancelled, "context canceled", "cancel", true, false},
-		{"deadline", "hold", "", cancelled, "deadline exceeded", "deadline", true, false},
-		{"duration", "hold", `,"chat":{"max_duration":"1s"}`, failed, "task_budget_exceeded", "duration", true, false},
-		{"close races with cancel", "hold", "", cancelled, "context canceled", "race", true, true},
-		{"no turn ID", "no-turn-id", "", cancelled, "context canceled", "cancel", false, false},
-		{"turn ID before response", "early-turn-id", "", cancelled, "context canceled", "cancel", true, false},
-		{"blocked stdin", "blocked-input", "", cancelled, "context canceled", "cancel", false, false},
+		{"cancel", "hold", "", cancelled, "turn_failed", "cancel", true, false},
+		{"deadline", "hold", "", cancelled, "turn_failed", "deadline", true, false},
+		{"duration", "hold", `,"chat":{"max_duration":"1s"}`, failed, "turn_failed", "duration", true, false},
+		{"close races with cancel", "hold", "", cancelled, "turn_failed", "race", true, true},
+		{"no turn ID", "no-turn-id", "", cancelled, "turn_failed", "cancel", false, false},
+		{"turn ID before response", "early-turn-id", "", cancelled, "turn_failed", "cancel", true, false},
+		{"blocked stdin", "blocked-input", "", cancelled, "turn_failed", "cancel", false, false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			f := install.scenario(t, test.behavior, test.chat)
@@ -173,6 +176,7 @@ func TestCodexCancelDeadlineAndClose(t *testing.T) {
 				params.Input = strings.Repeat("x", 900<<10)
 			}
 			run := f.start(t, c, params)
+			call := codexRootCall(t, c, run)
 			var children []net.Conn
 			if descendants != nil {
 				for range 2 {
@@ -213,8 +217,15 @@ func TestCodexCancelDeadlineAndClose(t *testing.T) {
 				}
 			}
 			finish := f.finish(t, run, test.state)
-			if !strings.Contains(finish.Error, test.reason) {
-				t.Fatalf("wrong cancellation cause: %+v", finish)
+			wantCause := context.Canceled
+			switch test.trigger {
+			case "deadline":
+				wantCause = context.DeadlineExceeded
+			case "duration":
+				wantCause = driver.TaskBudgetExceeded
+			}
+			if !errors.Is(context.Cause(call.ctx), wantCause) || !matchesOfficialFinish(finish, "codex", test.reason) {
+				t.Fatalf("wrong cancellation cause: %v, %+v", context.Cause(call.ctx), finish)
 			}
 			maxWait := closeGrace + 250*time.Millisecond
 			if test.trigger == "deadline" || test.trigger == "duration" {
@@ -443,7 +454,7 @@ func TestCodexMCPAuthenticationLinkIsRejectedBeforeVersionProbe(t *testing.T) {
 	before := len(f.methods(t))
 	_, err := c.StartTurn(f.params())
 	requireCode(t, err, "config_error")
-	if !strings.Contains(err.Error(), ".credentials.json") || len(f.methods(t)) != before {
+	if strings.Contains(err.Error(), ".credentials.json") || !reflect.DeepEqual(providerapi.FailureOf(err), providerapi.NewFailure("runtime_directory_error")) || len(f.methods(t)) != before {
 		t.Fatalf("linked MCP credentials reached the version probe: %v, %v", err, f.methods(t))
 	}
 }

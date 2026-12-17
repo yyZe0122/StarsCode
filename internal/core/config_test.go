@@ -158,7 +158,7 @@ func TestFirstSuccessfulSnapshotAndSecretBoundary(t *testing.T) {
 		t.Fatal("preview pinned a snapshot")
 	}
 	set := localipc.CredentialSetParams{ExpectedRevision: saved.SavedRevision, Target: providerconfig.CredentialTarget{ProviderID: "http", Field: "apiKey"}, Key: key, Value: secret + "\r"}
-	if got := call("bad", localipc.CredentialSet, set); got != (localipc.Error{RequestID: "bad", Code: "credential_invalid"}) {
+	if got := call("bad", localipc.CredentialSet, set); !matchesCommandError(got, "bad", "credential_invalid") {
 		t.Fatal("wrong rejection")
 	}
 	if currentView(t, c).SavedRevision != saved.SavedRevision {

@@ -21,6 +21,7 @@ import (
 
 	"github.com/yyZe0122/starscode/v2/internal/core"
 	"github.com/yyZe0122/starscode/v2/internal/session"
+	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
 func TestTUIRejectsNonTerminalBeforePreparingConfig(t *testing.T) {
@@ -394,11 +395,7 @@ func TestRunTurnOutputAndResume(t *testing.T) {
 	if err := os.WriteFile(skill, []byte("missing header\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	skillPath, err := filepath.EvalSymlinks(skill)
-	if err != nil {
-		t.Fatal(err)
-	}
-	info := "Skill skipped: " + skillPath + ": invalid skill: missing frontmatter"
+	const info = "Skill skipped"
 
 	var out, errOut bytes.Buffer
 	ctx := t.Context()
@@ -418,7 +415,7 @@ func TestRunTurnOutputAndResume(t *testing.T) {
 	}
 	usage := map[string]any{
 		"input_tokens": float64(5), "output_tokens": float64(3), "total_tokens": float64(10),
-		"cache_read_tokens": float64(2), "cost": map[string]any{"currency": "", "micros": float64(0)},
+		"reported": float64(providerapi.UsageInput | providerapi.UsageOutput | providerapi.UsageTotal | providerapi.UsageCacheRead), "cache_read_tokens": float64(2), "cost": map[string]any{"currency": "", "micros": float64(0)},
 	}
 	wantEvents := []map[string]any{
 		{"type": "session", "id": id},
@@ -433,7 +430,7 @@ func TestRunTurnOutputAndResume(t *testing.T) {
 		{"type": "usage", "task_id": childID, "usage": usage},
 		{"type": "assistant_end", "task_id": childID},
 		{"type": "tool_start", "task_id": childID, "tool": "write", "text": `{"path":"denied.txt","content":"denied"}`},
-		{"type": "tool_end", "task_id": childID, "tool": "write", "text": `{"error":"write is unavailable in plan mode"}`},
+		{"type": "tool_end", "task_id": childID, "tool": "write", "text": `{"error":"tool_failed"}`},
 		{"type": "delta", "task_id": childID, "text": "child response"},
 		{"type": "usage", "task_id": childID, "usage": usage},
 		{"type": "assistant_end", "task_id": childID},

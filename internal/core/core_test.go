@@ -10,6 +10,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -23,6 +24,7 @@ import (
 	"github.com/yyZe0122/starscode/v2/internal/localipc/endpoint"
 	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
 	"github.com/yyZe0122/starscode/v2/internal/session"
+	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
 const wantIdle = 60 * time.Second
@@ -185,6 +187,31 @@ func resultWire[T any](t *testing.T, frame localipc.Frame, id string) T {
 	return value
 }
 
+func matchesMissingCredential(frame localipc.Frame, id string) bool {
+	got, ok := frame.(localipc.Error)
+	if !ok || got.Failure == nil || got.Failure.Offset <= 0 {
+		return false
+	}
+	f := providerapi.NewFailure("credential_missing")
+	f.File, f.Offset = providerconfig.Filename, got.Failure.Offset
+	return reflect.DeepEqual(got, localipc.Error{RequestID: id, Code: "model_unavailable", Failure: f})
+}
+
+// Host rejections carry a safe diagnostic. Protocol-level replies bypass the host.
+func matchesCommandError(frame localipc.Frame, id, code string) bool {
+	want := localipc.Error{RequestID: id, Code: code}
+	switch code {
+	case "request_id_conflict", "tree_not_found", "cursor_ahead", "cursor_expired":
+	case "permission_denied":
+		want.Failure = providerapi.NewFailure("admission_denied")
+	case "config_error", "config_unsafe", "credential_invalid":
+		want.Failure = providerapi.NewFailure("config_invalid")
+	default:
+		want.Failure = providerapi.NewFailure("command_failed")
+	}
+	return reflect.DeepEqual(frame, want)
+}
+
 func requireCode(t *testing.T, err error, code localipc.CommandError) {
 	t.Helper()
 	if !errors.Is(err, code) {
@@ -290,10 +317,10 @@ func TestCoreEndpointStartupAndReacquire(t *testing.T) {
 	}
 	resultWire[localipc.Empty](t, callWire(t, client, "ping", "ping", localipc.Empty{}), "ping")
 	run := localipc.RunParams{TreeID: session.NewID(), RunID: session.NewID()}
-	if got := callWire(t, client, "status", "status", run); got != (localipc.Error{RequestID: "status", Code: "not_found"}) {
+	if got := callWire(t, client, "status", "status", run); !matchesCommandError(got, "status", "not_found") {
 		t.Fatalf("cold status = %#v", got)
 	}
-	if got := callWire(t, client, "new", "start_turn", localipc.StartTurnParams{Workspace: t.TempDir(), Input: "hello"}); got != (localipc.Error{RequestID: "new", Code: "config_error"}) {
+	if got := callWire(t, client, "new", "start_turn", localipc.StartTurnParams{Workspace: t.TempDir(), Input: "hello"}); !matchesCommandError(got, "new", "config_error") {
 		t.Fatalf("missing provider config = %#v", got)
 	}
 	if got, err := os.ReadDir(config); err != nil || len(got) != 1 || got[0].Name() != "platform" || !got[0].IsDir() || calls.Load() != 0 {

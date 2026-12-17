@@ -272,8 +272,7 @@ func TestWorktreeTargetedRollbackAfterCheckoutFailureOrCancellation(t *testing.T
 			if mode == "cancel" {
 				// Cancellation is a separate terminal state without a startup reason.
 				body := worktreeResultBody(t, result)
-				code, _, _ := strings.Cut(body["error"], ":")
-				if !errors.Is(out.Err, context.Canceled) || body["task_id"] != id || code != string(errWorktreeCheckout) {
+				if !errors.Is(out.Err, context.Canceled) || body["task_id"] != id || body["error"] != "cancelled" {
 					t.Fatalf("cancelled checkout = %v, parent result %s", out.Err, result)
 				}
 			} else {

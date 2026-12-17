@@ -40,10 +40,11 @@ type Core struct {
 	memorySessions    *agent.MemorySessions
 	frozenProfiles    *agentprofile.FrozenStore
 	workflowSnapshots *workflow.FrozenStore
-	media             *session.MediaStore
+	media             mediaStore
 	instance          string
 	server            *localipc.Server
 	log               treeLog
+	routing           *session.RoutingLog
 	diag              *diagnostics.Log
 	hashProvider      func(string) diagnostics.ProviderID
 	factory           engineFactory
@@ -71,12 +72,17 @@ type Core struct {
 	closeErr    error
 	shutdownErr error
 	inspections []*inspection
+	cliPreview  *cliUpdatePlan
+	installing  string
 	turns       map[*turn]struct{}
 	ready       []slotGrant
 	slots       int
 	slotLimit   int
 
 	configMu        sync.Mutex
+	quotaGeneration uint64
+	quotas          map[string]quotaEntry
+	quotaQueries    map[string]context.CancelFunc
 	snapshot        *providerconfig.Snapshot
 	inUse           map[*providerconfig.Snapshot]snapshotUse
 	savedCreds      providerconfig.SavedCredentials
@@ -171,7 +177,12 @@ func assembleCore(configDir string, drivers driverRegistry, options startOptions
 	if options.factory == nil {
 		options.factory = openNative
 	}
+	routing, err := session.OpenRoutingLog(configDir, ephemeral || !options.log.Persistent())
+	if err != nil {
+		return nil, err
+	}
 	c := &Core{
+		routing:   routing,
 		configDir: configDir, ephemeral: ephemeral, instance: session.NewID(), log: options.log,
 		factory: options.factory, drivers: drivers, idleFor: options.idleFor, done: make(chan struct{}),
 		conns: make(map[net.Conn]struct{}), trees: make(map[string]*turnTree),
@@ -199,15 +210,16 @@ func assembleCore(configDir string, drivers driverRegistry, options startOptions
 		"tree", localipc.TurnSelection, localipc.TurnEffort, localipc.TurnRules, localipc.TurnDeadline, localipc.HumanInteractions, localipc.TurnHandoff, localipc.SharedContext,
 		localipc.LatestRoot, localipc.RootView, localipc.ListRoots, localipc.RootHistory, localipc.ConfigCatalog, localipc.DiagnosticsLogs,
 		localipc.TaskCancel, localipc.WorkspaceIndex, localipc.SessionAgentStatus, localipc.TaskHistory, localipc.TurnSteering, localipc.SessionManage,
-		localipc.AgentProfilesRead, localipc.AgentProfilesUse, localipc.ProfileModelCandidates, localipc.ProfileUsage,
+		localipc.AgentProfilesRead, localipc.AgentProfilesUse, localipc.ProfileModelCandidates, localipc.ProfileUsage, localipc.ModelUsage,
 		localipc.WorkflowsRead, localipc.WorkflowsUse, localipc.WorkflowsRun, localipc.WorkflowsControl, localipc.WorkflowsView,
 		localipc.WorkflowModelSelection, localipc.ListWorkflowRuns,
-		localipc.MediaAttachments, localipc.MediaRead, localipc.MediaOutput, localipc.MediaVideoInput,
+		localipc.MediaAttachments, localipc.MediaRead, localipc.MediaOutput, localipc.MediaVideoInput, localipc.MediaImageChunked,
 	}
 	if !ephemeral {
-		capabilities = append(capabilities, localipc.WorkspaceDiff, localipc.MediaExport, localipc.ConfigManage, localipc.ModelRules, localipc.OfficialLocalAuth, localipc.AgentProfilesManage, localipc.WorkflowsManage,
+		capabilities = append(capabilities, localipc.WorkspaceDiff, localipc.WorkspaceGitSummary, localipc.MediaExport, localipc.ConfigManage, localipc.ModelRules, localipc.OfficialLocalAuth, localipc.AgentProfilesManage, localipc.WorkflowsManage,
 			localipc.ProviderProbe, localipc.ProviderModelsDiscover, localipc.PresetModelsDiscover, localipc.ModelMetadataRefresh,
 			localipc.OfficialCLICheck, localipc.OfficialSetupCheck, localipc.OfficialModelsDiscover, localipc.ModelFallbackNotice,
+			localipc.OfficialAccountRead, localipc.OfficialQuotaRead, localipc.OfficialCLIUpdatePreview, localipc.OfficialCLIUpdateApply,
 			localipc.ACPLocalCommand, localipc.ACPInspect)
 	}
 	server, err := localipc.NewServer(c.instance, capabilities, c)

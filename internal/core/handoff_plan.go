@@ -226,7 +226,7 @@ func (c *Core) sharedHandoffChoice(t *turnTree, snapshot *providerconfig.Snapsho
 	}
 	if h.Reason != "" {
 		var media rootMediaAdmission
-		if err := media.prepareResume(c, s.workspaceID, s, choice, params); err != nil {
+		if err := media.prepareResume(c, s.workspaceID, s, choice, params, nil); err != nil {
 			return rootChoice{}, err
 		}
 		h.Action = "replace"
@@ -243,7 +243,7 @@ func (c *Core) sharedHandoffChoice(t *turnTree, snapshot *providerconfig.Snapsho
 	}
 	if params.Handoff == nil {
 		var media rootMediaAdmission
-		if err := media.prepareResume(c, s.workspaceID, s, choice, params); err != nil {
+		if err := media.prepareResume(c, s.workspaceID, s, choice, params, nil); err != nil {
 			return rootChoice{}, err
 		}
 	}

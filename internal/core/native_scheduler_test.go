@@ -65,7 +65,7 @@ func TestNativeSchedulerSingleSlotRunsThreeLevels(t *testing.T) {
 					t.Errorf("%s missed child result %s: %s", first, want, last.Content)
 				}
 			case "C":
-				if !strings.Contains(last.Content, "unavailable") {
+				if last.Content != `{"error":"tool_failed"}` {
 					t.Errorf("forged leaf task was accepted: %s", last.Content)
 				}
 			}
@@ -165,7 +165,7 @@ func TestNativeSchedulerDepthZeroRejectsForgedTask(t *testing.T) {
 			return
 		}
 		task := request.Messages[len(request.Messages)-2]
-		if task.Role != providerapi.RoleTool || task.ToolCallID != "forged" || !strings.Contains(task.Content, "unavailable") ||
+		if task.Role != providerapi.RoleTool || task.ToolCallID != "forged" || task.Content != `{"error":"tool_failed"}` ||
 			last.Role != providerapi.RoleTool || last.ToolCallID != "directory" || last.Content != `{"error":"invalid_selection"}` {
 			t.Errorf("forged calls did not return denied tool results: %+v, %+v", task, last)
 		}
@@ -221,7 +221,7 @@ func TestNativeSchedulerThreeIndependentChildrenAndSerialBoundary(t *testing.T) 
 					t.Errorf("missing successful child result: %+v", msg)
 				}
 			}
-			if !strings.Contains(calls[3].Content, "prompt is required") {
+			if calls[3].Content != `{"error":"tool_failed"}` {
 				t.Errorf("validation error was lost: %+v", calls[3])
 			}
 			writeSelectionReply(w, "root done")

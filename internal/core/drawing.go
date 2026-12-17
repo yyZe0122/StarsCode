@@ -4,6 +4,7 @@ import (
 	"context"
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
+	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
 	"github.com/yyZe0122/starscode/v2/internal/providers"
 	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
@@ -31,8 +32,8 @@ func (c *Core) offerDrawing(call *scheduledCall, opts *driver.TurnOptions) {
 	g := call.image
 	attempt := len(current.rejectedTargets)
 	var image providerapi.MediaRef
-	if call.run.rootInputMedia != nil {
-		image = *call.run.rootInputMedia
+	if len(call.run.rootInputMedia) == 1 {
+		image = call.run.rootInputMedia[0]
 	}
 	var output driver.TurnOptions
 	c.requestImage(call, &output)
@@ -73,6 +74,9 @@ func (c *Core) offerDrawing(call *scheduledCall, opts *driver.TurnOptions) {
 		if err := c.claimDrawing(ctx, call, g, current.selection, attempt, claim); err != nil {
 			return empty, err
 		}
+		ctx = providers.WithModelDispatch(ctx, func() error {
+			return c.recordModelCall(call, attempt)(model.SelectionRef, model.ModelID, "drawing", model.Protocol != providerconfig.ProtocolAnthropicMessages)
+		})
 		result, err := provider.Complete(ctx, request)
 		t.mu.Lock()
 		defer t.mu.Unlock()

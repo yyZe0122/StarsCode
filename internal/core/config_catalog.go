@@ -78,7 +78,7 @@ func (c *Core) ConfigCatalog(p localipc.ConfigCatalogParams) (result localipc.Co
 				index++
 				continue
 			}
-			item := localipc.CatalogItem{ProviderID: inst.ID, Driver: inst.Driver, Manual: inst.Manual,
+			item := localipc.CatalogItem{DisplayName: inst.DisplayName, Enabled: inst.Enabled, UsageAccess: inst.UsageAccess, ProviderID: inst.ID, Driver: inst.Driver, Manual: inst.Manual,
 				Name: inst.Models[key], Capabilities: c.catalogCapabilities(data, inst, key)}
 			if key != "" {
 				item.Model = inst.ID + "/" + key
@@ -110,6 +110,10 @@ func blocked(reason string) localipc.Capability {
 }
 
 func (c *Core) catalogCapabilities(data providerconfig.CatalogData, inst providerconfig.CatalogInstance, key string) localipc.CatalogCapabilities {
+	if !inst.Enabled {
+		b := blocked("instance_disabled")
+		return localipc.CatalogCapabilities{Root: b, Plan: b, Explore: b, Child: b, HostTasks: b, Resume: b, Handoff: b, Web: b, Worktree: b}
+	}
 	a, known := c.drivers.lookup(inst.Driver)
 	caps := a.caps
 	var profileMissing bool
@@ -121,6 +125,7 @@ func (c *Core) catalogCapabilities(data providerconfig.CatalogData, inst provide
 		requiresEmptyRules = !limits.SystemPromptAppend
 		caps.StrictPlan = caps.StrictPlan && limits.StrictPlan
 		caps.HostTasks = caps.HostTasks && limits.HostTasks
+		caps.CanBeChild = caps.CanBeChild && profile.Name == providerconfig.LocalCommandACPProfile
 		caps.NeedsApprovalBridge = caps.NeedsApprovalBridge || limits.NeedsApprovalBridge
 		caps.NativeResume = caps.NativeResume && limits.NativeResume
 		caps.SupportsHandoff = caps.SupportsHandoff && limits.SupportsHandoff
@@ -168,6 +173,7 @@ func (c *Core) catalogCapabilities(data providerconfig.CatalogData, inst provide
 		if inst.Driver == providerconfig.ACPDriver {
 			out.Resume.Conditions = []string{"verified_rule_free_session"}
 			if inst.Profile == providerconfig.LocalCommandACPProfile {
+				out.Child, out.HostTasks = out.Root, out.Root
 				out.Resume.Conditions = append(out.Resume.Conditions, "acp_resume_required")
 			}
 		}

@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -19,18 +18,21 @@ import (
 )
 
 func TestRuleLanguageEmptyOnlyAdmission(t *testing.T) {
-	config, dir, home := t.TempDir(), t.TempDir(), t.TempDir()
-	t.Setenv("HOME", home)
-	t.Setenv("USERPROFILE", home)
-	if err := os.Mkdir(filepath.Join(home, ".gemini"), 0700); err != nil {
-		t.Fatal(err)
-	}
+	config, dir := t.TempDir(), t.TempDir()
+	program := filepath.Join(config, "never-installed.exe")
 	writeSelectionConfig(t, config, fmt.Sprintf(`{"model":"test/model","provider":{
 		"test":{"options":{"baseURL":"https://example.invalid"}},
 		"kimi":{"driver":"acp","acp_profile":"kimi-code","executable":%[1]q},
 		"agy":{"driver":"antigravity","auth_mode":"local","executable":%[1]q}},
-		"chat":{"max_iterations":0},"mcp":{"enabled":true}}`, filepath.Join(config, "never-installed.exe")))
+		"chat":{"max_iterations":0},"mcp":{"enabled":true}}`, program))
 	c := startTestCore(t, config, newTestListener(), nil, noACPBackend(t))
+	// Exercise rule admission without probing a locally authenticated release.
+	agy := c.drivers[providerconfig.AntigravityDriver]
+	agy.prepare = func(_ *Core, _ *providerconfig.Snapshot, selected driver.Selection) (driverBinding, error) {
+		selected.Provider = "agy"
+		return driverBinding{selection: selected, modelID: "chat", address: "local"}, nil
+	}
+	c.drivers[providerconfig.AntigravityDriver] = agy
 	for _, target := range []struct{ id, model string }{{providerconfig.ACPDriver, acpTestModel}, {providerconfig.AntigravityDriver, "agy/chat"}} {
 		for _, lang := range []promptlang.Language{promptlang.ZH, promptlang.EN} {
 			p := localipc.StartTurnParams{Workspace: dir, Driver: &target.id, Model: &target.model, PromptLanguage: lang}

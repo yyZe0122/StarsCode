@@ -10,6 +10,7 @@ import (
 	"github.com/yyZe0122/starscode/v2/internal/contextpack"
 	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
+	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
 	"github.com/yyZe0122/starscode/v2/internal/providers"
 	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
@@ -191,7 +192,13 @@ func (c *Core) importSummary(ctx context.Context, call *scheduledCall, m *import
 	child, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	result.Attempted = true
+	child = providers.WithModelDispatch(child, func() error {
+		return c.recordModelCall(call, 0)(route.Model, model.ModelID, "handoff", model.Protocol != providerconfig.ProtocolAnthropicMessages)
+	})
 	reply, err := provider.Complete(child, req)
+	if measureErr := c.measureImport(call, reply.Usage); measureErr != nil {
+		return "", measureErr
+	}
 	if parentErr := check(); parentErr != nil {
 		return "", parentErr
 	}

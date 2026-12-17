@@ -207,8 +207,8 @@ func TestOfficialCLICheckSavedVersions(t *testing.T) {
 	}{
 		{"default", claude.PinnedVersion, "verified", 0, "not_checked", "", nil, diagnostics.OK},
 		{"limited", claude.PinnedVersion, "verified", 429, "unknown", "rate_limited", nil, "rate_limited"},
-		{"older", "1.0.0", "unverified", 200, "available", "", new(true), diagnostics.OK},
-		{"newer", "99.0.0", "unverified", 200, "available", "", new(false), diagnostics.OK},
+		{"older", "1.0.0", "unverified", 200, "available", "", new(true), diagnostics.Failed},
+		{"newer", "99.0.0", "unverified", 200, "available", "", new(false), diagnostics.Failed},
 		{"unknown", "private-marker", "unknown", 200, "available", "", nil, diagnostics.Failed},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -226,6 +226,9 @@ func TestOfficialCLICheckSavedVersions(t *testing.T) {
 			requireUpdateFrame(t, got)
 			r := got.OfficialCLICheck
 			local := localipc.LocalCLI{State: "detected", Version: tc.version, SHA256: "not_applicable"}
+			if tc.compatibility == "unverified" && (r.Failure == nil || r.Failure.Code != "version_mismatch" || r.Failure.Source != "agentenv") {
+				t.Fatalf("missing version failure: %+v", r.Failure)
+			}
 			if tc.compatibility == "unknown" {
 				local.State, local.Version = "unknown", ""
 			}
@@ -283,7 +286,7 @@ func TestOfficialCLICheckUnsupportedAndErrors(t *testing.T) {
 	reject := func(id, expected string, code localipc.CommandError) {
 		t.Helper()
 		got, err := c.OfficialCLICheck(t.Context(), localipc.OfficialCLICheckParams{ProviderID: id, ExpectedRevision: expected, CheckUpstream: true})
-		if err != code || got != (localipc.OfficialCLICheckResult{}) {
+		if !errors.Is(err, code) || got != (localipc.OfficialCLICheckResult{}) {
 			t.Fatalf("expected only the fixed code %s", code)
 		}
 	}

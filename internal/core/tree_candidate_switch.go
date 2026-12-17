@@ -137,7 +137,7 @@ func (s *treeState) checkCandidateSwitch(row candidateSwitchRecord, history v2Dr
 			return driver.BindingMismatch
 		}
 		if row.Binding.ConfigEffects != s.firstBinding.ConfigEffects ||
-			next.Driver != driver.NativeID && len(s.rootMediaIDs[call.selection.BackendRef]) != 0 {
+			!rule.acceptsMedia(s.rootMedia(call.selection)) {
 			return driver.BindingMismatch
 		}
 	} else if !rule.canBeChild || next.Driver == driver.NativeID && next.BackendRef != id ||
@@ -180,6 +180,7 @@ func (s *treeState) applyCandidateSwitch(seq int64, row candidateSwitchRecord) {
 		prior = s.rootEvidence()
 	}
 	call.rejectedTargets = append(call.rejectedTargets, prior.candidateTarget())
+	call.mainCall, call.compactCall, call.drawingCall = 0, 0, 0
 	call.selection = driver.Selection(row.Selection)
 	call.requireApproval = row.Binding.PermissionMode == "approval"
 	// Lower only this invocation's ceiling. The Native request already
@@ -196,7 +197,9 @@ func (s *treeState) applyCandidateSwitch(seq int64, row candidateSwitchRecord) {
 		s.setRootBinding(seq, call.selection)
 		if ids := s.rootMediaIDs[old.BackendRef]; len(ids) != 0 {
 			delete(s.rootMediaIDs, old.BackendRef)
-			s.rootMediaIDs[call.selection.BackendRef] = ids
+			if call.selection.Driver == driver.NativeID {
+				s.rootMediaIDs[call.selection.BackendRef] = ids
+			}
 		}
 	} else {
 		node := s.nodes[row.TaskID]

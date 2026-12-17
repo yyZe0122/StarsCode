@@ -15,8 +15,9 @@ import (
 )
 
 type diffGit struct {
-	core    *Core
-	program string
+	core     *Core
+	program  string
+	commonID string
 }
 
 var errDiffOutputLimit = errors.New("Git output exceeded the workspace diff limit")
@@ -36,6 +37,10 @@ func (w *diffOutput) Write(p []byte) (int, error) {
 }
 
 func (g diffGit) run(ctx context.Context, dir string, input []byte, args ...string) ([]byte, error) {
+	return g.runWithStderr(ctx, dir, input, io.Discard, args...)
+}
+
+func (g diffGit) runWithStderr(ctx context.Context, dir string, input []byte, stderr io.Writer, args ...string) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -45,7 +50,7 @@ func (g diffGit) run(ctx context.Context, dir string, input []byte, args ...stri
 		"-c", "credential.helper=", "-c", "color.ui=false",
 	}, args...)...)
 	var out diffOutput
-	cmd.Stdout, cmd.Stderr = &out, io.Discard
+	cmd.Stdout, cmd.Stderr = &out, stderr
 	if _, err := g.core.waitGit(ctx, nil, cmd, nil); err != nil {
 		return nil, errGitFailed
 	}
@@ -155,6 +160,7 @@ func (c *Core) openDiffGit(ctx context.Context, root, id string) (diffGit, error
 	if err != nil || checkout.repoID != id || !sameWorktreePath(checkout.gitDir, admin) || !sameWorktreePath(checkout.commonDir, common) {
 		return git, errUnsafeRepository
 	}
+	git.commonID = checkout.commonID
 	return git, nil
 }
 

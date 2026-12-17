@@ -220,7 +220,8 @@ func TestClaudeHandoffRoundTripRulesUsageAndColdQueries(t *testing.T) {
 			if id == "to-claude" {
 				n = 3
 			}
-			want := providerapi.Usage{InputTokens: 11 * n, OutputTokens: 7 * n, TotalTokens: 26 * n, CacheWriteTokens: 3 * n, CacheReadTokens: 5 * n}
+			want := providerapi.Usage{Reported: providerapi.UsageInput | providerapi.UsageOutput | providerapi.UsageTotal | providerapi.UsageCacheRead | providerapi.UsageCacheWrite,
+				Cost: providerapi.Cost{Currency: "USD", Micros: 100000_000000}, InputTokens: 11 * n, OutputTokens: 7 * n, TotalTokens: 26 * n, CacheWriteTokens: 3 * n, CacheReadTokens: 5 * n}
 			got := tree.state.rootBackends[backendIdentity{driver: target.Driver, provider: target.Provider, ref: target.BackendRef}].usage
 			if got != want {
 				t.Fatalf("cumulative usage for %s = %+v, want %+v", id, got, want)

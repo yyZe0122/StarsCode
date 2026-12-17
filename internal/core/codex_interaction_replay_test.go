@@ -28,13 +28,10 @@ func TestCodexSandboxAndPreTurnRequests(t *testing.T) {
 			if behavior == "request-during-rules" || strings.HasPrefix(behavior, "early-overflow") {
 				run := f.start(t, c, f.params())
 				finish := f.finish(t, run, failed)
-				want := "unsupported server request"
-				if strings.HasPrefix(behavior, "early-overflow") {
-					want = "too many Codex messages before turn/start response"
-				} else if slices.Contains(f.methods(t), "turn/start") {
+				if behavior == "request-during-rules" && slices.Contains(f.methods(t), "turn/start") {
 					t.Fatal("rule injection request reached turn/start")
 				}
-				if !strings.Contains(finish.Error, want) {
+				if !matchesOfficialFinish(finish, "codex", "turn_failed") {
 					t.Fatalf("wrong pre-turn failure: %+v", finish)
 				}
 				assertCodexLedger(t, f, run, 0, 0, 1)
@@ -121,7 +118,7 @@ func TestCodexColdInteractionReplayRejectsOldDecisionsAndDamagedLedger(t *testin
 		method string
 		params any
 	}{{localipc.GetInteraction, p}, {method, payload}} {
-		if got := callWire(t, peer, req.method, req.method, req.params); got != (localipc.Error{RequestID: req.method, Code: string(errRunUnresolved)}) {
+		if got := callWire(t, peer, req.method, req.method, req.params); !matchesCommandError(got, req.method, string(errRunUnresolved)) {
 			t.Fatalf("cold generation exposed or consumed an unfinished interaction: %+v", got)
 		}
 	}

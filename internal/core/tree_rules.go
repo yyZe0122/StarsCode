@@ -190,7 +190,7 @@ func (s *treeState) nativeTaskStart(e driver.Event) bool {
 func (s *treeState) checkTaskRules(row outputRecord, history v2DriverRules) error {
 	driverID := s.calls[row.Event.TaskID].selection.Driver
 	if row.Event.Type == "task_start" && history[driverID].official {
-		if row.Rules == nil {
+		if row.Rules == nil || driverID == v2ACPDriver && row.Rules.Bytes != 0 {
 			return fmt.Errorf("missing committed %s child rules", history[driverID].name)
 		}
 		return row.Rules.validate(driverID, s.nodes[row.Event.TaskID].profile.Ref, s.promptLanguage, history)

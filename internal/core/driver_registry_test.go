@@ -435,12 +435,12 @@ func TestReportingHandleCommitsCleanupFailure(t *testing.T) {
 						}
 					}
 				}
-				if end.Event.Type != "task_end" || end.Event.State != driver.TaskFailed || end.Event.Text != closeErr.Error() || scope != "" || cause != "" {
+				if end.Event.Type != "task_end" || end.Event.State != driver.TaskFailed || end.Event.Text != "turn_failed" || end.Failure == nil || !end.Failure.Valid() || scope != "" || cause != "" {
 					t.Fatalf("unexpected child or parent terminal: %+v, %+v", end, finish)
 				}
 				scope, cause = end.ReclaimScope, end.ReclaimError
 			}
-			if tc.record && (scope != proctree.Unconfirmed || cause != closeErr.Error()) || !tc.record && (scope != "" || cause != "") {
+			if tc.record && (scope != proctree.Unconfirmed || cause != "turn_failed") || !tc.record && (scope != "" || cause != "") {
 				t.Fatalf("recorded reclamation = %q, %q", scope, cause)
 			}
 			if err := c.Close(); tc.record && err != nil || !tc.record && !errors.Is(err, closeErr) {

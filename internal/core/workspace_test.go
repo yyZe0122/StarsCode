@@ -115,7 +115,7 @@ func TestWorkspaceSingleFlightAliasAndIndependentFactory(t *testing.T) {
 		}
 		peer := connectTest(t, l)
 		params := localipc.StartTurnParams{Workspace: dirB, Input: "another"}
-		if got := callWire(t, peer, "failed", "start_turn", params); got != (localipc.Error{RequestID: "failed", Code: "engine_error"}) {
+		if got := callWire(t, peer, "failed", "start_turn", params); !matchesCommandError(got, "failed", "engine_error") {
 			t.Fatalf("failed factory receipt = %#v", got)
 		}
 		resultWire[localipc.StartTurnResult](t, callWire(t, peer, "retry", "start_turn", params), "retry")

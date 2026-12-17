@@ -5,10 +5,14 @@ import (
 	"errors"
 
 	"github.com/yyZe0122/starscode/v2/internal/diagnostics"
+	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
-func (c *Core) recordTurnDiagnostic(op diagnostics.Operation, r *turn, result diagnostics.Result) {
+func (c *Core) recordTurnDiagnostic(op diagnostics.Operation, r *turn, result diagnostics.Result, failure ...*providerapi.Failure) {
 	var fields diagnostics.Fields
+	if len(failure) != 0 && result != diagnostics.Cancelled && result != diagnostics.OK {
+		fields.Failure = failure[0]
+	}
 	// Only a claimed turn establishes both IDs, even for a valid-looking resume ID.
 	if r != nil {
 		fields.TreeID, fields.RunID = r.tree.id, r.id

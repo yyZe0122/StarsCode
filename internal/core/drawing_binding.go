@@ -60,6 +60,9 @@ func drawingDriver(id string) bool {
 
 func (c *Core) drawingModel(snapshot *providerconfig.Snapshot, ref string) (*providerconfig.Resolved, error) {
 	id, err := snapshot.ModelDriver(ref)
+	if err == providerconfig.ErrInstanceDisabled {
+		return nil, err
+	}
 	if err != nil || id != driver.NativeID {
 		return nil, driver.ModalityUnsupported
 	}
@@ -92,6 +95,9 @@ func (c *Core) bindDrawing(choice *rootChoice, base rootCandidate, negotiated, h
 		d = drawingBinding{Allowed: true}
 		if ref := snapshot.Roles[providerconfig.RoleImage]; ref != "" {
 			target, err := prepareNative(nil, snapshot, driver.Selection{Driver: driver.NativeID, Model: ref})
+			if err == providerconfig.ErrInstanceDisabled {
+				return err
+			}
 			if err != nil {
 				// A missing key on a new segment disables drawing, including
 				// self-generation. Ordinary text does not require this key.
@@ -109,6 +115,9 @@ func (c *Core) bindDrawing(choice *rootChoice, base rootCandidate, negotiated, h
 	d.Active = false
 	if ref := d.target(selected.Model); negotiated && ref != "" {
 		_, err := c.drawingModel(snapshot, ref)
+		if err == providerconfig.ErrInstanceDisabled {
+			return err
+		}
 		d.Active = err == nil
 	}
 	if choice.adapter.kind == officialDriver {

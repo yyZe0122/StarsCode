@@ -15,6 +15,7 @@ import (
 	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
 	"github.com/yyZe0122/starscode/v2/internal/session"
+	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
 func codexRootCall(t *testing.T, c *Core, run localipc.StartTurnResult) *scheduledCall {
@@ -79,7 +80,7 @@ func TestCodexApprovalYieldsAndWaitsForSlotWithClocks(t *testing.T) {
 			state, cancels := cancelled, 1
 			switch mode {
 			case "resume":
-				if finish := other.finish(t, b, failed); !strings.Contains(finish.Error, "task_budget_exceeded") {
+				if finish := other.finish(t, b, failed); !matchesOfficialFinish(finish, "codex", "turn_failed") || !errors.Is(context.Cause(bCall.ctx), driver.TaskBudgetExceeded) {
 					t.Fatalf("B's effective clock did not expire: %+v", finish)
 				}
 				state, cancels = completed, 0
@@ -92,8 +93,9 @@ func TestCodexApprovalYieldsAndWaitsForSlotWithClocks(t *testing.T) {
 				}
 			}
 			finish := f.finish(t, a, state)
-			if mode == "deadline" && !strings.Contains(finish.Error, "deadline exceeded") ||
-				mode == "revoked" && !strings.Contains(finish.Error, "withdrew a pending server request") {
+			if mode != "resume" && !matchesOfficialFinish(finish, "codex", "turn_failed") ||
+				mode == "deadline" && !errors.Is(context.Cause(aCall.ctx), context.DeadlineExceeded) ||
+				mode == "revoked" && !strings.Contains(context.Cause(aCall.ctx).Error(), "withdrew a pending server request") {
 				t.Fatalf("wrong queued terminal reason: %+v", finish)
 			}
 			if mode != "resume" {
@@ -112,6 +114,16 @@ func TestCodexApprovalYieldsAndWaitsForSlotWithClocks(t *testing.T) {
 	}
 }
 
+func approvalErrorCode(behavior string) string {
+	switch behavior {
+	case "approval-crash", "approval-eof":
+		return "process_exit"
+	case "approval-protocol-error":
+		return "protocol_invalid"
+	}
+	return "turn_failed"
+}
+
 func TestCodexWaitingApprovalCancellationAndBackendFailure(t *testing.T) {
 	install := newCodexInstall(t)
 	for _, tc := range []struct {
@@ -123,10 +135,10 @@ func TestCodexWaitingApprovalCancellationAndBackendFailure(t *testing.T) {
 		{"close", "approval-hold", cancelled, "context canceled", false},
 		{"revoke", "approval-revoked", failed, "withdrew a pending server request", false},
 		{"completed", "approval-premature", failed, "unresolved server request", false},
-		{"crash", "approval-crash", failed, "unexpected EOF or exit", false},
-		{"EOF", "approval-eof", failed, "unexpected EOF", false},
-		{"descendants keep pipes", "approval-crash", failed, "unexpected EOF or exit", true},
-		{"protocol error", "approval-protocol-error", failed, "invalid Codex RPC message", false},
+		{"crash", "approval-crash", failed, "process_exit", false},
+		{"EOF", "approval-eof", failed, "process_exit", false},
+		{"descendants keep pipes", "approval-crash", failed, "process_exit", true},
+		{"protocol error", "approval-protocol-error", failed, "protocol_invalid", false},
 		{"file target drift", "approval-file-drift", failed, "changed its approval targets", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -175,7 +187,7 @@ func TestCodexWaitingApprovalCancellationAndBackendFailure(t *testing.T) {
 			var cause driver.Cancellation
 			cutoff, _ := call.cleanup.Deadline()
 			if !errors.As(context.Cause(call.ctx), &cause) || !cutoff.Equal(cause.At.Add(closeGrace)) ||
-				time.Now().After(cutoff.Add(300*time.Millisecond)) || !strings.Contains(finish.Error, tc.detail) {
+				time.Now().After(cutoff.Add(300*time.Millisecond)) || !strings.Contains(cause.Error(), tc.detail) || !matchesOfficialFinish(finish, "codex", approvalErrorCode(tc.behavior)) {
 				t.Fatalf("cutoff=%v cancellation=%v finish=%+v", cutoff, cause, finish)
 			}
 			if tc.name != "close" {
@@ -199,7 +211,7 @@ func TestCodexCancelsInteractionAppendWhileReading(t *testing.T) {
 	install := newCodexInstall(t)
 	for _, test := range []struct{ name, behavior, state, detail string }{
 		{"revoked", "approval-revoked", failed, "withdrew a pending server request"},
-		{"crashed", "approval-crash", failed, "unexpected EOF or exit"},
+		{"crashed", "approval-crash", failed, "process_exit"},
 		{"cancel run", "approval-hold", cancelled, "context canceled"},
 		{"deadline", "approval-hold", cancelled, "deadline exceeded"},
 		{"close", "approval-hold", cancelled, "context canceled"},
@@ -221,6 +233,7 @@ func TestCodexCancelsInteractionAppendWhileReading(t *testing.T) {
 				params.TimeoutMS = new(1500)
 			}
 			run := f.start(t, c, params)
+			call := codexRootCall(t, c, run)
 			select {
 			case <-enter:
 			case <-time.After(5 * time.Second):
@@ -239,7 +252,7 @@ func TestCodexCancelsInteractionAppendWhileReading(t *testing.T) {
 			default:
 				f.write(t, ".trigger-backend", "go")
 			}
-			if finish := f.finish(t, run, test.state); !strings.Contains(finish.Error, test.detail) {
+			if finish := f.finish(t, run, test.state); !matchesOfficialFinish(finish, "codex", approvalErrorCode(test.behavior)) || !strings.Contains(context.Cause(call.ctx).Error(), test.detail) {
 				t.Fatalf("blocked interaction append finished as %+v", finish)
 			}
 			assertCodexLedger(t, f, run, 0, 0, 1)
@@ -281,6 +294,7 @@ func TestCodexResponseWriteIsReclaimedWithoutRetry(t *testing.T) {
 				params.TimeoutMS = new(1650)
 			}
 			run := f.start(t, c, params)
+			call := codexRootCall(t, c, run)
 			answerCodexLargeQuestion(t, c, run)
 			f.awaitMethod(t, "server-reply-prefix")
 			switch test.name {
@@ -294,11 +308,16 @@ func TestCodexResponseWriteIsReclaimedWithoutRetry(t *testing.T) {
 				}
 			}
 			finish := f.finish(t, run, test.state)
-			if !strings.Contains(finish.Error, test.detail) ||
-				(!strings.Contains(finish.Error, "write outcome is unknown") && !strings.Contains(finish.Error, "response write failed")) ||
+			cause := context.Cause(call.ctx)
+			want := "turn_failed"
+			// A crash can interrupt the pipe write before the process monitor sees the exit.
+			if f := providerapi.FailureOf(cause); test.name == "crash" && f != nil && f.Code == "process_exit" {
+				want = "process_exit"
+			}
+			if !matchesOfficialFinish(finish, "codex", want) || !strings.Contains(cause.Error(), test.detail) ||
 				countMethod(f.methods(t), "server-reply-prefix") != 1 || len(codexReplies(t, f)) != 0 ||
 				slices.Contains(f.methods(t), "effect") || countMethod(f.methods(t), "turn/interrupt") > 1 {
-				t.Fatalf("unexpected write result: %+v, trace %v", finish, f.methods(t))
+				t.Fatalf("unexpected write result: %+v, cause %v, trace %v", finish, cause, f.methods(t))
 			}
 			assertCodexLedger(t, f, run, 3, 3, 1)
 		})
@@ -334,7 +353,7 @@ func TestCodexFullReplyAfterOverlapPreservesFirstFailure(t *testing.T) {
 				!strings.HasPrefix(replies[0].Text, `{"answers":`) || countMethod(f.methods(t), "server-reply-prefix") != 1 {
 				t.Fatalf("fixture did not read one complete reply and send completion: %v", f.methods(t))
 			}
-			if finish.Error != test.reason {
+			if test.state == failed && !matchesOfficialFinish(finish, "codex", "turn_failed") || test.state == completed && !matchesOfficialFinish(finish, "codex", "") {
 				t.Fatalf("wrong terminal reason after a complete write: %+v", finish)
 			}
 			cancels := 0
@@ -364,7 +383,7 @@ func TestCodexUnsupportedRequestWaitsForActiveReplyWrite(t *testing.T) {
 		t.Fatal("the unsupported request did not seal the call")
 	}
 	f.write(t, ".drain-question-response", "go")
-	if finish := f.finish(t, run, failed); finish.Error != "Codex sent an unsupported server request" {
+	if finish := f.finish(t, run, failed); !matchesOfficialFinish(finish, "codex", "turn_failed") || !strings.Contains(context.Cause(call.ctx).Error(), "unsupported server request") {
 		t.Fatalf("wrong terminal reason for unsupported request: %+v", finish)
 	}
 	replies := codexReplies(t, f)

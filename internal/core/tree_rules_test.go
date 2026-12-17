@@ -295,7 +295,7 @@ func assertDamagedRuleTree(t *testing.T, config string, log *session.TreeLog, tr
 	requireCode(t, err, errStorage)
 	peer := versionedPeer(t, l, 2, localipc.TurnRules)
 	frame := callWire(t, peer, "query", localipc.TurnRules, localipc.TurnRulesParams{TreeID: tree, RunID: run})
-	if frame != (localipc.Error{RequestID: "query", Code: "storage_error"}) {
+	if !matchesCommandError(frame, "query", "storage_error") {
 		t.Fatalf("damaged rule query = %+v", frame)
 	}
 }

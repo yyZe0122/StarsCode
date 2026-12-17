@@ -77,7 +77,7 @@ func TestProviderHostLocalAndRejectedInputs(t *testing.T) {
 		checkProviderHostObservation(t, r.Auth, "unknown", "", false)
 		if tc.reason != "" {
 			_, err := c.ProviderModelsDiscover(t.Context(), localipc.ProviderModelsDiscoverParams{ProviderID: tc.id})
-			if err != localipc.CommandError(tc.reason) {
+			if !errors.Is(err, localipc.CommandError(tc.reason)) {
 				t.Fatalf("%s: expected only %s", tc.id, tc.reason)
 			}
 		}
@@ -95,7 +95,7 @@ func TestProviderHostLocalAndRejectedInputs(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, providerconfig.Filename), make([]byte, (1<<20)+1), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := c.ProviderProbe(t.Context(), localipc.ProviderProbeParams{ProviderID: "local"}); err != localipc.CommandError("config_invalid") {
+	if _, err := c.ProviderProbe(t.Context(), localipc.ProviderProbeParams{ProviderID: "local"}); !errors.Is(err, localipc.CommandError("config_invalid")) {
 		t.Fatal("expected a fixed error for an oversized configuration")
 	}
 	if c.snapshot != nil || c.runtimeRevision != "" {
@@ -156,7 +156,7 @@ func TestProviderHostRemoteEvidence(t *testing.T) {
 			result, err := c.ProviderModelsDiscover(t.Context(), localipc.ProviderModelsDiscoverParams{ProviderID: "test"})
 			d := result.ProviderModelsDiscover
 			if tc.reason != "" && tc.reason != "unsupported" {
-				if err != localipc.CommandError(tc.reason) || d.State != "" || d.IDs != nil {
+				if !errors.Is(err, localipc.CommandError(tc.reason)) || d.State != "" || d.IDs != nil {
 					t.Fatalf("expected only %s", tc.reason)
 				}
 				return

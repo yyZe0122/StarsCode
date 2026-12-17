@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"sync/atomic"
 	"testing"
@@ -48,7 +49,7 @@ func requireWorkspaceDiagnostics(t *testing.T, c *Core, wantLoads, wantOpens []d
 			continue
 		}
 		live, err := c.LogsLive(e.Seq)
-		if err != nil || live.Entry != e || e.Component != "core" || e.Fields != (diagnostics.Fields{InstanceID: c.InstanceID()}) ||
+		if err != nil || !reflect.DeepEqual(live.Entry, e) || e.Component != "core" || e.Fields != (diagnostics.Fields{InstanceID: c.InstanceID(), Failure: e.Failure}) || (e.Failure != nil) != (e.Operation == diagnostics.SnapshotLoad && e.Result == diagnostics.Failed) ||
 			bytes.Contains(line, []byte("SENSITIVE")) {
 			t.Fatalf("unexpected or unredacted %s entry at %d", e.Operation, e.Seq)
 		}

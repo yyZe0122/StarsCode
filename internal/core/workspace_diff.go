@@ -29,7 +29,15 @@ const (
 
 // WorkspaceDiff does not acquire an Engine, a session or a task workspace.
 func (c *Core) WorkspaceDiff(ctx context.Context, p localipc.WorkspaceDiffParams) (localipc.WorkspaceDiffResult, error) {
-	var result localipc.WorkspaceDiffResult
+	page, err := workspaceGitQuery(ctx, c, func(ctx context.Context) (localipc.WorkspaceDiffPage, error) {
+		return c.readWorkspaceDiff(ctx, p)
+	})
+	return localipc.WorkspaceDiffResult{WorkspaceDiff: page}, err
+}
+
+// Each read, including all nested Git probes, shares one shutdown and timeout budget.
+func workspaceGitQuery[T any](ctx context.Context, c *Core, read func(context.Context) (T, error)) (T, error) {
+	var result T
 	if c.ephemeral {
 		return result, localipc.CommandError("unsupported_command")
 	}
@@ -46,7 +54,7 @@ func (c *Core) WorkspaceDiff(ctx context.Context, p localipc.WorkspaceDiffParams
 	deadline, _ := ctx.Deadline()
 	ctx = proctree.WithTeardownDeadline(ctx, deadline)
 
-	page, err := c.readWorkspaceDiff(ctx, p)
+	page, err := read(ctx)
 	if c.life.Err() != nil {
 		return result, errClosing
 	}
@@ -59,8 +67,7 @@ func (c *Core) WorkspaceDiff(ctx context.Context, p localipc.WorkspaceDiffParams
 	if err != nil {
 		return result, err
 	}
-	result.WorkspaceDiff = page
-	return result, nil
+	return page, nil
 }
 
 func (c *Core) readWorkspaceDiff(ctx context.Context, p localipc.WorkspaceDiffParams) (localipc.WorkspaceDiffPage, error) {
@@ -109,6 +116,40 @@ type diffTarget struct {
 	oids    []string
 }
 
+// Both workspace Git queries use porcelain v2 with renames disabled.
+// An empty name skips Git's directory record for a nested checkout.
+func parseDiffRecord(record []byte) (name, x, y string, fields []string, err error) {
+	switch {
+	case bytes.HasPrefix(record, []byte("? ")):
+		name = string(record[2:])
+		if strings.HasSuffix(name, "/") {
+			return "", "", "", nil, nil
+		}
+	case bytes.HasPrefix(record, []byte("u ")):
+		fields = strings.SplitN(string(record), " ", 11)
+		if len(fields) != 11 {
+			return "", "", "", nil, errGitFailed
+		}
+		name, y = fields[10], "U"
+	case bytes.HasPrefix(record, []byte("1 ")):
+		fields = strings.SplitN(string(record), " ", 9)
+		if len(fields) != 9 || len(fields[1]) != 2 || fields[1] == ".." ||
+			!objectIDPattern.MatchString(fields[6]) || !objectIDPattern.MatchString(fields[7]) || len(fields[6]) != len(fields[7]) {
+			return "", "", "", nil, errGitFailed
+		}
+		x, y, name = fields[1][:1], fields[1][1:], fields[8]
+		if !strings.Contains(".AMDT", x) || !strings.Contains(".AMDT", y) {
+			return "", "", "", nil, errGitFailed
+		}
+	default:
+		return "", "", "", nil, errGitFailed
+	}
+	if !localipc.ValidDiffPath(name) {
+		return "", "", "", nil, errUnsafeRepository
+	}
+	return name, x, y, fields, nil
+}
+
 // A porcelain record contributes zero, one or two rows. Keep both sides of
 // a mixed record together even at the item, path or command output limit.
 func listDiffEntries(ctx context.Context, raw []byte, root, workspaceID, wanted string, page *localipc.WorkspaceDiffPage) (diffTarget, error) {
@@ -123,36 +164,12 @@ func listDiffEntries(ctx context.Context, raw []byte, root, workspaceID, wanted 
 			return selected, errGitFailed
 		}
 		raw = rest
-		var name, x, y string
-		var fields []string
-		switch {
-		case bytes.HasPrefix(record, []byte("? ")):
-			name = string(record[2:])
-			// Git reports a nested repository as a directory, not a file.
-			if strings.HasSuffix(name, "/") {
-				continue
-			}
-		case bytes.HasPrefix(record, []byte("u ")):
-			fields = strings.SplitN(string(record), " ", 11)
-			if len(fields) != 11 {
-				return selected, errGitFailed
-			}
-			name, y = fields[10], "U"
-		case bytes.HasPrefix(record, []byte("1 ")):
-			fields = strings.SplitN(string(record), " ", 9)
-			if len(fields) != 9 || len(fields[1]) != 2 || fields[1] == ".." ||
-				!objectIDPattern.MatchString(fields[6]) || !objectIDPattern.MatchString(fields[7]) || len(fields[6]) != len(fields[7]) {
-				return selected, errGitFailed
-			}
-			x, y, name = fields[1][:1], fields[1][1:], fields[8]
-			if !strings.Contains(".AMDT", x) || !strings.Contains(".AMDT", y) {
-				return selected, errGitFailed
-			}
-		default:
-			return selected, errGitFailed
+		name, x, y, fields, err := parseDiffRecord(record)
+		if err != nil {
+			return selected, err
 		}
-		if !localipc.ValidDiffPath(name) {
-			return selected, errUnsafeRepository
+		if name == "" {
+			continue
 		}
 		count := 1
 		if x != "" && x != "." && y != "." {

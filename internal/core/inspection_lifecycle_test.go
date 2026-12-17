@@ -222,7 +222,7 @@ func TestInspectionSavedInputsAndFailures(t *testing.T) {
 		op := mustBeginInspection(t, c, t.Context(), id, 0)
 		defer op.end()
 		got, rev, err := op.target(expected)
-		if got != (providerconfig.InspectionTarget{}) || rev != wantRevision || err != want {
+		if got != (providerconfig.InspectionTarget{}) || rev != wantRevision || !errors.Is(err, want) {
 			t.Fatalf("expected only the fixed failure %v and its applicable revision", want)
 		}
 	}
