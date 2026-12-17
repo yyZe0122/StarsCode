@@ -101,16 +101,19 @@ func ReadLimited(reader io.Reader, maximum int64) ([]byte, error) {
 // A transport error can quote a malformed HTTP trailer. Only propagate
 // trusted sentinel errors needed for cancellation, limits and retries.
 func bodyReadError(err error) error {
-	for _, cause := range []error{context.Canceled, context.DeadlineExceeded, io.ErrUnexpectedEOF, bufio.ErrTooLong} {
+	if errors.Is(err, context.Canceled) {
+		return context.Canceled
+	}
+	for _, cause := range []error{context.DeadlineExceeded, io.ErrUnexpectedEOF, bufio.ErrTooLong} {
 		if errors.Is(err, cause) {
-			return cause
+			return providerapi.WithFailure(cause, ResponseFailure(cause))
 		}
 	}
 	var networkError net.Error
 	if errors.As(err, &networkError) && networkError.Timeout() {
-		return context.DeadlineExceeded
+		return providerapi.WithFailure(context.DeadlineExceeded, transportFailure(err))
 	}
-	return errors.New("cannot read provider response")
+	return providerapi.WithFailure(errors.New("cannot read provider response"), transportFailure(err))
 }
 
 func NetworkError(provider string, ctx context.Context, err error) error {
@@ -120,13 +123,33 @@ func NetworkError(provider string, ctx context.Context, err error) error {
 	var networkError net.Error
 	if errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) ||
 		(errors.As(err, &networkError) && networkError.Timeout()) {
+		failure := transportFailure(err)
+		if failure.Code == "transport_unknown" {
+			failure = providerapi.NewFailure("timeout")
+		}
 		return &providerapi.ProviderError{
-			Provider: provider, Kind: providerapi.ErrorTimeout, Retryable: true, Err: context.DeadlineExceeded,
+			Failure: failure, Provider: provider, Kind: providerapi.ErrorTimeout, Retryable: true, Err: context.DeadlineExceeded,
 		}
 	}
 	return &providerapi.ProviderError{
-		Provider: provider, Kind: providerapi.ErrorUnavailable, Retryable: true, Err: errors.New("HTTP request failed"),
+		Failure: transportFailure(err), Provider: provider, Kind: providerapi.ErrorUnavailable, Retryable: true, Err: errors.New("HTTP request failed"),
 	}
+}
+
+type modelDispatchKey struct{}
+
+func WithModelDispatch(ctx context.Context, start func() error) context.Context {
+	return context.WithValue(ctx, modelDispatchKey{}, start)
+}
+
+func Dispatch(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if start, ok := ctx.Value(modelDispatchKey{}).(func() error); ok {
+		return start()
+	}
+	return nil
 }
 
 // Do keeps the shared client's normal behavior outside a single attempt.
@@ -138,6 +161,9 @@ func Do(provider string, client *http.Client, req *http.Request, singleAttempt b
 		once := *client
 		once.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 		client = &once
+	}
+	if err := Dispatch(req.Context()); err != nil {
+		return nil, err
 	}
 	response, err := client.Do(req)
 	if err != nil {
@@ -158,10 +184,11 @@ func Do(provider string, client *http.Client, req *http.Request, singleAttempt b
 	if closeErr := response.Body.Close(); readErr == nil && closeErr == nil && req.Context().Err() == nil {
 		failure.Rejection = classify(raw)
 	}
+	failure.Failure = StatusFailure(response, failure.Rejection)
 	return nil, failure
 }
 
-func StatusError(provider string, response *http.Response, redact bool) error {
+func StatusError(provider string, response *http.Response, _ bool) error {
 	kind := providerapi.ErrorProtocol
 	retryable := false
 	switch response.StatusCode {
@@ -177,7 +204,10 @@ func StatusError(provider string, response *http.Response, redact bool) error {
 		}
 	}
 	message := "provider rejected the request"
-	raw, _ := ReadLimited(response.Body, 16<<10)
+	var raw []byte
+	if response.Body != nil {
+		raw, _ = ReadLimited(response.Body, 16<<10)
+	}
 	var details struct {
 		Error struct {
 			Message string          `json:"message"`
@@ -198,17 +228,19 @@ func StatusError(provider string, response *http.Response, redact bool) error {
 		}
 	}
 	detail := errors.New(message)
-	if redact {
-		detail = RedactedDetail(detail, "provider rejected the request")
+	detail = RedactedDetail(detail, "provider rejected the request")
+	var evidence providerapi.RequestRejection
+	if response.StatusCode == 429 {
+		evidence = Rejection(raw)
 	}
 	return &providerapi.ProviderError{
-		Provider: provider, Kind: kind, StatusCode: response.StatusCode, Retryable: retryable,
+		Failure: StatusFailure(response, evidence), Provider: provider, Kind: kind, StatusCode: response.StatusCode, Retryable: retryable,
 		RetryAfter: ParseRetryAfter(response.Header.Get("Retry-After")), Err: detail,
 	}
 }
 
 func Invalid(provider string, err error) error {
-	return &providerapi.ProviderError{Provider: provider, Kind: providerapi.ErrorInvalidRequest, Err: err}
+	return &providerapi.ProviderError{Failure: providerapi.NewFailure("invalid_request"), Provider: provider, Kind: providerapi.ErrorInvalidRequest, Err: err}
 }
 
 func Protocol(provider string, err error) error {
@@ -219,7 +251,7 @@ func Protocol(provider string, err error) error {
 	case *json.UnmarshalTypeError:
 		err = fmt.Errorf("invalid response field type at byte %d", problem.Offset)
 	}
-	return &providerapi.ProviderError{Provider: provider, Kind: providerapi.ErrorProtocol, Retryable: true, Err: err}
+	return &providerapi.ProviderError{Failure: ResponseFailure(err), Provider: provider, Kind: providerapi.ErrorProtocol, Retryable: true, Err: err}
 }
 
 // ParseRetryAfter accepts a delay in seconds or an HTTP date.
@@ -239,7 +271,7 @@ func ParseRetryAfter(value string) time.Duration {
 // NewClient permits long streaming generations while bounding connection setup
 // and the entire request. Callers can impose shorter operation deadlines.
 func NewClient() *http.Client {
-	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport := NewTransport()
 	transport.ResponseHeaderTimeout = 60 * time.Second
 	return &http.Client{Transport: transport, Timeout: 10 * time.Minute}
 }

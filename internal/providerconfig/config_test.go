@@ -2,6 +2,7 @@ package providerconfig
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -118,7 +119,7 @@ func TestSnapshotCatalogAndCandidateValidationUseOwnRoot(t *testing.T) {
 	if _, err := managedInputs(t, a).Apply(ops); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := managedInputs(t, b).Apply(ops); err != ErrInvalid {
+	if _, err := managedInputs(t, b).Apply(ops); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("accepted an output larger than b's context: %v", err)
 	}
 	check := func(s *Snapshot, want modelcatalog.Limits) {

@@ -5,15 +5,21 @@ import (
 	"encoding/json"
 	"errors"
 	"net/url"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
+	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
 // Only these fields may cross the management boundary. In particular neither
 // Provider nor Resolved is an editable projection.
 type ProviderView struct {
+	DisplayName      string              `json:"display_name"`
+	Enabled          bool                `json:"enabled"`
+	UsageAccess      bool                `json:"usage_access"`
 	ID               string              `json:"id"`
 	Driver           string              `json:"driver,omitempty"`
 	Executable       string              `json:"executable,omitempty"`
@@ -48,13 +54,14 @@ type Diagnostic struct {
 }
 
 type Inspection struct {
-	State      string            `json:"state"`
-	Main       string            `json:"main"`
-	Models     map[string]string `json:"models,omitempty"`
-	Roles      taskRoles         `json:"roles,omitzero"`
-	Provider   *ProviderView     `json:"provider,omitempty"`
-	Model      *Model            `json:"model,omitempty"`
-	Diagnostic *Diagnostic       `json:"diagnostic,omitempty"`
+	Failure    *providerapi.Failure `json:"failure,omitempty"`
+	State      string               `json:"state"`
+	Main       string               `json:"main"`
+	Models     map[string]string    `json:"models,omitempty"`
+	Roles      taskRoles            `json:"roles,omitzero"`
+	Provider   *ProviderView        `json:"provider,omitempty"`
+	Model      *Model               `json:"model,omitempty"`
+	Diagnostic *Diagnostic          `json:"diagnostic,omitempty"`
 }
 
 func displayURL(raw string) (string, bool) {
@@ -74,6 +81,21 @@ func displayURL(raw string) (string, bool) {
 	return raw, false
 }
 
+// A settings view may report a missing reference without opening its contents.
+func (in Inputs) missingReference(ref string, value CredentialView) bool {
+	if value.Source == "env" {
+		return !value.ProcessOverride && !value.LocalSet
+	}
+	if path, ok := placeholder(strings.TrimSpace(ref), "file"); ok {
+		if !filepath.IsAbs(path) {
+			path = filepath.Join(in.dir, path)
+		}
+		_, err := os.Stat(filepath.Clean(path))
+		return errors.Is(err, os.ErrNotExist)
+	}
+	return false
+}
+
 func (in Inputs) Inspect(id, key string) Inspection {
 	return in.inspect(id, key, false)
 }
@@ -82,7 +104,12 @@ func (in Inputs) InspectRoles() Inspection {
 	return in.inspect("", "", true)
 }
 
-func (in Inputs) inspect(id, key string, roles bool) Inspection {
+func (in Inputs) inspect(id, key string, roles bool) (result Inspection) {
+	defer func() {
+		if d := result.Diagnostic; d != nil {
+			result.Failure = configProblem(d.File, d.Code, d.Offset)
+		}
+	}()
 	if in.Active == "" {
 		return Inspection{State: "missing"}
 	}
@@ -95,11 +122,14 @@ func (in Inputs) inspect(id, key string, roles bool) Inspection {
 		return Inspection{State: "invalid", Diagnostic: &Diagnostic{in.Active, code, pos}}
 	}
 	env, envErr := parseEnv(bytes.NewReader(in.env), EnvFilename)
-	f, err := in.checkedFile(doc, in.config, nil)
+	f, err := in.checkedFile(doc, nil)
 	view := Inspection{State: "editable"}
 	if err != nil {
 		view.State = "invalid"
 		view.Diagnostic = &Diagnostic{File: in.Active, Code: "invalid_fields"}
+		if f := providerapi.FailureOf(err); f != nil {
+			view.Diagnostic.Offset = f.Offset
+		}
 		// Keep uniquely addressable fields available while repairing a bad
 		// entry. Only a successfully decoded declaration can be projected.
 		f.Model, _ = doc["model"].(string)
@@ -121,7 +151,7 @@ func (in Inputs) inspect(id, key string, roles bool) Inspection {
 	} else if roles {
 		values := configValues{dir: in.dir, env: env}
 		if len(f.Roles) != 0 && slices.ContainsFunc(f.Roles, values.profileCredentials(f).contains) {
-			return Inspection{State: "invalid", Diagnostic: &Diagnostic{File: in.Active, Code: "invalid_fields"}}
+			return Inspection{State: "invalid", Diagnostic: &Diagnostic{File: in.Active, Code: "invalid_fields", Offset: fieldPosition(in.config, "roles")}}
 		}
 		view.Roles = append(taskRoles{}, f.Roles...)
 		slices.Sort(view.Roles)
@@ -131,7 +161,7 @@ func (in Inputs) inspect(id, key string, roles bool) Inspection {
 	if !ok || id == "" {
 		return view
 	}
-	provider := &ProviderView{ID: id, Driver: p.Driver, Executable: p.Executable, ACPProfile: p.ACPProfile, AuthMode: p.AuthMode, Env: p.Env, Type: p.Type, Protocol: p.Protocol}
+	provider := &ProviderView{DisplayName: p.displayName(id), Enabled: p.IsEnabled(), UsageAccess: p.IsUsageAccessEnabled(), ID: id, Driver: p.Driver, Executable: p.Executable, ACPProfile: p.ACPProfile, AuthMode: p.AuthMode, Env: p.Env, Type: p.Type, Protocol: p.Protocol}
 	view.Provider = provider
 	provider.SupportedEfforts = p.SupportedEfforts
 	if p.Driver != "" {
@@ -153,6 +183,18 @@ func (in Inputs) inspect(id, key string, roles bool) Inspection {
 			provider.Options.Headers[name] = credentialView(ref, env)
 		}
 	}
+	if view.State == "editable" && p.IsEnabled() {
+		if in.missingReference(opts.APIKey, provider.Options.APIKey) {
+			view.Failure = in.credentialProblem(id, "apiKey")
+		} else {
+			for name, v := range provider.Options.Headers {
+				if in.missingReference(opts.Headers[name], v) {
+					view.Failure = in.credentialProblem(id, "headers")
+					break
+				}
+			}
+		}
+	}
 	if m, ok := p.Models[key]; ok && key != "" {
 		view.Model = &m
 	}
@@ -172,6 +214,8 @@ type CatalogData struct {
 }
 
 type CatalogInstance struct {
+	DisplayName                   string
+	Enabled, UsageAccess          bool
 	ID, Driver, Profile, Protocol string
 	Models                        map[string]string
 	Efforts                       map[string][]string
@@ -182,11 +226,11 @@ func (in Inputs) Catalog() (CatalogData, error) {
 	if in.Active == "" {
 		return CatalogData{}, nil
 	}
-	doc, _, err := decodeObject(in.config)
+	doc, pos, err := decodeObject(in.config)
 	if err != nil {
-		return CatalogData{}, ErrInvalid
+		return CatalogData{}, providerapi.WithFailure(ErrInvalid, in.parseProblem(err, pos))
 	}
-	file, err := in.checkedFile(doc, in.config, nil)
+	file, err := in.checkedFile(doc, nil)
 	if err != nil {
 		return CatalogData{}, err
 	}
@@ -223,7 +267,7 @@ func catalogData(f File) CatalogData {
 	data := CatalogData{Main: f.Model, Bindings: f.Models, Permissions: EffectPermissions(chat, mcp),
 		Depth: depth, Nodes: nodes, LimitedSteps: chat.MaxIterations > 0, Web: chat.WebEnabled()}
 	for id, p := range f.Provider {
-		inst := CatalogInstance{ID: id, Driver: p.Driver, Profile: p.ACPProfile, Manual: len(p.Models) == 0, Models: map[string]string{}}
+		inst := CatalogInstance{DisplayName: p.displayName(id), Enabled: p.IsEnabled(), UsageAccess: p.IsUsageAccessEnabled(), ID: id, Driver: p.Driver, Profile: p.ACPProfile, Manual: len(p.Models) == 0, Models: map[string]string{}}
 		inst.Efforts = make(map[string][]string, len(p.SupportedEfforts))
 		for key, efforts := range p.SupportedEfforts {
 			inst.Efforts[key] = slices.Clone(efforts)

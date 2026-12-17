@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 	"time"
@@ -146,7 +147,25 @@ type Cost struct {
 	Micros   int64  `json:"micros"`
 }
 
+// UsageFields marks reported counters, including an explicit zero. Nonzero
+// counters are always known. Absent zeroes must not become observations.
+type UsageFields uint8
+
+const (
+	UsageInput UsageFields = 1 << iota
+	UsageOutput
+	UsageTotal
+	UsageCacheRead
+	UsageCacheWrite
+	UsageReasoning
+)
+
+func (f UsageFields) Valid() bool { return f < UsageReasoning<<1 }
+
 type Usage struct {
+	Reported UsageFields `json:"reported,omitempty"`
+	// ReasoningTokens is a breakdown, never added on top of TotalTokens.
+	ReasoningTokens TokenCount `json:"reasoning_tokens,omitempty"`
 	// InputTokens is non-cache / uncached input tokens when the provider
 	// distinguishes cache (used with CacheReadTokens for hit rate).
 	InputTokens  TokenCount `json:"input_tokens"`
@@ -156,8 +175,31 @@ type Usage struct {
 	CacheReadTokens TokenCount `json:"cache_read_tokens,omitempty"`
 	// CacheWriteTokens is input written into provider prompt cache (optional).
 	CacheWriteTokens TokenCount `json:"cache_write_tokens,omitempty"`
-	// Cost is optional; most providers leave it zero (billing is vendor-side).
+	// An empty currency means no cost. A currency with zero micros is a reported zero.
 	Cost Cost `json:"cost"`
+}
+
+func (u Usage) Has(field UsageFields) bool {
+	switch field {
+	case UsageInput:
+		return u.InputTokens != 0 || u.Reported&field != 0
+	case UsageOutput:
+		return u.OutputTokens != 0 || u.Reported&field != 0
+	case UsageTotal:
+		return u.TotalTokens != 0 || u.Reported&field != 0
+	case UsageCacheRead:
+		return u.CacheReadTokens != 0 || u.Reported&field != 0
+	case UsageCacheWrite:
+		return u.CacheWriteTokens != 0 || u.Reported&field != 0
+	case UsageReasoning:
+		return u.ReasoningTokens != 0 || u.Reported&field != 0
+	}
+	return false
+}
+
+func (c Cost) Valid() bool {
+	return c == (Cost{}) || c.Micros >= 0 && len(c.Currency) == 3 &&
+		strings.IndexFunc(c.Currency, func(r rune) bool { return r < 'A' || r > 'Z' }) < 0
 }
 
 // PromptTokens is the full prompt size for context packing and pressure:
@@ -165,6 +207,36 @@ type Usage struct {
 // when measuring window fill (Anthropic reports uncached-only in InputTokens).
 func (u Usage) PromptTokens() TokenCount {
 	return u.InputTokens + u.CacheReadTokens + u.CacheWriteTokens
+}
+
+// An inclusive prompt with no cache breakdown stays unsplit when combined
+// with another receipt. Partial cache coverage cannot yield an exact ratio.
+func (u Usage) UnsplitPrompt() bool {
+	return u.Has(UsageInput) && !u.Has(UsageCacheRead)
+}
+
+// DiscardCacheRead folds an incomplete read count back into the prompt.
+// A separately confirmed write count remains usable.
+func (u *Usage) DiscardCacheRead() {
+	u.InputTokens += u.CacheReadTokens
+	u.CacheReadTokens = 0
+	u.Reported &^= UsageCacheRead
+}
+
+// ExclusiveTotal derives a total only from a complete, disjoint breakdown.
+// Reasoning is already part of output. A reported zero is still evidence.
+func (u Usage) ExclusiveTotal() (TokenCount, bool) {
+	if !u.Has(UsageInput) || !u.Has(UsageCacheRead) || !u.Has(UsageCacheWrite) || !u.Has(UsageOutput) {
+		return 0, false
+	}
+	var total TokenCount
+	for _, n := range [...]TokenCount{u.InputTokens, u.CacheReadTokens, u.CacheWriteTokens, u.OutputTokens} {
+		if n < 0 || n > math.MaxInt64-total {
+			return 0, false
+		}
+		total += n
+	}
+	return total, true
 }
 
 // CacheHitRate is cache_read / (cache_read + uncached_input).
@@ -366,6 +438,7 @@ const (
 )
 
 type ProviderError struct {
+	Failure    *Failure
 	Provider   string
 	Kind       ErrorKind
 	StatusCode int

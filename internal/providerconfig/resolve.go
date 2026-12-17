@@ -6,10 +6,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
@@ -27,15 +29,15 @@ func ValidCustomRole(role string) bool {
 func (r *taskRoles) UnmarshalJSON(data []byte) error {
 	var roles []string
 	if !driver.ValidJSONUnicode(data) || json.Unmarshal(data, &roles) != nil || roles == nil {
-		return errors.New("roles must be an array of task role names")
+		return atField(errors.New("roles must be an array of task role names"), "roles")
 	}
 	seen := make(map[string]bool, len(roles))
 	for _, role := range roles {
 		if !ValidCustomRole(role) {
-			return errors.New("roles: invalid or reserved task role")
+			return atField(errors.New("roles: invalid or reserved task role"), "roles")
 		}
 		if seen[role] {
-			return errors.New("roles: duplicate task role")
+			return atField(errors.New("roles: duplicate task role"), "roles")
 		}
 		seen[role] = true
 	}
@@ -48,23 +50,23 @@ func validateModelRoles(config File) error {
 	if len(config.Models) == 0 {
 		return nil
 	}
-	for role, ref := range config.Models {
-		role = strings.TrimSpace(role)
+	for key, ref := range config.Models {
+		role := strings.TrimSpace(key)
 		if role == "" {
-			return errors.New("models map has empty role key")
+			return atField(errors.New("models map has empty role key"), "models", key)
 		}
 		if role == RoleMain {
-			return errors.New(`models.main is not allowed; use top-level "model"`)
+			return atField(errors.New(`models.main is not allowed; use top-level "model"`), "models", key)
 		}
 		if _, ok := allowedModelRoles[role]; !ok {
-			return fmt.Errorf("models.%s is not a supported role (allowed: %s)", role, allowedModelRoleList())
+			return atField(fmt.Errorf("models.%s is not a supported role (allowed: %s)", role, allowedModelRoleList()), "models", key)
 		}
 		ref = strings.TrimSpace(ref)
 		if ref == "" {
 			continue
 		}
 		if !ValidModelRef(ref) {
-			return fmt.Errorf("models.%s must use provider/model format", role)
+			return atField(fmt.Errorf("models.%s must use provider/model format", role), "models", key)
 		}
 	}
 	return nil
@@ -126,21 +128,25 @@ func errModelNotInCatalog(providerID, modelID string, catalog map[string]Model) 
 	return fmt.Errorf("model %q is not in provider %q catalog (keys: %s)%s", modelID, providerID, strings.Join(keys, ", "), hint)
 }
 
-func decodeConfigFile(path string) (File, error) {
+func decodeConfigFile(path string) (File, Inputs, error) {
 	file, err := os.Open(path)
 	if err != nil {
-		return File{}, fmt.Errorf("open provider config %s: %w", path, err)
+		return File{}, Inputs{}, fmt.Errorf("open provider config %s: %w", path, err)
 	}
 	defer file.Close()
 	data, err := io.ReadAll(io.LimitReader(file, maxConfigBytes+1))
 	if err != nil {
-		return File{}, err
+		return File{}, Inputs{}, err
 	}
+	source := Inputs{Active: filepath.Base(path), dir: filepath.Dir(path), config: data}
 	config, err := decodeConfig(path, data)
-	if err == nil {
-		_, _, err = decodeObject(data)
+	if _, pos, parseErr := decodeObject(data); parseErr != nil {
+		if err == nil {
+			err = parseErr
+		}
+		return File{}, source, locatedProblem{err, source.parseProblem(parseErr, pos)}
 	}
-	return config, err
+	return config, source, source.locate(err)
 }
 
 func decodeConfig(path string, data []byte) (File, error) {
@@ -156,11 +162,31 @@ func decodeConfig(path string, data []byte) (File, error) {
 	return config, nil
 }
 
+// Editing an existing redacted URL must allow unrelated fields to be
+// repaired. Runtime and inspection require an address suitable for requests.
+func validHTTPBase(base string, editing bool) bool {
+	u, err := url.Parse(base)
+	if err != nil || u.Hostname() == "" || u.Scheme != "http" && u.Scheme != "https" {
+		return false
+	}
+	if editing {
+		return true
+	}
+	if u.User != nil || strings.ContainsAny(base, "?#") || strings.HasSuffix(u.Host, ":") {
+		return false
+	}
+	if port := u.Port(); port != "" {
+		n, err := strconv.ParseUint(port, 10, 16)
+		return err == nil && n != 0
+	}
+	return true
+}
+
 // resolveProvider consumes credentials already resolved by the config loader.
 func resolveProvider(path, providerID, modelID string, provider Provider, modelConfig Model, catalog modelcatalog.Catalog) (Resolved, error) {
 	protocol, err := resolveProtocol(provider.Protocol, provider.Type)
 	if err != nil {
-		return Resolved{}, fmt.Errorf("provider %q: %w", providerID, err)
+		return Resolved{}, atField(fmt.Errorf("provider %q: %w", providerID, err), "provider", providerID)
 	}
 	// OpenCode: selection = providerID + "/" + modelID; modelID may contain '/'.
 	// Wire id = models.<key>.id if set, else modelID (never strip provider prefix).
@@ -170,27 +196,38 @@ func resolveProvider(path, providerID, modelID string, provider Provider, modelC
 	}
 	baseURL := strings.TrimSpace(provider.Options.BaseURL)
 	if baseURL == "" {
-		return Resolved{}, fmt.Errorf("provider %q baseURL is required", providerID)
+		return Resolved{}, atField(fmt.Errorf("provider %q baseURL is required", providerID), "provider", providerID, "options", "baseURL")
+	}
+	if path != "" && !validHTTPBase(baseURL, false) {
+		return Resolved{}, atField(fmt.Errorf("provider %q requires a valid HTTP(S) baseURL", providerID), "provider", providerID, "options", "baseURL")
+	}
+	modelProblem := func(err error, field ...string) error {
+		key := modelCatalogKey(provider.Models, providerID, modelID)
+		return atField(err, append([]string{"provider", providerID, "models", key}, field...)...)
 	}
 	responseFormat := strings.TrimSpace(modelConfig.ResponseFormat)
 	if responseFormat == "" {
 		responseFormat = strings.TrimSpace(provider.Options.ResponseFormat)
 	}
 	if protocol != ProtocolOpenAIChat && responseFormat != "" {
-		return Resolved{}, fmt.Errorf("provider %q responseFormat is only supported by openai-chat", providerID)
+		err := fmt.Errorf("provider %q responseFormat is only supported by openai-chat", providerID)
+		if strings.TrimSpace(modelConfig.ResponseFormat) != "" {
+			return Resolved{}, modelProblem(err, "responseFormat")
+		}
+		return Resolved{}, atField(err, "provider", providerID, "options", "responseFormat")
 	}
 	if modelConfig.Temperature != nil && (*modelConfig.Temperature < 0 || *modelConfig.Temperature > 2) {
-		return Resolved{}, fmt.Errorf("model %q temperature must be between 0 and 2", modelID)
+		return Resolved{}, modelProblem(fmt.Errorf("model %q temperature must be between 0 and 2", modelID), "temperature")
 	}
 	if err := applyModelLimits(&modelConfig, modelID, catalog.Lookup(wireID)); err != nil {
-		return Resolved{}, err
+		return Resolved{}, modelProblem(err)
 	}
 	reasoningEffort := strings.TrimSpace(modelConfig.ReasoningEffort)
 	if reasoningEffort != "" && protocol != ProtocolOpenAIChat && protocol != ProtocolOpenAIResponses {
-		return Resolved{}, fmt.Errorf("model %q reasoningEffort is only supported by OpenAI-compatible protocols", modelID)
+		return Resolved{}, modelProblem(fmt.Errorf("model %q reasoningEffort is only supported by OpenAI-compatible protocols", modelID), "reasoningEffort")
 	}
 	if modelConfig.NativeCompaction && protocol != ProtocolOpenAIResponses {
-		return Resolved{}, fmt.Errorf("model %q nativeCompaction requires openai-responses", modelID)
+		return Resolved{}, modelProblem(fmt.Errorf("model %q nativeCompaction requires openai-responses", modelID), "nativeCompaction")
 	}
 	return Resolved{
 		Catalog:          catalog,
@@ -214,18 +251,19 @@ func resolveProvider(path, providerID, modelID string, provider Provider, modelC
 }
 
 func applyModelLimits(modelConfig *Model, modelID string, limits modelcatalog.Limits) error {
+	explicitOutput := modelConfig.MaxTokens != 0
 	if modelConfig.MaxTokens < 0 {
-		return fmt.Errorf("model %q maxTokens must not be negative", modelID)
+		return atField(fmt.Errorf("model %q maxTokens must not be negative", modelID), "maxTokens")
 	}
 	if modelConfig.ContextWindow < 0 {
-		return fmt.Errorf("model %q contextWindow must not be negative", modelID)
+		return atField(fmt.Errorf("model %q contextWindow must not be negative", modelID), "contextWindow")
 	}
 	if modelConfig.Limit != nil {
 		if modelConfig.Limit.Context < 0 {
-			return fmt.Errorf("model %q limit.context must not be negative", modelID)
+			return atField(fmt.Errorf("model %q limit.context must not be negative", modelID), "limit", "context")
 		}
 		if modelConfig.Limit.Output < 0 {
-			return fmt.Errorf("model %q limit.output must not be negative", modelID)
+			return atField(fmt.Errorf("model %q limit.output must not be negative", modelID), "limit", "output")
 		}
 		if modelConfig.ContextWindow == 0 && modelConfig.Limit.Context > 0 {
 			modelConfig.ContextWindow = modelConfig.Limit.Context
@@ -246,7 +284,14 @@ func applyModelLimits(modelConfig *Model, modelID string, limits modelcatalog.Li
 		modelConfig.MaxTokens = min(output, 16384, max(1, modelConfig.ContextWindow/4))
 	}
 	if modelConfig.MaxTokens >= modelConfig.ContextWindow {
-		return fmt.Errorf("model %q maxTokens must be smaller than contextWindow", modelID)
+		err := fmt.Errorf("model %q maxTokens must be smaller than contextWindow", modelID)
+		if explicitOutput {
+			return atField(err, "maxTokens")
+		}
+		if modelConfig.Limit != nil && modelConfig.Limit.Output != 0 {
+			return atField(err, "limit", "output")
+		}
+		return atField(err, "contextWindow")
 	}
 	return nil
 }
@@ -259,14 +304,14 @@ func resolveProtocol(protocol, providerType string) (string, error) {
 	}
 	resolvedProtocol, err := normalizeProtocol(protocol)
 	if err != nil && protocol != "" {
-		return "", err
+		return "", atField(err, "protocol")
 	}
 	resolvedType, err := normalizeProtocol(providerType)
 	if err != nil && providerType != "" {
-		return "", fmt.Errorf("unsupported type %q", providerType)
+		return "", atField(fmt.Errorf("unsupported type %q", providerType), "type")
 	}
 	if resolvedProtocol != "" && resolvedType != "" && resolvedProtocol != resolvedType {
-		return "", fmt.Errorf("protocol %q conflicts with type %q", protocol, providerType)
+		return "", atField(fmt.Errorf("protocol %q conflicts with type %q", protocol, providerType), "protocol")
 	}
 	if resolvedProtocol != "" {
 		return resolvedProtocol, nil
@@ -380,10 +425,6 @@ func (c configValues) lookup(value string) (string, error) {
 }
 
 func (c configValues) resolveMap(values map[string]string) (map[string]string, error) {
-	return c.resolveMapWith(values, nil)
-}
-
-func (c configValues) resolveMapWith(values map[string]string, collect func(name, source, value string)) (map[string]string, error) {
 	if len(values) == 0 {
 		return nil, nil
 	}
@@ -400,12 +441,9 @@ func (c configValues) resolveMapWith(values map[string]string, collect func(name
 			if !isMissingCredential(err) {
 				return nil, err
 			}
-			// Still collect other credentials and reject any harder error.
+			// A harder error takes precedence over a missing credential.
 			missing = err
 			continue
-		}
-		if collect != nil {
-			collect(name, value, resolvedValue)
 		}
 		resolved[name] = resolvedValue
 	}

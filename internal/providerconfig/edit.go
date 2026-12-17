@@ -3,13 +3,13 @@ package providerconfig
 import (
 	"encoding/json"
 	"maps"
-	"net/url"
 	"regexp"
 	"slices"
 	"strings"
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/modelcatalog"
+	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
 type NewProvider struct {
@@ -51,12 +51,18 @@ func (in Inputs) Init(provider NewProvider, main string) (Inputs, error) {
 	}
 	entry := Fields{}
 	mergeFields(entry, provider.Fields, "provider")
+	if entry["enabled"] == false {
+		return in, ErrInstanceDisabled
+	}
 	return in.save(Fields{"model": main, "provider": Fields{id: entry}}, true, nil)
 }
 
 func (in Inputs) Apply(ops []Operation) (Inputs, error) {
-	doc, _, err := decodeObject(in.config)
-	if err != nil || len(ops) == 0 {
+	doc, pos, err := decodeObject(in.config)
+	if err != nil {
+		return in, providerapi.WithFailure(ErrInvalid, in.parseProblem(err, pos))
+	}
+	if len(ops) == 0 {
 		return in, ErrInvalid
 	}
 	if op := ops[0]; len(ops) == 1 && op.Op == "add_role" {
@@ -65,11 +71,14 @@ func (in Inputs) Apply(ops []Operation) (Inputs, error) {
 		}
 		roles := stringList(doc["roles"])
 		if _, present := doc["roles"]; present && roles == nil {
-			return in, ErrInvalid
+			return in, in.invalid("roles")
 		}
 		roles = append(roles, op.Role)
 		match, err := in.ProfileCredentialMatcher()
-		if err != nil || slices.ContainsFunc(roles, match) {
+		if err != nil {
+			return in, err
+		}
+		if slices.ContainsFunc(roles, match) {
 			return in, ErrInvalid
 		}
 		// The final serialized file also checks exact duplicates before publish.
@@ -145,6 +154,14 @@ func (in Inputs) Apply(ops []Operation) (Inputs, error) {
 			}
 		default:
 			return in, ErrInvalid
+		}
+	}
+	for _, op := range ops {
+		if op.Op == "set_binding" && *op.Ref != "" {
+			id, _, _ := driver.SplitModelRef(*op.Ref)
+			if entry, _ := providers[id].(Fields); entry["enabled"] == false {
+				return in, ErrInstanceDisabled
+			}
 		}
 	}
 	return in.save(doc, false, refs)
@@ -311,12 +328,14 @@ func (in Inputs) save(doc Fields, init bool, refs *editReferences) (Inputs, erro
 	if err != nil || len(data) > maxConfigBytes {
 		return in, ErrInvalid
 	}
-	if _, err = in.checkedFile(doc, data, refs); err != nil {
-		return in, err
-	}
 	name := in.Active
 	if init {
 		name = Filename
+	}
+	candidate := in
+	candidate.Active, candidate.config = name, data
+	if _, err = candidate.checkedFile(doc, refs); err != nil {
+		return in, err
 	}
 	return in.publish(name, data, init)
 }
@@ -421,6 +440,18 @@ func (fields Fields) validLocalCommandSettings(patch bool) bool {
 
 // ValidProviderSettings checks launch and model settings in a declaration, view or sparse edit.
 func (fields Fields) ValidProviderSettings(patch bool) bool {
+	if v, set := fields["display_name"]; set {
+		if _, ok := v.(string); !ok {
+			return false
+		}
+	}
+	for _, key := range []string{"enabled", "usage_access"} {
+		if v, set := fields[key]; set {
+			if _, ok := v.(bool); !ok {
+				return false
+			}
+		}
+	}
 	if fields.hasLocalCommandSettings() && !fields.validLocalCommandSettings(patch) {
 		return false
 	}
@@ -488,7 +519,7 @@ func validPatch(fields Fields, kind string) bool {
 		return false
 	}
 	for k, v := range fields {
-		if kind == "provider" && (k == "permission_mode" || k == "model_ids" || k == "model_efforts" || k == "supported_efforts" ||
+		if kind == "provider" && (k == "display_name" || k == "enabled" || k == "usage_access" || k == "permission_mode" || k == "model_ids" || k == "model_efforts" || k == "supported_efforts" ||
 			k == "acp_args" || k == "acp_mode") {
 			continue
 		}
@@ -560,32 +591,39 @@ func validPatch(fields Fields, kind string) bool {
 
 // Validate the final object, including every optional slot, without resolving
 // credentials. This also allows a malformed field to be replaced in one edit.
-func (in Inputs) checkedFile(doc Fields, data []byte, refs *editReferences) (File, error) {
-	f, err := decodeConfig("", data)
-	if err != nil || validateModelRoles(f) != nil {
-		return File{}, ErrInvalid
+func (in Inputs) checkedFile(doc Fields, refs *editReferences) (File, error) {
+	invalid := in.invalid
+	f, err := decodeConfig("", in.config)
+	if err != nil {
+		return File{}, providerapi.WithFailure(ErrInvalid, in.invalidFields(err))
+	}
+	if err := validateModelRoles(f); err != nil {
+		return File{}, providerapi.WithFailure(ErrInvalid, in.invalidFields(err))
 	}
 	for key := range doc {
 		if !slices.Contains([]string{"$schema", "provider", "model", "models", "roles", "chat", "mcp"}, key) {
-			return File{}, ErrInvalid
+			return File{}, invalid(key)
 		}
 		if doc[key] == nil && key != "chat" {
-			return File{}, ErrInvalid
+			return File{}, invalid(key)
 		}
 	}
 	providers, _ := doc["provider"].(Fields)
 	catalog := modelcatalog.LoadWithObserver(in.dir, in.observeCatalog)
 	for id, p := range f.Provider {
 		if !validID(id) {
-			return File{}, ErrInvalid
+			return File{}, invalid("provider", id)
 		}
 		// decodeOfficial enforces the disjoint official schema.
 		if p.Driver != "" {
 			continue
 		}
 		entry, _ := providers[id].(Fields)
-		if !httpShape(entry) || !httpValid(p, id, catalog) {
-			return File{}, ErrInvalid
+		if err := validateHTTPShape(entry); err != nil {
+			return File{}, providerapi.WithFailure(ErrInvalid, in.invalidFields(atField(err, "provider", id)))
+		}
+		if err := validateHTTP(p, id, catalog); err != nil {
+			return File{}, providerapi.WithFailure(ErrInvalid, in.invalidFields(err))
 		}
 	}
 	check := func(role, ref string) error {
@@ -624,16 +662,22 @@ func (in Inputs) checkedFile(doc Fields, data []byte, refs *editReferences) (Fil
 		return nil
 	}
 	if err := check(RoleMain, f.Model); err != nil {
+		if err == ErrInvalid {
+			return File{}, invalid("model")
+		}
 		return File{}, err
 	}
 	for role, ref := range f.Models {
 		if _, ok := allowedModelRoles[role]; !ok {
-			return File{}, ErrInvalid
+			return File{}, invalid("models", role)
 		}
 		if ref == "" {
 			continue
 		}
 		if err := check(role, ref); err != nil {
+			if err == ErrInvalid {
+				return File{}, invalid("models", role)
+			}
 			return File{}, err
 		}
 	}
@@ -646,79 +690,84 @@ func (in Inputs) checkedFile(doc Fields, data []byte, refs *editReferences) (Fil
 			_, file := placeholder(raw, "file")
 			deferredURL = env || file
 		}
-		if validateChatCommands(f.Chat.Commands, in.observeScan) != nil || !deferredURL && f.Chat.validateWeb() != nil {
-			return File{}, ErrInvalid
+		err := validateChatCommands(f.Chat.Commands, in.observeScan)
+		if err == nil && !deferredURL {
+			err = f.Chat.validateWeb()
+		}
+		if err != nil {
+			return File{}, providerapi.WithFailure(ErrInvalid, in.invalidFields(err))
 		}
 	}
-	if f.MCP != nil && f.MCP.validate() != nil {
-		return File{}, ErrInvalid
+	if f.MCP != nil {
+		if err := f.MCP.validate(); err != nil {
+			return File{}, providerapi.WithFailure(ErrInvalid, in.invalidFields(err))
+		}
 	}
 	return f, nil
 }
 
-func httpShape(entry Fields) bool {
+func validateHTTPShape(entry Fields) error {
 	// Go's JSON decoder accepts case aliases and null scalar fields. Neither
 	// may bypass the exact-case credential and model boundaries.
 	for k, v := range entry {
 		switch k {
-		case "supported_efforts": // Already validated against the exact model keys by decodeConfig.
+		case "display_name", "enabled", "usage_access", "supported_efforts": // Already validated against the exact model keys by decodeConfig.
 		case "options":
 			opts, ok := v.(Fields)
 			if !ok {
-				return false
+				return atField(ErrInvalid, k)
 			}
 			for k, v := range opts {
 				switch k {
 				case "headers":
 					headers, ok := v.(Fields)
 					if !ok || !validHeaders(headers, false) {
-						return false
+						return atField(ErrInvalid, "options", k)
 					}
 				case "apiKey", "completionPath", "responseFormat", "anthropicVersion", "baseURL":
 					if v == nil {
-						return false
+						return atField(ErrInvalid, "options", k)
 					}
 				default:
-					return false
+					return atField(ErrInvalid, "options", k)
 				}
 			}
 		case "models":
 			models, ok := v.(Fields)
 			if !ok || !validPatch(models, "models") {
-				return false
+				return atField(ErrInvalid, k)
 			}
-			for _, raw := range models {
+			for key, raw := range models {
 				if format, set := raw.(Fields)["responseFormat"]; set && format != "auto" && format != "json_object" && format != "json_schema" {
-					return false
+					return atField(ErrInvalid, k, key, "responseFormat")
 				}
 			}
 		case "protocol":
 			if v != ProtocolOpenAIChat && v != ProtocolOpenAIResponses && v != ProtocolAnthropicMessages && v != ProtocolGeminiGenerate {
-				return false
+				return atField(ErrInvalid, k)
 			}
 		case "type":
 			if v == nil {
-				return false
+				return atField(ErrInvalid, k)
 			}
 		default:
-			return false
+			return atField(ErrInvalid, k)
 		}
 	}
-	return true
+	return nil
 }
 
-func httpValid(p Provider, id string, catalog modelcatalog.Catalog) bool {
-	u, err := url.Parse(p.Options.BaseURL)
-	if err != nil || u.Hostname() == "" || u.Scheme != "http" && u.Scheme != "https" {
-		return false
+func validateHTTP(p Provider, id string, catalog modelcatalog.Catalog) error {
+	if !validHTTPBase(p.Options.BaseURL, true) {
+		return atField(ErrInvalid, "provider", id, "options", "baseURL")
 	}
 	if _, err := resolveProvider("", id, "default", p, Model{}, catalog); err != nil {
-		return false
+		return err
 	}
 	for key, m := range p.Models {
 		if _, err := resolveProvider("", id, key, p, m, catalog); err != nil {
-			return false
+			return err
 		}
 	}
-	return true
+	return nil
 }

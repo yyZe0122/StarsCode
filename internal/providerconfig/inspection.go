@@ -3,12 +3,12 @@ package providerconfig
 import (
 	"bytes"
 	"errors"
-	"net/url"
 	"strings"
 	"unicode"
 	"unicode/utf8"
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
+	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
 var ErrCredentialUnavailable = errors.New("credential_unavailable")
@@ -37,8 +37,9 @@ func ValidPresetAPIKey(key string) bool {
 // InspectionTarget holds exactly one saved instance on success. Keep both
 // branches inside the host, out of receipts and logs.
 type InspectionTarget struct {
-	HTTP     *Resolved         `json:"-"`
-	Official *OfficialInstance `json:"-"`
+	UsageAccess bool              `json:"-"`
+	HTTP        *Resolved         `json:"-"`
+	Official    *OfficialInstance `json:"-"`
 }
 
 // InspectionTarget resolves only the selected instance from these revision
@@ -57,60 +58,64 @@ func (in Inputs) inspectionTarget(id string, resolveHTTP bool) (InspectionTarget
 	if in.Active == "" {
 		return InspectionTarget{}, driver.UnknownProvider
 	}
-	doc, _, err := decodeObject(in.config)
+	doc, pos, err := decodeObject(in.config)
 	if err != nil {
-		return InspectionTarget{}, ErrInvalid
+		return InspectionTarget{}, providerapi.WithFailure(ErrInvalid, in.parseProblem(err, pos))
 	}
 	file, err := decodeConfig(in.Active, in.config)
 	if err != nil {
-		return InspectionTarget{}, ErrInvalid
+		return InspectionTarget{}, providerapi.WithFailure(ErrInvalid, in.invalidFields(err))
 	}
 	p, ok := file.Provider[id]
 	if !ok {
 		return InspectionTarget{}, driver.UnknownProvider
 	}
+	if !p.IsEnabled() {
+		return InspectionTarget{}, ErrInstanceDisabled
+	}
 	providers, _ := doc["provider"].(Fields)
 	entry, ok := providers[id].(Fields)
 	if !ok || !validID(id) {
-		return InspectionTarget{}, ErrInvalid
+		return InspectionTarget{}, in.invalid("provider", id)
 	}
 	if p.Driver != "" {
 		instance := p.officialInstance(id)
-		return InspectionTarget{Official: &instance}, nil
+		return InspectionTarget{Official: &instance, UsageAccess: p.IsUsageAccessEnabled()}, nil
 	}
 	if !resolveHTTP {
-		return InspectionTarget{}, nil
+		return InspectionTarget{UsageAccess: p.IsUsageAccessEnabled()}, nil
 	}
 
 	protocol, err := resolveProtocol(p.Protocol, p.Type)
 	if err != nil {
-		return InspectionTarget{}, ErrInvalid
+		return InspectionTarget{}, providerapi.WithFailure(ErrInvalid, in.invalidFields(atField(err, "provider", id)))
 	}
-	// httpShape expects canonical protocol names. Honor the loader's aliases
+	// validateHTTPShape expects canonical protocol names. Honor the loader's aliases
 	// while retaining the exact field and header checks on the decoded object.
 	if _, ok := entry["protocol"].(string); ok {
 		entry["protocol"] = protocol
 	}
 	base := strings.TrimSpace(p.Options.BaseURL)
-	u, err := url.Parse(base)
-	if err != nil || u.Hostname() == "" || u.Scheme != "http" && u.Scheme != "https" ||
-		u.User != nil || strings.ContainsAny(base, "?#") || !httpShape(entry) {
-		return InspectionTarget{}, ErrInvalid
+	if !validHTTPBase(base, false) {
+		return InspectionTarget{}, in.invalid("provider", id, "options", "baseURL")
+	}
+	if err := validateHTTPShape(entry); err != nil {
+		return InspectionTarget{}, providerapi.WithFailure(ErrInvalid, in.invalidFields(atField(err, "provider", id)))
 	}
 	env, err := parseEnv(bytes.NewReader(in.env), EnvFilename)
 	if err != nil {
-		return InspectionTarget{}, ErrInvalid
+		return InspectionTarget{}, providerapi.WithFailure(ErrInvalid, configProblem(EnvFilename, "invalid_env", 0))
 	}
 	values := configValues{dir: in.dir, env: env}
 	key, err := values.resolve(p.Options.APIKey)
 	if err != nil {
-		return InspectionTarget{}, ErrCredentialUnavailable
+		return InspectionTarget{}, providerapi.WithFailure(ErrCredentialUnavailable, in.credentialProblem(id, "apiKey"))
 	}
 	headers, err := values.resolveMap(p.Options.Headers)
 	if err != nil {
-		return InspectionTarget{}, ErrCredentialUnavailable
+		return InspectionTarget{}, providerapi.WithFailure(ErrCredentialUnavailable, in.credentialProblem(id, "headers"))
 	}
-	return InspectionTarget{HTTP: &Resolved{
+	return InspectionTarget{UsageAccess: p.IsUsageAccessEnabled(), HTTP: &Resolved{
 		Protocol: protocol, BaseURL: base, APIKey: key, Headers: headers,
 		AnthropicVersion: strings.TrimSpace(p.Options.AnthropicVersion),
 	}}, nil

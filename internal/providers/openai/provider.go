@@ -10,9 +10,12 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"regexp"
+	"slices"
 	"strings"
 	"sync"
 
+	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
 	"github.com/yyZe0122/starscode/v2/internal/providers/internal/providerhttp"
 	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
@@ -113,11 +116,12 @@ func (p *Provider) Complete(ctx context.Context, request providerapi.CompletionR
 		return providerapi.CompletionResponse{}, p.responseError(ctx, err)
 	}
 	var decoded chatResponse
-	if err := json.Unmarshal(payload, &decoded); err != nil {
-		return providerapi.CompletionResponse{}, p.protocol(errors.New("invalid JSON response"))
+	decodeErr := json.Unmarshal(payload, &decoded)
+	if decoded.Error.failed {
+		return providerapi.CompletionResponse{}, providerhttp.OpenAIEnvelopeError(p.name, payload, redact)
 	}
-	if len(decoded.Error) > 0 && string(decoded.Error) != "null" {
-		return providerapi.CompletionResponse{}, providerhttp.StreamError(p.name, decoded.Error, redact)
+	if decodeErr != nil {
+		return providerapi.CompletionResponse{}, p.protocol(errors.New("invalid JSON response"))
 	}
 	if len(decoded.Choices) == 0 {
 		return providerapi.CompletionResponse{}, p.protocol(errors.New("response has no choices"))
@@ -127,7 +131,9 @@ func (p *Provider) Complete(ctx context.Context, request providerapi.CompletionR
 	if err != nil {
 		return providerapi.CompletionResponse{}, p.protocol(err)
 	}
-	result := providerapi.CompletionResponse{Usage: usageFrom(decoded.Usage)}
+	var counts tokenUsage
+	counts.merge(decoded.Usage)
+	result := providerapi.CompletionResponse{Usage: usageFrom(counts)}
 	if choice != nil {
 		result.Content, result.Thinking = choice.Message.Content, choice.Message.ReasoningContent
 		result.FinishReason = providerhttp.FinishReason(choice.FinishReason, redact)
@@ -211,11 +217,12 @@ func (p *Provider) Stream(ctx context.Context, request providerapi.CompletionReq
 	var toolCalls []providerapi.ToolCall
 	var finishReason, incompleteReason, thinking string
 	var hasText, blockedFallback, legacyCall, refused bool
-	var usage providerapi.Usage
+	var counts tokenUsage
 	var identity choiceIdentity
 	handleFrame := func(eventName string, raw []byte) (bool, error) {
 		eventName = strings.TrimSpace(eventName)
 		if bytes.Equal(bytes.TrimSpace(raw), []byte("[DONE]")) && eventName != "error" {
+			usage := usageFrom(counts)
 			if refused {
 				return true, handler(providerapi.StreamEvent{Type: providerapi.StreamComplete, FinishReason: "refusal", Usage: &usage})
 			}
@@ -249,18 +256,16 @@ func (p *Provider) Stream(ctx context.Context, request providerapi.CompletionReq
 		}
 		var chunk chatResponse
 		decodeErr := json.Unmarshal(raw, &chunk)
+		if chunk.Error.failed {
+			return false, providerhttp.OpenAIEnvelopeError(p.name, raw, redact)
+		}
 		if decodeErr != nil && eventName != "error" {
 			return false, p.protocol(errors.New("invalid streaming JSON response"))
-		}
-		if len(chunk.Error) > 0 && string(chunk.Error) != "null" {
-			return false, providerhttp.StreamError(p.name, chunk.Error, redact)
 		}
 		if eventName == "error" {
 			return false, providerhttp.StreamError(p.name, raw, redact)
 		}
-		if next := usageFrom(chunk.Usage); next != (providerapi.Usage{}) {
-			usage = next
-		}
+		counts.merge(chunk.Usage)
 		var delta choiceMessage
 		choice, err := identity.primaryChoice(chunk.Choices)
 		if err != nil {
@@ -345,11 +350,33 @@ func (p *Provider) Stream(ctx context.Context, request providerapi.CompletionReq
 	return nil
 }
 
+type streamRetryKey struct{}
+
+type completionFallback uint8
+
+const (
+	noFallback completionFallback = iota
+	omitStreamUsage
+	useJSONObject
+)
+
+// The engine may reopen a stream serially before its first output. Carry
+// the one negotiated change through those attempts, never to the next call.
+func WithStreamRetries(ctx context.Context) context.Context {
+	return context.WithValue(ctx, streamRetryKey{}, new(completionFallback))
+}
+
 func (p *Provider) doCompletion(ctx context.Context, request providerapi.CompletionRequest, stream, redact bool) (*http.Response, error) {
+	fallback := new(completionFallback)
+	if shared, ok := ctx.Value(streamRetryKey{}).(*completionFallback); stream && ok {
+		fallback = shared
+	}
 	format := p.responseFormatFor(request.Model)
-	fellBack := false
 	for {
-		body, err := p.requestBodyWithFormat(ctx, request, stream, format)
+		if *fallback == useJSONObject {
+			format = ResponseFormatJSONObject
+		}
+		body, err := p.completionBody(ctx, request, stream, format, stream && *fallback != omitStreamUsage)
 		if err != nil {
 			return nil, p.invalid(err)
 		}
@@ -358,18 +385,30 @@ func (p *Provider) doCompletion(ctx context.Context, request providerapi.Complet
 			return nil, err
 		}
 		if response.StatusCode >= 200 && response.StatusCode < 300 {
-			if fellBack {
+			if *fallback == useJSONObject {
 				p.responseFormats.Store(strings.TrimSpace(request.Model), format)
 			}
 			return response, nil
 		}
 		statusErr := p.requestStatusError(response, redact)
 		_ = response.Body.Close()
-		if request.SingleAttempt || request.ResponseSchema == nil || format != ResponseFormatJSONSchema || !p.shouldFallbackToJSONObject(response.StatusCode, statusErr) {
+		// Non-2xx only, before opening SSE. Share the existing single
+		// fallback budget with response_format, never stack retries.
+		if request.SingleAttempt || *fallback != noFallback || ctx.Err() != nil {
 			return nil, statusErr
 		}
-		format = ResponseFormatJSONObject
-		fellBack = true
+		if stream && errors.Is(statusErr, errStreamOptions) &&
+			request.WriteImage == nil && !slices.ContainsFunc(request.Messages, func(m providerapi.Message) bool {
+			ref, ok := m.MediaRef()
+			return ok && ref.IsVideo()
+		}) {
+			*fallback = omitStreamUsage
+			continue
+		}
+		if request.ResponseSchema == nil || format != ResponseFormatJSONSchema || !p.shouldFallbackToJSONObject(response.StatusCode, statusErr) {
+			return nil, statusErr
+		}
+		*fallback = useJSONObject
 	}
 }
 
@@ -399,9 +438,14 @@ func (p *Provider) requestBody(request providerapi.CompletionRequest, stream boo
 }
 
 func (p *Provider) requestBodyWithFormat(ctx context.Context, request providerapi.CompletionRequest, stream bool, format string) ([]byte, error) {
+	return p.completionBody(ctx, request, stream, format, stream)
+}
+
+func (p *Provider) completionBody(ctx context.Context, request providerapi.CompletionRequest, stream bool, format string, includeUsage bool) ([]byte, error) {
 	if strings.TrimSpace(request.Model) == "" || len(request.Messages) == 0 {
 		return nil, errors.New("model and at least one message are required")
 	}
+	var media providerhttp.Media
 	messages := make([]chatMessage, 0, len(request.Messages))
 	for i, message := range request.Messages {
 		if message.Role != providerapi.RoleSystem && message.Role != providerapi.RoleUser &&
@@ -418,8 +462,7 @@ func (p *Provider) requestBodyWithFormat(ctx context.Context, request providerap
 		if len(message.ToolCalls) > 0 && message.Role != providerapi.RoleAssistant {
 			return nil, fmt.Errorf("non-assistant message %d cannot contain tool calls", i)
 		}
-		imageURL, err := providerhttp.ImageURL(ctx, request, message)
-		if err != nil {
+		if err := message.Validate(); err != nil {
 			return nil, err
 		}
 		text := message.Text()
@@ -427,12 +470,16 @@ func (p *Provider) requestBodyWithFormat(ctx context.Context, request providerap
 			continue
 		}
 		converted := chatMessage{Role: string(message.Role), Content: text, ToolCallID: message.ToolCallID}
-		if imageURL != "" {
+		if message.Blocks != nil && message.Role == providerapi.RoleUser {
 			var parts []map[string]any
-			if text != "" {
-				parts = append(parts, map[string]any{"type": "text", "text": text})
+			for _, block := range message.Blocks {
+				if block.Type == "text" {
+					parts = append(parts, map[string]any{"type": "text", "text": block.Text})
+				} else {
+					parts = append(parts, map[string]any{"type": "image_url", "image_url": map[string]string{"url": media.ImageURL(block.Ref)}})
+				}
 			}
-			converted.Content = append(parts, map[string]any{"type": "image_url", "image_url": map[string]string{"url": imageURL}})
+			converted.Content = parts
 		}
 		if replay := message.ReplayFor(p.name+"/openai-chat", request.Model); len(replay) > 0 {
 			_ = json.Unmarshal(replay, &converted.ReasoningContent)
@@ -456,6 +503,9 @@ func (p *Provider) requestBodyWithFormat(ctx context.Context, request providerap
 		Model: request.Model, Messages: messages, Stream: stream,
 		MaxTokens: request.MaxOutputTokens, Temperature: request.Temperature,
 		ReasoningEffort: strings.TrimSpace(request.ReasoningEffort),
+	}
+	if includeUsage {
+		payload.StreamOptions = map[string]bool{"include_usage": true}
 	}
 	toolNames := make(map[string]struct{}, len(request.Tools))
 	for i, definition := range request.Tools {
@@ -484,7 +534,7 @@ func (p *Provider) requestBodyWithFormat(ctx context.Context, request providerap
 			}
 		}
 	}
-	return json.Marshal(payload)
+	return media.Marshal(ctx, request, providerconfig.ProtocolOpenAIChat, payload)
 }
 
 func (p *Provider) do(ctx context.Context, method, endpoint string, body []byte, singleAttempt bool) (*http.Response, error) {
@@ -525,18 +575,49 @@ func (p *Provider) responseError(ctx context.Context, err error) error {
 }
 
 func (p *Provider) invalid(err error) error {
-	return &providerapi.ProviderError{Provider: p.name, Kind: providerapi.ErrorInvalidRequest, Err: err}
+	return providerhttp.Invalid(p.name, err)
 }
 
 func (p *Provider) protocol(err error) error {
-	return &providerapi.ProviderError{Provider: p.name, Kind: providerapi.ErrorProtocol, Retryable: true, Err: err}
+	return providerhttp.Protocol(p.name, err)
 }
 
 func (p *Provider) statusError(response *http.Response) error {
 	return p.requestStatusError(response, p.redactErrors)
 }
 
-func (p *Provider) requestStatusError(response *http.Response, redact bool) error {
+var errStreamOptions = errors.New("unsupported stream_options")
+
+// Require a rejection of this exact parameter. A model error that merely
+// echoes the request (including stream_options) must never cause a replay.
+const streamParameter = `stream_options(?:\.include_usage)?`
+
+var streamRejection = regexp.MustCompile(`(?i)\b(?:unsupported|unknown|unrecognized|unexpected|does not support|not supported)[ :]+(?:(?:request |keyword )?(?:parameter|field|argument|option)(?: supplied)?[ :]+)?` + streamParameter + `(?:$|[ ,:;)]|\.(?: |$))` +
+	`|(?:^|[ :(])` + streamParameter + ` (?:is |are )?(?:unsupported|not supported|not allowed|not permitted|unrecognized)\b`)
+
+func rejectsStreamOptions(message, param, code string) bool {
+	switch param {
+	case "stream_options", "stream_options.include_usage":
+		switch code {
+		case "unsupported_parameter", "unknown_parameter", "unrecognized_parameter", "extra_forbidden":
+			return true
+		}
+		switch strings.TrimSuffix(strings.ToLower(message), ".") {
+		case "unknown parameter", "unsupported parameter", "parameter is not supported", "extra inputs are not permitted":
+			return true
+		}
+	case "":
+	default:
+		return false
+	}
+	message = strings.NewReplacer("'", "", "\"", "", "\x60", "").Replace(message)
+	return streamRejection.MatchString(message)
+}
+
+func (p *Provider) requestStatusError(response *http.Response, _ bool) error {
+	if response.StatusCode == http.StatusTooManyRequests {
+		return providerhttp.StatusError(p.name, response, true)
+	}
 	kind := providerapi.ErrorProtocol
 	retryable := false
 	switch response.StatusCode {
@@ -544,26 +625,25 @@ func (p *Provider) requestStatusError(response *http.Response, redact bool) erro
 		kind = providerapi.ErrorInvalidRequest
 	case http.StatusUnauthorized, http.StatusForbidden:
 		kind = providerapi.ErrorAuthentication
-	case http.StatusTooManyRequests:
-		kind, retryable = providerapi.ErrorRateLimited, true
 	default:
 		if response.StatusCode >= 500 {
 			kind, retryable = providerapi.ErrorUnavailable, true
 		}
 	}
 	failure := &providerapi.ProviderError{
-		Provider: p.name, Kind: kind, StatusCode: response.StatusCode,
+		Failure: providerhttp.StatusFailure(response, ""), Provider: p.name, Kind: kind, StatusCode: response.StatusCode,
 		Retryable: retryable, RetryAfter: providerhttp.ParseRetryAfter(response.Header.Get("Retry-After")),
 		Err: providerStatusMessage(response.Body),
 	}
-	if redact {
-		// Classify the original envelope locally, including code and param.
-		detail := "provider rejected the request"
-		if p.shouldFallbackToJSONObject(response.StatusCode, failure) {
-			detail = "unsupported response_format"
-		}
-		failure.Err = providerhttp.RedactedDetail(failure.Err, detail)
+	// Classify the original envelope locally, including code and param.
+	if (response.StatusCode == 400 || response.StatusCode == 422) && errors.Is(failure.Err, errStreamOptions) {
+		return failure
 	}
+	detail := "provider rejected the request"
+	if p.shouldFallbackToJSONObject(response.StatusCode, failure) {
+		detail = "unsupported response_format"
+	}
+	failure.Err = providerhttp.RedactedDetail(failure.Err, detail)
 	return failure
 }
 
@@ -588,6 +668,9 @@ func providerStatusMessage(body io.Reader) error {
 		return fallback
 	}
 	message := boundedStatusText(envelope.Error.Message, 512)
+	if rejectsStreamOptions(message, statusScalar(envelope.Error.Param), statusScalar(envelope.Error.Code)) {
+		return errStreamOptions
+	}
 	if message == "" {
 		return fallback
 	}
@@ -638,6 +721,7 @@ type chatRequest struct {
 	Model           string          `json:"model"`
 	Messages        []chatMessage   `json:"messages"`
 	Tools           []chatTool      `json:"tools,omitempty"`
+	StreamOptions   map[string]bool `json:"stream_options,omitempty"`
 	Stream          bool            `json:"stream,omitempty"`
 	MaxTokens       int64           `json:"max_tokens,omitempty"`
 	Temperature     *float64        `json:"temperature,omitempty"`
@@ -687,10 +771,20 @@ type responseJSONSchema struct {
 	Schema      json.RawMessage `json:"schema"`
 }
 
+// Record presence only. A later null must not erase a previous error, and
+// only the strict decoder of the original envelope may extract its details.
+type errorMarker struct{ seen, failed bool }
+
+func (m *errorMarker) UnmarshalJSON(raw []byte) error {
+	m.failed = m.seen || !bytes.Equal(raw, []byte("null"))
+	m.seen = true
+	return nil
+}
+
 type chatResponse struct {
-	Error   json.RawMessage `json:"error"`
-	Choices []chatChoice    `json:"choices"`
-	Usage   tokenUsage      `json:"usage"`
+	Error   errorMarker  `json:"error"`
+	Choices []chatChoice `json:"choices"`
+	Usage   chatUsage    `json:"usage"`
 }
 
 type choiceIdentity struct {
@@ -767,32 +861,57 @@ func (m choiceMessage) hasInlineMedia() bool {
 	return false
 }
 
+type chatUsage struct {
+	PromptTokens        *int64 `json:"prompt_tokens"`
+	CompletionTokens    *int64 `json:"completion_tokens"`
+	TotalTokens         *int64 `json:"total_tokens"`
+	PromptTokensDetails struct {
+		CachedTokens *int64 `json:"cached_tokens"`
+	} `json:"prompt_tokens_details"`
+	CompletionTokensDetails struct {
+		ReasoningTokens *int64 `json:"reasoning_tokens"`
+	} `json:"completion_tokens_details"`
+}
+
+type promptDetails = struct {
+	CachedTokens int64 `json:"cached_tokens"`
+}
+
 type tokenUsage struct {
-	PromptTokens     int64 `json:"prompt_tokens"`
-	CompletionTokens int64 `json:"completion_tokens"`
-	TotalTokens      int64 `json:"total_tokens"`
-	// PromptTokensDetails carries optional cache metrics (OpenAI-compatible).
-	PromptTokensDetails *struct {
-		CachedTokens int64 `json:"cached_tokens"`
-	} `json:"prompt_tokens_details,omitempty"`
+	PromptTokens, CompletionTokens, TotalTokens, ReasoningTokens int64
+	PromptTokensDetails                                          *promptDetails
+	reported                                                     providerapi.UsageFields
+}
+
+func (u *tokenUsage) merge(next chatUsage) {
+	set := func(field providerapi.UsageFields, dst *int64, src *int64) {
+		if src != nil {
+			*dst = *src
+			u.reported |= field
+		}
+	}
+	set(providerapi.UsageInput, &u.PromptTokens, next.PromptTokens)
+	set(providerapi.UsageOutput, &u.CompletionTokens, next.CompletionTokens)
+	set(providerapi.UsageTotal, &u.TotalTokens, next.TotalTokens)
+	set(providerapi.UsageReasoning, &u.ReasoningTokens, next.CompletionTokensDetails.ReasoningTokens)
+	if tokens := next.PromptTokensDetails.CachedTokens; tokens != nil {
+		u.PromptTokensDetails = &promptDetails{CachedTokens: *tokens}
+		u.reported |= providerapi.UsageCacheRead
+	}
 }
 
 func usageFrom(value tokenUsage) providerapi.Usage {
-	var cacheRead int64
-	if value.PromptTokensDetails != nil {
-		cacheRead = value.PromptTokensDetails.CachedTokens
-	}
-	// InputTokens = uncached prompt tokens when cache is reported as part of prompt_tokens.
-	uncached := value.PromptTokens
-	if cacheRead > 0 && cacheRead <= value.PromptTokens {
-		uncached = value.PromptTokens - cacheRead
-	}
-	return providerapi.Usage{
-		InputTokens:     providerapi.TokenCount(uncached),
+	u := providerapi.Usage{
+		Reported:        value.reported,
+		InputTokens:     providerapi.TokenCount(value.PromptTokens),
 		OutputTokens:    providerapi.TokenCount(value.CompletionTokens),
 		TotalTokens:     providerapi.TokenCount(value.TotalTokens),
-		CacheReadTokens: providerapi.TokenCount(cacheRead),
+		ReasoningTokens: providerapi.TokenCount(value.ReasoningTokens),
 	}
+	if value.PromptTokensDetails != nil {
+		u.CacheReadTokens = providerapi.TokenCount(value.PromptTokensDetails.CachedTokens)
+	}
+	return providerhttp.SplitInclusivePrompt(u)
 }
 
 func (p *Provider) replay(model, thinking string) *providerapi.Replay {

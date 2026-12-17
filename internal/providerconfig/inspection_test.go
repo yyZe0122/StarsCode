@@ -2,12 +2,14 @@ package providerconfig
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
 	"testing"
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
+	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
 func TestInspectionTargetUsesSelectedSavedInputs(t *testing.T) {
@@ -36,7 +38,7 @@ func TestInspectionTargetUsesSelectedSavedInputs(t *testing.T) {
 	check := func(inputs Inputs, id string, want Resolved) {
 		t.Helper()
 		got, err := inputs.InspectionTarget(id)
-		if err != nil || got.Official != nil || !reflect.DeepEqual(got.HTTP, &want) {
+		if err != nil || !got.UsageAccess || got.Official != nil || !reflect.DeepEqual(got.HTTP, &want) {
 			t.Fatalf("wrong HTTP inspection inputs for %s", id)
 		}
 		if raw, err := json.Marshal(got); err != nil || string(raw) != "{}" {
@@ -71,7 +73,7 @@ func TestInspectionTargetOfficialDeclaration(t *testing.T) {
 		"other":{"driver":"codex","executable":"codex"}
 	}}`)
 	got, err := managedInputs(t, dir).InspectionTarget("work")
-	if err != nil || got.HTTP != nil || got.Official == nil || got.Official.ID() != "work" ||
+	if err != nil || !got.UsageAccess || got.HTTP != nil || got.Official == nil || got.Official.ID() != "work" ||
 		got.Official.Driver() != ACPDriver || got.Official.Executable() != program || got.Official.ACPProfile() != KimiCodeACPProfile {
 		t.Fatal("wrong saved official declaration")
 	}
@@ -89,8 +91,15 @@ func TestInspectionTargetFixedErrors(t *testing.T) {
 	check := func(want error) {
 		t.Helper()
 		got, err := managedInputs(t, dir).InspectionTarget("work")
-		if err != want || got != (InspectionTarget{}) {
-			t.Fatalf("expected only the fixed error %s", want)
+		if !errors.Is(err, want) || got != (InspectionTarget{}) {
+			t.Fatalf("expected only the fixed error %s, got %v", want, err)
+		}
+		if want != driver.UnknownProvider {
+			f := providerapi.FailureOf(err)
+			if f == nil || f.Category != "config" || err.Error() != f.Code ||
+				(want == ErrCredentialUnavailable) != (f.Code == "credential_missing") {
+				t.Fatalf("unexpected configuration failure: %+v", f)
+			}
 		}
 	}
 	check(driver.UnknownProvider)
@@ -115,4 +124,97 @@ func TestInspectionTargetFixedErrors(t *testing.T) {
 	check(ErrCredentialUnavailable)
 	managedFile(t, dir, EnvFilename, "PRIVATE=invalid\x00value\n")
 	check(ErrInvalid)
+}
+
+func TestInstanceMetadataAndDisabledAdmission(t *testing.T) {
+	dir := managedHome(t)
+	managedFile(t, dir, Filename, `{"model":"p/m","provider":{"p":{"options":{"baseURL":"https://example.invalid"}}}}`)
+	in := managedInputs(t, dir)
+	check := func(name string, enabled, usage bool) {
+		t.Helper()
+		catalog, err := in.Catalog()
+		if err != nil || len(catalog.Instances) != 1 {
+			t.Fatalf("catalog: %+v, %v", catalog, err)
+		}
+		p := catalog.Instances[0]
+		if p.ID != "p" || p.DisplayName != name || p.Enabled != enabled || p.UsageAccess != usage {
+			t.Fatalf("unexpected metadata: %+v", p)
+		}
+	}
+	edit := func(fields Fields) {
+		t.Helper()
+		var err error
+		in, err = in.Apply([]Operation{{Op: "put_provider", ProviderID: "p", Fields: fields}})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	check("p", true, true)
+	edit(Fields{"display_name": "Lab", "usage_access": true})
+	edit(Fields{"enabled": false})
+	check("Lab", false, true)
+	_, inspectErr := in.InspectionTarget("p")
+	_, snapshotErr := in.Snapshot()
+	_, bindErr := in.Apply([]Operation{{Op: "set_binding", Slot: RoleMain, Ref: new("p/m")}})
+	for _, err := range []error{inspectErr, snapshotErr, bindErr} {
+		f := providerapi.FailureOf(err)
+		if !errors.Is(err, ErrInstanceDisabled) || f == nil || f.Code != "instance_disabled" {
+			t.Fatalf("disabled admission: %v, %+v", err, f)
+		}
+	}
+	edit(Fields{"enabled": true, "usage_access": false})
+	check("Lab", true, false)
+	edit(Fields{"display_name": "Renamed"})
+	in = managedInputs(t, dir)
+	check("Renamed", true, false)
+	if target, err := in.InspectionTarget("p"); err != nil || target.HTTP == nil || target.UsageAccess {
+		t.Fatalf("re-enabled inspection: %+v, %v", target, err)
+	}
+}
+
+func TestUsageAccessCreationAndRoundTrip(t *testing.T) {
+	dir := managedHome(t)
+	fields := Fields{"driver": "codex", "executable": "codex"}
+	in, err := managedInputs(t, dir).Init(NewProvider{ID: "first", Fields: fields}, "first/m")
+	if err != nil {
+		t.Fatal(err)
+	}
+	in, err = in.Apply([]Operation{{Op: "put_provider", ProviderID: "second", Fields: fields}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"first", "second"} {
+		target, err := in.OfficialInspectionTarget(id)
+		if err != nil || target.Official == nil || !target.UsageAccess {
+			t.Fatalf("new provider %s did not default to enabled usage access: %v", id, err)
+		}
+	}
+	raw, err := json.Marshal(Provider{UsageAccess: new(false)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var p Provider
+	if err := json.Unmarshal(raw, &p); err != nil || p.IsUsageAccessEnabled() {
+		t.Fatalf("explicit false lost in provider JSON: %s, %v", raw, err)
+	}
+}
+
+func TestConfigFailureOriginalByteOffsets(t *testing.T) {
+	const prefix = `{"model":"p/m", "provider":{"p":{"display_name":"测试", `
+	for _, tc := range []struct{ key, suffix, code string }{
+		{`"enabled":!`, `}}}`, "invalid_json"},
+		{`"enabled":true, "\u0065nabled"`, `:false}}}`, "duplicate_key"},
+		{`"usage_access"`, `:"false"}}}`, "invalid_fields"},
+		{`"usage_access"`, `:null}}}`, "invalid_fields"},
+	} {
+		t.Run(tc.code, func(t *testing.T) {
+			dir := t.TempDir()
+			managedFile(t, dir, LocalFilename, prefix+tc.key+tc.suffix)
+			_, err := managedInputs(t, dir).InspectionTarget("p")
+			f := providerapi.FailureOf(err)
+			if !errors.Is(err, ErrInvalid) || f == nil || f.Code != tc.code || f.File != LocalFilename || f.Offset != int64(len(prefix+tc.key)) {
+				t.Fatalf("failure = %+v, want original byte %d", f, len(prefix+tc.key))
+			}
+		})
+	}
 }

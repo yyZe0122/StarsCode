@@ -6,6 +6,8 @@ import (
 	"regexp"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
 type CredentialTarget struct {
@@ -106,11 +108,11 @@ func (t CredentialTarget) check(f File, key string) error {
 // Credential modifies only the bound local key. nil deletes all matching
 // entries. Keep the original bytes of every other line, even with mixed EOLs.
 func (in Inputs) Credential(target CredentialTarget, key string, value *string) (Inputs, error) {
-	doc, _, err := decodeObject(in.config)
+	doc, pos, err := decodeObject(in.config)
 	if err != nil {
-		return in, ErrInvalid
+		return in, providerapi.WithFailure(ErrInvalid, in.parseProblem(err, pos))
 	}
-	f, err := in.checkedFile(doc, in.config, nil)
+	f, err := in.checkedFile(doc, nil)
 	if err != nil {
 		return in, err
 	}

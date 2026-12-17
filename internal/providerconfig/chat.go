@@ -21,27 +21,27 @@ func (c ChatConfig) validateWeb() error {
 	case WebSearchSearxNG:
 		raw := strings.TrimSpace(c.Web.SearxNGURL)
 		if raw == "" {
-			return fmt.Errorf("chat.web.searxng_url is required when search is searxng")
+			return atField(errors.New("chat.web.searxng_url is required when search is searxng"), "chat", "web", "searxng_url")
 		}
 		parsed, err := url.Parse(raw)
 		if err != nil || parsed.Host == "" {
-			return fmt.Errorf("chat.web.searxng_url must be an absolute http(s) URL")
+			return atField(errors.New("chat.web.searxng_url must be an absolute http(s) URL"), "chat", "web", "searxng_url")
 		}
 		scheme := strings.ToLower(parsed.Scheme)
 		if scheme != "http" && scheme != "https" {
-			return fmt.Errorf("chat.web.searxng_url scheme must be http or https")
+			return atField(errors.New("chat.web.searxng_url scheme must be http or https"), "chat", "web", "searxng_url")
 		}
 		if parsed.User != nil {
-			return fmt.Errorf("chat.web.searxng_url must not include userinfo")
+			return atField(errors.New("chat.web.searxng_url must not include userinfo"), "chat", "web", "searxng_url")
 		}
 		return nil
 	case WebSearchTavily:
 		if strings.TrimSpace(c.Web.TavilyKey) == "" {
-			return fmt.Errorf("chat.web.tavily_key is required when search is tavily")
+			return atField(errors.New("chat.web.tavily_key is required when search is tavily"), "chat", "web", "tavily_key")
 		}
 		return nil
 	default:
-		return fmt.Errorf("chat.web.search must be ddg, searxng, or tavily")
+		return atField(errors.New("chat.web.search must be ddg, searxng, or tavily"), "chat", "web", "search")
 	}
 }
 
@@ -57,32 +57,33 @@ func validateChatCommands(commands map[string]ChatCommandConfig, observe injects
 	if len(commands) == 0 {
 		return nil
 	}
-	for name, cmd := range commands {
-		name = strings.TrimSpace(name)
+	for key, cmd := range commands {
+		name := strings.TrimSpace(key)
+		invalid := func(err error) error { return atField(err, "chat", "commands", key) }
 		if name == "" {
-			return errors.New("chat.commands: empty command name")
+			return invalid(errors.New("chat.commands: empty command name"))
 		}
 		if strings.HasPrefix(name, "/") {
-			return fmt.Errorf("chat.commands %q: name must not include leading slash", name)
+			return invalid(fmt.Errorf("chat.commands %q: name must not include leading slash", name))
 		}
 		if !ValidChatCommandName(name) {
-			return fmt.Errorf("chat.commands %q: name must match [a-zA-Z0-9_-]+", name)
+			return invalid(fmt.Errorf("chat.commands %q: name must match [a-zA-Z0-9_-]+", name))
 		}
 		if _, reserved := reservedChatCommandNames[strings.ToLower(name)]; reserved {
-			return fmt.Errorf("chat.commands %q: name conflicts with built-in slash command", name)
+			return invalid(fmt.Errorf("chat.commands %q: name conflicts with built-in slash command", name))
 		}
 		template := strings.TrimSpace(cmd.Template)
 		if template == "" {
-			return fmt.Errorf("chat.commands %q: template is required", name)
+			return invalid(fmt.Errorf("chat.commands %q: template is required", name))
 		}
 		if utf8.RuneCountInString(template) > MaxChatCommandTemplateRunes {
-			return fmt.Errorf("chat.commands %q: template exceeds %d runes", name, MaxChatCommandTemplateRunes)
+			return invalid(fmt.Errorf("chat.commands %q: template exceeds %d runes", name, MaxChatCommandTemplateRunes))
 		}
 		if err := injectscan.ScanWithObserver(template, observe); err != nil {
-			return fmt.Errorf("chat.commands %q: template rejected: %w", name, err)
+			return invalid(fmt.Errorf("chat.commands %q: template rejected: %w", name, err))
 		}
 		if err := injectscan.ScanWithObserver(cmd.Description, observe); err != nil {
-			return fmt.Errorf("chat.commands %q: description rejected: %w", name, err)
+			return invalid(fmt.Errorf("chat.commands %q: description rejected: %w", name, err))
 		}
 	}
 	return nil

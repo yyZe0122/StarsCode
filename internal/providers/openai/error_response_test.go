@@ -5,9 +5,11 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+
+	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
-func TestStatusErrorIncludesStandardProviderEnvelope(t *testing.T) {
+func TestStatusErrorRedactsProviderEnvelope(t *testing.T) {
 	provider, err := New(Config{Name: "deepseek", BaseURL: "https://example.com"})
 	if err != nil {
 		t.Fatal(err)
@@ -25,16 +27,13 @@ func TestStatusErrorIncludesStandardProviderEnvelope(t *testing.T) {
 		}`)),
 	}
 
-	message := provider.statusError(response).Error()
-	for _, expected := range []string{
-		"This response_format type is unavailable now",
-		"type=invalid_request_error",
-		"code=invalid_request_error",
-		"param=response_format",
-	} {
-		if !strings.Contains(message, expected) {
-			t.Fatalf("status error %q does not contain %q", message, expected)
-		}
+	err = provider.statusError(response)
+	f := providerapi.FailureOf(err)
+	if f == nil || f.Code != "http_invalid_request" || f.HTTPStatus != 400 {
+		t.Fatalf("unexpected status failure: %+v", f)
+	}
+	if got := err.Error(); got != "provider deepseek: invalid_request (status 400): unsupported response_format" {
+		t.Fatalf("expected only the safe fallback hint, got %q", got)
 	}
 }
 

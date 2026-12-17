@@ -26,6 +26,9 @@ func (p *Provider) generate(ctx context.Context, body []byte, writeImage func(co
 	req.Header.Set("Accept", "application/json")
 	client := *p.client
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	if err := providerhttp.Dispatch(ctx); err != nil {
+		return empty, err
+	}
 	response, err := client.Do(req)
 	if err != nil {
 		return empty, generationFailure(providerhttp.NetworkError(p.name, ctx, err))

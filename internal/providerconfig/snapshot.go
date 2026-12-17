@@ -3,14 +3,13 @@ package providerconfig
 import (
 	"errors"
 	"fmt"
-	"net/url"
 	"path/filepath"
 	"slices"
 	"strings"
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
-	"github.com/yyZe0122/starscode/v2/internal/injectscan"
 	"github.com/yyZe0122/starscode/v2/internal/modelcatalog"
+	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
 // Snapshot is immutable for the Engine lifetime, including resolved secret values.
@@ -60,55 +59,55 @@ func LoadSnapshot(dir string) (*Snapshot, error) {
 }
 
 func loadSnapshot(path string, env map[string]string) (*Snapshot, error) {
-	file, err := decodeConfigFile(path)
+	file, source, err := decodeConfigFile(path)
 	if err != nil {
 		return nil, err
 	}
-	return buildSnapshot(path, file, env, nil, nil, false)
+	snapshot, err := source.buildSnapshot(path, file, env, false)
+	return snapshot, source.locate(err)
 }
 
-func buildSnapshot(path string, file File, env map[string]string, observeCatalog modelcatalog.LoadObserver, observeScan injectscan.Observer, forSelection bool) (*Snapshot, error) {
+func (source Inputs) buildSnapshot(path string, file File, env map[string]string, forSelection bool) (*Snapshot, error) {
 	if err := validateModelRoles(file); err != nil {
 		return nil, err
 	}
 	var err error
 	snapshot := &Snapshot{path: path, file: file, providerErrors: make(map[string]error), Main: strings.TrimSpace(file.Model), Roles: make(map[string]string)}
 	if snapshot.Main == "" {
-		return nil, errors.New("provider config model is required")
+		return nil, atField(errors.New("provider config model is required"), "model")
 	}
+	roleKeys := make(map[string]string, len(file.Models))
 	for role, ref := range file.Models {
 		if ref = strings.TrimSpace(ref); ref != "" {
+			roleKeys[strings.TrimSpace(role)] = role
 			snapshot.Roles[strings.TrimSpace(role)] = ref
 		}
 	}
 	if ref := snapshot.Roles[RoleImage]; ref != "" && !file.validImageTarget(ref) {
-		return nil, errors.New("models.image requires a Native Responses model with imageOutput enabled")
+		return nil, atField(errors.New("models.image requires a Native Responses model with imageOutput enabled"), "models", roleKeys[RoleImage])
 	}
 	base := filepath.Dir(path)
 	snapshot.references = make(map[string]resolvedReference)
 	values := configValues{dir: base, env: env, references: snapshot.references}
 	if len(file.Roles) != 0 && slices.ContainsFunc(file.Roles, values.profileCredentials(file).contains) {
-		return nil, ErrInvalid
+		return nil, atField(ErrInvalid, "roles")
 	}
-	snapshot.credentials = make(credentialValues)
+	// Redaction covers saved bindings even when an instance cannot run.
+	snapshot.credentials = values.collectCredentials(file, false)
 	for name, provider := range file.Provider {
-		if provider.Driver != "" {
+		if provider.Driver != "" || !provider.IsEnabled() {
 			continue
 		}
-		_, query, _ := strings.Cut(provider.Options.CompletionPath, "?")
-		snapshot.credentials.endpointQuery(query)
 		provider.Options.APIKey, err = values.resolve(provider.Options.APIKey)
 		if err != nil {
-			snapshot.providerErrors[name] = fmt.Errorf("provider %s apiKey: %w", name, err)
+			snapshot.providerErrors[name] = providerapi.WithFailure(err, source.credentialProblem(name, "apiKey"))
 			if !isMissingCredential(err) {
 				continue
 			}
 		}
-		// Even an unavailable optional provider can have known credentials.
-		snapshot.credentials.add(provider.Options.APIKey)
-		provider.Options.Headers, err = values.resolveMapWith(provider.Options.Headers, snapshot.credentials.header)
+		provider.Options.Headers, err = values.resolveMap(provider.Options.Headers)
 		if err != nil && (snapshot.providerErrors[name] == nil || !isMissingCredential(err)) {
-			snapshot.providerErrors[name] = fmt.Errorf("provider %s headers: %w", name, err)
+			snapshot.providerErrors[name] = providerapi.WithFailure(err, source.credentialProblem(name, "headers"))
 		}
 		if snapshot.providerErrors[name] != nil {
 			continue
@@ -122,11 +121,8 @@ func buildSnapshot(path string, file File, env map[string]string, observeCatalog
 	if err = snapshot.Chat.resolveWeb(values); err != nil {
 		return nil, err
 	}
-	if err = snapshot.Chat.validateWithObserver(observeScan); err != nil {
+	if err = snapshot.Chat.validateWithObserver(source.observeScan); err != nil {
 		return nil, err
-	}
-	if snapshot.Chat.WebEnabled() && snapshot.Chat.WebSearchBackend() == WebSearchTavily {
-		snapshot.credentials.add(snapshot.Chat.Web.TavilyKey)
 	}
 	if file.MCP != nil {
 		snapshot.MCP = *file.MCP
@@ -136,47 +132,39 @@ func buildSnapshot(path string, file File, env map[string]string, observeCatalog
 	}
 	if snapshot.MCP.IsEnabled() {
 		for name, server := range snapshot.MCP.Servers {
-			// validate checked the transport and remote URL above. A stdio
-			// server may also declare a URL, but never sends its credentials.
-			if transport, _ := server.ResolvedType(); transport != MCPTypeStdio {
-				// Keep the exact escapes of a pasted URL as well as the password sent by HTTP.
-				_, authority, _ := strings.Cut(server.URL, "://")
-				if end := strings.IndexAny(authority, "/?#"); end >= 0 {
-					authority = authority[:end]
-				}
-				if at := strings.LastIndexByte(authority, '@'); at >= 0 {
-					_, raw, _ := strings.Cut(authority[:at], ":")
-					password, _ := url.PathUnescape(raw)
-					snapshot.credentials.add(raw)
-					snapshot.credentials.add(password)
-				}
-			}
-			server.Env, err = values.resolveMapWith(server.Env, snapshot.credentials.mcpEnv)
+			server.Env, err = values.resolveMap(server.Env)
 			if err != nil {
-				return nil, fmt.Errorf("mcp %s env: %w", name, err)
+				return nil, atField(fmt.Errorf("mcp %s env: %w", name, err), "mcp", "servers", name, "env")
 			}
-			server.Headers, err = values.resolveMapWith(server.Headers, snapshot.credentials.header)
+			server.Headers, err = values.resolveMap(server.Headers)
 			if err != nil {
-				return nil, fmt.Errorf("mcp %s headers: %w", name, err)
+				return nil, atField(fmt.Errorf("mcp %s headers: %w", name, err), "mcp", "servers", name, "headers")
 			}
 			snapshot.MCP.Servers[name] = server
 		}
 	}
-	snapshot.catalog = modelcatalog.LoadWithObserver(base, observeCatalog)
+	snapshot.catalog = modelcatalog.LoadWithObserver(base, source.observeCatalog)
 	snapshot.Models = collectModelRefs(file)
 	snapshot.resolutions = make(map[string]modelResolution, len(snapshot.Models))
 	for i, model := range snapshot.Models {
 		if id, _, ok := strings.Cut(model.ID, "/"); ok && ValidModelRef(model.ID) && file.Provider[strings.TrimSpace(id)].Driver != "" {
+			if !file.Provider[strings.TrimSpace(id)].IsEnabled() {
+				snapshot.resolutions[model.ID] = modelResolution{err: ErrInstanceDisabled}
+				snapshot.Models[i].Unavailable = ErrInstanceDisabled.Error()
+			}
 			continue
 		}
 		resolved, resolveErr := snapshot.resolve(model.ID)
+		if _, ok := errors.AsType[fieldProblem](resolveErr); ok {
+			resolveErr = source.locate(resolveErr)
+		}
 		snapshot.resolutions[model.ID] = modelResolution{model: resolved, err: resolveErr}
 		if resolveErr != nil {
 			snapshot.Models[i].Unavailable = resolveErr.Error()
 		}
 	}
-	if err := snapshot.resolutions[snapshot.Main].err; err != nil && !(forSelection && isMissingCredential(err)) {
-		return nil, fmt.Errorf("main model: %w", err)
+	if err := snapshot.resolutions[snapshot.Main].err; err != nil && !(forSelection && (isMissingCredential(err) || errors.Is(err, ErrInstanceDisabled))) {
+		return nil, fieldFallback(fmt.Errorf("main model: %w", err), "model")
 	}
 	for _, role := range []struct {
 		name    string
@@ -191,13 +179,16 @@ func buildSnapshot(path string, file File, env map[string]string, observeCatalog
 			if err := snapshot.resolutions[ref].err; err != nil {
 				// Bound sessions use their own recipients. An unavailable
 				// image slot cannot silently fall back to the chat model.
+				if forSelection && errors.Is(err, ErrInstanceDisabled) {
+					continue
+				}
 				if forSelection && (role.name == RoleCompact || role.name == RoleImage) && isMissingCredential(err) {
 					continue
 				}
-				return nil, fmt.Errorf("models.%s: %w", role.name, err)
+				return nil, fieldFallback(fmt.Errorf("models.%s: %w", role.name, err), "models", roleKeys[role.name])
 			}
 			if role.name == RoleCompact && snapshot.resolutions[ref].model == nil {
-				return nil, errors.New("models.compact requires a Native model")
+				return nil, atField(errors.New("models.compact requires a Native model"), "models", roleKeys[RoleCompact])
 			}
 		}
 	}
@@ -227,6 +218,9 @@ func (s *Snapshot) NativeCandidate(ref string) (Resolved, error) {
 	p, exists := s.file.Provider[id]
 	if !ok || !exists || p.Driver != "" {
 		return Resolved{}, driver.InvalidSelection
+	}
+	if !p.IsEnabled() {
+		return Resolved{}, ErrInstanceDisabled
 	}
 	m, found := lookupModel(p.Models, id, key)
 	p.Options.APIKey, p.Options.Headers = "", nil
@@ -275,6 +269,9 @@ type ProviderInstance struct {
 func (s *Snapshot) ProviderInstances() []ProviderInstance {
 	instances := make([]ProviderInstance, 0, len(s.file.Provider))
 	for id, provider := range s.file.Provider {
+		if !provider.IsEnabled() {
+			continue
+		}
 		driverID := provider.Driver
 		if driverID == "" {
 			driverID = driver.NativeID
@@ -294,6 +291,9 @@ func (s *Snapshot) ModelDriver(ref string) (string, error) {
 	configured, ok := s.file.Provider[provider]
 	if !ok {
 		return "", driver.UnknownProvider
+	}
+	if !configured.IsEnabled() {
+		return "", ErrInstanceDisabled
 	}
 	if configured.Driver == "" {
 		return driver.NativeID, nil
@@ -322,6 +322,9 @@ func (s *Snapshot) resolve(ref string) (*Resolved, error) {
 	configured, exists := s.file.Provider[provider]
 	if !exists {
 		return nil, fmt.Errorf("%w: selected provider %q is not configured", driver.UnknownProvider, provider)
+	}
+	if !configured.IsEnabled() {
+		return nil, ErrInstanceDisabled
 	}
 	if configured.Driver != "" {
 		return nil, providerFieldError(provider, "driver", "official instance cannot be selected by Native")

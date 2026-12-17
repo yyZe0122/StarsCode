@@ -12,10 +12,10 @@ func TestMediaCapabilities(t *testing.T) {
 		protocol string
 		want     MediaCapabilities
 	}{
-		{ProtocolOpenAIChat, MediaCapabilities{ImageInput: true}},
-		{ProtocolOpenAIResponses, MediaCapabilities{ImageInput: true, ImageOutput: true}},
-		{ProtocolGeminiGenerate, MediaCapabilities{VideoInput: true}},
-		{ProtocolAnthropicMessages, MediaCapabilities{}},
+		{ProtocolOpenAIChat, MediaCapabilities{ImageInput: true, MaxImagesPerTurn: 64, MaxImageBytes: 10 << 20, MaxImageRequestBytes: 50 << 20}},
+		{ProtocolOpenAIResponses, MediaCapabilities{ImageInput: true, MaxImagesPerTurn: 64, MaxImageBytes: 10 << 20, MaxImageRequestBytes: 50 << 20, ImageOutput: true}},
+		{ProtocolGeminiGenerate, MediaCapabilities{ImageInput: true, MaxImagesPerTurn: 64, MaxImageBytes: 10 << 20, MaxImageRequestBytes: 20 << 20, VideoInput: true}},
+		{ProtocolAnthropicMessages, MediaCapabilities{ImageInput: true, MaxImagesPerTurn: 64, MaxImageBytes: 5 << 20, MaxImageRequestBytes: 32 << 20}},
 	} {
 		t.Run(tc.protocol, func(t *testing.T) {
 			dir := managedHome(t)
@@ -61,7 +61,7 @@ func TestMediaImageDirectionsAreIndependent(t *testing.T) {
 		t.Fatalf("output-only model: %+v", got)
 	}
 	r.ImageInput, caps.ImageOutput = true, false
-	if got := r.MediaCapabilities(caps); got != (MediaCapabilities{ImageInput: true}) {
+	if got := r.MediaCapabilities(caps); got != (MediaCapabilities{ImageInput: true, MaxImagesPerTurn: 64, MaxImageBytes: 10 << 20, MaxImageRequestBytes: 50 << 20}) {
 		t.Fatalf("input-only driver: %+v", got)
 	}
 }

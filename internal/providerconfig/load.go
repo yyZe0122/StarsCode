@@ -20,7 +20,7 @@ func ListModelRefs(configDir string) (selected string, models []ModelRef, err er
 }
 
 func listModelRefsFromFile(path string) (string, []ModelRef, error) {
-	config, err := decodeConfigFile(path)
+	config, _, err := decodeConfigFile(path)
 	if err != nil {
 		return "", nil, err
 	}
@@ -84,14 +84,14 @@ func (c *ChatConfig) resolveWeb(values configValues) error {
 	case WebSearchSearxNG:
 		resolved, err := values.resolve(c.Web.SearxNGURL)
 		if err != nil {
-			return fmt.Errorf("chat.web.searxng_url: %w", err)
+			return atField(fmt.Errorf("chat.web.searxng_url: %w", err), "chat", "web", "searxng_url")
 		}
 		c.Web.SearxNGURL = resolved
 		return nil
 	case WebSearchTavily:
 		resolved, err := values.resolve(c.Web.TavilyKey)
 		if err != nil {
-			return fmt.Errorf("chat.web.tavily_key: %w", err)
+			return atField(fmt.Errorf("chat.web.tavily_key: %w", err), "chat", "web", "tavily_key")
 		}
 		c.Web.TavilyKey = resolved
 		return nil
@@ -104,16 +104,16 @@ func (c MCPConfig) validate() error {
 	if !c.IsEnabled() {
 		return nil
 	}
-	for name, server := range c.Servers {
-		name = strings.TrimSpace(name)
+	for key, server := range c.Servers {
+		name := strings.TrimSpace(key)
 		if name == "" {
-			return errors.New("mcp server name is required")
+			return atField(errors.New("mcp server name is required"), "mcp", "servers", key)
 		}
 		if !ValidMCPServerName(name) {
-			return fmt.Errorf("mcp server name %q must match [a-zA-Z0-9_-]+", name)
+			return atField(fmt.Errorf("mcp server name %q must match [a-zA-Z0-9_-]+", name), "mcp", "servers", key)
 		}
 		if err := server.validate(name); err != nil {
-			return err
+			return atField(err, "mcp", "servers", key)
 		}
 	}
 	return nil
@@ -122,25 +122,29 @@ func (c MCPConfig) validate() error {
 func (s MCPServer) validate(name string) error {
 	typ, err := s.ResolvedType()
 	if err != nil {
-		return fmt.Errorf("mcp server %q: %w", name, err)
+		err = fmt.Errorf("mcp server %q: %w", name, err)
+		if s.Type != "" {
+			return atField(err, "type")
+		}
+		return err
 	}
 	switch typ {
 	case MCPTypeStdio:
 		if strings.TrimSpace(s.Command) == "" {
-			return fmt.Errorf("mcp server %q: command is required for stdio", name)
+			return atField(fmt.Errorf("mcp server %q: command is required for stdio", name), "command")
 		}
 	case MCPTypeHTTP, MCPTypeSSE, MCPTypeRemote:
 		u := strings.TrimSpace(s.URL)
 		if u == "" {
-			return fmt.Errorf("mcp server %q: url is required for remote transport", name)
+			return atField(fmt.Errorf("mcp server %q: url is required for remote transport", name), "url")
 		}
 		parsed, err := url.Parse(u)
 		if err != nil || parsed.Scheme == "" || parsed.Host == "" {
-			return fmt.Errorf("mcp server %q: url must be absolute http(s)", name)
+			return atField(fmt.Errorf("mcp server %q: url must be absolute http(s)", name), "url")
 		}
 		scheme := strings.ToLower(parsed.Scheme)
 		if scheme != "http" && scheme != "https" {
-			return fmt.Errorf("mcp server %q: url scheme must be http or https", name)
+			return atField(fmt.Errorf("mcp server %q: url scheme must be http or https", name), "url")
 		}
 	default:
 		return fmt.Errorf("mcp server %q: unknown type %q", name, typ)

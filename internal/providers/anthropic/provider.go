@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/yyZe0122/starscode/v2/internal/modelcatalog"
+	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
 	"github.com/yyZe0122/starscode/v2/internal/providers/internal/providerhttp"
 	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
@@ -88,8 +89,8 @@ func New(config Config) (*Provider, error) {
 }
 
 func (p Provider) Complete(ctx context.Context, request providerapi.CompletionRequest) (providerapi.CompletionResponse, error) {
-	p.redactErrors = p.redactErrors || request.SingleAttempt
-	body, err := p.requestBody(request)
+	p.redactErrors = p.redactErrors || request.SingleAttempt || providerhttp.HasMedia(request.Messages)
+	body, err := p.encodeRequest(ctx, request, false)
 	if err != nil {
 		return providerapi.CompletionResponse{}, providerhttp.Invalid(p.name, err)
 	}
@@ -115,7 +116,7 @@ func (p *Provider) decode(raw []byte, model string) (providerapi.CompletionRespo
 	}
 	result := providerapi.CompletionResponse{
 		FinishReason: providerhttp.FinishReason(decoded.StopReason, p.redactErrors),
-		Outcome:      completionOutcome(decoded.StopReason), Usage: usageFromAnthropic(decoded.Usage),
+		Outcome:      completionOutcome(decoded.StopReason), Usage: usageFromAnthropic(decoded.Usage.counts()),
 	}
 	var blocks []json.RawMessage
 	for _, rawBlock := range decoded.Content {
@@ -161,14 +162,10 @@ func completionOutcome(reason string) providerapi.CompletionOutcome {
 }
 
 func (p Provider) Stream(ctx context.Context, request providerapi.CompletionRequest, handler providerapi.StreamHandler) error {
-	p.redactErrors = p.redactErrors || request.SingleAttempt
-	body, err := p.requestBody(request)
+	p.redactErrors = p.redactErrors || request.SingleAttempt || providerhttp.HasMedia(request.Messages)
+	body, err := p.encodeRequest(ctx, request, true)
 	if err != nil {
 		return providerhttp.Invalid(p.name, err)
-	}
-	body, err = providerhttp.SetStream(body)
-	if err != nil {
-		return err
 	}
 	response, err := p.do(ctx, http.MethodPost, p.messagesPath, body, request.SingleAttempt)
 	if err != nil {
@@ -184,6 +181,7 @@ func (p Provider) Stream(ctx context.Context, request providerapi.CompletionRequ
 		stopped bool
 	}
 	var result messageResponse
+	var usage providerhttp.TokenCounts
 	var blocks []streamBlock
 	started := false
 	err = providerhttp.SSE(response.Body, p.maxBodyBytes, func(_ string, raw []byte) (bool, error) {
@@ -197,9 +195,7 @@ func (p Provider) Stream(ctx context.Context, request providerapi.CompletionRequ
 				PartialJSON                     string `json:"partial_json"`
 				StopReason                      string `json:"stop_reason"`
 			}
-			Usage struct {
-				OutputTokens *int64 `json:"output_tokens"`
-			}
+			Usage anthropicUsage
 			Error json.RawMessage
 		}
 		if err := json.Unmarshal(raw, &event); err != nil {
@@ -220,6 +216,7 @@ func (p Provider) Stream(ctx context.Context, request providerapi.CompletionRequ
 				return false, providerhttp.Protocol(p.name, errors.New("duplicate message_start"))
 			}
 			result = event.Message
+			usage = result.Usage.counts()
 			started = true
 		case "content_block_start":
 			if *event.Index != len(blocks) || event.ContentBlock == nil || len(blocks) >= 1024 {
@@ -274,9 +271,7 @@ func (p Provider) Stream(ctx context.Context, request providerapi.CompletionRequ
 				}
 				result.StopReason = reason
 			}
-			if tokens := event.Usage.OutputTokens; tokens != nil {
-				result.Usage.OutputTokens = *tokens
-			}
+			usage.Merge(event.Usage.counts())
 		case "message_stop":
 			if !started || result.StopReason == "" {
 				return false, providerhttp.Protocol(p.name, errors.New("incomplete message stream"))
@@ -306,6 +301,7 @@ func (p Provider) Stream(ctx context.Context, request providerapi.CompletionRequ
 			}
 			final.Content = ""
 			final.Thinking = ""
+			final.Usage = usageFromAnthropic(usage)
 			return true, providerapi.EmitResponse(final, handler)
 		case "error":
 			return false, providerhttp.StreamError(p.name, event.Error, p.redactErrors)
@@ -319,6 +315,10 @@ func (p Provider) Stream(ctx context.Context, request providerapi.CompletionRequ
 }
 
 func (p *Provider) requestBody(request providerapi.CompletionRequest) ([]byte, error) {
+	return p.encodeRequest(nil, request, false)
+}
+
+func (p *Provider) encodeRequest(ctx context.Context, request providerapi.CompletionRequest, stream bool) ([]byte, error) {
 	if strings.TrimSpace(request.Model) == "" || len(request.Messages) == 0 {
 		return nil, errors.New("model and at least one message are required")
 	}
@@ -332,7 +332,8 @@ func (p *Provider) requestBody(request providerapi.CompletionRequest) ([]byte, e
 			maxTokens = modelcatalog.DefaultMaxOutput
 		}
 	}
-	payload := messageRequest{Model: request.Model, MaxTokens: maxTokens, Temperature: request.Temperature}
+	var media providerhttp.Media
+	payload := messageRequest{Model: request.Model, MaxTokens: maxTokens, Temperature: request.Temperature, Stream: stream}
 	add := func(role string, blocks []json.RawMessage) {
 		n := len(payload.Messages)
 		if n > 0 && payload.Messages[n-1].Role == role {
@@ -342,6 +343,12 @@ func (p *Provider) requestBody(request providerapi.CompletionRequest) ([]byte, e
 		}
 	}
 	for _, message := range request.Messages {
+		if message.Blocks != nil {
+			if err := message.Validate(); err != nil {
+				return nil, err
+			}
+			message.Content = message.Text()
+		}
 		switch message.Role {
 		case providerapi.RoleSystem:
 			if payload.System != "" {
@@ -349,7 +356,20 @@ func (p *Provider) requestBody(request providerapi.CompletionRequest) ([]byte, e
 			}
 			payload.System += message.Content
 		case providerapi.RoleUser:
-			add("user", textBlocks(message.Content))
+			blocks := textBlocks(message.Content)
+			for _, block := range message.Blocks {
+				if block.Type == "text" {
+					continue
+				}
+				raw, _ := json.Marshal(map[string]any{
+					"type": "image",
+					"source": map[string]string{
+						"type": "base64", "media_type": block.Ref.MIME, "data": media.Add(block.Ref),
+					},
+				})
+				blocks = append(blocks, raw)
+			}
+			add("user", blocks)
 		case providerapi.RoleAssistant:
 			blocks, err := replayBlocks(message.ReplayFor(p.name+"/anthropic", request.Model))
 			if err != nil {
@@ -394,7 +414,7 @@ func (p *Provider) requestBody(request providerapi.CompletionRequest) ([]byte, e
 		}
 		payload.OutputConfig = &outputConfig{Format: outputFormat{Type: "json_schema", Schema: request.ResponseSchema.Schema}}
 	}
-	return json.Marshal(payload)
+	return media.Marshal(ctx, request, providerconfig.ProtocolAnthropicMessages, payload)
 }
 
 func (p *Provider) do(ctx context.Context, method, endpoint string, body []byte, singleAttempt bool) (*http.Response, error) {
@@ -437,6 +457,7 @@ func (p *Provider) newRequest(ctx context.Context, method, endpoint string, body
 
 type messageRequest struct {
 	Model        string             `json:"model"`
+	Stream       bool               `json:"stream,omitempty"`
 	MaxTokens    int64              `json:"max_tokens"`
 	System       string             `json:"system,omitempty"`
 	Messages     []anthropicMessage `json:"messages"`
@@ -488,7 +509,7 @@ type responseBlock struct {
 
 func (b responseBlock) hasContent() bool {
 	switch b.Type {
-	case "":
+	case "", "image":
 		return false
 	case "text":
 		return b.Text != ""
@@ -520,20 +541,27 @@ func replayBlocks(raw json.RawMessage) ([]json.RawMessage, error) {
 }
 
 type anthropicUsage struct {
-	InputTokens              int64 `json:"input_tokens"`
-	OutputTokens             int64 `json:"output_tokens"`
-	CacheReadInputTokens     int64 `json:"cache_read_input_tokens"`
-	CacheCreationInputTokens int64 `json:"cache_creation_input_tokens"`
+	InputTokens              *int64 `json:"input_tokens"`
+	OutputTokens             *int64 `json:"output_tokens"`
+	TotalTokens              *int64 `json:"total_tokens"`
+	CacheReadInputTokens     *int64 `json:"cache_read_input_tokens"`
+	CacheCreationInputTokens *int64 `json:"cache_creation_input_tokens"`
+	ReasoningTokens          *int64 `json:"reasoning_tokens"`
 }
 
-func usageFromAnthropic(u anthropicUsage) providerapi.Usage {
-	return providerapi.Usage{
-		InputTokens:      providerapi.TokenCount(u.InputTokens),
-		OutputTokens:     providerapi.TokenCount(u.OutputTokens),
-		TotalTokens:      providerapi.TokenCount(u.InputTokens + u.OutputTokens + u.CacheReadInputTokens + u.CacheCreationInputTokens),
-		CacheReadTokens:  providerapi.TokenCount(u.CacheReadInputTokens),
-		CacheWriteTokens: providerapi.TokenCount(u.CacheCreationInputTokens),
+func (u anthropicUsage) counts() providerhttp.TokenCounts {
+	return providerhttp.TokenCounts{
+		Input: u.InputTokens, Output: u.OutputTokens, Total: u.TotalTokens, CacheRead: u.CacheReadInputTokens,
+		CacheWrite: u.CacheCreationInputTokens, Reasoning: u.ReasoningTokens,
 	}
+}
+
+func usageFromAnthropic(counts providerhttp.TokenCounts) providerapi.Usage {
+	u := counts.Usage()
+	if total, ok := u.ExclusiveTotal(); ok && counts.Total == nil {
+		u.TotalTokens, u.Reported = total, u.Reported|providerapi.UsageTotal
+	}
+	return u
 }
 
 func textBlocks(text string) []json.RawMessage {

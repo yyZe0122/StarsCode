@@ -18,6 +18,9 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "display_name": {"type": "string", "description": "Display label only. Defaults to the instance ID."},
+        "enabled": {"type": "boolean", "default": true},
+        "usage_access": {"type": "boolean", "default": true, "description": "Defaults to true. HTTP providers do not support official quota checks. This setting does not affect local model or role usage."},
         "supported_efforts": {"$ref": "#/$defs/supportedEfforts"},
         "protocol": {
           "enum": [
@@ -118,7 +121,7 @@
               "imageInput": {
                 "type": "boolean",
                 "default": false,
-                "description": "Allow image input for this model with openai-chat or openai-responses."
+                "description": "Allow image input for this model with openai-chat, openai-responses, anthropic-messages or gemini-generate-content. Up to 64 images per turn, 10 MiB each (5 MiB for Anthropic), subject to the total request limit."
               },
               "imageOutput": {
                 "type": "boolean",
@@ -184,6 +187,9 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "display_name": {"type": "string", "description": "Display label only. Defaults to the instance ID."},
+        "enabled": {"type": "boolean", "default": true},
+        "usage_access": {"type": "boolean", "default": true, "description": "Allows on-demand quota checks by default for enabled Codex and Antigravity instances. Set to false to block checks. Saving the setting alone never starts a check. Local model and role usage are independent."},
         "driver": {"enum": ["codex", "claude", "acp", "antigravity"]},
         "auth_mode": {
           "enum": ["isolated", "local"],

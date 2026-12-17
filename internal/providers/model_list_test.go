@@ -16,6 +16,7 @@ import (
 	"testing/iotest"
 
 	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
+	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
 type listTransport func(*http.Request) (*http.Response, error)
@@ -228,10 +229,10 @@ func TestModelListRedirectAndInstanceIsolation(t *testing.T) {
 	}
 	for _, list := range []*ModelList{makeList("first"), makeList("second")} {
 		probe, err := list.Probe(t.Context())
-		if err != nil || probe.Network.State != "ok" || probe.Auth != (HTTPObservation{State: "unknown", Reason: "redirect_blocked"}) {
+		if err != nil || probe.Network.State != "ok" || probe.Auth.State != "unknown" || probe.Auth.Reason != "redirect_blocked" || !matchesFailure(probe.Auth.Failure, "http_unknown", 307) {
 			t.Error("redirect did not preserve HTTP evidence")
 		}
-		if _, err := list.Discover(t.Context()); err != ModelListError("redirect_blocked") {
+		if _, err := list.Discover(t.Context()); !errors.Is(err, ModelListError("redirect_blocked")) || !matchesFailure(providerapi.FailureOf(err), "http_unknown", 307) {
 			t.Error("redirect was not blocked")
 		}
 	}
@@ -251,31 +252,38 @@ func TestModelListTLSFailure(t *testing.T) {
 	tr.TLSClientConfig.RootCAs = x509.NewCertPool()
 	list := testModelList(t, providerconfig.Resolved{Protocol: providerconfig.ProtocolOpenAIChat, BaseURL: server.URL, APIKey: "fixture"}, tr)
 	probe, err := list.Probe(t.Context())
-	if err != nil || probe.Network != (HTTPObservation{State: "failed", Reason: "remote_unavailable"}) || probe.Auth.State != "unknown" {
+	if err != nil || probe.Network.State != "failed" || probe.Network.Reason != "remote_unavailable" || !matchesFailure(probe.Network.Failure, "tls", 0) || probe.Auth.State != "unknown" {
 		t.Fatal("TLS failure must not attest reachability or authentication")
 	}
+}
+
+func matchesFailure(f *providerapi.Failure, code string, status int) bool {
+	if code == "" {
+		return f == nil
+	}
+	return f != nil && f.Valid() && f.Code == code && f.HTTPStatus == status
 }
 
 func TestModelListFailuresAreFixedCodes(t *testing.T) {
 	const secret = "synthetic-list-secret"
 	config := providerconfig.Resolved{Protocol: providerconfig.ProtocolOpenAIChat, BaseURL: "https://api.openai.com", APIKey: secret}
 	for _, tc := range []struct {
-		status              int
-		network, auth, code string
+		status                       int
+		network, auth, code, failure string
 	}{
-		{0, "failed", "unknown", "remote_unavailable"},
-		{200, "ok", "unknown", "response_invalid"},
-		{201, "ok", "unknown", "response_invalid"},
-		{302, "ok", "unknown", "redirect_blocked"},
-		{401, "ok", "failed", "auth_required"},
-		{403, "ok", "unknown", "forbidden"},
-		{404, "ok", "unknown", "unsupported"},
-		{405, "ok", "unknown", "unsupported"},
-		{407, "failed", "unknown", "remote_unavailable"},
-		{429, "ok", "unknown", "rate_limited"},
-		{500, "ok", "unknown", "remote_unavailable"},
-		{501, "ok", "unknown", "unsupported"},
-		{503, "ok", "unknown", "remote_unavailable"},
+		{0, "failed", "unknown", "remote_unavailable", "transport_unknown"},
+		{200, "ok", "unknown", "response_invalid", "response_invalid"},
+		{201, "ok", "unknown", "response_invalid", "response_invalid"},
+		{302, "ok", "unknown", "redirect_blocked", "http_unknown"},
+		{401, "ok", "failed", "auth_required", "http_authentication"},
+		{403, "ok", "unknown", "forbidden", "http_permission"},
+		{404, "ok", "unknown", "unsupported", "http_unknown"},
+		{405, "ok", "unknown", "unsupported", "http_unknown"},
+		{407, "failed", "unknown", "remote_unavailable", "proxy_authentication"},
+		{429, "ok", "unknown", "rate_limited", "http_unknown"},
+		{500, "ok", "unknown", "remote_unavailable", "http_upstream"},
+		{501, "ok", "unknown", "unsupported", "http_upstream"},
+		{503, "ok", "unknown", "remote_unavailable", "http_upstream"},
 	} {
 		list := testModelList(t, config, listTransport(func(req *http.Request) (*http.Response, error) {
 			if tc.status == 0 {
@@ -298,11 +306,26 @@ func TestModelListFailuresAreFixedCodes(t *testing.T) {
 		if probeErr != nil || probe.Network.State != tc.network || probe.Auth.State != tc.auth || probe.ListUnsupported != (tc.code == "unsupported") {
 			t.Errorf("status %d: probe = %+v, err = %v", tc.status, probe, probeErr)
 		}
+		status := tc.status
+		if status >= 200 && status < 300 {
+			status = 0
+		}
+		observed := probe.Auth.Failure
+		if tc.network == "failed" {
+			observed = probe.Network.Failure
+		}
+		reported := providerapi.FailureOf(err)
+		if tc.code == "unsupported" {
+			reported = got.Failure
+		}
+		if !matchesFailure(observed, tc.failure, status) || !matchesFailure(reported, tc.failure, status) {
+			t.Errorf("status %d: probe failure %+v, discovery failure %+v", tc.status, observed, reported)
+		}
 		if tc.code == "unsupported" {
 			if err != nil || got.State != "unsupported" || got.IDs == nil || len(got.IDs) != 0 {
 				t.Errorf("status %d: unsupported list misclassified", tc.status)
 			}
-		} else if err != ModelListError(tc.code) || got.IDs != nil || got.State != "" || probe.Network.Reason+probe.Auth.Reason != tc.code {
+		} else if !errors.Is(err, ModelListError(tc.code)) || got.IDs != nil || got.State != "" || probe.Network.Reason+probe.Auth.Reason != tc.code {
 			t.Errorf("status %d: wrong failure code or partial result", tc.status)
 		}
 	}

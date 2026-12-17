@@ -101,7 +101,10 @@ func TestNewConfiguredUsesSelectedProtocol(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if response.Content == "" || response.Usage.TotalTokens != 3 {
+			u := response.Usage
+			if response.Content == "" || u.InputTokens != 2 || u.OutputTokens != 1 ||
+				test.protocol == providerconfig.ProtocolAnthropicMessages && (u.Reported != providerapi.UsageInput|providerapi.UsageOutput || u.TotalTokens != 0) ||
+				test.protocol != providerconfig.ProtocolAnthropicMessages && u.TotalTokens != 3 {
 				t.Fatalf("response = %+v", response)
 			}
 		})

@@ -58,7 +58,7 @@ func (c *ChatConfig) UnmarshalJSON(data []byte) error {
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&wire); err != nil {
-		return err
+		return fieldFallback(err, "chat")
 	}
 	if err := requireEOF(decoder); err != nil {
 		return err
@@ -94,7 +94,7 @@ func (n *chatRepeat) UnmarshalJSON(data []byte) error {
 func decodeChatInt(data []byte, name string, target *int, low, high int) error {
 	var value *int
 	if err := json.Unmarshal(data, &value); err != nil || value == nil || *value < low || *value > high {
-		return fmt.Errorf("chat.%s must be an integer in %d..%d", name, low, high)
+		return atField(fmt.Errorf("chat.%s must be an integer in %d..%d", name, low, high), strings.Split("chat."+name, ".")...)
 	}
 	*target = *value
 	return nil
@@ -103,11 +103,11 @@ func decodeChatInt(data []byte, name string, target *int, low, high int) error {
 func (d *chatDuration) UnmarshalJSON(data []byte) error {
 	var value *string
 	if err := json.Unmarshal(data, &value); err != nil || value == nil {
-		return fmt.Errorf("chat.max_duration must be a Go duration string")
+		return atField(fmt.Errorf("chat.max_duration must be a Go duration string"), "chat", "max_duration")
 	}
 	duration, err := time.ParseDuration(*value)
 	if err != nil || duration < time.Second || duration > 24*time.Hour {
-		return fmt.Errorf("chat.max_duration must be a Go duration in 1s..24h")
+		return atField(fmt.Errorf("chat.max_duration must be a Go duration in 1s..24h"), "chat", "max_duration")
 	}
 	*d = chatDuration(duration)
 	return nil
@@ -138,7 +138,7 @@ func (c *ChatTaskConfig) UnmarshalJSON(data []byte) error {
 	d := json.NewDecoder(bytes.NewReader(data))
 	d.DisallowUnknownFields()
 	if err := d.Decode(&wire); err != nil {
-		return err
+		return atField(err, "chat", "task")
 	}
 	if err := requireEOF(d); err != nil {
 		return err

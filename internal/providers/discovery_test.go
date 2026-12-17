@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
+	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
 func TestDiscoveryFiltersModelIDsAndEchoes(t *testing.T) {
@@ -96,7 +97,7 @@ func TestDiscoveryPageShapesAndOpenAIHints(t *testing.T) {
 			}))
 		got, err := list.Discover(t.Context())
 		if calls != 1 || got.State != tc.state || len(got.IDs) != 0 ||
-			tc.state == "" && err != ModelListError("response_invalid") ||
+			tc.state == "" && (!errors.Is(err, listInvalid) || !matchesFailure(providerapi.FailureOf(err), "response_invalid", 0)) ||
 			tc.state != "" && (got.IDs == nil || err != nil) {
 			t.Errorf("%s %s: state=%q calls=%d err=%v", tc.protocol, tc.body, got.State, calls, err)
 		}
@@ -127,7 +128,7 @@ func TestDiscoveryCursorLoopsAndPageLimit(t *testing.T) {
 					return listResponse(200, fmt.Sprintf(`{"models":[{"name":"models/repeated","supportedGenerationMethods":["generateContent"]}],"nextPageToken":%q}`, next)), nil
 				}))
 			got, err := list.Discover(t.Context())
-			if calls != tc.pages || got.State != tc.state || tc.state == "" && (err != ModelListError("response_invalid") || got.IDs != nil) ||
+			if calls != tc.pages || got.State != tc.state || tc.state == "" && (!errors.Is(err, listInvalid) || got.IDs != nil) ||
 				tc.state != "" && (err != nil || !slices.Equal(got.IDs, []string{"repeated"})) {
 				t.Errorf("%s: state=%q err=%v pages=%d", protocol, got.State, err, calls)
 			}
@@ -179,10 +180,10 @@ func TestDiscoveryLimitAfterGzip(t *testing.T) {
 		}
 		config.BaseURL += "/large"
 		list := testModelList(t, config, nil)
-		if got, err := list.Discover(t.Context()); err != ModelListError("response_too_large") || got.IDs != nil {
+		if got, err := list.Discover(t.Context()); !errors.Is(err, ModelListError("response_too_large")) || !matchesFailure(providerapi.FailureOf(err), "response_invalid", 0) || got.IDs != nil {
 			t.Error("oversized compressed list accepted")
 		}
-		if got, err := list.Probe(t.Context()); err != nil || got.Network.State != "ok" || got.Auth != (HTTPObservation{State: "unknown", Reason: "response_too_large"}) {
+		if got, err := list.Probe(t.Context()); err != nil || got.Network.State != "ok" || got.Auth.State != "unknown" || got.Auth.Reason != "response_too_large" || !matchesFailure(got.Auth.Failure, "response_invalid", 0) {
 			t.Error("probe misclassified oversized response")
 		}
 	}
@@ -206,19 +207,20 @@ func TestDiscoverySharesContextAndStopsAfterCancellation(t *testing.T) {
 			}
 			return listResponse(200, fmt.Sprintf(`{"data":[{"id":"partial"}],"has_more":true,"last_id":"p%d"}`, calls)), nil
 		}))
-	if got, err := list.Discover(ctx); err != ModelListError("cancelled") || got.IDs != nil || calls != 2 {
+	if got, err := list.Discover(ctx); !errors.Is(err, listCancelled) || providerapi.FailureOf(err) != nil || got.IDs != nil || calls != 2 {
 		t.Fatal("mid-page cancellation did not discard partial results and stop pagination")
 	}
 	expired, stopExpired := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
 	defer stopExpired()
 	for _, tc := range []struct {
-		ctx  context.Context
-		want ModelListError
-	}{{ctx, "cancelled"}, {expired, "deadline_exceeded"}} {
-		if _, err := list.Probe(tc.ctx); err != tc.want {
+		ctx     context.Context
+		want    ModelListError
+		failure string
+	}{{ctx, listCancelled, ""}, {expired, listDeadline, "timeout"}} {
+		if _, err := list.Probe(tc.ctx); !errors.Is(err, tc.want) || !matchesFailure(providerapi.FailureOf(err), tc.failure, 0) {
 			t.Error("wrong interrupted probe code")
 		}
-		if _, err := list.Discover(tc.ctx); err != tc.want {
+		if _, err := list.Discover(tc.ctx); !errors.Is(err, tc.want) || !matchesFailure(providerapi.FailureOf(err), tc.failure, 0) {
 			t.Error("wrong interrupted discovery code")
 		}
 	}

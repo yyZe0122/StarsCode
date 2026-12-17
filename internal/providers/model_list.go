@@ -11,6 +11,7 @@ import (
 
 	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
 	"github.com/yyZe0122/starscode/v2/internal/providers/internal/providerhttp"
+	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 	"golang.org/x/net/http/httpguts"
 )
 
@@ -31,6 +32,8 @@ const (
 	listDeadline     ModelListError = "deadline_exceeded"
 )
 
+var defaultModelListTransport = providerhttp.NewTransport()
+
 // ModelList binds a fixed list request and credentials from one resolved
 // HTTP instance. No selection, model, completion path or snapshot is needed.
 type ModelList struct {
@@ -40,7 +43,7 @@ type ModelList struct {
 	secrets   []string
 }
 
-// NewModelList validates locally. A nil transport uses http.DefaultTransport.
+// NewModelList validates locally. A nil transport shares the proxy-aware list transport.
 func NewModelList(config providerconfig.Resolved, transport http.RoundTripper) (*ModelList, error) {
 	base, err := providerhttp.ParseBaseURL("models", config.BaseURL)
 	if err != nil || base.Hostname() == "" || strings.ContainsAny(config.BaseURL, "?#") || strings.HasSuffix(base.Host, ":") {
@@ -110,7 +113,7 @@ func NewModelList(config providerconfig.Resolved, transport http.RoundTripper) (
 		secrets = append(secrets, cookie.Value)
 	}
 	if transport == nil {
-		transport = http.DefaultTransport
+		transport = defaultModelListTransport
 	}
 	return &ModelList{protocol: config.Protocol, request: req, transport: transport, secrets: secrets}, nil
 }
@@ -151,8 +154,9 @@ func (l *ModelList) authenticatedEndpoint() bool {
 }
 
 type HTTPObservation struct {
-	State  string
-	Reason string
+	Failure *providerapi.Failure
+	State   string
+	Reason  string
 }
 
 type HTTPProbe struct {
@@ -166,18 +170,20 @@ type HTTPProbe struct {
 func (l *ModelList) Probe(ctx context.Context) (HTTPProbe, error) {
 	page, code := l.fetch(ctx, "")
 	if code == listCancelled || code == listDeadline {
-		return HTTPProbe{}, code
+		return HTTPProbe{}, page.problem(code)
 	}
 	result := HTTPProbe{Network: HTTPObservation{State: "ok"}, Auth: HTTPObservation{State: "unknown"}}
 	switch {
 	case !page.received:
-		result.Network = HTTPObservation{State: "failed", Reason: string(code)}
+		result.Network = HTTPObservation{State: "failed", Reason: string(code), Failure: page.failure}
 	case code == listUnsupported:
 		result.ListUnsupported = true
+		result.Auth.Failure = page.failure
 	case code == listAuthRequired:
-		result.Auth = HTTPObservation{State: "failed", Reason: string(code)}
+		result.Auth = HTTPObservation{State: "failed", Reason: string(code), Failure: page.failure}
 	case code != "":
 		result.Auth.Reason = string(code)
+		result.Auth.Failure = page.failure
 	case l.authenticatedEndpoint():
 		result.Auth.State = "ok"
 	}
@@ -211,10 +217,12 @@ func (l *ModelList) fetch(ctx context.Context, cursor string) (modelPage, ModelL
 	// One exchange only. Never parse or follow a Location, even on the same host.
 	resp, err := l.transport.RoundTrip(req)
 	if err != nil {
-		if code := listInterruption(providerhttp.NetworkError("models", ctx, err)); code != "" {
-			return modelPage{}, code
+		problem := providerhttp.NetworkError("models", ctx, err)
+		page := modelPage{failure: providerapi.FailureOf(problem)}
+		if code := listInterruption(problem); code != "" {
+			return page, code
 		}
-		return modelPage{}, listUnavailable
+		return page, listUnavailable
 	}
 	if resp.Body == nil {
 		resp.Body = http.NoBody
@@ -225,10 +233,29 @@ func (l *ModelList) fetch(ctx context.Context, cursor string) (modelPage, ModelL
 	}
 	// A challenge from a proxy says nothing about the target service.
 	if resp.StatusCode == http.StatusProxyAuthRequired {
-		return modelPage{}, listUnavailable
+		return modelPage{failure: providerhttp.StatusFailure(resp, "")}, listUnavailable
 	}
 	page := modelPage{received: true}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		var evidence providerapi.RequestRejection
+		if resp.StatusCode == 429 {
+			if raw, err := providerhttp.ReadLimited(resp.Body, 16<<10); err == nil {
+				switch l.protocol {
+				case providerconfig.ProtocolOpenAIChat, providerconfig.ProtocolOpenAIResponses:
+					evidence = providerhttp.OpenAIRejection(raw)
+				case providerconfig.ProtocolAnthropicMessages:
+					evidence = providerhttp.AnthropicRejection(raw)
+				case providerconfig.ProtocolGeminiGenerate:
+					evidence = providerhttp.GeminiRejection(raw)
+				}
+			}
+		}
+		page.failure = providerhttp.StatusFailure(resp, evidence)
+	}
 	code := page.read(resp, l.protocol)
+	if code != "" && page.failure == nil {
+		page.failure = providerapi.NewFailure("response_invalid")
+	}
 	if stopped := listInterruption(ctx.Err()); stopped != "" {
 		return modelPage{}, stopped
 	}
@@ -271,10 +298,21 @@ func (page *modelPage) read(resp *http.Response, protocol string) ModelListError
 		return "response_too_large"
 	}
 	if err != nil {
+		page.failure = providerhttp.ResponseFailure(err)
 		if code := listInterruption(err); code != "" {
 			return code
 		}
 		return listInvalid
 	}
 	return page.decode(protocol, raw, resp.Header.Values("Link"))
+}
+
+func (p modelPage) problem(code ModelListError) error {
+	if code == listDeadline && p.failure == nil {
+		p.failure = providerapi.NewFailure("timeout")
+	}
+	if p.failure == nil || code == listCancelled {
+		return code
+	}
+	return providerapi.WithFailure(code, p.failure)
 }

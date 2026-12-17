@@ -16,6 +16,7 @@ import (
 	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/injectscan"
 	"github.com/yyZe0122/starscode/v2/internal/modelcatalog"
+	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
 const maxConfigBytes = 1 << 20
@@ -86,7 +87,7 @@ func ReadInputsWithObservers(dir string, catalog modelcatalog.LoadObserver, scan
 			return in, err
 		}
 		if len(in.config) > maxConfigBytes {
-			return in, ErrInvalid
+			return in, providerapi.WithFailure(ErrInvalid, configProblem(in.Active, "invalid_fields", maxConfigBytes+1))
 		}
 	}
 	file, err = openLeaf(filepath.Join(dir, EnvFilename))
@@ -155,19 +156,23 @@ func (in Inputs) ReferencesCurrent(s *Snapshot) bool {
 }
 
 func (in Inputs) snapshot(forSelection bool) (*Snapshot, error) {
-	if _, _, err := decodeObject(in.config); err != nil {
-		return nil, ErrInvalid
+	if _, pos, err := decodeObject(in.config); err != nil {
+		return nil, providerapi.WithFailure(ErrInvalid, in.parseProblem(err, pos))
 	}
 	path := filepath.Join(in.dir, in.Active)
 	file, err := decodeConfig(path, in.config)
 	if err != nil {
-		return nil, err
+		return nil, providerapi.WithFailure(err, in.invalidFields(err))
 	}
 	env, err := parseEnv(bytes.NewReader(in.env), EnvFilename)
 	if err != nil {
-		return nil, err
+		return nil, providerapi.WithFailure(err, configProblem(EnvFilename, "invalid_env", 0))
 	}
-	return buildSnapshot(path, file, env, in.observeCatalog, in.observeScan, forSelection)
+	s, err := in.buildSnapshot(path, file, env, forSelection)
+	if err != nil && providerapi.FailureOf(err) == nil {
+		return nil, providerapi.WithFailure(err, in.invalidFields(err))
+	}
+	return s, err
 }
 
 // Fields is a sparse edit. Numbers stay as json.Number until the final
@@ -184,7 +189,16 @@ func (f *Fields) UnmarshalJSON(data []byte) error {
 }
 
 func decodeObject(data []byte) (Fields, int64, error) {
-	if len(data) > maxConfigBytes || !driver.ValidJSONUnicode(data) {
+	if len(data) > maxConfigBytes {
+		return nil, maxConfigBytes + 1, ErrInvalid
+	}
+	if !json.Valid(data) {
+		var raw json.RawMessage
+		if syntax, ok := errors.AsType[*json.SyntaxError](json.Unmarshal(data, &raw)); ok {
+			return nil, max(1, syntax.Offset), syntax
+		}
+	}
+	if !driver.ValidJSONUnicode(data) {
 		return nil, 1, ErrInvalid
 	}
 	dec := json.NewDecoder(bytes.NewReader(data))

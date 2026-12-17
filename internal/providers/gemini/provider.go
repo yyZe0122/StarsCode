@@ -121,7 +121,7 @@ func (p Provider) generate(ctx context.Context, request providerapi.CompletionRe
 	}
 	video := len(payload.videos) != 0
 	classify := providerhttp.GeminiRejection
-	p.redactErrors = p.redactErrors || request.SingleAttempt || video
+	p.redactErrors = p.redactErrors || request.SingleAttempt || len(payload.media) != 0
 	if video {
 		classify = nil
 		defer func() { err = videoFailure(p.name, err) }()
@@ -148,7 +148,7 @@ func (p Provider) generate(ctx context.Context, request providerapi.CompletionRe
 	return p.decode(decoded, request.Model)
 }
 
-func (p *Provider) decodeFrame(raw []byte, videos []videoInput) (generateResponse, error) {
+func (p *Provider) decodeFrame(raw []byte, videos [][]byte) (generateResponse, error) {
 	var decoded generateResponse
 	if err := json.Unmarshal(raw, &decoded); err != nil {
 		return generateResponse{}, providerhttp.Protocol(p.name, err)
@@ -163,7 +163,7 @@ func (p *Provider) decodeFrame(raw []byte, videos []videoInput) (generateRespons
 }
 
 func (p *Provider) decode(decoded generateResponse, model string) (providerapi.CompletionResponse, error) {
-	result := providerapi.CompletionResponse{Usage: usageFromGemini(decoded.UsageMetadata)}
+	result := providerapi.CompletionResponse{Usage: decoded.UsageMetadata.counts().InclusivePromptUsage()}
 	if reason := decoded.PromptFeedback.BlockReason; reason != "" {
 		result.FinishReason = providerhttp.FinishReason(reason, p.redactErrors)
 		return result, nil
@@ -218,8 +218,9 @@ func (p *Provider) decode(decoded generateResponse, model string) (providerapi.C
 	return result, nil
 }
 
-func (p *Provider) readStream(body io.Reader, model string, videos []videoInput, handler providerapi.StreamHandler) error {
+func (p *Provider) readStream(body io.Reader, model string, videos [][]byte, handler providerapi.StreamHandler) error {
 	var all generateResponse
+	var usage providerhttp.TokenCounts
 	all.Candidates = append(all.Candidates, generateCandidate{})
 	err := providerhttp.SSE(body, p.maxBodyBytes, func(_ string, raw []byte) (bool, error) {
 		chunk, err := p.decodeFrame(raw, videos)
@@ -237,7 +238,7 @@ func (p *Provider) readStream(body io.Reader, model string, videos []videoInput,
 				return false, providerhttp.Protocol(p.name, fmt.Errorf("Gemini frame after finish reason %q", providerhttp.FinishReason(previous, p.redactErrors)))
 			}
 		}
-		all.UsageMetadata.merge(chunk.UsageMetadata)
+		usage.Merge(chunk.UsageMetadata.counts())
 		if chunk.PromptFeedback.BlockReason != "" {
 			all.PromptFeedback = chunk.PromptFeedback
 			return true, nil
@@ -282,6 +283,7 @@ func (p *Provider) readStream(body io.Reader, model string, videos []videoInput,
 	}
 	final.Content = ""
 	final.Thinking = ""
+	final.Usage = usage.InclusivePromptUsage()
 	return providerapi.EmitResponse(final, handler)
 }
 
@@ -301,9 +303,7 @@ func (p *Provider) requestBody(request providerapi.CompletionRequest) (*generate
 				return nil, err
 			}
 			if message.Role == providerapi.RoleUser {
-				if err := payload.addVideo(message.Blocks); err != nil {
-					return nil, err
-				}
+				payload.addMedia(message.Blocks)
 				continue
 			}
 			// Assistant images are history only. Keep any accompanying text.
@@ -449,7 +449,8 @@ func (p *Provider) newRequest(ctx context.Context, method, endpoint string, body
 }
 
 type generateRequest struct {
-	videos            []videoInput
+	media             []mediaInput
+	videos            [][]byte
 	SystemInstruction *content          `json:"system_instruction,omitempty"`
 	Contents          []content         `json:"contents"`
 	Tools             []geminiTool      `json:"tools,omitempty"`
@@ -512,38 +513,17 @@ type generateResponse struct {
 }
 
 type geminiUsage struct {
-	PromptTokenCount        int64 `json:"promptTokenCount"`
-	CandidatesTokenCount    int64 `json:"candidatesTokenCount"`
-	TotalTokenCount         int64 `json:"totalTokenCount"`
-	CachedContentTokenCount int64 `json:"cachedContentTokenCount"`
+	PromptTokenCount        *int64 `json:"promptTokenCount"`
+	CandidatesTokenCount    *int64 `json:"candidatesTokenCount"`
+	TotalTokenCount         *int64 `json:"totalTokenCount"`
+	CachedContentTokenCount *int64 `json:"cachedContentTokenCount"`
+	ThoughtsTokenCount      *int64 `json:"thoughtsTokenCount"`
 }
 
-func (u *geminiUsage) merge(next geminiUsage) {
-	if next.PromptTokenCount > 0 {
-		u.PromptTokenCount = next.PromptTokenCount
-	}
-	if next.CandidatesTokenCount > 0 {
-		u.CandidatesTokenCount = next.CandidatesTokenCount
-	}
-	if next.TotalTokenCount > 0 {
-		u.TotalTokenCount = next.TotalTokenCount
-	}
-	if next.CachedContentTokenCount > 0 {
-		u.CachedContentTokenCount = next.CachedContentTokenCount
-	}
-}
-
-func usageFromGemini(u geminiUsage) providerapi.Usage {
-	cacheRead := u.CachedContentTokenCount
-	uncached := u.PromptTokenCount
-	if cacheRead > 0 && cacheRead <= u.PromptTokenCount {
-		uncached = u.PromptTokenCount - cacheRead
-	}
-	return providerapi.Usage{
-		InputTokens:     providerapi.TokenCount(uncached),
-		OutputTokens:    providerapi.TokenCount(u.CandidatesTokenCount),
-		TotalTokens:     providerapi.TokenCount(u.TotalTokenCount),
-		CacheReadTokens: providerapi.TokenCount(cacheRead),
+func (u geminiUsage) counts() providerhttp.TokenCounts {
+	return providerhttp.TokenCounts{
+		Input: u.PromptTokenCount, Output: u.CandidatesTokenCount, Total: u.TotalTokenCount,
+		CacheRead: u.CachedContentTokenCount, Reasoning: u.ThoughtsTokenCount,
 	}
 }
 

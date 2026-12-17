@@ -9,10 +9,28 @@ import (
 	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
 	"github.com/yyZe0122/starscode/v2/internal/providers/anthropic"
 	"github.com/yyZe0122/starscode/v2/internal/providers/gemini"
+	"github.com/yyZe0122/starscode/v2/internal/providers/internal/providerhttp"
 	"github.com/yyZe0122/starscode/v2/internal/providers/openai"
 	"github.com/yyZe0122/starscode/v2/internal/providers/openairesponses"
 	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
+
+// WithImageReady runs the host's input commit only after the complete
+// request passes image verification and the protocol's final size assertion.
+func WithImageReady(ctx context.Context, ready func(context.Context, []providerapi.MediaRef) error) context.Context {
+	return providerhttp.WithImageReady(ctx, ready)
+}
+
+// Observe only requests that reached the HTTP send boundary. Local input,
+// attachment and format errors never start a model call.
+func WithModelDispatch(ctx context.Context, start func() error) context.Context {
+	return providerhttp.WithModelDispatch(ctx, start)
+}
+
+// WithStreamRetries scopes protocol negotiation to one logical stream.
+func WithStreamRetries(ctx context.Context) context.Context {
+	return openai.WithStreamRetries(ctx)
+}
 
 // NewConfigured builds the protocol adapter selected by the resolved JSON configuration.
 func NewConfigured(config providerconfig.Resolved) (providerapi.Provider, error) {

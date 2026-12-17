@@ -70,13 +70,11 @@ func SSE(reader io.Reader, maximum int64, handle func(string, []byte) (bool, err
 }
 
 func StreamError(provider string, raw json.RawMessage, redact bool) error {
-	var detail struct {
-		Type    string `json:"type"`
-		Code    string `json:"code"`
-		Message string `json:"message"`
+	var typ, code, message, param string
+	if !rejectionFields(raw, map[string]any{"type": &typ, "code": &code, "message": &message, "param": &param}) {
+		typ, code, message = "", "", ""
 	}
-	_ = json.Unmarshal(raw, &detail)
-	message := strings.Join(strings.Fields(detail.Message), " ")
+	message = strings.Join(strings.Fields(message), " ")
 	if message == "" {
 		message = "provider stream failed"
 	}
@@ -86,16 +84,14 @@ func StreamError(provider string, raw json.RawMessage, redact bool) error {
 	kind := providerapi.ErrorProtocol
 	retry := false
 	switch {
-	case detail.Type == "overloaded_error" || detail.Type == "server_error" || detail.Code == "server_error":
+	case typ == "overloaded_error" || typ == "server_error" || code == "server_error":
 		kind, retry = providerapi.ErrorUnavailable, true
-	case detail.Type == "rate_limit_error" || detail.Code == "rate_limit_exceeded":
+	case typ == "rate_limit_error" || code == "rate_limit_exceeded":
 		kind, retry = providerapi.ErrorRateLimited, true
 	}
 	cause := errors.New(message)
-	if redact {
-		cause = RedactedDetail(cause, "provider stream failed")
-	}
-	return &providerapi.ProviderError{Provider: provider, Kind: kind, Retryable: retry, Err: cause}
+	cause = RedactedDetail(cause, "provider stream failed")
+	return &providerapi.ProviderError{Failure: streamFailure(code, typ), Provider: provider, Kind: kind, Retryable: retry, Err: cause}
 }
 
 // Finish reasons also become error text for incomplete turns and summaries.
@@ -116,11 +112,26 @@ func FinishReason(reason string, redact bool) string {
 	}
 }
 
-func SetStream(body []byte) ([]byte, error) {
-	var value map[string]json.RawMessage
-	if err := json.Unmarshal(body, &value); err != nil {
-		return nil, err
+func streamFailure(code, kind string) *providerapi.Failure {
+	switch openAIReason(code, kind) {
+	case providerapi.RejectedRateLimit:
+		return providerapi.NewFailure("stream_rate_limit")
+	case providerapi.RejectedQuota:
+		return providerapi.NewFailure("stream_quota")
 	}
-	value["stream"] = json.RawMessage("true")
-	return json.Marshal(value)
+	if code == "" || code == kind {
+		switch kind {
+		case "rate_limit_error":
+			return providerapi.NewFailure("stream_rate_limit")
+		case "authentication_error":
+			return providerapi.NewFailure("stream_authentication")
+		case "permission_error":
+			return providerapi.NewFailure("stream_permission")
+		case "invalid_request_error":
+			return providerapi.NewFailure("stream_invalid_request")
+		case "server_error", "overloaded_error":
+			return providerapi.NewFailure("stream_upstream")
+		}
+	}
+	return providerapi.NewFailure("stream_unknown")
 }

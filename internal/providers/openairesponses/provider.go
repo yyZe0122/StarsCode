@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
 	"github.com/yyZe0122/starscode/v2/internal/providers/internal/providerhttp"
 	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
@@ -76,7 +77,7 @@ func New(config Config) (*Provider, error) {
 }
 
 func (p *Provider) Complete(ctx context.Context, request providerapi.CompletionRequest) (providerapi.CompletionResponse, error) {
-	body, err := p.encodeRequest(ctx, request)
+	body, err := p.encodeRequest(ctx, request, false)
 	if err != nil {
 		return providerapi.CompletionResponse{}, providerhttp.Invalid(p.name, err)
 	}
@@ -231,13 +232,9 @@ func (p *Provider) Stream(ctx context.Context, request providerapi.CompletionReq
 		}
 		return providerapi.EmitResponse(result, handler)
 	}
-	body, err := p.encodeRequest(ctx, request)
+	body, err := p.encodeRequest(ctx, request, true)
 	if err != nil {
 		return providerhttp.Invalid(p.name, err)
-	}
-	body, err = providerhttp.SetStream(body)
-	if err != nil {
-		return err
 	}
 	response, err := p.do(ctx, http.MethodPost, p.responsesPath, body, request.SingleAttempt)
 	if err != nil {
@@ -461,23 +458,24 @@ func refusalSuffix(seen, full string) string {
 }
 
 func (p *Provider) requestBody(request providerapi.CompletionRequest) ([]byte, error) {
-	return p.encodeRequest(nil, request)
+	return p.encodeRequest(nil, request, false)
 }
 
-func (p *Provider) encodeRequest(ctx context.Context, request providerapi.CompletionRequest) ([]byte, error) {
+func (p *Provider) encodeRequest(ctx context.Context, request providerapi.CompletionRequest, stream bool) ([]byte, error) {
 	if strings.TrimSpace(request.Model) == "" || len(request.Messages) == 0 {
 		return nil, errors.New("model and at least one message are required")
 	}
 
+	var media providerhttp.Media
 	payload := responsesRequest{
-		Model: request.Model, MaxOutputTokens: request.MaxOutputTokens, Temperature: request.Temperature, Include: []string{"reasoning.encrypted_content"},
+		Stream: stream,
+		Model:  request.Model, MaxOutputTokens: request.MaxOutputTokens, Temperature: request.Temperature, Include: []string{"reasoning.encrypted_content"},
 	}
 	if effort := strings.TrimSpace(request.ReasoningEffort); effort != "" {
 		payload.Reasoning = &reasoningConfig{Effort: effort}
 	}
 	for index, message := range request.Messages {
-		imageURL, err := providerhttp.ImageURL(ctx, request, message)
-		if err != nil {
+		if err := message.Validate(); err != nil {
 			return nil, err
 		}
 		switch message.Role {
@@ -486,12 +484,16 @@ func (p *Provider) encodeRequest(ctx context.Context, request providerapi.Comple
 				return nil, fmt.Errorf("message %d cannot contain tool calls", index)
 			}
 			var content any = message.Content
-			if imageURL != "" {
+			if message.Blocks != nil {
 				var parts []map[string]string
-				if text := message.Text(); text != "" {
-					parts = append(parts, map[string]string{"type": "input_text", "text": text})
+				for _, block := range message.Blocks {
+					if block.Type == "text" {
+						parts = append(parts, map[string]string{"type": "input_text", "text": block.Text})
+					} else {
+						parts = append(parts, map[string]string{"type": "input_image", "image_url": media.ImageURL(block.Ref)})
+					}
 				}
-				content = append(parts, map[string]string{"type": "input_image", "image_url": imageURL})
+				content = parts
 			}
 			payload.Input = append(payload.Input, inputItem{Role: string(message.Role), Content: content})
 		case providerapi.RoleAssistant:
@@ -558,7 +560,7 @@ func (p *Provider) encodeRequest(ctx context.Context, request providerapi.Comple
 			Strict: request.ResponseSchema.Strict, Schema: request.ResponseSchema.Schema,
 		}}
 	}
-	return json.Marshal(payload)
+	return media.Marshal(ctx, request, providerconfig.ProtocolOpenAIResponses, payload)
 }
 
 func (p *Provider) do(ctx context.Context, method, endpoint string, body []byte, singleAttempt bool) (*http.Response, error) {
@@ -594,6 +596,7 @@ func (p *Provider) newRequest(ctx context.Context, method, endpoint string, body
 
 type responsesRequest struct {
 	Store           bool              `json:"store"`
+	Stream          bool              `json:"stream,omitempty"`
 	Include         []string          `json:"include,omitempty"`
 	Model           string            `json:"model"`
 	Input           []any             `json:"input"`
@@ -650,27 +653,20 @@ type responsesResponse struct {
 }
 
 type responsesUsage struct {
-	InputTokens        int64 `json:"input_tokens"`
-	OutputTokens       int64 `json:"output_tokens"`
-	TotalTokens        int64 `json:"total_tokens"`
-	InputTokensDetails *struct {
-		CachedTokens int64 `json:"cached_tokens"`
-	} `json:"input_tokens_details,omitempty"`
+	InputTokens        *int64 `json:"input_tokens"`
+	OutputTokens       *int64 `json:"output_tokens"`
+	TotalTokens        *int64 `json:"total_tokens"`
+	InputTokensDetails struct {
+		CachedTokens *int64 `json:"cached_tokens"`
+	} `json:"input_tokens_details"`
+	OutputTokensDetails struct {
+		ReasoningTokens *int64 `json:"reasoning_tokens"`
+	} `json:"output_tokens_details"`
 }
 
 func usageFromResponses(u responsesUsage) providerapi.Usage {
-	var cacheRead int64
-	if u.InputTokensDetails != nil {
-		cacheRead = u.InputTokensDetails.CachedTokens
-	}
-	uncached := u.InputTokens
-	if cacheRead > 0 && cacheRead <= u.InputTokens {
-		uncached = u.InputTokens - cacheRead
-	}
-	return providerapi.Usage{
-		InputTokens:     providerapi.TokenCount(uncached),
-		OutputTokens:    providerapi.TokenCount(u.OutputTokens),
-		TotalTokens:     providerapi.TokenCount(u.TotalTokens),
-		CacheReadTokens: providerapi.TokenCount(cacheRead),
-	}
+	return providerhttp.TokenCounts{
+		Input: u.InputTokens, Output: u.OutputTokens, Total: u.TotalTokens,
+		CacheRead: u.InputTokensDetails.CachedTokens, Reasoning: u.OutputTokensDetails.ReasoningTokens,
+	}.InclusivePromptUsage()
 }

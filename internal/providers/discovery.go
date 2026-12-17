@@ -10,6 +10,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
+	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
 const (
@@ -19,6 +20,7 @@ const (
 )
 
 type modelPage struct {
+	failure   *providerapi.Failure
 	received  bool
 	ids       []string
 	next      string
@@ -127,8 +129,9 @@ func (l *ModelList) echoesCredential(value string) bool {
 // ModelDiscovery contains sorted, unique candidates. State is complete,
 // truncated or unsupported. A failed discovery returns no partial result.
 type ModelDiscovery struct {
-	State string
-	IDs   []string
+	Failure *providerapi.Failure
+	State   string
+	IDs     []string
 }
 
 // Discover shares the caller's context across every page.
@@ -139,10 +142,10 @@ func (l *ModelList) Discover(ctx context.Context) (ModelDiscovery, error) {
 	for n := 1; ; n++ {
 		page, code := l.fetch(ctx, cursor)
 		if code == listUnsupported {
-			return ModelDiscovery{State: "unsupported", IDs: []string{}}, nil
+			return ModelDiscovery{State: "unsupported", IDs: []string{}, Failure: page.failure}, nil
 		}
 		if code != "" {
-			return ModelDiscovery{}, code
+			return ModelDiscovery{}, page.problem(code)
 		}
 		if cursors[page.next] {
 			return ModelDiscovery{}, listInvalid

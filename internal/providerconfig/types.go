@@ -91,7 +91,20 @@ type MCPServer struct {
 	Headers map[string]string `json:"headers,omitempty"`
 }
 
+func (p Provider) IsEnabled() bool            { return p.Enabled == nil || *p.Enabled }
+func (p Provider) IsUsageAccessEnabled() bool { return p.UsageAccess == nil || *p.UsageAccess }
+
+func (p Provider) displayName(id string) string {
+	if p.DisplayName == "" {
+		return id
+	}
+	return p.DisplayName
+}
+
 type Provider struct {
+	DisplayName      string              `json:"display_name,omitempty"`
+	Enabled          *bool               `json:"enabled,omitempty"`
+	UsageAccess      *bool               `json:"usage_access,omitempty"`
 	Protocol         string              `json:"protocol,omitempty"`
 	Type             string              `json:"type,omitempty"`
 	Options          ProviderOptions     `json:"options,omitzero"`

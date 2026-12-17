@@ -82,6 +82,9 @@ func (s *Snapshot) OfficialInstance(driverID, id string) (OfficialInstance, erro
 	if !ok || configured.Driver == "" || configured.Driver != driverID {
 		return OfficialInstance{}, providerFieldError(id, "driver", "official instance is not configured for the requested driver")
 	}
+	if !configured.IsEnabled() {
+		return OfficialInstance{}, ErrInstanceDisabled
+	}
 	return configured.officialInstance(id), nil
 }
 
@@ -101,14 +104,14 @@ func (p *configuredProviders) UnmarshalJSON(raw []byte) error {
 	}
 	fields, err := configObject(raw, "provider")
 	if err != nil {
-		return err
+		return atField(err, "provider")
 	}
 	next := make(configuredProviders, len(fields))
 	for id, entry := range fields {
 		entryPath := fmt.Sprintf("provider[%q]", id)
 		fields, err := configObject(entry, entryPath)
 		if err != nil {
-			return err
+			return atField(err, "provider", id)
 		}
 		_, hasDriver := fields["driver"]
 		_, hasExecutable := fields["executable"]
@@ -118,19 +121,29 @@ func (p *configuredProviders) UnmarshalJSON(raw []byte) error {
 		_, hasPermissionMode := fields["permission_mode"]
 		_, hasModelIDs := fields["model_ids"]
 		_, hasModelEfforts := fields["model_efforts"]
-		var provider Provider
+		var provider, settings Provider
+		for key, dst := range map[string]any{"display_name": &settings.DisplayName, "enabled": &settings.Enabled, "usage_access": &settings.UsageAccess} {
+			if value, exists := fields[key]; exists && (bytes.Equal(value, []byte("null")) || json.Unmarshal(value, dst) != nil) {
+				return providerFieldError(id, key, "invalid instance setting")
+			}
+		}
 		if hasDriver || hasExecutable || hasEnv || hasACPProfile || hasAuthMode || hasPermissionMode || hasModelIDs || hasModelEfforts {
 			provider, err = decodeOfficial(id, entryPath, fields)
+			provider.DisplayName, provider.Enabled, provider.UsageAccess = settings.DisplayName, settings.Enabled, settings.UsageAccess
 		} else {
 			hasOptions := false
 			for key, value := range fields {
 				switch strings.ToLower(key) {
 				case "options":
 					if !bytes.HasPrefix(value, []byte("{")) {
-						return providerFieldError(id, "options", "must be an object")
+						return providerFieldError(id, key, "must be an object")
 					}
 					hasOptions = true
 				case "type", "protocol", "models":
+				case "display_name", "enabled", "usage_access":
+					if key != strings.ToLower(key) {
+						return providerFieldError(id, key, "unsupported field")
+					}
 				case "supported_efforts":
 					if key != "supported_efforts" {
 						return providerFieldError(id, key, "unsupported field")
@@ -145,7 +158,14 @@ func (p *configuredProviders) UnmarshalJSON(raw []byte) error {
 			decoder := json.NewDecoder(bytes.NewReader(entry))
 			decoder.DisallowUnknownFields()
 			if err = decoder.Decode(&provider); err != nil {
-				return fmt.Errorf("%w: %s: %w", ConfigError, entryPath, err)
+				if problem, ok := err.(*json.UnmarshalTypeError); ok && problem.Field != "" {
+					key, field, _ := strings.Cut(problem.Field, ".")
+					if key == "options" && field != "" {
+						return atField(fmt.Errorf("%w: %s.options.%s: invalid field type", ConfigError, entryPath, field), "provider", id, key, field)
+					}
+					return providerFieldError(id, key, "invalid field type")
+				}
+				return atField(fmt.Errorf("%w: %s: %w", ConfigError, entryPath, err), "provider", id)
 			}
 		}
 		if err != nil {
@@ -189,11 +209,11 @@ func decodeOfficial(id, path string, fields map[string]json.RawMessage) (Provide
 		}
 	}
 	if !driver.ValidMachineID(id) || reservedInstanceID(id) {
-		return Provider{}, fmt.Errorf("%w: %s: invalid official instance ID", ConfigError, path)
+		return Provider{}, atField(fmt.Errorf("%w: %s: invalid official instance ID", ConfigError, path), "provider", id)
 	}
 	for key := range fields {
 		switch key {
-		case "driver", "executable", "env", "acp_profile", "auth_mode", "permission_mode", "model_ids", "model_efforts", "supported_efforts":
+		case "display_name", "enabled", "usage_access", "driver", "executable", "env", "acp_profile", "auth_mode", "permission_mode", "model_ids", "model_efforts", "supported_efforts":
 		case "acp_args", "acp_mode":
 			if profile != LocalCommandACPProfile {
 				return Provider{}, invalid(key, "requires the local-command ACP profile")
@@ -267,14 +287,14 @@ func decodeOfficial(id, path string, fields map[string]json.RawMessage) (Provide
 	if raw, ok := fields["env"]; ok {
 		locale, err := configObject(raw, path+".env")
 		if err != nil {
-			return Provider{}, err
+			return Provider{}, atField(err, "provider", id, "env")
 		}
 		provider.Env = make(map[string]string, len(locale))
 		for name, raw := range locale {
 			value, ok := configString(raw)
 			if (name != "LANG" && name != "LC_ALL") || !ok || strings.ContainsRune(value, 0) ||
 				(value != "{env:"+name+"}" && (strings.Contains(value, "{env:") || strings.Contains(value, "{file:"))) {
-				return Provider{}, fmt.Errorf("%w: %s.env[%q]: requires a supported locale literal or same-name environment reference", ConfigError, path, name)
+				return Provider{}, atField(fmt.Errorf("%w: %s.env[%q]: requires a supported locale literal or same-name environment reference", ConfigError, path, name), "provider", id, "env", name)
 			}
 			provider.Env[name] = value
 		}
@@ -396,10 +416,11 @@ func (p *Provider) setSupportedEfforts(fields Fields, checkKeys bool) bool {
 }
 
 func providerFieldError(id, field, reason string) error {
+	display := field
 	if !driver.ValidMachineID(field) {
-		field = fmt.Sprintf("%q", field)
+		display = fmt.Sprintf("%q", field)
 	}
-	return fmt.Errorf("%w: provider[%q].%s: %s", ConfigError, id, field, reason)
+	return atField(fmt.Errorf("%w: provider[%q].%s: %s", ConfigError, id, display, reason), "provider", id, field)
 }
 
 func configObject(raw json.RawMessage, path string) (map[string]json.RawMessage, error) {

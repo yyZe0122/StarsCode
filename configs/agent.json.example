@@ -7,6 +7,9 @@
   "roles": ["reviewer", "主代理", "設計 / 🪐"],
   "provider": {
     "deepseek1": {
+      "display_name": "DeepSeek",
+      "enabled": true,
+      "usage_access": true,
       "type": "openai-compatible",
       "options": {
         "baseURL": "https://api.deepseek.com/v1",
@@ -23,6 +26,9 @@
       }
     },
     "codex-work": {
+      "display_name": "Codex Work",
+      "enabled": true,
+      "usage_access": true,
       "driver": "codex",
       "auth_mode": "isolated",
       "permission_mode": "full",
@@ -35,6 +41,9 @@
       }
     },
     "gemini-local": {
+      "display_name": "Gemini Local",
+      "enabled": true,
+      "usage_access": true,
       "driver": "antigravity",
       "executable": "agy",
       "permission_mode": "full",

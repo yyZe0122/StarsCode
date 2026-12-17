@@ -22,12 +22,25 @@ func rejectionFields(raw []byte, fields map[string]any) bool {
 		}
 		name := key.(string)
 		dst, ok := fields[name]
-		if !ok || d.Decode(dst) != nil {
+		var value json.RawMessage
+		if !ok || d.Decode(&value) != nil || name != "param" && bytes.Equal(value, []byte("null")) || json.Unmarshal(value, dst) != nil {
 			return false
 		}
 		delete(fields, name)
 	}
 	return true
+}
+
+// A successful HTTP response can carry a stream error but cannot attest
+// non-execution. Accept only a single error and an optional error event tag.
+func OpenAIEnvelopeError(provider string, raw []byte, redact bool) error {
+	var detail json.RawMessage
+	var event string
+	fields := map[string]any{"error": &detail, "type": &event}
+	if !rejectionFields(raw, fields) || fields["type"] == nil && event != "error" {
+		detail = nil
+	}
+	return StreamError(provider, detail, redact)
 }
 
 func OpenAIRejection(raw []byte) providerapi.RequestRejection {
@@ -37,6 +50,10 @@ func OpenAIRejection(raw []byte) providerapi.RequestRejection {
 		!rejectionFields(detail, map[string]any{"code": &code, "type": &kind, "message": &message, "param": &param}) {
 		return ""
 	}
+	return openAIReason(code, kind)
+}
+
+func openAIReason(code, kind string) providerapi.RequestRejection {
 	switch code {
 	case "rate_limit_exceeded":
 		switch kind {
@@ -105,4 +122,16 @@ func GeminiRejection(raw []byte) providerapi.RequestRejection {
 		}
 	}
 	return reason
+}
+
+// Rejection is only for diagnostics. Candidate attempts use the classifier
+// selected by the exact protocol in Do.
+func Rejection(raw []byte) providerapi.RequestRejection {
+	if v := OpenAIRejection(raw); v != "" {
+		return v
+	}
+	if v := AnthropicRejection(raw); v != "" {
+		return v
+	}
+	return GeminiRejection(raw)
 }

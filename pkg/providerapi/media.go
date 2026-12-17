@@ -9,7 +9,10 @@ import (
 )
 
 const (
+	// MaxImageBytes remains the limit for inline uploads, workflow images and generated output.
 	MaxImageBytes      = 512 << 10
+	MaxInputImageBytes = 10 << 20
+	MaxImagesPerTurn   = 64
 	MaxVideoBytes      = 8 << 20
 	MaxVideoDurationMS = 60_000
 )
@@ -47,8 +50,8 @@ func (r MediaRef) Validate() error {
 		if r.Bytes > MaxVideoBytes || r.DurationMS <= 0 || r.DurationMS > MaxVideoDurationMS {
 			return errMediaRef
 		}
-	} else if r.Bytes > MaxImageBytes || r.DurationMS != 0 ||
-		(r.MIME != "image/png" && r.MIME != "image/jpeg" && r.MIME != "image/webp") {
+	} else if r.Bytes > MaxInputImageBytes || r.DurationMS != 0 ||
+		!IsImageMIME(r.MIME) {
 		return errMediaRef
 	}
 	return nil
@@ -58,6 +61,18 @@ func (r MediaRef) Validate() error {
 func ValidateImage(mime string, data []byte) error {
 	if len(data) > MaxImageBytes {
 		return errors.New("image exceeds 512 KiB")
+	}
+	return ValidateInputImage(mime, data)
+}
+
+func IsImageMIME(mime string) bool {
+	return mime == "image/png" || mime == "image/jpeg" || mime == "image/webp"
+}
+
+// ValidateInputImage also covers images received in bounded chunks.
+func ValidateInputImage(mime string, data []byte) error {
+	if len(data) > MaxInputImageBytes {
+		return errors.New("image exceeds 10 MiB")
 	}
 	if mime == "image/png" && bytes.HasPrefix(data, []byte("\x89PNG\r\n\x1a\n")) ||
 		mime == "image/jpeg" && bytes.HasPrefix(data, []byte("\xff\xd8\xff")) ||
@@ -95,12 +110,14 @@ func (b MessageBlock) validate() error {
 }
 
 // NewMediaMessage builds a user input or an assistant image for history only.
-func NewMediaMessage(role Role, text string, ref MediaRef) (Message, error) {
-	m := Message{Role: role, Blocks: make([]MessageBlock, 0, 2)}
+func NewMediaMessage(role Role, text string, refs ...MediaRef) (Message, error) {
+	m := Message{Role: role, Blocks: make([]MessageBlock, 0, len(refs)+1)}
 	if text != "" {
 		m.Blocks = append(m.Blocks, MessageBlock{Type: "text", Text: text})
 	}
-	m.Blocks = append(m.Blocks, MessageBlock{Type: ref.blockType(), Ref: ref})
+	for _, ref := range refs {
+		m.Blocks = append(m.Blocks, MessageBlock{Type: ref.blockType(), Ref: ref})
+	}
 	if err := m.Validate(); err != nil {
 		return Message{}, err
 	}
@@ -120,32 +137,75 @@ func (m Message) Validate() error {
 		return nil
 	}
 	if m.Content != "" || m.Thinking != "" || m.ToolCallID != "" || m.ToolCalls != nil || m.Replay != nil ||
-		len(m.Blocks) < 1 || len(m.Blocks) > 2 {
+		len(m.Blocks) < 1 || len(m.Blocks) > MaxImagesPerTurn+1 {
 		return errMediaMessage
 	}
-	if len(m.Blocks) == 2 && (m.Blocks[0].Type != "text" || m.Blocks[0].validate() != nil) {
-		return errMediaBlock
+	blocks := m.Blocks
+	if blocks[0].Type == "text" {
+		if err := blocks[0].validate(); err != nil {
+			return err
+		}
+		blocks = blocks[1:]
 	}
-	last := m.Blocks[len(m.Blocks)-1]
-	if last.Type == "text" || m.Role != RoleUser && !(m.Role == RoleAssistant && last.Type == "image_ref") {
+	if len(blocks) == 0 || len(blocks) > MaxImagesPerTurn ||
+		m.Role != RoleUser && !(m.Role == RoleAssistant && len(blocks) == 1 && blocks[0].Type == "image_ref" && blocks[0].Ref.Bytes <= MaxImageBytes) {
 		return errMediaMessage
 	}
-	return last.validate()
+	refs := make([]MediaRef, len(blocks))
+	for i, block := range blocks {
+		if block.Type == "text" || block.validate() != nil {
+			return errMediaBlock
+		}
+		refs[i] = block.Ref
+	}
+	return ValidateTurnMedia(refs)
+}
+
+// ValidateTurnMedia checks the shape shared by staged and bound inputs.
+// The store or the message decoder checks each reference and its ownership.
+func ValidateTurnMedia(refs []MediaRef) error {
+	if len(refs) > MaxImagesPerTurn {
+		return errMediaMessage
+	}
+	seen := make(map[string]bool, len(refs))
+	for _, ref := range refs {
+		if seen[ref.MediaID] || ref.IsVideo() && len(refs) != 1 ||
+			ref.WorkspaceKey != refs[0].WorkspaceKey || ref.TreeID != refs[0].TreeID {
+			return errMediaMessage
+		}
+		seen[ref.MediaID] = true
+	}
+	return nil
 }
 
 // Text returns the single text body of a validated message.
 func (m Message) Text() string {
-	if len(m.Blocks) == 2 {
+	if len(m.Blocks) > 0 && m.Blocks[0].Type == "text" {
 		return m.Blocks[0].Text
 	}
 	return m.Content
 }
 
-// MediaRef also returns historical assistant output. Callers must check role
-// and authorization separately before using a reference as input.
-func (m Message) MediaRef() (MediaRef, bool) {
+// MediaRefs returns references in message order. Historical assistant images
+// are never an input authorization.
+func (m Message) MediaRefs() []MediaRef {
 	if m.Blocks == nil || m.Validate() != nil {
+		return nil
+	}
+	refs := make([]MediaRef, 0, len(m.Blocks))
+	for _, b := range m.Blocks {
+		if b.Type != "text" {
+			refs = append(refs, b.Ref)
+		}
+	}
+	return refs
+}
+
+// MediaRef is for consumers requiring exactly one attachment.
+func (m Message) MediaRef() (MediaRef, bool) {
+	refs := m.MediaRefs()
+	if len(refs) != 1 {
 		return MediaRef{}, false
 	}
-	return m.Blocks[len(m.Blocks)-1].Ref, true
+	return refs[0], true
 }
