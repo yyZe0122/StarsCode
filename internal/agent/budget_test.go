@@ -91,7 +91,7 @@ func TestRunSharesLastStepBetweenIndependentChildren(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	_, err := engine.Run(ctx, s.ID, "start", RunOptions{Emit: func(event Event) {
-		if event.Type == "task_end" && strings.Contains(event.Text, "max_iterations") {
+		if event.Type == "task_end" && event.Text == "failed" {
 			denied <- struct{}{}
 		}
 	}})
@@ -109,7 +109,7 @@ func TestRunSharesLastStepBetweenIndependentChildren(t *testing.T) {
 				t.Fatalf("admitted child's response was not saved: %+v", child)
 			}
 			admitted++
-		case strings.Contains(body["error"], "max_iterations=2"):
+		case body["error"] == "turn_unknown" && body["result"] == "" && body["task_id"] != "":
 			exhausted++
 		}
 	}
@@ -467,7 +467,7 @@ func TestChildQuestionInheritsTaskDeadline(t *testing.T) {
 	body := toolResultBody(t, providerapi.Message{Content: result.Text})
 	if !result.Failed || question.TaskID == "" || question.TaskID != body["task_id"] ||
 		deadline.Before(start.Add(registry.Timeout)) || deadline.After(start.Add(time.Second)) ||
-		!strings.Contains(body["error"], context.DeadlineExceeded.Error()) || ctx.Err() != nil {
+		body["error"] != "deadline_exceeded" || ctx.Err() != nil {
 		t.Fatalf("task result = %+v, question = %+v, deadline = %v", body, question, deadline)
 	}
 }

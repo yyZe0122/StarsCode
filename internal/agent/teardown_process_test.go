@@ -154,7 +154,7 @@ func TestRunTeardownWithContendedFileIOLock(t *testing.T) {
 				t.Fatal(err)
 			}
 			allowSave()
-			if first := teardownValue(t, saveContexts); first != runCtx {
+			if first := teardownValue(t, saveContexts); first.Err() != nil || first.Done() != runCtx.Done() || lifetimeOf(first) != lifetimeOf(runCtx) {
 				t.Fatal("first append did not start in the uncanceled run")
 			}
 			if test.limit == 0 {

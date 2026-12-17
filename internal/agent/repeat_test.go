@@ -458,7 +458,7 @@ func TestRunKeepsParentSiblingAndResumedRepeatWindowsIndependent(t *testing.T) {
 		}
 	}
 	if results["child-a"]["task_id"] != results["resume-a"]["task_id"] ||
-		!strings.Contains(results["loop-child"]["error"], "repeat_limit=3") {
+		results["loop-child"]["error"] != "turn_unknown" {
 		t.Fatalf("task continuation or repeat error = %+v", results)
 	}
 }
@@ -556,7 +556,7 @@ func TestToolResultSummariesUseStructuredFailureBeforeTruncation(t *testing.T) {
 	}
 	defer release()
 	results, err := engine.executeTools(t.Context(), s.ID, token, registry, env, []providerapi.ToolCall{call}, RunOptions{})
-	if err != nil || len(results) != 1 || !results[0].Failed || !strings.Contains(results[0].Text, "unknown tool") {
+	if err != nil || len(results) != 1 || !results[0].Failed || results[0].Text != `{"error":"tool_failed"}` {
 		t.Fatalf("Go error result = %+v, %v", results, err)
 	}
 }

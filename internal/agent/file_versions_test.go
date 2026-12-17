@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 
 	"github.com/yyZe0122/starscode/v2/internal/session"
@@ -35,7 +34,7 @@ func TestRunFileProofsFollowSessionsAcrossTurns(t *testing.T) {
 	if got.TaskID == "" || got.Error != "" {
 		t.Fatalf("child task = %+v", got)
 	}
-	if child := lastFileProofResult(t, engine, got.TaskID); !strings.Contains(child.Error, "already exists") {
+	if child := lastFileProofResult(t, engine, got.TaskID); child.Error != "tool_failed" {
 		t.Fatalf("child borrowed parent proof: %+v", child)
 	}
 	parentCall = providerapi.ToolCall{ID: "parent-write", Name: "write", Arguments: `{"path":"parent.txt","content":"parent wrote"}`}
@@ -53,7 +52,7 @@ func TestRunFileProofsFollowSessionsAcrossTurns(t *testing.T) {
 		t.Fatalf("child did not read the file: %+v", got)
 	}
 	parentCall = providerapi.ToolCall{ID: "try-parent-write", Name: "write", Arguments: `{"path":"child.txt","content":"unexpected"}`}
-	if got := runFileProofTurn(t, engine, parent.ID, parentCall.ID); !strings.Contains(got.Error, "already exists") {
+	if got := runFileProofTurn(t, engine, parent.ID, parentCall.ID); got.Error != "tool_failed" {
 		t.Fatalf("parent borrowed child proof: %+v", got)
 	}
 	childCall = providerapi.ToolCall{ID: "sibling-write", Name: "write", Arguments: `{"path":"child.txt","content":"child wrote"}`}
@@ -62,7 +61,7 @@ func TestRunFileProofsFollowSessionsAcrossTurns(t *testing.T) {
 	if sibling == "" || sibling == reader {
 		t.Fatalf("sibling task id = %q, reader = %q", sibling, reader)
 	}
-	if got := lastFileProofResult(t, engine, sibling); !strings.Contains(got.Error, "already exists") {
+	if got := lastFileProofResult(t, engine, sibling); got.Error != "tool_failed" {
 		t.Fatalf("sibling borrowed child proof: %+v", got)
 	}
 	parentCall = providerapi.ToolCall{ID: "resume-reader", Name: "task", Arguments: fmt.Sprintf(`{"prompt":"write child file","task_id":%q}`, reader)}
@@ -108,7 +107,7 @@ func TestRunFileProofRefreshesAfterPublicationAndGuardsDeletedParent(t *testing.
 		}
 	}
 	call = providerapi.ToolCall{ID: "write-after-deletion", Name: "write", Arguments: `{"path":"Nested/File.txt","content":"unexpected"}`}
-	if got := runFileProofTurn(t, engine, s.ID, call.ID); !strings.Contains(got.Error, "deletion conflict") {
+	if got := runFileProofTurn(t, engine, s.ID, call.ID); got.Error != "not_found" {
 		t.Fatalf("write after removing parent = %+v", got)
 	}
 	if _, err := os.Lstat(dir); !os.IsNotExist(err) {
@@ -139,7 +138,7 @@ func TestRunFileProofsAreNotRestoredFromHistory(t *testing.T) {
 		t.Fatalf("tool observation lost after reopening: %+v", got)
 	}
 	call = providerapi.ToolCall{ID: "write-without-proof", Name: "write", Arguments: `{"path":"file.txt","content":"after"}`}
-	if got := runFileProofTurn(t, reopened, s.ID, call.ID); !strings.Contains(got.Error, "already exists") {
+	if got := runFileProofTurn(t, reopened, s.ID, call.ID); got.Error != "tool_failed" {
 		t.Fatalf("new Engine reused a historical proof: %+v", got)
 	}
 	if got, err := os.ReadFile(path); err != nil || string(got) != "before" {

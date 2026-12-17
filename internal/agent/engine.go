@@ -67,6 +67,7 @@ type Question struct {
 type Event = driver.Event
 
 type RunOptions struct {
+	ModelCall      driver.ModelCall
 	PromptLanguage promptlang.Language
 
 	Emit     func(Event)
@@ -80,6 +81,7 @@ type RunOptions struct {
 	CandidateRootBudget *driver.TaskBudget
 	CompactModel        string
 
+	Attachments    []providerapi.MediaRef
 	Media          *providerapi.MediaRef
 	ReadMedia      func(context.Context, providerapi.MediaRef) ([]byte, error)
 	WriteImage     func(context.Context, []byte) (providerapi.MediaRef, error)

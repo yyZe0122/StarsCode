@@ -22,6 +22,8 @@ func NativeCapabilities() driver.Capabilities {
 		Modes: []driver.Mode{driver.Agent, driver.Plan}, Effects: driver.AllEffects,
 		StrictPlan: true, NativeResume: true, ContextRecall: true,
 		ImageInput: true, ImageOutput: true, VideoInput: true,
+		MaxImagesPerTurn: providerapi.MaxImagesPerTurn, MaxImageBytes: providerapi.MaxInputImageBytes,
+		ContextUsage: true,
 	}
 }
 
@@ -194,7 +196,7 @@ func (e *Engine) registerDirectTask(r *tools.Registry, s session.Session, option
 				taskEnd: func(err error) {
 					status := "completed"
 					if err != nil {
-						status = err.Error()
+						status = "failed"
 					}
 					options.emit(Event{Type: "task_end", TaskID: id, Text: status})
 				},
@@ -220,14 +222,11 @@ func taskResult(lang promptlang.Language, out driver.TaskResult) tools.Result {
 	node, text, err := out.Node, out.Text, out.Err
 	result := map[string]string{"result": text}
 	if err != nil {
-		result["error"] = err.Error()
+		result["error"] = toolFailureCode(err)
 	}
 	digestInput, _ := json.Marshal(result)
 	node.AddReceipt(result)
 	result["result"] = tools.BoundTextFor(lang, text, 10000)
-	if err != nil {
-		result["error"] = tools.BoundTextFor(lang, err.Error(), 1000)
-	}
 	encoded, _ := json.Marshal(result)
 	return tools.Result{Text: string(encoded), Failed: err != nil, Digest: sha256.Sum256(digestInput)}
 }
@@ -335,9 +334,10 @@ func (e *Engine) runTaskSession(ctx context.Context, node driver.AdmittedNode, p
 	}
 	options := RunOptions{
 		PromptLanguage: turn.PromptLanguage,
+		ModelCall:      turn.ModelCall,
 		Selection:      &selected, Rules: rules, Emit: turn.Emit, Tasks: turn.Tasks, taskParentID: node.ParentTaskID, ChildFinal: turn.ChildFinal,
 		CompactModel: node.CompactModel, Effort: node.Effort, Candidate: turn.Candidate,
-		Media: turn.Media, ReadMedia: turn.ReadMedia, WriteImage: turn.WriteImage, WorkflowPlanet: turn.WorkflowPlanet,
+		Attachments: turn.Attachments, Media: turn.Media, ReadMedia: turn.ReadMedia, WriteImage: turn.WriteImage, WorkflowPlanet: turn.WorkflowPlanet,
 		taskWorkspace: workspace, worktree: root,
 		taskStart: func() (driver.RuleReceipt, error) { return turn.TaskStarted(rules.Summary()) },
 	}

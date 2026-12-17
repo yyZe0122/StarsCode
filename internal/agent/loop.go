@@ -25,7 +25,7 @@ func (e *Engine) Run(ctx context.Context, id, input string, options RunOptions) 
 	if emit != nil {
 		options.Emit = func(event Event) { emitMu.Lock(); defer emitMu.Unlock(); emit(event) }
 	}
-	if options.Media == nil && strings.TrimSpace(input) == "" {
+	if len(options.Attachments) == 0 && options.Media == nil && strings.TrimSpace(input) == "" {
 		return "", errMessageRequired
 	}
 	ctx, finish, err := e.beginRun(ctx)
@@ -60,8 +60,15 @@ func (e *Engine) Run(ctx context.Context, id, input string, options RunOptions) 
 }
 
 func (e *Engine) run(ctx context.Context, id, input string, options RunOptions, budget *runBudget) (_ string, err error) {
+	refs := options.Attachments
+	if len(refs) == 0 && options.Media != nil {
+		refs = []providerapi.MediaRef{*options.Media}
+	}
+	if options.WorkflowPlanet && len(refs) > 1 {
+		return "", driver.ModalityUnsupported
+	}
 	firstHandoff := options.Handoff != nil || options.ResolveImport != nil
-	if firstHandoff && !driver.ValidHandoffInput(input) {
+	if firstHandoff && (len(refs) != 0 || !driver.ValidHandoffInput(input)) {
 		return "", driver.InvalidHandoff
 	}
 	if options.ResolveImport != nil && (options.Handoff != nil || options.ResumeHandoff != nil || options.Candidate ||
@@ -181,8 +188,8 @@ func (e *Engine) run(ctx context.Context, id, input string, options RunOptions, 
 	}
 	catalog, diagnostics := e.skills(s.Workspace, options.worktree)
 	reportSkills := func() {
-		for _, diagnostic := range diagnostics {
-			options.emit(Event{Type: "info", Text: "Skill skipped: " + diagnostic.Error()})
+		for range diagnostics {
+			options.emit(Event{Type: "info", Text: "Skill skipped"})
 		}
 	}
 	if !options.Candidate {
@@ -194,19 +201,19 @@ func (e *Engine) run(ctx context.Context, id, input string, options RunOptions, 
 			return "", err
 		}
 	}
-	if input == "" && options.Media == nil {
+	if input == "" && len(refs) == 0 {
 		return "", errMessageRequired
 	}
 	if firstHandoff {
-		if options.Media != nil || s.ParentID != "" || options.HandoffApplied == nil || options.Handoff != nil && options.Handoff.Bytes() == 0 ||
+		if s.ParentID != "" || options.HandoffApplied == nil || options.Handoff != nil && options.Handoff.Bytes() == 0 ||
 			options.Inbox != nil || options.WorkflowPlanet || options.Tasks.WorkflowStar || rules.Text != "" && confirmRules == nil ||
 			options.ResolveImport != nil && rules.HasProfile() {
 			return "", driver.InvalidHandoff
 		}
 	}
 	user := providerapi.Message{Role: providerapi.RoleUser, Content: input}
-	if options.Media != nil {
-		user, err = providerapi.NewMediaMessage(providerapi.RoleUser, input, *options.Media)
+	if len(refs) != 0 {
+		user, err = providerapi.NewMediaMessage(providerapi.RoleUser, input, refs...)
 		if err != nil {
 			return "", err
 		}
@@ -383,7 +390,7 @@ func (e *Engine) run(ctx context.Context, id, input string, options RunOptions, 
 			if options.Candidate && compactErr != nil || errors.Is(compactErr, session.ErrBusy) || isRunLimit(compactErr) {
 				return last, compactErr
 			} else if compactErr != nil {
-				options.emit(Event{Type: "info", Text: "Compaction failed: " + compactErr.Error()})
+				options.emit(Event{Type: "info", Text: "Compaction failed"})
 			} else if changed {
 				for len(records) > 0 && records[0].ID <= s.SummaryThrough {
 					records = records[1:]

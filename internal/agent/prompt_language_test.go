@@ -407,12 +407,13 @@ func TestNativePromptLanguageTaskTruncation(t *testing.T) {
 	}
 	for lang, result := range map[promptlang.Language]tools.Result{promptlang.EN: en, promptlang.ZH: zh} {
 		body := toolResultBody(t, providerapi.Message{Content: result.Text})
-		for key, limit := range map[string]int{"result": 10000, "error": 1000} {
-			text := body[key]
-			if len(text) > limit || !utf8.ValidString(text) || !strings.HasPrefix(text, "Keep 原文") || !strings.HasSuffix(text, "原文🌟") ||
-				!strings.Contains(text, lang.Text("输出已截断", "output truncated")) {
-				t.Errorf("wrong %s %s truncation (%d bytes)", lang, key, len(text))
-			}
+		if body["error"] != "turn_unknown" {
+			t.Errorf("unexpected %s task error code: %q", lang, body["error"])
+		}
+		text := body["result"]
+		if len(text) > 10000 || !utf8.ValidString(text) || !strings.HasPrefix(text, "Keep 原文") || !strings.HasSuffix(text, "原文🌟") ||
+			!strings.Contains(text, lang.Text("输出已截断", "output truncated")) {
+			t.Errorf("wrong %s result truncation (%d bytes)", lang, len(text))
 		}
 	}
 }

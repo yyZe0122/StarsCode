@@ -73,7 +73,7 @@ func TestRunEphemeralDirectTasksKeepTwoWorkersAndLeafPermission(t *testing.T) {
 			<-release
 			return respond(h, "", providerapi.ToolCall{ID: "forged", Name: "task", Arguments: `{"prompt":"never run"}`})
 		}
-		if !strings.Contains(last.Content, "unavailable in child sessions") {
+		if last.Content != `{"error":"tool_failed"}` {
 			t.Errorf("forged leaf delegation = %+v", last)
 		}
 		return respond(h, first+" complete")
@@ -547,7 +547,7 @@ func TestRunTaskRejectsForeignTaskID(t *testing.T) {
 	if len(foreignRecords) != 4 || foreignRecords[2].Message.ToolCallID != call.ID {
 		t.Fatalf("foreign parent records = %+v", foreignRecords)
 	}
-	if body := toolResultBody(t, foreignRecords[2].Message); body["error"] != "task_id does not belong to this parent session" || body["task_id"] != "" {
+	if body := toolResultBody(t, foreignRecords[2].Message); body["error"] != "tool_failed" || body["task_id"] != "" {
 		t.Fatalf("foreign task result = %+v", body)
 	}
 	after, err := engine.GetSession(ctx, childID)
@@ -616,7 +616,7 @@ func TestRunTaskEnforcesLeafAndReadOnly(t *testing.T) {
 				t.Fatalf("child records = %+v", childRecords)
 			}
 			nested := toolResultBody(t, childRecords[2].Message)
-			if nested["error"] != "task is unavailable in child sessions" || nested["task_id"] != "" || childRequests != 2 || taskStarts != 1 {
+			if nested["error"] != "tool_failed" || nested["task_id"] != "" || childRequests != 2 || taskStarts != 1 {
 				t.Fatalf("nested task result = %+v, child requests = %d, task starts = %d", nested, childRequests, taskStarts)
 			}
 			content, err := os.ReadFile(filepath.Join(s.Workspace, "child.txt"))
@@ -625,7 +625,7 @@ func TestRunTaskEnforcesLeafAndReadOnly(t *testing.T) {
 					t.Fatalf("agent child file = %q, %v", content, err)
 				}
 			} else {
-				if body := toolResultBody(t, childRecords[3].Message); body["error"] != "write is unavailable in plan mode" {
+				if body := toolResultBody(t, childRecords[3].Message); body["error"] != "tool_failed" {
 					t.Fatalf("read-only child write result = %+v", body)
 				}
 				if !errors.Is(err, os.ErrNotExist) {

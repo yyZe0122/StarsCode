@@ -832,7 +832,7 @@ func TestRunPacksOldContextAfterPreventiveCompactionFails(t *testing.T) {
 			}
 			var informed bool
 			answer, err := engine.Run(t.Context(), s.ID, input, RunOptions{Emit: func(event Event) {
-				informed = informed || (event.Type == "info" && strings.Contains(event.Text, "first compaction record"))
+				informed = informed || (event.Type == "info" && event.Text == "Compaction failed")
 			}})
 			if !informed || streamCalls != test.wantCalls {
 				t.Fatalf("Run = %v, inference calls = %d, compaction failure reported = %t", err, streamCalls, informed)

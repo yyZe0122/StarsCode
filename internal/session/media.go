@@ -2,7 +2,10 @@ package session
 
 import (
 	"bytes"
+	"context"
 	"errors"
+	"hash"
+	"os"
 	"path/filepath"
 	"sync"
 	"time"
@@ -11,9 +14,11 @@ import (
 )
 
 const (
-	mediaTTL      = 10 * time.Minute
-	mediaMaxBytes = 16 << 20
-	mediaMaxItems = 64
+	PersistentMediaStageBytes = 1 << 30
+	PersistentMediaStageItems = 128
+	MediaStageTTL             = 10 * time.Minute
+	memoryMediaMaxBytes       = 16 << 20
+	memoryMediaMaxItems       = 64
 )
 
 var (
@@ -27,13 +32,22 @@ var (
 // verified workspace and checks tree ownership before using a tree ID.
 type MediaStore struct {
 	configDir string
+	lifetime  sync.Once
 	mu        sync.Mutex
+	closed    bool
 	items     map[string]*mediaItem
 }
 
 type mediaItem struct {
 	ref     providerapi.MediaRef // MediaID is empty while keyed by an upload ID.
-	data    []byte
+	data    []byte               // ephemeral uploads and bounded inline images
+	path    string               // private, file-backed chunked upload
+	retry   string               // same-tree inline copy awaiting a direct retry
+	writer  *os.File
+	digest  hash.Hash
+	header  [12]byte
+	written int
+	timer   *time.Timer
 	expires time.Time // zero once a private memory copy is ready
 	claim   *MediaClaim
 }
@@ -45,13 +59,16 @@ func (item *mediaItem) expired(now time.Time) bool {
 		(item.claim == nil || item.claim.published == "")
 }
 
-// OpenMediaStore takes the canonical config root. Only Publish creates files.
+// The persistent Core already holds the exclusive endpoint for this root.
 func OpenMediaStore(configDir string) (*MediaStore, error) {
 	if !filepath.IsAbs(configDir) || filepath.Clean(configDir) != configDir {
 		return nil, ErrMediaStorage
 	}
 	s := NewMemoryMediaStore()
 	s.configDir = configDir
+	if err := s.clearStaging(); err != nil {
+		return nil, err
+	}
 	return s, nil
 }
 
@@ -59,26 +76,78 @@ func NewMemoryMediaStore() *MediaStore {
 	return &MediaStore{items: make(map[string]*mediaItem)}
 }
 
+// BindLifetime registers once under an active Core operation. Shutdown waits
+// for cleanup, but an idle Core need not stay alive for an upload's TTL.
+func (s *MediaStore) BindLifetime(ctx context.Context, workers *sync.WaitGroup) {
+	s.lifetime.Do(func() {
+		workers.Add(1)
+		context.AfterFunc(ctx, func() {
+			defer workers.Done()
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			s.closed = true
+			for id, item := range s.items {
+				// An in-flight append still owns its candidate until confirmation.
+				if item.claim == nil || item.claim.published == "" {
+					s.dropLocked(id, item)
+				}
+			}
+		})
+	})
+}
+
+func (s *MediaStore) stageLocked(id string, item *mediaItem) {
+	s.items[id] = item
+	item.expires = time.Now().Add(MediaStageTTL)
+	item.timer = time.AfterFunc(MediaStageTTL, func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.items[id] == item && item.expired(time.Now()) {
+			s.dropLocked(id, item)
+		}
+	})
+}
+
+func (s *MediaStore) dropLocked(id string, item *mediaItem) {
+	delete(s.items, id)
+	item.timer.Stop()
+	if item.writer != nil {
+		_ = item.writer.Close()
+	}
+	if item.path != "" {
+		if _, err := s.mediaDir(false, mediaStagingDir); err == nil {
+			_ = os.Remove(item.path)
+		}
+	}
+	if item.retry != "" {
+		_ = os.Remove(item.retry)
+	}
+}
+
 // Reserve the declared size before accepting bytes. An incomplete slot has
 // no readable data. Filling it or transferring it to a tree costs no new slot.
 func (s *MediaStore) reserveSlotLocked(size int) (*mediaItem, error) {
+	if s.closed {
+		return nil, ErrMediaStorage
+	}
+	maxBytes, maxItems := memoryMediaMaxBytes, memoryMediaMaxItems
+	if s.configDir != "" {
+		maxBytes, maxItems = PersistentMediaStageBytes, PersistentMediaStageItems
+	}
 	now := time.Now()
 	used := 0
 	for id, item := range s.items {
 		if item.expired(now) {
-			delete(s.items, id)
+			s.dropLocked(id, item)
 			continue
 		}
 		used += item.ref.Bytes
 	}
-	if size <= 0 || size > mediaMaxBytes-used || len(s.items) >= mediaMaxItems {
+	if size <= 0 || size > maxBytes-used || len(s.items) >= maxItems {
 		return nil, ErrMediaQuota
 	}
-	item := &mediaItem{
-		ref:     providerapi.MediaRef{MediaID: NewID(), Bytes: size},
-		expires: now.Add(mediaTTL),
-	}
-	s.items[item.ref.MediaID] = item
+	item := &mediaItem{ref: providerapi.MediaRef{MediaID: NewID(), Bytes: size}}
+	s.stageLocked(item.ref.MediaID, item)
 	return item, nil
 }
 
@@ -127,7 +196,11 @@ func (s *MediaStore) reserveImageLocked(workspaceKey, treeID, mime string, data 
 
 func (s *MediaStore) stagedLocked(workspaceKey, treeID, mediaID string) *mediaItem {
 	item := s.items[mediaID]
-	if item == nil || item.ref.MediaID != mediaID || item.data == nil || item.claim != nil || !time.Now().Before(item.expires) ||
+	if item != nil && item.expired(time.Now()) {
+		s.dropLocked(mediaID, item)
+		return nil
+	}
+	if item == nil || item.ref.MediaID != mediaID || item.claim != nil || item.expires.IsZero() ||
 		item.ref.WorkspaceKey != workspaceKey || item.ref.TreeID != "" && item.ref.TreeID != treeID ||
 		treeID != "" && !treeIDPattern.MatchString(treeID) {
 		return nil
@@ -153,6 +226,7 @@ type MediaClaim struct {
 	store     *MediaStore
 	ref       providerapi.MediaRef
 	published string
+	created   string // exclusive publication owned by this claim, if any
 	generated bool
 }
 
@@ -178,6 +252,11 @@ func (c *MediaClaim) Publish(treeID string) (providerapi.MediaRef, error) {
 	s := c.store
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return c.publishLocked(treeID, true)
+}
+
+func (c *MediaClaim) publishLocked(treeID string, syncDirs bool) (providerapi.MediaRef, error) {
+	s := c.store
 	item := s.items[c.ref.MediaID]
 	if item == nil || item.claim != c || c.published != "" || item.expired(time.Now()) ||
 		c.ref.TreeID != "" && c.ref.TreeID != treeID || !treeIDPattern.MatchString(treeID) {
@@ -185,11 +264,14 @@ func (c *MediaClaim) Publish(treeID string) (providerapi.MediaRef, error) {
 	}
 	ref := c.ref
 	ref.TreeID = treeID
-	if ref.Validate() != nil || !mediaMatches(ref, item.data) {
+	if ref.Validate() != nil || item.path == "" && !mediaMatches(ref, item.data) {
 		return providerapi.MediaRef{}, ErrMediaStorage
 	}
 	if s.configDir != "" {
-		if err := s.publishMedia(ref, item.data); err != nil {
+		if err := c.publishMedia(ref, item, syncDirs); err != nil {
+			if c.created != "" {
+				c.releaseLocked()
+			}
 			return providerapi.MediaRef{}, err
 		}
 	} else if c.generated {
@@ -207,11 +289,17 @@ func (c *MediaClaim) Seal() {
 	s := c.store
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	c.sealLocked()
+}
+
+func (c *MediaClaim) sealLocked() {
+	s := c.store
 	item := s.items[c.ref.MediaID]
 	if item == nil || item.claim != c || c.published == "" {
 		return
 	}
-	if s.configDir != "" {
+	item.timer.Stop()
+	if s.configDir != "" || s.closed {
 		delete(s.items, c.ref.MediaID)
 		return
 	}
@@ -224,12 +312,37 @@ func (c *MediaClaim) Release() {
 	s := c.store
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if item := s.items[c.ref.MediaID]; item != nil && item.claim == c {
-		if c.generated {
-			delete(s.items, c.ref.MediaID)
+	// A direct, tree-scoped inline retry can reuse the same snapshot until
+	// expiry. Batch aborts and generated outputs release their own copies.
+	if item := s.items[c.ref.MediaID]; item != nil && item.claim == c && !c.generated &&
+		item.path == "" && c.created != "" && item.ref.TreeID == c.published {
+		item.retry, c.created = c.created, ""
+	}
+	c.releaseLocked()
+}
+
+func (c *MediaClaim) releaseLocked() {
+	s := c.store
+	item := s.items[c.ref.MediaID]
+	if item == nil || item.claim != c {
+		return
+	}
+	item.claim = nil
+	discard := c.generated || s.closed || item.expired(time.Now())
+	if c.created != "" {
+		// Return a valid upload to its original slot without extending its
+		// deadline. Do not touch an existing winner or another claim's ID.
+		if item.path != "" && !discard && renameDirExclusive(c.created, item.path) == nil {
 			return
 		}
-		item.claim = nil
+		_ = os.Remove(c.created)
+		if item.path != "" {
+			// The old staging name is no longer ours.
+			item.path, discard = "", true
+		}
+	}
+	if discard {
+		s.dropLocked(c.ref.MediaID, item)
 	}
 }
 
@@ -240,23 +353,38 @@ func (s *MediaStore) ForgetTree(workspaceKey, treeID string) {
 	defer s.mu.Unlock()
 	for id, item := range s.items {
 		if treeID != "" && item.ref.WorkspaceKey == workspaceKey && item.ref.TreeID == treeID {
-			delete(s.items, id)
+			s.dropLocked(id, item)
 		}
 	}
 }
 
 func mediaMatches(ref providerapi.MediaRef, data []byte) bool {
-	return len(data) == ref.Bytes && treeInputDigest(data) == ref.SHA256 &&
-		(ref.IsVideo() || providerapi.ValidateImage(ref.MIME, data) == nil)
+	return len(data) == ref.Bytes && treeInputDigest(data) == ref.SHA256 && mediaHeaderMatches(ref.MIME, data)
+}
+
+func mediaHeaderMatches(mime string, data []byte) bool {
+	switch mime {
+	case "video/mp4":
+		return len(data) >= 8 && string(data[4:8]) == "ftyp"
+	case "video/webm":
+		return bytes.HasPrefix(data, []byte("\x1a\x45\xdf\xa3"))
+	default:
+		return providerapi.ValidateInputImage(mime, data) == nil
+	}
 }
 
 // Read requires a reference authorized by Core from a committed record.
 // Never use a caller-supplied reference or infer authorization from a file.
 func (s *MediaStore) Read(workspaceKey, treeID string, ref providerapi.MediaRef) ([]byte, error) {
+	return s.ReadRange(workspaceKey, treeID, ref, 0, ref.Bytes)
+}
+
+// ReadRange verifies the full object even for a zero-length preflight.
+func (s *MediaStore) ReadRange(workspaceKey, treeID string, ref providerapi.MediaRef, offset, length int) ([]byte, error) {
 	if ref.WorkspaceKey != workspaceKey || ref.TreeID != treeID {
 		return nil, ErrMediaNotFound
 	}
-	if ref.Validate() != nil {
+	if ref.Validate() != nil || offset < 0 || length < 0 || length > ref.Bytes-offset {
 		return nil, ErrMediaStorage
 	}
 	if s.configDir != "" {
@@ -264,7 +392,7 @@ func (s *MediaStore) Read(workspaceKey, treeID string, ref providerapi.MediaRef)
 		if err != nil {
 			return nil, err
 		}
-		return readMediaFile(path, ref)
+		return readMediaFile(path, ref, offset, length)
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -272,5 +400,5 @@ func (s *MediaStore) Read(workspaceKey, treeID string, ref providerapi.MediaRef)
 	if item == nil || !item.expires.IsZero() || item.ref != ref || !mediaMatches(ref, item.data) {
 		return nil, ErrMediaStorage
 	}
-	return bytes.Clone(item.data), nil
+	return bytes.Clone(item.data[offset : offset+length]), nil
 }

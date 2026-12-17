@@ -306,7 +306,25 @@ func (s *Store) release(id string, held turn) error {
 }
 
 func (s *Store) AppendWithLease(ctx context.Context, id, token string, message providerapi.Message, usage providerapi.Usage) (int64, error) {
-	return s.write(ctx, id, token, logEvent{Message: &logMessage{Message: message, Usage: usage}})
+	event := logEvent{Message: &logMessage{Message: message, Usage: usage}}
+	if pending := pendingInput(ctx, id); pending != nil {
+		if pending.store != nil {
+			return 0, ErrBusy
+		}
+		if message.Role == providerapi.RoleUser && message.Blocks != nil {
+			if err := event.validatePayload(); err != nil {
+				return 0, err
+			}
+			tail, err := s.TailWithLease(ctx, id, token)
+			if err != nil {
+				return 0, err
+			}
+			pending.store, pending.token = s, token
+			pending.record = Record{ID: tail.ID + 1, Message: cloneMessage(message), Usage: usage}
+			return pending.record.ID, nil
+		}
+	}
+	return s.write(ctx, id, token, event)
 }
 
 func (s *Store) SetSummaryWithLease(ctx context.Context, id, token, summary string, through int64, replay *providerapi.Replay) error {
@@ -379,6 +397,17 @@ func (s *Store) TailWithLease(ctx context.Context, id, token string) (Record, er
 }
 
 func (s *Store) Records(ctx context.Context, id string, after int64) ([]Record, error) {
+	records, err := s.committedRecords(ctx, id, after)
+	if err != nil {
+		return nil, err
+	}
+	if pending := pendingInput(ctx, id); pending != nil && pending.store == s && pending.record.ID > after {
+		records = append(records, pending.record)
+	}
+	return records, nil
+}
+
+func (s *Store) committedRecords(ctx context.Context, id string, after int64) ([]Record, error) {
 	unlock, err := s.readLock(ctx)
 	if err != nil {
 		return nil, err

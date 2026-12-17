@@ -14,6 +14,8 @@ import (
 	"time"
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
+	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
+	"github.com/yyZe0122/starscode/v2/internal/providers"
 	"github.com/yyZe0122/starscode/v2/internal/session"
 	"github.com/yyZe0122/starscode/v2/internal/tools"
 	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
@@ -37,14 +39,25 @@ func replayableMedia(request providerapi.CompletionRequest) bool {
 	return true
 }
 
+func (b binding) metered(ctx context.Context, opts RunOptions, purpose string) context.Context {
+	return providers.WithModelDispatch(ctx, func() error {
+		return opts.ModelCall.Start(b.config.SelectionRef, b.config.ModelID, purpose, b.config.Protocol != providerconfig.ProtocolAnthropicMessages)
+	})
+}
+
 func (e *Engine) stream(ctx context.Context, b binding, request providerapi.CompletionRequest, options RunOptions, acceptInput func() error) (providerapi.CompletionResponse, providerapi.CompletionResponse, error) {
+	ctx = providers.WithStreamRetries(ctx)
 	for attempt := 0; ; attempt++ {
 		if err := runExpiry(ctx); err != nil {
 			return providerapi.CompletionResponse{}, providerapi.CompletionResponse{}, err
 		}
 		var acc providerapi.StreamAccumulator
 		emitted := false
-		err := b.provider.Stream(ctx, request, func(event providerapi.StreamEvent) error {
+		purpose := ""
+		if request.WriteImage != nil && !options.WorkflowPlanet {
+			purpose = "drawing"
+		}
+		err := b.provider.Stream(b.metered(ctx, options, purpose), request, func(event providerapi.StreamEvent) error {
 			if acceptInput != nil {
 				// Consume the first-request gate before publishing any event,
 				// including a tool call or a completion with zero usage.
@@ -91,9 +104,9 @@ func (e *Engine) stream(ctx context.Context, b binding, request providerapi.Comp
 				!runExpired(ctx) && replayableMedia(request) {
 				switch failure.Rejection {
 				case providerapi.RejectedRateLimit:
-					err = driver.CandidateRateLimited
+					err = driver.CandidateRateLimited.WithFailure(failure.Failure)
 				case providerapi.RejectedQuota:
-					err = driver.CandidateInsufficientQuota
+					err = driver.CandidateInsufficientQuota.WithFailure(failure.Failure)
 				}
 			}
 			return providerapi.CompletionResponse{}, acc.Partial(), err
@@ -361,8 +374,33 @@ func privateRecall(name string) bool {
 	return name == "recall_context" || name == "mcp__starscode__recall_context"
 }
 
+// The tool result can be persisted and sent back to a model. Raw registry
+// and file errors can include arguments, paths or credentials.
+func toolFailureCode(err error) string {
+	switch {
+	case errors.Is(err, context.Canceled):
+		return "cancelled"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "deadline_exceeded"
+	}
+	if f := providerapi.FailureOf(err); f != nil {
+		return f.Code
+	}
+	if code, ok := errors.AsType[driver.SelectionError](err); ok {
+		return string(code)
+	}
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		return "not_found"
+	case errors.Is(err, os.ErrPermission):
+		return "permission_denied"
+	default:
+		return "tool_failed"
+	}
+}
+
 func failedToolResult(err error) tools.Result {
-	raw, _ := json.Marshal(map[string]string{"error": err.Error()})
+	raw, _ := json.Marshal(map[string]string{"error": toolFailureCode(err)})
 	return tools.Result{Text: string(raw), Failed: true, Digest: sha256.Sum256(raw)}
 }
 

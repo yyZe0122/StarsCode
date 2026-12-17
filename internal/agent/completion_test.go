@@ -70,6 +70,15 @@ func TestProviderFinishReasons(t *testing.T) {
 	}
 }
 
+func fixtureUsage(protocol string) providerapi.Usage {
+	u := providerapi.Usage{Reported: providerapi.UsageInput | providerapi.UsageOutput, InputTokens: 3, OutputTokens: 2}
+	if protocol != providerconfig.ProtocolAnthropicMessages {
+		u.Reported |= providerapi.UsageTotal
+		u.TotalTokens = 5
+	}
+	return u
+}
+
 func assertRunRejectsToolBatch(t *testing.T, b binding, reason string, outcome providerapi.CompletionOutcome) {
 	t.Helper()
 	engine, s := newTestEngine(t, b)
@@ -103,7 +112,7 @@ func assertRunRejectsToolBatch(t *testing.T, b binding, reason string, outcome p
 		t.Fatalf("records = %+v", records)
 	}
 	got := records[1].Message
-	wantUsage := providerapi.Usage{InputTokens: 3, OutputTokens: 2, TotalTokens: 5}
+	wantUsage := fixtureUsage(b.config.Protocol)
 	if got.Role != providerapi.RoleAssistant || got.Content != "draft" || got.Thinking != "thought" ||
 		len(got.ToolCalls) != 0 || got.Replay != nil || records[1].Usage != wantUsage {
 		t.Fatalf("saved assistant = %+v, usage = %+v", got, records[1].Usage)
@@ -140,9 +149,9 @@ func TestProviderStreamRejectsProtocolErrors(t *testing.T) {
 		detail   string
 	}
 	tests := []protocolErrorCase{
-		{"nested error", providerconfig.ProtocolOpenAIChat, chatNestedError, providerapi.ErrorUnavailable, "stream failed"},
-		{"named error", providerconfig.ProtocolOpenAIChat, chatNamedError, providerapi.ErrorProtocol, "named stream error"},
-		{"multiline named error", providerconfig.ProtocolOpenAIChat, chatMultilineError, providerapi.ErrorProtocol, "multiline stream error"},
+		{"nested error", providerconfig.ProtocolOpenAIChat, chatNestedError, providerapi.ErrorUnavailable, "provider stream failed"},
+		{"named error", providerconfig.ProtocolOpenAIChat, chatNamedError, providerapi.ErrorProtocol, "provider stream failed"},
+		{"multiline named error", providerconfig.ProtocolOpenAIChat, chatMultilineError, providerapi.ErrorProtocol, "provider stream failed"},
 		{"open block", providerconfig.ProtocolAnthropicMessages, anthropicOpenBlock, providerapi.ErrorProtocol, "content block 0 was not stopped"},
 		{"conflicting stops", providerconfig.ProtocolAnthropicMessages, anthropicConflict, providerapi.ErrorProtocol, `conflicting stop reasons "max_tokens" and "tool_use"`},
 		{"conflicting limit", providerconfig.ProtocolGeminiGenerate, geminiLimit + geminiStop, providerapi.ErrorProtocol, `conflicting finish reasons "MAX_TOKENS" and "STOP"`},
@@ -170,7 +179,7 @@ func TestProviderStreamRejectsProtocolErrors(t *testing.T) {
 				return nil
 			})
 			var remote *providerapi.ProviderError
-			if !errors.As(err, &remote) || remote.Kind != test.kind || !strings.Contains(err.Error(), test.detail) || terminalEvents != 0 {
+			if !errors.As(err, &remote) || remote.Kind != test.kind || !strings.Contains(err.Error(), test.detail) || strings.Contains(err.Error(), "stream error") || terminalEvents != 0 {
 				t.Fatalf("stream = %v, tool/complete events = %d", err, terminalEvents)
 			}
 		})
@@ -406,8 +415,9 @@ func TestGeminiNativeExtensionReplayAndIncrementalUsage(t *testing.T) {
 		if response.Outcome != providerapi.CompletionComplete || response.Replay == nil || string(response.Replay.Data) != "["+extension+"]" {
 			t.Fatalf("unexpected extension replay: %+v", response)
 		}
-		want := providerapi.Usage{InputTokens: 7, CacheReadTokens: 3, TotalTokens: 12}
+		want := providerapi.Usage{Reported: providerapi.UsageInput | providerapi.UsageCacheRead | providerapi.UsageTotal, InputTokens: 7, CacheReadTokens: 3, TotalTokens: 12}
 		if i == 1 {
+			want.Reported |= providerapi.UsageOutput
 			want.OutputTokens = 4
 		}
 		if response.Usage != want {

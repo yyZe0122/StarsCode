@@ -101,7 +101,7 @@ func (e *Engine) compactWithTail(ctx context.Context, s *session.Session, token 
 			return false, err
 		}
 		nativeErr = err
-		options.emit(Event{Type: "info", Text: "Native compaction unavailable; using summary: " + err.Error()})
+		options.emit(Event{Type: "info", Text: "Native compaction unavailable; using summary"})
 	}
 	changed, err := e.compactText(ctx, s, token, records, tailBudget, focus, options, budget)
 	if !changed && nativeErr != nil {
@@ -168,7 +168,7 @@ func (e *Engine) compactText(ctx context.Context, s *session.Session, token stri
 	if options.Effort != nil && b.config.SelectionRef == s.Model {
 		request.ReasoningEffort, request.ReasoningEffortSet = *options.Effort, true
 	}
-	result, err := b.provider.Complete(requestCtx, request)
+	result, err := b.provider.Complete(b.metered(requestCtx, options, "compact"), request)
 	if cause := context.Cause(requestCtx); cause != nil {
 		return false, cause
 	}
@@ -281,7 +281,7 @@ func (e *Engine) compactNative(ctx context.Context, s session.Session, records [
 	if strings.TrimSpace(focus) != "" {
 		instructions = lang.Text("请保留用户的任务和约束。压缩重点：", "Preserve the user's task and constraints. Compaction focus: ") + focus
 	}
-	replay, usage, err := compactor.Compact(ctx, request, instructions)
+	replay, usage, err := compactor.Compact(b.metered(ctx, options, "compact"), request, instructions)
 	if err != nil {
 		return "", nil, err
 	}

@@ -635,7 +635,7 @@ data: {"type":"message_stop"}
 				}
 			}
 			records := sessionRecords(t, engine, s.ID)
-			if len(records) != 4 || records[1].Usage.TotalTokens != 5 || records[3].Usage.TotalTokens != 5 || records[1].Message.Replay != nil || records[3].Message.Replay != nil {
+			if want := fixtureUsage(test.protocol); len(records) != 4 || records[1].Usage != want || records[3].Usage != want || records[1].Message.Replay != nil || records[3].Message.Replay != nil {
 				t.Fatalf("empty replies were not stored with usage: %+v", records)
 			}
 		})

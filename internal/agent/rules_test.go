@@ -144,7 +144,7 @@ func TestRunInvalidLeafRulesStopBeforeSessionAndDispatch(t *testing.T) {
 			return respond(h, "", providerapi.ToolCall{ID: "leaf", Name: "task", Arguments: `{"prompt":"inspect"}`})
 		}
 		last := req.Messages[len(req.Messages)-1]
-		if last.Role != providerapi.RoleTool || !strings.Contains(last.Content, "rules_error: global/model agents/rule-child/AGENTS.md: line 2") {
+		if last.Role != providerapi.RoleTool || last.Content != `{"error":"rules_error"}` {
 			t.Errorf("parent did not receive the leaf failure: %+v", last)
 		}
 		return respond(h, "ok")

@@ -58,11 +58,13 @@ func isCJKRune(r rune) bool {
 // EstimateMessage estimates one provider message (content + tool calls + thinking).
 func EstimateMessage(msg providerapi.Message) int64 {
 	n := PerMessageOverhead + EstimateText(msg.Text()) + EstimateText(msg.Thinking)
-	if ref, ok := msg.MediaRef(); ok && msg.Role == providerapi.RoleUser {
-		if ref.IsVideo() {
-			n += 512 + 512*((ref.DurationMS+999)/1000)
-		} else {
-			n += 1024
+	if msg.Role == providerapi.RoleUser {
+		for _, ref := range msg.MediaRefs() {
+			if ref.IsVideo() {
+				n += 512 + 512*((ref.DurationMS+999)/1000)
+			} else {
+				n += 1024
+			}
 		}
 	}
 	if msg.ToolCallID != "" {

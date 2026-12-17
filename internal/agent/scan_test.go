@@ -48,7 +48,7 @@ func TestEngineChildRuleScanBeforeDispatch(t *testing.T) {
 				if last.Role == providerapi.RoleUser {
 					return respond(h, "", providerapi.ToolCall{ID: "child", Name: "task", Arguments: `{"prompt":"inspect"}`})
 				}
-				if last.Role != providerapi.RoleTool || !strings.Contains(last.Content, "rules_error") || !strings.Contains(last.Content, injectscan.ErrRejected.Error()) {
+				if last.Role != providerapi.RoleTool || last.Content != `{"error":"rules_error"}` {
 					t.Error("missing child rule failure")
 				}
 				return respond(h, "done")
