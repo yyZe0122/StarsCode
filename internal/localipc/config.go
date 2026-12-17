@@ -101,6 +101,9 @@ type CatalogPage struct {
 }
 
 type CatalogItem struct {
+	DisplayName  string              `json:"display_name"`
+	Enabled      bool                `json:"enabled"`
+	UsageAccess  bool                `json:"usage_access"`
 	ProviderID   string              `json:"provider_id"`
 	Driver       string              `json:"driver"`
 	Model        string              `json:"model,omitempty"`
@@ -458,7 +461,7 @@ func decodeConfigParams(method string, raw json.RawMessage) (any, error) {
 			_, efforts := op.Fields["model_efforts"]
 			_, supported := op.Fields["supported_efforts"]
 			_, permission := op.Fields["permission_mode"]
-			if (listed || efforts || supported || permission || localCommandFields(op.Fields)) && (op.Op != "put_provider" || !op.Fields.ValidProviderSettings(true)) {
+			if (op.Op == "put_provider" || listed || efforts || supported || permission || localCommandFields(op.Fields)) && (op.Op != "put_provider" || !op.Fields.ValidProviderSettings(true)) {
 				return nil, errConfigParams
 			}
 		}
@@ -580,6 +583,22 @@ func decodeConfigResult(o object, frameBytes int) (any, error) {
 	if r.Config.SavedRevision == "" || !slices.Contains([]string{"missing", "editable", "invalid"}, r.Config.State) {
 		return nil, errConfigParams
 	}
+	if f := r.Config.Failure; f != nil {
+		d := r.Config.Diagnostic
+		switch r.Config.State {
+		case "invalid":
+			if d == nil || f.File != d.File || f.Offset != d.Offset || f.Code != d.Code || f.Stage != "parse" ||
+				r.Config.ActiveFile == nil || f.File != "env" && f.File != *r.Config.ActiveFile {
+				return nil, errConfigParams
+			}
+		case "editable":
+			if d != nil || f.Code != "credential_missing" || r.Config.ActiveFile == nil || f.File != *r.Config.ActiveFile {
+				return nil, errConfigParams
+			}
+		default:
+			return nil, errConfigParams
+		}
+	}
 	if r.Config.Roles != nil && (r.Config.State != "editable" || r.Config.Provider != nil || r.Config.Model != nil || !slices.IsSorted(r.Config.Roles)) {
 		return nil, errConfigParams
 	}
@@ -596,6 +615,12 @@ func strictConfigResult(raw []byte, value any) error {
 		for _, item := range items {
 			row, _ := item.(providerconfig.Fields)
 			for name, levels := range row {
+				switch strings.ToLower(name) {
+				case "display_name", "enabled", "usage_access":
+					if levels == nil || name != strings.ToLower(name) {
+						return errConfigParams
+					}
+				}
 				if strings.EqualFold(name, "efforts") && (name != "efforts" || levels == nil) {
 					return errConfigParams
 				}
@@ -603,6 +628,9 @@ func strictConfigResult(raw []byte, value any) error {
 		}
 	}
 	if _, ok := value.(*ConfigView); ok {
+		if f, present := fields["failure"]; present && f == nil {
+			return errConfigParams
+		}
 		provider, _ := fields["provider"].(providerconfig.Fields)
 		// The typed decoder accepts case aliases. Keep the view and provider
 		// fields exact without folding the user-defined IDs inside them.

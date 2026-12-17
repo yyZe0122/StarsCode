@@ -277,5 +277,5 @@ func SafeProfileError(e Error) Error {
 	default:
 		e.Code = string(profileCode(CommandError(e.Code)))
 	}
-	return Error{RequestID: e.RequestID, Code: e.Code}
+	return Error{Failure: e.Failure, RequestID: e.RequestID, Code: e.Code}
 }

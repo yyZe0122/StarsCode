@@ -7,11 +7,14 @@ import (
 	"io"
 	"net"
 	"os"
+	"reflect"
 	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
 const testTimeout = 5 * time.Second
@@ -156,6 +159,26 @@ func mustClientRead(t *testing.T, client *Client) Frame {
 		t.Fatal(err)
 	}
 	return frame
+}
+
+// Host errors retain only a bounded diagnostic and the control code.
+func hostError(id, code string) Error {
+	want := Error{RequestID: id, Code: code}
+	switch code {
+	case "core_closing":
+	case "permission_escalation", "permission_unsupported":
+		want.Failure = providerapi.NewFailure("admission_denied")
+	default:
+		want.Failure = providerapi.NewFailure("command_failed")
+	}
+	return want
+}
+
+func mustHostError(t *testing.T, got Frame, id, code string) {
+	t.Helper()
+	if want := hostError(id, code); !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %#v, want %#v", got, want)
+	}
 }
 
 func mustError(t *testing.T, frame Frame, id, code string) Error {

@@ -221,13 +221,11 @@ func TestCancelTaskRootAndPrivateFailures(t *testing.T) {
 		}}
 		s := testServer(t, h, TaskCancel, TurnRules)
 		id := strings.Repeat("r", maxRequestID)
-		want := Error{RequestID: id, Code: tc.code}
+		want := hostError(id, tc.code)
 		for _, caps := range [][]string{{TaskCancel}, {TaskCancel, TurnRules}} {
 			c, _ := inspectionClient(t, s, caps...)
 			sendClient(t, c, id, CancelTask, p)
-			if got := mustClientRead(t, c); got != want {
-				t.Fatalf("unsafe cancellation error: %#v", got)
-			}
+			mustHostError(t, mustClientRead(t, c), want.RequestID, want.Code)
 		}
 		r := s.writes[id]
 		if h.calls.Load() != 1 || len(r.bytes) > 1024 || !bytes.Equal(r.bytes, mustEncode(t, want)) || r.detailedBytes != nil {

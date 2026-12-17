@@ -433,9 +433,7 @@ func TestHistoryReadsCheckHostAndDiscardPrivateErrors(t *testing.T) {
 	check := func(method string, p any, code string) {
 		t.Helper()
 		writePeer(t, peer, mustEncode(t, Request{testInstance, "a", method, p}))
-		if got := readPeer(t, peer); got != (Error{RequestID: "a", Code: code}) {
-			t.Fatalf("unsafe host response to %s: %v", method, got)
-		}
+		mustHostError(t, readPeer(t, peer), "a", code)
 	}
 	tp.AdmissionSeq, ip.Offset = &ip.AdmissionSeq, 8
 	check(TaskHistory, tp, "invalid_result")

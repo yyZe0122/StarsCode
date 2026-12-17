@@ -242,11 +242,11 @@ func checkRequestParams(method string, params any) error {
 			if len(p.Data) > MaxMediaUploadChunkBytes {
 				return errMediaParams
 			}
-			return checkFrameStrings(p.Workspace, p.TreeID, p.UploadID)
+			return checkFrameStrings(p.Workspace, p.TreeID, p.UploadID, p.MIME)
 		})
 	case MediaUploadCommit:
 		return checkTypedRequestParams(params, func(p MediaUploadCommitParams) error {
-			return checkFrameStrings(p.Workspace, p.TreeID, p.UploadID)
+			return checkFrameStrings(p.Workspace, p.TreeID, p.UploadID, p.MIME)
 		})
 	case MediaStat:
 		return checkTypedRequestParams(params, func(p MediaStatParams) error {
@@ -328,6 +328,16 @@ func checkRequestParams(method string, params any) error {
 		return checkTypedRequestParams(params, func(p OfficialCLICheckParams) error {
 			return checkFrameStrings(p.ProviderID, p.ExpectedRevision)
 		})
+	case OfficialQuotaRead:
+		return checkTypedRequestParams(params, func(p OfficialQuotaReadParams) error { return checkFrameStrings(p.ProviderID, p.ExpectedRevision) })
+	case OfficialAccountRead:
+		return checkTypedRequestParams(params, func(p OfficialAccountReadParams) error { return checkFrameStrings(p.ProviderID, p.ExpectedRevision) })
+	case OfficialCLIUpdatePreview:
+		return checkTypedRequestParams(params, func(p OfficialCLIUpdatePreviewParams) error {
+			return checkFrameStrings(p.ProviderID, p.ExpectedRevision)
+		})
+	case OfficialCLIUpdateApply:
+		return checkTypedRequestParams(params, func(p OfficialCLIUpdateApplyParams) error { return checkFrameStrings(p.PlanID, p.ExpectedRevision) })
 	case OfficialSetupCheck:
 		return checkTypedRequestParams(params, func(p OfficialSetupCheckParams) error {
 			return checkFrameStrings(p.Product)
@@ -354,6 +364,10 @@ func checkRequestParams(method string, params any) error {
 		return checkTypedRequestParams(params, func(p ListSessionsParams) error {
 			return checkFrameStrings(p.Workspace, p.AfterID)
 		})
+	case ModelUsage:
+		return checkTypedRequestParams(params, func(p ModelUsageParams) error {
+			return checkFrameStrings(p.AfterID, p.Purpose, p.ProviderID, p.ModelID, p.WorkspaceID, p.DateFrom, p.DateTo)
+		})
 	case ProfileUsage:
 		return checkTypedRequestParams(params, func(p ProfileUsageParams) error { return checkFrameStrings(p.AfterID) })
 	case ListWorkflowRuns:
@@ -363,6 +377,10 @@ func checkRequestParams(method string, params any) error {
 	case WorkspaceDiff:
 		return checkTypedRequestParams(params, func(p WorkspaceDiffParams) error {
 			return checkFrameStrings(p.Workspace, p.EntryID)
+		})
+	case WorkspaceGitSummary:
+		return checkTypedRequestParams(params, func(p WorkspaceGitSummaryParams) error {
+			return checkFrameStrings(p.Workspace)
 		})
 	case SteerTurn:
 		return checkTypedRequestParams(params, func(p SteerTurnParams) error { return checkFrameStrings(p.Workspace, p.TreeID, p.RunID, p.Input) })
@@ -514,7 +532,7 @@ func checkResultValue(value any) error {
 			return nil
 		}
 	case MediaUploadCommitResult:
-		return checkFrameStrings(v.MediaID, v.MIME, v.SHA256)
+		return checkFrameStrings(v.MediaID, v.MIME, v.SHA256, v.UploadID)
 	case *MediaUploadCommitResult:
 		if v != nil {
 			return checkResultValue(*v)
@@ -600,6 +618,42 @@ func checkResultValue(value any) error {
 		return checkFrameStrings(r.ProviderID, r.SavedRevision, r.CheckedAt, r.Product, r.VerifiedVersion,
 			r.Compatibility, r.Local.State, r.Local.Version, r.Local.SHA256, r.Upstream.State, r.Upstream.Version, r.Upstream.Reason)
 	case *OfficialCLICheckResult:
+		if v != nil {
+			return checkResultValue(*v)
+		}
+	case OfficialQuotaReadResult:
+		if !v.OfficialQuotaRead.Valid() {
+			return errInspectionResult
+		}
+		return nil
+	case OfficialAccountReadResult:
+		if !v.OfficialAccountRead.Valid() {
+			return errInspectionResult
+		}
+		return nil
+	case OfficialCLIUpdatePreviewResult:
+		if !v.OfficialCLIUpdatePreview.Valid(false) {
+			return errInspectionResult
+		}
+		return nil
+	case OfficialCLIUpdateApplyResult:
+		if !v.OfficialCLIUpdateApply.Valid(true) {
+			return errInspectionResult
+		}
+		return nil
+	case *OfficialQuotaReadResult:
+		if v != nil {
+			return checkResultValue(*v)
+		}
+	case *OfficialAccountReadResult:
+		if v != nil {
+			return checkResultValue(*v)
+		}
+	case *OfficialCLIUpdatePreviewResult:
+		if v != nil {
+			return checkResultValue(*v)
+		}
+	case *OfficialCLIUpdateApplyResult:
 		if v != nil {
 			return checkResultValue(*v)
 		}
@@ -746,8 +800,12 @@ func checkResultValue(value any) error {
 		if v != nil {
 			return checkResultValue(*v)
 		}
-	case UsagePage, WorkflowRunsPage:
+	case ModelUsagePage, UsagePage, WorkflowRunsPage:
 		return nil // The strict execution index codec validates the complete result.
+	case *ModelUsagePage:
+		if v != nil {
+			return checkResultValue(*v)
+		}
 	case *UsagePage:
 		if v != nil {
 			return checkResultValue(*v)
@@ -759,6 +817,12 @@ func checkResultValue(value any) error {
 	case WorkspaceDiffResult:
 		return v.WorkspaceDiff.validate()
 	case *WorkspaceDiffResult:
+		if v != nil {
+			return checkResultValue(*v)
+		}
+	case WorkspaceGitSummaryResult:
+		return v.WorkspaceGitSummary.validate()
+	case *WorkspaceGitSummaryResult:
 		if v != nil {
 			return checkResultValue(*v)
 		}

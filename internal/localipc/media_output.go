@@ -67,7 +67,7 @@ func decodeBoundMediaParams(method, workspace, treeID string, o object) (any, er
 	if method == MediaRead {
 		p := MediaReadParams{Workspace: workspace, TreeID: treeID, MediaID: mediaID}
 		if o.decode(map[string]any{"offset": &p.Offset, "length": &p.Length}, nil) != nil ||
-			p.Offset < 0 || p.Offset > providerapi.MaxVideoBytes || p.Length < 1 || p.Length > MaxMediaReadBytes {
+			p.Offset < 0 || p.Offset > max(providerapi.MaxVideoBytes, providerapi.MaxInputImageBytes) || p.Length < 1 || p.Length > MaxMediaReadBytes {
 			return nil, errMediaParams
 		}
 		return p, nil
@@ -92,7 +92,7 @@ func decodeMediaReadResult(o object, frameBytes int) (MediaReadResult, error) {
 	}, nil) != nil || !hexIDPattern.MatchString(v.MediaID) || !driver.ValidProfileRevision(v.SHA256) {
 		return MediaReadResult{}, errMediaResult
 	}
-	limit := providerapi.MaxImageBytes
+	limit := providerapi.MaxInputImageBytes
 	switch v.MIME {
 	case "image/png", "image/jpeg", "image/webp":
 	case "video/mp4", "video/webm":
@@ -130,13 +130,16 @@ func decodeMediaExportResult(o object, frameBytes int) (MediaExportResult, error
 }
 
 // Decode the exact reference schema for both completed turns and approvals.
+// Only generated images and workflow gate media appear in history and
+// approvals. Larger ordinary inputs use stat and bounded read replies.
 func decodeMediaRef(raw json.RawMessage) (providerapi.MediaRef, error) {
 	var r providerapi.MediaRef
 	o, err := parseObject(raw)
 	if err != nil || o.decode(map[string]any{
 		"workspace_key": &r.WorkspaceKey, "tree_id": &r.TreeID, "media_id": &r.MediaID,
 		"mime": &r.MIME, "bytes": &r.Bytes, "sha256": &r.SHA256,
-	}, map[string]any{"duration_ms": &r.DurationMS}) != nil || (o["duration_ms"] != nil) != r.IsVideo() || r.Validate() != nil {
+	}, map[string]any{"duration_ms": &r.DurationMS}) != nil || (o["duration_ms"] != nil) != r.IsVideo() || r.Validate() != nil ||
+		!r.IsVideo() && r.Bytes > providerapi.MaxImageBytes {
 		return providerapi.MediaRef{}, errMediaResult
 	}
 	return r, nil

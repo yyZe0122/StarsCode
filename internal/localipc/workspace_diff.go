@@ -182,29 +182,37 @@ func (id workspaceDiffReply) matches(value any) bool {
 	return ok && (id == "" && preview == nil || id != "" && preview != nil && preview.EntryID == string(id))
 }
 
-func (c *serverConn) dispatchWorkspaceDiff(ctx context.Context, req Request) error {
+func (c *serverConn) dispatchWorkspaceGit(ctx context.Context, req Request) error {
 	if req.Params == ErrFrameSize {
 		return ErrFrameSize
 	}
-	o, err := parseObject(req.Params.(json.RawMessage))
+	raw := req.Params.(json.RawMessage)
+	o, err := parseObject(raw)
 	if err != nil {
 		return errDiffParams
 	}
-	p, err := decodeWorkspaceDiffParams(o)
+	params, err := decodeParams(req.Method, o, raw)
 	if err != nil {
 		return err
 	}
 	c.readCommand(req.RequestID, func() (any, error) {
-		v, err := c.server.host.(workspaceDiffHost).WorkspaceDiff(ctx, p)
+		var value any
+		var err error
+		switch p := params.(type) {
+		case WorkspaceGitSummaryParams:
+			value, err = c.server.host.(workspaceGitSummaryHost).WorkspaceGitSummary(ctx, p)
+		case WorkspaceDiffParams:
+			value, err = c.server.host.(workspaceDiffHost).WorkspaceDiff(ctx, p)
+			if err == nil && !p.diffReply().matches(value) {
+				return nil, CommandError("invalid_result")
+			}
+		}
 		if err != nil {
 			var code CommandError
 			errors.As(err, &code)
 			return nil, CommandError(SafeWorkspaceDiffError(Error{Code: string(code)}).Code)
 		}
-		if !p.diffReply().matches(v) {
-			return nil, CommandError("invalid_result")
-		}
-		return v, nil
+		return value, nil
 	})
 	return nil
 }

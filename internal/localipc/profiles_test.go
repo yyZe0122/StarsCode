@@ -320,9 +320,7 @@ func TestProfilesReadCancellationAndPrivateErrors(t *testing.T) {
 	awaitValue(t, entered)
 	mustPing(t, c)
 	sendClient(t, c, "get", ProfileGet, ProfileGetParams{Scope: driver.GlobalScope, ProfileID: "review"})
-	if got := readPeer(t, peer); got != (Error{RequestID: "get", Code: "storage_error"}) {
-		t.Fatal("host detail leaked")
-	}
+	mustHostError(t, readPeer(t, peer), "get", "storage_error")
 	_ = c.Close()
 	if awaitValue(t, stopped) != context.Canceled || len(s.writes) != 0 {
 		t.Fatal("read survived its connection")
@@ -409,9 +407,7 @@ func TestProfilesRejectWrongOutcomeAndStripDiagnostics(t *testing.T) {
 		for range 2 {
 			c, peer := inspectionClient(t, s, AgentProfilesManage, TurnRules)
 			sendClient(t, c, "a", ProfileSave, p)
-			if got := readPeer(t, peer); got != (Error{RequestID: "a", Code: tc.code}) {
-				t.Fatal("untrusted error crossed the receipt boundary")
-			}
+			mustHostError(t, readPeer(t, peer), "a", tc.code)
 		}
 		if h.calls.Load() != 1 || s.writes["a"].detailedBytes != nil {
 			t.Fatal("retained detail or retried a rejected write")

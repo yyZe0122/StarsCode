@@ -162,9 +162,7 @@ func TestRulesErrorReceiptBoundsAndCapability(t *testing.T) {
 	}
 	params := StartTurnParams{Workspace: "w", Input: "bad"}
 	sendClient(t, old, id, methodStartTurn, params)
-	if got := mustClientRead(t, old); got != (Error{RequestID: id, Code: "rules_error"}) {
-		t.Fatalf("legacy receipt = %#v", got)
-	}
+	mustHostError(t, mustClientRead(t, old), id, "rules_error")
 	_ = old.Close()
 
 	peer, _ := startPeer(t, server, nil)
@@ -189,9 +187,7 @@ func TestRulesErrorReceiptBoundsAndCapability(t *testing.T) {
 	}
 
 	sendClient(t, client, "other", methodStartTurn, StartTurnParams{Input: "other"})
-	if got := mustClientRead(t, client); got != (Error{RequestID: "other", Code: "engine_error"}) {
-		t.Fatalf("internal error receipt = %#v", got)
-	}
+	mustHostError(t, mustClientRead(t, client), "other", "engine_error")
 }
 
 func TestCommandErrorDetailWireShape(t *testing.T) {

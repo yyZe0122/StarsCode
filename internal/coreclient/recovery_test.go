@@ -16,6 +16,7 @@ import (
 
 	"github.com/yyZe0122/starscode/v2/internal/coreclient"
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
+	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
 type rejectedWrite struct{}
@@ -240,8 +241,8 @@ func TestWritesRecoverIdenticalReceiptsAtMostOnce(t *testing.T) {
 						t.Fatalf("recovered result = %+v, client = %v, error = %v", started, next, err)
 					}
 				case "business rejection":
-					want := localipc.Error{RequestID: req.RequestID, Code: "command_rejected", Detail: "fixture rejected the write"}
-					if err != want || next != nil {
+					want := localipc.Error{RequestID: req.RequestID, Code: "command_rejected", Failure: providerapi.NewFailure("command_failed"), Detail: "fixture rejected the write"}
+					if !reflect.DeepEqual(err, want) || next != nil {
 						t.Fatalf("business rejection = %+v, client = %v", err, next)
 					}
 				default:

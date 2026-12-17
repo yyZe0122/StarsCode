@@ -95,7 +95,7 @@ func ValidOfficialSetupProduct(product string) bool {
 }
 
 func inspectionMethod(method string) bool {
-	return method == ProviderProbe || method == ProviderModelsDiscover || method == PresetModelsDiscover ||
+	return managementInspection(method) || method == ProviderProbe || method == ProviderModelsDiscover || method == PresetModelsDiscover ||
 		method == ModelMetadataRefresh || method == OfficialCLICheck || method == OfficialSetupCheck || method == OfficialModelsDiscover || method == ACPInspect
 }
 
@@ -103,7 +103,7 @@ func allowsInspection(capabilities []string, method string) bool {
 	if method == ACPInspect {
 		return slices.Contains(capabilities, ACPInspect) && allowsLocalCommand(capabilities)
 	}
-	return slices.Contains(capabilities, method) && (method != OfficialModelsDiscover ||
+	return slices.Contains(capabilities, method) && (method != OfficialModelsDiscover && !managementInspection(method) ||
 		slices.Contains(capabilities, ConfigManage) && slices.Contains(capabilities, OfficialLocalAuth))
 }
 
@@ -120,6 +120,9 @@ func decodeInspectionParams(method string, raw json.RawMessage) (any, error) {
 	}
 	if method == OfficialModelsDiscover {
 		return decodeOfficialModelsParams(fields)
+	}
+	if managementInspection(method) {
+		return decodeManagementParams(fields, method)
 	}
 	if method == ACPInspect {
 		return decodeACPInspectParams(fields)
@@ -198,6 +201,33 @@ func (c *serverConn) dispatchInspection(ctx context.Context, req Request) error 
 			return runInspection(ctx, p.TimeoutMS, p, c.server.refresh.ModelMetadataRefresh)
 		case OfficialCLICheckParams:
 			return runInspection(ctx, p.TimeoutMS, p, c.server.checkCLI.OfficialCLICheck)
+		case OfficialQuotaReadParams:
+			result, err := runInspection(ctx, p.TimeoutMS, p, c.server.host.(officialQuotaHost).OfficialQuotaRead)
+			if err == nil && !p.matches(result) {
+				return nil, CommandError("invalid_result")
+			}
+			return result, err
+		case OfficialAccountReadParams:
+			result, err := runInspection(ctx, p.TimeoutMS, p, c.server.cliManage.OfficialAccountRead)
+			r := result.OfficialAccountRead
+			if err == nil && (r.ProviderID != p.ProviderID || r.SavedRevision != p.ExpectedRevision) {
+				return nil, CommandError("invalid_result")
+			}
+			return result, err
+		case OfficialCLIUpdatePreviewParams:
+			result, err := runInspection(ctx, p.TimeoutMS, p, c.server.cliManage.OfficialCLIUpdatePreview)
+			r := result.OfficialCLIUpdatePreview
+			if err == nil && (r.ProviderID != p.ProviderID || r.SavedRevision != p.ExpectedRevision) {
+				return nil, CommandError("invalid_result")
+			}
+			return result, err
+		case OfficialCLIUpdateApplyParams:
+			result, err := runInspection(ctx, p.TimeoutMS, p, c.server.cliManage.OfficialCLIUpdateApply)
+			r := result.OfficialCLIUpdateApply
+			if err == nil && (r.PlanID != p.PlanID || r.SavedRevision != p.ExpectedRevision) {
+				return nil, CommandError("invalid_result")
+			}
+			return result, err
 		case OfficialSetupCheckParams:
 			result, err := runInspection(ctx, p.TimeoutMS, p, c.server.checkSetup.OfficialSetupCheck)
 			if err == nil && result.OfficialSetupCheck.Product != p.Product {
@@ -240,15 +270,15 @@ func runInspection[P, R any](ctx context.Context, timeoutMS int, p P, run func(c
 		switch code {
 		case "inspection_busy", "core_closing", "cancelled", "unknown_provider", "config_conflict",
 			"config_io_error", "config_unsafe", "unsupported_command", errInvalidWorkspace:
-			return result, code
+			return result, scopedError(code, err)
 		}
 		if inspectionReason(string(code)) {
-			return result, code
+			return result, scopedError(code, err)
 		}
 	case errors.Is(err, context.DeadlineExceeded):
 		return result, CommandError("deadline_exceeded")
 	case errors.Is(err, context.Canceled):
 		return result, CommandError("cancelled")
 	}
-	return result, CommandError("command_failed")
+	return result, scopedError("command_failed", err)
 }

@@ -204,7 +204,7 @@ func readEventValue(d *json.Decoder, raw []byte) (object, error) {
 			}
 			key := name.(string)
 			switch key {
-			case "shared", "shared_context", "shared_delivery", "resume_handoff", "resume_point",
+			case "media", "media_id", "attachments", "shared", "shared_context", "shared_delivery", "resume_handoff", "resume_point",
 				"input_sha256", "tools_sha256", "native_sha256", "sent", "skipped", "import":
 				return nil, errSharedContext
 			case "candidate", "candidate_count", "candidate_exhausted", "session_binding", "initial_prompt", "fallbacks":
@@ -250,6 +250,9 @@ func (e TreeEvent) validateCandidate() error {
 		if err != nil {
 			return err
 		}
+	}
+	if err := e.takeFailure(p); err != nil {
+		return err
 	}
 	if e.Type == "task.state" && p["reason"] != nil {
 		var run, task, state, reason string

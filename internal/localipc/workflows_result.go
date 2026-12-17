@@ -8,6 +8,7 @@ import (
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/workflow"
+	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
 type WorkflowsListResult struct {
@@ -52,10 +53,11 @@ type WorkflowPreflightResult struct {
 }
 
 type WorkflowNodePreflight struct {
-	NodeID string `json:"node_id"`
-	Driver string `json:"driver,omitempty"`
-	State  string `json:"state"`
-	Reason string `json:"reason"`
+	Failure *providerapi.Failure `json:"failure,omitempty"`
+	NodeID  string               `json:"node_id"`
+	Driver  string               `json:"driver,omitempty"`
+	State   string               `json:"state"`
+	Reason  string               `json:"reason"`
 }
 
 var errWorkflowResult = errors.New("localipc: invalid workflow result")
@@ -103,7 +105,8 @@ func (n *WorkflowNodePreflight) UnmarshalJSON(raw []byte) error {
 	o, err := parseObject(raw)
 	var node WorkflowNodePreflight
 	if err != nil || o.decode(map[string]any{"node_id": (*unicodeText)(&node.NodeID), "state": &node.State, "reason": &node.Reason},
-		map[string]any{"driver": &node.Driver}) != nil || o["driver"] != nil && !tokenPattern.MatchString(node.Driver) ||
+		map[string]any{"driver": &node.Driver, "failure": &node.Failure}) != nil ||
+		node.Failure != nil && node.State != "blocked" || o["driver"] != nil && !tokenPattern.MatchString(node.Driver) ||
 		!driver.ValidProfileID(node.NodeID) {
 		return errWorkflowResult
 	}

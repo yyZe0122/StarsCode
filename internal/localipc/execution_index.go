@@ -82,7 +82,7 @@ type WorkflowRunsPage struct {
 }
 
 func executionIndexMethod(method string) bool {
-	return method == ProfileUsage || method == ListWorkflowRuns
+	return method == ModelUsage || method == ProfileUsage || method == ListWorkflowRuns
 }
 
 // SafeIndexError strips peer diagnostics and unrecognized codes from index replies.
@@ -98,6 +98,8 @@ func SafeIndexError(problem Error) Error {
 
 func executionIndexAllowed(method string, caps []string) bool {
 	switch method {
+	case ModelUsage:
+		return slices.Contains(caps, ModelUsage)
 	case ProfileUsage:
 		return slices.Contains(caps, ProfileUsage) && slices.Contains(caps, AgentProfilesRead)
 	case ListWorkflowRuns:
@@ -176,8 +178,11 @@ func decodeExecutionIndexResult(o object) (any, error) {
 	if o.take("partial", &partial) != nil {
 		return nil, errIndexPage
 	}
-	if o["next_after_id"] != nil && (o.take("next_after_id", &next) != nil || !hexIDPattern.MatchString(next)) {
+	if o["next_after_id"] != nil && (o.take("next_after_id", &next) != nil || (o["model_usage"] == nil && !hexIDPattern.MatchString(next) || o["model_usage"] != nil && !modelCursor.MatchString(next))) {
 		return nil, errIndexPage
+	}
+	if o["model_usage"] != nil {
+		return decodeModelPage(o, partial, next)
 	}
 	if o["usage"] != nil {
 		usage := UsagePage{Partial: partial, NextAfterID: next}
@@ -212,20 +217,25 @@ func decodeExecutionIndexResult(o object) (any, error) {
 
 // Keep the requested window for reply matching, never the workspace path.
 type executionIndexReply struct {
+	filter        ModelUsageParams
 	method, after string
 	limit         int
 }
 
 func (p ProfileUsageParams) indexReply() executionIndexReply {
-	return executionIndexReply{ProfileUsage, p.AfterID, cmp.Or(p.Limit, WorkspaceIndexLimit)}
+	return executionIndexReply{method: ProfileUsage, after: p.AfterID, limit: cmp.Or(p.Limit, WorkspaceIndexLimit)}
 }
 
 func (p ListWorkflowRunsParams) indexReply() executionIndexReply {
-	return executionIndexReply{ListWorkflowRuns, p.AfterID, cmp.Or(p.Limit, WorkspaceIndexLimit)}
+	return executionIndexReply{method: ListWorkflowRuns, after: p.AfterID, limit: cmp.Or(p.Limit, WorkspaceIndexLimit)}
 }
 
 func (want executionIndexReply) matches(value any) bool {
 	switch v := value.(type) {
+	case ModelUsagePage:
+		return want.method == ModelUsage && (v.NextAfterID == "" || v.NextAfterID > want.after) &&
+			!slices.ContainsFunc(v.ModelUsage, func(r ModelUsageSummary) bool { return !want.filter.Matches(r.ModelUsageKey) }) &&
+			!slices.ContainsFunc(v.WorkspaceKeys, func(key string) bool { return want.filter.WorkspaceID != "" && key != want.filter.WorkspaceID })
 	case UsagePage:
 		return want.method == ProfileUsage && len(v.Usage) <= want.limit*providerconfig.MaxTaskTreeNodes &&
 			(v.NextAfterID == "" || v.NextAfterID > want.after)
@@ -249,6 +259,8 @@ func (c *serverConn) dispatchExecutionIndex(ctx context.Context, req Request) er
 		var value any
 		var err error
 		switch p := params.(type) {
+		case ModelUsageParams:
+			value, err = c.server.host.(modelUsageHost).ModelUsage(ctx, p)
 		case ProfileUsageParams:
 			value, err = c.server.host.(profileUsageHost).ProfileUsage(ctx, p)
 		case ListWorkflowRunsParams:

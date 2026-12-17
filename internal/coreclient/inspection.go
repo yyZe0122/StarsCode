@@ -27,6 +27,11 @@ func (c *Client) OpenInspection(ctx context.Context, dial Redial) (*Client, erro
 	return next, nil
 }
 
+func (c *Client) OfficialQuotaRead(ctx context.Context, p localipc.OfficialQuotaReadParams) (localipc.OfficialQuotaReadResult, error) {
+	result, _, err := query[localipc.OfficialQuotaReadResult](ctx, c, localipc.OfficialQuotaRead, p)
+	return result, inspectionError(err)
+}
+
 func (c *Client) ProviderProbe(ctx context.Context, p localipc.ProviderProbeParams) (localipc.ProviderProbeResult, error) {
 	result, _, err := query[localipc.ProviderProbeResult](ctx, c, localipc.ProviderProbe, p)
 	return result, inspectionError(err)

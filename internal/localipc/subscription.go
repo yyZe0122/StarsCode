@@ -10,6 +10,9 @@ import (
 	"sync"
 	"sync/atomic"
 	"unicode/utf8"
+
+	"github.com/yyZe0122/starscode/v2/internal/driver"
+	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
 const (
@@ -190,7 +193,7 @@ func validateEvent(e TreeEvent) error {
 		return errors.New("localipc: invalid event sequence, timestamp or type")
 	}
 	switch e.Type {
-	case "backend.progress", "context.changed", "context.recall", "context.received", "handoff.compacted":
+	case "model.called", "model.measured", "backend.progress", "backend.baseline", "context.changed", "context.recall", "context.received", "handoff.compacted":
 		o, err := parseObject(e.Payload)
 		if err != nil || len(o) != 0 || e.Candidate != nil {
 			return errSharedContext
@@ -204,6 +207,60 @@ func validateEvent(e TreeEvent) error {
 		}
 	}
 	return e.validateCandidate()
+}
+
+// Consume only the optional sibling diagnostic. The candidate and task-start
+// validators still require their own exact fields and control reasons.
+func (e TreeEvent) takeFailure(payload object) error {
+	var event object
+	switch e.Type {
+	case "task.state", "run.finished":
+		if payload == nil {
+			return errors.New("localipc: invalid terminal payload")
+		}
+	case "driver.event":
+		var err error
+		event, err = parseObject(payload["event"])
+		if err != nil || event["failure"] != nil {
+			return errors.New("localipc: invalid driver event")
+		}
+		var kind string
+		_ = json.Unmarshal(event["type"], &kind)
+		if kind == driver.EventContextUsage {
+			var usage driver.ContextUsage
+			var binding wireSequence
+			var run string
+			if e.Candidate != nil || len(payload) != 3 || len(event) != 2 ||
+				payload.take("run_id", &run) != nil || !hexIDPattern.MatchString(run) ||
+				payload.take("binding_seq", &binding) != nil || binding <= 0 || int64(binding) >= e.Seq ||
+				event.take("context_usage", &usage) != nil {
+				return errors.New("localipc: invalid context snapshot")
+			}
+		} else if payload["binding_seq"] != nil || event["context_usage"] != nil {
+			return errors.New("localipc: unexpected context fields")
+		}
+	}
+	if _, present := payload["failure"]; !present {
+		return nil
+	}
+	var f providerapi.Failure
+	var state string
+	if payload.take("failure", &f) != nil {
+		return errors.New("localipc: invalid event failure")
+	}
+	switch e.Type {
+	case "run.finished", "task.state":
+		_ = json.Unmarshal(payload["state"], &state)
+	case "driver.event":
+		var kind string
+		if json.Unmarshal(event["type"], &kind) == nil && kind == "task_end" {
+			_ = json.Unmarshal(event["state"], &state)
+		}
+	}
+	if state != "failed" {
+		return errors.New("localipc: failure requires a failed terminal")
+	}
+	return nil
 }
 
 // A routed frame is immutable. Its subscription ID goes between the prefix

@@ -195,6 +195,7 @@ type Server struct {
 	preset       presetModelsDiscoverHost
 	refresh      modelMetadataRefreshHost
 	checkCLI     officialCLICheckHost
+	cliManage    officialManagementHost
 	checkSetup   officialSetupCheckHost
 	cliModels    officialModelsDiscoverHost
 	acpInspector acpInspectHost
@@ -262,6 +263,12 @@ func NewServer(instanceID string, capabilities []string, host Host) (*Server, er
 	if slices.Contains(capabilities, SessionAgentStatus) && !allowsSessionAgentStatus(capabilities) {
 		return nil, errors.New("localipc: session_agent_status requires workspace_index and root_view")
 	}
+	if _, ok := host.(officialQuotaHost); slices.Contains(capabilities, OfficialQuotaRead) && !ok {
+		return nil, errors.New("localipc: official_quota_read requires a quota host")
+	}
+	if _, ok := host.(modelUsageHost); slices.Contains(capabilities, ModelUsage) && !ok {
+		return nil, errors.New("localipc: model_usage requires a model usage host")
+	}
 	if _, ok := host.(profileUsageHost); slices.Contains(capabilities, ProfileUsage) && !ok {
 		return nil, errors.New("localipc: profile_usage requires a profile usage query host")
 	}
@@ -270,6 +277,9 @@ func NewServer(instanceID string, capabilities []string, host Host) (*Server, er
 	}
 	if _, ok := host.(workspaceDiffHost); slices.Contains(capabilities, WorkspaceDiff) && !ok {
 		return nil, errors.New("localipc: workspace_diff requires a workspace diff query host")
+	}
+	if _, ok := host.(workspaceGitSummaryHost); slices.Contains(capabilities, WorkspaceGitSummary) && !ok {
+		return nil, errors.New("localipc: workspace_git_summary requires a Git summary host")
 	}
 	if _, ok := host.(taskCancelHost); slices.Contains(capabilities, TaskCancel) && !ok {
 		return nil, errors.New("localipc: task_cancel requires a cancellation host")
@@ -301,8 +311,8 @@ func NewServer(instanceID string, capabilities []string, host Host) (*Server, er
 	if _, ok := host.(mediaHost); slices.Contains(capabilities, MediaAttachments) && !ok {
 		return nil, errors.New("localipc: media_attachments requires upload and stat")
 	}
-	if _, ok := host.(mediaVideoHost); slices.Contains(capabilities, MediaVideoInput) && !ok {
-		return nil, errors.New("localipc: media_video_input requires chunked upload")
+	if _, ok := host.(mediaVideoHost); (slices.Contains(capabilities, MediaVideoInput) || slices.Contains(capabilities, MediaImageChunked)) && !ok {
+		return nil, errors.New("localipc: missing chunked media upload host")
 	}
 	if _, ok := host.(mediaReadHost); slices.Contains(capabilities, MediaRead) && !ok {
 		return nil, errors.New("localipc: media_read requires a media reader")
@@ -329,6 +339,7 @@ func NewServer(instanceID string, capabilities []string, host Host) (*Server, er
 	preset, _ := host.(presetModelsDiscoverHost)
 	refresh, _ := host.(modelMetadataRefreshHost)
 	checkCLI, _ := host.(officialCLICheckHost)
+	cliManage, _ := host.(officialManagementHost)
 	checkSetup, _ := host.(officialSetupCheckHost)
 	officialModels, _ := host.(officialModelsDiscoverHost)
 	acpInspector, _ := host.(acpInspectHost)
@@ -337,6 +348,7 @@ func NewServer(instanceID string, capabilities []string, host Host) (*Server, er
 		slices.Contains(capabilities, PresetModelsDiscover) && preset == nil ||
 		slices.Contains(capabilities, ModelMetadataRefresh) && refresh == nil ||
 		slices.Contains(capabilities, OfficialCLICheck) && checkCLI == nil ||
+		slices.ContainsFunc(capabilities, func(m string) bool { return m != OfficialQuotaRead && managementInspection(m) }) && cliManage == nil ||
 		slices.Contains(capabilities, OfficialSetupCheck) && checkSetup == nil ||
 		slices.Contains(capabilities, OfficialModelsDiscover) && officialModels == nil ||
 		slices.Contains(capabilities, ACPInspect) && acpInspector == nil {
@@ -356,7 +368,7 @@ func NewServer(instanceID string, capabilities []string, host Host) (*Server, er
 		instanceID: instanceID, capabilities: capabilities, host: host, rules: rules, interactions: interactions,
 		handoffs: handoffs, latestRoot: latestRoot, rootView: rootView, listRoots: listRoots, rootHistory: rootHistory, now: time.Now,
 		catalog: catalog, manage: manage, probe: probe, discover: discover, preset: preset, refresh: refresh, checkCLI: checkCLI,
-		checkSetup: checkSetup, cliModels: officialModels, acpInspector: acpInspector, logs: logs, index: index, taskHistory: taskHistory, writes: make(map[string]*receipt),
+		cliManage: cliManage, checkSetup: checkSetup, cliModels: officialModels, acpInspector: acpInspector, logs: logs, index: index, taskHistory: taskHistory, writes: make(map[string]*receipt),
 	}, nil
 }
 
@@ -447,6 +459,7 @@ func (s *Server) serve(conn net.Conn, logsOnly bool) error {
 		rootHistory: ack.supportsRootHistory(), catalog: ack.supportsConfig(ConfigCatalog), manage: ack.supportsConfig(ConfigManage),
 		profileCandidates: ack.SupportsProfileModelCandidates(),
 		videoInput:        ack.SupportsVideoInput(),
+		imageChunked:      ack.SupportsImageChunked(),
 		mediaOutput:       ack.SupportsMediaOutput(),
 		allowRecall:       ack.SupportsSharedContext(),
 		previewBusy:       make(chan struct{}, maxControlReplies),
@@ -480,7 +493,7 @@ func (s *Server) handshake(wire frameConn, logsOnly bool) (HelloAck, error) {
 				name == TurnDeadline && ack.Minor < 3 || name == HumanInteractions && ack.Minor < 4 ||
 				name == TurnHandoff && ack.Minor < 5 || name == LatestRoot && ack.Minor < 6 ||
 				(name == TurnSteering || name == TurnEffort || name == RootView || name == ListRoots || name == RootHistory || name == ConfigCatalog || name == ConfigManage || name == ModelRules ||
-					inspectionMethod(name) || executionIndexMethod(name) || name == DiagnosticsLogs || name == TaskCancel || name == WorkspaceIndex || name == SessionAgentStatus || name == WorkspaceDiff || name == ModelFallbackNotice ||
+					inspectionMethod(name) || executionIndexMethod(name) || name == DiagnosticsLogs || name == TaskCancel || name == WorkspaceIndex || name == SessionAgentStatus || workspaceGitMethod(name) || name == ModelFallbackNotice ||
 					name == TaskHistory || name == SessionManage || name == AgentProfilesRead || name == AgentProfilesManage ||
 					name == AgentProfilesUse || name == ProfileModelCandidates || name == WorkflowsRead || name == WorkflowsManage || name == WorkflowsUse ||
 					name == WorkflowsRun || name == WorkflowsControl || name == WorkflowsView || name == WorkflowModelSelection || name == OfficialLocalAuth || name == ACPLocalCommand || mediaCapabilityName(name)) && ack.Minor < 7
@@ -547,6 +560,7 @@ type serverConn struct {
 	catalog           bool
 	manage            bool
 	videoInput        bool
+	imageChunked      bool
 	mediaOutput       bool
 	allowRecall       bool
 	profileCandidates bool
@@ -641,7 +655,7 @@ func (c *serverConn) dispatch(ctx context.Context, req Request) error {
 		profiles != "" && !slices.Contains(c.capabilities, profiles) ||
 		workflows != "" && !slices.Contains(c.capabilities, workflows) ||
 		media != "" && !slices.Contains(c.capabilities, media) ||
-		media == MediaVideoInput && !c.videoInput ||
+		chunkedUpload(req.Method) && !c.videoInput && !c.imageChunked ||
 		hasAttachments(turn.fields) && !slices.Contains(c.capabilities, MediaAttachments) ||
 		req.Method == WorkflowStart && !slices.Contains(c.capabilities, WorkflowsRun) ||
 		workflowViewMethod(req.Method) && !slices.Contains(c.capabilities, WorkflowsView) ||
@@ -652,7 +666,7 @@ func (c *serverConn) dispatch(ctx context.Context, req Request) error {
 		req.Method == CancelTask && !slices.Contains(c.capabilities, TaskCancel) ||
 		sessionManageMethod(req.Method) && !slices.Contains(c.capabilities, SessionManage) ||
 		taskHistoryMethod(req.Method) && !slices.Contains(c.capabilities, TaskHistory) ||
-		req.Method == WorkspaceDiff && !slices.Contains(c.capabilities, WorkspaceDiff) ||
+		workspaceGitMethod(req.Method) && !slices.Contains(c.capabilities, req.Method) ||
 		workspaceIndexMethod(req.Method) && !slices.Contains(c.capabilities, WorkspaceIndex) {
 		c.reply(errorReply(req.RequestID, "unsupported_command"))
 		return nil
@@ -700,6 +714,10 @@ func (c *serverConn) dispatch(ctx context.Context, req Request) error {
 		params, err := decodeMediaParams(req.Method, req.Params.(json.RawMessage))
 		if err != nil {
 			return err
+		}
+		if chunkedUpload(req.Method) && !params.(interface{ mediaReply() mediaReply }).mediaReply().uploadAllowed(c.imageChunked, c.videoInput) {
+			c.reply(errorReply(req.RequestID, "unsupported_command"))
+			return nil
 		}
 		switch p := params.(type) {
 		case MediaReadParams:
@@ -774,8 +792,8 @@ func (c *serverConn) dispatch(ctx context.Context, req Request) error {
 	if executionIndexMethod(req.Method) {
 		return c.dispatchExecutionIndex(ctx, req)
 	}
-	if req.Method == WorkspaceDiff {
-		return c.dispatchWorkspaceDiff(ctx, req)
+	if workspaceGitMethod(req.Method) {
+		return c.dispatchWorkspaceGit(ctx, req)
 	}
 	if steeringMethod(req.Method) {
 		return c.dispatchSteering(ctx, req)
@@ -1467,7 +1485,7 @@ func NewClient(conn net.Conn, hello Hello) (_ *Client, err error) {
 		// An older peer may echo the name as an opaque capability.
 		if f.Minor < 7 {
 			f.Capabilities = slices.DeleteFunc(f.Capabilities, func(name string) bool {
-				return name == SharedContext || name == TurnSteering || name == TurnEffort || inspectionMethod(name) || executionIndexMethod(name) || name == ModelRules || name == DiagnosticsLogs || name == TaskCancel || name == WorkspaceIndex || name == SessionAgentStatus || name == WorkspaceDiff || name == TaskHistory || name == SessionManage ||
+				return name == SharedContext || name == TurnSteering || name == TurnEffort || inspectionMethod(name) || executionIndexMethod(name) || name == ModelRules || name == DiagnosticsLogs || name == TaskCancel || name == WorkspaceIndex || name == SessionAgentStatus || workspaceGitMethod(name) || name == TaskHistory || name == SessionManage ||
 					name == AgentProfilesRead || name == AgentProfilesManage || name == AgentProfilesUse || name == ProfileModelCandidates ||
 					name == WorkflowsRead || name == WorkflowsManage || name == WorkflowsUse || name == WorkflowsRun || name == WorkflowsControl || name == WorkflowsView ||
 					name == WorkflowModelSelection || name == OfficialLocalAuth || name == ACPLocalCommand || name == ModelFallbackNotice || mediaCapabilityName(name)
@@ -1506,7 +1524,7 @@ func (c *Client) Send(id, method string, params any) error {
 		profiles != "" && (c.ack.Minor < 7 || !slices.Contains(c.ack.Capabilities, profiles)) ||
 		workflows != "" && (c.ack.Minor < 7 || !slices.Contains(c.ack.Capabilities, workflows)) ||
 		media != "" && !slices.Contains(c.ack.Capabilities, media) ||
-		media == MediaVideoInput && !c.ack.SupportsVideoInput() ||
+		chunkedUpload(method) && !c.ack.SupportsVideoInput() && !c.ack.SupportsImageChunked() ||
 		method == WorkflowStart && (c.ack.Minor < 7 || !slices.Contains(c.ack.Capabilities, WorkflowsRun)) ||
 		workflowViewMethod(method) && (c.ack.Minor < 7 || !slices.Contains(c.ack.Capabilities, WorkflowsView)) ||
 		workflowControlMethod(method) && (c.ack.Minor < 7 || !slices.Contains(c.ack.Capabilities, WorkflowsControl)) ||
@@ -1514,7 +1532,7 @@ func (c *Client) Send(id, method string, params any) error {
 		method == CancelTask && (c.ack.Minor < 7 || !slices.Contains(c.ack.Capabilities, TaskCancel)) ||
 		sessionManageMethod(method) && (c.ack.Minor < 7 || !slices.Contains(c.ack.Capabilities, SessionManage)) ||
 		taskHistoryMethod(method) && !c.ack.supportsTaskHistory() ||
-		method == WorkspaceDiff && (c.ack.Minor < 7 || !slices.Contains(c.ack.Capabilities, WorkspaceDiff)) ||
+		workspaceGitMethod(method) && (c.ack.Minor < 7 || !slices.Contains(c.ack.Capabilities, method)) ||
 		workspaceIndexMethod(method) && (c.ack.Minor < 7 || !slices.Contains(c.ack.Capabilities, WorkspaceIndex)) {
 		return Error{RequestID: id, Code: "unsupported_command"}
 	}
@@ -1683,7 +1701,7 @@ func (c *Client) Send(id, method string, params any) error {
 			}
 			if p.hasSelection() && !c.ack.supportsTurnSelection() || p.TimeoutMS != nil && !c.ack.supportsTurnDeadline() ||
 				p.Handoff != nil && (!c.ack.supportsTurnHandoff() || !c.ack.supportsTurnSelection()) || p.ProfileRef != nil && !c.ack.supportsProfileUse() ||
-				p.Attachments != nil && !attachments {
+				p.HasAttachments() && !attachments {
 				return Error{RequestID: id, Code: "unsupported_command"}
 			}
 			if p.ProfileRef != nil {
@@ -1697,6 +1715,9 @@ func (c *Client) Send(id, method string, params any) error {
 	frame, err := encodeFrame(Request{InstanceID: c.ack.InstanceID, RequestID: id, Method: method, Params: params}, sendParams)
 	if err != nil {
 		return err
+	}
+	if chunkedUpload(method) && !params.(interface{ mediaReply() mediaReply }).mediaReply().uploadAllowed(c.ack.SupportsImageChunked(), c.ack.SupportsVideoInput()) {
+		return Error{RequestID: id, Code: "unsupported_command"}
 	}
 	if p, ok := params.(interface{ ruleProfile() bool }); ok && p.ruleProfile() && !allowsRuleProfile(c.ack.Capabilities) {
 		return Error{RequestID: id, Code: "unsupported_command"}
@@ -1718,6 +1739,10 @@ func (c *Client) Send(id, method string, params any) error {
 		c.privateRequests.Store(id, params.(interface{ mediaReply() mediaReply }).mediaReply())
 	} else if method == WorkspaceDiff {
 		c.privateRequests.Store(id, params.(interface{ diffReply() workspaceDiffReply }).diffReply())
+	} else if method == WorkspaceGitSummary {
+		c.privateRequests.Store(id, workspaceGitSummaryReply{})
+	} else if method == OfficialQuotaRead {
+		c.privateRequests.Store(id, params)
 	} else if executionIndexMethod(method) {
 		c.privateRequests.Store(id, params.(interface{ indexReply() executionIndexReply }).indexReply())
 	} else if steeringMethod(method) {
@@ -1776,6 +1801,13 @@ func (c *Client) ListSessions(id string, params ListSessionsParams) error {
 	return c.Send(id, ListSessions, params)
 }
 
+func (c *Client) ModelUsage(id string, params ModelUsageParams) error {
+	return c.Send(id, ModelUsage, params)
+}
+func (c *Client) OfficialQuotaRead(id string, params OfficialQuotaReadParams) error {
+	return c.Send(id, OfficialQuotaRead, params)
+}
+
 func (c *Client) ProfileUsage(id string, params ProfileUsageParams) error {
 	return c.Send(id, ProfileUsage, params)
 }
@@ -1786,6 +1818,10 @@ func (c *Client) ListWorkflowRuns(id string, params ListWorkflowRunsParams) erro
 
 func (c *Client) WorkspaceDiff(id string, params WorkspaceDiffParams) error {
 	return c.Send(id, WorkspaceDiff, params)
+}
+
+func (c *Client) WorkspaceGitSummary(id string, params WorkspaceGitSummaryParams) error {
+	return c.Send(id, WorkspaceGitSummary, params)
 }
 
 // RootHistory sends a read-only page query. Read returns its result or error.
@@ -1886,10 +1922,10 @@ func (c *Client) Read() (Frame, error) {
 				}
 			}
 			switch value := f.Value.(type) {
-			case ConfigGetResult, ModelRuleGetResult, ModelRulePreviewResult, ModelRuleSaveResult,
+			case OfficialQuotaReadResult, ConfigGetResult, ModelRuleGetResult, ModelRulePreviewResult, ModelRuleSaveResult,
 				ProfileGetResult, ProfilePreflightResult, WorkflowsListResult, WorkflowGetResult, WorkflowWriteResult, WorkflowPreflightResult,
-				WorkflowViewResult, WorkflowSubscribeResult, UsagePage, WorkflowRunsPage, MediaUploadResult, MediaUploadBeginResult, MediaUploadChunkResult,
-				MediaUploadCommitResult, MediaStatResult, MediaReadResult, MediaExportResult, WorkspaceDiffResult, TaskHistoryResult, ReadSharedContextResult, SteerTurnResult, TurnSteersResult:
+				WorkflowViewResult, WorkflowSubscribeResult, UsagePage, ModelUsagePage, WorkflowRunsPage, MediaUploadResult, MediaUploadBeginResult, MediaUploadChunkResult,
+				MediaUploadCommitResult, MediaStatResult, MediaReadResult, MediaExportResult, WorkspaceDiffResult, WorkspaceGitSummaryResult, TaskHistoryResult, ReadSharedContextResult, SteerTurnResult, TurnSteersResult:
 				// Private replies belong to their outstanding requests.
 				return Error{RequestID: f.RequestID, Code: "protocol_error"}, nil
 			case HistoryInputReadResult:
@@ -1961,7 +1997,7 @@ func (c *Client) Read() (Frame, error) {
 				}
 			} else if _, ok := method.(executionIndexReply); ok || method == ListSessions {
 				f = SafeIndexError(f)
-			} else if _, ok := method.(workspaceDiffReply); ok {
+			} else if _, ok := method.(workspaceDiffReply); ok || method == (workspaceGitSummaryReply{}) {
 				if frameBytes+maxRequestID-len(f.RequestID) > MaxPayloadBytes {
 					return Error{RequestID: f.RequestID, Code: "protocol_error"}, nil
 				}

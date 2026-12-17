@@ -9,6 +9,7 @@ import (
 	"unicode"
 
 	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
+	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
 // InspectionSource identifies the saved instance used for this observation.
@@ -31,9 +32,10 @@ type ProviderProbeReport struct {
 }
 
 type ProbeObservation struct {
-	State     string  `json:"state"`
-	Reason    string  `json:"reason,omitempty"`
-	CheckedAt *string `json:"checked_at"`
+	Failure   *providerapi.Failure `json:"failure,omitempty"`
+	State     string               `json:"state"`
+	Reason    string               `json:"reason,omitempty"`
+	CheckedAt *string              `json:"checked_at"`
 }
 
 type ProviderModelsDiscoverResult struct {
@@ -41,6 +43,7 @@ type ProviderModelsDiscoverResult struct {
 }
 
 type ProviderModelsDiscoverReport struct {
+	Failure *providerapi.Failure `json:"failure,omitempty"`
 	InspectionSource
 	State  string   `json:"state"`
 	IDs    []string `json:"ids"`
@@ -52,11 +55,12 @@ type PresetModelsDiscoverResult struct {
 }
 
 type PresetModelsDiscoverReport struct {
-	PresetID  string   `json:"preset_id"`
-	CheckedAt string   `json:"checked_at"`
-	State     string   `json:"state"`
-	IDs       []string `json:"ids"`
-	Reason    string   `json:"reason,omitempty"`
+	Failure   *providerapi.Failure `json:"failure,omitempty"`
+	PresetID  string               `json:"preset_id"`
+	CheckedAt string               `json:"checked_at"`
+	State     string               `json:"state"`
+	IDs       []string             `json:"ids"`
+	Reason    string               `json:"reason,omitempty"`
 }
 
 // Matches checks the request-specific constraints that a frame alone cannot establish.
@@ -83,6 +87,7 @@ type OfficialCLICheckResult struct {
 }
 
 type OfficialCLICheckReport struct {
+	Failure *providerapi.Failure `json:"failure,omitempty"`
 	InspectionSource
 	Product         string      `json:"product"`
 	Local           LocalCLI    `json:"local"`
@@ -97,11 +102,12 @@ type OfficialSetupCheckResult struct {
 }
 
 type OfficialSetupCheckReport struct {
-	Product         string   `json:"product"`
-	CheckedAt       string   `json:"checked_at"`
-	Local           LocalCLI `json:"local"`
-	VerifiedVersion string   `json:"verified_version"`
-	Policy          string   `json:"policy"`
+	Failure         *providerapi.Failure `json:"failure,omitempty"`
+	Product         string               `json:"product"`
+	CheckedAt       string               `json:"checked_at"`
+	Local           LocalCLI             `json:"local"`
+	VerifiedVersion string               `json:"verified_version"`
+	Policy          string               `json:"policy"`
 }
 
 type LocalCLI struct {
@@ -132,6 +138,9 @@ func decodeInspectionResult(value object, method string) (any, error) {
 	if o.take("checked_at", &source.CheckedAt) != nil || !validTimestamp(source.CheckedAt) {
 		return nil, errInspectionResult
 	}
+	if managementInspection(method) {
+		return decodeManagementReport(o, method, source.CheckedAt)
+	}
 	if method == ModelMetadataRefresh {
 		r := ModelMetadataRefreshReport{CheckedAt: source.CheckedAt}
 		if o.decode(map[string]any{"model_count": &r.ModelCount, "cache": &r.Cache, "effective_for": &r.EffectiveFor},
@@ -150,7 +159,7 @@ func decodeInspectionResult(value object, method string) (any, error) {
 		if o.take("preset_id", &r.PresetID) != nil {
 			return nil, errInspectionResult
 		}
-		if _, ok := providerconfig.ModelListPreset(r.PresetID); !ok || !decodeDiscovery(o, &r.State, &r.IDs, &r.Reason) {
+		if _, ok := providerconfig.ModelListPreset(r.PresetID); !ok || !decodeDiscovery(o, &r.State, &r.IDs, &r.Reason, &r.Failure) {
 			return nil, errInspectionResult
 		}
 		return PresetModelsDiscoverResult{r}, nil
@@ -162,7 +171,7 @@ func decodeInspectionResult(value object, method string) (any, error) {
 		r := OfficialSetupCheckReport{CheckedAt: source.CheckedAt}
 		if o.decode(map[string]any{
 			"product": &r.Product, "local": &r.Local, "verified_version": &r.VerifiedVersion, "policy": &r.Policy,
-		}, nil) != nil || !r.valid() {
+		}, map[string]any{"failure": &r.Failure}) != nil || !r.valid() {
 			return nil, errInspectionResult
 		}
 		return OfficialSetupCheckResult{r}, nil
@@ -180,7 +189,7 @@ func decodeInspectionResult(value object, method string) (any, error) {
 		return ProviderProbeResult{r}, nil
 	case ProviderModelsDiscover:
 		r := ProviderModelsDiscoverReport{InspectionSource: source}
-		if !decodeDiscovery(o, &r.State, &r.IDs, &r.Reason) {
+		if !decodeDiscovery(o, &r.State, &r.IDs, &r.Reason, &r.Failure) {
 			return nil, errInspectionResult
 		}
 		return ProviderModelsDiscoverResult{r}, nil
@@ -189,7 +198,7 @@ func decodeInspectionResult(value object, method string) (any, error) {
 		if !takeNullable(o, "update_available", &r.UpdateAvailable) || o.decode(map[string]any{
 			"product": &r.Product, "local": &r.Local, "verified_version": &r.VerifiedVersion,
 			"compatibility": &r.Compatibility, "upstream": &r.Upstream,
-		}, nil) != nil || !slices.Contains([]string{"verified", "unverified", "unknown"}, r.Compatibility) ||
+		}, map[string]any{"failure": &r.Failure}) != nil || r.Failure != nil && r.Local.State == "detected" && r.Compatibility != "unverified" && r.Upstream.Reason == "" || !slices.Contains([]string{"verified", "unverified", "unknown"}, r.Compatibility) ||
 			!validCLIProduct(r) || (r.UpdateAvailable != nil) != (r.Local.Version != "" && r.Upstream.Version != "") {
 			return nil, errInspectionResult
 		}
@@ -222,7 +231,7 @@ func inspectionReason(code string) bool {
 func (r *ProbeObservation) UnmarshalJSON(raw []byte) error {
 	o, err := parseObject(raw)
 	if err != nil || !takeObservationTime(o, &r.CheckedAt) ||
-		o.decode(map[string]any{"state": &r.State}, map[string]any{"reason": &r.Reason}) != nil ||
+		o.decode(map[string]any{"state": &r.State}, map[string]any{"reason": &r.Reason, "failure": &r.Failure}) != nil || r.Failure != nil && (r.State == "ok" || r.State == "unsupported" || r.Reason == "") ||
 		!slices.Contains([]string{"ok", "failed", "unknown", "unsupported"}, r.State) ||
 		(r.State == "ok" || r.State == "failed") && r.CheckedAt == nil ||
 		o["reason"] != nil && !inspectionReason(r.Reason) {
@@ -247,8 +256,9 @@ func (r PresetModelsDiscoverReport) MarshalJSON() ([]byte, error) {
 	return json.Marshal(report(r))
 }
 
-func decodeDiscovery(o object, state *string, ids *[]string, reason *string) bool {
-	return o.decode(map[string]any{"state": state, "ids": ids}, map[string]any{"reason": reason}) == nil &&
+func decodeDiscovery(o object, state *string, ids *[]string, reason *string, failure **providerapi.Failure) bool {
+	return o.decode(map[string]any{"state": state, "ids": ids}, map[string]any{"reason": reason, "failure": failure}) == nil &&
+		(*failure == nil || *state == "unsupported" && slices.Contains([]int{404, 405, 501}, (*failure).HTTPStatus)) &&
 		slices.Contains([]string{"complete", "truncated", "unsupported"}, *state) &&
 		(*state != "unsupported" || len(*ids) == 0) && validModelIDs(*ids) &&
 		(o["reason"] == nil || inspectionReason(*reason))
@@ -299,7 +309,7 @@ func validCLIProduct(r OfficialCLICheckReport) bool {
 }
 
 func (r OfficialSetupCheckReport) valid() bool {
-	if !ValidOfficialSetupProduct(r.Product) || !cliVersion.MatchString(r.VerifiedVersion) {
+	if r.Failure != nil && r.Policy == "compatible" || !ValidOfficialSetupProduct(r.Product) || !cliVersion.MatchString(r.VerifiedVersion) {
 		return false
 	}
 	// Only a verified native binary can have a policy observation.

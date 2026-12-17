@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
@@ -29,16 +30,14 @@ func mediaCapability(method string) string {
 	switch method {
 	case MediaRead, MediaExport:
 		return method
-	case MediaUpload, MediaStat:
+	case MediaUpload, MediaStat, MediaUploadBegin, MediaUploadChunk, MediaUploadCommit:
 		return MediaAttachments
-	case MediaUploadBegin, MediaUploadChunk, MediaUploadCommit:
-		return MediaVideoInput
 	}
 	return ""
 }
 
 func mediaCapabilityName(name string) bool {
-	return name == MediaAttachments || name == MediaVideoInput || name == MediaOutput || name == MediaRead || name == MediaExport
+	return name == MediaAttachments || name == MediaImageChunked || name == MediaVideoInput || name == MediaOutput || name == MediaRead || name == MediaExport
 }
 
 func hasAttachments(fields object) bool {
@@ -111,8 +110,8 @@ func decodeMediaParams(method string, raw json.RawMessage) (any, error) {
 	if method == MediaRead || method == MediaExport {
 		return decodeBoundMediaParams(method, workspace, treeID, o)
 	}
-	if mediaCapability(method) == MediaVideoInput {
-		return decodeVideoUploadParams(method, workspace, treeID, o)
+	if chunkedUpload(method) {
+		return decodeChunkedUploadParams(method, workspace, treeID, o)
 	}
 	if method == MediaStat {
 		p := MediaStatParams{Workspace: workspace, TreeID: treeID}
@@ -145,20 +144,82 @@ func decodeMediaData(data json.RawMessage, limit int) ([]byte, error) {
 	return decoded, nil
 }
 
-// Stop at the first extra element. Decoding directly into a fixed array
-// would silently discard it.
-func decodeAttachments(raw json.RawMessage) (*[1]MediaAttachment, error) {
+// Freeze the whole ordered list for retries. Nil clears it, an explicit
+// empty list is invalid. A caller must not supply both representations.
+func (p *StartTurnParams) SetAttachments(items []MediaAttachment) error {
+	if items != nil && (len(items) == 0 || len(items) > providerapi.MaxImagesPerTurn) {
+		return errMediaParams
+	}
+	seen := make(map[string]bool, len(items))
+	for _, a := range items {
+		if !hexIDPattern.MatchString(a.MediaID) || seen[a.MediaID] {
+			return errMediaParams
+		}
+		seen[a.MediaID] = true
+	}
+	p.Attachments, p.attachments = nil, nil
+	switch len(items) {
+	case 0:
+	case 1:
+		p.Attachments = &[1]MediaAttachment{items[0]}
+	default:
+		p.attachments = new(slices.Clone(items))
+	}
+	return nil
+}
+
+func (p StartTurnParams) ValidateAttachments() error {
+	if p.Attachments != nil && (p.attachments != nil || !hexIDPattern.MatchString(p.Attachments[0].MediaID)) {
+		return errMediaParams
+	}
+	return nil
+}
+
+func (p StartTurnParams) HasAttachments() bool {
+	return p.Attachments != nil || p.attachments != nil
+}
+
+func (p StartTurnParams) AttachmentList() []MediaAttachment {
+	if p.attachments != nil {
+		return slices.Clone(*p.attachments)
+	}
+	if p.Attachments != nil {
+		return []MediaAttachment{p.Attachments[0]}
+	}
+	return nil
+}
+
+func (p StartTurnParams) MarshalJSON() ([]byte, error) {
+	if p.ValidateAttachments() != nil {
+		return nil, errMediaParams
+	}
+	type fields StartTurnParams
+	return json.Marshal(struct {
+		fields
+		Attachments []MediaAttachment `json:"attachments,omitempty"`
+	}{fields(p), p.AttachmentList()})
+}
+
+// Stop at the first extra element. Each object has exactly one opaque ID.
+func decodeAttachments(raw json.RawMessage) ([]MediaAttachment, error) {
 	d := json.NewDecoder(bytes.NewReader(raw))
-	var item json.RawMessage
-	if token, err := d.Token(); err != nil || token != json.Delim('[') || d.Decode(&item) != nil || d.More() {
+	if token, err := d.Token(); err != nil || token != json.Delim('[') {
 		return nil, errMediaParams
 	}
-	var a MediaAttachment
-	o, err := parseObject(item)
-	if err != nil || o.decode(map[string]any{"media_id": &a.MediaID}, nil) != nil || !hexIDPattern.MatchString(a.MediaID) {
-		return nil, errMediaParams
+	items := []MediaAttachment{}
+	for d.More() {
+		var item json.RawMessage
+		if len(items) == providerapi.MaxImagesPerTurn || d.Decode(&item) != nil {
+			return nil, errMediaParams
+		}
+		var a MediaAttachment
+		o, err := parseObject(item)
+		if err != nil || o.decode(map[string]any{"media_id": &a.MediaID}, nil) != nil {
+			return nil, errMediaParams
+		}
+		items = append(items, a)
 	}
-	return &[1]MediaAttachment{a}, nil
+	return items, nil
 }
 
 func decodeMediaResult(o object, frameBytes int) (any, error) {
@@ -179,15 +240,24 @@ func decodeMediaResult(o object, frameBytes int) (any, error) {
 			v.DurationMS <= 0 || v.DurationMS > providerapi.MaxVideoDurationMS {
 			return nil, errMediaResult
 		}
-	} else if v.Bytes > providerapi.MaxImageBytes || v.MIME != "image/png" && v.MIME != "image/jpeg" && v.MIME != "image/webp" {
+	} else if v.Bytes > providerapi.MaxInputImageBytes || !providerapi.IsImageMIME(v.MIME) {
 		return nil, errMediaResult
+	}
+	if o["upload_id"] != nil {
+		if videoMIME(v.MIME) || o.take("upload_id", &v.UploadID) != nil || len(o) != 0 ||
+			!hexIDPattern.MatchString(v.UploadID) || v.UploadID == v.MediaID {
+			return nil, errMediaResult
+		}
 	}
 	if len(o) == 0 {
 		if frameBytes > maxReceiptBytes {
 			return nil, ErrFrameSize
 		}
-		if v.DurationMS != 0 {
+		if v.DurationMS != 0 || v.UploadID != "" {
 			return v, nil
+		}
+		if v.Bytes > providerapi.MaxImageBytes {
+			return nil, errMediaResult
 		}
 		return MediaUploadResult{MediaID: v.MediaID, MIME: v.MIME, Bytes: v.Bytes, SHA256: v.SHA256}, nil
 	}
@@ -229,7 +299,9 @@ func (want mediaReply) matches(value any) bool {
 	case MediaUploadChunkResult:
 		return want.method == MediaUploadChunk && v.NextOffset == want.offset+want.length
 	case MediaUploadCommitResult:
-		return want.method == MediaUploadCommit && v.MediaID != want.mediaID
+		return want.method == MediaUploadCommit && v.MediaID != want.mediaID &&
+			(want.mime == "" && videoMIME(v.MIME) && v.UploadID == "" ||
+				want.mime != "" && v.MIME == want.mime && v.UploadID == want.mediaID)
 	case MediaUploadResult:
 		return want.method == MediaUpload && v.Bytes == want.size && v.MIME == want.mime && v.SHA256 == want.digest
 	case MediaStatResult:

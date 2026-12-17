@@ -23,6 +23,11 @@ func (c *Client) ListSessions(ctx context.Context, p localipc.ListSessionsParams
 	return result, workspaceIndexError(err)
 }
 
+func (c *Client) ModelUsage(ctx context.Context, p localipc.ModelUsageParams) (localipc.ModelUsagePage, error) {
+	result, _, err := query[localipc.ModelUsagePage](ctx, c, localipc.ModelUsage, p)
+	return result, workspaceIndexError(err)
+}
+
 func (c *Client) ProfileUsage(ctx context.Context, p localipc.ProfileUsageParams) (localipc.UsagePage, error) {
 	result, _, err := query[localipc.UsagePage](ctx, c, localipc.ProfileUsage, p)
 	return result, workspaceIndexError(err)

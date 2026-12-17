@@ -141,9 +141,7 @@ func TestMediaOutputStartReceipts(t *testing.T) {
 		p.Workspace, p.Input = "/w", id
 		for _, client := range []*Client{first, second} {
 			sendClient(t, client, id, methodStartTurn, p)
-			if got := mustClientRead(t, client); got != (Error{RequestID: id, Code: "rules_error"}) {
-				t.Fatalf("unsafe %s receipt: %#v", id, got)
-			}
+			mustHostError(t, mustClientRead(t, client), id, "rules_error")
 		}
 		for _, other := range []*Client{weak, expanded} {
 			sendClient(t, other, id, methodStartTurn, p)

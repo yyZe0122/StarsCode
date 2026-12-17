@@ -168,9 +168,7 @@ func TestWorkflowStartRetainsOnlyCodes(t *testing.T) {
 		for range 2 {
 			c, peer := inspectionClient(t, s, WorkflowsRun, TurnRules)
 			sendClient(t, c, "same", WorkflowStart, workflowStartTarget())
-			if got := readPeer(t, peer); got != (Error{RequestID: "same", Code: tc.code}) {
-				t.Fatalf("unsafe start failure: %#v", got)
-			}
+			mustHostError(t, readPeer(t, peer), "same", tc.code)
 		}
 		if r := s.writes["same"]; h.calls.Load() != 1 || len(r.bytes) > maxReceiptBytes || r.detailedBytes != nil {
 			t.Fatal("repeated start or unsafe retained receipt")

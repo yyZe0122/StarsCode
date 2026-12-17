@@ -6,6 +6,7 @@ import (
 	"slices"
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
+	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
 type TaskHistoryResult struct {
@@ -26,20 +27,21 @@ type TaskHistoryPage struct {
 // AdmissionSeq always identifies the invocation of the page's task. On
 // child.admitted, Child identifies the direct child in the same RunID.
 type TaskHistoryRecord struct {
-	SteerID      string           `json:"steer_id,omitempty"`
-	Steered      bool             `json:"steered,omitempty"`
-	Seq          int64            `json:"seq,string"`
-	At           string           `json:"at"`
-	RunID        string           `json:"run_id"`
-	AdmissionSeq int64            `json:"admission_seq,string"`
-	Type         string           `json:"type"`
-	Candidate    *CandidateNotice `json:"candidate,omitempty"`
-	Input        *HistoryInput    `json:"input,omitempty"`
-	Child        *LineageEntry    `json:"child,omitempty"`
-	State        string           `json:"state,omitempty"`
-	Reason       string           `json:"reason,omitempty"`
-	Text         string           `json:"text,omitempty"`
-	Tool         string           `json:"tool,omitempty"`
+	Failure      *providerapi.Failure `json:"failure,omitempty"`
+	SteerID      string               `json:"steer_id,omitempty"`
+	Steered      bool                 `json:"steered,omitempty"`
+	Seq          int64                `json:"seq,string"`
+	At           string               `json:"at"`
+	RunID        string               `json:"run_id"`
+	AdmissionSeq int64                `json:"admission_seq,string"`
+	Type         string               `json:"type"`
+	Candidate    *CandidateNotice     `json:"candidate,omitempty"`
+	Input        *HistoryInput        `json:"input,omitempty"`
+	Child        *LineageEntry        `json:"child,omitempty"`
+	State        string               `json:"state,omitempty"`
+	Reason       string               `json:"reason,omitempty"`
+	Text         string               `json:"text,omitempty"`
+	Tool         string               `json:"tool,omitempty"`
 }
 
 var errTaskHistoryPage = errors.New("localipc: invalid task history page")
@@ -106,15 +108,15 @@ func (r *TaskHistoryRecord) UnmarshalJSON(raw []byte) error {
 	case "child.admitted":
 		required["child"] = &r.Child
 	case "run.finished", "task_end":
-		optional = map[string]any{"candidate": &r.Candidate}
+		optional = map[string]any{"candidate": &r.Candidate, "failure": &r.Failure}
 		required["state"] = &r.State
 	case "task.state":
 		required["state"] = &r.State
-		optional = map[string]any{"reason": &r.Reason}
+		optional = map[string]any{"reason": &r.Reason, "failure": &r.Failure}
 	case "task.cancel_requested":
 		required["reason"] = &r.Reason
 	}
-	if o.decode(required, optional) != nil || o["steered"] != nil && !r.Steered || r.Type == "task.state" && o["reason"] != nil &&
+	if o.decode(required, optional) != nil || r.Failure != nil && r.State != "failed" || o["steered"] != nil && !r.Steered || r.Type == "task.state" && o["reason"] != nil &&
 		(r.State != "failed" || !driver.ValidTaskStartReason(r.Reason)) {
 		return errTaskHistoryPage
 	}
@@ -154,6 +156,9 @@ func (p TaskHistoryPage) validate() error {
 }
 
 func (r TaskHistoryRecord) validateContent(p TaskHistoryPage) error {
+	if r.Failure != nil && (r.State != "failed" || !r.Failure.Valid() || r.Type != "run.finished" && r.Type != "task_end" && r.Type != "task.state") {
+		return errTaskHistoryPage
+	}
 	root := p.TaskID == p.TreeID
 	if !r.Candidate.valid(r.Type, r.Seq, r.State, !root) || r.Candidate != nil && r.Candidate.AdmissionSeq != r.AdmissionSeq {
 		return errTaskHistoryPage

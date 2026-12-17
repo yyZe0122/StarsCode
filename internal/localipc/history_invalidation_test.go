@@ -11,9 +11,7 @@ func TestHistoryInvalidationMissingBinding(t *testing.T) {
 	s := testServer(t, &sessionManageTestHost{}, SessionManage, RootHistory)
 	reader, peer := inspectionClient(t, s, RootHistory)
 	sendClient(t, reader, "plain", RootHistory, RootHistoryParams{Workspace: "/work", TreeID: testTree, HeadSeq: 1})
-	if got := readPeer(t, peer); got != (Error{RequestID: "plain", Code: "not_found"}) {
-		t.Fatalf("unbound reply on a server supporting deletion: %#v", got)
-	}
+	mustHostError(t, readPeer(t, peer), "plain", "not_found")
 	mustPing(t, reader)
 }
 

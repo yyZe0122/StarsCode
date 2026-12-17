@@ -271,7 +271,7 @@ func TestSessionManagePrivateReceipts(t *testing.T) {
 		}
 		s := testServer(t, h, SessionManage, TurnRules)
 		id := strings.Repeat("a", maxRequestID)
-		want := Error{RequestID: id, Code: tc.code}
+		want := hostError(id, tc.code)
 		for _, caps := range [][]string{{SessionManage}, {SessionManage, TurnRules}} {
 			c, peer := inspectionClient(t, s, caps...)
 			if tc.code == "delete_incomplete" {
@@ -279,9 +279,7 @@ func TestSessionManagePrivateReceipts(t *testing.T) {
 			} else {
 				sendClient(t, c, id, RenameRoot, rename)
 			}
-			if got := readPeer(t, peer); got != want {
-				t.Fatalf("incorrect or unsafe receipt: %#v", got)
-			}
+			mustHostError(t, readPeer(t, peer), want.RequestID, want.Code)
 		}
 		r := s.writes[id]
 		if h.calls.Load() != 1 || len(r.bytes) > 1024 || !bytes.Equal(r.bytes, mustEncode(t, want)) || r.detailedBytes != nil {

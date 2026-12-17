@@ -10,6 +10,8 @@ import (
 	"errors"
 	"regexp"
 	"time"
+
+	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
 type Level string
@@ -177,13 +179,14 @@ func NewProviderHasher() func(string) ProviderID {
 // Fields contains only host-confirmed identifiers and scalar measurements.
 // A nil measurement is absent, while a measured zero is preserved.
 type Fields struct {
-	DurationMS *int64     `json:"duration_ms,omitempty"`
-	TreeID     string     `json:"tree_id,omitempty"`
-	RunID      string     `json:"run_id,omitempty"`
-	TaskID     string     `json:"task_id,omitempty"`
-	ProviderID ProviderID `json:"provider_id,omitzero"`
-	InstanceID string     `json:"instance_id,omitempty"`
-	Attrs      Attrs      `json:"attrs,omitzero"`
+	Failure    *providerapi.Failure `json:"failure,omitempty"`
+	DurationMS *int64               `json:"duration_ms,omitempty"`
+	TreeID     string               `json:"tree_id,omitempty"`
+	RunID      string               `json:"run_id,omitempty"`
+	TaskID     string               `json:"task_id,omitempty"`
+	ProviderID ProviderID           `json:"provider_id,omitzero"`
+	InstanceID string               `json:"instance_id,omitempty"`
+	Attrs      Attrs                `json:"attrs,omitzero"`
 }
 
 type Attrs struct {
@@ -194,6 +197,16 @@ type Attrs struct {
 }
 
 func (f Fields) clone() Fields {
+	if f.Failure != nil {
+		v := *f.Failure
+		if v.RPCCode != nil {
+			v.RPCCode = new(*v.RPCCode)
+		}
+		if v.ExitCode != nil {
+			v.ExitCode = new(*v.ExitCode)
+		}
+		f.Failure = &v
+	}
 	if f.DurationMS != nil {
 		f.DurationMS = new(*f.DurationMS)
 	}
@@ -263,7 +276,7 @@ func NewRecord(level Level, op Operation, result Result, fields Fields) (Record,
 }
 
 func (b body) valid() bool {
-	return b.Level.Valid() && b.Component != "" && b.Component == b.Operation.Component() &&
+	return (b.Failure == nil || b.Failure.Valid() && b.Result != OK && b.Result != Cancelled) && b.Level.Valid() && b.Component != "" && b.Component == b.Operation.Component() &&
 		b.Operation.allows(b.Result) && (b.Result != UnknownProvider || b.ProviderID.digest == "") && b.Fields.valid()
 }
 

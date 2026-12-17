@@ -64,7 +64,7 @@ func workflowStartError(err error) error {
 		return CommandError("workflow_invalid")
 	case CommandError:
 		if e != "command_failed" {
-			return e
+			return scopedError(e, err)
 		}
 	}
 	return profileUseError(err)
@@ -73,7 +73,7 @@ func workflowStartError(err error) error {
 // SafeWorkflowStartError strips peer diagnostics from workflow and admission errors.
 func SafeWorkflowStartError(e Error) Error {
 	if code := workflowCode(CommandError(e.Code)); code != "command_failed" {
-		return Error{RequestID: e.RequestID, Code: string(code)}
+		return Error{Failure: e.Failure, RequestID: e.RequestID, Code: string(code)}
 	}
 	return SafeProfileUseError(e)
 }

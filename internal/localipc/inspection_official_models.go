@@ -10,6 +10,7 @@ import (
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
+	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
 const (
@@ -59,15 +60,16 @@ type OfficialModelsDiscoverResult struct {
 }
 
 type OfficialModelsDiscoverReport struct {
-	Product          string            `json:"product"`
-	CheckedAt        string            `json:"checked_at"`
-	ProviderID       string            `json:"provider_id,omitempty"`
-	ExpectedRevision string            `json:"expected_revision,omitempty"`
-	InstallationID   string            `json:"installation_id,omitempty"`
-	Programs         []OfficialProgram `json:"programs"`
-	Models           []OfficialModel   `json:"models"`
-	State            string            `json:"state"`
-	Login            string            `json:"login,omitempty"`
+	Failure          *providerapi.Failure `json:"failure,omitempty"`
+	Product          string               `json:"product"`
+	CheckedAt        string               `json:"checked_at"`
+	ProviderID       string               `json:"provider_id,omitempty"`
+	ExpectedRevision string               `json:"expected_revision,omitempty"`
+	InstallationID   string               `json:"installation_id,omitempty"`
+	Programs         []OfficialProgram    `json:"programs"`
+	Models           []OfficialModel      `json:"models"`
+	State            string               `json:"state"`
+	Login            string               `json:"login,omitempty"`
 }
 
 func (OfficialModelsDiscoverReport) String() string     { return "OfficialModelsDiscoverReport{redacted}" }
@@ -107,7 +109,7 @@ func decodeOfficialModelsReport(o object, at string) (any, error) {
 		"product": &r.Product, "programs": &r.Programs, "models": &r.Models, "state": &r.State,
 	}, map[string]any{
 		"provider_id": &r.ProviderID, "expected_revision": &r.ExpectedRevision,
-		"installation_id": &r.InstallationID, "login": &r.Login,
+		"installation_id": &r.InstallationID, "login": &r.Login, "failure": &r.Failure,
 	}) != nil || o["installation_id"] != nil && r.InstallationID == "" || o["login"] != nil && r.Login == "" ||
 		o["provider_id"] != nil && r.ProviderID == "" || o["expected_revision"] != nil && r.ExpectedRevision == "" || !r.Valid() {
 		return nil, errInspectionResult
@@ -180,6 +182,9 @@ func (m OfficialModel) valid(product string) bool {
 
 // Valid checks both host output before encoding and untrusted peer receipts.
 func (r OfficialModelsDiscoverReport) Valid() bool {
+	if r.Failure != nil && (!r.Failure.Valid() || r.State == "ok" || r.State == "empty") {
+		return false
+	}
 	if !validDiscoveryTarget(r.Product, r.ProviderID, r.ExpectedRevision) || !validTimestamp(r.CheckedAt) ||
 		r.InstallationID != "" && !officialDigest.MatchString(r.InstallationID) ||
 		!slices.Contains([]string{"", "chatgpt", "api_key", "none", "unknown"}, r.Login) ||

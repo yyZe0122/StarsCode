@@ -11,6 +11,7 @@ import (
 	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/promptlang"
 	"github.com/yyZe0122/starscode/v2/internal/workflow"
+	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
 const (
@@ -45,13 +46,14 @@ type Request struct {
 // For encoding, Result.Value accepts Empty, StatusResult, StartTurnResult,
 // SubscribeResult, TurnRulesResult, InteractionResult, PrepareHandoffResult,
 // TurnHandoffResult, SteerTurnResult, TurnSteersResult, LatestRootResult, RootViewResult, ListRootsResult,
-// ListWorkspacesResult, ListSessionsResult, UsagePage, WorkflowRunsPage, WorkspaceDiffResult, RootHistoryResult, TaskHistoryResult, HistoryInputReadResult,
+// ListWorkspacesResult, ListSessionsResult, UsagePage, WorkflowRunsPage, WorkspaceDiffResult, WorkspaceGitSummaryResult, RootHistoryResult, TaskHistoryResult, HistoryInputReadResult,
 // ConfigCatalogResult, ConfigGetResult, ConfigWriteResult, ProfilesListResult, ProfileGetResult, ProfileWriteResult,
 // ProfilePreflightResult, WorkflowsListResult, WorkflowGetResult, WorkflowWriteResult, WorkflowPreflightResult,
 // WorkflowViewResult, WorkflowSubscribeResult, MediaUploadResult, MediaUploadBeginResult,
 // MediaUploadChunkResult, MediaUploadCommitResult, MediaStatResult, MediaReadResult, MediaExportResult,
 // ProviderProbeResult, ProviderModelsDiscoverResult, PresetModelsDiscoverResult, ModelMetadataRefreshResult,
 // OfficialCLICheckResult, OfficialSetupCheckResult, OfficialModelsDiscoverResult, ACPInspectResult,
+// OfficialAccountReadResult, OfficialCLIUpdatePreviewResult, OfficialCLIUpdateApplyResult,
 // LogsQueryResult, LogsSubscribeResult or non-nil
 // pointers to these types.
 type Result struct {
@@ -60,6 +62,7 @@ type Result struct {
 }
 
 type Error struct {
+	Failure        *providerapi.Failure      `json:"failure,omitempty"`
 	RequestID      string                    `json:"request_id,omitempty"`
 	Code           string                    `json:"code"`
 	SupportedMajor *uint32                   `json:"supported_major,omitempty"`
@@ -113,7 +116,10 @@ type StartTurnParams struct {
 	TimeoutMS      *int                 `json:"timeout_ms,omitempty"`
 	Handoff        *HandoffConfirmation `json:"handoff,omitempty"`
 	ProfileRef     *driver.ProfileRef   `json:"profile_ref,omitempty"`
-	Attachments    *[1]MediaAttachment  `json:"attachments,omitempty"`
+	// Use SetAttachments for ordered input. Keep the single-item Go entry
+	// point for clients that freeze it by value on a receipt retry.
+	Attachments *[1]MediaAttachment `json:"-"`
+	attachments *[]MediaAttachment
 
 	VideoInput          bool `json:"-"` // Negotiated by the server.
 	MediaOutput         bool `json:"-"` // Negotiated by the server.
@@ -241,7 +247,7 @@ func decodeRequest(o object, mode requestParamsMode, frameBytes int) (Frame, err
 	envelope := map[string]any{"instance_id": &req.InstanceID, "request_id": &req.RequestID}
 	deferParams := mode == deferAllParams || mode == deferGatedParams &&
 		(sharedContextMethod(req.Method) || steeringMethod(req.Method) || req.Method == RootView || req.Method == ListRoots || req.Method == RootHistory || taskHistoryMethod(req.Method) || req.Method == CancelTask ||
-			sessionManageMethod(req.Method) || workspaceIndexMethod(req.Method) || executionIndexMethod(req.Method) || req.Method == WorkspaceDiff || configCapability(req.Method) != "" ||
+			sessionManageMethod(req.Method) || workspaceIndexMethod(req.Method) || executionIndexMethod(req.Method) || workspaceGitMethod(req.Method) || configCapability(req.Method) != "" ||
 			profileCapability(req.Method) != "" || req.Method == ProfilePreflight || workflowCapability(req.Method) != "" ||
 			req.Method == WorkflowStart || workflowViewMethod(req.Method) || workflowControlMethod(req.Method) ||
 			mediaCapability(req.Method) != "" || inspectionMethod(req.Method) || logs)
@@ -264,8 +270,8 @@ func decodeRequest(o object, mode requestParamsMode, frameBytes int) (Frame, err
 	if (req.Method == ProfilePreflight || workflowViewMethod(req.Method) || executionIndexMethod(req.Method)) && frameBytes > MaxPayloadBytes {
 		return nil, ErrFrameSize
 	}
-	if mediaCapability(req.Method) == MediaVideoInput && frameBytes > MaxPayloadBytes ||
-		req.Method == WorkspaceDiff && frameBytes+maxRequestID-len(req.RequestID) > MaxPayloadBytes {
+	if chunkedUpload(req.Method) && frameBytes > MaxPayloadBytes ||
+		workspaceGitMethod(req.Method) && frameBytes+maxRequestID-len(req.RequestID) > MaxPayloadBytes {
 		if !deferParams {
 			return nil, ErrFrameSize
 		}
@@ -423,6 +429,8 @@ func decodeParams(method string, o object, raw json.RawMessage) (any, error) {
 		return decodeListWorkspacesParams(o)
 	case ListSessions:
 		return decodeListSessionsParams(o)
+	case ModelUsage:
+		return decodeModelUsageParams(o)
 	case ProfileUsage:
 		return decodeProfileUsageParams(o)
 	case ListWorkflowRuns:
@@ -430,6 +438,8 @@ func decodeParams(method string, o object, raw json.RawMessage) (any, error) {
 		return ListWorkflowRunsParams(p), err
 	case WorkspaceDiff:
 		return decodeWorkspaceDiffParams(o)
+	case WorkspaceGitSummary:
+		return decodeWorkspaceGitSummaryParams(o)
 	case SteerTurn, WithdrawSteer, GetTurnSteers:
 		return decodeSteeringParams(method, o)
 	case RootHistory:
@@ -503,10 +513,9 @@ func decodeStartTurn(o object, payloadBytes int) (StartTurnParams, error) {
 		if o["handoff"] != nil {
 			return p, errMediaParams
 		}
-		var err error
-		p.Attachments, err = decodeAttachments(raw)
-		if err != nil {
-			return p, err
+		items, err := decodeAttachments(raw)
+		if err != nil || p.SetAttachments(items) != nil {
+			return p, errMediaParams
 		}
 		delete(o, "attachments")
 	}
@@ -632,7 +641,7 @@ func decodeResult(o object, frameBytes int) (Frame, error) {
 		result.Value, err = v, v.validate()
 	case len(value) == 0:
 		result.Value = Empty{}
-	case value["usage"] != nil || value["runs"] != nil:
+	case value["model_usage"] != nil || value["usage"] != nil || value["runs"] != nil:
 		if frameBytes > MaxPayloadBytes {
 			return nil, ErrFrameSize
 		}
@@ -671,6 +680,14 @@ func decodeResult(o object, frameBytes int) (Frame, error) {
 		result.Value, err = decodeInspectionResult(value, ModelMetadataRefresh)
 	case value[OfficialCLICheck] != nil:
 		result.Value, err = decodeInspectionResult(value, OfficialCLICheck)
+	case value[OfficialQuotaRead] != nil:
+		result.Value, err = decodeInspectionResult(value, OfficialQuotaRead)
+	case value[OfficialAccountRead] != nil:
+		result.Value, err = decodeInspectionResult(value, OfficialAccountRead)
+	case value[OfficialCLIUpdatePreview] != nil:
+		result.Value, err = decodeInspectionResult(value, OfficialCLIUpdatePreview)
+	case value[OfficialCLIUpdateApply] != nil:
+		result.Value, err = decodeInspectionResult(value, OfficialCLIUpdateApply)
 	case value[OfficialSetupCheck] != nil:
 		result.Value, err = decodeInspectionResult(value, OfficialSetupCheck)
 	case value[OfficialModelsDiscover] != nil:
@@ -679,6 +696,13 @@ func decodeResult(o object, frameBytes int) (Frame, error) {
 		result.Value, err = decodeInspectionResult(value, ACPInspect)
 	case value["roots"] != nil:
 		result.Value, err = decodeListRootsResult(value)
+	case value[WorkspaceGitSummary] != nil:
+		if frameBytes+maxRequestID-len(result.RequestID) > MaxPayloadBytes {
+			return nil, ErrFrameSize
+		}
+		var summary WorkspaceGitSummaryResult
+		err = value.decode(map[string]any{WorkspaceGitSummary: &summary.WorkspaceGitSummary}, nil)
+		result.Value = summary
 	case value[WorkspaceDiff] != nil:
 		if frameBytes+maxRequestID-len(result.RequestID) > MaxPayloadBytes {
 			return nil, ErrFrameSize
@@ -772,10 +796,13 @@ func decodeError(o object, frameBytes int) (Frame, error) {
 		return nil, errWorkflowResult
 	}
 	err := o.decode(map[string]any{"code": &frame.Code}, map[string]any{
-		"request_id": &frame.RequestID, "supported_major": &frame.SupportedMajor, "detail": &frame.Detail,
+		"request_id": &frame.RequestID, "supported_major": &frame.SupportedMajor, "detail": &frame.Detail, "failure": &frame.Failure,
 	})
 	if err != nil {
 		return nil, err
+	}
+	if frame.Failure != nil && (!hasRequestID || frame.Code == "cancelled" || frame.Code == "core_closing") {
+		return nil, errors.New("invalid command failure")
 	}
 	if !tokenPattern.MatchString(frame.Code) || (hasRequestID && !validRequestID(frame.RequestID)) {
 		return nil, errors.New("localipc: invalid error code or request_id")
@@ -1028,9 +1055,9 @@ func encodeReply(id string, value any, err error, maxFrameBytes int) (legacy, de
 		// A validated graph diagnostic is part of the base workflow reply.
 		frame = Error{RequestID: id, Code: "workflow_invalid", Diagnostic: issue}
 	case errors.As(err, &commandErr) && tokenPattern.MatchString(string(commandErr)):
-		frame = Error{RequestID: id, Code: string(commandErr)}
+		frame = Error{RequestID: id, Code: string(commandErr), Failure: CommandFailure(commandErr, err)}
 	case err != nil:
-		return errorReply(id, "command_failed"), nil
+		frame = Error{RequestID: id, Code: "command_failed", Failure: CommandFailure("command_failed", err)}
 	}
 	encoded, encodeErr := EncodeFrame(frame)
 	if errors.Is(encodeErr, ErrFrameSize) || len(encoded) > maxFrameBytes {
@@ -1084,4 +1111,33 @@ func fixedFrame(f Frame) []byte {
 		panic(err)
 	}
 	return b
+}
+
+// Keep a validated diagnostic across scopes that deliberately discard
+// DetailedError and sanitize the command code.
+func scopedError(code CommandError, err error) error {
+	if f := providerapi.FailureOf(err); f != nil {
+		return providerapi.WithFailure(code, f)
+	}
+	return code
+}
+
+func CommandFailure(code CommandError, err error) *providerapi.Failure {
+	if code == "cancelled" || code == "core_closing" || errors.Is(err, context.Canceled) {
+		return nil
+	}
+	if f := providerapi.FailureOf(err); f != nil {
+		return f
+	}
+	switch code {
+	case "config_error", "config_invalid", "config_io_error", "config_unsafe", "credential_unavailable", "credential_invalid":
+		return providerapi.NewFailure("config_invalid")
+	case "runtime_directory_error":
+		return providerapi.NewFailure("runtime_directory_error")
+	case "official_permission_unavailable", "permission_denied", "permission_unsupported", "permission_escalation":
+		return providerapi.NewFailure("admission_denied")
+	case "executable_missing", "executable_unsafe":
+		return providerapi.NewFailure(string(code))
+	}
+	return providerapi.NewFailure("command_failed")
 }

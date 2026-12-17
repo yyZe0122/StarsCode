@@ -377,9 +377,7 @@ func TestProfileUseStripsHostDiagnosticsBeforeRetention(t *testing.T) {
 				arg = StartTurnParams{Workspace: p.Workspace, Input: "task", ProfileRef: &p.Ref}
 			}
 			sendClient(t, c, "same", method, arg)
-			if got := readPeer(t, peer); got != (Error{RequestID: "same", Code: tc.code}) {
-				t.Fatalf("unsafe error from %s: %#v", method, got)
-			}
+			mustHostError(t, readPeer(t, peer), "same", tc.code)
 		}
 		r := s.writes["same"]
 		if h.calls.Load() != 2 || len(s.writes) != 1 || len(r.bytes) > maxReceiptBytes || r.detailedBytes != nil {

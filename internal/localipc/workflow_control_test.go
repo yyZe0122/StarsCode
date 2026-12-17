@@ -50,13 +50,11 @@ func TestWorkflowControlGatesAndReceipts(t *testing.T) {
 	}
 	p := WorkflowDecideParams{Workspace: "/w", TreeID: testTree, PendingID: otherTree, ExpectedStateSeq: 12,
 		Action: "amend", Args: WorkflowDecisionArgs{NodeID: "star", Input: "private text"}}
-	want := Error{RequestID: "same", Code: "workflow_decision_conflict"}
+	want := hostError("same", "workflow_decision_conflict")
 	for range 2 {
 		c, peer := inspectionClient(t, s, WorkflowsControl, TurnRules)
 		sendClient(t, c, "same", WorkflowDecide, p)
-		if got := readPeer(t, peer); got != want {
-			t.Fatalf("unsafe decision error: %#v", got)
-		}
+		mustHostError(t, readPeer(t, peer), want.RequestID, want.Code)
 	}
 	c, _ := inspectionClient(t, s, WorkflowsControl)
 	p.Args.Input += "x"

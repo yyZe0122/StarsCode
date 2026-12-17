@@ -44,6 +44,7 @@ type RootHistoryPage struct {
 }
 
 type RootHistoryRecord struct {
+	Failure   *providerapi.Failure  `json:"failure,omitempty"`
 	SteerID   string                `json:"steer_id,omitempty"`
 	Steered   bool                  `json:"steered,omitempty"`
 	Seq       int64                 `json:"seq,string"`
@@ -164,7 +165,7 @@ func (r *RootHistoryRecord) UnmarshalJSON(raw []byte) error {
 		required["candidate"] = &r.Candidate
 	case "run.finished":
 		required["state"] = &r.State
-		optional = map[string]any{"candidate": &r.Candidate, "reason": &r.Reason}
+		optional = map[string]any{"candidate": &r.Candidate, "reason": &r.Reason, "failure": &r.Failure}
 		if o["media"] != nil {
 			ref, err := decodeMediaRef(o["media"])
 			if err != nil {
@@ -176,6 +177,9 @@ func (r *RootHistoryRecord) UnmarshalJSON(raw []byte) error {
 	}
 	if err := o.decode(required, optional); err != nil {
 		return err
+	}
+	if r.Failure != nil && r.State != "failed" {
+		return errors.New("failure requires a failed run")
 	}
 	if o["steered"] != nil && !r.Steered {
 		return errSteering
@@ -266,6 +270,9 @@ func validHistoryRange(head, first, last int64, more bool, count int) bool {
 }
 
 func (r RootHistoryRecord) validateContent() error {
+	if r.Failure != nil && (r.Type != "run.finished" || r.State != "failed" || !r.Failure.Valid()) {
+		return errors.New("invalid root history failure")
+	}
 	if r.Reason != "" && (r.Type != "run.finished" || r.State != string(driver.TaskFailed) || r.Reason != string(driver.OfficialPermissionUnavailable)) {
 		return errors.New("localipc: invalid root failure reason")
 	}

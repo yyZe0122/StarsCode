@@ -117,7 +117,7 @@ func TestHumanInteractionsNegotiationGatesReadsAndWriteReceipts(t *testing.T) {
 		t.Fatalf("unnegotiated peers added %d host calls and %d receipts", gotCalls-calls, gotWrites-writes)
 	}
 	view.Seq++
-	event := TreeEvent{TreeID: testTree, Seq: view.Seq, At: "2026-01-01T00:00:00Z", Type: "driver.event", Payload: []byte(`{"text":"progress"}`)}
+	event := TreeEvent{TreeID: testTree, Seq: view.Seq, At: "2026-01-01T00:00:00Z", Type: "driver.event", Payload: []byte(`{"run_id":"` + otherTree + `","event":{"type":"delta","text":"progress"}}`)}
 	if err := server.Publish(testTree, event, view); err != nil {
 		t.Fatal(err)
 	}

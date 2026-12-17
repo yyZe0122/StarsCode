@@ -87,14 +87,14 @@ func sharedContextError(err error) error {
 	if !errors.As(err, &code) && errors.As(err, &selection) {
 		code = CommandError(selection)
 	}
-	return CommandError(SafeSharedContextError(Error{Code: string(code)}).Code)
+	return scopedError(CommandError(SafeSharedContextError(Error{Code: string(code)}).Code), err)
 }
 
 func SafeSharedContextError(e Error) Error {
 	switch e.Code {
 	case "not_found", "head_conflict", "invalid_cursor", "invalid_workspace", "invalid_path", "core_closing", "storage_error", "invalid_result", "receipt_too_large",
 		"request_id_conflict", "idempotency_full", "instance_changed", "protocol_error", "permission_denied":
-		return Error{RequestID: e.RequestID, Code: e.Code}
+		return Error{Failure: e.Failure, RequestID: e.RequestID, Code: e.Code}
 	}
 	return SafeProfileUseError(e)
 }

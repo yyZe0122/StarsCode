@@ -10,6 +10,7 @@ import (
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/promptlang"
+	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
 const (
@@ -83,12 +84,13 @@ func decodeProfilePreflightParams(raw json.RawMessage) (ProfilePreflightParams, 
 // Selection is absent if the binding could not be resolved. The ceiling is
 // the profile's declared mask, including zero, before admission narrows it.
 type ProfilePreflightResult struct {
-	Ref               driver.ProfileRef `json:"ref"`
-	Basis             string            `json:"basis"`
-	State             string            `json:"state"`
-	Reason            string            `json:"reason"`
-	PermissionCeiling driver.Permission `json:"permission_ceiling"`
-	Selection         *HandoffSelection `json:"selection,omitempty"`
+	Failure           *providerapi.Failure `json:"failure,omitempty"`
+	Ref               driver.ProfileRef    `json:"ref"`
+	Basis             string               `json:"basis"`
+	State             string               `json:"state"`
+	Reason            string               `json:"reason"`
+	PermissionCeiling driver.Permission    `json:"permission_ceiling"`
+	Selection         *HandoffSelection    `json:"selection,omitempty"`
 }
 
 func decodeProfilePreflightResult(o object, frameBytes int) (ProfilePreflightResult, error) {
@@ -99,7 +101,7 @@ func decodeProfilePreflightResult(o object, frameBytes int) (ProfilePreflightRes
 	var selection json.RawMessage
 	if o.decode(map[string]any{
 		"ref": &v.Ref, "basis": &v.Basis, "state": &v.State, "reason": &v.Reason, "permission_ceiling": &v.PermissionCeiling,
-	}, map[string]any{"selection": &selection}) != nil {
+	}, map[string]any{"selection": &selection, "failure": &v.Failure}) != nil {
 		return ProfilePreflightResult{}, errProfileResult
 	}
 	if selection != nil {
@@ -118,7 +120,7 @@ func decodeProfilePreflightResult(o object, frameBytes int) (ProfilePreflightRes
 }
 
 func (v ProfilePreflightResult) validate() error {
-	if !v.Ref.Valid() || v.Basis != "running" && v.Basis != "prospective" || v.PermissionCeiling&^driver.AllEffects != 0 {
+	if v.Failure != nil && (v.State != "blocked" || !v.Failure.Valid()) || !v.Ref.Valid() || v.Basis != "running" && v.Basis != "prospective" || v.PermissionCeiling&^driver.AllEffects != 0 {
 		return errProfileResult
 	}
 	switch v.State {
@@ -204,7 +206,7 @@ func startTurnCode(code string) bool {
 
 // A sanitized error from another method cannot settle a protected start_turn.
 func validStartTurnError(e Error) bool {
-	return e == (Error{RequestID: e.RequestID, Code: e.Code}) &&
+	return e == (Error{Failure: e.Failure, RequestID: e.RequestID, Code: e.Code}) &&
 		(startTurnCode(e.Code) || SafeProfileError(e).Code == e.Code)
 }
 
@@ -227,7 +229,7 @@ func profileUseError(err error) error {
 		code = CommandError(selection)
 	}
 	if profileUseCode(string(code)) {
-		return code
+		return scopedError(code, err)
 	}
 	return profileError(err)
 }
@@ -235,7 +237,7 @@ func profileUseError(err error) error {
 // SafeProfileUseError drops peer diagnostics and unknown error codes.
 func SafeProfileUseError(e Error) Error {
 	if profileUseCode(e.Code) {
-		return Error{RequestID: e.RequestID, Code: e.Code}
+		return Error{Failure: e.Failure, RequestID: e.RequestID, Code: e.Code}
 	}
 	return SafeProfileError(e)
 }
