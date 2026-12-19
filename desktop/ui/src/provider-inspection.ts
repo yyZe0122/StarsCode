@@ -1,15 +1,27 @@
+import { supportsMethod } from "./protocol-helpers";
 import { t, locale } from "./i18n";
-import { failureCapsule, failureOf } from "./failure";
-import { provider_models_discover, provider_probe } from "./bridge";
-import { createChoice, type ChoiceItem } from "./choice";
-import { loadChoices, type SavedCatalog } from "./settings-choices";
+import { credentialFailure, failureCapsule, failureOf } from "./failure";
+import { config_get, provider_models_discover, provider_probe } from "./bridge";
+import { choiceButton } from "./choice";
+import { createBindingEditor } from "./binding-editor";
+import { discoverSaved, discoveryState, httpCredentialsReady, inspectionSlot } from "./discovery-cache";
+import { catalogTools, tableHead } from "./official-list";
+import { checking, failed, unsupported, type ProviderConsole } from "./provider-console";
+import { invalid, validBaseURL } from "./first-setup";
+import { addModels, firstModelNotice, httpModelTable, slotNames, type SavedCatalog } from "./settings-choices";
 import { localModels, presetFor, presets } from "./model-presets";
 import { element } from "./turn";
 import type {
-  BridgeError, InspectionReason, Negotiated, PresetModelsDiscoverReport, ProviderModelsDiscoverReport, ProviderProbeReport,
-  ProviderView,
+  BridgeError, ConfigApplyParams, ConfigOperation, ConfigSlot, ConfigView, InspectionReason, Negotiated,
+  PresetModelsDiscoverReport, ProviderModelsDiscoverReport, ProviderProbeReport, ProviderView,
 } from "./types";
 import "./provider-inspection.css";
+
+export interface HttpModelChange extends ConfigApplyParams {
+  provider_id: string;
+  // Only for an add-and-use request from a model picker. Always a full reference.
+  selectModel?: string;
+}
 
 export interface ProviderInspectionOptions {
   ack: Negotiated;
@@ -18,6 +30,10 @@ export interface ProviderInspectionOptions {
   provider?: ProviderView;
   current: () => boolean;
   catalog?: SavedCatalog;
+  ui?: ProviderConsole;
+  view?: ConfigView;
+  selecting?: boolean;
+  onApply?: (change: HttpModelChange) => void;
   onSelect?: (model_key: string, saved_revision: string, discovered: readonly string[], configured?: boolean) => void;
 }
 
@@ -75,7 +91,7 @@ function localTime(at: string) {
   return new Date(at).toLocaleString(locale, { hour12: false });
 }
 
-function observations(report: ProviderProbeReport) {
+function observations(report: ProviderProbeReport, ui?: ProviderConsole) {
   const list = element("dl");
   const states = { ok: t("通过", "Passed"), failed: t("失败", "Failed"), unknown: t("未知", "Unknown"), unsupported: t("不支持", "Unsupported") };
   for (const [label, item] of [
@@ -84,15 +100,16 @@ function observations(report: ProviderProbeReport) {
   ] as const) {
     const row = element("dd");
     row.append(element("strong", states[item.state], item.state));
-    if (item.failure) row.append(failureCapsule(item.failure, "diagnostics"));
-    else if (item.reason) row.append(element("span", reasons[item.reason]));
+    if (item.failure && !ui) row.append(failureCapsule(item.failure, "diagnostics"));
+    else if (!item.failure && item.reason) row.append(element("span", reasons[item.reason]));
     row.append(item.checked_at === null ? element("span", t("未执行", "Not run")) : element("time", localTime(item.checked_at)));
     list.append(element("dt", label), row);
   }
   return list;
 }
 
-export function discoverySummary({ state, ids, reason }: ProviderModelsDiscoverReport | PresetModelsDiscoverReport) {
+export function discoverySummary({ state, ids, reason, failure }: ProviderModelsDiscoverReport | PresetModelsDiscoverReport) {
+  if (failure && state !== "unsupported" && !ids.length) return t("未能获取模型列表", "Couldn’t fetch the model list");
   const count = ids.length.toLocaleString(locale);
   const summary = state === "unsupported" ? t("此实例不支持模型发现", "This instance doesn’t support model discovery")
     : state === "truncated" ? (locale === "zh-CN"
@@ -100,13 +117,297 @@ export function discoverySummary({ state, ids, reason }: ProviderModelsDiscoverR
       : `List truncated · ${count} returned`)
     : ids.length ? (locale === "zh-CN" ? `列表完整，共 ${count} 个候选` : `Complete list · ${count} returned`)
     : t("列表完整，没有候选模型", "Complete list · No candidates");
-  return reason ? summary + " · " + reasons[reason] : summary;
+  return reason && !failure ? summary + " · " + reasons[reason] : summary;
+}
+
+type ModelTable = Awaited<ReturnType<typeof httpModelTable>>;
+type ModelRow = { key: string; name: string; source: string; slots: ConfigSlot[]; via?: string };
+
+export function createHttpModels({
+  ack, provider_id, provider, expected_revision, current, catalog, view, ui, onApply, onSelect, selecting = false,
+}: ProviderInspectionOptions & { provider: ProviderView; expected_revision: string }) {
+  const root = element("section", "", "http-models");
+  const header = element("div", "", "line");
+  const heading = element("h3", t("模型", "Models"));
+  const add = choiceButton(selecting ? t("＋ 添加并选用", "＋ Add and use") : t("＋ 添加模型", "＋ Add model"));
+  const refresh = choiceButton("↻");
+  refresh.title = t("重新获取账号模型，跳过缓存", "Refresh account models, bypassing the cache");
+  refresh.setAttribute("aria-label", refresh.title);
+  refresh.disabled = add.disabled = true;
+  header.append(heading, add);
+  if (ui) refresh.classList.add("mini-action");
+  (ui?.actions ?? header).append(refresh);
+  const { tools, search, filter } = catalogTools(true, ui?.filters);
+  const status = element("div", "", "setup-hint");
+  status.setAttribute("role", "status");
+  const note = element("p", t("正在核对已保存的模型…", "Checking saved models…"), "setup-hint");
+  const list = element("ul", "", "sc-table http-table");
+  list.setAttribute("aria-label", t("实例模型", "Instance models"));
+  const dialog = element("dialog", "", "provider-dialog http-model-confirm");
+  dialog.onclose = () => { if (!dialog.open) dialog.replaceChildren(); };
+  const columns = tableHead(false);
+  columns.hidden = true;
+  const empty = element("p", t("没有匹配的模型。", "No matching models."), "setup-hint");
+  empty.hidden = true;
+  root.append(header, tools, status, note, columns, list, empty, dialog);
+  root.oninput = event => event.stopPropagation();
+  const prefix = provider_id + "/";
+  const preset = presetFor(provider);
+  const suggestions = preset ? localModels(preset) : [];
+  let table: ModelTable | undefined;
+  let discovered: readonly string[] = [];
+  let pending: AbortController | undefined;
+  let disposed = false;
+  const live = () => !disposed && root.isConnected && current();
+  const validKey = (key: string) => !!key && key === key.trim() && !/\p{Cc}/u.test(key);
+  const realKey = (key: string) => table?.aliases.get(key) ?? key;
+
+  function apply(ops: ConfigOperation[], key?: string) {
+    if (!live() || !table || !onApply) return;
+    onApply({ provider_id, expected_revision, ops, ...(selecting && key && { selectModel: prefix + key }) });
+  }
+
+  function confirm(title: string, content: HTMLElement, action: string, accept: () => ConfigOperation[] | undefined, key?: string) {
+    const cancel = choiceButton(t("取消", "Cancel"), "model-back");
+    const save = choiceButton(action, key ? "primary" : "danger");
+    const actions = element("div", "", "model-actions");
+    cancel.autofocus = true;
+    cancel.onclick = () => dialog.close();
+    save.onclick = event => {
+      if (!event.isTrusted || event.detail > 1 || !dialog.open || !live()) return;
+      const ops = accept();
+      if (!ops) return;
+      dialog.close();
+      apply(ops, key);
+    };
+    actions.append(cancel, save);
+    dialog.setAttribute("aria-label", title);
+    dialog.replaceChildren(element("h2", title), content, actions);
+    dialog.showModal();
+  }
+
+  function remove(key: string) {
+    if (!view || !table || !table.keys.has(key) || selecting) return;
+    // The shorter reference selects the prefixed key only when the exact key is absent.
+    const alias = key.startsWith(prefix) && !table.keys.has(key.slice(prefix.length)) ? key : undefined;
+    const editor = createBindingEditor(view, catalog, {
+      deletion: { op: "delete_model", provider_id, model_key: key }, alias, lastModel: table.keys.size === 1,
+    });
+    confirm(t("确认删除模型", "Confirm model deletion"), editor.fields, t("删除并保存", "Delete and save"), editor.operations);
+  }
+
+  function addModel(key: string) {
+    if (!live() || add.disabled) return;
+    if (!validKey(key)) return invalid(search, t("请输入模型 ID，不能包含控制字符或首尾空格。",
+      "Enter a model ID without control characters or surrounding spaces."));
+    key = realKey(key);
+    const saved = table?.keys.has(key) ?? false;
+    if (saved || !onApply || !table) return onSelect?.(key, expected_revision, discovered, saved);
+    const ops = addModels(provider_id, key, {}, table.manual ? table.bindings : undefined);
+    if (!table.manual) return apply(ops, key);
+    const notice = firstModelNotice(table.bindings);
+    const target = element("p", t("添加模型 · ", "Add model · "));
+    target.append(element("bdi", prefix + key));
+    notice.prepend(target);
+    confirm(t("建立模型目录", "Create model catalog"), notice,
+      selecting ? t("添加并选用", "Add and use") : t("确认添加", "Confirm addition"), () => ops, key);
+  }
+
+  function render() {
+    if (!table && add.disabled) return;
+    const rows = new Map<string, ModelRow>();
+    function row(key: string, source = "") {
+      const actual = realKey(key);
+      if (!rows.has(actual)) rows.set(actual, { key: actual, name: table?.keys.get(actual) ?? "", source, slots: [] });
+      return rows.get(actual)!;
+    }
+    if (table) {
+      for (const key of table.keys.keys()) row(key);
+      for (const [key, slots] of table.bindings) {
+        const item = row(key, t("透传绑定", "Pass-through assignment"));
+        item.slots.push(...slots);
+        if (item.key !== key) item.via = key;
+      }
+    }
+    for (const key of discovered) row(key, t("账号发现", "Account model"));
+    for (const key of suggestions) row(key, t("离线建议", "Offline suggestion"));
+    const query = search.value.toLowerCase();
+    if (validKey(search.value)) row(search.value, t("手填", "Entered manually"));
+    list.replaceChildren();
+    for (const { key, name, source, slots, via } of rows.values()) {
+      if (query && ![key, name, via].some(text => text?.toLowerCase().includes(query))) continue;
+      const saved = table?.keys.has(key) ?? false;
+      if (filter.value === "added" && !saved || filter.value === "bound" && !slots.length
+        || filter.value === "remote" && !discovered.includes(key) || filter.value === "offline" && !suggestions.includes(key)) continue;
+      const entry = element("li", "", "sc-table-row");
+      const label = element("label", "", "official-choice");
+      const box = element("input");
+      box.type = "checkbox";
+      box.checked = saved;
+      box.disabled = !table || !onApply || saved && selecting;
+      box.setAttribute("aria-label", (saved ? t("移除模型 · ", "Remove model · ") : t("添加模型 · ", "Add model · ")) + key);
+      box.onclick = event => {
+        // A checkbox reflects the last confirmed revision until the owner reloads it.
+        event.preventDefault();
+        if (!event.isTrusted || event.detail > 1 || !live() || !entry.isConnected) return;
+        if (saved) remove(key);
+        else addModel(key);
+      };
+      const copy = element("span");
+      copy.append(element("bdi", key));
+      const detail = [name, via && t("引用 · ", "Reference · ") + prefix + via, ...slots.map(slot => slotNames[slot])]
+        .filter(Boolean).join(" · ");
+      if (detail) copy.append(element("small", detail));
+      label.append(box);
+      const actions = element("div", "", "catalog-actions");
+      const badge = element("span", source || t("已保存", "Saved"), "sc-badge");
+      if (saved) badge.dataset.tone = "ok";
+      else if (discovered.includes(key)) badge.dataset.tone = "running";
+      entry.append(copy, badge, actions);
+      if (!selecting && onApply && (saved || table?.manual && slots.length) && provider.enabled !== false && !slots.includes("main")) {
+        const main = choiceButton(t("设为主模型", "Set as main"));
+        const ref = prefix + (via ?? key);
+        main.setAttribute("aria-label", main.textContent + " · " + ref);
+        main.onclick = event => {
+          if (event.isTrusted && event.detail <= 1 && entry.isConnected) apply([{ op: "set_binding", slot: "main", ref }]);
+        };
+        actions.append(main);
+      }
+      if (onSelect) {
+        const edit = choiceButton(t("高级编辑", "Advanced"));
+        edit.setAttribute("aria-label", edit.textContent + " · " + key);
+        edit.onclick = event => {
+          if (event.isTrusted && event.detail <= 1 && live() && entry.isConnected) onSelect(key, expected_revision, discovered, saved);
+        };
+        actions.append(edit);
+      }
+      actions.append(label);
+      list.append(entry);
+    }
+    columns.hidden = list.hidden = !list.childElementCount;
+    empty.hidden = !list.hidden;
+  }
+
+  search.oninput = () => { search.setCustomValidity(""); render(); };
+  filter.oninput = render;
+  search.onkeydown = event => {
+    if (event.key !== "Enter" || event.isComposing || event.keyCode === 229) return;
+    event.preventDefault();
+    if (!event.repeat) addModel(search.value);
+  };
+  add.onclick = event => {
+    if (!event.isTrusted || event.detail > 1 || !live()) return;
+    if (search.value) addModel(search.value);
+    else search.focus();
+  };
+
+  function unavailable(reason: string, error?: unknown) {
+    status.textContent = reason + t("。仍可手填模型 ID。", ". You can still enter a model ID.");
+    const failure = failureOf(error);
+    if (ui) {
+      if (failure && credentialFailure(failure)) ui.status("account", t("凭据不可用", "Credentials unavailable"), "error");
+      else if (failure?.category === "network" || failure?.category === "proxy") ui.status("program", failed, "error");
+      if (error && error !== view) ui.issue("discovery", failure ?? reason);
+    } else if (failure) status.append(failureCapsule(failure, "diagnostics"));
+  }
+
+  async function discover(force: boolean) {
+    if (!live() || pending || document.hidden) return;
+    const controller = new AbortController();
+    pending = controller;
+    refresh.disabled = true;
+    refresh.setAttribute("aria-busy", "true");
+    ui?.issue("discovery");
+    ui?.status("models", checking, "running");
+    const target = { ack, provider, saved_revision: expected_revision, signal: controller.signal, current: live };
+    status.textContent = !force && discoveryState(target).status === "ready"
+      ? t("正在核对缓存的模型列表…", "Checking cached models…")
+      : t("正在获取账号模型…", "Fetching account models…");
+    try {
+      const report = await discoverSaved(target, force);
+      if (!live()) return;
+      if (!("ids" in report) || report.provider_id !== provider_id || report.saved_revision !== expected_revision) {
+        throw { code: "config_conflict" };
+      }
+      discovered = report.ids;
+      const summary = discoverySummary(report);
+      const count = report.ids.length.toLocaleString(locale);
+      if (report.state === "unsupported") ui?.status("models", unsupported, "muted", report.checked_at);
+      else if (report.failure) ui?.status("models", failed, "error", report.checked_at);
+      else {
+        ui?.status("models", report.state === "truncated" ? t(`部分 · ${count}`, `Partial · ${count}`)
+          : t(`返回 ${count} 项`, `${count} returned`), report.state === "truncated" ? "warn" : "ok", report.checked_at);
+        ui?.status("program", t("列表可达", "List reachable"), "ok", report.checked_at);
+      }
+      if (report.state !== "complete" || !report.ids.length || report.failure) unavailable(summary, report.failure ? report : undefined);
+      else status.textContent = summary;
+    } catch (error) {
+      if (!live()) return;
+      discovered = [];
+      ui?.status("models", failed, "error");
+      unavailable(inspectionProblem(error), error);
+    } finally {
+      pending = undefined;
+      if (live()) { refresh.disabled = false; refresh.setAttribute("aria-busy", "false"); render(); }
+    }
+  }
+  refresh.onclick = event => {
+    if (event.isTrusted && event.detail <= 1 && !refresh.disabled) void discover(true);
+  };
+
+  async function start() {
+    if (!live()) return;
+    try {
+      view ??= await config_get({ params: { provider_id } });
+      if (!live()) return;
+      if (view.state !== "editable" || view.saved_revision !== expected_revision || view.provider?.id !== provider_id
+        || provider.id !== provider_id || !view.provider.options || !expected_revision || !supportsMethod(ack, "config_apply")) {
+        note.textContent = t("实例配置无效或已变化，请刷新后再管理模型。", "Invalid or changed settings. Refresh to manage models.");
+        search.disabled = true;
+        return;
+      }
+      provider = view.provider;
+      if (selecting && document.activeElement?.id === "settings-title") search.focus({ preventScroll: true });
+      if (provider.enabled === false) unavailable(t("实例已停用，无法发现模型", "Instance disabled. Discovery is unavailable"));
+      else if (view.failure || !httpCredentialsReady(provider)) unavailable(t("凭据未就绪，无法发现模型", "Credentials unavailable"), view);
+      else if (provider.options.url_redacted || !validBaseURL(provider.options.baseURL)) unavailable(t("请先核对实例地址", "Check the instance URL first"));
+      else if (!supportsMethod(ack, "provider_models_discover")) {
+        ui?.status("models", unsupported);
+        unavailable(t("本次连接不支持模型发现", "Discovery is unavailable on this connection"));
+      } else {
+        refresh.disabled = false;
+        void discover(false);
+      }
+      if (catalog) {
+        table = await httpModelTable(catalog, provider_id, live);
+        if (!live()) return;
+        const n = table.keys.size.toLocaleString(locale);
+        heading.textContent = locale === "zh-CN" ? `模型（${n}）` : `Models (${n})`;
+        note.hidden = true;
+      } else note.textContent = t("本次连接无法列出已保存的模型，请通过高级编辑添加。", "Saved models unavailable. Use advanced editing to add a model.");
+      add.disabled = !onSelect && !(table && onApply);
+      render();
+    } catch {
+      if (live()) note.textContent = t("无法核对已保存的目录，请刷新设置。", "Couldn’t verify the saved catalog. Refresh settings.");
+    }
+  }
+  queueMicrotask(() => void start());
+  return {
+    element: root,
+    dispose() {
+      disposed = true;
+      pending?.abort();
+      if (dialog.open) dialog.close();
+      refresh.remove();
+      root.remove();
+    },
+  };
 }
 
 const labels = { local: t("本机检查", "Check locally"), remote: t("联网检查（列表首页）", "Check online (first page)"), discover: t("联网发现模型", "Discover models online") };
 
 export function createProviderInspection({
-  ack, provider_id, expected_revision, current, onSelect, provider, catalog,
+  ack, provider_id, expected_revision, current, provider, view, ui,
 }: ProviderInspectionOptions): { element: HTMLElement; dispose(): void } {
   const root = element("section", "", "provider-inspection");
   const heading = element("h3", t("检查已保存的实例 · ", "Check saved instance · "));
@@ -117,17 +418,15 @@ export function createProviderInspection({
   const status = element("p", "", "setup-hint");
   status.setAttribute("role", "status");
   const result = element("div");
-  const manage = ack.capabilities.includes("config_manage");
-  const probe = ack.capabilities.includes("provider_probe");
-  const discover = !provider?.driver && ack.capabilities.includes("provider_models_discover");
+  const manage = supportsMethod(ack, "config_apply");
+  const probe = supportsMethod(ack, "provider_probe");
+  // Only the read-only ID lookup lacks a saved declaration and revision.
+  const discover = !manage && !provider && supportsMethod(ack, "provider_models_discover");
   const preset = provider && presetFor(provider);
-  const suggestions = preset ? localModels(preset) : [];
   const params = expected_revision === undefined ? { provider_id } : { provider_id, expected_revision };
   let pending: AbortController | undefined;
   let disposed = false;
   const live = () => !disposed && root.isConnected && current();
-  let discovered: readonly string[] = [];
-  let refreshChoices: (() => void) | undefined;
 
   function button(label: string, click: (node: HTMLButtonElement) => void) {
     const node = element("button", label);
@@ -141,36 +440,6 @@ export function createProviderInspection({
     if ((event.repeat || event.isComposing) && (event.key === "Enter" || event.key === " ")) event.preventDefault();
   };
 
-  function candidates(container: HTMLElement, ids: readonly string[], revision: string, title: string) {
-    const select = manage ? onSelect : undefined;
-    const hint = select ? t("选择后可核对设置，确认保存才会写入。",
-      "Review the settings after selecting a model. Only saving writes changes.") : t("本次仅供查看。", "View only.");
-    const list = element("ul");
-    list.setAttribute("aria-label", title);
-    if (!select) list.tabIndex = 0;
-    else list.onkeydown = (event) => {
-      if (event.key !== "Home" && event.key !== "End") return;
-      event.preventDefault();
-      const row = event.key === "Home" ? list.firstElementChild : list.lastElementChild;
-      row!.querySelector("button")!.focus();
-    };
-    for (const id of ids) {
-      const row = element("li");
-      const key = element("bdi", id);
-      if (select) {
-        const edit = button("", () => {
-          if (!root.contains(list)) return;
-          select(id, revision, discovered);
-        });
-        edit.className = "quiet";
-        edit.append(key, element("span", t("选择", "Select")));
-        row.append(edit);
-      } else row.append(key);
-      list.append(row);
-    }
-    container.append(element("h3", title), element("p", hint, "setup-hint"), list);
-  }
-
   const cancel = button(t("取消本次检查", "Cancel this check"), () => {
     if (!pending || pending.signal.aborted) return;
     status.textContent = t("正在取消本次检查…", "Canceling this check…");
@@ -180,75 +449,12 @@ export function createProviderInspection({
   cancel.hidden = true;
   const controls: HTMLButtonElement[] = [];
 
-  function chooseModel(select: NonNullable<typeof onSelect>, revision: string) {
-    let saved: ChoiceItem[] = [];
-    const manual = element("div", "", "line");
-    const key = element("input");
-    key.autocomplete = "off";
-    key.spellcheck = false;
-    key.placeholder = t("自定义模型键，如 vendor/model", "Custom model key, e.g. vendor/model");
-    key.setAttribute("aria-label", key.placeholder);
-    const submit = () => {
-      if (!live()) return;
-      if (!key.value || key.value !== key.value.trim() || /\p{Cc}/u.test(key.value)) {
-        key.setCustomValidity(t("请填写有效的模型键。", "Enter a valid model key."));
-        key.reportValidity();
-        return;
-      }
-      select(key.value, revision, discovered);
-    };
-    const open = button(t("打开或新增", "Open or add"), submit);
-    key.oninput = () => key.setCustomValidity("");
-    key.onkeydown = event => {
-      if (event.key === "Enter" && !event.repeat && !event.isComposing) submit();
-    };
-    manual.hidden = true;
-    manual.append(key, open);
-    const picker = createChoice({
-      label: t("选择或新增模型", "Choose or add a model"), value: "", current: live, modelMenu: true,
-      items() {
-        const rows = new Map(saved.map(row => [row.value, row]));
-        for (const [ids, group] of [[discovered, t("账号发现", "Account models")],
-          [suggestions, t("离线建议", "Offline suggestions")]] as const) {
-          for (const value of ids) if (!rows.has(value)) rows.set(value, { value, label: value, group });
-        }
-        return [...rows.values()];
-      },
-      onPick: value => select(value, revision, discovered, saved.some(item => item.value === value)),
-      createLabel: t("自定义模型键…", "Custom model key…"),
-      onCreate(query) {
-        manual.hidden = false;
-        if (query) key.value = query;
-        key.focus();
-      },
-      onOpen(panel) {
-        refreshChoices = () => { if (panel.current()) panel.refresh(); };
-        if (!catalog) return;
-        void loadChoices(panel, async () => {
-          const page = await catalog.read();
-          if (!panel.current()) return;
-          saved = page.items.flatMap(item => {
-            if (item.provider_id !== provider_id || !item.model) return [];
-            const value = item.model.slice(provider_id.length + 1);
-            const group = item.manual ? t("透传绑定", "Pass-through bindings") : t("已配置", "Configured");
-            return [{ value, label: value, group, detail: item.name ?? "" }];
-          });
-        });
-      },
-    });
-    root.append(picker.root, manual);
-  }
-
   async function run(action: keyof typeof labels, trigger: HTMLButtonElement) {
     if (pending || document.hidden) return;
     const controller = new AbortController();
     pending = controller;
     const call = { ack, current: () => pending === controller && live(), signal: controller.signal };
     const name = labels[action];
-    if (action === "discover") {
-      discovered = [];
-      refreshChoices?.();
-    }
     result.replaceChildren();
     status.classList.remove("warning");
     status.textContent = (locale === "zh-CN" ? `正在${name}…` : `${name}…`);
@@ -256,20 +462,42 @@ export function createProviderInspection({
     if (document.activeElement === trigger) cancel.focus();
     for (const control of controls) control.disabled = true;
     try {
-      const report = action === "discover"
-        ? await provider_models_discover({ ...call, params })
-        : await provider_probe({ ...call, params: { ...params, scope: action } });
+      const report = await inspectionSlot(provider_id, async () => {
+        if (!call.current() || controller.signal.aborted) throw { code: "cancelled" };
+        return action === "discover" ? provider_models_discover({ ...call, params })
+          : provider_probe({ ...call, params: { ...params, scope: action } });
+      });
       if (!call.current() || controller.signal.aborted) return;
       status.textContent = `${name} · ${localTime(report.checked_at)}`;
       if ("ids" in report) {
         if (expected_revision && report.saved_revision !== expected_revision) throw { code: "config_conflict" };
-        discovered = report.ids;
-        refreshChoices?.();
         status.textContent += " · " + discoverySummary(report);
         if (report.failure) result.append(failureCapsule(report.failure, "diagnostics"));
-        if (report.ids.length) candidates(result, report.ids, report.saved_revision, t("远端账号列表", "Remote account models"));
+        if (report.ids.length) {
+          const list = element("ul");
+          list.tabIndex = 0;
+          list.setAttribute("aria-label", t("远端账号列表", "Remote account models"));
+          for (const id of report.ids) {
+            const item = element("li");
+            item.append(element("bdi", id));
+            list.append(item);
+          }
+          result.append(list);
+        }
       } else {
-        result.append(observations(report));
+        if (expected_revision && (report.provider_id !== provider_id || report.saved_revision !== expected_revision)) {
+          throw { code: "config_conflict" };
+        }
+        ui?.observe("config", report.config);
+        if (!provider?.driver && action === "remote") {
+          ui?.observe("program", report.network);
+          ui?.observe("account", report.auth);
+        } else if (provider?.driver) {
+          // A path probe cannot establish CLI version compatibility.
+          ui?.issue("path", report.executable.failure);
+        } else ui?.issue("credential", report.auth.failure);
+        ui?.issue("probe");
+        result.append(observations(report, ui));
         if (action === "remote") result.append(element("p", t("网络可达不代表认证通过。", "Network access doesn’t confirm authentication."), "setup-hint"));
       }
     } catch (error) {
@@ -277,7 +505,8 @@ export function createProviderInspection({
       status.classList.add("warning");
       status.textContent = name + " · " + inspectionProblem(error);
       const failure = failureOf(error);
-      if (failure) result.append(failureCapsule(failure, "diagnostics"));
+      if (ui) ui.issue("probe", failure ?? inspectionProblem(error));
+      else if (failure) result.append(failureCapsule(failure, "diagnostics"));
     } finally {
       pending = undefined;
       if (controller.signal.aborted) status.textContent = t("已取消本次检查。", "Check canceled.");
@@ -288,20 +517,19 @@ export function createProviderInspection({
     }
   }
 
-  const edit = manage && provider?.options && onSelect;
-  root.hidden = (!probe && !discover && !suggestions.length && !edit) || ack.major !== 1 || ack.minor !== 7;
+  root.hidden = !probe && !discover;
   root.append(heading);
   if (manage && !expected_revision?.trim()) {
     root.append(element("p", t("请刷新设置并重新选择已保存的实例。",
       "Refresh settings and select a saved instance again."), "setup-hint"));
   } else {
-    if (edit && expected_revision) chooseModel(edit, expected_revision);
     if (probe) {
       controls.push(button(labels.local, node => void run("local", node)));
-      if (!provider?.driver) controls.push(button(labels.remote, node => void run("remote", node)));
+      if (!provider || provider.options && provider.enabled !== false && !view?.failure && httpCredentialsReady(provider)) {
+        controls.push(button(labels.remote, node => void run("remote", node)));
+      }
     }
-    const fetchModels = button(labels.discover, node => void run("discover", node));
-    if (discover) controls.push(fetchModels);
+    if (discover) controls.push(button(labels.discover, node => void run("discover", node)));
     actions.append(...controls, cancel);
     const hint = provider?.driver ? t("官方程序只检查本机声明和程序位置，不查询登录账号。",
       "Official program checks inspect only the local declaration and program location. They don’t query the signed-in account.")
@@ -310,11 +538,6 @@ export function createProviderInspection({
     if (preset) root.append(element("p", presets[preset].name + " · " + presets[preset].baseURL, "setup-hint"));
     root.append(element("p", hint + t("候选不代表账号权限、模型能力或限额。",
       " Candidates don’t guarantee account access, capabilities or limits."), "setup-hint"), actions, status, result);
-    if (suggestions.length && expected_revision) {
-      const local = element("div");
-      candidates(local, suggestions, expected_revision, t("离线建议 · 内置目录", "Offline suggestions · Built-in catalog"));
-      root.append(local);
-    }
   }
   return {
     element: root,

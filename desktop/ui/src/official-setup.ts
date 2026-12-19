@@ -1,5 +1,6 @@
+import { supportsMethod } from "./protocol-helpers";
 import { t, locale } from "./i18n";
-import { failureOf, failureSlot } from "./failure";
+import { failureOf, failureSlot, programRepair } from "./failure";
 import { official_setup_check } from "./bridge";
 import { officialPrograms } from "./model-presets";
 import { officialSlot } from "./official-discovery";
@@ -55,9 +56,9 @@ function describe({ local, product, verified_version, policy }: OfficialSetupChe
 }
 
 export function officialSetup(root: HTMLElement, connection: () => Negotiated | undefined,
-  target: () => OfficialSetupProduct | undefined) {
+  target: () => OfficialSetupProduct | undefined, program: HTMLInputElement) {
   const status = root.querySelector("p")!;
-  const problem = failureSlot("diagnostics");
+  const problem = failureSlot(programRepair(program));
   root.append(problem.host);
   const action = root.querySelector("button")!;
   let pending: AbortController | undefined;
@@ -77,9 +78,9 @@ export function officialSetup(root: HTMLElement, connection: () => Negotiated | 
   async function update(selected = false) {
     const ack = connection();
     const product = target();
-    if (!ack?.capabilities.includes("official_local_auth") || !product || document.hidden || !root.isConnected) return stop();
+    if (!(ack?.mode === "persistent") || !product || document.hidden || !root.isConnected) return stop();
     root.hidden = false;
-    action.hidden = !ack.capabilities.includes("official_setup_check");
+    action.hidden = !supportsMethod(ack, "official_setup_check");
     if (action.hidden) {
       problem.show();
       status.textContent = t("本次连接不支持检查默认配置。",
@@ -98,7 +99,7 @@ export function officialSetup(root: HTMLElement, connection: () => Negotiated | 
       "Checking the local program and default configuration without changes…");
     try {
       const report = await officialSlot(product, () =>
-        official_setup_check({ ack, current, signal: controller.signal, params: { product, timeout_ms: 5000 } }));
+        official_setup_check({ ack, current, signal: controller.signal, params: { product, timeout_ms: 10000 } }));
       if (!current()) return;
       status.textContent = describe(report);
       problem.show(report.failure);

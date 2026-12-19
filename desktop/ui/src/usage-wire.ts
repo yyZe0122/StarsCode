@@ -1,34 +1,12 @@
-import type { Failure, Sequence } from "./types";
-
-export interface OfficialQuotaParams {
-  provider_id: string;
-  expected_revision: string;
-  refresh: boolean;
-  timeout_ms?: number;
-}
-
-export interface QuotaBucket {
-  bucket_id: string;
-  label: string;
-  window: string;
-  remaining_percent: number | null;
-  window_duration_mins?: number;
-  resets_at?: string;
-  reset_time?: string;
-}
-
-export interface QuotaReport {
-  provider_id: string;
-  saved_revision: string;
-  checked_at: string;
-  product: string;
-  state: "ok" | "unsupported";
-  groups: { group_name: string; buckets: QuotaBucket[] }[];
-  failure?: Failure;
-}
+import type { GitStats, GitSummary, ModelUsagePage, ModelUsageParams, OfficialQuotaParams, QuotaReport, UsageIdentity } from "./types";
+import { purposes, counts, tokens, gitIncompleteReasons as reasons } from "./types";
+export type { OfficialQuotaParams, QuotaBucket, QuotaReport, UsagePurpose, ModelUsageParams, UsageIdentity, ModelUsage, ModelUsagePage, GitStats, GitSummary, ExternalEditor } from "./types";
+export { purposes, counts, tokens } from "./types";
 
 const timestamp = (s: string) => typeof s === "string" && Number.isFinite(Date.parse(s));
+
 const label = (s: string) => typeof s === "string" && /^[\p{L}\p{N}][\p{L}\p{N} ._()&+/-]{0,127}$/u.test(s);
+
 const key = (s: string) => typeof s === "string" && /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/.test(s);
 
 export function validQuota(report: QuotaReport, params: OfficialQuotaParams) {
@@ -57,47 +35,17 @@ export function validQuota(report: QuotaReport, params: OfficialQuotaParams) {
     }));
 }
 
-export const purposes = ["chat", "role", "subtask", "workflow", "compact", "handoff", "drawing", "routing"] as const;
-export type UsagePurpose = typeof purposes[number];
-export interface ModelUsageParams {
-  date_from?: string;
-  date_to?: string;
-  workspace_id?: string;
-  provider_id?: string;
-  model_id?: string;
-  purpose?: UsagePurpose;
-  after_id?: string;
-  limit?: number;
-}
-
-export const counts = ["calls", "usage_reported_calls", "cache_sample_calls", "cache_sample_read_tokens",
-  "cache_sample_denominator_tokens"] as const;
-export const tokens = ["uncached_input_tokens", "cache_read_tokens", "cache_write_tokens", "output_tokens",
-  "reasoning_tokens", "total_tokens"] as const;
-export interface UsageIdentity {
-  provider_id: string;
-  model_ref: string;
-  model_id: string;
-  purpose: UsagePurpose;
-}
-
-export type ModelUsage = UsageIdentity & Record<typeof counts[number], Sequence>
-  & Record<typeof tokens[number], Sequence | null> & { costs_micros: Record<string, Sequence> };
-export interface ModelUsagePage {
-  model_usage: ModelUsage[];
-  workspace_keys?: string[];
-  partial: boolean;
-  next_after_id?: string;
-}
-
 export function usageKey(r: UsageIdentity) {
   return JSON.stringify([r.provider_id, r.model_ref, r.model_id, r.purpose]);
 }
 
 const field = (s: string) => typeof s === "string" && !!s && s.length <= 4096 && s.trim() === s && !/\p{Cc}/u.test(s);
+
 const cursor = (s: string) => typeof s === "string" && /^[rt][0-9a-f]{32}$/.test(s);
+
 const decimal = (s: string) => typeof s === "string" && /^(0|[1-9]\d{0,18})$/.test(s)
   && (s.length < 19 || s <= "9223372036854775807");
+
 const day = (s: string) => typeof s === "string" && /^\d{4}-\d{2}-\d{2}$/.test(s)
   && timestamp(s) && new Date(s).toISOString().slice(0, 10) === s;
 
@@ -143,21 +91,6 @@ export function validUsage(page: ModelUsagePage, p: ModelUsageParams) {
     });
 }
 
-const reasons = ["conflicts", "binary", "truncated", "unreadable", "subrepo_limit"] as const;
-export interface GitStats {
-  head_state: "branch" | "detached" | "unborn";
-  branch?: string;
-  short_sha?: string;
-  additions: number;
-  deletions: number;
-  untracked_count: number;
-  incomplete: boolean;
-  incomplete_reasons: (typeof reasons[number])[];
-}
-export interface GitSummary extends GitStats {
-  subrepos: (GitStats & { path: string })[];
-}
-
 function validStats(s: GitStats) {
   const hasSha = typeof s.short_sha === "string" && /^[0-9a-f]{7,12}$/.test(s.short_sha);
   return (s.head_state === "branch" ? hasSha && !!s.branch && field(s.branch)
@@ -173,5 +106,4 @@ export function validSummary(s: GitSummary) {
       && sub.path !== "." && sub.path !== ".." && !sub.incomplete_reasons.includes("subrepo_limit"));
 }
 
-export interface ExternalEditor { id: string; label: string }
 export const editorIds = ["vscode", "vscode_insiders", "cursor", "windsurf", "zed"];

@@ -1,5 +1,6 @@
 import { setupBusinessIdInput, validBusinessId } from "./business-id";
 import { createChoice } from "./choice";
+import { editRole } from "./profiles";
 import { t } from "./i18n";
 import { input, label, select } from "./provider-editor";
 import type { ThreadSession } from "./session";
@@ -13,6 +14,7 @@ import {
   type WorkflowDraft, type WorkflowDraftIssue,
 } from "./workflow-draft";
 import { createWorkflowModelPicker } from "./workflow-model-picker";
+import { offerDeletionUndo } from "./workflow-edges";
 import { attemptChoices, nextWorkflowId } from "./workflow-fields";
 import "./workflow-node-editor.css";
 
@@ -143,14 +145,14 @@ export function createWorkflowNodeEditor(draft: WorkflowDraft, options: Workflow
   const terminalGroup = group(t("终点", "Terminal"));
   const terminals = element("select");
   terminals.size = 3;
-  const removeTerminal = button(t("移除所选终点…", "Remove selected terminal…"), () => {
+  const removeTerminal = button(t("移除所选终点", "Remove selected terminal"), () => {
     const index = terminals.selectedIndex;
-    if (index < 0) return;
-    confirm(t("移除终点 #", "Remove terminal #") + (index + 1) + " · " + graph.terminal_ids[index] + t("？", "?"), [t("保留节点和连线。", "Nodes and edges will be kept.")], () => {
-      graph.terminal_ids.splice(index, 1);
-      changed();
-      (terminals.length ? terminals : terminalGroup.querySelector("summary")!).focus();
-    });
+    if (index < 0 || !available()) return;
+    const [terminal] = graph.terminal_ids.splice(index, 1);
+    changed();
+    offerDeletionUndo(draft, fields, available, t("已移除终点 · ", "Terminal removed · ") + terminal,
+      () => graph.terminal_ids.splice(index, 0, terminal));
+    (terminals.length ? terminals : terminalGroup.querySelector("summary")!).focus();
   }, "danger-outline");
   terminalGroup.append(label(t("已指定的终点", "Selected terminals"), terminals), removeTerminal,
     element("p", t("在节点属性中指定终点。终点不能是恒星，也不能再引出前置或产物连线。",
@@ -219,6 +221,7 @@ export function createWorkflowNodeEditor(draft: WorkflowDraft, options: Workflow
   }
 
   function remove(node: WorkflowNode, target?: PortTarget) {
+    if (!available() || selected !== node) return;
     const links = workflowReferences(graph, node, target);
     const index = graph.nodes.indexOf(node);
     const title = t("节点 #", "Node #") + (index + 1) + " · " + (node.node_id || t("未命名", "Untitled"))
@@ -230,17 +233,28 @@ export function createWorkflowNodeEditor(draft: WorkflowDraft, options: Workflow
       return t("连线 #", "Edge #") + (graph.edges.indexOf(edge) + 1) + " · " + edgeKinds[edge.kind] + " " + edge.edge_id + " · " + from + " → " + to;
     });
     for (const i of links.terminals) lines.push(t("终点 #", "Terminal #") + (i + 1) + " · " + graph.terminal_ids[i]);
+    if (!target && !lines.length) {
+      apply();
+      offerDeletionUndo(draft, fields, available, t("已移除", "Removed ") + title, () => {
+        graph.nodes.splice(index, 0, node);
+        selected = node;
+        renderNode();
+        options.onSelectNode?.(node);
+      });
+      return;
+    }
     if (!lines.length) lines.push(t("没有关联连线或终点。", "No connected edges or terminals."));
     else lines.unshift(links.ambiguous ? t("存在同名项，以下引用归属不明，将全部保留。",
       "Duplicate IDs make these references ambiguous. All references below will be kept.") : t("以下关联项也将一并移除。", "These related items will also be removed."));
-    confirm(t("移除", "Remove ") + title + t("？", "?"), lines, () => {
+    confirm(t("移除", "Remove ") + title + t("？", "?"), lines, apply);
+    function apply() {
       links.remove();
       if (!target) selected = graph.nodes[Math.min(index, graph.nodes.length - 1)];
       renderNode();
       changed();
       if (!target) options.onSelectNode?.(selected);
       focus(target ? nodeFields[target.direction] ?? nodeFields.node_id! : selected ? picker : addStar);
-    });
+    }
   }
 
   function idControl(node: WorkflowNode, target?: PortTarget) {
@@ -406,6 +420,24 @@ export function createWorkflowNodeEditor(draft: WorkflowDraft, options: Workflow
       });
       nodeFields.profile_ref = pick;
       actions.append(pick);
+      if (options.session.allows("profile_save")) {
+        const kind = node.kind;
+        function shortcut(text: string, original?: ProfileRef) {
+          const edit = button(text, () => {
+            const version = draft.generation();
+            editRole(options.session, kind, original?.scope ?? draft.scope, edit, original, updated => {
+              if (!draft.current(version) || selected !== node || !available()) return;
+              node.profile_ref = updated;
+              renderNode();
+              changed();
+              focus(nodeFields.profile_ref!);
+            });
+          }, "quiet");
+          actions.append(edit);
+        }
+        shortcut(t("新建角色", "New role"));
+        if (ref) shortcut(t("编辑角色", "Edit role"), ref);
+      }
     } else if (node.kind !== "human_gate") {
       group.append(element("p", t("本次连接不能选择模板。", "This connection cannot select templates.")));
     }

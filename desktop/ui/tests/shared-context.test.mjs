@@ -6,7 +6,8 @@ import { build } from "vite";
 // Run with node --test tests/shared-context.test.mjs. Keep the UI bundle in memory.
 async function source(name) {
   const entry = fileURLToPath(new URL(`../src/${name}.ts`, import.meta.url));
-  const bundle = await build({ configFile: false, logLevel: "silent",
+  const bundle = await build({ root: fileURLToPath(new URL("..", import.meta.url)),
+    configFile: false, logLevel: "silent",
     build: { write: false, minify: false, lib: { entry, formats: ["es"] } } });
   const chunk = [bundle].flat()[0].output.find(item => item.type === "chunk" && item.isEntry);
   return import("data:text/javascript;base64," + Buffer.from(chunk.code).toString("base64"));
@@ -22,11 +23,12 @@ const { maxHandoffBytes, maxInputBytes } = await source("types");
 
 const tree_id = "1".repeat(32);
 const run_id = "2".repeat(32);
-const ack = { major: 1, minor: 7, capabilities: ["turn_selection", "turn_handoff", "root_history", "task_history", "shared_context"] };
+const ack = { major: 2, minor: 0, mode: "persistent", instance_id: tree_id, capabilities: ["core"] };
 const scope = { tree_id, workspace: "project" };
 const query = { ...scope, head_seq: "9", target: { driver: "codex", model: "p/other", action: "resume", mode: "agent" } };
 const selection = { driver: "native", model: "p/current", provider: "p", role: "general", requested_mode: "agent",
-  effective_mode: "agent", effective_permission: 15, backend_ref: "source" };
+  effective_mode: "agent", permission_tier: "work", permission_rules: { sha256: "f".repeat(64), restricted: false },
+  effective_permission: 15, backend_ref: "source" };
 const target = { ...selection, driver: "codex", model: "p/other", backend_ref: "previous" };
 const metadata = { source: { seq: "1", selection }, target, base_seq: "9", bytes: 4, sha256: "a".repeat(64), confirmation_sha256: "b".repeat(64) };
 const root = { tree_id, run_id, start_seq: "10", head_seq: "12", selection, handoff_state: "unconfirmed", state: "failed" };
@@ -47,9 +49,8 @@ const imported = { ...metadata, state: "applied", effective_binding: { seq: "12"
   import: { ...route, result: product } };
 
 test("a grant change or a stale draft invalidates the original start and guidance tickets", async () => {
-  for (const present of [false, true]) for (const method of ["start_turn", "steer_turn"]) {
-    const capabilities = ["turn_steering", "media_output", ...ack.capabilities.filter(c => present || c !== "shared_context")];
-    const grant = { ...ack, instance_id: tree_id, capabilities };
+  for (const change of ["rights", "instance"]) for (const method of ["start_turn", "steer_turn"]) {
+    const grant = structuredClone(ack);
     const params = method === "start_turn" ? { workspace: scope.workspace, session_id: tree_id, input }
       : { ...scope, run_id, start_seq: "1", binding_seq: "1", input };
     let calls = 0;
@@ -58,7 +59,8 @@ test("a grant change or a stale draft invalidates the original start and guidanc
       assert.equal(command, method);
       assert.deepEqual(args.__TAURI_TO_IPC_KEY__(), { prepare: tree_id });
       assert.deepEqual(args.__TAURI_TO_IPC_KEY__(), {});
-      grant.capabilities = present ? capabilities.filter(c => c !== "shared_context") : [...capabilities, "shared_context"];
+      if (change === "rights") grant.capabilities = [];
+      else grant.instance_id = run_id;
       return run_id;
     } } };
     try {
@@ -88,7 +90,7 @@ test("shared reads remain on the original instance and discard results after a h
   }
 });
 
-test("all five grants, official authorization and target field limits", () => {
+test("core grant, persistent official authorization and target field limits", () => {
   assert.ok(wire.validRead(query, ack));
   for (const missing of ack.capabilities) {
     const partial = { ...ack, capabilities: ack.capabilities.filter(c => c !== missing) };
@@ -98,8 +100,8 @@ test("all five grants, official authorization and target field limits", () => {
     assert.equal(wire.validConfirmation(confirmation(prepared), partial), false);
   }
   const official = { ...query, target: { ...query.target, driver: "antigravity", action: "replace" } };
-  assert.equal(wire.validRead(official, ack), false);
-  assert.ok(wire.validRead(official, { ...ack, capabilities: [...ack.capabilities, "official_local_auth"] }));
+  assert.equal(wire.validRead(official, { ...ack, mode: "ephemeral" }), false);
+  assert.ok(wire.validRead(official, ack));
   const { mode, ...withoutMode } = query.target;
   assert.ok(wire.validRead({ ...scope, head_seq: "9" }, ack));
   assert.ok(wire.validRead({ ...query, target: { ...withoutMode, mode: "plan" } }, ack));
@@ -286,7 +288,7 @@ test("receipt reports the actual result and fallback without implying delivery",
   assert.equal(valid(route), false);
   assert.equal(valid({ mode: "local", result: product }), false);
   assert.ok(valid({ mode: "local", result: { ...product, mode: "local", attempted: false, reason: "empty" } }));
-  assert.equal(wire.validReceipt(imported, { ...ack, capabilities: ["turn_handoff"] }), false);
+  assert.equal(wire.validReceipt(imported, { ...ack, capabilities: [] }), false);
   for (const change of [{ bytes: 0 }, { bytes: maxHandoffBytes + 1 }, { sha256: "wrong" }, { attempted: false },
     { attempted: "true" }, { reason: "failed" }, { body: "private" }, { mode: "local" }, { mode: "other" }]) {
     assert.equal(valid({ ...route, result: { ...product, ...change } }), false);
@@ -416,10 +418,13 @@ test("previews and stale receipts cannot submit a replacement or change its rece
 });
 
 function handoffCard() {
-  // The card only needs a connected container, text, focus and native button handlers.
+  // A handoff is a modal. Its open state and connection both gate submission.
   const elements = [];
   function node(tag) {
     const el = { tag, isConnected: true, value: "", append() {}, prepend() {}, replaceChildren() {}, setAttribute() {}, querySelector() {},
+      querySelectorAll() { return []; },
+      classList: { remove(name) { el.className = el.className.split(" ").filter(value => value !== name).join(" "); } },
+      showModal() { this.open = true; }, close() { this.open = false; },
       focus() {}, contains() { return false; }, scrollIntoView() {}, remove() { this.isConnected = false; } };
     elements.push(el);
     return el;
@@ -428,7 +433,7 @@ function handoffCard() {
   const session = { root: { ...root, head_seq: "9", effort_locked: false }, generation: 1, selectedTree: tree_id,
     workspace: scope.workspace, caughtUp: true, connection: { status: "connected", negotiated: grant } };
   const draft = { edits: { input: { value: input } }, revision: 1 };
-  globalThis.document = { createElement: node, getElementById: node, querySelector: node };
+  globalThis.document = { body: node("body"), createElement: node, createElementNS: (_, tag) => node(tag), getElementById: node, querySelector: node };
   return { elements, node, grant, session, draft };
 }
 
@@ -490,15 +495,17 @@ test("only one explicit click on a live, unedited replacement preview can submit
     const open = () => {
       elements.length = 0;
       ui.preview({ input, prepare }, draft, { record: replacement, context });
-      const card = elements.find(e => e.className === "chat-card handoff");
-      const button = elements.find(e => e.className === "primary");
+      const card = elements.find(e => e.tag === "dialog" && e.className === "handoff");
+      assert.ok(card.open);
+      const button = elements.find(e => e.tag === "button" && e.className === "warning");
       assert.match(button.textContent, /Compact and start a new session|压缩并新开会话/);
       assert.ok(elements.some(e => e.textContent?.includes(route.model)));
       assert.ok(elements.some(e => e.tag === "code" && e.textContent.includes(plan.sent[0])));
       return { card, button, editor: elements.find(e => e.tag === "textarea") };
     };
     const cancelled = open();
-    cancelled.card.onkeydown({ key: "Escape", preventDefault() {} });
+    cancelled.card.oncancel({ preventDefault() {} });
+    assert.ok(!cancelled.card.open && !cancelled.card.isConnected);
     cancelled.button.onclick({ detail: 0 });
     const edited = open();
     edited.editor.oninput();
@@ -507,7 +514,7 @@ test("only one explicit click on a live, unedited replacement preview can submit
     ui.invalidate();
     for (const expire of [() => { session.generation++; }, () => { session.root = { ...session.root }; },
       () => { draft.revision++; }, () => { draft.edits.model = { value: target.model }; }, () => { grant.instance_id = run_id; },
-      () => { session.selectedTree = run_id; }, card => card.remove()]) {
+      () => { session.selectedTree = run_id; }, card => card.close(), card => card.remove()]) {
       const { button, card } = open();
       expire(card);
       button.onclick({ detail: 1 });

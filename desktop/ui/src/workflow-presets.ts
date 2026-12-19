@@ -1,8 +1,8 @@
 import { t } from "./i18n";
 import { preset, presets, type ProfilePreset } from "./profile-presets";
 import type { ProfilePermission, ProfileRef, ProfileScope, WorkflowNode, WorkflowPresetKey, WorkflowV1 } from "./types";
-import { createWorkflowDraft } from "./workflow-draft";
-import { checkConnections } from "./workflow-edges";
+import { createWorkflowDraft, workflowLimits } from "./workflow-draft";
+import { checkConnections, initialReworks } from "./workflow-edges";
 import { connectTaskSummary } from "./workflow-summary";
 import { workspaceKey } from "./workflow-workspace";
 
@@ -15,7 +15,7 @@ const stages = {
   review: role("代码审查"),
   fix: role("缺陷修复"),
   implementation: preset("planet", "功能开发", "Feature developer",
-    ["按需求实现功能，说明改动和待验证项。", "Implement the feature and summarize changes and remaining checks."], ["file_write"]),
+    ["按需求实现功能，说明改动和待验证项。", "Implement the feature and summarize changes and remaining checks."], ["file_write", "shell"]),
   verification: role("测试验证"),
   backend: role("后端开发"),
   frontend: role("前端开发"),
@@ -31,7 +31,7 @@ function workflow(key: WorkflowPresetKey, name: string, purpose: string, path: S
   for (const planet of planets) for (const key of planet.permissions) permissions.add(key);
   const star = { ...role("交付协调"), permissions: [...permissions] };
   if (permissions.size === 1) star.name = t("只读协调", "Read-only coordinator");
-  return { key, name, purpose, path, returns, roles: [star, ...planets] };
+  return { key, name, purpose, path, returns, roles: [star, ...planets], limits: workflowLimits(returns.length > 0) };
 }
 
 export type WorkflowPreset = ReturnType<typeof workflow>;
@@ -56,6 +56,15 @@ export function stageName(stage: Stage) {
   return stages[stage]?.name ?? t("人工验收", "Human approval");
 }
 
+export function presetBudget(template: WorkflowPreset, graph?: WorkflowV1) {
+  const { default_node_retries: retries, max_reworks_per_edge: cap, max_total_attempts: total } = graph?.limits ?? template.limits;
+  const reworks = (from: Stage, to: Stage) => graph?.edges.find(e => e.kind === "rework" && e.from === from && e.to === to)?.max_reworks
+    ?? initialReworks(template);
+  const summary = [t(`默认重试 ${retries} 次`, `Default retries ${retries}`),
+    cap && t(`单边返工上限 ${cap} 次`, `Rework cap per edge ${cap}`), t(`总尝试上限 ${total} 次`, `Total attempt limit ${total}`)];
+  return { summary: summary.filter(Boolean).join(" · "), reworks };
+}
+
 export function minimumMode(spec: ProfilePreset) {
   return spec.permissions.some(key => key !== "task") ? "agent" : "plan";
 }
@@ -68,7 +77,7 @@ export function presetGraph(template: WorkflowPreset, scope: ProfileScope, workf
   const graph: WorkflowV1 = {
     schema_version: 1, workflow_id, display_name, state: "active", nodes: [star], edges: [],
     terminal_ids: [template.path.at(-1)!],
-    limits: { default_node_retries: 0, max_reworks_per_edge: template.returns.length ? 1 : 0, max_total_attempts: 64 },
+    limits: { ...template.limits },
   };
   const port = (id: Stage) => ({ port_id: id, type_id: id, modality: "text" as const });
   for (const [i, node_id] of template.path.entries()) {
@@ -83,7 +92,7 @@ export function presetGraph(template: WorkflowPreset, scope: ProfileScope, workf
       output_port: from, input_port: from });
   }
   for (const [from, to] of template.returns) {
-    graph.edges.push({ edge_id: from + "_to_" + to, kind: "rework", from, to, on: "changes_requested", max_reworks: 1 });
+    graph.edges.push({ edge_id: from + "_to_" + to, kind: "rework", from, to, on: "changes_requested", max_reworks: initialReworks(graph) });
   }
   if (createWorkflowDraft(scope, graph).check() || checkConnections(graph)) throw { code: "workflow_invalid" };
   return graph;

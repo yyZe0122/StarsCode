@@ -7,11 +7,12 @@ import type {
   WorkflowV1, WorkflowWriteReceipt,
 } from "./types";
 import { workflowDetail } from "./workflow-detail";
-import { diagnosticText, resolveWorkflowLocation, workflowProblem, type WorkflowLocation } from "./workflow-diagnostics";
+import { diagnosticText, resolveWorkflowLocation, workflowProblem, workflowReport, type WorkflowLocation } from "./workflow-diagnostics";
 import { validBusinessId } from "./business-id";
 import { createWorkflowDraft } from "./workflow-draft";
 import { createWorkflowGraphEditor } from "./workflow-graph-editor";
 import { verifyWorkflowModels } from "./workflow-model-choice";
+import { mountSavedRun, startPreflight } from "./workflow-start";
 import "./workflow-management.css";
 
 const labels = { create: t("新建", "Create"), save: t("保存", "Save"), archive: t("归档", "Archive"), restore: t("恢复", "Restore"), delete: t("永久删除", "Delete permanently") };
@@ -29,6 +30,7 @@ interface Management {
   scope: ProfileScope;
   action: WorkflowAction;
   saved: WorkflowGetResult | undefined;
+  budget?: WorkflowV1;
   check: WorkflowCheck | undefined;
   authorize(): WriteGuard | undefined;
   suspend(text: string, focus: boolean): void;
@@ -57,6 +59,50 @@ function impact(action: WorkflowAction, scope: ProfileScope, archived: boolean) 
 function describe(saved: WorkflowGetResult) {
   const { workflow: { workflow_id, display_name, state }, scope, revision } = saved;
   return workflowDetail(saved, { workflow_id, display_name, state, scope, revision });
+}
+
+function samePorts(before: WorkflowV1["nodes"][number]["inputs"], after: WorkflowV1["nodes"][number]["inputs"]) {
+  const left = before ?? [];
+  const right = after ?? [];
+  if (left.length !== right.length) return false;
+  const byId = new Map(left.map(port => [port.port_id, port]));
+  if (byId.size !== left.length || new Set(right.map(port => port.port_id)).size !== right.length) return false;
+  return right.every(port => {
+    const prior = byId.get(port.port_id);
+    return prior?.type_id === port.type_id && prior.modality === port.modality;
+  });
+}
+
+function sameExecution(before: WorkflowV1, after: WorkflowV1) {
+  if (before.workflow_id !== after.workflow_id || before.state !== after.state
+    || before.workflow_preset !== after.workflow_preset
+    || before.limits.default_node_retries !== after.limits.default_node_retries
+    || before.limits.max_reworks_per_edge !== after.limits.max_reworks_per_edge
+    || before.limits.max_total_attempts !== after.limits.max_total_attempts) return false;
+  const terminals = new Set(before.terminal_ids);
+  if (terminals.size !== before.terminal_ids.length || terminals.size !== after.terminal_ids.length
+    || new Set(after.terminal_ids).size !== terminals.size || after.terminal_ids.some(id => !terminals.has(id))) return false;
+  if (before.nodes.length !== after.nodes.length || before.edges.length !== after.edges.length) return false;
+  const nodes = new Map(before.nodes.map(node => [node.node_id, node]));
+  if (nodes.size !== before.nodes.length || new Set(after.nodes.map(node => node.node_id)).size !== nodes.size) return false;
+  if (!after.nodes.every(node => {
+    const prior = nodes.get(node.node_id);
+    return prior?.kind === node.kind && prior.model === node.model
+      && (prior.kind === "star" || (prior.required !== false) === (node.required !== false))
+      && prior.max_retries === node.max_retries
+      && prior.profile_ref?.scope === node.profile_ref?.scope
+      && prior.profile_ref?.profile_id === node.profile_ref?.profile_id
+      && prior.profile_ref?.revision === node.profile_ref?.revision
+      && samePorts(prior.inputs, node.inputs) && samePorts(prior.outputs, node.outputs);
+  })) return false;
+  const edges = new Map(before.edges.map(edge => [edge.edge_id, edge]));
+  if (edges.size !== before.edges.length || new Set(after.edges.map(edge => edge.edge_id)).size !== edges.size) return false;
+  return after.edges.every(edge => {
+    const prior = edges.get(edge.edge_id);
+    return prior?.kind === edge.kind && prior.from === edge.from && prior.to === edge.to
+      && prior.output_port === edge.output_port && prior.input_port === edge.input_port
+      && prior.on === edge.on && prior.max_reworks === edge.max_reworks;
+  });
 }
 
 type Phase = "edit" | "confirm" | "writing" | "review" | "unknown" | "done";
@@ -107,7 +153,7 @@ export function openWorkflowManagement(options: Management) {
   let message = "";
   const available = () => dialog.open && grant.current();
   const editing = () => phase === "edit" && !discard && available();
-  const draft = action === "save" || action === "create" ? createWorkflowDraft(scope, saved?.workflow) : undefined;
+  const draft = !options.budget && (action === "save" || action === "create") ? createWorkflowDraft(scope, saved?.workflow) : undefined;
   const editor = draft && createWorkflowGraphEditor(draft, session, editing);
   if (editor) dialog.append(editor.fields);
   const generation = () => draft?.generation() ?? 0;
@@ -148,7 +194,7 @@ export function openWorkflowManagement(options: Management) {
     if (preview) {
       preview.disabled = dirty || !editing();
       preview.removeAttribute("aria-disabled");
-      preview.title = dirty ? t("请先保存，再从目录重选有效版本。", "Save first, then select the effective version again from the catalog.") : t("预检已保存的有效版本", "Run preflight on the saved effective version");
+      preview.title = dirty ? t("请先保存，再预检有效版本。", "Save first to check the effective version.") : t("预检已保存的有效版本", "Run preflight on the saved effective version");
     }
   }
 
@@ -171,19 +217,30 @@ export function openWorkflowManagement(options: Management) {
     }
     if (edit) {
       button(t("返回", "Back"), back, "quiet");
+      button(t("暂存草稿", "Keep draft"), () => {
+        id = draft!.graph.workflow_id;
+        message = t("草稿保存在本窗口。点击「查看操作」继续编辑，启用前需通过完整校验。",
+          "Draft kept in this window. View action to continue editing. Activation requires full validation.");
+        suspend();
+      }, "quiet");
       if (check) preview = button(t("预检", "Preflight"), preflight);
-      button(name + "…", prepare, "primary").disabled = !editing();
+      button(action === "save" ? name : name + "…", prepare, "primary").disabled = !editing();
       editTitle();
       return;
     }
     const reviewing = phase === "review" || phase === "unknown" || phase === "done";
     heading.textContent = discard ? t("放弃未保存的群星系统？", "Discard the unsaved workflow?") : phase === "writing" ? t("正在", "In progress · ") + name + "…"
+      : phase === "done" && receipt ? t("操作完成", "Update complete")
       : reviewing ? t("核对群星系统", "Review workflow")
       : locale === "zh-CN" ? `确认${name}群星系统？` : `Confirm workflow action · ${name}`;
     heading.title = heading.textContent;
     const shownId = discard ? draft!.graph.workflow_id : id;
     version.textContent = `${layers[scope]} · ${shownId || t("未命名", "Untitled")}`;
     version.title = revision;
+    if (phase === "done" && receipt) {
+      version.textContent += " · " + receipt.revision.slice(0, 12);
+      version.title = receipt.revision;
+    }
     identity.replaceChildren(element("dt", t("工作区", "Workspace")), element("dd", workspace || t("未打开项目", "No project open")),
       element("dt", t("物理层", "Storage scope")), element("dd", layers[scope]), element("dt", t("群星系统 ID", "Workflow ID")), element("dd", shownId || t("未填写", "Not entered")),
       element("dt", t("基准版本", "Base version")), element("dd", revision));
@@ -192,15 +249,17 @@ export function openWorkflowManagement(options: Management) {
     warning.textContent = discard ? t("未保存的群星系统及未确认的连线将丢失。", "The unsaved workflow and any unconfirmed edge changes will be lost.")
       : reviewing || phase === "writing" ? message : impact(action, scope, saved?.workflow.state === "archived");
     if (phase === "confirm" && !discard) {
-      if (proposal?.workflow?.nodes.some(node => node.model !== undefined)
-          && !grant.ack.capabilities.includes("workflow_model_selection")) {
-        warning.textContent = t("此图含节点模型。本次连接缺少 workflow_model_selection，不能保存或恢复，原选择已保留。",
-          "This workflow specifies node models. Without workflow_model_selection, this connection cannot save or restore it. Your selections were kept.");
-        button(editor ? t("继续编辑", "Continue editing") : t("取消", "Cancel"), back);
-        return;
-      }
+      if (options.budget) warning.textContent = t("仅更新沿用旧默认值的预算。请核对下方节点重试、返工和总尝试上限。角色、模型和布局保持不变，已启动的实例不受影响。",
+        "Only limits matching the old defaults will change. Review retries, reworks and total attempts below. Roles, models, layout and existing runs stay unchanged.");
       if (scope === "project" && proposal?.workflow) warning.textContent += t(" 项目群星系统可随 Git 分享，请勿写入凭据或宿主配置。",
         " Project workflows can be shared via Git. Omit credentials and host settings.");
+      if (action === "save" && scope !== "global" && proposal?.workflow?.state === "active") {
+        warning.textContent += t(" 此版本可能遮蔽下层同名工作流。", " This version may override a lower-scope workflow with the same ID.");
+      }
+      if (!options.budget && saved && proposal?.workflow && !sameExecution(saved.workflow, proposal.workflow)) {
+        warning.textContent += t(" 图结构、人工门、次数上限、角色绑定或指定模型已变化。清除指定模型后将使用角色设置或自动选模。",
+          " Graph structure, human gates, limits, role assignments or models changed. Clearing an explicit model uses the role setting or automatic selection.");
+      }
       if (proposal?.workflow) warning.textContent += t(" 下方为待提交的图，所列版本为写入前的基准。",
         " The graph below will be submitted. The version shown is the base version before the update.");
     }
@@ -342,7 +401,7 @@ export function openWorkflowManagement(options: Management) {
     // read() also refuses an unfinished edge form, even if the underlying
     // graph is still byte-for-byte identical to the saved version.
     const workflow = editor ? editor.read() : action === "restore"
-      ? { ...structuredClone(saved!.workflow), state: "active" as const } : undefined;
+      ? { ...structuredClone(saved!.workflow), state: "active" as const } : options.budget;
     if (editor && !workflow) return;
     if (workflow && occupied?.scope === scope && workflow.workflow_id === occupied.id) {
       output.textContent = t("此 ID 已有文件，请改用其他 ID 新建。",
@@ -358,11 +417,15 @@ export function openWorkflowManagement(options: Management) {
     const graph = workflow ?? saved!.workflow;
     reviewView = describe({ scope, revision, workflow: graph });
     comparison.replaceChildren(reviewView.body);
+    if (editor && action === "save" && saved && workflow && scope === saved.scope && revision === saved.revision
+        && saved.workflow.state === workflow.state && sameExecution(saved.workflow, workflow)) {
+      return void submit(true);
+    }
     show();
     focusStart();
   }
 
-  async function submit() {
+  async function submit(direct = false) {
     if (!available() || phase !== "confirm" || !proposal || discard || generation() !== proposal.generation) return;
     const confirmed = proposal;
     const { ack } = grant;
@@ -378,6 +441,18 @@ export function openWorkflowManagement(options: Management) {
     show();
     body.focus();
     try {
+      if (direct && scope !== "global" && confirmed.workflow?.state === "active") {
+        const lower: ProfileScope[] = scope === "project" ? ["workspace", "global"] : ["global"];
+        const overrides = await Promise.all(lower.map(layer => readLayer(id, layer)
+          .then(file => file !== "absent" && file.workflow.state === "active", () => true)));
+        if (!current()) throw { code: "write_not_submitted" };
+        if (overrides.some(Boolean)) {
+          phase = "confirm";
+          show();
+          focusStart();
+          return;
+        }
+      }
       if (draft && confirmed.workflow) {
         const picks = draft.graph.nodes.flatMap(node => {
           const pick = draft.model(node);
@@ -402,8 +477,8 @@ export function openWorkflowManagement(options: Management) {
         : await workflow_save({ params: { ...params, workflow: confirmed.workflow! }, ack, current });
       phase = "done";
       message = (locale === "zh-CN"
-        ? `${layers[scope]}群星系统 ${id} 已${name}。请从目录重新选择。`
-        : `${layers[scope]} workflow ${id} · Action completed · ${name}. Select a workflow from the catalog.`);
+        ? `${layers[scope]}群星系统 ${id} 已${name}。`
+        : `${layers[scope]} workflow ${id} · Action completed · ${name}.`);
       comparison.replaceChildren();
     } catch (error) {
       const failure = error as BridgeError;
@@ -444,9 +519,7 @@ export function openWorkflowManagement(options: Management) {
   }
 
   function readable() {
-    const state = session.connection;
-    return (!workspace || workspace === session.workspace) && state.status === "connected"
-      && state.negotiated.major === 1 && state.negotiated.minor === 7 && state.negotiated.capabilities.includes("workflows_read");
+    return (!workspace || workspace === session.workspace) && session.allows("workflow_get");
   }
 
   async function readLayer(workflow_id: string, layer?: ProfileScope): Promise<FileVersion> {
@@ -461,6 +534,43 @@ export function openWorkflowManagement(options: Management) {
       if ((error as BridgeError)?.code === "not_found") return "absent";
       throw error;
     }
+  }
+
+  function savedActions(file: WorkflowGetResult, detail: ReturnType<typeof workflowDetail>, token: number) {
+    const ref = { scope: file.scope, workflow_id: file.workflow.workflow_id, revision: file.revision };
+    const { ack } = grant;
+    const current = () => phase === "done" && token === epoch && available() && readable()
+      && grant.ack === ack && detail.body.isConnected;
+    async function effective() {
+      const active = await readLayer(ref.workflow_id);
+      if (!current() || active === "absent" || active.scope !== ref.scope || active.revision !== ref.revision) {
+        throw { code: "workflow_conflict" };
+      }
+      return active;
+    }
+    const locate = (target: WorkflowLocation) => current() && detail.locate(target);
+    if (ack.capabilities.includes("workflows")) {
+      const check = element("button", t("预检", "Preflight"), "primary");
+      check.onclick = async event => {
+        if (event.detail > 1 || check.disabled || !current()) return;
+        check.disabled = true;
+        detail.output.textContent = t("正在预检已保存的版本…", "Checking the saved version…");
+        try {
+          const active = await effective();
+          const report = await startPreflight(ack, workspace, ref, active.workflow);
+          if (current()) detail.output.replaceChildren(workflowReport(report, active.workflow, locate));
+        } catch (error) {
+          if (current()) detail.output.replaceChildren(workflowProblem(error));
+        } finally {
+          check.disabled = false;
+        }
+      };
+      detail.actions.append(check);
+    }
+    mountSavedRun(session, { workspace, scope: undefined, ref, saved: file, current, effective, locate }, detail.actions, () => {
+      finish();
+      panel.closest("dialog")?.requestClose();
+    });
   }
 
   async function verify() {
@@ -484,7 +594,16 @@ export function openWorkflowManagement(options: Management) {
       const file = physical.value;
       latest = { file, grant: authorization };
       if (file === "absent") comparison.prepend(element("p", t("此层当前没有同 ID 的群星系统。", "This scope has no workflow with that ID.")));
-      else comparison.prepend(element("h3", t("当前文件", "Current file")), describe(file).body);
+      else {
+        const detail = describe(file);
+        comparison.prepend(element("h3", t("当前文件", "Current file")), detail.body);
+        const active = effective?.status === "fulfilled" ? effective.value : undefined;
+        if (phase === "done" && receipt?.state === "active" && receipt.revision === file.revision
+          && active && active !== "absent" && active.scope === file.scope && active.revision === file.revision
+          && file.workflow.state === "active" && !file.diagnostic && !active.diagnostic && grant.current()) {
+          savedActions(file, detail, token);
+        }
+      }
       if (receipt && (file === "absent" ? receipt.revision !== "absent"
         : file.revision !== receipt.revision || file.workflow.state !== receipt.state)) {
         comparison.prepend(element("p", t("当前文件与写入回执不同，请核对其他修改。",

@@ -1,121 +1,185 @@
-import { workflows_list, type WorkflowWorkspace } from "./bridge";
+import { workflows_list } from "./bridge";
 import { compareBusinessIds, validBusinessId } from "./business-id";
 import { t } from "./i18n";
 import type { ThreadSession } from "./session";
 import { element } from "./turn";
-import type { WorkflowSummary, WorkflowsListParams } from "./types";
-import { workflowSource } from "./workflow-detail";
+import type { WorkflowRef, WorkflowSummary, WorkflowsListParams } from "./types";
 import { diagnosticText } from "./workflow-diagnostics";
+import { workflowPresets } from "./workflow-presets";
+import { openWorkflowPresets } from "./workflow-preset-library";
 import type { createWorkflowStart } from "./workflow-start";
+import { workspaceKey } from "./workflow-workspace";
 
-export function createWorkflowHome(session: ThreadSession, starts: ReturnType<typeof createWorkflowStart>) {
-  const { targets } = starts;
-  const section = element("section", "", "enabled-workflows");
-  const heading = element("h3", t("已启用工作流", "Enabled workflows"));
-  heading.tabIndex = -1;
+export function createWorkflowHome(session: ThreadSession, starts: ReturnType<typeof createWorkflowStart>,
+  newTask: () => void) {
+  const launch = document.getElementById("workflow-launch")!;
+  const project = element("details");
   const target = element("div");
-  const list = element("ul");
+  project.append(element("summary", t("运行目录", "Run folder")), target);
+  const selector = element("select");
+  const label = element("label", t("星链", "Chain"));
+  const refresh = element("button", t("刷新", "Refresh"), "quiet");
+  const bar = element("div", "", "chain-select line");
+  label.append(selector);
+  bar.append(label, refresh);
   const message = element("p", "", "workflow-muted");
   message.setAttribute("role", "status");
-  const more = element("button", t("显示更多", "Show more"), "quiet");
-  section.append(target, heading, list, message, more);
+  const host = element("section", "", "workflow-start inline-start");
+  launch.append(bar, message, host, project);
+  const recent = new Map<string, string>();
+  const pending = new Map<string, { host: HTMLElement; form: ReturnType<typeof openWorkflowPresets> }>();
+  let active: ReturnType<typeof openWorkflowPresets> | undefined;
   let epoch = 0;
-  let chooseProject: ((event: MouseEvent) => void) | undefined;
+  let signature = "";
+  let connection = session.connection;
+  let expected: (WorkflowRef & { workspace: string }) | undefined;
+  let enabled: WorkflowSummary[] = [];
+  const refKey = (ref: WorkflowRef) => ref.scope + "/" + ref.workflow_id;
+  const key = () => workspaceKey(session.workspace);
 
-  function row(item: WorkflowSummary, global: WorkflowWorkspace | undefined, current: () => boolean) {
-    const { workflow_id, revision, scope, display_name, diagnostic } = item;
-    const entry = element("li");
-    const text = element("div");
-    text.append(element("strong", display_name), element("code", workflow_id), element("span", workflowSource(item)));
-    if (diagnostic) text.append(element("p", diagnosticText(diagnostic), "workflow-start-warning"));
-    const run = element("button", t("运行…", "Run…"), "primary");
-    run.setAttribute("aria-haspopup", "dialog");
-    run.setAttribute("aria-label", [run.textContent, display_name, workflow_id].join(" · "));
-    const allowed = () => session.connection.status === "connected" && session.connection.negotiated.capabilities.includes("workflows_run");
-    run.disabled = !!diagnostic || !allowed() || !global && targets.globalTarget(session.workspace);
-    if (!allowed()) run.title = t("本次连接缺少启动权限。", "Workflow launch access required.");
-    run.onclick = event => {
-      if (event.detail > 1 || run.disabled || !list.contains(run) || !current() || !allowed()) return;
-      void starts.openHome({ workflow_id, revision, scope }, run, current);
-    };
-    entry.append(text, run);
-    return entry;
+  function detach() {
+    starts.reset();
+    if (active) {
+      for (const cached of pending.values()) if (cached.form === active) cached.host.hidden = true;
+      if (!active.retained) {
+        active.dismiss();
+        for (const [id, cached] of pending) if (cached.form === active) pending.delete(id);
+      }
+      active = undefined;
+    }
+    host.replaceChildren();
+    host.hidden = true;
+  }
+
+  function choose() {
+    detach();
+    const value = selector.value;
+    if (!value) return;
+    recent.set(key(), value);
+    const item = enabled.find(row => refKey(row) === value);
+    host.hidden = false;
+    message.textContent = "";
+    if (item) {
+      if (item.diagnostic) message.textContent = diagnosticText(item.diagnostic);
+      else if (expected && expected.workspace === key() && (refKey(expected) !== value || expected.revision !== item.revision)) {
+        message.textContent = t("星链版本已变化。请重新选择后核对运行计划。", "Chain revision changed. Select it again to review the plan.");
+        selector.value = "";
+      } else starts.inline({ scope: item.scope, workflow_id: item.workflow_id, revision: item.revision }, host);
+    } else {
+      const preset = workflowPresets.find(row => row.key === value)!;
+      const id = JSON.stringify([key(), value]);
+      const cached = pending.get(id);
+      if (cached) {
+        cached.host.hidden = false;
+        host.append(cached.host);
+        active = cached.form;
+        active.update();
+      } else {
+        const box = element("section", "", "quick-preset");
+        host.append(box);
+        const release = () => {
+          pending.delete(id);
+          if (active === form) active = undefined;
+        };
+        const form = openWorkflowPresets(box, session, () => {
+          selector.value = "";
+          detach();
+          selector.focus();
+        }, release, starts, release, preset);
+        active = form;
+        pending.set(id, { host: box, form });
+      }
+    }
+    expected = undefined;
   }
 
   async function reload() {
     const token = ++epoch;
-    const { connection, workspace } = session;
-    if (section.contains(document.activeElement)) heading.focus();
-    more.hidden = true;
-    list.replaceChildren();
+    const { connection, workspace, generation } = session;
+    const current = () => token === epoch && connection === session.connection && workspace === session.workspace
+      && generation === session.generation && !launch.hidden;
+    detach();
+    selector.replaceChildren(new Option(t("选择星链…", "Choose a chain…"), ""));
     target.replaceChildren();
-    chooseProject = undefined;
+    selector.disabled = true;
+    project.open = !workspace;
+    refresh.disabled = connection.status !== "connected";
     if (connection.status !== "connected") {
-      message.textContent = t("连接本机 Core 后查看已启用工作流。", "Connect to the local Core to see enabled workflows.");
+      message.textContent = t("请先连接本机 Core。", "Connect to the local Core first.");
       return;
     }
-    const ack = connection.negotiated;
-    const instance = ack.instance_id;
-    const current = () => token === epoch && session.workspace === workspace && session.connection === connection
-      && connection.status === "connected" && connection.negotiated === ack && instance === ack.instance_id;
-    message.textContent = t("正在读取工作流…", "Loading workflows…");
-    const global = await targets.preview();
+    message.textContent = t("正在核对可用星链…", "Checking available chains…");
+    const global = await starts.targets.preview();
     if (!current()) return;
-    const controls = targets.controls(global, current, path => {
-      if (targets.use(path) && current()) void reload();
-    });
-    chooseProject = controls.chooseProject;
-    target.append(controls.box);
-    const readable = () => current() && ack.capabilities.includes("workflows_read");
-    if (!readable()) {
-      message.textContent = t("本次连接没有工作流读取权限。", "This connection cannot read workflows.");
+    target.append(starts.targets.controls(global, current, path => {
+      if (current() && starts.targets.use(path) && current()) void reload();
+    }).box);
+    if (!workspace || !session.allows("workflow_start") || session.worktreeCleaned) {
+      message.textContent = !workspace ? t("选择项目或使用全局目录开始。", "Choose a project or use the global folder.")
+        : t("此目录或连接无法启动自动化任务。", "This folder or connection cannot start an automation.");
       return;
     }
-    const physical = targets.globalTarget(workspace);
+    enabled = [];
+    const physical = starts.targets.globalTarget(workspace);
     let cursor = "";
-    async function load() {
-      if (!readable()) return;
-      more.disabled = true;
-      try {
-        // A physical page can contain only archived rows. Advance with the
-        // original ID from Core even when there is nothing to render yet.
-        for (;;) {
-          const params: WorkflowsListParams = physical ? { scope: "global" } : { workspace };
-          if (cursor) params.after_id = cursor;
-          const page = await workflows_list({ params });
-          if (!readable()) return;
-          let last = cursor;
-          if (typeof page.truncated !== "boolean" || !Array.isArray(page.workflows)) throw new Error();
-          for (const item of page.workflows) {
-            if (!validBusinessId(item.workflow_id) || compareBusinessIds(item.workflow_id, last) <= 0
-                || !/^[a-f0-9]{64}$/.test(item.revision) || !item.display_name.trim()
-                || (physical ? item.scope !== "global" || !["active", "archived"].includes(item.state)
-                  : !["global", "workspace", "project"].includes(item.scope) || item.state !== "active" || item.shadowed_by)) {
-              throw new Error();
-            }
-            last = item.workflow_id;
-          }
-          if (page.truncated ? last === cursor || page.next_after_id !== last : page.next_after_id !== undefined) throw new Error();
-          const rows = page.workflows.filter(item => item.state === "active").map(item => row(item, global, readable));
-          list.append(...rows);
-          cursor = last;
-          if (page.truncated && !rows.length) continue;
-          more.hidden = !page.truncated;
-          more.disabled = false;
-          message.textContent = list.children.length ? "" : t("还没有已启用的工作流。可从预设开始。",
-            "No enabled workflows yet. Start with a preset.");
-          if (more.hidden && document.activeElement === more) heading.focus();
-          break;
+    try {
+      for (;;) {
+        const params: WorkflowsListParams = physical ? { scope: "global" } : { workspace };
+        if (cursor) params.after_id = cursor;
+        const page = await workflows_list({ params });
+        if (!current()) return;
+        let last = cursor;
+        for (const item of page.workflows) {
+          if (!validBusinessId(item.workflow_id) || compareBusinessIds(item.workflow_id, last) <= 0
+            || !/^[a-f0-9]{64}$/.test(item.revision) || !item.display_name.trim()
+            || (physical ? item.scope !== "global" : item.state !== "active" || item.shadowed_by)) throw new Error();
+          last = item.workflow_id;
+          if (item.state === "active") enabled.push(item);
         }
-      } catch {
-        if (!readable()) return;
-        more.hidden = true;
-        message.textContent = t("工作流读取失败，请刷新重试。", "Could not load workflows. Refresh to retry.");
+        if (!page.truncated) break;
+        if (last === cursor || page.next_after_id !== last) throw new Error();
+        cursor = last;
       }
+    } catch {
+      if (current()) message.textContent = t("星链目录读取失败，请刷新重试。", "Could not load chains. Refresh to retry.");
+      return;
     }
-    more.onclick = () => { if (!more.disabled && !more.hidden) void load(); };
-    await load();
+    const saved = element("optgroup");
+    saved.label = t("已启用", "Enabled");
+    for (const row of enabled) saved.append(new Option(row.display_name + " · " + row.workflow_id, refKey(row)));
+    const builtIn = element("optgroup");
+    builtIn.label = t("内置预设", "Built-in presets");
+    for (const row of workflowPresets) builtIn.append(new Option(row.name, row.key));
+    selector.append(saved, builtIn);
+    selector.disabled = false;
+    selector.value = recent.get(key()) ?? (enabled.length ? refKey(enabled[0]) : workflowPresets[0].key);
+    if (!selector.value) {
+      message.textContent = t("上次选择的星链已不可用，请重选。任务草稿已保留。", "Chain unavailable. Choose another. Your task draft is safe.");
+      expected = undefined;
+      return;
+    }
+    choose();
   }
+  selector.onchange = () => { expected = undefined; choose(); };
+  refresh.onclick = () => void reload();
 
-  return { section, reload, chooseProject(event: MouseEvent) { chooseProject?.(event); }, pause() { epoch++; } };
+  function update(visible: boolean) {
+    const next = visible && !session.selectedTree
+      ? JSON.stringify([session.generation, session.workspace, session.connection.status, session.worktreeCleaned]) : "";
+    launch.hidden = !next;
+    if (signature === next && session.connection === connection) return;
+    connection = session.connection;
+    signature = next;
+    if (next) void reload();
+    else { epoch++; detach(); }
+  }
+  function use(ref: WorkflowRef) {
+    recent.set(key(), refKey(ref));
+    expected = { ...ref, workspace: key() };
+    signature = "";
+    newTask();
+    update(true);
+  }
+  starts.onUse(use);
+  return { update, use, reload };
 }

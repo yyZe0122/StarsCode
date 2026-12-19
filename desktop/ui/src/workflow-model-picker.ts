@@ -1,3 +1,4 @@
+import { supportsMethod } from "./protocol-helpers";
 import { t } from "./i18n";
 import { catalogModel, sameModel, sources, type TurnModel } from "./model-candidates";
 import { verifyWorkflowModels, workflowModelChoice, type WorkflowPick } from "./workflow-model-choice";
@@ -81,9 +82,7 @@ export function createWorkflowModelPicker(session: ThreadSession, options: Optio
     const ack = connection.negotiated;
     const current = () => token === epoch && options.current() && session.connection === connection
       && session.workspace === workspace && connection.negotiated === ack;
-    allowed = () => current() && ack.major === 1 && ack.minor === 7
-      && ack.capabilities.includes(running ? "workflows_run" : "workflows_manage")
-      && ack.capabilities.includes("workflow_model_selection");
+    allowed = () => current() && supportsMethod(ack, running ? "workflow_start" : "workflow_save");
     const ref = node.profile_ref;
     picker = workflowModelChoice({
       ack, view, kind: node.kind, label: title, value: options.value, generation: options.generation,
@@ -93,10 +92,10 @@ export function createWorkflowModelPicker(session: ThreadSession, options: Optio
     main = undefined;
     inherited = running && node.model ? t("继承图中恒星 ", "Inherit the workflow’s star model · ") + node.model : t("继承模板绑定", "Inherit template binding");
     retry.hidden = true;
-    lock = !ref ? t("请先绑定模板", "Bind a template first") : !ack.capabilities.includes("agent_profiles_read")
+    lock = !ref ? t("请先绑定模板", "Bind a template first") : !ack.capabilities.includes("profiles")
       ? t("缺少模板读取权限，无法核对绑定", "Cannot check the binding without permission to read templates") : t("正在核对模板…", "Checking template…");
     render();
-    if (!ref || !ack.capabilities.includes("agent_profiles_read")) return;
+    if (!ref || !ack.capabilities.includes("profiles")) return;
     try {
       const { profile } = await createProfileReader(session, current).get(ref, running ? undefined : ref.scope);
       if (!current()) return;
@@ -107,12 +106,12 @@ export function createWorkflowModelPicker(session: ThreadSession, options: Optio
           "This template uses Antigravity CLI, which cannot run workflows")
           : t("模板锁定 · ", "Fixed by template · ") + profileModelLabels(profile).join(" → ");
       } else {
-        lock = allowed() ? undefined : t("缺少 workflow_model_selection 权限", "Missing workflow_model_selection permission");
+        lock = allowed() ? undefined : t("缺少 workflows 权限", "Missing workflows permission");
         if (node.kind === "planet") {
           inherited = t("自动分配 · 恒星在首次派发时选择", "Automatic · Chosen by the star on first dispatch");
         } else if (!running || !node.model) {
           inherited = t("自动分配 · 主模型在启动时选择", "Automatic · Chosen by the main model at launch");
-          if (ack.capabilities.includes("config_catalog")) {
+          if (ack.capabilities.includes("profiles")) {
             const binding = await catalogModel(view, current).catch(() => undefined);
             if (!current()) return;
             main = binding ?? null;

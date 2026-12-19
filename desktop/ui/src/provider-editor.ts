@@ -1,16 +1,19 @@
 import { t } from "./i18n";
-import { firstTurnHint, invalid, officialConnection, pathError, requestPaths, validBaseURL, validOfficialId, validProgram } from "./first-setup";
+import {
+  firstTurnHint, independentKey, invalid, officialConnection, nativeProgramHint, pathError, protocolOptions, requestPaths,
+  validBaseURL, validOfficialId, validProgram,
+} from "./first-setup";
 import { commandFields } from "./acp-command";
 import { providerMetadata } from "./provider-metadata";
 import { canConfigureACP } from "./bridge";
 import { acpProducts, officialProducts, officialPrograms } from "./model-presets";
 import { discoveredEfforts, localProduct, officialDiscovery } from "./official-discovery";
-import { officialRows } from "./official-list";
+import type { ProviderConsole } from "./provider-console";
 import { filePicker } from "./path-picker";
 import { httpProtocol, offerOption, type SavedSource } from "./settings-choices";
 import { element } from "./turn";
 import type {
-  ConfigOperation, CredentialRef, CredentialView, HttpProviderFields, Negotiated, OfficialDriver, OfficialProviderFields,
+  ConfigOperation, CredentialRef, CredentialView, HttpProviderFields, Negotiated, OfficialDriver, OfficialModel, OfficialProviderFields,
   OptionsFields, OptionsView, ProviderLocale, ProviderView,
 } from "./types";
 
@@ -51,17 +54,27 @@ export function source(view: CredentialView) {
     view.process_override ? t("进程环境优先", "Process environment takes priority") : t("无进程覆盖", "No process override")].join(" · ");
 }
 
+export function credentialStatus(view: CredentialView) {
+  if (view.source === "file") return t("文件引用", "File reference");
+  if (view.process_override) return t("已配置（进程环境优先）", "Configured (process override)");
+  return view.source === "literal" || view.local_set ? t("已配置", "Configured") : t("未配置", "Not configured");
+}
+
 export type Removal = { title: string; detail: string; cancel(): void };
 
 const literalWarning = t("清除或替换会永久删除配置中的字面值，无法恢复。",
   "Clearing or replacing this credential permanently deletes the literal from the configuration. It cannot be recovered.");
-const envHint = t("清除引用会保留本地 env 密钥。", "Clearing the reference keeps the key in the local env file.");
+const envHint = t("清除引用会保留本机 env 中的值和进程环境变量。要删除本地值，请先打开「管理本地凭据」。",
+  "Clearing a reference keeps the local env value and any process override. To delete the local value, open Manage local credentials first.");
+const fileHint = t("清除或替换会移除文件引用。原文件保留，无法在这里恢复原路径。",
+  "Clearing or replacing the reference keeps the file. You can’t restore its original path here.");
 
 export function credentialRemovalHint(options?: OptionsView) {
   if (!options) return "";
   const sources = [options.apiKey, ...Object.values(options.headers ?? {})].map(ref => ref.source);
   return (sources.includes("literal") ? t("配置中的凭据字面值将永久删除，无法恢复。", " Credential literals in the configuration will be permanently deleted.") : "")
-    + (sources.includes("env") ? t("保留本地 env 密钥。", " Keys in the local env file are kept.") : "");
+    + (sources.includes("env") ? t("保留本地 env 密钥。", " Keys in the local env file are kept.") : "")
+    + (sources.includes("file") ? t("保留凭据文件。", " Credential files are kept.") : "");
 }
 
 // First setup already has its own optional API key field.
@@ -83,12 +96,11 @@ export function references(root: HTMLElement, sourceOf: SavedSource, provider?: 
     const header = input("", t("如 Authorization", "e.g. Authorization"));
     const title = element("p");
     const hint = element("p", "", "setup-hint");
-    let literal = view?.source === "literal";
-    // Only a known env reference or an absent API key can be restored after
-    // staging. Omit a masked value instead of trying to reconstruct it.
-    const initial: CredentialRef | undefined = view?.source === "env" && view.key ? `{env:${view.key}}`
-      : name === undefined && view?.source === "none" ? "" : undefined;
-    let current = initial;
+    let kind = view?.source ?? "none";
+    // Masked values can only be kept by omission. A new header is absent
+    // until the write succeeds, even after its name is fixed for submission.
+    let current: CredentialRef | undefined = view?.source === "env" && view.key ? `{env:${view.key}}`
+      : name === "" || name === undefined && kind === "none" ? "" : undefined;
     function showAction() {
       block.dataset.reference = name ? "header:" + name : "apiKey";
       title.textContent = name ? t("请求头 · ", "Request header · ") + name : t("API 密钥", "API key");
@@ -97,7 +109,8 @@ export function references(root: HTMLElement, sourceOf: SavedSource, provider?: 
     }
     action.oninput = () => { env.hidden = action.value !== "bind"; };
     if (name !== "") {
-      hint.textContent = [view ? source(view) : t("未设置", "Not set"), literal ? literalWarning : view?.source === "env" ? envHint : ""].filter(Boolean).join(" · ");
+      hint.textContent = [view ? source(view) : t("未设置", "Not set"),
+        kind === "literal" ? literalWarning : kind === "file" ? fileHint : kind === "env" ? envHint : ""].filter(Boolean).join(" · ");
       showAction();
     } else {
       const cancel = element("button", t("撤销新增", "Undo addition"), "quiet");
@@ -117,23 +130,23 @@ export function references(root: HTMLElement, sourceOf: SavedSource, provider?: 
     const choice = offerOption(key, "key", sourceOf, () => view?.key ? [view.key] : []);
     area.append(block);
     const entry = {
-      get name() { return name; }, action, key, header, title,
-      get current() { return current; }, initial,
-      get literal() { return literal; },
+      get name() { return name; }, action, key, header, title, refresh: choice.refresh,
+      get current() { return current; },
+      get kind() { return kind; },
       cancel() {
         action.value = "keep";
-        env.hidden = key.hidden = true;
-        key.value = key.defaultValue;
+        env.hidden = true;
+        key.hidden = true;
+        key.value = current ? current.slice(5, -1) : "";
         choice.refresh();
       },
-      stage(value: CredentialRef) {
+      stage() {
+        name = header.value;
+        showAction();
+      },
+      commit(value: CredentialRef) {
         current = value;
-        literal = false;
-        if (initial !== undefined) action.options[0].text = t("保留原值 · ", "Keep original · ") + (initial || t("未设置", "Not set"));
-        if (name === "") {
-          name = header.value;
-          showAction();
-        }
+        kind = value ? "env" : "none";
         hint.textContent = value ? value + " · " + envHint : t("未设置", "Not set");
       },
     };
@@ -141,6 +154,48 @@ export function references(root: HTMLElement, sourceOf: SavedSource, provider?: 
   }
   const api = provider && reference(undefined, saved?.apiKey);
   const entries = new Set(Object.entries(saved?.headers ?? {}).map(([name, view]) => reference(name, view)));
+  const status = element("span");
+  const edit = element("button", "", "quiet");
+  const clear = element("button", t("清除", "Clear"), "danger-outline");
+  let generated = "";
+  if (api && saved) {
+    const view = saved.apiKey;
+    const summary = element("div", "", "line credential-summary");
+    status.textContent = t("API 密钥 · ", "API key · ") + credentialStatus(view);
+    if (view.key && Object.values(saved.headers ?? {}).some(ref => ref.key === view.key)) {
+      status.append(t(" · 与请求头共用变量", " · Shared with a request header"));
+    }
+    edit.type = clear.type = "button";
+    edit.textContent = view.process_override && !view.local_set ? t("添加本地值", "Add local value")
+      : view.source === "none" || view.source === "env" && !view.local_set
+      ? t("添加", "Add") : t("替换", "Replace");
+    clear.hidden = view.source === "none" || view.source === "env" && !view.local_set && !view.process_override;
+    if (view.source === "env") clear.textContent = t("清除引用", "Clear reference");
+    clear.title = t("清除 API 密钥引用", "Clear API key reference");
+    const showReference = () => {
+      if (root instanceof HTMLDetailsElement) root.open = true;
+      api.action.focus();
+    };
+    const change = (action: "bind" | "clear") => {
+      if (api.action.value !== "keep") return showReference();
+      if (action === "bind") {
+        api.key.value = generated = independentKey("http");
+        api.refresh();
+      }
+      api.action.value = action;
+      api.action.dispatchEvent(new Event("input", { bubbles: true }));
+    };
+    edit.onclick = () => {
+      if (view.source !== "env") return change("bind");
+      // The settings owner verifies the target and serializes local writes.
+      const manage = root.querySelector<HTMLButtonElement>(".settings-manage");
+      if (view.key && manage) manage.click();
+      else showReference();
+    };
+    clear.onclick = () => change("clear");
+    summary.append(status, edit, clear);
+    root.before(summary);
+  }
   add.onclick = () => {
     const entry = reference("");
     entries.add(entry);
@@ -163,7 +218,7 @@ export function references(root: HTMLElement, sourceOf: SavedSource, provider?: 
         return invalid(key, t("只填变量名，可用英文字母、数字和下划线，不能以数字开头。",
           "Use letters, digits and underscores for the variable name. Don’t start with a digit."));
       }
-      const value: CredentialRef | undefined = action.value === "keep" ? entry.initial ?? entry.current
+      const value: CredentialRef | undefined = action.value === "keep" ? entry.current
         : action.value === "clear" ? "" : `{env:${key.value}}`;
       if (entry !== api && value !== "") {
         const lower = field.toLowerCase();
@@ -185,42 +240,75 @@ export function references(root: HTMLElement, sourceOf: SavedSource, provider?: 
     if (api && options.apiKey !== undefined) result.set(api, options.apiKey);
     const headers = options.headers;
     if (headers) for (const entry of entries) {
-      const name = entry.name || entry.header.value;
-      if (Object.hasOwn(headers, name)) result.set(entry, headers[name]);
+      if (entry.name && Object.hasOwn(headers, entry.name)) result.set(entry, headers[entry.name]);
     }
     return result;
   }
   return Object.assign(read, {
     removal(options: OptionsFields): Removal | undefined {
-      const affected = [...changes(options)].filter(([entry]) => entry.literal);
+      const quickBind = !!generated && options.apiKey === `{env:${generated}}`;
+      const affected = [...changes(options)].filter(([entry, ref]) =>
+        entry.kind === "literal" || entry.kind === "file" || !ref || entry === api && quickBind);
       if (!affected.length) return;
       const targets = affected.map(([entry, ref]) => entry.title.textContent + " → " + (ref || t("清除引用", "Clear reference")));
+      const kinds = new Set(affected.map(([entry]) => entry.kind));
+      const warnings = [kinds.has("literal") && literalWarning, kinds.has("file") && fileHint, kinds.has("env") && envHint,
+        quickBind && t("先绑定独立环境变量。引用保存后，点「添加」输入本地密钥。",
+          "Bind a unique environment variable first. After saving the reference, choose Add to enter the local key.")];
       return {
-        title: t("确认永久删除原凭据", "Confirm permanent credential deletion"),
-        detail: [literalWarning, ...targets].join("\n"),
+        title: kinds.has("literal") ? t("确认永久删除原凭据", "Confirm permanent credential deletion")
+          : quickBind ? t("绑定独立变量", "Bind unique variable") : t("确认更改凭据引用", "Confirm reference change"),
+        detail: [...warnings.filter(Boolean), ...targets].join("\n"),
         cancel() { for (const [entry] of affected) entry.cancel(); },
       };
     },
     stage(options: OptionsFields) {
-      for (const [entry, value] of changes(options)) entry.stage(value);
+      // Fix the submitted names before the user can add another row. A
+      // receipt must never update an unsubmitted row with the same input.
+      const headers = options.headers;
+      if (headers) for (const entry of entries) {
+        if (entry.name === "" && Object.hasOwn(headers, entry.header.value)) entry.stage();
+      }
+    },
+    commit(options: OptionsFields) {
+      for (const [entry, value] of changes(options)) entry.commit(value);
+      if (options.apiKey !== undefined) {
+        status.textContent = t("API 密钥 · ", "API key · ") + (options.apiKey || t("未设置", "Not set"));
+        edit.disabled = clear.disabled = true;
+      }
     },
   });
 }
 
-function httpFields(root: HTMLElement, provider: ProviderView, changed: () => void, sourceOf: SavedSource) {
+function advancedSettings() {
+  const details = element("details", "", "provider-advanced");
+  details.append(element("summary", t("高级设置", "Advanced settings")));
+  return details;
+}
+
+function httpFields(root: HTMLElement, provider: ProviderView, changed: () => void, sourceOf: SavedSource, ui?: ProviderConsole) {
   const saved = provider.options;
+  const advanced = advancedSettings();
   const protocol = select({
     "openai-chat": "OpenAI Chat Completions", "openai-responses": "OpenAI Responses",
     "anthropic-messages": "Anthropic Messages", "gemini-generate-content": "Gemini Generate Content",
   });
-  const current = [provider.protocol, provider.type && `type = ${provider.type}`].filter(Boolean).join(" · ");
-  let queuedProtocol = provider.protocol ?? "";
-  let queuedType = provider.type ?? "";
-  protocol.add(new Option(t("保留 · ", "Keep · ") + (current || t("默认 Chat", "Default Chat")), "keep"), 0);
+  const effective = httpProtocol(provider);
+  const conflict = provider.options && provider.type?.trim() && provider.protocol?.trim()
+    && httpProtocol({ ...provider, protocol: "" }) !== effective;
+  const original = conflict || !Object.hasOwn(requestPaths, effective) ? "invalid" : effective;
+  let savedProtocol = provider.protocol ?? "";
+  let savedType = provider.type ?? "";
+  const parametersSaved = {
+    protocol: original, responseFormat: saved?.responseFormat ?? "", anthropicVersion: saved?.anthropicVersion ?? "",
+  };
+  if (original === "invalid") protocol.add(new Option(conflict
+    ? t("协议与 type 冲突，请重新选择", "Protocol conflicts with type. Choose a protocol.")
+    : t("未知协议，请重新选择", "Unknown protocol. Choose a protocol."), original));
   protocol.add(new Option(t("清除协议设置，恢复默认 Chat", "Clear protocol settings and restore default Chat"), ""));
-  protocol.value = "keep";
+  protocol.value = original;
   root.append(label(t("HTTP 协议", "HTTP protocol"), protocol));
-  if (provider.type) root.append(element("p", t("重新选择协议将移除原有 type。", "Reselecting a protocol removes the original type."), "setup-hint"));
+  if (provider.type) root.append(element("p", t("切换协议将移除原有 type。", "Changing the protocol removes the original type."), "setup-hint"));
 
   // One flag covers both URL projections. A displayed origin is never an edit.
   const masked = saved?.url_redacted;
@@ -242,6 +330,10 @@ function httpFields(root: HTMLElement, provider: ProviderView, changed: () => vo
     return { group, field,
       edited: () => masked ? toggle.checked && (!toggle.defaultChecked || field.value !== field.defaultValue) : field.value !== field.defaultValue,
       stage() { if (masked) toggle.disabled = true; },
+      commit(value: string) {
+        field.defaultValue = value;
+        if (masked) toggle.defaultChecked = true;
+      },
     };
   }
   if (masked) root.append(element("p", t("地址或路径已脱敏。仅勾选要替换的项，重填路径时留空可恢复默认。",
@@ -249,52 +341,57 @@ function httpFields(root: HTMLElement, provider: ProviderView, changed: () => vo
   const url = address(t("API 基址", "API base URL"), "baseURL", saved?.baseURL);
   const path = address(t("请求路径", "Request path"), "completionPath", saved?.completionPath);
   url.field.placeholder = "https://…";
-  function selectedProtocol() {
-    const choice = protocol.value === "keep" ? httpProtocol(provider) : protocol.value;
-    return choice || "openai-chat";
-  }
-  const updatePath = () => {
-    const choice = selectedProtocol();
-    path.field.placeholder = Object.hasOwn(requestPaths, choice) ? requestPaths[choice] : t("默认路径", "Default path");
-  };
-  protocol.onchange = updatePath;
-  updatePath();
   const format = select({ "": t("默认", "Default"), auto: "auto", json_schema: "json_schema", json_object: "json_object" });
   if (saved?.responseFormat) {
     format.value = saved.responseFormat;
-    if (format.selectedIndex === -1) format.add(new Option(t("保留 · ", "Keep · ") + saved.responseFormat, saved.responseFormat, true, true));
+    if (format.selectedIndex === -1) format.add(new Option(saved.responseFormat, saved.responseFormat, true, true));
   }
   const version = input(saved?.anthropicVersion, t("默认 2023-06-01", "Default 2023-06-01"));
-  root.append(row(url.group, path.group), row(label(t("响应格式（仅 Chat）", "Response format (Chat only)"), format), label(t("Anthropic 版本", "Anthropic version"), version)));
+  url.group.classList.add("provider-url");
+  url.field.className = path.field.className = version.className = "sc-data";
+  root.append(url.group);
+  (ui?.advanced ?? root).append(advanced);
+  if (ui) {
+    advanced.open = true;
+    advanced.querySelector("summary")!.hidden = true;
+  }
+  advanced.append(path.group, label(t("响应格式", "Response format"), format), label(t("Anthropic 版本", "Anthropic version"), version));
   offerOption(version, "anthropicVersion", sourceOf);
-  const readReferences = references(root, sourceOf, { saved, changed });
+  const parameters = protocolOptions(advanced, protocol, format, version, parametersSaved);
+  function showProtocol() {
+    path.field.placeholder = requestPaths[protocol.value || "openai-chat"] ?? t("默认路径", "Default path");
+    parameters.update();
+  }
+  for (const field of [protocol, format, version]) field.addEventListener("input", showProtocol);
+  showProtocol();
+  const credentials = element("div", "", "provider-credentials");
+  root.append(credentials);
+  const readReferences = references(credentials, sourceOf, { saved, changed });
 
   function read(): HttpProviderFields | undefined {
     const fields: HttpProviderFields = {};
     const options: OptionsFields = {};
-    // “Keep” names the original pair, including aliases stored in type.
-    const desiredProtocol = protocol.value === "keep" ? provider.protocol ?? "" : protocol.value;
-    const desiredType = protocol.value === "keep" ? provider.type ?? "" : "";
-    if (desiredProtocol !== queuedProtocol) fields.protocol = desiredProtocol;
-    if (desiredType !== queuedType) fields.type = desiredType;
+    if (protocol.value === "invalid") return invalid(protocol, t("请选择有效的 HTTP 协议。", "Select a valid HTTP protocol."));
+    if (!parameters.valid()) return;
+    // Use the effective name for display only. Returning to the original
+    // selection restores the exact pair, including aliases and omitted keys.
+    const desiredProtocol = protocol.value === original ? provider.protocol ?? "" : protocol.value;
+    const desiredType = protocol.value === original ? provider.type ?? "" : "";
+    if (desiredProtocol !== savedProtocol) fields.protocol = desiredProtocol;
+    if (desiredType !== savedType) fields.type = desiredType;
     if (!saved || url.edited() || (!masked && !saved.baseURL)) {
       if (!validBaseURL(url.field.value)) return invalid(url.field, t("请输入有效的 HTTP(S) 基址，不含登录信息、查询参数或片段。",
         "Enter a valid HTTP(S) base URL without credentials, a query or a fragment."));
       options.baseURL = url.field.value;
     }
-    if (path.edited()) {
+    if (path.edited() || !masked && (fields.protocol !== undefined || fields.type !== undefined)) {
       const custom = path.field.value;
-      const error = custom && pathError(custom, selectedProtocol());
+      const error = custom && pathError(custom, protocol.value || "openai-chat");
       if (error) return invalid(path.field, error);
-      options.completionPath = custom;
+      if (path.edited()) options.completionPath = custom;
     }
-    if (format.value !== (saved?.responseFormat ?? "")) options.responseFormat = format.value;
-    const selected = selectedProtocol();
-    if (format.value && Object.hasOwn(requestPaths, selected) && selected !== "openai-chat") {
-      return invalid(format, t("该协议不支持响应格式，请选择默认以清除。",
-        "This protocol doesn’t support a response format. Select Default to clear it."));
-    }
-    if (version.value !== version.defaultValue) options.anthropicVersion = version.value;
+    if (format.value !== parametersSaved.responseFormat) options.responseFormat = format.value;
+    if (version.value !== parametersSaved.anthropicVersion) options.anthropicVersion = version.value;
     if (!readReferences(options)) return;
     if (Object.keys(options).length) fields.options = options;
     return fields;
@@ -303,66 +400,68 @@ function httpFields(root: HTMLElement, provider: ProviderView, changed: () => vo
     read,
     removal: readReferences.removal,
     stage(fields: HttpProviderFields) {
-      queuedProtocol = fields.protocol ?? queuedProtocol;
-      queuedType = fields.type ?? queuedType;
       const options = fields.options;
       if (!options) return;
       if (options.baseURL !== undefined) url.stage();
       if (options.completionPath !== undefined) path.stage();
-      if (saved) {
-        if (options.baseURL !== undefined) saved.baseURL = options.baseURL;
-        if (options.responseFormat !== undefined) saved.responseFormat = options.responseFormat;
-      }
       readReferences.stage(options);
+    },
+    commit(fields: HttpProviderFields) {
+      savedProtocol = fields.protocol ?? savedProtocol;
+      savedType = fields.type ?? savedType;
+      if (provider.options) parametersSaved.protocol = httpProtocol({ ...provider, protocol: savedProtocol, type: savedType });
+      const options = fields.options;
+      if (options) {
+        if (options.baseURL !== undefined) {
+          url.commit(options.baseURL);
+          if (saved) saved.baseURL = options.baseURL;
+        }
+        if (options.completionPath !== undefined) path.commit(options.completionPath);
+        if (options.anthropicVersion !== undefined) parametersSaved.anthropicVersion = version.defaultValue = options.anthropicVersion;
+        if (options.responseFormat !== undefined) parametersSaved.responseFormat = options.responseFormat;
+        readReferences.commit(options);
+      }
+      parameters.update();
     },
   };
 }
 
-function officialFields(root: HTMLElement, provider: ProviderView, connection: () => Negotiated | undefined,
-  driverField: HTMLSelectElement, sourceOf: SavedSource, revision?: string) {
+export function officialFields(root: HTMLElement, saved: ProviderView, connection: () => Negotiated | undefined,
+  sourceOf: SavedSource, catalog?: { ui: ProviderConsole; revision: string; render(models: OfficialModel[]): void }) {
+  const provider = structuredClone(saved);
+  const driverField = select({ codex: "Codex", claude: "Claude Code", acp: "ACP", antigravity: officialProducts.antigravity });
+  driverField.value = provider.driver!;
   const login = officialConnection(root, connection, provider);
   const program = input(provider.executable);
+  program.className = "provider-executable sc-data";
   const picker = filePicker(program, connection, "official");
   const profile = select({ ...acpProducts, "": t("不指定（无法启动 ACP）", "Unspecified (ACP can’t start)") });
   if (provider.driver === "acp") profile.value = provider.acp_profile ?? "";
   const product = label(t("ACP 产品", "ACP product"), profile);
   const locales = { LANG: input(provider?.env?.LANG, t("如 zh_CN.UTF-8", "e.g. zh_CN.UTF-8")), LC_ALL: input(provider?.env?.LC_ALL, t("如 C", "e.g. C")) };
   const hint = element("p", "", "setup-hint");
-  // Comparison and repair views don't own an active discovery target.
-  const preview = element("details");
-  preview.hidden = true;
-  const live = revision ? officialDiscovery({
-    connection, program, saved: { provider, revision },
-    product: () => localProduct(driverField.value, login.mode.value),
-    models(models) {
-      preview.hidden = !models.length;
-      const items = element("div", "", "official-models");
-      items.append(...officialRows({
-        driver: driverField.value, models, efforts: new Map(Object.entries(provider.model_efforts ?? {})),
-        row(model) {
-          const name = element("bdi", model.id);
-          if (model.name && model.name !== model.id) name.append(" · ", model.name);
-          return name;
-        },
-      }));
-      preview.replaceChildren(element("summary", t("查看此版本的模型和强度", "View models and effort for this version")), items);
-    },
+  const live = catalog ? officialDiscovery({
+    connection, program, saved: { provider: saved, revision: catalog.revision }, ui: catalog.ui,
+    product: () => localProduct(driverField.value, login.mode.value), models: catalog.render,
   }) : undefined;
   if (live) {
-    root.append(live.root, preview);
     for (const field of [driverField, login.mode, program]) {
       field.addEventListener("input", () => live.reset(field === login.mode));
       field.addEventListener("change", () => void live.update());
     }
   }
-  root.append(label(t("本机可执行程序", "Local executable"), program), picker.button, picker.status, hint, product,
+  const advanced = catalog?.ui.advanced ?? advancedSettings();
+  root.append(label(t("本机可执行程序", "Local executable"), program), picker.button, picker.status);
+  if (!catalog) root.append(advanced);
+  advanced.append(label(t("后端", "Backend"), driverField), product, hint,
     row(label("LANG", locales.LANG), label("LC_ALL", locales.LC_ALL)),
     element("p", t("语言项只接受字面量或同名引用，如 {env:LANG}。清空原值会写入空字符串。",
       "Enter a literal language value or a same-name reference such as {env:LANG}. Clearing the original value writes an empty string."), "setup-hint"));
   offerOption(locales.LANG, "LANG", sourceOf);
   offerOption(locales.LC_ALL, "LC_ALL", sourceOf);
 
-  function show(driver: OfficialDriver) {
+  function show() {
+    const driver = driverField.value as OfficialDriver;
     login.show(driver);
     picker.sync();
     product.hidden = driver !== "acp";
@@ -375,13 +474,20 @@ function officialFields(root: HTMLElement, provider: ProviderView, connection: (
     hint.hidden = !hint.textContent;
   }
 
-  function read(driver: OfficialDriver): OfficialProviderFields | undefined {
+  driverField.onchange = show;
+  show();
+  function read(): OfficialProviderFields | undefined {
+    const driver = driverField.value as OfficialDriver;
+    if (!validOfficialId(provider.id)) {
+      return invalid(driverField, t("请返回目录换用小写字母开头的 ID，限小写字母、数字、下划线和连字符，最多 64 位，避开系统保留名。",
+        "Return to the list and enter an ID starting with a lowercase letter. Use up to 64 lowercase letters, digits, underscores or hyphens. Avoid reserved system names."));
+    }
     const fields: OfficialProviderFields | undefined = login.read(driver);
     if (!fields) return;
     if (driver !== provider.driver) fields.driver = driver;
     if (program.value !== program.defaultValue || fields.driver) {
-      if (!validProgram(driver, program.value)) return invalid(program, t("请按当前后端填写程序名或绝对路径，不能包含 .. 路径段。",
-        "Enter the program name for this backend or an absolute path without .. segments."));
+      if (!validProgram(driver, program.value)) return invalid(program, nativeProgramHint
+        + t("也可使用该后端的默认程序名，路径不能包含 .. 段。", " You can also use the backend’s default name. Paths cannot contain .. segments."));
       if (program.value !== program.defaultValue) fields.executable = program.value;
     }
     if ((fields.driver || fields.executable || fields.auth_mode) && provider.model_ids?.length) {
@@ -403,10 +509,18 @@ function officialFields(root: HTMLElement, provider: ProviderView, connection: (
     if (Object.keys(env).length) fields.env = env;
     return fields;
   }
-  return { show, read, live, stage: login.stage, permissionBlocked: login.permissions.blocked };
+  function stage(patch: OfficialProviderFields) {
+    if (patch.driver) provider.driver = patch.driver;
+    if (patch.auth_mode) provider.auth_mode = patch.auth_mode;
+    if (patch.acp_profile) provider.acp_profile = patch.acp_profile;
+    else if (patch.acp_profile === "") delete provider.acp_profile;
+    if (patch.model_ids) provider.model_ids = patch.model_ids;
+    login.stage();
+  }
+  return { show, read, live, stage, permissionBlocked: login.permissions.blocked };
 }
 
-export function editorForm(title: string, target?: string) {
+export function editorForm(title: string, target?: string, commit?: (ops: ConfigOperation[]) => void) {
   const fields = element("fieldset", "", "provider-fields");
   const heading = element("legend", title);
   if (target) heading.append(" · ", element("bdi", target));
@@ -415,13 +529,28 @@ export function editorForm(title: string, target?: string) {
   const notice = element("p", "", "setup-hint");
   notice.setAttribute("role", "status");
   let dirty = false;
+  let submitted = 0;
+  let acknowledged = 0;
+  // Stage synchronously with operations(). Only the owner of a successful
+  // write can acknowledge its token. A receipt never resets current inputs.
   function staged() {
     dirty = false;
     notice.textContent = "";
-    fields.querySelectorAll<HTMLInputElement>("input").forEach(field => {
+    // Receipt-based editors rebuild the entire diff against confirmed inputs.
+    if (!commit) fields.querySelectorAll<HTMLInputElement>("input:not([type=password])").forEach(field => {
       if (field.type === "checkbox") field.defaultChecked = field.checked;
       else field.defaultValue = field.value;
     });
+    return ++submitted;
+  }
+  function hasDraft() {
+    return dirty || submitted !== acknowledged;
+  }
+  function confirmed(snapshot: number, ops: ConfigOperation[]) {
+    if (snapshot <= acknowledged || snapshot > submitted) return false;
+    acknowledged = snapshot;
+    commit?.(ops);
+    return !hasDraft();
   }
   function changed() {
     dirty = true;
@@ -446,16 +575,18 @@ export function editorForm(title: string, target?: string) {
     notice.scrollIntoView({ block: "nearest" });
     return undefined;
   }
-  return { fields, heading, dirty: () => dirty, changed, staged, inform };
+  return { fields, heading, dirty: () => dirty, changed, staged, confirmed, rebuildOnRetry: !!commit, hasDraft, inform };
 }
 
 export function createProviderEditor(id: string, provider: ProviderView, connection: () => Negotiated | undefined,
-  revision?: string, sourceOf: SavedSource = () => undefined) {
+  ui?: ProviderConsole, sourceOf: SavedSource = () => undefined) {
   provider = structuredClone(provider);
-  const form = editorForm(provider.display_name || id);
+  const form = editorForm(provider.display_name || id, undefined, provider.options ? commitHttp : undefined);
   const { fields } = form;
   const metadata = providerMetadata(provider);
-  fields.append(metadata.root, element("h3", t("运行环境与认证", "Runtime and authentication")));
+  const basics = ui?.connection ?? fields;
+  basics.append(metadata.root);
+  if (!ui) fields.append(element("h3", t("运行环境与认证", "Runtime and authentication")));
   if (provider.acp_profile === "local-command") {
     const command = commandFields(connection, provider);
     fields.append(command.root, element("p", t("更换程序或参数会清除旧强度，保留模型和模式。请重新检查后开始新对话。切换到内置程序请另加连接。",
@@ -478,59 +609,43 @@ export function createProviderEditor(id: string, provider: ProviderView, connect
       };
     }
     return { ...form, operations, removal, stage(ops: ConfigOperation[]) {
-      metadata.stage();
-      command.stage();
       const op = ops[0];
-      if (op.op === "put_provider" && op.fields.acp_args) delete provider.model_efforts;
+      if (op.op !== "put_provider" || op.provider_id !== id) return;
+      metadata.stage(op.fields);
+      if (op.fields.acp_args) {
+        command.stage();
+        delete provider.model_efforts;
+      }
     }, syncConnection: command.sync, permissionBlocked: () => !canConfigureACP(connection()) };
   }
-  const driver = select({ native: t("HTTP 直连", "Direct HTTP"), codex: "Codex", claude: "Claude Code", acp: "ACP", antigravity: officialProducts.antigravity });
-  if (provider.driver) {
-    driver.remove(0);
-    driver.value = provider.driver;
-    fields.append(label(t("后端", "Backend"), driver));
-  }
-  const http = element("fieldset");
-  const official = element("fieldset");
-  const httpEditor = provider.driver ? undefined : httpFields(http, provider, form.changed, sourceOf);
-  const agent = provider.options ? undefined : officialFields(official, provider, connection, driver, sourceOf, revision);
-  if (httpEditor) fields.append(http);
-  if (agent) fields.append(official);
-  function switchDriver() {
-    http.hidden = http.disabled = driver.value !== "native";
-    official.hidden = official.disabled = driver.value === "native";
-    if (!official.hidden) agent!.show(driver.value as OfficialDriver);
-  }
-  driver.onchange = switchDriver;
-  switchDriver();
-
+  const controls = element("fieldset");
+  basics.append(controls);
+  const httpEditor = provider.driver ? undefined : httpFields(controls, provider, form.changed, sourceOf, ui);
+  const agent = provider.driver ? officialFields(controls, provider, connection, sourceOf) : undefined;
   function operations(): ConfigOperation[] | undefined {
-    if (driver.value !== "native" && !validOfficialId(id)) {
-      return invalid(driver, t("请返回目录换用小写字母开头的 ID，限小写字母、数字、下划线和连字符，最多 64 位，避开系统保留名。",
-        "Return to the list and enter an ID starting with a lowercase letter. Use up to 64 lowercase letters, digits, underscores or hyphens. Avoid reserved system names."));
-    }
-    const patch = driver.value === "native" ? httpEditor!.read() : agent!.read(driver.value as OfficialDriver);
+    const patch = agent ? agent.read() : httpEditor!.read();
     if (!patch) return;
     Object.assign(patch, metadata.read());
     if (!Object.keys(patch).length) return form.inform();
     return [{ op: "put_provider", provider_id: id, fields: patch }];
   }
   function stage(ops: ConfigOperation[]) {
-    metadata.stage();
     for (const op of ops) {
-      if (op.op !== "put_provider") continue;
-      if (httpEditor) httpEditor.stage(op.fields as HttpProviderFields);
-      if (op.fields.driver) driver.value = provider.driver = op.fields.driver;
-      if (op.fields.auth_mode) provider.auth_mode = op.fields.auth_mode;
-      if (op.fields.acp_profile) provider.acp_profile = op.fields.acp_profile;
-      else if (op.fields.acp_profile === "") delete provider.acp_profile;
+      if (op.op !== "put_provider" || op.provider_id !== id) continue;
+      if (httpEditor) return httpEditor.stage(op.fields as HttpProviderFields);
+      metadata.stage(op.fields);
+      agent?.stage(op.fields as OfficialProviderFields);
     }
-    agent?.stage();
+  }
+  function commitHttp(ops: ConfigOperation[]) {
+    const op = ops[0];
+    if (op.op !== "put_provider" || op.provider_id !== id) return;
+    metadata.stage(op.fields);
+    httpEditor!.commit(op.fields as HttpProviderFields);
   }
   function removal(ops: ConfigOperation[]) {
     const op = ops[0];
     if (op.op === "put_provider" && op.fields.options) return httpEditor!.removal(op.fields.options);
   }
-  return { ...form, operations, stage, removal, ...(agent ? { syncConnection: switchDriver, permissionBlocked: agent.permissionBlocked } : {}),
-    ...(agent?.live ? { live: agent.live } : {}) };
+  return { ...form, operations, stage, removal, ...(agent ? { syncConnection: agent.show, permissionBlocked: agent.permissionBlocked } : {}) };
 }

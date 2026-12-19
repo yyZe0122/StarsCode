@@ -1,19 +1,21 @@
+import { supportsMethod } from "./protocol-helpers";
 import { t, locale } from "./i18n";
 import { failureOf, failureSlot } from "./failure";
-import { managedByProgram } from "./acp-command";
 import { config_apply, config_get, config_init, credential_set, type WriteGuard } from "./bridge";
 import { createBindingEditor, drawingNotice } from "./binding-editor";
-import { createCredentialEditor, credentialBindings, submittedBindings } from "./credential-editor";
-import { createFirstSetup, firstTurnHint, permissionNames } from "./first-setup";
+import { createCredentialEditor, credentialBindings, submittedBindings, type CredentialSaved } from "./credential-editor";
+import { discoverSaved, httpCredentialsReady } from "./discovery-cache";
+import { createFirstSetup, firstTurnHint, permissionNames, validBaseURL } from "./first-setup";
 import { createModelEditor } from "./model-editor";
 import type { createModelPicker } from "./model-picker";
 import { createOfficialModels } from "./official-models";
-import { createProviderEditor, credentialRemovalHint, references, type Removal } from "./provider-editor";
+import { createProviderEditor, references, type Removal } from "./provider-editor";
 import type { SettingsSaves } from "./settings-autosave";
 import { editorFocus } from "./settings-focus";
 import { actionIcon, createProviderManagement } from "./provider-management";
+import { createProviderConsole, type ProviderConsole } from "./provider-console";
 import { createSettingsDirectory } from "./settings-directory";
-import { createSettingsInspections } from "./settings-inspections";
+import { createSettingsInspections, type HttpModelChange } from "./settings-inspections";
 import { savedCatalog, type SavedCatalog } from "./settings-choices";
 import type { ModelCreationRequest } from "./model-choice";
 import { element } from "./turn";
@@ -132,7 +134,7 @@ const errors = new Map([
 ]);
 
 type SaveResult =
-  | { instance: string; receipt: ConfigWriteReceipt; summary: string }
+  | { instance: string; receipt: ConfigWriteReceipt; summary: string; main?: string }
   | { instance: string; message: string; verify: boolean; failure?: Failure | undefined };
 
 type Draft = Omit<ReturnType<typeof createProviderEditor>, "live" | "syncConnection" | "permissionBlocked" | "stage" | "removal"> & {
@@ -152,11 +154,41 @@ type Draft = Omit<ReturnType<typeof createProviderEditor>, "live" | "syncConnect
 type Editor = Draft & {
   params: ConfigGetParams;
   instance: string;
+  loadedRevision: string;
   revision: string;
   deleting: boolean;
   officialModels: boolean;
   newModel: boolean;
+  ui?: ProviderConsole;
+  failed?: { snapshot: number; ops?: ConfigOperation[] };
 };
+
+function retainDraft(draft: Editor, snapshot: number, ops: ConfigOperation[]) {
+  // When inputs still compare to the saved configuration, omission means
+  // Keep. Replaying any part of the failed patch would override that choice.
+  draft.failed = draft.rebuildOnRetry ? { snapshot } : { snapshot, ops };
+}
+
+// Only editors with staged defaults need a merge on explicit retry. Env and
+// limit fields are partial, model lists and effort maps are replacements.
+function correctedDraft(previous: ConfigOperation[], corrections: ConfigOperation[]) {
+  const ops = structuredClone(previous);
+  for (const change of structuredClone(corrections)) {
+    const prior = ops.find(op => op.op === change.op && (change.op !== "set_binding"
+      || op.op === "set_binding" && op.slot === change.slot));
+    if (prior?.op === "put_provider" && change.op === "put_provider") {
+      const a = prior.fields, b = change.fields;
+      if (a.env && b.env) b.env = { ...a.env, ...b.env };
+      Object.assign(a, b);
+    } else if (prior?.op === "put_model" && change.op === "put_model") {
+      const limits = { ...prior.fields.limit, ...change.fields.limit };
+      Object.assign(prior.fields, change.fields);
+      if (Object.keys(limits).length) prior.fields.limit = limits;
+    } else if (prior?.op === "set_binding" && change.op === "set_binding") prior.ref = change.ref;
+    else ops.push(change);
+  }
+  return ops;
+}
 
 // Use only known error codes and the request ID, never an exception or peer detail.
 function problem(error: unknown, writing: boolean, uncertain = t("保存结果未知，请勿重复提交。", "Save outcome unknown. Don’t submit again.")) {
@@ -177,23 +209,35 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
   workspace: () => string, saves: SettingsSaves) {
   const panel = byId<HTMLDialogElement>("settings-panel");
   const title = byId("settings-title");
-  const providers = byId<HTMLButtonElement>("settings-providers");
   const existing = byId<HTMLButtonElement>("settings-manage");
   const add = byId<HTMLButtonElement>("provider-add");
   const body = byId("settings-body");
   const detail = byId("provider-detail");
+  detail.addEventListener("keydown", event => {
+    if ((event.repeat || event.isComposing || event.keyCode === 229) && (event.key === "Enter" || event.key === " ")
+      && (event.target as Element).closest("button, summary")) event.preventDefault();
+  });
   const tools = byId("providers-tools");
   const providersOpen = () => panel.open && !body.hidden;
   const status = byId("settings-status");
   const feedback = byId("settings-result");
   const configFailure = failureSlot("diagnostics");
-  const saveFailure = failureSlot("diagnostics");
+  const saveFailure = failureSlot(f => editor?.ui?.repair(f) ?? "diagnostics");
   status.after(configFailure.host);
   feedback.after(saveFailure.host);
   const refresh = byId<HTMLButtonElement>("settings-refresh");
   const back = byId<HTMLButtonElement>("settings-back");
   const dismiss = byId<HTMLButtonElement>("settings-dismiss");
   const save = byId<HTMLButtonElement>("settings-save");
+  const resume = element("button", t("保存并继续", "Save and continue"), "quiet");
+  resume.hidden = true;
+  save.before(resume);
+  resume.onpointerdown = event => event.preventDefault();
+  resume.onclick = event => {
+    if (event.detail > 1 || resume.hidden || resume.disabled || !editor || !providersOpen()) return;
+    if (automatic()) scheduleDraft(true);
+    else if (!save.hidden) void submit();
+  };
   let catalog: SavedCatalog | undefined;
   let creation: {
     request: ModelCreationRequest;
@@ -216,13 +260,15 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
     void load(false, { provider_id: id }, "reuse");
   }
   const form = byId<HTMLFormElement>("setup-form");
+  const discoveryHint = element("p", t("凭据保存并核实后，会向已保存的 API 地址获取模型列表，不发送对话。",
+    "After credentials are saved and verified, the saved API endpoint will be queried for models. No chat messages are sent."), "setup-hint");
+  byId("setup-key-hint").after(discoveryHint);
   const setup = createFirstSetup(form, () => providersOpen() && !form.hidden && !reading && !writing
     && !needsCheck() && setupCurrent() ? ack : undefined, references, sourceOf, reuse, () => !!creation, protect);
   const directory = byId<HTMLFieldSetElement>("settings-directory");
   const host = byId("settings-editor");
   const bindings = byId<HTMLButtonElement>("settings-edit-bindings");
   const manage = element("button", t("管理本地凭据", "Manage local credentials"), "quiet settings-manage");
-  const editInstance = element("button", "", "quiet executable-link");
   const remove = actionIcon("", t("删除实例", "Delete instance"), true);
   const trash = document.createElementNS("http://www.w3.org/2000/svg", "svg");
   const outline = document.createElementNS(trash.namespaceURI, "path");
@@ -258,10 +304,10 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
       setup.focus();
     });
   }
-  add.onclick = providers.onclick = event => { if (event.detail <= 1) addProvider(); };
+  add.onclick = event => { if (event.detail <= 1) addProvider(); };
   const hub = createSettingsDirectory(directory,
     (params, create) => navigate(() => void load(false, params, create ? "create" : "select")),
-    model => navigate(() => { assignments = true; void load(false, {}, "bindings", model); }),
+    setMain,
     toggleProvider, id => management.preview(id), firstId => {
       if (!providersOpen() || assignments || reading || writing || needsCheck() || saves.pending()) return;
       if (autoSelect && firstId && !editor && !credentials && !adding && !creation && !readError && !result) {
@@ -283,6 +329,7 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
   let unavailable = "";
   let view: ConfigView | undefined;
   let catalogRevision: string | undefined;
+  let credentialDiscovery: AbortController | undefined;
   let reading = false;
   let generation = 0;
   document.addEventListener("visibilitychange", () => {
@@ -302,10 +349,34 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
     const changed = revision === undefined || catalogRevision !== undefined && catalogRevision !== revision;
     catalogRevision = revision;
     if (changed) {
+      credentialDiscovery?.abort();
       management.clear();
       refreshModels();
     }
   }
+
+  // A successful credential_set is the only trigger here. Verification reads
+  // or deletion receipts cannot prove that a new value was written.
+  const discoverCredential: CredentialSaved = async ({ provider_id, saved_revision }) => {
+    const owner = ack;
+    if (!owner || !supportsMethod(owner, "provider_models_discover") || document.hidden) return;
+    credentialDiscovery?.abort();
+    const controller = new AbortController();
+    credentialDiscovery = controller;
+    const current = () => !controller.signal.aborted && owner === ack && catalogRevision === saved_revision;
+    try {
+      const saved = await config_get({ params: { provider_id } });
+      const provider = saved.provider;
+      if (!current() || saved.saved_revision !== saved_revision || saved.state !== "editable" || saved.failure
+        || provider?.id !== provider_id || provider.enabled === false || !provider.options || !httpCredentialsReady(provider)
+        || provider.options.url_redacted || !validBaseURL(provider.options.baseURL)) return;
+      await discoverSaved({ ack: owner, provider, saved_revision, signal: controller.signal, current });
+    } catch {
+      // Discovery has its own cached diagnostic. It cannot change a save receipt.
+    } finally {
+      if (credentialDiscovery === controller) credentialDiscovery = undefined;
+    }
+  };
 
   function updateReturnModel(restore = false) {
     if (!creation || !editor?.modelIds) return;
@@ -318,7 +389,8 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
   }
   function edited() {
     showDraft();
-    if (manualEntry() || credentials || editor?.deleting) saves.draft();
+    if (adding && !setup.dirty()) saves.status();
+    else if (manualEntry() || credentials || editor?.deleting) saves.draft();
     if (result && "receipt" in result) {
       result = undefined;
       message(feedback, "");
@@ -326,39 +398,45 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
   }
   form.addEventListener("input", edited);
   host.addEventListener("input", event => {
+    editor?.ui?.draft();
     inspections.invalidate();
     management.invalidate();
     updateReturnModel();
     edited();
-    if (!automatic()) return;
+    if (!editor || !automatic()) return;
     const field = event.target as HTMLInputElement;
     if (event instanceof InputEvent && event.isComposing) {
-      saves.discardText();
-      return;
-    }
-    if (field.classList.contains("catalog-entry")) {
+      saves.discardText(editor);
       saves.draft();
       return;
     }
-    saves.schedule(saveDraft, field instanceof HTMLSelectElement || field.type === "checkbox" || field.hidden);
+    if (field.classList.contains("catalog-entry")) {
+      saves.discardText(editor);
+      saves.draft();
+      return;
+    }
+    scheduleDraft(field instanceof HTMLSelectElement || field.type === "checkbox" || field.hidden);
   });
   host.addEventListener("focusout", event => {
-    if (event.relatedTarget === reset || !automatic()) return;
-    if ((event.target as Element).classList.contains("catalog-entry")) saves.schedule(saveDraft, true);
+    if (event.relatedTarget === reset || !automatic() || !(event.target as Element).closest(".provider-fields")) return;
+    if ((event.target as Element).classList.contains("catalog-entry")) scheduleDraft(true);
     else saves.flush();
   });
   reset.onpointerdown = event => event.preventDefault();
   function restore() {
     if (!editor || needsCheck() || writing) return;
-    saves.discardText();
+    saves.discardText(editor);
     if (saves.beforeLeave(restore)) return;
     const params = editor.params;
-    closeEditor();
-    result = undefined;
-    saves.status();
-    void load(false, params, assignments ? "bindings" : "select");
+    const restoreSaved = () => {
+      closeEditor();
+      result = undefined;
+      saves.status();
+      void load(false, params, assignments ? "bindings" : "select");
+    };
+    if (!protect(restoreSaved)) restoreSaved();
   }
-  reset.onclick = restore;
+  reset.onclick = event => { if (event.detail <= 1) restore(); };
 
   function confirmRemoval(name: string, title: string, proceed: () => void, rollback?: () => void) {
     if (confirming) return;
@@ -402,13 +480,15 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
     message(status, "");
     confirmRemoval(removal.detail, removal.title, proceed, () => {
       removal.cancel();
+      origin.changed();
       updateReturnModel(true);
       // Keep unrelated edits as drafts. An empty diff clears the dirty flag.
       origin.operations();
-      if (origin.dirty()) saves.draft();
+      if (origin.failed && origin.rebuildOnRetry && !origin.dirty()) return discardRetry(origin);
+      if (origin.hasDraft()) saves.draft();
       else {
         saves.status();
-        if (!saves.pending()) renderInspections();
+        if (!saves.pending()) void reconcileClean(origin);
       }
       showDraft();
       if (document.activeElement === document.body && !restore?.()) title.focus({ preventScroll: true });
@@ -433,7 +513,7 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
 
   function hasDraft() {
     return !!credentials || !!adding && setup.dirty()
-      || !!editor && (editor.dirty() || editor.deleting || editor.newModel);
+      || !!editor && (editor.hasDraft() || editor.deleting || editor.newModel);
   }
 
   function matches(draft: Editor, next: ConfigView) {
@@ -455,22 +535,25 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
     const draft = editor;
     const provider = view?.provider;
     if (ack && !creation && !needsCheck() && view?.state === "editable" && !adding && !credentials
-      && (!draft || !draft.deleting && !draft.dirty() && matches(draft, view))) {
-      const target = draft && provider && draft.params.provider_id === provider.id && !draft.params.model_key
-        ? { provider, remove, reset, ...(draft.officialModels && { edit: editInstance }),
+      && (!draft || !draft.deleting && !draft.hasDraft() && matches(draft, view))) {
+      const target = draft?.ui && provider && draft.params.provider_id === provider.id && !draft.params.model_key
+        ? { provider, remove, reset, ui: draft.ui,
           ...(draft.version && { version: draft.version }) } : undefined;
       management.show(owner, view.saved_revision, current, target);
     }
     if (!ack || !view || !provider || !draft || draft.params.provider_id !== provider.id || draft.params.model_key
-      || draft.deleting || draft.dirty() || credentials || needsCheck() || !matches(draft, view)) {
+      || draft.deleting || draft.hasDraft() || credentials || needsCheck() || !matches(draft, view)) {
       return inspections.show(owner, current);
     }
     const target = { provider_id: provider.id, expected_revision: view.saved_revision };
     if (view.state !== "editable") return inspections.show(owner, current, target);
     inspections.show(owner, current, {
-      ...target, provider, ...(catalog && { catalog }),
+      ...target, provider, view, selecting: !!creation, ...(catalog && { catalog }), ...(draft.ui && { ui: draft.ui }),
+      onApply(change) {
+        if (current() && draft === editor) applyHttpModel(change);
+      },
       onSelect(model_key, saved_revision, discovered, configured = false) {
-        if (!current() || draft !== editor || draft.dirty() || credentials || needsCheck() || saved_revision !== draft.revision) return;
+        if (!current() || draft !== editor || draft.hasDraft() || credentials || needsCheck() || saves.pending() || saved_revision !== draft.revision) return;
         void load(false, { provider_id: provider.id, model_key }, { revision: saved_revision, discovered, configured });
       },
     });
@@ -481,10 +564,11 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
     // Adding or withdrawing a header changes the draft without an input event.
     fields.addEventListener("click", event => {
       if ((event.target as Element).closest(".provider-references + button, .provider-reference > button")) {
+        if (fields === host) editor?.ui?.draft();
         inspections.invalidate();
         management.invalidate();
         edited();
-        if (automatic()) saves.schedule(saveDraft, false);
+        if (automatic()) scheduleDraft(false);
       }
     });
   }
@@ -518,15 +602,14 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
       const supported = new Map(Object.entries(next.provider.supported_efforts ?? {}));
       const rows = ids.map(id => [id, efforts.has(id) && t("推理强度 ", "Reasoning effort ") + efforts.get(id),
         supported.has(id) && t("可选 ", "Available ") + supported.get(id)!.join(t("、", ", "))].filter(Boolean).join(" · "));
-      details.append(element("summary", t("核对已保存的官方模型目录（只读）", "Review saved official model catalog (read-only)")),
-        element("p", [
-          t("显示名称 · ", "Display name · ") + (next.provider.display_name || next.provider.id),
-          t("启用 · ", "Enabled · ") + (next.provider.enabled === false ? t("否", "No") : t("是", "Yes")),
-          t("用量访问 · ", "Usage access · ") + (next.provider.usage_access !== false ? t("开启", "On") : t("关闭", "Off")),
-        ].join(" · ")),
-        element("p", t("连接权限 · ", "Connection permissions · ") + (next.provider.acp_profile === "local-command"
-          ? [managedByProgram, next.provider.acp_mode].filter(Boolean).join(" · ") : permissionNames[next.provider.permission_mode ?? "full"])),
-        element("p", rows.join("\n") || t("目录为空。", "Empty catalog.")));
+      // Connection and catalog edits share one revision. Keep both visible
+      // for comparison, without mounting a second discovery controller.
+      const latest = createProviderEditor(next.provider.id, next.provider, () => ack);
+      latest.fields.disabled = true;
+      details.append(element("summary", t("核对已保存的实例与模型目录（只读）", "Review saved provider and catalog (read-only)")),
+        latest.fields, element("h3", t("模型目录", "Model catalog")),
+        element("p", rows.join("\n") || t("目录为空。", "Empty catalog."), "sc-data"));
+      if (next.provider.acp_mode) details.append(element("p", t("程序模式 · ", "Program mode · ") + next.provider.acp_mode));
       comparison.append(details);
       return;
     }
@@ -556,7 +639,7 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
   }
 
   function manualEntry() {
-    return !!adding || !!creation || !!editor?.newModel;
+    return !!adding || !!creation || !!editor?.newModel || !!editor?.failed;
   }
 
   function automatic() {
@@ -564,12 +647,37 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
       && !!view && matches(editor, view) && !needsCheck() && !!ack && providersOpen();
   }
 
-  function saveDraft(confirmed?: ConfigOperation[]) {
-    if (!automatic() || !editor || !editor.dirty() || saves.blocked() || editor.fields.disabled) return;
-    const ops = confirmed ?? editor.operations();
+  function scheduleDraft(immediate: boolean) {
+    const draft = editor!;
+    saves.schedule(draft, () => saveDraft(draft), immediate);
+  }
+
+  function editorIntent() {
+    return assignments ? "bindings" : "select";
+  }
+
+  function discardRetry(draft: Editor, after?: () => void) {
+    const intent = editorIntent();
+    closeEditor();
+    result = undefined;
+    saves.status();
+    if (after) after();
+    else void load(false, draft.params, intent);
+  }
+
+  // A receipt can advance the revision while newer input keeps the form
+  // mounted. Even a later no-op edit must finish the deferred readback.
+  async function reconcileClean(draft: Editor) {
+    if (draft.loadedRevision === draft.revision) renderInspections();
+    else await load(false, draft.params, editorIntent(), true);
+  }
+
+  async function saveDraft(draft: Editor, confirmed?: ConfigOperation[]) {
+    if (draft !== editor || !automatic() || !draft.dirty() || saves.blocked() || draft.fields.disabled) return;
+    const ops = confirmed ?? draft.operations();
     if (!ops) {
-      if (editor.dirty()) {
-        const invalid = editor.fields.querySelector<HTMLInputElement>("input:invalid, select:invalid, textarea:invalid");
+      if (draft.dirty()) {
+        const invalid = draft.fields.querySelector<HTMLInputElement>("input:invalid, select:invalid, textarea:invalid");
         const reason = invalid?.validationMessage || t("请检查输入内容。", "Check your changes.");
         message(status, reason);
         status.classList.add("warning");
@@ -577,85 +685,126 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
       } else {
         message(status, "");
         showDraft();
-        if (!saves.pending()) renderInspections();
+        if (!saves.more()) await reconcileClean(draft);
       }
       return;
     }
-    if (!confirmed && confirmChanges(ops, () => saveDraft(ops))) return;
-    // The next input compares against this queued patch, even if it undoes
-    // the first click before its receipt arrives. Only a receipt advances
-    // the actual revision. A rejected patch discards all dependent changes.
-    editor.staged();
-    editor.stage?.(ops);
+    if (!confirmed && confirmChanges(ops, () => saves.enqueue(() => saveDraft(draft, ops)))) return;
+    const snapshot = draft.staged();
+    draft.stage?.(ops);
     message(status, "");
     showDraft();
-    queueConfig(ops);
+    await applyConfig(ops, { snapshot });
   }
 
   function toggleProvider(provider_id: string, enabled: boolean) {
     if (!providersOpen() || !ack || view?.state !== "editable" || reading || writing || manualEntry()
       || confirming || credentials || editor?.deleting || needsCheck() || saves.blocked()) return false;
-    saves.flush();
-    if (editor?.dirty()) return false;
     const box = editor?.fields.querySelector<HTMLInputElement>(".provider-enabled");
-    if (box && editor?.params.provider_id === provider_id) box.defaultChecked = box.checked = enabled;
-    queueConfig([{ op: "put_provider", provider_id, fields: { enabled } }]);
+    if (box && editor?.params.provider_id === provider_id) {
+      if (editor.fields.disabled) return false;
+      box.checked = enabled;
+      box.dispatchEvent(new Event("input", { bubbles: true }));
+    } else {
+      saves.flush();
+      if (saves.pending() || editor?.hasDraft()) return false;
+      saves.enqueue(() => applyConfig([{ op: "put_provider", provider_id, fields: { enabled } }]));
+    }
     return true;
   }
 
-  function queueConfig(ops: ConfigOperation[]) {
+  function setMain(model: string) {
+    if (!automatic() || !view || saves.blocked()) return;
+    const revision = view.saved_revision;
+    const assign = () => {
+      if (!ack || !providersOpen() || !view || saves.blocked() || needsCheck()) return;
+      if (revision !== view.saved_revision) {
+        message(status, t("配置已更新，请从当前目录重新选择主模型。", "Settings changed. Choose the main model again from the updated catalog."));
+        return;
+      }
+      // Only an explicitly discarded draft needs to be detached. Keep the
+      // selected provider mounted for the normal in-place reconciliation.
+      if (editor?.hasDraft()) closeEditor();
+      saves.enqueue(() => applyConfig([{ op: "set_binding", slot: "main", ref: model }], { main: model }));
+    };
+    if (!protect(assign)) assign();
+  }
+
+  function applyHttpModel(change: HttpModelChange) {
+    const { provider_id, expected_revision, ops, selectModel } = change;
+    if (!ack || !editor || editor.hasDraft() || reading || writing || needsCheck() || saves.pending() || saves.blocked()
+      || view?.state !== "editable" || !view.provider?.options || view.provider.id !== provider_id
+      || !matches(editor, view) || expected_revision !== editor.revision
+      || selectModel && (!creation || !selectModel.startsWith(provider_id + "/"))) return;
+    const binding = ops.find(op => op.op === "set_binding" && op.slot === "main");
+    const main = binding?.op === "set_binding" && binding.ref;
+    saves.enqueue(() => applyConfig(ops, { expected_revision, ...(main && { main }), ...(selectModel && { selectModel }) }));
+  }
+
+  async function applyConfig(ops: ConfigOperation[], action: {
+    snapshot?: number; main?: string; expected_revision?: string; selectModel?: string;
+  } = {}) {
     const owner = ack!;
-    const token = generation;
+    const guard = writeGuard(owner);
+    const { snapshot, main, selectModel } = action;
     const draft = editor;
-    const params = draft?.params ?? {};
-    const advanced = !!view?.provider?.driver && !!draft && !!draft.params.provider_id && !draft.officialModels;
-    const intent = assignments ? "bindings" : advanced ? "advanced" : "select";
+    const source = creation;
+    const expected_revision = action.expected_revision ?? view!.saved_revision;
+    const params = draft?.params ?? (main ? { provider_id: main.split("/")[0] } : {});
+    const intent = editorIntent();
     inspections.invalidate();
     management.invalidate();
     result = undefined;
     message(feedback, "");
     saveFailure.show();
-    const active = () => token === generation && owner === ack && providersOpen() && editor === draft && !!view;
-    saves.enqueue(async () => {
-      if (!active() || needsCheck()) return;
-      const expected_revision = view!.saved_revision;
-      const guard = writeGuard(owner);
-      let receipt: ConfigWriteReceipt;
-      try {
-        receipt = await config_apply({ ...guard, params: { expected_revision, ops } });
-      } catch (error) {
-        const failure = problem(error, true);
-        const reason = failure.verify ? failure.message : t("保存失败，已恢复原值。", "Save failed. Restored saved values. ") + failure.message;
-        result = { instance: owner.instance_id, verify: failure.verify, message: reason, failure: failure.failure };
-        saves.fail(reason, failure.verify ? "config" : undefined);
-        if (owner === ack && failure.verify) observeRevision();
-        hub.reset();
-        if (active() && !failure.unknown) {
-          closeEditor();
-          // Conflicts also roll back, but keep the verification gate until
-          // the user explicitly requests a fresh read.
-          await load(false, params, intent);
-        } else render();
-        return;
-      }
-      if (!active()) {
-        saves.fail(t("连接已改变，请重新核实配置。", "Connection changed. Verify settings."), "config");
-        result = { instance: owner.instance_id, verify: true, message: t("原连接已确认保存，请核实当前配置。", "Saved on the previous connection. Verify current settings.") };
-        render();
-        return;
-      }
-      view = { ...view!, ...receipt };
-      if (draft) draft.revision = receipt.saved_revision;
-      for (const op of ops) if (op.op === "put_provider" && op.fields.enabled !== undefined) hub.settle(op.provider_id, op.fields.enabled);
-      observeRevision(receipt.saved_revision);
-      if (saves.more() || draft?.dirty()) return;
-      await load(false, params, intent, undefined, true);
-    });
+    if (!snapshot) {
+      directory.disabled = true;
+      if (draft) draft.fields.disabled = true;
+    }
+    let receipt: ConfigWriteReceipt;
+    try {
+      receipt = await config_apply({ ...guard, params: { expected_revision, ops } });
+    } catch (error) {
+      const failure = problem(error, true);
+      if (draft && snapshot) retainDraft(draft, snapshot, ops);
+      const reason = failure.message + (snapshot ? t(" 草稿已保留，请核对后手动保存。", " Draft retained. Review it and save manually.") : "");
+      result = { instance: owner.instance_id, verify: failure.verify, message: reason, failure: failure.failure };
+      saves.fail(reason, failure.verify ? "config" : undefined);
+      if (owner === ack && failure.verify) observeRevision();
+      hub.reset();
+      if (guard.current() && draft === editor) await load(false, params, snapshot ? "open" : intent);
+      else render();
+      return;
+    }
+    if (draft && snapshot) draft.confirmed(snapshot, ops);
+    if (!guard.current() || draft !== editor) {
+      const message = t("原连接已确认保存，请核实当前配置。", "Saved on the previous connection. Verify current settings.");
+      saves.fail(message, "config");
+      result = { instance: owner.instance_id, verify: true, message };
+      render();
+      return;
+    }
+    view = { ...view!, ...receipt };
+    if (main) result = { instance: owner.instance_id, receipt, main,
+      summary: t("已设为主模型 · ", "Main model set to ") + main };
+    if (draft) draft.revision = receipt.saved_revision;
+    for (const op of ops) if (op.op === "put_provider" && op.fields.enabled !== undefined) hub.settle(op.provider_id, op.fields.enabled);
+    observeRevision(receipt.saved_revision);
+    if (selectModel && source && source === creation && source.request.current()) {
+      source.finish(selectModel);
+      return;
+    }
+    if (saves.more() || draft?.hasDraft()) return;
+    await load(false, params, intent, true);
   }
 
   function showDraft() {
-    const dirty = (editor?.dirty() || adding && setup.dirty() || credentials?.hasSecret()) && !writing && !needsCheck();
-    message(byId("settings-draft"), dirty ? t("未保存", "Unsaved")
+    const dirty = (editor?.hasDraft() || adding && setup.dirty() || credentials?.hasSecret()) && !writing;
+    resume.hidden = !dirty || !editor?.ui || !!creation || !!credentials || editor.deleting || !providersOpen();
+    resume.disabled = !automatic() && (save.hidden || save.disabled) || !!saves.blocked() || !!needsCheck();
+    if (!resume.hidden) byId("settings-actions").hidden = false;
+    message(byId("settings-draft"), dirty ? (resume.hidden ? t("未保存", "Unsaved")
+      : t("更改尚未保存，保存后可继续检查实例和模型。", "Save changes before checking the instance and models."))
       + (credentials?.hasSecret() || adding && setup.hasSecret() ? t(" · 离开会清空密钥", " · Leaving clears the key") : "") : "");
   }
 
@@ -673,16 +822,15 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
     const badge = writing ? t("保存中", "Saving") : check ? t("待核实", "Verify") : readError ? t("读取失败", "Load failed")
       : missing ? t("待设置", "Setup needed") : view?.state === "invalid" ? t("需修复", "Needs repair") : restart ? t("需重启", "Restart needed") : "";
     byId("settings-badge").textContent = badge;
-    const canInspect = connection?.capabilities.some(name => name === "provider_probe" || name === "provider_models_discover"
-      || name === "official_cli_check" || name === "model_metadata_refresh");
-    const canBrowse = connection?.capabilities.includes("config_catalog") ?? false;
+    const canInspect = supportsMethod(connection,"provider_probe");
+    const canBrowse = connection?.capabilities.includes("profiles") ?? false;
     const access = !connection ? t("未连接", "Disconnected")
       : !ack ? canBrowse ? t("目录只读", "Read-only catalog") : canInspect ? t("仅可检查", "Checks only") : t("无配置管理权限", "No configuration access") : "";
     const state = [badge || (reading ? t("读取中", "Loading") : ""), access, !busy && !check && hasDraft() && t("继续编辑", "Keep editing")].filter(Boolean).join(" · ");
     const providerState = byId("settings-provider-state");
     providerState.textContent = links.state.textContent = state;
     providerState.classList.toggle("warning", check || !!readError || !!restart);
-    providers.disabled = links.add.disabled = !ack;
+    links.add.disabled = !ack;
     existing.disabled = links.manage.disabled = !ack && !canBrowse && !canInspect && !editing && !writing && !result;
     if (providersOpen()) {
       page(adding?.initial ? t("首次设置", "First setup") : adding || enterAdd ? t("添加提供方", "Add provider")
@@ -691,19 +839,26 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
     }
     feedback.classList.toggle("warning", !!result && "message" in result);
     message(feedback, outcome());
+    if (result && "receipt" in result && result.main && !assignments && view?.main === result.main
+      && result.instance === ack?.instance_id && result.receipt.saved_revision === view.saved_revision) {
+      const shortcut = element("button", t("查看绑定", "View assignments"), "quiet");
+      shortcut.onclick = event => { if (event.detail <= 1) bindings.click(); };
+      feedback.replaceChildren(result.summary + " ", shortcut);
+    }
     saveFailure.show(result && "message" in result ? result.failure : undefined);
-    configFailure.show(readError ? readFailure : reading || adding && view?.provider ? undefined : view?.failure);
+    const inConsole = editor?.ui && view && matches(editor, view) && !editor.hasDraft();
+    configFailure.show(readError ? readFailure : reading || inConsole || adding && view?.provider ? undefined : view?.failure);
     const stale = adding && !setupCurrent() ? t("版本或连接已变化。请核对草稿后返回，重新打开设置。",
       "The version or connection changed. Review your draft, then go back and reopen settings.") : "";
     const readOnly = !ack && canBrowse && !editing && !check && !busy;
-    const readOnlyModels = !!editor?.officialModels && !ack?.capabilities.includes("official_local_auth");
+    const readOnlyModels = !!editor?.officialModels && !(ack?.mode === "persistent");
     const hint = readOnly ? t("本次连接没有配置管理权限，已添加的模型仅供查看。",
       "No configuration management permission. Saved models are read-only.")
       : blocked ? t("模型提示词有待核实的保存请求，请先重新读取。", "Reload model prompts to verify the pending save.")
       : writing ? t("正在等待保存回执…", "Waiting for save confirmation…")
       : reading ? t("正在读取本机配置…", "Reading local settings…") : unavailable || readError || stale
-      || (readOnlyModels ? t("官方模型目录只读。请重新连接支持 official_local_auth 的 Core 后保存。",
-        "The official model catalog is read-only. Reconnect to a Core that supports official_local_auth before saving.") : "");
+      || (readOnlyModels ? t("官方模型目录只读。请重新连接支持配置修改的持久 Core 后保存。",
+        "The official model catalog is read-only. Reconnect to a Core that allows configuration changes in persistent mode before saving.") : "");
     message(status, hint || (first ? t("首次添加的模型将用作主模型。可稍后配置，添加不会发送任务。",
       "Your first model becomes the main model. You can set it up later. Adding it won’t send a task.") : ""));
     status.classList.toggle("warning", !!readError || !!stale || readOnlyModels);
@@ -717,27 +872,27 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
       directAdd = false;
     }
     if (!directory.hidden && (busy || editing) && document.activeElement instanceof HTMLElement
-      && (directory.contains(document.activeElement) || document.activeElement === bindings || document.activeElement === providers)) {
+      && (directory.contains(document.activeElement) || document.activeElement === bindings || document.activeElement === add)) {
       origin = document.activeElement;
     }
     byId("settings-bindings").hidden = (editing && !comparison.childElementCount) || !view || missing
       || view.diagnostic?.code === "invalid_json" || view.diagnostic?.code === "duplicate_key";
     bindings.disabled = !ack || !!creation || writing || check || !assignments && (!view || !canEdit(view));
     directory.disabled = busy || check || blocked;
-    add.hidden = providers.hidden = !view || view.state !== "editable";
+    add.hidden = !view || view.state !== "editable";
     add.disabled = busy || check || blocked;
     const directoryView = readOnly ? "readonly" : view && canEdit(view) ? view : undefined;
-    if (!providersOpen() || creation || assignments || editor?.deleting) hub.show(undefined);
+    if (!providersOpen() || creation || assignments || editor?.deleting || check) hub.show(undefined);
     else if (!busy) hub.show(directoryView, catalog);
     tools.hidden = directory.hidden;
     hub.search.disabled = busy || check;
     hub.select(editor?.params.provider_id ?? credentials?.params.provider_id ?? "", !!editor?.params.provider_id
-      && !editor.params.model_key && !editor.deleting && !creation && !check && !busy && !!view && matches(editor, view));
+      && !editor.ui && !editor.params.model_key && !editor.deleting && !creation && !check && !busy && !!view && matches(editor, view));
     body.classList.toggle("provider-selected", editing || check);
     host.hidden = !editor && !credentials;
     const initial = adding?.initial && (!view || missing);
     back.hidden = !providersOpen() || assignments || !creation && (!editing && !enterAdd && !origin || !!initial || directAdd);
-    back.textContent = creation ? t("取消选用", "Cancel selection") : t("返回", "Back");
+    back.textContent = creation ? t("取消选用", "Cancel selection") : editor?.ui ? t("返回目录", "Back to providers") : t("返回", "Back");
     back.disabled = writing || check;
     dismiss.hidden = !back.hidden || !!editor || !initial && !directAdd;
     dismiss.textContent = writing || check ? t("暂时关闭", "Close for now") : initial ? t("稍后配置", "Set up later")
@@ -758,11 +913,12 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
     }
     if (!view) comparison.replaceChildren();
     form.hidden = !adding;
+    discoveryHint.hidden = !supportsMethod(ack, "provider_models_discover");
     byId<HTMLFieldSetElement>("setup-fields").disabled = busy || check || blocked || !ack || !setupCurrent();
     save.hidden = form.hidden && (!editor || !manualEntry() && !editor.deleting);
     save.disabled = !providersOpen() || busy || check || blocked || !ack || !view || (editor ? !matches(editor, view) : !setupCurrent());
     if (editor) {
-      save.textContent = editor.deleting
+      save.textContent = editor.failed ? t("保存草稿", "Save draft") : editor.deleting
         ? editor.params.model_key ? t("确认删除模型", "Confirm model deletion") : t("确认删除实例", "Confirm instance deletion")
         : editor.officialModels ? t("保存提供方", "Save provider")
         : editor.params.model_key ? t("保存模型", "Save model")
@@ -770,7 +926,6 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
       remove.title = editor.params.model_key ? t("删除模型…", "Delete model…") : t("删除实例…", "Delete instance…");
       remove.setAttribute("aria-label", remove.title);
     } else if (!form.hidden) setup.update();
-    editInstance.hidden = !!creation;
     if (creation && editor) {
       save.hidden = editor.fields.hidden;
       save.textContent = t("保存并选用", "Save and use");
@@ -787,7 +942,6 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
     panel.classList.toggle("confirm-deletion", providersOpen() && !!editor?.deleting);
     if (form.hidden) save.className = editor?.deleting ? "danger"
       : editor && (view?.provider || view?.model || !editor.params.provider_id) ? "warning" : "primary";
-    editInstance.disabled = save.disabled;
     if (readOnlyModels || editor?.permissionBlocked?.()) save.disabled = true;
     remove.hidden = !!creation || !editor?.params.provider_id || editor.deleting || !(editor.params.model_key ? view?.model : view?.provider);
     manage.disabled = remove.disabled = save.disabled;
@@ -796,13 +950,14 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
     refresh.disabled = busy || !ack;
     refresh.textContent = check ? credentials ? t("核实凭据目标", "Verify credential target") : t("核实配置", "Verify configuration") : "↻";
     if (providersOpen() && result && !check) saves.status("message" in result ? result.message : "");
+    else if (providersOpen() && editor?.hasDraft() && !check && !saves.pending()) saves.draft();
     if (readError && providersOpen()) saves.status(readError);
     body.classList.toggle("provider-overview", !!editor && !!editor.params.provider_id && !editor.params.model_key
-      && (!view?.provider?.driver || editor.officialModels)
       && !editor.deleting && !creation && !credentials && !check && !directory.hidden);
     byId("settings-actions").hidden = !providersOpen() || save.hidden && refresh.hidden && dismiss.hidden && back.hidden;
     showDraft();
     renderInspections();
+    if (editor?.ui && !reset.isConnected && !busy && !check && ack) host.prepend(reset);
     if (providersOpen() && !panel.contains(document.activeElement)) title.focus();
   }
 
@@ -835,8 +990,8 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
   // One read per ACK at a time. A reconnect invalidates even a same-instance
   // read, but never clears a draft or resolves an outstanding write.
   async function load(verify = false, params: ConfigGetParams = credentials?.params ?? editor?.params ?? {},
-    intent: "open" | "select" | "reuse" | "create" | "bindings" | "delete" | "advanced"
-      | { revision: string; instance?: true; discovered?: readonly string[]; configured?: boolean } = "open", mainModel?: string, reconcile = false) {
+    intent: "open" | "select" | "reuse" | "create" | "bindings" | "delete"
+      | { revision: string; discovered?: readonly string[]; configured?: boolean } = "open", reconcile = false) {
     if (!ack || reading || writing) return;
     const owner = ack;
     if (!form.hidden) setup.clear();
@@ -853,16 +1008,23 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
       let next = await config_get({ params });
       if (token !== generation) return;
       if (reconcile) {
-        if (saves.more() || editor?.dirty()) return;
+        if (saves.more() || editor?.hasDraft()) return;
         const existing = editor?.fields;
         if (existing) {
+          const selectedSection = editor?.ui?.active();
+          const tabFocused = document.activeElement?.getAttribute("role") === "tab";
           const restore = editorFocus(document.activeElement);
-          const expanded = Array.from(existing.querySelectorAll("details"), node => node.open);
+          const expanded = new Set(Array.from(existing.querySelectorAll("details[open] > summary"), node => node.textContent));
           const scroll = detail.scrollTop;
           restoreFocus = () => {
             if (!editor) return;
-            editor.fields.querySelectorAll("details").forEach((node, i) => { if (expanded[i]) node.open = true; });
-            if (restore && !restore()) title.focus({ preventScroll: true });
+            editor.fields.querySelectorAll("details").forEach(node => {
+              const summary = node.querySelector("summary");
+              if (summary && expanded.has(summary.textContent)) node.open = true;
+            });
+            if (selectedSection) editor.ui?.select(selectedSection);
+            if (tabFocused) editor.ui?.root.querySelector<HTMLElement>('[aria-selected="true"]')?.focus({ preventScroll: true });
+            else if (restore && !restore()) title.focus({ preventScroll: true });
             detail.scrollTop = scroll;
           };
         }
@@ -875,14 +1037,13 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
         || !creation && view?.saved_revision !== next.saved_revision)) {
         throw { code: "config_conflict" };
       }
-      if (mainModel && view?.saved_revision !== next.saved_revision) throw { code: "config_conflict" };
       // An editor switch requires a clean draft and the same saved version,
       // even when only the local credentials changed.
-      if (candidate && (!providersOpen() || owner !== ack || !previous || previous !== editor || previous.dirty()
+      if (candidate && (!providersOpen() || owner !== ack || !previous || previous !== editor || previous.hasDraft()
         || credentials || needsCheck() || !provider_id || previous.params.provider_id !== provider_id
         || previous.revision !== intent.revision || next.saved_revision !== intent.revision
         || next.state !== "editable" || next.provider?.id !== provider_id
-        || (intent.instance ? !previous.officialModels || !next.provider.driver : !model_key || !next.provider.options))) {
+        || !model_key || !next.provider.options)) {
         throw { code: "config_conflict" };
       }
       let alias: string | undefined;
@@ -911,11 +1072,11 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
         }
       }
       view = next;
-      if (!editor || candidate || intent === "delete") {
+      if (!editor || candidate || intent === "delete" || verify || editor.loadedRevision !== next.saved_revision) {
         const revision = next.saved_revision;
-        catalog = next.state === "editable" && owner.capabilities.includes("config_catalog")
+        catalog = next.state === "editable" && owner.capabilities.includes("profiles")
           ? savedCatalog(revision, () => providersOpen() && ack && owner.instance_id === ack.instance_id
-            && ack.capabilities.includes("config_catalog") && view?.saved_revision === revision && !needsCheck() ? ack : undefined)
+            && ack.capabilities.includes("profiles") && view?.saved_revision === revision && !needsCheck() ? ack : undefined)
           : undefined;
       }
       // An unstarted form has no changes to protect and must not hide repairs.
@@ -929,6 +1090,7 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
       const create = (intent === "create" || candidate) && next.state === "editable";
       let draft: Draft | undefined;
       let officialModels = false;
+      let ui: ProviderConsole | undefined;
       if (credentials) {
         credentials.verify(next);
       } else if (editor && !candidate) {
@@ -937,16 +1099,19 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
             deletion: model_key ? { op: "delete_model", provider_id, model_key } : { op: "delete_provider", provider_id },
             alias,
           });
-        } else compare(editor, next, verify);
+        } else compare(editor, next, verify || needsCheck() || editor.hasDraft());
       } else if (!editor && !adding && (next.state === "missing" || enterAdd && next.state === "editable")) {
         startAdding(owner, next);
       } else if (!adding && canEdit(next)) {
-        if (intent === "bindings") draft = createBindingEditor(next, catalog, { mainModel });
-        else if (provider_id && next.provider?.driver && next.state === "editable" && !candidate && intent !== "advanced") {
+        if (!creation && provider_id && next.provider && next.state === "editable" && (!model_key || next.provider.driver)) {
+          ui = createProviderConsole(next.provider, setMain, next.failure, reconcile ? previous?.ui?.filters : undefined);
+        }
+        if (intent === "bindings") draft = createBindingEditor(next, catalog);
+        else if (provider_id && next.provider?.driver && next.state === "editable" && !candidate) {
           officialModels = true;
           params = { provider_id };
           draft = createOfficialModels(next.provider, next, editorConnection, workspace,
-            create && owner.capabilities.includes("official_local_auth") ? model_key : undefined);
+            create && (owner?.mode === "persistent") ? model_key : undefined, ui, sourceOf);
         } else if (provider_id && model_key) {
           if (next.provider?.driver) readError = t("请打开对应的官方连接选模型，或在「默认模型与用途绑定」中填写完整引用。",
             "Open the official connection to choose a model or enter a full reference under Defaults and assignments.");
@@ -957,22 +1122,19 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
             "No model matches that reference. Search by instance ID/full model key. For instance p with model key p/m, enter p/p/m.");
         } else if (provider_id) {
           if (next.provider) draft = createProviderEditor(provider_id, next.provider, editorConnection,
-            next.state === "editable" ? next.saved_revision : undefined, sourceOf);
+            ui, sourceOf);
           else if (create) startAdding(owner, next, provider_id);
           else readError = next.state === "invalid" ? t("无法定位此实例，请核对 ID 或手动修复原文件。",
             "Can’t locate the instance. Check the ID or repair the original file manually.") : t("该实例已不存在，请重新选择。", "The instance no longer exists. Choose another one.");
         }
       }
       if (draft) {
-        editor = { ...draft, params, instance: owner.instance_id, revision: next.saved_revision, deleting: intent === "delete", officialModels,
-          newModel: !!params.model_key && !next.model };
+        editor = { ...draft, params, instance: owner.instance_id, loadedRevision: next.saved_revision, revision: next.saved_revision, deleting: intent === "delete", officialModels,
+          newModel: !!params.model_key && !next.model, ...(ui && { ui }) };
         editor.fields.dataset.editorScope = JSON.stringify([editor.instance, params.provider_id, params.model_key, officialModels, editor.deleting]);
         comparison.replaceChildren();
-        host.replaceChildren(comparison, editor.fields, remove);
-        if (officialModels) {
-          editInstance.textContent = (next.provider?.executable || t("默认路径", "Default path")) + " ›";
-          editInstance.title = t("编辑运行环境和认证", "Edit runtime and authentication");
-        }
+        if (ui) editor.fields.append(ui.catalog, ui.connection, ui.advanced);
+        host.replaceChildren(comparison, ...(ui ? [ui.root] : []), editor.fields, remove);
         if (creation && editor.modelIds) {
           selected.replaceChildren();
           updateReturnModel();
@@ -985,7 +1147,7 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
             manage.onclick = (event) => {
               if (event.detail > 1 || !providersOpen() || manage.disabled || !editor || !view || !matches(editor, view)) return;
               if (saves.beforeLeave(() => { if (manage.isConnected) manage.click(); })) return;
-              if (editor.dirty()) return editor.inform(t("请先保存实例更改，或返回目录放弃草稿后再管理凭据。",
+              if (editor.hasDraft()) return editor.inform(t("请先保存实例更改，或返回目录放弃草稿后再管理凭据。",
                 "Save instance changes or return to the list to discard the draft before managing credentials."));
               result = undefined;
               openCredentials(targets, editor.revision, false);
@@ -995,6 +1157,7 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
       }
     } catch (error) {
       if (token !== generation) return;
+      if (reconcile && (saves.more() || editor?.hasDraft())) return;
       if (editor || credentials || !params.provider_id) view = undefined;
       readError = problem(error, false).message;
       readFailure = failureOf(error);
@@ -1005,7 +1168,7 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
     enterAdd = false;
     render();
     restoreFocus?.();
-    if ((mainModel || intent === "create" && editor?.officialModels && editor.dirty()) && automatic()) saves.schedule(saveDraft, true);
+    if (intent === "create" && editor?.officialModels && editor.dirty() && automatic()) scheduleDraft(true);
     if (focusSetup && providersOpen() && document.activeElement === title) setup.focus();
     if (editor?.deleting && editor !== previous && providersOpen()) {
       detail.scrollTop = 0;
@@ -1013,7 +1176,7 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
     } else if (editor && editor !== previous && providersOpen() && document.activeElement === title) {
       detail.scrollTop = 0;
       const chooser = editor.fields.hidden && body.querySelector<HTMLButtonElement>(".provider-inspection .choice-trigger");
-      (chooser || editor.heading).focus({ preventScroll: true });
+      (chooser || editor.ui?.root.querySelector<HTMLElement>('[aria-selected="true"]') || editor.heading).focus({ preventScroll: true });
     }
     if (readError) detail.scrollTop = 0;
     if (!prompted && view) {
@@ -1022,18 +1185,10 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
     }
   }
 
-  editInstance.onclick = event => {
-    if (event.detail > 1 || !providersOpen() || !editor?.officialModels || editInstance.disabled) return;
-    if (saves.beforeLeave(() => { if (editInstance.isConnected) editInstance.click(); })) return;
-    if (editor.dirty()) return editor.inform(t("请先保存更改，或返回目录放弃草稿后再编辑实例。",
-      "Save changes or return to the list to discard the draft before editing the instance."));
-    result = undefined;
-    void load(false, editor.params, { revision: editor.revision, instance: true });
-  };
   remove.onclick = (event) => {
     if (event.detail > 1 || !providersOpen() || !editor || remove.disabled || remove.hidden) return;
     if (saves.beforeLeave(() => { if (remove.isConnected) remove.click(); })) return;
-    if (editor.dirty()) return editor.inform(t("请先保存更改，或返回目录放弃草稿后再删除。",
+    if (editor.hasDraft()) return editor.inform(t("请先保存更改，或返回目录放弃草稿后再删除。",
       "Save changes or return to the list to discard the draft before deleting."));
     result = undefined;
     void load(false, editor.params, "delete");
@@ -1042,11 +1197,11 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
   function openCredentials(targets: ReturnType<typeof credentialBindings>, revision: string, secondStep: boolean) {
     closeEditor();
     credentials = createCredentialEditor(targets, revision, secondStep, saveCredential);
+    if (supportsMethod(ack, "provider_models_discover")) credentials.fields.append(discoveryHint.cloneNode(true));
     host.replaceChildren(credentials.fields);
     detail.scrollTop = 0;
     view = undefined;
-    if (needsCheck()) render();
-    else void load();
+    void load();
     credentials.heading.focus({ preventScroll: true });
   }
 
@@ -1077,12 +1232,13 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
       const receipt = await request.pending;
       if (!guard.current()) after = undefined;
       else if (!deleting) creation?.unconfirmed.delete(request.binding);
-      if (owner === ack) credentials.saved(receipt.saved_revision);
+      const saved = owner === ack && credentials.saved(receipt.saved_revision);
       result = { instance, receipt, summary: request.name + (deleting
         ? t(" 的本地值已删除，引用已保留。", " · Local value deleted. Reference retained.")
         : t(" 的本地值已保存。", " · Local value saved.")) };
       view = undefined;
       if (owner === ack) observeRevision(receipt.saved_revision);
+      if (saved) discoverCredential(saved);
     } catch (error) {
       const failure = problem(error, true, deleting ? t("删除结果未知，请勿重复提交。", "Deletion outcome unknown. Don’t submit again.")
         : t("凭据保存结果未知，请勿重复提交。「本地已设置」不能证明新值已写入。",
@@ -1097,7 +1253,7 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
     writing = false;
     if (!providersOpen() && !needsCheck()) closeEditor();
     if (after && owner === ack && providersOpen() && "receipt" in result) return continueAfterSave(owner, after);
-    if (ack && !needsCheck()) void load();
+    if (ack) void load();
     else render();
   }
 
@@ -1133,6 +1289,11 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
     try {
       const params = { expected_revision: revision, target, key, value: setup.takeSecret() };
       const receipt = await credential_set({ ...guard, params });
+      const saved = setup.credentialSaved(guard, receipt);
+      if (saved) {
+        observeRevision(saved.saved_revision);
+        discoverCredential(saved);
+      }
       return { instance, receipt, summary: summary + "\n" + name + t("本地凭据已保存。", "Local credentials saved.") };
     } catch (error) {
       const failure = problem(error, true, t("凭据保存结果未知，请勿重复提交。「本地已设置」不能证明新值已写入。",
@@ -1163,11 +1324,7 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
 
   save.onclick = event => {
     if (event.detail > 1) return;
-    if (!editor?.deleting) return void submit();
-    const { provider_id, model_key } = editor.params;
-    const target = [provider_id, model_key].filter(Boolean).join("/");
-    const hint = !model_key && credentialRemovalHint(view?.provider?.options);
-    confirmRemoval(hint ? target + "\n" + hint : target, save.textContent!, () => void submit());
+    void submit();
   };
 
   async function submit(after?: () => void, confirmed?: ConfigOperation[]) {
@@ -1189,18 +1346,26 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
       return;
     }
     if (editor ? !matches(editor, view) : !setupCurrent()) return;
-    if (editor?.officialModels && !ack.capabilities.includes("official_local_auth")) return;
-    const ops = confirmed ?? editor?.operations();
+    if (editor?.officialModels && !(ack?.mode === "persistent")) return;
+    const delta = confirmed ?? editor?.operations();
+    if (!delta && editor?.dirty()) return;
+    const ops = confirmed ?? (editor?.failed?.ops ? correctedDraft(editor.failed.ops, delta ?? []) : delta);
+    if (!ops && editor?.failed) return discardRetry(editor, after);
     const params = editor ? ops && { expected_revision: editor.revision, ops } : setup.read(view.saved_revision);
     if (!params) return;
     const ref = creation && modelToUse(params);
     if (creation && (!ref || creation.request.provider && !ref.startsWith(creation.request.provider + "/"))) return;
     if (ops && !confirmed && confirmChanges(ops, () => void submit(after, ops))) return;
-    const targets = submittedBindings(params);
+    const targets = editor?.failed ? [] : submittedBindings(params);
     const owner = ack;
     const guard = writeGuard(owner);
     const withSecret = !editor && setup.hasSecret();
     if (!editor) setup.stop();
+    if (editor?.failed && ops && delta) {
+      const snapshot = editor.staged();
+      editor.stage?.(delta);
+      retainDraft(editor, snapshot, ops);
+    }
     writing = true;
     readError = "";
     result = undefined;
@@ -1225,7 +1390,6 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
         setup.clear();
         writing = false;
         if (!guard.current()) {
-          closeEditor();
           render();
           return;
         }
@@ -1246,6 +1410,7 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
     try {
       const receipt = "ops" in params ? await config_apply({ params, ...guard }) : await config_init({ params, ...guard });
       configRevision = receipt.saved_revision;
+      if (editor?.failed && ops && guard.current()) editor.confirmed(editor.failed.snapshot, ops);
       const driver = "provider" in params && params.provider.fields.driver;
       const hint = driver ? firstTurnHint(driver) : targets.length && !guard.current()
         ? t("请重新打开实例核对凭据引用，再按需保存本地值。",
@@ -1281,7 +1446,9 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
       result.message += t("\n核实配置后，请重新打开上述实例，在「管理本地凭据」中检查该键。",
         "\nAfter verifying the configuration, reopen the instance above and check the key under Manage local credentials.");
     }
-    const selected = editor?.deleting || !current ? {} : editor?.params;
+    const selected = !current ? undefined : editor?.deleting && configRevision ? {}
+      : editor?.params ?? (withSecret && configRevision ? { provider_id: targets[0].target.provider_id } : undefined);
+    const intent = editor?.failed && configRevision ? editorIntent() : "open";
     if (configRevision && current && targets.length && (!withSecret || needsCheck() || targets.length > 1)) {
       const saved = withSecret && "receipt" in result;
       if (creation && ref) {
@@ -1291,14 +1458,14 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
       openCredentials(saved ? targets.slice(1) : targets, "receipt" in result ? result.receipt.saved_revision : configRevision, true);
       return;
     }
-    if ((configRevision && (owner === ack || withSecret)) || (!providersOpen() && !needsCheck())) closeEditor();
+    if (configRevision && (owner === ack || withSecret)) closeEditor();
     if ("receipt" in result || ack !== owner || needsCheck()) view = undefined;
     if (current && creation && ref && "receipt" in result) {
       creation.finish(ref);
       return;
     }
     if (after && current && "receipt" in result) return continueAfterSave(owner, after);
-    if (ack && !needsCheck() && ("receipt" in result || ack !== owner)) void load(false, owner === ack ? selected : undefined);
+    if (ack && (needsCheck() || "receipt" in result || ack !== owner)) void load(false, owner === ack ? selected : undefined, intent);
     else render();
   }
 
@@ -1314,16 +1481,16 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
   // receipt or required credential step leaves its own controls in charge.
   function protect(next: () => void) {
     if (saves.beforeLeave(() => { if (!protect(next)) next(); }) || confirming) return true;
-    if (writing || needsCheck() || editor?.deleting || !(credentials?.hasSecret() || editor?.dirty() || adding && setup.dirty())) return false;
+    if (writing || needsCheck() || !(credentials?.hasSecret() || editor?.hasDraft() || adding && setup.dirty())) return false;
     const token = generation;
     const dialog = element("dialog", "", "provider-dialog provider-draft");
     const title = t("保留本次更改？", "Keep your changes?");
     dialog.setAttribute("aria-label", title);
     const stay = element("button", t("继续编辑", "Keep editing"), "model-back");
     const discard = element("button", t("放弃更改", "Discard changes"), "danger-outline");
-    const commit = element("button", t("保存", "Save"), "warning");
+    const commit = element("button", t("保存并继续", "Save and continue"), "warning");
     stay.autofocus = true;
-    commit.disabled = reading || !ack || !view || (!credentials && (save.hidden || save.disabled));
+    commit.disabled = reading || !ack || !view || (!credentials && !automatic() && (save.hidden || save.disabled));
     const actions = element("div", "", "model-actions");
     actions.append(stay, discard, commit);
     dialog.append(element("h2", title), element("p", t("放弃后将清除未保存的修改和密钥。",
@@ -1337,7 +1504,13 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
       dialog.close();
       if (token !== generation || !providersOpen()) return;
       if (credentials) void saveCredential(false, next);
-      else void submit(next);
+      else if (automatic()) {
+        scheduleDraft(true);
+        const proceed = () => {
+          if (providersOpen() && !needsCheck() && !hasDraft() && !confirming) next();
+        };
+        if (!saves.beforeLeave(proceed)) proceed();
+      } else void submit(next);
     };
     dialog.onclose = () => dialog.remove();
     panel.append(dialog);
@@ -1381,7 +1554,7 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
     else title.focus();
   }
   function goBack(escape = false) {
-    if (escape && editor && !editor.deleting && !editor.params.model_key && !creation) return false;
+    if (escape && editor && !editor.deleting && !editor.params.model_key && !creation && directory.getClientRects().length) return false;
     if (!providersOpen() || back.hidden || writing || needsCheck()) return false;
     const next = () => { if (creation) creation.finish(); else returnToList(); };
     if (!protect(next)) next();
@@ -1391,6 +1564,8 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
     if (event.detail <= 1) goBack();
   };
   function leave(navigating = false) {
+    // A changed source cancels selection, not an unsaved settings edit.
+    const interrupted = creation && !creation.request.current() && (editor?.hasDraft() || adding && setup.dirty());
     creation = undefined;
     selectLabel.remove();
     body.hidden = byId("settings-actions").hidden = back.hidden = true;
@@ -1402,7 +1577,7 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
     if (navigating) management.dispose();
     else management.clear();
     if (!needsCheck()) assignments = autoSelect = false;
-    if (writing || needsCheck()) {
+    if (writing || needsCheck() || interrupted) {
       editor?.live?.stop();
       if (!form.hidden) setup.clear();
       credentials?.clear();
@@ -1434,15 +1609,14 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
       if (provider_id) return void load(false, { provider_id }, "reuse");
       enterAdd = true;
     }
-    if (needsCheck() && editor && !editor.deleting && !manualEntry()) {
-      const params = editor.params;
-      closeEditor();
-      return void load(true, params, assignments ? "bindings" : "select");
+    if (needsCheck() && editor && !editor.deleting && !manualEntry() && !editor.hasDraft()) {
+      return void load(true, editor.params, editorIntent(), true);
     }
     void load(needsCheck());
   };
   function update(state: ConnectionState) {
     if (providersOpen()) saves.cancel();
+    credentialDiscovery?.abort();
     generation++;
     hub.show(undefined);
     management.clear();
@@ -1450,9 +1624,9 @@ export function createSettings(links: ReturnType<typeof createModelPicker>["link
     origin = undefined;
     if (!form.hidden) setup.clear();
     credentials?.invalidate();
-    if (!writing && !needsCheck() && (editor?.deleting || !hasDraft() && (editor || adding))) closeEditor();
+    if (!writing && !needsCheck() && !hasDraft() && (editor || adding)) closeEditor();
     connection = state.status === "connected" ? state.negotiated : undefined;
-    ack = connection?.capabilities.includes("config_manage") ? connection : undefined;
+    ack = supportsMethod(connection, "config_apply") ? connection : undefined;
     catalogRevision = undefined;
     unavailable = ack ? "" : state.status === "connected" ? t("本次连接不支持配置管理。",
       "Configuration management isn’t available on this connection.")

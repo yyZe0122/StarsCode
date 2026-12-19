@@ -81,7 +81,7 @@ export function agentCapabilities(provider: ProviderView, connection: () => Nego
     row(t("登录", "Sign-in"), login, discovery?.state === "signed_out" ? t("未登录", "Signed out")
       : t("请在程序内登录，未核实账号身份", "Sign in with the program. Identity not verified"));
     row(t("权限", "Permissions"), access, command ? t("原生模式不代表固定权限", "Native modes have no assumed permissions")
-      : t("下方可调整，保存后从下轮生效", "Change below for the next turn after saving"));
+      : t("权限调整保存后从下轮生效", "Saved permission changes apply from the next turn"));
     row(t("对话", "Chat"), product ? conditional : unavailable, managed
       ? t("持久化 agent 对话，不限步数", "Persistent agent chat without step limits")
       : t("持久化 agent 对话，宿主规则为空，不限步数", "Persistent agent chat without host rules or step limits"));
@@ -95,24 +95,24 @@ export function agentCapabilities(provider: ProviderView, connection: () => Nego
     }
     const savedLevels = Object.values(provider.supported_efforts ?? {}).some(values => values.length);
     const levels = command && !savedLevels ? current?.state !== "ok" ? unknown : currentLevels(current) ? conditional : unavailable : conditional;
-    row(t("推理强度", "Reasoning effort"), (command || managed) && has("turn_effort") ? levels : unavailable,
+    row(t("推理强度", "Reasoning effort"), (command || managed) && has("core") ? levels : unavailable,
       agy ? t("使用对应档位的完整模型名", "Use the full model name for each variant")
       : command || managed ? t("仅限对应模型的已保存档位", "Only saved levels for the exact model") : "");
     row(t("恢复会话", "Resume"), command ? !reported ? unknown : current.resume_method ? conditional : unavailable : conditional,
       command ? reported ? current.resume_method ?? t("程序未声明", "Not advertised") : t("以会话协商为准", "Negotiated per session")
       : t("原绑定有效且程序接受", "Requires original binding and program acceptance"));
-    row(t("文字交接", "Text handoff"), has("turn_handoff") && has("turn_selection") ? conditional : unavailable,
+    row(t("文字交接", "Text handoff"), has("core") ? conditional : unavailable,
       t("普通对话，独立上下文", "Ordinary chats, separate context"));
-    row(t("审批", "Approvals"), !agy && has("human_interactions") ? conditional : unavailable,
+    row(t("审批", "Approvals"), !agy && has("core") ? conditional : unavailable,
       agy ? t("无人工审批通道，需确认的操作被拒绝", "No approval bridge. Actions needing confirmation are denied")
         : t("程序实际发出的可核验请求需你决定", "Decide verified requests sent by the program"));
-    row(t("提问", "Questions"), (managed || command) && has("human_interactions") ? conditional : unavailable,
+    row(t("提问", "Questions"), (managed || command) && has("core") ? conditional : unavailable,
       command ? t("简单表单逐项回答，可拒答，复核后提交", "Simple forms support decline and review before submission") : "");
     row(t("用量", "Usage"), managed || provider.driver === "acp" ? conditional : unavailable,
       provider.driver === "acp" ? t("仅展示上下文和可选的会话费用快照，不计作单轮账单", "Context and optional session cost snapshots only, no per-turn billing")
         : managed ? t("按程序回报统计", "As reported by the program") : "");
     const image = current?.capabilities?.image;
-    row(t("图片输入", "Image input"), !product || agy || !has("media_attachments") || image === false ? unavailable : conditional,
+    row(t("图片输入", "Image input"), !product || agy || !has("media") || image === false ? unavailable : conditional,
       agy ? antigravityImageHint
       : product === "codex" ? t("每轮最多 16 张，单张 10 MiB", "Up to 16 per turn, 10 MiB each")
       : product === "claude" ? t("每轮最多 16 张，单张 5 MiB，编码后整条消息最多 20 MiB", "Up to 16 per turn, 5 MiB each, 20 MiB per encoded message")
@@ -121,14 +121,14 @@ export function agentCapabilities(provider: ProviderView, connection: () => Nego
         "Advertised promptCapabilities.image. Up to 64 per turn, 10 MiB each, 32 MiB per encoded request, subject to session negotiation.")
       : t("按会话的 promptCapabilities.image 协商，未确认时桌面最多 1 张、5 MiB",
         "Negotiated via promptCapabilities.image. Until confirmed, the desktop allows one image up to 5 MiB."));
-    row(t("专用绘图工具", "Drawing tool"), managed && has("media_output") ? conditional : unavailable);
+    row(t("专用绘图工具", "Drawing tool"), managed && has("media") ? conditional : unavailable);
     row(t("宿主子任务", "Host subtasks"), managed || command ? conditional : unavailable,
       command ? t("普通对话可通过 stdio MCP 派发，也可作为无模板子任务。受权限和任务树预算限制。",
         "Regular chats can delegate via stdio MCP or run as a subtask without a profile, subject to permissions and task limits.") : "");
-    row(t("群星工作流", "Workflows"), managed && has("workflows_run") ? conditional : unavailable);
+    row(t("群星工作流", "Workflows"), managed && has("workflows") ? conditional : unavailable);
     row(t("隔离首发选模", "Isolated first-turn selection"), managed ? conditional : unavailable,
       command ? t("仅无模板对话", "Chats without templates only") : "");
-    row(t("引导", "Steering"), has("turn_steering") ? conditional : unavailable,
+    row(t("引导", "Steering"), has("core") ? conditional : unavailable,
       product === "codex" ? t("符合条件时与 Native 一样可在当轮接收，否则排队", "Like Native, accepts live input when eligible, otherwise queued")
         : t("排队到下一轮", "Queued for the next turn"));
   }

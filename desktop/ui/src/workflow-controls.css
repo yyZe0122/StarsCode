@@ -38,6 +38,9 @@
 .workflow-controls :is(select, input, textarea) { font-weight: 400; }
 .workflow-controls :is(p, details, li):not(:where(.choice-menu *)) { margin-top: 0.375rem; }
 .workflow-controls p { white-space: pre-wrap; unicode-bidi: plaintext; }
+.control-preview, .control-confirm, .workflow-controls fieldset > button { overflow-wrap: anywhere; }
+.control-preview strong, .control-confirm strong { white-space: pre-wrap; }
+.control-preview p:not(.control-warning) { color: var(--muted); }
 .workflow-controls details[open] { border-bottom: 1px solid var(--line); padding-bottom: 0.5rem; }
 .workflow-controls .control-success { color: var(--ok); }
 .workflow-controls .control-warning { color: var(--warn); }

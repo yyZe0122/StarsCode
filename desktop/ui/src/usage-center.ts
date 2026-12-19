@@ -17,39 +17,63 @@ export function createUsageCenter(session: ThreadSession, roles: ReturnType<type
   header.append(element("h2", t("官方配额", "Official Quotas")),
     action("refresh", t("重新读取实例", "Reload providers"), () => select(0, false, true), "quiet"));
   views[0].append(header, list);
-  let index = -1;
+  let index = 0;
+  const positions = tabs.map(() => 0);
+  let restoring: ResizeObserver | undefined;
   let owner: (() => boolean) | undefined;
   let dispose: (() => void) | undefined;
 
   function leave() {
+    if (panel.hidden) return;
+    restoring?.disconnect();
+    positions[index] = panel.scrollTop;
     owner = undefined;
     dispose?.();
     dispose = undefined;
     if (index === 2) roles.hide();
     if (index === 1) models.hide();
-    if (index >= 0) views[index].hidden = true;
+    views[index].hidden = true;
   }
 
-  function select(next: number, focus = false, refresh = false) {
+  function select(next = index, focus = false, refresh = false) {
+    if (!panel.hidden && next === index && !refresh && owner?.()) {
+      if (focus) tabs[index].focus({ preventScroll: true });
+      return;
+    }
     leave();
     index = next;
     panel.hidden = views[index].hidden = false;
-    panel.scrollTop = 0;
     tabs.forEach((tab, i) => {
       tab.tabIndex = i === index ? 0 : -1;
       tab.setAttribute("aria-selected", String(i === index));
     });
     if (focus) tabs[index].focus({ preventScroll: true });
-    const valid = session.selectionGuard();
+    const { connection, workspace } = session;
+    const valid = index === 1 ? () => connection === session.connection && workspace === session.workspace : session.selectionGuard();
     owner = valid;
     const current = () => owner === valid && valid() && !panel.hidden;
     if (index === 0) dispose = mountQuotas(session, list, current, { refresh }, snapshot);
     else if (index === 1) models.open(current);
     else void roles.reload();
+    // Quota cards arrive asynchronously. Stop restoring as soon as the
+    // previous position fits or the user scrolls elsewhere.
+    const top = positions[index];
+    panel.scrollTop = top;
+    if (panel.scrollTop < top) {
+      let last = panel.scrollTop;
+      restoring = new ResizeObserver((_, observer) => {
+        if (!current() || panel.scrollTop !== last) return observer.disconnect();
+        panel.scrollTop = top;
+        last = panel.scrollTop;
+        if (last >= top) observer.disconnect();
+      });
+      restoring.observe(views[index]);
+    }
   }
 
   function invalidate() {
     if (panel.hidden || index !== 0) return;
+    restoring?.disconnect();
     owner = undefined;
     dispose?.();
     dispose = undefined;
@@ -81,6 +105,11 @@ export function createUsageCenter(session: ThreadSession, roles: ReturnType<type
   });
 
   function update(changed: boolean, finished: boolean) {
+    if (changed) {
+      models.reset();
+      positions.fill(0);
+      panel.scrollTop = 0;
+    }
     if (!panel.hidden && owner && !owner()) {
       if (index === 0) invalidate();
       else if (index === 1) select(index);
@@ -93,5 +122,5 @@ export function createUsageCenter(session: ThreadSession, roles: ReturnType<type
     else if (finished && !roles.panel.hidden) void roles.reload();
   }
 
-  return { panel, update, select, hide() { leave(); index = -1; panel.hidden = true; } };
+  return { panel, update, select, openQuotas: () => select(0, true), hide() { leave(); panel.hidden = true; } };
 }

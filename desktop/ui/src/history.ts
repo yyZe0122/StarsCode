@@ -1,9 +1,10 @@
 import { t } from "./i18n";
-import { root_history } from "./bridge";
-import { candidateRows, checkCandidatePages } from "./candidate-notice";
+import { root_history, root_turns } from "./bridge";
 import { element } from "./turn";
+import { inlineBody } from "./turn-items";
 import type {
-  ConnectionState, Failure, ModelFallback, RootHistoryPage, RootHistoryParams, RootHistoryRecord, RootView, RootViewParams, Sequence, TreeEvent,
+  ConnectionState, ConversationTurn, Failure, ModelFallback, RootHistoryRecord, RootTurnsPage, RootTurnsParams,
+  RootView, RootViewParams, Sequence, TreeEvent, TurnItem,
 } from "./types";
 
 export type Direction = "first" | "older" | "newer";
@@ -11,74 +12,107 @@ export type RunStart = Extract<RootHistoryRecord, { type: "run.started" }>;
 export type RunFinish = Extract<RootHistoryRecord, { type: "run.finished" }>;
 
 export function mediaHistory(connection: ConnectionState) {
-  if (connection.status === "connected" && connection.negotiated.capabilities.includes("root_history")
-    && connection.negotiated.capabilities.includes("media_read")) return connection.negotiated;
+  if (connection.status === "connected" && connection.negotiated.capabilities.includes("core")
+    && connection.negotiated.capabilities.includes("media")) return connection.negotiated;
 }
 
 export function hasInputHistory(connection: ConnectionState) {
-  return connection.status === "connected" && connection.negotiated.capabilities.includes("root_history")
-    && connection.negotiated.capabilities.includes("task_history");
+  return connection.status === "connected" && connection.negotiated.capabilities.includes("core");
 }
 
-// Each window has a fixed head, even as the subscription advances to later runs.
+export interface HistoryTurn extends ConversationTurn {
+  start: RunStart;
+  end?: RunFinish;
+  body?: TurnItem[];
+  processItems?: TurnItem[];
+  bodyError?: boolean;
+  processError?: boolean;
+  processRequest?: Sequence;
+}
+
+type TurnPage = Omit<RootTurnsPage, "turns"> & { before: Sequence | undefined; turns: HistoryTurn[] };
+type Snapshot = RootViewParams & { head_seq: Sequence; run_id?: string };
+
+function invalidPage(): never {
+  throw new Error(t("轮次页与请求范围不符。", "Turn page does not match the requested range."));
+}
+
+function project(turn: ConversationTurn, params: RootTurnsParams): HistoryTurn {
+  const { run_id, start_seq, started_at, state, input, media, end_seq, ended_at, source, process } = turn;
+  if (BigInt(start_seq) <= 0n || BigInt(start_seq) > BigInt(params.head_seq)
+    || (state === "running" ? end_seq || ended_at : !end_seq || !ended_at || BigInt(end_seq) <= BigInt(start_seq)
+      || BigInt(end_seq) > BigInt(params.head_seq))
+    || source !== "user" && source !== "workflow_followup"
+    || input && (source !== "user" || !params.include_input || input.kind !== "user")
+    || params.include_input && source === "user" && !input
+    || media && (!params.include_media || state !== "completed" || media.tree_id !== params.tree_id || media.mime !== "image/webp")
+    || !Number.isSafeInteger(turn.body_count) || turn.body_count < 0
+    || process.item_count !== process.thinking_blocks + process.tool_calls + process.tool_progress + process.tool_results
+    || process.issues.some(issue => BigInt(issue.first_item_index) < 0n || BigInt(issue.first_item_index) >= BigInt(process.item_count))) invalidPage();
+  const start: RunStart = { type: "run.started", run_id, seq: start_seq, at: started_at,
+    ...(source === "user" && input && { input: { ...input, kind: "user" } }), ...(turn.steered && { steered: true }) };
+  const result: HistoryTurn = { ...turn, start };
+  if (end_seq && ended_at) result.end = { type: "run.finished", run_id, seq: end_seq, at: ended_at, state,
+    ...(media && { media }), ...(turn.failure && { failure: turn.failure }),
+    ...(turn.reason === "official_permission_unavailable" && { reason: turn.reason }) };
+  const body = inlineBody(turn, params.head_seq, !!params.include_input);
+  if (body) result.body = body;
+  return result;
+}
+
+// Pages are chronological. The wire only pages backwards. To move forward
+// replay exactly the request that produced each evicted newer page at H.
 export class HistoryWindow {
-  readonly pages: RootHistoryPage[] = [];
-  ready = false;
-  older = false;
-  newer = false;
+  readonly pages: TurnPage[] = [];
+  private readonly forward: (Sequence | undefined)[] = [];
 
-  constructor(readonly base: Pick<RootHistoryParams, "workspace" | "tree_id" | "head_seq" | "run_id">) {}
+  constructor(readonly base: Snapshot) {}
 
-  async read(direction: Direction, includeInput: boolean, includeMedia = false, before?: Sequence) {
-    const params: RootHistoryParams = { ...this.base };
-    if (includeInput) params.include_input = true;
-    if (includeMedia) params.include_media = true;
-    if (direction === "first" && before) params.before_seq = before;
-    if (direction === "older") params.before_seq = this.pages[0].next_before_seq!;
-    if (direction === "newer") params.after_seq = this.pages.at(-1)!.next_after_seq!;
-    const page = await root_history({ params });
-    const { next_before_seq: first, next_after_seq: last } = page;
-    // The bridge validates each page internally. Also require contiguous
-    // physical ranges here, including pages with no visible records.
-    if (page.tree_id !== params.tree_id || page.head_seq !== params.head_seq || page.run_id !== params.run_id
-      || page.records.some(row => (row.type === "run.started" || row.type === "steer.applied")
-        && (includeInput ? row.input?.kind !== "user" : !!row.input))
-      || page.records.some(row => row.media && (!includeMedia || row.type !== "run.finished"
-        || row.state !== "completed" || row.media.tree_id !== params.tree_id || row.media.mime !== "image/webp"))
-      || (first && last && (
-        (params.before_seq && BigInt(last) + 1n !== BigInt(params.before_seq))
-        || (params.after_seq && BigInt(first) !== BigInt(params.after_seq) + 1n)
-        || (direction === "first" && !params.before_seq && !params.run_id && last !== params.head_seq)
-      ))) throw new Error(t("历史页与请求范围不符。", "History page does not match the requested range."));
-    return page;
-  }
+  get ready() { return this.pages.length > 0; }
+  get older() { return !!this.pages[0]?.has_more; }
+  get newer() { return this.forward.length > 0; }
+  get turns() { return this.pages.flatMap(page => page.turns); }
 
-  evicts(direction: Direction, seq?: Sequence) {
-    if (!seq || this.pages.length < 3) return false;
-    return direction === "older" ? BigInt(seq) >= BigInt(this.pages.at(-1)!.next_before_seq!)
-      : direction === "newer" && BigInt(seq) <= BigInt(this.pages[0].next_after_seq!);
-  }
-
-  insert(direction: Direction, page: RootHistoryPage) {
-    if (page.next_before_seq && this.pages.length) {
-      const joined = direction === "older" ? [page, ...this.pages] : [...this.pages, page];
-      checkCandidatePages(joined[0].next_before_seq!, joined.flatMap(p => candidateRows(p.records)));
+  async read(direction: Direction, includeInput: boolean, includeMedia = false) {
+    const { workspace, tree_id, head_seq, run_id } = this.base;
+    const before = direction === "older" ? this.pages[0].next_before_start_seq!
+      : direction === "newer" ? this.forward.at(-1) : undefined;
+    const params: RootTurnsParams = { workspace, tree_id, head_seq,
+      ...(run_id ? { run_id } : { limit: 16, ...(before && { before_start_seq: before }) }),
+      ...(includeInput && { include_input: true }), ...(includeMedia && { include_media: true }) };
+    const page = await root_turns({ params });
+    if (page.tree_id !== tree_id || page.head_seq !== head_seq || page.run_id !== run_id
+      || page.turns.length > (params.limit ?? 1)
+      || run_id && (page.turns[0]?.run_id !== run_id || page.has_more)) invalidPage();
+    const turns = page.turns.map(turn => project(turn, params));
+    if (!turns.length) {
+      if (before || run_id || page.has_more || page.next_before_start_seq || direction !== "first") invalidPage();
+      return { ...page, before, turns };
     }
-    this.ready = true;
-    if (direction === "newer") this.newer = page.has_more;
-    else this.older = page.has_more;
-    if (!page.next_before_seq) return;
+    const first = turns[0].start_seq;
+    const last = turns.at(-1)!;
+    if (new Set(turns.map(turn => turn.run_id)).size !== turns.length
+      || page.has_more !== (page.next_before_start_seq !== undefined)
+      || turns.some((turn, i) => i && BigInt(turns[i - 1].end_seq ?? head_seq) >= BigInt(turn.start_seq))
+      || page.has_more && page.next_before_start_seq !== first
+      || before && BigInt(last.end_seq ?? head_seq) >= BigInt(before)
+      || direction === "newer" && (!page.has_more || this.pages.at(-1)!.before !== first)) invalidPage();
+    return { ...page, before, turns };
+  }
+
+  evicts(direction: Direction, run?: string) {
+    if (!run || this.pages.length < 3) return false;
+    if (direction === "older") return !this.pages.slice(0, 2).some(page => page.turns.some(turn => turn.run_id === run));
+    return direction === "newer" && this.pages[0].turns.some(turn => turn.run_id === run);
+  }
+
+  insert(direction: Direction, page: TurnPage) {
     if (direction === "older") {
-      if (this.pages.length === 3) {
-        this.pages.pop();
-        this.newer = true;
-      }
+      if (this.pages.length === 3) this.forward.push(this.pages.pop()!.before);
       this.pages.unshift(page);
     } else {
-      if (this.pages.length === 3) {
-        this.pages.shift();
-        this.older = true;
-      }
+      if (direction === "newer") this.forward.pop();
+      if (this.pages.length === 3) this.pages.shift();
       this.pages.push(page);
     }
   }
@@ -88,11 +122,13 @@ export class HistoryWindow {
 // This query has its own head and never updates the browsing window.
 export async function readRunStart({ workspace, tree_id }: RootViewParams, { run_id, seq }: Pick<RunStart, "run_id" | "seq">,
   includeInput: boolean) {
-  const start = new HistoryWindow({ workspace, tree_id, head_seq: seq, run_id });
-  const page = await start.read("first", includeInput);
+  const page = await root_history({ params: { workspace, tree_id, head_seq: seq, run_id,
+    ...(includeInput && { include_input: true }) } });
   const [row] = page.records;
-  if (page.records.length !== 1 || page.has_more || page.next_before_seq !== seq || page.next_after_seq !== seq
-    || row.type !== "run.started" || row.seq !== seq || row.run_id !== run_id) {
+  if (page.tree_id !== tree_id || page.head_seq !== seq || page.run_id !== run_id
+    || page.records.length !== 1 || page.has_more || page.next_before_seq !== seq || page.next_after_seq !== seq
+    || row.type !== "run.started" || row.seq !== seq || row.run_id !== run_id
+    || (includeInput ? row.input?.kind !== "user" : !!row.input)) {
     throw new Error(t("未能核实本轮起始记录。", "Could not verify the start of this turn."));
   }
   return row;
@@ -196,6 +232,9 @@ function recordUnits(row: RootHistoryRecord) {
 // their stable reading anchor and never join across an end marker or tool.
 export class LiveTail {
   readonly records: RootHistoryRecord[] = [];
+  readonly sources = new WeakMap<RunStart, ConversationTurn["source"]>();
+  readonly failedStarts = new WeakSet<RunStart>();
+  continuation?: boolean;
   readonly pendingSteers = new Set<TreeEvent>();
   truncated = false;
   private units = 0;

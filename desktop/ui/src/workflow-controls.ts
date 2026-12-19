@@ -1,9 +1,10 @@
+import { supportsMethod } from "./protocol-helpers";
 import { t, locale } from "./i18n";
 import { workflow_decide, workflow_resolve_run } from "./bridge";
 import type { ThreadSession } from "./session";
 import { element, modelHint } from "./turn";
 import type { BridgeError, Negotiated, WorkflowDecideParams, WorkflowResolveRunParams } from "./types";
-import { decisionEditor, decisionLabels } from "./workflow-decision";
+import { budgetRecovery, decisionEditor, decisionLabels } from "./workflow-decision";
 import { resolutionEditor } from "./workflow-resolution";
 import type { WorkflowSnapshot } from "./workflow-stream";
 import "./workflow-controls.css";
@@ -83,6 +84,7 @@ export function createWorkflowControls(session: ThreadSession) {
   feedback.setAttribute("role", "status");
   feedback.tabIndex = -1;
   const form = element("fieldset");
+  const shortcuts = element("fieldset", "", "progress-shortcuts");
   const dialog = element("dialog", "", "control-confirm");
   section.append(feedback, form, dialog);
   // Tree IDs are stable across path aliases and Core restarts.
@@ -92,8 +94,7 @@ export function createWorkflowControls(session: ThreadSession) {
   function authorized({ view, ack }: Panel) {
     const { connection, workspace, selectedTree } = session;
     return connection.status === "connected" && connection.negotiated === ack && ack.instance_id === view.instance_id
-      && ack.major === 1 && ack.minor === 7 && ack.capabilities.includes("workflows_view")
-      && ack.capabilities.includes("workflows_control") && view.workspace === workspace && view.tree_id === selectedTree
+      && supportsMethod(ack, "workflow_decide") && view.workspace === workspace && view.tree_id === selectedTree
       && !session.deleteBlocked && !session.isRemoved(selectedTree);
   }
 
@@ -112,10 +113,10 @@ export function createWorkflowControls(session: ThreadSession) {
     updateReceipt();
     const stored = receipts.get(session.selectedTree);
     const record = panel || stored?.workspace === session.workspace ? stored : undefined;
-    section.hidden = !panel && !record;
+    section.hidden = !panel?.view.pending && !record;
     feedback.replaceChildren();
     feedback.hidden = !record;
-    form.disabled = !panel;
+    shortcuts.disabled = form.disabled = !panel;
     if (!record) return;
     const unknown = record.status === "unknown";
     feedback.className = record.status === "accepted" ? "control-success" : "control-warning";
@@ -130,7 +131,7 @@ export function createWorkflowControls(session: ThreadSession) {
     if (!panel) return;
     const { view } = panel;
     const stale = record.stale?.deref() === view;
-    form.disabled = record.status === "sending" || unknown || (record.status === "conflict" && stale)
+    shortcuts.disabled = form.disabled = record.status === "sending" || unknown || (record.status === "conflict" && stale)
       || (record.status === "accepted" && record.pending === view.pending?.pending_id);
     if (unknown || (form.disabled && record.status !== "sending")) {
       const verify = element("button", unknown && !stale ? t("已核实原请求，解除锁定", "I verified the original request · Unlock") : t("重新核实进度", "Recheck progress"));
@@ -190,24 +191,45 @@ export function createWorkflowControls(session: ThreadSession) {
     const editor = pending.kind === "needs_decision" ? decisionEditor(view, pending, native, {
       ack: panel.ack, current: () => active === panel && authorized(panel) && !form.disabled, generation: () => editId,
     }) : resolutionEditor(view);
-    const check = element("button", t("核对操作", "Review action"));
     const preview = element("div", "", "control-preview");
     preview.setAttribute("role", "status");
-    form.append(editor.body, check, preview);
+    const action = element("button");
+    form.append(editor.body, preview, action);
+    const recovery = pending.kind === "needs_decision" && budgetRecovery(view, pending);
+    const quick = recovery && recovery.args ? element("button", recovery.label, "primary") : undefined;
+    const terminate = pending.kind === "needs_decision" && pending.actions.includes("terminate")
+      ? element("button", t("终止实例", "Terminate instance"), "danger-outline") : undefined;
+    if (recovery && recovery.notice) shortcuts.append(element("p", recovery.notice));
+    if (quick) shortcuts.append(quick);
+    if (pending.kind === "needs_decision" && pending.actions.includes("amend") && "adjust" in editor) {
+      const adjust = element("button", t("调整参数", "Adjust parameters"), "quiet");
+      adjust.onclick = () => {
+        if (form.disabled || active !== panel || !authorized(panel)) return;
+        editor.adjust();
+        invalidate();
+      };
+      shortcuts.append(adjust);
+    }
+    if (terminate) shortcuts.append(terminate);
     function invalidate() {
       editId++;
       dialog.close();
-      check.classList.toggle("danger-outline", editor.terminating());
+      dialog.replaceChildren();
+      action.className = editor.terminating() ? "danger-outline" : "primary";
       preview.replaceChildren();
-      check.hidden = false;
+      bind(action, editor.read);
+      if (quick && recovery && recovery.args) bind(quick, () => ({ action: "amend", args: recovery.args }));
+      if (terminate) bind(terminate, () => ({ action: "terminate", args: {} }));
     }
-    invalidate();
-    form.oninput = form.onchange = invalidate;
-    check.onclick = () => {
-      if (active !== panel || !authorized(panel) || form.disabled) return;
-      invalidate();
-      const choice = editor.read();
+    // Card shortcuts and the full editor share the same frozen target, ticket,
+    // receipt lock and irreversible termination confirmation.
+    const bind = (button: HTMLButtonElement, read: () => ReturnType<typeof editor.read>) => {
+      button.onclick = null;
+      const choice = read();
       if (typeof choice === "string") {
+        action.textContent = "label" in editor ? editor.label() : t("确认裁决", "Confirm resolution");
+        action.hidden = !action.textContent;
+        action.disabled = true;
         preview.append(element("p", choice, "control-warning"));
         return;
       }
@@ -218,42 +240,31 @@ export function createWorkflowControls(session: ThreadSession) {
       const frozen = JSON.stringify(choice);
       const record: Receipt = {
         workspace, tree: tree_id, run: pending.run_id, pending: pending.pending_id, seq: state_seq, status: "sending",
-        operation: "action" in choice ? decisionLabels[choice.action]
+        operation: button === quick ? button.textContent! : "action" in choice ? decisionLabels[choice.action]
           : choice.terminate ? t("裁决并终止实例", "Resolve and terminate instance") : t("裁决原轮", "Resolve original turn"),
       };
       const current = () => active === panel && authorized(panel) && generation === session.generation && editId === revision
         && view.workspace === workspace && view.tree_id === tree_id && view.pending === pending
         && pending.run_id === record.run && pending.pending_id === record.pending
-        && view.state_seq === record.seq && JSON.stringify(editor.read()) === frozen
+        && view.state_seq === record.seq && JSON.stringify(read()) === frozen
         && ("action" in choice ? pending.kind === "needs_decision" && pending.actions.includes(choice.action)
           : pending.kind === "lost_run" && view.state.run_id === record.run && pending.actions[0] === "resolve_run");
-      const back = element("button", t("返回修改", "Back to editing"));
       const terminate = "action" in choice ? choice.action === "terminate" : choice.terminate;
-      const confirm = element("button", t("确认", "Confirm · ") + record.operation, terminate ? "danger" : "primary");
-      const summary = [element("p", identity(record)), element("p", describe(params)), back, confirm];
-      if (terminate) {
-        dialog.setAttribute("aria-label", record.operation);
-        back.autofocus = true;
-        dialog.replaceChildren(...summary);
-        dialog.oncancel = event => { event.preventDefault(); invalidate(); };
-        dialog.showModal();
-      } else {
-        check.hidden = true;
-        preview.append(...summary);
-        back.focus();
+      if (button === action) {
+        preview.append(element("p", identity(record)), element("strong", describe(params)));
+        action.textContent = "state" in choice ? t("确认", "Confirm · ") + describe(params)
+          : choice.action === "redirect" ? t("转至 ", "Go to ") + (choice.args.node_id ?? choice.args.edge_id)
+          : record.operation;
       }
-      back.onclick = () => {
-        invalidate();
-        check.focus();
-      };
-      confirm.onclick = async () => {
-        if (form.disabled || active !== panel || (terminate && !dialog.open)) return;
+      button.hidden = button.disabled = false;
+      const send = async () => {
+        if (form.disabled || button.disabled || active !== panel || revision !== editId || (terminate && !dialog.open)) return;
         if (!current()) {
           invalidate();
           preview.append(element("p", t("条件已变化，请重新核对。", "Conditions changed. Review the action again."), "control-warning"));
           return;
         }
-        confirm.disabled = true;
+        button.disabled = true;
         if ("verifyModel" in editor && "action" in choice && choice.action === "amend" && choice.args.model) {
           const verified = await editor.verifyModel(current);
           if (active !== panel || revision !== editId || form.disabled) return;
@@ -270,10 +281,28 @@ export function createWorkflowControls(session: ThreadSession) {
         });
         feedback.focus();
       };
+      button.onclick = event => {
+        if (event.detail > 1 || form.disabled || button.disabled || active !== panel || revision !== editId) return;
+        if (!terminate) return void send();
+        if (!current()) return invalidate();
+        const back = element("button", t("返回修改", "Back to editing"));
+        const confirm = element("button", t("确认", "Confirm · ") + record.operation, "danger");
+        back.autofocus = true;
+        back.onclick = () => dialog.close();
+        confirm.onclick = e => { if (e.detail <= 1 && dialog.contains(confirm)) void send(); };
+        dialog.setAttribute("aria-label", record.operation);
+        dialog.replaceChildren(element("p", identity(record)), element("strong", describe(params)),
+          element("p", t("将永久终止整个工作流实例，放弃后续决策和运行。此操作无法撤销。",
+            "This permanently ends the entire workflow instance and discards future decisions and runs. This cannot be undone."), "control-warning"), back, confirm);
+        dialog.showModal();
+      };
     };
+    invalidate();
+    form.oninput = form.onchange = invalidate;
   }
 
   function update(view: WorkflowSnapshot | undefined, refresh: () => void) {
+    shortcuts.replaceChildren();
     dialog.close();
     dialog.replaceChildren();
     const { connection } = session;
@@ -286,5 +315,5 @@ export function createWorkflowControls(session: ThreadSession) {
     } else edit(active);
     status(active);
   }
-  return { element: section, update, updateReceipt };
+  return { element: section, shortcuts, update, updateReceipt };
 }

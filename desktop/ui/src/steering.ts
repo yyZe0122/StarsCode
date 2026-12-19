@@ -1,3 +1,4 @@
+import { supportsSteering } from "./protocol-helpers";
 import { supportsShared } from "./shared-wire";
 import { get_turn_steers, steer_turn, withdraw_steer } from "./bridge";
 import { t } from "./i18n";
@@ -5,7 +6,7 @@ import type { ProjectedRoot } from "./projection";
 import type { ThreadSession } from "./session";
 import { recordedSteer, steerLabel, steerText } from "./steer-card";
 import { element, type Draft } from "./turn";
-import { supportsSteering, type BridgeError, type ConnectionState, type SteerItem, type TreeEvent, type TurnSteersResult } from "./types";
+import { type BridgeError, type ConnectionState, type SteerItem, type TreeEvent, type TurnSteersResult } from "./types";
 import "./steering.css";
 
 const queued = t("排队引导将在本轮正常结束后合并发送，可能另计费。", "Queued guidance sends together after a successful turn. Extra charges may apply.");
@@ -28,6 +29,7 @@ type Write = {
   start: string;
   edit?: Edit;
   withdraw?: string;
+  revise?: string;
   ticket?: string;
   unknown?: boolean;
   checked?: boolean;
@@ -79,13 +81,17 @@ export function createSteering(session: ThreadSession, input: HTMLTextAreaElemen
   let editing = false;
   let pinned = "";
   const strip = element("div", "", "steer-strip");
+  const mode = element("strong", "", "steer-mode");
+  const reason = element("span", "", "steer-reason");
+  reason.setAttribute("role", "status");
   const actions = element("div", "", "steer-line");
   const toggle = element("button", "", "steer-toggle");
   toggle.type = "button";
-  toggle.append(steerLabel());
+  const actionLabel = element("span");
+  toggle.append(actionLabel);
   toggle.setAttribute("aria-controls", input.id);
   const retarget = element("button", t("改为引导当前轮", "Use for current turn"), "quiet");
-  const restore = element("button", t("移到草稿", "Move to draft"), "quiet");
+  const restore = element("button", t("转到下一轮草稿", "Move to next draft"), "quiet");
   const verify = element("button", t("重新核实", "Recheck"), "quiet");
   const unlock = element("button", t("已自行核实", "Verified manually"), "quiet");
   const dismiss = element("button", t("关闭提示", "Dismiss"), "quiet");
@@ -94,15 +100,16 @@ export function createSteering(session: ThreadSession, input: HTMLTextAreaElemen
   const notice = element("p", "", "feedback");
   notice.setAttribute("role", "status");
   hint.id = "steer-hint";
-  actions.append(retarget, restore, verify, unlock, dismiss);
-  strip.append(hint, notice, actions);
+  actions.append(verify, unlock, dismiss);
+  strip.append(mode, hint, reason, restore, retarget);
   const items = element("section", "", "steer-queue");
   const rows = new Map<string, ReturnType<typeof pendingRow>>();
+  let stateCounts = { queued: 0, sending: 0, held: 0, unknown: 0 };
   items.hidden = true;
   items.setAttribute("aria-label", t("引导状态", "Guidance status"));
   const panel = document.getElementById("guidance-panel")!;
   const queue = document.getElementById("guidance-trigger")!;
-  document.getElementById("guidance")!.append(strip, items);
+  document.getElementById("guidance")!.append(notice, actions, items);
 
   function current(v: View) {
     return view === v && v.connection === session.connection && v.generation === session.generation
@@ -123,11 +130,12 @@ export function createSteering(session: ThreadSession, input: HTMLTextAreaElemen
     return [view.connection.negotiated.instance_id, supportsShared(view.connection.negotiated), s.run_id, s.start_seq, s.binding_seq].join("/");
   }
 
-  function settle(owner: Local, op: Write) {
+  function settle(owner: Local, op: Write, withdrawn = false) {
     if (owner.write !== op) return;
     if (op.edit && owner.edit === op.edit) delete owner.edit;
     delete owner.write;
     delete owner.message;
+    if (withdrawn && op.revise) moveToDraft(op.revise);
   }
 
   // A receipt may be lost after commit, or the new turn may already be on
@@ -150,7 +158,7 @@ export function createSteering(session: ThreadSession, input: HTMLTextAreaElemen
       || op.instance !== ack.instance_id || op.shared !== supportsShared(ack)) return;
     const row = result.items.find(item => item.steer_id === steer_id);
     if (row && (!op.withdraw || row.state === "withdrawn" || op.unknown && !withdrawable(row))) {
-      settle(v.owner, op);
+      settle(v.owner, op, row.state === "withdrawn");
       if (result !== snapshot || op.withdraw) v.owner.message = statuses[row.state] + " · " + steer_id;
     } else if (op.unknown) op.checked = true;
   }
@@ -258,6 +266,7 @@ export function createSteering(session: ThreadSession, input: HTMLTextAreaElemen
   }
 
   function moveToDraft(text: string) {
+    delete draft.skip_history_media;
     const prior = draft.edits.input?.value;
     draft.edits.input = { value: prior ? prior + "\n" + text : text };
     draft.revision = (draft.revision ?? 0) + 1;
@@ -297,6 +306,7 @@ export function createSteering(session: ThreadSession, input: HTMLTextAreaElemen
       }
     }
     if (!pending.size && !rows.size) return;
+    stateCounts = { queued: 0, sending: 0, held: 0, unknown: 0 };
     let restoreFocus = false;
     for (const [id, card] of rows) {
       if (pending.has(id)) continue;
@@ -306,6 +316,8 @@ export function createSteering(session: ThreadSession, input: HTMLTextAreaElemen
     }
     let index = 0;
     for (const [id, { snapshot, item }] of pending) {
+      if (item.state === "queued" || item.state === "deferred") stateCounts.queued++;
+      else if (item.state === "sending" || item.state === "held" || item.state === "unknown") stateCounts[item.state]++;
       const card = rows.get(id) ?? pendingRow(item);
       rows.set(id, card);
       const { row, summary, status, origin, text, take, withdraw } = card;
@@ -321,12 +333,20 @@ export function createSteering(session: ThreadSession, input: HTMLTextAreaElemen
       const body = steerText(item.input);
       if (text.textContent !== body) text.textContent = body;
       const valid = () => current(v) && !!v.snapshot && (v.snapshot === snapshot || v.past === snapshot);
-      const recover = item.state === "held" && recordedSteer(item.input);
+      const canEdit = withdrawable(item);
+      const recover = (item.state === "held" || canEdit) && recordedSteer(item.input);
+      const action = canEdit ? t("撤回并编辑", "Withdraw and edit") : t("取回到草稿", "Copy to draft");
+      take.textContent = action;
+      take.setAttribute("aria-label", action + " #" + item.queued_seq);
       if ((document.activeElement === take && !recover) || (document.activeElement === withdraw && !withdrawable(item))) {
         summary.focus({ preventScroll: true });
       }
       take.hidden = !recover;
-      take.onclick = () => { if (recover && valid()) moveToDraft(recover); };
+      take.onclick = () => {
+        if (!recover || !valid() || local.write) return;
+        if (canEdit) void submit(v, snapshot, item, recover);
+        else moveToDraft(recover);
+      };
       withdraw.hidden = !withdrawable(item);
       withdraw.onclick = () => {
         if (withdrawable(item) && valid() && !local.write) void submit(v, snapshot, item);
@@ -355,13 +375,14 @@ export function createSteering(session: ThreadSession, input: HTMLTextAreaElemen
       && !local.write && /\P{White_Space}/u.test(local.edit.value) && !validation();
   }
 
-  async function submit(v: View, s: TurnSteersResult, item?: SteerItem) {
+  async function submit(v: View, s: TurnSteersResult, item?: SteerItem, revise?: string) {
     const { workspace, tree_id, connection, owner } = v;
     const { run_id, start_seq, binding_seq } = s;
     const ack = connection.negotiated;
     const op: Write = { run: run_id, start: start_seq, instance: ack.instance_id, shared: supportsShared(ack) };
     if (item) op.withdraw = item.steer_id;
     else op.edit = owner.edit!;
+    if (revise) op.revise = revise;
     owner.write = op;
     delete owner.message;
     const remember = (id: string) => { op.ticket = id; };
@@ -378,7 +399,7 @@ export function createSteering(session: ThreadSession, input: HTMLTextAreaElemen
       }
       if (owner.write !== op) return;
       if (current(v)) {
-        settle(owner, op);
+        settle(owner, op, !!item);
         if (item) owner.message = statuses.withdrawn;
       } else op.unknown = true;
     } catch (error) {
@@ -400,19 +421,30 @@ export function createSteering(session: ThreadSession, input: HTMLTextAreaElemen
 
   toggle.onclick = event => {
     if (event.detail > 1 || toggle.hidden || toggle.disabled) return;
+    if (editing && local.edit && !local.write) {
+      const text = local.edit.value;
+      delete local.edit;
+      moveToDraft(text);
+      return;
+    }
+    if (!editing && !local.edit && destination() && draft.edits.input && !draft.attachment) {
+      local.edit = { value: draft.edits.input.value, target: destination() };
+      delete draft.edits.input;
+      draft.revision = (draft.revision ?? 0) + 1;
+    }
     local.editing = !editing;
     update();
     if (panel.matches(":popover-open")) panel.hidePopover();
     input.focus();
   };
-  restore.onclick = () => {
-    if (!local.edit || local.write || session.deleteBlocked) return;
+  restore.onclick = event => {
+    if (event.detail > 1 || restore.hidden || !local.edit || local.write || session.deleteBlocked) return;
     const text = local.edit.value;
     delete local.edit;
     moveToDraft(text);
   };
-  retarget.onclick = () => {
-    if (!destination() || !local.edit || local.write) return;
+  retarget.onclick = event => {
+    if (event.detail > 1 || retarget.hidden || !destination() || !local.edit || local.write) return;
     local.edit = { value: local.edit.value, target: destination() };
     update();
     if (panel.matches(":popover-open")) panel.hidePopover();
@@ -444,26 +476,25 @@ export function createSteering(session: ThreadSession, input: HTMLTextAreaElemen
         || view?.snapshot?.mode === "disabled")) delete local.editing;
     editing = !session.workflowTree && (local.editing ?? (enabled && !owner.edits.input && !owner.attachment));
     const s = view?.snapshot;
-    const stale = !!local.edit && local.edit.target !== target;
+    const stale = !!local.edit && (!target || local.edit.target !== target);
     const op = local.write;
     const busy = !!op && !op.unknown;
     const next = enabled && s?.mode === "queue";
     const problemItem = [s, view?.past].some(page => page?.items.some(item => item.state === "unknown"));
     const queuedItems = s?.items.some(item => item.state === "deferred" || item.state === "queued" && s.mode === "queue");
-    const action = editing ? t("切换到下一轮草稿", "Switch to next turn draft")
+    const action = editing ? t("保留草稿", "Keep draft")
       : local.edit ? t("返回引导草稿", "Resume guidance draft") : t("切换到引导", "Switch to guidance");
     const method = !enabled || stale ? t("原目标已变化或暂不可用", "Original turn changed or unavailable")
-      : next ? t("排队引导", "Queue guidance") : t("本轮引导", "Guide this turn");
+      : next ? t("排到下一轮", "Queue for next turn") : t("立即引导", "Guide now");
     const explanation = t("仅发送文字，沿用当前模型。Ctrl+Enter 发送。", "Text only, using the current model. Ctrl+Enter to send.");
     const label = [method, action, explanation, enabled && !next && t("若转为排队，续轮可能另计费。", "Queued follow-ups may cost extra.")]
       .filter(Boolean).join(" · ");
     toggle.hidden = session.workflowTree || !(editing || enabled || local.edit);
-    toggle.disabled = session.deleteBlocked;
+    toggle.disabled = session.deleteBlocked || !!op;
+    actionLabel.textContent = editing || local.edit ? action : method;
     toggle.setAttribute("aria-pressed", String(editing));
-    if (toggle.title !== label) {
-      toggle.title = label;
-      toggle.setAttribute("aria-label", t("引导", "Guidance") + " · " + label);
-    }
+    toggle.title = label;
+    toggle.setAttribute("aria-label", t("引导", "Guidance") + " · " + label);
     restore.hidden = !editing || !stale || !!op || session.deleteBlocked;
     retarget.hidden = !editing || !enabled || !stale || !!op;
     verify.hidden = !view || !(view.failed || view.pastFailed || op?.unknown || problemItem);
@@ -471,32 +502,56 @@ export function createSteering(session: ThreadSession, input: HTMLTextAreaElemen
     unlock.hidden = !op?.checked || !view || !!view.failed;
     unlock.disabled = !!view?.reading;
     dismiss.hidden = !local.message;
-    actions.hidden = restore.hidden && retarget.hidden && verify.hidden && unlock.hidden && dismiss.hidden;
-    hint.hidden = !(next && editing && !stale || queuedItems);
+    actions.hidden = verify.hidden && unlock.hidden && dismiss.hidden;
+    const charge = next || queuedItems ? t("正常结束后合并续轮，可能另计费", "Extra charges may apply after this turn.")
+      : t("转为排队可能另计费", "Queueing may cost extra");
+    hint.hidden = !(editing && enabled && !stale || queuedItems);
+    if (hint.textContent !== charge) hint.textContent = charge;
+    hint.title = queued;
+    const running = session.root?.state === "running";
+    const destinationLabel = editing ? stale || !enabled ? t("引导待核实", "Check guidance target") : method
+      : t("下一轮草稿", "Next turn draft");
+    if (mode.textContent !== destinationLabel) mode.textContent = destinationLabel;
+    const validationError = editing && validation();
     const message = [
-      editing && stale && method,
-      view?.failed && t("引导状态读取失败。", "Could not load guidance."),
-      view?.pastFailed && t("指定轮次的引导读取失败。", "Could not load guidance for the selected turn."),
       op?.unknown && [(op.withdraw ? t("撤回结果待核实", "Withdrawal unconfirmed") : t("提交结果待核实", "Submission unconfirmed")),
         op.ticket, op.run, t("请勿重复提交。", "Do not resubmit.")].join(" · "),
       busy && (op.withdraw ? t("正在撤回…", "Withdrawing…") : t("等待受理…", "Awaiting receipt…")),
-      local.message, editing && validation(),
+      editing && (!enabled || stale) && method,
+      validationError,
+      view?.failed && t("引导状态读取失败。", "Could not load guidance."),
+      view?.pastFailed && t("指定轮次的引导读取失败。", "Could not load guidance for the selected turn."),
+      local.message,
     ].filter(Boolean).join("\n");
     if (notice.textContent !== message) notice.textContent = message;
     notice.hidden = !message;
-    strip.hidden = session.workflowTree || hint.hidden && notice.hidden && actions.hidden;
-    queue.hidden = strip.hidden && items.hidden;
-    const caption = t("引导", "Guidance") + (rows.size ? " · " + rows.size : "");
+    const inline = message || (editing && !local.edit?.value.trim() ? t("请输入引导文字", "Enter guidance text")
+      : !editing && running ? enabled ? t("草稿已保留，可切换发送方式", "Draft kept. Choose a delivery mode.") : t("草稿已保留，当前轮暂不接受引导", "Draft kept. Guidance unavailable for this turn.") : "");
+    reason.hidden = !inline;
+    if (reason.textContent !== inline) reason.textContent = inline;
+    reason.classList.toggle("warning", !!message);
+    strip.hidden = session.workflowTree || !(running || editing || message || queuedItems);
+    queue.hidden = session.workflowTree || items.hidden && notice.hidden && actions.hidden;
+    const localUnknown = op?.unknown && !op.withdraw && !rows.has(op.run + "/" + op.ticket);
+    const unknown = stateCounts.unknown + (localUnknown ? 1 : 0);
+    const caption = [t("引导", "Guidance"),
+      stateCounts.queued && t("排队 ", "Queued ") + stateCounts.queued,
+      stateCounts.sending && t("投递中 ", "Sending ") + stateCounts.sending,
+      stateCounts.held && t("暂停 ", "Paused ") + stateCounts.held,
+      unknown && t("待核实 ", "Unconfirmed ") + unknown,
+      op?.unknown && op.withdraw && t("撤回待核实", "Check withdrawal"),
+    ].filter(Boolean).join(" · ");
     if (queue.textContent !== caption) queue.textContent = caption;
     queue.classList.toggle("attention", !notice.hidden || !verify.hidden || !unlock.hidden);
     if (queue.hidden && panel.matches(":popover-open")) panel.hidePopover();
-    for (const { withdraw } of rows.values()) {
+    for (const { withdraw, take } of rows.values()) {
+      take.disabled = withdraw.disabled = !!op || !view?.snapshot;
       withdraw.setAttribute("aria-disabled", String(!!op || !view?.snapshot));
     }
   }
 
   return {
-    toggle, render,
+    toggle, render, strip,
     pinHistory(run: string) {
       if (pinned === run) return;
       pinned = run;

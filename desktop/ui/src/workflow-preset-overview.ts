@@ -1,5 +1,5 @@
 import { t } from "./i18n";
-import { limits } from "./profile-presets";
+import { limits, officialAccessHint } from "./profile-presets";
 import { profileModelLabels } from "./profile-types";
 import { starIcon } from "./star-icons";
 import { element } from "./turn";
@@ -7,7 +7,7 @@ import type { Negotiated, ProfilePermission, ProfileV1 } from "./types";
 import type { PresetPlan } from "./workflow-preset-batch";
 import { profileOf } from "./workflow-preset-editor";
 import { roleMatch } from "./workflow-preset-roles";
-import type { WorkflowPreset } from "./workflow-presets";
+import { presetBudget, type WorkflowPreset } from "./workflow-presets";
 
 // Mirror the mode and parent ceilings. Core still checks each selected backend.
 function usablePermissions(profile: ProfileV1, parent?: ProfilePermission[]) {
@@ -21,6 +21,7 @@ export function presetOverview(template: WorkflowPreset, plan?: PresetPlan, ack?
   const route = element("div", "", "preset-route");
   const effects = element("div", "", "preset-effects");
   const roles = plan?.roles.map(profileOf);
+  const budget = presetBudget(template, plan?.existing?.workflow);
   // A planet cannot add any effects beyond the coordinator's permissions.
   const grants = roles ? usablePermissions(roles[0]) : template.roles[0].permissions;
   const writes = grants.includes("file_write");
@@ -45,18 +46,20 @@ export function presetOverview(template: WorkflowPreset, plan?: PresetPlan, ack?
     }
     if (i) route.append(element("span", "→", "preset-arrow"));
     route.append(stage);
-    if (profile && selected && selected !== "new" && ack && roleMatch(spec, profile, ack) === "explicit") {
+    if (profile && selected && ack && roleMatch(spec, profile, ack) === "explicit") {
       const usable = i ? usablePermissions(profile, grants) : grants;
       effects.append(element("p", [title, title !== name && name, profile.mode, limits(usable),
         ...profileModelLabels(profile), !spec.prompts.includes(profile.initial_prompt) && t("自定义指令，请核对详情", "Custom instructions, review details")].filter(Boolean).join(" · ")));
     }
   }
   if (template.path.includes("approval")) {
+    const count = budget.reworks("approval", "document");
     route.append(element("span", "→", "preset-arrow"), element("div", t("人工验收", "Human approval"), "preset-step"));
-    effects.append(element("p", ack && !ack.capabilities.includes("human_interactions")
+    effects.append(element("p", ack && !ack.capabilities.includes("core")
       ? t("须由有审批权限的其他端验收。", "Approval is required on another client with approval access.")
-      : t("由你验收，可退回修改一次。", "You approve the result or return it once for revision.")));
+      : t(`由你验收，可退回修改 ${count} 次。`, `You review the result and can request up to ${count} revisions.`)));
   }
+  if (mcp) effects.append(element("p", officialAccessHint));
   if (writes || shell) {
     const hints = [
       writes && t("协调恒星自身也可写文件。", "The coordinating star can also write files."),
@@ -73,5 +76,5 @@ export function presetOverview(template: WorkflowPreset, plan?: PresetPlan, ack?
         "Available across projects. Regular tasks can also use these planets. Completed saves remain if a later step fails.")
       : t("逐项保存，失败时保留已建项。", "Completed saves remain if a later step fails."), "workflow-muted"));
   }
-  return [heading, element("p", template.purpose, "workflow-muted"), route, effects];
+  return [heading, element("p", template.purpose, "workflow-muted"), route, element("p", budget.summary, "workflow-muted"), effects];
 }

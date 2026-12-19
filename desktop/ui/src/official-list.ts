@@ -64,6 +64,94 @@ export function modelCatalog(provider: ProviderView, custom: HTMLInputElement, r
   return { saved, checked, original, efforts, supported, removal, stage };
 }
 
+export function tableHead(effort = true) {
+  const head = element("div", "", "sc-table-row sc-table-head");
+  head.setAttribute("aria-hidden", "true");
+  head.append(element("span", t("模型 ID", "Model ID")), element("span", t("来源", "Source")));
+  if (effort) head.append(element("span", t("强度", "Effort")));
+  head.append(element("span", t("操作", "Actions")));
+  return head;
+}
+
+export function catalogTools(http: boolean, state = { query: "", filter: "all" }) {
+  const tools = element("div", "", "line catalog-tools");
+  const search = element("input");
+  search.type = "search";
+  search.placeholder = http ? t("搜索或手填模型 ID", "Search or enter a model ID") : t("搜索模型 ID 或名称", "Search by model ID or name");
+  search.setAttribute("aria-label", search.placeholder);
+  search.autocomplete = "off";
+  search.spellcheck = false;
+  const filter = element("select");
+  filter.setAttribute("aria-label", t("筛选模型", "Filter models"));
+  filter.add(new Option(t("全部模型", "All models"), "all"));
+  filter.add(new Option(t("已添加", "Added"), "added"));
+  filter.add(new Option(t("已绑定", "Assigned"), "bound"));
+  filter.add(http ? new Option(t("账号发现", "Account models"), "remote") : new Option(t("程序发现", "Reported"), "reported"));
+  filter.add(new Option(t("离线建议", "Offline"), "offline"));
+  search.value = state.query;
+  filter.value = state.filter;
+  tools.append(search, filter);
+  tools.addEventListener("input", event => {
+    event.stopPropagation();
+    state.query = search.value;
+    state.filter = filter.value;
+  });
+  return { tools, search, filter };
+}
+
+export function catalogTable(state?: { query: string; filter: string }) {
+  const root = element("div", "", "sc-table official-table");
+  const list = element("div");
+  const { tools, search, filter } = catalogTools(false, state);
+  const empty = element("p", t("没有匹配的模型。", "No matching models."), "setup-hint");
+  root.append(tools, tableHead(), list, empty);
+  function apply() {
+    const query = search.value.trim().toLowerCase();
+    let count = 0;
+    list.querySelectorAll<HTMLElement>(".sc-table-row").forEach(row => {
+      const match = filter.value === "all" || (filter.value === "added" ? row.querySelector("input")!.checked
+        : filter.value === "bound" ? row.dataset.bound === "true" : row.dataset.source === filter.value);
+      row.hidden = !match || !row.querySelector("bdi")!.textContent!.toLowerCase().includes(query);
+      if (!row.hidden) count++;
+    });
+    list.querySelectorAll("details").forEach(group => {
+      group.hidden = !group.querySelector(".sc-table-row:not([hidden])");
+      if (!group.hidden && (query || filter.value !== "all")) group.open = true;
+    });
+    empty.hidden = count > 0;
+  }
+  tools.oninput = apply;
+  return { root, replace(rows: HTMLElement[]) { list.replaceChildren(...rows); apply(); } };
+}
+
+export function catalogRow(model: OfficialModel, toggle: HTMLInputElement, source: string, role: string,
+  kind: "saved" | "reported" | "offline" | "draft", makeMain?: () => void) {
+  const row = element("div", "", "sc-table-row");
+  row.dataset.bound = String(!!role);
+  row.dataset.source = kind;
+  const name = element("bdi", model.id);
+  if (model.name && model.name !== model.id) name.append(element("small", model.name));
+  if (role) name.append(element("small", role, "assignment"));
+  const badge = element("span", source, "sc-badge");
+  if (kind === "reported") badge.dataset.tone = "running";
+  if (kind === "saved") badge.dataset.tone = "ok";
+  const actions = element("div", "", "catalog-actions");
+  const label = element("label", "", "official-choice");
+  toggle.setAttribute("aria-label", t("加入模型目录 · ", "Include in catalog · ") + model.id);
+  toggle.onclick = event => { if (event.detail > 1) event.preventDefault(); };
+  label.append(toggle);
+  if (makeMain) {
+    const main = element("button", t("设为主模型", "Set as main"), "quiet");
+    main.setAttribute("aria-label", main.textContent + " · " + model.id);
+    main.type = "button";
+    main.onclick = event => { if (event.detail <= 1 && main.isConnected) makeMain(); };
+    actions.append(main);
+  }
+  actions.append(label);
+  row.append(name, badge, element("span", "—", "catalog-effort"), actions);
+  return row;
+}
+
 // Group only variants identified by both the CLI label and the raw slug.
 // The entries inside the fold always retain their exact, selectable IDs.
 function variant(model: OfficialModel) {
@@ -106,6 +194,7 @@ export function officialRows({ driver, models, row, efforts, change }: OfficialL
         groups.set(key, details);
         rows.push(details);
       }
+      if (item.classList.contains("sc-table-row")) item.children[2].textContent = model.id.slice(model.id.lastIndexOf("-") + 1);
       details.append(item);
       continue;
     }
@@ -125,7 +214,8 @@ export function officialRows({ driver, models, row, efforts, change }: OfficialL
     if (change) {
       const control = element("select");
       control.setAttribute("aria-label", model.id + t(" 推理强度", " reasoning effort"));
-      control.add(new Option(t("沿用官方设置", "Use program default"), ""));
+      const table = item.classList.contains("sc-table-row");
+      control.add(new Option(table ? t("默认", "Default") : t("沿用官方设置", "Use program default"), ""));
       for (const value of options) {
         control.add(new Option(value + (value === model.default_effort ? t(" · 程序默认", " · Program default") : ""), value));
       }
@@ -139,6 +229,14 @@ export function officialRows({ driver, models, row, efforts, change }: OfficialL
         caption(control.value);
         change(model.id, control.value);
       };
+      if (table) {
+        control.className = "catalog-effort sc-data";
+        control.title = title.textContent!;
+        control.addEventListener("change", () => { control.title = title.textContent!; });
+        item.children[2].replaceWith(control);
+        rows.push(item);
+        continue;
+      }
       details.append(control);
     } else {
       const values = options.map(value => value === model.default_effort ? value + t("（程序默认）", " (program default)") : value);

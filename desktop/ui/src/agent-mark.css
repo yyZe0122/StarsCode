@@ -31,7 +31,8 @@ svg.agent-mark[data-agent="native"] { color: var(--accent); }
   font-size: 0.75rem;
   line-height: 1.35;
 }
-.session-status .state { margin-inline-start: auto; }
+.session-status .state { margin-inline-start: auto; font-size: inherit; }
+.session-status .agent-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .session-status .state::before { margin-inline-end: 0.25rem; }
 .session-status .state[data-state="unresolved"] { color: var(--warn); }
 .session-status .state[data-state="unknown"]::before {

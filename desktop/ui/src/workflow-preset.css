@@ -46,14 +46,23 @@
 .preset-content:focus-visible { outline-offset: -3px; }
 .preset-content > :is(div, details, label, footer, p) { width: 100%; min-width: 0; }
 .preset-overview { display: grid; gap: .5rem; }
+.preset-upgrade {
+  display: grid;
+  gap: .375rem;
+  padding: .75rem;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-control);
+  background: var(--note);
+}
+.preset-upgrade button { justify-self: start; color: var(--accent); }
 .preset-title, .preset-route, .preset-step, .preset-content footer, .workflow-presets label {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: .5rem;
 }
-.preset-title h3, .preset-content > h3 { font-size: 1.25rem; font-weight: 650; }
-.preset-badge { font-size: .75rem; font-weight: 600; padding: .125rem .5rem; border-radius: 1rem; }
+.preset-title h3, .preset-content > h3 { font-size: 1.25rem; font-weight: 600; }
+.preset-badge { font-size: .75rem; font-weight: 600; padding: .125rem .5rem; border-radius: var(--radius-control); }
 .preset-badge.safe { color: var(--ok); background: color-mix(in srgb, var(--ok) 9%, var(--surface)); }
 .preset-badge.warning { color: var(--warn); background: var(--note); }
 .preset-route { gap: .4rem; margin-block: .375rem; }

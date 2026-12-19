@@ -1,3 +1,4 @@
+import { supportsMethod } from "./protocol-helpers";
 import { canConfigureACP, pick_path, type PathKind } from "./bridge";
 import { t } from "./i18n";
 import { element } from "./turn";
@@ -56,8 +57,8 @@ export function filePicker(field: Field, connection: Connection, source: "offici
   function available() {
     const ack = connection();
     if (source === "acp") return canConfigureACP(ack) ? ack : undefined;
-    return ack?.major === 1 && ack.minor === 7 && ack.capabilities.includes("config_manage")
-      && ack.capabilities.includes("official_local_auth") ? ack : undefined;
+    return supportsMethod(ack, "config_apply")
+      && (ack?.mode === "persistent") ? ack : undefined;
   }
   const button = pathButton(field, kind, available, path => {
     if (!path) {

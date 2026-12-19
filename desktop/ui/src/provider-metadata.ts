@@ -1,8 +1,8 @@
 import { t } from "./i18n";
 import { element } from "./turn";
-import type { ProviderMetadata } from "./types";
+import type { OfficialDriver, ProviderMetadata } from "./types";
 
-export function providerMetadata(saved: ProviderMetadata & { id?: string } = {}) {
+export function providerMetadata(saved: ProviderMetadata & { id?: string; driver?: OfficialDriver } = {}) {
   const root = element("section", "", "provider-basics");
   const name = element("input");
   name.autocomplete = "off";
@@ -27,19 +27,22 @@ export function providerMetadata(saved: ProviderMetadata & { id?: string } = {})
   }
   const enabled = toggle(t("启用提供方", "Enable provider"), t("停用后阻止新任务和续接", "Disabling blocks new tasks and resumption"), saved.enabled ?? true);
   enabled.className = "provider-enabled";
-  const usage = toggle(t("用量访问", "Usage access"), t("读取官方配额与用量", "Read official quotas and usage"), saved.usage_access ?? true);
-  usage.title = t("打开配额或会话状态时，允许本机官方程序查询。", "Allow the official program to query usage when you open quotas or session status.");
+  // HTTP has no quota control. An existing usage_access (including false)
+  // belongs to the saved declaration and must survive by omission.
+  const usage = saved.driver && toggle(t("用量访问", "Usage access"),
+    t("读取官方配额与用量", "Read official quotas and usage"), saved.usage_access ?? true);
+  if (usage) usage.title = t("打开配额或会话状态时，允许本机官方程序查询。", "Allow the official program to query usage when you open quotas or session status.");
 
   function read(): ProviderMetadata {
     const patch: ProviderMetadata = {};
     if (name.value.trim() !== name.defaultValue) patch.display_name = name.value.trim();
     if (!saved.id || enabled.checked !== enabled.defaultChecked) patch.enabled = enabled.checked;
-    if (!saved.id || usage.checked !== usage.defaultChecked) patch.usage_access = usage.checked;
+    if (usage && (!saved.id || usage.checked !== usage.defaultChecked)) patch.usage_access = usage.checked;
     return patch;
   }
-  return { root, read, stage() {
-    name.defaultValue = name.value.trim();
-    enabled.defaultChecked = enabled.checked;
-    usage.defaultChecked = usage.checked;
+  return { root, read, stage(patch = read()) {
+    if (patch.display_name !== undefined) name.defaultValue = patch.display_name;
+    if (patch.enabled !== undefined) enabled.defaultChecked = patch.enabled;
+    if (usage && patch.usage_access !== undefined) usage.defaultChecked = patch.usage_access;
   } };
 }

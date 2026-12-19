@@ -9,8 +9,49 @@ import type { WorkflowSnapshot } from "./workflow-stream";
 import { attemptChoices } from "./workflow-fields";
 import { validAmendmentModel, verifyWorkflowModels, workflowModelChoice, type WorkflowPick } from "./workflow-model-choice";
 
-export const decisionLabels = { continue: t("继续", "Continue"), redirect: t("重定向", "Redirect"), amend: t("改参后继续", "Apply changes and continue"), terminate: t("终止实例", "Terminate instance") };
+export const decisionLabels = { continue: t("继续运行", "Continue run"), redirect: t("重定向", "Redirect"), amend: t("应用调整并继续", "Apply changes and continue"), terminate: t("永久终止实例", "Permanently terminate instance") };
 const encoder = new TextEncoder();
+
+type Decision = Extract<WorkflowPending, { kind: "needs_decision" }>;
+
+// A new supervisor and the next planet invocation each spend one attempt.
+// Amendments carry absolute limits, including any prior increases.
+export function budgetRecovery(view: WorkflowSnapshot, pending: Decision) {
+  const { total_attempts: used, remaining_attempts: left } = view.state;
+  const total = used + left;
+  const args: WorkflowLimitChanges = {};
+  let label: string;
+  if (pending.reason === "node_retries_exhausted" && pending.node_id) {
+    const id = pending.node_id;
+    const node = view.nodes.get(id)!;
+    const current = node.retries + node.remaining_retries;
+    if (current >= 8) return { notice: t("当前节点已达 8 次重试上限。", "This node has reached the limit of 8 retries.") };
+    args.max_retries = { [id]: current + 1 };
+    label = t(`给 ${id} 增加 1 次重试并继续`, `Add 1 retry for ${id} and continue`);
+  } else if (pending.reason === "reworks_exhausted" && pending.edge_id) {
+    const id = pending.edge_id;
+    const edge = view.edges.get(id)!;
+    const current = edge.reworks + edge.remaining_reworks;
+    if (current >= view.graph.limits.max_reworks_per_edge) {
+      return { notice: t("当前实例已达创建时的返工上限，可用新版预设重新启动。",
+        "This run has reached its original rework cap. Start a new run with the updated preset.") };
+    }
+    args.max_reworks = { [id]: current + 1 };
+    label = t("增加 1 次返工并继续", "Add 1 rework and continue");
+  } else if (pending.reason === "total_attempts_exhausted") {
+    const increase = Math.min(16, 1024 - total);
+    if (increase <= 0) return { notice: t("已达 1024 次总尝试上限。", "The total attempt limit of 1,024 has been reached.") };
+    args.max_total_attempts = total + increase;
+    label = t(`总尝试 +${increase} 并继续`, `Add ${increase} total attempts and continue`);
+  } else return;
+  if (!args.max_total_attempts && left < 2) {
+    if (used + 2 > 1024) return { notice: t("总尝试上限为 1024，已不足以启动新一轮并调用行星。",
+      "The 1,024-attempt cap leaves too few attempts for a new turn and a planet call.") };
+    args.max_total_attempts = used + 2;
+    label += t(`（总尝试上限同步提高至 ${used + 2}）`, ` (also raise the total limit to ${used + 2})`);
+  }
+  if (pending.actions.includes("amend")) return { label, args };
+}
 
 function redirects(view: WorkflowSnapshot) {
   const select = element("select");
@@ -172,7 +213,8 @@ function amendments(view: WorkflowSnapshot, native: () => boolean, guard: Decisi
     if (text && (/[\uD800-\uDFFF]/u.test(text) || !/\P{White_Space}/u.test(text)
       || encoder.encode(text).length > 128 * 1024)) return t("下次输入须为非空白 UTF-8 文本，最多 128 KiB。", "Next input must be nonblank UTF-8 text up to 128 KiB.");
     const ref = model?.model;
-    if (!ref) return text ? { ...args, node_id, input: text } : t("请选择只改额度，或填写下次输入或模型。", "Choose “Change limits only” or enter the next input or model.");
+    if (!ref) return text ? { ...args, node_id, input: text } : Object.keys(args).length ? args
+      : t("请提高额度，或填写下次输入或模型。", "Raise a limit or enter the next input or model.");
     if (!permitsModel(view, node, native)) return t("当前节点不能更换模型。", "This node cannot switch models.");
     if (!validAmendmentModel(ref)) {
       return t("请填写完整的 provider/model，斜杠两侧不能留空或带首尾空白。",
@@ -189,7 +231,7 @@ function amendments(view: WorkflowSnapshot, native: () => boolean, guard: Decisi
 }
 
 export function decisionEditor(
-  view: WorkflowSnapshot, pending: Extract<WorkflowPending, { kind: "needs_decision" }>, native: () => boolean,
+  view: WorkflowSnapshot, pending: Decision, native: () => boolean,
   guard: DecisionGuard,
 ) {
   const body = element("div");
@@ -203,7 +245,7 @@ export function decisionEditor(
   let chosen: WorkflowDecisionAction | undefined;
   let amend: ReturnType<typeof amendments> | undefined;
   let build: () => WorkflowDecision | string;
-  action.onchange = () => {
+  function selectAction() {
     amend = undefined;
     options.replaceChildren();
     chosen = pending.actions.find(key => key === action.value);
@@ -236,9 +278,21 @@ export function decisionEditor(
         };
       }
     }
-  };
+  }
+  action.onchange = selectAction;
   function read() {
     return chosen && action.value === chosen && pending.actions.includes(chosen) ? build() : t("请选择操作。", "Choose an action.");
   }
-  return { body, read, terminating: () => action.value === "terminate", verifyModel: (current: () => boolean) => amend?.verifyModel(current) ?? true };
+  return {
+    body, read, label: () => chosen ? decisionLabels[chosen] : "",
+    adjust() {
+      if (chosen !== "amend") {
+        action.value = "amend";
+        selectAction();
+      }
+      (options.querySelector<HTMLElement>("input, select") ?? action).focus();
+    },
+    terminating: () => action.value === "terminate",
+    verifyModel: (current: () => boolean) => amend?.verifyModel(current) ?? true,
+  };
 }

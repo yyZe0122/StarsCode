@@ -1,9 +1,10 @@
+import { supportsMethod } from "./protocol-helpers";
 import { t } from "./i18n";
 import { agentNames, driverAgent, markModel, type Agent } from "./agent-mark";
 import { readCatalog } from "./model-candidates";
 import { invalid } from "./first-setup";
 import { element } from "./turn";
-import type { SavedCatalog } from "./settings-choices";
+import { modelBindings, slotNames, type SavedCatalog } from "./settings-choices";
 import type { CatalogItem, CatalogPage, ConfigGetParams, ConfigView } from "./types";
 
 const groups = [t("官方 Agent", "Official agents"), t("直连 API", "Direct API"), t("其他 ACP", "Other ACP")];
@@ -28,6 +29,8 @@ export function createSettingsDirectory(root: HTMLFieldSetElement, open: (params
   id.placeholder = t("实例 ID 或 ID/模型键", "Instance ID or ID/model key");
   id.setAttribute("aria-label", id.placeholder);
   const go = element("button");
+  go.type = "button";
+  id.oninvalid = () => { manual.open = true; };
   controls.append(id, go);
   manual.append(element("summary", t("按 ID 或引用打开", "Open by ID or reference")), controls);
   list.append(status, rows, manual);
@@ -65,7 +68,10 @@ export function createSettingsDirectory(root: HTMLFieldSetElement, open: (params
     if (slash >= 0 && (!model_key || model_key.trim() !== model_key)) {
       return invalid(id, t("请在 / 后填写模型键，如 router/vendor/model。", "Add a model key after /, e.g. router/vendor/model."));
     }
-    open(slash < 0 ? { provider_id } : { provider_id, model_key }, current.state === "editable");
+    // An existing binding in a closed table may resolve to a prefixed key.
+    // Open it through the exact-first lookup instead of creating a shadow.
+    const existing = slash >= 0 && page?.items.some(item => item.driver === "native" && !item.manual && item.model === id.value);
+    open(slash < 0 ? { provider_id } : { provider_id, model_key }, current.state === "editable" && !existing);
   }
   go.onclick = lookupId;
   id.oninput = () => id.setCustomValidity("");
@@ -81,12 +87,13 @@ export function createSettingsDirectory(root: HTMLFieldSetElement, open: (params
     const enabled = pending.get(provider) ?? item.enabled !== false;
     const title = item.display_name?.trim() || provider;
     const source = agent === "native" ? "API" : agentNames[agent];
-    const state = !enabled ? t("已停用", "Disabled") : badge?.account || (badge?.busy ? t("检查中…", "Checking…") : t("已启用", "Enabled"));
+    const state = !enabled ? t("已停用", "Disabled") : badge?.account || (badge?.busy ? t("检查中…", "Checking…") : "");
     const copy = element("span", "", "provider-copy");
     const name = element("span", "", "provider-name");
     name.append(element("bdi", title));
     if (enabled && badge?.version) name.append(element("small", badge.version));
-    copy.append(name, element("small", state));
+    copy.append(name);
+    if (state) copy.append(element("small", state));
     button.setAttribute("aria-pressed", String(provider === selected));
     button.title = Array.from(new Set([title, provider, source, enabled && badge?.version, state].filter(Boolean))).join(" · ");
     button.replaceChildren(copy);
@@ -153,35 +160,32 @@ export function createSettingsDirectory(root: HTMLFieldSetElement, open: (params
     models.replaceChildren();
     models.hidden = true;
     const entry = entries.get(provider);
-    if (!detail || !entry || !page) return;
-    const bindings = new Set(Object.values(page.models ?? {}));
+    // HTTP instances own one list, including pass-through and discovered models.
+    if (!detail || !entry || !page || entry.agent === "native") return;
+    const bindings = modelBindings(page, provider);
     for (const item of entry.items) {
       const ref = item.model;
       if (!ref?.startsWith(provider + "/")) continue;
       const line = element("div", "", "directory-entry");
-      const title = ref === page.main ? t("默认主模型", "Default main model") : bindings.has(ref) ? t("已绑定", "Assigned")
-        : item.manual && item.driver === "native" ? t("透传", "Pass-through") : t("已添加", "Saved");
-      const edit = item.driver === "native" ? element("button", "", "quiet directory-model") : element("div", "", "directory-model");
-      edit.append(element("bdi", ref), element("small", [item.name, title].filter(Boolean).join(" · ")));
-      if (edit instanceof HTMLButtonElement) edit.onclick = () => open({ provider_id: provider, model_key: ref.slice(provider.length + 1) }, item.manual);
-      line.append(edit);
+      const purposes = bindings.get(ref.slice(provider.length + 1)) ?? [];
+      const label = element("div", "", "directory-model");
+      label.append(element("bdi", ref));
+      const info = [item.name, ...purposes.map(slot => slotNames[slot])].filter(Boolean).join(" · ");
+      if (info) label.append(element("small", info));
+      line.append(label);
       if (ref !== page.main && item.enabled !== false) {
-        const choose = element("button", t("设为默认", "Set as default"), "quiet default-model");
+        const choose = element("button", t("设为主模型", "Set as main"), "quiet default-model");
         choose.setAttribute("aria-label", t("设为默认主模型 · ", "Set as default main model · ") + ref);
-        choose.onclick = event => { if (event.detail <= 1) setMain(ref); };
+        choose.onclick = event => {
+          if (event.detail > 1 || root.disabled || !choose.isConnected || !page || page.main === ref) return;
+          setMain(ref);
+        };
         line.append(choose);
       }
       models.append(line);
     }
-    const tags = element("div", "", "provider-tags");
-    const caps = entry.items[0].capabilities;
-    const names = { root: t("对话", "Chat"), plan: "Plan", child: t("子任务", "Subtask"), resume: t("续接", "Resume"),
-      handoff: t("交接", "Handoff"), web: "Web" };
-    for (const key of Object.keys(names) as (keyof typeof names)[]) {
-      if (caps[key].state !== "blocked") tags.append(element("span", names[key] +
-        (caps[key].state === "conditional" ? t(" · 有条件", " · Conditional") : "")));
-    }
-    models.prepend(element("h3", t("已保存模型与用途", "Saved models and assignments")), tags);
+    if (!models.childElementCount) return;
+    models.prepend(element("h3", t("已保存模型与用途", "Saved models and assignments")));
     models.hidden = false;
   }
 
@@ -198,7 +202,7 @@ export function createSettingsDirectory(root: HTMLFieldSetElement, open: (params
         if (!groups.has(key)) {
           // The catalog carries the driver but not the ACP profile. Only a
           // revision-checked local declaration can identify the Kimi adapter.
-          const profile = item.driver === "acp" && catalog?.connection()?.capabilities.includes("acp_local_command")
+          const profile = item.driver === "acp" && catalog && supportsMethod(catalog.connection(), "config_get")
             ? (await catalog.get({ provider_id: key })).provider?.acp_profile : undefined;
           if (!live()) return;
           groups.set(key, { agent: driverAgent(item.driver, profile), items: [] });
@@ -251,10 +255,11 @@ export function createSettingsDirectory(root: HTMLFieldSetElement, open: (params
     showModels = false;
     models.hidden = true;
     search.value = id.value = "";
+    id.setCustomValidity("");
     filter();
     if (!view) return;
     manual.hidden = view === "readonly";
-    manual.open = !manual.hidden && (!catalog || !editable());
+    manual.open = view !== "readonly" && view.state === "invalid";
     go.textContent = editable() ? t("打开或新建", "Open or create") : t("打开", "Open");
     if (view === "readonly") void load();
     else if (catalog && editable()) void load(catalog);

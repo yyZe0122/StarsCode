@@ -96,3 +96,13 @@
   scrollbar-width: thin;
 }
 .workflow-edit-confirm li + li { margin-top: 0.3125rem; }
+.workflow-deletion {
+  display: flex;
+  align-items: center;
+  gap: 0.375rem;
+  min-width: 0;
+  color: var(--ok);
+}
+.workflow-deletion span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.workflow-deletion button { flex: none; }
+.workflow-graph-editor:has(.workflow-link-form:not([hidden])) .workflow-deletion { display: none; }

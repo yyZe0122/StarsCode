@@ -46,7 +46,7 @@ interface Route {
   readyAfter?: Sequence;
 }
 
-const tailLimit = 256;
+export const tailLimit = 512;
 const protocolError = { code: "protocol_error" } satisfies LogsError;
 
 function release(subscription_id: RequestId) {
@@ -218,7 +218,7 @@ export class DiagnosticsStream {
     await this.idle;
     if (route !== this.route) return;
     const filter = this.view!.filter;
-    const request = logs_query({ subscription_id: route.id!, params });
+    const request = logs_query({ subscription_id: route.id!, params: { ...params, limit: 128 } });
     this.idle = request.then(() => {}, () => {});
     return scanned(await request, params, filter);
   }

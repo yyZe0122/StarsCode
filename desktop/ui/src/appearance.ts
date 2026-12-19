@@ -18,7 +18,8 @@ const codeFonts = {
 };
 const sizes = [14, 15, 16, 17, 18, 19, 20];
 const spacing = [1.4, 1.5, 1.6, 1.7, 1.8, 1.9, 2];
-const defaults = { theme: "obsidian", ui: "system", code: "system", size: 16, line: 1.7 } as const;
+const densities = { comfortable: t("标准", "Comfortable"), compact: t("紧凑", "Compact") };
+const defaults = { theme: "obsidian", density: "comfortable", ui: "system", code: "system", size: 16, line: 1.7 } as const;
 
 function choice<T extends Record<string, string>>(options: T, value: unknown): keyof T & string {
   return typeof value === "string" && Object.hasOwn(options, value) ? value : "system";
@@ -29,6 +30,7 @@ function preferences(data: unknown) {
   return {
     theme: (source.theme === "system" || typeof source.theme === "string" && Object.hasOwn(palettes, source.theme)
       ? source.theme : source.theme === "light" ? "paper" : defaults.theme) as Theme,
+    density: source.density === "compact" ? "compact" : defaults.density,
     ui: choice(uiFonts, source.ui),
     code: choice(codeFonts, source.code),
     size: sizes.find(n => n === source.size) ?? defaults.size,
@@ -55,6 +57,7 @@ export function createAppearance(page: HTMLElement, saved: (error?: string) => v
   }
   function apply() {
     applyTheme();
+    root.dataset.density = value.density;
     root.style.fontSize = value.size + "px";
     root.style.setProperty("--leading", String(value.line));
     if (value.ui === "system") root.style.removeProperty("--ui");
@@ -118,6 +121,9 @@ export function createAppearance(page: HTMLElement, saved: (error?: string) => v
   const reminder = t("下次打开桌面窗口时生效。关闭前请先保留草稿和其他未保存内容。",
     "Changes take effect the next time you open the desktop window. Save drafts and other unsaved work before closing.");
   languageStatus.textContent = reminder;
+  page.append(languageStatus);
+  const density = select(t("界面密度", "Interface density"), densities, value.density, page);
+  density.id = "interface-density";
   const ui = select(t("界面字体", "Interface font"), uiFonts, value.ui);
   const code = select(t("代码字体", "Code font"), codeFonts, value.code);
   const size = select(t("基础字号", "Text size"), Object.fromEntries(sizes.map(n => [n, n + " px"])), value.size);
@@ -126,7 +132,7 @@ export function createAppearance(page: HTMLElement, saved: (error?: string) => v
   sample.append(element("strong", "StarsCode"), element("p", t("在这里预览对话文字和代码。", "Preview chat text and code here.")),
     element("code", 'const project = "StarsCode"'));
   const reset = element("button", t("恢复默认外观", "Reset appearance"), "quiet");
-  page.append(languageStatus, element("h3", t("字体与排版", "Typography")), fonts,
+  page.append(element("h3", t("字体与排版", "Typography")), fonts,
     element("p", t("仅使用本机已安装的字体，缺少时使用系统默认字体。",
       "Only installed fonts are used. Missing fonts fall back to the system default.")), sample, reset, status);
 
@@ -158,20 +164,25 @@ export function createAppearance(page: HTMLElement, saved: (error?: string) => v
       return;
     }
     const theme = group.querySelector<HTMLInputElement>("input:checked")!.value;
-    value = preferences({ theme, ui: ui.value, code: code.value, size: Number(size.value), line: Number(line.value) });
+    value = preferences({ theme, density: density.value, ui: ui.value, code: code.value, size: Number(size.value), line: Number(line.value) });
     save();
   };
   reset.onclick = () => {
     value = preferences(defaults);
     radios.get(defaults.theme)!.checked = true;
+    density.value = value.density;
     ui.value = code.value = "system";
     size.value = String(value.size);
     line.value = String(value.line);
     save();
   };
-  return (theme: Theme) => {
-    radios.get(theme)!.checked = true;
-    value.theme = theme;
+  return (option: Theme | keyof typeof densities) => {
+    if (option === "compact" || option === "comfortable") {
+      density.value = value.density = option;
+    } else {
+      radios.get(option)!.checked = true;
+      value.theme = option;
+    }
     save();
   };
 }

@@ -12,6 +12,17 @@ function live(node: TreeNode) {
   return ["admitted", "queued", "running", "waiting"].includes(node.state);
 }
 
+function hasActiveDescendants(root: ProjectedRoot, task: string) {
+  // The projection is parent-first and includes branches hidden in the UI.
+  const branch = new Set([task]);
+  for (const node of root.tree_state) {
+    if (!branch.has(node.parent_task_id)) continue;
+    if (live(node)) return true;
+    branch.add(node.task_id);
+  }
+  return false;
+}
+
 function pathTo(root: ProjectedRoot, task: string) {
   if (task === root.tree_id) return;
   const path: string[] = [];
@@ -50,50 +61,47 @@ export function createTaskCancel(session: ThreadSession): () => void {
   const tasks = document.getElementById("tasks")!;
   const notices = document.getElementById("interaction-receipts")!;
   const tree = document.querySelector<HTMLDetailsElement>("#task-card")!;
-  const card = element("dialog", "", "task-cancel-card");
-  const title = element("h2", t("取消这次子任务？", "Cancel this subtask call?"));
-  title.id = "task-cancel-title";
-  card.setAttribute("aria-labelledby", title.id);
-  const scope = element("div");
+  const card = element("div", "", "task-cancel-card");
+  card.setAttribute("role", "group");
+  const scope = element("p", t("将取消本次调用及所有活跃后代。父任务和兄弟分支继续运行。",
+    "Cancels this call and all active descendants. The parent and sibling branches keep running."));
   scope.id = "task-cancel-scope";
-  card.setAttribute("aria-describedby", scope.id);
-  const run = element("code");
-  const path = element("code");
   const status = element("p");
   status.setAttribute("role", "status");
-  const keep = element("button", t("返回任务树", "Back to task tree"));
-  const confirm = element("button", t("确认取消本次调用", "Cancel this call"), "danger");
+  const keep = element("button", t("返回 · Esc", "Back · Esc"), "quiet");
+  const confirm = element("button", t("确认取消", "Confirm cancellation"), "danger");
+  confirm.setAttribute("aria-describedby", scope.id);
   const actions = element("div", "", "line");
   actions.append(keep, confirm);
-  scope.append(element("p", t("轮次 ID", "Turn ID")), run, element("p", t("任务路径", "Task path")), path, status,
-    element("p", t("只取消本次调用及其所有活动后代。父任务和兄弟分支继续运行。",
-      "Cancels this call and all its active descendants. The parent and sibling branches keep running.")));
-  card.append(title, scope, actions);
-  keep.autofocus = true;
+  card.append(status, scope, actions);
 
   const requests = new Map<string, Receipt>();
-  let choice: { current: () => boolean; guard: WriteGuard; params?: CancelTaskParams } | undefined;
+  let choice: { trigger: HTMLButtonElement; current: () => boolean; guard: WriteGuard; params?: CancelTaskParams } | undefined;
+  let missed: Receipt | undefined;
 
   function ready() {
     const { connection, root } = session;
-    return !session.deleteBlocked && connection.status === "connected" && connection.negotiated.capabilities.includes("task_cancel")
+    return !session.deleteBlocked && connection.status === "connected" && connection.negotiated.capabilities.includes("core")
       && session.caughtUp && root?.tree_id === session.selectedTree && root.state === "running";
   }
 
   function close() {
     const focused = card.contains(document.activeElement);
+    const trigger = choice?.trigger;
     choice = undefined;
-    card.close();
     card.remove();
     if (focused && document.activeElement === document.body) {
-      (tree.open ? tree.querySelector("summary")! : document.getElementById("activity-trigger")!).focus({ preventScroll: true });
+      const fallback = tree.open ? tree.querySelector("summary")! : document.getElementById("activity-trigger")!;
+      (tree.open && trigger?.isConnected && !trigger.disabled ? trigger : fallback).focus({ preventScroll: true });
     }
   }
   keep.onclick = close;
-  card.oncancel = event => {
+  tasks.addEventListener("keydown", event => {
+    if (!choice || event.key !== "Escape" || event.defaultPrevented || event.isComposing) return;
     event.preventDefault();
+    event.stopPropagation();
     close();
-  };
+  });
   tree.addEventListener("toggle", () => { if (!tree.open) close(); });
   tasks.addEventListener("click", event => {
     if (choice && (event.target as Element).closest(".task-history-open")) close();
@@ -109,7 +117,7 @@ export function createTaskCancel(session: ThreadSession): () => void {
     const { tree_id, run_id, head_seq, start_seq } = root;
     const target = { workspace, tree_id, run_id, task_id };
     const known = session.admission.get(task_id);
-    if (!known && !connection.negotiated.capabilities.includes("task_history")) return;
+    if (!known && !connection.negotiated.capabilities.includes("core")) return;
 
     // Updates to unrelated nodes and output may advance the head. A new
     // admission, even on the same node in the same run, invalidates the choice.
@@ -117,17 +125,16 @@ export function createTaskCancel(session: ThreadSession): () => void {
       && session.connection === connection && session.generation === generation && session.workspace === workspace
       && session.root?.tree_id === tree_id && session.root.run_id === run_id
       && session.admission.get(task_id) === known && pathTo(session.root, task_id) === route;
-    const current = (): boolean => choice?.current === current && tree.open && card.open && card.isConnected && sameCall();
-    choice = { current, guard: { ack: connection.negotiated, current: sameCall } };
-    run.textContent = run_id;
-    path.textContent = route;
+    const current = (): boolean => choice?.current === current && tree.open && card.isConnected && sameCall();
+    choice = { trigger: button, current, guard: { ack: connection.negotiated, current: sameCall } };
+    card.setAttribute("aria-label", t("取消子任务 · ", "Cancel subtask · ") + route);
     status.textContent = t("正在核实本次调用…", "Checking this call…");
-    confirm.disabled = true;
-    document.body.append(card);
-    card.showModal();
+    scope.hidden = confirm.hidden = true;
+    button.after(card);
 
     let admission_seq = known;
     if (!known) {
+      keep.focus();
       const result = await readCall({ ...target, head_seq }, current).catch(() => undefined);
       if (!current()) return;
       if (!result || result.state !== "open") {
@@ -151,7 +158,13 @@ export function createTaskCancel(session: ThreadSession): () => void {
       return;
     }
     choice.params = params;
-    confirm.disabled = false;
+    if (!hasActiveDescendants(session.root!, task_id)) {
+      // Recheck after the asynchronous ticket reservation as well.
+      choice.guard.current = () => sameCall() && !hasActiveDescendants(session.root!, task_id);
+      return submit();
+    }
+    scope.hidden = confirm.hidden = false;
+    keep.focus();
   }
 
   // A failed or missing receipt can arrive after completion, a new admission,
@@ -177,21 +190,20 @@ export function createTaskCancel(session: ThreadSession): () => void {
     progress.setAttribute("role", "status");
     note.append(check, progress);
     receipt.notice = note;
-    receipt.state = "verify";
     notices.append(note);
 
     if (error?.code === "write_not_submitted") {
-      result.textContent = t("取消请求未提交。请核对当前连接和任务，再重新确认。",
-        "Cancellation not submitted. Check the connection and task before confirming again.");
-      check.textContent = t("知道了，恢复操作", "Got it, resume actions");
-      check.onclick = () => {
-        note.remove();
-        requests.delete(key(params));
-        update();
-      };
+      requests.delete(key(params));
+      missed?.notice?.remove();
+      missed = receipt;
+      result.textContent = t("取消请求未提交。请核对当前连接、任务及活跃后代后重试。",
+        "Cancellation was not submitted. Check the connection, task and active descendants before retrying.");
+      check.textContent = t("关闭", "Dismiss");
+      check.onclick = () => { note.remove(); missed = undefined; };
       return;
     }
 
+    receipt.state = "verify";
     check.onclick = async () => {
       const { connection, generation, root } = session;
       if (connection.status !== "connected" || !root || root.tree_id !== params.tree_id || !session.caughtUp) {
@@ -204,7 +216,7 @@ export function createTaskCancel(session: ThreadSession): () => void {
       check.ariaBusy = "true";
       progress.textContent = t("正在核实…", "Checking…");
       try {
-        if (connection.negotiated.capabilities.includes("task_history")) {
+        if (connection.negotiated.capabilities.includes("core")) {
           const call = await readCall({ ...params, head_seq: root.head_seq }, current);
           if (current() && call) progress.textContent = t(`截至 #${root.head_seq} · `, `As of #${root.head_seq} · `) + callLabels[call.state];
           else progress.textContent = t("无法核实原调用。", "Could not verify the original call.");
@@ -224,10 +236,15 @@ export function createTaskCancel(session: ThreadSession): () => void {
     };
   }
 
-  confirm.onclick = async () => {
+  confirm.onclick = event => { if (event.detail <= 1 && !confirm.hidden) void submit(); };
+  async function submit() {
     const params = choice?.params;
     if (!choice?.current() || !params || requests.has(key(params))) return close();
     const { guard } = choice;
+    if (missed && key(missed.params) === key(params)) {
+      missed.notice?.remove();
+      missed = undefined;
+    }
     const receipt: Receipt = { params, generation: session.generation, state: "pending" };
     requests.set(key(params), receipt);
     close();
@@ -239,10 +256,25 @@ export function createTaskCancel(session: ThreadSession): () => void {
       if (!session.isRemoved(params.tree_id)) problem(receipt, error as BridgeError | null);
     }
     update();
-  };
+  }
 
   function update() {
     if (choice && !choice.current()) close();
+    if (missed?.notice) {
+      const { tree_id, workspace } = missed.params;
+      if (session.isRemoved(tree_id)) {
+        missed.notice.remove();
+        missed = undefined;
+      } else {
+        missed.notice.hidden = session.selectedTree !== tree_id || workspace !== session.workspace;
+        const { run_id, task_id, admission_seq } = missed.params;
+        const known = session.admission.get(task_id);
+        const same = session.root?.run_id === run_id && (known ? known === admission_seq : missed.generation === session.generation);
+        const row = same && !missed.notice.hidden && tasks.querySelector<HTMLElement>(`.task-actions[data-task-id="${task_id}"]`);
+        const host = row || notices;
+        if (missed.notice.parentElement !== host) host.append(missed.notice);
+      }
+    }
     const { connection } = session;
     const root: ProjectedRoot | null = session.root;
     const nodes = new Map<string, TreeNode>();
@@ -277,7 +309,7 @@ export function createTaskCancel(session: ThreadSession): () => void {
       }
     }
     const allowed = ready();
-    const history = connection.status === "connected" && connection.negotiated.capabilities.includes("task_history");
+    const history = connection.status === "connected" && connection.negotiated.capabilities.includes("core");
     tasks.querySelectorAll<HTMLElement>(".task-actions[data-task-id]").forEach(row => {
       const id = row.dataset.taskId!;
       const node = nodes.get(id);
@@ -294,10 +326,14 @@ export function createTaskCancel(session: ThreadSession): () => void {
       }
       if (!button) {
         button = element("button", "", "danger-outline task-cancel-open");
-        button.onclick = () => void choose(id, button!);
+        button.onclick = event => {
+          if (event.detail > 1 || button!.disabled) return;
+          if (choice?.trigger === button) close();
+          else void choose(id, button!);
+        };
         row.append(button);
       }
-      const label = blocked.get(id) ?? t("取消调用…", "Cancel call…");
+      const label = blocked.get(id) ?? t("取消调用", "Cancel call");
       if (button.textContent !== label) {
         button.textContent = label;
         button.setAttribute("aria-label", t(`${label} · 任务 ${id}`, `${label} · Task ${id}`));

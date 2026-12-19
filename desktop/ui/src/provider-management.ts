@@ -1,34 +1,39 @@
 import { agentMark, driverAgent } from "./agent-mark";
-import { official_account_read, official_cli_check } from "./bridge";
-import { failureCapsule, failureOf } from "./failure";
+import { config_get, official_account_read, official_cli_check } from "./bridge";
+import { inspectionLifetime, inspectionSlot, localProduct } from "./discovery-cache";
+import { failureOf } from "./failure";
 import { t } from "./i18n";
 import { versionResult } from "./inspection-updates";
 import { inspectionProblem } from "./provider-inspection";
+import { checking, failed, rejected, unchecked, unsupported, verificationFailure, type ProviderConsole } from "./provider-console";
 import { previewUpdates } from "./provider-updates";
 import type { createSettingsDirectory } from "./settings-directory";
 import { element } from "./turn";
 import type { Failure, Negotiated, OfficialAccountReport, OfficialCLICheckReport, OfficialCLIUpdateReport, ProviderView } from "./types";
 
-const lifetime = 5 * 60_000;
 type Snapshot = {
   at: number;
   cli?: OfficialCLICheckReport;
   account?: OfficialAccountReport;
-  errors: (string | Failure)[];
+  cliError?: string | Failure;
+  accountError?: string | Failure;
 };
 type Directory = ReturnType<typeof createSettingsDirectory>;
 type Selected = {
   provider: ProviderView;
-  version?: (report?: OfficialCLICheckReport) => void;
+  version?: (report?: OfficialCLICheckReport, account?: OfficialAccountReport) => void;
   remove: HTMLButtonElement;
   reset: HTMLButtonElement;
-  edit?: HTMLButtonElement;
+  ui: ProviderConsole;
 };
 const accountStates = {
   ok: t("已认证", "Authenticated"), unknown: t("身份未知", "Unknown identity"),
   unsupported: t("不支持账户查询", "Account unavailable"), signed_out: t("未登录", "Signed out"),
 };
 const version = (value?: string) => value ? "v" + value.replace(/^v/i, "") : "";
+const accountProduct = (product?: string) => product === "codex" || product === "claude";
+const supportsAccount = (provider: ProviderView) => provider.enabled !== false
+  && accountProduct(localProduct(provider.driver, provider.auth_mode));
 
 export function actionIcon(icon: string, title: string, danger = false) {
   const button = element("button", icon, (danger ? "danger-outline" : "quiet") + " mini-action");
@@ -53,12 +58,10 @@ export function createProviderManagement(directory: Directory) {
   updateAll.title = t("预览共享安装及目标版本", "Preview shared installations and target versions");
   const number = element("small");
   const refresh = actionIcon("↻", t("重新检查版本和账户", "Refresh version and account"));
-  const upgrade = actionIcon("↑", t("预览更新", "Preview update"));
-  const install = element("button", t("↓ 立即更新", "↓ Update now"), "quiet provider-install");
-  const account = element("div", "", "line provider-identity");
-  const runtime = element("div", "", "provider-runtime");
-  const program = element("div", "", "provider-runtime");
-  const errors = element("div", "", "provider-errors");
+  const upgrade = element("button", t("预览更新", "Preview update"), "quiet provider-install");
+  upgrade.type = "button";
+  const account = element("small", "", "provider-identity");
+  const versionDetails = element("details", "", "provider-version");
   const snapshots = new Map<string, Snapshot>();
   const queue = new Set<string>();
   let owner: Negotiated | undefined;
@@ -69,8 +72,8 @@ export function createProviderManagement(directory: Directory) {
   let stopPreview: (() => void) | undefined;
   let clock: number | undefined;
   const has = (key: Negotiated["capabilities"][number]) => !!owner?.capabilities.includes(key);
-  const accountAllowed = () => has("official_local_auth") && has("official_account_read");
-  const canPreview = () => has("official_local_auth") && has("official_cli_update_preview");
+  const accountAllowed = () => has("profiles") && has("inspection");
+  const canPreview = () => has("profiles") && has("inspection");
   const busy = (id: string) => pending?.id === id && !pending.controller.signal.aborted || queue.has(id);
   const official = (provider: ProviderView) => !!provider.driver && (provider.driver !== "acp" || provider.acp_profile === "kimi-code");
   const targetVersion = (item?: Snapshot) => canPreview() && item?.cli?.update_available ? version(item.cli.upstream.version) : "";
@@ -84,7 +87,7 @@ export function createProviderManagement(directory: Directory) {
     checked.textContent = active ? t("检查中…", "Checking…") : !at ? t("立即检查", "Check now")
       : minutes < 1 ? t("刚刚检查", "Checked just now") : t(`检查于 ${minutes} 分钟前`, `Checked ${minutes} min ago`);
     checkAll.setAttribute("aria-busy", String(active));
-    checkAll.disabled = !ids.length || !current?.() || !has("official_cli_check") && !accountAllowed();
+    checkAll.disabled = !ids.length || !current?.() || !has("inspection") && !accountAllowed();
     updateAll.hidden = !canPreview() || !ids.length;
     updateAll.disabled = !current?.();
     // Only repaint elapsed time. Expiry never starts a network request.
@@ -101,31 +104,55 @@ export function createProviderManagement(directory: Directory) {
     const { provider } = selected;
     const enabled = provider.enabled !== false;
     const supported = official(provider) && enabled;
-    selected.version?.(supported ? cli : undefined);
+    selected.version?.(supported ? cli : undefined, supported ? item?.account : undefined);
     number.textContent = supported ? local : "";
     upgrade.hidden = !supported || !next;
     upgrade.title = t("预览更新至 ", "Preview update to ") + next;
-    refresh.hidden = !supported || !has("official_cli_check") && !accountAllowed();
-    refresh.disabled = !current?.();
+    const withAccount = accountAllowed() && supportsAccount(provider);
+    refresh.hidden = !supported || !has("inspection") && !withAccount;
+    refresh.title = withAccount ? t("重新检查版本和账户", "Refresh version and account") : t("重新检查版本", "Refresh version");
+    refresh.setAttribute("aria-label", refresh.title);
+    refresh.disabled = !current?.() || busy(id);
     refresh.setAttribute("aria-busy", String(busy(id)));
-    const state = !enabled ? t("已停用", "Disabled") : identity(item?.account, true)
-      || (busy(id) ? t("检查中…", "Checking…") : provider.options ? provider.protocol || "HTTP"
-        : provider.acp_profile === "local-command" ? t("由程序管理登录", "Program-managed sign-in") : t("未核实身份", "Identity unverified"));
-    account.replaceChildren(element("span", state));
-    if (next && supported) account.append(install);
-    runtime.hidden = !supported;
-    runtime.replaceChildren(element("span", t("运行环境", "Runtime")),
-      element("span", local ? t("已安装 · ", "Installed · ") + local : busy(id) ? t("检查中…", "Checking…") : t("需检查", "Check required")));
-    errors.replaceChildren();
-    if (!supported || !item) return;
-    if (cli && (cli.compatibility !== "verified" || cli.upstream.state === "unknown")) {
-      const details = element("details");
-      details.append(element("summary", t("版本与兼容性诊断", "Version and compatibility details")), versionResult(cli));
-      errors.append(details);
+    const { ui } = selected;
+    ui.actions.hidden = !current?.() || !enabled;
+    const identityReport = item?.account;
+    account.textContent = enabled && identityReport ? [identityReport.masked_email,
+      identityReport.plan !== "unknown" && identityReport.plan].filter(Boolean).join(" · ") : "";
+    versionDetails.hidden = !supported || !cli;
+    versionDetails.replaceChildren();
+    if (!current?.()) return;
+    if (!enabled || !official(provider)) {
+      if (!enabled) ui.status("program", t("已停用", "Disabled"));
+      return;
     }
-    for (const issue of [cli?.failure, item.account?.failure, ...item.errors]) {
-      if (issue) errors.append(typeof issue === "string" ? element("p", issue, "warning") : failureCapsule(issue, "diagnostics"));
-    }
+    const blocked = cli?.compatibility === "unverified" || cli?.local.sha256 === "mismatch"
+      || verificationFailure(cli?.failure);
+    if (cli) {
+      const names = { verified: t("已校验", "Verified"), unverified: rejected, unknown: t("未知", "Unknown") };
+      const state = cli.local.state;
+      const text = blocked ? rejected : state === "detected" ? names[cli.compatibility]
+        : state === "unsupported" ? unsupported : state === "missing" ? t("未找到", "Missing")
+        : state === "unsafe" ? t("位置不安全", "Unsafe") : t("未知", "Unknown");
+      const tone = blocked ? "warn" : state === "missing" || state === "unsafe" ? "error"
+        : cli.compatibility === "verified" ? "ok" : "muted";
+      ui.status("program", text, tone, cli.checked_at);
+      versionDetails.append(element("summary", t("版本与兼容性", "Version and compatibility")), versionResult(cli));
+    } else if (item?.cliError) ui.status("program", failed, "error");
+    else if (!has("inspection")) ui.status("program", unsupported);
+    else ui.status("program", busy(id) ? checking : unchecked, busy(id) ? "running" : "muted");
+    if (identityReport) {
+      const state = identityReport.state;
+      ui.status("account", state === "unsupported" ? unsupported : accountStates[state],
+        state === "ok" ? "ok" : identityReport.failure ? "error" : state === "signed_out" ? "warn" : "muted", identityReport.checked_at);
+    } else if (item?.accountError) ui.status("account", failed, "error");
+    else if (!withAccount) ui.status("account", unsupported);
+    else ui.status("account", busy(id) ? checking : unchecked, busy(id) ? "running" : "muted");
+    const cliFailure = cli?.failure ?? item?.cliError;
+    const accountFailure = identityReport?.failure ?? item?.accountError;
+    ui.issue("cli", cliFailure, blocked || typeof cliFailure === "object" && verificationFailure(cliFailure),
+      cli?.local.sha256 === "mismatch" ? "unverified" : "incompatible");
+    ui.issue("account", accountFailure, typeof accountFailure === "object" && verificationFailure(accountFailure));
   }
 
   // One ticket at a time, including cancellation settlement. This leaves
@@ -141,17 +168,29 @@ export function createProviderManagement(directory: Directory) {
       const params = { provider_id: id, expected_revision: revision };
       const live = () => !controller.signal.aborted && !!current?.() && owner === ack && revision === params.expected_revision;
       const call = { ack, signal: controller.signal, current: live };
-      const item: Snapshot = { at: 0, errors: [] };
-      const record = (error: unknown) => item.errors.push(failureOf(error) ?? inspectionProblem(error));
+      const item: Snapshot = { at: 0 };
       try {
-        if (has("official_cli_check")) {
-          try { item.cli = await official_cli_check({ ...call, params: { ...params, check_upstream: true } }); }
-          catch (error) { record(error); }
+        if (has("inspection")) {
+          try { item.cli = await inspectionSlot(id, () => official_cli_check({ ...call, params: { ...params, check_upstream: true } })); }
+          catch (error) { item.cliError = failureOf(error) ?? inspectionProblem(error); }
           if (live()) { snapshots.set(id, item); render(id); }
         }
-        if (live() && accountAllowed()) {
-          try { item.account = await official_account_read({ ...call, params }); }
-          catch (error) { record(error); }
+        if (live() && accountAllowed() && (!item.cli || accountProduct(item.cli.product))) {
+          try {
+            // Directory badges only carry IDs. Check the saved login scope
+            // before requesting an account for an unselected instance.
+            let provider = selected?.provider.id === id ? selected.provider : undefined;
+            if (!provider) {
+              const saved = await config_get({ params: { provider_id: id } });
+              if (saved.state !== "editable" || saved.saved_revision !== params.expected_revision || saved.provider?.id !== id) {
+                throw { code: "config_conflict" };
+              }
+              provider = saved.provider;
+            }
+            if (live() && supportsAccount(provider)) {
+              item.account = await inspectionSlot(id, () => official_account_read({ ...call, params }));
+            }
+          } catch (error) { item.accountError = failureOf(error) ?? inspectionProblem(error); }
         }
       } finally {
         pending = undefined;
@@ -168,16 +207,18 @@ export function createProviderManagement(directory: Directory) {
   function inspect(force = false, only?: string) {
     if (!current?.()) return;
     const available = directory.official();
-    const ids = only ? [only] : available ?? (selected && official(selected.provider)
+    const ids = available ?? (selected && official(selected.provider)
       && selected.provider.enabled !== false ? [selected.provider.id] : []);
     for (const id of ids) {
+      if (only && only !== id) continue;
       const snapshot = snapshots.get(id);
-      if (!has("official_cli_check") && !accountAllowed()) break;
-      if (!force && (busy(id) || snapshot && Date.now() - snapshot.at < lifetime)) {
+      if (!has("inspection") && !accountAllowed()) break;
+      const failure = snapshot && (snapshot.cliError || snapshot.accountError || snapshot.cli?.failure || snapshot.account?.failure
+        || snapshot.cli?.local.state === "unknown" || snapshot.cli?.upstream.state === "unknown" || snapshot.account?.state === "unknown");
+      if (busy(id) || !force && snapshot && Date.now() - snapshot.at < inspectionLifetime(!!failure)) {
         render(id);
         continue;
       }
-      if (force && pending?.id === id) pending.controller.abort();
       snapshots.delete(id);
       queue.add(id);
       render(id);
@@ -196,8 +237,7 @@ export function createProviderManagement(directory: Directory) {
     queue.clear();
     root.hidden = checkAll.disabled = updateAll.disabled = true;
     root.replaceChildren();
-    runtime.remove();
-    program.remove();
+    versionDetails.remove();
   }
 
   function invalidate() {
@@ -239,8 +279,8 @@ export function createProviderManagement(directory: Directory) {
   }
   checkAll.onclick = event => { if (event.isTrusted && event.detail <= 1) inspect(true); };
   updateAll.onclick = event => { if (event.isTrusted && event.detail <= 1) preview(); };
-  refresh.onclick = event => { if (event.isTrusted && selected) inspect(true, selected.provider.id); };
-  install.onclick = upgrade.onclick = event => { if (event.isTrusted && selected) preview(selected.provider.id); };
+  refresh.onclick = event => { if (event.isTrusted && event.detail <= 1 && selected) inspect(true, selected.provider.id); };
+  upgrade.onclick = event => { if (event.isTrusted && event.detail <= 1 && selected) preview(selected.provider.id); };
 
   function show(ack: Negotiated, expected_revision: string, live: () => boolean, target?: Selected) {
     if (owner !== ack || revision !== expected_revision) clear();
@@ -250,20 +290,30 @@ export function createProviderManagement(directory: Directory) {
     selected = target;
     root.hidden = !target;
     root.replaceChildren();
-    runtime.remove();
+    versionDetails.remove();
     if (target) {
-      const { provider, remove, reset, edit } = target;
+      const { provider, remove, reset, ui } = target;
+      ui.saved();
       const header = element("div", "", "line provider-heading");
       const name = element("bdi", provider.display_name || provider.id);
       name.title = provider.id;
-      header.append(agentMark(driverAgent(provider.driver ?? "native", provider.acp_profile)), name, number, upgrade, refresh, reset, remove);
-      root.append(header, account, errors);
-      const basics = document.querySelector("#settings-editor .provider-basics")!;
-      basics.after(runtime);
-      if (edit) {
-        program.replaceChildren(element("span", t("可执行文件路径", "Executable path")), edit);
-        runtime.after(program);
-      }
+      const kind = provider.driver === "acp" ? "ACP" : provider.options ? "HTTP API" : "LOCAL CLI";
+      const enabled = provider.enabled !== false;
+      const badge = element("span", enabled ? t("已启用", "Enabled") : t("已停用", "Disabled"), "sc-badge sc-dot");
+      badge.dataset.tone = enabled ? "ok" : "muted";
+      const secondary = element("div", "", "line provider-secondary");
+      secondary.setAttribute("role", "group");
+      secondary.setAttribute("aria-label", t("实例操作", "Instance actions"));
+      secondary.append(reset, remove);
+      const endpoint = element("bdi", provider.options ? provider.options.baseURL || t("地址已脱敏", "Redacted URL")
+        : provider.executable || t("默认路径", "Default path"), "sc-data provider-endpoint");
+      endpoint.dir = "ltr";
+      header.append(agentMark(driverAgent(provider.driver ?? "native", provider.acp_profile)), name,
+        element("span", kind, "sc-badge sc-data"), badge, number, upgrade, ui.actions, refresh, secondary);
+      const address = element("div", "", "line provider-address");
+      address.append(endpoint, account);
+      root.append(header, address);
+      ui.advanced.append(versionDetails);
       render(provider.id);
     }
     inspect();

@@ -1,15 +1,16 @@
 import { t } from "./i18n";
-import { reveal } from "./motion";
 import { createDiagnostics } from "./diagnostics";
 import { createModelPrompts } from "./model-prompts";
 import { createAppearance } from "./appearance";
-import { effects } from "./profiles";
+import { permissionNames } from "./profile-presets";
 import { createSettingsSaves } from "./settings-autosave";
 import { createSettings } from "./settings";
 import { modelActions, modelClose } from "./choice";
 import { registerModelCreator } from "./model-choice";
-import { element } from "./turn";
+import { element, permissionSummary } from "./turn";
 import { createAbout } from "./about";
+import { createMCPSettings } from "./mcp-settings";
+import { createSessionActions } from "./session-actions";
 import type { createComposer } from "./composer";
 import type { ThreadSession } from "./session";
 import type { ConnectionState } from "./types";
@@ -22,6 +23,9 @@ export function createControlCenter(session: ThreadSession, composer: ReturnType
   manageProfiles: () => void) {
   const panel = byId<HTMLDialogElement>("settings-panel");
   const nav = byId("settings-home");
+  const { archived } = createSessionActions(session);
+  byId("settings-permissions").after(archived.entry);
+  byId("settings-content").prepend(archived.page);
   const title = byId("settings-title");
   const closeButton = byId<HTMLButtonElement>("settings-close");
   const entry = byId("open-settings");
@@ -37,6 +41,9 @@ export function createControlCenter(session: ThreadSession, composer: ReturnType
   const links = composer.modelLinks;
   const models = createSettings(links, composer.refreshModels, () => show(manage),
     (text, assigned) => select(assigned ? bindings : manage, text), () => session.workspace, saves);
+  const mcp = createMCPSettings(byId("settings-mcp-root"),
+    () => session.connection.status === "connected" ? session.connection.negotiated : undefined,
+    () => session.workspace, composer.refreshModels);
   let active: HTMLButtonElement | undefined;
   let connection: ConnectionState | undefined;
   let workspace = "";
@@ -45,7 +52,6 @@ export function createControlCenter(session: ThreadSession, composer: ReturnType
   const openAbout = createAbout(byId("about-page"));
 
   function select(button: HTMLButtonElement, heading: string) {
-    if (panel.open && active !== button) reveal(byId("settings-content"), "page");
     active?.removeAttribute("aria-current");
     active = button;
     active.setAttribute("aria-current", "page");
@@ -53,16 +59,32 @@ export function createControlCenter(session: ThreadSession, composer: ReturnType
   }
 
   function permissions() {
-    const selection = session.root?.selection;
-    const text = !selection ? t("打开会话后，可查看已生效的模式与工具权限。",
-      "Open a conversation to see the active mode and tool permissions.")
-      : [session.caughtUp && session.connection.status === "connected" ? t("当前生效", "Currently active") : t("上次核实", "Last verified"),
-        selection.effective_mode, effects(selection.effective_permission)].join(" · ");
-    byId("settings-effective").textContent = text;
+    const root = session.root;
+    const selection = root?.tree_id === session.selectedTree ? root.selection : undefined;
+    const current = root?.state === "running" && !session.loading && session.caughtUp;
+    const summary = byId("settings-effective");
+    const text = selection
+      ? [current ? t("当前生效", "Currently active") : t("上次核实", "Last verified"), selection.effective_mode === "plan" ? t("只读", "Read only") : t("执行", "Execute"),
+        selection.model, permissionSummary(selection.permission_rules)].join(" · ")
+      : t("打开会话后可查看该轮次的工具权限。", "Open a conversation to see its tool permissions.");
+    if (summary.textContent !== text) summary.textContent = text;
+    summary.title = selection?.permission_rules.sha256 ?? "";
+    const list = byId("settings-tools");
+    list.hidden = !selection;
+    if (selection && list.dataset.mask !== String(selection.effective_permission)) {
+      list.dataset.mask = String(selection.effective_permission);
+      const { file_write, shell, mcp, task } = permissionNames;
+      list.replaceChildren(...[file_write, shell, mcp, task].map((name, index) => {
+        const allowed = !!(selection.effective_permission & (1 << index));
+        const row = element("li", name);
+        row.append(element("span", allowed ? t("已启用", "Enabled") : t("禁用", "Disabled"), allowed ? "allowed" : ""));
+        return row;
+      }));
+    }
     byId<HTMLButtonElement>("settings-agent-access").disabled = manage.disabled;
   }
 
-  function leave(navigating = false) {
+  function leave(navigating: boolean) {
     // Editors are inline subpages. Let the innermost one handle its own
     // confirmation, suspension or canvas cancellation before leaving it.
     const editor = panel.querySelector<HTMLDialogElement>("dialog[open]:not(:has(dialog[open]))");
@@ -72,21 +94,21 @@ export function createControlCenter(session: ThreadSession, composer: ReturnType
     }
     if (!active) return true;
     if (isModels()) models.leave(navigating);
-    else if (active.id === "settings-prompts") {
-      if (!prompts.canLeave()) return false;
-      prompts.close();
-    } else if (active.id === "settings-diagnostics") diagnostics.dismiss();
+    else if (active.id === "settings-prompts" && !prompts.close()) return false;
+    else if (active.id === "settings-permissions" && !mcp.close()) return false;
+    else if (active.id === "settings-diagnostics") diagnostics.dismiss();
     byId(active.getAttribute("aria-controls")!).hidden = true;
+    if (active === archived.entry) archived.close();
     active.removeAttribute("aria-current");
     active = undefined;
     return true;
   }
 
   function close(confirmed = false, after?: () => void) {
-    if (saves.beforeLeave(() => close(confirmed, after)) || models.writing()) return;
+    if (saves.beforeLeave(() => close(confirmed, after)) || models.writing() || mcp.writing()) return;
     if (!confirmed && isModels() && models.protect(() => close(true, after))) return;
     if (returnToSource) return returnToSource();
-    if (!panel.open || !leave()) return;
+    if (!panel.open || !leave(false)) return;
     models.closed();
     panel.close();
     if (after) return after();
@@ -98,7 +120,7 @@ export function createControlCenter(session: ThreadSession, composer: ReturnType
 
   function show(button: HTMLButtonElement, shortcut = false, confirmed = false) {
     if (button.disabled || returnToSource || saves.beforeLeave(() => show(button, shortcut, confirmed))) return;
-    if (models.writing()) return;
+    if (models.writing() || mcp.writing()) return;
     if (!confirmed && isModels() && models.protect(() => show(button, shortcut, true))) return;
     if (isModels() && (button === manage || button === bindings)) return models.open(shortcut, shortcut, button === bindings);
     if (active === button || !leave(true)) return;
@@ -116,7 +138,8 @@ export function createControlCenter(session: ThreadSession, composer: ReturnType
     switch (button.id) {
       case "settings-diagnostics": diagnostics.open(); break;
       case "settings-prompts": prompts.open(session.connection, session.workspace); break;
-      case "settings-permissions": permissions(); break;
+      case "settings-permissions": permissions(); mcp.open(); break;
+      case "settings-archived": archived.open(); break;
       case "settings-about": openAbout(); break;
     }
   }
@@ -211,6 +234,7 @@ export function createControlCenter(session: ThreadSession, composer: ReturnType
   };
   window.addEventListener("pagehide", () => {
     if (active?.id === "settings-prompts") prompts.close();
+    if (active?.id === "settings-permissions") mcp.close();
     if (active?.id === "settings-diagnostics") diagnostics.dismiss();
   });
 
@@ -225,7 +249,11 @@ export function createControlCenter(session: ThreadSession, composer: ReturnType
       diagnostics.connectionChanged(connection);
       models.update(connection);
     } else if (moved) models.workspaceChanged();
-    if (active?.id === "settings-permissions") permissions();
+    if (active?.id === "settings-permissions") {
+      permissions();
+      if (changed || moved) mcp.update();
+    }
+    if (active === archived.entry && (changed || moved)) archived.open();
     if ((changed || moved) && active?.id === "settings-prompts") prompts.update(connection, workspace);
   }
   return Object.assign(update, {

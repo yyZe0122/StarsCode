@@ -69,3 +69,9 @@
   color: var(--muted);
   border-top: 1px solid var(--line);
 }
+@media (max-height: 680px) {
+  #command-palette:popover-open { padding-block: 4vh 0.5rem; }
+  #command-palette .line, #command-options li, #command-palette .command-body > p { padding-block: 0.3125rem; }
+  #command-palette input { padding-block: 0.25rem; }
+  #command-options { padding-block: 0.1875rem; }
+}

@@ -1,4 +1,4 @@
-import type { HandoffRequest } from "./turn";
+import { overrides, type HandoffRequest } from "./turn";
 import type { ProjectedRoot } from "./projection";
 import type { HandoffConfirmation, HandoffContext, PreparedHandoff, RootView, StartTurnParams, TurnHandoff } from "./types";
 import { sameSelection, withSkips } from "./shared-wire";
@@ -30,10 +30,12 @@ export function afterRefusal(code: string, root: RootView, params: StartTurnPara
   }
   const { driver, model } = root.selection;
   if (code === "context_withdrawn" && !params.handoff && !params.attachments
+      && (!params.role || params.role === root.selection.role)
       && (!params.driver || params.driver === driver) && (!params.model || params.model === model)
       && (!params.provider || params.provider === root.selection.provider)) {
     return { input: params.input, expected: code, prepare: {
-      workspace: params.workspace, tree_id: root.tree_id, driver, model,
+      workspace: params.workspace, tree_id: root.tree_id, driver, model, ...overrides(params),
+      ...(params.permission_tier && { permission_tier: params.permission_tier }),
       ...(params.mode && { mode: params.mode }), ...(params.effort && { effort: params.effort }),
       ...(params.provider && { provider: params.provider }),
     } };

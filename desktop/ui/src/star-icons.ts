@@ -9,6 +9,8 @@ const paths = {
   diff: "M4 7h9M8.5 2.5v9M11 17h9",
   down: "M12 4v16M5 13l7 7 7-7",
   copy: "M8 8h12v13H8zM4 16V3h12",
+  pin: "M14 3l7 7-3 1-4 4v4l-9-9h4l4-4zM9.5 14.5 3 21",
+  archive: "M3 4h18v4H3zM5 8v12h14V8M10 12h4",
   info: "M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0M12 11v5m0-9v.1",
   handoff: "M4 18v-2a7 7 0 0 1 7-7h9m-5-5 5 5-5 5",
   check: "m4 12 5 5L20 6",

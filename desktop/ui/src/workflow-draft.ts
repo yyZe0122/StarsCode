@@ -167,13 +167,17 @@ export function terminalChoices(graph: WorkflowV1) {
   return choices;
 }
 
+export function workflowLimits(withRework = true) {
+  return { default_node_retries: 2, max_reworks_per_edge: withRework ? 4 : 0, max_total_attempts: 128 };
+}
+
 // Canvas and forms mutate the same graph and call changed() once per edit.
 // Only an independent, validated snapshot may leave the editor for a write.
 export function createWorkflowDraft(scope: ProfileScope, saved?: WorkflowV1) {
   const graph: WorkflowV1 = saved ? structuredClone(saved) : {
     schema_version: 1, workflow_id: "", display_name: "", state: "active",
     nodes: [], edges: [], terminal_ids: [],
-    limits: { default_node_retries: 0, max_reworks_per_edge: 2, max_total_attempts: 64 },
+    limits: workflowLimits(),
   };
   const original = JSON.stringify(graph);
   const fixedId = saved?.workflow_id;

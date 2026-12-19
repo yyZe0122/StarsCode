@@ -136,7 +136,7 @@ export class ThreadProjection {
         && node.state !== "admitted" && !terminal(node.state));
   }
 
-  apply(event: TreeEvent, check?: RootView) {
+  apply(event: TreeEvent, check?: RootView, access?: { archive?: boolean; pin?: boolean }) {
     if (event.type === "run.started") {
       const row = event.payload as RecordData;
       const h = row.handoff;
@@ -145,7 +145,8 @@ export class ThreadProjection {
         throw new Error(t("交接起始记录无效。", "Invalid handoff start record."));
       }
     }
-    if (["context.changed", "backend.progress", "backend.baseline", "context.recall", "context.received", "handoff.compacted",
+    if (["root.archived", "root.unarchived", "root.pinned", "root.unpinned",
+      "context.changed", "turn.rewound", "backend.progress", "backend.baseline", "context.recall", "context.received", "handoff.compacted",
       "model.called", "model.measured"].includes(event.type)
       && (!event.payload || typeof event.payload !== "object" || Array.isArray(event.payload)
         || Object.keys(event.payload).length || event.candidate)) {
@@ -159,7 +160,20 @@ export class ThreadProjection {
       this.ahead = check;
     }
     this.view = { ...this.view, head_seq: event.seq };
-    if (event.type === "handoff.compacted" || event.type === "context.changed") this.clearContext();
+    switch (event.type) {
+      case "root.archived":
+        if (access?.archive ?? true) this.view.archived_at = event.at;
+        delete this.view.pinned_at;
+        break;
+      case "root.unarchived":
+        delete this.view.archived_at;
+        break;
+      case "root.pinned":
+        if (access?.pin ?? true) this.view.pinned_at = event.at;
+        break;
+      case "root.unpinned": delete this.view.pinned_at; break;
+    }
+    if (event.type === "handoff.compacted" || event.type === "context.changed" || event.type === "turn.rewound") this.clearContext();
     if (event.type === "handoff.compacted" && this.view.handoff_state === "pending") {
       this.view.handoffProduct ??= true;
     }
@@ -229,6 +243,7 @@ export class ThreadProjection {
         || !row.selection.driver) throw new Error(t("轮次起始事件无效。", "Invalid turn start event."));
       this.view = {
         tree_id: root.tree_id, run_id, start_seq: event.seq, head_seq: event.seq, state: "running",
+        ...(root.pinned_at && { pinned_at: root.pinned_at }),
         selection: row.selection, pending: [], root_reply: { text: "", truncated: false },
         tree_state: [{ task_id: root.tree_id, parent_task_id: "", state: "queued" }],
       };

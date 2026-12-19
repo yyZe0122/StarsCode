@@ -6,7 +6,8 @@ import { build } from "vite";
 // Exercise the same entry points as the desktop UI without writing a bundle.
 async function source(name) {
   const entry = fileURLToPath(new URL(`../src/${name}.ts`, import.meta.url));
-  const bundle = await build({ configFile: false, envDir: false, publicDir: false, logLevel: "silent",
+  const bundle = await build({ root: fileURLToPath(new URL("..", import.meta.url)),
+    configFile: false, envDir: false, publicDir: false, logLevel: "silent",
     build: { write: false, minify: false, lib: { entry, formats: ["es"] } } });
   const chunk = [bundle].flat()[0].output.find(item => item.type === "chunk" && item.isEntry);
   return import("data:text/javascript;base64," + Buffer.from(chunk.code).toString("base64"));
@@ -15,6 +16,7 @@ async function source(name) {
 const { connectTaskSummary, hasTaskSummary } = await source("workflow-summary");
 const { connectionTarget, commitConnection } = await source("workflow-connect");
 const { checkEdge, uniqueNodes } = await source("workflow-edges");
+const { allows } = (await source("session")).ThreadSession.prototype;
 const port = (port_id = "task_summary", type_id = "task_summary", modality = "text") => ({ port_id, type_id, modality });
 const revision = "a".repeat(64);
 function graph(...planets) {
@@ -146,6 +148,10 @@ test("quick choices and the form reject occupied inputs, cycles and outgoing ter
   assert.equal(checkEdge(g, uniqueNodes(g), backwards).field, "to");
   const reverse = connectionTarget(g, c, a).choices;
   assert.deepEqual(reverse.map(item => item.delta.edges[0].kind), ["rework"]);
+  assert.equal(reverse[0].delta.edges[0].max_reworks, 2);
+  g.limits.max_reworks_per_edge = 1;
+  assert.equal(connectionTarget(g, c, a).choices[0].delta.edges[0].max_reworks, 1);
+  g.limits.max_reworks_per_edge = 2;
   commitConnection(g, reverse[0].delta);
   assert.equal(undo(), false);
   assert.deepEqual(connectionTarget(g, c, a).choices, []);
@@ -236,8 +242,8 @@ function setup(ctx) {
     for (const key of Object.keys(globals)) delete globalThis[key];
     assert.deepEqual(calls, []);
   });
-  const ack = { major: 1, minor: 7, instance_id: "1".repeat(32), capabilities: ["workflows_manage"] };
-  const session = { workspace: "project", connection: { status: "connected", negotiated: ack } };
+  const ack = { major: 2, minor: 0, mode: "persistent", instance_id: "1".repeat(32), capabilities: ["core", "workflows"] };
+  const session = { allows, workspace: "project", connection: { status: "connected", negotiated: ack } };
   return { session, ack, frames, paint() { for (const [id, fn] of frames) { frames.delete(id); fn(); } } };
 }
 
@@ -304,9 +310,39 @@ test("management mounts quick connect, merges only on the canvas and invalidates
   second.click(2);
   const pair = dialog.querySelectorAll("g").find(path => path.dataset.kind === "summary");
   assert.equal(pair.textContent, "Delegate · Task summary");
-  button(dialog, "Save…").click();
+  button(dialog, "Save").click();
+  assert.match(dialog.textContent, /Graph structure, human gates, limits, role assignments or models changed/);
   assert.equal(dialog.querySelectorAll(".workflow-edge").length, 3);
   assert.ok(button(dialog, "Confirm · Save"));
+  assert.deepEqual(workflow, before);
+});
+
+for (const edit of ["human gate requirement", "explicit model"]) test(edit + " changes require confirmation before any IPC", async ctx => {
+  const { session, ack } = setup(ctx);
+  const { openWorkflowManagement } = await source("workflow-management");
+  const workflow = graph("one");
+  const [star, planet] = workflow.nodes;
+  const gate = { node_id: "approval", kind: "human_gate", required: true };
+  workflow.nodes.push(gate);
+  workflow.edges.push(edge("delegate", star, planet), edge("precedes", planet, gate));
+  workflow.terminal_ids = [gate.node_id];
+  star.model = "provider/model";
+  const before = structuredClone(workflow);
+  openWorkflowManagement({ panel: document, workspace: session.workspace, scope: "global", session,
+    action: "save", saved: { scope: "global", revision, workflow }, authorize: () => ({ ack, current: () => true }) });
+  const dialog = document.querySelector(".workflow-management");
+  await Promise.resolve();
+  if (edit === "human gate requirement") {
+    dialog.querySelectorAll(".workflow-card").at(-1).click();
+    const field = dialog.querySelectorAll("label").find(label => label.textContent.startsWith("Stage requirement")).querySelector("select");
+    field.value = "false";
+    field.oninput();
+  } else {
+    button(dialog.querySelector(".workflow-model"), "Automatic").click();
+  }
+  button(dialog, "Save").click();
+  assert.ok(button(dialog, "Confirm · Save"));
+  assert.match(dialog.textContent, /Graph structure, human gates, limits, role assignments or models changed/);
   assert.deepEqual(workflow, before);
 });
 
@@ -323,7 +359,7 @@ test("scroll, cancellation, keyboard selection and stale frames do not move or m
   paint();
   assert.match(rubber.attrs.d, / C .* 250 220$/);
   assert.ok(planet.classList.contains("link-hover"));
-  ui.fields.onkeydown({ key: "Escape", preventDefault() {}, stopPropagation() {} });
+  ui.fields.onkeydown({ key: "Escape", target: star, preventDefault() {}, stopPropagation() {} });
   assert.equal(rubber.attrs.d, undefined);
   assert.equal(document.activeElement, star);
   rightClick(star);

@@ -1,6 +1,7 @@
+import { supportsVideoInput, videoMime } from "./protocol-helpers";
 import { compareBusinessIds } from "./business-id";
 import { t } from "./i18n";
-import { supportsVideoInput, videoMime, type InteractionDetail, type MediaRef, type Negotiated } from "./types";
+import { type InteractionDetail, type MediaRef, type Negotiated } from "./types";
 import type { WorkflowSnapshot } from "./workflow-stream";
 
 type Approval = Extract<InteractionDetail, { kind: "approval" }>;
@@ -14,8 +15,8 @@ export function gateMedia(detail: Approval, workspace: string, ack: Negotiated, 
   const current = view && view.instance_id === ack.instance_id && view.workspace === workspace && view.tree_id === tree_id
     && BigInt(view.state_seq) >= BigInt(id) ? view : undefined;
   const gate = current?.state.in_flight && current.nodes.get(current.state.in_flight);
-  if (!media.length && (!gate || gate.interaction_id !== id || !ack.capabilities.includes("media_read"))) return [];
-  if (task_id !== tree_id || lineage.length !== 1 || !ack.capabilities.includes("media_read")
+  if (!media.length && (!gate || gate.interaction_id !== id || !ack.capabilities.includes("media"))) return [];
+  if (task_id !== tree_id || lineage.length !== 1 || !ack.capabilities.includes("media")
     || media.some(ref => ref.tree_id !== tree_id || ref.workspace_key !== media[0].workspace_key
       || videoMime(ref.mime) && !canVideo)) return;
   if (!current) {

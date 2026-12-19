@@ -1,4 +1,4 @@
-#settings-panel, #catalog {
+#settings-panel {
   position: fixed;
   inset: 0;
   width: min(73rem, 100vw - clamp(1.5rem, 5vw, 5rem));
@@ -23,12 +23,12 @@
 }
 #settings-panel[open] {
   display: grid;
-  grid-template: auto minmax(0, 1fr) / clamp(10.75rem, 17%, 13.5rem) minmax(0, 1fr);
+  grid-template: auto minmax(0, 1fr) / clamp(9.75rem, 16%, 12rem) minmax(0, 1fr);
 }
 #settings-bar {
   grid-column: 1 / -1;
   min-width: 0;
-  padding: 0.5rem 1rem;
+  padding: 0.375rem 0.875rem;
   border-bottom: 1px solid var(--line);
   gap: 1rem;
 }
@@ -36,17 +36,17 @@
 #settings-save-status {
   flex: none;
   margin-left: auto;
-  border-radius: 2rem;
-  padding: 0.25rem 0.75rem;
+  border-radius: var(--radius-xs);
+  padding: 0.1875rem 0.5rem;
   color: var(--ok);
   background: color-mix(in srgb, currentColor 8%, var(--raised));
   font-size: 0.75rem;
   font-weight: 500;
 }
-#settings-save-status[data-state="saving"] { color: var(--accent); }
+#settings-save-status[data-state="saving"] { color: var(--running); }
 #settings-save-status[data-state="draft"] { color: var(--warn); }
 #settings-save-status[data-state="error"] { color: var(--error); }
-#settings-panel:has(#providers-tools:not([hidden])) #settings-title {
+#settings-panel:has(#settings-body:not(.provider-selected) #providers-tools:not([hidden])) #settings-title {
   position: absolute;
   width: 1px;
   height: 1px;
@@ -56,9 +56,9 @@
 #settings-panel :is(input, select, textarea)[aria-invalid="true"] { border-color: var(--error); }
 #settings-panel .field-error { color: var(--error); grid-column: 1 / -1; font-weight: 400; }
 #settings-editor :is(input, select, textarea):invalid { outline: 1px solid var(--error); }
-#settings-panel::backdrop, #catalog::backdrop { background: var(--scrim); backdrop-filter: blur(3px); }
+#settings-panel::backdrop { background: var(--scrim); backdrop-filter: blur(3px); }
 #settings-home {
-  padding: 1.125rem 0.75rem;
+  padding: 0.875rem 0.625rem;
   overflow: auto;
   overscroll-behavior: contain;
   scrollbar-width: thin;
@@ -77,7 +77,7 @@
   min-height: 2.25rem;
   margin: 0.125rem 0;
   padding: 0.375rem 0.625rem;
-  gap: 0.625rem;
+  gap: 0.5rem;
   justify-content: start;
   text-align: left;
   border-radius: 0.5rem;
@@ -94,7 +94,7 @@
 #settings-provider-state:empty { display: none; }
 #settings-provider-state.warning, #settings-draft { color: var(--warn); font-size: 0.75rem; }
 #settings-content {
-  --pad: clamp(1rem, 2.3vw, 2rem);
+  --pad: clamp(0.875rem, 1.7vw, 1.5rem);
   min-width: 0;
   display: grid;
   grid-template-columns: minmax(0, 1fr);
@@ -118,24 +118,46 @@
 .settings-page p { margin-top: 0.5rem; color: var(--muted); font-size: 0.8125rem; }
 #permissions-page > h3:not(:first-child) { margin-top: 1.125rem; padding-top: 1.125rem; border-top: 1px solid var(--line); }
 #permissions-page button { margin-top: 0.75rem; }
-#settings-effective { color: var(--accent); padding: 0.875rem 1rem; border-radius: 0.625rem; background: var(--tint); }
+#settings-effective { color: var(--accent); overflow-wrap: anywhere; }
+#settings-tools {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(13rem, 100%), 1fr));
+  gap: 0.5rem;
+  margin: 0.75rem 0;
+  padding: 0;
+}
+#settings-tools li {
+  display: flex;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding: 0.625rem 0.875rem;
+  border-radius: var(--radius-control);
+  background: var(--side);
+  font-size: 0.8125rem;
+}
+#settings-tools span { color: var(--muted); }
+#settings-tools .allowed { color: var(--ok); }
+/* The shared installation preview in the toolbar owns CLI updates. */
+#settings-body :is(.provider-upgrade, .provider-install) { display: none; }
+#settings-body #provider-add { color: var(--accent); }
+#settings-body #settings-directory:has(> #provider-list:only-child) { grid-template-rows: minmax(0, 1fr); }
+#settings-body:has(.provider-comparison:not(:empty)) #settings-editor > .provider-fields .provider-basics label:has(.provider-enabled) {
+  display: grid;
+}
 #settings-actions { border-top: 1px solid var(--line); justify-content: end; }
 #settings-actions:lang(en) { max-height: 32vh; overflow: auto; }
 #settings-refresh { margin-right: auto; margin-left: -0.5rem; }
 #settings-draft { min-width: 0; }
 
-#catalog[open] {
+#catalog {
+  min-height: 0;
+  min-width: 0;
   display: grid;
-  grid-template: auto minmax(0, 1fr) / minmax(0, 1fr);
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
   container: settings / inline-size;
 }
-#catalog > header {
-  border-bottom: 1px solid var(--line);
-  padding: 0.625rem 0.875rem 0.625rem 1.125rem;
-  justify-content: space-between;
-}
-#catalog-title { font-size: 1.0625rem; }
-#catalog-close { color: var(--muted); }
+#catalog[data-view="chains"] > #profiles-panel,
+#catalog[data-view="profiles"] > #workflows-panel { display: none !important; }
 /* The active editor replaces its directory inside the catalog. */
 #catalog :is(#profiles-panel, #workflows-panel, dialog):has(> dialog[open]:not(:modal)) {
   display: grid;
@@ -160,32 +182,29 @@
 }
 #catalog .workflow-model-menu[open] { align-content: start; overflow: auto; }
 #catalog .workflow-start-body { flex: 1; }
-#catalog .workflow-start > footer { max-height: 50%; }
-#catalog .workflow-start > footer textarea { max-height: 20vh; }
 #catalog .workflow-graph-toolbar { max-height: 16vh; overflow: auto; }
 #catalog .workflow-management > header { flex-wrap: wrap; }
 #catalog .workflow-management > header .line { max-height: 22vh; overflow: auto; }
 #catalog .workflow-management > header > div:first-child { min-width: min(100%, 8rem); }
 @media (max-height: 40rem), (max-width: 55rem) {
-  #catalog { width: calc(100vw - 1.5rem); height: calc(100vh - 1.5rem); }
   #settings-content { --pad: 1rem; }
   #settings-home { padding: 0.625rem 0.5rem; }
   #settings-home h3 { margin-block: 0.75rem 0.25rem; }
   #settings-home button { min-height: 2.125rem; padding-block: 0.3125rem; }
 }
 @media (max-width: 64rem) {
-  #settings-panel[open] { grid-template-columns: 3.75rem minmax(0, 1fr); }
+  #settings-panel[open] { grid-template-columns: clamp(9rem, 17vw, 10.25rem) minmax(0, 1fr); }
   #settings-home { padding-inline: 0.5rem; }
-  #settings-home button { justify-content: center; min-height: 2.5rem; }
-  #settings-home button span, #settings-home h3, #settings-provider-state {
-    position: absolute;
-    width: 1px;
-    height: 1px;
-    overflow: hidden;
-    clip-path: inset(50%);
-  }
-  #settings-home h3 + button:not(:first-of-type) { margin-top: 1rem; }
+  #settings-home button { font-size: 0.8125rem; gap: 0.375rem; padding-inline: 0.375rem; }
+  #settings-home h3, #settings-provider-state { margin-inline: 0.375rem; padding-inline: 0; }
   #settings-content { --pad: 0.75rem; }
+}
+@media (max-width: 40rem) {
+  #settings-panel[open]:not(.confirm-deletion) { grid-template: auto auto minmax(0, 1fr) / minmax(0, 1fr); }
+  #settings-home { display: flex; align-items: center; border-bottom: 1px solid var(--line); padding-block: 0.25rem; }
+  #settings-home button { width: auto; white-space: nowrap; }
+  #settings-home h3 { display: none; }
+  #settings-home h3, #settings-provider-state { margin-block: 0; flex: none; max-width: 12rem; }
 }
 #settings-save { padding-inline: 1rem; }
 #settings-panel.confirm-deletion #settings-content { grid-column: 1 / -1; width: min(42rem, 100%); margin-inline: auto; }
@@ -198,7 +217,7 @@
 #setup-form:not([hidden]) ~ #settings-overview { margin-top: 1rem; }
 #settings-body p { white-space: pre-wrap; unicode-bidi: plaintext; }
 #settings-result, #settings-diagnostic, #settings-status.warning, #setup-first-turn {
-  border-radius: 0.625rem;
+  border-radius: var(--radius-card);
   padding: 0.625rem 0.75rem;
   background: var(--side);
 }
@@ -248,7 +267,7 @@
   margin: 0.25rem 0 0.5rem;
   padding: 0.625rem 0.75rem;
   border: 0;
-  border-radius: 0.625rem;
+  border-radius: var(--radius-card);
   background: var(--side);
 }
 .settings-inspections .provider-inspection ul { background: var(--surface); }
@@ -283,7 +302,7 @@
   text-align: left;
   padding: 0.75rem 0.875rem;
   border: 1px solid var(--line);
-  border-radius: 0.625rem;
+  border-radius: var(--radius-card);
   font-weight: 600;
   background: var(--editor);
 }
@@ -298,7 +317,7 @@
   transform: rotate(45deg);
 }
 .source-list button:enabled:hover { color: var(--accent); border-color: var(--accent); background: var(--tint); }
-#setup-chosen { justify-content: space-between; flex-wrap: wrap; padding: 0.375rem 0.625rem; border-radius: 0.625rem; background: var(--side); }
+#setup-chosen { justify-content: space-between; flex-wrap: wrap; padding: 0.375rem 0.625rem; border-radius: var(--radius-card); background: var(--side); }
 #setup-chosen button, #setup-retry { color: var(--accent); }
 #setup-reuse { margin-top: 1rem; }
 #settings-body #setup-selection { margin-top: 1rem; padding-top: 0.25rem; border-top: 1px solid var(--line); }
@@ -306,7 +325,7 @@
 #settings-body #setup-advanced { border-top: 1px solid var(--line); padding-top: 0.75rem; }
 #settings-body #setup-advanced summary { font-weight: 600; }
 #settings-bindings > .line { flex-wrap: wrap; }
-#settings-body #settings-bindings { border: 0; border-radius: 0.625rem; background: var(--side); padding: 0.875rem 1rem; }
+#settings-body #settings-bindings { border: 0; border-radius: var(--radius-card); background: var(--side); padding: 0.875rem 1rem; }
 #binding-main { color: var(--accent); font-weight: 600; }
 @container settings (max-width: 35rem) {
   .source-list, #settings-body .setup-row, #settings-overview { grid-template-columns: minmax(0, 1fr); }
@@ -351,7 +370,7 @@
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   gap: 0.3125rem;
-  margin-top: 0.875rem;
+  margin-top: var(--field-gap);
 }
 #settings-body :is(input, select) { min-width: 0; max-width: 100%; font-weight: 400; }
 .setup-hint { margin-top: 0.3125rem; }
@@ -359,12 +378,9 @@
 
 #settings-directory bdi, .provider-fields bdi { white-space: pre-wrap; }
 .official-models {
-  margin-top: 0.75rem;
-  max-height: 36vh;
-  overflow: auto;
-  scrollbar-width: thin;
+  margin-top: var(--field-gap);
   padding: 0.25rem;
-  border-radius: 0.625rem;
+  border-radius: var(--radius-card);
   background: var(--side);
 }
 .official-models:empty { display: none; }
@@ -388,7 +404,7 @@
 .agent-summary {
   background: var(--side);
   border: 1px solid var(--line);
-  border-radius: 0.75rem;
+  border-radius: var(--radius-card);
   padding: 0.75rem 0.875rem;
 }
 .agent-summary .line, .acp-actions { flex-wrap: wrap; gap: 0.375rem 0.75rem; }
@@ -406,7 +422,7 @@
 .agent-summary dd { margin: 0; }
 .acp-actions { margin-top: 0.875rem; }
 .acp-actions bdi { flex: 1 1 12rem; white-space: pre-wrap; }
-.acp-observations { max-height: 26vh; overflow: auto; }
+.acp-observations { overflow-wrap: anywhere; }
 .acp-command .warning { padding: 0.625rem; border-radius: 0.5rem; }
 .acp-command h4 { margin: 0.875rem 0 0; font-size: inherit; }
 .acp-preview {
@@ -442,7 +458,7 @@
   font: 0.8125rem/1.5 var(--mono);
   padding: 0.3125rem 0.6875rem;
   border: 1px solid var(--line);
-  border-radius: 0.4375rem;
+  border-radius: var(--radius-control);
 }
 .acp-argument textarea::placeholder { color: var(--muted); }
 #settings-body label.acp-trust {
@@ -461,7 +477,7 @@
   .acp-argument button { justify-self: end; }
 }
 .provider-fields label .setup-hint { margin: 0; font-weight: 400; }
-.provider-fields :not(button).warning { padding: 0.625rem 0.75rem; border-radius: 0.625rem; }
+.provider-fields :not(button).warning { padding: 0.625rem 0.75rem; border-radius: var(--radius-card); }
 .provider-fields .delete-check { color: var(--error); }
 #settings-editor > button.danger-outline { margin-top: 1.25rem; }
 @media (min-width: 35rem) {
@@ -479,7 +495,7 @@
 .provider-fields label.provider-replace { display: flex; align-items: center; flex-direction: row-reverse; justify-content: start; }
 .provider-replace input { flex: none; min-height: 1rem; margin: 0; }
 .provider-comparison:not(:empty) { margin-bottom: 1rem; }
-.provider-comparison .warning { padding: 0.625rem 0.75rem; border-radius: 0.625rem; }
+.provider-comparison .warning { padding: 0.625rem 0.75rem; border-radius: var(--radius-card); }
 .provider-comparison details[open] { border-left: 2px solid var(--line); padding-left: 0.75rem; }
 .provider-comparison summary { margin-bottom: 0.625rem; }
 .provider-comparison button { display: none; }
@@ -496,3 +512,16 @@
   #provider-detail { padding-block: 0.75rem; }
   #setup-form, #setup-form label, #setup-form details, .provider-fields label { margin-top: 0.625rem; }
 }
+
+:root[data-density="compact"] #settings-content { --pad: 0.625rem; }
+:root[data-density="compact"] :is(#settings-bar, #settings-actions) { padding-block: 0.25rem; }
+:root[data-density="compact"] #settings-home { padding-block: 0.375rem; }
+:root[data-density="compact"] #settings-home button { padding-block: 0.1875rem; min-height: 1.8125rem; }
+:root[data-density="compact"] #settings-home h3 { margin-block: 0.5rem 0.125rem; }
+:root[data-density="compact"] #settings-panel :is(input:not([type=checkbox], [type=radio]), select, button:not(.mini-action, .icon)) {
+  padding-block: 0.125rem;
+}
+:root[data-density="compact"] #settings-panel :is(.setup-row label, #setup-form fieldset > label,
+  .provider-reference, #setup-fields details, .provider-fields h3, .settings-page > h3:not(:first-child)) { margin-top: var(--field-gap); }
+:root[data-density="compact"] :is(.source-list, #settings-tools) { gap: 0.375rem; }
+:root[data-density="compact"] :is(#settings-tools li, .source-list button) { padding: 0.375rem 0.5rem; }

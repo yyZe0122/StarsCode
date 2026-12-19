@@ -1,15 +1,17 @@
 import { agentMark, agentNames, driverAgent } from "./agent-mark";
 import { config_get, official_quota_read } from "./bridge";
+import { inspectionSlot, localProduct } from "./discovery-cache";
 import { failureCapsule, failureOf } from "./failure";
 import { locale, t } from "./i18n";
 import { readCatalog } from "./model-candidates";
-import { action, available } from "./panel-home";
+import { action } from "./panel-home";
 import { inspectionProblem } from "./provider-inspection";
 import type { ThreadSession } from "./session";
 import { element } from "./turn";
 import type { BridgeError, CatalogItem, ProviderMetadata, QuotaBucket, QuotaReport } from "./types";
 
 const permitted = (item: ProviderMetadata) => (item.enabled === undefined || item.enabled === true) && item.usage_access === true;
+const quotaDriver = (driver: string) => driver === "codex" || driver === "antigravity";
 const resetAt = (b: QuotaBucket) => Date.parse(b.resets_at ?? b.reset_time ?? "");
 const time = (at: string) => new Date(at).toLocaleString(locale);
 
@@ -56,7 +58,7 @@ export function quotaPercent(value: number) {
 function bucketView(bucket: QuotaBucket, compact: boolean, checked: number) {
   const { remaining_percent: value, window_duration_mins: mins } = bucket;
   const name = windowName(bucket);
-  const label = compact || name === bucket.label ? name : bucket.label + " · " + name;
+  const label = name === bucket.label ? name : bucket.label + " · " + name;
   const title = element("div", "", "quota-label");
   const amount = value === null ? "—" : quotaPercent(value) + t(" 剩余", " left");
   title.append(element("span", label), element("strong", amount));
@@ -73,7 +75,14 @@ function bucketView(bucket: QuotaBucket, compact: boolean, checked: number) {
   function update() {
     if (!Number.isFinite(reset)) return;
     const remaining = reset - Date.now();
-    clock.textContent = countdown(remaining);
+    clock.textContent = compact && remaining > 0 ? t("重置于 ", "Resets ") + clock.title : countdown(remaining);
+    if (remaining <= 0) {
+      title.querySelector("strong")!.textContent = "—";
+      track.replaceChildren();
+      track.removeAttribute("aria-valuenow");
+      track.classList.add("unknown");
+      return;
+    }
     // The fill is remaining quota, so compare it to remaining time.
     const duration = (mins ?? 0) * 60000;
     if (compact && value !== null && duration > 0 && reset - duration <= checked && checked < reset &&
@@ -87,38 +96,29 @@ function bucketView(bucket: QuotaBucket, compact: boolean, checked: number) {
   return { row, update };
 }
 
-function mainWindow(buckets: QuotaBucket[]) {
-  return buckets.find(b => b.window_duration_mins === 10080 || /^week(ly)?$/i.test(b.window))
-    ?? buckets.find(b => b.window === "primary") ?? buckets[0];
-}
-
-export type QuotaSnapshot = (provider?: string, bucket?: QuotaBucket) => void;
+export type QuotaSnapshot = (provider?: string, report?: QuotaReport) => void;
 
 function reportView(body: HTMLElement, report: QuotaReport, compact: boolean) {
   const updates: (() => void)[] = [];
   if (report.failure) body.append(failureCapsule(report.failure));
   if (report.state === "unsupported") {
-    if (!compact) body.append(element("p", t("此实例未提供可读取的周期配额。", "No readable quota windows for this instance.")));
+    body.append(element("p", t("此实例未提供可读取的周期配额。", "No readable quota windows for this instance.")));
     return updates;
   }
   if (!report.groups.some(group => group.buckets.length)) {
-    if (!compact) body.append(element("p", t("本次未返回配额窗口。", "No quota windows were returned.")));
+    body.append(element("p", t("本次未返回配额窗口。", "No quota windows were returned.")));
     return updates;
   }
   for (const group of report.groups) {
     if (!group.buckets.length) continue;
     const grid = element("div", "", "quota-windows");
-    if (!compact) body.append(element("h3", group.group_name));
-    else if (report.groups.length > 1) body.append(element("p", group.group_name, "quota-group-label"));
-    // Core orders the default group first. Prefer its weekly window when known.
-    const buckets = compact ? [mainWindow(group.buckets)] : group.buckets;
-    for (const b of buckets) {
+    body.append(element(compact ? "p" : "h3", group.group_name, "quota-group-label"));
+    for (const b of group.buckets) {
       const { row, update } = bucketView(b, compact, Date.parse(report.checked_at));
       grid.append(row);
       if (Number.isFinite(resetAt(b))) updates.push(update);
     }
     body.append(grid);
-    if (compact) break;
   }
   return updates;
 }
@@ -134,11 +134,152 @@ function showError(host: HTMLElement, error: unknown) {
   if (failure) host.append(failureCapsule(failure));
 }
 
-// A mounted view owns only its display and outstanding tickets. Core alone
-// can verify installation/account identity and reuse a quota across opens.
+// Read the saved permission at both entry points. A provider change while
+// the official program is responding invalidates the whole result.
+async function readQuota(session: ThreadSession, provider_id: string, driver: string, refresh: boolean, current: () => boolean,
+  signal: AbortSignal, revision?: string, previous?: QuotaReport) {
+  const { connection } = session;
+  if (!current() || connection.status !== "connected" || !quotaDriver(driver)) return;
+  const saved = await config_get({ params: { provider_id } });
+  if (!current()) return;
+  if (saved.state !== "editable" || saved.provider?.id !== provider_id || !permitted(saved.provider)) {
+    throw { code: "forbidden" };
+  }
+  const expected_revision = saved.saved_revision;
+  if (revision !== undefined && revision !== expected_revision) throw { code: "config_conflict" };
+  if (localProduct(saved.provider.driver, saved.provider.auth_mode) !== driver) return;
+  if (previous) {
+    if (previous.provider_id !== provider_id || previous.saved_revision !== expected_revision || previous.product !== driver) {
+      throw { code: "config_conflict" };
+    }
+    return previous;
+  }
+  const report = await inspectionSlot(provider_id, () => official_quota_read({ ack: connection.negotiated, current, signal,
+    params: { provider_id, expected_revision, refresh } }));
+  if (!current()) return;
+  const latest = await config_get({ params: {} });
+  if (!current()) return;
+  if (latest.state !== "editable" || latest.saved_revision !== expected_revision || report.product !== driver) {
+    throw { code: "config_conflict" };
+  }
+  return report;
+}
+
+export function createSessionQuota(session: ThreadSession, remaining: HTMLElement) {
+  const host = document.getElementById("status-quota")!;
+  const refresh = document.querySelector<HTMLButtonElement>("#quota-refresh")!;
+  const settings = document.querySelector<HTMLDialogElement>("#settings-panel")!;
+  const attempted = new Set<string>();
+  let last: QuotaReport | undefined;
+  let connection = session.connection;
+  let provider = "";
+  let driver = "";
+  let reading: AbortController | undefined;
+  let timer: number | undefined;
+  const prompt = t("请刷新以核实当前实例配额。", "Refresh to check the current provider’s quota.");
+
+  function clear(message: string) {
+    reading?.abort();
+    reading = undefined;
+    window.clearInterval(timer);
+    host.textContent = message;
+    remaining.textContent = "";
+    refresh.ariaDisabled = "false";
+  }
+
+  function currentSelection() {
+    const { root } = session;
+    return root && session.caughtUp && root.handoff_state !== "pending" && root.handoff_state !== "unconfirmed"
+      ? root.selection : undefined;
+  }
+
+  // The usage center can publish a newer verified report to the overview.
+  // Invalidating the display never resets this connection's automatic-read guard.
+  const snapshot: QuotaSnapshot = (id, report) => {
+    if (!id) {
+      last = undefined;
+      if (provider) clear(prompt);
+      return;
+    }
+    const selection = currentSelection();
+    if (id !== provider || provider !== selection?.provider || driver !== selection.driver || connection !== session.connection
+      || settings.open || report && (report.provider_id !== id || report.product !== driver)) return;
+    last = report;
+    clear(report ? "" : prompt);
+    if (!report) return;
+    const checked = element("time", t("最近读取 ", "Checked ") + time(report.checked_at));
+    checked.dateTime = report.checked_at;
+    host.append(element("bdi", id), checked);
+    const updates = reportView(host, report, true);
+    // The narrow overview quotes the first known window in display order.
+    const buckets = report.groups.flatMap(group => group.buckets);
+    function tick() {
+      for (const update of updates) update();
+      const first = buckets.find(b => b.remaining_percent !== null && !(resetAt(b) <= Date.now()));
+      remaining.textContent = first ? t("剩余 ", "Left ") + quotaPercent(first.remaining_percent!) : "";
+    }
+    tick();
+    if (updates.length) timer = window.setInterval(tick, 60000);
+  };
+
+  async function query(force: boolean, previous?: QuotaReport) {
+    const id = provider;
+    const product = driver;
+    const selected = () => {
+      const selection = currentSelection();
+      return id === selection?.provider && product === selection.driver;
+    };
+    if (!id || !quotaDriver(product) || settings.open || reading || refresh.disabled || !selected()) return;
+    attempted.add(id);
+    last = undefined;
+    clear(t("正在读取配额…", "Reading quota…"));
+    const ticket = new AbortController();
+    reading = ticket;
+    refresh.ariaDisabled = "true";
+    const current = () => !ticket.signal.aborted && !settings.open && connection === session.connection && selected();
+    try {
+      const report = await readQuota(session, id, product, force, current, ticket.signal, previous?.saved_revision, previous);
+      if (!current()) return;
+      if (report) snapshot(id, report);
+      else host.textContent = t("当前实例未使用受支持的本机登录。", "No supported local sign-in for this provider.");
+    } catch (error) {
+      if (!current()) return;
+      if ((error as BridgeError)?.code === "forbidden") {
+        host.textContent = t("请检查实例是否启用并允许用量访问。", "Check that the provider and usage access are enabled.");
+      } else showError(host, error);
+    } finally {
+      if (reading === ticket) {
+        reading = undefined;
+        refresh.ariaDisabled = "false";
+      }
+    }
+  }
+
+  function update() {
+    const selection = currentSelection();
+    const product = selection?.driver ?? "";
+    const id = selection && quotaDriver(product) ? selection.provider : "";
+    if (connection === session.connection && provider === id && driver === product) return;
+    // A tree switch temporarily removes the projection. Only restore the
+    // same provider after rechecking saved access, never across connections.
+    if (connection !== session.connection || selection && (id !== last?.provider_id || product !== last?.product)) last = undefined;
+    if (connection !== session.connection) attempted.clear();
+    connection = session.connection;
+    provider = id;
+    driver = product;
+    const supported = session.allows("official_quota_read") && session.allows("config_get");
+    refresh.disabled = !id || !supported;
+    clear(!supported ? t("当前连接不支持官方配额查询。", "Official quotas are unavailable on this connection.")
+      : selection && !id ? t("此实例不支持官方配额。", "Official quotas are unavailable for this provider.")
+      : !id ? t("同步会话后显示当前实例配额。", "Sync a conversation to see its quota.") : prompt);
+    if (id && (!attempted.has(id) || last)) void query(false, last);
+  }
+  refresh.onclick = () => void query(true);
+  return { update, snapshot };
+}
+
 export function mountQuotas(session: ThreadSession, host: HTMLElement, owner: () => boolean,
-  { provider, refresh: forceRead = false }: { provider?: string; refresh?: boolean }, snapshot: QuotaSnapshot) {
-  const compact = provider !== undefined;
+  { refresh: forceRead = false }: { refresh?: boolean }, snapshot: QuotaSnapshot) {
   const { connection } = session;
   const controller = new AbortController();
   const { signal } = controller;
@@ -159,21 +300,20 @@ export function mountQuotas(session: ThreadSession, host: HTMLElement, owner: ()
 
   function guide() {
     host.replaceChildren();
-    if (compact) return;
     const manage = action("settings", t("前往提供方设置", "Open provider settings"), () => {
       document.getElementById("settings-manage")!.click();
     }, "primary");
     const card = element("section", "", "quota-card quota-guide");
     card.append(element("h3", t("尚未授权读取配额", "Quota access is off")),
-      element("p", t("在提供方设置中编辑一个已启用的实例，开启「用量访问」。打开此页或会话状态卡时才会查询。",
-        "Edit an enabled provider, turn on Usage access. Checks run when you open this page or the session status card.")), manage);
+      element("p", t("请为本机登录的 Codex 或 Antigravity 实例开启「用量访问」。首次同步会话时自动读取一次，之后可手动刷新。",
+        "Enable Usage access for Codex or Antigravity with local sign-in. Quotas are checked once at first sync and can be refreshed manually.")), manage);
     host.append(card);
   }
 
   function instance(item: Pick<CatalogItem, "provider_id" | "display_name" | "driver">, expected_revision: string) {
     const { provider_id } = item;
     const agent = driverAgent(item.driver);
-    const card = element("section", "", compact ? "compact-quota" : "quota-card");
+    const card = element("section", "", "quota-card");
     const header = element("div", "", "quota-heading");
     const identity = element("div");
     const checked = element("time");
@@ -185,7 +325,7 @@ export function mountQuotas(session: ThreadSession, host: HTMLElement, owner: ()
     body.textContent = t("等待查询…", "Waiting to check…");
     refresh.setAttribute("aria-label", t("刷新配额 · ", "Refresh quota · ") + label);
     identity.append(element("strong", label));
-    if (!compact) identity.append(element("p", agentNames[agent] + (item.display_name ? " · " + provider_id : "")));
+    identity.append(element("p", agentNames[agent] + (item.display_name ? " · " + provider_id : "")));
     header.append(agentMark(agent), identity, checked, refresh);
     card.append(header, body);
     host.append(card);
@@ -196,36 +336,25 @@ export function mountQuotas(session: ThreadSession, host: HTMLElement, owner: ()
       refresh.ariaDisabled = "true";
       snapshot(provider_id);
       clocks.delete(card);
-      header.title = "";
       checked.textContent = "";
       body.replaceChildren(element("p", t("正在读取配额…", "Reading quota…")));
       try {
-        // Re-read the saved instance even on a manual refresh. Never use a
-        // draft, a running catalog entry or another provider's permission.
-        if (!compact || force) {
-          const saved = await config_get({ params: { provider_id } });
-          if (!current()) return;
-          if (saved.state !== "editable" || saved.saved_revision !== expected_revision ||
-              saved.provider?.id !== provider_id || !permitted(saved.provider)) throw { code: "config_conflict" };
+        const report = await readQuota(session, provider_id, item.driver, force, current, signal, expected_revision);
+        if (!current()) return;
+        if (!report) {
+          card.remove();
+          if (!host.childElementCount) guide();
+          return;
         }
-        const report = await official_quota_read({ ack: connection.negotiated, current, signal,
-          params: { provider_id, expected_revision, refresh: force } });
-        if (!current()) return;
-        const latest = await config_get({ params: {} });
-        if (!current()) return;
-        if (latest.state !== "editable" || latest.saved_revision !== expected_revision) throw { code: "config_conflict" };
         body.replaceChildren();
-        const group = report.state === "ok" && report.groups.find(g => g.buckets.length);
-        if (group) snapshot(provider_id, group.buckets.find(b => b.window === "primary") ?? mainWindow(group.buckets));
-        const updates = reportView(body, report, compact);
-        if (compact && !body.childElementCount) return card.remove();
+        snapshot(provider_id, report);
+        const updates = reportView(body, report, false);
         if (updates.length) {
           clocks.set(card, updates);
           timer ??= window.setInterval(tick, 60000);
         }
         checked.dateTime = report.checked_at;
         checked.textContent = t("检查于 ", "Checked ") + time(report.checked_at);
-        if (compact) header.title = checked.textContent;
       } catch (error) {
         if (!current()) return;
         const code = (error as BridgeError)?.code;
@@ -242,25 +371,20 @@ export function mountQuotas(session: ThreadSession, host: HTMLElement, owner: ()
   }
 
   async function open() {
-    if (!available(session, "official_quota_read", "official_local_auth", "config_manage") || !compact && !available(session, "config_catalog")) {
-      if (!compact) host.textContent = t("当前连接不支持官方配额查询。", "Official quotas are unavailable on this connection.");
+    if (!(session.allows("official_quota_read") && session.allows("config_get"))) {
+      host.textContent = t("当前连接不支持官方配额查询。", "Official quotas are unavailable on this connection.");
       return;
     }
-    if (!compact) host.textContent = t("正在核对用量访问…", "Checking usage access…");
+    host.textContent = t("正在核对用量访问…", "Checking usage access…");
     try {
-      const saved = await config_get({ params: provider === undefined ? {} : { provider_id: provider } });
+      const saved = await config_get({ params: {} });
       if (!current()) return;
       if (saved.state === "missing") return guide();
       if (saved.state !== "editable") throw { code: "config_invalid", failure: saved.failure };
-      if (provider !== undefined) {
-        const item = saved.provider;
-        if (!item || item.id !== provider || !permitted(item)) return;
-        return instance({ provider_id: provider, driver: item.driver ?? "native", ...(item.display_name && { display_name: item.display_name }) },
-          saved.saved_revision)(false);
-      }
       const catalog = await readCatalog("saved", current);
       if (!current() || !catalog) return;
-      const items = new Map(catalog.items.filter(permitted).map(item => [item.provider_id, item]));
+      const items = new Map(catalog.items.filter(item => quotaDriver(item.driver) && permitted(item))
+        .map(item => [item.provider_id, item]));
       if (!items.size) return guide();
       host.replaceChildren();
       // Bound concurrency so a long provider list cannot exhaust Core's slots.

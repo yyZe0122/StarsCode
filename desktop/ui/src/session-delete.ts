@@ -1,6 +1,6 @@
 import { t } from "./i18n";
 import { delete_root, root_view } from "./bridge";
-import { matches, type SessionTarget, type ThreadSession } from "./session";
+import { archiveError, matches, type SessionTarget, type ThreadSession } from "./session";
 import { element } from "./turn";
 import type { BridgeError, ConnectionState, DeleteRootParams, Sequence } from "./types";
 
@@ -30,7 +30,10 @@ function failure(error: unknown, cleanup: boolean) {
   return t("删除结果未知，核实前勿重复提交。", "Deletion result unknown. Verify before trying again.") + request;
 }
 
-export function createSessionDelete(session: ThreadSession, notice: (params: DeleteRootParams, message?: string) => void) {
+type DeleteTarget = SessionTarget & { current?(): boolean };
+
+export function createSessionDelete(session: ThreadSession, notice: (params: DeleteRootParams, message?: string) => void,
+  archive: { page: HTMLElement; receipts: HTMLElement }) {
   const dialog = element("dialog", "", "session-dialog session-delete");
   const heading = element("h2");
   heading.id = "delete-heading";
@@ -56,20 +59,25 @@ export function createSessionDelete(session: ThreadSession, notice: (params: Del
   // A removed tree has no row to reopen. Keep its cleanup receipt outside
   // the selected view, with the original parameters but no reusable ticket.
   const receipts = new Map<string, Receipt>();
-  let target: SessionTarget | undefined;
+  let target: DeleteTarget | undefined;
   let review: {
     receipt: Receipt; connection: ConnectionState; generation: number; head: Sequence | undefined;
     state: "checking" | "checked" | "failed"; hint: string;
   } | undefined;
 
-  function valid(current: SessionTarget, pending?: Receipt) {
-    if (!session.isRemoved(current.tree_id)) return matches(current, session.managementTarget(pending?.params.tree_id));
+  function valid(current: DeleteTarget, pending?: Receipt) {
+    if (!session.isRemoved(current.tree_id)) {
+      if (!session.canManage() || (!pending && session.deletingTree(current.tree_id))) return false;
+      if (current.current) return current.current();
+      return !!session.root?.archived_at && matches(current, session.managementTarget(pending?.params.tree_id));
+    }
     const receipt = receipts.get(current.tree_id);
     if (!receipt) return false;
     return current.connection === session.connection && current.generation === session.generation
-      && current.connection.negotiated.capabilities.includes("session_manage") && !session.selectedTree
+      && current.connection.negotiated.capabilities.includes("core")
       && (pending ? receipt === pending : receipt.state === "incomplete" || receipt.state === "verify")
-      && receipt.paths.has(session.workspace) && receipt.params.workspace === current.workspace
+      && (!archive.page.hidden || !session.selectedTree && receipt.paths.has(session.workspace))
+      && receipt.params.workspace === current.workspace
       && receipt.params.base_head_seq === current.base_head_seq;
   }
 
@@ -79,7 +87,7 @@ export function createSessionDelete(session: ThreadSession, notice: (params: Del
     dialog.close();
   }
 
-  function confirm(current: SessionTarget, title = "") {
+  function confirm(current: DeleteTarget, title = "") {
     if (target || !valid(current)) return;
     target = current;
     const { workspace, tree_id, base_head_seq } = current;
@@ -90,13 +98,14 @@ export function createSessionDelete(session: ThreadSession, notice: (params: Del
     identity.append(element("dt", t("树 ID", "Tree ID")), element("dd", tree_id),
       element("dt", t("基准树头", "Base tree head")), element("dd", "#" + base_head_seq));
     const previous = receipts.get(tree_id);
+    label.hidden = !cleanup && previous?.state !== "verify";
     if (previous) identity.append(element("dt", t("上次结果", "Last result")), element("dd", previous.message));
     warning.textContent = previous?.state === "verify" ? t("我已在其他端核实仍需清理，了解此操作不可撤销。",
       "I verified in another client that cleanup is still needed and understand this cannot be undone.")
       : t("我已核对项目和会话，了解此操作不可撤销。", "I checked the project and conversation and understand this cannot be undone.");
     acknowledge.checked = false;
     submit.textContent = cleanup ? t("确认继续清理", "Confirm cleanup") : t("确认永久删除", "Delete permanently");
-    submit.disabled = true;
+    submit.disabled = !label.hidden;
     dialog.showModal();
     dialog.scrollTop = 0;
   }
@@ -110,7 +119,12 @@ export function createSessionDelete(session: ThreadSession, notice: (params: Del
       const { params, row, action, text, state, message } = receipt;
       const cleanup = session.isRemoved(params.tree_id);
       if (root?.tree_id === params.tree_id) receipt.paths.add(workspace);
-      row.hidden = !receipt.paths.has(workspace) || (!!selectedTree && selectedTree !== params.tree_id);
+      // The last tree may already have disappeared from the project index.
+      // Keep outstanding cleanup and verification reachable across filters.
+      const settings = !archive.page.hidden;
+      if (settings && row.parentElement !== archive.receipts) archive.receipts.append(row);
+      else if (!settings && row.parentElement === archive.receipts) document.getElementById("notice")!.after(row);
+      row.hidden = !settings && (!receipt.paths.has(workspace) || (!!selectedTree && selectedTree !== params.tree_id));
       if (row.hidden) {
         if (state === "done") {
           row.remove();
@@ -120,13 +134,13 @@ export function createSessionDelete(session: ThreadSession, notice: (params: Del
       }
       const check = review?.receipt === receipt ? review : undefined;
       const attempt = receipt.cleanupNotSubmitted ? t("本次继续清理未提交。", "Further cleanup was not submitted. ") : "";
-      const status = t(`${attempt}${message} 树 ID ${params.tree_id} · 基准 #${params.base_head_seq}${check?.hint ?? ""}`,
+      const status = (settings ? params.workspace + " · " : "") + t(`${attempt}${message} 树 ID ${params.tree_id} · 基准 #${params.base_head_seq}${check?.hint ?? ""}`,
         `${attempt}${message} Tree ID ${params.tree_id} · Base #${params.base_head_seq}${check?.hint ?? ""}`);
       if (text.textContent !== status) text.textContent = status;
       row.dataset.kind = state === "done" ? "saved" : state;
       action.hidden = state === "pending";
       action.disabled = state !== "done" && (connection.status !== "connected"
-        || (cleanup && !connection.negotiated.capabilities.includes("session_manage")));
+        || (cleanup && !connection.negotiated.capabilities.includes("core")));
       action.title = action.disabled ? t("请先连接支持此操作的本机 Core。", "Connect to a local Core that supports this action first.") : "";
       action.setAttribute("aria-disabled", String(action.disabled || check?.state === "checking"));
       const caption = state === "done" ? t("关闭", "Close")
@@ -159,7 +173,7 @@ export function createSessionDelete(session: ThreadSession, notice: (params: Del
         row.remove();
         if (review?.receipt === receipt) review = undefined;
         if (receipt.state !== "done") session.blockForDelete(params.tree_id, false);
-        document.getElementById("draft")!.focus();
+        document.getElementById(archive.page.hidden ? "draft" : "archive-project")!.focus();
         return;
       }
       if (session.connection.status !== "connected") return;
@@ -181,7 +195,7 @@ export function createSessionDelete(session: ThreadSession, notice: (params: Del
       const view = await root_view({ params: { workspace, tree_id } });
       if (review !== check) return;
       const verified = view.tree_id === tree_id && view.state !== "running" && BigInt(view.head_seq) >= BigInt(base_head_seq)
-        && (!session.selectedTree || (session.caughtUp && view.head_seq === session.root?.head_seq));
+        && (session.selectedTree !== tree_id || (session.caughtUp && view.head_seq === session.root?.head_seq));
       check.state = verified ? "checked" : "failed";
       check.hint = verified ? t(` 会话仍在，当前空闲，树头 #${view.head_seq}。恢复操作不会重发。`,
         ` Conversation still present and idle. Tree head #${view.head_seq}. Resuming will not resubmit the request.`)
@@ -205,7 +219,8 @@ export function createSessionDelete(session: ThreadSession, notice: (params: Del
     if (event.key === "Enter" && (event.repeat || event.ctrlKey || event.isComposing)) event.preventDefault();
   };
   submit.onclick = async (event) => {
-    if (event.detail > 1 || !target || !dialog.open || !acknowledge.checked || !valid(target)) return;
+    if (event.detail > 1 || !target || !dialog.open || !valid(target)) return;
+    if ((session.isRemoved(target.tree_id) || receipts.get(target.tree_id)?.state === "verify") && !acknowledge.checked) return;
     const confirmed = target;
     const { workspace, tree_id, base_head_seq } = confirmed;
     const cleanup = session.isRemoved(tree_id);
@@ -228,7 +243,8 @@ export function createSessionDelete(session: ThreadSession, notice: (params: Del
       receipt.state = "done";
       receipt.message = t("会话已永久删除。", "Conversation permanently deleted.");
     } catch (error) {
-      if ((error as BridgeError | null)?.code === "write_not_submitted") {
+      const code = (error as BridgeError | null)?.code;
+      if (code === "write_not_submitted" || !cleanup && code === "not_archived") {
         if (cleanup) {
           // Keep the previous receipt, including any unresolved request ID.
           receipt.state = state;
@@ -238,14 +254,14 @@ export function createSessionDelete(session: ThreadSession, notice: (params: Del
         } else {
           receipts.delete(tree_id);
           receipt.row.remove();
-          notice(receipt.params, t("本次删除未提交，请核对连接和当前会话后重新确认。",
+          notice(receipt.params, archiveError(code) || t("本次删除未提交，请核对连接和当前会话后重新确认。",
             "Deletion not submitted. Check the connection and current conversation before confirming again."));
           session.blockForDelete(tree_id, false);
         }
         return;
       }
       receipt.message = failure(error, cleanup);
-      receipt.state = (error as BridgeError | null)?.code === "delete_incomplete" ? "incomplete" : "verify";
+      receipt.state = code === "delete_incomplete" ? "incomplete" : "verify";
     }
     if (!cleanup && receipt.state !== "verify") {
       const selected = session.selectedTree === tree_id;

@@ -3,6 +3,7 @@ import { compareBusinessIds, validBusinessId } from "./business-id";
 import { createProfileReader, type ProfileDetail } from "./profiles";
 import type { ThreadSession } from "./session";
 import type { ProfileRef, ProfileScope, WorkflowGetResult, WorkflowV1 } from "./types";
+import { initialReworks } from "./workflow-edges";
 import { nextWorkflowId } from "./workflow-fields";
 import { roleMatch } from "./workflow-preset-roles";
 import { presetGraph, type WorkflowPreset } from "./workflow-presets";
@@ -37,8 +38,12 @@ export interface PresetMatch {
   roles: ProfileDetail[];
   automatic: boolean;
 }
+export interface PresetUpgrade {
+  saved: WorkflowGetResult;
+  workflow: WorkflowV1;
+}
 
-function matchingRefs(template: WorkflowPreset, { workflow, scope }: WorkflowGetResult) {
+function presetShape(template: WorkflowPreset, { workflow, scope }: WorkflowGetResult) {
   const ids = ["coordinator", ...template.path];
   if (workflow.nodes.length !== ids.length) return;
   const refs: ProfileRef[] = [];
@@ -50,7 +55,39 @@ function matchingRefs(template: WorkflowPreset, { workflow, scope }: WorkflowGet
     refs.push(ref);
   }
   const expected = presetGraph(template, scope, workflow.workflow_id, workflow.display_name, refs);
-  if (sameGraph(workflow, expected)) return refs;
+  return { refs, expected };
+}
+
+// A title or origin tag alone cannot authorize replacing a user's graph.
+// Compare the route separately from the stricter automatic-reuse check.
+function recommendedBudget(saved: WorkflowGetResult, expected: WorkflowV1): PresetUpgrade | undefined {
+  const old = saved.workflow.limits;
+  if (old.default_node_retries !== 0 && old.max_total_attempts !== 64 && old.max_reworks_per_edge !== 1) return;
+  const shape = structuredClone(saved.workflow);
+  shape.limits = expected.limits;
+  for (const node of shape.nodes) {
+    delete node.layout;
+    delete node.model;
+    delete node.max_retries;
+  }
+  for (const edge of shape.edges) if (edge.kind === "rework") edge.max_reworks = initialReworks(expected);
+  if (!sameGraph(shape, expected)) return;
+  const workflow = structuredClone(saved.workflow);
+  if (old.default_node_retries === 0) {
+    workflow.limits.default_node_retries = expected.limits.default_node_retries;
+    // Core materializes inherited defaults on each planet when saving.
+    for (const node of workflow.nodes) {
+      if (node.kind === "planet" && node.max_retries === 0) node.max_retries = expected.limits.default_node_retries;
+    }
+  }
+  if (old.max_total_attempts === 64) workflow.limits.max_total_attempts = expected.limits.max_total_attempts;
+  if (old.max_reworks_per_edge === 1 && expected.limits.max_reworks_per_edge) {
+    workflow.limits.max_reworks_per_edge = expected.limits.max_reworks_per_edge;
+    for (const edge of workflow.edges) {
+      if (edge.kind === "rework" && edge.max_reworks === 1) edge.max_reworks = initialReworks(expected);
+    }
+  }
+  if (!sameGraph(workflow, saved.workflow)) return { saved, workflow };
 }
 
 async function* workflowRows(workspace: string, current: () => boolean, scope?: ProfileScope) {
@@ -75,6 +112,7 @@ export async function findPresetGraphs(session: ThreadSession, { ack, current }:
   const { workspace } = session;
   const reader = createProfileReader(session, current);
   const matches: PresetMatch[] = [];
+  const upgrades: PresetUpgrade[] = [];
   const ids = new Set<string>();
   for await (const row of workflowRows(workspace, current)) {
     const { workflow_id, scope, revision } = row;
@@ -84,15 +122,21 @@ export async function findPresetGraphs(session: ThreadSession, { ack, current }:
     if (!current()) throw { code: "instance_changed" };
     if (saved.scope !== scope || saved.revision !== revision || saved.workflow.workflow_id !== workflow_id
         || saved.workflow.state !== "active") throw { code: "workflow_conflict" };
-    const refs = matchingRefs(template, saved);
-    if (!refs) continue;
+    const shape = presetShape(template, saved);
+    if (!shape) continue;
+    const { refs, expected } = shape;
+    if (!sameGraph(saved.workflow, expected)) {
+      const upgrade = recommendedBudget(saved, expected);
+      if (upgrade && !row.diagnostic && !saved.diagnostic) upgrades.push(upgrade);
+      continue;
+    }
     if (row.diagnostic || saved.diagnostic) throw { code: "workflow_conflict" };
     const roles: ProfileDetail[] = [];
     for (const ref of refs) roles.push(await reader.get(ref));
     const kinds = roles.map(({ profile }, i) => roleMatch(template.roles[i], profile, ack, i ? roles[0].profile : undefined));
     if (kinds.every(Boolean)) matches.push({ saved, roles, automatic: kinds.every(kind => kind === "automatic") });
   }
-  return { ids, matches };
+  return { ids, matches, upgrades };
 }
 
 // Archived physical entries are absent from the effective list, but still

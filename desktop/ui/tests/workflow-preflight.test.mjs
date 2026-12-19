@@ -5,7 +5,8 @@ import { build } from "vite";
 
 async function source(name) {
   const entry = fileURLToPath(new URL(`../src/${name}.ts`, import.meta.url));
-  const bundle = await build({ configFile: false, publicDir: false, envDir: false, logLevel: "silent",
+  const bundle = await build({ root: fileURLToPath(new URL("..", import.meta.url)),
+    configFile: false, publicDir: false, envDir: false, logLevel: "silent",
     build: { write: false, minify: false, lib: { entry, formats: ["es"] } } });
   const code = [bundle].flat()[0].output.find(item => item.isEntry).code;
   return import("data:text/javascript;base64," + Buffer.from(code).toString("base64"));
@@ -16,10 +17,11 @@ const { workflow_preflight } = await source("bridge");
 const { workflowReport } = await source("workflow-diagnostics");
 const { connectTaskSummary } = await source("workflow-summary");
 const { createWorkflows } = await source("workflows");
+const { allows } = (await source("session")).ThreadSession.prototype;
 const { createWorkflowStart } = await source("workflow-start");
 const revision = "a".repeat(64);
 const ref = { workflow_id: " 群星 / 🚀 ", scope: "workspace", revision };
-const ack = { major: 1, minor: 7, instance_id: "b".repeat(32), capabilities: ["workflows_read", "workflows_use", "workflows_run"] };
+const ack = { major: 2, minor: 0, mode: "persistent", instance_id: "b".repeat(32), capabilities: ["core", "workflows"] };
 const workspace = "project";
 const folder = { path: "C:\\Local\\StarsCode\\Workspaces\\" + "a".repeat(64), exists: false };
 const star = "需求规划";
@@ -142,8 +144,8 @@ test("catalog, launch and physical editor share diagnostics, blocking only rejec
   const scope = get("workflows-filter");
   panel.hidden = true;
   panel.append(scope, get("workflows-refresh"), get("workflows-context"), get("workflows-list"), get("workflow-detail"));
-  const negotiated = { ...ack, capabilities: [...ack.capabilities, "workflows_manage"] };
-  const session = { workspace, generation: 1, connection: { status: "connected", negotiated } };
+  const negotiated = structuredClone(ack);
+  const session = { allows, workspace, generation: 1, connection: { status: "connected", negotiated } };
   const calls = [];
   let answer = report();
   window.__TAURI_INTERNALS__ = { async invoke(method) {
@@ -154,7 +156,15 @@ test("catalog, launch and physical editor share diagnostics, blocking only rejec
     if (method === "workflow_preflight") return answer;
     assert.fail(method);
   } };
-  const ui = createWorkflows(session, createWorkflowStart(session, assert.fail), assert.fail);
+  const starts = createWorkflowStart(session, assert.fail);
+  const form = get("workflow-launch");
+  let consoleSelected = false;
+  starts.onUse(selected => {
+    assert.equal(consoleSelected, true);
+    assert.deepEqual(selected, ref);
+    starts.inline(selected, form);
+  });
+  const ui = createWorkflows(session, starts, () => { consoleSelected = true; });
   ui.update();
   ui.open();
   await tick();
@@ -163,23 +173,23 @@ test("catalog, launch and physical editor share diagnostics, blocking only rejec
   await button(panel, "预检").onclick();
   button(panel, "star_task_missing").onclick();
   assert.match(document.activeElement.textContent, /全局.*规划/);
-  button(panel, "运行…").onclick();
+  button(panel, "使用此星链 →").onclick();
   await tick();
-  const dialog = panel.querySelector("dialog");
-  const input = dialog.querySelector("textarea");
+  assert.equal(panel.querySelector("dialog"), undefined);
+  const input = form.querySelector("textarea");
   input.value = "检查";
   input.oninput();
-  assert.match(dialog.textContent, /star_task_missing/);
-  assert.ok(button(dialog, "新建并运行").disabled);
+  assert.match(form.textContent, /star_task_missing/);
+  assert.ok(form.querySelector("details").open);
+  assert.ok(button(form, "启动任务 →").disabled);
   answer = report(narrowed);
-  button(dialog, "重新预检").onclick();
+  button(form, "重新预检").onclick();
   await tick();
-  assert.match(dialog.textContent, /parent_permission_narrowed.*补任务摘要/);
+  assert.match(form.textContent, /parent_permission_narrowed.*补任务摘要/);
   assert.equal(input.value, "检查");
-  assert.equal(button(dialog, "新建并运行").disabled, false);
-  button(dialog, "补任务摘要").onclick();
-  assert.equal(dialog.open, false);
-  assert.equal(document.activeElement.textContent, "delegate");
+  assert.equal(button(form, "启动任务 →").disabled, false);
+  starts.reset();
+  assert.equal(starts.direct.draftFor(workspace, ref).input, "检查");
   scope.value = "workspace";
   scope.onchange();
   await tick();
@@ -195,25 +205,21 @@ test("catalog, launch and physical editor share diagnostics, blocking only rejec
   button(output, "补任务摘要").onclick();
   assert.match(editor.querySelector(".workflow-summary-repair").textContent, /#2/);
   assert.deepEqual(calls.filter(name => !["workflows_list", "workflow_get"].includes(name)),
-    ["workflow_preflight", "workflow_global_workspace", ...Array(3).fill("workflow_preflight")]);
+    Array(6).fill("workflow_preflight"));
 });
 
-test("without preflight access, summary advice still uses only the saved graph", async () => {
-  const negotiated = { ...ack, capabilities: ["workflows_read", "workflows_run"] };
-  const session = { workspace, generation: 1, connection: { status: "connected", negotiated } };
+test("without the workflow group the saved graph cannot open a launch or request preflight", async () => {
+  const negotiated = { ...ack, capabilities: ["core"] };
+  const session = { allows, workspace, generation: 1, connection: { status: "connected", negotiated } };
   const saved = { scope: ref.scope, revision, workflow: graph() };
   const panel = Object.assign(new Element("section"), { id: "workflows-panel" });
   const ui = createWorkflowStart(session, assert.fail);
   const calls = [];
   window.__TAURI_INTERNALS__ = { async invoke(method) { calls.push(method); return folder; } };
   ui.mount({ workspace, ref, saved, current: () => true, effective: async () => saved }, panel, () => 0, assert.fail);
-  button(panel, "运行…").onclick();
-  await tick();
-  const dialog = panel.querySelector("dialog");
-  assert.match(dialog.textContent, /未预检.*补任务摘要/);
-  const input = dialog.querySelector("textarea");
-  input.value = "检查";
-  input.oninput();
-  assert.equal(button(dialog, "新建并运行").disabled, false);
-  assert.deepEqual(calls, ["workflow_global_workspace"]);
+  const run = button(panel, "使用此星链 →");
+  assert.ok(run.disabled);
+  assert.equal(run.onclick, undefined);
+  assert.equal(panel.querySelector("dialog"), undefined);
+  assert.deepEqual(calls, []);
 });

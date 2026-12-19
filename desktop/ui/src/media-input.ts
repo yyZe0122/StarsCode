@@ -1,14 +1,11 @@
+import { imageMime, supportsImageChunked, supportsVideoInput, videoMime } from "./protocol-helpers";
 import { t, locale } from "./i18n";
 import {
   media_stat, media_upload, media_upload_begin, media_upload_chunk, media_upload_commit, type WriteGuard,
 } from "./bridge";
 import { compressImage, drawImage, previewDraft } from "./media-view";
 import { antigravityImageHint, element, uncertainWrites } from "./turn";
-import {
-  imageMime, inlineImageBytes, maxImageBytes, maxImages, maxVideoBytes, mediaChunkBytes, supportsImageChunked,
-  supportsVideoInput, videoMime, type BridgeError, type CoreId, type ImageMime, type MediaMetadata,
-  type MediaReceipt, type MediaScope, type Negotiated,
-} from "./types";
+import { inlineImageBytes, maxImageBytes, maxImages, maxVideoBytes, mediaChunkBytes, type BridgeError, type CoreId, type ImageMime, type MediaMetadata, type MediaReceipt, type MediaScope, type Negotiated } from "./types";
 import "./media-input.css";
 
 const signatures = {
@@ -18,6 +15,7 @@ const signatures = {
 };
 const images = Object.keys(signatures).join(",");
 const videos = "video/mp4,video/webm";
+const claudeRequestBytes = 20 << 20;
 const accept = { image: images, video: videos, both: images + "," + videos };
 const labels = { image: t("图片", "image"), video: t("视频", "video"), both: t("附件", "attachment") };
 const videoLimit = t("一个 MP4 或 WebM 视频，最多 8 MiB、60 秒", "one MP4 or WebM video up to 8 MiB and 60 seconds");
@@ -53,9 +51,10 @@ export function imageLimits(ack: Negotiated | undefined, driver?: string, protoc
     + (!chunked ? t("本次连接未启用图片分块。", "Chunked images are unavailable. ") : "")
     + (conservative ? t("尚未确认 ACP 识图能力，以会话协商为准。", "Image support is unconfirmed and negotiated per ACP session. ")
       : driver === "acp" ? t("以 ACP 会话协商为准，编码后请求最多 32 MiB。", "Negotiated per ACP session, up to 32 MiB per encoded request. ")
-      : driver === "codex" || driver === "claude" ? "" : t("Anthropic 单张上限 5 MiB。", "Anthropic allows 5 MiB per image. "))
+      : driver === "claude" ? t("Claude Code 编码后整条请求（含正文与图片）最多 20 MiB。", "Claude Code allows 20 MiB per encoded request, including text and images. ")
+      : driver === "codex" ? "" : t("Anthropic 单张上限 5 MiB。", "Anthropic allows 5 MiB per image. "))
     + t("请求总量由 Core 和提供方核定。", "Core and the provider check the total request size.");
-  return { count, bytes, hint, blocked, requestBytes: driver === "acp" ? 32 << 20 : 0 };
+  return { count, bytes, hint, blocked, requestBytes: driver === "acp" ? 32 << 20 : driver === "claude" ? claudeRequestBytes : 0 };
 }
 
 type Limits = ReturnType<typeof imageLimits>;
@@ -75,14 +74,13 @@ export function mediaProblem(item: MediaDraft, ack: Negotiated, required?: "imag
   limit = required ? inlineImageBytes : supportsImageChunked(ack) ? maxImageBytes : inlineImageBytes) {
   if (item.invalid) return item.invalid;
   if (item.instance !== ack.instance_id) return t("Core 实例已更换，请重新选择附件。", "Core instance changed. Select the attachment again.");
-  if (!ack.capabilities.includes("media_attachments")) return t("本次连接不支持附件，请重新连接或移除附件。",
+  if (!ack.capabilities.includes("media")) return t("本次连接不支持附件，请重新连接或移除附件。",
     "This connection does not support attachments. Reconnect or remove the attachment.");
   const { type, size } = item.file;
   if (required === "image" && !imageMime(type)) return t("请选择 PNG、JPEG 或 WebP 图片。", "Choose a PNG, JPEG or WebP image.");
   if (required === "video" && !videoMime(type)) return t("请选择 MP4 或 WebM 视频。", "Choose an MP4 or WebM video.");
   if (videoMime(type)) {
-    if (!supportsVideoInput(ack)) return t("视频需要同时授予 media_attachments 和 media_video_input。",
-      "Video requires both media_attachments and media_video_input.");
+    if (!supportsVideoInput(ack)) return t("视频需要 media 权限。", "Video requires media permission.");
     if (!size || size > maxVideoBytes) return t("请选择非空且不超过 8 MiB 的短视频。", "Choose a nonempty video up to 8 MiB.");
   } else {
     if (!imageMime(type) || !size) return t("请选择非空的 PNG、JPEG 或 WebP 图片。", "Choose a nonempty PNG, JPEG or WebP image.");
@@ -106,6 +104,8 @@ export function mediaListProblem(items: MediaDraft[], ack: Negotiated, limits: L
   }
   // Base64 alone can exhaust the budget. Core checks the complete request.
   if (limits.requestBytes && items.reduce((size, item) => size + 4 * Math.ceil(item.file.size / 3), 0) >= limits.requestBytes) {
+    if (limits.requestBytes === claudeRequestBytes) return t("编码后的图片已占满 Claude Code 请求的 20 MiB 上限，请压缩或移除部分图片。",
+      "Encoded images fill the 20 MiB Claude Code request limit. Compress or remove some images.");
     return t("编码后的图片已占满 ACP 请求的 32 MiB 上限，请压缩或移除部分图片。",
       "Encoded images fill the 32 MiB ACP request limit. Compress or remove some images.");
   }
@@ -350,7 +350,7 @@ export function createMediaPicker(
     kind = allowed;
     const sizeChanged = limits.bytes !== policy.bytes;
     limits = policy;
-    const enabled = ack?.capabilities.includes("media_attachments");
+    const enabled = ack?.capabilities.includes("media");
     if (notice && !notice.current()) notice = undefined;
     if (pending && !pending.target.current()) pending = undefined;
     if (pending && !pending.target.unchanged()) {

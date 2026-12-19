@@ -1,10 +1,11 @@
-import { readRunStart, type HistoryWindow, type RunFinish, type RunStart } from "./history";
+import { readRunStart, type HistoryTurn, type HistoryWindow, type RunFinish, type RunStart } from "./history";
 import { t } from "./i18n";
 import type { ThreadSession } from "./session";
 import { starIcon } from "./star-icons";
+import { toolBadge } from "./tool-activity";
 import { showState } from "./tree";
 import { element } from "./turn";
-import type { RootHistoryRecord, Sequence, TreeNode } from "./types";
+import type { RootHistoryRecord, Sequence, TreeNode, TurnProcessSummary } from "./types";
 import "./reply-activity.css";
 
 function elapsed(ms: number) {
@@ -24,11 +25,12 @@ type Turn = {
 
 // One row outside the rebuilt transcript. Only the label is a live region.
 export class ReplyActivity {
-  private readonly row = element("details", "", "reply-activity");
+  readonly row = element("details", "", "reply-activity");
   private readonly taskList = element("ul");
-  private readonly events = element("div");
-  private readonly run = element("code");
-  private readonly locations = new Map<HTMLElement, Comment>();
+  readonly events = element("div");
+  private readonly badge = toolBadge(this.row, () => this.locateFailure?.() ?? false);
+  private prefix: TurnProcessSummary | undefined;
+  private locateFailure: (() => boolean) | undefined;
   private tree?: TreeNode[];
   private taskLabel = "";
   private readonly label = element("span");
@@ -38,33 +40,51 @@ export class ReplyActivity {
   private phase = "";
   private readonly durations = new WeakMap<RunFinish, string>();
 
-  constructor(private readonly session: ThreadSession, private readonly transcript: HTMLElement, private readonly resize: (change: () => void) => void) {
+  constructor(private readonly session: ThreadSession, transcript: HTMLElement, private readonly resize: (change: () => void) => void) {
     this.row.hidden = true;
     this.label.setAttribute("role", "status");
     this.clock.setAttribute("role", "timer");
     this.clock.setAttribute("aria-live", "off");
     const summary = element("summary");
-    summary.append(this.label, this.clock, starIcon("chevron"));
-    this.run.tabIndex = 0;
-    this.row.append(summary, this.run, this.taskList, this.events);
+    const badge = this.badge;
+    summary.append(badge.count, badge.failures, this.label, this.clock, starIcon("chevron"));
+    // A live tool fold keeps receiving rows after append(). Count the
+    // currently displayed records once per batch, including history rebuilds.
+    new MutationObserver(changes => {
+      if (!changes.some(change => change.target === this.events || change.target instanceof HTMLOListElement
+        && Array.from(change.addedNodes).some(node => node instanceof HTMLElement && node.matches(".tool-call, .tool-result")))) return;
+      this.updateBadge();
+    }).observe(this.events, { childList: true, subtree: true });
+    this.row.append(summary, this.taskList, this.events);
     transcript.after(this.row);
   }
 
-  // Keep a slot for each live disclosure. When the turn ends or goes
-  // offline, put the original nodes back in chronological order.
-  append(run: string, fold: HTMLElement) {
-    if (this.row.hidden || run !== this.turn?.run_id) return this.transcript.append(fold);
-    const slot = document.createComment("activity");
-    this.locations.set(fold, slot);
-    this.transcript.append(slot);
-    this.events.append(fold);
-    if (fold.classList.contains("tool-warning")) this.row.classList.add("has-warning");
+  active(run: string) {
+    return !this.row.hidden && this.turn?.run_id === run;
+  }
+
+  // Before the first disclosure use the fixed-head counts. Once loaded,
+  // the prefix nodes participate in the same badge as the live tail.
+  setPrefix(summary: TurnProcessSummary, locate: () => boolean) {
+    this.prefix = summary;
+    this.locateFailure = locate;
+    this.updateBadge();
+  }
+
+  private updateBadge() {
+    const prefix = this.prefix;
+    const failed = prefix?.issues.find(issue => issue.kind === "failed")?.count ?? 0;
+    this.row.classList.toggle("has-warning", !!prefix?.issues.length || !!this.events.querySelector(".tool-warning"));
+    this.badge.update((prefix?.tool_calls ?? 0) + this.events.querySelectorAll(".tool-call").length,
+      (prefix?.tool_results ?? 0) + this.events.querySelectorAll(".tool-result").length,
+      failed + this.events.querySelectorAll(".tool-failed").length);
   }
 
   resetEvents() {
     this.events.replaceChildren();
-    this.locations.clear();
-    this.row.classList.remove("has-warning");
+    this.row.ontoggle = null;
+    this.prefix = this.locateFailure = undefined;
+    this.updateBadge();
   }
 
   clear() {
@@ -73,7 +93,6 @@ export class ReplyActivity {
     delete this.tree;
     this.taskList.replaceChildren();
     this.taskLabel = "";
-    this.run.textContent = "";
     this.phase = "";
   }
 
@@ -82,7 +101,6 @@ export class ReplyActivity {
     window.clearInterval(this.interval);
     delete this.interval;
     this.resize(() => {
-      for (const [fold, slot] of this.locations) slot.replaceWith(fold);
       this.resetEvents();
       this.row.hidden = true;
       this.row.open = false;
@@ -112,14 +130,20 @@ export class ReplyActivity {
     this.phase = row.type === "delta" ? t("正在回复", "Replying")
       : row.type === "thinking" ? t("思考中", "Thinking")
       : row.type === "tool_start" || row.type === "tool_progress"
-        ? [t("工具执行中", "Running tool"), row.tool].filter(Boolean).join(" · ") : "";
+        ? [t("工具执行中", "Running tool"), row.tool].filter(Boolean).join(" · ")
+      : row.type === "tool_end" ? [t("工具结果", "Tool result"), row.tool].filter(Boolean).join(" · ") : "";
   }
 
   // A page may arrive after a newer event. Only the exact current head can
   // refine the phase, but the original admission remains useful for timing.
-  page(records: RootHistoryRecord[]) {
-    if (!this.turn) return;
-    for (const row of records) this.accept(row);
+  page(turn: HistoryTurn) {
+    if (!this.turn || this.turn.run_id !== turn.run_id) return;
+    this.accept(turn.start);
+    const head = this.session.root!.head_seq;
+    for (const item of [turn.body?.at(-1), turn.processItems?.at(-1)]) {
+      if (item?.last_seq !== head || item.type === "candidate" || item.type === "steer.applied" || item.type === "model_fallback") continue;
+      this.accept({ run_id: turn.run_id, seq: head, at: item.at, type: item.type, ...(item.tool && { tool: item.tool }) });
+    }
   }
 
   update(history: HistoryWindow, record?: RootHistoryRecord, event?: string) {
@@ -129,7 +153,6 @@ export class ReplyActivity {
     if (root.run_id !== this.turn?.run_id || root.start_seq !== this.turn.seq) {
       this.clear();
       this.turn = { run_id: root.run_id, seq: root.start_seq };
-      this.run.textContent = t("轮次 ", "Turn ") + root.run_id;
     }
     if (record) this.accept(record);
     if (root.pending.length || event === "interaction.answered" || event === "handoff.applied") this.phase = "";
@@ -165,8 +188,7 @@ export class ReplyActivity {
     return this.turn.started === undefined && !this.turn.checked;
   }
 
-  // Share the output's single history slot. Never request input or media
-  // merely to time an already-running turn that predates the first page.
+  // Never request input or media merely to time a turn if its page failed.
   recover(history: HistoryWindow, finished: (run: string) => void) {
     const turn = this.turn;
     if (!turn || this.row.hidden || turn.started !== undefined || turn.checked) return;
@@ -189,7 +211,7 @@ export class ReplyActivity {
     const known = this.durations.get(end);
     if (known) return known;
     const turn = this.turn;
-    const source = turn?.run_id === end.run_id ? turn : start;
+    const source = turn?.run_id === end.run_id && turn.started !== undefined ? turn : start;
     if (!source || source.run_id !== end.run_id || BigInt(source.seq) >= BigInt(end.seq)) return;
     const from = "at" in source ? Date.parse(source.at) : source.started;
     if (from === undefined) return;

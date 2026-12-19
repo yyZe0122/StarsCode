@@ -1,7 +1,7 @@
 import { t } from "./i18n";
 import { invalid } from "./first-setup";
 import { credentialRemovalHint, editorForm, input, label } from "./provider-editor";
-import { httpProtocol, offer, type SavedCatalog } from "./settings-choices";
+import { httpProtocol, modelBindings, offer, type SavedCatalog } from "./settings-choices";
 import type { ChoiceItem } from "./choice";
 import { element } from "./turn";
 import type { CatalogItem, ConfigOperation, ConfigSlot, ConfigView } from "./types";
@@ -28,6 +28,7 @@ function permits(slot: ConfigSlot, driver: string) {
 export function bindingFields(root: HTMLElement, view: ConfigView, catalog?: SavedCatalog, pending?: PendingModel,
   removed?: (ref: string) => boolean, mainModel?: string) {
   const entries: { slot: ConfigSlot; field: HTMLInputElement }[] = [];
+  const preserved = pending && modelBindings(view, pending.id);
   let rows: CatalogItem[] | undefined;
   let drawing: Set<string> | undefined;
   let mainChoice: ReturnType<typeof offer> | undefined;
@@ -41,11 +42,13 @@ export function bindingFields(root: HTMLElement, view: ConfigView, catalog?: Sav
     const id = ref.slice(0, ref.indexOf("/"));
     const instance = rows.find(item => item.provider_id === id);
     if (!instance || instance.enabled === false || !permits(slot, instance.driver)) return false;
-    if (pending && instance.manual && id === pending.id) return !!newTarget(ref) && (slot !== "image" || pending.draws());
+    if (pending && instance.manual && id === pending.id) {
+      if (preserved?.has(ref.slice(id.length + 1))) return slot !== "image";
+      return !!newTarget(ref) && (slot !== "image" || pending.draws());
+    }
     if (slot === "image") return drawing?.has(ref) ?? true;
     if (instance.manual || newTarget(ref)) return true;
-    return rows.some(row => row.model === ref || row.model === id + "/" + ref)
-      || !!removed && !rows.some(row => row.provider_id === id && row.model && !removed(row.model));
+    return rows.some(row => row.model && !removed?.(row.model) && (row.model === ref || row.model === id + "/" + ref));
   }
   async function load(slot: ConfigSlot, live: () => boolean) {
     if (!catalog) return;
@@ -81,14 +84,14 @@ export function bindingFields(root: HTMLElement, view: ConfigView, catalog?: Sav
     if (!catalog?.connection()) return options;
     for (const { model, driver, name, provider_id, manual, enabled } of rows ?? []) {
       if (enabled === false || !model || removed?.(model) || pending?.ref === model || !permits(slot, driver)) continue;
-      if (manual && pending?.id === provider_id && !newTarget(model)) continue;
+      if (manual && pending?.id === provider_id && !eligible(slot, model)) continue;
       if (slot === "image" && !drawing?.has(model)) continue;
       options.push({ value: model, label: model, group: provider_id, detail: [driver, name].filter(Boolean).join(" · ") });
     }
     return options;
   }
   const optional = element("details");
-  optional.open = !pending;
+  optional.open = !!removed || view.state === "invalid";
   optional.append(element("summary", t("高级用途绑定", "Advanced assignments")));
   for (const slot of Object.keys(names) as ConfigSlot[]) {
     const ref = slot === "main" ? view.main : view.models?.[slot] ?? "";
@@ -104,7 +107,7 @@ export function bindingFields(root: HTMLElement, view: ConfigView, catalog?: Sav
       previous.append(element("bdi", ref));
       group.append(previous);
     }
-    const target = removed || field.required || !pending ? root : optional;
+    const target = field.required ? root : optional;
     target.append(group);
     const picker = offer(field, names[slot], () => choices(slot), {
       load: live => load(slot, live), custom: slot !== "image" || !catalog,
@@ -121,29 +124,11 @@ export function bindingFields(root: HTMLElement, view: ConfigView, catalog?: Sav
     }
     entries.push({ slot, field });
   }
-  if (!removed && pending) root.append(optional);
+  if (entries.some(({ slot }) => slot !== "main")) root.append(optional);
   if (!entries.length) root.append(element("p", t("主模型和高级用途均未引用此项。",
     "No main model or advanced assignment refers to this item."), "setup-hint"));
   else if (pending || removed) root.append(element("p", t("压缩模型仅支持 HTTP，ACP 和 Antigravity 仅可作主模型。自定义透传请填完整引用，如 router/vendor/model。",
     "Only HTTP models can be assigned to compression. ACP and Antigravity can only be main models. For pass-through, enter a full reference such as router/vendor/model."), "setup-hint"));
-
-  if (pending && catalog && entries.some(({ field }) => field.value.startsWith(pending.id + "/"))) {
-    void catalog.read().then(page => {
-      if (!root.isConnected) return;
-      rows = page.items;
-      if (!rows.some(row => row.provider_id === pending.id && row.manual)) return;
-      for (const { slot, field } of entries) {
-        if (!field.value || eligible(slot, field.value)) continue;
-        root.setAttribute("open", "");
-        if (slot !== "main") optional.open = true;
-        const hint = element("span", t("建表后此透传绑定将失效，请改绑。", "This pass-through binding will stop working. Reassign it."), "setup-hint");
-        field.after(hint);
-        field.addEventListener("input", () => { hint.hidden = !field.value || eligible(slot, field.value); });
-      }
-    }, () => {
-      if (root.isConnected) root.append(element("p", t("无法核对原透传绑定，请检查所有用途。", "Couldn’t verify pass-through bindings. Review all assignments."), "warning"));
-    });
-  }
 
   function read(): ConfigOperation[] | undefined {
     const ops: ConfigOperation[] = [];
@@ -160,8 +145,7 @@ export function bindingFields(root: HTMLElement, view: ConfigView, catalog?: Sav
         }
         if (removed?.(ref)) return invalid(field, slot === "main" ? t("主模型必须改绑到其他模型。", "Choose another main model.")
           : t("请改绑到其他模型或清空此项。", "Assign another model or clear this field."));
-        if ((ref !== field.defaultValue || (pending && pending.enabled !== false && ref.startsWith(pending.id + "/")))
-          && !eligible(slot, ref)) return invalid(field, t("此模型不符合用途、所属实例已停用或已不在目录中，请重新选择。",
+        if (ref !== field.defaultValue && !eligible(slot, ref)) return invalid(field, t("此模型不符合用途、所属实例已停用或已不在目录中，请重新选择。",
           "This model doesn’t match the assignment, belongs to a disabled instance, or is missing from the catalog. Choose another one."));
       }
       if (ref !== field.defaultValue) ops.push({ op: "set_binding", slot, ref });
@@ -171,16 +155,18 @@ export function bindingFields(root: HTMLElement, view: ConfigView, catalog?: Sav
   return { read, mainChoice };
 }
 
-export function createBindingEditor(view: ConfigView, catalog?: SavedCatalog, { deletion, alias, mainModel }: {
-  deletion?: Deletion; alias?: string | undefined; mainModel?: string | undefined;
+export function createBindingEditor(view: ConfigView, catalog?: SavedCatalog, { deletion, alias, mainModel, lastModel }: {
+  deletion?: Deletion; alias?: string | undefined; mainModel?: string | undefined; lastModel?: boolean;
 } = {}) {
   const model = deletion?.op === "delete_model";
   const target = model ? deletion.provider_id + "/" + deletion.model_key : deletion?.provider_id;
   const form = editorForm(!deletion ? t("模型用途分配", "Model assignments") : model ? t("删除模型", "Delete model") : t("删除实例", "Delete instance"), target);
   const { fields } = form;
   if (deletion) {
-    const scope = model ? t("仅移除此模型条目，保留实例。删除最后一项后，该实例将透传模型名。",
-      "Remove this model entry only and keep the instance. Removing its last model allows model names to pass through.")
+    const scope = model ? lastModel ? t("这是最后一个模型。删除后此实例将恢复透传，仍须处理下方绑定。",
+      "This is the last model. Deleting it restores pass-through. Review the assignments below.")
+      : t("仅移除此模型条目，保留实例。", "Remove this model entry only and keep the instance.")
+        + (lastModel === undefined ? t("删除最后一项将恢复透传。", " Deleting the last entry restores pass-through.") : "")
       : view.provider?.driver ? t("仅移除此官方实例声明，保留登录资料。",
         "Remove only the declaration for this official instance. Sign-in data is kept.") : t("移除此实例及其全部模型和凭据引用。",
         "Remove the instance, all its models and credential references.")

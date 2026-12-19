@@ -1,8 +1,9 @@
+import { supportsSteering } from "./protocol-helpers";
 import { t, locale } from "./i18n";
 import { history_input_read } from "./bridge";
 import type { RunStart } from "./history";
 import { markGuidance, recordedSteer, steerText } from "./steer-card";
-import { supportsSteering } from "./types";
+
 import type { ConnectionState, HistoryInputReadParams, RootHistoryRecord, RootViewParams, Sequence } from "./types";
 
 const encoder = new TextEncoder();

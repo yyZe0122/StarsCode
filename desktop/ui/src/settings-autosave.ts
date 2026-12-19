@@ -3,16 +3,17 @@ import { t } from "./i18n";
 export type SettingsSaves = ReturnType<typeof createSettingsSaves>;
 type Domain = "config" | "prompt";
 type Job = () => Promise<void>;
+type Save = { run: Job; target?: object };
 
-// The active settings page owns the debounce. Navigation flushes it and
-// waits for the entire FIFO (including edits made during a write) to settle.
+// A running write owns its snapshot. Only the latest unsent edit for its
+// target is needed, and it must read the baseline *after* the previous receipt.
 export function createSettingsSaves() {
   const badge = document.getElementById("settings-save-status")!;
-  const queue: Job[] = [];
+  const queue: Save[] = [];
   let running = false;
   let manual = false;
   let timer: number | undefined;
-  let deferred: (() => void) | undefined;
+  let deferred: Save | undefined;
   let continuation: (() => void) | undefined;
   let frozen: Domain | undefined;
   let error = "";
@@ -41,23 +42,40 @@ export function createSettingsSaves() {
     cancel();
   }
   function verified(domain: Domain) {
+    if (frozen && frozen !== domain) return;
     if (frozen === domain) frozen = undefined;
     draft = false;
     error = "";
     paint();
   }
 
+  function enqueue(save: Save) {
+    if (frozen) return;
+    queue.push(save);
+    draft = false;
+    error = "";
+    if (!running && !manual) void drain();
+  }
   function flush() {
     window.clearTimeout(timer);
     const save = deferred;
     deferred = undefined;
-    save?.();
+    if (save) enqueue(save);
     paint();
   }
-  function schedule(save: () => void, immediate: boolean) {
+  function unschedule(target: object) {
+    if (deferred?.target === target) {
+      window.clearTimeout(timer);
+      deferred = undefined;
+    }
+    const index = queue.findIndex(save => save.target === target);
+    if (index >= 0) queue.splice(index, 1);
+  }
+  function schedule(target: object, run: Job, immediate: boolean) {
     if (frozen) return;
-    window.clearTimeout(timer);
-    deferred = save;
+    if (deferred && deferred.target !== target) flush();
+    unschedule(target);
+    deferred = { target, run };
     draft = false;
     error = "";
     if (immediate) flush();
@@ -71,7 +89,10 @@ export function createSettingsSaves() {
     running = true;
     paint();
     try {
-      while (queue.length) await queue.shift()!();
+      while (queue.length) {
+        await queue.shift()!.run();
+        if (continuation && deferred) flush();
+      }
     } finally {
       running = false;
       paint();
@@ -83,7 +104,7 @@ export function createSettingsSaves() {
 
   return {
     schedule, flush, cancel, fail, verified,
-    discardText() { window.clearTimeout(timer); deferred = undefined; paint(); },
+    discardText(target: object) { unschedule(target); paint(); },
     blocked: () => frozen,
     pending: () => running || !!deferred || !!queue.length,
     more: () => !!deferred || !!queue.length,
@@ -94,13 +115,7 @@ export function createSettingsSaves() {
     },
     draft() { draft = true; error = ""; paint(); },
     status(reason = "") { draft = false; error = reason; paint(); },
-    enqueue(job: Job) {
-      if (frozen) return;
-      queue.push(job);
-      draft = false;
-      error = "";
-      if (!running && !manual) void drain();
-    },
+    enqueue(run: Job) { enqueue({ run }); },
     beforeLeave(next: () => void) {
       flush();
       if (!running && !queue.length) return false;

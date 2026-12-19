@@ -1,18 +1,20 @@
-import { answer_approval, answer_question, get_interaction } from "./bridge";
+import { videoMime, supportsMethod } from "./protocol-helpers";
+import { checkpointDiff } from "./rewind";
+import type { WorkflowNodeState } from "./types";
+import { checkpointCall, answer_approval, answer_question, get_interaction } from "./bridge";
 import { t, locale } from "./i18n";
-import { reveal } from "./motion";
 import { gateMedia } from "./media-gate";
-import { videoMime } from "./types";
+
 import type { MediaViewer } from "./media-view";
 import type { WorkflowSnapshot } from "./workflow-stream";
 import type { ThreadSession } from "./session";
 import type { ApprovalDecision, BridgeError, InteractionDetail, Pending, RootView, Sequence } from "./types";
 import "./interactions.css";
 
+type Question = Extract<InteractionDetail, { kind: "question" }>;
 type Answer = { decision: ApprovalDecision } | { answer: string };
 interface ItemState {
   tree: string;
-  collapsed?: boolean;
   draft?: { text: string; selected: number[]; lineage: string };
   reading?: boolean;
   write?: "sending" | "sent" | "unknown";
@@ -65,89 +67,12 @@ function effects(bits: number) {
   return labels.join(t("、", ", ")) || t("无", "None");
 }
 
-function fields(detail: InteractionDetail, submit: (response: Answer) => void, state: ItemState) {
-  const group = element("fieldset");
-  const content = element("div", "", "interaction-content");
-  const actions = element("div", "", "line");
-  const path = element("details", "", "interaction-path");
-  path.append(element("summary", t("任务路径与准入序号", "Task path and admission numbers")),
-    element("p", t("轮次 ID ", "Turn ID ") + detail.run_id));
-  const trail = element("p");
-  for (const { task_id, admission_seq } of detail.lineage) {
-    if (trail.childElementCount) trail.append(" → ");
-    trail.append(element("code", task_id), " #" + admission_seq);
-  }
-  path.append(trail);
-  group.setAttribute("aria-label", detail.kind === "approval" ? t("审批", "Approval") : t("回答问题", "Answer question"));
-  group.append(content, path, actions);
-  if (detail.kind === "approval") {
-    const impact = element("p", t("影响 · ", "Effects · ") + effects(detail.effects), "interaction-effects");
-    path.append(element("p", t("权限位 ", "Permission bits ") + detail.effects));
-    const gate = element("p", t("允许本次将放行，拒绝将要求修改。", "Allow once to proceed or deny to request changes."),
-      "interaction-gate");
-    content.append(element("p", detail.summary, "interaction-text"), impact, gate);
-    const deny = element("button", t("拒绝", "Deny"), "danger-outline");
-    const allow = element("button", t("允许本次", "Allow once"), "success");
-    deny.onclick = () => submit({ decision: "deny" });
-    allow.onclick = () => submit({ decision: "allow" });
-    actions.append(deny, allow);
-    return group;
-  }
-
-  content.append(element("p", detail.question, "interaction-text"));
-  const lineage = detail.lineage.map(entry => entry.task_id + "/" + entry.admission_seq).join(">");
-  const draft = state.draft?.lineage === lineage ? state.draft : undefined;
-  const options = detail.options ?? [];
-  if (options.length) content.append(element("p", detail.multiple
-    ? t("可多选", "Select one or more") : t("单选", "Select one"), "interaction-instruction"));
-  const choices = options.map((text, index) => {
-    const input = element("input");
-    input.type = detail.multiple ? "checkbox" : "radio";
-    input.name = "question-" + detail.task_id + "-" + detail.id;
-    input.checked = draft?.selected.includes(index) ?? false;
-    const label = element("label", "", "interaction-choice");
-    label.append(input, element("span", text));
-    content.append(label);
-    return input;
-  });
-  const manual = element("label", options.length ? t("或手动输入（优先于选项）", "Or type an answer to override your selection")
-    : t("你的回答", "Your answer"), "interaction-manual");
-  const input = element("textarea");
-  input.value = draft?.text ?? "";
-  input.placeholder = t("输入回答…", "Type your answer…");
-  input.autocomplete = "off";
-  input.spellcheck = false;
-  input.rows = 2;
-  manual.append(input);
-  content.append(manual);
-  const bytes = element("span");
-  const limit = (8192).toLocaleString(locale);
-  const send = element("button", t("提交回答", "Submit answer"), "primary");
-  const answer = () => input.value || options.filter((_, i) => choices[i].checked).join("; ");
-  function validate() {
-    const value = answer();
-    const size = new TextEncoder().encode(value).byteLength;
-    const invalid = /[\uD800-\uDFFF]/u.test(value);
-    bytes.textContent = invalid ? t("答案须为有效的 UTF-8 文本", "Use valid UTF-8 text")
-      : size.toLocaleString(locale) + " / " + limit + t(" 字节", " bytes");
-    bytes.classList.toggle("invalid", invalid || size > 8192);
-    send.disabled = !size || size > 8192 || invalid;
-    return send.disabled ? "" : value;
-  }
-  group.oninput = () => {
-    if (group.disabled || !group.isConnected) return;
-    const selected = choices.flatMap((option, index) => option.checked ? [index] : []);
-    if (input.value || selected.length) state.draft = { text: input.value, selected, lineage };
-    else delete state.draft;
-    validate();
-  };
-  send.onclick = () => {
-    const value = validate();
-    if (value) submit({ answer: value });
-  };
-  validate();
-  actions.append(bytes, send);
-  return group;
+interface QuestionForm {
+  value: string;
+  choices: HTMLInputElement[];
+  review: HTMLButtonElement;
+  recap: HTMLDivElement;
+  primary: HTMLButtonElement;
 }
 
 interface Card {
@@ -155,16 +80,60 @@ interface Card {
   key: string;
   state: ItemState;
   row: HTMLLIElement;
-  toggle: HTMLButtonElement;
-  title: HTMLElement;
-  badge: HTMLElement;
   body: HTMLDivElement;
+  path: HTMLDivElement;
+  content: HTMLFieldSetElement;
+  actions: HTMLFieldSetElement;
   status: HTMLParagraphElement;
   retry: HTMLButtonElement;
   pictures: HTMLDivElement;
+  form?: QuestionForm;
+  gate?: { id: string; body: HTMLElement; feedback?: HTMLTextAreaElement };
   detail?: InteractionDetail;
   query?: object;
   error?: string;
+}
+
+function showPath(card: Card, detail: InteractionDetail) {
+  const trail = element("p");
+  for (const { task_id, admission_seq } of detail.lineage) {
+    if (trail.childElementCount) trail.append(" → ");
+    trail.append(element("code", task_id), " #" + admission_seq);
+  }
+  card.path.append(element("strong", t("任务路径与准入序号", "Task path and admission numbers")),
+    element("p", t("轮次 ID ", "Turn ID ") + detail.run_id), trail);
+  if (detail.kind === "approval") card.path.append(element("p", t("权限位 ", "Permission bits ") + detail.effects));
+}
+
+function choice(text: string, index: number, detail: Question, checked: boolean) {
+  const row = element("div", "", "interaction-choice");
+  const label = element("label");
+  const input = element("input");
+  input.type = detail.multiple ? "checkbox" : "radio";
+  input.name = "question-" + detail.task_id + "-" + detail.id;
+  input.checked = checked;
+  input.setAttribute("aria-label", text);
+  const number = element("span", (index + 1) + ".", "interaction-number");
+  number.setAttribute("aria-hidden", "true");
+  const caption = element("span", text, "interaction-caption");
+  label.title = text;
+  label.append(input, number, caption);
+  const toggle = element("button", t("展开", "Expand"), "quiet");
+  toggle.hidden = true;
+  toggle.setAttribute("aria-expanded", "false");
+  toggle.onclick = () => {
+    const open = row.classList.toggle("expanded");
+    toggle.setAttribute("aria-expanded", String(open));
+    toggle.textContent = open ? t("收起", "Collapse") : t("展开", "Expand");
+  };
+  row.append(label, toggle);
+  // Measure against the full collapsed width, including space the toggle
+  // would give back. Watch the row so showing the button can't resize it.
+  new ResizeObserver(() => {
+    if (!caption.clientWidth || row.classList.contains("expanded")) return;
+    toggle.hidden = !/[\r\n]/.test(text) && caption.scrollWidth <= caption.clientWidth + toggle.offsetWidth;
+  }).observe(row);
+  return { row, input };
 }
 
 export function createInteractions(session: ThreadSession, viewer: MediaViewer, inspector: { reviewButton(): HTMLButtonElement | undefined }) {
@@ -194,6 +163,66 @@ export function createInteractions(session: ThreadSession, viewer: MediaViewer, 
 
   let foldedRun: string | undefined;
   let gateOrigin: HTMLElement | undefined;
+  let active: Card | undefined;
+  let selectedKey: string | undefined;
+  let batch: Set<Card> | undefined;
+  let blockClicksUntil = 0;
+
+  const title = element("strong");
+  const source = element("span");
+  const badge = element("span", "", "interaction-badge");
+  badge.setAttribute("role", "status");
+  summary.append(title, source);
+  const categories = element("div", "", "interaction-categories");
+  const questions = element("button", "", "quiet");
+  const approvals = element("button", "", "quiet");
+  categories.append(questions, approvals);
+  const pager = element("div", "", "interaction-pager");
+  const previous = element("button", "‹", "quiet");
+  const position = element("span");
+  const next = element("button", "›", "quiet");
+  previous.setAttribute("aria-label", t("上一项", "Previous item"));
+  next.setAttribute("aria-label", t("下一项", "Next item"));
+  position.setAttribute("aria-live", "polite");
+  pager.append(previous, position, next);
+  const more = element("button", t("详情", "Details"), "quiet");
+  const fold = document.getElementById("collapse-pending")!;
+  for (const part of [badge, categories, pager, more]) fold.before(part);
+
+  function pages(kind: Pending["kind"]) {
+    return Array.from(cards.values()).filter(card => card.item.kind === kind);
+  }
+
+  function select(card: Card) {
+    if (!current(card)) return;
+    if (active !== card) blockClicksUntil = performance.now() + 240;
+    active = card;
+    card.path.hidden = true;
+    if (card.form) card.form.recap.hidden = true;
+    render();
+    card.body.scrollTop = 0;
+    panel.focus({ preventScroll: true });
+    viewer.update();
+  }
+
+  function step(delta: number) {
+    if (!active) return;
+    const list = pages(active.item.kind);
+    const target = list[list.indexOf(active) + delta];
+    if (target) select(target);
+  }
+
+  previous.onclick = () => step(-1);
+  next.onclick = () => step(1);
+  questions.onclick = () => { if (active?.item.kind !== "question") select(pages("question")[0]); };
+  approvals.onclick = () => { if (active?.item.kind !== "approval") select(pages("approval")[0]); };
+  more.onclick = () => {
+    if (!active?.detail) return;
+    active.path.hidden = !active.path.hidden;
+    more.setAttribute("aria-expanded", String(!active.path.hidden));
+    active.body.scrollTop = 0;
+  };
+
   function visibility() {
     panel.hidden = banner.hidden || foldedRun === run;
     trigger.setAttribute("aria-expanded", String(!panel.hidden));
@@ -201,22 +230,93 @@ export function createInteractions(session: ThreadSession, viewer: MediaViewer, 
   function collapse() {
     foldedRun = run;
     visibility();
+    viewer.update();
     const origin = gateOrigin?.getClientRects().length ? gateOrigin : trigger;
     gateOrigin = undefined;
     origin.focus({ preventScroll: true });
   }
   trigger.onclick = () => {
-    gateOrigin = undefined;
     if (!panel.hidden) return collapse();
     foldedRun = undefined;
     visibility();
     panel.focus({ preventScroll: true });
   };
-  document.getElementById("collapse-pending")!.onclick = collapse;
+  fold.onclick = collapse;
+
+  // The global button guard doesn't cover labels or a different control
+  // newly exposed under the pointer after a page change.
+  panel.addEventListener("click", event => {
+    const target = event.target as Element;
+    if (!target.closest("button, .interaction-choice")) return;
+    if (event.detail > 1 || event.detail > 0 && items.contains(target) && performance.now() < blockClicksUntil) {
+      event.preventDefault();
+      event.stopPropagation();
+    }
+  }, true);
+
   panel.onkeydown = event => {
-    if (event.key !== "Escape" || event.isComposing || event.defaultPrevented || event.keyCode === 229) return;
-    event.preventDefault();
-    collapse();
+    if (event.defaultPrevented || !active) return;
+    const { key } = event;
+    const target = event.target as HTMLElement;
+    const editing = target.matches('textarea, input[type="text"]');
+    if (event.isComposing || event.keyCode === 229 || event.repeat) {
+      if (key === "Escape" || key === "Enter" && (!editing || event.ctrlKey)
+        || !editing && (key.startsWith("Arrow") || key === " ")) event.preventDefault();
+      return;
+    }
+    const { form, detail } = active;
+    if (key === "Escape") {
+      event.preventDefault();
+      const expanded = active.body.querySelector<HTMLButtonElement>(".interaction-choice.expanded button");
+      if (!active.path.hidden) {
+        more.click();
+        more.focus();
+      } else if (form && !form.recap.hidden && !active.actions.disabled) {
+        form.review.click();
+        form.review.focus();
+      } else if (expanded && !active.content.disabled) {
+        expanded.click();
+        expanded.focus();
+      } else collapse();
+      return;
+    }
+    if (editing) {
+      if (event.ctrlKey && key === "Enter" && form && !event.shiftKey && !event.altKey && !event.metaKey) {
+        event.preventDefault();
+        form.primary.click();
+      }
+      return;
+    }
+    if (event.ctrlKey || event.altKey || event.metaKey || event.shiftKey) {
+      if (key === "Enter" || key.startsWith("Arrow") && target.matches("input")) event.preventDefault();
+      return;
+    }
+    if (key === "ArrowLeft" || key === "ArrowRight") {
+      event.preventDefault();
+      step(key === "ArrowLeft" ? -1 : 1);
+      return;
+    }
+    // Buttons, including both approval decisions, require native activation.
+    if (!form || detail?.kind !== "question" || active.content.disabled) return;
+    const { choices, primary } = form;
+    const index = choices.findIndex(input => input === target);
+    if (/^[1-9]$/.test(key)) {
+      event.preventDefault();
+      const input = choices[Number(key) - 1];
+      if (input) {
+        input.focus();
+        input.click();
+      }
+    } else if (choices.length && (key === "ArrowUp" || key === "ArrowDown")) {
+      event.preventDefault();
+      const delta = key === "ArrowUp" ? -1 : 1;
+      const start = index < 0 && delta < 0 ? 0 : index;
+      choices[(start + delta + choices.length) % choices.length].focus();
+    } else if (key === "Enter" && !(target instanceof HTMLButtonElement)) {
+      event.preventDefault();
+      if (!detail.multiple && index >= 0 && !choices[index].checked) choices[index].click();
+      else primary.click();
+    }
   };
 
   function clearImages(card: Card) {
@@ -243,11 +343,11 @@ export function createInteractions(session: ThreadSession, viewer: MediaViewer, 
       pictures.append(viewer.row(ref, label, generated, ack));
     }
     if (!workflow && media.some(item => !videoMime(item.ref.mime))
-        && ack.capabilities.includes("workflows_view") && ack.capabilities.includes("media_export")) {
+        && ack.capabilities.includes("workflows") && supportsMethod(ack, "media_export")) {
       pictures.append(element("p", t("可打开群星进度核对来源。只有已核实的行星生成图可另存。",
         "Check the source in workflow progress. Only verified images generated by a planet can be saved.")));
     }
-    card.body.querySelector(".interaction-content")!.append(pictures);
+    card.content.append(pictures);
   }
 
   function progress(view: WorkflowSnapshot | undefined) {
@@ -286,7 +386,7 @@ export function createInteractions(session: ThreadSession, viewer: MediaViewer, 
     const { connection } = session;
     if (connection.status !== "connected") return t("连接已断开，待项只读。", "Disconnected. Pending items are read-only.");
     if (session.deleteBlocked) return t("正在核实会话删除结果，待项只读。", "Checking the deletion result. Pending items are read-only.");
-    if (!connection.negotiated.capabilities.includes("human_interactions")) return t("本次连接不支持审批与提问，待项只读。",
+    if (!connection.negotiated.capabilities.includes("core")) return t("本次连接不支持审批与提问，待项只读。",
       "This connection cannot answer questions or approve requests. Pending items are read-only.");
     return session.caughtUp ? "" : t("正在核实当前轮次，待项只读。", "Syncing the current turn. Pending items are read-only.");
   }
@@ -305,15 +405,231 @@ export function createInteractions(session: ThreadSession, viewer: MediaViewer, 
       && view.graph.nodes.some(n => n.node_id === gate.node_id && n.kind === "human_gate");
   }
 
+  function humanGate(card: Card) {
+    const { item, state } = card;
+    const gate = workflow?.state.in_flight && workflow.nodes.get(workflow.state.in_flight);
+    const human = gate && item.kind === "approval" && gate.interaction_id === item.id && gate.status === "waiting"
+      && gate.task_id === item.task_id && gate.run_id === run && workflow?.tree_id === state.tree
+      && workflow.workspace === session.workspace && workflow.instance_id === instance && !workflow.pending
+      && workflow.state.run_id === run && gate.admission_seq === session.root?.start_seq && item.task_id === state.tree
+      && workflow.graph.nodes.some(node => node.node_id === gate.node_id && node.kind === "human_gate");
+    return human && BigInt(workflow!.state_seq) >= BigInt(item.id) ? gate : undefined;
+  }
+
+  function showGate(card: Card, detail: InteractionDetail, gate?: WorkflowNodeState) {
+    const { connection, workspace } = session;
+    if (gate && card.gate?.id === gate.node_id) return;
+    card.gate?.body.remove();
+    delete card.gate;
+    if (!gate || connection.status !== "connected") return;
+    const ack = connection.negotiated;
+    const { tree_id, run_id, id: approval_id } = detail;
+    const gate_id = gate.node_id;
+    const body = element("div", "", "gate-review");
+    card.gate = { id: gate_id, body };
+    card.content.append(body);
+    if (session.supports("workflows")) {
+      for (const input of gate.inputs ?? []) {
+        const label = input.node_id + " · #" + input.attempt_no + " · " + input.output_port;
+        const open = element("button", t("预览产物与改动 · ", "Preview artifact and diff · ") + label, "quiet");
+        const section = element("div");
+        body.append(open, section);
+        const allowed = () => current(card) && card.detail === detail && !card.state.write && !readOnlyReason()
+          && connection === session.connection && card.gate?.body === body && humanGate(card)?.node_id === gate_id;
+        const load = (offset: number, entry_id?: string) => checkpointCall("workflow_gate_preview", {
+          ack, current: allowed, params: { workspace, tree_id, run_id, gate_id, approval_id, input, offset, entry_id },
+        });
+        open.onclick = async () => {
+          if (!allowed()) return;
+          if (section.childElementCount) {
+            section.hidden = !section.hidden;
+            open.setAttribute("aria-expanded", String(!section.hidden));
+            return;
+          }
+          open.disabled = true;
+          section.textContent = t("正在核实输入版本…", "Checking the input version…");
+          try {
+            const result = await load(0);
+            if (!allowed()) return;
+            section.replaceChildren();
+            open.setAttribute("aria-expanded", "true");
+            if (result.text !== undefined) section.append(element("pre", result.text, "gate-text"));
+            const diff = element("section");
+            section.append(diff);
+            checkpointDiff(diff, async (offset, entry) => (await load(offset, entry)).diff, allowed, result.diff);
+          } catch {
+            if (allowed()) section.textContent = t("无法预览该输入，请重新核实人工门。", "Cannot preview this input. Check the gate again.");
+          } finally {
+            open.disabled = false;
+          }
+        };
+      }
+    }
+    if (session.supports("workflows")) {
+      const label = element("label", t("返工意见（可选，仅拒绝时提交，最多 8 KiB）", "Revision feedback (optional, sent only on denial, up to 8 KiB)"));
+      const feedback = card.gate.feedback = element("textarea");
+      feedback.rows = 3;
+      feedback.maxLength = 8192;
+      label.append(feedback);
+      body.append(label);
+    }
+  }
+
+  function fields(card: Card, detail: InteractionDetail) {
+    const { content, actions } = card;
+    showPath(card, detail);
+    content.setAttribute("aria-label", detail.kind === "approval" ? t("审批", "Approval") : t("回答问题", "Answer question"));
+    if (detail.kind === "approval") {
+      content.append(element("p", detail.summary, "interaction-text"),
+        element("p", t("影响 · ", "Effects · ") + effects(detail.effects), "interaction-effects"),
+        element("p", t("允许本次将放行，拒绝将要求修改。", "Allow once to proceed or deny to request changes."), "interaction-gate"));
+      const review = inspector.reviewButton();
+      if (review) content.append(review);
+      const deny = element("button", t("拒绝", "Deny"), "danger-outline");
+      const allow = element("button", t("允许本次", "Allow once"), "success");
+      deny.onclick = () => void submit(card, detail, { decision: "deny" });
+      allow.onclick = () => void submit(card, detail, { decision: "allow" });
+      actions.append(deny, allow);
+      return;
+    }
+
+    const { state } = card;
+    const lineage = detail.lineage.map(entry => entry.task_id + "/" + entry.admission_seq).join(">");
+    const draft = state.draft?.lineage === lineage ? state.draft : undefined;
+    const options = detail.options ?? [];
+    const recap = element("div", "", "interaction-recap");
+    recap.hidden = true;
+    content.append(recap, element("p", detail.question, "interaction-text"));
+    const choices = options.map((text, index) => {
+      const { row, input } = choice(text, index, detail, draft?.selected.includes(index) ?? false);
+      content.append(row);
+      input.onclick = () => {
+        if (card !== active || card.detail !== detail || content.disabled) return;
+        save();
+        if (input.checked && /^(?:其[他它]|other\b).*(?:请(?:具体)?说明|请注明|\bspecify\b)/is.test(text.trim())) {
+          openManual(true);
+        } else if (!detail.multiple && !manual.value && form.value) {
+          const list = pages("question");
+          const following = list.slice(list.indexOf(card) + 1).find(item => !item.state.write && !item.form?.value);
+          if (following) select(following);
+        }
+      };
+      return input;
+    });
+    const manual = element("textarea");
+    manual.value = draft?.text ?? "";
+    manual.placeholder = t("输入回答…", "Type your answer…");
+    manual.setAttribute("aria-label", t("你的回答", "Your answer"));
+    manual.autocomplete = "off";
+    manual.spellcheck = false;
+    manual.rows = 1;
+    const editor = element("label", options.length ? t("手输将覆盖已选项", "Typed text overrides your selection") : "", "interaction-manual");
+    const toggle = element("button", t("手动回答", "Type answer"), "quiet");
+    toggle.hidden = !options.length;
+    editor.append(manual);
+    editor.hidden = !!options.length && !manual.value;
+    toggle.setAttribute("aria-expanded", String(!editor.hidden));
+    function openManual(open: boolean) {
+      editor.hidden = !open;
+      toggle.setAttribute("aria-expanded", String(open));
+      if (open) manual.focus();
+    }
+    toggle.onclick = () => openManual(editor.hidden);
+    const bytes = element("p", "", "interaction-bytes");
+    bytes.setAttribute("role", "status");
+    content.append(editor, bytes);
+    const review = element("button", "", "quiet");
+    const primary = element("button", "", "primary");
+    const form: QuestionForm = { value: "", choices, review, recap, primary };
+    card.form = form;
+    review.onclick = () => {
+      recap.hidden = !recap.hidden;
+      updateActions(card, form);
+      card.body.scrollTop = 0;
+    };
+    primary.onclick = () => {
+      if (card !== active || card.detail !== detail || actions.disabled) return;
+      const list = editable();
+      const following = list[list.indexOf(card) + 1];
+      if (following) select(following);
+      else void reply(list);
+    };
+    actions.append(toggle, review, primary);
+
+    function save() {
+      const selected = choices.flatMap((option, index) => option.checked ? [index] : []);
+      if (manual.value || selected.length) state.draft = { text: manual.value, selected, lineage };
+      else delete state.draft;
+      toggle.disabled = !!manual.value;
+      // Only the ordered original strings (or the manual override) go to Core.
+      const value = manual.value || selected.map(i => options[i]).join("; ");
+      const size = new TextEncoder().encode(value).byteLength;
+      const invalid = /[\uD800-\uDFFF]/u.test(value);
+      form.value = !invalid && size <= 8192 ? value : "";
+      bytes.hidden = !invalid && size <= 8192 && (!manual.value || size < 6000);
+      bytes.classList.toggle("invalid", invalid || size > 8192);
+      bytes.textContent = invalid ? t("答案须为有效的 UTF-8 文本", "Use valid UTF-8 text")
+        : size.toLocaleString(locale) + " / " + (8192).toLocaleString(locale) + t(" 字节", " bytes");
+      card.status.textContent = "";
+      updateActions(card, form);
+    }
+    manual.oninput = () => {
+      if (card === active && card.detail === detail && !content.disabled) save();
+    };
+    save();
+  }
+
+  function editable() {
+    return pages("question").filter(card => !card.state.write);
+  }
+
+  function updateActions(card: Card, form: QuestionForm) {
+    const { review, recap, primary } = form;
+    const list = editable();
+    const total = list.length;
+    const answered = list.filter(item => item.form?.value).length;
+    review.hidden = total < 2;
+    if (review.hidden) recap.hidden = true;
+    review.setAttribute("aria-expanded", String(!recap.hidden));
+    review.textContent = t("已答 ", "Answered ") + answered + " / " + total;
+    if (!recap.hidden) {
+      // Keep focused buttons in place when another question arrives.
+      list.forEach((item, index) => {
+        const answer = item.form?.value || t("未答", "Unanswered");
+        const prompt = item.detail?.kind === "question" ? item.detail.question : "#" + item.item.id;
+        if (!recap.children[index]) recap.append(element("button", "", "quiet"));
+        const button = recap.children[index] as HTMLButtonElement;
+        button.replaceChildren(element("span", (index + 1) + ". " + prompt), element("strong", answer));
+        button.onclick = () => select(item);
+      });
+      while (recap.childElementCount > total) recap.lastElementChild!.remove();
+    }
+    const last = list.at(-1) === card;
+    primary.textContent = !last ? t("下一题", "Next")
+      : total === 1 ? t("回复", "Reply") : t("回复 " + total + " 题", "Reply to " + total);
+    // On the final page an incomplete batch locates the first missing answer.
+    primary.disabled = total === 1 && !form.value || last && !!batch;
+  }
+
   function expire(card: Card) {
     card.state.retired = true;
     delete card.state.draft;
+    // Losing an unsent target invalidates the remaining batch immediately.
+    if (!card.state.write) batch?.delete(card);
+    if (active === card) {
+      const list = pages(card.item.kind);
+      const index = list.indexOf(card);
+      active = list[index + 1] ?? list[index - 1];
+      if (card.row.contains(document.activeElement)) panel.focus({ preventScroll: true });
+      // Finishing the question queue must never expose an approval by advancing.
+      if (!active && card.item.kind === "question" && pages("approval").length) {
+        if (panel.contains(document.activeElement)) collapse();
+        else foldedRun = run;
+      }
+      blockClicksUntil = performance.now() + 240;
+    }
     cards.delete(card.key);
     clearImages(card);
-    if (card.row.contains(document.activeElement)) {
-      const next = card.row.nextElementSibling ?? card.row.previousElementSibling;
-      (next?.querySelector<HTMLButtonElement>(":scope > button") ?? output).focus({ preventScroll: true });
-    }
     card.row.remove();
   }
 
@@ -341,23 +657,85 @@ export function createInteractions(session: ThreadSession, viewer: MediaViewer, 
     receipts.append(note);
   }
 
-  async function submit(card: Card, detail: InteractionDetail, response: Answer) {
-    const { workspace, connection } = session;
-    const { state } = card;
-    if (panel.hidden || !panel.getClientRects().length || card.body.hidden || card.detail !== detail || !current(card) || readOnlyReason()
-      || connection !== connectionAtLoad || connection.status !== "connected" || state.write) return;
+  function visible(card: Card) {
+    return active === card && !panel.hidden && !card.row.hidden && card.row.getClientRects().length > 0;
+  }
+
+  function writable(card: Card, detail: InteractionDetail) {
+    const { connection, workspace } = session;
+    if (card.detail !== detail || !current(card) || readOnlyReason() || card.state.write
+      || connection !== connectionAtLoad || connection.status !== "connected") return false;
     if (!valid(card, detail) || (detail.kind === "approval" && !gateMedia(detail, workspace, connection.negotiated, workflow))) {
       invalidate(card, t("任务路径或准入序号已变化，请重新核实。", "The task path or admission has changed. Check again."));
-      return;
+      return false;
+    }
+    return true;
+  }
+
+  async function reply(list: Card[]) {
+    if (batch || !active || !visible(active) || active !== list.at(-1) || readOnlyReason()) return;
+    const targets: { card: Card; detail: Question; answer: string }[] = [];
+    for (const card of list) {
+      const { detail, form } = card;
+      if (detail?.kind !== "question" || !form?.value || !writable(card, detail)) {
+        select(card);
+        if (card.form) card.status.textContent = t("请先填写有效的回答。", "Enter a valid answer first.");
+        return;
+      }
+      targets.push({ card, detail, answer: form.value });
+    }
+    // Freeze the exact cards and answers. A normal consumption event can
+    // remove a successful card before its response reaches the bridge.
+    const locked = batch = new Set(list);
+    panel.focus({ preventScroll: true });
+    render();
+    try {
+      for (const { card, detail, answer } of targets) {
+        if (batch !== locked || locked.size !== targets.length) break;
+        if (!await submit(card, detail, { answer })) {
+          if (batch === locked && active === list.at(-1) && panel.contains(document.activeElement) && current(card)) select(card);
+          break;
+        }
+      }
+    } finally {
+      if (batch === locked) {
+        batch = undefined;
+        render();
+      }
+    }
+  }
+
+  async function submit(card: Card, detail: InteractionDetail, response: Answer) {
+    const { connection, workspace } = session;
+    const { state } = card;
+    if (connection.status !== "connected" || !writable(card, detail)) return false;
+    if ("decision" in response) {
+      if (detail.kind !== "approval" || !visible(card)) return false;
+      panel.focus({ preventScroll: true });
+    } else if (detail.kind !== "question" || !batch?.has(card) || !response.answer || response.answer !== card.form?.value) {
+      return false;
     }
     const { tree_id, task_id, id } = detail;
+    const gate = humanGate(card);
+    const feedback = "decision" in response && response.decision === "deny" ? card.gate?.feedback?.value.trim() : undefined;
+    if (feedback && (!gate || new TextEncoder().encode(feedback).byteLength > 8192 || /[\uD800-\uDFFF]/u.test(feedback))) {
+      card.status.textContent = t("请核实人工门，返工意见须为有效文字且不超过 8 KiB。", "Check the gate and enter valid feedback up to 8 KiB.");
+      return false;
+    }
     state.write = "sending";
-    card.toggle.focus({ preventScroll: true });
     refresh(card);
     let failure: string | undefined;
     try {
       if ("decision" in response) {
-        await answer_approval({ params: { tree_id, task_id, approval_id: id, decision: response.decision } });
+        if (gate && session.supports("workflows")) {
+          await checkpointCall("workflow_gate_answer", {
+            ack: connection.negotiated, current: () => current(card) && connection === session.connection && humanGate(card)?.node_id === gate.node_id,
+            params: { workspace, tree_id, run_id: detail.run_id, gate_id: gate.node_id, approval_id: id,
+              decision: response.decision, ...(feedback && { feedback }) },
+          });
+        } else {
+          await answer_approval({ params: { tree_id, task_id, approval_id: id, decision: response.decision } });
+        }
       } else {
         await answer_question({ params: { tree_id, task_id, question_id: id, answer: response.answer } });
         delete state.draft;
@@ -377,19 +755,26 @@ export function createInteractions(session: ThreadSession, viewer: MediaViewer, 
     // An answer can settle after a disconnect or A → B → A. Only the
     // original item owns it, even if the original DOM is gone.
     const target = cards.get(card.key);
-    if (target?.state !== state) return;
-    if (state.retired) expire(target);
-    else if (state.write) discardDetails(target);
-    else if (failure) target.status.textContent = failure;
-    render();
+    if (target?.state === state) {
+      if (state.retired) expire(target);
+      else if (state.write) discardDetails(target);
+      else if (failure) target.status.textContent = failure;
+      render();
+    }
+    return state.write === "sent";
   }
 
   function discardDetails(card: Card) {
     delete card.query;
     delete card.detail;
+    delete card.form;
+    delete card.gate;
     clearImages(card);
-    if (card.body.contains(document.activeElement)) card.toggle.focus({ preventScroll: true });
-    card.body.querySelector("fieldset")?.remove();
+    if (card.row.contains(document.activeElement)) panel.focus({ preventScroll: true });
+    card.path.hidden = true;
+    card.path.replaceChildren();
+    card.content.replaceChildren();
+    card.actions.replaceChildren();
     card.status.textContent = "";
   }
 
@@ -401,13 +786,13 @@ export function createInteractions(session: ThreadSession, viewer: MediaViewer, 
 
   async function load(card: Card) {
     const { state } = card;
-    if (card.detail || card.body.hidden || state.reading || state.write === "sending" || state.write === "sent"
+    if (card.detail || state.reading || state.write === "sending" || state.write === "sent"
       || !current(card) || readOnlyReason()) return;
     const connection = session.connection;
     const request = card.query = {};
     state.reading = true;
     delete card.error;
-    if (document.activeElement === card.retry) card.toggle.focus({ preventScroll: true });
+    if (document.activeElement === card.retry) panel.focus({ preventScroll: true });
     refresh(card);
     const fresh = () => card.query === request && connection === session.connection && current(card) && !readOnlyReason();
     const { task_id, kind, id } = card.item;
@@ -424,14 +809,8 @@ export function createInteractions(session: ThreadSession, viewer: MediaViewer, 
       delete card.query;
       card.detail = detail;
       card.status.textContent = "";
-      const form = fields(detail, response => void submit(card, detail, response), state);
-      if (detail.kind === "approval") {
-        const review = inspector.reviewButton();
-        if (review) form.querySelector(".interaction-content")!.append(review);
-      }
-      card.body.prepend(form);
+      fields(card, detail);
       syncImages(card);
-      refresh(card);
     } catch (error) {
       if (!fresh()) return;
       const code = (error as BridgeError)?.code;
@@ -446,23 +825,7 @@ export function createInteractions(session: ThreadSession, viewer: MediaViewer, 
       delete state.reading;
       // A refreshed view may have waited for this old read to settle.
       const target = cards.get(card.key);
-      if (target?.state === state) refresh(target);
-    }
-  }
-
-  function expand(card: Card) {
-    if (!current(card)) return;
-    foldedRun = undefined;
-    visibility();
-    const collapsed = card.state.collapsed;
-    card.state.collapsed = false;
-    refresh(card);
-    if (collapsed) reveal(card.body, "message");
-    card.toggle.focus({ preventScroll: true });
-    const header = panel.querySelector("header")!.getBoundingClientRect();
-    const row = card.row.getBoundingClientRect();
-    if (row.top < header.bottom || row.bottom > panel.getBoundingClientRect().bottom) {
-      panel.scrollTop += row.top - header.bottom;
+      if (target?.state === state) render();
     }
   }
 
@@ -473,93 +836,80 @@ export function createInteractions(session: ThreadSession, viewer: MediaViewer, 
       && item.task_id === view.tree_id && item.id === id);
     if (!card || !current(card) || readOnlyReason()) return;
     return () => {
-      if (workflow !== view || readOnlyReason()) return;
+      if (workflow !== view || !current(card) || readOnlyReason()) return;
       gateOrigin = document.querySelector<HTMLElement>("#workflow-gate button")!;
-      expand(card);
+      foldedRun = undefined;
+      select(card);
     };
   }
 
   function add(item: Pending, key: string, state: ItemState) {
     const row = element("li");
-    const toggle = element("button");
-    const title = element("strong");
-    const badge = element("span", "", "interaction-badge");
     const body = element("div", "", "interaction-body");
+    const path = element("div", "", "interaction-path");
+    const content = element("fieldset", "", "interaction-content");
+    const actions = element("fieldset", "", "interaction-actions");
     const status = element("p");
     const retry = element("button", t("重新核实", "Check again"));
     const pictures = element("div");
-    const card: Card = { item, key, state, row, toggle, title, badge, body, status, retry, pictures };
+    const card: Card = { item, key, state, row, body, path, content, actions, status, retry, pictures };
     row.className = item.kind;
-    body.id = "interaction-" + item.id;
-    toggle.setAttribute("aria-controls", body.id);
-    badge.setAttribute("role", "status");
+    path.id = "interaction-path-" + item.id;
+    path.hidden = true;
     status.setAttribute("role", "status");
     retry.hidden = true;
     retry.onclick = () => void load(card);
-    const root = item.task_id === session.selectedTree;
-    const task = root ? t("根任务", "Root task") : t("子任务", "Subtask");
-    toggle.title = task + " " + item.task_id;
-    toggle.append(title, element("span", task + (root ? "" : " " + item.task_id.slice(0, 8)) + " · #" + item.id), badge);
-    toggle.onclick = () => {
-      if (!current(card)) return;
-      if (state.collapsed) return expand(card);
-      state.collapsed = true;
-      toggle.focus({ preventScroll: true });
-      refresh(card);
-      viewer.update();
-    };
-    row.onkeydown = event => {
-      if (event.key !== "Escape" || event.defaultPrevented || event.isComposing || event.keyCode === 229 || state.collapsed) return;
-      event.preventDefault();
-      const fold = (event.target as Element).closest("details[open]");
-      if (fold) {
-        fold.removeAttribute("open");
-        fold.querySelector("summary")!.focus({ preventScroll: true });
-      } else toggle.click();
-    };
-    body.append(status, retry);
-    row.append(toggle, body);
+    body.append(status, retry, path, content);
+    row.append(body, actions);
     items.append(row);
     cards.set(key, card);
     return card;
   }
 
   function refresh(card: Card) {
-    const { state, item, toggle, body, title, badge } = card;
-    const gate = workflow?.state.in_flight && workflow.nodes.get(workflow.state.in_flight);
-    const human = gate && item.kind === "approval" && gate.interaction_id === item.id && gate.status === "waiting"
-      && gate.task_id === item.task_id && gate.run_id === run && workflow?.tree_id === state.tree
-      && workflow.workspace === session.workspace && workflow.instance_id === instance && !workflow.pending
-      && workflow.state.run_id === run && gate.admission_seq === session.root?.start_seq && item.task_id === state.tree
-      && workflow.graph.nodes.some(node => node.node_id === gate.node_id && node.kind === "human_gate");
-    const kind = item.kind === "question" ? t("提问", "Question")
-      : human ? t("人工门", "Human gate") : t("审批", "Approval");
-    if (title.textContent !== kind) title.textContent = kind;
-    toggle.setAttribute("aria-expanded", String(!state.collapsed));
-    body.hidden = !!state.collapsed;
-    const group = body.querySelector("fieldset");
-    if (group) {
-      group.disabled = !!readOnly || !!state.write;
-      if (item.kind === "approval") group.querySelector<HTMLElement>(".interaction-gate")!.hidden = !human;
-    }
+    const { state, item, detail, row, content, actions } = card;
+    row.hidden = active !== card;
+    content.hidden = actions.hidden = !detail;
+    content.disabled = actions.disabled = !!readOnly || !!state.write || !!batch?.has(card);
     const unknown = state.write === "unknown";
-    const retry = !readOnly && !card.query && (unknown || !!card.error);
-    card.retry.hidden = !retry;
-    const label = readOnly ? t("只读", "Read-only")
-      : card.query ? t("读取中", "Loading")
-      : state.write === "sending" ? t("提交中", "Submitting")
-      : state.write === "sent" ? t("已提交", "Submitted")
-      : unknown ? t("结果未知", "Unknown")
-      : card.error ? t("需核实", "Check required")
-      : item.kind === "question" ? t("待回答", "Awaiting answer") : t("待审批", "Awaiting approval");
-    if (badge.textContent !== label) badge.textContent = label;
-    if (!group || state.write) {
+    card.retry.hidden = !!readOnly || !!card.query || !unknown && !card.error;
+    if (!detail || state.write) {
       const message = readOnly || card.query || state.write === "sending" ? ""
         : state.write === "sent" ? t("等待 Core 更新。", "Waiting for Core to update the conversation.")
         : card.error || (unknown ? t("请先核实此待项，切勿重复提交。", "Check this item. Do not resubmit.") : "");
       if (card.status.textContent !== message) card.status.textContent = message;
     }
-    if (!readOnly && !state.write && !state.reading && !group && !card.error && !state.collapsed) void load(card);
+    if (!readOnly && !state.write && !state.reading && !detail && !card.error) {
+      void load(card);
+      return;
+    }
+    if (row.hidden) return;
+    const gate = humanGate(card);
+    const human = !!gate;
+    if (detail?.kind === "approval") showGate(card, detail, gate);
+    const kind = item.kind === "approval" ? human ? t("人工门", "Human gate") : t("审批", "Approval")
+      : detail?.kind !== "question" || !detail.options?.length ? t("提问", "Question")
+      : detail.multiple ? t("多选", "Multiple") : t("单选", "Single");
+    if (title.textContent !== kind) title.textContent = kind;
+    const root = item.task_id === session.selectedTree;
+    const task = root ? t("根任务", "Root task") : t("子任务", "Subtask");
+    source.textContent = task + (root ? "" : " " + item.task_id.slice(0, 8)) + " #" + item.id;
+    summary.title = task + " " + item.task_id + " #" + item.id;
+    panel.classList.toggle("approval", item.kind === "approval");
+    more.hidden = !detail;
+    more.setAttribute("aria-expanded", String(!card.path.hidden));
+    more.setAttribute("aria-controls", card.path.id);
+    if (detail?.kind === "approval") content.querySelector<HTMLElement>(".interaction-gate")!.hidden = !human;
+    if (card.form && !state.write) updateActions(card, card.form);
+    const label = readOnly ? t("只读", "Read-only")
+      : card.query ? t("读取中", "Loading")
+      : state.write === "sending" || batch?.has(card) && !state.write ? t("提交中", "Submitting")
+      : state.write === "sent" ? t("已提交", "Submitted")
+      : unknown ? t("结果未知", "Unknown")
+      : card.error ? t("需核实", "Check required")
+      : "";
+    badge.hidden = !label;
+    if (badge.textContent !== label) badge.textContent = label;
   }
 
   function render() {
@@ -571,40 +921,48 @@ export function createInteractions(session: ThreadSession, viewer: MediaViewer, 
       && view.tree_id === session.selectedTree && view.instance_id === instance && view.pending.run_id === run) {
       for (const card of cards.values()) expire(card);
     }
-    let approvals = 0;
-    for (const card of cards.values()) {
-      if (card.item.kind === "approval") approvals++;
-      refresh(card);
-    }
+    const asks = pages("question");
+    const gates = pages("approval");
     const total = cards.size;
-    const questions = total - approvals;
-    const breakdown = [
-      approvals && (approvals + t(" 项审批", approvals === 1 ? " approval" : " approvals")),
-      questions && (questions + t(" 个问题", questions === 1 ? " question" : " questions")),
-    ].filter(Boolean).join(t("、", ", "));
-    const label = t(`待处理 ${total} 项`, `${total} pending`);
-    trigger.title = breakdown;
-    if (!total && (document.activeElement === trigger || panel.contains(document.activeElement))) output.focus({ preventScroll: true });
-    banner.hidden = !total;
-    if (!total) {
-      gateOrigin = undefined;
-      if (session.root || !session.selectedTree) foldedRun = undefined;
+    active ??= asks[0] ?? gates[0];
+    if (active) {
+      const list = active.item.kind === "question" ? asks : gates;
+      const index = list.indexOf(active);
+      categories.hidden = !asks.length || !gates.length;
+      questions.textContent = t("提问 ", "Questions ") + asks.length;
+      approvals.textContent = t("审批 ", "Approvals ") + gates.length;
+      questions.setAttribute("aria-pressed", String(list === asks));
+      approvals.setAttribute("aria-pressed", String(list === gates));
+      pager.hidden = list.length < 2;
+      const page = (index + 1) + " / " + list.length;
+      if (position.textContent !== page) position.textContent = page;
+      previous.disabled = index === 0;
+      next.disabled = index === list.length - 1;
     }
+    for (const card of cards.values()) refresh(card);
+    const label = [
+      gates.length && t("审批 ", "Approvals ") + gates.length,
+      asks.length && t("提问 ", "Questions ") + asks.length,
+    ].filter(Boolean).join(" · ");
+    if (!total && (document.activeElement === trigger || panel.contains(document.activeElement))) {
+      (gateOrigin?.getClientRects().length ? gateOrigin : output).focus({ preventScroll: true });
+    }
+    banner.hidden = !total;
+    if (!total) gateOrigin = undefined;
     visibility();
     if (count.textContent !== label) count.textContent = label;
-    summary.textContent = t("当前轮 · ", "Current turn · ") + breakdown;
-    summary.title = run ?? "";
     hint.hidden = !readOnly;
     hint.textContent = readOnly;
   }
 
-  function update(liveRequest = false) {
+  function update() {
     const { root, connection } = session;
     const nextInstance = connection.status === "connected" ? connection.negotiated.instance_id : instance;
     const reason = readOnlyReason();
     const reset = generation !== session.generation || workspaceAtLoad !== session.workspace
       || instance !== nextInstance || run !== root?.run_id;
     if (!reset && connectionAtLoad === connection && readOnly === reason && pending === root?.pending) return;
+    if (reset || connectionAtLoad !== connection || reason) batch = undefined;
     if (reset) {
       if (instance !== nextInstance || workspaceAtLoad !== session.workspace || root && foldedRun !== root.run_id) foldedRun = undefined;
       if (instance !== nextInstance) states.clear();
@@ -614,6 +972,10 @@ export function createInteractions(session: ThreadSession, viewer: MediaViewer, 
       instance = nextInstance;
       run = root?.run_id;
       pending = undefined;
+      // The projection can be temporarily absent between two snapshots.
+      if (active) selectedKey = active.key;
+      active = undefined;
+      gateOrigin = undefined;
       cards.clear();
       learned.clear();
       items.replaceChildren();
@@ -634,7 +996,7 @@ export function createInteractions(session: ThreadSession, viewer: MediaViewer, 
         states.set(key, state);
         if (!cards.has(key) && !state.retired) {
           const card = add(item, key, state);
-          if (liveRequest && !reset && !reason) reveal(card.row, "message");
+          if (reset && key === selectedKey) active = card;
         }
       }
       for (const [key, card] of cards) if (!keys.has(key)) expire(card);

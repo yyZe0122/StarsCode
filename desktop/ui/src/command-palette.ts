@@ -1,3 +1,4 @@
+import { supportsMethod } from "./protocol-helpers";
 import { palettes } from "./appearance";
 import type { createComposer } from "./composer";
 import type { createControlCenter } from "./control-center";
@@ -16,10 +17,17 @@ type Go = {
   openWorkspace(path: string): void;
   openTree(id: string): void;
   newConversation(): void;
-  openProject(): void;
+  focusDraft(): void;
+  openProject(event: Event): void;
+  enterProjectPath(): void;
   currentProject(): void;
+  overview(): void;
+  tasks(): void;
+  failed(): void;
+  changes(): void;
+  workflow(): void;
 };
-type Command = { label: string; detail: string; run: () => void; keywords?: string };
+type Command = { label: string; detail: string; run: (event: Event) => void; keywords?: string };
 
 function score(command: Command, query: string) {
   const text = [command.label, command.detail, command.keywords].join(" ").toLowerCase();
@@ -39,7 +47,8 @@ export function createCommandPalette(session: ThreadSession, desk: ReturnType<ty
   settings: ReturnType<typeof createControlCenter>, composer: ReturnType<typeof createComposer>, output: RootOutput,
   status: ReturnType<typeof createWorkspaceStatus>, go: Go) {
   const title = t("命令面板", "Command palette");
-  const trigger = iconButton(document.querySelector<HTMLButtonElement>("#command-trigger")!, "search", title + " (Ctrl+K / ⌘K)");
+  const trigger = iconButton(document.querySelector<HTMLButtonElement>("#command-trigger")!, "search", t("搜索命令", "Search commands") + " (Ctrl+K / ⌘K)");
+  trigger.append(t("搜索", "Search"), element("kbd", "Ctrl+K"));
   const overlay = element("div");
   overlay.id = "command-palette";
   overlay.popover = "manual";
@@ -75,47 +84,76 @@ export function createCommandPalette(session: ThreadSession, desk: ReturnType<ty
   let matches: Command[] = [];
   let selected = -1;
   const visible = () => overlay.matches(":popover-open");
+  const subtasks = document.querySelector<HTMLButtonElement>("#subtask-summary")!;
+  const guidance = document.querySelector<HTMLButtonElement>("#guidance-trigger")!;
+  const draft = document.querySelector<HTMLTextAreaElement>("#draft")!;
 
   function commands(query: string) {
     const options: Command[] = [];
     const direct: Command[] = [];
     const { connection, workspace, generation, selectedTree } = session;
     const connected = connection.status === "connected";
-    function work(run: () => void) {
-      return () => settings.toWorkbench(() => {
-        if (generation === session.generation && connection === session.connection && !document.querySelector("dialog:modal")) run();
+    function work(run: (event: Event) => void) {
+      return (event: Event) => settings.toWorkbench(() => {
+        if (generation === session.generation && connection === session.connection && !document.querySelector("dialog:modal")) run(event);
       });
     }
-    function chat(run: () => void) {
-      return work(() => { desk.agent(); run(); });
+    function chat(run: (event: Event) => void) {
+      return work(event => { desk.agent(); run(event); });
+    }
+    function shortcut(label: string, detail: string, available: () => boolean, run: () => void) {
+      if (available()) options.push({ label, detail, run: work(() => {
+        if (!available()) return;
+        desk.show(desk.workflow ? "workflow" : "agent", true);
+        document.querySelectorAll<HTMLElement>(".status-panel:popover-open").forEach(panel => panel.hidePopover());
+        run();
+      }) });
     }
     // A separate modal owns its draft or confirmation. Never dismiss it
     // indirectly, or invoke an action behind a disabled Settings directory.
     if (!document.querySelector("dialog:modal:not(#settings-panel)") && settings.canNavigate()) {
       if (connected) {
-        options.push({ label: t("打开项目", "Open project"), detail: t("选择目录或输入路径", "Choose a folder or enter a path"), run: chat(go.openProject) });
+        options.push({ label: t("打开项目", "Open project"), detail: t("选择项目文件夹", "Choose a project folder"), run: work(go.openProject) });
+        options.push({ label: t("手动输入项目路径", "Enter project path manually"), detail: t("打开路径输入框", "Open path input"), run: work(go.enterProjectPath) });
         if (workspace) {
           const project = t("项目", "Project");
           options.push({ label: t("新对话", "New conversation"), detail: projectName(workspace), run: chat(go.newConversation) });
-          options.push({ label: t("项目与会话状态", "Workspace and session status"), detail: project,
-            run: chat(() => document.getElementById("status-card")!.showPopover()) });
+          if (session.allows("workflow_start") && !session.worktreeCleaned) options.push({
+            label: t("新建自动化任务", "New automation"), detail: t("群星 · 执行台", "Stars · Console"), run: work(desk.newTask),
+          });
+          shortcut(t("打开项目与会话概览", "Open project and session overview"), project, () => !!session.workspace, go.overview);
+          const tree = () => !!session.root && connection.negotiated.capabilities.includes("core");
+          shortcut(t("打开任务树", "Open task tree"), "Agent", tree, go.tasks);
+          shortcut(t("查看项目改动", "Review project changes"), "Git Diff", () => supportsMethod(connection.negotiated, "workspace_diff"), go.changes);
+          shortcut(t("群星进度", "Workflow progress"), t("群星进度", "Workflow progress"),
+            () => session.workflowTree && !!selectedTree && !session.isRemoved(selectedTree) && connection.negotiated.capabilities.includes("workflows"), go.workflow);
+          shortcut(t("定位首个失败任务", "Go to first failed task"), t("任务树", "Task tree"),
+            () => tree() && !subtasks.hidden && subtasks.classList.contains("has-failures"), go.failed);
+          shortcut(t("打开运行中引导队列", "Open guidance queue"), "Agent",
+            () => !!session.root && session.steeringGranted && !guidance.hidden && !guidance.disabled,
+            () => guidance.click());
+          shortcut(t("聚焦聊天输入框", "Focus chat input"), "Agent",
+            () => !desk.workflow && !draft.disabled && !draft.readOnly, go.focusDraft);
           if (!document.getElementById("open-editor")!.hidden) options.push({
-            label: t("在外部编辑器中打开", "Open in external editor"), detail: project, run: chat(status.openEditor),
+            label: t("在外部编辑器中打开", "Open in external editor"), detail: project, run: work(status.openEditor),
           });
           if (composer.canChooseModel()) options.push({
             label: t("切换模型 / 推理强度", "Switch model / reasoning effort"), detail: "Agent", run: chat(composer.chooseModel),
           });
           if (/^[0-9a-f]{32}$/.test(query)) {
-            direct.push({ label: t("按树 ID 打开会话", "Open conversation by tree ID"), detail: query, run: chat(() => go.openTree(query)) });
+            direct.push({ label: t("按树 ID 打开会话", "Open conversation by tree ID"), detail: query, run: work(() => go.openTree(query)) });
             if (output.canReadTurn) direct.push({ label: t("按轮次 ID 阅读（当前会话）", "Read turn ID in this conversation"),
-              detail: query, run: chat(() => output.readTurn(query)) });
+              detail: query, run: work(() => output.readTurn(query)) });
           }
         }
       }
-      for (const [id, label] of [["agent", "Agent"], ["workflow", t("群星", "Workflows")],
-        ["profile", t("恒星与行星", "Stars and planets")], ["usage", t("用量与配额", "Usage & Quotas")]] as const) {
+      for (const [id, label] of [["agent", "Agent"], ["workflow", t("群星 · 执行台", "Stars · Console")],
+        ["usage", t("用量与配额", "Usage & Quotas")]] as const) {
         options.push({ label, detail: t("工作台", "Workbench"), run: work(() => desk.show(id)) });
       }
+      if (session.supports("profiles")) options.push({ label: t("星球角色", "Roles"), detail: t("群星", "Stars"), run: work(() => desk.manageProfiles()) });
+      if (session.supports("workflows")) options.push({ label: t("星链工作流", "Chains"), detail: t("群星", "Stars"), run: work(() => desk.select("chains")) });
+      options.push({ label: t("角色用量", "Role usage"), detail: t("用量与配额", "Usage & Quotas"), run: work(desk.roleUsage) });
       options.push({ label: t("设置", "Settings"), detail: "", run: () => document.getElementById("open-settings")!.click() });
       const aliases: Record<string, string> = {
         "settings-appearance": t("常规 · 语言与字体", "General · Language and fonts"),
@@ -130,16 +168,20 @@ export function createCommandPalette(session: ThreadSession, desk: ReturnType<ty
         const paths = new Set([workspace, ...Array.from(session.projects?.items.values() ?? [], item => item.workspace)]);
         for (const path of paths) if (path) options.push({
           label: projectName(path), detail: t("项目 · ", "Project · ") + path,
-          run: chat(() => path === session.workspace ? go.currentProject() : go.openWorkspace(path)),
+          run: work(() => path === session.workspace ? go.currentProject() : go.openWorkspace(path)),
         });
         for (const [id, row] of session.sessions?.items ?? []) options.push({
-          label: "title" in row ? row.title : shortId(id), detail: t("会话 · ", "Chat · ") + id, run: chat(() => go.openTree(id)),
+          label: "title" in row ? row.title : shortId(id), detail: (row.tree_kind === "workflow" ? t("群星 · ", "Stars · ") : "Agent · ") + id, run: work(() => go.openTree(id)),
         });
         if (selectedTree && output.canReadTurn) for (const turn of loadedTurns(session, false)) {
-          options.push({ label: t("阅读轮次 · ", "Read turn · ") + turn.detail, detail: turn.value, run: chat(() => output.readTurn(turn.value)) });
+          options.push({ label: t("阅读轮次 · ", "Read turn · ") + turn.detail, detail: turn.value, run: work(() => output.readTurn(turn.value)) });
         }
       }
     }
+    const compact = document.documentElement.dataset.density === "compact";
+    options.push({ label: t("切换紧凑显示密度", "Toggle compact density"),
+      detail: compact ? t("切换到标准", "Switch to comfortable") : t("切换到紧凑", "Switch to compact"),
+      run: () => settings.appearance(compact ? "comfortable" : "compact") });
     const theme = t("切换配色", "Switch theme");
     for (const id of Object.keys(palettes) as (keyof typeof palettes)[]) {
       const [, zh, en] = palettes[id];
@@ -178,11 +220,11 @@ export function createCommandPalette(session: ThreadSession, desk: ReturnType<ty
     restoreEditor = undefined;
   }
 
-  function run(index: number) {
+  function run(index: number, event: Event) {
     const command = matches[index];
     if (!command) return;
     dismiss();
-    command.run();
+    command.run(event);
   }
 
   function filter() {
@@ -197,7 +239,7 @@ export function createCommandPalette(session: ThreadSession, desk: ReturnType<ty
       option.setAttribute("aria-selected", "false");
       option.append(element("bdi", label), element("bdi", detail));
       option.onmousedown = event => event.preventDefault();
-      option.onclick = () => run(i);
+      option.onclick = event => run(i, event);
       return option;
     }));
     list.scrollTop = 0;
@@ -255,7 +297,7 @@ export function createCommandPalette(session: ThreadSession, desk: ReturnType<ty
       event.preventDefault();
       if (event.repeat) return;
       if (document.activeElement === close) dismiss();
-      else run(selected);
+      else run(selected, event);
     }
   }, true);
 }

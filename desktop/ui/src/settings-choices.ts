@@ -4,15 +4,79 @@ import { t } from "./i18n";
 import { readCatalog } from "./model-candidates";
 import { presets } from "./model-presets";
 import { element } from "./turn";
-import type { CatalogPage, ConfigGetParams, Negotiated, ProviderView } from "./types";
+import type { CatalogPage, ConfigGetParams, ConfigOperation, ConfigSlot, ConfigView, ModelFields, Negotiated, ProviderView } from "./types";
 
 export type SavedCatalog = ReturnType<typeof savedCatalog>;
 export type SavedSource = () => SavedCatalog | undefined;
 
+export const slotNames = {
+  main: t("主模型", "Main"), subagent: t("子任务", "Subtasks"), web: t("网页", "Web"),
+  compact: t("压缩", "Compression"), image: t("绘图", "Drawing"),
+} satisfies Record<ConfigSlot, string>;
+
+export function modelBindings(view: Pick<ConfigView, "main" | "models">, id: string) {
+  const bindings = new Map<string, ConfigSlot[]>();
+  for (const slot of Object.keys(slotNames) as ConfigSlot[]) {
+    const ref = slot === "main" ? view.main : view.models?.[slot];
+    if (!ref?.startsWith(id + "/")) continue;
+    const key = ref.slice(id.length + 1);
+    if (!bindings.has(key)) bindings.set(key, []);
+    bindings.get(key)!.push(slot);
+  }
+  return bindings;
+}
+
+export function firstModelNotice(bindings: ReturnType<typeof modelBindings>) {
+  const notice = element("div", "", "warning");
+  notice.append(element("p", t("首次添加将收紧透传范围，此实例将只接受目录中的模型。",
+    "Adding the first model ends unrestricted pass-through. This instance will accept only listed models.")));
+  if (bindings.size) notice.append(element("p", t("将一并保留以下绑定", "These assignments will also be kept")));
+  for (const [key, slots] of bindings) {
+    const line = element("p");
+    line.append(element("bdi", key), " · " + slots.map(slot => slotNames[slot]).join(" / "));
+    notice.append(line);
+  }
+  return notice;
+}
+
+export function addModels(provider_id: string, model_key: string, fields: ModelFields, keep?: ReturnType<typeof modelBindings>): ConfigOperation[] {
+  const ops: ConfigOperation[] = [{ op: "put_model", provider_id, model_key, fields }];
+  for (const key of keep?.keys() ?? []) {
+    if (key !== model_key) ops.push({ op: "put_model", provider_id, model_key: key, fields: {} });
+  }
+  return ops;
+}
+
+// The saved catalog is the union of declarations and bindings. A binding is
+// ambiguous only if both its segment and the provider-prefixed key are listed.
+export async function httpModelTable(catalog: SavedCatalog, provider_id: string, current: () => boolean) {
+  const page = await catalog.read();
+  const items = page.items.filter(item => item.provider_id === provider_id && item.driver === "native");
+  if (!items.length || !current()) throw new Error();
+  const manual = items[0].manual;
+  const keys = new Map<string, string>();
+  const bindings = modelBindings(page, provider_id);
+  const aliases = new Map<string, string>();
+  if (!manual) {
+    for (const item of items) if (item.model) keys.set(item.model.slice(provider_id.length + 1), item.name ?? "");
+    for (const model_key of bindings.keys()) {
+      const fallback = provider_id + "/" + model_key;
+      if (keys.get(model_key) || !keys.has(fallback)) continue;
+      const exact = await catalog.get({ provider_id, model_key });
+      if (!current()) throw new Error();
+      if (!exact.model) {
+        keys.delete(model_key);
+        aliases.set(model_key, fallback);
+      }
+    }
+  }
+  return { manual, keys, bindings, aliases };
+}
+
 // The catalog has opaque cursors but no revision. Only share a complete local
 // read within this editor, after checking its saved revision.
 export function savedCatalog(revision: string, connection: () => Negotiated | undefined) {
-  let page: CatalogPage | undefined;
+  let page: Promise<CatalogPage> | undefined;
   async function get(params: ConfigGetParams) {
     const owner = connection();
     if (!owner) throw new Error();
@@ -23,13 +87,15 @@ export function savedCatalog(revision: string, connection: () => Negotiated | un
   async function read() {
     const owner = connection();
     if (!owner) throw new Error();
-    if (!page) {
+    page ??= (async () => {
       const result = await readCatalog("saved", () => owner === connection());
       if (!result || owner !== connection()) throw new Error();
       await get({});
-      page = result;
-    }
-    return page;
+      return result;
+    })().catch(error => { page = undefined; throw error; });
+    const result = await page;
+    if (owner !== connection()) throw new Error();
+    return result;
   }
   const saved = new Map<Option, string[]>();
   async function load(name: Option, live: () => boolean) {

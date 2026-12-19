@@ -1,3 +1,4 @@
+import { supportsMethod } from "./protocol-helpers";
 import { t, locale } from "./i18n";
 import { failureSlot } from "./failure";
 import { model_metadata_refresh, official_cli_check } from "./bridge";
@@ -96,7 +97,7 @@ export function versionResult(report: OfficialCLICheckReport) {
     unknown: t("无法确认", "Unknown"), unsupported: t("不支持", "Unsupported"),
   };
   const hashes = {
-    match: t("匹配", "Match"), mismatch: t("不匹配", "Mismatch"),
+    match: t("原生程序校验通过", "Native executable verified"), mismatch: t("未通过校验", "Verification failed"),
     unsupported_platform: t("不支持当前平台", "Unsupported platform"), unknown: t("无法确认", "Unknown"), not_applicable: t("不适用", "Not applicable"),
   };
   const compatibilityText = {
@@ -125,7 +126,7 @@ export function versionResult(report: OfficialCLICheckReport) {
   }
   if (verified_version) row(t("登录状态", "Sign-in status"), t("未验证。本次仅检查程序，不访问账号。",
     "Unverified. This check only inspects the program and doesn’t access your account."));
-  row("SHA-256", hashes[local.sha256]);
+  row(t("程序校验", "Program verification"), hashes[local.sha256]);
   row(t("StarsCode 已验证", "Verified by StarsCode"), verified_version || t("无", "None"));
   row(t("兼容性", "Compatibility"), compatibilityText[compatibility]);
   const release = upstream.state === "available" ? upstream.version : releases[upstream.state];
@@ -254,9 +255,9 @@ function createPanel({ ack, current }: Options, target?: Target): Panel {
     }
   }
 
-  root.hidden = ack.major !== 1 || ack.minor !== 7 || !ack.capabilities.includes(method);
+  root.hidden = !supportsMethod(ack, method);
   root.append(heading);
-  if (target && ack.capabilities.includes("config_manage") && !target.expected_revision?.trim()) {
+  if (target && supportsMethod(ack, "config_apply") && !target.expected_revision?.trim()) {
     root.append(element("p", t("请刷新设置并重新选择已保存的实例。",
       "Refresh settings and select a saved instance again."), "setup-hint"));
   } else {

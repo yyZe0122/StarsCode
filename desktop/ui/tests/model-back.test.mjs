@@ -7,7 +7,8 @@ import { build } from "vite";
 
 async function source(name, extraExports = "") {
   const entry = fileURLToPath(new URL(`../src/${name}.ts`, import.meta.url));
-  const bundle = await build({ configFile: false, publicDir: false, envDir: false, logLevel: "silent",
+  const bundle = await build({ root: fileURLToPath(new URL("..", import.meta.url)),
+    configFile: false, publicDir: false, envDir: false, logLevel: "silent",
     plugins: extraExports ? [{ name: "test-entry", transform(code, id) {
       if (id === entry.replaceAll("\\", "/")) return code + "\n" + extraExports;
     } }] : [],
@@ -36,11 +37,18 @@ class Element extends EventTarget {
     contains: name => this.className.split(" ").includes(name),
     remove() {}, toggle() {},
   };
-  add(item) { this.append(item); }
+  add(item) {
+    this.append(item);
+    if (this.tag === "select" && this.length === 1) this.value = item.value;
+  }
   setCustomValidity() {}
   before(...items) { this.parentElement.append(...items); }
   after(...items) { this.parentElement.append(...items); }
-  setAttribute(key, value) { this.attributes.set(key, value); }
+  setAttribute(key, value) {
+    this.attributes.set(key, value);
+    if (key === "data-panel") this.dataset.panel = value;
+    this.notify?.(key);
+  }
   getAttribute(key) { return this.attributes.get(key); }
   hasAttribute(key) { return this.attributes.has(key); }
   removeAttribute(key) { this.attributes.delete(key); }
@@ -70,7 +78,7 @@ class Element extends EventTarget {
   showPopover() { this.open = true; this.onbeforetoggle({ newState: "open" }); }
   hidePopover() { this.open = false; this.onbeforetoggle({ newState: "closed" }); }
   showModal() { this.open = true; }
-  close() { this.open = false; }
+  close() { this.open = false; this.onclose?.(); }
   click() { if (!this.disabled) this.onclick({ detail: 1, isTrusted: true }); }
   focus() {
     document.activeElement = this;
@@ -81,12 +89,22 @@ class Element extends EventTarget {
   getClientRects() { return [{}]; }
 }
 function resetWindow() {
-  globalThis.document = Object.assign(new EventTarget(), { createElement: tag => new Element(tag),
+  globalThis.document = Object.assign(new EventTarget(), { createElement: tag => tag === "select" ? new HTMLSelectElement(tag) : new Element(tag),
     createElementNS: (_, tag) => new Element(tag) });
-  globalThis.window = Object.assign(new EventTarget(), { __STARSCODE_SYSTEM_LANGUAGE__: "zh" });
+  globalThis.window = Object.assign(new EventTarget(), { __STARSCODE_SYSTEM_LANGUAGE__: "zh", setTimeout, clearTimeout });
 }
 resetWindow();
 globalThis.HTMLElement = globalThis.Element = Element;
+globalThis.MutationObserver = class {
+  constructor(callback) { this.callback = callback; }
+  observe(target, { attributeFilter }) {
+    target.notify = attributeName => {
+      if (attributeFilter.includes(attributeName)) queueMicrotask(() => this.callback([{ target, attributeName, type: "attributes" }]));
+    };
+  }
+};
+globalThis.InputEvent = class extends Event {};
+globalThis.HTMLSelectElement = class extends Element {};
 globalThis.HTMLTextAreaElement = class extends Element {};
 globalThis.Option = class extends Element {
   constructor(label, value) { super("option"); this.textContent = label; this.value = value; }
@@ -95,7 +113,7 @@ globalThis.matchMedia = () => ({ matches: false, addEventListener() {} });
 const [{ createChoice }, { createModelChoice, registerModelCreator }, { workflowModelChoice }] =
   await Promise.all(["choice", "model-choice", "workflow-model-choice"].map(source));
 const tick = () => new Promise(resolve => setImmediate(resolve));
-const ack = { major: 1, minor: 7, capabilities: ["config_catalog", "config_manage", "turn_selection", "turn_effort"] };
+const ack = { major: 2, minor: 0, mode: "persistent", instance_id: "a".repeat(32), capabilities: ["core", "profiles", "inspection"] };
 const item = { provider_id: "a", driver: "native", model: "a/vendor/m", efforts: ["low", "high"] };
 const page = () => ({ view: "saved", basis: "saved", main: item.model, items: [item] });
 const current = () => true;
@@ -106,11 +124,14 @@ function escape(menu, options = {}) {
 }
 
 const markup = await readFile(new URL("../index.html", import.meta.url), "utf8");
-test("settings has only Close in the header and a single footer group with Back before Save", () => {
+test("settings has Back to chat and save status in the header, with model Back before Save in the footer", () => {
   const panel = markup.split('<dialog id="settings-panel"')[1].split("</dialog>")[0];
   const header = panel.match(/<header[^>]*>([\s\S]*?)<\/header>/)[1];
   assert.doesNotMatch(header, /settings-back/);
-  assert.match(header, /id="settings-close".*aria-label="关闭设置".*data-en-aria-label="Close settings"/);
+  assert.equal(header.match(/<button\b/g).length, 1);
+  assert.match(header, /id="settings-close"[^>]*data-en-title="Back to chat \(Esc\)"[\s\S]*<span data-en="Back to chat">返回对话<\/span>/);
+  assert.match(header, /id="settings-save-status" role="status" aria-live="polite"/);
+  assert.equal(panel.match(/class="model-actions"/g).length, 1);
   assert.match(panel, /<footer[^>]*id="settings-actions"[\s\S]*class="model-actions"[\s\S]*id="settings-back"[^>]*>返回<\/button>\s*<button id="settings-save"/);
 });
 
@@ -158,7 +179,7 @@ test("Back and Escape leave effort details first, including keyboard composition
 });
 
 test("manual workflow model entry returns without applying the draft", () => {
-  const field = workflowModelChoice({ ack: { capabilities: [] }, kind: "star", current, generation: () => 1,
+  const field = workflowModelChoice({ ack: { ...ack, capabilities: ["core", "workflows"] }, kind: "star", current, generation: () => 1,
     value: () => ({ model: item.model }), change: assert.fail, label: "节点模型" });
   field.menu.showPopover();
   field.menu.querySelector("input").value = "other/model";
@@ -191,6 +212,7 @@ test("nested create cancellation preserves the source, ignores late replies and 
 });
 
 const { createSettings } = await source("settings");
+const { createSettingsSaves } = await source("settings-autosave");
 function settingsWindow(state = "editable") {
   resetWindow();
   const nodes = new Map();
@@ -202,13 +224,22 @@ function settingsWindow(state = "editable") {
   }
   const get = id => nodes.get(id);
   const panel = get("settings-panel"), form = get("setup-form");
+  const main = new Element("main");
+  main.dataset.panel = "agent";
+  document.body = new Element("body");
+  document.body.append(main, panel);
   document.getElementById = get;
-  document.querySelector = selector => selector.startsWith("#") ? get(selector.slice(1)) : null;
+  document.querySelector = selector => {
+    const [id, child] = selector.split(" ");
+    const root = id === "main" ? main : id.startsWith("#") ? get(id.slice(1)) : null;
+    return child ? root?.querySelector(child) : root;
+  };
   document.documentElement = { dataset: {}, style: { setProperty() {}, removeProperty() {} } };
   for (const [id, node] of nodes) {
     if (node === panel) continue;
     const owner = id.startsWith("setup-") && node !== form ? form
-      : ["settings-manage", "settings-providers"].includes(id) ? get("settings-home")
+      : ["settings-manage", "settings-edit-bindings"].includes(id) ? get("settings-home")
+      : id === "provider-add" ? get("settings-directory")
       : ["about-apache", "about-runtime", "about-tabler"].includes(id) ? get("about-notices")
       : id.startsWith("about-") && id !== "about-page" ? get("about-page") : panel;
     if (["input", "select"].includes(node.tag)) {
@@ -217,11 +248,20 @@ function settingsWindow(state = "editable") {
       owner.append(label);
     } else owner.append(node);
   }
+  get("setup-advanced").append(new Element("summary"));
   get("details").append(new Element("h2"));
   get("setup-check").append(new Element("p"), new Element("button"));
   get("setup-sources").addEventListener("input", event => form.oninput(event));
   const select = name => get("setup-sources").querySelectorAll("button").find(b => b.textContent.includes(name)).click();
-  const owner = { ...ack, instance_id: "a".repeat(32), capabilities: [...ack.capabilities, "official_local_auth"] };
+  function discard() {
+    const dialog = panel.querySelector(".provider-draft");
+    assert.ok(panel.open && dialog.open);
+    assert.equal(get("setup-password").value, "discard");
+    dialog.querySelectorAll("button").find(b => b.textContent === "放弃更改").click();
+    assert.ok(!dialog.open);
+    assert.equal(get("setup-password").value, "");
+  }
+  const owner = structuredClone(ack);
   const calls = [];
   const writes = Promise.withResolvers();
   window.__TAURI_INTERNALS__ = { async invoke(method, data) {
@@ -231,14 +271,14 @@ function settingsWindow(state = "editable") {
     if (method === "config_apply") return data.__TAURI_TO_IPC_KEY__().prepare ? "b".repeat(32) : writes.promise;
     throw new Error(method);
   } };
-  return { panel, get, owner, select, writes, calls };
+  return { panel, get, owner, select, discard, writes, calls };
 }
 
 async function settings(state) {
   const env = settingsWindow(state);
   const { owner, panel } = env;
   let refreshes = 0;
-  const ui = createSettings({ add: {}, manage: {}, state: {} }, () => refreshes++, () => {}, () => {}, () => "workspace");
+  const ui = createSettings({ add: {}, manage: {}, state: {} }, () => refreshes++, () => {}, () => {}, () => "workspace", createSettingsSaves());
   ui.update({ status: "connected", negotiated: owner });
   await tick();
   panel.open = true;
@@ -249,11 +289,11 @@ async function settings(state) {
 
 test("setup clears the key when switching source or leaving and permits the next nested addition", async () => {
   for (const state of ["missing", "editable"]) {
-    const { ui, get, select, calls, owner } = await settings(state);
+    const { ui, get, select, discard, calls, owner } = await settings(state);
     select("DeepSeek");
     get("setup-password").value = "discard";
     get("setup-change").click();
-    assert.equal(get("setup-password").value, "");
+    discard();
     assert.equal(get("setup-sources").hidden, false);
     select("Codex");
     get("setup-model").value = "discard";
@@ -272,7 +312,8 @@ test("setup clears the key when switching source or leaving and permits the next
       select("DeepSeek");
       get("setup-password").value = "discard";
       get("settings-back").click();
-      assert.equal(get("setup-password").value, "");
+      assert.equal(canceled, i);
+      discard();
       assert.equal(canceled, i + 1);
     }
     assert.ok(calls.every(method => ["config_get", "config_catalog"].includes(method)));
@@ -399,13 +440,13 @@ test("a late successful configuration receipt never submits the cleared credenti
 });
 
 test("only model changes invalidate a recoverable handoff, and a nested save rechecks the target", async ctx => {
-  const { owner, get, panel, select, writes, calls } = settingsWindow();
-  owner.capabilities.push("turn_handoff", "root_history", "task_history", "shared_context");
+  const { owner, get, panel, select, discard, writes, calls } = settingsWindow();
   // Both components must share the model creator registered by the control center.
   const { createComposer, createControlCenter } = await source("control-center", 'export { createComposer } from "./composer";');
   const tree_id = "1".repeat(32), run_id = "2".repeat(32);
   const selection = { driver: "native", provider: "a", model: item.model, role: "general", requested_mode: "agent",
-    effective_mode: "agent", effective_permission: 15, backend_ref: "source" };
+    effective_mode: "agent", permission_tier: "work", permission_rules: { sha256: "a".repeat(64), restricted: false },
+    effective_permission: 15, backend_ref: "source" };
   const target = { ...selection, driver: "codex", provider: "b", model: "b/other", backend_ref: "previous" };
   const root = { tree_id, run_id: "3".repeat(32), head_seq: "9", selection, state: "completed", effort_locked: false };
   const session = { root, selectedTree: tree_id, workspace: "workspace", generation: 1, caughtUp: true, isRemoved: () => false,
@@ -460,18 +501,23 @@ test("only model changes invalidate a recoverable handoff, and a nested save rec
   edit(driver, target.driver);
   edit(model, target.model);
   edit(input, "original");
-  const cards = get("conversation-cards");
-  const confirm = () => cards.querySelector(".handoff").querySelector(".primary");
-  stage.querySelector(".preview-handoff").click();
+  const handoff = () => document.body.querySelector(".handoff");
+  const confirm = () => handoff().querySelectorAll("button")
+    .find(button => ["确认交接并发送", "压缩并新开会话"].includes(button.textContent));
+  const preview = get("turn-tools").querySelector(".preview-handoff");
+  preview.click();
   await ctx.waitFor(() => assert.equal(confirm().disabled, false));
-  const details = cards.querySelector(".shared-plan").querySelector("details");
+  assert.ok(handoff().open);
+  assert.equal(confirm().className, "primary");
+  const details = handoff().querySelector(".shared-plan").querySelector("details");
   details.open = true;
   details.ontoggle();
   await tick();
-  const [first, second] = cards.querySelectorAll(".shared-row");
+  const [first, second] = handoff().querySelectorAll(".shared-row");
   first.querySelectorAll("button")[0].click();
   second.querySelectorAll("button")[1].click();
-  cards.querySelectorAll("button").find(b => b.textContent === "重新准备").click();
+  assert.ok(confirm().disabled);
+  handoff().querySelectorAll("button").find(b => b.textContent === "重新准备").click();
   await ctx.waitFor(() => assert.equal(confirm().disabled, false));
   confirm().click();
   await ctx.waitFor(() => assert.equal(started.length, 1));
@@ -487,8 +533,8 @@ test("only model changes invalidate a recoverable handoff, and a nested save rec
   const cancel = () => panel.oncancel({ target: panel, preventDefault() {} });
   for (const [route, exit] of [
     ["add", () => get("settings-dismiss").click()], ["add", cancel], ["add", () => get("settings-close").click()],
-    ["manage", () => { get("settings-back").click(); get("settings-dismiss").click(); }],
-    ["ordinary", () => { cancel(); cancel(); }], ["nested", () => get("settings-back").click()], ["nested", cancel],
+    ["manage", () => get("settings-back").click()], ["ordinary", cancel],
+    ["nested", () => get("settings-back").click()], ["nested", cancel],
   ]) {
     if (route === "ordinary") get("open-settings").click();
     else {
@@ -500,12 +546,17 @@ test("only model changes invalidate a recoverable handoff, and a nested save rec
     await tick();
     assert.ok(panel.open, route);
     if (route === "manage" || route === "ordinary") {
-      get("settings-providers").click();
+      get("provider-add").click();
       await tick();
     }
     select("DeepSeek");
     get("setup-password").value = "discard";
     exit();
+    discard();
+    if (route === "manage" || route === "ordinary") {
+      assert.ok(panel.open && !get("settings-directory").hidden);
+      cancel();
+    }
     assert.equal(panel.open, false, route);
     assert.equal(get("setup-password").value, "");
     assert.equal(input.value, "newer");
@@ -515,12 +566,18 @@ test("only model changes invalidate a recoverable handoff, and a nested save rec
   edit(input, "");
   assert.equal(restore.disabled, false);
   restore.click();
+  assert.equal(handoff(), undefined);
+  assert.equal(prepared.length, 2);
+  assert.equal(started.length, 1);
+  assert.ok(!preview.hidden && !preview.disabled);
+  preview.click();
   await ctx.waitFor(() => assert.equal(confirm().disabled, false));
   assert.equal(input.value, "original");
   assert.equal(driver.value, target.driver);
   assert.equal(model.value, target.model);
   assert.deepEqual(prepared[2], { ...prepared[0], context: { ...prepared[0].context, fresh: true, include, exclude } });
   assert.equal(confirm().textContent, "压缩并新开会话");
+  assert.equal(confirm().className, "warning");
   const stale = confirm();
   revision = undefined;
   get("open-settings").click();
@@ -532,7 +589,7 @@ test("only model changes invalidate a recoverable handoff, and a nested save rec
   get("open-settings").click();
   await tick();
   get("settings-close").click();
-  assert.equal(cards.querySelector(".handoff"), undefined);
+  assert.equal(handoff(), undefined);
   stale.click();
   await tick();
   assert.equal(started.length, 1);
@@ -561,3 +618,74 @@ test("only model changes invalidate a recoverable handoff, and a nested save rec
   assert.equal(input.value, "original");
   assert.equal(started.length, 1);
 });
+
+for (const reference of ["apiKey", "header:X-Auth"]) {
+  test("failed HTTP autosave retains the draft and Keep omits the literal " + reference + " on retry", async () => {
+    const { owner, panel, get } = settingsWindow();
+    owner.capabilities = ["core", "profiles"];
+    const provider = { id: "a", protocol: "openai-chat", options: { baseURL: "https://example.invalid", url_redacted: false,
+      apiKey: { source: "literal" }, headers: { "X-Auth": { source: "literal" } } } };
+    const writes = [];
+    const invoke = window.__TAURI_INTERNALS__.invoke;
+    window.__TAURI_INTERNALS__.invoke = async (method, args) => {
+      if (method === "config_get") {
+        const view = await invoke(method, args);
+        if (writes.length === 2) view.saved_revision = "next";
+        if (args.params.provider_id) view.provider = structuredClone(provider);
+        return view;
+      }
+      if (method !== "config_apply") return invoke(method, args);
+      const data = args.__TAURI_TO_IPC_KEY__();
+      if (data.prepare) return String(writes.length + 1).repeat(32);
+      writes.push(JSON.parse(data.params));
+      if (writes.length === 1) throw { code: "config_invalid", request_id: data.ticket };
+      provider.display_name = writes.at(-1).ops[0].fields.display_name;
+      return { saved_revision: "next", restart_required: false };
+    };
+    const saves = createSettingsSaves();
+    const ui = createSettings({ add: {}, manage: {}, state: {} }, () => {}, () => {}, () => {}, () => "workspace", saves);
+    ui.update({ status: "connected", negotiated: owner });
+    await tick();
+    panel.open = true;
+    ui.open(false);
+    await tick();
+    const host = get("settings-editor");
+    const fields = host.querySelector(".provider-fields");
+    assert.ok(fields, get("settings-status").textContent);
+    const name = fields.querySelector(".provider-basics").querySelector("input");
+    const action = fields.querySelectorAll(".provider-reference").find(n => n.dataset.reference === reference).querySelector("select");
+    function edit(field, value) {
+      field.value = value;
+      field.oninput?.();
+      const event = new InputEvent("input");
+      Object.defineProperty(event, "target", { value: field });
+      fields.oninput(event);
+      host.dispatchEvent(event);
+    }
+    edit(name, "Retained");
+    edit(action, "clear");
+    await tick();
+    const confirm = panel.querySelector(".provider-draft");
+    assert.ok(confirm?.open);
+    assert.equal(writes.length, 0);
+    confirm.querySelector(".danger").click();
+    await tick();
+    const patch = fields => ({ expected_revision: "rev", ops: [{ op: "put_provider", provider_id: "a", fields }] });
+    const options = reference === "apiKey" ? { apiKey: "" } : { headers: { "X-Auth": "" } };
+    assert.deepEqual(writes, [patch({ display_name: "Retained", options })]);
+    assert.equal(get("settings-save-status").dataset.state, "error");
+    assert.ok(host.children.includes(fields) && !fields.disabled);
+    assert.equal(name.value, "Retained");
+    assert.equal(action.value, "clear");
+    edit(action, "keep");
+    await tick();
+    assert.equal(writes.length, 1);
+    assert.equal(get("settings-save").hidden, false);
+    get("settings-save").click();
+    await tick();
+    assert.ok(!panel.querySelector(".provider-draft"));
+    assert.deepEqual(writes.slice(1), [patch({ display_name: "Retained" })]);
+    assert.equal(get("settings-saved-revision").textContent, "next");
+    assert.equal(get("settings-save-status").dataset.state, "saved");
+  });
+}

@@ -1,42 +1,45 @@
-#inspect-diff {
-  color: var(--muted);
-}
-#inspect-diff[aria-expanded="true"] { color: var(--accent); background: var(--tint); }
 #chat-diff-selection {
   display: flex;
-  justify-content: end;
   align-items: center;
-  gap: 0.4375rem;
-  flex: none;
-  padding: 0.5rem 0.75rem 0;
+  gap: 0.125rem;
+  flex: 1;
   min-width: 0;
   overflow: hidden;
   font-size: 0.75rem;
   color: var(--muted);
 }
-#chat-diff-selection:empty { display: none; }
+#chat-diff-selection button, #diff-refresh {
+  font-size: 0.8125rem;
+  min-height: 1.75rem;
+  padding: 0.125rem 0.5rem;
+}
+#chat-diff-selection .diff-switch { flex: 1; min-width: 0; justify-content: space-between; color: var(--accent); }
 #chat-diff-selection bdi { white-space: pre; overflow: hidden; text-overflow: ellipsis; }
-#chat-diff-selection .diff-stats { margin: 0; flex: none; }
 
 #diff-view {
-  overflow: auto;
-  padding: 0 0.75rem 0.875rem;
-  scroll-padding-top: 3rem;
+  display: flex;
+  flex-direction: column;
+  padding: 0 0.5rem 0.5rem;
   font-size: 0.8125rem;
+}
+#diff-list, .diff-preview pre {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
   scrollbar-width: thin;
   overscroll-behavior: contain;
+  outline-offset: -2px;
 }
 #diff-view > .line {
-  position: sticky;
-  top: 0;
-  z-index: 1;
+  flex: none;
   justify-content: space-between;
-  padding-block: 0.375rem;
+  padding-block: 0.25rem;
   background: var(--side);
 }
+#diff-view:has(.diff-preview:not([hidden])) > p:not(#diff-status) { display: none; }
 #diff-refresh { color: var(--accent); }
-#diff-view > p, #diff-list h3 span, #diff-list p, .diff-only { color: var(--muted); }
-#diff-status:not(:empty) { margin-top: 0.625rem; }
+#diff-view > p, #diff-list h3 span, .diff-preview p, .diff-only { color: var(--muted); font-size: 0.75rem; }
+#diff-status:not(:empty) { margin-bottom: 0.375rem; }
 #diff-view .diff-limit { background: var(--note); color: var(--warn); padding: 0.375rem; }
 #diff-view .diff-error { color: var(--error); }
 #diff-list h3 {
@@ -79,33 +82,34 @@ button.diff-file::after {
   border-width: 0 1.5px 1.5px 0;
   transform: translateY(-0.125rem) rotate(-45deg);
 }
-button.diff-file[aria-expanded="true"] { background: var(--tint); color: var(--accent); }
-button.diff-file[aria-expanded="true"]::after { transform: translateY(-0.25rem) rotate(45deg); }
 .diff-preview {
-  margin: 0.25rem 0 0.5rem;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
   border: 1px solid var(--line);
   border-radius: 0.5rem;
   background: var(--surface);
 }
-.diff-preview p, p.diff-preview { padding: 0.625rem; }
+.diff-preview p { padding: 0.625rem; }
 .diff-nav {
   display: flex;
+  flex: none;
   align-items: center;
-  justify-content: end;
-  flex-wrap: wrap;
   gap: 0.25rem;
   padding: 0.25rem 0.375rem;
   border-bottom: 1px solid var(--line);
+  font-size: 0.75rem;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
 }
+.diff-nav:empty { display: none; }
 .diff-nav button { font-size: 0.75rem; min-height: 1.75rem; padding: 0.125rem 0.5rem; }
-.diff-group { color: var(--muted); font-size: 0.75rem; padding-inline-end: 0.375rem; }
 .diff-stats { display: flex; gap: 0.25rem; margin-inline-end: auto; font: 600 0.8125rem var(--mono); }
 .diff-stats span { padding: 0.0625rem 0.375rem; border-radius: 0.3125rem; }
 .diff-preview pre {
-  max-height: 52vh;
-  overflow: auto;
+  position: relative;
   margin: 0;
-  scrollbar-width: thin;
   white-space: pre;
   tab-size: 4;
   font: 0.8125rem/var(--leading) var(--mono);
@@ -121,7 +125,8 @@ button.diff-file[aria-expanded="true"]::after { transform: translateY(-0.25rem) 
   margin-right: 0.625rem;
   user-select: none;
 }
-.diff-gutter span { width: 8ch; text-align: right; padding-right: 0.625ch; border-right: 1px solid var(--line); }
+.diff-gutter span { width: var(--line-number); text-align: right; padding-right: 0.5ch; border-right: 1px solid var(--line); }
 .diff-add { color: var(--ok); background: color-mix(in srgb, var(--ok) 10%, transparent); }
 .diff-remove { color: var(--error); background: color-mix(in srgb, var(--error) 10%, transparent); }
 .diff-hunk { color: var(--accent); background: var(--tint); }
+.diff-hunk[aria-current] { outline: 1px solid var(--accent); outline-offset: -1px; }

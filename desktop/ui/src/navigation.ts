@@ -1,9 +1,12 @@
 import { t, locale } from "./i18n";
 import { agentNames, showAgent, statusNames } from "./agent-mark";
-import type { NavigationList, SessionEntry, ThreadSession } from "./session";
+import { moveToTrash, trashTitle } from "./archived-sessions";
+import { workspacePathKey, type NavigationList, type SessionEntry, type ThreadSession } from "./session";
+import { confirmWorktreeCleanup, openWorktreePicker, worktreeLabel } from "./workspace-picker";
+import "./navigation.css";
 import { iconButton, starIcon } from "./star-icons";
 import { element } from "./turn";
-import type { WorkspaceSummary } from "./types";
+import type { WorkspaceProject, WorkspaceSummary } from "./types";
 
 function byId<T extends HTMLElement = HTMLElement>(id: string) {
   return document.getElementById(id) as T;
@@ -28,7 +31,7 @@ function updated(time: HTMLTimeElement, at: string) {
   time.textContent = (date.toDateString() === new Date().toDateString() ? clock : day).format(date);
 }
 
-function projectRow(open: (path: string) => void) {
+function projectRow(open: (path: string) => void, create: (path: string) => void) {
   const item = element("li");
   const button = element("button", "", "quiet project-row");
   const name = element("span", "", "nav-name");
@@ -37,7 +40,8 @@ function projectRow(open: (path: string) => void) {
   const tools = element("div", "", "project-actions");
   const add = iconButton(element("button", "", "quiet icon"), "plus", t("新对话", "New conversation"));
   button.setAttribute("aria-expanded", "false");
-  button.onclick = add.onclick = () => open(button.value);
+  button.onclick = () => open(button.value);
+  add.onclick = () => create(button.value);
   button.append(starIcon("chevron"), name, count);
   tools.append(add);
   item.className = "project-line";
@@ -48,9 +52,9 @@ function projectRow(open: (path: string) => void) {
     button.value = row.workspace;
     add.setAttribute("aria-label", add.title + " · " + row.workspace);
     count.textContent = row.tree_count.toLocaleString(locale);
-    count.title = (locale === "zh-CN" ? `${count.textContent} 个会话` : `Conversations · ${count.textContent}`);
-    button.title = `${row.workspace}\n${count.title} · ${time.title}`;
-    button.setAttribute("aria-label", button.title);
+    button.title = row.workspace;
+    const summary = t(`${count.textContent} 个会话`, `Conversations · ${count.textContent}`);
+    button.setAttribute("aria-label", [row.workspace, summary, time.title].join(" · "));
   }
   return { item, update };
 }
@@ -68,54 +72,54 @@ function sessionRow(id: string, open: (id: string) => void, session: ThreadSessi
   info.append(agent, state);
   button.append(name, time, info);
 
-  // Selection works with the normal copy shortcut, without clipboard permissions.
-  const reveal = element("button", t("树 ID", "Tree ID"), "quiet reveal-id");
-  reveal.title = t("查看树 ID，按 Ctrl+C 复制", "View tree ID and press Ctrl+C to copy");
-  reveal.setAttribute("aria-expanded", "false");
-  const code = element("code", id);
-  code.hidden = true;
-  code.tabIndex = 0;
-  code.title = t("按 Ctrl+C 复制", "Press Ctrl+C to copy");
-  code.onfocus = () => window.getSelection()?.selectAllChildren(code);
-  reveal.onclick = () => {
-    code.hidden = !code.hidden;
-    reveal.setAttribute("aria-expanded", String(!code.hidden));
-    if (!code.hidden) code.focus();
-  };
-  item.onkeydown = (event) => {
-    if (event.key !== "Escape" || code.hidden || event.isComposing) return;
-    event.stopPropagation();
-    reveal.click();
-    reveal.focus();
-  };
-  item.append(button, reveal, code);
+  const mark = element("span", "", "pinned-mark");
+  mark.append(starIcon("pin"));
+  name.before(mark);
+  const tools = element("div", "", "session-quick");
+  const pin = iconButton(element("button", "", "quiet"), "pin", t("置顶", "Pin"));
+  const archive = iconButton(element("button", "", "quiet"), "archive", moveToTrash);
+  pin.dataset.action = "pin";
+  archive.dataset.action = "archive";
+  tools.append(pin, archive);
+  item.append(button, tools);
+
   function update(row: SessionEntry) {
     updated(time, row.updated_at);
-    const title = "title" in row ? row.title : shortId(id);
-    name.textContent = title;
-    reveal.setAttribute("aria-label", `${reveal.title} · ${title}`);
+    name.textContent = "title" in row ? row.title : shortId(id);
   }
   function sync() {
     const status = session.statusFor(id);
     const offline = session.connection.status !== "connected";
     const stale = offline || (session.selectedTree === id ? !session.caughtUp : session.sessions?.stale);
+    const unresolved = session.unresolvedTree(id);
+    const canPin = session.canManage();
+    const pinned = session.supports("core") && !!session.pinnedAt(id);
+    const busy = status?.state === "running" || status?.state === "waiting";
     button.disabled = offline;
-    info.hidden = !status;
+    mark.hidden = !pinned;
+    pin.hidden = !canPin || busy || unresolved;
+    pin.title = pinned ? t("取消置顶", "Unpin") : t("置顶", "Pin");
+    pin.setAttribute("aria-pressed", String(pinned));
+    pin.setAttribute("aria-label", pin.title + " · " + name.textContent);
+    archive.hidden = !session.canManage();
+    archive.title = unresolved ? moveToTrash + t(" · 先核实失租轮次", " · Verify lost turn first") : moveToTrash;
+    archive.setAttribute("aria-label", archive.title + " · " + name.textContent);
+    tools.hidden = pin.hidden && archive.hidden;
+    const current = unresolved ? "unresolved" : status?.state;
+    info.hidden = !current || current === "completed" || current === "cancelled";
     let detail = "";
-    if (status) {
-      showAgent(agent, status.agent);
-      const text = (stale ? t("上次 · ", "Last · ") : "") + statusNames[status.state];
-      if (state.textContent !== text) {
-        state.dataset.state = status.state;
-        state.textContent = text;
-      }
-      detail = agentNames[status.agent] + " · " + text;
+    if (current) {
+      showAgent(agent, status?.agent);
+      const text = (stale && !unresolved ? t("上次 · ", "Last · ") : "") + statusNames[current];
+      state.dataset.state = current;
+      if (state.textContent !== text) state.textContent = text;
+      detail = [status && agentNames[status.agent], text].filter(Boolean).join(" · ");
     }
-    const title = [name.textContent, detail, id, time.title].filter(Boolean).join("\n");
-    if (button.title !== title) {
-      button.title = title;
-      button.setAttribute("aria-label", title);
-    }
+    const shortcut = !session.worktreeCleaned && session.supports("core") ? t("F2 重命名", "F2 Rename") : "";
+    if (shortcut) button.setAttribute("aria-keyshortcuts", "F2");
+    else button.removeAttribute("aria-keyshortcuts");
+    button.setAttribute("aria-label", [name.textContent, pinned && t("已置顶", "Pinned"), detail, id, time.title, shortcut]
+      .filter(Boolean).join(" · "));
   }
   return { item, update, sync };
 }
@@ -161,8 +165,7 @@ function listView<T extends { updated_at: string }>(section: string, label: stri
           rendered.set(key, view);
         }
         if (shown?.get(key) !== data) view.update(data);
-        // Move siblings around the focused row. Detaching it loses the exact
-        // control and the browser's live selection inside the ID.
+        // Move siblings around the focused row to preserve keyboard focus.
         if (view.item !== before && view.item !== focused) rows.insertBefore(view.item, before);
         before = view.item.nextElementSibling;
       }
@@ -173,7 +176,7 @@ function listView<T extends { updated_at: string }>(section: string, label: stri
       view.sync?.();
       const button = view.item.querySelector("button")!;
       if (section === "projects") {
-        view.item.hidden = button.value === selected;
+        view.item.hidden = workspacePathKey(button.value) === workspacePathKey(selected);
         view.item.querySelectorAll("button").forEach(control => { control.disabled = offline; });
       } else button.setAttribute("aria-current", String(key === selected));
     }
@@ -192,7 +195,7 @@ function listView<T extends { updated_at: string }>(section: string, label: stri
     if (list.failed) notes.push(locale === "zh-CN" ? `${label}读取失败。` : `Couldn’t load ${label}.`);
     if (list.partial) notes.push(t("部分记录无法读取。", "Some records could not be read."));
     if (list.truncated) notes.push(list.recent ? t("仅列出最近 50 个会话。", "Only the 50 most recent conversations are listed.")
-      : t("未列全，仅已加载项按更新时间排序。", "Partial list. Loaded items are sorted by last update."));
+      : t("未列全，仅对已加载项排序。", "Partial list. Only loaded items are sorted."));
     if (!size && !list.busy && !list.failed && !offline && (section !== "projects" || !selected)) {
       notes.push(list.partial
         ? (locale === "zh-CN" ? `未读到可用${label}。` : `Couldn’t read any usable ${label}.`)
@@ -210,10 +213,52 @@ function listView<T extends { updated_at: string }>(section: string, label: stri
   return { render, sync: (id: string) => rendered.get(id)?.sync?.() };
 }
 
-export function createNavigation(session: ThreadSession, openWorkspace: (path: string) => void, openTree: (id: string) => void) {
+function branchName(row: WorkspaceProject) {
+  const kind = row.worktree_id ? "Worktree" : t("主目录", "Main directory");
+  return [kind, row.branch, row.worktree_state === "cleaned" && t("已清理", "Cleaned")].filter(Boolean).join(" · ");
+}
+
+// Keep the server cursor per directory. Only the display groups loaded rows.
+function groupedProjects(rows: Map<string, WorkspaceSummary>) {
+  const groups = new Map<string, WorkspaceSummary>();
+  for (const item of rows.values()) {
+    const id = item.project_id ?? item.workspace_key;
+    const group = groups.get(id);
+    if (group) group.tree_count += item.tree_count;
+    else groups.set(id, { ...item, workspace: item.project_root ?? item.workspace });
+  }
+  return groups;
+}
+
+export function createNavigation(session: ThreadSession, switchProject: (path: string) => void,
+  newProjectThread: (path: string) => void, openTree: (id: string) => void, showBaseline: (trigger: HTMLElement) => void) {
   const toggle = byId<HTMLButtonElement>("project-toggle");
   toggle.prepend(starIcon("chevron"));
   const children = byId("project-children");
+  const branches = element("div", "", "workspace-branches");
+  const create = element("button", "+ " + worktreeLabel, "quiet worktree-new");
+  create.setAttribute("aria-haspopup", "dialog");
+  create.onclick = () => void openWorktreePicker(session, newProjectThread);
+  const currentBranch = element("strong", "", "branch-name");
+  const tools = element("div", "", "branch-tools");
+  const diff = element("button", t("基线 Diff", "Baseline diff"), "quiet");
+  diff.setAttribute("aria-controls", "diff-panel");
+  diff.onclick = () => showBaseline(diff);
+  const clean = element("button", t("安全清理", "Clean up"), "quiet");
+  clean.setAttribute("aria-haspopup", "dialog");
+  clean.onclick = () => confirmWorktreeCleanup(session);
+  tools.append(diff, clean);
+  branches.append(create, currentBranch, tools);
+  children.prepend(branches);
+  const siblings = element("div", "", "branch-siblings");
+  children.append(siblings);
+  const archived = element("button", t("归档 ›", "Archive ›"), "quiet archived-link");
+  archived.title = trashTitle;
+  archived.setAttribute("aria-label", trashTitle);
+  archived.setAttribute("aria-haspopup", "dialog");
+  archived.setAttribute("aria-controls", "settings-panel");
+  archived.onclick = () => byId("settings-archived").click();
+  children.append(archived);
   const viewport = children.closest(".nav-scroll")!;
   const refresh = iconButton(byId("project-refresh"), "refresh", t("刷新项目和会话", "Refresh projects and chats"));
   iconButton(byId("project"), "plus", t("打开项目", "Open project"));
@@ -229,7 +274,7 @@ export function createNavigation(session: ThreadSession, openWorkspace: (path: s
   };
   const source = byId<HTMLButtonElement>("session-source");
   const projects = listView<WorkspaceSummary>("projects", t("项目", "projects"),
-    (more) => void session.loadProjects(more), () => projectRow(openWorkspace));
+    (more) => void session.loadProjects(more), () => projectRow(switchProject, newProjectThread));
   const sessions = listView<SessionEntry>("sessions", t("会话", "conversations"),
     (more) => void session.loadSessions(more), (id) => sessionRow(id, openTree, session));
   let path = "";
@@ -238,17 +283,68 @@ export function createNavigation(session: ThreadSession, openWorkspace: (path: s
     void session.loadSessions(false, !session.sessions?.recent);
   };
   let tree = "";
-  function render() {
+  let loaded: Map<string, WorkspaceSummary> | undefined;
+  let grouped = new Map<string, WorkspaceSummary>();
+  let branchKey = "";
+  function renderBranches(root: string, project: WorkspaceProject, offline: boolean) {
+    const enabled = session.allows("root_worktree_create") || !!project.worktree_id;
+    const changed = loaded !== session.projects?.items;
+    if (changed) {
+      loaded = session.projects?.items;
+      grouped = loaded ? groupedProjects(loaded) : new Map();
+    }
+    projects.render(session.projects && { ...session.projects, items: grouped }, root, offline);
+    branches.hidden = siblings.hidden = !enabled;
+    children.classList.toggle("with-branches", enabled);
+    if (!enabled) return;
+    create.disabled = !session.allows("root_worktree_create");
+    currentBranch.textContent = branchName(project);
+    currentBranch.title = currentBranch.textContent + "\n" + session.workspace;
+    tools.hidden = project.worktree_state !== "active";
+    clean.disabled = diff.disabled = create.disabled;
+    diff.title = [project.base_ref, project.base_oid].filter(Boolean).join(" · ");
+    const key = [root, session.workspace, project.project_id, offline].join("\0");
+    if (branchKey === key && !changed) return;
+    branchKey = key;
+    siblings.replaceChildren();
+    const rows = Array.from(loaded?.values() ?? []).filter(row => project.project_id
+      ? row.project_id === project.project_id : workspacePathKey(row.project_root ?? row.workspace) === workspacePathKey(root));
+    function sibling(path: string, row: WorkspaceProject) {
+      if (workspacePathKey(path) === workspacePathKey(session.workspace)) return;
+      const button = element("button", "", "quiet branch-name");
+      button.append(starIcon("chevron"), element("span", branchName(row), "nav-name"));
+      button.title = branchName(row) + "\n" + path;
+      button.disabled = offline;
+      button.setAttribute("aria-expanded", "false");
+      button.onclick = () => switchProject(path);
+      siblings.append(button);
+    }
+    sibling(root, rows.find(row => !row.worktree_id) ?? {});
+    for (const row of rows) if (row.worktree_id) sibling(row.workspace, row);
+  }
+  let sourceItems: Map<string, SessionEntry> | undefined;
+  let chats = new Map<string, SessionEntry>();
+  function render(workflows: boolean) {
     const { workspace, selectedTree, hasIndex, hasRecent } = session;
     const offline = session.connection.status !== "connected";
     refresh.hidden = !hasIndex && !(hasRecent && workspace);
     refresh.disabled = offline;
     refresh.setAttribute("aria-disabled", String(!!(session.projects?.busy || session.sessions?.busy)));
     byId("current-project").hidden = !workspace;
-    toggle.title = workspace;
-    toggle.setAttribute("aria-label", workspace);
-    byId("current-workspace").textContent = projectName(workspace);
-    const size = session.sessions?.items.size;
+    archived.hidden = !workspace || !session.supports("core");
+    const project = session.workspaceProject ?? {};
+    const root = project.project_root ?? workspace;
+    toggle.title = root;
+    toggle.setAttribute("aria-label", root);
+    byId("current-workspace").textContent = projectName(root);
+    if (sourceItems !== session.sessions?.items) {
+      sourceItems = session.sessions?.items;
+      chats = new Map([...sourceItems ?? []].filter(([, item]) => (item.tree_kind ?? "agent") !== "workflow"));
+    }
+    byId("workflow-history").hidden = !workflows;
+    byId("new-thread").hidden = workflows;
+    byId("projects").classList.toggle("automations", workflows);
+    const size = workflows || !sourceItems ? undefined : chats.size;
     const recent = session.sessions?.recent;
     const count = byId("count");
     count.textContent = size === undefined ? "" : size.toLocaleString(locale) + (session.sessions?.truncated ? "+" : "");
@@ -257,10 +353,10 @@ export function createNavigation(session: ThreadSession, openWorkspace: (path: s
     if (workspace !== path) viewport.scrollTop = 0;
     path = workspace;
     tree = selectedTree;
-    projects.render(session.projects, workspace, offline);
-    sessions.render(session.sessions, selectedTree, offline, hasIndex && hasRecent);
+    renderBranches(root, project, offline);
+    sessions.render(!workflows && session.sessions ? { ...session.sessions, items: chats } : null, selectedTree, offline, hasIndex && hasRecent && !session.worktreeCleaned);
     source.textContent = recent ? t("切回标题列表", "Show titles") : t("改看最近会话", "Show recent conversations");
-    byId("manual-info").hidden = !workspace || session.connection.status !== "connected" || hasIndex || hasRecent;
+    byId("manual-info").hidden = workflows || !workspace || session.connection.status !== "connected" || hasIndex || hasRecent;
   }
   return { render, expand: () => expand(true), syncSelected: () => sessions.sync(session.selectedTree) };
 }

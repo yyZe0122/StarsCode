@@ -84,7 +84,7 @@ export function createTaskHistory(session: ThreadSession) {
   function available() {
     const { connection, root } = session;
     return session.subscribed && connection.status === "connected"
-      && connection.negotiated.capabilities.includes("task_history") && root?.tree_id === session.selectedTree;
+      && connection.negotiated.capabilities.includes("core") && root?.tree_id === session.selectedTree;
   }
 
   function current() {

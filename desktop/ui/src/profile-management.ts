@@ -1,3 +1,4 @@
+import { supportsMethod } from "./protocol-helpers";
 import { t, locale } from "./i18n";
 import { profile_archive, profile_delete, profile_get, profile_save, type WriteGuard } from "./bridge";
 import { verifyProfile } from "./profile-bindings";
@@ -46,6 +47,15 @@ function target(workspace: string, scope: ProfileScope, profile_id: string, expe
   return { workspace, scope, profile_id, expected_revision };
 }
 
+function sameAccessAndModels(a: ProfileV1, b: ProfileV1) {
+  const access = (p: ProfileV1) => [
+    p.kind, p.role, p.state, p.mode, p.worktree, [...p.permission_ceiling].sort(),
+    [...p.input_modalities].sort(), [...p.output_modalities].sort(),
+    [p.binding, ...p.fallbacks ?? []].map(m => [m.slot, m.driver, m.model, m.effort]),
+  ];
+  return JSON.stringify(access(a)) === JSON.stringify(access(b));
+}
+
 function impact(action: ProfileAction, scope: ProfileScope, archived: boolean) {
   const lower = scope === "global" ? "" : t("下层同 ID 的活动模板可能重新生效，需重新选择。",
     " An active template with the same ID in a lower scope may take effect again. Select it again to use it.");
@@ -91,7 +101,7 @@ export function openProfileManagement(options: Management) {
   let epoch = 0;
   const available = () => !closed && dialog.open && options.current() && ack.instance_id === instance
     && session.connection.status === "connected" && session.connection.negotiated === ack
-    && ack.capabilities.includes("agent_profiles_manage");
+    && supportsMethod(ack, "profile_save");
   const editor = action === "create" || action === "save" || action === "restore"
     ? createProfileEditor(scope, item?.profile, options.draft, action === "restore", { ack, current: available }) : undefined;
   // Disabled textareas cannot be traversed or scrolled with the keyboard.
@@ -152,7 +162,7 @@ export function openProfileManagement(options: Management) {
     models.hidden = !editor || !profile || !!saved;
     if (editor && profile) {
       const bindings = profile.binding.slot ? t("自动分配", "Automatic")
-        : profileModelLabels(profile, ack.capabilities.includes("profile_model_candidates")).join("\n");
+        : profileModelLabels(profile, ack.capabilities.includes("profiles")).join("\n");
       const active = profile.state === "active";
       const permissions = profile.permission_ceiling;
       const original = options.draft.preset?.permissions ?? item?.profile.permission_ceiling ?? [];
@@ -203,6 +213,12 @@ export function openProfileManagement(options: Management) {
     buttons.replaceChildren();
     if (discard) {
       button(t("保留草稿", "Keep draft"), cancelDiscard);
+      if (editor && !locked && !review && !saved) {
+        button(t("保存并继续", "Save and continue"), () => {
+          cancelDiscard();
+          prepare();
+        }, "primary");
+      }
       button(t("放弃草稿并返回", "Discard draft and go back"), finish, "danger");
       return;
     }
@@ -218,7 +234,7 @@ export function openProfileManagement(options: Management) {
         button(action === "create" ? t("保留草稿，修改 ID", "Keep draft and change ID") : t("保留草稿，改用此版本编辑", "Keep draft and edit this version"), retain);
       }
     } else if (!locked) {
-      if (!confirmed) button(`${name}…`, prepare, "primary");
+      if (!confirmed) button(action === "save" ? name : `${name}…`, prepare, "primary");
       else {
         if (editor && profile?.state === "active") button(t("调整权限", "Adjust permissions"), () => {
           back();
@@ -289,8 +305,8 @@ export function openProfileManagement(options: Management) {
     if (!available() || writing || review || saved || discard) return;
     const profile = editor?.read(base);
     if (editor && !profile) return;
-    if (profile && ((usesProfileCandidates(profile) || item && usesProfileCandidates(item.profile)) && !ack.capabilities.includes("profile_model_candidates")
-      || profileUsesAntigravity(profile) && !ack.capabilities.includes("official_local_auth"))) {
+    if (profile && ((usesProfileCandidates(profile) || item && usesProfileCandidates(item.profile)) && !ack.capabilities.includes("profiles")
+      || profileUsesAntigravity(profile) && !(ack?.mode === "persistent"))) {
       message = t("本次连接缺少写入此模板模型绑定的权限。请重新连接支持相应能力的 Core。",
         "This connection cannot write the template’s model binding. Connect to a Core that supports it.");
       render();
@@ -300,11 +316,13 @@ export function openProfileManagement(options: Management) {
     id = item?.ref.profile_id ?? profile!.profile_id;
     confirmed = { version: generation(), profile };
     message = "";
+    if (action === "save" && profile && item && item.ref.scope === scope && item.ref.revision === revision
+      && sameAccessAndModels(item.profile, profile)) return void submit(true);
     render();
     focusStart();
   }
 
-  async function submit() {
+  async function submit(direct = false) {
     if (!confirmed || writing || discard || review || saved || !available()) return;
     const draft = confirmed;
     const token = epoch;
@@ -316,6 +334,21 @@ export function openProfileManagement(options: Management) {
     status.focus();
     const unavailableModel = new Error();
     try {
+      if (direct && scope !== "global" && draft.profile?.state === "active") {
+        const lower: ProfileScope[] = scope === "project" ? ["workspace", "global"] : ["global"];
+        const overrides = await Promise.all(lower.map(layer =>
+          profile_get({ params: { workspace, scope: layer, profile_id: id } })
+            .then(file => file.scope !== layer || file.profile.profile_id !== id || file.profile.state === "active",
+              (error: BridgeError) => error.code !== "not_found")));
+        if (!current()) throw { code: "write_not_submitted" };
+        if (overrides.some(Boolean)) {
+          writing = false;
+          message = t("此角色可能遮蔽下层同名模板，请核对后保存。", "This role may override a lower-scope template with the same ID. Review before saving.");
+          render();
+          focusStart();
+          return;
+        }
+      }
       if (editor && draft.profile) {
         const problem = await verifyProfile(draft.profile, { ack, current }, editor.evidence())
           .catch(() => t("无法读取本机配置或模型目录。", "Could not read the local configuration or model catalog."));
@@ -374,9 +407,7 @@ export function openProfileManagement(options: Management) {
   }
 
   function canCheck() {
-    const state = session.connection;
-    return (!workspace || session.workspace === workspace) && state.status === "connected" && state.negotiated.major === 1
-      && state.negotiated.minor === 7 && state.negotiated.capabilities.includes("agent_profiles_read");
+    return (!workspace || session.workspace === workspace) && session.allows("profile_get");
   }
 
   async function verify() {
@@ -463,7 +494,7 @@ export function openProfileManagement(options: Management) {
   }
 
   function openDialog() {
-    if (action === "delete") dialog.showModal();
+    if (action === "delete" || options.draft.quick) dialog.showModal();
     else dialog.show();
   }
 

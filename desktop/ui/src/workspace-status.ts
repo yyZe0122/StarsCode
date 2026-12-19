@@ -1,11 +1,9 @@
-import { list_external_editors, open_in_external_editor, workspace_git_summary } from "./bridge";
+import { list_external_editors, open_in_external_editor, open_workspace_folder, workspace_git_summary } from "./bridge";
 import { locale, t } from "./i18n";
 import type { createInspector } from "./inspector";
 import { projectName } from "./navigation";
-import { meter, mountQuotas, quotaPercent, type QuotaSnapshot } from "./official-quotas";
-import { action, available } from "./panel-home";
-import type { ThreadSession } from "./session";
-import { starIcon } from "./star-icons";
+import { createSessionQuota, meter } from "./official-quotas";
+import { cleanedWorktreeHint, type ThreadSession } from "./session";
 import { element } from "./turn";
 import type { BridgeError, GitStats } from "./types";
 
@@ -15,100 +13,111 @@ const reason = {
 };
 
 function headName(data: GitStats) {
-  return data.head_state === "branch" ? data.branch : data.head_state === "detached"
-    ? "detached · " + data.short_sha : t("尚无提交", "Unborn branch");
+  return data.head_state === "branch" ? data.branch! : data.head_state === "detached"
+    ? data.short_sha! : t("尚无提交", "Unborn branch");
 }
 
-function gitRow(data: GitStats, path?: string) {
-  const row = element("span", "", "git-row");
-  const head = headName(data);
-  if (path) row.append(element("bdi", path));
-  row.append(element("bdi", head), element("span", "+" + data.additions.toLocaleString(locale), "git-add"),
-    element("span", "−" + data.deletions.toLocaleString(locale), "git-delete"),
-    element("span", data.untracked_count.toLocaleString(locale) + t(" 未跟踪", " untracked")));
+function gitRow(data: GitStats, path: string, review: (button: HTMLButtonElement) => void, enabled: boolean) {
+  const row = element("button", "", "quiet git-row");
+  row.setAttribute("aria-controls", "diff-panel");
+  row.disabled = !enabled;
+  row.onclick = () => review(row);
+  const label = element("span", "", "git-name");
+  if (path) label.append(element("bdi", path), " · ");
+  label.append(element("bdi", headName(data)));
+  label.title = label.textContent!;
+  row.append(label, element("span", "+" + data.additions.toLocaleString(locale), "git-add"),
+    element("span", "−" + data.deletions.toLocaleString(locale), "git-delete"));
+  const count = data.untracked_count.toLocaleString(locale);
+  row.append(element("span", count + t(" 未跟踪", " untracked"), "git-untracked"));
   if (data.incomplete) {
-    row.append(element("span", t("不完整 · ", "Incomplete · ") + data.incomplete_reasons.map(r => reason[r]).join(", "), "git-incomplete"));
+    const warning = element("span", t("不完整", "Partial"), "git-incomplete");
+    warning.title = data.incomplete_reasons.map(r => reason[r]).join(", ");
+    row.append(warning);
   }
   return row;
 }
 
-async function editors(host: HTMLElement, session: ThreadSession, tree_id: string, workspace: string, current: () => boolean, shortcut = false) {
-  const open = element("button", t("在外部编辑器中打开", "Open in external editor"), "primary");
-  open.disabled = true;
-  const status = element("p");
+async function editors(host: HTMLElement, session: ThreadSession, tree_id: string, workspace: string, current: () => boolean) {
+  const status = element("p", t("正在检测编辑器…", "Looking for editors…"));
   status.setAttribute("role", "status");
-  const choice = element("select");
-  choice.setAttribute("aria-label", t("外部编辑器", "External editor"));
-  choice.hidden = true;
-  host.append(choice, open, status);
-  try {
-    const options = await list_external_editors(current);
+  host.replaceChildren(status);
+  const storage = "starscode.editor.executable";
+  const select = element("select");
+  select.setAttribute("aria-label", t("切换编辑器", "Choose an editor"));
+  const path = element("input");
+  path.type = "text";
+  path.autocomplete = "off";
+  path.spellcheck = false;
+  path.placeholder = t("本机 .exe 绝对路径", "Absolute path to a local .exe");
+  path.setAttribute("aria-label", path.placeholder);
+  const open = element("button", t("打开", "Open"), "primary");
+  const save = element("button", t("保存路径", "Save path"), "quiet");
+  try { path.value = localStorage.getItem(storage) ?? ""; } catch { /* Opening without saving remains available. */ }
+  const options = tree_id ? await list_external_editors(current).catch(() => undefined) : [];
+  if (!current()) return;
+  for (const editor of options ?? []) select.append(new Option(editor.label, editor.id));
+  select.append(new Option(t("自定义编辑器…", "Custom editor…"), "custom"),
+    new Option(t("打开文件夹", "Open folder"), "folder"));
+  select.value = !tree_id ? "folder" : path.value || !options?.length ? "custom"
+    : options.find(item => item.id === "vscode")?.id ?? options[0].id;
+  host.classList.add("editor-menu");
+  host.replaceChildren(select, open, path, save, status);
+  function update() {
+    path.hidden = save.hidden = select.value !== "custom";
+    open.disabled = !tree_id && select.value !== "folder";
+    status.textContent = open.disabled ? t("同步会话后即可使用编辑器。也可先保存路径。", "Sync a conversation to open an editor. You can save a path now.")
+      : !options ? t("无法读取已安装的编辑器，可输入路径或打开文件夹。", "Could not detect editors. Enter a path or open the folder.") : "";
+  }
+  function executable() {
+    const value = path.value.trim();
+    if (/^[a-z]:[\\/].+\.exe$/i.test(value) && !/[\p{Cc}"]/u.test(value)) return value;
+    status.textContent = t("请输入本机 .exe 的完整路径，不含引号或参数。", "Enter a full path to a local .exe without quotes or arguments.");
+    path.focus();
+    return "";
+  }
+  save.onclick = () => {
     if (!current()) return;
-    if (!options.length) {
-      status.textContent = t("未检测到支持的编辑器。", "No supported editors found.");
-      return;
+    const value = path.value ? executable() : "";
+    if (path.value && !value) return;
+    try {
+      if (value) localStorage.setItem(storage, value);
+      else localStorage.removeItem(storage);
+      status.textContent = value ? t("已在本机保存。清空后保存可移除路径。", "Saved locally. Save an empty field to remove the path.")
+        : t("已清除路径。", "Path removed.");
+    } catch {
+      status.textContent = t("无法保存路径，仍可直接打开。", "Could not save the path. You can still open it.");
     }
-    choice.append(...options.map(e => new Option(e.label, e.id)));
-    choice.hidden = false;
-    open.disabled = false;
-    open.onclick = async () => {
-      const editor = options.find(e => e.id === choice.value);
-      const { connection } = session;
-      if (!current() || !editor || open.ariaDisabled === "true" || connection.status !== "connected") return;
-      open.ariaDisabled = "true";
-      choice.disabled = true;
-      status.textContent = "";
-      try {
-        await open_in_external_editor({ editor_id: editor.id, workspace, tree_id, ack: connection.negotiated, current });
-        if (current()) status.textContent = t("已交给 ", "Sent to ") + editor.label;
-      } catch {
-        if (current()) status.textContent = t("无法打开项目，请核对本机目录和编辑器安装。", "Couldn’t open the project. Check the local path and editor installation.");
-      } finally {
-        if (current()) {
-          open.ariaDisabled = "false";
-          choice.disabled = false;
-        }
+  };
+  select.onchange = update;
+  update();
+  open.onclick = async event => {
+    const { connection } = session;
+    if (event.detail > 1 || !current() || open.disabled || connection.status !== "connected") return;
+    const custom = select.value === "custom" ? executable() : undefined;
+    if (custom === "") return;
+    open.disabled = select.disabled = save.disabled = path.disabled = true;
+    status.textContent = "";
+    try {
+      if (select.value === "folder") await open_workspace_folder({ workspace, current });
+      else {
+        const target = custom ? { executable: custom } : { editor_id: select.value };
+        await open_in_external_editor({ ...target, workspace, tree_id, ack: connection.negotiated, current });
       }
-    };
-    if (shortcut) {
-      if (options.length === 1) open.click();
-      else choice.focus();
+      if (current()) status.textContent = t("已提交打开请求。", "Open request sent.");
+    } catch {
+      if (current()) status.textContent = t("无法打开项目，请核对目录和编辑器路径。", "Couldn’t open the project. Check the folder and editor path.");
+    } finally {
+      if (current()) open.disabled = select.disabled = save.disabled = path.disabled = false;
     }
-  } catch {
-    if (current()) status.textContent = t("无法读取本机编辑器。", "Couldn’t list local editors.");
-  }
-}
-
-async function git(session: ThreadSession, host: HTMLElement, current: () => boolean, review: () => void) {
-  const { connection, workspace } = session;
-  if (connection.status !== "connected" || !available(session, "workspace_git_summary")) {
-    host.textContent = t("当前连接不提供 Git 摘要。", "Git summary unavailable on this connection.");
-    return;
-  }
-  host.textContent = t("正在读取 Git 摘要…", "Reading Git status…");
-  try {
-    const data = await workspace_git_summary({ ack: connection.negotiated, current, params: { workspace } });
-    if (!current()) return;
-    const view = element("button", "", "quiet status-git");
-    view.title = t("查看当前项目改动", "View current project changes");
-    view.disabled = !available(session, "workspace_diff");
-    view.setAttribute("aria-controls", "diff-panel");
-    view.append(gitRow(data), ...data.subrepos.map(sub => gitRow(sub, sub.path)));
-    view.onclick = () => { if (current()) review(); };
-    host.replaceChildren(view);
-    return data;
-  } catch (error) {
-    if (!current()) return;
-    host.textContent = (error as BridgeError)?.code === "not_git_root"
-      ? t("当前目录不是 Git 工作树根目录。", "This folder isn’t a Git worktree root.")
-      : t("无法读取 Git 摘要，请检查本机 Git 和仓库状态。", "Couldn’t read Git status. Check Git and the repository.");
-  }
+  };
 }
 
 function tokenCount(n: bigint) {
   if (n < 10000n) return n.toLocaleString(locale);
-  const hundreds = (n + 50n) / 100n;
-  return (hundreds / 10n).toString() + (hundreds % 10n ? "." + hundreds % 10n : "") + "k";
+  const unit = n >= 1000000n ? 1000000n : 1000n;
+  const tenths = (10n * n + unit / 2n) / unit;
+  return (tenths / 10n).toString() + (tenths % 10n ? "." + tenths % 10n : "") + (unit === 1000n ? "k" : "m");
 }
 
 function currentContext(session: ThreadSession) {
@@ -125,9 +134,12 @@ function currentContext(session: ThreadSession) {
 function contextBar(session: ThreadSession, host: HTMLElement) {
   host.replaceChildren();
   const value = currentContext(session);
-  if (!value) return;
+  if (!value) {
+    host.textContent = t("暂无上下文数据", "No context data yet");
+    return;
+  }
   const { used, windowSize, at } = value;
-  const name = t("上下文", "Context");
+  const name = t("上下文已用", "Context used");
   const label = element("div", "", "quota-label");
   label.append(element("span", name), element("strong", tokenCount(used) + " / " + tokenCount(windowSize)));
   label.title = used.toLocaleString(locale) + " / " + windowSize.toLocaleString(locale) + " · " + new Date(at).toLocaleString(locale);
@@ -136,181 +148,196 @@ function contextBar(session: ThreadSession, host: HTMLElement) {
 
 export function createWorkspaceStatus(session: ThreadSession, inspector: ReturnType<typeof createInspector>, quotas: () => void) {
   const trigger = document.getElementById("workspace-status")!;
-  const card = document.getElementById("status-card")!;
-  const tasks = element("button", "", "quiet status-tasks");
-  tasks.setAttribute("aria-controls", "task-card");
-  const total = element("span");
-  const failed = element("strong");
-  tasks.append(total, failed);
-  const context = element("div", "", "status-context");
-  const quota = element("div");
-  const meters = element("section", "", "status-meters");
-  const usage = action("usage", t("用量与配额", "Usage & Quotas"), () => {
-    card.hidePopover();
-    quotas();
-  }, "quiet");
-  meters.append(quota, context, usage);
-  let current: (() => boolean) | undefined;
-  let dispose: (() => void) | undefined;
-  let previous = session.root;
-  const summary = element("section");
-  const externalButton = document.getElementById("open-editor")!;
-  const editorPicker = element("section", "", "status-panel editor-picker");
-  editorPicker.popover = "auto";
-  editorPicker.tabIndex = -1;
-  editorPicker.setAttribute("aria-label", externalButton.title);
-  card.after(editorPicker);
-  const name = t("项目与会话状态", "Workspace and session status");
+  const folder = document.querySelector<HTMLButtonElement>("#open-folder")!;
+  const feedback = document.getElementById("folder-feedback")!;
+  const external = document.getElementById("status-editor")!;
+  const shortcut = document.getElementById("open-editor")!;
+  const path = document.getElementById("status-path")!;
+  const refresh = document.querySelector<HTMLButtonElement>("#git-refresh")!;
+  const summary = document.getElementById("git-summary")!;
+  const baseline = element("button", t("基线 Diff", "Baseline diff"), "quiet");
+  baseline.setAttribute("aria-controls", "diff-panel");
+  baseline.onclick = () => inspector.openChanges(baseline, session.workspace, true);
+  refresh.before(baseline);
+  const tasks = document.getElementById("status-tasks")!;
+  const context = document.getElementById("status-context")!;
   const branch = element("span", "", "status-branch");
-  const remaining = element("span");
-  const tokens = element("span");
-  const fallback = starIcon("usage");
-  let owner = session.selectionGuard();
+  const pending = element("span", "", "status-pending");
+  const count = element("span", "", "status-count");
+  const failure = element("strong", "", "status-failed");
+  const remaining = element("span", "", "status-remaining");
+  const quota = createSessionQuota(session, remaining);
+  trigger.append(element("strong", t("概览 ›", "Overview ›")), branch, count, pending, failure, remaining);
+  document.getElementById("all-quotas")!.onclick = quotas;
+  const tree = element("button", "", "quiet");
+  const failed = element("button", "", "quiet");
+  tree.setAttribute("aria-controls", "task-card");
+  failed.setAttribute("aria-controls", "task-card");
+  tree.onclick = () => inspector.showTree(tree);
+  failed.onclick = () => inspector.showFailure(failed);
+  tasks.append(tree, failed);
+
   let project = "";
+  let cleaned = false;
   let connection = session.connection;
   let request = 0;
-  let expiry: number | undefined;
+  let ownsEditor: (() => boolean) | undefined;
+  let previous = session.root;
+  let synced = false;
+  let binding = session.bindingSeq;
 
-  function capsule() {
-    const value = currentContext(session);
-    tokens.textContent = value ? tokenCount(value.used) + "/" + tokenCount(value.windowSize) : "";
-    branch.title = Array.from(branch.childNodes, node => node.textContent).join(" ");
-    const parts = [branch, remaining, tokens].filter(part => part.textContent);
-    const title = [name, ...parts.map(part => part.title || part.textContent)].join(" · ");
-    if (title === trigger.title) return;
-    trigger.replaceChildren(...(parts.length ? parts : [fallback]));
-    trigger.title = title;
-    trigger.setAttribute("aria-label", title);
+  function updateTasks() {
+    const { root } = session;
+    const children = new Map(root?.tree_state.filter(node => node.task_id !== root.tree_id && node.parent_task_id)
+      .map(node => [node.task_id, node.state]));
+    const states = [...children.values()];
+    const running = states.filter(s => s === "running").length;
+    const waiting = states.filter(s => s === "waiting" || s === "admitted" || s === "queued").length;
+    const errors = states.filter(s => s === "failed").length;
+    const prefix = session.caughtUp ? "" : t("上次 · ", "Last · ");
+    count.textContent = root ? prefix + t("子任务 ", "Subtasks ") + children.size : "";
+    failure.textContent = errors ? t("失败 ", "Failed ") + errors : "";
+    tree.disabled = !root;
+    tree.textContent = root ? count.textContent + t(` · 运行中 ${running} · 等待 ${waiting} ›`, ` · Running ${running} · Waiting ${waiting} ›`)
+      : t("暂无本轮任务", "No current tasks");
+    failed.textContent = t("失败 ", "Failed ") + errors;
+    failed.disabled = !errors;
+    failed.classList.toggle("status-failed", !!errors);
   }
 
-  // Only publish an existing, permission-checked result. Expiry removes the
-  // label without reading a provider again.
-  const snapshot: QuotaSnapshot = (provider, bucket) => {
-    const { root } = session;
-    if (provider && provider !== root?.selection.provider) return;
-    window.clearTimeout(expiry);
-    remaining.textContent = remaining.title = "";
-    const percent = bucket?.remaining_percent;
-    const until = Date.parse(bucket?.resets_at ?? bucket?.reset_time ?? "") - Date.now();
-    if (root && session.caughtUp && owner() && root.handoff_state !== "pending" && root.handoff_state !== "unconfirmed"
-        && percent != null && !(until <= 0)) {
-      remaining.textContent = quotaPercent(percent);
-      remaining.title = t("剩余配额 ", "Quota remaining ") + remaining.textContent;
-      if (Number.isFinite(until)) expiry = window.setTimeout(() => snapshot(), Math.min(until, 2147483647));
+  async function refreshGit() {
+    const { workspace, connection } = session;
+    const ticket = ++request;
+    const current = () => ticket === request && workspace === session.workspace && connection === session.connection;
+    const supported = !session.worktreeCleaned && session.allows("workspace_git_summary");
+    refresh.disabled = !supported;
+    branch.replaceChildren();
+    if (session.worktreeCleaned) {
+      refresh.ariaDisabled = "false";
+      summary.textContent = cleanedWorktreeHint;
+      branch.textContent = session.workspaceProject?.branch ?? "";
+      return;
     }
-    capsule();
-  };
-
-  function refreshGit() {
-    const id = ++request;
-    const valid = () => request === id && project === session.workspace && connection === session.connection;
-    void git(session, summary, valid, () => {
-      if (card.matches(":popover-open")) card.hidePopover();
-      inspector.openChanges(trigger);
-    }).then(data => {
-      if (!valid()) return;
-      branch.replaceChildren();
-      if (data) {
-        branch.append(element("bdi", headName(data)), element("span", "+" + data.additions, "git-add"),
-          element("span", "−" + data.deletions, "git-delete"));
-        if (data.incomplete) branch.append(t(" 部分", " Partial"));
+    if (!workspace || connection.status !== "connected" || !supported) {
+      summary.textContent = t("当前连接不提供 Git 摘要。", "Git summary unavailable on this connection.");
+      return;
+    }
+    refresh.ariaDisabled = "true";
+    summary.textContent = t("正在读取 Git 摘要…", "Reading Git status…");
+    try {
+      const data = await workspace_git_summary({ ack: connection.negotiated, current, params: { workspace } });
+      if (!current()) return;
+      const enabled = session.allows("workspace_git_summary");
+      const review = (repo: string) => (button: HTMLButtonElement) => {
+        if (current()) inspector.openChanges(button, repo);
+      };
+      summary.replaceChildren(gitRow(data, "", review(workspace), enabled));
+      // Only direct child names validated by the summary bridge can become
+      // review targets. Never derive a repository from a file or an approval.
+      const base = workspace.replace(/[\\/]+$/, "") + (workspace.includes("\\") ? "\\" : "/");
+      for (const sub of data.subrepos) {
+        if (/^[a-z]:/i.test(base) && /[. ]$|:/.test(sub.path)) continue;
+        summary.append(gitRow(sub, sub.path, review(base + sub.path), enabled));
       }
-      capsule();
+      branch.append(element("bdi", headName(data)), element("span", "+" + data.additions, "git-add"),
+        element("span", "−" + data.deletions, "git-delete"));
+      if (data.incomplete) branch.append(t(" 部分", " Partial"));
+    } catch (error) {
+      if (!current()) return;
+      summary.textContent = (error as BridgeError)?.code === "not_git_root"
+        ? t("当前目录不是 Git 工作树根目录。", "This folder isn’t a Git worktree root.")
+        : t("无法读取 Git 摘要，请检查本机 Git 和仓库状态。", "Couldn’t read Git status. Check Git and the repository.");
+    } finally {
+      if (current()) refresh.ariaDisabled = "false";
+    }
+  }
+  refresh.onclick = () => { if (refresh.ariaDisabled !== "true") void refreshGit(); };
+
+  folder.onclick = async () => {
+    if (folder.ariaDisabled === "true") return;
+    const { workspace, connection } = session;
+    const current = () => workspace === session.workspace && connection === session.connection;
+    feedback.textContent = "";
+    folder.ariaDisabled = "true";
+    try {
+      await open_workspace_folder({ workspace, current });
+    } catch {
+      if (current()) feedback.textContent = t("无法打开文件夹，请核对本机项目路径。", "Couldn’t open the folder. Check the local path.");
+    } finally {
+      if (current()) folder.ariaDisabled = "false";
+    }
+  };
+  path.onfocus = () => window.getSelection()?.selectAllChildren(path);
+
+  let menu: HTMLDialogElement | undefined;
+  function openEditor() {
+    if (shortcut.hidden || menu?.open) return;
+    const dialog = element("dialog", "", "editor-dialog");
+    const title = t("打开项目", "Open project");
+    dialog.setAttribute("aria-label", title);
+    const close = element("button", t("关闭", "Close"), "quiet");
+    const host = element("section");
+    const header = element("header", "", "line");
+    header.append(element("h2", title), close);
+    const { generation, connection, workspace } = session;
+    const tree = session.caughtUp ? session.selectedTree : "";
+    const current = () => dialog.open && generation === session.generation && connection === session.connection
+      && workspace === session.workspace && !session.worktreeCleaned && (!tree || session.caughtUp && tree === session.selectedTree);
+    dialog.append(header, element("p", workspace), host);
+    close.onclick = () => dialog.close();
+    dialog.onclose = () => dialog.remove();
+    menu = dialog;
+    document.body.append(dialog);
+    dialog.showModal();
+    void editors(host, session, tree, workspace, current).then(() => {
+      if (current()) host.querySelector("select")!.focus();
     });
   }
+  shortcut.setAttribute("aria-haspopup", "dialog");
+  shortcut.onclick = openEditor;
 
   function update(finished = false) {
     const { root, workspace } = session;
-    trigger.hidden = !workspace || session.connection.status !== "connected";
-    externalButton.hidden = trigger.hidden || !session.caughtUp || !root || !/^[a-z]:[\\/]/i.test(workspace);
-    if (!owner() || !session.caughtUp) {
-      owner = session.selectionGuard();
-      if (editorPicker.matches(":popover-open")) editorPicker.hidePopover();
-      snapshot();
-    }
-    if (workspace !== project || connection !== session.connection) {
+    const changed = workspace !== project || connection !== session.connection || cleaned !== session.worktreeCleaned;
+    cleaned = session.worktreeCleaned;
+    baseline.hidden = session.workspaceProject?.worktree_state !== "active" || !session.allows("root_worktree_diff");
+    trigger.hidden = !workspace;
+    const local = !cleaned && /^[a-z]:[\\/]/i.test(workspace);
+    if (changed) {
       project = workspace;
       connection = session.connection;
-      request++;
-      branch.replaceChildren();
-      summary.replaceChildren();
-      if (!trigger.hidden) refreshGit();
-    } else if (finished && !trigger.hidden) refreshGit();
-    capsule();
-    if (!current) return;
-    if (!current()) {
-      card.hidePopover();
-      return;
+      document.getElementById("status-project")!.textContent = projectName(session.workspaceProject?.project_root ?? workspace);
+      path.textContent = workspace;
+      feedback.textContent = "";
+      folder.ariaDisabled = "false";
+      folder.disabled = !local || connection.status !== "connected";
+      void refreshGit();
+    } else if (finished) void refreshGit();
+
+    if ((changed || synced !== session.caughtUp || root?.tree_id !== previous?.tree_id) && menu?.open) menu.close();
+    shortcut.hidden = !local || session.connection.status !== "connected";
+    if (changed || !root || !session.caughtUp || !local) {
+      ownsEditor = undefined;
+      external.textContent = cleaned ? "" : !local ? t("仅支持本机目录。", "Local folders only.")
+        : t("同步会话后可用编辑器打开。", "Sync a conversation to open in an editor.");
     }
-    if (!root || !session.caughtUp) return;
-    if (root.tree_state !== previous?.tree_state) {
-      const children = new Map(root.tree_state.filter(node => node.task_id !== root.tree_id && node.parent_task_id)
-        .map(node => [node.task_id, node.state]));
-      const count = [...children.values()].filter(s => s === "failed").length;
-      total.textContent = t("本轮子任务 ", "Subtasks this turn · ") + children.size;
-      failed.textContent = t("失败 ", "Failed · ") + count;
-      failed.classList.toggle("has-failures", count > 0);
+    if (local && root && session.caughtUp && !ownsEditor?.()) {
+      const { tree_id } = root;
+      const valid = (): boolean => ownsEditor === valid && session.caughtUp && session.root?.tree_id === tree_id
+        && workspace === session.workspace;
+      ownsEditor = valid;
+      void editors(external, session, tree_id, workspace, valid);
     }
-    if (root.snapshots !== previous?.snapshots || !previous) contextBar(session, context);
+    if (changed || root?.tree_state !== previous?.tree_state || synced !== session.caughtUp) updateTasks();
+    const items = session.caughtUp ? root!.pending.length : 0;
+    pending.textContent = items ? t("待处理 ", "Pending ") + items : "";
+    if (changed || root?.snapshots !== previous?.snapshots || root?.run_id !== previous?.run_id
+      || synced !== session.caughtUp || binding !== session.bindingSeq) contextBar(session, context);
+    quota.update();
     previous = root;
+    synced = session.caughtUp;
+    binding = session.bindingSeq;
   }
 
-  function close() {
-    current = undefined;
-    previous = null;
-    dispose?.();
-    dispose = undefined;
-    card.replaceChildren();
-    context.replaceChildren();
-    if (document.activeElement === document.body && !trigger.hidden && !document.querySelector("dialog:modal")) {
-      trigger.focus({ preventScroll: true });
-    }
-  }
-
-  tasks.onclick = () => {
-    if (!current?.()) return;
-    card.hidePopover();
-    inspector.showTree(trigger);
-  };
-  card.onbeforetoggle = event => { if (event.newState === "closed") close(); };
-  card.ontoggle = () => {
-    if (!card.matches(":popover-open")) return;
-    if (trigger.hidden) return card.hidePopover();
-    const owns = session.selectionGuard();
-    const synced = session.caughtUp;
-    const valid = (): boolean => current === valid && owns() && synced === session.caughtUp && card.matches(":popover-open");
-    current = valid;
-    const { workspace, root } = session;
-    const heading = element("section");
-    const top = element("div", "", "line");
-    const dismiss = element("button", "×", "quiet icon");
-    dismiss.setAttribute("aria-label", t("关闭", "Close"));
-    dismiss.onclick = () => card.hidePopover();
-    top.append(element("h2", projectName(workspace) || workspace), dismiss);
-    const external = element("div", "", "status-editor");
-    heading.append(top, element("p", workspace), external);
-    tasks.hidden = !synced;
-    external.hidden = externalButton.hidden;
-    card.append(heading, summary, tasks, meters);
-    previous = null;
-    update();
-    card.focus({ preventScroll: true });
-    if (root && !external.hidden) void editors(external, session, root.tree_id, workspace, valid);
-    refreshGit();
-    if (root && synced && root.handoff_state !== "pending" && root.handoff_state !== "unconfirmed") {
-      dispose = mountQuotas(session, quota, valid, { provider: root.selection.provider }, snapshot);
-    }
-  };
-  function openEditor() {
-    if (!session.caughtUp || externalButton.hidden || !session.root) return;
-    const owns = session.selectionGuard();
-    const options = element("div", "", "status-editor");
-    editorPicker.replaceChildren(options);
-    editorPicker.showPopover();
-    editorPicker.focus();
-    const valid = () => owns() && session.caughtUp && editorPicker.matches(":popover-open") && options.isConnected;
-    void editors(options, session, session.root.tree_id, session.workspace, valid, true);
-  }
-  externalButton.onclick = openEditor;
-  return { update, snapshot, openEditor };
+  return { update, snapshot: quota.snapshot, openEditor };
 }

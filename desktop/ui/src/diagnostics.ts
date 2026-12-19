@@ -1,7 +1,7 @@
 import { t, locale } from "./i18n";
 import { createChoice, type ChoiceItem } from "./choice";
 import { failureFields, failureInfo } from "./failure";
-import { DiagnosticsStream, logComponents, logLevels } from "./diagnostics-stream";
+import { DiagnosticsStream, logComponents, logLevels, tailLimit } from "./diagnostics-stream";
 import type { DiagnosticsChange, DiagnosticsRow, DiagnosticsView } from "./diagnostics-stream";
 import type { ThreadSession } from "./session";
 import { element } from "./turn";
@@ -14,9 +14,9 @@ const logTime = new Intl.DateTimeFormat(locale, {
 });
 
 const problems: Partial<Record<LogsError["code"], string>> = {
-  version_mismatch: t("日志专线需要 IPC 1.7", "The log connection requires IPC 1.7"),
-  unsupported_command: t("本机 Core 未授予 diagnostics_logs 能力",
-    "The local Core did not grant diagnostics_logs"),
+  version_mismatch: t("日志专线需要 IPC 2.0", "The log connection requires IPC 2.0"),
+  unsupported_command: t("本机 Core 未授予 diagnostics 能力",
+    "The local Core did not grant diagnostics"),
   diagnostics_unavailable: t("本机 Core 的诊断日志暂不可用",
     "Local Core diagnostics are temporarily unavailable"),
   instance_changed: t("Core 实例已变化，请重试日志连接",
@@ -126,8 +126,8 @@ export function createDiagnostics(session: ThreadSession) {
   const details = document.getElementById("details")!;
   const reconnect = document.getElementById("retry")!;
   const trigger = element("button", t("诊断日志", "Diagnostics"), "quiet log-open");
-  trigger.title = t("打开时单独协商 diagnostics_logs 能力",
-    "Negotiates diagnostics_logs separately when opened");
+  trigger.title = t("打开时单独协商 diagnostics 能力",
+    "Negotiates diagnostics separately when opened");
   trigger.setAttribute("aria-haspopup", "dialog");
   details.querySelector("h2")!.after(trigger);
 
@@ -144,9 +144,12 @@ export function createDiagnostics(session: ThreadSession) {
   form.autocomplete = "off";
   const level = choices(logLevels);
   const component = choices(logComponents);
+  const advanced = element("details");
   const tree = element("input");
   tree.placeholder = t("可选，32 位小写十六进制", "Optional, 32 lowercase hex digits");
   tree.spellcheck = false;
+  tree.oninvalid = () => { advanced.open = true; };
+  advanced.append(element("summary", t("高级筛选", "Advanced filters")), label(t("树 ID", "Tree ID"), tree));
   let logs: Readonly<DiagnosticsView> | undefined;
   let project = "";
   function syncProject() {
@@ -160,10 +163,13 @@ export function createDiagnostics(session: ThreadSession) {
     const items = new Map<string, ChoiceItem>();
     const { sessions, root, selectedTree, connection } = session;
     if (connection.status !== "connected" || panel.hidden || project !== session.workspace) return [];
-    function add(value: string, detail: string) {
-      if (!items.has(value) && !session.isRemoved(value)) items.set(value, { value, label: value, detail });
+    function add(value: string, label: string) {
+      if (!items.has(value) && !session.isRemoved(value)) items.set(value, { value, label, detail: value });
     }
-    if (root && root.tree_id === selectedTree) add(selectedTree, t("当前会话", "Current conversation"));
+    if (root && root.tree_id === selectedTree) {
+      const row = sessions?.items.get(selectedTree);
+      add(selectedTree, [t("当前会话", "Current conversation"), row && "title" in row && row.title].filter(Boolean).join(" · "));
+    }
     if (sessions && (sessions.recent ? session.hasRecent : session.hasIndex)) {
       for (const [id, row] of sessions.items) {
         add(id, ("title" in row && row.title) || t("当前项目已加载会话", "Loaded conversation in current project"));
@@ -177,19 +183,19 @@ export function createDiagnostics(session: ThreadSession) {
     return Array.from(items.values());
   }
   const known = createChoice({
-    label: t("选择树", "Choose tree"), value: () => "", items: knownTrees,
+    label: t("选择会话", "Choose conversation"), value: () => tree.value, items: knownTrees,
     current: () => !panel.hidden && session.connection.status === "connected" && project === session.workspace,
     onPick(id) {
       tree.value = id;
       tree.setCustomValidity("");
-      tree.focus();
+      form.requestSubmit();
     },
   });
   known.menu.addEventListener("beforetoggle", event => {
     if (event.newState === "open") syncProject();
   }, true);
   const treeField = element("div", "", "log-tree");
-  treeField.append(label(t("树 ID", "Tree ID"), tree), known.root);
+  treeField.append(known.root, advanced);
   const apply = element("button", t("应用筛选", "Apply filters"), "primary");
   const clear = element("button", t("清除筛选", "Clear filters"), "quiet");
   clear.type = "button";
@@ -216,8 +222,8 @@ export function createDiagnostics(session: ThreadSession) {
   const footer = element("footer", "", "line");
   const snapshot = element("span");
   const dropped = element("span");
-  const truncated = element("span", t("本窗口仅保留最新 256 条实时记录",
-    "Only the latest 256 live entries are kept in this window"), "log-warning");
+  const truncated = element("span", t(`本窗口仅保留最新 ${tailLimit} 条实时记录`,
+    `Only the latest ${tailLimit} live entries are kept in this window`), "log-warning");
   footer.append(snapshot, dropped, truncated);
   panel.append(header, form, tools, viewport, footer);
   document.getElementById("settings-content")!.append(panel);
@@ -362,27 +368,33 @@ export function createDiagnostics(session: ThreadSession) {
     tail.replaceChildren();
     retry.onclick = null;
     form.reset();
+    advanced.open = false;
     tree.setCustomValidity("");
+    known.refresh();
   }
   tree.oninput = () => tree.setCustomValidity("");
   form.onsubmit = event => {
     event.preventDefault();
     if (apply.ariaDisabled === "true") return;
     if (syncProject()) {
-      tree.focus();
+      known.refresh();
+      known.focus();
       return;
     }
     if (!stream.open({ level: level.value, component: component.value, tree_id: tree.value })) {
+      advanced.open = true;
       tree.setCustomValidity(t("请输入 32 位小写十六进制树 ID，或留空。",
         "Enter a 32-digit lowercase hexadecimal tree ID or leave blank."));
       tree.reportValidity();
-    }
+    } else known.refresh();
   };
   clear.onclick = () => {
     if (clear.ariaDisabled === "true") return;
     syncProject();
     form.reset();
+    advanced.open = false;
     tree.setCustomValidity("");
+    known.refresh();
     stream.open();
   };
   older.onclick = () => page("older");

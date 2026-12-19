@@ -1,5 +1,6 @@
+import { supportsMethod } from "./protocol-helpers";
 import { t, locale } from "./i18n";
-import { failureOf, failureSlot } from "./failure";
+import { credentialFailure, failureOf, failureSlot, focusRepairField } from "./failure";
 import { createChoice, type ChoiceItem } from "./choice";
 import { loadChoices, type SavedSource } from "./settings-choices";
 import { preset_models_discover } from "./bridge";
@@ -25,7 +26,8 @@ export function setupModels(
   const title = form.querySelector<HTMLElement>("#setup-manual-title")!;
   const hint = form.querySelector<HTMLElement>("#setup-source")!;
   const status = form.querySelector<HTMLElement>("#setup-discovery")!;
-  const problem = failureSlot("diagnostics");
+  const problem = failureSlot(f => credentialFailure(f)
+    ? { label: t("定位凭据", "Locate credentials"), run: () => focusRepairField(password) } : "diagnostics");
   status.after(problem.host);
   const retry = form.querySelector<HTMLButtonElement>("#setup-retry")!;
   const cancel = form.querySelector<HTMLButtonElement>("#setup-cancel")!;
@@ -195,7 +197,7 @@ export function setupModels(
     }
     attempted = true;
     problem.show();
-    if (!ack.capabilities.includes("preset_models_discover")) {
+    if (!supportsMethod(ack, "preset_models_discover")) {
       status.textContent = t("本次连接不支持保存前查询，可选离线建议。",
         "This connection can’t query before saving. Choose an offline suggestion.");
       return;
@@ -211,7 +213,7 @@ export function setupModels(
     status.textContent = locale === "zh-CN" ? `正在从 ${url} 获取账号模型…` : `Fetching account models from ${url}…`;
     try {
       const report = await preset_models_discover({ ack, current, signal: controller.signal,
-        params: { preset_id: preset, api_key: password.value, timeout_ms: 5000 } });
+        params: { preset_id: preset, api_key: password.value, timeout_ms: 10000 } });
       if (!current()) return;
       status.textContent = t("远端账号 · ", "Remote account · ") + discoverySummary(report);
       problem.show(report.failure);
@@ -235,7 +237,7 @@ export function setupModels(
       populate([]);
     }
     password.setCustomValidity("");
-    retry.hidden = !preset || !password.value || !connection()?.capabilities.includes("preset_models_discover");
+    retry.hidden = !preset || !password.value || !supportsMethod(connection(), "preset_models_discover");
     retry.textContent = t("获取账号模型", "Fetch account models");
     changed();
   };

@@ -1,23 +1,28 @@
+import { supportsVideoInput, videoMime, supportsMethod } from "./protocol-helpers";
+import { openRewind } from "./rewind";
 import { createRoleChoice, type RoleDraft } from "./role-choice";
 import { agentNames, driverAgent, markModel } from "./agent-mark";
 import { t } from "./i18n";
 import { failureOf, failureSlot } from "./failure";
-import { cancel_run, config_get, get_turn_handoff, observedImageInput, requiresTurnTicket, start_turn } from "./bridge";
+import { cancel_run, config_get, get_turn_handoff, observedImageInput, start_turn } from "./bridge";
 import { afterRefusal, confirmation, confirmedFailure, nextPreparation, observeReceipt, type Attempt, type PreparedTransfer } from "./handoff-recovery";
 import { importStatus } from "./handoff-import";
 import { supportsShared } from "./shared-wire";
-import { maxHandoffBytes, maxInputBytes, supportsVideoInput, videoMime } from "./types";
+import { maxHandoffBytes, maxInputBytes } from "./types";
 import { createHandoff, prepareTransfer, transferTarget } from "./handoff";
 import { hasInputHistory } from "./history";
 import { createMediaPicker, imageLimits, mediaFailure, mediaListProblem, stageMedia } from "./media-input";
 import { httpProtocol } from "./model-presets";
-import { catalogModel, sameModel, sources, type TurnModel } from "./model-candidates";
+import { catalogModel, readCatalog, sameModel, sources, type TurnModel } from "./model-candidates";
+import { recoveryModels } from "./route-recovery";
 import { admission, createModelPicker } from "./model-picker";
+import { createTaskOptions } from "./task-options";
 import { createProfilePicker } from "./profile-picker";
 import { createProfileReader, profileProblem, profileRejected } from "./profiles";
-import type { ThreadSession } from "./session";
+import { cleanedWorktreeHint, type ThreadSession } from "./session";
+import { openWorktreePicker, worktreeLabel } from "./workspace-picker";
 import { createSteering } from "./steering";
-import { antigravityProblem, attachmentProblem, attachmentTarget, automaticStarHint, choices, currentProfile, element, modelHint, nextTurn, uncertainWrites, writeError, type Draft, type Field, type HandoffRequest } from "./turn";
+import { antigravityProblem, attachmentProblem, attachmentTarget, automaticStarHint, choices, currentProfile, element, modelHint, nextTurn, permissionSummary, textProblem, uncertainWrites, writeError, type Draft, type Field, type HandoffRequest } from "./turn";
 import type { BridgeError, Failure, Negotiated, RootView, RunParams, StartTurnParams, TreeEvent } from "./types";
 
 function issue(message: string, error: unknown) {
@@ -30,9 +35,11 @@ import "./composer.css";
 // available for verification even after the running controls disappear.
 type ComposerDraft = Draft & RoleDraft & {
   picked?: { edit: { value: string }; configured: boolean };
+  inferredDriver?: { value: string };
   cancelNotice?: { message: string; failure: Failure | undefined };
   checkingModel?: boolean;
   preparingHandoff?: boolean;
+  recovery?: { node: HTMLElement; current(): boolean; takeover?: boolean };
   inherited?: TurnModel;
   readOnlyReason?: { message: string; failure: Failure | undefined };
   attempt?: Attempt & {
@@ -70,10 +77,12 @@ function show(node: HTMLElement, text: string) {
   node.hidden = !text;
 }
 
-export function createComposer(session: ThreadSession, workflowRecords: HTMLButtonElement, mediaRecords: HTMLButtonElement) {
+export function createComposer(session: ThreadSession, workflowRecords: HTMLButtonElement, mediaRecords: HTMLButtonElement,
+  openWorkspace: (path: string) => void) {
   const panel = element("section", "", "composer");
   panel.setAttribute("aria-label", t("轮次控制", "Turn controls"));
   const last = element("details", "", "last");
+  const sendStatus = element("button", "", "quiet send-status");
   const receipt = element("summary", t("最近一次发送回执", "Last send receipt"));
   const sentIds = element("p", "", "hint");
   const sent = element("p", "", "sent");
@@ -83,20 +92,18 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
   const active = element("p", "", "hint");
   const planned = element("p");
   const restore = element("button", t("撤销换模", "Undo model change"), "quiet restore-model");
-  const manual = element("button", "", "quiet access");
-  const permission = element("span");
-  manual.append(icon("M12 2 4 5v6c0 5 4 9 8 11 4-2 8-6 8-11V5z M9 12l2 2 4-4"), permission);
+  const manual = element("button", t("高级", "Advanced"), "quiet access");
   const settings = element("section", "", "turn-settings");
   settings.id = "turn-settings";
   settings.popover = "auto";
   settings.tabIndex = -1;
-  settings.setAttribute("aria-label", t("模式、恒星与完整绑定", "Mode, star and full binding"));
+  settings.setAttribute("aria-label", t("职责、恒星与模型绑定", "Role, star and model binding"));
   manual.popoverTargetElement = settings;
   manual.setAttribute("aria-controls", settings.id);
   const note = element("p", "", "hint");
   const fields = element("div", "", "choices");
   const reset = element("button", t("清除选择", "Clear selection"), "quiet");
-  const labels = { driver: t("后端", "Driver"), model: t("完整模型引用", "Full model reference"), mode: t("请求模式", "Requested mode"), provider: t("实例 ID 校验", "Verify instance ID"), role: t("根任务职责", "Root task role") };
+  const labels = { driver: t("后端", "Driver"), model: t("完整模型引用", "Full model reference"), provider: t("实例 ID 校验", "Verify instance ID"), role: t("根任务职责", "Root task role") };
   const input = element("textarea");
   input.id = "draft";
   input.rows = 2;
@@ -104,7 +111,7 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
   input.setAttribute("aria-keyshortcuts", "Control+Enter");
   const controls = {
     input, driver: select("native", "codex", "claude", "acp"), model: field("provider/model"),
-    mode: select("agent", "plan"), provider: field(t("可选，核对模型前缀", "Optional, check the model prefix")),
+    provider: field(t("由模型前缀填入", "Filled from model prefix")),
   };
   const roleField = element("div", "", "root-role");
   const roleSlot = element("div");
@@ -115,16 +122,17 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
   advanced.append(advancedFields);
   const antigravity = new Option("antigravity · Gemini", "antigravity");
   controls.driver.add(antigravity);
-  controls.mode.setAttribute("aria-label", t("下一轮请求模式", "Requested mode for next turn"));
-  controls.mode.title = t("下一轮请求模式", "Requested mode for next turn");
-  for (const key of ["mode", "driver", "provider", "model"] as const) {
+  for (const key of ["driver", "provider", "model"] as const) {
     const label = element("label", labels[key]);
     label.append(controls[key]);
-    (key === "mode" ? fields : advancedFields).append(label);
+    advancedFields.append(label);
   }
   fields.append(roleField, advanced);
+  settings.onbeforetoggle = event => {
+    if (event.newState === "open") fields.prepend(roleField);
+  };
   const caption = element("div", "", "line");
-  const heading = element("h3", t("模式与绑定", "Mode and binding"));
+  const heading = element("h3", t("模型绑定与职责", "Model binding and role"));
   const done = element("button", t("完成", "Done"), "quiet");
   done.onclick = () => {
     settings.hidePopover();
@@ -132,7 +140,7 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
   };
   caption.append(heading, done);
   const roleActions = element("div", "", "line role-actions");
-  settings.append(caption, active, planned, roleActions, fields, note, last);
+  settings.append(caption, active, planned, roleActions, fields, note);
 
   function showSettings(open: boolean) {
     if (open) {
@@ -140,11 +148,12 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
       settings.scrollTop = 0;
     } else if (settings.matches(":popover-open")) settings.hidePopover();
   }
-  // Keep the local template receipt even if a later connection lacks turn_effort.
+  // Keep the local template receipt even if a later connection lacks the model catalog.
   const profiledTrees = new Set<string>();
   const picker = createModelPicker(session, () => draft, profiledTrees, input, ({ driver, model, provider, effort }, item) => {
+    const takeover = draft.recovery?.takeover && draft.recovery.current();
     delete draft.effort;
-    draft.edits.driver = { value: driver };
+    draft.inferredDriver = draft.edits.driver = { value: driver };
     draft.edits.model = { value: model };
     draft.picked = { edit: draft.edits.model, configured: item.configured !== false };
     draft.edits.provider = { value: provider };
@@ -153,6 +162,11 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
       rememberOptions(driver, model, item.efforts ?? []);
     }
     edited();
+    if (takeover) {
+      draft.takeover = true;
+      update();
+      sendDraft(true);
+    }
   }, () => {
     showSettings(true);
     settings.focus();
@@ -162,34 +176,38 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
   }, message => {
     if (draft.unresolvedAt === undefined) draft.error = message;
     update();
-  });
+  }, () => !!draft.recovery?.takeover);
   picker.trigger.onclick = () => {
     showSettings(false);
     if (main?.message) refreshMain(true);
   };
-  const roles = createProfilePicker(session, panel, () => draft, edited, watchProfile, manual);
+  const roles = createProfilePicker(session, panel, () => draft, () => {
+    taskOptions.close();
+    showSettings(false);
+    edited();
+  }, watchProfile, input);
   roles.trigger.onclick = () => {
     if (picker.menu.matches(":popover-open")) picker.menu.hidePopover();
-    if (draft.effort || choices.some(key => draft.edits[key])) {
-      showSettings(true);
-      heading.textContent = t("选用恒星前请先清除选择", "Clear your selection before choosing a star");
-      reset.focus();
-      return;
-    }
     showSettings(false);
     roles.open();
   };
+  const taskOptions = createTaskOptions(session, () => draft, edited, roles, roleField);
   const profileModel = element("button", "", "quiet profile-model");
   profileModel.popoverTargetElement = settings;
-  models.append(picker.trigger, profileModel);
-  roleActions.append(roles.trigger, roles.clear, restore, reset);
+  models.append(picker.trigger, profileModel, taskOptions.role, taskOptions.agents);
+  roleActions.append(restore, reset);
 
   const editor = element("div", "", "editor");
   const footer = element("div", "", "editor-footer");
   const shortcut = element("span", "", "shortcut");
   shortcut.id = "draft-shortcut";
   input.setAttribute("aria-describedby", shortcut.id);
-  footer.append(shortcut, manual);
+  const worktree = element("button", "+ " + worktreeLabel, "quiet worktree-new");
+  worktree.setAttribute("aria-haspopup", "dialog");
+  worktree.onclick = () => void openWorktreePicker(session, openWorkspace);
+  const cleaned = element("p", cleanedWorktreeHint, "cleaned-worktree");
+  cleaned.setAttribute("role", "status");
+  footer.append(worktree, shortcut, manual);
   const drop = element("div", t("松开以添加附件", "Drop to add files"), "image-drop");
   drop.hidden = true;
   const notices = element("div", "", "turn-notices");
@@ -197,6 +215,22 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
   notices.hidden = true;
   const activity = element("div", "", "activity");
   const messages = element("div", "", "messages");
+  messages.id = "turn-messages";
+  messages.popover = "auto";
+  const noticeLabel = t("发送提示与回执", "Send details and receipts");
+  messages.setAttribute("aria-label", noticeLabel);
+  const expand = element("button", "", "quiet notice-summary");
+  const summary = element("span");
+  summary.setAttribute("role", "status");
+  expand.append(summary);
+  expand.popoverTargetElement = messages;
+  sendStatus.popoverTargetElement = messages;
+  sendStatus.setAttribute("aria-controls", messages.id);
+  sendStatus.onclick = () => { last.open = !last.hidden; };
+  expand.setAttribute("aria-controls", messages.id);
+  expand.setAttribute("aria-label", noticeLabel);
+  expand.setAttribute("aria-describedby", "notice-summary");
+  summary.id = "notice-summary";
   const hint = element("p", "", "hint");
   const feedback = element("p", "", "feedback");
   const sendFailure = failureSlot();
@@ -212,7 +246,14 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
   hint.id = "turn-hint";
   feedback.setAttribute("role", "status");
   feedback.tabIndex = 0;
-  const handoff = createHandoff(session, input, submit, currentHash);
+  const recovery = element("div", "", "turn-recovery");
+  const limit = element("p", "", "feedback");
+  limit.setAttribute("role", "status");
+  const handoff = createHandoff(session, input, submit, currentHash, error => {
+    if (!recover(draft, error)) return false;
+    update();
+    return true;
+  });
   const recheck = element("button", t("核实投递", "Check delivery"), "quiet");
   recheck.hidden = true;
   let catalog = 0;
@@ -223,14 +264,14 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
   } | undefined;
   settings.append(handoff.details);
   function mediaLocked() {
-    return steering.editing || session.deleteBlocked || session.workflowTree || !!draft.readOnlyReason
+    return session.worktreeCleaned || steering.editing || session.deleteBlocked || session.workflowTree || !!session.root?.archived_at || !!draft.readOnlyReason
       || !!draft.sending || draft.unresolvedAt !== undefined || !!retry || handoff.reviewing
       || session.root?.handoff_state === "unconfirmed" && delivery?.state !== "unsent";
   }
   const mainPanel = document.querySelector("main")!;
   let viewGeneration = 0;
   function inAgentPanel() {
-    return mainPanel.dataset.panel !== "workflow" && mainPanel.dataset.panel !== "profile";
+    return mainPanel.dataset.panel === "agent";
   }
   // A workbench switch does not require a session event. Repaint any
   // thumbnails whose previous decode was cancelled when leaving the view.
@@ -300,23 +341,22 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
   const archive = element("div", "", "project-records");
   archive.append(workflowRecords, mediaRecords);
   document.getElementById("activity-panel")!.append(archive);
-  activity.append(recheck, check);
-  document.getElementById("turn-tools")!.append(preview, cancel);
-  messages.append(feedback, sendFailure.host, cancelFailure.host, hint);
-  notices.append(messages, activity);
+  const mediaStatus = attachments.row.querySelector<HTMLElement>(".image-status")!;
+  const compress = attachments.row.querySelector<HTMLButtonElement>(".image-compress")!;
+  activity.append(recheck, check, compress);
+  messages.append(feedback, sendFailure.host, cancelFailure.host, mediaStatus, hint, last);
+  notices.append(sendStatus, expand, activity, messages);
   actions.append(attachments.pick, handoff.materials, models, steering.toggle, send, picker.menu);
-  editor.append(attachments.row, input, actions, drop);
-  const card = element("dialog", "", "cancel-run");
+  editor.append(steering.strip, attachments.row, input, actions, drop);
+  const card = element("div", "", "cancel-run");
+  card.hidden = true;
+  card.setAttribute("role", "group");
   card.setAttribute("aria-label", t("确认取消整轮", "Confirm cancellation"));
-  const identity = element("p");
-  const keep = element("button", t("继续运行", "Keep running"));
-  const confirm = element("button", t("确认取消整轮", "Confirm cancellation"), "danger");
-  const buttons = element("div", "", "line");
-  keep.autofocus = true;
-  buttons.append(keep, confirm);
-  card.append(element("h3", t("取消当前轮次及其所有活动子任务？", "Cancel this turn and all its active subtasks?")), identity, buttons);
-  document.body.append(card);
-  panel.append(notices, editor, footer, settings);
+  const keep = element("button", t("返回 · Esc", "Back · Esc"), "quiet");
+  const confirm = element("button", "", "danger");
+  card.append(confirm, keep);
+  document.getElementById("turn-tools")!.append(preview, cancel, card);
+  panel.append(notices, cleaned, limit, recovery, editor, footer, settings, taskOptions.stars, taskOptions.planets);
   panel.hidden = true;
   document.getElementById("compose-stage")!.append(panel);
 
@@ -343,7 +383,7 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
   let limits = imageLimits(undefined);
   function updateImageLimits(ack?: Negotiated) {
     const { driver, provider } = attachmentTarget(session, draft, main?.binding);
-    if (!ack?.capabilities.includes("config_manage") || !provider ||
+    if (!ack || !supportsMethod(ack, "config_get") || !provider ||
         !(driver === "acp" || driver === "native" && draft.attachment && !videoMime(draft.attachment[0].file.type))) {
       imageConfig = undefined;
     } else if (imageConfig?.provider !== provider || imageConfig.ack !== ack || imageConfig.draft !== draft) {
@@ -369,7 +409,7 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
     const { driver, provider } = attachmentTarget(session, owner, main?.binding);
     const items = owner.attachment;
     if (!items?.length) return true;
-    if (ack.capabilities.includes("config_manage") && provider
+    if (supportsMethod(ack, "config_apply") && provider
       && (driver === "acp" || driver === "native" && !videoMime(items[0].file.type))) {
       const request: NonNullable<typeof imageConfig> = { draft: owner, provider, ack, checking: true };
       imageConfig = request;
@@ -403,7 +443,7 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
   // neither exclude a profile nor be carried over to a continuation.
   function refreshMain(force = false) {
     const { workspace, selectedTree, connection, generation } = session;
-    if (!workspace || selectedTree || connection.status !== "connected" || !connection.negotiated.capabilities.includes("config_catalog")) {
+    if (!workspace || selectedTree || session.worktreeCleaned || connection.status !== "connected" || !connection.negotiated.capabilities.includes("profiles")) {
       main = undefined;
       return;
     }
@@ -444,7 +484,7 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
     if (!selected) return false;
     const { connection, selectedTree, root } = session;
     const caps = connection.status === "connected" && connection.negotiated.capabilities;
-    const allowed = caps && caps.includes("turn_effort") && caps.includes("turn_selection") && caps.includes("config_catalog")
+    const allowed = caps && caps.includes("core") && caps.includes("profiles")
       && !locked && (!selectedTree || root?.effort_locked === false) && driver && model.includes("/")
       && (!draft.edits.provider || model.split("/", 1)[0] === draft.edits.provider.value);
     let levels: string[] | undefined;
@@ -465,24 +505,27 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
   let roleMenu: { current(): boolean; choice: ReturnType<typeof createRoleChoice> } | undefined;
   function updateRole(locked: boolean) {
     const { workspace, generation, connection, selectedTree, root } = session;
-    if (roleMenu && (locked || !roleMenu.current())) {
+    const inherited = root?.selection.role ?? "general";
+    const syncing = !!selectedTree && (!session.caughtUp || root?.tree_id !== selectedTree);
+    if (roleMenu && (locked || syncing || !roleMenu.current())) {
       roleMenu.choice.close();
       roleMenu = undefined;
     }
-    if (locked || selectedTree || connection.status !== "connected" || !connection.negotiated.capabilities.includes("turn_selection")) {
-      roleSlot.textContent = selectedTree ? root?.selection.role ?? t("待核实", "Unverified") : draft.edits.role?.value ?? "general";
+    if (locked || syncing || connection.status !== "connected" || !connection.negotiated.capabilities.includes("core")) {
+      roleSlot.textContent = draft.edits.role?.value ?? (syncing ? t("待核实", "Unverified") : inherited);
       return;
     }
     if (!roleMenu) {
       const owner = draft;
       const current = () => draft === owner && connection === session.connection && generation === session.generation
-        && workspace === session.workspace && !session.selectedTree && !session.workflowTree && !session.deleteBlocked
-        && !draft.profile && connection.negotiated.capabilities.includes("turn_selection");
+        && workspace === session.workspace && selectedTree === session.selectedTree && !session.workflowTree && !session.deleteBlocked
+        && (!selectedTree || session.caughtUp && root?.selection === session.root?.selection)
+        && !draft.profile && connection.negotiated.capabilities.includes("core");
       const choice = createRoleChoice({
-        ack: connection.negotiated, owner, current, value: () => owner.edits.role?.value ?? "general", label: labels.role,
+        ack: connection.negotiated, owner, current, value: () => owner.edits.role?.value ?? inherited, label: labels.role,
         onPick(role) {
           if (!current() || role === "web") return;
-          if (role === "general") delete owner.edits.role;
+          if (role === inherited) delete owner.edits.role;
           else owner.edits.role = { value: role };
           edited();
         },
@@ -495,6 +538,7 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
 
   function refreshModels() {
     ++catalog;
+    if (draft) delete draft.recovery;
     imageConfig = undefined;
     if (delivery) delete delivery.restore;
     handoff.invalidate();
@@ -507,6 +551,8 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
 
   function edited() {
     retry = undefined;
+    delete draft.recovery;
+    delete draft.skip_history_media;
     roleMenu?.choice.close();
     // Clearing a previously empty field after editing is still a new draft.
     draft.revision = (draft.revision ?? 0) + 1;
@@ -515,19 +561,23 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
   }
 
   function nextRequest() {
+    if (session.worktreeCleaned) return cleanedWorktreeHint;
     if (session.deleteBlocked) return t("正在确认删除结果，草稿和下一轮选择暂时只读。",
       "Checking the deletion result. Your draft and next-turn settings are read-only.");
+    if (session.root?.archived_at) return t("此会话已归档，请先恢复后再发送或编辑。",
+      "Restore this conversation from the archive before sending or editing.");
     if (draft.readOnlyReason) return draft.readOnlyReason.message;
     if (session.root?.handoff_state === "unconfirmed" && delivery?.state !== "unsent") return delivery?.state === "checking"
       ? t("正在核实原交接回执…", "Checking the original handoff receipt…") : modelHint("handoff_delivery_unconfirmed");
     if (draft.preparingHandoff) return t("正在准备交接文字…", "Preparing conversation text for handoff…");
     if (draft.checkingModel) return t("正在核对模型…", "Checking model…");
+    if (bindingCheck?.()) return t("正在核对模型后端…", "Checking the model driver…");
     if (pickedTarget(draft) && session.connection.status === "connected"
-        && !session.connection.negotiated.capabilities.includes("config_catalog")) {
+        && !session.connection.negotiated.capabilities.includes("profiles")) {
       return t("缺少模型目录权限，无法复核已选模型。请重连或撤销换模。",
         "Cannot verify the selected model without catalog access. Reconnect or undo the model change.");
     }
-    const next = nextTurn(session, draft, session.root?.effort_locked ?? profiledTrees.has(session.selectedTree), main?.binding);
+    const next = nextTurn(session, draft, profiledTrees.has(session.selectedTree), main?.binding);
     if (typeof next !== "string" && retry?.valid()) return retry.request;
     if (typeof next !== "string" && !draft.profile && !draft.edits.model && main?.message) return main.message;
     if (typeof next === "string" || !draft.attachment || session.connection.status !== "connected") return next;
@@ -539,10 +589,11 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
     return !!draft.attachment || /\P{White_Space}/u.test(text);
   }
 
-  // A downgraded connection cannot distinguish a cold frozen profile or
-  // preview archived user messages. Keep the explicit flow in either case.
+  // Known stars go straight to review. For a cold tree the Core probe
+  // decides whether shared history is available before anything is sent.
   function automaticHandoff() {
-    return session.root?.effort_locked === false && session.connection.status === "connected" && supportsShared(session.connection.negotiated);
+    return !profiledTrees.has(session.selectedTree) && !session.workflowTree
+      && session.connection.status === "connected" && supportsShared(session.connection.negotiated);
   }
 
   // A later explicit selection, even of the same revision, owns a new check.
@@ -567,7 +618,7 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
 
   function confirmedTarget() {
     const { connection, generation, root } = session;
-    return target && card.open && connection.status === "connected"
+    return target && !card.hidden && connection.status === "connected"
       && target.connection === connection && target.workspace === session.workspace && target.instance === connection.negotiated.instance_id && target.generation === generation
       && target.tree_id === root?.tree_id && target.run_id === root.run_id && canCancel();
   }
@@ -579,7 +630,8 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
 
   function update(event?: TreeEvent) {
     const { workspace, selectedTree, root, connection, workflowTree } = session;
-    handoff.update(event?.type === "handoff.compacted");
+    const profiled = profiledTrees.has(selectedTree);
+    handoff.update(event?.type === "handoff.compacted", profiled);
     picker.update();
     refreshMain();
     panel.hidden = !workspace || connection.status === "closed";
@@ -590,7 +642,8 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
       if (draft) roles.update();
       showSettings(false);
       notices.hidden = preview.hidden = cancel.hidden = true;
-      if (card.open) closeCancel();
+      if (target) closeCancel();
+      if (messages.matches(":popover-open")) messages.hidePopover();
       return;
     }
     const group = draftsFor(selectedTree);
@@ -598,12 +651,15 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
     if (draft !== current) {
       leaveEditor();
       attachments.reset();
+      taskOptions.close();
       draft = current;
       group.set(workspace, draft);
       last.open = false;
       showSettings(false);
+      if (messages.matches(":popover-open")) messages.hidePopover();
     }
-    if (card.open && !confirmedTarget()) closeCancel();
+    if (target && !confirmedTarget()) closeCancel();
+    if (target) describeCancel();
     checkDelivery(event);
     if (retry && !retry.valid()) retry = undefined;
     steering.render(draft, event);
@@ -613,26 +669,29 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
       if (controls[name].value !== value) controls[name].value = value;
     }
     const selected = choices.filter((name) => draft.edits[name]);
-    const profiled = root?.effort_locked ?? profiledTrees.has(selectedTree);
     const stagedRole = !!draft.profile;
     roles.update();
-    if (workflowTree || guiding) showSettings(false);
+    cleaned.hidden = !session.worktreeCleaned;
+    worktree.hidden = !!selectedTree || !session.allows("root_worktree_create") || !!session.workspaceProject?.worktree_id;
+    worktree.disabled = !!draft.sending;
+    if (workflowTree || guiding || session.worktreeCleaned) showSettings(false);
     // A cold tree can be identified after a user has already typed a draft.
     // Keep that text copyable without offering a normal turn.
-    editor.hidden = workflowTree && !draft.edits.input && !draft.attachment;
-    actions.hidden = workflowTree;
+    editor.hidden = (workflowTree || session.worktreeCleaned) && !draft.edits.input && !draft.attachment;
+    actions.hidden = workflowTree || session.worktreeCleaned;
     manual.hidden = workflowTree || guiding;
-    footer.hidden = workflowTree;
+    footer.hidden = workflowTree || session.worktreeCleaned;
     models.hidden = attachments.pick.hidden = guiding;
     editor.classList.toggle("guiding", guiding);
-    picker.trigger.hidden = fields.hidden = reset.hidden = stagedRole;
+    picker.trigger.hidden = fields.hidden = reset.hidden = false;
+    roleField.hidden = stagedRole;
     profileModel.hidden = !stagedRole;
-    if (!selected.length || !settings.matches(":popover-open")) heading.textContent = stagedRole ? t("恒星绑定", "Star binding") : t("模式与绑定", "Mode and binding");
-    const capable = connection.status !== "connected" || connection.negotiated.capabilities.includes("turn_selection");
+    heading.textContent = stagedRole ? t("恒星绑定", "Star binding") : t("模型绑定与职责", "Model binding and role");
+    const capable = connection.status !== "connected" || connection.negotiated.capabilities.includes("core");
     antigravity.disabled = connection.status !== "connected" || !!antigravityProblem(connection.negotiated);
     // Keep the confirmed draft copyable, but do not accept edits a late
     // delete receipt would discard. The lock follows this tree across views.
-    const deleting = session.deleteBlocked;
+    const deleting = session.worktreeCleaned || session.deleteBlocked || !!root?.archived_at;
     if (deleting && draft.sending) draft.revision = (draft.revision ?? 0) + 1;
     const video = draft.attachment && videoMime(draft.attachment[0].file.type);
     const mediaDriver = attachmentTarget(session, draft, main?.binding).driver;
@@ -643,34 +702,32 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
     if (attachments.pick.disabled) leaveEditor();
     input.readOnly = deleting || workflowTree;
     manual.disabled = deleting || workflowTree;
-    picker.trigger.disabled = manual.disabled || stagedRole;
+    picker.trigger.disabled = manual.disabled;
+    taskOptions.update(deleting || workflowTree || !!draft.sending || draft.unresolvedAt !== undefined);
     if ((deleting || workflowTree || guiding) && picker.menu.matches(":popover-open")) picker.menu.hidePopover();
-    for (const name of ["driver", "model", "provider", "mode"] as const) {
-      controls[name].disabled = deleting || stagedRole || workflowTree || !capable || profiled && name === "mode";
+    for (const name of ["driver", "model", "provider"] as const) {
+      controls[name].disabled = deleting || workflowTree || !capable;
     }
-    updateRole(deleting || stagedRole || workflowTree || guiding || profiled || !!draft.sending);
-    reset.disabled = deleting || stagedRole || workflowTree || (!selected.length && !draft.effort);
+    updateRole(deleting || stagedRole || workflowTree || guiding || !!draft.sending || draft.unresolvedAt !== undefined);
+    reset.disabled = deleting || workflowTree || (!selected.length && !draft.effort);
     const staged = controls.model.value || controls.driver.value || controls.provider.value;
-    restore.hidden = !staged || stagedRole || workflowTree;
+    restore.hidden = !staged || workflowTree;
     restore.disabled = deleting;
-    const binding = main?.binding;
-    if (binding && !selectedTree) draft.inherited = binding;
+    const binding = draft.profile?.automatic ? undefined : draft.profile ?? main?.binding;
+    if (main?.binding && !selectedTree) draft.inherited = main.binding;
     const source = root?.selection;
     const driver = controls.driver.value || source?.driver || (controls.model.value ? "native" : binding?.driver);
     const reference = controls.model.value || (selectedTree ? source?.model : binding?.model);
-    const staleEffort = updateEffort(driver, reference ?? "", stagedRole || profiled || workflowTree);
+    const staleEffort = updateEffort(driver, reference ?? "", workflowTree);
     const model = reference ?? (selectedTree ? t("等待同步", "Waiting for sync")
       : main?.message ? t("待核对", "Needs review") : t("Core 默认", "Core default"));
-    const mode = selectedTree ? t(`当前 · ${source?.requested_mode ?? "待核实"}`, `Current · ${source?.requested_mode ?? "Unverified"}`) : t("默认 · agent", "Default · agent");
-    if (controls.mode.options[0].text !== mode) controls.mode.options[0].text = mode;
-    const selection = selected.map(name => `${labels[name]} ${draft.edits[name]!.value}`).join(" · ");
     const { trigger, label } = picker;
-    const origin = !controls.model.value && binding ? sources[binding.basis] : "";
+    const origin = !controls.model.value && !draft.profile && main?.binding ? sources[main.binding.basis] : "";
     const prefix = selectedTree ? t("下一轮", "Next turn") : staged ? t("本次", "This turn") : t("主模型", "Main model");
-    const display = draft.profile?.automatic ? t("自动选择", "Automatic") : draft.profile?.model || model;
+    const display = controls.model.value || (draft.profile?.automatic ? t("自动选择", "Automatic") : draft.profile?.model || model);
     const name = display.slice(display.indexOf("/") + 1) || display;
     const effortLabel = draft.effort ? draft.effort.value + (staleEffort ? t(" · 待核实", " · Unverified") : "")
-      : profiled && root?.effort && source?.driver === driver && source?.model === reference ? root.effort : t("继承", "Inherit");
+      : root?.effort_locked && root.effort && source?.driver === driver && source?.model === reference ? root.effort : t("继承", "Inherit");
     show(label, name);
     show(picker.level, effortLabel);
     const agent = !staged && source ? session.currentAgent
@@ -678,39 +735,27 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
     markModel(trigger, agent);
     profileModel.disabled = deleting || workflowTree;
     if (draft.profile) {
-      show(profileModel, `${draft.profile.ref.profile_id} · ${name}`);
+      show(profileModel, draft.profile.ref.profile_id);
       profileModel.title = draft.profile.label;
       const fixed = draft.profile.automatic ? undefined : driverAgent(draft.profile.driver);
       markModel(profileModel, fixed);
       profileModel.setAttribute("aria-label", [fixed && agentNames[fixed], profileModel.textContent].filter(Boolean).join(" · "));
     }
     const role = draft.edits.role?.value || source?.role || (!selectedTree && "general");
-    show(active, source ? t(`当前 · ${source.driver} · ${source.model}${root?.effort ? " · 强度 " + root.effort : ""} · 职责 ${source.role} · 生效模式 ${source.effective_mode}`,
-      `Current · ${source.driver} · ${source.model}${root?.effort ? " · Effort " + root.effort : ""} · Role ${source.role} · Effective mode ${source.effective_mode}`) : "");
+    const activeTurn = root?.state === "running" && session.caughtUp && !session.loading;
+    show(active, source ? [activeTurn ? t("当前生效", "Currently active") : t("上次核实", "Last verified"),
+      source.driver, source.model, root?.effort && t("强度 ", "Effort ") + root.effort, t("职责 ", "Role ") + source.role,
+      source.permission_rules.restricted && permissionSummary(source.permission_rules)].filter(Boolean).join(" · ") : "");
     show(planned, draft.profile?.automatic ? [draft.profile.label, automaticStarHint, draft.profile.ref.revision].join("\n") : draft.profile ? t(`恒星预检 · ${draft.profile.driver} · ${draft.profile.label}\n版本 ${draft.profile.ref.revision}`,
       `Star preflight · ${draft.profile.driver} · ${draft.profile.label}\nRevision ${draft.profile.ref.revision}`)
-      : [prefix, agent ? agentNames[agent] : driver, model, origin, draft.effort && t("强度 ", "Effort ") + draft.effort.value, role && t("职责 ", "Role ") + role, controls.mode.value || mode].filter(Boolean).join(" · "));
-    trigger.title = [active.textContent, planned.textContent, effortLabel, selection, !staged && main?.message].filter(Boolean).join("\n");
-    trigger.setAttribute("aria-label", t(`选择下一轮模型，${trigger.title}`, `Choose the next model, ${trigger.title}`));
+      : [prefix, agent ? agentNames[agent] : driver, model, origin, draft.effort && t("强度 ", "Effort ") + draft.effort.value, role && t("职责 ", "Role ") + role].filter(Boolean).join(" · "));
+    trigger.title = model;
+    trigger.setAttribute("aria-label", [t("选择下一轮模型", "Choose the next model"), model, effortLabel].join(" · "));
     trigger.classList.toggle("staged", !!staged || !!draft.effort);
-    const effective = draft.profile?.effectiveMode ?? (role === "explore" ? "plan" :
-      controls.mode.value || source?.effective_mode || (selectedTree ? "" : "agent"));
-    const changed = !!source && effective !== source.effective_mode;
-    const bits = draft.profile?.permission ?? (!changed && !staged ? source?.effective_permission : undefined);
-    const access = !effective ? t("权限待核实", "Access unverified") : effective === "plan" ? t("只读", "Read-only") : bits === undefined ? t("代理模式", "Agent mode")
-      : (bits & 1) ? t("可写入", "Can write") : t("受限代理", "Limited agent");
-    show(permission, (changed ? t("下轮 · ", "Next · ") : "") + access);
-    manual.title = [active.textContent, planned.textContent, bits !== undefined ? t("权限位 ", "Permission bits ") + bits : "", t("模式、恒星、手填模型与回执", "Mode, star, manual model and receipts")].filter(Boolean).join("\n");
-    manual.setAttribute("aria-label", t(`${permission.textContent}，${manual.title}`, `${permission.textContent}, ${manual.title}`));
-    manual.classList.toggle("staged", changed || !!draft.edits.role);
-    const inherited = profiled ? t("此会话沿用已绑定恒星和请求模式，普通续轮不能换模型。切换后端需先交接。",
-      "This conversation keeps its star and requested mode. You cannot switch models on a normal turn. Prepare a handoff to switch drivers.")
-      : selectedTree ? t("留空沿用当前绑定，续轮不能更换根任务职责。",
-        "Leave blank to keep the current binding. The root role cannot change on subsequent turns.") : t("留空继承主模型及其后端，默认职责为 general。",
-        "Leave blank to use the main model and its driver. The default role is general.");
-    show(note, stagedRole ? t("恒星模板设定模式和职责。清除恒星后可手动选择。",
-      "The star profile sets the mode and role. Clear the star to choose them manually.") : capable ? t(`${inherited}手填模型时请核对后端和实例。explore 始终只读。`,
-      `${inherited} Check the driver and instance for a manually entered model. The explore role is always read-only.`)
+    manual.title = t("模型绑定与职责", "Model binding and role");
+    manual.classList.toggle("staged", !!draft.edits.role);
+    show(note, capable ? t("模型留空沿用当前绑定。输入 provider/model 后会按实例查找后端。explore 始终只读。",
+      "Leave the model blank to inherit the binding. Enter provider/model to look up its driver. The explore role is read-only.")
       : t("本次连接不支持轮次选择，可清除已暂存的选择。", "This connection cannot change turn settings. You can clear your pending selection."));
 
     const result = draft.sent;
@@ -721,9 +766,13 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
       if (result.input && hasInputHistory(connection)) result.input = "";
       show(sent, result.input);
     } else show(sent, "");
+    show(limit, guiding ? "" : textProblem(input.value));
+    const usable = draft.recovery?.current() && !draft.sending && !guiding && !deleting && !workflowTree;
+    recovery.hidden = !usable;
+    if (usable && recovery.firstChild !== draft.recovery!.node) recovery.replaceChildren(draft.recovery!.node);
     const next = nextRequest();
     const transfer = typeof next !== "string" && "prepare" in next ? next : undefined;
-    const direct = transfer && !transfer.expected && !retry && automaticHandoff() ? transfer : undefined;
+    const direct = transfer && !draft.takeover && !transfer.expected && !retry && automaticHandoff() ? transfer : undefined;
     const review = transfer && !direct;
     const waiting = draft.unresolvedAt !== undefined;
     if (root && draft.cancel && (root.run_id !== draft.cancel.run || root.state !== "running")) {
@@ -738,12 +787,12 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
       : direct ? t(`向 ${direct.prepare.driver} · ${direct.prepare.model} 共享筛选后的资料，不含附件。无法核实旧线程时先暂停。`,
         `Share selected context with ${direct.prepare.driver} · ${direct.prepare.model}, without attachments. Pauses if the old thread cannot be verified.`)
       : review ? t("先核对交接正文，确认后才会发送下一轮。", "Review the handoff text first. The next turn starts only after you confirm.")
-      : !draft.profile?.automatic && (draft.profile?.driver ?? driver) === "antigravity" ? t("Antigravity Headless 仅支持无额外系统规则的文本对话。需现场批准的操作默认拒绝，已有官方策略仍生效。发送图片请使用支持图片的 ACP 会话。",
-        "Antigravity Headless supports text only without extra system rules. Actions requiring live approval are denied by default. Existing official policies apply. Use an image-capable ACP session for images.")
+      : driver === "antigravity" ? t("Antigravity CLI 仅支持文本，附加规则随输入发送。需现场批准的操作默认拒绝，已有官方策略仍生效。发送图片请使用支持图片的 ACP 会话。",
+        "Antigravity CLI accepts text only. Additional rules accompany the input. Actions requiring live approval are denied by default. Existing official policies apply. Use an image-capable ACP session for images.")
       : video ? t("可只发视频或附问题。需 Native Gemini 开启 videoInput，恒星须允许视频。最多 8 MiB、60 秒，追问时会回放原视频。",
         "Send a video alone or with a question. Requires Native Gemini with videoInput and a star that allows video if selected. Up to 8 MiB and 60 seconds. Follow-ups replay the video.")
       : draft.attachment ? t(`已选 ${draft.attachment.length} 张。发送时按顺序上传。`, `${draft.attachment.length} selected. Uploaded in order on send. `) + limits.hint : limits.blocked;
-    const routing = draft.profile?.automatic && !draft.sending && !waiting && !workflowTree;
+    const routing = draft.profile?.automatic && !draft.edits.model && !draft.sending && !waiting && !workflowTree;
     show(hint, guiding ? "" : routing ? [sendHint, automaticStarHint].filter(Boolean).join(" ") : sendHint);
     const status = root?.handoff_state === "unconfirmed" || root?.handoff_state === "pending" ? handoff.details.textContent : "";
     const error = typeof draft.error === "string" ? { message: draft.error, failure: undefined } : draft.error;
@@ -755,15 +804,39 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
     check.disabled = connection.status !== "connected" || session.loading;
     if (!check.hidden) check.textContent = mustReopen() ? t("重新核实会话", "Recheck conversation")
       : waiting ? t("已核实，恢复发送", "Verified, resume sending") : t("已核实，关闭提示", "Verified, dismiss");
-    notices.hidden = hint.hidden && feedback.hidden && sendFailure.host.hidden && cancelFailure.host.hidden && check.hidden && recheck.hidden;
-    cancel.hidden = root?.state !== "running";
+    const media = mediaStatus.hidden ? "" : mediaStatus.textContent;
+    const warning = error?.message || draft.cancelNotice?.message || (cancellation && !cancellation.blocked && cancelMessage)
+      || (mediaStatus.classList.contains("error") && media) || draft.readOnlyReason?.message
+      || messages.querySelector(".failure-summary")?.textContent;
+    const blocked = typeof next === "string" && !guiding && !drafting;
+    const headline = warning || feedback.textContent || (blocked && hint.textContent) || media || hint.textContent || "";
+    show(summary, headline);
+    const uncertain = waiting || delivery?.state === "unknown"
+      || root?.handoff_state === "unconfirmed" && delivery?.state !== "unsent";
+    show(sendStatus, uncertain ? t("投递待核实", "Check delivery")
+      : draft.sending ? t("发送中", "Sending") : !last.hidden ? t("发送回执", "Send receipt") : "");
+    sendStatus.classList.toggle("warning", uncertain);
+    expand.title = noticeLabel;
+    expand.hidden = !headline;
+    expand.classList.toggle("warning", !!warning || waiting || delivery?.state === "unknown");
+    activity.hidden = check.hidden && recheck.hidden && compress.hidden;
+    // The workflow console shares the exact cancellation receipt and unlock
+    // action, without exposing the regular chat editor or its draft.
+    if (workflowTree && (cancellation || draft.cancelNotice)) {
+      const controls = document.getElementById("workflow-progress-controls")!;
+      if (notices.parentElement !== controls) controls.prepend(notices);
+    } else if (notices.parentElement !== panel) panel.prepend(notices);
+    notices.hidden = sendStatus.hidden && expand.hidden && activity.hidden;
+    if (expand.hidden && sendStatus.hidden && messages.matches(":popover-open")) messages.hidePopover();
+    cancel.hidden = root?.state !== "running" || !!target;
     cancel.disabled = !canCancel();
     input.setAttribute("aria-label", guiding ? t("文字引导", "Text guidance") : workflowTree ? t("未发送的普通草稿，只读", "Unsent regular draft, read-only") : selectedTree ? t("下一轮草稿", "Next turn draft") : t("新对话草稿", "New conversation draft"));
     input.placeholder = guiding ? t("补充方向或要求", "Add instructions")
-      : root?.state === "running" ? t("起草下一轮任务，当前轮结束后手动发送",
-      "Draft your next message. Send it after this turn ends.")
+      : root?.state === "running" ? t("保留下一轮草稿，或切换到当前可用的引导方式",
+      "Keep a draft or switch to the available guidance mode.")
       : draft.attachment ? t("添加说明（可选）", "Add a message (optional)") : t("描述任务", "Describe a task");
-    const special = guiding ? steering.queue ? t("排队引导", "Queue guidance") : t("发送引导", "Send guidance")
+    const rewind = localRewind();
+    const special = rewind ? t("回滚", "Rewind") : guiding ? steering.queue ? t("排到下一轮", "Queue for next turn") : t("立即引导", "Guide now")
       : review ? t("准备交接", "Prepare handoff") : direct ? t("交接文字并发送", "Hand off text and send") : "";
     const action = special || (selectedTree ? t("发送下一轮", "Send next turn") : t("新建并发送", "Create and send"));
     const keyAction = special || t("发送", "Send");
@@ -774,9 +847,44 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
     if (guiding && steering.warned) send.setAttribute("aria-describedby", "steer-hint");
     else if (direct || draft.profile?.automatic) send.setAttribute("aria-describedby", hint.id);
     else send.removeAttribute("aria-describedby");
-    send.disabled = guiding ? steering.disabled : attachments.checking || !!staleEffort || typeof next === "string" || !hasInput(next.input);
-    preview.hidden = guiding || (!direct && !retry);
+    send.disabled = !rewind && (guiding ? steering.disabled : attachments.checking || !!staleEffort || typeof next === "string" || !hasInput(next.input));
+    preview.hidden = rewind || guiding || (!direct && !retry);
     preview.disabled = send.disabled;
+  }
+
+  // The instance determines the driver. Keep one lookup while the user types
+  // the model suffix, and never replace an explicitly selected driver.
+  let bindingCheck: (() => boolean) | undefined;
+  function inferBinding(previousRef?: string) {
+    const owner = draft;
+    const { edits } = owner;
+    const ref = edits.model?.value ?? "";
+    const slash = ref.indexOf("/");
+    const prefix = slash > 0 ? ref.slice(0, slash) : "";
+    if (previousRef?.startsWith(prefix + "/") && edits.provider?.value === prefix) return;
+    if (edits.driver === owner.inferredDriver) delete edits.driver;
+    if (!prefix) {
+      delete edits.provider;
+      return;
+    }
+    const provider = edits.provider = { value: prefix };
+    const { connection, generation } = session;
+    if (edits.driver || connection.status !== "connected" || !connection.negotiated.capabilities.includes("profiles")) return;
+    const version = catalog;
+    const current = (): boolean => bindingCheck === current && version === catalog && connection === session.connection
+      && generation === session.generation && draft === owner && edits.provider === provider && !edits.driver
+      && !session.deleteBlocked && !session.root?.archived_at && !session.workflowTree;
+    bindingCheck = current;
+    void readCatalog("running", current).catch(() => undefined).then(page => {
+      if (bindingCheck !== current) return;
+      const valid = current();
+      bindingCheck = undefined;
+      if (!valid) return;
+      const instance = page?.items.find(item => item.provider_id === prefix && item.enabled !== false);
+      if (!instance) return update();
+      owner.inferredDriver = edits.driver = { value: instance.driver };
+      edited();
+    });
   }
 
   for (const name of names) {
@@ -784,12 +892,19 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
     control.oninput = () => {
       if (control.disabled || session.workflowTree || session.deleteBlocked) return;
       if (name === "input" && steering.editing) return steering.edit(control.value);
+      const previous = draft.edits[name]?.value;
+      if (control.value) draft.edits[name] = { value: control.value };
+      else delete draft.edits[name];
+      if (name === "driver" || name === "provider") bindingCheck = undefined;
+      if (name === "model") {
+        if (!control.value) delete draft.takeover;
+        inferBinding(previous);
+      }
+      if (name === "driver" && !control.value && draft.edits.model) inferBinding();
       if (name === "driver" || name === "model" || name === "provider") {
         delete draft.effort;
         delete draft.picked;
       }
-      if (control.value) draft.edits[name] = { value: control.value };
-      else delete draft.edits[name];
       edited();
     };
   }
@@ -797,14 +912,16 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
     if (reset.disabled) return;
     delete draft.effort;
     delete draft.picked;
+    delete draft.takeover;
     for (const name of choices) delete draft.edits[name];
     edited();
     settings.focus();
   };
   restore.onclick = () => {
-    if (restore.hidden || restore.disabled || session.deleteBlocked || session.workflowTree || draft.profile) return;
+    if (restore.hidden || restore.disabled || session.deleteBlocked || session.workflowTree) return;
     delete draft.effort;
     delete draft.picked;
+    delete draft.takeover;
     delete draft.edits.driver;
     delete draft.edits.model;
     delete draft.edits.provider;
@@ -827,7 +944,7 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
       delete draft.cancelNotice;
       update();
     }
-    input.focus();
+    (session.workflowTree ? document.getElementById("runs-title")! : input).focus();
   };
 
   // A continuation uses Core's original binding. Check the catalog only
@@ -846,7 +963,9 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
         if (!current()) return false;
         if (result.state === "allowed" && canSelect() && profile.effectiveMode === result.selection.effective_mode
           && (profile.automatic ? declaration.binding.slot === "default"
-            : sameModel(profile, result.selection) && profile.permission === result.selection.effective_permission)) return true;
+            : sameModel(profile, result.selection) && profile.permission === result.selection.effective_permission)) {
+          return !edits.model && !owner.effort || verifyTarget(owner, current, inherited);
+        }
         profile.invalid = true;
         owner.error = issue(t("恒星的模型或准入条件已变化，草稿已保留。请重新预检并选用恒星。",
           "The star's model or eligibility changed. Your draft is safe. Run preflight and select the star again.")
@@ -858,7 +977,12 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
       }
       return false;
     }
-    const ref = edits.model?.value ?? (session.selectedTree ? owner.effort?.model : undefined);
+    return verifyTarget(owner, current, inherited);
+  }
+
+  async function verifyTarget(owner: ComposerDraft, current: () => boolean, inherited?: TurnModel) {
+    const { edits } = owner;
+    const ref = edits.model?.value ?? owner.effort?.model;
     try {
       const checked = await catalogModel("running", current, ref);
       if (!current()) return false;
@@ -871,8 +995,8 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
         const { connection, root } = session;
         if (!checked?.item || owner.picked?.configured && !checked.item.configured
           || checked.driver !== (edits.driver?.value ?? owner.effort?.driver)
-          || connection.status !== "connected" || admission(checked.item, root?.selection, edits, connection.negotiated,
-            root?.effort_locked ?? profiledTrees.has(session.selectedTree)).state === "blocked") {
+          || connection.status !== "connected" || admission(checked.item, root?.selection, owner, connection.negotiated,
+            profiledTrees.has(session.selectedTree), owner.takeover).state === "blocked") {
           owner.error = t("模型目标或准入条件已变化，草稿已保留。请重新选择。",
             "Model or eligibility changed. Your draft is safe. Choose again.");
           return false;
@@ -885,7 +1009,8 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
           "The main model changed or its instance is disabled. Your draft is safe. Check the model before sending.");
         refreshMain(true);
       } else {
-        if (checked && checked.driver === (edits.driver?.value ?? "native")) return true;
+        if (!checked && !pickedTarget(owner) && !owner.effort) return true;
+        if (checked && checked.driver === (edits.driver?.value ?? owner.effort?.driver ?? "native")) return true;
         owner.error = checked ? t("模型与后端不符，请重新选择。", "Model and driver do not match. Choose again.") : t("新会话目录中没有此模型键。请先在设置中保存或重新选择。",
           "This model key is missing from the new conversation catalog. Save it in Settings or choose another model.");
       }
@@ -906,7 +1031,7 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
     const { revision } = draft;
     retry = { request, initial, valid: () => session.root === root && session.generation === generation
       && session.connection === connection && session.caughtUp && draft === owner && draft.revision === revision
-      && draft.edits.input?.value === request.input && !session.deleteBlocked && !session.workflowTree };
+      && draft.edits.input?.value === request.input && !session.deleteBlocked && !session.workflowTree && !session.root?.archived_at };
     if (!retry.valid()) return;
     // A late preparation must not open a modal over an unrelated edit.
     owner.error = issue(t("交接已暂停，本轮未发送。请打开交接预览核对材料。", "Handoff paused. Nothing was sent. Open the preview to review the material."), error);
@@ -937,9 +1062,9 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
     const attempt = draft.attempt;
     recheck.hidden = true;
     if (attempt && (connection.status !== "connected" || connection.negotiated !== attempt.ack || connection.negotiated.instance_id !== attempt.instance
-      || attempt.generation !== generation || attempt.catalog !== catalog || event?.type === "context.changed"
+      || attempt.generation !== generation || attempt.catalog !== catalog || event?.type === "context.changed" || event?.type === "turn.rewound"
       || root && root.run_id !== attempt.run && root.run_id !== draft.sent?.previous)) delete draft.attempt;
-    if (!root?.handoff_state || root.effort_locked && root.handoff_state !== "unconfirmed"
+    if (!root?.handoff_state || profiledTrees.has(root.tree_id) && root.handoff_state !== "unconfirmed"
       || connection.status !== "connected" || root.tree_id !== session.selectedTree
       || !supportsShared(connection.negotiated) || session.workflowTree || session.deleteBlocked || !session.caughtUp) {
       delivery = undefined;
@@ -1027,9 +1152,69 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
     update();
   };
 
+  function recover(owner: ComposerDraft, error: unknown) {
+    const { connection, generation, selectedTree, root } = session;
+    const { revision, profile } = owner;
+    if (owner !== draft || owner.unresolvedAt !== undefined || connection.status !== "connected"
+      || root?.handoff_state === "unconfirmed") return false;
+    const { code } = error as BridgeError;
+    const version = catalog;
+    const node = element("section", "", "recovery-actions");
+    const current = () => draft === owner && owner.recovery?.node === node && owner.revision === revision
+      && session.generation === generation && session.connection === connection && catalog === version
+      && session.selectedTree === selectedTree && session.root?.run_id === root?.run_id
+      && !session.deleteBlocked && !session.workflowTree && !session.worktreeCleaned
+      && !session.root?.archived_at && owner.unresolvedAt === undefined && session.root?.handoff_state !== "unconfirmed";
+    const reason = modelHint(code);
+    if (selectedTree && (code === "session_binding_missing" || code === "session_connection_changed" || code === "resume_unsupported")) {
+      const choose = element("button", t("选择新模型接手历史", "Choose a model to take over history"), "quiet");
+      choose.disabled = !root?.selection.backend_ref || !!owner.attachment;
+      if (choose.disabled) node.append(element("span", owner.attachment
+        ? t("交接只传文字，请先移除本次附件。", "Remove this turn’s attachments before a text handoff.")
+        : t("缺少原绑定记录，无法安全交接。", "The original binding is missing. A safe handoff is unavailable.")));
+      choose.onclick = () => {
+        if (!current() || !canHandoff(root!.run_id)) return;
+        owner.recovery!.takeover = true;
+        chooseModel();
+      };
+      node.append(element("span", reason), choose);
+    } else if (selectedTree && code === "modality_unsupported" && !owner.skip_history_media) {
+      const skip = element("button", t("忽略旧附件，仅按文字继续", "Ignore previous attachments and continue with text"), "quiet");
+      skip.onclick = event => {
+        if (event.detail > 1 || !current() || owner.sending) return;
+        edited();
+        owner.skip_history_media = true;
+        update();
+        sendDraft(false);
+      };
+      node.append(element("span", t("附件与当前模型不兼容。仅跳过历史附件，保留本次输入。",
+        "The model cannot replay attachments. Skip old media and keep this input.")), skip);
+    } else if (!selectedTree && code === "model_route_failed" && profile?.automatic) {
+      const list = element("div", "", "line");
+      node.append(element("span", t("自动选模失败，任务未启动。", "Automatic selection failed. The task did not start.")), list);
+      owner.recovery = { node, current };
+      recoveryModels(list, current, item => {
+        const edits = { ...owner.edits, model: { value: item.model }, driver: { value: item.driver } };
+        return admission(item, undefined, { ...owner, edits }, connection.negotiated, false).state === "allowed"
+          && !owner.attachment?.some(media => attachmentProblem(session, { ...owner, edits }, media));
+      }, item => {
+        owner.inferredDriver = owner.edits.driver = { value: item.driver };
+        owner.edits.model = { value: item.model };
+        owner.edits.provider = { value: item.provider_id };
+        owner.picked = { edit: owner.edits.model, configured: true };
+        delete owner.effort;
+        edited();
+        sendDraft(false);
+      });
+    } else return false;
+    owner.recovery = { node, current };
+    owner.error = issue(writeError(error).message, error);
+    return true;
+  }
+
   async function submit(params: StartTurnParams, transfer?: HandoffRequest) {
     const { generation, connection, root, selectedTree } = session;
-    if (attachments.checking || session.workflowTree || session.deleteBlocked || draft.sending || draft.unresolvedAt !== undefined || connection.status !== "connected"
+    if (attachments.checking || session.workflowTree || session.deleteBlocked || !!root?.archived_at || draft.sending || draft.unresolvedAt !== undefined || connection.status !== "connected"
       || root?.handoff_state === "unconfirmed" && delivery?.state !== "unsent") return;
     const owner = draft;
     const { profile, attachment, revision, effort: submittedEffort } = owner;
@@ -1045,20 +1230,21 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
     if (profile?.ref !== params.profile_ref || (attachment && (params.handoff || transfer))) return;
     const ack = connection.negotiated;
     const instance = ack.instance_id;
-    if ((submittedEffort || pickedTarget(owner)) && !ack.capabilities.includes("config_catalog")) return;
+    if ((submittedEffort || pickedTarget(owner)) && !ack.capabilities.includes("profiles")) return;
     let ticketed = false;
     const current = () => version === catalog && session.connection === connection && connection.negotiated === ack && ack.instance_id === instance
       && (!attachment || view === viewGeneration && inAgentPanel() && !steering.editing)
       && generation === session.generation && params.workspace === session.workspace
       && session.selectedTree === selectedTree && session.root === root && !session.workflowTree
-      && !session.deleteBlocked && !session.loading && (!selectedTree || (session.caughtUp
-        && root?.tree_id === selectedTree && root.state !== "running" && !session.isRemoved(selectedTree)))
+      && !session.worktreeCleaned && !session.deleteBlocked && !session.loading && (!selectedTree || (session.caughtUp
+        && root?.tree_id === selectedTree && root.state !== "running" && !root.archived_at && !session.isRemoved(selectedTree)))
       && draft === owner && owner.revision === revision && owner.attachment === attachment && owner.effort === submittedEffort
       && owner.profile === profile && (!profile || currentProfile(session, profile))
       && (!inherited || main?.binding === inherited)
-      && owner.edits.role === submitted.role && names.every(key => owner.edits[key] === submitted[key]);
+      && owner.edits.input === submitted.input && choices.every(key => owner.edits[key] === submitted[key]);
     if (document.activeElement === send) input.focus();
     owner.sending = true;
+    delete owner.recovery;
     owner.preparingHandoff = !!transfer && !params.handoff;
     delete owner.error;
     update();
@@ -1080,12 +1266,11 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
         } catch (error) {
           if (!current()) return;
           const { message } = writeError(error);
-          if ((error as BridgeError)?.code === "session_binding_missing") owner.readOnlyReason = { message, failure: failureOf(error) };
-          else owner.error = issue(t("交接准备失败，本轮未发送。", "Could not prepare the handoff. Nothing was sent. ") + message, error);
+          if (!recover(owner, error)) owner.error = issue(t("交接准备失败，本轮未发送。", "Could not prepare the handoff. Nothing was sent. ") + message, error);
           return;
         }
       }
-      ticketed = !!attachment || requiresTurnTicket(ack, params);
+      ticketed = true;
       if (attachment) {
         const scope = selectedTree ? { workspace: params.workspace, tree_id: selectedTree } : { workspace: params.workspace };
         if (!await verifyImageLimits(owner, ack, current)) return;
@@ -1119,7 +1304,7 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
         params.attachments = Array.from(ids, media_id => ({ media_id }));
       }
       // Check after any upload, immediately before submitting the reviewed draft.
-      if (submittedEffort || pickedTarget(owner) || !selectedTree && (profile || ack.capabilities.includes("config_catalog"))) {
+      if (submittedEffort || pickedTarget(owner) || !selectedTree && (profile || ack.capabilities.includes("profiles"))) {
         if (!current()) return;
         owner.checkingModel = true;
         update();
@@ -1135,6 +1320,7 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
           ack, instance, generation, catalog: version, revision, edits: submitted, picked, effort: submittedEffort };
       }
       if (owner === draft) retry = undefined;
+      if (owner.revision === revision) delete owner.skip_history_media;
       delete owner.roleRegistration;
       // Each edit has its own identity, including edits back to the same value.
       for (const name of Object.keys(submitted) as Field[]) {
@@ -1142,6 +1328,7 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
       }
       if (owner.effort === submittedEffort) delete owner.effort;
       if (owner.picked?.edit === submitted.model) delete owner.picked;
+      if (owner.edits.model === undefined) delete owner.takeover;
       if (profile && owner.profile === profile) delete owner.profile;
       if (attachment && owner.attachment === attachment) delete owner.attachment;
       if (session.isRemoved(result.tree_id)) return;
@@ -1156,7 +1343,7 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
         && connection.negotiated.instance_id === session.connection.negotiated.instance_id;
       if (profile) profiledTrees.add(result.tree_id);
       const group = draftsFor(result.tree_id);
-      if (sameInstance && generation === session.generation && draft === owner && (!attachment || view === viewGeneration)
+      if (sameInstance && inAgentPanel() && generation === session.generation && draft === owner && (!attachment || view === viewGeneration)
         && (!ticketed || connection === session.connection)) {
         draftsFor("").delete(params.workspace);
         owner.sent = sent;
@@ -1166,7 +1353,11 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
         // Without a session list the original new-chat draft is the only way
         // to find this tree. Keep just its IDs here, never a second input copy.
         owner.sent = { ...result, input: "", previous: "" };
-        const created: ComposerDraft = group.get(params.workspace) ?? { edits: {} };
+        const created: ComposerDraft = group.get(params.workspace) ?? { edits: {},
+          ...(params.system_prompt && { system_prompt: params.system_prompt }),
+          ...(params.subagent_model && { subagent_model: params.subagent_model }) };
+        if (owner.system_prompt === params.system_prompt) delete owner.system_prompt;
+        if (owner.subagent_model === params.subagent_model) delete owner.subagent_model;
         created.sent ??= sent;
         group.set(params.workspace, created);
       }
@@ -1176,6 +1367,11 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
       }
     } catch (error) {
       const refusal = (error as BridgeError | null)?.code;
+      if (refusal === "worktree_cleaned") {
+        owner.readOnlyReason = { message: cleanedWorktreeHint, failure: failureOf(error) };
+        if (params.workspace === session.workspace && session.connection === connection) session.markWorktreeCleaned();
+        return;
+      }
       if (root && refusal && ticketed && (error as BridgeError).request_id && current() && supportsShared(ack)) {
         paused = afterRefusal(refusal, root, params, transfer);
         if (paused) {
@@ -1184,17 +1380,7 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
           return;
         }
       }
-      if ((error as BridgeError)?.code === "session_binding_missing" && selectedTree) {
-        owner.readOnlyReason = { message: writeError(error).message, failure: failureOf(error) };
-        return;
-      }
-      if (!profile?.automatic && (profile?.driver ?? params.driver ?? root?.selection.driver) === "antigravity"
-          && (error as BridgeError | null)?.code === "rules_error") {
-        owner.error = issue(t("Antigravity CLI 无法接收额外系统规则。请核对全局和项目的 AGENTS.md 及恒星提示词。若需保留这些规则，请选择支持它们的模型。\n",
-          "Antigravity CLI cannot receive additional system rules. Check global and project AGENTS.md files and the star prompt. To keep those rules, choose a model that supports them.\n")
-          + writeError(error).message, error);
-        return;
-      }
+      if (current() && refusal && recover(owner, error)) return;
       if (ticketed) {
         const failure = error as BridgeError;
         const { code, request_id } = failure;
@@ -1213,8 +1399,8 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
           owner.error = params.handoff
             ? t(`本轮未投递，请核对连接、草稿和选择。交接正文上限 ${maxHandoffBytes >> 20} MiB，新请求上限 ${maxInputBytes >> 20} MiB。`,
               `Nothing was sent. Check your connection, draft and selection. Allow up to ${maxHandoffBytes >> 20} MiB for the handoff and ${maxInputBytes >> 20} MiB for the new request.`)
-            : t("本轮未投递，请核对连接、草稿和选择。转义后完整请求也须符合 1 MiB 限制。",
-              "Nothing was sent. Check the connection, draft and selection. The escaped request must also fit within 1 MiB.");
+            : t("本轮未投递，请核对连接、草稿和选择。正文按 UTF-8 计算，最多 1 MiB。",
+              "Nothing was sent. Check the connection, draft and selection. The message body can be up to 1 MiB in UTF-8.");
         } else {
           if (profile && (code === "instance_changed" || profileRejected(code))) profile.invalid = true;
           if (profile && !attachment) {
@@ -1241,7 +1427,17 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
     }
   }
 
+  function localRewind() { return /^\/rewind(?:\s|$)/i.test(input.value.trim()); }
+
   function sendDraft(previewOnly: boolean) {
+    if (localRewind()) {
+      if (!previewOnly) {
+        input.value = "";
+        input.dispatchEvent(new Event("input"));
+        openRewind(session);
+      }
+      return;
+    }
     if (send.disabled) return;
     if (steering.editing) {
       if (!previewOnly) steering.send();
@@ -1249,23 +1445,13 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
     }
     const next = nextRequest();
     if (typeof next === "string" || !hasInput(next.input)) return;
-    if (/[\uD800-\uDFFF]/u.test(next.input)) {
-      draft.error = t("正文包含无效的 Unicode 字符。", "The message contains invalid Unicode.");
-      update();
-      return;
-    }
-    if (new TextEncoder().encode(next.input).byteLength > maxInputBytes) {
-      draft.error = t("任务正文不能超过 1 MiB，请缩短后再发送。", "Shorten the message to 1 MiB or less before sending.");
-      update();
-      return;
-    }
     if ("prepare" in next) {
       if (document.querySelector("dialog:modal")) {
         draft.error = t("请关闭当前面板，核对草稿后再准备交接。", "Close the current panel and check your draft before preparing a handoff.");
         update();
         return;
       }
-      if (previewOnly || retry || next.expected || handoff.reviewing || !automaticHandoff()) handoff.preview(next, draft, retry?.initial);
+      if (previewOnly || draft.takeover || retry || next.expected || handoff.reviewing || !automaticHandoff()) handoff.preview(next, draft, retry?.initial);
       else void submit(transferTarget(next), next);
     } else if (!previewOnly) void submit(next);
   }
@@ -1287,7 +1473,7 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
     if (event.isComposing || event.keyCode === 229) return;
     if (event.repeat && event.key === "Enter" && event.target instanceof HTMLButtonElement) event.preventDefault();
     if (event.key !== "Escape" || event.defaultPrevented || (event.target as Element).closest("dialog")) return;
-    if (settings.matches(":popover-open") && settings.contains(event.target as Node) && !last.open) {
+    if (settings.matches(":popover-open") && settings.contains(event.target as Node)) {
       event.preventDefault();
       showSettings(false);
       manual.focus();
@@ -1298,29 +1484,45 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
     }
   };
 
-  function closeCancel() {
-    target = undefined;
-    card.close();
-    if (document.activeElement === document.body) document.getElementById("activity-trigger")!.focus({ preventScroll: true });
+  function describeCancel() {
+    const count = session.root!.tree_state.filter(node =>
+      node.parent_task_id && ["admitted", "queued", "running", "waiting"].includes(node.state)).length;
+    show(confirm, count ? t(`取消整轮及 ${count} 个活动子任务`, `Cancel turn and ${count} active subtask${count === 1 ? "" : "s"}`)
+      : t("取消整轮", "Cancel entire turn"));
   }
-  cancel.onclick = () => {
+  function closeCancel() {
+    const focused = card.contains(document.activeElement);
+    target = undefined;
+    card.hidden = true;
+    cancel.hidden = panel.hidden || session.root?.state !== "running";
+    if (focused) (cancel.hidden || !canCancel() ? document.getElementById("activity-trigger")! : cancel).focus({ preventScroll: true });
+  }
+  let openedAt = 0;
+  cancel.onclick = event => {
     const { connection, generation, root } = session;
-    if (connection.status !== "connected" || !root || !canCancel()) return;
+    if (event.detail > 1 || cancel.hidden || connection.status !== "connected" || !root || !canCancel()) return;
     const { tree_id, run_id } = root;
+    openedAt = event.timeStamp;
     target = { tree_id, run_id, generation, connection, workspace: session.workspace, instance: connection.negotiated.instance_id };
-    identity.textContent = t(`树 ID ${tree_id}\n轮次 ID ${run_id}`, `Tree ID ${tree_id}\nRun ID ${run_id}`);
-    card.showModal();
+    confirm.setAttribute("aria-description", t(`树 ID ${tree_id} · 轮次 ID ${run_id}`, `Tree ID ${tree_id} · Run ID ${run_id}`));
+    describeCancel();
+    cancel.hidden = true;
+    card.hidden = false;
+    keep.focus({ preventScroll: true });
   };
   keep.onclick = closeCancel;
-  card.oncancel = event => {
+  window.addEventListener("keydown", event => {
+    if (!target || event.key !== "Escape" || event.defaultPrevented || event.repeat || event.isComposing || event.keyCode === 229
+      || document.querySelector("dialog:modal, :popover-open")) return;
     event.preventDefault();
     closeCancel();
-  };
-  confirm.onclick = async () => {
-    if (!target || !confirmedTarget()) return;
+  });
+  confirm.onclick = async event => {
+    // The second press can land on a different button and reset detail to 1.
+    if (event.detail > 1 || event.detail === 1 && event.timeStamp - openedAt < 300 || !target || !confirmedTarget()) return;
     const { tree_id, run_id } = target;
     closeCancel();
-    (session.workflowTree ? document.getElementById("inspect")! : input).focus({ preventScroll: true });
+    (session.workflowTree ? document.getElementById("activity-trigger")! : input).focus({ preventScroll: true });
     const request: NonNullable<Draft["cancel"]> = { run: run_id, message: t("正在请求取消…", "Requesting cancellation…"), blocked: true };
     const owner = draft;
     owner.cancel = request;
@@ -1340,7 +1542,10 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
     update();
   };
   function leaveView() {
+    taskOptions.close();
     viewGeneration++;
+    if (target) closeCancel();
+    if (messages.matches(":popover-open")) messages.hidePopover();
     leaveEditor();
     attachments.cancel();
   }
@@ -1356,8 +1561,7 @@ export function createComposer(session: ThreadSession, workflowRecords: HTMLButt
     const { connection, root } = session;
     return root?.run_id === run && root.state !== "running" && session.caughtUp && !draft.attachment
       && root.handoff_state !== "unconfirmed" && !draft.sending && !!root.selection.backend_ref
-      && connection.status === "connected" && connection.negotiated.capabilities.includes("turn_handoff")
-      && connection.negotiated.capabilities.includes("turn_selection") && canChooseModel();
+      && connection.status === "connected" && connection.negotiated.capabilities.includes("core") && canChooseModel();
   }
   return { update, leaveView, canChooseModel, chooseModel, canHandoff, followOutput: () => handoff.update(), watchProfile, modelLinks: picker.links, refreshModels, pinHistory: steering.pinHistory, forgetTree: (tree: string) => {
     profiledTrees.delete(tree);

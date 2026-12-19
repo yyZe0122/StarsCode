@@ -1,7 +1,8 @@
 import { t, locale } from "./i18n";
 import { markModel } from "./agent-mark";
 import { commandFields, commandPresets } from "./acp-command";
-import { canConfigureACP } from "./bridge";
+import { canConfigureACP, type WriteGuard } from "./bridge";
+import type { CredentialSaved } from "./credential-editor";
 import { officialProducts, officialPrograms, presets } from "./model-presets";
 import { canDiscover, discoveredEfforts, localProduct, officialDiscovery } from "./official-discovery";
 import { officialSetup } from "./official-setup";
@@ -11,7 +12,7 @@ import { setupModels, validSecret } from "./setup-models";
 import { instanceChoice, offerOption, type SavedSource } from "./settings-choices";
 import { element } from "./turn";
 import type {
-  ConfigApplyParams, ConfigInitParams, ConfigOperation, Negotiated, OfficialDriver,
+  ConfigApplyParams, ConfigInitParams, ConfigOperation, ConfigWriteReceipt, Negotiated, OfficialDriver,
   AuthMode, OfficialSetupProduct, OptionsFields, PermissionMode, PresetId, ProviderFields, ProviderLocale, ProviderView,
 } from "./types";
 
@@ -22,9 +23,16 @@ export const requestPaths: Record<string, string> = {
   "gemini-generate-content": "/v1beta/models/{model}:generateContent",
 };
 
+// Removed providers can leave local values behind. Never derive an entire
+// key from a user-editable ID or reuse a key based on casing alone.
+export function independentKey(product: string) {
+  const suffix = Array.from(crypto.getRandomValues(new Uint32Array(2)), n => n.toString(16).padStart(8, "0")).join("");
+  return "STARSCODE_" + product.replaceAll("-", "_").toUpperCase() + "_" + suffix + "_API_KEY";
+}
+
 export function firstTurnHint(driver: OfficialDriver) {
-  if (driver === "antigravity") return t("需安装 Antigravity CLI 1.5.30（agy）。Headless 仅支持无额外系统规则的 agent 文本对话。发送图片请使用支持图片的 ACP 会话。",
-    "Install Antigravity CLI 1.5.30 (agy). Headless supports text only in agent mode without extra system rules. Use an image-capable ACP session for images.");
+  if (driver === "antigravity") return t("需安装 Antigravity CLI（agy，最低 1.5.30）。Headless 支持文本对话并在首轮自动附带系统规则。发送图片请使用支持图片的 ACP 会话。",
+    "Install Antigravity CLI (agy, minimum 1.5.30). Headless supports text turns and attaches system rules automatically on the first turn. Use an image-capable ACP session for images.");
   return (locale === "zh-CN"
     ? `首轮请核对主模型和对应后端（${driver}），使用 agent 模式。`
     : `For the first turn, verify the main model and backend (${driver}), then use agent mode.`);
@@ -63,10 +71,14 @@ export function validOfficialId(name: string) {
   return /^[a-z][a-z0-9_-]{0,63}$/.test(name) && !/^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/.test(name);
 }
 
+export const nativeProgramHint = t("Windows 需要原生 .exe 的绝对路径。请勿选择 .cmd、.bat 或 .ps1 启动脚本。",
+  "On Windows, enter the absolute path to the native .exe. Do not use a .cmd, .bat or .ps1 launcher.");
+
+// The desktop path grammar is Windows-only. Bare names are resolved by Core.
 export function validProgram(driver: OfficialDriver, executable: string) {
   return (!!executable && executable === officialPrograms[driver])
     || (/^(?:[a-zA-Z]:[\\/]|[\\/]{2}[^\\/]+[\\/][^\\/]+)/.test(executable)
-      && !executable.split(/[\\/]/).includes("..") && !executable.includes("{file:"));
+      && /\.exe$/i.test(executable) && !executable.split(/[\\/]/).includes("..") && !executable.includes("{file:"));
 }
 
 export const permissionNames: Record<PermissionMode, string> = {
@@ -76,7 +88,7 @@ export const permissionNames: Record<PermissionMode, string> = {
 
 export function officialPermissions(connection: () => Negotiated | undefined, saved?: ProviderView) {
   const label = element("label", t("连接权限", "Connection permissions"));
-  const mode = element("select");
+  const mode = element("select", "", "provider-permission");
   const help = element("span", "?", "setting-help");
   if (saved) {
     const title = element("span", label.textContent!);
@@ -89,7 +101,7 @@ export function officialPermissions(connection: () => Negotiated | undefined, sa
   mode.value = original;
   label.append(mode);
   const hint = element("p", "", "setup-hint permission-hint");
-  const available = () => connection()?.capabilities.includes("official_local_auth");
+  const available = () => (connection()?.mode === "persistent");
   const blocked = () => mode.value !== original && !available();
 
   function show(driver: OfficialDriver) {
@@ -103,10 +115,10 @@ export function officialPermissions(connection: () => Negotiated | undefined, sa
         "Requests the Codex workspace-write sandbox and approval for untrusted commands.")
       : t("由官方程序决定哪些操作需要你审批。", "The official program decides which actions require your approval.");
     const scope = t("仅此连接，保存后下轮生效。不会改写官方配置。", " Applies to this connection from the next turn after saving. Official settings stay unchanged.");
-    const locked = blocked() ? t("权限已变为只读。已保留草稿，请重新连接支持 official_local_auth 的 Core 后保存。",
-      " Permissions are now read-only. Your draft is retained. Reconnect to a Core with official_local_auth to save.")
-      : t("权限只读。请重新连接支持 official_local_auth 的 Core 后再修改。",
-        " Permissions are read-only. Reconnect to a Core with official_local_auth to change them.");
+    const locked = blocked() ? t("权限已变为只读。已保留草稿，请重新连接支持配置修改的持久 Core 后保存。",
+      " Permissions are now read-only. Your draft is retained. Reconnect to a Core with configuration access in persistent mode to save.")
+      : t("权限只读。请重新连接支持配置修改的持久 Core 后再修改。",
+        " Permissions are read-only. Reconnect to a Core with configuration access in persistent mode to change them.");
     const text = policy + scope + (mode.disabled ? locked : "");
     hint.classList.toggle("warning", full || blocked());
     hint.textContent = text;
@@ -133,7 +145,7 @@ export function officialPermissions(connection: () => Negotiated | undefined, sa
 
 export function officialConnection(root: HTMLElement, connection: () => Negotiated | undefined, saved?: ProviderView) {
   const label = element("label", t("接入账号 · 登录范围", "Account · Sign-in scope"));
-  const mode = element("select");
+  const mode = element("select", "", "provider-login");
   const local = new Option(t("本机官方登录", "Local official sign-in"), "local");
   const isolated = new Option(t("按实例隔离", "Isolate by instance"), "isolated");
   mode.append(local, isolated);
@@ -145,7 +157,7 @@ export function officialConnection(root: HTMLElement, connection: () => Negotiat
   let original = saved?.auth_mode ?? (saved?.driver ? implicit(saved.driver) : "local");
   mode.value = original;
   let useImplicitIsolation = false;
-  const available = () => connection()?.capabilities.includes("official_local_auth");
+  const available = () => (connection()?.mode === "persistent");
 
   function show(driver: OfficialDriver) {
     permissions.show(driver);
@@ -153,8 +165,8 @@ export function officialConnection(root: HTMLElement, connection: () => Negotiat
     local.disabled = !available();
     isolated.disabled = onlyLocal || local.disabled && !!saved && original === "local";
     mode.disabled = onlyLocal && !local.disabled && mode.value === "local";
-    hint.textContent = local.disabled && onlyLocal ? t("Antigravity CLI 需要 official_local_auth，请重新连接支持该能力的 Core。",
-      "Antigravity CLI requires official_local_auth. Reconnect to a Core that supports it.")
+    hint.textContent = local.disabled && onlyLocal ? t("Antigravity CLI 需要持久模式下的配置权限，请重新连接支持该能力的 Core。",
+      "Antigravity CLI requires configuration access in persistent mode. Reconnect to a Core that supports it.")
       : local.disabled && isolated.disabled ? t("本次连接无法保存登录方式，请重新连接支持本机登录的 Core。",
         "This connection can’t save the sign-in method. Reconnect to a Core that supports local sign-in.")
       : local.disabled && mode.value === "local" ? t("本次连接不支持本机登录。请重新连接，或明确选择按实例隔离。",
@@ -167,8 +179,8 @@ export function officialConnection(root: HTMLElement, connection: () => Negotiat
       : local.disabled && !saved && !useImplicitIsolation ? t("本次连接无法保存已选的登录方式，请重新连接。",
         "This connection can’t save the selected sign-in method. Reconnect to continue.")
       : t("使用此实例独立的登录目录，需单独登录。",
-        "This instance uses its own sign-in directory. Sign in separately.") + (driver === "codex" ? t("隔离登录需 Codex CLI 0.171.0。",
-        " Isolated sign-in requires Codex CLI 0.171.0.") : "")
+        "This instance uses its own sign-in directory. Sign in separately.") + (driver === "codex" ? t("隔离登录基线为 Codex CLI 0.171.0（Windows 已签名新版支持 >= 0.171.0）。",
+        " Isolated sign-in baseline is Codex CLI 0.171.0 (signed Windows releases >= 0.171.0 are supported).") : "")
         + (local.disabled ? t("本次连接只支持默认隔离，不写登录方式。",
           " Only default isolation is available. No sign-in method will be written.") : "");
     mode.title = hint.textContent;
@@ -189,8 +201,8 @@ export function officialConnection(root: HTMLElement, connection: () => Negotiat
     const unchanged = saved && selected === original && selected === (saved.auth_mode ?? implicit(driver));
     if (!available()) {
       if (driver !== "antigravity" && selected === "isolated" && (saved ? unchanged : useImplicitIsolation)) return access;
-      return invalid(mode, t("本次连接缺少 official_local_auth，请重新连接后保存。",
-        "This connection lacks official_local_auth. Reconnect before saving."));
+      return invalid(mode, t("本次连接缺少持久模式下的配置权限，请重新连接后保存。",
+        "This connection lacks configuration access in persistent mode. Reconnect before saving."));
     }
     return unchanged ? access : { auth_mode: selected, ...access };
   }
@@ -203,6 +215,8 @@ export function officialConnection(root: HTMLElement, connection: () => Negotiat
 }
 
 export function invalid(input: HTMLInputElement | HTMLSelectElement, message: string) {
+  const panel = input.closest<HTMLElement>(".provider-panel[hidden]");
+  if (panel) document.getElementById(panel.getAttribute("aria-labelledby")!)!.click();
   input.hidden = false;
   for (let details = input.closest("details"); details; details = details.parentElement?.closest("details") ?? null) {
     details.open = true;
@@ -217,9 +231,58 @@ export function invalid(input: HTMLInputElement | HTMLSelectElement, message: st
   return undefined;
 }
 
+// Changing protocol never clears a declaration. Keep incompatible values
+// until the user switches back or explicitly clears the named field.
+export function protocolOptions(advanced: HTMLDetailsElement, protocol: HTMLSelectElement,
+  format: HTMLSelectElement, version: HTMLInputElement,
+  saved?: { protocol: string; responseFormat: string; anthropicVersion: string }) {
+  const conflicts = element("div", "", "protocol-conflicts");
+  conflicts.setAttribute("role", "alert");
+  advanced.querySelector("summary")!.after(conflicts);
+  const options = [
+    { field: format, key: "responseFormat", protocol: "openai-chat", name: t("响应格式", "Response format"), product: "OpenAI Chat" },
+    { field: version, key: "anthropicVersion", protocol: "anthropic-messages", name: t("Anthropic 版本", "Anthropic version"), product: "Anthropic" },
+  ] as const;
+  function incompatible({ field, key, protocol: supported }: typeof options[number]) {
+    const selected = protocol.value || "openai-chat";
+    return selected !== supported && !!field.value && (selected !== saved?.protocol || field.value !== saved[key]);
+  }
+  function update() {
+    const selected = protocol.value || "openai-chat";
+    conflicts.replaceChildren();
+    for (const option of options) {
+      const { field, name, product } = option;
+      field.disabled = field.closest("label")!.hidden = selected !== option.protocol;
+      if (!incompatible(option)) continue;
+      const warning = element("div", "", "line warning");
+      const clear = element("button", t("清除", "Clear ") + name, "danger-outline");
+      clear.type = "button";
+      clear.onclick = () => {
+        field.value = "";
+        field.dispatchEvent(new Event("input", { bubbles: true }));
+        protocol.focus();
+      };
+      warning.append(element("span", locale === "zh-CN"
+        ? `${name}仅适用于 ${product}。请切回该协议或清除这项设置。`
+        : `${name} applies only to ${product}. Switch back or clear this setting.`), clear);
+      conflicts.append(warning);
+    }
+    if (conflicts.childElementCount) advanced.open = true;
+  }
+  function valid() {
+    const affected = options.filter(incompatible).map(({ name }) => name);
+    if (!affected.length) return true;
+    advanced.open = true;
+    return invalid(protocol, t("请在高级设置中处理协议冲突 · ", "Resolve incompatible settings under Advanced · ")
+      + affected.join(t("、", ", ")));
+  }
+  return { update, valid };
+}
+
 export function createFirstSetup(form: HTMLFormElement, connection: () => Negotiated | undefined,
   buildHeaders: (root: HTMLElement, sourceOf: SavedSource) => (options: OptionsFields) => boolean | undefined,
-  sourceOf: SavedSource, reuse: (id: string) => void, selecting: () => boolean, protect: (next: () => void) => boolean) {
+  sourceOf: SavedSource, reuse: (id: string) => void, selecting: () => boolean, protect: (next: () => void) => boolean,
+  onCredentialSaved?: CredentialSaved) {
   const get = <T extends HTMLElement = HTMLElement>(name: string) => form.querySelector<T>("#setup-" + name)!;
   const input = (name: string) => get<HTMLInputElement>(name);
   const sources = get("sources");
@@ -251,6 +314,7 @@ export function createFirstSetup(form: HTMLFormElement, connection: () => Negoti
   const options = get<HTMLFieldSetElement>("options");
   const locales = get<HTMLFieldSetElement>("locales");
   const advanced = get<HTMLDetailsElement>("advanced");
+  const protocolFields = protocolOptions(advanced, protocol, format, version);
   const headers = get("headers");
   const save = document.getElementById("settings-save") as HTMLButtonElement;
   const models = setupModels(form, connection, update, sourceOf);
@@ -271,7 +335,7 @@ export function createFirstSetup(form: HTMLFormElement, connection: () => Negoti
     offerOption(input("lang"), "LANG", sourceOf), offerOption(input("lc"), "LC_ALL", sourceOf)];
   const check = officialSetup(get("check"), connection, (): OfficialSetupProduct | undefined =>
     (driver === "codex" || driver === "antigravity") && login.mode.value === "local" && !official.hidden
-      && live.isDefault() ? driver : undefined);
+      && live.isDefault() ? driver : undefined, program);
   const live = officialDiscovery({
     connection, program, check, models: models.official, product: () => localProduct(driver, login.mode.value),
   });
@@ -304,8 +368,8 @@ export function createFirstSetup(form: HTMLFormElement, connection: () => Negoti
     sources.append(section);
   }
   const { "local-command": other, ...builtins } = officialProducts;
-  sourceGroup(t("官方 Agent", "Official agents"), t("按需点击获取模型，可能联网。Gemini CLI 使用通用 ACP，仅预填参数，需单独确认信任。",
-    "Fetch models on request. This may go online. Gemini CLI uses generic ACP with preset arguments and requires explicit trust."),
+  sourceGroup(t("官方 Agent", "Official agents"), t("选择后可能通过本机程序联网查询模型。Gemini CLI 仅预填 ACP 参数，需单独确认信任。",
+    "Selecting an agent may query models online through the local program. Gemini CLI only prefills ACP arguments and requires explicit trust."),
     { ...builtins, "gemini-cli": "Gemini CLI (ACP)" });
   sourceGroup(other, t("预设只填入启动参数。请自行安装程序，保存后在「提供方」中手动检查。",
     "Presets only fill in arguments. Install the program separately. Check it manually under Providers after saving."),
@@ -333,7 +397,7 @@ export function createFirstSetup(form: HTMLFormElement, connection: () => Negoti
   }
   function update() {
     const ack = connection();
-    const local = ack?.capabilities.includes("official_local_auth");
+    const local = (ack?.mode === "persistent");
     if (adapter && ack) command.sync();
     if (!adapter && driver !== "native" && ack) {
       login.show(driver);
@@ -369,8 +433,8 @@ export function createFirstSetup(form: HTMLFormElement, connection: () => Negoti
     get("reference").textContent = mainOnly ? (locale === "zh-CN"
       ? `本次连接只能将 ${ref} 设为主模型，无法保存官方模型目录。`
       : `This connection can only set ${ref} as the main model. It can’t save the official model catalog.`)
-      : noList ? t("本次连接不支持保存官方模型目录，请重新连接支持 official_local_auth 的 Core。",
-        "Can’t save the official model catalog. Reconnect to a Core that supports official_local_auth.")
+      : noList ? t("本次连接不支持保存官方模型目录，请重新连接支持配置修改的持久 Core。",
+        "Can’t save the official model catalog. Reconnect to a Core that allows configuration changes in persistent mode.")
       : bind ? segment ? (locale === "zh-CN" ? `将 ${ref} 设为主模型。` : `Set ${ref} as the main model.`) : t("请选择主模型或手填模型名。", "Choose a main model or enter a model name.")
       : segment && driver !== "native" ? (locale === "zh-CN"
         ? `将添加 ${ref}，原主模型不变。仍可手填其他模型名。`
@@ -391,10 +455,7 @@ export function createFirstSetup(form: HTMLFormElement, connection: () => Negoti
   }
 
   function newKey() {
-    // Never derive the whole key from a user-editable ID. Removed instances
-    // can leave local values behind and Windows folds the case of env names.
-    const suffix = Array.from(crypto.getRandomValues(new Uint32Array(2)), n => n.toString(16).padStart(8, "0")).join("");
-    generatedKey = "STARSCODE_" + provider.replaceAll("-", "_").toUpperCase() + "_" + suffix + "_API_KEY";
+    generatedKey = independentKey(provider);
     key.value = preset ? generatedKey : "";
     keyChoice.refresh();
     key.placeholder = t("输入密钥时自动使用独立变量名",
@@ -402,17 +463,11 @@ export function createFirstSetup(form: HTMLFormElement, connection: () => Negoti
   }
   function showProtocol() {
     path.placeholder = requestPaths[protocol.value];
-    format.disabled = format.closest("label")!.hidden = protocol.value !== "openai-chat";
-    version.disabled = version.closest("label")!.hidden = protocol.value !== "anthropic-messages";
-    if (format.disabled) format.value = "";
-    if (version.disabled) version.value = "";
+    protocolFields.update();
     for (const choice of advancedChoices) choice.refresh();
   }
   function chooseProvider() {
     live.reset();
-    const fresh = providerMetadata();
-    metadata.root.replaceWith(fresh.root);
-    metadata = fresh;
     const value = provider;
     sources.hidden = !!value;
     reusePicker.root.hidden = !!value || initial || !!requested || selecting() || !sourceOf();
@@ -425,6 +480,9 @@ export function createFirstSetup(form: HTMLFormElement, connection: () => Negoti
     command.reset(adapter ? commandPresets[value as keyof typeof commandPresets].args : []);
     get("model-fields").hidden = adapter;
     driver = adapter || product === "kimi-code" || product === "local-command" ? "acp" : product ?? "native";
+    const fresh = providerMetadata(driver === "native" ? {} : { driver });
+    metadata.root.replaceWith(fresh.root);
+    metadata = fresh;
     selection.hidden = selection.disabled = !value;
     http.disabled = http.hidden = options.disabled = options.hidden = !value || driver !== "native";
     official.disabled = official.hidden = locales.disabled = locales.hidden = !product || adapter;
@@ -448,7 +506,7 @@ export function createFirstSetup(form: HTMLFormElement, connection: () => Negoti
     login.reset();
     picker.status.textContent = "";
     program.value = driver === "native" ? "" : officialPrograms[driver];
-    location.open = driver === "acp";
+    location.open = false;
     program.placeholder = t("本机 .exe 的绝对路径", "Absolute path to a local .exe");
     if (driver !== "native") {
       get("first-turn").hidden = !initial && driver !== "antigravity";
@@ -466,13 +524,13 @@ export function createFirstSetup(form: HTMLFormElement, connection: () => Negoti
     update();
   });
   form.oninput = event => {
-    dirty = !!provider || !!requested;
     const field = event.target;
+    dirty = field !== sources && !!provider;
     form.querySelectorAll<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>("input:invalid, select:invalid, textarea:invalid")
       .forEach(node => node.setCustomValidity(""));
     if (field === login.mode) live.reset(true);
     if (field === program) live.reset();
-    if (field === protocol) showProtocol();
+    if (field === protocol || field === version || field === format) showProtocol();
     if (field === id && key.value === generatedKey) newKey();
     if (driver === "native" && (field === id || field === protocol || field === url || field instanceof Element && options.contains(field))) {
       models.retarget(automatic());
@@ -481,6 +539,7 @@ export function createFirstSetup(form: HTMLFormElement, connection: () => Negoti
   };
 
   function httpFields(): ProviderFields | undefined {
+    if (!protocolFields.valid()) return;
     const baseURL = url.value.trim();
     if (!validBaseURL(baseURL)) return invalid(url, t("请输入 HTTP(S) 基址，不含登录信息、查询参数或片段。",
       "Enter an HTTP(S) base URL without credentials, a query or a fragment."));
@@ -511,13 +570,13 @@ export function createFirstSetup(form: HTMLFormElement, connection: () => Negoti
   function officialFields(driver: OfficialDriver, name: string, segment: string): ProviderFields | undefined {
     const auth = login.read(driver);
     if (!auth) return;
-    const list = connection()?.capabilities.includes("official_local_auth");
+    const list = (connection()?.mode === "persistent");
     if (segment) {
       const error = officialModelError(driver, segment);
       if (error) return invalid(models.modelInput(), error);
       if (!list && !(initial && login.implicitIsolation())) {
-        return invalid(models.modelInput(), t("本次连接无法保存官方模型目录，请重新连接支持 official_local_auth 的 Core。",
-          "This connection can’t save the official model catalog. Reconnect to a Core that supports official_local_auth."));
+        return invalid(models.modelInput(), t("本次连接无法保存官方模型目录，请重新连接支持配置修改的持久 Core。",
+          "This connection can’t save the official model catalog. Reconnect to a Core that allows configuration changes in persistent mode."));
       }
     }
     if (!validOfficialId(name)) {
@@ -525,8 +584,8 @@ export function createFirstSetup(form: HTMLFormElement, connection: () => Negoti
         "Start with a lowercase letter. Use up to 64 lowercase letters, digits, underscores or hyphens. Avoid reserved system names."));
     }
     const executable = program.value.trim();
-    if (!validProgram(driver, executable)) return invalid(program, t("请输入程序名或本机程序的绝对路径，不能包含 .. 路径段。",
-      "Enter a program name or an absolute local executable path without .. segments."));
+    if (!validProgram(driver, executable)) return invalid(program, nativeProgramHint
+      + t("也可使用该后端的默认程序名，路径不能包含 .. 段。", " You can also use the backend’s default name. Paths cannot contain .. segments."));
     const effort = models.effort();
     if (effort && !canDiscover(connection())) return invalid(models.modelInput(), t("本次连接无法保存推理强度，请重新连接或清除偏好。",
       "Can’t save reasoning effort on this connection. Reconnect or clear the preference."));
@@ -576,7 +635,7 @@ export function createFirstSetup(form: HTMLFormElement, connection: () => Negoti
 
   return {
     read, focus: () => (provider ? change : reusePicker.root.hidden ? sources.querySelector("button")! : reusePicker.trigger).focus(),
-    dirty: () => dirty, update,
+    dirty: () => dirty || !http.hidden && !!models.password.value, update,
     clear() { live.stop(); models.clear(); },
     stop() { live.stop(); models.stop(); },
     hasSecret: () => !http.hidden && !!models.password.value,
@@ -585,10 +644,18 @@ export function createFirstSetup(form: HTMLFormElement, connection: () => Negoti
       models.clear();
       return value;
     },
+    // The setting owner calls this only with the second (credential_set)
+    // receipt, before it closes the setup form or changes the active view.
+    credentialSaved(guard: WriteGuard, receipt: ConfigWriteReceipt) {
+      if (!guard.current() || http.hidden) return;
+      const saved = { provider_id: id.value.trim(), saved_revision: receipt.saved_revision };
+      onCredentialSaved?.(saved);
+      return saved;
+    },
     begin(first: boolean, requestedId = "") {
       initial = first;
       requested = requestedId;
-      dirty = !!requestedId;
+      dirty = false;
       provider = "";
       chooseProvider();
     },

@@ -52,10 +52,11 @@ function metrics(total: Totals) {
   const coverage = (name: string, n: bigint, d: bigint) =>
     metric(name, percent(n, d), n.toLocaleString(locale) + " / " + d.toLocaleString(locale));
   stats.append(metric(t("总调用", "Calls"), total.calls.toLocaleString(locale)),
+    metric(tokenLabels.total_tokens, total.total_tokens?.toLocaleString(locale) ?? "—"),
+    coverage(t("加权缓存命中率", "Weighted cache hit rate"), total.cache_sample_read_tokens, total.cache_sample_denominator_tokens),
     coverage(t("用量上报覆盖率", "Usage coverage"), total.usage_reported_calls, total.calls),
-    coverage(t("缓存样本覆盖率", "Cache coverage"), total.cache_sample_calls, total.calls),
-    coverage(t("加权缓存命中率", "Weighted cache hit rate"), total.cache_sample_read_tokens, total.cache_sample_denominator_tokens));
-  for (const k of tokens) stats.append(metric(tokenLabels[k], total[k]?.toLocaleString(locale) ?? "—"));
+    coverage(t("缓存样本覆盖率", "Cache coverage"), total.cache_sample_calls, total.calls));
+  for (const k of tokens) if (k !== "total_tokens") stats.append(metric(tokenLabels[k], total[k]?.toLocaleString(locale) ?? "—"));
   const costs = [...total.costs].sort(([a], [b]) => a.localeCompare(b)).map(([unit, amount]) => money(unit, amount));
   stats.append(metric(t("费用", "Costs"), costs.join(" · ") || "—"));
   return stats;
@@ -86,14 +87,14 @@ export function createModelUsage(session: ThreadSession, panel: HTMLElement) {
   const to = element("input");
   from.type = to.type = "date";
   const presets = element("div", "", "usage-presets");
-  for (const [days, label] of [[1, t("今日", "Today")], [7, t("7 天", "7 days")], [30, t("30 天", "30 days")], [0, t("全部日期", "All dates")]] as const) {
+  for (const [days, label] of [[1, t("今日", "Today")], [7, t("7 天", "7 days")], [30, t("30 天", "30 days")], [90, t("90 天", "90 days")], [0, t("全部日期", "All dates")]] as const) {
     const button = element("button", label, "quiet");
     button.type = "button";
     button.onclick = () => {
       const now = Date.now();
       to.value = days ? new Date(now).toISOString().slice(0, 10) : "";
       from.value = days ? new Date(now - (days - 1) * 86400000).toISOString().slice(0, 10) : "";
-      void read();
+      changed();
     };
     presets.append(button);
   }
@@ -103,7 +104,7 @@ export function createModelUsage(session: ThreadSession, panel: HTMLElement) {
   const model = suggestions("actual-model-options", form);
   const purpose = element("select");
   purpose.append(new Option(t("全部用途", "All purposes"), ""), ...purposes.map(p => new Option(purposeLabels[p], p)));
-  const apply = element("button", t("查询", "Apply"), "primary");
+  const apply = element("button", t("刷新", "Refresh"), "primary");
   apply.type = "submit";
   const cancel = element("button", t("停止", "Stop"), "quiet");
   cancel.type = "button";
@@ -120,6 +121,8 @@ export function createModelUsage(session: ThreadSession, panel: HTMLElement) {
   panel.append(form, projectNote, note, body);
   let active: (() => boolean) | undefined;
   let generation = 0;
+  let initialized = false;
+  let debounce = 0;
   let knownPaths = new Map<string, string>();
   let observedKeys = new Set<string>();
 
@@ -171,32 +174,16 @@ export function createModelUsage(session: ThreadSession, panel: HTMLElement) {
     renderProjects();
   }
 
-  function stop() {
+  function stop(message = "") {
     generation++;
+    window.clearTimeout(debounce);
+    debounce = 0;
     cancel.hidden = true;
-    note.classList.remove("usage-warning");
-    body.replaceChildren();
+    note.textContent = message;
+    note.hidden = !message;
   }
 
-  form.oninput = () => {
-    stop();
-    note.textContent = t("筛选已变化，请查询。", "Filters changed. Apply to update.");
-  };
-  form.onsubmit = event => { event.preventDefault(); void read(); };
-  project.onchange = purpose.onchange = () => { void read(); };
-  cancel.onclick = () => { stop(); apply.focus(); note.textContent = t("查询已停止。", "Query stopped."); };
-
-  async function read() {
-    stop();
-    const { connection } = session;
-    const owner = active;
-    const epoch = generation;
-    const current = () => generation === epoch && owner === active && !!owner?.();
-    if (!current()) return;
-    if (connection.status !== "connected" || !available(session, "model_usage")) {
-      note.textContent = t("当前连接无法读取模型用量。", "Model usage is unavailable on this connection.");
-      return;
-    }
+  function filters() {
     const params: ModelUsageParams = {};
     if (from.value) params.date_from = from.value;
     if (to.value) params.date_to = to.value;
@@ -204,6 +191,37 @@ export function createModelUsage(session: ThreadSession, panel: HTMLElement) {
     if (provider.input.value.trim()) params.provider_id = provider.input.value.trim();
     if (model.input.value.trim()) params.model_id = model.input.value.trim();
     if (purpose.value) params.purpose = purpose.value as UsagePurpose;
+    return params;
+  }
+  function changed(delay = false) {
+    // Invalidate the old query on the keystroke, before the debounce expires.
+    stop(delay ? t("等待输入完成…", "Waiting for input…") : "");
+    body.replaceChildren();
+    initialized = false;
+    if (!active?.()) return;
+    if (delay) debounce = window.setTimeout(() => void read(), 300);
+    else void read();
+  }
+  from.onchange = to.onchange = project.onchange = purpose.onchange = () => changed();
+  provider.input.oninput = model.input.oninput = () => changed(true);
+  form.onsubmit = event => { event.preventDefault(); void read(); };
+  const stopped = t("查询已停止。", "Query stopped.");
+  cancel.onclick = () => { stop(stopped); apply.focus(); };
+
+  async function read() {
+    stop();
+    const { connection } = session;
+    const owner = active;
+    const epoch = generation;
+    const current = () => generation === epoch && owner === active && !!owner?.() && session.connection === connection;
+    if (!current()) return;
+    initialized = true;
+    note.hidden = false;
+    if (connection.status !== "connected" || !available(session, "profiles")) {
+      note.textContent = t("当前连接无法读取模型用量。", "Model usage is unavailable on this connection.");
+      return;
+    }
+    const params = filters();
     const groups = new Map<string, UsageIdentity & Totals>();
     const total = zero();
     const pageKeys = new Set<string>();
@@ -234,20 +252,26 @@ export function createModelUsage(session: ThreadSession, panel: HTMLElement) {
         observedKeys = pageKeys;
         renderProjects();
       }
-      note.classList.toggle("usage-warning", partial);
-      note.textContent = partial ? t("统计不完整，部分记录无法读取。以下汇总仅包含可读记录。",
+      const result = document.createDocumentFragment();
+      const coverage = element("p", "", "usage-note");
+      coverage.classList.toggle("usage-warning", partial);
+      coverage.textContent = partial ? t("统计不完整，部分记录无法读取。以下汇总仅包含可读记录。",
         "Partial results. Totals include only the records that could be read.") :
         t("仅累加已上报字段。— 表示未知或没有有效样本。", "Only reported values are summed. — means unknown or no valid sample.");
-      body.append(metrics(total));
-      if (!rows.length) body.append(element("p", t("没有匹配的调用。", "No matching calls.")));
+      result.append(coverage, metrics(total));
+      if (!rows.length) result.append(element("p", t("没有匹配的调用。", "No matching calls.")));
       for (const row of rows) {
         const details = element("details", "", "model-detail");
         const summary = element("summary");
+        const hit = percent(row.cache_sample_read_tokens, row.cache_sample_denominator_tokens);
         summary.append(element("strong", row.model_id), element("span", " · " + purposeLabels[row.purpose] + " · " +
-          row.calls.toLocaleString(locale) + t(" 次调用", " calls")), element("code", row.model_ref));
+          row.calls.toLocaleString(locale) + t(" 次调用", " calls") + " · " + (row.total_tokens?.toLocaleString(locale) ?? "—") +
+          t(" Token · 缓存命中率 ", " tokens · Cache hit rate ") + hit), element("code", row.model_ref));
         details.append(summary, metrics(row));
-        body.append(details);
+        result.append(details);
       }
+      body.replaceChildren(result);
+      note.textContent = t("查询完成。", "Query complete.");
     } catch (error) {
       if (!current()) return;
       note.textContent = (error as BridgeError)?.code === "invalid_argument"
@@ -263,15 +287,20 @@ export function createModelUsage(session: ThreadSession, panel: HTMLElement) {
 
   function open(current: () => boolean) {
     active = current;
-    observedKeys = new Set();
     void loadProjects(current);
+    if (initialized) return;
     void read();
   }
 
   function hide() {
     active = undefined;
+    if (!cancel.hidden || debounce) stop(stopped);
+  }
+  function reset() {
+    active = undefined;
     stop();
-    note.textContent = "";
+    initialized = false;
+    body.replaceChildren();
     projectNote.textContent = "";
     projectNote.hidden = true;
     knownPaths = new Map();
@@ -281,5 +310,5 @@ export function createModelUsage(session: ThreadSession, panel: HTMLElement) {
     project.replaceChildren(new Option(t("全部项目", "All projects"), ""));
     provider.input.value = model.input.value = from.value = to.value = purpose.value = "";
   }
-  return { open, hide };
+  return { open, hide, reset };
 }

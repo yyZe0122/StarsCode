@@ -46,7 +46,7 @@
 .quota-guide h3 { font-size: 1.125rem; }
 .quota-content h3 { font-weight: 600; }
 .quota-windows { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 17rem), 1fr)); gap: 1.5rem; }
-.quota-window, .status-context:not(:empty) { display: grid; gap: 0.5rem; min-width: 0; }
+.quota-window { display: grid; gap: 0.5rem; min-width: 0; }
 .quota-label { display: flex; align-items: baseline; flex-wrap: wrap; gap: 0.25rem 0.75rem; justify-content: space-between; }
 .quota-label > span { color: var(--muted); font-size: 0.8125rem; }
 .quota-card .quota-label strong { font-size: clamp(1.25rem, 3cqi, 1.625rem); letter-spacing: -0.025em; }
@@ -97,75 +97,98 @@
 }
 
 #workspace-status {
-  flex: 0 1 auto;
-  min-width: 28px;
-  max-width: 48%;
-  min-height: 28px;
-  padding: 0.25rem 0.5rem;
-  border-radius: 1rem;
-  background: var(--side);
-  color: var(--muted);
-  gap: 0.375rem;
-  overflow: hidden;
-  font: 500 0.75rem/1.25 var(--ui);
-  font-variant-numeric: tabular-nums;
-}
-#workspace-status > span + span::before { content: "·"; margin-right: 0.375rem; }
-#workspace-status .status-branch { display: flex; gap: 0.25rem; min-width: 0; }
-.status-branch bdi { max-width: 16ch; overflow: hidden; text-overflow: ellipsis; }
-#workspace-status:has(svg) { width: 28px; padding: 0; background: transparent; }
-@container (max-width: 40rem) {
-  #workspace-status { font-size: 12px; gap: 0.25rem; max-width: 46%; }
-  #workspace-status > span + span::before { margin-right: 0.25rem; }
-  .status-branch bdi { max-width: 8ch; }
-}
-@container (max-width: 28rem) {
-  #workspace-status { justify-content: flex-start; max-width: 32%; }
-  .status-branch bdi { max-width: 5ch; }
-}
-.status-panel.editor-picker { padding: 0.75rem; }
-.editor-picker .status-editor { margin-top: 0; }
-
-main:has(#status-card:popover-open) #workspace-status { color: var(--accent); background: var(--tint); }
-#status-card {
-  width: min(24rem, 100vw - 1.5rem);
-  padding: 0.25rem 1rem;
-  border-radius: var(--radius-editor);
-  font-variant-numeric: tabular-nums;
-}
-#status-card > :is(section, button) { padding-block: 0.75rem; }
-#status-card .line { justify-content: space-between; }
-#status-card h2 { font-size: 1rem; unicode-bidi: plaintext; }
-#status-card p { color: var(--muted); font-size: 0.75rem; }
-.status-editor { display: flex; align-items: center; gap: 0.375rem; flex-wrap: wrap; margin-top: 0.75rem; }
-.status-editor select { min-width: 0; flex: 1 1 8rem; max-width: 100%; }
-.status-editor button { flex: 1 1 auto; }
-.status-editor p { flex-basis: 100%; }
-.status-editor p:empty, .status-meters > :empty, .compact-quota time { display: none; }
-#status-card .status-tasks, #status-card .status-git {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
+  grid-row: 2;
+  min-width: 0;
   width: 100%;
-  border: 0;
-  padding-inline: 0;
+  justify-content: flex-start;
+  padding: 0.3125rem 0;
+  gap: 0.75rem;
+  color: var(--muted);
   border-radius: 0;
-  text-align: left;
-  font-size: 0.8125rem;
+  border-bottom: 1px solid var(--line);
+  font-size: 0.75rem;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
 }
-#status-card .status-git { flex-direction: column; gap: 0.5rem; }
-#status-card > :not(:first-child) { border-top: 1px solid var(--line); }
-.git-row { display: flex; width: 100%; flex-wrap: wrap; align-items: baseline; gap: 0.125rem 0.5rem; }
-.git-row bdi:last-of-type { margin-right: auto; font-weight: 600; }
-.git-row bdi:first-child:not(:last-of-type), .git-row .git-delete + span, .status-tasks strong { color: var(--muted); }
-.git-row .git-incomplete { color: var(--warn); flex-basis: 100%; font-size: 0.75rem; }
+#workspace-status > strong:first-child { color: var(--accent); }
+#workspace-status .status-branch { display: flex; gap: 0.25rem; min-width: 0; overflow: hidden; }
+#workspace-status > :empty { display: none; }
+.status-branch bdi { max-width: 16ch; overflow: hidden; text-overflow: ellipsis; }
+.status-pending { color: var(--warn); }
+.status-remaining { margin-left: auto; }
+@media (max-width: 48rem) {
+  #workspace-status { gap: 0.5rem; }
+  #workspace-status .status-branch { order: 1; }
+  .status-remaining { order: 2; margin-left: 0; }
+  #workspace-status :is(.status-pending, .status-failed) { order: -1; }
+  #workspace-status > strong:first-child { order: -2; }
+}
+@media (max-width: 29rem) {
+  #workspace-status .status-branch { display: none; }
+}
+#status-card {
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  padding-inline: 1rem;
+  outline-offset: -2px;
+  font-size: 0.8125rem;
+  font-variant-numeric: tabular-nums;
+}
+#status-card > section { padding-block: 0.8125rem; }
+#status-card > section + section { border-top: 1px solid var(--line); }
+#status-card .line { justify-content: space-between; margin-bottom: 0.3125rem; }
+#status-card h3 { font-size: 0.875rem; }
+#status-card :is(h3 span, p, time) { color: var(--muted); font-size: 0.75rem; font-weight: 400; }
+#status-card p:empty { display: none; }
+#status-card .line button, #all-quotas {
+  min-height: 1.625rem;
+  padding: 0.125rem 0.3125rem;
+  color: var(--accent);
+  font-size: 0.75rem;
+}
+#status-path { font-family: var(--mono); user-select: all; unicode-bidi: plaintext; }
+#status-card #folder-feedback { color: var(--error); }
+#status-editor { margin-top: 0.6875rem; color: var(--muted); }
+.editor-menu { display: flex; flex-wrap: wrap; align-items: center; gap: 0.375rem; }
+.editor-menu :is(input, select) { flex: 1 1 65%; min-width: 0; }
+.editor-menu p { flex-basis: 100%; overflow-wrap: anywhere; }
+.editor-dialog {
+  width: min(34rem, 100vw - 2rem);
+  max-height: calc(100vh - 2rem);
+  padding: 1rem;
+  margin: auto;
+  overflow: auto;
+}
+.editor-dialog header { justify-content: space-between; }
+.editor-dialog > p { margin-block: 0.5rem; overflow-wrap: anywhere; color: var(--muted); }
+
+.git-row, #status-tasks button {
+  justify-content: start;
+  width: 100%;
+  min-height: 1.875rem;
+  padding: 0.25rem 0.125rem;
+  font-size: 0.75rem;
+  text-align: left;
+  gap: 0.375rem;
+}
+.git-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin-right: auto; font-size: 0.8125rem; }
+.git-row > span:not(.git-name) { flex: none; }
+.git-untracked { color: var(--muted); }
+.git-incomplete { color: var(--warn); }
 .git-add { color: var(--ok); }
-.git-delete, .status-tasks strong.has-failures { color: var(--error); }
-.status-meters { display: grid; gap: 0.75rem; }
-.status-meters .quota-heading { gap: 0.375rem; margin-bottom: 0.375rem; }
-.status-meters .quota-heading strong { font-size: 0.8125rem; }
-.status-meters .quota-heading svg.agent-mark { width: 1rem; height: 1rem; background: transparent; padding: 0; }
-.status-meters .usage-meter { height: 0.4375rem; }
-.status-meters .quota-countdown { font-size: 0.75rem; }
-.status-meters button { min-height: 1.75rem; padding: 0.1875rem; font-size: 0.75rem; color: var(--accent); }
-.status-meters > button { justify-self: start; }
+.git-delete, .status-failed { color: var(--error); }
+#status-tasks { display: flex; align-items: center; flex-wrap: wrap; }
+#status-tasks button { width: auto; }
+#status-tasks button:first-child { flex: 1 1 auto; }
+#status-tasks .status-failed { font-weight: 600; }
+#status-quota { display: grid; gap: 0.375rem; grid-template-columns: minmax(0, 1fr); }
+#status-quota .quota-group-label { margin-top: 0.375rem; color: inherit; font-weight: 600; }
+#status-card .quota-windows { grid-template-columns: minmax(0, 1fr); gap: 0.75rem; }
+#status-card .quota-window { gap: 0.3125rem; }
+#status-card .usage-meter { height: 0.4375rem; }
+#status-card .quota-countdown { font-size: 0.75rem; }
+#all-quotas { margin-top: 0.625rem; margin-inline-start: -0.3125rem; }
+#status-context { display: grid; gap: 0.5rem; }

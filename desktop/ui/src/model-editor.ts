@@ -1,8 +1,9 @@
 import { t, locale } from "./i18n";
+import { config_get } from "./bridge";
 import { bindingFields } from "./binding-editor";
 import { invalid } from "./first-setup";
 import { editorForm, input, label, row, select } from "./provider-editor";
-import { httpProtocol, offer, values, type SavedCatalog } from "./settings-choices";
+import { addModels, firstModelNotice, httpProtocol, modelBindings, offer, values, type SavedCatalog } from "./settings-choices";
 import { localModels, presetFor } from "./model-presets";
 import { element } from "./turn";
 import type { ConfigOperation, ConfigView, ModelFields } from "./types";
@@ -28,19 +29,39 @@ export function createModelEditor(id: string, key: string, view: ConfigView, cat
   const saved = structuredClone(view.model);
   const provider = view.provider!;
   const protocol = httpProtocol(provider);
+  const chat = protocol === "openai-chat";
+  const responses = protocol === "openai-responses";
+  const openAI = chat || responses;
+  const gemini = protocol === "gemini-generate-content";
   const form = editorForm(saved ? t("编辑模型", "Edit model") : t("新建模型", "New model"), id + "/" + key);
   const { fields } = form;
   const ref = id + "/" + key;
   const enabled = provider.enabled !== false;
+  async function hasKey(model_key: string) {
+    const params = { provider_id: id, model_key };
+    const exact = catalog ? await catalog.get(params) : await config_get({ params });
+    if (exact.state !== "editable" || exact.saved_revision !== view.saved_revision || exact.provider?.id !== id) throw new Error();
+    return !!exact.model;
+  }
   const main = element("input");
   main.type = "checkbox";
   const changeMain = label(t("同时设为主模型", "Also set as main model"), main);
   changeMain.className = "provider-replace";
-  if (view.main === ref) fields.append(element("p", t("当前主模型", "Current main model"), "setup-hint"));
+  const current = element("p", t("当前主模型", "Current main model"), "setup-hint");
+  if (view.main === ref) fields.append(current);
   else if (enabled) fields.append(changeMain);
   else fields.append(element("p", t("实例已停用，重新启用后才能设为默认主模型。", "This instance is disabled. Enable it before setting it as the main model."), "setup-hint"));
+  if (saved && enabled && view.state === "editable" && view.main === key && key.startsWith(id + "/")) {
+    main.disabled = true;
+    void hasKey(key.slice(id.length + 1)).then(exact => {
+      if (exact) main.disabled = false;
+      else changeMain.replaceWith(current);
+    }, () => { changeMain.replaceWith(element("p", t("无法核对主模型，请刷新设置。", "Can’t verify the main model. Refresh settings."), "warning")); });
+  }
+  const advanced = element("details");
+  advanced.append(element("summary", t("高级参数 · 别名、API 模型 ID 与限额", "Advanced · Alias, API model ID and limits")));
   if (saved?.id && saved.id !== key) {
-    fields.append(element("p", locale === "zh-CN"
+    advanced.append(element("p", locale === "zh-CN"
       ? `这是已配置的模型别名。保留 API 模型 ID 将继续使用 ${saved.id}。`
       : `This model is an alias. Keeping the API model ID will continue to use ${saved.id}.`, "setup-hint"));
   }
@@ -60,19 +81,30 @@ export function createModelEditor(id: string, key: string, view: ConfigView, cat
     nativeCompaction: capability(saved?.nativeCompaction), imageInput: capability(saved?.imageInput),
     imageOutput: capability(saved?.imageOutput), videoInput: capability(saved?.videoInput),
   };
-  fields.append(row(label(t("显示名", "Display name"), text.name), label(t("API 模型 ID", "API model ID"), text.id)),
-    row(label(t("温度", "Temperature"), numbers.temperature), label(t("推理强度", "Reasoning effort"), text.reasoningEffort)),
+  advanced.append(row(label(t("显示名", "Display name"), text.name), label(t("API 模型 ID", "API model ID"), text.id)),
+    label(t("温度", "Temperature"), numbers.temperature),
     row(label(t("上下文窗口", "Context window"), numbers.contextWindow), label(t("输出上限", "Output limit"), numbers.maxTokens)));
   const limits = element("details");
-  limits.open = !!saved?.limit;
   limits.append(element("summary", t("限额别名", "Limit aliases")),
     element("p", t("仅在对应的窗口或上限为 0 或未填写时使用。",
       "Used only if the corresponding window or limit is zero or blank."), "setup-hint"),
     row(label("limit.context", numbers.context), label("limit.output", numbers.output)));
-  fields.append(limits, row(label(t("响应格式 · Chat", "Response format · Chat"), format), label(t("原生压缩 · Responses", "Native compaction · Responses"), flags.nativeCompaction)),
-    element("h3", t("媒体能力", "Media capabilities")), element("p", t("仅开启模型支持的能力。Chat、Responses、Anthropic 和 Gemini 每轮最多 64 张图片，单张上限 10 MiB（Anthropic 为 5 MiB）。实际可发数量还取决于请求总量。视频仅限 Gemini。Responses 开启图片输出后可按需绘图，可能另行计费。高级用途绑定中的专用绘图模型优先。",
-      "Enable only what the model supports. Chat, Responses, Anthropic and Gemini allow up to 64 images per turn, 10 MiB each (5 MiB for Anthropic), subject to total request limits. Only Gemini accepts video. Responses can draw on demand with image output enabled. Extra charges may apply. A dedicated drawing model in advanced assignments takes priority."), "setup-hint"),
-    row(label(t("图片输入", "Image input"), flags.imageInput), label(t("图片输出", "Image output"), flags.imageOutput), label(t("视频输入", "Video input"), flags.videoInput)));
+  advanced.append(limits);
+  // Leave an invalid saved declaration accessible so it can be cleared.
+  const repairing = view.state === "invalid";
+  if (chat || repairing && currentFormat) advanced.append(label(t("响应格式", "Response format"), format));
+  if (responses || repairing && saved?.nativeCompaction) fields.append(label(t("原生压缩", "Native compaction"), flags.nativeCompaction));
+  const media = [];
+  if (openAI || gemini || protocol === "anthropic-messages") media.push(label(t("图片输入", "Image input"), flags.imageInput));
+  if (responses) media.push(label(t("图片输出", "Image output"), flags.imageOutput));
+  if (gemini) media.push(label(t("视频输入", "Video input"), flags.videoInput));
+  if (media.length) fields.append(element("h3", t("媒体能力", "Media capabilities")), row(...media));
+  if (responses) fields.append(element("p", t("图片输出可按需绘图，可能另行计费。优先使用已分配的专用绘图模型。",
+    "Image output enables on-demand drawing and may cost extra. A dedicated drawing model takes priority."), "setup-hint"));
+  if (repairing) {
+    advanced.open = true;
+    limits.open = !!saved?.limit;
+  }
   const preset = presetFor(provider);
   let keys: string[] = [];
   offer(text.id, t("API 模型 ID", "API model ID"), () =>
@@ -86,25 +118,21 @@ export function createModelEditor(id: string, key: string, view: ConfigView, cat
     },
   });
   const supported = new Map(Object.entries(provider.supported_efforts ?? {})).get(key) ?? [];
-  const openAI = protocol === "openai-chat" || protocol === "openai-responses";
-  // Keep an existing incompatible declaration visible and repairable.
-  format.disabled = protocol !== "openai-chat" && !currentFormat;
-  flags.nativeCompaction.disabled = protocol !== "openai-responses" && !saved?.nativeCompaction;
-  flags.imageInput.disabled = !openAI && protocol !== "anthropic-messages" && protocol !== "gemini-generate-content" && !saved?.imageInput;
-  flags.imageOutput.disabled = protocol !== "openai-responses" && !saved?.imageOutput;
-  flags.videoInput.disabled = protocol !== "gemini-generate-content" && !saved?.videoInput;
   const effort = text.reasoningEffort;
   const levels = values(openAI ? supported : [], t("继承默认", "Inherit default"));
   if (effort.value && !levels.some(item => item.value === effort.value)) {
     levels.push({ value: effort.value, label: effort.value + t(" · 未核实", " · Unverified"), disabled: true });
   }
-  const pref = offer(effort, t("推理强度", "Reasoning effort"), () => levels, { custom: openAI && !supported.length });
-  pref.trigger.disabled = !openAI && !effort.value;
+  if (openAI || repairing && effort.value) {
+    fields.append(label(t("推理强度", "Reasoning effort"), effort));
+    offer(effort, t("推理强度", "Reasoning effort"), () => levels, { custom: openAI && !supported.length });
+  }
+  fields.append(advanced);
   for (const [name, field] of Object.entries(numbers)) {
     const temperature = name === "temperature";
     const context = name === "context" || name === "contextWindow";
     const common = temperature ? ["0", "0.2", "0.5", "0.7", "1", "1.5", "2"]
-      : context ? ["8192", "32768", "65536", "128000", "200000", "1000000"] : ["1024", "2048", "4096", "8192", "16384", "32768"];
+      : context ? ["8192", "32768", "65536", "128000", "200000", "1000000"] : ["1024", "2048", "4096", "8192", "16384", "32768", "65536", "131072"];
     const options = values([...common, field.defaultValue]);
     if (field.defaultValue) options.shift();
     if (!temperature && field.defaultValue) {
@@ -116,7 +144,7 @@ export function createModelEditor(id: string, key: string, view: ConfigView, cat
   const bindings = element("details");
   bindings.append(element("summary", t("同时调整用途绑定", "Update assignments too")));
   const assignments = saved ? undefined : bindingFields(bindings, view, catalog, {
-    id, ref, enabled, draws: () => protocol === "openai-responses" && flags.imageOutput.value === "true",
+    id, ref, enabled, draws: () => responses && flags.imageOutput.value === "true",
   });
   if (assignments?.mainChoice) {
     const choice = assignments.mainChoice;
@@ -130,10 +158,40 @@ export function createModelEditor(id: string, key: string, view: ConfigView, cat
       binding.dispatchEvent(new Event("input", { bubbles: true }));
     };
   }
-  if (!saved) fields.append(element("p", t("首次添加模型后，该实例仅接受目录中的模型。请同时调整其他透传引用。",
-    "After you add the first model, this instance accepts only models in its catalog. Update other pass-through references too."), "setup-hint"), bindings);
+  let checked = !!saved;
+  let preserve: ReturnType<typeof modelBindings> | undefined;
+  if (!saved) {
+    const notice = element("div", t("正在核对原有绑定…", "Checking existing assignments…"), "setup-hint");
+    fields.append(notice, bindings);
+    const bound = modelBindings(view, id);
+    async function passThrough() {
+      if (catalog) {
+        const instance = (await catalog.read()).items.find(item => item.provider_id === id);
+        if (!instance) throw new Error();
+        return instance.manual;
+      }
+      // Without config_catalog a valid binding resolves through one of the
+      // two exact keys, or proves that the instance permits pass-through.
+      const first = bound.keys().next().value;
+      if (first) return !(await hasKey(first) || await hasKey(id + "/" + first));
+    }
+    void passThrough().then(manual => {
+      if (manual) {
+        preserve = bound;
+        notice.replaceWith(firstModelNotice(preserve));
+      } else if (bound.has(key)) {
+        notice.textContent = t("该引用已绑定到带实例前缀的模型键，请打开原条目编辑。", "This reference already uses a provider-prefixed key. Edit that entry instead.");
+        return;
+      } else if (manual === undefined) {
+        notice.textContent = t("若这是首个模型，添加后此实例将只接受目录中的模型。",
+          "If this is the first model, the instance will accept only listed models.");
+      } else notice.remove();
+      checked = true;
+    }, () => { notice.textContent = t("无法核对目录，请刷新设置。", "Couldn’t verify the catalog. Refresh settings."); });
+  }
 
   function operations(): ConfigOperation[] | undefined {
+    if (!checked) return form.inform(t("请先核对已保存的目录和绑定。", "Verify the saved catalog and assignments first."));
     const patch: ModelFields = {};
     for (const name of Object.keys(text) as (keyof typeof text)[]) {
       const field = text[name];
@@ -168,7 +226,7 @@ export function createModelEditor(id: string, key: string, view: ConfigView, cat
     const changes = assignments ? assignments.read() : [];
     if (!changes) return;
     if (setMain) changes.push({ op: "set_binding", slot: "main", ref });
-    if (!saved || Object.keys(patch).length) changes.unshift({ op: "put_model", provider_id: id, model_key: key, fields: patch });
+    if (!saved || Object.keys(patch).length) changes.unshift(...addModels(id, key, patch, preserve));
     return changes;
   }
   function stage(ops: ConfigOperation[]) {

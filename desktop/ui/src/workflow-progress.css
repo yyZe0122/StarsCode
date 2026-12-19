@@ -1,25 +1,10 @@
-#inspect-workflow {
-  color: var(--muted);
-}
-#inspect-workflow[aria-expanded="true"] {
-  color: var(--accent);
-  background: var(--tint);
-}
 #workflow-progress {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
-  grid-template-rows: auto auto minmax(0, 1fr);
-}
-#workflow-progress > header {
-  min-height: 3.5rem;
-  padding: 0.375rem 0.625rem 0.375rem 1rem;
-  border-bottom: 1px solid var(--line);
-  flex-wrap: wrap;
+  grid-template-rows: auto minmax(0, 1fr);
 }
 #workflow-refresh { margin-left: auto; }
 #workflow-follow {
-  max-height: 23vh;
-  overflow: auto;
   padding: 0.625rem 1rem;
   font-size: 0.8125rem;
   color: var(--muted);
@@ -57,6 +42,19 @@
   border-radius: 0.5rem;
   font-size: 0.8125rem;
 }
+.progress-shortcuts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: .5rem;
+  min-width: 0;
+  padding: 0;
+  margin: .625rem 0 .25rem;
+  border: 0;
+}
+.progress-shortcuts:empty { display: none; }
+.progress-shortcuts p { flex-basis: 100%; }
+.progress-shortcuts button { white-space: normal; overflow-wrap: anywhere; }
+.progress-pending > .quiet { color: var(--accent); }
 #workflow-execution { margin-top: 1rem; }
 #workflow-execution > p { margin-block: 0.25rem 0.5rem; }
 .progress-nodes > details {
@@ -101,7 +99,3 @@
 .progress-history > .progress-note { margin-block: 0.375rem; }
 .progress-history .task-history-scroll { overflow-anchor: auto; }
 .progress-history .task-child { display: block; text-align: left; overflow-wrap: anywhere; }
-
-@media (width < 76rem) {
-  .toolbar:has(#inspect-workflow:not([hidden])) { gap: 0.25rem; }
-}

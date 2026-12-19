@@ -19,8 +19,8 @@ export function automaticHint(kind: ProfileV1["kind"]) {
 
 export function profileModels(source: ProfileV1 | undefined, guard: WriteGuard, requirements: () => ProfileRequirements, change: () => void) {
   const { ack } = guard;
-  const extended = ack.capabilities.includes("profile_model_candidates");
-  const catalog = ack.capabilities.includes("config_catalog");
+  const extended = ack.capabilities.includes("profiles");
+  const catalog = ack.capabilities.includes("profiles");
   const mode = select({ default: t("自动分配", "Automatic"), explicit: t("指定模型", "Choose a model") });
   const root = element("div", "", "profile-binding");
   const preferred = element("div");

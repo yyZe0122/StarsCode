@@ -1,9 +1,10 @@
+import { supportsVideoInput, videoMime, supportsMethod } from "./protocol-helpers";
 import { t, locale } from "./i18n";
 import { media_export, media_read, type WriteGuard } from "./bridge";
 import { pathButton } from "./path-picker";
 import type { ThreadSession } from "./session";
 import { element, uncertainWrites } from "./turn";
-import { supportsVideoInput, videoMime, type BridgeError, type MediaRef, type Negotiated } from "./types";
+import { type BridgeError, type MediaRef, type Negotiated } from "./types";
 import "./media-view.css";
 
 const chunkSize = 65536;
@@ -326,17 +327,17 @@ export class MediaViewer {
       && session.generation === generation && session.workspace === workspace && session.selectedTree === ref.tree_id
       && !session.isRemoved(ref.tree_id) && !session.deleteBlocked && session.subscribed
       && session.connection.status === "connected" && session.connection.negotiated === ack
-      && ack.capabilities.includes("media_read") && (!video || supportsVideoInput(ack));
+      && ack.capabilities.includes("media") && (!video || supportsVideoInput(ack));
     read.onclick = () => {
       if (!valid()) return;
       const { body, current } = this.open(label, valid);
       body.append(element("p", info), element("code", "SHA-256 " + ref.sha256));
       void preview(body, workspace, ref, { ack, current });
     };
-    if (generated && ref.mime === "image/webp" && ack.capabilities.includes("media_export")) {
+    if (generated && ref.mime === "image/webp" && supportsMethod(ack, "media_export")) {
       const save = element("button", t("另存…", "Save as…"), "quiet");
       save.setAttribute("aria-haspopup", "dialog");
-      const canExport = () => valid() && ack.capabilities.includes("media_export");
+      const canExport = () => valid() && supportsMethod(ack, "media_export");
       save.onclick = event => {
         if (!event.isTrusted || event.detail > 1 || !canExport()) return;
         const { body, current } = this.open(t("另存生成图", "Save generated image"), canExport);

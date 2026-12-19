@@ -12,6 +12,10 @@ export const edgeKinds = { delegate: t("委派", "Delegation"), precedes: t("前
 export const nodeKinds = { star: t("恒星", "Star"), planet: t("行星", "Planet"), human_gate: t("人工门", "Human gate") };
 export const modalities = { text: t("文本", "Text"), image: t("图片", "Image"), video: t("视频", "Video") };
 
+export function initialReworks(graph: Pick<WorkflowV1, "limits">) {
+  return Math.min(2, graph.limits.max_reworks_per_edge || 2);
+}
+
 // References are by ID, but a physical declaration can contain duplicate
 // rows. Keep every row editable and resolve only unambiguous references.
 export function uniqueNodes(graph: WorkflowV1) {
@@ -161,6 +165,28 @@ function button(text: string, click: () => void, style = "") {
   return control;
 }
 
+// Keep only the removed row and its position. Reusing the object also
+// preserves model selection evidence held by the draft's WeakMap.
+export function offerDeletionUndo(draft: WorkflowDraft, fields: HTMLElement, current: () => boolean,
+  message: string, restore: () => void) {
+  const version = draft.generation();
+  const editor = fields.closest(".workflow-graph-editor");
+  const notice = element("div", "", "workflow-deletion");
+  notice.setAttribute("role", "status");
+  const clear = draft.onChange(() => {
+    notice.remove();
+    clear();
+  });
+  const undo = button(t("撤销", "Undo"), () => {
+    if (!notice.isConnected || !fields.isConnected || !current() || !draft.current(version)) return;
+    if (editor?.querySelector(".workflow-link-form:not([hidden])")) return;
+    restore();
+    draft.changed();
+  });
+  notice.append(element("span", message), undo);
+  (editor?.querySelector(".workflow-graph-toolbar") ?? fields).prepend(notice);
+}
+
 function choices(field: HTMLSelectElement, rows: [string, string][], value: string, preserve = false) {
   field.replaceChildren(new Option(t("请选择", "Select"), ""));
   for (const [id, text] of rows) field.add(new Option(text, id));
@@ -241,7 +267,7 @@ export function createWorkflowEdges(draft: WorkflowDraft, options: EdgeOptions) 
     const ceiling = Math.min(8, graph.limits.max_reworks_per_edge);
     const limits: [string, string][] = [];
     for (let n = 1; n <= ceiling; n++) limits.push([String(n), String(n)]);
-    choices(limit, limits, String(original?.max_reworks ?? (ceiling > 0 ? 1 : "")), true);
+    choices(limit, limits, String(original?.max_reworks ?? initialReworks(graph)), true);
     limit.options[0].disabled = true;
     const budget = label(t("返工次数 · 触发条件 changes_requested", "Rework limit · Triggered by changes_requested"), limit);
     const note = element("p", "", "workflow-muted");
@@ -261,11 +287,10 @@ export function createWorkflowEdges(draft: WorkflowDraft, options: EdgeOptions) 
     form.replaceChildren(header);
     if (original) {
       form.append(element("p", description(original, index), "workflow-muted"));
-      actions.append(button(t("删除…", "Delete…"), remove, "danger-outline workflow-link-delete"));
+      actions.append(button(t("删除连线", "Delete edge"), remove, "danger-outline workflow-link-delete"));
     }
     form.append(note, line, endpoints, ports, budget, problem, actions);
     let picking = from;
-    let deletion: HTMLDialogElement | undefined;
     const others = graph.edges.filter(edge => edge !== original);
     const occupied = new Set(others.filter(e => e.kind === "artifact").map(e => JSON.stringify([e.to, e.input_port])));
     const rows = Array.from(nodes.values());
@@ -343,11 +368,7 @@ export function createWorkflowEdges(draft: WorkflowDraft, options: EdgeOptions) 
     function preview(changed = false) {
       // An in-progress edit invalidates a previous save confirmation even
       // when the user types the old value back. Apply only on confirmation.
-      if (changed) {
-        deletion?.close();
-        deletion?.remove();
-        draft.changed();
-      }
+      if (changed) draft.changed();
       const edge = value();
       ports.hidden = edge.kind !== "artifact";
       budget.hidden = edge.kind !== "rework";
@@ -409,24 +430,11 @@ export function createWorkflowEdges(draft: WorkflowDraft, options: EdgeOptions) 
     }
 
     function remove() {
-      const warning = element("p", t("确认删除此连线？保留节点、端口和终点。", "Delete this edge? Nodes, ports and terminals will be kept."), "workflow-link-warning");
-      const cancel = button(t("保留连线", "Keep edge"), () => {
-        confirmation.close();
-        confirmation.remove();
-      });
-      const confirmation = element("dialog", "", "workflow-edit-confirm");
-      confirmation.setAttribute("aria-label", warning.textContent!);
-      confirmation.oncancel = event => { event.preventDefault(); cancel.click(); };
-      cancel.autofocus = true;
-      confirmation.append(warning, cancel, button(t("确认删除", "Confirm deletion"), () => {
-        if (!confirmation.open || !options.current() || !form.contains(confirmation) || graph.edges[index] !== original) return;
-        confirmation.close();
-        graph.edges.splice(index, 1);
-        finish(graph.edges[Math.min(index, graph.edges.length - 1)], true);
-      }, "danger"));
-      deletion = confirmation;
-      form.append(confirmation);
-      confirmation.showModal();
+      if (!original || !options.current() || !form.contains(accept) || graph.edges[index] !== original) return;
+      graph.edges.splice(index, 1);
+      finish(graph.edges[Math.min(index, graph.edges.length - 1)], true);
+      offerDeletionUndo(draft, fields, options.current, t("已删除连线 · ", "Edge removed · ") + original.edge_id,
+        () => graph.edges.splice(index, 0, original));
     }
 
     active = { focus, pick, cancel: () => finish(original) };

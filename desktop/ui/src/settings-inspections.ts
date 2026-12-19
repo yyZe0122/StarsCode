@@ -1,15 +1,17 @@
+import { supportsMethod, validMainConnection } from "./protocol-helpers";
 import { t, locale } from "./i18n";
 import { invalid } from "./first-setup";
 import { createMetadataRefresh, createOfficialCLICheck, metadataRefreshReceipts } from "./inspection-updates";
 import { input } from "./provider-editor";
 import { readCatalog } from "./model-candidates";
 import { instanceChoice } from "./settings-choices";
-import { createProviderInspection, type ProviderInspectionOptions } from "./provider-inspection";
+import { createHttpModels, createProviderInspection, type ProviderInspectionOptions } from "./provider-inspection";
 import { element } from "./turn";
 import type { Capability, Negotiated } from "./types";
 
 type Target = Omit<ProviderInspectionOptions, "ack" | "current">;
 type Saved = Target & { expected_revision: string };
+export type { HttpModelChange } from "./provider-inspection";
 
 export function createSettingsInspections() {
   const root = element("div", "", "settings-inspections");
@@ -37,14 +39,14 @@ export function createSettingsInspections() {
   }
 
   function show(ack: Negotiated, current: () => boolean, saved?: Saved) {
-    if (ack.major !== 1 || ack.minor !== 7) return;
+    if (!validMainConnection(ack)) return;
     const has = (capability: Capability) => ack.capabilities.includes(capability);
-    const probe = has("provider_probe");
-    const discover = has("provider_models_discover");
+    const probe = supportsMethod(ack, "provider_probe");
+    const discover = supportsMethod(ack, "provider_models_discover");
     const checks = probe || discover;
     const actions = probe && discover ? t("实例检查与模型发现", "Instance checks and model discovery")
       : probe ? t("实例检查", "Instance checks") : t("模型发现", "Model discovery");
-    const cli = has("official_cli_check");
+    const cli = supportsMethod(ack, "official_cli_check");
 
     function fold(parent: HTMLElement, title: string, create: typeof createMetadataRefresh) {
       const details = element("details");
@@ -72,26 +74,32 @@ export function createSettingsInspections() {
       resetTarget();
       if (target.provider?.acp_profile === "local-command") return;
       if (target.provider) {
+        if (target.provider.options && target.expected_revision) {
+          const models = createHttpModels({ ack, current, ...target, provider: target.provider, expected_revision: target.expected_revision });
+          (target.ui?.catalog ?? targets).append(models.element);
+          clearTarget.push(models.dispose);
+        }
         const panel = createProviderInspection({ ack, current, ...target });
         const details = element("details");
         details.hidden = panel.element.hidden;
-        details.open = !!document.querySelector("#settings-editor > .provider-fields[hidden]");
-        details.append(element("summary", target.provider.driver ? t("本机诊断", "Local diagnostics") : actions), panel.element);
-        targets.append(details);
-        clearTarget.push(panel.dispose);
+        details.append(element("summary", target.provider.driver ? t("本机诊断", "Local diagnostics") : t("实例诊断", "Instance diagnostics")), panel.element);
+        (target.ui?.advanced ?? targets).append(details);
+        clearTarget.push(() => { panel.dispose(); details.remove(); });
+      } else if (has("profiles")) {
+        targets.append(element("p", t("已保存的配置无效，请修复后再发现模型。", "Repair invalid saved settings before discovering models."), "setup-hint"));
       } else if (checks) clearTarget.push(fold(targets, actions, options => createProviderInspection({ ...options, ...target })));
       if (cli && !saved) {
         clearTarget.push(fold(targets, t("官方 CLI 版本", "Official CLI version"), options => createOfficialCLICheck({ ...options, ...target })));
       }
     }
 
-    if (checks || cli || saved?.provider) {
+    if (checks || cli || saved) {
       const items: string[] = [];
       if (probe) items.push(t("检查实例", "check the instance"));
       if (discover) items.push(t("发现 HTTP 模型", "discover HTTP models"));
       if (cli) items.push(t("查看官方 CLI 版本", "view the official CLI version"));
       const names = new Intl.ListFormat(locale).format(items);
-      if (has("config_manage")) {
+      if (has("profiles")) {
         if (saved) select(saved);
       } else {
         const row = element("div", "", "line");
@@ -119,7 +127,7 @@ export function createSettingsInspections() {
         };
         const manual = element("details");
         manual.append(element("summary", t("按实例 ID 检查", "Check by instance ID")), id, choose);
-        if (has("config_catalog")) {
+        if (has("profiles")) {
           const picker = instanceChoice(t("选择已保存的连接", "Choose a saved connection"), current,
             live => readCatalog("saved", live), value => {
               id.value = value;
@@ -134,9 +142,9 @@ export function createSettingsInspections() {
           : `Select a saved instance to ${names}. Results are read-only.`;
         root.append(element("p", note, "setup-hint"), row);
       }
-      root.append(targets);
+      if (!saved?.ui) root.append(targets);
     }
-    if (!saved && has("model_metadata_refresh")) clearRefresh = fold(root, t("公共模型限额", "Public model limits"), createMetadataRefresh);
+    if (!saved && supportsMethod(ack, "model_metadata_refresh")) clearRefresh = fold(root, t("公共模型限额", "Public model limits"), createMetadataRefresh);
   }
 
   return { show, invalidate, dispose };

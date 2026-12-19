@@ -3,13 +3,14 @@ import { t, locale } from "./i18n";
 import type { createInteractions } from "./interactions";
 import type { ThreadSession } from "./session";
 import { element } from "./turn";
-import type { Capability, ConnectionState, WorkflowNodeState, WorkflowViewError } from "./types";
+import type { Capability, ConnectionState, WorkflowNodeState, WorkflowRef, WorkflowViewError } from "./types";
 import { createProgressRows, invocationHistory, pendingSummary } from "./workflow-progress-rows";
 import { WorkflowStream, type WorkflowPhase, type WorkflowSnapshot } from "./workflow-stream";
 import "./workflow-progress.css";
 
 export interface WorkflowControls {
   element: HTMLElement;
+  shortcuts: HTMLElement;
   updateReceipt(): void;
   update(snapshot: WorkflowSnapshot | undefined, refresh: () => void): void;
 }
@@ -40,16 +41,22 @@ function setText(target: HTMLElement, value: string) {
 
 export function createWorkflowProgress(session: ThreadSession,
   controls: WorkflowControls, interactions: ReturnType<typeof createInteractions>,
-  onFollow: (snapshot: WorkflowSnapshot) => void, drawer: ReturnType<typeof createInspector>) {
+  onFollow: (snapshot: WorkflowSnapshot) => void, drawer: ReturnType<typeof createInspector>,
+  reference: (tree: string) => WorkflowRef | undefined, useChain: (ref: WorkflowRef) => void) {
   const trigger = document.querySelector<HTMLButtonElement>("#inspect-workflow")!;
   function triggerLabel(label: string) {
-    if (trigger.title === label) return;
-    trigger.title = label;
-    trigger.setAttribute("aria-label", label);
-    trigger.classList.toggle("alert-dot", !!snapshot?.pending && label !== t("群星进度", "Workflow progress"));
+    setText(trigger, label + " ›");
   }
   const panel = document.getElementById("workflow-progress")!;
-  const dismiss = document.querySelector<HTMLButtonElement>("#close-inspector")!;
+  const dismiss = document.getElementById("runs-title")!;
+  const changes = document.querySelector<HTMLButtonElement>("#workflow-diff")!;
+  const actionStatus = document.getElementById("workflow-action-status")!;
+  const repeat = document.querySelector<HTMLButtonElement>("#workflow-repeat")!;
+  changes.onclick = () => drawer.openChanges(changes);
+  repeat.onclick = () => {
+    const ref = reference(session.selectedTree);
+    if (ref && snapshot && (snapshot.state.completed || snapshot.state.terminated) && !repeat.disabled) useChain(ref);
+  };
   const reload = document.querySelector<HTMLButtonElement>("#workflow-refresh")!;
   const body = document.getElementById("workflow-progress-body")!;
   const message = document.getElementById("workflow-follow")!;
@@ -57,6 +64,7 @@ export function createWorkflowProgress(session: ThreadSession,
   const budget = document.getElementById("workflow-budget")!;
   const identity = document.querySelector<HTMLDetailsElement>("#workflow-identity")!;
   const blocker = document.getElementById("workflow-blocker")!;
+  const failureDetails = element("button", t("查看失败详情", "View failure details"), "quiet");
   const execution = document.getElementById("workflow-execution")!;
   const gate = document.getElementById("workflow-gate")!;
   const approval = gate.querySelector("button")!;
@@ -110,7 +118,7 @@ export function createWorkflowProgress(session: ThreadSession,
     history = invocationHistory(snapshot, node, () => {
       clearHistory();
       body.scrollTop = position;
-      (button.disabled ? body : button).focus({ preventScroll: true });
+      (button.disabled || !button.isConnected ? body : button).focus({ preventScroll: true });
     });
     body.hidden = true;
     panel.append(history.section);
@@ -122,7 +130,7 @@ export function createWorkflowProgress(session: ThreadSession,
   // inspect the full lineage or submit an answer.
   function gateCard(n: WorkflowNodeState) {
     const { root } = session;
-    if (!snapshot || phase !== "following" || !allowed("human_interactions") || !session.caughtUp || !root
+    if (!snapshot || phase !== "following" || !allowed("core") || !session.caughtUp || !root
       || root.state !== "running" || root.tree_id !== snapshot.tree_id || root.run_id !== n.run_id || !n.interaction_id
       || root.start_seq !== n.admission_seq || root.tree_id !== n.task_id || snapshot.pending
       || !root.pending.some(p => p.id === n.interaction_id && p.kind === "approval" && p.task_id === n.task_id)) return;
@@ -139,7 +147,7 @@ export function createWorkflowProgress(session: ThreadSession,
     const lost = snapshot?.pending?.kind === "lost_run";
     const card = gateCard(n);
     const tip = lost ? t("原执行进程已断开，此审批无法继续。", "The original process disconnected. This approval is no longer available.")
-      : !allowed("human_interactions") ? t("请在有审批权限的客户端处理。", "Use a client with approval permission.")
+      : !allowed("core") ? t("请在有审批权限的客户端处理。", "Use a client with approval permission.")
       : card ? t("在待处理卡片中选择允许本次以放行，或拒绝以要求修改。",
         "On the Pending card, choose “Allow once” to proceed or “Deny” to request changes.") : t("等待当前轮与待审批卡片核实。", "Waiting for the current turn and approval card to sync.");
     setText(gate.querySelector("p")!, (locale === "zh-CN"
@@ -202,12 +210,19 @@ export function createWorkflowProgress(session: ThreadSession,
         element("p", (locale === "zh-CN"
           ? `终点 · ${graph.terminal_ids.join("、")}`
           : `Terminals · ${graph.terminal_ids.join(", ")}`)));
+      const ref = reference(view.tree_id);
+      if (ref) ids.append(element("p", t("群星 ID", "Workflow ID")), element("code", ref.workflow_id),
+        element("p", t("模板版本", "Template revision")), element("code", ref.revision));
       if (state.run_id) ids.append(element("p", t("监督轮 ID", "Supervision turn ID")), element("code", state.run_id));
       if (state.in_flight) ids.append(element("p", t("在途节点 · ", "Active node · ") + state.in_flight));
       if (state.can_seed) ids.append(element("p", t("可发布首轮种子", "First turn can publish the seed")));
       if (state.can_complete) ids.append(element("p", t("可请求完成", "Can request completion")));
       if (state.complete_requested) ids.append(element("p", t("已请求完成", "Completion requested")));
-      blocker.replaceChildren(...(view.pending ? [pendingSummary(view.pending)] : []));
+      const pending = view.pending;
+      const failed = pending?.kind === "needs_decision" && pending.reason === "node_retries_exhausted" && pending.node_id
+        ? view.nodes.get(pending.node_id) : undefined;
+      failureDetails.onclick = failed ? () => visit(failed, failureDetails) : null;
+      blocker.replaceChildren(...(pending ? [pendingSummary(pending, controls.shortcuts, failed?.admission_seq ? failureDetails : undefined)] : []));
       if (!rows) {
         rows = createProgressRows(graph, visit, session);
         execution.replaceChildren(element("h3", (locale === "zh-CN"
@@ -228,18 +243,30 @@ export function createWorkflowProgress(session: ThreadSession,
   }
 
   function sync(changed = false) {
+    const entry = session.sessions?.items.get(session.selectedTree);
+    const chain = reference(session.selectedTree);
+    const label = entry && "title" in entry ? entry.title : session.selectedTree.slice(0, 8);
+    setText(dismiss, [label, chain?.workflow_id].filter(Boolean).join(" · "));
+    dismiss.title = dismiss.textContent!;
+    changes.disabled = !session.allows("workspace_diff");
+    repeat.hidden = !snapshot || !snapshot.state.completed && !snapshot.state.terminated;
+    repeat.disabled = !chain || !session.allows("workflow_start");
+    repeat.title = !chain ? t("请刷新项目核对原星链。", "Refresh the project to verify the original chain.") : chain.workflow_id;
     const connected = session.connection.status === "connected";
     const active = connected && phase === "following";
-    if (snapshot) triggerLabel(active && snapshot.pending
+    actionStatus.hidden = !active || !snapshot || !repeat.hidden;
+    setText(actionStatus, actionStatus.hidden ? "" : session.caughtUp && session.root!.pending.length
+      ? t("等待审批或回答", "Waiting for approval or a reply") : outcome(snapshot!));
+    triggerLabel(active && snapshot?.pending
       ? snapshot.pending.kind === "lost_run" ? t("待裁决", "Resolution pending") : t("待决策", "Decision pending") : t("群星进度", "Workflow progress"));
-    const readable = active && allowed("task_history") && snapshot?.pending?.kind !== "lost_run";
-    const disabled = !allowed("workflows_view") || phase === "reading";
+    const readable = active && allowed("core") && snapshot?.pending?.kind !== "lost_run";
+    const disabled = !allowed("workflows") || phase === "reading";
     if (disabled && document.activeElement === reload) dismiss.focus({ preventScroll: true });
     reload.disabled = disabled;
     const status = { reading: t("正在核实完整执行图…", "Checking the full execution graph…"), opening: t("正在订阅进度…", "Subscribing to progress updates…"), following: t("跟随中", "Following"),
       paused: t("连接中断，进度暂停。", "Disconnected. Progress updates paused."), failed: t("进度已停止。", "Progress updates stopped.") }[phase];
     const lock = !active ? snapshot && t("显示上次核实的进度", "Showing last verified progress") : session.deleteBlocked ? t("删除中，操作已锁定", "Deletion in progress. Actions locked")
-      : !controls || !allowed("workflows_control") ? t("进度只读", "Read-only progress") : "";
+      : !controls || !allowed("workflows") ? t("进度只读", "Read-only progress") : "";
     const text = [error ? failure(error) : status, lock, snapshot && (locale === "zh-CN" ? `图版本 #${snapshot.state_seq}` : `Graph version #${snapshot.state_seq}`)];
     setText(message, text.filter(Boolean).join(" · "));
     message.dataset.phase = phase;
@@ -253,10 +280,11 @@ export function createWorkflowProgress(session: ThreadSession,
       displayedRun = session.root?.run_id;
     }
     canRead = readable;
+    failureDetails.disabled = !readable;
     identity.hidden = !snapshot;
-    interactions.progress(active && allowed("workflows_view") ? snapshot : undefined);
+    interactions.progress(active && allowed("workflows") ? snapshot : undefined);
     syncGate();
-    syncControls(active && !session.deleteBlocked && allowed("workflows_control") ? snapshot : undefined);
+    syncControls(active && !session.deleteBlocked && allowed("workflows") ? snapshot : undefined);
     body.hidden = !!history || (!snapshot && (!controls || controls.element.hidden));
   }
 
@@ -268,19 +296,27 @@ export function createWorkflowProgress(session: ThreadSession,
     interactions.progress(undefined);
     syncControls(undefined, true);
     clearGraph();
-    triggerLabel(session.workflowTree ? t("群星进度", "Workflow progress") : t("核实群星", "Check workflow"));
+    actionStatus.hidden = repeat.hidden = true;
   }
 
   function update() {
     const { selectedTree, workspace } = session;
     controls.updateReceipt();
-    trigger.hidden = !workspace || !selectedTree;
-    if (!snapshot) triggerLabel(session.workflowTree ? t("群星进度", "Workflow progress") : t("核实群星", "Check workflow"));
-    if (!stream) return;
-    if (stream.workspace !== workspace || stream.tree_id !== selectedTree || session.isRemoved(selectedTree)
-      || session.connection.status === "closed"
-      || session.connection.status === "connected" && (snapshot && snapshot.instance_id !== session.connection.negotiated.instance_id
-        || connection !== session.connection && connection && !allowed("workflows_view"))) return drawer.hide();
+    const selected = !!workspace && !!selectedTree && session.workflowTree && !session.isRemoved(selectedTree);
+    trigger.hidden = !selected || !allowed("workflows");
+    panel.hidden = !selected;
+    if (stream && (!selected || !stream.owns(workspace, selectedTree) || session.connection.status === "closed"
+      || session.connection.status === "connected" && (!allowed("workflows")
+        || snapshot && snapshot.instance_id !== session.connection.negotiated.instance_id))) release();
+    if (!selected) return;
+    if (!stream && allowed("workflows")) stream = new WorkflowStream(workspace, selectedTree, render);
+    if (!stream) {
+      message.textContent = t("连接具备工作流权限的 Core 后可查看进度。", "Connect with workflow access to see progress.");
+      dismiss.textContent = selectedTree;
+      body.hidden = true;
+      reload.disabled = changes.disabled = true;
+      return;
+    }
     if (connection !== session.connection) {
       connection = session.connection;
       syncControls(undefined, true);
@@ -291,17 +327,14 @@ export function createWorkflowProgress(session: ThreadSession,
   }
 
   function open() {
-    if (!session.workspace || !session.selectedTree || session.isRemoved(session.selectedTree)) return;
-    if (stream) {
-      if (phase === "failed") stream.refresh(true);
-      return dismiss.focus({ preventScroll: true });
-    }
-    drawer.show(panel, trigger, t("群星进度", "Workflow progress"), release);
-    stream = new WorkflowStream(session.workspace, session.selectedTree, render);
     update();
+    if (!stream) return;
+    if (phase === "failed") stream.refresh(true);
+    drawer.hide(false, false);
     dismiss.focus({ preventScroll: true });
   }
-  trigger.onclick = () => stream ? drawer.hide(true) : open();
+
+  trigger.onclick = () => open();
   reload.onclick = () => stream?.refresh(true);
   return { update, refresh, open };
 }

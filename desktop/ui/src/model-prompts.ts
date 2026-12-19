@@ -1,3 +1,4 @@
+import { supportsMethod } from "./protocol-helpers";
 import { failureOf, failureSlot } from "./failure";
 import type { SettingsSaves } from "./settings-autosave";
 import { t, locale } from "./i18n";
@@ -129,7 +130,7 @@ export function createModelPrompts(saves: SettingsSaves) {
   note.append(help, count);
   edit.append(mapping, body, note, actions);
   const pending = element("div", "", "mp-warning");
-  // Only unresolved ticket metadata survives leaving this page, in memory.
+  // Verification is tied to the exact scope, workspace and model.
   const unresolved = new Map<string, ModelRuleTarget>();
   function updatePending() {
     pending.replaceChildren();
@@ -169,12 +170,15 @@ export function createModelPrompts(saves: SettingsSaves) {
   let result: ModelRuleSummary | undefined;
   let busy = false;
   let autosaving = false;
+  let inFlight: ModelRuleDraft | undefined;
+  let manualSave = false;
   let verify = false;
   let ticket = "";
   let profiles: ProfileRef[] = [];
   const normalize = (text: string) => text.replace(/\r\n?/g, "\n");
-  const dirty = () => view && body.value !== normalize(view.text);
-  const online = () => ack?.major === 1 && ack.minor === 7 && ack.capabilities.includes("model_rules");
+  const dirty = () => !!view && (body.value !== normalize(view.text) || !!inFlight && body.value !== inFlight.text);
+  const empty = () => !body.value.replace(/^\uFEFF/, "").trim();
+  const online = () => supportsMethod(ack, "model_rule_get");
 
   function message(text = "", warn = false) {
     status.textContent = text + (ticket ? t(" 请求编号 ", " Request ID ") + ticket : "");
@@ -198,7 +202,7 @@ export function createModelPrompts(saves: SettingsSaves) {
       || (!!target?.workspace && target.workspace !== workspace);
     reset.hidden = edit.hidden = !view;
     reset.disabled = busy;
-    body.readOnly = busy && !autosaving || !!saves.blocked();
+    body.readOnly = busy && !autosaving || verify || !!saves.blocked();
     profileLabel.hidden = !target?.workspace;
     profile.disabled = busy || verify || profiles.length === 0;
     const bytes = new TextEncoder().encode(body.value).length;
@@ -208,7 +212,9 @@ export function createModelPrompts(saves: SettingsSaves) {
     count.classList.toggle("mp-warning", invalid);
     body.setAttribute("aria-invalid", String(invalid));
     preview.disabled = busy || !view || !online() || invalid || verify;
-    save.hidden = !view?.text || !!body.value;
+    save.hidden = !dirty() || !empty() && !manualSave;
+    save.textContent = empty() ? t("确认清空正文", "Confirm clear prompt") : t("保存草稿", "Save draft");
+    save.className = empty() ? "danger" : "primary";
     save.disabled = preview.disabled || !dirty() || !!saves.blocked();
     compare.hidden = !latest;
     summary.hidden = !result;
@@ -228,7 +234,7 @@ export function createModelPrompts(saves: SettingsSaves) {
     failure.show();
     clearPreview();
     target = view = latest = undefined;
-    verify = false;
+    verify = manualSave = false;
     ticket = disk.value = body.value = "";
     mapping.textContent = "";
     message();
@@ -236,19 +242,9 @@ export function createModelPrompts(saves: SettingsSaves) {
     help.open = false;
   }
 
-  function leave() {
-    if (busy) {
-      message(t("操作尚未结束，请稍候。", "An operation is still in progress. Please wait."));
-      return false;
-    }
-    if (!dirty() && !ticket) return true;
-    confirm.showModal();
-    return false;
-  }
-
   async function loadOptions(session: Negotiated, epoch: number) {
     const current = () => generation === epoch && ack === session;
-    if (session.capabilities.includes("config_catalog")) {
+    if (session.capabilities.includes("profiles")) {
       const catalog = await readCatalog("saved", current).catch(() => undefined);
       if (!current()) return;
       if (!catalog) {
@@ -261,11 +257,12 @@ export function createModelPrompts(saves: SettingsSaves) {
           picked = { model: item.model, driver: item.driver, provider: item.provider_id };
           model.value = item.model;
           refresh();
+          loadModel();
         }
       }
     }
-    if (!current() || !workspace || !session.capabilities.includes("agent_profiles_read")
-        || !session.capabilities.includes("agent_profiles_use")) return;
+    if (!current() || !workspace || !session.capabilities.includes("profiles")
+        || !session.capabilities.includes("profiles")) return;
     try {
       let after: string | undefined;
       do {
@@ -290,7 +287,7 @@ export function createModelPrompts(saves: SettingsSaves) {
     picker?.root.remove();
     picker = undefined;
     const session = ack;
-    manual.open = !online() || !session?.capabilities.includes("config_catalog");
+    manual.open = !online() || !session?.capabilities.includes("profiles");
     if (manual.open || !session) return;
     const epoch = generation;
     picker = createModelChoice({
@@ -310,6 +307,7 @@ export function createModelPrompts(saves: SettingsSaves) {
         clearPreview();
         message();
         refresh();
+        loadModel();
       },
     });
     picker.menu.addEventListener("beforetoggle", event => {
@@ -319,6 +317,11 @@ export function createModelPrompts(saves: SettingsSaves) {
   }
 
   function update(connection: ConnectionState, path: string) {
+    if (view && connection.status === "connected" && connection.negotiated === ack && workspace === path) {
+      if (dirty() && !saves.blocked()) saves.draft();
+      refresh();
+      return;
+    }
     if (view) saves.cancel();
     ++generation;
     ack = connection.status === "connected" ? connection.negotiated : undefined;
@@ -364,13 +367,14 @@ export function createModelPrompts(saves: SettingsSaves) {
     latest = undefined;
     disk.value = ticket = "";
     verify = false;
+    manualSave = retain && dirty();
     clearPreview();
     message(retain ? t("草稿已保留。继续编辑后才会自动保存。", "Draft retained. Edit it to resume autosaving.") : t("已读取。", "Loaded."));
-    if (retain) saves.draft();
+    if (manualSave) saves.draft();
     refresh();
   }
 
-  async function run(action: "read" | "preview" | "save") {
+  async function run(action: "read" | "preview" | "save", clearConfirmed = false): Promise<void> {
     if (!ack || busy || !online()) return;
     const epoch = generation;
     const current = () => epoch === generation;
@@ -380,9 +384,9 @@ export function createModelPrompts(saves: SettingsSaves) {
     };
     if (selection.workspace && selection.workspace !== workspace) return;
     const write = action === "save";
-    if (write && (verify || !dirty() || saves.blocked())) return;
+    if (write && (verify || !dirty() || saves.blocked() || empty() && !clearConfirmed)) return;
     const text = body.value;
-    let submitted = false;
+    let readBack = false;
     picker?.close();
     autosaving = write;
     failure.show();
@@ -400,13 +404,14 @@ export function createModelPrompts(saves: SettingsSaves) {
         }
         if (picked && picked.driver !== saved.driver) picked = undefined;
         target = selection;
-        if ((dirty() || ticket) && normalize(saved.text) !== body.value) {
+        if (view && (verify || ticket || dirty() && normalize(saved.text) !== body.value)) {
           latest = saved;
           disk.value = saved.text;
           verify = true;
           clearPreview();
-          message(t("请核对已保存的正文，再决定如何处理当前草稿。",
-            "Review the saved content before deciding what to do with this draft."), true);
+          const reason = unresolved.has(ticket) ? t("保存结果未知。", "Save outcome unknown. ") : "";
+          message(reason + t("请核对已保存的正文，再决定如何处理当前草稿。原请求不会重发。",
+            "Compare your draft with the saved content. The original request will not be resent."), true);
         } else useLatest(saved, false);
         return;
       }
@@ -422,23 +427,32 @@ export function createModelPrompts(saves: SettingsSaves) {
       result = next;
       renderSummary(summary, next);
       message(next.blocked ? t("当前驱动限制了保存。", "The current driver restricts saving.") : t("已生成预览。", "Preview ready."), next.blocked);
-      if (write && next.blocked) saves.fail(status.textContent!);
+      if (write && next.blocked) {
+        manualSave = true;
+        saves.fail(status.textContent!);
+      }
       if (write && !result.blocked && dirty()) {
-        submitted = true;
+        inFlight = draft;
         const saved = await model_rule_save({ params: { draft, preview_revision: result.preview_revision }, ack, current });
         if (!current()) return;
         view = { ...view, revision: saved.revision, text: draft.text.replace(/^\uFEFF/, ""), shared: false, mapped: true };
+        inFlight = undefined;
         if (body.value === draft.text && body.value !== view.text) body.value = view.text;
-        message(t("已保存。下次调用将重新读取规则。", "Saved. Rules will be reloaded on the next call."));
+        manualSave = false;
+        if (dirty()) {
+          message(t("上一版已保存。当前修改尚未保存。", "Previous version saved. Current edits are unsaved."));
+          if (!saves.more()) saves.draft();
+        } else message(t("已保存。下次调用将重新读取规则。", "Saved. Rules will be reloaded on the next call."));
       }
     } catch (error) {
-      if (!current() && !submitted) return;
+      if (!current() && !inFlight) return;
       failure.show(failureOf(error));
       const failureInfo = error as BridgeError | null;
-      const code = failureInfo?.code ?? "";
+      const code = failureInfo?.code ?? (inFlight ? "run_unresolved" : "");
       if (code === "run_unresolved" || code === "config_conflict" || code === "instance_changed" || code === "profile_conflict") {
         verify = true;
         clearPreview();
+        readBack = action !== "read" && current() && !!online();
         if (code === "profile_conflict" && ack && current()) {
           profiles = [];
           profile.replaceChildren(new Option(t("不使用模板", "No profile"), "0"));
@@ -446,7 +460,7 @@ export function createModelPrompts(saves: SettingsSaves) {
           mountPicker();
           void loadOptions(ack, generation);
         }
-        if (submitted) {
+        if (inFlight) {
           ticket = failureInfo?.request_id ?? t("编号未知", "ID unavailable");
           if (code === "run_unresolved") {
             unresolved.set(ticket, selection);
@@ -457,16 +471,14 @@ export function createModelPrompts(saves: SettingsSaves) {
       message(messages.get(code) || t("操作未完成，请检查连接、目录和配置后重新读取。",
         "Operation incomplete. Check the connection, directory and configuration, then reload."), true);
       if (write) {
-        const unknown = submitted && code === "run_unresolved";
-        if ((submitted || code === "config_conflict") && !unknown && current() && view && body.value === text) {
-          body.value = view.text;
-          clearPreview();
-        }
-        saves.fail(status.textContent!, unknown ? "prompt" : undefined);
+        manualSave = true;
+        saves.fail(status.textContent!, verify ? "prompt" : undefined);
       }
     } finally {
+      inFlight = undefined;
       autosaving = busy = false;
       refresh();
+      if (readBack) await run("read");
     }
   }
 
@@ -482,47 +494,71 @@ export function createModelPrompts(saves: SettingsSaves) {
     picker?.close();
     clearPreview();
     refresh();
+    if (picked) loadModel();
   };
   function schedule() {
     if (verify || saves.blocked() || !view) return;
-    if (body.getAttribute("aria-invalid") === "true" || !body.value && view.text) {
-      saves.discardText();
-      saves.status(body.value ? t("请检查正文长度与字符。", "Check prompt size and characters.") : t("请确认清空正文。", "Confirm clearing this prompt."));
+    if (body.getAttribute("aria-invalid") === "true" || empty()) {
+      saves.discardText(body);
+      saves.status(!dirty() ? "" : !empty() ? t("请检查正文长度与字符。", "Check prompt size and characters.") : t("请确认清空正文。", "Confirm clearing this prompt."));
       return;
     }
     const text = body.value;
     const epoch = generation;
-    saves.schedule(() => saves.enqueue(async () => {
+    saves.schedule(body, async () => {
       if (epoch !== generation || text !== body.value) return;
-      if (text) await run("save");
-      else if (view?.text) saves.status(t("请确认清空正文。", "Confirm clearing this prompt."));
-    }), false);
+      await run("save");
+    }, false);
   }
   body.oninput = event => {
     clearPreview();
     if (!verify) message();
     refresh();
-    if (event instanceof InputEvent && event.isComposing) saves.discardText();
+    if (event instanceof InputEvent && event.isComposing) {
+      saves.discardText(body);
+      saves.draft();
+    }
     else schedule();
   };
-  body.onblur = () => saves.flush();
-  profile.onchange = () => {
-    clearPreview();
-    refresh();
-    if (dirty()) schedule();
+  function pauseForPreview() {
+    saves.discardText(body);
+    if (dirty()) {
+      manualSave = true;
+      saves.draft();
+      refresh();
+    }
+  }
+  body.onblur = event => {
+    if (event.relatedTarget === profile || event.relatedTarget === preview || event.relatedTarget === read) pauseForPreview();
+    else saves.flush();
   };
-  read.onclick = () => { if (!saves.pending()) void run("read"); };
+  profile.onchange = () => {
+    pauseForPreview();
+    clearPreview();
+    if (!preview.disabled && !saves.pending()) void run("preview");
+  };
+  function loadModel() {
+    if (!read.disabled && !saves.pending()) void run("read");
+  }
+  read.onclick = loadModel;
+  model.onkeydown = event => {
+    if (event.key !== "Enter" || event.isComposing || event.repeat) return;
+    event.preventDefault();
+    loadModel();
+  };
   preview.onclick = () => { if (!saves.pending()) void run("preview"); };
   save.onclick = event => {
     if (event.isTrusted && event.detail < 2 && !save.disabled && !save.hidden) {
-      saves.enqueue(async () => { if (!body.value) await run("save"); });
+      const text = body.value;
+      const clear = empty();
+      saves.enqueue(async () => { if (body.value === text) await run("save", clear); });
     }
   };
   keep.onclick = () => { if (latest) useLatest(latest, true); };
   accept.onclick = () => { if (latest) useLatest(latest, false); };
   cancel.onclick = () => { confirm.close(); body.focus(); };
   function resetTarget() {
-    saves.discardText();
+    saves.discardText(body);
     saves.status();
     clearEditor();
     if (!workspace) scope.value = "global";
@@ -531,21 +567,35 @@ export function createModelPrompts(saves: SettingsSaves) {
     if (picker) picker.focus();
     else model.focus();
   }
-  discard.onclick = resetTarget;
-  reset.onclick = () => { if (leave()) resetTarget(); };
+  reset.onclick = () => {
+    if (busy) return;
+    if (dirty() || verify || ticket) confirm.showModal();
+    else resetTarget();
+  };
+  discard.onclick = event => {
+    if (!event.isTrusted || event.detail > 1 || !confirm.open) return;
+    confirm.close();
+    if (!unresolved.size) saves.verified("prompt");
+    resetTarget();
+  };
   function close() {
-    saves.discardText();
+    if (busy) return false;
+    saves.discardText(body);
+    picker?.close();
+    // Keep the live target and its comparison in memory across settings
+    // pages. Only an explicit discard or an accepted read can replace them.
+    if (dirty() || verify || ticket) return true;
     ++generation;
     ack = undefined;
     workspace = model.value = catalogNote.textContent = location.textContent = mapping.textContent = "";
     profiles = [];
-    picker?.close();
     picker?.root.remove();
     picker = undefined;
     picked = undefined;
     pending.replaceChildren();
     profile.replaceChildren();
     clearEditor();
+    return true;
   }
-  return { element: root, open: update, update, canLeave: leave, close };
+  return { element: root, open: update, update, close };
 }

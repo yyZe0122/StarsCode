@@ -8,7 +8,7 @@ import { importPreview, importStatus } from "./handoff-import";
 import { createChoice } from "./choice";
 import { loadedTurns } from "./output";
 import type { ThreadSession } from "./session";
-import { choices, element, modelHint, writeError, type Draft, type HandoffRequest } from "./turn";
+import { choices, element, overrides, modelHint, permissionSummary, writeError, type Draft, type HandoffRequest } from "./turn";
 import { maxHandoffBytes } from "./types";
 import type { BridgeError, HandoffContext, HandoffSelection, PreparedHandoff, RootView, RunParams, StartTurnParams, TurnHandoff } from "./types";
 
@@ -23,7 +23,7 @@ function binding(title: string, selection: HandoffSelection) {
   const fields = element("dl", "", "fields");
   for (const [label, value] of [
     [t("后端", "Driver"), selection.driver], [t("提供方", "Provider"), selection.provider], [t("模型", "Model"), selection.model], [t("职责", "Role"), selection.role],
-    [t("请求模式", "Requested mode"), selection.requested_mode], [t("生效模式", "Effective mode"), selection.effective_mode],
+    [t("规则摘要", "Rule summary"), permissionSummary(selection.permission_rules)],
     [t("权限位", "Permission bits"), String(selection.effective_permission)], [t("后端引用", "Driver reference"), selection.backend_ref ?? t("尚未创建", "Not created yet")],
   ]) fields.append(element("dt", label), element("dd", value));
   box.append(element("h3", title), fields);
@@ -59,15 +59,14 @@ function validBody(body: string, bytes: number) {
 
 function matches(record: PreparedHandoff, root: RootView, { prepare, expected }: HandoffRequest) {
   const { source, target, body, bytes, base_seq } = record;
-  // Resumption inherits the target's own prior mode unless explicitly overridden.
-  const mode = prepare.mode ?? (record.plan?.action === "resume" ? target.requested_mode : root.selection.requested_mode);
   return prepare.tree_id === root.tree_id && (!expected || record.plan?.reason === expected)
     && (!root.effort_locked || !record.plan)
     && base_seq === root.head_seq && BigInt(source.seq) > 0n && BigInt(source.seq) <= BigInt(base_seq)
     && sameSelection(source.selection, root.selection)
     && (record.plan?.action === "resume" || !target.backend_ref) && target.driver === prepare.driver && target.model === prepare.model
     && target.provider === prepare.model.split("/", 1)[0] && target.role === root.selection.role
-    && target.requested_mode === mode && (mode !== "plan" || target.effective_mode === "plan")
+    && (!prepare.mode || target.requested_mode === prepare.mode)
+    && (target.requested_mode !== "plan" || target.effective_mode === "plan")
     && validBody(body, bytes) && bytes === encoder.encode(body).length
     && /^[0-9a-f]{64}$/.test(record.sha256) && /^[0-9a-f]{64}$/.test(record.confirmation_sha256);
 }
@@ -76,9 +75,10 @@ export async function prepareTransfer(request: HandoffRequest, root: RootView, g
   const context = request.context ?? (supportsShared(guard.ack) ? await questionDigest(request.input) : undefined);
   const params = { ...request.prepare, ...(context && { context }), ...(body !== undefined && { body }) };
   const record = await prepare_handoff({ params, ...guard });
-  if (!guard.current() || !matches(record, root, request)
-    || context && root.effort_locked === false && !record.plan) throw new Error(t("交接与当前绑定、目标或树头不符，请重新核实会话。",
+  if (!guard.current() || !matches(record, root, request)) throw new Error(t("交接与当前绑定、目标或树头不符，请重新核实会话。",
     "The handoff does not match the current binding, target or tree head. Recheck the conversation."));
+  // A plain probe can return a restricted draft. Only a validated plan
+  // authorizes forwarding context with the confirmation.
   return record.plan && context ? { record, context } : { record };
 }
 
@@ -88,7 +88,8 @@ export function transferTarget({ input, prepare }: HandoffRequest): StartTurnPar
 }
 
 export function createHandoff(session: ThreadSession, inputField: HTMLTextAreaElement,
-  submit: (params: StartTurnParams, transfer: HandoffRequest) => void, currentHash: () => string | undefined) {
+  submit: (params: StartTurnParams, transfer: HandoffRequest) => void, currentHash: () => string | undefined,
+  recover: (error: unknown) => boolean) {
   const details = element("button", t("查询交接记录", "Look up handoff"), "quiet");
   const materials = element("button", t("资料", "Context"), "quiet shared-open");
   materials.title = t("查找与管理本对话的共享资料", "Find and manage shared context for this chat");
@@ -96,7 +97,7 @@ export function createHandoff(session: ThreadSession, inputField: HTMLTextAreaEl
 
   function negotiated() {
     const { connection } = session;
-    if (!session.workflowTree && connection.status === "connected" && connection.negotiated.capabilities.includes("turn_handoff")) {
+    if (!session.workflowTree && connection.status === "connected" && connection.negotiated.capabilities.includes("core")) {
       return connection.negotiated;
     }
   }
@@ -144,11 +145,11 @@ export function createHandoff(session: ThreadSession, inputField: HTMLTextAreaEl
     return page;
   }
 
-  function update(compacted = false) {
+  function update(compacted = false, profiled = false) {
     updateSharedReceipts(session);
     const state = session.root?.handoff_state;
     const ack = negotiated();
-    materials.hidden = !session.root || session.root.effort_locked === true || !ack || !supportsShared(ack);
+    materials.hidden = !session.root || profiled || !ack || !supportsShared(ack);
     materials.disabled = !session.caughtUp || session.deleteBlocked;
     details.hidden = !session.root || session.workflowTree;
     details.disabled = !negotiated();
@@ -165,8 +166,15 @@ export function createHandoff(session: ThreadSession, inputField: HTMLTextAreaEl
     const page = open(t("对话资料", "Conversation context"));
     if (!page) return;
     const valid = page.valid;
-    page.valid = () => valid() && session.root === page.root && session.caughtUp && !session.deleteBlocked && supportsShared(ack);
-    page.card.append(sharedBrowser(session, page.root, { ack, current: page.valid }));
+    const browser = sharedBrowser(session, page.root, { ack, current: () => page.valid() });
+    page.valid = () => valid() && (session.root === page.root || browser.pinning())
+      && session.caughtUp && !session.deleteBlocked && supportsShared(ack);
+    page.refresh = () => {
+      if (session.root === page.root) return;
+      page.root = session.root!;
+      browser.syncPin(page.root);
+    };
+    page.card.append(browser);
   };
 
   function preview(request: HandoffRequest, draft: Draft, initial?: PreparedTransfer) {
@@ -185,7 +193,7 @@ export function createHandoff(session: ThreadSession, inputField: HTMLTextAreaEl
     // identity, even if the user changes a field back to its original value.
     page.valid = () => valid() && session.root === root && session.caughtUp && !draft.attachment && !session.deleteBlocked
       && prepare.workspace === session.workspace && prepare.tree_id === root.tree_id
-      && negotiated() === ack && supportsShared(ack) === shared && ack.capabilities.includes("turn_selection") && !draft.sending && draft.unresolvedAt === undefined
+      && negotiated() === ack && supportsShared(ack) === shared && ack.capabilities.includes("core") && !draft.sending && draft.unresolvedAt === undefined
       && draft.revision === revision && draft.effort === effort && prepare.effort === effort?.value
       && draft.edits.input === edits.input && draft.edits.input?.value === input && choices.every((key) => draft.edits[key] === edits[key]);
     if (!page.valid() || initial && !matches(initial.record, root, request)) return page.close();
@@ -208,7 +216,7 @@ export function createHandoff(session: ThreadSession, inputField: HTMLTextAreaEl
     actions.append(refresh, confirm);
     const route = element("p", "", "handoff-route");
     route.append(element("bdi", root.selection.model), " → ", element("strong", prepare.model));
-    if (ack?.capabilities.includes("turn_effort")) {
+    if (ack?.capabilities.includes("core")) {
       route.append(" · ", prepare.effort ?? t("默认强度", "Default effort"));
     }
     const details = element("details");
@@ -244,7 +252,7 @@ export function createHandoff(session: ThreadSession, inputField: HTMLTextAreaEl
       refresh.disabled = !validBody(editor.value, bytes);
       status.textContent = byteCount(bytes) + (refresh.disabled
         ? t("请填写非空白 UTF-8 正文且不要超过字节上限。", "Enter nonblank UTF-8 text within the byte limit.")
-        : t("请重新准备。删改编号引用会排除原片段。手写内容仅给最终目标。", "Prepare again. Changing a numbered quote excludes its original fragment. Only the final target receives your own text."));
+        : t("支持 Markdown 代码块和命令。请重新准备，删改编号引用将排除原片段。", "Code fences and commands are allowed. Prepare again. Editing a numbered quote excludes the original fragment."));
     }
     editor.oninput = edit;
 
@@ -286,7 +294,7 @@ export function createHandoff(session: ThreadSession, inputField: HTMLTextAreaEl
           if (!items.open || !current() || items.querySelector(".shared-browser")) return;
           const { driver, model, requested_mode } = record.target;
           items.append(sharedBrowser(session, root, { ack, current }, {
-            target: { driver, model, action: plan.action, mode: requested_mode }, context, plan,
+            target: { driver, model, action: plan.action, mode: requested_mode }, context, plan, overrides: overrides(prepare),
             onChange(next) {
               selection = next;
               editor.readOnly = confirm.disabled = true;
@@ -340,6 +348,10 @@ export function createHandoff(session: ThreadSession, inputField: HTMLTextAreaEl
           + t("Core 已补充正文，请重新核对完整内容。", "Core added text. Review the entire message again.");
       } catch (error) {
         if (!current()) return;
+        if (!edited && recover(error)) {
+          page.close();
+          return;
+        }
         const hint = !label.hidden && (error as BridgeError | null)?.code === "invalid_handoff"
           ? t("请保留完整编号块或整块删除，媒体提示也计入正文上限。", "Keep or remove entire numbered blocks. The limit includes media notices.") : "";
         status.textContent = t("准备失败 · ", "Preparation failed · ") + [writeError(error).message, hint].filter(Boolean).join(" · ");
@@ -384,7 +396,7 @@ export function createHandoff(session: ThreadSession, inputField: HTMLTextAreaEl
       onPick(value) {
         id.value = value;
         id.dispatchEvent(new Event("input"));
-        id.focus();
+        void read(value);
       },
     });
     form.append(current, choice.root, id, element("button", t("只读查询", "Look up")));

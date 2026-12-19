@@ -54,6 +54,7 @@ function offerUnlock(session: ThreadSession, tree: string, instance: string, not
 
 type PlanView = {
   target: SharedContextTarget;
+  overrides: import("./turn").TurnOverrides;
   plan: HandoffPlan;
   context: HandoffContext;
   onChange(context: HandoffContext): void;
@@ -75,6 +76,8 @@ export function sharedBrowser(session: ThreadSession, root: RootView, guard: Wri
   let run = "";
   let request: ReadSharedContextParams | undefined;
   let writing = false;
+  let pinning = false;
+  const pinButtons = new Map<string, (pinned: boolean) => void>();
   let next = "";
   let currentEdit: HTMLElement | undefined;
   const seen = new Set<string>();
@@ -114,6 +117,7 @@ export function sharedBrowser(session: ThreadSession, root: RootView, guard: Wri
   function clear() {
     request = undefined;
     seen.clear();
+    pinButtons.clear();
     list.replaceChildren();
     next = "";
     more.hidden = true;
@@ -123,7 +127,7 @@ export function sharedBrowser(session: ThreadSession, root: RootView, guard: Wri
   async function read(cursor = "") {
     if (!current() || writing) return;
     if (!cursor) clear();
-    const params = { ...scope, head_seq: root.head_seq, ...(view && { target: view.target }),
+    const params = { ...scope, head_seq: root.head_seq, ...(view && { target: view.target, ...view.overrides }),
       ...(run && { run_id: run }), ...(path.value && { path: path.value }), ...(keyword.value.trim() && { keyword: keyword.value }),
       ...(cursor && { cursor }) };
     request = params;
@@ -204,18 +208,26 @@ export function sharedBrowser(session: ThreadSession, root: RootView, guard: Wri
       });
       sync();
       actions.append(...buttons);
-    } else if (root.state !== "running") {
-      const ops: Op[] = item.state === "excluded" ? ["restore"] : [item.pinned ? "unpin" : "pin", "correct", "exclude", "withdraw"];
-      if (!item.confirmed && item.state !== "excluded") ops.splice(1,0,"confirm");
-      for (const op of ops) {
-        const button = choiceButton(edits[op][0], op === "withdraw" || op === "exclude" ? "danger-outline" : "quiet");
-        button.onclick = () => {
-          if (!current() || writing) return;
+    } else if (root.state !== "running" && !root.archived_at) {
+      const ops: Op[] = item.state === "excluded" ? ["restore"] : [item.pinned ? "unpin" : "pin", "exclude", "correct", "withdraw"];
+      if (!item.confirmed && item.state !== "excluded") ops.splice(2, 0, "confirm");
+      for (let op of ops) {
+        const button = choiceButton(edits[op][0], op === "withdraw" ? "danger-outline" : "quiet");
+        const toggle = op === "pin" || op === "unpin";
+        if (toggle) pinButtons.set(ref, pinned => {
+          item.pinned = pinned;
+          op = pinned ? "unpin" : "pin";
+          button.textContent = edits[op][0];
+          showState();
+        });
+        button.onclick = event => {
+          if (event.detail > 1 || !current() || writing || pinning || !button.isConnected) return;
           if (writes.has(root.tree_id)) {
             feedback.textContent = t("上次操作仍在等待回执或核实，请先查看顶部通知。", "A previous change is pending or unverified. Check notifications first.");
             return;
           }
           currentEdit?.remove();
+          if (toggle) return void submit(button);
           const edit = element("dialog", "", "shared-edit");
           edit.setAttribute("aria-label", edits[op][0]);
           currentEdit = edit;
@@ -225,7 +237,6 @@ export function sharedBrowser(session: ThreadSession, root: RootView, guard: Wri
           text.setAttribute("aria-label", edits.correct[0]);
           const cancel = choiceButton(t("取消", "Cancel"));
           const save = choiceButton(t("确认", "Confirm") + " · " + edits[op][0], op === "withdraw" ? "danger" : op === "correct" ? "warning" : "primary");
-          const valid = () => current() && edit.isConnected && currentEdit === edit;
           cancel.autofocus = op !== "correct";
           cancel.onclick = () => { edit.close(); edit.remove(); button.focus({ preventScroll: true }); };
           edit.oncancel = event => { event.preventDefault(); cancel.click(); };
@@ -234,11 +245,20 @@ export function sharedBrowser(session: ThreadSession, root: RootView, guard: Wri
           edit.append(cancel, save);
           box.append(edit);
           edit.showModal();
-          save.onclick = async () => {
-            if (!edit.open || !valid() || writing || writes.has(root.tree_id)) return;
-            const params = { ...scope, base_head_seq: root.head_seq, ref, op, ...(op === "correct" && { text: text.value }) };
+          save.onclick = event => {
+            if (event.detail > 1 || !edit.open || currentEdit !== edit) return;
             edit.close();
+            void submit(edit, text.value);
+          };
+
+          async function submit(origin: HTMLElement, value = "") {
+            const base_head_seq = root.head_seq;
+            const valid = () => current() && origin.isConnected && session.root?.head_seq === base_head_seq && !session.root.archived_at;
+            if (!valid() || writing || writes.has(root.tree_id)) return;
+            const params = { ...scope, base_head_seq, ref, op, ...(op === "correct" && { text: value }) };
             writing = true;
+            pinning = toggle;
+            request = undefined;
             section.inert = true;
             const notice = element("div", "", "interaction-receipt");
             const result = element("p", t("正在保存…", "Saving…"));
@@ -251,9 +271,16 @@ export function sharedBrowser(session: ThreadSession, root: RootView, guard: Wri
             try {
               await update_shared_context({ params, ack, current: valid });
               if (!current()) return;
-              clear();
+              if (toggle) {
+                // A pin changes every fragment of the source without changing its version.
+                const source = ref.split(":")[0];
+                for (const [key, update] of pinButtons) {
+                  if (key.split(":")[0] === source) update(params.op === "pin");
+                }
+              } else clear();
               feedback.textContent = t("已保存，等待会话同步。", "Saved. Waiting for the conversation to sync.");
             } catch (error) {
+              pinning = false;
               const { message, unknown } = writeError(error);
               unresolved = unknown;
               result.textContent = (unknown ? t("结果未知，先核对会话，勿重复提交。", "Result unknown. Check this chat before submitting again. ")
@@ -268,15 +295,33 @@ export function sharedBrowser(session: ThreadSession, root: RootView, guard: Wri
                 writes.delete(root.tree_id);
                 notice.remove();
               }
-              section.inert = writing = false;
+              writing = false;
+              section.inert = pinning;
+              more.disabled = false;
+              if (toggle && current() && session.root !== root) syncPin(session.root!);
             }
-          };
+          }
         };
-        actions.append(button);
+        if (op === "withdraw") {
+          const extra = element("details");
+          extra.append(element("summary", t("更多操作", "More actions")), button);
+          actions.append(extra);
+        } else actions.append(button);
       }
     }
     return box;
   }
+  // The subscription can advance before or after the write receipt. A cursor
+  // belongs to its original head, so reload a paged result on the new head.
+  function syncPin(latest: RootView) {
+    if (writing) return;
+    const synced = pinning && BigInt(latest.head_seq) === BigInt(root.head_seq) + 1n;
+    pinning = false;
+    section.inert = false;
+    root = latest;
+    if (!synced || next) void read();
+    else feedback.textContent = t("已保存。", "Saved.");
+  }
   queueMicrotask(() => void read());
-  return section;
+  return Object.assign(section, { pinning: () => pinning, syncPin });
 }

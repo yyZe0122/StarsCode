@@ -1,12 +1,19 @@
-.task-cancel-card h2 { font-size: 1rem; }
-.task-cancel-card p { margin-top: 0.75rem; }
+.task-cancel-card {
+  flex: 1 0 100%;
+  padding: 0.5rem;
+  border-radius: 0.5rem;
+  background: var(--note);
+  font-size: 0.8125rem;
+  overflow-wrap: anywhere;
+}
+.task-cancel-card p + p { margin-top: 0.375rem; color: var(--warn); }
 .task-cancel-card [role="status"] { font-weight: 600; }
 .task-cancel-card .line {
   flex-wrap: wrap;
   justify-content: flex-end;
-  margin-top: 1rem;
+  margin-top: 0.5rem;
 }
-.task-cancel-card code, .task-cancel-notice code {
+.task-cancel-notice code {
   display: block;
   font-size: 0.8125rem;
   color: var(--muted);

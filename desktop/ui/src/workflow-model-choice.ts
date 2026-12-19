@@ -48,7 +48,7 @@ export function workflowModelChoice(options: Field) {
   const beforeOpen = (event: Event) => {
     if ((event as ToggleEvent).newState === "open") version = generation();
   };
-  if (ack.capabilities.includes("config_catalog")) {
+  if (ack.capabilities.includes("profiles")) {
     const picker = createModelChoice({
       ack, view, current, label, effortMode: "inherit", manual: valid, canCreate: true,
       // Only the existing graph and launch entries may discover on an
@@ -100,7 +100,7 @@ export function workflowModelChoice(options: Field) {
 export async function verifyWorkflowModels(ack: Negotiated, view: CatalogView, current: () => boolean,
   models: { kind: WorkflowNodeKind; pick: WorkflowPick }[], amend = false) {
   if (!models.length) return true;
-  if (!ack.capabilities.includes("config_catalog")) return models.every(({ pick }) => !pick.driver);
+  if (!ack.capabilities.includes("profiles")) return models.every(({ pick }) => !pick.driver);
   const page = await readCatalog(view, current).catch(() => undefined);
   return !!page && current() && models.every(({ kind, pick }) => {
     const item = resolveCatalogItem(page, pick.model);

@@ -35,11 +35,14 @@ export function roleMatch(spec: ProfilePreset, profile: ProfileV1, ack: Negotiat
   const { binding, permission_ceiling: permissions } = profile;
   const samePrompt = spec.prompts.includes(profile.initial_prompt);
   const named = spec.names.includes(profile.profile_id) || spec.names.includes(profile.display_name);
-  if (profile.state !== "active" || profile.kind !== spec.kind || profile.role !== spec.role
+  // An explicit execution preset uses general for exploration. The built-in
+  // explore role itself remains read-only, and broader grants never auto-match.
+  const execution = profile.mode === "agent" && profile.role === "general" && permissions.some(key => key !== "task");
+  if (profile.state !== "active" || profile.kind !== spec.kind || profile.role !== spec.role && !(spec.role === "explore" && execution)
       || !samePrompt && (!named || !/\P{White_Space}/u.test(profile.initial_prompt))
       || profile.worktree !== "inherit" || !profile.input_modalities.includes("text") || !profile.output_modalities.includes("text")
       || missingPermissions(spec, profile).length || profile.kind === "planet" && permissions.includes("task")
-      || profile.mode !== minimumMode(spec) && !(profile.kind === "star" && profile.mode === "agent")) return;
+      || profile.mode !== minimumMode(spec) && !execution && !(profile.kind === "star" && profile.mode === "agent")) return;
   if (binding.slot !== "default") {
     const effective = parent ? { ...profile, permission_ceiling: permissions.filter(p => parent.permission_ceiling.includes(p)) } : profile;
     for (const candidate of [binding, ...(profile.fallbacks ?? [])]) {

@@ -1,12 +1,18 @@
 import { t } from "./i18n";
-import { workspace_diff } from "./bridge";
+import { root_worktree_diff, workspace_diff } from "./bridge";
+import { worktreeError } from "./workspace-picker";
 import type { ThreadSession } from "./session";
 import { element } from "./turn";
-import type { BridgeError, DiffEntry, DiffPreview, WorkspaceDiffPage } from "./types";
+import type { BridgeError, DiffEntry, DiffPreview, RootWorktreeDiffPage, WorkspaceDiffPage } from "./types";
 import "./workspace-diff.css";
 
-type Group = "staged" | "unstaged";
+type Group = "staged" | "unstaged" | "baseline";
+type Page = WorkspaceDiffPage | RootWorktreeDiffPage;
+function filesIn(page: Page, group: Group) {
+  return "entries" in page ? page.entries : group === "baseline" ? [] : page[group];
+}
 type Choice = { group: Group; path: string; id: string };
+type Position = Pick<Choice, "group" | "path"> & { top: number; left: number };
 const statusNames = { A: t("新增", "Added"), M: t("修改", "Modified"), D: t("删除", "Deleted"), T: t("类型变化", "Type changed"), U: t("冲突", "Conflict") };
 const errors = new Map([
   ["not_git_root", t("请选择 Git 工作树根目录。普通文件夹、裸仓库和仓库子目录无法查看改动。",
@@ -26,7 +32,7 @@ const errors = new Map([
 ]);
 
 // Keep tabs and line breaks in code, but make them explicit in file names.
-function visible(text: string, code = false) {
+export function visible(text: string, code = false) {
   return text.replace(/[\p{Cc}\p{Cf}\u2028\u2029]/gu, ch => {
     if (ch === "\n") return code ? ch : "\\n";
     if (ch === "\t") return code ? ch : "\\t";
@@ -35,11 +41,11 @@ function visible(text: string, code = false) {
   });
 }
 
-function previewContent(preview: DiffPreview, navigation: HTMLElement) {
+export function previewContent(preview: DiffPreview, navigation: HTMLElement) {
   if (preview.kind !== "text") {
     return element("p", {
       binary: t("二进制或非 UTF-8 内容，无法预览。", "Binary or non-UTF-8 content. Preview unavailable."),
-      too_large: t("文件超过 1 MiB 或差异超过 64 KiB，无法预览。", "File over 1 MiB or diff over 64 KiB. Preview unavailable."),
+      too_large: t("文件超过 8 MiB 或差异超过 64 KiB，无法预览。", "File over 8 MiB or diff over 64 KiB. Preview unavailable."),
       metadata: t("仅有元数据变化，没有文本差异块。", "Metadata changes only. No text diff."),
     }[preview.kind]);
   }
@@ -53,6 +59,8 @@ function previewContent(preview: DiffPreview, navigation: HTMLElement) {
   let newLine = 0;
   let added = 0;
   let removed = 0;
+  let digits = 1;
+  const hunks: HTMLElement[] = [];
   const body = element("span", "", "diff-lines");
   for (const line of visible(preview.text, true).replace(/\n$/, "").split("\n")) {
     const range = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(line);
@@ -66,6 +74,8 @@ function previewContent(preview: DiffPreview, navigation: HTMLElement) {
     if (add) added++;
     if (remove) removed++;
     const row = element("span", "", add ? "diff-add" : remove ? "diff-remove" : range ? "diff-hunk" : "");
+    if (range) hunks.push(row);
+    digits = Math.max(digits, String(oldLine).length, String(newLine).length);
     const gutter = element("span", "", "diff-gutter");
     gutter.append(element("span", range ? t("旧", "Old") : context || remove ? String(oldLine++) : ""),
       element("span", range ? t("新", "New") : context || add ? String(newLine++) : ""));
@@ -73,9 +83,41 @@ function previewContent(preview: DiffPreview, navigation: HTMLElement) {
     body.append(row);
   }
   patch.append(body);
+  patch.style.setProperty("--line-number", Math.max(digits, t("旧", "Old").length) + 1 + "ch");
   const stats = element("span", "", "diff-stats");
   stats.append(element("span", "+" + added, "diff-add"), element("span", "−" + removed, "diff-remove"));
   navigation.prepend(stats);
+  if (hunks.length) {
+    const prev = element("button", t("上一处", "Previous"), "quiet");
+    const next = element("button", t("下一处", "Next"), "quiet");
+    const position = element("span");
+    let index = 0;
+    function mark(at: number) {
+      hunks[index].removeAttribute("aria-current");
+      index = at;
+      hunks[index].setAttribute("aria-current", "true");
+      position.textContent = `${index + 1} / ${hunks.length}`;
+      prev.disabled = index === 0;
+      next.disabled = index === hunks.length - 1;
+    }
+    function jump(at: number) {
+      mark(at);
+      patch.scrollTop = hunks[at].offsetTop;
+    }
+    prev.onclick = () => jump(index - 1);
+    next.onclick = () => jump(index + 1);
+    patch.onscroll = () => {
+      const top = patch.scrollTop + 1;
+      // Near the bottom several hunks may share the same scroll offset.
+      if (top >= patch.scrollHeight - patch.clientHeight && hunks[index].offsetTop >= top - 1) return;
+      let at = index;
+      while (at > 0 && hunks[at].offsetTop > top) at--;
+      while (at + 1 < hunks.length && hunks[at + 1].offsetTop <= top) at++;
+      if (at !== index) mark(at);
+    };
+    navigation.append(prev, position, next);
+    mark(0);
+  }
   return patch;
 }
 
@@ -83,54 +125,96 @@ export function createWorkspaceDiff(session: ThreadSession) {
   const view = document.getElementById("diff-view")!;
   const refresh = document.getElementById("diff-refresh")!;
   const status = document.getElementById("diff-status")!;
+  const explanation = view.querySelector("p")!;
+  const ordinary = explanation.textContent;
   const list = document.getElementById("diff-list")!;
   const selection = document.getElementById("chat-diff-selection")!;
+  const preview = element("div", "", "diff-preview");
+  preview.hidden = true;
+  view.append(preview);
   let ownsView: (() => boolean) | undefined;
   let request = 0;
+  const positions = new Map<string, { file?: Position; listTop: number }>();
+  let repository = "";
+  let listTop = 0;
+  let position: Position | undefined;
 
-  function available() {
+  let baseline: { worktree_id: string; base_oid: string; offsets: number[] } | undefined;
+
+  function available(useBaseline = false) {
     const { connection, workspace } = session;
-    return !!workspace && connection.status === "connected" && connection.negotiated.major === 1
-      && connection.negotiated.minor === 7 && connection.negotiated.capabilities.includes("workspace_diff");
+    return !!workspace && connection.status === "connected" && !session.worktreeCleaned
+      && (useBaseline ? session.allows("root_worktree_diff") && session.workspaceProject?.worktree_state === "active"
+        : session.allows("workspace_diff"));
   }
 
-  function current() {
-    return !view.hidden && available() && !!ownsView?.();
+  function current(target = repository) {
+    return target === repository && !view.hidden && available(!!baseline) && !!ownsView?.()
+      && (!baseline || session.workspaceProject?.worktree_id === baseline.worktree_id && session.workspaceProject.base_oid === baseline.base_oid);
+  }
+
+  function remember() {
+    if (!list.hidden && list.childElementCount) listTop = list.scrollTop;
+    const patch = preview.querySelector("pre");
+    if (position && patch) {
+      position.top = patch.scrollTop;
+      position.left = patch.scrollLeft;
+    }
+  }
+
+  function forget() {
+    positions.clear();
+    listTop = 0;
+    position = undefined;
+  }
+
+  function resetPreview() {
+    preview.hidden = true;
+    preview.replaceChildren();
+    selection.replaceChildren();
+    list.hidden = false;
   }
 
   function clear() {
     if (!ownsView) return;
+    if (current() && !baseline) {
+      remember();
+      positions.set(repository, { listTop, ...(position && { file: position }) });
+    } else if (!current()) forget();
+    baseline = undefined;
+    explanation.textContent = ordinary;
     ownsView = undefined;
     request++;
     status.textContent = "";
-    selection.replaceChildren();
+    resetPreview();
     list.replaceChildren();
   }
 
-  function open() {
-    const { connection, generation, workspace } = session;
-    if (connection.status !== "connected" || !available()) return;
+  function open(target: string, useBaseline = false) {
+    const { connection, generation, workspace, selectedTree } = session;
+    if (connection.status !== "connected" || !available(useBaseline)) return;
+    if (useBaseline) {
+      const { worktree_id, base_oid, base_ref } = session.workspaceProject!;
+      if (!worktree_id || !base_oid || target !== workspace) return;
+      baseline = { worktree_id, base_oid, offsets: [0] };
+      explanation.textContent = [base_ref?.replace(/^refs\/heads\//, ""), base_oid.slice(0, 12),
+        t("固定基线 → 当前磁盘，含已提交和未提交改动", "Fixed baseline → disk, including committed and uncommitted changes")].join(" · ");
+      explanation.title = base_oid;
+    } else explanation.removeAttribute("title");
     const instance = connection.negotiated.instance_id;
-    ownsView = () => session.connection === connection && connection.negotiated.instance_id === instance
-      && session.generation === generation && session.workspace === workspace;
-    view.scrollTop = 0;
+    repository = target;
+    const saved = baseline ? undefined : positions.get(target);
+    position = saved?.file;
+    listTop = saved?.listTop ?? 0;
+    ownsView = () => repository === target && session.connection === connection && connection.negotiated.instance_id === instance
+      && session.generation === generation && session.workspace === workspace && session.selectedTree === selectedTree;
     void read();
   }
 
-  function toggle(button: HTMLButtonElement, choice: Choice) {
-    selection.replaceChildren();
-    const expanded = list.querySelector("button[aria-expanded=true]");
-    expanded?.setAttribute("aria-expanded", "false");
-    list.querySelector(".diff-preview")?.remove();
-    if (expanded === button) {
-      request++;
-      return;
-    }
-    const loading = element("p", t("正在读取差异…", "Loading diff…"), "diff-preview");
-    loading.setAttribute("role", "status");
-    button.setAttribute("aria-expanded", "true");
-    button.after(loading);
-    button.scrollIntoView({ block: "nearest" });
+  function select(choice: Choice) {
+    if (!current()) return;
+    remember();
+    position = { group: choice.group, path: choice.path, top: 0, left: 0 };
     void read(choice);
   }
 
@@ -151,40 +235,77 @@ export function createWorkspaceDiff(session: ThreadSession) {
     button.dataset.group = title;
     button.append(label, name);
     button.setAttribute("aria-label", [title, label.textContent, name.textContent].join(" · "));
-    button.setAttribute("aria-expanded", "false");
-    button.onclick = () => toggle(button, { group, path: entry.path, id });
+    button.onclick = () => { if (list.contains(button)) select({ group, path: entry.path, id }); };
     row.append(button);
     return row;
   }
 
-  function previewFile(preview: DiffPreview) {
+  function previewFile(file: DiffPreview) {
     // The fresh list determines both neighbours. Even identical paths in
     // different groups have separate opaque entry IDs.
     const buttons = Array.from(list.querySelectorAll<HTMLButtonElement>("button[data-entry]"));
-    const index = buttons.findIndex(item => item.dataset.entry === preview.entry_id);
+    const index = buttons.findIndex(item => item.dataset.entry === file.entry_id);
     const selected = buttons[index];
-    const box = element("div", "", "diff-preview");
     const navigation = element("div", "", "diff-nav");
-    const step = (label: string, target: HTMLButtonElement | undefined) => {
-      const button = element("button", label, "quiet");
+    const step = (symbol: string, label: string, target: HTMLButtonElement | undefined) => {
+      const button = element("button", symbol, "quiet");
       button.type = "button";
+      button.title = label;
+      button.setAttribute("aria-label", label);
       button.disabled = !target;
-      if (target) button.onclick = () => {
-        target.focus({ preventScroll: true });
-        target.click();
-      };
+      if (target) button.onclick = () => target.click();
       return button;
     };
-    navigation.append(element("span", selected.dataset.group, "diff-group"), step(t("上个文件", "Previous file"), buttons[index - 1]),
-      step(t("下个文件", "Next file"), buttons[index + 1]));
-    box.append(navigation, previewContent(preview, navigation));
-    selected.setAttribute("aria-expanded", "true");
-    selected.after(box);
-    const file = element("bdi", selected.dataset.group + " · " + selected.querySelector("bdi")!.textContent);
-    file.title = file.textContent!;
-    selection.append(file);
-    const stats = navigation.querySelector(".diff-stats");
-    if (stats) selection.append(stats.cloneNode(true));
+    const choose = element("button", "", "quiet diff-switch");
+    const name = element("bdi", selected.dataset.group + " · " + selected.querySelector("bdi")!.textContent);
+    choose.title = t("切换文件", "Switch file") + " · " + name.textContent;
+    choose.setAttribute("aria-label", choose.title);
+    choose.append(name, "▾");
+    choose.onclick = () => {
+      position = undefined;
+      resetPreview();
+      list.scrollTop = listTop;
+      selected.focus({ preventScroll: true });
+      selected.scrollIntoView({ block: "nearest" });
+    };
+    selection.append(choose, step("‹", t("上个文件", "Previous file"), buttons[index - 1]),
+      step("›", t("下个文件", "Next file"), buttons[index + 1]));
+    const content = previewContent(file, navigation);
+    preview.replaceChildren(navigation, content);
+    list.hidden = true;
+    preview.hidden = false;
+    if (position) {
+      content.scrollTop = position.top;
+      content.scrollLeft = position.left;
+    }
+  }
+
+  function displayBaseline(page: RootWorktreeDiffPage) {
+    const { offsets } = baseline!;
+    const label = t("基线 Diff", "Baseline diff");
+    const heading = element("h3", label + " · " + page.entries.length);
+    const controls = element("span");
+    const back = element("button", t("上一页", "Previous"), "quiet");
+    const next = element("button", t("下一页", "Next"), "quiet");
+    back.disabled = offsets.length === 1;
+    next.disabled = !page.next_offset;
+    function navigate(forward: boolean) {
+      if (forward) offsets.push(page.next_offset);
+      else offsets.pop();
+      listTop = 0;
+      position = undefined;
+      void read();
+    }
+    back.onclick = () => navigate(false);
+    next.onclick = () => navigate(true);
+    if (!back.disabled || !next.disabled) controls.append(back, String(offsets.length), next);
+    heading.append(controls);
+    const files = element("ul");
+    for (const entry of page.entries) files.append(tracked("baseline", entry, label));
+    status.textContent = page.entries.length ? "" : t("磁盘内容与基线一致。", "No changes from the baseline.");
+    list.replaceChildren(heading, files);
+    if (page.preview) previewFile(page.preview);
+    else list.scrollTop = listTop;
   }
 
   function display(page: WorkspaceDiffPage) {
@@ -208,48 +329,73 @@ export function createWorkspaceDiff(session: ThreadSession) {
       for (const path of page.untracked) files.append(element("li", visible(path), "diff-file"));
       contents.append(element("h3", t("未跟踪 · ", "Untracked · ") + page.untracked.length), files);
     }
-    // A preview comes with a fresh list. Restore only focus still inside the old list.
-    const focused = list.querySelector<HTMLButtonElement>("button:focus")?.dataset.entry;
     list.replaceChildren(contents);
     if (page.preview) previewFile(page.preview);
-    if (focused) {
-      const next = Array.from(list.querySelectorAll<HTMLButtonElement>("button[data-entry]")).find(button => button.dataset.entry === focused);
-      const target = next ?? refresh;
-      target.focus({ preventScroll: true });
-      const selected = next && page.preview?.entry_id === focused;
-      (selected ? target.parentElement! : target).scrollIntoView({ block: "nearest" });
-    }
+    else list.scrollTop = listTop;
   }
 
   async function read(choice?: Choice) {
-    const { connection, workspace } = session;
+    const { connection } = session;
+    const workspace = repository;
     if (!current() || connection.status !== "connected") return;
     const ticket = ++request;
-    const valid = () => ticket === request && current();
+    const valid = () => ticket === request && current(workspace);
+    if (list.contains(document.activeElement) || selection.contains(document.activeElement)) view.focus({ preventScroll: true });
+    resetPreview();
+    list.replaceChildren();
+    status.className = "";
     if (!choice) {
-      selection.replaceChildren();
-      list.replaceChildren();
-      status.className = "";
       status.textContent = t("正在读取项目改动…", "Loading project changes…");
+    } else {
+      status.textContent = t("正在读取差异…", "Loading diff…");
     }
     try {
-      const params = choice ? { workspace, entry_id: choice.id } : { workspace };
-      const page = await workspace_diff({ params, ack: connection.negotiated, current: valid });
+      const guard = { ack: connection.negotiated, current: valid };
+      const entry = choice ? { entry_id: choice.id } : {};
+      let page: Page;
+      if (baseline) {
+        const { worktree_id, offsets, base_oid } = baseline;
+        page = await root_worktree_diff({ ...guard, params: { worktree_id, offset: offsets.at(-1)!, ...entry } });
+        if (page.base_oid !== base_oid) throw { code: "invalid_result" };
+      } else {
+        page = await workspace_diff({ ...guard, params: { workspace, ...entry } });
+      }
       if (!valid()) return;
-      if (choice && !page[choice.group].some(item => item.entry_id === choice.id && item.path === choice.path)) {
+      if (page.preview?.entry_id !== choice?.id || choice && !filesIn(page, choice.group).some(item =>
+        item.entry_id === choice.id && item.path === choice.path)) {
         throw { code: "invalid_result" } satisfies BridgeError;
       }
-      display(page);
+      if (!choice && position) {
+        // Never reuse an entry ID from an old list or cross staging groups.
+        const { group, path } = position;
+        const id = filesIn(page, group).find(item => item.path === path)?.entry_id;
+        if (id) return void read({ group, path, id });
+        position = undefined;
+      }
+      if ("entries" in page) displayBaseline(page);
+      else display(page);
+      if (choice && document.activeElement === view) selection.querySelector("button")!.focus({ preventScroll: true });
     } catch (error) {
       if (!valid()) return;
       if (list.contains(document.activeElement)) refresh.focus();
-      selection.replaceChildren();
+      resetPreview();
+      position = undefined;
       list.replaceChildren();
       status.className = "diff-error";
-      status.textContent = errors.get((error as BridgeError | null)?.code ?? "") ?? t("无法读取项目改动，请稍后刷新。", "Could not load project changes. Refresh later.");
+      const code = (error as BridgeError | null)?.code ?? "";
+      if (code === "worktree_cleaned") return session.markWorktreeCleaned();
+      status.textContent = code.startsWith("worktree_") ? worktreeError(error) : errors.get(code) ?? t("无法读取项目改动，请稍后刷新。", "Could not load project changes. Refresh later.");
     }
   }
 
-  refresh.onclick = () => void read();
-  return { available, current, open, clear };
+  refresh.onclick = () => {
+    remember();
+    if (baseline) {
+      baseline.offsets = [0];
+      listTop = 0;
+      position = undefined;
+    }
+    void read();
+  };
+  return { available, current, open, clear, forget };
 }

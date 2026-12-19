@@ -139,7 +139,7 @@ export function createProfileUsage(session: ThreadSession, manage: (target?: Pro
 
   function roleRow(role: Role) {
     const { summary, counts, scope, kind, profile_id, workspace_key, path } = role;
-    const canOpen = summary && available(session, "agent_profiles_read");
+    const canOpen = summary && available(session, "profiles");
     const row = canOpen ? element("button") : element("div");
     row.className = "usage-row";
     row.dataset.key = key(role);
@@ -157,15 +157,14 @@ export function createProfileUsage(session: ThreadSession, manage: (target?: Pro
     info.append(name, source);
     if (summary && summary.display_name !== profile_id) info.append(element("code", profile_id));
     identity.append(starIcon(kind), info);
-    row.title = [summary?.display_name, profile_id, path, workspace_key, summary?.revision].filter(Boolean).join("\n");
     if (canOpen) {
       const owner = session.connection;
-      row.title += "\n" + (available(session, "agent_profiles_manage") ? t("编辑角色", "Edit role") : t("查看角色", "View role"));
+      row.title = session.allows("profile_save") ? t("编辑角色", "Edit role") : t("查看角色", "View role");
       row.setAttribute("aria-haspopup", "dialog");
       row.ariaDisabled = String(busy);
       row.onclick = event => {
         if (event.detail > 1 || busy || !row.isConnected || home.panel.hidden || workspace !== session.workspace
-          || owner !== session.connection || !available(session, "agent_profiles_read")) return;
+          || owner !== session.connection || !available(session, "profiles")) return;
         manage(summary);
       };
     }
@@ -185,20 +184,30 @@ export function createProfileUsage(session: ThreadSession, manage: (target?: Pro
     reported.append(element("strong", tokens(counts)), element("span", counts ? coverage(counts) : "—"));
     row.append(identity, calls, reported);
     if (canOpen) row.append(starIcon("chevron"));
-    return row;
+    const details = element("details", "", "role-identifiers");
+    details.append(element("summary", t("角色标识与来源", "Role identity and source")));
+    for (const [label, value] of [[t("角色 ID", "Role ID"), profile_id], [t("路径", "Path"), path],
+      [t("工作区键", "Workspace key"), workspace_key], [t("版本", "Revision"), summary?.revision]]) {
+      if (value) {
+        const field = element("p", label + " · ");
+        field.append(element("code", value));
+        details.append(field);
+      }
+    }
+    return [row, details];
   }
 
   function render() {
     const { selected, query } = home;
     const connected = session.connection.status === "connected";
-    const write = available(session, "agent_profiles_manage");
+    const write = session.allows("profile_save");
     const status = session.connection.status === "connecting" ? t("正在连接，更新暂停。", "Connecting. Updates paused.")
       : !connected ? t("连接已断开，更新暂停。", "Disconnected. Updates paused.")
       : busy ? t("正在汇总本机用量…", "Reading local usage…") : "";
     home.status([status, (!connected || busy) && total && t("显示上次核实的记录。", "Showing last verified usage."), ...warnings].filter(Boolean).join(" "), busy);
     const visible = roles.filter(row => (!selected || row.kind === (selected === 1 ? "star" : "planet"))
       && (!query || [row.profile_id, row.summary?.display_name, row.path, row.workspace_key].join(" ").toLocaleLowerCase(locale).includes(query)));
-    const rows = visible.map(roleRow);
+    const rows: HTMLElement[] = visible.flatMap(roleRow);
     if (rows.length) {
       const header = element("div", "", "usage-row usage-head");
       header.append(element("span", t("角色与来源", "Role and source")), element("span", t("调用次数 · 全部占比", "Calls · Share of all")),
@@ -211,22 +220,22 @@ export function createProfileUsage(session: ThreadSession, manage: (target?: Pro
     const empty = !connected || busy ? "" : !total || warnings.length ? t("没有可展示的角色记录", "No role data available")
       : t("还没有角色，先创建一颗恒星或行星。", "Create a star or planet to get started.");
     const next = write ? action("plus", t("新建全局角色", "New global role"), () => manage("global"))
-      : connected && available(session, "agent_profiles_read") ? action("star", t("查看目录", "View catalog"), () => manage()) : undefined;
+      : connected && available(session, "profiles") ? action("star", t("查看目录", "View catalog"), () => manage()) : undefined;
     home.show(rows, metrics, !!roles.length, empty, next);
   }
 
   async function reload() {
     const token = ++epoch;
     const { connection } = session;
-    if (workspace !== session.workspace || connection.status === "connected" && !available(session, "agent_profiles_read")) {
+    if (workspace !== session.workspace || connection.status === "connected" && !available(session, "profiles")) {
       roles = [];
       total = undefined;
       warnings = [];
     }
     workspace = session.workspace;
-    busy = available(session, "agent_profiles_read", "profile_usage");
+    busy = available(session, "profiles");
     if (!busy) {
-      if (connection.status === "connected") warnings = [available(session, "agent_profiles_read")
+      if (connection.status === "connected") warnings = [available(session, "profiles")
         ? t("本次连接不支持用量统计。", "Usage is unavailable on this connection.")
         : t("本次连接没有角色读取权限。", "This connection cannot read roles.")];
       return render();

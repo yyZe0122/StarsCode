@@ -1,3 +1,4 @@
+import { supportsMethod } from "./protocol-helpers";
 import { official_cli_update_apply, official_cli_update_preview } from "./bridge";
 import { failureCapsule, failureOf } from "./failure";
 import { t } from "./i18n";
@@ -94,9 +95,9 @@ export function previewUpdates(ack: Negotiated, expected_revision: string, provi
     message.textContent = report.platform + " · " + (receipt ? t("执行结果按安装列出。", "Results by installation.")
       : !report.items.length ? t("没有已启用的官方实例。", "No enabled official instances.")
       : !count ? t("没有可直接更新的安装。", "No installations eligible for automatic update.")
-      : !ack.capabilities.includes("official_cli_update_apply") ? t("本次连接仅可预览。", "Preview only on this connection.")
+      : !supportsMethod(ack, "official_cli_update_apply") ? t("本次连接仅可预览。", "Preview only on this connection.")
       : t(`仅更新标为可更新的 ${count} 个安装，影响下列共享实例。`, `Update only the ${count} eligible installations. All listed instances sharing them will be affected.`));
-    if (receipt || !count || !ack.capabilities.includes("official_cli_update_apply")) finish();
+    if (receipt || !count || !supportsMethod(ack, "official_cli_update_apply")) finish();
     else confirm.hidden = false;
   }
   function failed(error: unknown) {

@@ -178,6 +178,7 @@ function assemble(at: Boundary, changes: WorkflowChange[], base?: WorkflowSnapsh
 
 interface Route {
   frames?: Channel<WorkflowFrame>;
+  wireReconnect?: boolean;
   logical?: RequestId;
   wire?: RequestId;
   previousWire?: RequestId;
@@ -185,22 +186,29 @@ interface Route {
   last?: WorkflowDelta;
 }
 
+const reconnectLimit = 3;
+const gapLimit = 2;
+
 function release(subscription_id: RequestId) {
   void unsubscribe({ subscription_id }).catch(() => {});
 }
 
-// One owner per visible W/T. A view read and its eventual subscription share
+// One owner per selected workflow, independent of the inspector. A view read and its eventual subscription share
 // the same route token. The ordinary tree subscription is never touched.
 export class WorkflowStream {
   private connection?: ConnectionState;
   private instance = "";
   private route: Route | undefined;
   private view: WorkflowSnapshot | undefined;
-  private reconnect = true;
-  private gap = true;
+  private reconnects = reconnectLimit;
+  private gaps = gapLimit;
   private resume: "read" | "gap" | "wire" | undefined;
 
   constructor(readonly workspace: string, readonly tree_id: CoreId, private readonly render: Render) {}
+
+  owns(workspace: string, tree: CoreId) {
+    return this.workspace === workspace && this.tree_id === tree;
+  }
 
   connectionChanged(connection: ConnectionState) {
     if (this.connection === connection) return;
@@ -225,11 +233,11 @@ export class WorkflowStream {
       this.retire();
       this.view = undefined;
     }
-    if (!capabilities.includes("workflows_view")) return this.fail({ code: "unsupported_command" });
+    if (!capabilities.includes("workflows")) return this.fail({ code: "unsupported_command" });
     if (initial || (!changed && this.resume === "gap")) return this.refresh();
     if (changed || this.resume === "read") {
-      if (!this.reconnect) return this.fail({ code: changed ? "instance_changed" : "transport_error" });
-      this.reconnect = false;
+      if (!this.reconnects) return this.fail({ code: changed ? "instance_changed" : "transport_error" });
+      this.reconnects--;
       return this.refresh();
     }
     // Rust resumes an existing logical route on a new physical boundary.
@@ -238,9 +246,12 @@ export class WorkflowStream {
 
   refresh(restart = false) {
     const state = this.connection;
-    if (state?.status !== "connected" || !state.negotiated.capabilities.includes("workflows_view")) return;
+    if (state?.status !== "connected" || !state.negotiated.capabilities.includes("workflows")) return;
     this.retire();
-    if (restart) this.gap = this.reconnect = true;
+    if (restart) {
+      this.gaps = gapLimit;
+      this.reconnects = reconnectLimit;
+    }
     this.resume = undefined;
     const route: Route = {};
     this.route = route;
@@ -271,11 +282,19 @@ export class WorkflowStream {
   private stop(error: unknown) {
     const problem = error as WorkflowViewError | null;
     const code = workflowViewErrorCodes.find(c => c === problem?.code) ?? "command_failed";
-    if (code === "cursor_expired" && this.gap) {
-      this.gap = false;
+    if ((code === "cursor_expired" || code === "slow_consumer") && this.gaps) {
+      this.gaps--;
       this.retire();
       if (this.connection?.status === "connected") this.refresh();
       else this.resume = "gap";
+      return;
+    }
+    if ((code === "transport_error" || code === "not_connected") && this.reconnects) {
+      this.retire();
+      if (this.connection?.status === "connected") {
+        this.reconnects--;
+        this.refresh();
+      } else this.resume = "read";
       return;
     }
     const id = problem?.request_id;
@@ -317,9 +336,10 @@ export class WorkflowStream {
     this.view = next;
     const frames = route.frames = new Channel<WorkflowFrame>();
     frames.onmessage = frame => this.receive(route, frame);
+    route.wireReconnect = this.reconnects > 0;
     const logical = await workflow_subscribe({
       expected_instance: instance_id, params: { workspace, tree_id, after_state_seq: next.state_seq },
-      frames, allow_reconnect: this.reconnect,
+      frames, allow_reconnect: route.wireReconnect,
     });
     if (this.route !== route) return release(logical);
     route.logical = logical;
@@ -331,8 +351,8 @@ export class WorkflowStream {
     const { subscription_id } = frame;
     try {
       if (frame.kind === "ended") {
-        // A reconnect can be rejected before its first boundary.
-        if (frame.error?.code === "cursor_expired") this.reconnect = frame.reconnect_available;
+        // Rust can spend one of the read-only reconnects without reaching a boundary.
+        if (route.wireReconnect && !frame.reconnect_available) this.reconnects--;
         return this.stop(frame.error ?? { code: "subscription_closed" });
       }
       const view = this.view!;
@@ -341,7 +361,14 @@ export class WorkflowStream {
         check(route.wire !== subscription_id);
         if (route.wire) {
           route.previousWire = route.wire;
-          this.reconnect = false;
+          // Rust can apply a delta and resume from it before its IPC reply
+          // reaches us. The replacement cursor confirms that acknowledgement.
+          if (route.last && frame.after_state_seq === view.state_seq) {
+            delete route.last;
+            this.reconnects = reconnectLimit;
+          }
+          this.reconnects = Math.max(0, this.reconnects - 1);
+          route.wireReconnect = false;
           // The graph channel can report a replacement before the connection
           // observer. Invalidate confirmations tied to the previous wire now.
           this.render(view, "opening");
@@ -365,7 +392,7 @@ export class WorkflowStream {
         if (this.route !== route) return;
         this.view = next;
         route.last = frame;
-        this.gap = true;
+        this.gaps = gapLimit;
       } else {
         // At most one displayed update may have lost its local confirmation.
         if (!route.last || state_seq !== view.state_seq || prev_state_seq !== route.last.prev_state_seq) throw expired;
@@ -377,7 +404,8 @@ export class WorkflowStream {
       void workflow_applied({ subscription_id, state_seq }).then(() => {
         if (this.route !== route || route.wire !== subscription_id || route.cursor !== state_seq) return;
         delete route.last;
-        this.reconnect = true;
+        this.reconnects = reconnectLimit;
+        route.wireReconnect = true;
       }, error => {
         if (this.route !== route || route.wire !== subscription_id || route.cursor !== state_seq) return;
         if ((error as WorkflowViewError)?.code === "subscription_closed") {

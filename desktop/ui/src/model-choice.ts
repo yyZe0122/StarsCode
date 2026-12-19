@@ -1,3 +1,4 @@
+import { supportsMethod } from "./protocol-helpers";
 import { choiceButton, choiceMenu, modelClose } from "./choice";
 import { agentNames, driverAgent, markModel } from "./agent-mark";
 import { t } from "./i18n";
@@ -45,8 +46,8 @@ export function registerModelCreator(open: (request: ModelCreationRequest) => vo
 }
 
 function canCreate({ ack, canCreate, readOnly }: ModelChoiceOptions) {
-  return !!creator && canCreate && !readOnly && ack.major === 1 && ack.minor === 7
-    && ack.capabilities.includes("config_manage") && ack.capabilities.includes("config_catalog");
+  return !!creator && canCreate && !readOnly
+    && supportsMethod(ack, "config_apply");
 }
 
 function valueOf(options: ModelChoiceOptions) {
@@ -59,7 +60,7 @@ function matches(value: Partial<ModelSelection>, item: ModelItem) {
 }
 
 function allowed(options: ModelChoiceOptions, item: ModelItem) {
-  return !options.readOnly && options.ack.capabilities.includes("config_catalog")
+  return !item.requiresSave && item.enabled !== false && !options.readOnly && options.ack.capabilities.includes("profiles")
     && (options.allowDriver?.(item.driver) ?? true)
     && item.model.startsWith(item.provider_id + "/") && (options.allow?.(item) ?? true);
 }
@@ -106,12 +107,12 @@ const unverified = t("待核实", "Unverified");
 
 function effortChoices({ ack, effortMode }: ModelChoiceOptions, item: Candidate) {
   const has = (name: typeof ack.capabilities[number]) => ack.capabilities.includes(name);
-  const turn = effortMode === "turn" && has("turn_selection") && has("turn_effort") && has("config_catalog");
-  const profile = effortMode === "profile" && has("profile_model_candidates")
+  const turn = effortMode === "turn" && has("core") && has("profiles");
+  const profile = effortMode === "profile" && has("profiles")
     && ["native", "codex", "claude"].includes(item.driver);
-  const preference = effortMode === "preference" && has("config_manage") && (item.driver === "native"
-    || (item.driver === "codex" || item.driver === "claude") && has("official_local_auth") && has("official_models_discover")
-    || item.driver === "acp" && has("turn_effort") && has("acp_local_command") && has("official_local_auth"));
+  const preference = effortMode === "preference" && has("profiles") && (item.driver === "native"
+    || (item.driver === "codex" || item.driver === "claude") && has("profiles") && has("inspection")
+    || item.driver === "acp" && has("core") && has("profiles"));
   const levels = preference && item.reported ? item.reported : turn || profile || preference ? item.efforts ?? [] : [];
   const custom = !levels.length && (profile || preference) && (item.driver === "native"
     ? item.protocol === "openai-chat" || item.protocol === "openai-responses"
@@ -156,7 +157,7 @@ export function modelChoiceDirectory(options: ModelChoiceOptions, close: () => v
       return allowed(options, item) && (!effort || verified(item, effort, item.efforts ?? []));
     },
     ...(canCreate(options) && { create }),
-    ...(manual && ack.capabilities.includes("config_catalog") && { manual: {
+    ...(manual && ack.capabilities.includes("profiles") && { manual: {
       valid: manual,
       select(_model: string, item?: ModelItem) {
         if (!item) return;
@@ -171,7 +172,7 @@ export function modelChoiceDirectory(options: ModelChoiceOptions, close: () => v
       const { levels } = effortChoices(options, item);
       const preference = item.preference;
       const tags = [agentNames[driverAgent(item.driver, item.agent)], item.source, item.name, item.model === main && t("主模型", "Main model"),
-        options.describe?.(item), effortMode === "inherit" && inherit,
+        !item.requiresSave && options.describe?.(item), !item.requiresSave && effortMode === "inherit" && inherit,
         effort && (verified(item, effort, levels) ? effort : effort + " · " + unverified),
         preference && t("偏好 ", "Preference ") + preference + (item.efforts?.includes(preference) ? "" : " · " + unverified)];
       button.append(element("bdi", item.model, "model-ref"), element("span", tags.filter(Boolean).join(" · "), "model-info"));

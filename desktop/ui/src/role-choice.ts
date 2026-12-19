@@ -1,3 +1,4 @@
+import { supportsMethod } from "./protocol-helpers";
 import { config_apply, config_get } from "./bridge";
 import { businessIdHint, setupBusinessIdInput, validBusinessId } from "./business-id";
 import { choiceButton, createChoice, type ChoiceItem } from "./choice";
@@ -26,7 +27,7 @@ const builtins = new Map([
 ]);
 
 export function canManageRoles(ack: Negotiated) {
-  return ack.major === 1 && ack.minor === 7 && ack.capabilities.includes("config_manage");
+  return supportsMethod(ack, "config_apply");
 }
 
 async function readRoles() {

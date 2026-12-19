@@ -36,7 +36,7 @@ export function pendingReason(pending: WorkflowPending) {
     "The original process no longer owns this turn. Check files and external actions before deciding how to proceed.") : reasons[pending.reason];
 }
 
-export function pendingSummary(pending: WorkflowPending) {
+export function pendingSummary(pending: WorkflowPending, shortcuts: HTMLElement, failure?: HTMLButtonElement) {
   const block = element("section", "", "progress-pending");
   const reason = pendingReason(pending);
   const location = [pending.node_id && t("节点 ", "Node ") + pending.node_id, pending.edge_id && t("边 ", "Edge ") + pending.edge_id,
@@ -47,6 +47,8 @@ export function pendingSummary(pending: WorkflowPending) {
       "The next turn did not start automatically. No attempt was used. Restore the original settings, then continue manually or terminate the instance. There is no automatic retry.")));
   }
   if (location.some(Boolean)) block.append(element("p", location.filter(Boolean).join(" · ")));
+  block.append(shortcuts);
+  if (failure) block.append(failure);
   block.append(element("p", t("原轮 ", "Original turn ")), element("code", pending.run_id), element("p", t("待项 ", "Pending item ")), element("code", pending.pending_id),
     element("p", t("允许操作 · ", "Available actions · ") + pending.actions.map(a => actions[a]).join(t("、", ", "))));
   return block;
@@ -94,12 +96,14 @@ function dependency(edge: ExecutionEdge, view: WorkflowSnapshot) {
   const item = element("li", `${label} · ${path}`);
   const past = state.traversed ? t("已走过", "Traversed") : t("未走过", "Not traversed");
   if (edge.kind === "rework") {
+    const current = state.reworks + state.remaining_reworks;
+    const cap = view.graph.limits.max_reworks_per_edge;
     item.append(line((locale === "zh-CN"
       ? `${edge.edge_id} · ${past} · 要求修改时返工`
       : `${edge.edge_id} · ${past} · Rework on change requests`)),
       line((locale === "zh-CN"
-        ? `初始上限 ${edge.max_reworks} · 已用 ${state.reworks} · 剩余 ${state.remaining_reworks}`
-        : `Initial limit ${edge.max_reworks} · Used ${state.reworks} · Remaining ${state.remaining_reworks}`)));
+        ? `初始上限 ${edge.max_reworks} · 当前上限 ${current} · 已用 ${state.reworks} · 剩余 ${state.remaining_reworks} · 创建时上限 ${cap}（可追加 ${cap - current}）`
+        : `Initial limit ${edge.max_reworks} · Current limit ${current} · Used ${state.reworks} · Remaining ${state.remaining_reworks} · Frozen cap ${cap} (${cap - current} more available)`)));
     if (state.review_seq) item.append(line((locale === "zh-CN" ? `可用审阅 #${state.review_seq}` : `Available review #${state.review_seq}`)));
   } else {
     const available = source.valid && (edge.kind !== "artifact" || source.outputs?.some(o => o.port_id === edge.output_port));

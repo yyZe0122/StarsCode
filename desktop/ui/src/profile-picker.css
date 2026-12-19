@@ -20,7 +20,9 @@
 }
 .profile-picker header, .profile-picker footer { grid-column: 1 / -1; padding: 0.625rem 1rem; }
 .profile-picker header { border-bottom: 1px solid var(--line); }
-.profile-picker footer { border-top: 1px solid var(--line); max-height: 28vh; overflow: auto; }
+.profile-picker footer { border-top: 1px solid var(--line); }
+.profile-picker footer span { min-width: 0; max-height: 5.5em; overflow: auto; scrollbar-width: thin; }
+.profile-picker .role-back { display: none; }
 .profile-picker h2 { flex: 0 1 auto; font-size: 1rem; color: var(--accent); }
 .profile-picker header span, .role-directory li :is(strong, code) {
   white-space: nowrap;
@@ -32,10 +34,13 @@
 .profile-picker .role-directory {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
-  grid-template-rows: auto minmax(0, 1fr) auto;
+  grid-template-rows: auto auto minmax(0, 1fr) auto;
+  min-height: 0;
   background: var(--side);
   border-right: 1px solid var(--line);
 }
+.role-directory input { margin: 0.625rem 0.5rem 0; }
+.role-group { padding: 0.5rem; color: var(--muted); font-size: 0.75rem; font-weight: 600; }
 .role-directory nav { padding: 0.25rem 0.625rem; flex-wrap: wrap; gap: 0.25rem; }
 .role-directory nav:last-child { border-top: 1px solid var(--line); }
 .role-directory ul, .role-detail { overflow: auto; overscroll-behavior: contain; scrollbar-width: thin; }
@@ -57,13 +62,16 @@
 .role-detail { padding: 1rem; }
 .role-detail:focus-visible { outline-offset: -2px; }
 .role-detail .profile-report { margin: 1rem 0 0; border-bottom: 0; }
-.role-detail .profile-prompt { max-height: min(12rem, 27vh); }
+.role-detail .profile-prompt { max-height: none; overflow: visible; }
 
 @media (max-width: 38rem) {
   .profile-picker[open] {
     grid-template-columns: minmax(0, 1fr);
-    grid-template-rows: auto minmax(10rem, 2fr) minmax(10rem, 3fr) auto;
-    overflow: auto;
   }
-  .role-directory ul, .role-detail { overscroll-behavior: auto; }
+  .profile-picker.inspecting .role-directory, .profile-picker:not(.inspecting) .role-detail,
+  .profile-picker:not(.inspecting) footer .primary { display: none; }
+  .profile-picker.inspecting .role-back { display: flex; }
+  .profile-picker footer { flex-wrap: wrap; gap: 0.375rem; }
+  .profile-picker footer span { order: -1; flex-basis: 100%; max-height: 4.5em; }
+  .profile-picker footer .primary { flex: 0 1 auto; }
 }

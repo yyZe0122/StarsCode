@@ -13,11 +13,10 @@ const workspace = "work", input = "原文 / original";
 const ref = { scope: "global", profile_id: "star", revision };
 const workflow_ref = { scope: "global", workflow_id: "demo", revision };
 const draft = { target: { scope: "global", model: "p/chat" }, expected_revision: revision, text: input };
-const guard = { current: () => true, ack: { major: 1, minor: 7, instance_id: tree_id,
-  capabilities: ["model_rules", "turn_selection", "turn_handoff", "agent_profiles_use",
-    "workflows_run", "workflows_use", "workflows_control", "media_attachments"] } };
+const guard = { current: () => true, ack: { major: 2, minor: 0, mode: "persistent", instance_id: tree_id,
+  capabilities: ["core", "profiles", "workflows", "media"] } };
 
-test("two windows keep their resolved languages through reads, direct turns and ticketed writes", async t => {
+test("two windows keep their resolved languages through reads, ticketed turns and other writes", async t => {
   let preference = "system";
   Object.defineProperty(globalThis, "localStorage", { configurable: true, value: { getItem: () => preference } });
   globalThis.window = { __STARSCODE_SYSTEM_LANGUAGE__: "zh" };
@@ -69,11 +68,11 @@ test("two windows keep their resolved languages through reads, direct turns and 
     const decision = { workspace, tree_id, pending_id: run_id, expected_state_seq: "7", action: "continue", args: {} };
     await send("workflow_decide", decision, { ...decision, prompt_language }, run_id);
     const turn = { workspace, input };
-    await send("start_turn", turn, { ...turn, prompt_language });
-    await send("start_turn", { ...turn, prompt_language: prompt_language === "zh" ? "en" : "zh" }, { ...turn, prompt_language });
+    await send("start_turn", turn, { ...turn, prompt_language }, run_id);
+    await send("start_turn", { ...turn, prompt_language: prompt_language === "zh" ? "en" : "zh" }, { ...turn, prompt_language }, run_id);
     const transfer = { ...turn, session_id: tree_id, driver: "codex", model: "p/chat",
       handoff: { confirmed: true, base_seq: "9", body: input, confirmation_sha256: revision } };
-    await send("start_turn", transfer, { ...transfer, prompt_language });
+    await send("start_turn", transfer, { ...transfer, prompt_language }, run_id);
     for (const extra of [{ profile_ref: ref }, { attachments: [{ media_id: tree_id }] }]) {
       await send("start_turn", { ...turn, ...extra }, { ...turn, ...extra, prompt_language }, run_id);
     }
@@ -104,4 +103,28 @@ test("invalid language is rejected before dispatch and ticket waits still detect
   assert.equal(calls, 0);
   await assert.rejects(bridge.model_rule_save({ ...guard, params: save }), { code: "write_not_submitted" });
   assert.equal(calls, 1);
+});
+
+test("get_command_receipt only reads the original ticket for pending, done and unknown outcomes", async ctx => {
+  const calls = [];
+  const result = { kind: "result", request_id: run_id, value: { tree_id, run_id } };
+  const error = { kind: "error", request_id: "3".repeat(32), code: "storage_error" };
+  const outcomes = [
+    [run_id, { state: "pending" }],
+    [run_id, { state: "done", reply: JSON.stringify(result) }],
+    [error.request_id, { state: "done", reply: JSON.stringify(error) }],
+    ["4".repeat(32), { state: "unknown" }],
+  ];
+  globalThis.window = { __TAURI_INTERNALS__: { async invoke(method, args) {
+    calls.push({ method, args });
+    return { command_receipt: outcomes[calls.length - 1][1] };
+  } } };
+  ctx.after(() => { delete globalThis.window; });
+  const bridge = await import(url + "#receipts");
+  for (const [request_id, command_receipt] of outcomes) {
+    const params = { origin_instance: tree_id, request_id, method: "start_turn" };
+    assert.deepEqual(await bridge.get_command_receipt({ params: { ...params } }), { command_receipt });
+    assert.deepEqual(calls.at(-1), { method: "get_command_receipt", args: { params } });
+  }
+  assert.equal(calls.length, outcomes.length);
 });

@@ -1,3 +1,4 @@
+import { supportsMethod } from "./protocol-helpers";
 import { profile_get, profile_save, workflow_get, workflow_save, type WriteGuard } from "./bridge";
 import { businessIdHint, validBusinessId } from "./business-id";
 import { t } from "./i18n";
@@ -32,13 +33,13 @@ export function presetGuard(session: ThreadSession, current: () => boolean, veri
   const instance = ack.instance_id;
   return { ack, current: () => current() && session.workspace === workspace && session.connection === connection
     && generation === session.generation
-    && connection.status === "connected" && connection.negotiated === ack && ack.instance_id === instance && ack.major === 1 && ack.minor === 7
-    && (verify === "profile" || ack.capabilities.includes("workflows_read"))
-    && (verify === "workflow" || ack.capabilities.includes("agent_profiles_read")) };
+    && connection.status === "connected" && connection.negotiated === ack && ack.instance_id === instance
+    && (verify === "profile" || supportsMethod(ack, "workflow_get"))
+    && (verify === "workflow" || supportsMethod(ack, "profile_get")) };
 }
 
 export function presetIssue(plan: PresetPlan, ack: Negotiated) {
-  if (!plan.existing && !ack.capabilities.includes("workflows_manage")) return t("需要群星管理权限。", "Workflow management access required.");
+  if (!plan.existing && !supportsMethod(ack, "workflow_save")) return t("需要群星管理权限。", "Workflow management access required.");
   if (!plan.existing && plan.workflowIds?.has(plan.id)) return t("此工作流 ID 已被占用。", "This workflow ID is in use.");
   if (!validBusinessId(plan.id)) return businessIdHint;
   if (!/\P{White_Space}/u.test(plan.name)) return t("请填写名称。", "Enter a name.");
@@ -54,7 +55,7 @@ export function presetIssue(plan: PresetPlan, ack: Negotiated) {
     if (selected === "new") {
       if (plan.existing) return t("请重新核对引用。", "Recheck the workflow references.");
       if (plan.occupied.has(profile.profile_id)) return label + t("已有此 ID，请改名或复用。", "ID in use. Rename or reuse the role.");
-      if (!ack.capabilities.includes("agent_profiles_manage")) return label + t("新建需要角色管理权限。", "Creating a role requires management access.");
+      if (!supportsMethod(ack, "profile_save")) return label + t("新建需要角色管理权限。", "Creating a role requires management access.");
       const missing = missingPermissions(spec, profile);
       if (missing.length) return label + t("缺少必要权限，请核对 · ", "Required permissions missing · ") + limits(missing);
     }
@@ -170,8 +171,8 @@ export function createPresetBatch(plan: PresetPlan, locks: Locks) {
     started = true;
     const { ack } = guard;
     const creating = roles.some(item => !item.ref);
-    const current = () => guard.current() && (!!existing || ack.capabilities.includes("workflows_manage"))
-      && (!creating || ack.capabilities.includes("agent_profiles_manage"));
+    const current = () => guard.current() && (!!existing || supportsMethod(ack, "workflow_save"))
+      && (!creating || supportsMethod(ack, "profile_save"));
     let writing: Step | undefined;
     try {
       if (!current() || presetIssue(plan, ack)) throw { code: "write_not_submitted" };
@@ -223,10 +224,10 @@ export function createPresetBatch(plan: PresetPlan, locks: Locks) {
       const saved = await verifyTarget(workspace, graph, current, workflow);
       if (!saved) throw { code: "workflow_conflict" };
       result.saved = saved;
-      if (current() && ack.capabilities.includes("workflows_use")) {
+      if (current() && ack.capabilities.includes("workflows")) {
         const ref = { scope, workflow_id: id, revision: saved.revision };
         const report = await startPreflight(ack, workspace, ref, saved.workflow, mainModel);
-        if (current() && ack.capabilities.includes("workflows_use")) result.report = report;
+        if (current() && ack.capabilities.includes("workflows")) result.report = report;
       }
     } catch (error) {
       const failure = error as BridgeError;

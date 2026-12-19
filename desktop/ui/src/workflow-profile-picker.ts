@@ -196,7 +196,7 @@ export function createWorkflowProfilePicker(session: ThreadSession) {
 
     refresh.onclick = () => void load(0);
     dialog.show();
-    if (ack.capabilities.includes("agent_profiles_read")) void load(0);
+    if (ack.capabilities.includes("profiles")) void load(0);
     else {
       refresh.disabled = prev.disabled = next.disabled = choose.disabled = true;
       status.textContent = t("本次连接不能读取模板，请取消选择。", "This connection cannot read templates. Cancel the selection.");

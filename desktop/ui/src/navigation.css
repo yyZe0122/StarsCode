@@ -1,0 +1,55 @@
+.workspace-branches, .branch-siblings { display: grid; gap: 0.125rem; min-width: 0; }
+.workspace-branches button, .branch-siblings button, .composer .worktree-new {
+  padding: 0.25rem 0.375rem;
+  font-size: 0.75rem;
+  text-align: left;
+}
+.workspace-branches .worktree-new, .composer .worktree-new, .branch-tools button:first-child { color: var(--accent); }
+.composer .worktree-new { flex: none; }
+.branch-name {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 0.25rem;
+  font-size: 0.8125rem;
+}
+.branch-name svg { height: 0.875rem; width: 0.875rem; flex: none; }
+.workspace-branches .branch-name { padding: 0.375rem; overflow-wrap: anywhere; }
+.branch-tools { display: flex; flex-wrap: wrap; gap: 0.25rem; }
+.with-branches #sessions { margin-left: 0.5rem; padding-left: 0.25rem; border-left: 1px solid var(--line); }
+dialog.worktree-dialog {
+  margin: auto;
+  padding: 1.125rem;
+  width: min(30rem, 100vw - 2rem);
+  max-height: calc(100vh - 2rem);
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
+.worktree-dialog h2 { font-size: 1.0625rem; margin-bottom: 0.75rem; }
+.worktree-dialog p, .worktree-dialog label { display: block; font-size: 0.875rem; margin-top: 0.75rem; }
+.worktree-dialog input, .worktree-dialog select { display: block; width: 100%; margin-top: 0.375rem; }
+.worktree-dialog .line { justify-content: flex-end; margin-top: 1rem; flex-wrap: wrap; }
+.worktree-dialog .hint, .composer .cleaned-worktree { color: var(--warn); }
+
+#new-workflow { width: 100%; color: var(--accent); font-size: 0.8125rem; }
+#runs-notice, #runs-list h3 {
+  padding: 0.5rem 0.4375rem 0.25rem;
+  color: var(--muted);
+  font-size: 0.75rem;
+  overflow-wrap: anywhere;
+}
+#runs-notice:empty { display: none; }
+#runs-list .run-link {
+  width: 100%;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 0.125rem;
+  text-align: left;
+  padding: 0.375rem 0.5rem;
+}
+.run-link > * { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; unicode-bidi: plaintext; }
+.run-link strong { font-weight: 500; font-size: 0.8125rem; }
+.run-link span { font-size: 0.75rem; color: var(--muted); }
+.run-link[data-group="1"] span { color: var(--warn); }
+.run-link[data-group="2"] span { color: var(--accent); }
+#runs-list .run-link[aria-current="true"] { background: var(--tint); color: var(--accent); }

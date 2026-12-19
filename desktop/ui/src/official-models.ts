@@ -4,19 +4,24 @@ import { t } from "./i18n";
 import { invalid, officialModelError, officialPermissions } from "./first-setup";
 import { localModels, productFor } from "./model-presets";
 import { canDiscover, discoveredEfforts, localProduct, officialDiscovery } from "./official-discovery";
-import { modelCatalog, modelLabel, officialRows } from "./official-list";
-import { editorForm, input, label } from "./provider-editor";
+import { catalogRow, catalogTable, modelCatalog, officialRows } from "./official-list";
+import type { ProviderConsole } from "./provider-console";
+import { modelBindings, slotNames, type SavedSource } from "./settings-choices";
+import { editorForm, input, label, officialFields } from "./provider-editor";
 import { providerMetadata } from "./provider-metadata";
 import { element } from "./turn";
-import type { ConfigOperation, ConfigView, Negotiated, OfficialModel, OfficialProviderFields, ProviderView } from "./types";
+import type {
+  ConfigOperation, ConfigView, Negotiated, OfficialAccountReport, OfficialCLICheckReport, OfficialModel, OfficialProviderFields, ProviderView,
+} from "./types";
 
 export function createOfficialModels(provider: ProviderView, view: ConfigView,
-  connection: () => Negotiated | undefined, workspace: () => string, requested = "") {
-  if (provider.acp_profile === "local-command") return commandModels(provider, view, connection, workspace, requested);
+  connection: () => Negotiated | undefined, workspace: () => string, requested = "",
+  ui?: ProviderConsole, sourceOf: SavedSource = () => undefined) {
+  if (provider.acp_profile === "local-command") return commandModels(provider, view, connection, workspace, requested, ui);
   const info = agentCapabilities(provider, connection);
   const form = editorForm(provider.display_name || provider.id);
   const { fields } = form;
-  const permissions = officialPermissions(connection, provider);
+  const permissions = ui ? undefined : officialPermissions(connection, provider);
   const metadata = providerMetadata(provider);
   const catalog = element("h3", t("模型目录", "Model catalog"));
   const help = element("span", "?", "setting-help");
@@ -25,12 +30,15 @@ export function createOfficialModels(provider: ProviderView, view: ConfigView,
     "Up to 128 models. Removing a model clears its effort and keeps assignments. Offline suggestions don’t guarantee account access.");
   help.setAttribute("aria-label", help.title);
   catalog.append(help);
-  fields.append(metadata.root, info.root, permissions.label, permissions.hint, catalog);
+  const controls = element("fieldset");
+  if (ui) {
+    ui.connection.append(metadata.root, controls);
+    ui.advanced.append(info.root);
+  } else fields.append(metadata.root, info.root, permissions!.label, permissions!.hint, catalog);
   // The paged catalog includes bindings. Only the selected config_get view
   // describes the full, ordered list this patch may replace.
   const prefix = provider.id + "/";
-  const bound = new Set([view.main, ...Object.values(view.models ?? {})]
-    .filter(ref => ref.startsWith(prefix)).map(ref => ref.slice(prefix.length)));
+  const bound = modelBindings(view, provider.id);
   const product = productFor(provider);
   const local = product ? localModels(product) : [];
   let canReuseEffort = false;
@@ -38,13 +46,20 @@ export function createOfficialModels(provider: ProviderView, view: ConfigView,
   const models = modelCatalog(provider, custom, () => render(live.result()?.models ?? []));
   const { saved, checked, original, efforts, supported } = models;
   custom.className = "catalog-entry";
-  const list = element("div", "", "official-models");
+  const list = catalogTable(ui?.filters);
   const entries = new Map<string, HTMLInputElement>();
-  const live = officialDiscovery({
+  const runtime = ui ? officialFields(controls, provider, connection, sourceOf, { ui, revision: view.saved_revision, render }) : undefined;
+  const live = runtime?.live ?? officialDiscovery({
     connection, saved: { provider, revision: view.saved_revision },
     product: () => localProduct(provider.driver, provider.auth_mode), models: render,
   });
-  fields.append(live.root, list, label(t("手填模型 ID", "Custom model ID"), custom));
+  const manual = label(t("手填模型 ID", "Custom model ID"), custom);
+  if (ui) {
+    const caption = element("span", manual.firstChild!.textContent!);
+    caption.append(help);
+    manual.firstChild!.replaceWith(caption);
+    ui.catalog.append(live.root, manual, list.root);
+  } else fields.append(live.root, manual, list.root);
   if (requested && !saved.includes(requested)) {
     if (bound.has(requested) || local.includes(requested)) checked.add(requested);
     else custom.value = requested;
@@ -56,11 +71,11 @@ export function createOfficialModels(provider: ProviderView, view: ConfigView,
     canReuseEffort = canDiscover(connection());
     info.models(live.result());
     const available = new Map(models.map(model => [model.id, model]));
-    const ids = new Set([...saved, ...bound, ...checked, ...available.keys(), ...local]);
+    const ids = new Set([...saved, ...bound.keys(), ...checked, ...available.keys(), ...local]);
     const report = live.result();
     const reported = report?.state === "ok" || report?.state === "empty";
     entries.clear();
-    list.replaceChildren(...officialRows({
+    list.replace(officialRows({
       driver: provider.driver!, models: Array.from(ids, id => available.get(id) ?? {
         id, efforts: !reported && canReuseEffort ? supported.get(id) ?? [] : [],
       }), efforts,
@@ -77,12 +92,14 @@ export function createOfficialModels(provider: ProviderView, view: ConfigView,
         };
         entries.set(id, toggle);
         const main = prefix + id === view.main;
-        const assigned = bound.has(id);
+        const assigned = bound.get(id);
         const added = saved.includes(id);
-        const role = main ? t("主模型", "Main model") : assigned ? t("已绑定", "Assigned") : "";
-        const source = available.has(id) ? t("官方发现", "Discovered by program") : added || main || assigned ? ""
-          : local.includes(id) ? t("离线建议", "Offline suggestion") : t("草稿", "Draft");
-        return modelLabel(model, toggle, [added && t("已添加", "Saved"), role, source].filter(Boolean).join(" · "));
+        const role = assigned?.map(slot => slotNames[slot]).join(" · ") ?? "";
+        const kind = available.has(id) ? "reported" : added || assigned ? "saved" : local.includes(id) ? "offline" : "draft";
+        const source = kind === "reported" ? t("官方发现", "Reported") : kind === "saved" ? t("已保存", "Saved")
+          : kind === "offline" ? t("离线建议", "Offline") : t("草稿", "Draft");
+        const makeMain = !main && (added || assigned) && provider.enabled !== false ? ui?.makeMain(id) : undefined;
+        return catalogRow(model, toggle, source, role, kind, makeMain);
       },
       change(id, value) {
         if (value) {
@@ -112,7 +129,7 @@ export function createOfficialModels(provider: ProviderView, view: ConfigView,
     }
     if (next.length > 128) return form.inform(t("每个官方实例最多可添加 128 项，请先移出部分模型。",
       "Each official instance can have up to 128 models. Remove some first."));
-    const patch: OfficialProviderFields | undefined = permissions.read();
+    const patch: OfficialProviderFields | undefined = runtime ? runtime.read() : permissions!.read();
     if (!patch) return;
     if (next.length !== saved.length || next.some((id, i) => id !== saved[i])) patch.model_ids = next;
     const preferences = new Map([...efforts].filter(([id]) => next.includes(id)));
@@ -131,7 +148,7 @@ export function createOfficialModels(provider: ProviderView, view: ConfigView,
     }
     // A permissions-only edit must not replace saved levels with a discovery result.
     Object.assign(patch, metadata.read());
-    if (!Object.keys(patch).length || patch.model_ids || patch.model_efforts) {
+    if (patch.model_ids || patch.model_efforts) {
       const levels = discoveredEfforts(connection(), live.result(), next, Object.fromEntries(supported));
       if (levels) patch.supported_efforts = levels;
     }
@@ -140,14 +157,28 @@ export function createOfficialModels(provider: ProviderView, view: ConfigView,
   }
   function stage(ops: ConfigOperation[]) {
     metadata.stage();
-    permissions.stage();
+    permissions?.stage();
+    const op = ops[0];
+    if (op.op === "put_provider") runtime?.stage(op.fields as OfficialProviderFields);
     models.stage(ops);
   }
-  return { ...form, operations, live, stage, removal: models.removal, version: info.version,
+  let lastAccount: OfficialAccountReport | undefined;
+  function version(cli?: OfficialCLICheckReport, account?: OfficialAccountReport) {
+    info.version(cli);
+    if (!account || account === lastAccount || account.provider_id !== provider.id || account.saved_revision !== view.saved_revision) return;
+    const discovered = live.result();
+    const signedOut = lastAccount?.state === "signed_out" || discovered?.state === "signed_out"
+      && Date.parse(discovered.checked_at) < Date.parse(account.checked_at);
+    lastAccount = account;
+    if (signedOut && account.state === "ok") void live.update(true);
+  }
+  return { ...form, operations, live, stage, removal: models.removal, version,
+    ...(runtime && { permissionBlocked: runtime.permissionBlocked }),
     modelIds: () => [...checked, ...(custom.value ? [custom.value] : [])],
     syncConnection() {
       if (canReuseEffort !== canDiscover(connection())) render(live.result()?.models ?? []);
-      permissions.show(provider.driver!);
+      permissions?.show(provider.driver!);
+      runtime?.show();
       info.render();
     },
   };

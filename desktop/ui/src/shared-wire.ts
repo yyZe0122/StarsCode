@@ -1,14 +1,15 @@
+import { supportsMethod, validPromptLanguage } from "./protocol-helpers";
 import { validBusinessId } from "./business-id";
-import { maxContextRefs, maxHandoffBytes, maxInputBytes, validPromptLanguage } from "./types";
+import { maxContextRefs, maxHandoffBytes, maxInputBytes, permissionTiers } from "./types";
 import type {
-  Capability, HandoffConfirmation, HandoffContext, HandoffImport, HandoffImportPlan, HandoffPlan, HandoffSelection, Negotiated,
-  PrepareHandoffParams, PreparedHandoff, ReadSharedContextParams, SharedContextPage,
+  HandoffConfirmation, HandoffContext, HandoffImport, HandoffImportPlan, HandoffPlan, HandoffSelection, Negotiated,
+  PermissionRuleSummary, PrepareHandoffParams, PreparedHandoff, ReadSharedContextParams, SharedContextPage,
   StartTurnParams, TurnHandoff, UpdateSharedContextParams,
 } from "./types";
 
-const shared: Capability[] = ["shared_context", "turn_selection", "turn_handoff", "root_history", "task_history"];
+
 export function supportsShared(ack: Negotiated) {
-  return ack.major === 1 && ack.minor === 7 && shared.every(cap => ack.capabilities.includes(cap));
+  return supportsMethod(ack, "read_shared_context");
 }
 
 const encoder = new TextEncoder();
@@ -64,7 +65,7 @@ function validModel(driver: string, model: string) {
 }
 
 function target(driver: string, model: string, ack: Negotiated) {
-  return validModel(driver, model) && (driver !== "antigravity" || ack.capabilities.includes("official_local_auth"));
+  return validModel(driver, model) && (driver !== "antigravity" || (ack?.mode === "persistent"));
 }
 
 export function validRead(q: ReadSharedContextParams, ack: Negotiated) {
@@ -117,25 +118,47 @@ function validContext(c: HandoffContext, head = maxSeq) {
     && (!("fresh" in c) || typeof c.fresh === "boolean") && refs(c.include ?? [], c.exclude ?? [], head);
 }
 
+export function validPermissionTier(p: StartTurnParams | PrepareHandoffParams) {
+  return !("permission_rules" in p) && (!("permission_tier" in p) || permissionTiers.includes(p.permission_tier)
+    && (!("mode" in p) || p.mode === (p.permission_tier === "plan" ? "plan" : "agent")));
+}
+
 export function validPrepare(p: PrepareHandoffParams, ack: Negotiated) {
-  return fields(p, ["workspace", "tree_id", "driver", "model"], ["provider", "mode", "effort", "body", "context", "prompt_language"])
-    && validPromptLanguage(p)
-    && ack.capabilities.includes("turn_handoff") && ack.capabilities.includes("turn_selection")
+  return fields(p, ["workspace", "tree_id", "driver", "model"], ["provider", "mode", "permission_tier", "effort", "body", "context", "prompt_language"])
+    && validPromptLanguage(p) && validPermissionTier(p)
+    && ack.capabilities.includes("core")
     && text(p.workspace) && id(p.tree_id) && target(p.driver, p.model, ack)
     && (!("provider" in p) || p.provider === p.model.split("/", 1)[0]) && (!("mode" in p) || ["plan", "agent"].includes(p.mode))
-    && (!("effort" in p) || ack.capabilities.includes("turn_effort") && text(p.effort))
+    && (!("effort" in p) || ack.capabilities.includes("core") && text(p.effort))
     && (!("body" in p) || text(p.body) && encoder.encode(p.body).length <= maxHandoffBytes)
     && (!("context" in p) || supportsShared(ack) && validContext(p.context));
+}
+
+const builtins = new Set(["read", "write", "edit", "glob", "grep", "shell", "mcp", "task", "list_models", "ask_user",
+  "skills_list", "skill_view", "web_search", "web_extract", "generate_image", "recall_context"]);
+
+function validRules(r: PermissionRuleSummary) {
+  return fields(r, ["sha256", "restricted"], ["denied_tools"]) && hash(r.sha256) && typeof r.restricted === "boolean"
+    && (!("denied_tools" in r) || r.restricted && typeof r.denied_tools === "string"
+      && r.denied_tools.split(",").every((tool, i, all) => builtins.has(tool) && (!i || all[i - 1] < tool)));
+}
+
+function sameRules(a: PermissionRuleSummary, b: PermissionRuleSummary) {
+  return a.sha256 === b.sha256 && a.restricted === b.restricted && a.denied_tools === b.denied_tools;
 }
 
 export function sameSelection(a: HandoffSelection, b: HandoffSelection) {
   return a.driver === b.driver && a.provider === b.provider && a.model === b.model && a.role === b.role
     && a.requested_mode === b.requested_mode && a.effective_mode === b.effective_mode
+    && a.permission_tier === b.permission_tier && sameRules(a.permission_rules, b.permission_rules)
     && a.effective_permission === b.effective_permission && a.backend_ref === b.backend_ref;
 }
 
 function selection(s: HandoffSelection) {
-  return fields(s, ["driver", "provider", "model", "role", "requested_mode", "effective_mode", "effective_permission"], ["backend_ref"])
+  return fields(s, ["driver", "provider", "model", "role", "requested_mode", "effective_mode", "effective_permission",
+    "permission_tier", "permission_rules"], ["backend_ref"])
+    && permissionTiers.includes(s.permission_tier) && s.effective_mode === (s.permission_tier === "plan" ? "plan" : "agent")
+    && validRules(s.permission_rules)
     && validModel(s.driver, s.model) && s.provider === s.model.split("/", 1)[0] && validBusinessId(s.role) && s.role !== "web"
     && ["plan", "agent"].includes(s.requested_mode) && ["plan", "agent"].includes(s.effective_mode)
     && (s.requested_mode !== "plan" && s.role !== "explore" || s.effective_mode === "plan")
@@ -179,6 +202,7 @@ function validImport(route: HandoffImport, applied: boolean) {
 export function validPreview(v: PreparedHandoff, p: PrepareHandoffParams) {
   if (!fields(v, [...metadata, "body"], ["plan"]) || !validMetadata(v) || !text(v.body) || encoder.encode(v.body).length !== v.bytes
     || v.target.driver !== p.driver || v.target.model !== p.model || p.mode && v.target.requested_mode !== p.mode
+    || permissionTiers.indexOf(v.target.permission_tier) > permissionTiers.indexOf(p.permission_tier ?? (p.mode === "plan" ? "plan" : "full"))
     || !!v.target.backend_ref !== (v.plan?.action === "resume")) return false;
   const c = p.context;
   const plan = v.plan;
@@ -220,7 +244,7 @@ export function validConfirmation(h: HandoffConfirmation, ack: Negotiated) {
 }
 
 export function validHandoffStart(p: StartTurnParams, ack: Negotiated) {
-  if (!fields(p, ["workspace", "session_id", "driver", "model", "input", "handoff"], ["provider", "mode", "effort", "prompt_language"])
+  if (!fields(p, ["workspace", "session_id", "driver", "model", "input", "handoff"], ["provider", "mode", "permission_tier", "effort", "prompt_language"])
     || !p.handoff || !p.driver || !p.model || !p.session_id || !text(p.input) || encoder.encode(p.input).length > maxInputBytes
     || !validConfirmation(p.handoff, ack)) return false;
   const { session_id, input, handoff, ...binding } = p;

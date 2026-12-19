@@ -128,7 +128,7 @@ export function panelHome(session: ThreadSession, kind: "profile" | "workflow",
     catalog.disabled = entry.disabled;
     catalog.title = entry.title;
     if (roles) {
-      create.hidden = !available(session, "agent_profiles_manage");
+      create.hidden = !session.allows("profile_save");
       scope.querySelectorAll("button").forEach(option => { option.disabled = !session.workspace && option.value !== "global"; });
       if (create.hidden) {
         scope.hidden = true;

@@ -1,3 +1,4 @@
+import { supportsMethod } from "./protocol-helpers";
 import { config_get, type WriteGuard } from "./bridge";
 import { t } from "./i18n";
 import { readCatalog, resolveCatalogItem, type ModelItem } from "./model-candidates";
@@ -23,7 +24,7 @@ export function bindingProblem(p: ProfileRequirements, ack: Negotiated, driver: 
   if (item && "agent" in item && item.agent === "local-command") {
     return t("通用 ACP 仅用于无模板对话。", "Generic ACP supports only chats without a template.");
   }
-  if (driver === "antigravity" && !ack.capabilities.includes("official_local_auth")) {
+  if (driver === "antigravity" && !(ack?.mode === "persistent")) {
     return t("本次连接不支持 Antigravity CLI。", "This connection does not support Antigravity CLI.");
   }
   if (driver !== "native") {
@@ -32,8 +33,8 @@ export function bindingProblem(p: ProfileRequirements, ack: Negotiated, driver: 
       return t("此后端无法执行部分写入权限，请选择支持当前上限的模型。",
         "This driver cannot enforce partial write permissions. Choose a model that supports the current limits.");
     }
-    if ((driver === "acp" || driver === "antigravity") && (p.kind !== "star" || p.initial_prompt || permissions.includes("task"))) {
-      return t("ACP 和 Antigravity 仅支持无规则、无派发的恒星对话。", "ACP and Antigravity require a star with no rules or delegation.");
+    if ((driver === "acp" || driver === "antigravity") && (p.kind !== "star" || permissions.includes("task"))) {
+      return t("ACP 和 Antigravity 仅支持无宿主派发的恒星对话。", "ACP and Antigravity require a star without host delegation.");
     }
   }
   if (!item) return "";
@@ -63,7 +64,7 @@ export type ModelEvidence = { configured: boolean; listedEffort: boolean };
 // Read one complete saved view for the entire ordered list, including rows
 // retained from disk. A manual reference cannot bypass a closed model table.
 export async function verifyProfile(profile: ProfileV1, { ack, current }: WriteGuard, evidence: ModelEvidence[]) {
-  const manage = ack.capabilities.includes("config_manage");
+  const manage = supportsMethod(ack, "config_apply");
   const customRole = !["general", "explore", "web"].includes(profile.role);
   if (profile.binding.slot && !customRole) return;
   const config = manage ? await config_get({ params: customRole ? { roles: true } : {} }) : undefined;
@@ -72,7 +73,7 @@ export async function verifyProfile(profile: ProfileV1, { ack, current }: WriteG
     return t("无法确认职责已登记。请重选或先在职责菜单登记。", "Role not verified. Select a registered role or register it in the role menu first.");
   }
   if (profile.binding.slot) return;
-  const catalog = ack.capabilities.includes("config_catalog") ? await readCatalog("saved", current) : undefined;
+  const catalog = ack.capabilities.includes("profiles") ? await readCatalog("saved", current) : undefined;
   if (!current()) return;
   const checked = new Set<string>();
   for (const [index, binding] of [profile.binding, ...(profile.fallbacks ?? [])].entries()) {

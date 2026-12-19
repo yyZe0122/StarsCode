@@ -1,0 +1,174 @@
+:root {
+  --ui-default: "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", sans-serif;
+  --ui: var(--ui-default);
+  --mono-default: "Cascadia Mono", Consolas, monospace;
+  --mono: var(--mono-default);
+  --leading: 1.7;
+  --text-ui: 0.8125rem;
+  --text-meta: 0.75rem;
+  --radius-xs: 4px;
+  --radius-sm: 6px;
+  --radius-md: 8px;
+  --radius-lg: 12px;
+  --radius-control: var(--radius-sm);
+  --radius-card: var(--radius-md);
+  --radius-overlay: 10px;
+  --radius-editor: var(--radius-lg);
+  --control-height: 1.9375rem;
+  --field-gap: 0.625rem;
+  --cell-pad: 0.4375rem;
+  --gutter: clamp(0.875rem, 2.3vw, 2rem);
+  --measure: 48rem;
+  --tools-height: 2.5rem;
+  --toolbar-height: 3.625rem;
+  --task-width: clamp(19rem, 23vw, 24rem);
+  --control-border: var(--edge);
+  --accent: var(--brand);
+  --primary: var(--brand);
+  --note: color-mix(in srgb, var(--warn) 10%, var(--raised));
+  --danger-fill: #B52B36;
+  --danger-hover: #99232D;
+  --shadow-card: none;
+}
+:root[data-density="compact"] {
+  --control-height: 1.6875rem;
+  --field-gap: 0.375rem;
+  --cell-pad: 0.25rem;
+}
+
+:root, :root[data-theme="dark"] {
+  color-scheme: dark;
+  --accent-hover: color-mix(in srgb, var(--brand) 86%, white);
+  --on-accent: #080F1D;
+  --shadow-overlay: 0 8px 28px #0005, 0 1px 4px #0003;
+  --scrim: #05080D88;
+}
+:root[data-theme="light"] {
+  color-scheme: light;
+  --accent-hover: color-mix(in srgb, var(--brand) 86%, black);
+  --on-accent: #FFF;
+  --shadow-overlay: 0 8px 28px #111D341A, 0 1px 4px #111D340D;
+  --scrim: #121B2A55;
+}
+
+/* The system preference selects Obsidian or Paper through the same palette keys. */
+:root, [data-palette="obsidian"] {
+  --surface: #0D0F12;
+  --side: #12151A;
+  --raised: #181C22;
+  --editor: #14181E;
+  --popover: #20252D;
+  --brand: #78A8FF;
+  --ink: #E6EAF0;
+  --ink-secondary: #B5BDCA;
+  --muted: #8B96A6;
+  --line: #262C36;
+  --edge: #37404E;
+  --hover: #1C2129;
+  --tint: #1D283B;
+  --ok: #69D3A3;
+  --warn: #E9B968;
+  --error: #FF858D;
+  --running: #67C5E9;
+  --workflow: #B29AF8;
+}
+[data-palette="midnight"] {
+  --surface: #0A101A;
+  --side: #101925;
+  --raised: #162231;
+  --editor: #131D2B;
+  --popover: #1D2C3F;
+  --brand: #75B7FF;
+  --ink: #E8F1FC;
+  --ink-secondary: #BDD0E7;
+  --muted: #98ACC5;
+  --line: #223247;
+  --edge: #354B66;
+  --hover: #1B293B;
+  --tint: #183453;
+  --ok: #6ADDB9;
+  --warn: #F0BF76;
+  --error: #FF919F;
+  --running: #73D8F4;
+  --workflow: #BFA6FF;
+}
+[data-palette="warm-dark"] {
+  --surface: #13110F;
+  --side: #1A1714;
+  --raised: #221E1A;
+  --editor: #1D1A17;
+  --popover: #2D2823;
+  --brand: #F0B67A;
+  --ink: #F2EAE0;
+  --ink-secondary: #CFC1B0;
+  --muted: #AEA092;
+  --line: #342D27;
+  --edge: #4B4138;
+  --hover: #2A2420;
+  --tint: #3D2D20;
+  --ok: #86D7A6;
+  --warn: #F4CB6C;
+  --error: #FF918C;
+  --running: #84CDE4;
+  --workflow: #C8AAF6;
+}
+[data-palette="paper"] {
+  --surface: #F5F6F9;
+  --side: #ECEEF3;
+  --raised: #FBFCFE;
+  --editor: #F8F9FC;
+  --popover: #FFFFFF;
+  --brand: #334EC2;
+  --ink: #1D2330;
+  --ink-secondary: #444E60;
+  --muted: #596378;
+  --line: #DDE1EA;
+  --edge: #C1C9D7;
+  --hover: #E5E9F1;
+  --tint: #DFE7FF;
+  --ok: #09674A;
+  --warn: #824800;
+  --error: #B32839;
+  --running: #066487;
+  --workflow: #6540A2;
+}
+[data-palette="warm-light"] {
+  --surface: #F7F4ED;
+  --side: #EFEAE0;
+  --raised: #FCFAF5;
+  --editor: #F9F6F0;
+  --popover: #FFFEFB;
+  --brand: #984715;
+  --ink: #29231C;
+  --ink-secondary: #504537;
+  --muted: #675B50;
+  --line: #E2DBD0;
+  --edge: #CEC1B0;
+  --hover: #EAE3D8;
+  --tint: #F6E1CE;
+  --ok: #156343;
+  --warn: #7D4C01;
+  --error: #A12432;
+  --running: #145F7A;
+  --workflow: #694398;
+}
+[data-palette="mist"] {
+  --surface: #EEF3F7;
+  --side: #E3EBF2;
+  --raised: #F7FAFD;
+  --editor: #F3F7FB;
+  --popover: #FFFFFF;
+  --brand: #075F98;
+  --ink: #162738;
+  --ink-secondary: #374F63;
+  --muted: #506277;
+  --line: #D3DFEB;
+  --edge: #B3C6D6;
+  --hover: #DBE6EE;
+  --tint: #D5E8F7;
+  --ok: #066446;
+  --warn: #804700;
+  --error: #AA2439;
+  --running: #046078;
+  --workflow: #5F429F;
+}

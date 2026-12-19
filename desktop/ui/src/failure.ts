@@ -124,10 +124,13 @@ export function failureInfo(f: Failure) {
   return { label, summary, action: checkProvider ? "providers" as const : action };
 }
 
-export function failureFields(f: Failure) {
-  const fields = element("dl", "", "fields failure-fields");
+// A single allowlist feeds both the receipt and the clipboard. Never serialize
+// a bridge error, its detail, or the surrounding provider/editor DOM.
+type Receipt = [string, string | number][];
+function receipt(f: Failure): Receipt {
+  const rows: Receipt = [];
   function field(name: string, value?: string | number) {
-    if (value !== undefined) fields.append(element("dt", name), element("dd", String(value)));
+    if (value !== undefined) rows.push([name, value]);
   }
   field(t("来源", "Origin"), failureOrigin(f));
   field(t("类别", "Category"), f.category);
@@ -141,7 +144,17 @@ export function failureFields(f: Failure) {
   field(t("文件", "File"), f.file);
   field(t("字节位置", "Byte offset"), f.offset);
   field(t("建议等待（秒）", "Suggested wait (s)"), f.retry_after_seconds);
+  return rows;
+}
+
+function grid(rows: Receipt) {
+  const fields = element("dl", "", "fields failure-fields");
+  for (const [name, value] of rows) fields.append(element("dt", name), element("dd", String(value)));
   return fields;
+}
+
+export function failureFields(f: Failure) {
+  return grid(receipt(f));
 }
 
 const destinations = {
@@ -150,58 +163,91 @@ const destinations = {
   reconnect: ["retry", t("重新连接 Core", "Reconnect Core")],
 };
 
-function actionButton(action: Action, close?: () => void) {
+export type Repair = { label: string; run(): void };
+type Destination = Action | Repair;
+
+export function executableFailure(f: Failure) {
+  return f.category === "executable" || ["digest_mismatch", "version_mismatch", "process_start", "verification_unknown"].includes(f.code);
+}
+
+export function credentialFailure(f: Failure) {
+  return f.category === "authentication" || f.code === "credential_missing" || f.http_status === 401;
+}
+
+export function focusRepairField(field: HTMLElement) {
+  if (!field.isConnected || field.matches(":disabled") || field.closest("[inert]")) return;
+  for (let node = field.closest("details"); node; node = node.parentElement?.closest("details") ?? null) node.open = true;
+  field.focus({ preventScroll: true });
+  field.scrollIntoView({ block: "nearest" });
+}
+
+export function programRepair(field: HTMLInputElement) {
+  return (f: Failure): Destination => executableFailure(f)
+    ? { label: t("定位程序路径", "Locate executable"), run: () => focusRepairField(field) } : "diagnostics";
+}
+
+function actionButton(action: Destination, caption?: string) {
   if (action === "providers" && document.getElementById("settings-manage")!.matches(":disabled")) action = "diagnostics";
-  const [id, text] = destinations[action];
-  const target = document.getElementById(id) as HTMLButtonElement;
-  const button = element("button", text, "quiet failure-action");
+  const navigation = typeof action === "string" ? destinations[action] : undefined;
+  const button = element("button", caption ?? (typeof action === "string" ? destinations[action][1] : action.label),
+    navigation ? "quiet failure-action" : "quiet failure-repair");
   button.type = "button";
   button.onclick = event => {
-    // Use the existing navigation and its editor/receipt guards.
-    if (event.detail > 1 || target.disabled || target.closest("[inert]")) return;
-    close?.();
-    target.click();
+    if (event.detail > 1 || !button.isConnected || button.closest("[inert]")) return;
+    if (typeof action !== "string") return action.run();
+    // Reuse the navigation owner's draft, write and unresolved-receipt guards.
+    const target = document.getElementById(destinations[action][0]) as HTMLButtonElement;
+    if (!target.matches(":disabled") && !target.closest("[inert]")) target.click();
   };
   return button;
 }
 
-export function failureCapsule(f: Failure, destination?: Action) {
-  const { label, summary, action } = failureInfo(f);
-  const target = destination ?? action;
-  const capsule = element("div", "", "failure-capsule");
-  const text = element("span", summary, "failure-summary");
-  text.title = summary;
-  const details = element("button", t("查看详情", "Details"), "quiet");
-  details.type = "button";
-  details.setAttribute("aria-label", details.textContent + " · " + summary);
-  details.setAttribute("aria-haspopup", "dialog");
-  details.onclick = event => {
-    if (event.detail > 1) return;
-    const dialog = element("dialog", "", "failure-dialog");
-    dialog.setAttribute("aria-label", t("失败详情", "Failure details"));
-    const close = element("button", t("关闭", "Close"), "quiet");
-    close.type = "button";
-    close.autofocus = true;
-    close.onclick = event => { if (event.detail <= 1) dialog.close(); };
-    const header = element("header", "", "line");
-    header.append(element("h2", t("失败详情", "Failure details")), close);
-    dialog.append(header, element("p", summary), failureFields(f));
-    if (details.closest("#settings-panel") && document.getElementById("settings-home")!.inert) {
-      dialog.append(element("p", t("请先完成或取消添加模型，再从设置查看诊断日志。",
-        "Finish or cancel model creation before opening Diagnostics in Settings.")));
-    } else dialog.append(actionButton(target, () => dialog.close()));
-    dialog.onclose = () => dialog.remove();
-    dialog.onkeydown = event => event.stopPropagation();
-    // Keep an open receipt popover as the ancestor so Escape returns to its trigger.
-    (details.closest(":popover-open, dialog:modal") ?? document.body).append(dialog);
-    dialog.showModal();
+export function diagnosticBlock(summary: string, rows: Receipt, target: Destination, warning = false) {
+  const block = element("div", "", "failure-capsule sc-diag-block");
+  block.dataset.tone = warning ? "warn" : "error";
+  const main = element("div", "", "sc-diag-main");
+  const actions = element("div", "", "sc-diag-actions");
+  const copyLabel = t("复制摘要", "Copy summary");
+  const copy = element("button", copyLabel, "quiet sc-diag-copy");
+  copy.type = "button";
+  copy.setAttribute("aria-live", "polite");
+  copy.onclick = async event => {
+    if (event.detail > 1 || copy.hasAttribute("aria-disabled") || block.closest("[inert]")) return;
+    copy.setAttribute("aria-disabled", "true");
+    try {
+      await navigator.clipboard.writeText(rows.map(([key, value]) => key + " = " + value).join("\n"));
+      copy.textContent = t("已复制", "Copied");
+      window.setTimeout(() => {
+        copy.textContent = copyLabel;
+        copy.removeAttribute("aria-disabled");
+      }, 1400);
+    } catch {
+      // WebView may deny clipboard access. The receipt remains selectable.
+      copy.removeAttribute("aria-disabled");
+    }
   };
-  capsule.append(element("strong", label, "failure-origin"), text, details, actionButton(target));
-  return capsule;
+  actions.append(actionButton(target), copy);
+  main.append(element("span", summary, "failure-summary"), actions);
+  const details = element("details", "", "sc-diag-receipt");
+  const toggle = element("summary", t("诊断回执", "Diagnostic receipt"));
+  toggle.onclick = event => { if (event.detail > 1) event.preventDefault(); };
+  details.append(toggle, grid(rows), actionButton("diagnostics", t("查看诊断日志 ↗", "View diagnostic logs ↗")),
+    element("span", t("完成或取消添加模型后，可在设置中查看诊断日志。",
+      "Finish or cancel model creation to view diagnostic logs in Settings."), "sc-diag-locked"));
+  block.onkeydown = event => {
+    if ((event.repeat || event.isComposing || event.keyCode === 229) && (event.key === "Enter" || event.key === " ")) event.preventDefault();
+  };
+  block.append(main, details);
+  return block;
+}
+
+export function failureCapsule(f: Failure, destination?: Destination, cause?: string) {
+  const { summary, action } = failureInfo(f);
+  return diagnosticBlock(cause ?? summary, receipt(f), destination ?? action, !!cause || f.category === "rate_limit");
 }
 
 // Keep the same controls (and focus) while unrelated stream updates arrive.
-export function failureSlot(destination?: Action) {
+export function failureSlot(destination?: Destination | ((f: Failure) => Destination)) {
   const host = element("div");
   host.hidden = true;
   let shown: Failure | undefined;
@@ -209,7 +255,8 @@ export function failureSlot(destination?: Action) {
     if (shown === failure) return;
     shown = failure;
     host.hidden = !failure;
-    host.replaceChildren(...(failure ? [failureCapsule(failure, destination)] : []));
+    const target = typeof destination === "function" ? failure && destination(failure) : destination;
+    host.replaceChildren(...(failure ? [failureCapsule(failure, target)] : []));
   }
   return { host, show };
 }

@@ -1,7 +1,7 @@
 import { t } from "./i18n";
 import type { WorkflowEdge, WorkflowNode, WorkflowPort, WorkflowV1 } from "./types";
 import { checkWorkflowSize } from "./workflow-draft";
-import { availablePorts, checkEdge, edgeKinds, modalities, uniqueNodes } from "./workflow-edges";
+import { availablePorts, checkEdge, edgeKinds, initialReworks, modalities, uniqueNodes } from "./workflow-edges";
 import { nextWorkflowId } from "./workflow-fields";
 import { applyConnection, planTaskSummary, SummaryConflict, summaryLabel, type ConnectionDelta } from "./workflow-summary";
 
@@ -72,11 +72,12 @@ export function connectionTarget(graph: WorkflowV1, source: WorkflowNode, target
     choices.push(...artifactChoices(graph, source, target, stage));
     if (!choices.length) return blocked(t("已有前置关系，且没有可连接的端口。", "Already a prerequisite. No available port pairs."));
   } else {
-    const rework: WorkflowEdge = { ...stage, kind: "rework", on: "changes_requested", max_reworks: 1 };
+    const max_reworks = initialReworks(graph);
+    const rework: WorkflowEdge = { ...stage, kind: "rework", on: "changes_requested", max_reworks };
     const problem = checkEdge(graph, nodes, rework);
     if (problem) return blocked(problem.field === "max_reworks" || graph.edges.some(e => e.kind === "rework" && e.from === from && e.to === to)
       ? problem.message : issue.message);
-    choices.push(single(rework, t("返工 · 退回一次", "Rework · One return")));
+    choices.push(single(rework, t(`返工 · 最多退回 ${max_reworks} 次`, `Rework · Return limit ${max_reworks}`)));
   }
   return { choices, message: choices.map(choice => choice.label).join(" / ") };
 }
