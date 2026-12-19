@@ -6,7 +6,7 @@
 
 桌面端在[打开窗口](installation.md#桌面语言与外观)时确定简体中文或英文。每轮以发起窗口为准。各级子任务、候选切换、压缩和重试、排队引导合并的续轮及群星自动续轮沿用原轮语言。重连、接管或审批不会改变在途调用。手动续聊、确认交接或作出会启动新轮的工作流决策时，使用发起新轮的窗口语言。CLI、TUI 和临时调用默认用英文。
 
-StarsCode 据此生成 Native 身份与模式说明、技能目录和调用提示、宿主工具及参数说明、自动选模和群星指令。Codex 和 Claude Code 的当轮注入说明也随之切换。**Codex 已注册的动态工具保留首次注册时的语言**，切回原线程也不会因切换语言重新注册。ACP 和 Antigravity CLI 仍只通过已有的交接消息接收相关引文，不能注入非空规则。
+StarsCode 据此生成 Native 身份与模式说明、技能目录和调用提示、宿主工具及参数说明、自动选模和群星指令。Codex 和 Claude Code 的当轮注入说明也随之切换。**Codex 已注册的动态工具保留首次注册时的语言**，切回原线程也不会因切换语言重新注册。Kimi Code、通用 ACP 和 Antigravity CLI 会随本轮输入接收合成的非空规则。
 
 切换语言不会强制模型用该语言回复，也不会翻译用户内容、模型输出、第三方工具描述或实际结果。角色预设只在新建时预填。保存的角色提示词、模型规则、技能正文、命令模板和手改引文都保留原文，包括留空或与预设相同的内容。[交接与压缩](provider-protocols.md#交接与导入摘要) · [查回共享资料](tools.md#查回共享资料) · [本机请求](architecture.md#本机-ipc-线协议) · [规则与回执](database.md#轮次绑定与规则记录)
 
@@ -14,23 +14,23 @@ StarsCode 据此生成 Native 身份与模式说明、技能目录和调用提�
 
 ## 运行规则
 
-每次根轮或子任务调用各合成一次规则包。全局 `<config>` 与项目 `<workspace>/.starscode` 各按默认 `AGENTS.md`、Provider 实例、完整模型引用、任务角色的顺序读取。选择[角色模板](configuration.md#角色模板)时，在全局角色之后、项目默认之前插入唯一的 `profile` 来源，正文取冻结的 `initial_prompt`。
+每次根轮或子任务调用各合成一次规则包。全局 `<config>` 与项目 `<workspace>/.starscode` 各按默认规则文件（文件名 `AGENTS`，扩展名 `.md`）、Provider 实例、完整模型引用、任务角色的顺序读取。选择[角色模板](configuration.md#角色模板)时，在全局角色之后、项目默认之前插入唯一的 `profile` 来源，正文取冻结的 `initial_prompt`。普通对话传入 `system_prompt` 时，临时提示词记作 `turn` 来源，替代本轮初始提示词。原模板引用、全局和项目规则仍然保留。[规则合成](../../internal/providerconfig/agents.go)
 
-[初始化配置](../../internal/providerconfig/ensure.go)时，只有全局 `<config>/AGENTS.md` 缺失才会新建文件并在首行写入 `<!-- starscode:defaults -->`。读取时，只有全局默认文件首行的这一标记会按本轮语言展开为五条初始规则，随后照常处理你的原文。删除标记即可停用。已有文件不会被迁移或按内容猜测来源，空文件保持为空。切换语言不改写文件。
+[初始化配置](../../internal/providerconfig/ensure.go)时，只有`<config>` 下的默认规则文件 缺失才会新建文件并在首行写入 `<!-- starscode:defaults -->`。读取时，只有全局默认文件首行的这一标记会按本轮语言展开为五条初始规则，随后照常处理你的原文。删除标记即可停用。已有文件不会被迁移或按内容猜测来源，空文件保持为空。切换语言不改写文件。
 
-新节点按任务树发起工作区选择模板，项目规则则取自节点实际执行的目录。隔离子节点和共享其目录的后代都读检出内的 `.starscode`。工作区根的 `AGENTS.md` 和父目录均不参与。重试、日常压缩后重建主请求和纠偏复用本次规则包，下次调用重新读取规则文件。[压缩导入](configuration.md#交接时的压缩)的摘要模型只接收按本轮语言生成的摘要指令与获准片段。交接引文和[查回资料](tools.md#查回共享资料)不参与规则合成，也不授予工具权限。[子节点选择](../../internal/core/profile_child.go) · [启动时合成](../../internal/core/scheduler_turn.go)
+新节点按任务树发起工作区选择模板，项目规则则取自节点实际执行的目录。隔离子节点和共享其目录的后代都读检出内的 `.starscode`。StarsCode 不把工作区根或父目录的默认规则文件纳入此合成过程。官方程序启动时发现项目规则文件或 `.env` 会告警，文件存在本身不阻断启动。程序仍可能读取这些配置，请先确认项目可信。重试、日常压缩后重建主请求和纠偏复用本次规则包，下次调用重新读取规则文件。[压缩导入](configuration.md#交接时的压缩)的摘要模型只接收按本轮语言生成的摘要指令与获准片段。交接引文和[查回资料](tools.md#查回共享资料)不参与规则合成，也不授予工具权限。[子节点选择](../../internal/core/profile_child.go) · [启动时合成](../../internal/core/scheduler_turn.go)
 
-同一作用域的 `agents/index.json` 用 `provider`、`model`、`role` 三个可选对象映射选择值，按键精确匹配并区分大小写。映射值是符合 `^rule-[a-z0-9][a-z0-9_-]{0,47}$` 的目录别名。例如在 `model` 下配置 `"router/vendor/chat": "rule-vendor-chat"`，匹配完整模型引用后读取同一作用域的 `agents/rule-vendor-chat/AGENTS.md`。缺少默认文件、索引或匹配项时跳过对应层级。初始化配置时会补齐缺失的 `<config>/AGENTS.md`。[索引 Schema](../../configs/agents-index.schema.json) · [索引示例](../../configs/agents-index.json.example)
+同一作用域的 `agents/index.json` 用 `provider`、`model`、`role` 三个可选对象映射选择值，按键精确匹配并区分大小写。映射值是符合 `^rule-[a-z0-9][a-z0-9_-]{0,47}$` 的目录别名。例如在 `model` 下配置 `"router/vendor/chat": "rule-vendor-chat"`，匹配完整模型引用后读取同一作用域的 `agents/rule-vendor-chat/` 中的同名规则文件。缺少默认文件、索引或匹配项时跳过对应层级。初始化配置时会补齐缺失的全局默认规则文件。[索引 Schema](../../configs/agents-index.schema.json) · [索引示例](../../configs/agents-index.json.example)
 
-例如在 `agents/index.json` 写入 `{"role":{"設計 / 🪐":"rule-design"}}`，用[已登记的同名职责](configuration.md#任务角色)开始对话时会查找 `agents/rule-design/AGENTS.md`。职责键保留原文，斜线属于名称。模板提示词按[实际映射文件名和原始引用](database.md#轮次绑定与规则记录)记录来源。
+例如在 `agents/index.json` 写入 `{"role":{"設計 / 🪐":"rule-design"}}`，用[已登记的同名职责](configuration.md#任务角色)开始对话时会查找 `agents/rule-design/` 下的同名规则文件。职责键保留原文，斜线属于名称。模板提示词按[实际映射文件名和原始引用](database.md#轮次绑定与规则记录)记录来源。
 
 用独立行 `<!-- starscode:block <name> -->` 和 `<!-- starscode:end -->` 定义具名块。名称匹配 `^[a-z][a-z0-9_-]{0,63}$`。高优先级的同名块会覆盖低级定义，空白块会清除先前定义。普通行和胜出块的正文保留原顺序和位置。
 
-覆盖后正文合计最多保留 16,000 个 Unicode 码点。先从高到低为各来源保留前缀，再从低到高输出。前言按本轮语言生成，只有 `profile` 正文仍有保留时才追加“指令冲突时，以靠后的章节为准”的说明。SHA-256 覆盖含前言与层级标题的最终 UTF-8 字节，空包取空串哈希。规则不会扩大工具权限。[轮次准入](architecture.md#driver-生命周期与轮次准入)
+覆盖后正文合计最多保留 32,000 个 Unicode 码点。先从高到低为各来源保留前缀，再从低到高输出。前言按本轮语言生成，只有 `profile` 或 `turn` 正文仍有保留时才追加“指令冲突时，以靠后的章节为准”的说明。SHA-256 覆盖含前言与层级标题的最终 UTF-8 字节，空包取空串哈希。规则不会扩大工具权限。[轮次准入](architecture.md#driver-生命周期与轮次准入)
 
 索引和单份 Markdown 各限 128 KiB，须为有效 UTF-8。索引格式错误、命中目标缺失或不可读、规则路径含符号链接或重定向、块标记无效或指令扫描拒收时，以 `rules_error` 阻断调用。保存或读取角色模板时先扫描完整提示词并解析块，截断部分也会检查。仅告警的内容仍可使用。模板相关错误不回显提示词。[模板检查](../../internal/agentprofile/store.go)
 
-第一条 system 消息将非空规则放在技能目录之前。Codex 禁用仓库规则自动发现，通过 `thread/inject_items` 投递当轮规则或清空声明。Claude 禁用外部设置来源自动发现，通过 `initialize.appendSystemPrompt` 投递当轮内容。Core 确认非空规则包的 `rules.applied` 回执后才派发推理。Kimi Code 2.9.1、[通用 ACP](configuration.md#通用-acp-程序) 和 Antigravity CLI 在打开或续接前拒绝非空包。通用 ACP 程序仍可自行读取项目配置。[Native 提示词](../../internal/agent/prompt.go) · [Codex app-server 驱动](architecture.md#codex-app-server-驱动) · [Claude Code 官方 CLI 驱动](architecture.md#claude-code-官方-cli-驱动) · [规则回执](database.md#轮次绑定与规则记录)
+Native 的第一条 system 消息将非空规则放在技能目录之前。Codex 禁用仓库规则自动发现，通过 `thread/inject_items` 投递当轮规则或清空声明。Claude 禁用外部设置来源自动发现，通过 `initialize.appendSystemPrompt` 投递当轮内容。Kimi Code 2.9.1、[通用 ACP](configuration.md#通用-acp-程序) 和 Antigravity CLI 将非空规则与当轮输入一起传递。非空包通过 `rules.applied` 回执确认。通用 ACP 程序仍可自行读取项目配置。[Native 提示词](../../internal/agent/prompt.go) · [Codex app-server 驱动](architecture.md#codex-app-server-驱动) · [Claude Code 官方 CLI 驱动](architecture.md#claude-code-官方-cli-驱动) · [规则回执](database.md#轮次绑定与规则记录)
 
 普通 Native、Codex 与 Claude Code 每次调用都按实际选择和可用工具刷新[身份与工具说明](tools.md#普通任务分派)，有派发权时附角色目录。Native 把它放在第二条动态 system 消息中，Codex 放在当轮 developer 消息的首个 `input_text` 中，非空规则正文单独占一项。Claude 初始化时把目录段放在规则正文之前，规则为空时可只发送目录段。目录与用户输入分开，不计入规则哈希，空规则仍不签发回执。续轮沿用已确认的官方工具注册状态。
 
@@ -38,12 +38,12 @@ StarsCode 据此生成 Native 身份与模式说明、技能目录和调用提�
 
 在桌面端打开 **设置 → 模型提示词**，为每个模型分别设置全局和当前项目的指令。比如同一个审查模型在所有项目中都要求列出文件位置，在某个项目中还可要求按该项目的模块分组。
 
-1. 在“作用范围”选“全局”或“当前项目”，点“选择已配置模型”搜索本机已保存目录，或展开“手填完整引用”，再点“读取”。浏览不查询账号，离线建议须先[保存为目录项](configuration.md#桌面设置)才能从列表选用。`router/vendor/chat` 是一个区分大小写的键，只有第一个 `/` 分隔实例和模型。项目层须先打开项目。编辑全局时也可勾选“预览时包含当前项目”。
-2. 编辑正文。已打开项目且有模板读取和使用权限时，可在“搭配恒星或行星预览”选择生效版本。指定模型的模板须包含目标后端与模型。点“预览”。预览按[实际合成顺序](#运行规则)列出来源、保留与合并字符数、命名块覆盖或清空、截断、扫描提示、字节数和 SHA-256。项目指令排在模板之后。Kimi Code、通用 ACP 与 Antigravity CLI 要求空规则，冲突时不能保存。
+1. 在“作用范围”选“全局”或“当前项目”，点“选择已配置模型”搜索并选中本机已保存目录即自动只读加载；也可展开“手填完整引用”输入后按 Enter 或点“读取”。浏览不查询账号，离线建议须先[保存为目录项](configuration.md#桌面设置)才能从列表选用。`router/vendor/chat` 是一个区分大小写的键，只有第一个 `/` 分隔实例和模型。项目层须先打开项目。编辑全局时也可勾选“预览时包含当前项目”。
+2. 编辑正文。已打开项目且有模板读取和使用权限时，可在“搭配恒星或行星预览”选择生效版本。指定模型的模板须包含目标后端与模型。点“预览”。预览按[实际合成顺序](#运行规则)列出来源、保留与合并字符数、命名块覆盖或清空、截断、扫描提示、字节数和 SHA-256。项目指令排在模板之后。Kimi Code、通用 ACP 和 Antigravity CLI 也可设置非空指令。
 3. 非空修改会在输入停顿或失焦时自动核对预览并串行保存。清空当前层的正文需点“确认清空正文”。改稿、切换模板或更改项目预览范围后，请重新核对来源。若配置、索引、正文、模板或其他合成来源发生冲突，请重新读取，对照已保存内容，决定保留还是放弃草稿。结果未知时先按请求编号核实，切勿直接重发。
 4. 预览与保存复核采用同一窗口语言，不调用模型，不改变权限。换语言后请重新预览。源文件版本与语言无关，实际合成的字节数和 SHA-256 可能不同。下次调用按当轮语言、实际目录、职责、模型和冻结模板重新读取。规则会随模型调用投递，项目内文件可能被共享，请勿填写凭据。
 
-Core 只处理指定层 `agents/index.json` 的 `model` 映射和受控别名下的 `AGENTS.md`。模型键不用作路径。没有映射或多个目标共用别名时，为本模型创建独立正文，确认正文可用后才发布新映射。其他目标的映射和正文保留。拒绝目录穿越、链接和配置根与项目规则根重叠。预览只返回合成摘要，读取仅返回目标层正文，正文不进诊断日志或外观偏好。
+Core 只处理指定层 `agents/index.json` 的 `model` 映射和受控别名目录下的规则文件。模型键不用作路径。没有映射或多个目标共用别名时，为本模型创建独立正文，确认正文可用后才发布新映射。其他目标的映射和正文保留。拒绝目录穿越、链接和配置根与项目规则根重叠。预览只返回合成摘要，读取仅返回目标层正文，正文不进诊断日志或外观偏好。
 
 [编辑器](../../desktop/ui/src/model-prompts.ts) · [本机接口](architecture.md#模型提示词接口) · [目标与模板校验](../../internal/core/model_rules.go) · [分离与保存](../../internal/providerconfig/agents_model.go)
 
@@ -63,7 +63,7 @@ Read the changed files and report concrete defects.
 
 系统前缀按 ID 升序列出能放下的完整 ID 和描述。已知窗口时，用扣除输出、留白和工具定义后的初始输入预算，取八分之一，向下取整并限制在 0 至 1024 tokens。未知窗口时使用 1024 tokens。额度包含标题、分隔符和省略提示，在本轮固定。装不下全部技能时，保留能与省略提示一起放下的最长连续前缀。额度很小时可能只显示省略提示，或省去整个目录。额度仅作用于系统前缀。下列入口均基于完整已发现目录，其中工具返回另受工具输出上限约束。
 
-发现阶段限制 frontmatter 总读取量为 1 MiB，技能 ID、名称和描述经过现有文本扫描。无效 UTF-8、隐藏控制字符或超出扫描预算的文本会被拒绝，可疑指令词只产生诊断。正文仍在明确加载时读取。
+发现阶段限制 frontmatter 总读取量为 1 MiB，技能 ID、名称和描述经过现有文本扫描。[文本扫描](../../internal/injectscan/scan.go)保留多语言连接符、表情组合和变体选择符。无效 UTF-8、禁止的控制字符（含 U+202A–U+202E、U+2066–U+2069）或超出扫描预算的文本会被拒绝，可疑指令词只产生诊断。正文仍在明确加载时读取。
 
 | 入口 | 用法 |
 | --- | --- |

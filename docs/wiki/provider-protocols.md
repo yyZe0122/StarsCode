@@ -11,7 +11,7 @@
 | [anthropic-messages](../../internal/providers/anthropic/provider.go) | `/v1/messages` | x-api-key | SSE 内容块和思考增量，终态确认工具调用 |
 | [gemini-generate-content](../../internal/providers/gemini/provider.go) | `/v1beta/models/{model}:generateContent` | x-goog-api-key | streamGenerateContent SSE 文本和思考增量 |
 
-四者均支持文本消息和工具调用转换。默认响应头等待上限 60 秒、请求总时限 10 分钟，调用方可设更短期限。非流式响应上限 4 MiB。统一事件为 delta、thinking_delta、tool_call、complete，由 Engine 转成前端事件。用量包含输入、输出、总 token 及服务返回的缓存读写量。见[前端事件](usage.md)。
+四者均支持文本消息和工具调用转换。默认响应头等待上限 180 秒、请求总时限 20 分钟，调用方可设更短期限。非流式响应上限 4 MiB，流式响应统一采用 16 MiB SSE 上限。统一事件为 delta、thinking_delta、tool_call、complete，由 Engine 转成前端事件。用量包含输入、输出、总 token 及服务返回的缓存读写量。见[前端事件](usage.md)。
 
 protocol 推荐使用上表规范名，与 JSON Schema 一致。运行时 protocol / type 也接受以下别名，不区分大小写；都省略时默认 Chat，同时填写必须等价：
 
@@ -38,17 +38,17 @@ protocol 推荐使用上表规范名，与 JSON Schema 一致。运行时 protoc
 | Claude Code | 16 × 5 MiB | 20 MiB | `stream-json` 用户消息中的 Base64 图片块，计入行尾 |
 | ACP | 64 × 10 MiB | 32 MiB | `session/prompt` 图片块，须在握手中声明 `promptCapabilities.image` |
 
-**识图**。四种 Native 协议均须显式启用 `imageInput`。Core 核对 MIME 和文件头魔数，不解码像素。程序后端只获得本轮授权的图片，ACP 的[桌面选图上限](installation.md#发送图片)还取决于检查结果。Antigravity Headless 只收文字。服务拒图时不会去图重试。[图片校验](../../pkg/providerapi/media.go) · [协议上限](../../internal/providerconfig/media.go) · [图片编码](../../internal/providers/internal/providerhttp/image.go)
+**识图**。四种 Native 协议均须显式启用 `imageInput`。Core 核对 MIME 和文件头魔数，不解码像素。程序后端只获得本轮授权的图片，ACP 的[桌面选图上限](installation.md#发送图片)还取决于检查结果。Antigravity Headless 只收文字。Native 续轮可用 `skip_history_media=true` 跳过历史媒体。本轮无新附件且旧媒体未通过能力或容量预检时，Core 可在发请求前仅用文字重新预检。不会丢弃本轮新附件，也不会在服务拒图后去图重试。[续轮预检](../../internal/core/media_turn.go) · [图片校验](../../pkg/providerapi/media.go) · [协议上限](../../internal/providerconfig/media.go) · [图片编码](../../internal/providers/internal/providerhttp/image.go)
 
-**绘图请求**。普通对话保留聊天协议和工具循环。主模型可按需调用 [`generate_image`](tools.md#按需绘图)。Core 最多发起一次独立绘图请求，只发送绘图指令以及通过 `use_attachment=true` 明确选用的本轮用户图（本轮须恰有一张），不自动携带整段历史、规则包或工具记录。绘图服务可能另行计费。专用 `models.image` 优先，只有未设置时才允许符合相同条件的会话模型自绘。专用目标不可用或请求失败均不会换模型。工作流单独由行星的图片输出端口触发。
+**绘图请求**。普通对话保留聊天协议和工具循环。主模型可按需调用 [`generate_image`](tools.md#按需绘图)。Core 最多发起一次独立绘图请求，只发送绘图指令以及通过 `use_attachment=true` 明确选用的本轮用户图（本轮须恰有一张），不自动携带整段历史、规则包或工具记录。绘图服务可能另行计费。专用 `models.image` 优先，只有未设置时才允许符合相同条件的会话模型自绘。调用前才校验专用目标，缺少该目标的密钥不阻止普通文字续聊。专用目标不可用或请求失败均不会换模型。工作流单独由行星的图片输出端口触发。
 
 绘图目标必须是启用 `imageOutput` 的 Native `openai-responses` 模型。独立绘图请求使用 `store=false`，只提供 `image_generation` 工具并强制选用它，指定 `action=generate` 和 `output_format=webp`。`Stream` 和 `Complete` 均只发一次非流式请求。顶层状态须为 `completed`，且恰有一个 `completed` 的 `image_generation_call`。严格解码 `result` 并核对格式及 WebP 魔数，成图仍限 512 KiB。拒绝、截断、部分图或多图均不发布。适配器返回随附文字和用量，普通绘图工具只反馈状态，图片单独交给 Core，绘图响应不写入 `Replay`。普通 Responses 调用和原生压缩会拒绝意外的图像块。[绘图响应](../../internal/providers/openairesponses/generation.go) · [输出校验](../../internal/providers/openairesponses/image.go)
 
-**视频理解。** 桌面端可[上传视频并追问](installation.md#发送短视频与追问)。单个 MP4 或 WebM 最多 8 MiB、60 秒，须通过[容器检查](database.md#媒体副本)。不转码、不本地抽帧、不调用 Files API，也不生成视频。续轮即使只输入文字也会回放当前绑定下的用户视频。Gemini 含视频请求的**完整 UTF-8 JSON 最多 12 MiB**，包括全部历史视频的 Base64、转义文本、系统提示、工具和 Schema。编码前按空数据请求体加各视频 `4 × ceil(bytes / 3)` 预估，发送前复核实际长度，超限不发请求。收到媒体块或视频载荷回显时，在发出该帧增量或保存回放前拒绝。[视频编码与校验](../../internal/providers/gemini/video.go)
+**视频理解。** 桌面端可[上传视频并追问](installation.md#发送短视频与追问)。单个 MP4 或 WebM 最多 8 MiB、60 秒，须通过[容器检查](database.md#媒体副本)。不转码、不本地抽帧、不调用 Files API，也不生成视频。续轮默认回放当前绑定下的用户视频。若请求跳过历史媒体，或纯文字追问的客户端未协商视频能力，则省略历史媒体。Gemini 含视频请求的**完整 UTF-8 JSON 最多 12 MiB**，包括全部历史视频的 Base64、转义文本、系统提示、工具和 Schema。编码前按空数据请求体加各视频 `4 × ceil(bytes / 3)` 预估，发送前复核实际长度，超限不发请求。收到媒体块或视频载荷回显时，在发出该帧增量或保存回放前拒绝。[视频编码与校验](../../internal/providers/gemini/video.go)
 
 ## 认证与装配
 
-构建[配置快照](../../internal/providerconfig/snapshot.go)时一次解析 provider 的密钥和请求头，并记录解析错误。[工厂](../../internal/providers/factory.go)把已解析的 `APIKey` 和 headers 直接交给适配器。同一轮内不再读取 env 或密钥文件，首次使用其他模型也沿用该轮快照。后续轮次重新核对配置和凭据引用，仅轮换密钥时使用新值，进程环境变量优先。Core 在向后端发送历史前核验[连接身份](database.md#轮次绑定与规则记录)。缺少未使用的默认 HTTP 模型凭据时，可明确选择其他可用模型。所选模型和已启用功能的角色依赖仍须通过本地配置解析。
+构建[配置快照](../../internal/providerconfig/snapshot.go)时一次解析 provider 的密钥和请求头，并记录解析错误。[工厂](../../internal/providers/factory.go)把已解析的 `APIKey` 和 headers 直接交给适配器。同一轮内不再读取 env 或密钥文件，首次使用其他模型也沿用该轮快照。后续轮次重新核对配置和凭据引用，仅轮换密钥时使用新值，进程环境变量优先。Core 在向后端发送历史前核验[连接身份](database.md#轮次绑定与规则记录)。缺少未使用的默认 HTTP 模型凭据时，可明确选择其他可用模型。所选模型仍须通过本地配置解析。摘要和绘图等辅助目标在使用相应功能时核验。
 
 Engine 启动时创建主模型适配器，其余按需创建并复用。`starscode config validate` 不创建适配器、不请求服务，因此不能确认远端认证、模型能力或服务兼容性。
 
@@ -62,7 +62,7 @@ Engine 启动时创建主模型适配器，其余按需创建并复用。`starsc
 
 ### 保存前查询预置模型
 
-首次设置或新建实例时，选定下表中的预置并提供密钥后，点“获取账号模型”，桌面端才通过持久 Core 的 IPC 1.7 可选能力 `preset_models_discover` 查询一次账号模型列表。查询无需已有配置或主模型。自定义地址不走这条命令。已保存的实例仍用 `provider_models_discover`，有管理权限时须带上保存版本。
+首次设置或新建实例时，选定下表中的预置并提供密钥后，点“获取账号模型”，桌面端才通过持久 Core 的 IPC 2.0 `inspection` 组调用 `preset_models_discover`，查询一次账号模型列表。查询无需已有配置或主模型。自定义地址不走这条命令。已保存的实例仍用 `provider_models_discover`，协商 `profiles` 组时须带上保存版本。
 
 | `preset_id` | 保存时的 `protocol` | 固定的 `options.baseURL` |
 | --- | --- | --- |
@@ -72,7 +72,7 @@ Engine 启动时创建主模型适配器，其余按需创建并复用。`starsc
 | `gemini` | `gemini-generate-content` | `https://generativelanguage.googleapis.com` |
 | `deepseek` | `openai-chat` | `https://api.deepseek.com/v1` |
 
-命令只接受 `preset_id`、本次输入的非空单行 `api_key`，以及可选整数 `timeout_ms`（1–10000，默认 5000）。密钥不得含首尾空白或控制字符。Core 按[固定预置](../../internal/providerconfig/inspection.go)构造 GET，不接受地址、请求头、变量名或文件引用。所有分页共用截止时间，可单独取消。密钥只用于本次查询，诊断只记录结果码和可用的候选数量。发现不发起推理、不保存密钥或列表，也不改配置。明确保存时另行绑定[本地凭据](configuration.md#桌面凭据)。
+命令只接受 `preset_id`、本次输入的非空单行 `api_key`，以及可选整数 `timeout_ms`（1–30000，默认 10000）。密钥不得含首尾空白或控制字符。Core 按[固定预置](../../internal/providerconfig/inspection.go)构造 GET，不接受地址、请求头、变量名或文件引用。所有分页共用截止时间，可单独取消。密钥只用于本次查询，诊断只记录结果码和可用的候选数量。发现不发起推理、不保存密钥或列表，也不改配置。明确保存时另行绑定[本地凭据](configuration.md#桌面凭据)。
 
 成功回执的 `preset_models_discover` 对象含 `preset_id`、UTC 时间 `checked_at`、`state`、`ids` 和可选的固定原因码 `reason`。两种发现命令共用下述列表路径、分页限制和结果状态。
 
@@ -82,6 +82,7 @@ Engine 启动时创建主模型适配器，其余按需创建并复用。`starsc
 
 - HTTP 实例在本地校验已保存的地址、请求头及凭据引用。`executable` 为 `unsupported`，未联网时 `network` 和 `auth` 为 `unknown`。凭据引用无法解析时，`config` 为 `failed`，原因是 `credential_unavailable`，不发送请求。
 - `provider_probe` 对本机程序只检查声明和程序位置。即使指定 `scope=remote`，网络和认证仍为 `unsupported`，不启动程序或验证登录。程序位置检查不判断[官方 CLI 版本](configuration.md#官方-cli-版本检查)。另行点[“检查程序”](configuration.md#通用-acp-程序)会启动通用 ACP 实例。 `acp_inspect` 以协议版本 1 握手，优先使用已声明的 `session/options`，否则创建空会话，并在支持时调用 `session/close`。检查不发提示词、不注册宿主任务，也不会代为登录。[检查报告](architecture.md#实例检查与元数据刷新)
+- `official_models_discover` 只向已通过[来源和版本检查](configuration.md#官方-cli-版本检查)的选中程序查询模型。Windows 支持已知 SHA-256 或官方签名加最低版本校验。程序校验失败时，`failure.source` 为 `agentenv`，不会发出模型请求。登录、权限、进程退出和协议错误保留驱动返回的分类，配额查询也保留这些信息。
 - 版本对照、[只读账户和安装更新](configuration.md#官方-cli-版本检查)各走独立命令。账户查询按实例与修订读取 Codex 或 Claude Code 的脱敏摘要。更新按共享安装聚合，确认仅引用预览计划。以上操作都不接受任意 HTTP 地址或临时程序参数。`usage_access` 本身不会访问服务。
 
 对 HTTP 实例，`scope=remote` 只读取模型列表首页，`provider_models_discover` 则按协议读取候选。两者都只用 GET 查询列表，不调用推理接口。请求沿用该实例的 `baseURL`、认证和合法覆盖头，保留基路径，末段已有对应的 `v1` 或 `v1beta` 时只拼一次。基址不得含用户信息、查询串或片段。禁止覆盖请求目标或方法，也禁止代理认证头。忽略 `completionPath`，不跟随重定向、`Link` 或响应中的下一页 URL。
@@ -96,7 +97,7 @@ Engine 启动时创建主模型适配器，其余按需创建并复用。`starsc
 
 401 表示认证失败（`failed`，`auth_required`）。匿名或兼容网关查询成功，或收到 403、429、5xx 时，认证仍为 `unknown`。404、405、501 的 `auth.reason` 为 `unsupported`。发现命令也用固定码报告错误，如 `forbidden`、`rate_limited`、`remote_unavailable` 和 `redirect_blocked`。
 
-每页解压后最多 512 KiB，一次发现最多读取 8 页，返回最多 512 个唯一 ID。过滤空值、含空白或控制字符的 ID、URL、超过 256 字节的 ID 和凭据回显。保留大小写和 `vendor/model` 等层级，按原值去重排序。缺少必需游标、游标循环或待发送的游标含凭据时返回 `response_invalid`，单页超限返回 `response_too_large`，失败不返回部分列表。
+每页解压后最多 1 MiB，一次发现最多读取 16 页，返回最多 1024 个唯一 ID。过滤空值、含空白或控制字符的 ID、URL、超过 256 字节的 ID 和凭据回显。保留大小写和 `vendor/model` 等层级，按原值去重排序。缺少必需游标、游标循环或待发送的游标含凭据时返回 `response_invalid`，单页超限返回 `response_too_large`，失败不返回部分列表。
 
 完整结果为 `complete`，合法空表返回 `ids=[]`。受页数或数量限制未取完时为 `truncated`。若选择官方 Agent 实例，或列表接口返回 404、405、501，结果为 `unsupported`。发现结果仅供选择，列出某个 ID 无法证明模型可用或支持特定推理能力。[候选过滤与分页](../../internal/providers/discovery.go) · [桌面选择与保存](configuration.md#检查实例与发现模型) · [通过 IPC 保存模型](configuration.md#http-provider)
 
@@ -114,7 +115,7 @@ headers 覆盖同名默认头。Anthropic 默认版本头为 `2023-06-01`，可�
 | maxTokens | max_tokens | max_output_tokens | max_tokens | generationConfig.maxOutputTokens |
 | reasoningEffort | reasoning_effort | reasoning.effort | 不支持 | 不支持 |
 
-配置的 maxTokens 是调用方输出请求的上限，取两者较小值。配置未指定输出上限时，Engine 取目录输出上限、16384、窗口四分之一的最小值；未知输出上限采用 4096 再受窗口约束。
+配置的 maxTokens 是调用方输出请求的上限，取两者较小值。配置未指定输出上限时，Engine 取目录输出上限、32768、窗口四分之一的最小值；未知输出上限采用 4096 再受窗口约束。
 
 Chat 的 responseFormat 在内部请求带 ResponseSchema 时生效。auto 先用 json_schema，遇到对应不支持错误再回退 json_object。当前主循环和压缩使用普通回复，CLI `--json` 只控制事件封装。
 

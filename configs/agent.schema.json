@@ -4,6 +4,11 @@
   "type": "object",
   "additionalProperties": false,
   "$defs": {
+    "permissionRules": {
+      "type": "array",
+      "items": {"type": "string", "minLength": 1, "pattern": "\\S"},
+      "default": []
+    },
     "supportedEfforts": {
       "description": "Explicit choices per exact configured model key, independent of the preferred effort. Replacing this object with {} clears the choices.",
       "type": "object",
@@ -197,7 +202,7 @@
         },
         "permission_mode": {
           "enum": ["full", "approval"],
-          "description": "Official products default to full access, which may run commands and write outside the workspace as the current OS user. Official policies still apply. In approval mode the program decides when to ask. Antigravity CLI denies actions requiring live approval. Omit this field for local-command."
+          "description": "Official connections default to full access. Regular turns can run commands and write outside the workspace as the current OS user. Set approval to let the program request confirmation. Antigravity CLI denies actions requiring live approval. Omit this field for local-command."
         },
         "model_ids": {
           "description": "Use raw model IDs without the instance prefix, keeping any slashes in the model name. For local-command, omitting the list adds @default, which uses the program's own model without sending a model ID. An explicit [] clears the list. Other IDs can still be entered manually.",
@@ -397,19 +402,19 @@
           "minimum": 0,
           "maximum": 256,
           "default": 0,
-          "description": "Zero disables the step limit. For Native, a positive value limits logical model requests per submission, shared with child tasks and automatic compaction. Codex requires zero."
+          "description": "Native only. A positive value limits logical model requests per submission, including Native child tasks and automatic compaction. Zero disables the step limit. Official agents and ACP programs ignore this setting and still observe time limits."
         },
         "max_duration": {
           "type": "string",
-          "default": "30m",
+          "default": "60m",
           "description": "Go duration (for example 1.5s or 1m30s), inclusive range 1s to 24h. Time waiting for ask_user is excluded."
         },
         "repeat_limit": {
           "type": "integer",
           "minimum": 2,
           "maximum": 8,
-          "default": 3,
-          "description": "Stop after this many identical tool batches or repetitions of an alternating pair."
+          "default": 5,
+          "description": "Stop a Native turn after this many identical tool batches or repetitions of an alternating pair. Successful read-only polls are excluded. Failed reads still count."
         },
         "commands": {
           "type": "object",
@@ -482,15 +487,15 @@
               "type": "integer",
               "minimum": 1,
               "maximum": 16,
-              "default": 2,
+              "default": 4,
               "description": "Execution slots shared by all workspaces and task trees in one Core generation."
             },
             "max_depth": {
               "type": "integer",
               "minimum": 0,
               "maximum": 8,
-              "default": 1,
-              "description": "Maximum task depth, fixed for each tree. At 1 only the root can delegate. Use 0 to disable delegation or 2–8 to allow nested tasks within granted permissions."
+              "default": 2,
+              "description": "Maximum task depth, fixed for each tree. The root is at depth 0. The default allows children to delegate one more level within granted permissions. Set 1 for root-only delegation or 0 to disable it."
             },
             "max_tree_nodes": {
               "type": "integer",
@@ -503,6 +508,16 @@
         }
       }
     },
+    "permissions": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Tool or Tool(pattern) rules in deny, ask, allow order. For example read(.env), shell(git status) or mcp(server:tool). Regular turns default to Full. Explicit rules, read-only mode, profile and parent limits still apply. Drivers must support the configured restrictions.",
+      "properties": {
+        "deny": {"$ref": "#/$defs/permissionRules"},
+        "ask": {"$ref": "#/$defs/permissionRules"},
+        "allow": {"$ref": "#/$defs/permissionRules"}
+      }
+    },
     "mcp": {
       "type": "object",
       "additionalProperties": false,
@@ -510,14 +525,37 @@
         "enabled": {
           "type": "boolean",
           "default": true,
-          "description": "Enable MCP service validation, credential resolution and tools. Connections are opened only when invoked in agent mode."
+          "description": "Enable MCP tools. Connections open on use in agent mode or on explicit probe. Unresolved server credentials affect that server only."
         },
         "servers": {
           "type": "object",
+          "propertyNames": { "pattern": "^[a-zA-Z0-9_-]+$" },
           "additionalProperties": {
             "type": "object",
             "additionalProperties": false,
             "properties": {
+              "enabled": {
+                "type": "boolean",
+                "default": true,
+                "description": "Disabled servers do not resolve credentials, register tools or connect."
+              },
+              "initialization_timeout_ms": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 600000,
+                "default": 30000,
+                "description": "Per-server timeout in milliseconds for startup and the initial handshake, also used for an explicit probe. An earlier caller deadline still applies."
+              },
+              "allow_tools": {
+                "type": "array",
+                "items": { "type": "string", "minLength": 1 },
+                "description": "Case-sensitive Go path.Match globs on tool names. Omitted or empty allows all unless denied."
+              },
+              "deny_tools": {
+                "type": "array",
+                "items": { "type": "string", "minLength": 1 },
+                "description": "Case-sensitive Go path.Match globs. Deny wins over allow for listing and calling."
+              },
               "type": {
                 "enum": [
                   "stdio",

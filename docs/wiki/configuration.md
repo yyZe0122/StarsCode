@@ -10,14 +10,14 @@
 - 用 `starscode config validate` 补齐缺失的配置模板。TUI 和轮次 CLI 拉起持久 Core 或建立临时 Core 时只读检查已有配置。[Windows 桌面端](installation.md#配置与启动)可创建缺失的配置目录，两份 JSON 都不存在时也可启动持久 Core。启动本身不补模板，发送任务前仍需可用的配置。[首次启动](installation.md#首次启动)
 - provider 的 `apiKey` / `headers`、MCP 的 `env` / `headers`、当前搜索后端的 `searxng_url` / `tavily_key` 支持整个值为 `{env:NAME}` 或 `{file:path}`。相对文件基于配置目录，不支持嵌入字符串，认证头的引用值应包含完整 `Bearer ...`。读取凭据文件失败时，诊断只说明文件不存在、权限不足等原因，省略文件路径。
 - 进入 Core TUI 时只需已有可读配置文件或能连接已运行的 Core，即使主模型缺密钥也可查看根树。通过 `Ctrl+L` 或 `/model` 暂存选择时，缺凭据的可选 Native 模型仍可暂存合法引用。
-- 全局默认 HTTP 模型引用的密钥缺失时，明确选用其他可用模型仍可发起对话。角色或工作流已指定其他模型时也遵循此规则。切换不改全局默认。选择缺少凭据的模型或恢复继承后实际用到它时，Core 仍会拒绝请求。全局配置、模型声明以及已启用功能和用途槽的依赖仍须通过校验。
+- 全局默认 HTTP 模型引用的密钥缺失时，明确选用其他可用模型仍可发起对话。角色或工作流已指定其他模型时也遵循此规则。切换不改全局默认。选择缺少凭据的模型或恢复继承后实际用到它时，Core 仍会拒绝请求。全局配置和模型声明须符合格式。未使用的 MCP 服务缺少凭据、压缩或绘图目标不可用时，仍可发起普通文字对话。
 - Core 在每轮开始或交接预览时核对活动 JSON、`env` 和凭据引用。新对话、角色首轮和工作流启动采用当时已保存的配置。运行中的轮次及其子任务、压缩、网页和媒体调用共用该轮的快照。配置错误或所选模型不可用时会报错，不回退到之前的配置。禁用的 web / MCP 不解析专用密钥引用，未知 JSON 字段会报错。适配器按模型引用惰性创建。已启用的技能在每次运行开始发现，正文按需读取。[Core 生命周期](architecture.md#core-生命周期) · [文件技能](skills.md#文件技能)
 
 TUI 可先连接已有 Core。模型选择器和 Native 补全从同一配置目录只读加载本地候选，读取失败时仍可手输模型，并通过已有 Core 查看轮次、发送消息及应答已协商的待项。轮次配置由 Core 校验。[TUI 使用说明](usage.md#tui-操作)
 
 桌面端[选择下一轮模型](installation.md#选择下一轮模型)时，通过 `config_catalog(view=running)` 查询本机 Core。目录列出新会话的候选。当前版本尚未加载时显示“新会话预览”，加载后显示“新会话已加载”。刷新目录只读取本机数据。已有会话按原绑定续聊，选择器不探测账号。选择模型需要 `turn_selection`，只改当前草稿，不会改写主模型或凭据。目录不可用时仍可手填后端和完整模型引用。
 
-全局 `<config>` 和项目 `<workspace>/.starscode` 各可放置默认 `AGENTS.md`，并用各自的 `agents/index.json` 配置 Provider 实例、完整模型引用和任务角色的规则。规则在每次根轮或子任务调用时读取。[运行规则](skills.md#运行规则) · [规则索引 Schema](../../configs/agents-index.schema.json)
+全局 `<config>` 和项目 `<workspace>/.starscode` 各可放置默认规则文件（文件名 `AGENTS`，扩展名 `.md`），并用各自的 `agents/index.json` 配置 Provider 实例、完整模型引用和任务角色的规则。规则在每次根轮或子任务调用时读取。[运行规则](skills.md#运行规则) · [规则索引 Schema](../../configs/agents-index.schema.json)
 
 `starscode config validate` 始终校验全局主模型和已启用功能依赖。即使能用其他模型发起对话，主模型缺少所需密钥时，校验仍会失败。其他不可用模型的原因写入 stderr。此命令只检查本地配置，不验证远端认证或模型能力，也不逐个创建适配器。JSON 结构错误、未知字段、非法任务角色名或模型用途槽引用格式错误仍会拒绝加载。
 
@@ -29,13 +29,15 @@ TUI 可先连接已有 Core。模型选择器和 Native 补全从同一配置目
 
 ### 桌面设置
 
-“设置”占满窗口，左边选分类，右边编辑。点左上角返回对话，或按 `Esc` 逐级返回。也可用[命令面板](installation.md#命令面板)直达分类。用方向键在分类间移动，按 `Enter` 进入。请从[工作台左栏](installation.md#切换工作台)单独进入“恒星与行星 → 角色管理”或“群星 → 模板管理”。还可在这里预览[模型提示词](skills.md#模型提示词)，查看工具权限和[诊断日志](installation.md#查看诊断日志)。断开 Core 后仍可调整外观或查看“关于”。
+“设置”占满窗口，左边选分类，右边编辑。窄窗保留分类文字，极窄时可横向滚动导航。点[“已归档会话”](installation.md#改名与删除会话)可按项目恢复或手动永久删除会话，归档没有到期日。点左上角返回对话，或按 `Esc` 逐级返回。也可用[命令面板](installation.md#命令面板)直达分类。用方向键在分类间移动，按 `Enter` 进入。请从[工作台左栏](installation.md#切换工作台)进入“群星 → 星球角色”或“群星 → 星链工作流”。还可在这里预览[模型提示词](skills.md#模型提示词)，查看工具权限和[诊断日志](installation.md#查看诊断日志)。断开 Core 后仍可调整外观或查看“关于”。
 
 **智能体提供方。** 左侧按官方 Agent、直连 API 和其他 ACP 分组，可用开关启停实例。搜索名称、实例 ID、后端或模型，点实例查看状态与更新、基本设置、运行环境与认证、模型与能力。窄窗中点“返回”回到目录。点带加号的产品入口或“添加提供方”创建新实例。
 
 进入此页时，窗口按权限对已启用的官方实例检查本机版本、上游版本和脱敏账户，可能启动官方程序和联网。结果按连接、保存版本和实例在内存中缓存 5 分钟。点 `↻` 可强制刷新。关闭设置、停用实例或更改配置会使相关结果失效，没有后台轮询。通用 ACP 的检查仍需手动发起。
 
-**自动保存。** 已有实例、模型、用途绑定和[模型提示词](skills.md#模型提示词)的有效修改按顺序写入。开关和选项即时提交，文本停顿约 450 毫秒或移开焦点后提交。切页时会先处理排队的更改。留意“保存中…”与“已保存”。已知写入失败时按提示核对回读的值，遇到版本冲突或未知回执先核实，避免重复提交。新建、凭据写入、清空提示词、删除和 CLI 更新请按提示确认。
+**自动保存。** 已有实例、模型、用途绑定和[模型提示词](skills.md#模型提示词)的有效修改按顺序写入。开关和选项即时提交，文本停顿约 450 毫秒或移开焦点后提交。切页时会先处理排队的更改。留意“保存中…”与“已保存”。草稿阻止下一步时，按提示点“保存并继续”。已知写入失败时按提示核对回读的值，遇到版本冲突或未知回执先核实，避免重复提交。新建、凭据写入、清空提示词、删除和 CLI 更新请按提示确认。
+
+在“模型提示词”中选好作用范围，从“选择已配置模型”选中条目即读取该层正文。手填完整引用时，按 `Enter` 或点“读取”。有未保存的编辑时，按提示确认放弃后会继续原来的切页或返回操作。
 
 每个 `provider` 实例都支持以下字段。省略未编辑的字段会保留原值，布尔值可显式保存为 `false`。同一产品可添加多个实例，模型引用始终使用实例 ID。
 
@@ -45,7 +47,7 @@ TUI 可先连接已有 Core。模型选择器和 Native 补全从同一配置目
 | `enabled` | `true` | 设为 `false` 后仍可在目录编辑。已运行的轮次继续，新执行、续接和候选准入被阻止。原绑定保留，可在“模型用途分配”另选目标 |
 | `usage_access` | `true` | 允许已启用实例按需查询官方配额。关闭后不影响模型与角色用量统计，开关本身不会查询配额 |
 
-**按实例授权配额查询（v2.2 开发版）。** 新实例和配置中省略 `usage_access` 的实例默认允许读取。可在“智能体提供方”逐个关闭“用量访问”。显式设置的 `false` 会保留。打开[官方配额页或会话状态卡](installation.md#用量与配额)、重新读取实例或手动刷新时，Core 可启动对应的本机程序并联网。关闭授权或停用实例的更改保存后，Core 立即清除该实例的内存配额缓存、拒绝后续查询，手动刷新也不例外。用量访问不授予登录、更新程序或修改凭据的权限。
+**按实例授权配额查询（v2.2 开发版）。** 新实例和配置中省略 `usage_access` 的实例默认允许读取。可在“智能体提供方”逐个关闭“用量访问”。显式设置的 `false` 会保留。[会话概览](installation.md#项目与会话状态)在每次连接首次同步到当前获准实例时自动尝试读取一次。此时和打开[官方配额页](installation.md#用量与配额)、重新读取实例或手动刷新时，Core 都可能启动对应的本机程序并联网，不在后台轮询。关闭授权或停用实例的更改保存后，Core 立即清除该实例的内存配额缓存、拒绝后续查询，手动刷新也不例外。用量访问不授予登录、更新程序或修改凭据的权限。
 
 Codex 读取官方限额窗口，Antigravity 读取分组配额。其他实例可返回“不支持”。实例 ID、保存版本、安装和可核实的账号身份共同限定内存缓存。账号身份无法核实时，每次单独查询。官方配额与模型目录中的上下文上限、速率限制相互独立。[查询边界](architecture.md#官方配额查询)
 
@@ -61,7 +63,7 @@ Codex 读取官方限额窗口，Antigravity 读取分组配额。其他实例�
 
 窗口凭保存回执重读原目录，核对完整引用和当前用途后回填原字段。原草稿和附件保留，外层模板、提示词和对话仍需另行保存或发送。取消、冲突、结果未知或来源已变时不回填。若提示已保存但无法核实，请在“智能体提供方”核对后重选。取消选用不会撤销已保存的配置。[创建与回填](../../desktop/ui/src/model-choice.ts)
 
-**返回与关闭。** 普通添加、编辑模型时点“返回”，从选择器创建时点“取消选用”，首次设置点“稍后配置”。遇到未提交的草稿，按提示选择如何处理。在模型选择器查看强度时，“返回”只退回模型列表。
+**返回与关闭。** 普通添加、编辑模型时点“返回”，从选择器创建时点“取消选用”，首次设置点“稍后配置”。在首次设置或添加提供方时，仅选择接入方式可直接返回。修改表单或输入密钥后，按提示处理未提交的草稿。在模型选择器查看强度时，“返回”只退回模型列表。
 
 离开模型设置时会清空密码框。关闭或换页不会撤销已写入的配置或凭据。保存中或“待核实”时，关闭设置也会保留本窗口的核实状态。回到设置后，请保留原请求 ID，按提示点“核实配置”或[“核实凭据目标”](#桌面凭据)，不要重复提交。
 
@@ -71,8 +73,9 @@ Codex 读取官方限额窗口，Antigravity 读取分组配额。其他实例�
 | 复用官方连接 | 点实例名称，勾选要保留的条目、程序返回的模型或离线建议，也可手填一个原始 ID，如 `kimi-code/kimi-for-coding`。取消勾选可移出条目，全部取消可清空。更改自动保存，请核对“连接权限”。 |
 | 编辑实例 | 点实例名称，或输入已有实例 ID 点“打开或新建”。HTTP 直连可调整协议、基址和凭据引用。官方连接再点“可执行文件路径”旁的路径或“默认路径 ›”（提示为“编辑运行环境和认证”），可调整登录方式、程序位置或连接权限。用“选择程序…”选本机 `.exe`，或手填允许的程序路径。核对自动保存状态。 |
 | 新建或编辑 HTTP 模型 | 从实例的候选中选择，也可点已保存的模型或输入 `实例 ID/模型键`，如 `router/vendor/model`。核对显示名、API 模型 ID、响应格式、媒体能力与[推理强度](#推理强度与可选档位)。温度、限额可选常用值或自填。按需展开“同时调整用途绑定”。新建时点“保存模型”，编辑已有条目会自动保存。 |
-| 调整用途 | 点设置里的“模型用途分配”，选默认主模型。也可点目录项旁的“设为默认”进入绑定表单。展开“高级用途绑定”，按[用途限制](#模型角色)选择子任务、上下文压缩、网页任务和专用绘图模型。后四项可选“未指定”，透传模型可按提示填完整引用。选择后自动保存。 |
-| 删除实例或 HTTP 模型 | 打开条目。点“删除实例…”或“删除模型…”。逐项核对原绑定，包括未启用的用途。候选排除待删项及指向同一项的别名。主模型须改绑，其他用途可改绑或清空。核对后勾选确认，点“确认删除实例”或“确认删除模型”，绑定变更和删除一起保存。 |
+| 设置主模型 | 在提供方目录点模型旁的“设为主模型”，保存成功后留在原目录。需要查看其他用途时，点回执中的“查看绑定”。若出现版本冲突或绑定错误，请在“模型用途分配”核实。 |
+| 调整用途 | 点设置里的“模型用途分配”，选默认主模型。展开“高级用途绑定”，按[用途限制](#模型角色)选择子任务、上下文压缩、网页任务和专用绘图模型。后四项可选“未指定”，透传模型可按提示填完整引用。选择后自动保存。 |
+| 删除实例或 HTTP 模型 | 打开条目，点“删除实例…”或“删除模型…”。在确认页核对目标、删除范围和受影响的绑定，包括未启用的用途。候选排除待删项及指向同一项的别名。主模型须改绑，其他用途可改绑或清空。勾选“我已核对删除目标和绑定变更”，点“确认删除实例”或“确认删除模型”即一并提交删除和绑定变更，不再弹出确认框。 |
 
 展开“程序来源与能力”，可核对所选程序、版本依据、登录与权限，以及当前连接下的续接、交接、审批、媒体和任务能力。通用 ACP 的版本和选项由程序自报。未检查或未报告时，不能据此推断可用。
 
@@ -84,11 +87,11 @@ HTTP 模型表为空时，模型名直接传给服务。首次设置和使用新
 
 手动新建或“保存并选用”遇到版本冲突时，按提示刷新或点“核实配置”，对照保留的表单草稿和最新配置，重新打开后再编辑。密钥输入会清空。若保存结果未知，请保留请求 ID，先点“核实配置”或“核实凭据目标”重读，确认实际写入情况后再决定是否重试。核实不会重发原请求。已有文件损坏时请按诊断修复，能定位的无效字段可直接修改。JSON 格式错误、重复键或 `env` 格式错误请手动修复原文件后点“刷新”。`agent.local.json` 损坏时仍优先于 `agent.json`。
 
-保存模型、连接或凭据后无需重启。已有会话默认保留已提交的后端、实例、模型和会话标识。仅轮换密钥时，下一轮使用新值，非空进程环境值仍优先。凭据缺失时请先补齐。删除连接、更换实际服务地址或模型 ID、改变认证范围都会暂停续聊。恢复原连接或新建会话后再手动发送。在同一本机登录范围内换号时，StarsCode 会按原会话 ID 尝试恢复，是否支持由官方程序决定。缺少[连接身份摘要](database.md#轮次绑定与规则记录)的旧历史只读，须新建会话。
+保存模型、连接或凭据后无需重启。已有会话默认保留已提交的后端、实例、模型和会话标识。仅轮换密钥时，下一轮使用新值，非空进程环境值仍优先。凭据缺失时请先补齐。删除连接、更换实际服务地址或模型 ID、改变认证范围都会暂停续聊。可恢复原连接，或在保留原绑定证据的普通会话中[选择新模型接手文字历史](installation.md#预览与确认交接)。在同一本机登录范围内换号时，StarsCode 会按原会话 ID 尝试恢复，是否支持由官方程序决定。缺少[连接身份摘要](database.md#轮次绑定与规则记录)的旧历史只读，须新建会话。
 
-普通会话以首轮配置允许的工具范围为上限，后续配置只能在该范围内生效。首轮关闭 MCP 或任务派发，后来开启也不会给原会话新增相应权限。普通根仍能在允许范围内手动切换 `plan` 和 `agent`。`explore` 保持只读，角色模板的权限约束继续生效。
+普通会话以首轮配置允许的工具范围为上限，后续配置只能在该范围内生效。首轮关闭 MCP 或任务派发，后来开启也不会给原会话新增相应权限。普通根手动续聊按本轮请求重新计算权限，上一轮选择的只读或受限档位不会锁定后续手动轮次。`explore` 保持只读，角色模板的权限约束继续生效。
 
-**工具权限**显示当前轮次的生效模式和权限。断连或同步期间以“上次核实”为准。点“前往提供方”可调整[官方连接权限](#官方连接权限)。需要限制写文件、Shell、MCP 或子任务时，进入“恒星与行星”编辑模板的权限上限。权限留空时该模板禁止这四类操作。模型提示词无法授权工具。
+**工具权限**显示当前轮次的生效模式和权限。断连或同步期间以“上次核实”为准。点“前往提供方”可调整[官方连接权限](#官方连接权限)。需要限制写文件、Shell、MCP 或子任务时，进入“群星 → 星球角色”编辑模板的权限上限。权限留空时该模板禁止这四类操作。模型提示词无法授权工具。
 
 ### 外观与字体
 
@@ -96,9 +99,11 @@ HTTP 模型表为空时，模型名直接传给服务。首次设置和使用新
 
 打开“设置 → 外观”或按 `Ctrl+K` 选择配色，即时应用并自动保存在本机。默认深色曜石黑（`obsidian`），另有深蓝夜（`midnight`）、暖炭棕（`warm-dark`）、素纸白（`paper`）、暖象牙（`warm-light`）、青岚灰（`mist`）。跟随系统时，深色使用曜石黑，浅色使用素纸白。
 
+“界面密度”默认选“标准”。选“紧凑”可缩小侧栏、对话、工作流和用量卡片的间距。按 `Ctrl+K` 选“切换紧凑显示密度”也可切换。窗口内容区高度不超过 680 px 时，部分区域自动缩小间距，不改动保存的密度偏好。
+
 界面和代码可分别选择字体，基础字号为 14–20 px，行距为 1.4–2.0 倍。预览会即时更新。只用列表中的本机字体，缺少时回到系统默认，不下载字体。
 
-“恢复默认外观”会恢复曜石黑、系统字体、16 px 和 1.7 倍行距。窗口只将上述外观选项写入本机 `starscode.appearance`。本机存储不可用时仅本次打开有效。此偏好不保存提示词、项目路径、草稿、密钥或日志。[外观设置](../../desktop/ui/src/appearance.ts) · [设置导航](../../desktop/ui/src/control-center.ts)
+“恢复默认外观”会恢复曜石黑、标准密度、系统字体、16 px 和 1.7 倍行距。窗口只将上述外观选项写入本机 `starscode.appearance`。本机存储不可用时仅本次打开有效。此偏好不保存提示词、项目路径、草稿、密钥或日志。[外观设置](../../desktop/ui/src/appearance.ts) · [设置导航](../../desktop/ui/src/control-center.ts)
 
 ### 检查实例与发现模型
 
@@ -116,7 +121,7 @@ HTTP 模型表为空时，模型名直接传给服务。首次设置和使用新
 | 联网检查（列表首页） | Core 按已保存的 HTTP 地址和认证设置读取模型列表首页。网络可达并不代表认证通过，兼容服务返回列表时认证仍可能为“未知”。 |
 | 联网发现模型 | Core 从同一 HTTP 服务[按协议读取模型列表](provider-protocols.md#实例探测与模型发现)，最多返回 512 个候选。完整空表、列表截断和接口不支持会分别提示。两种列表查询都不发起推理，列出 ID 也无法确认模型能力。 |
 | [通用 ACP 检查](#通用-acp-程序) | 打开可信项目并核对命令，点“检查程序”才启动已保存的程序。可能联网、创建空会话，不发送任务。 |
-| 官方 CLI 版本 | “检查本机版本”只读安装信息，和 [StarsCode 已验证的版本](#官方-cli-版本检查)对照。提供方页自动检查或点 `↻` 时还会匿名查询 GitHub（Codex、Kimi Code、Antigravity CLI）或 npm（Claude Code）的正式版。查询失败仍可查看本机结果，无法比较时不判断是否有更新。不会启动程序、登录、下载安装包或升级。 |
+| 官方 CLI 版本 | “检查本机版本”[核对程序来源和版本](#官方-cli-版本检查)。Windows 上可能在临时环境中运行已验签程序的 `--version`。提供方页自动检查或点 `↻` 时还会匿名查询 GitHub（Codex、Kimi Code、Antigravity CLI）或 npm（Claude Code）的正式版。查询失败仍可查看本机结果，无法比较时不判断是否有更新。不会代为登录、下载安装包或升级。 |
 | 公共模型限额 | 点“联网刷新公共限额”，Core 匿名读取 `models.dev/models.json`，不发送实例凭据。“已更新”表示已写入[上下文和输出上限缓存](#模型元数据)。“未改变”会说明目录过小或写入失败。刷新不改变配置版本。构建快照时读取当时的缓存。若仅刷新缓存，已有快照须重启 Core 才能采用新限额。 |
 
 **保存候选模型**时，在可编辑的 HTTP 实例下点“选择或新增模型”，从已配置项、透传绑定、账号发现或离线建议中选择。也可点候选旁的“选择”，或点“自定义模型键…”填入模型键，再点“打开或新增”。窗口按完整 ID 查找模型键，保留大小写和斜线。例如 `router` 返回 `vendor/model`，会优先打开键 `vendor/model` 的原有设置，保留原来的 API 模型 ID。没有同名键才打开“新建模型”。
@@ -171,6 +176,26 @@ HTTP 模型表为空时，模型名直接传给服务。首次设置和使用新
 
 键名须匹配 `[A-Za-z_][A-Za-z0-9_]*`。仅 `credential_set.value` 接收非空 UTF-8 明文，拒绝回车、换行、NUL 和首尾空白。更新保留其他行，Windows 对目标键忽略大小写并合并重复项。删除只清除本地匹配行，非空进程变量仍优先。发布采用同目录私有临时文件，Unix 权限为 `0600`，Windows 使用当前用户 SID 独占的受保护 DACL。[凭据写入](../../internal/providerconfig/credentials.go) · [配置 IPC](architecture.md#配置目录与管理命令)
 
+## 权限档位与工具规则
+
+普通新对话和手动续聊默认以 `agent` 模式请求 **Full Access**。桌面输入栏没有分级开关。Native 在当前系统账户权限内直接执行工具，包括复杂 Shell 命令和工作区外的文件操作。顶层 `permissions` 中明确匹配的 `deny` 和 `ask` 仍分别拒绝或要求审批。严格只读请用 Native 的 `--mode plan`、`explore` 或只读角色，禁止写入、Shell 和 MCP。
+
+本机 IPC 仍识别 `permission_tier` 的 `plan`、`work`、`full`。手动发起普通续轮或文字交接可从先前的 Work 或 Plan 切到 Full。首轮配置的工具范围、角色权限、官方已注册工具和[实例策略](#官方连接权限)仍须满足。子任务不能超出父任务权限，工作流、自动续轮和人工门保留各自约束。
+
+[配置示例](../../configs/agent.json.example)的顶层 `permissions` 可按工具、路径、命令或 MCP 服务声明规则。例如下面的配置拒绝读取环境文件、写入私有目录和调用指定服务，每次运行测试命令都要确认。
+
+```json
+{
+  "permissions": {
+    "deny": ["Read(.env)", "Write(./private/**)", "Edit(./private/**)", "mcp(internal)"],
+    "ask": ["Shell(go test *)"],
+    "allow": ["Read(./docs/**)"]
+  }
+}
+```
+
+按 `deny`、`ask`、`allow` 顺序匹配。允许规则不能授予角色没有的工具。文件规则使用 `/`，`*` 不跨目录，`**` 可跨目录，`./` 从工作区根开始。裸文件名匹配任意层。Shell 按命令匹配，文件工具规则无法约束 Shell 内部的文件访问。`mcp(server)` 或 `mcp(server/*)` 匹配整个服务。`mcp(server:tool)` 或 `mcp(server/tool)` 指定工具，工具名区分大小写。无法实施限制的驱动会拒绝准入。修改规则后应重新核对续接资格。
+
 ## 顶层与 provider
 
 | 顶层字段 | 用途 |
@@ -220,7 +245,7 @@ HTTP 条目必填 `options` 对象并在其中提供 `baseURL`。`type: "claude"
 
 Native 模型在桌面端[发送图片](installation.md#发送图片)需要在运行快照中开启 `imageInput`。下一轮模型目录不展示该开关。若使用角色首发，还须通过文本预检，并在角色中声明 `"input_modalities":["text","image"]`。工作流中的恒星只转交图片种子，消费图片的行星才需要识图模型。
 
-桌面端[发送短视频与追问](installation.md#发送短视频与追问)需要当前 Native Gemini 模型启用 `videoInput`。选用角色时可声明 `"input_modalities":["text","video"]`，并保留文本输出。普通续轮沿用冻结角色，纯文字追问也会检查待回放视频。需要换角色或改用图片时请新建对话。
+桌面端[发送短视频与追问](installation.md#发送短视频与追问)需要当前 Native Gemini 模型启用 `videoInput`。选用角色时可声明 `"input_modalities":["text","video"]`，并保留文本输出。需要回放原视频时须继续使用有视频能力的模型。纯文字追问可以[跳过不兼容的旧附件](installation.md#发送图片)，新附件仍须单独通过校验。
 
 在“设置 → 智能体提供方”中编辑 HTTP 模型，在“媒体能力”下开启“图片输出”。普通对话可将它设为[专用绘图模型](#模型角色)。若使用恒星，模板还须允许文本输入和 `"output_modalities":["text","image"]`。使用本轮参考图时，当前输入须恰有一张图片，会话模型和绘图模型都要支持 `imageInput`，角色也须允许图片输入。工作流中的绘图行星按自己的绑定和图片输出端口执行，不使用专用绘图设置。
 
@@ -250,11 +275,11 @@ Native 模型在桌面端[发送图片](installation.md#发送图片)需要在�
 
 裸名先从宿主启动时捕获并清洗的绝对 `PATH` 目录中查找。在 Windows 本机登录模式下，找不到原生程序时，还会检查 npm 平台包、受支持的官方安装目录和官方 [Antigravity CLI 安装目录](https://antigravity.google/docs/cli/getting-started/)。不会执行 npm 启动脚本，也不会在原生程序校验失败后自动改用另一个版本。装配检查候选路径及链接最终目标，排除工作区、Git 工作树与管理目录、认证子树、系统桌面和临时目录。Windows 要求可直接启动的 `.exe`。Linux 和 macOS 要求可执行普通文件，仅隔离的 Codex 和 Claude Code 可使用经核验的非 shell 解释器脚本。装配交付解析后的绝对程序路径。[程序定位](../../internal/platform/agentenv/executable.go)
 
-**四种官方程序的本机登录**需要先在 StarsCode 外用官方程序完成登录。启动时按系统和架构核对[原生程序 SHA-256](../../internal/platform/agentenv/release.go)，脚本、启动包装器或其他版本不能使用本机登录。若裸名指向包装器，请填写对应原生程序的绝对路径。StarsCode 不提取或转存登录令牌，不整体继承父进程环境。临时文件放在实例的私有目录。
+**四种官方程序的本机登录**需要先在 StarsCode 外用官方程序完成登录。启动时按系统和架构核对[原生程序 SHA-256](../../internal/platform/agentenv/release.go)。Windows 还可通过[官方签名和兼容版本检查](#官方-cli-版本检查)识别新版 Codex、Claude Code 和 Antigravity CLI。脚本或启动包装器不能使用本机登录。若裸名指向包装器，请填写对应原生程序的绝对路径。StarsCode 不提取或转存登录令牌，不整体继承父进程环境。临时文件放在实例的私有目录。
 
 同一台电脑上的客户端建议使用同一版本。更改官方模型目录、登录方式、连接权限或添加 Antigravity CLI 须协商 `config_manage` 和 `official_local_auth`。写入官方连接的 `model_efforts` 另需 `official_models_discover`。
 
-同产品的本机实例可共享账号登录、配置和历史。StarsCode 用产品、版本、认证方式及规范化目录标识作用域，无法据此确认登录者身份。切换账号后请新建会话。本机目录须已存在，归当前用户所有，不允许工作区重叠、重定向或非可信用户写入。遇到与产品策略冲突的认证、钩子或权限设置时，宿主可拒绝启动，不会改写官方设置或自动切换认证方式。[本机目录与作用域](../../internal/platform/agentenv/local.go) · [启动策略](../../internal/platform/agentenv/local_policy.go)
+同产品的本机实例可共享账号登录、配置和历史。StarsCode 用产品、版本、认证方式及规范化目录标识作用域，无法据此确认登录者身份。切换账号后请新建会话。本机目录须已存在，归当前用户所有，不允许工作区重叠、重定向或非可信用户写入。发现常见本机配置、钩子、技能、项目指令、`.env`、`.mcp.json`、`.codex`、`.kimi-code` 或 `.gemini` 等入口时，宿主记录警告。请先确认信任项目和官方程序可能加载的设置。凭据、目录、可执行程序和强制策略仍须通过核验。[本机目录与作用域](../../internal/platform/agentenv/local.go) · [启动策略](../../internal/platform/agentenv/local_policy.go)
 
 **隔离登录**的认证目录由宿主固定推导为 `<config>/platform/v2/auth/<driver>/<id>/`。`auth` 子树与工作区不得相互包含，实例目录须位于 Git 工作树、Git 管理目录、系统桌面和临时目录之外。首次装配时按需创建，复用前逐段校验目录并检查已知认证入口，拒绝链接、重定向和权限不符的条目。`--ephemeral` 模式在访问目录和探测程序之前拒绝官方实例，包括已存在登录资料的实例。[装配与认证隔离](architecture.md#官方实例环境与认证隔离)
 
@@ -262,7 +287,7 @@ Native 模型在桌面端[发送图片](installation.md#发送图片)需要在�
 
 #### 官方连接权限
 
-**默认“完全授权”（`full`）。** Codex、Claude Code、Kimi Code 和 Antigravity CLI 默认按此模式请求权限，包括没有 `permission_mode` 的已有连接。程序可能以当前系统账号执行本机命令、写入工作区外的文件。从 v2.0.0 升级后，请在首次使用前核对每个连接。[通用 ACP](#通用-acp-程序)的权限由程序管理。
+**普通对话默认请求完全授权。** Codex、Claude Code、Kimi Code 和 Antigravity CLI 的连接省略 `permission_mode` 时，实例允许 `full`。角色、父任务和官方策略仍可收窄权限。程序可按当前系统账号运行命令并写入工作区外的文件。使用前请核对实例设置和[工具规则](#权限档位与工具规则)。[通用 ACP](#通用-acp-程序)的权限由程序管理。
 
 - 如需审批，首次设置或添加模型时可在“连接权限”选择“按需审批”（`approval`）。已有连接可进入 **设置 → 智能体提供方 → 选择实例 → 连接权限**，改选后核对自动保存状态。
 - 保存后从下一轮生效，不改变登录身份、原会话绑定或已开始的调用。目标权限变化会使已有[交接预览](installation.md#预览与确认交接)失效。手工配置时，在对应的 `provider.<id>` 中写入 `"permission_mode": "approval"`。
@@ -279,23 +304,23 @@ Native 模型在桌面端[发送图片](installation.md#发送图片)需要在�
 
 #### Codex 实例
 
-在 `provider` 内可声明 `"codex-work": {"driver": "codex", "executable": "codex", "env": {"LANG": "C"}}`。使用 Codex 时，在协商 `turn_selection` 的本机 IPC 连接上将 `start_turn.driver` 设为 `codex`，并通过 `model` 提供完整模型引用。若引用为 `codex-work/vendor/model`，Core 选择 `provider.codex-work`，将 `vendor/model` 交给 app-server。Codex 支持官方 `0.171.0`，Windows x64 的本机登录还支持独立版及桌面版随附的 `0.177.1` 和 [0.177.4](https://github.com/openai/codex/releases/tag/rust-v0.177.4)。要求持久化运行、`agent` 模式、`mcp.enabled=true` 和 `chat.max_iterations=0`。隔离登录固定使用文件存储。设置 `"auth_mode": "local"` 时使用 `CODEX_HOME`，默认 `~/.codex`，登录存储只允许 `file`、`keyring` 或 `auto`。MCP OAuth 存储始终为 `file`。额外的 `.env`、执行规则、危险钩子或项目配置可能阻止启动。[Codex app-server 驱动](architecture.md#codex-app-server-驱动)
+在 `provider` 内可声明 `"codex-work": {"driver": "codex", "executable": "codex", "env": {"LANG": "C"}}`。使用 Codex 时，在协商 `turn_selection` 的本机 IPC 连接上将 `start_turn.driver` 设为 `codex`，并通过 `model` 提供完整模型引用。若引用为 `codex-work/vendor/model`，Core 选择 `provider.codex-work`，将 `vendor/model` 交给 app-server。Codex 的最低兼容版本为 `0.171.0`。[已验证的程序](#官方-cli-版本检查)还须通过 app-server 握手，线程报告的版本须与本次启动一致。要求持久化运行、`agent` 模式和 `mcp.enabled=true`。隔离登录固定使用文件存储。设置 `"auth_mode": "local"` 时使用 `CODEX_HOME`，默认 `~/.codex`，登录存储只允许 `file`、`keyring` 或 `auto`。MCP OAuth 存储始终为 `file`。发现常见项目配置和用户自定义入口时记录警告。[Codex app-server 驱动](architecture.md#codex-app-server-驱动)
 
 本机登录时，首次选择 `codex-work/vendor/model` 后，续轮继续向原服务商请求 `vendor/model`，即使 Codex 的本机默认或同一线程在其他客户端选用了其他模型。这个操作仅作用于该线程。若已绑定的服务商、端点或认证作用域改变，StarsCode 会拒绝续接。
 
-本机登录沿用 Codex 当前的服务商和模型设置。自定义服务商须使用官方认证（`requires_openai_auth=true`），不支持用认证命令、独立密钥或自定义请求头覆盖登录。可保留插件、市场、MCP 和通知配置。在 StarsCode 的进程中禁用钩子和插件、应用自动接入。对话时已有的 MCP 或通知配置可能联网或执行本机程序，查询模型时会临时禁用这些集成。服务商或端点变更后请新建会话。StarsCode 按[连接权限](#官方连接权限)核对机器策略、审批与沙箱，不会切换你的服务商。查询模型始终使用只读沙箱。
+本机登录沿用 Codex 当前的服务商和模型设置。自定义服务商须使用官方认证（`requires_openai_auth=true`），不支持用认证命令、独立密钥或自定义请求头覆盖登录。可保留插件、市场、MCP 和通知配置。在 StarsCode 的进程中禁用钩子和插件、应用自动接入。对话时已有的 MCP 或通知配置可能联网或执行本机程序，查询模型时会临时禁用这些集成。服务商或端点变更后，可核对目标并发起文字交接。StarsCode 按[连接权限](#官方连接权限)核对机器策略、审批与沙箱，不会切换你的服务商。查询模型始终使用只读沙箱。
 
-本机登录会核对机器和用户的 `config.toml`。在没有托管要求时，用户设置的 `cli_auth_credentials_store` 优先，用户未指定则沿用机器配置，两处都未指定才使用 `file`。`keyring` 要求系统钥匙串可用，`auto` 由 Codex 优先使用钥匙串，无法读取时可能[回退到文件](https://github.com/openai/codex/blob/rust-v0.171.0/codex-rs/login/src/auth/storage.rs#L551-L575)。在 Linux 上，`keyring` 和 `auto` 均要求当前用户的标准 D-Bus 会话总线可用。若与托管策略冲突或无法核实，StarsCode 会拒绝启动。即使未创建机器配置文件，也会检查同一目录下的 `rules/*.rules`。这类规则可能让命令跳过审批，检测到时 StarsCode 会拒绝以本机登录方式启动该实例。
+本机登录会核对机器和用户的 `config.toml`。在没有托管要求时，用户设置的 `cli_auth_credentials_store` 优先，用户未指定则沿用机器配置，两处都未指定才使用 `file`。`keyring` 要求系统钥匙串可用，`auto` 由 Codex 优先使用钥匙串，无法读取时可能[回退到文件](https://github.com/openai/codex/blob/rust-v0.171.0/codex-rs/login/src/auth/storage.rs#L551-L575)。在 Linux 上，`keyring` 和 `auto` 均要求当前用户的标准 D-Bus 会话总线可用。若与托管策略冲突或无法核实，StarsCode 会拒绝启动。即使未创建机器配置文件，也会检查同一目录下的 `rules/*.rules`。这类规则可能让命令跳过审批，发现此类自定义入口时 StarsCode 会记录警告。
 
 Windows 本机登录若报 `runtime_directory_error`，请检查[实例运行子目录](architecture.md#官方实例环境与认证隔离)及其访问权限。不要向沙箱组开放实例根目录或登录凭据。
 
 #### Claude Code 实例
 
-在 `provider` 内声明 `"claude-work": {"driver": "claude", "executable": "claude"}`。使用本机官方 Claude Code `2.1.332`，其登录资料由 CLI 在 `CLAUDE_CONFIG_DIR=<config>/platform/v2/auth/claude/claude-work/` 对应的实例认证目录中管理。设置 `"auth_mode": "local"` 后使用官方默认 `~/.claude` 与 `~/.claude.json`，或已设置的 `CLAUDE_CONFIG_DIR`。两种登录方式均按[连接权限](#官方连接权限)启动，使用严格 MCP 配置。持久化运行才可装配该实例，`--ephemeral` 返回 `config_error`。[认证隔离](architecture.md#官方实例环境与认证隔离) · [版本校验](architecture.md#claude-code-官方-cli-驱动)
+在 `provider` 内声明 `"claude-work": {"driver": "claude", "executable": "claude"}`。Claude Code 的[最低兼容版本](#官方-cli-版本检查)为 `2.1.332`，登录资料由 CLI 在 `CLAUDE_CONFIG_DIR=<config>/platform/v2/auth/claude/claude-work/` 对应的实例认证目录中管理。设置 `"auth_mode": "local"` 后使用官方默认 `~/.claude` 与 `~/.claude.json`，或已设置的 `CLAUDE_CONFIG_DIR`。两种登录方式均按[连接权限](#官方连接权限)启动，使用严格 MCP 配置。持久化运行才可装配该实例，`--ephemeral` 返回 `config_error`。[认证隔离](architecture.md#官方实例环境与认证隔离) · [版本校验](architecture.md#claude-code-官方-cli-驱动)
 
 在协商 `turn_selection` 的本机 IPC 连接上设置 `start_turn.driver = "claude"`，并在 `start_turn.model` 填写 `claude-work/<模型名>`。完整引用按第一个 `/` 拆分，前缀须匹配声明为 `claude` 的实例，填写 `start_turn.provider` 时也须与前缀一致。引用两段均须为非空 UTF-8，且无首尾空白。模型段不得以 `-` 开头或含控制字符，余下内容原样传给 `--model`。非法引用返回 `invalid_selection`，实例缺失或 Driver 不匹配返回 `config_error`。普通续轮用树 ID 作为 `session_id` 并沿用绑定的实例和模型，变更官方实例或模型走根轮交接。[引用校验](../../internal/driver/selection.go) · [Claude 模型名校验](../../internal/driver/claude/driver.go) · [根轮选择](../../internal/core/selection.go) · [根轮交接](architecture.md#根轮交接与后端切换)
 
-轮次要求 `agent` 模式、Core 人工交互桥、`chat.max_iterations=0`，以及包含 `FileWrite | Shell | MCP` 的有效权限，因此须启用 `mcp.enabled`。Claude 进程只连接 StarsCode 注册的宿主 MCP 工具。关闭 `chat.task.enabled` 或将新树的 `chat.task.max_depth` 设为 `0` 时，普通根轮不注册 `task` 和 `list_models`，仍可按绘图权限独立注册 `generate_image`。续接时保留原工具注册范围。`chat.max_duration` 约束根轮及子任务的有效耗时，等待人工应答仅暂停发起调用的计时，`start_turn.timeout_ms` 及继承的绝对截止继续按墙钟推进。持久 TUI 可在模型选择器选择官方实例，CLI 使用 `run --driver` 指定后端。[Claude 原生审批与提问](architecture.md#claude-原生审批与提问) · [Core 人工交互](architecture.md#core-人工交互) · [TUI 使用说明](usage.md#tui-操作)
+轮次要求 `agent` 模式、Core 人工交互桥，以及包含 `FileWrite | Shell | MCP` 的有效权限，因此须启用 `mcp.enabled`。Claude 进程只连接 StarsCode 注册的宿主 MCP 工具。关闭 `chat.task.enabled` 或将新树的 `chat.task.max_depth` 设为 `0` 时，普通根轮不注册 `task` 和 `list_models`，仍可按绘图权限独立注册 `generate_image`。续接时保留原工具注册范围。`chat.max_duration` 约束根轮及子任务的有效耗时，等待人工应答仅暂停发起调用的计时，`start_turn.timeout_ms` 及继承的绝对截止继续按墙钟推进。持久 TUI 可在模型选择器选择官方实例，CLI 使用 `run --driver` 指定后端。[Claude 原生审批与提问](architecture.md#claude-原生审批与提问) · [Core 人工交互](architecture.md#core-人工交互) · [TUI 使用说明](usage.md#tui-操作)
 
 #### Kimi Code ACP 实例
 
@@ -313,13 +338,13 @@ Windows 本机登录若报 `runtime_directory_error`，请检查[实例运行子
 }
 ```
 
-隔离认证根为 `<config>/platform/v2/auth/acp/<id>/`。设置 `"auth_mode": "local"` 时改用本机 `KIMI_CODE_HOME`，默认 `~/.kimi-code`，支持官方国内和全球登录配置的文件凭据。宿主用固定的 `acp` 子命令启动程序，将 `KIMI_CODE_HOME` 指向该目录，设置 `KIMI_CODE_NO_AUTO_UPDATE=1`，并应用最小白名单环境。装配拒绝 Kimi 可读取的机器策略和外部项目配置，包括项目 MCP、指令、Agent 与技能入口。关联的主检出及工作区相关目录也纳入检查。实例认证根内出现 `mcp.json` 也会阻止启动。[认证隔离](architecture.md#官方实例环境与认证隔离) · [启动装配](../../internal/platform/agentenv/prepare.go) · [外部配置校验](../../internal/platform/agentenv/kimi_policy.go) · [实例认证入口](../../internal/platform/agentenv/kimi_credentials.go)
+隔离认证根为 `<config>/platform/v2/auth/acp/<id>/`。设置 `"auth_mode": "local"` 时改用本机 `KIMI_CODE_HOME`，默认 `~/.kimi-code`，支持官方国内和全球登录配置的文件凭据。宿主用固定的 `acp` 子命令启动程序，将 `KIMI_CODE_HOME` 指向该目录，设置 `KIMI_CODE_NO_AUTO_UPDATE=1`，并应用最小白名单环境。项目或关联主检出中的常见 MCP、指令和 Agent 配置会触发警告。Kimi 的机器级策略仍单独校验，受管配置冲突可阻止启动。[认证隔离](architecture.md#官方实例环境与认证隔离) · [启动装配](../../internal/platform/agentenv/prepare.go) · [外部配置校验](../../internal/platform/agentenv/kimi_policy.go) · [实例认证入口](../../internal/platform/agentenv/kimi_credentials.go)
 
-本机模式请保留官方登录生成的 `managed:kimi-code` 配置。`default_permission_mode` 可为 `manual`、`auto` 或 `yolo`，实际对话会按[连接权限](#官方连接权限)重新选定并核对模式。启用 `yolo` 或 `default_yolo` 布尔开关、自定义服务地址、替代密钥、额外 Agent 或技能目录会阻止启动。隔离模式下，用户在工作区外的中立目录复用该实例的隔离环境，独立执行 `<exe> acp --login` 完成登录。会话绑定收到 JSON-RPC `-32000` 时，Driver 返回脱敏的 `auth_required`，以实例 ID、profile、锁定版本和固定登录指引生成诊断。[登录诊断](../../internal/platform/agentenv/acp.go) · [错误映射](../../internal/driver/acp/process.go) · [绑定诊断](../../internal/driver/acp/driver.go)
+本机模式请保留官方登录生成的 `managed:kimi-code` 配置。`default_permission_mode` 可为 `manual`、`auto` 或 `yolo`，实际对话会按[连接权限](#官方连接权限)重新选定并核对模式。用户自定义入口可能触发警告，所选托管登录的服务地址和认证信息仍须匹配。隔离模式下，用户在工作区外的中立目录复用该实例的隔离环境，独立执行 `<exe> acp --login` 完成登录。会话绑定收到 JSON-RPC `-32000` 时，Driver 返回脱敏的 `auth_required`，以实例 ID、profile、锁定版本和固定登录指引生成诊断。[登录诊断](../../internal/platform/agentenv/acp.go) · [错误映射](../../internal/driver/acp/process.go) · [绑定诊断](../../internal/driver/acp/driver.go)
 
 在协商 `turn_selection` 的本机 IPC 连接上，将 `start_turn.driver` 设为 `acp`，`start_turn.model` 填写 `kimi-work/<模型 ID>`。模型引用只按第一个 `/` 拆分。若填写 `start_turn.provider`，须与引用的实例前缀一致。普通续轮以树 ID 作为 `session_id`，沿用同一实例和完整模型引用。更换实例或模型须走[文字交接](installation.md#预览与确认交接)。CLI 使用 `starscode run --driver acp --model "kimi-work/<模型 ID>" "任务"` 通过本机 Core 发起 ACP 根轮。[根轮选择](../../internal/core/selection.go) · [本机 IPC 线协议](architecture.md#本机-ipc-线协议)
 
-轮次要求 `agent` 模式、Core 审批桥、`chat.max_iterations=0` 和恰为 `FileWrite | Shell | MCP` 的有效权限。`mcp.enabled` 须为 `true`，Kimi Code 发送空的 `mcpServers`，无宿主任务 MCP 注册。Kimi 在打开或续接前要求最终规则包为空，包括角色提示词。续接还须有同一绑定历次均为空包的证据。[ACP 模型与规则](architecture.md#acp-模型与规则) · [ACP 工具与审批](tools.md#acp-工具与审批)
+轮次要求 `agent` 模式、Core 审批桥和恰为 `FileWrite | Shell | MCP` 的有效权限。`mcp.enabled` 须为 `true`，Kimi Code 发送空的 `mcpServers`，无宿主任务 MCP 注册。Kimi 随当轮输入接收附加规则。[ACP 模型与规则](architecture.md#acp-模型与规则) · [ACP 工具与审批](tools.md#acp-工具与审批)
 
 #### 通用 ACP 程序
 
@@ -341,7 +366,7 @@ Windows 本机登录若报 `runtime_directory_error`，请检查[实例运行子
 
 **权限显示“由程序管理”。** 检查和对话时，程序以当前系统用户权限在项目下运行，能自行读取本机登录、项目配置和该用户可访问的文件。Windows 使用系统提供的用户 AppData。StarsCode 不向它注入其他连接的密钥，也不能保证每项操作都先询问。请逐项核对程序实际发来的[审批和简单表单](tools.md#acp-工具与审批)。原生模式可能改变权限，不代表严格只读。
 
-通用 ACP 用于持久化、无角色模板的普通对话。使用 `agent` 模式，保留 `chat.max_iterations=0` 和文件写入、Shell、MCP 权限，StarsCode 合成的[附加规则](skills.md#运行规则)须为空。符合[任务树准入条件](tools.md#acp-工具与审批)时可派发和承接普通子任务。不能用于严格只读、强制按需审批、群星或[隔离选模](#自动分配模型)。
+通用 ACP 用于持久化、无角色模板的普通对话。使用 `agent` 模式，保留文件写入、Shell、MCP 权限，StarsCode 合成的[附加规则](skills.md#运行规则)可随输入传递。符合[任务树准入条件](tools.md#acp-工具与审批)时可派发和承接普通子任务。不能用于严格只读、强制按需审批、群星或[隔离选模](#自动分配模型)。
 
 [发送图片](installation.md#发送图片)依赖 `promptCapabilities.image`。桌面只在当前连接、项目、实例和配置修订内使用检查结果。程序未声明识图时会禁用图片，换配置后请重新检查。支持[交接文字](installation.md#预览与确认交接)、取消整轮和[排队发送引导](installation.md#运行中发送引导)。原生续接优先 `session/resume`，其次为 `session/load`。上下文占用和会话累计费用只供参考，不能据此结算单轮账单。
 
@@ -388,28 +413,30 @@ Windows 本机登录若报 `runtime_directory_error`，请检查[实例运行子
 
 #### Antigravity CLI 实例
 
-在 `provider` 内声明 `"gemini-local": {"driver": "antigravity", "executable": "agy", "auth_mode": "local"}`。使用官方 Antigravity CLI `1.5.30`，与 Gemini HTTP API、Kimi ACP 分开配置。程序通过系统钥匙串使用[本机登录](https://antigravity.google/docs/install/?tab=cli)，配置与历史位于用户的 `~/.gemini` 下。Linux 需要当前用户的标准 D-Bus 会话和可用的 Secret Service。宿主设置 `AGY_CLI_DISABLE_AUTO_UPDATE=true`，不自动更新程序。
+在 `provider` 内声明 `"gemini-local": {"driver": "antigravity", "executable": "agy", "auth_mode": "local"}`。Antigravity CLI 的[最低兼容版本](#官方-cli-版本检查)为 `1.5.30`，与 Gemini HTTP API、Kimi ACP 分开配置。程序通过系统钥匙串使用[本机登录](https://antigravity.google/docs/install/?tab=cli)，配置与历史位于用户的 `~/.gemini` 下。Linux 需要当前用户的标准 D-Bus 会话和可用的 Secret Service。宿主设置 `AGY_CLI_DISABLE_AUTO_UPDATE=true`，不自动更新程序。
 
-在 Windows 上，若将官方压缩包解压到其他可信目录，可直接填写原生文件 `antigravity.exe` 的绝对路径。该文件同样须通过位置和发行摘要校验。只在使用默认程序名 `agy` 时补查官方安装目录。
+在 Windows 上，若将官方压缩包解压到其他可信目录，可直接填写原生文件 `antigravity.exe` 的绝对路径。该文件同样须通过位置与来源/版本校验（已知摘要或官方 Authenticode 签名通道）。只在使用默认程序名 `agy` 时补查官方安装目录。
 
 查询模型和完全授权模式都无需预先选择 Default。完全授权只为本次进程传入启动参数，遇到计划模式会拒绝启动。**按需审批**时，请先在官方 CLI 的 `/config` 中将 [Agent Mode](https://antigravity.google/docs/cli/modes/) 选为 **Default**，让 `~/.gemini/antigravity-cli/settings.json` 显式保存 `"agentMode": ""`。此时 `toolPermission` 可省略或设为 `"request-review"`。两种模式都须保留工作区限制与产物审核。
 
-仅支持持久化、无额外系统规则的普通文本 `agent` 根轮和这类根轮间的[文字交接](installation.md#预览与确认交接)，要求 `chat.max_iterations=0`、`mcp.enabled=true` 和完整文件写入、Shell、MCP 权限。工作区至仓库根目录的 `.agents` 等[自定义入口](https://antigravity.google/docs/customization-discovery/)会阻止启动。仍受[官方权限规则](https://antigravity.google/docs/permissions/?tab=cli)限制。无界面模式无法现场审批，需人工确认的操作会被拒绝。
+仅支持持久化的普通文本 `agent` 根轮和这类根轮间的[文字交接](installation.md#预览与确认交接)，要求 `mcp.enabled=true` 和完整文件写入、Shell、MCP 权限。工作区至仓库根目录的 `.agents` 等[自定义入口](https://antigravity.google/docs/customization-discovery/)会触发警告。附加规则随文字送达，仍受[官方权限规则](https://antigravity.google/docs/permissions/?tab=cli)限制。无界面模式无法现场审批，需人工确认的操作会被拒绝。
 
 ### 官方 CLI 版本检查
 
-在添加模型时选择默认程序名和本机登录的 Codex 或 Antigravity，支持 `official_setup_check` 的 Core 可在首次保存前点“检查本机”，按默认完全授权检查本机安装和策略。这个检查不执行程序、访问网络或读取登录令牌。初检无法验证登录状态。发起对话时会按所选权限和项目规则重新核对。
+在添加模型时选择默认程序名和本机登录的 Codex 或 Antigravity，支持 `official_setup_check` 的 Core 可在首次保存前点“检查本机”，按默认完全授权检查本机安装和策略。它按下方规则核对版本，不请求模型服务或读取登录令牌。初检无法验证登录状态。发起对话时会按所选权限和项目规则重新核对。
 
-**选择版本与查询模型。** 选中本机登录的 Codex、Claude Code 或 Antigravity CLI 后，点“获取模型”或“查询默认程序及其他版本”，支持 `official_models_discover` 的桌面端会列出本机程序，并通过选中的已校验版本查询模型和强度。仅有 GUI 或校验未通过的程序不可选。首选程序未通过校验时请手动选择其他已核实版本。保存所选程序的绝对路径后，启动仍会复核文件。新建连接时，从本机登录切换到隔离登录会撤回自动填入的路径，保留手填或明确选择的程序。隔离登录的 Codex 要求 CLI `0.171.0`。
+**选择版本与查询模型。** 选中本机登录的 Codex、Claude Code 或 Antigravity CLI 后，点“获取模型”或“查询默认程序及其他版本”，支持 `official_models_discover` 的桌面端会列出本机程序，并通过选中的已校验版本查询模型和强度。仅有 GUI 或校验未通过的程序不可选。首选程序未通过校验时请手动选择其他已核实版本。保存所选程序的绝对路径后，启动仍会复核文件。新建连接时，从本机登录切换到隔离登录会撤回自动填入的路径，保留手填或明确选择的程序。本机登录的会话绑定实际 CLI 版本。升级后旧会话只读，请新建会话。
 
 查询可能联网，不创建对话、不提交提示词、不代登录。返回列表可能来自官方缓存或服务商的模型目录。可展开隐藏项或查看某个模型的强度。未返回档位时沿用程序设置。若未登录、超时、离线或程序不支持查询，可继续使用已保存的模型、建议或手填。首次查询超时时，点“重新获取”可再次加载安装版本和模型。StarsCode 不会因为查询失败而更换程序、账号或服务商。
 
-`official_cli_check` 按已保存的 `driver` 和 `acp_profile` 确定产品，按 `executable` 定位安装。定位时检查受限 PATH、真实路径、工作区禁区及脚本解释器。检查不启动程序（包括 `--version`），不创建 HOME 或认证目录。`local.state` 可为 `detected`、`missing`、`unsafe`、`unknown` 或 `unsupported`。通用 ACP、未指定 profile 的 ACP 和 HTTP 实例不支持版本检查。
+`official_cli_check` 按已保存的 `driver` 和 `acp_profile` 确定产品，按 `executable` 定位安装。定位时检查受限 PATH、真实路径、工作区禁区及脚本解释器。`local.state` 可为 `detected`、`missing`、`unsafe`、`unknown` 或 `unsupported`。通用 ACP、未指定 profile 的 ACP 和 HTTP 实例不支持版本检查。
 
-- 隔离模式的 Codex 和 Claude Code 只读取安装目录中的 `package.json`。包名必须分别为 `@openai/codex` 和 `@anthropic-ai/claude-code`，`bin` 中对应的命令须指向解析出的同一文件，版本须为三段数字。找到了程序却无法确认绑定或版本时返回 `unknown`。
-- Kimi Code 和使用本机登录的其他官方实例只读原生文件，比对当前系统和架构的 SHA-256。`local.sha256` 只报告 `match`、`mismatch`、`unsupported_platform` 或 `unknown`，仅匹配才确认版本。其他产品为 `not_applicable`。
+- 本机登录先按系统和架构比对原生程序 SHA-256。已知摘要直接确定版本。Linux、macOS 和所有平台的 Kimi Code（`2.9.1`）只接受已知摘要。
+- Windows 上，其他版本的 `codex.exe`、`claude.exe`、`agy.exe` 或 `antigravity.exe` 须通过[系统 Authenticode 验签](../../internal/platform/agentenv/signature_windows.go)、对应发布者和 CLI 身份检查。验签使用本机缓存，不在线查询吊销状态。通过后可在临时私有目录运行 `--version`，不传入实例凭据或工作区。已注册的 Microsoft Store Codex 按随附 CLI 校验，桌面包版本不决定兼容性。
+- Windows 签名通道的最低版本为 Codex `0.171.0`、Claude Code `2.1.332`、Antigravity CLI `1.5.30`。预发布版的主、次、修订版本组合必须高于最低版本。驱动仍会核验所需协议和权限，Codex 与 Claude Code 的握手版本须和已验证版本一致。
+- 隔离登录的 Codex 和 Claude Code 也可使用通过上述检查的 Windows 原生程序。仅凭 `package.json` 可显示与命令直接绑定的包版本，不能据此放行更高版本。
 
-`verified_version` 是 StarsCode 已验证的版本，分别为 Codex `0.171.0`（Windows x64 本机登录按原生程序摘要也可匹配`0.177.1`（含桌面版随附程序） 或 `0.177.4`）、Claude Code `2.1.332`、Kimi Code `2.9.1` 和 Antigravity CLI `1.5.30`。本机版本与它相同、不同或无法确认时，`compatibility` 分别为 `verified`、`unverified` 或 `unknown`。[本机版本证据](../../internal/platform/agentenv/inspection.go)
+`verified_version` 优先报告核实的程序版本，未核实时给出版本基准。`local.sha256` 沿用原有字段，`match` 表示通过原生程序校验，包含 Windows 签名通道。其他状态为 `mismatch`、`unsupported_platform`、`unknown` 或 `not_applicable`。本机版本与 `verified_version` 相同、不同或无法确认时，`compatibility` 分别为 `verified`、`unverified` 或 `unknown`。[本机版本证据](../../internal/platform/agentenv/inspection.go) 检查报告用 `+pre.` 标明预发布版，例如 `0.178.0-alpha.5` 显示为 `0.178.0+pre.alpha.5`。上游更新提示只比较三段数字。安装选择、会话绑定和握手保留原始版本。
 
 默认 `check_upstream=false`，支持的产品返回 `upstream.state=not_checked`。显式设置 `check_upstream=true` 后只发一次匿名 HTTPS GET，最多 5 秒，解压后最多 1 MiB，不跟随重定向。Codex 和 Kimi Code 分别查询 GitHub 上 `openai/codex` 和 `MoonshotAI/kimi-code` 的最新正式发布，核对 `rust-v` 和 `@moonshot-ai/kimi-code@` 标签前缀。Antigravity CLI 查询 GitHub 上 `google-antigravity/antigravity-cli` 的最新正式发布。Claude Code 查询 npm 的 `@anthropic-ai/claude-code/latest` 并核对包名。
 
@@ -419,7 +446,7 @@ Windows 本机登录若报 `runtime_directory_error`，请检查[实例运行子
 
 **检查并更新。** 目录中的 `↻` 依次检查已启用且支持版本检查的官方实例。新版本角标只表示上游较新或预览可更新。可执行的目标版本由 Core 核验，可能早于上游。点单个实例或目录顶部的更新入口，先预览每个安装的来源、当前版本、目标版本、共同使用它的已启用实例和处理指引。同一安装只执行一次。请核对影响范围，点“确认更新”才会执行。预览可以直接取消。
 
-- 仅支持满足校验要求的 Windows x64、本机登录、npm 全局安装的 Codex。桌面应用随附的 CLI 请用对应桌面应用更新。其他安装按指引手动处理。通用 ACP 程序不参与自动更新。
+- 仅支持在 Windows x64 上将符合条件的本机登录版全局 npm Codex 从 `0.171.0` 或 `0.177.1` 升至 `0.177.4`。已通过签名校验的更高版本不会自动降级。桌面应用随附的 CLI 请用对应桌面应用更新。其他安装按指引手动处理。通用 ACP 程序不参与自动更新。
 - 执行中可请求取消，已发生的安装操作不会回滚。逐项核对已更新、失败、跳过、已取消或结果未验证，以及可用的执行后版本。安装占用时请等待任务结束，配置或安装变化时重新预览。若回执丢失（`run_unresolved`），**先重新检查已安装版本，切勿重复执行**。窗口不会自动重试。[安装与预览逻辑](../../internal/core/inspection_cli_update.go)
 
 ## 推理强度与可选档位
@@ -443,7 +470,7 @@ Windows 本机登录若报 `runtime_directory_error`，请检查[实例运行子
 
 顶层 `models` 按用途配置默认模型，值为 `provider/model`，空值视为未配置。主模型由顶层 `model` 指定，填写 `models.main` 会导致配置加载失败。
 
-保存配置时，Core 检查所有已绑定的用途槽，包括已关闭的功能。主模型可使用 Native、Codex、Claude Code、ACP（Kimi Code 或通用程序）或 Antigravity CLI。`subagent` 和 `web` 可使用 Native、Codex 或 Claude Code，`compact` 仅支持 Native，`image` 仅支持开启 `imageOutput` 的 Native Responses 目录项。不支持的组合返回 `config_invalid`。 这项限制适用于配置槽。普通任务可按当次 `list_models` 目录显式选择获准的通用 ACP 实例。
+保存配置时，Core 检查所有已绑定的用途槽，包括已关闭的功能。主模型可使用 Native、Codex、Claude Code、ACP（Kimi Code 或通用程序）或 Antigravity CLI。`subagent` 和 `web` 可使用 Native、Codex 或 Claude Code，`compact` 仅支持 Native，`image` 仅支持开启 `imageOutput` 的 Native Responses 目录项。不支持的组合返回 `config_invalid`。这项限制适用于配置槽。普通任务可按当次 `list_models` 目录显式选择获准的通用 ACP 实例。
 
 | key | 用途 | 未配置时 |
 | --- | --- | --- |
@@ -452,19 +479,21 @@ Windows 本机登录若报 `runtime_directory_error`，请检查[实例运行子
 | `web` | web 子会话 | subagent → 父会话模型 |
 | `image` | 普通对话专用绘图模型 | 仅当本轮会话模型自身具备同样的绘图能力时使用它 |
 
-加载快照时解析已启用功能对应的用途槽凭证和模型设置。`models.subagent` 受 task 控制，`models.web` 需要 task 和 web 均启用，`models.compact` 受 `chat.compaction.enabled` 控制。未配置的用途槽按表回退。新会话和独立预检要求已启用的压缩目标可用。
+`models.subagent` 受 task 控制，`models.web` 需要 task 和 web 均启用，`models.compact` 受 `chat.compaction.enabled` 控制。未配置的用途槽按表选择目标。普通轮次的 `subagent_model` 只覆盖本次未另行选模且没有固定绑定的新子任务，详见[普通任务分派](tools.md#普通任务分派)。压缩和绘图的接收方在实际调用前核验。
 
-**日常自动压缩。** 每段 Native 会话固定首轮的文本摘要目标。首轮未设置 `models.compact` 或关闭自动压缩时，目标是当时的主模型。后来开启压缩也只向它发送摘要请求。新增、改选或清空压缩槽只影响新会话和交接中新建的会话段。切回已核实的原线程时沿用原绑定。原目标仍可用时，旧会话可继续使用它，其他新选目标缺钥不会阻断旧会话。原目标被删、改址或实际模型变化时暂停续聊。只换密钥时下一轮使用新值。
+**日常自动压缩。** 每段 Native 会话固定首轮的文本摘要目标。首轮未设置 `models.compact` 或关闭自动压缩时，目标是当时的主模型。后来开启压缩也只向它发送摘要请求。新增、改选或清空压缩槽只影响新会话和交接中新建的会话段。切回已核实的原线程时沿用原绑定。原目标仍可用时，旧会话可继续使用它，其他新选目标缺钥不会阻断旧会话。原目标被删、改址或实际模型变化时，压缩调用无法使用原目标，不会自动改投，普通文字续聊可继续。只换密钥时下一轮使用新值。
 
 **专用绘图**。在“设置 → 模型用途分配 → 高级用途绑定”中选择符合条件的模型，例如 `"models":{"image":"art/studio"}`。须先在 `art` 实例为 `studio` 启用 `imageOutput`。留空或省略 `image` 时，Core 只检查当前生效的会话模型能否自绘。选择的是聊天模型，即使配置专用模型，普通聊天也不会改投。绘图另有[数据与计费边界](installation.md#绘图预览与另存)。
 
-每个会话段固定绘图授权上限及专用目标。新增或更换用途绑定不会将旧对话改投新目标。首次或替代交接新建会话段，恢复原线程时核对原段，首轮未获权的会话不能借续聊提权。新段中专用目标缺少密钥会禁用绘图，仍可正常进行符合条件的文字对话。已绑定的专用目标被删、改址、丢失凭据或失去绘图能力会阻断续聊，请恢复原目标或新建对话。单独换钥按连接规则生效。未配置专用目标时，显式换模按新的生效模型重新判断自绘能力。[目标核验](../../internal/providerconfig/media.go) · [按段绑定](../../internal/core/drawing_binding.go) · [续聊核验](../../internal/core/session_binding.go)
+每个会话段固定绘图授权上限及专用目标。新增或更换用途绑定不会将旧对话改投新目标。首次或替代交接新建会话段，恢复原线程时核对原段，保留原段的绘图授权。已绑定的专用目标被删、改址、丢失凭据或失去绘图能力时，绘图请求会失败，未调用绘图的文字对话可继续。单独换钥按连接规则生效。未配置专用目标时，显式换模按新的生效模型重新判断自绘能力。[目标核验](../../internal/providerconfig/media.go) · [按段绑定](../../internal/core/drawing_binding.go) · [调用核验](../../internal/core/drawing.go)
 
 未选角色模板的新子会话显式指定的 `task.model` 须命中[当轮可用目录](tools.md#普通任务分派)，优先于用途槽。续接子会话保留已绑定模型与强度，不再传入选模参数。网页搜索后端由 `chat.web.search` 控制。CLI / TUI 模型选择规则见[使用说明](usage.md)。
 
 ### 交接时的压缩
 
 只有在无模板的普通对话中，切回原线程受阻并选择[“压缩并新开会话”](installation.md#预览与确认交接)时才执行。首次交接直接发送筛选过的资料，恢复原线程只补差。预览不调用模型。
+
+在[共享资料](installation.md#管理共享资料)中，展开来源的“更多操作”才会看到“永久撤回”。确认后所有目标都不能再查回该来源，可能收到过它的旧线程也不能复用。撤回无法撤销，已交付的外部副本仍会保留。
 
 - **只在本地精简交接资料**时，在“设置 → 模型用途分配 → 高级用途绑定”将“上下文压缩”设为“未指定”并保存。也可在配置中省略 `models.compact`。这仍允许 Native 日常文本摘要使用该会话段的首轮模型。设置 `chat.compaction.enabled=false` 还会关闭日常自动压缩及其超限重试。
 - **使用模型生成导入摘要**时，保留 `chat.compaction.enabled=true`（默认开启），并显式为 `models.compact` 选择一个 Native HTTP 模型，例如 `"models":{"compact":"router/summary"}`。即使想用当前主模型，也须显式选择。确认前核对预览中的完整引用。压缩模型会收到按本轮语言生成的摘要指令和双方都获准接收的选定原片段，可能**另行计费**。新问题、手写引文、附件和运行规则不随压缩请求发送。
@@ -484,7 +513,7 @@ Windows 本机登录若报 `runtime_directory_error`，请检查[实例运行子
 
 断线后的原模板窗口只读，可在其中查看职责原名和核实结果。恢复权限后可重读职责。请先记下需要保留的内容，再从目录重新打开编辑器，手动选择职责。取消选择、选用职责或放弃所属草稿会清除这份登记草稿，已写入的登记仍然有效。[职责选择器](../../desktop/ui/src/role-choice.ts) · [管理接口](architecture.md#配置目录与管理命令)
 
-[终端](usage.md#持久轮次)用 `--role`，普通根轮用 `start_turn.role`，[普通子任务](tools.md#普通任务分派)用 `task.kind`。续轮保留原职责。新登记不会改变正在运行的轮次和已准入的子任务。
+[终端](usage.md#持久轮次)用 `--role`，普通根轮用 `start_turn.role`，[普通子任务](tools.md#普通任务分派)用 `task.kind`。普通手动续轮省略时沿用当前职责。`run --role` 或 `start_turn.role` 可以在普通续轮指定职责，桌面端与 TUI 沿用原职责。新登记不会改变正在运行的轮次和已准入的子任务。
 
 ### 名称与标识
 
@@ -508,11 +537,11 @@ Windows 本机登录若报 `runtime_directory_error`，请检查[实例运行子
 
 ## 角色模板
 
-角色模板可以复用提示词、模型绑定和权限上限。[开始新对话](installation.md#在新对话中选用角色)用**恒星**（`kind=star`），子任务用**行星**（`kind=planet`）。[示例](../../configs/agent-profile.json.example)中的 `code-review` 是只读审查行星，使用前需在 `roles` 声明 `reviewer`。[角色 Schema](../../configs/agent-profile.schema.json)
+角色模板可以复用提示词、模型绑定和权限上限。[开始新对话](installation.md#在新对话中选用角色)用**恒星**（`kind=star`），子任务用**行星**（`kind=planet`）。在 [Agent 输入区](installation.md#新建线程与发送下一轮)可用 `system_prompt` 临时替换角色初始提示词，或用 `subagent_model` 指定默认子模型。两者不改变角色文件、工具权限或全局用途绑定。[示例](../../configs/agent-profile.json.example)中的 `code-review` 是只读审查行星，使用前需在 `roles` 声明 `reviewer`。[角色 Schema](../../configs/agent-profile.schema.json)
 
 ### 浏览与预检角色
 
-在 Windows 桌面端点左侧“恒星与行星 → 角色管理”。多个角色可绑定同一实例上的模型，各自保留提示词、职责和权限。未打开项目时只可访问“全局”。[打开项目](installation.md#查看线程与任务树)后，“有效”按**项目 → 工作区 → 全局**的顺序，为每个 ID 取第一份已启用的完整模板。切到[具体层](#模板作用域与版本)还可看已归档或被遮蔽的版本。文件损坏或项目覆盖违规时，分层读取也可能失败。
+在 Windows 桌面端点左侧“群星 → 星球角色”。多个角色可绑定同一实例上的模型，各自保留提示词、职责和权限。未打开项目时只可访问“全局”。[打开项目](installation.md#查看线程与任务树)后，“有效”按**项目 → 工作区 → 全局**的顺序，为每个 ID 取第一份已启用的完整模板。切到[具体层](#模板作用域与版本)还可看已归档或被遮蔽的版本。文件损坏或项目覆盖违规时，分层读取也可能失败。
 
 列表按 ID 升序显示来源层、状态、遮蔽关系和版本前 12 位，用“上一页”“下一页”翻页。点一项查看种类、职责、初始提示词、模型绑定、权限和完整版本。窗口按来源层、ID 和版本（`profile_ref={scope,profile_id,revision}`）核对详情。若版本已变，请刷新角色目录后重选。
 
@@ -524,7 +553,7 @@ Windows 本机登录若报 `runtime_directory_error`，请检查[实例运行子
 
 ### 新建与编辑角色
 
-在“恒星与行星 → 角色管理”中切到“全局”“工作区”或“项目”。点“新建恒星”或“新建行星”从空白草稿开始，或在“预设库”选择分工。已有角色请打开详情点“编辑”。
+在“群星 → 星球角色”中切到“全局”“工作区”或“项目”。点“新建恒星”或“新建行星”从空白草稿开始，或在“预设库”选择分工。已有角色请打开详情点“编辑”。
 
 **12 个本地预设默认关闭，均自动分配模型。** 浏览预设不会写文件。点“启用预设…”打开已选“启用”的草稿，核对名称、职责、模型、初始提示词和启用状态，确认新建后才生效。已有同名项打开原配置，不会套用预设。空白新建默认“停用 · 归档”、只读、空权限，保存前可改为“启用”。
 
@@ -543,7 +572,7 @@ Windows 本机登录若报 `runtime_directory_error`，请检查[实例运行子
 | 表单 | 填写方法 |
 | --- | --- |
 | 名称与模板 ID | 名称必填。新 ID 从名称预填，可在“高级设置”修改。同一层的 ID 须唯一，已有 ID 只读。 |
-| 职责与初始提示词 | 选择或[登记职责](#任务角色)，仅行星可选 `web`。`role` 用于查找角色规则，`initial_prompt` 可留空，参与[运行规则](skills.md#运行规则)合成。 |
+| 职责与初始提示词 | 选择或[登记职责](#任务角色)，仅行星可选 `web`。`role` 用于查找角色规则，`initial_prompt` 可留空，参与[运行规则](skills.md#运行规则)合成。当前[桌面角色编辑器](../../desktop/ui/src/profile-bindings.ts)给恒星显式绑定 Kimi Code 或 Antigravity 时，仍要求这里留空并关闭派发。可在[普通对话](installation.md#新建线程与发送下一轮)单独指定当轮提示词。 |
 | 模型绑定 | [“自动分配”](#自动分配模型)（`{"slot":"default"}`）从合规候选中选模型。也可点“指定模型”，从已保存目录选首选模型，或展开“高级 · 手填模型”填写后端和完整引用，如 `native` 和 `router/vendor/chat`。 |
 | 请求模式与权限上限 | `mode` 选 `plan` 或 `agent`。`permission_ceiling` 可勾选写文件、Shell、MCP、子任务（`file_write`、`shell`、`mcp`、`task`）。**全不勾选即四项全禁**（`[]`）。勾选只设上限，实际权限由 Core 核定。 |
 | 工作目录 | 恒星选“继承工作目录”（`worktree=inherit`）。“独立检出”（`isolated`）仅供持久 Core 中可写的 Native 行星使用，禁用 Shell 和 MCP。[权限与隔离](architecture.md#core-同级-worktree) |
@@ -582,21 +611,23 @@ Windows 本机登录若报 `runtime_directory_error`，请检查[实例运行子
 
 **项目角色可随 Git 分享。** 项目角色只供手选和群星使用。勿填凭据或本机配置。覆盖同 ID 的工作区或全局角色时，须沿用最近一层已启用版本的种类、职责、首选和所有备用项（含顺序与强度）以及目录策略，模式与权限只能收窄。换绑请用新 ID 并显式选择。[覆盖校验](../../internal/agentprofile/resolve.go)
 
-填好后点“新建…”或“保存…”，核对工作区、物理层、模板 ID、基准版本、模式和权限。新建时选了启用，请点“确认新建并启用”。新建要求该层尚无同 ID 文件（`absent`），编辑会整份替换所读版本。保存不启动任务。启用后可在“有效”中预检，再单独[选用角色](installation.md#在新对话中选用角色)。
+新建时点“新建…”，核对工作区、物理层、模板 ID、模式和权限。选了启用时，请点“确认新建并启用”。新建要求该层尚无同 ID 文件（`absent`）。
+
+编辑已有角色时，只改显示名或提示词等内容，点“保存”可直接写入。更改种类、职责、启用状态、模式、工作目录策略、权限、输入输出类型、模型或强度时，须再核对版本和变更。已启用的工作区或项目角色可能遮蔽下层同 ID 角色时，也要确认。保存会整份替换所读版本，不启动任务。启用后可在“有效”中预检，再单独[选用角色](installation.md#在新对话中选用角色)。
 
 ### 自动分配模型
 
 **恒星由谁选？** 使用“自动分配”的恒星首次启动时（包括未指定监督模型的群星工作流），Core 先按权限、任务类型和输入输出筛选已配置的模型。只有一个可用项就直接使用。多个可用项时，**StarsCode 会尝试向当前配置的主模型额外发送一次选模请求，可能单独计费**。预检只给出可行示例。普通无模板聊天、显式固定模型、按顺序尝试备用项、续聊和恢复都不发这次请求。
 
 - 选模只提供任务开头最多 4096 个 UTF-8 字节的文字节选、角色职责、是否监督工作流、输入类型和候选模型及能力。会遮盖识别出的路径，不附带历史、附件内容、规则或角色提示词。请先确认主模型适合接收这段文字。
-- 主模型可用 Native 直连 API，或隔离、只读且禁用工具的 Codex、官方直连 Claude Code。Kimi Code、Antigravity CLI 和通用 ACP 不支持隔离选模。遇到多个候选，请在角色中“指定后端和模型”，或给群星指定节点模型或“本次主模型”。
-- 若出现 `model_route_failed`，任务没有启动，但选模可能已计费。StarsCode 不自动重试选模，Codex 内部是否重试无法保证。核对后再手动发送。[请求内容](../../internal/core/star_route.go) · [官方程序限制](../../internal/core/official_route.go)
+- 主模型可用 Native 直连 API，或隔离、只读且禁用工具的 Codex、官方直连 Claude Code。Kimi Code、Antigravity CLI 和通用 ACP 不支持隔离选模。需要明确目标时可直接为角色指定模型，或在群星选择节点模型或“本次主模型”。
+- 主模型不支持选模、调用失败或返回的目标不在候选中时，只要请求未取消，Core 就采用首个通过预检的候选执行一次，不会重发选模请求。失败的选模尝试仍可能计费。若桌面收到 `model_route_failed` 并显示任务未启动，可核对列出的可用候选后点选提交。[选模请求](../../internal/core/star_route.go) · [启动选择](../../internal/core/turn.go)
 
-**行星由谁选？** 正在执行的主 Agent 或群星恒星直接选择合规的行星模型，省略时采用合规预选项，无需另发选模请求。模型预选优先考虑对应[用途槽](#模型角色)和父模型。固定绑定、已启动的任务和续接不能通过派发参数改选。[普通任务](tools.md#普通任务分派) · [群星监督](tools.md#工作流监督)
+**行星由谁选？** 正在执行的主 Agent 或群星恒星直接选择合规的行星模型，省略时采用合规预选项，无需另发选模请求。模型预选优先考虑对应[用途槽](#模型角色)和父模型。普通委派可为新行星显式指定符合条件的已配置模型，包括原有固定绑定的行星。该选择仅影响本次任务。续接不能改派，群星仍受冻结图约束。[普通任务](tools.md#普通任务分派) · [群星监督](tools.md#工作流监督)
 
 ### 归档与删除角色
 
-在具体层打开角色，点“停用并归档…”或“永久删除…”，核对目标和版本后确认。归档保留文件，编辑后仍为归档状态。要重新启用，点“恢复启用…”，核对原配置、调整权限并确认恢复。永久删除无法撤销。
+在具体层打开已启用的角色，点“停用并归档…”，核对目标和版本后确认。归档保留文件，编辑后仍为归档状态。打开归档版本详情，可点“恢复启用…”核对原配置、调整权限并确认恢复。只有归档版本详情提供“永久删除…”，确认后无法撤销。角色模板不会随会话自动清理。
 
 归档和删除只影响所选层。下层同 ID 的角色可能重新生效，恢复时又可能被遮蔽。请在“有效”中核对并重新选择，旧引用不会自动改绑。已有会话继续使用[冻结副本](database.md#轮次绑定与规则记录)。
 
@@ -611,7 +642,7 @@ Windows 本机登录若报 `runtime_directory_error`，请检查[实例运行子
 
 ### 从群星预设新建
 
-在桌面端点 **群星 → 使用预设**，或在[模板管理](installation.md#管理工作流模板)切到“内置预设”。六套流程默认未启用。浏览、切换和放弃未提交的草稿不写文件，也不请求模型。打开项目后，选中流程即可核对步骤、要复用或补建的角色、权限和费用。
+在桌面端进入 **群星 → 执行台**，从星链下拉框选预设，或在[星链工作流](installation.md#管理工作流模板)切到“内置预设”。六套流程默认未启用。浏览、切换和放弃未提交的草稿不写文件，也不请求模型。打开项目后，选中流程即可核对步骤、要复用或补建的角色、权限和费用。
 
 | 预设 | 必经阶段，最后一步为终点 | 可退回的阶段 | `workflow_preset` |
 | --- | --- | --- | --- |
@@ -622,26 +653,26 @@ Windows 本机登录若报 `runtime_directory_error`，请检查[实例运行子
 | 前后端联调 | 后端开发 → 前端开发 → 测试验证 | 验证退回后端或前端 | `fullstack` |
 | 调研与文档 | 技术调研 → 文档编写 → 人工验收 | 验收退回编写 | `docs` |
 
-每图由一颗恒星向每颗行星[委派并传递任务摘要](#快捷连线)。相邻阶段另传各自的文本产物。每条返工路径限退一次，默认不自动重试，全图最多尝试 64 次。人工验收由人放行或退回，无角色、模型或输出。[预设图](../../desktop/ui/src/workflow-presets.ts) · [审阅与返工](tools.md#工作流监督)
+每图由一颗恒星向每颗行星[委派并传递任务摘要](#快捷连线)。相邻阶段另传各自的文本产物。带返工边的预设默认单边返工初始 2 次、运行期冻结上限 4 次，默认节点重试 2 次，全图最多尝试 128 次。人工验收由人放行或退回，无角色、模型或输出。[预设图](../../desktop/ui/src/workflow-presets.ts) · [审阅与返工](tools.md#工作流监督)
 
-**已有相同工作流时**，窗口会跨页核对当前生效的完整图和角色版本。只有一份且角色精确匹配时自动选中。多份匹配时请先选一份。需要手动核对的候选可在“高级选项 → 已有工作流”选择。填写任务点“运行”即可预检并启动，不重存图或角色，也不需要两项管理权限。改过连线、节点模型等内容的图会保留原样，可从“我的工作流”[手动运行](installation.md#启动工作流)，或用新 ID 另建。
+**已有相同工作流时**，窗口会跨页核对当前生效的完整图和角色版本。只有一份且角色精确匹配时自动选中。多份匹配时请先选一份。需要手动核对的候选可在“高级选项 → 已有工作流”选择。填写任务点“启动任务 →”即可预检并启动，不重存图或角色，也不需要两项管理权限。改过连线、节点模型等内容的图会保留原样，可从“我的星链”[手动运行](installation.md#启动工作流)，或用新 ID 另建。
 
 **新建时无需先建角色。** 图和补建的角色默认保存在全局，跨项目可用。展开“高级选项”可改“保存范围”、ID 和本次主模型，或手选角色。改范围会重新核对引用。工作区模板只用于本机当前项目目录，**项目层的图和角色可能随 Git 分享**，勿填凭据或宿主配置。
 
 - **自动配齐**。新角色只处理文本，继承工作目录，自动分配模型。窗口从图所在层及更低层查找各 ID 的最高优先级活动版本，只考虑当前项目生效的角色。只有一个角色符合上述设置，且种类、职责、中文或英文预设指令、模式和最小权限全部匹配时，才自动复用。没有或有多份时，默认用空闲 ID 新建。固定模型、自定义指令或额外权限须手动核对选用。复用不改原模板。
 - **核对权限**。预设首页按本次模式、职责和恒星权限显示可用上限。“高级选项”保留角色原始声明。即使模板勾选了写文件、Shell 或 MCP，`plan` 模式和 `explore` 职责下这些权限也不生效。行星不能超出恒星的权限或再次派发。
-- **默认授权**。快速定位、独立审查的协调恒星用 `general`、`plan`，仅有派发权。其余恒星用 `general`、`agent`，另加下级需要的写文件或 Shell 权限，**恒星自身也可行使这些权限，Shell 能修改文件**。探索、审查和调研行星只读，开发、修复和编写行星仅预选写文件，测试验证行星仅预选 Shell。可逐项撤销新角色的预选权限，缺少必要权限时会停止，不自动扩权。
-- **后续复用**。补建的是已启用的普通角色模板，可供其他工作流选用。恒星可用于[新对话](installation.md#在新对话中选用角色)。全局和工作区行星还可按上级权限和目录规则参与[普通任务分派](tools.md#普通任务分派)。项目行星及被它遮蔽的版本不能参与普通自动派发。
+- **默认授权**。快速定位、独立审查的协调恒星用 `general`、`plan`，仅有派发权。其余恒星用 `general`、`agent`，另加下级需要的写文件或 Shell 权限，**恒星自身也可行使这些权限，Shell 能修改文件**。探索、审查和调研行星只读，开发与修复行星预选写文件与 Shell，文档编写行星预选写文件，测试验证行星预选 Shell；高级选项另提供官方 CLI 兼容（写入+Shell+MCP）快捷方案。缺少必要权限时会停止，不自动扩权。
+- **后续复用**。补建的是已启用的普通角色模板，可供其他工作流选用。恒星可用于[新对话](installation.md#在新对话中选用角色)。全局、工作区和项目行星还可按上级权限和目录规则参与[普通任务分派](tools.md#普通任务分派)。可显式给出有效的项目行星引用，被遮蔽的同名版本不可用。
 
-**选择保存还是运行。** “仅启用”无需任务正文，只补建缺项并回读，有权限时自动预检，不调用模型、不启动。填好“本次任务”后点“启用并运行”，一次授权保存和启动。窗口先逐项保存角色，再用回执中的版本新建图，不覆盖已有文件。按同一主模型选择预检时，报告缺失、版本失效或有节点被拒绝都会阻止启动。“有条件”会列明限制，由 Core 在运行时核实。运行按用量计费，[自动选模](#自动分配模型)可能额外计费。
+**选择保存还是运行。** “仅启用”无需任务正文，只补建缺项并回读，有权限时自动预检，不调用模型、不启动。填好“本次任务”后点“启用并启动 →”，一次授权保存和启动。窗口先逐项保存角色，再用回执中的版本新建图，不覆盖已有文件。按同一主模型选择预检时，报告缺失、版本失效或有节点被拒绝都会阻止启动。“有条件”会列明限制，由 Core 在运行时核实。运行按用量计费，[自动选模](#自动分配模型)可能额外计费。
 
 **来源和版本。** 从预设新建的图与补建的角色会记录上表中的可选字段 `workflow_preset`。已有和复用的模板不补写、不改修订。编辑、归档和恢复保留原声明。有值时它参与[修订计算](#模板作用域与版本)，省略时原有哈希不变。该字段可用于[筛选角色](#浏览与预检角色)，不能证明内容匹配，也不授予权限。
 
 **写入可能部分成功。** 失败、断线或切换项目时，后续步骤停止。窗口保留草稿，已建项不回滚。请逐项核对“复用”“已新建”“已拒绝”“未提交”和“结果未知”。
 
-**角色或工作流写入结果未知时**，可以点“暂时收起”回到目录，也可以直接关闭模板管理弹窗。请保持应用窗口打开，草稿和请求 ID 只保留在该窗口内。
+**角色或工作流写入结果未知时**，可以点“暂时收起”回到目录，也可以切回执行台。请保持应用窗口打开，草稿和请求 ID 只保留在该窗口内。
 
-1. 重新连接并回到原项目。点“模板管理 → 查看操作”，或点“使用预设”恢复原操作。
+1. 重新连接并回到原项目。点“星链工作流 → 查看操作”，或点“内置预设”恢复原操作。
 2. 恢复对应的读取权限后，点“重读原目标”。对照原保存范围和当前生效的文件。重读只能显示当前状态，无法补回丢失的回执。
 3. 核实后点“已核实当前文件”解除锁定。需要继续时点“保留草稿，重新核对”，再次确认后只补缺项。
 
@@ -649,15 +680,15 @@ Windows 本机登录若报 `runtime_directory_error`，请检查[实例运行子
 
 ### 浏览与预检工作流
 
-日常运行可直接从[群星首页](installation.md#启动工作流)选择已启用工作流。**保存范围**决定哪些项目能使用模板。**工作目录**决定这次任务在哪里执行。全局模板既可以在选定的项目中使用，也可以在独立的全局工作目录中使用。浏览和预览都不会创建目录。首次使用全局工作目录时，请核对路径并点“创建并使用此目录”，再确认启动。
+日常运行可直接从[群星 → 执行台](installation.md#启动工作流)选择已启用工作流。**保存范围**决定哪些项目能使用模板。**工作目录**决定这次任务在哪里执行。全局模板既可以在选定的项目中使用，也可以在独立的全局工作目录中使用。浏览和预览都不会创建目录。首次使用全局工作目录时，请核对路径并点“创建并使用此目录”，再确认启动。
 
-在[“群星 → 模板管理”](installation.md#管理工作流模板)切到“我的工作流”。打开项目后默认显示“当前生效”，按**项目 → 工作区 → 全局**的顺序，取每个 ID 的首个活动版本。展开“高级筛选”，选全局、工作区或项目的“全部版本”，可查看该[物理层](#模板作用域与版本)的归档、被遮蔽或引用失效的图。这里的筛选只影响浏览，不改变新建位置。用“上一页”“下一页”按 ID 翻页，点一项核对完整版本、预算、终点、节点和连线。若有效目录读取失败，可按范围查找仍能安全读取的声明。
+在[“群星 → 星链工作流”](installation.md#管理工作流模板)切到“我的星链”。打开项目后默认显示“当前生效”，按**项目 → 工作区 → 全局**的顺序，取每个 ID 的首个活动版本。展开“高级筛选”，选全局、工作区或项目的“全部版本”，可查看该[物理层](#模板作用域与版本)的归档、被遮蔽或引用失效的图。这里的筛选只影响浏览，不改变新建位置。用“上一页”“下一页”按 ID 翻页，点一项核对完整版本、预算、终点、节点和连线。若有效目录读取失败，可按范围查找仍能安全读取的声明。
 
 点“预检”检查已保存且生效的图。点结果定位节点、连线或字段。标识缺失或重复时请核对原声明。行星因恒星无法派发而被拒绝时，先查恒星的派发权限、全局任务开关、深度和节点上限，以及模型是否支持委派。模型、只读、审批或角色版本错误按对应节点处理。“有条件”可能需核验实际父调用、独立检出或人工审批，也可能表示行星获准运行但权限被恒星收窄。
 
 **Native 只读派发**可用 `general` 恒星、`plan` 模式并只勾选“派发任务”（`task`）。`explore` 始终只读。给只读恒星补上派发权仍不能让行星使用 Shell。**测试需要 Shell** 时，验证行星须用 `agent` 并有 `shell`，恒星须用 `general`、`agent` 并至少有 `task` 和 `shell`。这也允许恒星自己执行 Shell，命令可以改文件。
 
-到“恒星与行星 → 角色管理”核对权限。角色更新、归档或被遮蔽（`profile_conflict`）后，在报告指明的具体层编辑图，重选生效的角色版本，按需改选模型，保存后重新预检。[诊断原因](architecture.md#模板接口与预检)
+到“群星 → 星球角色”核对权限。角色更新、归档或被遮蔽（`profile_conflict`）后，在报告指明的具体层编辑图，重选生效的角色版本，按需改选模型，保存后重新预检。[诊断原因](architecture.md#模板接口与预检)
 
 “新会话预览”取自尚未加载的当前文件，“新会话已加载”对应当前已加载的保存版本。预检按实际端口核对模态，不固定快照，也不保证运行时准入。改稿、切换目标或重新连接后，请重新预检。
 
@@ -666,13 +697,16 @@ Windows 本机登录若报 `runtime_directory_error`，请检查[实例运行子
 点“空白新建”从全局草稿开始。打开项目后可在“高级选项 → 保存范围”改为工作区或项目，已绑定的角色会重新核对。已有工作流点“编辑”，按原物理层和所读版本保存，不迁移。只有管理权限而没有读取权限时，只能新建。**项目层可随 Git 分享，勿填凭据、宿主路径或本机配置。** 覆盖同 ID 活动宿主图时只能改显示名、布局或降低预算。
 
 1. 在“工作流与预算”填写显示名和次数上限。新图 ID 由名称预填，可修改。已有图的 ID 只读。节点、端口和连线也会预填可改的 ID。[多语标识](#名称与标识)在图和引用中均保留原文。新图的默认重试、单边返工上限、总尝试上限分别为 0、2、64。
-2. 点“添加恒星”“添加行星”或“添加人工门”。为恒星和行星选择对应模板，核对种类、模态、权限和提示词后点“绑定此版本”。候选只从图所在层及更低层取同 ID 的最高活动版本。图通过精确版本引用角色。缺少角色读取权限时仍可看原引用，不能选择新角色。
+2. 点“添加恒星”“添加行星”或“添加人工门”。为恒星和行星选择对应模板，核对种类、模态、权限和提示词后点“绑定此版本”。也可在节点属性中点“新建角色”或“编辑角色”，完成后返回画布核对版本。候选只从图所在层及更低层取同 ID 的最高活动版本。图通过精确版本引用角色。缺少角色读取权限时仍可看原引用，不能选择新角色。
 
    在“节点模型”中为使用自动分配的角色指定模型，或点“自动分配”清除指定。同一角色可在不同节点使用不同模型。节点的 `model` 须为完整的 `实例 ID/模型键`。角色已固定时不能覆盖，人工门没有模型。恒星优先使用[本次主模型](installation.md#启动工作流)，其次用图中指定的模型。行星优先用图中指定的模型。其余按[自动分配](#自动分配模型)处理。
 
 3. 选中最后一个阶段并点“设为终点”。可用[快捷连线](#快捷连线)，也可在节点属性中设置端口，再点“添加连线”。在“选择或新建类型”复用图内类型 ID 和对应模态，或点“自定义类型…”输入新值。用画布或下拉框选端点，指定关系、连线 ID 及适用的端口或返工次数。产物两端的类型 ID 和模态须匹配，一个输入只接一个生产者。表单点“确认添加”才写入草稿。在“连线”列表选中一条可修改或删除。
-4. 用“节点属性”或“连线”收起和展开侧面板。拖动节点或聚焦画布中的节点后用方向键移动，按住 `Shift` 微调。自动排布只供查看，移动后的位置随图保存并参与版本计算。改节点或端口 ID 时，编辑器同步更新归属明确的引用。删除前请核对关联连线和终点。
-5. 点“新建…”或“保存…”，核对工作区、物理层、ID、基准版本和整张图，再点“确认新建”或“确认保存”。先确认或取消未完成的连线。未保存的改动不能预检。保存后请从“我的工作流”重选当前生效的版本并预检。点“返回”时可保留或明确放弃改动，关窗不会保存草稿。
+4. 用“节点属性”或“连线”收起和展开侧面板。拖动节点或聚焦画布中的节点后用方向键移动，按住 `Shift` 微调。自动排布只供查看，移动后的位置随图保存并参与版本计算。改节点或端口 ID 时，编辑器同步更新归属明确的引用。
+5. 在草稿中删除单条连线、移除没有关联连线或终点的节点，或移除终点标记，都会立即生效。下次改动草稿前可点“撤销”恢复刚移除的一项。移除端口或有关联的节点仍须核对影响并确认。
+6. 尚未编排完成时可点“暂存草稿”，在本窗口从“查看操作”继续编辑。要正式保存，先确认或取消未完成的连线，再点“新建…”或“保存”。编辑原版本时，仅改显示名或节点布局可直接保存。新建，或修改节点、人工门、必经属性、终点、连线、端口、次数上限、角色引用或指定模型，以及启用的图可能遮蔽下层同 ID 工作流时，请在确认页核对工作区、物理层、ID、基准版本和整张图，再点“确认新建”或“确认保存”。启用前须通过完整校验。选中已启用的有效版本，点“使用此星链 →”回到执行台。
+
+未保存的改动不能预检。点“返回”时可保留或明确放弃改动，关窗不会保存草稿。
 
 ### 快捷连线
 
@@ -684,9 +718,9 @@ Windows 本机登录若报 `runtime_directory_error`，请检查[实例运行子
 
 ### 核实工作流写入结果
 
-在“我的工作流”打开目标版本，点“归档…”保留文件，或点“永久删除…”移除文件，核对原物理层和版本后确认。即使角色已失效，也能按图自身版本撤下。下层同 ID 的活动图可能重新生效。用“高级筛选”选原范围的“全部版本”找回归档图。编辑归档图会保留归档状态，须单独点“恢复…” → “确认恢复”才重新启用。已启动实例沿用[冻结副本](database.md#工作流实例与产物)。
+在“我的星链”打开已启用的模板，点“归档…”，核对原物理层和版本后确认。归档保留文件，不按时间清理。即使角色已失效，也能按图自身版本撤下。下层同 ID 的活动图可能重新生效。用“高级筛选”选原范围的“全部版本”找回归档图。编辑归档图会保留归档状态，须单独点“恢复…” → “确认恢复”才重新启用。只有归档版本详情提供“永久删除…”，确认后无法撤销。已启动实例沿用[冻结副本](database.md#工作流实例与产物)。
 
-- **操作成功**后，有读取权限时窗口重读原层，有工作区时还会核对有效版本。重读不会自动改选工作流。
+- **操作成功**后，有读取权限时窗口重读原层，有工作区时还会核对有效版本。回读版本与回执一致、当前生效且无诊断时，可按权限在完成页直接点“预检”或“运行…”，无需回目录重选。保存本身不会启动工作流。
 - **版本冲突**（`workflow_conflict`）或连接更换后，可点“查看草稿”检查画布和未确认的连线。需要重新连接或切回原工作区时，点“暂时收起”，再从“查看操作”返回。恢复读取权限后，点“重读原目标”对照原物理层、同一 ID 的文件和草稿。
 - **结果未知**时，保留原请求 ID，核实前切勿重复提交。重读只能确认当前文件，无法证明哪次操作改变了它。核实后可点“已核实，返回目录”，也可保留草稿继续编辑。
 - **保留草稿**需要原工作区的管理权限。新建时若该层没有同 ID 文件，点“保留草稿，继续编辑”可沿用原 ID。已有同名文件时请修改 ID。尚未填写合法 ID 的新稿可直接继续填写。编辑已有图时，只有文件仍在且启用状态未变，才能选“保留草稿，改用此版本编辑”。请手动合并更改并重新确认，保存会整份替换刚核对的版本。
@@ -729,14 +763,14 @@ Windows 本机登录若报 `runtime_directory_error`，请检查[实例运行子
 
 | 字段 | 默认值 | 约束 |
 | --- | --- | --- |
-| `max_iterations` | `0` | 整数 0–256。省略或设为 0 时不限步数。正数限制 Native 本次提交共享的逻辑模型请求数，Core 对 Codex、Claude 和 ACP 调用拒绝有限步数 |
-| `max_duration` | `"30m"` | Go duration 字符串，范围 1 秒至 24 小时（含边界），如 `"1.5s"`、`"1m30s"`。人工交互期间仅暂停发起调用的有效耗时 |
-| `repeat_limit` | `3` | 整数 2–8。相同工具批次连续达到此次数，或两个不同批次交替达到此对数，结束当前 Native 会话运行 |
+| `max_iterations` | `0` | 整数 0–256。省略或设为 0 时不限步数。正数仅限制 Native 本次提交共享的逻辑模型请求数。Codex、Claude Code、ACP 和 Antigravity CLI 忽略步数限制，仍受时间预算约束 |
+| `max_duration` | `"60m"` | Go duration 字符串，范围 1 秒至 24 小时（含边界），如 `"1.5s"`、`"1m30s"`。人工交互期间仅暂停发起调用的有效耗时 |
+| `repeat_limit` | `5` | 整数 2–8。相同工具批次连续达到此次数，或两个不同批次交替达到此对数，结束当前 Native 会话运行。成功的只读轮询不计入，失败读取仍计入 |
 | `compaction.enabled` | `true` | 控制 Native 自动压缩、超限重试及[交接导入是否允许使用显式压缩模型](#交接时的压缩)。关闭后仍可在本机精简交接资料，基础上下文打包始终启用 |
 | `skills.enabled` | `true` | 技能发现、有界提示词目录、工具、补全和技能 slash 展开。规则与 `chat.commands` 独立可用 |
 | `task.enabled` | `true` | 子任务工具和委派提示 |
-| `task.max_concurrency` | `2` | 整数 1–16。同一 Core 代次内所有工作区和任务树共用这些执行槽，由同一 FIFO 队列发放 |
-| `task.max_depth` | `1` | 根深度为 0。默认只有主 Agent 可以派发。设为 0 禁止派发，设为 2–8 允许在已有权限内多层派发 |
+| `task.max_concurrency` | `4` | 整数 1–16。同一 Core 代次内所有工作区和任务树共用这些执行槽，由同一 FIFO 队列发放 |
+| `task.max_depth` | `2` | 整数 0–8。根深度为 0，默认允许子任务再委派一级。设为 0 禁止派发，设为 1 仅根可派发。子任务仍受父级权限限制 |
 | `task.max_tree_nodes` | `128` | 整数 1–256。Core 按节点 ID 跨轮去重计数，包含根节点 |
 | `web.enabled` | `true` | 内置网页工具、web 子任务入口及搜索后端初始化 |
 | `commands.<name>.description` | 空 | 模板说明 |
@@ -745,7 +779,7 @@ Windows 本机登录若报 `runtime_directory_error`，请检查[实例运行子
 | `web.searxng_url` | 空 | searxng 必填 HTTP(S) 基址，无 userinfo；末尾追加 `/search`，勿带尾斜杠或查询参数 |
 | `web.tavily_key` | 空 | tavily 必填密钥 |
 
-省略 `chat`、使用 `chat: null` 或省略单项时使用默认值。三个运行上限字段的显式 `null` 和错型值都会报错。Native 每次用户提交新建预算，父会话、子任务和自动压缩共享。TUI 的 `/compact` 仅提示使用自动压缩。Codex、Claude 和 ACP 根轮受 `max_duration` 和已设置的 IPC 墙钟截止约束，子任务受祖先余量及更早的截止约束。[执行流程](architecture.md#执行流程) · [Core 任务树准入](architecture.md#core-任务树准入) · [本机 IPC 线协议](architecture.md#本机-ipc-线协议)
+省略 `chat`、使用 `chat: null` 或省略单项时使用默认值。三个运行上限字段的显式 `null` 和错型值都会报错。Native 每次用户提交新建预算，父会话、子任务和自动压缩共享。TUI 的 `/compact` 仅提示使用自动压缩。Codex、Claude、ACP 和 Antigravity CLI 根轮受 `max_duration` 和已设置的 IPC 墙钟截止约束，子任务受祖先余量及更早的截止约束。[执行流程](architecture.md#执行流程) · [Core 任务树准入](architecture.md#core-任务树准入) · [本机 IPC 线协议](architecture.md#本机-ipc-线协议)
 
 每次加载配置都会校验 `chat.task.max_concurrency`、`chat.task.max_depth` 和 `chat.task.max_tree_nodes`，包括 `chat.task.enabled` 为 `false` 时。显式 `null`、非整数或越界值会导致配置加载失败，Core 返回 `config_error`。深度和节点数上限在建树时冻结。所有工作区和版本共享本代 Core 首次成功加载时确定的执行槽数，调整槽数须重启 Core。[Core 任务树准入](architecture.md#core-任务树准入) · [执行槽调度](architecture.md#core-执行槽调度)
 
@@ -755,7 +789,11 @@ Windows 本机登录若报 `runtime_directory_error`，请检查[实例运行子
 
 ## MCP
 
-`mcp.enabled` 默认为 true。设为 false 时不校验服务依赖、不解析其密钥、不注册工具或创建连接；JSON 字段和类型仍严格解码。
+在桌面 **设置 → 工具与 MCP** 可启停全部服务，添加、编辑、停用或删除单个服务。可配置本机程序与参数、远程地址、环境变量或请求头的凭据引用。更换地址时请重新指定凭据。每个服务可设 `enabled`、`allow_tools` 和 `deny_tools`，按区分大小写的 glob 过滤工具。允许列表为空时允许全部，禁用规则优先。
+
+选择项目并保存后点“探测工具”。`mcp_probe` 按当前项目、保存版本和服务标识核对目标，可能启动本地进程或发起网络连接。只在信任该服务时探测。探测只握手、列举工具并展示过滤结果，不调用业务工具。配置已变更时请重新读取后再操作。
+
+`mcp.enabled` 默认为 true。某个服务的环境变量或请求头凭据不可用时，在调用或探测该服务时报告，不影响其他服务和普通文字对话。设为 false 时不校验服务依赖、不解析其密钥、不注册工具或创建连接；JSON 字段和类型仍严格解码。
 
 每个服务位于 `mcp.servers.<name>`，名称只含字母、数字、`_`、`-`。
 
@@ -764,8 +802,9 @@ Windows 本机登录若报 `runtime_directory_error`，请检查[实例运行子
 | `type` | `stdio`、`http`、`sse`、`remote`；运行时另接受 local 作为 stdio 别名；省略时有 command 则 stdio，仅有 url 则 remote |
 | `command`、`args`、`env` | stdio 的程序（必填）、参数数组、环境覆盖值 |
 | `url`、`headers` | 远端必填的绝对 HTTP(S) URL、请求头 |
+| `initialization_timeout_ms` | 启动与首次握手、手动探测的超时，默认 `30000` 毫秒，可按服务设置 1–600000 的整数，仍受更早的调用截止时间限制 |
 
-`http` 使用 Streamable HTTP；`sse` 使用 HTTP+SSE；`remote` 先尝试前者，仅在确认不受支持时回退。首次调用时连接，按会话 / 服务复用，失败连接失效，Engine 退出时关闭；连接初始化限时 15 秒。stdio 调用取消或超时时关闭管道、终止进程树并等待回收；下次调用重新连接。plan 禁止连接和调用，见[工具](tools.md)。
+`http` 使用 Streamable HTTP；`sse` 使用 HTTP+SSE；`remote` 先尝试前者，仅在确认不受支持时回退。首次调用时连接，按会话 / 服务复用，失败连接失效，Engine 退出时关闭。stdio 调用取消或超时时关闭管道、终止进程树并等待回收；下次调用重新连接。plan 禁止连接和调用，见[工具](tools.md)。
 
 ## 模型元数据
 

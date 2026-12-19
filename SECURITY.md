@@ -4,7 +4,7 @@ Native `agent` mode executes tools directly with the current OS account's filesy
 
 Native `plan` blocks file writes, shell and MCP in both the tool list and the execution entry point. Descendants inherit these restrictions, and explore tasks always use plan. Plan can contact providers and enabled web services. Persistent plan sessions save conversations and summaries locally. See [tool registry](internal/tools/registry.go).
 
-In both modes, `glob` and `grep` use a directory handle rooted at the session workspace. Explicit paths must stay within that workspace and cannot traverse symbolic links or Windows junctions. Traversal skips links, junctions and special files and always prunes `.git`, `.cache` and `node_modules`. Control `.gitignore` filtering with `respect_gitignore`. See [workspace search](docs/wiki/tools.md#工作区搜索).
+In both modes, `glob` and `grep` default to the session workspace and accept explicit absolute paths in non-isolated workspaces, following safe directory links and Windows junctions while detecting cycles and skipping special files. By default they prune `.git`, `.cache` and `node_modules`; explicit paths or `respect_gitignore: false` can inspect dependency or cache directories while `.git/objects` remains protected. Isolated worktrees stay strictly within the worktree root. See [workspace search](docs/wiki/tools.md#工作区搜索).
 
 Disabled capabilities are omitted from the tool registry. The web switch governs built-in web tools and web child tasks. Shell and MCP networking follows OS permissions. See [configuration switches](docs/wiki/configuration.md).
 
@@ -14,7 +14,7 @@ Session file I/O lock waits observe cancellation and deadlines. Appends recheck 
 
 Healthy MCP connections are cached per session and server, including across child task continuation. Engine shutdown seals that cache and closes the connections concurrently. It closes the Store after all active writers have exited within the grace period and reports a teardown timeout if a writer remains. [Engine lifecycle](docs/wiki/architecture.md#错误与取消)
 
-`read` accepts regular files. The default scan records a write proof only after it validates all raw bytes as UTF-8 and reaches EOF within 8 MiB. Fast pages, including those for oversized files, preserve any existing proof. Each page fits the registry limit and a 16 KiB cap on serialized JSON.
+`read` accepts regular files. Both full scans within 8 MiB and paginated reads (including oversized files) compute and record a full-file SHA-256 write proof while verifying file metadata consistency. Each page fits the registry limit and a 32 KiB cap on serialized JSON.
 
 The built-in `write` and `edit` tools recheck the raw bytes of existing files against a current-session proof or an explicit `expected_sha256`. When both are present, both must match. Proofs are kept in memory by the current Engine. A missing target with a proof causes a deletion conflict. A new `write` publishes exclusively, preserving a directory entry created first by a competing process. External editors and shell commands can still change existing files between the check and replacement.
 

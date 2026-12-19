@@ -6,11 +6,19 @@
 
 ## Core Capabilities
 
-- **Work with multiple agents.** Connect the Native agent directly to model APIs, use official coding agents or add a trusted local ACP program. Follow each subtask in the task tree and inspect Git diffs alongside the conversation.
-- **Reuse a Constellation workflow.** Start from a preset or connect roles on the [canvas](docs/wiki/installation.md#管理工作流模板). Choose a model for each step or let StarsCode select one. Set dependencies, review loops and optional human checkpoints.
-- **Switch agents in one conversation.** In a regular chat without a role template, [preview and edit shared context](docs/wiki/installation.md#管理共享资料) before handing off text. Attachments stay behind. Authorized lead agents can retrieve excerpts in read-only mode.
+- **Use the [Agent and Stars panels](docs/wiki/installation.md#切换工作台).** In Agent, chat through a Native model API, an official coding agent or a trusted local ACP program. Use Role and Subagents to override the prompt or child model for a task, follow the task tree and inspect Git diffs.
+- **Run workflows in Stars.** Manage stars and planets in Roles. Choose a preset or [connect nodes](docs/wiki/installation.md#管理工作流模板) in Chains. Launch tasks, inspect artifacts, approve work and request revisions in Console. Automation history stays separate from regular chats.
+- **Switch agents in one conversation.** If a connection becomes unavailable and its saved identity is intact, choose another model to take over a regular chat’s text history. If delivery is uncertain, verify the original receipt first. Without a role template, [preview and edit shared context](docs/wiki/installation.md#管理共享资料) before handing off text. Attachments stay behind. Authorized lead agents can retrieve excerpts in read-only mode.
 - **Set prompts, permissions and usage access.** Write [per-model instructions](docs/wiki/skills.md#模型提示词) and limit tools by [role](docs/wiki/configuration.md#角色模板). Check [Codex and Antigravity quotas](docs/wiki/installation.md#用量与配额) on demand and inspect model calls and cache hit rates. Usage access is on by default and can be disabled per instance. Quotas are never polled in the background.
-- **Move between desktop and terminal.** The lightweight Windows app uses WebView2, defaults to dark mode and offers six light and dark palettes, autosave and quick navigation with `Ctrl+K`. Close the window and [take over a running task in the TUI](docs/wiki/usage.md#跨端续聊与接管) on the same machine with the same account and configuration.
+- **Move between desktop and terminal.** The lightweight Windows app uses WebView2, defaults to dark mode and offers six light and dark palettes, autosave and quick navigation with `Ctrl+K`. Both the desktop app and TUI let you [browse by turn](docs/wiki/installation.md#阅读根输出与历史). Expand the execution summary after a turn ends to inspect thinking and tool activity. Close the window and [take over a running task in the TUI](docs/wiki/usage.md#跨端续聊与接管) on the same machine with the same account and configuration.
+### In the current source build
+
+- **Follow busy conversations independently.** [Local IPC 2.0](docs/wiki/architecture.md#本机-ipc-线协议) uses six capability groups and a [shared contract](protocol/ipc-contract.json) for Go, Rust and TypeScript. Root events arrive in batches with cumulative acknowledgements. A slow subscription recovers from a fresh snapshot while other streams and commands continue on the same connection. Upgrade the clients and Core together.
+- **Read saved conversations even if a driver is removed.** [History replay](docs/wiki/architecture.md#轮次绑定与历史重放) uses committed records without loading the current model configuration or launching a backend. Resuming a turn requires a registered driver. If it is missing, Core returns `unknown_driver` and keeps the original binding.
+
+- **Review and rewind.** Inspect a turn’s diff on desktop, or enter `/rewind` on desktop or in the TUI. Restore code, rewind the conversation, or do both. Outside Git, only Native Write/Edit changes are protected. At a human gate, inspect the authorized artifact and attempt diff and send feedback with a denial.
+- **Manage history and workspaces.** [Archived conversations](docs/wiki/installation.md#改名与删除会话) stay archived until you restore or permanently delete them. Choose a local editor by path or start a separate Git worktree, compare changes with its base and clean up the directory while keeping the branch.
+- **Manage MCP servers.** In Settings → Tools & MCP, edit server connections and tool filters. Use `mcp_probe` to list tools on a saved server. Probing can start a local program or connect to a remote service.
 
 ## Constellation Workflows
 
@@ -33,13 +41,15 @@
 
 All six support [text handoff](docs/wiki/installation.md#预览与确认交接) between regular chat turns. Resuming an earlier thread requires verification and, for generic ACP, negotiated resume support. Agent handoff is unavailable in workflows.
 
-Delegation requires `Task` permission. Generic ACP subtasks require a shared workspace, no role template and a parent that does not require approval. Both ACP variants and Antigravity CLI require an empty effective rule set. Antigravity CLI accepts text only and denies operations that need live approval. [Driver capabilities and limits](docs/wiki/architecture.md#core-driver-注册与能力)
+Delegation requires `Task` permission. Generic ACP subtasks require a shared workspace, no role template and a parent that does not require approval. Both ACP variants and Antigravity CLI can receive additional rules with the input. Only Native enforces `chat.max_iterations`. Antigravity CLI accepts text only and denies operations that need live approval. [Driver capabilities and limits](docs/wiki/architecture.md#core-driver-注册与能力)
 
 ## Local-First & Permissions
 
 The local Go Core starts on demand, schedules tasks, saves conversations and exits when idle. StarsCode has no remote-control endpoint, cloud relay or usage telemetry. It separates official agent environments by instance and keeps credentials separate in isolated sign-in mode. Your chosen providers, agents and online tools may send task data to their services. A configured [compaction model](docs/wiki/configuration.md#交接时的压缩) may receive selected excerpts in a separately billed request. [Security and privacy](SECURITY.md)
 
-**Codex, Claude Code, Kimi Code and Antigravity CLI request full access by default.** They can run commands as your OS user and write outside the workspace. Before sending a task, you can select **Ask for approval** in [each connection](docs/wiki/configuration.md#官方连接权限). The agent decides when to ask. Only Native `plan` enforces read-only execution. Generic ACP programs manage their own permissions.
+**In the source build, regular chats default to Full Access on new and manually resumed turns.** Agents can run commands and write outside the workspace as your OS user without prompting. Review project trust and configure [`deny` and `ask` rules or official instance approval](docs/wiki/configuration.md#权限档位与工具规则) as needed. Role and parent limits, mandatory approvals and workflow human gates still apply. Use Native with `--mode plan` for strict read-only work. Generic ACP programs manage their own permissions.
+
+**Storage in the development build.** The persistent Core uses six SQLite tables in WAL mode at `<config>/platform/v2/core.db` as the sole source of platform state. Native keeps its private session store. Inputs, media, workflow artifacts, frozen templates and file snapshots remain separate. Back up the whole configuration directory. If the database is missing and older platform tree or routing JSONL logs exist, startup stops and preserves the files. There is no legacy reader or automatic import. Use a separate `STARSCODE_HOME` for a fresh setup. `--ephemeral` uses a private `:memory:` connection. IPC clients can check a write after a restart or tree deletion with [`get_command_receipt`](docs/wiki/architecture.md#跨重启核实写回执). Never resend an unknown operation automatically.
 
 ## Install
 

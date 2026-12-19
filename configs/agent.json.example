@@ -5,6 +5,11 @@
     "image": ""
   },
   "roles": ["reviewer", "主代理", "設計 / 🪐"],
+  "permissions": {
+    "deny": [],
+    "ask": [],
+    "allow": []
+  },
   "provider": {
     "deepseek1": {
       "display_name": "DeepSeek",
@@ -52,8 +57,8 @@
   },
   "chat": {
     "max_iterations": 0,
-    "max_duration": "30m",
-    "repeat_limit": 3,
+    "max_duration": "60m",
+    "repeat_limit": 5,
     "compaction": {
       "enabled": true
     },
@@ -62,8 +67,8 @@
     },
     "task": {
       "enabled": true,
-      "max_concurrency": 2,
-      "max_depth": 1,
+      "max_concurrency": 4,
+      "max_depth": 2,
       "max_tree_nodes": 128
     },
     "web": {
@@ -73,6 +78,16 @@
   },
   "mcp": {
     "enabled": true,
-    "servers": {}
+    "servers": {
+      "example": {
+        "enabled": false,
+        "type": "http",
+        "url": "https://example.invalid/mcp",
+        "initialization_timeout_ms": 30000,
+        "headers": { "Authorization": "{env:MCP_AUTHORIZATION}" },
+        "allow_tools": ["read_*", "list_*"],
+        "deny_tools": ["*_private"]
+      }
+    }
   }
 }
