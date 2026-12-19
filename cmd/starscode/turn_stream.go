@@ -16,7 +16,7 @@ import (
 
 const turnStatusInterval = 5 * time.Second
 
-var errIncompleteTurnStream = errors.New("JSON event stream incomplete: Core evicted the turn history")
+var errIncompleteTurnStream = errors.New("JSON event stream incomplete: missing turn history or run.finished")
 
 type turnStream struct {
 	target      localipc.RunParams
@@ -37,6 +37,7 @@ type turnEnd struct {
 
 type turnStatus struct {
 	state   string
+	head    int64
 	receipt coreclient.Receipt
 	err     error
 }
@@ -91,7 +92,7 @@ func (s *turnStream) follow(ctx context.Context, c *coreclient.Client, attach, e
 		return fmt.Errorf("turn_rules did not identify the root start for tree %s run %s", s.target.TreeID, s.target.RunID)
 	}
 	after := rules[0].StartSeq
-	if c.Negotiated().SupportsProfileModelCandidates() {
+	if c.Negotiated().Supports(localipc.GroupProfiles) {
 		// The initial decision is on the admission itself.
 		after--
 	}
@@ -105,19 +106,20 @@ func (s *turnStream) follow(ctx context.Context, c *coreclient.Client, attach, e
 	var end *turnEnd
 	var snapshotSkipped bool
 	var streamErr error
+	var applyErr error
 	apply := func(frame localipc.Frame) error {
 		switch f := frame.(type) {
 		case localipc.Event:
-			var err error
-			end, err = s.event(ctx, c, f.Event, fallback == nil)
-			return err
+			end, applyErr = s.event(ctx, c, f.Event, fallback == nil)
+			return applyErr
 		case localipc.Snapshot:
 			// A snapshot has no run ID. A post-snapshot running status
 			// verifies that its projection belongs to the accepted turn.
 			if fallback == nil {
 				status := s.status(ctx, c)
 				if status.err == nil && status.state == "running" {
-					return s.snapshot(ctx, c, f.View)
+					applyErr = s.snapshot(ctx, c, f.View)
+					return applyErr
 				}
 				fallback = &status
 			}
@@ -128,23 +130,49 @@ func (s *turnStream) follow(ctx context.Context, c *coreclient.Client, attach, e
 		}
 		return nil
 	}
+	finishStatus := func() error {
+		// A terminal state alone cannot certify a complete JSON stream.
+		if s.json != nil {
+			streamErr = errIncompleteTurnStream
+		}
+		return s.finish(turnEnd{state: fallback.state, streamErr: streamErr}, true)
+	}
 	for {
-		if fallback != nil {
-			// The status receipt can follow already committed output.
+		if fallback != nil && fallback.err != nil {
+			// A failed status query has no published boundary. Preserve the
+			// received prefix, including a racing run.finished, before failing.
 			applied, err := sub.ApplyBefore(ctx, fallback.receipt, apply)
 			if err != nil {
 				return err
 			}
 			if !applied {
-				if fallback.err != nil {
-					return fallback.err
+				if s.json != nil {
+					return errors.Join(errIncompleteTurnStream, fallback.err)
 				}
-				return s.finish(turnEnd{state: fallback.state, streamErr: streamErr}, true)
+				return fallback.err
 			}
 		} else {
-			idle.Reset(statusInterval)
-			applied, err := sub.Next(ctx, idle.C, apply)
+			var tick <-chan time.Time
+			if fallback == nil {
+				idle.Reset(statusInterval)
+				tick = idle.C
+			} else if fallback.head > 0 && sub.LastApplied() >= fallback.head {
+				return finishStatus()
+			}
+			// Control replies can overtake batches blocked on application
+			// confirmations. Keep consuming until the target ends or we reach
+			// the published head sampled after the terminal status.
+			applied, err := sub.Next(ctx, tick, apply)
 			if err != nil {
+				if applyErr != nil || ctx.Err() != nil {
+					return err
+				}
+				if fallback != nil {
+					return finishStatus()
+				}
+				if s.json != nil {
+					return errors.Join(errIncompleteTurnStream, err)
+				}
 				return err
 			}
 			if !applied {
@@ -168,7 +196,7 @@ func (s *turnStream) status(ctx context.Context, c *coreclient.Client) turnStatu
 	}
 	switch status.State {
 	case "running", "completed", "failed", "cancelled":
-		return turnStatus{state: status.State, receipt: receipt}
+		return turnStatus{state: status.State, head: status.HeadSeq, receipt: receipt}
 	default:
 		return turnStatus{receipt: receipt, err: fmt.Errorf("unexpected Core turn state %q", status.State)}
 	}
@@ -255,8 +283,7 @@ func (s *turnStream) event(ctx context.Context, c *coreclient.Client, event loca
 		}
 		return nil, s.driverEvent(payload.Event)
 	case "interaction.requested":
-		// A status receipt ends live observation. Applying its prefix needs
-		// only the received frames, even if Core has disconnected.
+		// Pending interactions are stale once the target has ended.
 		if !observePending {
 			return nil, nil
 		}

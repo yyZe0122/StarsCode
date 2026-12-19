@@ -61,8 +61,8 @@ func (h *tuiHandoffHost) CancelRun(p localipc.RunParams) error {
 func tuiHandoffServer(t *testing.T, instance string, host *tuiHandoffHost) (*localipc.Server, coreclient.Handshake) {
 	t.Helper()
 	handshake := tuiHandshake
-	handshake.Capabilities = append(slices.Clone(handshake.Capabilities), localipc.TurnSelection, localipc.TurnHandoff)
-	server, err := localipc.NewServer(instance, handshake.Capabilities, host)
+	handshake.Capabilities = append(slices.Clone(handshake.Capabilities), localipc.GroupCore, localipc.GroupCore)
+	server, err := localipc.NewServer(instance, localipc.ModePersistent, handshake.Capabilities, host, ipcTestStore(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -269,7 +269,7 @@ func TestCoreTUIHandoffLostReceiptRecoversOnlyOnce(t *testing.T) {
 
 func TestCoreTUIHandoffResumeKeepsAppliedBinding(t *testing.T) {
 	source := tuiHandoffRoot()
-	w := openTUIHandoffWire(t, source, localipc.TurnHandoff)
+	w := openTUIHandoffWire(t, source, localipc.GroupCore)
 	m := w.coreModel
 	turn := localipc.RunParams{TreeID: source.TreeID, RunID: tuiRun1}
 	prepared := tuiHandoffResult(source, "codex", "desk/one", "summary")
@@ -317,7 +317,7 @@ func TestCoreTUIHandoffPinnedDetailsKeepOutcomeAfterNextRun(t *testing.T) {
 			startSeq := source.HeadSeq + 1
 			root := tuiRoot(turn.TreeID, turn.RunID, "running", "", startSeq, startSeq)
 			root.Selection, root.HandoffState = source.Selection, localipc.HandoffPending
-			wire := tuiOpenSelectionWire(t, CoreTarget{TreeID: turn.TreeID, RunID: turn.RunID}, "", true, localipc.TurnHandoff)
+			wire := tuiOpenSelectionWire(t, CoreTarget{TreeID: turn.TreeID, RunID: turn.RunID}, "", true, localipc.GroupCore)
 			w := &tuiHandoffWire{tuiSelectionWire: wire}
 			m := w.coreModel
 			w.stream = tuiReplyRoot(t, m, w.peer, m.Init(), root)
@@ -367,7 +367,7 @@ func TestCoreTUIHandoffEvictionRefreshesOpenDetails(t *testing.T) {
 			startSeq := source.HeadSeq + 1
 			root := tuiRoot(turn.TreeID, turn.RunID, "running", "", startSeq, startSeq)
 			root.Selection, root.HandoffState = source.Selection, localipc.HandoffPending
-			wire := tuiOpenSelectionWire(t, CoreTarget{TreeID: turn.TreeID, RunID: turn.RunID}, "", true, localipc.TurnHandoff)
+			wire := tuiOpenSelectionWire(t, CoreTarget{TreeID: turn.TreeID, RunID: turn.RunID}, "", true, localipc.GroupCore)
 			w := &tuiHandoffWire{tuiSelectionWire: wire}
 			m := w.coreModel
 			stream := tuiReplyRoot(t, m, w.peer, m.Init(), root)
@@ -426,8 +426,12 @@ func TestCoreTUIHandoffEvictionRefreshesOpenDetails(t *testing.T) {
 				}()
 			}
 			runCmd(nextCmd)
-			handledInfo, handledSub := false, false
-			for !handledInfo || !handledSub {
+			handledInfo, handledSub := 0, false
+			wantInfo := 1
+			if !newerRun {
+				wantInfo++
+			}
+			for handledInfo < wantInfo || !handledSub {
 				frame := tuiRead(t, w.peer)
 				reqFrame, ok := frame.(localipc.Request)
 				if !ok {
@@ -441,7 +445,7 @@ func TestCoreTUIHandoffEvictionRefreshesOpenDetails(t *testing.T) {
 						t.Fatalf("refresh get_turn_handoff params = %+v, want %+v", reqFrame.Params, turn)
 					}
 					tuiSend(t, w.peer, localipc.Result{RequestID: reqFrame.RequestID, Value: localipc.TurnHandoffResult{Handoff: &refreshed}})
-					handledInfo = true
+					handledInfo++
 				case "subscribe":
 					tuiSend(t, w.peer, localipc.Result{RequestID: reqFrame.RequestID, Value: localipc.SubscribeResult{Mode: "replay", HeadSeq: 80}})
 					handledSub = true
@@ -449,14 +453,12 @@ func TestCoreTUIHandoffEvictionRefreshesOpenDetails(t *testing.T) {
 					t.Fatalf("unexpected request method after eviction: %s", reqFrame.Method)
 				}
 			}
-			var infoReply coreHandoffInfoReply
-			for {
+			for wantInfo > 0 {
 				if msg, ok := (<-msgs).(coreHandoffInfoReply); ok {
-					infoReply = msg
-					break
+					m.Update(msg)
+					wantInfo--
 				}
 			}
-			m.Update(infoReply)
 			if newerRun {
 				tuiViewContains(t, m, "unconfirmed · 交接未确认", "effective_binding · seq 1 · native")
 			} else {
@@ -632,6 +634,11 @@ func TestCoreTUIHandoffCommittedDeliveryAndColdDetails(t *testing.T) {
 					t.Fatal("driver did not receive the confirmed summary")
 				}
 				m.Update(pending)
+				if m.handoffInfo.record != nil {
+					t.Fatal("accepted pending record after delivery")
+				}
+				tuiPress(m, tea.KeyF7)
+				tuiStep(t, m, tuiPress(m, tea.KeyF7))
 				tuiViewContains(t, m, "applied", "effective_binding · seq 5 · codex", "当前 · codex · desk/one · agent")
 			} else {
 				m.Update(pending)

@@ -70,9 +70,9 @@ func runCore(ctx context.Context, cfg CoreConfig, hangup <-chan struct{}, option
 		return CoreExit{}, errors.New("tui: an absolute workspace and a valid Core target are required")
 	}
 	ack := cfg.Client.Negotiated()
-	if ack.Minor < 7 || !slices.Contains(ack.Capabilities, "tree") || !slices.Contains(ack.Capabilities, localipc.RootView) {
+	if !ack.Supports(localipc.GroupCore) {
 		_ = cfg.Client.Close()
-		return CoreExit{}, localipc.Error{Code: "unsupported_command", Detail: "Core TUI requires IPC 1.7 with tree and root_view"}
+		return CoreExit{}, localipc.Error{Code: "unsupported_command", Detail: "Core TUI requires IPC 2.0 with core"}
 	}
 	m := newCoreModel(ctx, cfg)
 	programOptions := []tea.ProgramOption{tea.WithContext(ctx), tea.WithOutput(cfg.Output)}
@@ -157,6 +157,7 @@ type coreModel struct {
 	handoff     *coreHandoffPanel
 	handoffInfo *coreHandoffInfo
 	importInfo  *coreHandoffInfo
+	rewind      *coreRewindPanel
 	shared      *coreSharedPanel
 	attempt     *coreSharedAttempt
 	tasks       coreTaskTree
@@ -166,6 +167,7 @@ type coreModel struct {
 	history          coreHistory
 	historyRequestID uint64
 	historyCapable   bool
+	turnsCapable     bool
 	paintStats       corePaintStats
 
 	handoffOutcomes map[localipc.RunParams]coreHandoffOutcome
@@ -190,7 +192,8 @@ func newCoreModel(ctx context.Context, cfg CoreConfig) *coreModel {
 	input.Focus()
 	return &coreModel{
 		ctx: ctx, stop: stop, cfg: cfg, client: cfg.Client,
-		historyCapable:  slices.Contains(cfg.Client.Negotiated().Capabilities, localipc.RootHistory),
+		historyCapable:  slices.Contains(cfg.Client.Negotiated().Capabilities, localipc.GroupCore),
+		turnsCapable:    cfg.Client.Negotiated().Supports(localipc.GroupCore),
 		handoffOutcomes: make(map[localipc.RunParams]coreHandoffOutcome),
 		drafts:          make(map[string]string), selections: make(map[string]coreTurnSelection), unresolved: make(map[string]string),
 		input: input, width: 80, height: 24,
@@ -351,6 +354,11 @@ func (m *coreModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		cmd = m.applyStream(msg)
 	case coreHistoryReply:
 		m.applyHistory(msg)
+		if m.history.pendingHead != 0 {
+			cmd = m.requestInitialHistory()
+		}
+	case coreProcessReply:
+		m.applyProcess(msg)
 	case corePaintTick:
 		if m.applyPaint(msg) {
 			cmd = m.nextStream()
@@ -366,6 +374,8 @@ func (m *coreModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.applyHandoffPrepared(msg)
 	case coreHandoffInfoReply:
 		m.applyHandoffInfo(msg)
+	case coreRewindReply:
+		m.receiveRewind(msg)
 	case coreSharedReply:
 		m.applyShared(msg)
 	case coreSlashReply:
@@ -412,6 +422,9 @@ func (m *coreModel) coreKey(msg tea.KeyPressMsg) tea.Cmd {
 	pressed := msg.String()
 	if msg.IsRepeat && (pressed == "enter" || pressed == "esc") {
 		return nil
+	}
+	if m.rewind != nil && pressed != "ctrl+c" {
+		return m.rewindKey(pressed)
 	}
 	switch pressed {
 	case "ctrl+c":
@@ -499,6 +512,9 @@ func (m *coreModel) coreKey(msg tea.KeyPressMsg) tea.Cmd {
 		}
 		if (pressed == "enter" || pressed == "up" || pressed == "down") && m.outputKey(pressed) {
 			m.refresh(false)
+			if pressed == "enter" {
+				return m.requestProcess()
+			}
 		}
 		return nil
 	}
@@ -514,6 +530,10 @@ func (m *coreModel) coreKey(msg tea.KeyPressMsg) tea.Cmd {
 			return nil
 		}
 	case "enter":
+		if fields := strings.Fields(m.input.Value()); len(fields) > 0 && strings.EqualFold(fields[0], "/rewind") {
+			m.input.Reset()
+			return m.openRewind()
+		}
 		if m.acceptSlash() {
 			return nil
 		}
@@ -604,14 +624,14 @@ func (m *coreModel) startTurn(input string) tea.Cmd {
 		m.selectionNotice("binding_mismatch · 续轮不能更换职责")
 		return nil
 	}
-	if m.binding.handoffState == localipc.HandoffUnconfirmed && (c.Negotiated().SupportsSharedContext() || m.attempt != nil) {
+	if m.binding.handoffState == localipc.HandoffUnconfirmed && (c.Negotiated().Supports(localipc.GroupCore) || m.attempt != nil) {
 		if m.root.RunID != m.binding.runID {
 			m.selectionNotice("最近一轮投递未确认，请打开最新轮次后按 F7 核实")
 			return nil
 		}
 		outcome := m.handoffOutcomes[m.turnView().RunParams]
 		a := m.attempt
-		if !c.Negotiated().SupportsSharedContext() || !unsentHandoff(outcome.reason) ||
+		if !c.Negotiated().Supports(localipc.GroupCore) || !unsentHandoff(outcome.reason) ||
 			outcome.reason == importIncomplete && (a == nil || a.turn != m.turnView().RunParams) {
 			return m.openHandoffInfo()
 		}
@@ -629,8 +649,8 @@ func (m *coreModel) startTurn(input string) tea.Cmd {
 	if m.busy() {
 		return nil
 	}
-	if selection != (coreTurnSelection{}) && !slices.Contains(c.Negotiated().Capabilities, localipc.TurnSelection) {
-		m.selectionNotice("unsupported_command · Core 未启用 turn_selection")
+	if selection != (coreTurnSelection{}) && !slices.Contains(c.Negotiated().Capabilities, localipc.GroupCore) {
+		m.selectionNotice("unsupported_command · 未协商 core 能力组")
 		return nil
 	}
 	params := localipc.StartTurnParams{Workspace: m.cfg.Workspace, Input: input, Role: selection.role}

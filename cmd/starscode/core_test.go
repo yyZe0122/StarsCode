@@ -219,7 +219,7 @@ func TestCoreServeAcceptsSetupConnections(t *testing.T) {
 				return nil
 			})
 			coreTestCheck(t, err)
-			peer, err := localipc.NewClient(conn, localipc.Hello{Major: 1, Minor: 7, Capabilities: []string{localipc.ConfigManage}})
+			peer, err := localipc.NewClient(conn, localipc.Hello{Major: localipc.ProtocolMajor, Minor: localipc.ProtocolMinor, Capabilities: []string{localipc.GroupCore, localipc.GroupProfiles}})
 			coreTestCheck(t, err)
 			defer peer.Close()
 			coreTestCheck(t, peer.Send("read", localipc.ConfigGet, localipc.ConfigGetParams{}))
@@ -295,7 +295,11 @@ func assertCoreDiagnostics(t *testing.T, home, instance string, afterStart ...co
 	t.Helper()
 	platform := filepath.Join(home, "platform")
 	assertCoreDir(t, platform, "v2/")
-	assertCoreDir(t, filepath.Join(platform, "v2"), "logs/")
+	if _, err := os.Stat(filepath.Join(platform, "v2", "core.db-wal")); err == nil {
+		assertCoreDir(t, filepath.Join(platform, "v2"), "core.db", "core.db-shm", "core.db-wal", "core.db.lock", "logs/")
+	} else {
+		assertCoreDir(t, filepath.Join(platform, "v2"), "core.db", "core.db.lock", "logs/")
+	}
 	logs := filepath.Join(platform, "v2", "logs")
 	path := filepath.Join(logs, "diag-1.jsonl")
 	// Startup queues the first record without waiting for the disk writer.
@@ -448,11 +452,11 @@ func TestCoreDialClientProcess(t *testing.T) {
 
 func coreTestHandshake(t *testing.T, conn net.Conn) *localipc.Client {
 	t.Helper()
-	client, err := localipc.NewClient(conn, localipc.Hello{Major: 1, Minor: 6, Capabilities: []string{localipc.LatestRoot}})
+	client, err := localipc.NewClient(conn, localipc.Hello{Major: localipc.ProtocolMajor, Minor: localipc.ProtocolMinor, Capabilities: []string{localipc.GroupCore}})
 	coreTestCheck(t, err)
-	if ack := client.Negotiated(); ack.Major != 1 || ack.Minor != 6 || ack.InstanceID == "" {
+	if ack := client.Negotiated(); ack.Major != localipc.ProtocolMajor || ack.Minor != localipc.ProtocolMinor || ack.Mode != localipc.ModePersistent || ack.InstanceID == "" {
 		_ = client.Close()
-		t.Fatalf("IPC 1.6 handshake = %+v", ack)
+		t.Fatalf("IPC 2.0 handshake = %+v", ack)
 	}
 	return client
 }

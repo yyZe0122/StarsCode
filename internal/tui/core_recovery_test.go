@@ -18,11 +18,17 @@ import (
 )
 
 type tuiHost struct {
-	localipc.Host
+	localipc.CoreHost
+	localipc.ProfilesHost
 	root    localipc.RootViewSnapshot
 	query   func() (localipc.RootViewResult, error)
 	starts  atomic.Int32
 	cancels atomic.Int32
+}
+
+func (h *tuiHost) RootTurns(_ context.Context, p localipc.RootTurnsParams) (localipc.RootTurnsResult, error) {
+	turn := tuiTurn(h.root.RunID, h.root.StartSeq, 0)
+	return localipc.RootTurnsResult{RootTurns: localipc.RootTurnsPage{TreeID: p.TreeID, HeadSeq: p.HeadSeq, Turns: []localipc.ConversationTurn{turn}}}, nil
 }
 
 func (h *tuiHost) LatestRootID(context.Context, localipc.LatestRootParams) (localipc.LatestRootResult, error) {
@@ -68,7 +74,7 @@ func (w tuiWire) Write(p []byte) (int, error) {
 
 func tuiServer(t *testing.T, instance string, h *tuiHost) *localipc.Server {
 	t.Helper()
-	s, err := localipc.NewServer(instance, tuiHandshake.Capabilities, h)
+	s, err := localipc.NewServer(instance, localipc.ModePersistent, tuiHandshake.Capabilities, h, ipcTestStore(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -331,19 +337,18 @@ func TestCoreTUISubscriptionReconnectRefreshesOptionalCapabilities(t *testing.T)
 	opened := make(chan *coreclient.Client, 1)
 	go func() {
 		client, err := coreclient.Open(ctx, conn, coreclient.Handshake{
-			MaxMinor: 7, MinMinor: 7,
-			Capabilities: []string{localipc.RootView, "tree"}, OptionalCapabilities: []string{localipc.HumanInteractions},
+			Capabilities: []string{localipc.GroupCore}, OptionalCapabilities: []string{localipc.GroupProfiles},
 		}, redial)
 		if err != nil {
 			t.Error(err)
 		}
 		opened <- client
 	}()
-	hello := localipc.Hello{Major: 1, Minor: 7, Capabilities: []string{localipc.HumanInteractions, localipc.RootView, "tree"}}
+	hello := localipc.Hello{Major: localipc.ProtocolMajor, Minor: localipc.ProtocolMinor, Capabilities: []string{localipc.GroupCore, localipc.GroupProfiles}}
 	if got := tuiRead(t, peer); !reflect.DeepEqual(got, hello) {
 		t.Fatalf("first hello = %+v, want %+v", got, hello)
 	}
-	tuiSend(t, peer, localipc.HelloAck{Major: 1, Minor: 7, InstanceID: tuiInstance, Capabilities: hello.Capabilities})
+	tuiSend(t, peer, localipc.HelloAck{Mode: localipc.ModePersistent, Major: localipc.ProtocolMajor, Minor: localipc.ProtocolMinor, InstanceID: tuiInstance, Capabilities: hello.Capabilities})
 	client := <-opened
 	if client == nil {
 		t.Fatal("first handshake failed")
@@ -361,13 +366,13 @@ func TestCoreTUISubscriptionReconnectRefreshesOptionalCapabilities(t *testing.T)
 	if got := tuiRead(t, nextPeer); !reflect.DeepEqual(got, hello) {
 		t.Fatalf("second hello = %+v, want the original offer %+v", got, hello)
 	}
-	tuiSend(t, nextPeer, localipc.HelloAck{Major: 1, Minor: 7, InstanceID: tuiInstance, Capabilities: []string{localipc.RootView, "tree"}})
-	stream = tuiStep(t, m, recover)
+	tuiSend(t, nextPeer, localipc.HelloAck{Mode: localipc.ModePersistent, Major: localipc.ProtocolMajor, Minor: localipc.ProtocolMinor, InstanceID: tuiInstance, Capabilities: []string{localipc.GroupCore}})
+	stream = tuiReplyRoot(t, m, nextPeer, recover, root)
 	sub := tuiSubscribe(t, nextPeer, tuiTreeA, root.HeadSeq, root.HeadSeq+1)
-	if m.client == client || m.supportsInteractions() || m.currentInteraction() != nil || tuiPress(m, tea.KeyF6) != nil {
-		t.Fatal("reconnected view kept the unavailable interaction action")
+	if m.client == client || !m.supportsInteractions() || m.client.Negotiated().Supports(localipc.GroupProfiles) {
+		t.Fatal("reconnected group grants did not refresh")
 	}
-	tuiViewContains(t, m, "unsupported_command", "human_interactions")
+	tuiViewContains(t, m, answer.Question)
 	tuiSend(t, nextPeer, localipc.Event{SubscriptionID: sub, Event: tuiDriverEvent(t, tuiTreeA, tuiRun1, root.HeadSeq+1,
 		driver.Event{Type: "delta", Text: " after reconnect"})})
 	tuiStep(t, m, stream)

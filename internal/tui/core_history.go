@@ -3,6 +3,7 @@ package tui
 import (
 	"context"
 	"errors"
+	"maps"
 	"slices"
 
 	tea "charm.land/bubbletea/v2"
@@ -17,6 +18,7 @@ const (
 	coreHistoryFirst coreHistoryDirection = iota
 	coreHistoryOlder
 	coreHistoryNewer
+	coreHistoryRefresh
 )
 
 type coreHistoryToken struct {
@@ -30,14 +32,17 @@ type coreHistoryToken struct {
 }
 
 type coreHistoryReply struct {
-	token coreHistoryToken
-	page  localipc.RootHistoryPage
-	err   error
+	token     coreHistoryToken
+	page      localipc.RootHistoryPage
+	processes map[string]*coreTurnProcess
+	spans     map[int64]*coreTurnSpan
+	err       error
 }
 
 type coreExpandState struct {
-	expanded bool
-	rev      uint64
+	expanded     bool
+	rev          uint64
+	processStart int64
 }
 
 type coreHistory struct {
@@ -45,6 +50,10 @@ type coreHistory struct {
 	initial, ready bool
 	older, newer   bool
 	pages          []localipc.RootHistoryPage
+	turnCursors    []int64 // before_start_seq of evicted newer pages, newest first
+	processes      map[string]*coreTurnProcess
+	spans          map[int64]*coreTurnSpan // first sequence to merged reply metadata
+	pendingHead    int64                   // a live turn boundary to read once the viewport follows again
 	waiting        coreHistoryToken
 	requestAnchor  coreOutputAnchor
 	cancel         context.CancelFunc
@@ -54,13 +63,13 @@ type coreHistory struct {
 	output         coreOutputSection
 }
 
-func (m *coreModel) supportsRootHistory() bool { return m.historyCapable }
+func (m *coreModel) supportsRootHistory() bool { return m.historyCapable || m.turnsCapable }
 
 func (m *coreModel) stopHistoryQuery() {
 	h := &m.history
 	if h.cancel != nil {
 		h.cancel()
-		if h.waiting.dir == coreHistoryFirst && !h.ready {
+		if !h.ready {
 			h.initial = false
 		}
 		h.cancel, h.waiting = nil, coreHistoryToken{}
@@ -74,6 +83,9 @@ func (m *coreModel) setHistoryHead(head int64) {
 }
 
 func (m *coreModel) requestInitialHistory() tea.Cmd {
+	if head := m.history.pendingHead; head != 0 && m.history.notice == "" && (!m.history.ready || m.atOutputBottom()) {
+		return m.requestHistory(coreHistoryRefresh, head)
+	}
 	if m.history.initial {
 		return nil
 	}
@@ -82,7 +94,7 @@ func (m *coreModel) requestInitialHistory() tea.Cmd {
 
 func (m *coreModel) requestHistory(dir coreHistoryDirection, cursor int64) tea.Cmd {
 	h := &m.history
-	if h.head == 0 || h.cancel != nil || m.stream == nil || !m.supportsRootHistory() {
+	if h.head == 0 && dir != coreHistoryRefresh || h.cancel != nil || m.stream == nil || !m.supportsRootHistory() {
 		return nil
 	}
 	m.historyRequestID++
@@ -90,6 +102,16 @@ func (m *coreModel) requestHistory(dir coreHistoryDirection, cursor int64) tea.C
 	token := coreHistoryToken{
 		instance: client.Negotiated().InstanceID, view: m.turnView(),
 		run: m.target.RunID, head: h.head, id: m.historyRequestID, dir: dir, cursor: cursor,
+	}
+	if dir == coreHistoryRefresh {
+		token.head = cursor
+	}
+	turns := m.turnsCapable
+	var before int64
+	if turns && dir == coreHistoryOlder {
+		before = cursor
+	} else if turns && dir == coreHistoryNewer {
+		before = h.turnCursors[len(h.turnCursors)-1]
 	}
 	params := localipc.RootHistoryParams{Workspace: m.cfg.Workspace, TreeID: token.view.TreeID, RunID: token.run, HeadSeq: token.head}
 	switch dir {
@@ -110,6 +132,11 @@ func (m *coreModel) requestHistory(dir coreHistoryDirection, cursor int64) tea.C
 		case <-ctx.Done():
 			return coreHistoryReply{token: token, err: ctx.Err()}
 		}
+		if turns {
+			reply := readCoreTurns(ctx, client, token, params.Workspace, before)
+			// Turn pages can trigger detail and segment reads after installation.
+			return coreStreamMsg{stream: stream, gen: stream.gen, turns: &reply}
+		}
 		result, err := client.RootHistory(ctx, params)
 		return coreHistoryReply{token: token, page: result.RootHistory, err: err}
 	}
@@ -118,7 +145,7 @@ func (m *coreModel) requestHistory(dir coreHistoryDirection, cursor int64) tea.C
 func (m *coreModel) applyHistory(reply coreHistoryReply) {
 	h, token := &m.history, reply.token
 	if h.cancel == nil || h.waiting != token || token.view != m.turnView() || token.run != m.target.RunID ||
-		token.head != h.head || token.instance != m.client.Negotiated().InstanceID {
+		token.dir != coreHistoryRefresh && token.head != h.head || token.instance != m.client.Negotiated().InstanceID {
 		return
 	}
 	requested := h.requestAnchor
@@ -129,13 +156,25 @@ func (m *coreModel) applyHistory(reply coreHistoryReply) {
 		reply.err = errors.New("Core 返回了不匹配的根历史页")
 	}
 	anchor := m.outputAnchor()
+	if token.dir == coreHistoryRefresh {
+		if h.ready && !m.atOutputBottom() {
+			return // Keep the current fixed head until the user returns to the live edge.
+		}
+		if reply.err == nil && h.pendingHead == token.head {
+			h.pendingHead = 0
+		}
+	}
 	if reply.err != nil {
 		h.notice = "读取根历史失败 · " + reply.err.Error()
 		m.refreshOutputFrame()
 		m.restoreOutputAnchor(anchor, false)
 		return
 	}
-	follow := token.dir == coreHistoryFirst && m.atOutputBottom()
+	follow := (token.dir == coreHistoryFirst || token.dir == coreHistoryRefresh) && m.atOutputBottom()
+	if token.dir == coreHistoryRefresh {
+		m.replaceTurnPrefix(reply)
+		token.dir = coreHistoryFirst
+	}
 	h.notice = ""
 	if page.NextBeforeSeq != 0 && len(h.pages) == coreHistoryPages &&
 		h.evictsAnchor(token.dir, anchor) && !h.evictsAnchor(token.dir, requested) {
@@ -156,6 +195,10 @@ func (m *coreModel) applyHistory(reply coreHistoryReply) {
 	case coreHistoryOlder:
 		h.older = page.HasMore
 	case coreHistoryNewer:
+		if m.turnsCapable {
+			h.turnCursors = h.turnCursors[:len(h.turnCursors)-1]
+			page.HasMore = len(h.turnCursors) != 0
+		}
 		h.newer = page.HasMore
 	}
 	if page.NextBeforeSeq != 0 {
@@ -163,10 +206,20 @@ func (m *coreModel) applyHistory(reply coreHistoryReply) {
 			// Clear the evicted page's original records before installing its
 			// replacement. projectHistory releases the corresponding rows.
 			if token.dir == coreHistoryOlder {
+				if m.turnsCapable {
+					evicted := h.pages[coreHistoryPages-1]
+					var before int64
+					if evicted.NextAfterSeq < h.head {
+						before = evicted.NextAfterSeq + 1
+					}
+					h.turnCursors = append(h.turnCursors, before)
+					h.dropTurnPage(evicted)
+				}
 				h.pages[coreHistoryPages-1] = localipc.RootHistoryPage{}
 				h.pages = h.pages[:coreHistoryPages-1]
 				h.newer = true
 			} else {
+				h.dropTurnPage(h.pages[0])
 				h.pages[0] = localipc.RootHistoryPage{}
 				h.pages = h.pages[1:]
 				h.older = true
@@ -177,6 +230,12 @@ func (m *coreModel) applyHistory(reply coreHistoryReply) {
 		} else {
 			h.pages = append(h.pages, page)
 		}
+	}
+	if token.dir == coreHistoryFirst {
+		h.processes, h.spans = reply.processes, reply.spans
+	} else {
+		maps.Copy(h.processes, reply.processes)
+		maps.Copy(h.spans, reply.spans)
 	}
 	m.projectHistory()
 	m.syncOutputSeam()
@@ -227,7 +286,11 @@ func (t coreHistoryToken) matches(p localipc.RootHistoryPage) bool {
 
 func (h *coreHistory) setExpanded(b *coreOutputBlock) {
 	h.expandRev++
-	h.syncExpanded(b, coreExpandState{expanded: b.expanded, rev: h.expandRev})
+	state := coreExpandState{expanded: b.expanded, rev: h.expandRev}
+	if b.process != nil {
+		state.processStart = b.process.start
+	}
+	h.syncExpanded(b, state)
 }
 
 func (h *coreHistory) syncExpanded(b *coreOutputBlock, state coreExpandState) {
@@ -261,7 +324,7 @@ func (m *coreModel) projectHistory() {
 			if body && record.Text == "" {
 				continue
 			}
-			if closesOutputSegment(record.Type) {
+			if closesOutputSegment(record.Type) || m.turnsCapable && body {
 				for i := open; i < len(spans); i++ {
 					spans[i].sealed = true
 				}
@@ -288,6 +351,11 @@ func (m *coreModel) projectHistory() {
 				text = ""
 			case record.Type == "run.finished":
 				text = record.State
+				if m.turnsCapable && record.Reason != "" {
+					text += " · " + record.Reason
+				} else if m.turnsCapable && record.Failure != nil {
+					text += " · " + record.Failure.Code
+				}
 			}
 			st := h.expanded[id]
 			b := span{
@@ -300,6 +368,13 @@ func (m *coreModel) projectHistory() {
 			if body {
 				b.text = ""
 				b.parts = append(b.parts, record)
+				if span := h.spans[record.Seq]; span != nil {
+					b.lastSeq = span.last
+				}
+			}
+			if process := h.processes[record.RunID]; process.matchesBlock(id) {
+				b.process = process
+				b.expanded = st.expanded && st.processStart == process.start
 			}
 			spans = append(spans, b)
 		}
@@ -322,7 +397,7 @@ func (m *coreModel) projectHistory() {
 	blocks := make([]coreOutputBlock, 0, len(spans))
 	for _, s := range spans {
 		b := s.coreOutputBlock
-		if old, ok := prior[b.id]; ok && old.lastSeq == b.lastSeq && old.sealed == b.sealed {
+		if old, ok := prior[b.id]; ok && old.lastSeq == b.lastSeq && old.sealed == b.sealed && old.process == b.process {
 			old.expanded = b.expanded
 			b = old
 		} else {
@@ -346,14 +421,29 @@ func (m *coreModel) projectHistory() {
 	h.output.indexFrom(0)
 }
 
-func (m *coreModel) joinsOutputSeam(b *coreOutputBlock) bool {
+func (m *coreModel) matchingLiveBlock(b *coreOutputBlock) *coreOutputBlock {
 	h, o := &m.history, &m.output
 	first := o.firstLive()
-	if b == nil || b.sealed || !h.ready || h.newer || o.tailLost || o.seamClosed || first == len(o.blocks) {
-		return false
+	if b == nil || !h.ready || h.newer || o.tailLost || o.seamClosed || first == len(o.blocks) {
+		return nil
 	}
 	next := &o.blocks[first]
-	return next.kind == b.kind && next.id.RunParams == b.id.RunParams
+	if next.kind != b.kind || next.id.RunParams != b.id.RunParams {
+		return nil
+	}
+	return next
+}
+
+func (m *coreModel) joinsOutputSeam(b *coreOutputBlock) bool {
+	next := m.matchingLiveBlock(b)
+	if next == nil || b.sealed {
+		return false
+	}
+	if !m.turnsCapable || b.lastSeq == next.id.seq-1 {
+		return true
+	}
+	span := m.history.spans[b.id.seq]
+	return span != nil && span.continued
 }
 
 // A page can end in the middle of the live segment. Share its complete rows
@@ -408,6 +498,9 @@ func (m *coreModel) pageOutput(older bool) tea.Cmd {
 		}
 		if m.viewport.offset == 0 {
 			if !h.ready {
+				if h.pendingHead != 0 {
+					return m.requestHistory(coreHistoryRefresh, h.pendingHead)
+				}
 				return m.requestHistory(coreHistoryFirst, 0)
 			}
 			if h.older {
@@ -418,6 +511,9 @@ func (m *coreModel) pageOutput(older bool) tea.Cmd {
 		m.viewport.offset = min(m.outputBottom(), m.viewport.offset+m.viewport.height)
 		if m.viewport.offset == m.outputBottom() && h.newer {
 			return m.requestHistory(coreHistoryNewer, h.pages[len(h.pages)-1].NextAfterSeq)
+		}
+		if h.pendingHead != 0 && m.atOutputBottom() {
+			return m.requestHistory(coreHistoryRefresh, h.pendingHead)
 		}
 	}
 	return nil

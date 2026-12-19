@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -38,7 +39,10 @@ func tuiOpenSelectionWire(t *testing.T, target CoreTarget, dir string, persisten
 		}
 		return true
 	}}
-	handshake := coreclient.Handshake{MinMinor: 7, MaxMinor: 7, Capabilities: append([]string{localipc.RootView, "tree"}, caps...)}
+	handshake := coreclient.Handshake{Capabilities: []string{localipc.GroupCore}}
+	if slices.Contains(caps, localipc.GroupProfiles) {
+		handshake.Capabilities = append(handshake.Capabilities, localipc.GroupProfiles)
+	}
 	type opened struct {
 		client *coreclient.Client
 		err    error
@@ -51,7 +55,7 @@ func tuiOpenSelectionWire(t *testing.T, target CoreTarget, dir string, persisten
 	if _, ok := tuiRead(t, peer).(localipc.Hello); !ok {
 		t.Fatal("expected a handshake hello")
 	}
-	tuiSend(t, peer, localipc.HelloAck{Major: 1, Minor: 7, Capabilities: handshake.Capabilities, InstanceID: tuiInstance})
+	tuiSend(t, peer, localipc.HelloAck{Mode: localipc.ModePersistent, Major: localipc.ProtocolMajor, Minor: localipc.ProtocolMinor, Capabilities: handshake.Capabilities, InstanceID: tuiInstance})
 	result := <-ready
 	if result.err != nil {
 		t.Fatal(result.err)
@@ -140,7 +144,7 @@ func TestCoreTUIModelPickerUsesDeclaredInstances(t *testing.T) {
 		t.Fatal(err)
 	}
 	tuiWritePickerConfig(t, dir, program)
-	w := tuiOpenSelectionWire(t, CoreTarget{}, dir, true, localipc.TurnSelection)
+	w := tuiOpenSelectionWire(t, CoreTarget{}, dir, true, localipc.GroupCore)
 	m := w.coreModel
 	m.Init()
 	m.input.SetValue("my draft\nsecond line")
@@ -191,7 +195,7 @@ func TestCoreTUIModelPickerUsesDeclaredInstances(t *testing.T) {
 }
 
 func TestCoreTUIEphemeralPickerRejectsOfficialDrivers(t *testing.T) {
-	w := tuiOpenSelectionWire(t, CoreTarget{}, tuiPickerConfig(t), false, localipc.TurnSelection)
+	w := tuiOpenSelectionWire(t, CoreTarget{}, tuiPickerConfig(t), false, localipc.GroupCore)
 	m := w.coreModel
 	m.Init()
 	for _, instance := range []struct{ id, driver string }{
@@ -225,7 +229,7 @@ func TestCoreTUIModelsUnavailableKeepsCoreAndManualInputUsable(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			w := tuiOpenSelectionWire(t, CoreTarget{TreeID: tuiTreeA}, dir, kind == "damaged", localipc.TurnSelection, localipc.HumanInteractions)
+			w := tuiOpenSelectionWire(t, CoreTarget{TreeID: tuiTreeA}, dir, kind == "damaged", localipc.GroupCore, localipc.GroupCore)
 			m := w.coreModel
 			root := tuiRoot(tuiTreeA, tuiRun1, "running", "", 1, 9)
 			stream := tuiReplyRoot(t, m, w.peer, m.Init(), root)
@@ -290,14 +294,14 @@ func TestCoreTUIModelsUnavailableKeepsCoreAndManualInputUsable(t *testing.T) {
 			}
 			tuiSelectionCtrl(m, 'l')
 			tuiPress(m, tea.KeyEnter)
-			m.Update(tea.PasteMsg{Content: "unlisted/vendor/model"})
+			m.Update(tea.PasteMsg{Content: "fixture/vendor/model"})
 			tuiPress(m, tea.KeyEnter)
-			tuiViewContains(t, m, "沿用当前 Driver · native", "下一轮 · native · unlisted/vendor/model")
+			tuiViewContains(t, m, "沿用当前 Driver · native", "下一轮 · native · fixture/vendor/model")
 			write = tuiPress(m, tea.KeyEnter)
-			start = w.startRequest(t, localipc.StartTurnParams{SessionID: new(tuiTreeA), Input: "keep this prompt", Model: new("unlisted/vendor/model")})
+			start = w.startRequest(t, localipc.StartTurnParams{SessionID: new(tuiTreeA), Input: "keep this prompt", Model: new("fixture/vendor/model")})
 			tuiSend(t, w.peer, localipc.Error{RequestID: start.RequestID, Code: "unknown_model"})
 			tuiStep(t, m, write)
-			tuiViewContains(t, m, "unknown_model", "下一轮 · native · unlisted/vendor/model")
+			tuiViewContains(t, m, "unknown_model", "下一轮 · native · fixture/vendor/model")
 		})
 	}
 }

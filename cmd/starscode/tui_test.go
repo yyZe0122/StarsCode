@@ -22,9 +22,7 @@ import (
 	"github.com/yyZe0122/starscode/v2/internal/tui"
 )
 
-var tuiOffer = localipc.Hello{Major: 1, Minor: 7, Capabilities: []string{
-	"human_interactions", "latest_root", "list_roots", "model_fallback_notice", "official_local_auth", "profile_model_candidates", "root_history", "root_view", "shared_context", "task_history", "tree", "turn_handoff", "turn_selection",
-}}
+var tuiOffer = localipc.Hello{Major: localipc.ProtocolMajor, Minor: localipc.ProtocolMinor, Capabilities: []string{localipc.GroupCore, localipc.GroupProfiles}}
 
 func fixtureTUICommand(ctx context.Context, args []string, errOut io.Writer, connector coreConnector, render coreTUIRun) error {
 	_, flags := splitCommand(args)
@@ -172,25 +170,15 @@ func TestTUIRequiresExistingConfigBeforeStartup(t *testing.T) {
 	}
 }
 
-func TestTUIHandshakeRequiresOnlyTreeAndRootView(t *testing.T) {
+func TestTUIHandshakeRequiresCore(t *testing.T) {
 	cases := []struct {
 		name, missing, code string
-		major, minor        uint32
+		major               uint32
 	}{
-		{name: "all", major: 1, minor: 7},
-		{name: "minor too low", major: 1, minor: 6, code: "unsupported_command"},
-		{name: "another major", major: 2, minor: 7, code: "version_mismatch"},
-	}
-	for _, cap := range tuiOffer.Capabilities {
-		if cap == localipc.ProfileModelCandidates {
-			continue // Profile selection is implicit on resume and has no standalone TUI command.
-		}
-		tc := cases[0]
-		tc.name, tc.missing = "missing "+cap, cap
-		if cap == localipc.RootView || cap == "tree" {
-			tc.code = "unsupported_command"
-		}
-		cases = append(cases, tc)
+		{name: "all", major: 2},
+		{name: "previous major", major: 1, code: "version_mismatch"},
+		{name: "no core", major: 2, missing: localipc.GroupCore, code: "unsupported_command"},
+		{name: "no profiles", major: 2, missing: localipc.GroupProfiles},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -201,9 +189,6 @@ func TestTUIHandshakeRequiresOnlyTreeAndRootView(t *testing.T) {
 			t.Chdir(workspace)
 			conn, peer := fixtureTUIPipe(t, ctx)
 			caps := slices.DeleteFunc(slices.Clone(tuiOffer.Capabilities), func(cap string) bool { return cap == tc.missing })
-			if !(localipc.HelloAck{Minor: tc.minor, Capabilities: caps}).SupportsSharedContext() {
-				caps = slices.DeleteFunc(caps, func(cap string) bool { return cap == localipc.SharedContext })
-			}
 			render := func(ctx context.Context, cfg tui.CoreConfig) (tui.CoreExit, error) {
 				if tc.code != "" {
 					return tui.CoreExit{}, errors.New("renderer started after failed negotiation")
@@ -211,7 +196,10 @@ func TestTUIHandshakeRequiresOnlyTreeAndRootView(t *testing.T) {
 				if got := cfg.Client.Negotiated().Capabilities; !slices.Equal(got, caps) {
 					t.Errorf("negotiated capabilities = %v, want %v", got, caps)
 				}
-				checkTUIOptionalGate(t, ctx, cfg, tc.missing)
+				if tc.missing == localipc.GroupProfiles {
+					_, err := cfg.Client.ProfilePreflight(ctx, localipc.ProfilePreflightParams{Workspace: cfg.Workspace})
+					assertTurnCode(t, err, "unsupported_command")
+				}
 				_, _, err := cfg.Client.StartTurn(ctx, localipc.StartTurnParams{Workspace: cfg.Workspace, Input: "plain draft"})
 				return tui.CoreExit{}, err
 			}
@@ -219,7 +207,7 @@ func TestTUIHandshakeRequiresOnlyTreeAndRootView(t *testing.T) {
 			go func() {
 				done <- fixtureTUICommand(ctx, []string{"tui"}, io.Discard, fixtureTUIConnector(t, conn), render)
 			}()
-			tuiPeerAck(t, peer, localipc.HelloAck{Major: tc.major, Minor: tc.minor, Capabilities: caps, InstanceID: fixtureInstance})
+			tuiPeerAck(t, peer, localipc.HelloAck{Mode: localipc.ModePersistent, Major: tc.major, Minor: localipc.ProtocolMinor, Capabilities: caps, InstanceID: fixtureInstance})
 			if tc.code != "" {
 				tuiPeerClosed(t, peer)
 				assertTurnCode(t, waitForTurnExit(t, done), tc.code)
@@ -235,60 +223,6 @@ func TestTUIHandshakeRequiresOnlyTreeAndRootView(t *testing.T) {
 			}
 			tuiPeerClosed(t, peer)
 		})
-	}
-}
-
-func checkTUIOptionalGate(t *testing.T, ctx context.Context, cfg tui.CoreConfig, missing string) {
-	t.Helper()
-	c := cfg.Client
-	target := localipc.RunParams{TreeID: fixtureTree, RunID: fixtureRun}
-	var failures []error
-	if !c.Negotiated().SupportsSharedContext() {
-		_, readErr := c.ReadSharedContext(ctx, localipc.ReadSharedContextParams{Workspace: cfg.Workspace, TreeID: fixtureTree, HeadSeq: 1})
-		_, updateErr := c.UpdateSharedContext(ctx, localipc.UpdateSharedContextParams{Workspace: cfg.Workspace, TreeID: fixtureTree, BaseHeadSeq: 1, Ref: "1:1:1", Op: "pin"})
-		failures = append(failures, readErr, updateErr)
-	}
-	switch missing {
-	case localipc.LatestRoot:
-		_, err := c.LatestRoot(ctx, localipc.LatestRootParams{Workspace: cfg.Workspace})
-		failures = append(failures, err)
-	case localipc.ListRoots:
-		_, err := c.ListRoots(ctx, localipc.ListRootsParams{Workspace: cfg.Workspace})
-		failures = append(failures, err)
-	case localipc.TaskHistory:
-		_, err := c.TaskHistory(ctx, localipc.TaskHistoryParams{Workspace: cfg.Workspace, TreeID: fixtureTree, TaskID: fixtureTree, HeadSeq: 1})
-		failures = append(failures, err)
-	case localipc.RootHistory:
-		_, err := c.RootHistory(ctx, localipc.RootHistoryParams{Workspace: cfg.Workspace, TreeID: fixtureTree, HeadSeq: 1})
-		failures = append(failures, err)
-	case localipc.HumanInteractions:
-		_, detailErr := c.GetInteraction(ctx, localipc.InteractionParams{TreeID: fixtureTree, TaskID: fixtureTree, Kind: localipc.QuestionKind, ID: "1"})
-		_, answerErr := c.AnswerQuestion(ctx, localipc.QuestionParams{TreeID: fixtureTree, TaskID: fixtureTree, QuestionID: "1", Answer: "yes"})
-		_, approvalErr := c.AnswerApproval(ctx, localipc.ApprovalParams{TreeID: fixtureTree, TaskID: fixtureTree, ApprovalID: "2", Decision: "approve"})
-		failures = append(failures, detailErr, answerErr, approvalErr)
-	case localipc.TurnSelection, localipc.TurnHandoff:
-		prepare := localipc.PrepareHandoffParams{Workspace: cfg.Workspace, TreeID: fixtureTree, Driver: "codex", Model: "desk/model"}
-		_, prepareErr := c.PrepareHandoff(ctx, prepare)
-		start := localipc.StartTurnParams{Workspace: cfg.Workspace, SessionID: &prepare.TreeID, Input: "handoff",
-			Driver: &prepare.Driver, Model: &prepare.Model, Handoff: &localipc.HandoffConfirmation{
-				Confirmed: true, BaseSeq: 1, Body: "context", ConfirmationSHA256: strings.Repeat("a", 64),
-			},
-		}
-		_, _, handoffErr := c.StartTurn(ctx, start)
-		failures = append(failures, prepareErr, handoffErr)
-		if missing == localipc.TurnHandoff {
-			_, err := c.GetTurnHandoff(ctx, target)
-			failures = append(failures, err)
-		} else {
-			_, _, err := c.StartTurn(ctx, localipc.StartTurnParams{Workspace: cfg.Workspace, Input: "selected", Mode: new("plan")})
-			failures = append(failures, err)
-		}
-	}
-	for _, err := range failures {
-		var ipcErr localipc.Error
-		if !errors.As(err, &ipcErr) || ipcErr.Code != "unsupported_command" {
-			t.Errorf("missing %s = %v, want unsupported_command", missing, err)
-		}
 	}
 }
 
@@ -384,36 +318,33 @@ func TestTUIEntryAndTakeoverAfterTerminalRestoration(t *testing.T) {
 			})
 			done := make(chan error, 1)
 			go func() { done <- fixtureTUICommand(ctx, tc.args, diagnostics, connector, render) }()
-			ack := localipc.HelloAck{Major: 1, Minor: 7, Capabilities: tuiOffer.Capabilities, InstanceID: fixtureInstance}
-			if tc.reconnect {
-				ack.Capabilities = slices.DeleteFunc(slices.Clone(ack.Capabilities), func(cap string) bool { return cap == localipc.RootHistory || cap == localipc.SharedContext })
-			}
+			ack := localipc.HelloAck{Mode: localipc.ModePersistent, Major: localipc.ProtocolMajor, Minor: localipc.ProtocolMinor, Capabilities: tuiOffer.Capabilities, InstanceID: fixtureInstance}
 			tuiPeerAck(t, peer, ack)
 			if tc.target.Continue {
 				tuiPeerResult(t, peer, localipc.LatestRoot, localipc.LatestRootParams{Workspace: workspace}, localipc.LatestRootResult{RootID: fixtureTree})
 			}
 			if tc.state != "" {
+				turn := localipc.ConversationTurn{RunID: fixtureRun, StartSeq: 1, StartedAt: "2026-12-09T00:00:00Z", State: tc.state, Source: "user",
+					Input: &localipc.HistoryInput{Kind: "user", State: "unrecorded"}}
+				head := int64(1)
+				if tc.state == "completed" {
+					head = 2
+					turn.EndSeq, turn.EndedAt = head, "2026-12-09T00:00:01Z"
+				}
 				root := localipc.RootViewSnapshot{
-					TreeID: fixtureTree, RunID: fixtureRun, State: tc.state, StartSeq: 1, HeadSeq: 1,
+					TreeID: fixtureTree, RunID: fixtureRun, State: tc.state, StartSeq: 1, HeadSeq: head,
 					RootReply: localipc.RootReply{Text: "first screen"},
 					TreeState: []localipc.TreeNode{{TaskID: fixtureTree, State: tc.state}},
 					Selection: localipc.HandoffSelection{Driver: "native", Provider: "test", Model: "test/model", Role: "general",
-						RequestedMode: "agent", Mode: "agent", BackendRef: fixtureTree},
+						RequestedMode: "agent", Mode: "agent", PermissionTier: "work", PermissionRules: driver.PermissionRuleSummary{SHA256: strings.Repeat("a", 64)}, BackendRef: fixtureTree},
 				}
 				tuiPeerResult(t, peer, localipc.RootView, localipc.RootViewParams{Workspace: workspace, TreeID: fixtureTree}, localipc.RootViewResult{RootView: root})
-				tuiPeerResult(t, peer, "subscribe", localipc.SubscribeParams{TreeID: fixtureTree, AfterSeq: 1}, localipc.SubscribeResult{Mode: "replay", HeadSeq: 1})
-				if slices.Contains(ack.Capabilities, localipc.RootHistory) {
-					tuiPeerResult(t, peer, localipc.RootHistory, localipc.RootHistoryParams{Workspace: workspace, TreeID: fixtureTree, HeadSeq: 1},
-						localipc.RootHistoryResult{RootHistory: localipc.RootHistoryPage{
-							TreeID: fixtureTree, HeadSeq: 1, NextBeforeSeq: 1, NextAfterSeq: 1,
-							Records: []localipc.RootHistoryRecord{{Seq: 1, At: "2026-12-09T00:00:00Z", RunID: fixtureRun, Type: "run.started"}},
-						}})
-				}
+				tuiPeerResult(t, peer, "subscribe", localipc.SubscribeParams{TreeID: fixtureTree, AfterSeq: head}, localipc.SubscribeResult{Mode: "replay", HeadSeq: head})
+				tuiPeerResult(t, peer, localipc.RootTurns, localipc.RootTurnsParams{Workspace: workspace, TreeID: fixtureTree, HeadSeq: head, IncludeInput: true}, localipc.RootTurnsResult{RootTurns: localipc.RootTurnsPage{TreeID: fixtureTree, HeadSeq: head, Turns: []localipc.ConversationTurn{turn}}})
 			}
 			if tc.reconnect {
 				_ = peer.Close()
 				peer = nextPeer
-				ack.Capabilities = slices.DeleteFunc(slices.Clone(ack.Capabilities), func(cap string) bool { return cap == localipc.ListRoots })
 				tuiPeerAck(t, peer, ack)
 				tuiPeerResult(t, peer, "subscribe", localipc.SubscribeParams{TreeID: fixtureTree, AfterSeq: 1}, localipc.SubscribeResult{Mode: "replay", HeadSeq: 1})
 			}

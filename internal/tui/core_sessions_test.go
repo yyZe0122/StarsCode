@@ -25,7 +25,7 @@ import (
 )
 
 var tuiSessionsHandshake = coreclient.Handshake{
-	MinMinor: 7, MaxMinor: 7, Capabilities: []string{localipc.ListRoots, localipc.RootView, "tree"},
+	Capabilities: []string{localipc.GroupCore},
 }
 
 type tuiSessionsHost struct {
@@ -64,7 +64,7 @@ func (h *tuiSessionsHost) Status(p localipc.RunParams) (localipc.StatusResult, e
 
 func tuiSessionServer(t *testing.T, instance string, host *tuiSessionsHost) *localipc.Server {
 	t.Helper()
-	s, err := localipc.NewServer(instance, tuiSessionsHandshake.Capabilities, host)
+	s, err := localipc.NewServer(instance, localipc.ModePersistent, tuiSessionsHandshake.Capabilities, host, ipcTestStore(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -389,7 +389,7 @@ func TestCoreTUISessionPickerSurvivesInFlightStartReceipt(t *testing.T) {
 	if _, ok := tuiRead(t, peer).(localipc.Hello); !ok {
 		t.Fatal("expected handshake hello")
 	}
-	tuiSend(t, peer, localipc.HelloAck{Major: 1, Minor: 7, InstanceID: tuiInstance, Capabilities: tuiSessionsHandshake.Capabilities})
+	tuiSend(t, peer, localipc.HelloAck{Mode: localipc.ModePersistent, Major: localipc.ProtocolMajor, Minor: localipc.ProtocolMinor, InstanceID: tuiInstance, Capabilities: tuiSessionsHandshake.Capabilities})
 	c := <-opened
 	m := tuiTestModel(t, ctx, tuiConfig(t, c, CoreTarget{}, nil))
 	m.Init()

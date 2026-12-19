@@ -17,7 +17,7 @@ func openSharedWire(t *testing.T) *tuiHandoffWire {
 
 func openSharedRoot(t *testing.T, root localipc.RootViewSnapshot) *tuiHandoffWire {
 	t.Helper()
-	w := openTUIHandoffWire(t, root, localipc.TurnSelection, localipc.TurnHandoff, localipc.RootHistory, localipc.TaskHistory, localipc.SharedContext)
+	w := openTUIHandoffWire(t, root, localipc.GroupCore, localipc.GroupCore, localipc.RootHistory, localipc.TaskHistory, localipc.GroupCore)
 	var history tea.Cmd
 	w.stream, history = tuiHistoryCommands(t, w.stream)
 	p := localipc.RootHistoryParams{Workspace: w.cfg.Workspace, TreeID: tuiTreeA, HeadSeq: 3}
@@ -38,6 +38,7 @@ func TestCoreTUISharedPreviewModeAndPaging(t *testing.T) {
 			v := tuiHandoffResult(m.root, req.Driver, req.Model, "draft")
 			// The request omitted mode. The prior target supplies the requested mode,
 			// which can differ from both the source and the effective mode.
+			v.Target.PermissionTier = "plan"
 			v.Target.RequestedMode, v.Target.Mode, v.Target.BackendRef = mode, "plan", tuiTreeA
 			v.Plan = &localipc.HandoffPlan{Action: "resume", Sent: []string{"1:1:1"}, Skipped: []string{}}
 			m.Update(w.handoffReply(t, tuiPress(m, tea.KeyEnter), localipc.PrepareHandoff, req, localipc.Result{Value: v}))

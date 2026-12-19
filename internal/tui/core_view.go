@@ -1,11 +1,11 @@
 package tui
 
 import (
+	"charm.land/lipgloss/v2"
 	"fmt"
 	"strings"
 
 	tea "charm.land/bubbletea/v2"
-	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
 )
@@ -24,6 +24,10 @@ const (
 )
 
 func (m *coreModel) setPanel(mode corePanelMode) {
+	if m.rewind != nil {
+		m.rewind.cancel()
+		m.rewind = nil
+	}
 	m.stopShared()
 	m.stopSessions()
 	m.modelPicker = nil
@@ -55,7 +59,7 @@ func (m *coreModel) togglePanel(mode corePanelMode) {
 }
 
 func (m *coreModel) hasPanel() bool {
-	return m.panel != "" || m.sessions != nil || m.modelPicker != nil || m.handoff != nil || m.handoffInfo != nil || m.shared != nil || m.panelMode != coreNoPanel
+	return m.rewind != nil || m.panel != "" || m.sessions != nil || m.modelPicker != nil || m.handoff != nil || m.handoffInfo != nil || m.shared != nil || m.panelMode != coreNoPanel
 }
 
 func (m *coreModel) closePanel() bool {
@@ -71,6 +75,10 @@ func (m *coreModel) closePanel() bool {
 }
 
 func (m *coreModel) panelText() string {
+	if p := m.rewind; p != nil {
+		rows, actions := p.lines(m.width)
+		return m.pagedPanel(rows, p.scroll, actions)
+	}
 	if p := m.shared; p != nil {
 		return m.pagedPanel(m.sharedRows(p), p.scroll, m.sharedActions(p))
 	}
@@ -172,7 +180,7 @@ func (m *coreModel) selectionText() string {
 		current += " · " + label
 	}
 	lines := []string{current}
-	if m.binding.handoffState != "" && m.client.Negotiated().SupportsSharedContext() {
+	if m.binding.handoffState != "" && m.client.Negotiated().Supports(localipc.GroupCore) {
 		turn := localipc.RunParams{TreeID: m.root.TreeID, RunID: m.binding.runID}
 		if text := m.handoffOutcomes[turn].summary; text != "" {
 			lines = append(lines, text)
@@ -250,7 +258,7 @@ func (m *coreModel) View() tea.View {
 	}
 	if id := m.root.RunID; id != "" {
 		footer = append(footer, "轮次 "+id[:min(8, len(id))], "F7 交接详情")
-		if m.client.Negotiated().SupportsSharedContext() {
+		if m.client.Negotiated().Supports(localipc.GroupCore) {
 			footer = append(footer, "F8 共享资料")
 		}
 	}

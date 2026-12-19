@@ -29,7 +29,7 @@ func TestCoreTUIStartTurnSelectionAndHandoffBoundary(t *testing.T) {
 		{name: "only mode", driverID: "native", boundModel: "router/vendor/model",
 			commands: []string{"/mode agent"}, params: localipc.StartTurnParams{Mode: new("agent")}},
 		{name: "native across HTTP providers", driverID: "native", boundModel: "other/another",
-			commands: []string{"/model router/vendor/model"}, params: localipc.StartTurnParams{Model: new("router/vendor/model")}},
+			commands: []string{"/model router/vendor/model"}, handoff: true},
 		{name: "new tree inferred official", commands: []string{"/model build-room/shared"},
 			params: localipc.StartTurnParams{Driver: new("codex"), Model: new("build-room/shared")}},
 		{name: "explicit native", commands: []string{"/model native local/model"},
@@ -50,7 +50,7 @@ func TestCoreTUIStartTurnSelectionAndHandoffBoundary(t *testing.T) {
 			if tc.driverID != "" {
 				target.TreeID = tuiTreeA
 			}
-			w := tuiOpenSelectionWire(t, target, dir, true, localipc.TurnSelection)
+			w := tuiOpenSelectionWire(t, target, dir, true, localipc.GroupCore)
 			m := w.coreModel
 			load := m.Init()
 			if target.TreeID != "" {
@@ -68,10 +68,9 @@ func TestCoreTUIStartTurnSelectionAndHandoffBoundary(t *testing.T) {
 			staged := m.selections[target.TreeID]
 			write := tuiPress(m, tea.KeyEnter)
 			if tc.handoff {
-				if write != nil || m.work != nil || w.starts.Load() != 0 || m.input.Value() != "prompt" || m.selections[target.TreeID] != staged {
-					t.Fatal("handoff case wrote a start or lost an edit")
+				if write == nil || m.handoff == nil || m.work != nil || w.starts.Load() != 0 || m.input.Value() != "prompt" || m.selections[target.TreeID] != staged {
+					t.Fatal("handoff must start with a preview and preserve the draft")
 				}
-				tuiViewContains(t, m, "需交接确认", "下一轮")
 				return
 			}
 			want := tc.params
@@ -92,21 +91,6 @@ func TestCoreTUIStartTurnSelectionAndHandoffBoundary(t *testing.T) {
 	}
 }
 
-func TestCoreTUISelectionNeedsNegotiatedCapability(t *testing.T) {
-	w := tuiOpenSelectionWire(t, CoreTarget{}, "", true)
-	m := w.coreModel
-	m.Init()
-	tuiSelectionSlash(m, "/model local/model")
-	tuiSelectionSlash(m, "/mode plan")
-	m.input.SetValue("prompt")
-	selection := m.selections[""]
-	if tuiPress(m, tea.KeyEnter) != nil || m.work != nil || w.starts.Load() != 0 ||
-		m.input.Value() != "prompt" || m.selections[""] != selection {
-		t.Fatal("unnegotiated selection issued a frame or consumed an edit")
-	}
-	tuiViewContains(t, m, "unsupported_command", "turn_selection")
-}
-
 func TestCoreTUIInitialSelectionBelongsToTheOpeningDraft(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
@@ -116,11 +100,11 @@ func TestCoreTUIInitialSelectionBelongsToTheOpeningDraft(t *testing.T) {
 	}{
 		{name: "blank", model: "router/vendor/model", mode: "plan"},
 		{name: "explicit tree", target: CoreTarget{TreeID: tuiTreeA}, resolved: tuiTreeA, mode: "agent"},
-		{name: "continued tree", target: CoreTarget{Continue: true}, resolved: tuiTreeA, model: "router/vendor/model", mode: "agent"},
+		{name: "continued tree", target: CoreTarget{Continue: true}, resolved: tuiTreeA, model: "fixture/vendor/model", mode: "agent"},
 		{name: "no recent root", target: CoreTarget{Continue: true}, model: "router/vendor/model"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			w := tuiOpenSelectionWire(t, tc.target, tuiPickerConfig(t), true, localipc.TurnSelection, localipc.LatestRoot)
+			w := tuiOpenSelectionWire(t, tc.target, tuiPickerConfig(t), true, localipc.GroupCore, localipc.LatestRoot)
 			m := w.coreModel
 			m.cfg.InitialModel, m.cfg.InitialMode = tc.model, driver.Mode(tc.mode)
 			load := m.Init()
@@ -167,7 +151,7 @@ func TestCoreTUIRejectedEphemeralInitialModelBlocksSend(t *testing.T) {
 	const rejection = "codex 需要持久 Core"
 	for _, action := range []string{"/model", "Ctrl+L", "clear model", "/new"} {
 		t.Run(action, func(t *testing.T) {
-			w := tuiOpenSelectionWire(t, CoreTarget{}, dir, false, localipc.TurnSelection)
+			w := tuiOpenSelectionWire(t, CoreTarget{}, dir, false, localipc.GroupCore)
 			m := w.coreModel
 			m.cfg.InitialModel = "build-room/shared"
 			m.Init()
@@ -214,7 +198,7 @@ func TestCoreTUIRejectedEphemeralInitialModelBlocksSend(t *testing.T) {
 func TestCoreTUIInitialCrossDriverModelRequiresHandoffConfirmation(t *testing.T) {
 	root := tuiHandoffRoot()
 	w := &tuiHandoffWire{tuiSelectionWire: tuiOpenSelectionWire(t, CoreTarget{TreeID: root.TreeID},
-		tuiPickerConfig(t), true, localipc.TurnSelection, localipc.TurnHandoff)}
+		tuiPickerConfig(t), true, localipc.GroupCore, localipc.GroupCore)}
 	m := w.coreModel
 	m.cfg.InitialModel = "build-room/shared"
 	w.stream = tuiReplyRoot(t, m, w.peer, m.Init(), root)
@@ -232,29 +216,29 @@ func TestCoreTUIInitialCrossDriverModelRequiresHandoffConfirmation(t *testing.T)
 }
 
 func TestCoreTUIBindingMismatchRechecksCurrentRoot(t *testing.T) {
-	w := tuiOpenSelectionWire(t, CoreTarget{TreeID: tuiTreeA}, tuiPickerConfig(t), true, localipc.TurnSelection)
+	w := tuiOpenSelectionWire(t, CoreTarget{TreeID: tuiTreeA}, tuiPickerConfig(t), true, localipc.GroupCore)
 	m := w.coreModel
 	root := tuiRoot(tuiTreeA, tuiRun1, "completed", "", 1, 3)
 	tuiReplyRoot(t, m, w.peer, m.Init(), root)
 	tuiSubscribe(t, w.peer, tuiTreeA, 3, 3)
-	tuiSelectionSlash(m, "/model router/vendor/model")
+	tuiSelectionSlash(m, "/model fixture/vendor/model")
 	m.input.SetValue("prompt")
 	write := tuiPress(m, tea.KeyEnter)
-	req := w.startRequest(t, localipc.StartTurnParams{SessionID: new(tuiTreeA), Input: "prompt", Model: new("router/vendor/model")})
+	req := w.startRequest(t, localipc.StartTurnParams{SessionID: new(tuiTreeA), Input: "prompt", Model: new("fixture/vendor/model")})
 	tuiSend(t, w.peer, localipc.Error{RequestID: req.RequestID, Code: "binding_mismatch"})
 	load := tuiStep(t, m, write)
 	tuiViewContains(t, m, "binding_mismatch", "当前 · native · fixture/one · plan")
 	latest := tuiBoundRoot(tuiRoot(tuiTreeA, tuiRun2, "completed", "", 4, 6), "codex", "build-room/shared")
 	tuiReplyRoot(t, m, w.peer, load, latest)
 	tuiSubscribe(t, w.peer, tuiTreeA, 6, 6)
-	tuiViewContains(t, m, "binding_mismatch", "当前 · codex · build-room/shared · agent", "下一轮 · native · router/vendor/model · 需交接确认")
-	if m.input.Value() != "prompt" || tuiPress(m, tea.KeyEnter) != nil || m.work != nil || w.starts.Load() != 1 {
+	tuiViewContains(t, m, "binding_mismatch", "当前 · codex · build-room/shared · agent", "下一轮 · native · fixture/vendor/model · 需交接确认")
+	if m.input.Value() != "prompt" || tuiPress(m, tea.KeyEnter) == nil || m.handoff == nil || m.work != nil || w.starts.Load() != 1 {
 		t.Fatal("the race lost the draft, retried the write or bypassed handoff")
 	}
 }
 
 func TestCoreTUIFirstReceiptMovesNewDraftAndSelection(t *testing.T) {
-	w := tuiOpenSelectionWire(t, CoreTarget{}, tuiPickerConfig(t), true, localipc.TurnSelection)
+	w := tuiOpenSelectionWire(t, CoreTarget{}, tuiPickerConfig(t), true, localipc.GroupCore)
 	m := w.coreModel
 	m.Init()
 	tuiSelectionSlash(m, "/model router/vendor/model")
@@ -293,7 +277,7 @@ func TestCoreTUILateFirstReceiptMovesFollowUpToNewTree(t *testing.T) {
 		{name: "preserve a new blank draft after switching back to B", backToBlank: true, returnToTreeAfter: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			w := tuiOpenSelectionWire(t, CoreTarget{}, tuiPickerConfig(t), true, localipc.TurnSelection, localipc.ListRoots)
+			w := tuiOpenSelectionWire(t, CoreTarget{}, tuiPickerConfig(t), true, localipc.GroupCore, localipc.ListRoots)
 			m := w.coreModel
 			m.Init()
 			tuiSelectionSlash(m, "/mode plan")
@@ -351,7 +335,7 @@ func TestCoreTUILateFirstReceiptMovesFollowUpToNewTree(t *testing.T) {
 	}
 }
 
-func TestCoreTUIOpeningTreeDefersModeToggleAndInheritsDriver(t *testing.T) {
+func TestCoreTUIOpeningTreeStagesModeToggleAndInheritsDriver(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		target CoreTarget
@@ -360,7 +344,7 @@ func TestCoreTUIOpeningTreeDefersModeToggleAndInheritsDriver(t *testing.T) {
 		{"continue", CoreTarget{Continue: true}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			w := tuiOpenSelectionWire(t, tc.target, "", true, localipc.TurnSelection, localipc.LatestRoot)
+			w := tuiOpenSelectionWire(t, tc.target, "", true, localipc.GroupCore, localipc.LatestRoot)
 			m := w.coreModel
 			load := m.Init()
 			if tc.target.Continue {
@@ -368,8 +352,8 @@ func TestCoreTUIOpeningTreeDefersModeToggleAndInheritsDriver(t *testing.T) {
 				tuiSend(t, w.peer, localipc.Result{RequestID: req.RequestID, Value: localipc.LatestRootResult{RootID: tuiTreeA}})
 			}
 			tuiPress(m, tea.KeyTab)
-			if m.selections[m.draftKey].mode != nil {
-				t.Fatal("Tab staged a mode before root_view")
+			if mode := m.selections[m.draftKey].mode; mode == nil || *mode != driver.Plan {
+				t.Fatal("Tab did not switch from the default agent mode to plan")
 			}
 			const ref = "unlisted/vendor/model"
 			tuiSelectionSlash(m, "/model "+ref)
@@ -409,25 +393,25 @@ func TestCoreTUIOpeningTreeDefersModeToggleAndInheritsDriver(t *testing.T) {
 }
 
 func TestCoreTUIStartReceiptKeepsCurrentBindingUntilRootView(t *testing.T) {
-	w := tuiOpenSelectionWire(t, CoreTarget{TreeID: tuiTreeA}, tuiPickerConfig(t), true, localipc.TurnSelection)
+	w := tuiOpenSelectionWire(t, CoreTarget{TreeID: tuiTreeA}, tuiPickerConfig(t), true, localipc.GroupCore)
 	m := w.coreModel
 	root := tuiRoot(tuiTreeA, tuiRun1, "completed", "", 1, 3)
 	tuiReplyRoot(t, m, w.peer, m.Init(), root)
 	tuiSubscribe(t, w.peer, tuiTreeA, 3, 3)
-	tuiSelectionSlash(m, "/model router/vendor/model")
+	tuiSelectionSlash(m, "/model fixture/vendor/model")
 	m.input.SetValue("prompt")
 	write := tuiPress(m, tea.KeyEnter)
-	req := w.startRequest(t, localipc.StartTurnParams{SessionID: new(tuiTreeA), Input: "prompt", Model: new("router/vendor/model")})
+	req := w.startRequest(t, localipc.StartTurnParams{SessionID: new(tuiTreeA), Input: "prompt", Model: new("fixture/vendor/model")})
 	tuiSend(t, w.peer, localipc.Result{RequestID: req.RequestID, Value: localipc.StartTurnResult{TreeID: tuiTreeA, RunID: tuiRun2}})
 	load := tuiStep(t, m, write)
 	tuiViewContains(t, m, "当前 · native · fixture/one · plan")
 	if m.selections[tuiTreeA] != (coreTurnSelection{}) || m.input.Value() != "" {
 		t.Fatal("successful receipt left the submitted draft or selection staged")
 	}
-	latest := tuiBoundRoot(tuiRoot(tuiTreeA, tuiRun2, "running", "", 4, 6), "native", "router/vendor/model")
+	latest := tuiBoundRoot(tuiRoot(tuiTreeA, tuiRun2, "running", "", 4, 6), "native", "fixture/vendor/model")
 	tuiReplyRoot(t, m, w.peer, load, latest)
 	tuiSubscribe(t, w.peer, tuiTreeA, 6, 6)
-	tuiViewContains(t, m, "当前 · native · router/vendor/model · agent")
+	tuiViewContains(t, m, "当前 · native · fixture/vendor/model · agent")
 }
 
 func (w *tuiSelectionWire) switchTree(t *testing.T, root localipc.RootViewSnapshot) (tea.Cmd, string) {
@@ -450,7 +434,7 @@ func (w *tuiSelectionWire) switchTree(t *testing.T, root localipc.RootViewSnapsh
 }
 
 func TestCoreTUILateRejectionRestoresDraftToOriginTree(t *testing.T) {
-	w := tuiOpenSelectionWire(t, CoreTarget{TreeID: tuiTreeA}, "", true, localipc.TurnSelection, localipc.ListRoots)
+	w := tuiOpenSelectionWire(t, CoreTarget{TreeID: tuiTreeA}, "", true, localipc.GroupCore, localipc.ListRoots)
 	m := w.coreModel
 	a := tuiBoundRoot(tuiRoot(tuiTreeA, tuiRun2, "completed", "tree A", 1, 3), "codex", "build-room/shared")
 	tuiReplyRoot(t, m, w.peer, m.Init(), a)
@@ -480,7 +464,7 @@ func TestCoreTUILateRejectionRestoresDraftToOriginTree(t *testing.T) {
 }
 
 func TestCoreTUISelectionAndDraftFollowTreeAcrossLateReceipt(t *testing.T) {
-	w := tuiOpenSelectionWire(t, CoreTarget{}, tuiPickerConfig(t), true, localipc.TurnSelection, localipc.ListRoots)
+	w := tuiOpenSelectionWire(t, CoreTarget{}, tuiPickerConfig(t), true, localipc.GroupCore, localipc.ListRoots)
 	m := w.coreModel
 	m.Init()
 	tuiSelectionSlash(m, "/model unlisted/blank")
@@ -503,13 +487,13 @@ func TestCoreTUISelectionAndDraftFollowTreeAcrossLateReceipt(t *testing.T) {
 		return tuiEvent(t, tuiTreeA, seq, "run.finished", map[string]string{"run_id": runID, "state": "completed"})
 	}
 	stream = w.event(t, stream, sub, finished(tuiRun1, 4))
-	a2 := tuiBoundRoot(tuiRoot(tuiTreeA, tuiRun2, "completed", "", 5, 6), "native", "other/another")
+	a2 := tuiBoundRoot(tuiRoot(tuiTreeA, tuiRun2, "completed", "", 5, 6), "native", "router/another")
 	stream = w.event(t, stream, sub, tuiEvent(t, tuiTreeA, 5, "run.started", map[string]any{"run_id": tuiRun2, "selection": a2.Selection}))
 	w.event(t, stream, sub, finished(tuiRun2, 6))
 	if m.work != nil || w.starts.Load() != 0 || m.input.Value() != "A's prompt" {
 		t.Fatal("external run events changed or submitted the draft")
 	}
-	tuiViewContains(t, m, "当前 · native · other/another · agent", "下一轮 · native · router/vendor/model · agent")
+	tuiViewContains(t, m, "当前 · native · router/another · agent", "下一轮 · native · router/vendor/model · agent")
 	write := tuiPress(m, tea.KeyEnter)
 	req := w.startRequest(t, localipc.StartTurnParams{SessionID: new(tuiTreeA), Input: "A's prompt", Model: new("router/vendor/model"), Mode: new("agent")})
 	m.input.SetValue("A's new draft")
@@ -540,12 +524,12 @@ func TestCoreTUISelectionAndDraftFollowTreeAcrossLateReceipt(t *testing.T) {
 }
 
 func TestCoreTUIPinnedTurnUsesLatestEffectiveBinding(t *testing.T) {
-	w := tuiOpenSelectionWire(t, CoreTarget{TreeID: tuiTreeA, RunID: tuiRun1}, tuiPickerConfig(t), true, localipc.TurnSelection)
+	w := tuiOpenSelectionWire(t, CoreTarget{TreeID: tuiTreeA, RunID: tuiRun1}, tuiPickerConfig(t), true, localipc.GroupCore)
 	m := w.coreModel
 	root := tuiRoot(tuiTreeA, tuiRun1, "completed", "old reply", 1, 3)
 	stream := tuiReplyRoot(t, m, w.peer, m.Init(), root)
 	sub := tuiSubscribe(t, w.peer, tuiTreeA, 3, 3)
-	tuiSelectionSlash(m, "/model router/vendor/model")
+	tuiSelectionSlash(m, "/model fixture/vendor/model")
 	m.input.SetValue("prompt")
 	latest := tuiBoundRoot(tuiRoot(tuiTreeA, tuiRun2, "running", "", 4, 4), "codex", "build-room/shared")
 	stream = w.event(t, stream, sub, tuiEvent(t, tuiTreeA, 4, "run.started", map[string]any{
@@ -571,7 +555,7 @@ func TestCoreTUIPinnedTurnBlocksStartUntilLatestRunFinishes(t *testing.T) {
 		{name: "latest run from root_view", latestInView: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			w := tuiOpenSelectionWire(t, CoreTarget{TreeID: tuiTreeA, RunID: tuiRun1}, "", true, localipc.TurnSelection)
+			w := tuiOpenSelectionWire(t, CoreTarget{TreeID: tuiTreeA, RunID: tuiRun1}, "", true, localipc.GroupCore)
 			m := w.coreModel
 			load := m.Init()
 			latest := tuiRoot(tuiTreeA, tuiRun2, "running", "latest", 4, 4)

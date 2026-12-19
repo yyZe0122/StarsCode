@@ -17,7 +17,7 @@ import (
 )
 
 var tuiInteractionsHandshake = coreclient.Handshake{
-	MinMinor: 7, MaxMinor: 7, Capabilities: []string{localipc.HumanInteractions, localipc.LatestRoot, localipc.ListRoots, localipc.RootView, "tree"},
+	Capabilities: []string{localipc.GroupCore},
 }
 
 func tuiInteractionClient(t *testing.T, ctx context.Context) (*coreclient.Client, net.Conn) {
@@ -30,11 +30,11 @@ func tuiInteractionClient(t *testing.T, ctx context.Context) (*coreclient.Client
 		opened <- client
 		failed <- err
 	}()
-	want := localipc.Hello{Major: 1, Minor: 7, Capabilities: tuiInteractionsHandshake.Capabilities}
+	want := localipc.Hello{Major: localipc.ProtocolMajor, Minor: localipc.ProtocolMinor, Capabilities: tuiInteractionsHandshake.Capabilities}
 	if got := tuiRead(t, peer); !reflect.DeepEqual(got, want) {
 		t.Fatalf("hello = %+v, want %+v", got, want)
 	}
-	tuiSend(t, peer, localipc.HelloAck{Major: 1, Minor: 7, Capabilities: want.Capabilities, InstanceID: tuiInstance})
+	tuiSend(t, peer, localipc.HelloAck{Mode: localipc.ModePersistent, Major: localipc.ProtocolMajor, Minor: localipc.ProtocolMinor, Capabilities: want.Capabilities, InstanceID: tuiInstance})
 	client := <-opened
 	if err := <-failed; err != nil {
 		t.Fatal(err)
@@ -264,20 +264,6 @@ func TestCoreTUIInteractionRepeatedEnterCannotApproveNextCard(t *testing.T) {
 
 func TestCoreTUIInteractionRequiresCapabilityAndIdleFocus(t *testing.T) {
 	p := localipc.Pending{TaskID: tuiTreeA, Kind: localipc.ApprovalKind, ID: "9"}
-	t.Run("capability absent", func(t *testing.T) {
-		w := tuiOpenFeatureView(t, tuiInteractionRoot(p), 80, 27)
-		if tuiPress(w.m, tea.KeyF6) != nil || tuiPress(w.m, tea.KeyEnter) != nil || w.m.hasPanel() {
-			t.Fatal("unsupported interaction opened a panel or scheduled an IPC command")
-		}
-		tuiViewContains(t, w.m, "unsupported_command", "待项 1")
-		tuiSend(t, w.peer, localipc.Event{SubscriptionID: w.sub, Event: tuiTaskEvent(t, 10, "run.finished", coreEventData{State: "completed"})})
-		_ = tuiStep(t, w.m, w.next)
-		w.m.input.SetValue("chat")
-		write := tuiPress(w.m, tea.KeyEnter)
-		req := tuiRequest(t, w.peer, "start_turn")
-		tuiSend(t, w.peer, localipc.Error{RequestID: req.RequestID, Code: "busy"})
-		tuiStep(t, w.m, write)
-	})
 	t.Run("other panels and escape", func(t *testing.T) {
 		ctx := tuiTestContext(t)
 		c, peer := tuiInteractionClient(t, ctx)

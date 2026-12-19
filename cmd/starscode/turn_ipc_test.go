@@ -29,7 +29,8 @@ const (
 )
 
 type fixtureTurnHost struct {
-	localipc.Host
+	localipc.CoreHost
+	localipc.ProfilesHost
 	start       func(localipc.StartTurnParams) (localipc.StartTurnResult, error)
 	cancel      func(localipc.RunParams) error
 	latest      func(localipc.LatestRootParams) (localipc.LatestRootResult, error)
@@ -63,9 +64,9 @@ func (h fixtureTurnHost) GetInteraction(p localipc.InteractionParams) (localipc.
 func newFixtureTurnServer(t *testing.T, instance string, host fixtureTurnHost, caps ...string) *localipc.Server {
 	t.Helper()
 	if len(caps) == 0 {
-		caps = []string{"tree", localipc.TurnSelection, localipc.TurnRules, localipc.HumanInteractions, localipc.LatestRoot}
+		caps = []string{localipc.GroupCore}
 	}
-	server, err := localipc.NewServer(instance, caps, host)
+	server, err := localipc.NewServer(instance, localipc.ModePersistent, caps, host, ipcTestStore(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -164,20 +165,10 @@ func TestTurnTargetValidationPrecedesCoreConnection(t *testing.T) {
 	}
 }
 
-func TestCLIHandshakeFreezesIPC16(t *testing.T) {
-	wantCaps := []string{"human_interactions", "latest_root", "tree", "turn_rules", "turn_selection"}
-	type handshakeCase struct {
-		name      string
-		coreMinor uint32
-		missing   string
-	}
-	cases := []handshakeCase{
-		{name: "Core 1.6", coreMinor: 6},
-		{name: "Core 1.7", coreMinor: 7},
-		{name: "minor too low", coreMinor: 5},
-	}
-	for _, capability := range wantCaps {
-		cases = append(cases, handshakeCase{name: "missing " + capability, coreMinor: 6, missing: capability})
+func TestCLIHandshakeIPC20(t *testing.T) {
+	wantCaps := []string{localipc.GroupCore, localipc.GroupProfiles}
+	cases := []struct{ name, missing string }{
+		{"IPC 2.0", ""}, {"no core", localipc.GroupCore}, {"no profiles", localipc.GroupProfiles},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -200,24 +191,17 @@ func TestCLIHandshakeFreezesIPC16(t *testing.T) {
 				done <- runTurnCommand(ctx, "cancel", []string{fixtureTree, fixtureRun}, &out, io.Discard, open)
 			}()
 			frame, err := localipc.ReadFrame(peer)
-			wantHello := localipc.Hello{Major: 1, Minor: 7, Capabilities: []string{
-				"human_interactions", "latest_root", "official_local_auth", "profile_model_candidates", "tree", "turn_rules", "turn_selection",
-			}}
+			wantHello := localipc.Hello{Major: localipc.ProtocolMajor, Minor: localipc.ProtocolMinor, Capabilities: wantCaps}
 			if err != nil || !reflect.DeepEqual(frame, wantHello) {
 				t.Fatalf("CLI hello = %+v, %v, want %+v", frame, err, wantHello)
 			}
-			hello := frame.(localipc.Hello)
 			supported := slices.DeleteFunc(slices.Clone(wantCaps), func(cap string) bool { return cap == tc.missing })
-			if tc.coreMinor == 7 {
-				supported = append(supported, "root_view")
-			}
-			ack := localipc.HelloAck{Major: 1, Minor: min(hello.Minor, tc.coreMinor), InstanceID: fixtureInstance,
-				Capabilities: slices.DeleteFunc(supported, func(cap string) bool { return !slices.Contains(hello.Capabilities, cap) })}
+			ack := localipc.HelloAck{Mode: localipc.ModePersistent, Major: localipc.ProtocolMajor, Minor: localipc.ProtocolMinor, InstanceID: fixtureInstance, Capabilities: supported}
 			if err := localipc.WriteFrame(peer, ack); err != nil {
 				t.Fatal(err)
 			}
 			frame, err = localipc.ReadFrame(peer)
-			if tc.coreMinor < 6 || tc.missing != "" {
+			if tc.missing == localipc.GroupCore {
 				if !errors.Is(err, io.EOF) || frame != nil {
 					t.Fatalf("after rejected handshake got frame %+v, %v", frame, err)
 				}
@@ -279,8 +263,7 @@ func TestCLIContinueUsesLatestRootWithoutSelectionOverrides(t *testing.T) {
 					if test.root.RootID != "" {
 						wantRoot = &test.root.RootID
 					}
-					// The peer grants neither profile candidates nor local auth for an implicit resume.
-					want := localipc.StartTurnParams{Workspace: cwd, Input: "objective", SessionID: wantRoot, NoAntigravity: wantRoot != nil, NoProfileCandidates: true}
+					want := localipc.StartTurnParams{Workspace: cwd, Input: "objective", SessionID: wantRoot, AllowRecall: true, NoProfileCandidates: true}
 					if !reflect.DeepEqual(p, want) {
 						t.Errorf("start_turn params = %+v, want %+v", p, want)
 					}
@@ -293,7 +276,7 @@ func TestCLIContinueUsesLatestRootWithoutSelectionOverrides(t *testing.T) {
 			}
 			var caps []string
 			if test.noCap {
-				caps = []string{"tree", localipc.TurnSelection, localipc.TurnRules, localipc.HumanInteractions}
+				caps = []string{localipc.GroupProfiles}
 			}
 			server := newFixtureTurnServer(t, fixtureInstance, host, caps...)
 			if test.err == "" {

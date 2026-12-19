@@ -49,7 +49,7 @@ func (m *coreModel) openShared() tea.Cmd {
 		return nil
 	}
 	ack := m.client.Negotiated()
-	if !ack.SupportsSharedContext() {
+	if !ack.Supports(localipc.GroupCore) {
 		m.selectionNotice("unsupported_command · Core 未启用共享资料")
 		return nil
 	}
@@ -93,7 +93,7 @@ func (m *coreModel) queryShared(p *coreSharedPanel) tea.Cmd {
 
 func (m *coreModel) currentShared(p *coreSharedPanel) bool {
 	ack := m.client.Negotiated()
-	return p == m.shared && p.turn == m.turnView() && p.instance == ack.InstanceID && ack.SupportsSharedContext() &&
+	return p == m.shared && p.turn == m.turnView() && p.instance == ack.InstanceID && ack.Supports(localipc.GroupCore) &&
 		p.params.HeadSeq == m.root.HeadSeq && (p.params.Target == nil || m.handoff != nil && m.handoffReady(m.handoff))
 }
 

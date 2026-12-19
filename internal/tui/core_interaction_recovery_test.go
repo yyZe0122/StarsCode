@@ -48,7 +48,7 @@ func (h *tuiInteractionHost) AnswerQuestion(params localipc.QuestionParams) erro
 
 func tuiInteractionServer(t *testing.T, instance string, host *tuiInteractionHost) *localipc.Server {
 	t.Helper()
-	s, err := localipc.NewServer(instance, tuiInteractionsHandshake.Capabilities, host)
+	s, err := localipc.NewServer(instance, localipc.ModePersistent, tuiInteractionsHandshake.Capabilities, host, ipcTestStore(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -359,7 +359,7 @@ func TestCoreTUIInteractionExplicitReopenAfterUnknownAnswer(t *testing.T) {
 			checked := tuiRoot(root.TreeID, root.RunID, "completed", "verified response", 1, 11)
 			newHost := &tuiInteractionHost{
 				tuiHost: &tuiHost{root: checked}, answer: answer,
-				list: localipc.ListRootsResult{Roots: []localipc.RootSummary{{RootID: root.TreeID, UpdatedAt: "2026-01-01T00:00:00Z"}}},
+				list: localipc.ListRootsResult{Roots: []localipc.RootSummary{{RootID: root.TreeID, TreeKind: localipc.TreeKindAgent, UpdatedAt: "2026-01-01T00:00:00Z"}}},
 			}
 			head := checked.HeadSeq
 			if !picker {
@@ -534,8 +534,8 @@ func TestCoreTUIInteractionReceiptRecoveryKeepsSessionPicker(t *testing.T) {
 			h := &tuiInteractionHost{
 				tuiHost: &tuiHost{root: root}, other: other,
 				list: localipc.ListRootsResult{Roots: []localipc.RootSummary{
-					{RootID: root.TreeID, UpdatedAt: "2026-01-02T00:00:00Z"},
-					{RootID: other.TreeID, UpdatedAt: "2026-01-01T00:00:00Z"},
+					{RootID: root.TreeID, TreeKind: localipc.TreeKindAgent, UpdatedAt: "2026-01-02T00:00:00Z"},
+					{RootID: other.TreeID, TreeKind: localipc.TreeKindAgent, UpdatedAt: "2026-01-01T00:00:00Z"},
 				}},
 				details: map[localipc.InteractionParams]localipc.InteractionDetail{d.InteractionParams: d},
 				answer: func(localipc.QuestionParams) error {

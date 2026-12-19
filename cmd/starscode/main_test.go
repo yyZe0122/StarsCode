@@ -450,6 +450,10 @@ func TestRunTurnOutputAndResume(t *testing.T) {
 		}
 	}
 
+	path := filepath.Join(workspace, "denied.txt")
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("child plan write reached the filesystem: %v", err)
+	}
 	out.Reset()
 	errOut.Reset()
 	if err := run(ctx, []string{"run", "--continue", "second objective"}, &out, &errOut); err != nil || out.String() != "root starts root finishes\n" {
@@ -466,8 +470,8 @@ func TestRunTurnOutputAndResume(t *testing.T) {
 	if count := calls.Load(); count != 8 {
 		t.Fatalf("two turns made %d requests, want 8", count)
 	}
-	if _, err := os.Stat(filepath.Join(workspace, "denied.txt")); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("child plan write reached the filesystem: %v", err)
+	if data, err := os.ReadFile(path); err != nil || string(data) != "denied" {
+		t.Fatalf("child did not inherit Full on manual resume: %q, %v", data, err)
 	}
 	store, err := session.Open(filepath.Join(home, "platform", "v2", "native-sessions"))
 	if err != nil {
@@ -688,7 +692,7 @@ func TestPathsReportsCoreTreesWithoutWriting(t *testing.T) {
 		t.Fatal(err)
 	}
 	var paths map[string]string
-	want := map[string]string{"config": home, "sessions": filepath.Join(home, "platform", "v2", "trees"), "workspace": cwd}
+	want := map[string]string{"config": home, "sessions": filepath.Join(home, "platform", "v2", "core.db"), "workspace": cwd}
 	if err := json.Unmarshal(out.Bytes(), &paths); err != nil || !reflect.DeepEqual(paths, want) {
 		t.Fatalf("paths = %v, %v, want %v", paths, err, want)
 	}

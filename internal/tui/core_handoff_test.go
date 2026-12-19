@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -26,6 +27,9 @@ func tuiHandoffRoot() localipc.RootViewSnapshot {
 func openTUIHandoffWire(t *testing.T, root localipc.RootViewSnapshot, caps ...string) *tuiHandoffWire {
 	t.Helper()
 	w := &tuiHandoffWire{tuiSelectionWire: tuiOpenSelectionWire(t, CoreTarget{TreeID: root.TreeID}, "", true, caps...)}
+	if slices.Contains(caps, localipc.RootHistory) {
+		w.historyCapable = true
+	}
 	load := w.Init()
 	if root.TreeID != "" {
 		w.stream = tuiReplyRoot(t, w.coreModel, w.peer, load, root)
@@ -65,6 +69,11 @@ func (w *tuiHandoffWire) handoffReply(t *testing.T, cmd tea.Cmd, method string, 
 	done := make(chan tea.Msg, 1)
 	go func() { done <- cmd() }()
 	req := tuiRequest(t, w.peer, method)
+	if p, ok := want.(localipc.PrepareHandoffParams); ok && p.Context == nil {
+		input := w.input.Value()
+		p.Context = &localipc.HandoffContext{InputBytes: len(input), InputSHA256: fmt.Sprintf("%x", sha256.Sum256([]byte(input)))}
+		want = p
+	}
 	if !reflect.DeepEqual(req.Params, want) {
 		t.Fatalf("%s params = %+v, want %+v", method, req.Params, want)
 	}
@@ -102,7 +111,7 @@ func TestCoreTUIHandoffPreparationBoundary(t *testing.T) {
 		handoff                      bool
 	}{
 		{name: "new", to: "codex", model: "desk/one"},
-		{name: "native HTTP provider", from: "native", bound: "fixture/two", to: "native", model: "other/two"},
+		{name: "native HTTP provider", from: "native", bound: "fixture/two", to: "native", model: "other/two", handoff: true},
 		{name: "mode only", from: "codex", bound: "desk/one", mode: new("plan")},
 		{name: "codex model", from: "codex", bound: "desk/one", to: "codex", model: "desk/two", handoff: true},
 		{name: "codex instance", from: "codex", bound: "desk/one", to: "codex", model: "laptop/one", handoff: true},
@@ -114,7 +123,7 @@ func TestCoreTUIHandoffPreparationBoundary(t *testing.T) {
 			if tc.from != "" {
 				root = tuiBoundRoot(tuiHandoffRoot(), tc.from, tc.bound)
 			}
-			w := openTUIHandoffWire(t, root, localipc.TurnSelection, localipc.TurnHandoff)
+			w := openTUIHandoffWire(t, root, localipc.GroupCore, localipc.GroupCore)
 			m := w.coreModel
 			if tc.mode != nil {
 				tuiSelectionSlash(m, "/mode "+*tc.mode)
@@ -152,7 +161,7 @@ func TestCoreTUIHandoffPreparationBoundary(t *testing.T) {
 	}
 
 	t.Run("pinned old root", func(t *testing.T) {
-		w := openTUIHandoffWire(t, tuiHandoffRoot(), localipc.TurnSelection, localipc.TurnHandoff)
+		w := openTUIHandoffWire(t, tuiHandoffRoot(), localipc.GroupCore, localipc.GroupCore)
 		m := w.coreModel
 		m.target.RunID = m.root.RunID
 		selection := m.root.Selection
@@ -167,30 +176,6 @@ func TestCoreTUIHandoffPreparationBoundary(t *testing.T) {
 }
 
 func TestCoreTUIHandoffCapabilityAndRejections(t *testing.T) {
-	for _, cap := range []string{localipc.TurnHandoff, localipc.TurnSelection} {
-		t.Run(cap, func(t *testing.T) {
-			w := openTUIHandoffWire(t, tuiHandoffRoot(), cap)
-			m := w.coreModel
-			tuiStageHandoff(t, m, "codex", "desk/one", "keep draft")
-			staged := m.selections[tuiTreeA]
-			if tuiPress(m, tea.KeyEnter) != nil || m.handoff != nil || w.starts.Load() != 0 {
-				t.Fatal("prepare used an incompletely negotiated connection")
-			}
-			tuiViewContains(t, m, "unsupported_command", "keep draft")
-			info := tuiPress(m, tea.KeyF7)
-			if cap == localipc.TurnHandoff {
-				m.Update(w.handoffReply(t, info, localipc.GetTurnHandoff, m.turnView().RunParams,
-					localipc.Result{Value: localipc.TurnHandoffResult{}}))
-				tuiViewContains(t, m, "此轮无交接记录")
-			} else {
-				tuiStep(t, m, info)
-				tuiViewContains(t, m, "unsupported_command")
-			}
-			if m.selections[tuiTreeA] != staged {
-				t.Fatal("capability rejection displaced the staged choice")
-			}
-		})
-	}
 	for _, tc := range []struct {
 		from, to, code string
 	}{
@@ -203,14 +188,17 @@ func TestCoreTUIHandoffCapabilityAndRejections(t *testing.T) {
 	} {
 		t.Run(tc.from+"/"+tc.to+"/"+tc.code, func(t *testing.T) {
 			root := tuiBoundRoot(tuiHandoffRoot(), tc.from, "fixture/two")
-			w := openTUIHandoffWire(t, root, localipc.TurnSelection, localipc.TurnHandoff)
+			w := openTUIHandoffWire(t, root, localipc.GroupCore, localipc.GroupCore)
 			m := w.coreModel
 			tuiStageHandoff(t, m, tc.to, "desk/one", "keep draft")
 			staged := m.selections[tuiTreeA]
 			want := localipc.PrepareHandoffParams{Workspace: m.cfg.Workspace, TreeID: tuiTreeA, Driver: tc.to, Model: "desk/one"}
 			m.Update(w.handoffReply(t, tuiPress(m, tea.KeyEnter), localipc.PrepareHandoff, want,
 				localipc.Error{Code: tc.code, Detail: "fixture admission"}))
-			tuiViewContains(t, m, tc.code, "fixture admission", "keep draft")
+			tuiViewContains(t, m, tc.code, "keep draft")
+			if strings.Contains(m.View().Content, "fixture admission") {
+				t.Fatal("private admission detail escaped")
+			}
 			if tuiConfirmHandoff(m) != nil || tuiPress(m, tea.KeyEscape) != nil || w.starts.Load() != 0 ||
 				m.handoff != nil || m.input.Value() != "keep draft" || m.selections[tuiTreeA] != staged {
 				t.Fatal("the rejected preparation authorized a write or consumed the draft")
@@ -220,7 +208,7 @@ func TestCoreTUIHandoffCapabilityAndRejections(t *testing.T) {
 	t.Run("known active lease", func(t *testing.T) {
 		root := tuiHandoffRoot()
 		root.State, root.TreeState[0].State = "running", "running"
-		w := openTUIHandoffWire(t, root, localipc.TurnSelection, localipc.TurnHandoff)
+		w := openTUIHandoffWire(t, root, localipc.GroupCore, localipc.GroupCore)
 		tuiStageHandoff(t, w.coreModel, "codex", "desk/one", "preserved")
 		if tuiPress(w.coreModel, tea.KeyEnter) != nil || w.handoff != nil {
 			t.Fatal("the known active root sent preparation")
@@ -231,7 +219,7 @@ func TestCoreTUIHandoffCapabilityAndRejections(t *testing.T) {
 
 func TestCoreTUIHandoffEditsExactBytesAndDiscards(t *testing.T) {
 	root := tuiHandoffRoot()
-	w := openTUIHandoffWire(t, root, localipc.TurnSelection, localipc.TurnHandoff)
+	w := openTUIHandoffWire(t, root, localipc.GroupCore, localipc.GroupCore)
 	m := w.coreModel
 	const input = " next request "
 	tuiStageHandoff(t, m, "codex", "desk/one", input)
@@ -314,7 +302,7 @@ func TestCoreTUIHandoffInvalidatesAcrossHeadAndViewChanges(t *testing.T) {
 	for _, name := range []string{"ahead then advanced", "source mismatch", "external start", "tree A B A", "mode edited", "model edited", "eviction"} {
 		t.Run(name, func(t *testing.T) {
 			root := tuiHandoffRoot()
-			caps := []string{localipc.TurnSelection, localipc.TurnHandoff, localipc.ListRoots}
+			caps := []string{localipc.GroupCore}
 			var w *tuiHandoffWire
 			if name == "eviction" {
 				w = &tuiHandoffWire{tuiSelectionWire: tuiOpenSelectionWire(t, CoreTarget{TreeID: root.TreeID}, "", true, caps...)}
@@ -332,14 +320,12 @@ func TestCoreTUIHandoffInvalidatesAcrossHeadAndViewChanges(t *testing.T) {
 			case "ahead then advanced":
 				result.BaseSeq++
 				m.Update(w.prepare(t, result, nil, nil))
-				tuiViewContains(t, m, "正在追平树头")
+				tuiViewContains(t, m, coreHandoffStale)
 				if tuiConfirmHandoff(m) != nil {
 					t.Fatal("preview accepted the ahead response before catch-up")
 				}
 				w.applyEvent(t, tuiEvent(t, tuiTreeA, 4, "rules.applied", map[string]any{}))
-				tuiViewContains(t, m, "确认并发送")
-				tuiPress(m, tea.KeyRight)
-				w.applyEvent(t, tuiEvent(t, tuiTreeA, 5, "rules.applied", map[string]any{}))
+				tuiViewContains(t, m, coreHandoffStale)
 			case "source mismatch":
 				result.Source.Selection.BackendRef = tuiTreeB
 				m.Update(w.prepare(t, result, nil, nil))
@@ -404,7 +390,7 @@ func TestCoreTUIHandoffInvalidatesAcrossHeadAndViewChanges(t *testing.T) {
 
 func TestCoreTUIHandoffHistoricalDetailsKeepLatestBinding(t *testing.T) {
 	w := tuiOpenSelectionWire(t, CoreTarget{TreeID: tuiTreeA, RunID: tuiRun1}, "", true,
-		localipc.TurnSelection, localipc.TurnHandoff)
+		localipc.GroupCore, localipc.GroupCore)
 	m := w.coreModel
 	load := m.Init()
 	latest := tuiHandoffRoot()
@@ -426,14 +412,18 @@ func TestCoreTUIHandoffHistoricalDetailsKeepLatestBinding(t *testing.T) {
 		Effective: localipc.HandoffBinding{Seq: 5, Selection: prepared.Target}}
 	m.Update(wire.handoffReply(t, tuiPress(m, tea.KeyF7), localipc.GetTurnHandoff,
 		localipc.RunParams{TreeID: tuiTreeA, RunID: tuiRun1}, localipc.Result{Value: localipc.TurnHandoffResult{Handoff: record}}))
-	tuiViewContains(t, m, "applied", "prior/model", "backend_ref old-thread", "当前 · native · fixture/two · agent")
+	// A historical status has no selection or handoff anchor. A detail
+	// read cannot overwrite the latest binding with an unverifiable turn.
+	if m.handoffInfo.record != nil || strings.Contains(m.View().Content, "old-thread") {
+		t.Fatal("unbound handoff details were exposed")
+	}
 	if m.binding.selection != latest.Selection || m.binding.handoffState != "" || strings.Contains(m.View().Content, prepared.Body) {
 		t.Fatal("history changed the latest root binding, delivery state or exposed the summary")
 	}
 }
 
 func TestCoreTUIHandoffEvictionReloadsEffectiveBinding(t *testing.T) {
-	w := tuiOpenSelectionWire(t, CoreTarget{TreeID: tuiTreeA}, "", true, localipc.TurnHandoff)
+	w := tuiOpenSelectionWire(t, CoreTarget{TreeID: tuiTreeA}, "", true, localipc.GroupCore)
 	m := w.coreModel
 	root := tuiRoot(tuiTreeA, tuiRun2, "running", "", 4, 4)
 	root.HandoffState = localipc.HandoffPending

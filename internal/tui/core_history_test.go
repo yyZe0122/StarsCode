@@ -18,9 +18,9 @@ import (
 func tuiHistoryClient(t *testing.T, ctx context.Context, history bool, other ...string) (*coreclient.Client, net.Conn) {
 	t.Helper()
 	conn, peer := tuiPipe(t, ctx)
-	handshake := coreclient.Handshake{
-		MinMinor: 7, MaxMinor: 7, Capabilities: []string{localipc.RootView, "tree"},
-		OptionalCapabilities: append([]string{localipc.RootHistory}, other...),
+	handshake := coreclient.Handshake{Capabilities: []string{localipc.GroupCore}}
+	if slices.Contains(other, localipc.GroupProfiles) {
+		handshake.OptionalCapabilities = []string{localipc.GroupProfiles}
 	}
 	opened := make(chan *coreclient.Client, 1)
 	go func() {
@@ -31,14 +31,11 @@ func tuiHistoryClient(t *testing.T, ctx context.Context, history bool, other ...
 		opened <- c
 	}()
 	hello := tuiRead(t, peer).(localipc.Hello)
-	if !slices.Contains(hello.Capabilities, localipc.RootHistory) {
+	if !slices.Contains(hello.Capabilities, localipc.GroupCore) {
 		t.Fatal("the fixture did not offer history")
 	}
 	caps := slices.Clone(hello.Capabilities)
-	if !history {
-		caps = slices.DeleteFunc(caps, func(capability string) bool { return capability == localipc.RootHistory })
-	}
-	tuiSend(t, peer, localipc.HelloAck{Major: 1, Minor: 7, Capabilities: caps, InstanceID: tuiInstance})
+	tuiSend(t, peer, localipc.HelloAck{Mode: localipc.ModePersistent, Major: localipc.ProtocolMajor, Minor: localipc.ProtocolMinor, Capabilities: caps, InstanceID: tuiInstance})
 	c := <-opened
 	if c == nil {
 		t.Fatal("history fixture could not open a client")
@@ -96,6 +93,8 @@ func tuiOpenHistoryFixture(t *testing.T, root localipc.RootViewSnapshot, width, 
 	ctx := tuiTestContext(t)
 	c, peer := tuiHistoryClient(t, ctx, true, other...)
 	m := tuiTestModel(t, ctx, tuiConfig(t, c, CoreTarget{TreeID: root.TreeID}, nil))
+	m.historyCapable = true
+	m.turnsCapable = slices.Contains(other, localipc.RootTurns)
 	m.Update(tea.WindowSizeMsg{Width: width, Height: height})
 	stream, page := tuiHistoryCommands(t, tuiReplyRoot(t, m, peer, m.Init(), root))
 	sub := tuiSubscribe(t, peer, root.TreeID, root.HeadSeq, root.HeadSeq)
@@ -138,7 +137,7 @@ func tuiHistoryBlock(t *testing.T, m *coreModel, seq int64) *coreOutputBlock {
 
 func TestCoreTUIModelFallback(t *testing.T) {
 	root := tuiRoot(tuiTreeA, tuiRun1, "running", "placeholder", 1, 3)
-	w, cmd := tuiOpenHistoryFixture(t, root, 100, 20, localipc.ModelFallbackNotice)
+	w, cmd := tuiOpenHistoryFixture(t, root, 100, 20, localipc.GroupCore)
 	p := localipc.RootHistoryParams{Workspace: w.m.cfg.Workspace, TreeID: root.TreeID, HeadSeq: root.HeadSeq}
 	req, done := tuiHistoryRead(t, w.peer, cmd, p)
 	page := tuiHistoryPage(p, 1, 3, false,
@@ -165,9 +164,9 @@ func TestCoreTUIModelFallback(t *testing.T) {
 func TestCoreTUIRootHistoryWindowAndLiveSeam(t *testing.T) {
 	root := tuiRoot(tuiTreeA, tuiRun1, "running", "placeholder-only", 1, 256)
 	root.RootReply.Truncated = true
-	root.Pending = []localipc.Pending{{TaskID: tuiTreeA, Kind: localipc.QuestionKind, ID: "9"}}
 	w, cmd := tuiOpenHistoryFixture(t, root, 80, 20)
 	m := w.m
+	m.root.Pending = []localipc.Pending{{TaskID: tuiTreeA, Kind: localipc.QuestionKind, ID: "9"}}
 	p := localipc.RootHistoryParams{Workspace: m.cfg.Workspace, TreeID: root.TreeID, HeadSeq: root.HeadSeq}
 	first, done := tuiHistoryRead(t, w.peer, cmd, p)
 	if m.stream.sub.LastApplied() != p.HeadSeq {
@@ -220,7 +219,7 @@ func TestCoreTUIRootHistoryWindowAndLiveSeam(t *testing.T) {
 	}
 	tuiSend(t, w.peer, localipc.Error{RequestID: req.RequestID, Code: "storage_error", Detail: "retry fixture"})
 	m.Update(<-pending)
-	if got := m.outputAnchor(); got != anchor || len(m.history.pages) != 1 || !strings.Contains(m.history.notice, "retry fixture") {
+	if got := m.outputAnchor(); got != anchor || len(m.history.pages) != 1 || strings.Contains(m.history.notice, "retry fixture") || !strings.Contains(m.history.notice, "storage_error") {
 		t.Fatalf("failing history changed the anchor or window: %+v, %+v", got, m.history.pages)
 	}
 	if m.history.requestAnchor != (coreOutputAnchor{}) {
@@ -540,6 +539,7 @@ func TestCoreTUIRootHistoryRejectsLateViewsAndRebasesAfterEviction(t *testing.T)
 	a := tuiRoot(tuiTreeA, tuiRun1, "running", "A excerpt", 1, 10)
 	b := tuiRoot(tuiTreeB, tuiRun1, "running", "B excerpt", 1, 10)
 	m := tuiTestModel(t, ctx, tuiConfig(t, c, CoreTarget{TreeID: a.TreeID}, nil))
+	m.historyCapable = true
 	open := func(cmd tea.Cmd, root localipc.RootViewSnapshot, snapshot bool) (tea.Cmd, string, coreHistoryReply) {
 		t.Helper()
 		stream, page := tuiHistoryCommands(t, tuiReplyRoot(t, m, peer, cmd, root))
@@ -627,6 +627,7 @@ func TestCoreTUIRootHistoryPinnedRunAndFallback(t *testing.T) {
 		ctx := tuiTestContext(t)
 		c, peer := tuiHistoryClient(t, ctx, true)
 		m := tuiTestModel(t, ctx, tuiConfig(t, c, CoreTarget{TreeID: tuiTreeA, RunID: tuiRun1}, nil))
+		m.historyCapable = true
 		work := m.Init()
 		req := tuiRequest(t, peer, localipc.RootView)
 		current := tuiRoot(tuiTreeA, tuiRun2, "running", "newer excerpt", 9, 10)
@@ -658,6 +659,7 @@ func TestCoreTUIRootHistoryPinnedRunAndFallback(t *testing.T) {
 			root := tuiRoot(tuiTreeA, tuiRun1, "running", "legacy excerpt", 1, 70)
 			root.RootReply.Truncated = true
 			m := tuiTestModel(t, ctx, tuiConfig(t, c, CoreTarget{TreeID: tuiTreeA}, nil))
+			m.historyCapable = capable
 			stream := tuiReplyRoot(t, m, peer, m.Init(), root)
 			var page tea.Cmd
 			if capable {

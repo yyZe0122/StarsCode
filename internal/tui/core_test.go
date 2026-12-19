@@ -30,7 +30,7 @@ const (
 )
 
 var tuiHandshake = coreclient.Handshake{
-	MinMinor: 7, MaxMinor: 7, Capabilities: []string{localipc.LatestRoot, localipc.RootView, "tree"},
+	Capabilities: []string{localipc.GroupCore},
 }
 
 func tuiTestContext(t *testing.T) context.Context {
@@ -52,6 +52,9 @@ func tuiConfig(t *testing.T, c *coreclient.Client, target CoreTarget, redial cor
 func tuiTestModel(t *testing.T, ctx context.Context, cfg CoreConfig) *coreModel {
 	t.Helper()
 	m := newCoreModel(ctx, cfg)
+	// Stream-only fixtures drive one Bubble Tea command at a time. History
+	// tests explicitly enable the projection under test.
+	m.historyCapable, m.turnsCapable = false, false
 	t.Cleanup(func() { _ = m.close() })
 	return m
 }
@@ -92,11 +95,11 @@ func tuiScriptClient(t *testing.T, ctx context.Context, redial coreclient.Redial
 
 func tuiReplyHello(t *testing.T, peer net.Conn, instance string) {
 	t.Helper()
-	hello := localipc.Hello{Major: 1, Minor: 7, Capabilities: tuiHandshake.Capabilities}
+	hello := localipc.Hello{Major: localipc.ProtocolMajor, Minor: localipc.ProtocolMinor, Capabilities: tuiHandshake.Capabilities}
 	if got := tuiRead(t, peer); !reflect.DeepEqual(got, hello) {
 		t.Fatalf("hello = %+v, want %+v", got, hello)
 	}
-	tuiSend(t, peer, localipc.HelloAck{Major: 1, Minor: 7, Capabilities: hello.Capabilities, InstanceID: instance})
+	tuiSend(t, peer, localipc.HelloAck{Mode: localipc.ModePersistent, Major: localipc.ProtocolMajor, Minor: localipc.ProtocolMinor, Capabilities: hello.Capabilities, InstanceID: instance})
 }
 
 func tuiRead(t *testing.T, peer net.Conn) localipc.Frame {
@@ -119,6 +122,9 @@ func tuiRequest(t *testing.T, peer net.Conn, method string) localipc.Request {
 	t.Helper()
 	for {
 		frame := tuiRead(t, peer)
+		if _, ack := frame.(localipc.SubscribeApplied); ack {
+			continue
+		}
 		req, ok := frame.(localipc.Request)
 		if !ok {
 			t.Fatalf("expected %s request, got %+v", method, frame)
@@ -139,6 +145,11 @@ func tuiStep(t *testing.T, m *coreModel, cmd tea.Cmd) tea.Cmd {
 		t.Fatal("expected a Bubble Tea command")
 	}
 	msg := cmd()
+	// Stream fixtures drive the subscription in isolation. Detail reads
+	// scheduled alongside it are exercised by the panel and import fixtures.
+	if batch, ok := msg.(tea.BatchMsg); ok && (m.importInfo != nil || m.interactions.query != nil) {
+		msg = batch[0]()
+	}
 	if msg == nil {
 		t.Fatal("command produced no message")
 	}
@@ -158,15 +169,16 @@ func tuiPress(m *coreModel, code rune) tea.Cmd {
 
 func tuiRoot(tree, run, state, reply string, start, head int64) localipc.RootViewSnapshot {
 	root := localipc.RootViewSnapshot{
-		TreeID: tree, RunID: run, StartSeq: start, HeadSeq: head, State: state,
+		TreeID: tree, TreeKind: localipc.TreeKindAgent, RunID: run, StartSeq: start, HeadSeq: head, State: state,
 		Selection: localipc.HandoffSelection{
 			Driver: "native", Provider: "fixture", Model: "fixture/one", Role: "general",
-			RequestedMode: "plan", Mode: "plan", BackendRef: tree,
+			RequestedMode: "plan", Mode: "plan", PermissionTier: "plan", PermissionRules: driver.PermissionRuleSummary{SHA256: strings.Repeat("a", 64)}, BackendRef: tree,
 		},
 		TreeState: []localipc.TreeNode{{TaskID: tree, State: state}},
 		RootReply: localipc.RootReply{Text: reply},
 	}
 	if run == tuiRun2 {
+		root.Selection.PermissionTier = driver.TierWork
 		root.Selection.Model, root.Selection.RequestedMode, root.Selection.Mode = "fixture/two", "agent", "agent"
 	}
 	return root

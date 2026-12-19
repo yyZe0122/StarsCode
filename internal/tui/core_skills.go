@@ -26,7 +26,7 @@ type coreSlashCandidate struct {
 
 var coreSlashBuiltins = []coreSlashCandidate{
 	{name: "/compact"}, {name: "/mode"}, {name: "/model"}, {name: "/new"},
-	{name: "/quit"}, {name: "/resume"}, {name: "/sessions"}, {name: "/skills"},
+	{name: "/quit"}, {name: "/resume"}, {name: "/rewind", description: "预览轮次并回滚"}, {name: "/sessions"}, {name: "/skills"},
 }
 
 func coreBuiltinSlashName(command string) string {

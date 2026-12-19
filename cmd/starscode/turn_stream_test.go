@@ -3,14 +3,15 @@ package main
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"io"
 	"net"
 	"net/http"
-	"os"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -207,10 +208,13 @@ func TestCLISilentSubscriptionReportsTreeCommitFailure(t *testing.T) {
 	go func() { done <- stream.follow(ctx, client, false, false, 20*time.Millisecond) }()
 	waitTurnOutput(t, ctx, first)
 
-	// The first event reached the subscriber. Break the disposable log's
-	// commit metadata before the next append, leaving the IPC connection open.
-	head := filepath.Join(home, "platform", "v2", "trees", target.TreeID, "commit.json")
-	if err := os.WriteFile(head, []byte("corrupt commit metadata"), 0o600); err != nil {
+	// Fail the next SQL write without tearing down the subscriber.
+	db, err := sql.Open("sqlite", filepath.Join(home, "platform", "v2", "core.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec("CREATE TRIGGER refuse_append BEFORE INSERT ON events BEGIN SELECT RAISE(ABORT,'test commit failure'); END"); err != nil {
 		t.Fatal(err)
 	}
 	close(release)
@@ -293,13 +297,73 @@ func TestCLISilentSubscriptionKeepsFollowingAndPreservesFrameOrder(t *testing.T)
 	}
 }
 
-func TestCLIStatusPrefixPreservesOutputAndFailureAfterPeerClose(t *testing.T) {
-	for _, code := range []string{"", "storage_error"} {
-		name := "terminal status"
-		if code != "" {
-			name = "status error"
+func TestCLITerminalStatusDrainsPendingBatches(t *testing.T) {
+	const count = localipc.MaxBatchFrames*localipc.MaxInflightBatches + 5
+	for _, finish := range []bool{true, false} {
+		name := "status without terminal event"
+		if finish {
+			name = "run.finished after delivery window"
 		}
 		t.Run(name, func(t *testing.T) {
+			var server *localipc.Server
+			var checks atomic.Int32
+			server = newFixtureTurnServer(t, fixtureInstance, fixtureTurnHost{
+				rules: fixtureRules(t, 1),
+				status: func(localipc.RunParams) (localipc.StatusResult, error) {
+					checks.Add(1)
+					// The consumer is blocked in Status and cannot acknowledge
+					// either of the first two batches until the reply arrives.
+					for i := range count {
+						publishFixtureDriver(t, server, int64(i+2), fixtureRun, driver.Event{Type: "delta", Text: strconv.Itoa(i)})
+					}
+					if finish {
+						publishFixtureFinish(t, server, count+2, fixtureRun, "completed")
+					}
+					return localipc.StatusResult{State: "completed"}, nil
+				},
+			})
+			seedFixtureTree(t, server, 1)
+			ctx := fixtureTurnContext(t)
+			client, err := openTurnIPC(ctx, &coreConnection{conn: connectFixtureTurnServer(t, server, false)}, "run")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer client.Close()
+			var out bytes.Buffer
+			stream := turnStream{
+				target: localipc.RunParams{TreeID: fixtureTree, RunID: fixtureRun},
+				json:   json.NewEncoder(&out), diagnostics: newTurnOutput(ctx, io.Discard),
+			}
+			err = stream.follow(ctx, client, false, false, 20*time.Millisecond)
+			events := readRunJSONLines(t, out.String())
+			if checks.Load() != 1 || len(events) != count+2 || events[0]["type"] != "session" {
+				t.Fatalf("checks = %d, err = %v, events = %s", checks.Load(), err, out.String())
+			}
+			for i := range count {
+				if e := events[i+1]; e["type"] != "delta" || e["text"] != strconv.Itoa(i) {
+					t.Fatalf("delta %d = %v", i, e)
+				}
+			}
+			last := events[len(events)-1]
+			if last["type"] != "done" || finish && (err != nil || last["error"] != nil) ||
+				!finish && (!errors.Is(err, errIncompleteTurnStream) || last["error"] != errIncompleteTurnStream.Error()) {
+				t.Fatalf("done = %v, err = %v", last, err)
+			}
+		})
+	}
+}
+
+func TestCLIStatusPrefixPreservesOutputAndFailureAfterPeerClose(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		statusErr  bool
+		incomplete bool
+	}{
+		{name: "terminal status"},
+		{name: "status error", statusErr: true},
+		{name: "peer closed before terminal event", incomplete: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			ctx := fixtureTurnContext(t)
 			conn, peer := net.Pipe()
 			defer conn.Close()
@@ -344,6 +408,9 @@ func TestCLIStatusPrefixPreservesOutputAndFailureAfterPeerClose(t *testing.T) {
 					target: localipc.RunParams{TreeID: fixtureTree, RunID: fixtureRun},
 					out:    newTurnOutput(ctx, &out), diagnostics: newTurnOutput(ctx, &diagnostics),
 				}
+				if tc.incomplete {
+					stream.json = json.NewEncoder(&out)
+				}
 				done <- stream.follow(ctx, client, false, false, 20*time.Millisecond)
 			}()
 			frame := read()
@@ -351,7 +418,7 @@ func TestCLIStatusPrefixPreservesOutputAndFailureAfterPeerClose(t *testing.T) {
 			if !ok {
 				t.Fatalf("first frame = %+v, want hello", frame)
 			}
-			send(localipc.HelloAck{Major: hello.Major, Minor: hello.Minor, Capabilities: hello.Capabilities, InstanceID: fixtureInstance})
+			send(localipc.HelloAck{Mode: localipc.ModePersistent, Major: hello.Major, Minor: hello.Minor, Capabilities: hello.Capabilities, InstanceID: fixtureInstance})
 			rules := request(localipc.TurnRules)
 			send(localipc.Result{RequestID: rules.RequestID, Value: localipc.TurnRulesResult{
 				{TaskID: fixtureTree, StartSeq: 1, State: localipc.RulesUnrecorded},
@@ -381,11 +448,22 @@ func TestCLIStatusPrefixPreservesOutputAndFailureAfterPeerClose(t *testing.T) {
 				"run_id": fixtureRun, "task_id": fixtureTree, "kind": localipc.ApprovalKind, "id": "a-1",
 			})
 			event(3, "driver.event", map[string]any{"run_id": fixtureRun, "event": driver.Event{Type: "delta", Text: "last output"}})
+			if tc.incomplete {
+				send(localipc.Result{RequestID: status.RequestID, Value: localipc.StatusResult{State: "completed", HeadSeq: 4}})
+				_ = peer.Close()
+				err := waitForTurnExit(t, done)
+				events := readRunJSONLines(t, out.String())
+				if !errors.Is(err, errIncompleteTurnStream) || len(events) != 3 || events[1]["text"] != "last output" ||
+					events[2]["type"] != "done" || events[2]["error"] != errIncompleteTurnStream.Error() {
+					t.Fatalf("stdout = %q, error = %v", out.String(), err)
+				}
+				return
+			}
 			event(4, "run.finished", map[string]string{"run_id": fixtureRun, "state": "failed", "error": failure})
-			if code == "" {
+			if !tc.statusErr {
 				send(localipc.Result{RequestID: status.RequestID, Value: localipc.StatusResult{State: "failed"}})
 			} else {
-				send(localipc.Error{RequestID: status.RequestID, Code: code, Detail: "status unavailable"})
+				send(localipc.Error{RequestID: status.RequestID, Code: "storage_error", Detail: "status unavailable"})
 			}
 			_ = peer.Close()
 			wantReceipt := "tree_id=" + fixtureTree + " run_id=" + fixtureRun + "\n"

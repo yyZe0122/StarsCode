@@ -68,13 +68,7 @@ func runTUICore(ctx context.Context, cfg tui.CoreConfig, errOut io.Writer, conne
 		cfg.Redial = connection.redial
 	}
 	client, err := coreclient.Open(ctx, connection.conn, coreclient.Handshake{
-		MinMinor: 7, MaxMinor: 7,
-		Capabilities: []string{"tree", localipc.RootView},
-		OptionalCapabilities: []string{
-			localipc.OfficialLocalAuth, localipc.ProfileModelCandidates,
-			localipc.LatestRoot, localipc.ListRoots, localipc.TurnSelection, localipc.HumanInteractions, localipc.TurnHandoff,
-			localipc.RootHistory, localipc.TaskHistory, localipc.SharedContext, localipc.ModelFallbackNotice,
-		},
+		Capabilities: []string{localipc.GroupCore}, OptionalCapabilities: []string{localipc.GroupProfiles},
 	}, cfg.Redial)
 	if err != nil {
 		return err

@@ -12,13 +12,7 @@ func openTurnIPC(ctx context.Context, connection *coreConnection, command string
 	if connection.dialAgain != nil {
 		redial = connection.redial
 	}
-	optional := []string{localipc.OfficialLocalAuth, localipc.ProfileModelCandidates}
-	if command == "run" {
-		optional = append(optional, localipc.TurnHandoff, localipc.RootHistory, localipc.TaskHistory, localipc.SharedContext)
-	}
 	return coreclient.Open(ctx, connection.conn, coreclient.Handshake{
-		MaxMinor: 7, MinMinor: 6,
-		Capabilities:         []string{"tree", localipc.TurnSelection, localipc.TurnRules, localipc.HumanInteractions, localipc.LatestRoot},
-		OptionalCapabilities: optional,
+		Capabilities: []string{localipc.GroupCore}, OptionalCapabilities: []string{localipc.GroupProfiles},
 	}, redial)
 }

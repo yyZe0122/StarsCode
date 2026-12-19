@@ -125,7 +125,7 @@ func (m *coreModel) expireInteraction(p localipc.Pending) {
 }
 
 func (m *coreModel) supportsInteractions() bool {
-	return slices.Contains(m.client.Negotiated().Capabilities, localipc.HumanInteractions)
+	return slices.Contains(m.client.Negotiated().Capabilities, localipc.GroupCore)
 }
 
 func (m *coreModel) currentInteraction() *coreInteractionCard {
@@ -135,7 +135,7 @@ func (m *coreModel) currentInteraction() *coreInteractionCard {
 	return nil
 }
 
-const coreInteractionsUnsupported = "unsupported_command · Core 未启用 human_interactions"
+const coreInteractionsUnsupported = "unsupported_command · 未协商 core 能力组"
 
 func (m *coreModel) toggleInteractions() {
 	q := &m.interactions

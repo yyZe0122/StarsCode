@@ -14,8 +14,9 @@ import (
 
 func TestCoreTUIIncrementalPaintAndPanels(t *testing.T) {
 	ctx := tuiTestContext(t)
-	client, peer := tuiHistoryClient(t, ctx, true, localipc.HumanInteractions, localipc.ListRoots)
+	client, peer := tuiHistoryClient(t, ctx, true, localipc.GroupCore, localipc.ListRoots)
 	m := tuiTestModel(t, ctx, tuiConfig(t, client, CoreTarget{TreeID: tuiTreeA}, nil))
+	m.historyCapable = true
 	m.Update(tea.WindowSizeMsg{Width: 48, Height: 30})
 	m.resetView(m.cfg.Target)
 	root := tuiInteractionRoot()
@@ -255,6 +256,7 @@ func TestCoreTUIKeepsBoundedLiveTailWhileReadingOlderPages(t *testing.T) {
 	ctx := tuiTestContext(t)
 	client, _ := tuiHistoryClient(t, ctx, true)
 	m := tuiTestModel(t, ctx, tuiConfig(t, client, CoreTarget{TreeID: tuiTreeA}, nil))
+	m.historyCapable = true
 	m.resetView(m.cfg.Target)
 	root := tuiRoot(tuiTreeA, tuiRun1, "running", "", 1, 260)
 	m.replaceRoot(root)

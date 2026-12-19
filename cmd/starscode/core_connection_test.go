@@ -147,7 +147,7 @@ func TestEphemeralCoreConnectionsStayIsolatedWithPersistentCore(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !client.Negotiated().SupportsSharedContext() {
+		if !client.Negotiated().Supports(localipc.GroupCore) {
 			t.Fatal("run did not negotiate the optional recall grant")
 		}
 		t.Cleanup(func() { _ = client.Close() })

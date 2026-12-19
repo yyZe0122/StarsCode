@@ -18,7 +18,7 @@ func (m *coreModel) stopImport() {
 // independently of the F7 panel and without interrupting an approval.
 func (m *coreModel) checkImport() tea.Cmd {
 	state := m.root.HandoffState
-	if state == "" || m.root.RunID != m.binding.runID || !m.readyToWrite() || !m.client.Negotiated().SupportsSharedContext() {
+	if state == "" || m.root.RunID != m.binding.runID || !m.readyToWrite() || !m.client.Negotiated().Supports(localipc.GroupCore) {
 		return nil
 	}
 	turn := m.turnView()

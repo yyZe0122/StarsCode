@@ -26,7 +26,9 @@ func (s coreTurnSelection) needsHandoff(source localipc.HandoffSelection) bool {
 		return false
 	}
 	driverID := s.model.targetDriver(source.Driver)
-	return source.Driver != driverID || driverID != driver.NativeID && source.Model != s.model.ref
+	provider, _, _ := driver.SplitModelRef(s.model.ref)
+	return source.Driver != driverID || source.Model != s.model.ref &&
+		(driverID != driver.NativeID || provider != source.Provider || s.model.explicitDriver)
 }
 
 func (t coreModelTarget) targetDriver(current string) string {
@@ -129,11 +131,9 @@ func (m *coreModel) modeCommand(args []string) {
 }
 
 func (m *coreModel) toggleMode() {
-	mode := driver.Mode(m.binding.selection.RequestedMode)
+	mode := driver.Agent
 	if staged := m.selections[m.draftKey].mode; staged != nil {
 		mode = *staged
-	} else if m.currentDriver() == "" {
-		return // There is no committed mode to toggle yet.
 	}
 	if mode == driver.Plan {
 		m.stageMode(driver.Agent)

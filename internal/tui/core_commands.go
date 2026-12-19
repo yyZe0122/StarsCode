@@ -24,6 +24,7 @@ const (
 	coreListSessions
 	coreAnswer
 	coreUpdateShared
+	coreRewind
 )
 
 // There is one command that can replace the connection at a time. The stream
@@ -52,6 +53,7 @@ func (w *coreWork) allowsResume() bool { return w.kind == coreStart || w.kind ==
 
 type coreWorkResult struct {
 	client          *coreclient.Client
+	rewind          localipc.CheckpointReply
 	started         localipc.StartTurnResult
 	root            localipc.RootViewSnapshot
 	binding         coreRootBinding
@@ -117,11 +119,14 @@ func (m *coreModel) finishWork(w *coreWork) tea.Cmd {
 				m.markRunUnavailable("run_unresolved")
 			}
 		}
-		lostCandidates := m.client.Negotiated().SupportsProfileModelCandidates() && !r.client.Negotiated().SupportsProfileModelCandidates()
+		oldCaps, newCaps := m.client.Negotiated(), r.client.Negotiated()
+		lostCandidates := oldCaps.Supports(localipc.GroupProfiles) && !newCaps.Supports(localipc.GroupProfiles)
+		// Display grants change encoded page sizes and therefore the cursors
+		// needed to reconstruct an evicted page at the same head.
+		turnsChanged := m.turnsCapable && (turnInputAllowed(oldCaps) != turnInputAllowed(newCaps) ||
+			oldCaps.Supports(localipc.GroupProfiles) != newCaps.Supports(localipc.GroupProfiles))
 		_ = m.client.Close()
 		m.client = r.client
-		hadHistory := m.historyCapable
-		m.historyCapable = slices.Contains(m.client.Negotiated().Capabilities, localipc.RootHistory)
 		if lostCandidates {
 			// detach has invalidated all outstanding history and stream tokens.
 			// A pinned resume may still hold a previous view's live blocks.
@@ -131,15 +136,9 @@ func (m *coreModel) finishWork(w *coreWork) tea.Cmd {
 			}
 			m.dropCandidateNotices()
 		}
-		if hadHistory && !m.historyCapable && (w.kind != coreLoad || r.replay) {
-			hadExcerpt := !m.history.ready
-			m.setHistoryHead(0)
+		if turnsChanged && (m.supportsRootHistory() || w.kind == coreLoad && !r.replay) {
+			m.setHistoryHead(m.history.head)
 			m.syncOutputSeam()
-			if !hadExcerpt {
-				m.addReplyExcerpt()
-			} else {
-				m.output.reply.WriteString(m.root.RootReply.Text)
-			}
 		}
 		if p := m.sessions; p != nil {
 			p.client = m.client
@@ -198,6 +197,14 @@ func (m *coreModel) finishWork(w *coreWork) tea.Cmd {
 				m.acceptStart(r.started, w.prevRun, replayAfter)
 			}
 			infoCmd = m.finishSharedStart(w)
+		case coreRewind:
+			m.closePanel()
+			m.notice = rewindOutcome(r)
+			m.target.RunID = ""
+			m.setHistoryHead(0)
+			m.resetOutput()
+			m.phase = coreRebuilding
+			m.detach()
 		case coreUpdateShared:
 			if w.turn == m.turnView() {
 				if r.err == nil {
@@ -300,10 +307,12 @@ func coreTurnError(err error) string {
 		return "原线程含撤回资料，不能继续使用，外部已收到的副本无法抹去 · " + code
 	case "profile_candidates_exhausted":
 		return "角色候选模型已用尽，请检查角色配置和可用额度 · " + code
+	case "session_archived":
+		return "会话已归档，只能查看。请先恢复会话，或用 /new 新建会话 · " + code
 	case "session_binding_missing":
 		return "缺少连接身份摘要，历史只读。请用 /new 新建会话 · " + code
 	case "session_connection_changed":
-		return "原连接已删除或地址、模型、认证范围已变，续聊暂停。请恢复原连接或用 /new 新建，不会自动重发 · " + code
+		return "原连接已删除或变更，续聊暂停。可选择其他连接并确认文字交接，或恢复原连接。不会自动重发 · " + code
 	case string(driver.ResumeUnsupported):
 		return "程序不支持恢复会话，已有历史会保留。可换模型交接或用 /new 新建，不会自动重发 · " + code
 	case "runtime_directory_error":
@@ -357,7 +366,7 @@ func (m *coreModel) loadView() tea.Cmd {
 			return r
 		}
 		if phase == coreReconnecting && !changed &&
-			c.Negotiated().SupportsProfileModelCandidates() == next.Negotiated().SupportsProfileModelCandidates() {
+			c.Negotiated().Supports(localipc.GroupProfiles) == next.Negotiated().Supports(localipc.GroupProfiles) {
 			return coreWorkResult{client: next, replay: true}
 		}
 		if changed {
@@ -527,6 +536,5 @@ func coreErrorCode(err error) string {
 func coreTransportLost(err error) bool {
 	var netErr net.Error
 	return errors.As(err, &netErr) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
-		errors.Is(err, io.ErrClosedPipe) || errors.Is(err, io.ErrShortWrite) || errors.Is(err, net.ErrClosed) ||
-		errors.Is(err, coreclient.ErrSlowConsumer)
+		errors.Is(err, io.ErrClosedPipe) || errors.Is(err, io.ErrShortWrite) || errors.Is(err, net.ErrClosed)
 }

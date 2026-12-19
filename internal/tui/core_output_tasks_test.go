@@ -206,6 +206,7 @@ func TestCoreTUITaskBatchesAndHumanBadge(t *testing.T) {
 		apply(10, "task.admitted", coreEventData{TaskID: tuiGrandB, ParentTaskID: tuiChild})
 		apply(11, "task.state", coreEventData{TaskID: tuiChild, State: "waiting", Children: []int64{9, 10}})
 		apply(12, "interaction.requested", coreEventData{TaskID: tuiHuman, Kind: localipc.QuestionKind, ID: "12"})
+		w.next, _ = tuiSplitInteraction(t, w.next)
 		tuiPress(m, tea.KeyF5)
 		tuiPress(m, tea.KeyRight)
 		tuiPress(m, tea.KeyRight)

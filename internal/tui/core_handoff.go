@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"fmt"
-	"slices"
 	"unicode/utf8"
 
 	tea "charm.land/bubbletea/v2"
@@ -62,17 +61,15 @@ func (m *coreModel) openHandoff(input string, selection coreTurnSelection) tea.C
 func (m *coreModel) prepareSwitch(input string, selection coreTurnSelection, choices *localipc.HandoffContext) tea.Cmd {
 	ack := m.client.Negotiated()
 	switch {
-	case ack.Minor < 1 || !slices.Contains(ack.Capabilities, localipc.TurnSelection):
-		m.selectionNotice("unsupported_command · Core 未启用 turn_selection")
-	case ack.Minor < 5 || !slices.Contains(ack.Capabilities, localipc.TurnHandoff):
-		m.selectionNotice("unsupported_command · Core 未启用 turn_handoff")
+	case !ack.Supports(localipc.GroupCore):
+		m.selectionNotice("unsupported_command · Core 未协商 core")
 	case m.busy():
 		m.selectionNotice("run_busy · 当前根轮仍在运行")
 	case !m.handoffBoundary():
 		m.selectionNotice("invalid_handoff · 请在最新根轮结束后准备交接")
 	case len(input) > driver.MaxHandoffInputBytes || !utf8.ValidString(input):
 		m.selectionNotice(fmt.Sprintf("invalid_input · 新问题须为 UTF-8，最多 %d 字节", driver.MaxHandoffInputBytes))
-	case choices != nil && !ack.SupportsSharedContext():
+	case choices != nil && !ack.Supports(localipc.GroupCore):
 		m.selectionNotice("unsupported_command · 不支持共享资料，无法新开线程")
 	default:
 		params := localipc.PrepareHandoffParams{
@@ -82,7 +79,7 @@ func (m *coreModel) prepareSwitch(input string, selection coreTurnSelection, cho
 		if target := selection.model; target != nil {
 			params.Driver, params.Model = target.targetDriver(params.Driver), target.ref
 		}
-		if ack.SupportsSharedContext() {
+		if ack.Supports(localipc.GroupCore) {
 			params.Context = &localipc.HandoffContext{InputBytes: len(input), InputSHA256: fmt.Sprintf("%x", sha256.Sum256([]byte(input)))}
 			if choices != nil {
 				params.Context.Fresh = choices.Fresh
@@ -166,7 +163,7 @@ func (m *coreModel) reconcileHandoff() {
 		case m.binding.running:
 			m.invalidateHandoff("run_busy · 当前根轮已开始")
 		case p.turn != m.turnView() || p.instance != m.client.Negotiated().InstanceID ||
-			p.params.Context != nil && (m.root.HeadSeq != p.head || !m.client.Negotiated().SupportsSharedContext()) ||
+			p.params.Context != nil && (m.root.HeadSeq != p.head || !m.client.Negotiated().Supports(localipc.GroupCore)) ||
 			p.selection != m.selections[m.draftKey] || p.input != m.input.Value() || !m.handoffBoundary():
 			m.invalidateHandoff("")
 		case p.prepared != nil:
@@ -353,7 +350,7 @@ func (m *coreModel) applyHandoffInfo(msg coreHandoffInfoReply) {
 		p.notice = msg.err.Error()
 	case p.record == nil:
 		p.notice = "此轮无交接记录"
-	case m.client.Negotiated().SupportsSharedContext() && !m.matchesSharedAttempt(p):
+	case m.client.Negotiated().Supports(localipc.GroupCore) && !m.matchesSharedAttempt(p):
 		if p.state == localipc.HandoffUnconfirmed && p.head == m.root.HeadSeq {
 			outcome := m.handoffOutcomes[p.turn.RunParams]
 			outcome.reason = "handoff_delivery_unconfirmed"

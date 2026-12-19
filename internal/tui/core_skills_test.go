@@ -250,7 +250,7 @@ func TestCoreTUISkillsDisabledOrUnavailable(t *testing.T) {
 		tuiSkillsConfig(t, config, providerconfig.Filename, provider.URL, "", "{}")
 		tuiSkillsWrite(t, filepath.Join(config, providerconfig.LocalFilename), "{")
 		tuiSkillsNoWrites(t, config, workspace)
-		w := tuiOpenSelectionWire(t, CoreTarget{TreeID: tuiTreeA}, config, true, localipc.HumanInteractions)
+		w := tuiOpenSelectionWire(t, CoreTarget{TreeID: tuiTreeA}, config, true, localipc.GroupCore)
 		m := w.coreModel
 		m.cfg.Workspace = workspace
 		root := tuiRoot(tuiTreeA, tuiRun1, "running", "", 1, 9)
@@ -560,7 +560,7 @@ func TestCoreTUISlashFollowsStagedDriverAndHandoff(t *testing.T) {
 		t.Run(id, func(t *testing.T) {
 			root := tuiHandoffRoot()
 			w := &tuiHandoffWire{tuiSelectionWire: tuiOpenSelectionWire(t, CoreTarget{TreeID: root.TreeID},
-				config, true, localipc.TurnSelection, localipc.TurnHandoff)}
+				config, true, localipc.GroupCore, localipc.GroupCore)}
 			m := w.coreModel
 			m.cfg.Workspace = t.TempDir()
 			w.stream = tuiReplyRoot(t, m, w.peer, m.Init(), root)
@@ -633,7 +633,7 @@ func TestCoreTUISlashDropsLateCandidatesAcrossTargetsAndViews(t *testing.T) {
 	config := t.TempDir()
 	tuiSkillsConfig(t, config, providerconfig.Filename, tuiSkillsProvider, "",
 		`{"commands":{"review":{"template":"review","description":"old directory"}}}`)
-	w := tuiOpenSelectionWire(t, CoreTarget{TreeID: tuiTreeA}, config, true, localipc.TurnSelection)
+	w := tuiOpenSelectionWire(t, CoreTarget{TreeID: tuiTreeA}, config, true, localipc.GroupCore)
 	m := w.coreModel
 	m.cfg.Workspace = t.TempDir()
 	a := tuiHandoffRoot()
@@ -698,7 +698,7 @@ func TestCoreTUISlashBusyDraftAndPanelKeys(t *testing.T) {
 		tuiSkillsConfig(t, config, providerconfig.Filename, tuiSkillsProvider, "", "{}")
 		tuiSkillsFile(t, filepath.Join(workspace, ".starscode", "skills"), "code review", "working with a busy Core", "")
 		root := tuiRoot(tuiTreeA, tuiRun1, "running", "", 1, 9)
-		w := tuiOpenSelectionWire(t, CoreTarget{TreeID: root.TreeID}, config, true, localipc.HumanInteractions)
+		w := tuiOpenSelectionWire(t, CoreTarget{TreeID: root.TreeID}, config, true, localipc.GroupCore)
 		m := w.coreModel
 		m.cfg.Workspace = workspace
 		stream := tuiReplyRoot(t, m, w.peer, m.Init(), root)
@@ -706,7 +706,7 @@ func TestCoreTUISlashBusyDraftAndPanelKeys(t *testing.T) {
 		tuiStep(t, m, tuiSkillsDraft(m, "/code r"))
 		tuiPress(m, tea.KeyTab)
 		mode := m.selections[m.draftKey].mode
-		if mode == nil || *mode != driver.Agent {
+		if mode == nil || *mode != driver.Plan {
 			t.Fatal("slash completion captured the chat Tab")
 		}
 		tuiPress(m, tea.KeyDown)
@@ -759,7 +759,7 @@ func TestCoreTUISlashBusyDraftAndPanelKeys(t *testing.T) {
 
 	t.Run("handoff editor", func(t *testing.T) {
 		root := tuiHandoffRoot()
-		w := openTUIHandoffWire(t, root, localipc.TurnSelection, localipc.TurnHandoff)
+		w := openTUIHandoffWire(t, root, localipc.GroupCore, localipc.GroupCore)
 		m := w.coreModel
 		const prompt = "/review  prompt "
 		tuiStageHandoff(t, m, providerconfig.CodexDriver, "desk/one", prompt)

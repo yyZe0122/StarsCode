@@ -28,11 +28,13 @@ type coreStream struct {
 }
 
 type coreStreamMsg struct {
-	stream *coreStream
-	gen    uint64
-	frame  localipc.Frame
-	status *coreRunStatus
-	err    error
+	stream   *coreStream
+	gen      uint64
+	frame    localipc.Frame
+	status   *coreRunStatus
+	turns    *coreHistoryReply
+	boundary *coreTurnBoundaryReply
+	err      error
 }
 
 type coreRunStatus struct {
@@ -52,7 +54,7 @@ func (m *coreModel) follow() tea.Cmd {
 	}
 	params := localipc.SubscribeParams{TreeID: m.root.TreeID, AfterSeq: m.root.HeadSeq}
 	go s.follow(m.ctx, m.client, params, m.followedRun())
-	return tea.Batch(m.nextStream(), m.checkTree(), m.requestInitialHistory())
+	return tea.Batch(m.nextStream(), m.checkTree(), m.requestInitialHistory(), m.requestExpandedProcesses(), m.requestTurnBoundary())
 }
 
 func (m *coreModel) detach() {
@@ -187,7 +189,21 @@ func (m *coreModel) applyStream(msg coreStreamMsg) tea.Cmd {
 	if msg.gen != m.gen || msg.stream != m.stream {
 		return nil
 	}
+	// These commands belong to the same stream but do not consume a
+	// subscription frame, advance its cursor or install another waiter.
+	if msg.turns != nil {
+		m.applyHistory(*msg.turns)
+		return tea.Batch(m.requestInitialHistory(), m.requestExpandedProcesses(), m.requestTurnBoundary())
+	}
+	if msg.boundary != nil {
+		m.applyTurnBoundary(*msg.boundary)
+		return nil
+	}
 	if msg.err != nil {
+		if errors.Is(msg.err, coreclient.ErrSlowConsumer) {
+			m.truncated = true
+			return m.rebuildView()
+		}
 		follow := m.atOutputBottom()
 		m.paintTail()
 		if !follow {
@@ -240,6 +256,19 @@ func (m *coreModel) applyStream(msg coreStreamMsg) tea.Cmd {
 			return m.rebuildView()
 		}
 		m.root.HeadSeq = frame.Event.Seq
+		if m.rewind != nil && !m.rewind.writing {
+			m.closePanel()
+			m.notice = "会话已变更，请重新预览回滚"
+		}
+		if frame.Event.Type == "turn.rewound" {
+			m.target.RunID = ""
+			m.setHistoryHead(frame.Event.Seq)
+			m.resetOutput()
+			m.root.RootReply = localipc.RootReply{}
+			if m.work == nil || m.work.kind != coreRewind {
+				return m.rebuildView()
+			}
+		}
 		if m.shared != nil {
 			m.stopShared()
 			m.notice = "会话已更新，按 F8 重新读取共享资料"
@@ -255,7 +284,7 @@ func (m *coreModel) applyStream(msg coreStreamMsg) tea.Cmd {
 		m.refresh(follow)
 	}
 	msg.stream.applied <- m.followedRun()
-	return tea.Batch(m.nextStream(), m.checkTree(), m.requestInitialHistory())
+	return tea.Batch(m.nextStream(), m.checkTree(), m.requestInitialHistory(), m.requestTurnBoundary())
 }
 
 func (m *coreModel) rebuildView() tea.Cmd {
@@ -277,7 +306,7 @@ type coreEventData struct {
 	Lineage      []localipc.LineageEntry   `json:"lineage"`
 	AdmissionSeq int64                     `json:"admission_seq"`
 	Children     []int64                   `json:"children"`
-	Selection    localipc.HandoffSelection `json:"selection"`
+	Selection    localipc.HandoffSelection `json:"selection,omitzero"`
 	Event        driver.Event              `json:"event"`
 	Handoff      *struct {
 		ConfirmationSHA256 string `json:"confirmation_sha256"`
@@ -340,6 +369,9 @@ func (m *coreModel) projectEvent(event localipc.TreeEvent) (coreEventEffect, err
 		keepOutput := m.supportsRootHistory() && m.root.TreeID == event.TreeID
 		m.stopHistoryQuery()
 		m.installRoot(root, keepOutput)
+		if m.turnsCapable {
+			m.history.pendingHead, m.history.notice = event.Seq, ""
+		}
 		if keepOutput || event.Candidate != nil {
 			m.addBlock(event.Seq, coreOutputBlock{kind: event.Type, sealed: true, candidate: CandidateText(event.Candidate)})
 		}
@@ -362,6 +394,9 @@ func (m *coreModel) projectEvent(event localipc.TreeEvent) (coreEventEffect, err
 		m.finishRun(row.RunID, row.State, row.Error)
 		if row.RunID == m.root.RunID {
 			m.treeSync.treeSeq = event.Seq
+			if m.turnsCapable {
+				m.history.pendingHead, m.history.notice = event.Seq, ""
+			}
 			if m.supportsRootHistory() || event.Candidate != nil {
 				m.addBlock(event.Seq, coreOutputBlock{kind: event.Type, text: row.State, sealed: true, candidate: CandidateText(event.Candidate)})
 			}
@@ -488,7 +523,7 @@ func (m *coreModel) finishRun(runID, state, detail string) {
 	} else if m.root.State == state && detail != "" {
 		m.notice = detail
 	}
-	if m.root.HandoffState == localipc.HandoffUnconfirmed && m.client.Negotiated().SupportsSharedContext() {
+	if m.root.HandoffState == localipc.HandoffUnconfirmed && m.client.Negotiated().Supports(localipc.GroupCore) {
 		m.notice = "交接投递未确认，按 F7 核实原回执，请勿重复发送"
 	}
 	if m.root.State == state {

@@ -1,13 +1,13 @@
 package tui
 
 import (
+	"charm.land/glamour/v2"
 	"slices"
 	"sort"
 	"strings"
 	"time"
 	"unicode"
 
-	"charm.land/glamour/v2"
 	"github.com/charmbracelet/x/ansi"
 	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
@@ -28,6 +28,7 @@ type coreOutputBlock struct {
 	lastSeq          int64
 	kind, tool, text string
 	candidate        string // plain text, separate from assistant content
+	process          *coreTurnProcess
 	sealed, expanded bool
 	dirty            bool
 	truncated        bool
@@ -241,7 +242,7 @@ func (m *coreModel) projectRootOutput(seq int64, event driver.Event) bool {
 			m.addOutput(seq, event.Type, "", event.Text, true)
 		}
 	case "tool_start", "tool_progress", "tool_end":
-		if event.Tool == "ask_user" {
+		if event.Tool == "ask_user" || m.turnsCapable && event.Type == "tool_start" {
 			event.Text = ""
 		}
 		if !history && event.Type == "tool_progress" && b != nil && !b.sealed && b.kind == event.Type && b.tool == event.Tool {
@@ -282,7 +283,7 @@ func (m *coreModel) sealOutput() {
 }
 
 func (b *coreOutputBlock) foldable() bool {
-	return b.kind == "thinking" || b.kind == "tool_start" || b.kind == "tool_end"
+	return b.process != nil || b.kind == "thinking" || b.kind == "tool_start" || b.kind == "tool_end"
 }
 
 func (b *coreOutputBlock) lineCount() int { return b.prefixLines + len(b.lines) }
@@ -295,6 +296,13 @@ func (b *coreOutputBlock) line(i int) string {
 }
 
 func (b *coreOutputBlock) rows() int {
+	if b.process != nil {
+		rows := b.lineCount() + 1
+		if b.expanded {
+			rows += len(b.process.lines)
+		}
+		return rows
+	}
 	if b.foldable() && !b.expanded {
 		if b.width != 0 {
 			return 1
@@ -325,13 +333,24 @@ func (b *coreOutputBlock) row(i, width int, focused bool) string {
 		}
 		return ansi.Truncate(mark+label, width, "…")
 	}
-	if b.kind == "thinking" {
+	if b.process != nil {
+		i--
+		if b.expanded {
+			if i < len(b.process.lines) {
+				return b.process.lines[i]
+			}
+			i -= len(b.process.lines)
+		}
+	} else if b.kind == "thinking" {
 		i-- // The first row is the disclosure label.
 	}
 	return b.line(i)
 }
 
 func (b *coreOutputBlock) label() string {
+	if b.process != nil {
+		return b.process.label()
+	}
 	switch b.kind {
 	case "thinking":
 		return "思考"
@@ -394,6 +413,9 @@ func (b *coreOutputBlock) layout(width int, stats *corePaintStats) {
 		return
 	}
 	body := cleanCoreText(b.text)
+	if b.process != nil {
+		b.process.layout(width)
+	}
 	switch b.kind {
 	case driver.ModelFallback:
 		switch b.text {
@@ -423,7 +445,10 @@ func (b *coreOutputBlock) layout(width int, stats *corePaintStats) {
 		}
 		return
 	case "run.started":
-		body = "轮次 " + b.id.RunID
+		if body != "" {
+			body = "\n" + body
+		}
+		body = "轮次 " + b.id.RunID + body
 	case "run.finished":
 		body = "轮次 · " + body
 	}

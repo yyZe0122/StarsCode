@@ -117,7 +117,7 @@ func run(ctx context.Context, args []string, out, errOut io.Writer) error {
 	}
 	switch command {
 	case "paths":
-		return json.NewEncoder(out).Encode(map[string]string{"config": dir, "sessions": filepath.Join(dir, "platform", "v2", "trees"), "workspace": cwd})
+		return json.NewEncoder(out).Encode(map[string]string{"config": dir, "sessions": filepath.Join(dir, "platform", "v2", "core.db"), "workspace": cwd})
 	case "config":
 		if len(args) != 1 || args[0] != "validate" {
 			return errors.New("usage: starscode config validate")
@@ -204,7 +204,7 @@ func parseAgentOptions(command string, args []string, errOut io.Writer) (agentRu
 			}
 		})
 	}
-	flags.Func("mode", "agent or plan", func(value string) error {
+	flags.Func("mode", "agent (default, full access) or plan", func(value string) error {
 		if command == "tui" && !driver.Mode(value).Valid() {
 			return rejectValue(errors.New("mode must be plan or agent"))
 		}

@@ -55,6 +55,10 @@ func runTurnCommand(ctx context.Context, command string, args []string, out, err
 	if command == "cancel" {
 		next, err := client.CancelRun(ctx, target)
 		if err != nil {
+			var reply localipc.Error
+			if errors.As(err, &reply) && reply.Code == "session_archived" {
+				return fmt.Errorf("%w: this session is archived and has no active run to cancel", err)
+			}
 			return err
 		}
 		client = next
@@ -132,10 +136,12 @@ func startTurn(ctx context.Context, client *coreclient.Client, workspace string,
 			switch reply.Code {
 			case "profile_candidates_exhausted":
 				err = errors.New("profile_candidates_exhausted: all role model candidates are unavailable")
+			case "session_archived":
+				err = fmt.Errorf("%w: this session is archived and read-only. Restore it before continuing or start a new session", err)
 			case "session_binding_missing":
 				err = fmt.Errorf("%w: history is read-only because the connection identity is missing. Start a new session without --session or --continue", err)
 			case "session_connection_changed":
-				err = fmt.Errorf("%w: session paused because the original connection was removed or its endpoint, model or authentication scope changed. Restore it or start a new session. No automatic retry", err)
+				err = fmt.Errorf("%w: session paused because the original connection was removed or its endpoint, model or authentication scope changed. Restore it or confirm a text handoff to another connection in the TUI. No automatic retry", err)
 			case "resume_unsupported":
 				err = fmt.Errorf("%w: the program cannot resume this session. Existing history is preserved. Start a new session without --session or --continue. No automatic retry", err)
 			case "runtime_directory_error":

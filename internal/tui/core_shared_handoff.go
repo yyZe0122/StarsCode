@@ -50,7 +50,7 @@ func (m *coreModel) finishSharedStart(w *coreWork) tea.Cmd {
 		}
 		return nil
 	}
-	if !m.client.Negotiated().SupportsSharedContext() || w.turn != m.turnView() || m.hasPanel() ||
+	if !m.client.Negotiated().Supports(localipc.GroupCore) || w.turn != m.turnView() || m.hasPanel() ||
 		a != nil && (a.instance != m.client.Negotiated().InstanceID || a.meta.Source.Selection != m.binding.selection) ||
 		!m.readyToWrite() || m.input.Value() != w.input || w.selection != m.selections[m.draftKey] ||
 		w.handoffBase != 0 && w.handoffBase != m.root.HeadSeq {
@@ -117,7 +117,7 @@ func unsentHandoff(reason string) bool {
 
 func (m *coreModel) checkSharedReceipt(p *coreHandoffInfo) {
 	r := p.record
-	if !m.client.Negotiated().SupportsSharedContext() || r.State != localipc.HandoffUnconfirmed ||
+	if !m.client.Negotiated().Supports(localipc.GroupCore) || r.State != localipc.HandoffUnconfirmed ||
 		p.head != m.root.HeadSeq || !m.handoffBoundary() || m.root.HandoffState != r.State ||
 		m.root.State != "failed" && m.root.State != "cancelled" || r.Source != r.Effective || r.Source.Selection != m.binding.selection {
 		return
@@ -165,7 +165,7 @@ func (m *coreModel) canRetryHandoff(p *coreHandoffInfo) bool {
 		a.instance == p.instance && a.instance == m.client.Negotiated().InstanceID &&
 		p.record.State == localipc.HandoffUnconfirmed && m.matchesSharedAttempt(p) && unsentHandoff(m.handoffOutcomes[a.turn].reason) &&
 		m.root.HandoffState == p.record.State && m.handoffBoundary() && m.readyToWrite() &&
-		a.input == m.input.Value() && a.selection == m.selections[m.draftKey] && m.client.Negotiated().SupportsSharedContext()
+		a.input == m.input.Value() && a.selection == m.selections[m.draftKey] && m.client.Negotiated().Supports(localipc.GroupCore)
 }
 
 func (m *coreModel) retryHandoff(p *coreHandoffInfo) tea.Cmd {
