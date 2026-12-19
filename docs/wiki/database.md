@@ -6,7 +6,7 @@
 
 ## 模型调用与独立选模
 
-v2.2 开发版按实际发起的调用记录用量。树内 `model.called` 以树 ID 和事件序号标识调用，绑定轮次、任务、准入序号、执行时的实例、模型引用、实际模型 ID 和用途。独立摘要计量用 `model.measured` 指回调用序号。公开订阅中二者的载荷均为 `{}`，仍按序确认。用量增量按调用归并，压缩、绘图与主线程分开。普通结束与中断结算按各自已确认的记录统计。预检、排队和未启动的请求不计入调用。[调用记录](../../internal/core/tree_model.go) · [投影与分页](../../internal/core/model_usage.go)
+v2.2.0 起按实际发起的调用记录用量。树内 `model.called` 以树 ID 和事件序号标识调用，绑定轮次、任务、准入序号、执行时的实例、模型引用、实际模型 ID 和用途。独立摘要计量用 `model.measured` 指回调用序号。公开订阅中二者的载荷均为 `{}`，仍按序确认。用量增量按调用归并，压缩、绘图与主线程分开。普通结束与中断结算按各自已确认的记录统计。预检、排队和未启动的请求不计入调用。[调用记录](../../internal/core/tree_model.go) · [投影与分页](../../internal/core/model_usage.go)
 
 自动选模进入新树时（包括选模失败后用首个已通过预检的候选启动），计量随首条 `run.started` 提交，随树删除。已发起但未能提交首条事件的调用（含失败）由 `SaveRoutingUsage` 写入 `events`，以 `routing_call_id` 去重，独立于任何树。记录只含时间、工作区键、模型归属、用途、计量口径、失败标志和上报用量。`ListRoutingUsage` 和 `RoutingUsageRange` 按调用 ID 分页或按时间范围查询，不保存提示词或对话正文。[选模归属](../../internal/core/turn.go) · [独立用量](../../internal/session/sqlite_routing.go)
 

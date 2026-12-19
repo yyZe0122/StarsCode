@@ -1,6 +1,6 @@
 # CLI 与 TUI
 
-[下载 v2.1.0 终端版](installation.md#下载-v210)并[配置模型](installation.md#首次启动)后，运行 `starscode` 进入交互式终端，或用 `starscode run "任务"` 在脚本中发起一轮。两种入口共用同一可执行文件。原 `ymz` 用户请先[单独设置 StarsCode](installation.md#升级前核对)。`--session` 和 `--continue` 只用于 v2 会话。
+[下载 v2.2.0 终端版](installation.md#下载-v220)并[配置模型](installation.md#首次启动)后，运行 `starscode` 进入交互式终端，或用 `starscode run "任务"` 在脚本中发起一轮。两种入口共用同一可执行文件。原 `ymz` 用户请先[单独设置 StarsCode](installation.md#升级前核对)。`--session` 和 `--continue` 只用于 v2 会话。
 
 [CLI 入口](../../cmd/starscode/main.go) · [CLI 轮次命令](../../cmd/starscode/turn_command.go) · [TUI 入口](../../cmd/starscode/tui.go) · [TUI 按键与命令](../../internal/tui/core.go)
 

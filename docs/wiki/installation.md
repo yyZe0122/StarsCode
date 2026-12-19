@@ -1,28 +1,28 @@
 # 安装与启动
 
-[StarsCode v2.1.0 发布页](https://github.com/yyZe0122/StarsCode/releases/tag/v2.1.0) · [双语更新说明](../history/changelog/v2.1.0.md) · [升级前核对](#升级前核对)
+[StarsCode v2.2.0 发布页](https://github.com/yyZe0122/StarsCode/releases/tag/v2.2.0) · [双语更新说明](../history/changelog/v2.2.0.md) · [升级前核对](#升级前核对)
 
-> **首次发送前，请核对[权限与工具规则](configuration.md#权限档位与工具规则)。** 当前源码版的普通新对话和手动续聊默认使用 Full Access。程序可以当前系统账户直接执行命令、写入工作区外的文件。需要审批时，请先配置 `ask` 或把[官方连接权限](configuration.md#官方连接权限)改为“按需审批”并保存。
+> **首次发送前，请核对[权限与工具规则](configuration.md#权限档位与工具规则)。** v2.2.0 的普通新对话、手动续聊与群星工作流默认使用 Full Access。程序可以当前系统账户直接执行命令、写入工作区外的文件。需要审批时，请先配置 `ask` 或把[官方连接权限](configuration.md#官方连接权限)改为“按需审批”并保存。
 
-## 下载 v2.1.0
+## 下载 v2.2.0
 
-[Windows x64 桌面安装包（未签名）](https://github.com/yyZe0122/StarsCode/releases/download/v2.1.0/starscode-desktop_2.1.0_windows_amd64_unsigned.exe) · [SHA-256 校验清单](https://github.com/yyZe0122/StarsCode/releases/download/v2.1.0/checksums.txt)
+[Windows x64 桌面安装包（未签名）](https://github.com/yyZe0122/StarsCode/releases/download/v2.2.0/starscode-desktop_2.2.0_windows_amd64_unsigned.exe) · [SHA-256 校验清单](https://github.com/yyZe0122/StarsCode/releases/download/v2.2.0/checksums.txt)
 
 要使用图形界面，请按 [Windows 桌面安装步骤](#windows-桌面安装包)操作。只使用 CLI 和 TUI 时，按操作系统和处理器选择一份终端包。macOS 的 Apple 芯片用 arm64，Intel 芯片用 amd64。
 
 | 终端版 | x64 (amd64) | arm64 |
 | --- | --- | --- |
-| Windows | [ZIP](https://github.com/yyZe0122/StarsCode/releases/download/v2.1.0/starscode_2.1.0_windows_amd64.zip) | [ZIP](https://github.com/yyZe0122/StarsCode/releases/download/v2.1.0/starscode_2.1.0_windows_arm64.zip) |
-| macOS | [tar.gz](https://github.com/yyZe0122/StarsCode/releases/download/v2.1.0/starscode_2.1.0_darwin_amd64.tar.gz) | [tar.gz](https://github.com/yyZe0122/StarsCode/releases/download/v2.1.0/starscode_2.1.0_darwin_arm64.tar.gz) |
-| Linux | [tar.gz](https://github.com/yyZe0122/StarsCode/releases/download/v2.1.0/starscode_2.1.0_linux_amd64.tar.gz) | [tar.gz](https://github.com/yyZe0122/StarsCode/releases/download/v2.1.0/starscode_2.1.0_linux_arm64.tar.gz) |
+| Windows | [ZIP](https://github.com/yyZe0122/StarsCode/releases/download/v2.2.0/starscode_2.2.0_windows_amd64.zip) | [ZIP](https://github.com/yyZe0122/StarsCode/releases/download/v2.2.0/starscode_2.2.0_windows_arm64.zip) |
+| macOS | [tar.gz](https://github.com/yyZe0122/StarsCode/releases/download/v2.2.0/starscode_2.2.0_darwin_amd64.tar.gz) | [tar.gz](https://github.com/yyZe0122/StarsCode/releases/download/v2.2.0/starscode_2.2.0_darwin_arm64.tar.gz) |
+| Linux | [tar.gz](https://github.com/yyZe0122/StarsCode/releases/download/v2.2.0/starscode_2.2.0_linux_amd64.tar.gz) | [tar.gz](https://github.com/yyZe0122/StarsCode/releases/download/v2.2.0/starscode_2.2.0_linux_arm64.tar.gz) |
 
 下载后，在文件所在目录运行对应系统的命令，把示例文件名换成实际包名。将结果与 `checksums.txt` 中同名文件的 SHA-256 比对。若有差异，请停止安装。
 
 | 系统 | 计算 SHA-256 |
 | --- | --- |
-| Windows PowerShell | `Get-FileHash -Algorithm SHA256 -LiteralPath .\starscode_2.1.0_windows_amd64.zip` |
-| macOS | `shasum -a 256 starscode_2.1.0_darwin_arm64.tar.gz` |
-| Linux | `sha256sum starscode_2.1.0_linux_amd64.tar.gz` |
+| Windows PowerShell | `Get-FileHash -Algorithm SHA256 -LiteralPath .\starscode_2.2.0_windows_amd64.zip` |
+| macOS | `shasum -a 256 starscode_2.2.0_darwin_arm64.tar.gz` |
+| Linux | `sha256sum starscode_2.2.0_linux_amd64.tar.gz` |
 
 解压核对过的终端包，将 `starscode`（Windows 为 `starscode.exe`）所在目录加入 `PATH`，或直接用程序路径。包内附双语 README、许可证、配置示例、Schema 和用户安装脚本。首次使用请按[首次启动](#首次启动)设置模型。
 
@@ -51,7 +51,7 @@ starscode version
 
 后续更新执行 `brew update`，再执行 `brew upgrade --cask yyZe0122/tap/starscode`；卸载程序执行 `brew uninstall --cask yyZe0122/tap/starscode`。Linux 可使用下方用户安装器或直接下载发布包。
 
-两个包管理器均安装发布的 `starscode`，无需本地 Go。运行配置目录由 `STARSCODE_HOME` 指定，默认为 `~/.starscode`。源码版持久 Core 使用 `<config>/platform/v2/core.db` 的 SQLite WAL 六表保存平台会话状态。[Scoop 清单](https://github.com/yyZe0122/scoop-bucket/blob/main/starscode.json) · [Homebrew 清单](https://github.com/yyZe0122/homebrew-tap/blob/main/Casks/starscode.rb) · [会话存储](database.md)
+两个包管理器均安装发布的 `starscode`，无需本地 Go。运行配置目录由 `STARSCODE_HOME` 指定，默认为 `~/.starscode`。v2.2.0 持久 Core 使用 `<config>/platform/v2/core.db` 的 SQLite WAL 六表保存平台会话状态。[Scoop 清单](https://github.com/yyZe0122/scoop-bucket/blob/main/starscode.json) · [Homebrew 清单](https://github.com/yyZe0122/homebrew-tap/blob/main/Casks/starscode.rb) · [会话存储](database.md)
 
 ## 从源码构建
 
@@ -223,7 +223,7 @@ npm --prefix desktop/ui ci
 
 #### 用量与配额
 
-以下操作适用于 v2.2 开发版。左栏点“用量与配额”，初始标签为“官方配额”。在本窗口返回时会打开上次查看的标签，各标签分别记住滚动位置。切换项目或连接变化时，滚动位置、模型筛选条件和查询结果都会重置。按 `Tab` 进入标签栏，用左右方向键或 `Home`、`End` 移动焦点，按 `Enter` 或空格切换。移动焦点本身不会查询配额。
+左栏点“用量与配额”，初始标签为“官方配额”。在本窗口返回时会打开上次查看的标签，各标签分别记住滚动位置。切换项目或连接变化时，滚动位置、模型筛选条件和查询结果都会重置。按 `Tab` 进入标签栏，用左右方向键或 `Home`、`End` 移动焦点，按 `Enter` 或空格切换。移动焦点本身不会查询配额。
 
 `usage_access` 默认开启。在“智能体提供方”关闭实例的用量访问或停用实例，保存后立即阻止配额查询并清除该实例的 Core 配额缓存。
 
@@ -271,7 +271,7 @@ npm --prefix desktop/ui ci
 
 #### 独立工作树
 
-当前源码版在新对话提供“独立 Worktree 分支”。打开有提交的 Git 项目，选择本地基准分支，核对提交并设置新分支名。创建成功后在独立目录开始对话。原目录中未提交的改动不会带入。若基准已变化，请重新选择。
+新对话提供“独立 Worktree 分支”。打开有提交的 Git 项目，选择本地基准分支，核对提交并设置新分支名。创建成功后在独立目录开始对话。原目录中未提交的改动不会带入。若基准已变化，请重新选择。
 
 在项目改动面板对照创建时的基准查看 Diff。完成后先保存编辑器内容、提交要保留的修改并结束活动任务，再点“安全清理 Worktree”。未提交的修改、未被忽略的未跟踪文件或 Git 登记不符会阻止清理。仅被 `.gitignore` 忽略的产物不会阻止清理，需要保留的文件请先移走。清理只移除工作树目录，保留分支和会话历史。清理后的会话仅供查阅。
 
@@ -651,18 +651,18 @@ Native、Codex、Claude Code、ACP（Kimi Code 或通用程序）和 Antigravity
 
 ## 下载发布包的安装器
 
-下列安装脚本下载并校验终端归档。要固定为 v2.1.0，可在仓库根目录或终端包解压目录执行相应命令。桌面端请使用[完整安装包](#windows-桌面安装包)。
+下列安装脚本下载并校验终端归档。要固定为 v2.2.0，可在仓库根目录或终端包解压目录执行相应命令。桌面端请使用[完整安装包](#windows-桌面安装包)。
 
 Linux / macOS：
 
 ```sh
-STARSCODE_VERSION=v2.1.0 sh packaging/scripts/install-user.sh
+STARSCODE_VERSION=v2.2.0 sh packaging/scripts/install-user.sh
 ```
 
 Windows PowerShell：
 
 ```powershell
-./packaging/scripts/install.ps1 -Version v2.1.0
+./packaging/scripts/install.ps1 -Version v2.2.0
 ```
 
 安装器创建缺失的配置和 `env`，保留已有文件。再次运行会安装当前选定版本，可用于更新。
@@ -676,7 +676,7 @@ Windows PowerShell：
 
 脚本内置的下载目标是 `yyZe0122/StarsCode`。请先确认目标仓库已提供所需版本。版本默认 `latest`，找不到正式版标签时查询发布列表。Unix 安装器更新 shell rc 中的 PATH。Windows 安装器更新用户 PATH，设置 `STARSCODE_NO_PATH_UPDATE=1` 可跳过该步骤。修改后重新打开终端。
 
-如需按脚本的默认规则选择版本，请省略命令中的 `STARSCODE_VERSION=v2.1.0` 或 `-Version v2.1.0`，并确认当前环境没有另设 `STARSCODE_VERSION`。
+如需按脚本的默认规则选择版本，请省略命令中的 `STARSCODE_VERSION=v2.2.0` 或 `-Version v2.2.0`，并确认当前环境没有另设 `STARSCODE_VERSION`。
 
 `STARSCODE_CONFIG_DIR` / `-ConfigDir` 只用于安装器。使用自定义配置目录时，将运行环境的 `STARSCODE_HOME` 也设为同一路径。
 
