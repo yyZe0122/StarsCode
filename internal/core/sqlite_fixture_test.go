@@ -74,8 +74,24 @@ func appendFixtureEvent(log treeLog, ctx context.Context, id string, head int64,
 	d := session.TreeDelta{TreeID: id, ExpectedHead: head, Type: kind, Payload: raw}
 	switch kind {
 	case runStarted:
+		// A deliberately broken nested record can stop Unmarshal before it
+		// reaches the workspace or run IDs. Decode the projection fields
+		// independently and leave the original event intact for replay.
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &fields); err != nil {
+			return session.TreeEvent{}, err
+		}
 		var start startRecord
-		_ = json.Unmarshal(raw, &start)
+		for key, dst := range map[string]any{
+			"run_id": &start.RunID, "instance_id": &start.InstanceID,
+			"workspace": &start.Workspace, "workspace_id": &start.WorkspaceID,
+			"selection": &start.Selection, "workflow_version": &start.WorkflowVersion,
+			"input": &start.Input, "handoff": &start.Handoff, "acp_profile": &start.ACPProfile,
+		} {
+			if value, ok := fields[key]; ok {
+				_ = json.Unmarshal(value, dst)
+			}
+		}
 		if head == 0 {
 			d.Create = &session.TreeWorkspace{WorkspaceID: start.WorkspaceID, Workspace: start.Workspace}
 		}

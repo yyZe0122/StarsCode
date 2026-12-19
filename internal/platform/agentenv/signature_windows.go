@@ -204,7 +204,7 @@ func probeSignedVersion(ctx context.Context, product, path string) (string, erro
 	deadline := time.Now().Add(5 * time.Second)
 	probe, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	output, err := runManagedProbe(probe, cmd, product, "official CLI version", 512, deadline)
+	output, err := runManagedProbe(probe, cmd, product, "official CLI version", 512, deadline, true)
 	if ctx.Err() != nil {
 		return "", ctx.Err()
 	}

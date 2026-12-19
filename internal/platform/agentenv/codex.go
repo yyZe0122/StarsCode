@@ -24,7 +24,9 @@ func ProbeCodex(ctx context.Context, launch Launch) error {
 	}
 	cmd := exec.Command(launch.Path, "--version")
 	cmd.Dir, cmd.Env = launch.Dir, launch.Env
-	output, err := runLocalProbe(ctx, cmd, "Codex version probe", 512)
+	// EOF is the managed shutdown signal for the startup probe. Sending it
+	// at launch can make a waiting process exit before Core cancels startup.
+	output, err := runManagedProbe(ctx, cmd, providerconfig.CodexDriver, "Codex version probe", 512, time.Time{}, false)
 	if err != nil {
 		return fmt.Errorf("%w: Codex version probe: %w", providerconfig.ConfigError, err)
 	}
@@ -36,10 +38,10 @@ func ProbeCodex(ctx context.Context, launch Launch) error {
 }
 
 func runLocalProbe(ctx context.Context, cmd *exec.Cmd, name string, limit int64) (output []byte, err error) {
-	return runManagedProbe(ctx, cmd, providerconfig.CodexDriver, name, limit, time.Time{})
+	return runManagedProbe(ctx, cmd, providerconfig.CodexDriver, name, limit, time.Time{}, true)
 }
 
-func runManagedProbe(ctx context.Context, cmd *exec.Cmd, product, name string, limit int64, cleanupBy time.Time) (output []byte, err error) {
+func runManagedProbe(ctx context.Context, cmd *exec.Cmd, product, name string, limit int64, cleanupBy time.Time, closeStdin bool) (output []byte, err error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -47,7 +49,9 @@ func runManagedProbe(ctx context.Context, cmd *exec.Cmd, product, name string, l
 	if err != nil {
 		return nil, providerapi.WithFailure(errors.New("unable to start the managed probe"), providerapi.OfficialFailure(product, "process_start"))
 	}
-	_ = p.Stdin.Close()
+	if closeStdin {
+		_ = p.Stdin.Close()
+	}
 	stderr := make(chan error, 1)
 	go func() {
 		_, err := io.Copy(io.Discard, p.Stderr)
