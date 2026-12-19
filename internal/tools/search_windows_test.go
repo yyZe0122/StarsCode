@@ -1,6 +1,7 @@
 package tools
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -39,6 +40,29 @@ func makeSearchJunction(t *testing.T, junction, target string) {
 			t.Error(err)
 		}
 	})
+}
+
+func TestSearchSymlinksJunction(t *testing.T) {
+	workspace, outside := t.TempDir(), t.TempDir()
+	writeSearchFixture(t, workspace, "found.txt", "needle\n")
+	writeSearchFixture(t, outside, "secret.txt", "needle\n")
+	writeSearchFixture(t, outside, ".gitignore", "*.txt\n")
+	makeSearchJunction(t, filepath.Join(workspace, "loop"), workspace)
+	_, got := executeSearch(t, New(), workspace, "glob", `{"pattern":"**"}`)
+	checkSearchReport(t, got, completeSearchReport(searchReport{
+		Matches: searchPaths(workspace, "found.txt"), ScannedFiles: 1, SkippedNonRegular: 1,
+	}))
+	checkSearchDirectoryLinks(t, workspace, outside, makeSearchJunction)
+
+	// Exercise the file-link target check without SeCreateSymbolicLinkPrivilege.
+	// The junction supplies the real external target for each simulated link.
+	scan := workspaceSearch{realRoot: workspace}
+	for _, name := range []string{"secret.txt", ".gitignore"} {
+		_, _, err := scan.resolveEntry(filepath.Join(".cache", "link", name), os.ModeSymlink)
+		if !errors.Is(err, os.ErrPermission) {
+			t.Fatalf("external file link to %s: %v", name, err)
+		}
+	}
 }
 
 func TestSearchWindowsJunction(t *testing.T) {

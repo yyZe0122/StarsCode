@@ -654,10 +654,13 @@ func (tool Tool) permissionTarget(env Env, raw json.RawMessage) (permissionTarge
 		return t, err
 	}
 	switch tool.Name {
-	case "read", "edit", "write", "glob", "grep":
-		if tool.Name == "glob" || tool.Name == "grep" {
-			args.Path = orSearchRoot(args.Path)
+	case "glob", "grep":
+		path := orSearchRoot(args.Path)
+		if err := t.file(env, path); err != nil {
+			return t, searchLookupError(path, err)
 		}
+		return t, nil
+	case "read", "edit", "write":
 		err := t.file(env, args.Path)
 		return t, err
 	case "shell":

@@ -17,6 +17,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 	"unicode/utf8"
 
 	"github.com/yyZe0122/starscode/v2/internal/platform/pathsecurity"
@@ -155,22 +156,37 @@ func runSearch(ctx context.Context, env Env, raw json.RawMessage, grep bool, max
 		// Only an explicitly selected path can establish an external search
 		// root. Links encountered later stay within that root or the workspace.
 		if args.Path != "" {
-			requested, err := env.FilePath(args.Path)
+			rawPath := args.Path
+			mustBeDir := searchPathRequiresDir(rawPath)
+			requested, err := env.FilePath(rawPath)
 			if err != nil {
 				return JSONResult{}, err
 			}
-			if !filepath.IsAbs(args.Path) && !pathsecurity.Contains(workspace, requested) {
-				return JSONResult{}, fmt.Errorf("search path %q is outside the workspace", args.Path)
+			inside := pathsecurity.Contains(workspace, requested)
+			if !filepath.IsAbs(rawPath) && !inside {
+				return JSONResult{}, fmt.Errorf("search path %q is outside the workspace", rawPath)
 			}
-			if !pathsecurity.Contains(workspace, requested) || !pathsecurity.ContainsResolved(workspace, requested) {
+			resolvedInside := pathsecurity.ContainsResolved(workspace, requested)
+			if !inside || !resolvedInside {
 				info, err := os.Stat(requested)
-				if err != nil {
-					return JSONResult{}, fmt.Errorf("search path %q: %w", args.Path, err)
-				}
-				if info.IsDir() {
+				switch {
+				case err != nil && inside:
+					// A failed lookup does not establish an external root. Let
+					// start validate the original components, including file/child.
+				case err != nil:
+					return JSONResult{}, searchLookupError(rawPath, err)
+				case info.IsDir():
 					workspace, args.Path = requested, "."
-				} else {
+				case mustBeDir:
+					return JSONResult{}, fmt.Errorf("search path %q is not a directory", rawPath)
+				default:
+					// When the real target is outside the workspace, its parent
+					// only anchors the file handle; ignore rules there are
+					// outside the explicitly selected search root.
 					workspace, args.Path = filepath.Dir(requested), filepath.Base(requested)
+					if !resolvedInside {
+						args.RespectGitignore = false
+					}
 				}
 			}
 		}
@@ -181,7 +197,7 @@ func runSearch(ctx context.Context, env Env, raw json.RawMessage, grep bool, max
 		defer root.Close()
 	} else {
 		if _, err := env.FilePath(orSearchRoot(args.Path)); err != nil {
-			return JSONResult{}, err
+			return JSONResult{}, searchLookupError(args.Path, err)
 		}
 		workspace = root.Name()
 	}
@@ -217,6 +233,25 @@ func runSearch(ctx context.Context, env Env, raw json.RawMessage, grep bool, max
 	return result, err
 }
 
+// Permission and worktree checks may encounter a non-directory parent
+// before the rooted walk can diagnose that component.
+func searchLookupError(path string, err error) error {
+	notDir := errors.Is(err, syscall.ENOTDIR)
+	if runtime.GOOS == "windows" && errors.Is(err, fs.ErrNotExist) {
+		// Windows also uses ENOTDIR for missing paths. For an external
+		// absolute path only a component walk can tell the two apart.
+		notDir = false
+		if filepath.IsAbs(path) {
+			_, componentErr := filepath.EvalSymlinks(filepath.Clean(path))
+			notDir = componentErr == syscall.ENOTDIR
+		}
+	}
+	if notDir {
+		return fmt.Errorf("search path %q: a parent is not a directory", path)
+	}
+	return fmt.Errorf("search path %q: %w", path, err)
+}
+
 func orSearchRoot(path string) string {
 	if path == "" {
 		return "."
@@ -230,6 +265,14 @@ type searchPath struct {
 	mustBeDir bool
 }
 
+func searchPathRequiresDir(input string) bool {
+	if input == "" {
+		return false
+	}
+	last := filepath.Base(input)
+	return os.IsPathSeparator(input[len(input)-1]) || last == "." || last == ".."
+}
+
 func searchPathParts(workspace string, workspaceInfo fs.FileInfo, input string) (searchPath, error) {
 	outside := fmt.Errorf("search path %q is outside the workspace", input)
 	volume := filepath.VolumeName(input)
@@ -237,10 +280,9 @@ func searchPathParts(workspace string, workspaceInfo fs.FileInfo, input string) 
 	if !absolute && (volume != "" || (input != "" && os.IsPathSeparator(input[0]))) {
 		return searchPath{}, outside
 	}
-	start := searchPath{parts: splitSearchPath(input[len(volume):])}
-	if input != "" {
-		last := filepath.Base(input)
-		start.mustBeDir = os.IsPathSeparator(input[len(input)-1]) || last == "." || last == ".."
+	start := searchPath{
+		parts:     splitSearchPath(input[len(volume):]),
+		mustBeDir: searchPathRequiresDir(input),
 	}
 	if absolute {
 		workspaceVolume := filepath.VolumeName(workspace)
@@ -620,7 +662,7 @@ func (s *workspaceSearch) scanFile(ctx context.Context, path, shown string) {
 		if shown != s.base {
 			relative = strings.TrimPrefix(filepath.ToSlash(shown), searchDirectoryPrefix(s.base))
 		}
-		if s.pattern.MatchString(relative) {
+		if s.pattern.MatchString(relative) || shown == s.base && s.pattern.MatchString(filepath.Base(shown)) {
 			s.match(display)
 		}
 		return

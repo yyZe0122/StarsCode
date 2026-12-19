@@ -37,6 +37,20 @@ func searchPaths(root string, names ...string) []string {
 	return paths
 }
 
+func isolatedSearchEnv(t *testing.T, workspace string) Env {
+	t.Helper()
+	path, err := filepath.EvalSymlinks(workspace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, err := os.OpenRoot(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = root.Close() })
+	return Env{Workspace: path, Worktree: root}
+}
+
 func executeSearch(t *testing.T, registry *Registry, workspace, tool, args string) (Result, searchReport) {
 	t.Helper()
 	result, err := registry.Execute(context.Background(), Env{Workspace: workspace}, tool, json.RawMessage(args))
@@ -401,6 +415,19 @@ func TestSearchPathRejectionAndCancellation(t *testing.T) {
 	}
 	assertSearchError(t, reg, workspace, "glob", `{"pattern":"**","path":"missing"}`, "search path")
 	assertSearchError(t, reg, workspace, "glob", `{"pattern":"**","path":"sub/ok.txt/child"}`, "is not a directory")
+	absolute := filepath.Join(outside, "outside.txt", "child")
+	assertSearchError(t, reg, workspace, "glob", fmt.Sprintf(`{"pattern":"**","path":%q}`, absolute), "is not a directory")
+	missing := filepath.Join(outside, "missing", "child")
+	missingArgs := json.RawMessage(fmt.Sprintf(`{"pattern":"**","path":%q}`, missing))
+	if _, err := reg.Execute(t.Context(), Env{Workspace: workspace}, "glob", missingArgs); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("missing search parent: %v", err)
+	}
+	for _, env := range []Env{{Workspace: workspace, ReadOnly: true}, isolatedSearchEnv(t, workspace)} {
+		args := json.RawMessage(`{"pattern":"needle","path":"sub/ok.txt/child"}`)
+		if out, err := reg.Execute(t.Context(), env, "grep", args); err == nil || !strings.Contains(err.Error(), "is not a directory") || out != (Result{}) {
+			t.Fatalf("search with plan=%t isolated=%t: %+v, %v", env.ReadOnly, env.Worktree != nil, out, err)
+		}
+	}
 	_, got := executeSearch(t, reg, workspace, "glob", `{"pattern":"ok.?xt","path":"sub/../sub"}`)
 	checkSearchReport(t, got, completeSearchReport(searchReport{Matches: searchPaths(workspace, "sub/ok.txt"), ScannedFiles: 1}))
 	_, got = executeSearch(t, reg, workspace, "glob", `{"pattern":"ok.?xt","path":"skipped/../sub"}`)
@@ -749,25 +776,75 @@ func TestSearchSymlinks(t *testing.T) {
 	_, got = executeSearch(t, reg, workspace, "grep", `{"pattern":"needle","respect_gitignore":false}`)
 	want.IgnoreErrors = 0
 	checkSearchReport(t, got, want)
-	for _, path := range []string{"loop", "loop/found.txt", "loop/../found.txt"} {
-		_, result := executeSearch(t, reg, workspace, "glob", fmt.Sprintf(`{"pattern":"**/found.txt","path":%q}`, path))
-		if len(result.Matches) != 1 || filepath.Base(result.Matches[0]) != "found.txt" {
-			t.Fatalf("explicit directory link %s: %+v", path, result)
-		}
-	}
 	for _, path := range []string{"outside.txt", "nested/.gitignore"} {
 		assertSearchError(t, reg, workspace, "glob", fmt.Sprintf(`{"pattern":"**","path":%q}`, path), "permission denied")
 	}
+	checkSearchDirectoryLinks(t, workspace, outside, func(t *testing.T, link, target string) {
+		if err := os.Symlink(target, link); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
 
+func checkSearchDirectoryLinks(t *testing.T, workspace, outside string, makeLink func(*testing.T, string, string)) {
+	t.Helper()
+	reg := New()
+	for _, tc := range []struct{ path, want string }{
+		{"loop", "loop/found.txt"},
+		{"loop/found.txt", "loop/found.txt"},
+		{"loop/../found.txt", "found.txt"},
+	} {
+		_, result := executeSearch(t, reg, workspace, "glob", fmt.Sprintf(`{"pattern":"**/found.txt","path":%q}`, tc.path))
+		if !slices.Equal(result.Matches, searchPaths(workspace, tc.want)) {
+			t.Errorf("explicit directory link %s: %+v", tc.path, result)
+		}
+	}
 	writeSearchFixture(t, workspace, ".gitignore", "/ignored/\n")
 	for _, dir := range []string{".cache", "ignored"} {
 		writeSearchFixture(t, workspace, dir+"/kept.txt", "needle\n")
-		if err := os.Symlink(outside, filepath.Join(workspace, dir, "link")); err != nil {
-			t.Fatal(err)
-		}
+		makeLink(t, filepath.Join(workspace, dir, "link"), outside)
 		_, got := executeSearch(t, reg, workspace, "glob", fmt.Sprintf(`{"pattern":"**","path":%q}`, dir+"/link/secret.txt"))
 		checkSearchReport(t, got, completeSearchReport(searchReport{Matches: searchPaths(workspace, dir+"/link/secret.txt"), ScannedFiles: 1}))
 		path := dir + "/link/../kept.txt"
 		assertSearchError(t, reg, workspace, "glob", fmt.Sprintf(`{"pattern":"**","path":%q}`, path), "permission denied")
+	}
+	// Selecting the directory still loads its own ignore file.
+	_, got := executeSearch(t, reg, workspace, "glob", `{"pattern":"*.txt","path":".cache/link"}`)
+	checkSearchReport(t, got, completeSearchReport(searchReport{ScannedFiles: 1, SkippedIgnored: 1}))
+
+	// Trailing directory constraints still reject external regular files.
+	separators := []string{"/"}
+	if runtime.GOOS == "windows" {
+		separators = append(separators, `\`)
+	}
+	for _, sep := range separators {
+		for _, suffix := range []string{"", "."} {
+			assertSearchError(t, reg, workspace, "glob", fmt.Sprintf(`{"pattern":"*.txt","path":%q}`, ".cache/link/secret.txt"+sep+suffix), "is not a directory")
+			assertSearchError(t, reg, workspace, "glob", fmt.Sprintf(`{"pattern":"*.txt","path":%q}`, filepath.Join(outside, "secret.txt")+sep+suffix), "is not a directory")
+		}
+	}
+
+	// An external alias pointing back into the workspace keeps workspace ignore rules.
+	writeSearchFixture(t, workspace, "aliased/.gitignore", "*.txt\n")
+	writeSearchFixture(t, workspace, "aliased/hidden.txt", "needle\n")
+	alias := filepath.Join(t.TempDir(), "workspace-alias")
+	makeLink(t, alias, workspace)
+	aliasedFile := filepath.Join(alias, "aliased", "hidden.txt")
+	_, got = executeSearch(t, reg, workspace, "grep", fmt.Sprintf(`{"pattern":"needle","path":%q}`, aliasedFile))
+	checkSearchReport(t, got, completeSearchReport(searchReport{SkippedIgnored: 1}))
+	_, got = executeSearch(t, reg, workspace, "grep", fmt.Sprintf(`{"pattern":"needle","path":%q,"respect_gitignore":false}`, aliasedFile))
+	checkSearchReport(t, got, completeSearchReport(searchReport{Matches: []string{aliasedFile + ":1:needle"}, ScannedFiles: 1}))
+
+	writeSearchFixture(t, workspace, ".git/objects/hidden.txt", "needle\n")
+	makeLink(t, filepath.Join(workspace, "objects"), filepath.Join(workspace, ".git", "objects"))
+	_, got = executeSearch(t, reg, workspace, "glob", `{"pattern":"*.txt","path":"objects/hidden.txt","respect_gitignore":false}`)
+	checkSearchReport(t, got, completeSearchReport(searchReport{SkippedIgnored: 1}))
+
+	isolated := isolatedSearchEnv(t, workspace)
+	for _, path := range []string{"objects/hidden.txt", ".cache/link/secret.txt", "ignored/link/secret.txt"} {
+		args := json.RawMessage(fmt.Sprintf(`{"pattern":"**","path":%q,"respect_gitignore":false}`, path))
+		if out, err := reg.Execute(t.Context(), isolated, "glob", args); err == nil || out != (Result{}) {
+			t.Fatalf("isolated search accepted %q: %+v, %v", path, out, err)
+		}
 	}
 }

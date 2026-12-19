@@ -122,6 +122,10 @@ func TestGitignorePrecedence(t *testing.T) {
 		Matches: searchPaths(workspace, "left/keep.tmp"), ScannedFiles: 1,
 	}))
 	_, got = executeSearch(t, reg, workspace, "glob", `{"pattern":"keep.tmp","path":"left/keep.tmp"}`)
+	checkSearchReport(t, got, completeSearchReport(searchReport{
+		Matches: searchPaths(workspace, "left/keep.tmp"), ScannedFiles: 1,
+	}))
+	_, got = executeSearch(t, reg, workspace, "glob", `{"pattern":"left/keep.tmp","path":"left/keep.tmp"}`)
 	checkSearchReport(t, got, completeSearchReport(searchReport{ScannedFiles: 1}))
 	_, got = executeSearch(t, reg, workspace, "grep", `{"pattern":"needle","path":"right/keep.tmp"}`)
 	checkSearchReport(t, got, completeSearchReport(searchReport{SkippedIgnored: 1}))
