@@ -40,6 +40,130 @@ func managedInputs(t *testing.T, dir string) Inputs {
 	return in
 }
 
+func TestConfigExactKeysAcrossConsumers(t *testing.T) {
+	const valid = `{"model":"router/Chat","provider":{"router":{"options":{"baseURL":"https://example.invalid","headers":{"X-Key":"header-value"}},"models":{"Chat":{"limit":{"output":200}}}}},"chat":{"task":{"enabled":false}},"permissions":{"deny":["shell"]},"mcp":{"enabled":true,"servers":{"Demo":{"command":"demo"}}}}`
+	dir := managedHome(t)
+	managedFile(t, dir, Filename, valid)
+	in := managedInputs(t, dir)
+	if _, _, err := in.MCPProbeTarget("Demo"); err != nil {
+		t.Fatalf("case-sensitive data keys were rejected: %v", err)
+	}
+	for _, pair := range [][2]string{
+		{`"permissions":`, `"Permissions":`},
+		{`"deny":["shell"]}`, `"deny":["shell"]},"Permissions":{"deny":[]}`},
+		{`"mcp":`, `"MCP":`},
+		{`"mcp":`, `"mcp":{"enabled":false},"MCP":`},
+		{`"mcp":`, `"mcp":{"enabled":false},"M\u0043P":`},
+		{`"enabled":true`, `"Enabled":true`},
+		{`"command":`, `"Command":`},
+		{`"provider":`, `"Provider":`},
+		{`"options":`, `"Options":`},
+		{`"baseURL":`, `"baseURL":"https://old.invalid","baseUrl":`},
+		{`"output":`, `"Output":`},
+		{`"chat":`, `"Chat":`},
+		{`"task":`, `"Task":`},
+		{`"enabled":false`, `"enabled":false,"ENABLED":true`},
+		{`"deny":`, `"Deny":`},
+	} {
+		bad := strings.Replace(valid, pair[0], pair[1], 1)
+		managedFile(t, dir, Filename, bad)
+		in := managedInputs(t, dir)
+		_, load := LoadSnapshot(dir)
+		_, runtime := in.Snapshot()
+		_, inspect := in.InspectionTarget("router")
+		_, profile := in.ProfileCredentialMatcher()
+		_, _, probe := in.MCPProbeTarget("Demo")
+		_, edit := in.Apply([]Operation{{Op: "set_mcp", Fields: Fields{"enabled": false}}})
+		if load == nil || runtime == nil || inspect == nil || profile == nil || probe == nil || edit == nil ||
+			in.InspectMCP().State != "invalid" || !bytes.Equal(in.config, managedInputs(t, dir).config) {
+			t.Errorf("accepted alias %q: load=%v runtime=%v inspect=%v profile=%v probe=%v edit=%v", pair[1], load, runtime, inspect, profile, probe, edit)
+		}
+	}
+}
+
+func TestPermissionRulesSnapshotAndSparseEdits(t *testing.T) {
+	dir := managedHome(t)
+	config := func(rules string) {
+		managedFile(t, dir, Filename, `{"model":"test/model","provider":{"test":{"options":{"baseURL":"https://example.invalid"}}},"permissions":`+rules+`}`)
+	}
+	for _, invalid := range []string{
+		`null`, `[]`, `{"Deny":[]}`, `{"ask":null}`, `{"deny":[1]}`, `{"allow":["unknown"]}`,
+		`{"ask":["read()"]}`, `{"deny":["shell"],"deny":[]}`, `{"allow":["mcp(server/)"]}`,
+	} {
+		config(invalid)
+		if _, err := LoadSnapshot(dir); err == nil || managedInputs(t, dir).Inspect("", "").State != "invalid" {
+			t.Fatalf("accepted invalid permissions %s", invalid)
+		}
+	}
+	config(`{"deny":["shell"],"ask":["read(private-sentinel)"],"allow":["write(public.txt)"]}`)
+	first, err := LoadSnapshot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	original := first.PermissionRules.Summary()
+	in := managedInputs(t, dir)
+	view := in.InspectMCP()
+	raw, _ := json.Marshal(view)
+	if !original.Restricted || original.DeniedTools != "" || view.PermissionRules != original ||
+		bytes.Contains(raw, []byte("private-sentinel")) || bytes.Contains(raw, []byte("public.txt")) {
+		t.Fatalf("unsafe or inconsistent permission projection: %s", raw)
+	}
+	for _, fields := range []Fields{{}, {"deny": nil}, {"deny": []string{"unknown"}}, {"allow": "shell"}, {"other": []string{}}} {
+		if _, err := in.Apply([]Operation{{Op: "set_permissions", Fields: fields}}); !errors.Is(err, ErrInvalid) {
+			t.Fatalf("accepted invalid edit %v: %v", fields, err)
+		}
+		if got := managedInputs(t, dir); !bytes.Equal(got.config, in.config) {
+			t.Fatal("invalid edit changed the saved policy")
+		}
+	}
+	saved, err := in.Apply([]Operation{{Op: "set_permissions", Fields: Fields{"ask": []string{}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	next, err := LoadSnapshot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := next.PermissionRules.Summary()
+	if got.DeniedTools != "shell" || !got.Restricted || got == original || first.PermissionRules.Summary() != original ||
+		got != saved.Inspect("", "").PermissionRules || !bytes.Contains(saved.config, []byte("write(public.txt)")) ||
+		bytes.Contains(saved.config, []byte("private-sentinel")) {
+		t.Fatalf("sparse edit did not preserve the other lists or previous snapshot: %+v", got)
+	}
+}
+
+func TestMCPCommandChangeRequiresFreshArgumentsAndEnvironment(t *testing.T) {
+	dir := managedHome(t)
+	managedFile(t, dir, Filename, mcpConfigBase+`{"servers":{"demo":{"command":"old-server","args":["--token","arg-sentinel"],"env":{"TOKEN":"env-sentinel","PRIVATE":"{file:private-sentinel}"}}}}}`)
+	in := managedInputs(t, dir)
+	put := func(fields Fields) Operation {
+		return Operation{Op: "put_mcp_server", ServerID: "demo", Fields: fields}
+	}
+	for _, patch := range []Fields{
+		{"command": "new-server"},
+		{"command": "new-server", "args": []string{}},
+		{"command": "new-server", "env": Fields{}},
+	} {
+		if _, err := in.Apply([]Operation{{Op: "set_mcp", Fields: Fields{"enabled": false}}, put(patch)}); !errors.Is(err, ErrInvalid) ||
+			!bytes.Equal(managedInputs(t, dir).config, in.config) {
+			t.Fatalf("implicit transfer or partial publication: %v", err)
+		}
+	}
+	same, err := in.Apply([]Operation{put(Fields{"command": "old-server", "enabled": false})})
+	if err != nil || !bytes.Contains(same.config, []byte("arg-sentinel")) || !bytes.Contains(same.config, []byte("env-sentinel")) {
+		t.Fatal("unchanged program lost hidden fields", err)
+	}
+	replaced, err := same.Apply([]Operation{put(Fields{"command": "new-server", "args": []string{"fresh-arg"}, "env": Fields{"NEW": "{env:FRESH_TOKEN}"}})})
+	if err != nil || bytes.Contains(replaced.config, []byte("sentinel")) || !bytes.Contains(replaced.config, []byte("fresh-arg")) ||
+		!bytes.Contains(replaced.config, []byte("FRESH_TOKEN")) {
+		t.Fatal("replacement inherited old arguments or environment", err)
+	}
+	cleared, err := replaced.Apply([]Operation{put(Fields{"command": "third-server", "args": []string{}, "env": Fields{}})})
+	if err != nil || bytes.Contains(cleared.config, []byte("fresh-arg")) || bytes.Contains(cleared.config, []byte("FRESH_TOKEN")) {
+		t.Fatal("explicit clear failed", err)
+	}
+}
+
 func TestTargetedEditsBindFinalCandidateAndPreserveSecrets(t *testing.T) {
 	dir := managedHome(t)
 	managedFile(t, dir, Filename, "base untouched")

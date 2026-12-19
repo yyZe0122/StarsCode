@@ -2,10 +2,13 @@
 package providerconfig
 
 import (
+	"encoding/json"
+	"path"
 	"slices"
 	"strings"
 
 	"github.com/yyZe0122/starscode/v2/internal/modelcatalog"
+	"github.com/yyZe0122/starscode/v2/internal/tools"
 )
 
 const (
@@ -30,7 +33,37 @@ type File struct {
 	// Chat configures optional features of the local loop.
 	Chat *ChatConfig `json:"chat,omitempty"`
 	// MCP configures stdio and/or remote MCP servers (optional).
-	MCP *MCPConfig `json:"mcp,omitempty"`
+	MCP               *MCPConfig       `json:"mcp,omitempty"`
+	Permissions       permissionConfig `json:"permissions,omitzero"`
+	parsedPermissions *tools.ParsedPermissionRules
+}
+
+type permissionConfig tools.PermissionRules
+
+// Never treat null lists, spelling variants or misspelled restrictions as empty.
+func (p *permissionConfig) UnmarshalJSON(data []byte) error {
+	var fields Fields
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return atField(err, "permissions")
+	}
+	lists := map[string]*[]string{"deny": &p.Deny, "ask": &p.Ask, "allow": &p.Allow}
+	for key, value := range fields {
+		list := stringList(value)
+		if lists[key] == nil || list == nil {
+			return atField(ErrInvalid, "permissions", key)
+		}
+		*lists[key] = list
+	}
+	return nil
+}
+
+func (f *File) parsePermissions() error {
+	rules, err := tools.ParsePermissionRules(tools.PermissionRules(f.Permissions))
+	if err != nil {
+		return atField(err, "permissions")
+	}
+	f.parsedPermissions = rules
+	return nil
 }
 
 type taskRoles []string
@@ -79,6 +112,11 @@ const (
 
 // MCPServer is one MCP server: stdio process and/or remote URL.
 type MCPServer struct {
+	InitializationTimeoutMS int      `json:"initialization_timeout_ms,omitempty"`
+	CredentialError         error    `json:"-"`
+	Enabled                 *bool    `json:"enabled,omitempty"`
+	AllowTools              []string `json:"allow_tools,omitempty"`
+	DenyTools               []string `json:"deny_tools,omitempty"`
 	// Type is stdio | http | sse | remote. Empty infers from command/url.
 	Type string `json:"type,omitempty"`
 	// Command/Args/Env are for stdio transport.
@@ -89,6 +127,54 @@ type MCPServer struct {
 	// Never expose resolved headers in user-facing status.
 	URL     string            `json:"url,omitempty"`
 	Headers map[string]string `json:"headers,omitempty"`
+}
+
+func (s MCPServer) IsEnabled() bool { return s.Enabled == nil || *s.Enabled }
+
+// Validate even dormant rules. A null or misspelled allowlist must never
+// silently become unrestricted when the server is enabled later.
+func (c *MCPConfig) UnmarshalJSON(data []byte) error {
+	var fields Fields
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return err
+	}
+	for key, value := range fields {
+		switch key {
+		case "enabled":
+			if _, ok := value.(bool); !ok {
+				return atField(ErrInvalid, "mcp", key)
+			}
+		case "servers":
+			servers, ok := value.(Fields)
+			if !ok {
+				return atField(ErrInvalid, "mcp", key)
+			}
+			for id, entry := range servers {
+				server, ok := entry.(Fields)
+				if !ok || !ValidMCPServerName(id) {
+					return atField(ErrInvalid, "mcp", key, id)
+				}
+				if err := validateMCPFields(server, false); err != nil {
+					return atField(err, "mcp", key, id)
+				}
+			}
+		default:
+			return atField(ErrInvalid, "mcp", key)
+		}
+	}
+	type config MCPConfig
+	return json.Unmarshal(data, (*config)(c))
+}
+
+func (s MCPServer) AllowsTool(name string) bool {
+	if !s.IsEnabled() {
+		return false
+	}
+	matches := func(pattern string) bool {
+		ok, _ := path.Match(pattern, name)
+		return ok
+	}
+	return !slices.ContainsFunc(s.DenyTools, matches) && (len(s.AllowTools) == 0 || slices.ContainsFunc(s.AllowTools, matches))
 }
 
 func (p Provider) IsEnabled() bool            { return p.Enabled == nil || *p.Enabled }

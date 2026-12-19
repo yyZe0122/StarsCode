@@ -15,7 +15,7 @@ import (
 	"golang.org/x/net/http/httpguts"
 )
 
-const maxModelPageBytes = 512 << 10
+const maxModelPageBytes = 1 << 20
 
 // ModelListError contains only a fixed code. Never wrap transport, header,
 // decoding or context cause errors, which can include private request data.

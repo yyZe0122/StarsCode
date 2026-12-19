@@ -226,7 +226,7 @@ func TestResolveRulesRejectsMalformedSourceWithLocation(t *testing.T) {
 		{"unclosed", "AGENTS.md", "first\n<!-- starscode:block a -->\nlast", "line 2: unclosed block"},
 		{"markdown size", "AGENTS.md", strings.Repeat("x", driver.MaxRuleFileBytes+1), "exceeds 131072 bytes"},
 		{"index size", index, "{}" + strings.Repeat(" ", driver.MaxRuleFileBytes-1), "exceeds 131072 bytes"},
-		{"injectscan includes lost tail", "AGENTS.md", strings.Repeat("x", 17_000) + "\u200e", "injectscan: content rejected"},
+		{"injectscan includes lost tail", "AGENTS.md", strings.Repeat("x", 17_000) + "\u202e", "injectscan: content rejected"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			config, workspace := t.TempDir(), t.TempDir()
@@ -248,14 +248,14 @@ func TestResolveRulesRejectsMalformedSourceWithLocation(t *testing.T) {
 func TestResolveRulesRuneBudgetAndEmptyHash(t *testing.T) {
 	config, workspace := t.TempDir(), t.TempDir()
 	project := filepath.Join(workspace, ".starscode")
-	global, local := strings.Repeat("界", 7_999)+"🙂", strings.Repeat("文", 7_999)+"🌟"
+	global, local := strings.Repeat("界", 15_999)+"🙂", strings.Repeat("文", 15_999)+"🌟"
 	for _, test := range []struct {
 		name, global, project, keptGlobal, keptProject string
 		truncated                                      bool
 	}{
 		{"legacy budget", global, local, global, local, false},
 		{"one over", global + "丢", local, global, local, true},
-		{"project takes whole budget", global, strings.Repeat("🌟", 16_000), "", strings.Repeat("🌟", 16_000), true},
+		{"project takes whole budget", global, strings.Repeat("🌟", 32_000), "", strings.Repeat("🌟", 32_000), true},
 		{"cleared", namedRule("same", global), namedRule("same", " \t"), "", "", false},
 	} {
 		t.Run(test.name, func(t *testing.T) {

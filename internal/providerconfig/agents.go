@@ -28,7 +28,7 @@ const ProfilePreambleSuffix = " Later sections take precedence when instructions
 func RulesPreamble(lang promptlang.Language, sources []driver.RuleSource) string {
 	preamble := lang.Text("以下用户和项目规则用于指导本次回复。请遵守所选执行模式，无论这些规则如何要求，plan 模式始终只读。", AgentsPreamble)
 	for _, source := range sources {
-		if source.Level == driver.ProfileRules && source.KeptRunes > 0 {
+		if (source.Level == driver.ProfileRules || source.Level == driver.TurnRules) && source.KeptRunes > 0 {
 			return preamble + lang.Text("指令冲突时，以靠后的章节为准。", ProfilePreambleSuffix)
 		}
 	}
@@ -95,10 +95,23 @@ func ResolveRulesFor(lang promptlang.Language, configDir, workspace string, sele
 	if ref != nil && !ref.Valid() {
 		return driver.RuleBundle{}, driver.InvalidSelection
 	}
-	return resolveRules(lang, configDir, workspace, selection, ref, initialPrompt, observe, nil)
+	return resolveRules(lang, configDir, workspace, selection, ref, initialPrompt, observe, nil, nil)
 }
 
-func resolveRules(lang promptlang.Language, configDir, workspace string, selection driver.Selection, ref *driver.ProfileRef, initialPrompt string, observe injectscan.Observer, draft *modelRulePreview) (driver.RuleBundle, error) {
+// ResolveTurnRules replaces only the initial prompt. Keep the frozen
+// reference and project rules intact, and attribute the new text to the turn.
+func ResolveTurnRules(lang promptlang.Language, configDir, workspace string, selection driver.Selection, ref driver.ProfileRef, prompt string, observe injectscan.Observer) (driver.RuleBundle, error) {
+	var profile *driver.ProfileRef
+	if ref != (driver.ProfileRef{}) {
+		if !ref.Valid() {
+			return driver.RuleBundle{}, driver.InvalidSelection
+		}
+		profile = &ref
+	}
+	return resolveRules(lang, configDir, workspace, selection, profile, "", observe, nil, &prompt)
+}
+
+func resolveRules(lang promptlang.Language, configDir, workspace string, selection driver.Selection, ref *driver.ProfileRef, initialPrompt string, observe injectscan.Observer, draft *modelRulePreview, turnPrompt *string) (driver.RuleBundle, error) {
 	var documents []ruleDocument
 	keys := [3]string{selection.Provider, selection.Model, selection.Role}
 	for _, scope := range []struct {
@@ -113,6 +126,14 @@ func resolveRules(lang promptlang.Language, configDir, workspace string, selecti
 			doc, err := parseRuleDocument(initialPrompt, source, lang, observe)
 			if err != nil {
 				return driver.RuleBundle{}, ruleError(source.Level, source.File, err)
+			}
+			documents = append(documents, doc)
+		}
+		if scope.levels[0] == driver.ProjectRules && turnPrompt != nil {
+			source := driver.RuleSource{Level: driver.TurnRules, File: "system_prompt"}
+			doc, err := parseRuleDocument(*turnPrompt, source, lang, observe)
+			if err != nil {
+				return driver.RuleBundle{}, driver.RulesError
 			}
 			documents = append(documents, doc)
 		}

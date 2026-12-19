@@ -74,7 +74,7 @@ func TestSnapshotFillsContextWindowFromCatalog(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if resolved.MaxTokens <= 0 || resolved.MaxTokens > 16384 || resolved.MaxTokens >= resolved.ContextWindow {
+	if resolved.MaxTokens <= 0 || resolved.MaxTokens > 32768 || resolved.MaxTokens >= resolved.ContextWindow {
 		t.Fatalf("maxTokens must leave a bounded output reserve, got %d", resolved.MaxTokens)
 	}
 	if resolved.ContextWindow < 100_000 {

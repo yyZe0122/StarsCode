@@ -54,14 +54,63 @@ type Diagnostic struct {
 }
 
 type Inspection struct {
-	Failure    *providerapi.Failure `json:"failure,omitempty"`
-	State      string               `json:"state"`
-	Main       string               `json:"main"`
-	Models     map[string]string    `json:"models,omitempty"`
-	Roles      taskRoles            `json:"roles,omitzero"`
-	Provider   *ProviderView        `json:"provider,omitempty"`
-	Model      *Model               `json:"model,omitempty"`
-	Diagnostic *Diagnostic          `json:"diagnostic,omitempty"`
+	Failure         *providerapi.Failure         `json:"failure,omitempty"`
+	State           string                       `json:"state"`
+	Main            string                       `json:"main"`
+	Models          map[string]string            `json:"models,omitempty"`
+	Roles           taskRoles                    `json:"roles,omitzero"`
+	MCP             *MCPView                     `json:"mcp,omitempty"`
+	PermissionRules driver.PermissionRuleSummary `json:"permission_rules,omitzero"`
+	Provider        *ProviderView                `json:"provider,omitempty"`
+	Model           *Model                       `json:"model,omitempty"`
+	Diagnostic      *Diagnostic                  `json:"diagnostic,omitempty"`
+}
+
+type MCPView struct {
+	Enabled bool                     `json:"enabled"`
+	Servers map[string]MCPServerView `json:"servers"`
+}
+
+// Process arguments can contain tokens too. They are retained unless the
+// operator supplies a new array. Never project the saved arguments.
+type MCPServerView struct {
+	Enabled     bool                      `json:"enabled"`
+	Type        string                    `json:"type"`
+	AllowTools  []string                  `json:"allow_tools,omitempty"`
+	DenyTools   []string                  `json:"deny_tools,omitempty"`
+	Command     string                    `json:"command,omitempty"`
+	ArgsSet     bool                      `json:"args_set"`
+	Env         map[string]CredentialView `json:"env,omitempty"`
+	URL         string                    `json:"url,omitempty"`
+	URLRedacted bool                      `json:"url_redacted"`
+	Headers     map[string]CredentialView `json:"headers,omitempty"`
+}
+
+func mcpView(config *MCPConfig, env map[string]string) *MCPView {
+	view := &MCPView{Enabled: true, Servers: make(map[string]MCPServerView)}
+	if config == nil {
+		return view
+	}
+	credentials := func(entries map[string]string) map[string]CredentialView {
+		out := make(map[string]CredentialView, len(entries))
+		for name, ref := range entries {
+			out[name] = credentialView(ref, env)
+		}
+		return out
+	}
+	view.Enabled = config.IsEnabled()
+	for id, s := range config.Servers {
+		kind, _ := s.ResolvedType()
+		v := MCPServerView{Type: kind, Enabled: s.IsEnabled(), AllowTools: s.AllowTools, DenyTools: s.DenyTools}
+		if kind == MCPTypeStdio {
+			v.Command, v.ArgsSet, v.Env = s.Command, len(s.Args) != 0, credentials(s.Env)
+		} else {
+			v.URL, v.URLRedacted = displayURL(strings.TrimSpace(s.URL))
+			v.Headers = credentials(s.Headers)
+		}
+		view.Servers[id] = v
+	}
+	return view
 }
 
 func displayURL(raw string) (string, bool) {
@@ -97,14 +146,18 @@ func (in Inputs) missingReference(ref string, value CredentialView) bool {
 }
 
 func (in Inputs) Inspect(id, key string) Inspection {
-	return in.inspect(id, key, false)
+	return in.inspect(id, key, false, false)
 }
 
 func (in Inputs) InspectRoles() Inspection {
-	return in.inspect("", "", true)
+	return in.inspect("", "", true, false)
 }
 
-func (in Inputs) inspect(id, key string, roles bool) (result Inspection) {
+func (in Inputs) InspectMCP() Inspection {
+	return in.inspect("", "", false, true)
+}
+
+func (in Inputs) inspect(id, key string, roles, mcp bool) (result Inspection) {
 	defer func() {
 		if d := result.Diagnostic; d != nil {
 			result.Failure = configProblem(d.File, d.Code, d.Offset)
@@ -148,13 +201,21 @@ func (in Inputs) inspect(id, key string, roles bool) (result Inspection) {
 	} else if envErr != nil {
 		view.State = "invalid"
 		view.Diagnostic = &Diagnostic{File: EnvFilename, Code: "invalid_env"}
+	} else if mcp {
+		view.MCP = mcpView(f.MCP, env)
 	} else if roles {
+		if f.MCP != nil {
+			f.MCP = f.MCP.active()
+		}
 		values := configValues{dir: in.dir, env: env}
 		if len(f.Roles) != 0 && slices.ContainsFunc(f.Roles, values.profileCredentials(f).contains) {
 			return Inspection{State: "invalid", Diagnostic: &Diagnostic{File: in.Active, Code: "invalid_fields", Offset: fieldPosition(in.config, "roles")}}
 		}
 		view.Roles = append(taskRoles{}, f.Roles...)
 		slices.Sort(view.Roles)
+	}
+	if view.State == "editable" {
+		view.PermissionRules = f.parsedPermissions.Summary()
 	}
 	view.Main, view.Models = f.Model, f.Models
 	p, ok := f.Provider[id]
@@ -204,13 +265,14 @@ func (in Inputs) inspect(id, key string, roles bool) (result Inspection) {
 // CatalogData contains only identifiers, display names and static admission
 // inputs. It can be derived without loading an Engine or opening secret files.
 type CatalogData struct {
-	Main         string
-	Bindings     map[string]string
-	Instances    []CatalogInstance
-	Permissions  driver.Permission
-	Depth, Nodes int
-	LimitedSteps bool
-	Web          bool
+	Main            string
+	Bindings        map[string]string
+	Instances       []CatalogInstance
+	Permissions     driver.Permission
+	PermissionRules driver.PermissionRuleSummary
+	Depth, Nodes    int
+	LimitedSteps    bool
+	Web             bool
 }
 
 type CatalogInstance struct {
@@ -265,7 +327,8 @@ func catalogData(f File) CatalogData {
 	}
 	depth, nodes := chat.TaskLimits()
 	data := CatalogData{Main: f.Model, Bindings: f.Models, Permissions: EffectPermissions(chat, mcp),
-		Depth: depth, Nodes: nodes, LimitedSteps: chat.MaxIterations > 0, Web: chat.WebEnabled()}
+		PermissionRules: f.parsedPermissions.Summary(),
+		Depth:           depth, Nodes: nodes, LimitedSteps: chat.MaxIterations > 0, Web: chat.WebEnabled()}
 	for id, p := range f.Provider {
 		inst := CatalogInstance{DisplayName: p.displayName(id), Enabled: p.IsEnabled(), UsageAccess: p.IsUsageAccessEnabled(), ID: id, Driver: p.Driver, Profile: p.ACPProfile, Manual: len(p.Models) == 0, Models: map[string]string{}}
 		inst.Efforts = make(map[string][]string, len(p.SupportedEfforts))

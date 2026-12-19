@@ -272,6 +272,6 @@ func ParseRetryAfter(value string) time.Duration {
 // and the entire request. Callers can impose shorter operation deadlines.
 func NewClient() *http.Client {
 	transport := NewTransport()
-	transport.ResponseHeaderTimeout = 60 * time.Second
-	return &http.Client{Transport: transport, Timeout: 10 * time.Minute}
+	transport.ResponseHeaderTimeout = 180 * time.Second
+	return &http.Client{Transport: transport, Timeout: 20 * time.Minute}
 }

@@ -1,6 +1,7 @@
 package providerconfig
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -9,23 +10,25 @@ import (
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/modelcatalog"
+	"github.com/yyZe0122/starscode/v2/internal/tools"
 	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
 // Snapshot is immutable for the Engine lifetime, including resolved secret values.
 type Snapshot struct {
-	path           string
-	file           File
-	catalog        modelcatalog.Catalog
-	providerErrors map[string]error
-	resolutions    map[string]modelResolution
-	credentials    credentialValues
-	references     map[string]resolvedReference
-	Chat           ChatConfig `json:"-"`
-	MCP            MCPConfig  `json:"-"`
-	Main           string
-	Roles          map[string]string
-	Models         []ModelRef
+	path            string
+	file            File
+	catalog         modelcatalog.Catalog
+	providerErrors  map[string]error
+	resolutions     map[string]modelResolution
+	credentials     credentialValues
+	references      map[string]resolvedReference
+	Chat            ChatConfig                   `json:"-"`
+	MCP             MCPConfig                    `json:"-"`
+	PermissionRules *tools.ParsedPermissionRules `json:"-"`
+	Main            string
+	Roles           map[string]string
+	Models          []ModelRef
 }
 
 type modelResolution struct {
@@ -68,11 +71,23 @@ func loadSnapshot(path string, env map[string]string) (*Snapshot, error) {
 }
 
 func (source Inputs) buildSnapshot(path string, file File, env map[string]string, forSelection bool) (*Snapshot, error) {
+	if err := file.parsePermissions(); err != nil {
+		return nil, err
+	}
 	if err := validateModelRoles(file); err != nil {
 		return nil, err
 	}
+	// Credential matching runs before service initialization and can itself
+	// open referenced files. Give both stages only the enabled declarations.
+	if file.MCP != nil {
+		file.MCP = file.MCP.active()
+		if err := file.MCP.validate(); err != nil {
+			return nil, err
+		}
+	}
 	var err error
 	snapshot := &Snapshot{path: path, file: file, providerErrors: make(map[string]error), Main: strings.TrimSpace(file.Model), Roles: make(map[string]string)}
+	snapshot.PermissionRules = file.parsedPermissions
 	if snapshot.Main == "" {
 		return nil, atField(errors.New("provider config model is required"), "model")
 	}
@@ -82,9 +97,6 @@ func (source Inputs) buildSnapshot(path string, file File, env map[string]string
 			roleKeys[strings.TrimSpace(role)] = role
 			snapshot.Roles[strings.TrimSpace(role)] = ref
 		}
-	}
-	if ref := snapshot.Roles[RoleImage]; ref != "" && !file.validImageTarget(ref) {
-		return nil, atField(errors.New("models.image requires a Native Responses model with imageOutput enabled"), "models", roleKeys[RoleImage])
 	}
 	base := filepath.Dir(path)
 	snapshot.references = make(map[string]resolvedReference)
@@ -126,21 +138,16 @@ func (source Inputs) buildSnapshot(path string, file File, env map[string]string
 	}
 	if file.MCP != nil {
 		snapshot.MCP = *file.MCP
-	}
-	if err = snapshot.MCP.validate(); err != nil {
-		return nil, err
-	}
-	if snapshot.MCP.IsEnabled() {
 		for name, server := range snapshot.MCP.Servers {
-			server.Env, err = values.resolveMap(server.Env)
+			resolved, err := server.resolveCredentials(name, values)
 			if err != nil {
-				return nil, atField(fmt.Errorf("mcp %s env: %w", name, err), "mcp", "servers", name, "env")
+				// Retain the service and its access filters, never its unresolved
+				// transport fields. Only a call to this server reports the error.
+				server.Env, server.Headers = nil, nil
+				server.CredentialError = err
+				resolved = server
 			}
-			server.Headers, err = values.resolveMap(server.Headers)
-			if err != nil {
-				return nil, atField(fmt.Errorf("mcp %s headers: %w", name, err), "mcp", "servers", name, "headers")
-			}
-			snapshot.MCP.Servers[name] = server
+			snapshot.MCP.Servers[name] = resolved
 		}
 	}
 	snapshot.catalog = modelcatalog.LoadWithObserver(base, source.observeCatalog)
@@ -163,7 +170,7 @@ func (source Inputs) buildSnapshot(path string, file File, env map[string]string
 			snapshot.Models[i].Unavailable = resolveErr.Error()
 		}
 	}
-	if err := snapshot.resolutions[snapshot.Main].err; err != nil && !(forSelection && (isMissingCredential(err) || errors.Is(err, ErrInstanceDisabled))) {
+	if err := snapshot.resolutions[snapshot.Main].err; err != nil && !forSelection {
 		return nil, fieldFallback(fmt.Errorf("main model: %w", err), "model")
 	}
 	for _, role := range []struct {
@@ -171,28 +178,102 @@ func (source Inputs) buildSnapshot(path string, file File, env map[string]string
 		enabled bool
 	}{
 		{RoleSubagent, snapshot.Chat.TaskEnabled()},
-		{RoleCompact, snapshot.Chat.CompactionEnabled()},
-		{RoleImage, true},
 		{RoleWeb, snapshot.Chat.TaskEnabled() && snapshot.Chat.WebEnabled()},
 	} {
 		if ref := snapshot.Roles[role.name]; role.enabled && ref != "" {
 			if err := snapshot.resolutions[ref].err; err != nil {
-				// Bound sessions use their own recipients. An unavailable
-				// image slot cannot silently fall back to the chat model.
-				if forSelection && errors.Is(err, ErrInstanceDisabled) {
-					continue
-				}
-				if forSelection && (role.name == RoleCompact || role.name == RoleImage) && isMissingCredential(err) {
+				if forSelection {
 					continue
 				}
 				return nil, fieldFallback(fmt.Errorf("models.%s: %w", role.name, err), "models", roleKeys[role.name])
 			}
-			if role.name == RoleCompact && snapshot.resolutions[ref].model == nil {
-				return nil, atField(errors.New("models.compact requires a Native model"), "models", roleKeys[RoleCompact])
-			}
 		}
 	}
 	return snapshot, nil
+}
+
+func (c MCPConfig) active() *MCPConfig {
+	active := &MCPConfig{Enabled: c.Enabled, Servers: make(map[string]MCPServer)}
+	if c.IsEnabled() {
+		for name, server := range c.Servers {
+			if server.IsEnabled() {
+				active.Servers[name] = server
+			}
+		}
+	}
+	return active
+}
+
+func (s MCPServer) resolveCredentials(name string, values configValues) (MCPServer, error) {
+	var err error
+	s.Env, err = values.resolveMap(s.Env)
+	if err != nil {
+		return MCPServer{}, atField(fmt.Errorf("mcp %s env: %w", name, err), "mcp", "servers", name, "env")
+	}
+	s.Headers, err = values.resolveMap(s.Headers)
+	if err != nil {
+		return MCPServer{}, atField(fmt.Errorf("mcp %s headers: %w", name, err), "mcp", "servers", name, "headers")
+	}
+	return s, nil
+}
+
+// MCPProbeTarget resolves only the selected saved declaration. It neither
+// constructs a runtime snapshot nor depends on unrelated credentials.
+func (in Inputs) MCPProbeTarget(id string) (MCPServer, string, error) {
+	doc, _, err := decodeObject(in.config)
+	if err != nil {
+		return MCPServer{}, "", ErrInvalid
+	}
+	f, err := in.checkedFile(doc, nil)
+	if err != nil || f.MCP == nil {
+		return MCPServer{}, "", ErrInvalid
+	}
+	server, ok := f.MCP.Servers[id]
+	if !ok {
+		return MCPServer{}, "", ErrInvalid
+	}
+	if !f.MCP.IsEnabled() || !server.IsEnabled() {
+		return MCPServer{}, f.Model, ErrInstanceDisabled
+	}
+	env, err := parseEnv(bytes.NewReader(in.env), EnvFilename)
+	if err != nil {
+		return MCPServer{}, "", ErrInvalid
+	}
+	server, err = server.resolveCredentials(id, configValues{dir: in.dir, env: env})
+	if err != nil {
+		return MCPServer{}, f.Model, ErrCredential
+	}
+	return server, f.Model, nil
+}
+
+func (s MCPServer) ContainsCredential(text string) bool {
+	return s.CredentialMatcher()(text)
+}
+
+// CredentialMatcher captures only this resolved server. A probe must never
+// load unrelated references to check the untrusted directory it receives.
+func (s MCPServer) CredentialMatcher() func(string) bool {
+	known := make(credentialValues)
+	if !s.IsEnabled() {
+		return known.contains
+	}
+	for name, value := range s.Headers {
+		known.header(name, "", value)
+	}
+	for name, value := range s.Env {
+		// A launch variable can carry a secret under an arbitrary name.
+		// Keep ordinary settings like DEBUG=1 out of substring matching.
+		if !ordinarySetting(strings.ToLower(name)) {
+			known.mcpEnv(name, "", value)
+			known.add(value)
+		}
+	}
+	known.mcpTransport(s)
+	return known.contains
+}
+
+func (s *Snapshot) CredentialsMissing(ref string) bool {
+	return isMissingCredential(s.resolutions[ref].err)
 }
 
 func (s *Snapshot) MainCredentialsMissing() bool {
@@ -329,10 +410,9 @@ func (s *Snapshot) resolve(ref string) (*Resolved, error) {
 	if configured.Driver != "" {
 		return nil, providerFieldError(provider, "driver", "official instance cannot be selected by Native")
 	}
-	modelConfig, exists := lookupModel(configured.Models, provider, model)
-	if !exists {
-		return nil, fmt.Errorf("%w: %w", driver.UnknownModel, errModelNotInCatalog(provider, model, configured.Models))
-	}
+	// Explicit Native selections may name a new wire model before it is
+	// catalogued. Automatic discovery and frozen bindings remain separate.
+	modelConfig, _ := lookupModel(configured.Models, provider, model)
 	// A missing credential must not mask invalid protocol or model settings.
 	resolved, err := resolveProvider(s.path, provider, model, configured, modelConfig, s.catalog)
 	if err != nil {

@@ -12,11 +12,11 @@ import (
 
 const (
 	defaultMaxIterations   = 0
-	DefaultMaxDuration     = 30 * time.Minute
-	DefaultRepeatLimit     = 3
-	DefaultTaskDepth       = 1
+	DefaultMaxDuration     = 60 * time.Minute
+	DefaultRepeatLimit     = 5
+	DefaultTaskDepth       = 2
 	DefaultTaskTreeNodes   = 128
-	DefaultTaskConcurrency = 2
+	DefaultTaskConcurrency = 4
 	MaxTaskDepth           = 8
 	MaxTaskTreeNodes       = 256
 	MaxTaskConcurrency     = 16

@@ -92,7 +92,7 @@ func TestRuleLanguageMarkerScopeAndScan(t *testing.T) {
 	}
 	for _, tc := range []struct{ tail, reason string }{
 		{"<!-- starscode:end -->", "line 2:"},
-		{strings.Repeat("x", driver.MaxRuleRunes) + "\u200e", "content rejected"},
+		{strings.Repeat("x", driver.MaxRuleRunes) + "\u202e", "content rejected"},
 		{strings.Repeat("x", driver.MaxRuleFileBytes-len(head)), "expanded rules exceed"},
 	} {
 		writeRuleFixture(t, config, AgentsFilename, head+tc.tail)

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"net/url"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
@@ -14,10 +15,11 @@ func (in Inputs) ProfileCredentialMatcher() (func(string) bool, error) {
 	if in.Active == "" {
 		return credentialValues(nil).contains, nil
 	}
-	if _, pos, err := decodeObject(in.config); err != nil {
+	doc, pos, err := decodeObject(in.config)
+	if err != nil {
 		return nil, providerapi.WithFailure(ErrInvalid, in.parseProblem(err, pos))
 	}
-	file, err := decodeConfig(in.Active, in.config)
+	file, err := decodeConfigFields(in.Active, in.config, doc)
 	if err != nil {
 		return nil, providerapi.WithFailure(ErrInvalid, in.invalidFields(err))
 	}
@@ -70,14 +72,54 @@ func (values configValues) collectCredentials(file File, forProfile bool) creden
 	}
 	if file.MCP != nil && file.MCP.IsEnabled() {
 		for _, server := range file.MCP.Servers {
+			if !server.IsEnabled() {
+				continue
+			}
 			collectMap(server.Env, forProfile, known.mcpEnv)
 			collectMap(server.Headers, forProfile, known.header)
-			if kind, err := server.ResolvedType(); err == nil && kind != MCPTypeStdio {
-				known.mcpPassword(server.URL)
-			}
+			known.mcpTransport(server)
 		}
 	}
 	return known
+}
+
+// Arguments have no credential metadata. Match positional values and the
+// value after a flag's first '=' from six runes up. For 3–5 runes require a
+// credential-bearing flag (e.g. --token=val). Never match standalone flags,
+// one- or two-rune settings, booleans or common transport names.
+func (c credentialValues) mcpTransport(server MCPServer) {
+	kind, err := server.ResolvedType()
+	if err != nil {
+		return
+	}
+	if kind != MCPTypeStdio {
+		c.mcpPassword(server.URL)
+		_, query, _ := strings.Cut(server.URL, "?")
+		c.endpointQuery(query)
+		return
+	}
+	var flag string
+	for _, arg := range server.Args {
+		value := strings.TrimSpace(arg)
+		if strings.HasPrefix(value, "-") {
+			var inline bool
+			flag, value, inline = strings.Cut(strings.TrimLeft(value, "-"), "=")
+			if !inline {
+				continue
+			}
+			value = strings.TrimSpace(value)
+		}
+		switch strings.ToLower(value) {
+		case "true", "false", "null", "stdio", "http", "sse", "remote":
+		default:
+			if n := utf8.RuneCountInString(value); n >= 6 {
+				c.add(value)
+			} else if n >= 3 && flag != "" {
+				c.mcpEnv(strings.ReplaceAll(flag, "-", "_"), "", value)
+			}
+		}
+		flag = ""
+	}
 }
 
 // Match the pasted spelling as well as the decoded password.

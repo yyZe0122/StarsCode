@@ -14,8 +14,8 @@ import (
 )
 
 const (
-	maxModelPages   = 8
-	maxModelIDs     = 512
+	maxModelPages   = 16
+	maxModelIDs     = 1024
 	maxModelIDBytes = 256
 )
 

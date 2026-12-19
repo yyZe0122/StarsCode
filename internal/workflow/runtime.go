@@ -34,7 +34,8 @@ type NodeState struct {
 	ReviewSeq       int64    `json:"review_seq,omitempty"`
 	CancelRequested bool     `json:"cancel_requested,omitempty"`
 
-	next AttemptOverride
+	next        AttemptOverride
+	feedbackSeq int64 // private human review bound by the chosen rework edge
 }
 
 // Runtime is one read-only projection. Transitions return candidates for the
@@ -57,7 +58,7 @@ type Runtime struct {
 
 	star             string
 	required         map[string]bool
-	runs             map[string]bool
+	runs             map[string]int64 // run ID -> supervisor start sequence
 	progress         bool
 	maxTotalAttempts int
 	maxRetries       map[string]int
@@ -74,7 +75,7 @@ func NewRuntime(treeID string, g ExecutionGraph) (*Runtime, error) {
 		return nil, err
 	}
 	r := &Runtime{
-		TreeID: treeID, Graph: g, star: g.StarID(), runs: make(map[string]bool),
+		TreeID: treeID, Graph: g, star: g.StarID(), runs: make(map[string]int64),
 		Nodes: make(map[string]NodeState), Reworks: make(map[string]int),
 		maxTotalAttempts: g.Limits.MaxTotalAttempts, maxRetries: make(map[string]int), maxReworks: make(map[string]int),
 	}
@@ -129,13 +130,16 @@ func (r *Runtime) NextAttempt(nodeID string) (Attempt, error) {
 	return Attempt{NodeID: nodeID, AttemptNo: r.Nodes[nodeID].AttemptNo + 1, Inputs: inputs}, nil
 }
 
+// A gate can inspect a producer from an earlier supervisor run.
+func (r *Runtime) RunStartSeq(runID string) int64 { return r.runs[runID] }
+
 func (r Runtime) Start(seq int64, runID string, a Attempt) (*Runtime, error) {
 	want, err := r.NextAttempt(r.star)
-	if err != nil || runID == "" || r.runs[runID] || a.NodeID != r.star || a.AttemptNo != want.AttemptNo || len(a.Inputs) != 0 {
+	if err != nil || runID == "" || r.runs[runID] != 0 || a.NodeID != r.star || a.AttemptNo != want.AttemptNo || len(a.Inputs) != 0 {
 		return nil, invalid("run", "invalid supervision start")
 	}
 	r.runs = maps.Clone(r.runs)
-	r.runs[runID] = true
+	r.runs[runID] = seq
 	r.Root = driver.ParentRef{TreeID: r.TreeID, RunID: runID, TaskID: r.TreeID, Seq: seq}
 	r.TotalAttempts++
 	r.progress = false
@@ -176,6 +180,10 @@ func (r *Runtime) NodeForTask(taskID string) (string, bool) {
 	return "", false
 }
 
+// NextFeedbackSeq identifies an optional private body. Only a confirmed
+// admission replaces this node's state and consumes it, including on replay.
+func (r *Runtime) NextFeedbackSeq(nodeID string) int64 { return r.Nodes[nodeID].feedbackSeq }
+
 func (r Runtime) Admit(seq int64, root driver.ParentRef, taskID string, a Attempt) (*Runtime, error) {
 	if root != r.Root || a.NodeID == r.star || taskID == "" || taskID == r.TreeID {
 		return nil, driver.TaskParentMismatch
@@ -207,6 +215,10 @@ func (r *Runtime) currentChild(call driver.ParentRef) bool {
 		call.TaskID == s.TaskID && call.Seq == s.AdmissionSeq
 }
 
+func (g ExecutionGraph) RequiresReview(nodeID string) bool {
+	return slices.ContainsFunc(g.Edges, func(e Edge) bool { return e.Kind == Rework && e.From == nodeID })
+}
+
 func (r Runtime) End(seq int64, child driver.ParentRef, state string, outputs []Output, review string) (*Runtime, error) {
 	if !r.currentChild(child) || !driver.TaskTerminal(state).Valid() {
 		return nil, driver.TaskParentMismatch
@@ -222,8 +234,7 @@ func (r Runtime) End(seq int64, child driver.ParentRef, state string, outputs []
 		if err != nil {
 			return nil, err
 		}
-		requiresReview := slices.ContainsFunc(r.Graph.Edges, func(e Edge) bool { return e.Kind == Rework && e.From == n.NodeID })
-		if review != Approved && review != ChangesRequested && (review != "" || requiresReview) {
+		if review != Approved && review != ChangesRequested && (review != "" || r.Graph.RequiresReview(n.NodeID)) {
 			return nil, n.invalid("review", "expected a structured decision")
 		}
 		s.Outputs, s.Review = out, review
@@ -295,6 +306,11 @@ func (r Runtime) Rework(seq int64, root driver.ParentRef, edgeID string, reviewS
 	for _, e := range r.Graph.Edges {
 		if e.EdgeID != edgeID {
 			continue
+		}
+		if source, _ := r.Graph.Node(e.From); source.Kind == HumanGate {
+			target := r.Nodes[e.To]
+			target.feedbackSeq = reviewSeq
+			r.Nodes[e.To] = target
 		}
 		// The source is a strict successor of the target. Invalidating this
 		// closure consumes its decision on every competing back edge at once.

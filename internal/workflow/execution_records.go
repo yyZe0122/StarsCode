@@ -12,6 +12,7 @@ import (
 const (
 	Approved            = "approved"
 	MaxPublicationBytes = 128 << 10
+	MaxInputTextBytes   = 256 << 10
 )
 
 // An output is scoped by its producing node and attempt. An input pins that
@@ -35,8 +36,8 @@ type Input struct {
 	Bytes      int    `json:"bytes"`
 }
 
-// PortBudget counts one publication or injection. Only text bodies share
-// the 128 KiB limit. A media port names one separately bounded copy.
+// PortBudget counts one publication or injection. An input may combine
+// several publications, but each pinned version still fits one publication.
 type PortBudget struct {
 	GateInputs bool // Human gates can review several media versions at once.
 	textBytes  int
@@ -44,9 +45,17 @@ type PortBudget struct {
 }
 
 func (b *PortBudget) Add(modality string, size int) bool {
+	return b.add(modality, size, MaxPublicationBytes)
+}
+
+func (b *PortBudget) AddInput(modality string, size int) bool {
+	return b.add(modality, size, MaxInputTextBytes)
+}
+
+func (b *PortBudget) add(modality string, size, textLimit int) bool {
 	switch modality {
 	case agentprofile.Text:
-		if size < 0 || size > MaxPublicationBytes-b.textBytes {
+		if size < 0 || size > MaxPublicationBytes || size > textLimit-b.textBytes {
 			return false
 		}
 		b.textBytes += size

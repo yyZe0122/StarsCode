@@ -23,7 +23,7 @@ type PackOptions struct {
 	// HistoryStart is the index of the first stored message for counting dropped turns.
 	// Preceding messages have no tool calls or results, so repair preserves this index.
 	HistoryStart int
-	// MaxToolResultRunes caps single tool/assistant content (L1). 0 uses 32*1024.
+	// MaxToolResultRunes caps single tool/assistant content (L1). 0 uses 64*1024.
 	MaxToolResultRunes int
 	// ToolProtectTokens keeps newest tool result tokens before L2 clear. 0 = default.
 	ToolProtectTokens int64
@@ -44,7 +44,7 @@ type PackResult struct {
 // Pack builds a non-destructive provider view: L1 body trim → L2 old tool clear → L3 drop oldest turns.
 func Pack(messages []providerapi.Message, opt PackOptions) PackResult {
 	if opt.MaxToolResultRunes <= 0 {
-		opt.MaxToolResultRunes = 32 * 1024
+		opt.MaxToolResultRunes = 64 * 1024
 	}
 	if opt.ToolProtectTokens <= 0 {
 		opt.ToolProtectTokens = DefaultToolProtectTokens

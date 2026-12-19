@@ -2,6 +2,43 @@ package providerconfig
 
 import "testing"
 
+func TestProfileCredentialsSkipDisabledMCPReferencesAndMatchArguments(t *testing.T) {
+	dir := managedHome(t)
+	managedFile(t, dir, "disabled.key", "disabled-file-sentinel")
+	managedFile(t, dir, Filename, mcpConfigBase+`{"servers":{
+		"off":{"enabled":false,"command":"off","args":["disabled-cli-marker"],"env":{"TOKEN":"{file:disabled.key}"}},
+		"remote":{"enabled":false,"url":"https://example.invalid","headers":{"Authorization":"{file:missing}"}},
+		"on":{"command":"demo","args":["--token","arg-sentinel","--key=inline-sentinel","a","1","-v","true","--mode=stdio","--verbose"]}
+	}}}`)
+	in := managedInputs(t, dir)
+	file, err := decodeConfig(in.Active, in.config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	values := configValues{dir: dir, references: make(map[string]resolvedReference)}
+	values.profileCredentials(file)
+	if len(values.references) != 0 {
+		t.Fatal("profile collection attempted to resolve disabled file references")
+	}
+	profile, err := in.ProfileCredentialMatcher()
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot, err := in.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, match := range []func(string) bool{profile, snapshot.ContainsCredential, snapshot.MCP.Servers["on"].ContainsCredential} {
+		if !match("echo_arg-sentinel") || !match("echo_inline-sentinel") ||
+			match("disabled-file-sentinel disabled-cli-marker a 1 -v true stdio --verbose --token") {
+			t.Fatal("unexpected MCP argument or disabled credential classification")
+		}
+	}
+	if _, err := in.Apply([]Operation{{Op: "add_role", Role: "disabled-file-sentinel"}}); err != nil {
+		t.Fatalf("disabled server influenced role validation: %v", err)
+	}
+}
+
 func TestProfileCredentialsOnlyFromSavedBindings(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("PROFILE_API_KEY", "synthetic-process-key")

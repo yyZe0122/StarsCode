@@ -232,7 +232,7 @@ func (r ModelRule) Prepare(lang promptlang.Language, text string, selected drive
 		return change, ErrInvalid
 	}
 	draft := modelRulePreview{document: doc, inputs: sha256.New()}
-	bundle, err := resolveRules(lang, r.config, r.workspace, selected, ref, prompt, observe, &draft)
+	bundle, err := resolveRules(lang, r.config, r.workspace, selected, ref, prompt, observe, &draft, nil)
 	if err != nil {
 		return change, err
 	}

@@ -1,8 +1,11 @@
 package workflow
 
 import (
+	"errors"
 	"slices"
 	"strings"
+
+	"github.com/yyZe0122/starscode/v2/internal/agentprofile"
 )
 
 const (
@@ -15,6 +18,7 @@ const (
 )
 
 type Actions struct {
+	InputTooLarge     []string       `json:"-"` // tool diagnostic only, never a new decision reason
 	Ready             []string       `json:"ready"`
 	Reworks           []ReworkAction `json:"reworks"`
 	CanSeed           bool           `json:"can_seed"`
@@ -55,9 +59,11 @@ func (g ExecutionGraph) closure(ids []string, backwards bool) map[string]bool {
 	return seen
 }
 
+var errInputTooLarge = errors.New("workflow_input_too_large")
+
 // The graph validator guarantees one delegate per planet and one typed
 // producer per input. Preserve canonical edge order when pinning versions.
-func (r *Runtime) inputs(n Node) ([]Input, bool) {
+func (r *Runtime) inputs(n Node) ([]Input, error) {
 	var inputs []Input
 	budget := PortBudget{GateInputs: n.Kind == HumanGate}
 	for _, e := range r.Graph.Edges {
@@ -66,7 +72,7 @@ func (r *Runtime) inputs(n Node) ([]Input, bool) {
 		}
 		s := r.Nodes[e.From]
 		if !s.Valid {
-			return nil, false
+			return nil, ErrConflict
 		}
 		if e.Kind != Artifact {
 			continue
@@ -74,16 +80,22 @@ func (r *Runtime) inputs(n Node) ([]Input, bool) {
 		i, ok := slices.BinarySearchFunc(s.Outputs, e.OutputPort, func(o Output, port string) int {
 			return strings.Compare(o.PortID, port)
 		})
-		if !ok || !budget.Add(s.Outputs[i].Modality, s.Outputs[i].Bytes) {
-			return nil, false
+		if !ok {
+			return nil, ErrConflict
 		}
 		o := s.Outputs[i]
+		if !budget.AddInput(o.Modality, o.Bytes) {
+			if o.Modality == agentprofile.Text {
+				return nil, errInputTooLarge
+			}
+			return nil, ErrConflict
+		}
 		inputs = append(inputs, Input{
 			NodeID: e.From, AttemptNo: s.OutputAttemptNo, OutputPort: o.PortID, InputPort: e.InputPort,
 			TypeID: o.TypeID, Modality: o.Modality, SHA256: o.SHA256, Bytes: o.Bytes,
 		})
 	}
-	return inputs, true
+	return inputs, nil
 }
 
 // Actions and the admission checks use the same ordered frontier. A blocked
@@ -127,8 +139,10 @@ func (r *Runtime) actions(open bool, remaining int) Actions {
 			n.Kind == Planet && (remaining == 0 || s.Status == NodeFailed && a.RemainingRetries[n.NodeID] == 0) {
 			continue
 		}
-		if _, ready := r.inputs(n); ready {
+		if _, err := r.inputs(n); err == nil {
 			a.Ready = append(a.Ready, n.NodeID)
+		} else if err == errInputTooLarge {
+			a.InputTooLarge = append(a.InputTooLarge, n.NodeID)
 		}
 	}
 	for _, e := range r.Graph.Edges {
@@ -176,7 +190,7 @@ func (r *Runtime) blocker(a Actions) *Decision {
 		}
 		if a.RemainingAttempts == 0 && unfunded == "" {
 			n, _ := r.Graph.Node(id)
-			if _, ready := r.inputs(n); s.Status == ChangesRequested || n.Kind == Planet && ready {
+			if _, err := r.inputs(n); s.Status == ChangesRequested || n.Kind == Planet && err == nil {
 				unfunded = id
 			}
 		}

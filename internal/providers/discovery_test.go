@@ -110,7 +110,7 @@ func TestDiscoveryCursorLoopsAndPageLimit(t *testing.T) {
 			last  string
 			pages int
 			state string
-		}{{"first", 3, ""}, {"", 8, "complete"}, {"more", 8, "truncated"}} {
+		}{{"first", 3, ""}, {"", 16, "complete"}, {"more", 16, "truncated"}} {
 			calls := 0
 			list := testModelList(t, providerconfig.Resolved{Protocol: protocol, BaseURL: "https://example.invalid"},
 				listTransport(func(req *http.Request) (*http.Response, error) {
@@ -141,10 +141,10 @@ func TestDiscoveryUniqueLimit(t *testing.T) {
 		count int
 		more  bool
 		state string
-	}{{512, false, "complete"}, {513, false, "truncated"}, {512, true, "truncated"}} {
-		entries := []string{`{"id":" "}`, `{"id":"m000"}`}
+	}{{1024, false, "complete"}, {1025, false, "truncated"}, {1024, true, "truncated"}} {
+		entries := []string{`{"id":" "}`, `{"id":"m0000"}`}
 		for i := 0; i < tc.count; i++ {
-			entries = append(entries, fmt.Sprintf(`{"id":"m%03d"}`, i))
+			entries = append(entries, fmt.Sprintf(`{"id":"m%04d"}`, i))
 		}
 		body := fmt.Sprintf(`{"data":[%s],"has_more":%t,"last_id":"next"}`, strings.Join(entries, ","), tc.more)
 		calls := 0
@@ -154,7 +154,7 @@ func TestDiscoveryUniqueLimit(t *testing.T) {
 				return listResponse(200, body), nil
 			}))
 		got, err := list.Discover(t.Context())
-		if err != nil || calls != 1 || got.State != tc.state || len(got.IDs) != 512 || got.IDs[0] != "m000" || got.IDs[511] != "m511" {
+		if err != nil || calls != 1 || got.State != tc.state || len(got.IDs) != 1024 || got.IDs[0] != "m0000" || got.IDs[1023] != "m1023" {
 			t.Errorf("unique=%d more=%t: state=%q err=%v calls=%d count=%d", tc.count, tc.more, got.State, err, calls, len(got.IDs))
 		}
 	}
@@ -162,7 +162,7 @@ func TestDiscoveryUniqueLimit(t *testing.T) {
 
 func TestDiscoveryLimitAfterGzip(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		n := 512 << 10
+		n := 1 << 20
 		if strings.HasPrefix(r.URL.Path, "/large/") {
 			n++
 		}

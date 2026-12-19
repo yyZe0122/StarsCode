@@ -333,7 +333,7 @@ func (p *Provider) Stream(ctx context.Context, request providerapi.CompletionReq
 		return false, nil
 	}
 	var frameErr error
-	err = providerhttp.SSE(io.LimitReader(response.Body, p.maxBodyBytes+1), p.maxBodyBytes, func(name string, raw []byte) (bool, error) {
+	err = providerhttp.SSE(response.Body, p.maxBodyBytes, func(name string, raw []byte) (bool, error) {
 		var done bool
 		done, frameErr = handleFrame(name, raw)
 		return done, frameErr

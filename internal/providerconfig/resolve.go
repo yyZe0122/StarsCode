@@ -9,8 +9,8 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
-	"sort"
 	"strconv"
 	"strings"
 
@@ -65,7 +65,7 @@ func validateModelRoles(config File) error {
 		if ref == "" {
 			continue
 		}
-		if !ValidModelRef(ref) {
+		if _, _, ok := driver.SplitModelRef(ref); !ok {
 			return atField(fmt.Errorf("models.%s must use provider/model format", role), "models", key)
 		}
 	}
@@ -82,7 +82,8 @@ func ValidModelRef(ref string) bool {
 // Selection modelID is everything after the first '/' in "provider/model…"; catalog
 // keys match that segment exactly and may themselves contain '/'.
 // Also accept a mistaken key "providerID/modelID" when selection modelID is bare.
-// Empty catalog: ok with zero Model (pass-through wire id = modelID).
+// Unlisted Native selections use modelID directly. The bool is only for
+// callers requiring a declared catalog key, e.g. image output capabilities.
 func lookupModel(catalog map[string]Model, providerID, modelID string) (Model, bool) {
 	if len(catalog) == 0 {
 		return Model{}, true
@@ -110,24 +111,6 @@ func modelCatalogKey(catalog map[string]Model, providerID, modelID string) strin
 	return ""
 }
 
-func errModelNotInCatalog(providerID, modelID string, catalog map[string]Model) error {
-	keys := make([]string, 0, len(catalog))
-	for k := range catalog {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	hint := `; catalog key must equal the model segment of selection (after first "/"; may contain "/") or set models.<key>.id for wire override`
-	if providerID != "" && modelID != "" {
-		for _, k := range keys {
-			if k == providerID+"/"+modelID {
-				hint = fmt.Sprintf(`; catalog key %q matches provider/model — use bare or nested model segment %q as the key`, k, modelID)
-				break
-			}
-		}
-	}
-	return fmt.Errorf("model %q is not in provider %q catalog (keys: %s)%s", modelID, providerID, strings.Join(keys, ", "), hint)
-}
-
 func decodeConfigFile(path string) (File, Inputs, error) {
 	file, err := os.Open(path)
 	if err != nil {
@@ -139,8 +122,9 @@ func decodeConfigFile(path string) (File, Inputs, error) {
 		return File{}, Inputs{}, err
 	}
 	source := Inputs{Active: filepath.Base(path), dir: filepath.Dir(path), config: data}
-	config, err := decodeConfig(path, data)
-	if _, pos, parseErr := decodeObject(data); parseErr != nil {
+	doc, pos, parseErr := decodeObject(data)
+	config, err := decodeConfigFields(path, data, doc)
+	if parseErr != nil {
 		if err == nil {
 			err = parseErr
 		}
@@ -150,6 +134,14 @@ func decodeConfigFile(path string) (File, Inputs, error) {
 }
 
 func decodeConfig(path string, data []byte) (File, error) {
+	doc, _, err := decodeObject(data)
+	if err != nil {
+		return File{}, err
+	}
+	return decodeConfigFields(path, data, doc)
+}
+
+func decodeConfigFields(path string, data []byte, doc Fields) (File, error) {
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.DisallowUnknownFields()
 	var config File
@@ -157,6 +149,9 @@ func decodeConfig(path string, data []byte) (File, error) {
 		return File{}, fmt.Errorf("decode provider config %s: %w", path, err)
 	}
 	if err := requireEOF(decoder); err != nil {
+		return File{}, fmt.Errorf("decode provider config %s: %w", path, err)
+	}
+	if err := exactConfigKeys(doc, reflect.TypeFor[File]()); err != nil {
 		return File{}, fmt.Errorf("decode provider config %s: %w", path, err)
 	}
 	return config, nil
@@ -281,7 +276,7 @@ func applyModelLimits(modelConfig *Model, modelID string, limits modelcatalog.Li
 		if output <= 0 {
 			output = modelcatalog.DefaultMaxOutput
 		}
-		modelConfig.MaxTokens = min(output, 16384, max(1, modelConfig.ContextWindow/4))
+		modelConfig.MaxTokens = min(output, 32768, max(1, modelConfig.ContextWindow/4))
 	}
 	if modelConfig.MaxTokens >= modelConfig.ContextWindow {
 		err := fmt.Errorf("model %q maxTokens must be smaller than contextWindow", modelID)

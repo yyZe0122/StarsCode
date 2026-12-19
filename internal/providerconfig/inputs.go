@@ -12,6 +12,8 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
+	"strings"
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/injectscan"
@@ -117,18 +119,13 @@ func (in Inputs) Snapshot() (*Snapshot, error) {
 	return in.snapshot(false)
 }
 
-// SelectionSnapshot is a candidate for local admission. If MainCredentialsMissing
-// is true, the caller must verify the actual model before publishing it.
+// SelectionSnapshot allows local admission to verify the actual recipient
+// even if the configured default or an auxiliary provider is unavailable.
 func (in Inputs) SelectionSnapshot() (*Snapshot, error) {
-	snapshot, err := in.snapshot(true)
-	if err == nil && snapshot.CompactCredentialsMissing() {
-		return nil, fmt.Errorf("models.%s: %w", RoleCompact, snapshot.resolutions[snapshot.Roles[RoleCompact]].err)
-	}
-	return snapshot, err
+	return in.snapshot(true)
 }
 
-// ResumeSnapshot also defers a missing compact credential. Core verifies
-// the committed recipient before resuming and checks the slot for new roots.
+// ResumeSnapshot validates the selected recipient at use time.
 func (in Inputs) ResumeSnapshot() (*Snapshot, error) {
 	return in.snapshot(true)
 }
@@ -156,11 +153,12 @@ func (in Inputs) ReferencesCurrent(s *Snapshot) bool {
 }
 
 func (in Inputs) snapshot(forSelection bool) (*Snapshot, error) {
-	if _, pos, err := decodeObject(in.config); err != nil {
+	doc, pos, err := decodeObject(in.config)
+	if err != nil {
 		return nil, providerapi.WithFailure(ErrInvalid, in.parseProblem(err, pos))
 	}
 	path := filepath.Join(in.dir, in.Active)
-	file, err := decodeConfig(path, in.config)
+	file, err := decodeConfigFields(path, in.config, doc)
 	if err != nil {
 		return nil, providerapi.WithFailure(err, in.invalidFields(err))
 	}
@@ -178,6 +176,43 @@ func (in Inputs) snapshot(forSelection bool) (*Snapshot, error) {
 // Fields is a sparse edit. Numbers stay as json.Number until the final
 // candidate is type checked, including values outside float64 precision.
 type Fields map[string]any
+
+// DisallowUnknownFields still accepts case-folded aliases. Check the original
+// keys against the wire tags before handing a File to any consumer. Map keys
+// (instance IDs, model IDs, headers, etc.) retain their own spelling rules.
+func exactConfigKeys(obj Fields, typ reflect.Type) error {
+	if typ.Kind() == reflect.Pointer {
+		typ = typ.Elem()
+	}
+	for key, value := range obj {
+		var child reflect.Type
+		switch typ.Kind() {
+		case reflect.Map:
+			child = typ.Elem()
+		case reflect.Struct:
+			for i := range typ.NumField() {
+				field := typ.Field(i)
+				name, _, _ := strings.Cut(field.Tag.Get("json"), ",")
+				if name != "" && name == key {
+					child = field.Type
+					break
+				}
+			}
+			if child == nil {
+				return atField(fmt.Errorf("json: unknown field %q", key), key)
+			}
+		default:
+			// The typed decoder diagnoses shape errors.
+			return nil
+		}
+		if nested, ok := value.(Fields); ok {
+			if err := exactConfigKeys(nested, child); err != nil {
+				return atField(err, key)
+			}
+		}
+	}
+	return nil
+}
 
 func (f *Fields) UnmarshalJSON(data []byte) error {
 	object, _, err := decodeObject(data)

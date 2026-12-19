@@ -3,6 +3,7 @@ package providerconfig
 import (
 	"encoding/json"
 	"maps"
+	"path"
 	"regexp"
 	"slices"
 	"strings"
@@ -19,6 +20,7 @@ type NewProvider struct {
 
 type Operation struct {
 	Op         string  `json:"op"`
+	ServerID   string  `json:"server_id,omitempty"`
 	ProviderID string  `json:"provider_id,omitempty"`
 	ModelKey   string  `json:"model_key,omitempty"`
 	Fields     Fields  `json:"fields,omitzero"`
@@ -66,7 +68,7 @@ func (in Inputs) Apply(ops []Operation) (Inputs, error) {
 		return in, ErrInvalid
 	}
 	if op := ops[0]; len(ops) == 1 && op.Op == "add_role" {
-		if !ValidCustomRole(op.Role) || op.ProviderID != "" || op.ModelKey != "" || op.Fields != nil || op.Slot != "" || op.Ref != nil {
+		if !ValidCustomRole(op.Role) || op.ServerID != "" || op.ProviderID != "" || op.ModelKey != "" || op.Fields != nil || op.Slot != "" || op.Ref != nil {
 			return in, ErrInvalid
 		}
 		roles := stringList(doc["roles"])
@@ -88,8 +90,26 @@ func (in Inputs) Apply(ops []Operation) (Inputs, error) {
 	providers := doc.object("provider")
 	refs := originalReferences(doc, providers)
 	for _, op := range ops {
+		if op.Op == "set_permissions" {
+			if !op.ValidPermissionPatch() {
+				return in, ErrInvalid
+			}
+			if raw, present := doc["permissions"]; present {
+				if _, ok := raw.(Fields); !ok {
+					return in, in.invalid("permissions")
+				}
+			}
+			maps.Copy(doc.object("permissions"), op.Fields)
+			continue
+		}
+		if op.IsMCP() {
+			if err := applyMCP(doc, op); err != nil {
+				return in, err
+			}
+			continue
+		}
 		id, key := op.ProviderID, op.ModelKey
-		if op.Role != "" || op.Op != "set_binding" && !validID(id) {
+		if op.ServerID != "" || op.Role != "" || op.Op != "set_binding" && !validID(id) {
 			return in, ErrInvalid
 		}
 		switch op.Op {
@@ -165,6 +185,178 @@ func (in Inputs) Apply(ops []Operation) (Inputs, error) {
 		}
 	}
 	return in.save(doc, false, refs)
+}
+
+func (op Operation) ValidPermissionPatch() bool {
+	if len(op.Fields) == 0 || op.ServerID != "" || op.ProviderID != "" || op.ModelKey != "" || op.Role != "" || op.Slot != "" || op.Ref != nil {
+		return false
+	}
+	for name, value := range op.Fields {
+		if (name != "deny" && name != "ask" && name != "allow") || stringList(value) == nil {
+			return false
+		}
+	}
+	return true
+}
+
+func (op Operation) IsMCP() bool {
+	return op.Op == "set_mcp" || op.Op == "put_mcp_server" || op.Op == "delete_mcp_server"
+}
+
+// Existing literals and file references stay private. The management API
+// accepts only environment references or an explicit per-key removal.
+func validateMCPFields(fields Fields, patch bool) error {
+	for key, value := range fields {
+		bad := atField(ErrInvalid, key)
+		switch key {
+		case "initialization_timeout_ms":
+			n, ok := value.(json.Number)
+			ms, err := n.Int64()
+			if !ok || err != nil || ms <= 0 || ms > 600000 {
+				return bad
+			}
+		case "enabled":
+			if _, ok := value.(bool); !ok {
+				return bad
+			}
+		case "type", "command", "url":
+			s, ok := value.(string)
+			if !ok || strings.ContainsRune(s, 0) {
+				return bad
+			}
+			if patch {
+				switch key {
+				case "type":
+					if !slices.Contains([]string{MCPTypeStdio, MCPTypeRemote, MCPTypeHTTP, MCPTypeSSE}, s) {
+						return bad
+					}
+				case "url":
+					if !validHTTPBase(s, false) {
+						return bad
+					}
+				case "command":
+					if strings.TrimSpace(s) == "" {
+						return bad
+					}
+				}
+			}
+		case "args", "allow_tools", "deny_tools":
+			items := stringList(value)
+			if items == nil {
+				return bad
+			}
+			for _, item := range items {
+				if strings.ContainsRune(item, 0) {
+					return bad
+				}
+				if key != "args" {
+					if _, err := path.Match(item, ""); err != nil || strings.TrimSpace(item) == "" {
+						return bad
+					}
+				}
+			}
+		case "env", "headers":
+			entries, ok := value.(Fields)
+			if !ok || key == "headers" && !validHeaders(entries, patch) {
+				return bad
+			}
+			if key == "env" {
+				for name, raw := range entries {
+					v, ok := raw.(string)
+					if !credentialKey.MatchString(name) || !ok || patch && !validReference(v) {
+						return bad
+					}
+				}
+			}
+		default:
+			return bad
+		}
+	}
+	return nil
+}
+
+func applyMCP(doc Fields, op Operation) error {
+	if op.Role != "" || op.ProviderID != "" || op.ModelKey != "" || op.Ref != nil || op.Slot != "" {
+		return ErrInvalid
+	}
+	if _, ok := doc["mcp"].(Fields); doc["mcp"] != nil && !ok {
+		return ErrInvalid
+	}
+	section := doc.object("mcp")
+	if op.Op == "set_mcp" {
+		enabled, ok := op.Fields["enabled"].(bool)
+		if !ok || len(op.Fields) != 1 || op.ServerID != "" {
+			return ErrInvalid
+		}
+		section["enabled"] = enabled
+		return nil
+	}
+	if !ValidMCPServerName(op.ServerID) {
+		return ErrInvalid
+	}
+	if _, ok := section["servers"].(Fields); section["servers"] != nil && !ok {
+		return ErrInvalid
+	}
+	servers := section.object("servers")
+	if op.Op == "delete_mcp_server" {
+		if _, ok := servers[op.ServerID]; !ok || op.Fields != nil {
+			return ErrInvalid
+		}
+		delete(servers, op.ServerID)
+		return nil
+	}
+	if len(op.Fields) == 0 || validateMCPFields(op.Fields, true) != nil {
+		return ErrInvalid
+	}
+	entry := servers.object(op.ServerID)
+	// Treat the entire address as the recipient, including its path. An
+	// explicit replacement map (even {}) cannot inherit any old keys.
+	if address, supplied := op.Fields["url"]; supplied && entry["url"] != address {
+		headers, _ := entry["headers"].(Fields)
+		if len(headers) != 0 && op.Fields["headers"] == nil {
+			return ErrInvalid
+		}
+		delete(entry, "headers")
+	}
+	// A different executable is a new recipient too. Discard the old map
+	// before applying replacements, including an explicit empty env.
+	if command, supplied := op.Fields["command"]; supplied && entry["command"] != command {
+		env, _ := entry["env"].(Fields)
+		if len(stringList(entry["args"])) != 0 && op.Fields["args"] == nil ||
+			len(env) != 0 && op.Fields["env"] == nil {
+			return ErrInvalid
+		}
+		delete(entry, "args")
+		delete(entry, "env")
+	}
+	for key, value := range op.Fields {
+		if key != "headers" && key != "env" {
+			entry[key] = value
+			continue
+		}
+		entries := entry.object(key)
+		for name, ref := range value.(Fields) {
+			if ref == "" {
+				delete(entries, name)
+			} else {
+				entries[name] = ref
+			}
+		}
+		if len(entries) == 0 {
+			delete(entry, key)
+		}
+	}
+	// Do not let a dormant field become an alternate destination. Switching
+	// between process and URL requires a fresh declaration in the same batch.
+	if (entry["url"] != nil || entry["headers"] != nil) && (entry["command"] != nil || entry["args"] != nil || entry["env"] != nil) {
+		return ErrInvalid
+	}
+	data, err := json.Marshal(entry)
+	var server MCPServer
+	if err != nil || json.Unmarshal(data, &server) != nil || server.validate(op.ServerID) != nil {
+		return ErrInvalid
+	}
+	return nil
 }
 
 type catalogBinding struct {
@@ -593,18 +785,18 @@ func validPatch(fields Fields, kind string) bool {
 // credentials. This also allows a malformed field to be replaced in one edit.
 func (in Inputs) checkedFile(doc Fields, refs *editReferences) (File, error) {
 	invalid := in.invalid
-	f, err := decodeConfig("", in.config)
+	f, err := decodeConfigFields("", in.config, doc)
 	if err != nil {
 		return File{}, providerapi.WithFailure(ErrInvalid, in.invalidFields(err))
 	}
 	if err := validateModelRoles(f); err != nil {
 		return File{}, providerapi.WithFailure(ErrInvalid, in.invalidFields(err))
 	}
-	for key := range doc {
-		if !slices.Contains([]string{"$schema", "provider", "model", "models", "roles", "chat", "mcp"}, key) {
-			return File{}, invalid(key)
-		}
-		if doc[key] == nil && key != "chat" {
+	if err := f.parsePermissions(); err != nil {
+		return File{}, providerapi.WithFailure(ErrInvalid, in.invalidFields(err))
+	}
+	for key, value := range doc {
+		if value == nil && key != "chat" {
 			return File{}, invalid(key)
 		}
 	}

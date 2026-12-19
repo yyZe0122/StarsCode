@@ -271,11 +271,18 @@ func TestSnapshotResolvesFileAPIKey(t *testing.T) {
 	}
 }
 
-func TestSnapshotRejectsUnknownModel(t *testing.T) {
+func TestSnapshotAllowsExplicitUncataloguedModel(t *testing.T) {
 	root := t.TempDir()
 	writeConfig(t, filepath.Join(root, LocalFilename), "deepseek/missing", "https://api.deepseek.com")
-	if _, err := LoadSnapshot(root); err == nil {
-		t.Fatal("expected model validation error")
+	s, err := LoadSnapshot(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m, err := s.Resolve(s.Main); err != nil || m.ModelID != "missing" {
+		t.Fatalf("explicit model: %+v, %v", m, err)
+	}
+	if _, err := s.NativeCandidate(s.Main); !errors.Is(err, driver.UnknownModel) {
+		t.Fatalf("undeclared model admitted to automatic selection: %v", err)
 	}
 }
 
@@ -786,14 +793,14 @@ func TestSnapshotChatRunLimitDefaultsAndBounds(t *testing.T) {
 		duration     time.Duration
 		repeat       int
 	}{
-		{"missing chat", "", 0, 30 * time.Minute, 3},
-		{"empty chat", `,"chat":{}`, 0, 30 * time.Minute, 3},
-		{"null chat", `,"chat":null`, 0, 30 * time.Minute, 3},
+		{"missing chat", "", 0, 60 * time.Minute, 5},
+		{"empty chat", `,"chat":{}`, 0, 60 * time.Minute, 5},
+		{"null chat", `,"chat":null`, 0, 60 * time.Minute, 5},
 		{"missing iterations", `,"chat":{"max_duration":"1.5s","repeat_limit":2}`, 0, 1500 * time.Millisecond, 2},
-		{"missing duration", `,"chat":{"max_iterations":0,"repeat_limit":8}`, 0, 30 * time.Minute, 8},
-		{"missing repeat limit", `,"chat":{"max_iterations":256,"max_duration":"24h"}`, 256, 24 * time.Hour, 3},
-		{"minimum duration", `,"chat":{"max_duration":"1s"}`, 0, time.Second, 3},
-		{"compound duration", `,"chat":{"max_duration":"1m30s"}`, 0, 90 * time.Second, 3},
+		{"missing duration", `,"chat":{"max_iterations":0,"repeat_limit":8}`, 0, 60 * time.Minute, 8},
+		{"missing repeat limit", `,"chat":{"max_iterations":256,"max_duration":"24h"}`, 256, 24 * time.Hour, 5},
+		{"minimum duration", `,"chat":{"max_duration":"1s"}`, 0, time.Second, 5},
+		{"compound duration", `,"chat":{"max_duration":"1m30s"}`, 0, 90 * time.Second, 5},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -933,12 +940,20 @@ func TestSnapshotModelRolesAndValidation(t *testing.T) {
 		t.Fatalf("web role: main=%q roles=%v", snapshot.Main, snapshot.Roles)
 	}
 	write(`{"compact": "missing/model"}`)
-	if _, err := LoadSnapshot(root); err == nil {
-		t.Fatal("expected missing provider rejection")
+	snapshot, err = LoadSnapshot(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := snapshot.Resolve(snapshot.Roles[RoleCompact]); !errors.Is(err, driver.UnknownProvider) {
+		t.Fatalf("missing compact provider when selected: %v", err)
 	}
 	write(`{"compact": "deepseek/nope"}`)
-	if _, err := LoadSnapshot(root); err == nil {
-		t.Fatal("expected missing model rejection")
+	snapshot, err = LoadSnapshot(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m, err := snapshot.Resolve(snapshot.Roles[RoleCompact]); err != nil || m.ModelID != "nope" {
+		t.Fatalf("explicit compact model: %+v, %v", m, err)
 	}
 	write(`{"compact": "not-a-ref"}`)
 	if _, err := LoadSnapshot(root); err == nil {

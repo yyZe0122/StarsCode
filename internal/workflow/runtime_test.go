@@ -36,9 +36,11 @@ func TestRuntimeGateAndVersions(t *testing.T) {
 	w.Limits.MaxTotalAttempts = 5
 	w.Nodes[3].Outputs = []Port{{"seed", "article", "text"}}
 	w.Nodes[0].Inputs = []Port{{"input", "article", "text"}}
+	w.Nodes[2].Inputs = append(w.Nodes[2].Inputs, Port{"summary", "article", "text"})
 	w.Nodes = append(w.Nodes, Node{NodeID: "side", Kind: Planet, ProfileRef: w.Nodes[0].ProfileRef})
 	w.Edges = append(w.Edges,
 		Edge{EdgeID: "seed", Kind: Artifact, From: "supervisor", To: "draft", OutputPort: "seed", InputPort: "input"},
+		Edge{EdgeID: "summary", Kind: Artifact, From: "supervisor", To: "publish", OutputPort: "seed", InputPort: "summary"},
 		Edge{EdgeID: "assign-side", Kind: Delegate, From: "supervisor", To: "side"},
 		Edge{EdgeID: "check", Kind: Precedes, From: "side", To: "gate"},
 		Edge{EdgeID: "redo", Kind: Rework, From: "gate", To: "side", On: ChangesRequested, MaxReworks: 1})
@@ -67,11 +69,12 @@ func TestRuntimeGateAndVersions(t *testing.T) {
 	}
 	reject(r.Complete(3, r.Root))
 	seed := runtimeOutput("seed")
+	seed[0].Bytes = 466
 	r = take(r.Seed(3, r.Root, seed))
 	seed[0].Bytes++
 	reject(r.Seed(4, r.Root, seed))
 	draft, _ := r.NextAttempt("draft")
-	if len(draft.Inputs) != 1 || draft.Inputs[0].Bytes != 12 {
+	if len(draft.Inputs) != 1 || draft.Inputs[0].Bytes != 466 {
 		t.Fatal("seed was not pinned")
 	}
 	draft.Inputs[0].AttemptNo++
@@ -81,7 +84,9 @@ func TestRuntimeGateAndVersions(t *testing.T) {
 	reject(r.Finish(5, "first", NodeCompleted))
 	child := driver.ParentRef{TreeID: "tree", RunID: "first", TaskID: "a", Seq: 4}
 	reject(r.End(5, child, NodeCompleted, nil, ""))
-	r = take(r.End(5, child, NodeCompleted, runtimeOutput("draft"), ""))
+	article := runtimeOutput("draft")
+	article[0].Bytes = MaxPublicationBytes
+	r = take(r.End(5, child, NodeCompleted, article, ""))
 	side, _ := r.NextAttempt("side")
 	reject(r.Admit(6, r.Root, "a", side))
 	r = take(r.Admit(6, r.Root, "b", side))
@@ -104,13 +109,30 @@ func TestRuntimeGateAndVersions(t *testing.T) {
 	reject(denied.Rework(12, r.Root, "revise", 10))
 	revised := take(denied.Rework(12, r.Root, "revise", 11))
 	reject(revised.Rework(13, r.Root, "redo", 11))
+	if revised.RunStartSeq("first") != 1 || revised.RunStartSeq("second") != 9 ||
+		revised.NextFeedbackSeq("draft") != 11 || revised.NextFeedbackSeq("side") != 0 ||
+		denied.NextFeedbackSeq("draft") != 0 {
+		t.Fatal("lost producer run or bound feedback before a unique edge was selected")
+	}
+	sideOnly := take(denied.Rework(12, r.Root, "redo", 11))
+	if sideOnly.NextFeedbackSeq("side") != 11 || sideOnly.NextFeedbackSeq("draft") != 0 {
+		t.Fatal("feedback followed a competing edge")
+	}
 	next, err := revised.NextAttempt("draft")
 	if err != nil || next.Inputs[0].AttemptNo != 1 || !revised.Nodes["side"].Valid ||
 		revised.Nodes["draft"].Valid || len(denied.Actions().Reworks) != 2 || denied.Reworks["revise"] != 0 {
 		t.Fatal("rework changed an independent branch, the seed version or the old projection")
 	}
+	reject(revised.Admit(13, revised.Root, "wrong-task", next))
+	admitted := take(revised.Admit(13, revised.Root, "a", next))
+	if revised.NextFeedbackSeq("draft") != 11 || admitted.NextFeedbackSeq("draft") != 0 {
+		t.Fatal("feedback must be consumed by exactly the confirmed target admission")
+	}
 	r = take(r.AnswerGate(11, r.Root, "10", driver.Allow))
-	publish, _ := r.NextAttempt("publish")
+	publish, err := r.NextAttempt("publish")
+	if err != nil || len(publish.Inputs) != 2 || publish.Inputs[0].Bytes+publish.Inputs[1].Bytes != (128<<10)+466 {
+		t.Fatalf("full publication plus summary blocked the next step: %v", err)
+	}
 	r = take(r.Admit(12, r.Root, "c", publish))
 	r = take(r.End(13, driver.ParentRef{TreeID: "tree", RunID: "second", TaskID: "c", Seq: 12}, NodeCompleted, nil, ""))
 	r = take(r.Complete(14, r.Root))
@@ -160,6 +182,9 @@ func TestRuntimeRetryAndReview(t *testing.T) {
 		reject(r.End(7, reviewer, NodeCompleted, nil, ""))
 		r = take(r.End(7, reviewer, NodeCompleted, nil, ChangesRequested))
 		r = take(r.Rework(8, r.Root, "revise", 7))
+		if r.NextFeedbackSeq("draft") != 0 {
+			t.Fatal("a planet review acquired human feedback")
+		}
 		a3 := admit("draft")
 		r = take(r.End(10, a3, NodeCompleted, runtimeOutput("draft"), ""))
 		if r.TotalAttempts != 5 || r.Nodes["draft"].Retries != 1 || r.Reworks["revise"] != 1 {
