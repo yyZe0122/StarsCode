@@ -16,6 +16,28 @@ import (
 	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
+func TestOpenInheritsSnapshotPermissionRules(t *testing.T) {
+	dir := t.TempDir()
+	const config = `{"model":"test/model","provider":{"test":{"options":{"baseURL":"https://example.invalid"}}},"permissions":{"deny":["shell"]}}`
+	if err := os.WriteFile(filepath.Join(dir, providerconfig.Filename), []byte(config), 0600); err != nil {
+		t.Fatal(err)
+	}
+	snapshot, err := providerconfig.LoadSnapshot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, supplied := range []*providerconfig.Snapshot{nil, snapshot} {
+		engine, err := Open(t.Context(), dir, t.TempDir(), OpenOptions{Ephemeral: true, Snapshot: supplied})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer engine.Close()
+		if engine.permissionRules != engine.snapshot.PermissionRules || engine.permissionRules.Summary().DeniedTools != "shell" {
+			t.Fatal("Open dropped the loaded snapshot's restrictions")
+		}
+	}
+}
+
 func TestOpenPersistentRequiresSessionDirBeforePreparingConfig(t *testing.T) {
 	config := filepath.Join(t.TempDir(), "uninitialized")
 	engine, err := Open(t.Context(), config, t.TempDir(), OpenOptions{})

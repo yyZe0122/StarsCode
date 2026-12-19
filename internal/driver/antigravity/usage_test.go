@@ -3,7 +3,24 @@ package antigravity
 import (
 	"testing"
 	"time"
+
+	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
+
+func TestModelAndUsageQueriesPreserveAuthenticationAndPermissionFailures(t *testing.T) {
+	for _, tc := range []struct{ raw, code string }{
+		{`{"status":"UNAUTHENTICATED","error":"private-marker"}`, "not_authenticated"},
+		{`{"status":"FAILED","error":"Permission denied: private-marker"}`, "permission_denied"},
+	} {
+		_, modelErr := parseModelList([]byte(tc.raw))
+		_, usageErr := parseUsage([]byte(tc.raw))
+		for query, err := range map[string]error{"models": modelErr, "usage": usageErr} {
+			if got := providerapi.FailureOf(err); got == nil || got.Source != ID || got.Code != tc.code || err.Error() != tc.code {
+				t.Errorf("%s failure = %+v, want %s with no raw message", query, got, tc.code)
+			}
+		}
+	}
+}
 
 func TestUsageGroupsAndUTCReset(t *testing.T) {
 	report, err := parseUsage([]byte(`{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[

@@ -19,8 +19,9 @@ import (
 	"github.com/yyZe0122/starscode/v2/internal/driver/claude"
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
 	"github.com/yyZe0122/starscode/v2/internal/modelcatalog"
+	"github.com/yyZe0122/starscode/v2/internal/platform/agentenv"
 	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
-	"github.com/yyZe0122/starscode/v2/internal/session"
+	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
 type updateRoundTrip func(*http.Request) (*http.Response, error)
@@ -44,7 +45,7 @@ func startUpdateCore(t *testing.T, dir string, exchange updateRoundTrip) *Core {
 		}
 		return exchange(r)
 	})
-	c = startRegistryCore(t, dir, startOptions{log: session.NewMemoryTreeLog(), factory: memoryFactory, anonymousHTTP: transport})
+	c = startRegistryCore(t, dir, startOptions{log: memorySQLite(t), factory: memoryFactory, anonymousHTTP: transport})
 	return c
 }
 
@@ -144,9 +145,10 @@ func TestModelMetadataRefreshHost(t *testing.T) {
 	}
 }
 
-func TestOfficialCLICheckSavedVersions(t *testing.T) {
-	dir := configHome(t)
-	t.Setenv("XDG_CONFIG_HOME", dir)
+const inspectionDecoy = "private-marker.exe"
+
+func newInspectionDecoy(t *testing.T) (string, []byte) {
+	t.Helper()
 	// Executable lookup excludes system temp directories. Use a disposable
 	// directory outside them and a copy of the test image as inert evidence.
 	home, err := os.UserHomeDir()
@@ -170,10 +172,72 @@ func TestOfficialCLICheckSavedVersions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	program := filepath.Join(install, "private-marker.exe")
+	program := filepath.Join(install, inspectionDecoy)
 	if err := os.WriteFile(program, image, 0700); err != nil {
 		t.Fatal(err)
 	}
+	return program, image
+}
+
+func TestOfficialModelsDiscoverRejectsUnverifiedBeforeLaunch(t *testing.T) {
+	dir := configHome(t)
+	t.Setenv("CLAUDE_CONFIG_DIR", filepath.Join(dir, "test-login"))
+	program, _ := newInspectionDecoy(t)
+	writeSelectionConfig(t, dir, fmt.Sprintf(`{"model":"work/m","provider":{
+		"work":{"driver":"claude","auth_mode":"local","executable":%q}}}`, program))
+	c := startTestCore(t, dir, newTestListener(), nil, memoryFactory)
+	params := localipc.OfficialModelsDiscoverParams{
+		Product: "claude", ProviderID: "work", ExpectedRevision: currentView(t, c).SavedRevision,
+	}
+	got, err := c.OfficialModelsDiscover(t.Context(), params)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(program + ".started"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("unverified program started or receipt inaccessible: %v", err)
+	}
+	report := got.OfficialModelsDiscover
+	if !report.Matches(params) || report.State != "unverified" || len(report.Programs) != 1 ||
+		report.Programs[0].State != "unverified" || report.Programs[0].Source != "configured" || len(report.Models) != 0 {
+		t.Fatalf("unexpected discovery state %q or programs %+v", report.State, report.Programs)
+	}
+	if f := report.Failure; f == nil || f.Source != "agentenv" || f.Code != "digest_mismatch" || f.Stage != "initialize" {
+		t.Fatalf("wrong pre-launch failure: %+v", f)
+	}
+	requireUpdateFrame(t, got)
+	requireInspectionDiagnostics(t, c, wantInspectionDiagnostic{diagnostics.OfficialModelsDiscover, diagnostics.Failed, "work", nil})
+}
+
+func TestOfficialModelsDiscoverKeepsExplicitInstallationFailure(t *testing.T) {
+	c := startTestCore(t, configHome(t), newTestListener(), nil, memoryFactory)
+	i := mustBeginInspection(t, c, t.Context(), "work", 0)
+	defer i.end()
+	instance, err := providerconfig.OfficialSetupInstance("codex")
+	if err != nil {
+		t.Fatal(err)
+	}
+	programs := []agentenv.OfficialProgram{
+		{ID: strings.Repeat("a", 64), State: "unsafe", Failure: providerapi.NewFailure("executable_unsafe")},
+		{ID: strings.Repeat("b", 64), State: "unverified", Failure: providerapi.OfficialFailure("agentenv", "version_mismatch")},
+	}
+	for _, tc := range []struct{ id, code, stage string }{
+		{programs[1].ID, "version_mismatch", "initialize"},
+		{strings.Repeat("c", 64), "installation_changed", "admission"},
+	} {
+		report := localipc.OfficialModelsDiscoverReport{Product: "codex", InstallationID: tc.id}
+		i.discoverOfficialModels(instance, nil, programs, &report)
+		f := report.Failure
+		if report.State != "unverified" || report.InstallationID != tc.id || f == nil ||
+			f.Source != "agentenv" || f.Code != tc.code || f.Stage != tc.stage {
+			t.Errorf("selection %s: state %q, failure %+v, want %s", tc.id, report.State, f, tc.code)
+		}
+	}
+}
+
+func TestOfficialCLICheckSavedVersions(t *testing.T) {
+	dir := configHome(t)
+	t.Setenv("XDG_CONFIG_HOME", dir)
+	program, image := newInspectionDecoy(t)
 	writeCoreConfig(t, dir, "https://old.invalid")
 	var status, calls int
 	c := startUpdateCore(t, dir, func(r *http.Request) (*http.Response, error) {
@@ -196,7 +260,7 @@ func TestOfficialCLICheckSavedVersions(t *testing.T) {
 		"main":{"options":{"baseURL":"https://main.invalid","apiKey":"{file:private-marker}"}},
 		"codex":{"driver":"claude","executable":%q}}}`, program))
 	saved := currentView(t, c).SavedRevision
-	manifest := filepath.Join(install, "package.json")
+	manifest := filepath.Join(filepath.Dir(program), "package.json")
 	var recorded []wantInspectionDiagnostic
 	for _, tc := range []struct {
 		name, version, compatibility string

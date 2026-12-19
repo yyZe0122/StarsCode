@@ -21,8 +21,8 @@ import (
 
 func TestCodexRulesDeliveryAcrossTurns(t *testing.T) {
 	f := newCodexInstall(t).scenario(t, "", "")
-	hook := logHook{TreeLog: f.log, append: func(ctx context.Context, id string, seq int64, typ string, p json.RawMessage) (session.TreeEvent, error) {
-		event, err := f.log.AppendEvent(ctx, id, seq, typ, p)
+	hook := logHook{SQLiteStore: f.log, append: func(ctx context.Context, id string, seq int64, typ string, p json.RawMessage) (session.TreeEvent, error) {
+		event, err := appendFixtureEvent(f.log, ctx, id, seq, typ, p)
 		if err == nil && typ == rulesApplied {
 			err = codexfixture.AppendRecord(filepath.Join(f.work, codexfixture.TraceFile), codexfixture.Record{Method: "receipt-committed"})
 		}
@@ -136,12 +136,12 @@ func TestCodexBackendInterruptRequiresAppliedRulesOnCommitAndReplay(t *testing.T
 	healthy, _ := f.core(t, f.log, allowFixturePolicy)
 	requireStatus(t, healthy, params, cancelled)
 
-	log, err := session.OpenTreeLog(t.TempDir())
+	log, err := diskSQLite(t, t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, row := range prefix {
-		if _, err := log.AppendEvent(t.Context(), run.TreeID, row.Seq-1, row.Type, row.Payload); err != nil {
+		if _, err := appendFixtureEvent(log, t.Context(), run.TreeID, row.Seq-1, row.Type, row.Payload); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -149,7 +149,7 @@ func TestCodexBackendInterruptRequiresAppliedRulesOnCommitAndReplay(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := log.AppendEvent(t.Context(), run.TreeID, int64(len(prefix)), runFinished, raw); err != nil {
+	if _, err := appendFixtureEvent(log, t.Context(), run.TreeID, int64(len(prefix)), runFinished, raw); err != nil {
 		t.Fatal(err)
 	}
 	cold, _ := f.core(t, log, allowFixturePolicy)
@@ -165,14 +165,14 @@ func TestCodexRulesFailuresDoNotStartInference(t *testing.T) {
 			if err := os.WriteFile(filepath.Join(f.config, providerconfig.AgentsFilename), []byte("rules requiring acknowledgment"), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			hook := logHook{TreeLog: f.log, append: func(ctx context.Context, id string, seq int64, typ string, p json.RawMessage) (session.TreeEvent, error) {
+			hook := logHook{SQLiteStore: f.log, append: func(ctx context.Context, id string, seq int64, typ string, p json.RawMessage) (session.TreeEvent, error) {
 				switch {
 				case mode == "receipt-write-error" && typ == rulesApplied, mode == "start-write-error" && typ == runStarted:
 					return session.TreeEvent{}, errors.New("fixture store refused publication")
 				case mode == "receipt-unknown" && typ == rulesApplied:
 					return session.TreeEvent{Seq: seq + 1, Type: typ, Payload: p}, session.ErrTreeCommitUnknown
 				default:
-					return f.log.AppendEvent(ctx, id, seq, typ, p)
+					return appendFixtureEvent(f.log, ctx, id, seq, typ, p)
 				}
 			}}
 			c, _ := f.core(t, hook, allowFixturePolicy)
@@ -253,7 +253,7 @@ func TestCodexRejectsMisboundAndDuplicateRulesReceipts(t *testing.T) {
 		{"wrong task", func(r *rulesReceiptRecord) { r.TaskID = session.NewID() }},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			log, err := session.OpenTreeLog(t.TempDir())
+			log, err := diskSQLite(t, t.TempDir())
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -265,7 +265,7 @@ func TestCodexRejectsMisboundAndDuplicateRulesReceipts(t *testing.T) {
 				test.change(&bad)
 			}
 			for _, row := range events[:count] {
-				if _, err := log.AppendEvent(t.Context(), run.TreeID, row.Seq-1, row.Type, row.Payload); err != nil {
+				if _, err := appendFixtureEvent(log, t.Context(), run.TreeID, row.Seq-1, row.Type, row.Payload); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -273,7 +273,7 @@ func TestCodexRejectsMisboundAndDuplicateRulesReceipts(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, err := log.AppendEvent(t.Context(), run.TreeID, int64(count), rulesApplied, raw); err != nil {
+			if _, err := appendFixtureEvent(log, t.Context(), run.TreeID, int64(count), rulesApplied, raw); err != nil {
 				t.Fatal(err)
 			}
 			cold, _ := f.core(t, log, allowFixturePolicy)

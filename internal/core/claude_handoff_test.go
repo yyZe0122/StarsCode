@@ -29,8 +29,8 @@ func claudeRuleQuery(t *testing.T, peer *localipc.Client, run localipc.StartTurn
 func TestClaudeHandoffRoundTripRulesUsageAndColdQueries(t *testing.T) {
 	f := newClaudeCase(t, nil)
 	marker := filepath.Join(f.work, "fixture-rules-receipt")
-	log := logHook{TreeLog: f.log, append: func(ctx context.Context, id string, seq int64, kind string, data json.RawMessage) (session.TreeEvent, error) {
-		row, err := f.log.AppendEvent(ctx, id, seq, kind, data)
+	log := logHook{SQLiteStore: f.log, append: func(ctx context.Context, id string, seq int64, kind string, data json.RawMessage) (session.TreeEvent, error) {
+		row, err := appendFixtureEvent(f.log, ctx, id, seq, kind, data)
 		if err == nil && kind == rulesApplied {
 			var receipt rulesReceiptRecord
 			if err := json.Unmarshal(data, &receipt); err != nil {
@@ -42,8 +42,7 @@ func TestClaudeHandoffRoundTripRulesUsageAndColdQueries(t *testing.T) {
 		return row, err
 	}}
 	c := f.open(t, log)
-	peer, _ := dialClaudePeer(t, c, 7, "tree", localipc.TurnSelection, localipc.TurnRules, localipc.HumanInteractions,
-		localipc.TurnHandoff, localipc.TurnDeadline, localipc.SharedContext, localipc.RootHistory, localipc.TaskHistory)
+	peer, _ := dialClaudePeer(t, c, localipc.GroupCore)
 	first := handoffStart(t, peer, "native", f.nativeParams("initial Native", nil))
 	finishClaudeCase(t, c, peer, first, completed)
 	runs := []localipc.StartTurnResult{first}
@@ -68,8 +67,8 @@ func TestClaudeHandoffRoundTripRulesUsageAndColdQueries(t *testing.T) {
 		if id == "to-claude" {
 			plain := to
 			plain.Context = nil
-			assertClaudeUnsupported(t, c, 4, []string{localipc.TurnSelection, localipc.TurnHandoff}, localipc.PrepareHandoff, plain)
-			assertClaudeUnsupported(t, c, 5, []string{localipc.TurnSelection}, "start_turn", confirmedHandoff(plain, proposal, input))
+			assertClaudeUnsupported(t, c, []string{localipc.GroupProfiles}, localipc.PrepareHandoff, plain)
+			assertClaudeUnsupported(t, c, []string{localipc.GroupProfiles}, "start_turn", confirmedHandoff(plain, proposal, input))
 		}
 		if proposal.BaseSeq != head || taskTreeView(t, c, first.TreeID).Seq != head ||
 			len(f.events(t, "")) != beforeClaude || len(f.trace(t)) != beforeCodex || len(f.requestsSeen()) != beforeNative {
@@ -195,7 +194,7 @@ func TestClaudeHandoffRoundTripRulesUsageAndColdQueries(t *testing.T) {
 		[]string{"initial Native", handoffMessage(body, "return to Native")}) {
 		t.Fatal("switch back to Native lost or duplicated the original private context")
 	}
-	assertHandoffJSONL(t, f.handoffCase, first.TreeID)
+	assertHandoffEvents(t, f.handoffCase, first.TreeID)
 
 	type projection struct {
 		rules   localipc.TurnRulesResult
@@ -235,8 +234,7 @@ func TestClaudeHandoffRoundTripRulesUsageAndColdQueries(t *testing.T) {
 	}
 	beforeClaude, beforeCodex, beforeNative := len(f.events(t, "")), len(f.trace(t)), f.engines.Load()
 	c = f.open(t, f.log)
-	peer, _ = dialClaudePeer(t, c, 7, "tree", localipc.TurnSelection, localipc.TurnRules, localipc.HumanInteractions,
-		localipc.TurnHandoff, localipc.TurnDeadline, localipc.SharedContext, localipc.RootHistory, localipc.TaskHistory)
+	peer, _ = dialClaudePeer(t, c, localipc.GroupCore)
 	if got := queryAll(peer); !reflect.DeepEqual(got, projected) {
 		t.Fatalf("cold rule and handoff queries differ: %+v", got)
 	}
@@ -277,7 +275,7 @@ func TestClaudeHandoffDeliveryCancellationAndUnknownCommit(t *testing.T) {
 			var armed atomic.Bool
 			var confirmationCount atomic.Int32
 			var candidate session.TreeEvent
-			log := logHook{TreeLog: f.log, append: func(ctx context.Context, id string, head int64, kind string, payload json.RawMessage) (session.TreeEvent, error) {
+			log := logHook{SQLiteStore: f.log, append: func(ctx context.Context, id string, head int64, kind string, payload json.RawMessage) (session.TreeEvent, error) {
 				if armed.Load() && kind == tc.faultAt {
 					switch tc.fault {
 					case "refused":
@@ -286,7 +284,7 @@ func TestClaudeHandoffDeliveryCancellationAndUnknownCommit(t *testing.T) {
 						candidate = session.TreeEvent{Seq: head + 1, Type: kind, Payload: payload}
 						return candidate, session.ErrTreeCommitUnknown
 					case "confirmed":
-						row, err := f.log.AppendEvent(ctx, id, head, kind, payload)
+						row, err := appendFixtureEvent(f.log, ctx, id, head, kind, payload)
 						if err == nil {
 							candidate = row
 							err = session.ErrTreeCommitUnknown
@@ -294,7 +292,7 @@ func TestClaudeHandoffDeliveryCancellationAndUnknownCommit(t *testing.T) {
 						return row, err
 					}
 				}
-				return f.log.AppendEvent(ctx, id, head, kind, payload)
+				return appendFixtureEvent(f.log, ctx, id, head, kind, payload)
 			}, confirm: func(ctx context.Context, id string, row session.TreeEvent) (session.TreeEvent, error) {
 				if armed.Load() && row.Type == tc.faultAt {
 					confirmationCount.Add(1)
@@ -375,7 +373,7 @@ func TestClaudeHandoffDeliveryCancellationAndUnknownCommit(t *testing.T) {
 					t.Fatal("unconfirmed cancellation replaced the source binding")
 				}
 			}
-			assertHandoffJSONL(t, f.handoffCase, source.TreeID)
+			assertHandoffEvents(t, f.handoffCase, source.TreeID)
 		})
 	}
 }
@@ -391,7 +389,7 @@ func TestClaudeStartCommitTimeoutSharesCleanupDeadline(t *testing.T) {
 			writeCoreConfig(t, config, "http://127.0.0.1")
 			var treeID string
 			var appendDeadline, confirmDeadline time.Time
-			log := logHook{TreeLog: session.NewMemoryTreeLog(), append: func(ctx context.Context, id string, head int64, kind string, data json.RawMessage) (session.TreeEvent, error) {
+			log := logHook{SQLiteStore: memorySQLite(t), append: func(ctx context.Context, id string, head int64, kind string, data json.RawMessage) (session.TreeEvent, error) {
 				treeID = id
 				appendDeadline, _ = ctx.Deadline()
 				if confirm {

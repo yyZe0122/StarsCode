@@ -70,7 +70,7 @@ func TestNativeReclaimDiagnostics(t *testing.T) {
 			dir, work := configHome(t), t.TempDir()
 			writeSelectionConfig(t, dir, fmt.Sprintf(`{"model":"test/model","provider":{"test":{"protocol":"openai-chat",
 				"options":{"baseURL":%q,"apiKey":"SENSITIVE-key"}}},"chat":{"web":{"enabled":false},"compaction":{"enabled":false}},
-				"mcp":{"servers":{"fixture":{"command":%q,"args":["-test.run=^TestNativeReclaimMCPHelper$","--","SENSITIVE-stdio-arg"]}}}}`, provider.URL, os.Args[0]))
+				"permissions":{"allow":["shell","mcp(fixture)"]},"mcp":{"servers":{"fixture":{"command":%q,"args":["-test.run=^TestNativeReclaimMCPHelper$","--","SENSITIVE-stdio-arg"]}}}}`, provider.URL, os.Args[0]))
 			c, main, dial := openDiagnosticsClient(t, dir, mode == "ephemeral")
 			c.factory = openNative
 			var wire bytes.Buffer

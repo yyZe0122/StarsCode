@@ -16,15 +16,15 @@ import (
 )
 
 func TestTreeMediaOutputRoot(t *testing.T) {
-	id, log, listener := session.NewID(), session.NewMemoryTreeLog(), newTestListener()
+	id, log, listener := session.NewID(), memorySQLite(t), newTestListener()
 	root, _ := treeInputFixture(t, id, 1)
 	root.OutputModality = "image"
 	ref := providerapi.MediaRef{WorkspaceKey: workspaceKey(root.WorkspaceID), TreeID: id, MediaID: session.NewID(),
 		MIME: "image/webp", Bytes: 512, SHA256: strings.Repeat("a", 64)}
 	s := emptyTree(id)
 	confirmed := false
-	hook := logHook{TreeLog: log, append: func(ctx context.Context, key string, seq int64, typ string, raw json.RawMessage) (session.TreeEvent, error) {
-		row, err := log.AppendEvent(ctx, key, seq, typ, raw)
+	hook := logHook{SQLiteStore: log, append: func(ctx context.Context, key string, seq int64, typ string, raw json.RawMessage) (session.TreeEvent, error) {
+		row, err := appendFixtureEvent(log, ctx, key, seq, typ, raw)
 		if typ == runFinished && err == nil {
 			return row, session.ErrTreeCommitUnknown
 		}
@@ -79,7 +79,7 @@ func TestTreeMediaOutputRoot(t *testing.T) {
 			t.Fatal("lost image binding or implicitly authorized assistant image")
 		}
 	}
-	peer := versionedPeer(t, listener, 6, "tree")
+	peer := versionedPeer(t, listener, localipc.GroupCore)
 	subscribeWire(t, peer, "public", id, 0)
 	for range 3 {
 		p := readWire(t, peer).(localipc.Event).Event.Payload

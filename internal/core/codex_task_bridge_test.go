@@ -244,7 +244,7 @@ func TestCodexHostDoesNotReplyWhenParentRunningCommitFails(t *testing.T) {
 	f.configFor(t, provider.URL, schedulerChat(1, 2, 8, 0), "test/vendor/native", true)
 	var waitingParent string
 	var recoveryFault atomic.Bool
-	hook := logHook{TreeLog: f.log, append: func(ctx context.Context, id string, seq int64, typ string, raw json.RawMessage) (session.TreeEvent, error) {
+	hook := logHook{SQLiteStore: f.log, append: func(ctx context.Context, id string, seq int64, typ string, raw json.RawMessage) (session.TreeEvent, error) {
 		if typ == taskState {
 			var state taskStateRecord
 			if err := json.Unmarshal(raw, &state); err != nil {
@@ -258,7 +258,7 @@ func TestCodexHostDoesNotReplyWhenParentRunningCommitFails(t *testing.T) {
 				return session.TreeEvent{}, session.ErrInvalidTreeInput
 			}
 		}
-		return f.log.AppendEvent(ctx, id, seq, typ, raw)
+		return appendFixtureEvent(f.log, ctx, id, seq, typ, raw)
 	}}
 	c, _ := f.open(t, hook, worktreeTestHooks{})
 	run := f.startOfficial(t, c, "run", nil)

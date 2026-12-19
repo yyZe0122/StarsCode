@@ -19,18 +19,15 @@ import (
 	"github.com/yyZe0122/starscode/v2/internal/coreclient"
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
 	"github.com/yyZe0122/starscode/v2/internal/modelcatalog"
-	"github.com/yyZe0122/starscode/v2/internal/session"
 )
 
-var inspectionIPCCaps = []string{
-	localipc.ModelMetadataRefresh, localipc.OfficialCLICheck, localipc.ProviderModelsDiscover, localipc.ProviderProbe,
-}
+var inspectionIPCCaps = []string{localipc.ModelMetadataRefresh, localipc.OfficialCLICheck, localipc.ProviderModelsDiscover, localipc.ProviderProbe}
 
 func openInspectionIPC(t *testing.T, dir string, factory engineFactory, transport updateRoundTrip) (*Core, *coreclient.Client, coreclient.Redial) {
 	t.Helper()
 	listener := newTestListener()
 	c, err := start(t.Context(), dir, startOptions{
-		listen: listener.listen, log: session.NewMemoryTreeLog(), factory: factory, anonymousHTTP: transport,
+		listen: listener.listen, log: memorySQLite(t), factory: factory, anonymousHTTP: transport,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -43,13 +40,13 @@ func openInspectionIPC(t *testing.T, dir string, factory engineFactory, transpor
 	}
 	conn, _ := dial(t.Context())
 	client, err := coreclient.Open(t.Context(), conn, coreclient.Handshake{
-		MinMinor: 7, MaxMinor: 7, Capabilities: []string{"tree"}, OptionalCapabilities: inspectionIPCCaps,
+		Capabilities: []string{localipc.GroupCore}, OptionalCapabilities: []string{localipc.GroupInspection},
 	}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = client.Close() })
-	if ack := client.Negotiated(); ack.InstanceID != c.InstanceID() || !slices.Equal(ack.Capabilities, append(inspectionIPCCaps, "tree")) {
+	if ack := client.Negotiated(); ack.InstanceID != c.InstanceID() || !slices.Equal(ack.Capabilities, []string{localipc.GroupCore, localipc.GroupInspection}) {
 		t.Fatalf("unexpected inspection handshake: %+v", ack)
 	}
 	return c, client, dial
@@ -143,12 +140,12 @@ func TestInspectionIPCEphemeral(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer c.Close()
-	peer, err := localipc.NewClient(conn, localipc.Hello{Major: 1, Minor: 7, Capabilities: append(inspectionIPCCaps, "tree")})
+	peer, err := localipc.NewClient(conn, localipc.Hello{Major: localipc.ProtocolMajor, Minor: localipc.ProtocolMinor, Capabilities: []string{localipc.GroupCore, localipc.GroupInspection}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer peer.Close()
-	if got := peer.Negotiated().Capabilities; !slices.Equal(got, []string{"tree"}) {
+	if got := peer.Negotiated().Capabilities; peer.Negotiated().Mode != localipc.ModeEphemeral || !slices.Equal(got, []string{localipc.GroupCore, localipc.GroupInspection}) {
 		t.Fatalf("ephemeral capabilities: %v", got)
 	}
 	for _, method := range inspectionIPCCaps {

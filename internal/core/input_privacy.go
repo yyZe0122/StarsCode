@@ -2,6 +2,7 @@ package core
 
 import (
 	"encoding/json"
+	"net/url"
 	"regexp"
 	"strings"
 
@@ -10,10 +11,76 @@ import (
 	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
+// This pattern also guards role names and persisted candidate fields directly.
+// Keep the stricter literal checks for newly supplied text out of event replay.
 var sensitiveInputFormat = regexp.MustCompile(
-	`(?i)\b(?:authorization|cookie|api-?key|x-auth|(?:x|auth|access|private|api)-token)["']?[ \t]*:[ \t]*["']?[^\s"']` +
+	`(?i)\b(?:authorization|cookie)["']?[ \t]*:[ \t]*["']?[^\s"']` +
+		`|\b(?:api-?key|x-auth|(?:x|auth|access|private|api)-token)["']?[ \t]*:[ \t]*["']?([^\s"']+)` +
 		`|-----BEGIN (?:[a-z0-9-]+ )*PRIVATE KEY(?: BLOCK)?-----` +
+		`|\b(sk-[a-z0-9_-]{8,}|gh[pousr]_[a-z0-9_]{8,}|github_pat_[a-z0-9_]{8,})` +
 		`|data:(?:image|audio|video)/[^,\s]+,`)
+
+// Exempt only entire example values. A second header, a real token or a
+// cookie suffix on the same line must still go through the credential checks.
+const sampleValue = `(?:x{4,}|(?:example|placeholder|your|changeme|dummy|test|sample)(?:[_-][a-z0-9_-]+)?)`
+const variableValue = `(?:\$[\w:]+|\$\{[\w.:]+\}|<[\w. -]+>)`
+
+var exampleHeader = regexp.MustCompile(`(?im)\b(?:authorization|cookie)["']?[ \t]*:[ \t]*["']?(?:` +
+	sampleValue + `|(?:bearer[ \t]+)?` + variableValue + `)(?:["']?[ \t]*\r?$|\x60|["'][ \t,}])`)
+
+var serviceToken = regexp.MustCompile(`\b(?:(?:AKIA|ASIA)[A-Z0-9]{16}\b|AIza[A-Za-z0-9_-]{35}` +
+	`|(?:xox[baprs]-|[sr]k_live_)[A-Za-z0-9_-]{12,}|(?i:bearer[ \t]+)?eyJ[\w-]{6,}\.[\w-]{6,}\.[\w-]{8,})`)
+
+var credentialAssignment = regexp.MustCompile(
+	`(?i)\b((?:[a-z0-9_-]+[_-])?(?:api[_-]?key|secret[_-]?key|private[_-]?key|api[_-]?secret|client[_-]?secret|(?:access|refresh|api|auth)[_-]?token)` +
+		`|aws_(?:secret_access_key|access_key_id|session_token)|(?:github|gh|gitlab)_token|database_url)["']?[ \t]*(?::?=|:)` +
+		`[ \t]*["'\x60]?([^\s"'\x60,;}\]]+)`)
+
+var exampleCredential = regexp.MustCompile(`(?i)^(?:` + variableValue +
+	`|(?:sk-|gh[pousr]_|github_pat_|xox[baprs]-|[sr]k_live_|AKIA|ASIA|AIza)?` + sampleValue + `)$`)
+
+var credentialReference = regexp.MustCompile(`^(?:\$\{|<|\{(?:env|file):|[\w.]+[\[(]|(?:process\.env|config|settings)\.)`)
+
+func sensitiveInput(text string) bool {
+	if !sensitiveInputFormat.MatchString(text) {
+		return false
+	}
+	for _, match := range sensitiveInputFormat.FindAllStringSubmatch(exampleHeader.ReplaceAllString(text, ""), -1) {
+		if !credentialReference.MatchString(match[1]) && !exampleCredential.MatchString(match[1]) &&
+			!exampleCredential.MatchString(match[2]) {
+			return true
+		}
+	}
+	return false
+}
+
+// Check complete values independently so a sample or reference never
+// exempts another assignment in the same command, object or code block.
+func sensitiveCredentialLiteral(text string) bool {
+	for _, token := range serviceToken.FindAllString(text, -1) {
+		if !exampleCredential.MatchString(token) {
+			return true
+		}
+	}
+	for _, match := range credentialAssignment.FindAllStringSubmatch(text, -1) {
+		key, value := match[1], match[2]
+		database := strings.EqualFold(key, "database_url")
+		if database {
+			u, err := url.Parse(value)
+			if err != nil || u.User == nil {
+				continue
+			}
+			value, _ = u.User.Password()
+		}
+		if value == "" || exampleCredential.MatchString(value) || !database && credentialReference.MatchString(value) {
+			continue
+		}
+		if database || len(value) >= 16 || len(value) >= 12 && strings.ContainsAny(value, "0123456789") {
+			return true
+		}
+	}
+	return false
+}
 
 // shouldWithholdInput checks the complete input or title before any shortening.
 // A superseded version may still be preparing a root or serving its children.
@@ -34,7 +101,7 @@ func (c *Core) shouldWithholdInput(text string) bool {
 			return true
 		}
 	}
-	return saved || sensitiveInputFormat.MatchString(text)
+	return saved || sensitiveInput(text) || sensitiveCredentialLiteral(text)
 }
 
 // Inspect unescaped display text before either the journal or a subscriber

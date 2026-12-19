@@ -2,10 +2,10 @@ package core
 
 import (
 	"context"
-	"encoding/json"
 	"slices"
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
+	"github.com/yyZe0122/starscode/v2/internal/driver/native"
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
 	"github.com/yyZe0122/starscode/v2/internal/session"
 	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
@@ -13,11 +13,12 @@ import (
 
 // Refs stay in wire order. The batch owns only newly staged attachments.
 type rootMediaAdmission struct {
-	refs   []providerapi.MediaRef
-	staged []providerapi.MediaRef
-	replay []providerapi.MediaRef
-	batch  *session.MediaBatch
-	life   context.Context
+	skipHistory bool
+	refs        []providerapi.MediaRef
+	staged      []providerapi.MediaRef
+	replay      []providerapi.MediaRef
+	batch       *session.MediaBatch
+	life        context.Context
 }
 
 func (m *rootMediaAdmission) finish(preserve bool) {
@@ -173,9 +174,6 @@ func (m *rootMediaAdmission) prepareResume(c *Core, workspaceID string, state *t
 	if choice.spec.Selection.BackendRef != "" {
 		treeID, committed = state.view.TreeID, state.media
 		replay = state.rootMedia(choice.spec.Selection)
-		if !p.VideoInput && slices.ContainsFunc(replay, providerapi.MediaRef.IsVideo) {
-			return errVideoNotNegotiated
-		}
 		for i, ref := range replay {
 			if ref.MediaID != state.rootMediaIDs[choice.spec.Selection.BackendRef][i] ||
 				ref.WorkspaceKey != key || ref.TreeID != treeID || ref.Validate() != nil {
@@ -186,12 +184,18 @@ func (m *rootMediaAdmission) prepareResume(c *Core, workspaceID string, state *t
 	if err := m.inspect(c, key, treeID, p.AttachmentList(), committed, p.VideoInput, ""); err != nil {
 		return err
 	}
+	if !p.VideoInput && slices.ContainsFunc(replay, providerapi.MediaRef.IsVideo) {
+		if len(m.refs) != 0 && !m.skipHistory {
+			return errVideoNotNegotiated
+		}
+		m.skipHistory = true
+	}
 	var historyBytes int
-	if w != nil && choice.adapter.kind == nativeDriver && (len(replay) != 0 && !replay[0].IsVideo() || len(m.refs) != 0 && !m.refs[0].IsVideo()) {
+	if w != nil && (len(replay) != 0 && !replay[0].IsVideo() || len(m.refs) != 0 && !m.refs[0].IsVideo()) {
 		var err error
-		replay, historyBytes, err = c.nativeImageHistory(w, choice, replay)
+		replay, historyBytes, err = native.ImageHistory(c.life, w.engine, choice.spec.Selection.BackendRef, replay)
 		if err != nil {
-			return err
+			return errStorage
 		}
 	}
 	if p.Handoff != nil {
@@ -200,8 +204,19 @@ func (m *rootMediaAdmission) prepareResume(c *Core, workspaceID string, state *t
 	if len(replay) != 0 || len(m.refs) != 0 {
 		historyBytes += imageInputBytes(choice.snapshot, p.Input, choice.adapter.kind == nativeDriver)
 	}
+	if m.skipHistory {
+		replay = nil
+	}
 	if err := c.checkMediaInputs(choice, replay, m.refs, historyBytes); err != nil {
-		return selectionFailure(err)
+		// Never drop a new attachment. Retry only local capability admission,
+		// before opening a handle, charging a request or reading old blobs.
+		if len(replay) == 0 || len(m.refs) != 0 {
+			return selectionFailure(err)
+		}
+		if err := c.checkMediaInputs(choice, nil, nil, historyBytes); err != nil {
+			return selectionFailure(err)
+		}
+		replay, m.skipHistory = nil, true
 	}
 	if err := m.reserve(c, key, treeID); err != nil {
 		return err
@@ -224,63 +239,9 @@ func (m *rootMediaAdmission) prepareResume(c *Core, workspaceID string, state *t
 	return nil
 }
 
-// The tree is the authorization ceiling. Only user images actually present
-// in this Native backend's unsummarized history are required on continuation.
-func (c *Core) nativeImageHistory(w *workspace, choice rootChoice, authorized []providerapi.MediaRef) ([]providerapi.MediaRef, int, error) {
-	reader, ok := w.engine.(interface {
-		SessionRecords(context.Context, string) ([]session.Record, error)
-	})
-	if !ok {
-		return nil, 0, errStorage
-	}
-	id := choice.spec.Selection.BackendRef
-	root, err := w.engine.GetSession(c.life, id)
-	if err != nil {
-		return nil, 0, errStorage
-	}
-	records, err := reader.SessionRecords(c.life, id)
-	if err != nil {
-		return nil, 0, errStorage
-	}
-	allowed := make(map[providerapi.MediaRef]int, len(authorized))
-	for _, ref := range authorized {
-		allowed[ref]++
-	}
-	var replay []providerapi.MediaRef
-	size := jsonTextBytes(root.Summary)
-	if root.SummaryReplay != nil {
-		size += len(root.SummaryReplay.Data)
-	}
-	for _, record := range records {
-		if record.ID <= root.SummaryThrough {
-			continue
-		}
-		msg := record.Message
-		// Count escaped content and opaque replay plus per-message and tool
-		// framing, including protocols that repeat the tool name on results.
-		raw, err := json.Marshal(msg)
-		if err != nil {
-			return nil, 0, errStorage
-		}
-		size += len(raw) + 256
-		for _, call := range msg.ToolCalls {
-			size += 256 + jsonTextBytes(call.Name) + jsonTextBytes(call.ID)
-		}
-		if msg.Role == providerapi.RoleUser {
-			for _, ref := range msg.MediaRefs() {
-				if allowed[ref] == 0 {
-					return nil, 0, errStorage
-				}
-				allowed[ref]--
-				replay = append(replay, ref)
-			}
-		}
-	}
-	return replay, size, nil
-}
-
 func (c *Core) rootMediaOptions(call *scheduledCall, opts *driver.TurnOptions) {
 	r := call.run
+	opts.SkipHistoryMedia = r.skipHistoryMedia
 	opts.Attachments = slices.Clone(r.rootInputMedia)
 	if len(opts.Attachments) == 1 {
 		opts.Media = &opts.Attachments[0]

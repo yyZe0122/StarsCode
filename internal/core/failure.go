@@ -7,6 +7,7 @@ import (
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
 	"github.com/yyZe0122/starscode/v2/internal/platform/agentenv"
 	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
+	"github.com/yyZe0122/starscode/v2/internal/workflow"
 	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
@@ -18,6 +19,9 @@ func terminalFailure(state string, adapter driverAdapter, err error) *providerap
 	}
 	if f := knownFailure(err); f != nil {
 		return f
+	}
+	if errors.Is(err, workflow.ErrInvalid) || errors.Is(err, driver.OutputTruncated) {
+		return providerapi.NewFailure("response_invalid")
 	}
 	if adapter.kind == officialDriver {
 		f := providerapi.OfficialFailure(adapter.id, "driver_unknown")
@@ -41,14 +45,6 @@ func knownFailure(err error) *providerapi.Failure {
 		return providerapi.NewFailure("config_invalid")
 	}
 	return nil
-}
-
-func compactCredentialFailure(snapshot *providerconfig.Snapshot) error {
-	if !snapshot.CompactCredentialsMissing() {
-		return nil
-	}
-	_, err := snapshot.Resolve(snapshot.Roles[providerconfig.RoleCompact])
-	return publicFailure("config_error", err)
 }
 
 func publicFailure(code localipc.CommandError, err error) error {

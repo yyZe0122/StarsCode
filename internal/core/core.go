@@ -25,8 +25,9 @@ import (
 )
 
 const (
-	idleTimeout = 60 * time.Second
-	closeGrace  = 3 * time.Second
+	idleTimeout     = 60 * time.Second
+	closeGrace      = 3 * time.Second
+	coreLockTimeout = 10 * time.Second
 )
 
 const errClosing = localipc.CommandError("core_closing")
@@ -44,7 +45,8 @@ type Core struct {
 	instance          string
 	server            *localipc.Server
 	log               treeLog
-	routing           *session.RoutingLog
+	ownedDB           *session.SQLiteStore
+	unlockDB          func() error
 	diag              *diagnostics.Log
 	hashProvider      func(string) diagnostics.ProviderID
 	factory           engineFactory
@@ -58,26 +60,27 @@ type Core struct {
 	codexPolicy       func(context.Context) error
 	anonymousHTTP     http.RoundTripper
 
-	mu          sync.Mutex
-	closing     bool
-	deadline    time.Time
-	active      int
-	idle        *time.Timer
-	idleEpoch   uint64
-	conns       map[net.Conn]struct{}
-	workspaces  []*workspace
-	trees       map[string]*turnTree
-	workers     sync.WaitGroup
-	done        chan struct{}
-	closeErr    error
-	shutdownErr error
-	inspections []*inspection
-	cliPreview  *cliUpdatePlan
-	installing  string
-	turns       map[*turn]struct{}
-	ready       []slotGrant
-	slots       int
-	slotLimit   int
+	mu             sync.Mutex
+	closing        bool
+	deadline       time.Time
+	active         int
+	idle           *time.Timer
+	idleEpoch      uint64
+	conns          map[net.Conn]struct{}
+	rootAdmissions map[string]int // pending turn admission by root worktree ID, -1 during removal
+	workspaces     []*workspace
+	trees          map[string]*turnTree
+	workers        sync.WaitGroup
+	done           chan struct{}
+	closeErr       error
+	shutdownErr    error
+	inspections    []*inspection
+	cliPreview     *cliUpdatePlan
+	installing     string
+	turns          map[*turn]struct{}
+	ready          []slotGrant
+	slots          int
+	slotLimit      int
 
 	configMu        sync.Mutex
 	quotaGeneration uint64
@@ -143,12 +146,6 @@ func start(ctx context.Context, configDir string, options startOptions) (*Core, 
 	if err != nil {
 		return nil, err
 	}
-	if options.log == nil {
-		options.log, err = session.OpenTreeLog(ep.ConfigDir())
-		if err != nil {
-			return nil, err
-		}
-	}
 	if options.listen == nil {
 		options.listen = endpoint.Listen
 	}
@@ -159,31 +156,67 @@ func start(ctx context.Context, configDir string, options startOptions) (*Core, 
 	if err != nil {
 		return nil, err
 	}
-	c, err := assembleCore(ep.ConfigDir(), drivers, options, false)
+	c, err := assembleCore(ctx, ep.ConfigDir(), drivers, options, false)
 	if err != nil {
 		_ = listener.Close()
 		return nil, err
 	}
 	c.endpoint, c.listener = ep, listener
 	c.workers.Add(1)
+	cleanup := !c.ephemeral && c.log.Persistent()
+	if cleanup {
+		c.workers.Add(1)
+	}
 	c.mu.Lock()
 	c.armIdleLocked()
 	c.mu.Unlock()
 	go c.accept()
+	if cleanup {
+		go c.cleanArchivedSessions()
+	}
 	return c, nil
 }
 
-func assembleCore(configDir string, drivers driverRegistry, options startOptions, ephemeral bool) (*Core, error) {
+func assembleCore(ctx context.Context, configDir string, drivers driverRegistry, options startOptions, ephemeral bool) (*Core, error) {
 	if options.factory == nil {
 		options.factory = openNative
 	}
-	routing, err := session.OpenRoutingLog(configDir, ephemeral || !options.log.Persistent())
-	if err != nil {
-		return nil, err
+	instance := session.NewID()
+	var owned *session.SQLiteStore
+	var unlock func() error
+	if options.log == nil {
+		// Only the owner of the database may recover commands. Injected
+		// journals are caller-owned and may be shared by several views.
+		defer func() {
+			if owned != nil {
+				_ = owned.Close()
+			}
+			if unlock != nil {
+				_ = unlock()
+			}
+		}()
+		var err error
+		if !ephemeral {
+			// The previous listener can be gone while writes still settle.
+			wait, cancel := context.WithTimeout(ctx, coreLockTimeout)
+			unlock, err = session.LockCore(wait, configDir)
+			cancel()
+			if err != nil {
+				return nil, err
+			}
+		}
+		owned, err = session.OpenSQLite(ctx, configDir, ephemeral)
+		if err != nil {
+			return nil, err
+		}
+		if _, err := owned.RecoverCommands(ctx, instance); err != nil {
+			return nil, err
+		}
+		options.log = owned
 	}
 	c := &Core{
-		routing:   routing,
-		configDir: configDir, ephemeral: ephemeral, instance: session.NewID(), log: options.log,
+		ownedDB: owned, unlockDB: unlock,
+		configDir: configDir, ephemeral: ephemeral, instance: instance, log: options.log,
 		factory: options.factory, drivers: drivers, idleFor: options.idleFor, done: make(chan struct{}),
 		conns: make(map[net.Conn]struct{}), trees: make(map[string]*turnTree),
 		turns:         make(map[*turn]struct{}),
@@ -206,23 +239,11 @@ func assembleCore(configDir string, drivers driverRegistry, options startOptions
 	}
 	rand.Read(c.configKey[:])
 	c.inUse = make(map[*providerconfig.Snapshot]snapshotUse)
-	capabilities := []string{
-		"tree", localipc.TurnSelection, localipc.TurnEffort, localipc.TurnRules, localipc.TurnDeadline, localipc.HumanInteractions, localipc.TurnHandoff, localipc.SharedContext,
-		localipc.LatestRoot, localipc.RootView, localipc.ListRoots, localipc.RootHistory, localipc.ConfigCatalog, localipc.DiagnosticsLogs,
-		localipc.TaskCancel, localipc.WorkspaceIndex, localipc.SessionAgentStatus, localipc.TaskHistory, localipc.TurnSteering, localipc.SessionManage,
-		localipc.AgentProfilesRead, localipc.AgentProfilesUse, localipc.ProfileModelCandidates, localipc.ProfileUsage, localipc.ModelUsage,
-		localipc.WorkflowsRead, localipc.WorkflowsUse, localipc.WorkflowsRun, localipc.WorkflowsControl, localipc.WorkflowsView,
-		localipc.WorkflowModelSelection, localipc.ListWorkflowRuns,
-		localipc.MediaAttachments, localipc.MediaRead, localipc.MediaOutput, localipc.MediaVideoInput, localipc.MediaImageChunked,
+	mode := localipc.ModePersistent
+	if ephemeral {
+		mode = localipc.ModeEphemeral
 	}
-	if !ephemeral {
-		capabilities = append(capabilities, localipc.WorkspaceDiff, localipc.WorkspaceGitSummary, localipc.MediaExport, localipc.ConfigManage, localipc.ModelRules, localipc.OfficialLocalAuth, localipc.AgentProfilesManage, localipc.WorkflowsManage,
-			localipc.ProviderProbe, localipc.ProviderModelsDiscover, localipc.PresetModelsDiscover, localipc.ModelMetadataRefresh,
-			localipc.OfficialCLICheck, localipc.OfficialSetupCheck, localipc.OfficialModelsDiscover, localipc.ModelFallbackNotice,
-			localipc.OfficialAccountRead, localipc.OfficialQuotaRead, localipc.OfficialCLIUpdatePreview, localipc.OfficialCLIUpdateApply,
-			localipc.ACPLocalCommand, localipc.ACPInspect)
-	}
-	server, err := localipc.NewServer(c.instance, capabilities, c)
+	server, err := localipc.NewServer(c.instance, mode, localipc.Groups(), c, c.log.Database())
 	if err != nil {
 		return nil, err
 	}
@@ -241,6 +262,7 @@ func assembleCore(configDir string, drivers driverRegistry, options startOptions
 		c.diag, _ = diagnostics.OpenLog(c.configDir)
 	}
 	c.recordDiagnostic(diagnostics.Info, diagnostics.CoreStart, diagnostics.OK, diagnostics.Fields{})
+	owned, unlock = nil, nil
 	return c, nil
 }
 
@@ -323,8 +345,14 @@ func (c *Core) beginLocked() {
 func (c *Core) endActivity() {
 	c.mu.Lock()
 	c.active--
+	idle := c.active == 0 && !c.closing && !c.ephemeral
 	c.armIdleLocked()
 	c.mu.Unlock()
+	if idle {
+		if err := c.log.Database().CheckpointTruncate(c.life); err != nil {
+			c.cleanupWarning("")
+		}
+	}
 	c.workers.Done()
 }
 
@@ -404,17 +432,30 @@ type engineShutdown struct {
 
 func (c *Core) shutdown(cause error, deadline time.Time, timer *time.Timer, conns []net.Conn, engines []engineShutdown) {
 	jobs := 1 + len(conns) + len(engines)
-	if c.listener != nil {
-		jobs++
-	}
 	results := make(chan shutdownResult, jobs)
 	runJob := func(job func() error) {
 		err := job()
 		results <- shutdownResult{err: err, doneAt: time.Now()}
 	}
-	if c.listener != nil {
-		go runJob(c.listener.Close)
-	}
+	storageClosed := make(chan struct{})
+	go runJob(func() error {
+		defer close(storageClosed)
+		var err error
+		if c.listener != nil {
+			err = c.listener.Close()
+		}
+		c.workers.Wait()
+		// An accepted write may outlive its connection and the caller of
+		// Close. Finish storage cleanup even if collectShutdown times out.
+		err = errors.Join(err, c.server.WaitWrites(context.Background()))
+		if c.ownedDB != nil {
+			err = errors.Join(err, c.ownedDB.CheckpointTruncate(context.Background()), c.ownedDB.Close())
+		}
+		if c.memorySessions != nil {
+			err = errors.Join(err, c.memorySessions.Close())
+		}
+		return err
+	})
 	for _, conn := range conns {
 		go runJob(func() error {
 			err := conn.Close()
@@ -427,20 +468,25 @@ func (c *Core) shutdown(cause error, deadline time.Time, timer *time.Timer, conn
 	for _, engine := range engines {
 		go runJob(func() error { return engine.engine.CloseBy(engine.deadline) })
 	}
-	go runJob(func() error {
-		c.workers.Wait()
-		err := c.server.WaitWrites(c.cutoff)
-		if c.memorySessions != nil {
-			err = errors.Join(err, c.memorySessions.Close())
-		}
-		return err
-	})
 	closeErr := collectShutdown(deadline, jobs, results, c.cutoff.Done())
 	c.mu.Lock()
 	c.closeErr = errors.Join(cause, closeErr, c.shutdownErr)
 	c.mu.Unlock()
 	c.stopDiagnostics(c.closeErr)
 	timer.Stop()
+	if c.unlockDB != nil {
+		select {
+		case <-storageClosed:
+			c.closeErr = errors.Join(c.closeErr, c.unlockDB())
+		default:
+			// Timed out. Publish the deadline error now, but keep the lock
+			// until the last writer and the database have actually closed.
+			close(c.done)
+			<-storageClosed
+			_ = c.unlockDB()
+			return
+		}
+	}
 	close(c.done)
 }
 

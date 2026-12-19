@@ -80,7 +80,7 @@ func expandSkill(lang promptlang.Language, catalog *skillcatalog.Catalog, comman
 }
 
 const (
-	maxSkillPromptTokens = 1024
+	maxSkillPromptTokens = 2048
 	skillPromptHeading   = "\n\nAvailable skills (load with skill_view):\n"
 	skillPromptOmitted   = "More skills are available via skills_list and skill_view.\n"
 )

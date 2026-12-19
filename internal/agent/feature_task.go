@@ -20,7 +20,7 @@ import (
 func NativeCapabilities() driver.Capabilities {
 	return driver.Capabilities{
 		Modes: []driver.Mode{driver.Agent, driver.Plan}, Effects: driver.AllEffects,
-		StrictPlan: true, NativeResume: true, ContextRecall: true,
+		StrictPlan: true, PermissionRules: true, NativeResume: true, ContextRecall: true,
 		ImageInput: true, ImageOutput: true, VideoInput: true,
 		MaxImagesPerTurn: providerapi.MaxImagesPerTurn, MaxImageBytes: providerapi.MaxInputImageBytes,
 		ContextUsage: true,
@@ -187,6 +187,7 @@ func (e *Engine) registerDirectTask(r *tools.Registry, s session.Session, option
 			id := selection.BackendRef
 			childOptions := RunOptions{
 				PromptLanguage: lang,
+				Approve:        options.Approve,
 				Selection:      &selection, Rules: &rules,
 				Emit: func(event Event) { event.TaskID = id; options.emit(event) },
 				taskStart: func() (driver.RuleReceipt, error) {
@@ -221,17 +222,19 @@ func taskResult(lang promptlang.Language, out driver.TaskResult) tools.Result {
 	out = out.ForToolIn(lang)
 	node, text, err := out.Node, out.Text, out.Err
 	result := map[string]string{"result": text}
-	if err != nil {
-		result["error"] = toolFailureCode(err)
-	}
+	out.AddToolError(result, "turn_unknown")
 	digestInput, _ := json.Marshal(result)
 	node.AddReceipt(result)
-	result["result"] = tools.BoundTextFor(lang, text, 10000)
+	result["result"] = tools.BoundTextFor(lang, text, driver.MaxTaskResultBytes)
 	encoded, _ := json.Marshal(result)
 	return tools.Result{Text: string(encoded), Failed: err != nil, Digest: sha256.Sum256(digestInput)}
 }
 
 func (e *Engine) runHostedTask(ctx, parentCtx context.Context, workspace string, node driver.AdmittedNode, req taskRequest, rules *driver.RuleBundle, parentOptions RunOptions, turn driver.TurnOptions, budget *runBudget) (text string, err error) {
+	ceiling := driver.Selection{Permission: parentOptions.permission, PermissionTier: parentOptions.PermissionTier, PermissionRules: e.permissionRules.Summary()}
+	if err := node.Selection.CheckPermissionCeiling(ceiling); err != nil {
+		return "", err
+	}
 	ctx, cancel := budget.taskContext(ctx, parentCtx, node.ParentRef, node.Budget)
 	defer cancel()
 	ctx, finish, err := e.beginRun(ctx)
@@ -281,6 +284,9 @@ func (e *Engine) runTaskSession(ctx context.Context, node driver.AdmittedNode, p
 		return "", driver.TaskBudgetExceeded
 	}
 	selected := node.Selection
+	if err := e.checkPermissionSelection(selected); err != nil {
+		return "", err
+	}
 	workspace := node.Workspace
 	var root *os.Root
 	if node.WorktreeKey != "" {
@@ -334,9 +340,10 @@ func (e *Engine) runTaskSession(ctx context.Context, node driver.AdmittedNode, p
 	}
 	options := RunOptions{
 		PromptLanguage: turn.PromptLanguage,
+		Approve:        turn.Approve,
 		ModelCall:      turn.ModelCall,
 		Selection:      &selected, Rules: rules, Emit: turn.Emit, Tasks: turn.Tasks, taskParentID: node.ParentTaskID, ChildFinal: turn.ChildFinal,
-		CompactModel: node.CompactModel, Effort: node.Effort, Candidate: turn.Candidate,
+		CompactModel: node.CompactModel, CheckCompact: turn.CheckCompact, Effort: node.Effort, Candidate: turn.Candidate,
 		Attachments: turn.Attachments, Media: turn.Media, ReadMedia: turn.ReadMedia, WriteImage: turn.WriteImage, WorkflowPlanet: turn.WorkflowPlanet,
 		taskWorkspace: workspace, worktree: root,
 		taskStart: func() (driver.RuleReceipt, error) { return turn.TaskStarted(rules.Summary()) },
@@ -386,7 +393,8 @@ func (e *Engine) selectTask(ctx context.Context, parent session.Session, env too
 			return driver.Selection{}, driver.InvalidSelection
 		}
 	}
-	selection := driver.Selection{Driver: driver.NativeID, Role: driver.RoleGeneral, RequestedMode: driver.Mode(parent.Mode)}
+	selection := driver.Selection{Driver: driver.NativeID, Role: driver.RoleGeneral, RequestedMode: driver.Mode(parent.Mode),
+		PermissionTier: env.PermissionTier, PermissionRules: e.permissionRules.Summary()}
 	features := providerconfig.EffectPermissions(e.Config, e.mcp)
 	a := driver.Admission{Ancestor: features, Requested: features &^ driver.Task, Resume: req.ID != ""}
 	if env.Permission != nil {
@@ -419,7 +427,7 @@ func (e *Engine) selectTask(ctx context.Context, parent session.Session, env too
 	}
 	if saved.Driver != "" {
 		selection.Role, selection.BackendRef, ref = saved.Role, req.ID, saved.Model
-		a.NodeLimit = &saved.Permission
+		a.Ceiling = &saved
 	} else if req.ID != "" {
 		child, err := e.store.Get(ctx, req.ID)
 		if err != nil {

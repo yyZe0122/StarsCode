@@ -7,7 +7,6 @@ import (
 
 	"github.com/yyZe0122/starscode/v2/internal/contextpack"
 	"github.com/yyZe0122/starscode/v2/internal/driver"
-	"github.com/yyZe0122/starscode/v2/internal/driver/codex"
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
 	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
 	"github.com/yyZe0122/starscode/v2/internal/session"
@@ -26,7 +25,7 @@ type handoffPreparation struct {
 
 // Both preview and admission run under the tree lock. Only admission holds
 // the turn lease. Neither step writes the draft or opens a backend.
-func (c *Core) buildHandoff(t *turnTree, snapshot *providerconfig.Snapshot, params localipc.StartTurnParams, request *localipc.HandoffContext, edited *string, noHistory bool) (handoffPreparation, error) {
+func (c *Core) buildHandoff(t *turnTree, snapshot *providerconfig.Snapshot, params localipc.StartTurnParams, request *localipc.HandoffContext, edited *string, noHistory bool, systemPrompt *string) (handoffPreparation, error) {
 	var p handoffPreparation
 	s := t.state
 	target, err := c.checkHandoffTarget(s, params)
@@ -58,6 +57,12 @@ func (c *Core) buildHandoff(t *turnTree, snapshot *providerconfig.Snapshot, para
 		if err != nil {
 			return p, err
 		}
+		if systemPrompt != nil {
+			if err := c.applyTurnPrompt(&p.choice, systemPrompt); err != nil {
+				return p, err
+			}
+			p.record.RulesSHA256 = p.choice.spec.Rules.SHA256()
+		}
 		if edited == nil {
 			p.body, err = c.handoffDraft(s, p.choice.spec.PromptLanguage, p.choice.spec.Selection.Permission, !noHistory && s.rootProfile == (profileRecord{}))
 			if err != nil {
@@ -76,6 +81,9 @@ func (c *Core) buildHandoff(t *turnTree, snapshot *providerconfig.Snapshot, para
 		ctx := *request
 		p.choice, err = c.sharedHandoffChoice(t, snapshot, params, target, &ctx, &p.record)
 		if err != nil {
+			return p, err
+		}
+		if err := c.applyTurnPrompt(&p.choice, systemPrompt); err != nil {
 			return p, err
 		}
 		p.record.RulesSHA256 = p.choice.spec.Rules.SHA256()
@@ -118,16 +126,13 @@ func handoffQuestion(size int, digest string) string {
 }
 
 func (s *treeState) checkHandoffAccess(target driver.Selection, request string) error {
-	if !s.allowsShared() {
-		return nil
-	}
 	for _, a := range s.handoffs {
 		if a.reason == string(driver.HandoffUnconfirmed) && (a.record.Source.Seq == s.selectionSeq ||
 			sharedKey(a.target) == sharedKey(target) || request != "" && a.record.RequestSHA256 == request) {
 			return driver.HandoffUnconfirmed
 		}
 	}
-	if request == "" {
+	if s.allowsShared() && request == "" {
 		if _, ok := s.sharedTarget(target); ok || s.sharedRestricted() {
 			return driver.InvalidHandoff
 		}
@@ -140,7 +145,7 @@ func (s *treeState) replacementReason(old rootBinding, point driver.ResumePoint)
 	switch {
 	case s.sharedWithdrawn(previous):
 		return string(errContextWithdrawn)
-	case previous.Driver != driver.NativeID && previous.Driver != codex.ID:
+	case publishedV2DriverRules[previous.Driver].validProgress == nil:
 		return "resume_unsupported"
 	case point == (driver.ResumePoint{}):
 		return "resume_point_missing"
@@ -152,12 +157,6 @@ func (s *treeState) replacementReason(old rootBinding, point driver.ResumePoint)
 func (c *Core) sharedHandoffChoice(t *turnTree, snapshot *providerconfig.Snapshot, params localipc.StartTurnParams, target driver.Selection, request *localipc.HandoffContext, h *handoffRecord) (rootChoice, error) {
 	s := t.state
 	source := s.rootEvidence()
-	if source.PermissionMode == "approval" {
-		instance, err := snapshot.OfficialInstance(s.selection.Driver, s.selection.Provider)
-		if err != nil || instance.PermissionMode() != "approval" {
-			return rootChoice{}, selectionFailure(driver.PermissionUnsupported)
-		}
-	}
 	if source.HostTools.RecallRegistered && !params.AllowRecall || source.HostTools.GenerateImageRegistered && !params.MediaOutput {
 		return rootChoice{}, selectionFailure(driver.PermissionUnsupported)
 	}
@@ -171,16 +170,8 @@ func (c *Core) sharedHandoffChoice(t *turnTree, snapshot *providerconfig.Snapsho
 	}
 	previous := driver.Selection(old.Selection)
 	bound := s.rootBackends[identityOf(previous)]
-	if err := c.verifySession(snapshot, previous, bound.binding); err != nil {
+	if err := c.verifyConnection(snapshot, previous, bound.binding); err != nil {
 		return rootChoice{}, err
-	}
-	if d := bound.binding.Drawing.Dedicated; d.Model != "" {
-		if err := c.verifyCompact(snapshot, d); err != nil {
-			return rootChoice{}, err
-		}
-		if _, err := c.drawingModel(snapshot, d.Model); err != nil {
-			return rootChoice{}, bindingFailure(err)
-		}
 	}
 	// Always validate the old connection and its effective tool ceiling before
 	// offering a replacement. An unavailable permission cannot authorize Open.
@@ -197,8 +188,13 @@ func (c *Core) sharedHandoffChoice(t *turnTree, snapshot *providerconfig.Snapsho
 		choice.binding.profile != nil && *choice.binding.profile != bound.acpProfile {
 		return rootChoice{}, errConnectionChanged
 	}
-	if previous.Driver == codex.ID && (bound.toolsSHA256 != "" || choice.spec.RecallRegistered) && bound.toolsSHA256 != codex.ToolsSHA256(choice.spec.HostTools, bound.registrationLanguage) {
-		return rootChoice{}, selectionFailure(driver.BindingMismatch)
+	if check := choice.adapter.checkRegistration; check != nil {
+		if err := check(choice.spec.HostTools, bound.registrationLanguage, bound.toolsSHA256); err != nil {
+			return rootChoice{}, selectionFailure(err)
+		}
+	}
+	if resumeErr == nil && !choice.adapter.caps.ProgressProof {
+		return rootChoice{}, selectionFailure(driver.HandoffResumeUnverified)
 	}
 	h.Previous = &old
 	if resumeErr != nil {
@@ -224,25 +220,23 @@ func (c *Core) sharedHandoffChoice(t *turnTree, snapshot *providerconfig.Snapsho
 			}
 		}
 	}
+	media := rootMediaAdmission{skipHistory: params.SkipHistoryMedia != nil && *params.SkipHistoryMedia}
 	if h.Reason != "" {
-		var media rootMediaAdmission
 		if err := media.prepareResume(c, s.workspaceID, s, choice, params, nil); err != nil {
 			return rootChoice{}, err
 		}
 		h.Action = "replace"
 		open, err := c.chooseExistingRoot(snapshot, s, params, s.selection, s.limits, true)
-		if err == nil && previous.Driver != driver.NativeID && open.spec.Selection.Permission != bound.permission {
+		if err == nil && choice.adapter.kind == officialDriver && open.spec.Selection.Permission != bound.permission {
 			return rootChoice{}, selectionFailure(driver.PermissionUnsupported)
 		}
 		return open, err
 	}
 	h.Action, h.Point = "resume", &point
-	choice.spec.ResumeHandoff = &point
 	if slices.ContainsFunc(s.rootMedia(previous), providerapi.MediaRef.IsVideo) {
 		choice.evidence.Drawing.Active = false
 	}
 	if params.Handoff == nil {
-		var media rootMediaAdmission
 		if err := media.prepareResume(c, s.workspaceID, s, choice, params, nil); err != nil {
 			return rootChoice{}, err
 		}
@@ -256,7 +250,7 @@ func (c *Core) sharedHandoffChoice(t *turnTree, snapshot *providerconfig.Snapsho
 // Its leased first request is still checked against the real packed history.
 func (s *treeState) handoffBudget(choice rootChoice, inputBytes int) (int, error) {
 	spec := choice.spec
-	if spec.Selection.Driver != driver.NativeID {
+	if choice.adapter.kind != nativeDriver {
 		return driver.MaxHandoffBytes, nil
 	}
 	model, err := choice.snapshot.Resolve(spec.Selection.Model)
@@ -269,7 +263,7 @@ func (s *treeState) handoffBudget(choice rootChoice, inputBytes int) (int, error
 	}
 	const framingAndTools = 2048
 	reserve := int64(framingAndTools)
-	if spec.ResumeHandoff != nil {
+	if spec.Selection.BackendRef != "" {
 		if measured := s.rootBackends[identityOf(spec.Selection)].nativeTokens; measured > 0 {
 			// The last main request already included tools, media and the
 			// retained history. Earlier turns may have been summarized.

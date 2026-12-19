@@ -16,11 +16,11 @@ import (
 )
 
 func TestRenameRootSubscriptionsAndHistory(t *testing.T) {
-	log, dir, id := session.NewMemoryTreeLog(), t.TempDir(), session.NewID()
+	log, dir, id := memorySQLite(t), t.TempDir(), session.NewID()
 	appendRootViewRun(t, log, id, 0, rootViewRecordedStart(t, dir, id), "first")
 	listener := newTestListener()
 	hot := startTestCore(t, configHome(t), listener, log, nil)
-	live := versionedPeer(t, listener, 6, "tree")
+	live := versionedPeer(t, listener, localipc.GroupCore)
 	warm, incremental := startRootViewReader(t, t.TempDir(), log, nil)
 	view := func(c *Core) localipc.RootViewSnapshot {
 		t.Helper()
@@ -110,15 +110,15 @@ func TestRenameRootSubscriptionsAndHistory(t *testing.T) {
 func TestRenameRootConfirmation(t *testing.T) {
 	for _, fault := range []string{"none", "mismatch", "failed", "conflict"} {
 		t.Run(fault, func(t *testing.T) {
-			log, dir, id := session.NewMemoryTreeLog(), t.TempDir(), session.NewID()
+			log, dir, id := memorySQLite(t), t.TempDir(), session.NewID()
 			appendRootViewRun(t, log, id, 0, rootViewRecordedStart(t, dir, id), "reply")
 			p := localipc.RenameRootParams{Workspace: dir, TreeID: id, BaseHeadSeq: 3, Title: "SENSITIVE"}
-			hook := logHook{TreeLog: log}
+			hook := logHook{SQLiteStore: log}
 			hook.append = func(ctx context.Context, tree string, seq int64, typ string, raw json.RawMessage) (session.TreeEvent, error) {
 				if fault == "conflict" && seq == 3 {
 					appendSelectionTestRow(t, log, tree, seq, rootRenamed, renameRecord{Title: "won"})
 				}
-				row, err := log.AppendEvent(ctx, tree, seq, typ, raw)
+				row, err := appendFixtureEvent(log, ctx, tree, seq, typ, raw)
 				if err != nil {
 					return row, err
 				}
@@ -179,7 +179,7 @@ func TestRenameRootStrictReplayAndPageScope(t *testing.T) {
 			t.Fatalf("accepted bad root.renamed record %s", raw)
 		}
 	}
-	log, dir := session.NewMemoryTreeLog(), t.TempDir()
+	log, dir := memorySQLite(t), t.TempDir()
 	first, second := strings.Repeat("a", 32), strings.Repeat("b", 32)
 	appendRootViewRun(t, log, first, 0, rootViewRecordedStart(t, dir, first), "reply")
 	appendSelectionTestRow(t, log, first, 3, rootRenamed, renameRecord{Title: "first"})

@@ -73,11 +73,11 @@ func TestMediaGenerationNative(t *testing.T) {
 	var c *Core
 	var candidate session.TreeEvent
 	var confirms int
-	hook := logHook{TreeLog: log, append: func(ctx context.Context, id string, seq int64, typ string, raw json.RawMessage) (session.TreeEvent, error) {
+	hook := logHook{SQLiteStore: log, append: func(ctx context.Context, id string, seq int64, typ string, raw json.RawMessage) (session.TreeEvent, error) {
 		if bytes.Contains(raw, []byte(encoded)) || bytes.Contains(raw, []byte(generationWebP)) {
 			t.Error("media bytes in tree")
 		}
-		row, err := log.AppendEvent(ctx, id, seq, typ, raw)
+		row, err := appendFixtureEvent(log, ctx, id, seq, typ, raw)
 		if err == nil && typ == runFinished {
 			candidate = row
 			return row, session.ErrTreeCommitUnknown
@@ -135,7 +135,7 @@ func TestMediaGenerationFailedTurn(t *testing.T) {
 	writeGenerationConfig(t, config, server.URL)
 	writeCoreRule(t, dir, ".starscode/AGENTS.md", "fixture rules")
 	calls := make(chan workflowStarCall, 1)
-	log := session.NewMemoryTreeLog()
+	log := memorySQLite(t)
 	c := startTestCore(t, config, newTestListener(), log, func(_ context.Context, _, path string, _ agent.OpenOptions) (workspaceEngine, error) {
 		return workflowStarEngine{&testEngine{dir: path, store: session.NewMemory()}, calls}, nil
 	})
@@ -236,7 +236,7 @@ func TestMediaGenerationPlanet(t *testing.T) {
 	save := workflowForCore(t, config, star, planet)
 	save.Workflow.Nodes[2].Outputs = []workflow.Port{{PortID: "picture", TypeID: "draft", Modality: "image"}}
 	save.Workflow.Limits.MaxTotalAttempts = 2
-	log := session.NewMemoryTreeLog()
+	log := memorySQLite(t)
 	c, _, calls := startTaskTreeCore(t, config, log, session.NewMemory())
 	saved, err := c.WorkflowSave(t.Context(), save)
 	if err != nil {

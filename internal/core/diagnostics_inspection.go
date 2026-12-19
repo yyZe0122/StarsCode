@@ -19,7 +19,7 @@ type inspectionDiagnostic struct {
 // A credential lookup follows a successful declaration lookup. A revision
 // alone is insufficient: even an undecodable config can have one.
 func (i *inspection) diagnosticProvider(targetErr error) diagnostics.ProviderID {
-	if targetErr == nil || errors.Is(targetErr, providerconfig.ErrCredentialUnavailable) {
+	if i.providerID != "" && (targetErr == nil || errors.Is(targetErr, providerconfig.ErrCredentialUnavailable)) {
 		return i.core.hashProvider(i.providerID)
 	}
 	return diagnostics.ProviderID{}

@@ -14,7 +14,6 @@ import (
 const (
 	taskCall        = "item/tool/call"
 	dynamicToolItem = "dynamicToolCall"
-	taskToolTimeout = 10 * time.Minute // same wall-clock limit as the Native task tool
 )
 
 func (h *Handle) hostTools() driver.HostTools {
@@ -67,10 +66,7 @@ func (h *Handle) taskInteraction(turn *turnProjection, req serverInteraction, ta
 		}
 	}
 	if err == nil {
-		timeout := taskToolTimeout
-		if tasks.ToolTimeout > 0 {
-			timeout = min(timeout, tasks.ToolTimeout)
-		}
+		timeout := driver.HostToolTimeout(call.Tool == "task", tasks.ToolTimeout)
 		work.Deadline = time.Now().Add(timeout)
 		req.task = &work
 	}
@@ -114,26 +110,13 @@ func (r serverInteraction) taskResponse(out driver.TaskResult, lang promptlang.L
 	out = out.ForToolIn(lang)
 	data := map[string]string{"result": boundTaskText(out.Text)}
 	out.Node.AddReceipt(data)
-	if out.Err != nil {
-		// Do not include untrusted backend or transport error bodies.
-		var selection driver.SelectionError
-		switch {
-		case errors.As(out.Err, &selection):
-			data["error"] = string(selection)
-		case errors.Is(out.Err, context.DeadlineExceeded):
-			data["error"] = "deadline_exceeded"
-		case errors.Is(out.Err, context.Canceled):
-			data["error"] = "cancelled"
-		default:
-			data["error"] = "task_failed"
-		}
-	}
+	out.AddToolError(data, "task_failed")
 	text, _ := json.Marshal(data)
 	return taskResponse{Success: out.Err == nil, Content: []inputText{{Type: "inputText", Text: string(text)}}}
 }
 
 func boundTaskText(s string) string {
-	const maxBytes = 10000
+	const maxBytes = driver.MaxTaskResultBytes
 	if len(s) <= maxBytes {
 		return s
 	}

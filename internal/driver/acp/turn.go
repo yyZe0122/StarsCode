@@ -175,6 +175,9 @@ func (h *Handle) runTurn(req turnRequest) (string, error) {
 			return req.opts.HandoffApplied(handoff.SHA256())
 		}
 	}
+	if h.inlineRules {
+		req.input = h.rules.WithInput(req.input)
+	}
 	if len(req.opts.Attachments) > 0 {
 		t.replay.Store(&userReplay{ref: h.ref, window: id, images: req.opts.Attachments})
 		defer t.replay.Store(nil)
@@ -264,9 +267,6 @@ func (h *Handle) preparePrompt(ctx context.Context, req turnRequest) error {
 		if h.resuming || opts.HandoffApplied == nil || opts.Handoff.Bytes() == 0 || !driver.ValidHandoffInput(req.input) || opts.Media != nil || len(opts.Attachments) != 0 ||
 			opts.WriteImage != nil || opts.WorkflowPlanet || opts.Tasks.WorkflowStar || opts.Tasks.Parent.TaskID != opts.Tasks.Parent.TreeID {
 			return driver.InvalidHandoff
-		}
-		if h.rules.Text != "" {
-			return driver.RulesError
 		}
 	}
 	if !utf8.ValidString(req.input) {

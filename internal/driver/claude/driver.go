@@ -13,6 +13,7 @@ import (
 	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/platform/agentenv"
 	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
+	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
 const (
@@ -33,7 +34,14 @@ func ValidModelID(model string) bool {
 
 var ErrInterrupted = fmt.Errorf("Claude Code interrupted the turn: %w", context.Canceled)
 
+type Binding struct {
+	ModelID   string
+	Scope     string
+	PriorCost providerapi.Cost
+}
+
 type Driver struct {
+	binding   Binding
 	instance  providerconfig.OfficialInstance
 	configDir string
 	ephemeral bool
@@ -41,13 +49,13 @@ type Driver struct {
 
 var _ driver.Driver = Driver{}
 
-func NewDriver(instance providerconfig.OfficialInstance, configDir string, ephemeral bool) Driver {
-	return Driver{instance: instance, configDir: configDir, ephemeral: ephemeral}
+func NewDriver(instance providerconfig.OfficialInstance, configDir string, ephemeral bool, binding Binding) Driver {
+	return Driver{binding: binding, instance: instance, configDir: configDir, ephemeral: ephemeral}
 }
 
 func (Driver) Describe() driver.Capabilities {
 	return driver.Capabilities{
-		Modes: []driver.Mode{driver.Agent}, Effects: driver.MutatingEffects | driver.Task,
+		Modes: []driver.Mode{driver.Agent}, Effects: driver.MutatingEffects | driver.Task, PermissionRules: true,
 		CanBeChild: true, HostTasks: true, NativeResume: true, NeedsApprovalBridge: true, SupportsHandoff: true, ContextRecall: true,
 		ImageInput: true, MaxImagesPerTurn: maxImagesPerTurn, MaxImageBytes: maxImageBytes,
 		MaxImageRequestBytes: maxImageRequestBytes, ContextUsage: true, Notifications: true,
@@ -56,19 +64,24 @@ func (Driver) Describe() driver.Capabilities {
 
 // CheckSelection validates the two supported tool registration profiles.
 func CheckSelection(s driver.Selection) error {
+	_, err := selectionDenials(s)
+	return err
+}
+
+func selectionDenials(s driver.Selection) ([]string, error) {
 	if s.Driver != ID {
-		return driver.BindingMismatch
+		return nil, driver.BindingMismatch
 	}
-	if s.RequestedMode == driver.Plan || s.Mode == driver.Plan || s.Role == driver.RoleExplore {
-		return driver.StrictPlanUnsupported
+	if err := s.CheckOfficialTier(); err != nil {
+		return nil, err
 	}
 	if s.RequestedMode != driver.Agent || s.Mode != driver.Agent {
-		return driver.InvalidSelection
+		return nil, driver.InvalidSelection
 	}
 	if s.Permission != driver.MutatingEffects && s.Permission != driver.MutatingEffects|driver.Task {
-		return driver.PermissionUnsupported
+		return nil, driver.PermissionUnsupported
 	}
-	return nil
+	return nativeDenials(s.PermissionRules)
 }
 
 func (d Driver) Open(ctx context.Context, spec driver.TurnSpec) (driver.Handle, error) {
@@ -86,13 +99,11 @@ func (d Driver) Resume(ctx context.Context, backendRef string, spec driver.TurnS
 }
 
 func (d Driver) bind(ctx context.Context, ref string, spec driver.TurnSpec) (_ driver.Handle, err error) {
-	if spec.ResumeHandoff != nil {
-		return nil, driver.HandoffResumeUnverified
-	}
 	if d.ephemeral {
 		return nil, fmt.Errorf("%w: Claude Code requires persistent authentication", providerconfig.ConfigError)
 	}
-	if err := CheckSelection(spec.Selection); err != nil {
+	names, err := selectionDenials(spec.Selection)
+	if err != nil {
 		return nil, err
 	}
 	if err := spec.CheckHostTools(); err != nil {
@@ -100,7 +111,7 @@ func (d Driver) bind(ctx context.Context, ref string, spec driver.TurnSpec) (_ d
 	}
 	provider, model, ok := driver.SplitModelRef(spec.Selection.Model)
 	if !ok || d.instance.Driver() != ID || !driver.ValidMachineID(d.instance.ID()) ||
-		provider != d.instance.ID() || provider != spec.Selection.Provider || model != spec.ModelID || !ValidModelID(model) {
+		provider != d.instance.ID() || provider != spec.Selection.Provider || model != d.binding.ModelID || !ValidModelID(model) {
 		return nil, driver.BindingMismatch
 	}
 	effort := spec.EffectiveEffort(d.instance.ModelEffort(model))
@@ -115,11 +126,14 @@ func (d Driver) bind(ctx context.Context, ref string, spec driver.TurnSpec) (_ d
 	if err := workError(startup); err != nil {
 		return nil, err
 	}
-	launch, err := agentenv.Prepare(d.instance, d.configDir, spec.Workspace, d.ephemeral)
+	launch, err := agentenv.PrepareContext(startup, d.instance, d.configDir, spec.Workspace, d.ephemeral)
 	if err != nil {
 		return nil, err
 	}
 	defer launch.Use.ReleaseOnError(&err)
+	if launch.OfficialScope != d.binding.Scope {
+		return nil, driver.BindingMismatch
+	}
 	if err := probeVersion(startup, launch); err != nil {
 		return nil, fmt.Errorf("%w: Claude Code version probe: %w", providerconfig.ConfigError, err)
 	}
@@ -133,15 +147,19 @@ func (d Driver) bind(ctx context.Context, ref string, spec driver.TurnSpec) (_ d
 		source, sessionFlag = "startup", "--session-id="
 	}
 	denied := disallowedTools
-	permissionMode := "bypassPermissions"
-	if spec.RequireApproval || d.instance.PermissionMode() == "approval" {
-		permissionMode = "default"
+	permissionMode := "default"
+	if spec.FullAccess(d.instance.PermissionMode() == "full") {
+		permissionMode = "bypassPermissions"
 	}
 	args := launch.ArgsPrefix
 	if spec.HostTools != (driver.HostTools{}) {
 		denied = disallowedDelegation
 		args = append(args, "--mcp-config", taskMCPConfig)
 		launch.Env = append(launch.Env, "MCP_CONNECTION_NONBLOCKING=0")
+	}
+	if len(names) != 0 {
+		denied += "," + strings.Join(names, ",")
+		startup = context.WithValue(startup, requiredDenialsKey{}, names)
 	}
 	args = append(args,
 		"-p", "--input-format", "stream-json", "--output-format", "stream-json",
@@ -154,7 +172,7 @@ func (d Driver) bind(ctx context.Context, ref string, spec driver.TurnSpec) (_ d
 	if effort != "" {
 		args = append(args, "--effort", effort)
 	}
-	h, err := bindSession(ctx, startup, launchCommand(launch, args...), ref, launch.Dir, source, permissionMode, spec)
+	h, err := bindSession(ctx, startup, launchCommand(launch, args...), ref, launch.ClaudeVersion, source, permissionMode, spec, d.binding)
 	if err != nil {
 		return nil, err
 	}

@@ -103,7 +103,7 @@ func TestNativeConcurrentTreesAndResumedReadOnlyTask(t *testing.T) {
 		"worker":{"options":{"baseURL":%q},"models":{"fallback":{},"vendor/explicit":{"id":"wire-explicit"}}}},
 		"chat":{"compaction":{"enabled":false},"web":{"enabled":false},"task":{"max_depth":1}},
 		"mcp":{"servers":{"probe":{"type":"http","url":%q}}}}`, provider.URL, provider.URL, mcp.URL))
-	l, log := newTestListener(), session.NewMemoryTreeLog()
+	l, log := newTestListener(), memorySQLite(t)
 	c := startTestCore(t, config, l, log, openNative)
 	start := func(c *Core, p localipc.StartTurnParams) localipc.StartTurnResult {
 		t.Helper()
@@ -156,7 +156,7 @@ func TestNativeConcurrentTreesAndResumedReadOnlyTask(t *testing.T) {
 	awaitTurn(t, l, resumed, completed)
 	tasks = taskSelections(t, readTree(t, log, plan.TreeID))
 	if len(tasks) != 2 || tasks[1].BackendRef != childID || tasks[0].Model != tasks[1].Model || tasks[0].Role != tasks[1].Role ||
-		tasks[1].RequestedMode != driver.Agent || tasks[1].Mode != driver.Plan || tasks[1].Permission != 0 || childRequests.Load() != 2 {
+		tasks[1].RequestedMode != driver.Agent || tasks[1].PermissionTier != driver.TierPlan || tasks[1].Mode != driver.Plan || tasks[1].Permission != 0 || childRequests.Load() != 2 {
 		t.Fatalf("resumed leaf = %+v with %d child requests", tasks, childRequests.Load())
 	}
 	for _, name := range []string{"blocked.txt", "blocked-shell.txt"} {

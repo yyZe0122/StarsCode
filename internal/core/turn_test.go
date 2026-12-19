@@ -47,24 +47,14 @@ func controlledRunner(calls chan<- driverCall) func(context.Context, driver.Turn
 	}
 }
 
-func readTree(t *testing.T, log *session.TreeLog, tree string) []session.TreeEvent {
+func readTree(t *testing.T, log *session.SQLiteStore, tree string) []session.TreeEvent {
 	t.Helper()
-	replay, err := log.OpenReplay(t.Context(), tree, 0)
+	var out []session.TreeEvent
+	err := log.WalkCommitted(t.Context(), tree, 0, func(row session.TreeEvent) error { out = append(out, row); return nil })
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer replay.Close()
-	var out []session.TreeEvent
-	for {
-		rows, err := replay.Next(t.Context(), 64)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if len(rows) == 0 {
-			return out
-		}
-		out = append(out, rows...)
-	}
+	return out
 }
 
 func requireStatus(t *testing.T, c *Core, p localipc.RunParams, want string) {
@@ -78,15 +68,15 @@ func TestTurnReceiptLeaseCancelAndLateCallbacks(t *testing.T) {
 	config, dir, other := t.TempDir(), t.TempDir(), t.TempDir()
 	writeCoreConfig(t, config, "http://127.0.0.1")
 	synctest.Test(t, func(t *testing.T) {
-		l, log := newTestListener(), session.NewMemoryTreeLog()
+		l, log := newTestListener(), memorySQLite(t)
 		calls := make(chan driverCall, 4)
 		committing, releaseCommit := make(chan struct{}), make(chan struct{})
-		hook := logHook{TreeLog: log, append: func(ctx context.Context, treeID string, seq int64, typ string, raw json.RawMessage) (session.TreeEvent, error) {
+		hook := logHook{SQLiteStore: log, append: func(ctx context.Context, treeID string, seq int64, typ string, raw json.RawMessage) (session.TreeEvent, error) {
 			if seq == 4 && typ == runStarted {
 				close(committing)
 				<-releaseCommit
 			}
-			return log.AppendEvent(ctx, treeID, seq, typ, raw)
+			return appendFixtureEvent(log, ctx, treeID, seq, typ, raw)
 		}}
 		c := startTestCore(t, config, l, hook, func(_ context.Context, _, dir string, _ agent.OpenOptions) (workspaceEngine, error) {
 			return &testEngine{dir: dir, store: session.NewMemory(), run: controlledRunner(calls)}, nil
@@ -98,7 +88,7 @@ func TestTurnReceiptLeaseCancelAndLateCallbacks(t *testing.T) {
 		}
 		first := <-calls
 		_ = a.Close()
-		b := versionedPeer(t, l, 4, "tree", localipc.HumanInteractions)
+		b := versionedPeer(t, l, localipc.GroupCore)
 		start := resultWire[localipc.StartTurnResult](t, callWire(t, b, "same", "start_turn", newParams), "same")
 		if first.request.SessionID != start.TreeID || !idPattern.MatchString(start.RunID) || start.RunID == start.TreeID || len(calls) != 0 {
 			t.Fatalf("first receipt %+v, Driver called with %+v, extra calls %d", start, first.request, len(calls))
@@ -199,14 +189,14 @@ func TestNaturalTerminalCommitWinsConcurrentCancel(t *testing.T) {
 	} {
 		t.Run(test.state, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				log := session.NewMemoryTreeLog()
+				log := memorySQLite(t)
 				committing, release := make(chan struct{}), make(chan struct{})
-				hook := logHook{TreeLog: log, append: func(ctx context.Context, id string, seq int64, typ string, raw json.RawMessage) (session.TreeEvent, error) {
+				hook := logHook{SQLiteStore: log, append: func(ctx context.Context, id string, seq int64, typ string, raw json.RawMessage) (session.TreeEvent, error) {
 					if typ == runFinished {
 						close(committing)
 						<-release
 					}
-					return log.AppendEvent(ctx, id, seq, typ, raw)
+					return appendFixtureEvent(log, ctx, id, seq, typ, raw)
 				}}
 				calls := make(chan driverCall, 1)
 				c := startTestCore(t, config, newTestListener(), hook, func(_ context.Context, _, dir string, _ agent.OpenOptions) (workspaceEngine, error) {
@@ -261,7 +251,7 @@ func TestUnresolvedRunPreservesCompletedSiblingRun(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	log, err := session.OpenTreeLog(config)
+	log, err := diskSQLite(t, config)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -272,7 +262,7 @@ func TestUnresolvedRunPreservesCompletedSiblingRun(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := log.AppendEvent(t.Context(), treeID, seq, typ, raw); err != nil {
+		if _, err := appendFixtureEvent(log, t.Context(), treeID, seq, typ, raw); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -339,13 +329,11 @@ func TestTurnRejectsLegacySessionsWithoutWriting(t *testing.T) {
 	root := create("")
 	child := create(root)
 	branched := create("")
-	log, err := session.OpenTreeLog(config)
+	log, err := diskSQLite(t, config)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := log.AppendEvent(t.Context(), branched, 0, "v1.branch", json.RawMessage(`{}`)); err != nil {
-		t.Fatal(err)
-	}
+	rejectNonRoot(t, log, branched, "v1.branch")
 	readLegacy := func() map[string]string {
 		t.Helper()
 		files := make(map[string]string)
@@ -368,7 +356,7 @@ func TestTurnRejectsLegacySessionsWithoutWriting(t *testing.T) {
 		return nil, errors.New("unexpected factory call")
 	})
 	for id, code := range map[string]localipc.CommandError{
-		root: errNotFound, child: errNotFound, branched: errUnsupportedTree, "legacy-with-custom-id": errUnsupportedTree,
+		root: errNotFound, child: errNotFound, branched: errNotFound, "legacy-with-custom-id": errUnsupportedTree,
 	} {
 		_, err := c.StartTurn(localipc.StartTurnParams{Workspace: dir, Input: "legacy", SessionID: &id})
 		requireCode(t, err, code)

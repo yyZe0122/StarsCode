@@ -11,7 +11,7 @@ import (
 	"github.com/yyZe0122/starscode/v2/internal/workflow"
 )
 
-const workflowPageBytes = 10_000
+const workflowPageBytes = driver.MaxTaskResultBytes
 
 // A separate state page keeps model catalogs out of the ordinary frontier,
 // including when many planets become ready at once. The tree lock is held.
@@ -34,7 +34,6 @@ func (c *Core) workflowModelPage(ctx context.Context, root *scheduledCall, nodeI
 		return "", driver.TaskBudgetExceeded
 	}
 	parent := s.childParent(root.ref.TaskID, root.adapter)
-	parent.limitedSteps = budget.LimitedSteps
 	return c.listPlanetModels(ctx, root, parent, *n.ProfileRef, &n, offset)
 }
 
@@ -78,11 +77,14 @@ type workflowPageRework struct {
 }
 
 type workflowPageDecision struct {
-	Reason    string `json:"reason"`
-	NodeID    string `json:"node_id,omitempty"`
-	EdgeID    string `json:"edge_id,omitempty"`
-	AttemptNo int    `json:"attempt_no,omitempty"`
-	ReviewSeq int64  `json:"review_seq,omitempty,string"`
+	Reason       string   `json:"reason"`
+	ErrorDetail  string   `json:"error_detail,omitempty"`
+	NextAction   string   `json:"next_action"`
+	HumanActions []string `json:"human_actions"`
+	NodeID       string   `json:"node_id,omitempty"`
+	EdgeID       string   `json:"edge_id,omitempty"`
+	AttemptNo    int      `json:"attempt_no,omitempty"`
+	ReviewSeq    int64    `json:"review_seq,omitempty,string"`
 }
 
 type workflowPublishedOutput workflow.Output
@@ -135,7 +137,28 @@ func makeWorkflowPage(r *workflow.Runtime, a workflow.Actions, afterID string, l
 		Nodes: []workflowPageNode{}, Artifacts: []workflowPageOutput{},
 	}
 	if d := a.Blocked; d != nil {
-		p.Blocked = &workflowPageDecision{d.Reason, d.NodeID, d.EdgeID, d.AttemptNo, d.ReviewSeq}
+		p.Blocked = &workflowPageDecision{
+			Reason: d.Reason, NodeID: d.NodeID, EdgeID: d.EdgeID, AttemptNo: d.AttemptNo, ReviewSeq: d.ReviewSeq,
+			NextAction: "end_turn_and_wait_for_user",
+		}
+		if d.Reason == workflow.NoLegalNext {
+			for _, id := range a.InputTooLarge {
+				if slices.Contains(a.Unmet, id) {
+					p.Blocked.NodeID, p.Blocked.ErrorDetail = id, "workflow_input_too_large"
+					break
+				}
+			}
+		}
+		// Preview the same pure finish transition and human controls as
+		// the workbench. A frozen limit may make even amend unavailable.
+		finished, err := r.Finish(r.HeadSeq+1, r.Root.RunID, workflow.NodeCompleted)
+		if err != nil {
+			return workflowPage{}, err
+		}
+		_, _, pending := (workflowSnapshot{Runtime: finished}).status()
+		if pending != nil {
+			p.Blocked.HumanActions = pending.Actions
+		}
 	}
 	// Nodes, edges and ports are canonical by ID. Give each output its own
 	// position so even one producer with many ports can span multiple pages.

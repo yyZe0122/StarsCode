@@ -113,11 +113,11 @@ func (s *treeState) checkCandidateSwitch(row candidateSwitchRecord, history v2Dr
 	if !known || next.Driver != target.Driver || next.Model != target.Model ||
 		!rule.validReference(next.BackendRef) || s.backendRefUsed(id, next, row.OfficialScope) ||
 		row.Binding.Identity == "" || row.Rules == nil || validateRecordedSelection(next) != nil ||
-		next.Permission&^call.selection.Permission != 0 || next.Mode != call.selection.Mode ||
+		next.CheckPermissionCeiling(call.selection) != nil || next.Mode != call.selection.Mode ||
 		!rule.hostTasks && next.Permission&driver.Task != 0 || rule.checkSelection != nil && rule.checkSelection(next) != nil {
 		return driver.BindingMismatch
 	}
-	if call.budget.LimitedSteps && (call.budget.Steps <= 1 || rule.official) {
+	if call.budget.LimitedSteps && call.budget.Steps <= 1 && !rule.official {
 		return driver.TaskBudgetExceeded
 	}
 	if err := row.Binding.validateAdmission(next, root); err != nil {
@@ -129,8 +129,11 @@ func (s *treeState) checkCandidateSwitch(row candidateSwitchRecord, history v2Dr
 	}
 	if root {
 		profile, ancestor, prior = s.rootProfile, driver.AllEffects, s.rootEvidence()
+		if s.workflow == nil {
+			profile.Role = call.selection.Role
+		}
 		before, after := prior.Drawing, row.Binding.Drawing
-		if after.Allowed && !before.Allowed || drawingDriver(next.Driver) &&
+		if after.Allowed && !before.Allowed || rule.drawing &&
 			(after.Allowed != before.Allowed || after.Dedicated != before.Dedicated ||
 				after.Active != (after.target(next.Model) != "") ||
 				next.Model == call.selection.Model && after.Self != before.Self) {
@@ -160,14 +163,12 @@ func (s *treeState) checkCandidateSwitch(row candidateSwitchRecord, history v2Dr
 	}
 	start := startRecord{Selection: row.Selection, Profile: profile, Binding: row.Binding,
 		OfficialScope: row.OfficialScope, ACPProfile: row.ACPProfile, Rules: row.Rules}
-	if err := s.checkOfficialStart(start, rule); err != nil {
+	bound, reused := s.rootBackends[identityOf(next)]
+	if err := rule.checkOfficialStart(start, bound, reused); err != nil {
 		return err
 	}
-	if err := s.checkACPProfile(start, rule); err != nil {
+	if err := rule.checkACPProfile(start, bound, reused); err != nil {
 		return err
-	}
-	if row.ACPProfile != nil && row.ACPProfile.Name == v2KimiProfile && row.Rules.Bytes != 0 {
-		return driver.RulesError
 	}
 	return nil
 }
@@ -185,7 +186,9 @@ func (s *treeState) applyCandidateSwitch(seq int64, row candidateSwitchRecord) {
 	call.requireApproval = row.Binding.PermissionMode == "approval"
 	// Lower only this invocation's ceiling. The Native request already
 	// charged each shared ancestor. The permanent node keeps its first cap.
-	if call.budget.LimitedSteps {
+	if publishedV2DriverRules[call.selection.Driver].official {
+		call.budget.Steps, call.budget.LimitedSteps = 0, false
+	} else if call.budget.LimitedSteps {
 		call.budget.Steps--
 	}
 	s.calls[row.TaskID] = call

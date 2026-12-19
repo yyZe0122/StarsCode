@@ -160,7 +160,7 @@ func TestSharedContextSettlementsAndPrivacy(t *testing.T) {
 func TestSharedContextExcludedPathsAndTargetFragments(t *testing.T) {
 	dir, config := t.TempDir(), configHome(t)
 	writeTaskTreeConfig(t, config, "http://127.0.0.1", taskTreeChat(1, 8, 0))
-	c, _, calls := startTaskTreeCore(t, config, session.NewMemoryTreeLog(), session.NewMemory())
+	c, _, calls := startTaskTreeCore(t, config, memorySQLite(t), session.NewMemory())
 	run := sharedTestRun(t, c, calls, dir, "", "visible"+strings.Repeat("a", 4096)+"secret-part", func(call driverCall) {
 		call.emit(driver.Event{Type: "tool_end", Tool: "read", ToolEvidence: &driver.ToolEvidence{Kind: "read", State: completed, Path: "private/file.go"}})
 	})
@@ -215,7 +215,7 @@ func TestSharedContextExcludedPathsAndTargetFragments(t *testing.T) {
 func TestSharedContextSensitiveSourcesAndTruncatedReply(t *testing.T) {
 	config, dir := configHome(t), t.TempDir()
 	writeTaskTreeConfig(t, config, "http://127.0.0.1", taskTreeChat(2, 16, 0))
-	c, _, calls := startTaskTreeCore(t, config, session.NewMemoryTreeLog(), session.NewMemory())
+	c, _, calls := startTaskTreeCore(t, config, memorySQLite(t), session.NewMemory())
 	run := sharedTestRun(t, c, calls, dir, "", "sensitive prefix"+strings.Repeat("b", 4096)+"\nAuthorization: Bearer example", func(call driverCall) {
 		call.emit(driver.Event{Type: "tool_end", Tool: "read", ToolEvidence: &driver.ToolEvidence{Kind: "read", State: completed, Path: "derived.go"}})
 		call.emit(driver.Event{Type: "delta", Text: "derived reply"})
@@ -355,10 +355,73 @@ func TestSharedContextVersionEditsAndColdHead(t *testing.T) {
 	}
 }
 
+func TestSharedWithdrawalIndexCloneAndReplay(t *testing.T) {
+	f, c, l, peer := newSharedHandoff(t)
+	to, _ := leaveSharedCodex(t, f, c, l, peer)
+	tree := c.tree(to.TreeID)
+	defer c.releaseTree(tree)
+	s := tree.state
+	owner, recipient := s.firstRoot, s.selection
+	other := owner
+	other.Provider, other.Model = "alt", "alt/vendor/model"
+	switched := recipient
+	switched.Provider, switched.Model = "other", "other/new"
+
+	for _, op := range []string{"correct", "exclude", "restore"} {
+		change := localipc.UpdateSharedContextParams{Workspace: f.work, TreeID: to.TreeID, BaseHeadSeq: s.view.Seq, Ref: s.shared.sources[1].reference(1), Op: op}
+		if op == "correct" {
+			change.Text = "updated context"
+		}
+		if err := c.UpdateSharedContext(t.Context(), change); err != nil {
+			t.Fatalf("%s: %v", op, err)
+		}
+	}
+	src := s.shared.sources[1]
+	if s.sharedState(src, 1, recipient) != "eligible" || !slices.Equal(s.shared.exposedBySource[1], []backendIdentity{identityOf(recipient)}) {
+		t.Fatal("correction or restoration changed previous exposure or implied a new receipt")
+	}
+	trial := *s
+	trial.shared = s.shared.clone()
+	trial.applySharedDelivery(other, &sharedDelivery{Sent: []string{src.reference(1)}})
+	trial.applyContextChange(s.view.Seq+1, contextChange{Ref: src.reference(1), Op: "withdraw"})
+	if !trial.sharedWithdrawn(other) || !trial.sharedWithdrawn(recipient) || s.sharedWithdrawn(owner) ||
+		len(s.shared.exposedBySource[1]) != 1 || s.shared.exposed[sharedExposure{identityOf(other), 1}] {
+		t.Fatal("trial withdrawal or exposure leaked across projections")
+	}
+
+	change := localipc.UpdateSharedContextParams{Workspace: f.work, TreeID: to.TreeID, BaseHeadSeq: s.view.Seq, Ref: src.reference(1), Op: "withdraw"}
+	if err := c.UpdateSharedContext(t.Context(), change); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Close(); err != nil {
+		t.Fatal(err)
+	}
+	cold, _, _ := f.open(t, f.log)
+	taskTreeView(t, cold, to.TreeID)
+	replayed := cold.tree(to.TreeID)
+	defer cold.releaseTree(replayed)
+	for _, state := range []*treeState{s, replayed.state} {
+		if !state.sharedWithdrawn(owner) || !state.sharedWithdrawn(switched) || state.sharedWithdrawn(other) {
+			t.Fatal("withdrawal lost the original thread or crossed official instances")
+		}
+	}
+	if !reflect.DeepEqual(s.shared.exposedBySource, replayed.state.shared.exposedBySource) ||
+		!reflect.DeepEqual(s.shared.withdrawnBackends, replayed.state.shared.withdrawnBackends) {
+		t.Fatal("cold replay rebuilt different withdrawal indexes")
+	}
+
+	// Contradict the source evidence to catch scans on both hits and misses.
+	probe := *s
+	probe.shared.withdrawnBackends = map[backendIdentity]bool{identityOf(other): true}
+	if !probe.sharedWithdrawn(other) || probe.sharedWithdrawn(owner) {
+		t.Fatal("withdrawal lookup consulted history outside the backend index")
+	}
+}
+
 func TestSharedContextRecentAndExplicitSelection(t *testing.T) {
 	config, dir := configHome(t), t.TempDir()
 	writeTaskTreeConfig(t, config, "http://127.0.0.1", taskTreeChat(1, 8, 0))
-	c, _, calls := startTaskTreeCore(t, config, session.NewMemoryTreeLog(), session.NewMemory())
+	c, _, calls := startTaskTreeCore(t, config, memorySQLite(t), session.NewMemory())
 	var run localipc.StartTurnResult
 	for i := range 19 {
 		run = sharedTestRun(t, c, calls, dir, run.TreeID, fmt.Sprintf("request %02d", i), func(call driverCall) {
@@ -407,12 +470,12 @@ func TestSharedContextRecentAndExplicitSelection(t *testing.T) {
 	}
 }
 
-func TestSharedContextKeepsProseBeforeCode(t *testing.T) {
+func TestSharedContextKeepsCodeAndCommands(t *testing.T) {
 	config, dir := configHome(t), t.TempDir()
 	writeTaskTreeConfig(t, config, "http://127.0.0.1", taskTreeChat(1, 8, 0))
 	log := historyDiskLog(t, config)
 	c, _, calls := startTaskTreeCore(t, config, log, session.NewMemory())
-	code := "\n```go\n" + strings.Repeat("private-code\n", 700) + "```\ntrailing lines"
+	code := "\n```go\n" + "private-code\n" + "```\ntrailing lines"
 	run := sharedTestRun(t, c, calls, dir, "", "请修这个问题"+code, func(call driverCall) {
 		results, err := call.tasks.Dispatch(call.ctx, []driver.TaskWork{{Prompt: "review", Spec: taskSpec(driver.NativeID, driver.Agent),
 			Run: func(_ context.Context, _ AdmittedNode, opts driver.TurnOptions) (string, error) {
@@ -435,17 +498,14 @@ func TestSharedContextKeepsProseBeforeCode(t *testing.T) {
 	if len(hot.Items) != 3 {
 		t.Fatalf("ordinary prose disappeared: %+v", hot)
 	}
-	for i, prefix := range []string{"请修这个问题", "验证已通过", "修复了空指针"} {
-		if !strings.Contains(hot.Items[i].Excerpt, prefix+"\n[Code or output omitted]") {
-			t.Fatalf("missing filtered prose: %+v", hot.Items[i])
+	for i, prefix := range []string{"请修这个问题" + code, "验证已通过\r\n$ go test ./...\nprivate output", "修复了空指针" + code} {
+		if !strings.Contains(hot.Items[i].Excerpt, prefix) {
+			t.Fatalf("missing conversation text: %+v", hot.Items[i])
 		}
 	}
 	body, plan, _, err := c.sharedDraft(tree.state, tree.state.selection, "open", "", localipc.HandoffContext{}, nil, 4096)
-	if err != nil || len(plan.Sent) != 3 || strings.Contains(body, "private") || strings.Contains(body, "go test") || strings.Contains(body, "trailing lines") {
-		t.Fatalf("unsafe draft: %v %s", err, body)
-	}
-	if _, _, ok := tree.state.shared.resolve("1:1:2"); ok {
-		t.Fatal("omitted code acquired a valid second fragment")
+	if err != nil || len(plan.Sent) != 3 || !strings.Contains(body, "private-code") || !strings.Contains(body, "go test") || !strings.Contains(body, "trailing lines") {
+		t.Fatalf("missing code or command: %v %s", err, body)
 	}
 	cold, _, _ := startTaskTreeCore(t, config, historyDiskLog(t, config), session.NewMemory())
 	if got := readSharedTestPage(t, cold, p); !reflect.DeepEqual(got, hot) {

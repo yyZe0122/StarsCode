@@ -44,7 +44,7 @@ type taskHistoryQuery struct {
 
 func (c *Core) readTaskHistory(ctx context.Context, p localipc.TaskHistoryParams) (localipc.TaskHistoryResult, error) {
 	var zero localipc.TaskHistoryResult
-	_, info, workspaceID, err := resolveWorkspace(p.Workspace)
+	w, err := c.historyWorkspace(p.Workspace)
 	if err != nil {
 		return zero, errInvalidWorkspace
 	}
@@ -53,9 +53,7 @@ func (c *Core) readTaskHistory(ctx context.Context, p localipc.TaskHistoryParams
 	}
 	q := taskHistoryQuery{TaskHistoryParams: p, tree: c.tree(p.TreeID), log: c.log}
 	defer c.releaseTree(q.tree)
-	known, err := c.historyNode(ctx, &q, func(path, id string) bool {
-		return workspaceID == id && workspaceMatches(path, info, id)
-	})
+	known, err := c.historyNode(ctx, &q, w.matches)
 	if err != nil {
 		return zero, err
 	}

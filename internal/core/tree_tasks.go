@@ -244,10 +244,10 @@ func (s *treeState) checkAdmission(row taskAdmissionRecord, history v2DriverRule
 		row.CandidateCount, !exists && s.workflow == nil, exists, true); err != nil {
 		return err
 	}
-	if row.CandidateCount != 0 && (row.Source != hostTask || row.Profile.Ref.Scope == driver.ProjectScope || s.interactionVersion != interactionVersion) {
+	if row.CandidateCount != 0 && (row.Source != hostTask || s.interactionVersion != interactionVersion) {
 		return driver.BindingMismatch
 	}
-	if pick != nil && (pick.Source == "handoff" || pick.Source == "amend" && s.workflow == nil) {
+	if pick != nil && pick.Source == "handoff" {
 		return driver.BindingMismatch
 	}
 	if err := row.Binding.validateAdmission(next, false); err != nil {
@@ -264,7 +264,7 @@ func (s *treeState) checkAdmission(row taskAdmissionRecord, history v2DriverRule
 	if known && !rule.canBeChild {
 		return fmt.Errorf("%s cannot be admitted as a child", rule.name)
 	}
-	if next.Driver == v2ACPDriver && (s.workflow != nil || row.Profile != (profileRecord{}) ||
+	if next.Driver == v2ACPDriver && (s.workflow != nil ||
 		!localACPBinding(next, row.OfficialScope, row.Binding) ||
 		!exists && len(s.nodes)+1 >= s.limits.MaxTreeNodes && next.Permission&driver.Task != 0) {
 		return errors.New("ACP cannot be admitted without an eligible local-command binding")
@@ -297,13 +297,13 @@ func (s *treeState) checkAdmission(row taskAdmissionRecord, history v2DriverRule
 		return errors.New("invalid committed task source")
 	}
 	if parent.Permission&driver.Task == 0 ||
-		next.Permission&^parent.Permission != 0 || (parent.Mode == driver.Plan && next.Mode != driver.Plan) ||
+		next.CheckPermissionCeiling(parent) != nil ||
 		(row.Depth == s.limits.MaxDepth && next.Permission&driver.Task != 0) {
 		return errors.New("invalid committed task permissions")
 	}
 	if rule.official {
 		if row.Source != hostTask || s.schedulerVersion == 0 || s.interactionVersion == 0 ||
-			(rule.checkSelection != nil && rule.checkSelection(next) != nil) || row.Remaining.LimitedSteps || row.Budget.LimitedSteps ||
+			(rule.checkSelection != nil && rule.checkSelection(next) != nil) || row.Budget.LimitedSteps ||
 			(row.Op == "create" && next.BackendRef != "") ||
 			(row.Op == "resume" && (!first.started || !rule.validReference(next.BackendRef) ||
 				next.BackendRef != first.selection.BackendRef || next.Permission != first.selection.Permission)) {
@@ -318,12 +318,14 @@ func (s *treeState) checkAdmission(row taskAdmissionRecord, history v2DriverRule
 		return err
 	}
 	if first.selection.Driver != "" &&
-		(!sameTaskBinding(first.selection, next) || next.Permission&^first.selection.Permission != 0 ||
-			(first.selection.Mode == driver.Plan && next.Mode != driver.Plan)) {
+		(!sameTaskBinding(first.selection, next) || next.CheckPermissionCeiling(first.selection) != nil) {
 		return errors.New("committed task binding changed or exceeded its permission ceiling")
 	}
 	at := time.Time(row.SampledAt)
-	if at.IsZero() || !row.Remaining.available(at) || !row.Budget.available(at) || !row.Budget.within(row.Remaining) {
+	// A Native parent can dispatch an official child on its last step.
+	// Validate the sampled time and the child's effective ceiling as at admission.
+	ceiling := row.Remaining.forDriver(next.Driver)
+	if at.IsZero() || row.Remaining.Steps < 0 || !ceiling.available(at) || !row.Budget.available(at) || !row.Budget.within(ceiling) {
 		return errors.New("invalid committed task budget or sample")
 	}
 	for _, id := range path {
@@ -399,6 +401,13 @@ func (c *Core) admitLocked(t *turnTree, r *turn, parent ParentRef, work driver.T
 		return none, selectionFailure(driver.PermissionUnsupported)
 	}
 	req, deadline := work.Spec, work.Deadline
+	// Cap hosted tools even if a driver omitted its receipt deadline.
+	// Direct admissions carry only the caller's own budget request.
+	if work.Workflow != nil || work.Prompt != "" || work.Run != nil {
+		if limit := time.Now().Add(driver.TaskToolTimeout); deadline.IsZero() || deadline.After(limit) {
+			deadline = limit
+		}
+	}
 	var planet *workflowPlanet
 	if s.workflow != nil || r.workflowProfiles != nil || work.Workflow != nil {
 		req, planet, err = c.planetStep(callCtx, r, parent, work)
@@ -430,13 +439,13 @@ func (c *Core) admitLocked(t *turnTree, r *turn, parent ParentRef, work driver.T
 			}
 		}
 	}
-	caller := s.childParent(parent.TaskID, owner.adapter)
-	// Automatic preferences must skip a driver incompatible with the
-	// parent step limit. The live ancestor budgets are sampled again below.
-	automatic := planet == nil && op == "create" && profile != nil && profile.Binding.Slot == agentprofile.DefaultSlot
-	if !automatic {
-		caller.limitedSteps = false
+	// A turn default applies only to a new, unpinned child. An explicit
+	// model, a fixed planet, a resumed child and a workflow keep their target.
+	if model := r.overrides.subagentModel; model != "" && op == "create" && planet == nil &&
+		req.Selection.Driver == "" && req.Selection.Model == "" && (profile == nil || profile.Binding.Slot == agentprofile.DefaultSlot) {
+		req.Selection.Model = model
 	}
+	caller := s.childParent(parent.TaskID, owner.adapter)
 	var choice childChoice
 	if planet != nil {
 		choice, err = c.preparePlanetStep(callCtx, r, caller, req, id, profile, planet.node, planet.model)
@@ -445,9 +454,6 @@ func (c *Core) admitLocked(t *turnTree, r *turn, parent ParentRef, work driver.T
 	}
 	if err != nil {
 		return none, selectionFailure(err)
-	}
-	if automatic && !owner.directory.AutoModel(ref) {
-		return none, selectionFailure(driver.PermissionUnsupported)
 	}
 	adapter, selected := choice.adapter, choice.binding.selection
 	if planet != nil {
@@ -470,7 +476,12 @@ func (c *Core) admitLocked(t *turnTree, r *turn, parent ParentRef, work driver.T
 		callLimit.Deadline = deadline.UTC()
 		remaining = remaining.intersect(callLimit)
 	}
-	ceiling := remaining
+	ceiling := remaining.forDriver(selected.Driver)
+	// An official parent has no iteration meter. Its Native descendants
+	// still use the configured limit, narrowed by any Native ancestors.
+	if steps := snapshot.Chat.MaxIterations; adapter.kind == nativeDriver && steps > 0 && (!ceiling.LimitedSteps || steps < ceiling.Steps) {
+		ceiling.Steps, ceiling.LimitedSteps = steps, true
+	}
 	if first.budget.Duration != 0 {
 		ceiling = ceiling.intersect(first.budget)
 	}
@@ -478,8 +489,9 @@ func (c *Core) admitLocked(t *turnTree, r *turn, parent ParentRef, work driver.T
 	if err != nil {
 		return none, selectionFailure(err)
 	}
-	if budget.LimitedSteps && adapter.limitedSteps != nil {
-		return none, selectionFailure(adapter.limitedSteps)
+	if adapter.kind == officialDriver && req.Budget.Steps != nil {
+		// An explicit per-node ceiling cannot be enforced by an official process.
+		return none, selectionFailure(driver.SelectionError("step_limit_unsupported"))
 	}
 	var binding *worktreeBinding
 	var retained taskNode
@@ -623,7 +635,7 @@ func (c *Core) selectChild(snapshot *providerconfig.Snapshot, req NodeSpec, pare
 	if !ok {
 		return driver.Selection{}, driverAdapter{}, driver.UnknownDriver
 	}
-	if err := adapter.restrictACP(snapshot, selected.Model); err != nil {
+	if err := adapter.restrict(snapshot, selected.Model); err != nil {
 		return driver.Selection{}, driverAdapter{}, err
 	}
 	if !adapter.caps.CanBeChild {
@@ -688,11 +700,31 @@ func (c *Core) chooseChild(snapshot *providerconfig.Snapshot, adapter driverAdap
 	if official && !c.log.Persistent() {
 		return driver.Selection{}, persistentDriverError(adapter.name)
 	}
+	if selected.PermissionTier == "" {
+		selected.PermissionTier = parent.EffectiveTier()
+		// A resumed child can have a narrower tier than its current parent,
+		// for example when the official instance requires approvals.
+		if first.selection.Driver != "" && selected.PermissionTier == driver.TierFull {
+			selected.PermissionTier = first.selection.EffectiveTier()
+		}
+	}
+	// A frozen profile keeps its requested mode even when its parent
+	// forces a read-only effective mode.
+	if selected.PermissionTier == driver.TierPlan && selected.RequestedMode == driver.Agent &&
+		ancestor&driver.MutatingEffects == 0 {
+		selected.PermissionTier = driver.TierWork
+	}
+	selected.PermissionRules = snapshot.PermissionRules.Summary()
 	selected, err := selected.Admit(adapter.caps, driver.Admission{
-		Ancestor: ancestor, Requested: requested, Resume: req.TaskID != "", ApprovalBridge: c.bindInteractions != nil,
+		Ancestor: ancestor, Requested: requested, Ceiling: &parent, Resume: req.TaskID != "", ApprovalBridge: c.bindInteractions != nil,
 	})
 	if err != nil {
 		return driver.Selection{}, err
+	}
+	if first.selection.Driver != "" {
+		if err := selected.CheckPermissionCeiling(first.selection); err != nil {
+			return driver.Selection{}, err
+		}
 	}
 	if adapter.checkSelection != nil {
 		if err := adapter.checkSelection(selected); err != nil {

@@ -23,7 +23,7 @@ func TestInteractionFreezesOnlyCallingBudgetThroughQueue(t *testing.T) {
 			config, dir := t.TempDir(), t.TempDir()
 			writeTaskTreeConfig(t, config, "http://127.0.0.1", schedulerChat(1, 3, 16, 32))
 			synctest.Test(t, func(t *testing.T) {
-				log := session.NewMemoryTreeLog()
+				log := memorySQLite(t)
 				c, _, d := startInteractionFixture(t, config, log)
 				start, a := openInteractionRoot(t, c, d, localipc.StartTurnParams{Workspace: dir})
 				task := func(duration time.Duration, run func(context.Context, AdmittedNode, driver.TurnOptions) (string, error)) driver.TaskWork {
@@ -122,7 +122,7 @@ func TestInteractionWaitingStillExpiresOnAncestorBudgetAndWallDeadline(t *testin
 				}
 				writeTaskTreeConfig(t, config, "http://127.0.0.1", chat)
 				synctest.Test(t, func(t *testing.T) {
-					c, _, d := startInteractionFixture(t, config, session.NewMemoryTreeLog())
+					c, _, d := startInteractionFixture(t, config, memorySQLite(t))
 					params := localipc.StartTurnParams{Workspace: dir}
 					if wall {
 						params.TimeoutMS = new(2000)
@@ -170,19 +170,19 @@ func TestInteractionBoundClockExpiresWhileRunningAppendIsBlocked(t *testing.T) {
 	config, dir := t.TempDir(), t.TempDir()
 	writeTaskTreeConfig(t, config, "http://127.0.0.1", schedulerChat(1, 3, 16, 32))
 	synctest.Test(t, func(t *testing.T) {
-		log := session.NewMemoryTreeLog()
+		log := memorySQLite(t)
 		appending := make(chan time.Time, 1)
 		resumeAppend := make(chan struct{})
 		releaseAppend := sync.OnceFunc(func() { close(resumeAppend) })
 		defer releaseAppend()
-		hook := logHook{TreeLog: log, append: func(ctx context.Context, id string, seq int64, typ string, payload json.RawMessage) (session.TreeEvent, error) {
+		hook := logHook{SQLiteStore: log, append: func(ctx context.Context, id string, seq int64, typ string, payload json.RawMessage) (session.TreeEvent, error) {
 			// The only root task.state after its initial running event is its
 			// return from the human wait. Hold it before the log sees the row.
 			if typ == taskState && seq > 1 {
 				appending <- time.Now()
 				<-resumeAppend
 			}
-			return log.AppendEvent(ctx, id, seq, typ, payload)
+			return appendFixtureEvent(log, ctx, id, seq, typ, payload)
 		}}
 		c, _, d := startInteractionFixture(t, config, hook)
 		start, root := openInteractionRoot(t, c, d, localipc.StartTurnParams{Workspace: dir})
@@ -259,7 +259,7 @@ func TestInteractionLegacyMeterUsesFrozenDurationForAdmission(t *testing.T) {
 	config, dir := t.TempDir(), t.TempDir()
 	writeTaskTreeConfig(t, config, "http://127.0.0.1", schedulerChat(1, 3, 16, 32))
 	synctest.Test(t, func(t *testing.T) {
-		c, _, d := startInteractionFixture(t, config, session.NewMemoryTreeLog())
+		c, _, d := startInteractionFixture(t, config, memorySQLite(t))
 		start, root := openInteractionRoot(t, c, d, localipc.StartTurnParams{Workspace: dir})
 		ref := root.opts.Tasks.Parent
 		meterExpiry, wall := time.Now().Add(2*time.Second), time.Now().Add(10*time.Second).UTC()
@@ -308,17 +308,17 @@ func TestInteractionLegacyMeterEnforcesExpiryBeforePublishAndWallDeadline(t *tes
 		config, dir := t.TempDir(), t.TempDir()
 		writeTaskTreeConfig(t, config, "http://127.0.0.1", schedulerChat(1, 3, 16, 32))
 		synctest.Test(t, func(t *testing.T) {
-			log := session.NewMemoryTreeLog()
+			log := memorySQLite(t)
 			inAppend := make(chan struct{}, 1)
 			hook := logHook{
-				TreeLog: log,
+				SQLiteStore: log,
 				append: func(ctx context.Context, id string, seq int64, typ string, data json.RawMessage) (session.TreeEvent, error) {
 					if typ == interactionRequested {
 						inAppend <- struct{}{}
 						<-ctx.Done()
 						return session.TreeEvent{}, context.Cause(ctx)
 					}
-					return log.AppendEvent(ctx, id, seq, typ, data)
+					return appendFixtureEvent(log, ctx, id, seq, typ, data)
 				},
 			}
 			c, _, d := startInteractionFixture(t, config, hook)
@@ -352,7 +352,7 @@ func TestInteractionLegacyMeterEnforcesExpiryBeforePublishAndWallDeadline(t *tes
 		config, dir := t.TempDir(), t.TempDir()
 		writeTaskTreeConfig(t, config, "http://127.0.0.1", schedulerChat(1, 3, 16, 32))
 		synctest.Test(t, func(t *testing.T) {
-			c, _, d := startInteractionFixture(t, config, session.NewMemoryTreeLog())
+			c, _, d := startInteractionFixture(t, config, memorySQLite(t))
 			start, root := openInteractionRoot(t, c, d, localipc.StartTurnParams{Workspace: dir})
 			ref := root.opts.Tasks.Parent
 			meterExpiry, wall := time.Now().Add(2*time.Second), time.Now().Add(10*time.Second).UTC()

@@ -60,7 +60,7 @@ func TestACPCoreRootAdmission(t *testing.T) {
 	}{
 		{name: "plan", code: "strict_plan_unsupported", mode: new("plan")},
 		{name: "explore", code: "strict_plan_unsupported", role: new("explore")},
-		{name: "steps", code: "step_limit_unsupported", steps: 1},
+		{name: "Native step limit reaches missing executable", code: "config_error", steps: 50},
 		{name: "MCP disabled", code: "permission_unsupported", noMCP: true},
 		{name: "bridge missing", code: "approval_unavailable", noBridge: true},
 		{name: "ephemeral", code: "config_error", ephemeral: true},
@@ -71,7 +71,7 @@ func TestACPCoreRootAdmission(t *testing.T) {
 			writeACPCoreConfig(t, config, tc.steps, !tc.noMCP, !tc.noProfile)
 			var log treeLog
 			if tc.ephemeral {
-				log = session.NewMemoryTreeLog()
+				log = memorySQLite(t)
 			}
 			c := startTestCore(t, config, newTestListener(), log, noACPBackend(t))
 			if tc.noBridge {
@@ -114,7 +114,7 @@ func TestACPCoreChildAdmissionBlocksExplicitAndInferredDrivers(t *testing.T) {
 	writeACPCoreConfig(t, config, 0, true, true)
 	calls := make(chan driverCall, 1)
 	c, err := start(t.Context(), config, startOptions{
-		listen: newTestListener().listen, log: session.NewMemoryTreeLog(),
+		listen: newTestListener().listen, log: memorySQLite(t),
 		worktreeTests: worktreeTestHooks{command: func(*exec.Cmd) { t.Error("ACP child consulted Git") }},
 		factory: func(_ context.Context, _, dir string, _ agent.OpenOptions) (workspaceEngine, error) {
 			return &testEngine{dir: dir, store: session.NewMemory(), run: controlledRunner(calls)}, nil
@@ -157,7 +157,7 @@ func TestACPCoreHandoffInBothDirections(t *testing.T) {
 		t.Run(edge.source+" to "+edge.target+"/"+edge.model, func(t *testing.T) {
 			config, workspace := t.TempDir(), t.TempDir()
 			writeACPCoreConfig(t, config, 0, true, true)
-			log, err := session.OpenTreeLog(config)
+			log, err := diskSQLite(t, config)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -190,7 +190,7 @@ func TestACPCoreHandoffInBothDirections(t *testing.T) {
 				claudeRow(t, taskState, taskStateRecord{RunID: begin.RunID, TaskID: treeID, Seq: 1, State: running}),
 				claudeRow(t, runFinished, finish),
 			} {
-				if _, err := (handoffSeedLog{log}).AppendEvent(t.Context(), treeID, int64(i), row.Type, row.Payload); err != nil {
+				if _, err := appendFixtureEvent(log, t.Context(), treeID, int64(i), row.Type, row.Payload); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -212,6 +212,7 @@ func TestACPCoreHandoffInBothDirections(t *testing.T) {
 			// Replay the same edge with a valid digest and source.
 			target := acpJournalStart(t, config, workspace, treeID, edge.target)
 			target.InstanceID = c.InstanceID()
+			target.Selection.Permission = driver.Permission(prepared.Target.Permission)
 			target.Selection.Model = edge.model
 			target.Selection.Provider, _, _ = driver.SplitModelRef(edge.model)
 			if target.Selection.BackendRef == begin.Selection.BackendRef {
@@ -229,7 +230,7 @@ func TestACPCoreHandoffInBothDirections(t *testing.T) {
 			c.releaseTree(tree)
 			target.Handoff = &record
 			row := claudeRow(t, runStarted, target)
-			if _, err := (handoffSeedLog{log}).AppendEvent(t.Context(), treeID, 3, row.Type, row.Payload); err != nil {
+			if _, err := appendFixtureEvent(log, t.Context(), treeID, 3, row.Type, row.Payload); err != nil {
 				t.Fatal(err)
 			}
 			cold := startTestCore(t, config, newTestListener(), log, noACPBackend(t))

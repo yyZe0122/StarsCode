@@ -142,7 +142,7 @@ func startTestCore(t *testing.T, config string, l *testListener, log treeLog, fa
 
 func connectWire(t *testing.T, conn net.Conn) *localipc.Client {
 	t.Helper()
-	client, err := localipc.NewClient(conn, localipc.Hello{Major: localipc.ProtocolMajor, Minor: localipc.ProtocolMinor, Capabilities: []string{"tree"}})
+	client, err := localipc.NewClient(conn, localipc.Hello{Major: localipc.ProtocolMajor, Minor: localipc.ProtocolMinor, Capabilities: []string{localipc.GroupCore}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -159,7 +159,16 @@ func connectTest(t *testing.T, l *testListener) *localipc.Client {
 
 func readWire(t *testing.T, client *localipc.Client) localipc.Frame {
 	t.Helper()
-	frame, err := client.Read()
+	frame, err := client.ReadItem()
+	if err != nil {
+		t.Fatal(err)
+	}
+	switch f := frame.(type) {
+	case localipc.Event:
+		err = client.SubscribeApplied(f.SubscriptionID, f.Event.Seq)
+	case localipc.Snapshot:
+		err = client.SubscribeApplied(f.SubscriptionID, f.View.Seq)
+	}
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -351,12 +360,47 @@ func TestCoreEndpointStartupAndReacquire(t *testing.T) {
 	_ = reconnected.Close()
 }
 
+func TestSQLiteRecoverCommandsAfterOwnerLoss(t *testing.T) {
+	config := t.TempDir()
+	unlock, err := session.LockCore(t.Context(), config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	release := sync.OnceValue(unlock)
+	defer release()
+	db := historyDiskLog(t, config)
+	key := session.CommandKey{OriginInstance: session.NewID(), RequestID: "lost", Method: localipc.RewindApply, Signature: make([]byte, 32)}
+	if _, fresh, err := db.RegisterCommand(t.Context(), key, time.Now()); err != nil || !fresh {
+		t.Fatalf("register command: fresh=%v, %v", fresh, err)
+	}
+	wait, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	listener := newTestListener()
+	if c, err := start(wait, config, startOptions{listen: listener.listen}); c != nil || !errors.Is(err, context.DeadlineExceeded) || listener.calls.Load() != 1 {
+		if c != nil {
+			_ = c.Close()
+		}
+		t.Fatalf("startup did not respect lock deadline or withdraw its listener: %v", err)
+	}
+	if r, err := db.GetCommandReceipt(t.Context(), key.OriginInstance, key.RequestID, key.Method); err != nil || r.State != "pending" {
+		t.Fatalf("recovered before acquiring ownership: %+v, %v", r, err)
+	}
+	// Simulate the OS releasing the lock without Core shutdown or settlement.
+	if err := release(); err != nil {
+		t.Fatal(err)
+	}
+	next := startTestCore(t, config, newTestListener(), nil, nil)
+	if r, err := next.ownedDB.GetCommandReceipt(t.Context(), key.OriginInstance, key.RequestID, key.Method); err != nil || r.State != "unknown" || len(r.Reply) != 0 {
+		t.Fatalf("lost pending command: %+v, %v", r, err)
+	}
+}
+
 func TestIdleAdmissionAndSubscription(t *testing.T) {
 	config, dir := t.TempDir(), t.TempDir()
 	writeCoreConfig(t, config, "http://127.0.0.1")
 	synctest.Test(t, func(t *testing.T) {
 		l := newTestListener()
-		c := startTestCore(t, config, l, session.NewMemoryTreeLog(), memoryFactory)
+		c := startTestCore(t, config, l, memorySQLite(t), memoryFactory)
 		time.Sleep(wantIdle - time.Millisecond)
 		requireIdlePending(t, c, l)
 		server, peer := net.Pipe()
@@ -399,7 +443,7 @@ func TestIdleWinsOverInFlightAccept(t *testing.T) {
 			<-giveBack
 			return conn, nil
 		}
-		c := startTestCore(t, t.TempDir(), l, session.NewMemoryTreeLog(), memoryFactory)
+		c := startTestCore(t, t.TempDir(), l, memorySQLite(t), memoryFactory)
 		time.Sleep(wantIdle - time.Millisecond)
 		requireIdlePending(t, c, l)
 		time.Sleep(time.Millisecond)
@@ -418,7 +462,7 @@ func TestIdleWinsOverInFlightAccept(t *testing.T) {
 }
 
 type gatedHost struct {
-	localipc.Host
+	localipc.CoreHost
 	entered chan struct{}
 	proceed chan struct{}
 }
@@ -426,16 +470,54 @@ type gatedHost struct {
 func (h gatedHost) StartTurn(p localipc.StartTurnParams) (localipc.StartTurnResult, error) {
 	close(h.entered)
 	<-h.proceed
-	return h.Host.StartTurn(p)
+	return h.CoreHost.StartTurn(p)
+}
+
+func TestShutdownRetainsSQLiteLockPastDeadline(t *testing.T) {
+	config := t.TempDir()
+	synctest.Test(t, func(t *testing.T) {
+		l := newTestListener()
+		c := startTestCore(t, config, l, nil, memoryFactory)
+		gate := gatedHost{CoreHost: c, entered: make(chan struct{}), proceed: make(chan struct{})}
+		release := sync.OnceFunc(func() { close(gate.proceed) })
+		defer release()
+		server, err := localipc.NewServer(c.InstanceID(), localipc.ModePersistent, []string{localipc.GroupCore}, gate, c.ownedDB)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.server = server
+		peer := connectTest(t, l)
+		if err := peer.Send("pending", "start_turn", localipc.StartTurnParams{Input: "wait"}); err != nil {
+			t.Fatal(err)
+		}
+		<-gate.entered
+		if err := c.Close(); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("shutdown deadline: %v", err)
+		}
+		wait, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		if unlock, err := session.LockCore(wait, config); !errors.Is(err, context.DeadlineExceeded) {
+			if unlock != nil {
+				_ = unlock()
+			}
+			t.Fatalf("ownership released with an outstanding write: %v", err)
+		}
+		release()
+		next := startTestCore(t, config, newTestListener(), nil, memoryFactory)
+		r, err := next.ownedDB.GetCommandReceipt(t.Context(), c.InstanceID(), "pending", "start_turn")
+		if err != nil || r.State != "done" {
+			t.Fatalf("late settlement: %+v, %v", r, err)
+		}
+	})
 }
 
 func TestIdleWaitsForRegisteredWriteBeforeHostEntry(t *testing.T) {
 	config := t.TempDir()
 	synctest.Test(t, func(t *testing.T) {
 		l := newTestListener()
-		c := startTestCore(t, config, l, session.NewMemoryTreeLog(), memoryFactory)
-		gate := gatedHost{Host: c, entered: make(chan struct{}), proceed: make(chan struct{})}
-		server, err := localipc.NewServer(c.InstanceID(), nil, gate)
+		c := startTestCore(t, config, l, memorySQLite(t), memoryFactory)
+		gate := gatedHost{CoreHost: c, entered: make(chan struct{}), proceed: make(chan struct{})}
+		server, err := localipc.NewServer(c.InstanceID(), localipc.ModePersistent, []string{localipc.GroupCore}, gate, c.log.Database())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -471,7 +553,7 @@ func TestIdleZeroConnectionsActiveTurnOnly(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		l := newTestListener()
 		calls := make(chan driverCall, 1)
-		c := startTestCore(t, config, l, session.NewMemoryTreeLog(), func(_ context.Context, _, dir string, _ agent.OpenOptions) (workspaceEngine, error) {
+		c := startTestCore(t, config, l, memorySQLite(t), func(_ context.Context, _, dir string, _ agent.OpenOptions) (workspaceEngine, error) {
 			return &testEngine{dir: dir, store: session.NewMemory(), run: controlledRunner(calls)}, nil
 		})
 		client := connectTest(t, l)
@@ -525,34 +607,36 @@ func TestIdleZeroConnectionsActiveTurnOnly(t *testing.T) {
 }
 
 type logHook struct {
-	*session.TreeLog
+	*session.SQLiteStore
 	append  func(context.Context, string, int64, string, json.RawMessage) (session.TreeEvent, error)
 	confirm func(context.Context, string, session.TreeEvent) (session.TreeEvent, error)
 }
 
-func (l logHook) AppendEvent(ctx context.Context, id string, seq int64, typ string, p json.RawMessage) (session.TreeEvent, error) {
-	return l.append(ctx, id, seq, typ, p)
+type pendingDelta struct{}
+
+func (l logHook) Append(ctx context.Context, d session.TreeDelta) (session.TreeEvent, error) {
+	return l.append(context.WithValue(ctx, pendingDelta{}, d), d.TreeID, d.ExpectedHead, d.Type, d.Payload)
 }
 
 func (l logHook) ConfirmEvent(ctx context.Context, id string, candidate session.TreeEvent) (session.TreeEvent, error) {
 	if l.confirm != nil {
 		return l.confirm(ctx, id, candidate)
 	}
-	return l.TreeLog.ConfirmEvent(ctx, id, candidate)
+	return l.SQLiteStore.ConfirmEvent(ctx, id, candidate)
 }
 
 func TestSuccessorSyncsLateStartAndTerminalAfterSeeding(t *testing.T) {
 	config, dir := t.TempDir(), t.TempDir()
 	writeCoreConfig(t, config, "http://127.0.0.1")
 	synctest.Test(t, func(t *testing.T) {
-		log, l := session.NewMemoryTreeLog(), newTestListener()
+		log, l := memorySQLite(t), newTestListener()
 		starting, finishing := make(chan struct{}), make(chan struct{})
 		releaseStart, releaseFinish := make(chan struct{}), make(chan struct{})
 		allowStart := sync.OnceFunc(func() { close(releaseStart) })
 		allowFinish := sync.OnceFunc(func() { close(releaseFinish) })
 		defer allowStart()
 		defer allowFinish()
-		hook := logHook{TreeLog: log, append: func(ctx context.Context, id string, seq int64, typ string, p json.RawMessage) (session.TreeEvent, error) {
+		hook := logHook{SQLiteStore: log, append: func(ctx context.Context, id string, seq int64, typ string, p json.RawMessage) (session.TreeEvent, error) {
 			switch {
 			case seq == 3 && typ == runStarted:
 				close(starting)
@@ -564,7 +648,7 @@ func TestSuccessorSyncsLateStartAndTerminalAfterSeeding(t *testing.T) {
 				close(finishing)
 				<-releaseFinish
 			}
-			return log.AppendEvent(ctx, id, seq, typ, p)
+			return appendFixtureEvent(log, ctx, id, seq, typ, p)
 		}}
 		store := session.NewMemory()
 		t.Cleanup(func() { _ = store.Close() })
@@ -671,7 +755,7 @@ func TestContinuationRechecksTreeAfterEngineLookup(t *testing.T) {
 	for _, closed := range []bool{false, true} {
 		t.Run(fmt.Sprintf("old_run_closed_%t", closed), func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				log := session.NewMemoryTreeLog()
+				log := memorySQLite(t)
 				store := session.NewMemory()
 				t.Cleanup(func() { _ = store.Close() })
 				old, _, calls := startTaskTreeCore(t, config, log, store)
@@ -735,16 +819,16 @@ func TestShutdownSharesAbsoluteDeadlineAcrossEnginesAndGenerations(t *testing.T)
 	writeCoreConfig(t, config, "http://127.0.0.1")
 	synctest.Test(t, func(t *testing.T) {
 		l := newTestListener()
-		log := session.NewMemoryTreeLog()
+		log := memorySQLite(t)
 		writerDone := make(chan struct{})
 		var writerReturnedAt time.Time
 		finishDeadline := make(chan time.Time, 1)
-		hook := logHook{TreeLog: log, append: func(ctx context.Context, id string, seq int64, kind string, p json.RawMessage) (session.TreeEvent, error) {
+		hook := logHook{SQLiteStore: log, append: func(ctx context.Context, id string, seq int64, kind string, p json.RawMessage) (session.TreeEvent, error) {
 			if kind == runFinished {
 				d, _ := ctx.Deadline()
 				finishDeadline <- d
 			}
-			return log.AppendEvent(ctx, id, seq, kind, p)
+			return appendFixtureEvent(log, ctx, id, seq, kind, p)
 		}}
 		type closeEntry struct {
 			deadline  time.Time
@@ -864,25 +948,25 @@ func TestShutdownSealsDispatchWhileStartCommits(t *testing.T) {
 	for _, mode := range []string{"uncommitted", "committed", "commit_unknown"} {
 		t.Run(mode, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				log, l := session.NewMemoryTreeLog(), newTestListener()
+				log, l := memorySQLite(t), newTestListener()
 				committing, release := make(chan string, 1), make(chan struct{})
 				finishDeadline, confirmDeadline := make(chan time.Time, 1), make(chan time.Time, 1)
-				hook := logHook{TreeLog: log}
+				hook := logHook{SQLiteStore: log}
 				hook.append = func(ctx context.Context, id string, seq int64, typ string, raw json.RawMessage) (session.TreeEvent, error) {
 					if typ == taskCancel {
-						return log.AppendEvent(ctx, id, seq, typ, raw)
+						return appendFixtureEvent(log, ctx, id, seq, typ, raw)
 					}
 					if typ == runFinished {
 						d, _ := ctx.Deadline()
 						finishDeadline <- d
-						return log.AppendEvent(ctx, id, seq, typ, raw)
+						return appendFixtureEvent(log, ctx, id, seq, typ, raw)
 					}
 					if mode == "uncommitted" {
 						committing <- id
 						<-ctx.Done()
-						return log.AppendEvent(ctx, id, seq, typ, raw)
+						return appendFixtureEvent(log, ctx, id, seq, typ, raw)
 					}
-					event, err := log.AppendEvent(ctx, id, seq, typ, raw)
+					event, err := appendFixtureEvent(log, ctx, id, seq, typ, raw)
 					committing <- id
 					<-release
 					if err == nil && mode == "commit_unknown" {
@@ -927,10 +1011,7 @@ func TestShutdownSealsDispatchWhileStartCommits(t *testing.T) {
 				}
 				if mode == "uncommitted" {
 					requireCode(t, got.err, errClosing)
-					replay, err := log.OpenReplay(t.Context(), treeID, 0)
-					if replay != nil {
-						_ = replay.Close()
-					}
+					_, err := log.FirstEvent(t.Context(), treeID)
 					if got.start != (localipc.StartTurnResult{}) || !errors.Is(err, fs.ErrNotExist) || len(c.trees) != 0 {
 						t.Fatalf("cancelled append left a receipt, tree or fault: %+v, replay error=%v, trees=%d", got, err, len(c.trees))
 					}
@@ -957,13 +1038,13 @@ func TestServingCommitsHaveNoShutdownDeadline(t *testing.T) {
 	config, dir := t.TempDir(), t.TempDir()
 	writeCoreConfig(t, config, "http://127.0.0.1")
 	synctest.Test(t, func(t *testing.T) {
-		log := session.NewMemoryTreeLog()
-		hook := logHook{TreeLog: log, append: func(ctx context.Context, id string, seq int64, typ string, raw json.RawMessage) (session.TreeEvent, error) {
+		log := memorySQLite(t)
+		hook := logHook{SQLiteStore: log, append: func(ctx context.Context, id string, seq int64, typ string, raw json.RawMessage) (session.TreeEvent, error) {
 			if d, ok := ctx.Deadline(); ok {
 				t.Errorf("%s received a service-time deadline: %v", typ, d)
 			}
 			time.Sleep(4 * time.Second)
-			return log.AppendEvent(ctx, id, seq, typ, raw)
+			return appendFixtureEvent(log, ctx, id, seq, typ, raw)
 		}}
 		calls := make(chan driverCall, 1)
 		c := startTestCore(t, config, newTestListener(), hook, func(_ context.Context, _, dir string, _ agent.OpenOptions) (workspaceEngine, error) {
@@ -991,10 +1072,10 @@ func TestCancelInterruptsDriverAppend(t *testing.T) {
 	config, dir := t.TempDir(), t.TempDir()
 	writeCoreConfig(t, config, "http://127.0.0.1")
 	synctest.Test(t, func(t *testing.T) {
-		log := session.NewMemoryTreeLog()
+		log := memorySQLite(t)
 		entered, escape := make(chan struct{}), make(chan struct{})
 		defer close(escape)
-		hook := logHook{TreeLog: log, append: func(ctx context.Context, id string, seq int64, typ string, raw json.RawMessage) (session.TreeEvent, error) {
+		hook := logHook{SQLiteStore: log, append: func(ctx context.Context, id string, seq int64, typ string, raw json.RawMessage) (session.TreeEvent, error) {
 			if typ == driverOutput {
 				close(entered)
 				select {
@@ -1003,7 +1084,7 @@ func TestCancelInterruptsDriverAppend(t *testing.T) {
 				case <-escape:
 				}
 			}
-			return log.AppendEvent(ctx, id, seq, typ, raw)
+			return appendFixtureEvent(log, ctx, id, seq, typ, raw)
 		}}
 		c := startTestCore(t, config, newTestListener(), hook, func(_ context.Context, _, dir string, _ agent.OpenOptions) (workspaceEngine, error) {
 			e := &testEngine{dir: dir, store: session.NewMemory()}
@@ -1044,21 +1125,21 @@ func TestShutdownTightensTerminalCommitInProgress(t *testing.T) {
 	config, dir := t.TempDir(), t.TempDir()
 	writeCoreConfig(t, config, "http://127.0.0.1")
 	synctest.Test(t, func(t *testing.T) {
-		log, l := session.NewMemoryTreeLog(), newTestListener()
+		log, l := memorySQLite(t), newTestListener()
 		committing := make(chan context.Context, 1)
 		type result struct {
 			err error
 			at  time.Time
 		}
 		finished := make(chan result, 1)
-		hook := logHook{TreeLog: log, append: func(ctx context.Context, id string, seq int64, typ string, raw json.RawMessage) (session.TreeEvent, error) {
+		hook := logHook{SQLiteStore: log, append: func(ctx context.Context, id string, seq int64, typ string, raw json.RawMessage) (session.TreeEvent, error) {
 			if typ == runFinished {
 				committing <- ctx
 				<-ctx.Done()
 				finished <- result{ctx.Err(), time.Now()}
 				return session.TreeEvent{}, ctx.Err()
 			}
-			return log.AppendEvent(ctx, id, seq, typ, raw)
+			return appendFixtureEvent(log, ctx, id, seq, typ, raw)
 		}}
 		c := startTestCore(t, config, l, hook, memoryFactory)
 		got, err := c.StartTurn(localipc.StartTurnParams{Workspace: dir, Input: "blocked terminal append"})
@@ -1103,13 +1184,13 @@ func TestShutdownReportsTerminalStorageFailure(t *testing.T) {
 	config, dir := t.TempDir(), t.TempDir()
 	writeCoreConfig(t, config, "http://127.0.0.1")
 	synctest.Test(t, func(t *testing.T) {
-		log, l := session.NewMemoryTreeLog(), newTestListener()
+		log, l := memorySQLite(t), newTestListener()
 		broken := errors.New("terminal storage write failed")
-		hook := logHook{TreeLog: log, append: func(ctx context.Context, id string, seq int64, typ string, raw json.RawMessage) (session.TreeEvent, error) {
+		hook := logHook{SQLiteStore: log, append: func(ctx context.Context, id string, seq int64, typ string, raw json.RawMessage) (session.TreeEvent, error) {
 			if typ == runFinished {
 				return session.TreeEvent{}, broken
 			}
-			return log.AppendEvent(ctx, id, seq, typ, raw)
+			return appendFixtureEvent(log, ctx, id, seq, typ, raw)
 		}}
 		calls := make(chan driverCall, 1)
 		c := startTestCore(t, config, l, hook, func(_ context.Context, _, dir string, _ agent.OpenOptions) (workspaceEngine, error) {
@@ -1137,7 +1218,7 @@ func TestShutdownReportsDriverConfirmationFailure(t *testing.T) {
 	for _, when := range []string{"before_shutdown", "during_shutdown"} {
 		t.Run(when, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				log, l := session.NewMemoryTreeLog(), newTestListener()
+				log, l := memorySQLite(t), newTestListener()
 				syncErr := errors.New("driver event directory sync failed")
 				appended, releaseAppend := make(chan struct{}), make(chan struct{})
 				emitted, releaseDriver := make(chan struct{}), make(chan struct{})
@@ -1145,9 +1226,9 @@ func TestShutdownReportsDriverConfirmationFailure(t *testing.T) {
 				allowDriver := sync.OnceFunc(func() { close(releaseDriver) })
 				defer allowAppend()
 				defer allowDriver()
-				hook := logHook{TreeLog: log}
+				hook := logHook{SQLiteStore: log}
 				hook.append = func(ctx context.Context, id string, seq int64, kind string, raw json.RawMessage) (session.TreeEvent, error) {
-					row, err := log.AppendEvent(ctx, id, seq, kind, raw)
+					row, err := appendFixtureEvent(log, ctx, id, seq, kind, raw)
 					if err == nil && kind == driverOutput {
 						close(appended)
 						<-releaseAppend
@@ -1237,7 +1318,7 @@ func TestShutdownKeepsEngineErrorWhenAnotherEngineTimesOut(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		broken := errors.New("Engine A close failed")
 		finishedB := make(chan struct{})
-		c := startTestCore(t, config, newTestListener(), session.NewMemoryTreeLog(), func(_ context.Context, _, dir string, _ agent.OpenOptions) (workspaceEngine, error) {
+		c := startTestCore(t, config, newTestListener(), memorySQLite(t), func(_ context.Context, _, dir string, _ agent.OpenOptions) (workspaceEngine, error) {
 			e := &testEngine{dir: dir, store: session.NewMemory()}
 			if filepath.Base(dir) == filepath.Base(dirA) {
 				e.close = func(deadline time.Time) error {
@@ -1273,14 +1354,14 @@ func TestShutdownTimesOutBeforeLateSuccessfulTerminalWrite(t *testing.T) {
 	config, dir := t.TempDir(), t.TempDir()
 	writeCoreConfig(t, config, "http://127.0.0.1")
 	synctest.Test(t, func(t *testing.T) {
-		log, l := session.NewMemoryTreeLog(), newTestListener()
-		hook := logHook{TreeLog: log, append: func(ctx context.Context, id string, seq int64, kind string, raw json.RawMessage) (session.TreeEvent, error) {
+		log, l := memorySQLite(t), newTestListener()
+		hook := logHook{SQLiteStore: log, append: func(ctx context.Context, id string, seq int64, kind string, raw json.RawMessage) (session.TreeEvent, error) {
 			if kind == runFinished {
 				deadline, _ := ctx.Deadline()
 				time.Sleep(time.Until(deadline) + time.Millisecond)
 				ctx = context.WithoutCancel(ctx)
 			}
-			return log.AppendEvent(ctx, id, seq, kind, raw)
+			return appendFixtureEvent(log, ctx, id, seq, kind, raw)
 		}}
 		calls := make(chan driverCall, 1)
 		c := startTestCore(t, config, l, hook, func(_ context.Context, _, dir string, _ agent.OpenOptions) (workspaceEngine, error) {
@@ -1320,7 +1401,7 @@ func TestShutdownReportsLateEngineCloseFailure(t *testing.T) {
 		broken := errors.New("late Engine CloseBy failed")
 		entered, release := make(chan struct{}), make(chan struct{})
 		l := newTestListener()
-		c := startTestCore(t, config, l, session.NewMemoryTreeLog(), func(_ context.Context, _, dir string, _ agent.OpenOptions) (workspaceEngine, error) {
+		c := startTestCore(t, config, l, memorySQLite(t), func(_ context.Context, _, dir string, _ agent.OpenOptions) (workspaceEngine, error) {
 			close(entered)
 			<-release
 			e := &testEngine{dir: dir, store: session.NewMemory()}

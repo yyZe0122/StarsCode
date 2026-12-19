@@ -21,7 +21,7 @@ import (
 func recordedRuleSelection(ref string, permission driver.Permission) selectionRecord {
 	return selectionRecord(driver.Selection{
 		Driver: driver.NativeID, Provider: "test", Model: "test/model", Role: driver.RoleGeneral,
-		RequestedMode: driver.Agent, Mode: driver.Agent, Permission: permission, BackendRef: ref,
+		PermissionTier: driver.TierWork, PermissionRules: testPermissionRules, RequestedMode: driver.Agent, Mode: driver.Agent, Permission: permission, BackendRef: ref,
 	})
 }
 
@@ -45,7 +45,7 @@ func TestTurnRulesColdReplayMixedHistoryAndRepeatedTasks(t *testing.T) {
 	}
 	bundle := ruleFixtureBundle(t, config, workspace)
 	summary := rulesRecord(bundle.Summary())
-	log, err := session.OpenTreeLog(config)
+	log, err := diskSQLite(t, config)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -89,7 +89,7 @@ func TestTurnRulesColdReplayMixedHistoryAndRepeatedTasks(t *testing.T) {
 		t.Error("cold rules query opened the Engine")
 		return nil, errors.New("unexpected Engine")
 	})
-	peer := versionedPeer(t, l, 2, localipc.TurnRules)
+	peer := versionedPeer(t, l, localipc.GroupCore)
 	for _, run := range []struct {
 		id     string
 		starts []int64
@@ -119,16 +119,15 @@ func TestTurnRulesColdReplayMixedHistoryAndRepeatedTasks(t *testing.T) {
 			t.Fatalf("run %s: expected end array, got %+v", run.id, end)
 		}
 	}
-	for _, minor := range []uint32{0, 1} {
-		old := versionedPeer(t, l, minor, "tree", localipc.TurnRules)
-		boundary := subscribeWire(t, old, "progress", tree, 0)
-		view, ok := readWire(t, old).(localipc.Snapshot)
-		if !ok || boundary.Mode != "snapshot" || boundary.HeadSeq != 12 || view.View.Seq != 12 || len(view.View.TreeState) != 2 {
-			t.Fatalf("1.%d historical subscription = %+v, %+v", minor, boundary, view)
-		}
-		if err := old.Send("denied", localipc.TurnRules, localipc.TurnRulesParams{TreeID: tree, RunID: current}); err != (localipc.Error{RequestID: "denied", Code: "unsupported_command"}) {
-			t.Fatalf("1.%d rules query = %v", minor, err)
-		}
+	subscriber := versionedPeer(t, l, localipc.GroupCore)
+	boundary := subscribeWire(t, subscriber, "progress", tree, 0)
+	view, ok := readWire(t, subscriber).(localipc.Snapshot)
+	if !ok || boundary.Mode != "snapshot" || boundary.HeadSeq != 12 || view.View.Seq != 12 || len(view.View.TreeState) != 2 {
+		t.Fatalf("historical subscription = %+v, %+v", boundary, view)
+	}
+	limited := versionedPeer(t, l, localipc.GroupProfiles)
+	if err := limited.Send("denied", localipc.TurnRules, localipc.TurnRulesParams{TreeID: tree, RunID: current}); err != (localipc.Error{RequestID: "denied", Code: "unsupported_command"}) {
+		t.Fatalf("rules without core = %v", err)
 	}
 	if c.snapshot != nil || len(c.workspaces) != 0 {
 		t.Fatal("historical rule query loaded inference dependencies")
@@ -148,7 +147,7 @@ func TestTurnRulesReplayRejectsDamagedSummaries(t *testing.T) {
 		"rune allocation", "priority", "truncate flag", "byte size", "hash", "initial state", "initial method",
 	} {
 		t.Run(fault, func(t *testing.T) {
-			log := session.NewMemoryTreeLog()
+			log := memorySQLite(t)
 			tree, run := session.NewID(), session.NewID()
 			summary := rulesRecord(bundle.Summary())
 			switch fault {
@@ -222,7 +221,7 @@ func TestTurnRulesReplayRejectsWrongReceiptsAndFormatDowngrade(t *testing.T) {
 		"wrong run", "cross-leaf", "wrong hash", "repeated receipt", "receipt for earlier invocation", "receipt after task end",
 	} {
 		t.Run(fault, func(t *testing.T) {
-			log := session.NewMemoryTreeLog()
+			log := memorySQLite(t)
 			tree, run, first, second := session.NewID(), session.NewID(), session.NewID(), session.NewID()
 			var seq int64
 			appendRow := func(kind string, record any) {
@@ -284,7 +283,7 @@ func TestTurnRulesReplayRejectsWrongReceiptsAndFormatDowngrade(t *testing.T) {
 	}
 }
 
-func assertDamagedRuleTree(t *testing.T, config string, log *session.TreeLog, tree, run string) {
+func assertDamagedRuleTree(t *testing.T, config string, log *session.SQLiteStore, tree, run string) {
 	t.Helper()
 	l := newTestListener()
 	c := startTestCore(t, config, l, log, func(context.Context, string, string, agent.OpenOptions) (workspaceEngine, error) {
@@ -293,7 +292,7 @@ func assertDamagedRuleTree(t *testing.T, config string, log *session.TreeLog, tr
 	})
 	_, err := c.Status(localipc.RunParams{TreeID: tree, RunID: run})
 	requireCode(t, err, errStorage)
-	peer := versionedPeer(t, l, 2, localipc.TurnRules)
+	peer := versionedPeer(t, l, localipc.GroupCore)
 	frame := callWire(t, peer, "query", localipc.TurnRules, localipc.TurnRulesParams{TreeID: tree, RunID: run})
 	if !matchesCommandError(frame, "query", "storage_error") {
 		t.Fatalf("damaged rule query = %+v", frame)

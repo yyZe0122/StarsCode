@@ -17,7 +17,7 @@ import (
 )
 
 func TestWorkflowViewIPC(t *testing.T) {
-	config, id, log, l := t.TempDir(), session.NewID(), session.NewMemoryTreeLog(), newTestListener()
+	config, id, log, l := t.TempDir(), session.NewID(), memorySQLite(t), newTestListener()
 	root, child, rules := workflowControlFixture(t, config, id)
 	c := startTestCore(t, config, l, log, noACPBackend(t))
 	root.InstanceID = c.instance
@@ -31,7 +31,7 @@ func TestWorkflowViewIPC(t *testing.T) {
 	appendSelectionTestRow(t, log, id, 0, runStarted, root)
 	appendSelectionTestRow(t, log, id, 1, taskState, slot)
 	appendSelectionTestRow(t, log, id, 2, driverOutput, outputRecord{RunID: root.RunID, Event: driver.Event{Type: "delta", Text: "PRIVATE"}})
-	peer := versionedPeer(t, l, 7, localipc.WorkflowsView)
+	peer := versionedPeer(t, l, localipc.GroupWorkflows)
 	p := localipc.WorkflowViewParams{Workspace: root.Workspace, TreeID: id}
 	read := func(peer *localipc.Client, p localipc.WorkflowViewParams) localipc.WorkflowPage {
 		t.Helper()
@@ -132,7 +132,7 @@ func TestWorkflowViewIPC(t *testing.T) {
 	coldListener := newTestListener()
 	cold := startTestCore(t, t.TempDir(), coldListener, log, noACPBackend(t))
 	clear(cold.drivers)
-	other := versionedPeer(t, coldListener, 7, localipc.WorkflowsView)
+	other := versionedPeer(t, coldListener, localipc.GroupWorkflows)
 	sessionWireError(t, other, "old", localipc.WorkflowSubscribe, localipc.WorkflowSubscribeParams{
 		Workspace: root.Workspace, TreeID: id, AfterStateSeq: 15}, "cursor_expired")
 	p.HeadSeq = 16
@@ -180,6 +180,9 @@ func TestWorkflowViewLostAndDeleted(t *testing.T) {
 	if pending.Kind != "lost_run" || !slices.Equal(pending.Actions, []string{"resolve_run"}) {
 		t.Fatal("missing lost run decision")
 	}
+	requireCode(t, c.ResolveRootRun(ctx, localipc.ResolveRootRunParams{
+		Workspace: dir, TreeID: item.ID, BaseHeadSeq: 1, State: failed, Confirmed: true,
+	}), errNotFound)
 	sub := localipc.WorkflowSubscribeParams{Workspace: dir, TreeID: item.ID, AfterStateSeq: 1}
 	stream, err := c.WorkflowSubscribe(ctx, sub)
 	if err != nil {
@@ -198,9 +201,10 @@ func TestWorkflowViewLostAndDeleted(t *testing.T) {
 	if err != nil || d.StateSeq != 2 || !slices.Contains(d.Changes, localipc.WorkflowItem{Key: "pending", Deleted: true}) {
 		t.Fatal("lost run did not settle", err)
 	}
+	deletion := archiveForDelete(t, c, localipc.DeleteRootParams{Workspace: dir, TreeID: item.ID, BaseHeadSeq: 2})
 	done := make(chan error, 1)
 	go func() { _, err := stream.Next(ctx); done <- err }()
-	if err := c.DeleteRoot(ctx, localipc.DeleteRootParams{Workspace: dir, TreeID: item.ID, BaseHeadSeq: 2}); err != nil {
+	if err := c.DeleteRoot(ctx, deletion); err != nil {
 		t.Fatal(err)
 	}
 	requireCode(t, <-done, errNotFound)

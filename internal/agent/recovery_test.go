@@ -253,7 +253,7 @@ func TestNativeCompactRepairsMiddleToolBatchInWireInput(t *testing.T) {
 	if records := sessionRecords(t, engine, s.ID); !reflect.DeepEqual(records, before) {
 		t.Fatalf("native compaction modified original records: %+v", records)
 	}
-	if len(got.Summary) > 12000 || !strings.Contains(got.Summary, previous) || !strings.Contains(got.Summary, focus) ||
+	if len(got.Summary) > 24<<10 || !strings.Contains(got.Summary, previous) || !strings.Contains(got.Summary, focus) ||
 		!strings.Contains(got.Summary, "assistant: reply") || strings.Contains(got.Summary, "old-ciphertext") ||
 		strings.Contains(got.Summary, "outcome_unknown") {
 		t.Fatalf("native text backup lost required text or included synthetic content (%d bytes)", len(got.Summary))
@@ -305,7 +305,7 @@ func TestExecuteToolsMarksSkippedCallsNotExecuted(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = engine.executeTools(ctx, s.ID, token, registry, tools.Env{}, calls, RunOptions{})
+	_, err = engine.executeTools(ctx, s.ID, token, registry, tools.Env{PermissionTier: "full"}, calls, RunOptions{})
 	release()
 	if err == nil || !strings.Contains(err.Error(), "test result save failure") {
 		t.Fatalf("executeTools error = %v", err)
@@ -460,7 +460,7 @@ func TestEngineRejectsStaleLeaseWrites(t *testing.T) {
 		saves++
 		return engine.store.AppendWithLease(ctx, id, token, msg, usage)
 	}
-	_, err = engine.executeTools(ctx, s.ID, oldToken, registry, tools.Env{}, calls, RunOptions{})
+	_, err = engine.executeTools(ctx, s.ID, oldToken, registry, tools.Env{PermissionTier: "full"}, calls, RunOptions{})
 	engine.appendResult = engine.store.AppendWithLease
 	if !errors.Is(err, session.ErrBusy) || executed != 1 || saves != 1 {
 		t.Fatalf("tool execution = %v, dispatched %d calls and tried %d writes", err, executed, saves)

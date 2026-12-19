@@ -13,9 +13,16 @@ import (
 	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
-func (c *Core) profileRootCandidate(snapshot *providerconfig.Snapshot, workspace string, ref driver.ProfileRef, p agentprofile.ProfileV1, star *workflow.Node, override string) (rootCandidate, error) {
+func (c *Core) profileRootCandidate(snapshot *providerconfig.Snapshot, workspace string, ref driver.ProfileRef, p agentprofile.ProfileV1, star *workflow.Node, override string, manual bool) (rootCandidate, error) {
 	if p.Kind != agentprofile.Star || p.Worktree != agentprofile.Inherit {
 		return rootCandidate{}, selectionFailure(driver.InvalidSelection)
+	}
+	if star == nil && manual {
+		selection, err := explicitProfileSelection(snapshot, p, override)
+		if err != nil {
+			return rootCandidate{}, selectionFailure(err)
+		}
+		return rootCandidate{selection: selection, profile: recordProfile(ref, p), template: &p}, nil
 	}
 	pick, q, err := c.firstProfileCandidate(snapshot, workspace, p, "", override)
 	if err != nil {
@@ -33,9 +40,6 @@ func profileTargets(snapshot *providerconfig.Snapshot, p agentprofile.ProfileV1,
 		return []string{override}
 	}
 	preferred := profileModel(snapshot, p, parent, "")
-	if _, err := snapshot.ModelDriver(preferred); err == providerconfig.ErrInstanceDisabled {
-		return []string{preferred}
-	}
 	var refs []string
 	for _, model := range snapshot.Models {
 		if _, err := snapshot.ModelDriver(model.ID); err == providerconfig.ErrInstanceDisabled {
@@ -75,11 +79,11 @@ func (c *Core) checkAutomaticTarget(ctx context.Context, snapshot *providerconfi
 	return nil
 }
 
-func rootOverride(p agentprofile.ProfileV1, params localipc.StartTurnParams, star *workflow.Node) string {
+func rootOverride(params localipc.StartTurnParams, star *workflow.Node) string {
 	if star != nil {
 		return star.Model
 	}
-	if p.Binding.Slot == agentprofile.DefaultSlot && params.Model != nil {
+	if params.Model != nil {
 		return *params.Model
 	}
 	return ""
@@ -88,10 +92,7 @@ func rootOverride(p agentprofile.ProfileV1, params localipc.StartTurnParams, sta
 // Preflight may display the first admissible example. Only startTurn can
 // choose between multiple admitted models, after reserving any upload.
 func (c *Core) profileRoots(ctx context.Context, snapshot *providerconfig.Snapshot, workspace string, ref driver.ProfileRef, p agentprofile.ProfileV1, params localipc.StartTurnParams, star *workflow.Node) ([]rootChoice, *profileCandidate, error) {
-	if err := compactCredentialFailure(snapshot); err != nil {
-		return nil, nil, err
-	}
-	override := rootOverride(p, params, star)
+	override := rootOverride(params, star)
 	var roots []rootChoice
 	var first *profileCandidate
 	var problem error
@@ -99,7 +100,7 @@ func (c *Core) profileRoots(ctx context.Context, snapshot *providerconfig.Snapsh
 		if ctx.Err() != nil {
 			return nil, nil, ctx.Err()
 		}
-		base, err := c.profileRootCandidate(snapshot, workspace, ref, p, star, model)
+		base, err := c.profileRootCandidate(snapshot, workspace, ref, p, star, model, params.Model != nil)
 		var choice rootChoice
 		if err == nil {
 			choice, err = c.admitRoot(snapshot, params, workspace, base, false)
@@ -153,7 +154,9 @@ func (c *Core) admitExistingProfile(snapshot *providerconfig.Snapshot, state *tr
 	// An explicit template describes the original backend. A confirmed
 	// handoff may have changed the current one without changing the profile.
 	current := state.rootEvidence().Candidate
-	if !state.firstBinding.Candidate.matches(p) || current != nil && current.Source == "profile" && !current.matches(p) {
+	initial := state.firstBinding.Candidate
+	manual := state.workflow == nil && initial != nil && initial.Source == "amend"
+	if !manual && !initial.matches(p) || current != nil && current.Source == "profile" && !current.matches(p) {
 		return rootChoice{}, errStorage
 	}
 	base := rootCandidate{

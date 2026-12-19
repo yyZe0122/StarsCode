@@ -33,8 +33,5 @@ func (c *Core) admissionInput(r *turn, taskID, text string) (*inputRecord, error
 	if err != nil {
 		return nil, commandError(errStorage, err)
 	}
-	in := inputWithBody(kind, state, body)
-	in.SharedPrefix = kind == inputUser && r.workflowProfiles == nil && r.tree.state.rootProfile == (profileRecord{}) &&
-		len(text) > sharedPartBytes && rawSharedOutput.MatchString(text)
-	return in, nil
+	return inputWithBody(kind, state, body), nil
 }

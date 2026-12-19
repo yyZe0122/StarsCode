@@ -14,7 +14,7 @@ func (c *Core) RootView(params localipc.RootViewParams) (localipc.RootViewResult
 		return result, errClosing
 	}
 	defer c.endActivity()
-	_, info, id, err := resolveWorkspace(params.Workspace)
+	w, err := c.historyWorkspace(params.Workspace)
 	if err != nil {
 		return result, commandError(errInvalidWorkspace, err)
 	}
@@ -31,9 +31,7 @@ func (c *Core) RootView(params localipc.RootViewParams) (localipc.RootViewResult
 		return result, errClosing
 	}
 
-	matchWorkspace := func(path, storedID string) bool {
-		return storedID == id && workspaceMatches(path, info, id)
-	}
+	matchWorkspace := w.matches
 	state := t.state
 	if state != nil && state.view.Seq != 0 && !matchWorkspace(state.workspace, state.workspaceID) {
 		return result, errNotFound
@@ -55,6 +53,16 @@ func (c *Core) RootView(params localipc.RootViewParams) (localipc.RootViewResult
 	}
 
 	run := state.lastRun
+	// An entirely rewound tree still needs an audit identity for control
+	// commands. Its reply is empty and root_turns returns an empty page.
+	if state.conversation.hidden[run] != 0 {
+		for _, turn := range slices.Backward(state.conversation.turns) {
+			if state.conversation.hidden[turn.meta.RunID] == 0 {
+				run = turn.meta.RunID
+				break
+			}
+		}
+	}
 	if run == "" {
 		return result, errNotFound
 	}
@@ -74,14 +82,17 @@ func (c *Core) RootView(params localipc.RootViewParams) (localipc.RootViewResult
 	}
 	view := state.view
 	snapshot := localipc.RootViewSnapshot{
-		TreeID: t.id, RunID: run, StartSeq: starts[0].seq, HeadSeq: view.Seq, State: state.runs[run],
-		Selection: handoffSelection(state.selection),
+		TreeID: t.id, TreeKind: state.index.kind(), RunID: run, StartSeq: starts[0].seq, HeadSeq: view.Seq, State: state.runs[run],
+		Selection: handoffSelection(state.selection), ArchivedAt: state.archivedAt, PinnedAt: state.pinnedAt,
 		TreeState: slices.Clone(view.TreeState), Pending: slices.Clone(view.Pending),
 	}
+	if run != state.lastRun && state.active == "" {
+		snapshot.TreeState[0].State = snapshot.State
+	}
 	binding := state.rootEvidence()
-	snapshot.EffortLocked = new(state.rootProfile != (profileRecord{}) || state.workflow != nil)
+	snapshot.EffortLocked = new(state.workflow != nil)
 	snapshot.Effort = binding.TurnEffort
-	if binding.Candidate != nil {
+	if binding.Candidate != nil && !binding.ExplicitEffort {
 		snapshot.Effort = binding.Candidate.selected().Effort
 	}
 	if attempt, ok := state.handoffs[run]; ok {

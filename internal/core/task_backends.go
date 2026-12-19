@@ -6,8 +6,42 @@ import (
 	"time"
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
+	"github.com/yyZe0122/starscode/v2/internal/driver/native"
 	"github.com/yyZe0122/starscode/v2/internal/platform/proctree"
+	"github.com/yyZe0122/starscode/v2/internal/session"
 )
+
+// Bind slot-scoped authority only to the actual Native attempt. A switch to
+// an external candidate cannot inherit a checkpoint, import or step meter.
+func (c *Core) prepareRootHandle(call *scheduledCall, handle driver.Handle, opts *driver.TurnOptions, budget *driver.TaskBudget) (driver.Handle, error) {
+	var resolve driver.ResolveImport
+	if call.run.material != nil {
+		resolve = c.importResolver(call, handle.Ref())
+	}
+	if call.adapter.kind == nativeDriver {
+		h, ok := handle.(native.Handle)
+		if !ok {
+			return nil, driver.BindingMismatch
+		}
+		setup := native.RootOptions{CandidateBudget: budget, ResolveImport: resolve}
+		if cp := call.run.checkpoint; cp != nil && cp.meta.Kind == session.CheckpointNative {
+			setup.BeforeWrite = cp.beforeWrite
+		}
+		return h.WithRoot(setup), nil
+	}
+	if resolve != nil {
+		product, err := resolve(call.ctx, nil, nil)
+		if err != nil {
+			return nil, err
+		}
+		opts.Handoff = &product
+	}
+	return handle, nil
+}
+
+func (c *Core) nativeTaskRules(child childDispatch, node AdmittedNode) (*driver.RuleBundle, error) {
+	return native.TaskRules(child.call.run.promptLanguage, c.configDir, node, child.profileRef, child.initialPrompt, c.recordScan)
+}
 
 func (c *Core) runBoundChild(child childDispatch, node *AdmittedNode, work driver.TaskWork, opts driver.TurnOptions, finish *finishRecord) (_ string, handle driver.Handle, err error) {
 	call := child.call
@@ -17,7 +51,7 @@ func (c *Core) runBoundChild(child childDispatch, node *AdmittedNode, work drive
 	if err != nil {
 		return "", nil, err
 	}
-	spec := driver.TurnSpec{Workspace: node.Workspace, Selection: selected, ModelID: call.binding.modelID, Rules: rules, Effort: node.Effort,
+	spec := driver.TurnSpec{Workspace: node.Workspace, Selection: selected, Rules: rules, Effort: node.Effort,
 		PromptLanguage:  opts.PromptLanguage,
 		RequireApproval: call.binding.permissionMode == "approval",
 		Child:           true, WorkflowPlanet: opts.WorkflowPlanet, Directory: opts.Tasks.Directory}
@@ -29,17 +63,11 @@ func (c *Core) runBoundChild(child childDispatch, node *AdmittedNode, work drive
 	var saved *rootBackend
 	if !child.create {
 		saved = &rootBackend{permission: binding.selection.Permission, usage: binding.usage, scope: binding.scope}
-		if selected.Driver == v2ACPDriver {
-			// Every admitted ACP child is a local command. Its committed
-			// task_start is required to have an empty rules bundle.
-			saved.acpProfile, saved.ruleFree = v2LocalACP, true
-		}
-		spec.PriorUsage = saved.usage
 	}
 	if !c.canExecute(call) {
 		return "", nil, interactionCancellation(call)
 	}
-	backend, err := call.binding.bind(nil, selected.BackendRef, saved)
+	backend, err := adapter.bind(call.binding, driverOpen{spec: spec, evidence: binding.binding, saved: saved})
 	if err != nil {
 		return "", nil, err
 	}

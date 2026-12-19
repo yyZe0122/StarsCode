@@ -7,7 +7,7 @@ import (
 
 const (
 	MaxRuleFileBytes    = 128 << 10
-	MaxRuleRunes        = 16_000
+	MaxRuleRunes        = 32_000
 	MaxRuleSummaryBytes = 64 << 10
 
 	RulesError SelectionError = "rules_error"
@@ -27,6 +27,7 @@ const (
 	GlobalModelRules     RuleLevel = "global/model"
 	GlobalRoleRules      RuleLevel = "global/role"
 	ProfileRules         RuleLevel = "profile"
+	TurnRules            RuleLevel = "turn"
 	ProjectRules         RuleLevel = "project"
 	ProjectProviderRules RuleLevel = "project/provider"
 	ProjectModelRules    RuleLevel = "project/model"
@@ -36,7 +37,7 @@ const (
 // Ascending precedence. The profile level requires a matching node binding.
 var ruleLevels = [...]RuleLevel{
 	GlobalRules, GlobalProviderRules, GlobalModelRules, GlobalRoleRules,
-	ProfileRules,
+	ProfileRules, TurnRules,
 	ProjectRules, ProjectProviderRules, ProjectModelRules, ProjectRoleRules,
 }
 
@@ -62,6 +63,15 @@ func NewRuleBundle(text string, summary RuleSummary) RuleBundle {
 
 func (b RuleBundle) Summary() RuleSummary { return b.summary.Clone() }
 func (b RuleBundle) SHA256() string       { return b.summary.SHA256 }
+
+// WithInput keeps per-invocation rules separate from the user's request
+// when the backend only accepts a single text prompt.
+func (b RuleBundle) WithInput(input string) string {
+	if b.Text == "" {
+		return input
+	}
+	return b.Text + "\n\n---\n\n" + input
+}
 
 // HasProfile reports a bound profile even when none of its text survives.
 func (b RuleBundle) HasProfile() bool {

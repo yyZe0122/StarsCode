@@ -19,7 +19,7 @@ func (c *Core) readMediaRange(key, treeID string, ref providerapi.MediaRef, offs
 
 func (c *Core) MediaRead(ctx context.Context, p localipc.MediaReadParams) (localipc.MediaReadResult, error) {
 	var result localipc.MediaReadResult
-	err := c.withMediaScope(ctx, p.Workspace, p.TreeID, func(key string, s *treeState) error {
+	err := c.mediaScope(ctx, p.Workspace, p.TreeID, true, func(key string, s *treeState) error {
 		// Bind after cold replay, while deletion is still excluded by the tree lock.
 		if s == nil || !c.server.BindHistoryTree(ctx, p.TreeID) {
 			return errMediaNotFound

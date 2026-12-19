@@ -21,7 +21,7 @@ type listRootsReadOnlyLog struct {
 	appends atomic.Int32
 }
 
-func (l *listRootsReadOnlyLog) AppendEvent(context.Context, string, int64, string, json.RawMessage) (session.TreeEvent, error) {
+func (l *listRootsReadOnlyLog) Append(context.Context, session.TreeDelta) (session.TreeEvent, error) {
 	l.appends.Add(1)
 	return session.TreeEvent{}, errors.New("unexpected append")
 }
@@ -37,11 +37,11 @@ func TestListRootsUsesWorkspaceIdentityWithoutOpeningRuntime(t *testing.T) {
 	if err := os.WriteFile(file, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	store, err := session.OpenTreeLog(config)
+	store, err := diskSQLite(t, config)
 	if err != nil {
 		t.Fatal(err)
 	}
-	log := &listRootsReadOnlyLog{latestRootLog: &latestRootLog{TreeLog: store}}
+	log := &listRootsReadOnlyLog{latestRootLog: &latestRootLog{SQLiteStore: store}}
 	backend := &latestRootDriver{}
 	var engines atomic.Int32
 	listener := newTestListener()
@@ -56,7 +56,7 @@ func TestListRootsUsesWorkspaceIdentityWithoutOpeningRuntime(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = c.Close() })
-	peer := versionedPeer(t, listener, 7, "tree", localipc.ListRoots)
+	peer := versionedPeer(t, listener, localipc.GroupCore)
 	const requestID = "list-workspace"
 	query := func(dir string) localipc.ListRootsResult {
 		t.Helper()
@@ -78,15 +78,15 @@ func TestListRootsUsesWorkspaceIdentityWithoutOpeningRuntime(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	event, err := store.AppendEvent(t.Context(), root, 1, driverOutput, data)
+	event, err := appendFixtureEvent(store, t.Context(), root, 1, driverOutput, data)
 	if err != nil {
 		t.Fatal(err)
 	}
 	appendSelectionTestRow(t, store, session.NewID(), 0, runStarted, latestRootStart(t, other))
-	appendSelectionTestRow(t, store, session.NewID(), 0, taskAdmitted, start)
+	rejectNonRoot(t, store, session.NewID(), taskAdmitted)
 	for _, path := range []string{workspace, alias} {
 		got := query(path)
-		if len(got.Roots) != 1 || got.Roots[0] != (localipc.RootSummary{RootID: root, UpdatedAt: event.At}) || got.Partial || got.Truncated {
+		if len(got.Roots) != 1 || got.Roots[0] != (localipc.RootSummary{RootID: root, TreeKind: localipc.TreeKindAgent, UpdatedAt: event.At}) || got.Partial || got.Truncated {
 			t.Fatalf("ListRoots(%q) = %+v", path, got)
 		}
 	}
@@ -126,7 +126,7 @@ func TestListRootsRequeriesEphemeralCommitsAfterStorageError(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = c.Close() })
-	peer, err := localipc.NewClient(pipe, localipc.Hello{Major: 1, Minor: 7, Capabilities: []string{localipc.ListRoots}})
+	peer, err := localipc.NewClient(pipe, localipc.Hello{Major: localipc.ProtocolMajor, Minor: localipc.ProtocolMinor, Capabilities: []string{localipc.GroupCore}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -139,9 +139,9 @@ func TestListRootsRequeriesEphemeralCommitsAfterStorageError(t *testing.T) {
 	if empty := resultWire[localipc.ListRootsResult](t, query(), "refresh"); len(empty.Roots) != 0 || empty.Partial || empty.Truncated {
 		t.Fatalf("empty ephemeral list = %+v", empty)
 	}
-	log := c.log.(*session.TreeLog)
+	log := c.log.(*session.SQLiteStore)
 	bad := latestRootStart(t, p.Workspace)
-	bad.WorkspaceID = ""
+	bad.Selection.Driver = "unknown-driver"
 	appendSelectionTestRow(t, log, session.NewID(), 0, runStarted, bad)
 	if got := query(); !matchesCommandError(got, "refresh", "storage_error") {
 		t.Fatalf("list with only an unclassifiable tree = %#v", got)
@@ -159,16 +159,16 @@ type waitingListRootsLog struct {
 	entered chan struct{}
 }
 
-func (l waitingListRootsLog) ListTrees(ctx context.Context, _ func(session.TreeEvent) (bool, error)) (session.TreeList, error) {
+func (l waitingListRootsLog) RecentTrees(ctx context.Context, _ string, _ bool, _ *session.TreeRow, _ int) ([]session.TreeRow, error) {
 	close(l.entered)
 	<-ctx.Done()
-	return session.TreeList{}, context.Cause(ctx)
+	return nil, context.Cause(ctx)
 }
 
 func TestListRootsTracksActivityAndCancellation(t *testing.T) {
 	for _, action := range []string{"caller cancellation", "Core close"} {
 		t.Run(action, func(t *testing.T) {
-			log := waitingListRootsLog{treeLog: session.NewMemoryTreeLog(), entered: make(chan struct{})}
+			log := waitingListRootsLog{treeLog: memorySQLite(t), entered: make(chan struct{})}
 			c := startTestCore(t, t.TempDir(), newTestListener(), log, nil)
 			ctx, cancel := context.WithCancelCause(t.Context())
 			defer cancel(nil)

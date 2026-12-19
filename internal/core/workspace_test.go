@@ -87,7 +87,7 @@ func TestWorkspaceSingleFlightAliasAndIndependentFactory(t *testing.T) {
 			return memoryFactory(ctx, config, dir, options)
 		}
 		l := newTestListener()
-		c := startTestCore(t, config, l, session.NewMemoryTreeLog(), factory)
+		c := startTestCore(t, config, l, memorySQLite(t), factory)
 		for _, path := range []string{"relative", dangling, file} {
 			_, err := c.StartTurn(localipc.StartTurnParams{Workspace: path, Input: "valid"})
 			requireCode(t, err, "invalid_workspace")
@@ -156,7 +156,7 @@ func TestWorkspaceReopensRenamedDirectory(t *testing.T) {
 		var opens []string
 		executed := make(chan execution, 2)
 		closed := make(chan closing, 2)
-		log := session.NewMemoryTreeLog()
+		log := memorySQLite(t)
 		c := startTestCore(t, config, newTestListener(), log, func(_ context.Context, _, path string, _ agent.OpenOptions) (workspaceEngine, error) {
 			opens = append(opens, path)
 			e := &testEngine{dir: path, store: session.NewMemory()}
@@ -243,7 +243,7 @@ func TestContinuationRejectsRecreatedWorkspace(t *testing.T) {
 		t.Fatal(err)
 	}
 	writeCoreConfig(t, config, "http://127.0.0.1")
-	log, err := session.OpenTreeLog(config)
+	log, err := diskSQLite(t, config)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -326,7 +326,7 @@ func TestWorkspaceDiscardsFactoryResultAfterRename(t *testing.T) {
 			err          error
 		}
 		runs := make(chan execution, 4)
-		c := startTestCore(t, config, newTestListener(), session.NewMemoryTreeLog(), func(_ context.Context, _, dir string, _ agent.OpenOptions) (workspaceEngine, error) {
+		c := startTestCore(t, config, newTestListener(), memorySQLite(t), func(_ context.Context, _, dir string, _ agent.OpenOptions) (workspaceEngine, error) {
 			e := &testEngine{dir: dir, store: session.NewMemory()}
 			if opens.Add(1) == 1 {
 				close(entered)
@@ -473,7 +473,7 @@ func TestCoreBindsLiteralConfigDirectory(t *testing.T) {
 				if err != nil || item.Workspace != wantWorkspace {
 					t.Fatalf("Native session workspace = %q, %v", item.Workspace, err)
 				}
-				boundary := filepath.Join(literal, "platform", "v2", "trees", got.TreeID, "commit.json")
+				boundary := filepath.Join(literal, "platform", "v2", "core.db")
 				if _, err := os.Stat(boundary); err != nil {
 					t.Fatalf("literal tree log: %v", err)
 				}
@@ -494,7 +494,7 @@ func TestWorkspaceRejectsInvalidCredentialsAndDoesNotWriteTemplates(t *testing.T
 		t.Fatal(err)
 	}
 	var calls atomic.Int32
-	c := startTestCore(t, config, newTestListener(), session.NewMemoryTreeLog(), func(ctx context.Context, config, dir string, options agent.OpenOptions) (workspaceEngine, error) {
+	c := startTestCore(t, config, newTestListener(), memorySQLite(t), func(ctx context.Context, config, dir string, options agent.OpenOptions) (workspaceEngine, error) {
 		calls.Add(1)
 		return memoryFactory(ctx, config, dir, options)
 	})
@@ -523,7 +523,7 @@ func TestLateWorkspaceFactoryResultIsClosed(t *testing.T) {
 		l := newTestListener()
 		entered, release := make(chan struct{}), make(chan struct{})
 		reclaimed := make(chan time.Time, 1)
-		c := startTestCore(t, config, l, session.NewMemoryTreeLog(), func(_ context.Context, _, dir string, _ agent.OpenOptions) (workspaceEngine, error) {
+		c := startTestCore(t, config, l, memorySQLite(t), func(_ context.Context, _, dir string, _ agent.OpenOptions) (workspaceEngine, error) {
 			close(entered)
 			<-release
 			return &testEngine{dir: dir, store: session.NewMemory(), close: func(d time.Time) error {

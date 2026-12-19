@@ -42,6 +42,11 @@ func (c *Core) offerDrawing(call *scheduledCall, opts *driver.TurnOptions) {
 		if !args.Valid() || c.shouldWithholdInput(args.Prompt) {
 			return empty, driver.InvalidSelection
 		}
+		if target := binding.Drawing.Dedicated; target.Model != "" {
+			if err := c.verifyCompact(call.run.snapshot, target); err != nil {
+				return empty, err
+			}
+		}
 		model, err := c.drawingModel(call.run.snapshot, binding.Drawing.target(current.selection.Model))
 		if err != nil {
 			return empty, driver.ModalityUnsupported

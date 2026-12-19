@@ -3,9 +3,9 @@ package core
 import (
 	"cmp"
 	"context"
-	"errors"
+
+	"encoding/json"
 	"path/filepath"
-	"slices"
 	"time"
 
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
@@ -74,49 +74,44 @@ func (c *Core) scanExecutions(ctx context.Context, workspace *string, after stri
 		target = sessionWorkspace{info, id}
 	}
 
-	// Directory order is unspecified. Retain at most one page plus a lookahead.
 	limit = cmp.Or(limit, localipc.WorkspaceIndexLimit)
 	heads := make([]executionHead, 0, limit+1)
-	partial, err = c.log.ScanExecutionHeads(ctx, func(id string, first session.TreeEvent) (bool, error) {
-		if id <= after || len(heads) > limit && id >= heads[limit].TreeID {
-			return false, nil
-		}
-		if first.Type != runStarted {
-			return false, errStorage
-		}
+	for len(heads) <= limit {
+		var page []session.TreeRow
 		if workspace == nil {
-			return true, nil
+			page, err = c.log.Database().ListAllTrees(ctx, after, limit+1)
+		} else {
+			page, err = c.log.Database().ListTrees(ctx, workspaceKey(target.id), false, after, limit+1)
 		}
-		row, err := decodeTreeRecord(first)
-		if err != nil {
-			return false, err
+		if err := c.indexPageError(ctx, err); err != nil {
+			return "", false, err
 		}
-		start := row.(startRecord)
-		if !start.validIdentity() || !filepath.IsAbs(start.Workspace) || !directoryIDPattern.MatchString(start.WorkspaceID) {
-			return false, errStorage
+		for _, row := range page {
+			after = row.TreeID
+			if workspace != nil {
+				var index treeIndex
+				if json.Unmarshal(row.Summary, &index) != nil {
+					partial = true
+					continue
+				}
+				if !index.Workflow || !target.matches(row.Workspace, row.WorkspaceID) {
+					continue
+				}
+			}
+			at, parseErr := time.Parse(time.RFC3339Nano, row.UpdatedAt)
+			if parseErr != nil {
+				partial = true
+				continue
+			}
+			heads = append(heads, executionHead{session.TreeSummary{TreeID: row.TreeID, UpdatedAt: at}, row.HeadSeq})
+			if len(heads) > limit {
+				break
+			}
 		}
-		return start.WorkflowVersion != 0 && target.matches(start.Workspace, start.WorkspaceID), nil
-	}, func(summary session.TreeSummary, seq int64) {
-		i, found := slices.BinarySearchFunc(heads, summary.TreeID, func(h executionHead, id string) int {
-			return cmp.Compare(h.TreeID, id)
-		})
-		if found {
-			return
+		if len(page) <= limit {
+			break
 		}
-		if len(heads) > limit {
-			heads = heads[:limit]
-		}
-		heads = slices.Insert(heads, i, executionHead{summary, seq})
-	})
-	// ScanExecutionHeads reports an all-corrupt selection as an error. These
-	// indexes can still return an empty page marked partial.
-	if errors.Is(err, session.ErrTreeCorrupt) {
-		partial, err = true, nil
 	}
-	if err := c.indexPageError(ctx, err); err != nil {
-		return "", false, err
-	}
-
 	var last string
 	for i, h := range heads {
 		if i == limit {

@@ -81,9 +81,9 @@ func worktreeFixtureRepo(t *testing.T, dir string, files map[string]string) stri
 	return worktreeFixtureCommit(t, dir, "fixture base")
 }
 
-func worktreeFixtureLog(t *testing.T, config string) *session.TreeLog {
+func worktreeFixtureLog(t *testing.T, config string) *session.SQLiteStore {
 	t.Helper()
-	log, err := session.OpenTreeLog(config)
+	log, err := diskSQLite(t, config)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -181,7 +181,7 @@ func worktreeResultBody(t *testing.T, raw string) map[string]string {
 	return body
 }
 
-func worktreeRows(t *testing.T, log *session.TreeLog, id string) ([]taskAdmissionRecord, []worktreeAllocationRecord) {
+func worktreeRows(t *testing.T, log *session.SQLiteStore, id string) ([]taskAdmissionRecord, []worktreeAllocationRecord) {
 	t.Helper()
 	var admissions []taskAdmissionRecord
 	var allocations []worktreeAllocationRecord
@@ -230,12 +230,12 @@ func TestWorktreeSiblingsUseAdmissionOIDAndPreserveSource(t *testing.T) {
 	log := worktreeFixtureLog(t, config)
 	waiting, advance := make(chan struct{}), make(chan struct{})
 	release := sync.OnceFunc(func() { close(advance) })
-	opts := logHook{TreeLog: log, append: func(ctx context.Context, id string, seq int64, typ string, raw json.RawMessage) (session.TreeEvent, error) {
+	opts := logHook{SQLiteStore: log, append: func(ctx context.Context, id string, seq int64, typ string, raw json.RawMessage) (session.TreeEvent, error) {
 		if typ == taskState && bytes.Contains(raw, []byte(`"state":"waiting"`)) {
 			close(waiting)
 			<-advance
 		}
-		return log.AppendEvent(ctx, id, seq, typ, raw)
+		return appendFixtureEvent(log, ctx, id, seq, typ, raw)
 	}}
 	c, l := startWorktreeFixtureCore(t, config, opts, worktreeTestHooks{systemDirectories: worktreeTestDirectories})
 	defer release()

@@ -157,6 +157,8 @@ func checkedTreePayload(view treeProjection, typ string, original any, raw json.
 	case steerStateRecord:
 		expected, encode = steerState, true
 		record = steerNotice{row.RunID, row.SteerID}
+	case rootStateRecord:
+		expected = row.kind
 	case renameRecord:
 		expected = rootRenamed
 		raw = json.RawMessage(`{}`)
@@ -229,8 +231,9 @@ func checkedTreePayload(view treeProjection, typ string, original any, raw json.
 		row.Gate = nil
 		record = row
 	case finishRecord:
-		expected, encode = runFinished, row.NeedsDecision != nil || row.WorkflowResolution != nil || row.Media != nil || row.AgyConversationID != "" || row.CandidateExhausted != nil
+		expected, encode = runFinished, row.RunResolution != "" || row.NeedsDecision != nil || row.WorkflowResolution != nil || row.Media != nil || row.AgyConversationID != "" || row.CandidateExhausted != nil
 		row.CandidateExhausted = nil
+		row.RunResolution = ""
 		row.AgyConversationID = ""
 		if row.ReclaimError != "" {
 			encode, row.ReclaimError = true, "reclaim_failed"

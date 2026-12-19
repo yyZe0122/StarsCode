@@ -80,7 +80,7 @@ func (f *claudeCase) mode(t *testing.T, instance, mode string) {
 func (f *claudeCase) open(t *testing.T, log treeLog) *Core {
 	t.Helper()
 	c, err := start(t.Context(), f.config, startOptions{
-		log: handoffSeedLog{log}, idleFor: time.Hour, codexPolicy: allowFixturePolicy,
+		log: log, idleFor: time.Hour, codexPolicy: allowFixturePolicy,
 		worktreeTests: worktreeTestHooks{command: func(*exec.Cmd) { f.gitCalls.Add(1) }, systemDirectories: worktreeTestDirectories},
 		factory: func(ctx context.Context, config, dir string, opts agent.OpenOptions) (workspaceEngine, error) {
 			f.engines.Add(1)
@@ -94,7 +94,7 @@ func (f *claudeCase) open(t *testing.T, log treeLog) *Core {
 	return c
 }
 
-func dialClaudePeer(t *testing.T, c *Core, minor uint32, capabilities ...string) (*localipc.Client, net.Conn) {
+func dialClaudePeer(t *testing.T, c *Core, capabilities ...string) (*localipc.Client, net.Conn) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
 	defer cancel()
@@ -106,7 +106,7 @@ func dialClaudePeer(t *testing.T, c *Core, minor uint32, capabilities ...string)
 	if err := conn.SetDeadline(time.Now().Add(40 * time.Second)); err != nil {
 		t.Fatal(err)
 	}
-	peer, err := localipc.NewClient(conn, localipc.Hello{Major: 1, Minor: minor, Capabilities: capabilities})
+	peer, err := localipc.NewClient(conn, localipc.Hello{Major: localipc.ProtocolMajor, Minor: localipc.ProtocolMinor, Capabilities: capabilities})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -115,8 +115,7 @@ func dialClaudePeer(t *testing.T, c *Core, minor uint32, capabilities ...string)
 
 func claudePeer(t *testing.T, c *Core) *localipc.Client {
 	t.Helper()
-	peer, _ := dialClaudePeer(t, c, 5, "tree", localipc.TurnSelection, localipc.TurnRules, localipc.HumanInteractions,
-		localipc.TurnHandoff, localipc.TurnDeadline)
+	peer, _ := dialClaudePeer(t, c, localipc.GroupCore)
 	return peer
 }
 
@@ -269,9 +268,9 @@ func requireClaudeReclaimed(t *testing.T, finish finishRecord) {
 	}
 }
 
-func assertClaudeUnsupported(t *testing.T, c *Core, minor uint32, caps []string, method string, params any) {
+func assertClaudeUnsupported(t *testing.T, c *Core, caps []string, method string, params any) {
 	t.Helper()
-	peer, conn := dialClaudePeer(t, c, minor, caps...)
+	peer, conn := dialClaudePeer(t, c, caps...)
 	defer peer.Close()
 	want := localipc.Error{RequestID: "unsupported", Code: "unsupported_command"}
 	if err := peer.Send(want.RequestID, method, params); err != want {

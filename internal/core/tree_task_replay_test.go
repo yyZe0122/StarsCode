@@ -17,7 +17,7 @@ func TestTaskTreeReplayRejectsDamagedNewRecords(t *testing.T) {
 	config, dir := t.TempDir(), t.TempDir()
 	writeTaskTreeConfig(t, config, "http://127.0.0.1", taskTreeChat(4, 10, 5))
 	synctest.Test(t, func(t *testing.T) {
-		log, store := session.NewMemoryTreeLog(), session.NewMemory()
+		log, store := memorySQLite(t), session.NewMemory()
 		c, _, calls := startTaskTreeCore(t, config, log, store)
 		started, run, finish := startTaskTreeRun(t, c, calls, localipc.StartTurnParams{Workspace: dir})
 		defer finish()
@@ -38,7 +38,7 @@ func TestTaskTreeReplayRejectsDamagedNewRecords(t *testing.T) {
 		left := leftBranch.node
 		childReq := rightReq
 		childReq.Budget.Steps = new(1)
-		childReq.Budget.Deadline = new(time.Now().Add(time.Hour))
+		childReq.Budget.Deadline = new(time.Now().Add(15 * time.Minute))
 		child := admit(left.ParentRef, childReq)
 		stop()
 		nativeHost := admit(run.tasks.Parent, taskSpec(driver.NativeID, driver.Agent))
@@ -117,7 +117,7 @@ func TestTaskTreeReplayRejectsDamagedNewRecords(t *testing.T) {
 		} {
 			func() {
 				t.Log(tc.name)
-				damaged := session.NewMemoryTreeLog()
+				damaged := memorySQLite(t)
 				for _, row := range rows {
 					raw := row.Payload
 					if row.Seq == tc.seq {
@@ -132,7 +132,7 @@ func TestTaskTreeReplayRejectsDamagedNewRecords(t *testing.T) {
 							t.Fatalf("invalid damage fixture: %s, %v", raw, err)
 						}
 					}
-					if _, err := damaged.AppendEvent(t.Context(), started.TreeID, row.Seq-1, row.Type, raw); err != nil {
+					if _, err := appendFixtureEvent(damaged, t.Context(), started.TreeID, row.Seq-1, row.Type, raw); err != nil {
 						t.Fatal(err)
 					}
 				}
@@ -163,7 +163,7 @@ func TestTaskTreeLegacyPrefixAndBoundContinuationLimits(t *testing.T) {
 	config, dir := t.TempDir(), t.TempDir()
 	writeTaskTreeConfig(t, config, "http://127.0.0.1", taskTreeChat(2, 3, 32))
 	synctest.Test(t, func(t *testing.T) {
-		log, store := session.NewMemoryTreeLog(), session.NewMemory()
+		log, store := memorySQLite(t), session.NewMemory()
 		path, _, workspaceID, err := resolveWorkspace(dir)
 		if err != nil {
 			t.Fatal(err)

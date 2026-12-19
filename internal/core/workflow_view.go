@@ -18,14 +18,14 @@ func (c *Core) withWorkflowTree(ctx context.Context, workspace, id string, read 
 		return errClosing
 	}
 	defer c.endActivity()
-	_, info, key, err := resolveWorkspace(workspace)
+	w, err := c.historyWorkspace(workspace)
 	if err != nil {
 		return errInvalidWorkspace
 	}
 	if !idPattern.MatchString(id) {
 		return errNotFound
 	}
-	w := sessionWorkspace{info, key}
+
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
 	stop := context.AfterFunc(c.life, func() { cancel(errClosing) })

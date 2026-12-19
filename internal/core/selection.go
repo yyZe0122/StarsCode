@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"unicode/utf8"
 
 	"github.com/yyZe0122/starscode/v2/internal/agentprofile"
 	"github.com/yyZe0122/starscode/v2/internal/driver"
@@ -36,8 +37,11 @@ func checkRootSelection(p localipc.StartTurnParams) error {
 	if p.Role != nil && !driver.ValidRole(*p.Role) {
 		return driver.InvalidSelection
 	}
-	if p.ProfileRef != nil && p.Effort != nil {
+	if p.ProfileRef != nil && p.PermissionTier != nil {
 		return driver.BindingMismatch
+	}
+	if p.SubagentModel != nil && !workflow.ValidModel(*p.SubagentModel) {
+		return driver.InvalidSelection
 	}
 	if p.Model != nil {
 		if _, _, ok := driver.SplitModelRef(*p.Model); !ok {
@@ -47,7 +51,7 @@ func checkRootSelection(p localipc.StartTurnParams) error {
 	if p.Mode != nil && !driver.Mode(*p.Mode).Valid() {
 		return driver.InvalidSelection
 	}
-	return nil
+	return p.ValidatePermissionTier()
 }
 
 func (c *Core) chooseRoot(params localipc.StartTurnParams, workspace string, previous driver.Selection, limit *driver.Permission, limits treeLimits, handoff bool) (_ []rootChoice, resultErr error) {
@@ -95,13 +99,13 @@ func (c *Core) chooseRoot(params localipc.StartTurnParams, workspace string, pre
 	return roots, nil
 }
 
-// Called under configMu only when the main credential is missing. A single
-// available alternative may still run without a main-model request.
+// Called under configMu only when the main model is unavailable. A usable
+// candidate can still run without a main-model request.
 func (c *Core) checkProfileRootModel(snapshot *providerconfig.Snapshot, workspace string, ref driver.ProfileRef, p agentprofile.ProfileV1, params localipc.StartTurnParams, star *workflow.Node) error {
-	override := rootOverride(p, params, star)
+	override := rootOverride(params, star)
 	var problem error
 	for _, model := range profileTargets(snapshot, p, "", override) {
-		base, err := c.profileRootCandidate(snapshot, workspace, ref, p, star, model)
+		base, err := c.profileRootCandidate(snapshot, workspace, ref, p, star, model, params.Model != nil)
 		if err == nil {
 			err = c.checkRootModel(snapshot, params, base, false)
 		}
@@ -120,6 +124,7 @@ func (c *Core) checkProfileRootModel(snapshot *providerconfig.Snapshot, workspac
 
 type rootCandidate struct {
 	selection  driver.Selection
+	ceiling    *driver.Selection // A replacement candidate has no backend ref yet.
 	prior      sessionBinding
 	limit      *driver.Permission
 	limits     treeLimits
@@ -130,7 +135,7 @@ type rootCandidate struct {
 	candidates *profileCandidates
 }
 
-func (base rootCandidate) requested(params localipc.StartTurnParams, handoff bool) (driver.Selection, error) {
+func (base rootCandidate) requested(snapshot *providerconfig.Snapshot, params localipc.StartTurnParams, handoff bool) (driver.Selection, error) {
 	previous := base.selection
 	resuming := previous.BackendRef != "" && !handoff
 	selected := previous
@@ -146,18 +151,41 @@ func (base rootCandidate) requested(params localipc.StartTurnParams, handoff boo
 	if params.Role != nil {
 		selected.Role = *params.Role
 	}
+	// A manual turn or workflow runs at Full by default; automatic
+	// replacements keep the current invocation's tier.
+	selected.RequestedMode, selected.PermissionTier = driver.Agent, driver.TierFull
+	if base.profile != (profileRecord{}) {
+		selected.RequestedMode = base.profile.Mode
+	}
+	if base.ceiling != nil {
+		selected.PermissionTier = base.ceiling.EffectiveTier()
+	}
 	if params.Mode != nil {
 		selected.RequestedMode = driver.Mode(*params.Mode)
+	}
+	if params.PermissionTier != nil {
+		selected.PermissionTier = driver.PermissionTier(*params.PermissionTier)
+		selected.RequestedMode = selected.PermissionTier.Mode()
 	}
 	if params.Model != nil {
 		selected.Model = *params.Model
 	}
-	if base.profile != (profileRecord{}) && (selected.RequestedMode != base.profile.Mode ||
-		!handoff && (selected.Driver != previous.Driver || selected.Model != previous.Model ||
-			params.Provider != nil && *params.Provider != previous.Provider)) {
+	if selected.Model == "" {
+		selected.Model = snapshot.Main
+	}
+	if previous.Driver == "" && params.Driver == nil {
+		// A declared official default must use its own launcher.
+		if id, err := snapshot.ModelDriver(selected.Model); err == nil {
+			selected.Driver = id
+		}
+	}
+	if resuming && selected.Driver != previous.Driver {
 		return driver.Selection{}, selectionFailure(driver.BindingMismatch)
 	}
-	if (resuming && selected.Driver != previous.Driver) || (previous.Driver != "" && selected.Role != previous.Role) {
+	if base.profile != (profileRecord{}) && (selected.RequestedMode != base.profile.Mode ||
+		base.star != nil && selected.Role != previous.Role ||
+		(base.star != nil || previous.BackendRef == "") &&
+			(selected.Driver != previous.Driver || selected.Model != previous.Model)) {
 		return driver.Selection{}, selectionFailure(driver.BindingMismatch)
 	}
 	return selected, nil
@@ -186,7 +214,7 @@ func (base rootCandidate) checkRef(snapshot *providerconfig.Snapshot, selected d
 // Check only the binding before publishing a snapshot with an unavailable
 // default. Backend preparation, permissions and rules remain in admitRoot.
 func (c *Core) checkRootModel(snapshot *providerconfig.Snapshot, params localipc.StartTurnParams, base rootCandidate, handoff bool) error {
-	selected, err := base.requested(params, handoff)
+	selected, err := base.requested(snapshot, params, handoff)
 	if err != nil {
 		return err
 	}
@@ -203,15 +231,15 @@ func (c *Core) checkRootModel(snapshot *providerconfig.Snapshot, params localipc
 	if err := base.checkRef(snapshot, selected, adapter, params.Provider); err != nil {
 		return err
 	}
-	return checkLocalModel(snapshot, selected)
+	return adapter.checkLocalModel(snapshot, selected)
 }
 
-func checkLocalModel(snapshot *providerconfig.Snapshot, selected driver.Selection) error {
+func (a driverAdapter) checkLocalModel(snapshot *providerconfig.Snapshot, selected driver.Selection) error {
 	provider, model, ok := driver.SplitModelRef(selected.Model)
 	if !ok || !validDriverModelID(selected.Driver, model) {
 		return selectionFailure(driver.InvalidSelection)
 	}
-	if selected.Driver == driver.NativeID {
+	if a.kind == nativeDriver {
 		if _, err := snapshot.Resolve(selected.Model); err != nil {
 			if code, ok := errors.AsType[driver.SelectionError](err); ok {
 				return publicFailure(localipc.CommandError(code), err)
@@ -227,7 +255,7 @@ func checkLocalModel(snapshot *providerconfig.Snapshot, selected driver.Selectio
 func (c *Core) admitRoot(snapshot *providerconfig.Snapshot, params localipc.StartTurnParams, workspace string, base rootCandidate, handoff bool) (rootChoice, error) {
 	previous := base.selection
 	resuming := previous.BackendRef != "" && !handoff
-	selected, err := base.requested(params, handoff)
+	selected, err := base.requested(snapshot, params, handoff)
 	if err != nil {
 		return rootChoice{}, err
 	}
@@ -235,31 +263,22 @@ func (c *Core) admitRoot(snapshot *providerconfig.Snapshot, params localipc.Star
 	if !known {
 		return rootChoice{}, selectionFailure(driver.UnknownDriver)
 	}
-	if selected.Driver == providerconfig.AntigravityDriver {
-		if params.NoAntigravity {
-			return rootChoice{}, localipc.CommandError("unsupported_command")
-		}
-		if base.star != nil {
-			return rootChoice{}, selectionFailure(driver.PermissionUnsupported)
-		}
-		if params.HasAttachments() && !adapter.caps.ImageInput {
-			return rootChoice{}, selectionFailure(driver.ModalityUnsupported)
+	if adapter.checkRoot != nil {
+		if err := adapter.checkRoot(params, base); err != nil {
+			return rootChoice{}, err
 		}
 	}
 	if c.ephemeral && adapter.kind == officialDriver {
 		return rootChoice{}, selectionFailure(fmt.Errorf("%w: %s requires a persistent Core", providerconfig.ConfigError, adapter.name))
 	}
-	if selected.Model == "" {
-		selected.Model = snapshot.Main
-	}
 	if err := base.checkRef(snapshot, selected, adapter, params.Provider); err != nil {
 		return rootChoice{}, err
 	}
-	if err := adapter.restrictACP(snapshot, selected.Model); err != nil {
+	if err := adapter.restrict(snapshot, selected.Model); err != nil {
 		return rootChoice{}, selectionFailure(err)
 	}
 	if params.Effort != nil {
-		if base.template != nil || base.star != nil {
+		if base.star != nil {
 			return rootChoice{}, selectionFailure(driver.BindingMismatch)
 		}
 		if !slices.Contains(snapshot.SupportedEfforts(selected.Model), *params.Effort) {
@@ -271,7 +290,7 @@ func (c *Core) admitRoot(snapshot *providerconfig.Snapshot, params localipc.Star
 		limits.MaxDepth, limits.MaxTreeNodes = snapshot.Chat.TaskLimits()
 	}
 	requested := providerconfig.EffectPermissions(snapshot.Chat, snapshot.MCP)
-	if limits.MaxDepth == 0 || !adapter.caps.HostTasks || selected.Driver == providerconfig.ACPDriver && limits.MaxTreeNodes <= 1 {
+	if limits.MaxDepth == 0 || !adapter.caps.HostTasks || adapter.ordinaryTasksOnly && limits.MaxTreeNodes <= 1 {
 		requested &^= driver.Task
 	}
 	if resuming && adapter.kind == officialDriver && previous.Permission&driver.Task == 0 {
@@ -281,8 +300,13 @@ func (c *Core) admitRoot(snapshot *providerconfig.Snapshot, params localipc.Star
 	if base.profile != (profileRecord{}) {
 		ancestor = base.profile.PermissionCeiling
 	}
+	ceiling := base.ceiling
+	if resuming && base.star != nil && (previous.EffectiveTier() == driver.TierPlan || base.prior.PermissionMode == "approval") {
+		ceiling = &previous
+	}
+	selected.PermissionRules = snapshot.PermissionRules.Summary()
 	selected, err = selected.Admit(adapter.caps, driver.Admission{
-		Ancestor: ancestor, Requested: requested,
+		Ancestor: ancestor, Requested: requested, Ceiling: ceiling,
 		NodeLimit: base.limit, Resume: resuming, ApprovalBridge: c.bindInteractions != nil,
 	})
 	if err != nil {
@@ -299,8 +323,8 @@ func (c *Core) admitRoot(snapshot *providerconfig.Snapshot, params localipc.Star
 	if resuming && adapter.kind == officialDriver && selected.Permission != previous.Permission {
 		return rootChoice{}, selectionFailure(driver.PermissionUnsupported)
 	}
-	if choice.budget.LimitedSteps && adapter.limitedSteps != nil {
-		return rootChoice{}, selectionFailure(adapter.limitedSteps)
+	if adapter.kind != nativeDriver {
+		choice.budget.Steps, choice.budget.LimitedSteps = 0, false
 	}
 	if adapter.kind == officialDriver && !c.log.Persistent() {
 		return rootChoice{}, selectionFailure(persistentDriverError(adapter.name))
@@ -310,23 +334,22 @@ func (c *Core) admitRoot(snapshot *providerconfig.Snapshot, params localipc.Star
 		return rootChoice{}, selectionFailure(err)
 	}
 	selected = choice.binding.selection
-	localCommand := selected.Driver == providerconfig.ACPDriver && choice.binding.protocol == providerconfig.LocalCommandACPProfile
-	if localCommand {
-		if base.template != nil || base.star != nil {
+	if choice.binding.ordinaryRootOnly {
+		if base.star != nil {
 			return rootChoice{}, selectionFailure(driver.PermissionUnsupported)
 		}
 		if params.HasAttachments() && !adapter.caps.ImageInput {
 			return rootChoice{}, selectionFailure(driver.ModalityUnsupported)
 		}
 	}
-	if resuming && (adapter.kind == inProcessDriver || base.profile != (profileRecord{})) && selected.Model != previous.Model {
+	if resuming && adapter.kind == inProcessDriver && selected.Model != previous.Model {
 		return rootChoice{}, selectionFailure(driver.BindingMismatch)
 	}
 	choice.evidence, err = choice.binding.rootEvidence(snapshot, base.prior, handoff)
 	if err != nil {
 		return rootChoice{}, selectionFailure(err)
 	}
-	if base.template == nil {
+	if base.template == nil || params.Effort != nil {
 		effort := choice.binding.effort
 		if params.Effort != nil {
 			effort = *params.Effort
@@ -337,9 +360,10 @@ func (c *Core) admitRoot(snapshot *providerconfig.Snapshot, params localipc.Star
 			return rootChoice{}, selectionFailure(driver.InvalidSelection)
 		}
 		choice.evidence.TurnEffort = effort
-	} else {
+	}
+	if base.template != nil {
 		pick := base.candidate
-		if handoff || pick == nil {
+		if handoff || pick == nil || resuming && previous.Model != selected.Model || !resuming && params.Effort != nil {
 			source := "amend"
 			if handoff {
 				source = "handoff"
@@ -353,7 +377,7 @@ func (c *Core) admitRoot(snapshot *providerconfig.Snapshot, params localipc.Star
 			return rootChoice{}, selectionFailure(driver.BindingMismatch)
 		}
 		choice.evidence.Candidate = pick
-		if !resuming && !handoff && base.star == nil && len(base.template.Fallbacks) != 0 {
+		if !resuming && !handoff && base.star == nil && params.Effort == nil && len(base.template.Fallbacks) != 0 {
 			choice.candidates = base.candidates
 		}
 	}
@@ -379,15 +403,6 @@ func (c *Core) admitRoot(snapshot *providerconfig.Snapshot, params localipc.Star
 	if err != nil {
 		return rootChoice{}, selectionFailure(err)
 	}
-	if selected.Driver == providerconfig.AntigravityDriver && rules.Text != "" {
-		return rootChoice{}, selectionFailure(driver.RulesError)
-	}
-	if p := choice.binding.profile; p != nil && rules.Text != "" {
-		product, _ := agentenv.DescribeACPProfile(p.Name)
-		if !product.Capabilities.SystemPromptAppend {
-			return rootChoice{}, selectionFailure(driver.RulesError)
-		}
-	}
 	choice.evidence.HostTools = newHostTools(adapter, selected, base.star != nil)
 	allowRecall := params.AllowRecall && adapter.caps.ContextRecall && choice.evidence.Identity != "" &&
 		base.star == nil && base.template == nil && base.profile == (profileRecord{})
@@ -402,15 +417,36 @@ func (c *Core) admitRoot(snapshot *providerconfig.Snapshot, params localipc.Star
 	if err := c.bindDrawing(&choice, base, params.MediaOutput, handoff); err != nil {
 		return rootChoice{}, selectionFailure(err)
 	}
-	choice.spec = driver.TurnSpec{Workspace: workspace, Selection: selected, ModelID: choice.binding.modelID, Rules: rules,
+	choice.spec = driver.TurnSpec{Workspace: workspace, Selection: selected, Rules: rules,
 		PromptLanguage:  params.PromptLanguage,
 		RequireApproval: choice.evidence.PermissionMode == "approval",
-		CompactModel:    choice.evidence.Compact.Model, Effort: choice.evidence.Candidate.effort(),
-		HostTools: choice.evidence.registeredTools(selected)}
-	if choice.evidence.ExplicitEffort || localCommand && choice.evidence.TurnEffort != "" {
+		Effort:          choice.evidence.Candidate.effort(),
+		HostTools:       choice.evidence.registeredTools(selected)}
+	if choice.evidence.ExplicitEffort || choice.binding.freezeEffort && choice.evidence.TurnEffort != "" {
 		choice.spec.Effort = new(choice.evidence.TurnEffort)
 	}
 	return choice, nil
+}
+
+func (c *Core) applyTurnPrompt(choice *rootChoice, prompt *string) error {
+	if prompt == nil {
+		return nil
+	}
+	if !utf8.ValidString(*prompt) || len(*prompt) > driver.MaxRuleFileBytes || c.shouldWithholdInput(*prompt) {
+		return selectionFailure(driver.RulesError)
+	}
+	spec := &choice.spec
+	rules, err := providerconfig.ResolveTurnRules(spec.PromptLanguage, c.configDir, spec.Workspace, spec.Selection, choice.profile.Ref, *prompt, c.recordScan)
+	if err != nil {
+		return selectionFailure(driver.RulesError)
+	}
+	if choice.adapter.kind == officialDriver && rules.Text == "" {
+		summary := rules.Summary()
+		summary.Delivery.State = driver.RulesEmpty
+		rules = driver.NewRuleBundle("", summary)
+	}
+	spec.Rules = rules
+	return nil
 }
 
 func persistentDriverError(name string) error {

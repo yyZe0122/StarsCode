@@ -14,7 +14,7 @@ import (
 )
 
 func TestMediaHistoryRoot(t *testing.T) {
-	id, log, listener := session.NewID(), session.NewMemoryTreeLog(), newTestListener()
+	id, log, listener := session.NewID(), memorySQLite(t), newTestListener()
 	root, _ := treeInputFixture(t, id, 1)
 	root.OutputModality = "image"
 	root.Input = &inputRecord{Kind: inputUser, State: inputWithheld}
@@ -27,7 +27,7 @@ func TestMediaHistoryRoot(t *testing.T) {
 		Event: driver.Event{Type: "tool_start", Tool: "task", Text: "PRIVATE"}})
 	appendSelectionTestRow(t, log, id, 3, runFinished, finishRecord{RunID: root.RunID, State: completed, Media: &ref})
 	c := startTestCore(t, t.TempDir(), listener, log, noACPBackend(t))
-	peer := versionedPeer(t, listener, 7, localipc.RootHistory, localipc.TaskHistory, localipc.MediaRead)
+	peer := versionedPeer(t, listener, localipc.GroupCore, localipc.GroupMedia)
 	p := localipc.RootHistoryParams{Workspace: root.Workspace, TreeID: id, HeadSeq: 3, IncludeMedia: true}
 	if rows := historyPage(t, peer, p).Records; len(rows) != 2 || rows[0].Media != nil || rows[1].Text != "" {
 		t.Fatal("enhanced history crossed the fixed head or exposed task arguments")

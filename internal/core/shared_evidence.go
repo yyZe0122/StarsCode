@@ -3,7 +3,6 @@ package core
 import (
 	"encoding/json"
 	"fmt"
-	"regexp"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -198,35 +197,17 @@ func (s *treeState) addChildSource(seq int64, id, state string, e *sharedEvidenc
 	s.shared.add(src)
 }
 
-// Do not turn an answer containing a raw transcript or patch into a short
-// conclusion by cutting off the incriminating suffix first.
-var rawSharedOutput = regexp.MustCompile("(?im)```|~~~|(?:^|\\r)[ \\t>]*(?:\\$ |PS [^>]+>|diff --git |@@ |\\*\\*\\* Begin Patch|--- a/|\\+\\+\\+ b/|(?:command|shell|tool_result|mcp_result|命令|执行命令)[：:]|(?:bash|sh|cmd|powershell|pwsh|curl|wget|sudo|git|npm|go test|go build|cargo|rm|python)[ \\t]+)")
-
+// Tool evidence is reduced to structured details at capture. Conversation
+// text can contain code, diffs and commands without being tool output.
 func (c *Core) safeSharedText(text string) bool {
 	return utf8.ValidString(text) && strings.TrimSpace(text) != "" && !c.shouldWithholdInput(text)
 }
 
-// Whole-source credential checks always come first. Keep only the prose
-// preceding a recognizable code block or raw transcript. Never rejoin text
-// after the delimiter, including when the block is malformed or unclosed.
-func splitSharedProse(text string) sharedExcerpt {
-	at := rawSharedOutput.FindStringIndex(text)
-	if at == nil {
-		return sharedExcerpt{text: text}
-	}
-	return sharedExcerpt{text: strings.TrimSpace(text[:at[0]]), prefix: true}
-}
-
-// Keep no backing string for discarded code or oversized answers. A child
-// status always takes more space than the maximum UTF-8 boundary adjustment,
-// so the reader can detect truncation without storing a second flag.
 func (c *Core) privateSharedProse(text string) sharedExcerpt {
 	if !c.safeSharedText(text) {
 		return sharedExcerpt{}
 	}
-	p := splitSharedProse(text)
-	p.text = strings.Clone(handoffExcerpt(p.text, sharedPartBytes, ""))
-	return p
+	return sharedExcerpt{text: strings.Clone(handoffExcerpt(text, sharedPartBytes, "")), prefix: len(text) > sharedPartBytes}
 }
 
 func (src sharedSource) statusText(lang promptlang.Language) string {

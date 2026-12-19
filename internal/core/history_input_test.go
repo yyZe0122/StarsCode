@@ -81,11 +81,11 @@ func TestHistoryInputReadColdRootAndFixedHead(t *testing.T) {
 		t.Run(fmt.Sprintf("disk=%t", disk), func(t *testing.T) {
 			config, dir := configHome(t), t.TempDir()
 			writeCoreConfig(t, config, "http://127.0.0.1")
-			log := session.NewMemoryTreeLog()
+			log := memorySQLite(t)
 			if disk {
 				log = historyDiskLog(t, config)
 			}
-			hot := startTestCore(t, config, newTestListener(), handoffSeedLog{log}, memoryFactory)
+			hot := startTestCore(t, config, newTestListener(), log, memoryFactory)
 			begin := func(input string, id *string) localipc.StartTurnResult {
 				t.Helper()
 				run, err := hot.StartTurn(localipc.StartTurnParams{Workspace: dir, SessionID: id, Input: input})
@@ -178,7 +178,7 @@ func TestHistoryInputReadColdRootAndFixedHead(t *testing.T) {
 func TestHistoryInputReadReusedTask(t *testing.T) {
 	config, dir := configHome(t), t.TempDir()
 	writeTaskTreeConfig(t, config, "http://127.0.0.1", taskTreeChat(2, 8, 0))
-	log, calls := session.NewMemoryTreeLog(), make(chan driverCall, 1)
+	log, calls := memorySQLite(t), make(chan driverCall, 1)
 	c := startTestCore(t, config, newTestListener(), log, func(_ context.Context, _, dir string, _ agent.OpenOptions) (workspaceEngine, error) {
 		return inputEchoEngine{&testEngine{dir: dir, store: session.NewMemory(), run: controlledRunner(calls)}}, nil
 	})
@@ -249,7 +249,7 @@ func TestHistoryInputReadLegacyAdmissionsIgnoreOrphans(t *testing.T) {
 	}
 	defer c.Close()
 	defer pipe.Close()
-	log := c.log.(*session.TreeLog)
+	log := c.log.(*session.SQLiteStore)
 	id := session.NewID()
 	root, child := treeInputFixture(t, id, 1)
 	orphan := *root.Input.body
@@ -259,7 +259,7 @@ func TestHistoryInputReadLegacyAdmissionsIgnoreOrphans(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Leave an intact body at the exact identity, without a committed reference.
-	if _, err := log.AppendEvent(session.WithTreeInput(t.Context(), orphan), id, 0, runStarted, raw); err != nil {
+	if _, err := appendFixtureEvent(log, session.WithTreeInput(t.Context(), orphan), id, 0, runStarted, raw); err != nil {
 		t.Fatal(err)
 	}
 	appendSelectionTestRow(t, log, id, 1, taskState, taskStateRecord{RunID: root.RunID, TaskID: id, Seq: 1, State: running})
@@ -281,7 +281,7 @@ func TestHistoryInputReadLegacyAdmissionsIgnoreOrphans(t *testing.T) {
 func TestHistoryInputReadMissingInlineAndMismatchedBinding(t *testing.T) {
 	id := session.NewID()
 	root, child := treeInputFixture(t, id, 1)
-	log := session.NewMemoryTreeLog()
+	log := memorySQLite(t)
 	// Copy the committed description only, simulating a missing private file.
 	appendSelectionTestRow(t, log, id, 0, runStarted, root)
 	appendSelectionTestRow(t, log, id, 1, taskState, taskStateRecord{RunID: root.RunID, TaskID: id, Seq: 1, State: running})

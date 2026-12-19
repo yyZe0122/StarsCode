@@ -215,9 +215,6 @@ func (c *Core) preflightPlanetCandidate(ctx context.Context, snapshot *providerc
 // Reject what is already known without inventing a parent model or granting
 // any effects. Only prepareChild may produce an actual child selection.
 func (c *Core) checkUnparentedProfile(ctx context.Context, snapshot *providerconfig.Snapshot, workspace string, p agentprofile.ProfileV1, parentModel string, node *workflow.Node) (*profileCandidate, error) {
-	if err := compactCredentialFailure(snapshot); err != nil {
-		return nil, err
-	}
 	var override string
 	if node == nil {
 		if err := p.CheckModalities(); err != nil {
@@ -239,6 +236,20 @@ func (c *Core) checkUnparentedProfile(ctx context.Context, snapshot *providercon
 		}
 		if !adapter.caps.StrictPlan && (p.Mode == driver.Plan || p.Role == driver.RoleExplore || p.Permissions()&driver.MutatingEffects == 0) {
 			return driver.StrictPlanUnsupported
+		}
+		selected.PermissionRules = snapshot.PermissionRules.Summary()
+		if selected.PermissionRules.Restricted {
+			if !adapter.caps.PermissionRules {
+				return driver.OfficialPermissionUnavailable
+			}
+			if adapter.checkSelection != nil {
+				// Check the driver's rule mapping independently of the future parent mask.
+				probe := selected
+				probe.Mode, probe.Permission = driver.Agent, driver.MutatingEffects
+				if err := adapter.checkSelection(probe); err != nil {
+					return err
+				}
+			}
 		}
 		binding, err := adapter.prepare(c, snapshot, selected)
 		if err == nil && node != nil {

@@ -15,7 +15,11 @@ func TestSessionManageColdPreflight(t *testing.T) {
 		t.Run(method, func(t *testing.T) {
 			config, dir := t.TempDir(), t.TempDir()
 			log := historyDiskLog(t, config)
-			_, root, _ := deleteRootFixture(t, config, dir, log)
+			fixture := deleteRootFixture
+			if method == localipc.DeleteRoot {
+				fixture = archivedDeleteFixture
+			}
+			_, root, _ := fixture(t, config, dir, log)
 			id, head := root.TreeID, root.BaseHeadSeq
 			before := readTree(t, log, id)
 			params := func(base int64) any {
@@ -27,7 +31,7 @@ func TestSessionManageColdPreflight(t *testing.T) {
 
 			listener := newTestListener()
 			c := startTestCore(t, config, listener, nil, nil)
-			peer := versionedPeer(t, listener, 7, "tree", localipc.SessionManage)
+			peer := versionedPeer(t, listener, localipc.GroupCore)
 			sub := localipc.SubscribeParams{TreeID: id, AfterSeq: head}
 			sessionWireError(t, peer, "before", "subscribe", sub, "tree_not_found")
 			sessionWireError(t, peer, "stale", method, params(head-1), "head_conflict")
@@ -41,7 +45,7 @@ func TestSessionManageColdPreflight(t *testing.T) {
 			sessionWireError(t, peer, "after", "subscribe", sub, "tree_not_found")
 
 			resultWire[localipc.Empty](t, callWire(t, peer, "apply", method, params(head)), "apply")
-			other := versionedPeer(t, listener, 7, "tree", localipc.SessionManage)
+			other := versionedPeer(t, listener, localipc.GroupCore)
 			resultWire[localipc.Empty](t, callWire(t, other, "apply", method, params(head)), "apply")
 			sessionWireError(t, other, "stale", method, params(head-1), "head_conflict")
 			if method == localipc.RenameRoot {
@@ -60,7 +64,7 @@ func TestSessionManageColdPreflight(t *testing.T) {
 }
 
 func TestSessionManageIncrementalPreflight(t *testing.T) {
-	log, dir, id := session.NewMemoryTreeLog(), t.TempDir(), session.NewID()
+	log, dir, id := memorySQLite(t), t.TempDir(), session.NewID()
 	appendRootViewRun(t, log, id, 0, rootViewRecordedStart(t, dir, id), "first")
 	listener := newTestListener()
 	probe := &historyLogProbe{treeLog: log}

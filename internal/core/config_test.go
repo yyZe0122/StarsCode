@@ -108,10 +108,63 @@ func TestManagedConfigInitAndStaleWindows(t *testing.T) {
 	if *now.ActiveFile != providerconfig.LocalFilename || *now.RuntimeRevision != now.SavedRevision || now.RestartRequired {
 		t.Fatal("official-only load failed")
 	}
+	if err := c.Close(); err != nil {
+		t.Fatal(err)
+	}
 	other := startTestCore(t, dir, newTestListener(), nil, memoryFactory)
 	if currentView(t, other).SavedRevision == now.SavedRevision {
 		t.Fatal("generation key reused")
 	}
+}
+
+func TestConfigEffortReceiptGrantsAcrossRestart(t *testing.T) {
+	dir, listener := configHome(t), newTestListener()
+	c := startTestCore(t, dir, listener, nil, memoryFactory)
+	origin := c.InstanceID()
+	writer := versionedPeer(t, listener, localipc.GroupCore, localipc.GroupProfiles, localipc.GroupInspection)
+	fields := providerconfig.Fields{
+		"driver": "codex", "executable": "codex", "model_ids": []string{"m"},
+		"model_efforts": map[string]string{"m": "high"},
+	}
+	init := localipc.ConfigInitParams{ExpectedRevision: currentView(t, c).SavedRevision, Main: "work/m",
+		Provider: providerconfig.NewProvider{ID: "work", Fields: fields}}
+	resultWire[localipc.ConfigWriteResult](t, callWire(t, writer, "init", localipc.ConfigInit, init), "init")
+	apply := func(id string, fields providerconfig.Fields) {
+		t.Helper()
+		p := localipc.ConfigApplyParams{ExpectedRevision: currentView(t, c).SavedRevision,
+			Ops: []providerconfig.Operation{{Op: "put_provider", ProviderID: "work", Fields: fields}}}
+		resultWire[localipc.ConfigWriteResult](t, callWire(t, writer, id, localipc.ConfigApply, p), id)
+	}
+	apply("sparse", providerconfig.Fields{"model_efforts": map[string]string{"m": "low"}})
+	apply("ordinary", providerconfig.Fields{"display_name": "work"})
+	check := func() {
+		t.Helper()
+		limited := versionedPeer(t, listener, localipc.GroupCore, localipc.GroupProfiles)
+		full := versionedPeer(t, listener, localipc.GroupCore, localipc.GroupProfiles, localipc.GroupInspection)
+		for id, method := range map[string]string{"init": localipc.ConfigInit, "sparse": localipc.ConfigApply, "ordinary": localipc.ConfigApply} {
+			p := localipc.GetCommandReceiptParams{OriginInstance: origin, RequestID: id, Method: method}
+			peer := full
+			if id == "ordinary" {
+				peer = limited
+			} else {
+				got, ok := callWire(t, limited, id, localipc.GetCommandReceipt, p).(localipc.Error)
+				if !ok || got.RequestID != id || got.Code != "unsupported_command" {
+					t.Fatalf("unprivileged receipt query for %s: %+v", id, got)
+				}
+			}
+			r := resultWire[localipc.GetCommandReceiptResult](t, callWire(t, peer, id, localipc.GetCommandReceipt, p), id)
+			if r.CommandReceipt.State != "done" || !strings.Contains(r.CommandReceipt.Reply, "saved_revision") {
+				t.Fatalf("authorized receipt query for %s: %+v", id, r)
+			}
+		}
+	}
+	check()
+	if err := c.Close(); err != nil {
+		t.Fatal(err)
+	}
+	listener = newTestListener()
+	startTestCore(t, dir, listener, nil, memoryFactory)
+	check()
 }
 
 func TestFirstSuccessfulSnapshotAndSecretBoundary(t *testing.T) {
@@ -133,7 +186,7 @@ func TestFirstSuccessfulSnapshotAndSecretBoundary(t *testing.T) {
 		opened = append(opened, o.Snapshot)
 		return &testEngine{dir: dir, store: store}, nil
 	})
-	peer := versionedPeer(t, listener, 7, localipc.ConfigManage, localipc.ConfigCatalog, localipc.TurnRules)
+	peer := versionedPeer(t, listener, localipc.GroupCore, localipc.GroupProfiles)
 	call := func(id, method string, p any) localipc.Frame {
 		t.Helper()
 		frame := callWire(t, peer, id, method, p)
@@ -219,7 +272,7 @@ func TestFirstSuccessfulSnapshotAndSecretBoundary(t *testing.T) {
 		if err != nil || resolved.APIKey != set.Value {
 			t.Fatal("model did not use the rotated credential")
 		}
-		rows := readTree(t, c.log.(*session.TreeLog), id)
+		rows := readTree(t, c.log.(*session.SQLiteStore), id)
 		for _, row := range rows {
 			if bytes.Contains(row.Payload, []byte("synthetic-sentinel")) {
 				t.Fatal("secret in event")
@@ -284,12 +337,12 @@ func TestEphemeralDoesNotAcceptManagedWrites(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer c.Close()
-	peer, err := localipc.NewClient(conn, localipc.Hello{Major: 1, Minor: 7, Capabilities: []string{localipc.ConfigCatalog, localipc.ConfigManage}})
+	peer, err := localipc.NewClient(conn, localipc.Hello{Major: localipc.ProtocolMajor, Minor: localipc.ProtocolMinor, Capabilities: []string{localipc.GroupProfiles}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer peer.Close()
-	if !slices.Equal(peer.Negotiated().Capabilities, []string{localipc.ConfigCatalog}) {
+	if !slices.Equal(peer.Negotiated().Capabilities, []string{localipc.GroupProfiles}) {
 		t.Fatal("ephemeral write capability")
 	}
 	for method, p := range map[string]any{
@@ -360,9 +413,9 @@ func TestCatalogAdmissionAndPaging(t *testing.T) {
 		caps := row.Capabilities
 		wantRoot, wantDelegation := "allowed", "allowed"
 		if row.Driver == "acp" {
-			wantRoot, wantDelegation = "conditional", "blocked"
-			if caps.Root.Reason != "empty_rules_required" || caps.Resume.Reason != caps.Root.Reason || !slices.Contains(caps.Resume.Conditions, "verified_rule_free_session") {
-				t.Fatalf("missing ACP rule checks: %+v", caps)
+			wantDelegation = "blocked"
+			if caps.Root.Reason != "supported" || caps.Resume.Reason != caps.Root.Reason || slices.Contains(caps.Resume.Conditions, "verified_rule_free_session") {
+				t.Fatalf("unexpected ACP rule checks: %+v", caps)
 			}
 		}
 		if caps.Root.State != wantRoot || caps.Resume.State != wantRoot || caps.Plan.Reason != "strict_plan_unsupported" || caps.Explore.Reason != "strict_plan_unsupported" {

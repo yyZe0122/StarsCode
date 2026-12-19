@@ -15,7 +15,7 @@ import (
 	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/driver/codex"
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
-	"github.com/yyZe0122/starscode/v2/internal/session"
+
 	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
@@ -38,10 +38,10 @@ func TestCodexHostChildAdmissionBeforeEffects(t *testing.T) {
 		{name: "missing MCP", noMCP: true, want: string(driver.PermissionUnsupported)},
 		{name: "explicit subset", change: func(s *NodeSpec) { s.Permission = new(driver.Shell) }, want: string(driver.PermissionUnsupported)},
 		{name: "own worktree", change: func(s *NodeSpec) { s.Worktree = new(true) }, want: string(driver.PermissionUnsupported)},
-		{name: "ancestor finite", steps: 4, want: string(codex.LimitedSteps)},
+		{name: "ancestor finite", steps: 4},
 		{name: "requested finite", change: func(s *NodeSpec) { s.Budget.Steps = new(1) }, want: string(codex.LimitedSteps)},
-		{name: "exhausted ancestor", steps: 1, want: string(driver.TaskBudgetExceeded)},
-		{name: "excess steps", steps: 2, change: func(s *NodeSpec) { s.Budget.Steps = new(3) }, want: string(driver.TaskBudgetExceeded)},
+		{name: "last Native step", steps: 1},
+		{name: "explicit steps exceed Native budget", steps: 2, change: func(s *NodeSpec) { s.Budget.Steps = new(3) }, want: string(codex.LimitedSteps)},
 		{name: "duration exceeds remaining", change: func(s *NodeSpec) { s.Budget.Duration = new(10 * time.Minute) }, want: string(driver.TaskBudgetExceeded)},
 		{name: "missing approval bridge", noBridge: true, want: string(driver.ApprovalUnavailable)},
 		{name: "ephemeral", ephemeral: true, want: "config_error"},
@@ -62,7 +62,7 @@ func TestCodexHostChildAdmissionBeforeEffects(t *testing.T) {
 			f.configFor(t, provider.URL, schedulerChat(1, 2, 8, tc.steps), "test/vendor/native", !tc.noMCP)
 			var log treeLog = f.log
 			if tc.ephemeral {
-				log = session.NewMemoryTreeLog()
+				log = memorySQLite(t)
 			}
 			var git atomic.Int32
 			c, l := f.open(t, log, worktreeTestHooks{command: func(*exec.Cmd) { git.Add(1) }})
@@ -83,7 +83,14 @@ func TestCodexHostChildAdmissionBeforeEffects(t *testing.T) {
 			if tc.change != nil {
 				tc.change(&spec)
 			}
-			_, err := c.AdmitChild(codexRootCall(t, c, run).ref, spec)
+			node, err := c.AdmitChild(codexRootCall(t, c, run).ref, spec)
+			if tc.want == "" {
+				if err != nil || node.Budget.LimitedSteps || node.Budget.Duration <= 0 || node.Selection.Driver != codex.ID {
+					t.Fatalf("official child budget: %+v, %v", node, err)
+				}
+				unblock()
+				return
+			}
 			requireCode(t, err, localipc.CommandError(tc.want))
 			if len(f.trace(t)) != 0 || git.Load() != 0 || len(taskTreeView(t, c, run.TreeID).TreeState) != 1 {
 				t.Fatal("a rejected Codex admission produced an external effect or a child")

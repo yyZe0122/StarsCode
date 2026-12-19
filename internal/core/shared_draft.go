@@ -80,7 +80,7 @@ func (s *treeState) applySharedDelivery(target driver.Selection, d *sharedDelive
 	if d == nil || d.Edited {
 		for seq, src := range h.sources {
 			if src.run != s.active && !src.withdrawn {
-				h.exposed[sharedExposure{id, seq}] = true
+				h.expose(seq, id)
 			}
 		}
 	}
@@ -96,7 +96,7 @@ func (s *treeState) applySharedDelivery(target driver.Selection, d *sharedDelive
 		if d.Import == nil {
 			h.known[sharedReceipt{id, ref}] = true
 		}
-		h.exposed[sharedExposure{id, src.seq}] = true
+		h.expose(src.seq, id)
 		delete(h.excluded, sharedExclusion{key, src.seq, part})
 	}
 	for _, ref := range d.Skipped {
@@ -339,7 +339,7 @@ func (c *Core) selectSharedDraft(s *treeState, lang promptlang.Language, target 
 	if len(body) > budget {
 		return "", empty, nil, selectionFailure(driver.HandoffContextOverflow)
 	}
-	if c.shouldWithholdInput(body) || edited != nil && body != draft.String() && rawSharedOutput.MatchString(body) {
+	if c.shouldWithholdInput(body) {
 		return "", empty, nil, selectionFailure(driver.InvalidHandoff)
 	}
 	changed := body != draft.String()

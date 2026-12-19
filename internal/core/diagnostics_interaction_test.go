@@ -61,10 +61,10 @@ func TestInteractionDiagnosticsIPC(t *testing.T) {
 	writeSelectionConfig(t, config, `{"model":"test/model","provider":{"test":{"protocol":"openai-chat",
 		"options":{"baseURL":"https://SENSITIVE-host.invalid","apiKey":"SENSITIVE-key"},"models":{"model":{}}}}}`)
 	synctest.Test(t, func(t *testing.T) {
-		log := session.NewMemoryTreeLog()
+		log := memorySQLite(t)
 		c, l, d := startInteractionFixture(t, config, log)
 		start, root := openInteractionRoot(t, c, d, localipc.StartTurnParams{Workspace: dir})
-		peer := versionedPeer(t, l, 4, localipc.HumanInteractions)
+		peer := versionedPeer(t, l, localipc.GroupCore)
 		ref := root.opts.Tasks.Parent
 		done := make(chan interactionOutcome, 1)
 		go func() {
@@ -135,10 +135,10 @@ func TestInteractionDiagnosticsConfirmationFailure(t *testing.T) {
 			config, dir := configHome(t), t.TempDir()
 			writeTaskTreeConfig(t, config, "http://127.0.0.1", schedulerChat(1, 3, 16, 32))
 			synctest.Test(t, func(t *testing.T) {
-				log := session.NewMemoryTreeLog()
+				log := memorySQLite(t)
 				broken := errors.New("SENSITIVE-confirmation")
-				hook := logHook{TreeLog: log, append: func(ctx context.Context, id string, seq int64, typ string, p json.RawMessage) (session.TreeEvent, error) {
-					row, err := log.AppendEvent(ctx, id, seq, typ, p)
+				hook := logHook{SQLiteStore: log, append: func(ctx context.Context, id string, seq int64, typ string, p json.RawMessage) (session.TreeEvent, error) {
+					row, err := appendFixtureEvent(log, ctx, id, seq, typ, p)
 					if err == nil && typ == target {
 						return row, session.ErrTreeCommitUnknown
 					}
@@ -172,12 +172,12 @@ func TestInteractionDiagnosticsAnswerDeadline(t *testing.T) {
 	config, dir := configHome(t), t.TempDir()
 	writeTaskTreeConfig(t, config, "http://127.0.0.1", schedulerChat(1, 3, 16, 32))
 	synctest.Test(t, func(t *testing.T) {
-		log := session.NewMemoryTreeLog()
-		hook := logHook{TreeLog: log, append: func(ctx context.Context, id string, seq int64, typ string, p json.RawMessage) (session.TreeEvent, error) {
+		log := memorySQLite(t)
+		hook := logHook{SQLiteStore: log, append: func(ctx context.Context, id string, seq int64, typ string, p json.RawMessage) (session.TreeEvent, error) {
 			if typ == interactionAnswered {
 				<-ctx.Done()
 			}
-			return log.AppendEvent(ctx, id, seq, typ, p)
+			return appendFixtureEvent(log, ctx, id, seq, typ, p)
 		}}
 		c, l, d := startInteractionFixture(t, config, hook)
 		start, root := openInteractionRoot(t, c, d, localipc.StartTurnParams{Workspace: dir, TimeoutMS: new(1000)})
@@ -185,7 +185,7 @@ func TestInteractionDiagnosticsAnswerDeadline(t *testing.T) {
 		out := make(chan interactionOutcome, 1)
 		go func() { out <- makeInteraction(root.ctx, root.opts, localipc.QuestionKind) }()
 		synctest.Wait()
-		peer := versionedPeer(t, l, 4, localipc.HumanInteractions)
+		peer := versionedPeer(t, l, localipc.GroupCore)
 		method, p := answerParams(wantPending(t, c, ref, localipc.QuestionKind), "SENSITIVE-late")
 		if got := callWire(t, peer, "late", method, p); !matchesCommandError(got, "late", string(errInteractionNotPending)) {
 			t.Fatalf("late answer receipt = %#v", got)

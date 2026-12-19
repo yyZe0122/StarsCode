@@ -136,15 +136,14 @@ func TestACPRequiresApprovalBeforeRuleReceiptOrPrompt(t *testing.T) {
 	f.requests(t, "initialize", "session/new")
 }
 
-func TestACPVerifiedRuleFreeRefOnFreshDriver(t *testing.T) {
+func TestACPResumeWithInlineRulesOnFreshDriver(t *testing.T) {
 	for _, tc := range []struct {
 		name, proof, rules string
-		accepted           bool
 	}{
-		{"exact ref", opaqueRef, "", true},
-		{"unknown", "", "", false},
-		{"trimmed evidence", strings.TrimSpace(opaqueRef), "", false},
-		{"nonempty rules", opaqueRef, "new rules", false},
+		{"exact ref", opaqueRef, ""},
+		{"unknown", "", ""},
+		{"trimmed evidence", strings.TrimSpace(opaqueRef), ""},
+		{"nonempty rules", opaqueRef, "new rules"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := turnScenario("script")
@@ -158,23 +157,31 @@ func TestACPVerifiedRuleFreeRefOnFreshDriver(t *testing.T) {
 			if h.Ref() != opaqueRef {
 				t.Fatal("resume altered the opaque reference")
 			}
-			text, err := h.RunTurn(t.Context(), turnInput, driver.TurnOptions{
-				Approve:      unexpectedFixtureApproval,
-				RulesApplied: func(string) error { t.Error("unexpected rule receipt"); return nil },
-			})
-			requireTreeClose(t, h)
-			if tc.accepted {
-				if err != nil {
-					t.Fatal(err)
-				}
-				reqs := f.requests(t, "initialize", "session/resume", "session/prompt")
-				assertPromptParams(t, reqs[2], opaqueRef)
-			} else {
-				assertTurnError(t, text, err, driver.RulesError)
-				f.requests(t, "initialize", "session/resume")
-			}
+			requireInlineKimiPrompt(t, f, h, spec, "session/resume")
 		})
 	}
+}
+
+func requireInlineKimiPrompt(t *testing.T, f fixture, h *Handle, spec driver.TurnSpec, method string) {
+	t.Helper()
+	var receipts []string
+	_, err := h.RunTurn(t.Context(), turnInput, driver.TurnOptions{Approve: unexpectedFixtureApproval, RulesApplied: func(hash string) error { receipts = append(receipts, hash); return nil }})
+	requireTreeClose(t, h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := turnInput
+	if spec.Rules.Text != "" {
+		want = spec.Rules.WithInput(turnInput)
+		if len(receipts) != 1 || receipts[0] != spec.Rules.SHA256() {
+			t.Fatalf("rule receipts: %v", receipts)
+		}
+	} else if len(receipts) != 0 {
+		t.Fatalf("unexpected receipts: %v", receipts)
+	}
+	reqs := f.requests(t, "initialize", method, "session/prompt")
+	requireParams(t, reqs[1].Params, sessionParams{Cwd: f.workspace, SessionID: spec.Selection.BackendRef})
+	requireParams(t, reqs[2].Params, map[string]any{"sessionId": opaqueRef, "prompt": []map[string]string{{"type": "text", "text": want}}})
 }
 
 func TestKimiSingleUsePermissionWireAndSummary(t *testing.T) {

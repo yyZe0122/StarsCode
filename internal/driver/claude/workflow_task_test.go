@@ -51,7 +51,7 @@ func TestWorkflowTaskClaude(t *testing.T) {
 		callTask("call", 2, "tool", args), fixtureAction{Reply: "call"}, toolResult("tool"), finishTurn("completed"))
 	h = open(f)
 	const prefix = `{"state_seq":"9","page":"`
-	page := prefix + strings.Repeat("x", 10000-len(prefix)-2) + `"}`
+	page := prefix + strings.Repeat("x", (24<<10)-len(prefix)-2) + `"}`
 	var events []driver.Event
 	var approved bool
 	var calls int

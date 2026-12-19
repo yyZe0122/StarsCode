@@ -69,14 +69,22 @@ type ResumePoint struct {
 
 var resumeDigest = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
-func (p ResumePoint) ValidFor(driverID string) bool {
-	switch driverID {
-	case NativeID:
-		return p.LastMessageID > 0 && resumeDigest.MatchString(p.NativeSHA256) && p.TurnID == "" && p.ToolsSHA256 == ""
-	case "codex":
-		return p.LastMessageID == 0 && p.NativeSHA256 == "" && len(p.TurnID) <= 128 && SelectionValue(p.TurnID) && resumeDigest.MatchString(p.ToolsSHA256)
+// The persisted union is closed. Validate the shape before interpreting
+// either pair, even when a caller constructed the value without JSON.
+func (p ResumePoint) NativeEvidence() bool {
+	return p.LastMessageID > 0 && resumeDigest.MatchString(p.NativeSHA256) && p.TurnID == "" && p.ToolsSHA256 == ""
+}
+
+func (p ResumePoint) CodexEvidence() bool {
+	return p.LastMessageID == 0 && p.NativeSHA256 == "" && len(p.TurnID) <= 128 && SelectionValue(p.TurnID) && resumeDigest.MatchString(p.ToolsSHA256)
+}
+
+// ValidFor compares a typed evidence shape with its recorded owner.
+func (p ResumePoint) ValidFor(id string) bool {
+	if p.NativeEvidence() {
+		return id == NativeID
 	}
-	return false
+	return p.CodexEvidence() && id == "codex"
 }
 
 func (p *ResumePoint) UnmarshalJSON(raw []byte) error {
@@ -85,7 +93,7 @@ func (p *ResumePoint) UnmarshalJSON(raw []byte) error {
 		"last_message_id": &next.LastMessageID, "native_sha256": &next.NativeSHA256,
 		"turn_id": &next.TurnID, "tools_sha256": &next.ToolsSHA256,
 	}
-	if decodeTaskFields(raw, fields) != nil || len(fields) != 2 || !next.ValidFor(NativeID) && !next.ValidFor("codex") {
+	if decodeTaskFields(raw, fields) != nil || len(fields) != 2 || !next.NativeEvidence() && !next.CodexEvidence() {
 		return HandoffResumeUnverified
 	}
 	*p = next

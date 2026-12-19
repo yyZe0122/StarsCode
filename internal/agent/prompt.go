@@ -64,11 +64,11 @@ func invocationPrompt(s session.Session, options RunOptions, permission driver.P
 // replayRecords projects a fresh Store batch before both packing and compaction.
 // A planet may replay only the input appended for this invocation, even if
 // another attempt supplied the very same media reference.
-func replayRecords(records []session.Record, planet bool, inputID int64) []session.Record {
+func replayRecords(records []session.Record, skipHistoryMedia bool, inputID int64) []session.Record {
 	out := records[:0]
 	for _, r := range records {
 		m := r.Message
-		if m.Blocks != nil && (m.Role == providerapi.RoleAssistant || planet && r.ID != inputID) {
+		if m.Blocks != nil && (m.Role == providerapi.RoleAssistant || skipHistoryMedia && r.ID != inputID) {
 			text := m.Text()
 			if text == "" {
 				continue

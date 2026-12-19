@@ -60,7 +60,7 @@ func TestNativeTaskLastSlotAndRepeatedRuleReceipts(t *testing.T) {
 	defer provider.Close()
 	writeTaskTreeConfig(t, config, provider.URL, taskTreeChat(3, 2, 32))
 	writeCoreRule(t, config, "AGENTS.md", "Only cite local evidence.")
-	l, log := newTestListener(), session.NewMemoryTreeLog()
+	l, log := newTestListener(), memorySQLite(t)
 	c := startTestCore(t, config, l, log, openNative)
 	begin := localipc.StartTurnParams{Workspace: dir, Input: "root"}
 	first, err := c.StartTurn(begin)
@@ -158,11 +158,11 @@ func TestNativeTaskAdmissionConfirmationAndPrivateCreateFailure(t *testing.T) {
 			defer provider.Close()
 			writeTaskTreeConfig(t, config, provider.URL, taskTreeChat(3, 2, 32))
 			store := nativeV2Store(t, config)
-			log := session.NewMemoryTreeLog()
+			log := memorySQLite(t)
 			confirmAttempt := make(chan struct{}, 1)
-			hook := logHook{TreeLog: log}
+			hook := logHook{SQLiteStore: log}
 			hook.append = func(ctx context.Context, tree string, seq int64, typ string, raw json.RawMessage) (session.TreeEvent, error) {
-				row, err := log.AppendEvent(ctx, tree, seq, typ, raw)
+				row, err := appendFixtureEvent(log, ctx, tree, seq, typ, raw)
 				if err != nil || typ != taskAdmitted {
 					return row, err
 				}

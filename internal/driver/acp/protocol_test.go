@@ -14,7 +14,6 @@ func TestLoadDiscardsHistoryWithoutHostEffects(t *testing.T) {
 	f := newFixture(t, scenario{InitializeResult: json.RawMessage(loadOnly), Bind: "history"})
 	spec := f.spec(opaqueRef)
 	spec.Rules = driver.NewRuleBundle(wireSecret, driver.RuleSummary{})
-	spec.PriorUsage.TotalTokens = 123
 	h, err := f.backend().Resume(t.Context(), opaqueRef, spec)
 	if err != nil || h.Ref() != opaqueRef {
 		t.Fatalf("load with history failed: %v", err)

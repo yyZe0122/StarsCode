@@ -45,7 +45,7 @@ func (b binding) metered(ctx context.Context, opts RunOptions, purpose string) c
 	})
 }
 
-func (e *Engine) stream(ctx context.Context, b binding, request providerapi.CompletionRequest, options RunOptions, acceptInput func() error) (providerapi.CompletionResponse, providerapi.CompletionResponse, error) {
+func (e *Engine) stream(ctx context.Context, b binding, request providerapi.CompletionRequest, options RunOptions, acceptInput func() error, budget *runBudget) (providerapi.CompletionResponse, providerapi.CompletionResponse, error) {
 	ctx = providers.WithStreamRetries(ctx)
 	for attempt := 0; ; attempt++ {
 		if err := runExpiry(ctx); err != nil {
@@ -119,9 +119,9 @@ func (e *Engine) stream(ctx context.Context, b binding, request providerapi.Comp
 		delay := time.Duration(1<<attempt) * time.Second
 		if remote != nil && remote.RetryAfter > delay {
 			delay = remote.RetryAfter
-		}
-		if delay > 30*time.Second {
-			return providerapi.CompletionResponse{}, acc.Partial(), err
+			if delay > time.Minute || !budget.canWait(ctx, delay) {
+				return providerapi.CompletionResponse{}, acc.Partial(), err
+			}
 		}
 		options.emit(Event{Type: "info", Text: "Temporary provider failure; retrying before any output was received"})
 		timer := time.NewTimer(delay)

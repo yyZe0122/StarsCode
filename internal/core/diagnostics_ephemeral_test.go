@@ -25,7 +25,7 @@ func startEphemeralLogHost(t *testing.T, ctx context.Context, dir string) (*Core
 	}
 	t.Cleanup(func() { _ = c.Close() })
 	c.factory = memoryFactory
-	main, err := localipc.NewClient(pipe, localipc.Hello{Major: 1, Minor: 7, Capabilities: []string{"tree", localipc.ConfigCatalog}})
+	main, err := localipc.NewClient(pipe, localipc.Hello{Major: localipc.ProtocolMajor, Minor: localipc.ProtocolMinor, Capabilities: []string{localipc.GroupCore, localipc.GroupProfiles}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -49,12 +49,12 @@ func dialEphemeralLogs(t *testing.T, c *Core) net.Conn {
 func connectEphemeralLogs(t *testing.T, c *Core) (*localipc.Client, net.Conn) {
 	t.Helper()
 	conn := dialEphemeralLogs(t, c)
-	caps := []string{localipc.DiagnosticsLogs}
-	client, err := localipc.NewClient(conn, localipc.Hello{Major: 1, Minor: 7, Capabilities: caps})
+	caps := []string{localipc.GroupDiagnostics}
+	client, err := localipc.NewClient(conn, localipc.Hello{Major: localipc.ProtocolMajor, Minor: localipc.ProtocolMinor, Capabilities: caps})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if ack := client.Negotiated(); ack.InstanceID != c.InstanceID() || ack.Minor != 7 || !slices.Equal(ack.Capabilities, caps) {
+	if ack := client.Negotiated(); ack.InstanceID != c.InstanceID() || ack.Minor != localipc.ProtocolMinor || !slices.Equal(ack.Capabilities, caps) {
 		t.Fatalf("diagnostics handshake: %+v", ack)
 	}
 	return client, conn
@@ -79,10 +79,9 @@ func TestEphemeralLogsAdmission(t *testing.T) {
 			t.Fatalf("cancelled dial: %v, %v", conn, err)
 		}
 		for _, hello := range []localipc.Hello{
-			{Major: 1, Minor: 6, Capabilities: []string{localipc.DiagnosticsLogs}},
-			{Major: 1, Minor: 7},
-			{Major: 1, Minor: 7, Capabilities: []string{"tree"}},
-			{Major: 1, Minor: 7, Capabilities: []string{"tree", localipc.DiagnosticsLogs}},
+			{Major: localipc.ProtocolMajor, Minor: localipc.ProtocolMinor},
+			{Major: localipc.ProtocolMajor, Minor: localipc.ProtocolMinor, Capabilities: []string{localipc.GroupCore}},
+			{Major: localipc.ProtocolMajor, Minor: localipc.ProtocolMinor, Capabilities: []string{localipc.GroupCore, localipc.GroupDiagnostics}},
 		} {
 			conn := dialEphemeralLogs(t, c)
 			if err := localipc.WriteFrame(conn, hello); err != nil {

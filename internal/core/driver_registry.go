@@ -1,7 +1,10 @@
 package core
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
+	"os"
 	"slices"
 	"strings"
 
@@ -11,7 +14,9 @@ import (
 	"github.com/yyZe0122/starscode/v2/internal/driver/claude"
 	"github.com/yyZe0122/starscode/v2/internal/driver/codex"
 	"github.com/yyZe0122/starscode/v2/internal/driver/native"
+	"github.com/yyZe0122/starscode/v2/internal/localipc"
 	"github.com/yyZe0122/starscode/v2/internal/platform/agentenv"
+	"github.com/yyZe0122/starscode/v2/internal/promptlang"
 	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
 )
 
@@ -24,18 +29,28 @@ const (
 )
 
 type driverAdapter struct {
-	id, name         string
-	kind             driverKind
-	caps             driver.Capabilities
-	reuseTaskRun     bool // The parent can execute this child with its own meter.
-	interrupted      error
-	interruptedUsage bool
-	limitedSteps     error
-	validRef         func(string) bool
-	checkSelection   func(driver.Selection) error
-	checkRootRef     func(previous driver.Selection, model string, provider *string) error
-	checkChild       func(req driver.NodeSpec, parent driver.Selection, first taskNode, next driver.Selection) error
-	prepare          func(*Core, *providerconfig.Snapshot, driver.Selection) (driverBinding, error)
+	id, name          string
+	kind              driverKind
+	caps              driver.Capabilities
+	reuseTaskRun      bool // The parent can execute this child with its own meter.
+	liveSteering      bool
+	drawing           bool // Host drawing tool, independent of the model's own image output.
+	route             officialRoute
+	routeInclusive    bool // Official routing input tokens already include cached tokens.
+	launchRejection   func(error) localipc.CommandError
+	interrupted       error
+	interruptedUsage  bool
+	validRef          func(string) bool
+	narrow            func(*driver.Capabilities, *providerconfig.Snapshot, string) error
+	checkRoot         func(localipc.StartTurnParams, rootCandidate) error
+	checkRegistration func(driver.HostTools, promptlang.Language, string) error
+	taskHooks         func(driver.TaskHooks, driver.HostTools) driver.TaskHooks
+	ordinaryTasksOnly bool
+	noInteractions    bool
+	checkSelection    func(driver.Selection) error
+	checkRootRef      func(previous driver.Selection, model string, provider *string) error
+	checkChild        func(req driver.NodeSpec, parent driver.Selection, first taskNode, next driver.Selection) error
+	prepare           func(*Core, *providerconfig.Snapshot, driver.Selection) (driverBinding, error)
 }
 
 type driverBinding struct {
@@ -43,11 +58,30 @@ type driverBinding struct {
 	modelID                       string
 	effort                        string
 	permissionMode                string
-	acpMode                       string
+	modeDigest                    string
+	ordinaryRootOnly              bool
+	freezeEffort                  bool
 	protocol, address, authFields string
 	scope                         officialScope
 	profile                       *acpProfileRecord
-	bind                          func(w *workspace, ref string, saved *rootBackend) (driver.Driver, error)
+	bind                          func(driverOpen) (driver.Driver, error)
+}
+
+// The factory consumes only admitted values and already committed evidence.
+// Vendor launch parameters never cross the Driver.Open/Resume interface.
+type driverOpen struct {
+	workspace *workspace
+	spec      driver.TurnSpec
+	evidence  sessionBinding
+	saved     *rootBackend
+	point     *driver.ResumePoint
+}
+
+func (a driverAdapter) bind(b driverBinding, in driverOpen) (driver.Driver, error) {
+	if in.point != nil && (in.saved == nil || !a.caps.ProgressProof) {
+		return nil, driver.HandoffResumeUnverified
+	}
+	return b.bind(in)
 }
 
 type driverRegistry map[string]driverAdapter
@@ -79,20 +113,23 @@ func (r driverRegistry) lookup(id string) (driverAdapter, bool) {
 	return entry, ok
 }
 
-// Narrow a copy of the shared ACP adapter before permission admission.
-// Kimi uses the same protocol but cannot host tasks or run as a child.
-func (a *driverAdapter) restrictACP(snapshot *providerconfig.Snapshot, model string) error {
-	if a.id != acp.ID {
-		return nil
+func (a *driverAdapter) restrict(snapshot *providerconfig.Snapshot, model string) error {
+	if a.narrow != nil {
+		return a.narrow(&a.caps, snapshot, model)
 	}
-	provider, _, _ := driver.SplitModelRef(model)
-	instance, err := snapshot.OfficialInstance(acp.ID, provider)
-	if err != nil {
-		return err
+	return nil
+}
+
+func checkAntigravityRoot(params localipc.StartTurnParams, base rootCandidate) error {
+	if params.NoAntigravity {
+		return localipc.CommandError("unsupported_command")
 	}
-	profile, _ := agentenv.DescribeACPProfile(instance.ACPProfile())
-	a.caps.HostTasks = a.caps.HostTasks && profile.Capabilities.HostTasks
-	a.caps.CanBeChild = a.caps.CanBeChild && profile.Name == providerconfig.LocalCommandACPProfile
+	if base.star != nil {
+		return selectionFailure(driver.PermissionUnsupported)
+	}
+	if params.HasAttachments() {
+		return selectionFailure(driver.ModalityUnsupported)
+	}
 	return nil
 }
 
@@ -100,26 +137,31 @@ func builtinDriverAdapters() []driverAdapter {
 	return []driverAdapter{
 		{
 			id: driver.NativeID, name: "Native", kind: nativeDriver, caps: (native.Driver{}).Describe(),
+			liveSteering: true, drawing: true,
 			reuseTaskRun: true, validRef: idPattern.MatchString, prepare: prepareNative,
 		},
 		{
 			id: codex.ID, name: "Codex", kind: officialDriver, caps: (codex.Driver{}).Describe(),
-			interrupted: codex.ErrInterrupted, limitedSteps: codex.LimitedSteps, validRef: codex.ValidThreadID,
-			checkSelection: codex.CheckSelection, checkRootRef: checkCodexRootRef, prepare: prepareCodex,
+			liveSteering: true, drawing: true, route: codex.Route, routeInclusive: true, launchRejection: launchFailureCode,
+			interrupted: codex.ErrInterrupted, validRef: codex.ValidThreadID,
+			checkRegistration: codex.CheckRegistration, checkSelection: codex.CheckSelection, checkRootRef: checkCodexRootRef, prepare: prepareCodex,
 		},
 		{
 			id: claude.ID, name: "Claude Code", kind: officialDriver, caps: (claude.Driver{}).Describe(),
-			interrupted: claude.ErrInterrupted, interruptedUsage: true, limitedSteps: claude.LimitedSteps, validRef: claude.ValidSessionID,
+			drawing: true, route: claude.Route, launchRejection: launchFailureCode,
+			interrupted: claude.ErrInterrupted, interruptedUsage: true, validRef: claude.ValidSessionID,
 			checkSelection: claude.CheckSelection, checkRootRef: checkBoundRootRef, checkChild: checkClaudeChild, prepare: prepareClaude,
 		},
 		{
 			id: acp.ID, name: "ACP", kind: officialDriver, caps: (acp.Driver{}).Describe(),
-			interrupted: acp.ErrInterrupted, limitedSteps: acp.LimitedSteps, validRef: acp.ValidSessionID,
+			interrupted: acp.ErrInterrupted, validRef: acp.ValidSessionID,
+			narrow: acp.Restrict, ordinaryTasksOnly: true, taskHooks: acp.HostHooks,
 			checkSelection: acp.CheckSelection, checkRootRef: checkBoundRootRef, prepare: prepareACP,
 		},
 		{
 			id: antigravity.ID, name: "Antigravity CLI", kind: officialDriver, caps: (antigravity.Driver{}).Describe(),
-			limitedSteps: antigravity.LimitedSteps, validRef: idPattern.MatchString,
+			validRef:  idPattern.MatchString,
+			checkRoot: checkAntigravityRoot, noInteractions: true,
 			checkSelection: antigravity.CheckSelection, checkRootRef: checkBoundRootRef, prepare: prepareAntigravity,
 		},
 	}
@@ -167,6 +209,35 @@ func checkClaudeChild(req driver.NodeSpec, parent driver.Selection, first taskNo
 	return nil
 }
 
+// Acquire the workspace engine outside the tree lock. The caller releases
+// a non-nil workspace even when validation fails. Handoff targets verify
+// their last message under the Engine session lease.
+func (c *Core) prepareRootWorkspace(a driverAdapter, path string, info os.FileInfo, id string, snapshot *providerconfig.Snapshot, ref string, fresh bool) (*workspace, error) {
+	if a.kind != nativeDriver {
+		return nil, nil
+	}
+	w, err := c.workspace(path, info, id, snapshot)
+	if !fresh && errors.Is(err, errInvalidWorkspace) {
+		return w, errWorkspaceMismatch
+	}
+	if err != nil || ref == "" {
+		return w, err
+	}
+	err = native.ReadRoot(c.life, w.engine, ref, func(path string) bool { return workspaceMatches(path, info, id) })
+	switch {
+	case err == nil:
+		return w, nil
+	case errors.Is(err, fs.ErrNotExist):
+		return w, errNotFound
+	case errors.Is(err, native.ErrNotRoot):
+		return w, errUnsupportedTree
+	case errors.Is(err, native.ErrWorkspace):
+		return w, errWorkspaceMismatch
+	default:
+		return w, commandError(errStorage, err)
+	}
+}
+
 func prepareNative(_ *Core, snapshot *providerconfig.Snapshot, selected driver.Selection) (driverBinding, error) {
 	resolved, err := snapshot.Resolve(selected.Model)
 	if err != nil {
@@ -180,11 +251,18 @@ func prepareNative(_ *Core, snapshot *providerconfig.Snapshot, selected driver.S
 	return driverBinding{
 		selection: selected, modelID: resolved.ModelID, effort: resolved.ReasoningEffort,
 		protocol: resolved.Protocol, address: address, authFields: auth,
-		bind: func(w *workspace, _ string, _ *rootBackend) (driver.Driver, error) {
-			if err := w.engine.PrepareModel(*resolved); err != nil {
+		bind: func(in driverOpen) (driver.Driver, error) {
+			b := native.Binding{CompactModel: in.evidence.Compact.Model}
+			if point := in.point; point != nil {
+				if !point.NativeEvidence() {
+					return nil, driver.HandoffResumeUnverified
+				}
+				b.ResumeHandoff = &native.Progress{LastMessageID: point.LastMessageID, SHA256: point.NativeSHA256}
+			}
+			if err := in.workspace.engine.PrepareModel(*resolved); err != nil {
 				return nil, err
 			}
-			return native.NewDriver(w.engine), nil
+			return native.NewDriver(in.workspace.engine, b), nil
 		},
 	}, nil
 }
@@ -210,12 +288,17 @@ func resolveOfficial(c *Core, snapshot *providerconfig.Snapshot, selected driver
 		return driverBinding{}, instance, err
 	}
 	var scope string
-	if instance.AuthMode() == "local" && (instance.Driver() == codex.ID || instance.Driver() == acp.ID || instance.Driver() == antigravity.ID) {
+	if instance.AuthMode() == "local" {
 		scope, err = agentenv.OfficialScopeContext(c.life, instance, c.configDir, c.inspectionWorkspaces())
 	} else {
 		scope, err = agentenv.OfficialScope(instance)
 	}
 	selected.Provider = provider
+	// A provider configured for approvals can narrow Full. Record the
+	// effective tier so switching models or delegating cannot regain it.
+	if instance.PermissionMode() == "approval" && selected.PermissionTier == driver.TierFull {
+		selected.PermissionTier = driver.TierWork
+	}
 	return driverBinding{selection: selected, modelID: model, effort: instance.ModelEffort(model), scope: officialScope(scope),
 		protocol: instance.ACPProfile(), address: instance.AuthMode(), permissionMode: instance.PermissionMode()}, instance, err
 }
@@ -225,15 +308,12 @@ func prepareAntigravity(c *Core, snapshot *providerconfig.Snapshot, selected dri
 	if err != nil {
 		return driverBinding{}, err
 	}
-	binding.bind = func(_ *workspace, _ string, saved *rootBackend) (driver.Driver, error) {
-		var conversation string
-		if saved != nil {
-			conversation = saved.agyConversationID
-			if conversation == "" {
-				return nil, driver.BindingMismatch
-			}
+	binding.bind = func(in driverOpen) (driver.Driver, error) {
+		b := antigravity.Binding{ModelID: binding.modelID, Scope: string(binding.scope)}
+		if in.saved != nil {
+			b.ConversationID = in.saved.agyConversationID
 		}
-		return antigravity.NewDriver(instance, c.configDir, !c.log.Persistent(), string(binding.scope), conversation, c.shouldWithholdInput), nil
+		return antigravity.NewDriver(instance, c.configDir, !c.log.Persistent(), b, c.shouldWithholdInput), nil
 	}
 	return binding, nil
 }
@@ -243,8 +323,19 @@ func prepareCodex(c *Core, snapshot *providerconfig.Snapshot, selected driver.Se
 	if err != nil {
 		return driverBinding{}, err
 	}
-	binding.bind = func(*workspace, string, *rootBackend) (driver.Driver, error) {
-		return codex.NewDriver(instance, c.configDir, !c.log.Persistent(), c.codexPolicy, string(binding.scope)), nil
+	binding.bind = func(in driverOpen) (driver.Driver, error) {
+		b := codex.Binding{ModelID: binding.modelID}
+		if prior := in.saved; prior != nil {
+			b.PriorUsage = prior.usage
+			b.RegistrationLanguage, b.PriorToolsSHA256 = prior.registrationLanguage, prior.toolsSHA256
+		}
+		if point := in.point; point != nil {
+			if !point.CodexEvidence() {
+				return nil, driver.HandoffResumeUnverified
+			}
+			b.ResumeHandoff = &codex.Progress{TurnID: point.TurnID, ToolsSHA256: point.ToolsSHA256}
+		}
+		return codex.NewDriver(instance, c.configDir, !c.log.Persistent(), c.codexPolicy, string(binding.scope), b), nil
 	}
 	return binding, nil
 }
@@ -254,8 +345,12 @@ func prepareClaude(c *Core, snapshot *providerconfig.Snapshot, selected driver.S
 	if err != nil {
 		return driverBinding{}, err
 	}
-	binding.bind = func(*workspace, string, *rootBackend) (driver.Driver, error) {
-		return claude.NewDriver(instance, c.configDir, !c.log.Persistent()), nil
+	binding.bind = func(in driverOpen) (driver.Driver, error) {
+		b := claude.Binding{ModelID: binding.modelID, Scope: string(binding.scope)}
+		if in.saved != nil {
+			b.PriorCost = in.saved.usage.Cost
+		}
+		return claude.NewDriver(instance, c.configDir, !c.log.Persistent(), b), nil
 	}
 	return binding, nil
 }
@@ -265,19 +360,20 @@ func prepareACP(c *Core, snapshot *providerconfig.Snapshot, selected driver.Sele
 	if err != nil {
 		return driverBinding{}, err
 	}
-	profile, ok := agentenv.DescribeACPProfile(instance.ACPProfile())
-	if !ok {
-		return driverBinding{}, fmt.Errorf("%w: provider[%q].acp_profile: ACP has no verified authentication directory mapping", providerconfig.ConfigError, instance.ID())
+	profile, err := acp.ProfileFor(instance)
+	if err != nil {
+		return driverBinding{}, err
 	}
-	binding.profile = &acpProfileRecord{Name: profile.Name, Version: profile.Version}
-	binding.acpMode = instance.ACPMode()
-	binding.bind = func(_ *workspace, ref string, saved *rootBackend) (driver.Driver, error) {
-		if saved != nil && saved.acpProfile != *binding.profile {
-			return nil, driver.BindingMismatch
-		}
-		backend := acp.NewDriver(instance, c.configDir, !c.log.Persistent(), string(binding.scope))
-		if saved != nil && saved.ruleFree {
-			backend = backend.WithVerifiedRuleFreeRef(ref)
+	binding.profile = new(acpProfileRecord(profile))
+	binding.ordinaryRootOnly = profile.Name == providerconfig.LocalCommandACPProfile
+	binding.freezeEffort = binding.ordinaryRootOnly
+	if mode := instance.ACPMode(); mode != "" {
+		binding.modeDigest = bindingHash(mode)
+	}
+	binding.bind = func(in driverOpen) (driver.Driver, error) {
+		backend := acp.NewDriver(instance, c.configDir, !c.log.Persistent(), acp.Binding{ModelID: binding.modelID, Scope: string(binding.scope)})
+		if prior := in.saved; prior != nil {
+			return backend.ResumeBinding(in.spec.Selection.BackendRef, acp.Profile(prior.acpProfile), prior.ruleFree, in.spec.Child)
 		}
 		return backend, nil
 	}

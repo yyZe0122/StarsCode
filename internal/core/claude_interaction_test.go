@@ -28,7 +28,7 @@ func TestClaudeCoreRootAdmission(t *testing.T) {
 	}{
 		{name: "plan", code: "strict_plan_unsupported", mode: new("plan")},
 		{name: "explore", code: "strict_plan_unsupported", role: new("explore")},
-		{name: "finite steps", code: "step_limit_unsupported", steps: 1},
+		{name: "Native step limit", steps: 50},
 		{name: "missing MCP permission", code: "permission_unsupported", noMCP: true},
 		{name: "missing bridge", code: "approval_unavailable", noBridge: true},
 		{name: "ephemeral", code: "config_error", ephemeral: true},
@@ -38,7 +38,7 @@ func TestClaudeCoreRootAdmission(t *testing.T) {
 			f.configure(t, schedulerChat(1, 2, 12, tc.steps), !tc.noMCP)
 			var log treeLog = f.log
 			if tc.ephemeral {
-				log = session.NewMemoryTreeLog()
+				log = memorySQLite(t)
 				writeCoreRule(t, f.work, ".starscode/AGENTS.md", "<!-- starscode:end -->")
 			}
 			c := f.open(t, log)
@@ -48,6 +48,11 @@ func TestClaudeCoreRootAdmission(t *testing.T) {
 			peer := claudePeer(t, c)
 			params := f.params("rejected turn", nil)
 			params.Mode, params.Role = tc.mode, tc.role
+			if tc.code == "" {
+				run := handoffStart(t, peer, "accepted", params)
+				finishClaudeCase(t, c, peer, run, completed)
+				return
+			}
 			handoffWireError(t, callWire(t, peer, "reject", "start_turn", params), "reject", tc.code)
 			if _, err := os.Stat(f.authRoot(claudeInstance)); !errors.Is(err, os.ErrNotExist) || len(f.events(t, "")) != 0 {
 				t.Fatalf("refused selection reached authentication setup or the executable: %v", err)
@@ -92,8 +97,8 @@ func TestClaudeIPCApprovalYieldsAndResumes(t *testing.T) {
 			}}})...)
 			f.script(t, append(script, claudeAction{Reply: "question"}, claudeResult("completed"))...)
 			c := f.open(t, f.log)
-			caps := []string{"tree", localipc.TurnSelection, localipc.HumanInteractions, localipc.TurnDeadline}
-			a, _ := dialClaudePeer(t, c, 4, caps...)
+			caps := []string{localipc.GroupCore}
+			a, _ := dialClaudePeer(t, c, caps...)
 			params := f.params("Claude root", nil)
 			if timeout {
 				params.TimeoutMS = new(3500)
@@ -101,7 +106,7 @@ func TestClaudeIPCApprovalYieldsAndResumes(t *testing.T) {
 			run := handoffStart(t, a, "start", params)
 			pending := awaitTaskInteraction(t, c, run, localipc.ApprovalKind)
 			_ = a.Close()
-			b, _ := dialClaudePeer(t, c, 4, caps...)
+			b, _ := dialClaudePeer(t, c, caps...)
 			detail := resultWire[localipc.InteractionResult](t, callWire(t, b, "takeover", localipc.GetInteraction, pending), "takeover").Interaction
 			firstSeq := readTree(t, f.log, run.TreeID)[0].Seq
 			if detail.RunID != run.RunID || detail.Effects == nil || *detail.Effects != uint8(driver.Shell) ||
@@ -121,16 +126,10 @@ func TestClaudeIPCApprovalYieldsAndResumes(t *testing.T) {
 			method, allow := answerParams(pending, "allow")
 			_, deny := answerParams(pending, "deny")
 			if !timeout {
-				for _, minor := range []uint32{3, 4} {
-					var offered []string
-					if minor == 3 {
-						offered = []string{localipc.HumanInteractions}
-					}
-					assertClaudeUnsupported(t, c, minor, offered, localipc.GetInteraction, pending)
-					assertClaudeUnsupported(t, c, minor, offered, method, deny)
-				}
+				assertClaudeUnsupported(t, c, nil, localipc.GetInteraction, pending)
+				assertClaudeUnsupported(t, c, nil, method, deny)
 			}
-			a, _ = dialClaudePeer(t, c, 4, caps...)
+			a, _ = dialClaudePeer(t, c, caps...)
 			if err := a.Send("choose-allow", method, allow); err != nil {
 				t.Fatal(err)
 			}
@@ -226,10 +225,10 @@ func TestClaudeChildAdmissionHasNoSideEffects(t *testing.T) {
 		{name: "missing write", edit: func(s *NodeSpec) { s.Permission = new(driver.Shell | driver.MCP) }, code: "permission_unsupported"},
 		{name: "explicit worktree", edit: func(s *NodeSpec) { s.Worktree = new(true) }, code: "permission_unsupported"},
 		{name: "inferred worktree", edit: func(s *NodeSpec) { s.Selection.Driver, s.Worktree = "", new(true) }, code: "permission_unsupported"},
-		{name: "limited ancestor", steps: 4, code: "step_limit_unsupported"},
+		{name: "limited ancestor", steps: 4},
 		{name: "limited request", edit: func(s *NodeSpec) { s.Budget.Steps = new(1) }, code: "step_limit_unsupported"},
-		{name: "budget exhausted", steps: 1, code: "task_budget_exceeded"},
-		{name: "steps exceed budget", steps: 2, edit: func(s *NodeSpec) { s.Budget.Steps = new(3) }, code: "task_budget_exceeded"},
+		{name: "last Native step", steps: 1},
+		{name: "explicit steps exceed Native budget", steps: 2, edit: func(s *NodeSpec) { s.Budget.Steps = new(3) }, code: "step_limit_unsupported"},
 		{name: "duration exceeds budget", edit: func(s *NodeSpec) { s.Budget.Duration = new(time.Hour) }, code: "task_budget_exceeded"},
 		{name: "approval unavailable", noBridge: true, code: "approval_unavailable"},
 		{name: "ephemeral", ephemeral: true, code: "config_error"},
@@ -246,7 +245,7 @@ func TestClaudeChildAdmissionHasNoSideEffects(t *testing.T) {
 			f.configure(t, schedulerChat(1, 2, 12, tc.steps), !tc.noMCP)
 			var log treeLog = f.log
 			if tc.ephemeral {
-				log = session.NewMemoryTreeLog()
+				log = memorySQLite(t)
 			}
 			c := f.open(t, log)
 			if tc.noBridge {
@@ -268,7 +267,13 @@ func TestClaudeChildAdmissionHasNoSideEffects(t *testing.T) {
 			if tc.edit != nil {
 				tc.edit(&spec)
 			}
-			_, err := c.AdmitChild(codexRootCall(t, c, run).ref, spec)
+			node, err := c.AdmitChild(codexRootCall(t, c, run).ref, spec)
+			if tc.code == "" {
+				if err != nil || node.Budget.LimitedSteps || node.Budget.Duration <= 0 || node.Selection.Driver != claude.ID {
+					t.Fatalf("official child budget: %+v, %v", node, err)
+				}
+				return
+			}
 			requireCode(t, err, localipc.CommandError(tc.code))
 			if _, err := os.Stat(f.authRoot(claudeInstance)); !errors.Is(err, os.ErrNotExist) ||
 				f.gitCalls.Load() != 0 || len(f.events(t, "")) != 0 ||

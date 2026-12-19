@@ -116,7 +116,7 @@ func (m *importMaterial) prepare(c *Core, lang promptlang.Language, notice, body
 			rest = tail
 		}
 		if text := notes.String(); strings.TrimSpace(text) != "" {
-			if c.shouldWithholdInput(text) || rawSharedOutput.MatchString(text) {
+			if c.shouldWithholdInput(text) {
 				return selectionFailure(driver.InvalidHandoff)
 			}
 			m.prefix += lang.Text("用户手注（引文）：\n", "User annotations (quoted):\n") + handoffQuote(text) + "\n"

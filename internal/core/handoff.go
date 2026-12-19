@@ -46,6 +46,9 @@ func (c *Core) PrepareHandoff(params localipc.PrepareHandoffParams) (localipc.Pr
 	if t.lease.Load() != nil {
 		return result, errRunBusy
 	}
+	if state.archivedAt != "" {
+		return result, errSessionArchived
+	}
 	if state.rootEvidence().Identity == "" {
 		return result, errBindingMissing
 	}
@@ -53,6 +56,8 @@ func (c *Core) PrepareHandoff(params localipc.PrepareHandoffParams) (localipc.Pr
 		return result, errRunUnresolved
 	}
 	target := localipc.StartTurnParams{Workspace: path, Driver: &params.Driver, Model: &params.Model, Provider: params.Provider, Mode: params.Mode, Effort: params.Effort,
+		SystemPrompt: params.SystemPrompt, SubagentModel: params.SubagentModel, SkipHistoryMedia: params.SkipHistoryMedia,
+		PermissionTier: params.PermissionTier,
 		PromptLanguage: params.PromptLanguage,
 		MediaOutput:    params.MediaOutput, VideoInput: params.VideoInput, AllowRecall: params.AllowRecall,
 		NoProfileCandidates: params.NoProfileCandidates, NoAntigravity: params.NoAntigravity}
@@ -61,7 +66,7 @@ func (c *Core) PrepareHandoff(params localipc.PrepareHandoffParams) (localipc.Pr
 		return result, err
 	}
 	defer c.releaseSnapshot(snapshot)
-	prepared, err := c.buildHandoff(t, snapshot, target, params.Context, params.Body, params.NoInputHistory)
+	prepared, err := c.buildHandoff(t, snapshot, target, params.Context, params.Body, params.NoInputHistory, target.SystemPrompt)
 	if err != nil {
 		return result, err
 	}
@@ -101,7 +106,7 @@ func supportsHandoff(adapter driverAdapter) bool {
 
 func (s *treeState) handoffSwitch(target driver.Selection) bool {
 	source := s.selection
-	return source.Driver != target.Driver || target.Driver != driver.NativeID && source.Model != target.Model ||
+	return source.Driver != target.Driver || source.Model != target.Model ||
 		sharedKey(source) == sharedKey(target) && s.sharedWithdrawn(source)
 }
 
@@ -177,7 +182,7 @@ func (r handoffRecord) digest(instance, treeID, workspace, workspaceID string, t
 		PromptLanguage promptlang.Language `json:"prompt_language,omitempty"`
 	}{instance, treeID, workspace, workspaceID, r.BaseSeq, r.Source, target, r.Bytes, r.SHA256, lang})
 	sum := fmt.Sprintf("%x", sha256.Sum256(encoded))
-	if r.Delivery != nil {
+	if r.Delivery != nil || r.RulesSHA256 != "" {
 		r.ConfirmationSHA256 = ""
 		sealed, _ := json.Marshal(r)
 		sum = bindingHash(sum, string(sealed))
@@ -200,6 +205,7 @@ func handoffSelection(s driver.Selection) localipc.HandoffSelection {
 	return localipc.HandoffSelection{
 		Driver: s.Driver, Provider: s.Provider, Model: s.Model, Role: s.Role, RequestedMode: string(s.RequestedMode),
 		Mode: string(s.Mode), Permission: uint8(s.Permission), BackendRef: s.BackendRef,
+		PermissionTier: s.PermissionTier, PermissionRules: s.PermissionRules,
 	}
 }
 

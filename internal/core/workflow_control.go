@@ -16,6 +16,11 @@ import (
 const errWorkflowDecisionConflict = localipc.CommandError("workflow_decision_conflict")
 
 func (c *Core) WorkflowDecide(p localipc.WorkflowDecideParams) error {
+	return commandHost{c, c.life}.WorkflowDecide(p)
+}
+
+func (h commandHost) WorkflowDecide(p localipc.WorkflowDecideParams) error {
+	c := h.Core
 	a := p.Args
 	control := workflow.Control{
 		PendingID: p.PendingID, ExpectedStateSeq: p.ExpectedStateSeq, Action: p.Action,
@@ -30,11 +35,11 @@ func (c *Core) WorkflowDecide(p localipc.WorkflowDecideParams) error {
 		control.InputBytes = len(a.Input)
 	}
 	if p.Action == "terminate" {
-		return c.commitWorkflowEnd(p.Workspace, p.TreeID, workflowTerminatedRecord{Control: control})
+		return c.commitWorkflowEnd(h.command, p.Workspace, p.TreeID, workflowTerminatedRecord{Control: control})
 	}
 	// A decision starts a new run under the deciding connection's grant.
-	_, err := c.startTurn(localipc.StartTurnParams{Workspace: p.Workspace, SessionID: &p.TreeID, PromptLanguage: p.PromptLanguage},
-		&workflowTurn{access: profileAccess{noCandidates: p.NoProfileCandidates, noAntigravity: true}, control: &control, controlInput: a.Input})
+	_, err := c.startTurnWithSteers(h.command, localipc.StartTurnParams{Workspace: p.Workspace, SessionID: &p.TreeID, PromptLanguage: p.PromptLanguage},
+		&workflowTurn{access: profileAccess{noCandidates: p.NoProfileCandidates, noAntigravity: true}, control: &control, controlInput: a.Input}, nil)
 	return workflowControlResult(err)
 }
 
@@ -51,7 +56,12 @@ func workflowControlResult(err error) error {
 }
 
 func (c *Core) WorkflowResolveRun(p localipc.WorkflowResolveRunParams) error {
-	return c.commitWorkflowEnd(p.Workspace, p.TreeID, finishRecord{
+	return commandHost{c, c.life}.WorkflowResolveRun(p)
+}
+
+func (h commandHost) WorkflowResolveRun(p localipc.WorkflowResolveRunParams) error {
+	c := h.Core
+	return c.commitWorkflowEnd(h.command, p.Workspace, p.TreeID, finishRecord{
 		RunID: p.RunID, State: p.State, WorkflowResolution: &workflow.Resolution{
 			PendingID: p.PendingID, ExpectedStateSeq: p.ExpectedStateSeq, Confirmed: p.Confirmed, Terminate: p.Terminate,
 		},
@@ -60,8 +70,8 @@ func (c *Core) WorkflowResolveRun(p localipc.WorkflowResolveRunParams) error {
 
 // Neither terminal command acquires a run lease or opens an execution backend.
 // Recheck the confirmed head under the same lock as the single append.
-func (c *Core) commitWorkflowEnd(workspace, treeID string, row any) error {
-	err := c.withSessionTree(workspace, treeID, func(t *turnTree, w sessionWorkspace) error {
+func (c *Core) commitWorkflowEnd(command context.Context, workspace, treeID string, row any) error {
+	err := c.withSessionTree(workspace, treeID, false, func(t *turnTree, w sessionWorkspace) error {
 		if s := t.state; s != nil && s.view.Seq != 0 && !w.matches(s.workspace, s.workspaceID) {
 			return errNotFound
 		}
@@ -71,6 +81,9 @@ func (c *Core) commitWorkflowEnd(workspace, treeID string, row any) error {
 		s, err := c.syncTree(c.life, t, w.matches)
 		if err != nil {
 			return err
+		}
+		if s.archivedAt != "" {
+			return errSessionArchived
 		}
 		if s.workflow == nil {
 			return errNotFound
@@ -95,7 +108,7 @@ func (c *Core) commitWorkflowEnd(workspace, treeID string, row any) error {
 		if err := c.verifyRoot(snapshot, s); err != nil {
 			return err
 		}
-		return c.commit(c.life, t, typ, row)
+		return c.commit(localipc.WithCommand(c.life, command), t, typ, row)
 	})
 	return workflowControlResult(err)
 }

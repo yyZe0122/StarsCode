@@ -277,8 +277,8 @@ func (c *Core) blockedPlanetReason(snapshot *providerconfig.Snapshot, root rootC
 	ancestor.Permission &= p.Permissions() &^ driver.Task
 	selected, err := c.chooseChild(snapshot, adapter, NodeSpec{Selection: selected}, selected, ancestor, taskNode{}, "",
 		root.limits.MaxDepth == 1, p.Worktree == agentprofile.Isolated)
-	if err == nil && root.spec.RequireApproval && adapter.kind == nativeDriver && selected.Permission&driver.MutatingEffects != 0 {
-		err = driver.PermissionUnsupported
+	if err == nil && root.spec.RequireApproval && adapter.kind == nativeDriver {
+		err = c.requireNativeApproval(&selected)
 	}
 	if err == nil {
 		err = c.checkWorkflowMedia(snapshot, selected, &p, n)
@@ -310,7 +310,7 @@ func (c *Core) preflightPlanet(snapshot *providerconfig.Snapshot, root rootChoic
 	parent := childParent{
 		workspace: workspace, candidate: candidate,
 		selection: root.spec.Selection, adapter: root.adapter, limits: root.limits,
-		nodes: 1, rulesReady: true, limitedSteps: root.budget.LimitedSteps,
+		nodes: 1, rulesReady: true,
 		workflow: true, workflowModel: root.spec.Selection.Model, requireApproval: root.spec.RequireApproval,
 	}
 	req := NodeSpec{Selection: driver.Selection{Model: n.Model}}

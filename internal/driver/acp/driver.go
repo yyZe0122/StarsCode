@@ -34,7 +34,56 @@ const (
 // ErrInterrupted identifies an independently cancelled ACP prompt.
 var ErrInterrupted = fmt.Errorf("ACP Agent interrupted the turn: %w", context.Canceled)
 
+// Profile is resolved from the pinned product, never an agent's self-report.
+type Profile struct {
+	Name, Version string
+}
+
+func describeProfile(instance providerconfig.OfficialInstance) (agentenv.ACPProfile, error) {
+	p, ok := agentenv.DescribeACPProfile(instance.ACPProfile())
+	if !ok {
+		return agentenv.ACPProfile{}, fmt.Errorf("%w: provider[%q].acp_profile: ACP has no verified authentication directory mapping", providerconfig.ConfigError, instance.ID())
+	}
+	return p, nil
+}
+
+func ProfileFor(instance providerconfig.OfficialInstance) (Profile, error) {
+	p, err := describeProfile(instance)
+	return Profile{Name: p.Name, Version: p.Version}, err
+}
+
+func Restrict(caps *driver.Capabilities, snapshot *providerconfig.Snapshot, model string) error {
+	provider, _, _ := driver.SplitModelRef(model)
+	instance, err := snapshot.OfficialInstance(ID, provider)
+	if err != nil {
+		return err
+	}
+	p, err := describeProfile(instance)
+	if err != nil {
+		return err
+	}
+	caps.HostTasks = caps.HostTasks && p.Capabilities.HostTasks
+	caps.CanBeChild = caps.CanBeChild && p.Name == providerconfig.LocalCommandACPProfile
+	return nil
+}
+
+// HostHooks exposes only the registered MCP operations, never a second
+// route to admit or look up a child.
+func HostHooks(tasks driver.TaskHooks, tools driver.HostTools) driver.TaskHooks {
+	hooks := driver.TaskHooks{Parent: tasks.Parent, Cancel: tasks.Cancel}
+	if tools.TaskRegistered {
+		hooks.Dispatch, hooks.ListModels = tasks.Dispatch, tasks.ListModels
+		hooks.Directory, hooks.ToolTimeout = tasks.Directory, tasks.ToolTimeout
+	}
+	return hooks
+}
+
+type Binding struct {
+	ModelID, Scope string
+}
+
 type Driver struct {
+	modelID             string
 	instance            providerconfig.OfficialInstance
 	configDir           string
 	ephemeral           bool
@@ -47,11 +96,31 @@ type Driver struct {
 
 var _ driver.Driver = Driver{}
 
-func NewDriver(instance providerconfig.OfficialInstance, configDir string, ephemeral bool, scope string) Driver {
+func NewDriver(instance providerconfig.OfficialInstance, configDir string, ephemeral bool, binding Binding) Driver {
 	return Driver{
-		instance: instance, configDir: configDir, ephemeral: ephemeral, scope: scope,
+		instance: instance, configDir: configDir, ephemeral: ephemeral, scope: binding.Scope, modelID: binding.ModelID,
 		ruleOrigins: &sync.Map{},
 	}
+}
+
+// ResumeBinding checks the host's committed profile before any launch.
+// Named profiles receive per-turn rules in the prompt, never as session state.
+func (d Driver) ResumeBinding(ref string, prior Profile, ruleFree, child bool) (Driver, error) {
+	p, err := ProfileFor(d.instance)
+	if err != nil {
+		return Driver{}, err
+	}
+	if child {
+		if p.Name != providerconfig.LocalCommandACPProfile {
+			return Driver{}, driver.PermissionUnsupported
+		}
+	} else if prior != p {
+		return Driver{}, driver.BindingMismatch
+	}
+	if ruleFree {
+		return d.WithVerifiedRuleFreeRef(ref), nil
+	}
+	return d, nil
 }
 
 // WithVerifiedRuleFreeRef supplies the host's proof that this continuation in
@@ -76,8 +145,11 @@ func CheckSelection(s driver.Selection) error {
 	if s.Driver != ID {
 		return driver.BindingMismatch
 	}
-	if s.RequestedMode == driver.Plan || s.Mode == driver.Plan || s.Role == driver.RoleExplore {
-		return driver.StrictPlanUnsupported
+	if err := s.CheckOfficialTier(); err != nil {
+		return err
+	}
+	if s.PermissionRules.Restricted {
+		return driver.OfficialPermissionUnavailable
 	}
 	if s.RequestedMode != driver.Agent || s.Mode != driver.Agent {
 		return driver.InvalidSelection
@@ -107,10 +179,7 @@ func (d Driver) checkBinding(spec driver.TurnSpec) error {
 		if spec.RequireApproval {
 			return driver.PermissionUnsupported
 		}
-		if spec.Rules.Text != "" {
-			return driver.RulesError
-		}
-		effort := spec.EffectiveEffort(d.instance.ModelEffort(spec.ModelID))
+		effort := spec.EffectiveEffort(d.instance.ModelEffort(d.modelID))
 		if effort != "" && !providerconfig.ValidACPThoughtLevel(effort) {
 			return driver.InvalidSelection
 		}
@@ -125,7 +194,7 @@ func (d Driver) checkBinding(spec driver.TurnSpec) error {
 	s := spec.Selection
 	provider, model, ok := driver.SplitModelRef(s.Model)
 	if !ok || d.instance.Driver() != ID || s.Driver != ID || !driver.ValidMachineID(d.instance.ID()) ||
-		provider != d.instance.ID() || provider != s.Provider || model != spec.ModelID ||
+		provider != d.instance.ID() || provider != s.Provider || model != d.modelID ||
 		strings.ContainsFunc(model, unicode.IsControl) {
 		return driver.BindingMismatch
 	}
@@ -165,9 +234,6 @@ func verifyLaunch(workspace string, launch agentenv.Launch) error {
 }
 
 func (d Driver) bind(work context.Context, ref string, spec driver.TurnSpec) (_ driver.Handle, err error) {
-	if spec.ResumeHandoff != nil {
-		return nil, driver.HandoffResumeUnverified
-	}
 	if err := d.checkBinding(spec); err != nil {
 		return nil, err
 	}
@@ -249,26 +315,26 @@ func (d Driver) bindSession(startup context.Context, t *transport, launch agente
 	if ref != "" {
 		method = caps.resumeMethod
 	}
-	params.SystemPrompt, err = d.planRules(launch, ref, caps.SystemPrompt, spec.Rules)
-	if local && err != nil {
-		return nil, err
+	inline := d.instance.ACPProfile() != "" && !d.ruleDelivery().appendNew
+	if !inline {
+		params.SystemPrompt, err = d.planRules(launch, ref, caps.SystemPrompt, spec.Rules)
 	}
 	h := &Handle{
 		caps: caps.Capabilities, child: spec.Child,
-		transport: t, turns: make(chan turnRequest), modelID: spec.ModelID, resuming: ref != "",
-		rules: spec.Rules, ruleErr: err,
+		transport: t, turns: make(chan turnRequest), modelID: d.modelID, resuming: ref != "",
+		rules: spec.Rules, ruleErr: err, inlineRules: inline,
 		workspace: launch.Dir, kimi: d.instance.ACPProfile() == providerconfig.KimiCodeACPProfile,
 		priorTools: make(map[string]struct{}), idleTurns: make(map[string]struct{}),
 	}
 	if h.kimi {
 		h.modeID = "yolo"
-		if d.instance.PermissionMode() == "approval" {
+		if !spec.FullAccess(d.instance.PermissionMode() == "full") {
 			h.modeID = kimiDefaultMode
 		}
 	}
 	if local {
 		h.local = &localSelection{instance: d.instance.ID(), mode: d.instance.ACPMode(),
-			effort: spec.EffectiveEffort(d.instance.ModelEffort(spec.ModelID))}
+			effort: spec.EffectiveEffort(d.instance.ModelEffort(d.modelID))}
 	}
 	if spec.TaskRegistered {
 		var server mcpServer
@@ -310,7 +376,7 @@ func (d Driver) bindSession(startup context.Context, t *transport, launch agente
 			return nil, h.modelErr
 		}
 	} else {
-		h.model, h.modelErr = readModel(fields["configOptions"], spec.ModelID)
+		h.model, h.modelErr = readModel(fields["configOptions"], d.modelID)
 	}
 	return h, nil
 }
@@ -415,6 +481,7 @@ type Handle struct {
 	modelErr              error
 	modeID, mode          string // requested and currently expected ACP mode
 	rules                 driver.RuleBundle
+	inlineRules           bool
 	ruleErr               error
 	workspace             string
 	kimi                  bool

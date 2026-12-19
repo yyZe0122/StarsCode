@@ -76,7 +76,7 @@ func TestSchedulerConfigConcurrency(t *testing.T) {
 		field string
 		want  int
 	}{
-		{"", 2}, {"1", 1}, {"2", 2}, {"3", 3}, {"16", 16}, {"0", 0},
+		{"", 4}, {"1", 1}, {"2", 2}, {"3", 3}, {"16", 16}, {"0", 0},
 		{"17", 0}, {"-1", 0}, {"1.5", 0}, {`"2"`, 0}, {"true", 0}, {"null", 0},
 	} {
 		t.Run(tc.field, func(t *testing.T) {
@@ -87,7 +87,7 @@ func TestSchedulerConfigConcurrency(t *testing.T) {
 			}
 			writeTaskTreeConfig(t, config, "http://127.0.0.1", chat)
 			synctest.Test(t, func(t *testing.T) {
-				c, _, calls := startTaskTreeCore(t, config, session.NewMemoryTreeLog(), session.NewMemory())
+				c, _, calls := startTaskTreeCore(t, config, memorySQLite(t), session.NewMemory())
 				p := localipc.StartTurnParams{Workspace: dir, Input: "root"}
 				if tc.want == 0 {
 					_, err := c.StartTurn(p)
@@ -111,7 +111,7 @@ func TestSchedulerFIFOPlacesWokenParentBehindReadyRoots(t *testing.T) {
 	config, one, two := t.TempDir(), t.TempDir(), t.TempDir()
 	writeTaskTreeConfig(t, config, "http://127.0.0.1", schedulerChat(1, 4, 16, 32))
 	synctest.Test(t, func(t *testing.T) {
-		log := session.NewMemoryTreeLog()
+		log := memorySQLite(t)
 		c, _, calls := startTaskTreeCore(t, config, log, session.NewMemory())
 		root, run, finish := startTaskTreeRun(t, c, calls, localipc.StartTurnParams{Workspace: one})
 		defer finish()
@@ -156,7 +156,7 @@ func TestSchedulerInvocationLeaseRejectsStaleCallbacks(t *testing.T) {
 	writeTaskTreeConfig(t, config, "http://127.0.0.1", schedulerChat(2, 3, 10, 32))
 	writeCoreRule(t, config, "AGENTS.md", "Shared instructions")
 	synctest.Test(t, func(t *testing.T) {
-		log := session.NewMemoryTreeLog()
+		log := memorySQLite(t)
 		c, _, calls := startTaskTreeCore(t, config, log, session.NewMemory())
 		start, run, finish := startTaskTreeRun(t, c, calls, localipc.StartTurnParams{Workspace: dir})
 		defer finish()
@@ -261,7 +261,7 @@ func TestSchedulerCancelsOnlySelectedBranch(t *testing.T) {
 	config, dir := t.TempDir(), t.TempDir()
 	writeTaskTreeConfig(t, config, "http://127.0.0.1", schedulerChat(3, 4, 16, 32))
 	synctest.Test(t, func(t *testing.T) {
-		log := session.NewMemoryTreeLog()
+		log := memorySQLite(t)
 		c, _, calls := startTaskTreeCore(t, config, log, session.NewMemory())
 		root, run, finish := startTaskTreeRun(t, c, calls, localipc.StartTurnParams{Workspace: dir})
 		defer finish()
@@ -325,7 +325,7 @@ func TestSchedulerSubtreeCleanupTimeoutPreservesSiblingAndReplay(t *testing.T) {
 	config, dir := t.TempDir(), t.TempDir()
 	writeTaskTreeConfig(t, config, "http://127.0.0.1", schedulerChat(2, 3, 16, 32))
 	synctest.Test(t, func(t *testing.T) {
-		log := session.NewMemoryTreeLog()
+		log := memorySQLite(t)
 		c, _, calls := startTaskTreeCore(t, config, log, session.NewMemory())
 		start, run, finish := startTaskTreeRun(t, c, calls, localipc.StartTurnParams{Workspace: dir})
 		defer finish()
@@ -407,7 +407,7 @@ func TestSchedulerParentWaitsForDetachedChildBeforeFinishing(t *testing.T) {
 			config, dir := t.TempDir(), t.TempDir()
 			writeTaskTreeConfig(t, config, "http://127.0.0.1", schedulerChat(1, 3, 16, 32))
 			synctest.Test(t, func(t *testing.T) {
-				log := session.NewMemoryTreeLog()
+				log := memorySQLite(t)
 				c, _, calls := startTaskTreeCore(t, config, log, session.NewMemory())
 				start, run, finish := startTaskTreeRun(t, c, calls, localipc.StartTurnParams{Workspace: dir})
 				defer finish()
@@ -468,7 +468,7 @@ func TestSchedulerCancellationAcrossDispatchBoundaries(t *testing.T) {
 				config, dir, other := t.TempDir(), t.TempDir(), t.TempDir()
 				writeTaskTreeConfig(t, config, "http://127.0.0.1", schedulerChat(1, 3, 16, 32))
 				synctest.Test(t, func(t *testing.T) {
-					log := session.NewMemoryTreeLog()
+					log := memorySQLite(t)
 					c, l, calls := startTaskTreeCore(t, config, log, session.NewMemory())
 					startBlocker := func() {
 						t.Helper()
@@ -615,10 +615,10 @@ func TestSchedulerDelayedDeadlineKeepsFirstCutoffThroughShutdown(t *testing.T) {
 	config, dir := t.TempDir(), t.TempDir()
 	writeTaskTreeConfig(t, config, "http://127.0.0.1", schedulerChat(2, 3, 16, 32))
 	synctest.Test(t, func(t *testing.T) {
-		log, l := session.NewMemoryTreeLog(), newTestListener()
+		log, l := memorySQLite(t), newTestListener()
 		ending := make(chan context.Context, 1)
 		cutoffs := make(chan time.Time, 4)
-		hook := logHook{TreeLog: log, append: func(ctx context.Context, tree string, seq int64, kind string, raw json.RawMessage) (session.TreeEvent, error) {
+		hook := logHook{SQLiteStore: log, append: func(ctx context.Context, tree string, seq int64, kind string, raw json.RawMessage) (session.TreeEvent, error) {
 			if kind == runFinished {
 				ending <- ctx
 				<-ctx.Done()
@@ -629,7 +629,7 @@ func TestSchedulerDelayedDeadlineKeepsFirstCutoffThroughShutdown(t *testing.T) {
 				d, _ := ctx.Deadline()
 				cutoffs <- d
 			}
-			return log.AppendEvent(ctx, tree, seq, kind, raw)
+			return appendFixtureEvent(log, ctx, tree, seq, kind, raw)
 		}}
 		calls := make(chan driverCall, 1)
 		engineClose := make(chan time.Time, 1)
@@ -726,10 +726,10 @@ func TestSchedulerCloseKeepsActiveSubtreeCutoffAndLateCommit(t *testing.T) {
 	config, dir := t.TempDir(), t.TempDir()
 	writeTaskTreeConfig(t, config, "http://127.0.0.1", schedulerChat(1, 3, 16, 32))
 	synctest.Test(t, func(t *testing.T) {
-		log, listener := session.NewMemoryTreeLog(), newTestListener()
+		log, listener := memorySQLite(t), newTestListener()
 		writing, engineClose := make(chan context.Context, 1), make(chan time.Time, 1)
-		hook := logHook{TreeLog: log, append: func(ctx context.Context, tree string, seq int64, kind string, raw json.RawMessage) (session.TreeEvent, error) {
-			row, err := log.AppendEvent(ctx, tree, seq, kind, raw)
+		hook := logHook{SQLiteStore: log, append: func(ctx context.Context, tree string, seq int64, kind string, raw json.RawMessage) (session.TreeEvent, error) {
+			row, err := appendFixtureEvent(log, ctx, tree, seq, kind, raw)
 			var output outputRecord
 			if err == nil && kind == driverOutput && json.Unmarshal(raw, &output) == nil && output.Event.Type == "task_end" {
 				writing <- ctx
@@ -801,15 +801,15 @@ func TestSchedulerCloseKeepsActiveSubtreeCutoffAndLateCommit(t *testing.T) {
 	})
 }
 
-func TestSchedulerDeadlineReceiptReusesClockAndOldClientsKeepCommands(t *testing.T) {
+func TestSchedulerDeadlineReceiptReusesClockAndCoreKeepsCommands(t *testing.T) {
 	config, dir := t.TempDir(), t.TempDir()
 	writeTaskTreeConfig(t, config, "http://127.0.0.1", schedulerChat(1, 3, 16, 32))
 	synctest.Test(t, func(t *testing.T) {
-		log := session.NewMemoryTreeLog()
+		log := memorySQLite(t)
 		c, l, calls := startTaskTreeCore(t, config, log, session.NewMemory())
-		for _, minor := range []uint32{0, 1, 2} {
-			peer := versionedPeer(t, l, minor, "tree")
-			id := fmt.Sprintf("old-%d", minor)
+		{
+			peer := versionedPeer(t, l, localipc.GroupCore)
+			id := "core"
 			p := localipc.StartTurnParams{Workspace: dir, Input: id}
 			start := resultWire[localipc.StartTurnResult](t, callWire(t, peer, id, "start_turn", p), id)
 			call := <-calls
@@ -818,22 +818,22 @@ func TestSchedulerDeadlineReceiptReusesClockAndOldClientsKeepCommands(t *testing
 			call.finish <- nil
 			synctest.Wait()
 			if sub := subscribeWire(t, peer, "sub", start.TreeID, 3); sub.HeadSeq != 4 {
-				t.Fatalf("IPC 1.%d could not resume its event stream: %+v", minor, sub)
+				t.Fatalf("could not resume event stream: %+v", sub)
 			}
 			frame := readWire(t, peer).(localipc.Event)
 			if frame.Event.Type != runFinished {
-				t.Fatalf("IPC 1.%d read %+v, want terminal event", minor, frame)
+				t.Fatalf("read %+v, want terminal event", frame)
 			}
 			peer.Close()
 		}
-		first := versionedPeer(t, l, 3, localipc.TurnDeadline)
+		first := versionedPeer(t, l, localipc.GroupCore)
 		p := localipc.StartTurnParams{Workspace: dir, Input: "short", TimeoutMS: new(1000)}
 		deadline := time.Now().Add(time.Second)
 		start := resultWire[localipc.StartTurnResult](t, callWire(t, first, "same", "start_turn", p), "same")
 		run := <-calls
 		first.Close()
 		time.Sleep(500 * time.Millisecond)
-		next := versionedPeer(t, l, 3, localipc.TurnDeadline)
+		next := versionedPeer(t, l, localipc.GroupCore)
 		if receipt := resultWire[localipc.StartTurnResult](t, callWire(t, next, "same", "start_turn", p), "same"); receipt != start {
 			t.Fatalf("retry receipt = %+v, want %+v", receipt, start)
 		}
@@ -859,7 +859,7 @@ func TestScheduledReplayRejectsLateOutputAndDispatchAfterCancellation(t *testing
 	config, dir := t.TempDir(), t.TempDir()
 	writeTaskTreeConfig(t, config, "http://127.0.0.1", schedulerChat(1, 3, 16, 32))
 	synctest.Test(t, func(t *testing.T) {
-		log := session.NewMemoryTreeLog()
+		log := memorySQLite(t)
 		c, _, calls := startTaskTreeCore(t, config, log, session.NewMemory())
 		start, run, finish := startTaskTreeRun(t, c, calls, localipc.StartTurnParams{Workspace: dir})
 		defer finish()
@@ -903,9 +903,9 @@ func TestScheduledReplayRejectsLateOutputAndDispatchAfterCancellation(t *testing
 			{taskState, terminated[:len(terminated)-1], taskStateRecord{
 				RunID: start.RunID, TaskID: branch.node.TaskID, Seq: branch.node.Seq, State: running}},
 		} {
-			replay := session.NewMemoryTreeLog()
+			replay := memorySQLite(t)
 			for _, row := range invalid.prefix {
-				if _, err := replay.AppendEvent(t.Context(), start.TreeID, row.Seq-1, row.Type, row.Payload); err != nil {
+				if _, err := appendFixtureEvent(replay, t.Context(), start.TreeID, row.Seq-1, row.Type, row.Payload); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -913,7 +913,7 @@ func TestScheduledReplayRejectsLateOutputAndDispatchAfterCancellation(t *testing
 			cold, listener, _ := startTaskTreeCore(t, config, replay, session.NewMemory())
 			_, err := cold.Status(params)
 			requireCode(t, err, errStorage)
-			peer := versionedPeer(t, listener, 0, "tree")
+			peer := versionedPeer(t, listener, localipc.GroupCore)
 			if _, err := peer.Subscribe("damaged", start.TreeID, 0); err != nil {
 				t.Fatal(err)
 			}

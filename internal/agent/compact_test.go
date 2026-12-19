@@ -169,8 +169,8 @@ func TestTextCompactUsesResolvedOutputLimit(t *testing.T) {
 		first                      string
 	}{
 		{1024, 768, 768, "first question"},
-		{4500, 4096, 2048, strings.Repeat("old ", 400)},
-		{3072, 0, 2048, "first question"},
+		{6548, 8192, 4096, strings.Repeat("old ", 400)},
+		{5120, 0, 4096, "first question"},
 	} {
 		t.Run(fmt.Sprint(tc.configured), func(t *testing.T) {
 			var request providerapi.CompletionRequest
@@ -451,7 +451,7 @@ func TestCompactionDeadlineRejectsLateResult(t *testing.T) {
 				calls := 0
 				waitForDeadline := func(ctx context.Context) {
 					calls++
-					if deadline, ok := ctx.Deadline(); !ok || deadline.Sub(time.Now()) != 90*time.Second {
+					if deadline, ok := ctx.Deadline(); !ok || deadline.Sub(time.Now()) != 180*time.Second {
 						t.Fatalf("request deadline = %v, present = %t", deadline, ok)
 					}
 					<-ctx.Done()

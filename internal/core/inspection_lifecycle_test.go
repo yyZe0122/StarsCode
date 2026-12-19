@@ -12,7 +12,6 @@ import (
 
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
 	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
-	"github.com/yyZe0122/starscode/v2/internal/session"
 )
 
 func mustBeginInspection(t *testing.T, c *Core, ctx context.Context, id string, timeoutMS int) *inspection {
@@ -27,7 +26,7 @@ func mustBeginInspection(t *testing.T, c *Core, ctx context.Context, id string, 
 func TestInspectionAdmission(t *testing.T) {
 	dir := t.TempDir()
 	synctest.Test(t, func(t *testing.T) {
-		c := startTestCore(t, dir, newTestListener(), session.NewMemoryTreeLog(), memoryFactory)
+		c := startTestCore(t, dir, newTestListener(), memorySQLite(t), memoryFactory)
 		busy := func(id string) {
 			t.Helper()
 			start := time.Now()
@@ -48,7 +47,7 @@ func TestInspectionAdmission(t *testing.T) {
 		if c.active != 4 || c.idle != nil || c.slots != 0 || c.snapshot != nil {
 			t.Fatal("inspection activity changed scheduling or loaded a snapshot")
 		}
-		other := startTestCore(t, dir, newTestListener(), session.NewMemoryTreeLog(), memoryFactory)
+		other := startTestCore(t, dir, newTestListener(), memorySQLite(t), memoryFactory)
 		defer mustBeginInspection(t, other, t.Context(), "a", 0).end()
 	})
 }
@@ -69,12 +68,12 @@ func TestInspectionEphemeral(t *testing.T) {
 func TestInspectionDeadlinesAndShutdown(t *testing.T) {
 	dir := t.TempDir()
 	synctest.Test(t, func(t *testing.T) {
-		c := startTestCore(t, dir, newTestListener(), session.NewMemoryTreeLog(), memoryFactory)
-		for _, ms := range []int{-1, 10001} {
+		c := startTestCore(t, dir, newTestListener(), memorySQLite(t), memoryFactory)
+		for _, ms := range []int{-1, 30001} {
 			_, err := c.beginInspection(t.Context(), "work", ms)
 			requireCode(t, err, "protocol_error")
 		}
-		for ms, want := range map[int]time.Duration{1: time.Millisecond, 0: 5 * time.Second, 10000: 10 * time.Second} {
+		for ms, want := range map[int]time.Duration{1: time.Millisecond, 0: 10 * time.Second, 30000: 30 * time.Second} {
 			start := time.Now()
 			i := mustBeginInspection(t, c, t.Context(), "work", ms)
 			<-i.ctx.Done()
@@ -120,7 +119,7 @@ func TestInspectionIndependentOfTurnAndSave(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		d := &interactionDriver{calls: make(chan interactionInvocation, 1)}
 		c := startRegistryCore(t, dir, startOptions{
-			log: session.NewMemoryTreeLog(), factory: memoryFactory,
+			log: memorySQLite(t), factory: memoryFactory,
 			drivers: []driverAdapter{testAdapter("ledger", d)}, history: interactionHistory,
 		})
 		first, err := c.StartTurn(localipc.StartTurnParams{Workspace: native, Input: "seed"})
@@ -192,7 +191,7 @@ func TestInspectionSavedInputsAndFailures(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, providerconfig.EnvFilename), []byte(key+"=old"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	c := startTestCore(t, dir, newTestListener(), session.NewMemoryTreeLog(), memoryFactory)
+	c := startTestCore(t, dir, newTestListener(), memorySQLite(t), memoryFactory)
 	before := currentView(t, c).SavedRevision
 	i := mustBeginInspection(t, c, t.Context(), "work", 0)
 	defer i.end()

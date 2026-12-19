@@ -43,7 +43,7 @@ func TestClaudeModelFallbackLiveAndColdHistory(t *testing.T) {
 	hot := f.open(t, f.log)
 	caller := claudePeer(t, hot)
 	first := handoffStart(t, caller, "start", f.params("first", nil))
-	watch, _ := dialClaudePeer(t, hot, 7, "tree")
+	watch, _ := dialClaudePeer(t, hot, localipc.GroupCore)
 	subscribeWire(t, watch, "watch", first.TreeID, 0)
 	f.scriptNextProcess(t, "start-child", claudeAction{Init: "default"}, notice("local"), claudeText("child answer"), claudeResult("completed"))
 	requireClaudeReclaimed(t, finishClaudeCase(t, hot, caller, first, completed))
@@ -74,9 +74,9 @@ func TestClaudeModelFallbackLiveAndColdHistory(t *testing.T) {
 		t.Fatal(err)
 	}
 	cold := f.open(t, f.log)
-	caps := []string{localipc.RootHistory, localipc.TaskHistory, localipc.RootView}
-	old, _ := dialClaudePeer(t, cold, 7, caps...)
-	current, _ := dialClaudePeer(t, cold, 7, append(caps, localipc.ModelFallbackNotice)...)
+	caps := []string{localipc.GroupCore}
+	old, _ := dialClaudePeer(t, cold, caps...)
+	current, _ := dialClaudePeer(t, cold, append(caps, localipc.GroupCore)...)
 	view := localipc.RootViewParams{Workspace: f.work, TreeID: first.TreeID}
 	one := rootViewWire(t, current, view)
 	if one.RootReply.Text != "answer" || one.Selection.Model != claudeModel || len(f.events(t, "session")) != 2 {
@@ -144,11 +144,7 @@ func TestClaudeModelFallbackLiveAndColdHistory(t *testing.T) {
 				childNotices = append(childNotices, r)
 			}
 		}
-		if client == old {
-			if len(rootNotices)+len(childNotices) != 0 {
-				t.Fatal("history exposed notices without the capability")
-			}
-		} else if len(rootNotices) != 2 || rootNotices[0].Seq != live[0].Seq || rootNotices[0].Text != "session" ||
+		if len(rootNotices) != 2 || rootNotices[0].Seq != live[0].Seq || rootNotices[0].Text != "session" ||
 			rootNotices[1].RunID != second.RunID || rootNotices[1].Text != "local" ||
 			len(childNotices) != 1 || childNotices[0].Seq != live[1].Seq || childNotices[0].Text != "local" {
 			t.Fatalf("history notices differ: %+v / %+v", rootNotices, childNotices)

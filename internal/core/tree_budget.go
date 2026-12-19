@@ -60,6 +60,15 @@ func (b budgetRecord) available(at time.Time) bool {
 		(b.Deadline.IsZero() || b.Deadline.After(at))
 }
 
+// Official processes cannot enforce Native iteration counts. Preserve the
+// sampled ancestor budget for replay and pass through time limits only.
+func (b budgetRecord) forDriver(id string) budgetRecord {
+	if publishedV2DriverRules[id].official {
+		b.Steps, b.LimitedSteps = 0, false
+	}
+	return b
+}
+
 func (b budgetRecord) within(ceiling budgetRecord) bool {
 	return b.Duration <= ceiling.Duration &&
 		(!ceiling.LimitedSteps || (b.LimitedSteps && b.Steps <= ceiling.Steps)) &&

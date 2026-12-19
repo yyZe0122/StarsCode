@@ -46,6 +46,16 @@ func profileModel(snapshot *providerconfig.Snapshot, p agentprofile.ProfileV1, p
 	return snapshot.Main
 }
 
+// A manual model replaces the template's candidate list, never its policy.
+func explicitProfileSelection(snapshot *providerconfig.Snapshot, p agentprofile.ProfileV1, ref string) (driver.Selection, error) {
+	id, err := snapshot.ModelDriver(ref)
+	if err != nil {
+		return driver.Selection{}, err
+	}
+	provider, _, _ := driver.SplitModelRef(ref)
+	return driver.Selection{Driver: id, Provider: provider, Model: ref, Role: p.Role, RequestedMode: p.Mode}, nil
+}
+
 func supportsNativeEffort(protocol string) bool {
 	return protocol == providerconfig.ProtocolOpenAIChat || protocol == providerconfig.ProtocolOpenAIResponses
 }
@@ -250,9 +260,6 @@ func (c *Core) resolveCandidate(snapshot *providerconfig.Snapshot, workspace str
 		instance, err := snapshot.OfficialInstance(id, provider)
 		if err != nil {
 			return key, err
-		}
-		if instance.ACPProfile() == providerconfig.LocalCommandACPProfile {
-			return key, driver.PermissionUnsupported
 		}
 		step.Effort = cmp.Or(step.Effort, instance.ModelEffort(model))
 		if ordered {

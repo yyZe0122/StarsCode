@@ -34,7 +34,12 @@ var (
 	errExit             = errors.New("Antigravity CLI failed; check the official login, model and permissions")
 )
 
+type Binding struct {
+	ModelID, Scope, ConversationID string
+}
+
 type Driver struct {
+	modelID      string
 	instance     providerconfig.OfficialInstance
 	configDir    string
 	ephemeral    bool
@@ -43,8 +48,8 @@ type Driver struct {
 	withhold     func(string) bool
 }
 
-func NewDriver(instance providerconfig.OfficialInstance, configDir string, ephemeral bool, scope, conversation string, withhold func(string) bool) Driver {
-	return Driver{instance: instance, configDir: configDir, ephemeral: ephemeral, scope: scope, conversation: conversation, withhold: withhold}
+func NewDriver(instance providerconfig.OfficialInstance, configDir string, ephemeral bool, binding Binding, withhold func(string) bool) Driver {
+	return Driver{instance: instance, configDir: configDir, ephemeral: ephemeral, modelID: binding.ModelID, scope: binding.Scope, conversation: binding.ConversationID, withhold: withhold}
 }
 
 func (Driver) Describe() driver.Capabilities {
@@ -55,6 +60,12 @@ func CheckSelection(s driver.Selection) error {
 	if s.Driver != ID {
 		return driver.BindingMismatch
 	}
+	if err := s.CheckOfficialTier(); err != nil {
+		return err
+	}
+	if s.PermissionRules.Restricted {
+		return driver.OfficialPermissionUnavailable
+	}
 	if s.Mode != driver.Agent || s.RequestedMode != driver.Agent || s.Role == driver.RoleExplore {
 		return driver.StrictPlanUnsupported
 	}
@@ -62,6 +73,13 @@ func CheckSelection(s driver.Selection) error {
 		return driver.PermissionUnsupported
 	}
 	return nil
+}
+
+func permissionArgs(args []string, spec driver.TurnSpec, instanceFull bool) ([]string, string) {
+	if spec.FullAccess(instanceFull) {
+		return append(args, "--dangerously-skip-permissions"), "always-proceed"
+	}
+	return args, "request-review"
 }
 
 func ValidModelID(model string) bool {
@@ -86,24 +104,18 @@ func (d Driver) Resume(ctx context.Context, ref string, spec driver.TurnSpec) (d
 }
 
 func (d Driver) bind(ctx context.Context, ref string, spec driver.TurnSpec) (_ driver.Handle, err error) {
-	if spec.ResumeHandoff != nil {
-		return nil, driver.HandoffResumeUnverified
-	}
 	if spec.EffectiveEffort("") != "" {
 		return nil, driver.InvalidSelection
 	}
 	if err := CheckSelection(spec.Selection); err != nil {
 		return nil, err
 	}
-	if spec.HostTools != (driver.HostTools{}) || spec.WorkflowStar {
+	if spec.Child || spec.WorkflowPlanet || spec.WorkflowStar || spec.HostTools != (driver.HostTools{}) {
 		return nil, driver.PermissionUnsupported
-	}
-	if spec.Rules.Text != "" {
-		return nil, driver.RulesError
 	}
 	provider, model, ok := driver.SplitModelRef(spec.Selection.Model)
 	if !ok || d.instance.Driver() != ID || d.instance.AuthMode() != "local" || provider != d.instance.ID() ||
-		provider != spec.Selection.Provider || model != spec.ModelID || !ValidModelID(model) {
+		provider != spec.Selection.Provider || model != d.modelID || !ValidModelID(model) {
 		return nil, driver.BindingMismatch
 	}
 	launch, err := agentenv.PrepareContext(ctx, d.instance, d.configDir, spec.Workspace, d.ephemeral)
@@ -118,11 +130,7 @@ func (d Driver) bind(ctx context.Context, ref string, spec driver.TurnSpec) (_ d
 		return nil, err
 	}
 	args := []string{"--input-format", "stream-json", "--output-format", "stream-json", "--disable-slash-commands", "--model", model}
-	mode := "request-review"
-	if d.instance.PermissionMode() == "full" {
-		args = append(args, "--dangerously-skip-permissions")
-		mode = "always-proceed"
-	}
+	args, mode := permissionArgs(args, spec, d.instance.PermissionMode() == "full")
 	if d.conversation != "" {
 		args = append(args, "--conversation", d.conversation)
 	}
@@ -133,10 +141,11 @@ func (d Driver) bind(ctx context.Context, ref string, spec driver.TurnSpec) (_ d
 		return nil, providerapi.WithFailure(errors.New("could not start managed Antigravity CLI"), providerapi.OfficialFailure(ID, "process_start"))
 	}
 	go io.Copy(io.Discard, p.Stderr)
-	return &Handle{use: launch.Use, ref: ref, model: model, workspace: launch.Dir, resume: d.conversation, permissionMode: mode, process: p, withhold: d.withhold}, nil
+	return &Handle{rules: spec.Rules, use: launch.Use, ref: ref, model: model, workspace: launch.Dir, resume: d.conversation, permissionMode: mode, process: p, withhold: d.withhold}, nil
 }
 
 type Handle struct {
+	rules                         driver.RuleBundle
 	use                           agentenv.InstallationUse
 	ref, model, workspace, resume string
 	permissionMode                string
@@ -164,9 +173,17 @@ func (h *Handle) RunTurn(ctx context.Context, input string, opts driver.TurnOpti
 	if opts.Handoff != nil && (h.resume != "" || opts.HandoffApplied == nil || opts.Handoff.Bytes() == 0) {
 		return "", driver.InvalidHandoff
 	}
-	line, err := encodeUser(input, opts.Handoff)
+	line, err := encodeUser(h.rules.WithInput(input), opts.Handoff)
 	if err != nil || !h.ran.CompareAndSwap(false, true) {
 		return "", errInput
+	}
+	if h.rules.Text != "" {
+		if opts.RulesApplied == nil {
+			return "", driver.RulesError
+		}
+		if err := opts.RulesApplied(h.rules.SHA256()); err != nil {
+			return "", err
+		}
 	}
 	// A handoff needs a confirmed conversation and a committed receipt before
 	// the host accepts any output. Publish its answer only after that receipt.

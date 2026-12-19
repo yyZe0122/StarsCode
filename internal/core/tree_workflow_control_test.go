@@ -15,7 +15,7 @@ import (
 )
 
 func TestTreeWorkflowControlReplay(t *testing.T) {
-	id, log, listener := session.NewID(), session.NewMemoryTreeLog(), newTestListener()
+	id, log, listener := session.NewID(), memorySQLite(t), newTestListener()
 	hot := startTestCore(t, t.TempDir(), listener, log, noACPBackend(t))
 	tree := hot.tree(id)
 	defer hot.releaseTree(tree)
@@ -129,15 +129,14 @@ func TestTreeWorkflowControlReplay(t *testing.T) {
 	if err := commit(restarted, rootRenamed, renameRecord{Title: "stopped"}); err != nil {
 		t.Fatal(err)
 	}
-	index := indexedSession{TreeSummary: session.TreeSummary{TreeID: id}, headSeq: s.view.Seq}
-	if title, err := restarted.renamedTitle(t.Context(), index); err != nil || title != "stopped" {
-		t.Fatalf("rename after termination: %q, %v", title, err)
+	if row, err := log.GetTree(t.Context(), id); err != nil || row.Title != "stopped" || row.HeadSeq != s.view.Seq {
+		t.Fatalf("rename: %+v %v", row, err)
 	}
 	requireStatus(t, hot, run, failed)
 	if !s.workflow.Terminated || !reflect.DeepEqual(hot.trees[id].state.workflow, s.workflow) || restarted.snapshot != nil {
 		t.Fatal("incremental replay disagreed with cold settlement")
 	}
-	peer := versionedPeer(t, listener, 6, "tree")
+	peer := versionedPeer(t, listener, localipc.GroupCore)
 	subscribeWire(t, peer, "events", id, 0)
 	for _, row := range readTree(t, log, id) {
 		got := readWire(t, peer).(localipc.Event).Event

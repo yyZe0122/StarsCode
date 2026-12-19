@@ -5,11 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"hash/crc32"
+
 	"io"
 	"net"
-	"os"
-	"path/filepath"
+
 	"slices"
 	"strings"
 	"testing"
@@ -20,59 +19,31 @@ import (
 	"github.com/yyZe0122/starscode/v2/internal/session"
 )
 
-const historyFixtureTime = "2026-01-01T00:00:00.123456789Z"
-
-var historyFixtureCRC = crc32.MakeTable(crc32.Castagnoli)
-
-func historyFixtureEnvelope(field string, raw []byte) []byte {
-	return fmt.Appendf(nil, "{\"v\":2,\"crc\":\"%08x\",\"%s\":%s}\n", crc32.Checksum(raw, historyFixtureCRC), field, raw)
-}
-
-func historyFixtureLine(t *testing.T, seq int64, typ string, value any) []byte {
-	t.Helper()
-	payload, err := json.Marshal(value)
-	if err != nil {
-		t.Fatal(err)
-	}
-	raw, err := json.Marshal(session.TreeEvent{Seq: seq, At: historyFixtureTime, Type: typ, Payload: payload})
-	if err != nil {
-		t.Fatal(err)
-	}
-	return historyFixtureEnvelope("event", raw)
-}
-
 func seedHistoryFrameFixture(t *testing.T, config, id string, start startRecord) []localipc.RootHistoryRecord {
 	t.Helper()
-	var body bytes.Buffer
-	body.Write(historyFixtureLine(t, 1, runStarted, start))
+	db := historyDiskLog(t, config)
+	appendSelectionTestRow(t, db, id, 0, runStarted, start)
 	const maxLine = 256 * 1024
-	want := []localipc.RootHistoryRecord{{Seq: 1, At: historyFixtureTime, Type: runStarted, RunID: start.RunID}}
+	want := []localipc.RootHistoryRecord{{Seq: 1, Type: runStarted, RunID: start.RunID}}
 	for seq := int64(2); seq <= 10; seq++ {
 		e := driver.Event{Type: "delta", Text: fmt.Sprintf("记录 %d\n", seq) + strings.Repeat("中文<>&\"\\\x01\t", 5000)}
 		if seq%2 == 0 {
 			e.Type, e.Tool = "tool_end", "read"
 		}
 		row := outputRecord{RunID: start.RunID, Event: e}
-		base := historyFixtureLine(t, seq, driverOutput, row)
+		base, _ := json.Marshal(row)
 		row.Event.Text += strings.Repeat("x", maxLine-len(base))
-		line := historyFixtureLine(t, seq, driverOutput, row)
+		line, _ := json.Marshal(row)
 		if len(line) != maxLine {
 			t.Fatalf("fixture row %d has %d bytes, want %d", seq, len(line), maxLine)
 		}
-		body.Write(line)
-		want = append(want, localipc.RootHistoryRecord{Seq: seq, At: historyFixtureTime, RunID: start.RunID, Type: e.Type, Text: row.Event.Text, Tool: e.Tool})
+		appendSelectionTestRow(t, db, id, seq-1, driverOutput, row)
+		want = append(want, localipc.RootHistoryRecord{Seq: seq, RunID: start.RunID, Type: e.Type, Text: row.Event.Text, Tool: e.Tool})
 	}
-	body.Write(historyFixtureLine(t, 11, runFinished, finishRecord{RunID: start.RunID, State: completed}))
-	want = append(want, localipc.RootHistoryRecord{Seq: 11, At: historyFixtureTime, Type: runFinished, RunID: start.RunID, State: completed})
-	treeDir := filepath.Join(config, "platform", "v2", "trees", id)
-	if err := os.MkdirAll(treeDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	marker := historyFixtureEnvelope("head", fmt.Appendf(nil, `{"seq":11,"end":%d}`, body.Len()))
-	for name, data := range map[string][]byte{"events.jsonl": body.Bytes(), "commit.json": marker, "io.lock": nil} {
-		if err := os.WriteFile(filepath.Join(treeDir, name), data, 0o600); err != nil {
-			t.Fatal(err)
-		}
+	appendSelectionTestRow(t, db, id, 10, runFinished, finishRecord{RunID: start.RunID, State: completed})
+	want = append(want, localipc.RootHistoryRecord{Seq: 11, Type: runFinished, RunID: start.RunID, State: completed})
+	for i, row := range readTree(t, db, id) {
+		want[i].At = row.At
 	}
 	return want
 }
@@ -86,7 +57,7 @@ func TestRootHistoryFitsRealFramesAndKeepsTheFirstExcludedRow(t *testing.T) {
 	conn, peer := net.Pipe()
 	t.Cleanup(func() { _ = peer.Close() })
 	listener.incoming <- conn
-	if err := localipc.WriteFrame(peer, localipc.Hello{Major: 1, Minor: 7, Capabilities: []string{localipc.RootHistory}}); err != nil {
+	if err := localipc.WriteFrame(peer, localipc.Hello{Major: localipc.ProtocolMajor, Minor: localipc.ProtocolMinor, Capabilities: []string{localipc.GroupCore}}); err != nil {
 		t.Fatal(err)
 	}
 	frame, err := localipc.ReadFrame(peer)

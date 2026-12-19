@@ -14,7 +14,7 @@ import (
 // reply projection. The value array also isolates tentative replay copies.
 type handoffHistory struct {
 	first        inputRecord
-	recent       [16]handoffTurn // newest first
+	recent       [32]handoffTurn // newest first
 	count        int
 	image, video bool
 }

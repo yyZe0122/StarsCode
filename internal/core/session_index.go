@@ -6,13 +6,17 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
+	"strings"
 	"time"
 
-	"github.com/yyZe0122/starscode/v2/internal/driver"
+	"encoding/json"
+	"github.com/yyZe0122/starscode/v2/internal/localipc"
 	"github.com/yyZe0122/starscode/v2/internal/session"
 )
 
 type indexedWorkspace struct {
+	project   localipc.WorkspaceProject
 	path      string
 	treeCount int
 	updatedAt time.Time
@@ -20,14 +24,36 @@ type indexedWorkspace struct {
 
 type indexedSession struct {
 	session.TreeSummary
-	headSeq   int64
-	input     *inputRecord
-	workspace sessionWorkspace
+	headSeq       int64
+	title, pinned string
+	index         treeIndex
+	input         *inputRecord
+	readScope     historyWorkspace
 }
 
 // The key is derived from the verified directory identity, never its spelling.
 func workspaceKey(id string) string {
 	return fmt.Sprintf("%x", sha256.Sum256([]byte(id)))
+}
+
+func worktreeProject(m session.RootWorktree) localipc.WorkspaceProject {
+	return localipc.WorkspaceProject{ProjectRoot: m.ProjectRoot, ProjectID: m.ProjectKey, Branch: m.Branch, WorktreeID: m.ID,
+		WorktreeState: m.Status, BaseRef: m.BaseRef, BaseOID: m.BaseOID}
+}
+
+// HEAD is only a display hint. Do not execute Git, follow a redirected
+// .git, or traverse into another repository during a session index read.
+func mainProject(path, key string) localipc.WorkspaceProject {
+	p := localipc.WorkspaceProject{ProjectRoot: path, ProjectID: key}
+	dir := filepath.Join(path, ".git")
+	if info, err := os.Lstat(dir); err == nil && info.IsDir() && !diffRedirected(info) {
+		if head, err := readGitFile(filepath.Join(dir, "HEAD")); err == nil {
+			if branch, ok := strings.CutPrefix(head, "ref: refs/heads/"); ok && localipc.ValidGitBranch(branch) {
+				p.Branch = branch
+			}
+		}
+	}
+	return p
 }
 
 func (c *Core) indexWorkspaces(ctx context.Context) (map[string]indexedWorkspace, bool, error) {
@@ -37,9 +63,17 @@ func (c *Core) indexWorkspaces(ctx context.Context) (map[string]indexedWorkspace
 	defer c.endActivity()
 
 	groups := make(map[string]indexedWorkspace)
-	partial, err := c.scanSessionIndex(ctx, func(path string, _ os.FileInfo, id string, tree indexedSession) {
-		key := workspaceKey(id)
+	partial, err := c.scanIndexedRoots(ctx, func(tree indexedSession) {
+		w := tree.readScope
+		path, key := w.path, workspaceKey(w.id)
+		// A removed directory's inode can be reused by a future checkout.
+		if w.worktree.Status == session.RootWorktreeCleaned {
+			key = workspaceKey("cleaned:" + w.worktree.ID)
+		}
 		group := groups[key]
+		if w.worktree.ID != "" {
+			group.project = worktreeProject(w.worktree)
+		}
 		if group.treeCount == 0 || path < group.path {
 			group.path = path
 		}
@@ -52,81 +86,105 @@ func (c *Core) indexWorkspaces(ctx context.Context) (map[string]indexedWorkspace
 	if err != nil {
 		return nil, false, err
 	}
+	if partial && len(groups) == 0 {
+		return nil, false, errStorage
+	}
 	return groups, partial, nil
 }
 
-func (c *Core) indexSessions(ctx context.Context, workspace string) ([]indexedSession, bool, error) {
-	if !c.beginActivity() {
-		return nil, false, errClosing
+func (c *Core) readIndex(row session.TreeRow) (treeIndex, error) {
+	var x treeIndex
+	if !idPattern.MatchString(row.TreeID) || row.WorkspaceKey != workspaceKey(row.WorkspaceID) || json.Unmarshal(row.Summary, &x) != nil || !idPattern.MatchString(x.FirstRun) || x.FirstDriver != "" && !c.history[x.FirstDriver].validReference(x.FirstRef) {
+		return treeIndex{}, session.ErrTreeCorrupt
 	}
-	defer c.endActivity()
+	if ref := x.Input; ref != nil && (!ref.Valid() || ref.TreeID != row.TreeID || ref.RunID != x.FirstRun || ref.TaskID != row.TreeID || ref.AdmissionSeq != 1) {
+		return treeIndex{}, session.ErrTreeCorrupt
+	}
+	return x, nil
+}
 
-	_, info, id, err := resolveWorkspace(workspace)
+func (c *Core) indexedTree(row session.TreeRow) (indexedSession, error) {
+	var tree indexedSession
+	w, err := c.historyWorkspace(row.Workspace)
+	if err != nil {
+		return tree, os.ErrNotExist
+	}
+	if row.WorkspaceID != w.id {
+		return tree, os.ErrNotExist
+	}
+	tree.index, err = c.readIndex(row)
+	if err != nil {
+		return tree, err
+	}
+	tree.TreeID, tree.headSeq, tree.readScope = row.TreeID, row.HeadSeq, w
+	tree.UpdatedAt, err = time.Parse(time.RFC3339Nano, row.UpdatedAt)
+	if row.ArchivedAt != "" {
+		tree.LastType = rootArchived
+	}
+	tree.title, tree.pinned = row.Title, row.PinnedAt
+	if ref := tree.index.Input; ref != nil {
+		tree.input = &inputRecord{Kind: inputUser, State: inputRecorded, Ref: ref}
+	}
+	return tree, err
+}
+
+func (c *Core) sessionPage(ctx context.Context, p localipc.ListSessionsParams, limit int) ([]indexedSession, bool, error) {
+	w, err := c.historyWorkspace(p.Workspace)
 	if err != nil {
 		return nil, false, commandError(errInvalidWorkspace, err)
 	}
-	trees := make([]indexedSession, 0)
-	partial, err := c.scanSessionIndex(ctx, func(_ string, actual os.FileInfo, actualID string, tree indexedSession) {
-		if id == actualID && os.SameFile(info, actual) {
-			tree.workspace = sessionWorkspace{info, id}
-			trees = append(trees, tree)
+	var trees []indexedSession
+	partial := false
+	after := p.AfterID
+	for len(trees) < limit {
+		n := limit - len(trees)
+		page, err := c.log.Database().ListTrees(ctx, workspaceKey(w.id), p.Archived, after, n)
+		if err != nil {
+			return nil, false, c.indexPageError(ctx, err)
 		}
-	})
-	if err != nil {
-		return nil, false, err
+		for _, row := range page {
+			after = row.TreeID
+			tree, err := c.indexedTree(row)
+			if err != nil {
+				partial = partial || !errors.Is(err, os.ErrNotExist)
+				continue
+			}
+			if tree.readScope.worktree.ID == w.worktree.ID && w.matches(row.Workspace, row.WorkspaceID) {
+				trees = append(trees, tree)
+			}
+		}
+		if len(page) < n {
+			break
+		}
+	}
+	if partial && len(trees) == 0 {
+		return nil, false, errStorage
 	}
 	return trees, partial, nil
 }
 
-// Both queries classify corruption against the full set of verified roots.
-// Keep only the current root's identity and input description between the
-// two callbacks. Neither the first payload nor any private text is collected.
-func (c *Core) scanSessionIndex(ctx context.Context, visit func(string, os.FileInfo, string, indexedSession)) (bool, error) {
-	ctx, cancel := context.WithCancelCause(ctx)
-	defer cancel(nil)
-	stop := context.AfterFunc(c.life, func() { cancel(errClosing) })
-	defer stop()
-
-	var path, id string
-	var info os.FileInfo
-	var input *inputRecord
-	partial, err := c.log.ScanTreeHeads(ctx, func(treeID string, first session.TreeEvent) (bool, error) {
-		if first.Type != runStarted {
-			return false, nil
-		}
-		start, err := decodeFirstRoot(first, c.history)
+func (c *Core) scanIndexedRoots(ctx context.Context, visit func(indexedSession)) (bool, error) {
+	after := ""
+	partial := false
+	for {
+		page, err := c.log.Database().ListAllTrees(ctx, after, 128)
 		if err != nil {
-			return false, err
+			return false, c.indexPageError(ctx, err)
 		}
-		if start.Selection.Driver == driver.NativeID && start.Selection.BackendRef != treeID {
-			return false, errors.New("invalid initial native root binding")
-		}
-		if err := start.checkRootInput(treeID, first.Seq); err != nil {
-			return false, err
-		}
-		path, info, id, err = resolveWorkspace(start.Workspace)
-		if errors.Is(err, os.ErrNotExist) {
-			return false, nil
-		}
-		if err != nil {
-			if current, statErr := os.Stat(start.Workspace); statErr == nil && !current.IsDir() {
-				return false, nil
+		for _, row := range page {
+			if err := c.indexPageError(ctx, nil); err != nil {
+				return false, err
 			}
-			return false, err
+			after = row.TreeID
+			tree, err := c.indexedTree(row)
+			if err != nil {
+				partial = partial || !errors.Is(err, os.ErrNotExist)
+				continue
+			}
+			visit(tree)
 		}
-		input = start.Input
-		return start.WorkspaceID == id, nil
-	}, func(summary session.TreeSummary, headSeq int64) {
-		visit(path, info, id, indexedSession{TreeSummary: summary, headSeq: headSeq, input: input})
-	})
-	if c.life.Err() != nil {
-		return false, errClosing
+		if len(page) < 128 {
+			return partial, nil
+		}
 	}
-	if cause := context.Cause(ctx); cause != nil {
-		return false, cause
-	}
-	if err != nil {
-		return false, commandError(errStorage, err)
-	}
-	return partial, nil
 }

@@ -29,7 +29,7 @@ func TestWorkflowPlanetAdmissionRetryAndReview(t *testing.T) {
 	}
 	w.TerminalIDs = []string{"review"}
 	w.Limits = workflow.Limits{DefaultNodeRetries: 1, MaxTotalAttempts: 5, MaxReworksPerEdge: 1}
-	log := session.NewMemoryTreeLog()
+	log := memorySQLite(t)
 	c, _, calls := startTaskTreeCore(t, config, log, session.NewMemory())
 	got, err := c.WorkflowSave(t.Context(), save)
 	if err != nil {
@@ -74,14 +74,18 @@ func TestWorkflowPlanetAdmissionRetryAndReview(t *testing.T) {
 		opts.Emit(driver.Event{Type: "delta", Text: "PRIVATE stream"})
 		switch len(executed) {
 		case 1:
-			return "PRIVATE approved", nil
+			if !strings.Contains(prompt, `{"outputs":[`+artifactDoc+`"text":"..."}]}`) {
+				t.Error("missing output example")
+			}
+			return `{"outputs":[],"extra":"PRIVATE"}`, nil
 		case 3:
-			if !strings.Contains(prompt, "PRIVATE draft") || !strings.Contains(prompt, `"review_required":true`) {
+			if !strings.Contains(prompt, "PRIVATE draft") || !strings.Contains(prompt, `"review_required":true`) ||
+				!strings.Contains(prompt, `{"outputs":[],"review":"changes_requested"}`) {
 				return "", errors.New("missing pinned input or review requirement")
 			}
 			return `{"outputs":[],"review":"changes_requested"}`, nil
 		default:
-			return `{"outputs":[` + artifactDoc + `"text":"PRIVATE draft"}]}`, nil
+			return "PRIVATE draft", nil
 		}
 	}
 	step := func(id, task string, wantError bool) {
@@ -134,12 +138,12 @@ func TestWorkflowPlanetAdmissionRetryAndReview(t *testing.T) {
 }
 
 type cancelPlanetLog struct {
-	*session.TreeLog
+	*session.SQLiteStore
 	cancel func() error
 }
 
 func (l *cancelPlanetLog) WriteTreeArtifact(ctx context.Context, ref session.TreeArtifactRef, text string) error {
-	if err := l.TreeLog.WriteTreeArtifact(ctx, ref, text); err != nil {
+	if err := l.SQLiteStore.WriteTreeArtifact(ctx, ref, text); err != nil {
 		return err
 	}
 	return l.cancel()
@@ -151,7 +155,7 @@ func TestWorkflowPlanetCancelBeforePublication(t *testing.T) {
 	save := workflowForCore(t, config, treeProfileTemplate(workflow.Star, ""), treeProfileTemplate(workflow.Planet, ""))
 	save.Workflow.Limits.MaxTotalAttempts = 2
 	save.Workflow.Nodes[2].Outputs = []workflow.Port{{PortID: "doc", TypeID: "draft", Modality: "text"}}
-	log := &cancelPlanetLog{TreeLog: session.NewMemoryTreeLog()}
+	log := &cancelPlanetLog{SQLiteStore: memorySQLite(t)}
 	c, _, calls := startTaskTreeCore(t, config, log, session.NewMemory())
 	got, err := c.WorkflowSave(t.Context(), save)
 	if err != nil {

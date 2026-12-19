@@ -30,7 +30,7 @@ func (c *Core) beginInspection(ctx context.Context, providerID string, timeoutMS
 
 // Discovery shares the product's setup slot and, when saved, its provider slot.
 func (c *Core) beginScopedInspection(ctx context.Context, slot, providerID string, timeoutMS int) (*inspection, error) {
-	return c.beginBoundedInspection(ctx, slot, providerID, timeoutMS, 5000, 10000)
+	return c.beginBoundedInspection(ctx, slot, providerID, timeoutMS, localipc.DefaultInspectionTimeoutMS, localipc.MaxInspectionTimeoutMS)
 }
 
 func (c *Core) beginBoundedInspection(ctx context.Context, slot, providerID string, timeoutMS, defaultMS, limitMS int) (*inspection, error) {

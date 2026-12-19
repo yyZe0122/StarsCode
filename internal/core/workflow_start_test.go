@@ -68,7 +68,7 @@ func TestWorkflowStartFrozenSuccessor(t *testing.T) {
 	}
 	q := localipc.WorkflowStartParams{Workspace: dir, Input: "first instruction", PromptLanguage: "zh",
 		Ref: workflow.Ref{Scope: save.Scope, WorkflowID: save.WorkflowID, Revision: got.WorkflowWrite.Revision}}
-	peer := versionedPeer(t, listener, 7, localipc.WorkflowsRun)
+	peer := versionedPeer(t, listener, localipc.GroupWorkflows)
 	start := func() localipc.StartTurnResult {
 		return resultWire[localipc.StartTurnResult](t, callWire(t, peer, "start", localipc.WorkflowStart, q), "start")
 	}

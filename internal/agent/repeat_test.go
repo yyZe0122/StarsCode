@@ -18,6 +18,23 @@ import (
 	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
+func TestReadOnlyBatchExemptsOnlySuccessfulReads(t *testing.T) {
+	calls := []providerapi.ToolCall{{Name: "read"}, {Name: "grep"}, {Name: "glob"}, {Name: "list_models"}}
+	results := make([]tools.Result, len(calls))
+	if !readOnlyBatch(calls, results) {
+		t.Fatal("read-only batch counted toward repeat limit")
+	}
+	results[1].Failed = true
+	if readOnlyBatch(calls, results) {
+		t.Fatal("repeated failed search exempted")
+	}
+	results[1].Failed = false
+	calls[1].Name = "write"
+	if readOnlyBatch(calls, results) {
+		t.Fatal("mixed batch exempted")
+	}
+}
+
 func TestRepeatWindowUsesOnlyTheTail(t *testing.T) {
 	for _, test := range []struct {
 		batches      string
@@ -88,10 +105,10 @@ func TestRunChecksDoomLoopAfterSavingBatchAndDrainingSteering(t *testing.T) {
 		limit                    int
 		closeInbox, stop         bool
 	}{
-		{name: "AA", batches: "AA"},
-		{name: "AAA", batches: "AAA", stop: true},
-		{name: "ABABA", batches: "ABABA"},
-		{name: "ABABAB", batches: "ABABAB", stop: true},
+		{name: "AAAA", batches: "AAAA"},
+		{name: "AAAAA", batches: "AAAAA", stop: true},
+		{name: "ABABABABA", batches: "ABABABABA"},
+		{name: "ABABABABAB", batches: "ABABABABAB", stop: true},
 		{name: "limit 2 last single allowed", limit: 2, batches: "A"},
 		{name: "limit 2 first single blocked", limit: 2, batches: "AA", stop: true},
 		{name: "limit 2 last alternating allowed", limit: 2, batches: "ABA"},
@@ -101,13 +118,13 @@ func TestRunChecksDoomLoopAfterSavingBatchAndDrainingSteering(t *testing.T) {
 		{name: "limit 8 last alternating allowed", limit: 8, batches: strings.Repeat("AB", 7) + "A"},
 		{name: "limit 8 first alternating blocked", limit: 8, batches: strings.Repeat("AB", 8), stop: true},
 		{
-			name: "steering expands and resets", batches: "AAA",
+			name: "steering expands and resets", batches: "AAAAA",
 			steering: []string{"/empty", "/recheck now", "/blank"}, wantSteer: " \nrecheck now\n",
 		},
-		{name: "empty steering keeps window", batches: "AAA", steering: []string{" "}, stop: true},
-		{name: "empty template expansion keeps window", batches: "AAA", steering: []string{"/empty"}, stop: true},
-		{name: "blank template expansion keeps window", batches: "AAA", steering: []string{"/blank"}, stop: true},
-		{name: "closed inbox keeps window", batches: "AAA", closeInbox: true, stop: true},
+		{name: "empty steering keeps window", batches: "AAAAA", steering: []string{" "}, stop: true},
+		{name: "empty template expansion keeps window", batches: "AAAAA", steering: []string{"/empty"}, stop: true},
+		{name: "blank template expansion keeps window", batches: "AAAAA", steering: []string{"/blank"}, stop: true},
+		{name: "closed inbox keeps window", batches: "AAAAA", closeInbox: true, stop: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			requests := 0
@@ -155,7 +172,7 @@ func TestRunChecksDoomLoopAfterSavingBatchAndDrainingSteering(t *testing.T) {
 			if test.stop {
 				limit := test.limit
 				if limit == 0 {
-					limit = 3
+					limit = 5
 				}
 				if err == nil || !strings.Contains(err.Error(), fmt.Sprintf("repeat_limit=%d", limit)) || requests != len(test.batches) || len(records) != lastTool+1 {
 					t.Fatalf("Run = %q, %v; requests = %d, records = %d", text, err, requests, len(records))
@@ -322,8 +339,9 @@ func TestRunTreatsShellOutcomeChangesAsProgress(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	head, tail := strings.Repeat("a", 25000), strings.Repeat("z", 25000)
-	visible := head[:24000] + "\n...[middle output omitted]...\n" + tail[:24000]
+	const part = 64 << 10
+	head, tail := strings.Repeat("a", part), strings.Repeat("z", part)
+	visible := head + "\n...[middle output omitted]...\n" + tail
 	type outcome struct {
 		middle   string
 		exitCode int
@@ -357,8 +375,9 @@ func TestRunTreatsShellOutcomeChangesAsProgress(t *testing.T) {
 			engine, s := newMemoryTestEngine(t, runBinding(p))
 			engine.Config.MaxIterations = 0
 			engine.Config.RepeatLimit = 2
+			engine.ephemeral = true
 			workspace = s.Workspace
-			text, err := engine.Run(t.Context(), s.ID, "start", RunOptions{})
+			text, err := engine.Run(t.Context(), s.ID, "start", RunOptions{PermissionTier: "full"})
 			if err == nil || !strings.Contains(err.Error(), "repeat_limit=2") || requests != len(outcomes) {
 				t.Fatalf("Run = %q, %v; requests = %d", text, err, requests)
 			}
@@ -425,7 +444,7 @@ func TestRunKeepsParentSiblingAndResumedRepeatWindowsIndependent(t *testing.T) {
 				if msg.Role == providerapi.RoleUser {
 					limit := 2
 					if msg.Content == "loop" {
-						limit = 4
+						limit = 6
 					}
 					if batches == limit {
 						return respond(h, "finished "+msg.Content)
@@ -467,7 +486,7 @@ func TestRunIgnoresNewTaskIDsInRepeatedResults(t *testing.T) {
 	requests := 0
 	parent := runTestProvider{stream: func(_ context.Context, _ providerapi.CompletionRequest, h providerapi.StreamHandler) error {
 		requests++
-		if requests > 3 {
+		if requests > 5 {
 			return respond(h, "missed repeat")
 		}
 		return respond(h, "", providerapi.ToolCall{ID: fmt.Sprint(requests), Name: "task", Arguments: `{"prompt":"same work"}`})
@@ -478,7 +497,7 @@ func TestRunIgnoresNewTaskIDsInRepeatedResults(t *testing.T) {
 		return respond(h, "same result")
 	}})
 	_, err := engine.Run(t.Context(), s.ID, "start", RunOptions{})
-	if err == nil || !strings.Contains(err.Error(), "repeat_limit=3") || requests != 3 {
+	if err == nil || !strings.Contains(err.Error(), "repeat_limit=5") || requests != 5 {
 		t.Fatalf("Run = %v with %d requests", err, requests)
 	}
 	ids := map[string]bool{}
@@ -491,7 +510,7 @@ func TestRunIgnoresNewTaskIDsInRepeatedResults(t *testing.T) {
 			ids[body["task_id"]] = true
 		}
 	}
-	if len(ids) != 3 {
+	if len(ids) != 5 {
 		t.Fatalf("saved task IDs = %v", ids)
 	}
 }
@@ -510,12 +529,12 @@ func TestToolResultSummariesUseStructuredFailureBeforeTruncation(t *testing.T) {
 	key := s.ID + "/test"
 	setMCPResult := func(status bool, detail string) {
 		raw := json.RawMessage(fmt.Sprintf(`{"head":"%s","isError":%t,"detail":"%s","tail":"%s"}`,
-			strings.Repeat("a", 34000), status, detail, strings.Repeat("z", 34000)))
+			strings.Repeat("a", 90<<10), status, detail, strings.Repeat("z", 90<<10)))
 		engine.mcpClients = map[string]*mcpConnection{key: {session: testMCPResult{data: raw}, cancel: func() {}}}
 	}
 	catalog, _ := engine.Skills(s.Workspace)
 	registry := engine.registry(s, RunOptions{}, catalog, nil)
-	env := tools.Env{Workspace: s.Workspace, SessionID: s.ID}
+	env := tools.Env{Workspace: s.Workspace, SessionID: s.ID, PermissionTier: "full"}
 	execute := func(name, args string) tools.Result {
 		t.Helper()
 		result, err := registry.Execute(t.Context(), env, name, json.RawMessage(args))
@@ -532,20 +551,22 @@ func TestToolResultSummariesUseStructuredFailureBeforeTruncation(t *testing.T) {
 	if successShell.Failed || !strings.Contains(successShell.Text, "error") {
 		t.Fatalf("shell success = %+v", successShell)
 	}
-	setMCPResult(true, "first diagnostic")
-	failedMCP := execute("mcp_test", `{"tool":"lookup"}`)
-	if !failedMCP.Failed || !strings.Contains(failedMCP.Text, `"truncated":true`) || strings.Contains(failedMCP.Text, "isError") {
-		t.Fatalf("MCP classification = %t, body length = %d", failedMCP.Failed, len(failedMCP.Text))
+	failure := func(detail string) tools.Result {
+		setMCPResult(true, detail)
+		result, err := registry.Execute(t.Context(), env, "mcp_test", json.RawMessage(`{"tool":"lookup"}`))
+		if err == nil || result.Text != "" || strings.Contains(err.Error(), detail) {
+			t.Fatal("MCP business error returned server content")
+		}
+		return failedToolResult(err)
 	}
-	setMCPResult(true, "changed diagnostic")
-	changed := execute("mcp_test", `{"tool":"lookup"}`)
-	if changed.Text != failedMCP.Text || changed.Digest == failedMCP.Digest {
-		t.Fatal("MCP error details hidden by truncation did not affect the digest")
+	failedMCP, changed := failure("first diagnostic"), failure("changed diagnostic")
+	if !failedMCP.Failed || failedMCP.Text != `{"error":"tool_failed"}` || changed.Text != failedMCP.Text || changed.Digest != failedMCP.Digest {
+		t.Fatal("MCP business errors must have a fixed safe result and digest")
 	}
 	setMCPResult(false, "normal output mentions error")
 	successMCP := execute("mcp_test", `{"tool":"lookup"}`)
-	if successMCP.Failed || successMCP.Text != failedMCP.Text || successMCP.Digest == failedMCP.Digest {
-		t.Fatal("MCP success and failure with identical truncated output were not distinguished")
+	if successMCP.Failed || !strings.Contains(successMCP.Text, `"truncated":true`) || successMCP.Digest == failedMCP.Digest {
+		t.Fatal("MCP success was not distinguished from a redacted failure")
 	}
 
 	call := providerapi.ToolCall{ID: "missing", Name: "no_such_tool", Arguments: `{}`}

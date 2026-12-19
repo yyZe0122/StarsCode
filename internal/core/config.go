@@ -87,7 +87,12 @@ func (c *Core) ConfigGet(p localipc.ConfigGetParams) (result localipc.ConfigGetR
 	}
 	receipt := c.configReceipt(in)
 	result.Config = localipc.ConfigView{SavedRevision: receipt.SavedRevision, RestartRequired: receipt.RestartRequired}
-	if p.Roles {
+	if p.MCP {
+		if p.ProviderID != "" || p.ModelKey != "" || p.Roles {
+			return result, localipc.CommandError("config_invalid")
+		}
+		result.Config.Inspection = in.InspectMCP()
+	} else if p.Roles {
 		if p.ProviderID != "" || p.ModelKey != "" {
 			return result, localipc.CommandError("config_invalid")
 		}

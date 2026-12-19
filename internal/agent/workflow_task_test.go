@@ -28,7 +28,7 @@ func testWorkflowTaskNative(t *testing.T, lang promptlang.Language) {
 		description, schema = driver.HostToolText(lang, "task", true)
 	}
 	const prefix = `{"state_seq":"1","page":"`
-	page := prefix + strings.Repeat("x", 10000-len(prefix)-2) + `"}`
+	page := prefix + strings.Repeat("x", (24<<10)-len(prefix)-2) + `"}`
 	const seed = `{"action":"seed","state_seq":"1","outputs":[{"port_id":"src","type_id":"doc","modality":"text","text":"private data"}]}`
 	e, parent := newMemoryTestEngine(t, runBinding(runTestProvider{stream: func(_ context.Context, req providerapi.CompletionRequest, h providerapi.StreamHandler) error {
 		if req.Messages[len(req.Messages)-1].Role == providerapi.RoleUser {
@@ -102,6 +102,9 @@ func TestWorkflowTaskNativeStepBudget(t *testing.T) {
 	opts := RunOptions{Tasks: driver.TaskHooks{Parent: root, WorkflowStar: true, Dispatch: func(ctx context.Context, batch []driver.TaskWork) ([]driver.TaskResult, error) {
 		if len(batch) != 1 || batch[0].RunWorkflow == nil || batch[0].Run != nil {
 			t.Fatal("step did not supply the shared Native executor")
+		}
+		if left := time.Until(batch[0].Deadline); left < 29*time.Minute || left > 30*time.Minute {
+			t.Fatalf("unexpected workflow step deadline: %v remaining", left)
 		}
 		node := driver.AdmittedNode{
 			ParentRef:    driver.ParentRef{TreeID: root.TreeID, RunID: root.RunID, TaskID: session.NewID(), Seq: 2},

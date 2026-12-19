@@ -27,7 +27,7 @@ func TestWorkflowTaskCodex(t *testing.T) {
 		return rpcMessage{Method: taskCall, Params: json.RawMessage(`{"threadId":"thread","turnId":"turn","tool":"task","callId":"call","arguments":` + raw + `}`)}
 	}
 	const prefix = `{"state_seq":"5","page":"`
-	page := prefix + strings.Repeat("x", 10000-len(prefix)-2) + `"}`
+	page := prefix + strings.Repeat("x", (24<<10)-len(prefix)-2) + `"}`
 	calls := 0
 	hooks := driver.TaskHooks{ToolTimeout: time.Minute, Dispatch: func(_ context.Context, batch []driver.TaskWork) ([]driver.TaskResult, error) {
 		calls++

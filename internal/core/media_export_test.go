@@ -18,6 +18,7 @@ func TestMediaReadExportCommitted(t *testing.T) {
 	root, _ := treeInputFixture(t, id, 1)
 	root.OutputModality = "image"
 	root.Selection.Mode, root.Selection.RequestedMode, root.Selection.Permission = driver.Plan, driver.Plan, 0
+	root.Selection.PermissionTier = driver.TierPlan
 	root.Input = &inputRecord{Kind: inputUser, State: inputUnrecorded}
 	dir := root.Workspace
 	config := filepath.Join(dir, "private-host")
@@ -30,7 +31,7 @@ func TestMediaReadExportCommitted(t *testing.T) {
 	linkDirectory(t, t.TempDir(), filepath.Join(dir, "outside"))
 	log, listener := historyDiskLog(t, config), newTestListener()
 	c := startTestCore(t, config, listener, log, nil)
-	peer := versionedPeer(t, listener, 7, localipc.MediaRead, localipc.MediaExport, localipc.MediaOutput)
+	peer := versionedPeer(t, listener, localipc.GroupMedia)
 	data := bytes.Repeat([]byte{0x7f}, localipc.MaxMediaReadBytes+7)
 	copy(data, "RIFF....WEBP")
 	claim, err := c.media.ReserveGeneratedImage(workspaceKey(root.WorkspaceID), id, data)
@@ -150,14 +151,14 @@ func TestMediaExportEphemeral(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer c.Close()
-	peer, err := localipc.NewClient(conn, localipc.Hello{Major: 1, Minor: 7,
-		Capabilities: []string{localipc.MediaRead, localipc.MediaOutput, localipc.MediaExport}})
+	peer, err := localipc.NewClient(conn, localipc.Hello{Major: localipc.ProtocolMajor, Minor: localipc.ProtocolMinor,
+		Capabilities: []string{localipc.GroupMedia}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer peer.Close()
 	caps := peer.Negotiated().Capabilities
-	if !slices.Contains(caps, localipc.MediaRead) || !slices.Contains(caps, localipc.MediaOutput) || slices.Contains(caps, localipc.MediaExport) {
+	if !slices.Contains(caps, localipc.GroupMedia) || peer.Negotiated().Mode != localipc.ModeEphemeral || peer.Negotiated().Allows(localipc.MediaExport) {
 		t.Fatalf("ephemeral capabilities = %v", caps)
 	}
 	_, err = c.MediaExport(localipc.MediaExportParams{Workspace: dir, TreeID: session.NewID(), MediaID: session.NewID(), RelativePath: "image.webp"})

@@ -29,7 +29,7 @@ func TestWorkflowPlanetSeedMedia(t *testing.T) {
 	w.Nodes[0].Outputs = []workflow.Port{{PortID: "photo", TypeID: "source", Modality: "image"}}
 	w.Nodes[1].Inputs = []workflow.Port{{PortID: "view", TypeID: "source", Modality: "image"}}
 	w.Edges[1] = workflow.Edge{EdgeID: "read", Kind: workflow.Artifact, From: "star", To: "planet", OutputPort: "photo", InputPort: "view"}
-	log := session.NewMemoryTreeLog()
+	log := memorySQLite(t)
 	c, _, calls := startTaskTreeCore(t, config, log, session.NewMemory())
 	saved, err := c.WorkflowSave(t.Context(), save)
 	if err != nil {

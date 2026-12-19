@@ -8,7 +8,6 @@ import (
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
-	"github.com/yyZe0122/starscode/v2/internal/session"
 )
 
 func TestHandoffConfirmationAuthorizesOneTurnAtOneHead(t *testing.T) {
@@ -22,18 +21,15 @@ func TestHandoffConfirmationAuthorizesOneTurnAtOneHead(t *testing.T) {
 	to := f.switchParams(first.TreeID, "codex", "work/vendor/target", &body)
 	p := handoffPrepare(t, peer, to)
 	params := confirmedHandoff(to, p, "next")
-	for _, legacy := range []*localipc.Client{
-		versionedPeer(t, l, 4, localipc.TurnHandoff, localipc.TurnSelection),
-		versionedPeer(t, l, 5, localipc.TurnSelection),
-	} {
+	for _, limited := range []*localipc.Client{versionedPeer(t, l), versionedPeer(t, l, localipc.GroupProfiles)} {
 		for method, arg := range map[string]any{"start_turn": params, localipc.PrepareHandoff: to, localipc.GetTurnHandoff: localipc.RunParams(first)} {
 			want := localipc.Error{RequestID: "limited", Code: "unsupported_command"}
-			if err := legacy.Send("limited", method, arg); err != want {
+			if err := limited.Send("limited", method, arg); err != want {
 				t.Fatalf("limited client %s: %v", method, err)
 			}
 		}
 	}
-	detailPeer := versionedPeer(t, l, 5, localipc.TurnHandoff, localipc.TurnSelection, localipc.TurnRules)
+	detailPeer := versionedPeer(t, l, localipc.GroupCore)
 	reject := func(id, code string, edit func(*localipc.StartTurnParams)) {
 		t.Helper()
 		wrong := params
@@ -49,7 +45,7 @@ func TestHandoffConfirmationAuthorizesOneTurnAtOneHead(t *testing.T) {
 	reject("missing-handoff", "binding_mismatch", func(p *localipc.StartTurnParams) { p.Handoff = nil })
 	reject("alter-body", "invalid_handoff", func(p *localipc.StartTurnParams) { p.Handoff.Body = "c" + body[1:] })
 	reject("alter-target", "invalid_handoff", func(p *localipc.StartTurnParams) { p.Model = new("alt/vendor/target") })
-	reject("alter-role", "binding_mismatch", func(p *localipc.StartTurnParams) { p.Role = new("explore") })
+	reject("alter-role", "strict_plan_unsupported", func(p *localipc.StartTurnParams) { p.Role = new("explore") })
 	reject("alter-mode", "strict_plan_unsupported", func(p *localipc.StartTurnParams) { p.Mode = new("plan") })
 	reject("other-tree", "invalid_handoff", func(p *localipc.StartTurnParams) { p.SessionID = &other.TreeID })
 	reject("other-workspace", "workspace_mismatch", func(p *localipc.StartTurnParams) { p.Workspace = t.TempDir() })
@@ -86,7 +82,7 @@ func TestHandoffConfirmationAuthorizesOneTurnAtOneHead(t *testing.T) {
 		t.Fatal(err)
 	}
 	c, l, peer = f.open(t, f.log)
-	detailPeer = versionedPeer(t, l, 5, localipc.TurnHandoff, localipc.TurnSelection, localipc.TurnRules)
+	detailPeer = versionedPeer(t, l, localipc.GroupCore)
 	reject("old-generation", "invalid_handoff", func(*localipc.StartTurnParams) {})
 	if len(f.trace(t)) != 0 {
 		t.Fatal("another Core generation reused the old confirmation")
@@ -136,12 +132,12 @@ func TestHandoffConfirmationAuthorizesOneTurnAtOneHead(t *testing.T) {
 	}
 
 	// Reopen a durable prefix as a different Core generation with no owner.
-	old, err := session.OpenTreeLog(t.TempDir())
+	old, err := diskSQLite(t, t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, row := range readTree(t, f.log, run.TreeID) {
-		if _, err := old.AppendEvent(t.Context(), run.TreeID, row.Seq-1, row.Type, row.Payload); err != nil {
+		if _, err := appendFixtureEvent(old, t.Context(), run.TreeID, row.Seq-1, row.Type, row.Payload); err != nil {
 			t.Fatal(err)
 		}
 		if row.Type == handoffApplied {

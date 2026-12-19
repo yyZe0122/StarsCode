@@ -22,6 +22,7 @@ func (s *selectionRecord) UnmarshalJSON(raw []byte) error {
 	if err := decodeRecordFields(raw, map[string]any{
 		"driver": &s.Driver, "provider": &s.Provider, "model": &s.Model, "role": &s.Role,
 		"requested_mode": &s.RequestedMode, "effective_mode": &s.Mode,
+		"permission_tier": &s.PermissionTier, "permission_rules": (*localipc.PermissionRuleSummary)(&s.PermissionRules),
 		"effective_permission": &s.Permission, "backend_ref": &ref,
 	}, nil); err != nil {
 		return err
@@ -87,7 +88,8 @@ func decodeRecordFields(raw []byte, required, optional map[string]any) error {
 func validateRecordedSelection(s driver.Selection) error {
 	provider, _, ok := driver.SplitModelRef(s.Model)
 	if !ok || provider != s.Provider || !driver.SelectionValue(s.Driver) ||
-		!driver.ValidRole(s.Role) ||
+		!driver.ValidRole(s.Role) || !s.PermissionTier.Valid() || s.PermissionTier.Mode() != s.Mode ||
+		!localipc.PermissionRuleSummary(s.PermissionRules).Valid() ||
 		!s.RequestedMode.Valid() || !s.Mode.Valid() || s.Permission&^driver.AllEffects != 0 {
 		return errors.New("invalid committed selection")
 	}
@@ -156,7 +158,7 @@ func (s *treeState) checkRootSelection(row startRecord, history v2DriverRules) e
 				return driver.BindingMismatch
 			}
 		case previous.Driver == "":
-			if pick.Source != "profile" && pick.Source != "default" {
+			if pick.Source != "profile" && pick.Source != "default" && (row.hasWorkflowHeader() || pick.Source != "amend") {
 				return driver.BindingMismatch
 			}
 		case s.workflow != nil && next.Model != s.firstRoot.Model:
@@ -177,12 +179,23 @@ func (s *treeState) checkRootSelection(row startRecord, history v2DriverRules) e
 	if err := validateRecordedSelection(next); err != nil {
 		return err
 	}
+	if previous.Driver != "" && (row.SteeredFrom != nil || s.workflow != nil && (previous.EffectiveTier() == driver.TierPlan || row.Binding.PermissionMode == "approval")) {
+		if err := next.CheckPermissionCeiling(previous); err != nil {
+			return err
+		}
+	}
 	rule, known := history[next.Driver]
 	if p := row.Profile; p != (profileRecord{}) {
 		if !known || p.Kind != agentprofile.Star || p.Worktree != agentprofile.Inherit || row.WorktreeVersion != worktreeVersion {
 			return errors.New("invalid committed root profile binding")
 		}
-		if err := p.checkSelection(next, s.firstRoot, driver.AllEffects); err != nil {
+		first := s.firstRoot
+		if s.workflow == nil && !row.hasWorkflowHeader() {
+			// A temporary role uses the same frozen template and effect mask.
+			p.Role = next.Role
+			first = driver.Selection{}
+		}
+		if err := p.checkSelection(next, first, driver.AllEffects); err != nil {
 			return err
 		}
 	} else if next.Mode != next.RequestedMode && next.Role != driver.RoleExplore {
@@ -220,8 +233,8 @@ func (s *treeState) checkRootSelection(row startRecord, history v2DriverRules) e
 			}
 		}
 	}
-	if previous.Driver != "" && (identityOf(previous) != identityOf(next) || previous.Role != next.Role ||
-		((previous.Driver != driver.NativeID || row.Profile != (profileRecord{})) && model != next.Model)) {
+	if previous.Driver != "" && (identityOf(previous) != identityOf(next) || s.workflow != nil && previous.Role != next.Role ||
+		(previous.Driver != driver.NativeID || s.workflow != nil) && model != next.Model) {
 		return errors.New("committed root binding changed")
 	}
 	if rule.official && previous.Driver != "" && (next.Permission != s.rootBackends[identityOf(next)].permission ||
@@ -302,12 +315,12 @@ func (s *treeState) checkLegacyTaskSelection(row outputRecord) error {
 	id := row.Event.TaskID
 	if row.Event.Type != "task_start" || parent.Driver != driver.NativeID || selection.Driver != driver.NativeID ||
 		!idPattern.MatchString(id) || id == s.view.TreeID || selection.BackendRef != id || selection.Role != row.Event.Text ||
-		parent.Permission&driver.Task == 0 || selection.Permission&driver.Task != 0 || selection.Permission&^parent.Permission != 0 ||
+		parent.Permission&driver.Task == 0 || selection.Permission&driver.Task != 0 || selection.CheckPermissionCeiling(parent) != nil ||
 		selection.RequestedMode != parent.Mode {
 		return errors.New("invalid committed native task binding or permissions")
 	}
 	if first := s.nodes[id].selection; first.Driver != "" && (selection.Role != first.Role || selection.Model != first.Model ||
-		selection.Permission&^first.Permission != 0 || (first.Mode == driver.Plan && selection.Mode != driver.Plan)) {
+		selection.CheckPermissionCeiling(first) != nil) {
 		return errors.New("committed task binding changed or exceeded its permission ceiling")
 	}
 	return nil

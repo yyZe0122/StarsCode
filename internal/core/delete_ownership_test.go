@@ -2,6 +2,8 @@ package core
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
@@ -15,8 +17,30 @@ import (
 	"github.com/yyZe0122/starscode/v2/internal/session"
 )
 
+type ownershipProbe struct {
+	*session.SQLiteStore
+	lookups int
+	partial bool
+	replays map[string]int
+}
+
+func (p *ownershipProbe) NativeOwner(ctx context.Context, id string) (string, error) {
+	p.lookups++
+	if p.partial {
+		return "", errStorage
+	}
+	return p.SQLiteStore.NativeOwner(ctx, id)
+}
+
+func (p *ownershipProbe) WalkCommitted(ctx context.Context, id string, after int64, visit func(session.TreeEvent) error) error {
+	if after == 0 {
+		p.replays[id]++
+	}
+	return p.SQLiteStore.WalkCommitted(ctx, id, after, visit)
+}
+
 // Keep a hot projection of the same committed records a peer will replay.
-func ownershipJournal(t *testing.T, log *session.TreeLog, id string) (*treeState, func(string, any)) {
+func ownershipJournal(t *testing.T, log *session.SQLiteStore, id string) (*treeState, func(string, any)) {
 	t.Helper()
 	s := emptyTree(id)
 	return s, func(typ string, record any) {
@@ -56,7 +80,8 @@ func rejectNativeDeleteRefs(t *testing.T, c *Core, s *treeState) {
 func TestNativeDeleteRefsHandoffs(t *testing.T) {
 	config, dir, tree := t.TempDir(), t.TempDir(), session.NewID()
 	log := historyDiskLog(t, config)
-	c := &Core{configDir: config, log: log, history: publishedV2DriverRules, instance: session.NewID()}
+	probe := &ownershipProbe{SQLiteStore: log, replays: make(map[string]int)}
+	c := &Core{configDir: config, log: probe, history: publishedV2DriverRules, instance: session.NewID()}
 	s, add := ownershipJournal(t, log, tree)
 	payload, err := driver.NewHandoff("synthetic handoff")
 	if err != nil {
@@ -72,6 +97,7 @@ func TestNativeDeleteRefsHandoffs(t *testing.T) {
 			finish.State, finish.Error = failed, handoffTurnFailed
 		}
 		if i > 0 {
+			start.Selection.Permission &= s.selection.Permission
 			start.Handoff = new(c.prepareHandoffRecord(s, driver.Selection(start.Selection), payload))
 		}
 		seq := s.view.Seq + 1
@@ -90,6 +116,9 @@ func TestNativeDeleteRefsHandoffs(t *testing.T) {
 	requireNativeDeleteRefs(t, c, s,
 		session.NativeDeleteRef{ID: tree, Kind: "reviewer", Workspace: s.workspace, WorkspaceID: s.workspaceID},
 		session.NativeDeleteRef{ID: attempt, Kind: "reviewer", Workspace: s.workspace, WorkspaceID: s.workspaceID})
+	if probe.lookups != 2 || probe.replays[tree] != 0 {
+		t.Fatal("current official binding bypassed historical Native ownership")
+	}
 
 	// An official reference can have exactly the same spelling as a Native ID.
 	other := session.NewID()
@@ -99,15 +128,27 @@ func TestNativeDeleteRefsHandoffs(t *testing.T) {
 	appendOfficial(runStarted, acp)
 	appendOfficial(runFinished, finishRecord{RunID: acp.RunID, State: failed, ReclaimScope: proctree.Tree})
 	requireNativeDeleteRefs(t, c, official)
+	if probe.lookups != 2 || probe.replays[tree] != 0 || probe.replays[other] != 0 {
+		t.Fatal("official-only tree triggered an ownership scan")
+	}
 
 	// The failed target is still claimed, even in the reverse scan from a
 	// different workspace with that ID as its initial Native root.
-	peer, appendPeer := ownershipJournal(t, log, attempt)
-	root := rootViewRecordedStart(t, t.TempDir(), attempt)
-	appendPeer(runStarted, root)
-	appendPeer(runFinished, finishRecord{RunID: root.RunID, State: completed})
-	rejectNativeDeleteRefs(t, c, s)
-	rejectNativeDeleteRefs(t, c, peer)
+	requireOwnerConflict(t, log, attempt)
+	if b, err := log.GetBackendBinding(t.Context(), tree, driver.NativeID, "", attempt); err != nil || b.EffectiveSeq != 0 {
+		t.Fatalf("unconfirmed handoff: %+v %v", b, err)
+	}
+}
+
+func requireOwnerConflict(t *testing.T, log *session.SQLiteStore, id string) {
+	t.Helper()
+	raw, err := json.Marshal(rootViewRecordedStart(t, t.TempDir(), id))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := appendFixtureEvent(log, t.Context(), id, 0, runStarted, raw); !errors.Is(err, session.ErrNativeOwnerConflict) {
+		t.Fatalf("shared Native ref admitted: %v", err)
+	}
 }
 
 func TestNativeDeleteRefsWorktreeAndInheritedChild(t *testing.T) {
@@ -177,12 +218,7 @@ func TestNativeDeleteRefsWorktreeAndInheritedChild(t *testing.T) {
 	if _, err := os.Stat(filepath.Dir(path)); !os.IsNotExist(err) {
 		t.Fatalf("unexpected worktree directory: %v", err)
 	}
-	peer, appendPeer := ownershipJournal(t, log, child)
-	conflict := rootViewRecordedStart(t, t.TempDir(), child)
-	appendPeer(runStarted, conflict)
-	appendPeer(runFinished, finishRecord{RunID: conflict.RunID, State: completed})
-	rejectNativeDeleteRefs(t, c, peer)
-	rejectNativeDeleteRefs(t, c, s)
+	requireOwnerConflict(t, log, child)
 }
 
 func TestNativeDeleteRefsEphemeralAndUncertainOwnership(t *testing.T) {
@@ -196,13 +232,7 @@ func TestNativeDeleteRefsEphemeralAndUncertainOwnership(t *testing.T) {
 	appendDisk(runStarted, root)
 	appendDisk(runFinished, finish)
 	requireNativeDeleteRefs(t, persistent, stored, want)
-	// Even a peer whose boundary cannot be read must block the disk scan.
-	if err := os.Mkdir(filepath.Join(config, "platform", "v2", "trees", session.NewID()), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	rejectNativeDeleteRefs(t, persistent, stored)
-
-	log := session.NewMemoryTreeLog()
+	log := memorySQLite(t)
 	c := &Core{configDir: config, log: log, ephemeral: true, history: publishedV2DriverRules}
 	s, add := ownershipJournal(t, log, tree)
 	add(runStarted, root)
@@ -211,9 +241,8 @@ func TestNativeDeleteRefsEphemeralAndUncertainOwnership(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	if refs, err := c.nativeDeleteRefs(ctx, s); err != errStorage || refs != nil {
-		t.Fatalf("cancelled scan returned %+v, %v", refs, err)
+		t.Fatalf("cancelled lookup: %v %v", refs, err)
 	}
-
 	other := session.NewID()
 	start, _ := treeInputFixture(t, other, 1)
 	// The peer is running and its private body is deliberately unavailable.
@@ -223,8 +252,4 @@ func TestNativeDeleteRefsEphemeralAndUncertainOwnership(t *testing.T) {
 		appendSelectionTestRow(t, log, other, seq, driverOutput, outputRecord{RunID: start.RunID, Event: driver.Event{Type: "delta"}})
 	}
 	requireNativeDeleteRefs(t, c, s, want)
-	// Valid envelopes and both healthy ends hide an invalid interior transition.
-	appendSelectionTestRow(t, log, other, 64, runFinished, finishRecord{RunID: root.RunID, State: completed})
-	appendSelectionTestRow(t, log, other, 65, runFinished, finishRecord{RunID: start.RunID, State: completed})
-	rejectNativeDeleteRefs(t, c, s)
 }

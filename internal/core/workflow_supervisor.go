@@ -12,6 +12,7 @@ import (
 	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
 	"github.com/yyZe0122/starscode/v2/internal/workflow"
+	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
 // Reject the entire batch before an ordinary sibling can be admitted.
@@ -72,13 +73,15 @@ func (c *Core) dispatchWorkflow(ctx context.Context, root *scheduledCall, batch 
 			defer cancel()
 		}
 		models, err = c.workflowModelPage(query, root, action.NodeID, action.AfterID)
-		err = workflowStepError(err)
 	case action.Action == "state":
 		after = action.AfterID
 	case action.StateSeq != s.workflow.StateSeq:
 		err = workflow.ErrConflict
 	default:
 		err = c.applyWorkflowAction(ctx, root, work)
+		if action.Action == "step" && errors.Is(err, workflow.ErrConflict) && action.StateSeq == s.workflow.StateSeq {
+			err = workflowNotReady(s.workflow, action)
+		}
 	}
 	if t.problem != nil {
 		return nil, t.problem
@@ -102,7 +105,7 @@ func (c *Core) dispatchWorkflow(ctx context.Context, root *scheduledCall, batch 
 	if pageErr != nil {
 		return nil, pageErr
 	}
-	return []driver.TaskResult{{Text: page, Err: err}}, nil
+	return []driver.TaskResult{{Text: page, Err: workflowStepError(err)}}, nil
 }
 
 // The tree lock covers both the caller's state_seq check and publication.
@@ -124,7 +127,11 @@ func (c *Core) applyWorkflowAction(ctx context.Context, root *scheduledCall, wor
 			if err != nil {
 				return err
 			}
-			return workflowStepError(results[0].ForTool().Err)
+			child := results[0]
+			if child.StartReason != "" && providerapi.FailureOf(child.Err) == nil {
+				return child.ForTool().Err
+			}
+			return child.Err
 		}
 	}
 	if !work.Deadline.IsZero() {
@@ -177,23 +184,60 @@ func (c *Core) applyWorkflowAction(ctx context.Context, root *scheduledCall, wor
 	}
 }
 
-// A failed child can include arbitrary backend text or private paths.
+func workflowNotReady(r *workflow.Runtime, action *driver.WorkflowAction) error {
+	id := action.NodeID
+	if id == "" {
+		id, _ = r.NodeForTask(action.TaskID)
+	}
+	a := r.Actions()
+	if slices.Contains(a.InputTooLarge, id) {
+		return driver.SelectionError("workflow_input_too_large")
+	}
+	if r.Nodes[id].Status == workflow.NodeFailed && a.RemainingRetries[id] == 0 {
+		return driver.SelectionError("workflow_retries_exhausted")
+	}
+	if a.Blocked != nil {
+		switch a.Blocked.Reason {
+		case workflow.TotalAttemptsExhausted:
+			return driver.SelectionError("workflow_total_attempts_exhausted")
+		case workflow.ReworksExhausted:
+			return driver.SelectionError("workflow_reworks_exhausted")
+		}
+	}
+	return driver.SelectionError("workflow_node_not_ready")
+}
+
+// Strip a child's private cause exactly once, retaining its validated
+// diagnostic. Workflow-specific codes travel only in the tool result.
 func workflowStepError(err error) error {
+	if f := providerapi.FailureOf(err); f != nil {
+		var detail error
+		if providerapi.IsContextOverflow(err) {
+			detail = driver.ContextOverflow
+		}
+		return providerapi.WithFailure(detail, f)
+	}
 	var selection driver.SelectionError
 	var code localipc.CommandError
 	switch {
 	case err == nil:
 		return nil
+	case errors.Is(err, context.Canceled):
+		return context.Canceled
+	case errors.Is(err, context.DeadlineExceeded):
+		return context.DeadlineExceeded
+	case errors.Is(err, workflow.ErrConflict):
+		return driver.SelectionError("workflow_state_conflict")
+	case errors.Is(err, workflow.ErrInvalid):
+		return driver.SelectionError("workflow_output_invalid")
 	case errors.As(err, &selection):
 		return selection
+	case providerapi.IsContextOverflow(err):
+		return driver.ContextOverflow
 	case errors.As(err, &code):
-		return code
-	case errors.Is(err, workflow.ErrConflict):
-		return workflow.ErrConflict
-	case errors.Is(err, workflow.ErrInvalid):
-		return workflow.ErrInvalid
+		return commandError(code, driver.SelectionError(code))
 	default:
-		return errors.New("task_failed")
+		return driver.SelectionError("task_failed")
 	}
 }
 

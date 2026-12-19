@@ -52,6 +52,37 @@ const (
 
 func (m Mode) Valid() bool { return m == Agent || m == Plan }
 
+// PermissionTier determines defaults within the effective tool mask.
+type PermissionTier string
+
+const (
+	TierPlan PermissionTier = "plan"
+	TierWork PermissionTier = "work"
+	TierFull PermissionTier = "full"
+)
+
+func (t PermissionTier) Valid() bool { return t == TierPlan || t == TierWork || t == TierFull }
+
+func (t PermissionTier) Mode() Mode {
+	switch t {
+	case TierPlan:
+		return Plan
+	case TierWork, TierFull:
+		return Agent
+	default:
+		return ""
+	}
+}
+
+// PermissionRuleSummary is comparable and contains no user paths, commands
+// or MCP identifiers. DeniedTools is a sorted comma-separated list of built-in
+// names only when all restrictions are unconditional denials of those tools.
+type PermissionRuleSummary struct {
+	SHA256      string `json:"sha256"`
+	Restricted  bool   `json:"restricted"`
+	DeniedTools string `json:"denied_tools,omitempty"`
+}
+
 // Permission contains the tool effects available to a turn. The zero value
 // denies all four effects while still allowing tools that need none of them.
 type Permission uint8
@@ -67,15 +98,18 @@ const (
 )
 
 type Capabilities struct {
-	Modes               []Mode
-	Effects             Permission
-	StrictPlan          bool
+	Modes      []Mode
+	Effects    Permission
+	StrictPlan bool
+	// PermissionRules requires a driver-specific check of supported rules.
+	PermissionRules     bool
 	NeedsApprovalBridge bool
 	CanBeChild          bool
 	HostTasks           bool
 	ContextRecall       bool
 	NativeResume        bool
 	SupportsHandoff     bool
+	ProgressProof       bool // Can verify the last completed turn before a handoff resume.
 	// ImageInput requires positive count and per-image ceilings. The
 	// optional request ceiling covers the entire encoded payload.
 	ImageInput           bool
@@ -92,14 +126,56 @@ type Capabilities struct {
 
 // Selection is the non-sensitive binding recorded for a committed turn.
 type Selection struct {
-	Driver        string     `json:"driver"`
-	Provider      string     `json:"provider"`
-	Model         string     `json:"model"`
-	Role          string     `json:"role"`
-	RequestedMode Mode       `json:"requested_mode"`
-	Mode          Mode       `json:"effective_mode"`
-	Permission    Permission `json:"effective_permission"`
-	BackendRef    string     `json:"backend_ref"`
+	Driver          string                `json:"driver"`
+	Provider        string                `json:"provider"`
+	Model           string                `json:"model"`
+	Role            string                `json:"role"`
+	RequestedMode   Mode                  `json:"requested_mode"`
+	Mode            Mode                  `json:"effective_mode"`
+	Permission      Permission            `json:"effective_permission"`
+	PermissionTier  PermissionTier        `json:"permission_tier,omitempty"`
+	PermissionRules PermissionRuleSummary `json:"permission_rules,omitzero"`
+	BackendRef      string                `json:"backend_ref"`
+}
+
+func (s Selection) EffectiveTier() PermissionTier {
+	if s.Mode == Plan || s.RequestedMode == Plan || s.Role == RoleExplore {
+		return TierPlan
+	}
+	if s.PermissionTier == "" {
+		return TierFull
+	}
+	return s.PermissionTier
+}
+
+// CheckPermissionCeiling applies to children, workflow successors and replacement
+// candidates. A different rule set cannot be proven narrower from its hash.
+func (s Selection) CheckPermissionCeiling(limit Selection) error {
+	tier, ceiling := s.EffectiveTier(), limit.EffectiveTier()
+	if !tier.Valid() || !ceiling.Valid() {
+		return InvalidSelection
+	}
+	if s.Permission&^limit.Permission != 0 || s.PermissionRules != limit.PermissionRules ||
+		tier == TierFull && ceiling != TierFull || ceiling == TierPlan && tier != TierPlan {
+		return PermissionEscalation
+	}
+	return nil
+}
+
+// CheckOfficialTier is also used by Open/Resume without Core admission.
+func (s Selection) CheckOfficialTier() error {
+	if !s.EffectiveTier().Valid() {
+		return InvalidSelection
+	}
+	if s.EffectiveTier() == TierPlan {
+		return StrictPlanUnsupported
+	}
+	return nil
+}
+
+// FullAccess intersects the effective tier with instance and parent limits.
+func (s TurnSpec) FullAccess(instanceFull bool) bool {
+	return instanceFull && !s.RequireApproval && s.Selection.EffectiveTier() == TierFull
 }
 
 type SelectionError string
@@ -127,6 +203,7 @@ type Admission struct {
 	Ancestor       Permission
 	Requested      Permission
 	NodeLimit      *Permission
+	Ceiling        *Selection // prior admission or parent, including tier and rule digest
 	ExplicitMode   bool
 	Resume         bool
 	ApprovalBridge bool
@@ -134,10 +211,24 @@ type Admission struct {
 
 // Admit applies the same mode and permission rules to a root or a leaf.
 func (s Selection) Admit(c Capabilities, a Admission) (Selection, error) {
+	if s.PermissionTier != "" {
+		if !s.PermissionTier.Valid() {
+			return Selection{}, InvalidSelection
+		}
+		if s.RequestedMode == "" || s.RequestedMode == Agent && s.PermissionTier == TierPlan {
+			s.RequestedMode = s.PermissionTier.Mode()
+		}
+	}
 	if !s.RequestedMode.Valid() {
 		return Selection{}, InvalidSelection
 	}
 	ancestor := a.Ancestor
+	if a.Ceiling != nil {
+		ancestor &= a.Ceiling.Permission
+		if a.Ceiling.EffectiveTier() == TierPlan {
+			ancestor &^= MutatingEffects
+		}
+	}
 	wanted := a.Requested
 	if s.RequestedMode == Plan || s.Role == RoleExplore {
 		wanted &^= MutatingEffects
@@ -153,11 +244,22 @@ func (s Selection) Admit(c Capabilities, a Admission) (Selection, error) {
 		s.Mode = Plan
 	}
 	s.Permission = ancestor & wanted & c.Effects
+	if s.PermissionTier != "" {
+		s.PermissionTier = s.EffectiveTier()
+	}
+	if a.Ceiling != nil {
+		if err := s.CheckPermissionCeiling(*a.Ceiling); err != nil {
+			return Selection{}, err
+		}
+	}
 	if s.Mode == Plan && (!c.StrictPlan || !slices.Contains(c.Modes, Plan)) {
 		return Selection{}, StrictPlanUnsupported
 	}
 	if s.Permission != ancestor&wanted || !slices.Contains(c.Modes, s.Mode) {
 		return Selection{}, PermissionUnsupported
+	}
+	if s.PermissionRules.Restricted && !c.PermissionRules {
+		return Selection{}, OfficialPermissionUnavailable
 	}
 	if c.NeedsApprovalBridge && !a.ApprovalBridge {
 		return Selection{}, ApprovalUnavailable

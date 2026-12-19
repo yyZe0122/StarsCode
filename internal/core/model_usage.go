@@ -4,11 +4,12 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
-	"errors"
+
 	"maps"
 	"math"
 	"slices"
 	"strconv"
+	"strings"
 
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
 	"github.com/yyZe0122/starscode/v2/internal/session"
@@ -241,42 +242,28 @@ func (c *Core) ModelUsage(ctx context.Context, p localipc.ModelUsageParams) (loc
 	limit := cmp.Or(p.Limit, localipc.WorkspaceIndexLimit)
 	// One ordered cursor ranges over disjoint routing and tree namespaces.
 	heads := make([]executionHead, 0, limit+1)
-	wanted := func(id string) bool { return id > p.AfterID && (len(heads) <= limit || id < heads[limit].TreeID) }
-	insert := func(id string, seq int64) {
-		i, found := slices.BinarySearchFunc(heads, id, func(h executionHead, id string) int { return cmp.Compare(h.TreeID, id) })
-		if found || i > limit {
-			return
-		}
-		if len(heads) > limit {
-			heads = heads[:limit]
-		}
-		heads = slices.Insert(heads, i, executionHead{session.TreeSummary{TreeID: id}, seq})
-	}
-	scanned := func(partial bool, err error) error {
-		if errors.Is(err, session.ErrTreeCorrupt) {
-			partial, err = true, nil
-		}
-		page.Partial = page.Partial || partial
-		return c.indexPageError(ctx, err)
-	}
+	routes := make(map[string]session.RoutingUsage)
 	if p.AfterID < "t" && (p.Purpose == "" || p.Purpose == "routing") {
-		err := scanned(c.routing.Scan(ctx, func(id string) bool { return wanted("r" + id) }, func(id string) { insert("r"+id, 1) }))
-		if err != nil {
+		list, err := c.log.Database().ListRoutingUsage(ctx, strings.TrimPrefix(p.AfterID, "r"), limit+1)
+		if err := c.indexPageError(ctx, err); err != nil {
 			return page, err
+		}
+		for _, r := range list {
+			routes[r.CallID] = r
+			heads = append(heads, executionHead{session.TreeSummary{TreeID: "r" + r.CallID}, 1})
 		}
 	}
 	if len(heads) <= limit {
-		err := scanned(c.log.ScanExecutionHeads(ctx, func(id string, first session.TreeEvent) (bool, error) {
-			if !wanted("t" + id) {
-				return false, nil
-			}
-			if first.Type != runStarted {
-				return false, errStorage
-			}
-			return true, nil
-		}, func(h session.TreeSummary, seq int64) { insert("t"+h.TreeID, seq) }))
-		if err != nil {
+		after := ""
+		if strings.HasPrefix(p.AfterID, "t") {
+			after = p.AfterID[1:]
+		}
+		trees, err := c.log.Database().ListAllTrees(ctx, after, limit+1-len(heads))
+		if err := c.indexPageError(ctx, err); err != nil {
 			return page, err
+		}
+		for _, r := range trees {
+			heads = append(heads, executionHead{session.TreeSummary{TreeID: "t" + r.TreeID}, r.HeadSeq})
 		}
 	}
 	totals := make(modelTotals)
@@ -293,8 +280,7 @@ func (c *Core) ModelUsage(ctx context.Context, p localipc.ModelUsageParams) (loc
 		samples := make(modelSamples)
 		var err error
 		if cursor[0] == 'r' {
-			var route session.RoutingUsage
-			route, err = c.routing.Read(ctx, h.TreeID)
+			route := routes[h.TreeID]
 			if err == nil && !validRoute(route) {
 				err = errStorage
 			}

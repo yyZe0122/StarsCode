@@ -68,7 +68,7 @@ func TestClaudeHostTasksSerializeApprovalsQuestionsAndCalls(t *testing.T) {
 	}
 	startedAt := time.Now()
 	var calls int
-	opts.Tasks.ToolTimeout = 11 * time.Minute
+	opts.Tasks.ToolTimeout = 31 * time.Minute
 	opts.Tasks.Dispatch = func(ctx context.Context, work []driver.TaskWork) ([]driver.TaskResult, error) {
 		calls++
 		sequence = append(sequence, fmt.Sprintf("task-%d", calls))
@@ -80,8 +80,8 @@ func TestClaudeHostTasksSerializeApprovalsQuestionsAndCalls(t *testing.T) {
 		if w.Prompt != wireSentinel || w.Spec.TaskID != "" || w.Spec.Selection.Role != "general" ||
 			w.Spec.Effort == nil || *w.Spec.Effort != "high" ||
 			w.Spec.Selection.Model != "work/vendor/claude-sonnet" || w.Spec.Worktree == nil || !*w.Spec.Worktree ||
-			w.Deadline.Before(startedAt.Add(10*time.Minute)) || w.Deadline.After(time.Now().Add(10*time.Minute)) {
-			t.Error("dispatch changed the parsed task spec or 10-minute receipt deadline")
+			w.Deadline.Before(startedAt.Add(30*time.Minute)) || w.Deadline.After(time.Now().Add(30*time.Minute)) {
+			t.Error("dispatch changed the parsed task spec or 30-minute receipt deadline")
 		}
 		if calls == 1 {
 			close(started)
@@ -91,7 +91,7 @@ func TestClaudeHostTasksSerializeApprovalsQuestionsAndCalls(t *testing.T) {
 				return nil, context.Cause(ctx)
 			}
 			firstReturned.Store(true)
-			out := taskOutput("first-child", strings.Repeat("界", 4000))
+			out := taskOutput("first-child", strings.Repeat("界", 9000))
 			out.Node.WorktreeKey, out.Node.BaseCommit = "tree-key", "base-commit"
 			return []driver.TaskResult{out}, nil
 		}
@@ -124,7 +124,7 @@ func TestClaudeHostTasksSerializeApprovalsQuestionsAndCalls(t *testing.T) {
 	checkResponse(t, f.decisions(t)[0], "approve", wireObject{"behavior": "allow", "updatedInput": args})
 	first := f.taskReply(t, "first", "9007199254740993", "")
 	second := f.taskReply(t, "second", `"9007199254740993"`, "")
-	if first["task_id"] != "first-child" || first["result"] != strings.Repeat("界", 3333) ||
+	if first["task_id"] != "first-child" || first["result"] != strings.Repeat("界", 8192) ||
 		first["worktree_key"] != "tree-key" || first["base_commit"] != "base-commit" ||
 		second["task_id"] != "second-child" || second["result"] != "second result" {
 		t.Fatal("task IDs, bounded result or worktree metadata were lost")

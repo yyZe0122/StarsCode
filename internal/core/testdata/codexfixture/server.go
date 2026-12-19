@@ -36,6 +36,7 @@ const (
 type Scenario struct {
 	Config            string
 	Approval          bool
+	Full              bool // Only a turn explicitly selecting Full may bypass Work.
 	Behavior          string
 	Child             string
 	UsageReplay       string
@@ -110,7 +111,7 @@ func Run(exe string, args []string) error {
 	wantArgs := []string{"-c", `cli_auth_credentials_store="file"`, "-c", `mcp_oauth_credentials_store="file"`,
 		"-c", "project_doc_max_bytes=0", "-c", "agents.enabled=false", "-c", "features.multi_agent_v2=false",
 		"-c", "features.tool_call_mcp_elicitation=true", "-c", "features.default_mode_request_user_input=true"}
-	if setup.Approval {
+	if !setup.Full || setup.Approval {
 		wantArgs = append(wantArgs,
 			"-c", "sandbox_workspace_write.network_access=false", "-c", "sandbox_workspace_write.writable_roots=[]",
 			"-c", "sandbox_workspace_write.exclude_tmpdir_env_var=true", "-c", "sandbox_workspace_write.exclude_slash_tmp=true")
@@ -225,7 +226,7 @@ func (f *fakeCodexServer) announce(method string, extra map[string]any) error {
 func (f *fakeCodexServer) serve() error {
 	var initialized bool
 	sandbox, approval := "danger-full-access", "never"
-	if f.setup.Approval {
+	if !f.setup.Full || f.setup.Approval {
 		sandbox, approval = "workspace-write", "untrusted"
 	}
 	for {
@@ -556,7 +557,7 @@ func (f *fakeCodexServer) bind(msg fakeCodexRPC, model string) error {
 	parent := ""
 	approval, reviewer := "never", "user"
 	sandbox := map[string]any{"type": "dangerFullAccess"}
-	if f.setup.Approval {
+	if !f.setup.Full || f.setup.Approval {
 		approval = "untrusted"
 		sandbox = map[string]any{"type": "workspaceWrite", "networkAccess": false, "writableRoots": []string{},
 			"excludeTmpdirEnvVar": true, "excludeSlashTmp": true}

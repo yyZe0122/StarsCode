@@ -55,7 +55,7 @@ func TestWorkflowPreflightIPC(t *testing.T) {
 	codex.ProfileID, codex.Mode, codex.Binding = "codex", driver.Plan, agentprofile.Binding{Driver: "codex", Model: "codex/chat"}
 	claude.ProfileID, claude.Mode, claude.Binding = "claude", driver.Plan, agentprofile.Binding{Driver: "claude", Model: "claude/chat"}
 	save := workflowForCore(t, config, star, slot, plain, isolated, image, codex, claude)
-	peer := versionedPeer(t, l, 7, localipc.WorkflowsRead, localipc.WorkflowsManage, localipc.WorkflowsUse)
+	peer := versionedPeer(t, l, localipc.GroupWorkflows)
 	receipt := resultWire[localipc.WorkflowWriteResult](t, callWire(t, peer, "save", localipc.WorkflowSave, save), "save").WorkflowWrite
 	q := localipc.WorkflowPreflightParams{Workspace: dir, Ref: workflow.Ref{Scope: receipt.Scope, WorkflowID: receipt.WorkflowID, Revision: receipt.Revision}}
 	want := []localipc.WorkflowNodePreflight{
@@ -126,13 +126,13 @@ func TestWorkflowEphemeralCeiling(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer c.Close()
-	peer, err := localipc.NewClient(conn, localipc.Hello{Major: 1, Minor: 7, Capabilities: []string{localipc.WorkflowsRead, localipc.WorkflowsManage, localipc.WorkflowsUse}})
+	peer, err := localipc.NewClient(conn, localipc.Hello{Major: localipc.ProtocolMajor, Minor: localipc.ProtocolMinor, Capabilities: []string{localipc.GroupWorkflows}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer peer.Close()
 	page := resultWire[localipc.WorkflowsListResult](t, callWire(t, peer, "list", localipc.WorkflowsList, localipc.WorkflowsListParams{Workspace: dir}), "list")
-	if len(page.Workflows) != 1 || slices.Contains(peer.Negotiated().Capabilities, localipc.WorkflowsManage) {
+	if len(page.Workflows) != 1 || peer.Negotiated().Mode != localipc.ModeEphemeral || peer.Negotiated().Allows(localipc.WorkflowSave) {
 		t.Fatal("unexpected temporary workflow access")
 	}
 	q := localipc.WorkflowPreflightParams{Workspace: dir, Ref: workflow.Ref{Scope: p.Scope, WorkflowID: p.WorkflowID, Revision: page.Workflows[0].Revision}}

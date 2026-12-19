@@ -10,7 +10,6 @@ import (
 	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
 	"github.com/yyZe0122/starscode/v2/internal/platform/proctree"
-	"github.com/yyZe0122/starscode/v2/internal/session"
 )
 
 func TestHandoffColdReplayAndCorruptCommitBoundaries(t *testing.T) {
@@ -42,15 +41,7 @@ func TestHandoffColdReplayAndCorruptCommitBoundaries(t *testing.T) {
 	}
 	to.Model = "work/vendor/valid-attempt"
 	second := handoffPrepare(t, peer, to)
-	prefix := make(map[string][]byte)
-	for _, name := range []string{"events.jsonl", "commit.json", "io.lock"} {
-		data, err := os.ReadFile(filepath.Join(f.config, "platform", "v2", "trees", source.TreeID, name))
-		if err != nil {
-			t.Fatal(err)
-		}
-		prefix[name] = data
-	}
-
+	prefix := readTree(t, f.log, source.TreeID)
 	f.setup.ReuseThread = failedView.Target.BackendRef
 	f.setBehavior(t, "")
 	priorInputs := countMethod(f.methods(t), "turn/start")
@@ -98,16 +89,12 @@ func TestHandoffColdReplayAndCorruptCommitBoundaries(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			bad, err := session.OpenTreeLog(dir)
+			bad, err := diskSQLite(t, dir)
 			if err != nil {
 				t.Fatal(err)
 			}
-			treeDir := filepath.Join(dir, "platform", "v2", "trees", source.TreeID)
-			if err := os.MkdirAll(treeDir, 0o700); err != nil {
-				t.Fatal(err)
-			}
-			for name, data := range prefix {
-				if err := os.WriteFile(filepath.Join(treeDir, name), data, 0o600); err != nil {
+			for _, row := range prefix {
+				if _, err := appendFixtureEvent(bad, t.Context(), source.TreeID, row.Seq-1, row.Type, row.Payload); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -211,7 +198,7 @@ func TestHandoffColdReplayAndCorruptCommitBoundaries(t *testing.T) {
 				}
 				// The real file log encodes valid CRC and commit-head metadata
 				// for each injected row, independently of Core's reducer.
-				if _, err := bad.AppendEvent(t.Context(), source.TreeID, seq, kind, data); err != nil {
+				if _, err := appendFixtureEvent(bad, t.Context(), source.TreeID, seq, kind, data); err != nil {
 					t.Fatal(err)
 				}
 				seq++

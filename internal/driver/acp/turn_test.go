@@ -470,7 +470,6 @@ func TestWindowUsageIsValidatedWithoutBillingEvents(t *testing.T) {
 		s.PromptResult = json.RawMessage(`{"stopReason":"end_turn","usage":{"inputTokens":99,"outputTokens":42}}`)
 		writeScenario(t, f, s)
 		spec := f.spec(h.Ref())
-		spec.PriorUsage.TotalTokens = 42
 		h = bindTestTurn(t, d, spec)
 		var log eventLog
 		text, err := h.RunTurn(t.Context(), turnInput, driver.TurnOptions{Approve: unexpectedFixtureApproval, Emit: log.emit})

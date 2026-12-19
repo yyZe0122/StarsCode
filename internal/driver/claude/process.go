@@ -61,6 +61,10 @@ func startManaged(cmd *exec.Cmd) (*proctree.InteractiveProcess, <-chan bool, err
 	return p, refused, nil
 }
 
+func matchesVersion(expected string, reported any) bool {
+	return reported == expected && agentenv.CompatibleVersion(ID, expected)
+}
+
 func probeVersion(ctx context.Context, launch agentenv.Launch) (err error) {
 	if err := workError(ctx); err != nil {
 		return err
@@ -108,7 +112,7 @@ func probeVersion(ctx context.Context, launch agentenv.Launch) (err error) {
 		if line, ok := strings.CutSuffix(version, "\n"); ok {
 			version = strings.TrimSuffix(line, "\r")
 		}
-		if version != PinnedVersion && version != PinnedVersion+" (Claude Code)" {
+		if !matchesVersion(launch.ClaudeVersion, strings.TrimSuffix(version, " (Claude Code)")) {
 			return providerapi.WithFailure(errors.New("unexpected Claude version"), providerapi.OfficialFailure(ID, "version_mismatch"))
 		}
 		return workError(ctx)

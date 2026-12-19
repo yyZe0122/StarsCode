@@ -9,7 +9,7 @@ import (
 	"testing"
 
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
-	"github.com/yyZe0122/starscode/v2/internal/session"
+
 	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
@@ -45,14 +45,14 @@ func TestNativeTaskToolInputPrivacy(t *testing.T) {
 	writeSelectionConfig(t, config, fmt.Sprintf(`{"model":"test/model","provider":{"test":{"protocol":"openai-chat",
 		"options":{"baseURL":%q,"apiKey":"SENSITIVE-key"},"models":{"model":{}}}},"mcp":{"enabled":false},"chat":%s}`,
 		provider.URL, taskTreeChat(2, 8, 16)))
-	log, listener := session.NewMemoryTreeLog(), newTestListener()
+	log, listener := memorySQLite(t), newTestListener()
 	c := startTestCore(t, config, listener, log, openNative)
 	run := worktreeStart(t, c, dir, "root", nil)
 	awaitTurn(t, listener, run, completed)
 
 	rows := readTree(t, log, run.TreeID)
 	head := int64(len(rows))
-	sub := versionedPeer(t, listener, 6, "tree")
+	sub := versionedPeer(t, listener, localipc.GroupCore)
 	if got := subscribeWire(t, sub, "events", run.TreeID, 0); got.Mode != "replay" || got.HeadSeq != head {
 		t.Fatal("missing ordinary tree replay")
 	}
@@ -92,7 +92,7 @@ func TestNativeTaskToolInputPrivacy(t *testing.T) {
 	if !slices.Equal(states, []string{inputWithheld, inputWithheld, inputRecorded}) {
 		t.Fatalf("unexpected admissions: %v", states)
 	}
-	peer := versionedPeer(t, listener, 7, localipc.RootHistory)
+	peer := versionedPeer(t, listener, localipc.GroupCore)
 	page := historyPage(t, peer, localipc.RootHistoryParams{Workspace: dir, TreeID: run.TreeID, HeadSeq: head})
 	for _, record := range page.Records {
 		if strings.Contains(record.Text, "SENSITIVE-") {

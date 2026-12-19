@@ -25,7 +25,7 @@ func TestInteractionMixedHistoryRejectsDamagedLedger(t *testing.T) {
 		t.Fatal(err)
 	}
 	treeID := session.NewID()
-	log := session.NewMemoryTreeLog()
+	log := memorySQLite(t)
 	var seq int64
 	appendRow := func(kind string, value any) int64 {
 		t.Helper()
@@ -35,7 +35,7 @@ func TestInteractionMixedHistoryRejectsDamagedLedger(t *testing.T) {
 	}
 	selection := selectionRecord(driver.Selection{
 		Driver: driver.NativeID, Provider: "test", Model: "test/model", Role: driver.RoleGeneral,
-		RequestedMode: driver.Agent, Mode: driver.Agent, Permission: driver.AllEffects, BackendRef: treeID,
+		PermissionTier: driver.TierWork, PermissionRules: testPermissionRules, RequestedMode: driver.Agent, Mode: driver.Agent, Permission: driver.AllEffects, BackendRef: treeID,
 	})
 	rules := rulesRecord(emptyTaskRules())
 	budget := budgetRecord{Duration: time.Minute}
@@ -90,7 +90,7 @@ func TestInteractionMixedHistoryRejectsDamagedLedger(t *testing.T) {
 	}
 	appendRow(interactionRequested, request)
 	p := localipc.InteractionParams{TreeID: treeID, TaskID: cID, Kind: request.Kind, ID: request.ID}
-	cold := func(log *session.TreeLog) *Core {
+	cold := func(log *session.SQLiteStore) *Core {
 		t.Helper()
 		return startTestCore(t, config, newTestListener(), log, func(context.Context, string, string, agent.OpenOptions) (workspaceEngine, error) {
 			t.Error("cold interaction query opened Engine")
@@ -109,7 +109,7 @@ func TestInteractionMixedHistoryRejectsDamagedLedger(t *testing.T) {
 	for _, name := range []string{"lineage order", "parent admission", "request kind", "answer kind", "version", "missing version",
 		"duplicate answer", "resume before answer", "resume after cancel", "terminal with pending", "private event"} {
 		t.Run(name, func(t *testing.T) {
-			bad := session.NewMemoryTreeLog()
+			bad := memorySQLite(t)
 			for _, row := range rows {
 				payload := json.RawMessage(row.Payload)
 				var encodeErr error
@@ -137,7 +137,7 @@ func TestInteractionMixedHistoryRejectsDamagedLedger(t *testing.T) {
 				if encodeErr != nil {
 					t.Fatal(encodeErr)
 				}
-				if _, err := bad.AppendEvent(t.Context(), treeID, row.Seq-1, row.Type, payload); err != nil {
+				if _, err := appendFixtureEvent(bad, t.Context(), treeID, row.Seq-1, row.Type, payload); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -185,13 +185,13 @@ func TestInteractionReplayRejectsNoncanonicalDriverEventWithoutPublishing(t *tes
 			if err != nil {
 				t.Fatal(err)
 			}
-			log := session.NewMemoryTreeLog()
+			log := memorySQLite(t)
 			p := localipc.RunParams{TreeID: session.NewID(), RunID: session.NewID()}
 			start := startRecord{
 				RunID: p.RunID, InstanceID: session.NewID(), Workspace: path, WorkspaceID: workspaceID,
 				Selection: selectionRecord(driver.Selection{
 					Driver: driver.NativeID, Provider: "test", Model: "test/model", Role: driver.RoleGeneral,
-					RequestedMode: driver.Agent, Mode: driver.Agent, Permission: driver.AllEffects, BackendRef: p.TreeID,
+					PermissionTier: driver.TierWork, PermissionRules: testPermissionRules, RequestedMode: driver.Agent, Mode: driver.Agent, Permission: driver.AllEffects, BackendRef: p.TreeID,
 				}),
 				Rules: new(rulesRecord(emptyTaskRules())), Limits: &treeLimits{MaxDepth: 3, MaxTreeNodes: 8},
 				Budget: &budgetRecord{Duration: time.Minute}, SchedulerVersion: schedulerVersion,
@@ -202,7 +202,7 @@ func TestInteractionReplayRejectsNoncanonicalDriverEventWithoutPublishing(t *tes
 			listener := newTestListener()
 			hot := startTestCore(t, config, listener, log, memoryFactory)
 			before := taskTreeView(t, hot, p.TreeID)
-			peer := versionedPeer(t, listener, 4, "tree", localipc.HumanInteractions)
+			peer := versionedPeer(t, listener, localipc.GroupCore)
 			if got := subscribeWire(t, peer, "live", p.TreeID, before.Seq); got.HeadSeq != before.Seq || got.Mode != "replay" {
 				t.Fatalf("initial subscription = %+v", got)
 			}
@@ -210,7 +210,7 @@ func TestInteractionReplayRejectsNoncanonicalDriverEventWithoutPublishing(t *tes
 				RunID: p.RunID, Event: driver.Event{Type: "tool_start", Tool: "ask_user"},
 			})
 			bad := json.RawMessage(fmt.Sprintf(`{"run_id":%q,"event":{"type":"tool_end","tool":"ask_user",%s}}`, p.RunID, tc.fields))
-			if _, err := log.AppendEvent(t.Context(), p.TreeID, before.Seq+1, driverOutput, bad); err != nil {
+			if _, err := appendFixtureEvent(log, t.Context(), p.TreeID, before.Seq+1, driverOutput, bad); err != nil {
 				t.Fatal(err)
 			}
 
@@ -234,7 +234,7 @@ func TestInteractionReplayRejectsNoncanonicalDriverEventWithoutPublishing(t *tes
 			cold := startTestCore(t, config, coldListener, log, memoryFactory)
 			_, err = cold.Status(p)
 			requireCode(t, err, errStorage)
-			coldPeer := versionedPeer(t, coldListener, 4, "tree", localipc.HumanInteractions)
+			coldPeer := versionedPeer(t, coldListener, localipc.GroupCore)
 			frame := callWire(t, coldPeer, "cold", "subscribe", localipc.SubscribeParams{TreeID: p.TreeID})
 			if frame != (localipc.Error{RequestID: "cold", Code: "tree_not_found"}) {
 				t.Fatalf("cold replay published corrupt history: %#v", frame)
@@ -247,7 +247,7 @@ func TestInteractionSameTaskReentryAndCoreGeneration(t *testing.T) {
 	config, dir := t.TempDir(), t.TempDir()
 	writeTaskTreeConfig(t, config, "http://127.0.0.1", schedulerChat(1, 3, 16, 32))
 	synctest.Test(t, func(t *testing.T) {
-		log := session.NewMemoryTreeLog()
+		log := memorySQLite(t)
 		hot, l, d := startInteractionFixture(t, config, log)
 		started, root := openInteractionRoot(t, hot, d, localipc.StartTurnParams{Workspace: dir})
 		spec := taskSpec(driver.NativeID, driver.Agent)
@@ -272,7 +272,7 @@ func TestInteractionSameTaskReentryAndCoreGeneration(t *testing.T) {
 		if current.TaskID != old.TaskID || second.node.Seq <= first.node.Seq || current.ID == old.ID {
 			t.Fatalf("continuation reused the old invocation: old=%v new=%v", old, current)
 		}
-		peer := versionedPeer(t, l, 4, localipc.HumanInteractions)
+		peer := versionedPeer(t, l, localipc.GroupCore)
 		method, params := answerParams(old, "stale")
 		if got := callWire(t, peer, "old-id", method, params); !matchesCommandError(got, "old-id", string(errInteractionNotPending)) {
 			t.Fatalf("old ID got %+v", got)
@@ -301,7 +301,7 @@ func TestInteractionSameTaskReentryAndCoreGeneration(t *testing.T) {
 		}
 		rawServer, rawPeer := net.Pipe()
 		coldListener.incoming <- rawServer
-		newClient, err := localipc.NewClient(rawPeer, localipc.Hello{Major: 1, Minor: 4, Capabilities: []string{localipc.HumanInteractions}})
+		newClient, err := localipc.NewClient(rawPeer, localipc.Hello{Major: localipc.ProtocolMajor, Minor: localipc.ProtocolMinor, Capabilities: []string{localipc.GroupCore}})
 		if err != nil {
 			t.Fatal(err)
 		}

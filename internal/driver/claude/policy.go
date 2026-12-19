@@ -28,6 +28,42 @@ func bypassRefused(message string) bool {
 
 var builtinTools = []string{"Bash", "Write", "Edit", "NotebookEdit", "Read", "Glob", "Grep", "AskUserQuestion"}
 
+type requiredDenialsKey struct{}
+
+// Only whole-tool denials have both a direct CLI mapping and an active
+// list_permission_rules receipt. Do not translate path, command or MCP globs
+// into a different grammar or assume that bypass mode honors ask rules.
+func nativeDenials(rules driver.PermissionRuleSummary) ([]string, error) {
+	if !rules.Restricted {
+		return nil, nil
+	}
+	var names []string
+	for tool := range strings.SplitSeq(rules.DeniedTools, ",") {
+		switch tool {
+		case "shell":
+			names = append(names, "Bash")
+			if runtime.GOOS == "windows" {
+				names = append(names, "PowerShell")
+			}
+		case "read":
+			names = append(names, "Read")
+		case "write":
+			names = append(names, "Write")
+		case "edit":
+			names = append(names, "Edit", "NotebookEdit")
+		case "grep":
+			names = append(names, "Grep")
+		case "glob":
+			names = append(names, "Glob")
+		case "ask_user":
+			names = append(names, "AskUserQuestion")
+		default:
+			return nil, driver.OfficialPermissionUnavailable
+		}
+	}
+	return names, nil
+}
+
 func launchTools() string {
 	names := strings.Join(builtinTools, ",")
 	if runtime.GOOS == "windows" {
@@ -68,14 +104,15 @@ func (h *Handle) checkPermissionRules(ctx context.Context, frames <-chan streamF
 			if !frame.rootControl(h.ref) {
 				return errPermissionPolicy
 			}
-			return h.verifyPermissionRules(frame.Response)
+			required, _ := ctx.Value(requiredDenialsKey{}).([]string)
+			return h.verifyPermissionRules(frame.Response, required...)
 		default:
 			return errors.New("unexpected Claude Code frame during permission policy verification")
 		}
 	}
 }
 
-func (h *Handle) verifyPermissionRules(raw json.RawMessage) error {
+func (h *Handle) verifyPermissionRules(raw json.RawMessage, required ...string) error {
 	var reply struct {
 		Subtype  string `json:"subtype"`
 		ID       string `json:"request_id"`
@@ -146,6 +183,11 @@ func (h *Handle) verifyPermissionRules(raw json.RawMessage) error {
 	if (!denied["Agent"] && !denied["Task"]) || !denied["Workflow"] || !denied["SendMessage"] ||
 		(len(host) == 0 && !denied["mcp__*"]) {
 		return errPermissionPolicy
+	}
+	for _, name := range required {
+		if !denied[name] {
+			return errPermissionPolicy
+		}
 	}
 	h.taskApprovalRequired = ask
 	return nil

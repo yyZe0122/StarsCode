@@ -33,24 +33,25 @@ func TestCodexRecallRegistrationDigest(t *testing.T) {
 	}
 	spec := driver.TurnSpec{HostTools: driver.HostTools{RecallRegistered: true}}
 	tools = dynamicTools(spec.HostTools, false, "")
-	digest, err := registrationDigest("", spec, tools)
+	var binding Binding
+	digest, err := binding.registrationDigest("", spec, tools)
 	if err != nil || len(tools) != 1 || digest != ToolsSHA256(spec.HostTools, "") {
 		t.Fatal("independent registration", err)
 	}
 	for _, prior := range []string{"", ToolsSHA256(legacy, ""), digest} {
-		spec.PriorToolsSHA256 = prior
-		got, err := registrationDigest("thread", spec, tools)
+		binding.PriorToolsSHA256 = prior
+		got, err := binding.registrationDigest("thread", spec, tools)
 		if (err == nil) != (prior == digest) || err == nil && got != prior {
 			t.Fatal("resume registration drift", prior, err)
 		}
 	}
-	spec.PriorToolsSHA256 = ""
-	spec.ResumeHandoff = &driver.ResumePoint{TurnID: "turn", ToolsSHA256: digest}
-	if _, err := registrationDigest("thread", spec, tools); err != nil {
+	binding.PriorToolsSHA256 = ""
+	binding.ResumeHandoff = &Progress{TurnID: "turn", ToolsSHA256: digest}
+	if _, err := binding.registrationDigest("thread", spec, tools); err != nil {
 		t.Fatal(err)
 	}
-	spec.ResumeHandoff.ToolsSHA256 = ToolsSHA256(legacy, "")
-	if _, err := registrationDigest("thread", spec, tools); !errors.Is(err, driver.HandoffResumeUnverified) {
+	binding.ResumeHandoff.ToolsSHA256 = ToolsSHA256(legacy, "")
+	if _, err := binding.registrationDigest("thread", spec, tools); !errors.Is(err, driver.HandoffResumeUnverified) {
 		t.Fatal("resume accepted wrong handoff tools", err)
 	}
 }

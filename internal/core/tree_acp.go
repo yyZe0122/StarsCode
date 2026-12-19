@@ -1,13 +1,10 @@
 package core
 
 import (
-	"errors"
 	"strconv"
 	"strings"
 	"unicode/utf16"
 	"unicode/utf8"
-
-	"github.com/yyZe0122/starscode/v2/internal/driver"
 )
 
 // The local-command version identifies the host contract. An agent's
@@ -21,44 +18,8 @@ var v2LocalACP = acpProfileRecord{Name: v2LocalCommand, Version: "1"}
 
 func (p acpProfileRecord) localCommand() bool { return p == v2LocalACP }
 
-// Only an ordinary local command can participate in host task dispatch.
-// Its binding includes the profile and verified local scope, even on a child.
-func localACPBinding(selected driver.Selection, scope officialScope, b sessionBinding) bool {
-	_, model, _ := driver.SplitModelRef(selected.Model)
-	identity := bindingHash(v2ACPDriver, selected.Provider, v2LocalCommand, "local", model, string(scope))
-	return scope != "" && b.Identity == identity && b.AuthFields == "" && b.PermissionMode == "" &&
-		b.HostTools.TaskRegistered == (selected.Permission&driver.Task != 0)
-}
-
 func (p *acpProfileRecord) UnmarshalJSON(raw []byte) error {
 	return decodeRecordFields(raw, map[string]any{"name": &p.Name, "version": &p.Version}, nil)
-}
-
-func (s *treeState) checkACPProfile(row startRecord, rule v2DriverRule) error {
-	if rule.profile.Name == "" {
-		if row.ACPProfile != nil {
-			return errors.New("unexpected ACP profile on a non-ACP start")
-		}
-		return nil
-	}
-	p := row.ACPProfile
-	if p == nil {
-		return errors.New("missing committed ACP profile")
-	}
-	if p.localCommand() {
-		if !localACPBinding(driver.Selection(row.Selection), row.OfficialScope, row.Binding) ||
-			row.Profile != (profileRecord{}) || row.hasWorkflowHeader() || row.WorkflowAttempt != nil ||
-			row.Rules == nil || row.Rules.Bytes != 0 {
-			return errors.New("invalid local-command ACP root")
-		}
-	} else if (*p != (acpProfileRecord{}) && *p != rule.profile) || row.Binding.ACPModeSHA256 != "" || row.Binding.TurnEffort != "" ||
-		row.Selection.Permission&driver.Task != 0 || row.Binding.HostTools != (driver.HostTools{}) {
-		return errors.New("invalid committed ACP profile, version or selectors")
-	}
-	if bound, known := s.rootBackends[identityOf(driver.Selection(row.Selection))]; known && bound.acpProfile != *p {
-		return errors.New("committed ACP root changed its profile")
-	}
-	return nil
 }
 
 // encoding/json replaces malformed Unicode escapes, which could otherwise

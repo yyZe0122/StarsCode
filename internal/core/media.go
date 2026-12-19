@@ -61,6 +61,10 @@ func (c *Core) stagingMedia() mediaStore {
 // Keep the tree pinned through staging or lookup so deletion cannot leave a
 // new upload restricted to a tree that has already been removed.
 func (c *Core) withMediaScope(ctx context.Context, workspace, treeID string, use func(string, *treeState) error) error {
+	return c.mediaScope(ctx, workspace, treeID, false, use)
+}
+
+func (c *Core) mediaScope(ctx context.Context, workspace, treeID string, read bool, use func(string, *treeState) error) error {
 	if !c.beginActivity() {
 		return errClosing
 	}
@@ -68,18 +72,18 @@ func (c *Core) withMediaScope(ctx context.Context, workspace, treeID string, use
 	if err := context.Cause(ctx); err != nil {
 		return err
 	}
-	_, info, id, err := resolveWorkspace(workspace)
-	if err != nil {
+	w, err := c.historyWorkspace(workspace)
+	if err != nil || w.worktree.Status == session.RootWorktreeCleaned && (!read || treeID == "") {
 		return errInvalidWorkspace
 	}
-	key := workspaceKey(id)
+	key := workspaceKey(w.id)
 	if treeID == "" {
 		return use(key, nil)
 	}
 	if !idPattern.MatchString(treeID) {
 		return errMediaNotFound
 	}
-	w := sessionWorkspace{info, id}
+
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
 	stop := context.AfterFunc(c.life, func() { cancel(errClosing) })
@@ -133,7 +137,7 @@ func (c *Core) MediaUpload(p localipc.MediaUploadParams) (localipc.MediaUploadRe
 
 func (c *Core) MediaStat(ctx context.Context, p localipc.MediaStatParams) (localipc.MediaStatResult, error) {
 	var result localipc.MediaStatResult
-	err := c.withMediaScope(ctx, p.Workspace, p.TreeID, func(key string, s *treeState) error {
+	err := c.mediaScope(ctx, p.Workspace, p.TreeID, true, func(key string, s *treeState) error {
 		// A file alone is never evidence of a committed binding. A missing
 		// file likewise cannot retract a confirmed historical reference.
 		var ref providerapi.MediaRef

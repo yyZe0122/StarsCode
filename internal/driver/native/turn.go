@@ -6,6 +6,12 @@ import (
 
 	"github.com/yyZe0122/starscode/v2/internal/agent"
 	"github.com/yyZe0122/starscode/v2/internal/driver"
+	"github.com/yyZe0122/starscode/v2/internal/injectscan"
+	"github.com/yyZe0122/starscode/v2/internal/promptlang"
+	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
+	"github.com/yyZe0122/starscode/v2/internal/providers"
+	"github.com/yyZe0122/starscode/v2/internal/session"
+	"github.com/yyZe0122/starscode/v2/internal/tools"
 )
 
 type turnRunner struct {
@@ -27,7 +33,7 @@ func (r turnRunner) RunTurn(ctx context.Context, req driver.TurnRequest, opts dr
 	return r.run(ctx, req.SessionID, req.Input, agent.RunOptions{
 		PromptLanguage: opts.PromptLanguage,
 		Steering:       opts.Steering, Steered: opts.Steered,
-		Emit: opts.Emit, Ask: nativeAsk(opts.Ask),
+		Emit: opts.Emit, Ask: nativeAsk(opts.Ask), Approve: opts.Approve,
 		Attachments: opts.Attachments, Media: opts.Media, ReadMedia: opts.ReadMedia,
 		WriteImage: opts.WriteImage, GenerateImage: opts.GenerateImage, WorkflowPlanet: opts.WorkflowPlanet,
 	})
@@ -48,15 +54,38 @@ type Engine interface {
 	Run(context.Context, string, string, agent.RunOptions) (string, error)
 }
 
-type Driver struct{ engine Engine }
+type Progress struct {
+	LastMessageID int64
+	SHA256        string
+}
 
-func NewDriver(engine Engine) Driver { return Driver{engine: engine} }
+func (p Progress) record() driver.ResumePoint {
+	return driver.ResumePoint{LastMessageID: p.LastMessageID, NativeSHA256: p.SHA256}
+}
+
+type Binding struct {
+	CompactModel  string
+	ResumeHandoff *Progress
+}
+
+type Driver struct {
+	engine  Engine
+	binding Binding
+}
+
+func NewDriver(engine Engine, binding Binding) Driver {
+	if binding.ResumeHandoff != nil {
+		binding.ResumeHandoff = new(*binding.ResumeHandoff)
+	}
+	return Driver{engine: engine, binding: binding}
+}
 
 func (Driver) Describe() driver.Capabilities {
 	caps := agent.NativeCapabilities()
 	caps.CanBeChild = true
 	caps.HostTasks = true
 	caps.SupportsHandoff = true
+	caps.ProgressProof = true
 	return caps
 }
 
@@ -64,7 +93,7 @@ func (d Driver) Open(ctx context.Context, spec driver.TurnSpec) (driver.Handle, 
 	if err := spec.CheckHostTools(); err != nil {
 		return nil, err
 	}
-	if spec.ResumeHandoff != nil {
+	if d.binding.ResumeHandoff != nil {
 		return nil, driver.InvalidHandoff
 	}
 	if spec.Selection.BackendRef != "" {
@@ -84,11 +113,11 @@ func (d Driver) Resume(ctx context.Context, ref string, spec driver.TurnSpec) (d
 	if err := spec.CheckHostTools(); err != nil {
 		return nil, err
 	}
-	if point := spec.ResumeHandoff; point != nil {
+	if point := d.binding.ResumeHandoff; point != nil {
 		if spec.Child || spec.WorkflowPlanet || spec.WorkflowStar || ref == "" || ref != spec.Selection.BackendRef {
 			return nil, driver.BindingMismatch
 		}
-		if !point.ValidFor(driver.NativeID) {
+		if !point.record().NativeEvidence() {
 			return nil, driver.HandoffResumeUnverified
 		}
 	}
@@ -100,11 +129,14 @@ func (d Driver) Resume(ctx context.Context, ref string, spec driver.TurnSpec) (d
 	return d.handle(ref, spec), nil
 }
 
-func (d Driver) handle(ref string, spec driver.TurnSpec) turnHandle {
+func (d Driver) handle(ref string, spec driver.TurnSpec) Handle {
 	spec.Selection.BackendRef = ref
-	h := turnHandle{engine: d.engine, selection: spec.Selection, compactModel: spec.CompactModel, rules: spec.Rules, tools: spec.HostTools}
-	if spec.ResumeHandoff != nil {
-		h.resumeHandoff = new(*spec.ResumeHandoff)
+	if spec.RequireApproval && spec.Selection.EffectiveTier() == driver.TierFull {
+		spec.Selection.PermissionTier = driver.TierWork
+	}
+	h := Handle{engine: d.engine, selection: spec.Selection, compactModel: d.binding.CompactModel, rules: spec.Rules, tools: spec.HostTools}
+	if d.binding.ResumeHandoff != nil {
+		h.resumeHandoff = new(d.binding.ResumeHandoff.record())
 	}
 	if spec.Effort != nil {
 		h.effort = new(*spec.Effort)
@@ -112,7 +144,16 @@ func (d Driver) handle(ref string, spec driver.TurnSpec) turnHandle {
 	return h
 }
 
-type turnHandle struct {
+// The scheduler supplies these only once the invocation owns its slot.
+// The budget is the remaining ceiling, including previous candidate attempts.
+type RootOptions struct {
+	CandidateBudget *driver.TaskBudget
+	ResolveImport   driver.ResolveImport
+	BeforeWrite     tools.FileCheckpointHook
+}
+
+type Handle struct {
+	root          RootOptions
 	engine        Engine
 	tools         driver.HostTools
 	selection     driver.Selection
@@ -124,9 +165,18 @@ type turnHandle struct {
 	resumeHandoff *driver.ResumePoint
 }
 
-func (h turnHandle) Ref() string { return h.selection.BackendRef }
+func (h Handle) WithRoot(options RootOptions) Handle {
+	h.root = options
+	return h
+}
 
-func (h turnHandle) RunTurn(ctx context.Context, input string, opts driver.TurnOptions) (string, error) {
+func (h Handle) Ref() string { return h.selection.BackendRef }
+
+func (h Handle) RunTurn(ctx context.Context, input string, opts driver.TurnOptions) (string, error) {
+	if opts.ResolveImport != nil || opts.Candidate {
+		return "", driver.InvalidSelection
+	}
+	opts.Candidate = h.root.CandidateBudget != nil
 	if !h.tools.Ready(opts) {
 		return "", driver.PermissionUnsupported
 	}
@@ -134,7 +184,7 @@ func (h turnHandle) RunTurn(ctx context.Context, input string, opts driver.TurnO
 		return "", driver.InvalidSelection
 	}
 	hasMedia := len(opts.Attachments) != 0 || opts.Media != nil
-	if opts.ResolveImport != nil && (!h.canImport || opts.Handoff != nil || hasMedia || opts.WriteImage != nil ||
+	if h.root.ResolveImport != nil && (!h.canImport || opts.Handoff != nil || hasMedia || opts.WriteImage != nil ||
 		opts.HandoffApplied == nil || opts.Candidate || opts.Steered || opts.WorkflowPlanet || opts.Tasks.WorkflowStar ||
 		opts.Tasks.Parent.TaskID != opts.Tasks.Parent.TreeID) {
 		return "", driver.InvalidHandoff
@@ -142,19 +192,40 @@ func (h turnHandle) RunTurn(ctx context.Context, input string, opts driver.TurnO
 	if h.resumeHandoff != nil && opts.Handoff == nil || opts.Handoff != nil && (!h.opened && h.resumeHandoff == nil || hasMedia) {
 		return "", driver.InvalidHandoff
 	}
+	if h.root.BeforeWrite != nil {
+		ctx = WithCheckpoint(ctx, h.root.BeforeWrite, nil)
+	}
+	if !opts.Candidate && len(opts.Attachments) != 0 && !opts.Attachments[0].IsVideo() {
+		// Delay private replay until the provider accepts the full image request.
+		ctx = providers.WithImageReady(session.WithPendingImage(ctx, h.Ref()))
+	}
 	return h.engine.Run(ctx, h.Ref(), input, agent.RunOptions{
 		ModelCall:      opts.ModelCall,
 		PromptLanguage: opts.PromptLanguage,
 		Steering:       opts.Steering, Steered: opts.Steered,
-		Emit: opts.Emit, Ask: nativeAsk(opts.Ask), Selection: &h.selection, Tasks: opts.Tasks, Rules: &h.rules,
-		CompactModel: h.compactModel, RecallContext: opts.RecallContext,
-		Effort: h.effort, Candidate: opts.Candidate, CandidateRootBudget: opts.CandidateRootBudget,
+		Emit: opts.Emit, Ask: nativeAsk(opts.Ask), Approve: opts.Approve, Selection: &h.selection, Tasks: opts.Tasks, Rules: &h.rules,
+		CompactModel: h.compactModel, CheckCompact: opts.CheckCompact, SkipHistoryMedia: opts.SkipHistoryMedia, RecallContext: opts.RecallContext,
+		Effort: h.effort, Candidate: opts.Candidate, CandidateRootBudget: h.root.CandidateBudget,
 		Attachments: opts.Attachments, Media: opts.Media, ReadMedia: opts.ReadMedia,
 		WriteImage: opts.WriteImage, GenerateImage: opts.GenerateImage, WorkflowPlanet: opts.WorkflowPlanet,
-		RulesApplied: opts.RulesApplied, Handoff: opts.Handoff, ResolveImport: opts.ResolveImport, HandoffApplied: opts.HandoffApplied,
+		RulesApplied: opts.RulesApplied, Handoff: opts.Handoff, ResolveImport: h.root.ResolveImport, HandoffApplied: opts.HandoffApplied,
 		ResumeHandoff: h.resumeHandoff, CommitProgress: opts.CommitProgress, ChildFinal: opts.ChildFinal,
 	})
 }
 
 // Close releases the turn handle. Core owns the shared workspace Engine.
-func (turnHandle) Close(context.Context) error { return nil }
+func (Handle) Close(context.Context) error { return nil }
+
+// Unprofiled tasks use the Engine's workspace rules. A profile always
+// supplies its final bundle, even when that bundle is explicitly empty.
+func TaskRules(lang promptlang.Language, configDir string, node driver.AdmittedNode, profile driver.ProfileRef, prompt string, observe injectscan.Observer) (*driver.RuleBundle, error) {
+	if profile == (driver.ProfileRef{}) {
+		return nil, nil
+	}
+	rules, err := providerconfig.ResolveRulesFor(lang, configDir, node.Workspace, node.Selection, &profile, prompt, observe)
+	if err != nil {
+		// Parser details can include names from the frozen prompt.
+		return nil, driver.RulesError
+	}
+	return &rules, nil
+}

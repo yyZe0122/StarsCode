@@ -191,7 +191,15 @@ func TestNativeSettledFileEvidence(t *testing.T) {
 		return respond(h, "final")
 	}}))
 	var proofs []driver.ToolEvidence
-	_, err := e.Run(t.Context(), s.ID, "start", RunOptions{Emit: func(event Event) {
+	approvals := 0
+	_, err := e.Run(t.Context(), s.ID, "start", RunOptions{PermissionTier: driver.TierWork, Approve: func(_ context.Context, req driver.ApprovalRequest) (driver.ApprovalDecision, error) {
+		approvals++
+		if req.Summary != fmt.Sprintf("read %q", outside) || req.Effects != 0 {
+			t.Errorf("unexpected approval request: %+v", req)
+			return driver.Deny, nil
+		}
+		return driver.Allow, nil
+	}, Emit: func(event Event) {
 		if event.ToolEvidence != nil {
 			if event.Type != "tool_end" {
 				t.Errorf("unexpected proof on %s", event.Type)
@@ -199,8 +207,8 @@ func TestNativeSettledFileEvidence(t *testing.T) {
 			proofs = append(proofs, *event.ToolEvidence)
 		}
 	}})
-	if err != nil || len(proofs) != 4 {
-		t.Fatal(err, proofs)
+	if err != nil || len(proofs) != 4 || approvals != 1 {
+		t.Fatal(err, proofs, approvals)
 	}
 	digest := fmt.Sprintf("%x", sha256.Sum256([]byte(body)))
 	for i, name := range []string{"write", "read"} {

@@ -24,7 +24,8 @@ const (
 	errGitUnavailable   = localipc.CommandError("git_unavailable")
 	errGitFailed        = localipc.CommandError("git_failed")
 	errDiffStale        = localipc.CommandError("diff_stale")
-	diffFileLimit       = 1 << 20
+	diffFileLimit       = 8 << 20
+	diffPageLimit       = min(512, localipc.MaxDiffEntries)
 )
 
 // WorkspaceDiff does not acquire an Engine, a session or a task workspace.
@@ -45,7 +46,7 @@ func workspaceGitQuery[T any](ctx context.Context, c *Core, read func(context.Co
 		return result, errClosing
 	}
 	defer c.endActivity()
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	stop := context.AfterFunc(c.life, cancel)
 	defer stop()
@@ -176,7 +177,7 @@ func listDiffEntries(ctx context.Context, raw []byte, root, workspaceID, wanted 
 			count++
 		}
 		pathBytes += count * len(name)
-		if pathBytes > localipc.MaxDiffPathBytes || len(page.Staged)+len(page.Unstaged)+len(page.Untracked)+count > localipc.MaxDiffEntries {
+		if pathBytes > localipc.MaxDiffPathBytes || len(page.Staged)+len(page.Unstaged)+len(page.Untracked)+count > diffPageLimit {
 			page.Truncated = true
 			break
 		}

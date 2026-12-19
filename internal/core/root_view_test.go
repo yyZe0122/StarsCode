@@ -11,7 +11,6 @@ import (
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
-	"github.com/yyZe0122/starscode/v2/internal/session"
 )
 
 const rootViewRequestID = "root-view"
@@ -32,9 +31,9 @@ func TestRootViewCommittedTurnProjectionAndSubscription(t *testing.T) {
 	config, dir, other := t.TempDir(), t.TempDir(), t.TempDir()
 	writeTaskTreeConfig(t, config, "http://127.0.0.1", taskTreeChat(4, 16, 0))
 	synctest.Test(t, func(t *testing.T) {
-		log := session.NewMemoryTreeLog()
+		log := memorySQLite(t)
 		c, l, d := startInteractionFixture(t, config, log)
-		peer := versionedPeer(t, l, 7, "tree", localipc.RootView, localipc.HumanInteractions)
+		peer := versionedPeer(t, l, localipc.GroupCore)
 		start, root := openInteractionRoot(t, c, d, localipc.StartTurnParams{Workspace: dir})
 		p := localipc.RootViewParams{Workspace: dir, TreeID: start.TreeID}
 		const opening = "根"
@@ -67,7 +66,7 @@ func TestRootViewCommittedTurnProjectionAndSubscription(t *testing.T) {
 		requireRootViewWireError(t, peer, localipc.RootViewParams{Workspace: other, TreeID: start.TreeID}, "not_found")
 
 		_, oldListener, oldDriver := startInteractionFixture(t, config, log)
-		oldPeer := versionedPeer(t, oldListener, 7, localipc.RootView)
+		oldPeer := versionedPeer(t, oldListener, localipc.GroupCore)
 		requireRootViewWireError(t, oldPeer, p, "run_unresolved")
 		if oldDriver.opened.Load() != 0 || oldDriver.resumed.Load() != 0 {
 			t.Fatal("a successor started a backend for the abandoned run")
@@ -170,7 +169,7 @@ func TestRootViewHandoffFollowsCommittedDelivery(t *testing.T) {
 		targetDriver := &interactionDriver{calls: make(chan interactionInvocation, 1)}
 		l := newTestListener()
 		c, err := start(t.Context(), config, startOptions{
-			listen: l.listen, log: session.NewMemoryTreeLog(),
+			listen: l.listen, log: memorySQLite(t),
 			drivers: []driverAdapter{testAdapter("ledger", rootViewHandoffDriver{sourceDriver}), testAdapter("target", rootViewHandoffDriver{targetDriver})},
 			history: v2DriverRules{
 				"ledger": {canBeChild: true, hostTasks: true, handoff: true},
@@ -181,7 +180,7 @@ func TestRootViewHandoffFollowsCommittedDelivery(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { _ = c.Close() })
-		peer := versionedPeer(t, l, 7, localipc.RootView, localipc.TurnSelection, localipc.TurnHandoff)
+		peer := versionedPeer(t, l, localipc.GroupCore)
 		source, first := openInteractionRoot(t, c, sourceDriver, localipc.StartTurnParams{Workspace: dir})
 		first.finish <- struct{}{}
 		synctest.Wait()

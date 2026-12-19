@@ -27,7 +27,7 @@ func TestConfigDiagnosticsIPC(t *testing.T) {
 		t.Fatal("configuration diagnostics unavailable")
 	}
 	connect := func() *localipc.Client {
-		return versionedPeer(t, listener, 7, localipc.ConfigManage, localipc.ConfigCatalog)
+		return versionedPeer(t, listener, localipc.GroupProfiles)
 	}
 	peer := connect()
 	write := func(id, method string, params any) localipc.ConfigWriteReceipt {

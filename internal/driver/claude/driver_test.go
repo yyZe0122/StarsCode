@@ -138,12 +138,14 @@ func (f fixture) setMode(t *testing.T, mode string) {
 	writeTestFile(t, filepath.Join(f.workspace, "fixture-scenario.json"), data, 0o600)
 }
 
-func (f fixture) backend() Driver { return NewDriver(f.instance, f.configDir, false) }
+func (f fixture) backend() Driver {
+	return NewDriver(f.instance, f.configDir, false, Binding{ModelID: testModel})
+}
 
 func (f fixture) spec(ref string) driver.TurnSpec {
-	return driver.TurnSpec{Workspace: f.workspace, ModelID: testModel, Selection: driver.Selection{
+	return driver.TurnSpec{Workspace: f.workspace, Selection: driver.Selection{
 		Driver: ID, Provider: "work", Model: "work/" + testModel, Role: driver.RoleGeneral,
-		RequestedMode: driver.Agent, Mode: driver.Agent, Permission: driver.MutatingEffects, BackendRef: ref,
+		RequestedMode: driver.Agent, Mode: driver.Agent, Permission: driver.MutatingEffects, PermissionTier: driver.TierFull, BackendRef: ref,
 	}}
 }
 
@@ -206,6 +208,68 @@ func (f fixture) checkStopped(t *testing.T, probes, sessions int) {
 	}
 }
 
+func TestClaudePermissionTiersAndRestrictions(t *testing.T) {
+	for _, tc := range []struct {
+		tier            driver.PermissionTier
+		requireApproval bool
+		mode            string
+	}{{"", false, "bypassPermissions"}, {driver.TierWork, false, "default"}, {driver.TierFull, false, "bypassPermissions"}, {driver.TierFull, true, "default"}} {
+		f := newFixture(t, "")
+		spec := f.spec("")
+		spec.Selection.PermissionTier, spec.RequireApproval = tc.tier, tc.requireApproval
+		h, err := f.backend().Open(t.Context(), spec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := h.Close(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		handle := h.(*Handle)
+		if handle.permissionMode != tc.mode {
+			t.Fatalf("tier %s => %s, want %s", tc.tier, handle.permissionMode, tc.mode)
+		}
+		if err := handle.observePolicy(streamFrame{Type: "system", Subtype: "status", SessionID: new(h.Ref()), PermissionMode: "other"}); !errors.Is(err, driver.OfficialPermissionUnavailable) {
+			t.Fatal("changed permission mode accepted", err)
+		}
+		for _, event := range f.events(t) {
+			if event.Kind == "session" && !slices.Equal(event.Args, wantSessionArgs("--session-id="+h.Ref(), tc.mode)) {
+				t.Fatalf("wrong permission args: %v", event.Args)
+			}
+		}
+	}
+	f := newFixture(t, "")
+	spec := f.spec("")
+	spec.Selection.PermissionRules = driver.PermissionRuleSummary{Restricted: true}
+	if h, err := f.backend().Open(t.Context(), spec); h != nil || !errors.Is(err, driver.OfficialPermissionUnavailable) {
+		t.Fatal("unrepresentable rule admitted", err)
+	}
+	f.checkStopped(t, 0, 0)
+	spec.Selection.PermissionRules.DeniedTools = "write"
+	if h, err := f.backend().Open(t.Context(), spec); h != nil || !errors.Is(err, driver.OfficialPermissionUnavailable) {
+		t.Fatal("missing active Write denial accepted", err)
+	}
+	f.checkStopped(t, 1, 1)
+	for _, inactive := range []bool{false, true} {
+		f := newFixture(t, "")
+		withTaskRule(t, f, "turn-normal", "deny", "Write", inactive)
+		request := f.spec("")
+		request.Selection.PermissionRules = spec.Selection.PermissionRules
+		h, err := f.backend().Open(t.Context(), request)
+		if inactive {
+			if h != nil || !errors.Is(err, driver.OfficialPermissionUnavailable) {
+				t.Fatal("inactive Write denial accepted", err)
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatal("active Write denial rejected", err)
+		}
+		if err := h.Close(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 func TestAdmissionBeforeLaunch(t *testing.T) {
 	f := newFixture(t, "")
 	other, err := f.snapshot.OfficialInstance(providerconfig.CodexDriver, "other")
@@ -228,9 +292,11 @@ func TestAdmissionBeforeLaunch(t *testing.T) {
 		{name: "wrong selection driver", edit: func(_ *Driver, s *driver.TurnSpec) { s.Selection.Driver = "codex" }, want: driver.BindingMismatch},
 		{name: "wrong provider", edit: func(_ *Driver, s *driver.TurnSpec) { s.Selection.Provider = "sibling" }, want: driver.BindingMismatch},
 		{name: "malformed model reference", edit: func(_ *Driver, s *driver.TurnSpec) { s.Selection.Model = "work/" }, want: driver.BindingMismatch},
-		{name: "wire model mismatch", edit: func(_ *Driver, s *driver.TurnSpec) { s.ModelID = "other" }, want: driver.BindingMismatch},
-		{name: "control character in model", edit: func(_ *Driver, s *driver.TurnSpec) { s.Selection.Model, s.ModelID = "work/x\x00y", "x\x00y" }, want: driver.BindingMismatch},
-		{name: "flag as model", edit: func(_ *Driver, s *driver.TurnSpec) { s.Selection.Model, s.ModelID = "work/--continue", "--continue" }, want: driver.BindingMismatch},
+		{name: "wire model mismatch", edit: func(d *Driver, _ *driver.TurnSpec) { d.binding.ModelID = "other" }, want: driver.BindingMismatch},
+		{name: "control character in model", edit: func(d *Driver, s *driver.TurnSpec) { s.Selection.Model, d.binding.ModelID = "work/x\x00y", "x\x00y" }, want: driver.BindingMismatch},
+		{name: "flag as model", edit: func(d *Driver, s *driver.TurnSpec) {
+			s.Selection.Model, d.binding.ModelID = "work/--continue", "--continue"
+		}, want: driver.BindingMismatch},
 		{name: "open with ref", ref: unknownUUID, want: driver.BindingMismatch},
 		{name: "resume without ref", resume: true, want: driver.BindingMismatch},
 		{name: "resume with invalid ref", resume: true, ref: "anything", want: driver.BindingMismatch},
@@ -268,6 +334,18 @@ func TestAdmissionBeforeLaunch(t *testing.T) {
 	if len(f.events(t)) != 0 {
 		t.Fatal("invalid admission launched the fixture")
 	}
+}
+
+func TestBindingScopeMismatchStopsBeforeVersionProbe(t *testing.T) {
+	f := newFixture(t, "")
+	d := f.backend()
+	// An isolated launch has no local scope. A prior local binding cannot follow it.
+	d.binding.Scope = strings.Repeat("a", 64)
+	h, err := d.Open(t.Context(), f.spec(""))
+	requireFailure(t, h, err, driver.BindingMismatch, "")
+	h, err = d.Resume(t.Context(), unknownUUID, f.spec(unknownUUID))
+	requireFailure(t, h, err, driver.BindingMismatch, "")
+	f.checkStopped(t, 0, 0)
 }
 
 func TestCapabilitiesAndSelection(t *testing.T) {

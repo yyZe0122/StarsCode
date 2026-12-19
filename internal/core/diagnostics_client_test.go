@@ -12,7 +12,6 @@ import (
 	"github.com/yyZe0122/starscode/v2/internal/coreclient"
 	"github.com/yyZe0122/starscode/v2/internal/diagnostics"
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
-	"github.com/yyZe0122/starscode/v2/internal/session"
 )
 
 func openDiagnosticsClient(t *testing.T, dir string, ephemeral bool) (*Core, *coreclient.Client, coreclient.Redial) {
@@ -31,7 +30,7 @@ func openDiagnosticsClient(t *testing.T, dir string, ephemeral bool) (*Core, *co
 		dial = c.DialEphemeralLogs
 	} else {
 		l := newTestListener()
-		c = startTestCore(t, dir, l, session.NewMemoryTreeLog(), memoryFactory)
+		c = startTestCore(t, dir, l, memorySQLite(t), memoryFactory)
 		dial = func(context.Context) (net.Conn, error) {
 			server, peer := net.Pipe()
 			l.incoming <- server
@@ -40,7 +39,7 @@ func openDiagnosticsClient(t *testing.T, dir string, ephemeral bool) (*Core, *co
 		conn, _ = dial(t.Context())
 	}
 	main, err := coreclient.Open(t.Context(), conn, coreclient.Handshake{
-		MinMinor: 7, MaxMinor: 7, Capabilities: []string{"tree", localipc.ConfigCatalog},
+		Capabilities: []string{localipc.GroupCore, localipc.GroupProfiles},
 	}, nil)
 	if err != nil {
 		t.Fatal(err)

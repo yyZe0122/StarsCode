@@ -142,17 +142,17 @@ func TestWorkflowControlModelAndTerminate(t *testing.T) {
 		if strings.Contains(call.request.Input, "SENSITIVE") != private || tree.state.selection.Model != model {
 			t.Fatal("supervisor model or input applied to the wrong attempt")
 		}
-		requireAdmissionInput(t, c.log.(*session.TreeLog), call.tasks.Parent, inputUnrecorded, "")
+		requireAdmissionInput(t, c.log.(*session.SQLiteStore), call.tasks.Parent, inputUnrecorded, "")
 		return localipc.WorkflowDecideParams{Workspace: dir, TreeID: run.TreeID, PendingID: r.PendingID(), ExpectedStateSeq: r.StateSeq}
 	}
 	close((<-calls).finish)
 	waitTaskLease(t, c, run)
 	r := tree.state.workflow
 	p := localipc.WorkflowDecideParams{Workspace: dir, TreeID: run.TreeID, PendingID: r.PendingID(), ExpectedStateSeq: r.StateSeq, Action: "amend",
-		Args: localipc.WorkflowDecisionArgs{NodeID: "star", Model: "test/missing", Input: "SENSITIVE"}}
-	requireCode(t, c.WorkflowDecide(p), "unknown_model")
+		Args: localipc.WorkflowDecisionArgs{NodeID: "star", Model: "missing/model", Input: "SENSITIVE"}}
+	requireCode(t, c.WorkflowDecide(p), "unknown_provider")
 	p.Args.Model = "test/next"
-	peer, err := localipc.NewClient(conn, localipc.Hello{Major: 1, Minor: 7, Capabilities: []string{localipc.WorkflowsControl}})
+	peer, err := localipc.NewClient(conn, localipc.Hello{Major: localipc.ProtocolMajor, Minor: localipc.ProtocolMinor, Capabilities: []string{localipc.GroupWorkflows}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -209,7 +209,7 @@ func workflowControlFixture(t *testing.T, config, id string) (startRecord, taskA
 }
 
 func TestWorkflowControlResolveRun(t *testing.T) {
-	config, id, log := t.TempDir(), session.NewID(), session.NewMemoryTreeLog()
+	config, id, log := t.TempDir(), session.NewID(), memorySQLite(t)
 	root, _, _ := workflowControlFixture(t, config, id)
 	appendSelectionTestRow(t, log, id, 0, runStarted, root)
 	c := startTestCore(t, config, newTestListener(), log, noACPBackend(t))

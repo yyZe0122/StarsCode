@@ -10,7 +10,6 @@ import (
 	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/injectscan"
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
-	"github.com/yyZe0122/starscode/v2/internal/platform/agentenv"
 	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
 )
 
@@ -159,20 +158,11 @@ func (c *Core) editModelRule(p localipc.ModelRuleDraft, preview string) (out loc
 	out.Role, out.ExpectedRevision, out.PreviewRevision = selected.Role, p.ExpectedRevision, change.PreviewRevision()
 	out.Sources, out.Overrides = summary.Sources, summary.Overrides
 	out.Bytes, out.SHA256, out.Truncated = summary.Bytes, summary.SHA256, summary.Truncated
-	out.EmptyRulesRequired = selected.Driver == providerconfig.AntigravityDriver
-	if selected.Driver == providerconfig.ACPDriver {
-		product, ok := agentenv.DescribeACPProfile(instance.Profile)
-		out.EmptyRulesRequired = !ok || !product.Capabilities.SystemPromptAppend
-	}
-	out.Blocked = out.EmptyRulesRequired && (out.Bytes != 0 || strings.TrimSpace(p.Text) != "")
 	if preview == "" {
 		return out, "", nil
 	}
 	if preview != out.PreviewRevision {
 		return out, "", localipc.CommandError("config_conflict")
-	}
-	if out.Blocked {
-		return out, "", localipc.CommandError("permission_unsupported")
 	}
 	if c.life.Err() != nil {
 		return out, "", errClosing

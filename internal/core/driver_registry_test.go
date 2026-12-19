@@ -30,7 +30,7 @@ func testAdapter(id string, backend driver.Driver) driverAdapter {
 			selected.Model, selected.Provider = resolved.SelectionRef, resolved.ProviderID
 			return driverBinding{
 				selection: selected, modelID: resolved.ModelID,
-				bind: func(*workspace, string, *rootBackend) (driver.Driver, error) { return backend, nil },
+				bind: func(driverOpen) (driver.Driver, error) { return backend, nil },
 			}, nil
 		},
 	}
@@ -124,7 +124,7 @@ func TestIndependentChildAndHostTaskCapabilities(t *testing.T) {
 			Modes: []driver.Mode{driver.Agent}, Effects: driver.MutatingEffects, CanBeChild: true,
 		}}
 		leaf := testAdapter("leaf-only", leafDriver{backend})
-		log := session.NewMemoryTreeLog()
+		log := memorySQLite(t)
 		c, err := start(t.Context(), config, startOptions{
 			listen: newTestListener().listen, log: log,
 			drivers: []driverAdapter{host, leaf},
@@ -382,7 +382,7 @@ func TestReportingHandleCommitsCleanupFailure(t *testing.T) {
 			if tc.record {
 				history[adapter.id] = v2DriverRule{canBeChild: true, reclaim: true}
 			}
-			log := session.NewMemoryTreeLog()
+			log := memorySQLite(t)
 			calls := make(chan driverCall, 1)
 			c := startRegistryCore(t, config, startOptions{
 				log: log, drivers: []driverAdapter{adapter}, history: history, factory: registryTestEngine(calls),
@@ -462,8 +462,8 @@ func TestUnconfirmedStartClosesAndPreservesCleanupError(t *testing.T) {
 	config, dir := t.TempDir(), t.TempDir()
 	writeTaskTreeConfig(t, config, "http://127.0.0.1", taskTreeChat(3, 16, 0))
 	synctest.Test(t, func(t *testing.T) {
-		log := session.NewMemoryTreeLog()
-		mock := logHook{TreeLog: log, append: func(_ context.Context, _ string, seq int64, typ string, raw json.RawMessage) (session.TreeEvent, error) {
+		log := memorySQLite(t)
+		mock := logHook{SQLiteStore: log, append: func(_ context.Context, _ string, seq int64, typ string, raw json.RawMessage) (session.TreeEvent, error) {
 			return session.TreeEvent{Seq: seq + 1, Type: typ, Payload: raw, At: "2026-01-01T00:00:00Z"}, session.ErrTreeCommitUnknown
 		}}
 		backend := &countingDriver{caps: driver.Capabilities{Modes: []driver.Mode{driver.Agent}, Effects: driver.AllEffects}}

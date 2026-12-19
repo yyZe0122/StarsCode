@@ -58,7 +58,7 @@ func (s *treeState) applyRecall(seq int64, row recallRecord) {
 	id := identityOf(s.selection)
 	for _, ref := range row.Refs {
 		src, _, _ := h.resolve(ref)
-		h.exposed[sharedExposure{id, src.seq}] = true
+		h.expose(src.seq, id)
 	}
 }
 

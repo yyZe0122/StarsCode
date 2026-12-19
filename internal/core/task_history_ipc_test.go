@@ -38,7 +38,7 @@ func openTaskHistoryClient(t *testing.T, config string, ephemeral bool) (*Core, 
 		conn = peer
 	}
 	client, err := coreclient.Open(t.Context(), conn, coreclient.Handshake{
-		MinMinor: 7, MaxMinor: 7, Capabilities: []string{"tree", localipc.RootHistory, localipc.TaskHistory, localipc.TurnRules},
+		Capabilities: []string{localipc.GroupCore},
 	}, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -141,7 +141,7 @@ func TestTaskHistoryIPCMixedDriverReplay(t *testing.T) {
 		if in != nil {
 			ctx = session.WithTreeInput(ctx, *in.body)
 		}
-		if _, err := log.AppendEvent(ctx, tree, seq, typ, raw); err != nil {
+		if _, err := appendFixtureEvent(log, ctx, tree, seq, typ, raw); err != nil {
 			t.Fatal(err)
 		}
 		seq++
@@ -268,7 +268,7 @@ func TestTaskHistoryIPCMixedDriverReplay(t *testing.T) {
 func TestTaskHistoryIPCMissingInlineBody(t *testing.T) {
 	config := t.TempDir()
 	c, client := openTaskHistoryClient(t, config, true)
-	log := c.log.(*session.TreeLog)
+	log := c.log.(*session.SQLiteStore)
 	tree := session.NewID()
 	root, _ := treeInputFixture(t, tree, 1)
 	appendSelectionTestRow(t, log, tree, 0, runStarted, root)

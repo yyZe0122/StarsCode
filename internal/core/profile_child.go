@@ -84,7 +84,6 @@ type childParent struct {
 	workflow      bool
 	workflowModel string
 	rulesReady    bool
-	limitedSteps  bool
 	// Effective policy for this call, including ancestor restrictions.
 	requireApproval bool
 }
@@ -96,7 +95,7 @@ func (s *treeState) childParent(id string, adapter driverAdapter) childParent {
 		selection: call.selection, adapter: adapter, limits: s.limits, depth: node.depth, nodes: len(s.nodes),
 		isolated: node.worktreeOwner != "", rulesReady: adapter.kind != officialDriver || s.rulesReady(id),
 		requireApproval: call.requireApproval,
-		limitedSteps:    call.budget.LimitedSteps, workflow: s.workflow != nil, workflowModel: s.firstRoot.Model,
+		workflow:        s.workflow != nil, workflowModel: s.firstRoot.Model,
 	}
 }
 
@@ -111,11 +110,6 @@ type childChoice struct {
 // prepareChild is shared by admission and preflight. It needs a verified
 // parent and a known snapshot, and never binds a backend or reads AGENTS.
 func (c *Core) prepareChild(snapshot *providerconfig.Snapshot, parent childParent, req NodeSpec, first taskNode, id string, profile *agentprofile.ProfileV1) (childChoice, error) {
-	// Keep frozen children and workflow steps independent of the policy
-	// for a new ordinary delegation, even for an exact project reference.
-	if !parent.workflow && req.TaskID == "" && req.ProfileRef != nil && req.ProfileRef.Scope == driver.ProjectScope {
-		return childChoice{}, driver.PermissionUnsupported
-	}
 	if parent.adapter.kind == officialDriver && !parent.rulesReady {
 		return childChoice{}, fmt.Errorf("%s task admission requires confirmed per-turn rules", parent.adapter.name)
 	}
@@ -152,7 +146,7 @@ func (c *Core) planSelectedChild(ctx context.Context, snapshot *providerconfig.S
 		if req.Worktree != nil {
 			return none, driver.WorktreeBindingMismatch
 		}
-		if req.Selection.Role != "" || req.Selection.Model != "" && profile.Binding.Slot != agentprofile.DefaultSlot {
+		if req.Selection.Role != "" {
 			return none, driver.BindingMismatch
 		}
 	}
@@ -160,7 +154,7 @@ func (c *Core) planSelectedChild(ctx context.Context, snapshot *providerconfig.S
 		return none, driver.BindingMismatch
 	}
 	if resume {
-		if err := c.verifySession(snapshot, first.selection, first.binding); err != nil {
+		if err := c.verifyConnection(snapshot, first.selection, first.binding); err != nil {
 			return none, err
 		}
 		isolate = first.worktreeOwner == req.TaskID
@@ -174,6 +168,12 @@ func (c *Core) planSelectedChild(ctx context.Context, snapshot *providerconfig.S
 		}
 		if resume {
 			pick = first.binding.Candidate
+		} else if !parent.workflow && requested.Model != "" {
+			selected, err := explicitProfileSelection(snapshot, *profile, requested.Model)
+			if err != nil {
+				return none, err
+			}
+			pick = &profileCandidate{Source: "amend", Steps: []candidateStep{{Driver: selected.Driver, Model: selected.Model, Reason: "selected"}}}
 		} else if pick == nil {
 			parentModel, override := parent.selection.Model, requested.Model
 			if parent.workflow {
@@ -189,7 +189,7 @@ func (c *Core) planSelectedChild(ctx context.Context, snapshot *providerconfig.S
 				candidates = q
 			}
 		}
-		if !pick.matches(*profile) {
+		if pick == nil || (parent.workflow || pick.Source != "amend") && !pick.matches(*profile) {
 			return none, errStorage
 		}
 		selected, err := childProfileSelection(*profile, requested, first.selection, pick)
@@ -222,6 +222,12 @@ func (c *Core) planSelectedChild(ctx context.Context, snapshot *providerconfig.S
 	binding, err := adapter.prepare(c, snapshot, selected)
 	if err != nil {
 		return none, err
+	}
+	if !resume && !parent.workflow && pick != nil && pick.Source == "amend" {
+		pick, err = binding.manualCandidate(snapshot, "amend")
+		if err != nil {
+			return none, err
+		}
 	}
 	if adapter.kind == officialDriver && (parent.requireApproval || first.binding.PermissionMode == "approval") {
 		binding.permissionMode = "approval"
@@ -301,8 +307,8 @@ func (c *Core) childPolicy(snapshot *providerconfig.Snapshot, parent childParent
 		return none, driver.WorktreeBindingMismatch
 	}
 	depth := parent.depth + 1
-	if adapter.id == providerconfig.ACPDriver && (parent.requireApproval || parent.workflow || profile != nil) {
-		// Local commands manage their own approvals and require empty rules.
+	if adapter.ordinaryTasksOnly && (parent.requireApproval || parent.workflow) {
+		// Local commands manage their own approvals.
 		return none, driver.PermissionUnsupported
 	}
 	if depth > parent.limits.MaxDepth {
@@ -337,15 +343,15 @@ func (c *Core) childPolicy(snapshot *providerconfig.Snapshot, parent childParent
 		// permits ordinary children to host tasks.
 		ancestor.Permission &^= driver.Task
 	}
-	atLimit := depth == parent.limits.MaxDepth || adapter.id == providerconfig.ACPDriver && !resume && parent.nodes+1 >= parent.limits.MaxTreeNodes
+	atLimit := depth == parent.limits.MaxDepth || adapter.ordinaryTasksOnly && !resume && parent.nodes+1 >= parent.limits.MaxTreeNodes
 	selected, err = c.chooseChild(snapshot, adapter, req, selected, ancestor, first, id, atLimit, isolate || parent.isolated)
 	if err != nil {
 		return none, err
 	}
-	// Native has no per-operation approval bridge. Read-only tasks remain
-	// eligible, but a writable Native child would bypass the parent's policy.
-	if parent.requireApproval && adapter.kind == nativeDriver && selected.Permission&driver.MutatingEffects != 0 {
-		return none, driver.PermissionUnsupported
+	if parent.requireApproval && adapter.kind == nativeDriver {
+		if err := c.requireNativeApproval(&selected); err != nil {
+			return none, err
+		}
 	}
 	if isolate && !resume {
 		if !c.log.Persistent() {
@@ -354,9 +360,6 @@ func (c *Core) childPolicy(snapshot *providerconfig.Snapshot, parent childParent
 		if selected.Permission&driver.FileWrite == 0 {
 			return none, driver.PermissionUnsupported
 		}
-	}
-	if parent.limitedSteps && adapter.limitedSteps != nil {
-		return none, adapter.limitedSteps
 	}
 	return childPlan{selection: selected, adapter: adapter, mode: mode}, nil
 }

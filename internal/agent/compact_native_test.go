@@ -147,10 +147,10 @@ func TestNativeCompactBackupUsesSmallRemainingSpace(t *testing.T) {
 		oldBytes                   int
 		role                       providerapi.Role
 	}{
-		{name: "199 bytes", oldBytes: 11800, role: providerapi.RoleUser, content: update, wantExcerpt: "user: " + update},
-		{name: "26 bytes", oldBytes: 11973, role: providerapi.RoleUser, content: strings.Repeat(update, 8), wantExcerpt: "user: " + update},
-		{name: "10 bytes with user label", oldBytes: 11989, role: providerapi.RoleUser, content: update, wantExcerpt: "user: 改"},
-		{name: "10 bytes without assistant label", oldBytes: 11989, role: providerapi.RoleAssistant, content: update, wantExcerpt: update},
+		{name: "199 bytes", oldBytes: nativeSummaryBytes - 200, role: providerapi.RoleUser, content: update, wantExcerpt: "user: " + update},
+		{name: "26 bytes", oldBytes: nativeSummaryBytes - 27, role: providerapi.RoleUser, content: strings.Repeat(update, 8), wantExcerpt: "user: " + update},
+		{name: "10 bytes with user label", oldBytes: nativeSummaryBytes - 11, role: providerapi.RoleUser, content: update, wantExcerpt: "user: 改"},
+		{name: "10 bytes without assistant label", oldBytes: nativeSummaryBytes - 11, role: providerapi.RoleAssistant, content: update, wantExcerpt: update},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			nativeCalls := 0
@@ -197,7 +197,7 @@ func TestNativeCompactFallsBackForOversizedRequiredBackup(t *testing.T) {
 	for _, wantErr := range []error{nil, textErr} {
 		t.Run(fmt.Sprint(wantErr), func(t *testing.T) {
 			const focus = "完整重点\n\"引号\""
-			old := strings.Repeat("旧", 4000)
+			old := strings.Repeat("旧", nativeSummaryBytes/len("旧"))
 			var request providerapi.CompletionRequest
 			textCalls := 0
 			engine, s := newTestEngine(t, nativeCompactionBinding(nativeCompactionProvider{

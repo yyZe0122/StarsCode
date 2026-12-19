@@ -18,7 +18,7 @@ func TestPromptLanguageConcurrentTurns(t *testing.T) {
 	config, dir := t.TempDir(), t.TempDir()
 	writeTaskTreeConfig(t, config, "https://example.invalid", schedulerChat(2, 3, 12, 32))
 	synctest.Test(t, func(t *testing.T) {
-		c, _, calls := startTaskTreeCore(t, config, session.NewMemoryTreeLog(), session.NewMemory())
+		c, _, calls := startTaskTreeCore(t, config, memorySQLite(t), session.NewMemory())
 		first, zh, endZH := startTaskTreeRun(t, c, calls, localipc.StartTurnParams{Workspace: dir, PromptLanguage: promptlang.ZH})
 		_, en, endEN := startTaskTreeRun(t, c, calls, localipc.StartTurnParams{Workspace: dir, PromptLanguage: promptlang.EN})
 		if zh.lang != promptlang.ZH || en.lang != promptlang.EN {
@@ -85,7 +85,7 @@ func TestPromptLanguageCandidateRetries(t *testing.T) {
 	}
 	star, planet := profile(agentprofile.Star), profile(agentprofile.Planet)
 	synctest.Test(t, func(t *testing.T) {
-		c, _, calls := startTaskTreeCore(t, config, session.NewMemoryTreeLog(), session.NewMemory())
+		c, _, calls := startTaskTreeCore(t, config, memorySQLite(t), session.NewMemory())
 		run, err := c.StartTurn(localipc.StartTurnParams{Workspace: dir, Input: "start", ProfileRef: &star, PromptLanguage: promptlang.ZH})
 		if err != nil {
 			t.Fatal(err)

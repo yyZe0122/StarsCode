@@ -5,7 +5,7 @@ import (
 	"encoding/json"
 	"io"
 	"net"
-	"path/filepath"
+
 	"slices"
 	"testing"
 	"testing/synctest"
@@ -23,7 +23,7 @@ func TestDiagnosticsIPCBackpressure(t *testing.T) {
 		main := connectTest(t, l)
 		server, peer := net.Pipe()
 		l.incoming <- server
-		logs, err := localipc.NewClient(peer, localipc.Hello{Major: 1, Minor: 7, Capabilities: []string{localipc.DiagnosticsLogs}})
+		logs, err := localipc.NewClient(peer, localipc.Hello{Major: localipc.ProtocolMajor, Minor: localipc.ProtocolMinor, Capabilities: []string{localipc.GroupDiagnostics}})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -76,8 +76,7 @@ func TestDiagnosticsIPCBackpressure(t *testing.T) {
 		if err != nil || blocked.Head != published || blocked.Entry.Seq != 0 || blocked.IngressDropped <= full.IngressDropped {
 			t.Fatalf("turn did not drop diagnostics at the same head: %+v, %v", blocked, err)
 		}
-		path := filepath.Join(dir, "platform", "v2", "trees", run.TreeID, "events.jsonl")
-		before := worktreeFile(t, path)
+		before := fixtureFiles(t, trees, run.TreeID)
 
 		select {
 		case resume <- struct{}{}:
@@ -107,7 +106,7 @@ func TestDiagnosticsIPCBackpressure(t *testing.T) {
 		if err := c.Close(); err != nil {
 			t.Fatal(err)
 		}
-		if worktreeFile(t, path) != before || !slices.Equal(eventKinds(readTree(t, trees, run.TreeID)), kinds) {
+		if !bytes.Equal(before, fixtureFiles(t, trees, run.TreeID)) || !slices.Equal(eventKinds(readTree(t, trees, run.TreeID)), kinds) {
 			t.Fatal("draining diagnostics changed the committed tree")
 		}
 	})

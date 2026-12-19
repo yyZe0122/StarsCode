@@ -18,7 +18,7 @@ import (
 	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
-func requireAdmissionInput(t *testing.T, log *session.TreeLog, ref ParentRef, state, text string) {
+func requireAdmissionInput(t *testing.T, log *session.SQLiteStore, ref ParentRef, state, text string) {
 	t.Helper()
 	row := readTree(t, log, ref.TreeID)[ref.Seq-1]
 	record, err := decodeTreeRecord(row)
@@ -60,7 +60,7 @@ func TestInputAdmissionRootResumeAndHandoff(t *testing.T) {
 	target := &interactionDriver{calls: make(chan interactionInvocation, 1)}
 	history := v2DriverRules{"target": {hostTasks: true, handoff: true}}
 	c := startRegistryCore(t, config, startOptions{
-		log: handoffSeedLog{historyDiskLog(t, config)}, factory: memoryFactory, history: history,
+		log: historyDiskLog(t, config), factory: memoryFactory, history: history,
 		drivers: []driverAdapter{testAdapter("target", rootViewHandoffDriver{target})},
 	})
 	begin := func(p localipc.StartTurnParams) localipc.StartTurnResult {
@@ -135,7 +135,7 @@ func TestInputAdmissionNativeRequest(t *testing.T) {
 	chat := strings.Replace(taskTreeChat(2, 4, 16), "{", `{"commands":{"edit":{"template":"Expanded $ARGUMENTS"}},`, 1)
 	writeTaskTreeConfig(t, config, provider.URL, chat)
 	writeCoreRule(t, config, "AGENTS.md", "SENSITIVE-rules")
-	log, l := session.NewMemoryTreeLog(), newTestListener()
+	log, l := memorySQLite(t), newTestListener()
 	c := startTestCore(t, config, l, log, openNative)
 	p := localipc.StartTurnParams{Workspace: dir, Input: "/edit SENSITIVE-请求"}
 	run := resultWire[localipc.StartTurnResult](t, callWire(t, connectTest(t, l), "start", "start_turn", p), "start")
@@ -167,7 +167,7 @@ func (inputEchoEngine) RunHostedTask(_ context.Context, _ driver.AdmittedNode, p
 func TestInputAdmissionDelegations(t *testing.T) {
 	config, dir := configHome(t), t.TempDir()
 	writeTaskTreeConfig(t, config, "http://127.0.0.1", taskTreeChat(2, 8, 0))
-	log, calls := session.NewMemoryTreeLog(), make(chan driverCall, 1)
+	log, calls := memorySQLite(t), make(chan driverCall, 1)
 	c := startTestCore(t, config, newTestListener(), log, func(_ context.Context, _, dir string, _ agent.OpenOptions) (workspaceEngine, error) {
 		return inputEchoEngine{&testEngine{dir: dir, store: session.NewMemory(), run: controlledRunner(calls)}}, nil
 	})
@@ -208,7 +208,7 @@ func TestInputAdmissionCancelledBeforeCommit(t *testing.T) {
 	config, dir := configHome(t), t.TempDir()
 	writeTaskTreeConfig(t, config, "http://127.0.0.1", taskTreeChat(2, 8, 0))
 	log := historyDiskLog(t, config)
-	c, _, calls := startTaskTreeCore(t, config, handoffSeedLog{log}, session.NewMemory())
+	c, _, calls := startTaskTreeCore(t, config, log, session.NewMemory())
 	run, root, finish := startTaskTreeRun(t, c, calls, localipc.StartTurnParams{Workspace: dir})
 	defer finish()
 	before := taskTreeView(t, c, run.TreeID).Seq
@@ -236,10 +236,10 @@ func TestInputAdmissionCancelledBeforeCommit(t *testing.T) {
 func TestInputAdmissionRootConfirmationFailure(t *testing.T) {
 	config, dir := configHome(t), t.TempDir()
 	writeCoreConfig(t, config, "http://127.0.0.1")
-	log, calls := session.NewMemoryTreeLog(), make(chan driverCall, 1)
-	hook := logHook{TreeLog: log}
+	log, calls := memorySQLite(t), make(chan driverCall, 1)
+	hook := logHook{SQLiteStore: log}
 	hook.append = func(ctx context.Context, id string, seq int64, typ string, raw json.RawMessage) (session.TreeEvent, error) {
-		row, err := log.AppendEvent(ctx, id, seq, typ, raw)
+		row, err := appendFixtureEvent(log, ctx, id, seq, typ, raw)
 		if err == nil && typ == runStarted {
 			return row, session.ErrTreeCommitUnknown
 		}

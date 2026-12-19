@@ -89,7 +89,7 @@ func TestClaudeBackendInterruptionSealsBeforeUsageCommit(t *testing.T) {
 	unblock := sync.OnceFunc(func() { close(release) })
 	defer unblock()
 	var gate sync.Once
-	log := logHook{TreeLog: f.log, append: func(ctx context.Context, id string, head int64, kind string, data json.RawMessage) (session.TreeEvent, error) {
+	log := logHook{SQLiteStore: f.log, append: func(ctx context.Context, id string, head int64, kind string, data json.RawMessage) (session.TreeEvent, error) {
 		var out outputRecord
 		if kind == runFinished || kind == driverOutput && json.Unmarshal(data, &out) == nil && out.Event.Type == "usage" {
 			gate.Do(func() {
@@ -97,7 +97,7 @@ func TestClaudeBackendInterruptionSealsBeforeUsageCommit(t *testing.T) {
 				<-release
 			})
 		}
-		return f.log.AppendEvent(ctx, id, head, kind, data)
+		return appendFixtureEvent(f.log, ctx, id, head, kind, data)
 	}}
 	c := f.open(t, log)
 	peer := claudePeer(t, c)
@@ -143,14 +143,14 @@ func requireClaudeBackendUsage(t *testing.T, c *Core, treeID string, want provid
 	}
 }
 
-func cloneClaudeTree(t *testing.T, treeID string, rows []session.TreeEvent) *session.TreeLog {
+func cloneClaudeTree(t *testing.T, treeID string, rows []session.TreeEvent) *session.SQLiteStore {
 	t.Helper()
-	log, err := session.OpenTreeLog(t.TempDir())
+	log, err := diskSQLite(t, t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
 	for i, row := range rows {
-		if _, err := (handoffSeedLog{log}).AppendEvent(t.Context(), treeID, int64(i), row.Type, row.Payload); err != nil {
+		if _, err := appendFixtureEvent(log, t.Context(), treeID, int64(i), row.Type, row.Payload); err != nil {
 			t.Fatalf("write test journal row %d (%s): %v", i+1, row.Type, err)
 		}
 	}
@@ -170,7 +170,7 @@ func TestClaudeColdUnfinishedInteractionCannotBeConsumed(t *testing.T) {
 	}
 	before := len(f.events(t, ""))
 	cold := f.open(t, log)
-	peer, conn := dialClaudePeer(t, cold, 4, "tree", localipc.HumanInteractions)
+	peer, conn := dialClaudePeer(t, cold, localipc.GroupCore)
 	if got := taskTreeView(t, cold, run.TreeID); !reflect.DeepEqual(got, view) {
 		t.Fatalf("cold unresolved projection = %+v, want %+v", got, view)
 	}
@@ -324,7 +324,7 @@ func TestClaudeColdRejectsCorruptJournal(t *testing.T) {
 			Op: "create", Source: hostTask, SampledAt: utcTime(sampledAt),
 			Remaining: *nativeStart.Budget, Budget: *nativeStart.Budget, WorktreeMode: inheritWorktree,
 			Selection: selectionRecord(driver.Selection{Driver: claude.ID, Provider: claudeInstance, Model: claudeModel,
-				Role: driver.RoleGeneral, RequestedMode: driver.Agent, Mode: driver.Agent, Permission: driver.MutatingEffects, BackendRef: forgedChild}),
+				Role: driver.RoleGeneral, RequestedMode: driver.Agent, Mode: driver.Agent, PermissionTier: driver.TierWork, PermissionRules: testPermissionRules, Permission: driver.MutatingEffects, BackendRef: forgedChild}),
 		})},
 		{"missing reclaim scope", finishIdx, finishEdit(func(r *finishRecord) { r.ReclaimScope = "" })},
 		{"unconfirmed without cause", finishIdx, finishEdit(func(r *finishRecord) { r.State, r.ReclaimScope = failed, proctree.Unconfirmed })},

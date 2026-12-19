@@ -19,7 +19,7 @@ import (
 var errRoute = errors.New("Claude Code did not confirm an isolated, tool-free model selection")
 
 // Route runs one non-persistent print request. The prompt is sent only
-// after the pinned CLI has reported its model catalog and hook policy.
+// after the verified CLI has reported its model catalog and hook policy.
 func Route(ctx context.Context, launch agentenv.Launch, model, effort, prompt string, lang promptlang.Language, meter ...*driver.RouteUsage) (answer string, err error) {
 	startup, cancel := context.WithTimeout(ctx, startupWait)
 	defer cancel()
@@ -64,7 +64,7 @@ func Route(ctx context.Context, launch agentenv.Launch, model, effort, prompt st
 	})
 	defer stopStartup()
 	output := &io.LimitedReader{R: p.Stdout, N: maxProtocolLine + 1}
-	query := routeQuery{ref: ref, cwd: launch.Dir, input: json.NewEncoder(p.Stdin), output: bufio.NewReaderSize(output, maxProtocolLine)}
+	query := routeQuery{ref: ref, cwd: launch.Dir, version: launch.ClaudeVersion, input: json.NewEncoder(p.Stdin), output: bufio.NewReaderSize(output, maxProtocolLine)}
 	resolved, err := query.prepare(model)
 	if err != nil || !stopStartup() || startup.Err() != nil {
 		return "", errRoute
@@ -88,10 +88,10 @@ func Route(ctx context.Context, launch agentenv.Launch, model, effort, prompt st
 }
 
 type routeQuery struct {
-	meter    *driver.RouteUsage
-	ref, cwd string
-	input    *json.Encoder
-	output   *bufio.Reader
+	meter             *driver.RouteUsage
+	ref, cwd, version string
+	input             *json.Encoder
+	output            *bufio.Reader
 }
 
 func (q *routeQuery) read() (providerconfig.Fields, error) {
@@ -136,7 +136,7 @@ func (q *routeQuery) prepare(model string) (string, error) {
 	init, err := q.control("initialize")
 	account, _ := init["account"].(providerconfig.Fields)
 	rows, ok := init["models"].([]any)
-	if err != nil || init["claude_code_version"] != PinnedVersion || account["apiProvider"] != "firstParty" || !ok {
+	if err != nil || !matchesVersion(q.version, init["claude_code_version"]) || account["apiProvider"] != "firstParty" || !ok {
 		return "", errRoute
 	}
 	resolved := resolvedModel(model, rows)
@@ -197,7 +197,7 @@ func (q *routeQuery) readResult(model, resolved, uuid string) (string, error) {
 		switch f["type"] {
 		case "system":
 			cwd, _ := f["cwd"].(string)
-			if initialized || f["subtype"] != "init" || f["claude_code_version"] != PinnedVersion ||
+			if initialized || f["subtype"] != "init" || !matchesVersion(q.version, f["claude_code_version"]) ||
 				!sameWorkspace(cwd, q.cwd) || f["model"] != model && f["model"] != resolved ||
 				f["permissionMode"] != "dontAsk" || !emptyList(f["tools"]) || !emptyList(f["mcp_servers"]) || !emptyList(f["plugins"]) {
 				return "", errRoute

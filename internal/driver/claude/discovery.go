@@ -54,11 +54,11 @@ func DiscoverModels(ctx context.Context, launch agentenv.Launch) (models []agent
 	if n, err := io.WriteString(p.Stdin, request); err != nil || n != len(request) {
 		return nil, "unknown", errProcessExit
 	}
-	models, err = readModelList(output)
+	models, err = readModelList(output, launch.ClaudeVersion)
 	return models, "unknown", err
 }
 
-func readModelList(stdout io.Reader) ([]agentenv.OfficialModel, error) {
+func readModelList(stdout io.Reader, expected string) ([]agentenv.OfficialModel, error) {
 	reader := bufio.NewReaderSize(stdout, maxProtocolLine)
 	for {
 		line, err := reader.ReadSlice('\n')
@@ -80,7 +80,7 @@ func readModelList(stdout io.Reader) ([]agentenv.OfficialModel, error) {
 			if reply["request_id"] != "models-1" || reply["subtype"] != "success" || !reported || version == "" || !ok || len(rows) > 1024 {
 				return nil, errModelList
 			}
-			if version != PinnedVersion {
+			if !matchesVersion(expected, version) {
 				return nil, providerapi.WithFailure(errModelList, providerapi.OfficialFailure(ID, "version_mismatch"))
 			}
 			return projectModels(rows)

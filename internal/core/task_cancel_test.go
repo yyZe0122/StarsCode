@@ -24,7 +24,7 @@ func taskCancelParams(dir string, ref driver.ParentRef) localipc.CancelTaskParam
 	}
 }
 
-func requireTaskCancelMarker(t *testing.T, log *session.TreeLog, p localipc.CancelTaskParams, reason cancelReason) {
+func requireTaskCancelMarker(t *testing.T, log *session.SQLiteStore, p localipc.CancelTaskParams, reason cancelReason) {
 	t.Helper()
 	var markers []taskCancelRecord
 	for _, row := range readTree(t, log, p.TreeID) {
@@ -69,7 +69,7 @@ func TestCancelTaskBranchAndReceipt(t *testing.T) {
 		leaf, stopLeaf := startHostedCall(t, branch.ctx, branch.opts.Tasks, spec)
 		defer stopLeaf()
 		p := taskCancelParams(dir, branch.node.ParentRef)
-		peer := versionedPeer(t, l, 7, localipc.TaskCancel)
+		peer := versionedPeer(t, l, localipc.GroupCore)
 		id := strings.Repeat("c", 64)
 		receipt := callWire(t, peer, id, localipc.CancelTask, p)
 		resultWire[localipc.Empty](t, receipt, id)
@@ -101,7 +101,7 @@ func TestCancelTaskBranchAndReceipt(t *testing.T) {
 		finish()
 		synctest.Wait()
 		requireStatus(t, c, localipc.RunParams(start), completed)
-		retry := versionedPeer(t, l, 7, localipc.TaskCancel, localipc.TurnRules)
+		retry := versionedPeer(t, l, localipc.GroupCore)
 		if got := callWire(t, retry, id, localipc.CancelTask, p); got != receipt {
 			t.Fatalf("retry lost the acceptance receipt: %#v", got)
 		}
@@ -111,8 +111,23 @@ func TestCancelTaskBranchAndReceipt(t *testing.T) {
 		requireTaskCancelMarker(t, log, p, cancelSubtree)
 		probe := &historyLogProbe{treeLog: log}
 		cold, _, _ := startTaskTreeCore(t, config, probe, session.NewMemory())
-		if err := cold.CancelTask(p); err != errNotFound || probe.firstReads.Load() != 0 || probe.replays.Load() != 0 {
-			t.Fatalf("cold cancellation accessed history or returned %v", err)
+		foreign := p
+		foreign.Workspace = t.TempDir()
+		if err := cold.CancelTask(foreign); err != errNotFound || probe.replays.Load() != 0 {
+			t.Fatalf("foreign cancellation replayed the tree or returned %v", err)
+		}
+		// A cold cancellation may inspect the committed head to distinguish an
+		// archived root. It must not seed a subscription or start an engine.
+		head := taskTreeView(t, c, start.TreeID).Seq
+		if err := cold.CancelTask(p); err != errNotFound {
+			t.Fatalf("cold cancellation of a completed task: %v", err)
+		}
+		archiveForDelete(t, c, localipc.DeleteRootParams{Workspace: dir, TreeID: start.TreeID, BaseHeadSeq: head})
+		if err := cold.CancelTask(p); err != errSessionArchived {
+			t.Fatalf("cold cancellation of an archived task: %v", err)
+		}
+		if len(cold.trees) != 0 || len(cold.workspaces) != 0 || probe.pages.Load() != 0 || int64(len(readTree(t, log, p.TreeID))) != head+1 {
+			t.Fatal("cold cancellation loaded runtime state, read history pages or wrote an event")
 		}
 	})
 }
@@ -121,7 +136,7 @@ func TestCancelTaskSealedAndReadmitted(t *testing.T) {
 	config, dir, other := t.TempDir(), t.TempDir(), t.TempDir()
 	writeTaskTreeConfig(t, config, "http://127.0.0.1", schedulerChat(1, 3, 16, 32))
 	synctest.Test(t, func(t *testing.T) {
-		c, _, calls := startTaskTreeCore(t, config, session.NewMemoryTreeLog(), session.NewMemory())
+		c, _, calls := startTaskTreeCore(t, config, memorySQLite(t), session.NewMemory())
 		start, run, finish := startTaskTreeRun(t, c, calls, localipc.StartTurnParams{Workspace: dir})
 		spec := taskSpec("host", driver.Agent)
 		first, stopFirst := startHostedCall(t, run.ctx, run.tasks, spec)
@@ -186,7 +201,7 @@ func TestCancelTaskDelayedDeadlineWins(t *testing.T) {
 	config, dir := t.TempDir(), t.TempDir()
 	writeTaskTreeConfig(t, config, "http://127.0.0.1", schedulerChat(1, 3, 16, 32))
 	synctest.Test(t, func(t *testing.T) {
-		log := session.NewMemoryTreeLog()
+		log := memorySQLite(t)
 		c, _, calls := startTaskTreeCore(t, config, log, session.NewMemory())
 		start, run, _ := startTaskTreeRun(t, c, calls, localipc.StartTurnParams{Workspace: dir})
 		spec := taskSpec("host", driver.Agent)
@@ -234,7 +249,7 @@ func TestCancelTaskEphemeralAdmission(t *testing.T) {
 		c.factory = func(_ context.Context, _, dir string, _ agent.OpenOptions) (workspaceEngine, error) {
 			return &testEngine{dir: dir, store: session.NewMemory(), run: controlledRunner(calls)}, nil
 		}
-		client, err := localipc.NewClient(pipe, localipc.Hello{Major: 1, Minor: 7, Capabilities: []string{localipc.TaskCancel}})
+		client, err := localipc.NewClient(pipe, localipc.Hello{Major: localipc.ProtocolMajor, Minor: localipc.ProtocolMinor, Capabilities: []string{localipc.GroupCore}})
 		if err != nil {
 			t.Fatal(err)
 		}

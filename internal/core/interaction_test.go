@@ -138,10 +138,10 @@ func TestInteractionApprovalUsesCommittedLineageAndPermission(t *testing.T) {
 	config, dir := t.TempDir(), t.TempDir()
 	writeTaskTreeConfig(t, config, "http://127.0.0.1", schedulerChat(2, 3, 16, 32))
 	synctest.Test(t, func(t *testing.T) {
-		log := session.NewMemoryTreeLog()
+		log := memorySQLite(t)
 		c, l, d := startInteractionFixture(t, config, log)
 		start, a := openInteractionRoot(t, c, d, localipc.StartTurnParams{Workspace: dir})
-		peer := versionedPeer(t, l, 4, localipc.HumanInteractions)
+		peer := versionedPeer(t, l, localipc.GroupCore)
 		var effects atomic.Int32
 		check := func(ctx context.Context, opts driver.TurnOptions, decision string, refs ...driver.ParentRef) {
 			t.Helper()
@@ -215,7 +215,7 @@ func TestInteractionApprovalRejectsUnavailableBridgeAndExcludedEffects(t *testin
 		t.Run(mode, func(t *testing.T) {
 			config, dir := t.TempDir(), t.TempDir()
 			writeTaskTreeConfig(t, config, "http://127.0.0.1", schedulerChat(2, 3, 16, 32))
-			log := session.NewMemoryTreeLog()
+			log := memorySQLite(t)
 			if mode == "worktree" {
 				worktreeFixtureRepo(t, dir, map[string]string{"seed": "fixture"})
 				log = worktreeFixtureLog(t, config)
@@ -234,7 +234,7 @@ func TestInteractionApprovalRejectsUnavailableBridgeAndExcludedEffects(t *testin
 					t.Fatal(err)
 				}
 				req := taskSpec("ledger", driver.Agent)
-				parent := driver.Selection{Mode: driver.Agent, Permission: driver.AllEffects}
+				parent := driver.Selection{PermissionTier: driver.TierWork, PermissionRules: testPermissionRules, Mode: driver.Agent, Permission: driver.AllEffects}
 				selected, adapter, err := c.selectChild(snapshot, req, parent, taskNode{})
 				if err != nil {
 					t.Fatal(err)
@@ -295,7 +295,7 @@ func TestInteractionYieldsGlobalSlotAndDefersDelivery(t *testing.T) {
 				config, dir := t.TempDir(), t.TempDir()
 				writeTaskTreeConfig(t, config, "http://127.0.0.1", schedulerChat(1, 3, 16, 32))
 				synctest.Test(t, func(t *testing.T) {
-					log := session.NewMemoryTreeLog()
+					log := memorySQLite(t)
 					c, l, d := startInteractionFixture(t, config, log)
 					a, first := openInteractionRoot(t, c, d, localipc.StartTurnParams{Workspace: dir})
 					done := make(chan interactionOutcome, 1)
@@ -303,7 +303,7 @@ func TestInteractionYieldsGlobalSlotAndDefersDelivery(t *testing.T) {
 					synctest.Wait()
 					p := wantPending(t, c, first.opts.Tasks.Parent, kind)
 					b, second := openInteractionRoot(t, c, d, localipc.StartTurnParams{Workspace: dir})
-					peer := versionedPeer(t, l, 4, localipc.HumanInteractions)
+					peer := versionedPeer(t, l, localipc.GroupCore)
 					method, params := answerParams(p, "allow")
 					resultWire[localipc.Empty](t, callWire(t, peer, "answer", method, params), "answer")
 					synctest.Wait()

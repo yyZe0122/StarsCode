@@ -333,10 +333,10 @@ func TestWorktreeAllocationCommitBoundaryAndUnknownReceipt(t *testing.T) {
 			release := sync.OnceFunc(func() { close(held) })
 			defer release()
 			wrapped := logHook{
-				TreeLog: log,
+				SQLiteStore: log,
 				append: func(ctx context.Context, id string, seq int64, typ string, raw json.RawMessage) (session.TreeEvent, error) {
 					if typ != worktreeAllocated {
-						return log.AppendEvent(ctx, id, seq, typ, raw)
+						return appendFixtureEvent(log, ctx, id, seq, typ, raw)
 					}
 					var allocation worktreeAllocationRecord
 					if err := json.Unmarshal(raw, &allocation); err != nil {
@@ -347,7 +347,7 @@ func TestWorktreeAllocationCommitBoundaryAndUnknownReceipt(t *testing.T) {
 						<-ctx.Done()
 						return session.TreeEvent{}, ctx.Err()
 					}
-					row, err := log.AppendEvent(ctx, id, seq, typ, raw)
+					row, err := appendFixtureEvent(log, ctx, id, seq, typ, raw)
 					pending <- allocation
 					if err != nil || mode == "cancel after confirmation" || mode == "child fails after confirmation" {
 						return row, err
@@ -569,7 +569,7 @@ func TestWorktreeRefusesExistingTargetAndExternalCheckoutFilter(t *testing.T) {
 			})
 			writeTaskTreeConfig(t, config, provider.URL, schedulerChat(1, 3, 8, 32))
 			log := worktreeFixtureLog(t, config)
-			wrapped := logHook{TreeLog: log, append: func(ctx context.Context, id string, seq int64, typ string, raw json.RawMessage) (session.TreeEvent, error) {
+			wrapped := logHook{SQLiteStore: log, append: func(ctx context.Context, id string, seq int64, typ string, raw json.RawMessage) (session.TreeEvent, error) {
 				if mode == "existing target" && typ == taskAdmitted {
 					var record taskAdmissionRecord
 					if err := json.Unmarshal(raw, &record); err != nil {
@@ -583,7 +583,7 @@ func TestWorktreeRefusesExistingTargetAndExternalCheckoutFilter(t *testing.T) {
 						return session.TreeEvent{}, err
 					}
 				}
-				return log.AppendEvent(ctx, id, seq, typ, raw)
+				return appendFixtureEvent(log, ctx, id, seq, typ, raw)
 			}}
 			c, l := startWorktreeFixtureCore(t, config, wrapped, worktreeTestHooks{
 				systemDirectories: worktreeTestDirectories,

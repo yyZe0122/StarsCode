@@ -119,13 +119,13 @@ func TestCodexHostWithdrawsQueuedAndAdmittedWork(t *testing.T) {
 			})
 			f.configFor(t, provider.URL, schedulerChat(1, 2, 8, 0), "test/vendor/native", true)
 			waitingAppend := make(chan struct{})
-			hook := logHook{TreeLog: f.log, append: func(ctx context.Context, id string, seq int64, kind string, raw json.RawMessage) (session.TreeEvent, error) {
+			hook := logHook{SQLiteStore: f.log, append: func(ctx context.Context, id string, seq int64, kind string, raw json.RawMessage) (session.TreeEvent, error) {
 				if stage == "admitted" && kind == taskState && strings.Contains(string(raw), `"state":"waiting"`) {
 					close(waitingAppend)
 					<-ctx.Done()
 					return session.TreeEvent{}, ctx.Err()
 				}
-				return f.log.AppendEvent(ctx, id, seq, kind, raw)
+				return appendFixtureEvent(f.log, ctx, id, seq, kind, raw)
 			}}
 			c, _ := f.open(t, hook, worktreeTestHooks{})
 			run := f.startOfficial(t, c, "run", nil)
@@ -317,8 +317,8 @@ func TestCodexHostSettledBackendInterruptSurvivesAncestorCancellation(t *testing
 				return typ == driverOutput && json.Unmarshal(raw, &output) == nil && output.Event.Type == "task_end"
 			}
 			confirmed := make(chan time.Time, 1)
-			hook := logHook{TreeLog: f.log, append: func(ctx context.Context, id string, seq int64, typ string, raw json.RawMessage) (session.TreeEvent, error) {
-				row, err := f.log.AppendEvent(ctx, id, seq, typ, raw)
+			hook := logHook{SQLiteStore: f.log, append: func(ctx context.Context, id string, seq int64, typ string, raw json.RawMessage) (session.TreeEvent, error) {
+				row, err := appendFixtureEvent(f.log, ctx, id, seq, typ, raw)
 				if err == nil && isTerminal(typ, raw) {
 					err = session.ErrTreeCommitUnknown
 				}

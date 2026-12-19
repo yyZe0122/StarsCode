@@ -62,7 +62,7 @@ var routePath = regexp.MustCompile(`(?:[A-Za-z]:[\\/]|\\\\|~/|/)[^\s"'<>]*`)
 
 func (c *Core) starPrompt(roots []rootChoice, task string, media *providerapi.MediaRef) (string, error) {
 	first := roots[0]
-	if c.shouldWithholdInput(task) || c.shouldWithholdInput(first.profile.Role) {
+	if c.shouldWithholdInput(task) || c.shouldWithholdInput(first.spec.Selection.Role) {
 		return "", errStarRoute
 	}
 	if len(task) > 4096 {
@@ -78,7 +78,7 @@ func (c *Core) starPrompt(roots []rootChoice, task string, media *providerapi.Me
 		Input      string       `json:"input"`
 		Candidates []starTarget `json:"candidates"`
 	}{
-		Task: routePath.ReplaceAllString(task, first.spec.PromptLanguage.Text("[路径]", "[path]")), Role: first.profile.Role,
+		Task: routePath.ReplaceAllString(task, first.spec.PromptLanguage.Text("[路径]", "[path]")), Role: first.spec.Selection.Role,
 		Workflow: first.spec.WorkflowStar, Input: agentprofile.Text,
 	}
 	if media != nil && !request.Workflow {
@@ -108,12 +108,14 @@ func (c *Core) routeStar(roots []rootChoice, p localipc.StartTurnParams, media *
 	if err != nil {
 		return rootChoice{}, publicFailure(errStarRoute, err)
 	}
-	if snapshot.MainCredentialsMissing() {
+	if snapshot.ModelUnavailable(snapshot.Main) {
 		_, cause := snapshot.Resolve(snapshot.Main)
 		return rootChoice{}, publicFailure(errStarRoute, cause)
 	}
-	if id != driver.NativeID && (c.ephemeral || !c.log.Persistent()) ||
-		id == providerconfig.AntigravityDriver && p.NoAntigravity {
+	// The configured main model owns both the private query and its usage,
+	// regardless of which candidate ultimately runs.
+	adapter, known := c.drivers.lookup(id)
+	if !known || adapter.kind != nativeDriver && (adapter.route == nil || c.ephemeral || !c.log.Persistent()) {
 		return rootChoice{}, errStarRoute
 	}
 	prompt, err := c.starPrompt(roots, p.Input, media)
@@ -136,7 +138,6 @@ func (c *Core) routeStar(roots []rootChoice, p localipc.StartTurnParams, media *
 	}
 	record.Purpose, record.ModelRef, record.Failed = "routing", snapshot.Main, true
 	record.ProviderID, _, _ = driver.SplitModelRef(snapshot.Main)
-	record.Inclusive = id == providerconfig.CodexDriver
 	defer func() {
 		if len(records) > 0 && !meter.Started.IsZero() {
 			record.CallID, record.At = session.NewID(), meter.Started.Format(time.RFC3339Nano)
@@ -145,10 +146,11 @@ func (c *Core) routeStar(roots []rootChoice, p localipc.StartTurnParams, media *
 		}
 	}()
 	var reply string
-	if id == driver.NativeID {
+	if adapter.kind == nativeDriver {
 		reply, err = routeNativeStar(ctx, snapshot, prompt, &meter, &record.Inclusive)
 	} else {
-		reply, err = c.routeOfficial(ctx, snapshot, first.spec.Workspace, prompt, first.spec.PromptLanguage, &meter)
+		record.Inclusive = adapter.routeInclusive
+		reply, err = c.routeOfficial(ctx, adapter, snapshot, first.spec.Workspace, prompt, first.spec.PromptLanguage, &meter)
 	}
 	if err != nil || ctx.Err() != nil || len(reply) > 4096 {
 		return rootChoice{}, publicFailure(errStarRoute, err)

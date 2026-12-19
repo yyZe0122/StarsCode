@@ -217,7 +217,7 @@ func (s *treeState) checkScheduledOutput(row outputRecord, history v2DriverRules
 			!s.validTaskTerminal(id, string(event.State)) {
 			return errors.New("invalid started child terminal output")
 		}
-		return s.checkFinishUsage(id, row.BackendInterrupted, event.Usage, history[call.selection.Driver])
+		return history[call.selection.Driver].checkFinishUsage(s.backendUsage(id), call.usageRecorded, row.BackendInterrupted, event.Usage)
 	}
 	if event.State != "" || s.cancelledScope(id) {
 		return errors.New("unexpected terminal state or output after cancellation")

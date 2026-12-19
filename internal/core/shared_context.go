@@ -80,24 +80,23 @@ func (r sharedReader) safeReply(src sharedSource) (bool, error) {
 }
 
 // Inputs and replies still contain their original text. Corrections and
-// child results retain only safe prose and the fact of an omission.
+// child results retain a bounded excerpt and the fact of an omission.
 func (r sharedReader) prose(src sharedSource, text, status string) string {
-	p := splitSharedProse(text)
-	if p.text == "" {
+	if text == "" {
 		return status
 	}
 	var marker string
-	if p.prefix || src.prefix {
-		marker = r.lang.Text("\n[已省略代码或输出]", "\n[Code or output omitted]")
+	if src.prefix {
+		marker = r.lang.Text("\n[已省略部分内容]", "\n[Content omitted]")
 	}
 	if status != "" {
 		room := sharedPartBytes - len(status) - 1 - len(marker)
-		return status + "\n" + handoffExcerpt(p.text, room, replyCutFor(r.lang)) + marker
+		return status + "\n" + handoffExcerpt(text, room, replyCutFor(r.lang)) + marker
 	}
 	if marker != "" {
-		return handoffExcerpt(p.text, sharedPartBytes-len(marker), "") + marker
+		return handoffExcerpt(text, sharedPartBytes-len(marker), "") + marker
 	}
-	return p.text
+	return text
 }
 
 // An empty result has exactly one meaning to callers: this source is not
@@ -169,6 +168,7 @@ func (c *Core) sharedReadTarget(s *treeState, p localipc.ReadSharedContextParams
 		return driver.Selection{Permission: s.selection.Permission}, nil
 	}
 	params := localipc.StartTurnParams{Workspace: s.workspace, Driver: &t.Driver, Model: &t.Model, Mode: &t.Mode,
+		SystemPrompt: p.SystemPrompt, SubagentModel: p.SubagentModel, SkipHistoryMedia: p.SkipHistoryMedia,
 		PromptLanguage: p.PromptLanguage,
 		MediaOutput:    p.MediaOutput, AllowRecall: p.AllowRecall}
 	if checkRootSelection(params) != nil || t.Action != "open" && t.Action != "replace" && t.Action != "resume" {
@@ -187,7 +187,7 @@ func (c *Core) sharedReadTarget(s *treeState, p localipc.ReadSharedContextParams
 	var choice rootChoice
 	if ok {
 		bound := s.rootBackends[identityOf(prev)]
-		if err := c.verifySession(snapshot, prev, bound.binding); err != nil {
+		if err := c.verifyConnection(snapshot, prev, bound.binding); err != nil {
 			return driver.Selection{}, err
 		}
 		if t.Action == "resume" && s.sharedWithdrawn(prev) {
@@ -217,6 +217,9 @@ func (c *Core) sharedReadTarget(s *treeState, p localipc.ReadSharedContextParams
 	if !supportsHandoff(choice.adapter) {
 		return driver.Selection{}, errInvalidShared
 	}
+	if err := c.applyTurnPrompt(&choice, params.SystemPrompt); err != nil {
+		return driver.Selection{}, err
+	}
 	return choice.spec.Selection, nil
 }
 
@@ -230,7 +233,7 @@ func (c *Core) ReadSharedContext(ctx context.Context, p localipc.ReadSharedConte
 	defer cancel(nil)
 	stop := context.AfterFunc(c.life, func() { cancel(errClosing) })
 	defer stop()
-	_, info, id, err := resolveWorkspace(p.Workspace)
+	w, err := c.historyWorkspace(p.Workspace)
 	if err != nil {
 		return result, errInvalidWorkspace
 	}
@@ -248,7 +251,7 @@ func (c *Core) ReadSharedContext(ctx context.Context, p localipc.ReadSharedConte
 	defer t.mu.Unlock()
 	// Unlike immutable history, this read must catch up even if the client
 	// supplied our cached head: a later event may have withdrawn a source.
-	s, err := c.historyState(ctx, t, math.MaxInt64, sessionWorkspace{info, id}.matches)
+	s, err := c.historyState(ctx, t, math.MaxInt64, w.matches)
 	if err != nil {
 		return result, err
 	}
@@ -338,9 +341,9 @@ func (r sharedReader) page(p localipc.ReadSharedContextParams, target driver.Sel
 	return page, nil
 }
 
-func (c *Core) UpdateSharedContext(_ context.Context, p localipc.UpdateSharedContextParams) error {
-	return c.withSessionTree(p.Workspace, p.TreeID, func(t *turnTree, w sessionWorkspace) error {
-		if err := c.checkIdleRoot(t, w, p.BaseHeadSeq); err != nil {
+func (c *Core) UpdateSharedContext(command context.Context, p localipc.UpdateSharedContextParams) error {
+	return c.withSessionTree(p.Workspace, p.TreeID, false, func(t *turnTree, w sessionWorkspace) error {
+		if err := c.checkIdleRoot(t, w, p.BaseHeadSeq, false); err != nil {
 			return err
 		}
 		s := t.state
@@ -375,7 +378,7 @@ func (c *Core) UpdateSharedContext(_ context.Context, p localipc.UpdateSharedCon
 		if err := s.checkContextChange(s.view.Seq+1, change); err != nil {
 			return err
 		}
-		if err := c.commit(c.life, t, contextChanged, change); err != nil {
+		if err := c.commit(localipc.WithCommand(c.life, command), t, contextChanged, change); err != nil {
 			if err == context.Canceled {
 				return errClosing
 			}

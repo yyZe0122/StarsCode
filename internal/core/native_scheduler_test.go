@@ -87,7 +87,7 @@ func TestNativeSchedulerSingleSlotRunsThreeLevels(t *testing.T) {
 	defer server.Close()
 	writeTaskTreeConfig(t, config, server.URL, schedulerChat(1, 2, 16, 32))
 	writeCoreRule(t, config, "AGENTS.md", "Preserve the actual parent and the original evidence.")
-	log, l := session.NewMemoryTreeLog(), newTestListener()
+	log, l := memorySQLite(t), newTestListener()
 	c := startTestCore(t, config, l, log, openNative)
 	start, err := c.StartTurn(localipc.StartTurnParams{Workspace: dir, Input: "A", Mode: new("plan")})
 	if err != nil {
@@ -173,7 +173,7 @@ func TestNativeSchedulerDepthZeroRejectsForgedTask(t *testing.T) {
 	}))
 	defer server.Close()
 	writeTaskTreeConfig(t, config, server.URL, schedulerChat(1, 0, 3, 32))
-	log, l := session.NewMemoryTreeLog(), newTestListener()
+	log, l := memorySQLite(t), newTestListener()
 	c := startTestCore(t, config, l, log, openNative)
 	start, err := c.StartTurn(localipc.StartTurnParams{Workspace: dir, Input: "root"})
 	if err != nil {
@@ -233,7 +233,7 @@ func TestNativeSchedulerThreeIndependentChildrenAndSerialBoundary(t *testing.T) 
 	defer server.Close()
 	defer unblock()
 	writeTaskTreeConfig(t, config, server.URL, schedulerChat(3, 2, 16, 32))
-	log, l := session.NewMemoryTreeLog(), newTestListener()
+	log, l := memorySQLite(t), newTestListener()
 	c := startTestCore(t, config, l, log, openNative)
 	root, err := c.StartTurn(localipc.StartTurnParams{Workspace: one, Input: "root"})
 	if err != nil {
@@ -315,7 +315,7 @@ func TestNativeSchedulerReplaysLegacyAndResumesBoundLeafWithoutDelegation(t *tes
 	}); err != nil {
 		t.Fatal(err)
 	}
-	log, l := session.NewMemoryTreeLog(), newTestListener()
+	log, l := memorySQLite(t), newTestListener()
 	runID := session.NewID()
 	limits := treeLimits{3, 8}
 	full := budgetRecord{Steps: 32, LimitedSteps: true, Duration: 2 * time.Minute}
@@ -323,7 +323,7 @@ func TestNativeSchedulerReplaysLegacyAndResumesBoundLeafWithoutDelegation(t *tes
 	rules := rulesRecord(emptyTaskRules())
 	rootSelection := recordedRuleSelection(rootID, driver.FileWrite|driver.Shell|driver.Task)
 	leafSelection := recordedRuleSelection(leafID, 0)
-	leafSelection.Role, leafSelection.Mode = driver.RoleExplore, driver.Plan
+	leafSelection.Role, leafSelection.Mode, leafSelection.PermissionTier = driver.RoleExplore, driver.Plan, driver.TierPlan
 	appendSelectionTestRow(t, log, rootID, 0, runStarted, startRecord{
 		RunID: runID, InstanceID: session.NewID(), Workspace: path, WorkspaceID: wsID,
 		Selection: rootSelection, Rules: &rules, Limits: &limits, Budget: &full,

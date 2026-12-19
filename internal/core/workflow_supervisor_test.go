@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -13,11 +14,12 @@ import (
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
 	"github.com/yyZe0122/starscode/v2/internal/session"
 	"github.com/yyZe0122/starscode/v2/internal/workflow"
+	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
 func startSupervisorFixture(t *testing.T, config, dir string, save localipc.WorkflowSaveParams) (*Core, <-chan driverCall, localipc.StartTurnResult, driverCall) {
 	t.Helper()
-	c, _, calls := startTaskTreeCore(t, config, session.NewMemoryTreeLog(), session.NewMemory())
+	c, _, calls := startTaskTreeCore(t, config, memorySQLite(t), session.NewMemory())
 	saved, err := c.WorkflowSave(t.Context(), save)
 	if err != nil {
 		t.Fatal(err)
@@ -51,7 +53,7 @@ func TestWorkflowSupervisorGate(t *testing.T) {
 		check := func(out []driver.TaskResult, reject bool) {
 			t.Helper()
 			if len(out) != 1 || (out[0].Err != nil) != reject || out[0].Node.TaskID != "" ||
-				len(out[0].Text) > 10000 || strings.Contains(out[0].Text, "PRIVATE") || json.Unmarshal([]byte(out[0].Text), &page) != nil {
+				len(out[0].Text) > 24<<10 || strings.Contains(out[0].Text, "PRIVATE") || json.Unmarshal([]byte(out[0].Text), &page) != nil {
 				t.Fatalf("unexpected supervisor reply: %+v", out)
 			}
 		}
@@ -145,6 +147,36 @@ func TestWorkflowSupervisorGate(t *testing.T) {
 		synctest.Wait()
 		requireStatus(t, c, localipc.RunParams(run), completed)
 	})
+}
+
+func TestWorkflowSupervisorRetainsFailureAndStopsAtBlock(t *testing.T) {
+	config, dir := t.TempDir(), t.TempDir()
+	writeTaskTreeConfig(t, config, "https://example.invalid", schedulerChat(1, 3, 16, 32))
+	save := workflowForCore(t, config, treeProfileTemplate(workflow.Star, ""), treeProfileTemplate(workflow.Planet, ""))
+	_, _, _, root := startSupervisorFixture(t, config, dir, save)
+	f := providerapi.NewFailure("http_rate_limit")
+	f.HTTPStatus, f.RetryAfterSeconds = 429, 45
+	action := &driver.WorkflowAction{Action: "step", NodeID: "planet", StateSeq: root.tasks.Parent.Seq}
+	work := driver.TaskWork{Workflow: action, RunWorkflow: func(ctx context.Context, node AdmittedNode, prompt string, create bool, opts driver.TurnOptions) (string, error) {
+		if _, err := opts.TaskStarted(opts.TaskRules.Summary()); err != nil {
+			return "", err
+		}
+		return "PRIVATE reply", &providerapi.ProviderError{Failure: f, Err: errors.New("PRIVATE credential")}
+	}}
+	out := dispatchTaskResults(root.tasks, root.ctx, []driver.TaskWork{work})[0].ForTool()
+	var page workflowPage
+	body := map[string]string{}
+	out.AddToolError(body, "turn_unknown")
+	if providerapi.FailureOf(out.Err) != f || body["error"] != f.Code || strings.Contains(out.Text, "PRIVATE") ||
+		json.Unmarshal([]byte(out.Text), &page) != nil || page.Blocked == nil || page.Blocked.Reason != workflow.NodeRetriesExhausted ||
+		page.Blocked.NextAction != "end_turn_and_wait_for_user" || !slices.Equal(page.Blocked.HumanActions, []string{"amend", "terminate"}) {
+		t.Fatalf("unexpected failed step: %s %+v", out.Text, body)
+	}
+	action.StateSeq = page.StateSeq
+	repeat := dispatchTaskResults(root.tasks, root.ctx, []driver.TaskWork{work})[0].ForTool()
+	if repeat.Err != driver.SelectionError("workflow_retries_exhausted") {
+		t.Fatalf("wrong blocked step diagnosis: %v", repeat.Err)
+	}
 }
 
 func TestWorkflowSupervisorGateDeadline(t *testing.T) {

@@ -57,7 +57,7 @@ func TestShellDrainStopsAtTightenedRunDeadline(t *testing.T) {
 	}
 	done := make(chan shellOutcome, 1)
 	go func() {
-		result, err := tools.New().Execute(ctx, tools.Env{Workspace: filepath.Dir(ready)}, "shell", args)
+		result, err := tools.New().Execute(ctx, tools.Env{Workspace: filepath.Dir(ready), PermissionTier: "full"}, "shell", args)
 		done <- shellOutcome{result, err, time.Now()}
 	}()
 	waitForAgentHelperFile(t, ready)
@@ -684,7 +684,7 @@ func TestCanceledRemoteMCPCallTightensConcurrentEngineClose(t *testing.T) {
 	defer cancel()
 	runDone := make(chan error, 1)
 	go func() {
-		_, err := engine.Run(caller, item.ID, "call remote MCP", RunOptions{})
+		_, err := engine.Run(caller, item.ID, "call remote MCP", RunOptions{PermissionTier: "full"})
 		runDone <- err
 	}()
 	ctx := teardownValue(t, runContexts)
@@ -873,7 +873,7 @@ func TestTaskResumeReusesMCPProcessAndState(t *testing.T) {
 		return respond(h, "", providerapi.ToolCall{ID: "state", Name: "mcp_test", Arguments: `{"tool":"next"}`})
 	}})
 	for _, input := range []string{"start", "resume"} {
-		if text, err := engine.Run(t.Context(), item.ID, input, RunOptions{}); err != nil || text != "done" {
+		if text, err := engine.Run(t.Context(), item.ID, input, RunOptions{PermissionTier: "full"}); err != nil || text != "done" {
 			t.Fatalf("Run %q = %q, %v", input, text, err)
 		}
 	}

@@ -2,7 +2,6 @@ package core
 
 import (
 	"encoding/json"
-	"errors"
 	"fmt"
 	"maps"
 	"net/http"
@@ -52,20 +51,21 @@ func TestModelUsageAndIndependentRouting(t *testing.T) {
 				c = startTestCore(t, config, newTestListener(), nil, nil)
 			}
 			p := localipc.StartTurnParams{Workspace: a, Input: "private question", ProfileRef: &ref}
-			if got, err := c.StartTurn(p); !errors.Is(err, errStarRoute) || got != (localipc.StartTurnResult{}) {
-				t.Fatalf("invalid selection = %+v, %v", got, err)
+			fallback := drawingTurn(t, c, p, completed)
+			if got := c.trees[fallback.TreeID].state.selection.Model; got != "test/main" {
+				t.Fatalf("invalid router response selected %q", got)
 			}
-			var ids []string
-			partial, err := c.routing.Scan(t.Context(), func(string) bool { return true }, func(id string) { ids = append(ids, id) })
-			if err != nil || partial || len(ids) != 1 {
-				t.Fatalf("independent calls = %v, partial=%t, %v", ids, partial, err)
+			routes, err := c.log.Database().ListRoutingUsage(t.Context(), "", 2)
+			if err != nil || len(routes) != 0 {
+				t.Fatalf("duplicate standalone route: %v, %v", routes, err)
 			}
-			record, err := c.routing.Read(t.Context(), ids[0])
-			if err != nil || !record.Failed || record.TreeID != "" || record.ModelID != "wire-main" || record.Usage != (providerapi.Usage{}) {
-				t.Fatalf("failed route = %+v, %v", record, err)
-			}
-			if err := c.routing.Save(t.Context(), record); err != nil {
+			var start startRecord
+			if err := json.Unmarshal(readTree(t, c.log.Database(), fallback.TreeID)[0].Payload, &start); err != nil {
 				t.Fatal(err)
+			}
+			record := start.Route
+			if record == nil || !record.Failed || record.TreeID != fallback.TreeID || record.ModelID != "wire-main" || record.Usage != (providerapi.Usage{}) {
+				t.Fatalf("failed route = %+v", record)
 			}
 			p.Model = new("test/other")
 			drawingTurn(t, c, p, completed)
@@ -83,20 +83,24 @@ func TestModelUsageAndIndependentRouting(t *testing.T) {
 			}
 			slices.Sort(keys)
 			page, err := c.ModelUsage(t.Context(), localipc.ModelUsageParams{})
-			if err != nil || page.Partial || len(page.ModelUsage) != 3 || !slices.Equal(page.WorkspaceKeys, keys) {
+			if err != nil || page.Partial || len(page.ModelUsage) != 4 || !slices.Equal(page.WorkspaceKeys, keys) {
 				t.Fatalf("model usage = %+v, %v", page, err)
 			}
 			rows := map[string]localipc.ModelUsageSummary{}
 			for _, row := range page.ModelUsage {
-				rows[row.Purpose] = row
+				if row.Purpose == "role" && row.ModelID == "wire-main" {
+					rows["fallback"] = row
+				} else {
+					rows[row.Purpose] = row
+				}
 			}
 			chat, role, route := rows["chat"], rows["role"], rows["routing"]
 			if chat.ModelID != "wire-main" || chat.ModelRef != "test/main" || chat.Calls != 2 || chat.UsageReportedCalls != 2 || chat.CacheSampleCalls != 2 || chat.CacheSampleReadTokens != 8 || chat.CacheSampleDenominatorTokens != 100 ||
-				role.ModelID != "wire-other" || role.ModelRef != "test/other" || role.Calls != 1 || route.ModelID != "wire-main" || route.Calls != 1 || route.UsageReportedCalls != 0 || route.TotalTokens != nil {
+				rows["fallback"].Calls != 1 || role.ModelID != "wire-other" || role.ModelRef != "test/other" || role.Calls != 1 || route.ModelID != "wire-main" || route.Calls != 1 || route.UsageReportedCalls != 0 || route.TotalTokens != nil {
 				t.Fatalf("usage by purpose = %+v", rows)
 			}
 			profiles, err := c.ProfileUsage(t.Context(), localipc.ProfileUsageParams{})
-			if err != nil || profiles.Partial || len(profiles.Usage) != 1 || profiles.Usage[0].ProfileID != ref.ProfileID || profiles.Usage[0].Calls != 1 || profiles.Usage[0].TotalTokens != 11 {
+			if err != nil || profiles.Partial || len(profiles.Usage) != 1 || profiles.Usage[0].ProfileID != ref.ProfileID || profiles.Usage[0].Calls != 2 || profiles.Usage[0].TotalTokens != 22 {
 				t.Fatalf("profile usage = %+v, %v", profiles, err)
 			}
 			if memory {

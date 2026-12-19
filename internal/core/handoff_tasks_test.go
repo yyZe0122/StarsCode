@@ -14,6 +14,32 @@ import (
 	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
+func TestPermissionHandoffAllowsFullWithoutRestoringTask(t *testing.T) {
+	f := newHandoffCase(t, nil)
+	f.configure(t, strings.Replace(schedulerChat(1, 2, 3, 0), `"task":{`, `"task":{"enabled":false,`, 1))
+	c, l, peer := f.open(t, f.log)
+	seed := handoffStart(t, peer, "seed", f.nativeParams("start", nil))
+	handoffFinish(t, c, l, seed, completed)
+	if err := c.Close(); err != nil {
+		t.Fatal(err)
+	}
+	f.configure(t, schedulerChat(1, 4, 16, 0))
+	c, l, peer = f.open(t, f.log)
+	to := f.switchParams(seed.TreeID, "codex", "work/vendor/new", new("context"))
+	to.PermissionTier = new("full")
+	v := handoffPrepare(t, peer, to)
+	if v.Target.PermissionTier != driver.TierFull || driver.Permission(v.Target.Permission)&driver.Task != 0 ||
+		v.Target.PermissionRules != v.Source.Selection.PermissionRules {
+		t.Fatalf("handoff regained permissions: %+v", v.Target)
+	}
+	handoffFinish(t, c, l, handoffStart(t, peer, "confirm", confirmedHandoff(to, v, "continue")), completed)
+	for _, row := range f.trace(t) {
+		if row.Method == "thread/start" && (strings.Contains(row.DynamicTools, `"name":"task"`) || !strings.Contains(row.DynamicTools, "recall_context")) {
+			t.Fatal("Codex registered a task tool excluded by its predecessor")
+		}
+	}
+}
+
 func TestHandoffUsesThreadLocalUsageAndRegistrationWithTreeWideChildren(t *testing.T) {
 	f := newHandoffCase(t, func(w http.ResponseWriter, _ string, last providerapi.Message) {
 		if last.Role == providerapi.RoleUser {
@@ -41,9 +67,7 @@ func TestHandoffUsesThreadLocalUsageAndRegistrationWithTreeWideChildren(t *testi
 		t.Fatal(err)
 	}
 
-	// Keep the tree limits while turning off dynamic task registration on the
-	// first official thread. Switch back on in the succeeding generation.
-	f.configure(t, strings.Replace(schedulerChat(1, 2, 3, 0), `"task":{`, `"task":{"enabled":false,`, 1))
+	// Both threads must retain Task. Once removed, a later handoff cannot restore it.
 	f.setup.HostTurns[handoffMessage("old context", "first official")] = codexfixture.HostTurn{Tokens: 100}
 	f.setBehavior(t, "")
 	c, l, peer = f.open(t, f.log)
@@ -51,8 +75,8 @@ func TestHandoffUsesThreadLocalUsageAndRegistrationWithTreeWideChildren(t *testi
 	old := handoffStart(t, peer, "switch-old", confirmedHandoff(to, handoffPrepare(t, peer, to), "first official"))
 	handoffFinish(t, c, l, old, completed)
 	oldBinding := handoffQueryRun(t, peer, old).Target
-	if driver.Permission(oldBinding.Permission)&driver.Task != 0 {
-		t.Fatal("disabled dynamic task registered on the old thread")
+	if driver.Permission(oldBinding.Permission)&driver.Task == 0 {
+		t.Fatal("missing dynamic task registration on the old thread")
 	}
 	if err := c.Close(); err != nil {
 		t.Fatal(err)
@@ -80,7 +104,7 @@ func TestHandoffUsesThreadLocalUsageAndRegistrationWithTreeWideChildren(t *testi
 	handoffFinish(t, c, l, switched, completed)
 	newBinding := handoffQueryRun(t, peer, switched).Target
 	if driver.Permission(newBinding.Permission)&driver.Task == 0 || newBinding.BackendRef == oldBinding.BackendRef {
-		t.Fatal("new official thread inherited the old registration or reference")
+		t.Fatal("new official thread lost task permission or reused the old reference")
 	}
 	var registrations []bool
 	for _, row := range f.trace(t) {
@@ -88,7 +112,7 @@ func TestHandoffUsesThreadLocalUsageAndRegistrationWithTreeWideChildren(t *testi
 			registrations = append(registrations, row.DynamicTools != "")
 		}
 	}
-	if !slices.Equal(registrations, []bool{false, true}) {
+	if !slices.Equal(registrations, []bool{true, true}) {
 		t.Fatalf("actual thread registration bits = %v", registrations)
 	}
 	replies := codexReplies(t, f.codexCase)

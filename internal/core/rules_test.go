@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -50,7 +51,7 @@ func TestCoreInvalidRulesStopBeforeOpenAndResume(t *testing.T) {
 	config, workspace := t.TempDir(), t.TempDir()
 	writeCoreConfig(t, config, "http://127.0.0.1")
 	backend := &countingDriver{caps: driver.Capabilities{Modes: []driver.Mode{driver.Agent}, Effects: driver.AllEffects, NativeResume: true}}
-	log, l := session.NewMemoryTreeLog(), newTestListener()
+	log, l := memorySQLite(t), newTestListener()
 	c, err := start(t.Context(), config, startOptions{
 		listen: l.listen, log: log, drivers: []driverAdapter{testAdapter("fixture", backend)},
 	})
@@ -93,26 +94,26 @@ type rulesRecordingConn struct {
 
 func (c rulesRecordingConn) Read(p []byte) (int, error) { return c.reader.Read(p) }
 
-func TestCoreStartTurnRulesErrorDetailAcrossIPCVersions(t *testing.T) {
+func TestCoreStartTurnRulesErrorAcrossIPCReconnect(t *testing.T) {
 	config, workspace := t.TempDir(), t.TempDir()
 	writeCoreConfig(t, config, "http://127.0.0.1")
 	const source = ".starscode/AGENTS.md"
 	const end = "<!-- starscode:end -->"
 	writeCoreRule(t, workspace, source, end)
 	l := newTestListener()
-	startTestCore(t, config, l, session.NewMemoryTreeLog(), func(context.Context, string, string, agent.OpenOptions) (workspaceEngine, error) {
+	startTestCore(t, config, l, memorySQLite(t), func(context.Context, string, string, agent.OpenOptions) (workspaceEngine, error) {
 		t.Error("invalid rules reached the Engine")
 		return nil, errors.New("unexpected Engine")
 	})
 	const id = "bad-rules"
 	params := localipc.StartTurnParams{Workspace: workspace, Input: "start"}
-	exchange := func(minor uint32) localipc.Error {
+	exchange := func() localipc.Error {
 		t.Helper()
 		server, peer := net.Pipe()
 		l.incoming <- server
 		var received bytes.Buffer
 		conn := rulesRecordingConn{Conn: peer, reader: io.TeeReader(peer, &received)}
-		client, err := localipc.NewClient(conn, localipc.Hello{Major: 1, Minor: minor, Capabilities: []string{localipc.TurnRules}})
+		client, err := localipc.NewClient(conn, localipc.Hello{Major: localipc.ProtocolMajor, Minor: localipc.ProtocolMinor, Capabilities: []string{localipc.GroupCore}})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -121,25 +122,20 @@ func TestCoreStartTurnRulesErrorDetailAcrossIPCVersions(t *testing.T) {
 		frame := callWire(t, client, id, "start_turn", params)
 		reply, ok := frame.(localipc.Error)
 		if !ok || reply.RequestID != id || reply.Code != "rules_error" || received.Len() > 1<<10 {
-			t.Fatalf("1.%d receipt = %#v (%d bytes)", minor, frame, received.Len())
+			t.Fatalf("receipt = %#v (%d bytes)", frame, received.Len())
 		}
 		if hasDetail := bytes.Contains(received.Bytes(), []byte(`"detail":`)); hasDetail {
-			t.Fatalf("1.%d detail on wire = %t", minor, hasDetail)
+			t.Fatal("unexpected detail on wire")
 		}
 		return reply
 	}
-	first := exchange(2)
+	first := exchange()
 	if !matchesCommandError(first, id, "rules_error") {
 		t.Fatalf("detail = %q", first.Detail)
 	}
 	writeCoreRule(t, workspace, source, "\n"+end)
-	for _, minor := range []uint32{0, 1} {
-		if got := exchange(minor); got.Detail != "" {
-			t.Fatalf("1.%d reconnect detail = %q", minor, got.Detail)
-		}
-	}
-	if got := exchange(2); !matchesCommandError(got, id, "rules_error") {
-		t.Fatalf("1.2 reconnect after editing rules: %#v, want %#v", got, first)
+	if got := exchange(); !reflect.DeepEqual(got, first) {
+		t.Fatalf("reconnect after editing rules: %#v, want %#v", got, first)
 	}
 }
 
@@ -166,14 +162,14 @@ func TestCoreRulesReceiptCommitAndCancellation(t *testing.T) {
 			}))
 			t.Cleanup(provider.Close)
 			writeCoreConfig(t, config, provider.URL)
-			log, l := session.NewMemoryTreeLog(), newTestListener()
+			log, l := memorySQLite(t), newTestListener()
 			var coreLog treeLog = log
 			confirmed := make(chan struct{})
 			if scenario == "receipt unconfirmed" {
-				hook := logHook{TreeLog: log}
+				hook := logHook{SQLiteStore: log}
 				hook.append = func(ctx context.Context, id string, seq int64, typ string, payload json.RawMessage) (session.TreeEvent, error) {
 					if typ != rulesApplied {
-						return log.AppendEvent(ctx, id, seq, typ, payload)
+						return appendFixtureEvent(log, ctx, id, seq, typ, payload)
 					}
 					return session.TreeEvent{Seq: seq + 1, Type: typ, Payload: payload}, session.ErrTreeCommitUnknown
 				}
@@ -307,13 +303,13 @@ func TestCoreNativeRulesFollowEachNodeAcrossConcurrentTreesAndResume(t *testing.
 	const shared = "\n\n### global\nshared rules\n\n### project/model\n"
 	const review = "\n\n### project/role\nreview rules"
 	const explore = "\n\n### project/role\nexplore rules"
-	log, l := session.NewMemoryTreeLog(), newTestListener()
+	log, l := memorySQLite(t), newTestListener()
 	var engines atomic.Int32
 	c := startTestCore(t, config, l, log, func(ctx context.Context, config, dir string, opts agent.OpenOptions) (workspaceEngine, error) {
 		engines.Add(1)
 		return openNative(ctx, config, dir, opts)
 	})
-	peer := versionedPeer(t, l, 2, localipc.TurnRules, localipc.TurnSelection)
+	peer := versionedPeer(t, l, localipc.GroupCore)
 	start := func(id string, p localipc.StartTurnParams) localipc.StartTurnResult {
 		return resultWire[localipc.StartTurnResult](t, callWire(t, peer, id, "start_turn", p), id)
 	}

@@ -92,9 +92,9 @@ func TestNativeInteractionsRootAndGrandchildAcrossIPC(t *testing.T) {
 		}
 	})
 	writeTaskTreeConfig(t, config, provider.URL, schedulerChat(2, 3, 16, 24))
-	log, l := session.NewMemoryTreeLog(), newTestListener()
+	log, l := memorySQLite(t), newTestListener()
 	c := startTestCore(t, config, l, log, openNative)
-	connect := func() *localipc.Client { return versionedPeer(t, l, 4, "tree", localipc.HumanInteractions) }
+	connect := func() *localipc.Client { return versionedPeer(t, l, localipc.GroupCore) }
 	a, b, observer := connect(), connect(), connect()
 	start := resultWire[localipc.StartTurnResult](t, callWire(t, a, "start", "start_turn",
 		localipc.StartTurnParams{Workspace: dir, Input: "root"}), "start")

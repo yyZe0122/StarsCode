@@ -42,7 +42,7 @@ func recallRun(t *testing.T, c *Core, calls <-chan driverCall, dir, tree, input 
 func TestRecallPageFiltersAndBoundaries(t *testing.T) {
 	config, dir := configHome(t), t.TempDir()
 	writeTaskTreeConfig(t, config, "http://127.0.0.1", taskTreeChat(1, 8, 0))
-	log := session.NewMemoryTreeLog()
+	log := memorySQLite(t)
 	c, _, calls := startTaskTreeCore(t, config, log, session.NewMemory())
 	first := recallRun(t, c, calls, dir, "", "first input", func(call driverCall) {
 		for range 10 {
@@ -191,7 +191,7 @@ func TestRecallMergedSteerGrants(t *testing.T) {
 func TestRecallLiveRootAndReplay(t *testing.T) {
 	config, dir := configHome(t), t.TempDir()
 	writeTaskTreeConfig(t, config, "http://127.0.0.1", taskTreeChat(0, 8, 0))
-	log := session.NewMemoryTreeLog()
+	log := memorySQLite(t)
 	c, _, calls := startTaskTreeCore(t, config, log, session.NewMemory())
 	first := recallRun(t, c, calls, dir, "", "lookup source", nil)
 	tree := c.tree(first.TreeID)

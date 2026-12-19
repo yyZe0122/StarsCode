@@ -71,6 +71,55 @@ func resolveWorkspace(path string) (string, os.FileInfo, string, error) {
 	return resolved, actual, id, nil
 }
 
+// historyWorkspace is only for committed reads. A cleaned checkout can
+// authorize its own recorded directory and identity, never the main checkout
+// or a new directory occupying the old path.
+type historyWorkspace struct {
+	sessionWorkspace
+	path     string
+	worktree session.RootWorktree
+}
+
+func (w historyWorkspace) matches(path, id string) bool {
+	if w.worktree.Status == session.RootWorktreeCleaned {
+		return w.id == id && sameWorktreePath(path, w.path)
+	}
+	return w.sessionWorkspace.matches(path, id)
+}
+
+func (c *Core) historyWorkspace(path string) (historyWorkspace, error) {
+	var w historyWorkspace
+	var err error
+	if c.rootIDForWorkspace(path) != "" {
+		m, lookup := c.RootWorktrees().ByDirectory(filepath.Clean(path))
+		if lookup == nil {
+			w.worktree = m
+			if m.Status == session.RootWorktreeCleaned {
+				w.path, w.id = m.Directory, m.DirectoryID
+				return w, nil
+			}
+		} else if !errors.Is(lookup, os.ErrNotExist) {
+			return w, lookup
+		}
+	}
+	w.path, w.info, w.id, err = resolveWorkspace(path)
+	if err != nil {
+		return w, err
+	}
+	if w.worktree.ID == "" && c.rootIDForWorkspace(w.path) != "" {
+		m, lookup := c.RootWorktrees().ByDirectory(w.path)
+		if lookup == nil {
+			w.worktree = m
+		} else if !errors.Is(lookup, os.ErrNotExist) {
+			return w, lookup
+		}
+	}
+	if w.worktree.ID != "" && (w.id != w.worktree.DirectoryID || !sameWorktreePath(w.path, w.worktree.Directory) || w.worktree.Status != session.RootWorktreeActive) {
+		return w, errInvalidWorkspace
+	}
+	return w, nil
+}
+
 func directoryInfo(path string) (os.FileInfo, string, error) {
 	info, err := os.Stat(path)
 	if err != nil {
@@ -239,7 +288,8 @@ func (c *Core) retireIdleLocked() {
 
 func (c *Core) openWorkspace(path string, snapshot *providerconfig.Snapshot) (workspaceEngine, error) {
 	options := agent.OpenOptions{
-		Snapshot: snapshot, Ephemeral: c.ephemeral, MemorySessions: c.memorySessions, ObserveScan: c.recordScan,
+		PermissionRules: snapshot.PermissionRules,
+		Snapshot:        snapshot, Ephemeral: c.ephemeral, MemorySessions: c.memorySessions, ObserveScan: c.recordScan,
 		ObserveReclaim: func(scope string, cleanupFailed bool) {
 			c.recordReclaim(driver.NativeID, scope, cleanupFailed)
 		},
@@ -291,13 +341,9 @@ func (c *Core) loadSnapshot() (*providerconfig.Snapshot, error) {
 	return snapshot, err
 }
 
-func (c *Core) acquireSnapshot(check func(*providerconfig.Snapshot) error) (*providerconfig.Snapshot, error) {
-	return c.acquireTurnSnapshot(false, check)
-}
-
 // Reuse a live version on A -> B -> A only if its external credentials
 // still match. The callback checks local selection only, never a Driver.
-func (c *Core) acquireTurnSnapshot(bound bool, check func(*providerconfig.Snapshot) error) (_ *providerconfig.Snapshot, resultErr error) {
+func (c *Core) acquireSnapshot(check func(*providerconfig.Snapshot) error) (_ *providerconfig.Snapshot, resultErr error) {
 	c.configMu.Lock()
 	attempted := false
 	defer func() {
@@ -338,14 +384,7 @@ func (c *Core) acquireTurnSnapshot(bound bool, check func(*providerconfig.Snapsh
 	if slices.ContainsFunc(snapshot.TaskRoles(), c.privateRoleLocked) {
 		return nil, localipc.CommandError("config_error")
 	}
-	// A cached version may have been admitted for a different session
-	// whose frozen compact target did not need the current slot.
-	if !bound {
-		if err := compactCredentialFailure(snapshot); err != nil {
-			return nil, err
-		}
-	}
-	if snapshot.MainCredentialsMissing() {
+	if snapshot.ModelUnavailable(snapshot.Main) {
 		if check == nil {
 			_, problem := snapshot.Resolve(snapshot.Main)
 			return nil, publicFailure("config_error", problem)

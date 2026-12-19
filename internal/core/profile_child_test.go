@@ -147,7 +147,7 @@ func TestProfileChildFrozenReferenceAndEmptyBundle(t *testing.T) {
 	} {
 		reject(NodeSpec{ProfileRef: &ref, Selection: conflict}, "binding_mismatch")
 	}
-	reject(NodeSpec{ProfileRef: &ref, Selection: driver.Selection{Model: "test/other"}}, "unknown_model")
+	reject(NodeSpec{ProfileRef: &ref, Selection: driver.Selection{Model: "missing/other"}}, "unknown_provider")
 	reject(NodeSpec{ProfileRef: &ref, Permission: new(driver.FileWrite)}, "permission_escalation")
 	reject(NodeSpec{ProfileRef: &ref, Selection: driver.Selection{Permission: driver.Task}}, "permission_escalation")
 	reject(NodeSpec{ProfileRef: &ref, Worktree: new(true)}, "worktree_binding_mismatch")
@@ -206,11 +206,11 @@ func TestProfileChildReadOnlyParentAndFirstCeiling(t *testing.T) {
 	writeTaskTreeConfig(t, config, "http://127.0.0.1:1", taskTreeChat(3, 8, 0))
 	p := treeProfileTemplate(agentprofile.Planet, "")
 	ref := writeChildProfile(t, config, driver.GlobalScope, p)
-	c, l, calls := startTaskTreeCore(t, config, session.NewMemoryTreeLog(), session.NewMemory())
+	c, l, calls := startTaskTreeCore(t, config, memorySQLite(t), session.NewMemory())
 	params := localipc.StartTurnParams{Workspace: dir, Mode: new("plan")}
 	spec := NodeSpec{ProfileRef: &ref}
-	for _, mode := range []string{"plan", "agent"} {
-		params.Mode = &mode
+	for _, mode := range []*string{new("plan"), nil} {
+		params.Mode = mode
 		run, root, finish := startTaskTreeRun(t, c, calls, params)
 		spec.Permission = new(driver.FileWrite)
 		_, err := c.AdmitChild(root.tasks.Parent, spec)
@@ -219,7 +219,7 @@ func TestProfileChildReadOnlyParentAndFirstCeiling(t *testing.T) {
 		node, err := c.AdmitChild(root.tasks.Parent, spec)
 		if err != nil || node.Selection.Mode != driver.Plan || node.Selection.RequestedMode != driver.Agent ||
 			node.Selection.Permission != driver.Task || spec.TaskID != "" && node.TaskID != spec.TaskID {
-			t.Fatalf("child under %s: %+v, %v", mode, node, err)
+			t.Fatalf("child with read-only parent: %+v, %v", node, err)
 		}
 		finish()
 		awaitTurn(t, l, run, completed)
@@ -247,7 +247,7 @@ func TestProfileChildDriverGates(t *testing.T) {
 	p := treeProfileTemplate(agentprofile.Star, "")
 	reject(p, driver.InvalidSelection)
 	p.Kind = agentprofile.Planet
-	reject(p, driver.PermissionUnsupported) // The new automatic profile was absent from this turn's directory.
+	automatic := p
 	p.Binding = agentprofile.Binding{Driver: driver.NativeID, Model: acpTestModel}
 	reject(p, driver.BindingMismatch)
 	p.Binding.Model = "test/model"
@@ -270,6 +270,10 @@ func TestProfileChildDriverGates(t *testing.T) {
 		reject(p, driver.PermissionUnsupported)
 		p.Worktree, p.PermissionCeiling = agentprofile.Isolated, []string{"file_write", "shell", "mcp"}
 		reject(p, driver.PermissionUnsupported)
+	}
+	ref := writeChildProfile(t, config, driver.GlobalScope, automatic)
+	if _, err := root.tasks.Admit(root.ctx, NodeSpec{ProfileRef: &ref}); err != nil {
+		t.Fatalf("new automatic profile: %v", err)
 	}
 }
 
@@ -303,7 +307,7 @@ func TestProfileChildWorktreeAndSharedDescendant(t *testing.T) {
 		}
 		if input == "root" {
 			// The source becomes unusable for rule resolution before dispatch.
-			if err := os.WriteFile(filepath.Join(project, "AGENTS.md"), []byte("rejected\u200b"), 0600); err != nil {
+			if err := os.WriteFile(filepath.Join(project, "AGENTS.md"), []byte("rejected\u202e"), 0600); err != nil {
 				t.Error(err)
 			}
 			writeSelectionReply(w, "", task("owner", owner))

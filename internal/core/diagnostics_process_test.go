@@ -16,7 +16,6 @@ import (
 	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
 	"github.com/yyZe0122/starscode/v2/internal/platform/proctree"
-	"github.com/yyZe0122/starscode/v2/internal/session"
 )
 
 type processDiagnostic struct {
@@ -64,7 +63,7 @@ func TestProcessDiagnosticsGit(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	startErr := errors.New("SENSITIVE-git-start")
-	c, _ := startWorktreeFixtureCore(t, configHome(t), session.NewMemoryTreeLog(), worktreeTestHooks{
+	c, _ := startWorktreeFixtureCore(t, configHome(t), memorySQLite(t), worktreeTestHooks{
 		command: func(cmd *exec.Cmd) {
 			switch cmd.Args[len(cmd.Args)-1] {
 			case "SENSITIVE-cancel":
@@ -166,7 +165,7 @@ func TestProcessDiagnosticsDriver(t *testing.T) {
 			adapter := testAdapter("SENSITIVE-driver", d)
 			calls := make(chan driverCall, 1)
 			c := startRegistryCore(t, config, startOptions{
-				log: session.NewMemoryTreeLog(), drivers: []driverAdapter{adapter}, factory: registryTestEngine(calls),
+				log: memorySQLite(t), drivers: []driverAdapter{adapter}, factory: registryTestEngine(calls),
 				history: v2DriverRules{adapter.id: {canBeChild: true, reclaim: true}},
 			})
 			var rootID string
@@ -228,7 +227,7 @@ type processDiagnosticHandle struct {
 func (h *processDiagnosticHandle) ReclaimScope() string { return h.scope }
 
 func TestProcessDiagnosticsCloseEvidence(t *testing.T) {
-	c := startRegistryCore(t, configHome(t), startOptions{log: session.NewMemoryTreeLog()})
+	c := startRegistryCore(t, configHome(t), startOptions{log: memorySQLite(t)})
 	stream := errors.New("SENSITIVE-stream: reclaim fake (root_only)")
 	h := &processDiagnosticHandle{plainStartHandle: plainStartHandle{countingHandle: countingHandle{backend: &countingDriver{}}, err: stream}, scope: proctree.Tree}
 	var finish finishRecord

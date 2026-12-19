@@ -12,8 +12,6 @@ import (
 	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
 )
 
-const taskToolTimeout = 10 * time.Minute
-
 type taskInvocation struct {
 	id     json.RawMessage
 	work   driver.TaskWork
@@ -27,7 +25,7 @@ func (h *Handle) mcpInteraction(ctx context.Context, turn *turnProjection, state
 	job := interactionJob{toolRequest: toolRequest{requestID: frame.RequestID}, bytes: frame.bytes}
 	if m.Method == mcpToolsCall {
 		job.mcpID = m.ID
-		job.deadline = taskDeadline(frame.receivedAt, state.taskTimeout)
+		job.deadline = frame.receivedAt.Add(driver.HostToolTimeout(false, state.taskTimeout))
 	}
 	if reply := m.discoveryResponse(frame.RequestID, h); reply != nil {
 		job.reply = reply
@@ -84,6 +82,7 @@ func (h *Handle) mcpInteraction(ctx context.Context, turn *turnProjection, state
 		args, err = driver.ParseListModelsArguments(rawArgs)
 		invocation.models = &args
 	} else {
+		job.deadline = frame.receivedAt.Add(driver.HostToolTimeout(true, state.taskTimeout))
 		invocation.work, err = driver.ParseHostedTask(rawArgs, h.workflowStar)
 	}
 	if err != nil {
@@ -96,13 +95,6 @@ func (h *Handle) mcpInteraction(ctx context.Context, turn *turnProjection, state
 	invocation.work.Deadline = job.deadline
 	job.task = invocation
 	return job, nil
-}
-
-func taskDeadline(receivedAt time.Time, timeout time.Duration) time.Time {
-	if timeout <= 0 {
-		timeout = taskToolTimeout
-	}
-	return receivedAt.Add(min(timeout, taskToolTimeout))
 }
 
 func dispatchTask(ctx context.Context, dispatch func(context.Context, []driver.TaskWork) ([]driver.TaskResult, error), work driver.TaskWork) (driver.TaskResult, error) {
@@ -125,21 +117,11 @@ func (h *Handle) taskReply(requestID string, id json.RawMessage, out driver.Task
 	out = out.ForToolIn(h.promptLanguage)
 	data := map[string]string{"result": boundTaskText(out.Text)}
 	out.Node.AddReceipt(data)
-	if out.Err != nil {
-		var selection driver.SelectionError
-		switch {
-		case errors.As(out.Err, &selection):
-			data["error"] = string(selection)
-		case errors.Is(out.Err, providerconfig.ConfigError):
-			data["error"] = "config_error"
-		case errors.Is(out.Err, context.DeadlineExceeded):
-			data["error"] = "deadline_exceeded"
-		case errors.Is(out.Err, context.Canceled):
-			data["error"] = "cancelled"
-		default:
-			data["error"] = "task_failed"
-		}
+	fallback := "task_failed"
+	if errors.Is(out.Err, providerconfig.ConfigError) {
+		fallback = "config_error"
 	}
+	out.AddToolError(data, fallback)
 	text, _ := json.Marshal(data)
 	if out.Err == nil && out.Models != "" {
 		text = []byte(out.Models)
@@ -153,7 +135,7 @@ func (h *Handle) taskReply(requestID string, id json.RawMessage, out driver.Task
 }
 
 func boundTaskText(s string) string {
-	const maxBytes = 10000
+	const maxBytes = driver.MaxTaskResultBytes
 	if len(s) > maxBytes {
 		end := maxBytes
 		for end > 0 && !utf8.RuneStart(s[end]) {

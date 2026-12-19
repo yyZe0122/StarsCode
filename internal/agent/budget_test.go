@@ -488,7 +488,7 @@ func TestRunChargesNativeCompactionAndActualSummaryFallback(t *testing.T) {
 			native, summary, stream := 0, 0, 0
 			checkDeadline := func(ctx context.Context) {
 				deadline, ok := ctx.Deadline()
-				if !ok || time.Until(deadline) > 90*time.Second || time.Until(deadline) < 85*time.Second {
+				if !ok || time.Until(deadline) > 180*time.Second || time.Until(deadline) < 175*time.Second {
 					t.Errorf("compaction request deadline = %v, %t", deadline, ok)
 				}
 			}

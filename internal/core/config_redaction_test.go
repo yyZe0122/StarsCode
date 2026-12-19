@@ -85,7 +85,7 @@ func TestNativeCredentialFailureRedaction(t *testing.T) {
 		"chat":{"web":{"enabled":false},"skills":{"enabled":false},"compaction":{"enabled":false}},"mcp":{"enabled":false}}`, server.URL, key, header))
 	listener := newTestListener()
 	c := startTestCore(t, config, listener, nil, openNative)
-	peer := versionedPeer(t, listener, 7, localipc.ConfigManage, localipc.TurnSelection, localipc.RootHistory, localipc.TurnRules)
+	peer := versionedPeer(t, listener, localipc.GroupCore, localipc.GroupProfiles)
 	call := func(id, method string, params any) localipc.Frame {
 		t.Helper()
 		frame := callWire(t, peer, id, method, params)
@@ -131,7 +131,7 @@ func TestNativeCredentialFailureRedaction(t *testing.T) {
 	default:
 		t.Fatal("parent did not receive task results")
 	}
-	rows := readTree(t, c.log.(*session.TreeLog), run.TreeID)
+	rows := readTree(t, c.log.(*session.SQLiteStore), run.TreeID)
 	store := nativeV2Store(t, config)
 	ids := []string{run.TreeID}
 	var tools, failures int

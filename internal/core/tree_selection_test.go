@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/yyZe0122/starscode/v2/internal/agent"
@@ -30,7 +31,7 @@ func TestLegacyRootSelectionRemainsReadOnly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	log := session.NewMemoryTreeLog()
+	log := memorySQLite(t)
 	old := localipc.RunParams{TreeID: root.ID, RunID: session.NewID()}
 	appendSelectionTestRow(t, log, root.ID, 0, runStarted, startRecord{RunID: old.RunID, InstanceID: session.NewID(), Workspace: path, WorkspaceID: workspaceID})
 	appendSelectionTestRow(t, log, root.ID, 1, runFinished, finishRecord{RunID: old.RunID, State: completed})
@@ -66,15 +67,15 @@ func TestReplayRejectsDamagedSelectionBeforeOpeningEngine(t *testing.T) {
 		record any
 	}
 	for _, fault := range []string{
-		"null", "partial", "missing-zero-permission", "duplicate-field", "disappeared", "driver changed", "legacy driver changed", "role changed", "backend changed",
-		"conflicting instance", "invalid mode", "plan write", "explore shell", "explore task escalation", "invalid permission bit",
+		"null", "partial", "missing-zero-permission", "duplicate-field", "disappeared", "driver changed", "legacy driver changed", "root role changed", "backend changed",
+		"conflicting instance", "invalid mode", "tier mismatch", "root tier renewed", "rule drift", "malformed rules", "plan write", "explore shell", "root task enabled", "invalid permission bit",
 		"task missing", "task role changed", "child ceiling", "child output without task permission", "child output before task start this run",
 	} {
 		t.Run(fault, func(t *testing.T) {
-			log := session.NewMemoryTreeLog()
+			log := memorySQLite(t)
 			treeID, first, next, childID := session.NewID(), session.NewID(), session.NewID(), session.NewID()
 			parent := driver.Selection{Driver: driver.NativeID, Provider: "test", Model: "test/model", Role: driver.RoleGeneral, RequestedMode: driver.Agent,
-				Mode: driver.Agent, Permission: driver.AllEffects, BackendRef: treeID}
+				PermissionTier: driver.TierWork, PermissionRules: testPermissionRules, Mode: driver.Agent, Permission: driver.AllEffects, BackendRef: treeID}
 			root := startRecord{RunID: first, InstanceID: session.NewID(), Workspace: path, WorkspaceID: workspaceID, Selection: selectionRecord(parent)}
 			later := root
 			later.RunID = next
@@ -111,7 +112,7 @@ func TestReplayRejectsDamagedSelectionBeforeOpeningEngine(t *testing.T) {
 				root.Selection = selectionRecord{}
 				events[0].record = root
 				later.Selection.Driver = "fake"
-			case "role changed":
+			case "root role changed":
 				later.Selection.Role = "reviewer"
 			case "backend changed":
 				later.Selection.BackendRef = session.NewID()
@@ -119,11 +120,22 @@ func TestReplayRejectsDamagedSelectionBeforeOpeningEngine(t *testing.T) {
 				later.Selection.Provider = "other"
 			case "invalid mode":
 				later.Selection.RequestedMode = "other"
+			case "tier mismatch":
+				later.Selection.PermissionTier = driver.TierPlan
+			case "root tier renewed":
+				later.Selection.PermissionTier = driver.TierFull
+			case "rule drift":
+				later.Selection.PermissionRules.SHA256 = strings.Repeat("1", 64)
+			case "malformed rules":
+				later.Selection.PermissionRules.SHA256 = "bad"
 			case "plan write":
+				later.Selection.PermissionTier = driver.TierPlan
 				later.Selection.RequestedMode, later.Selection.Mode, later.Selection.Permission = driver.Plan, driver.Plan, driver.FileWrite
 			case "explore shell":
+				later.Selection.PermissionTier = driver.TierPlan
 				later.Selection.Role, later.Selection.Mode, later.Selection.Permission = driver.RoleExplore, driver.Plan, driver.Shell
-			case "explore task escalation":
+			case "root task enabled":
+				root.Selection.PermissionTier = driver.TierPlan
 				root.Selection.Role, root.Selection.Mode, root.Selection.Permission = driver.RoleExplore, driver.Plan, 0
 				events[0].record = root
 				later.Selection = root.Selection
@@ -137,7 +149,7 @@ func TestReplayRejectsDamagedSelectionBeforeOpeningEngine(t *testing.T) {
 			case "task missing", "task role changed", "child ceiling", "child output before task start this run":
 				start := driver.Event{TaskID: childID, Type: "task_start", Text: driver.RoleGeneral}
 				child := driver.Selection{Driver: driver.NativeID, Provider: "test", Model: "test/model", Role: driver.RoleGeneral,
-					RequestedMode: driver.Agent, Mode: driver.Plan, BackendRef: childID}
+					PermissionTier: driver.TierPlan, PermissionRules: testPermissionRules, RequestedMode: driver.Agent, Mode: driver.Plan, BackendRef: childID}
 				events = []event{{runStarted, root}, {driverOutput, outputRecord{RunID: first, Event: start, Selection: selectionRecord(child)}}, {runFinished, finishRecord{RunID: first, State: completed}}}
 				switch fault {
 				case "task missing":
@@ -145,6 +157,7 @@ func TestReplayRejectsDamagedSelectionBeforeOpeningEngine(t *testing.T) {
 				case "task role changed":
 					child.Role, start.Text = "reviewer", "reviewer"
 				case "child ceiling":
+					child.PermissionTier = driver.TierWork
 					child.RequestedMode, child.Mode, child.Permission = driver.Agent, driver.Agent, driver.MCP
 				case "child output before task start this run":
 					start = driver.Event{TaskID: childID, Type: "delta", Text: "output without a start this run"}
@@ -163,6 +176,13 @@ func TestReplayRejectsDamagedSelectionBeforeOpeningEngine(t *testing.T) {
 				return nil, errors.New("unexpected Engine open")
 			})
 			_, err := c.Status(localipc.RunParams{TreeID: treeID, RunID: first})
+			switch fault {
+			case "root role changed", "root tier renewed", "rule drift", "root task enabled":
+				if err != nil {
+					t.Fatalf("manual root change rejected: %v", err)
+				}
+				return
+			}
 			requireCode(t, err, errStorage)
 			_, err = c.StartTurn(localipc.StartTurnParams{Workspace: dir, Input: "cannot fall back to legacy", SessionID: &treeID})
 			requireCode(t, err, errStorage)

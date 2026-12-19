@@ -35,7 +35,7 @@ func taskHistoryTypes(records []localipc.TaskHistoryRecord) []string {
 func TestTaskHistoryInvocationsAcrossPagesAndRuns(t *testing.T) {
 	config, dir := t.TempDir(), t.TempDir()
 	writeTaskTreeConfig(t, config, "http://127.0.0.1", schedulerChat(1, 3, 8, 0))
-	log := session.NewMemoryTreeLog()
+	log := memorySQLite(t)
 	c, _, calls := startTaskTreeCore(t, config, log, session.NewMemory())
 	run, root, finish := startTaskTreeRun(t, c, calls, localipc.StartTurnParams{Workspace: dir})
 	spec := taskSpec(driver.NativeID, driver.Agent)
@@ -189,7 +189,7 @@ func TestTaskHistoryV2NativeLeaves(t *testing.T) {
 	root.SchedulerVersion, root.WorktreeVersion, root.InteractionVersion = 0, 0, 0
 	child.WorktreeMode, child.Source = "", nativeTask
 	for _, explicit := range []bool{false, true} {
-		log := session.NewMemoryTreeLog()
+		log := memorySQLite(t)
 		start := root
 		if !explicit {
 			start.Limits, start.Budget = nil, nil
@@ -258,16 +258,16 @@ func TestTaskHistoryV2NativeLeaves(t *testing.T) {
 func TestTaskHistoryFrameLimit(t *testing.T) {
 	config, dir := t.TempDir(), t.TempDir()
 	synctest.Test(t, func(t *testing.T) {
-		log, listener := session.NewMemoryTreeLog(), newTestListener()
+		log, listener := memorySQLite(t), newTestListener()
 		startTestCore(t, config, listener, log, nil)
-		client := versionedPeer(t, listener, 7, localipc.TaskHistory)
+		client := versionedPeer(t, listener, localipc.GroupCore)
 		requestID := strings.Repeat("x", 64)
 		for _, extra := range []int{0, 1} {
 			id := session.NewID()
 			root := rootViewRecordedStart(t, dir, id)
 			page := localipc.TaskHistoryPage{TreeID: id, TaskID: id, HeadSeq: 7, NextBeforeSeq: 1, NextAfterSeq: 7}
 			for seq := int64(1); seq <= 7; seq++ {
-				r := localipc.TaskHistoryRecord{Seq: seq, At: time.Now().UTC().Format(time.RFC3339Nano), RunID: root.RunID, AdmissionSeq: 1}
+				r := localipc.TaskHistoryRecord{Seq: seq, At: time.Now().UTC().Format(indexTimeLayout), RunID: root.RunID, AdmissionSeq: 1}
 				switch seq {
 				case 1:
 					r.Type, r.Input = runStarted, &localipc.HistoryInput{Kind: inputUser, State: inputUnrecorded}

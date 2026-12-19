@@ -52,14 +52,14 @@ func TestProfileRootFrozenContinuation(t *testing.T) {
 	config, dir := configHome(t), t.TempDir()
 	configure := func(main string, enabled bool) {
 		writeSelectionConfig(t, config, fmt.Sprintf(`{"model":%q,"roles":["reviewer"],
-			"provider":{"test":{"options":{"baseURL":"https://example.invalid"},"models":{"vendor/first":{},"other":{}}}},
+			"provider":{"test":{"options":{"baseURL":"https://example.invalid"},"models":{"vendor/first":{},"other":{}},"supported_efforts":{"other":["high"]}}},
 			"chat":{"task":{"enabled":%t}},"mcp":{"enabled":%t}}`, main, enabled, enabled))
 	}
 	const model = "test/vendor/first"
 	configure(model, false)
 	calls := make(chan agent.RunOptions)
 	open := func() *Core {
-		return startTestCore(t, config, newTestListener(), handoffSeedLog{historyDiskLog(t, config)},
+		return startTestCore(t, config, newTestListener(), historyDiskLog(t, config),
 			func(_ context.Context, _, dir string, opts agent.OpenOptions) (workspaceEngine, error) {
 				store, err := session.Open(opts.SessionDir)
 				return profileRootEngine{&testEngine{dir: dir, store: store}, calls}, err
@@ -78,7 +78,7 @@ func TestProfileRootFrozenContinuation(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := driver.Selection{Driver: driver.NativeID, Provider: "test", Model: model, BackendRef: first.TreeID, Role: p.Role,
-		RequestedMode: driver.Agent, Mode: driver.Agent, Permission: driver.FileWrite | driver.Shell}
+		PermissionTier: driver.TierFull, PermissionRules: testPermissionRules, RequestedMode: driver.Agent, Mode: driver.Agent, Permission: driver.FileWrite | driver.Shell}
 	check := func(run localipc.StartTurnResult, project string) {
 		t.Helper()
 		opts := <-calls
@@ -134,9 +134,27 @@ func TestProfileRootFrozenContinuation(t *testing.T) {
 		t.Fatal(err)
 	}
 	check(cold, "third")
+	temporary := next
+	temporary.ProfileRef, temporary.Model, temporary.Effort = &ref, new("test/other"), new("high")
+	temporary.SystemPrompt = new("PRIVATE temporary instructions")
+	overridden, err := c.StartTurn(temporary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts := <-calls
+	if opts.Selection.Model != "test/other" || opts.Effort == nil || *opts.Effort != "high" || !bytes.Contains([]byte(opts.Rules.Text), []byte(*temporary.SystemPrompt)) || bytes.Contains([]byte(opts.Rules.Text), []byte(p.InitialPrompt)) {
+		t.Fatal("turn override did not replace model, effort and prompt")
+	}
+	waitTaskLease(t, c, overridden)
+	requireStatus(t, c, localipc.RunParams(overridden), completed)
+	next.Model = new(model)
+	restored, err := c.StartTurn(next)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check(restored, "third")
 	for _, override := range []localipc.StartTurnParams{
-		{ProfileRef: &changed}, {Driver: new("codex")}, {Model: new("test/other")},
-		{Provider: new("other")}, {Mode: new("plan")}, {Role: new(driver.RoleGeneral)},
+		{ProfileRef: &changed}, {Driver: new("codex")}, {Mode: new("plan")},
 	} {
 		override.Workspace, override.SessionID, override.Input = dir, &first.TreeID, "refuse"
 		_, err := c.StartTurn(override)
@@ -153,13 +171,17 @@ func TestProfileRootFrozenContinuation(t *testing.T) {
 		}
 		if event.Type == runStarted {
 			var row startRecord
-			if err := json.Unmarshal(event.Payload, &row); err != nil || row.Profile != recordProfile(ref, p) || driver.Selection(row.Selection) != want {
+			expected := want
+			if starts == 3 {
+				expected.Model = "test/other"
+			}
+			if err := json.Unmarshal(event.Payload, &row); err != nil || row.Profile != recordProfile(ref, p) || driver.Selection(row.Selection) != expected {
 				t.Fatalf("wrong start binding: %v", err)
 			}
 			starts++
 		}
 	}
-	if starts != 3 {
+	if starts != 5 {
 		t.Fatalf("got %d committed starts", starts)
 	}
 	path := filepath.Join(config, "platform", "v2", "profile-snapshots", ref.Revision+".json")
@@ -256,9 +278,6 @@ func TestProfileRootAdmissionBeforeFreezeAndOpen(t *testing.T) {
 			p.Binding = agentprofile.Binding{Driver: "claude", Model: "claude/chat"}
 			p.PermissionCeiling = []string{"file_write", "shell"}
 		}},
-		{"Kimi profile only", "rules_error", func(p *agentprofile.ProfileV1) {
-			p.Binding = agentprofile.Binding{Driver: "acp", Model: acpTestModel}
-		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p := treeProfileTemplate(agentprofile.Star, "PRIVATE profile rule")
@@ -272,19 +291,18 @@ func TestProfileRootAdmissionBeforeFreezeAndOpen(t *testing.T) {
 	p.Binding = agentprofile.Binding{Driver: driver.NativeID, Model: "test/model"}
 	ref := writeRootProfile(t, config, p)
 	for _, params := range []localipc.StartTurnParams{
-		{Driver: new("claude")}, {Model: new("test/other")}, {Provider: new("alternate")},
-		{Role: new(driver.RoleExplore)}, {Mode: new("plan")},
+		{Driver: new("claude")}, {Mode: new("plan")},
 	} {
 		params.Workspace, params.Input, params.ProfileRef = dir, "reject", &ref
 		_, err := c.StartTurn(params)
 		requireCode(t, err, "binding_mismatch")
 	}
-	writeCoreRule(t, dir, ".starscode/AGENTS.md", "nonempty project rule")
-	_, err := c.StartTurn(acpStartParams(dir))
-	requireCode(t, err, "rules_error")
 	requireNoACPCoreDir(t, config, "auth")
 	requireNoACPCoreDir(t, config, "profile-snapshots")
 	requireNoACPCoreDir(t, config, "trees")
+	writeCoreRule(t, dir, ".starscode/AGENTS.md", "nonempty project rule")
+	_, err := c.StartTurn(acpStartParams(dir))
+	requireCode(t, err, "config_error")
 }
 
 func TestProfileRootHandoffFollowsReceipt(t *testing.T) {
@@ -304,11 +322,17 @@ func TestProfileRootHandoffFollowsReceipt(t *testing.T) {
 	waitTaskLease(t, c, first)
 	requireStatus(t, c, localipc.RunParams(first), completed)
 	view, err := c.RootView(localipc.RootViewParams{Workspace: dir, TreeID: first.TreeID})
-	if err != nil || view.RootView.Effort != "low" || view.RootView.EffortLocked == nil || !*view.RootView.EffortLocked {
-		t.Fatal("frozen role did not lock the root effort", err)
+	if err != nil || view.RootView.Effort != "low" || view.RootView.EffortLocked != nil && *view.RootView.EffortLocked {
+		t.Fatalf("ordinary root effort should be editable: %+v, %v", view.RootView, err)
 	}
-	_, err = c.StartTurn(localipc.StartTurnParams{Workspace: dir, SessionID: &first.TreeID, Input: "reject", Effort: new("high")})
-	requireCode(t, err, "binding_mismatch")
+	_, err = c.StartTurn(localipc.StartTurnParams{Workspace: dir, SessionID: &first.TreeID, Input: "reject", Effort: new("unsupported")})
+	requireCode(t, err, "invalid_selection")
+	confirmedSource, err := c.StartTurn(localipc.StartTurnParams{Workspace: dir, Input: "independent source", ProfileRef: &ref})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitTaskLease(t, c, confirmedSource)
+	requireStatus(t, c, localipc.RunParams(confirmedSource), completed)
 	if err := os.Remove(filepath.Join(config, "profiles", "profile-star.json")); err != nil {
 		t.Fatal(err)
 	}
@@ -318,9 +342,9 @@ func TestProfileRootHandoffFollowsReceipt(t *testing.T) {
 	_, err = c.PrepareHandoff(bad)
 	requireCode(t, err, "binding_mismatch")
 	bad = to
-	bad.Effort = new("high")
+	bad.Effort = new("unsupported")
 	_, err = c.PrepareHandoff(bad)
-	requireCode(t, err, "binding_mismatch")
+	requireCode(t, err, "invalid_selection")
 	probe := to
 	probe.Context = contextQuestion("continue")
 	preview, err := c.PrepareHandoff(probe)
@@ -381,6 +405,12 @@ func TestProfileRootHandoffFollowsReceipt(t *testing.T) {
 		effective = h.Effective.Selection
 		if !apply && h.Effective != prepared.Source || apply && effective != h.Target {
 			t.Fatal("the wrong backend became effective")
+		}
+		if !apply {
+			_, err = c.PrepareHandoff(to)
+			requireCode(t, err, localipc.CommandError(driver.HandoffUnconfirmed))
+			first = confirmedSource
+			to.TreeID = first.TreeID
 		}
 	}
 	run, err := c.StartTurn(localipc.StartTurnParams{Workspace: dir, SessionID: &first.TreeID, Input: "resume target"})

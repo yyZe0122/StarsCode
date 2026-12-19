@@ -4,7 +4,6 @@ import (
 	"errors"
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
-	"github.com/yyZe0122/starscode/v2/internal/driver/codex"
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
 	"github.com/yyZe0122/starscode/v2/internal/promptlang"
 	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
@@ -75,6 +74,7 @@ func identityOf(s driver.Selection) backendIdentity {
 }
 
 type rootBackend struct {
+	initialRole          string
 	effectiveSeq         int64
 	effectiveRun         string
 	point                driver.ResumePoint
@@ -96,11 +96,10 @@ func (s *treeState) rootBinding() rootBinding {
 }
 
 func (s *treeState) rootPermissionLimit() *driver.Permission {
-	if s.firstRoot.Role == driver.RoleExplore || s.rootProfile != (profileRecord{}) {
+	if s.workflow != nil {
 		return &s.firstRoot.Permission
 	}
-	// An ordinary root can leave plan mode, but enabling a feature later
-	// cannot grant effects that were disabled when the tree was created.
+	// The original configuration also bounds every later admission.
 	if s.firstBinding.Identity != "" {
 		return &s.firstBinding.ConfigEffects
 	}
@@ -121,7 +120,7 @@ func (s *treeState) checkHandoffStart(row startRecord, next driver.Selection, hi
 		h.ConfirmationSHA256 != confirmed.forBinding(row.OfficialScope, row.Binding).ConfirmationSHA256 {
 		return errors.New("handoff does not match the committed source and confirmation")
 	}
-	if next.Role != s.selection.Role || !s.handoffSwitch(next) ||
+	if !s.handoffSwitch(next) ||
 		h.Action != "resume" && s.backendRefUsed("", next, row.OfficialScope) ||
 		!history[next.Driver].handoff || !history[s.selection.Driver].handoff ||
 		row.SchedulerVersion != schedulerVersion || row.Rules == nil {
@@ -130,11 +129,7 @@ func (s *treeState) checkHandoffStart(row startRecord, next driver.Selection, hi
 	if err := s.checkHandoffPlan(row, next); err != nil {
 		return err
 	}
-	if next.Driver == v2ACPDriver && (row.ACPProfile == nil || row.Rules.Bytes != 0 ||
-		*row.ACPProfile != history[next.Driver].profile && !row.ACPProfile.localCommand()) {
-		return errors.New("ACP handoff requires a verified profile and empty rules")
-	}
-	return nil
+	return history[next.Driver].checkHandoffProfile(row)
 }
 
 func (s *treeState) checkHandoffReceipt(row handoffReceiptRecord) error {
@@ -153,22 +148,7 @@ func (s *treeState) checkHandoffReceipt(row handoffReceiptRecord) error {
 		attempt.appliedSeq != 0 || call.state != running || s.cancelledScope(root) || !s.rulesReady(root) {
 		return errors.New("handoff receipt does not match the active, unapplied root start and rules")
 	}
-	if call.selection.Driver == v2Antigravity {
-		if !v2OfficialRef.MatchString(row.AgyConversationID) {
-			return errors.New("invalid Antigravity handoff conversation")
-		}
-		// A new host reference alone cannot prove that the CLI opened a
-		// new conversation. Instance aliases can share a login namespace.
-		scope := s.rootBackends[identityOf(call.selection)].scope
-		for _, bound := range s.rootBackends {
-			if bound.scope == scope && bound.agyConversationID == row.AgyConversationID {
-				return errors.New("Antigravity handoff reused an existing conversation")
-			}
-		}
-	} else if row.AgyConversationID != "" {
-		return errors.New("unexpected Antigravity handoff conversation")
-	}
-	return nil
+	return checkV2HandoffConversation(call.selection, row.AgyConversationID, s.rootBackends)
 }
 
 func (s *treeState) checkHandoffPlan(row startRecord, next driver.Selection) error {
@@ -177,7 +157,14 @@ func (s *treeState) checkHandoffPlan(row startRecord, next driver.Selection) err
 		return err
 	}
 	if h.Delivery == nil {
-		if h.Action != "" || h.Previous != nil || h.Point != nil || h.RequestSHA256 != "" || h.RulesSHA256 != "" || h.Reason != "" {
+		var rules string
+		for _, source := range row.Rules.Sources {
+			if source.Level == driver.TurnRules {
+				rules = row.Rules.SHA256
+				break
+			}
+		}
+		if h.Action != "" || h.Previous != nil || h.Point != nil || h.RequestSHA256 != "" || h.RulesSHA256 != rules || h.Reason != "" {
 			return driver.InvalidHandoff
 		}
 		return nil
@@ -287,9 +274,10 @@ func (s *treeState) rememberRootBackend(selected driver.Selection, row startReco
 	bound.binding = row.Binding
 	if !known {
 		bound.toolsSHA256 = row.CodexToolsSHA256
-		if selected.Driver == codex.ID {
+		if publishedV2DriverRules[selected.Driver].registration != nil {
 			bound.registrationLanguage = row.PromptLanguage
 		}
+		bound.initialRole = selected.Role
 		bound.scope = row.OfficialScope
 		bound.permission = selected.Permission
 	}

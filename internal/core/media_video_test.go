@@ -71,8 +71,18 @@ func TestMediaVideoIPCNative(t *testing.T) {
 				users = append(users, m.Parts)
 			}
 		}
-		if n := int(requests.Add(1)); n > len(want) || !reflect.DeepEqual(users, want[:n]) {
-			t.Errorf("unexpected Gemini input on request %d", n)
+		n := int(requests.Add(1))
+		var expected []any
+		if n <= 2 {
+			expected = want[:n]
+		} else {
+			expected = []any{[]any{map[string]any{"text": "Continue the current task described in the summary, observing all user constraints."}}, want[1], []any{map[string]any{"text": "weak"}}}
+			if n == 4 {
+				expected = append(expected, []any{map[string]any{"text": "switch"}})
+			}
+		}
+		if !reflect.DeepEqual(users, expected) {
+			t.Errorf("unexpected Gemini input on request %d: %#v", n, users)
 		}
 		fmt.Fprint(w, `data: {"candidates":[{"content":{"parts":[{"text":"ok"}]},"finishReason":"STOP"}]}`+"\n\n")
 	}))
@@ -82,21 +92,21 @@ func TestMediaVideoIPCNative(t *testing.T) {
 		"options":{"baseURL":%q},"models":{"video":{"videoInput":true},"text":{}}}},"chat":{"compaction":{"enabled":false}}}`, server.URL))
 	l := newTestListener()
 	c := startTestCore(t, config, l, nil, openNative)
-	peer := versionedPeer(t, l, 7, localipc.MediaAttachments, localipc.MediaVideoInput, localipc.MediaRead, localipc.MediaExport, localipc.TurnSelection)
-	weak := versionedPeer(t, l, 7, localipc.MediaAttachments, localipc.MediaRead)
+	peer := versionedPeer(t, l, localipc.GroupCore, localipc.GroupMedia)
+	weak := versionedPeer(t, l, localipc.GroupCore)
 	up := uploadCoreVideo(t, peer, dir)
 	p := localipc.StartTurnParams{Workspace: dir, Attachments: &[1]localipc.MediaAttachment{{MediaID: up.MediaID}}}
 	q := localipc.MediaStatParams{Workspace: dir, MediaID: up.MediaID}
 	sessionWireError(t, weak, "staged", localipc.MediaStat, q, "unsupported_command")
 	sessionWireError(t, weak, "denied", "start_turn", p, "unsupported_command")
-	start := func(id string) localipc.StartTurnResult {
+	start := func(peer *localipc.Client, id string) localipc.StartTurnResult {
 		t.Helper()
 		run := resultWire[localipc.StartTurnResult](t, callWire(t, peer, id, "start_turn", p), id)
 		waitTaskLease(t, c, run)
 		requireStatus(t, c, localipc.RunParams(run), completed)
 		return run
 	}
-	first := start("pure")
+	first := start(peer, "pure")
 	q.TreeID = first.TreeID
 	stat := resultWire[localipc.MediaStatResult](t, callWire(t, peer, "bound", localipc.MediaStat, q), "bound")
 	if stat.State != "bound" || stat.DurationMS != up.DurationMS || stat.SHA256 != up.SHA256 {
@@ -111,12 +121,12 @@ func TestMediaVideoIPCNative(t *testing.T) {
 	save := localipc.MediaExportParams{Workspace: dir, TreeID: first.TreeID, MediaID: up.MediaID, RelativePath: "movie.mp4"}
 	sessionWireError(t, peer, "export", localipc.MediaExport, save, "media_not_found")
 	p = localipc.StartTurnParams{Workspace: dir, SessionID: &first.TreeID, Input: "continue"}
-	sessionWireError(t, weak, "denied-replay", "start_turn", p, "unsupported_command")
-	p.Model = new("g/text")
-	sessionWireError(t, peer, "switch", "start_turn", p, "modality_unsupported")
-	p.Model = nil
-	start("replay")
-	if requests.Load() != 2 {
+	start(peer, "replay")
+	p.Input = "weak"
+	start(weak, "weak-replay")
+	p.Model, p.Input = new("g/text"), "switch"
+	start(peer, "switch")
+	if requests.Load() != 4 {
 		t.Fatal("unexpected HTTP call count")
 	}
 }
@@ -142,8 +152,8 @@ func TestMediaVideoWorkflowSeed(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	peer := versionedPeer(t, l, 7, localipc.MediaAttachments, localipc.MediaVideoInput, localipc.WorkflowsRun)
-	weak := versionedPeer(t, l, 7, localipc.MediaAttachments, localipc.WorkflowsRun)
+	peer := versionedPeer(t, l, localipc.GroupMedia, localipc.GroupWorkflows)
+	weak := versionedPeer(t, l, localipc.GroupWorkflows)
 	image := localipc.MediaUploadParams{Workspace: dir, MIME: "image/jpeg", Data: []byte{0xff, 0xd8, 0xff}}
 	pic := resultWire[localipc.MediaUploadResult](t, callWire(t, peer, "image", localipc.MediaUpload, image), "image")
 	p := localipc.WorkflowStartParams{Workspace: dir, Input: "inspect", SeedAttachment: &localipc.SeedAttachment{PortID: "clip", MediaID: pic.MediaID},

@@ -2,6 +2,7 @@ package core
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -25,7 +26,7 @@ func TestTaskModelsDirectoryMatchesAdmission(t *testing.T) {
 		"hidden-fixture-key": struct{}{}, "private?query": struct{}{},
 	}
 	want := []string{"test/main"}
-	for i := range 35 {
+	for i := range 67 {
 		key := fmt.Sprintf("vendor/%02d", i)
 		models[key] = struct{}{}
 		want = append(want, "test/"+key)
@@ -33,21 +34,21 @@ func TestTaskModelsDirectoryMatchesAdmission(t *testing.T) {
 	// The final three entries cannot fit in a single page even though
 	// the count limit would allow them.
 	for i := range 3 {
-		key := fmt.Sprint("z", i, strings.Repeat("a", 3800))
+		key := fmt.Sprint("z", i, strings.Repeat("a", 8500))
 		models[key] = struct{}{}
 		want = append(want, "test/"+key)
 	}
 	raw, _ := json.Marshal(models)
 	writeSelectionConfig(t, config, fmt.Sprintf(`{"model":"test/main","provider":{
 		"test":{"protocol":"openai-chat","options":{"baseURL":"http://127.0.0.1","apiKey":"fixture-key"},
-			"models":%s,"supported_efforts":{"vendor/34":["low","fixture-key","high"]}},
+			"models":%s,"supported_efforts":{"vendor/66":["low","fixture-key","high"]}},
 		"pass":{"protocol":"openai-chat","options":{"baseURL":"http://127.0.0.1"}},
 		"missing":{"protocol":"openai-chat","options":{"baseURL":"http://127.0.0.1","apiKey":"{env:STARSCODE_TEST_MISSING_DIRECTORY_KEY}"},"models":{"private-unavailable":{}}},
 		"work":{"driver":"codex","executable":"codex","model_ids":["chat"],"supported_efforts":{"chat":["high"]}},
 		"writer":{"driver":"claude","executable":"claude","model_ids":["vendor/chat"]}},
 		"chat":%s}`, raw, schedulerChat(1, 1, 8, 0)))
 	c, listener, calls := startTaskTreeCore(t, config, worktreeFixtureLog(t, config), session.NewMemory())
-	start, root, finish := startTaskTreeRun(t, c, calls, localipc.StartTurnParams{Workspace: dir})
+	start, root, finish := startTaskTreeRun(t, c, calls, localipc.StartTurnParams{Workspace: dir, SubagentModel: new("test/vendor/01")})
 	defer finish()
 	before := taskTreeView(t, c, start.TreeID).Seq
 	if root.tasks.ListModels == nil {
@@ -59,7 +60,7 @@ func TestTaskModelsDirectoryMatchesAdmission(t *testing.T) {
 		for {
 			data, err := root.tasks.ListModels(root.ctx, args)
 			var page taskModelPage
-			if err != nil || len(data) > 10000 || json.Unmarshal([]byte(data), &page) != nil || page.Models == nil || len(page.Models) > 32 {
+			if err != nil || len(data) > 24<<10 || json.Unmarshal([]byte(data), &page) != nil || page.Models == nil || len(page.Models) > 64 {
 				t.Fatalf("invalid model page at %d: length=%d err=%v", args.Offset, len(data), err)
 			}
 			for _, hidden := range []string{"fixture-key", "private", "127.0.0.1", "baseURL", "apiKey", "executable", "STARSCODE_TEST"} {
@@ -70,7 +71,7 @@ func TestTaskModelsDirectoryMatchesAdmission(t *testing.T) {
 			for _, item := range page.Models {
 				backend, efforts := driver.NativeID, []string{}
 				switch item.Model {
-				case "test/vendor/34":
+				case "test/vendor/66":
 					efforts = []string{"low", "high"}
 				case "work/chat":
 					backend, efforts = "codex", []string{"high"}
@@ -86,7 +87,7 @@ func TestTaskModelsDirectoryMatchesAdmission(t *testing.T) {
 				return refs
 			}
 			if page.NextOffset != len(refs) || page.NextOffset <= args.Offset || len(refs) > len(want)+2 ||
-				args.Offset == 0 && page.NextOffset != 32 {
+				args.Offset == 0 && page.NextOffset != 64 {
 				t.Fatalf("invalid cursor %d after %d", page.NextOffset, args.Offset)
 			}
 			args.Offset = page.NextOffset
@@ -110,12 +111,11 @@ func TestTaskModelsDirectoryMatchesAdmission(t *testing.T) {
 		fields string
 		code   driver.SelectionError
 	}{
-		{`"model":"pass/forged"`, driver.UnknownModel},
+		{`"model":"pass/forged?key"`, driver.InvalidSelection},
 		{`"model":"work/forged"`, driver.UnknownModel},
 		{`"model":"writer/forged"`, driver.UnknownModel},
-		{`"model":"test/private-wire"`, driver.UnknownModel},
 		{`"model":"test/hidden-fixture-key"`, driver.UnknownModel},
-		{`"model":"test/vendor/34","effort":"fixture-key"`, driver.InvalidSelection},
+		{`"model":"test/vendor/66","effort":"fixture-key"`, driver.InvalidSelection},
 		{`"model":"test/main","effort":"medium"`, driver.InvalidSelection},
 		{`"effort":"high"`, driver.InvalidSelection},
 		{`"model":"work/chat","kind":"explore"`, driver.StrictPlanUnsupported},
@@ -126,13 +126,23 @@ func TestTaskModelsDirectoryMatchesAdmission(t *testing.T) {
 			t.Fatal(err)
 		}
 		_, err = root.tasks.Admit(root.ctx, work.Spec)
-		taskFailure(t, err, tc.code)
+		if !errors.Is(err, localipc.CommandError(tc.code)) {
+			t.Fatalf("choice %s: %v, want %s", tc.fields, err, tc.code)
+		}
 	}
 	if taskTreeView(t, c, start.TreeID).Seq != before {
 		t.Fatal("a directory read or refused choice created a child event")
 	}
-	node, err := root.tasks.Admit(root.ctx, NodeSpec{Selection: driver.Selection{Model: "test/vendor/34"}, Effort: new("high")})
-	if err != nil || node.Selection.Driver != driver.NativeID || node.Selection.Model != "test/vendor/34" ||
+	if node, err := root.tasks.Admit(root.ctx, NodeSpec{}); err != nil || node.Selection.Model != "test/vendor/01" {
+		t.Fatalf("turn child model: %+v, %v", node, err)
+	}
+	for _, model := range []string{"pass/forged", "test/private-wire"} {
+		if node, err := root.tasks.Admit(root.ctx, NodeSpec{Selection: driver.Selection{Model: model}}); err != nil || node.Selection.Model != model {
+			t.Fatalf("manual Native model %q: %+v, %v", model, node, err)
+		}
+	}
+	node, err := root.tasks.Admit(root.ctx, NodeSpec{Selection: driver.Selection{Model: "test/vendor/66"}, Effort: new("high")})
+	if err != nil || node.Selection.Driver != driver.NativeID || node.Selection.Model != "test/vendor/66" ||
 		node.Effort == nil || *node.Effort != "high" || node.Selection.Permission&driver.Task != 0 {
 		t.Fatalf("later page selection failed: %v", err)
 	}
@@ -189,7 +199,7 @@ func TestNativeTaskEffortParallelAndFrozenResume(t *testing.T) {
 			}
 			return
 		}
-		if last.Role != providerapi.RoleUser || hasSchedulerTool(req.selectionWireRequest, "task") || hasSchedulerTool(req.selectionWireRequest, "list_models") {
+		if last.Role != providerapi.RoleUser || !hasSchedulerTool(req.selectionWireRequest, "task") || !hasSchedulerTool(req.selectionWireRequest, "list_models") {
 			t.Error("unexpected child input or default-depth permissions")
 		}
 		model, want := "wire-child", "low"

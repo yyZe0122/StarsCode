@@ -162,7 +162,7 @@ func (f fixture) launch() agentenv.Launch {
 }
 
 func (f fixture) backend() Driver {
-	d := NewDriver(f.instance, f.configDir, false, "")
+	d := NewDriver(f.instance, f.configDir, false, Binding{ModelID: testModel})
 	d.prepareLaunch = func(providerconfig.OfficialInstance, string, string, bool) (agentenv.Launch, error) {
 		return f.launch(), nil
 	}
@@ -170,10 +170,22 @@ func (f fixture) backend() Driver {
 }
 
 func (f fixture) spec(ref string) driver.TurnSpec {
-	return driver.TurnSpec{Workspace: f.workspace, ModelID: testModel, Selection: driver.Selection{
+	return driver.TurnSpec{Workspace: f.workspace, Selection: driver.Selection{
 		Driver: ID, Provider: "work", Model: "work/" + testModel, Role: driver.RoleGeneral,
-		RequestedMode: driver.Agent, Mode: driver.Agent, Permission: driver.MutatingEffects, BackendRef: ref,
+		RequestedMode: driver.Agent, Mode: driver.Agent, Permission: driver.MutatingEffects, PermissionTier: driver.TierFull, BackendRef: ref,
 	}}
+}
+
+func TestACPPermissionTierAndUnenforceableRules(t *testing.T) {
+	s := driver.Selection{Driver: ID, RequestedMode: driver.Agent, Mode: driver.Agent, Permission: driver.MutatingEffects, PermissionTier: driver.TierPlan}
+	if err := CheckSelection(s); err != driver.StrictPlanUnsupported {
+		t.Fatal("strict Plan accepted", err)
+	}
+	s.PermissionTier = driver.TierFull
+	s.PermissionRules = driver.PermissionRuleSummary{Restricted: true, DeniedTools: "write"}
+	if err := CheckSelection(s); err != driver.OfficialPermissionUnavailable {
+		t.Fatal("local restrictions accepted", err)
+	}
 }
 
 func (f fixture) open(t *testing.T, ctx context.Context) *Handle {
@@ -326,11 +338,11 @@ func TestAdmissionMakesNoLaunchPreparation(t *testing.T) {
 		{name: "missing model segment", edit: func(_ *Driver, s *driver.TurnSpec) { s.Selection.Model = "work/" }, want: driver.BindingMismatch},
 		{name: "missing model delimiter", edit: func(_ *Driver, s *driver.TurnSpec) { s.Selection.Model = "work" }, want: driver.BindingMismatch},
 		{name: "model prefix mismatch", edit: func(_ *Driver, s *driver.TurnSpec) { s.Selection.Model = "other/" + testModel }, want: driver.BindingMismatch},
-		{name: "malformed model ID", edit: func(_ *Driver, s *driver.TurnSpec) {
-			s.ModelID = "vendor/\nmodel"
-			s.Selection.Model = "work/" + s.ModelID
+		{name: "malformed model ID", edit: func(d *Driver, s *driver.TurnSpec) {
+			d.modelID = "vendor/\nmodel"
+			s.Selection.Model = "work/" + d.modelID
 		}, want: driver.BindingMismatch},
-		{name: "wire model mismatch", edit: func(_ *Driver, s *driver.TurnSpec) { s.ModelID = "model" }, want: driver.BindingMismatch},
+		{name: "wire model mismatch", edit: func(d *Driver, _ *driver.TurnSpec) { d.modelID = "model" }, want: driver.BindingMismatch},
 		{name: "Open with ref", ref: opaqueRef, want: driver.BindingMismatch},
 		{name: "Resume without ref", resume: true, want: driver.BindingMismatch},
 		{name: "Resume control byte", resume: true, ref: "ref\x00suffix", want: driver.BindingMismatch},
@@ -376,7 +388,7 @@ func TestAdmissionMakesNoLaunchPreparation(t *testing.T) {
 func TestDefaultLaunchRejectsUnmappedACPBeforeDirectoryAccess(t *testing.T) {
 	f := newFixture(t, scenario{})
 	missing := filepath.Join(f.configDir, "unavailable-config")
-	d := NewDriver(f.instance, missing, false, "")
+	d := NewDriver(f.instance, missing, false, Binding{ModelID: testModel})
 	spec := f.spec("")
 	spec.Workspace = filepath.Join(f.workspace, "unavailable-workspace")
 	h, err := d.Open(t.Context(), spec)

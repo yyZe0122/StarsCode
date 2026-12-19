@@ -219,7 +219,7 @@ func TestCodexHostSingleSlotMixedTreeAndResume(t *testing.T) {
 			t.Fatalf("single-slot yield failed: %+v", view.TreeState)
 		}
 	}
-	peer := versionedPeer(t, l, 4, localipc.HumanInteractions)
+	peer := versionedPeer(t, l, localipc.GroupCore)
 	defer peer.Close()
 	question := resultWire[localipc.InteractionResult](t, callWire(t, peer, "get", localipc.GetInteraction, pending), "get").Interaction
 	if len(question.Lineage) != 3 || question.Lineage[0].TaskID != root.TaskID ||
@@ -361,7 +361,7 @@ func TestCodexHostThirdLevelApprovalSingleConsumption(t *testing.T) {
 	})
 	f.configFor(t, provider.URL, schedulerChat(1, 2, 6, 0), "work/vendor/model", true)
 	c, l := f.open(t, f.log, worktreeTestHooks{})
-	a := versionedPeer(t, l, 4, localipc.HumanInteractions)
+	a := versionedPeer(t, l, localipc.GroupCore)
 	run := resultWire[localipc.StartTurnResult](t, callWire(t, a, "start", "start_turn", localipc.StartTurnParams{
 		Workspace: f.work, Input: "root",
 	}), "start")
@@ -369,7 +369,7 @@ func TestCodexHostThirdLevelApprovalSingleConsumption(t *testing.T) {
 	if err := a.Close(); err != nil {
 		t.Fatal(err)
 	}
-	b := versionedPeer(t, l, 4, localipc.HumanInteractions)
+	b := versionedPeer(t, l, localipc.GroupCore)
 	defer b.Close()
 	detail := resultWire[localipc.InteractionResult](t, callWire(t, b, "lookup", localipc.GetInteraction, p), "lookup").Interaction
 	if len(detail.Lineage) != 3 || detail.Lineage[0].TaskID != run.TreeID || detail.Lineage[2].TaskID != p.TaskID ||

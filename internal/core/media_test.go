@@ -22,7 +22,7 @@ func TestMediaCoreOwnership(t *testing.T) {
 		appendRootViewRun(t, log, tree, 0, rootViewRecordedStart(t, dir, tree), "ready")
 	}
 	c := startTestCore(t, config, listener, log, nil)
-	peer := versionedPeer(t, listener, 7, localipc.MediaAttachments)
+	peer := versionedPeer(t, listener, localipc.GroupMedia)
 	p := localipc.MediaUploadParams{Workspace: other, TreeID: id, MIME: "image/png", Data: []byte("\x89PNG\r\n\x1a\n")}
 	sessionWireError(t, peer, "foreign", localipc.MediaUpload, p, "media_not_found")
 	p.Workspace = dir
@@ -79,7 +79,7 @@ func TestMediaCoreOwnership(t *testing.T) {
 	if got, err := c.MediaStat(t.Context(), q); err != nil || got != stat {
 		t.Fatalf("committed media = %+v, %v", got, err)
 	}
-	old := versionedPeer(t, listener, 6, "tree")
+	old := versionedPeer(t, listener, localipc.GroupCore)
 	subscribeWire(t, old, "old", id, 3)
 	if e := readWire(t, old).(localipc.Event).Event; e.Seq != 4 || bytes.Contains(e.Payload, []byte("media")) || bytes.Contains(e.Payload, []byte(up.MediaID)) {
 		t.Fatal("private media in replay")
@@ -103,18 +103,19 @@ func TestMediaCoreEphemeralDelete(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer c.Close()
-	peer, err := localipc.NewClient(conn, localipc.Hello{Major: 1, Minor: 7, Capabilities: []string{localipc.MediaAttachments}})
+	peer, err := localipc.NewClient(conn, localipc.Hello{Major: localipc.ProtocolMajor, Minor: localipc.ProtocolMinor, Capabilities: []string{localipc.GroupMedia}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer peer.Close()
-	log := c.log.(*session.TreeLog)
+	log := c.log.(*session.SQLiteStore)
 	root := acpJournalStart(t, config, dir, id, "acp")
 	appendSelectionTestRow(t, log, id, 0, runStarted, root)
 	appendSelectionTestRow(t, log, id, 1, runFinished, finishRecord{RunID: root.RunID, State: failed, ReclaimScope: proctree.Tree})
 	p := localipc.MediaUploadParams{Workspace: dir, TreeID: id, MIME: "image/jpeg", Data: []byte{0xff, 0xd8, 0xff}}
 	up := resultWire[localipc.MediaUploadResult](t, callWire(t, peer, "upload", localipc.MediaUpload, p), "upload")
-	if err := c.DeleteRoot(t.Context(), localipc.DeleteRootParams{Workspace: dir, TreeID: id, BaseHeadSeq: 2}); err != nil {
+	deletion := archiveForDelete(t, c, localipc.DeleteRootParams{Workspace: dir, TreeID: id, BaseHeadSeq: 2})
+	if err := c.DeleteRoot(t.Context(), deletion); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := c.media.Staged(workspaceKey(root.WorkspaceID), id, up.MediaID); err != session.ErrMediaNotFound {

@@ -28,7 +28,7 @@ func acpJournalStart(t *testing.T, config, workspace, treeID, driverID string) s
 		t.Fatal(err)
 	}
 	selected := driver.Selection{Driver: driverID, Role: driver.RoleGeneral, RequestedMode: driver.Agent,
-		Mode: driver.Agent, Permission: driver.MutatingEffects}
+		PermissionTier: driver.TierWork, PermissionRules: testPermissionRules, Mode: driver.Agent, Permission: driver.MutatingEffects}
 	var profile *acpProfileRecord
 	switch driverID {
 	case driver.NativeID:
@@ -190,11 +190,11 @@ func TestACPRuleReceiptsAndUsageAgreeHotAndCold(t *testing.T) {
 			executing := taskStateRecord{RunID: begin.RunID, TaskID: treeID, Seq: 1, State: running}
 			receipt := rulesReceiptRecord{RunID: begin.RunID, TaskID: treeID, StartSeq: 1, SHA256: begin.Rules.SHA256}
 			run := localipc.RunParams{TreeID: treeID, RunID: begin.RunID}
-			log, err := session.OpenTreeLog(config)
+			log, err := diskSQLite(t, config)
 			if err != nil {
 				t.Fatal(err)
 			}
-			hot := startTestCore(t, config, newTestListener(), handoffSeedLog{log}, noACPBackend(t))
+			hot := startTestCore(t, config, newTestListener(), log, noACPBackend(t))
 			tree := hot.tree(treeID)
 			defer hot.releaseTree(tree)
 			tree.mu.Lock()
@@ -210,13 +210,10 @@ func TestACPRuleReceiptsAndUsageAgreeHotAndCold(t *testing.T) {
 					}
 				}
 				err := hot.commit(t.Context(), tree, rulesApplied, receipt)
-				if named {
-					requireCode(t, err, errStorage)
-					return
-				}
 				if err != nil {
 					t.Fatal(err)
 				}
+				requireCode(t, hot.commit(t.Context(), tree, rulesApplied, receipt), errStorage)
 				for _, e := range []driver.Event{{Type: "usage"}, {Type: "text", Usage: &providerapi.Usage{}}} {
 					requireCode(t, hot.commit(t.Context(), tree, driverOutput, outputRecord{RunID: run.RunID, Event: e}), errStorage)
 				}
@@ -225,15 +222,9 @@ func TestACPRuleReceiptsAndUsageAgreeHotAndCold(t *testing.T) {
 				badFinish.Usage, badFinish.ReclaimScope = nil, proctree.RootOnly
 				requireCode(t, hot.commit(t.Context(), tree, runFinished, badFinish), errStorage)
 			}()
-			if named {
-				rows := append(readTree(t, log, treeID), claudeRow(t, rulesApplied, receipt))
-				log = cloneClaudeTree(t, treeID, rows)
-			}
 			cold := startTestCore(t, config, newTestListener(), log, noACPBackend(t))
 			got, err := cold.TurnRules(localipc.TurnRulesParams{TreeID: run.TreeID, RunID: run.RunID})
-			if named {
-				requireCode(t, err, errStorage)
-			} else if err != nil || len(got) != 1 || got[0].State != driver.RulesApplied {
+			if err != nil || len(got) != 1 || got[0].State != driver.RulesApplied {
 				t.Fatalf("cold rule summary = %+v, %v", got, err)
 			}
 		})
@@ -244,12 +235,12 @@ func TestACPTerminalUnknownCommitConfirmsOnlyCandidate(t *testing.T) {
 	for _, outcome := range []string{"exact", "different row", "failed confirmation"} {
 		t.Run(outcome, func(t *testing.T) {
 			config, workspace, treeID := t.TempDir(), t.TempDir(), session.NewID()
-			log := session.NewMemoryTreeLog()
+			log := memorySQLite(t)
 			var candidate session.TreeEvent
 			var attempts, confirmations int
-			hook := logHook{TreeLog: log}
+			hook := logHook{SQLiteStore: log}
 			hook.append = func(ctx context.Context, id string, seq int64, typ string, raw json.RawMessage) (session.TreeEvent, error) {
-				row, err := log.AppendEvent(ctx, id, seq, typ, raw)
+				row, err := appendFixtureEvent(log, ctx, id, seq, typ, raw)
 				if typ != runFinished || err != nil {
 					return row, err
 				}
@@ -311,7 +302,7 @@ func TestACPTerminalUnknownCommitConfirmsOnlyCandidate(t *testing.T) {
 	}
 }
 
-func TestACPKimiEmptyContinuationAfterNonEmptyRuleRejectsSuccessAndOutput(t *testing.T) {
+func TestACPKimiEmptyContinuationAfterNonEmptyRuleAllowsSuccessAndOutput(t *testing.T) {
 	config, workspace, treeID := t.TempDir(), t.TempDir(), session.NewID()
 	writeCoreRule(t, config, "AGENTS.md", "A fixture system rule.")
 	first := acpJournalStart(t, config, workspace, treeID, acp.ID)
@@ -341,19 +332,19 @@ func TestACPKimiEmptyContinuationAfterNonEmptyRuleRejectsSuccessAndOutput(t *tes
 		extra []session.TreeEvent
 	}{
 		{
-			name: "forged completed finish",
+			name: "completed finish",
 			extra: []session.TreeEvent{
 				claudeRow(t, runFinished, finishRecord{RunID: second.RunID, State: completed, ReclaimScope: proctree.Tree}),
 			},
 		},
 		{
-			name: "forged output",
+			name: "output",
 			extra: []session.TreeEvent{
-				claudeRow(t, driverOutput, outputRecord{RunID: second.RunID, Event: driver.Event{Type: "delta", Text: "forged"}}),
+				claudeRow(t, driverOutput, outputRecord{RunID: second.RunID, Event: driver.Event{Type: "delta", Text: "answer"}}),
 			},
 		},
 		{
-			name: "forged interaction",
+			name: "interaction",
 			extra: []session.TreeEvent{
 				claudeRow(t, interactionRequested, interactionRequestRecord{
 					interactionRecord: interactionRecord{
@@ -368,8 +359,14 @@ func TestACPKimiEmptyContinuationAfterNonEmptyRuleRejectsSuccessAndOutput(t *tes
 		t.Run(tc.name, func(t *testing.T) {
 			rows := append(slices.Clone(base), tc.extra...)
 			cold := startTestCore(t, config, newTestListener(), cloneClaudeTree(t, treeID, rows), noACPBackend(t))
-			_, err := cold.Status(localipc.RunParams{TreeID: treeID, RunID: second.RunID})
-			requireCode(t, err, errStorage)
+			status, err := cold.Status(localipc.RunParams{TreeID: treeID, RunID: second.RunID})
+			if tc.extra[0].Type != runFinished {
+				requireCode(t, err, errRunUnresolved)
+				return
+			}
+			if err != nil || status.State != completed {
+				t.Fatalf("cold continuation = %+v, %v", status, err)
+			}
 		})
 	}
 }

@@ -16,6 +16,58 @@ import (
 	"github.com/yyZe0122/starscode/v2/internal/session"
 )
 
+type approvalEngine struct{ Engine }
+
+func (approvalEngine) NewSelectedSession(context.Context, driver.Selection) (string, error) {
+	return "native", nil
+}
+
+func (approvalEngine) Run(ctx context.Context, _, _ string, opts agent.RunOptions) (string, error) {
+	if opts.Approve == nil {
+		return "", driver.ApprovalUnavailable
+	}
+	if opts.Selection != nil && (opts.Selection.EffectiveTier() != driver.TierFull || opts.Selection.PermissionRules.SHA256 != "bound") {
+		return "", driver.BindingMismatch
+	}
+	result, err := opts.Approve(ctx, driver.ApprovalRequest{Effects: driver.Shell, Summary: "request"})
+	return string(result), err
+}
+
+func TestNativePermissionApprovalBridge(t *testing.T) {
+	engine := approvalEngine{}
+	spec := driver.TurnSpec{Selection: driver.Selection{Driver: driver.NativeID,
+		PermissionTier: driver.TierFull, PermissionRules: driver.PermissionRuleSummary{SHA256: "bound"}}}
+	d := NewDriver(engine, Binding{})
+	h, err := d.Open(t.Context(), spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resumed, err := d.Resume(t.Context(), h.Ref(), spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	opts := driver.TurnOptions{Approve: func(_ context.Context, req driver.ApprovalRequest) (driver.ApprovalDecision, error) {
+		calls++
+		if req.Effects != driver.Shell || req.Summary != "request" {
+			t.Fatalf("changed request %+v", req)
+		}
+		return driver.Deny, nil
+	}}
+	for _, handle := range []driver.Handle{h, resumed} {
+		if text, err := handle.RunTurn(t.Context(), "act", opts); err != nil || text != "deny" {
+			t.Fatal("lost approval callback", text, err)
+		}
+	}
+	if text, err := (turnRunner{run: engine.Run}).RunTurn(t.Context(), driver.TurnRequest{}, opts); err != nil || text != "deny" || calls != 3 {
+		t.Fatal("lost direct approval callback", calls, text, err)
+	}
+	spec.RequireApproval = true
+	if d.handle(h.Ref(), spec).selection.EffectiveTier() != driver.TierWork {
+		t.Fatal("full bypassed inherited approval")
+	}
+}
+
 func TestRunTurnCallsEngineOnceOnFailure(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusBadRequest)
@@ -96,5 +148,29 @@ func TestRunTurnCallsEngineOnceOnFailure(t *testing.T) {
 				t.Fatalf("RunTurn = %q, %v; want original Engine.Run error containing %q (got %v from Engine.Run)", text, err, test.errorText, engineErr)
 			}
 		})
+	}
+}
+
+type privateRoot struct{ value session.Session }
+
+func (r privateRoot) GetSession(context.Context, string) (session.Session, error) {
+	return r.value, nil
+}
+
+func TestNativeRootOwnership(t *testing.T) {
+	owns := func(path string) bool { return path == "expected" }
+	for _, tc := range []struct {
+		id, parent, path string
+		want             error
+	}{
+		{"root", "", "expected", nil},
+		{"root", "parent", "expected", ErrNotRoot},
+		{"other", "", "expected", ErrNotRoot},
+		{"root", "", "elsewhere", ErrWorkspace},
+	} {
+		source := privateRoot{session.Session{ID: tc.id, ParentID: tc.parent, Workspace: tc.path}}
+		if err := ReadRoot(t.Context(), source, "root", owns); err != tc.want {
+			t.Fatalf("%+v: %v", tc, err)
+		}
 	}
 }

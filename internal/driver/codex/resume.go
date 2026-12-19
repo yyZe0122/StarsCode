@@ -40,29 +40,76 @@ func toolsDigest(tools []json.RawMessage) string {
 	return fmt.Sprintf("%x", sha256.Sum256(raw))
 }
 
-func registrationDigest(ref string, spec driver.TurnSpec, tools []json.RawMessage) (string, error) {
-	if spec.ResumeHandoff != nil {
-		p := *spec.ResumeHandoff
+func (h *Handle) RegistrationSHA256() string {
+	if h.resuming {
+		return ""
+	}
+	return h.toolsSHA256
+}
+
+// RetainedTaskRegistration recognizes the exact tools registered by existing
+// v2 UUIDs before project planets were listed. Resume loads the server's saved
+// schema. It cannot register new tools or change the original receipt.
+func RetainedTaskRegistration(host driver.HostTools, lang promptlang.Language, digest string) bool {
+	if lang != "" && lang != promptlang.EN && lang != promptlang.ZH {
+		return false
+	}
+	switch host {
+	case driver.HostTools{TaskRegistered: true}:
+		return digest == lang.Text("f9431974db585989a339329819b029d05ebbed4c273c647f0a7d2cf5d888585d", "ba0bb2f6354e3f5a84cff7cd97b21bfdf3f0e1a95f5a28c2a07351c42e03e936")
+	case driver.HostTools{TaskRegistered: true, ListModelsRegistered: true}:
+		return digest == lang.Text("c444158f2ffad9fe30d5938ef161d506b8ffa1c6f493ce92d6c9412dffd020c1", "25e0f7469b6344fbbd44a8ef549d3d24515acd5be4cdf9c9b3c8f4a13a6c85bd")
+	case driver.HostTools{TaskRegistered: true, GenerateImageRegistered: true}:
+		return digest == lang.Text("3cd0f2f962dc2fdd71757a85ecf6fc5677143ffa9c9d14887da8cb4eeced41ff", "39b4be0b4fe373161a082c381563fc189dc01b5fbd46e58fc3e3e9d41d5176a3")
+	case driver.HostTools{TaskRegistered: true, ListModelsRegistered: true, GenerateImageRegistered: true}:
+		return digest == lang.Text("b941d90dc48802a5d8fbd679f427ae96eadae0d5b947278e741edb609bedb61a", "0348444c9f5d3a5ac1f63b96ca5ac4efb45efb81b41688afddc121cd703c5918")
+	case driver.HostTools{TaskRegistered: true, RecallRegistered: true}:
+		return digest == lang.Text("4cc2d295a1b26b67e18d703a376c588737ea5688c9ab44fb8000c62cb93e7ce0", "8212e1b98b7bb5056f2f3085ba9fd01ac93a4b769835df55dadd7b73e63a50d7")
+	case driver.HostTools{TaskRegistered: true, ListModelsRegistered: true, RecallRegistered: true}:
+		return digest == lang.Text("104f325a30b7a98a1d3b6b26a6a2524bf8684ee3a2a104f072892b24b4eaa975", "40ccdec75dfde479d85a4de7a946e1ad4b80b41f1e48436867616d7220138729")
+	case driver.HostTools{TaskRegistered: true, GenerateImageRegistered: true, RecallRegistered: true}:
+		return digest == lang.Text("4ddb01a4788fbf0d7389fb0d3ed7d0d7ea01970305ef0ef94fae5d2d6a0af877", "e93ad6aceb1af5b38b263610faba419f047f66a5e740d09615c4bf3c9d1d48cb")
+	case driver.HostTools{TaskRegistered: true, ListModelsRegistered: true, GenerateImageRegistered: true, RecallRegistered: true}:
+		return digest == lang.Text("4fdcb3c415dd9c62387764c149d7b8573d07aed9a07f99e29ea60364b14ffda7", "87e1621fe33bde78d1d8dcb2e357e055ce12cf75c2505a2c5f74a5b852ffa751")
+	}
+	return false
+}
+
+// CheckRegistration is also used by the host's side-effect-free handoff preview.
+func CheckRegistration(host driver.HostTools, lang promptlang.Language, prior string) error {
+	if (prior != "" || host.RecallRegistered) && prior != ToolsSHA256(host, lang) && !RetainedTaskRegistration(host, lang, prior) {
+		return driver.BindingMismatch
+	}
+	return nil
+}
+
+func (b Binding) registrationDigest(ref string, spec driver.TurnSpec, tools []json.RawMessage) (string, error) {
+	if b.ResumeHandoff != nil {
+		p := *b.ResumeHandoff
 		if ref == "" || spec.Child || spec.WorkflowPlanet || spec.WorkflowStar {
 			return "", driver.InvalidHandoff
 		}
-		if !p.ValidFor(ID) || p.ToolsSHA256 != toolsDigest(tools) || spec.PriorToolsSHA256 != "" && p.ToolsSHA256 != spec.PriorToolsSHA256 {
+		if !(driver.ResumePoint{TurnID: p.TurnID, ToolsSHA256: p.ToolsSHA256}).CodexEvidence() || p.ToolsSHA256 != toolsDigest(tools) && !RetainedTaskRegistration(spec.HostTools, b.RegistrationLanguage, p.ToolsSHA256) ||
+			b.PriorToolsSHA256 != "" && p.ToolsSHA256 != b.PriorToolsSHA256 {
 			return "", driver.HandoffResumeUnverified
 		}
 		return p.ToolsSHA256, nil
 	}
-	if ref != "" && spec.RecallRegistered && spec.PriorToolsSHA256 == "" {
+	if ref != "" && spec.RecallRegistered && b.PriorToolsSHA256 == "" {
 		return "", driver.BindingMismatch
 	}
-	if spec.Child || spec.WorkflowPlanet || spec.WorkflowStar || ref != "" && spec.PriorToolsSHA256 == "" {
+	if spec.Child || spec.WorkflowPlanet || spec.WorkflowStar || ref != "" && b.PriorToolsSHA256 == "" {
 		// An ordinary continuation cannot retroactively prove registration.
 		return "", nil
 	}
 	digest := toolsDigest(tools)
-	if spec.PriorToolsSHA256 != "" && (ref == "" || spec.PriorToolsSHA256 != digest) {
+	if b.PriorToolsSHA256 == "" {
+		return digest, nil
+	}
+	if ref == "" || b.PriorToolsSHA256 != digest && !RetainedTaskRegistration(spec.HostTools, b.RegistrationLanguage, b.PriorToolsSHA256) {
 		return "", driver.BindingMismatch
 	}
-	return digest, nil
+	return b.PriorToolsSHA256, nil
 }
 
 func (h *Handle) observeBeforeTurn(message rpcMessage) error {

@@ -13,7 +13,6 @@ import (
 
 	"github.com/yyZe0122/starscode/v2/internal/diagnostics"
 	"github.com/yyZe0122/starscode/v2/internal/driver"
-	"github.com/yyZe0122/starscode/v2/internal/driver/antigravity"
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
 	"github.com/yyZe0122/starscode/v2/internal/platform/agentenv"
 	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
@@ -117,12 +116,10 @@ func (c *Core) catalogCapabilities(data providerconfig.CatalogData, inst provide
 	a, known := c.drivers.lookup(inst.Driver)
 	caps := a.caps
 	var profileMissing bool
-	requiresEmptyRules := inst.Driver == antigravity.ID
 	if inst.Driver == providerconfig.ACPDriver {
 		profile, ok := agentenv.DescribeACPProfile(inst.Profile)
 		profileMissing = !ok
 		limits := profile.Capabilities
-		requiresEmptyRules = !limits.SystemPromptAppend
 		caps.StrictPlan = caps.StrictPlan && limits.StrictPlan
 		caps.HostTasks = caps.HostTasks && limits.HostTasks
 		caps.CanBeChild = caps.CanBeChild && profile.Name == providerconfig.LocalCommandACPProfile
@@ -138,13 +135,10 @@ func (c *Core) catalogCapabilities(data providerconfig.CatalogData, inst provide
 		if !known {
 			return blocked("unknown_driver")
 		}
-		s := driver.Selection{Driver: inst.Driver, Provider: inst.ID, RequestedMode: mode, Role: role}
+		s := driver.Selection{Driver: inst.Driver, Provider: inst.ID, RequestedMode: mode, Role: role, PermissionRules: data.PermissionRules}
 		selected, err := s.Admit(caps, driver.Admission{Ancestor: driver.AllEffects, Requested: requested, ApprovalBridge: c.bindInteractions != nil})
 		if err == nil && a.checkSelection != nil {
 			err = a.checkSelection(selected)
-		}
-		if err == nil && data.LimitedSteps {
-			err = a.limitedSteps
 		}
 		if err != nil {
 			var reason driver.SelectionError
@@ -167,16 +161,8 @@ func (c *Core) catalogCapabilities(data providerconfig.CatalogData, inst provide
 	root := admit(driver.Agent, driver.RoleGeneral)
 	out := localipc.CatalogCapabilities{Root: root, Plan: admit(driver.Plan, driver.RoleGeneral), Explore: admit(driver.Agent, driver.RoleExplore),
 		Child: root, HostTasks: root, Resume: root, Handoff: root}
-	if requiresEmptyRules && root.State == "allowed" {
-		out.Root = localipc.Capability{State: "conditional", Reason: "empty_rules_required"}
-		out.Resume, out.Handoff = out.Root, out.Root
-		if inst.Driver == providerconfig.ACPDriver {
-			out.Resume.Conditions = []string{"verified_rule_free_session"}
-			if inst.Profile == providerconfig.LocalCommandACPProfile {
-				out.Child, out.HostTasks = out.Root, out.Root
-				out.Resume.Conditions = append(out.Resume.Conditions, "acp_resume_required")
-			}
-		}
+	if inst.Profile == providerconfig.LocalCommandACPProfile && root.State == "allowed" {
+		out.Resume.Conditions = []string{"acp_resume_required"}
 	}
 	if !caps.NativeResume {
 		out.Resume = blocked("resume_unsupported")

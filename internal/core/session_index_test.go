@@ -9,7 +9,6 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
-	"time"
 
 	"github.com/yyZe0122/starscode/v2/internal/agent"
 	"github.com/yyZe0122/starscode/v2/internal/driver"
@@ -20,7 +19,7 @@ func TestSessionIndexCountsAllRootsAndWorkspaces(t *testing.T) {
 	config, dir := t.TempDir(), t.TempDir()
 	alias := filepath.Join(t.TempDir(), "alias")
 	linkDirectory(t, dir, alias)
-	log := &listRootsReadOnlyLog{latestRootLog: &latestRootLog{TreeLog: historyDiskLog(t, config)}}
+	log := &listRootsReadOnlyLog{latestRootLog: &latestRootLog{SQLiteStore: historyDiskLog(t, config)}}
 	c := startTestCore(t, config, newTestListener(), log, func(context.Context, string, string, agent.OpenOptions) (workspaceEngine, error) {
 		t.Fatal("index opened an Engine")
 		return nil, nil
@@ -43,7 +42,7 @@ func TestSessionIndexCountsAllRootsAndWorkspaces(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.AppendEvent(session.WithTreeInput(t.Context(), body), firstID, 0, runStarted, raw); err != nil {
+	if _, err := appendFixtureEvent(store, session.WithTreeInput(t.Context(), body), firstID, 0, runStarted, raw); err != nil {
 		t.Fatal(err)
 	}
 	ids := map[string]bool{firstID: true}
@@ -55,7 +54,7 @@ func TestSessionIndexCountsAllRootsAndWorkspaces(t *testing.T) {
 		appendSelectionTestRow(t, store, id, 0, runStarted, row)
 		appendSelectionTestRow(t, store, session.NewID(), 0, runStarted, latestRootStart(t, t.TempDir()))
 	}
-	last, err := store.AppendEvent(t.Context(), firstID, 1, runFinished, fmt.Appendf(nil, `{"run_id":%q,"state":"completed"}`, first.RunID))
+	last, err := appendFixtureEvent(store, t.Context(), firstID, 1, runFinished, fmt.Appendf(nil, `{"run_id":%q,"state":"completed"}`, first.RunID))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -64,7 +63,7 @@ func TestSessionIndexCountsAllRootsAndWorkspaces(t *testing.T) {
 		t.Fatalf("workspace count=%d partial=%t err=%v", len(groups), partial, err)
 	}
 	group := groups[key]
-	if group.path != first.Workspace || group.treeCount != 51 || group.updatedAt.Format(time.RFC3339Nano) != last.At {
+	if group.path != first.Workspace || group.treeCount != 51 || group.updatedAt.Format(indexTimeLayout) != last.At {
 		t.Fatalf("workspace = %+v, want %q with 51 roots updated at %s", group, first.Workspace, last.At)
 	}
 	trees, partial, err := c.indexSessions(t.Context(), alias)
@@ -77,7 +76,7 @@ func TestSessionIndexCountsAllRootsAndWorkspaces(t *testing.T) {
 		}
 		delete(ids, tree.TreeID)
 		if tree.TreeID == firstID {
-			if tree.headSeq != 2 || tree.UpdatedAt.Format(time.RFC3339Nano) != last.At ||
+			if tree.headSeq != 2 || tree.UpdatedAt.Format(indexTimeLayout) != last.At ||
 				tree.input == nil || tree.input.body != nil || tree.input.Ref == nil || *tree.input.Ref != body.Ref() {
 				t.Fatalf("wrong first input or committed head: %+v", tree)
 			}
@@ -92,7 +91,7 @@ func TestSessionIndexCountsAllRootsAndWorkspaces(t *testing.T) {
 }
 
 func TestSessionIndexRejectsStaleIdentityAndForeignInput(t *testing.T) {
-	log := session.NewMemoryTreeLog()
+	log := memorySQLite(t)
 	c := startTestCore(t, t.TempDir(), newTestListener(), log, nil)
 	parent := t.TempDir()
 	dir, moved := filepath.Join(parent, "work"), filepath.Join(parent, "moved")
@@ -101,7 +100,7 @@ func TestSessionIndexRejectsStaleIdentityAndForeignInput(t *testing.T) {
 	}
 	stale := latestRootStart(t, dir)
 	appendSelectionTestRow(t, log, session.NewID(), 0, runStarted, stale)
-	appendSelectionTestRow(t, log, session.NewID(), 0, taskAdmitted, stale)
+	rejectNonRoot(t, log, session.NewID(), taskAdmitted)
 	if err := os.Rename(dir, moved); err != nil {
 		t.Fatal(err)
 	}
@@ -143,10 +142,10 @@ func TestSessionIndexRejectsStaleIdentityAndForeignInput(t *testing.T) {
 		t.Fatalf("healthy plus corrupt: %+v, %t, %v", groups, partial, err)
 	}
 	trees, partial, err := c.indexSessions(t.Context(), dir)
-	if err != nil || !partial || len(trees) != 1 || trees[0].TreeID != valid {
+	if err != nil || partial || len(trees) != 1 || trees[0].TreeID != valid {
 		t.Fatalf("recreated directory sessions: %+v, %t, %v", trees, partial, err)
 	}
-	if trees, partial, err := c.indexSessions(t.Context(), moved); err != nil || !partial || len(trees) != 0 {
+	if trees, partial, err := c.indexSessions(t.Context(), moved); err != nil || partial || len(trees) != 0 {
 		t.Fatalf("moved directory sessions: %+v, %t, %v", trees, partial, err)
 	}
 }
@@ -165,12 +164,12 @@ func TestSessionIndexEphemeralIsolation(t *testing.T) {
 		t.Fatalf("ephemeral index saw disk: %v, %t, %v", groups, partial, err)
 	}
 	id := session.NewID()
-	appendSelectionTestRow(t, c.log.(*session.TreeLog), id, 0, runStarted, latestRootStart(t, workspace))
+	appendSelectionTestRow(t, c.log.(*session.SQLiteStore), id, 0, runStarted, latestRootStart(t, workspace))
 	trees, partial, err := c.indexSessions(t.Context(), workspace)
 	if err != nil || partial || len(trees) != 1 || trees[0].TreeID != id {
 		t.Fatalf("ephemeral sessions: %+v, %t, %v", trees, partial, err)
 	}
-	if files, err := os.ReadDir(filepath.Join(config, "platform", "v2", "trees")); err != nil || len(files) != 1 || files[0].Name() == id {
+	if files, err := os.ReadDir(filepath.Join(config, "platform", "v2", "trees")); !errors.Is(err, os.ErrNotExist) || len(files) != 0 {
 		t.Fatalf("ephemeral index changed disk: %v, %v", files, err)
 	}
 	ctx, cancel := context.WithCancelCause(t.Context())

@@ -121,19 +121,19 @@ type hookCallback struct {
 	} `json:"input"`
 }
 
-func bindSession(work, startup context.Context, cmd *exec.Cmd, ref, cwd, source, permissionMode string, spec driver.TurnSpec) (*Handle, error) {
+func bindSession(work, startup context.Context, cmd *exec.Cmd, ref, version, source, permissionMode string, spec driver.TurnSpec, binding Binding) (*Handle, error) {
 	p, refused, err := startManaged(cmd)
 	if err != nil {
 		return nil, err
 	}
 	h := newHandle(work, p, ref)
-	h.model, h.priorCost = spec.ModelID, spec.PriorUsage.Cost
+	h.model, h.priorCost = binding.ModelID, binding.PriorCost
 	h.permissionMode = permissionMode
-	h.workspace, h.rules, h.resuming = cwd, spec.Rules, source == "resume"
+	h.workspace, h.rules, h.resuming = cmd.Dir, spec.Rules, source == "resume"
 	h.hostTools, h.workflowStar, h.promptLanguage = spec.HostTools, spec.WorkflowStar, spec.PromptLanguage
 	frames, bound := make(chan streamFrame), make(chan struct{})
 	go h.readStdout(frames, bound)
-	if err := h.initialize(startup, frames, cwd, source, spec.InvocationPrompt(hostMCPPrefix)); err != nil {
+	if err := h.initialize(startup, frames, version, source, spec.InvocationPrompt(hostMCPPrefix)); err != nil {
 		cleanup, cancel := failureCleanup(startup)
 		defer cancel()
 		stopped := h.shutdown(cleanup)
@@ -155,7 +155,7 @@ func bindSession(work, startup context.Context, cmd *exec.Cmd, ref, cwd, source,
 	return h, nil
 }
 
-func (h *Handle) initialize(ctx context.Context, frames <-chan streamFrame, cwd, source, delegation string) error {
+func (h *Handle) initialize(ctx context.Context, frames <-chan streamFrame, version, source, delegation string) error {
 	// Claude accepts one append string. Keep the rule bundle itself intact
 	// for the receipt, including an empty bundle with a nonempty directory.
 	if delegation != "" && h.rules.Text != "" {
@@ -195,7 +195,7 @@ func (h *Handle) initialize(ctx context.Context, frames <-chan streamFrame, cwd,
 				}
 				return providerapi.WithFailure(errors.New("invalid or rejected Claude Code initialize response"), providerapi.OfficialFailure(ID, "protocol_invalid"))
 			}
-			if reply.Response["claude_code_version"] != PinnedVersion {
+			if !matchesVersion(version, reply.Response["claude_code_version"]) {
 				return providerapi.WithFailure(errors.New("unexpected Claude version"), providerapi.OfficialFailure(ID, "version_mismatch"))
 			}
 			account, _ := reply.Response["account"].(providerconfig.Fields)
@@ -215,7 +215,7 @@ func (h *Handle) initialize(ctx context.Context, frames <-chan streamFrame, cwd,
 				hook.Subtype != "hook_callback" || hook.CallbackID != sessionStartHook || hook.Input.Event != "SessionStart" {
 				return errors.New("unexpected Claude Code control request during binding")
 			}
-			if hook.Input.SessionID != h.ref || !sameWorkspace(hook.Input.Cwd, cwd) || hook.Input.Source != source {
+			if hook.Input.SessionID != h.ref || !sameWorkspace(hook.Input.Cwd, h.workspace) || hook.Input.Source != source {
 				return errors.New("Claude Code SessionStart identity disagrees with the requested binding")
 			}
 			// Acknowledge the identity callback with no added context or user input.

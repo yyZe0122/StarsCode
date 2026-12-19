@@ -24,15 +24,20 @@ func (c *Core) runCandidateRoot(call *scheduledCall, handle driver.Handle, input
 		opts := c.turnOptions(call)
 		c.rootMediaOptions(call, &opts)
 		opts.RulesApplied = c.ruleReceipt(call, start)
+		var remaining *driver.TaskBudget
 		if call.adapter.kind == nativeDriver {
 			budget, err := c.candidateBudget(call, []string{call.ref.TaskID})
 			if err != nil {
 				return handle, nil, err
 			}
-			opts.Candidate, opts.CandidateRootBudget = true, &budget
+			remaining = &budget
 		}
-		text, err := handle.RunTurn(call.ctx, input, opts)
-		if !opts.Candidate || text != "" || driver.CandidateRejectionReason(err) == "" {
+		prepared, err := c.prepareRootHandle(call, handle, &opts, remaining)
+		if err != nil {
+			return handle, nil, err
+		}
+		text, err := prepared.RunTurn(call.ctx, input, opts)
+		if remaining == nil || text != "" || driver.CandidateRejectionReason(err) == "" {
 			return handle, nil, err
 		}
 		if closeErr := c.closeHandle(call.cleanup, handle, call.adapter.id, nil); closeErr != nil {
@@ -72,7 +77,7 @@ func (c *Core) runCandidateChild(child childDispatch, work driver.TaskWork, opts
 		}
 		out.Node.Selection = next.spec.Selection
 		out.Node.Effort = next.spec.Effort
-		out.Node.CompactModel = next.spec.CompactModel
+		out.Node.CompactModel = next.evidence.Compact.Model
 		if call.adapter.kind == officialDriver {
 			out.Node.PreviousCandidateModel = ""
 			opts = c.optionsWithDirectory(call, &next.spec.Directory)
@@ -201,7 +206,7 @@ func (c *Core) prepareCandidate(call *scheduledCall, q *profileCandidates, pick 
 		profile = s.nodes[ref.TaskID].profile
 	}
 	t.mu.Unlock()
-	if current.budget.LimitedSteps && current.budget.Steps <= 1 {
+	if current.budget.LimitedSteps && current.budget.Steps <= 1 && pick.selected().Driver == driver.NativeID {
 		return none, driver.TaskBudgetExceeded
 	}
 	if err := r.profileAccess.check(q.template); err != nil {
@@ -212,7 +217,8 @@ func (c *Core) prepareCandidate(call *scheduledCall, q *profileCandidates, pick 
 	}
 	if node == nil {
 		base := rootCandidate{selection: pick.selection(q.template), profile: profile, template: &q.template,
-			limit: &current.selection.Permission, limits: limits, candidate: pick}
+			limit: &current.selection.Permission, ceiling: &current.selection, limits: limits, candidate: pick}
+		base.selection.Role = current.selection.Role
 		params := localipc.StartTurnParams{PromptLanguage: r.promptLanguage, NoAntigravity: r.profileAccess.noAntigravity, MediaOutput: drawingAllowed}
 		var items []localipc.MediaAttachment
 		for _, media := range r.rootInputMedia {
@@ -223,6 +229,9 @@ func (c *Core) prepareCandidate(call *scheduledCall, q *profileCandidates, pick 
 		}
 		choice, err := c.admitRoot(r.snapshot, params, r.workspace, base, false)
 		if err != nil {
+			return none, err
+		}
+		if err := c.applyTurnPrompt(&choice, r.overrides.systemPrompt); err != nil {
 			return none, err
 		}
 		if err := c.checkMediaInputs(choice, nil, r.rootInputMedia, r.rootInputBytes); err != nil {
@@ -246,23 +255,23 @@ func (c *Core) prepareCandidate(call *scheduledCall, q *profileCandidates, pick 
 	if err != nil {
 		return none, err
 	}
-	if current.budget.LimitedSteps && choice.adapter.limitedSteps != nil {
-		return none, choice.adapter.limitedSteps
-	}
 	if node.WorktreeKey != "" {
 		if err := c.bindTaskWorkspace(call, node); err != nil {
 			return none, err
 		}
 	}
 	selected := choice.binding.selection
+	if err := selected.CheckPermissionCeiling(current.selection); err != nil {
+		return none, err
+	}
 	rules, err := c.resolveProfileRules(r.promptLanguage, node.Workspace, selected, choice.adapter.kind, profile.Ref, q.template.InitialPrompt)
 	if err != nil {
 		return none, err
 	}
-	spec := driver.TurnSpec{Workspace: node.Workspace, Selection: selected, ModelID: choice.binding.modelID,
+	spec := driver.TurnSpec{Workspace: node.Workspace, Selection: selected,
 		PromptLanguage:  r.promptLanguage,
 		RequireApproval: choice.evidence.PermissionMode == "approval",
-		CompactModel:    choice.evidence.Compact.Model, Effort: pick.effort(), Rules: rules,
+		Effort:          pick.effort(), Rules: rules,
 		HostTools: choice.evidence.HostTools, Child: true}
 	return candidateAttempt{spec: spec, adapter: choice.adapter, binding: choice.binding, evidence: choice.evidence}, nil
 }
@@ -287,7 +296,7 @@ func (c *Core) openCandidate(call *scheduledCall, next *candidateAttempt) (err e
 			return err
 		}
 	}
-	backend, err := next.binding.bind(w, "", nil)
+	backend, err := adapter.bind(next.binding, driverOpen{workspace: w, spec: next.spec, evidence: next.evidence})
 	if err != nil {
 		return err
 	}
@@ -337,7 +346,7 @@ func (c *Core) commitCandidate(call *scheduledCall, next *candidateAttempt) erro
 		return err
 	}
 	at, remaining := c.sampleBudget(call.run, t.state, path)
-	if !remaining.available(at) || remaining.LimitedSteps && next.adapter.limitedSteps != nil {
+	if !remaining.available(at) {
 		return driver.TaskBudgetExceeded
 	}
 	rules := rulesRecord(next.spec.Rules.Summary())

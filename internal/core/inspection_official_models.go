@@ -27,6 +27,7 @@ func (c *Core) OfficialModelsDiscover(ctx context.Context, p localipc.OfficialMo
 	}
 
 	instance, err := i.discoveryInstance(p)
+	diag.provider = i.diagnosticProvider(err)
 	if err != nil {
 		return result, i.updateFailure(err)
 	}
@@ -44,15 +45,21 @@ func (c *Core) OfficialModelsDiscover(ctx context.Context, p localipc.OfficialMo
 		Programs: make([]localipc.OfficialProgram, len(programs)), Models: []localipc.OfficialModel{},
 	}
 	for n, program := range programs {
-		report.Programs[n] = localipc.OfficialProgram(program)
+		report.Programs[n] = localipc.OfficialProgram{
+			ID: program.ID, Source: program.Source, State: program.State, Version: agentenv.InspectionVersion(program.Version),
+			AppVersion: program.AppVersion, Executable: program.Executable,
+		}
 	}
 	if !report.Valid() {
 		return result, localipc.CommandError("response_invalid")
 	}
 	if scanErr == nil {
-		i.discoverOfficialModels(instance, workspaces, &report)
+		i.discoverOfficialModels(instance, workspaces, programs, &report)
 	} else {
 		report.Failure = knownFailure(scanErr)
+		if report.Failure == nil {
+			report.Failure = providerapi.NewFailure("verification_unknown")
+		}
 	}
 	if err := i.interrupted(); err != nil {
 		return result, err
@@ -74,7 +81,7 @@ func (c *Core) OfficialModelsDiscover(ctx context.Context, p localipc.OfficialMo
 		case "signed_out":
 			report.Failure = providerapi.OfficialFailure(p.Product, "not_authenticated")
 		default:
-			report.Failure = providerapi.OfficialFailure(p.Product, "driver_unknown")
+			report.Failure = providerapi.OfficialFailure(p.Product, "protocol_invalid")
 		}
 	}
 	diag.failure = report.Failure
@@ -96,33 +103,34 @@ func (i *inspection) discoveryInstance(p localipc.OfficialModelsDiscoverParams) 
 	return *target.Official, nil
 }
 
-func (i *inspection) discoverOfficialModels(instance providerconfig.OfficialInstance, workspaces []string, report *localipc.OfficialModelsDiscoverReport) {
-	if len(report.Programs) == 0 {
+func (i *inspection) discoverOfficialModels(instance providerconfig.OfficialInstance, workspaces []string, programs []agentenv.OfficialProgram, report *localipc.OfficialModelsDiscoverReport) {
+	// Keep the selected installation even when no longer verified or present.
+	n := 0
+	if report.InstallationID != "" {
+		n = slices.IndexFunc(programs, func(p agentenv.OfficialProgram) bool { return p.ID == report.InstallationID })
+		if n < 0 {
+			report.State = "unverified"
+			report.Failure = providerapi.NewFailure("installation_changed")
+			return
+		}
+	} else if len(programs) == 0 {
 		report.State = "missing"
 		return
 	}
-	// The first installation is the default, even when its digest failed.
-	selected := report.Programs[0]
-	if report.InstallationID != "" {
-		n := slices.IndexFunc(report.Programs, func(p localipc.OfficialProgram) bool { return p.ID == report.InstallationID })
-		if n < 0 {
-			report.State = "unverified"
-			return
-		}
-		selected = report.Programs[n]
-	}
+	selected := programs[n]
 	switch selected.State {
 	case "gui_only":
 		report.State = "missing"
 		return
 	case "unsafe":
-		report.Failure = providerapi.NewFailure("executable_unsafe")
+		report.Failure = selected.Failure
 		report.State = "blocked"
 		return
 	case "verified":
 		report.InstallationID = selected.ID
 	default:
 		report.State = "unverified"
+		report.Failure = selected.Failure
 		return
 	}
 
@@ -135,17 +143,22 @@ func (i *inspection) discoverOfficialModels(instance providerconfig.OfficialInst
 	report.Failure = knownFailure(err)
 	if err != nil {
 		report.State = "blocked"
+		if report.Failure == nil {
+			report.Failure = providerapi.NewFailure("verification_unknown")
+		}
 		return
 	}
 	defer cleanup()
 	if report.Product == providerconfig.CodexDriver && launch.CodexVersion != selected.Version ||
+		report.Product == providerconfig.ClaudeDriver && launch.ClaudeVersion != selected.Version ||
 		report.Product == providerconfig.AntigravityDriver && launch.AntigravityVersion != selected.Version {
-		report.Failure = providerapi.OfficialFailure(report.Product, "version_mismatch")
+		report.Failure = providerapi.OfficialFailure("agentenv", "version_mismatch")
 		report.State = "blocked"
 		return
 	}
 	if !launch.LocalAuth || launch.Path != selected.Executable {
 		report.State = "blocked"
+		report.Failure = providerapi.NewFailure("installation_changed")
 		return
 	}
 	discover := codex.DiscoverModels

@@ -1,10 +1,14 @@
 package agent
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
@@ -14,6 +18,48 @@ import (
 	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
 	"github.com/yyZe0122/starscode/v2/internal/tools"
 )
+
+const MCPInitializationTimeout = mcp.DefaultInitializationTimeout
+
+func MCPTimeout(server providerconfig.MCPServer) time.Duration {
+	if server.InitializationTimeoutMS > 0 {
+		return time.Duration(server.InitializationTimeoutMS) * time.Millisecond
+	}
+	return MCPInitializationTimeout
+}
+
+var ErrInvalidMCPResponse = errors.New("invalid MCP response")
+
+// Check the original JSON and decoded strings (including keys) before a
+// reply can be truncated or published. Keep the original number spelling.
+func mcpReflectsCredential(raw json.RawMessage, contains func(string) bool) bool {
+	if contains(string(raw)) {
+		return true
+	}
+	if !bytes.ContainsRune(raw, '\\') {
+		return false
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	for {
+		token, err := dec.Token()
+		if err != nil {
+			return err != io.EOF
+		}
+		if text, ok := token.(string); ok && contains(text) {
+			return true
+		}
+	}
+}
+
+func checkMCPDirectory(directory []mcp.ToolDesc, contains func(string) bool) error {
+	for _, tool := range directory {
+		if contains(tool.Name) || contains(tool.Description) || mcpReflectsCredential(tool.InputSchema, contains) {
+			return ErrInvalidMCPResponse
+		}
+	}
+	return nil
+}
 
 type mcpConnection struct {
 	session mcp.Session
@@ -54,6 +100,46 @@ func closeMCPConnections(ctx context.Context, clients map[string]*mcpConnection)
 	return err
 }
 
+func connectMCP(ctx context.Context, name string, server providerconfig.MCPServer, workspace string, observe func(string, bool)) (mcp.Session, error) {
+	if !server.IsEnabled() {
+		return nil, providerconfig.ErrInstanceDisabled
+	}
+	if server.CredentialError != nil {
+		return nil, server.CredentialError
+	}
+	kind, err := server.ResolvedType()
+	if err != nil {
+		return nil, err
+	}
+	if kind == providerconfig.MCPTypeStdio {
+		return mcp.Start(ctx, mcp.ServerConfig{
+			Name: name, Command: server.Command, Args: server.Args, Env: server.Env, Dir: workspace,
+			ObserveReclaim: observe, InitializationTimeout: MCPTimeout(server),
+		})
+	}
+	return mcp.Dial(ctx, mcp.RemoteConfig{Name: name, URL: server.URL, Headers: server.Headers, Mode: kind, InitializationTimeout: MCPTimeout(server)})
+}
+
+// ProbeMCP shares the transport and initialization budget with normal calls,
+// but owns a short-lived connection outside every Engine's session cache.
+func ProbeMCP(ctx context.Context, name string, server providerconfig.MCPServer, workspace string, observe func(string, bool)) ([]mcp.ToolDesc, error) {
+	ctx, cancel := context.WithTimeout(ctx, MCPTimeout(server))
+	defer cancel()
+	session, err := connectMCP(ctx, name, server, workspace, observe)
+	if err != nil {
+		return nil, errors.Join(ctx.Err(), err)
+	}
+	tools, err := session.ListTools(ctx)
+	closeErr := session.Close()
+	if err != nil || closeErr != nil || ctx.Err() != nil {
+		return nil, errors.Join(ctx.Err(), err, closeErr)
+	}
+	if err := checkMCPDirectory(tools, server.CredentialMatcher()); err != nil {
+		return nil, err
+	}
+	return tools, nil
+}
+
 func (e *Engine) mcpClient(ctx context.Context, id, name string, server providerconfig.MCPServer, workspace string) (*mcpConnection, error) {
 	key := id + "/" + name
 	e.mu.Lock()
@@ -69,16 +155,12 @@ func (e *Engine) mcpClient(ctx context.Context, id, name string, server provider
 	if ok {
 		return client, nil
 	}
-	kind, err := server.ResolvedType()
-	if err != nil {
-		return nil, err
-	}
 	life, cancel := context.WithCancel(e.life)
 	stop := context.AfterFunc(ctx, cancel)
 	if ctx.Err() != nil {
 		cancel()
 	}
-	timer := time.AfterFunc(15*time.Second, cancel)
+	timer := time.AfterFunc(MCPTimeout(server), cancel)
 	var connectCtx context.Context
 	if run := lifetimeOf(ctx); run != nil {
 		connectCtx = proctree.WithTeardownContextSource(life, run.cleanupContext)
@@ -87,15 +169,7 @@ func (e *Engine) mcpClient(ctx context.Context, id, name string, server provider
 			return proctree.TeardownDeadline(ctx)
 		})
 	}
-	var connected mcp.Session
-	if kind == providerconfig.MCPTypeStdio {
-		connected, err = mcp.Start(connectCtx, mcp.ServerConfig{
-			Name: name, Command: server.Command, Args: server.Args, Env: server.Env, Dir: workspace,
-			ObserveReclaim: e.observeReclaim,
-		})
-	} else {
-		connected, err = mcp.Dial(connectCtx, mcp.RemoteConfig{Name: name, URL: server.URL, Headers: server.Headers, Mode: kind})
-	}
+	connected, err := connectMCP(connectCtx, name, server, workspace, e.observeReclaim)
 	timer.Stop()
 	stop()
 	if err != nil {
@@ -121,6 +195,7 @@ func (e *Engine) mcpClient(ctx context.Context, id, name string, server provider
 	}
 	return client, nil
 }
+
 func (e *Engine) dropMCP(ctx context.Context, id, name string, client *mcpConnection) error {
 	e.mu.Lock()
 	key := id + "/" + name
@@ -138,6 +213,13 @@ func (e *Engine) registerMCP(lang promptlang.Language, r *tools.Registry) {
 		return
 	}
 	for name, server := range e.mcp.Servers {
+		if !server.IsEnabled() {
+			continue
+		}
+		serverCredential := server.CredentialMatcher()
+		contains := func(text string) bool {
+			return serverCredential(text) || e.snapshot != nil && e.snapshot.ContainsCredential(text)
+		}
 		description := fmt.Sprintf(lang.Text("MCP 服务 %s。省略 tool 可列出其工具和参数结构，否则用 arguments 调用指定的 tool。仅在 agent 模式可用。",
 			"MCP server %s. Omit tool to list its tools and schemas; otherwise call tool with arguments. Available only in agent mode."), name)
 		r.Register(tools.Tool{Name: "mcp_" + name, Effects: driver.MCP, Description: description, Schema: tools.Schema(`{"tool":{"type":"string"},"arguments":{"type":"object"}}`), Handler: func(ctx context.Context, env tools.Env, raw json.RawMessage) (any, error) {
@@ -148,6 +230,9 @@ func (e *Engine) registerMCP(lang promptlang.Language, r *tools.Registry) {
 			if err := tools.Decode(raw, &a); err != nil {
 				return nil, err
 			}
+			if a.Tool != "" && !server.AllowsTool(a.Tool) {
+				return nil, errors.New(lang.Text("该 MCP 工具已被配置禁用。", "This MCP tool is disabled by configuration."))
+			}
 			client, err := e.mcpClient(ctx, env.SessionID, name, server, env.Workspace)
 			if err != nil {
 				return nil, err
@@ -156,9 +241,13 @@ func (e *Engine) registerMCP(lang promptlang.Language, r *tools.Registry) {
 			if a.Tool == "" {
 				result, err := client.session.ListTools(ctx)
 				if err != nil {
-					err = errors.Join(err, e.dropMCP(ctx, env.SessionID, name, client))
+					return nil, errors.Join(err, e.dropMCP(ctx, env.SessionID, name, client))
 				}
-				return result, err
+				result = slices.DeleteFunc(result, func(t mcp.ToolDesc) bool { return !server.AllowsTool(t.Name) })
+				if err := checkMCPDirectory(result, contains); err != nil {
+					return nil, err
+				}
+				return result, nil
 			}
 			if len(a.Arguments) == 0 {
 				a.Arguments = json.RawMessage(`{}`)
@@ -167,11 +256,21 @@ func (e *Engine) registerMCP(lang promptlang.Language, r *tools.Registry) {
 			if err != nil {
 				return nil, errors.Join(err, e.dropMCP(ctx, env.SessionID, name, client))
 			}
-			var status struct {
-				IsError bool `json:"isError"`
+			// Never send a server's error body through JSONResult. A case
+			// alias must not override a true isError in the same object.
+			var fields map[string]json.RawMessage
+			if json.Unmarshal(result, &fields) != nil || fields == nil {
+				return nil, ErrInvalidMCPResponse
 			}
-			_ = json.Unmarshal(result, &status)
-			return tools.JSONResult{Value: result, Failed: status.IsError}, nil
+			for key, value := range fields {
+				if strings.EqualFold(key, "isError") && (key != "isError" || string(value) != "false") {
+					return nil, errors.New("MCP tool failed")
+				}
+			}
+			if mcpReflectsCredential(result, contains) {
+				return nil, ErrInvalidMCPResponse
+			}
+			return result, nil
 		}})
 	}
 }

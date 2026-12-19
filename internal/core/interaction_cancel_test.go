@@ -24,10 +24,10 @@ func TestInteractionCancellationClosesScopeAtEveryStage(t *testing.T) {
 					config, dir := t.TempDir(), t.TempDir()
 					writeTaskTreeConfig(t, config, "http://127.0.0.1", schedulerChat(1, 3, 16, 32))
 					synctest.Test(t, func(t *testing.T) {
-						log := session.NewMemoryTreeLog()
+						log := memorySQLite(t)
 						committing, releaseCommit := make(chan struct{}), make(chan struct{})
-						hook := logHook{TreeLog: log, append: func(ctx context.Context, id string, seq int64, typ string, payload json.RawMessage) (session.TreeEvent, error) {
-							row, err := log.AppendEvent(ctx, id, seq, typ, payload)
+						hook := logHook{SQLiteStore: log, append: func(ctx context.Context, id string, seq int64, typ string, payload json.RawMessage) (session.TreeEvent, error) {
+							row, err := appendFixtureEvent(log, ctx, id, seq, typ, payload)
 							if stage == "committing" && typ == interactionRequested && err == nil {
 								close(committing)
 								<-releaseCommit
@@ -148,7 +148,7 @@ func TestInteractionOneRootMarkerClosesAllPendingKinds(t *testing.T) {
 	config, dir := t.TempDir(), t.TempDir()
 	writeTaskTreeConfig(t, config, "http://127.0.0.1", schedulerChat(2, 3, 16, 32))
 	synctest.Test(t, func(t *testing.T) {
-		log := session.NewMemoryTreeLog()
+		log := memorySQLite(t)
 		c, _, d := startInteractionFixture(t, config, log)
 		start, root := openInteractionRoot(t, c, d, localipc.StartTurnParams{Workspace: dir})
 		batch := make(chan []driver.TaskResult, 1)
@@ -209,14 +209,14 @@ func TestInteractionChildDeadlineBeforeAppendLeavesSiblingRunning(t *testing.T) 
 				config, dir := t.TempDir(), t.TempDir()
 				writeTaskTreeConfig(t, config, "http://127.0.0.1", schedulerChat(2, 3, 16, 32))
 				synctest.Test(t, func(t *testing.T) {
-					log := session.NewMemoryTreeLog()
+					log := memorySQLite(t)
 					appending := make(chan context.Context, 1)
-					hook := logHook{TreeLog: log, append: func(ctx context.Context, id string, seq int64, typ string, payload json.RawMessage) (session.TreeEvent, error) {
+					hook := logHook{SQLiteStore: log, append: func(ctx context.Context, id string, seq int64, typ string, payload json.RawMessage) (session.TreeEvent, error) {
 						if typ == target {
 							appending <- ctx
 							<-ctx.Done()
 						}
-						return log.AppendEvent(ctx, id, seq, typ, payload)
+						return appendFixtureEvent(log, ctx, id, seq, typ, payload)
 					}}
 					c, _, d := startInteractionFixture(t, config, hook)
 					start, root := openInteractionRoot(t, c, d, localipc.StartTurnParams{Workspace: dir})
@@ -290,12 +290,12 @@ func TestInteractionUnknownCommitRequiresConfirmation(t *testing.T) {
 					config, dir := t.TempDir(), t.TempDir()
 					writeTaskTreeConfig(t, config, "http://127.0.0.1", schedulerChat(1, 3, 16, 32))
 					synctest.Test(t, func(t *testing.T) {
-						log := session.NewMemoryTreeLog()
+						log := memorySQLite(t)
 						appends, confirms := 0, 0
 						hook := logHook{
-							TreeLog: log,
+							SQLiteStore: log,
 							append: func(ctx context.Context, id string, seq int64, typ string, payload json.RawMessage) (session.TreeEvent, error) {
-								row, err := log.AppendEvent(ctx, id, seq, typ, payload)
+								row, err := appendFixtureEvent(log, ctx, id, seq, typ, payload)
 								if typ == target && err == nil {
 									appends++
 									return row, session.ErrTreeCommitUnknown
@@ -339,7 +339,7 @@ func TestInteractionUnknownCommitRequiresConfirmation(t *testing.T) {
 							if result.value != "" {
 								t.Fatalf("unconfirmed callback delivered %q", result.value)
 							}
-							peer := versionedPeer(t, l, 3, "tree")
+							peer := versionedPeer(t, l, localipc.GroupCore)
 							head := subscribeWire(t, peer, "legacy", start.TreeID, 0).HeadSeq
 							if head != int64(len(readTree(t, log, start.TreeID))-1) {
 								t.Fatalf("unconfirmed row was published or rewritten at head %d", head)
@@ -370,15 +370,15 @@ func TestInteractionConfirmationUsesOriginalCutoffDespiteLateTimerAndClose(t *te
 				config, dir := t.TempDir(), t.TempDir()
 				writeTaskTreeConfig(t, config, "http://127.0.0.1", schedulerChat(1, 3, 16, 32))
 				synctest.Test(t, func(t *testing.T) {
-					log := session.NewMemoryTreeLog()
+					log := memorySQLite(t)
 					inConfirm := make(chan context.Context, 1)
 					restore := make(chan struct{})
 					releaseConfirm := sync.OnceFunc(func() { close(restore) })
 					defer releaseConfirm()
 					hook := logHook{
-						TreeLog: log,
+						SQLiteStore: log,
 						append: func(ctx context.Context, id string, seq int64, typ string, data json.RawMessage) (session.TreeEvent, error) {
-							row, err := log.AppendEvent(ctx, id, seq, typ, data)
+							row, err := appendFixtureEvent(log, ctx, id, seq, typ, data)
 							if typ == interactionAnswered && err == nil {
 								return row, session.ErrTreeCommitUnknown
 							}

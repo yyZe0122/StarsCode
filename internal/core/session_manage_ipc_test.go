@@ -15,7 +15,17 @@ import (
 
 func sessionWireError(t *testing.T, peer *localipc.Client, id, method string, p any, code string) {
 	t.Helper()
-	got := callWire(t, peer, id, method, p)
+	if code == "unsupported_command" {
+		if err := peer.Send(id, method, p); err != nil {
+			if err != (localipc.Error{RequestID: id, Code: code}) {
+				t.Fatal(err)
+			}
+			return
+		}
+	} else if err := peer.Send(id, method, p); err != nil {
+		t.Fatal(err)
+	}
+	got := readWire(t, peer)
 	if method == localipc.DeleteRoot || method == localipc.RenameRoot || method == localipc.WorkflowSubscribe || method == localipc.WorkflowSave || method == localipc.WorkflowPreflight {
 		if got != (localipc.Error{RequestID: id, Code: code}) {
 			t.Fatalf("%s: private reply = %#v, want %s", method, got, code)
@@ -82,14 +92,12 @@ func TestSessionManageIPCRenameAndDeleteNative(t *testing.T) {
 				l.incoming <- server
 				conn = client
 			}
-			peer, err := localipc.NewClient(conn, localipc.Hello{Major: 1, Minor: 7, Capabilities: []string{
-				"tree", localipc.SessionManage, localipc.RootView, localipc.WorkspaceIndex, localipc.RootHistory, localipc.TaskHistory,
-			}})
+			peer, err := localipc.NewClient(conn, localipc.Hello{Major: localipc.ProtocolMajor, Minor: localipc.ProtocolMinor, Capabilities: []string{localipc.GroupCore}})
 			if err != nil {
 				t.Fatal(err)
 			}
 			t.Cleanup(func() { _ = peer.Close() })
-			if ack := peer.Negotiated(); ack.Minor != 7 || !slices.Contains(ack.Capabilities, localipc.SessionManage) {
+			if ack := peer.Negotiated(); ack.Minor != localipc.ProtocolMinor || !slices.Contains(ack.Capabilities, localipc.GroupCore) {
 				t.Fatalf("session management not negotiated: %+v", ack)
 			}
 			start := localipc.StartTurnParams{Workspace: dir, Input: "original input"}
@@ -109,10 +117,15 @@ func TestSessionManageIPCRenameAndDeleteNative(t *testing.T) {
 			foreign := p
 			foreign.Workspace = t.TempDir()
 			sessionWireError(t, peer, "foreign", localipc.DeleteRoot, foreign, "not_found")
+			sessionWireError(t, peer, "active", localipc.DeleteRoot, p, "not_archived")
 			requireSessionTitle(t, c, dir, id, p.BaseHeadSeq, rename.Title)
 			if _, err := engine.GetSession(t.Context(), id); err != nil {
 				t.Fatalf("denied delete changed Native session: %v", err)
 			}
+			resultWire[localipc.Empty](t, callWire(t, peer, "archive", localipc.SetRootArchived, localipc.SetRootArchivedParams{
+				Workspace: dir, TreeID: id, BaseHeadSeq: p.BaseHeadSeq, Archived: true,
+			}), "archive")
+			p.BaseHeadSeq++
 			subscribeWire(t, peer, "old", id, p.BaseHeadSeq)
 			for range 2 {
 				resultWire[localipc.Empty](t, callWire(t, peer, "delete", localipc.DeleteRoot, p), "delete")

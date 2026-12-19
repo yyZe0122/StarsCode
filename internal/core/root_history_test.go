@@ -1,7 +1,6 @@
 package core
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -29,9 +28,9 @@ func (l *historyLogProbe) FirstEvent(ctx context.Context, id string) (session.Tr
 	return l.treeLog.FirstEvent(ctx, id)
 }
 
-func (l *historyLogProbe) OpenReplay(ctx context.Context, id string, after int64) (*session.TreeReplay, error) {
+func (l *historyLogProbe) WalkCommitted(ctx context.Context, id string, after int64, visit func(session.TreeEvent) error) error {
 	l.replays.Add(1)
-	return l.treeLog.OpenReplay(ctx, id, after)
+	return l.treeLog.WalkCommitted(ctx, id, after, visit)
 }
 
 func (l *historyLogProbe) ConfirmEvent(ctx context.Context, id string, candidate session.TreeEvent) (session.TreeEvent, error) {
@@ -72,9 +71,9 @@ func requireEmptyHistory(t *testing.T, page localipc.RootHistoryPage) {
 	}
 }
 
-func historyDiskLog(t *testing.T, config string) *session.TreeLog {
+func historyDiskLog(t *testing.T, config string) *session.SQLiteStore {
 	t.Helper()
-	log, err := session.OpenTreeLog(config)
+	log, err := diskSQLite(t, config)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -97,11 +96,11 @@ func TestRootHistoryChecksWorkspaceIdentityBeforeHistory(t *testing.T) {
 	id, nonRoot := session.NewID(), session.NewID()
 	start := rootViewRecordedStart(t, dir, id)
 	appendRootViewRun(t, writer, id, 0, start, "committed root")
-	appendSelectionTestRow(t, writer, nonRoot, 0, "example", nil)
+	rejectNonRoot(t, writer, nonRoot, "example")
 	log := &historyLogProbe{treeLog: historyDiskLog(t, config)}
 	listener := newTestListener()
 	startTestCore(t, config, listener, log, nil)
-	client := versionedPeer(t, listener, 7, localipc.RootHistory, localipc.TurnRules)
+	client := versionedPeer(t, listener, localipc.GroupCore)
 	foreign := localipc.RootHistoryParams{Workspace: other, TreeID: id, HeadSeq: 999, BeforeSeq: new(int64(1000))}
 	requireHistoryError(t, client, foreign, "not_found")
 	if log.replays.Load() != 0 || log.confirmations.Load() != 0 || log.pages.Load() != 0 {
@@ -148,7 +147,7 @@ func TestRootHistoryChecksWorkspaceIdentityBeforeHistory(t *testing.T) {
 }
 
 func TestRootHistoryRejectsUnconfirmedAndDamagedPrefixes(t *testing.T) {
-	for _, fault := range []string{"marker", "middle row", "confirmation", "warm middle row"} {
+	for _, fault := range []string{"missing event", "middle row", "confirmation", "warm middle row"} {
 		t.Run(fault, func(t *testing.T) {
 			config, dir, other := t.TempDir(), t.TempDir(), t.TempDir()
 			id := session.NewID()
@@ -161,30 +160,16 @@ func TestRootHistoryRejectsUnconfirmedAndDamagedPrefixes(t *testing.T) {
 			}
 			listener := newTestListener()
 			startTestCore(t, config, listener, log, nil)
-			client := versionedPeer(t, listener, 7, localipc.RootHistory, localipc.TurnRules)
+			client := versionedPeer(t, listener, localipc.GroupCore)
 			p := localipc.RootHistoryParams{Workspace: dir, TreeID: id, HeadSeq: 3}
 			if fault == "warm middle row" {
 				_ = historyPage(t, client, p)
 			}
-			treeDir := filepath.Join(config, "platform", "v2", "trees", id)
 			switch fault {
-			case "marker":
-				if err := os.WriteFile(filepath.Join(treeDir, "commit.json"), []byte(`{"head":null}`), 0o600); err != nil {
-					t.Fatal(err)
-				}
+			case "missing event":
+				damageEvent(t, config, id, 3, true)
 			case "middle row", "warm middle row":
-				path := filepath.Join(treeDir, "events.jsonl")
-				raw, err := os.ReadFile(path)
-				if err != nil {
-					t.Fatal(err)
-				}
-				damaged := bytes.Replace(raw, []byte(good), []byte("broken--reply"), 1)
-				if bytes.Equal(raw, damaged) || len(damaged) != len(raw) {
-					t.Fatal("fixture did not corrupt exactly one committed row")
-				}
-				if err := os.WriteFile(path, damaged, 0o600); err != nil {
-					t.Fatal(err)
-				}
+				damageEvent(t, config, id, 2, false)
 				foreign := p
 				foreign.Workspace, foreign.AfterSeq = other, new(int64(99))
 				requireHistoryError(t, client, foreign, "not_found")
@@ -209,7 +194,7 @@ func TestRootHistoryPaginatesAStableHeadOnBothBackends(t *testing.T) {
 		for _, count := range []int64{1, 64, 65, 250} {
 			t.Run(fmt.Sprintf("disk=%t/events=%d", disk, count), func(t *testing.T) {
 				config, dir := t.TempDir(), t.TempDir()
-				writer := session.NewMemoryTreeLog()
+				writer := memorySQLite(t)
 				reader := writer
 				if disk {
 					writer, reader = historyDiskLog(t, config), historyDiskLog(t, config)
@@ -242,7 +227,7 @@ func TestRootHistoryPaginatesAStableHeadOnBothBackends(t *testing.T) {
 				log := &historyLogProbe{treeLog: reader}
 				listener := newTestListener()
 				startTestCore(t, config, listener, log, nil)
-				client := versionedPeer(t, listener, 7, localipc.RootHistory)
+				client := versionedPeer(t, listener, localipc.GroupCore)
 				p := localipc.RootHistoryParams{Workspace: dir, TreeID: id, HeadSeq: count}
 				first := historyPage(t, client, p)
 				nextRun := rootViewRecordedStart(t, dir, id)
@@ -343,8 +328,8 @@ func TestRootHistoryOnEphemeralConnectionUsesNoDisk(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = c.Close() })
 	id := session.NewID()
-	appendRootViewRun(t, c.log.(*session.TreeLog), id, 0, rootViewRecordedStart(t, dir, id), "memory only")
-	client, err := localipc.NewClient(conn, localipc.Hello{Major: 1, Minor: 7, Capabilities: []string{localipc.RootHistory}})
+	appendRootViewRun(t, c.log.(*session.SQLiteStore), id, 0, rootViewRecordedStart(t, dir, id), "memory only")
+	client, err := localipc.NewClient(conn, localipc.Hello{Major: localipc.ProtocolMajor, Minor: localipc.ProtocolMinor, Capabilities: []string{localipc.GroupCore}})
 	if err != nil {
 		t.Fatal(err)
 	}

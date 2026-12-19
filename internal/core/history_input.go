@@ -46,16 +46,14 @@ func (c *Core) HistoryInputRead(ctx context.Context, p localipc.HistoryInputRead
 }
 
 func (c *Core) readHistoryInput(ctx context.Context, p localipc.HistoryInputReadParams) (string, error) {
-	_, info, workspaceID, err := resolveWorkspace(p.Workspace)
+	w, err := c.historyWorkspace(p.Workspace)
 	if err != nil {
 		return "", errInvalidWorkspace
 	}
 	bounds := localipc.RootHistoryParams{TreeID: p.TreeID, HeadSeq: p.HeadSeq}
 	t := c.tree(p.TreeID)
 	defer c.releaseTree(t)
-	low, high, err := c.rootHistoryBounds(ctx, t, bounds, func(path, id string) bool {
-		return workspaceID == id && workspaceMatches(path, info, id)
-	})
+	low, high, err := c.rootHistoryBounds(ctx, t, bounds, w.matches)
 	if err != nil {
 		return "", err
 	}

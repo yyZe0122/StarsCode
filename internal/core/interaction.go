@@ -41,6 +41,17 @@ func validInteractionText(text string, limit int) bool {
 	return len(text) <= limit && utf8.ValidString(text)
 }
 
+func (c *Core) requireNativeApproval(selected *driver.Selection) error {
+	if selected.EffectiveTier() == driver.TierPlan {
+		return nil
+	}
+	if c.bindInteractions == nil {
+		return driver.ApprovalUnavailable
+	}
+	selected.PermissionTier = driver.TierWork
+	return nil
+}
+
 func (c *Core) interactionOptions(call *scheduledCall, opts *driver.TurnOptions) {
 	invalid := func(code localipc.CommandError) error {
 		c.recordInteractionDiagnostic(diagnostics.InteractionRequest, call.ref, diagnostics.Failed)
@@ -288,7 +299,7 @@ func interactionCancellation(call *scheduledCall) error {
 
 func (c *Core) GetInteraction(p localipc.InteractionParams) (localipc.InteractionResult, error) {
 	var out localipc.InteractionResult
-	err := c.withPendingInteraction(p, func(_ *scheduledCall, wait *interactionWait) error {
+	err := c.withPendingInteraction(p, false, func(_ *scheduledCall, wait *interactionWait) error {
 		out.Interaction = wait.detail
 		out.Interaction.Lineage = slices.Clone(wait.detail.Lineage)
 		out.Interaction.Media = slices.Clone(wait.detail.Media)
@@ -305,20 +316,30 @@ func (c *Core) GetInteraction(p localipc.InteractionParams) (localipc.Interactio
 }
 
 func (c *Core) AnswerApproval(p localipc.ApprovalParams) error {
+	return commandHost{c, c.life}.AnswerApproval(p)
+}
+
+func (h commandHost) AnswerApproval(p localipc.ApprovalParams) error {
+	c := h.Core
 	matching := localipc.InteractionParams{TreeID: p.TreeID, TaskID: p.TaskID, Kind: localipc.ApprovalKind, ID: p.ApprovalID}
 	decision := driver.ApprovalDecision(p.Decision)
-	return c.answerInteraction(matching, p.Decision, &decision)
+	return c.answerInteraction(h.command, matching, p.Decision, &decision)
 }
 
 func (c *Core) AnswerQuestion(p localipc.QuestionParams) error {
-	matching := localipc.InteractionParams{TreeID: p.TreeID, TaskID: p.TaskID, Kind: localipc.QuestionKind, ID: p.QuestionID}
-	return c.answerInteraction(matching, p.Answer, nil)
+	return commandHost{c, c.life}.AnswerQuestion(p)
 }
 
-func (c *Core) answerInteraction(p localipc.InteractionParams, answer string, decision *driver.ApprovalDecision) error {
+func (h commandHost) AnswerQuestion(p localipc.QuestionParams) error {
+	c := h.Core
+	matching := localipc.InteractionParams{TreeID: p.TreeID, TaskID: p.TaskID, Kind: localipc.QuestionKind, ID: p.QuestionID}
+	return c.answerInteraction(h.command, matching, p.Answer, nil)
+}
+
+func (c *Core) answerInteraction(command context.Context, p localipc.InteractionParams, answer string, decision *driver.ApprovalDecision) error {
 	var ref driver.ParentRef
 	recorded := false
-	err := c.withPendingInteraction(p, func(call *scheduledCall, wait *interactionWait) error {
+	err := c.withPendingInteraction(p, true, func(call *scheduledCall, wait *interactionWait) error {
 		ref = call.ref
 		switch {
 		case decision != nil && !validDecision(*decision):
@@ -332,7 +353,7 @@ func (c *Core) answerInteraction(p localipc.InteractionParams, answer string, de
 			},
 			Decision: decision,
 		}
-		err := c.commitWithConfirmation(call.ctx, call.cleanup, call.run.tree, interactionAnswered, row)
+		err := c.commitWithConfirmation(localipc.WithCommand(call.ctx, command), call.cleanup, call.run.tree, interactionAnswered, row)
 		// Keep the append outcome before mapping cancellation to the IPC error.
 		c.recordInteractionDiagnostic(diagnostics.InteractionAnswer, ref, turnDiagnosticResult(err))
 		recorded = true
@@ -357,7 +378,7 @@ func (c *Core) answerInteraction(p localipc.InteractionParams, answer string, de
 	return err
 }
 
-func (c *Core) withPendingInteraction(p localipc.InteractionParams, run func(*scheduledCall, *interactionWait) error) error {
+func (c *Core) withPendingInteraction(p localipc.InteractionParams, answering bool, run func(*scheduledCall, *interactionWait) error) error {
 	if !idPattern.MatchString(p.TreeID) || !idPattern.MatchString(p.TaskID) {
 		return errInteractionNotPending
 	}
@@ -380,6 +401,9 @@ func (c *Core) withPendingInteraction(p localipc.InteractionParams, run func(*sc
 	}
 	if err != nil {
 		return err
+	}
+	if answering && s.archivedAt != "" {
+		return errSessionArchived
 	}
 	invocation := s.calls[p.TaskID]
 	pending := localipc.Pending{Kind: p.Kind, ID: p.ID, TaskID: p.TaskID}

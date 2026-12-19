@@ -36,7 +36,7 @@ func TestBasicHandoffSourcePrivacy(t *testing.T) {
 				t.Helper()
 				l := newTestListener()
 				c, err := start(t.Context(), config, startOptions{
-					listen: l.listen, log: handoffSeedLog{historyDiskLog(t, config)}, factory: registryTestEngine(calls),
+					listen: l.listen, log: historyDiskLog(t, config), factory: registryTestEngine(calls),
 					drivers: []driverAdapter{testAdapter("target", rootViewHandoffDriver{&interactionDriver{}})},
 					history: v2DriverRules{"target": {hostTasks: true, handoff: true}},
 				})
@@ -100,16 +100,21 @@ func TestBasicHandoffSourcePrivacy(t *testing.T) {
 					}
 					c, l = open()
 				}
-				limited := handoffPrepare(t, handoffPeer(t, l), p)
-				full := handoffPrepare(t, versionedPeer(t, l, 7, localipc.TurnSelection, localipc.TurnHandoff, localipc.RootHistory, localipc.TaskHistory), p)
+				limitedParams := p
+				limitedParams.NoInputHistory = true
+				limited, err := c.PrepareHandoff(limitedParams)
+				if err != nil {
+					t.Fatal(err)
+				}
+				full := handoffPrepare(t, versionedPeer(t, l, localipc.GroupCore), p)
 				for _, v := range []localipc.PrepareHandoffResult{limited, full} {
-					if v.Plan != nil || strings.Contains(v.Body, "hidden") || strings.Contains(v.Body, newKey) || strings.Contains(v.Body, "blocked") {
+					if v.Plan != nil || strings.Contains(v.Body, "hidden derived answer") || strings.Contains(v.Body, "hidden middle answer") || strings.Contains(v.Body, "hidden prefix") || strings.Contains(v.Body, "Bearer hidden") || strings.Contains(v.Body, newKey) || strings.Contains(v.Body, "blocked") {
 						t.Fatalf("%s: restricted material or plan in basic preview", phase)
 					}
 				}
 				_, excerpt, ok := strings.Cut(limited.Body, "\nVisible reply excerpt:\n")
 				if !ok || len(excerpt) > 4<<10 || strings.Contains(limited.Body, "first goal") || strings.Contains(limited.Body, "follow-up") ||
-					!strings.Contains(full.Body, "first goal") || !strings.Contains(full.Body, "safe first answer") {
+					!strings.Contains(full.Body, "$ hidden command") || !strings.Contains(full.Body, "```hidden output") || !strings.Contains(full.Body, "first goal") || !strings.Contains(full.Body, "safe first answer") {
 					t.Fatalf("%s: basic history scope changed", phase)
 				}
 				if tc.name == "safe" {

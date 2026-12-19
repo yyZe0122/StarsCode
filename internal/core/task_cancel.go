@@ -28,7 +28,22 @@ func (c *Core) CancelTask(p localipc.CancelTaskParams) error {
 	if err != nil {
 		return errInvalidWorkspace
 	}
-	if r == nil || r.workspaceID != id || !workspaceMatches(r.workspace, info, id) {
+	if r == nil {
+		if !t.mu.lockUntil(c.life) {
+			return errClosing
+		}
+		defer t.mu.Unlock()
+		if t.lease.Load() != nil {
+			return errNotFound
+		}
+		return c.checkSessionHead(t, sessionWorkspace{info, id}, func(s *treeState) error {
+			if s.archivedAt != "" {
+				return errSessionArchived
+			}
+			return errNotFound
+		})
+	}
+	if r.workspaceID != id || !workspaceMatches(r.workspace, info, id) {
 		return errNotFound
 	}
 

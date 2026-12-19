@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
+	"strings"
 	"unicode/utf8"
 
 	"github.com/yyZe0122/starscode/v2/internal/agentprofile"
@@ -94,11 +95,27 @@ func (c *Core) publishWorkflowMediaResult(ctx context.Context, s *treeState, chi
 		out, err := c.storeWorkflowOutputs(ctx, s, child, r.InFlight, nil, "", media)
 		return out, "", err
 	}
+	text := strings.TrimSpace(final)
+	if text == "" || !utf8.ValidString(text) {
+		return nil, "", workflow.ErrInvalid
+	}
+	raw, err := workflowReplyJSON(text)
+	if err != nil {
+		return nil, "", err
+	}
+	if raw == nil {
+		node, _ := r.Graph.Node(r.InFlight)
+		if len(node.Outputs) != 1 || node.Outputs[0].Modality != agentprofile.Text ||
+			r.Graph.RequiresReview(r.InFlight) || len(text) > workflow.MaxPublicationBytes {
+			return nil, "", workflow.ErrInvalid
+		}
+		source := workflowOutputSource{port: node.Outputs[0], value: text}
+		out, err := c.storeWorkflowOutputs(ctx, s, child, r.InFlight, []workflowOutputSource{source}, "", media)
+		return out, "", err
+	}
 	var sources []workflowOutputSource
 	var review *string
-	raw := []byte(final)
-	if !utf8.Valid(raw) || !json.Valid(raw) || decodeRecordFields(raw, map[string]any{"outputs": &sources},
-		map[string]any{"review": &review}) != nil {
+	if decodeRecordFields(raw, map[string]any{"outputs": &sources}, map[string]any{"review": &review}) != nil {
 		return nil, "", workflow.ErrInvalid
 	}
 	var decision string
@@ -113,6 +130,70 @@ func (c *Core) publishWorkflowMediaResult(ctx context.Context, s *treeState, chi
 		return nil, "", err
 	}
 	return out, decision, nil
+}
+
+// A complete JSON value must pass the original publication grammar. Only
+// unstructured text may fall back to a single text port.
+func workflowReplyJSON(text string) ([]byte, error) {
+	if raw := []byte(text); json.Valid(raw) {
+		return raw, nil
+	}
+	if first, body, ok := strings.Cut(text, "\n"); ok && strings.HasPrefix(first, "```") {
+		tag := strings.TrimSpace(first[3:])
+		if (tag == "" || strings.EqualFold(tag, "json")) && strings.HasSuffix(body, "\n```") {
+			body = strings.TrimSuffix(body, "\n```")
+			if strings.Contains(body, "\n```") {
+				return nil, workflow.ErrInvalid
+			}
+			if json.Valid([]byte(body)) {
+				return []byte(body), nil
+			}
+			// A fence can also enclose ordinary text. Preserve the full
+			// reply in that case, subject to the single-port checks.
+			text = body
+		}
+	}
+	// Scan once, keeping arrays and quoted braces inside the enclosing
+	// value. Never pick one of several possible JSON publications.
+	var candidate []byte
+	start, depth := 0, 0
+	quoted := false
+	for i := 0; i < len(text); i++ {
+		ch := text[i]
+		if quoted {
+			switch ch {
+			case '\\':
+				i++
+			case '"':
+				quoted = false
+			}
+			continue
+		}
+		switch ch {
+		case '"':
+			quoted = depth > 0
+		case '{', '[':
+			if depth == 0 {
+				start = i
+			}
+			depth++
+		case '}', ']':
+			if depth == 0 {
+				continue
+			}
+			depth--
+			if depth == 0 && text[start] == '{' {
+				raw := []byte(text[start : i+1])
+				if json.Valid(raw) {
+					if candidate != nil {
+						return nil, workflow.ErrInvalid
+					}
+					candidate = raw
+				}
+			}
+		}
+	}
+	return candidate, nil
 }
 
 // Project the host's private reference onto the sole frozen media port.
@@ -171,7 +252,7 @@ func (c *Core) storeWorkflowOutputs(ctx context.Context, s *treeState, call Pare
 			return nil, driver.ModalityUnsupported
 		}
 		if source.file {
-			text, err := c.workflowArtifactFile(s, call.TaskID, source.value, remaining)
+			text, err := c.workflowArtifactFile(ctx, s, call.TaskID, source.value, remaining)
 			if err != nil {
 				return nil, workflow.ErrInvalid
 			}
@@ -236,7 +317,7 @@ func (c *Core) readWorkflowInputs(ctx context.Context, treeID string, inputs []w
 	result := make([]workflowInputText, len(inputs))
 	var budget workflow.PortBudget
 	for i, in := range inputs {
-		if !budget.Add(in.Modality, in.Bytes) {
+		if !budget.AddInput(in.Modality, in.Bytes) {
 			return nil, workflow.ErrInvalid
 		}
 		result[i].Input = in

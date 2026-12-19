@@ -23,11 +23,11 @@ import (
 	"github.com/yyZe0122/starscode/v2/internal/session"
 )
 
-func openWorkspaceIndexClient(t *testing.T, config string, ephemeral bool) (*Core, *coreclient.Client, *session.TreeLog) {
+func openWorkspaceIndexClient(t *testing.T, config string, ephemeral bool) (*Core, *coreclient.Client, *session.SQLiteStore) {
 	t.Helper()
 	var c *Core
 	var conn net.Conn
-	var store *session.TreeLog
+	var store *session.SQLiteStore
 	if ephemeral {
 		var err error
 		c, conn, err = StartEphemeral(t.Context(), config)
@@ -35,7 +35,7 @@ func openWorkspaceIndexClient(t *testing.T, config string, ephemeral bool) (*Cor
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { _ = c.Close() })
-		store = c.log.(*session.TreeLog)
+		store = c.log.(*session.SQLiteStore)
 	} else {
 		listener := newTestListener()
 		c = startTestCore(t, config, listener, nil, memoryFactory)
@@ -45,7 +45,7 @@ func openWorkspaceIndexClient(t *testing.T, config string, ephemeral bool) (*Cor
 		conn = peer
 	}
 	client, err := coreclient.Open(t.Context(), conn, coreclient.Handshake{
-		MinMinor: 7, MaxMinor: 7, Capabilities: []string{"tree", localipc.WorkspaceIndex, localipc.ListRoots, localipc.TaskCancel},
+		Capabilities: []string{localipc.GroupCore},
 	}, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -54,7 +54,7 @@ func openWorkspaceIndexClient(t *testing.T, config string, ephemeral bool) (*Cor
 	return c, client, store
 }
 
-func appendIndexInput(t *testing.T, store *session.TreeLog, dir, id, text string) session.TreeEvent {
+func appendIndexInput(t *testing.T, store *session.SQLiteStore, dir, id, text string) session.TreeEvent {
 	t.Helper()
 	start := rootViewRecordedStart(t, dir, id)
 	body, err := session.NewTreeInput(id, start.RunID, id, 1, text)
@@ -66,7 +66,7 @@ func appendIndexInput(t *testing.T, store *session.TreeLog, dir, id, text string
 	if err != nil {
 		t.Fatal(err)
 	}
-	event, err := store.AppendEvent(session.WithTreeInput(t.Context(), body), id, 0, runStarted, raw)
+	event, err := appendFixtureEvent(store, session.WithTreeInput(t.Context(), body), id, 0, runStarted, raw)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -134,7 +134,7 @@ func TestWorkspaceIndexClientPages(t *testing.T) {
 				id := fmt.Sprintf("%08x%024x", i, 0)
 				title := fmt.Sprintf("第 %d 项", i)
 				row := appendIndexInput(t, store, dir, id, title)
-				sessions = append(sessions, localipc.SessionSummary{TreeID: id, Title: title, UpdatedAt: row.At, HeadSeq: 1})
+				sessions = append(sessions, localipc.SessionSummary{TreeID: id, TreeKind: localipc.TreeKindAgent, Title: title, UpdatedAt: row.At, HeadSeq: 1})
 				if i == 51 {
 					workspaces = append(workspaces, localipc.WorkspaceSummary{
 						WorkspaceKey: workspaceKey(root.WorkspaceID), Workspace: root.Workspace, UpdatedAt: row.At, TreeCount: 51,
@@ -146,6 +146,18 @@ func TestWorkspaceIndexClientPages(t *testing.T) {
 				workspaces = append(workspaces, localipc.WorkspaceSummary{
 					WorkspaceKey: workspaceKey(other.WorkspaceID), Workspace: other.Workspace, UpdatedAt: row.At, TreeCount: 1,
 				})
+			}
+			for i := range workspaces {
+				if !ephemeral {
+					workspaces[i].WorkspaceProject = mainProject(workspaces[i].Workspace, workspaces[i].WorkspaceKey)
+				}
+			}
+			for i := range sessions {
+				sessions[i].Agent = "native"
+				sessions[i].State = "unresolved"
+				if !ephemeral {
+					sessions[i].WorkspaceProject = mainProject(root.Workspace, workspaceKey(root.WorkspaceID))
+				}
 			}
 			slices.SortFunc(workspaces, func(a, b localipc.WorkspaceSummary) int { return cmp.Compare(a.WorkspaceKey, b.WorkspaceKey) })
 			if !ephemeral {
@@ -215,17 +227,17 @@ func TestWorkspaceIndexClientPartial(t *testing.T) {
 	ctx, dir := t.Context(), t.TempDir()
 	p := localipc.ListSessionsParams{Workspace: dir, Limit: 1}
 	bad := latestRootStart(t, dir)
-	bad.WorkspaceID = ""
-	appendSelectionTestRow(t, store, session.NewID(), 0, runStarted, bad)
+	bad.Selection.Driver = "unknown-driver"
+	appendSelectionTestRow(t, store, strings.Repeat("0", 32), 0, runStarted, bad)
 	_, err := client.ListWorkspaces(ctx, localipc.ListWorkspacesParams{})
 	requireIndexError(t, err, "storage_error")
 	_, err = client.ListSessions(ctx, p)
 	requireIndexError(t, err, "storage_error")
-
-	appendSelectionTestRow(t, store, session.NewID(), 0, runStarted, latestRootStart(t, t.TempDir()))
-	empty, err := client.ListSessions(ctx, p)
-	if err != nil || empty.Sessions == nil || len(empty.Sessions) != 0 || !empty.Partial || empty.Truncated {
-		t.Fatalf("healthy root only in another workspace: %+v, %v", empty, err)
+	other := t.TempDir()
+	appendSelectionTestRow(t, store, session.NewID(), 0, runStarted, latestRootStart(t, other))
+	healthy, err := client.ListSessions(ctx, localipc.ListSessionsParams{Workspace: other})
+	if err != nil || len(healthy.Sessions) != 1 || healthy.Partial {
+		t.Fatalf("foreign damage crossed the workspace index: %+v, %v", healthy, err)
 	}
 	for range 2 {
 		appendSelectionTestRow(t, store, session.NewID(), 0, runStarted, latestRootStart(t, dir))
@@ -236,8 +248,8 @@ func TestWorkspaceIndexClientPartial(t *testing.T) {
 	}
 	p.AfterID = first.NextAfterID
 	last, err := client.ListSessions(ctx, p)
-	if err != nil || len(last.Sessions) != 1 || !last.Partial || last.Truncated || last.Sessions[0].TreeID <= p.AfterID {
-		t.Fatalf("partial last page: %+v, %v", last, err)
+	if err != nil || len(last.Sessions) != 1 || last.Partial || last.Truncated || last.Sessions[0].TreeID <= p.AfterID {
+		t.Fatalf("page after corrupt row: %+v, %v", last, err)
 	}
 	w, err := client.ListWorkspaces(ctx, localipc.ListWorkspacesParams{Limit: 1})
 	if err != nil || len(w.Workspaces) != 1 || !w.Partial || !w.Truncated {
@@ -381,7 +393,7 @@ func (l waitingIndexInput) ReadTreeInput(ctx context.Context, _ session.TreeInpu
 func TestWorkspaceIndexTitleCancellation(t *testing.T) {
 	for _, action := range []string{"caller", "shutdown"} {
 		t.Run(action, func(t *testing.T) {
-			dir, store := t.TempDir(), session.NewMemoryTreeLog()
+			dir, store := t.TempDir(), memorySQLite(t)
 			appendIndexInput(t, store, dir, session.NewID(), "waiting")
 			log := waitingIndexInput{treeLog: store, entered: make(chan struct{})}
 			c := startTestCore(t, t.TempDir(), newTestListener(), log, nil)

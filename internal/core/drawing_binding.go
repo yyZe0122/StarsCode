@@ -40,22 +40,19 @@ func (b sessionBinding) checkDrawing(selected driver.Selection, root bool) error
 		}
 		return nil
 	}
-	if !root || b.Identity == "" || !drawingDriver(selected.Driver) ||
+	rule := publishedV2DriverRules[selected.Driver]
+	if !root || b.Identity == "" || !rule.drawing ||
 		d.Active && d.target(selected.Model) == "" ||
-		d.Self && (d.Dedicated.Model != "" || selected.Driver != driver.NativeID) ||
-		(d.Active && selected.Driver != driver.NativeID) != b.HostTools.GenerateImageRegistered {
+		d.Self && (d.Dedicated.Model != "" || rule.official) ||
+		(d.Active && rule.official) != b.HostTools.GenerateImageRegistered {
 		return driver.BindingMismatch
 	}
-	if t := d.Dedicated; t.Model != "" && (t.CatalogKey == "" ||
-		t.Model == selected.Model && (selected.Driver != driver.NativeID || t.Identity != b.Identity || t.AuthFields != b.AuthFields) ||
+	if t := d.Dedicated; t.Model != "" && t.Unavailable == "" && (t.CatalogKey == "" ||
+		t.Model == selected.Model && (rule.official || t.Identity != b.Identity || t.AuthFields != b.AuthFields) ||
 		t.Model == b.Compact.Model && t != b.Compact) {
 		return driver.BindingMismatch
 	}
 	return nil
-}
-
-func drawingDriver(id string) bool {
-	return id == driver.NativeID || id == providerconfig.CodexDriver || id == providerconfig.ClaudeDriver
 }
 
 func (c *Core) drawingModel(snapshot *providerconfig.Snapshot, ref string) (*providerconfig.Resolved, error) {
@@ -78,7 +75,9 @@ func (c *Core) drawingModel(snapshot *providerconfig.Snapshot, ref string) (*pro
 
 func (c *Core) bindDrawing(choice *rootChoice, base rootCandidate, negotiated, handoff bool) error {
 	snapshot, selected := choice.snapshot, choice.binding.selection
-	if base.star != nil || !drawingDriver(selected.Driver) {
+	// A resume retains its frozen ceiling even if the live adapter no longer
+	// offers drawing. A registered official tool still requires an active grant.
+	if base.star != nil || !choice.adapter.drawing && selected.BackendRef == "" {
 		return nil
 	}
 	d := base.prior.Drawing
@@ -94,31 +93,21 @@ func (c *Core) bindDrawing(choice *rootChoice, base rootCandidate, negotiated, h
 	if base.prior.Identity == "" || handoff {
 		d = drawingBinding{Allowed: true}
 		if ref := snapshot.Roles[providerconfig.RoleImage]; ref != "" {
-			target, err := prepareNative(nil, snapshot, driver.Selection{Driver: driver.NativeID, Model: ref})
-			if err == providerconfig.ErrInstanceDisabled {
-				return err
+			d.Dedicated = auxiliaryBinding(snapshot, ref)
+			if d.Dedicated.CatalogKey == "" && d.Dedicated.Unavailable == "" {
+				d.Dedicated = compactBinding{Model: ref, Unavailable: "model_unavailable"}
 			}
-			if err != nil {
-				// A missing key on a new segment disables drawing, including
-				// self-generation. Ordinary text does not require this key.
-				return nil
-			}
-			connection := target.evidence()
-			d.Dedicated = compactBinding{Model: ref, CatalogKey: snapshot.ModelCatalogKey(ref),
-				Identity: connection.Identity, AuthFields: connection.AuthFields}
 		}
 	}
 	if d.Dedicated.Model == "" && (base.prior.Identity == "" || handoff || base.selection.Model != selected.Model) {
 		_, err := c.drawingModel(snapshot, selected.Model)
-		d.Self = selected.Driver == driver.NativeID && err == nil
+		d.Self = choice.adapter.kind == nativeDriver && err == nil
 	}
 	d.Active = false
-	if ref := d.target(selected.Model); negotiated && ref != "" {
-		_, err := c.drawingModel(snapshot, ref)
-		if err == providerconfig.ErrInstanceDisabled {
-			return err
-		}
-		d.Active = err == nil
+	// Registration is frozen. A dedicated recipient is checked before the
+	// tool runs, so a removed key cannot prevent a text-only resume.
+	if choice.adapter.drawing && negotiated {
+		d.Active = d.Dedicated.Model != "" || d.Self
 	}
 	if choice.adapter.kind == officialDriver {
 		if selected.BackendRef != "" {

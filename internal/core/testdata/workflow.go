@@ -18,7 +18,7 @@ type Supervisor struct {
 func (s *Supervisor) Advance(text string) error {
 	if s.Action != "" {
 		var body map[string]string
-		if json.Unmarshal([]byte(text), &body) != nil || body["error"] != "" || len(body["result"]) > 10000 {
+		if json.Unmarshal([]byte(text), &body) != nil || body["error"] != "" || len(body["result"]) > 24<<10 {
 			return fmt.Errorf("invalid %s response: %s", s.Action, text)
 		}
 		text = body["result"]

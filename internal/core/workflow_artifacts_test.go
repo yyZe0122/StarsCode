@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
+	"github.com/yyZe0122/starscode/v2/internal/localipc/endpoint"
 	"github.com/yyZe0122/starscode/v2/internal/session"
 	"github.com/yyZe0122/starscode/v2/internal/workflow"
 )
@@ -36,16 +37,19 @@ func artifactFixture(t *testing.T, persistent bool) (*Core, *treeState, ParentRe
 	g.Profiles = []workflow.ExecutionProfile{g.Profile("gate"), g.Profile("star")}
 	s := emptyTree(id)
 	projectProfileRow(t, s, runStarted, start, true)
-	c := &Core{configDir: t.TempDir(), log: session.NewMemoryTreeLog(), ephemeral: !persistent}
+	c := &Core{configDir: t.TempDir(), log: memorySQLite(t), ephemeral: !persistent}
 	if persistent {
 		c.configDir = filepath.Join(s.workspace, "private-host")
+		if err := os.Mkdir(c.configDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
 		c.log = worktreeFixtureLog(t, c.configDir)
 	}
 	ctx, err := start.Input.appendContext(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := c.log.AppendEvent(ctx, id, 0, runStarted, claudeRow(t, runStarted, start).Payload); err != nil {
+	if _, err := appendFixtureEvent(c.log, ctx, id, 0, runStarted, claudeRow(t, runStarted, start).Payload); err != nil {
 		t.Fatal(err)
 	}
 	s.nodes[child.TaskID] = taskNode{parent: id}
@@ -93,7 +97,10 @@ func TestWorkflowArtifactPublication(t *testing.T) {
 	if err != nil || len(texts) != 1 || texts[0].Text != strings.Repeat("x", workflow.MaxPublicationBytes-3) {
 		t.Fatalf("wrong seed: %v", err)
 	}
-	if got, err := c.readWorkflowInputs(ctx, child.TreeID, []workflow.Input{inputs[0], inputs[0]}); got != nil || !errors.Is(err, workflow.ErrInvalid) {
+	if got, err := c.readWorkflowInputs(ctx, child.TreeID, []workflow.Input{inputs[0], inputs[0]}); err != nil || len(got) != 2 || got[1] != texts[0] {
+		t.Fatalf("rejected aggregate input within 256 KiB: %v", err)
+	}
+	if got, err := c.readWorkflowInputs(ctx, child.TreeID, []workflow.Input{inputs[0], inputs[0], inputs[0]}); got != nil || !errors.Is(err, workflow.ErrInvalid) {
 		t.Fatal("accepted oversized injection")
 	}
 	const original = "原文\n🌟"
@@ -142,8 +149,39 @@ func TestWorkflowArtifactPublication(t *testing.T) {
 			t.Fatalf("lost structured review: %v", err)
 		}
 	}
+	// A reviewer with exactly one text port must still decide explicitly.
+	for i, n := range s.workflow.Graph.Nodes {
+		if n.NodeID == "gate" {
+			s.workflow.Graph.Nodes[i].Outputs = []workflow.Port{{PortID: "doc", TypeID: "draft", Modality: "text"}}
+		}
+	}
+	if _, _, err := c.publishWorkflowResult(ctx, s, reviewer, "approved"); !errors.Is(err, workflow.ErrInvalid) {
+		t.Fatal("inferred a review from plain text")
+	}
 	if files, err := os.ReadDir(c.configDir); err != nil || len(files) != 0 {
 		t.Fatal("ephemeral publication touched disk")
+	}
+}
+
+func TestWorkflowArtifactReplyForms(t *testing.T) {
+	const content = "实际结果\n} \"{quoted}\" \\"
+	encoded, _ := json.Marshal(content)
+	reply := `{"outputs":[` + artifactDoc + `"text":` + string(encoded) + `}]}`
+	for name, final := range map[string]string{
+		"fenced":           "```json\r\n" + reply + "\r\n```",
+		"bare fence":       "```\n" + reply + "\n```",
+		"surrounding text": "Completed. " + reply + "\nDone.",
+		"plain":            "  " + content + "\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			c, s, child := artifactFixture(t, false)
+			artifactAdmitWriter(t, c, s, child)
+			out, review, err := c.publishWorkflowResult(t.Context(), s, child, final)
+			if err != nil || review != "" || len(out) != 1 || out[0].PortID != "doc" ||
+				out[0].SHA256 != fmt.Sprintf("%x", sha256.Sum256([]byte(content))) {
+				t.Fatalf("lost text or inferred a review: %+v %q %v", out, review, err)
+			}
+		})
 	}
 }
 
@@ -169,7 +207,9 @@ func TestWorkflowArtifactRejectsInvalidReplies(t *testing.T) {
 	}
 	valid := `{"outputs":[` + artifactDoc + `"text":"PRIVATE"}]}`
 	for _, raw := range []string{
-		valid + valid, "approved " + valid, `{"outputs":null}`, `{"review":"approved"}`, `{"outputs":[]}`,
+		" \n", "\xff", strings.Repeat("x", workflow.MaxPublicationBytes+1), "[" + valid + "]",
+		"```json\n" + valid + valid + "\n```", "prefix " + `{"nested":` + valid + "}",
+		valid + valid, "prefix " + valid + valid, `{"outputs":null}`, `{"review":"approved"}`, `{"outputs":[]}`,
 		strings.Replace(valid, "outputs", "Outputs", 1), strings.Replace(valid, "draft", "other", 1),
 		strings.Replace(valid, "PRIVATE", `\ud800`, 1), strings.Replace(valid, "PRIVATE", "\xff", 1),
 		strings.Replace(valid, `"text":"PRIVATE"`, `"text":"PRIVATE","path":"sub/text"`, 1),
@@ -212,4 +252,73 @@ func TestWorkflowArtifactRetainedWorkspace(t *testing.T) {
 	if _, _, err := c.publishWorkflowResult(t.Context(), s, child, final); err == nil {
 		t.Fatal("accepted changed worktree identity")
 	}
+}
+
+func TestWorkflowArtifactRootWorktree(t *testing.T) {
+	ctx := t.Context()
+	c, s, child := artifactFixture(t, true)
+	ep, err := endpoint.Resolve(c.configDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.endpoint, c.configDir = ep, ep.ConfigDir()
+	c.cutoff = &shutdownCutoff{core: c, done: make(chan struct{})}
+	c.worktreeTests.systemDirectories = worktreeTestDirectories
+	m := createRootWorktree(t, c, rootWorktreeRequest(t, c))
+	s.workspace, s.workspaceID = m.Directory, m.DirectoryID
+	const article = "planet output"
+	writeWorktreeFixture(t, filepath.Join(m.Directory, "sub", "article"), article)
+	seed := json.RawMessage(`[` + artifactDoc + `"path":"file"},{"port_id":"meta","type_id":"draft","modality":"text","text":"meta"}]`)
+	r := s.workflow
+	out, err := c.publishWorkflowSeed(ctx, s, r.Root, seed)
+	if err != nil || len(out) != 2 {
+		t.Fatalf("star file seed: %+v, %v", out, err)
+	}
+	r, err = r.Seed(2, r.Root, out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, err := r.NextAttempt("write")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.workflow, err = r.Admit(child.Seq, r.Root, child.TaskID, a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reply := func(path string) string {
+		return `{"outputs":[` + artifactDoc + `"path":` + fmt.Sprintf("%q", path) + `}]}`
+	}
+	out, _, err = c.publishWorkflowResult(ctx, s, child, reply("sub/article"))
+	if err != nil || len(out) != 1 || out[0].SHA256 != fmt.Sprintf("%x", sha256.Sum256([]byte(article))) {
+		t.Fatalf("planet file result: %+v, %v", out, err)
+	}
+	deny := func(name string) {
+		t.Helper()
+		if _, _, err := c.publishWorkflowResult(ctx, s, child, reply(name)); !errors.Is(err, workflow.ErrInvalid) {
+			t.Fatalf("accepted unauthorized artifact %s: %v", name, err)
+		}
+	}
+	config := filepath.Dir(filepath.Dir(filepath.Dir(filepath.Dir(m.Directory))))
+	writeWorktreeFixture(t, filepath.Join(config, "env"), "secret")
+	writeWorktreeFixture(t, filepath.Join(config, "agent.json"), "secret")
+	linkDirectory(t, config, filepath.Join(m.Directory, "outside"))
+	for _, name := range []string{"../../../../env", ".git", "outside/agent.json", filepath.Join(config, "env")} {
+		deny(name)
+	}
+	for _, dir := range []string{config, filepath.Join(config, "platform", "v2", "trees"), filepath.Join(filepath.Dir(m.Directory), "root-"+session.NewID())} {
+		writeWorktreeFixture(t, filepath.Join(dir, "private"), "secret")
+		s.workspace, _, s.workspaceID, err = gitDirectory(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		deny("private")
+	}
+	s.workspace, s.workspaceID = m.Directory, m.ProjectID
+	deny("sub/article")
+	s.workspaceID = m.DirectoryID
+	if err := os.Rename(m.RegistrationDir, m.RegistrationDir+".moved"); err != nil {
+		t.Fatal(err)
+	}
+	deny("sub/article")
 }

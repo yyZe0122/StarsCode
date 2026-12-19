@@ -99,9 +99,13 @@ func TestNativeStarPromptLanguage(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			c := Core{life: t.Context()}
+			drivers, err := newDriverRegistry(builtinDriverAdapters()...)
+			if err != nil {
+				t.Fatal(err)
+			}
+			c := Core{life: t.Context(), drivers: drivers}
 			first := rootChoice{snapshot: snapshot, profile: profileRecord{Role: "Review 审查"}, budget: budgetRecord{Duration: time.Minute}, spec: driver.TurnSpec{
-				WorkflowStar: true, PromptLanguage: lang, Selection: driver.Selection{Model: "test/main", Driver: driver.NativeID},
+				WorkflowStar: true, PromptLanguage: lang, Selection: driver.Selection{Role: "Review 审查", Model: "test/main", Driver: driver.NativeID},
 			}}
 			next := first
 			next.spec.Selection.Model = "test/next"

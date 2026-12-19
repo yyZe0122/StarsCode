@@ -288,8 +288,8 @@ func TestClaudeTaskEndConfirmationSharesCancellationCutoff(t *testing.T) {
 			defer unblock()
 			var sequence atomic.Int64
 			var attempts atomic.Int32
-			log := logHook{TreeLog: f.log, append: func(ctx context.Context, id string, head int64, kind string, data json.RawMessage) (session.TreeEvent, error) {
-				row, err := f.log.AppendEvent(ctx, id, head, kind, data)
+			log := logHook{SQLiteStore: f.log, append: func(ctx context.Context, id string, head int64, kind string, data json.RawMessage) (session.TreeEvent, error) {
+				row, err := appendFixtureEvent(f.log, ctx, id, head, kind, data)
 				var out outputRecord
 				if err == nil && kind == driverOutput && json.Unmarshal(data, &out) == nil && out.Event.Type == "task_end" {
 					sequence.Store(row.Seq)
@@ -396,8 +396,8 @@ func TestClaudeMiddleWithdrawalKeepsFirstCleanupCutoff(t *testing.T) {
 		claudeFrame{"prompt": leafInput, "model": "test/vendor/native"})...)
 	f.script(t, append(actions, claudeAction{Wait: "withdraw-middle"}, claudeWithdraw("dispatch"))...)
 	var terminalAppends, confirmations atomic.Int32
-	log := logHook{TreeLog: f.log, append: func(ctx context.Context, id string, head int64, kind string, data json.RawMessage) (session.TreeEvent, error) {
-		row, err := f.log.AppendEvent(ctx, id, head, kind, data)
+	log := logHook{SQLiteStore: f.log, append: func(ctx context.Context, id string, head int64, kind string, data json.RawMessage) (session.TreeEvent, error) {
+		row, err := appendFixtureEvent(f.log, ctx, id, head, kind, data)
 		var out outputRecord
 		if kind == driverOutput && json.Unmarshal(data, &out) == nil && out.Event.Type == "task_end" {
 			terminalAppends.Add(1)

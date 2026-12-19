@@ -89,16 +89,14 @@ type TurnOptions struct {
 	// Candidate is set only for a new node's initial candidate attempts.
 	// Native disables replay for the entire attempt, including after tools.
 	Candidate bool
-	// Pass the remaining ceiling on each Native root attempt. A confirmed
-	// rejection consumed one step. Children use AdmittedNode.Budget. The
-	// host context retains the absolute deadline.
-	CandidateRootBudget *TaskBudget
 	// Attachments contains every ordinary input in user order. Media is the
 	// single-item view, also used for a workflow planet. ReadMedia grants
 	// this invocation access only to admitted references and Native replay.
-	Attachments []providerapi.MediaRef
-	Media       *providerapi.MediaRef
-	ReadMedia   func(context.Context, providerapi.MediaRef) ([]byte, error)
+	Attachments      []providerapi.MediaRef
+	Media            *providerapi.MediaRef
+	ReadMedia        func(context.Context, providerapi.MediaRef) ([]byte, error)
+	SkipHistoryMedia bool
+	CheckCompact     func() error
 	// WriteImage requests one generated image and stages it for this invocation.
 	WriteImage func(context.Context, []byte) (providerapi.MediaRef, error)
 	// GenerateImage is an optional tool for the current ordinary root only.
@@ -114,7 +112,7 @@ type TurnOptions struct {
 	TaskRules      *RuleBundle // Final Native child rules from the host, including an explicit empty bundle.
 	TaskStarted    func(RuleSummary) (RuleReceipt, error)
 	Handoff        *Handoff
-	ResolveImport  ResolveImport // New Native root only, mutually exclusive with Handoff.
+	ResolveImport  ResolveImport // Rejected on shared task callbacks. Only a Native root binding can authorize import.
 	HandoffApplied HandoffReceipt
 	CommitProgress func(ResumePoint) error
 	// Only for a resumed thread, before dispatch. This absolute baseline
@@ -152,28 +150,22 @@ type Driver interface {
 	Resume(ctx context.Context, backendRef string, spec TurnSpec) (Handle, error)
 }
 
+// TurnSpec contains the admitted turn, never a provider's launch or resume state.
 type TurnSpec struct {
-	PromptLanguage       promptlang.Language
-	RegistrationLanguage promptlang.Language // Frozen when an official thread registered its tools.
-
-	Workspace    string
-	Selection    Selection
-	ModelID      string // provider wire ID, independent of Selection.Model
-	CompactModel string // admitted Native summary recipient, as a full model reference
+	PromptLanguage promptlang.Language
+	Workspace      string
+	Selection      Selection
 	// RequireApproval includes any narrower limit inherited from the parent.
 	RequireApproval bool
 	// Effort is the resolved per-call choice. nil inherits the current
 	// preference. A pointer to "" freezes omission of the wire parameter.
-	Effort           *string
-	Rules            RuleBundle
-	PriorUsage       providerapi.Usage // confirmed cumulative baseline of the bound thread
-	ResumeHandoff    *ResumePoint      // Only a handoff to an existing root.
-	PriorToolsSHA256 string            // Frozen Codex registration evidence for ordinary continuation.
-	HostTools                          // frozen registration on this backend reference
-	Child            bool
-	WorkflowPlanet   bool
-	WorkflowStar     bool          // host-selected task schema for the workflow root
-	Directory        TaskDirectory // current invocation only, before official Open or Resume
+	Effort         *string
+	Rules          RuleBundle
+	HostTools      // frozen registration on this backend reference
+	Child          bool
+	WorkflowPlanet bool
+	WorkflowStar   bool          // host-selected task schema for the workflow root
+	Directory      TaskDirectory // current invocation only, before official Open or Resume
 }
 
 func (s TurnSpec) EffectiveEffort(preference string) string {
@@ -222,6 +214,10 @@ type Handle interface {
 	RunTurn(ctx context.Context, input string, opts TurnOptions) (string, error)
 	Close(ctx context.Context) error
 }
+
+// RegistrationReporter returns evidence from the handle that actually
+// opened the thread. A later turn cannot manufacture a missing registration.
+type RegistrationReporter interface{ RegistrationSHA256() string }
 
 // ReclaimReporter reports the scope of process reclamation after Close.
 type ReclaimReporter interface{ ReclaimScope() string }

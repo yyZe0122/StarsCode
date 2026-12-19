@@ -443,6 +443,10 @@ func TestCodexMCPAuthenticationLinkIsRejectedBeforeVersionProbe(t *testing.T) {
 	c, _ := f.core(t, f.log, allowFixturePolicy)
 	run := f.start(t, c, f.params())
 	f.finish(t, run, completed)
+	view, err := c.RootView(localipc.RootViewParams{Workspace: f.work, TreeID: run.TreeID})
+	if err != nil || view.RootView.Selection.PermissionTier != driver.TierFull {
+		t.Fatalf("implicit Codex tier = %q, %v", view.RootView.Selection.PermissionTier, err)
+	}
 	root := filepath.Join(f.config, "platform", "v2", "auth", "codex", "work")
 	marker := filepath.Join(root, "synthetic")
 	if err := os.WriteFile(marker, []byte("never read the synthetic credential"), 0o600); err != nil {
@@ -452,7 +456,7 @@ func TestCodexMCPAuthenticationLinkIsRejectedBeforeVersionProbe(t *testing.T) {
 		t.Fatal(err)
 	}
 	before := len(f.methods(t))
-	_, err := c.StartTurn(f.params())
+	_, err = c.StartTurn(f.params())
 	requireCode(t, err, "config_error")
 	if strings.Contains(err.Error(), ".credentials.json") || !reflect.DeepEqual(providerapi.FailureOf(err), providerapi.NewFailure("runtime_directory_error")) || len(f.methods(t)) != before {
 		t.Fatalf("linked MCP credentials reached the version probe: %v, %v", err, f.methods(t))

@@ -67,25 +67,25 @@ func TestCorePublishesOnlyConfirmedAppend(t *testing.T) {
 			config, dir := t.TempDir(), t.TempDir()
 			writeCoreConfig(t, config, "http://127.0.0.1")
 			synctest.Test(t, func(t *testing.T) {
-				log := session.NewMemoryTreeLog()
+				log := memorySQLite(t)
 				var target string
 				var confirmCalls int
 				terminalError := errors.New("cannot write terminal event")
-				hook := logHook{TreeLog: log}
+				hook := logHook{SQLiteStore: log}
 				hook.append = func(ctx context.Context, id string, seq int64, typ string, raw json.RawMessage) (session.TreeEvent, error) {
 					if id != target || (typ != runStarted && fault != "terminal_failed") {
-						return log.AppendEvent(ctx, id, seq, typ, raw)
+						return appendFixtureEvent(log, ctx, id, seq, typ, raw)
 					}
 					if fault == "terminal_failed" {
 						if typ == runFinished {
 							return session.TreeEvent{}, terminalError
 						}
-						return log.AppendEvent(ctx, id, seq, typ, raw)
+						return appendFixtureEvent(log, ctx, id, seq, typ, raw)
 					}
 					candidate := session.TreeEvent{Seq: seq + 1, At: "2026-01-01T00:00:00Z", Type: typ, Payload: raw}
 					switch fault {
 					case "cas":
-						return log.AppendEvent(ctx, id, seq-1, typ, raw)
+						return appendFixtureEvent(log, ctx, id, seq-1, typ, raw)
 					case "past_head":
 						candidate.Seq++
 					case "other_row":
@@ -98,14 +98,14 @@ func TestCorePublishesOnlyConfirmedAppend(t *testing.T) {
 						if err != nil {
 							return session.TreeEvent{}, err
 						}
-						row, err := log.AppendEvent(ctx, id, seq, typ, other)
+						row, err := appendFixtureEvent(log, ctx, id, seq, typ, other)
 						if err != nil {
 							return session.TreeEvent{}, err
 						}
 						candidate.At = row.At
 					case "matching", "sync_failed":
 						var err error
-						candidate, err = log.AppendEvent(ctx, id, seq, typ, raw)
+						candidate, err = appendFixtureEvent(log, ctx, id, seq, typ, raw)
 						if err != nil {
 							return session.TreeEvent{}, err
 						}
@@ -189,7 +189,7 @@ func TestCorePublishesOnlyConfirmedAppend(t *testing.T) {
 					}
 				}
 				wantConfirm := 1
-				if fault == "cas" || fault == "terminal_failed" {
+				if fault == "cas" || fault == "terminal_failed" || fault == "past_head" {
 					wantConfirm = 0
 				}
 				if confirmCalls != wantConfirm {
@@ -208,19 +208,19 @@ func TestCorePublishesOnlyConfirmedAppend(t *testing.T) {
 	}
 }
 
-func TestReplayRequiresConfirmedDirectorySync(t *testing.T) {
+func TestReplayRequiresReadableSQLHead(t *testing.T) {
 	config, dir := t.TempDir(), t.TempDir()
 	writeCoreConfig(t, config, "http://127.0.0.1")
-	disk, err := session.OpenTreeLog(config)
+	disk, err := diskSQLite(t, config)
 	if err != nil {
 		t.Fatal(err)
 	}
 	synctest.Test(t, func(t *testing.T) {
 		var failSync atomic.Bool
-		syncErr := errors.New("tree directory sync failed")
-		hook := logHook{TreeLog: disk}
+		syncErr := errors.New("tree head read failed")
+		hook := logHook{SQLiteStore: disk}
 		hook.append = func(ctx context.Context, id string, seq int64, typ string, raw json.RawMessage) (session.TreeEvent, error) {
-			event, err := disk.AppendEvent(ctx, id, seq, typ, raw)
+			event, err := appendFixtureEvent(disk, ctx, id, seq, typ, raw)
 			if err == nil && typ == runFinished && failSync.Load() {
 				return event, fmt.Errorf("%w: %w", session.ErrTreeCommitUnknown, syncErr)
 			}
@@ -281,7 +281,7 @@ func TestReplayRequiresConfirmedDirectorySync(t *testing.T) {
 			_, err := core.Status(run)
 			requireCode(t, err, errStorage)
 			if !errors.Is(err, syncErr) {
-				t.Fatalf("replay failure lost the directory sync error: %v", err)
+				t.Fatalf("replay failure lost the head read error: %v", err)
 			}
 			_, err = core.StartTurn(begin)
 			requireCode(t, err, errStorage)
@@ -344,7 +344,7 @@ func TestTreeViewReplayAndSlowSubscriber(t *testing.T) {
 	config, dir := t.TempDir(), t.TempDir()
 	writeCoreConfigTask(t, config, "http://127.0.0.1", true)
 	synctest.Test(t, func(t *testing.T) {
-		log := session.NewMemoryTreeLog()
+		log := memorySQLite(t)
 		l := newTestListener()
 		calls := make(chan driverCall, 2)
 		c := startTestCore(t, config, l, log, func(_ context.Context, _, dir string, _ agent.OpenOptions) (workspaceEngine, error) {
@@ -356,7 +356,7 @@ func TestTreeViewReplayAndSlowSubscriber(t *testing.T) {
 		}
 		run := <-calls
 		p := localipc.RunParams{TreeID: start.TreeID, RunID: start.RunID}
-		slow, healthy := versionedPeer(t, l, 0, "tree"), versionedPeer(t, l, 1, "tree")
+		slow, healthy := versionedPeer(t, l, localipc.GroupCore), versionedPeer(t, l, localipc.GroupCore)
 		for _, peer := range []*localipc.Client{slow, healthy} {
 			if got := subscribeWire(t, peer, "stream", start.TreeID, 2); got != (localipc.SubscribeResult{Mode: "replay", HeadSeq: 2}) {
 				t.Fatalf("initial subscription = %+v", got)
@@ -395,7 +395,7 @@ func TestTreeViewReplayAndSlowSubscriber(t *testing.T) {
 			run.emit(e)
 			checkNext(driverOutput, &e)
 		}
-		for range 65 {
+		for range 97 {
 			e := driver.Event{Type: "info", Text: "next"}
 			run.emit(e)
 			checkNext(driverOutput, &e)
@@ -404,11 +404,25 @@ func TestTreeViewReplayAndSlowSubscriber(t *testing.T) {
 		c.mu.Lock()
 		clients := len(c.conns)
 		c.mu.Unlock()
-		if clients != 1 || run.ctx.Err() != nil {
+		if clients != 2 || run.ctx.Err() != nil {
 			t.Fatalf("slow client was not isolated: clients=%d, run error=%v", clients, run.ctx.Err())
 		}
 		requireStatus(t, c, p, running)
-		snapshotPeer := connectTest(t, l)
+		// At most the batch already inside the blocked Write precedes termination.
+		for {
+			frame, err := slow.Read()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, ok := frame.(localipc.EventsBatch); ok {
+				continue
+			}
+			if e, ok := frame.(localipc.Error); !ok || e.RequestID != "stream" || e.Code != "slow_consumer" {
+				t.Fatalf("slow stream: %#v", frame)
+			}
+			break
+		}
+		snapshotPeer := slow
 		boundary := subscribeWire(t, snapshotPeer, "snapshot", start.TreeID, 0)
 		snapshot, ok := readWire(t, snapshotPeer).(localipc.Snapshot)
 		expectedHead := nextSeq - 1
@@ -461,7 +475,7 @@ func TestRejectedDriverEventStillLeavesRoomForTerminalCommit(t *testing.T) {
 	} {
 		t.Run(label, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				log := session.NewMemoryTreeLog()
+				log := memorySQLite(t)
 				calls := make(chan driverCall, 1)
 				c := startTestCore(t, config, newTestListener(), log, func(_ context.Context, _, dir string, _ agent.OpenOptions) (workspaceEngine, error) {
 					return &testEngine{dir: dir, store: session.NewMemory(), run: controlledRunner(calls)}, nil

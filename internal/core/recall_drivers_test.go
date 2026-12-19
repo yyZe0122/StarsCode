@@ -28,13 +28,14 @@ func TestRecallNativeRegistrationAndPrivateResult(t *testing.T) {
 		writeSelectionReply(w, "visible answer")
 	})
 	f.configure(t, schedulerChat(1, 0, 12, 0))
-	c, l, old := f.open(t, f.log)
+	c, l, _ := f.open(t, f.log)
 	peer := sharedHandoffPeer(t, l)
 	first := handoffStart(t, peer, "native", f.nativeParams(source, nil))
 	handoffFinish(t, c, l, first, completed)
 	next := f.nativeParams("search now", &first.TreeID)
 	next.Model, next.Mode = new("test/vendor/new"), new("plan")
-	handoffWireError(t, callWire(t, old, "downgrade", "start_turn", next), "downgrade", "permission_unsupported")
+	_, err := c.StartTurn(next)
+	requireCode(t, err, "permission_unsupported")
 	run := handoffStart(t, peer, "next", next)
 	handoffFinish(t, c, l, run, completed)
 	requests := f.requestsSeen()
@@ -63,7 +64,10 @@ func TestRecallNativeRegistrationAndPrivateResult(t *testing.T) {
 			t.Fatal("query or excerpt leaked at", row.Seq)
 		}
 	}
-	legacy := handoffStart(t, old, "legacy", f.nativeParams("old registration", nil))
+	legacy, err := c.StartTurn(f.nativeParams("old registration", nil))
+	if err != nil {
+		t.Fatal(err)
+	}
 	handoffFinish(t, c, l, legacy, completed)
 	upgrade := f.nativeParams("no upgrade", &legacy.TreeID)
 	upgrade.Model = new("test/vendor/new")
@@ -76,9 +80,12 @@ func TestRecallNativeRegistrationAndPrivateResult(t *testing.T) {
 func TestRecallCodexDeltaAndWithdrawal(t *testing.T) {
 	f := newHandoffCase(t, nil)
 	f.configure(t, schedulerChat(1, 0, 12, 0))
-	c, l, old := f.open(t, f.log)
+	c, l, _ := f.open(t, f.log)
 	peer := sharedHandoffPeer(t, l)
-	first := handoffStart(t, old, "first", f.nativeParams("first goal", nil))
+	first, err := c.StartTurn(f.nativeParams("first goal", nil))
+	if err != nil {
+		t.Fatal(err)
+	}
 	handoffFinish(t, c, l, first, completed)
 	tree := first.TreeID
 	var refs []string

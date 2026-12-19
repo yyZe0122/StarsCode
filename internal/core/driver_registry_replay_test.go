@@ -81,7 +81,7 @@ func TestRootScansValidateHistoricalReferencesWithoutProjection(t *testing.T) {
 	config, dir := t.TempDir(), t.TempDir()
 	history := v2DriverRules{"fixture": {official: true, validRef: func(ref string) bool { return ref == " valid " }}}
 	for _, ref := range []string{"", "wrong", " valid "} {
-		log := session.NewMemoryTreeLog()
+		log := memorySQLite(t)
 		tree := session.NewID()
 		start := rootViewRecordedStart(t, dir, tree)
 		start.Selection.Driver, start.Selection.BackendRef = "fixture", ref
@@ -177,10 +177,10 @@ func TestV2DriverReplayAndIPCVersionsWithoutExecutors(t *testing.T) {
 			}
 		}
 		latest := localipc.LatestRootParams{Workspace: dir}
-		preCLI := versionedPeer(t, listener, 5, localipc.LatestRoot)
+		preCLI := versionedPeer(t, listener, localipc.GroupProfiles)
 		unsupported("old-latest", preCLI.LatestRoot("old-latest", latest))
-		cli := versionedPeer(t, listener, 6, "tree", localipc.TurnSelection, localipc.TurnRules, localipc.HumanInteractions, localipc.LatestRoot)
-		if cli.Negotiated().Minor != 6 {
+		cli := versionedPeer(t, listener, localipc.GroupCore)
+		if cli.Negotiated().Minor != localipc.ProtocolMinor {
 			t.Fatalf("CLI negotiated %+v", cli.Negotiated())
 		}
 		if got := resultWire[localipc.LatestRootResult](t, callWire(t, cli, "latest", localipc.LatestRoot, latest), "latest"); got.RootID != tree {
@@ -189,13 +189,12 @@ func TestV2DriverReplayAndIPCVersionsWithoutExecutors(t *testing.T) {
 		status := resultWire[localipc.StatusResult](t, callWire(t, cli, "status", "status", run), "status")
 		list := localipc.ListRootsParams{Workspace: dir}
 		history := localipc.RootHistoryParams{TreeID: tree, Workspace: dir, HeadSeq: int64(len(rows)), RunID: target.RunID}
-		preTUI := versionedPeer(t, listener, 6, localipc.RootView, localipc.ListRoots, localipc.RootHistory)
+		preTUI := versionedPeer(t, listener, localipc.GroupProfiles)
 		unsupported("old-view", preTUI.RootView("old-view", root))
 		unsupported("old-list", preTUI.ListRoots("old-list", list))
 		unsupported("old-history", preTUI.RootHistory("old-history", history))
-		tui := versionedPeer(t, listener, 7, "tree", localipc.RootView, localipc.LatestRoot, localipc.ListRoots,
-			localipc.TurnSelection, localipc.HumanInteractions, localipc.TurnHandoff, localipc.RootHistory)
-		if tui.Negotiated().Minor != 7 {
+		tui := versionedPeer(t, listener, localipc.GroupCore)
+		if tui.Negotiated().Minor != localipc.ProtocolMinor {
 			t.Fatalf("TUI negotiated %+v", tui.Negotiated())
 		}
 		listed := resultWire[localipc.ListRootsResult](t, callWire(t, tui, "list", localipc.ListRoots, list), "list")
@@ -255,7 +254,7 @@ func TestV2DriverReplayAndIPCVersionsWithoutExecutors(t *testing.T) {
 		{"parent permission", 3, claudeRow(t, runStarted, badParent), "task permissions"},
 		{"child reference", 8, claudeRow(t, driverOutput, badRef), "incompatible official binding"},
 		{"ACP child", 6, claudeRow(t, taskAdmitted, badChild), "ACP cannot be admitted"},
-		{"ACP handoff without profile", 3, claudeRow(t, runStarted, badHandoff), "ACP handoff requires a verified profile and empty rules"},
+		{"ACP handoff without profile", 3, claudeRow(t, runStarted, badHandoff), "ACP handoff requires a verified profile"},
 		{"terminal usage", 12, claudeRow(t, runFinished, badUsage), "finish usage"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

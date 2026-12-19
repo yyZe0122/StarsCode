@@ -61,7 +61,7 @@ func TestWorkflowPresetGraphLifecycle(t *testing.T) {
 	config := t.TempDir()
 	l := newTestListener()
 	startTestCore(t, config, l, nil, memoryFactory)
-	peer := versionedPeer(t, l, 7, localipc.WorkflowsRead, localipc.WorkflowsManage)
+	peer := versionedPeer(t, l, localipc.GroupWorkflows)
 	save := workflowForCore(t, config, treeProfileTemplate(workflow.Star, "lead"), treeProfileTemplate(workflow.Planet, "work"))
 	save.Workflow.WorkflowPreset = "docs"
 	write := func(id string) string {

@@ -62,15 +62,17 @@ type sharedExposure struct {
 }
 
 type sharedContextState struct {
-	order          []int64
-	sources        map[int64]sharedSource
-	runs           map[string]sharedRun
-	targets        map[sharedTargetKey]driver.Selection
-	known          map[sharedReceipt]bool
-	excluded       map[sharedExclusion]bool
-	exposed        map[sharedExposure]bool
-	recallCount    int
-	pendingRecalls map[int64]recallRecord
+	order             []int64
+	sources           map[int64]sharedSource
+	runs              map[string]sharedRun
+	targets           map[sharedTargetKey]driver.Selection
+	known             map[sharedReceipt]bool
+	excluded          map[sharedExclusion]bool
+	exposed           map[sharedExposure]bool
+	exposedBySource   map[int64][]backendIdentity
+	withdrawnBackends map[backendIdentity]bool
+	recallCount       int
+	pendingRecalls    map[int64]recallRecord
 }
 
 func (h sharedContextState) clone() sharedContextState {
@@ -85,6 +87,11 @@ func (h sharedContextState) clone() sharedContextState {
 	h.known = maps.Clone(h.known)
 	h.excluded = maps.Clone(h.excluded)
 	h.exposed = maps.Clone(h.exposed)
+	h.exposedBySource = maps.Clone(h.exposedBySource)
+	for seq, ids := range h.exposedBySource {
+		h.exposedBySource[seq] = slices.Clone(ids)
+	}
+	h.withdrawnBackends = maps.Clone(h.withdrawnBackends)
 	h.pendingRecalls = maps.Clone(h.pendingRecalls)
 	for seq, row := range h.pendingRecalls {
 		row.Refs = slices.Clone(row.Refs)
@@ -111,6 +118,8 @@ func (s *treeState) startSharedRun() {
 		h.known = make(map[sharedReceipt]bool)
 		h.excluded = make(map[sharedExclusion]bool)
 		h.exposed = make(map[sharedExposure]bool)
+		h.exposedBySource = make(map[int64][]backendIdentity)
+		h.withdrawnBackends = make(map[backendIdentity]bool)
 	}
 	// A Native model change can retain the same private session. Its
 	// previous model is no longer a separate resumable target.
@@ -153,6 +162,17 @@ func (h *sharedContextState) add(src sharedSource) {
 	h.sources[src.seq] = src
 }
 
+// Withdrawal covers every version and part of a source. Keep one entry per
+// backend even when a handoff or recall exposes the same source repeatedly.
+func (h *sharedContextState) expose(seq int64, id backendIdentity) {
+	key := sharedExposure{id, seq}
+	if h.exposed[key] {
+		return
+	}
+	h.exposed[key] = true
+	h.exposedBySource[seq] = append(h.exposedBySource[seq], id)
+}
+
 func (s *treeState) finishSharedRun(row finishRecord) {
 	s.shared.recallCount, s.shared.pendingRecalls = 0, nil
 	run, ok := s.shared.runs[row.RunID]
@@ -163,7 +183,7 @@ func (s *treeState) finishSharedRun(row finishRecord) {
 	run.received = run.received || row.State == completed || reply.Text != ""
 	s.shared.runs[row.RunID] = run
 	if !run.restricted && reply.Text != "" {
-		s.shared.add(sharedSource{seq: s.view.Seq, run: row.RunID, task: s.view.TreeID, admission: run.admission, kind: "reply", reply: reply, prefix: rawSharedOutput.MatchString(reply.Text)})
+		s.shared.add(sharedSource{seq: s.view.Seq, run: row.RunID, task: s.view.TreeID, admission: run.admission, kind: "reply", reply: reply})
 	}
 }
 
@@ -219,6 +239,7 @@ func (h *sharedContextState) resolve(ref string) (sharedSource, int64, bool) {
 }
 
 type contextChange struct {
+	Scope        string       `json:"scope,omitempty"`
 	RunID        string       `json:"run_id"`
 	TaskID       string       `json:"task_id"`
 	AdmissionSeq int64        `json:"admission_seq"`
@@ -228,6 +249,12 @@ type contextChange struct {
 }
 
 func (s *treeState) checkContextChange(seq int64, change contextChange) error {
+	if change.Op == turnRewound {
+		return s.checkRewind(change)
+	}
+	if change.Scope != "" {
+		return errInvalidShared
+	}
 	src, _, ok := s.shared.resolve(change.Ref)
 	if !ok || !s.allowsShared() || s.active != "" || !s.handoffBoundary() ||
 		change.RunID != src.run || change.TaskID != src.task || change.AdmissionSeq != src.admission ||
@@ -248,7 +275,12 @@ func (s *treeState) checkContextChange(seq int64, change contextChange) error {
 }
 
 func (s *treeState) applyContextChange(seq int64, change contextChange) {
-	src, _, _ := s.shared.resolve(change.Ref)
+	if change.Op == turnRewound {
+		s.applyRewind(seq, change)
+		return
+	}
+	h := &s.shared
+	src, _, _ := h.resolve(change.Ref)
 	switch change.Op {
 	case "pin", "unpin":
 		src.pinned = change.Op == "pin"
@@ -260,9 +292,9 @@ func (s *treeState) applyContextChange(seq int64, change contextChange) {
 		src.version, src.confirmed, src.corrected = seq, true, true
 		src.ref, src.prefix, src.reply = *change.Input.Ref, change.Input.SharedPrefix, localipc.RootReply{}
 	case "withdraw":
-		src.withdrawn = true
+		h.withdraw(&src)
 	}
-	s.shared.sources[src.seq] = src
+	h.sources[src.seq] = src
 }
 
 func (s *treeState) sharedTarget(target driver.Selection) (driver.Selection, bool) {
@@ -271,7 +303,7 @@ func (s *treeState) sharedTarget(target driver.Selection) (driver.Selection, boo
 }
 
 func (s *treeState) sharedRestricted() bool {
-	if len(s.shared.excluded) > 0 {
+	if len(s.conversation.hidden) > 0 || len(s.shared.excluded) > 0 {
 		return true
 	}
 	for _, src := range s.shared.sources {
@@ -283,11 +315,41 @@ func (s *treeState) sharedRestricted() bool {
 }
 
 func (s *treeState) sharedWithdrawn(target driver.Selection) bool {
-	id := identityOf(target)
-	for _, src := range s.shared.sources {
-		if src.withdrawn && (s.shared.runs[src.run].owner == id || s.shared.exposed[sharedExposure{id, src.seq}]) {
-			return true
+	return s.shared.withdrawnBackends[identityOf(target)]
+}
+
+func (h *sharedContextState) withdraw(src *sharedSource) {
+	src.withdrawn = true
+	h.withdrawnBackends[h.runs[src.run].owner] = true
+	for _, id := range h.exposedBySource[src.seq] {
+		h.withdrawnBackends[id] = true
+	}
+}
+
+// The public context.changed event contains no references, paths or bodies.
+// Apply the same monotonic withdrawal to the live tree and cold replay.
+func (s *treeState) applyRewind(seq int64, change contextChange) {
+	s.conversation.withdraw(seq, s, change)
+	if change.Scope == "code" {
+		return
+	}
+	h := &s.shared
+	if h.withdrawnBackends == nil {
+		h.withdrawnBackends = make(map[backendIdentity]bool)
+	}
+	for id, run := range h.runs {
+		if s.conversation.hidden[id] == seq {
+			h.withdrawnBackends[run.owner] = true
 		}
 	}
-	return false
+	for key, src := range h.sources {
+		if s.conversation.hidden[src.run] == seq {
+			h.withdraw(&src)
+			h.sources[key] = src
+		}
+	}
+	// The authorized shared sources remain the source for future drafts.
+	// No cached recent reply, media flag or steer may revive a removed turn.
+	s.handoffHistory = handoffHistory{}
+	s.retireRewoundProgress(seq)
 }

@@ -182,7 +182,7 @@ func TestClaudeCodexDrawingWithoutTask(t *testing.T) {
 					claudeAction{Reply: "call"}, claudeResult("completed"))...)
 			}
 			c := f.open(t, f.log)
-			peer, _ := dialClaudePeer(t, c, 7, "tree", localipc.TurnSelection, localipc.HumanInteractions, localipc.MediaOutput)
+			peer, _ := dialClaudePeer(t, c, localipc.GroupCore, localipc.GroupMedia)
 			run := handoffStart(t, peer, "start", params)
 			other := claudePeer(t, c)
 			if name == claude.ID {
@@ -199,7 +199,7 @@ func TestClaudeCodexDrawingWithoutTask(t *testing.T) {
 			finish := finishClaudeCase(t, c, peer, run, completed)
 			rows := readTree(t, f.log, run.TreeID)
 			start := claudeRecord[startRecord](t, rows[0])
-			if start.Binding.HostTools != (driver.HostTools{GenerateImageRegistered: true}) ||
+			if start.Binding.HostTools != (driver.HostTools{GenerateImageRegistered: true, RecallRegistered: true}) ||
 				start.Selection.Permission&driver.Task != 0 || countMethod(eventKinds(rows), taskAdmitted) != 0 ||
 				images.Load() != 1 || finish.Media == nil {
 				t.Fatalf("wrong drawing permission, dispatch or output: %+v / %+v", start.Binding, finish)
@@ -257,7 +257,7 @@ func TestClaudeCodexNoNewToolsOnOlderUUID(t *testing.T) {
 			rows := readTree(t, f.log, first.TreeID)
 			start := claudeRecord[startRecord](t, rows[0])
 			initial := start.Binding.HostTools
-			if initial != (driver.HostTools{TaskRegistered: true, ListModelsRegistered: true}) {
+			if initial != (driver.HostTools{TaskRegistered: true, ListModelsRegistered: true, RecallRegistered: true}) {
 				t.Fatalf("unexpected original tool set: %+v", initial)
 			}
 			if err := hot.Close(); err != nil {
@@ -274,8 +274,7 @@ func TestClaudeCodexNoNewToolsOnOlderUUID(t *testing.T) {
 			rows[0] = claudeRow(t, runStarted, start)
 			log := cloneClaudeTree(t, first.TreeID, rows)
 			cold := f.open(t, log)
-			peer, _ = dialClaudePeer(t, cold, 7, "tree", localipc.TurnSelection, localipc.HumanInteractions, localipc.MediaOutput,
-				localipc.SharedContext, localipc.TurnHandoff, localipc.RootHistory, localipc.TaskHistory)
+			peer, _ = dialClaudePeer(t, cold, localipc.GroupCore, localipc.GroupMedia)
 			params.Input, params.SessionID = "resume", &first.TreeID
 			next := handoffStart(t, peer, "resume", params)
 			finishClaudeCase(t, cold, peer, next, completed)

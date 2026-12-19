@@ -37,7 +37,7 @@ func TestChunkedImagesBatchAndStartupCleanup(t *testing.T) {
 	if _, err := os.Stat(orphan); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("orphan still present: %v", err)
 	}
-	peer := versionedPeer(t, l, 7, localipc.MediaAttachments, localipc.MediaImageChunked)
+	peer := versionedPeer(t, l, localipc.GroupMedia)
 	_, _, id, err := resolveWorkspace(dir)
 	if err != nil {
 		t.Fatal(err)

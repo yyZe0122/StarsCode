@@ -125,7 +125,10 @@ func TestClaudeRootTaskRegistrationFrozen(t *testing.T) {
 			run := handoffStart(t, peer, "open", f.params("first root", nil))
 			requireClaudeReclaimed(t, finishClaudeCase(t, hot, peer, run, completed))
 			start := claudeRecord[startRecord](t, readTree(t, f.log, run.TreeID)[0])
-			claudeLaunchProfile(t, f, 0, "startup", start.Selection.BackendRef, tc.registered)
+			if !start.Binding.HostTools.RecallRegistered || start.Binding.HostTools.TaskRegistered != tc.registered {
+				t.Fatalf("wrong independent recall and task grants: %+v", start.Binding.HostTools)
+			}
+			claudeLaunchProfile(t, f, 0, "startup", start.Selection.BackendRef, true)
 			if err := hot.Close(); err != nil {
 				t.Fatal(err)
 			}
@@ -143,7 +146,7 @@ func TestClaudeRootTaskRegistrationFrozen(t *testing.T) {
 			}
 			next := handoffStart(t, peer, "resume", params)
 			requireClaudeReclaimed(t, finishClaudeCase(t, cold, peer, next, completed))
-			claudeLaunchProfile(t, f, 1, "resume", start.Selection.BackendRef, tc.registered)
+			claudeLaunchProfile(t, f, 1, "resume", start.Selection.BackendRef, true)
 			if len(f.events(t, "session")) != 2 {
 				t.Fatal("root resume started a replacement session")
 			}
@@ -244,8 +247,8 @@ func TestClaudeSingleSlotMixedTreeInteractions(t *testing.T) {
 			f.script(t, append(actions, claudeAction{Reply: "dispatch"}, claudeText(middle), claudeResult("completed"))...)
 			writeCoreRule(t, f.config, "AGENTS.md", "Apply before executing the mixed tree.")
 			marker := filepath.Join(f.work, "fixture-rules-receipt")
-			log := logHook{TreeLog: f.log, append: func(ctx context.Context, id string, seq int64, kind string, data json.RawMessage) (session.TreeEvent, error) {
-				row, err := f.log.AppendEvent(ctx, id, seq, kind, data)
+			log := logHook{SQLiteStore: f.log, append: func(ctx context.Context, id string, seq int64, kind string, data json.RawMessage) (session.TreeEvent, error) {
+				row, err := appendFixtureEvent(f.log, ctx, id, seq, kind, data)
 				if err == nil && kind == rulesApplied {
 					err = os.WriteFile(marker, data, 0o600)
 				}
@@ -799,13 +802,13 @@ func TestClaudeTaskReplySealsOnWriteWithdrawalOrRestoreFailure(t *testing.T) {
 			}
 			f.script(t, actions...)
 			var restores atomic.Int32
-			log := logHook{TreeLog: f.log, append: func(ctx context.Context, id string, head int64, kind string, data json.RawMessage) (session.TreeEvent, error) {
+			log := logHook{SQLiteStore: f.log, append: func(ctx context.Context, id string, head int64, kind string, data json.RawMessage) (session.TreeEvent, error) {
 				var state taskStateRecord
 				if !writing && kind == taskState && json.Unmarshal(data, &state) == nil && state.TaskID == id &&
 					state.State == running && restores.Add(1) == 2 {
 					return session.TreeEvent{}, session.ErrInvalidTreeInput
 				}
-				return f.log.AppendEvent(ctx, id, head, kind, data)
+				return appendFixtureEvent(f.log, ctx, id, head, kind, data)
 			}}
 			c := f.open(t, log)
 			peer := claudePeer(t, c)

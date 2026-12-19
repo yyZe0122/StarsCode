@@ -73,7 +73,7 @@ func TestTreeProfileStrictMetadata(t *testing.T) {
 	p := treeProfileTemplate(agentprofile.Star, "")
 	p.ProfileID = "../star"
 	p.PermissionCeiling = []string{}
-	root.Selection.Mode, root.Selection.Permission = driver.Plan, 0
+	root.Selection.Mode, root.Selection.Permission, root.Selection.PermissionTier = driver.Plan, 0, driver.TierPlan
 	root.Profile, root.Rules = treeProfileRecords(t, p, root.Selection, "", "")
 	p.Kind = agentprofile.Planet
 	child.Profile, _ = treeProfileRecords(t, p, child.Selection, "", "")
@@ -130,7 +130,7 @@ func TestTreeProfileStrictMetadata(t *testing.T) {
 		"scope":            func(r *startRecord) { r.Profile.Ref.Scope = "invalid" },
 		"revision":         func(r *startRecord) { r.Profile.Ref.Revision = strings.Repeat("A", 64) },
 		"kind":             func(r *startRecord) { r.Profile.Kind = agentprofile.Planet },
-		"role":             func(r *startRecord) { r.Profile.Role = "review" },
+		"role":             func(r *startRecord) { r.Selection.Role = "" },
 		"declared mode":    func(r *startRecord) { r.Profile.Mode = driver.Plan },
 		"effective mode":   func(r *startRecord) { r.Selection.Mode = driver.Agent },
 		"permission":       func(r *startRecord) { r.Selection.Permission = driver.Task },
@@ -202,6 +202,7 @@ func TestTreeProfileFrozenRootAndHandoff(t *testing.T) {
 	root := acpJournalStart(t, config, dir, tree, driver.NativeID)
 	root.Selection.Permission = driver.MutatingEffects
 	p := treeProfileTemplate(agentprofile.Star, "")
+	p.PermissionCeiling = []string{"file_write", "shell", "mcp"}
 	root.Profile, root.Rules = treeProfileRecords(t, p, root.Selection, "", "")
 	s := emptyTree(tree)
 	start := func(row startRecord) {
@@ -221,9 +222,11 @@ func TestTreeProfileFrozenRootAndHandoff(t *testing.T) {
 	projectProfileRow(t, plain, runStarted, started, true)
 	projectProfileRow(t, plain, runFinished, finishRecord{RunID: started.RunID, State: failed}, true)
 	projectProfileRow(t, plain, runStarted, root, false)
-	bad = root
-	bad.Selection.Model = "test/vendor/other"
-	projectProfileRow(t, s, runStarted, bad, false)
+	override := root
+	override.Selection.Model = "test/vendor/other"
+	if _, err := s.project(s.view.Seq+1, override, publishedV2DriverRules); err != nil {
+		t.Fatalf("temporary model override: %v", err)
+	}
 	bad = root
 	bad.Selection.Permission = driver.AllEffects
 	projectProfileRow(t, s, runStarted, bad, false)
@@ -274,7 +277,7 @@ func TestTreeProfileParentAndTaskConstraints(t *testing.T) {
 	root, child := treeInputFixture(t, tree, 1)
 	p := treeProfileTemplate(agentprofile.Star, "")
 	p.Role = driver.RoleExplore
-	root.Selection.Role, root.Selection.Mode, root.Selection.Permission = p.Role, driver.Plan, driver.Task
+	root.Selection.Role, root.Selection.Mode, root.Selection.Permission, root.Selection.PermissionTier = p.Role, driver.Plan, driver.Task, driver.TierPlan
 	root.Profile, root.Rules = treeProfileRecords(t, p, root.Selection, "", "")
 	s := emptyTree(tree)
 	projectProfileRow(t, s, runStarted, root, true)
@@ -282,7 +285,7 @@ func TestTreeProfileParentAndTaskConstraints(t *testing.T) {
 	p = treeProfileTemplate(agentprofile.Planet, "")
 	child.Profile, _ = treeProfileRecords(t, p, child.Selection, "", "")
 	projectProfileRow(t, s, taskAdmitted, child, false)
-	child.Selection.Mode, child.Selection.Permission = driver.Plan, 0
+	child.Selection.Mode, child.Selection.Permission, child.Selection.PermissionTier = driver.Plan, 0, driver.TierPlan
 	for name, edit := range map[string]func(*taskAdmissionRecord){
 		"kind":      func(c *taskAdmissionRecord) { c.Profile.Kind = agentprofile.Star },
 		"role":      func(c *taskAdmissionRecord) { c.Profile.Role = driver.RoleWeb },
@@ -384,7 +387,7 @@ func TestTreeProfileCommitReplayAndReceipts(t *testing.T) {
 		t.Fatal("fixture did not isolate provenance from the delivery hash")
 	}
 	log, listener := historyDiskLog(t, config), newTestListener()
-	hot := startTestCore(t, config, listener, handoffSeedLog{log}, noACPBackend(t))
+	hot := startTestCore(t, config, listener, log, noACPBackend(t))
 	tree := hot.tree(treeID)
 	defer hot.releaseTree(tree)
 	tree.state = emptyTree(treeID)
@@ -407,7 +410,7 @@ func TestTreeProfileCommitReplayAndReceipts(t *testing.T) {
 		if tree.state.view.Seq != head || int64(len(rows)) != head {
 			t.Fatal("rejected record advanced the committed head")
 		}
-		bad := session.NewMemoryTreeLog()
+		bad := memorySQLite(t)
 		for _, row := range rows {
 			appendSelectionTestRow(t, bad, treeID, row.Seq-1, row.Type, row.Payload)
 		}
@@ -468,7 +471,7 @@ func TestTreeProfileCommitReplayAndReceipts(t *testing.T) {
 	}
 	commit(runFinished, finishRecord{RunID: root.RunID, State: completed})
 	rows := readTree(t, log, treeID)
-	peer := versionedPeer(t, listener, 6, "tree")
+	peer := versionedPeer(t, listener, localipc.GroupCore)
 	if boundary := subscribeWire(t, peer, "profile", treeID, 0); boundary.HeadSeq != 16 || boundary.Mode != "replay" {
 		t.Fatalf("unexpected subscription boundary: %+v", boundary)
 	}

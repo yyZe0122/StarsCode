@@ -31,7 +31,7 @@ func TestNativeScanDiagnostics(t *testing.T) {
 			const skill = ".starscode/skills/SENSITIVE-skill/"
 			writeCoreRule(t, dir, "AGENTS.md", rule)
 			writeCoreRule(t, work, skill+"SKILL.md", "---\nname: SENSITIVE-name\ndescription: SENSITIVE-description\n---\n"+body)
-			writeCoreRule(t, work, skill+"SENSITIVE-ref.md", "SENSITIVE-linked\u200b")
+			writeCoreRule(t, work, skill+"SENSITIVE-ref.md", "SENSITIVE-linked\u202e")
 
 			var requests atomic.Int32
 			provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

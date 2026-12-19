@@ -22,7 +22,7 @@ func (recallEngine) Run(ctx context.Context, _ string, _ string, opts agent.RunO
 }
 
 func TestNativeRecallRequiresBoundOrdinaryRoot(t *testing.T) {
-	d := NewDriver(recallEngine{})
+	d := NewDriver(recallEngine{}, Binding{})
 	if !d.Describe().ContextRecall {
 		t.Fatal("missing capability")
 	}

@@ -56,12 +56,12 @@ func TestTurnEffortSnapshotAndColdResume(t *testing.T) {
 	}
 	open := func() (*Core, *testListener, *localipc.Client) {
 		l := newTestListener()
-		c := startTestCore(t, config, l, handoffSeedLog{historyDiskLog(t, config)}, openNative)
-		return c, l, versionedPeer(t, l, 7, "tree", localipc.TurnSelection, localipc.TurnEffort, localipc.RootView)
+		c := startTestCore(t, config, l, historyDiskLog(t, config), openNative)
+		return c, l, versionedPeer(t, l, localipc.GroupCore)
 	}
 	configure("medium")
 	c, l, peer := open()
-	if !slices.Contains(peer.Negotiated().Capabilities, localipc.TurnEffort) {
+	if !slices.Contains(peer.Negotiated().Capabilities, localipc.GroupCore) {
 		t.Fatal("Core did not offer turn_effort")
 	}
 	for i, p := range []localipc.StartTurnParams{
@@ -91,11 +91,11 @@ func TestTurnEffortSnapshotAndColdResume(t *testing.T) {
 	if view.Effort != "high" || view.EffortLocked == nil || *view.EffortLocked {
 		t.Fatal("wrong ordinary effort or lock")
 	}
-	noEffort := versionedPeer(t, l, 7, "tree", localipc.RootView)
-	if v := rootViewWire(t, noEffort, p); v.Effort != "" || v.EffortLocked != nil {
-		t.Fatal("unnegotiated root effort")
+	reconnected := versionedPeer(t, l, localipc.GroupCore)
+	if v := rootViewWire(t, reconnected, p); v.Effort != view.Effort || v.EffortLocked == nil || *v.EffortLocked {
+		t.Fatal("reconnected core lost effort or lock")
 	}
-	resume := handoffStart(t, noEffort, "resume-default", localipc.StartTurnParams{Workspace: dir, SessionID: &low.TreeID, Input: "medium"})
+	resume := handoffStart(t, reconnected, "resume-default", localipc.StartTurnParams{Workspace: dir, SessionID: &low.TreeID, Input: "medium"})
 	handoffFinish(t, c, l, resume, completed)
 	if got := rootViewWire(t, peer, localipc.RootViewParams{Workspace: dir, TreeID: low.TreeID}); got.Effort != "medium" {
 		t.Fatal("explicit value leaked to the next turn")
@@ -118,9 +118,8 @@ func TestTurnEffortSnapshotAndColdResume(t *testing.T) {
 func TestTurnEffortCatalogGatesAndRemoval(t *testing.T) {
 	dir, l := configHome(t), newTestListener()
 	c := startTestCore(t, dir, l, nil, memoryFactory)
-	caps := []string{localipc.ConfigManage, localipc.ConfigCatalog, localipc.OfficialLocalAuth}
-	plain := versionedPeer(t, l, 7, caps...)
-	peer := versionedPeer(t, l, 7, append(caps, localipc.TurnEffort)...)
+	plain := versionedPeer(t, l, localipc.GroupCore)
+	peer := versionedPeer(t, l, localipc.GroupProfiles)
 	fields := providerconfig.Fields{"driver": "codex", "executable": "codex", "model_ids": []string{"vendor/m", "other"},
 		"supported_efforts": map[string][]string{"vendor/m": {"high", "low"}, "other": {"minimal"}}}
 	init := localipc.ConfigInitParams{ExpectedRevision: currentView(t, c).SavedRevision, Main: "work/vendor/m",
@@ -152,7 +151,7 @@ func TestTurnEffortCatalogGatesAndRemoval(t *testing.T) {
 		}
 	}
 	check(peer, []string{"high", "low"})
-	check(plain, nil)
+	check(versionedPeer(t, l, localipc.GroupProfiles), []string{"high", "low"})
 	apply := func(id string, fields providerconfig.Fields) {
 		p := localipc.ConfigApplyParams{ExpectedRevision: currentView(t, c).SavedRevision, Ops: []providerconfig.Operation{{Op: "put_provider", ProviderID: "work", Fields: fields}}}
 		resultWire[localipc.ConfigWriteResult](t, callWire(t, peer, id, localipc.ConfigApply, p), id)
@@ -178,7 +177,7 @@ func TestTurnEffortHandoffDigestAndDelivery(t *testing.T) {
         "mcp":{"enabled":true},"chat":%s}`, f.url, f.program, schedulerChat(1, 2, 12, 0)))
 	c, l, _ := f.open(t, f.log)
 	open := func() *localipc.Client {
-		return versionedPeer(t, l, 7, "tree", localipc.RootView, localipc.TurnHandoff, localipc.TurnSelection, localipc.TurnEffort)
+		return versionedPeer(t, l, localipc.GroupCore)
 	}
 	peer := open()
 	source := handoffStart(t, peer, "source", f.nativeParams("source", nil))

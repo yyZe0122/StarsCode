@@ -22,7 +22,7 @@ func openProfileClient(t *testing.T, config string) (*Core, *coreclient.Client) 
 	server, peer := net.Pipe()
 	l.incoming <- server
 	client, err := coreclient.Open(t.Context(), peer, coreclient.Handshake{
-		MinMinor: 7, MaxMinor: 7, Capabilities: []string{localipc.AgentProfilesRead, localipc.AgentProfilesManage},
+		Capabilities: []string{localipc.GroupProfiles},
 	}, nil)
 	if err != nil {
 		t.Fatal(err)

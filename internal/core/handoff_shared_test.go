@@ -26,7 +26,7 @@ func contextQuestion(input string) *localipc.HandoffContext {
 
 func sharedHandoffPeer(t *testing.T, l *testListener, more ...string) *localipc.Client {
 	t.Helper()
-	return versionedPeer(t, l, 7, append([]string{"tree", localipc.SharedContext, localipc.TurnHandoff, localipc.TurnSelection, localipc.RootHistory, localipc.TaskHistory, localipc.HumanInteractions}, more...)...)
+	return versionedPeer(t, l, append([]string{localipc.GroupCore}, more...)...)
 }
 
 func sharedConfirmation(p localipc.PrepareHandoffParams, v localipc.PrepareHandoffResult, input string) localipc.StartTurnParams {
@@ -60,10 +60,27 @@ func sharedPreviewQuery(p localipc.PrepareHandoffParams, v localipc.PrepareHando
 		Target: &localipc.SharedContextTarget{Driver: v.Target.Driver, Model: v.Target.Model, Action: v.Plan.Action, Mode: v.Target.RequestedMode}}
 }
 
-func TestSharedContextPlanToCodexAgent(t *testing.T) {
+func TestSharedContextPreviewsPlanToCodexAgent(t *testing.T) {
 	f, c, l, peer := newSharedHandoff(t)
 	seed := f.nativeParams("plan first", nil)
-	seed.Mode = new("plan")
+	seed.PermissionTier = new("plan")
+	first := handoffStart(t, peer, "native", seed)
+	handoffFinish(t, c, l, first, completed)
+	to := f.switchParams(first.TreeID, codex.ID, "work/vendor/model", nil)
+	to.Mode, to.Context = new("agent"), contextQuestion("implement")
+	preview := handoffPrepare(t, peer, to)
+	if preview.Source.Selection.PermissionTier != driver.TierPlan || preview.Target.PermissionTier != driver.TierFull {
+		t.Fatalf("handoff tiers: %+v", preview)
+	}
+	if len(f.trace(t)) != 0 {
+		t.Fatal("preview reached Codex before confirmation")
+	}
+}
+
+func TestSharedContextWorkToCodexAgent(t *testing.T) {
+	f, c, l, peer := newSharedHandoff(t)
+	seed := f.nativeParams("plan first", nil)
+	seed.PermissionTier = new("work")
 	first := handoffStart(t, peer, "native", seed)
 	handoffFinish(t, c, l, first, completed)
 	to := f.switchParams(first.TreeID, codex.ID, "work/vendor/model", nil)
@@ -71,7 +88,7 @@ func TestSharedContextPlanToCodexAgent(t *testing.T) {
 	v := sharedPreview(t, peer, to, "open", "")
 	q := sharedPreviewQuery(to, v)
 	page := resultWire[localipc.ReadSharedContextResult](t, callWire(t, peer, "read", localipc.ReadSharedContext, q), "read").SharedContext
-	if v.Source.Selection.RequestedMode != "plan" || q.Target.Mode != "agent" || len(page.Items) != 2 ||
+	if v.Source.Selection.PermissionTier != driver.TierWork || q.Target.Mode != "agent" || len(page.Items) != 2 ||
 		!slices.Contains(v.Plan.Sent, page.Items[0].Ref) || page.Items[0].State != "eligible" || len(f.trace(t)) != 0 {
 		t.Fatalf("query did not follow the preview: %+v, %+v", v, page)
 	}
@@ -86,7 +103,7 @@ func TestSharedContextPlanToCodexAgent(t *testing.T) {
 func TestSharedContextNativePlanAcrossHandoffActions(t *testing.T) {
 	f := newHandoffCase(t, nil)
 	// Record tool settlements without executing any tools, then reopen on the fixture driver.
-	seed, _, calls := startTaskTreeCore(t, f.config, handoffSeedLog{f.log}, session.NewMemory())
+	seed, _, calls := startTaskTreeCore(t, f.config, f.log, session.NewMemory())
 	first := sharedTestRun(t, seed, calls, f.work, "", "goal", func(call driverCall) {
 		emit := func(kind string) {
 			call.emit(driver.Event{Type: "tool_end", Tool: kind, ToolEvidence: &driver.ToolEvidence{Kind: kind, State: completed}})
@@ -271,7 +288,7 @@ func TestSharedHandoffDeltasAcrossRestart(t *testing.T) {
 	if got := f.methods(t); countMethod(got, "thread/start") != 1 || countMethod(got, "thread/resume") != 2 || countMethod(got, "thread/turns/list") != 4 {
 		t.Fatalf("resume methods %v", got)
 	}
-	assertHandoffJSONL(t, f, tree)
+	assertHandoffEvents(t, f, tree)
 }
 
 // Leave a Codex root, then return with a distinct question.
@@ -508,7 +525,7 @@ func TestSharedHandoffBodyLimitsAndPrivateInput(t *testing.T) {
 			}
 		}
 	}
-	assertHandoffJSONL(t, f, first.TreeID)
+	assertHandoffEvents(t, f, first.TreeID)
 	narrow := f.switchParams(first.TreeID, driver.NativeID, "test/vendor/narrow", nil)
 	narrow.Context = contextQuestion("request")
 	handoffWireError(t, callWire(t, peer, "overflow", localipc.PrepareHandoff, narrow), "overflow", string(driver.HandoffContextOverflow))
@@ -523,7 +540,7 @@ func TestSharedHandoffDrawingPermission(t *testing.T) {
 		"art":{"protocol":"openai-responses","options":{"baseURL":%q},"models":{"paint":{"imageOutput":true}}},
 		"work":{"driver":"codex","executable":%q}},"mcp":{"enabled":true},"chat":%s}`, f.url, f.url, f.program, schedulerChat(1, 2, 12, 0)))
 	c, l, _ := f.open(t, f.log)
-	granted, denied := sharedHandoffPeer(t, l, localipc.MediaOutput), sharedHandoffPeer(t, l)
+	granted, denied := sharedHandoffPeer(t, l, localipc.GroupMedia), sharedHandoffPeer(t, l)
 	to, v := leaveSharedCodex(t, f, c, l, granted)
 	query := sharedPreviewQuery(to, v)
 	resultWire[localipc.ReadSharedContextResult](t, callWire(t, granted, "read", localipc.ReadSharedContext, query), "read")
@@ -566,6 +583,12 @@ func TestSharedHandoffDrawingPermission(t *testing.T) {
 }
 
 func TestSharedHandoffVideoPermission(t *testing.T) {
+	for _, withMedia := range []bool{false, true} {
+		t.Run(fmt.Sprintf("media=%t", withMedia), func(t *testing.T) { testSharedHandoffVideoPermission(t, withMedia) })
+	}
+}
+
+func testSharedHandoffVideoPermission(t *testing.T, withMedia bool) {
 	f := newHandoffCase(t, nil)
 	f.setup.UniqueThreads = true
 	f.setBehavior(t, "")
@@ -573,10 +596,14 @@ func TestSharedHandoffVideoPermission(t *testing.T) {
 	encoded := base64.StdEncoding.EncodeToString(coreVideoMP4())
 	video := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		raw, err := io.ReadAll(r.Body)
-		if err != nil || bytes.Count(raw, []byte(encoded)) != 1 {
-			t.Error("missing or repeated original video", err)
+		n := calls.Add(1)
+		want := 1
+		if !withMedia && n > 1 {
+			want = 0
 		}
-		calls.Add(1)
+		if err != nil || bytes.Count(raw, []byte(encoded)) != want {
+			t.Errorf("video count on request %d, want %d, err %v", n, want, err)
+		}
 		fmt.Fprint(w, `data: {"candidates":[{"content":{"parts":[{"text":"ok"}]},"finishReason":"STOP"}]}`+"\n\n")
 	}))
 	defer video.Close()
@@ -584,8 +611,8 @@ func TestSharedHandoffVideoPermission(t *testing.T) {
 		"g":{"protocol":"gemini-generate-content","options":{"baseURL":%q},"models":{"video":{"videoInput":true}}},
 		"work":{"driver":"codex","executable":%q}},"mcp":{"enabled":true},"chat":%s}`, video.URL, f.program, schedulerChat(1, 2, 12, 0)))
 	c, l, _ := f.open(t, f.log)
-	granted := sharedHandoffPeer(t, l, localipc.MediaAttachments, localipc.MediaVideoInput)
-	denied := sharedHandoffPeer(t, l, localipc.MediaAttachments)
+	granted := sharedHandoffPeer(t, l, localipc.GroupMedia)
+	denied := sharedHandoffPeer(t, l)
 	up := uploadCoreVideo(t, granted, f.work)
 	seed := f.nativeParams("watch", nil)
 	seed.Attachments = &[1]localipc.MediaAttachment{{MediaID: up.MediaID}}
@@ -605,15 +632,21 @@ func TestSharedHandoffVideoPermission(t *testing.T) {
 	if !strings.HasPrefix(old.Body, "Original video not transferred.\n") {
 		t.Fatal("resume used the previous window's language", old.Body)
 	}
-	start := sharedConfirmation(back, old, "watch again")
-	handoffWireError(t, callWire(t, denied, "preview", localipc.PrepareHandoff, back), "preview", "unsupported_command")
-	handoffWireError(t, callWire(t, denied, "submit", "start_turn", start), "submit", "unsupported_command")
-	if calls.Load() != 1 {
-		t.Fatal("preview or rejected submission invoked Gemini")
+	peer := granted
+	if !withMedia {
+		peer = denied
+		old = sharedPreview(t, peer, back, "resume", "")
+		if strings.Contains(old.Body, encoded) || strings.Contains(old.Body, up.MediaID) {
+			t.Fatal("text preview exposed video")
+		}
 	}
-	handoffFinish(t, c, l, handoffStart(t, granted, "resume", start), completed)
+	start := sharedConfirmation(back, old, "watch again")
+	if calls.Load() != 1 {
+		t.Fatal("preview invoked Gemini")
+	}
+	handoffFinish(t, c, l, handoffStart(t, peer, "resume", start), completed)
 	if calls.Load() != 2 {
-		t.Fatal("expected one resume with the old authorized video")
+		t.Fatal("expected exactly one resume")
 	}
 }
 

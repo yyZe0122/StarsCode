@@ -47,7 +47,7 @@ func TestHandoffCodexDeliveryAndCommitFailures(t *testing.T) {
 			}
 			var armed atomic.Bool
 			var confirmations atomic.Int32
-			hook := logHook{TreeLog: f.log, append: func(ctx context.Context, id string, seq int64, typ string, p json.RawMessage) (session.TreeEvent, error) {
+			hook := logHook{SQLiteStore: f.log, append: func(ctx context.Context, id string, seq int64, typ string, p json.RawMessage) (session.TreeEvent, error) {
 				if armed.Load() && typ == tc.faultAt {
 					switch tc.fault {
 					case "refuse":
@@ -58,14 +58,14 @@ func TestHandoffCodexDeliveryAndCommitFailures(t *testing.T) {
 					case "missing":
 						return session.TreeEvent{Seq: seq + 1, Type: typ, Payload: p}, session.ErrTreeCommitUnknown
 					case "confirm":
-						row, err := f.log.AppendEvent(ctx, id, seq, typ, p)
+						row, err := appendFixtureEvent(f.log, ctx, id, seq, typ, p)
 						if err == nil {
 							err = session.ErrTreeCommitUnknown
 						}
 						return row, err
 					}
 				}
-				return f.log.AppendEvent(ctx, id, seq, typ, p)
+				return appendFixtureEvent(f.log, ctx, id, seq, typ, p)
 			}, confirm: func(ctx context.Context, id string, row session.TreeEvent) (session.TreeEvent, error) {
 				if armed.Load() && row.Type == tc.faultAt {
 					confirmations.Add(1)
@@ -142,7 +142,7 @@ func TestHandoffCodexDeliveryAndCommitFailures(t *testing.T) {
 					}
 				}
 			}
-			assertHandoffJSONL(t, f, source.TreeID)
+			assertHandoffEvents(t, f, source.TreeID)
 			if !tc.applied && tc.fault != "missing" {
 				resume := handoffStart(t, peer, "source-resume", f.nativeParams("continue source", &source.TreeID))
 				handoffFinish(t, c, l, resume, completed)
@@ -249,7 +249,7 @@ func TestHandoffNativeWindowFailureDoesNotCallProvider(t *testing.T) {
 			t.Fatalf("missing narrow window detail in %s", row.Payload)
 		}
 	}
-	assertHandoffJSONL(t, f, source.TreeID)
+	assertHandoffEvents(t, f, source.TreeID)
 }
 
 func assertHandoffBinding(t *testing.T, got *localipc.TurnHandoffRecord, source localipc.HandoffSelection, applied bool) {

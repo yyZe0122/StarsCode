@@ -17,7 +17,6 @@ import (
 	"github.com/yyZe0122/starscode/v2/internal/diagnostics"
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
 	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
-	"github.com/yyZe0122/starscode/v2/internal/session"
 )
 
 func requireWorkspaceDiagnostics(t *testing.T, c *Core, wantLoads, wantOpens []diagnostics.Result) {
@@ -75,7 +74,7 @@ func TestWorkspaceDiagnosticsRetryAndReuse(t *testing.T) {
 		var calls atomic.Int32
 		release := make(chan struct{})
 		factoryErr := errors.New("SENSITIVE-factory-error")
-		c := startTestCore(t, config, newTestListener(), session.NewMemoryTreeLog(), func(ctx context.Context, config, dir string, opts agent.OpenOptions) (workspaceEngine, error) {
+		c := startTestCore(t, config, newTestListener(), memorySQLite(t), func(ctx context.Context, config, dir string, opts agent.OpenOptions) (workspaceEngine, error) {
 			if calls.Add(1) == 1 {
 				<-release
 				return nil, factoryErr
@@ -142,7 +141,7 @@ func TestWorkspaceDiagnosticsDiscardedEngine(t *testing.T) {
 			config, dir := configHome(t), t.TempDir()
 			writeCoreConfig(t, config, "https://example.invalid")
 			var c *Core
-			c = startTestCore(t, config, newTestListener(), session.NewMemoryTreeLog(), func(ctx context.Context, config, path string, opts agent.OpenOptions) (workspaceEngine, error) {
+			c = startTestCore(t, config, newTestListener(), memorySQLite(t), func(ctx context.Context, config, path string, opts agent.OpenOptions) (workspaceEngine, error) {
 				if tc.code == errClosing {
 					go c.Close()
 					<-ctx.Done()

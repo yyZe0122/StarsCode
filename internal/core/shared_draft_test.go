@@ -15,7 +15,7 @@ import (
 func TestSharedContextDeliveryExclusionsAndWithdrawals(t *testing.T) {
 	dir, config := t.TempDir(), configHome(t)
 	writeTaskTreeConfig(t, config, "http://127.0.0.1", taskTreeChat(1, 8, 0))
-	c, _, calls := startTaskTreeCore(t, config, session.NewMemoryTreeLog(), session.NewMemory())
+	c, _, calls := startTaskTreeCore(t, config, memorySQLite(t), session.NewMemory())
 	run := sharedTestRun(t, c, calls, dir, "", "root request", func(call driverCall) {
 		call.emit(driver.Event{Type: "delta", Text: "original reply"})
 	})
@@ -115,10 +115,60 @@ func TestSharedContextDeliveryExclusionsAndWithdrawals(t *testing.T) {
 	taskFailure(t, err, driver.InvalidHandoff)
 }
 
+func TestSharedWithdrawalExposurePaths(t *testing.T) {
+	owner := driver.Selection{Driver: driver.NativeID, Provider: "test", Model: "test/native", BackendRef: "root"}
+	target := func(ref string) driver.Selection {
+		return driver.Selection{Driver: "codex", Provider: "work", Model: "work/" + ref, BackendRef: ref}
+	}
+	s := emptyTree(owner.BackendRef)
+	s.inputVersion, s.active, s.selection = inputVersion, "first", owner
+	s.startSharedRun()
+	s.shared.add(sharedSource{seq: 1, run: s.active, kind: "reply", reply: localipc.RootReply{Text: strings.Repeat("a", sharedPartBytes+1)}})
+	s.active = "next"
+	parts := []string{"1:1:1", "1:1:2"}
+	for range 2 {
+		s.applySharedDelivery(target("sent"), &sharedDelivery{Sent: parts})
+	}
+	s.applySharedDelivery(target("edited"), &sharedDelivery{Edited: true, Skipped: parts})
+	s.applySharedDelivery(target("basic"), nil)
+	s.applySharedDelivery(target("import"), &sharedDelivery{Import: &importPlan{Refs: parts[:1]}})
+	s.applySharedDelivery(target("skipped"), &sharedDelivery{Skipped: parts})
+	s.selection = target("recall")
+	s.applyRecall(2, recallRecord{Refs: parts[1:]})
+	s.finishSharedRun(finishRecord{RunID: s.active}) // no context.received
+	s.active = ""
+
+	recipients := []string{"sent", "edited", "basic", "import", "recall"}
+	if len(s.shared.exposedBySource[1]) != len(recipients) || len(s.shared.withdrawnBackends) != 0 {
+		t.Fatal("exposure was duplicated or isolated a backend before withdrawal")
+	}
+	s.applyContextChange(3, contextChange{Ref: parts[1], Op: "withdraw"})
+	for _, name := range recipients {
+		id := identityOf(target(name))
+		if !s.shared.exposed[sharedExposure{id, 1}] || !s.sharedWithdrawn(target(name)) {
+			t.Fatalf("lost exposure or withdrawal for %s", name)
+		}
+		for _, part := range parts {
+			if s.shared.known[sharedReceipt{id, part}] != (name == "sent") {
+				t.Fatalf("wrong receipt for %s, part %s", name, part)
+			}
+		}
+	}
+	if !s.sharedWithdrawn(owner) || s.sharedWithdrawn(target("skipped")) {
+		t.Fatal("withdrawal confused ownership with exclusion")
+	}
+	fresh := target("sent")
+	fresh.BackendRef = "new"
+	s.applySharedDelivery(fresh, nil)
+	if s.sharedWithdrawn(fresh) || s.shared.exposed[sharedExposure{identityOf(fresh), 1}] {
+		t.Fatal("a fresh backend inherited a withdrawn exposure")
+	}
+}
+
 func TestSharedContextManifestLimit(t *testing.T) {
 	dir, config := t.TempDir(), configHome(t)
 	writeTaskTreeConfig(t, config, "http://127.0.0.1", taskTreeChat(1, 8, 0))
-	c, _, calls := startTaskTreeCore(t, config, session.NewMemoryTreeLog(), session.NewMemory())
+	c, _, calls := startTaskTreeCore(t, config, memorySQLite(t), session.NewMemory())
 	run := sharedTestRun(t, c, calls, dir, "", "initial goal", func(call driverCall) {
 		for range localipc.MaxSharedContextRefs {
 			call.emit(driver.Event{Type: "tool_end", Tool: "read", ToolEvidence: &driver.ToolEvidence{Kind: "read", State: completed}})
@@ -143,7 +193,7 @@ func TestSharedContextManifestLimit(t *testing.T) {
 func TestSharedContextBudgetGapAndVersion(t *testing.T) {
 	dir, config := t.TempDir(), configHome(t)
 	writeTaskTreeConfig(t, config, "http://127.0.0.1", taskTreeChat(1, 8, 0))
-	c, _, calls := startTaskTreeCore(t, config, session.NewMemoryTreeLog(), session.NewMemory())
+	c, _, calls := startTaskTreeCore(t, config, memorySQLite(t), session.NewMemory())
 	run := sharedTestRun(t, c, calls, dir, "", strings.Repeat("a", 8190)+"🌟 end", nil)
 	tree := c.tree(run.TreeID)
 	defer c.releaseTree(tree)
@@ -180,7 +230,7 @@ func TestSharedContextBudgetGapAndVersion(t *testing.T) {
 func TestSharedContextAppliedSteerAndBusyUpdate(t *testing.T) {
 	dir, config := t.TempDir(), configHome(t)
 	writeTaskTreeConfig(t, config, "http://127.0.0.1", taskTreeChat(1, 8, 0))
-	log := session.NewMemoryTreeLog()
+	log := memorySQLite(t)
 	c, _, calls := startTaskTreeCore(t, config, log, session.NewMemory())
 	var id string
 	for _, steer := range []string{"explicit correction", "Authorization: Bearer blocked"} {

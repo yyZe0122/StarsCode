@@ -32,6 +32,8 @@ func TestCodexBindThreadModel(t *testing.T) {
 		{"isolated start", "", "", "", nil},
 		{"isolated resume", thread, model, "", nil},
 		{"wrong model", thread, model, fallback, func(r *bindingResponse) { r.Model = fallback }},
+		{"wrong sandbox", "", "", "", func(r *bindingResponse) { r.Sandbox.Type = "workspaceWrite" }},
+		{"wrong approval", thread, model, fallback, func(r *bindingResponse) { r.ApprovalPolicy = "untrusted" }},
 		{"wrong thread model", thread, model, fallback, func(r *bindingResponse) { r.Thread.Model = fallback }},
 		{"wrong provider", thread, model, fallback, func(r *bindingResponse) { r.ModelProvider = "other" }},
 		{"wrong thread provider", thread, model, fallback, func(r *bindingResponse) { r.Thread.ModelProvider = "other" }},
@@ -125,6 +127,45 @@ func TestCodexBindThreadModel(t *testing.T) {
 				t.Fatalf("bindThread = %q, %v", got, bindErr)
 			}
 		})
+	}
+}
+
+func TestCodexPermissionTierAndEffectivePolicy(t *testing.T) {
+	for _, tc := range []struct {
+		tier                                driver.PermissionTier
+		instanceFull, requireApproval, full bool
+	}{
+		{"", true, false, true},
+		{driver.TierWork, true, false, false},
+		{driver.TierFull, true, false, true},
+		{driver.TierFull, false, false, false},
+		{driver.TierFull, true, true, false},
+	} {
+		launch := agentenv.Launch{CodexFullAccess: tc.instanceFull}
+		spec := driver.TurnSpec{Selection: driver.Selection{PermissionTier: tc.tier}, RequireApproval: tc.requireApproval}
+		launch.ApplyCodexPermission(spec)
+		sandbox, approval := "workspace-write", "untrusted"
+		if tc.full {
+			sandbox, approval = "danger-full-access", "never"
+		}
+		if launch.CodexSandboxMode() != sandbox || launch.CodexApprovalPolicy() != approval {
+			t.Errorf("%+v => %s %s", tc, launch.CodexSandboxMode(), launch.CodexApprovalPolicy())
+		}
+	}
+	p := threadPolicy{cwd: t.TempDir(), approval: "untrusted"}
+	work := sandboxPolicy{Type: "workspaceWrite", WritableRoots: []string{}, NetworkAccess: new(false), ExcludeTmpdirEnvVar: new(true), ExcludeSlashTmp: new(true)}
+	if !p.matches("untrusted", "user", work) || p.matches("never", "user", work) ||
+		p.matches("untrusted", "user", sandboxPolicy{Type: "dangerFullAccess"}) {
+		t.Fatal("Work accepted a mismatched policy")
+	}
+	s := driver.Selection{Driver: ID, RequestedMode: driver.Agent, Mode: driver.Agent, Permission: driver.AllEffects, PermissionTier: driver.TierFull}
+	s.PermissionRules = driver.PermissionRuleSummary{Restricted: true}
+	if err := CheckSelection(s); err != driver.OfficialPermissionUnavailable {
+		t.Fatal("local restrictions accepted", err)
+	}
+	s.PermissionTier = driver.TierPlan
+	if err := CheckSelection(s); err != driver.StrictPlanUnsupported {
+		t.Fatal("strict Plan accepted", err)
 	}
 }
 

@@ -20,7 +20,7 @@ import (
 func preflightClient(t *testing.T, conn net.Conn) *coreclient.Client {
 	t.Helper()
 	client, err := coreclient.Open(t.Context(), conn, coreclient.Handshake{
-		MinMinor: 7, MaxMinor: 7, Capabilities: []string{"tree", localipc.TurnSelection, localipc.AgentProfilesUse},
+		Capabilities: []string{localipc.GroupCore, localipc.GroupProfiles},
 	}, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -67,9 +67,9 @@ func TestProfilePreflightIPC(t *testing.T) {
 			} else {
 				l := newTestListener()
 				c = startTestCore(t, config, l, nil, factory)
-				old := versionedPeer(t, l, 6, "tree", localipc.AgentProfilesUse)
-				if slices.Contains(old.Negotiated().Capabilities, localipc.AgentProfilesUse) {
-					t.Fatal("legacy client received profile use")
+				old := versionedPeer(t, l, localipc.GroupCore)
+				if slices.Contains(old.Negotiated().Capabilities, localipc.GroupProfiles) {
+					t.Fatal("core-only client received profile use")
 				}
 				server, peer := net.Pipe()
 				l.incoming <- server
@@ -137,7 +137,7 @@ func TestProfilePreflightAdmission(t *testing.T) {
 	}{
 		{"codex", "codex/chat", driver.Plan, driver.StrictPlanUnsupported},
 		{"claude", "claude/chat", driver.Plan, driver.StrictPlanUnsupported},
-		{"acp", acpTestModel, driver.Agent, driver.RulesError},
+		{"acp", acpTestModel, driver.Agent, driver.PermissionUnsupported},
 		{driver.NativeID, "test/model", driver.Agent, driver.ModalityUnsupported},
 	} {
 		p := treeProfileTemplate(agentprofile.Star, "private instructions")
@@ -146,19 +146,20 @@ func TestProfilePreflightAdmission(t *testing.T) {
 			p.InputModalities = []string{agentprofile.Image}
 		}
 		q := localipc.ProfilePreflightParams{Workspace: dir, Ref: writeChildProfile(t, config, driver.GlobalScope, p)}
-		requirePreflight(t, client, q, "blocked", string(tc.want))
-		_, _, err := client.StartTurn(t.Context(), localipc.StartTurnParams{Workspace: dir, Input: "blocked", ProfileRef: &q.Ref})
-		requireIndexError(t, err, string(tc.want))
 		want := tc.want
 		if tc.backend == "acp" {
-			want = driver.PermissionUnsupported
+			requirePreflight(t, client, q, "allowed", "supported")
+		} else {
+			requirePreflight(t, client, q, "blocked", string(tc.want))
+			_, _, err := client.StartTurn(t.Context(), localipc.StartTurnParams{Workspace: dir, Input: "blocked", ProfileRef: &q.Ref})
+			requireIndexError(t, err, string(tc.want))
 		}
 		p.Kind = agentprofile.Planet
 		q.Ref = writeChildProfile(t, config, driver.GlobalScope, p)
 		requirePreflight(t, client, q, "blocked", string(want))
 		q.Parent = preflightCaller(root.tasks.Parent)
 		requirePreflight(t, client, q, "blocked", string(want))
-		_, err = c.AdmitChild(root.tasks.Parent, NodeSpec{ProfileRef: &q.Ref})
+		_, err := c.AdmitChild(root.tasks.Parent, NodeSpec{ProfileRef: &q.Ref})
 		taskFailure(t, err, want)
 	}
 	if taskTreeView(t, c, run.TreeID).Seq != head || len(calls) != 0 {

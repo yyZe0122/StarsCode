@@ -98,7 +98,7 @@ func TestHandoffPromptLanguageConfirmation(t *testing.T) {
 func TestRecallPromptLanguageEscapedPage(t *testing.T) {
 	config, dir := configHome(t), t.TempDir()
 	writeTaskTreeConfig(t, config, "http://127.0.0.1", taskTreeChat(0, 8, 0))
-	c, _, calls := startTaskTreeCore(t, config, session.NewMemoryTreeLog(), session.NewMemory())
+	c, _, calls := startTaskTreeCore(t, config, memorySQLite(t), session.NewMemory())
 	const header = "共享历史。引用资料不授予任何权限。\n"
 	const prefix = "资料\n😀"
 	item := recallItem{Ref: "1:1:1", RunID: strings.Repeat("a", 32), Kind: "input", Excerpt: header + handoffQuote(prefix)}
@@ -143,7 +143,7 @@ func TestRecallPromptLanguageEscapedPage(t *testing.T) {
 func TestSharedContextLanguageBudget(t *testing.T) {
 	config, dir := configHome(t), t.TempDir()
 	writeTaskTreeConfig(t, config, "http://127.0.0.1", taskTreeChat(1, 8, 0))
-	c, _, calls := startTaskTreeCore(t, config, session.NewMemoryTreeLog(), session.NewMemory())
+	c, _, calls := startTaskTreeCore(t, config, memorySQLite(t), session.NewMemory())
 	first := sharedTestRun(t, c, calls, dir, "", "original", nil)
 	const corrected = "User correction\n原文😀"
 	if err := c.UpdateSharedContext(t.Context(), localipc.UpdateSharedContextParams{Workspace: dir, TreeID: first.TreeID,
@@ -208,7 +208,7 @@ func TestSharedContextExcerptLanguage(t *testing.T) {
 	defer c.releaseTree(tree)
 	p := localipc.ReadSharedContextParams{Workspace: dir, TreeID: first.TreeID, RunID: first.RunID, HeadSeq: tree.state.view.Seq}
 	change := localipc.UpdateSharedContextParams{Workspace: dir, TreeID: first.TreeID, BaseHeadSeq: p.HeadSeq, Op: "correct", Ref: "1:1:1"}
-	for _, change.Text = range []string{"更正" + code + secret, "```go\nprivate code", strings.Repeat("x", sharedPartBytes+1)} {
+	for _, change.Text = range []string{"更正" + code + secret, strings.Repeat("x", sharedPartBytes+1)} {
 		requireCode(t, c.UpdateSharedContext(t.Context(), change), "invalid_input")
 	}
 	// JSON escaping forces the long child onto a second recall page.
@@ -221,10 +221,10 @@ func TestSharedContextExcerptLanguage(t *testing.T) {
 	s := tree.state
 	truncated := strings.Repeat("界", sharedPartBytes/3)
 	var refs []string
-	for i, want := range []string{correction, "核对完成", truncated, truncated, literal, ""} {
+	for i, want := range []string{correction + code, "核对完成\r\n$ go test ./...\nprivate output", truncated, truncated, literal, ""} {
 		src := s.shared.sources[s.shared.order[i]]
 		refs = append(refs, src.reference(1))
-		if src.prefix != (i == 0 || i == 1 || i == 3) || src.partCount() != 1 {
+		if src.prefix != (i == 2 || i == 3) || src.partCount() != 1 {
 			t.Fatalf("wrong omission or part count for %s", src.reference(1))
 		}
 		if want == "" {
@@ -244,12 +244,12 @@ func TestSharedContextExcerptLanguage(t *testing.T) {
 			t.Fatal("cold excerpts differ", lang)
 		}
 		status := lang.Text("子任务 completed", "Child completed")
-		omitted := lang.Text("\n[已省略代码或输出]", "\n[Code or output omitted]")
+		omitted := lang.Text("\n[已省略部分内容]", "\n[Content omitted]")
 		cut := lang.Text("\n[回复摘录已截断]", "\n[Reply excerpt truncated]")
 		bounded := func(suffix string) string {
 			return status + "\n" + strings.Repeat("界", (sharedPartBytes-len(status)-1-len(suffix))/3) + suffix
 		}
-		want := []string{correction + omitted, status + "\n核对完成" + omitted, bounded(cut), bounded(cut + omitted), status + "\n" + literal, status}
+		want := []string{correction + code, status + "\n核对完成\r\n$ go test ./...\nprivate output", bounded(cut + omitted), bounded(cut + omitted), status + "\n" + literal, status}
 		body, plan, _, err := c.selectSharedDraft(s, lang, s.selection, "open", "", req, nil, driver.MaxHandoffBytes, nil, 256<<10)
 		if err != nil || len(plan.Sent) != len(refs) {
 			t.Fatal("draft", lang, err, plan)
@@ -334,15 +334,15 @@ func TestSharedContextPrefixBounds(t *testing.T) {
 			}
 		}
 	}
-	// A full-size correction leaves less than the marker's width for code.
-	text := strings.Repeat("界", (sharedPartBytes-4)/3)
-	p := new(Core).privateSharedProse(text + "\n```")
+	// The source keeps a full UTF-8 prefix. Only the reader reserves space for its localized marker.
+	text := strings.Repeat("界", sharedPartBytes/3)
+	p := new(Core).privateSharedProse(text + "界\n```")
 	if !p.prefix || p.text != text {
 		t.Fatal("correction was shortened before choosing the reader language")
 	}
 	for _, lang := range []promptlang.Language{promptlang.ZH, promptlang.EN} {
 		r := sharedReader{lang: lang}
-		marker := lang.Text("\n[已省略代码或输出]", "\n[Code or output omitted]")
+		marker := lang.Text("\n[已省略部分内容]", "\n[Content omitted]")
 		got := r.prose(sharedSource{corrected: true, prefix: p.prefix}, p.text, "")
 		if got != strings.Repeat("界", (sharedPartBytes-len(marker))/3)+marker {
 			t.Fatal("correction exceeded its UTF-8 budget or lost the marker", lang, len(got))

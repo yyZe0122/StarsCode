@@ -150,7 +150,7 @@ func TestRunUsesSameInputExpansionForSubmissionAndSteering(t *testing.T) {
 		{name: "empty arguments", input: "/empty \t\u3000"},
 		{name: "blank zero placeholder with a same-name broken skill", input: "/blank"},
 		{name: "unknown command", input: "/unknown", wantError: "unknown command /unknown"},
-		{name: "skill body read error", input: "/broken", wantError: "invalid skill: skill \"broken\" body: injectscan: content rejected: control character U+0000"},
+		{name: "skill body read error", input: "/broken", wantError: "invalid skill: skill \"broken\" body: injectscan: content rejected: control character U+0000 at line 1, column 1"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			for _, phase := range []string{"first", "inbox"} {

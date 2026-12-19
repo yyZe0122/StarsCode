@@ -206,6 +206,23 @@ func (b *runBudget) resumeRoot(at time.Time) {
 	b.timer.Reset(time.Until(b.deadline))
 }
 
+// Return the original provider failure when a retry cannot start within
+// both the absolute deadline and the active root and ancestor quotas.
+func (b *runBudget) canWait(ctx context.Context, delay time.Duration) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	now := time.Now()
+	if deadline, ok := ctx.Deadline(); ok && !now.Add(delay).Before(deadline) {
+		return false
+	}
+	for q, _ := ctx.Value(taskBudgetKey{}).(*taskQuota); q != nil; q = q.parent {
+		if q.remainingTime(now) <= delay {
+			return false
+		}
+	}
+	return b.stopCause == nil && b.remainingTime(now) > delay
+}
+
 func (b *runBudget) remaining() driver.BudgetSample {
 	b.mu.Lock()
 	defer b.mu.Unlock()

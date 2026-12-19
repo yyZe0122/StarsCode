@@ -5,7 +5,6 @@ import (
 	"context"
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
-	"github.com/yyZe0122/starscode/v2/internal/driver/codex"
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
 	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
@@ -42,19 +41,14 @@ type usageBaselineRecord struct {
 	Total        strictUsage `json:"total"`
 }
 
-func (s *treeState) validUsageBaseline(row usageBaselineRecord) bool {
+func (s *treeState) validUsageBaseline(row usageBaselineRecord, rule v2DriverRule) bool {
 	call := s.calls[row.TaskID]
 	if row.RunID == "" || row.RunID != s.active || row.AdmissionSeq != call.seq || call.state != running ||
 		!call.started || !call.resumed || call.mainCall != 0 || s.cancelledScope(row.TaskID) ||
-		call.selection.Driver != codex.ID || call.selection.BackendRef != row.BackendRef {
+		call.selection.BackendRef != row.BackendRef {
 		return false
 	}
-	prev, next := s.backendUsage(row.TaskID), providerapi.Usage(row.Total)
-	prev.Reported = 0
-	_, valid := addBackendUsage(providerapi.Usage{}, &next)
-	return valid && next.Reported == 0 && next.Cost == (providerapi.Cost{}) && next != prev &&
-		next.TotalTokens >= prev.TotalTokens && next.InputTokens >= prev.InputTokens && next.OutputTokens >= prev.OutputTokens &&
-		next.CacheReadTokens >= prev.CacheReadTokens && next.CacheWriteTokens >= prev.CacheWriteTokens && next.ReasoningTokens >= prev.ReasoningTokens
+	return rule.validBaseline(s.backendUsage(row.TaskID), providerapi.Usage(row.Total))
 }
 
 func (s *treeState) modelPurpose(id string) string {
@@ -85,13 +79,13 @@ func (s *treeState) validModelCall(row modelCallRecord) bool {
 	}
 	switch row.Purpose {
 	case "compact":
-		return call.selection.Driver == driver.NativeID && (row.ModelRef == binding.Compact.Model || row.ModelRef == call.selection.Model)
+		return call.selection.Driver == driver.NativeID && (row.ModelRef == binding.Compact.Model && binding.Compact.Unavailable == "" || row.ModelRef == call.selection.Model)
 	case "handoff":
 		a := s.handoffs[row.RunID]
 		return root && a.record.Delivery != nil && a.record.Delivery.Import != nil && a.appliedSeq == 0 && a.product == nil && call.handoffCall == 0 && a.record.Delivery.Import.Compact.Model == row.ModelRef
 	case "drawing":
 		if !call.generateImage {
-			return root && call.drawingCall == 0 && binding.Drawing.Active && binding.Drawing.target(call.selection.Model) == row.ModelRef && s.handoffReady() && s.rulesReady(id)
+			return root && call.drawingCall == 0 && binding.Drawing.Active && binding.Drawing.Dedicated.Unavailable == "" && binding.Drawing.target(call.selection.Model) == row.ModelRef && s.handoffReady() && s.rulesReady(id)
 		}
 	}
 	return row.Purpose == s.modelPurpose(id) && row.ModelRef == call.selection.Model && (call.selection.Driver == driver.NativeID || call.mainCall == 0)

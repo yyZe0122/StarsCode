@@ -106,7 +106,7 @@ func TestRunSharesTeardownDeadlineAcrossParentAndChildren(t *testing.T) {
 			done := make(chan error, 1)
 			var tasks, tools int
 			go func() {
-				_, err := engine.Run(ctx, root.ID, "start children", RunOptions{Emit: func(event Event) {
+				_, err := engine.Run(ctx, root.ID, "start children", RunOptions{PermissionTier: "full", Emit: func(event Event) {
 					switch event.Type {
 					case "task_start":
 						tasks++
@@ -221,7 +221,7 @@ func TestTeardownPrioritizesExecutedResultsAndRecoversUnsavedTail(t *testing.T) 
 			}
 			return engine.store.AppendWithLease(ctx, id, token, msg, usage)
 		}
-		_, err = engine.executeTools(ctx, s.ID, token, registry, tools.Env{}, calls, RunOptions{Emit: func(event Event) {
+		_, err = engine.executeTools(ctx, s.ID, token, registry, tools.Env{PermissionTier: "full"}, calls, RunOptions{Emit: func(event Event) {
 			if event.Type == "tool_start" && event.Text == calls[0].Arguments {
 				close(firstStarting)
 				<-ctx.Done()
@@ -616,7 +616,7 @@ func TestShellToolTimeoutDoesNotCancelRunOrNextSubmission(t *testing.T) {
 		}
 		return engine.store.AppendWithLease(ctx, id, token, msg, usage)
 	}
-	if text, err := engine.Run(t.Context(), item.ID, "first", RunOptions{}); text != "continued" || err != nil {
+	if text, err := engine.Run(t.Context(), item.ID, "first", RunOptions{PermissionTier: "full"}); text != "continued" || err != nil {
 		t.Fatalf("first Run = %q, %v", text, err)
 	}
 	if text, err := engine.Run(t.Context(), item.ID, "second", RunOptions{}); text != "new turn" || err != nil {

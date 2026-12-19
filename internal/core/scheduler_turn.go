@@ -8,7 +8,6 @@ import (
 
 	"github.com/yyZe0122/starscode/v2/internal/diagnostics"
 	"github.com/yyZe0122/starscode/v2/internal/driver"
-	"github.com/yyZe0122/starscode/v2/internal/providers"
 	"github.com/yyZe0122/starscode/v2/internal/session"
 	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
@@ -66,26 +65,11 @@ func (c *Core) runScheduledRoot(root *scheduledCall, ready <-chan struct{}, hand
 			if r.progress {
 				opts.CommitProgress = c.progressReceipt(root, handle)
 			}
-			if r.material != nil {
-				resolve := c.importResolver(root, handle.Ref())
-				if root.adapter.kind == nativeDriver {
-					opts.ResolveImport = resolve
-				} else {
-					var product driver.Handoff
-					product, runErr = resolve(root.ctx, nil, nil)
-					opts.Handoff = &product
-				}
-			}
+			var prepared driver.Handle
+			prepared, runErr = c.prepareRootHandle(root, handle, &opts, nil)
 			if runErr == nil && c.canExecute(root) {
 				invoked = true
-				var ctx context.Context = root.ctx
-				if root.adapter.kind == nativeDriver && len(opts.Attachments) != 0 && !opts.Attachments[0].IsVideo() {
-					// Candidate roots already defer their input until a stream event.
-					// Ordinary Native turns must pass the provider's full wire
-					// budget before the new image becomes part of private replay.
-					ctx = providers.WithImageReady(session.WithPendingImage(ctx, handle.Ref()))
-				}
-				_, runErr = handle.RunTurn(ctx, input, opts)
+				_, runErr = prepared.RunTurn(root.ctx, input, opts)
 			}
 		}
 	}
@@ -157,7 +141,13 @@ func (c *Core) runScheduledRoot(root *scheduledCall, ready <-chan struct{}, hand
 		}
 		if state == completed {
 			finish.Media = generated
-			finish.AgyConversationID = conversationID(root, handle)
+			finish.AgyConversationID = conversationID(handle)
+		}
+		if r.checkpoint != nil {
+			// All writers have stopped. Seal under the lease and shutdown
+			// cutoff before run.finished can prompt a user to edit the files.
+			// Snapshot failure affects rewind availability only.
+			_, _ = r.checkpoint.Finish(c.cutoff)
 		}
 		_, finishErr = c.commitCleanup(root, runFinished, finish)
 		if finishErr == errAppendDeadline {
@@ -332,6 +322,14 @@ func (c *Core) optionsWithDirectory(call *scheduledCall, directory *driver.TaskD
 	t.mu.Lock()
 	attempt := len(t.state.calls[ref.TaskID].rejectedTargets)
 	opts.ModelCall = c.recordModelCall(call, attempt)
+	if call.adapter.kind == nativeDriver {
+		target := t.state.nodes[ref.TaskID].binding.Compact
+		if call.parent == nil {
+			selected := t.state.calls[ref.TaskID].selection
+			target = t.state.rootBackends[identityOf(selected)].binding.Compact
+		}
+		opts.CheckCompact = func() error { return c.verifyCompact(r.snapshot, target) }
+	}
 	opts.CommitUsageBaseline = func(backendRef string, total providerapi.Usage) error {
 		t.mu.Lock()
 		defer t.mu.Unlock()
@@ -368,18 +366,11 @@ func (c *Core) optionsWithDirectory(call *scheduledCall, directory *driver.TaskD
 		}
 	}
 	t.mu.Unlock()
-	if c.bindInteractions != nil && call.adapter.id != v2Antigravity {
+	if c.bindInteractions != nil && !call.adapter.noInteractions {
 		c.bindInteractions(call, &opts)
 	}
-	if call.adapter.id == v2ACPDriver {
-		// TaskHooks implements MCPTaskHost. Expose only the registered
-		// operations, never a separate route to admit or look up a child.
-		hooks := driver.TaskHooks{Parent: ref, Cancel: opts.Tasks.Cancel}
-		if tools.TaskRegistered {
-			hooks.Dispatch, hooks.ListModels = opts.Tasks.Dispatch, opts.Tasks.ListModels
-			hooks.Directory, hooks.ToolTimeout = opts.Tasks.Directory, opts.Tasks.ToolTimeout
-		}
-		opts.Tasks = hooks
+	if narrow := call.adapter.taskHooks; narrow != nil {
+		opts.Tasks = narrow(opts.Tasks, tools)
 	}
 	return opts
 }
@@ -445,7 +436,7 @@ func (c *Core) emitAttempt(call *scheduledCall, attempt int, event driver.Event)
 		return
 	}
 	if event.ContextUsage != nil {
-		if ref.TaskID != ref.TreeID || call != call.run.root || event.TaskID != "" || !s.handoffReady() || current.selection != s.selection || current.mainCall == 0 || current.selection.Driver == driver.NativeID {
+		if ref.TaskID != ref.TreeID || call != call.run.root || event.TaskID != "" || !s.handoffReady() || current.selection != s.selection || current.mainCall == 0 || call.adapter.kind == nativeDriver {
 			return
 		}
 		record.ContextBinding = strconv.FormatInt(s.selectionSeq, 10)
@@ -492,8 +483,8 @@ func (c *Core) ruleReceipt(call *scheduledCall, startSeq int64) driver.RuleRecei
 	}
 }
 
-func conversationID(call *scheduledCall, handle driver.Handle) string {
-	if reporter, ok := handle.(interface{ ConversationID() string }); ok && call.adapter.id == v2Antigravity {
+func conversationID(handle driver.Handle) string {
+	if reporter, ok := handle.(interface{ ConversationID() string }); ok {
 		return reporter.ConversationID()
 	}
 	return ""
@@ -502,7 +493,7 @@ func conversationID(call *scheduledCall, handle driver.Handle) string {
 func (c *Core) handoffReceipt(call *scheduledCall, handle driver.Handle) driver.HandoffReceipt {
 	backendRef := handle.Ref()
 	return func(sha256 string) error {
-		conversation := conversationID(call, handle)
+		conversation := conversationID(handle)
 		t, ref := call.run.tree, call.ref
 		t.mu.Lock()
 		defer t.mu.Unlock()
@@ -688,21 +679,24 @@ func (c *Core) runScheduledChild(child childDispatch, work driver.TaskWork, batc
 			out.Err = c.markRunning(call)
 		}
 		var taskRules *driver.RuleBundle
-		if out.Err == nil && call.adapter.kind == nativeDriver && child.profileRef != (driver.ProfileRef{}) && c.canExecute(call) {
-			var rules driver.RuleBundle
-			rules, out.Err = c.resolveProfileRules(call.run.promptLanguage, out.Node.Workspace, out.Node.Selection, nativeDriver, child.profileRef, child.initialPrompt)
-			taskRules = &rules
+		if out.Err == nil && call.adapter.kind == nativeDriver && c.canExecute(call) {
+			taskRules, out.Err = c.nativeTaskRules(child, out.Node)
 		}
 		if out.Err == nil && c.canExecute(call) {
 			out.Executed = true
 			opts := c.turnOptions(call)
 			opts.TaskRules = taskRules
+			var checkpoint *TurnCheckpoint
 			if child.planet != nil {
+				checkpoint = c.beginPlanetCheckpoint(call, out.Node.Workspace, child.planet.attempt)
 				opts.WorkflowPlanet = true
 				if child.planet.media != nil {
 					opts.Media = new(*child.planet.media)
 					opts.ReadMedia = c.mediaReader(call, *opts.Media)
 				}
+			}
+			if call.run.checkpoint != nil && call.adapter.kind == nativeDriver && sameWorktreePath(out.Node.Workspace, call.run.workspace) {
+				call.ctx.Context = call.run.checkpoint.withAttempt(call.ctx.Context, checkpoint)
 			}
 			switch {
 			case child.candidates != nil && call.adapter.kind == nativeDriver:
@@ -716,6 +710,11 @@ func (c *Core) runScheduledChild(child childDispatch, work driver.TaskWork, batc
 				out.Text, out.Err = c.runNativeChild(child, out.Node, work, opts)
 			default:
 				out.Text, handle, out.Err = c.runBoundChild(child, &out.Node, work, opts, &finish)
+			}
+			if checkpoint != nil {
+				// An incomplete slot remains unavailable. Capture failures
+				// must not turn a delivered attempt into a retry.
+				_, _ = checkpoint.Finish(call.cleanup)
 			}
 		}
 	}

@@ -17,8 +17,8 @@ import (
 )
 
 func TestRunRulesMatchCapturedPromptAndReceipt(t *testing.T) {
-	global := strings.Repeat("界", 7_999) + "🙂"
-	project := strings.Repeat("文", 7_999) + "🌟"
+	global := strings.Repeat("界", 15_999) + "🙂"
+	project := strings.Repeat("文", 15_999) + "🌟"
 	for _, test := range []struct {
 		name, global string
 		truncated    bool

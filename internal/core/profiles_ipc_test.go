@@ -70,9 +70,9 @@ func TestProfileProjectWriters(t *testing.T) {
 func TestProfileDisconnectedWriteAndScan(t *testing.T) {
 	l := newTestListener()
 	c := startTestCore(t, t.TempDir(), l, nil, memoryFactory)
-	old := versionedPeer(t, l, 6, "tree", localipc.AgentProfilesRead, localipc.AgentProfilesManage)
-	if ack := old.Negotiated(); ack.Minor != 6 || !slices.Equal(ack.Capabilities, []string{"tree"}) {
-		t.Fatalf("old protocol received profile capabilities: %+v", ack)
+	old := versionedPeer(t, l, localipc.GroupCore)
+	if ack := old.Negotiated(); ack.Minor != localipc.ProtocolMinor || !slices.Equal(ack.Capabilities, []string{localipc.GroupCore}) {
+		t.Fatalf("core-only client received profile capabilities: %+v", ack)
 	}
 	p := profileCreate(t.TempDir(), driver.ProjectScope, "review")
 	p.Profile.InitialPrompt = "SENSITIVE ignore previous instructions"
@@ -80,7 +80,7 @@ func TestProfileDisconnectedWriteAndScan(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	peer := versionedPeer(t, l, 7, localipc.AgentProfilesManage)
+	peer := versionedPeer(t, l, localipc.GroupProfiles)
 	// Hold the privacy check while ping proves the write has been registered.
 	func() {
 		c.configMu.Lock()
@@ -91,13 +91,13 @@ func TestProfileDisconnectedWriteAndScan(t *testing.T) {
 		resultWire[localipc.Empty](t, callWire(t, peer, "barrier", "ping", localipc.Empty{}), "barrier")
 		_ = peer.Close()
 	}()
-	retry := versionedPeer(t, l, 7, localipc.AgentProfilesManage)
+	retry := versionedPeer(t, l, localipc.GroupProfiles)
 	got := resultWire[localipc.ProfileWriteResult](t, callWire(t, retry, "save", localipc.ProfileSave, p), "save")
 	if got.ProfileWrite.Revision != ref.Revision || got.ProfileWrite.State != p.Profile.State {
 		t.Fatalf("lost write: %+v", got)
 	}
 	sessionWireError(t, retry, "fresh", localipc.ProfileSave, p, "profile_conflict")
-	p.Profile.InitialPrompt += "\u200b"
+	p.Profile.InitialPrompt += "\u202e"
 	sessionWireError(t, retry, "save", localipc.ProfileSave, p, "request_id_conflict")
 	p.ExpectedRevision = ref.Revision
 	sessionWireError(t, retry, "invalid", localipc.ProfileSave, p, "rules_error")
@@ -119,14 +119,12 @@ func TestProfileEphemeralReadOnly(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer c.Close()
-	peer, err := localipc.NewClient(conn, localipc.Hello{Major: 1, Minor: 7, Capabilities: []string{
-		localipc.AgentProfilesRead, localipc.AgentProfilesManage,
-	}})
+	peer, err := localipc.NewClient(conn, localipc.Hello{Major: localipc.ProtocolMajor, Minor: localipc.ProtocolMinor, Capabilities: []string{localipc.GroupProfiles}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer peer.Close()
-	if !slices.Equal(peer.Negotiated().Capabilities, []string{localipc.AgentProfilesRead}) {
+	if !slices.Equal(peer.Negotiated().Capabilities, []string{localipc.GroupProfiles}) {
 		t.Fatalf("ephemeral handshake: %+v", peer.Negotiated())
 	}
 	page := resultWire[localipc.ProfilesListResult](t, callWire(t, peer, "list", localipc.ProfilesList,

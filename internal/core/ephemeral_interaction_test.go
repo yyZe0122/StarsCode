@@ -87,7 +87,7 @@ func TestEphemeralNativeInteractionsOptIn(t *testing.T) {
 			}
 			defer c.Close()
 			peer, err := coreclient.Open(ctx, pipe, coreclient.Handshake{
-				MinMinor: 7, MaxMinor: 7, Capabilities: []string{"tree", localipc.TurnSelection, localipc.RootView, localipc.HumanInteractions},
+				Capabilities: []string{localipc.GroupCore},
 			}, nil)
 			if err != nil {
 				t.Fatal(err)
@@ -169,7 +169,7 @@ func TestEphemeralNativeInteractionsOptIn(t *testing.T) {
 				t.Fatalf("asked %d, answered %d, provider received %d, want %d each", requests, answered, len(results), want)
 			}
 			toolStarts, toolEnds := 0, 0
-			for _, event := range readTree(t, c.log.(*session.TreeLog), started.TreeID) {
+			for _, event := range readTree(t, c.log.(*session.SQLiteStore), started.TreeID) {
 				if strings.Contains(string(event.Payload), "private-question-") || strings.Contains(string(event.Payload), "private-answer-") {
 					t.Fatalf("private interaction text in tree event %s at %d", event.Type, event.Seq)
 				}

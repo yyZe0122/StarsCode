@@ -133,10 +133,9 @@ func TestDrawingDedicatedSnapshot(t *testing.T) {
 	}
 	configure("chat/self", "key-3", server.URL+"/different")
 	c = start()
-	_, err = c.StartTurn(next)
-	requireCode(t, err, errConnectionChanged)
-	if chats.Load() != 4 || images.Load() != 2 {
-		t.Fatal("sent after recipient changed")
+	drawingTurn(t, c, next, completed)
+	if chats.Load() != 5 || images.Load() != 2 {
+		t.Fatal("text continuation unexpectedly used drawing connection")
 	}
 }
 
@@ -394,8 +393,8 @@ func TestDrawingNoFallback(t *testing.T) {
 			for _, tool := range req.Tools {
 				drawing = drawing || tool.Name == "generate_image"
 			}
-			if drawing == missingKey {
-				t.Error("tool discovery did not reflect dedicated credential")
+			if !drawing {
+				t.Error("drawing should validate credentials when invoked")
 			}
 			if drawing && (n == 1 || n == 3) {
 				drawingReply(w, fmt.Sprintf("call-%d", n), true)
@@ -423,7 +422,7 @@ func TestDrawingNoFallback(t *testing.T) {
 			t.Fatal("another tree reused the bound attachment")
 		}
 		drawingTurn(t, c, localipc.StartTurnParams{Workspace: dir, SessionID: &first.TreeID, Input: "continue", MediaOutput: true}, completed)
-		if missingKey && chats.Load() != 2 || !missingKey && chats.Load() != 4 || len(c.trees[first.TreeID].state.generatedImages) != 0 {
+		if chats.Load() != 4 || len(c.trees[first.TreeID].state.generatedImages) != 0 {
 			t.Fatal("drawing request sent without dedicated key or attachment rights", missingKey, chats.Load())
 		}
 	}

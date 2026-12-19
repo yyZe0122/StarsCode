@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"strings"
 
+	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/tools"
 	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
@@ -33,6 +34,27 @@ func (w *repeatWindow) repeated(period int) bool {
 	}
 	for i := period; i < length; i++ {
 		if tail[i] != tail[i-period] {
+			return false
+		}
+	}
+	return true
+}
+
+// Polls are bounded by the turn's duration and Native iteration budget.
+// Failed reads and unknown tools still participate in no-progress detection.
+func readOnlyBatch(calls []providerapi.ToolCall, results []tools.Result) bool {
+	for i, call := range calls {
+		if results[i].Failed {
+			return false
+		}
+		switch call.Name {
+		case "read", "grep", "glob", "list_models", "recall_context", "skills_list", "skill_view", "web_search", "web_extract":
+		case "task":
+			action, err := driver.ParseWorkflowAction(json.RawMessage(call.Arguments))
+			if err != nil || action.Action != "state" {
+				return false
+			}
+		default:
 			return false
 		}
 	}

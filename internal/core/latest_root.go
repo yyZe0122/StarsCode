@@ -13,53 +13,55 @@ import (
 // LatestRootID queries committed v2 roots without opening a backend or
 // bringing a tree into Core's live state.
 func (c *Core) LatestRootID(ctx context.Context, params localipc.LatestRootParams) (localipc.LatestRootResult, error) {
-	var result localipc.LatestRootResult
-	err := c.scanWorkspaceRoots(ctx, params.Workspace, func(ctx context.Context, match func(session.TreeEvent) (bool, error)) error {
-		rootID, partial, err := c.log.LatestTreeID(ctx, match)
-		result = localipc.LatestRootResult{RootID: rootID, Partial: partial}
-		return err
-	})
-	if err != nil {
-		return localipc.LatestRootResult{}, err
+	rows, partial, err := c.recentRoots(ctx, params.Workspace, false, 1)
+	result := localipc.LatestRootResult{Partial: partial}
+	if len(rows) != 0 {
+		result.RootID = rows[0].RootID
 	}
-	return result, nil
+	return result, err
 }
 
-func (c *Core) scanWorkspaceRoots(ctx context.Context, workspace string, scan func(context.Context, func(session.TreeEvent) (bool, error)) error) error {
+func (c *Core) recentRoots(ctx context.Context, workspace string, pinned bool, limit int) ([]localipc.RootSummary, bool, error) {
 	if !c.beginActivity() {
-		return errClosing
+		return nil, false, errClosing
 	}
 	defer c.endActivity()
-
 	_, info, id, err := resolveWorkspace(workspace)
 	if err != nil {
-		return commandError(errInvalidWorkspace, err)
+		return nil, false, commandError(errInvalidWorkspace, err)
 	}
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
 	stop := context.AfterFunc(c.life, func() { cancel(errClosing) })
 	defer stop()
-
-	err = scan(ctx, func(event session.TreeEvent) (bool, error) {
-		if event.Type != runStarted {
-			return false, nil
+	var after *session.TreeRow
+	rows := make([]localipc.RootSummary, 0, limit)
+	partial := false
+	for len(rows) < limit {
+		n := max(51, limit-len(rows))
+		page, err := c.log.RecentTrees(ctx, workspaceKey(id), pinned, after, n)
+		if err := c.indexPageError(ctx, err); err != nil {
+			return nil, false, err
 		}
-		record, err := decodeFirstRoot(event, c.history)
-		if err != nil {
-			return false, err
+		for i, row := range page {
+			after = &page[i]
+			index, err := c.readIndex(row)
+			if err != nil || row.WorkspaceID != id {
+				partial = true
+				continue
+			}
+			if len(rows) < limit && workspaceMatches(row.Workspace, info, id) {
+				rows = append(rows, localipc.RootSummary{RootID: row.TreeID, TreeKind: index.kind(), UpdatedAt: row.UpdatedAt})
+			}
 		}
-		return record.WorkspaceID == id && workspaceMatches(record.Workspace, info, id), nil
-	})
-	if c.life.Err() != nil {
-		return errClosing
+		if len(page) < n {
+			break
+		}
 	}
-	if cause := context.Cause(ctx); cause != nil {
-		return cause
+	if partial && len(rows) == 0 {
+		return nil, false, errStorage
 	}
-	if err != nil {
-		return commandError(errStorage, err)
-	}
-	return nil
+	return rows, partial, nil
 }
 
 // Workspace scans inspect only the first start. A present root selection

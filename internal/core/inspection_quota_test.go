@@ -2,12 +2,40 @@ package core
 
 import (
 	"context"
+	"errors"
 	"reflect"
 	"testing"
 
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
 	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
+	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
+
+func TestOfficialQuotaPreservesDriverFailures(t *testing.T) {
+	c := startTestCore(t, configHome(t), newTestListener(), nil, memoryFactory)
+	i := mustBeginInspection(t, c, t.Context(), "work", 0)
+	defer i.end()
+	cause := errors.New("private-marker")
+	for _, product := range []string{"codex", "antigravity"} {
+		for _, code := range []string{"not_authenticated", "permission_denied", "process_exit", "protocol_invalid"} {
+			t.Run(product+"/"+code, func(t *testing.T) {
+				failure := providerapi.OfficialFailure(product, code)
+				if code == "process_exit" {
+					failure.ExitCode = new(int32(17))
+				}
+				driverErr := providerapi.WithFailure(cause, failure)
+				err := i.updateFailure(quotaFailure(driverErr))
+				requireCode(t, err, "command_failed")
+				got := localipc.CommandFailure("command_failed", err)
+				if got == nil || got.Source != product || got.Code != code ||
+					code == "process_exit" && (got.ExitCode == nil || *got.ExitCode != 17) {
+					t.Fatalf("quota failure = %+v, want %s/%s with original exit code", got, product, code)
+				}
+			})
+		}
+	}
+	requireCode(t, i.updateFailure(quotaFailure(cause)), "remote_unavailable")
+}
 
 func TestOfficialQuotaDefaultAndRevocation(t *testing.T) {
 	dir := configHome(t)

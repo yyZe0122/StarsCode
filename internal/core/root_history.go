@@ -25,7 +25,7 @@ func (c *Core) RootHistory(ctx context.Context, p localipc.RootHistoryParams) (l
 	defer c.endActivity()
 
 	enhanced := p.IncludeInput || p.IncludeMedia || p.ProfileModelCandidates || p.Steering
-	_, info, workspaceID, err := resolveWorkspace(p.Workspace)
+	w, err := c.historyWorkspace(p.Workspace)
 	if err != nil {
 		if enhanced {
 			return localipc.RootHistoryResult{}, errInvalidWorkspace
@@ -37,9 +37,7 @@ func (c *Core) RootHistory(ctx context.Context, p localipc.RootHistoryParams) (l
 	stop := context.AfterFunc(c.life, func() { cancel(errClosing) })
 	defer stop()
 
-	result, err := c.readRootHistory(ctx, p, func(path, id string) bool {
-		return workspaceID == id && workspaceMatches(path, info, id)
-	})
+	result, err := c.readRootHistory(ctx, p, w.matches)
 	if c.life.Err() != nil {
 		return localipc.RootHistoryResult{}, errClosing
 	}

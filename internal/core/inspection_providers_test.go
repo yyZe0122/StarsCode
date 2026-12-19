@@ -15,7 +15,6 @@ import (
 
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
 	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
-	"github.com/yyZe0122/starscode/v2/internal/session"
 )
 
 func checkProviderHostReceipt(t *testing.T, value any, source localipc.InspectionSource, id, revision string) {
@@ -56,7 +55,7 @@ func TestProviderHostLocalAndRejectedInputs(t *testing.T) {
 		"header":{"options":{"baseURL":"%[1]s","headers":{"X-Forwarded-Host":"private-host"}}},
 		"local":{"options":{"baseURL":"%[1]s"}}
 	}}`, server.URL))
-	c := startTestCore(t, dir, newTestListener(), session.NewMemoryTreeLog(), memoryFactory)
+	c := startTestCore(t, dir, newTestListener(), memorySQLite(t), memoryFactory)
 	revision := currentView(t, c).SavedRevision
 	for _, tc := range []struct{ id, scope, state, reason string }{
 		{"local", "", "ok", ""},
@@ -137,7 +136,7 @@ func TestProviderHostRemoteEvidence(t *testing.T) {
 			defer server.Close()
 			dir := configHome(t)
 			writeSelectionConfig(t, dir, fmt.Sprintf(`{"model":"test/m","provider":{"test":{"options":{"baseURL":%q,"apiKey":%q}}}}`, server.URL, key))
-			c := startTestCore(t, dir, newTestListener(), session.NewMemoryTreeLog(), memoryFactory)
+			c := startTestCore(t, dir, newTestListener(), memorySQLite(t), memoryFactory)
 			revision := currentView(t, c).SavedRevision
 			probe, err := c.ProviderProbe(t.Context(), localipc.ProviderProbeParams{ProviderID: "test", Scope: "remote"})
 			if err != nil {
@@ -175,7 +174,7 @@ func TestProviderHostRemoteEvidence(t *testing.T) {
 
 func TestProviderHostSavedInstanceIsolation(t *testing.T) {
 	dir := configHome(t)
-	c := startTestCore(t, dir, newTestListener(), session.NewMemoryTreeLog(), memoryFactory)
+	c := startTestCore(t, dir, newTestListener(), memorySQLite(t), memoryFactory)
 	var first, second atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !c.configMu.TryLock() {
@@ -256,7 +255,7 @@ func TestProviderHostOfficial(t *testing.T) {
 		"work":{"driver":"codex","executable":%[1]q},
 		"plain":{"driver":"acp","executable":%[1]q}
 	}}`, program))
-	c := startTestCore(t, dir, newTestListener(), session.NewMemoryTreeLog(), memoryFactory)
+	c := startTestCore(t, dir, newTestListener(), memorySQLite(t), memoryFactory)
 	revision := currentView(t, c).SavedRevision
 	for _, tc := range []struct{ id, scope, state, reason string }{
 		{"work", "remote", "failed", "executable_unsafe"},
@@ -292,7 +291,7 @@ func TestProviderHostCancellation(t *testing.T) {
 	defer server.Close()
 	dir := configHome(t)
 	writeCoreConfig(t, dir, server.URL)
-	c := startTestCore(t, dir, newTestListener(), session.NewMemoryTreeLog(), memoryFactory)
+	c := startTestCore(t, dir, newTestListener(), memorySQLite(t), memoryFactory)
 	_, err := c.ProviderModelsDiscover(ctx, localipc.ProviderModelsDiscoverParams{ProviderID: "test"})
 	if err != localipc.CommandError("cancelled") {
 		t.Fatal("expected a fixed cancellation error")

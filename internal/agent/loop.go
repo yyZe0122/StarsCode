@@ -128,16 +128,27 @@ func (e *Engine) run(ctx context.Context, id, input string, options RunOptions, 
 	}
 	permission := providerconfig.EffectPermissions(e.Config, e.mcp)
 	if selected := options.Selection; selected != nil {
+		if err := e.checkPermissionSelection(*selected); err != nil {
+			return "", err
+		}
+		options.PermissionTier = selected.EffectiveTier()
 		// The tree event is the binding. Apply it only to this leased run.
 		s.Mode, s.Model, s.Kind = session.Mode(selected.Mode), selected.Model, selected.Role
 		permission &= selected.Permission
 	} else if depth, _ := e.Config.TaskLimits(); depth == 0 {
 		permission &^= driver.Task
 	}
-	if s.Kind == driver.RoleExplore {
+	if options.PermissionTier == "" {
+		options.PermissionTier = driver.TierFull
+	}
+	if !options.PermissionTier.Valid() {
+		return "", driver.InvalidSelection
+	}
+	if s.Kind == driver.RoleExplore || options.PermissionTier == driver.TierPlan {
 		s.Mode = session.Plan
 	}
 	if s.Mode == session.Plan {
+		options.PermissionTier = driver.TierPlan
 		permission &^= driver.MutatingEffects
 	}
 	if options.worktree != nil {
@@ -146,6 +157,7 @@ func (e *Engine) run(ctx context.Context, id, input string, options RunOptions, 
 	if s.ParentID != "" && (options.Tasks.Dispatch == nil || options.taskParentID == "") {
 		permission &^= driver.Task
 	}
+	options.permission = permission
 	b, err := e.resolve(s.Model)
 	if err != nil {
 		return "", err
@@ -250,8 +262,10 @@ func (e *Engine) run(ctx context.Context, id, input string, options RunOptions, 
 		}
 	}
 	env := tools.Env{
-		Workspace: s.Workspace, SessionID: id, ReadOnly: s.Mode == session.Plan, Child: s.ParentID != "",
+		Workspace: s.Workspace, SessionID: id, Ephemeral: e.ephemeral, ReadOnly: s.Mode == session.Plan, Child: s.ParentID != "",
 		Permission: &permission, Worktree: options.worktree, ObserveReclaim: e.observeReclaim,
+		PermissionTier: options.PermissionTier, PermissionRules: e.permissionRules, Approve: options.Approve,
+		MCPAllowed: func(server, tool string) bool { return e.mcp.Servers[server].AllowsTool(tool) },
 	}
 	defs := registry.Definitions(env)
 	if options.WriteImage != nil {
@@ -367,7 +381,7 @@ func (e *Engine) run(ctx context.Context, id, input string, options RunOptions, 
 		}
 		if len(next) > 0 {
 			after = next[len(next)-1].ID
-			records = append(records, replayRecords(next, options.WorkflowPlanet, inputID)...)
+			records = append(records, replayRecords(next, options.WorkflowPlanet || options.SkipHistoryMedia, inputID)...)
 		}
 		for len(records) > 0 && records[0].ID <= s.SummaryThrough {
 			records = records[1:]
@@ -469,7 +483,7 @@ func (e *Engine) run(ctx context.Context, id, input string, options RunOptions, 
 				return last, err
 			}
 		}
-		response, partial, streamErr := e.stream(ctx, b, request, options, acceptInput)
+		response, partial, streamErr := e.stream(ctx, b, request, options, acceptInput, budget)
 		acceptInput = nil
 		if streamErr != nil {
 			if !firstHandoff && partial.Content == "" && partial.Thinking == "" && !overflowAttempted &&
@@ -515,6 +529,9 @@ func (e *Engine) run(ctx context.Context, id, input string, options RunOptions, 
 			}
 		case providerapi.CompletionTruncated:
 			terminalErr = fmt.Errorf("model reached its output limit (finish reason %q). Increase maxTokens or send a message to continue", response.FinishReason)
+			if options.WorkflowPlanet {
+				terminalErr = driver.OutputTruncated
+			}
 		default:
 			if response.FinishReason == "" {
 				terminalErr = errors.New("model response did not report a finish reason")
@@ -571,7 +588,7 @@ func (e *Engine) run(ctx context.Context, id, input string, options RunOptions, 
 			return last, err
 		}
 		needsSteering = len(assistant.ToolCalls) == 0
-		if !needsSteering {
+		if !needsSteering && !readOnlyBatch(assistant.ToolCalls, results) {
 			repeats.add(toolBatchSignature(assistant.ToolCalls, results))
 		}
 	}

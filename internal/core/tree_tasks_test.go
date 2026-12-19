@@ -102,10 +102,10 @@ func TestTaskTreeConfigLimitsAndConfigErrors(t *testing.T) {
 		name, chat string
 		want       treeLimits
 	}{
-		{"omitted", "", treeLimits{1, 128}},
-		{"null chat", "null", treeLimits{1, 128}},
-		{"omitted task", `{}`, treeLimits{1, 128}},
-		{"enabled only", `{"task":{"enabled":false}}`, treeLimits{1, 128}},
+		{"omitted", "", treeLimits{2, 128}},
+		{"null chat", "null", treeLimits{2, 128}},
+		{"omitted task", `{}`, treeLimits{2, 128}},
+		{"enabled only", `{"task":{"enabled":false}}`, treeLimits{2, 128}},
 		{"lowest", taskTreeChat(0, 1, 32), treeLimits{0, 1}},
 		{"highest", taskTreeChat(8, 256, 0), treeLimits{8, 256}},
 		{"depth upper", taskTreeChat(9, 256, 32), treeLimits{}},
@@ -124,7 +124,7 @@ func TestTaskTreeConfigLimitsAndConfigErrors(t *testing.T) {
 			config, dir := t.TempDir(), t.TempDir()
 			writeTaskTreeConfig(t, config, "http://127.0.0.1", tc.chat)
 			synctest.Test(t, func(t *testing.T) {
-				log := session.NewMemoryTreeLog()
+				log := memorySQLite(t)
 				c, _, calls := startTaskTreeCore(t, config, log, session.NewMemory())
 				if tc.want == (treeLimits{}) {
 					_, err := c.StartTurn(localipc.StartTurnParams{Workspace: dir, Input: "root"})
@@ -157,11 +157,33 @@ func TestTaskTreeConfigLimitsAndConfigErrors(t *testing.T) {
 	}
 }
 
+func TestPermissionChildCannotEscalateWork(t *testing.T) {
+	config, dir := t.TempDir(), t.TempDir()
+	writeTaskTreeConfig(t, config, "http://127.0.0.1", taskTreeChat(2, 8, 32))
+	c, l, calls := startTaskTreeCore(t, config, memorySQLite(t), session.NewMemory())
+	started, run, finish := startTaskTreeRun(t, c, calls, localipc.StartTurnParams{Workspace: dir, PermissionTier: new("work")})
+	before := taskTreeView(t, c, started.TreeID).Seq
+	req := taskSpec(driver.NativeID, driver.Agent)
+	req.Selection.PermissionTier = driver.TierFull
+	_, err := c.AdmitChild(run.tasks.Parent, req)
+	taskFailure(t, err, driver.PermissionEscalation)
+	if taskTreeView(t, c, started.TreeID).Seq != before {
+		t.Fatal("escalation committed a task")
+	}
+	req.Selection.PermissionTier = ""
+	node, err := c.AdmitChild(run.tasks.Parent, req)
+	if err != nil || node.Selection.PermissionTier != driver.TierWork || node.Selection.PermissionRules != testPermissionRules {
+		t.Fatalf("default child selection = %+v, %v", node.Selection, err)
+	}
+	finish()
+	awaitTurn(t, l, started, completed)
+}
+
 func TestTaskTreeDepthAndPermissionCeilings(t *testing.T) {
 	config, dir := t.TempDir(), t.TempDir()
 	writeTaskTreeConfig(t, config, "http://127.0.0.1", taskTreeChat(3, 16, 32))
 	synctest.Test(t, func(t *testing.T) {
-		log := session.NewMemoryTreeLog()
+		log := memorySQLite(t)
 		c, _, calls := startTaskTreeCore(t, config, log, session.NewMemory())
 		started, run, finish := startTaskTreeRun(t, c, calls, localipc.StartTurnParams{Workspace: dir, Mode: new("plan")})
 		defer finish()
@@ -179,7 +201,7 @@ func TestTaskTreeDepthAndPermissionCeilings(t *testing.T) {
 			node := branch.node
 			lineage = append(lineage, node.TaskID)
 			if node.ParentTaskID != parent.TaskID || node.Depth != depth || !slices.Equal(node.Lineage, lineage) ||
-				node.Selection.Mode != driver.Plan || node.Selection.Permission&driver.MutatingEffects != 0 ||
+				node.Selection.Mode != driver.Plan || node.Selection.PermissionTier != driver.TierPlan || node.Selection.Permission&driver.MutatingEffects != 0 ||
 				(node.Selection.Permission&driver.Task != 0) != (depth < 3) {
 				t.Fatalf("host admission at depth %d = %+v", depth, node)
 			}
@@ -215,7 +237,7 @@ func TestTaskTreeLastSlotAndFrozenLimitsAcrossCoreGenerations(t *testing.T) {
 	config, dir := t.TempDir(), t.TempDir()
 	writeTaskTreeConfig(t, config, "http://127.0.0.1", taskTreeChat(2, 2, 32))
 	synctest.Test(t, func(t *testing.T) {
-		log, store := session.NewMemoryTreeLog(), session.NewMemory()
+		log, store := memorySQLite(t), session.NewMemory()
 		c, _, calls := startTaskTreeCore(t, config, log, store)
 		started, run, finish := startTaskTreeRun(t, c, calls, localipc.StartTurnParams{Workspace: dir})
 		defer finish()
@@ -282,7 +304,7 @@ func TestTaskTreeRejectsForeignStaleAndForgedParentage(t *testing.T) {
 	config, dir := t.TempDir(), t.TempDir()
 	writeTaskTreeConfig(t, config, "http://127.0.0.1", taskTreeChat(4, 16, 32))
 	synctest.Test(t, func(t *testing.T) {
-		log := session.NewMemoryTreeLog()
+		log := memorySQLite(t)
 		c, _, calls := startTaskTreeCore(t, config, log, session.NewMemory())
 		one, first, finishFirst := startTaskTreeRun(t, c, calls, localipc.StartTurnParams{Workspace: dir})
 		defer finishFirst()
@@ -338,7 +360,7 @@ func TestTaskTreeUsesLiveBudgetAndKeepsOnlyFirstExplicitDeadline(t *testing.T) {
 	config, dir := t.TempDir(), t.TempDir()
 	writeTaskTreeConfig(t, config, "http://127.0.0.1", taskTreeChat(4, 16, 0))
 	synctest.Test(t, func(t *testing.T) {
-		log := session.NewMemoryTreeLog()
+		log := memorySQLite(t)
 		c, _, calls := startTaskTreeCore(t, config, log, session.NewMemory())
 		started, run, finish := startTaskTreeRun(t, c, calls, localipc.StartTurnParams{Workspace: dir})
 		defer finish()
@@ -422,7 +444,7 @@ func TestTaskTreeFixesFirstExplicitDeadlineOnResume(t *testing.T) {
 	config, dir := t.TempDir(), t.TempDir()
 	writeTaskTreeConfig(t, config, "http://127.0.0.1", taskTreeChat(4, 16, 5))
 	synctest.Test(t, func(t *testing.T) {
-		log, store := session.NewMemoryTreeLog(), session.NewMemory()
+		log, store := memorySQLite(t), session.NewMemory()
 		c, _, calls := startTaskTreeCore(t, config, log, store)
 		started, run, finish := startTaskTreeRun(t, c, calls, localipc.StartTurnParams{Workspace: dir})
 		defer finish()
@@ -460,7 +482,7 @@ func TestTaskTreeSamplesIntermediateParentRemainingSteps(t *testing.T) {
 	config, dir := t.TempDir(), t.TempDir()
 	writeTaskTreeConfig(t, config, "http://127.0.0.1", taskTreeChat(4, 16, 3))
 	synctest.Test(t, func(t *testing.T) {
-		log := session.NewMemoryTreeLog()
+		log := memorySQLite(t)
 		c, _, calls := startTaskTreeCore(t, config, log, session.NewMemory())
 		started, run, finish := startTaskTreeRun(t, c, calls, localipc.StartTurnParams{Workspace: dir})
 		defer finish()
@@ -494,7 +516,7 @@ func TestTaskTreeMaxSizeSnapshotOnOldConnection(t *testing.T) {
 	config, dir := t.TempDir(), t.TempDir()
 	writeTaskTreeConfig(t, config, "http://127.0.0.1", taskTreeChat(8, 256, 0))
 	synctest.Test(t, func(t *testing.T) {
-		log := session.NewMemoryTreeLog()
+		log := memorySQLite(t)
 		c, l, calls := startTaskTreeCore(t, config, log, session.NewMemory())
 		started, run, finish := startTaskTreeRun(t, c, calls, localipc.StartTurnParams{Workspace: dir})
 		defer finish()
@@ -528,7 +550,7 @@ func TestTaskTreeMaxSizeSnapshotOnOldConnection(t *testing.T) {
 			}
 			expected[result.Node.TaskID] = base.TaskID
 		}
-		peer := versionedPeer(t, l, 0, "tree")
+		peer := versionedPeer(t, l, localipc.GroupCore)
 		boundary := subscribeWire(t, peer, "full", started.TreeID, 0)
 		frame, ok := readWire(t, peer).(localipc.Snapshot)
 		wire, err := localipc.EncodeFrame(frame)

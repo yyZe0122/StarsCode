@@ -12,6 +12,24 @@ import (
 	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
+const (
+	TaskToolTimeout    = 30 * time.Minute
+	MaxTaskResultBytes = 24 << 10
+)
+
+// Hosted task calls can wait for a child. Other host tools retain their
+// ordinary deadline. The invocation can always impose a shorter limit.
+func HostToolTimeout(task bool, limit time.Duration) time.Duration {
+	timeout := 10 * time.Minute
+	if task {
+		timeout = TaskToolTimeout
+	}
+	if limit > 0 {
+		return min(timeout, limit)
+	}
+	return timeout
+}
+
 // ParentRef identifies one admission in an active run. The host supplies it.
 type ParentRef struct {
 	TreeID string
@@ -99,7 +117,7 @@ func taskProfileRefSchema(lang promptlang.Language) string {
 		"只使用明确提供的子任务角色模板引用，禁止推测字段。",
 		"Use only an explicitly supplied child profile reference. Do not infer its fields.") + `",
 "required":["scope","profile_id","revision"],"additionalProperties":false,"properties":{
-"scope":{"type":"string","enum":["global","workspace"]},
+"scope":{"type":"string","enum":["global","workspace","project"]},
 "profile_id":` + taskIdentifierSchema(lang) + `,
 "revision":{"type":"string","pattern":"^[0-9a-f]{64}$"}}}`
 }
@@ -135,9 +153,6 @@ func ParseTaskArgumentsFor(lang promptlang.Language, raw json.RawMessage) (TaskA
 		args.ID = *id
 	}
 	if args.ProfileRef != nil {
-		if args.ProfileRef.Scope == ProjectScope {
-			return invalid, PermissionUnsupported
-		}
 		if args.Kind != nil || args.Effort != nil || args.Worktree != nil {
 			return invalid, InvalidSelection
 		}
@@ -273,17 +288,18 @@ func (r TaskResult) ForToolIn(lang promptlang.Language) TaskResult {
 	unbound := lang.Text("未能确认官方会话。此 task_id 只能用于查询历史。禁止用它续接、编造 UUID 或自动重新提交任务。",
 		"No official session was confirmed. This task_id is for history only. Do not resume it, invent a UUID, or automatically resubmit the task.")
 	if r.StartReason == "" {
+		f := providerapi.FailureOf(r.Err)
 		switch {
 		case r.Node.TaskID == "" && r.Text == "" && errors.Is(r.Err, TaskNotResumable):
 			r.Text, r.Err = unbound, TaskNotResumable
 		case errors.Is(r.Err, context.Canceled):
 			r.Err = context.Canceled
+		case f != nil:
+			r.Err = providerapi.WithFailure(r.Err, f)
 		case errors.Is(r.Err, context.DeadlineExceeded):
 			r.Err = context.DeadlineExceeded
 		case r.Err != nil:
-			if f := providerapi.FailureOf(r.Err); f != nil {
-				r.Err = providerapi.WithFailure(r.Err, f)
-			} else if code, ok := errors.AsType[SelectionError](r.Err); ok {
+			if code, ok := errors.AsType[SelectionError](r.Err); ok {
 				r.Err = code
 			} else {
 				r.Err = providerapi.WithFailure(r.Err, providerapi.NewFailure("turn_unknown"))
@@ -304,6 +320,28 @@ func (r TaskResult) ForToolIn(lang promptlang.Language) TaskResult {
 		}
 	}
 	return r
+}
+
+// AddToolError projects only safe classifications. Never quote a provider
+// body, a process error or the underlying cause in a tool response.
+func (r TaskResult) AddToolError(data map[string]string, fallback string) {
+	if r.Err == nil {
+		return
+	}
+	if f := providerapi.FailureOf(r.Err); f != nil && f.Code != "turn_unknown" {
+		data["error"] = f.Code
+	} else if code, ok := errors.AsType[SelectionError](r.Err); ok {
+		data["error"] = string(code)
+	} else if errors.Is(r.Err, context.Canceled) {
+		data["error"] = "cancelled"
+	} else if errors.Is(r.Err, context.DeadlineExceeded) {
+		data["error"] = "deadline_exceeded"
+	} else {
+		data["error"] = fallback
+	}
+	if errors.Is(r.Err, ContextOverflow) {
+		data["reason"] = string(ContextOverflow)
+	}
 }
 
 type TaskTerminal string
@@ -333,6 +371,8 @@ const (
 	TreeDepthLimit          SelectionError = "tree_depth_limit"
 	TreeNodeLimit           SelectionError = "tree_node_limit"
 	TaskBudgetExceeded      SelectionError = "task_budget_exceeded"
+	ContextOverflow         SelectionError = "context_overflow"
+	OutputTruncated         SelectionError = "output_truncated"
 	WorktreeRequiresHost    SelectionError = "worktree_requires_persistent_host"
 	WorktreeNested          SelectionError = "worktree_nested_forbidden"
 	WorktreeBindingMismatch SelectionError = "worktree_binding_mismatch"

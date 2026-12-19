@@ -21,8 +21,8 @@ func TestTaskProfileRef(t *testing.T) {
 		t.Fatalf("changed profile arguments: %+v, %v", args, err)
 	}
 	project := strings.Replace(ref, "workspace", "project", 1)
-	if _, err := ParseTaskArguments([]byte(`{"prompt":"inspect","profile_ref":` + project + `}`)); err != PermissionUnsupported {
-		t.Fatalf("project profile accepted: %v", err)
+	if got, err := ParseTaskArguments([]byte(`{"prompt":"inspect","profile_ref":` + project + `}`)); err != nil || got.ProfileRef == nil || got.ProfileRef.Scope != ProjectScope {
+		t.Fatalf("project profile: %+v, %v", got, err)
 	}
 	for _, extra := range []string{`"task_id":"old"`, `"kind":"explore"`, `"model":"alias"`, `"effort":"high"`, `"worktree":false`} {
 		if _, err := ParseTaskArguments([]byte(`{"prompt":"inspect","profile_ref":` + ref + `,` + extra + `}`)); err == nil {
@@ -128,7 +128,7 @@ func TestTaskProfileRefSchema(t *testing.T) {
 	p := schema.Properties
 	if schema.Type != "object" || schema.AdditionalProperties == nil || *schema.AdditionalProperties || len(p) != 3 ||
 		!slices.Equal(schema.Required, []string{"scope", "profile_id", "revision"}) ||
-		p["scope"].Type != "string" || !slices.Equal(p["scope"].Enum, []Scope{GlobalScope, WorkspaceScope}) ||
+		p["scope"].Type != "string" || !slices.Equal(p["scope"].Enum, []Scope{GlobalScope, WorkspaceScope, ProjectScope}) ||
 		p["profile_id"].Type != "string" || p["profile_id"].Pattern != "" ||
 		p["profile_id"].MinLength != 1 || p["profile_id"].MaxLength != 64 ||
 		p["revision"].Type != "string" || p["revision"].Pattern != profileRevision.String() {

@@ -61,7 +61,7 @@ func TestCodexApprovalYieldsAndWaitsForSlotWithClocks(t *testing.T) {
 			b := other.start(t, c, bParams)
 			other.awaitMethod(t, "turn/start")
 			bCall := codexRootCall(t, c, b)
-			peer := versionedPeer(t, l, 4, localipc.HumanInteractions)
+			peer := versionedPeer(t, l, localipc.GroupCore)
 			method, payload := answerParams(p, "allow")
 			resultWire[localipc.Empty](t, callWire(t, peer, "release-a", method, payload), "release-a")
 			if view := taskTreeView(t, c, a.TreeID); view.TreeState[0].State != queued || len(view.Pending) != 0 {
@@ -219,13 +219,13 @@ func TestCodexCancelsInteractionAppendWhileReading(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			f := install.codexScenario(t, test.behavior, "", true)
 			enter := make(chan struct{})
-			log := logHook{TreeLog: f.log, append: func(ctx context.Context, id string, seq int64, kind string, payload json.RawMessage) (session.TreeEvent, error) {
+			log := logHook{SQLiteStore: f.log, append: func(ctx context.Context, id string, seq int64, kind string, payload json.RawMessage) (session.TreeEvent, error) {
 				if kind == interactionRequested {
 					close(enter)
 					<-ctx.Done()
 					return session.TreeEvent{}, ctx.Err()
 				}
-				return f.log.AppendEvent(ctx, id, seq, kind, payload)
+				return appendFixtureEvent(f.log, ctx, id, seq, kind, payload)
 			}}
 			c, _ := f.core(t, log, allowFixturePolicy)
 			params := f.params()

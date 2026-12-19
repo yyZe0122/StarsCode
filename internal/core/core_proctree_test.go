@@ -17,7 +17,6 @@ import (
 	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
 	"github.com/yyZe0122/starscode/v2/internal/platform/proctree"
-	"github.com/yyZe0122/starscode/v2/internal/session"
 )
 
 type processTestDriver struct {
@@ -157,7 +156,7 @@ func TestCoreManagedProcessesShareRunAndShutdownCutoff(t *testing.T) {
 			}
 			listener := newTestListener()
 			c, err := start(t.Context(), config, startOptions{
-				listen: listener.listen, log: session.NewMemoryTreeLog(), drivers: []driverAdapter{testAdapter("managed", backend)},
+				listen: listener.listen, log: memorySQLite(t), drivers: []driverAdapter{testAdapter("managed", backend)},
 			})
 			if err != nil {
 				t.Fatal(err)

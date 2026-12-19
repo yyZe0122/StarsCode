@@ -4,7 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
+
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -31,25 +31,6 @@ type handoffCase struct {
 	engines  atomic.Int32
 	mu       sync.Mutex
 	requests []selectionWireRequest
-}
-
-type handoffSeedLog struct{ treeLog }
-
-func (l handoffSeedLog) AppendEvent(ctx context.Context, id string, head int64, kind string, payload json.RawMessage) (session.TreeEvent, error) {
-	row, err := l.treeLog.AppendEvent(ctx, id, head, kind, payload)
-	var rename *os.LinkError
-	if head != 0 || row.Seq != 0 || !errors.Is(err, os.ErrPermission) || !errors.As(err, &rename) ||
-		rename.Op != "rename" || !strings.HasPrefix(filepath.Base(rename.Old), ".create-") {
-		return row, err
-	}
-	// A refused staging-directory rename never published the seed. Retry
-	// fixture setup once. All handoff appends have an established head.
-	select {
-	case <-ctx.Done():
-		return row, ctx.Err()
-	case <-time.After(25 * time.Millisecond):
-		return l.treeLog.AppendEvent(ctx, id, head, kind, payload)
-	}
 }
 
 func newHandoffCase(t *testing.T, respond func(http.ResponseWriter, string, providerapi.Message)) *handoffCase {
@@ -90,7 +71,7 @@ func (f *handoffCase) open(t *testing.T, log treeLog) (*Core, *testListener, *lo
 	t.Helper()
 	l := newTestListener()
 	c, err := start(t.Context(), f.config, startOptions{
-		listen: l.listen, log: handoffSeedLog{log}, idleFor: time.Hour, codexPolicy: allowFixturePolicy,
+		listen: l.listen, log: log, idleFor: time.Hour, codexPolicy: allowFixturePolicy,
 		factory: func(ctx context.Context, config, dir string, opts agent.OpenOptions) (workspaceEngine, error) {
 			f.engines.Add(1)
 			return openNative(ctx, config, dir, opts)
@@ -105,7 +86,7 @@ func (f *handoffCase) open(t *testing.T, log treeLog) (*Core, *testListener, *lo
 
 func handoffPeer(t *testing.T, l *testListener) *localipc.Client {
 	t.Helper()
-	return versionedPeer(t, l, 5, "tree", localipc.TurnSelection, localipc.TurnHandoff, localipc.TurnDeadline, localipc.HumanInteractions)
+	return versionedPeer(t, l, localipc.GroupCore)
 }
 
 func handoffStart(t *testing.T, peer *localipc.Client, id string, p localipc.StartTurnParams) localipc.StartTurnResult {
@@ -125,7 +106,7 @@ func handoffQueryRun(t *testing.T, peer *localipc.Client, run localipc.StartTurn
 
 func confirmedHandoff(p localipc.PrepareHandoffParams, confirmation localipc.PrepareHandoffResult, input string) localipc.StartTurnParams {
 	return localipc.StartTurnParams{Workspace: p.Workspace, SessionID: &p.TreeID, Driver: &p.Driver, Model: &p.Model,
-		Provider: p.Provider, Mode: p.Mode, PromptLanguage: p.PromptLanguage, Input: input, Handoff: &localipc.HandoffConfirmation{
+		Provider: p.Provider, Mode: p.Mode, PermissionTier: p.PermissionTier, PromptLanguage: p.PromptLanguage, Input: input, Handoff: &localipc.HandoffConfirmation{
 			Confirmed: true, BaseSeq: confirmation.BaseSeq, Body: confirmation.Body, ConfirmationSHA256: confirmation.ConfirmationSHA256,
 		}}
 }
@@ -224,8 +205,8 @@ func TestHandoffRoundTripAcrossBackendsAndInstances(t *testing.T) {
 	body := maxHandoffBody()
 	target := f.switchParams(first.TreeID, "codex", "work/vendor/first", nil)
 	draft := handoffPrepare(t, peer, target)
-	if draft != handoffPrepare(t, peer, target) || !strings.Contains(draft.Body, "[Reply excerpt truncated]") ||
-		!strings.Contains(draft.Body, "Previous turn status: completed\nPrevious turn model: test/vendor/native") {
+	if draft != handoffPrepare(t, peer, target) || !strings.Contains(draft.Body, "已提交的可见回复") ||
+		!strings.Contains(draft.Body, "Previous turn status: completed\n\nInitial user message:\n> original Native") {
 		t.Fatalf("unexpected deterministic draft: %q", draft.Body)
 	}
 	if len(f.trace(t)) != 0 || len(f.requestsSeen()) != 1 || int64(len(readTree(t, f.log, first.TreeID))) != draft.BaseSeq ||
@@ -364,7 +345,7 @@ func TestHandoffRoundTripAcrossBackendsAndInstances(t *testing.T) {
 		}
 	}
 	t.Logf("largest observed JSONL line %d bytes, handoff IPC payload %d bytes, Codex stdin line %d bytes",
-		assertHandoffJSONL(t, f, first.TreeID), maxIPC, maxRPC)
+		assertHandoffEvents(t, f, first.TreeID), maxIPC, maxRPC)
 }
 
 func userMessages(request selectionWireRequest) []string {
@@ -377,16 +358,13 @@ func userMessages(request selectionWireRequest) []string {
 	return inputs
 }
 
-func assertHandoffJSONL(t *testing.T, f *handoffCase, treeID string) int {
+func assertHandoffEvents(t *testing.T, f *handoffCase, treeID string) int {
 	t.Helper()
-	log, err := os.ReadFile(filepath.Join(f.config, "platform", "v2", "trees", treeID, "events.jsonl"))
-	if err != nil {
-		t.Fatal(err)
-	}
 	maxLine := 0
-	for line := range bytes.Lines(log) {
-		if len(line) > 256<<10 || !bytes.HasSuffix(line, []byte{'\n'}) || bytes.Contains(line, []byte(handoffSentinel)) {
-			t.Fatalf("invalid or private JSONL line of %d bytes", len(line))
+	for _, event := range readCodexTree(t, f.log, treeID) {
+		line := event.Payload
+		if len(line) > 256<<10 || bytes.Contains(line, []byte(handoffSentinel)) {
+			t.Fatalf("oversized or private payload: %d", len(line))
 		}
 		maxLine = max(maxLine, len(line))
 	}

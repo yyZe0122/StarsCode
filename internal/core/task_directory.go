@@ -10,7 +10,6 @@ import (
 
 	"github.com/yyZe0122/starscode/v2/internal/agentprofile"
 	"github.com/yyZe0122/starscode/v2/internal/driver"
-	"github.com/yyZe0122/starscode/v2/internal/localipc"
 	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
 )
 
@@ -22,7 +21,7 @@ func (c *Core) setRootDirectory(choice *rootChoice, access profileAccess, worksp
 	}
 	choice.spec.Directory = c.taskDirectory(c.life, choice.snapshot, access, childParent{
 		workspace: choice.spec.Workspace, workspaceID: workspaceID, selection: choice.spec.Selection,
-		adapter: choice.adapter, limits: choice.limits, nodes: nodes, limitedSteps: choice.budget.LimitedSteps,
+		adapter: choice.adapter, limits: choice.limits, nodes: nodes,
 		workflow: choice.spec.WorkflowStar, requireApproval: choice.spec.RequireApproval,
 	})
 }
@@ -47,7 +46,6 @@ func (c *Core) taskDirectory(ctx context.Context, snapshot *providerconfig.Snaps
 
 func (c *Core) taskPlanets(ctx context.Context, snapshot *providerconfig.Snapshot, access profileAccess, parent childParent) ([]driver.TaskPlanet, bool) {
 	// The tree owns profile scope even for callers in an isolated checkout.
-	// Project definitions can hide a host ID, never supply a new one.
 	if _, id, err := directoryInfo(parent.workspace); err != nil || id != parent.workspaceID {
 		return nil, true
 	}
@@ -56,7 +54,7 @@ func (c *Core) taskPlanets(ctx context.Context, snapshot *providerconfig.Snapsho
 	if err != nil {
 		return nil, true
 	}
-	ids, err := store.HostIDs()
+	rows, truncated, err := store.List(ctx, "", "", 200)
 	if err != nil {
 		return nil, true
 	}
@@ -75,18 +73,20 @@ func (c *Core) taskPlanets(ctx context.Context, snapshot *providerconfig.Snapsho
 		return err == nil
 	})
 	var planets []driver.TaskPlanet
-	var truncated bool
-	for i, id := range ids {
-		// Bound decoding and candidate resolution to one page of host IDs.
-		if i == localipc.ProfilesListLimit || len(planets) == driver.MaxTaskPlanets || ctx.Err() != nil {
+	for _, item := range rows {
+		if len(planets) == driver.MaxTaskPlanets || ctx.Err() != nil {
 			return planets, true
 		}
+		if item.Kind != agentprofile.Planet {
+			continue
+		}
+		id := item.ProfileID
 		p, row, err := store.Get("", id)
 		if err != nil {
 			truncated = truncated || !errors.Is(err, agentprofile.ErrNotFound)
 			continue
 		}
-		if row.Scope == driver.ProjectScope || p.Kind != agentprofile.Planet || p.CheckModalities() != nil ||
+		if p.Kind != agentprofile.Planet || p.CheckModalities() != nil ||
 			access.check(p) != nil || c.shouldWithholdInput(id) || c.shouldWithholdInput(p.Role) {
 			continue
 		}

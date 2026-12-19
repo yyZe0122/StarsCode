@@ -39,24 +39,15 @@ type taskModelPage struct {
 	Output      string                `json:"output,omitempty"`
 }
 
-const taskModelPageBytes = 10000 // smaller of the Native and official tool limits
+const taskModelPageBytes = driver.MaxTaskResultBytes
 
-// ACP thought levels apply to ordinary tasks, never template candidates.
-func (s candidateStep) validTaskTarget() bool {
-	if s.Driver == v2ACPDriver && s.Effort != "" {
-		if !s.validTurnEffort() {
-			return false
-		}
-		s.Effort = ""
-	}
-	return s.valid()
-}
+func (s candidateStep) validTaskTarget() bool { return s.valid() }
 
 func (s candidateStep) safeTaskTarget(snapshot *providerconfig.Snapshot) bool {
 	return s.validTaskTarget() && !snapshot.ContainsCredential(s.Model) && !snapshot.ContainsCredential(s.Effort)
 }
 
-// Only explicit entries in this turn's catalog can be selected by name.
+// Only explicit entries in this turn's catalog are advertised.
 // Do not resolve credentials, follow wire aliases or inspect the backend.
 func catalogTaskModel(snapshot *providerconfig.Snapshot, inst providerconfig.CatalogInstance, key string) (taskModel, bool) {
 	ref := inst.ID + "/" + key
@@ -64,7 +55,7 @@ func catalogTaskModel(snapshot *providerconfig.Snapshot, inst providerconfig.Cat
 	_, listed := inst.Models[key]
 	step := candidateStep{Driver: inst.Driver, Model: ref}
 	if !inst.Enabled || !listed || strings.Contains(inst.ID, "/") || !validDriverModelID(inst.Driver, key) ||
-		snapshot.ModelUnavailable(ref) || inst.Driver == driver.NativeID && snapshot.CompactCredentialsMissing() ||
+		snapshot.ModelUnavailable(ref) ||
 		!step.safe(snapshot) || strings.ContainsAny(ref, "?#") {
 		return row, false
 	}
@@ -87,6 +78,13 @@ func checkTaskTarget(snapshot *providerconfig.Snapshot, selected driver.Selectio
 		}
 		if !inst.Enabled {
 			return providerconfig.ErrInstanceDisabled
+		}
+		if _, listed := inst.Models[key]; !listed && inst.Driver == driver.NativeID && effort == nil {
+			if strings.ContainsAny(selected.Model, "?#") || !(candidateStep{Driver: selected.Driver, Model: selected.Model}).safe(snapshot) {
+				return driver.InvalidSelection
+			}
+			_, err := snapshot.Resolve(selected.Model)
+			return err
 		}
 		row, ok := catalogTaskModel(snapshot, inst, key)
 		if !ok {
@@ -148,7 +146,7 @@ func (c *Core) listTaskModels(ctx context.Context, call *scheduledCall, attempt 
 		return "", driver.PermissionUnsupported
 	}
 	if args.ProfileRef != nil {
-		if args.Kind != "" || args.Worktree || !call.directory.AutoModel(*args.ProfileRef) {
+		if args.Kind != "" || args.Worktree {
 			return "", driver.InvalidSelection
 		}
 	} else if args.Kind == "" {
@@ -161,7 +159,6 @@ func (c *Core) listTaskModels(ctx context.Context, call *scheduledCall, attempt 
 	if !budget.available(at) {
 		return "", driver.TaskBudgetExceeded
 	}
-	parent.limitedSteps = budget.LimitedSteps
 	if args.ProfileRef != nil {
 		return c.listPlanetModels(ctx, call, parent, *args.ProfileRef, nil, args.Offset)
 	}
@@ -194,7 +191,7 @@ func (c *Core) listPlanetModels(ctx context.Context, call *scheduledCall, parent
 	if err != nil {
 		return "", err
 	}
-	if p.Kind != agentprofile.Planet || p.Binding.Slot != agentprofile.DefaultSlot || c.shouldWithholdInput(p.Role) {
+	if p.Kind != agentprofile.Planet || node != nil && p.Binding.Slot != agentprofile.DefaultSlot || c.shouldWithholdInput(p.Role) {
 		return "", driver.BindingMismatch
 	}
 	page := taskModelPage{Models: []taskModel{}, Role: p.Role, Worktree: p.Worktree, Input: agentprofile.Text, Output: agentprofile.Text}
@@ -236,7 +233,7 @@ func (c *Core) listPlanetModels(ctx context.Context, call *scheduledCall, parent
 			MCP: x.Permission&driver.MCP != 0, Delegate: x.Permission&driver.Task != 0,
 			Approval: choice.evidence.PermissionMode == "approval", Preselected: x.Model == preferred,
 		})
-		if len(page.Models)-offset > 32 {
+		if len(page.Models)-offset > 64 {
 			break
 		}
 	}
@@ -252,7 +249,7 @@ func (p taskModelPage) encode(offset int) (string, error) {
 		return "", driver.InvalidSelection
 	}
 	start := min(offset, len(rows))
-	end := min(start+32, len(rows))
+	end := min(start+64, len(rows))
 	for {
 		page := p
 		page.Models = rows[start:end]

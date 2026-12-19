@@ -51,7 +51,7 @@ func (b sessionBinding) same(other sessionBinding) bool {
 
 func (b sessionBinding) honorsApproval(selected driver.Selection) bool {
 	if selected.Driver == driver.NativeID {
-		return selected.Permission&driver.MutatingEffects == 0
+		return selected.EffectiveTier() != driver.TierFull
 	}
 	return b.PermissionMode == "approval"
 }
@@ -68,16 +68,6 @@ func newHostTools(adapter driverAdapter, selected driver.Selection, workflow boo
 		return driver.HostTools{}
 	}
 	return driver.HostTools{TaskRegistered: true, ListModelsRegistered: !workflow}
-}
-
-func (b sessionBinding) registeredTools(selected driver.Selection) driver.HostTools {
-	tools := b.HostTools
-	// Before host_tools, Task on a committed official UUID already meant
-	// the task tool was registered. It proves no other registration.
-	if selected.Driver != v2ACPDriver && publishedV2DriverRules[selected.Driver].official && selected.Permission&driver.Task != 0 {
-		tools.TaskRegistered = true
-	}
-	return tools
 }
 
 func (b *sessionBinding) UnmarshalJSON(raw []byte) error {
@@ -116,7 +106,7 @@ func (b sessionBinding) validateAdmission(selected driver.Selection, root bool) 
 	if err := b.checkDrawing(selected, root); err != nil {
 		return err
 	}
-	if b.ExplicitEffort && b.TurnEffort == "" || b.TurnEffort != "" && (!root || b.Identity == "" || b.Candidate != nil ||
+	if b.ExplicitEffort && b.TurnEffort == "" || b.TurnEffort != "" && (!root || b.Identity == "" || b.Candidate != nil && !b.ExplicitEffort ||
 		!(candidateStep{Driver: selected.Driver, Model: selected.Model, Effort: b.TurnEffort}).validTurnEffort()) {
 		return driver.BindingMismatch
 	}
@@ -124,14 +114,8 @@ func (b sessionBinding) validateAdmission(selected driver.Selection, root bool) 
 		!(candidateStep{Driver: selected.Driver, Model: selected.Model, Effort: *b.Effort}).validTaskTarget()) {
 		return driver.BindingMismatch
 	}
-	if b.HostTools != (driver.HostTools{}) {
-		rule := publishedV2DriverRules[selected.Driver]
-		spec := driver.TurnSpec{Selection: selected, HostTools: b.HostTools, Child: !root}
-		if b.Identity == "" || spec.CheckHostTools() != nil ||
-			b.HostTools.RecallRegistered && (!rule.contextRecall || b.Candidate != nil) ||
-			selected.Driver != driver.NativeID && (!rule.official || !rule.hostTasks) {
-			return driver.BindingMismatch
-		}
+	if !publishedV2DriverRules[selected.Driver].validHostTools(b, selected, root) {
+		return driver.BindingMismatch
 	}
 	if b.Identity == "" {
 		return nil // A historical admission without binding evidence is read-only.
@@ -145,7 +129,7 @@ func (b sessionBinding) validateAdmission(selected driver.Selection, root bool) 
 		return errors.New("unexpected child configuration permissions")
 	}
 	if (selected.Driver == driver.NativeID) != (b.Compact.Model != "") ||
-		b.Compact.Model == selected.Model && (b.Compact.Identity != b.Identity || b.Compact.AuthFields != b.AuthFields) {
+		b.Compact.Model == selected.Model && b.Compact.Unavailable == "" && (b.Compact.Identity != b.Identity || b.Compact.AuthFields != b.AuthFields) {
 		return errors.New("invalid session summary binding")
 	}
 	return nil
@@ -230,16 +214,23 @@ func (s *treeState) rootEvidence() sessionBinding {
 }
 
 func (c *Core) acquireBoundSnapshot(s *treeState, params localipc.StartTurnParams, wf *workflowTurn, handoff bool) (*providerconfig.Snapshot, error) {
-	snapshot, err := c.acquireTurnSnapshot(true, func(snapshot *providerconfig.Snapshot) error {
-		// An unused default may lack credentials. Neither an explicit
-		// change nor a decision makes the original connection optional.
+	adapter, known := c.drivers.lookup(s.selection.Driver)
+	if !known {
+		return nil, selectionFailure(driver.UnknownDriver)
+	}
+	snapshot, err := c.acquireSnapshot(func(snapshot *providerconfig.Snapshot) error {
 		if params.ProfileRef != nil && *params.ProfileRef != s.rootProfile.Ref {
 			return selectionFailure(driver.BindingMismatch)
 		}
-		if err := checkBoundDriver(snapshot, s.selection); err != nil {
+		// A confirmed text transfer uses only the committed source history.
+		// Preparation and submission both verify the actual destination.
+		if handoff && wf == nil {
+			return c.checkRootModel(snapshot, params, rootCandidate{selection: s.selection, profile: s.rootProfile}, true)
+		}
+		if err := adapter.checkBoundDriver(snapshot, s.selection); err != nil {
 			return err
 		}
-		if err := checkLocalModel(snapshot, s.selection); err != nil {
+		if err := adapter.checkLocalModel(snapshot, s.selection); err != nil {
 			if errors.Is(err, localipc.CommandError(driver.UnknownProvider)) || errors.Is(err, localipc.CommandError(driver.UnknownModel)) {
 				return errConnectionChanged
 			}
@@ -261,12 +252,23 @@ func (c *Core) acquireBoundSnapshot(s *treeState, params localipc.StartTurnParam
 			if !workflowModelAvailable(snapshot.Catalog(), model) {
 				return selectionFailure(driver.UnknownModel)
 			}
-			return checkLocalModel(snapshot, driver.Selection{Driver: id, Model: model})
+			target, known := c.drivers.lookup(id)
+			if !known {
+				return selectionFailure(driver.UnknownDriver)
+			}
+			return target.checkLocalModel(snapshot, driver.Selection{Driver: id, Model: model})
 		}
 		return nil
 	})
 	if err != nil {
 		return nil, err
+	}
+	if handoff && wf == nil {
+		if s.rootEvidence().Identity == "" {
+			c.releaseSnapshot(snapshot)
+			return nil, errBindingMissing
+		}
+		return snapshot, nil
 	}
 	if err := c.verifyRoot(snapshot, s); err != nil {
 		c.releaseSnapshot(snapshot)
@@ -276,9 +278,8 @@ func (c *Core) acquireBoundSnapshot(s *treeState, params localipc.StartTurnParam
 }
 
 // Only configuration-backed drivers require a declared provider.
-func checkBoundDriver(snapshot *providerconfig.Snapshot, selected driver.Selection) error {
-	switch selected.Driver {
-	case driver.NativeID, providerconfig.CodexDriver, providerconfig.ClaudeDriver, providerconfig.ACPDriver, providerconfig.AntigravityDriver:
+func (a driverAdapter) checkBoundDriver(snapshot *providerconfig.Snapshot, selected driver.Selection) error {
+	if a.kind == nativeDriver || a.kind == officialDriver {
 		if id, err := snapshot.ModelDriver(selected.Model); errors.Is(err, providerconfig.ErrInstanceDisabled) {
 			return selectionFailure(err)
 		} else if err != nil || id != selected.Driver {
@@ -298,7 +299,7 @@ func (c *Core) verifyConnection(snapshot *providerconfig.Snapshot, selected driv
 	if !ok {
 		return selectionFailure(driver.UnknownDriver)
 	}
-	if err := checkBoundDriver(snapshot, selected); err != nil {
+	if err := adapter.checkBoundDriver(snapshot, selected); err != nil {
 		return err
 	}
 	current, err := adapter.prepare(c, snapshot, selected)
@@ -321,18 +322,13 @@ func bindingFailure(err error) error {
 }
 
 func (c *Core) verifyRoot(snapshot *providerconfig.Snapshot, s *treeState) error {
-	if err := c.verifySession(snapshot, s.selection, s.rootEvidence()); err != nil {
+	if s.workflow != nil && s.selection.PermissionRules != snapshot.PermissionRules.Summary() {
+		return selectionFailure(driver.PermissionEscalation)
+	}
+	if err := c.verifyConnection(snapshot, s.selection, s.rootEvidence()); err != nil {
 		return err
 	}
 	if s.workflow == nil {
-		if target := s.rootEvidence().Drawing.Dedicated; target.Model != "" {
-			if err := c.verifyCompact(snapshot, target); err != nil {
-				return err
-			}
-			if _, err := c.drawingModel(snapshot, target.Model); err != nil {
-				return bindingFailure(err)
-			}
-		}
 		return nil
 	}
 	if s.firstRoot.Model != s.selection.Model {
@@ -345,11 +341,6 @@ func (c *Core) verifyRoot(snapshot *providerconfig.Snapshot, s *treeState) error
 		selected := driver.Selection{Driver: m.Driver, Provider: provider, Model: m.Model}
 		if err := c.verifyConnection(snapshot, selected, m.Binding); err != nil {
 			return err
-		}
-		if id := s.workflow.Nodes[m.NodeID].TaskID; id != "" && m.Driver == driver.NativeID {
-			if err := c.verifyCompact(snapshot, s.nodes[id].binding.Compact); err != nil {
-				return err
-			}
 		}
 	}
 	return nil

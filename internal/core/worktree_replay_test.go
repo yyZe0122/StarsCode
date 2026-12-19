@@ -23,7 +23,7 @@ import (
 	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
-func appendWorktreePrefix(t *testing.T, log *session.TreeLog, treeID, path, identity, unrecordedChild, legacyChild string) string {
+func appendWorktreePrefix(t *testing.T, log *session.SQLiteStore, treeID, path, identity, unrecordedChild, legacyChild string) string {
 	t.Helper()
 	var seq int64
 	add := func(typ string, value any) {
@@ -207,7 +207,7 @@ func TestWorktreeMixedHistoryRejectsCorruptProjectionAndDoesNotTouchGit(t *testi
 	}
 	clientSide, serverSide := net.Pipe()
 	listener.incoming <- serverSide
-	old, err := localipc.NewClient(clientSide, localipc.Hello{Major: 1, Minor: 0, Capabilities: []string{"tree"}})
+	old, err := localipc.NewClient(clientSide, localipc.Hello{Major: localipc.ProtocolMajor, Minor: localipc.ProtocolMinor, Capabilities: []string{localipc.GroupCore}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -245,20 +245,20 @@ func TestWorktreeMixedHistoryRejectsCorruptProjectionAndDoesNotTouchGit(t *testi
 		{"duplicate allocation", worktreeAllocated, nil},
 	} {
 		t.Run(bad.name, func(t *testing.T) {
-			damaged := session.NewMemoryTreeLog()
+			damaged := memorySQLite(t)
 			hot, _ := startWorktreeFixtureCore(t, config, damaged, readonly)
 			for _, rec := range rows {
 				matches := rec.Type == bad.kind && bytes.Contains(rec.Payload, []byte(run.RunID)) &&
 					(rec.Type != taskAdmitted || rec.Seq == allocated.AdmissionSeq)
 				if !matches {
-					if _, err := damaged.AppendEvent(t.Context(), bound.TreeID, rec.Seq-1, rec.Type, rec.Payload); err != nil {
+					if _, err := appendFixtureEvent(damaged, t.Context(), bound.TreeID, rec.Seq-1, rec.Type, rec.Payload); err != nil {
 						t.Fatal(err)
 					}
 					continue
 				}
 				expectSeq := rec.Seq - 1
 				if bad.change == nil {
-					if _, err := damaged.AppendEvent(t.Context(), bound.TreeID, expectSeq, rec.Type, rec.Payload); err != nil {
+					if _, err := appendFixtureEvent(damaged, t.Context(), bound.TreeID, expectSeq, rec.Type, rec.Payload); err != nil {
 						t.Fatal(err)
 					}
 					expectSeq++
@@ -290,12 +290,12 @@ func TestWorktreeMixedHistoryRejectsCorruptProjectionAndDoesNotTouchGit(t *testi
 						t.Fatalf("hot commit published or misclassified an invalid allocation: preserve %t, head %d, error %v", preserve, head, err)
 					}
 				}
-				if _, err := damaged.AppendEvent(t.Context(), bound.TreeID, expectSeq, rec.Type, raw); err != nil {
+				if _, err := appendFixtureEvent(damaged, t.Context(), bound.TreeID, expectSeq, rec.Type, raw); err != nil {
 					t.Fatal(err)
 				}
 				if bad.name == "removed version" {
 					for _, tail := range rows[rec.Seq:allocated.AdmissionSeq] {
-						if _, err := damaged.AppendEvent(t.Context(), bound.TreeID, tail.Seq-1, tail.Type, tail.Payload); err != nil {
+						if _, err := appendFixtureEvent(damaged, t.Context(), bound.TreeID, tail.Seq-1, tail.Type, tail.Payload); err != nil {
 							t.Fatal(err)
 						}
 					}
@@ -359,7 +359,7 @@ func TestWorktreeRemovedSiblingAllowsReusedDirectoryIDs(t *testing.T) {
 	// Model a filesystem that reuses both IDs after the first removal.
 	reused := allocations[1]
 	reused.DirectoryID, reused.RegistrationID = original.DirectoryID, original.RegistrationID
-	modeled := session.NewMemoryTreeLog()
+	modeled := memorySQLite(t)
 	rows := readTree(t, log, first.TreeID)
 	i := slices.IndexFunc(rows, func(row session.TreeEvent) bool {
 		return row.Type == worktreeAllocated && bytes.Contains(row.Payload, []byte(reused.TaskID))
@@ -369,7 +369,7 @@ func TestWorktreeRemovedSiblingAllowsReusedDirectoryIDs(t *testing.T) {
 	}
 	add := func(row session.TreeEvent) {
 		t.Helper()
-		if _, err := modeled.AppendEvent(t.Context(), first.TreeID, row.Seq-1, row.Type, row.Payload); err != nil {
+		if _, err := appendFixtureEvent(modeled, t.Context(), first.TreeID, row.Seq-1, row.Type, row.Payload); err != nil {
 			t.Fatal(err)
 		}
 	}

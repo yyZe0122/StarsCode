@@ -29,7 +29,7 @@ func TestEngineRuleScans(t *testing.T) {
 	if _, err := e.Run(t.Context(), s.ID, "first", RunOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	writePromptFixture(t, path, marker+"\u200b")
+	writePromptFixture(t, path, marker+"\u202e")
 	if _, err := e.Run(t.Context(), s.ID, "prepared", RunOptions{Rules: &driver.RuleBundle{}}); err != nil {
 		t.Fatal(err)
 	}
@@ -58,7 +58,7 @@ func TestEngineChildRuleScanBeforeDispatch(t *testing.T) {
 			}})
 			var got []injectscan.Result
 			e.observeScan = func(r injectscan.Result) { got = append(got, r) }
-			writePromptFixture(t, filepath.Join(e.ConfigDir, "AGENTS.md"), "rejected\u200b")
+			writePromptFixture(t, filepath.Join(e.ConfigDir, "AGENTS.md"), "rejected\u202e")
 			opts := RunOptions{Rules: &driver.RuleBundle{}}
 			if mode == "hosted" {
 				opts.Tasks.Dispatch = func(context.Context, []driver.TaskWork) ([]driver.TaskResult, error) {

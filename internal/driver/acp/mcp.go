@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
-	"errors"
 	"net"
 	"strconv"
 	"sync/atomic"
@@ -220,10 +219,7 @@ func (b *taskBridge) serve(conn net.Conn) {
 // approval. Parent identity, permission intersection, depth, node count,
 // child approvals and scheduler slot ownership stay in Core's TaskHooks.
 func (b *taskBridge) start(ctx context.Context, call *mcpCall, hooks driver.TaskHooks) <-chan driver.TaskResult {
-	timeout := 10 * time.Minute
-	if hooks.ToolTimeout > 0 {
-		timeout = min(timeout, hooks.ToolTimeout)
-	}
+	timeout := driver.HostToolTimeout(call.models == nil, hooks.ToolTimeout)
 	call.task.Deadline = time.Now().Add(timeout)
 	settled := make(chan driver.TaskResult, 1)
 	go func(host driver.MCPTaskHost) {
@@ -264,8 +260,8 @@ func (b *taskBridge) response(result driver.TaskResult) any {
 	text := out.Models
 	if text == "" || out.Err != nil {
 		s := out.Text
-		if len(s) > 10000 {
-			end := 10000
+		if len(s) > driver.MaxTaskResultBytes {
+			end := driver.MaxTaskResultBytes
 			for !utf8.RuneStart(s[end]) {
 				end--
 			}
@@ -273,19 +269,7 @@ func (b *taskBridge) response(result driver.TaskResult) any {
 		}
 		data := map[string]string{"result": s}
 		out.Node.AddReceipt(data)
-		if out.Err != nil {
-			var code driver.SelectionError
-			switch {
-			case errors.As(out.Err, &code):
-				data["error"] = string(code)
-			case errors.Is(out.Err, context.Canceled):
-				data["error"] = "cancelled"
-			case errors.Is(out.Err, context.DeadlineExceeded):
-				data["error"] = "deadline_exceeded"
-			default:
-				data["error"] = "task_failed"
-			}
-		}
+		out.AddToolError(data, "task_failed")
 		raw, _ := json.Marshal(data)
 		text = string(raw)
 	}

@@ -259,9 +259,9 @@ func TestTreeInputCommitAndReplay(t *testing.T) {
 	config, listener := configHome(t), newTestListener()
 	log := historyDiskLog(t, config)
 	var confirmed []session.TreeEvent
-	hook := logHook{TreeLog: log}
+	hook := logHook{SQLiteStore: log}
 	hook.append = func(ctx context.Context, id string, seq int64, typ string, payload json.RawMessage) (session.TreeEvent, error) {
-		row, err := log.AppendEvent(ctx, id, seq, typ, payload)
+		row, err := appendFixtureEvent(log, ctx, id, seq, typ, payload)
 		if err == nil && (typ == runStarted || typ == taskAdmitted) {
 			return row, session.ErrTreeCommitUnknown
 		}
@@ -271,7 +271,7 @@ func TestTreeInputCommitAndReplay(t *testing.T) {
 		confirmed = append(confirmed, candidate)
 		return log.ConfirmEvent(ctx, id, candidate)
 	}
-	hot := startTestCore(t, config, listener, handoffSeedLog{hook}, nil)
+	hot := startTestCore(t, config, listener, hook, nil)
 	tree := hot.tree(treeID)
 	defer hot.releaseTree(tree)
 	tree.state = emptyTree(treeID)
@@ -346,14 +346,14 @@ func TestTreeInputCommitAndReplay(t *testing.T) {
 	for _, source := range []struct {
 		peer *localipc.Client
 		from int64
-	}{{versionedPeer(t, listener, 6, "tree"), 0}, {live, 2}} {
+	}{{versionedPeer(t, listener, localipc.GroupCore), 0}, {live, 2}} {
 		if got := subscribeWire(t, source.peer, "cached", treeID, source.from); got.HeadSeq != 5 || got.Mode != "replay" {
 			t.Fatalf("cached boundary = %+v", got)
 		}
 		checkWire(source.peer, "cached", rows[source.from:])
 	}
 	// Copy only the committed events. Ordinary replay must not read a body.
-	coldLog := session.NewMemoryTreeLog()
+	coldLog := memorySQLite(t)
 	for _, row := range rows {
 		appendSelectionTestRow(t, coldLog, treeID, row.Seq-1, row.Type, row.Payload)
 	}
@@ -387,16 +387,16 @@ func TestTreeInputOnlyConfirmsOriginalPayload(t *testing.T) {
 		t.Run(phase, func(t *testing.T) {
 			treeID := session.NewID()
 			root, _ := treeInputFixture(t, treeID, 1)
-			log, listener := session.NewMemoryTreeLog(), newTestListener()
+			log, listener := memorySQLite(t), newTestListener()
 			alter := func(row session.TreeEvent) session.TreeEvent {
 				row.Payload = bytes.Replace(row.Payload, []byte(root.Input.Ref.SHA256), bytes.Repeat([]byte("a"), 64), 1)
 				return row
 			}
 			appends, confirms := 0, 0
-			hook := logHook{TreeLog: log}
+			hook := logHook{SQLiteStore: log}
 			hook.append = func(ctx context.Context, id string, seq int64, typ string, raw json.RawMessage) (session.TreeEvent, error) {
 				appends++
-				event, err := log.AppendEvent(ctx, id, seq, typ, raw)
+				event, err := appendFixtureEvent(log, ctx, id, seq, typ, raw)
 				if err != nil {
 					t.Fatal(err)
 				}

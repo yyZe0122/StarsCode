@@ -1,7 +1,6 @@
 package claude
 
 import (
-	"errors"
 	"os"
 	"path/filepath"
 	"slices"
@@ -55,8 +54,7 @@ func TestClaudeToolResultOwnershipAndPrivacy(t *testing.T) {
 		t.Fatal(got, err)
 	}
 	closeTree(t, h)
-	spec := driver.TurnSpec{Selection: driver.Selection{BackendRef: h.Ref()}, ResumeHandoff: &driver.ResumePoint{}}
-	if _, err := (Driver{}).Resume(t.Context(), h.Ref(), spec); !errors.Is(err, driver.HandoffResumeUnverified) {
-		t.Fatal(err)
+	if (Driver{}).Describe().ProgressProof {
+		t.Fatal("unverified handoff resume advertised")
 	}
 }

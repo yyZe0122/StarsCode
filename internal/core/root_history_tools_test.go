@@ -18,13 +18,13 @@ func TestRootHistoryProjectsToolsDespiteDistantAndOverlappingCalls(t *testing.T)
 		t.Run(fmt.Sprintf("disk=%t", disk), func(t *testing.T) {
 			config, dir := t.TempDir(), t.TempDir()
 			writeTaskTreeConfig(t, config, "http://127.0.0.1", taskTreeChat(4, 16, 0))
-			log := &historyLogProbe{treeLog: session.NewMemoryTreeLog()}
+			log := &historyLogProbe{treeLog: memorySQLite(t)}
 			if disk {
 				log.treeLog = historyDiskLog(t, config)
 			}
 			synctest.Test(t, func(t *testing.T) {
 				c, listener, d := startInteractionFixture(t, config, log)
-				client := versionedPeer(t, listener, 7, localipc.RootHistory)
+				client := versionedPeer(t, listener, localipc.GroupCore)
 				run, root := openInteractionRoot(t, c, d, localipc.StartTurnParams{Workspace: dir})
 				root.opts.Emit(driver.Event{Type: "thinking", Text: "思考"})
 				root.opts.Emit(driver.Event{Type: "delta", TaskID: run.TreeID, Text: "根正文"})
@@ -126,30 +126,30 @@ func TestRootHistoryProjectsToolsDespiteDistantAndOverlappingCalls(t *testing.T)
 
 func TestRootHistoryCapabilityLeavesExistingCoreClientsUsable(t *testing.T) {
 	config, dir := t.TempDir(), t.TempDir()
-	log := session.NewMemoryTreeLog()
+	log := memorySQLite(t)
 	treeID := session.NewID()
 	start := rootViewRecordedStart(t, dir, treeID)
 	appendRootViewRun(t, log, treeID, 0, start, "legacy client excerpt")
 	listener := newTestListener()
 	startTestCore(t, config, listener, log, nil)
 
-	cliCaps := []string{localipc.HumanInteractions, localipc.LatestRoot, "tree", localipc.TurnRules, localipc.TurnSelection}
-	cli := versionedPeer(t, listener, 6, append(slices.Clone(cliCaps), localipc.RootHistory)...)
-	if ack := cli.Negotiated(); ack.Minor != 6 || !slices.Equal(ack.Capabilities, cliCaps) {
-		t.Fatalf("1.6 capability set = %+v", ack)
+	cliCaps := []string{localipc.GroupCore}
+	cli := versionedPeer(t, listener, cliCaps...)
+	if ack := cli.Negotiated(); ack.Minor != localipc.ProtocolMinor || !slices.Equal(ack.Capabilities, cliCaps) {
+		t.Fatalf("CLI capability set = %+v", ack)
 	}
 	latest := resultWire[localipc.LatestRootResult](t, callWire(t, cli, "latest", localipc.LatestRoot, localipc.LatestRootParams{Workspace: dir}), "latest")
 	if latest.RootID != treeID {
-		t.Fatalf("1.6 latest_root = %+v", latest)
+		t.Fatalf("CLI latest_root = %+v", latest)
 	}
 
-	tuiCaps := []string{localipc.HumanInteractions, localipc.LatestRoot, localipc.ListRoots, localipc.RootView, "tree", localipc.TurnHandoff, localipc.TurnSelection}
-	tui := versionedPeer(t, listener, 7, tuiCaps...)
-	if ack := tui.Negotiated(); ack.Minor != 7 || !slices.Equal(ack.Capabilities, tuiCaps) {
-		t.Fatalf("previous 1.7 TUI capability set = %+v", ack)
+	tuiCaps := []string{localipc.GroupCore}
+	tui := versionedPeer(t, listener, tuiCaps...)
+	if ack := tui.Negotiated(); ack.Minor != localipc.ProtocolMinor || !slices.Equal(ack.Capabilities, tuiCaps) {
+		t.Fatalf("TUI capability set = %+v", ack)
 	}
 	view := rootViewWire(t, tui, localipc.RootViewParams{Workspace: dir, TreeID: treeID})
 	if view.RunID != start.RunID || view.HeadSeq != 3 || view.RootReply.Text != "legacy client excerpt" {
-		t.Fatalf("previous 1.7 TUI root_view = %+v", view)
+		t.Fatalf("TUI root_view = %+v", view)
 	}
 }

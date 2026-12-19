@@ -68,9 +68,9 @@ func TestTurnDiagnosticsReceiptAndReplay(t *testing.T) {
 		"protocol":"openai-chat","options":{"baseURL":"https://SENSITIVE-host.invalid","apiKey":"SENSITIVE-secret"},
 		"models":{"model":{}}}}}`)
 	synctest.Test(t, func(t *testing.T) {
-		log, l := session.NewMemoryTreeLog(), newTestListener()
-		hook := logHook{TreeLog: log, append: func(ctx context.Context, id string, seq int64, typ string, p json.RawMessage) (session.TreeEvent, error) {
-			row, err := log.AppendEvent(ctx, id, seq, typ, p)
+		log, l := memorySQLite(t), newTestListener()
+		hook := logHook{SQLiteStore: log, append: func(ctx context.Context, id string, seq int64, typ string, p json.RawMessage) (session.TreeEvent, error) {
+			row, err := appendFixtureEvent(log, ctx, id, seq, typ, p)
 			if err == nil && typ == runStarted {
 				return row, session.ErrTreeCommitUnknown
 			}
@@ -114,7 +114,7 @@ func TestTurnDiagnosticsTerminal(t *testing.T) {
 			config, dir := configHome(t), t.TempDir()
 			writeCoreConfig(t, config, "https://SENSITIVE-host.invalid")
 			synctest.Test(t, func(t *testing.T) {
-				log := session.NewMemoryTreeLog()
+				log := memorySQLite(t)
 				c := startTestCore(t, config, newTestListener(), log, func(_ context.Context, _, dir string, _ agent.OpenOptions) (workspaceEngine, error) {
 					e := &testEngine{dir: dir, store: session.NewMemory()}
 					e.run = func(ctx context.Context, _ driver.TurnRequest, opts driver.TurnOptions) (string, error) {
@@ -173,10 +173,10 @@ func TestTurnDiagnosticsCommitFailure(t *testing.T) {
 			config, dir := configHome(t), t.TempDir()
 			writeCoreConfig(t, config, "https://SENSITIVE-host.invalid")
 			synctest.Test(t, func(t *testing.T) {
-				log := session.NewMemoryTreeLog()
+				log := memorySQLite(t)
 				broken := errors.New("SENSITIVE-storage-error")
 				var run localipc.StartTurnResult
-				hook := logHook{TreeLog: log, append: func(ctx context.Context, id string, seq int64, typ string, p json.RawMessage) (session.TreeEvent, error) {
+				hook := logHook{SQLiteStore: log, append: func(ctx context.Context, id string, seq int64, typ string, p json.RawMessage) (session.TreeEvent, error) {
 					if typ == runStarted {
 						var row startRecord
 						if err := json.Unmarshal(p, &row); err != nil {
@@ -187,7 +187,7 @@ func TestTurnDiagnosticsCommitFailure(t *testing.T) {
 					if typ == fault {
 						return session.TreeEvent{}, broken
 					}
-					return log.AppendEvent(ctx, id, seq, typ, p)
+					return appendFixtureEvent(log, ctx, id, seq, typ, p)
 				}}
 				c := startTestCore(t, config, newTestListener(), hook, memoryFactory)
 				receipt, err := c.StartTurn(localipc.StartTurnParams{Workspace: dir, Input: "SENSITIVE-input"})
@@ -229,7 +229,7 @@ func TestTurnDiagnosticsUnavailable(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer owner.Close(t.Context())
-		log := session.NewMemoryTreeLog()
+		log := memorySQLite(t)
 		c := startTestCore(t, config, newTestListener(), log, memoryFactory)
 		if _, err := c.LogsLive(0); !errors.Is(err, errDiagnosticsUnavailable) {
 			t.Fatalf("expected an unavailable writer, got %v", err)

@@ -45,7 +45,7 @@ func TestNativeTaskProfileRef(t *testing.T) {
 				providerapi.ToolCall{ID: "resume", Name: "task", Arguments: `{"prompt":"inspect","task_id":"old","independent":true}`})
 		}
 		tail := req.Messages[len(req.Messages)-4:]
-		for i, want := range []driver.SelectionError{driver.ProfileConflict, driver.BindingMismatch, driver.PermissionUnsupported, driver.ProfileConflict} {
+		for i, want := range []driver.SelectionError{driver.ProfileConflict, driver.BindingMismatch, driver.ProfileConflict, driver.ProfileConflict} {
 			body := toolResultBody(t, tail[i])
 			if body["error"] != string(want) || body["task_id"] != "" {
 				t.Errorf("wrong rejection or unexpected local fallback for %s: %v", tail[i].ToolCallID, body)
@@ -86,23 +86,26 @@ func TestNativeTaskProfileRef(t *testing.T) {
 			return driver.Selection{Driver: driver.NativeID}, true
 		},
 		Dispatch: func(_ context.Context, work []driver.TaskWork) ([]driver.TaskResult, error) {
-			if len(work) != 2 {
+			if len(work) != 3 {
 				t.Fatalf("unexpected independent batch size %d", len(work))
 			}
 			batch = work
-			return []driver.TaskResult{{Err: driver.ProfileConflict}, {Err: driver.ProfileConflict}}, nil
+			return []driver.TaskResult{{Err: driver.ProfileConflict}, {Err: driver.ProfileConflict}, {Err: driver.ProfileConflict}}, nil
 		},
 	}}
-	if _, err := e.Run(t.Context(), parent.ID, "start", opts); err != nil || len(batch) != 2 {
+	if _, err := e.Run(t.Context(), parent.ID, "start", opts); err != nil || len(batch) != 3 {
 		t.Fatalf("expected one independent batch, got %d tasks, %v", len(batch), err)
 	}
 	if !slices.Equal(lookups, []string{"old"}) {
 		t.Fatalf("unexpected lookup before admission: %v", lookups)
 	}
-	for i, id := range []string{"", "old"} {
+	project := ref
+	project.Scope = driver.ProjectScope
+	for i, id := range []string{"", "", "old"} {
 		w := batch[i]
 		if w.Prompt != "inspect" || w.Spec.TaskID != id || w.Spec.Selection != (driver.Selection{}) ||
-			i == 0 && (w.Spec.ProfileRef == nil || *w.Spec.ProfileRef != ref) || i == 1 && w.Spec.ProfileRef != nil || w.Run == nil {
+			i == 0 && (w.Spec.ProfileRef == nil || *w.Spec.ProfileRef != ref) ||
+			i == 1 && (w.Spec.ProfileRef == nil || *w.Spec.ProfileRef != project) || i == 2 && w.Spec.ProfileRef != nil || w.Run == nil {
 			t.Errorf("incorrect Native dispatch: %+v", w)
 		}
 	}

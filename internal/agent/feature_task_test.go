@@ -408,7 +408,7 @@ func TestIndependentTaskDispatchAndOrderedSaves(t *testing.T) {
 			}})
 			done := make(chan error, 1)
 			go func() {
-				_, err := engine.executeTools(ctx, s.ID, token, registry, tools.Env{}, calls, RunOptions{})
+				_, err := engine.executeTools(ctx, s.ID, token, registry, tools.Env{PermissionTier: driver.TierFull}, calls, RunOptions{})
 				done <- err
 				close(done)
 			}()
@@ -495,6 +495,100 @@ func selectHostedNativeFixture(t *testing.T, engine *Engine, parent session.Sess
 		t.Error(err)
 	}
 	return selection
+}
+
+func TestTaskPermissionRulesAndScopedApproval(t *testing.T) {
+	for _, mode := range []string{"direct", "hosted", "missing bridge", "escalation"} {
+		t.Run(mode, func(t *testing.T) {
+			parent := runTestProvider{stream: func(_ context.Context, req providerapi.CompletionRequest, h providerapi.StreamHandler) error {
+				if req.Messages[len(req.Messages)-1].Role == providerapi.RoleTool {
+					return respond(h, "done")
+				}
+				return respond(h, "", providerapi.ToolCall{ID: "child", Name: "task", Arguments: `{"prompt":"run"}`})
+			}}
+			engine, root := newMemoryTestEngine(t, runBinding(parent))
+			engine.Config.MaxIterations = 8
+			policy, err := tools.ParsePermissionRules(tools.PermissionRules{
+				Deny: []string{"write(denied.txt)"}, Ask: []string{"write(guarded.txt)"}, Allow: []string{"write"},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			engine.permissionRules = policy
+			childCalls := 0
+			enableChildModel(engine, runTestProvider{stream: func(_ context.Context, req providerapi.CompletionRequest, h providerapi.StreamHandler) error {
+				childCalls++
+				if req.Messages[len(req.Messages)-1].Role == providerapi.RoleTool {
+					return respond(h, "child done")
+				}
+				return respond(h, "",
+					providerapi.ToolCall{ID: "deny", Name: "write", Arguments: `{"path":"denied.txt","content":"forbidden"}`},
+					providerapi.ToolCall{ID: "ask", Name: "write", Arguments: `{"path":"guarded.txt","content":"approved"}`})
+			}})
+			approvals := 0
+			approve := func(_ context.Context, req driver.ApprovalRequest) (driver.ApprovalDecision, error) {
+				approvals++
+				if req.Effects != driver.FileWrite || !strings.Contains(req.Summary, "guarded.txt") || strings.Contains(req.Summary, "approved") {
+					t.Errorf("unexpected approval %+v", req)
+				}
+				return driver.Allow, nil
+			}
+			opts := RunOptions{PermissionTier: driver.TierFull, Approve: approve}
+			if mode != "direct" {
+				if mode == "escalation" {
+					opts.PermissionTier = driver.TierWork
+				}
+				opts.Approve = func(context.Context, driver.ApprovalRequest) (driver.ApprovalDecision, error) {
+					t.Error("hosted child used parent approval")
+					return driver.Deny, nil
+				}
+				opts.Tasks.Dispatch = func(ctx context.Context, work []driver.TaskWork) ([]driver.TaskResult, error) {
+					selected := selectHostedNativeFixture(t, engine, root, work[0])
+					selected.PermissionTier, selected.BackendRef = driver.TierFull, session.NewID()
+					node := driver.AdmittedNode{ParentRef: driver.ParentRef{TaskID: selected.BackendRef, Seq: 2}, ParentTaskID: root.ID,
+						Selection: selected, Budget: driver.TaskBudget{Duration: time.Minute}}
+					turn := driver.TurnOptions{TaskStarted: func(driver.RuleSummary) (driver.RuleReceipt, error) { return nil, nil }}
+					if mode != "missing bridge" {
+						turn.Approve = approve
+					}
+					text, err := work[0].Run(ctx, node, turn)
+					if (mode == "escalation") != errors.Is(err, driver.PermissionEscalation) || mode != "escalation" && err != nil {
+						t.Errorf("child run: %v", err)
+					}
+					return []driver.TaskResult{{Node: node, Text: text, Err: err, Executed: true}}, nil
+				}
+			}
+			if _, err := engine.Run(t.Context(), root.ID, "start", opts); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := os.Stat(filepath.Join(root.Workspace, "denied.txt")); !errors.Is(err, os.ErrNotExist) {
+				t.Fatal("explicit denial bypassed", err)
+			}
+			data, err := os.ReadFile(filepath.Join(root.Workspace, "guarded.txt"))
+			if mode == "missing bridge" || mode == "escalation" {
+				if !errors.Is(err, os.ErrNotExist) || approvals != 0 || mode == "escalation" && childCalls != 0 {
+					t.Fatal("unauthorized child execution", approvals, childCalls, err)
+				}
+			} else if err != nil || string(data) != "approved" || approvals != 1 {
+				t.Fatal("approval lost", approvals, err)
+			}
+		})
+	}
+}
+
+func TestEnginePermissionRuleBindingRequiredForCandidate(t *testing.T) {
+	engine, root := newMemoryTestEngine(t, testBinding(providerapi.CompletionResponse{}))
+	selection := driver.Selection{Driver: driver.NativeID, Model: root.Model, Role: root.Kind, Mode: driver.Agent,
+		PermissionTier: driver.TierFull, PermissionRules: driver.PermissionRuleSummary{SHA256: "different", Restricted: true}}
+	if id, err := engine.NewSelectedSession(t.Context(), selection); id != "" || !errors.Is(err, driver.BindingMismatch) {
+		t.Fatal("created a session before checking rules", id, err)
+	}
+	if _, err := engine.Run(t.Context(), root.ID, "start", RunOptions{Candidate: true, Selection: &selection}); !errors.Is(err, driver.BindingMismatch) {
+		t.Fatal("candidate dropped expected rules", err)
+	}
+	if len(sessionRecords(t, engine, root.ID)) != 0 {
+		t.Fatal("candidate persisted input before policy validation")
+	}
 }
 
 func TestRunTaskRejectsForeignTaskID(t *testing.T) {

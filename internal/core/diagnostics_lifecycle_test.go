@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/yyZe0122/starscode/v2/internal/diagnostics"
@@ -19,6 +20,11 @@ func requireOnlyDiagnosticStorage(t *testing.T, dir string) {
 	path := filepath.Join(dir, "platform")
 	for _, name := range []string{"v2", "logs"} {
 		entries, err := os.ReadDir(path)
+		if name == "logs" {
+			entries = slices.DeleteFunc(entries, func(e os.DirEntry) bool {
+				return !e.IsDir() && (e.Name() == "core.db" || e.Name() == "core.db-wal" || e.Name() == "core.db-shm" || e.Name() == "core.db.lock")
+			})
+		}
 		if err != nil || len(entries) != 1 || entries[0].Name() != name || !entries[0].IsDir() {
 			t.Fatalf("expected only %s under %s, got %v, %v", name, path, entries, err)
 		}

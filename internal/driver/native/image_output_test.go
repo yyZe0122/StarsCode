@@ -31,7 +31,7 @@ func TestNativeImageCallback(t *testing.T) {
 	if _, err := runner.RunTurn(t.Context(), driver.TurnRequest{Input: "A"}, opts); err != nil {
 		t.Fatal(err)
 	}
-	handle := NewDriver(engine).handle("session", driver.TurnSpec{})
+	handle := NewDriver(engine, Binding{}).handle("session", driver.TurnSpec{})
 	if _, err := handle.RunTurn(t.Context(), "B", opts); err != nil || received != "AB" {
 		t.Fatalf("callbacks=%q err=%v", received, err)
 	}

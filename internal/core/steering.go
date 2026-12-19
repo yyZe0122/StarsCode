@@ -80,6 +80,11 @@ func (c *Core) lockSteering(ctx context.Context, t *turnTree, workspace string) 
 }
 
 func (c *Core) SteerTurn(id string, p localipc.SteerTurnParams) (localipc.SteerTurnResult, error) {
+	return commandHost{c, c.life}.SteerTurn(id, p)
+}
+
+func (h commandHost) SteerTurn(id string, p localipc.SteerTurnParams) (localipc.SteerTurnResult, error) {
+	c := h.Core
 	var zero localipc.SteerTurnResult
 	if !c.beginActivity() {
 		return zero, errClosing
@@ -95,6 +100,9 @@ func (c *Core) SteerTurn(id string, p localipc.SteerTurnParams) (localipc.SteerT
 	}
 	defer t.mu.Unlock()
 	s, r := t.state, t.lease.Load()
+	if s.archivedAt != "" {
+		return zero, errSessionArchived
+	}
 	if c.steerMode(t, p.RunID) == "disabled" || p.StartSeq != s.calls[t.id].seq || p.BindingSeq != s.selectionSeq {
 		return zero, errSteerStale
 	}
@@ -109,7 +117,7 @@ func (c *Core) SteerTurn(id string, p localipc.SteerTurnParams) (localipc.SteerT
 		return zero, err
 	}
 	row := steerQueuedRecord{p.RunID, id, p.StartSeq, p.BindingSeq, input}
-	if err := c.commitWithConfirmation(r.root.ctx, r.root.cleanup, t, steerQueued, row); err != nil {
+	if err := c.commitWithConfirmation(localipc.WithCommand(r.root.ctx, h.command), r.root.cleanup, t, steerQueued, row); err != nil {
 		if t.problem != nil {
 			return zero, errRunUnresolved
 		}
@@ -127,6 +135,11 @@ func (c *Core) SteerTurn(id string, p localipc.SteerTurnParams) (localipc.SteerT
 }
 
 func (c *Core) WithdrawSteer(p localipc.WithdrawSteerParams) error {
+	return commandHost{c, c.life}.WithdrawSteer(p)
+}
+
+func (h commandHost) WithdrawSteer(p localipc.WithdrawSteerParams) error {
+	c := h.Core
 	if !c.beginActivity() {
 		return errClosing
 	}
@@ -138,6 +151,9 @@ func (c *Core) WithdrawSteer(p localipc.WithdrawSteerParams) error {
 	}
 	defer t.mu.Unlock()
 	s, r := t.state, t.lease.Load()
+	if s.archivedAt != "" {
+		return errSessionArchived
+	}
 	e, ok := s.steers[p.SteerID]
 	if !ok || e.RunID != p.RunID {
 		return errNotFound
@@ -145,7 +161,7 @@ func (c *Core) WithdrawSteer(p localipc.WithdrawSteerParams) error {
 	if !e.pending() && e.state != steerHeld || r != nil && s.active == "" {
 		return localipc.CommandError("steer_not_withdrawable")
 	}
-	if err := c.commit(c.life, t, steerState, steerStateRecord{e.RunID, e.SteerID, steerWithdrawn}); err != nil {
+	if err := c.commit(localipc.WithCommand(c.life, h.command), t, steerState, steerStateRecord{e.RunID, e.SteerID, steerWithdrawn}); err != nil {
 		if t.problem != nil {
 			return errRunUnresolved
 		}
@@ -318,6 +334,15 @@ func (r *turn) continuation() (localipc.StartTurnParams, *steerContinuation) {
 	}
 	next := &steerContinuation{owner: r, source: steerSource{RunID: r.id, IDs: slices.Clone(s.pendingSteers)}}
 	p := localipc.StartTurnParams{Workspace: r.workspace, SessionID: new(r.tree.id), PromptLanguage: r.promptLanguage, MediaOutput: true, VideoInput: true, AllowRecall: true}
+	// Preserve requested and effective policy even when the role itself
+	// forces Plan. The committed selection must still match exactly.
+	p.Mode = new(string(s.selection.RequestedMode))
+	if s.selection.EffectiveTier().Mode() == s.selection.RequestedMode {
+		p.PermissionTier = new(string(s.selection.EffectiveTier()))
+	}
+	if b := s.rootEvidence(); b.ExplicitEffort {
+		p.Effort = new(b.TurnEffort)
+	}
 	var parts []string
 	for _, id := range next.source.IDs {
 		e := s.steers[id]
@@ -345,20 +370,22 @@ func (s *treeState) steerCredentials(before, after *providerconfig.Snapshot) boo
 		return true
 	}
 	b := s.rootEvidence()
-	refs := []string{b.Compact.Model, b.Drawing.Dedicated.Model}
+	var refs []string
+	for _, target := range []compactBinding{b.Compact, b.Drawing.Dedicated} {
+		if target.Unavailable == "" && target.Model != "" {
+			refs = append(refs, target.Model)
+		}
+	}
 	if s.selection.Driver == driver.NativeID {
 		refs = append(refs, s.selection.Model)
 	}
 	for _, ref := range refs {
-		if ref == "" {
-			continue
-		}
-		old, err := before.Resolve(ref)
-		if err != nil {
-			return false
-		}
+		old, previousErr := before.Resolve(ref)
 		current, err := after.Resolve(ref)
-		if err != nil || old.APIKey != current.APIKey || old.CompletionPath != current.CompletionPath || !maps.Equal(old.Headers, current.Headers) {
+		if err != nil && ref != s.selection.Model {
+			continue // An unavailable auxiliary service cannot receive this turn.
+		}
+		if previousErr != nil || err != nil || old.APIKey != current.APIKey || old.CompletionPath != current.CompletionPath || !maps.Equal(old.Headers, current.Headers) {
 			return false
 		}
 	}
@@ -366,7 +393,7 @@ func (s *treeState) steerCredentials(before, after *providerconfig.Snapshot) boo
 }
 
 func (c *Core) resumeSteers(p localipc.StartTurnParams, next *steerContinuation) {
-	if _, err := c.startTurnWithSteers(p, nil, next); err == nil {
+	if _, err := c.startTurnWithSteers(c.life, p, nil, next); err == nil {
 		return
 	}
 	t := next.owner.tree
@@ -386,10 +413,9 @@ func (c *Core) resumeSteers(p localipc.StartTurnParams, next *steerContinuation)
 	}
 }
 
-func (r *turn) configureSteering(start startRecord) {
+func (r *turn) configureSteering(start startRecord, adapter driverAdapter) {
 	r.steered = start.SteeredFrom != nil
-	if start.WorkflowAttempt == nil && !start.hasMedia() && start.CandidateCount == 0 &&
-		(start.Selection.Driver == driver.NativeID || start.Selection.Driver == providerconfig.CodexDriver) {
+	if adapter.liveSteering && start.WorkflowAttempt == nil && !start.hasMedia() && start.CandidateCount == 0 {
 		r.steerReady = make(chan struct{}, 1)
 	}
 }

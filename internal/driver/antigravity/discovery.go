@@ -68,6 +68,15 @@ func runQuery(ctx context.Context, launch agentenv.Launch, args ...string) (raw 
 		return nil, errStream
 	}
 	if err := waitForExit(ctx, p); err != nil {
+		// A refused command can return a structured diagnosis and exit nonzero.
+		// Preserve the exit code when the envelope offers no specific cause.
+		var reply providerconfig.Fields
+		if ctx.Err() == nil && reply.UnmarshalJSON(raw) == nil {
+			diagnosis := resultFailure(reply)
+			if f := providerapi.FailureOf(diagnosis); f != nil && (f.Code == "not_authenticated" || f.Code == "permission_denied") {
+				return nil, diagnosis
+			}
+		}
 		return nil, err
 	}
 	return raw, nil
@@ -76,7 +85,13 @@ func runQuery(ctx context.Context, launch agentenv.Launch, args ...string) (raw 
 func parseModelList(raw []byte) ([]agentenv.OfficialModel, error) {
 	// Fields rejects duplicate keys, non-UTF-8 output and trailing JSON.
 	var reply providerconfig.Fields
-	if reply.UnmarshalJSON(raw) != nil || reply["status"] != "SUCCESS" || reply["num_turns"] != json.Number("0") {
+	if reply.UnmarshalJSON(raw) != nil {
+		return nil, errModelList
+	}
+	if err := resultFailure(reply); err != nil {
+		return nil, err
+	}
+	if reply["num_turns"] != json.Number("0") {
 		return nil, errModelList
 	}
 	command, _ := reply["command"].(providerconfig.Fields)

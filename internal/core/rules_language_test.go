@@ -17,7 +17,7 @@ import (
 	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
-func TestRuleLanguageEmptyOnlyAdmission(t *testing.T) {
+func TestRuleLanguageOfficialAdmission(t *testing.T) {
 	config, dir := t.TempDir(), t.TempDir()
 	program := filepath.Join(config, "never-installed.exe")
 	writeSelectionConfig(t, config, fmt.Sprintf(`{"model":"test/model","provider":{
@@ -37,8 +37,14 @@ func TestRuleLanguageEmptyOnlyAdmission(t *testing.T) {
 		for _, lang := range []promptlang.Language{promptlang.ZH, promptlang.EN} {
 			p := localipc.StartTurnParams{Workspace: dir, Driver: &target.id, Model: &target.model, PromptLanguage: lang}
 			writeCoreRule(t, config, providerconfig.AgentsFilename, "<!-- starscode:defaults -->\n")
-			_, err := c.chooseRoot(p, dir, driver.Selection{}, nil, treeLimits{}, false)
-			requireCode(t, err, "rules_error")
+			choices, err := c.chooseRoot(p, dir, driver.Selection{}, nil, treeLimits{}, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			c.releaseSnapshot(choices[0].snapshot)
+			if rules := choices[0].spec.Rules; rules.Text == "" || rules.Summary().Delivery.State != driver.RulesPrepared {
+				t.Fatalf("%s %q: expected prepared rules", target.id, lang)
+			}
 			writeCoreRule(t, config, providerconfig.AgentsFilename, "")
 			roots, err := c.chooseRoot(p, dir, driver.Selection{}, nil, treeLimits{}, false)
 			if err != nil {

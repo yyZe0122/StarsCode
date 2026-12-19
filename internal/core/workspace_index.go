@@ -5,13 +5,14 @@ import (
 	"context"
 	"errors"
 	"slices"
-	"time"
+
 	"unicode"
 
-	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
 	"github.com/yyZe0122/starscode/v2/internal/session"
 )
+
+const indexTimeLayout = "2006-01-02T15:04:05.000000000Z"
 
 // ListWorkspaces groups all verified roots before applying the exclusive cursor.
 func (c *Core) ListWorkspaces(ctx context.Context, p localipc.ListWorkspacesParams) (localipc.ListWorkspacesResult, error) {
@@ -21,6 +22,19 @@ func (c *Core) ListWorkspaces(ctx context.Context, p localipc.ListWorkspacesPara
 	groups, partial, err := c.indexWorkspaces(ctx)
 	if err != nil {
 		return localipc.ListWorkspacesResult{}, err
+	}
+	if p.Worktrees && !c.ephemeral {
+		// Also expose a created checkout before its first successful start.
+		records, err := c.RootWorktrees().ListAll()
+		if err != nil {
+			return localipc.ListWorkspacesResult{}, commandError(errStorage, err)
+		}
+		for _, m := range records {
+			key := workspaceKey(m.DirectoryID)
+			if _, found := groups[key]; !found && m.Status == session.RootWorktreeActive {
+				groups[key] = indexedWorkspace{path: m.Directory, project: worktreeProject(m), updatedAt: m.CreatedAt}
+			}
+		}
 	}
 	page, err := packWorkspacePage(groups, partial, p)
 	if err := c.indexPageError(ctx, err); err != nil {
@@ -32,7 +46,7 @@ func (c *Core) ListWorkspaces(ctx context.Context, p localipc.ListWorkspacesPara
 func packWorkspacePage(groups map[string]indexedWorkspace, partial bool, p localipc.ListWorkspacesParams) (localipc.ListWorkspacesResult, error) {
 	keys := make([]string, 0, len(groups))
 	for key := range groups {
-		if key > p.AfterKey {
+		if key > p.AfterKey && (p.Worktrees || groups[key].project.WorktreeState != session.RootWorktreeCleaned) {
 			keys = append(keys, key)
 		}
 	}
@@ -41,8 +55,16 @@ func packWorkspacePage(groups map[string]indexedWorkspace, partial bool, p local
 	page := localipc.ListWorkspacesResult{Workspaces: make([]localipc.WorkspaceSummary, n), Partial: partial}
 	for i, key := range keys[:n] {
 		w := groups[key]
+		var project localipc.WorkspaceProject
+		if p.Worktrees {
+			project = w.project
+			if project.ProjectID == "" {
+				project = mainProject(w.path, key)
+			}
+		}
 		page.Workspaces[i] = localipc.WorkspaceSummary{
-			WorkspaceKey: key, Workspace: w.path, TreeCount: w.treeCount, UpdatedAt: w.updatedAt.Format(time.RFC3339Nano),
+			WorkspaceProject: project,
+			WorkspaceKey:     key, Workspace: w.path, TreeCount: w.treeCount, UpdatedAt: w.updatedAt.Format(indexTimeLayout),
 		}
 	}
 	// Escaped paths can fill the frame before the item limit. EncodeFrame
@@ -65,15 +87,6 @@ func (c *Core) ListSessions(ctx context.Context, p localipc.ListSessionsParams) 
 	if p.Limit < 0 || p.Limit > localipc.WorkspaceIndexLimit {
 		return localipc.ListSessionsResult{}, localipc.CommandError("protocol_error")
 	}
-	trees, partial, err := c.indexSessions(ctx, p.Workspace)
-	if p.AgentStatus && errors.Is(err, session.ErrTreeCorrupt) {
-		partial, err = true, nil
-	}
-	if err != nil {
-		return localipc.ListSessionsResult{}, err
-	}
-	// The scan has released its activity. Keep title reads interruptible
-	// during shutdown as well as on cancellation of this connection.
 	if !c.beginActivity() {
 		return localipc.ListSessionsResult{}, errClosing
 	}
@@ -83,9 +96,21 @@ func (c *Core) ListSessions(ctx context.Context, p localipc.ListSessionsParams) 
 	stop := context.AfterFunc(c.life, func() { cancel(errClosing) })
 	defer stop()
 
-	slices.SortFunc(trees, func(a, b indexedSession) int { return cmp.Compare(a.TreeID, b.TreeID) })
 	limit := cmp.Or(p.Limit, localipc.WorkspaceIndexLimit)
+	trees, partial, err := c.sessionPage(ctx, p, limit+1)
+	if err != nil {
+		return localipc.ListSessionsResult{}, err
+	}
 	page := localipc.ListSessionsResult{Sessions: make([]localipc.SessionSummary, 0, min(len(trees), limit)), Partial: partial}
+	var project localipc.WorkspaceProject
+	if p.Worktrees && len(trees) > 0 {
+		w := trees[0].readScope
+		if w.worktree.ID != "" {
+			project = worktreeProject(w.worktree)
+		} else {
+			project = mainProject(w.path, workspaceKey(w.id))
+		}
+	}
 	for _, tree := range trees {
 		if tree.TreeID <= p.AfterID {
 			continue
@@ -94,28 +119,48 @@ func (c *Core) ListSessions(ctx context.Context, p localipc.ListSessionsParams) 
 			page.Truncated, page.NextAfterID = true, page.Sessions[limit-1].TreeID
 			break
 		}
-		row := localipc.SessionSummary{
-			TreeID: tree.TreeID, UpdatedAt: tree.UpdatedAt.Format(time.RFC3339Nano), HeadSeq: tree.headSeq,
+		row := localipc.SessionSummary{WorkspaceProject: project,
+			TreeID: tree.TreeID, TreeKind: tree.index.kind(), UpdatedAt: tree.UpdatedAt.Format(indexTimeLayout), HeadSeq: tree.headSeq,
+		}
+		if p.Archived {
+			row.ArchivedAt = row.UpdatedAt
+		}
+		// A stopped tree may have an unconfirmed head in SQLite.
+		c.mu.Lock()
+		live := c.trees[tree.TreeID]
+		c.mu.Unlock()
+		if live != nil {
+			if !live.mu.lockUntil(ctx) {
+				return localipc.ListSessionsResult{}, context.Cause(ctx)
+			}
+			problem := live.problem
+			live.mu.Unlock()
+			if problem != nil {
+				return localipc.ListSessionsResult{}, problem
+			}
+		}
+		row.Title, err = c.sessionLabel(ctx, tree, tree.title)
+		if !p.OmitPin {
+			row.PinnedAt = tree.pinned
 		}
 		if p.AgentStatus {
-			err = c.sessionStatus(ctx, tree, &row)
-			if err != nil {
-				// A damaged or concurrently removed tree cannot vouch for
-				// its title, binding or state. Keep the original page cursor.
-				page.Partial = true
-				row.Title, row.Agent, row.State = "会话 "+tree.TreeID[:8], "unknown", "unknown"
-				err = nil
-			}
-		} else {
-			row.Title, err = c.sessionTitle(ctx, tree)
+			c.sessionStatus(tree, &row)
 		}
 		if err := c.indexPageError(ctx, err); err != nil {
 			return localipc.ListSessionsResult{}, err
 		}
 		page.Sessions = append(page.Sessions, row)
 	}
-	// Even 50 maximally escaped 64-rune titles fit in one frame.
-	_, err = localipc.EncodeFrame(localipc.Result{RequestID: longestHistoryRequestID, Value: page})
+	// Escaped project paths and branch names also count toward this frame.
+	for {
+		_, err = localipc.EncodeFrame(localipc.Result{RequestID: longestHistoryRequestID, Value: page})
+		n := len(page.Sessions)
+		if !errors.Is(err, localipc.ErrFrameSize) || n <= 1 {
+			break
+		}
+		page.Sessions = page.Sessions[:n-1]
+		page.Truncated, page.NextAfterID = true, page.Sessions[n-2].TreeID
+	}
 	if err := c.indexPageError(ctx, err); err != nil {
 		return localipc.ListSessionsResult{}, err
 	}
@@ -135,69 +180,23 @@ func (c *Core) indexPageError(ctx context.Context, err error) error {
 	return nil
 }
 
-func (c *Core) sessionStatus(ctx context.Context, tree indexedSession, row *localipc.SessionSummary) error {
-	var latest session.TreeEvent
-	var renamed string
-	s, err := c.replayExecution(ctx, executionHead{tree.TreeSummary, tree.headSeq}, func(_ *treeState, event session.TreeEvent, record any) error {
-		if event.Seq == 1 {
-			start := record.(startRecord)
-			if !tree.workspace.matches(start.Workspace, start.WorkspaceID) {
-				return errStorage
-			}
-		}
-		if rename, ok := record.(renameRecord); ok {
-			latest, renamed = event, rename.Title
-		}
-		return nil
-	})
-	if err != nil {
-		return err
-	}
-	if latest.Seq != 0 {
-		if _, err := c.confirmStoredEvent(ctx, tree.TreeID, latest); err != nil {
-			return err
-		}
-	}
-	row.Title, err = c.sessionLabel(ctx, tree, renamed)
-	if err != nil {
-		return err
-	}
-	// Only the effective binding advances on an applied handoff or a
-	// committed candidate switch. The latest start may be an attempt.
-	row.Agent = "unknown"
-	switch s.selection.Driver {
-	case driver.NativeID, "codex", "claude", v2Antigravity:
-		row.Agent = s.selection.Driver
-	case v2ACPDriver:
-		p := s.rootBackends[identityOf(s.selection)].acpProfile
-		if p.localCommand() || p.Name == v2KimiProfile && p == c.history[v2ACPDriver].profile {
-			row.Agent = p.Name
-		}
-	}
-	row.State = s.runs[s.lastRun]
+func (c *Core) sessionStatus(tree indexedSession, row *localipc.SessionSummary) {
+	x := tree.index
+	row.Agent, row.State = x.Agent, x.State
 	if row.State == running {
 		t := c.tree(tree.TreeID)
 		lease := t.lease.Load()
 		c.releaseTree(t)
 		switch {
-		case s.instance != c.instance && lease == nil:
+		case x.Instance != c.instance && lease == nil:
 			row.State = "unresolved"
-		case s.instance != c.instance || lease == nil || lease.id != s.active:
+		case x.Instance != c.instance || lease == nil || lease.id != x.Run:
 			// The live tree may already have advanced beyond this prefix.
 			row.State = "unknown"
-		case len(s.view.Pending) > 0:
+		case x.Waiting:
 			row.State = waiting
 		}
 	}
-	return nil
-}
-
-func (c *Core) sessionTitle(ctx context.Context, tree indexedSession) (string, error) {
-	renamed, err := c.renamedTitle(ctx, tree)
-	if err != nil {
-		return "", err
-	}
-	return c.sessionLabel(ctx, tree, renamed)
 }
 
 func (c *Core) sessionLabel(ctx context.Context, tree indexedSession, renamed string) (string, error) {

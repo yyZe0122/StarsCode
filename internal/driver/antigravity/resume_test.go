@@ -2,17 +2,24 @@ package antigravity
 
 import (
 	"errors"
-	"strings"
 	"testing"
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
+	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
 func TestResumeHandoffNotSupported(t *testing.T) {
-	d := Driver{conversation: "019c0000-0000-7000-8000-000000000001"}
-	ref := strings.Repeat("1", 32)
-	spec := driver.TurnSpec{Selection: driver.Selection{BackendRef: ref}, ResumeHandoff: &driver.ResumePoint{}}
-	if _, err := d.Resume(t.Context(), ref, spec); !errors.Is(err, driver.HandoffResumeUnverified) {
+	if (Driver{}).Describe().ProgressProof {
+		t.Fatal("unverified handoff resume advertised")
+	}
+}
+
+func TestAntigravityRejectsChildrenAndImagesBeforeLaunch(t *testing.T) {
+	spec := driver.TurnSpec{Child: true, Selection: driver.Selection{Driver: ID, RequestedMode: driver.Agent, Mode: driver.Agent, Permission: driver.MutatingEffects}}
+	if _, err := (Driver{}).Open(t.Context(), spec); !errors.Is(err, driver.PermissionUnsupported) {
+		t.Fatal(err)
+	}
+	if _, err := new(Handle).RunTurn(t.Context(), "", driver.TurnOptions{Media: new(providerapi.MediaRef)}); !errors.Is(err, driver.PermissionUnsupported) {
 		t.Fatal(err)
 	}
 }

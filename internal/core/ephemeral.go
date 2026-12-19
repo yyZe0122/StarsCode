@@ -5,7 +5,6 @@ import (
 	"net"
 
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
-	"github.com/yyZe0122/starscode/v2/internal/session"
 )
 
 // EphemeralOptions configures the in-memory Core. Native ask_user is off by default.
@@ -28,7 +27,7 @@ func StartEphemeralWithOptions(ctx context.Context, configDir string, opts Ephem
 	if err != nil {
 		return nil, nil, err
 	}
-	c, err := assembleCore(configDir, drivers, startOptions{log: session.NewMemoryTreeLog()}, true)
+	c, err := assembleCore(ctx, configDir, drivers, startOptions{}, true)
 	if err != nil {
 		return nil, nil, err
 	}

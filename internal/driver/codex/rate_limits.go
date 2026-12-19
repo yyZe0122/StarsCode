@@ -11,6 +11,7 @@ import (
 	"github.com/yyZe0122/starscode/v2/internal/platform/agentenv"
 	"github.com/yyZe0122/starscode/v2/internal/platform/proctree"
 	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
+	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
 // AccountRateLimits contains only quota data. A reset credit's expiry is
@@ -63,7 +64,7 @@ func ReadRateLimits(ctx context.Context, launch agentenv.Launch, reuse func([32]
 		cleanup, stop := proctree.TeardownContext(ctx, proctree.TeardownDeadline(ctx))
 		defer stop()
 		if e := rpc.shutdown(cleanup).Err; e != nil {
-			result, err = AccountRateLimits{}, e
+			result, err = AccountRateLimits{}, errors.Join(err, providerapi.WithFailure(e, providerapi.OfficialFailure(ID, "process_exit")))
 		}
 	}()
 	check := func(m rpcMessage) error {
@@ -74,13 +75,19 @@ func ReadRateLimits(ctx context.Context, launch agentenv.Launch, reuse func([32]
 	}
 	identity := func() ([32]byte, error) {
 		raw, err := rpc.call(ctx, "account/read", map[string]bool{"refreshToken": false}, check, nil)
+		if err != nil {
+			return [32]byte{}, err
+		}
 		var response providerconfig.Fields
-		if err != nil || response.UnmarshalJSON(raw) != nil {
-			return [32]byte{}, errors.New("account unavailable")
+		if response.UnmarshalJSON(raw) != nil {
+			return [32]byte{}, discoveryError(errors.New("invalid Codex account response"))
+		}
+		if account, present := response["account"]; present && account == nil {
+			return [32]byte{}, providerapi.WithFailure(errors.New("sign in to Codex to read rate limits"), providerapi.OfficialFailure(ID, "not_authenticated"))
 		}
 		a, ok := response["account"].(providerconfig.Fields)
 		if !ok {
-			return [32]byte{}, errors.New("account unavailable")
+			return [32]byte{}, discoveryError(errors.New("invalid Codex account"))
 		}
 		userID, _ := a["userId"].(string)
 		if a["type"] != "chatgpt" || strings.TrimSpace(userID) == "" {
@@ -120,7 +127,11 @@ func ReadRateLimits(ctx context.Context, launch agentenv.Launch, reuse func([32]
 		group.LimitID = key
 		rpc.rateLimits.Merge(group)
 	}
-	if current, err := identity(); err != nil || current != owner {
+	current, err := identity()
+	if err != nil {
+		return AccountRateLimits{}, err
+	}
+	if current != owner {
 		return AccountRateLimits{}, errors.New("account changed")
 	}
 	return rpc.rateLimits, nil

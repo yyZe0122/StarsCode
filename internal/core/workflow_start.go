@@ -35,9 +35,14 @@ type workflowTurn struct {
 }
 
 func (c *Core) WorkflowStart(params localipc.WorkflowStartParams) (localipc.StartTurnResult, error) {
-	return c.startTurn(localipc.StartTurnParams{Workspace: params.Workspace, Input: params.Input, VideoInput: params.VideoInput, PromptLanguage: params.PromptLanguage},
+	return commandHost{c, c.life}.WorkflowStart(params)
+}
+
+func (h commandHost) WorkflowStart(params localipc.WorkflowStartParams) (localipc.StartTurnResult, error) {
+	c := h.Core
+	return c.startTurnWithSteers(h.command, localipc.StartTurnParams{Workspace: params.Workspace, Input: params.Input, VideoInput: params.VideoInput, PromptLanguage: params.PromptLanguage},
 		&workflowTurn{access: profileAccess{noCandidates: params.NoProfileCandidates, noAntigravity: true},
-			ref: params.Ref, mainModel: params.MainModel, seed: params.SeedAttachment, noMediaOutput: !params.MediaOutput})
+			ref: params.Ref, mainModel: params.MainModel, seed: params.SeedAttachment, noMediaOutput: !params.MediaOutput}, nil)
 }
 
 // The frozen graph permits at most one non-text output per node. Only
@@ -248,9 +253,10 @@ func (r *turn) workflowProfile(ref driver.ProfileRef) (*agentprofile.ProfileV1, 
 
 // Only explicit launch and policy rejections from Resume precede delivery
 // of the turn. A timeout or an arbitrary transport error is inconclusive.
-func workflowLaunchRejected(id string, err error) bool {
-	return (id == providerconfig.CodexDriver || id == providerconfig.ClaudeDriver) &&
-		launchFailureCode(err) != "" && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded)
+func (a driverAdapter) workflowLaunchRejected(err error) bool {
+	return a.launchRejection != nil && a.launchRejection(err) != "" &&
+		!errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) &&
+		!errors.Is(err, driver.HandoffUnconfirmed) && !errors.Is(err, localipc.CommandError(driver.HandoffUnconfirmed))
 }
 
 func (c *Core) continueWorkflow(r *turn) {

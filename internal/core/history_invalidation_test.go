@@ -26,7 +26,7 @@ func TestHistoryInvalidationQueuedReplies(t *testing.T) {
 			config, dir := t.TempDir(), t.TempDir()
 			synctest.Test(t, func(t *testing.T) {
 				log := historyDiskLog(t, config)
-				_, p, run := deleteRootFixture(t, config, dir, log)
+				_, p, run := archivedDeleteFixture(t, config, dir, log)
 				id, other := p.TreeID, session.NewID()
 				appendRootViewRun(t, log, other, 0, rootViewRecordedStart(t, dir, other), "other reply")
 				var storage treeLog = log
@@ -43,11 +43,11 @@ func TestHistoryInvalidationQueuedReplies(t *testing.T) {
 				}
 				l := newTestListener()
 				startTestCore(t, config, l, storage, nil)
-				manager := versionedPeer(t, l, 7, localipc.SessionManage)
+				manager := versionedPeer(t, l, localipc.GroupCore)
 				server, peer := net.Pipe()
 				l.incoming <- server
-				reader, err := localipc.NewClient(peer, localipc.Hello{Major: 1, Minor: 7,
-					Capabilities: []string{localipc.RootHistory, localipc.TaskHistory, localipc.TurnRules}})
+				reader, err := localipc.NewClient(peer, localipc.Hello{Major: localipc.ProtocolMajor, Minor: localipc.ProtocolMinor,
+					Capabilities: []string{localipc.GroupCore}})
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -69,7 +69,7 @@ func TestHistoryInvalidationQueuedReplies(t *testing.T) {
 				queue("root", localipc.RootHistory, root)
 				root.IncludeInput = false
 				queue("plain", localipc.RootHistory, root)
-				root.HeadSeq++
+				root.HeadSeq = p.BaseHeadSeq + 1
 				queue("invalid", localipc.RootHistory, root)
 				queue("other", localipc.RootHistory, localipc.RootHistoryParams{Workspace: dir, TreeID: other, HeadSeq: 3})
 				if tc.code == "delete_incomplete" {
@@ -131,14 +131,14 @@ func TestHistoryInvalidationQueuedReplies(t *testing.T) {
 func TestHistoryInvalidationColdReadAcrossReseed(t *testing.T) {
 	config, dir := t.TempDir(), t.TempDir()
 	log := historyDiskLog(t, config)
-	_, p, run := deleteRootFixture(t, config, dir, log)
+	_, p, run := archivedDeleteFixture(t, config, dir, log)
 	l := newTestListener()
 	hook := pausedDeleteHistory{log, make(chan struct{}, 1), make(chan struct{})}
 	startTestCore(t, config, l, hook, nil)
 	resume := sync.OnceFunc(func() { close(hook.resume) })
 	defer resume()
-	reader := versionedPeer(t, l, 7, localipc.TaskHistory)
-	manager := versionedPeer(t, l, 7, localipc.SessionManage, localipc.RootHistory)
+	reader := versionedPeer(t, l, localipc.GroupCore)
+	manager := versionedPeer(t, l, localipc.GroupCore)
 	if err := reader.HistoryInputRead("old", localipc.HistoryInputReadParams{
 		Workspace: dir, TreeID: p.TreeID, TaskID: p.TreeID, RunID: run, AdmissionSeq: 1, HeadSeq: 2,
 	}); err != nil {

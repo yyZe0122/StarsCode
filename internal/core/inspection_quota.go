@@ -137,7 +137,7 @@ func (i *inspection) queryQuota(p localipc.OfficialQuotaReadParams, target provi
 			return !p.Refresh && old.owner == owner && old.installation == entry.installation && old.report.SavedRevision == p.ExpectedRevision && time.Now().Before(old.expires)
 		})
 		if err != nil {
-			return entry, localipc.CommandError("remote_unavailable")
+			return entry, quotaFailure(err)
 		}
 		if limits.RateLimits == nil {
 			return old, nil
@@ -146,7 +146,7 @@ func (i *inspection) queryQuota(p localipc.OfficialQuotaReadParams, target provi
 	} else {
 		usage, err := antigravity.ReadUsage(i.ctx, launch)
 		if err != nil {
-			return entry, localipc.CommandError("remote_unavailable")
+			return entry, quotaFailure(err)
 		}
 		for _, group := range usage.Groups {
 			g := localipc.QuotaGroup{GroupName: group.Name, Buckets: []localipc.QuotaBucket{}}
@@ -172,6 +172,13 @@ func (i *inspection) queryQuota(p localipc.OfficialQuotaReadParams, target provi
 		}
 	}
 	return entry, nil
+}
+
+func quotaFailure(err error) error {
+	if knownFailure(err) != nil {
+		return err
+	}
+	return localipc.CommandError("remote_unavailable")
 }
 
 func codexGroups(limits codex.AccountRateLimits) []localipc.QuotaGroup {

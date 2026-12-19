@@ -16,17 +16,9 @@ import (
 func TestDiagnosticsIPCNegotiation(t *testing.T) {
 	l := newTestListener()
 	startTestCore(t, t.TempDir(), l, nil, memoryFactory)
-	cli := []string{localipc.HumanInteractions, localipc.LatestRoot, "tree", localipc.TurnRules, localipc.TurnSelection}
-	old := versionedPeer(t, l, 6, append(cli, localipc.DiagnosticsLogs)...)
-	if ack := old.Negotiated(); ack.Minor != 6 || !slices.Equal(ack.Capabilities, cli) {
-		t.Fatalf("CLI handshake: %+v", ack)
-	}
-	tui := []string{
-		localipc.HumanInteractions, localipc.LatestRoot, localipc.ListRoots, localipc.RootHistory,
-		localipc.RootView, "tree", localipc.TurnHandoff, localipc.TurnSelection,
-	}
-	if ack := versionedPeer(t, l, 7, tui...).Negotiated(); !slices.Equal(ack.Capabilities, tui) {
-		t.Fatalf("unrequested capability: %+v", ack)
+	main := versionedPeer(t, l, localipc.GroupCore)
+	if ack := main.Negotiated(); ack.Mode != localipc.ModePersistent || !slices.Equal(ack.Capabilities, []string{localipc.GroupCore}) {
+		t.Fatalf("persistent handshake: %+v", ack)
 	}
 
 	c, conn, err := StartEphemeral(t.Context(), t.TempDir())
@@ -34,14 +26,14 @@ func TestDiagnosticsIPCNegotiation(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer c.Close()
-	peer, err := localipc.NewClient(conn, localipc.Hello{Major: 1, Minor: 7,
-		Capabilities: []string{"tree", localipc.ConfigCatalog, localipc.ConfigManage, localipc.DiagnosticsLogs}})
+	peer, err := localipc.NewClient(conn, localipc.Hello{Major: localipc.ProtocolMajor, Minor: localipc.ProtocolMinor,
+		Capabilities: []string{localipc.GroupCore, localipc.GroupProfiles}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer peer.Close()
-	if ack := peer.Negotiated(); ack.InstanceID != c.InstanceID() ||
-		!slices.Equal(ack.Capabilities, []string{localipc.ConfigCatalog, localipc.DiagnosticsLogs, "tree"}) {
+	if ack := peer.Negotiated(); ack.Mode != localipc.ModeEphemeral || ack.InstanceID != c.InstanceID() ||
+		!slices.Equal(ack.Capabilities, []string{localipc.GroupCore, localipc.GroupProfiles}) {
 		t.Fatalf("ephemeral handshake: %+v", ack)
 	}
 }
@@ -50,12 +42,12 @@ func openDiagnosticsIPC(t *testing.T, dir string) (*Core, *localipc.Client, *loc
 	t.Helper()
 	l := newTestListener()
 	c := startTestCore(t, dir, l, nil, memoryFactory)
-	caps := []string{localipc.ConfigCatalog, localipc.ConfigManage, localipc.DiagnosticsLogs, "tree"}
-	main := versionedPeer(t, l, 7, caps...)
-	logs := versionedPeer(t, l, 7, localipc.DiagnosticsLogs)
+	caps := []string{localipc.GroupCore, localipc.GroupProfiles}
+	main := versionedPeer(t, l, caps...)
+	logs := versionedPeer(t, l, localipc.GroupDiagnostics)
 	a, b := main.Negotiated(), logs.Negotiated()
 	if a.InstanceID != c.InstanceID() || b.InstanceID != a.InstanceID || !slices.Equal(a.Capabilities, caps) ||
-		!slices.Equal(b.Capabilities, []string{localipc.DiagnosticsLogs}) {
+		!slices.Equal(b.Capabilities, []string{localipc.GroupDiagnostics}) {
 		t.Fatalf("main and diagnostic handshakes: %+v, %+v", a, b)
 	}
 	return c, main, logs

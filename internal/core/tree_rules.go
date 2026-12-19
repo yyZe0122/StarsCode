@@ -160,6 +160,9 @@ func validRuleSource(source driver.RuleSource, ref driver.ProfileRef) bool {
 	if source.ProfileRef != nil {
 		return false
 	}
+	if source.Level == driver.TurnRules {
+		return source.File == "system_prompt"
+	}
 	if source.Level == driver.GlobalRules || source.Level == driver.ProjectRules {
 		return source.File == providerconfig.AgentsFilename
 	}
@@ -190,7 +193,7 @@ func (s *treeState) nativeTaskStart(e driver.Event) bool {
 func (s *treeState) checkTaskRules(row outputRecord, history v2DriverRules) error {
 	driverID := s.calls[row.Event.TaskID].selection.Driver
 	if row.Event.Type == "task_start" && history[driverID].official {
-		if row.Rules == nil || driverID == v2ACPDriver && row.Rules.Bytes != 0 {
+		if row.Rules == nil {
 			return fmt.Errorf("missing committed %s child rules", history[driverID].name)
 		}
 		return row.Rules.validate(driverID, s.nodes[row.Event.TaskID].profile.Ref, s.promptLanguage, history)
@@ -218,9 +221,6 @@ func (s *treeState) checkRulesReceipt(row rulesReceiptRecord) error {
 		return driver.InvalidHandoff
 	}
 	selected := s.calls[row.TaskID].selection
-	if s.rootBackends[identityOf(selected)].acpProfile.Name != "" {
-		return errors.New("named ACP profiles cannot acknowledge nonempty system rules")
-	}
 	method := driver.NativeSystemPrompt
 	if selected.Driver != "" && selected.Driver != driver.NativeID {
 		method = driver.DriverInput
@@ -259,12 +259,6 @@ func (s *treeState) rulesReady(taskID string) bool {
 			}
 			if start.rules.Bytes != 0 {
 				return false
-			}
-			if taskID == s.view.TreeID {
-				bound := s.rootBackends[identityOf(s.calls[taskID].selection)]
-				if bound.acpProfile.Name != "" && !bound.ruleFree {
-					return false
-				}
 			}
 			return true
 		}

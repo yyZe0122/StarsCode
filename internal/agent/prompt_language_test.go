@@ -371,7 +371,7 @@ func TestNativePromptLanguageToolResults(t *testing.T) {
 			e.Config.Task = nil
 			e.mcp.Servers = map[string]providerconfig.MCPServer{"demo": {}}
 			e.mcpClients[root.ID+"/demo"] = &mcpConnection{session: testMCPResult{data: json.RawMessage(mcpBody)}, cancel: func() {}}
-			opts := RunOptions{PromptLanguage: lang,
+			opts := RunOptions{PromptLanguage: lang, PermissionTier: driver.TierFull,
 				RecallContext: func(_ context.Context, a driver.RecallArgs) (driver.RecallResult, error) {
 					if a.Keyword != "原文" {
 						t.Errorf("changed keyword %q", a.Keyword)
@@ -399,7 +399,7 @@ func TestNativePromptLanguageToolResults(t *testing.T) {
 }
 
 func TestNativePromptLanguageTaskTruncation(t *testing.T) {
-	full := strings.Repeat("Keep 原文🌟", 1200)
+	full := strings.Repeat("Keep 原文🌟", 2100)
 	out := driver.TaskResult{Text: full, Err: errors.New(full)}
 	en, zh := taskResult("", out), taskResult(promptlang.ZH, out)
 	if !en.Failed || !zh.Failed || en.Digest != zh.Digest {
@@ -411,7 +411,7 @@ func TestNativePromptLanguageTaskTruncation(t *testing.T) {
 			t.Errorf("unexpected %s task error code: %q", lang, body["error"])
 		}
 		text := body["result"]
-		if len(text) > 10000 || !utf8.ValidString(text) || !strings.HasPrefix(text, "Keep 原文") || !strings.HasSuffix(text, "原文🌟") ||
+		if len(text) > 24<<10 || !utf8.ValidString(text) || !strings.HasPrefix(text, "Keep 原文") || !strings.HasSuffix(text, "原文🌟") ||
 			!strings.Contains(text, lang.Text("输出已截断", "output truncated")) {
 			t.Errorf("wrong %s result truncation (%d bytes)", lang, len(text))
 		}

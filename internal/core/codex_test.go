@@ -7,7 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
+
 	"net"
 	"os"
 	"os/exec"
@@ -43,6 +43,13 @@ type coreFixtureBuild struct {
 var codexFixture, claudeFixture coreFixtureBuild
 
 func TestMain(m *testing.M) {
+	// The inspection decoy records any process start, including --version.
+	if exe, err := os.Executable(); err == nil && filepath.Base(exe) == inspectionDecoy {
+		if err := os.WriteFile(exe+".started", []byte("started"), 0o600); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+		}
+		os.Exit(7)
+	}
 	status := m.Run()
 	for _, fixture := range []*coreFixtureBuild{&codexFixture, &claudeFixture} {
 		if root := fixture.install.root; root != "" {
@@ -101,7 +108,7 @@ func buildCoreFixture(name, pkg string) (coreFixtureInstall, error) {
 
 type codexCase struct {
 	config, work string
-	log          *session.TreeLog
+	log          *session.SQLiteStore
 	setup        codexfixture.Scenario
 	host         *Core
 }
@@ -122,10 +129,10 @@ func (install coreFixtureInstall) codexScenario(t *testing.T, behavior, configFi
 			t.Fatal(err)
 		}
 	}
-	f.setup.Approval = approval
+	f.setup.Approval, f.setup.Full = approval, !approval
 	f.writeConfig(t, install.path, configFields)
 	f.setBehavior(t, behavior)
-	f.log, err = session.OpenTreeLog(f.config)
+	f.log, err = diskSQLite(t, f.config)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -245,22 +252,7 @@ func (f *codexCase) awaitMethod(t *testing.T, method string) {
 
 func readCodexTree(t *testing.T, log treeLog, treeID string) []session.TreeEvent {
 	t.Helper()
-	replay, err := log.OpenReplay(t.Context(), treeID, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer replay.Close()
-	var events []session.TreeEvent
-	for {
-		page, err := replay.Next(t.Context(), 64)
-		if err != nil && err != io.EOF {
-			t.Fatal(err)
-		}
-		events = append(events, page...)
-		if len(page) == 0 || err == io.EOF {
-			return events
-		}
-	}
+	return readTree(t, log.Database(), treeID)
 }
 
 const codexUsageFields = providerapi.UsageInput | providerapi.UsageOutput | providerapi.UsageTotal | providerapi.UsageCacheRead | providerapi.UsageCacheWrite | providerapi.UsageReasoning
@@ -371,7 +363,7 @@ func TestCodexStartupAndAdmission(t *testing.T) {
 		{name: "MCP elicitation missing", behavior: "no-mcp-elicitation", code: "engine_error", detail: "effective configuration", probes: 1, launches: 1},
 		{name: "user input missing", behavior: "no-user-input", code: "engine_error", detail: "effective configuration", probes: 1, launches: 1},
 		{name: "requirements", behavior: "bad-requirements", code: "engine_error", detail: "managed requirements", probes: 1, launches: 1},
-		{name: "finite steps", fields: `,"chat":{"max_iterations":1}`, code: "step_limit_unsupported", detail: "step_limit_unsupported"},
+		{name: "Native step limit", fields: `,"chat":{"max_iterations":50}`},
 		{name: "plan", change: func(p *localipc.StartTurnParams) { p.Mode = new("plan") }, code: "strict_plan_unsupported", detail: "strict_plan_unsupported"},
 		{name: "explore", change: func(p *localipc.StartTurnParams) { p.Role = new("explore") }, code: "strict_plan_unsupported", detail: "strict_plan_unsupported"},
 		{name: "MCP disabled", fields: `,"mcp":{"enabled":false}`, code: "permission_unsupported", detail: "permission_unsupported"},
@@ -388,7 +380,7 @@ func TestCodexStartupAndAdmission(t *testing.T) {
 			}
 			log := f.log
 			if test.memory {
-				log = session.NewMemoryTreeLog()
+				log = memorySQLite(t)
 			}
 			policy := allowFixturePolicy
 			if test.policy != "" || test.unreadablePolicy {
@@ -414,6 +406,16 @@ func TestCodexStartupAndAdmission(t *testing.T) {
 				test.change(&params)
 			}
 			result, err := c.StartTurn(params)
+			if test.code == "" {
+				if err != nil {
+					t.Fatal(err)
+				}
+				f.finish(t, result, completed)
+				if countMethod(f.methods(t), "turn/start") != 1 {
+					t.Fatal("expected exactly one Codex turn")
+				}
+				return
+			}
 			requireCode(t, err, localipc.CommandError(test.code))
 			if result != (localipc.StartTurnResult{}) || !strings.Contains(err.Error(), test.detail) {
 				t.Fatalf("admission = %+v, %v", result, err)
@@ -443,8 +445,12 @@ func TestCodexManagedApprovalPolicyUnion(t *testing.T) {
 	} {
 		t.Run(test.behavior, func(t *testing.T) {
 			f := install.scenario(t, test.behavior, "")
+			f.setup.Full = true
+			f.setBehavior(t, test.behavior)
 			c, _ := f.core(t, f.log, allowFixturePolicy)
-			run, err := c.StartTurn(f.params())
+			p := f.params()
+			p.PermissionTier = new("full")
+			run, err := c.StartTurn(p)
 			if test.rejection == "" {
 				if err != nil {
 					t.Fatal(err)
@@ -606,7 +612,7 @@ func TestCodexStreamIPCAndColdReplay(t *testing.T) {
 	if err := c.Close(); err != nil {
 		t.Fatal(err)
 	}
-	log, err := session.OpenTreeLog(f.config)
+	log, err := diskSQLite(t, f.config)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -630,20 +636,16 @@ func TestCodexStreamIPCAndColdReplay(t *testing.T) {
 	if !slices.Equal(inputs, wantInputs) {
 		t.Fatalf("backend received input %q, want %q", inputs, wantInputs)
 	}
-	encoded, err := os.ReadFile(filepath.Join(f.config, "platform", "v2", "trees", run.TreeID, "events.jsonl"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	for len(encoded) > 0 {
-		line, rest, ok := bytes.Cut(encoded, []byte{'\n'})
-		if !ok || len(line)+1 > 256<<10 || !json.Valid(line) || !utf8.Valid(line) {
-			t.Fatalf("invalid serialized v2 line with %d bytes including newline", len(line)+1)
+	for _, event := range readCodexTree(t, f.log, run.TreeID) {
+		line := event.Payload
+		if len(line) > 256<<10 || !json.Valid(line) || !utf8.Valid(line) {
+			t.Fatalf("invalid event payload of %d bytes", len(line))
 		}
 		if bytes.Contains(line, []byte(codexfixture.RPCSentinel)) || bytes.Contains(line, []byte(codexfixture.StderrSentinel)) ||
 			bytes.Contains(line, []byte(codexfixture.ImageSentinel)) {
 			t.Fatal("raw protocol detail, stderr or image path was stored in the v2 log")
 		}
-		encoded = rest
+
 	}
 	before := len(f.methods(t))
 	if err := c.Close(); err != nil {

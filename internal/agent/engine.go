@@ -23,9 +23,10 @@ import (
 )
 
 type Engine struct {
-	snapshot       *providerconfig.Snapshot
-	observeScan    injectscan.Observer
-	observeReclaim func(scope string, cleanupFailed bool)
+	snapshot        *providerconfig.Snapshot
+	permissionRules *tools.ParsedPermissionRules
+	observeScan     injectscan.Observer
+	observeReclaim  func(scope string, cleanupFailed bool)
 
 	life         context.Context
 	cancel       context.CancelFunc
@@ -70,16 +71,20 @@ type RunOptions struct {
 	ModelCall      driver.ModelCall
 	PromptLanguage promptlang.Language
 
-	Emit     func(Event)
-	Ask      func(context.Context, Question) (string, error)
-	Inbox    <-chan string
-	Steering *driver.Steering
-	Steered  bool
+	Emit           func(Event)
+	Ask            func(context.Context, Question) (string, error)
+	Approve        func(context.Context, driver.ApprovalRequest) (driver.ApprovalDecision, error)
+	PermissionTier driver.PermissionTier // Direct runs only. A bound selection owns its tier.
+	Inbox          <-chan string
+	Steering       *driver.Steering
+	Steered        bool
 
 	Effort              *string
 	Candidate           bool
 	CandidateRootBudget *driver.TaskBudget
 	CompactModel        string
+	SkipHistoryMedia    bool
+	CheckCompact        func() error
 
 	Attachments    []providerapi.MediaRef
 	Media          *providerapi.MediaRef
@@ -102,15 +107,17 @@ type RunOptions struct {
 	taskEnd        func(error)
 	taskParentID   string
 	taskWorkspace  string
+	permission     driver.Permission // Effective parent mask, including feature and worktree limits.
 	worktree       *os.Root
 }
 
 type OpenOptions struct {
-	Ephemeral      bool
-	MemorySessions *MemorySessions
-	Snapshot       *providerconfig.Snapshot
-	SessionDir     string
-	ObserveScan    injectscan.Observer
+	Ephemeral       bool
+	MemorySessions  *MemorySessions
+	Snapshot        *providerconfig.Snapshot
+	PermissionRules *tools.ParsedPermissionRules // Immutable for the lifetime of this workspace engine.
+	SessionDir      string
+	ObserveScan     injectscan.Observer
 
 	// ObserveReclaim may run concurrently during shell or stdio MCP teardown and must not block.
 	ObserveReclaim func(scope string, cleanupFailed bool)
@@ -145,6 +152,9 @@ func Open(ctx context.Context, configDir, workspace string, options OpenOptions)
 			return nil, err
 		}
 	}
+	if options.PermissionRules == nil {
+		options.PermissionRules = snapshot.PermissionRules
+	}
 	config, main := snapshot.Chat, snapshot.Main
 	life, cancel := context.WithCancel(ctx)
 	opened := false
@@ -156,7 +166,7 @@ func Open(ctx context.Context, configDir, workspace string, options OpenOptions)
 	e := &Engine{
 		Config: config, ConfigDir: dir, Workspace: workspace, Main: main, Roles: snapshot.Roles,
 		taskRoles: snapshot.TaskRoles(), mcp: snapshot.MCP, providers: map[string]binding{},
-		snapshot: snapshot, observeScan: options.ObserveScan, observeReclaim: options.ObserveReclaim,
+		snapshot: snapshot, permissionRules: options.PermissionRules, observeScan: options.ObserveScan, observeReclaim: options.ObserveReclaim,
 		life: life, cancel: cancel, mcpClients: map[string]*mcpConnection{},
 	}
 	if options.Snapshot == nil {
@@ -311,8 +321,21 @@ func (e *Engine) NewSession(ctx context.Context, mode session.Mode, model string
 }
 
 func (e *Engine) NewSelectedSession(ctx context.Context, selection driver.Selection) (string, error) {
+	if err := e.checkPermissionSelection(selection); err != nil {
+		return "", err
+	}
 	item, err := e.newSession(ctx, session.Mode(selection.Mode), selection.Model, selection.Role)
 	return item.ID, err
+}
+
+func (e *Engine) checkPermissionSelection(s driver.Selection) error {
+	if s.PermissionTier != "" && !s.PermissionTier.Valid() {
+		return driver.InvalidSelection
+	}
+	if s.PermissionRules != e.permissionRules.Summary() {
+		return driver.BindingMismatch
+	}
+	return nil
 }
 
 func (e *Engine) newSession(ctx context.Context, mode session.Mode, model, role string) (session.Session, error) {

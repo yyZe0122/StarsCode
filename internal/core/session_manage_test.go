@@ -1,7 +1,6 @@
 package core
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -27,6 +26,38 @@ func requireSessionTitle(t *testing.T, c *Core, dir, id string, head int64, titl
 	s := page.Sessions[0]
 	if s.TreeID != id || s.HeadSeq != head || s.Title != title {
 		t.Fatalf("unexpected session identity, head or title at %d", head)
+	}
+}
+
+func TestSessionMetadataAfterSteerWithdrawal(t *testing.T) {
+	for _, state := range []string{steerWithdrawn, steerApplied, "invalid"} {
+		t.Run(state, func(t *testing.T) {
+			id, dir, log := session.NewID(), t.TempDir(), memorySQLite(t)
+			start := rootViewRecordedStart(t, dir, id)
+			appendSelectionTestRow(t, log, id, 0, runStarted, start)
+			appendSelectionTestRow(t, log, id, 1, steerQueued, steerQueuedRecord{
+				RunID: start.RunID, SteerID: "hint", StartSeq: 1, BindingSeq: 1, Input: &inputRecord{Kind: inputUser, State: inputWithheld},
+			})
+			appendSelectionTestRow(t, log, id, 2, runFinished, finishRecord{RunID: start.RunID, State: failed})
+			appendSelectionTestRow(t, log, id, 3, steerState, steerStateRecord{RunID: start.RunID, SteerID: "hint", State: state})
+			appendSelectionTestRow(t, log, id, 4, rootRenamed, renameRecord{Title: "after withdrawal"})
+			appendSelectionTestRow(t, log, id, 5, rootPinned, rootStateRecord{})
+			c := startTestCore(t, t.TempDir(), newTestListener(), log, noACPBackend(t))
+			page, err := c.ListSessions(t.Context(), localipc.ListSessionsParams{Workspace: dir})
+			if state != steerWithdrawn {
+				_, err = c.RootView(localipc.RootViewParams{Workspace: dir, TreeID: id})
+				requireCode(t, err, errStorage)
+				return
+			}
+			if err != nil || page.Partial || len(page.Sessions) != 1 || page.Sessions[0].Title != "after withdrawal" ||
+				page.Sessions[0].PinnedAt != readTree(t, log, id)[5].At {
+				t.Fatalf("withdrawal hid the rename or pin: %+v, %v", page, err)
+			}
+			view, err := c.RootView(localipc.RootViewParams{Workspace: dir, TreeID: id})
+			if err != nil || view.RootView.PinnedAt != page.Sessions[0].PinnedAt {
+				t.Fatalf("cold replay disagrees with session metadata: %+v, %v", view, err)
+			}
+		})
 	}
 }
 
@@ -61,7 +92,7 @@ func TestRenameRootTitlesAndColdRead(t *testing.T) {
 			if err := c.RenameRoot(t.Context(), p); err != nil {
 				t.Fatal(err)
 			}
-			if title, err := c.sessionTitle(t.Context(), index[0]); err != nil || title != old {
+			if title, err := c.sessionLabel(t.Context(), index[0], index[0].title); err != nil || title != old {
 				t.Fatalf("title advanced past the scan: %v", err)
 			}
 			head := int64(4)
@@ -106,7 +137,7 @@ func TestRenameRootTitlesAndColdRead(t *testing.T) {
 }
 
 func TestRenameRootIdentityAndHead(t *testing.T) {
-	log, dir, other, id := session.NewMemoryTreeLog(), t.TempDir(), t.TempDir(), session.NewID()
+	log, dir, other, id := memorySQLite(t), t.TempDir(), t.TempDir(), session.NewID()
 	c := startTestCore(t, t.TempDir(), newTestListener(), log, nil)
 	start := rootViewRecordedStart(t, dir, id)
 	appendSelectionTestRow(t, log, id, 0, runStarted, start)
@@ -161,7 +192,7 @@ func TestRenameRootIdentityAndHead(t *testing.T) {
 }
 
 func TestRenameRootTitlePrivacy(t *testing.T) {
-	log, config, dir, id := session.NewMemoryTreeLog(), configHome(t), t.TempDir(), session.NewID()
+	log, config, dir, id := memorySQLite(t), configHome(t), t.TempDir(), session.NewID()
 	writeSelectionConfig(t, config, `{"model":"p/m","provider":{"p":{"options":{"baseURL":"https://example.invalid","apiKey":"synthetic-running"}}}}`)
 	c := startTestCore(t, config, newTestListener(), log, nil)
 	if _, err := c.loadSnapshot(); err != nil {
@@ -192,39 +223,19 @@ func TestRenameRootTitlePrivacy(t *testing.T) {
 	}
 }
 
-func TestRenameRootRefusesLinkedStorage(t *testing.T) {
-	for _, kind := range []string{"directory", "log"} {
-		t.Run(kind, func(t *testing.T) {
-			config, dir, id := t.TempDir(), t.TempDir(), session.NewID()
-			log := historyDiskLog(t, config)
-			appendRootViewRun(t, log, id, 0, rootViewRecordedStart(t, dir, id), "reply")
-			c := startTestCore(t, config, newTestListener(), log, nil)
-			if _, err := c.RootView(localipc.RootViewParams{Workspace: dir, TreeID: id}); err != nil {
-				t.Fatal(err)
-			}
-			tree := filepath.Join(config, "platform", "v2", "trees", id)
-			outside := filepath.Join(t.TempDir(), "outside")
-			target := outside
-			if kind == "directory" {
-				if err := os.Rename(tree, outside); err != nil {
-					t.Fatal(err)
-				}
-				linkDirectory(t, outside, tree)
-				target = filepath.Join(outside, "events.jsonl")
-			} else if err := os.Link(filepath.Join(tree, "events.jsonl"), outside); err != nil {
-				t.Fatal(err)
-			}
-			before, err := os.ReadFile(target)
-			if err != nil {
-				t.Fatal(err)
-			}
-			p := localipc.RenameRootParams{Workspace: dir, TreeID: id, BaseHeadSeq: 3, Title: "denied"}
-			requireCode(t, c.RenameRoot(t.Context(), p), errStorage)
-			after, err := os.ReadFile(target)
-			if err != nil || !bytes.Equal(before, after) {
-				t.Fatalf("rename changed linked storage: %v", err)
-			}
-		})
+func TestOpenRejectsLinkedPlatformDatabase(t *testing.T) {
+	config := t.TempDir()
+	db := historyDiskLog(t, config)
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(config, "platform", "v2", "core.db")
+	if err := os.Link(path, filepath.Join(t.TempDir(), "outside")); err != nil {
+		t.Fatal(err)
+	}
+	if other, err := diskSQLite(t, config); err == nil {
+		other.Close()
+		t.Fatal("linked database accepted")
 	}
 }
 
@@ -232,7 +243,7 @@ func TestRenameRootRechecksLeaseAndShutdown(t *testing.T) {
 	config, dir, id := t.TempDir(), t.TempDir(), session.NewID()
 	start := rootViewRecordedStart(t, dir, id)
 	synctest.Test(t, func(t *testing.T) {
-		log := session.NewMemoryTreeLog()
+		log := memorySQLite(t)
 		appendRootViewRun(t, log, id, 0, start, "reply")
 		c := startTestCore(t, config, newTestListener(), log, nil)
 		tree := c.tree(id)
@@ -268,11 +279,11 @@ func TestRenameRootTurnLease(t *testing.T) {
 	config, dir, other := t.TempDir(), t.TempDir(), t.TempDir()
 	writeCoreConfig(t, config, "https://example.invalid")
 	synctest.Test(t, func(t *testing.T) {
-		store := session.NewMemoryTreeLog()
+		store := memorySQLite(t)
 		preparing, resume := make(chan struct{}), make(chan struct{})
 		cleaning, retire := make(chan struct{}), make(chan struct{})
-		hook := logHook{TreeLog: store, append: func(ctx context.Context, id string, seq int64, typ string, raw json.RawMessage) (session.TreeEvent, error) {
-			row, err := store.AppendEvent(ctx, id, seq, typ, raw)
+		hook := logHook{SQLiteStore: store, append: func(ctx context.Context, id string, seq int64, typ string, raw json.RawMessage) (session.TreeEvent, error) {
+			row, err := appendFixtureEvent(store, ctx, id, seq, typ, raw)
 			if typ == runFinished && seq > 3 {
 				close(cleaning)
 				<-retire

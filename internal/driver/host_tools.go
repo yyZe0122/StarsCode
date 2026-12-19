@@ -73,7 +73,7 @@ func (s TurnSpec) CheckHostTools() error {
 	return nil
 }
 
-const TaskDescription = "Delegate separable work. Prefer a planet by exact profile_ref, omitting kind, effort and worktree. Only for auto_model planets choose a model by task and capabilities. Without a planet use defaults or select a model and effort. Explore is always read-only. Resume your own child with its task_id and prompt only."
+const TaskDescription = "Delegate separable work. Prefer a planet by exact profile_ref, omitting kind, effort and worktree. Choose an eligible model when appropriate. Without a planet use defaults or select a model and effort. Explore is always read-only. Resume your own child with its task_id and prompt only."
 
 const taskSchemaStart = `{"type":"object","required":["prompt"],"additionalProperties":false,"properties":{
 "prompt":{"type":"string","minLength":1,"pattern":"\\S"},"kind":{"type":"string","minLength":1`
@@ -94,7 +94,7 @@ func (d TaskDirectory) NativeTaskSchemaFor(lang promptlang.Language) string {
 "task_id":{"type":"string","minLength":1},"independent":{"type":"boolean"},"worktree":{"type":"boolean","description":"` + lang.Text("为新的可写 Native 子任务申请保留独立工作树", "Request a retained isolated checkout for a new writable Native child") + `"}}}`
 }
 
-const ListModelsDescription = "List eligible models for an auto_model planet by exact profile_ref, or for an ordinary child by kind and worktree. Only ordinary children accept effort. This local read does not verify online availability. Continue with next_offset."
+const ListModelsDescription = "List eligible models for a planet by exact profile_ref, or for an ordinary child by kind and worktree. Only ordinary children accept effort. This local read does not verify online availability. Continue with next_offset."
 
 var ListModelsSchema = listModelsSchema(promptlang.EN)
 
@@ -113,9 +113,9 @@ func HostToolText(lang promptlang.Language, name string, workflowStar bool) (des
 		if workflowStar {
 			return workflowTaskDescription(lang), workflowTaskSchema(lang)
 		}
-		return lang.Text("委派可拆分的工作。优先按精确的 profile_ref 选择行星，省略 kind、effort 和 worktree。仅对 auto_model 行星按任务和能力选模。不选行星时可用默认值或指定模型及推理强度。explore 始终只读。续接自己的子任务时只传 task_id 和 prompt。", TaskDescription), TaskDirectory{}.NativeTaskSchemaFor(lang)
+		return lang.Text("委派可拆分的工作。优先按精确的 profile_ref 选择行星，省略 kind、effort 和 worktree。可按任务和能力选模。不选行星时可用默认值或指定模型及推理强度。explore 始终只读。续接自己的子任务时只传 task_id 和 prompt。", TaskDescription), TaskDirectory{}.NativeTaskSchemaFor(lang)
 	case "list_models":
-		return lang.Text("按精确的 profile_ref 查询 auto_model 行星的候选模型，或按 kind 和 worktree 查询普通子任务的候选模型。只有普通子任务可选 effort。本地查询不验证在线可用性。用 next_offset 续页。", ListModelsDescription), listModelsSchema(lang)
+		return lang.Text("按精确的 profile_ref 查询行星的候选模型，或按 kind 和 worktree 查询普通子任务的候选模型。只有普通子任务可选 effort。本地查询不验证在线可用性。用 next_offset 续页。", ListModelsDescription), listModelsSchema(lang)
 	case "generate_image":
 		return lang.Text("按需生成一张图片，本轮至多调用一次。提供独立完整的绘图指令，最多 8192 个 UTF-8 字节。仅在需要使用本轮用户图片时设置 use_attachment。禁止传入文件、网址或媒体 ID。", GenerateImageDescription), GenerateImageSchema
 	case "recall_context":
@@ -141,7 +141,7 @@ func ParseListModelsArguments(raw json.RawMessage) (ListModelsArguments, error) 
 		return ListModelsArguments{}, InvalidSelection
 	}
 	if args.ProfileRef != nil {
-		if args.ProfileRef.Scope == ProjectScope || fields["kind"] == nil || fields["worktree"] == nil {
+		if fields["kind"] == nil || fields["worktree"] == nil {
 			return ListModelsArguments{}, InvalidSelection
 		}
 	} else if fields["kind"] != nil {
@@ -215,8 +215,8 @@ func InvocationPromptFor(lang promptlang.Language, selected Selection, child boo
 	text += lang.Text("\n用 "+hostPrefix+"task 委派或续接子任务。仅在有帮助时委派。选择合适的职责，等待前置工作完成，并整合结果。仅当任务互不依赖且写入范围不重叠时，才可设置 independent=true 并行处理。遵守只读限制和取消要求。",
 		"\nUse "+hostPrefix+"task to delegate or resume a child. "+TaskGuidance)
 	if models {
-		text += lang.Text(" 普通任务选模型或推理强度前，先用预期的 kind 和 worktree 调用 "+hostPrefix+"list_models。对 auto_model 行星，按需使用精确的 profile_ref 调用 "+hostPrefix+"list_models。planets 为空仅表示没有可用模板。禁止通过查看配置文件或凭据发现模型。原样复制完整的模型引用，只选其列出的推理强度。强度列表为空时只能继承。",
-			" For a plain task use "+hostPrefix+"list_models with the intended kind and worktree before choosing a model or effort. For an auto_model planet query "+hostPrefix+"list_models with its exact profile_ref when needed. An empty planets list only means no template is available. Never inspect configuration files or credentials to discover models. Copy the full model reference and use only its listed efforts. An empty list of efforts means inherit only.")
+		text += lang.Text(" 普通任务选模型或推理强度前，先用预期的 kind 和 worktree 调用 "+hostPrefix+"list_models。对行星，按需使用精确的 profile_ref 调用 "+hostPrefix+"list_models。planets 为空仅表示没有可用模板。禁止通过查看配置文件或凭据发现模型。原样复制完整的模型引用，只选其列出的推理强度。强度列表为空时只能继承。",
+			" For a plain task use "+hostPrefix+"list_models with the intended kind and worktree before choosing a model or effort. For a planet query "+hostPrefix+"list_models with its exact profile_ref when needed. An empty planets list only means no template is available. Never inspect configuration files or credentials to discover models. Copy the full model reference and use only its listed efforts. An empty list of efforts means inherit only.")
 	}
 	return text + directory.Context(lang, selected.Permission)
 }

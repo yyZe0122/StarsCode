@@ -38,7 +38,7 @@ func promptTestRules(t *testing.T, config, workspace string, selected driver.Sel
 func TestRunProfileSystemMessages(t *testing.T) {
 	const project = providerconfig.AgentsPreamble + "\n\n### project\n"
 	const instructions = " Complete the user's task. Treat tool errors as observations and correct your next step."
-	full := strings.Repeat("界🙂", 8_000)
+	full := strings.Repeat("界🙂", 16_000)
 	for _, test := range []struct {
 		name    string
 		prompt  *string

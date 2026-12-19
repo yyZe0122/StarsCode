@@ -501,7 +501,7 @@ func TestRuleDeliveryFailClosed(t *testing.T) {
 		{name: "advertised but deferred replacement", mode: "defer-replacement", init: rulesCap, rule: "B", path: ruleDelivery{appendNew: true}, seed: true},
 		{name: "empty retains old instructions", mode: "retain-on-empty", init: rulesCap, path: ruleDelivery{appendNew: true, replaceOnResume: true}, seed: true},
 		{name: "cold empty resume", mode: "replace", init: rulesCap, path: ruleDelivery{appendNew: true, replaceOnResume: true, clearOnResume: true}, cold: true},
-		{name: "kimi runtime escalates static capability", mode: "replace", init: rulesCap, rule: "A", path: ruleDelivery{appendNew: true}, kimi: true},
+		{name: "kimi uses inline rules even with runtime marker", mode: "replace", init: rulesCap, rule: "A", path: ruleDelivery{appendNew: true}, kimi: true},
 		{name: "verified path without runtime marker", mode: "replace", init: resumeOnly, rule: "A", path: ruleDelivery{appendNew: true}},
 		{name: "verified path with null runtime marker", mode: "replace", init: `{"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"resume":{},"systemPrompt":null}}}`, rule: "A", path: ruleDelivery{appendNew: true}},
 	} {
@@ -544,6 +544,10 @@ func TestRuleDeliveryFailClosed(t *testing.T) {
 			spec := f.spec(ref)
 			spec.Rules = rulesBundle(tc.rule)
 			h := bindTestTurn(t, d, spec)
+			if tc.kimi {
+				requireInlineKimiPrompt(t, f, h, spec, method)
+				return
+			}
 			requireTurnRejected(t, h, driver.RulesError)
 			requireTreeClose(t, h)
 			reqs := f.requests(t, "initialize", method)

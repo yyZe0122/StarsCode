@@ -2,39 +2,19 @@ package core
 
 import (
 	"context"
-	"errors"
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
-	"github.com/yyZe0122/starscode/v2/internal/driver/claude"
-	"github.com/yyZe0122/starscode/v2/internal/driver/codex"
 	"github.com/yyZe0122/starscode/v2/internal/platform/agentenv"
 	"github.com/yyZe0122/starscode/v2/internal/promptlang"
 	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
 )
 
+type officialRoute func(context.Context, agentenv.Launch, string, string, string, promptlang.Language, ...*driver.RouteUsage) (string, error)
+
 // routeOfficial makes a single private selection request outside the task
 // tree. No execution binding, user history, host tools or callbacks are shared.
-func (c *Core) routeOfficial(ctx context.Context, snapshot *providerconfig.Snapshot, workspace, prompt string, lang promptlang.Language, meter *driver.RouteUsage) (string, error) {
-	if ctx.Err() != nil || c.ephemeral || !c.log.Persistent() {
-		return "", errStarRoute
-	}
-	id, err := snapshot.ModelDriver(snapshot.Main)
-	if err != nil {
-		return "", publicFailure(errStarRoute, err)
-	}
-	route := codex.Route
-	switch id {
-	case codex.ID:
-	case claude.ID:
-		route = claude.Route
-	case providerconfig.ACPDriver:
-		return "", errors.New("ACP lacks verified tool-free, non-persistent model selection")
-	case providerconfig.AntigravityDriver:
-		return "", errors.New("Antigravity CLI lacks verified tool-free, non-persistent model selection")
-	default:
-		return "", errStarRoute
-	}
-	binding, instance, err := resolveOfficial(c, snapshot, driver.Selection{Driver: id, Model: snapshot.Main})
+func (c *Core) routeOfficial(ctx context.Context, adapter driverAdapter, snapshot *providerconfig.Snapshot, workspace, prompt string, lang promptlang.Language, meter *driver.RouteUsage) (string, error) {
+	binding, instance, err := resolveOfficial(c, snapshot, driver.Selection{Driver: adapter.id, Model: snapshot.Main})
 	if err != nil {
 		return "", publicFailure(errStarRoute, err)
 	}
@@ -46,5 +26,5 @@ func (c *Core) routeOfficial(ctx context.Context, snapshot *providerconfig.Snaps
 	if launch.OfficialScope != string(binding.scope) || ctx.Err() != nil {
 		return "", errStarRoute
 	}
-	return route(ctx, launch, binding.modelID, binding.effort, prompt, lang, meter)
+	return adapter.route(ctx, launch, binding.modelID, binding.effort, prompt, lang, meter)
 }

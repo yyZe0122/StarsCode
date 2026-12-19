@@ -2,7 +2,7 @@ package core
 
 import (
 	"context"
-	"encoding/json"
+
 	"errors"
 	"net"
 	"os"
@@ -18,13 +18,13 @@ import (
 )
 
 type latestRootLog struct {
-	*session.TreeLog
+	*session.SQLiteStore
 	replay atomic.Int32
 }
 
-func (l *latestRootLog) OpenReplay(context.Context, string, int64) (*session.TreeReplay, error) {
+func (l *latestRootLog) WalkCommitted(context.Context, string, int64, func(session.TreeEvent) error) error {
 	l.replay.Add(1)
-	return nil, errors.New("unexpected replay")
+	return errors.New("unexpected replay")
 }
 
 func (l *latestRootLog) ConfirmEvent(context.Context, string, session.TreeEvent) (session.TreeEvent, error) {
@@ -69,7 +69,7 @@ func TestLatestRootIDUsesWorkspaceIdentityWithoutLoadingTree(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	writer, err := session.OpenTreeLog(config)
+	writer, err := diskSQLite(t, config)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -77,7 +77,7 @@ func TestLatestRootIDUsesWorkspaceIdentityWithoutLoadingTree(t *testing.T) {
 	startRow := latestRootStart(t, dir)
 	startRow.Selection = selectionRecord{
 		Driver: "blocked", Provider: "fixture", Model: "fixture/model", Role: driver.RoleGeneral,
-		Mode: driver.Agent, RequestedMode: driver.Agent, BackendRef: session.NewID(),
+		PermissionTier: driver.TierWork, PermissionRules: testPermissionRules, Mode: driver.Agent, RequestedMode: driver.Agent, BackendRef: session.NewID(),
 	}
 	appendSelectionTestRow(t, writer, root, 0, runStarted, startRow)
 	appendSelectionTestRow(t, writer, root, 1, driverOutput, outputRecord{
@@ -85,14 +85,14 @@ func TestLatestRootIDUsesWorkspaceIdentityWithoutLoadingTree(t *testing.T) {
 	})
 	appendSelectionTestRow(t, writer, root, 2, handoffApplied, map[string]string{"backend_ref": target})
 	appendSelectionTestRow(t, writer, session.NewID(), 0, runStarted, latestRootStart(t, other))
-	appendSelectionTestRow(t, writer, session.NewID(), 0, "v1.branch", json.RawMessage(`[]`))
-	appendSelectionTestRow(t, writer, session.NewID(), 0, taskAdmitted, startRow)
+	rejectNonRoot(t, writer, session.NewID(), "v1.branch")
+	rejectNonRoot(t, writer, session.NewID(), taskAdmitted)
 
-	cold, err := session.OpenTreeLog(config)
+	cold, err := diskSQLite(t, config)
 	if err != nil {
 		t.Fatal(err)
 	}
-	log := &latestRootLog{TreeLog: cold}
+	log := &latestRootLog{SQLiteStore: cold}
 	backend := &latestRootDriver{}
 	var engines atomic.Int32
 	c, err := start(t.Context(), config, startOptions{
@@ -141,14 +141,14 @@ func TestLatestRootIDUsesWorkspaceIdentityWithoutLoadingTree(t *testing.T) {
 
 func TestLatestRootIDRequeriesCommitsAndIsolatesMemoryStores(t *testing.T) {
 	config, workspace := t.TempDir(), t.TempDir()
-	log, otherLog := session.NewMemoryTreeLog(), session.NewMemoryTreeLog()
+	log, otherLog := memorySQLite(t), memorySQLite(t)
 	l := newTestListener()
 	startTestCore(t, config, l, log, nil)
 	isolated := startTestCore(t, config, newTestListener(), otherLog, nil)
 	server, peer := net.Pipe()
 	l.incoming <- server
 	client, err := localipc.NewClient(peer, localipc.Hello{
-		Major: localipc.ProtocolMajor, Minor: localipc.ProtocolMinor, Capabilities: []string{localipc.LatestRoot},
+		Major: localipc.ProtocolMajor, Minor: localipc.ProtocolMinor, Capabilities: []string{localipc.GroupCore},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -167,7 +167,7 @@ func TestLatestRootIDRequeriesCommitsAndIsolatesMemoryStores(t *testing.T) {
 		t.Fatalf("empty store = %+v", got)
 	}
 	bad := latestRootStart(t, workspace)
-	bad.WorkspaceID = ""
+	bad.Selection.Driver = "unknown-driver"
 	appendSelectionTestRow(t, log, session.NewID(), 0, runStarted, bad)
 	if got := query(); !matchesCommandError(got, id, "storage_error") {
 		t.Fatalf("unknown workspace identity = %#v", got)
@@ -187,16 +187,16 @@ type waitingLatestRootLog struct {
 	entered chan struct{}
 }
 
-func (l waitingLatestRootLog) LatestTreeID(ctx context.Context, _ func(session.TreeEvent) (bool, error)) (string, bool, error) {
+func (l waitingLatestRootLog) RecentTrees(ctx context.Context, _ string, _ bool, _ *session.TreeRow, _ int) ([]session.TreeRow, error) {
 	close(l.entered)
 	<-ctx.Done()
-	return "", false, context.Cause(ctx)
+	return nil, context.Cause(ctx)
 }
 
 func TestLatestRootIDTracksActivityAndCancellation(t *testing.T) {
 	for _, action := range []string{"caller cancellation", "Core close"} {
 		t.Run(action, func(t *testing.T) {
-			log := waitingLatestRootLog{treeLog: session.NewMemoryTreeLog(), entered: make(chan struct{})}
+			log := waitingLatestRootLog{treeLog: memorySQLite(t), entered: make(chan struct{})}
 			c := startTestCore(t, t.TempDir(), newTestListener(), log, nil)
 			ctx, cancel := context.WithCancelCause(t.Context())
 			defer cancel(nil)

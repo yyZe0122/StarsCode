@@ -1,6 +1,7 @@
 package core
 
 import (
+	"context"
 	"errors"
 	"io"
 	"os"
@@ -14,7 +15,7 @@ import (
 
 // bindTaskWorkspace verified Git ownership before dispatch. Reopen only that
 // directory, checking its recorded identity again at publication time.
-func (c *Core) workflowArtifactRoot(s *treeState, taskID, name string) (*os.Root, error) {
+func (c *Core) workflowArtifactRoot(ctx context.Context, s *treeState, taskID, name string) (*os.Root, error) {
 	config, err := pathsecurity.RealPath(c.configDir)
 	if err != nil {
 		return nil, workflow.ErrInvalid
@@ -33,10 +34,16 @@ func (c *Core) workflowArtifactRoot(s *treeState, taskID, name string) (*os.Root
 		path, expected = filepath.Join(config, "platform", "v2", "worktrees", key), owner.retained.DirectoryID
 	}
 	real, info, id, err := gitDirectory(path)
-	if err != nil || id != expected ||
-		node.worktreeOwner != "" && !sameWorktreePath(path, real) ||
-		node.worktreeOwner == "" && pathsecurity.Contains(config, filepath.Join(real, name)) {
+	if err != nil || id != expected || node.worktreeOwner != "" && !sameWorktreePath(path, real) {
 		return nil, workflow.ErrInvalid
+	}
+	if node.worktreeOwner == "" && pathsecurity.Contains(config, filepath.Join(real, name)) {
+		// Only the exact registered checkout may act as an artifact root
+		// under config. A matching prefix or a nested workspace is unsafe.
+		m, err := c.ResolveRootWorktree(ctx, c.rootIDForWorkspace(real))
+		if err != nil || m.DirectoryID != id || !sameWorktreePath(m.Directory, real) || !sameWorktreePath(path, real) {
+			return nil, workflow.ErrInvalid
+		}
 	}
 	root, err := os.OpenRoot(real)
 	if err != nil {
@@ -49,7 +56,7 @@ func (c *Core) workflowArtifactRoot(s *treeState, taskID, name string) (*os.Root
 	return root, nil
 }
 
-func (c *Core) workflowArtifactFile(s *treeState, taskID, name string, limit int) (string, error) {
+func (c *Core) workflowArtifactFile(ctx context.Context, s *treeState, taskID, name string, limit int) (string, error) {
 	if !filepath.IsLocal(name) || strings.TrimSpace(name) == "" || os.IsPathSeparator(name[len(name)-1]) {
 		return "", workflow.ErrInvalid
 	}
@@ -63,7 +70,7 @@ func (c *Core) workflowArtifactFile(s *treeState, taskID, name string, limit int
 		}
 	}
 	name = filepath.Clean(name)
-	root, err := c.workflowArtifactRoot(s, taskID, name)
+	root, err := c.workflowArtifactRoot(ctx, s, taskID, name)
 	if err != nil {
 		return "", err
 	}

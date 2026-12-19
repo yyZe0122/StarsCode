@@ -83,11 +83,11 @@ func TestCodexColdInteractionReplayRejectsOldDecisionsAndDamagedLedger(t *testin
 	run := f.start(t, hot, f.params())
 	p := awaitCodexInteraction(t, hot, run, localipc.ApprovalKind, "")
 	prefix := readCodexTree(t, f.log, run.TreeID)
-	copyLog := func(rows []session.TreeEvent) *session.TreeLog {
+	copyLog := func(rows []session.TreeEvent) *session.SQLiteStore {
 		t.Helper()
-		log := session.NewMemoryTreeLog()
+		log := memorySQLite(t)
 		for _, row := range rows {
-			if _, err := log.AppendEvent(t.Context(), run.TreeID, row.Seq-1, row.Type, row.Payload); err != nil {
+			if _, err := appendFixtureEvent(log, t.Context(), run.TreeID, row.Seq-1, row.Type, row.Payload); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -103,7 +103,7 @@ func TestCodexColdInteractionReplayRejectsOldDecisionsAndDamagedLedger(t *testin
 	defer raw.Close()
 	_ = raw.SetDeadline(time.Now().Add(6 * time.Second))
 	listener.incoming <- server
-	peer, err := localipc.NewClient(raw, localipc.Hello{Major: 1, Minor: 4, Capabilities: []string{localipc.HumanInteractions}})
+	peer, err := localipc.NewClient(raw, localipc.Hello{Major: localipc.ProtocolMajor, Minor: localipc.ProtocolMinor, Capabilities: []string{localipc.GroupCore}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -153,7 +153,7 @@ func TestCodexColdInteractionReplayRejectsOldDecisionsAndDamagedLedger(t *testin
 			case "resume-after-cancel":
 				appendSelectionTestRow(t, log, run.TreeID, seq, interactionAnswered, answer)
 				cancel := rows[slices.IndexFunc(rows, func(row session.TreeEvent) bool { return row.Type == taskCancel })]
-				if _, err := log.AppendEvent(t.Context(), run.TreeID, seq+1, cancel.Type, cancel.Payload); err != nil {
+				if _, err := appendFixtureEvent(log, t.Context(), run.TreeID, seq+1, cancel.Type, cancel.Payload); err != nil {
 					t.Fatal(err)
 				}
 				appendSelectionTestRow(t, log, run.TreeID, seq+2, taskState, taskStateRecord{

@@ -52,16 +52,16 @@ func TestCodexRegistrationDigest(t *testing.T) {
 	}
 	host := driver.HostTools{TaskRegistered: true, ListModelsRegistered: true, GenerateImageRegistered: true}
 	tools := dynamicTools(host, false, "")
-	point := driver.ResumePoint{TurnID: "head", ToolsSHA256: ToolsSHA256(host, "")}
-	if p, err := registrationDigest("thread", driver.TurnSpec{ResumeHandoff: &point}, tools); err != nil || p != point.ToolsSHA256 {
+	point := Progress{TurnID: "head", ToolsSHA256: ToolsSHA256(host, "")}
+	if p, err := (Binding{ResumeHandoff: &point}).registrationDigest("thread", driver.TurnSpec{}, tools); err != nil || p != point.ToolsSHA256 {
 		t.Fatal(p, err)
 	}
 	for _, changed := range [][]json.RawMessage{tools[:1], {tools[1], tools[0], tools[2]}, dynamicTools(host, true, "")} {
-		if _, err := registrationDigest("thread", driver.TurnSpec{ResumeHandoff: &point}, changed); !errors.Is(err, driver.HandoffResumeUnverified) {
+		if _, err := (Binding{ResumeHandoff: &point}).registrationDigest("thread", driver.TurnSpec{}, changed); !errors.Is(err, driver.HandoffResumeUnverified) {
 			t.Fatal("accepted changed tools", err)
 		}
 	}
-	if _, err := registrationDigest("thread", driver.TurnSpec{PriorToolsSHA256: empty}, tools); !errors.Is(err, driver.BindingMismatch) {
+	if _, err := (Binding{PriorToolsSHA256: empty}).registrationDigest("thread", driver.TurnSpec{}, tools); !errors.Is(err, driver.BindingMismatch) {
 		t.Fatal("ordinary continuation fabricated registration")
 	}
 }
@@ -107,7 +107,7 @@ func TestCodexResumedHandoff(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			write(filepath.Join(config, providerconfig.Filename), map[string]any{"model": "work/model", "provider": map[string]any{"work": map[string]string{"driver": ID, "executable": binary}}})
+			write(filepath.Join(config, providerconfig.Filename), map[string]any{"model": "work/model", "provider": map[string]any{"work": map[string]string{"driver": ID, "executable": binary, "permission_mode": "approval"}}})
 			snap, err := providerconfig.LoadSnapshot(config)
 			if err != nil {
 				t.Fatal(err)
@@ -116,9 +116,9 @@ func TestCodexResumedHandoff(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			backend := NewDriver(instance, config, false, func(context.Context) error { return nil }, "")
-			setup := codexfixture.Scenario{Config: config, UniqueThreads: true}
-			spec := driver.TurnSpec{Workspace: work, ModelID: "model", Selection: driver.Selection{Driver: ID, Provider: "work", Model: "work/model", Role: driver.RoleGeneral, RequestedMode: driver.Agent, Mode: driver.Agent, Permission: driver.AllEffects}, HostTools: driver.HostTools{TaskRegistered: true, ListModelsRegistered: true}}
+			backend := NewDriver(instance, config, false, func(context.Context) error { return nil }, "", Binding{ModelID: "model"})
+			setup := codexfixture.Scenario{Config: config, UniqueThreads: true, Approval: true}
+			spec := driver.TurnSpec{Workspace: work, Selection: driver.Selection{Driver: ID, Provider: "work", Model: "work/model", Role: driver.RoleGeneral, RequestedMode: driver.Agent, Mode: driver.Agent, Permission: driver.AllEffects}, HostTools: driver.HostTools{TaskRegistered: true, ListModelsRegistered: true}}
 			var points []driver.ResumePoint
 			var sequence []string
 			opts := driver.TurnOptions{
@@ -158,7 +158,7 @@ func TestCodexResumedHandoff(t *testing.T) {
 				}
 				return
 			}
-			if len(points) != 1 || !points[0].ValidFor(ID) {
+			if len(points) != 1 || !points[0].CodexEvidence() || points[0].ToolsSHA256 != h.(driver.RegistrationReporter).RegistrationSHA256() {
 				t.Fatal("missing first progress", points)
 			}
 			setup.Behavior = behavior
@@ -167,10 +167,10 @@ func TestCodexResumedHandoff(t *testing.T) {
 			ordinary := behavior == "legacy" || behavior == "ordinary"
 			if ordinary {
 				if behavior == "ordinary" {
-					spec.PriorToolsSHA256 = points[0].ToolsSHA256
+					backend.binding.PriorToolsSHA256 = points[0].ToolsSHA256
 				}
 			} else {
-				spec.ResumeHandoff = &points[0]
+				backend.binding.ResumeHandoff = &Progress{TurnID: points[0].TurnID, ToolsSHA256: points[0].ToolsSHA256}
 				spec.Rules = driver.NewRuleBundle("rule text", driver.RuleSummary{SHA256: "rule hash"})
 				body, _ := driver.NewHandoff("delta")
 				opts.Handoff = &body

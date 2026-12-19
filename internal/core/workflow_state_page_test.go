@@ -42,7 +42,7 @@ func TestWorkflowStatePageVersions(t *testing.T) {
 	for {
 		text, err := workflowStatePage(r, cursor)
 		var p workflowPage
-		if err != nil || len(text) > 10_000 || json.Unmarshal([]byte(text), &p) != nil || p.StateSeq != seq {
+		if err != nil || len(text) > 24<<10 || json.Unmarshal([]byte(text), &p) != nil || p.StateSeq != seq {
 			t.Fatalf("invalid page at %q: %d bytes, %v", cursor, len(text), err)
 		}
 		if cursor == "" && (len(p.Reworks) != 1 || p.Reworks[0].ReviewSeq != seq || !slices.Equal(p.Ready, []string{"write"})) {

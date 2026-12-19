@@ -45,7 +45,18 @@ func ValidThreadID(id string) bool { return officialThreadID.MatchString(id) }
 
 var ErrInterrupted = errors.New("Codex interrupted the turn")
 
+type Binding struct {
+	ModelID              string
+	RegistrationLanguage promptlang.Language
+	PriorToolsSHA256     string
+	PriorUsage           providerapi.Usage
+	ResumeHandoff        *Progress
+}
+
+type Progress struct{ TurnID, ToolsSHA256 string }
+
 type Driver struct {
+	binding   Binding
 	instance  providerconfig.OfficialInstance
 	configDir string
 	ephemeral bool
@@ -53,22 +64,28 @@ type Driver struct {
 	scope     string
 }
 
-func NewDriver(instance providerconfig.OfficialInstance, configDir string, ephemeral bool, policy func(context.Context) error, scope string) Driver {
-	return Driver{instance, configDir, ephemeral, policy, scope}
+func NewDriver(instance providerconfig.OfficialInstance, configDir string, ephemeral bool, policy func(context.Context) error, scope string, binding Binding) Driver {
+	if binding.ResumeHandoff != nil {
+		binding.ResumeHandoff = new(*binding.ResumeHandoff)
+	}
+	return Driver{binding: binding, instance: instance, configDir: configDir, ephemeral: ephemeral, policy: policy, scope: scope}
 }
 
 func (Driver) Describe() driver.Capabilities {
 	return driver.Capabilities{
 		Modes: []driver.Mode{driver.Agent}, Effects: driver.AllEffects, CanBeChild: true, HostTasks: true,
 		NativeResume: true, NeedsApprovalBridge: true,
-		SupportsHandoff: true, ContextRecall: true, ContextUsage: true,
+		SupportsHandoff: true, ProgressProof: true, ContextRecall: true, ContextUsage: true,
 		ImageInput: true, MaxImagesPerTurn: maxImagesPerTurn, MaxImageBytes: providerapi.MaxInputImageBytes,
 	}
 }
 
 func CheckSelection(s driver.Selection) error {
-	if s.RequestedMode == driver.Plan || s.Mode == driver.Plan || s.Role == driver.RoleExplore {
-		return driver.StrictPlanUnsupported
+	if err := s.CheckOfficialTier(); err != nil {
+		return err
+	}
+	if s.PermissionRules.Restricted {
+		return driver.OfficialPermissionUnavailable
 	}
 	if s.RequestedMode != driver.Agent {
 		return driver.InvalidSelection
@@ -90,9 +107,6 @@ func (d Driver) Resume(ctx context.Context, backendRef string, spec driver.TurnS
 	if !ValidThreadID(backendRef) || backendRef != spec.Selection.BackendRef {
 		return nil, driver.BindingMismatch
 	}
-	if spec.ResumeHandoff != nil {
-		spec.ResumeHandoff = new(*spec.ResumeHandoff)
-	}
 	return d.bind(ctx, backendRef, spec)
 }
 
@@ -105,16 +119,16 @@ func (d Driver) bind(ctx context.Context, ref string, spec driver.TurnSpec) (_ d
 	}
 	registration := spec.PromptLanguage
 	if ref != "" {
-		registration = spec.RegistrationLanguage
+		registration = d.binding.RegistrationLanguage
 	}
 	tools := dynamicTools(spec.HostTools, spec.WorkflowStar, registration)
-	digest, err := registrationDigest(ref, spec, tools)
+	digest, err := d.binding.registrationDigest(ref, spec, tools)
 	if err != nil {
 		return nil, err
 	}
 	provider, model, ok := driver.SplitModelRef(spec.Selection.Model)
 	if !ok || d.instance.Driver() != ID || provider != d.instance.ID() || provider != spec.Selection.Provider ||
-		model != spec.ModelID || spec.Selection.Driver != ID {
+		model != d.binding.ModelID || spec.Selection.Driver != ID {
 		return nil, driver.BindingMismatch
 	}
 	effort := spec.EffectiveEffort(d.instance.ModelEffort(model))
@@ -136,9 +150,7 @@ func (d Driver) bind(ctx context.Context, ref string, spec driver.TurnSpec) (_ d
 	if launch.OfficialScope != d.scope {
 		return nil, driver.BindingMismatch
 	}
-	if spec.RequireApproval {
-		launch.CodexFullAccess = false
-	}
+	launch.ApplyCodexPermission(spec)
 	rpc, err := startAppServer(startup, launch, d.policy)
 	if err != nil {
 		return nil, err
@@ -156,12 +168,12 @@ func (d Driver) bind(ctx context.Context, ref string, spec driver.TurnSpec) (_ d
 		generateImageRegistered: spec.GenerateImageRegistered, recallRegistered: spec.RecallRegistered, workflowStar: spec.WorkflowStar, effort: effort}
 	if h.resuming {
 		h.usageBase = tokenCounts{
-			Total: spec.PriorUsage.TotalTokens, Input: spec.PriorUsage.PromptTokens(), Output: spec.PriorUsage.OutputTokens,
-			Cached: spec.PriorUsage.CacheReadTokens, Write: spec.PriorUsage.CacheWriteTokens, Reasoning: spec.PriorUsage.ReasoningTokens,
+			Total: d.binding.PriorUsage.TotalTokens, Input: d.binding.PriorUsage.PromptTokens(), Output: d.binding.PriorUsage.OutputTokens,
+			Cached: d.binding.PriorUsage.CacheReadTokens, Write: d.binding.PriorUsage.CacheWriteTokens, Reasoning: d.binding.PriorUsage.ReasoningTokens,
 		}
 	}
-	if spec.ResumeHandoff != nil {
-		h.resumeTurn = spec.ResumeHandoff.TurnID
+	if d.binding.ResumeHandoff != nil {
+		h.resumeTurn = d.binding.ResumeHandoff.TurnID
 		// Apply the requested policy to notifications even before resume replies.
 		rpc.policy = threadPolicy{id: ref, cwd: launch.Dir, approval: launch.CodexApprovalPolicy(), full: launch.CodexFullAccess, resumeModel: model}
 		if err := h.verifyTurns(startup, ""); err != nil {
@@ -264,7 +276,7 @@ func (t *transport) initialize(ctx context.Context, launch agentenv.Launch) erro
 	}
 	product, _, _ := strings.Cut(info.UserAgent, " ")
 	name, build, _ := strings.Cut(product, "/")
-	if name != "" && build != "" && build != launch.CodexVersion {
+	if name != "" && build != "" && (build != launch.CodexVersion || !agentenv.CompatibleVersion(ID, build)) {
 		return providerapi.WithFailure(providerconfig.ConfigError, providerapi.OfficialFailure(ID, "version_mismatch"))
 	}
 	if name == "" || build == "" || !samePath(info.CodexHome, launch.AuthDir) {
@@ -349,12 +361,12 @@ func (t *transport) checkConfig(ctx context.Context, launch agentenv.Launch) err
 			cfg.ChatGPTBaseURL != nil && *cfg.ChatGPTBaseURL != chatGPTBaseURL {
 			return errors.New("Codex effective configuration conflicts with the selected provider")
 		}
-		if len(cfg.Hooks) > 0 ||
-			!requiredFlag(cfg.Features.Hooks, false) || cfg.Features.PluginHooks || !requiredFlag(cfg.Features.Plugins, false) ||
-			!requiredFlag(cfg.Features.Apps, false) || !requiredFlag(cfg.Features.SkipSkills, true) {
-			return errors.New("Codex effective configuration conflicts with the local integration policy")
-		}
 		if launch.CodexDiscovery || launch.CodexRoute {
+			if len(cfg.Hooks) > 0 ||
+				!requiredFlag(cfg.Features.Hooks, false) || cfg.Features.PluginHooks || !requiredFlag(cfg.Features.Plugins, false) ||
+				!requiredFlag(cfg.Features.Apps, false) || !requiredFlag(cfg.Features.SkipSkills, true) {
+				return errors.New("Codex effective configuration conflicts with the local integration policy")
+			}
 			if cfg.SandboxMode != launch.CodexSandboxMode() || len(cfg.Notify) > 0 ||
 				!requiredFlag(cfg.CheckForUpdate, false) || !requiredFlag(cfg.Analytics.Enabled, false) {
 				return errors.New("Codex model discovery requires read-only settings and disabled background integrations")

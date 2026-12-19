@@ -182,7 +182,7 @@ func assertMixedReplayRejectsCorruption(t *testing.T, f codexTaskFixture, start 
 		}},
 	} {
 		t.Run(fixture.name, func(t *testing.T) {
-			bad := session.NewMemoryTreeLog()
+			bad := memorySQLite(t)
 			mutated := false
 			for _, row := range rows {
 				if !mutated {
@@ -198,7 +198,7 @@ func assertMixedReplayRejectsCorruption(t *testing.T, f codexTaskFixture, start 
 						mutated = true
 					}
 				}
-				if _, err := bad.AppendEvent(t.Context(), start.TreeID, row.Seq-1, row.Type, row.Payload); err != nil {
+				if _, err := appendFixtureEvent(bad, t.Context(), start.TreeID, row.Seq-1, row.Type, row.Payload); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -226,7 +226,7 @@ func assertRejectedCodexPrefixes(t *testing.T, f codexTaskFixture, start localip
 		{"failed child with completed text", "invalid committed Codex child finish details"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			bad := session.NewMemoryTreeLog()
+			bad := memorySQLite(t)
 			before := len(f.trace(t))
 			checkCold := func(code localipc.CommandError, detail string) {
 				t.Helper()
@@ -297,7 +297,7 @@ func assertRejectedCodexPrefixes(t *testing.T, f codexTaskFixture, start localip
 					checkCold(errStorage, test.detail)
 					return
 				}
-				if _, err := bad.AppendEvent(t.Context(), start.TreeID, seq, row.Type, row.Payload); err != nil {
+				if _, err := appendFixtureEvent(bad, t.Context(), start.TreeID, seq, row.Type, row.Payload); err != nil {
 					t.Fatal(err)
 				}
 				seq++
@@ -332,7 +332,7 @@ func TestCodexHostChildStartAndRuleReceiptsGateInference(t *testing.T) {
 			writeCoreRule(t, f.config, "AGENTS.md", "Apply the child rule before inference")
 			var unknownStart atomic.Int64
 			var confirmCount atomic.Int32
-			hook := logHook{TreeLog: f.log, append: func(ctx context.Context, id string, seq int64, typ string, raw json.RawMessage) (session.TreeEvent, error) {
+			hook := logHook{SQLiteStore: f.log, append: func(ctx context.Context, id string, seq int64, typ string, raw json.RawMessage) (session.TreeEvent, error) {
 				if typ == rulesApplied && mode == "receipt refusal" {
 					var receipt rulesReceiptRecord
 					if json.Unmarshal(raw, &receipt) == nil && receipt.TaskID != id {
@@ -346,7 +346,7 @@ func TestCodexHostChildStartAndRuleReceiptsGateInference(t *testing.T) {
 						case "known refusal":
 							return session.TreeEvent{}, session.ErrInvalidTreeInput
 						case "confirmed start", "unconfirmed start":
-							row, err := f.log.AppendEvent(ctx, id, seq, typ, raw)
+							row, err := appendFixtureEvent(f.log, ctx, id, seq, typ, raw)
 							if err == nil {
 								unknownStart.Store(row.Seq)
 								err = session.ErrTreeCommitUnknown
@@ -355,7 +355,7 @@ func TestCodexHostChildStartAndRuleReceiptsGateInference(t *testing.T) {
 						}
 					}
 				}
-				return f.log.AppendEvent(ctx, id, seq, typ, raw)
+				return appendFixtureEvent(f.log, ctx, id, seq, typ, raw)
 			}, confirm: func(ctx context.Context, id string, candidate session.TreeEvent) (session.TreeEvent, error) {
 				if candidate.Seq == unknownStart.Load() {
 					confirmCount.Add(1)

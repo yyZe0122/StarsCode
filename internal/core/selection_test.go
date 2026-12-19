@@ -3,6 +3,7 @@ package core
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -26,6 +27,88 @@ import (
 	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
+var testPermissionRules = driver.PermissionRuleSummary{SHA256: fmt.Sprintf("%x", sha256.Sum256(nil))}
+
+func TestPermissionTierNativeApprovalAndRenewedRules(t *testing.T) {
+	config, dir := t.TempDir(), t.TempDir()
+	const name = "private-read.txt"
+	if err := os.WriteFile(filepath.Join(dir, name), []byte("approved text"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var requests atomic.Int32
+	server := worktreeProvider(t, func(w http.ResponseWriter, _ *http.Request, _ selectionWireRequest, input string, last providerapi.Message) {
+		requests.Add(1)
+		if last.Role == providerapi.RoleUser && input == "inspect" {
+			writeSelectionReply(w, "", worktreeTool("read", "inspect", `{"path":"private-read.txt"}`))
+			return
+		}
+		if input == "inspect" && !strings.Contains(last.Content, "approved text") {
+			t.Errorf("approved read returned %q", last.Content)
+		}
+		writeSelectionReply(w, "done")
+	})
+	configure := func(rules string) {
+		writeSelectionConfig(t, config, fmt.Sprintf(`{"model":"test/model","provider":{"test":{"options":{"baseURL":%q}}},
+			"permissions":%s,"chat":{"compaction":{"enabled":false}}}`, server.URL, rules))
+	}
+	configure(`{"ask":["read(private-read.txt)"]}`)
+	log, l := memorySQLite(t), newTestListener()
+	c := startTestCore(t, config, l, log, openNative)
+	peer := versionedPeer(t, l, localipc.GroupCore)
+	run := resultWire[localipc.StartTurnResult](t, callWire(t, peer, "start", "start_turn",
+		localipc.StartTurnParams{Workspace: dir, Input: "inspect", PermissionTier: new("full")}), "start")
+	pending := awaitTaskInteraction(t, c, run, localipc.ApprovalKind)
+	if pending.TaskID != run.TreeID || requests.Load() != 1 {
+		t.Fatal("Native read bypassed a configured approval under Full")
+	}
+	method, answer := answerParams(pending, "allow")
+	if _, ok := callWire(t, peer, "allow", method, answer).(localipc.Result); !ok {
+		t.Fatal("approval was not accepted")
+	}
+	awaitTurn(t, l, run, completed)
+	check := func(tier driver.PermissionTier, restricted bool) {
+		t.Helper()
+		view, err := c.RootView(localipc.RootViewParams{TreeID: run.TreeID, Workspace: dir})
+		s := view.RootView.Selection
+		if err != nil || s.PermissionTier != tier || s.Mode != "agent" || s.PermissionRules.Restricted != restricted ||
+			s.PermissionRules != c.snapshot.PermissionRules.Summary() {
+			t.Fatalf("selection = %+v, %v", s, err)
+		}
+	}
+	check(driver.TierFull, true)
+	resume := localipc.StartTurnParams{Workspace: dir, Input: "continue", SessionID: &run.TreeID, AllowRecall: true}
+	next, err := c.StartTurn(resume)
+	if err != nil {
+		t.Fatal(err)
+	}
+	awaitTurn(t, l, next, completed)
+	check(driver.TierFull, true)
+	resume.PermissionTier = new("work")
+	next, err = c.StartTurn(resume)
+	if err != nil {
+		t.Fatal(err)
+	}
+	awaitTurn(t, l, next, completed)
+	check(driver.TierWork, true)
+	resume.PermissionTier = new("full")
+	if err := c.Close(); err != nil {
+		t.Fatal(err)
+	}
+	configure(`{"allow":["read(private-read.txt)"]}`)
+	l = newTestListener()
+	cold := startTestCore(t, config, l, log, openNative)
+	next, err = cold.StartTurn(resume)
+	if err != nil {
+		t.Fatal(err)
+	}
+	awaitTurn(t, l, next, completed)
+	c = cold
+	check(driver.TierFull, false)
+	if requests.Load() != 5 {
+		t.Fatalf("request count = %d", requests.Load())
+	}
+}
+
 func writeSelectionConfig(t *testing.T, dir, content string) {
 	t.Helper()
 	if err := os.WriteFile(filepath.Join(dir, providerconfig.Filename), []byte(content), 0o600); err != nil {
@@ -33,11 +116,11 @@ func writeSelectionConfig(t *testing.T, dir, content string) {
 	}
 }
 
-func versionedPeer(t *testing.T, l *testListener, minor uint32, capabilities ...string) *localipc.Client {
+func versionedPeer(t *testing.T, l *testListener, capabilities ...string) *localipc.Client {
 	t.Helper()
 	server, peer := net.Pipe()
 	l.incoming <- server
-	client, err := localipc.NewClient(peer, localipc.Hello{Major: 1, Minor: minor, Capabilities: capabilities})
+	client, err := localipc.NewClient(peer, localipc.Hello{Major: localipc.ProtocolMajor, Minor: localipc.ProtocolMinor, Capabilities: capabilities})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -128,11 +211,11 @@ func TestNativeSelectionBindingAndColdContinuation(t *testing.T) {
 		"default":{"options":{"baseURL":%q,"apiKey":"test-default","headers":{"X-Test":"hidden-default-header"}},"models":{"chat":{"id":"wire-default"}}},
 		"router":{"options":{"baseURL":%q,"apiKey":"test-router","headers":{"X-Test":"hidden-router-header"}},"models":{"vendor/chat":{"id":"wire-router"}}},
 		"pass":{"options":{"baseURL":%q}}},"chat":{"compaction":{"enabled":false},"task":{"enabled":false}}}`, defaultProvider.URL, router.URL, router.URL))
-	log := session.NewMemoryTreeLog()
+	log := memorySQLite(t)
 	l := newTestListener()
 	c := startTestCore(t, config, l, log, openNative)
-	chosenPeer := versionedPeer(t, l, 1, localipc.TurnSelection)
-	oldPeer := versionedPeer(t, l, 0, "tree")
+	chosenPeer := versionedPeer(t, l, localipc.GroupCore)
+	oldPeer := versionedPeer(t, l, localipc.GroupCore)
 	start := func(l *testListener, peer *localipc.Client, id string, p localipc.StartTurnParams, instance, wireID, mode, role string) localipc.StartTurnResult {
 		t.Helper()
 		result := resultWire[localipc.StartTurnResult](t, callWire(t, peer, id, "start_turn", p), id)
@@ -165,26 +248,26 @@ func TestNativeSelectionBindingAndColdContinuation(t *testing.T) {
 		code   localipc.CommandError
 	}{
 		{localipc.StartTurnParams{Driver: new("other")}, "binding_mismatch"},
-		{localipc.StartTurnParams{Role: new("general")}, "binding_mismatch"},
-		{localipc.StartTurnParams{Role: new("Reviewer")}, "binding_mismatch"},
-		{localipc.StartTurnParams{Role: new("reviewer ")}, "binding_mismatch"},
+		{localipc.StartTurnParams{Role: new("unregistered")}, "unknown_role"},
 		{localipc.StartTurnParams{Provider: new("default")}, "invalid_selection"},
 	} {
 		p := tc.params
 		p.Workspace, p.Input, p.SessionID = resume.Workspace, resume.Input, resume.SessionID
 		_, err := c.StartTurn(p)
-		requireCode(t, err, tc.code)
+		if !errors.Is(err, tc.code) {
+			t.Fatalf("selection %+v: %v, want %s", tc.params, err, tc.code)
+		}
 	}
 	if after := readTree(t, log, first.TreeID); len(after) != len(before) || len(observed) != 0 {
 		t.Fatalf("rejected bindings changed the tree or dispatched requests: head=%d, requests=%d", len(after), len(observed))
 	}
 	providerOnly := resume
 	providerOnly.Provider = new("router")
-	start(l, chosenPeer, "inherited-plan", providerOnly, "router", "wire-router", "plan", "reviewer")
+	start(l, chosenPeer, "default-full", providerOnly, "router", "wire-router", "agent", "reviewer")
 	switchModel := resume
 	switchModel.Model, switchModel.Provider, switchModel.Mode = new("default/chat"), new("default"), new("agent")
 	start(l, chosenPeer, "switch", switchModel, "default", "wire-default", "agent", "reviewer")
-	start(l, oldPeer, "inherited-agent", resume, "default", "wire-default", "agent", "reviewer")
+	start(l, oldPeer, "default-full-again", resume, "default", "wire-default", "agent", "reviewer")
 	start(l, chosenPeer, "empty-catalog", localipc.StartTurnParams{Workspace: dir, Input: "pass through", Model: new("pass/vendor/chat")}, "router", "vendor/chat", "agent", "general")
 	explore := start(l, chosenPeer, "explore", localipc.StartTurnParams{Workspace: dir, Input: "explore", Role: new("explore"), Mode: new("agent")}, "default", "wire-default", "plan", "explore")
 	start(l, chosenPeer, "explore-again", localipc.StartTurnParams{Workspace: dir, Input: "explore again", SessionID: &explore.TreeID, Mode: new("agent")}, "default", "wire-default", "plan", "explore")
@@ -193,7 +276,7 @@ func TestNativeSelectionBindingAndColdContinuation(t *testing.T) {
 	}
 	l = newTestListener()
 	next := startTestCore(t, config, l, log, openNative)
-	cold := versionedPeer(t, l, 1, localipc.TurnSelection)
+	cold := versionedPeer(t, l, localipc.GroupCore)
 	requireStatus(t, next, localipc.RunParams{TreeID: first.TreeID, RunID: first.RunID}, completed)
 	start(l, cold, "cold", resume, "default", "wire-default", "agent", "reviewer")
 	var records []driver.Selection
@@ -221,10 +304,16 @@ func TestNativeSelectionBindingAndColdContinuation(t *testing.T) {
 	}
 	for i, record := range records {
 		wantRef, wantProvider, wantMode, wantPermission := "router/vendor/chat", "router", driver.Plan, driver.Permission(0)
-		if i >= 2 {
-			wantRef, wantProvider, wantMode, wantPermission = "default/chat", "default", driver.Agent, driver.MutatingEffects
+		tier := driver.TierPlan
+		if i > 0 {
+			tier = driver.TierFull
+			wantMode = driver.Agent
+			wantPermission = driver.MutatingEffects
 		}
-		if record != (driver.Selection{Driver: driver.NativeID, Model: wantRef, Provider: wantProvider, Role: "reviewer", RequestedMode: wantMode, Mode: wantMode, Permission: wantPermission, BackendRef: first.TreeID}) {
+		if i >= 2 {
+			wantRef, wantProvider = "default/chat", "default"
+		}
+		if record != (driver.Selection{Driver: driver.NativeID, Model: wantRef, Provider: wantProvider, Role: "reviewer", PermissionTier: tier, PermissionRules: testPermissionRules, RequestedMode: wantMode, Mode: wantMode, Permission: wantPermission, BackendRef: first.TreeID}) {
 			t.Fatalf("selection %d = %+v", i, record)
 		}
 	}
@@ -269,7 +358,7 @@ func TestExploreRootKeepsFirstPermissionAcrossCoreGenerations(t *testing.T) {
 			"chat":{"task":{"enabled":%t},"compaction":{"enabled":false}}}`, provider.URL, taskEnabled))
 	}
 	writeConfig(false)
-	l, log := newTestListener(), session.NewMemoryTreeLog()
+	l, log := newTestListener(), memorySQLite(t)
 	c := startTestCore(t, config, l, log, openNative)
 	first, err := c.StartTurn(localipc.StartTurnParams{Workspace: dir, Input: "first explore", Role: new(driver.RoleExplore)})
 	if err != nil {
@@ -322,21 +411,20 @@ func TestSelectionRejectionsBeforeSessionOrModelRequest(t *testing.T) {
 		"test":{"options":{"baseURL":%q},"models":{"chat":{}}},
 		"locked":{"options":{"baseURL":%q,"apiKey":"{file:key-that-is-absent}"}},
 		"invalid":{"options":{"baseURL":"invalid-url"}}}}`, server.URL, server.URL))
-	log := session.NewMemoryTreeLog()
-	hook := logHook{TreeLog: log, append: func(ctx context.Context, id string, seq int64, typ string, raw json.RawMessage) (session.TreeEvent, error) {
+	log := memorySQLite(t)
+	hook := logHook{SQLiteStore: log, append: func(ctx context.Context, id string, seq int64, typ string, raw json.RawMessage) (session.TreeEvent, error) {
 		starts.Add(1)
-		return log.AppendEvent(ctx, id, seq, typ, raw)
+		return appendFixtureEvent(log, ctx, id, seq, typ, raw)
 	}}
 	l := newTestListener()
 	_ = startTestCore(t, config, l, hook, openNative)
-	peer := versionedPeer(t, l, 1, localipc.TurnSelection)
+	peer := versionedPeer(t, l, localipc.GroupCore)
 	for i, tc := range []struct {
 		p    localipc.StartTurnParams
 		code string
 	}{
 		{localipc.StartTurnParams{Driver: new("missing")}, "unknown_driver"},
 		{localipc.StartTurnParams{Model: new("missing/chat")}, "unknown_provider"},
-		{localipc.StartTurnParams{Model: new("test/chat/unknown")}, "unknown_model"},
 		{localipc.StartTurnParams{Model: new("locked/vendor/chat")}, "model_unavailable"},
 		{localipc.StartTurnParams{Model: new("invalid/chat")}, "model_unavailable"},
 		{localipc.StartTurnParams{Role: new("reviewer")}, "unknown_role"},
@@ -375,7 +463,7 @@ func TestInvalidTaskRoleDeclarationsAreConfigErrors(t *testing.T) {
 		t.Run(roles, func(t *testing.T) {
 			config, dir := t.TempDir(), t.TempDir()
 			writeSelectionConfig(t, config, `{"model":"test/chat","provider":{"test":{"options":{"baseURL":"http://127.0.0.1"}}},"roles":`+roles+`}`)
-			c := startTestCore(t, config, newTestListener(), session.NewMemoryTreeLog(), func(context.Context, string, string, agent.OpenOptions) (workspaceEngine, error) {
+			c := startTestCore(t, config, newTestListener(), memorySQLite(t), func(context.Context, string, string, agent.OpenOptions) (workspaceEngine, error) {
 				t.Error("invalid roles reached the Engine factory")
 				return nil, errors.New("unexpected factory call")
 			})
@@ -388,7 +476,7 @@ func TestInvalidTaskRoleDeclarationsAreConfigErrors(t *testing.T) {
 func TestCoreRegistersCodexAndKeepsNativeDefault(t *testing.T) {
 	config, workspace := t.TempDir(), t.TempDir()
 	writeSelectionConfig(t, config, `{"model":"work/chat","provider":{"work":{"driver":"codex","executable":"codex"}}}`)
-	c := startTestCore(t, config, newTestListener(), session.NewMemoryTreeLog(), func(context.Context, string, string, agent.OpenOptions) (workspaceEngine, error) {
+	c := startTestCore(t, config, newTestListener(), memorySQLite(t), func(context.Context, string, string, agent.OpenOptions) (workspaceEngine, error) {
 		t.Error("official provider reached the Native Engine factory")
 		return nil, errors.New("unexpected factory call")
 	})
@@ -447,7 +535,7 @@ func (h countingHandle) Close(context.Context) error { h.backend.close.Add(1); r
 func TestDriverCapabilityRejectionsBeforeBackendLifecycle(t *testing.T) {
 	config, dir := t.TempDir(), t.TempDir()
 	writeCoreConfig(t, config, "http://127.0.0.1")
-	log := session.NewMemoryTreeLog()
+	log := memorySQLite(t)
 	weak := &countingDriver{caps: driver.Capabilities{Modes: []driver.Mode{driver.Agent, driver.Plan}, Effects: driver.AllEffects}}
 	approval := &countingDriver{caps: driver.Capabilities{Modes: []driver.Mode{driver.Agent}, Effects: driver.AllEffects, NeedsApprovalBridge: true}}
 	noEffects := &countingDriver{caps: driver.Capabilities{Modes: []driver.Mode{driver.Agent}, Effects: driver.FileWrite}}
@@ -497,13 +585,13 @@ func TestDriverCapabilityRejectionsBeforeBackendLifecycle(t *testing.T) {
 	}
 }
 
-func appendSelectionTestRow(t *testing.T, log *session.TreeLog, id string, seq int64, typ string, record any) {
+func appendSelectionTestRow(t *testing.T, log *session.SQLiteStore, id string, seq int64, typ string, record any) {
 	t.Helper()
 	raw, err := json.Marshal(record)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := log.AppendEvent(t.Context(), id, seq, typ, raw); err != nil {
+	if _, err := appendFixtureEvent(log, t.Context(), id, seq, typ, raw); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -524,15 +612,15 @@ func TestDriverHandleClosesOnceAcrossStartCommitOutcomes(t *testing.T) {
 		t.Run(test, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				d := &countingDriver{caps: driver.Capabilities{Modes: []driver.Mode{driver.Agent}, Effects: driver.AllEffects, NativeResume: true}}
-				l, log := newTestListener(), session.NewMemoryTreeLog()
+				l, log := newTestListener(), memorySQLite(t)
 				appending, release := make(chan struct{}), make(chan struct{})
 				unblock := sync.OnceFunc(func() { close(release) })
 				defer unblock()
-				hook := logHook{TreeLog: log, append: func(ctx context.Context, id string, seq int64, typ string, raw json.RawMessage) (session.TreeEvent, error) {
+				hook := logHook{SQLiteStore: log, append: func(ctx context.Context, id string, seq int64, typ string, raw json.RawMessage) (session.TreeEvent, error) {
 					if typ == runStarted && test == "unconfirmed" {
 						return session.TreeEvent{Seq: seq + 1, Type: typ, Payload: raw, At: "2026-01-01T00:00:00Z"}, session.ErrTreeCommitUnknown
 					}
-					row, err := log.AppendEvent(ctx, id, seq, typ, raw)
+					row, err := appendFixtureEvent(log, ctx, id, seq, typ, raw)
 					if typ == runStarted && test == "shutdown" {
 						close(appending)
 						<-release

@@ -48,7 +48,7 @@ func TestWorkflowPromptLanguageSeed(t *testing.T) {
 			for i := range 64 {
 				w.Nodes[0].Outputs = append(w.Nodes[0].Outputs, workflow.Port{PortID: fmt.Sprintf("extra%02d", i), TypeID: "draft", Modality: "text"})
 			}
-			log := session.NewMemoryTreeLog()
+			log := memorySQLite(t)
 			c, _, calls := startTaskTreeCore(t, config, log, session.NewMemory())
 			saved, err := c.WorkflowSave(t.Context(), save)
 			if err != nil {

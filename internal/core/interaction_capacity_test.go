@@ -20,7 +20,7 @@ func TestInteractionValidatesByteLimitsBeforeYieldAndConsumption(t *testing.T) {
 	config, dir := t.TempDir(), t.TempDir()
 	writeTaskTreeConfig(t, config, "http://127.0.0.1", schedulerChat(1, 3, 16, 32))
 	synctest.Test(t, func(t *testing.T) {
-		c, l, d := startInteractionFixture(t, config, session.NewMemoryTreeLog())
+		c, l, d := startInteractionFixture(t, config, memorySQLite(t))
 		start, root := openInteractionRoot(t, c, d, localipc.StartTurnParams{Workspace: dir})
 		question := strings.Repeat("题<", 1024)
 		option := strings.Repeat("选<", 128)
@@ -58,7 +58,7 @@ func TestInteractionValidatesByteLimitsBeforeYieldAndConsumption(t *testing.T) {
 		}()
 		other := <-d.calls
 		p := wantPending(t, c, root.opts.Tasks.Parent, localipc.QuestionKind)
-		peer := versionedPeer(t, l, 4, localipc.HumanInteractions)
+		peer := versionedPeer(t, l, localipc.GroupCore)
 		detail := resultWire[localipc.InteractionResult](t, callWire(t, peer, "query", localipc.GetInteraction, p), "query").Interaction
 		if detail.Question != question || len(detail.Options) != 12 || detail.Options[0] != option || *detail.Multiple {
 			t.Fatalf("exact byte limit was not preserved: %d bytes, %d options", len(detail.Question), len(detail.Options))
@@ -133,19 +133,15 @@ func TestInteractionSnapshotAndTreeLineCapacity(t *testing.T) {
 		time.Sleep(123456789 * time.Nanosecond)
 		const maxLine = 256 << 10
 		const typ = interactionRequested
-		base, err := json.Marshal(session.TreeEvent{Seq: 1, At: time.Now().UTC().Format(time.RFC3339Nano), Type: typ, Payload: json.RawMessage(`""`)})
-		if err != nil {
-			t.Fatal(err)
-		}
-		const envelope = "{\"v\":2,\"crc\":\"00000000\",\"event\":}\n"
-		exact := strings.Repeat("x", maxLine-len(envelope)-len(base))
-		log := session.NewMemoryTreeLog()
-		if row, err := log.AppendEvent(t.Context(), id, 0, typ, json.RawMessage(`"`+exact+`"`)); err != nil || row.Seq != 1 {
-			t.Fatalf("exact v2 line boundary rejected: %+v %v", row.Seq, err)
+		exact := strings.Repeat("x", maxLine-2)
+		log := memorySQLite(t)
+		appendSelectionTestRow(t, log, id, 0, runStarted, latestRootStart(t, t.TempDir()))
+		if row, err := appendFixtureEvent(log, t.Context(), id, 1, typ, json.RawMessage(`"`+exact+`"`)); err != nil || row.Seq != 2 {
+			t.Fatalf("exact SQLite payload boundary rejected: %+v %v", row.Seq, err)
 		}
 		for _, body := range []string{exact + "x", strings.Repeat("x", maxLine-1)} {
-			if _, err := log.AppendEvent(t.Context(), session.NewID(), 0, typ, json.RawMessage(`"`+body+`"`)); !errors.Is(err, session.ErrInvalidTreeInput) {
-				t.Fatalf("accepted v2 line or raw payload outside limit, %d content bytes, err=%v", len(body), err)
+			if _, err := appendFixtureEvent(log, t.Context(), id, 2, typ, json.RawMessage(`"`+body+`"`)); !errors.Is(err, session.ErrInvalidTreeInput) {
+				t.Fatalf("accepted SQLite payload or raw payload outside limit, %d content bytes, err=%v", len(body), err)
 			}
 		}
 	})

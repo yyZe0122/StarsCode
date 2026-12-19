@@ -47,8 +47,20 @@ func TestMediaTurnIPCNative(t *testing.T) {
 				users = append(users, m.Content)
 			}
 		}
-		if n := int(requests.Add(1)); n > len(want) || !reflect.DeepEqual(users, want[:n]) {
-			t.Errorf("unexpected media or replay on HTTP request %d", n)
+		n := int(requests.Add(1))
+		expected := want
+		switch n {
+		case 1, 2, 3:
+			expected = want[:n]
+		case 4:
+			expected = []any{"Continue the current task described in the summary, observing all user constraints.", "continue", "again", "switch"}
+		case 5:
+			expected = []any{"Continue the current task described in the summary, observing all user constraints.", "continue", "again", "switch", "skip"}
+		default:
+			t.Errorf("unexpected request %d", n)
+		}
+		if !reflect.DeepEqual(users, expected) {
+			t.Errorf("unexpected media or replay on HTTP request %d: %#v", n, users)
 		}
 		writeSelectionReply(w, "ok")
 	}))
@@ -58,7 +70,7 @@ func TestMediaTurnIPCNative(t *testing.T) {
 		"models":{"vision":{"imageInput":true},"text":{}}}},"chat":{"compaction":{"enabled":false}}}`, server.URL))
 	log, l := historyDiskLog(t, config), newTestListener()
 	c := startTestCore(t, config, l, log, openNative)
-	peer := versionedPeer(t, l, 7, localipc.MediaAttachments, localipc.TurnSelection)
+	peer := versionedPeer(t, l, localipc.GroupCore, localipc.GroupMedia)
 	upload := localipc.MediaUploadParams{Workspace: dir, MIME: "image/png", Data: data}
 	up := resultWire[localipc.MediaUploadResult](t, callWire(t, peer, "up", localipc.MediaUpload, upload), "up")
 	p := localipc.StartTurnParams{Workspace: dir, Attachments: &[1]localipc.MediaAttachment{{MediaID: up.MediaID}}}
@@ -93,17 +105,16 @@ func TestMediaTurnIPCNative(t *testing.T) {
 	}
 	l = newTestListener()
 	c = startTestCore(t, config, l, log, openNative)
-	peer = versionedPeer(t, l, 7, localipc.MediaAttachments, localipc.TurnSelection)
-	resume := localipc.StartTurnParams{Workspace: dir, SessionID: &first.TreeID, Input: "continue", Model: new("test/text")}
-	head := len(readTree(t, log, first.TreeID))
-	sessionWireError(t, peer, "switch", "start_turn", resume, "modality_unsupported")
-	if len(readTree(t, log, first.TreeID)) != head || requests.Load() != 1 {
-		t.Fatal("rejected replay committed or reached HTTP")
-	}
-	resume.Model = nil
+	peer = versionedPeer(t, l, localipc.GroupCore, localipc.GroupMedia)
+	resume := localipc.StartTurnParams{Workspace: dir, SessionID: &first.TreeID, Input: "continue"}
 	start("replay", resume)
 	p.Input, p.SessionID = "again", &first.TreeID
 	start("reuse", p)
+	resume.Model, resume.Input = new("test/text"), "switch"
+	start("switch", resume)
+	resume.Model, resume.Input, resume.SkipHistoryMedia = new("test/vision"), "skip", new(true)
+	start("skip", resume)
+	resume.SkipHistoryMedia = nil
 	rows := readTree(t, log, first.TreeID)
 	for _, row := range rows {
 		if bytes.Contains(row.Payload, []byte(png)) || bytes.Contains(row.Payload, []byte("data:image")) {
@@ -115,7 +126,7 @@ func TestMediaTurnIPCNative(t *testing.T) {
 		t.Fatal(err)
 	}
 	sessionWireError(t, peer, "missing", "start_turn", resume, "storage_error")
-	if len(readTree(t, log, first.TreeID)) != len(rows) || requests.Load() != 3 {
+	if len(readTree(t, log, first.TreeID)) != len(rows) || requests.Load() != 5 {
 		t.Fatal("missing media committed or reached HTTP")
 	}
 }
@@ -126,7 +137,7 @@ func TestMediaTurnHandoff(t *testing.T) {
 		"models":{"model":{"imageInput":true}}}}}`)
 	target := &interactionDriver{calls: make(chan interactionInvocation, 1)}
 	c := startRegistryCore(t, config, startOptions{
-		log: session.NewMemoryTreeLog(), factory: memoryFactory, history: v2DriverRules{"target": {hostTasks: true, handoff: true}},
+		log: memorySQLite(t), factory: memoryFactory, history: v2DriverRules{"target": {hostTasks: true, handoff: true}},
 		drivers: []driverAdapter{testAdapter("target", rootViewHandoffDriver{target})},
 	})
 	up, err := c.MediaUpload(localipc.MediaUploadParams{Workspace: dir, MIME: "image/jpeg", Data: []byte{0xff, 0xd8, 0xff}})
@@ -181,8 +192,8 @@ func TestMediaTurnClaimCommit(t *testing.T) {
 	config, dir := t.TempDir(), t.TempDir()
 	writeSelectionConfig(t, config, `{"model":"test/model","provider":{"test":{"options":{"baseURL":"https://example.invalid"},
 		"models":{"model":{"imageInput":true}}}}}`)
-	log := session.NewMemoryTreeLog()
-	hook := logHook{TreeLog: log}
+	log := memorySQLite(t)
+	hook := logHook{SQLiteStore: log}
 	var c *Core
 	var candidate session.TreeEvent
 	attempts := 0
@@ -198,7 +209,7 @@ func TestMediaTurnClaimCommit(t *testing.T) {
 		if attempts == 1 {
 			return session.TreeEvent{}, session.ErrInvalidTreeInput
 		}
-		row, err := log.AppendEvent(ctx, id, seq, typ, raw)
+		row, err := appendFixtureEvent(log, ctx, id, seq, typ, raw)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -247,7 +258,7 @@ func TestMediaTurnWorkflowSeed(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	peer := versionedPeer(t, l, 7, localipc.MediaAttachments, localipc.WorkflowsRun)
+	peer := versionedPeer(t, l, localipc.GroupMedia, localipc.GroupWorkflows)
 	p := localipc.WorkflowStartParams{Workspace: dir, Input: "inspect",
 		Ref: workflow.Ref{Scope: save.Scope, WorkflowID: save.WorkflowID, Revision: got.WorkflowWrite.Revision}}
 	sessionWireError(t, peer, "missing", localipc.WorkflowStart, p, "invalid_media")

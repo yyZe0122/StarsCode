@@ -276,8 +276,8 @@ func TestSkillCatalogBudgetUsesUncalibratedInputAfterTools(t *testing.T) {
 		window           contextpack.Budget
 		toolTokens, want int64
 	}{
-		{contextpack.Budget{}, 20_000, 1024},
-		{contextpack.Budget{Known: true, Tokens: 20_000}, 800, 1024},
+		{contextpack.Budget{}, 20_000, 2048},
+		{contextpack.Budget{Known: true, Tokens: 20_000}, 800, 2048},
 		{contextpack.Budget{Known: true, Tokens: 215}, 96, 14},
 		{contextpack.Budget{Known: true, Tokens: 96}, 96, 0},
 		{contextpack.Budget{Known: true}, 96, 0},
@@ -301,7 +301,7 @@ func TestRunSkillPromptBudget(t *testing.T) {
 	engine, s := newMemoryTestEngine(t, b)
 	engine.Config.Skills = nil
 	root := filepath.Join(engine.ConfigDir, "skills")
-	writePromptSkill(t, root, "a-large", strings.Repeat("查", 1025), "Large body")
+	writePromptSkill(t, root, "a-large", strings.Repeat("查", 2049), "Large body")
 	writePromptSkill(t, root, "z-small", "short", body)
 	catalog, _ := engine.Skills(s.Workspace)
 	system, toolTokens := budgetTestPrompt(engine, s, RunOptions{})

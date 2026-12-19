@@ -15,7 +15,7 @@ import (
 	"github.com/yyZe0122/starscode/v2/internal/core/testdata/codexfixture"
 	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
-	"github.com/yyZe0122/starscode/v2/internal/session"
+
 	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
@@ -97,7 +97,7 @@ func codexReplies(t *testing.T, f *codexCase) []codexfixture.Record {
 func TestCodexNativeApprovalsSerializeOneTimeEffects(t *testing.T) {
 	f := newCodexInstall(t).codexScenario(t, "approval-sequence", "", true)
 	c, l := f.core(t, f.log, allowFixturePolicy)
-	peer := versionedPeer(t, l, 4, localipc.HumanInteractions)
+	peer := versionedPeer(t, l, localipc.GroupCore)
 	run := f.start(t, c, f.params())
 	f.awaitMethod(t, "burst-sent")
 	want := []struct {
@@ -220,7 +220,7 @@ func TestCodexConcurrentNotificationsSurviveApproval(t *testing.T) {
 	if err := c.Close(); err != nil {
 		t.Fatal(err)
 	}
-	log, err := session.OpenTreeLog(f.config)
+	log, err := diskSQLite(t, f.config)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -321,7 +321,7 @@ func TestCodexRejectsInvalidNativeInteractionGroups(t *testing.T) {
 func TestCodexQuestionGroupOverIPC(t *testing.T) {
 	f := newCodexInstall(t).scenario(t, "multi-question", "")
 	c, l := f.core(t, f.log, allowFixturePolicy)
-	peer := versionedPeer(t, l, 4, localipc.HumanInteractions)
+	peer := versionedPeer(t, l, localipc.GroupCore)
 	run := f.start(t, c, f.params())
 	previous := ""
 	for i, expected := range []string{codexfixture.OptionSentinel, codexfixture.AnswerSentinel} {
@@ -350,11 +350,11 @@ func TestCodexQuestionGroupOverIPC(t *testing.T) {
 func TestCodexIPCReconnectAndCompetingDecisions(t *testing.T) {
 	f := newCodexInstall(t).codexScenario(t, "approval-hold", "", true)
 	c, l := f.core(t, f.log, allowFixturePolicy)
-	a := versionedPeer(t, l, 4, "tree", localipc.TurnSelection, localipc.HumanInteractions)
+	a := versionedPeer(t, l, localipc.GroupCore)
 	run := resultWire[localipc.StartTurnResult](t, callWire(t, a, "start", "start_turn", f.params()), "start")
 	p := awaitCodexInteraction(t, c, run, localipc.ApprovalKind, "")
 	_ = a.Close()
-	b := versionedPeer(t, l, 4, localipc.HumanInteractions)
+	b := versionedPeer(t, l, localipc.GroupCore)
 	detail := resultWire[localipc.InteractionResult](t, callWire(t, b, "get", localipc.GetInteraction, p), "get").Interaction
 	firstSeq := readCodexTree(t, f.log, run.TreeID)[0].Seq
 	if detail.RunID != run.RunID || !slices.Equal(detail.Lineage, []localipc.LineageEntry{{TaskID: run.TreeID, AdmissionSeq: firstSeq}}) {
@@ -362,16 +362,13 @@ func TestCodexIPCReconnectAndCompetingDecisions(t *testing.T) {
 	}
 	method, allow := answerParams(p, "allow")
 	_, deny := answerParams(p, "deny")
-	for _, minor := range []uint32{3, 4} {
+	for _, caps := range [][]string{{localipc.GroupProfiles}, nil} {
 		server, raw := net.Pipe()
 		defer raw.Close()
 		_ = raw.SetDeadline(time.Now().Add(6 * time.Second))
 		l.incoming <- server
-		hello := localipc.Hello{Major: 1, Minor: minor}
-		if minor == 3 {
-			hello.Capabilities = []string{localipc.HumanInteractions}
-		}
-		legacy, err := localipc.NewClient(raw, hello)
+		hello := localipc.Hello{Major: localipc.ProtocolMajor, Minor: localipc.ProtocolMinor, Capabilities: caps}
+		limited, err := localipc.NewClient(raw, hello)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -380,14 +377,14 @@ func TestCodexIPCReconnectAndCompetingDecisions(t *testing.T) {
 			params     any
 		}{{"no-cap-get", localipc.GetInteraction, p}, {"receipt-probe", method, deny}} {
 			want := localipc.Error{RequestID: request.id, Code: "unsupported_command"}
-			if err := legacy.Send(request.id, request.method, request.params); err != want {
+			if err := limited.Send(request.id, request.method, request.params); err != want {
 				t.Fatalf("unnegotiated client guard returned %v", err)
 			}
 			if err := localipc.WriteFrame(raw, localipc.Request{InstanceID: c.InstanceID(), RequestID: request.id,
 				Method: request.method, Params: request.params}); err != nil {
 				t.Fatal(err)
 			}
-			if got := readWire(t, legacy); got != want {
+			if got := readWire(t, limited); got != want {
 				t.Fatalf("unnegotiated server guard returned %+v", got)
 			}
 		}
@@ -397,7 +394,7 @@ func TestCodexIPCReconnectAndCompetingDecisions(t *testing.T) {
 	if got := callWire(t, b, "wrong-kind", localipc.GetInteraction, wrongKind); !matchesCommandError(got, "wrong-kind", "interaction_not_pending") {
 		t.Fatalf("wrong kind reached the pending approval: %+v", got)
 	}
-	a = versionedPeer(t, l, 4, localipc.HumanInteractions)
+	a = versionedPeer(t, l, localipc.GroupCore)
 	if err := a.Send("receipt-probe", method, allow); err != nil {
 		t.Fatal(err)
 	}

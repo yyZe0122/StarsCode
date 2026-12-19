@@ -59,11 +59,11 @@ func jsonTextBytes(text string) int {
 
 func (choice rootChoice) nativeEnvelopeBytes() int {
 	spec := choice.spec
-	// Reserve 128 KiB for built-in tool schemas, the task directory (8 KiB
+	// Reserve 128 KiB for built-in tool schemas, the task directory (32 KiB
 	// before escaping), skill catalog and fixed system/stream fields. Rules,
 	// configured tools and command arguments vary independently of that cap.
 	size := (128 << 10) + jsonTextBytes(spec.Rules.Text) + jsonTextBytes(spec.Workspace) +
-		jsonTextBytes(spec.ModelID) + 3*jsonTextBytes(spec.Selection.Model) + jsonTextBytes(choice.evidence.TurnEffort)
+		jsonTextBytes(choice.binding.modelID) + 3*jsonTextBytes(spec.Selection.Model) + jsonTextBytes(choice.evidence.TurnEffort)
 	if mcp := choice.snapshot.MCP; mcp.IsEnabled() && spec.Selection.Permission&driver.MCP != 0 {
 		for name := range mcp.Servers {
 			size += 1024 + 3*jsonTextBytes(name)

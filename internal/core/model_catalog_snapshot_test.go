@@ -14,7 +14,7 @@ import (
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
 	"github.com/yyZe0122/starscode/v2/internal/modelcatalog"
 	"github.com/yyZe0122/starscode/v2/internal/providers"
-	"github.com/yyZe0122/starscode/v2/internal/session"
+
 	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
@@ -39,7 +39,7 @@ func TestModelCatalogSnapshotDuringTurn(t *testing.T) {
 			fmt.Fprint(w, `{"stop_reason":"end_turn","content":[{"type":"text","text":"ok"}]}`)
 			return
 		}
-		if req.MaxTokens != 16384 {
+		if req.MaxTokens != 24000 {
 			t.Errorf("unexpected configured output budget: %+v", req)
 		}
 		if req.Model == "lab/first" {
@@ -94,7 +94,7 @@ data: {"type":"message_stop"}
 	}
 	// A failed attempt must not pin the cache for a later successful load.
 	setLimits(1, 1)
-	pending := startTestCore(t, dir, newTestListener(), session.NewMemoryTreeLog(), memoryFactory)
+	pending := startTestCore(t, dir, newTestListener(), memorySQLite(t), memoryFactory)
 	_, err = pending.loadSnapshot()
 	requireCode(t, err, "config_error")
 	setLimits(120000, 24000)
@@ -127,7 +127,7 @@ data: {"type":"message_stop"}
 	awaitTurn(t, listener, second, completed)
 	for _, ref := range []string{c.snapshot.Main, late} {
 		old, err := c.snapshot.Resolve(ref)
-		if err != nil || old.ContextWindow != 120000 || old.MaxTokens != 16384 {
+		if err != nil || old.ContextWindow != 120000 || old.MaxTokens != 24000 {
 			t.Fatalf("running %s: %+v, %v", ref, old, err)
 		}
 		fresh, err := next.Resolve(ref)

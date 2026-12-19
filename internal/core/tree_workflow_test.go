@@ -55,12 +55,12 @@ func workflowTreeFixture(t *testing.T, id string) (startRecord, taskAdmissionRec
 }
 
 func TestTreeWorkflowCommitReplay(t *testing.T) {
-	id, log, listener := session.NewID(), session.NewMemoryTreeLog(), newTestListener()
+	id, log, listener := session.NewID(), memorySQLite(t), newTestListener()
 	root, child, rules := workflowTreeFixture(t, id)
 	var tree *turnTree
 	confirmed := false
-	hook := logHook{TreeLog: log, append: func(ctx context.Context, key string, seq int64, typ string, raw json.RawMessage) (session.TreeEvent, error) {
-		row, err := log.AppendEvent(ctx, key, seq, typ, raw)
+	hook := logHook{SQLiteStore: log, append: func(ctx context.Context, key string, seq int64, typ string, raw json.RawMessage) (session.TreeEvent, error) {
+		row, err := appendFixtureEvent(log, ctx, key, seq, typ, raw)
 		if err == nil && typ == workflowReworked {
 			return row, session.ErrTreeCommitUnknown
 		}
@@ -95,13 +95,13 @@ func TestTreeWorkflowCommitReplay(t *testing.T) {
 	commit(runStarted, root)
 	slot := taskStateRecord{RunID: root.RunID, TaskID: id, Seq: 1, State: running}
 	commit(taskState, slot)
-	// The payload fits 256 KiB but its v2 envelope and LF do not.
-	large := outputRecord{RunID: root.RunID, Event: driver.Event{Type: "delta", Text: strings.Repeat("x", (256<<10)-128)}}
+	// SQLite limits the encoded event payload to 256 KiB.
+	large := outputRecord{RunID: root.RunID, Event: driver.Event{Type: "delta", Text: strings.Repeat("x", 256<<10)}}
 	tree.mu.Lock()
 	err := hot.commit(t.Context(), tree, driverOutput, large)
 	tree.mu.Unlock()
-	if len(claudeRow(t, driverOutput, large).Payload) >= 256<<10 || !errors.Is(err, session.ErrInvalidTreeInput) || tree.problem != nil {
-		t.Fatalf("bad whole-line rejection: %v", err)
+	if len(claudeRow(t, driverOutput, large).Payload) <= 256<<10 || !errors.Is(err, session.ErrInvalidTreeInput) || tree.problem != nil {
+		t.Fatalf("bad payload rejection: %v", err)
 	}
 	for _, kind := range []string{"tool_start", "tool_progress", "tool_end"} {
 		commit(driverOutput, outputRecord{RunID: root.RunID, Event: driver.Event{Type: kind, Tool: "task", Text: "PRIVATE"}})
@@ -180,7 +180,7 @@ func TestTreeWorkflowCommitReplay(t *testing.T) {
 	if !confirmed || !s.workflow.Completed || s.workflow.TotalAttempts != 4 || s.workflow.Reworks["redo"] != 1 {
 		t.Fatal("incorrect settlement")
 	}
-	peer := versionedPeer(t, listener, 6, "tree")
+	peer := versionedPeer(t, listener, localipc.GroupCore)
 	if subscribeWire(t, peer, "workflow", id, 0).HeadSeq != s.view.Seq {
 		t.Fatal("wrong subscription head")
 	}
