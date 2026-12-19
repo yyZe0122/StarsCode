@@ -7,7 +7,7 @@ use crate::wire::{Command, Reply};
 impl Bridge {
     pub fn reserve_inspection(
         &self,
-        capability: Capability,
+        capability: InspectionMethod,
         instance: &CoreId,
     ) -> BridgeResult<RequestId> {
         self.inner
@@ -19,7 +19,7 @@ impl Bridge {
     /// Late cancellation is harmless, including after a physical reconnect.
     pub fn cancel_inspection(
         &self,
-        capability: Capability,
+        capability: InspectionMethod,
         ticket: &RequestId,
     ) -> BridgeResult<()> {
         if let Ok(main) = self.inner.current() {

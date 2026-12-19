@@ -179,7 +179,7 @@ impl ModelRuleDraft {
             RuleLevel::GlobalModel
         };
         let has = |level| sources.iter().any(|s| s.level == level);
-        let mut remaining = 16_000;
+        let mut remaining = 32_000;
         let mut truncated = false;
         for s in sources.iter().rev() {
             if !s.valid() || s.kept_runes != remaining.min(s.merged_runes) {
@@ -198,7 +198,7 @@ impl ModelRuleDraft {
                 .all(|o| o.from < o.to && has(o.from) && has(o.to))
             && summary.truncated == truncated
             && summary.bytes <= MAX_RULE_BYTES
-            && (summary.bytes == 0) == (remaining == 16_000)
+            && (summary.bytes == 0) == (remaining == 32_000)
             && (!summary.blocked || summary.empty_rules_required)
     }
 }

@@ -228,3 +228,129 @@ async fn absence_is_distinct_from_access_denied_and_config_preflight_is_lazy() {
     assert!(connected.is_ok(), "existing pipe bypasses config preflight");
     accepted.unwrap();
 }
+
+#[tokio::test]
+async fn exiting_core_reports_startup_failed_with_stderr_immediately() {
+    let temp = tempfile::tempdir().unwrap();
+    let executable = temp.path().join("starscode.exe");
+    fs::copy(std::env::current_exe().unwrap(), &executable).unwrap();
+    let bytes = fs::read(&executable).unwrap();
+    let sha256 = lower_hex(&Sha256::digest(&bytes));
+    let mut ep = Endpoint::resolve(temp.path().to_str().unwrap()).unwrap();
+    ep.fixture_pair = Some(FixtureCorePair {
+        directory: temp.path().to_path_buf(),
+        sha256,
+    });
+    let ep = std::sync::Arc::new(ep);
+    let started = Instant::now();
+    let error = ep
+        .dial_or_launch(&executable)
+        .await
+        .err()
+        .expect("exiting Core must fail startup");
+    assert_eq!(error.code, "startup_failed", "{error}");
+    let detail = error.detail.as_deref().unwrap();
+    assert!(detail.contains("Core exited during startup"), "{error}");
+    // The copied test executable reports the unknown --config-dir option on stderr.
+    assert!(detail.contains("config-dir"), "{error}");
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "expected fast startup failure, took {:?}: {error}",
+        started.elapsed()
+    );
+}
+
+fn waiting_child() -> Child {
+    Command::new("cmd.exe")
+        .args(["/d", "/q", "/c"])
+        .raw_arg("set /p ready= & echo sqlite-open-failed 1>&2 & exit /b 42")
+        .creation_flags(0x08000000)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn first_pipe_without_a_successor_keeps_the_child_diagnostic() {
+    let temp = tempfile::tempdir().unwrap();
+    let ep = Endpoint::resolve(temp.path().to_str().unwrap()).unwrap();
+    let mut server = serve(&ep, &ep.fixture_sddl(), true, 4096);
+    let mut child = waiting_child();
+    let gate = child.stdin.take().unwrap();
+    let peer = async move {
+        within(server.connect()).await.unwrap();
+        expect_eof(&mut server).await;
+        drop(server);
+        // Simulate a failed OpenSQLite after Listen, before Accept.
+        drop(gate);
+    };
+    let deadline = Instant::now() + STARTUP_BUDGET;
+    let (_, result) = tokio::join!(biased; peer, ep.wait_for_startup(&mut child, deadline));
+    let error = result.unwrap_err();
+    assert_eq!(error.code, "startup_failed", "{error}");
+    assert!(error.detail.unwrap().contains("sqlite-open-failed"));
+    assert_eq!(child.try_wait().unwrap().unwrap().code(), Some(42));
+}
+
+#[tokio::test(start_paused = true)]
+async fn busy_successor_reports_startup_timeout_unless_the_child_exited() {
+    let temp = tempfile::tempdir().unwrap();
+    let ep = Endpoint::resolve(temp.path().to_str().unwrap()).unwrap();
+    let _server = serve(&ep, &ep.fixture_sddl(), true, 4096);
+    let mut child = waiting_child();
+    let deadline = Instant::now() + STARTUP_BUDGET;
+    let error = ep.wait_for_startup(&mut child, deadline).await.unwrap_err();
+    assert_eq!(error.code, "startup_failed");
+    assert_eq!(error.detail, startup_timeout().detail);
+    assert!((deadline..deadline + PROBE_INTERVAL).contains(&Instant::now()));
+    child.wait().unwrap();
+    let error = ep.wait_for_startup(&mut child, deadline).await.unwrap_err();
+    assert_eq!(error.code, "startup_failed");
+    assert!(error.detail.unwrap().contains("sqlite-open-failed"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn joining_a_launch_uses_only_the_remaining_budget_for_the_final_dial() {
+    let temp = tempfile::tempdir().unwrap();
+    let ep = std::sync::Arc::new(Endpoint::resolve(temp.path().to_str().unwrap()).unwrap());
+    let _server = serve(&ep, &ep.fixture_sddl(), true, 4096);
+    let _busy = ep.dial().await.unwrap();
+    let deadline = Instant::now() + STARTUP_BUDGET;
+    let (done, _) = watch::channel(None);
+    startups()
+        .lock()
+        .unwrap()
+        .insert(ep.key.clone(), Startup { deadline, done });
+    let publish = async {
+        sleep_until(deadline - Duration::from_millis(50)).await;
+        let attempt = startups().lock().unwrap().remove(&ep.key).unwrap();
+        attempt.done.send_replace(Some(Ok(())));
+    };
+    let executable = temp.path().join("starscode.exe");
+    let (result, _) = tokio::join!(ep.dial_or_launch(&executable), publish);
+    let error = result.err().unwrap();
+    assert_eq!(error.code, "startup_failed");
+    assert_eq!(
+        error.detail.as_deref(),
+        Some("Core did not become reachable within 10 seconds")
+    );
+    assert!((deadline..deadline + PROBE_INTERVAL).contains(&Instant::now()));
+}
+
+#[test]
+fn startup_stderr_bounds_include_folded_spaces_and_ellipsis() {
+    assert_eq!(sanitize_startup_stderr(b" \ta\0\r\n b  "), "a b");
+    let full = "é".repeat(512);
+    assert_eq!(sanitize_startup_stderr(full.as_bytes()), full);
+    for n in [510, 511, 512] {
+        let text = format!("{} \r\n 🪐x", "a".repeat(n));
+        let summary = sanitize_startup_stderr(text.as_bytes());
+        assert_eq!(summary.chars().count(), 512);
+        assert!(summary.ends_with('…'));
+    }
+    let prefix = "界".repeat(341);
+    let text = format!("{prefix}中");
+    assert_eq!(sanitize_startup_stderr(text.as_bytes()), prefix);
+}

@@ -11,7 +11,7 @@ use super::{
     profiles::{WorkflowPreset, blocked_reason, profile_object},
     validate_index_page, validate_profile_workspace,
 };
-use crate::wire::{MAX_PAYLOAD, MAX_RECEIPT, token};
+use crate::wire::{MAX_RECEIPT, generated::MAX_INPUT_BYTES, token};
 
 pub(crate) const MAX_WORKFLOW_BYTES: usize = 128 << 10;
 
@@ -68,14 +68,13 @@ pub type WorkflowDeleteParams = WorkflowArchiveParams;
 impl WorkflowSaveParams {
     pub(crate) fn validate(&self) -> BridgeResult<()> {
         validate_profile_workspace(self.workspace.as_deref(), Some(self.scope))?;
-        // Check the outgoing declaration too, including callers that constructed
-        // it directly. Core checks the graph and pinned profiles under its lock.
         if self.workflow.workflow_id != self.workflow_id
+            || !self.workflow.valid_shape()
             || !serde_json::to_vec(&self.workflow).is_ok_and(|raw| raw.len() <= MAX_WORKFLOW_BYTES)
         {
             return Err(BridgeError::invalid("invalid workflow save"));
         }
-        self.workflow.clone().canonical().map(|_| ())
+        Ok(())
     }
 }
 
@@ -146,7 +145,7 @@ impl WorkflowStartParams {
     pub(crate) fn validate(&self) -> BridgeResult<()> {
         validate_launch(&self.workspace, self.main_model.as_deref())?;
         // Test Unicode whitespace without changing the submitted bytes.
-        if self.input.len() > MAX_PAYLOAD || self.input.trim().is_empty() {
+        if self.input.len() > MAX_INPUT_BYTES || self.input.trim().is_empty() {
             return Err(BridgeError::invalid("invalid workflow input"));
         }
         Ok(())
@@ -248,8 +247,8 @@ wire_enum!(
     }
 );
 
-// Field order is part of the Go revision. Physical reads can include a graph
-// with invalid budgets, duplicate IDs or missing references for repair.
+// Core alone normalizes graphs and assigns revisions. Physical reads may
+// include graphs that need repair.
 profile_object!(WorkflowV1 {
     schema_version: u8,
     workflow_id: WorkflowId,
@@ -330,74 +329,21 @@ fn decode_workflow<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Workflo
     if raw.get().len() > MAX_WORKFLOW_BYTES {
         return Err(de::Error::custom("workflow exceeds 128 KiB"));
     }
-    serde_json::from_str(raw.get()).map_err(|_| de::Error::custom("invalid workflow declaration"))
+    let invalid = || de::Error::custom("invalid workflow declaration");
+    let workflow: WorkflowV1 = serde_json::from_str(raw.get()).map_err(|_| invalid())?;
+    if !workflow.valid_shape() {
+        return Err(invalid());
+    }
+    Ok(workflow)
 }
 
 impl WorkflowV1 {
-    pub(crate) fn canonical(&mut self) -> BridgeResult<String> {
-        let invalid = || BridgeError::invalid("invalid workflow declaration");
-        if self.schema_version != 1
-            || self.display_name.trim().is_empty()
-            || self.nodes.len() > 64
-            || self.edges.len() > 256
-        {
-            return Err(invalid());
-        }
-        for node in &mut self.nodes {
-            if !node.valid_model() {
-                return Err(invalid());
-            }
-            if node.kind != WorkflowNodeKind::Star {
-                node.required.get_or_insert(true);
-            }
-            if node.kind == WorkflowNodeKind::Planet {
-                node.max_retries
-                    .get_or_insert(self.limits.default_node_retries);
-            }
-            for ports in [&mut node.inputs, &mut node.outputs] {
-                ports.sort_by(|a, b| a.port_id.as_str().cmp(b.port_id.as_str()));
-            }
-        }
-        for edge in &mut self.edges {
-            // Go rejects an explicit count on other edge kinds even when
-            // zero, then omits a zero rework count from the canonical JSON.
-            if edge.max_reworks.is_some() && edge.kind != WorkflowEdgeKind::Rework {
-                return Err(invalid());
-            }
-            if edge.max_reworks == Some(0) {
-                edge.max_reworks = None;
-            }
-        }
-        self.nodes
-            .sort_by(|a, b| a.node_id.as_str().cmp(b.node_id.as_str()));
-        self.edges
-            .sort_by(|a, b| a.edge_id.as_str().cmp(b.edge_id.as_str()));
-        self.terminal_ids.sort_by(|a, b| a.as_str().cmp(b.as_str()));
-
-        // Match encoding/json's HTML and JavaScript string escaping.
-        let mut json = serde_json::to_string(self).map_err(|_| invalid())?;
-        for (ch, escape) in [
-            ('&', "\\u0026"),
-            ('<', "\\u003c"),
-            ('>', "\\u003e"),
-            ('\u{2028}', "\\u2028"),
-            ('\u{2029}', "\\u2029"),
-        ] {
-            if json.contains(ch) {
-                json = json.replace(ch, escape);
-            }
-        }
-        if json.len() > MAX_WORKFLOW_BYTES {
-            return Err(invalid());
-        }
-        Ok(json)
+    fn valid_shape(&self) -> bool {
+        self.schema_version == 1
+            && !self.display_name.trim().is_empty()
+            && self.nodes.len() <= 64
+            && self.edges.len() <= 256
     }
-}
-
-#[cfg(windows)]
-pub(crate) fn workflow_revision(canonical: &str) -> String {
-    use sha2::{Digest, Sha256};
-    super::lower_hex(&Sha256::digest(canonical.as_bytes()))
 }
 
 profile_object!(WorkflowGetResult {
@@ -410,19 +356,6 @@ profile_object!(WorkflowGetResult {
 });
 
 impl WorkflowGetResult {
-    pub(crate) fn validate(&mut self) -> BridgeResult<()> {
-        let _canonical = self
-            .workflow
-            .canonical()
-            .map_err(|_| BridgeError::protocol("invalid workflow declaration"))?;
-        // SHA-256 and the desktop client are Windows-only.
-        #[cfg(windows)]
-        if workflow_revision(&_canonical) != self.revision.as_str() {
-            return Err(BridgeError::protocol("workflow revision mismatch"));
-        }
-        Ok(())
-    }
-
     pub(crate) fn matches(&self, params: &WorkflowGetParams) -> bool {
         self.workflow.workflow_id == params.workflow_id
             && match params.scope {
@@ -449,25 +382,9 @@ impl WorkflowWriteReceipt {
     }
 
     pub(crate) fn matches_save(&self, params: &WorkflowSaveParams) -> bool {
-        if self.scope != params.scope
-            || self.workflow_id != params.workflow_id
-            || self.state != Some(params.workflow.state)
-        {
-            return false;
-        }
-        // Only the Windows desktop has SHA-256 and can accept a save receipt.
-        #[cfg(windows)]
-        {
-            params
-                .workflow
-                .clone()
-                .canonical()
-                .is_ok_and(|json| workflow_revision(&json) == self.revision.as_str())
-        }
-        #[cfg(not(windows))]
-        {
-            false
-        }
+        self.scope == params.scope
+            && self.workflow_id == params.workflow_id
+            && self.state == Some(params.workflow.state)
     }
 
     pub(crate) fn matches_withdrawal(

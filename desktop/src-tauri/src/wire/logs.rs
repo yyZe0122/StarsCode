@@ -9,7 +9,7 @@ use super::types::{
 };
 use super::{FRAME_TIMEOUT, Fields, MAJOR, MAX_PAYLOAD, MINOR};
 
-const CAPABILITY: &str = "diagnostics_logs";
+
 const MAX_BODY: usize = MAX_PAYLOAD - 4;
 
 fn error(code: &'static str) -> BridgeError {
@@ -81,7 +81,7 @@ pub(crate) async fn negotiate(
     expected: &CoreId,
 ) -> BridgeResult<LogsWire> {
     let offer = super::encode(&serde_json::json!({
-        "kind": "hello", "major": MAJOR, "minor": MINOR, "capabilities": [CAPABILITY],
+        "kind": "hello", "major": MAJOR, "minor": MINOR, "capabilities": [super::Capability::Diagnostics],
     }))
     .map_err(sanitize)?;
     let frame = timeout(FRAME_TIMEOUT, async {
@@ -109,13 +109,13 @@ pub(crate) async fn negotiate(
     if ack.major != MAJOR {
         return Err(error("version_mismatch"));
     }
-    if ack.minor > MINOR || ack.capabilities.iter().any(|cap| cap != CAPABILITY) {
+    if ack.minor != MINOR || ack.capabilities.iter().any(|cap| cap != super::Capability::Diagnostics.name()) {
         return Err(protocol());
     }
     if &ack.instance_id != expected {
         return Err(error("instance_changed"));
     }
-    if ack.minor != MINOR || ack.capabilities.len() != 1 {
+    if ack.capabilities.len() != 1 {
         return Err(error("unsupported_command"));
     }
     Ok(LogsWire(ack.instance_id))
@@ -281,10 +281,10 @@ impl LogsWire {
                     error("command_failed")
                 })
             }
-            "log_entry" | "log_gap" => {
+            super::generated::FRAME_LOG_ENTRY | super::generated::FRAME_LOG_GAP => {
                 let (id, filter, previous) = live.ok_or_else(protocol)?;
                 let subscription_id = fields.take("subscription_id")?;
-                let push = if kind == "log_entry" {
+                let push = if kind == super::generated::FRAME_LOG_ENTRY {
                     LogsPush::LogEntry {
                         subscription_id,
                         entry: fields.take("entry")?,

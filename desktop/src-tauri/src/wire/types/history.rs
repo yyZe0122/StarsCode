@@ -602,6 +602,8 @@ pub(crate) fn history_error(mut error: BridgeError) -> BridgeError {
             | "not_found"
             | "invalid_cursor"
             | "unsupported_session"
+            | "session_archived"
+            | "not_archived"
             | "run_unresolved"
             | "core_closing"
             | "storage_error"

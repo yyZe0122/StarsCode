@@ -13,6 +13,131 @@ fn command_failure(failure: &Value) -> BridgeResult<Frame> {
 }
 
 #[test]
+fn template_revisions_are_opaque_but_receipts_are_scoped_and_bounded() {
+    let profile = json!({
+        "schema_version":1,"profile_id":"demo","display_name":"Role","state":"active",
+        "kind":"planet","role":"general","initial_prompt":"","binding":{"slot":"default"},
+        "mode":"plan","permission_ceiling":[],"worktree":"inherit"
+    });
+    let graph = json!({
+        "schema_version":1,"workflow_id":"demo","display_name":"Flow","state":"active",
+        "nodes":[],"edges":[],"terminal_ids":[],
+        "limits":{"default_node_retries":0,"max_reworks_per_edge":0,"max_total_attempts":8}
+    });
+    for (kind, nested, declaration) in [("profile", "binding", profile), ("workflow", "limits", graph)] {
+        let id = format!("{kind}_id");
+        let key = format!("{kind}_write");
+        let save = json!({"scope":"global",(id.as_str()):"demo","expected_revision":"absent",(kind):declaration});
+        let raw = save.to_string();
+        let command = if kind == "profile" {
+            Command::ProfileSave(serde_json::from_str(&raw).unwrap())
+        } else {
+            Command::WorkflowSave(serde_json::from_str(&raw).unwrap())
+        };
+        command.validate(None).unwrap();
+        let receipt = json!({(key.as_str()):{
+            "scope":"global",(id.as_str()):"demo","state":"active","revision":"a".repeat(64)
+        }});
+        assert!(command.accepts(&reply(&receipt).unwrap()));
+        for (field, wrong) in [("scope", "project"), (id.as_str(), "other"), ("state", "archived")] {
+            let mut swapped = receipt.clone();
+            swapped[&key][field] = json!(wrong);
+            assert!(!command.accepts(&reply(&swapped).unwrap()));
+        }
+        let mut wire = serde_json::to_vec(&json!({"kind":"result","request_id":"r","value":receipt})).unwrap();
+        wire.resize(MAX_RECEIPT - 4, b' ');
+        decode(&wire).unwrap();
+        wire.push(b' ');
+        assert!(decode(&wire).is_err());
+        let mut detail = json!({"scope":"global","revision":"b".repeat(64),(kind):declaration});
+        reply(&detail).unwrap();
+        detail[kind][nested]["private"] = json!("secret");
+        assert!(reply(&detail).is_err());
+        detail[kind] = declaration;
+        detail["revision"] = json!("absent");
+        assert!(reply(&detail).is_err());
+        detail["revision"] = json!("b".repeat(64));
+        detail[kind]["display_name"] = json!("x".repeat(128 << 10));
+        assert!(reply(&detail).is_err());
+    }
+}
+
+#[test]
+fn turn_history_binds_the_requested_run_and_private_fields() {
+    let params = json!({"workspace":"work","tree_id":TREE,"head_seq":"9","run_id":INSTANCE});
+    let command = Command::RootTurns(serde_json::from_value(params).unwrap());
+    let mut page = json!({"root_turns":{
+        "tree_id":TREE,"head_seq":"9","run_id":INSTANCE,"has_more":false,"turns":[{
+            "run_id":INSTANCE,"start_seq":"1","started_at":"2026-01-02T03:04:05Z",
+            "source":"user","state":"running","reply":[],"notices":[],"body_count":0,"body_pending":false,
+            "process":{"item_count":0,"thinking_blocks":0,"tool_calls":0,"tool_progress":0,"tool_results":0,"issues":[]}
+        }]
+    }});
+    assert!(command.accepts(&reply(&page).unwrap()));
+    for (field, value) in [
+        ("run_id", json!(TREE)),
+        ("input", json!({"kind":"user","state":"recorded","bytes":6,"text":"secret"})),
+        ("media", json!({"workspace_key":"a".repeat(64),"tree_id":TREE,"media_id":INSTANCE,
+            "mime":"image/webp","bytes":1,"sha256":"b".repeat(64)})),
+    ] {
+        let mut other = page.clone();
+        other["root_turns"]["turns"][0][field] = value;
+        assert!(!command.accepts(&reply(&other).unwrap()));
+        if field == "media" {
+            other["root_turns"]["turns"][0]["media"]["tree_id"] = json!(INSTANCE);
+            assert!(reply(&other).is_err());
+        }
+    }
+    page["root_turns"]["turns"][0]["process"]["raw"] = json!("private");
+    assert!(reply(&page).is_err());
+}
+
+#[test]
+fn turn_items_reject_crossed_cursors_and_private_payloads() {
+    let params = json!({"workspace":"work","tree_id":TREE,"head_seq":"9","run_id":INSTANCE,
+        "section":"body","item_index":"0","offset":"0"});
+    let command = Command::RootTurnItems(serde_json::from_value(params).unwrap());
+    let page = json!({"root_turn_items":{
+        "tree_id":TREE,"head_seq":"9","run_id":INSTANCE,"section":"body","start_seq":"1","eof":true,
+        "items":[{"type":"candidate","first_seq":"1","last_seq":"1","at":"2026-01-02T03:04:05Z",
+            "item_index":"0","offset":"0","text_bytes":"0","candidate":{
+                "admission_seq":"1","source":"profile","steps":[
+                    {"driver":"native","model":"test/m","effort":"","reason":"selected"}
+                ]
+            }}]
+    }});
+    assert!(command.accepts(&reply(&page).unwrap()));
+    let frame = parse(&json!({"kind":"result","request_id":"r","value":page})).unwrap();
+    let mut ack = Negotiated {
+        major: MAJOR, minor: MINOR, mode: Mode::Persistent,
+        instance_id: INSTANCE.parse().unwrap(), capabilities: vec![Capability::Core],
+    };
+    assert!(frame.check_candidates(&ack).is_err());
+    ack.capabilities.push(Capability::Profiles);
+    frame.check_candidates(&ack).unwrap();
+    let mut other = page.clone();
+    other["root_turn_items"]["items"][0]["item_index"] = json!("1");
+    assert!(!command.accepts(&reply(&other).unwrap()));
+    for (field, value) in [("token", "secret"), ("model", "test/Authorization: secret"), ("reason", "secret")] {
+        let mut other = page.clone();
+        other["root_turn_items"]["items"][0]["candidate"]["steps"][0][field] = json!(value);
+        assert!(reply(&other).is_err());
+    }
+    let mut other = page;
+    let item = &mut other["root_turn_items"]["items"][0];
+    item["type"] = json!("delta");
+    item["text"] = json!("secret");
+    item["text_bytes"] = json!("6");
+    assert!(reply(&other).is_err());
+    other["root_turn_items"]["section"] = json!("process");
+    let item = &mut other["root_turn_items"]["items"][0];
+    item.as_object_mut().unwrap().remove("candidate");
+    item["type"] = json!("tool_end");
+    item["tool"] = json!("ask_user");
+    assert!(reply(&other).is_err());
+}
+
+#[test]
 fn failure_codes_bind_category_source_stage_and_retryability() {
     for (category, code, source, stage, retryable) in [
         ("config", "config_invalid", "config", "resolve", false),

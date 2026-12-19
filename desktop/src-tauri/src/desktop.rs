@@ -191,7 +191,8 @@ async fn open_in_external_editor(
     struct Open {
         expected_instance: CoreId,
         tree_id: CoreId,
-        editor_id: String,
+        editor_id: Option<String>,
+        executable: Option<String>,
         workspace: String,
     }
 
@@ -200,9 +201,32 @@ async fn open_in_external_editor(
     if !bridge.verified_session_workspace(&args.expected_instance, &args.tree_id, &args.workspace) {
         return Err("invalid_argument");
     }
-    tokio::task::spawn_blocking(move || editor::open(&args.editor_id, &args.workspace))
+    tokio::task::spawn_blocking(move || {
+        editor::open(
+            args.editor_id.as_deref(),
+            args.executable.as_deref(),
+            &args.workspace,
+        )
+    })
+    .await
+    .map_err(|_| "editor_launch_failed")?
+}
+
+#[tauri::command]
+async fn open_workspace_folder(
+    desktop: State<'_, Desktop>,
+    request: Request<'_>,
+) -> Result<(), &'static str> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Open {
+        workspace: String,
+    }
+
+    let args: Open = editor_args(&desktop, request)?;
+    tokio::task::spawn_blocking(move || editor::open_folder(&args.workspace))
         .await
-        .map_err(|_| "editor_launch_failed")?
+        .map_err(|_| "open_workspace_failed")?
 }
 
 fn picker_error(code: &str) -> BridgeError {
@@ -326,11 +350,9 @@ async fn pick(
         let allowed = match kind {
             Kind::Workspace => true,
             Kind::Program | Kind::AcpArgument => {
-                negotiated.supports(Capability::ConfigManage)
-                    && negotiated.supports(Capability::OfficialLocalAuth)
-                    && (kind == Kind::Program || negotiated.supports(Capability::AcpLocalCommand))
+                negotiated.allows("config_apply")
             }
-            Kind::ImageExport => negotiated.supports(Capability::MediaExport),
+            Kind::ImageExport => negotiated.allows("media_export"),
         };
         if !allowed {
             return Err(picker_error("unsupported_command"));
@@ -370,7 +392,7 @@ async fn subscribe_open(
 ) -> BridgeResult<RequestId> {
     let bridge = desktop.bridge()?;
     let state = bridge.connection_state();
-    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (tx, mut rx) = SubscriptionFrame::channel();
     let id = bridge.subscribe_open(params, tx)?;
     tokio::spawn(async move {
         // Dropping the receiver retires the subscription in Bridge. Only an
@@ -409,6 +431,7 @@ macro_rules! bridge_command {
     };
 }
 
+bridge_command!(get_command_receipt, GetCommandReceiptParams, GetCommandReceiptResult);
 bridge_command!(list_roots, ListRootsParams, ListRootsResult);
 bridge_command!(list_workspaces, ListWorkspacesParams, ListWorkspacesResult);
 bridge_command!(list_sessions, ListSessionsParams, ListSessionsResult);
@@ -693,6 +716,22 @@ async fn root_history(
 }
 
 #[tauri::command]
+async fn root_turns(
+    desktop: State<'_, Desktop>,
+    request: Request<'_>,
+) -> BridgeResult<RootTurnsPage> {
+    desktop.bridge()?.root_turns(read_params(request)?).await
+}
+
+#[tauri::command]
+async fn root_turn_items(
+    desktop: State<'_, Desktop>,
+    request: Request<'_>,
+) -> BridgeResult<RootTurnItemsPage> {
+    desktop.bridge()?.root_turn_items(read_params(request)?).await
+}
+
+#[tauri::command]
 async fn get_interaction(
     desktop: State<'_, Desktop>,
     request: Request<'_>,
@@ -715,6 +754,87 @@ fn instance_query(request: Request<'_>) -> BridgeResult<(CoreId, String)> {
     };
     let query = Query::deserialize(body).map_err(|_| invalid_write())?;
     Ok((query.expected_instance, query.params))
+}
+
+#[tauri::command]
+async fn turn_diff(
+    desktop: State<'_, Desktop>,
+    request: Request<'_>,
+) -> BridgeResult<CheckpointReply> {
+    let (instance, params) = private_query(request)?;
+    desktop.bridge()?.turn_diff(&instance, params).await
+}
+
+#[tauri::command]
+async fn rewind_preview(
+    desktop: State<'_, Desktop>,
+    request: Request<'_>,
+) -> BridgeResult<CheckpointReply> {
+    let (instance, params) = private_query(request)?;
+    desktop.bridge()?.rewind_preview(&instance, params).await
+}
+
+#[tauri::command]
+async fn rewind_apply(
+    desktop: State<'_, Desktop>,
+    request: Request<'_>,
+) -> BridgeResult<CheckpointReply> {
+    let (instance, params) = private_query(request)?;
+    desktop.bridge()?.rewind_apply(&instance, params).await
+}
+
+#[tauri::command]
+async fn workflow_gate_preview(
+    desktop: State<'_, Desktop>,
+    request: Request<'_>,
+) -> BridgeResult<CheckpointReply> {
+    let (instance, params) = private_query(request)?;
+    desktop.bridge()?.workflow_gate_preview(&instance, params).await
+}
+
+#[tauri::command]
+async fn workflow_gate_answer(
+    desktop: State<'_, Desktop>,
+    request: Request<'_>,
+) -> BridgeResult<CheckpointReply> {
+    let (instance, params) = private_query(request)?;
+    desktop.bridge()?.workflow_gate_answer(&instance, params).await
+}
+
+#[tauri::command]
+async fn root_worktree_branches(
+    desktop: State<'_, Desktop>,
+    request: Request<'_>,
+) -> BridgeResult<RootWorktreeListing> {
+    let (instance, params) = private_query(request)?;
+    desktop.bridge()?.root_worktree_branches(&instance, params).await
+}
+
+#[tauri::command]
+async fn root_worktree_create(
+    desktop: State<'_, Desktop>,
+    request: Request<'_>,
+) -> BridgeResult<RootWorktreeCreated> {
+    let (instance, params) = private_query(request)?;
+    desktop.bridge()?.root_worktree_create(&instance, params).await
+}
+
+#[tauri::command]
+async fn root_worktree_diff(
+    desktop: State<'_, Desktop>,
+    request: Request<'_>,
+) -> BridgeResult<RootWorktreeDiffPage> {
+    let (instance, params) = private_query(request)?;
+    desktop.bridge()?.root_worktree_diff(&instance, params).await
+}
+
+#[tauri::command]
+async fn root_worktree_clean(
+    desktop: State<'_, Desktop>,
+    request: Request<'_>,
+) -> BridgeResult<RootWorktreeCleaned> {
+    let (instance, params) = private_query(request)?;
+    desktop.bridge()?.root_worktree_clean(&instance, params).await
 }
 
 #[tauri::command]
@@ -741,6 +861,15 @@ fn private_query<P: serde::de::DeserializeOwned>(
     let (instance, params) = instance_query(request)?;
     let params = serde_json::from_str(&params).map_err(|_| invalid_write())?;
     Ok((instance, params))
+}
+
+#[tauri::command]
+async fn mcp_probe(
+    desktop: State<'_, Desktop>,
+    request: Request<'_>,
+) -> BridgeResult<McpProbeReport> {
+    let (instance, params) = private_query(request)?;
+    desktop.bridge()?.mcp_probe(&instance, params).await
 }
 
 #[tauri::command]
@@ -876,6 +1005,9 @@ macro_rules! write_command {
 
 write_command!(rename_root, RenameRootParams, reserve_session_write, ());
 write_command!(delete_root, DeleteRootParams, reserve_session_write, ());
+write_command!(set_root_archived, SetRootArchivedParams, reserve_session_write, ());
+write_command!(set_root_pinned, SetRootPinnedParams, reserve_session_write, ());
+write_command!(resolve_root_run, ResolveRootRunParams, reserve_session_write, ());
 write_command!(cancel_task, CancelTaskParams, reserve_task_cancel, ());
 strict_write_command!(
     steer_turn,
@@ -968,14 +1100,14 @@ macro_rules! inspection_command {
             let bridge = desktop.bridge()?;
             match action {
                 InspectionRequest::Prepare { prepare } => bridge
-                    .reserve_inspection(Capability::$capability, &prepare)
+                    .reserve_inspection(InspectionMethod::$capability, &prepare)
                     .map(InspectionResponse::Prepared),
                 InspectionRequest::Submit { ticket, params } => bridge
                     .$name(ticket, params)
                     .await
                     .map(InspectionResponse::Report),
                 InspectionRequest::Cancel { cancel } => {
-                    bridge.cancel_inspection(Capability::$capability, &cancel)?;
+                    bridge.cancel_inspection(InspectionMethod::$capability, &cancel)?;
                     Ok(InspectionResponse::Cancelled)
                 }
             }
@@ -1150,22 +1282,39 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             open_project_page,
             list_external_editors,
             open_in_external_editor,
+            open_workspace_folder,
+            get_command_receipt,
             list_roots,
             list_workspaces,
             list_sessions,
             profile_usage,
             model_usage,
             list_workflow_runs,
+            root_worktree_branches,
+            root_worktree_create,
+            root_worktree_diff,
+            root_worktree_clean,
             workspace_diff,
             workspace_git_summary,
             rename_root,
             delete_root,
+            set_root_archived,
+            set_root_pinned,
+            resolve_root_run,
             root_view,
             root_history,
+            turn_diff,
+            rewind_preview,
+            rewind_apply,
+            workflow_gate_preview,
+            workflow_gate_answer,
+            root_turns,
+            root_turn_items,
             task_history,
             history_input_read,
             config_catalog,
             config_get,
+            mcp_probe,
             model_rule_get,
             model_rule_preview,
             model_rule_save,

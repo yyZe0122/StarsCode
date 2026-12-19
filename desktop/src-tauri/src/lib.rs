@@ -1,4 +1,4 @@
-//! Typed desktop client for StarsCode Core IPC 1.7.
+//! Typed desktop client for StarsCode Core IPC 2.0.
 #![cfg_attr(not(windows), allow(dead_code))]
 
 #[cfg(windows)]

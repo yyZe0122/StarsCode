@@ -1,4 +1,4 @@
-use std::{collections::HashSet, fmt, path::Path, str::FromStr};
+use std::{fmt, path::Path, str::FromStr};
 
 use serde::{Deserialize, Deserializer, Serialize, de};
 use serde_json::value::RawValue;
@@ -123,31 +123,22 @@ profile_object!(ProfileSaveParams {
     scope: ProfileScope,
     profile_id: ProfileId,
     expected_revision: ProfileWriteRevision,
-    #[serde(deserialize_with = "save_profile", serialize_with = "emit_profile")]
+    #[serde(deserialize_with = "decode_profile")]
     profile: ProfileV1,
 });
 
 // Measure the nested JSON before decoding can discard whitespace and escapes.
-fn save_profile<'de, D: Deserializer<'de>>(deserializer: D) -> Result<ProfileV1, D::Error> {
+fn decode_profile<'de, D: Deserializer<'de>>(deserializer: D) -> Result<ProfileV1, D::Error> {
     let raw = Box::<RawValue>::deserialize(deserializer)?;
     if raw.get().len() > MAX_PROFILE_BYTES {
         return Err(de::Error::custom("profile exceeds 128 KiB"));
     }
-    serde_json::from_str(raw.get()).map_err(de::Error::custom)
-}
-
-// Send the same normalized bytes used to verify the save receipt, including
-// Go's escaping of HTML characters and JavaScript line separators.
-fn emit_profile<S: serde::Serializer>(profile: &ProfileV1, serializer: S) -> Result<S::Ok, S::Error> {
-    use serde::ser::Error;
-
-    let json = profile
-        .clone()
-        .canonical()
-        .map_err(|_| S::Error::custom("invalid profile declaration"))?;
-    RawValue::from_string(json)
-        .map_err(S::Error::custom)?
-        .serialize(serializer)
+    let invalid = || de::Error::custom("invalid profile declaration");
+    let profile: ProfileV1 = serde_json::from_str(raw.get()).map_err(|_| invalid())?;
+    if !profile.valid_shape() {
+        return Err(invalid());
+    }
+    Ok(profile)
 }
 
 profile_object!(ProfileArchiveParams {
@@ -195,10 +186,13 @@ impl ProfileGetParams {
 impl ProfileSaveParams {
     pub(crate) fn validate(&self) -> BridgeResult<()> {
         validate_profile_workspace(self.workspace.as_deref(), Some(self.scope))?;
-        if self.profile.profile_id != self.profile_id {
+        if self.profile.profile_id != self.profile_id
+            || !self.profile.valid_shape()
+            || !serde_json::to_vec(&self.profile).is_ok_and(|raw| raw.len() <= MAX_PROFILE_BYTES)
+        {
             return Err(BridgeError::invalid("invalid profile save"));
         }
-        self.profile.clone().canonical().map(|_| ())
+        Ok(())
     }
 }
 
@@ -314,9 +308,8 @@ wire_enum!(
     }
 );
 
-// These two sets are sorted by wire name in Core's canonical JSON.
 wire_enum!(
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
     pub enum ProfilePermission {
         FileWrite => "file_write",
         Mcp => "mcp",
@@ -325,7 +318,7 @@ wire_enum!(
     }
 );
 wire_enum!(
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
     pub enum ProfileModality {
         Image => "image",
         Text => "text",
@@ -333,46 +326,12 @@ wire_enum!(
     }
 );
 
-fn text_modalities() -> Vec<ProfileModality> {
-    vec![ProfileModality::Text]
-}
-
-fn selection_value(value: &str) -> bool {
-    !value.is_empty() && value.trim() == value
-}
-
-fn split_model(reference: &str) -> Option<(&str, &str)> {
-    reference
-        .split_once('/')
-        .filter(|(provider, model)| selection_value(provider) && selection_value(model))
-}
-
-profile_object!(
-    #[derive(PartialEq, Eq, Hash)]
-    ProfileCandidate {
-        driver: String,
-        model: String,
-        #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
-        effort: Option<String>,
-    }
-);
-
-impl ProfileCandidate {
-    fn valid(&self) -> bool {
-        selection_value(&self.driver)
-            && split_model(&self.model).is_some()
-            && self.effort.as_deref().is_none_or(|value| valid_effort(&self.driver, value))
-    }
-}
-
-pub(super) fn valid_effort(driver: &str, value: &str) -> bool {
-    match value {
-        _ if driver == "native" => selection_value(value),
-        "low" | "medium" | "high" | "xhigh" | "max" => matches!(driver, "codex" | "claude"),
-        "none" | "minimal" | "ultra" | "persistent" => driver == "codex",
-        _ => false,
-    }
-}
+profile_object!(ProfileCandidate {
+    driver: String,
+    model: String,
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    effort: Option<String>,
+});
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(untagged, deny_unknown_fields)]
@@ -381,7 +340,7 @@ pub enum ProfileBinding {
     Slot { slot: ProfileSlot },
 }
 
-// Preserve the Go struct's field order, including the explicit binding.
+// Preserve omitted modalities, declaration order and prompt bytes for Core.
 profile_object!(ProfileV1 {
     schema_version: u8,
     profile_id: ProfileId,
@@ -397,10 +356,10 @@ profile_object!(ProfileV1 {
     mode: ProfileMode,
     permission_ceiling: Vec<ProfilePermission>,
     worktree: ProfileWorktree,
-    #[serde(default = "text_modalities")]
-    input_modalities: Vec<ProfileModality>,
-    #[serde(default = "text_modalities")]
-    output_modalities: Vec<ProfileModality>,
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    input_modalities: Option<Vec<ProfileModality>>,
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    output_modalities: Option<Vec<ProfileModality>>,
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     workflow_preset: Option<WorkflowPreset>,
 });
@@ -420,90 +379,21 @@ impl ProfileV1 {
                 .any(|b| b.driver == "antigravity")
     }
 
-    fn valid_bindings(&self) -> bool {
-        let ProfileBinding::Explicit(first) = &self.binding else {
-            return self.fallbacks.is_none();
-        };
-        let Some(rest) = &self.fallbacks else {
-            return first.valid();
-        };
-        let mut seen = HashSet::from([first]);
-        first.valid() && !rest.is_empty() && rest.iter().all(|b| b.valid() && seen.insert(b))
-    }
-
-    pub(crate) fn canonical(&mut self) -> BridgeResult<String> {
-        let invalid = || BridgeError::invalid("invalid profile declaration");
-        self.permission_ceiling.sort_unstable();
-        self.input_modalities.sort_unstable();
-        self.output_modalities.sort_unstable();
-        if self.schema_version != 1
-            || self.display_name.trim().is_empty()
-            || !valid_business_id(&self.role)
-            || !self.valid_bindings()
-            || !self.permission_ceiling.is_sorted_by(|a, b| a < b)
-            || self.input_modalities.is_empty()
-            || !self.input_modalities.is_sorted_by(|a, b| a < b)
-            || self.output_modalities.is_empty()
-            || !self.output_modalities.is_sorted_by(|a, b| a < b)
-        {
-            return Err(invalid());
-        }
-        // Core folds one or more CRs before LF, preserving isolated CRs.
-        if self.initial_prompt.contains("\r\n") {
-            let mut prompt = String::with_capacity(self.initial_prompt.len());
-            for part in self.initial_prompt.split_inclusive('\n') {
-                if let Some(line) = part.strip_suffix('\n') {
-                    prompt.push_str(line.trim_end_matches('\r'));
-                    prompt.push('\n');
-                } else {
-                    prompt.push_str(part);
-                }
-            }
-            self.initial_prompt = prompt;
-        }
-        // Match encoding/json's HTML and JavaScript string escaping.
-        let mut json = serde_json::to_string(self).map_err(|_| invalid())?;
-        for (ch, escape) in [
-            ('&', "\\u0026"),
-            ('<', "\\u003c"),
-            ('>', "\\u003e"),
-            ('\u{2028}', "\\u2028"),
-            ('\u{2029}', "\\u2029"),
-        ] {
-            if json.contains(ch) {
-                json = json.replace(ch, escape);
-            }
-        }
-        if json.len() > MAX_PROFILE_BYTES {
-            return Err(invalid());
-        }
-        Ok(json)
+    fn valid_shape(&self) -> bool {
+        self.schema_version == 1
+            && !self.display_name.trim().is_empty()
+            && valid_business_id(&self.role)
     }
 }
 
 profile_object!(ProfileGetResult {
     scope: ProfileScope,
     revision: ProfileRevision,
+    #[serde(deserialize_with = "decode_profile")]
     profile: ProfileV1,
 });
 
 impl ProfileGetResult {
-    pub(crate) fn validate(&mut self) -> BridgeResult<()> {
-        let _canonical = self
-            .profile
-            .canonical()
-            .map_err(|_| BridgeError::protocol("invalid profile declaration"))?;
-        // The desktop bridge and its SHA-256 dependency are Windows-only.
-        #[cfg(windows)]
-        {
-            use sha2::{Digest, Sha256};
-            if super::lower_hex(&Sha256::digest(_canonical.as_bytes())) != self.revision.as_str() {
-                return Err(BridgeError::protocol("profile revision mismatch"));
-            }
-        }
-        Ok(())
-    }
-
     pub(crate) fn matches(&self, params: &ProfileGetParams) -> bool {
         self.profile.profile_id == params.profile_id
             && match params.scope {
@@ -530,24 +420,9 @@ impl ProfileWriteReceipt {
     }
 
     pub(crate) fn matches_save(&self, params: &ProfileSaveParams) -> bool {
-        if self.scope != params.scope
-            || self.profile_id != params.profile_id
-            || self.state != Some(params.profile.state)
-        {
-            return false;
-        }
-        // Only the Windows desktop has SHA-256 and can accept a save receipt.
-        #[cfg(windows)]
-        {
-            use sha2::{Digest, Sha256};
-            params.profile.clone().canonical().is_ok_and(|json| {
-                super::lower_hex(&Sha256::digest(json.as_bytes())) == self.revision.as_str()
-            })
-        }
-        #[cfg(not(windows))]
-        {
-            false
-        }
+        self.scope == params.scope
+            && self.profile_id == params.profile_id
+            && self.state == Some(params.profile.state)
     }
 
     pub(crate) fn matches_withdrawal(
@@ -576,25 +451,23 @@ profile_object!(ProfileSelection {
     requested_mode: ProfileMode,
     effective_mode: ProfileMode,
     effective_permission: u8,
+    permission_tier: super::PermissionTier,
+    permission_rules: super::PermissionRuleSummary,
 });
 
 impl ProfileSelection {
     fn valid(&self, ceiling: u8) -> bool {
-        let Some((provider, model)) = split_model(&self.model) else {
-            return false;
-        };
         let requires_plan = self.requested_mode == ProfileMode::Plan || self.role == "explore";
-        provider == self.provider
+        super::workflows::valid_model(&self.model)
+            && self.model.split_once('/').is_some_and(|(provider, _)| provider == self.provider)
             && token(&self.driver)
             && valid_business_id(&self.role)
             && self.effective_permission & !ceiling == 0
+            && (self.permission_tier == super::PermissionTier::Plan)
+                == (self.effective_mode == ProfileMode::Plan)
+            && self.permission_rules.valid()
             && (!requires_plan || self.effective_mode == ProfileMode::Plan)
             && (self.effective_mode != ProfileMode::Plan || self.effective_permission & 0b0111 == 0)
-            && !model.starts_with('/')
-            && !self.model.contains(['\\', '{', '}'])
-            && !self.model.contains(":/")
-            && !self.model.split('/').any(|part| part == "..")
-            && !self.model.chars().any(char::is_control)
     }
 }
 
@@ -648,6 +521,7 @@ pub(super) fn blocked_reason(reason: &str) -> bool {
             | "profile_candidates_exhausted"
             | "binding_mismatch"
             | "permission_escalation"
+            | "official_permission_unavailable"
             | "strict_plan_unsupported"
             | "permission_unsupported"
             | "approval_unavailable"
@@ -750,33 +624,7 @@ pub(crate) fn profile_error(mut error: BridgeError) -> BridgeError {
 
 // A start_turn with a profile may also fail during root admission.
 pub(crate) fn profile_use_receipt_error(code: &str) -> bool {
-    profile_receipt_error(code)
-        || code == "media_not_found"
-        || blocked_reason(code)
-        || matches!(
-            code,
-            "invalid_handoff"
-                | "invalid_shared_context"
-                | "handoff_resume_unverified"
-                | "context_withdrawn"
-                | "handoff_unsupported"
-                | "handoff_context_overflow"
-                | "handoff_delivery_unconfirmed"
-                | "invalid_input"
-                | "invalid_timeout"
-                | "unsupported_session"
-                | "session_binding_missing"
-                | "session_connection_changed"
-                | "runtime_directory_error"
-                | "official_permission_unavailable"
-                | "model_route_failed"
-                | "workspace_mismatch"
-                | "run_busy"
-                | "engine_error"
-                | "deadline_exceeded"
-                | "auth_required"
-                | "unknown_session"
-        )
+    super::ipc_method("start_turn").unwrap().errors.contains(&code)
 }
 
 pub(crate) fn profile_use_error(mut error: BridgeError) -> BridgeError {
@@ -799,7 +647,7 @@ pub(crate) fn profile_use_error(mut error: BridgeError) -> BridgeError {
 fn workflow_preset_wire() {
     use super::WorkflowV1;
 
-    // Match the Go canonical fixtures byte for byte, with or without an origin.
+    // The preset is optional and uses the same closed vocabulary in all three objects.
     const PROFILE: &str = r#"{"schema_version":1,"profile_id":"role","display_name":"Role","state":"active","kind":"planet","role":"general","initial_prompt":"","binding":{"slot":"default"},"mode":"plan","permission_ceiling":[],"worktree":"inherit","input_modalities":["text"],"output_modalities":["text"]}"#;
     const GRAPH: &str = r#"{"schema_version":1,"workflow_id":"flow","display_name":"Flow","state":"active","nodes":[],"edges":[],"terminal_ids":[],"limits":{"default_node_retries":0,"max_reworks_per_edge":0,"max_total_attempts":8}}"#;
     const ROW: &str = r#"{"profile_id":"role","display_name":"Role","kind":"planet","scope":"global","revision":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","state":"active"}"#;
@@ -811,12 +659,17 @@ fn workflow_preset_wire() {
             "" => base.to_owned(),
             _ => append(base, &format!(r#""{key}""#)),
         };
-        let mut profile: ProfileV1 = serde_json::from_str(&input(PROFILE)).unwrap();
-        let mut graph: WorkflowV1 = serde_json::from_str(&input(GRAPH)).unwrap();
+        let profile: ProfileV1 = serde_json::from_str(&input(PROFILE)).unwrap();
+        let graph: WorkflowV1 = serde_json::from_str(&input(GRAPH)).unwrap();
         let row: ProfileSummary = serde_json::from_str(&input(ROW)).unwrap();
-        assert_eq!(profile.canonical().unwrap(), input(PROFILE));
-        assert_eq!(graph.canonical().unwrap(), input(GRAPH));
-        assert_eq!(serde_json::to_string(&row).unwrap(), input(ROW));
+        let expected = (!key.is_empty()).then_some(key);
+        for object in [
+            serde_json::to_value(profile).unwrap(),
+            serde_json::to_value(graph).unwrap(),
+            serde_json::to_value(row).unwrap(),
+        ] {
+            assert_eq!(object.get("workflow_preset").map(|v| v.as_str().unwrap()), expected);
+        }
     }
     for value in [
         r#""""#,

@@ -11,7 +11,15 @@ profile_object!(ProfileUsageParams {
     limit: Option<usize>,
 });
 
-pub type ListWorkflowRunsParams = ListSessionsParams;
+wire_object!(
+    pub struct ListWorkflowRunsParams {
+        workspace: String,
+        #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+        after_id: Option<CoreId>,
+        #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+        limit: Option<usize>,
+    }
+);
 
 profile_object!(ProfileUsageSummary {
     kind: ProfileKind,

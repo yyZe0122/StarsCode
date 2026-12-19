@@ -22,6 +22,141 @@ fn event(payload: Value) -> Value {
 }
 
 #[test]
+fn command_receipt_matches_the_original_write() {
+    let command = |method: &str| {
+        Command::GetCommandReceipt(GetCommandReceiptParams {
+            origin_instance: INSTANCE.parse().unwrap(),
+            request_id: "write".parse().unwrap(),
+            method: method.into(),
+        })
+    };
+    let query = command("delete_root");
+    assert!(query.validate(None).is_ok());
+    assert!(command("get_command_receipt").validate(None).is_err());
+    let accepts = |receipt: Value| {
+        let frame = json!({"kind":"result","request_id":"lookup","value":{"command_receipt":receipt}});
+        let Frame::Result(_, reply) = parse(&frame).unwrap() else { panic!("receipt") };
+        query.accepts(&reply)
+    };
+    let result = json!({"kind":"result","request_id":"write","value":{}}).to_string();
+    let failure = json!({"kind":"error","request_id":"write","code":"storage_error"});
+    assert!(accepts(json!({"state":"pending"})));
+    assert!(accepts(json!({"state":"unknown"})));
+    assert!(accepts(json!({"state":"done","reply":result})));
+    assert!(accepts(json!({"state":"done","reply":failure.to_string()})));
+    assert!(!accepts(json!({"state":"unknown","reply":result})));
+    assert!(!accepts(json!({"state":"done","reply":result.replace("write", "other")})));
+    assert!(!accepts(json!({"state":"done","reply":result.replace("result", "request")})));
+    let mut detailed = failure;
+    detailed["detail"] = json!("live only");
+    assert!(!accepts(json!({"state":"done","reply":detailed.to_string()})));
+}
+
+#[test]
+fn permission_tiers_and_sparse_rules_are_strict() {
+    let mut ack = Negotiated {
+        major: MAJOR,
+        minor: MINOR,
+        mode: Mode::Persistent,
+        instance_id: INSTANCE.parse().unwrap(),
+        capabilities: vec![],
+    };
+    for tier in ["plan", "work", "full"] {
+        let args = json!({"workspace":"w","input":"i","permission_tier":tier});
+        let params: StartTurnParams = serde_json::from_str(&args.to_string()).unwrap();
+        assert_eq!(serde_json::to_value(&params).unwrap(), args);
+        assert!(
+            Command::StartTurn(params)
+                .require_capabilities(&ack)
+                .is_err()
+        );
+    }
+    ack.capabilities.push(Capability::Core);
+    for tier in [json!("Full"), json!(""), Value::Null] {
+        let args = json!({"workspace":"w","input":"i","permission_tier":tier});
+        assert!(serde_json::from_str::<StartTurnParams>(&args.to_string()).is_err());
+    }
+    let args = r#"{"workspace":"w","input":"i","mode":"plan","permission_tier":"full"}"#;
+    let cmd = Command::StartTurn(serde_json::from_str(args).unwrap());
+    assert!(cmd.validate(Some(&ack)).is_err());
+    let edit = json!({"expected_revision":"r","ops":[{"op":"set_permissions","fields":{"deny":["shell"],"allow":[]}}]});
+    let params: ConfigApplyParams = serde_json::from_str(&edit.to_string()).unwrap();
+    params.validate().unwrap();
+    assert_eq!(serde_json::to_value(params).unwrap(), edit);
+    for names in ["shell,read", "read,read", "read(secret)", ""] {
+        let v = json!({"sha256":"a".repeat(64),"restricted":true,"denied_tools":names});
+        let summary: PermissionRuleSummary = serde_json::from_value(v).unwrap();
+        assert!(!summary.valid());
+    }
+}
+
+#[test]
+fn mcp_management_and_probe_require_grants_and_match_the_saved_target() {
+    let mut ack = Negotiated {
+        major: MAJOR,
+        minor: MINOR,
+        mode: Mode::Persistent,
+        instance_id: INSTANCE.parse().unwrap(),
+        capabilities: vec![Capability::Core],
+    };
+    let workspace = if cfg!(windows) { r"C:\work" } else { "/work" };
+    let revision = "a".repeat(64);
+    let get = Command::ConfigGet(serde_json::from_str(r#"{"mcp":true}"#).unwrap());
+    let ops = json!({"expected_revision":revision,"ops":[
+        {"op":"set_mcp","fields":{"enabled":true}},
+        {"op":"put_mcp_server","server_id":"demo","fields":{
+            "type":"http","url":"https://example.invalid/mcp","headers":{"Authorization":"{env:MCP_AUTH}"},
+            "allow_tools":["read_*"],"deny_tools":["*_private"]}},
+        {"op":"delete_mcp_server","server_id":"old"}
+    ]});
+    let edit = Command::ConfigApply(serde_json::from_str(&ops.to_string()).unwrap());
+    let target = json!({"server_id":"demo","workspace":workspace,"expected_revision":revision});
+    let probe = Command::McpProbe(serde_json::from_str(&target.to_string()).unwrap());
+    for command in [&get, &edit, &probe] {
+        assert!(command.require_capabilities(&ack).is_err());
+    }
+    ack.capabilities.push(Capability::Profiles);
+    assert!(probe.require_capabilities(&ack).is_err());
+    ack.capabilities.push(Capability::Inspection);
+    for command in [&get, &edit, &probe] {
+        command.require_capabilities(&ack).unwrap();
+        command.validate(Some(&ack)).unwrap();
+    }
+    ack.mode = Mode::Ephemeral;
+    assert_eq!(edit.require_capabilities(&ack).unwrap_err().code, "unsupported_command");
+    let mut bad = ops;
+    bad["ops"][1]["fields"]["headers"]["Authorization"] = json!("private-sentinel");
+    let err = serde_json::from_str::<ConfigApplyParams>(&bad.to_string()).unwrap_err();
+    assert!(!err.to_string().contains("sentinel"));
+    let mut config = json!({"state":"editable","main":"work/m","saved_revision":revision,
+        "runtime_revision":null,"restart_required":false,"active_file":"agent.json",
+        "mcp_probe":{"server_id":"demo","workspace":workspace,"status":"ok","tools":[
+            {"name":"read_private","allowed":false}]}
+    });
+    let parse_view = |v: &Value| parse(&json!({"kind":"result","request_id":"probe","value":{"config":v}}));
+    let Frame::Result(_, reply) = parse_view(&config).unwrap() else { panic!("probe") };
+    assert!(probe.accepts(&reply));
+    assert!(!get.accepts(&reply));
+    config["saved_revision"] = json!("b".repeat(64));
+    let Frame::Result(_, stale) = parse_view(&config).unwrap() else { panic!("stale") };
+    assert!(!probe.accepts(&stale));
+    config["mcp_probe"]["status"] = json!("unsafe error detail");
+    assert!(parse_view(&config).is_err());
+    config.as_object_mut().unwrap().remove("mcp_probe");
+    config["mcp"] = json!({"enabled":true,"servers":{"demo":{
+        "enabled":true,"type":"remote","url":"https://example.invalid/mcp",
+        "url_redacted":false,"args_set":false,"headers":{"Authorization":{
+            "source":"env","key":"MCP_AUTH","process_override":false,"local_set":true
+        }}
+    }}});
+    let Frame::Result(_, view) = parse_view(&config).unwrap() else { panic!("settings") };
+    assert!(get.accepts(&view));
+    assert!(!probe.accepts(&view));
+    config["mcp"]["servers"]["demo"]["url"] = json!("https://u:private@example.invalid/mcp");
+    assert!(parse_view(&config).is_err());
+}
+
+#[test]
 fn prompt_language_is_a_strict_optional_request_field() {
     fn check<T: serde::de::DeserializeOwned + serde::Serialize>(mut params: Value) {
         let round_trip = |v: &Value| {
@@ -68,10 +203,11 @@ fn prompt_language_is_a_strict_optional_request_field() {
 #[test]
 fn turn_effort_requires_a_grant_and_exact_supported_levels() {
     let mut ack = Negotiated {
-        major: 1,
-        minor: 7,
+        major: MAJOR,
+        minor: MINOR,
+        mode: Mode::Persistent,
         instance_id: INSTANCE.parse().unwrap(),
-        capabilities: vec![Capability::ConfigManage, Capability::TurnSelection],
+        capabilities: vec![],
     };
     let start = Command::StartTurn(serde_json::from_value(json!({
         "workspace":"work","input":"hello","effort":"high"
@@ -87,7 +223,7 @@ fn turn_effort_requires_a_grant_and_exact_supported_levels() {
     for command in [&start, &save] {
         assert_eq!(command.require_capabilities(&ack).unwrap_err().code, "unsupported_command");
     }
-    ack.capabilities.push(Capability::TurnEffort);
+    ack.capabilities.extend([Capability::Core, Capability::Profiles]);
     for command in [&start, &save] {
         command.require_capabilities(&ack).unwrap();
         command.validate(Some(&ack)).unwrap();
@@ -327,11 +463,11 @@ fn context_usage_preserves_zero_and_separates_clear_from_measurements() {
 fn fixed_fields_and_decimals_are_strict_even_when_nested() {
     for malformed in [
         r#"[]"#,
-        r#"{"Kind":"hello","major":1,"minor":7,"capabilities":[]}"#,
-        r#"{"kind":"hello","kind":"hello","major":1,"minor":7,"capabilities":[]}"#,
+        r#"{"Kind":"hello","major":2,"minor":0,"capabilities":[]}"#,
+        r#"{"kind":"hello","kind":"hello","major":2,"minor":0,"capabilities":[]}"#,
         r#"{"kind":"hello","Major":1,"minor":7,"capabilities":[]}"#,
-        r#"{"kind":"hello","major":1,"minor":7,"capabilities":null}"#,
-        r#"{"kind":"hello","major":1,"minor":7,"capabilities":["tree","tree"]}"#,
+        r#"{"kind":"hello","major":2,"minor":0,"capabilities":null}"#,
+        r#"{"kind":"hello","major":2,"minor":0,"capabilities":["core","core"]}"#,
         r#"{"kind":"result","request_id":"x","value":{"roots":[],"roots":[],"truncated":false,"partial":false}}"#,
         r#"{"kind":"result","request_id":"x","value":{"roots":[["11111111111111111111111111111111","2026-01-02T03:04:05Z"]],"truncated":false,"partial":false}}"#,
         r#"{"kind":"result","request_id":"x","value":{"roots":[],"truncated":false,"partial":false,"other":0}}"#,
@@ -391,93 +527,347 @@ async fn frame_deadlines_start_at_first_byte_and_bound_write_and_handshake() {
 }
 
 #[test]
+fn session_writes_require_grants_and_explicit_resolution() {
+    assert!(task_cancel_receipt_error("session_archived"));
+    assert!(!task_cancel_receipt_error("not_archived"));
+    assert!(session_receipt_error("not_archived"));
+    let mut ack = Negotiated {
+        major: MAJOR,
+        minor: MINOR,
+        mode: Mode::Persistent,
+        instance_id: INSTANCE.parse().unwrap(),
+        capabilities: vec![],
+    };
+    let mut params = json!({"workspace":"work","tree_id":TREE,"base_head_seq":"7"});
+    for (method, grant, extra) in [
+        ("set_root_archived", Capability::Core, json!({"archived":false})),
+        ("set_root_pinned", Capability::Core, json!({"pinned":false})),
+        (
+            "resolve_root_run",
+            Capability::Core,
+            json!({"state":"failed","confirmed":true}),
+        ),
+    ] {
+        let mut request = json!({"kind":"request","method":method,"instance_id":INSTANCE,
+            "request_id":"write","params":params});
+        assert!(parse(&request).is_err());
+        let fields = &mut request["params"];
+        fields.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        let command = match method {
+            "set_root_archived" => {
+                Command::SetRootArchived(serde_json::from_value(fields.clone()).unwrap())
+            }
+            "set_root_pinned" => {
+                Command::SetRootPinned(serde_json::from_value(fields.clone()).unwrap())
+            }
+            _ => Command::ResolveRootRun(serde_json::from_value(fields.clone()).unwrap()),
+        };
+        ack.capabilities = vec![Capability::Media];
+        assert_eq!(command.require_capabilities(&ack).unwrap_err().code, "unsupported_command");
+        ack.capabilities = vec![grant];
+        command.require_capabilities(&ack).unwrap();
+        assert!(matches!(parse(&request), Ok(Frame::Request)));
+        request["params"]["base_head_seq"] = json!("0");
+        assert!(parse(&request).is_err());
+    }
+    for (state, confirmed) in [("failed", false), ("completed", true)] {
+        params["state"] = json!(state);
+        params["confirmed"] = json!(confirmed);
+        let request = json!({"kind":"request","method":"resolve_root_run","instance_id":INSTANCE,
+            "request_id":"resolve","params":params});
+        assert!(parse(&request).is_err());
+    }
+}
+
+#[test]
+fn session_list_checks_archive_filter_and_timestamp_grants() {
+    let mut ack = Negotiated {
+        major: MAJOR,
+        minor: MINOR,
+        mode: Mode::Persistent,
+        instance_id: INSTANCE.parse().unwrap(),
+        capabilities: vec![],
+    };
+    ack.mode = Mode::Ephemeral;
+    let list = |archived| {
+        Command::ListSessions(
+            serde_json::from_value(json!({
+                "workspace":"work","archived":archived
+            }))
+            .unwrap(),
+        )
+    };
+    let at = "2026-01-02T03:04:05.123456789Z";
+    for (field, capability) in
+        [("archived_at", Capability::Core), ("pinned_at", Capability::Core)]
+    {
+        let mut page = json!({"kind":"result","request_id":"list","value":{"partial":false,"truncated":false,
+            "sessions":[{"tree_id":TREE,"title":"title","head_seq":"5","updated_at":at,"agent":"native","state":"completed",(field):at}]}});
+        let frame = parse(&page).unwrap();
+        assert!(frame.check_session_status(&ack).is_err());
+        ack.capabilities.push(capability);
+        frame.check_session_status(&ack).unwrap();
+        ack.capabilities.pop();
+        let Frame::Result(_, reply) = frame else { panic!("expected list_sessions") };
+        assert!(list(field == "archived_at").accepts(&reply));
+        assert!(!list(field != "archived_at").accepts(&reply));
+        for invalid in [json!(null), json!(""), json!("2026-02-30T00:00:00Z")] {
+            page["value"]["sessions"][0][field] = invalid;
+            assert!(parse(&page).is_err());
+        }
+        page["value"]["sessions"][0]["archived_at"] = json!(at);
+        page["value"]["sessions"][0]["pinned_at"] = json!(at);
+        assert!(parse(&page).is_err());
+    }
+}
+
+#[test]
 fn negotiated_capabilities_are_bounded_by_the_original_offer() {
     for (major, minor, caps, expected) in [
-        (2, 7, vec!["tree", "root_view"], "version_mismatch"),
-        (1, 6, vec!["tree", "root_view"], "unsupported_command"),
-        (1, 7, vec!["root_view"], "unsupported_command"),
-        (
-            1,
-            7,
-            vec!["tree", "root_view", "session_agent_status"],
-            "protocol_error",
-        ),
-        (
-            1,
-            7,
-            vec!["tree", "root_view", "turn_rules"],
-            "protocol_error",
-        ),
-        (1, 8, vec!["tree", "root_view"], "protocol_error"),
+        (1, 7, vec!["core"], "version_mismatch"),
+        (2, 1, vec!["core"], "protocol_error"),
+        (2, 0, vec!["profiles"], "unsupported_command"),
+        (2, 0, vec!["core", "diagnostics"], "protocol_error"),
+        (2, 0, vec!["core", "root_view"], "protocol_error"),
     ] {
-        let Frame::HelloAck(ack) = parse(&json!({"kind":"hello_ack","major":major,"minor":minor,
-            "capabilities":caps,"instance_id":INSTANCE}))
-        .unwrap() else {
-            panic!("hello_ack")
-        };
+        let Frame::HelloAck(ack) = parse(&json!({"kind":"hello_ack", "major":major, "minor":minor,
+            "mode":"persistent","capabilities":caps,"instance_id":INSTANCE})).unwrap() else { panic!() };
         assert_eq!(verify_ack(ack).unwrap_err().code, expected);
     }
+    let mut value = json!({"kind":"hello_ack","major":2,"minor":0,"capabilities":["core"],"instance_id":INSTANCE});
+    assert!(parse(&value).is_err());
+    value["mode"] = json!("other");
+    assert!(parse(&value).is_err());
+    value["mode"] = json!("ephemeral");
+    let Frame::HelloAck(ack) = parse(&value).unwrap() else { panic!() };
+    let ack = verify_ack(ack).unwrap();
+    assert_eq!(ack.mode, Mode::Ephemeral);
+    assert!(!ack.allows("rewind_apply"));
+    assert!(!ack.allows("root_worktree_create"));
     let hello = hello().unwrap();
     let frame: Value = serde_json::from_slice(&hello[4..]).unwrap();
-    assert_eq!(
-        frame["capabilities"],
-        json!([
-            "agent_profiles_manage",
-            "agent_profiles_read",
-            "agent_profiles_use",
-            "config_catalog",
-            "config_manage",
-            "human_interactions",
-            "latest_root",
-            "list_roots",
-            "list_workflow_runs",
-            "media_attachments",
-            "media_export",
-            "media_image_chunked",
-            "media_output",
-            "media_read",
-            "media_video_input",
-            "model_metadata_refresh",
-            "model_rules",
-            "official_cli_check",
-            "official_account_read",
-            "official_quota_read",
-            "official_cli_update_preview",
-            "official_cli_update_apply",
-            "acp_local_command",
-            "acp_inspect",
-            "official_local_auth",
-            "official_models_discover",
-            "model_fallback_notice",
-            "official_setup_check",
-            "preset_models_discover",
-            "profile_model_candidates",
-            "profile_usage",
-            "model_usage",
-            "provider_models_discover",
-            "provider_probe",
-            "root_history",
-            "root_view",
-            "session_agent_status",
-            "session_manage",
-            "shared_context",
-            "task_cancel",
-            "task_history",
-            "tree",
-            "turn_effort",
-            "turn_handoff",
-            "turn_selection",
-            "turn_steering",
-            "workflow_model_selection",
-            "workflows_control",
-            "workflows_manage",
-            "workflows_read",
-            "workflows_run",
-            "workflows_use",
-            "workflows_view",
-            "workspace_diff",
-            "workspace_git_summary",
-            "workspace_index"
-        ])
+    assert_eq!(frame["capabilities"], json!(["core","media","workflows","profiles","inspection"]));
+}
+
+#[test]
+fn unsubscribe_uses_the_negotiated_stream_group() {
+    let cmd = Command::Unsubscribe(UnsubscribeParams { subscription_id: "sub".parse().unwrap() });
+    for (group, allowed) in [
+        (Capability::Core, true),
+        (Capability::Workflows, true),
+        (Capability::Diagnostics, false),
+        (Capability::Profiles, false),
+    ] {
+        let ack = Negotiated {
+            major: MAJOR,
+            minor: MINOR,
+            mode: Mode::Persistent,
+            instance_id: INSTANCE.parse().unwrap(),
+            capabilities: vec![group],
+        };
+        assert_eq!(cmd.require_capabilities(&ack).is_ok(), allowed);
+    }
+}
+
+#[test]
+fn root_worktree_requires_capability_and_exact_receipts() {
+    let dir = if cfg!(windows) { r"C:\work" } else { "/work" };
+    let mut ack = Negotiated {
+        major: MAJOR,
+        minor: MINOR,
+        mode: Mode::Persistent,
+        instance_id: INSTANCE.parse().unwrap(),
+        capabilities: vec![],
+    };
+    let input = json!({"project_root":dir, "project_token":"a".repeat(64), "worktree_id":TREE,
+        "base_ref":"refs/heads/main", "base_oid":"b".repeat(40)});
+    let cmd = Command::RootWorktreeCreate(serde_json::from_value(input.clone()).unwrap());
+    assert!(cmd.require_capabilities(&ack).is_err());
+    ack.capabilities.push(Capability::Core);
+    cmd.require_capabilities(&ack).unwrap();
+    let request = |method: &str, p: Value| json!({"kind":"request","method":method,"request_id":"test","instance_id":INSTANCE,"params":p});
+    assert!(parse(&request("root_worktree_create", input.clone())).is_ok());
+    for (key, value) in [
+        ("base_ref", json!("HEAD")),
+        ("base_oid", json!("123")),
+        ("name", Value::Null),
+        ("force", json!(true)),
+    ] {
+        let mut bad = input.clone();
+        bad[key] = value;
+        assert!(parse(&request("root_worktree_create", bad)).is_err());
+    }
+    assert!(
+        parse(&request(
+            "root_worktree_clean",
+            json!({"worktree_id":TREE,"force":true})
+        ))
+        .is_err()
     );
+    let result = |value: Value| json!({"kind":"result","request_id":"test","value":value});
+    let mut refs = result(json!({"root_worktree_branches":{
+        "project_root":dir,"project_id":"c".repeat(64),"project_token":"a".repeat(64),
+        "default_ref":"refs/heads/main","head_ref":"refs/heads/main","head_oid":"b".repeat(40),
+        "branches":[{"ref":"refs/heads/main","oid":"b".repeat(40)}]
+    }}));
+    let Frame::Result(_, page) = parse(&refs).unwrap() else {
+        panic!()
+    };
+    let Reply::RootWorktreeBranches(list) = *page else {
+        panic!()
+    };
+    assert_eq!(
+        serde_json::to_value(list).unwrap(),
+        refs["value"]["root_worktree_branches"]
+    );
+    refs["value"]["root_worktree_branches"]["head_oid"] = json!("d".repeat(40));
+    assert!(parse(&refs).is_err());
+    for state in ["active", "cleaned"] {
+        let clean =
+            result(json!({"root_worktree_clean":{"worktree_id":TREE,"worktree_state":state}}));
+        assert_eq!(parse(&clean).is_ok(), state == "cleaned");
+    }
+    assert!(profile_use_receipt_error("worktree_cleaned"));
+    let created = |id: &str| {
+        result(json!({"root_worktree_create":{
+            "worktree_id":id,"workspace":std::path::Path::new(dir).join(format!("root-{id}")),"branch":"starscode/job"
+        }}))
+    };
+    for id in [TREE, INSTANCE] {
+        let Frame::Result(_, receipt) = parse(&created(id)).unwrap() else {
+            panic!()
+        };
+        assert_eq!(cmd.accepts(&receipt), id == TREE);
+    }
+    let mut huge = created(TREE);
+    huge["value"]["root_worktree_create"]["branch"] =
+        json!(format!("starscode/{}", "a".repeat(940)));
+    assert!(parse(&huge).is_err());
+    let mut page = result(
+        json!({"root_worktree_diff":{"worktree_id":TREE,"base_oid":"0".repeat(40),
+        "offset":0,"next_offset":0,"entries":[{"path":"dir/a","status":"M","entry_id":"d".repeat(64)}]}}),
+    );
+    assert!(parse(&page).is_ok());
+    page["value"]["root_worktree_diff"]["preview"] =
+        json!({"entry_id":"e".repeat(64),"kind":"binary"});
+    assert!(parse(&page).is_err());
+    let mut rows = result(
+        json!({"workspaces":[{"workspace":dir,"workspace_key":"a".repeat(64),"tree_count":1,
+        "updated_at":"2026-01-02T03:04:05Z","project_root":dir,"project_id":"a".repeat(64),"branch":"main"}],"partial":false,"truncated":false}),
+    );
+    let frame = parse(&rows).unwrap();
+    frame.check_session_status(&ack).unwrap();
+    ack.capabilities.pop();
+    assert!(frame.check_session_status(&ack).is_err());
+    rows["value"]["workspaces"][0]["worktree_state"] = json!("cleaned");
+    assert!(parse(&rows).is_err());
+}
+
+#[test]
+fn checkpoint_commands_bind_scope_head_gate_and_artifact() {
+    let dir = if cfg!(windows) { r"C:\work" } else { "/work" };
+    let request = |method: &str, params: Value| json!({"kind":"request","request_id":"test","instance_id":INSTANCE,"method":method,"params":params});
+    let result =
+        |value: Value| json!({"kind":"result","request_id":"test","value":{"checkpoint":value}});
+    let base = json!({"workspace":dir,"tree_id":TREE,"run_id":INSTANCE,"head_seq":"12"});
+    let token = "a".repeat(64);
+    assert!(parse(&request("rewind_preview", base.clone())).is_ok());
+    assert!(parse(&request("turn_diff", base.clone())).is_ok());
+    let preview = result(
+        json!({"method":"rewind_preview","tree_id":TREE,"run_id":INSTANCE,
+        "head_seq":"12","status":"ready","turn_count":1,"token":token}),
+    );
+    assert!(parse(&preview).is_ok());
+    let mut bad = preview.clone();
+    bad["value"]["checkpoint"]["token"] = json!("short");
+    assert!(parse(&bad).is_err());
+    let mut apply = base.clone();
+    apply["token"] = json!(token);
+    for scope in ["code", "conversation", "both", "all"] {
+        apply["scope"] = json!(scope);
+        assert_eq!(
+            parse(&request("rewind_apply", apply.clone())).is_ok(),
+            scope != "all"
+        );
+    }
+    apply["scope"] = json!("both");
+    assert!(parse(&request("rewind_preview", apply.clone())).is_err());
+    let cmd = Command::RewindApply(serde_json::from_value(apply).unwrap());
+    let mut receipt = json!({"method":"rewind_apply","tree_id":TREE,"run_id":INSTANCE,
+        "head_seq":"12","status":"applied","scope":"both","applied":1});
+    let matched = |reply: Value| {
+        let Frame::Result(_, value) = parse(&result(reply)).unwrap() else {
+            panic!()
+        };
+        let Reply::Checkpoint(page) = *value else {
+            panic!()
+        };
+        page.matches(&cmd)
+    };
+    assert!(matched(receipt.clone()));
+    receipt["head_seq"] = json!("13");
+    assert!(!matched(receipt.clone()));
+    receipt["head_seq"] = json!("12");
+    receipt["scope"] = json!("code");
+    assert!(!matched(receipt));
+    let gate = json!({"workspace":dir,"tree_id":TREE,"run_id":INSTANCE,"gate_id":"review","approval_id":"9"});
+    let mut answer = gate.clone();
+    answer["decision"] = json!("deny");
+    answer["feedback"] = json!("private correction");
+    assert!(parse(&request("workflow_gate_answer", answer.clone())).is_ok());
+    let answer_cmd = Command::WorkflowGateAnswer(serde_json::from_value(answer.clone()).unwrap());
+    assert!(!format!("{answer_cmd:?}").contains("private correction"));
+    answer["decision"] = json!("allow");
+    assert!(parse(&request("workflow_gate_answer", answer)).is_err());
+    let mut read = gate;
+    read["input"] = json!({"node_id":"producer","attempt_no":1,"output_port":"doc","input_port":"doc",
+        "type_id":"report","modality":"text","sha256":token,"bytes":4});
+    assert!(parse(&request("workflow_gate_preview", read.clone())).is_ok());
+    let gate_cmd = Command::WorkflowGatePreview(serde_json::from_value(read.clone()).unwrap());
+    let mut page = json!({"method":"workflow_gate_preview","tree_id":TREE,"run_id":INSTANCE,"gate_id":"review",
+        "approval_id":"9","input":read["input"],"text":"body","diff":{"kind":"native_fallback","offset":0,
+        "next_offset":0,"entries":[{"path":"note.txt","entry_id":token,"status":"A","additions":1,"deletions":0,
+        "binary":false,"too_large":false}]}});
+    for valid in [true, false] {
+        let Frame::Result(_, value) = parse(&result(page.clone())).unwrap() else {
+            panic!()
+        };
+        let Reply::Checkpoint(reply) = *value else {
+            panic!()
+        };
+        assert_eq!(reply.matches(&gate_cmd), valid);
+        page["input"]["node_id"] = json!("foreign");
+    }
+    read["input"]["path"] = json!("private");
+    assert!(parse(&request("workflow_gate_preview", read)).is_err());
+}
+
+#[test]
+fn turn_fields_require_their_own_group_in_addition_to_core() {
+    for (params, group) in [
+        (
+            json!({"workspace":"work","input":"q","attachments":[{"media_id":TREE}]}),
+            Capability::Media,
+        ),
+        (
+            json!({"workspace":"work","input":"q","profile_ref":{
+                "scope":"global","profile_id":"writer","revision":"b".repeat(64)
+            }}),
+            Capability::Profiles,
+        ),
+    ] {
+        let turn = Command::StartTurn(serde_json::from_value(params).unwrap());
+        let mut ack = Negotiated {
+            major: MAJOR,
+            minor: MINOR,
+            mode: Mode::Persistent,
+            instance_id: INSTANCE.parse().unwrap(),
+            capabilities: vec![Capability::Core],
+        };
+        assert_eq!(turn.require_capabilities(&ack).unwrap_err().code, "unsupported_command");
+        ack.capabilities = vec![group];
+        assert_eq!(turn.require_capabilities(&ack).unwrap_err().code, "unsupported_command");
+        ack.capabilities.push(Capability::Core);
+        turn.require_capabilities(&ack).unwrap();
+    }
 }

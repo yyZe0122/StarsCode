@@ -242,191 +242,11 @@ pub(crate) fn lower_hex(bytes: &[u8]) -> String {
     text
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Capability {
-    AgentProfilesManage,
-    AgentProfilesRead,
-    AgentProfilesUse,
-    ConfigCatalog,
-    ConfigManage,
-    HumanInteractions,
-    LatestRoot,
-    ListRoots,
-    ListWorkflowRuns,
-    MediaAttachments,
-    MediaExport,
-    MediaImageChunked,
-    MediaOutput,
-    MediaRead,
-    MediaVideoInput,
-    ModelMetadataRefresh,
-    ModelRules,
-    OfficialCliCheck,
-    OfficialAccountRead,
-    OfficialQuotaRead,
-    OfficialCliUpdatePreview,
-    OfficialCliUpdateApply,
-    AcpLocalCommand,
-    AcpInspect,
-    OfficialLocalAuth,
-    OfficialModelsDiscover,
-    ModelFallbackNotice,
-    OfficialSetupCheck,
-    PresetModelsDiscover,
-    ProfileModelCandidates,
-    ProfileUsage,
-    ModelUsage,
-    ProviderModelsDiscover,
-    ProviderProbe,
-    RootHistory,
-    RootView,
-    SessionAgentStatus,
-    SessionManage,
-    SharedContext,
-    TaskCancel,
-    TaskHistory,
-    Tree,
-    TurnEffort,
-    TurnHandoff,
-    TurnSelection,
-    TurnSteering,
-    WorkflowModelSelection,
-    WorkflowsControl,
-    WorkflowsManage,
-    WorkflowsRead,
-    WorkflowsRun,
-    WorkflowsUse,
-    WorkflowsView,
-    WorkspaceDiff,
-    WorkspaceGitSummary,
-    WorkspaceIndex,
-}
-
-impl Capability {
-    pub(crate) const ALL: &'static [Self] = &[
-        Self::AgentProfilesManage,
-        Self::AgentProfilesRead,
-        Self::AgentProfilesUse,
-        Self::ConfigCatalog,
-        Self::ConfigManage,
-        Self::HumanInteractions,
-        Self::LatestRoot,
-        Self::ListRoots,
-        Self::ListWorkflowRuns,
-        Self::MediaAttachments,
-        Self::MediaExport,
-        Self::MediaImageChunked,
-        Self::MediaOutput,
-        Self::MediaRead,
-        Self::MediaVideoInput,
-        Self::ModelMetadataRefresh,
-        Self::ModelRules,
-        Self::OfficialCliCheck,
-        Self::OfficialAccountRead,
-        Self::OfficialQuotaRead,
-        Self::OfficialCliUpdatePreview,
-        Self::OfficialCliUpdateApply,
-        Self::AcpLocalCommand,
-        Self::AcpInspect,
-        Self::OfficialLocalAuth,
-        Self::OfficialModelsDiscover,
-        Self::ModelFallbackNotice,
-        Self::OfficialSetupCheck,
-        Self::PresetModelsDiscover,
-        Self::ProfileModelCandidates,
-        Self::ProfileUsage,
-        Self::ModelUsage,
-        Self::ProviderModelsDiscover,
-        Self::ProviderProbe,
-        Self::RootHistory,
-        Self::RootView,
-        Self::SessionAgentStatus,
-        Self::SessionManage,
-        Self::SharedContext,
-        Self::TaskCancel,
-        Self::TaskHistory,
-        Self::Tree,
-        Self::TurnEffort,
-        Self::TurnHandoff,
-        Self::TurnSelection,
-        Self::TurnSteering,
-        Self::WorkflowModelSelection,
-        Self::WorkflowsControl,
-        Self::WorkflowsManage,
-        Self::WorkflowsRead,
-        Self::WorkflowsRun,
-        Self::WorkflowsUse,
-        Self::WorkflowsView,
-        Self::WorkspaceDiff,
-        Self::WorkspaceGitSummary,
-        Self::WorkspaceIndex,
-    ];
-
-    pub(crate) fn name(self) -> &'static str {
-        match self {
-            Self::AgentProfilesManage => "agent_profiles_manage",
-            Self::AgentProfilesRead => "agent_profiles_read",
-            Self::AgentProfilesUse => "agent_profiles_use",
-            Self::ConfigCatalog => "config_catalog",
-            Self::ConfigManage => "config_manage",
-            Self::HumanInteractions => "human_interactions",
-            Self::LatestRoot => "latest_root",
-            Self::ListRoots => "list_roots",
-            Self::ListWorkflowRuns => "list_workflow_runs",
-            Self::MediaAttachments => "media_attachments",
-            Self::MediaExport => "media_export",
-            Self::MediaImageChunked => "media_image_chunked",
-            Self::MediaOutput => "media_output",
-            Self::MediaRead => "media_read",
-            Self::MediaVideoInput => "media_video_input",
-            Self::ModelMetadataRefresh => "model_metadata_refresh",
-            Self::ModelRules => "model_rules",
-            Self::OfficialCliCheck => "official_cli_check",
-            Self::OfficialAccountRead => "official_account_read",
-            Self::OfficialQuotaRead => "official_quota_read",
-            Self::OfficialCliUpdatePreview => "official_cli_update_preview",
-            Self::OfficialCliUpdateApply => "official_cli_update_apply",
-            Self::AcpLocalCommand => "acp_local_command",
-            Self::AcpInspect => "acp_inspect",
-            Self::OfficialLocalAuth => "official_local_auth",
-            Self::OfficialModelsDiscover => "official_models_discover",
-            Self::ModelFallbackNotice => "model_fallback_notice",
-            Self::OfficialSetupCheck => "official_setup_check",
-            Self::PresetModelsDiscover => "preset_models_discover",
-            Self::ProfileModelCandidates => "profile_model_candidates",
-            Self::ProfileUsage => "profile_usage",
-            Self::ModelUsage => "model_usage",
-            Self::ProviderModelsDiscover => "provider_models_discover",
-            Self::ProviderProbe => "provider_probe",
-            Self::RootHistory => "root_history",
-            Self::RootView => "root_view",
-            Self::SessionAgentStatus => "session_agent_status",
-            Self::SessionManage => "session_manage",
-            Self::SharedContext => "shared_context",
-            Self::TaskCancel => "task_cancel",
-            Self::TaskHistory => "task_history",
-            Self::Tree => "tree",
-            Self::TurnEffort => "turn_effort",
-            Self::TurnHandoff => "turn_handoff",
-            Self::TurnSelection => "turn_selection",
-            Self::TurnSteering => "turn_steering",
-            Self::WorkflowModelSelection => "workflow_model_selection",
-            Self::WorkflowsControl => "workflows_control",
-            Self::WorkflowsManage => "workflows_manage",
-            Self::WorkflowsRead => "workflows_read",
-            Self::WorkflowsRun => "workflows_run",
-            Self::WorkflowsUse => "workflows_use",
-            Self::WorkflowsView => "workflows_view",
-            Self::WorkspaceDiff => "workspace_diff",
-            Self::WorkspaceGitSummary => "workspace_git_summary",
-            Self::WorkspaceIndex => "workspace_index",
-        }
-    }
-}
+pub use super::generated::{Capability, InspectionMethod, MethodSpec, Mode, ipc_method};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Negotiated {
+    pub mode: Mode,
     pub major: u32,
     pub minor: u32,
     pub instance_id: CoreId,
@@ -435,25 +255,25 @@ pub struct Negotiated {
 
 impl Negotiated {
     pub fn supports(&self, capability: Capability) -> bool {
-        self.capabilities.contains(&capability)
+        self.major == super::MAJOR && self.minor == super::MINOR && self.capabilities.contains(&capability)
+    }
+
+    pub fn allows(&self, method: &str) -> bool {
+        ipc_method(method).is_some_and(|m| {
+            m.connection != "diagnostics" && self.supports(m.group) && (m.ephemeral || self.mode == Mode::Persistent)
+        })
     }
 
     pub(crate) fn supports_local_command(&self) -> bool {
-        self.supports(Capability::ConfigManage)
-            && self.supports(Capability::OfficialLocalAuth)
-            && self.supports(Capability::AcpLocalCommand)
+        self.allows("config_apply")
     }
 
     pub fn supports_image_chunked(&self) -> bool {
-        self.minor >= 7
-            && self.supports(Capability::MediaAttachments)
-            && self.supports(Capability::MediaImageChunked)
+        self.supports(Capability::Media)
     }
 
     pub fn supports_video_input(&self) -> bool {
-        self.minor >= 7
-            && self.supports(Capability::MediaAttachments)
-            && self.supports(Capability::MediaVideoInput)
+        self.supports(Capability::Media)
     }
 }
 
@@ -510,6 +330,15 @@ macro_rules! wire_enum {
     };
 }
 
+pub(super) use wire_enum;
+pub use super::generated::TreeKind;
+
+impl Default for TreeKind {
+    fn default() -> Self {
+        Self::Agent
+    }
+}
+
 macro_rules! wire_object {
     ($(#[$doc:meta])* $vis:vis struct $name:ident {
         $($(#[$field_attr:meta])* $field:ident: $type:ty),* $(,)?
@@ -557,6 +386,10 @@ mod model_rules;
 pub use model_rules::*;
 mod profiles;
 pub use profiles::*;
+mod checkpoint;
+pub use checkpoint::*;
+mod root_turns;
+pub use root_turns::*;
 mod shared_context;
 pub use shared_context::*;
 mod steering;
@@ -567,10 +400,40 @@ mod workflow_view;
 pub use workflow_view::*;
 mod workflows;
 pub use workflows::*;
+mod root_worktree;
+pub use root_worktree::*;
 mod workspace_diff;
 pub use workspace_diff::*;
 mod workspace_git_summary;
 pub use workspace_git_summary::*;
+
+wire_object!(
+    pub struct GetCommandReceiptParams {
+        origin_instance: CoreId,
+        request_id: RequestId,
+        method: String,
+    }
+);
+wire_enum!(
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+    pub enum CommandReceiptState {
+        Pending => "pending",
+        Done => "done",
+        Unknown => "unknown",
+    }
+);
+wire_object!(
+    pub struct CommandReceipt {
+        state: CommandReceiptState,
+        #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+        reply: Option<String>,
+    }
+);
+wire_object!(
+    pub struct GetCommandReceiptResult {
+        command_receipt: CommandReceipt,
+    }
+);
 
 wire_object!(
     pub struct ListRootsParams {
@@ -611,6 +474,8 @@ wire_object!(
             skip_serializing_if = "Option::is_none"
         )]
         limit: Option<usize>,
+        #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+        archived: Option<bool>,
     }
 );
 
@@ -636,6 +501,39 @@ wire_object!(
         base_head_seq: Sequence,
     }
 );
+wire_object!(
+    pub struct SetRootArchivedParams {
+        workspace: String,
+        tree_id: CoreId,
+        base_head_seq: Sequence,
+        archived: bool,
+    }
+);
+wire_object!(
+    pub struct SetRootPinnedParams {
+        workspace: String,
+        tree_id: CoreId,
+        base_head_seq: Sequence,
+        pinned: bool,
+    }
+);
+wire_enum!(
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+    pub enum RootResolutionState {
+        Failed => "failed",
+        Cancelled => "cancelled",
+    }
+);
+wire_object!(
+    pub struct ResolveRootRunParams {
+        workspace: String,
+        tree_id: CoreId,
+        base_head_seq: Sequence,
+        state: RootResolutionState,
+        confirmed: bool,
+    }
+);
+
 
 fn valid_session_title(title: &str) -> bool {
     title.len() <= 256
@@ -666,7 +564,13 @@ pub(crate) fn session_receipt_error(code: &str) -> bool {
     task_cancel_receipt_error(code)
         || matches!(
             code,
-            "run_busy" | "run_unresolved" | "head_conflict" | "delete_incomplete" | "invalid_title"
+            "run_busy"
+                | "run_unresolved"
+                | "head_conflict"
+                | "delete_incomplete"
+                | "invalid_title"
+                | "session_archived"
+                | "not_archived"
         )
 }
 
@@ -685,6 +589,7 @@ pub(crate) fn task_cancel_receipt_error(code: &str) -> bool {
             | "receipt_too_large"
             | "invalid_result"
             | "command_failed"
+            | "session_archived"
     )
 }
 
@@ -764,8 +669,6 @@ wire_object!(
     }
 );
 
-pub(crate) const PROFILE_START_CAPABILITIES: &[Capability] =
-    &[Capability::AgentProfilesUse, Capability::TurnSelection];
 
 wire_enum!(
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -775,8 +678,95 @@ wire_enum!(
     }
 );
 
+wire_enum!(
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+    pub enum PermissionTier {
+        Plan => "plan",
+        Work => "work",
+        Full => "full",
+    }
+);
+
+impl PermissionTier {
+    fn mode(self) -> &'static str {
+        match self {
+            Self::Plan => "plan",
+            Self::Work | Self::Full => "agent",
+        }
+    }
+}
+
+fn validate_tier(tier: Option<PermissionTier>, mode: Option<&str>) -> BridgeResult<()> {
+    if mode.is_some_and(|m| !matches!(m, "agent" | "plan") || tier.is_some_and(|t| t.mode() != m)) {
+        return Err(BridgeError::invalid("invalid permission tier or mode"));
+    }
+    Ok(())
+}
+
+wire_object!(
+    #[derive(PartialEq, Eq)]
+    pub struct PermissionRuleSummary {
+        sha256: String,
+        restricted: bool,
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        denied_tools: Option<String>,
+    }
+);
+
+impl PermissionRuleSummary {
+    pub(super) fn valid(&self) -> bool {
+        is_lower_hex(&self.sha256, 64)
+            && self.denied_tools.as_deref().is_none_or(|names| {
+                self.restricted
+                    && names.split(',').is_sorted_by(|a, b| a < b)
+                    && names.split(',').all(|name| {
+                        matches!(
+                            name,
+                            "read"
+                                | "write"
+                                | "edit"
+                                | "glob"
+                                | "grep"
+                                | "shell"
+                                | "mcp"
+                                | "task"
+                                | "list_models"
+                                | "ask_user"
+                                | "skills_list"
+                                | "skill_view"
+                                | "web_search"
+                                | "web_extract"
+                                | "generate_image"
+                                | "recall_context"
+                        )
+                    })
+            })
+    }
+}
+
+fn validate_turn_overrides(prompt: Option<&str>, model: Option<&str>) -> BridgeResult<()> {
+    if prompt.is_some_and(|s| s.len() > super::generated::MAX_SYSTEM_PROMPT_BYTES)
+        || model.is_some_and(|m| !workflows::valid_model(m))
+    {
+        return Err(BridgeError::invalid("invalid turn overrides"));
+    }
+    Ok(())
+}
+
 profiles::profile_object!(
     StartTurnParams {
+        #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+        system_prompt: Option<String>,
+        #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+        subagent_model: Option<String>,
+        #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+        skip_history_media: Option<bool>,
+        #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+        permission_tier: Option<PermissionTier>,
         #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
         prompt_language: Option<PromptLanguage>,
         workspace: String,
@@ -837,16 +827,12 @@ profiles::profile_object!(
 );
 
 impl StartTurnParams {
-    pub(crate) fn has_manual_selection(&self) -> bool {
-        self.driver.is_some()
-            || self.provider.is_some()
-            || self.model.is_some()
-            || self.effort.is_some()
-            || self.mode.is_some()
-            || self.role.is_some()
-    }
-
     pub(super) fn validate(&self, media: bool) -> BridgeResult<()> {
+        validate_tier(self.permission_tier, self.mode.as_deref())?;
+        validate_turn_overrides(self.system_prompt.as_deref(), self.subagent_model.as_deref())?;
+        if self.input.len() > super::generated::MAX_INPUT_BYTES {
+            return Err(BridgeError::invalid("turn input exceeds 1 MiB"));
+        }
         if self
             .role
             .as_deref()
@@ -867,7 +853,7 @@ impl StartTurnParams {
         }
         if self.profile_ref.is_some() {
             validate_profile_workspace(Some(&self.workspace), None)?;
-            if self.session_id.is_some() || self.handoff.is_some() || self.has_manual_selection() {
+            if self.handoff.is_some() || self.permission_tier.is_some() {
                 return Err(BridgeError::invalid("invalid profile start"));
             }
         } else if self
@@ -957,8 +943,20 @@ wire_object!(
     }
 );
 
-wire_object!(
-    pub struct PrepareHandoffParams {
+profiles::profile_object!(
+    PrepareHandoffParams {
+        #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+        system_prompt: Option<String>,
+        #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+        subagent_model: Option<String>,
+        #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+        skip_history_media: Option<bool>,
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        permission_tier: Option<PermissionTier>,
         #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
         prompt_language: Option<PromptLanguage>,
         #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
@@ -992,6 +990,8 @@ wire_object!(
 
 impl PrepareHandoffParams {
     pub(super) fn validate(&self) -> BridgeResult<()> {
+        validate_tier(self.permission_tier, self.mode.as_deref())?;
+        validate_turn_overrides(self.system_prompt.as_deref(), self.subagent_model.as_deref())?;
         if !self.valid_target() || self
             .body
             .as_deref()
@@ -1049,6 +1049,8 @@ wire_object!(
 wire_object!(
     pub struct RootSummary {
         root_id: CoreId,
+        #[serde(default)]
+        tree_kind: TreeKind,
         updated_at: String,
     }
 );
@@ -1068,6 +1070,20 @@ wire_object!(
 );
 wire_object!(
     pub struct WorkspaceSummary {
+        #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+        project_root: Option<String>,
+        #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+        project_id: Option<WorkspaceKey>,
+        #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+        branch: Option<String>,
+        #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+        worktree_id: Option<CoreId>,
+        #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+        worktree_state: Option<WorktreeState>,
+        #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+        base_ref: Option<String>,
+        #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+        base_oid: Option<String>,
         workspace_key: WorkspaceKey,
         workspace: String,
         updated_at: String,
@@ -1115,6 +1131,22 @@ wire_enum!(
 
 wire_object!(
     pub struct SessionSummary {
+        #[serde(default)]
+        tree_kind: TreeKind,
+        #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+        project_root: Option<String>,
+        #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+        project_id: Option<WorkspaceKey>,
+        #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+        branch: Option<String>,
+        #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+        worktree_id: Option<CoreId>,
+        #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+        worktree_state: Option<WorktreeState>,
+        #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+        base_ref: Option<String>,
+        #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+        base_oid: Option<String>,
         tree_id: CoreId,
         title: String,
         updated_at: String,
@@ -1131,6 +1163,10 @@ wire_object!(
             skip_serializing_if = "Option::is_none"
         )]
         state: Option<SessionState>,
+        #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+        archived_at: Option<String>,
+        #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+        pinned_at: Option<String>,
     }
 );
 
@@ -1299,6 +1335,8 @@ wire_enum!(
 wire_object!(
     pub struct RootView {
         tree_id: CoreId,
+        #[serde(default)]
+        tree_kind: TreeKind,
         run_id: CoreId,
         start_seq: Sequence,
         head_seq: Sequence,
@@ -1314,6 +1352,10 @@ wire_object!(
         effort: Option<String>,
         #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
         effort_locked: Option<bool>,
+        #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+        archived_at: Option<String>,
+        #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+        pinned_at: Option<String>,
         tree_state: Vec<TreeNode>,
         pending: Vec<Pending>,
         root_reply: RootReply,
@@ -1495,6 +1537,8 @@ wire_object!(
         requested_mode: String,
         effective_mode: String,
         effective_permission: u8,
+        permission_tier: PermissionTier,
+        permission_rules: PermissionRuleSummary,
         #[serde(
             default,
             deserialize_with = "present",
@@ -1595,6 +1639,14 @@ fn valid_timestamp(text: &str) -> Option<OffsetDateTime> {
     OffsetDateTime::parse(text, &Rfc3339).ok()
 }
 
+fn valid_session_timestamps(archived_at: Option<&str>, pinned_at: Option<&str>) -> bool {
+    match (archived_at, pinned_at) {
+        (None, None) => true,
+        (Some(at), None) | (None, Some(at)) => valid_timestamp(at).is_some(),
+        (Some(_), Some(_)) => false,
+    }
+}
+
 impl ListRootsResult {
     pub(super) fn validate(&self) -> BridgeResult<()> {
         let count = self.roots.len();
@@ -1643,7 +1695,15 @@ impl ListWorkspacesResult {
             if entry.workspace_key.as_str() <= last
                 || entry.workspace.is_empty()
                 || valid_timestamp(&entry.updated_at).is_none()
-                || entry.tree_count < 1
+                || !entry.valid_project()
+                || entry.tree_count < 0
+                || entry.tree_count == 0 && entry.worktree_state != Some(WorktreeState::Active)
+                || match &entry.worktree_id {
+                    Some(id) => !root_worktree::root_path(&entry.workspace, id)
+                        || entry.project_id.as_ref() == Some(&entry.workspace_key),
+                    None => entry.project_root.as_ref().is_some_and(|root| *root != entry.workspace)
+                        || entry.project_id.as_ref().is_some_and(|id| *id != entry.workspace_key),
+                }
             {
                 return Err(BridgeError::protocol("invalid list_workspaces entry"));
             }
@@ -1675,8 +1735,10 @@ impl ListSessionsResult {
             if entry.tree_id.as_str() <= last
                 || valid_timestamp(&entry.updated_at).is_none()
                 || entry.head_seq == Sequence::ZERO
+                || !entry.valid_project()
                 || !valid_session_title(&entry.title)
                 || entry.agent.is_some() != entry.state.is_some()
+                || !valid_session_timestamps(entry.archived_at.as_deref(), entry.pinned_at.as_deref())
             {
                 return Err(BridgeError::protocol("invalid list_sessions entry"));
             }
@@ -1693,6 +1755,10 @@ impl ListSessionsResult {
     pub(super) fn matches(&self, params: &ListSessionsParams) -> bool {
         // A partial scan can have healthy trees only in other workspaces.
         self.sessions.len() <= params.limit.unwrap_or(WORKSPACE_INDEX_LIMIT)
+            && self
+                .sessions
+                .iter()
+                .all(|row| row.archived_at.is_some() == params.archived.unwrap_or(false))
             && self
                 .sessions
                 .first()
@@ -1737,6 +1803,8 @@ impl RootView {
     pub(super) fn validate(&self) -> BridgeResult<()> {
         if self.start_seq == Sequence::ZERO
             || self.head_seq < self.start_seq
+            || !valid_session_timestamps(self.archived_at.as_deref(), self.pinned_at.as_deref())
+            || self.archived_at.is_some() && self.state == RunState::Running
             || self.root_reply.text.len() > 8192
             || self.tree_state.len() > 256
             || self.state != RunState::Running && !self.pending.is_empty()
@@ -1798,11 +1866,16 @@ impl HandoffSelection {
         model_valid
             && selection_value(&self.driver)
             && matches!(self.requested_mode.as_str(), "agent" | "plan")
-            && matches!(self.effective_mode.as_str(), "agent" | "plan")
+            && self.effective_mode == self.permission_tier.mode()
+            && self.permission_rules.valid()
             && self.effective_permission & !0b1111 == 0
-            && (self.effective_mode == "plan" || (self.requested_mode != "plan" && self.role != "explore"))
+            && (self.effective_mode == "plan"
+                || (self.requested_mode != "plan" && self.role != "explore"))
             && (self.effective_mode != "plan" || self.effective_permission & 0b0111 == 0)
-            && self.backend_ref.as_ref().is_none_or(|r| !r.trim().is_empty())
+            && self
+                .backend_ref
+                .as_ref()
+                .is_none_or(|r| !r.trim().is_empty())
     }
 
     fn valid_handoff_to(&self, target: &Self) -> bool {
@@ -1810,6 +1883,7 @@ impl HandoffSelection {
             && shared_context::handoff_driver(&target.driver)
             && self.validate_root_binding().is_ok()
             && target.valid_selection()
+            && target.permission_rules == self.permission_rules
             && self.role == target.role
     }
 

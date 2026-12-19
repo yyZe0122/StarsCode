@@ -12,7 +12,7 @@ use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::{AsRawHandle, OwnedHandle};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, ChildStderr, Command, ExitStatus, Stdio};
 use std::ptr::null_mut;
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
@@ -29,6 +29,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     GetFileType, OPEN_EXISTING, READ_CONTROL, SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT,
     SYNCHRONIZE,
 };
+use windows_sys::Win32::System::Pipes::PeekNamedPipe;
 use windows_sys::Win32::System::Threading::{CREATE_NEW_PROCESS_GROUP, DETACHED_PROCESS};
 
 use crate::wire::types::{BridgeError, BridgeResult, lower_hex};
@@ -38,6 +39,15 @@ use pipe::Pipe;
 const PIPE_PREFIX: &str = r"\\.\pipe\starscode-core-v1-";
 const DIAL_BUDGET: Duration = Duration::from_secs(5);
 const STARTUP_BUDGET: Duration = Duration::from_secs(10);
+const PROBE_INTERVAL: Duration = Duration::from_millis(10);
+const STARTUP_STDERR_BYTES: usize = 1024;
+const STARTUP_STDERR_CHARS: usize = 512;
+
+enum Probe {
+    Connected(Pipe),
+    NotRunning,
+    Busy,
+}
 
 #[cfg(test)]
 #[derive(Clone)]
@@ -116,64 +126,78 @@ impl Endpoint {
         })
     }
 
+    fn probe(&self) -> BridgeResult<Probe> {
+        let handle = open_existing(
+            &self.name,
+            FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE,
+            0,
+            FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
+        );
+        match handle {
+            Ok(handle) => {
+                self.identity
+                    .verify_pipe(handle.as_raw_handle())
+                    .map_err(identity_error)?;
+                Ok(Probe::Connected(Pipe::new(handle)))
+            }
+            Err(err) => match err.raw_os_error().map(|code| code as u32) {
+                Some(ERROR_FILE_NOT_FOUND) => Ok(Probe::NotRunning),
+                Some(ERROR_PIPE_BUSY) => Ok(Probe::Busy),
+                Some(ERROR_ACCESS_DENIED | ERROR_PRIVILEGE_NOT_HELD) => Err(identity_error(err)),
+                _ => Err(BridgeError::transport(err)),
+            },
+        }
+    }
+
     pub(crate) async fn dial(&self) -> BridgeResult<Pipe> {
-        self.dial_until(Instant::now() + DIAL_BUDGET).await
+        self.wait_for_pipe(Instant::now() + DIAL_BUDGET, || {
+            BridgeError::local("transport_error", "pipe connection timed out")
+        })
+        .await
     }
 
     async fn dial_until(&self, deadline: Instant) -> BridgeResult<Pipe> {
-        loop {
-            if Instant::now() >= deadline {
-                return Err(BridgeError::local(
-                    "transport_error",
-                    "pipe connection timed out",
-                ));
-            }
-            let handle = open_existing(
-                &self.name,
-                FILE_READ_DATA
-                    | FILE_WRITE_DATA
-                    | FILE_READ_ATTRIBUTES
-                    | READ_CONTROL
-                    | SYNCHRONIZE,
-                0,
-                FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
-            );
-            match handle {
-                Ok(handle) => {
-                    self.identity
-                        .verify_pipe(handle.as_raw_handle())
-                        .map_err(identity_error)?;
-                    return Ok(Pipe::new(handle));
+        self.wait_for_pipe(deadline, startup_timeout).await
+    }
+
+    async fn wait_for_pipe(
+        &self,
+        deadline: Instant,
+        timeout: fn() -> BridgeError,
+    ) -> BridgeResult<Pipe> {
+        while Instant::now() < deadline {
+            match self.probe()? {
+                Probe::Connected(pipe) => return Ok(pipe),
+                Probe::NotRunning => {
+                    return Err(BridgeError::local("not_running", "Core pipe is absent"));
                 }
-                Err(err) => match err.raw_os_error().map(|code| code as u32) {
-                    Some(ERROR_FILE_NOT_FOUND) => {
-                        return Err(BridgeError::local("not_running", "Core pipe is absent"));
-                    }
-                    Some(ERROR_PIPE_BUSY) => {
-                        sleep_until(deadline.min(Instant::now() + Duration::from_millis(10))).await;
-                    }
-                    Some(ERROR_ACCESS_DENIED | ERROR_PRIVILEGE_NOT_HELD) => {
-                        return Err(identity_error(err));
-                    }
-                    _ => return Err(BridgeError::transport(err)),
-                },
+                Probe::Busy => sleep_until(deadline.min(Instant::now() + PROBE_INTERVAL)).await,
             }
         }
+        Err(timeout())
     }
 
     pub(crate) async fn dial_or_launch(
         self: &std::sync::Arc<Self>,
         executable: &Path,
     ) -> BridgeResult<Pipe> {
-        match self.dial().await {
-            Err(err) if err.code == "not_running" => {}
-            other => return other,
-        }
-
-        let (deadline, mut done) = {
+        // Join an in-flight launch before its first, pre-initialization pipe can
+        // be mistaken for a running Core by a second caller.
+        let pending = startups()
+            .lock()
+            .unwrap()
+            .get(&self.key)
+            .map(Startup::subscribe);
+        let (deadline, mut done) = if let Some(pending) = pending {
+            pending
+        } else {
+            match self.dial().await {
+                Err(err) if err.code == "not_running" => {}
+                other => return other,
+            }
             let mut attempts = startups().lock().unwrap();
             if let Some(attempt) = attempts.get(&self.key) {
-                (attempt.deadline, attempt.done.subscribe())
+                attempt.subscribe()
             } else {
                 let deadline = Instant::now() + STARTUP_BUDGET;
                 let (done, receiver) = watch::channel(None);
@@ -199,9 +223,11 @@ impl Endpoint {
                 (deadline, receiver)
             }
         };
-        let result = timeout_at(deadline, done.wait_for(Option::is_some))
+        // The shared task owns the deadline, including the final child status
+        // check. A competing receiver timeout could discard its exit details.
+        let result = done
+            .wait_for(Option::is_some)
             .await
-            .map_err(|_| startup_timeout())?
             .expect("startup result is published before dropping its sender")
             .clone()
             .expect("startup finished");
@@ -241,22 +267,48 @@ impl Endpoint {
             Err(err) if err.code == "not_running" => {}
             Err(err) => return Err(err),
         }
-        if let Err(err) = launch(executable, &self.directory, verified?) {
-            return match self.dial_until(deadline).await {
-                Ok(_) => Ok(()),
-                Err(probe) if probe.code == "not_running" => Err(err),
-                Err(probe) => Err(probe),
-            };
-        }
-        let mut delay = Duration::from_millis(10);
-        loop {
-            match self.dial_until(deadline).await {
-                Ok(_) => return Ok(()),
-                Err(err) if err.code == "not_running" => {}
-                Err(err) => return Err(err),
+        let mut child = match launch(executable, &self.directory, verified?) {
+            Ok(child) => child,
+            Err(err) => {
+                return match self.dial_until(deadline).await {
+                    Ok(_) => Ok(()),
+                    Err(probe) if probe.code == "not_running" => Err(err),
+                    Err(probe) => Err(probe),
+                };
             }
-            sleep_until(deadline.min(Instant::now() + delay)).await;
-            delay = (delay * 2).min(Duration::from_millis(100));
+        };
+        self.wait_for_startup(&mut child, deadline).await
+    }
+
+    async fn wait_for_startup(&self, child: &mut Child, deadline: Instant) -> BridgeResult<()> {
+        let mut first_connected = false;
+        loop {
+            // Probe after polling exit so another Core can win the election.
+            let exited = child
+                .try_wait()
+                .map_err(|err| BridgeError::local("startup_failed", err.to_string()))?;
+            if Instant::now() >= deadline {
+                return Err(match exited {
+                    Some(status) => startup_exit_error(status, child.stderr.take()),
+                    None => startup_timeout(),
+                });
+            }
+            match self.probe()? {
+                Probe::Connected(_) if first_connected || exited.is_some() => return Ok(()),
+                Probe::Connected(_) => {
+                    // Listen precedes SQLite recovery. Close the first probe and
+                    // wait for the successor that only Accept can create.
+                    first_connected = true;
+                    continue;
+                }
+                Probe::NotRunning => {
+                    if let Some(status) = exited {
+                        return Err(startup_exit_error(status, child.stderr.take()));
+                    }
+                }
+                Probe::Busy => {}
+            }
+            sleep_until(deadline.min(Instant::now() + PROBE_INTERVAL)).await;
         }
     }
 }
@@ -264,6 +316,12 @@ impl Endpoint {
 struct Startup {
     deadline: Instant,
     done: watch::Sender<Option<BridgeResult<()>>>,
+}
+
+impl Startup {
+    fn subscribe(&self) -> (Instant, watch::Receiver<Option<BridgeResult<()>>>) {
+        (self.deadline, self.done.subscribe())
+    }
 }
 
 fn startups() -> &'static Mutex<HashMap<String, Startup>> {
@@ -276,6 +334,65 @@ fn startup_timeout() -> BridgeError {
         "startup_failed",
         "Core did not become reachable within 10 seconds",
     )
+}
+
+fn startup_exit_error(status: ExitStatus, stderr: Option<ChildStderr>) -> BridgeError {
+    let mut bytes = [0; STARTUP_STDERR_BYTES];
+    let mut len = 0;
+    if let Some(mut pipe) = stderr {
+        // We own the only reader. A descendant can retain a writer, so never
+        // wait for EOF or read beyond what Windows says is already buffered.
+        while len < bytes.len() {
+            let mut available = 0;
+            let ok = unsafe {
+                PeekNamedPipe(
+                    pipe.as_raw_handle(),
+                    null_mut(),
+                    0,
+                    null_mut(),
+                    &mut available,
+                    null_mut(),
+                )
+            };
+            if ok == 0 || available == 0 {
+                break;
+            }
+            let end = bytes.len().min(len + available as usize);
+            match pipe.read(&mut bytes[len..end]) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => len += n,
+            }
+        }
+    }
+    let summary = sanitize_startup_stderr(&bytes[..len]);
+    let detail = if summary.is_empty() {
+        format!("Core exited during startup ({status})")
+    } else {
+        format!("Core exited during startup ({status}): {summary}")
+    };
+    BridgeError::local("startup_failed", detail)
+}
+
+fn sanitize_startup_stderr(bytes: &[u8]) -> String {
+    let mut bytes = &bytes[..bytes.len().min(STARTUP_STDERR_BYTES)];
+    if bytes.len() == STARTUP_STDERR_BYTES
+        && let Err(err) = std::str::from_utf8(bytes)
+        && err.error_len().is_none()
+    {
+        bytes = &bytes[..err.valid_up_to()];
+    }
+    let text = String::from_utf8_lossy(bytes);
+    let mut out = text
+        .split(|ch: char| ch.is_control() || ch.is_whitespace())
+        .filter(|word| !word.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    if let Some((end, _)) = out.char_indices().nth(STARTUP_STDERR_CHARS) {
+        out.truncate(end);
+        out.pop();
+        out.push('…');
+    }
+    out
 }
 
 fn check_active_config(directory: &Path) -> BridgeResult<()> {
@@ -364,19 +481,18 @@ fn verify_paired_core(executable: &Path, directory: &Path, expected: &str) -> io
     Ok(file)
 }
 
-fn launch(executable: &Path, directory: &Path, _verified: File) -> BridgeResult<()> {
+fn launch(executable: &Path, directory: &Path, _verified: File) -> BridgeResult<Child> {
     Command::new(executable)
         .args(["core", "serve", "--config-dir"])
         .arg(directory)
         .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()
         .map_err(|err| {
             BridgeError::local("startup_failed", format!("{}: {err}", executable.display()))
-        })?;
-    Ok(())
+        })
 }
 
 fn identity_error(err: io::Error) -> BridgeError {

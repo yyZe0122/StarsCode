@@ -13,7 +13,6 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::mpsc;
 use windows_sys::Win32::Storage::FileSystem::SYNCHRONIZE;
 use windows_sys::Win32::System::Threading::{
     CREATE_NO_WINDOW, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
@@ -121,7 +120,7 @@ async fn read_http(provider: &TcpListener) -> (TcpStream, Value) {
     .await
 }
 
-async fn provide_pending_question(mut socket: TcpStream) {
+async fn provide_pending_question(mut socket: TcpStream) -> String {
     within(async {
         socket
             .write_all(
@@ -129,8 +128,10 @@ async fn provide_pending_question(mut socket: TcpStream) {
             )
             .await
             .unwrap();
+        let mut reply = String::new();
         for seq in 0..80 {
             let text = format!("中文{seq} {}", "x".repeat(18 * 1024));
+            reply.push_str(&text);
             let delta = json!({"choices":[{"index":0,"delta":{"content":text}}]});
             socket
                 .write_all(format!("data: {delta}\n\n").as_bytes())
@@ -146,8 +147,9 @@ async fn provide_pending_question(mut socket: TcpStream) {
             .write_all(format!("data: {call}\n\ndata: [DONE]\n\n").as_bytes())
             .await
             .unwrap();
+        reply
     })
-    .await;
+    .await
 }
 
 async fn eventually_view(
@@ -227,7 +229,7 @@ async fn verify_go_framing(
     head: Sequence,
 ) {
     let mut pipe = endpoint.dial().await.unwrap();
-    send(&mut pipe, json!({"kind":"hello","major":1,"minor":7,"capabilities":["root_view","root_history","tree"]})).await;
+    send(&mut pipe, json!({"kind":"hello","major":2,"minor":0,"capabilities":["core"]})).await;
     let ack = read_json(&mut pipe).await;
     assert_eq!(ack["instance_id"], instance.as_str());
 
@@ -281,6 +283,103 @@ async fn verify_go_framing(
     assert!(wire::read_ready(&mut history.as_slice()).await.is_err());
 }
 
+async fn verify_go_templates(bridge: &Bridge, instance: &CoreId) {
+    const NAME: &str = "模板 <x> & \u{2028}\u{2029}";
+    let save_role = async |kind: &str| {
+        let target = json!({"scope":"global","profile_id":kind});
+        let mut save = target.clone();
+        save["expected_revision"] = json!("absent");
+        save["profile"] = json!({
+            "schema_version":1,"profile_id":kind,"display_name":NAME,"state":"active",
+            "kind":kind,"role":"general","initial_prompt":"一\r\n二\r\r\n三 <&>",
+            "binding":{"slot":"default"},"mode":"agent","worktree":"inherit",
+            "permission_ceiling":["task","file_write"],"input_modalities":["text","image"]
+        });
+        let params = serde_json::from_str(&save.to_string()).unwrap();
+        assert_eq!(serde_json::to_value(&params).unwrap(), save);
+        let ticket = bridge.reserve_profile_write("profile_save", instance).unwrap();
+        let receipt = bridge.profile_save(ticket, params).await.unwrap();
+        let detail = bridge.profile_get(serde_json::from_value(target).unwrap()).await.unwrap();
+        assert_eq!(detail.revision.as_str(), receipt.revision.as_str());
+        let role = json!(detail.profile);
+        assert_eq!(role["display_name"], NAME);
+        assert_eq!(role["initial_prompt"], "一\n二\n三 <&>");
+        assert_eq!(role["permission_ceiling"], json!(["file_write","task"]));
+        assert_eq!(role["input_modalities"], json!(["image","text"]));
+        assert_eq!(role["output_modalities"], json!(["text"]));
+        json!({"scope":receipt.scope,"profile_id":receipt.profile_id,"revision":receipt.revision})
+    };
+    let star = save_role("star").await;
+    let planet = save_role("planet").await;
+    let target = json!({"scope":"global","workflow_id":"flow"});
+    let mut save = target.clone();
+    save["expected_revision"] = json!("absent");
+    save["workflow"] = json!({
+        "schema_version":1,"workflow_id":"flow","display_name":NAME,"state":"active",
+        "nodes":[
+            {"node_id":"z","kind":"planet","profile_ref":planet},
+            {"node_id":"star","kind":"star","profile_ref":star},
+            {"node_id":"a","kind":"planet","profile_ref":planet,"outputs":[
+                {"port_id":"z","type_id":"doc","modality":"text"},
+                {"port_id":"a","type_id":"doc","modality":"text"}
+            ]}
+        ],
+        "edges":[
+            {"edge_id":"z","kind":"delegate","from":"star","to":"z"},
+            {"edge_id":"a","kind":"delegate","from":"star","to":"a"}
+        ],
+        "terminal_ids":["z","a"],
+        "limits":{"default_node_retries":2,"max_reworks_per_edge":0,"max_total_attempts":16}
+    });
+    let params = serde_json::from_str(&save.to_string()).unwrap();
+    assert_eq!(serde_json::to_value(&params).unwrap(), save);
+    let ticket = bridge.reserve_workflow_write("workflow_save", instance).unwrap();
+    let receipt = bridge.workflow_save(ticket, params).await.unwrap();
+    let detail = bridge.workflow_get(serde_json::from_value(target).unwrap()).await.unwrap();
+    assert_eq!(detail.revision.as_str(), receipt.revision.as_str());
+    let graph = json!(detail.workflow);
+    assert_eq!(graph["display_name"], NAME);
+    assert_eq!(graph["nodes"][0]["node_id"], "a");
+    assert_eq!(graph["nodes"][0]["profile_ref"], planet);
+    assert_eq!(graph["nodes"][0]["required"], true);
+    assert_eq!(graph["nodes"][0]["max_retries"], 2);
+    assert_eq!(graph["nodes"][0]["outputs"][0]["port_id"], "a");
+    assert_eq!(graph["edges"][0]["edge_id"], "a");
+    assert_eq!(graph["terminal_ids"], json!(["a","z"]));
+}
+
+async fn verify_go_turns(bridge: &Bridge, workspace: &Fixture, view: &RootView, expected: &str) {
+    let page = bridge.root_turns(crate::RootTurnsParams {
+        workspace: workspace.workspace(), tree_id: view.tree_id.clone(), head_seq: view.head_seq,
+        run_id: Some(view.run_id.clone()), before_start_seq: None, limit: None,
+        include_input: true, include_media: false,
+    }).await.unwrap();
+    let turn = &page.turns[0];
+    assert!(turn.body_pending);
+    assert_eq!(turn.input.as_ref().unwrap().text.as_deref(), Some("中文问题"));
+    let mut params = crate::RootTurnItemsParams {
+        workspace: workspace.workspace(), tree_id: view.tree_id.clone(), head_seq: view.head_seq,
+        run_id: view.run_id.clone(), section: crate::TurnSection::Body,
+        item_index: Sequence::ZERO, offset: Sequence::ZERO, include_input: false,
+    };
+    let mut body = String::new();
+    loop {
+        let part = bridge.root_turn_items(params.clone()).await.unwrap();
+        assert_eq!(part.start_seq, turn.start_seq);
+        for item in part.items {
+            body.push_str(item.text.as_deref().unwrap());
+        }
+        if part.eof {
+            break;
+        }
+        let next = part.next.unwrap();
+        assert!((next.item_index, next.offset) > (params.item_index, params.offset));
+        params.item_index = next.item_index;
+        params.offset = next.offset;
+    }
+    assert!(body == expected);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn real_go_core_cold_election_framing_snapshot_history_and_write_receipts() {
     let build = tempfile::tempdir().unwrap();
@@ -296,7 +395,10 @@ async fn real_go_core_cold_election_framing_snapshot_history_and_write_receipts(
         "model":"test/model","provider":{"test":{"protocol":"openai-chat","options":{
             "baseURL":format!("http://{}/v1", provider.local_addr().unwrap()),"apiKey":"offline-fixture"
         },"models":{"model":{"contextWindow":2000000}}}},
-        "mcp":{"enabled":false},
+        "mcp":{"enabled":false,"servers":{"offline":{
+            "type":"stdio","command":"missing-fixture","args":["argument-sentinel"],
+            "env":{"TOKEN":"{env:MCP_FIXTURE_TOKEN}"},"deny_tools":["private_*"]
+        }}},
         "chat":{"skills":{"enabled":false},"web":{"enabled":false},"compaction":{"enabled":false},
             "task":{"enabled":false}}
     })).unwrap()).unwrap();
@@ -336,7 +438,26 @@ async fn real_go_core_cold_election_framing_snapshot_history_and_write_receipts(
     let ack = a_open.unwrap();
     assert_eq!(b_open.unwrap().instance_id, ack.instance_id);
     assert_eq!(config.ep.dial().await.unwrap().fixture_server_pid(), pid);
-    assert!(ack.supports(Capability::RootHistory));
+    assert!(ack.supports(Capability::Core));
+    assert!(ack.allows("root_worktree_create"));
+    // The fixture workspace is an ordinary directory. Both read and write
+    // rejections must stay on their private routes and keep paths out of errors.
+    let branch_error = a
+        .root_worktree_branches(&ack.instance_id, crate::RootWorktreeBranchesParams {
+            project_root: workspace.workspace(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(branch_error.code, "not_git_root");
+    assert!(branch_error.detail.is_none());
+    let cleanup_error = a
+        .root_worktree_clean(&ack.instance_id, crate::RootWorktreeCleanParams {
+            worktree_id: TREE.parse().unwrap(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(cleanup_error.code, "storage_error");
+    assert!(cleanup_error.detail.is_none());
     let go_client = within(competing_client).await.unwrap();
     assert!(!go_client.status.success());
     let diagnostic = String::from_utf8_lossy(&go_client.stderr);
@@ -367,6 +488,7 @@ async fn real_go_core_cold_election_framing_snapshot_history_and_write_receipts(
             .success()
     );
 
+    within(verify_go_templates(&a, &ack.instance_id)).await;
     let (started, receipt) = drop_go_receipt(&config.ep, "start_turn", async |bridge| {
         let ticket = bridge.reserve_turn_start(&ack.instance_id)?;
         bridge.start_reserved_turn(ticket, workspace.start()).await
@@ -374,6 +496,18 @@ async fn real_go_core_cold_election_framing_snapshot_history_and_write_receipts(
     .await;
     let started = started.unwrap();
     assert_eq!(receipt["value"]["run_id"], started.run_id.as_str());
+    // Verify the original write from a different connection using only its key.
+    let stored = b
+        .get_command_receipt(crate::GetCommandReceiptParams {
+            origin_instance: ack.instance_id.clone(),
+            request_id: receipt["request_id"].as_str().unwrap().parse().unwrap(),
+            method: "start_turn".into(),
+        })
+        .await
+        .unwrap()
+        .command_receipt;
+    assert_eq!(stored.state, crate::CommandReceiptState::Done);
+    assert_eq!(serde_json::from_str::<Value>(&stored.reply.unwrap()).unwrap(), receipt);
     let target = RunParams {
         tree_id: started.tree_id.clone(),
         run_id: started.run_id.clone(),
@@ -391,11 +525,12 @@ async fn real_go_core_cold_election_framing_snapshot_history_and_write_receipts(
             .iter()
             .any(|msg| msg["content"] == "中文问题")
     );
-    provide_pending_question(socket).await;
+    let reply = provide_pending_question(socket).await;
     let waiting = eventually_view(&a, params.clone(), |view| !view.pending.is_empty()).await;
     assert_eq!(waiting.run_id, target.run_id);
     assert!(waiting.root_reply.text.starts_with("中文"));
     assert!(waiting.head_seq.get() > early.head_seq.get() + 64);
+    within(verify_go_turns(&a, &workspace, &waiting, &reply)).await;
 
     verify_go_framing(
         &config.ep,
@@ -426,7 +561,7 @@ async fn real_go_core_cold_election_framing_snapshot_history_and_write_receipts(
             .is_some_and(|text| text.starts_with("中文"))
     }));
 
-    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (tx, mut rx) = SubscriptionFrame::channel();
     let subscription = b
         .subscribe_open(
             SubscribeParams {
@@ -498,6 +633,24 @@ async fn real_go_core_cold_election_framing_snapshot_history_and_write_receipts(
     assert_eq!(listed.roots.len(), 1);
     assert_eq!(listed.roots[0].root_id, target.tree_id);
 
+    // Check private frames on the real pipe. A stale edit cannot enable
+    // a saved process or expose its launch arguments.
+    let view = a.config_get(serde_json::from_str(r#"{"mcp":true}"#).unwrap()).await.unwrap();
+    assert!(!serde_json::to_string(&view).unwrap().contains("argument-sentinel"));
+    let settings = view.mcp.unwrap();
+    assert!(!settings.enabled && settings.servers["offline"].args_set);
+    let edit = json!({"expected_revision":"0".repeat(64),"ops":[
+        {"op":"set_mcp","fields":{"enabled":true}}
+    ]});
+    let ticket = a.reserve_config_write("config_apply", &ack.instance_id).unwrap();
+    let error = a.config_apply(ticket, serde_json::from_str(&edit.to_string()).unwrap()).await.unwrap_err();
+    assert_eq!(error.code, "config_conflict");
+    let target = json!({"server_id":"offline","workspace":workspace.workspace(),
+        "expected_revision":view.saved_revision});
+    let report = b.mcp_probe(&ack.instance_id, serde_json::from_str(&target.to_string()).unwrap()).await.unwrap();
+    assert_eq!(report.status, "disabled");
+    assert!(report.tools.is_empty());
+
     recover_real_approval(&executable, &pair).await;
 }
 
@@ -554,6 +707,10 @@ async fn recover_real_approval(executable: &Path, pair: &FixtureCorePair) {
         .start_reserved_turn(
             ticket,
             StartTurnParams {
+                system_prompt: None,
+                subagent_model: None,
+                skip_history_media: None,
+                permission_tier: None,
                 prompt_language: None,
                 workspace: workspace.clone(),
                 input: "Approve one offline fixture command".into(),

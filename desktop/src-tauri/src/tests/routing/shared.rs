@@ -1,13 +1,7 @@
 use super::*;
 use crate::{ReadSharedContextParams, UpdateSharedContextParams};
 
-const CAPS: &[&str] = &[
-    "turn_selection",
-    "turn_handoff",
-    "root_history",
-    "task_history",
-    "shared_context",
-];
+const CAPS: &[&str] = &[];
 
 fn preview_query(fixture: &Fixture) -> PrepareHandoffParams {
     serde_json::from_value(json!({
@@ -178,8 +172,9 @@ async fn context_read_rejects_wrong_head_and_never_displays_peer_errors() {
 }
 
 #[tokio::test]
-async fn changed_recall_grant_forbids_replaying_a_text_start_in_either_direction() {
-    for (before, after) in [(CAPS, &CAPS[..4]), (&CAPS[..4], CAPS)] {
+async fn changed_profile_grant_forbids_replaying_a_text_start_in_either_direction() {
+    let profiles = &["profiles"][..];
+    for (before, after) in [(profiles, CAPS), (CAPS, profiles)] {
         let fixture = Fixture::new();
         let bridge = fixture.bridge();
         let mut first = fixture.server(true);
@@ -192,12 +187,8 @@ async fn changed_recall_grant_forbids_replaying_a_text_start_in_either_direction
             req
         };
         let start = async {
-            if before == CAPS {
-                let ticket = bridge.reserve_turn_start(&FIRST.parse().unwrap()).unwrap();
-                bridge.start_reserved_turn(ticket, fixture.start()).await
-            } else {
-                bridge.start_turn(fixture.start()).await
-            }
+            let ticket = bridge.reserve_turn_start(&FIRST.parse().unwrap()).unwrap();
+            bridge.start_reserved_turn(ticket, fixture.start()).await
         };
         let (reply, req) = tokio::join!(within(start), peer);
         let err = reply.unwrap_err();

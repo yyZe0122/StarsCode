@@ -159,6 +159,10 @@ impl Fixture {
 
     fn start(&self) -> StartTurnParams {
         StartTurnParams {
+            system_prompt: None,
+            subagent_model: None,
+            skip_history_media: None,
+            permission_tier: None,
             prompt_language: None,
             workspace: self.workspace(),
             input: "中文问题".into(),
@@ -187,71 +191,12 @@ async fn handshake(server: &mut NamedPipeServer, instance_id: &str, optional: &[
     within(server.connect()).await.unwrap();
     let hello = read_json(server).await;
     assert_eq!(hello["kind"], "hello");
-    assert_eq!(hello["minor"], 7);
-    assert_eq!(
-        hello["capabilities"],
-        json!([
-            "agent_profiles_manage",
-            "agent_profiles_read",
-            "agent_profiles_use",
-            "config_catalog",
-            "config_manage",
-            "human_interactions",
-            "latest_root",
-            "list_roots",
-            "list_workflow_runs",
-            "media_attachments",
-            "media_export",
-            "media_image_chunked",
-            "media_output",
-            "media_read",
-            "media_video_input",
-            "model_metadata_refresh",
-            "model_rules",
-            "official_cli_check",
-            "official_account_read",
-            "official_quota_read",
-            "official_cli_update_preview",
-            "official_cli_update_apply",
-            "acp_local_command",
-            "acp_inspect",
-            "official_local_auth",
-            "official_models_discover",
-            "model_fallback_notice",
-            "official_setup_check",
-            "preset_models_discover",
-            "profile_model_candidates",
-            "profile_usage",
-            "model_usage",
-            "provider_models_discover",
-            "provider_probe",
-            "root_history",
-            "root_view",
-            "session_agent_status",
-            "session_manage",
-            "shared_context",
-            "task_cancel",
-            "task_history",
-            "tree",
-            "turn_effort",
-            "turn_handoff",
-            "turn_selection",
-            "turn_steering",
-            "workflow_model_selection",
-            "workflows_control",
-            "workflows_manage",
-            "workflows_read",
-            "workflows_run",
-            "workflows_use",
-            "workflows_view",
-            "workspace_diff",
-            "workspace_git_summary",
-            "workspace_index"
-        ])
-    );
-    let mut caps = vec!["root_view", "tree"];
+    assert_eq!(hello["major"], 2);
+    assert_eq!(hello["minor"], 0);
+    assert_eq!(hello["capabilities"],json!(["core","media","workflows","profiles","inspection"]));
+    let mut caps = vec!["core"];
     caps.extend(optional);
-    send(server, json!({"kind":"hello_ack","major":1,"minor":7,"capabilities":caps,"instance_id":instance_id})).await;
+    send(server, json!({"kind":"hello_ack","major":2,"minor":0,"mode":"persistent","capabilities":caps,"instance_id":instance_id})).await;
     hello
 }
 
@@ -263,6 +208,7 @@ fn root_view_value(head: u64) -> Value {
     json!({"root_view": {
         "tree_id":TREE,"run_id":RUN,"start_seq":"1","head_seq":head.to_string(),"state":"running",
         "selection":{"driver":"native","provider":"test","model":"test/chat","role":"general",
+            "permission_tier":"work","permission_rules":{"sha256":"a".repeat(64),"restricted":false},
             "requested_mode":"agent","effective_mode":"agent","effective_permission":15,"backend_ref":"fixture"},
         "tree_state":[{"task_id":TREE,"parent_task_id":"","state":"running"}],"pending":[],
         "root_reply":{"text":"中文","truncated":false}
@@ -276,4 +222,96 @@ fn stream_event(id: &Value, seq: u64) -> Value {
 
 fn listed() -> Value {
     json!({"roots":[],"truncated":false,"partial":false})
+}
+
+#[tokio::test]
+async fn session_writes_preserve_reserved_ids_parameters_and_receipts() {
+    let fixture = Fixture::new();
+    let bridge = fixture.bridge();
+    let mut server = fixture.server(true);
+    let caps = [];
+    let (ack, _) = tokio::join!(within(bridge.connect()), handshake(&mut server, FIRST, &caps));
+    let instance = ack.unwrap().instance_id;
+    for (method, fields, error) in [
+        ("set_root_archived", json!({"archived":true}), None),
+        ("set_root_archived", json!({"archived":false}), None),
+        ("set_root_pinned", json!({"pinned":true}), Some("session_archived")),
+        ("set_root_pinned", json!({"pinned":false}), None),
+        ("resolve_root_run", json!({"state":"failed","confirmed":true}), None),
+        ("resolve_root_run", json!({"state":"cancelled","confirmed":true}), None),
+        ("delete_root", json!({}), Some("not_archived")),
+        (
+            "cancel_task",
+            json!({"run_id":RUN,"task_id":SECOND,"admission_seq":"2"}),
+            Some("session_archived"),
+        ),
+    ] {
+        let mut params = json!({"workspace":fixture.workspace(),"tree_id":TREE});
+        let ticket = if method == "cancel_task" {
+            bridge.reserve_task_cancel(method, &instance).unwrap()
+        } else {
+            params["base_head_seq"] = json!("9007199254740993");
+            bridge.reserve_session_write(method, &instance).unwrap()
+        };
+        params.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
+        let call = async {
+            let p = params.clone();
+            let id = ticket.clone();
+            match method {
+                "set_root_archived" => {
+                    bridge.set_root_archived(id, serde_json::from_value(p).unwrap()).await
+                }
+                "set_root_pinned" => {
+                    bridge.set_root_pinned(id, serde_json::from_value(p).unwrap()).await
+                }
+                "resolve_root_run" => {
+                    bridge.resolve_root_run(id, serde_json::from_value(p).unwrap()).await
+                }
+                "delete_root" => bridge.delete_root(id, serde_json::from_value(p).unwrap()).await,
+                "cancel_task" => bridge.cancel_task(id, serde_json::from_value(p).unwrap()).await,
+                _ => unreachable!(),
+            }
+        };
+        let peer = async {
+            let request = read_bytes(&mut server).await;
+            assert!(matches!(wire::decode(&request[4..]), Ok(wire::Frame::Request)));
+            let req = body(&request);
+            assert_eq!(req["method"], method);
+            assert_eq!(req["request_id"], ticket.as_str());
+            assert_eq!(req["params"], params);
+            let reply = match error {
+                Some(code) => json!({"kind":"error","request_id":ticket,"code":code}),
+                None => result(&req["request_id"], json!({})),
+            };
+            send(&mut server, reply).await;
+        };
+        let (reply, ()) = tokio::join!(within(call), peer);
+        if let Some(code) = error {
+            let err = reply.unwrap_err();
+            assert_eq!(err.code, code);
+            assert_eq!(err.request_id.as_ref(), Some(&ticket));
+            assert!(err.detail.is_none());
+        } else {
+            reply.unwrap();
+        }
+    }
+}
+
+#[test]
+fn archived_root_view_must_be_idle_and_unpinned() {
+    let mut view = root_view_value(3);
+    let valid = |value: &Value| {
+        let frame = wire::encode(&result(&json!("view"), value.clone())).unwrap();
+        matches!(wire::decode(&frame[4..]), Ok(wire::Frame::Result(..)))
+    };
+    let at = json!("2026-01-02T03:04:05.123456789Z");
+    view["root_view"]["archived_at"] = at.clone();
+    assert!(!valid(&view));
+    view["root_view"]["state"] = json!("completed");
+    view["root_view"]["tree_state"][0]["state"] = json!("completed");
+    assert!(valid(&view));
+    view["root_view"]["pinned_at"] = at;
+    assert!(!valid(&view));
+    view["root_view"].as_object_mut().unwrap().remove("archived_at");
+    assert!(valid(&view));
 }

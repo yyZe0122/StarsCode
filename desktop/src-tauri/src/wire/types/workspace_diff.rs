@@ -6,7 +6,7 @@ use super::{
     BridgeError, BridgeResult, deserialize_object, is_workspace_key, present, profiles::profile_object,
 };
 
-const MAX_ENTRIES: usize = 256;
+pub(super) const MAX_ENTRIES: usize = 512;
 const MAX_PATH_BYTES: usize = 64 << 10;
 const MAX_TEXT_BYTES: usize = 64 << 10;
 

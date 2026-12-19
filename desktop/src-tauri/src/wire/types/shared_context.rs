@@ -10,17 +10,9 @@ use super::{
     profiles::profile_object, workspace_diff::valid_path,
 };
 
-pub(crate) const SHARED_CAPABILITIES: &[Capability] = &[
-    Capability::SharedContext,
-    Capability::TurnSelection,
-    Capability::TurnHandoff,
-    Capability::RootHistory,
-    Capability::TaskHistory,
-];
-
 impl Negotiated {
     pub fn supports_shared_context(&self) -> bool {
-        self.major == 1 && self.minor >= 7 && SHARED_CAPABILITIES.iter().all(|c| self.supports(*c))
+        self.supports(Capability::Core)
     }
 }
 
@@ -80,6 +72,12 @@ profile_object!(SharedContextTarget {
 
 profile_object!(ReadSharedContextParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    system_prompt: Option<String>,
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    subagent_model: Option<String>,
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    skip_history_media: Option<bool>,
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     prompt_language: Option<super::PromptLanguage>,
     workspace: String,
     tree_id: CoreId,
@@ -98,6 +96,7 @@ profile_object!(ReadSharedContextParams {
 
 impl ReadSharedContextParams {
     pub(crate) fn validate(&self) -> BridgeResult<()> {
+        super::validate_turn_overrides(self.system_prompt.as_deref(), self.subagent_model.as_deref())?;
         if self.workspace.trim().is_empty()
             || self.head_seq == Sequence::ZERO
             || self
@@ -232,7 +231,7 @@ profile_object!(HandoffContext {
 
 impl HandoffContext {
     fn valid(&self, head: Sequence) -> bool {
-        (1..=crate::wire::MAX_PAYLOAD).contains(&self.input_bytes)
+        (1..=crate::wire::generated::MAX_INPUT_BYTES).contains(&self.input_bytes)
             && is_lower_hex(&self.input_sha256, 64)
             && valid_refs(
                 head,
@@ -376,6 +375,7 @@ impl PrepareHandoffParams {
         let target = &v.target;
         target.driver == self.driver
             && target.model == self.model
+            && target.permission_tier <= self.permission_tier.unwrap_or(super::PermissionTier::Full)
             && target.role == v.source.selection.role
             && self
                 .mode

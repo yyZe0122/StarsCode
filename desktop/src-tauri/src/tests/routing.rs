@@ -6,11 +6,10 @@ use crate::{
     QuestionParams, RootHistoryParams, Sequence, SubscribeParams, SubscriptionFrame,
     SubscriptionMode,
 };
-use tokio::sync::mpsc;
 
 async fn connected(bridge: &Bridge, server: &mut NamedPipeServer, caps: &[&str]) {
     let (client, _) = tokio::join!(within(bridge.connect()), handshake(server, FIRST, caps));
-    assert_eq!(client.unwrap().minor, 7);
+    assert_eq!(client.unwrap().minor, 0);
 }
 
 async fn view(bridge: &Bridge, fixture: &Fixture, server: &mut NamedPipeServer, head: u64) {
@@ -45,16 +44,52 @@ async fn boundary(server: &mut NamedPipeServer, after: u64, mode: &str, head: u6
 }
 
 #[tokio::test]
+async fn profile_and_turn_errors_are_private_and_follow_the_sent_ids() {
+    let fixture = Fixture::new();
+    let bridge = fixture.bridge();
+    let mut server = fixture.server(true);
+    connected(&bridge, &mut server, &["profiles"]).await;
+    let profile = bridge.profile_get(serde_json::from_value(json!({
+        "scope":"global","profile_id":"demo"
+    })).unwrap());
+    let turns = bridge.root_turns(serde_json::from_value(json!({
+        "workspace":fixture.workspace(),"tree_id":TREE,"head_seq":"5"
+    })).unwrap());
+    let peer = async {
+        let a = read_json(&mut server).await;
+        let b = read_json(&mut server).await;
+        assert_ne!(a["request_id"], b["request_id"]);
+        send(&mut server, json!({"kind":"error","request_id":"retired","code":"not_found"})).await;
+        for req in [&b, &a] {
+            let code = match req["method"].as_str().unwrap() {
+                "profile_get" => "profile_unsafe",
+                "root_turns" => "invalid_cursor",
+                method => panic!("unexpected command {method}"),
+            };
+            send(&mut server, json!({"kind":"error","request_id":req["request_id"],
+                "code":code,"detail":"private path"})).await;
+        }
+        [a, b]
+    };
+    let (profile, turns, sent) = tokio::join!(within(profile), within(turns), peer);
+    for (method, code, error) in [
+        ("profile_get", "profile_unsafe", profile.unwrap_err()),
+        ("root_turns", "invalid_cursor", turns.unwrap_err()),
+    ] {
+        let req = sent.iter().find(|req| req["method"] == method).unwrap();
+        assert_eq!(json!(error.request_id), req["request_id"]);
+        assert_eq!(error.code, code);
+        assert!(error.detail.is_none());
+    }
+}
+
+#[tokio::test]
 async fn model_fallback_history_uses_the_connection_grant_without_new_request_fields() {
-    for granted in [false, true] {
+    {
         let fixture = Fixture::new();
         let bridge = fixture.bridge();
         let mut server = fixture.server(true);
-        let mut caps = vec!["root_history", "task_history"];
-        if granted {
-            caps.push("model_fallback_notice");
-        }
-        connected(&bridge, &mut server, &caps).await;
+        connected(&bridge, &mut server, &[]).await;
         for method in ["root_history", "task_history"] {
             let mut params = json!({"workspace":fixture.workspace(),"tree_id":TREE,"head_seq":"2"});
             let mut page = json!({
@@ -90,11 +125,7 @@ async fn model_fallback_history_uses_the_connection_grant_without_new_request_fi
                 .await;
             };
             let (response, ()) = tokio::join!(within(query), peer);
-            if granted {
-                assert_eq!(response.unwrap(), page);
-            } else {
-                assert_eq!(response.unwrap_err().code, "protocol_error");
-            }
+            assert_eq!(response.unwrap(), page);
         }
     }
 }
@@ -104,10 +135,10 @@ async fn concurrent_command_replies_stream_acknowledgment_and_unsubscribe_are_se
     let fixture = Fixture::new();
     let bridge = fixture.bridge();
     let mut server = fixture.server(true);
-    connected(&bridge, &mut server, &["list_roots", "root_history"]).await;
+    connected(&bridge, &mut server, &[]).await;
     let head = 9_007_199_254_740_992;
     view(&bridge, &fixture, &mut server, head).await;
-    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (tx, mut rx) = SubscriptionFrame::channel();
     let sub = bridge.subscribe_open(args(head), tx).unwrap();
     let id = boundary(&mut server, head, "replay", head + 2).await;
     assert_eq!(id, sub.as_str());
@@ -166,17 +197,20 @@ async fn concurrent_command_replies_stream_acknowledgment_and_unsubscribe_are_se
         assert!(
             bridge
                 .subscribe_applied(&sub, (seq - 1).try_into().unwrap())
-                .is_err()
+                .is_ok()
         );
         bridge
             .subscribe_applied(&sub, seq.try_into().unwrap())
             .unwrap();
+        assert_eq!(read_json(&mut server).await, json!({
+            "kind":"subscribe_applied", "subscription_id":id, "seq":seq.to_string()
+        }));
     }
     let peer = async {
         let req = read_json(&mut server).await;
         assert_eq!(
             req["method"], "unsubscribe",
-            "application acknowledgments emit no request"
+            "application acknowledgments do not occupy RPC slots"
         );
         assert_eq!(req["params"]["subscription_id"], id);
         send(&mut server, stream_event(&id, head + 3)).await;
@@ -202,7 +236,7 @@ async fn reconnect_replays_unapplied_frame_and_revokes_the_previous_subscription
     let mut first = fixture.server(true);
     connected(&bridge, &mut first, &[]).await;
     view(&bridge, &fixture, &mut first, 4).await;
-    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (tx, mut rx) = SubscriptionFrame::channel();
     let logical = bridge.subscribe_open(args(4), tx).unwrap();
     let id = boundary(&mut first, 4, "replay", 6).await;
     assert_eq!(id, logical.as_str());
@@ -241,6 +275,9 @@ async fn reconnect_replays_unapplied_frame_and_revokes_the_previous_subscription
     bridge
         .subscribe_applied(&subscription_id, 5_u64.try_into().unwrap())
         .unwrap();
+    assert_eq!(read_json(&mut replacement).await, json!({
+        "kind":"subscribe_applied", "subscription_id":new_id, "seq":"5"
+    }));
     assert!(
         matches!(within(rx.recv()).await, Some(SubscriptionFrame::Event { event, .. }) if event.seq.get() == 6)
     );
@@ -259,9 +296,9 @@ async fn a_new_instance_ends_old_subscriptions_and_requires_a_fresh_tree_view() 
     let fixture = Fixture::new();
     let bridge = fixture.bridge();
     let mut old = fixture.server(true);
-    connected(&bridge, &mut old, &["list_roots"]).await;
+    connected(&bridge, &mut old, &[]).await;
     view(&bridge, &fixture, &mut old, 4).await;
-    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (tx, mut rx) = SubscriptionFrame::channel();
     let subscription = bridge.subscribe_open(args(4), tx).unwrap();
     let id = boundary(&mut old, 4, "replay", 4).await;
     assert!(matches!(
@@ -287,16 +324,8 @@ async fn a_new_instance_ends_old_subscriptions_and_requires_a_fresh_tree_view() 
             .subscribe_applied(&subscription, 5_u64.try_into().unwrap())
             .is_err()
     );
-    let (tx, _) = mpsc::unbounded_channel();
+    let (tx, _) = SubscriptionFrame::channel();
     assert!(bridge.subscribe_open(args(4), tx).is_err());
-    assert_eq!(
-        bridge
-            .list_roots(fixture.list_roots())
-            .await
-            .unwrap_err()
-            .code,
-        "unsupported_command"
-    );
     view(&bridge, &fixture, &mut fresh, 1).await;
 }
 
@@ -307,9 +336,7 @@ async fn snapshot_matches_boundary_and_refreshes_run_binding_before_confirmation
     let mut server = fixture.server(true);
     connected(&bridge, &mut server, &[]).await;
     view(&bridge, &fixture, &mut server, 1).await;
-    let missing = bridge.list_roots(fixture.list_roots()).await.unwrap_err();
-    assert_eq!(missing.code, "unsupported_command");
-    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (tx, mut rx) = SubscriptionFrame::channel();
     let sub = bridge.subscribe_open(args(1), tx).unwrap();
     let id = boundary(&mut server, 1, "snapshot", 90).await;
     assert!(
@@ -338,6 +365,9 @@ async fn snapshot_matches_boundary_and_refreshes_run_binding_before_confirmation
     bridge
         .subscribe_applied(&sub, 90_u64.try_into().unwrap())
         .unwrap();
+    assert_eq!(read_json(&mut server).await, json!({
+        "kind":"subscribe_applied", "subscription_id":id, "seq":"90"
+    }));
     assert!(
         matches!(within(rx.recv()).await, Some(SubscriptionFrame::Event { event, .. }) if event.seq.get() == 91)
     );
@@ -351,7 +381,7 @@ async fn snapshot_or_event_mismatch_stops_the_connection() {
         let mut server = fixture.server(true);
         connected(&bridge, &mut server, &[]).await;
         view(&bridge, &fixture, &mut server, 1).await;
-        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (tx, mut rx) = SubscriptionFrame::channel();
         bridge.subscribe_open(args(1), tx).unwrap();
         let id = if case == "before boundary" {
             read_json(&mut server).await["request_id"].clone()
@@ -391,65 +421,141 @@ async fn snapshot_or_event_mismatch_stops_the_connection() {
 }
 
 #[tokio::test]
-async fn ninety_six_frames_include_the_delivered_frame_and_overflow_is_connection_local() {
+async fn stream_overflow_bypasses_stalled_delivery_and_preserves_sibling_and_rpc() {
+    for limit in ["frames", "bytes", "core"] {
+        let fixture = Fixture::new();
+        let bridge = fixture.bridge();
+        let mut server = fixture.server(true);
+        connected(&bridge, &mut server, &[]).await;
+        view(&bridge, &fixture, &mut server, 1).await;
+        let (tx, mut rx) = SubscriptionFrame::channel();
+        let old = bridge.subscribe_open(args(1), tx).unwrap();
+        let id = boundary(&mut server, 1, "replay", 1).await;
+        assert!(matches!(within(rx.recv()).await, Some(SubscriptionFrame::Boundary { .. })));
+        let (tx, mut other) = SubscriptionFrame::channel();
+        let healthy = bridge.subscribe_open(args(1), tx).unwrap();
+        let sibling = boundary(&mut server, 1, "replay", 1).await;
+        assert!(matches!(within(other.recv()).await, Some(SubscriptionFrame::Boundary { .. })));
+        let event = |seq| {
+            let mut f = stream_event(&id, seq);
+            if limit == "bytes" {
+                f["event"]["payload"]["text"] = json!("x".repeat(800 << 10));
+            }
+            f
+        };
+        send(&mut server, event(2)).await;
+        assert!(matches!(within(rx.recv()).await, Some(SubscriptionFrame::Event { .. })));
+        let last = if limit == "bytes" { 8 } else { 97 };
+        let peer = async {
+            let req = read_json(&mut server).await;
+            for seq in 3..=last {
+                send(&mut server, event(seq)).await;
+            }
+            send(&mut server, result(&req["request_id"], listed())).await;
+        };
+        let (at_limit, ()) = tokio::join!(within(bridge.list_roots(fixture.list_roots())), peer);
+        at_limit.unwrap();
+        assert!(rx.try_recv().is_err());
+        let peer = async {
+            let req = read_json(&mut server).await;
+            assert_eq!(req["method"], "list_roots");
+            if limit == "core" {
+                send(&mut server, json!({"kind":"error","request_id":id,"code":"slow_consumer"})).await;
+            } else {
+                send(&mut server, event(last + 1)).await;
+            }
+            send(&mut server, stream_event(&sibling, 2)).await;
+            send(&mut server, result(&req["request_id"], listed())).await;
+        };
+        let (rpc, ()) = tokio::join!(within(bridge.list_roots(fixture.list_roots())), peer);
+        rpc.unwrap();
+        assert!(matches!(within(rx.recv()).await, Some(SubscriptionFrame::Ended { error: Some(err), .. })
+            if err.code == "slow_consumer"));
+        let off = read_json(&mut server).await;
+        assert_eq!(off["params"]["subscription_id"], id);
+        send(&mut server, result(&off["request_id"], json!({}))).await;
+        assert!(matches!(within(other.recv()).await, Some(SubscriptionFrame::Event { event, .. }) if event.seq.get() == 2));
+        bridge.subscribe_applied(&healthy, 2_u64.try_into().unwrap()).unwrap();
+        assert_eq!(read_json(&mut server).await["subscription_id"], sibling);
+        // The WebView reopens from its refreshed root on this same connection.
+        view(&bridge, &fixture, &mut server, 102).await;
+        let (tx, mut resumed) = SubscriptionFrame::channel();
+        let new = bridge.subscribe_open(args(102), tx).unwrap();
+        let new_id = boundary(&mut server, 102, "replay", 102).await;
+        assert_ne!(new_id, id);
+        assert!(matches!(within(resumed.recv()).await, Some(SubscriptionFrame::Boundary { .. })));
+        assert!(bridge.subscribe_applied(&old, 2_u64.try_into().unwrap()).is_err());
+        send(&mut server, stream_event(&new_id, 103)).await;
+        assert!(matches!(within(resumed.recv()).await, Some(SubscriptionFrame::Event { .. })));
+        bridge.subscribe_applied(&new, 103_u64.try_into().unwrap()).unwrap();
+        assert_eq!(read_json(&mut server).await["seq"], "103");
+    }
+}
+
+fn events_batch(id: &Value, first: u64, count: u64) -> Value {
+    let events: Vec<_> = (first..first + count).map(|seq| stream_event(id, seq)["event"].clone()).collect();
+    json!({"kind":"events_batch", "subscription_id":id, "tree_id":TREE, "events":events})
+}
+
+#[tokio::test]
+async fn two_batches_wait_for_one_cumulative_confirmation() {
     let fixture = Fixture::new();
-    let slow = fixture.bridge();
-    let other = fixture.bridge();
+    let bridge = fixture.bridge();
     let mut server = fixture.server(true);
-    connected(&slow, &mut server, &["list_roots"]).await;
-    view(&slow, &fixture, &mut server, 1).await;
-    let mut unaffected = fixture.server(false);
-    connected(&other, &mut unaffected, &["list_roots"]).await;
-
-    let (tx, mut rx) = mpsc::unbounded_channel();
-    slow.subscribe_open(args(1), tx).unwrap();
-    let id = boundary(&mut server, 1, "replay", 1).await;
-    assert!(matches!(
-        within(rx.recv()).await,
-        Some(SubscriptionFrame::Boundary { .. })
-    ));
-    send(&mut server, stream_event(&id, 2)).await;
-    assert!(matches!(
-        within(rx.recv()).await,
-        Some(SubscriptionFrame::Event { .. })
-    ));
-
-    let peer = async {
-        let req = read_json(&mut server).await;
-        for seq in 3..=97 {
-            send(&mut server, stream_event(&id, seq)).await;
-        }
-        send(&mut server, result(&req["request_id"], listed())).await;
-    };
-    let (at_limit, ()) = tokio::join!(within(slow.list_roots(fixture.list_roots())), peer);
-    at_limit.unwrap();
+    connected(&bridge, &mut server, &[]).await;
+    view(&bridge, &fixture, &mut server, 1).await;
+    let (tx, mut rx) = SubscriptionFrame::channel();
+    let sub = bridge.subscribe_open(args(1), tx).unwrap();
+    let id = boundary(&mut server, 1, "replay", 49).await;
+    assert!(matches!(within(rx.recv()).await, Some(SubscriptionFrame::Boundary { .. })));
+    for first in [2, 18, 34] {
+        send(&mut server, events_batch(&id, first, 16)).await;
+    }
+    for first in [2, 18] {
+        assert!(matches!(within(rx.recv()).await, Some(SubscriptionFrame::EventsBatch { events, .. })
+            if events.len() == 16 && events[0].seq.get() == first));
+    }
     assert!(rx.try_recv().is_err());
-    send(&mut server, stream_event(&id, 98)).await;
-    assert!(
-        matches!(within(rx.recv()).await, Some(SubscriptionFrame::Ended { error: Some(err), .. })
-        if err.code == "slow_consumer")
-    );
-    let peer = async {
-        let req = read_json(&mut unaffected).await;
-        assert_eq!(req["method"], "list_roots");
-        send(&mut unaffected, result(&req["request_id"], listed())).await;
-    };
-    let (still_connected, ()) = tokio::join!(within(other.list_roots(fixture.list_roots())), peer);
-    still_connected.unwrap();
+    for seq in [0_u64, 16, 34, 49] {
+        assert!(bridge.subscribe_applied(&sub, seq.try_into().unwrap()).is_err());
+    }
+    for seq in [33_u64, 33, 17] {
+        bridge.subscribe_applied(&sub, seq.try_into().unwrap()).unwrap();
+    }
+    assert_eq!(read_json(&mut server).await, json!({
+        "kind":"subscribe_applied","subscription_id":id,"seq":"33"
+    }));
+    assert!(matches!(within(rx.recv()).await, Some(SubscriptionFrame::EventsBatch { events, .. })
+        if events.last().unwrap().seq.get() == 49));
+    bridge.subscribe_applied(&sub, 49_u64.try_into().unwrap()).unwrap();
+    assert_eq!(read_json(&mut server).await["seq"], "49");
+}
+
+#[test]
+fn batch_wire_limits_and_sequence_are_checked_before_routing() {
+    let id = json!("batch");
+    let valid = |f| crate::wire::decode(&serde_json::to_vec(&f).unwrap()).is_ok();
+    assert!(valid(events_batch(&id, 1, 16)));
+    assert!(!valid(events_batch(&id, 1, 17)));
+    assert!(!valid(events_batch(&id, 1, 0)));
+    let mut frame = events_batch(&id, 1, 2);
+    frame["events"][1]["seq"] = json!("3");
+    assert!(!valid(frame));
+    let mut frame = events_batch(&id, 1, 2);
+    frame["events"][1]["payload"]["text"] = json!("x".repeat(256 << 10));
+    assert!(!valid(frame));
+    let mut single = stream_event(&id, 1);
+    single["event"]["payload"]["text"] = json!("x".repeat(512 << 10));
+    assert!(valid(single));
 }
 
 #[tokio::test]
 async fn handshake_rejections_close_real_pipe_before_business_requests() {
     for (major, minor, caps, code) in [
-        (2, 7, vec!["tree", "root_view"], "version_mismatch"),
-        (1, 6, vec!["tree"], "unsupported_command"),
-        (1, 7, vec!["tree"], "unsupported_command"),
-        (
-            1,
-            7,
-            vec!["tree", "root_view", "turn_deadline"],
-            "protocol_error",
-        ),
+        (1, 7, vec!["core"], "version_mismatch"),
+        (2, 0, vec!["media"], "unsupported_command"),
+        (2, 0, vec!["core","diagnostics"], "protocol_error"),
+        (2, 1, vec!["core"], "protocol_error"),
     ] {
         let fixture = Fixture::new();
         let bridge = fixture.bridge();
@@ -459,7 +565,7 @@ async fn handshake_rejections_close_real_pipe_before_business_requests() {
             assert_eq!(read_json(&mut server).await["kind"], "hello");
             send(
                 &mut server,
-                json!({"kind":"hello_ack","major":major,"minor":minor,
+                json!({"kind":"hello_ack","major":major,"minor":minor,"mode":"persistent",
                 "capabilities":caps,"instance_id":FIRST}),
             )
             .await;
@@ -477,7 +583,7 @@ async fn handoff_preview_and_confirmation_use_typed_requests() {
     let fixture = Fixture::new();
     let bridge = fixture.bridge();
     let mut server = fixture.server(true);
-    connected(&bridge, &mut server, &["turn_selection", "turn_handoff", "turn_effort"]).await;
+    connected(&bridge, &mut server, &[]).await;
     let summary = format!(
         "中文摘要{}",
         "\x01".repeat(wire::MAX_HANDOFF_BODY - "中文摘要".len())
@@ -488,6 +594,10 @@ async fn handoff_preview_and_confirmation_use_typed_requests() {
         assert!(bridge.get_turn_handoff(&instance, target()).await.unwrap().is_none());
         let draft = bridge
             .prepare_handoff(&instance, PrepareHandoffParams {
+                system_prompt: None,
+                subagent_model: None,
+                skip_history_media: None,
+                permission_tier: None,
                 prompt_language: Some(crate::PromptLanguage::Zh),
                 context: None,
                 workspace: fixture.workspace(),
@@ -518,11 +628,12 @@ async fn handoff_preview_and_confirmation_use_typed_requests() {
             confirmation_sha256: draft.confirmation_sha256,
         });
         assert_eq!(
-            bridge.start_turn(turn.clone()).await.unwrap_err().code,
-            "invalid_argument"
+            bridge.start_reserved_turn(bridge.reserve_turn_start(&instance).unwrap(), turn.clone()).await.unwrap_err().code,
+            "write_not_submitted"
         );
         turn.handoff.as_mut().unwrap().confirmed = true;
-        assert_eq!(bridge.start_turn(turn).await.unwrap().run_id.as_str(), RUN);
+        let ticket = bridge.reserve_turn_start(&instance).unwrap();
+        assert_eq!(bridge.start_reserved_turn(ticket, turn).await.unwrap().run_id.as_str(), RUN);
     };
     let peer =
         async {
@@ -571,6 +682,93 @@ async fn handoff_preview_and_confirmation_use_typed_requests() {
 }
 
 #[tokio::test]
+async fn contracted_write_budget_counts_the_header_and_padding_on_both_reply_kinds() {
+    for (method, code) in [
+        ("answer_question", Some("invalid_answer")),
+        ("rewind_apply", Some("rewind_conflict")),
+        ("answer_question", None),
+    ] {
+        for size in [1024usize, 1025] {
+            let fixture = Fixture::new();
+            let bridge = fixture.bridge();
+            let mut server = fixture.server(true);
+            connected(&bridge, &mut server, &[]).await;
+            let peer = async {
+                let request = read_json(&mut server).await;
+                assert_eq!(request["method"], method);
+                let id = &request["request_id"];
+                let frame = match code {
+                    Some(code) => json!({"kind":"error","request_id":id,"code":code}),
+                    None => result(id, json!({})),
+                };
+                let mut raw = wire::encode(&frame).unwrap();
+                raw.resize(size, b' ');
+                raw[..4].copy_from_slice(&((size - 4) as u32).to_be_bytes());
+                within(server.write_all(&raw)).await.unwrap();
+                id.clone()
+            };
+            let call = async {
+                if method == "answer_question" {
+                    bridge.answer_question(QuestionParams {
+                        tree_id: TREE.parse().unwrap(),
+                        task_id: TREE.parse().unwrap(),
+                        question_id: "id:core-question".into(),
+                        answer: "ok".into(),
+                    }).await
+                } else {
+                    let params = serde_json::from_value(json!({
+                        "workspace":fixture.workspace(), "tree_id":TREE, "run_id":RUN,
+                        "head_seq":"12", "scope":"code", "token":"a".repeat(64)
+                    })).unwrap();
+                    bridge.rewind_apply(&FIRST.parse().unwrap(), params).await.map(|_| ())
+                }
+            };
+            let (reply, id) = tokio::join!(within(call), peer);
+            let expected = if size > 1024 { Some("run_unresolved") } else { code };
+            if let Some(expected) = expected {
+                let error = reply.unwrap_err();
+                assert_eq!(error.code, expected, "{method} at {size} bytes");
+                assert_eq!(json!(error.request_id), id);
+            } else {
+                reply.unwrap();
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn reserved_turn_accepts_only_its_own_private_errors() {
+    let fixture = Fixture::new();
+    let bridge = fixture.bridge();
+    let mut server = fixture.server(true);
+    connected(&bridge, &mut server, &["media"]).await;
+    for (code, detail, expected) in [
+        ("invalid_media", false, "invalid_media"),
+        ("invalid_media", true, "run_unresolved"),
+        ("export_conflict", false, "run_unresolved"),
+        ("credential_invalid", false, "run_unresolved"),
+        ("steer_full", false, "run_unresolved"),
+    ] {
+        let ticket = bridge.reserve_turn_start(&FIRST.parse().unwrap()).unwrap();
+        let peer = async {
+            let request = read_json(&mut server).await;
+            assert_eq!(request["request_id"], ticket.as_str());
+            let mut error = json!({"kind":"error","request_id":ticket.as_str(),"code":code});
+            if detail {
+                error["detail"] = json!("private path");
+            }
+            send(&mut server, error).await;
+        };
+        let call = bridge.start_reserved_turn(ticket.clone(), fixture.start());
+        let (reply, ()) = tokio::join!(within(call), peer);
+        let error = reply.unwrap_err();
+        assert_eq!(error.code, expected, "{code}");
+        assert_eq!(error.request_id.as_ref(), Some(&ticket));
+        assert!(error.detail.is_none());
+    }
+}
+
+#[tokio::test]
 async fn media_output_requires_one_ticket_even_for_text_and_handoff() {
     let fixture = Fixture::new();
     let bridge = fixture.bridge();
@@ -578,14 +776,13 @@ async fn media_output_requires_one_ticket_even_for_text_and_handoff() {
     connected(
         &bridge,
         &mut server,
-        &["media_output", "turn_selection", "turn_handoff", "official_local_auth"],
+        &["media"],
     )
     .await;
     let instance = FIRST.parse().unwrap();
     assert!(within(bridge.start_turn(fixture.start())).await.is_err());
-    // An output grant neither authorizes attachments nor grants profile use.
+    // Media alone does not grant profile use.
     for extra in [
-        json!({"attachments":[{"media_id":TREE}]}),
         json!({"profile_ref":{"scope":"global","profile_id":"writer","revision":"b".repeat(64)}}),
     ] {
         let mut params = serde_json::to_value(fixture.start()).unwrap();
@@ -676,7 +873,7 @@ async fn media_output_text_receipt_recovery_freezes_permission_and_request() {
         let fixture = Fixture::new();
         let bridge = fixture.bridge();
         let mut first = fixture.server(true);
-        let caps = &["media_output"][..];
+        let caps = &["media"][..];
         connected(
             &bridge,
             &mut first,
@@ -724,12 +921,8 @@ async fn media_output_text_receipt_recovery_freezes_permission_and_request() {
         let call = async {
             let mut turn = fixture.start();
             turn.prompt_language = Some(crate::PromptLanguage::En);
-            if case == "gained" {
-                bridge.start_turn(turn).await
-            } else {
-                let ticket = bridge.reserve_turn_start(&FIRST.parse().unwrap()).unwrap();
-                bridge.start_reserved_turn(ticket, turn).await
-            }
+            let ticket = bridge.reserve_turn_start(&FIRST.parse().unwrap()).unwrap();
+            bridge.start_reserved_turn(ticket, turn).await
         };
         let (reply, request) = tokio::join!(within(call), peer);
         if case == "same" {
@@ -751,7 +944,7 @@ async fn media_output_text_receipt_recovery_freezes_permission_and_request() {
 
 #[tokio::test]
 async fn all_four_writes_recover_once_by_identical_id_and_parameters() {
-    let caps = ["human_interactions", "turn_selection"];
+    let caps = ["profiles"];
     for method in [
         "start_turn",
         "cancel_run",
@@ -766,7 +959,7 @@ async fn all_four_writes_recover_once_by_identical_id_and_parameters() {
             "business error",
             "lost capability",
         ] {
-            if case == "lost capability" && method == "cancel_run" {
+            if case == "lost capability" && method != "start_turn" {
                 continue;
             }
             let fixture = Fixture::new();
@@ -835,7 +1028,7 @@ async fn all_four_writes_recover_once_by_identical_id_and_parameters() {
                         let mut params = fixture.start();
                         params.provider = Some(String::new());
                         bridge
-                            .start_turn(params)
+                            .start_reserved_turn(bridge.reserve_turn_start(&FIRST.parse().unwrap()).unwrap(), params)
                             .await
                             .map(|started| assert_eq!(started.run_id.as_str(), RUN))
                     }
@@ -880,13 +1073,15 @@ async fn all_four_writes_recover_once_by_identical_id_and_parameters() {
                     error.request_id.unwrap().as_str(),
                     body(&capture[0])["request_id"]
                 );
-                let wanted = if case == "business error" {
+                let wanted = if case == "business error" && method != "start_turn" {
                     "command_rejected"
                 } else {
                     "run_unresolved"
                 };
                 assert_eq!(error.code, wanted, "{method} / {case}");
-                if case == "business error" {
+                if case == "business error" && method == "start_turn" {
+                    assert!(error.detail.is_none());
+                } else if case == "business error" {
                     assert_eq!(
                         error.detail.as_deref(),
                         Some("fixture retained its business error")
@@ -895,8 +1090,6 @@ async fn all_four_writes_recover_once_by_identical_id_and_parameters() {
             }
             if matches!(case, "changed" | "lost capability") {
                 // Only the next explicitly issued query is allowed on the new pipe.
-                let error = bridge.list_roots(fixture.list_roots()).await.unwrap_err();
-                assert_eq!(error.code, "unsupported_command");
                 view(&bridge, &fixture, next.as_mut().unwrap(), 1).await;
                 let state = bridge.connection_state();
                 assert!(

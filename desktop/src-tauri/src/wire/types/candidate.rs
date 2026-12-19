@@ -7,7 +7,7 @@ use super::super::Fields;
 use super::{
     BridgeError, BridgeResult, CoreId, Sequence, TreeEvent, decode_json, deserialize_object,
     present,
-    profiles::{profile_object, valid_effort},
+    profiles::profile_object,
     workflows::valid_model,
 };
 
@@ -63,7 +63,13 @@ pub(in crate::wire) fn turn_effort(driver: &str, value: &str) -> bool {
             && value.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
             && value.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b));
     }
-    valid_effort(driver, value)
+    let allowed = match driver {
+        "native" => !value.is_empty() && value.trim() == value,
+        "codex" | "claude" => matches!(value, "low" | "medium" | "high" | "xhigh" | "max")
+            || driver == "codex" && matches!(value, "none" | "minimal" | "ultra" | "persistent"),
+        _ => false,
+    };
+    allowed
         && !value.contains(['\\', '{', '}'])
         && !value.contains(":/")
         && !value.chars().any(char::is_control)
@@ -94,8 +100,21 @@ impl CandidateStep {
 }
 
 impl CandidateNotice {
+    // Only closed, public fields may reach the window. Core owns the
+    // transitions between steps in a turn history projection.
+    pub(super) fn public_fields(&self, child: bool) -> bool {
+        self.source == "profile" && self.steps.iter().all(|step| {
+            step.valid_target(child) && match step.reason.as_str() {
+                "selected" | "instance_missing" | "duplicate" => true,
+                "model_missing" | "credential_missing" => step.driver == "native",
+                "executable_missing" => step.driver != "native",
+                _ => step.rejected() && step.driver == "native",
+            }
+        })
+    }
+
     fn valid(&self, stage: Stage, seq: Sequence, child: bool) -> bool {
-        if self.source != "profile" || self.steps.is_empty() || self.admission_seq == Sequence::ZERO
+        if !self.public_fields(child) || self.steps.is_empty() || self.admission_seq == Sequence::ZERO
             || self.admission_seq > seq || (self.admission_seq == seq) != (stage == Stage::Initial)
             || stage == Stage::Exhausted && self.steps.len() < 2
         {
@@ -104,23 +123,16 @@ impl CandidateNotice {
         let mut seen = HashSet::new();
         let mut rejected = false;
         for (i, step) in self.steps.iter().enumerate() {
-            if !step.valid_target(child)
-                || (step.reason == "selected") != (stage != Stage::Exhausted && i + 1 == self.steps.len())
+            if (step.reason == "selected") != (stage != Stage::Exhausted && i + 1 == self.steps.len())
                 || (step.reason == "duplicate") != step.duplicate_of.is_some()
+                || step.duplicate_of.is_some_and(|index| {
+                    !(1..=i).contains(&index) || !step.duplicates(&self.steps[index - 1])
+                })
                 || !seen.insert((&step.driver, &step.model, &step.effort)) && step.reason != "duplicate"
             {
                 return false;
             }
-            match step.reason.as_str() {
-                "selected" | "instance_missing" => {}
-                "model_missing" | "credential_missing" if step.driver == "native" => {}
-                "executable_missing" if step.driver != "native" => {}
-                "duplicate" if step.duplicate_of.is_some_and(|index| {
-                    (1..=i).contains(&index) && step.duplicates(&self.steps[index - 1])
-                }) => {}
-                _ if step.rejected() && step.driver == "native" => rejected = true,
-                _ => return false,
-            }
+            rejected |= step.rejected();
         }
         rejected != (stage == Stage::Initial)
     }

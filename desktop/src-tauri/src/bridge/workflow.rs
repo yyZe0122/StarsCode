@@ -27,7 +27,7 @@ impl LinkSlot {
                 "",
             )));
         }
-        if !client.negotiated.supports(Capability::WorkflowsView) {
+        if !client.negotiated.supports(Capability::Workflows) {
             return Err(workflow_view_error(BridgeError::local(
                 "unsupported_command",
                 "",

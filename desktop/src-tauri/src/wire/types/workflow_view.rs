@@ -400,7 +400,7 @@ profile_object!(WorkflowNodeState {
     output_attempt_no: Option<u16>,
 });
 
-profile_object!(WorkflowInput {
+profile_object!(#[derive(PartialEq, Eq)] WorkflowInput {
     node_id: WorkflowId,
     attempt_no: u16,
     output_port: WorkflowId,
@@ -419,13 +419,14 @@ profile_object!(WorkflowOutput {
     bytes: u32,
 });
 
-// Only text shares a byte budget. A gate can pin multiple media inputs.
-fn valid_ports(ports: impl Iterator<Item = (ProfileModality, u32)>, gate: bool) -> bool {
-    let mut text = 128 << 10;
+// Only text shares a byte budget. Each single text port stays within 128 KiB,
+// while combined downstream inputs allow 256 KiB. A gate can pin multiple media inputs.
+fn valid_ports(ports: impl Iterator<Item = (ProfileModality, u32)>, gate: bool, max_text: u32) -> bool {
+    let mut text = max_text;
     let mut media = false;
     for (kind, bytes) in ports {
         match kind {
-            ProfileModality::Text if bytes <= text => text -= bytes,
+            ProfileModality::Text if bytes <= (128 << 10) && bytes <= text => text -= bytes,
             ProfileModality::Image if (!media || gate) && (1..=512 << 10).contains(&bytes) => {
                 media = true
             }
@@ -452,8 +453,13 @@ impl WorkflowNodeState {
             || !valid_ports(
                 self.inputs.iter().map(|i| (i.modality, i.bytes)),
                 self.attempt_no == 0,
+                256 << 10,
             )
-            || !valid_ports(self.outputs.iter().map(|o| (o.modality, o.bytes)), false)
+            || !valid_ports(
+                self.outputs.iter().map(|o| (o.modality, o.bytes)),
+                false,
+                128 << 10,
+            )
         {
             return false;
         }

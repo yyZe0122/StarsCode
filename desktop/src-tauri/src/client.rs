@@ -1,13 +1,13 @@
 use std::collections::{HashMap, VecDeque, hash_map::Entry};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use tokio::sync::{Semaphore, mpsc, oneshot, watch};
+use tokio::sync::{Notify, Semaphore, mpsc, oneshot, watch};
 
 use crate::wire::types::*;
 use crate::wire::{self, Command, Frame, Reply, Stream};
 
-const MAX_STREAM_FRAMES: usize = 96;
+use crate::wire::{MAX_STREAM_BYTES, MAX_STREAM_FRAMES};
 const MAX_HANDOFF_PREVIEWS: usize = 2;
 const MAX_WRITE_RESERVATIONS: usize = 32;
 const MAX_INSPECTION_TICKETS: usize = 32;
@@ -44,8 +44,17 @@ impl Client {
         self.router.disconnected().await
     }
 
-    pub(crate) fn shared_overflow(&self) -> bool {
-        self.router.shared_overflow.load(Ordering::Acquire)
+    // Preserve the first pending acknowledgement (possibly a snapshot)
+    // and coalesce any subsequent event batches into one cumulative prefix.
+    pub(crate) fn applied(&self, id: &RequestId, seq: Sequence) -> BridgeResult<()> {
+        let mut routes = self.router.routes.lock().unwrap();
+        let stream = routes.streams.get_mut(id).ok_or_else(|| {
+            BridgeError::local("subscription_closed", "subscription is no longer active")
+        })?;
+        stream.confirm.truncate(1);
+        stream.confirm.push_back(seq);
+        self.router.confirm_ready.notify_one();
+        Ok(())
     }
 
     pub(crate) fn close(&self) {
@@ -81,50 +90,11 @@ impl Client {
                 "Core instance changed",
             ));
         }
-        let capabilities = match (capability, method) {
-            (Capability::AgentProfilesUse, "start_turn") => PROFILE_START_CAPABILITIES,
-            (Capability::SharedContext, "update_shared_context" | "start_turn") => SHARED_CAPABILITIES,
-            (Capability::TurnSteering, "steer_turn" | "withdraw_steer") => STEERING_CAPABILITIES,
-            (
-                Capability::MediaAttachments,
-                "media_upload_begin" | "media_upload_chunk" | "media_upload_commit",
-            ) => {
-                // Prepare carries no MIME. The submitted command must pass
-                // the exact capability check against this same connection.
-                if !self.negotiated.supports_image_chunked() && !self.negotiated.supports_video_input() {
-                    return Err(BridgeError::local("unsupported_command", "chunked upload unavailable"));
-                }
-                std::slice::from_ref(&capability)
-            }
-            (Capability::MediaAttachments, "media_upload" | "start_turn")
-            | (Capability::MediaOutput, "start_turn")
-            | (Capability::MediaExport, "media_export")
-            | (Capability::ModelRules, "model_rule_save")
-            | (Capability::SessionManage, "rename_root" | "delete_root")
-            | (Capability::WorkflowsRun, "workflow_start")
-            | (Capability::WorkflowsControl, "workflow_decide" | "workflow_resolve_run")
-            | (Capability::TaskCancel, "cancel_task")
-            | (
-                Capability::ConfigManage,
-                "config_init" | "config_apply" | "credential_set" | "credential_delete",
-            )
-            | (
-                Capability::AgentProfilesManage,
-                "profile_save" | "profile_archive" | "profile_delete",
-            )
-            | (
-                Capability::WorkflowsManage,
-                "workflow_save" | "workflow_archive" | "workflow_delete",
-            ) => std::slice::from_ref(&capability),
-            _ => return Err(BridgeError::invalid("invalid write reservation")),
-        };
-        for &required in capabilities {
-            if !self.negotiated.supports(required) {
-                return Err(BridgeError::local(
-                    "unsupported_command",
-                    format!("{} required", required.name()),
-                ));
-            }
+        if !ipc_method(method).is_some_and(|m| m.write && m.group == capability) {
+            return Err(BridgeError::invalid("invalid write reservation"));
+        }
+        if !self.negotiated.allows(method) {
+            return Err(BridgeError::local("unsupported_command", format!("{method} unavailable")));
         }
         let id = RequestId::new()?;
         // Only IDs and methods live here. Bound abandoned reservations, e.g.
@@ -165,7 +135,7 @@ impl Client {
 
     pub(crate) fn reserve_inspection(
         &self,
-        capability: Capability,
+        capability: InspectionMethod,
         instance: &CoreId,
     ) -> BridgeResult<RequestId> {
         if instance != &self.negotiated.instance_id {
@@ -174,37 +144,8 @@ impl Client {
                 "Core instance changed",
             ));
         }
-        if !matches!(
-            capability,
-            Capability::ProviderProbe
-                | Capability::ProviderModelsDiscover
-                | Capability::PresetModelsDiscover
-                | Capability::ModelMetadataRefresh
-                | Capability::OfficialCliCheck
-                | Capability::OfficialAccountRead
-                | Capability::OfficialQuotaRead
-                | Capability::OfficialCliUpdatePreview
-                | Capability::OfficialCliUpdateApply
-                | Capability::OfficialSetupCheck
-                | Capability::AcpInspect
-                | Capability::OfficialModelsDiscover
-        ) || !self.negotiated.supports(capability)
-            || capability == Capability::AcpInspect && !self.negotiated.supports_local_command()
-            || matches!(
-                capability,
-                Capability::OfficialModelsDiscover
-                    | Capability::OfficialAccountRead
-                    | Capability::OfficialQuotaRead
-                    | Capability::OfficialCliUpdatePreview
-                    | Capability::OfficialCliUpdateApply
-            )
-                && (!self.negotiated.supports(Capability::ConfigManage)
-                    || !self.negotiated.supports(Capability::OfficialLocalAuth))
-        {
-            return Err(BridgeError::local(
-                "unsupported_command",
-                "inspection unavailable",
-            ));
+        if !self.negotiated.allows(capability.name()) {
+            return Err(BridgeError::local("unsupported_command", "inspection unavailable"));
         }
         let id = RequestId::new()?;
         let mut routes = self.router.routes.lock().unwrap();
@@ -257,7 +198,7 @@ impl Client {
         Ok((inspection, request))
     }
 
-    pub(crate) fn cancel_inspection(&self, capability: Capability, id: &RequestId) {
+    pub(crate) fn cancel_inspection(&self, capability: InspectionMethod, id: &RequestId) {
         let mut routes = self.router.routes.lock().unwrap();
         routes
             .inspections
@@ -274,17 +215,14 @@ impl Client {
         // These permissions affect admission without appearing in the frozen
         // parameters. Even plain text can register a drawing tool.
         let changed = |cap| request.ack.supports(cap) != self.negotiated.supports(cap);
-        let official = |ack: &Negotiated| {
-            ack.supports(Capability::TurnSelection) && ack.supports(Capability::OfficialLocalAuth)
-        };
         let start_changed = match request.command.as_ref() {
             Command::StartTurn(_) | Command::WorkflowStart(_) => {
-                changed(Capability::MediaOutput)
-                    || changed(Capability::ProfileModelCandidates)
+                changed(Capability::Media)
+                    || changed(Capability::Profiles)
                     || matches!(request.command.as_ref(), Command::StartTurn(_))
-                        && official(&request.ack) != official(&self.negotiated)
+                        && request.ack.mode != self.negotiated.mode
             }
-            Command::UpdateSharedContext(_) => changed(Capability::OfficialLocalAuth),
+            Command::UpdateSharedContext(_) => request.ack.mode != self.negotiated.mode,
             _ => false,
         };
         let recall_changed = matches!(
@@ -323,10 +261,10 @@ impl Client {
                     video: self.negotiated.supports_video_input(),
                     reserved_start: request.command.is_reserved_start(&self.negotiated),
                     local_command: self.negotiated.supports_local_command(),
-                    turn_effort: self.negotiated.supports(Capability::TurnEffort),
+                    turn_effort: self.negotiated.supports(Capability::Core) || self.negotiated.supports(Capability::Profiles),
                     model_fallback_notice: self
                         .negotiated
-                        .supports(Capability::ModelFallbackNotice),
+                        .supports(Capability::Core),
                 });
             } else {
                 return Err(ExchangeError::Unsent(
@@ -369,7 +307,9 @@ impl Client {
             ),
             _ => return Err(BridgeError::invalid("expected a stream command")),
         };
-        let (tx, rx) = mpsc::unbounded_channel();
+        // The boundary and an ordered workflow terminal have their own slots.
+        let (tx, rx) = mpsc::channel(MAX_STREAM_FRAMES + 2);
+        let (overflow, slow) = watch::channel(false);
         let bytes = wire::encode_request(&self.negotiated, &id, &command)?.into();
         let mut routes = self.router.routes.lock().unwrap();
         if let Some(err) = self.error() {
@@ -389,6 +329,9 @@ impl Client {
         };
         slot.insert(StreamRoute {
             tx,
+            overflow,
+            budget: Arc::default(),
+            confirm: VecDeque::new(),
             tree,
             position,
             started: false,
@@ -397,6 +340,7 @@ impl Client {
             router: self.router.clone(),
             packet: Packet { id, bytes },
             rx,
+            slow,
         })
     }
 
@@ -472,8 +416,9 @@ impl FrozenRequest {
     pub(crate) fn new(ack: &Negotiated, command: Command) -> BridgeResult<Self> {
         // A reserved write may only use the original ID consumed by take_write.
         if command.is_reserved_start(ack)
+            || command.is_session_write()
             || matches!(&command, Command::SteerTurn(_) | Command::WithdrawSteer(_) | Command::UpdateSharedContext(_))
-            || command.chunked_upload().is_some()
+            || command.chunked_upload()
             || matches!(
                 &command,
                 Command::MediaUpload(_) | Command::MediaExport(_) | Command::ModelRuleSave(_)
@@ -533,7 +478,8 @@ struct Packet {
 pub(crate) struct Feed {
     router: Arc<Router>,
     packet: Packet,
-    pub(crate) rx: mpsc::UnboundedReceiver<BridgeResult<StreamFrame>>,
+    pub(crate) rx: mpsc::Receiver<BridgeResult<StreamFrame>>,
+    pub(crate) slow: watch::Receiver<bool>,
 }
 
 impl Drop for Feed {
@@ -550,12 +496,13 @@ impl Drop for Feed {
 pub(crate) enum StreamFrame {
     Boundary(SubscriptionBoundary),
     WorkflowBoundary(WorkflowSubscription),
-    WorkflowError(BridgeError, FrameCharge),
+    WorkflowError(BridgeError),
     Data(StreamData, FrameCharge),
 }
 
 pub(crate) enum StreamData {
     Event(TreeEvent),
+    EventsBatch(Vec<TreeEvent>),
     Snapshot(TreeSnapshot),
     Workflow(WorkflowDelta),
 }
@@ -564,18 +511,31 @@ impl StreamData {
     pub(crate) fn sequence(&self) -> Sequence {
         match self {
             Self::Event(event) => event.seq,
+            Self::EventsBatch(events) => events.last().unwrap().seq,
             Self::Snapshot(snapshot) => snapshot.snapshot_seq,
             Self::Workflow(delta) => delta.state_seq,
         }
     }
 }
 
+#[derive(Default)]
+struct Budget {
+    frames: usize,
+    bytes: usize,
+}
+
 /// Charged from routing until the application confirms or the frame is discarded.
-pub(crate) struct FrameCharge(Arc<AtomicUsize>);
+pub(crate) struct FrameCharge {
+    budget: Arc<Mutex<Budget>>,
+    frames: usize,
+    bytes: usize,
+}
 
 impl Drop for FrameCharge {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Relaxed);
+        let mut used = self.budget.lock().unwrap();
+        used.frames -= self.frames;
+        used.bytes -= self.bytes;
     }
 }
 
@@ -584,8 +544,7 @@ struct Router {
     inspection: Option<RequestId>,
     routes: Mutex<Routes>,
     closed: watch::Sender<Option<BridgeError>>,
-    buffered: Arc<AtomicUsize>,
-    shared_overflow: AtomicBool,
+    confirm_ready: Notify,
 }
 
 #[derive(Default)]
@@ -619,7 +578,10 @@ impl Drop for ReplyRegistration<'_> {
 }
 
 struct StreamRoute {
-    tx: mpsc::UnboundedSender<BridgeResult<StreamFrame>>,
+    tx: mpsc::Sender<BridgeResult<StreamFrame>>,
+    overflow: watch::Sender<bool>,
+    budget: Arc<Mutex<Budget>>,
+    confirm: VecDeque<Sequence>,
     tree: CoreId,
     position: Position,
     started: bool,
@@ -653,17 +615,6 @@ impl Router {
                 reason.detail = None;
             }
             routes.inspections.clear();
-            // A shared overflow interrupts both cursors. Preserve the
-            // original tree-only slow-consumer policy on other links.
-            if reason.code == "slow_consumer" {
-                self.shared_overflow.store(
-                    routes
-                        .streams
-                        .values()
-                        .any(|stream| stream.position.workflow()),
-                    Ordering::Release,
-                );
-            }
             self.closed.send_replace(Some(reason));
             routes.replies.clear();
             routes.streams.clear();
@@ -694,6 +645,13 @@ impl Router {
         }
     }
 
+    fn next_confirmation(&self) -> Option<(RequestId, Sequence)> {
+        let mut routes = self.routes.lock().unwrap();
+        routes.streams.iter_mut().find_map(|(id, stream)| {
+            stream.confirm.pop_front().map(|seq| (id.clone(), seq))
+        })
+    }
+
     fn preview_pending(&self) -> bool {
         self.routes.lock().unwrap().replies.values().any(|waiter| {
             matches!(waiter.command.as_ref(), Command::PrepareHandoff(_))
@@ -706,38 +664,28 @@ impl Router {
         if let Frame::Result(id, reply) = &frame
             && matches!(
                 reply.as_ref(),
-                Reply::PrepareHandoff(_) | Reply::SharedContext(_) | Reply::TurnHandoff(_)
+                Reply::Checkpoint(_) | Reply::PrepareHandoff(_) | Reply::SharedContext(_) | Reply::TurnHandoff(_)
+                | Reply::RootWorktreeBranches(_) | Reply::RootWorktreeCreate(_)
+                | Reply::RootWorktreeDiff(_) | Reply::RootWorktreeClean(_)
             )
             && !routes.replies.get(id).is_some_and(|waiter| waiter.command.accepts(reply))
         {
-            return Err(BridgeError::protocol("unexpected handoff or shared context reply"));
+            return Err(BridgeError::protocol("unexpected private reply"));
         }
-        // Graph reads and stream failures share codes with write receipts.
-        // Only the registered ID tells us whether the write limit applies.
-        if frame_size > wire::MAX_RECEIPT
-            && let Frame::Error(error) = &frame
-            && let Some(id) = &error.request_id
-            && (config_receipt_error(&error.code)
-                || session_receipt_error(&error.code)
-                || media_upload_receipt_error(&error.code)
-                || profile_use_receipt_error(&error.code))
-            && (routes.replies.get(id).is_some_and(|w| {
-                !matches!(
-                    w.command.as_ref(),
-                    Command::WorkflowView(_)
-                        | Command::WorkspaceDiff(_)
-                        | Command::WorkspaceGitSummary(_)
-                        | Command::MediaStat(_)
-                        | Command::MediaRead(_)
-                        | Command::GetInteraction(_)
-                        | Command::RootHistory(_)
-                )
-            }) || routes
-                .streams
-                .get(id)
-                .is_some_and(|s| !s.position.workflow()))
-        {
-            return Err(BridgeError::protocol("oversized write error").with_id(id.clone()));
+        // Only the registered command determines the receipt budget. Check
+        // the original size (including the header) before settling the waiter.
+        if frame_size > wire::MAX_RECEIPT {
+            let id = match &frame {
+                Frame::Result(id, _) => Some(id),
+                Frame::Error(error) => error.request_id.as_ref(),
+                _ => None,
+            };
+            if let Some(id) = id
+                && let Some(waiter) = routes.replies.get(id)
+                && ipc_method(waiter.command.method()).unwrap().write
+            {
+                return Err(BridgeError::protocol("oversized write receipt").with_id(id.clone()));
+            }
         }
         if let Some(id) = &self.inspection {
             // This pipe has exactly one request. No other ID or stream can
@@ -773,15 +721,18 @@ impl Router {
                 }
             }
             Frame::Event(id, tree, event) => {
-                self.stream(&mut routes, &id, &tree, StreamData::Event(event))
+                self.stream(&mut routes, &id, &tree, StreamData::Event(event), frame_size)
+            }
+            Frame::EventsBatch(id, tree, events) => {
+                self.stream(&mut routes, &id, &tree, StreamData::EventsBatch(events), frame_size)
             }
             Frame::Snapshot(id, snapshot) => {
                 let tree = snapshot.tree_id.clone();
-                self.stream(&mut routes, &id, &tree, StreamData::Snapshot(snapshot))
+                self.stream(&mut routes, &id, &tree, StreamData::Snapshot(snapshot), frame_size)
             }
             Frame::WorkflowDelta(id, delta) => {
                 let tree = delta.tree_id.clone();
-                self.stream(&mut routes, &id, &tree, StreamData::Workflow(delta))
+                self.stream(&mut routes, &id, &tree, StreamData::Workflow(delta), frame_size)
             }
             Frame::WorkflowGap(id) => self.workflow_gap(&mut routes, &id),
             _ => Err(BridgeError::protocol("unexpected frame after hello_ack")),
@@ -805,10 +756,7 @@ impl Router {
                 waiter.command.as_ref(),
                 Command::CredentialSet(_) | Command::CredentialDelete(_)
             );
-            let session = matches!(
-                waiter.command.as_ref(),
-                Command::RenameRoot(_) | Command::DeleteRoot(_)
-            );
+            let session = waiter.command.is_session_write();
             let task_cancel = matches!(waiter.command.as_ref(), Command::CancelTask(_));
             let profile = matches!(
                 waiter.command.as_ref(),
@@ -817,6 +765,7 @@ impl Router {
             // Error frames carry no method. Only the registered command can
             // decide whether an error actually settles this write.
             let private_error: Option<fn(&str) -> bool> = match waiter.command.as_ref() {
+                Command::RootWorktreeCreate(_) | Command::RootWorktreeClean(_) => Some(root_worktree_receipt_error),
                 Command::UpdateSharedContext(_) => Some(shared_receipt_error),
                 Command::SteerTurn(_) | Command::WithdrawSteer(_) => Some(steer_receipt_error),
                 Command::ModelRuleSave(_) => Some(model_rule_receipt_error),
@@ -835,26 +784,29 @@ impl Router {
             let workflow_write = waiter.command.is_workflow_write();
             let workflow_start = matches!(waiter.command.as_ref(), Command::WorkflowStart(_));
             let workflow_control = waiter.command.is_workflow_control();
+            let allowed = |err: &BridgeError| {
+                ipc_method(waiter.command.method()).unwrap().errors.contains(&err.code.as_str())
+            };
             let reply = match result {
                 Ok(reply)
                     if waiter.command.accepts(&reply)
                         && (waiter.local_command || !reply.contains_local_command())
                         && (waiter.turn_effort || !reply.contains_turn_effort())
                         && (waiter.video || !reply.contains_video())
-                        && (waiter.model_fallback_notice || !reply.contains_model_fallback())
-                        && (!(workflow_control || private_error.is_some() || workflow_start)
-                            || frame_size <= wire::MAX_RECEIPT) =>
+                        && (waiter.model_fallback_notice || !reply.contains_model_fallback()) =>
                 {
                     Ok(reply)
                 }
                 Err(err)
                     if private_error.is_some_and(|accepts| accepts(&err.code))
-                        && frame_size <= wire::MAX_RECEIPT
+                        && allowed(&err)
                         && err.detail.is_none()
                         && err.supported_major.is_none()
                         && err.diagnostic.is_none() =>
                 {
-                    if matches!(waiter.command.as_ref(), Command::UpdateSharedContext(_)) {
+                    if matches!(waiter.command.as_ref(), Command::RootWorktreeCreate(_) | Command::RootWorktreeClean(_)) {
+                        Err(root_worktree_error(err.with_id(local_id)))
+                    } else if matches!(waiter.command.as_ref(), Command::UpdateSharedContext(_)) {
                         Err(shared_error(err.with_id(local_id)))
                     } else if matches!(waiter.command.as_ref(), Command::ModelRuleSave(_)) {
                         Err(model_rule_error(err.with_id(local_id)))
@@ -871,7 +823,7 @@ impl Router {
                     BridgeError::local("run_unresolved", "invalid write receipt").with_id(local_id),
                 )),
                 Err(err)
-                    if workflow_control && workflow_control_receipt_error(&err, frame_size) =>
+                    if workflow_control && allowed(&err) && workflow_control_receipt_error(&err, frame_size) =>
                 {
                     Err(workflow_control_error(err.with_id(local_id)))
                 }
@@ -879,7 +831,7 @@ impl Router {
                     BridgeError::local("run_unresolved", "invalid workflow control receipt")
                         .with_id(local_id),
                 )),
-                Err(err) if workflow_start && workflow_start_receipt_error(&err, frame_size) => {
+                Err(err) if workflow_start && allowed(&err) && workflow_start_receipt_error(&err, frame_size) => {
                     Err(workflow_start_error(err.with_id(local_id)))
                 }
                 _ if workflow_start => Err(workflow_start_error(
@@ -888,7 +840,7 @@ impl Router {
                 )),
                 // Check the original frame before the general workflow path
                 // can replace an unknown peer code with command_failed.
-                Err(err) if workflow_write && workflow_receipt_error(&err, frame_size) => {
+                Err(err) if workflow_write && allowed(&err) && workflow_receipt_error(&err, frame_size) => {
                     Err(workflow_peer_error(err.with_id(local_id)))
                 }
                 _ if workflow_write => Err(workflow_error(
@@ -910,6 +862,13 @@ impl Router {
                         waiter.command.method()
                     ))
                     .with_id(id.clone()))
+                }
+                Err(err) if matches!(waiter.command.as_ref(), Command::RootWorktreeBranches(_) | Command::RootWorktreeDiff(_)) => {
+                    if wire::fits_longest_id(frame_size, &local_id) {
+                        Err(root_worktree_error(err.with_id(local_id)))
+                    } else {
+                        Err(BridgeError::protocol("oversized root worktree error").with_id(local_id))
+                    }
                 }
                 Err(err) if matches!(
                     waiter.command.as_ref(),
@@ -936,17 +895,28 @@ impl Router {
                 Err(err) if err.diagnostic.is_some() || err.code.starts_with("workflow_") => {
                     return Err(BridgeError::protocol("unexpected workflow error"));
                 }
-                Err(err) if credential && !config_receipt_error(&err.code) => {
+                Err(mut err) if matches!(
+                    waiter.command.as_ref(),
+                    Command::RootTurns(_) | Command::RootTurnItems(_)
+                ) => {
+                    if wire::fits_longest_id(frame_size, &local_id) {
+                        err.failure = None;
+                        Err(history_error(err.with_id(local_id)))
+                    } else {
+                        Err(BridgeError::protocol("oversized turn history error").with_id(local_id))
+                    }
+                }
+                Err(err) if credential && (!allowed(&err) || !config_receipt_error(&err.code)) => {
                     return Err(BridgeError::protocol("invalid credential error"));
                 }
-                Err(err) if session && !session_receipt_error(&err.code) => {
+                Err(err) if session && (!allowed(&err) || !session_receipt_error(&err.code)) => {
                     return Err(BridgeError::protocol("invalid session write error"));
                 }
-                Err(err) if task_cancel && !task_cancel_receipt_error(&err.code) => {
+                Err(err) if task_cancel && (!allowed(&err) || !task_cancel_receipt_error(&err.code)) => {
                     return Err(BridgeError::protocol("invalid task cancellation error"));
                 }
                 Err(err) if profile => {
-                    if !profile_receipt_error(&err.code) {
+                    if !allowed(&err) || !profile_receipt_error(&err.code) {
                         return Err(BridgeError::protocol("invalid profile write error"));
                     }
                     Err(profile_error(err))
@@ -960,6 +930,9 @@ impl Router {
                     "subscription boundary preceded its request",
                 ));
             }
+            if matches!(&result, Err(err) if err.code == "slow_consumer") {
+                return Self::overflow(routes, id);
+            }
             if let Position::WorkflowBoundary(after) = stream.position {
                 match result {
                     Ok(Reply::WorkflowSubscribe(s))
@@ -968,12 +941,12 @@ impl Router {
                             && s.after_state_seq == after =>
                     {
                         stream.position = Position::WorkflowDeltas(after);
-                        let _ = stream.tx.send(Ok(StreamFrame::WorkflowBoundary(s)));
+                        let _ = stream.tx.try_send(Ok(StreamFrame::WorkflowBoundary(s)));
                     }
                     Err(err) => {
                         let _ = stream
                             .tx
-                            .send(Err(workflow_view_peer_error(err.with_id(id.clone()))));
+                            .try_send(Err(workflow_view_peer_error(err.with_id(id.clone()))));
                         routes.streams.remove(id);
                     }
                     _ => return Err(BridgeError::protocol("mismatched workflow subscription")),
@@ -1003,14 +976,14 @@ impl Router {
                         }
                         _ => return Err(BridgeError::protocol("invalid subscription boundary")),
                     };
-                    let _ = stream.tx.send(Ok(StreamFrame::Boundary(boundary)));
+                    let _ = stream.tx.try_send(Ok(StreamFrame::Boundary(boundary)));
                 }
                 Ok(_) => return Err(BridgeError::protocol("mismatched subscribe result")),
                 Err(err) if err.diagnostic.is_some() || err.code.starts_with("workflow_") => {
                     return Err(BridgeError::protocol("unexpected workflow error"));
                 }
                 Err(err) => {
-                    let _ = stream.tx.send(Err(err));
+                    let _ = stream.tx.try_send(Err(err));
                     routes.streams.remove(id);
                 }
             }
@@ -1041,9 +1014,16 @@ impl Router {
         id: &RequestId,
         err: BridgeError,
     ) -> BridgeResult<()> {
-        let charge = self.charge()?;
         let stream = routes.streams.remove(id).unwrap();
-        let _ = stream.tx.send(Ok(StreamFrame::WorkflowError(err, charge)));
+        let _ = stream.tx.try_send(Ok(StreamFrame::WorkflowError(err)));
+        Ok(())
+    }
+
+    fn overflow(routes: &mut Routes, id: &RequestId) -> BridgeResult<()> {
+        // Independent of the data channel, including when the bridge is
+        // waiting for a WebView acknowledgement or a root_view RPC.
+        let stream = routes.streams.remove(id).unwrap();
+        stream.overflow.send_replace(true);
         Ok(())
     }
 
@@ -1053,55 +1033,50 @@ impl Router {
         id: &RequestId,
         tree: &CoreId,
         frame: StreamData,
+        bytes: usize,
     ) -> BridgeResult<()> {
         let Some(stream) = routes.streams.get_mut(id) else {
             return Ok(());
         };
-        if let Position::WorkflowDeltas(prev) = stream.position
-            && let StreamData::Workflow(delta) = &frame
-        {
-            if &stream.tree != tree || prev != delta.prev_state_seq {
-                return self.workflow_gap(routes, id);
-            }
-            stream.position = Position::WorkflowDeltas(delta.state_seq);
-            let _ = stream.tx.send(Ok(StreamFrame::Data(frame, self.charge()?)));
-            return Ok(());
-        }
-        if &stream.tree != tree {
-            return Err(BridgeError::protocol(
-                "subscription frame belongs to a different tree",
-            ));
-        }
         let seq = frame.sequence();
-        match (&stream.position, &frame) {
-            (Position::Snapshot(head), StreamData::Snapshot(_)) if seq == *head => {}
-            (Position::Events(previous), StreamData::Event(_)) if Some(seq) == previous.next() => {}
+        let frames = match (&stream.position, &frame) {
+            (Position::WorkflowDeltas(prev), StreamData::Workflow(delta)) => {
+                if &stream.tree != tree || *prev != delta.prev_state_seq {
+                    return self.workflow_gap(routes, id);
+                }
+                stream.position = Position::WorkflowDeltas(seq);
+                1
+            }
+            _ if &stream.tree != tree => {
+                return Err(BridgeError::protocol("subscription frame belongs to a different tree"));
+            }
+            (Position::Snapshot(head), StreamData::Snapshot(_)) if seq == *head => 1,
+            (Position::Events(prev), StreamData::Event(_)) if Some(seq) == prev.next() => 1,
+            (Position::Events(prev), StreamData::EventsBatch(events))
+                if Some(events[0].seq) == prev.next() => events.len(),
             (Position::Boundary(_), _) => {
-                return Err(BridgeError::protocol(
-                    "stream frame preceded its subscription boundary",
-                ));
+                return Err(BridgeError::protocol("stream frame preceded its subscription boundary"));
             }
             _ => {
-                return Err(BridgeError::protocol(
-                    "stream sequence does not match its subscription boundary",
-                ));
+                return Err(BridgeError::protocol("stream sequence does not match its subscription boundary"));
             }
+        };
+        if !stream.position.workflow() {
+            stream.position = Position::Events(seq);
         }
-        stream.position = Position::Events(seq);
-        let _ = stream.tx.send(Ok(StreamFrame::Data(frame, self.charge()?)));
+        let mut used = stream.budget.lock().unwrap();
+        if used.frames + frames > MAX_STREAM_FRAMES || used.bytes + bytes > MAX_STREAM_BYTES {
+            drop(used);
+            return Self::overflow(routes, id);
+        }
+        used.frames += frames;
+        used.bytes += bytes;
+        drop(used);
+        let charge = FrameCharge { budget: stream.budget.clone(), frames, bytes };
+        if stream.tx.try_send(Ok(StreamFrame::Data(frame, charge))).is_err() {
+            return Self::overflow(routes, id);
+        }
         Ok(())
-    }
-
-    fn charge(&self) -> BridgeResult<FrameCharge> {
-        let prior = self.buffered.fetch_add(1, Ordering::Relaxed);
-        let charge = FrameCharge(self.buffered.clone());
-        if prior >= MAX_STREAM_FRAMES {
-            return Err(BridgeError::local(
-                "slow_consumer",
-                "connection exceeded its 96-frame stream budget",
-            ));
-        }
-        Ok(charge)
     }
 }
 
@@ -1127,9 +1102,22 @@ async fn pump(io: Stream, router: Arc<Router>, mut input: mpsc::Receiver<Packet>
             }
         } => reason,
         result = async {
-            while let Some(packet) = input.recv().await {
-                if router.begin_write(&packet.id) {
-                    wire::write_ready(&mut write, &packet.bytes).await?;
+            loop {
+                tokio::select! {
+                    packet = input.recv() => {
+                        let Some(packet) = packet else { break };
+                        if router.begin_write(&packet.id) {
+                            wire::write_ready(&mut write, &packet.bytes).await?;
+                        }
+                    }
+                    _ = router.confirm_ready.notified() => {
+                        if let Some((id, seq)) = router.next_confirmation() {
+                            let raw = wire::encode_applied(&id, seq)?;
+                            wire::write_ready(&mut write, &raw).await?;
+                            // Notify coalesces wakeups. Recheck the other streams.
+                            router.confirm_ready.notify_one();
+                        }
+                    }
                 }
             }
             Err::<(), _>(BridgeError::local("closed", "Core writer was closed"))

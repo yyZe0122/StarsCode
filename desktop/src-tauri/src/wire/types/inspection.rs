@@ -54,7 +54,7 @@ fn valid_provider(id: &str) -> bool {
 }
 
 fn validate_timeout(timeout_ms: Option<u16>) -> BridgeResult<()> {
-    if timeout_ms.is_some_and(|ms| !(1..=10000).contains(&ms)) {
+    if timeout_ms.is_some_and(|ms| !(1..=30000).contains(&ms)) {
         return Err(BridgeError::invalid("invalid inspection timeout"));
     }
     Ok(())
@@ -74,7 +74,7 @@ macro_rules! provider_params {
             pub(crate) fn validate(&self, ack: Option<&Negotiated>) -> BridgeResult<()> {
                 // Only the desktop's main ACK determines whether a revision is
                 // mandatory. The wire format itself permits inspection-only clients.
-                let managed = ack.is_some_and(|a| a.supports(Capability::ConfigManage));
+                let managed = ack.is_some_and(|a| a.supports(Capability::Profiles));
                 if !valid_provider(&self.provider_id)
                     || self.expected_revision.as_ref().map_or(managed, |r| r.trim().is_empty())
                 {
@@ -362,7 +362,7 @@ impl PresetModelsDiscoverReport {
 fn valid_discovery(state: DiscoveryState, ids: &[String], reason: Option<&str>) -> bool {
     reason.is_none_or(inspection_reason)
         && (state != DiscoveryState::Unsupported || ids.is_empty())
-        && ids.len() <= 512
+        && ids.len() <= 1024
         && ids.windows(2).all(|pair| pair[0] < pair[1])
         && ids.iter().all(|id| valid_model_id(id))
 }

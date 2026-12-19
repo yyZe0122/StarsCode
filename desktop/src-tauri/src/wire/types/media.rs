@@ -402,7 +402,7 @@ impl StartTurnParams {
                 || h.base_seq == super::Sequence::ZERO
                 || !super::valid_handoff_body(&h.body)
                 || !digest(&h.confirmation_sha256)
-        }) || self.input.len() > crate::wire::MAX_PAYLOAD
+        })
             // Text turns may also replay video or authorize a drawing tool.
             || !matches!(
                 self.driver.as_deref(),

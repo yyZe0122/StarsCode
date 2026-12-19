@@ -7,9 +7,10 @@ fn result(value: Value) -> Value {
 
 fn ack() -> Negotiated {
     Negotiated {
-        major: 1,
-        minor: 7,
-        capabilities: SHARED_CAPABILITIES.to_vec(),
+        major: MAJOR,
+        minor: MINOR,
+        mode: Mode::Persistent,
+        capabilities: vec![Capability::Core],
         instance_id: INSTANCE.parse().unwrap(),
     }
 }
@@ -51,6 +52,7 @@ fn context(input: &str) -> Value {
 
 fn preview() -> Value {
     let source = json!({"driver":"native","provider":"test","model":"test/m","role":"general",
+        "permission_tier":"work","permission_rules":{"sha256":"a".repeat(64),"restricted":false},
         "requested_mode":"agent","effective_mode":"agent","effective_permission":15,"backend_ref":"native"});
     let mut target = source.clone();
     target["driver"] = json!("codex");
@@ -65,7 +67,7 @@ fn preview() -> Value {
 #[test]
 fn grants_and_private_event_shapes() {
     let read = Command::ReadSharedContext(serde_json::from_value(query()).unwrap());
-    for &missing in SHARED_CAPABILITIES {
+    for missing in [Capability::Core] {
         let mut granted = ack();
         granted.capabilities.retain(|cap| *cap != missing);
         assert!(!granted.supports_shared_context());
@@ -76,19 +78,15 @@ fn grants_and_private_event_shapes() {
                 .check_shared_context(&granted)
                 .is_err()
         );
-        if missing != Capability::SharedContext {
-            let mut names: Vec<_> = granted.capabilities.iter().map(|c| c.name()).collect();
-            names.extend(["root_view", "tree"]);
-            let Frame::HelloAck(raw)=parse(&json!({"kind":"hello_ack","major":1,"minor":7,"instance_id":INSTANCE,"capabilities":names})).unwrap() else {panic!()};
-            assert_eq!(verify_ack(raw).unwrap_err().code, "protocol_error");
-        }
+
     }
     let mut anti = query();
     anti["target"]["driver"] = json!("antigravity");
     let read = Command::ReadSharedContext(serde_json::from_value(anti).unwrap());
-    assert!(read.require_capabilities(&ack()).is_err());
     let mut granted = ack();
-    granted.capabilities.push(Capability::OfficialLocalAuth);
+    granted.mode = Mode::Ephemeral;
+    assert!(read.require_capabilities(&granted).is_err());
+    granted.mode = Mode::Persistent;
     read.require_capabilities(&granted).unwrap();
     for payload in [
         json!({"import":{"refs":[]}}),
@@ -313,7 +311,7 @@ fn import_result_must_agree_with_route_and_delivery() {
     let mut restricted = ack();
     restricted
         .capabilities
-        .retain(|c| *c != Capability::SharedContext);
+        .retain(|c| *c != Capability::Core);
     assert!(pending.check_shared_context(&restricted).is_err());
     r["state"] = json!("unconfirmed");
     receipt(&r).unwrap();
@@ -369,6 +367,7 @@ fn confirmation_question_and_manifest_are_bound_even_at_both_limits() {
     let bytes = encode_request(&ack(), &"req".parse().unwrap(), &cmd).unwrap();
     let content = 6 * (MAX_PAYLOAD + MAX_HANDOFF_BODY);
     assert_eq!(MAX_PREVIEW_PAYLOAD, 31 << 20);
+    assert_eq!(MAX_START_PAYLOAD, 37 << 20);
     assert_eq!(content + MAX_PAYLOAD, 37 << 20);
     assert!(bytes.len() > content && bytes.len() <= content + MAX_PAYLOAD + 4);
     let Command::StartTurn(mut oversized) = cmd else {
@@ -408,7 +407,7 @@ fn confirmation_question_and_manifest_are_bound_even_at_both_limits() {
 }
 
 #[test]
-fn extra_room_is_only_for_escaped_handoff_text() {
+fn extra_room_is_only_for_escaped_turn_input_and_handoff_text() {
     let id = "req".parse().unwrap();
     let mut v = preview();
     let text = format!("{}中", "x".repeat(MAX_HANDOFF_BODY - 3));
@@ -435,15 +434,24 @@ fn extra_room_is_only_for_escaped_handoff_text() {
     q.body = Some("body".into());
     q.workspace = "w".repeat(MAX_PAYLOAD);
     assert!(encode_request(&ack(), &id, &Command::PrepareHandoff(q)).is_err());
-    let ordinary = json!({"workspace":"work","input":"x".repeat(MAX_PAYLOAD)});
-    assert!(
-        encode_request(
-            &ack(),
-            &id,
-            &Command::StartTurn(serde_json::from_value(ordinary).unwrap())
-        )
-        .is_err()
-    );
+    let oversized = json!({"workspace":std::env::temp_dir().join("w".repeat(MAX_PAYLOAD)),"session_id":TREE,
+        "driver":"codex","model":"test/a","input":"q","handoff":{
+            "confirmed":true,"base_seq":"9","body":"summary","confirmation_sha256":"b".repeat(64),
+            "context":context("q"),"action":"replace","confirm_new":true
+        }});
+    let start = Command::StartTurn(serde_json::from_value(oversized).unwrap());
+    start.validate(Some(&ack())).unwrap();
+    assert!(encode_request(&ack(), &id, &start).is_err());
+    for (unit, encoded_bytes) in [("x", 1), ("\x01", 6)] {
+        let ordinary = json!({"workspace":"work","input":unit.repeat(generated::MAX_INPUT_BYTES)});
+        let mut turn: StartTurnParams = serde_json::from_value(ordinary).unwrap();
+        let frame = encode_request(&ack(), &id, &Command::StartTurn(turn.clone())).unwrap();
+        let payload = frame.len() - 4;
+        assert!(payload > generated::MAX_INPUT_BYTES * encoded_bytes);
+        assert!(payload <= generated::MAX_TURN_PAYLOAD);
+        turn.input.push('x');
+        assert!(encode_request(&ack(), &id, &Command::StartTurn(turn)).is_err());
+    }
     let invalid = br#"{"tree_id":"11111111111111111111111111111111","workspace":"work","driver":"codex","model":"p/m","body":"\uD800"}"#;
     assert!(serde_json::from_slice::<PrepareHandoffParams>(invalid).is_err());
 }

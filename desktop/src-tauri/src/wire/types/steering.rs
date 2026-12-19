@@ -3,15 +3,9 @@ use std::{collections::HashSet, fmt};
 use serde::{Deserialize, Deserializer, Serialize, de};
 
 use super::{
-    BridgeError, BridgeResult, Capability, CoreId, HistoryInput, RequestId, Sequence,
+    BridgeError, BridgeResult, CoreId, HistoryInput, RequestId, Sequence,
     deserialize_object, history::INLINE_BYTES, history_error, present, profiles::profile_object,
 };
-
-pub(crate) const STEERING_CAPABILITIES: &[Capability] = &[
-    Capability::TurnSteering,
-    Capability::RootHistory,
-    Capability::TaskHistory,
-];
 
 profile_object!(SteerTurnParams {
     workspace: String,
@@ -146,6 +140,8 @@ pub(crate) fn steer_receipt_error(code: &str) -> bool {
             | "not_found"
             | "invalid_workspace"
             | "unsupported_session"
+            | "session_archived"
+            | "not_archived"
             | "unsupported_command"
             | "core_closing"
     )

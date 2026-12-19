@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -11,7 +11,7 @@ use crate::client::{
 };
 use crate::endpoint::Endpoint;
 use crate::wire::types::*;
-use crate::wire::{Command, Reply};
+use crate::wire::{Command, Reply, MAX_INFLIGHT_BATCHES};
 
 mod inspection;
 mod logs;
@@ -33,11 +33,17 @@ pub enum SubscriptionFrame {
     Boundary {
         subscription_id: RequestId,
         boundary: SubscriptionBoundary,
+        after_seq: Sequence,
     },
     Event {
         subscription_id: RequestId,
         tree_id: CoreId,
         event: TreeEvent,
+    },
+    EventsBatch {
+        subscription_id: RequestId,
+        tree_id: CoreId,
+        events: Vec<TreeEvent>,
     },
     Snapshot {
         subscription_id: RequestId,
@@ -49,6 +55,13 @@ pub enum SubscriptionFrame {
         subscription_id: RequestId,
         error: Option<BridgeError>,
     },
+}
+
+impl SubscriptionFrame {
+    /// One boundary, the application window and a reserved terminal slot.
+    pub fn channel() -> (mpsc::Sender<Self>, mpsc::Receiver<Self>) {
+        mpsc::channel(MAX_INFLIGHT_BATCHES + 2)
+    }
 }
 
 #[derive(Serialize)]
@@ -137,6 +150,16 @@ impl Bridge {
         self.inner.close();
     }
 
+    pub async fn get_command_receipt(
+        &self,
+        params: GetCommandReceiptParams,
+    ) -> BridgeResult<GetCommandReceiptResult> {
+        let Reply::GetCommandReceipt(result) = self.query(Command::GetCommandReceipt(params)).await? else {
+            unreachable!()
+        };
+        Ok(result)
+    }
+
     pub async fn list_roots(&self, params: ListRootsParams) -> BridgeResult<ListRootsResult> {
         let Reply::ListRoots(result) = self.query(Command::ListRoots(params)).await? else {
             unreachable!()
@@ -218,10 +241,153 @@ impl Bridge {
         if &client.negotiated.instance_id != instance {
             return Err(error("instance_changed"));
         }
-        if !client.negotiated.supports(capability) {
+        if client.negotiated.mode != Mode::Persistent || !client.negotiated.supports(capability) {
             return Err(error("unsupported_command"));
         }
         Ok(client)
+    }
+
+    async fn checkpoint_request(
+        &self,
+        instance: &CoreId,
+        command: Command,
+    ) -> BridgeResult<CheckpointReply> {
+        let client = self.inner.current()?;
+        if &client.negotiated.instance_id != instance {
+            return Err(BridgeError::local("instance_changed", ""));
+        }
+        let result = if matches!(
+            command,
+            Command::RewindApply(_) | Command::WorkflowGateAnswer(_)
+        ) {
+            let request = FrozenRequest::new(&client.negotiated, command)?;
+            self.send_write(client.clone(), request)
+                .await
+                .map_err(ExchangeError::into_error)
+        } else {
+            let result = client.query(command).await;
+            if !Arc::ptr_eq(&client, &self.inner.current()?) {
+                return Err(BridgeError::local("instance_changed", ""));
+            }
+            result
+        };
+        match result {
+            Ok(Reply::Checkpoint(page)) => Ok(page),
+            Ok(_) => Err(BridgeError::protocol("unexpected checkpoint reply")),
+            Err(mut err) => {
+                err.detail = None;
+                err.failure = None;
+                err.diagnostic = None;
+                Err(err)
+            }
+        }
+    }
+
+    pub async fn turn_diff(
+        &self,
+        instance: &CoreId,
+        params: TurnDiffParams,
+    ) -> BridgeResult<CheckpointReply> {
+        self.checkpoint_request(instance, Command::TurnDiff(params))
+            .await
+    }
+
+    pub async fn rewind_preview(
+        &self,
+        instance: &CoreId,
+        params: RewindPreviewParams,
+    ) -> BridgeResult<CheckpointReply> {
+        self.checkpoint_request(instance, Command::RewindPreview(params))
+            .await
+    }
+
+    pub async fn rewind_apply(
+        &self,
+        instance: &CoreId,
+        params: RewindApplyParams,
+    ) -> BridgeResult<CheckpointReply> {
+        self.checkpoint_request(instance, Command::RewindApply(params))
+            .await
+    }
+
+    pub async fn workflow_gate_preview(
+        &self,
+        instance: &CoreId,
+        params: WorkflowGatePreviewParams,
+    ) -> BridgeResult<CheckpointReply> {
+        self.checkpoint_request(instance, Command::WorkflowGatePreview(params))
+            .await
+    }
+
+    pub async fn workflow_gate_answer(
+        &self,
+        instance: &CoreId,
+        params: WorkflowGateAnswerParams,
+    ) -> BridgeResult<CheckpointReply> {
+        self.checkpoint_request(instance, Command::WorkflowGateAnswer(params))
+            .await
+    }
+
+    async fn root_worktree_request(
+        &self,
+        instance: &CoreId,
+        command: Command,
+    ) -> BridgeResult<Reply> {
+        let client = self.workspace_git_client(instance, Capability::Core)?;
+        if matches!(command, Command::RootWorktreeCreate(_) | Command::RootWorktreeClean(_)) {
+            let request = FrozenRequest::new(&client.negotiated, command).map_err(root_worktree_error)?;
+            return self.send_write(client, request).await
+                .map_err(|error| root_worktree_error(error.into_error()));
+        }
+        let reply = client.query(command).await.map_err(root_worktree_error)?;
+        if !Arc::ptr_eq(&client, &self.inner.current().map_err(root_worktree_error)?) {
+            return Err(root_worktree_error(BridgeError::local("instance_changed", "")));
+        }
+        Ok(reply)
+    }
+
+    pub async fn root_worktree_branches(
+        &self,
+        instance: &CoreId,
+        params: RootWorktreeBranchesParams,
+    ) -> BridgeResult<RootWorktreeListing> {
+        let Reply::RootWorktreeBranches(value) = self
+            .root_worktree_request(instance, Command::RootWorktreeBranches(params)).await?
+        else { unreachable!() };
+        Ok(value)
+    }
+
+    pub async fn root_worktree_create(
+        &self,
+        instance: &CoreId,
+        params: RootWorktreeCreateParams,
+    ) -> BridgeResult<RootWorktreeCreated> {
+        let Reply::RootWorktreeCreate(value) = self
+            .root_worktree_request(instance, Command::RootWorktreeCreate(params)).await?
+        else { unreachable!() };
+        Ok(value)
+    }
+
+    pub async fn root_worktree_diff(
+        &self,
+        instance: &CoreId,
+        params: RootWorktreeDiffParams,
+    ) -> BridgeResult<RootWorktreeDiffPage> {
+        let Reply::RootWorktreeDiff(value) = self
+            .root_worktree_request(instance, Command::RootWorktreeDiff(params)).await?
+        else { unreachable!() };
+        Ok(value)
+    }
+
+    pub async fn root_worktree_clean(
+        &self,
+        instance: &CoreId,
+        params: RootWorktreeCleanParams,
+    ) -> BridgeResult<RootWorktreeCleaned> {
+        let Reply::RootWorktreeClean(value) = self
+            .root_worktree_request(instance, Command::RootWorktreeClean(params)).await?
+        else { unreachable!() };
+        Ok(value)
     }
 
     pub async fn workspace_diff(
@@ -229,7 +395,7 @@ impl Bridge {
         instance: &CoreId,
         params: &str,
     ) -> BridgeResult<WorkspaceDiffPage> {
-        let client = self.workspace_git_client(instance, Capability::WorkspaceDiff)?;
+        let client = self.workspace_git_client(instance, Capability::Inspection)?;
         // Decode only after checking the ACK of the client that will send this query.
         let params = serde_json::from_str(params)
             .map_err(|_| workspace_diff_error(BridgeError::protocol("")))?;
@@ -273,7 +439,7 @@ impl Bridge {
         instance: &CoreId,
         params: &str,
     ) -> BridgeResult<WorkspaceGitSummaryPage> {
-        let client = self.workspace_git_client(instance, Capability::WorkspaceGitSummary)?;
+        let client = self.workspace_git_client(instance, Capability::Inspection)?;
         let params = serde_json::from_str(params)
             .map_err(|_| workspace_diff_error(BridgeError::protocol("")))?;
         let Reply::WorkspaceGitSummary(page) = client
@@ -296,7 +462,7 @@ impl Bridge {
     ) -> BridgeResult<RequestId> {
         self.inner
             .current()
-            .and_then(|client| client.reserve_write(Capability::SessionManage, method, instance))
+            .and_then(|client| client.reserve_write(Capability::Core, method, instance))
             .map_err(session_manage_error)
     }
 
@@ -318,6 +484,33 @@ impl Bridge {
             .await
     }
 
+    pub async fn set_root_archived(
+        &self,
+        ticket: RequestId,
+        params: SetRootArchivedParams,
+    ) -> BridgeResult<()> {
+        self.session_write(ticket, Command::SetRootArchived(params))
+            .await
+    }
+
+    pub async fn set_root_pinned(
+        &self,
+        ticket: RequestId,
+        params: SetRootPinnedParams,
+    ) -> BridgeResult<()> {
+        self.session_write(ticket, Command::SetRootPinned(params))
+            .await
+    }
+
+    pub async fn resolve_root_run(
+        &self,
+        ticket: RequestId,
+        params: ResolveRootRunParams,
+    ) -> BridgeResult<()> {
+        self.session_write(ticket, Command::ResolveRootRun(params))
+            .await
+    }
+
     pub fn reserve_steering(
         &self,
         method: &'static str,
@@ -325,7 +518,7 @@ impl Bridge {
     ) -> BridgeResult<RequestId> {
         self.inner
             .current()
-            .and_then(|client| client.reserve_write(Capability::TurnSteering, method, instance))
+            .and_then(|client| client.reserve_write(Capability::Core, method, instance))
             .map_err(steering_error)
     }
 
@@ -371,7 +564,7 @@ impl Bridge {
     ) -> BridgeResult<RequestId> {
         self.inner
             .current()
-            .and_then(|client| client.reserve_write(Capability::TaskCancel, method, instance))
+            .and_then(|client| client.reserve_write(Capability::Core, method, instance))
             .map_err(session_manage_error)
     }
 
@@ -421,6 +614,24 @@ impl Bridge {
         Ok(result)
     }
 
+    pub async fn root_turns(&self, params: RootTurnsParams) -> BridgeResult<RootTurnsPage> {
+        let Reply::RootTurns(page) = self.history_page(Command::RootTurns(params)).await? else {
+            unreachable!()
+        };
+        Ok(page)
+    }
+
+    pub async fn root_turn_items(
+        &self,
+        params: RootTurnItemsParams,
+    ) -> BridgeResult<RootTurnItemsPage> {
+        let Reply::RootTurnItems(page) = self.history_page(Command::RootTurnItems(params)).await?
+        else {
+            unreachable!()
+        };
+        Ok(page)
+    }
+
     pub async fn task_history(&self, params: TaskHistoryParams) -> BridgeResult<TaskHistoryPage> {
         let Reply::TaskHistory(page) = self.history_page(Command::TaskHistory(params)).await?
         else {
@@ -431,19 +642,10 @@ impl Bridge {
 
     async fn history_page(&self, command: Command) -> BridgeResult<Reply> {
         let client = self.inner.current().map_err(history_error)?;
-        let restricted = client
-            .negotiated
-            .supports(Capability::ProfileModelCandidates)
-            || client.negotiated.supports(Capability::TurnSteering);
-        if !restricted
-            && matches!(&command, Command::RootHistory(p) if !p.include_input && !p.include_media)
-        {
-            return client.query(command).await;
-        }
         let reply = client.query(command).await.map_err(history_error)?;
         // The reply may already have left the router when a new ACK retires
         // this connection. Never deliver its projection under the new grant.
-        if restricted && !Arc::ptr_eq(&client, &self.inner.current().map_err(history_error)?) {
+        if !Arc::ptr_eq(&client, &self.inner.current().map_err(history_error)?) {
             return Err(history_error(BridgeError::local("not_connected", "")));
         }
         Ok(reply)
@@ -479,6 +681,20 @@ impl Bridge {
             unreachable!()
         };
         Ok(*view)
+    }
+
+    pub async fn mcp_probe(&self, instance: &CoreId, params: McpProbeParams) -> BridgeResult<McpProbeReport> {
+        let client = self.inner.current().map_err(inspection_error)?;
+        if &client.negotiated.instance_id != instance {
+            return Err(inspection_error(BridgeError::local("instance_changed", "")));
+        }
+        let Reply::ConfigGet(view) = client.query(Command::McpProbe(params)).await.map_err(inspection_error)? else {
+            unreachable!()
+        };
+        if !Arc::ptr_eq(&client, &self.inner.current().map_err(inspection_error)?) {
+            return Err(inspection_error(BridgeError::local("not_connected", "")));
+        }
+        view.mcp_probe.ok_or_else(|| BridgeError::protocol("missing MCP probe result"))
     }
 
     async fn query_model_rule(&self, instance: &CoreId, command: Command) -> BridgeResult<Reply> {
@@ -521,7 +737,7 @@ impl Bridge {
         self.inner
             .current()
             .and_then(|client| {
-                client.reserve_write(Capability::ModelRules, "model_rule_save", instance)
+                client.reserve_write(Capability::Profiles, "model_rule_save", instance)
             })
             .map_err(model_rule_error)
     }
@@ -547,7 +763,7 @@ impl Bridge {
     ) -> BridgeResult<RequestId> {
         self.inner
             .current()
-            .and_then(|client| client.reserve_write(Capability::ConfigManage, method, instance))
+            .and_then(|client| client.reserve_write(Capability::Profiles, method, instance))
             .map_err(config_error)
     }
 
@@ -623,11 +839,11 @@ impl Bridge {
             unreachable!()
         };
         if detail.profile.uses_candidates()
-            && !client.negotiated.supports(Capability::ProfileModelCandidates)
+            && !client.negotiated.supports(Capability::Profiles)
         {
             return Err(profile_error(BridgeError::local(
                 "unsupported_command",
-                "profile_model_candidates required",
+                "profile candidates require profiles",
             )));
         }
         Ok(*detail)
@@ -641,7 +857,7 @@ impl Bridge {
         self.inner
             .current()
             .and_then(|client| {
-                client.reserve_write(Capability::AgentProfilesManage, method, instance)
+                client.reserve_write(Capability::Profiles, method, instance)
             })
             .map_err(profile_error)
     }
@@ -732,7 +948,7 @@ impl Bridge {
     ) -> BridgeResult<RequestId> {
         self.inner
             .current()
-            .and_then(|client| client.reserve_write(Capability::WorkflowsManage, method, instance))
+            .and_then(|client| client.reserve_write(Capability::Workflows, method, instance))
             .map_err(workflow_error)
     }
 
@@ -795,7 +1011,7 @@ impl Bridge {
     pub fn subscribe_open(
         &self,
         params: SubscribeParams,
-        frames: mpsc::UnboundedSender<SubscriptionFrame>,
+        frames: mpsc::Sender<SubscriptionFrame>,
     ) -> BridgeResult<RequestId> {
         let slot = self.inner.slot.lock().unwrap();
         let client = slot.current()?;
@@ -868,7 +1084,7 @@ impl Bridge {
                 workflow,
                 allow_reconnect,
                 applied,
-                pending: None,
+                pending: VecDeque::new(),
                 retire,
                 acknowledged,
             },
@@ -886,7 +1102,7 @@ impl Bridge {
         Ok(id)
     }
 
-    /// Acknowledges only the current wire ID and its sole delivered sequence.
+    /// Confirms a contiguous prefix of complete deliveries on the current wire ID.
     pub fn subscribe_applied(
         &self,
         subscription_id: &RequestId,
@@ -914,12 +1130,16 @@ impl Bridge {
                 "subscription connection was lost",
             ));
         }
-        if state.pending.as_ref().map(|(pending, _)| *pending) != Some(seq) {
-            return Err(BridgeError::invalid(
-                "sequence does not match the delivered frame",
-            ));
+        if !workflow && seq != Sequence::ZERO && seq <= state.applied {
+            return Ok(());
         }
-        state.pending = None;
+        let Some(end) = state.pending.iter().position(|(last, _)| *last == seq) else {
+            return Err(BridgeError::invalid("sequence was not delivered on this stream"));
+        };
+        if !workflow {
+            state.client.applied(subscription_id, seq)?;
+        }
+        state.pending.drain(..=end);
         state.applied = seq;
         state.allow_reconnect = true;
         state.acknowledged.notify_one();
@@ -945,7 +1165,7 @@ impl Bridge {
         self.inner
             .current()
             .and_then(|client| {
-                client.reserve_write(Capability::WorkflowsRun, "workflow_start", instance)
+                client.reserve_write(Capability::Workflows, "workflow_start", instance)
             })
             .map_err(workflow_start_error)
     }
@@ -971,7 +1191,7 @@ impl Bridge {
     ) -> BridgeResult<RequestId> {
         self.inner
             .current()
-            .and_then(|client| client.reserve_write(Capability::WorkflowsControl, method, instance))
+            .and_then(|client| client.reserve_write(Capability::Workflows, method, instance))
             .map_err(workflow_control_error)
     }
 
@@ -1007,7 +1227,7 @@ impl Bridge {
         self.inner
             .current()
             .and_then(|client| {
-                client.reserve_write(Capability::MediaAttachments, "media_upload", instance)
+                client.reserve_write(Capability::Media, "media_upload", instance)
             })
             .map_err(profile_use_error)
     }
@@ -1033,7 +1253,7 @@ impl Bridge {
     ) -> BridgeResult<RequestId> {
         self.inner
             .current()
-            .and_then(|client| client.reserve_write(Capability::MediaAttachments, method, instance))
+            .and_then(|client| client.reserve_write(Capability::Media, method, instance))
             .map_err(profile_use_error)
     }
 
@@ -1131,7 +1351,7 @@ impl Bridge {
         self.inner
             .current()
             .and_then(|client| {
-                client.reserve_write(Capability::MediaExport, "media_export", instance)
+                client.reserve_write(Capability::Media, "media_export", instance)
             })
             .map_err(profile_use_error)
     }
@@ -1156,16 +1376,7 @@ impl Bridge {
             .and_then(|client| {
                 // Preparation contains no parameters. Check the complete combination
                 // once the original start_turn object is available, before writing.
-                let capability = if client.negotiated.supports(Capability::MediaAttachments) {
-                    Capability::MediaAttachments
-                } else if client.negotiated.supports(Capability::MediaOutput) {
-                    Capability::MediaOutput
-                } else if client.negotiated.supports_shared_context() {
-                    Capability::SharedContext
-                } else {
-                    Capability::AgentProfilesUse
-                };
-                client.reserve_write(capability, "start_turn", instance)
+                client.reserve_write(Capability::Core, "start_turn", instance)
             })
             .map_err(profile_use_error)
     }
@@ -1211,7 +1422,7 @@ impl Bridge {
         else {
             unreachable!()
         };
-        if result.media.is_some() && !client.negotiated.supports(Capability::MediaRead) {
+        if result.media.is_some() && !client.negotiated.supports(Capability::Media) {
             return Err(profile_use_error(BridgeError::protocol(
                 "unauthorized media",
             )));
@@ -1235,7 +1446,7 @@ impl Bridge {
         instance: &CoreId,
     ) -> BridgeResult<RequestId> {
         self.inner.current()
-            .and_then(|client| client.reserve_write(Capability::SharedContext, method, instance))
+            .and_then(|client| client.reserve_write(Capability::Core, method, instance))
             .map_err(shared_error)
     }
 
@@ -1566,18 +1777,20 @@ impl Inner {
     ) {
         let mut retired = stream.retired.clone();
         let error = loop {
+            let mut slow = feed.slow.clone();
             let outcome = tokio::select! {
                 biased;
                 _ = retired.wait_for(|value| *value) => break None,
                 _ = stream.frames.closed() => break None,
                 error = client.disconnected() => Err(error),
+                Ok(_) = slow.wait_for(|ended| *ended) => {
+                    Err(BridgeError::local("slow_consumer", "subscription budget exceeded"))
+                }
                 result = self.consume(&stream, &id, &client, &mut feed) => result,
             };
             drop(feed);
             let err = outcome.expect_err("subscription consumption ends on an error");
-            if err.code != "transport_error"
-                && !(err.code == "slow_consumer" && client.shared_overflow())
-            {
+            if err.code != "transport_error" {
                 break Some(err);
             }
             {
@@ -1585,7 +1798,7 @@ impl Inner {
                 let Some(active) = subscriptions.get_mut(&stream.logical_id) else {
                     break None;
                 };
-                active.pending = None;
+                active.pending.clear();
                 if active.workflow {
                     if !active.allow_reconnect {
                         break Some(err);
@@ -1620,7 +1833,7 @@ impl Inner {
                 Ok(next_feed) => feed = next_feed,
                 Err(err) => break Some(err),
             }
-            active.pending = None;
+            active.pending.clear();
             active.wire_id = new_id.clone();
             active.client = next.clone();
             id = new_id;
@@ -1674,33 +1887,28 @@ impl Inner {
             } else {
                 None
             };
-            let needs_ack = {
-                let mut subscriptions = self.subscriptions.lock().unwrap();
-                let state = subscriptions
-                    .get_mut(&stream.logical_id)
-                    .ok_or_else(closed)?;
-                state.pending =
-                    stream
-                        .frames
-                        .deliver(id, &stream.tree, state.applied, frame, root)?;
-                state.pending.is_some()
+            // A snapshot must be acknowledged at its own sequence before
+            // any newer delivery. Workflow deltas keep the predecessor fence.
+            let window = if matches!(&frame, StreamFrame::Data(StreamData::EventsBatch(_), _)) {
+                MAX_INFLIGHT_BATCHES
+            } else {
+                1
             };
-            if needs_ack {
-                loop {
-                    let acknowledged = stream.acknowledged.notified();
-                    let pending = self
-                        .subscriptions
-                        .lock()
-                        .unwrap()
-                        .get(&stream.logical_id)
-                        .ok_or_else(closed)?
-                        .pending
-                        .is_some();
-                    if !pending {
-                        break;
-                    }
-                    acknowledged.await;
+            {
+                let mut subscriptions = self.subscriptions.lock().unwrap();
+                let state = subscriptions.get_mut(&stream.logical_id).ok_or_else(closed)?;
+                if let Some(delivery) = stream.frames.deliver(id, &stream.tree, state.applied, frame, root)? {
+                    state.pending.push_back(delivery);
                 }
+            }
+            loop {
+                let acknowledged = stream.acknowledged.notified();
+                let outstanding = self.subscriptions.lock().unwrap()
+                    .get(&stream.logical_id).ok_or_else(closed)?.pending.len();
+                if outstanding < window {
+                    break;
+                }
+                acknowledged.await;
             }
         }
     }
@@ -1734,7 +1942,7 @@ struct ActiveSubscription {
     workflow: bool,
     allow_reconnect: bool,
     applied: Sequence,
-    pending: Option<(Sequence, FrameCharge)>,
+    pending: VecDeque<(Sequence, FrameCharge)>,
     retire: watch::Sender<bool>,
     acknowledged: Arc<Notify>,
 }
@@ -1744,7 +1952,7 @@ impl ActiveSubscription {
     fn unsubscribe(mut self) -> impl Future<Output = BridgeResult<()>> {
         self.client.retire_stream(&self.wire_id);
         self.retire.send_replace(true);
-        self.pending = None;
+        self.pending.clear();
         async move {
             let result = self.client.unsubscribe(self.wire_id).await;
             if self.workflow {
@@ -1766,13 +1974,13 @@ struct SubscriptionTask {
 }
 
 enum StreamSink {
-    Tree(mpsc::UnboundedSender<SubscriptionFrame>),
+    Tree(mpsc::Sender<SubscriptionFrame>),
     Workflow(mpsc::UnboundedSender<WorkflowFrame>),
 }
 
 impl StreamSink {
-    // Called under the subscription lock. Install exactly one pending
-    // charge before the window can acknowledge even an early delivery.
+    // Called under the subscription lock. Reserve one slot for Ended
+    // even when a reconnect interrupts an unresponsive WebView.
     fn deliver(
         &self,
         id: &RequestId,
@@ -1781,13 +1989,17 @@ impl StreamSink {
         frame: StreamFrame,
         root: Option<Box<RootView>>,
     ) -> BridgeResult<Option<(Sequence, FrameCharge)>> {
+        if let Self::Tree(tx) = self && tx.capacity() <= 1 {
+            return Err(BridgeError::local("slow_consumer", "subscription channel is full"));
+        }
         let subscription_id = id.clone();
         let (data, charge) = match frame {
             StreamFrame::Boundary(boundary) => {
                 let Self::Tree(tx) = self else { unreachable!() };
-                tx.send(SubscriptionFrame::Boundary {
+                tx.try_send(SubscriptionFrame::Boundary {
                     subscription_id,
                     boundary,
+                    after_seq: applied,
                 })
                 .map_err(|_| closed())?;
                 return Ok(None);
@@ -1800,20 +2012,27 @@ impl StreamSink {
                     .map_err(|_| closed())?;
                 return Ok(None);
             }
-            StreamFrame::WorkflowError(error, _charge) => return Err(error),
+            StreamFrame::WorkflowError(error) => return Err(error),
             StreamFrame::Data(data, charge) => (data, charge),
         };
         let seq = data.sequence();
         match (self, data) {
             (Self::Tree(tx), StreamData::Event(event)) => tx
-                .send(SubscriptionFrame::Event {
+                .try_send(SubscriptionFrame::Event {
                     subscription_id,
                     tree_id: tree.clone(),
                     event,
                 })
                 .map_err(|_| closed())?,
+            (Self::Tree(tx), StreamData::EventsBatch(events)) => tx
+                .try_send(SubscriptionFrame::EventsBatch {
+                    subscription_id,
+                    tree_id: tree.clone(),
+                    events,
+                })
+                .map_err(|_| closed())?,
             (Self::Tree(tx), StreamData::Snapshot(snapshot)) => tx
-                .send(SubscriptionFrame::Snapshot {
+                .try_send(SubscriptionFrame::Snapshot {
                     subscription_id,
                     snapshot,
                     root_view: root.unwrap(),
@@ -1849,7 +2068,7 @@ impl StreamSink {
     ) {
         match self {
             Self::Tree(tx) => {
-                let _ = tx.send(SubscriptionFrame::Ended {
+                let _ = tx.try_send(SubscriptionFrame::Ended {
                     subscription_id,
                     error,
                 });

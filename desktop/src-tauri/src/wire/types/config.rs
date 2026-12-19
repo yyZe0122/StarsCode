@@ -54,6 +54,49 @@ config_request!(ConfigGetParams {
     model_key: Option<String>,
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     roles: Option<bool>,
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    mcp: Option<bool>,
+});
+
+config_request!(McpProbeParams {
+    server_id: String,
+    expected_revision: String,
+    workspace: String,
+});
+
+wire_enum!(
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+    pub enum McpTransport {
+        Stdio => "stdio",
+        Remote => "remote",
+        Http => "http",
+        Sse => "sse",
+    }
+);
+
+config_request!(PermissionFields {
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    deny: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    ask: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    allow: Option<Vec<String>>,
+});
+
+config_object!(McpServerFields {} optional {
+    enabled: bool => "enabled",
+    transport: McpTransport => "type",
+    command: String => "command",
+    args: Vec<String> => "args",
+    env: BTreeMap<String, CredentialRef> => "env",
+    url: String => "url",
+    headers: BTreeMap<String, CredentialRef> => "headers",
+    allow_tools: Vec<String> => "allow_tools",
+    deny_tools: Vec<String> => "deny_tools",
+});
+
+wire_object!(pub struct McpFields {
+    enabled: bool,
 });
 
 config_request!(ConfigInitParams {
@@ -112,6 +155,19 @@ wire_enum!(
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", try_from = "WireFields")]
 pub enum ConfigOperation {
+    SetPermissions {
+        fields: PermissionFields,
+    },
+    SetMcp {
+        fields: McpFields,
+    },
+    PutMcpServer {
+        server_id: String,
+        fields: McpServerFields,
+    },
+    DeleteMcpServer {
+        server_id: String,
+    },
     AddRole {
         role: ProfileId,
     },
@@ -145,6 +201,19 @@ impl TryFrom<WireFields> for ConfigOperation {
 
     fn try_from(mut args: WireFields) -> BridgeResult<Self> {
         let op = match args.take::<String>("op")?.as_str() {
+            "set_permissions" => Self::SetPermissions {
+                fields: args.take("fields")?,
+            },
+            "set_mcp" => Self::SetMcp {
+                fields: args.take("fields")?,
+            },
+            "put_mcp_server" => Self::PutMcpServer {
+                server_id: args.take("server_id")?,
+                fields: args.take("fields")?,
+            },
+            "delete_mcp_server" => Self::DeleteMcpServer {
+                server_id: args.take("server_id")?,
+            },
             "add_role" => Self::AddRole {
                 role: args.take("role")?,
             },
@@ -316,10 +385,45 @@ config_object!(ConfigView {
 } optional {
     models: CatalogBindings => "models",
     roles: Vec<ProfileId> => "roles",
+    permission_rules: super::PermissionRuleSummary => "permission_rules",
+    mcp: McpView => "mcp",
+    mcp_probe: McpProbeReport => "mcp_probe",
     provider: ProviderView => "provider",
     model: ModelFields => "model",
     diagnostic: ConfigDiagnostic => "diagnostic",
     failure: super::Failure => "failure",
+});
+
+wire_object!(pub struct McpView {
+    enabled: bool,
+    servers: BTreeMap<String, McpServerView>,
+});
+
+config_object!(McpServerView {
+    enabled: bool,
+    #[serde(rename = "type")]
+    transport: String,
+    args_set: bool,
+    url_redacted: bool,
+} optional {
+    command: String => "command",
+    env: BTreeMap<String, CredentialView> => "env",
+    url: String => "url",
+    headers: BTreeMap<String, CredentialView> => "headers",
+    allow_tools: Vec<String> => "allow_tools",
+    deny_tools: Vec<String> => "deny_tools",
+});
+
+wire_object!(pub struct McpProbeTool {
+    name: String,
+    allowed: bool,
+});
+
+wire_object!(pub struct McpProbeReport {
+    server_id: String,
+    workspace: String,
+    status: String,
+    tools: Vec<McpProbeTool>,
 });
 
 config_object!(ProviderView {
@@ -419,6 +523,7 @@ impl ConfigGetParams {
         if self
             .roles
             .is_some_and(|roles| !roles || self.provider_id.is_some())
+            || self.mcp.is_some_and(|mcp| !mcp || self.provider_id.is_some() || self.roles.is_some())
             || self.provider_id.as_deref() == Some("")
             || self
                 .model_key
@@ -515,6 +620,19 @@ fn custom_role(role: &ProfileId) -> bool {
 impl ConfigOperation {
     fn valid(&self, standalone: bool) -> bool {
         match self {
+            Self::SetPermissions { fields } => {
+                (fields.deny.is_some() || fields.ask.is_some() || fields.allow.is_some())
+                    && fields
+                        .deny
+                        .iter()
+                        .chain(&fields.ask)
+                        .chain(&fields.allow)
+                        .flatten()
+                        .all(|s| !s.trim().is_empty() && !s.chars().any(char::is_control))
+            }
+            Self::SetMcp { .. } => true,
+            Self::PutMcpServer { server_id, fields } => mcp_id(server_id) && fields.valid(),
+            Self::DeleteMcpServer { server_id } => mcp_id(server_id),
             Self::AddRole { role } => standalone && custom_role(role),
             Self::PutProvider {
                 provider_id: id,
@@ -535,6 +653,66 @@ impl ConfigOperation {
                     || model_provider(reference).is_some()
             }
         }
+    }
+}
+
+fn mcp_id(id: &str) -> bool {
+    !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
+}
+
+impl McpServerFields {
+    fn valid(&self) -> bool {
+        self.url.as_deref().is_none_or(public_url)
+            && self.env.as_ref().is_none_or(|vars| vars.keys().all(|k| env_key(k)))
+            && self.headers.as_ref().is_none_or(|headers| headers.keys().all(|k| header_name(k)))
+            && self.command.as_ref().is_none_or(|s| !s.trim().is_empty() && !s.contains('\0'))
+            && self.args.iter().flatten().all(|s| !s.contains('\0'))
+            && self.allow_tools.iter().chain(&self.deny_tools).flatten().all(|p| !p.trim().is_empty())
+    }
+}
+
+impl McpServerView {
+    fn valid(&self, global: bool) -> bool {
+        let transport = match self.transport.as_str() {
+            "stdio" => self.url.is_none() && !self.url_redacted && self.headers.is_none(),
+            "remote" | "http" | "sse" => self.command.is_none() && !self.args_set && self.env.is_none(),
+            "" => !global,
+            _ => false,
+        };
+        transport && self.url.as_deref().is_none_or(public_url)
+            && self.env.iter().flatten().all(|(k, v)| env_key(k) && v.valid())
+            && self.headers.iter().flatten().all(|(k, v)| header_name(k) && v.valid())
+    }
+}
+
+impl McpProbeParams {
+    pub(crate) fn validate(&self) -> BridgeResult<()> {
+        if !mcp_id(&self.server_id) || !super::is_lower_hex(&self.expected_revision, 64) {
+            return Err(BridgeError::invalid("invalid MCP selection"));
+        }
+        super::workspace_diff::validate_workspace(&self.workspace)
+    }
+
+    pub(crate) fn matches(&self, view: &ConfigView) -> bool {
+        self.expected_revision == view.saved_revision && view.mcp_probe.as_ref().is_some_and(|r| {
+            self.server_id == r.server_id && self.workspace == r.workspace
+        })
+    }
+}
+
+impl McpProbeReport {
+    fn valid(&self) -> bool {
+        let mut names = std::collections::HashSet::new();
+        mcp_id(&self.server_id)
+            && super::workspace_diff::validate_workspace(&self.workspace).is_ok()
+            && match self.status.as_str() {
+                "ok" => self.tools.iter().all(|t| !t.name.is_empty()
+                    && !t.name.contains(['@', '?', '#']) && !t.name.contains("://")
+                    && !t.name.chars().any(|c| c.is_control() || c.is_whitespace())
+                    && names.insert(&t.name)),
+                "disabled" | "credential_unavailable" | "failed" | "invalid_response" => self.tools.is_empty(),
+                _ => false,
+            }
     }
 }
 
@@ -681,11 +859,6 @@ impl ProviderFields {
                 && (self.supported_efforts.is_some() || self.model_efforts.is_some())
     }
 
-    pub(crate) fn uses_turn_effort(&self) -> bool {
-        self.supported_efforts.is_some()
-            || self.model_efforts.is_some() && self.uses_local_command()
-    }
-
     pub(crate) fn requires_discovery(&self, local_allowed: bool) -> bool {
         self.model_efforts.is_some()
             && !self.uses_local_command()
@@ -825,6 +998,8 @@ impl ConfigView {
             .as_ref()
             .is_none_or(|p| params.provider_id.as_ref() == Some(&p.id))
             && (self.model.is_none() || params.model_key.is_some())
+            && self.mcp_probe.is_none()
+            && self.mcp.is_some() == (params.mcp == Some(true) && self.state == ConfigState::Editable)
             && self.roles.is_some()
                 == (params.roles == Some(true) && self.state == ConfigState::Editable)
     }
@@ -849,6 +1024,16 @@ impl ConfigView {
                 .is_some_and(|(file, diagnostic)| diagnostic.valid(file)),
         };
         if !state_valid
+            || self
+                .permission_rules
+                .as_ref()
+                .is_some_and(|rules| self.state != ConfigState::Editable || !rules.valid())
+            || (self.mcp.is_some() || self.mcp_probe.is_some())
+                && (self.state != ConfigState::Editable || self.provider.is_some() || self.model.is_some()
+                    || self.roles.is_some() || self.failure.is_some())
+            || self.mcp.as_ref().is_some_and(|m| self.mcp_probe.is_some()
+                || !m.servers.iter().all(|(id, server)| mcp_id(id) && server.valid(m.enabled)))
+            || self.mcp_probe.as_ref().is_some_and(|p| !p.valid())
             || self.failure.as_ref().is_some_and(|f| match &self.diagnostic {
                 Some(d) => !f.config_matches(&d.file, &d.code, d.offset),
                 None => self.state != ConfigState::Editable
