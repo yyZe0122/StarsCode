@@ -71,7 +71,7 @@ func (r TreeInputRef) fileName() string {
 }
 
 // The caller owns the staged tree or holds the published tree's exclusive lock.
-func (l *TreeLog) writeTreeInput(treeDir string, in TreeInput) error {
+func (l *SQLiteStore) writeTreeInput(treeDir string, in TreeInput) error {
 	data := []byte(in.text)
 	if !in.ref.Valid() || !in.ref.matches(data) {
 		return ErrInvalidTreeInput
@@ -116,7 +116,7 @@ func publishTreeInputFile(path string, data []byte) error {
 }
 
 // The caller supplies the reference from a verified, committed admission.
-func (l *TreeLog) readTreeInput(treeDir string, ref TreeInputRef) (string, error) {
+func (l *SQLiteStore) readTreeInput(treeDir string, ref TreeInputRef) (string, error) {
 	if !ref.Valid() {
 		return "", ErrInvalidTreeInput
 	}
@@ -143,7 +143,7 @@ func readTreeInputFile(path string, ref TreeInputRef) (string, error) {
 	return string(data), nil
 }
 
-func (l *TreeLog) treeInputDir(treeDir string, create bool) (string, error) {
+func (l *SQLiteStore) treeInputDir(treeDir string, create bool) (string, error) {
 	if !l.Persistent() || filepath.Clean(treeDir) != treeDir || filepath.Dir(treeDir) != l.dir {
 		return "", ErrInvalidTreeInput
 	}
@@ -164,4 +164,8 @@ func (l *TreeLog) treeInputDir(treeDir string, create bool) (string, error) {
 		err = checkTreeInputDir(dir, true)
 	}
 	return dir, err
+}
+
+func writeTreeFile(file *os.File, data []byte) error {
+	return errors.Join(writeSync(file, data, 0, file.Sync), file.Close())
 }

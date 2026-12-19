@@ -189,14 +189,9 @@ func TestMediaDiskRetryAndTreeDelete(t *testing.T) {
 	if data, err := cold.Read(ref.WorkspaceKey, ref.TreeID, ref); err != nil || string(data) != mediaTestPNG {
 		t.Fatalf("cold read: %v", err)
 	}
-	log := openTestTreeLog(t, s.configDir)
+	log := openObjectStore(t, s.configDir)
 	appendTestTree(t, log, testTreeID, 0, "true")
-	if moved, err := log.StageTreeDelete(t.Context(), "workspace", testTreeID, 1, nil, nil); err != nil || !moved {
-		t.Fatalf("stage delete: %v", err)
-	}
-	if done, err := log.FinishTreeDelete(t.Context(), "workspace", testTreeID, 1, nil); err != nil || !done {
-		t.Fatalf("finish delete: %v", err)
-	}
+	purgeObjectTree(t, log, 1)
 	requireDeleteAbsent(t, filepath.Dir(path))
 	if _, err := cold.Read(ref.WorkspaceKey, ref.TreeID, ref); err != ErrMediaStorage {
 		t.Fatalf("missing copy: %v", err)

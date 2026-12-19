@@ -21,9 +21,9 @@ func testTreeInput(t *testing.T, text string) TreeInput {
 	return in
 }
 
-func testTreeInputDir(t *testing.T) (*TreeLog, string) {
+func testTreeInputDir(t *testing.T) (*SQLiteStore, string) {
 	t.Helper()
-	log := openTestTreeLog(t, filepath.Join(t.TempDir(), "config"))
+	log := openObjectStore(t, filepath.Join(t.TempDir(), "config"))
 	dir := filepath.Join(log.dir, testTreeID)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatal(err)
@@ -31,7 +31,7 @@ func testTreeInputDir(t *testing.T) (*TreeLog, string) {
 	return log, dir
 }
 
-func requireTreeInput(t *testing.T, log *TreeLog, dir string, in TreeInput) {
+func requireTreeInput(t *testing.T, log *SQLiteStore, dir string, in TreeInput) {
 	t.Helper()
 	if err := log.writeTreeInput(dir, in); err != nil {
 		t.Fatal(err)
@@ -41,7 +41,7 @@ func requireTreeInput(t *testing.T, log *TreeLog, dir string, in TreeInput) {
 	}
 }
 
-func rejectTreeInput(t *testing.T, log *TreeLog, dir string, in TreeInput) {
+func rejectTreeInput(t *testing.T, log *SQLiteStore, dir string, in TreeInput) {
 	t.Helper()
 	if text, err := log.readTreeInput(dir, in.Ref()); text != "" || err != errTreeInputRead {
 		t.Fatalf("unsafe read returned %d bytes, %v", len(text), err)
@@ -128,7 +128,7 @@ func TestTreeInputInvalidBinding(t *testing.T) {
 }
 
 func TestTreeInputStagedPublication(t *testing.T) {
-	log := openTestTreeLog(t, t.TempDir())
+	log := openObjectStore(t, t.TempDir())
 	if err := os.MkdirAll(log.dir, 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -274,7 +274,7 @@ func TestTreeInputDirectoryLinks(t *testing.T) {
 	for i, name := range parts {
 		t.Run(name, func(t *testing.T) {
 			base := t.TempDir()
-			log := openTestTreeLog(t, filepath.Join(base, "config"))
+			log := openObjectStore(t, filepath.Join(base, "config"))
 			dir := filepath.Join(log.dir, testTreeID)
 			if err := os.MkdirAll(dir, 0o700); err != nil {
 				t.Fatal(err)
@@ -283,6 +283,9 @@ func TestTreeInputDirectoryLinks(t *testing.T) {
 			requireTreeInput(t, log, dir, in)
 			path := filepath.Join(base, filepath.Join(parts[:i+1]...))
 			target := filepath.Join(base, "outside")
+			if err := log.Close(); err != nil {
+				t.Fatal(err)
+			}
 			if err := os.Rename(path, target); err != nil {
 				t.Fatal(err)
 			}

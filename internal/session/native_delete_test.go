@@ -12,11 +12,13 @@ import (
 	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
-func nativeDeleteFixture(t *testing.T) (*TreeLog, *Store, NativeDeleteRef, NativeWorkspaceCheck) {
+func nativeDeleteFixture(t *testing.T) (*SQLiteStore, *Store, NativeDeleteRef, NativeWorkspaceCheck) {
 	t.Helper()
 	config := filepath.Join(t.TempDir(), "config")
-	log := openTestTreeLog(t, config)
-	appendTestTree(t, log, testTreeID, 0, "null")
+	log := openObjectStore(t, config)
+	if err := log.ensureCopies(testTreeID); err != nil {
+		t.Fatal(err)
+	}
 	s := openTestStore(t, filepath.Join(config, "platform", "v2", "native-sessions"))
 	workspace := t.TempDir()
 	info, err := os.Stat(workspace)
@@ -33,16 +35,16 @@ func nativeDeleteFixture(t *testing.T) (*TreeLog, *Store, NativeDeleteRef, Nativ
 	return log, s, ref, check
 }
 
-func nativePending(t *testing.T, log *TreeLog) string {
+func nativePending(t *testing.T, log *SQLiteStore) string {
 	t.Helper()
-	pending := filepath.Join(log.dir, ".delete-"+testTreeID)
+	pending := filepath.Join(log.dir, ".native-"+testTreeID)
 	if err := mkdirTreeInputs(pending); err != nil {
 		t.Fatal(err)
 	}
 	return pending
 }
 
-func moveTestTreeForNativeDelete(t *testing.T, log *TreeLog, pending string) {
+func moveTestTreeForNativeDelete(t *testing.T, log *SQLiteStore, pending string) {
 	t.Helper()
 	if err := renameDirExclusive(filepath.Join(log.dir, testTreeID), filepath.Join(pending, "tree")); err != nil {
 		t.Fatal(err)
@@ -337,6 +339,9 @@ func TestNativeDeleteRejectsLinks(t *testing.T) {
 				path = filepath.Dir(path)
 			}
 			outside := filepath.Join(t.TempDir(), "outside")
+			if err := log.Close(); err != nil {
+				t.Fatal(err)
+			}
 			if err := os.Rename(path, outside); err != nil {
 				t.Fatal(err)
 			}
@@ -395,7 +400,7 @@ func TestNativeDeleteRetryAfterMove(t *testing.T) {
 
 	// Reopen with just the caller's confirmed list. A static hard link in
 	// the pending object must block even after the original move succeeded.
-	log = openTestTreeLog(t, filepath.Dir(filepath.Dir(filepath.Dir(s.dir))))
+	log = openObjectStore(t, filepath.Dir(filepath.Dir(filepath.Dir(s.dir))))
 	retry := func() error { return log.cleanupNativeDelete(ctx, testTreeID, pending, targets, check) }
 	outside := filepath.Join(t.TempDir(), "linked")
 	if err := os.Link(filepath.Join(dst, logName), outside); err != nil {

@@ -39,7 +39,7 @@ func (ref NativeDeleteRef) matches(h *sessionHeader, check NativeWorkspaceCheck)
 }
 
 // Follow only the fixed storage components below the canonical config root.
-func (l *TreeLog) nativeDeleteRoot() (string, error) {
+func (l *SQLiteStore) nativeDeleteRoot() (string, error) {
 	if !l.Persistent() {
 		return "", ErrInvalidTreeInput
 	}
@@ -63,7 +63,7 @@ func nativeDirExists(dir string) (bool, error) {
 
 // The caller owns the idle tree. Never acquire a Store lease here: Acquire
 // repairs torn tails, and lockIO in writer mode can create a missing lock.
-func (l *TreeLog) preflightNativeDelete(ctx context.Context, refs []NativeDeleteRef, check NativeWorkspaceCheck) ([]nativeDeleteTarget, error) {
+func (l *SQLiteStore) preflightNativeDelete(ctx context.Context, refs []NativeDeleteRef, check NativeWorkspaceCheck) ([]nativeDeleteTarget, error) {
 	if len(refs) == 0 {
 		return nil, ioContextErr(ctx)
 	}
@@ -189,7 +189,7 @@ func (ref NativeDeleteRef) stageNativeDelete(src, dst string, check NativeWorksp
 
 // The caller confirms the manifest and removes the live tree first. pending
 // is its private staging directory under trees, named .<prefix>-<treeID>.
-func (l *TreeLog) cleanupNativeDelete(ctx context.Context, treeID, pending string, targets []nativeDeleteTarget, check NativeWorkspaceCheck) error {
+func (l *SQLiteStore) cleanupNativeDelete(ctx context.Context, treeID, pending string, targets []nativeDeleteTarget, check NativeWorkspaceCheck) error {
 	if len(targets) == 0 {
 		return ioContextErr(ctx)
 	}

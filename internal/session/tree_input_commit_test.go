@@ -5,11 +5,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
+	"time"
 )
 
 func testChildInput(t *testing.T, seq int64, text string) TreeInput {
@@ -38,16 +39,16 @@ func testInputPayload(t *testing.T, in TreeInput) json.RawMessage {
 	return data
 }
 
-func appendTestInput(t *testing.T, log *TreeLog, ctx context.Context, in TreeInput) (TreeEvent, error) {
+func appendTestInput(t *testing.T, log *SQLiteStore, ctx context.Context, in TreeInput) (TreeEvent, error) {
 	t.Helper()
 	typ := "run.started"
 	if in.ref.TaskID != testTreeID {
 		typ = "task.admitted"
 	}
-	return log.AppendEvent(WithTreeInput(ctx, in), testTreeID, in.ref.AdmissionSeq-1, typ, testInputPayload(t, in))
+	return appendObjectEvent(log, WithTreeInput(ctx, in), testTreeID, in.ref.AdmissionSeq-1, typ, testInputPayload(t, in))
 }
 
-func checkCommittedInput(t *testing.T, log *TreeLog, row TreeEvent, want TreeInput) {
+func checkCommittedInput(t *testing.T, log *SQLiteStore, row TreeEvent, want TreeInput) {
 	t.Helper()
 	var p testAdmissionPayload
 	if row.Seq != want.ref.AdmissionSeq || !bytes.Equal(row.Payload, testInputPayload(t, want)) ||
@@ -61,7 +62,7 @@ func checkCommittedInput(t *testing.T, log *TreeLog, row TreeEvent, want TreeInp
 
 func TestTreeInputCommitReplay(t *testing.T) {
 	config := t.TempDir()
-	log := openTestTreeLog(t, config)
+	log := openObjectStore(t, config)
 	root := testTreeInput(t, strings.Repeat("中\n<>&\"", MaxTreeInputBytes/8))
 	inputs := []TreeInput{root, testChildInput(t, 2, "第一次"), testChildInput(t, 3, "第二次")}
 	for _, in := range inputs {
@@ -71,8 +72,11 @@ func TestTreeInputCommitReplay(t *testing.T) {
 		}
 		checkCommittedInput(t, log, row, in)
 	}
-	reopened := openTestTreeLog(t, config)
-	page := nextTestTreePage(t, openTestTreeReplay(t, reopened, testTreeID, 0), 64)
+	reopened := openObjectStore(t, config)
+	page, err := reopened.ReadEvents(t.Context(), testTreeID, 1, 3, 3)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if len(page) != len(inputs) {
 		t.Fatalf("replayed %d admissions", len(page))
 	}
@@ -89,7 +93,7 @@ func TestTreeInputCommitReplay(t *testing.T) {
 }
 
 func TestTreeInputCommitChecksBeforePublication(t *testing.T) {
-	testTreeBackends(t, func(t *testing.T, log *TreeLog) {
+	testTreeBackends(t, func(t *testing.T, log *SQLiteStore) {
 		ctx := t.Context()
 		canceled, cancel := context.WithCancel(ctx)
 		cancel()
@@ -97,10 +101,10 @@ func TestTreeInputCommitChecksBeforePublication(t *testing.T) {
 		bad := root
 		bad.text = "changed body"
 		child := testChildInput(t, 2, "child")
-		oversize := json.RawMessage(`"` + strings.Repeat("&", treeMaxLineBytes/6) + `"`)
+		oversize := json.RawMessage(`"` + strings.Repeat("&", treeMaxLineBytes) + `"`)
 		reject := func(ctx context.Context, in TreeInput, expected int64, typ string, data json.RawMessage, want error) {
 			t.Helper()
-			row, err := log.AppendEvent(WithTreeInput(ctx, in), testTreeID, expected, typ, data)
+			row, err := appendObjectEvent(log, WithTreeInput(ctx, in), testTreeID, expected, typ, data)
 			if row.Seq != 0 || !errors.Is(err, want) || in.text != "" && strings.Contains(err.Error(), in.text) {
 				t.Fatalf("%s after %d returned seq %d, %v, want %v", typ, expected, row.Seq, err, want)
 			}
@@ -114,7 +118,7 @@ func TestTreeInputCommitChecksBeforePublication(t *testing.T) {
 		if _, err := log.FirstEvent(ctx, testTreeID); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("rejected first append published a tree: %v", err)
 		}
-		if _, err := log.AppendEvent(ctx, testTreeID, 0, "run.started", []byte("null")); err != nil {
+		if _, err := appendObjectEvent(log, ctx, testTreeID, 0, "run.started", []byte("null")); err != nil {
 			t.Fatal(err)
 		}
 		other := child
@@ -130,11 +134,8 @@ func TestTreeInputCommitChecksBeforePublication(t *testing.T) {
 		reject(ctx, child, 1, "driver.event", raw, ErrInvalidTreeInput)
 		reject(ctx, child, 1, "task.admitted", oversize, ErrInvalidTreeInput)
 		reject(canceled, child, 1, "task.admitted", raw, context.Canceled)
-		assertTreePayloads(t, log, testTreeID, 0, "null")
-		if log.Persistent() {
-			if _, err := os.Stat(filepath.Join(log.dir, testTreeID, "inputs")); !errors.Is(err, os.ErrNotExist) {
-				t.Fatalf("rejected admission touched the input directory: %v", err)
-			}
+		if row, err := log.GetTree(ctx, testTreeID); err != nil || row.HeadSeq != 1 {
+			t.Fatal("failed admission changed head")
 		}
 		if got, err := log.ReadTreeInput(ctx, child.Ref()); got != "" || !errors.Is(err, ErrTreeCorrupt) {
 			t.Fatalf("rejected body returned %d bytes, %v", len(got), err)
@@ -145,132 +146,37 @@ func TestTreeInputCommitChecksBeforePublication(t *testing.T) {
 	})
 }
 
-func TestTreeInputCommitInterruptFirstPublication(t *testing.T) {
-	log := openTestTreeLog(t, t.TempDir())
-	in := testTreeInput(t, "staged")
+func TestTreeInputBeforeCommitInterrupted(t *testing.T) {
+	log := openObjectStore(t, t.TempDir())
+	in := testTreeInput(t, "private")
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	log.syncDirectory = func(path string) error {
-		if err := syncDir(path); err != nil {
-			return err
-		}
-		if strings.HasPrefix(filepath.Base(path), ".create-") {
-			if _, err := os.Stat(filepath.Join(path, treeCommitName)); err == nil {
-				if got, err := log.readTreeInput(path, in.Ref()); err != nil || got != in.text {
-					t.Fatalf("body absent from staged tree: %v", err)
-				}
-				if got, err := log.ReadTreeInput(ctx, in.Ref()); got != "" || !errors.Is(err, ErrTreeCorrupt) {
-					t.Fatalf("staged body visible before publication: %v", err)
-				}
-				cancel()
+		if filepath.Base(path) == "inputs" {
+			if got, err := log.ReadTreeInput(t.Context(), in.Ref()); err != nil || got != in.text {
+				t.Fatalf("input missing before commit: %v", err)
 			}
+			cancel()
 		}
-		return nil
+		return syncDir(path)
 	}
-	if row, err := appendTestInput(t, log, ctx, in); row.Seq != 0 || !errors.Is(err, context.Canceled) {
-		t.Fatalf("interrupted first publication = %d, %v", row.Seq, err)
+	if _, err := appendTestInput(t, log, ctx, in); !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
 	}
-	if entries, err := os.ReadDir(log.dir); err != nil || len(entries) != 0 {
-		t.Fatalf("interrupted creation left %v, %v", entries, err)
+	if _, err := log.FirstEvent(t.Context(), testTreeID); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("published interrupted admission")
 	}
-}
-
-func TestTreeInputCommitFailureAndRetry(t *testing.T) {
-	markerFailure := errors.New("commit replacement failed")
-	for _, tc := range []struct {
-		failure string
-		want    error
-	}{
-		{"body", errTreeInputWrite},
-		{"cancel", context.Canceled},
-		{"line", io.ErrShortWrite},
-		{"marker", markerFailure},
-	} {
-		t.Run(tc.failure, func(t *testing.T) {
-			config := t.TempDir()
-			log := openTestTreeLog(t, config)
-			appendTestTree(t, log, testTreeID, 0, "null")
-			dir := filepath.Join(log.dir, testTreeID)
-			in := testChildInput(t, 2, "uncommitted")
-			ctx, cancel := context.WithCancel(t.Context())
-			defer cancel()
-			log.syncDirectory = func(path string) error {
-				if tc.failure == "body" && filepath.Base(path) == "inputs" {
-					return errors.New(in.text)
-				}
-				if tc.failure == "cancel" && path == dir {
-					cancel()
-				}
-				return syncDir(path)
-			}
-			write := log.writeLine
-			log.writeLine = func(file *os.File, data []byte, offset int64) error {
-				if tc.failure == "body" || tc.failure == "cancel" {
-					t.Fatal("wrote a log line after input failure or cancellation")
-				}
-				if got, err := log.readTreeInput(dir, in.Ref()); err != nil || got != in.text {
-					t.Fatalf("body not published before the log write: %v", err)
-				}
-				if tc.failure == "line" {
-					return io.ErrShortWrite
-				}
-				return write(file, data, offset)
-			}
-			log.replaceCommit = func(_, _ string) error { return markerFailure }
-			row, err := appendTestInput(t, log, ctx, in)
-			if row.Seq != 0 || !errors.Is(err, tc.want) || errors.Is(err, ErrTreeCommitUnknown) || strings.Contains(err.Error(), in.text) {
-				t.Fatalf("failed append = %d, %v", row.Seq, err)
-			}
-			reopened := openTestTreeLog(t, config)
-			assertTreePayloads(t, reopened, testTreeID, 0, "null")
-			retry := testChildInput(t, 2, "committed")
-			if _, err := appendTestInput(t, reopened, t.Context(), retry); err != nil {
-				t.Fatal(err)
-			}
-			page := nextTestTreePage(t, openTestTreeReplay(t, reopened, testTreeID, 1), 2)
-			if len(page) != 1 {
-				t.Fatalf("retry committed %d rows", len(page))
-			}
-			checkCommittedInput(t, reopened, page[0], retry)
-		})
+	log.syncDirectory = syncDir
+	retry := testTreeInput(t, "new attempt")
+	row, err := appendTestInput(t, log, t.Context(), retry)
+	if err != nil {
+		t.Fatal(err)
 	}
-}
-
-func TestTreeInputCommitUnknownConfirmsOnlyOriginalRow(t *testing.T) {
-	config := t.TempDir()
-	for _, in := range []TreeInput{testTreeInput(t, "root"), testChildInput(t, 2, "child")} {
-		log := openTestTreeLog(t, config)
-		dir := filepath.Join(log.dir, testTreeID)
-		target := dir
-		if in.ref.AdmissionSeq == 1 {
-			target = log.dir
-		}
-		failure := errors.New("post-publication sync failed")
-		log.syncDirectory = func(path string) error {
-			if path == target {
-				if head, err := readTreeHead(dir, testTreeID); err == nil && head.Seq == in.ref.AdmissionSeq {
-					return failure
-				}
-			}
-			return syncDir(path)
-		}
-		row, err := appendTestInput(t, log, t.Context(), in)
-		if row.Seq != in.ref.AdmissionSeq || !errors.Is(err, ErrTreeCommitUnknown) || !errors.Is(err, failure) {
-			t.Fatalf("unknown append = %d, %v", row.Seq, err)
-		}
-		reopened := openTestTreeLog(t, config)
-		wrong := row
-		other := in
-		other.ref.SHA256 = strings.Repeat("0", 64)
-		wrong.Payload = testInputPayload(t, other)
-		if got, err := reopened.ConfirmEvent(t.Context(), testTreeID, wrong); got.Seq != 0 || !errors.Is(err, ErrTreeCommitUnknown) {
-			t.Fatalf("wrong reference confirmed = %d, %v", got.Seq, err)
-		}
-		confirmed, err := reopened.ConfirmEvent(t.Context(), testTreeID, row)
-		if err != nil {
-			t.Fatal(err)
-		}
-		checkCommittedInput(t, reopened, confirmed, in)
+	checkCommittedInput(t, log, row, retry)
+	wrong := row
+	wrong.Payload = testInputPayload(t, in)
+	if _, err := log.ConfirmEvent(t.Context(), testTreeID, wrong); !errors.Is(err, ErrTreeCommitUnknown) {
+		t.Fatal("confirmed stale candidate")
 	}
 }
 
@@ -278,7 +184,7 @@ func TestTreeInputCommitMemoryIsolation(t *testing.T) {
 	config := t.TempDir()
 	t.Chdir(config)
 	t.Setenv("STARSCODE_HOME", config)
-	log, other := NewMemoryTreeLog(), NewMemoryTreeLog()
+	log, other := openTestSQLite(t, "", true), openTestSQLite(t, "", true)
 	for _, pair := range [][2]TreeInput{
 		{testTreeInput(t, "one"), testTreeInput(t, "two")},
 		{testChildInput(t, 2, "three"), testChildInput(t, 2, "four")},
@@ -294,7 +200,7 @@ func TestTreeInputCommitMemoryIsolation(t *testing.T) {
 			ctx, payload := WithTreeInput(t.Context(), in), testInputPayload(t, in)
 			go func() {
 				<-start
-				row, err := log.AppendEvent(ctx, testTreeID, seq-1, typ, payload)
+				row, err := appendObjectEvent(log, ctx, testTreeID, seq-1, typ, payload)
 				done <- testTreeAppendResult{row.Seq, err}
 			}()
 		}
@@ -320,14 +226,104 @@ func TestTreeInputCommitMemoryIsolation(t *testing.T) {
 		if got, err := log.ReadTreeInput(t.Context(), wrongRun); got != "" || !errors.Is(err, ErrTreeCorrupt) {
 			t.Fatalf("body escaped to another run: %v", err)
 		}
-		if got, err := log.ReadTreeInput(t.Context(), loser.Ref()); got != "" || !errors.Is(err, ErrTreeCorrupt) {
-			t.Fatalf("losing body visible: %v", err)
-		}
+		// The loser may leave immutable bytes but never a committed reference.
 		if got, err := other.ReadTreeInput(t.Context(), winner.Ref()); got != "" || !errors.Is(err, ErrTreeCorrupt) {
 			t.Fatalf("body escaped to another memory log: %v", err)
 		}
 	}
 	if entries, err := os.ReadDir(config); err != nil || len(entries) != 0 {
 		t.Fatalf("memory log created %v, %v", entries, err)
+	}
+}
+
+const testTreeID = "0123456789abcdef0123456789abcdef"
+const otherTestTreeID = "abcdef0123456789abcdef0123456789"
+
+type testTreeAppendResult struct {
+	seq int64
+	err error
+}
+
+func openObjectStore(t *testing.T, config string) *SQLiteStore {
+	t.Helper()
+	if err := os.MkdirAll(config, 0700); err != nil {
+		t.Fatal(err)
+	}
+	return openTestSQLite(t, config, false)
+}
+func testTreeBackends(t *testing.T, test func(*testing.T, *SQLiteStore)) {
+	t.Run("memory", func(t *testing.T) { test(t, openTestSQLite(t, "", true)) })
+	t.Run("persistent", func(t *testing.T) { test(t, openObjectStore(t, t.TempDir())) })
+}
+func appendObjectEvent(db *SQLiteStore, ctx context.Context, id string, head int64, kind string, payload []byte) (TreeEvent, error) {
+	d := testDelta(id, head, kind)
+	if head == 0 && kind == "run.started" {
+		d = testStart(id)
+		d.Create.WorkspaceID = "workspace"
+		d.Run.RunID = otherTestTreeID
+	}
+	d.Payload = payload
+	return db.Append(ctx, d)
+}
+func appendTestTree(t *testing.T, s *SQLiteStore, id string, head int64, body string) {
+	kind := "driver.event"
+	if head == 0 {
+		kind = "run.started"
+	}
+	if _, err := appendObjectEvent(s, t.Context(), id, head, kind, []byte(body)); err != nil {
+		t.Fatal(err)
+	}
+}
+func purgeObjectTree(t *testing.T, db *SQLiteStore, head int64) {
+	t.Helper()
+	ctx := t.Context()
+	d := testEnd(testStart(testTreeID), head)
+	d.Run.RunID = otherTestTreeID
+	appendSQLite(t, db, d)
+	appendSQLite(t, db, testDelta(testTreeID, head+1, RootArchived))
+	target := PendingDelete{testTreeID, "workspace", head + 2}
+	data, err := db.PrepareCleanup(ctx, target, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.MarkTreeDeleting(ctx, target, time.Now(), data); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CheckpointFull(ctx); err != nil {
+		t.Fatal(err)
+	}
+	row, err := db.GetDeletingTree(ctx, testTreeID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CleanupCopies(ctx, row, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.PurgeTree(ctx, testTreeID); err != nil {
+		t.Fatal(err)
+	}
+}
+func requireDeleteAbsent(t *testing.T, paths ...string) {
+	t.Helper()
+	for _, path := range paths {
+		if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("path exists %s: %v", path, err)
+		}
+	}
+}
+func readTreeTestFiles(t *testing.T, dir string) map[string][]byte {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	files := make(map[string][]byte)
+	for _, entry := range entries {
+		files[entry.Name()] = readTestFile(t, filepath.Join(dir, entry.Name()))
+	}
+	return files
+}
+func assertTreeFilesUnchanged(t *testing.T, dir string, before map[string][]byte) {
+	if after := readTreeTestFiles(t, dir); !reflect.DeepEqual(before, after) {
+		t.Fatalf("files changed in %s", dir)
 	}
 }

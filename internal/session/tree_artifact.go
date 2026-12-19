@@ -50,60 +50,30 @@ func (r TreeArtifactRef) fileName() string {
 	return treeInputDigest(fmt.Appendf(nil, "artifact/%s/%s/%d/%s/%s", r.TreeID, artifactSegment.Replace(r.NodeID), r.AttemptNo, port, r.SHA256))
 }
 
-func (l *TreeLog) lockArtifactTree(ctx context.Context, id string) (*memoryTree, error) {
-	value, ok := l.memory.Load(id)
-	if !ok {
-		return nil, errTreeArtifact
-	}
-	tree := value.(*memoryTree)
-	if err := lockMemoryTree(ctx, tree, l.lockTimeout); err != nil {
-		return nil, err
-	}
-	if current, _ := l.memory.Load(id); current != tree {
-		<-tree.sem
-		return nil, errTreeArtifact
-	}
-	return tree, nil
-}
-
 // WriteTreeArtifact stages immutable bytes only. A later confirmed event
 // publishes the complete list of versions, never an individual file.
-func (l *TreeLog) WriteTreeArtifact(ctx context.Context, ref TreeArtifactRef, text string) error {
+func (l *SQLiteStore) WriteTreeArtifact(ctx context.Context, ref TreeArtifactRef, text string) error {
 	if !ref.valid() || !ref.matches(text) {
 		return ErrInvalidTreeInput
 	}
 	if err := ioContextErr(ctx); err != nil {
 		return err
 	}
-	if !l.Persistent() {
-		tree, err := l.lockArtifactTree(ctx, ref.TreeID)
-		if err != nil {
-			return err
-		}
-		defer func() { <-tree.sem }()
-		if tree.artifacts == nil {
-			tree.artifacts = make(map[TreeArtifactRef]string)
-		}
-		if existing, ok := tree.artifacts[ref]; ok && existing != text {
-			return errTreeArtifact
-		}
-		tree.artifacts[ref] = text
-		return nil
-	}
-
-	treeDir := filepath.Join(l.dir, ref.TreeID)
-	if l.checkTreeRoot() != nil || l.checkTreeScanFiles(ctx, treeDir, ref.TreeID) != nil {
+	if _, err := l.GetTree(ctx, ref.TreeID); err != nil {
 		return errTreeArtifact
 	}
+	if !l.Persistent() {
+		l.copies(ref.TreeID).Store(ref.fileName(), text)
+		return nil
+	}
+	if err := l.ensureCopies(ref.TreeID); err != nil {
+		return errTreeArtifact
+	}
+	treeDir := filepath.Join(l.dir, ref.TreeID)
 	dir, err := l.treeInputDir(treeDir, true)
 	if err != nil {
 		return errTreeArtifact
 	}
-	lock, err := l.lockTreeIO(ctx, treeDir, ref.TreeID, true)
-	if err != nil {
-		return errTreeArtifact
-	}
-	defer unlockFile(lock)
 	path := filepath.Join(dir, ref.fileName())
 	if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
 		if publishTreeInputFile(path, []byte(text)) != nil {
@@ -131,7 +101,7 @@ func readArtifactFile(path string, ref TreeArtifactRef) (string, error) {
 	return text, nil
 }
 
-func (l *TreeLog) ReadTreeArtifact(ctx context.Context, ref TreeArtifactRef) (string, error) {
+func (l *SQLiteStore) ReadTreeArtifact(ctx context.Context, ref TreeArtifactRef) (string, error) {
 	if !ref.valid() {
 		return "", ErrInvalidTreeInput
 	}
@@ -139,13 +109,8 @@ func (l *TreeLog) ReadTreeArtifact(ctx context.Context, ref TreeArtifactRef) (st
 		return "", err
 	}
 	if !l.Persistent() {
-		tree, err := l.lockArtifactTree(ctx, ref.TreeID)
-		if err != nil {
-			return "", err
-		}
-		text, ok := tree.artifacts[ref]
-		<-tree.sem
-		if !ok || !ref.matches(text) {
+		text, err := l.readObject(ref.TreeID, ref.fileName())
+		if err != nil || !ref.matches(text) {
 			return "", errTreeArtifact
 		}
 		return text, nil

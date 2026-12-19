@@ -8,9 +8,9 @@ import (
 )
 
 func TestTreeInputSharedBodiesAreBoundToSettlement(t *testing.T) {
-	testTreeBackends(t, func(t *testing.T, log *TreeLog) {
+	testTreeBackends(t, func(t *testing.T, log *SQLiteStore) {
 		ctx := t.Context()
-		if _, err := log.AppendEvent(ctx, testTreeID, 0, "run.started", []byte("{}")); err != nil {
+		if _, err := appendObjectEvent(log, ctx, testTreeID, 0, "run.started", []byte("{}")); err != nil {
 			t.Fatal(err)
 		}
 		for i, kind := range []string{"tool", "child", "correct"} {
@@ -38,7 +38,7 @@ func TestTreeInputSharedBodiesAreBoundToSettlement(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				_, err = log.AppendEvent(WithTreeInput(ctx, body), testTreeID, seq-1, typ, data)
+				_, err = appendObjectEvent(log, WithTreeInput(ctx, body), testTreeID, seq-1, typ, data)
 				return err
 			}
 			reject := func() {
@@ -76,9 +76,7 @@ func TestTreeInputSharedBodiesAreBoundToSettlement(t *testing.T) {
 				t.Fatalf("private %s missing: %v", kind, err)
 			}
 			if kind == "correct" && !log.Persistent() {
-				if err := log.DeleteMemoryTree(ctx, testTreeID, seq); err != nil {
-					t.Fatal(err)
-				}
+				purgeObjectTree(t, log, seq)
 				if got, err := log.ReadTreeInput(ctx, body.Ref()); err == nil || got != "" {
 					t.Fatal("private body survived memory tree deletion")
 				}

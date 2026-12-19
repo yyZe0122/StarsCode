@@ -8,7 +8,7 @@ import (
 )
 
 func TestTreeArtifactVersionsAndDelete(t *testing.T) {
-	testTreeBackends(t, func(t *testing.T, log *TreeLog) {
+	testTreeBackends(t, func(t *testing.T, log *SQLiteStore) {
 		ctx := t.Context()
 		in := testTreeInput(t, "同一份正文")
 		ref := TreeArtifactRef{TreeID: testTreeID, NodeID: "draft", AttemptNo: 1, PortID: "doc", SHA256: in.ref.SHA256, Bytes: in.ref.Bytes}
@@ -56,7 +56,7 @@ func TestTreeArtifactVersionsAndDelete(t *testing.T) {
 			dir := filepath.Join(log.dir, testTreeID, "inputs")
 			checkPrivateTreeInput(t, dir, true)
 			checkPrivateTreeInput(t, filepath.Join(dir, ref.fileName()), false)
-			log = openTestTreeLog(t, filepath.Dir(filepath.Dir(filepath.Dir(log.dir))))
+			log = openObjectStore(t, filepath.Dir(filepath.Dir(filepath.Dir(log.dir))))
 			if text, err := log.ReadTreeArtifact(ctx, ref); err != nil || text != in.text {
 				t.Fatal("lost artifact on reopen")
 			}
@@ -71,17 +71,9 @@ func TestTreeArtifactVersionsAndDelete(t *testing.T) {
 			if text, err := log.ReadTreeInput(ctx, in.Ref()); err != nil || text != in.text {
 				t.Fatal("overwrote admission input")
 			}
-			if moved, err := log.StageTreeDelete(ctx, "workspace", testTreeID, 1, nil, nil); err != nil || !moved {
-				t.Fatalf("stage: %v", err)
-			}
-			missing(empty)
-			if done, err := log.FinishTreeDelete(ctx, "workspace", testTreeID, 1, nil); err != nil || !done {
-				t.Fatalf("finish: %v", err)
-			}
-			requireDeleteAbsent(t, dir, filepath.Join(log.dir, ".delete-"+testTreeID))
-		} else if err := log.DeleteMemoryTree(ctx, testTreeID, 1); err != nil {
-			t.Fatal(err)
+
 		}
+		purgeObjectTree(t, log, 1)
 		missing(ref)
 		missing(empty)
 	})
