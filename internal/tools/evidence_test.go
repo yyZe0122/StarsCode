@@ -37,7 +37,7 @@ func TestFileEvidenceExcludesLinkOutsideWorkspace(t *testing.T) {
 	makeFileDirectoryAlias(t, filepath.Dir(outside), filepath.Join(workspace, "link"))
 	for _, args := range []string{`{"path":"link/private"}`, `{"path":"link/private","page_only":true}`} {
 		var proof driver.ToolEvidence
-		if _, err := New().Execute(t.Context(), Env{Evidence: &proof, Workspace: workspace}, "read", []byte(args)); err != nil {
+		if _, err := New().Execute(t.Context(), Env{Evidence: &proof, Workspace: workspace, PermissionTier: driver.TierFull}, "read", []byte(args)); err != nil {
 			t.Fatal(err)
 		}
 		if proof.Kind != "read" || proof.Path != "" || proof.SHA256 != "" {

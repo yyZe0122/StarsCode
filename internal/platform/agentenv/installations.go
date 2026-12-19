@@ -11,11 +11,12 @@ import (
 	"strings"
 
 	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
+	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
 const maxInstallations = 32
 
-// An empty state denotes a native candidate still awaiting its digest check.
+// An empty state denotes a native candidate still awaiting verification.
 // Keep paths private until that check succeeds.
 type installation struct {
 	path, source, state, appVersion string
@@ -40,7 +41,7 @@ func checkLocalImage(product string, file executableFile) error {
 }
 
 // Discovery and bare-name launches use identical ordering. A native file with
-// an unknown digest stays first so it cannot silently select a different CLI.
+// a failed verification stays first so it cannot silently select a different CLI.
 func (s pathSearch) installations(ctx context.Context, instance providerconfig.OfficialInstance, blocked []string, all bool) []installation {
 	var found []installation
 	for _, candidate := range s.candidates {
@@ -100,7 +101,7 @@ func discoveryLocations(ctx context.Context, instance providerconfig.OfficialIns
 	return dirs, login, err
 }
 
-// InstalledPrograms inspects files only. An explicit declaration is a pin,
+// InstalledPrograms verifies candidates in order. An explicit declaration is a pin,
 // including when its target went missing or stopped passing verification.
 func InstalledPrograms(ctx context.Context, instance providerconfig.OfficialInstance, configDir string, workspaces []string) ([]OfficialProgram, error) {
 	dirs, login, err := discoveryLocations(ctx, instance, configDir, workspaces)
@@ -126,7 +127,12 @@ func InstalledPrograms(ctx context.Context, instance providerconfig.OfficialInst
 		}
 		candidates = search.installations(ctx, instance, blocked, true)
 	}
+	return catalogPrograms(ctx, login.product, candidates, inspectNativeVersion)
+}
 
+func catalogPrograms(ctx context.Context, product string, candidates []installation,
+	inspect func(context.Context, string, string) (string, error),
+) ([]OfficialProgram, error) {
 	result := make([]OfficialProgram, 0, min(len(candidates), maxInstallations))
 	seen := make(map[string]bool)
 	for _, item := range candidates {
@@ -142,17 +148,21 @@ func InstalledPrograms(ctx context.Context, instance providerconfig.OfficialInst
 		}
 		seen[key] = true
 		p := OfficialProgram{Source: item.source, State: item.state, AppVersion: item.appVersion}
-		if p.State == "" {
-			if release, err := inspectNativeVersion(ctx, login.product, item.path); err == nil {
+		switch p.State {
+		case "unsafe":
+			p.Failure = providerapi.NewFailure("executable_unsafe")
+		case "":
+			if release, err := inspect(ctx, product, item.path); err == nil {
 				p.State, p.Version, p.Executable = "verified", release, item.path
 			} else if err == ErrInstallationBusy || err == ErrRuntimeDirectory {
 				return nil, err
 			} else {
 				p.State = "unverified"
+				p.Failure = nativeFailure(err)
 			}
 		}
 		// Bind selections to the actual release even for an in-place upgrade.
-		p.ID = fmt.Sprintf("%x", sha256.Sum256([]byte(login.product+"\x00"+key+"\x00"+p.Version)))
+		p.ID = fmt.Sprintf("%x", sha256.Sum256([]byte(product+"\x00"+key+"\x00"+p.Version)))
 		result = append(result, p)
 		if len(result) == maxInstallations {
 			break

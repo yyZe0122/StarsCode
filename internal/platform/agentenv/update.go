@@ -77,12 +77,12 @@ func InspectUpdate(ctx context.Context, instance providerconfig.OfficialInstance
 	case v.Product != providerconfig.CodexDriver || runtime.GOOS != "windows" || runtime.GOARCH != "amd64":
 		v.Reason = "fixed_version"
 	default:
-		v.Target = codexWindowsVersion
 		v.inspectNPM(ctx, configDir, workspaces)
 		if instance.AuthMode() != "local" {
 			v.Reason, v.Target = "fixed_version", ""
 		}
 	}
+	v.Version = InspectionVersion(version)
 	return v
 }
 
@@ -129,15 +129,16 @@ func (v *UpdateCandidate) inspectNPM(ctx context.Context, configDir string, work
 		return
 	}
 	v.Source = "npm"
-	if v.Version == v.Target {
-		v.Reason = "current"
+	if v.Version == codexWindowsVersion {
+		v.Reason, v.Target = "current", codexWindowsVersion
 		return
 	}
+	// Only offer a replacement for approved source versions, never a downgrade.
 	if v.Version != CodexVersion && v.Version != codex1771Version {
 		v.Reason = "fixed_version"
 		return
 	}
-	v.Reason = "npm_unavailable"
+	v.Reason, v.Target = "npm_unavailable", codexWindowsVersion
 	dirs, err := inspectionDirectories(ctx, configDir, workspaces)
 	if err != nil || forbiddenProgramPath(prefix, dirs.blocked()) != nil || contains(dirs.config, prefix) || contains(prefix, dirs.config) {
 		return

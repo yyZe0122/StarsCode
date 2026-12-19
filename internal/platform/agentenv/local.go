@@ -113,7 +113,7 @@ func OfficialScopeContext(ctx context.Context, instance providerconfig.OfficialI
 	}
 	version := (LocalCLI{Product: login.product}).VerifiedVersion(ClaudeVersion)
 	inspectRelease := login.product == providerconfig.AntigravityDriver ||
-		login.product == providerconfig.CodexDriver && runtime.GOOS == "windows" && runtime.GOARCH == "amd64"
+		runtime.GOOS == "windows" && (login.product == providerconfig.CodexDriver || login.product == providerconfig.ClaudeDriver)
 	if inspectRelease || login.product == providerconfig.CodexDriver || login.product == providerconfig.KimiCodeACPProfile {
 		dirs, err := inspectionDirectories(ctx, configDir, workspaces)
 		if err != nil {

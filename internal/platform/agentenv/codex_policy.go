@@ -102,6 +102,9 @@ func (l Launch) verifyCodexPolicy(data []byte) error {
 	if err := root.checkCodex(l.LocalAuth || l.CodexRoute || l.CodexDiscovery); err != nil {
 		return err
 	}
+	if value := root.fields["mcp_oauth_credentials_store"]; value != nil && value.text != "file" {
+		return errors.New("managed mcp_oauth_credentials_store must be file")
+	}
 	for setting, required := range map[string]string{
 		"allowed_approval_policies":   l.CodexApprovalPolicy(),
 		"allowed_approvals_reviewers": "user",
@@ -124,11 +127,9 @@ func (l Launch) verifyCodexPolicy(data []byte) error {
 
 func (root *policyNode) checkCodex(local bool) error {
 	if local {
+		root.warnCustomizations()
 		if v := root.fields["model_provider"]; v != nil && (v.text == "" || strings.TrimSpace(v.text) != v.text || strings.ContainsFunc(v.text, unicode.IsControl)) {
 			return errProviderConflict
-		}
-		if err := root.reject("chatgpt_base_url", "oss_provider", "gateway", "config_server"); err != nil {
-			return fmt.Errorf("%w: %w", errProviderConflict, err)
 		}
 	}
 	if value := root.fields["cli_auth_credentials_store"]; value != nil && value.text != "file" {
@@ -139,26 +140,13 @@ func (root *policyNode) checkCodex(local bool) error {
 			return errors.New("cli_auth_credentials_store must be file, keyring or auto")
 		}
 	}
-	if value := root.fields["mcp_oauth_credentials_store"]; value != nil && value.text != "file" {
-		return errors.New("mcp_oauth_credentials_store must be file")
-	}
-	if local {
-		if v := root.fields["forced_login_method"]; v != nil && v.text != "chatgpt" && v.text != "api" {
-			return errors.New("unsupported Codex login override")
-		}
-		if root.setting("approval_policy") == "untrusted" {
-			return errors.New("Codex accepts untrusted approval only as a thread override")
-		}
-		if err := root.reject("hooks", "rules", "exec_policy", "mcp_enterprise_managed_auth",
-			"js_repl_node_path", "js_repl_node_module_dirs", "mcp_oauth_callback_url", "otel",
-			"experimental_realtime_ws_base_url", "experimental_realtime_webrtc_call_base_url"); err != nil {
-			return fmt.Errorf("%w: %w", errIntegrationsConflict, err)
-		}
-		return root.reject("profile", "profiles", "model_catalog_json", "experimental_compact_prompt_file",
-			"shell_environment_policy", "model_instructions_file", "developer_instructions", "instructions", "project_root_markers",
-			"experimental_thread_store", "experimental_thread_store_endpoint", "sqlite_home", "log_dir")
-	}
 	return nil
+}
+
+// ApplyCodexPermission narrows the prepared instance before managed policy,
+// thread/start, thread/resume and subsequent change notifications are checked.
+func (l *Launch) ApplyCodexPermission(spec driver.TurnSpec) {
+	l.CodexFullAccess = spec.FullAccess(l.CodexFullAccess)
 }
 
 // CodexSandboxMode is shared by the managed policy check and app-server.

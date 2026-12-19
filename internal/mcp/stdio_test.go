@@ -485,7 +485,10 @@ func serveStdioTestRequests(t *testing.T, mode, ready string) {
 		var request struct {
 			ID     json.RawMessage
 			Method string
-			Params struct{ Name string }
+			Params struct {
+				Name      string
+				Arguments json.RawMessage
+			}
 		}
 		if err := json.Unmarshal(input.Bytes(), &request); err != nil {
 			t.Fatal(err)
@@ -520,7 +523,16 @@ func serveStdioTestRequests(t *testing.T, mode, ready string) {
 				os.Exit(0)
 			}
 			continue
+		case "tools/list":
+			if mode != "precision" {
+				continue
+			}
+			response = json.RawMessage(precisionToolList)
 		case "tools/call":
+			if mode == "precision" {
+				response = request.Params.Arguments
+				break
+			}
 			if mode == "stall-call" {
 				stallStdioServer(t, ready)
 			}

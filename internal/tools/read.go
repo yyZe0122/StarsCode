@@ -17,14 +17,14 @@ import (
 )
 
 const (
-	readPageLimit  = 16 << 10
+	readPageLimit  = 32 << 10
 	readBufferSize = 32 << 10
 	readLineLimit  = 2000
 )
 
 var (
-	errReadGrew    = errors.New("file grew beyond 8 MiB during read")
-	errReadByBytes = errors.New("line offset above 1 is unavailable for files over 8 MiB; start with offset_bytes: 0")
+	errReadGrew    = errors.New("file grew during read; read it again")
+	errReadByBytes = errors.New("offset_bytes points inside a UTF-8 character or BOM")
 	errReadUTF8    = errors.New("file is not UTF-8 text")
 	errReadBudget  = errors.New("read JSON page budget cannot fit the metadata or make progress")
 	errReadOffset  = errors.New("offset_bytes exceeds file size")
@@ -126,8 +126,8 @@ func (r *Registry) registerRead(versions *FileVersions) {
 	lang := r.lang
 	r.Register(Tool{
 		Name: "read",
-		Description: lang.Text("分页读取 UTF-8 文本。默认行号从 1 开始，对不超过 8 MiB 的文件记录完整 SHA-256。可用 page_only 快速读取，或用 offset_bytes 按字节翻页（从 0 开始，之后用 next_offset_bytes），这两种方式均不生成写入证明。",
-			"Read a bounded UTF-8 page. The default uses a 1-based line offset and records the full SHA-256 for files up to 8 MiB. Use page_only for a fast page, or offset_bytes (start at 0, then use next_offset_bytes) for direct byte paging without a write proof."),
+		Description: lang.Text("分页读取 UTF-8 文本并记录整个文件的 SHA-256。offset 从第 1 行开始。page_only 或大文件返回 next_offset_bytes，可用 offset_bytes 从该字节继续读取。",
+			"Read a UTF-8 page and record the full file SHA-256. Line offsets start at 1. For page_only or large files, pass next_offset_bytes as offset_bytes to continue."),
 		ReadOnly: true,
 		Schema:   Schema(`{"path":{"type":"string"},"offset":{"type":"integer","minimum":1},"limit":{"type":"integer","minimum":1},"page_only":{"type":"boolean"},"offset_bytes":{"type":"integer","minimum":0}}`, "path"),
 		Handler: func(ctx context.Context, env Env, raw json.RawMessage) (any, error) {
@@ -143,27 +143,18 @@ func (r *Registry) registerRead(versions *FileVersions) {
 			if budget <= 0 {
 				return nil, errReadBudget
 			}
-			source := path
-			var ticket *fileReadTicket
-			if !args.pageOnly {
-				ticket, err = beginFileRead(versions, env.SessionID, path)
-				if err != nil {
-					return nil, err
-				}
-				defer versions.cancelRead(ticket)
-				source = ticket.target.exactPath
+			ticket, err := beginFileRead(versions, env.SessionID, path)
+			if err != nil {
+				return nil, err
 			}
+			defer versions.cancelRead(ticket)
+			source := ticket.target.exactPath
 			page, err := readUserFilePage(ctx, env, source, env.displayFilePath(path), args, budget)
 			if err != nil {
 				return nil, err
 			}
-			if err := ctx.Err(); err != nil {
+			if err := versions.finishRead(ctx, ticket, page.SHA256); err != nil {
 				return nil, err
-			}
-			if !page.PageOnly {
-				if err := versions.finishRead(ctx, ticket, page.SHA256); err != nil {
-					return nil, err
-				}
 			}
 			env.recordFile(source, page.SHA256)
 			return page, nil
@@ -186,59 +177,61 @@ func beginFileRead(versions *FileVersions, sessionID, path string) (*fileReadTic
 	return versions.beginRead(sessionID, target), nil
 }
 
-type readSource interface {
-	io.ReadSeeker
-	io.ReaderAt
-}
+type readSource = io.ReadSeeker
 
 func readUserFilePage(ctx context.Context, env Env, source, path string, args readArgs, budget int) (readPage, error) {
-	file, size, err := env.openRegularUserFile(source)
+	file, before, err := env.openRegularUserFile(source)
 	if err != nil {
 		return readPage{}, err
 	}
 	defer file.Close()
-	return scanFilePage(ctx, file, size, path, args, budget)
+	page, err := scanFilePage(ctx, file, before.Size(), path, args, budget)
+	if err != nil {
+		return readPage{}, err
+	}
+	after, err := file.Stat()
+	if err != nil {
+		return readPage{}, err
+	}
+	if before.Size() != after.Size() || !before.ModTime().Equal(after.ModTime()) {
+		return readPage{}, errors.New("file changed during read; read it again")
+	}
+	return page, nil
 }
 
 func scanFilePage(ctx context.Context, file readSource, size int64, path string, args readArgs, budget int) (readPage, error) {
-	if size > fileSizeLimit && args.offset > 1 {
-		return readPage{}, errReadByBytes
-	}
-	fast := args.pageOnly || size > fileSizeLimit
-	input := &readChunks{ctx: ctx, source: file, bounded: !fast || args.offset > 1}
+	paged := args.pageOnly || size > fileSizeLimit
+	input := &readChunks{ctx: ctx, source: file, size: size, hash: sha256.New()}
 	space := readContentBudget{limit: budget}
-	if fast {
+	if paged {
 		space = fastReadBudget(path, budget)
-	} else {
-		input.hash = sha256.New()
 	}
 	stream := readStream{buffer: bufio.NewReaderSize(input, readBufferSize), line: 1}
 	if args.offsetBytes != nil {
-		if err := stream.seek(file, size, *args.offsetBytes, input); err != nil {
+		if _, err := file.Seek(0, io.SeekStart); err != nil {
+			return readPage{}, err
+		}
+		if err := stream.skipBytes(*args.offsetBytes); err != nil {
 			return readPage{}, err
 		}
 	}
 	page, err := stream.collect(args.offset, args.limit, space)
-	if err == errReadGrew && args.offset > 1 {
-		return readPage{}, errReadByBytes
-	}
 	if err != nil {
 		return readPage{}, err
 	}
-	if fast {
-		return fitFastRead(path, page, budget, space)
+	if paged {
+		// Buffered bytes were already hashed. Stream only the remaining raw
+		// bytes, without decoding or accumulating the rest of the document.
+		if _, err := io.Copy(io.Discard, stream.buffer); err != nil {
+			return readPage{}, err
+		}
+		return fitFastRead(path, hex.EncodeToString(input.hash.Sum(nil)), page, budget, space)
 	}
 	if !page.eof {
 		for {
 			_, _, err := stream.next()
 			if err == io.EOF {
 				break
-			}
-			if err == errReadGrew {
-				if args.offset > 1 {
-					return readPage{}, errReadByBytes
-				}
-				return fitFastRead(path, page, budget, fastReadBudget(path, budget))
 			}
 			if err != nil {
 				return readPage{}, err
@@ -254,43 +247,26 @@ func scanFilePage(ctx context.Context, file readSource, size int64, path string,
 	return fitLineRead(result, page, budget)
 }
 
-// readChunks bounds validation and hashing to a single pass, with one extra
-// byte to detect growth beyond the full-read limit.
+// Hash the same bytes used to construct the page, including the prefix
+// skipped by a byte cursor and any BOM or CRLFs normalized for display.
 type readChunks struct {
-	ctx     context.Context
-	source  io.Reader
-	hash    hash.Hash
-	read    int64
-	bounded bool
-	eof     bool
+	ctx    context.Context
+	source io.Reader
+	hash   hash.Hash
+	size   int64
+	read   int64
 }
 
 func (r *readChunks) Read(block []byte) (int, error) {
-	if r.eof {
-		return 0, io.EOF
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
 	}
-	// The registry checks before dispatch. Check again between blocks, and
-	// after closing the file before returning a page or publishing a proof.
-	if r.read > 0 {
-		if err := r.ctx.Err(); err != nil {
-			return 0, err
-		}
-	}
-	if r.bounded {
-		block = block[:min(int64(len(block)), fileSizeLimit+1-r.read)]
-	}
-	n, err := io.ReadFull(r.source, block)
+	n, err := r.source.Read(block)
 	r.read += int64(n)
-	if r.bounded && r.read > fileSizeLimit {
+	if r.size > 0 && r.read > r.size {
 		return 0, errReadGrew
 	}
-	if r.hash != nil {
-		r.hash.Write(block[:n])
-	}
-	if err == io.ErrUnexpectedEOF {
-		err = io.EOF
-	}
-	r.eof = err == io.EOF
+	r.hash.Write(block[:n])
 	return n, err
 }
 
@@ -300,81 +276,38 @@ type readStream struct {
 	line     int
 }
 
-func (s *readStream) seek(file readSource, size, cursor int64, input *readChunks) error {
-	if _, err := file.Seek(cursor, io.SeekStart); err != nil {
-		return err
-	}
-	s.position = cursor
+func (s *readStream) skipBytes(cursor int64) error {
 	if cursor == 0 {
 		return nil
 	}
-	first, err := s.buffer.Peek(1)
-	var prevByte byte
-	rescanned := false
-	if err == io.EOF {
-		if size != 0 {
-			var before [1]byte
-			n, err := file.ReadAt(before[:], cursor-1)
-			if n == len(before) {
-				return nil
-			}
-			if err == io.EOF {
-				return errReadOffset
-			}
-			return err
-		}
-		prevByte, err = s.rescanToCursor(file, cursor, input)
-		if err != nil {
-			return err
-		}
-		rescanned = true
-		first, err = s.buffer.Peek(1)
+	if _, err := io.CopyN(io.Discard, s.buffer, cursor-1); err != nil {
 		if err == io.EOF {
-			return nil
+			return errReadOffset
 		}
+		return err
+	}
+	prev, err := s.buffer.ReadByte()
+	if err == io.EOF {
+		return errReadOffset
 	}
 	if err != nil {
 		return err
 	}
-	if first[0]&0xc0 == 0x80 {
-		return errors.New("offset_bytes points inside a UTF-8 character or BOM")
+	s.position = cursor
+	first, err := s.buffer.Peek(1)
+	if err == io.EOF {
+		return nil
 	}
-	if first[0] == '\n' {
-		if !rescanned {
-			var before [1]byte
-			if _, err := file.ReadAt(before[:], cursor-1); err != nil {
-				return err
-			}
-			prevByte = before[0]
-		}
-		if prevByte == '\r' {
-			return errors.New("offset_bytes points inside CRLF")
-		}
+	if err != nil {
+		return err
+	}
+	if !utf8.RuneStart(first[0]) {
+		return errReadByBytes
+	}
+	if prev == '\r' && first[0] == '\n' {
+		return errors.New("offset_bytes points inside CRLF")
 	}
 	return nil
-}
-
-func (s *readStream) rescanToCursor(file readSource, cursor int64, input *readChunks) (byte, error) {
-	// Some zero-size files, including Linux sysctls, only produce data at offset zero.
-	if _, err := file.Seek(0, io.SeekStart); err != nil {
-		return 0, err
-	}
-	input.bounded = true
-	input.read = 0
-	input.eof = false
-	s.buffer.Reset(input)
-
-	// Discard refills the existing buffer. Read the final skipped byte for
-	// CRLF detection and let readChunks enforce its limit for larger cursors.
-	_, err := s.buffer.Discard(int(min(cursor-1, fileSizeLimit)))
-	var prevByte byte
-	if err == nil {
-		prevByte, err = s.buffer.ReadByte()
-	}
-	if err == io.EOF {
-		return 0, errReadOffset
-	}
-	return prevByte, err
 }
 
 func (s *readStream) skipBOM() error {
@@ -467,6 +400,22 @@ func (s *readStream) collect(offset, limit int, budget readContentBudget) (readT
 		return readText{}, err
 	}
 	for s.line < offset {
+		if budget.fast {
+			// ReadSlice consumes at most one buffered fragment per call,
+			// including when an individual line spans many MiB.
+			block, err := s.buffer.ReadSlice('\n')
+			s.position += int64(len(block))
+			switch err {
+			case nil:
+				s.line++
+			case bufio.ErrBufferFull:
+			case io.EOF:
+				return readText{start: s.position, eof: true}, nil
+			default:
+				return readText{}, err
+			}
+			continue
+		}
 		if _, _, err := s.next(); err == io.EOF {
 			return readText{start: s.position, eof: true}, nil
 		} else if err != nil {
@@ -547,7 +496,7 @@ type readContentBudget struct {
 
 func fastReadBudget(path string, budget int) readContentBudget {
 	cursor, eof := int64(0), true
-	base := readPage{Path: path, PageOnly: true, NextOffsetBytes: &cursor, EOF: &eof}
+	base := readPage{Path: path, SHA256: strings.Repeat("0", sha256.Size*2), PageOnly: true, NextOffsetBytes: &cursor, EOF: &eof}
 	return readContentBudget{limit: budget - readPageSize(base) + 1, fast: true}
 }
 
@@ -561,7 +510,7 @@ func (b readContentBudget) fits(escaped int, cursor int64, eof bool) bool {
 	return escaped <= b.limit
 }
 
-func fitFastRead(path string, text readText, budget int, space readContentBudget) (readPage, error) {
+func fitFastRead(path, digest string, text readText, budget int, space readContentBudget) (readPage, error) {
 	escaped, end := 0, 0
 	for i, c := range text.content {
 		escaped += jsonReadRuneSize(c)
@@ -576,7 +525,7 @@ func fitFastRead(path string, text readText, budget int, space readContentBudget
 	if !eof && cursor <= text.start {
 		return readPage{}, errReadBudget
 	}
-	page := readPage{Path: path, Content: text.content[:end], PageOnly: true, NextOffsetBytes: &cursor, EOF: &eof}
+	page := readPage{Path: path, SHA256: digest, Content: text.content[:end], PageOnly: true, NextOffsetBytes: &cursor, EOF: &eof}
 	return boundReadPage(page, budget)
 }
 

@@ -122,7 +122,7 @@ func TestSearchUnixWorkspaceRootPruneWithoutParentListing(t *testing.T) {
 	}
 
 	reg := New()
-	const args = `{"pattern":"**","path":"."}`
+	const args = `{"pattern":"**"}`
 	_, got := executeSearch(t, reg, workspace, "glob", args)
 	checkSearchReport(t, got, completeSearchReport(searchReport{SkippedIgnored: 1}))
 	assertSearchError(t, reg, workspace, "glob", `{"pattern":"**","path":"missing.txt"}`, "missing.txt")

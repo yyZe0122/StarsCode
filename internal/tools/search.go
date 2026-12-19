@@ -18,12 +18,14 @@ import (
 	"strconv"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/yyZe0122/starscode/v2/internal/platform/pathsecurity"
 )
 
 const (
-	searchFileBytes  = 1 << 20
-	searchLineBytes  = 1000
-	searchFileLimit  = 10000
+	searchFileBytes  = 8 << 20
+	searchLineBytes  = 2048
+	searchFileLimit  = 50000
 	unknownEntryMode = ^fs.FileMode(0)
 )
 
@@ -32,6 +34,8 @@ type searchReport struct {
 	Truncated         bool     `json:"truncated"`
 	TruncationReasons []string `json:"truncation_reasons"`
 	ScannedFiles      int      `json:"scanned_files"`
+	ScanLimitReached  bool     `json:"scan_limit_reached"`
+	SizeLimitReached  bool     `json:"file_size_limit_reached"`
 	SkippedIgnored    int      `json:"skipped_ignored"`
 	SkippedNonRegular int      `json:"skipped_non_regular"`
 	SkippedUnreadable int      `json:"skipped_unreadable"`
@@ -46,6 +50,11 @@ func (p *searchReport) truncate(reason string) {
 }
 
 func (p searchReport) result(maxBytes int) (JSONResult, error) {
+	p.ScanLimitReached = p.ScannedFiles >= searchFileLimit
+	p.SizeLimitReached = p.SkippedOversized > 0
+	if p.SizeLimitReached {
+		p.truncate("file_size_limit")
+	}
 	full, _ := json.Marshal(p)
 	digest := sha256.Sum256(full)
 	if len(full) > maxBytes {
@@ -72,10 +81,10 @@ func (p searchReport) result(maxBytes int) (JSONResult, error) {
 
 func (r *Registry) search() {
 	lang := r.lang
-	schema := Schema(`{"path":{"type":"string"},"pattern":{"type":"string","minLength":1},"limit":{"type":"integer","minimum":1,"maximum":1000,"default":100},"respect_gitignore":{"type":"boolean","default":true}}`, "pattern")
+	schema := Schema(`{"path":{"type":"string"},"pattern":{"type":"string","minLength":1},"limit":{"type":"integer","minimum":1,"maximum":1000,"default":200},"respect_gitignore":{"type":"boolean","default":true}}`, "pattern")
 	for _, tool := range []struct{ name, description string }{
-		{"glob", lang.Text("用 glob 模式查找工作区文件。** 匹配嵌套目录。默认遵循 .gitignore。", "Find workspace files by glob. ** matches nested directories. Respects .gitignore by default.")},
-		{"grep", lang.Text("用 Go 正则表达式搜索工作区中的 UTF-8 文件。默认遵循 .gitignore。", "Search UTF-8 workspace files by Go regular expression. Respects .gitignore by default.")},
+		{"glob", lang.Text("用 glob 查找文件，** 匹配嵌套目录。可指定搜索路径，默认遵循 .gitignore。", "Find files by glob under an optional path. ** matches nested directories. Respects .gitignore by default.")},
+		{"grep", lang.Text("用 Go 正则表达式搜索指定路径下不超过 8 MiB 的 UTF-8 文件。默认遵循 .gitignore。", "Search UTF-8 files up to 8 MiB by Go regular expression under an optional path. Respects .gitignore by default.")},
 	} {
 		r.Register(Tool{Name: tool.name, Description: tool.description, ReadOnly: true, Schema: schema, Handler: func(ctx context.Context, env Env, raw json.RawMessage) (any, error) {
 			return runSearch(ctx, env, raw, tool.name == "grep", r.MaxOutput)
@@ -85,6 +94,9 @@ func (r *Registry) search() {
 
 type workspaceSearch struct {
 	root             *os.Root
+	realRoot         string
+	ancestors        map[string]bool
+	allowed          func(path string, dir bool) bool
 	base             string
 	pattern          *regexp.Regexp
 	grep             bool
@@ -108,7 +120,7 @@ func runSearch(ctx context.Context, env Env, raw json.RawMessage, grep bool, max
 	if args.Pattern == "" {
 		return JSONResult{}, errors.New("pattern is required")
 	}
-	limit := 100
+	limit := 200
 	if len(args.Limit) > 0 {
 		value := string(args.Limit)
 		if strings.Trim(strings.TrimPrefix(value, "-"), "0123456789") != "" {
@@ -140,6 +152,28 @@ func runSearch(ctx context.Context, env Env, raw json.RawMessage, grep bool, max
 	}
 	root := env.Worktree
 	if root == nil {
+		// Only an explicitly selected path can establish an external search
+		// root. Links encountered later stay within that root or the workspace.
+		if args.Path != "" {
+			requested, err := env.FilePath(args.Path)
+			if err != nil {
+				return JSONResult{}, err
+			}
+			if !filepath.IsAbs(args.Path) && !pathsecurity.Contains(workspace, requested) {
+				return JSONResult{}, fmt.Errorf("search path %q is outside the workspace", args.Path)
+			}
+			if !pathsecurity.Contains(workspace, requested) || !pathsecurity.ContainsResolved(workspace, requested) {
+				info, err := os.Stat(requested)
+				if err != nil {
+					return JSONResult{}, fmt.Errorf("search path %q: %w", args.Path, err)
+				}
+				if info.IsDir() {
+					workspace, args.Path = requested, "."
+				} else {
+					workspace, args.Path = filepath.Dir(requested), filepath.Base(requested)
+				}
+			}
+		}
 		root, err = os.OpenRoot(workspace)
 		if err != nil {
 			return JSONResult{}, fmt.Errorf("open search workspace: %w", err)
@@ -160,13 +194,20 @@ func runSearch(ctx context.Context, env Env, raw json.RawMessage, grep bool, max
 		return JSONResult{}, err
 	}
 
+	realRoot, err := pathsecurity.RealPath(workspace)
+	if err != nil {
+		return JSONResult{}, err
+	}
 	scan := workspaceSearch{
 		root: root, pattern: matcher, grep: grep, limit: limit,
+		realRoot: realRoot, ancestors: make(map[string]bool),
+		allowed:          env.searchAllowed,
 		isolated:         env.Worktree != nil,
 		respectGitignore: args.RespectGitignore,
 		report:           searchReport{TruncationReasons: []string{}},
 	}
-	if err := scan.start(ctx, start, !scan.isolated && searchWorkspacePruned(workspace, workspaceInfo, os.ReadDir)); err != nil {
+	pruned := args.RespectGitignore && args.Path == "" && !scan.isolated && searchWorkspacePruned(workspace, workspaceInfo, os.ReadDir)
+	if err := scan.start(ctx, start, pruned); err != nil {
 		return JSONResult{}, err
 	}
 	result, err := scan.report.result(maxOutput)
@@ -306,8 +347,9 @@ func searchWorkspacePruned(workspace string, info fs.FileInfo, readDir func(stri
 }
 
 func (s *workspaceSearch) start(ctx context.Context, start searchPath, pruned bool) error {
-	path, mode := ".", fs.ModeDir
+	path, display, mode := ".", ".", fs.ModeDir
 	route := start.route
+	var parents []string
 	var rules []ignoreLayer
 	for i, part := range start.parts {
 		if err := ctx.Err(); err != nil {
@@ -319,9 +361,11 @@ func (s *workspaceSearch) start(ctx context.Context, start searchPath, pruned bo
 					s.report.SkippedUnreadable++
 					return nil
 				}
-				return fmt.Errorf("search path %q: %w", path, err)
+				return fmt.Errorf("search path %q: %w", display, err)
 			}
-			path = filepath.Dir(path)
+			path = parents[len(parents)-1]
+			parents = parents[:len(parents)-1]
+			display = filepath.Dir(display)
 			continue
 		}
 		child := filepath.Join(path, part)
@@ -333,37 +377,80 @@ func (s *workspaceSearch) start(ctx context.Context, start searchPath, pruned bo
 			}
 			return fmt.Errorf("search path %q: %w", child, err)
 		}
-		mode = info.Mode().Type()
-		if mode != fs.ModeDir && !mode.IsRegular() {
-			return fmt.Errorf("search path %q contains a link or special file", child)
-		}
-		if mode != fs.ModeDir && (i+1 < len(start.parts) || start.mustBeDir) {
-			return fmt.Errorf("search path %q is not a directory", child)
-		}
-		if !pruned && len(route) > 0 && route[0] == i {
+		onRoute := !pruned && len(route) > 0 && route[0] == i
+		name := part
+		if onRoute {
 			entries, err := readSearchDirectory(s.root, path)
 			if err != nil {
 				s.report.SkippedUnreadable++
 				return nil
 			}
-			name, err := s.explicitEntryName(ctx, path, part, info, entries)
+			name, err = s.explicitEntryName(ctx, path, part, info, entries)
 			if err != nil {
 				return fmt.Errorf("search path %q: %w", child, err)
 			}
 			child = filepath.Join(path, name)
 			route = route[1:]
-			rules = append(rules, s.readIgnore(path))
-			pruned = searchIgnored(child, mode == fs.ModeDir, rules)
 		}
-		path = child
+		child, mode, err = s.resolveEntry(child, info.Mode().Type())
+		if err != nil {
+			return fmt.Errorf("search path %q: %w", part, err)
+		}
+		if mode != fs.ModeDir && (i+1 < len(start.parts) || start.mustBeDir) {
+			return fmt.Errorf("search path %q is not a directory", child)
+		}
+		shown := filepath.Join(display, name)
+		if !s.permits(child, shown, mode == fs.ModeDir) {
+			return fs.ErrPermission
+		}
+		if s.protected(child, shown) {
+			pruned = true
+		} else if onRoute {
+			if mode == fs.ModeDir && hardSkippedDirectory(name) {
+				// An explicitly selected cache or dependency tree overrides
+				// inherited exclusions. Honor its own ignore files below it.
+				rules = nil
+			} else {
+				rules = s.appendIgnore(rules, path, display)
+				pruned = ignoredByRules(rules, filepath.ToSlash(shown), mode == fs.ModeDir)
+			}
+		}
+		parents = append(parents, path)
+		path, display = child, shown
 	}
-	if pruned {
+	if pruned || s.protected(path, display) {
 		s.report.SkippedIgnored++
 		return nil
 	}
-	s.base = path
-	s.walk(ctx, path, mode, rules)
+	s.base = display
+	s.walk(ctx, path, display, mode, rules)
 	return ctx.Err()
+}
+
+// Resolve only directory links. Use the canonical relative name for all
+// handle-based reads so absolute links and Windows junctions also work.
+func (s *workspaceSearch) resolveEntry(path string, mode fs.FileMode) (string, fs.FileMode, error) {
+	if mode == fs.ModeDir || mode.IsRegular() {
+		return path, mode, nil
+	}
+	if mode&(fs.ModeSymlink|fs.ModeIrregular) != 0 {
+		target, err := pathsecurity.RealPath(filepath.Join(s.realRoot, path))
+		if err != nil {
+			return "", 0, err
+		}
+		rel, err := filepath.Rel(s.realRoot, target)
+		if err != nil || !filepath.IsLocal(rel) || s.isolated && !safeWorktreeRelative(rel) {
+			return "", 0, fs.ErrPermission
+		}
+		info, err := s.root.Lstat(rel)
+		if err != nil {
+			return "", 0, err
+		}
+		if info.Mode().Type() == fs.ModeDir {
+			return rel, fs.ModeDir, nil
+		}
+	}
+	return "", 0, errors.New("expected a directory or regular file, found a special file")
 }
 
 func (s *workspaceSearch) checkTraversal(path string) error {
@@ -437,31 +524,52 @@ func hardSkippedDirectory(name string) bool {
 	return slices.Contains(hardSkippedDirectories[:], name)
 }
 
-func searchIgnored(path string, dir bool, rules []ignoreLayer) bool {
-	return dir && hardSkippedDirectory(filepath.Base(path)) || ignoredByRules(rules, filepath.ToSlash(path), dir)
+func gitObjects(path string) bool {
+	return strings.Contains("/"+strings.ToLower(filepath.ToSlash(path))+"/", "/.git/objects/")
 }
 
-func (s *workspaceSearch) skip(path string, mode fs.FileMode, rules []ignoreLayer) bool {
-	dir := mode == fs.ModeDir
-	if !dir && !mode.IsRegular() {
-		s.report.SkippedNonRegular++
+func (s *workspaceSearch) protected(path, display string) bool {
+	if s.isolated && (worktreeGitEntry(filepath.Base(display)) || worktreeGitEntry(filepath.Base(path))) {
 		return true
 	}
-	if s.isolated && worktreeGitEntry(filepath.Base(path)) || searchIgnored(path, dir, rules) {
-		s.report.SkippedIgnored++
-		return true
-	}
-	return false
+	return gitObjects(filepath.Join(s.realRoot, path)) || gitObjects(filepath.Join(s.root.Name(), display))
 }
 
-func (s *workspaceSearch) walk(ctx context.Context, path string, mode fs.FileMode, rules []ignoreLayer) {
-	if ctx.Err() != nil {
+func (s *workspaceSearch) permits(path, display string, dir bool) bool {
+	if s.allowed == nil {
+		return true
+	}
+	physical := filepath.Join(s.realRoot, path)
+	shown := filepath.Join(s.root.Name(), display)
+	return s.allowed(shown, dir) && (shown == physical || s.allowed(physical, dir))
+}
+
+func (s *workspaceSearch) appendIgnore(rules []ignoreLayer, dir, display string) []ignoreLayer {
+	if !s.respectGitignore || !s.permits(filepath.Join(dir, ".gitignore"), filepath.Join(display, ".gitignore"), false) {
+		return rules
+	}
+	layer := s.readIgnore(dir)
+	layer.dirPrefix = searchDirectoryPrefix(display)
+	return append(rules, layer)
+}
+
+func (s *workspaceSearch) walk(ctx context.Context, path, display string, mode fs.FileMode, rules []ignoreLayer) {
+	if ctx.Err() != nil || !s.permits(path, display, mode == fs.ModeDir) {
 		return
 	}
 	if mode.IsRegular() {
-		s.scanFile(ctx, path)
+		s.scanFile(ctx, path, display)
 		return
 	}
+	// Only ancestors are cycles. Different aliases may match different
+	// glob patterns or have different permission and ignore rules.
+	key := fileRuleName(path)
+	if s.ancestors[key] {
+		s.report.SkippedNonRegular++
+		return
+	}
+	s.ancestors[key] = true
+	defer delete(s.ancestors, key)
 	entries, err := readSearchDirectory(s.root, path)
 	if err != nil {
 		s.report.SkippedUnreadable++
@@ -470,37 +578,47 @@ func (s *workspaceSearch) walk(ctx context.Context, path string, mode fs.FileMod
 	if ctx.Err() != nil {
 		return
 	}
-	rules = append(rules, s.readIgnore(path))
+	rules = s.appendIgnore(rules, path, display)
 	for _, entry := range entries {
 		if s.report.Truncated || ctx.Err() != nil {
 			return
 		}
 		child := filepath.Join(path, entry.name)
+		shown := filepath.Join(display, entry.name)
 		mode, err := s.entryMode(child, entry.mode)
 		if err != nil {
 			s.report.SkippedUnreadable++
 			continue
 		}
-		if !s.skip(child, mode, rules) {
-			s.walk(ctx, child, mode, rules)
+		child, mode, err = s.resolveEntry(child, mode)
+		if err != nil {
+			s.report.SkippedNonRegular++
+			continue
 		}
+		dir := mode == fs.ModeDir
+		if s.protected(child, shown) || s.respectGitignore && (dir && hardSkippedDirectory(entry.name) ||
+			ignoredByRules(rules, filepath.ToSlash(shown), dir)) {
+			s.report.SkippedIgnored++
+			continue
+		}
+		s.walk(ctx, child, shown, mode, rules)
 	}
 }
 
-func (s *workspaceSearch) scanFile(ctx context.Context, path string) {
+func (s *workspaceSearch) scanFile(ctx context.Context, path, shown string) {
 	if s.report.ScannedFiles == searchFileLimit {
 		s.report.truncate("scan_limit")
 		return
 	}
 	s.report.ScannedFiles++
-	display := path
+	display := shown
 	if !s.isolated {
-		display = filepath.Join(s.root.Name(), path)
+		display = filepath.Join(s.root.Name(), shown)
 	}
 	if !s.grep {
 		relative := "."
-		if path != s.base {
-			relative = strings.TrimPrefix(filepath.ToSlash(path), searchDirectoryPrefix(s.base))
+		if shown != s.base {
+			relative = strings.TrimPrefix(filepath.ToSlash(shown), searchDirectoryPrefix(s.base))
 		}
 		if s.pattern.MatchString(relative) {
 			s.match(display)
@@ -523,18 +641,32 @@ func (s *workspaceSearch) scanFile(ctx context.Context, path string) {
 			}
 			lineNumber++
 			line = bytes.TrimSuffix(bytes.TrimSuffix(line, []byte("\n")), []byte("\r"))
-			if s.pattern.Match(line) {
-				end := min(len(line), searchLineBytes)
-				for end < len(line) && !utf8.RuneStart(line[end]) {
-					end--
-				}
-				s.match(fmt.Sprintf("%s:%d:%s", display, lineNumber, line[:end]))
+			if match := s.pattern.FindIndex(line); match != nil {
+				s.match(fmt.Sprintf("%s:%d:%s", display, lineNumber, searchPreview(line, match)))
 				if s.report.Truncated {
 					return
 				}
 			}
 		}
 	}
+}
+
+// The regexp returns byte offsets. Clamp the window at either end of the
+// line before moving both boundaries inward to whole UTF-8 characters.
+func searchPreview(line []byte, match []int) []byte {
+	if len(line) <= searchLineBytes {
+		return line
+	}
+	center := (match[0] + match[1]) / 2
+	start := min(max(center-searchLineBytes/2, 0), len(line)-searchLineBytes)
+	end := start + searchLineBytes
+	for !utf8.RuneStart(line[start]) {
+		start++
+	}
+	for end < len(line) && !utf8.RuneStart(line[end]) {
+		end--
+	}
+	return line[start:end]
 }
 
 func (s *workspaceSearch) match(value string) {

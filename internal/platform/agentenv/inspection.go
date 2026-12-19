@@ -20,7 +20,7 @@ type ExecutableProbe struct {
 }
 
 // LocalCLI contains only public product identifiers, version evidence and
-// fixed codes. SHA256 is a comparison status, never the file digest.
+// fixed codes. SHA256 carries the native verification status on the wire.
 type LocalCLI struct {
 	Product string
 	State   string
@@ -29,22 +29,20 @@ type LocalCLI struct {
 	Reason  string
 }
 
-// VerifiedVersion uses the host's Claude driver pin to avoid a driver import.
+// VerifiedVersion reports the verified image or the protocol baseline.
+// Package metadata alone cannot raise the verified version.
 func (c LocalCLI) VerifiedVersion(claudeVersion string) string {
+	if c.SHA256 == "match" && c.Version != "" {
+		return c.Version
+	}
 	switch c.Product {
 	case providerconfig.CodexDriver:
-		if c.SHA256 == "match" && (c.Version == codexWindowsVersion || c.Version == codex1771Version) {
-			return c.Version
-		}
 		return CodexVersion
 	case providerconfig.ClaudeDriver:
 		return claudeVersion
 	case providerconfig.KimiCodeACPProfile:
 		return kimiCodeVersion
 	case providerconfig.AntigravityDriver:
-		if c.SHA256 == "match" && runtime.GOOS == "windows" && runtime.GOARCH == "amd64" && antigravityWindowsAMD64[c.Version] != "" {
-			return c.Version
-		}
 		return AntigravityVersion
 	}
 	return ""
@@ -135,9 +133,8 @@ func inspectLocation(ctx context.Context, instance providerconfig.OfficialInstan
 	return "", ExecutableProbe{"failed", "executable_unsafe"}
 }
 
-// CheckLocalCLI uses the same exclusions as ProbeExecutable. It never executes
-// the selected program or prepares an authentication or home directory. Only
-// interruption and installation lock failures are operation errors.
+// CheckLocalCLI uses the same exclusions as ProbeExecutable. A signed Windows
+// CLI may be asked for its version without access to the instance environment.
 func CheckLocalCLI(ctx context.Context, instance providerconfig.OfficialInstance, configDir string, workspaces []string) (LocalCLI, error) {
 	if instance.ACPProfile() == providerconfig.LocalCommandACPProfile {
 		// A host contract has no upstream release or pinned CLI version.
@@ -164,21 +161,26 @@ func CheckLocalCLI(ctx context.Context, instance providerconfig.OfficialInstance
 		}
 		return local, nil
 	}
-	if reportDigest {
+	if reportDigest || runtime.GOOS == "windows" {
 		version, err := inspectNativeVersion(ctx, local.Product, program)
 		switch err {
 		case ErrInstallationBusy, ErrRuntimeDirectory:
 			return LocalCLI{}, err
 		case nil:
-			local.State, local.Version, local.SHA256 = "detected", version, "match"
+			local.State, local.Version, local.SHA256 = "detected", InspectionVersion(version), "match"
+		case errNativeVersion:
+			return LocalCLI{}, launchError(instance, "executable", err)
 		case errNativeMismatch:
-			local.State, local.SHA256, local.Reason = "unknown", "mismatch", "sha256_mismatch"
+			if reportDigest {
+				local.State, local.SHA256, local.Reason = "unknown", "mismatch", "sha256_mismatch"
+			}
 		case errNativePlatform:
 			local.State, local.SHA256, local.Reason = "unsupported", "unsupported_platform", "unsupported_platform"
 		default:
-			local.State, local.Reason = "unknown", "sha256_unknown"
+			local.State, local.SHA256, local.Reason = "unknown", "unknown", "sha256_unknown"
 		}
-	} else {
+	}
+	if local.SHA256 == "not_applicable" {
 		local.Version = installedPackageVersion(ctx, local.Product, program)
 		if local.Version == "" {
 			local.State, local.Reason = "unknown", "version_unknown"

@@ -2,6 +2,7 @@ package agentenv
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -13,6 +14,48 @@ import (
 
 	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
 )
+
+func TestInstallationCatalogKeepsEachVerificationFailure(t *testing.T) {
+	candidates := []installation{
+		{path: "unsigned", source: "path"},
+		{path: "outdated", source: "configured"},
+		{path: "unreadable", source: "npm"},
+		{path: "unsafe", source: "path", state: "unsafe"},
+	}
+	programs, err := catalogPrograms(t.Context(), "codex", candidates, func(_ context.Context, product, path string) (string, error) {
+		if product != "codex" {
+			t.Fatalf("unexpected product %q", product)
+		}
+		switch path {
+		case "unsigned":
+			return "", errNativeMismatch
+		case "outdated":
+			return "", errNativeVersion
+		case "unreadable":
+			return "", errNativeUnknown
+		default:
+			t.Fatalf("unexpected verification of %q", path)
+			return "", nil
+		}
+	})
+	if err != nil || len(programs) != len(candidates) {
+		t.Fatalf("catalog returned %d programs, %v", len(programs), err)
+	}
+	for n, code := range []string{"digest_mismatch", "version_mismatch", "verification_unknown", "executable_unsafe"} {
+		p := programs[n]
+		state := "unverified"
+		if code == "executable_unsafe" {
+			state = "unsafe"
+		}
+		if p.State != state || p.Version != "" || p.Executable != "" || p.Failure == nil ||
+			!p.Failure.Valid() || p.Failure.Source != "agentenv" || p.Failure.Code != code {
+			t.Errorf("%s: program %+v, failure %+v, want %s", candidates[n].path, p, p.Failure, code)
+		}
+		if raw, err := json.Marshal(p); err != nil || strings.Contains(string(raw), code) {
+			t.Errorf("private candidate failure serialized: %s, %v", raw, err)
+		}
+	}
+}
 
 func checkInspection(t *testing.T, f fixture, inst providerconfig.OfficialInstance, workspaces []string, probe ExecutableProbe, local LocalCLI) LocalCLI {
 	t.Helper()

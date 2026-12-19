@@ -7,7 +7,7 @@ import (
 	"testing"
 )
 
-func TestPrepareKimiCodeRejectsAnyInstanceMCPEntry(t *testing.T) {
+func TestPrepareKimiCodePreservesInstanceMCPEntry(t *testing.T) {
 	for _, kind := range []string{"file", "directory", "file symlink", "dangling symlink", "directory redirect"} {
 		t.Run(kind, func(t *testing.T) {
 			f, program := newKimiFixture(t)
@@ -40,10 +40,12 @@ func TestPrepareKimiCodeRejectsAnyInstanceMCPEntry(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			requireRejectedLaunch(t, a, f.config, f.workspace, false, "runtime_directory_error")
+			if _, err := Prepare(a, f.config, f.workspace, false); err != nil {
+				t.Fatal(err)
+			}
 			after, err := os.Lstat(entry)
 			if err != nil || !os.SameFile(before, after) || before.Mode() != after.Mode() {
-				t.Fatalf("preparation changed the rejected entry: %v", err)
+				t.Fatalf("preparation changed the MCP entry: %v", err)
 			}
 			if kind == "dangling symlink" {
 				requireAbsent(t, target)
@@ -77,7 +79,7 @@ func TestPrepareKimiCodeRejectsInvalidCredentialFiles(t *testing.T) {
 		{"credentials/kimi-code.json", "credentials"},
 		{"credentials/other-provider.json", "credentials"},
 		{"device_id", "device_id"},
-		{"AGENTS.md", "AGENTS.md"},
+		{"config.toml", "config.toml"},
 	} {
 		for _, variant := range []string{"symlink", "dangling symlink", "hardlink", "wide access", "foreign owner", "directory redirect"} {
 			t.Run(test.relative+"/"+variant, func(t *testing.T) {

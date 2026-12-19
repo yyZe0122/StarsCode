@@ -58,7 +58,7 @@ func fixedInstallations(instance providerconfig.OfficialInstance, directories, b
 	}
 
 	// A registered package is sufficient evidence of a GUI installation.
-	// Only a separate, digest-pinned CLI can become an executable candidate.
+	// Only a separate CLI can become an executable candidate.
 	desktop := func(gui, version string) {
 		cli := filepath.Join(filepath.Dir(gui), "resources", instance.Executable()+".exe")
 		if _, err := os.Lstat(cli); !errors.Is(err, os.ErrNotExist) {
@@ -166,7 +166,7 @@ func registeredPackages(product string) []desktopPackage {
 
 func registeredCodexCLI(path string) bool {
 	for _, pkg := range registeredPackages(providerconfig.CodexDriver) {
-		if pkg.version == "26.1209.2770.0" && strings.EqualFold(path, filepath.Join(pkg.root, "app", "resources", "codex.exe")) {
+		if strings.EqualFold(path, filepath.Join(pkg.root, "app", "resources", "codex.exe")) {
 			return true
 		}
 	}

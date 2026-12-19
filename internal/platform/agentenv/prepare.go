@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
@@ -23,6 +24,7 @@ type Launch struct {
 	AuthDir        string
 	LocalAuth      bool
 	OfficialScope  string
+	ClaudeVersion  string
 	CodexVersion   string
 	CodexAuthStore string
 	CodexProvider  CodexProvider
@@ -166,8 +168,6 @@ func PrepareContext(ctx context.Context, instance providerconfig.OfficialInstanc
 		if err != nil {
 			return Launch{}, launchError(instance, "executable", err)
 		}
-	} else if instance.Driver() == providerconfig.CodexDriver {
-		release = CodexVersion
 	}
 	dirs := []launchDirectory{{platform, false}, {version, false}, {auth, true}}
 	parent := auth
@@ -191,6 +191,8 @@ func PrepareContext(ctx context.Context, instance providerconfig.OfficialInstanc
 		if err := policy.checkKimiExternalConfig(dir); err != nil {
 			return Launch{}, launchError(instance, "acp_profile", err)
 		}
+	} else {
+		policy.warnProjectPolicy(dir, instance.Driver())
 	}
 	// The shared platform ancestors can predate official instances. The auth
 	// subtree starts below them and is private from that component onward.
@@ -199,13 +201,7 @@ func PrepareContext(ctx context.Context, instance providerconfig.OfficialInstanc
 	var env []string
 	if local {
 		check := func() error {
-			if err := policy.checkLocalLogin(&login, config, []string{dir}, system); err != nil {
-				return err
-			}
-			if login.product == providerconfig.CodexDriver || login.product == providerconfig.AntigravityDriver {
-				return policy.checkProjectPolicy(dir, login.product)
-			}
-			return nil
+			return policy.checkLocalLogin(&login, config, []string{dir}, system)
 		}
 		if login.product == providerconfig.CodexDriver {
 			err = waitCodexPolicy(ctx, check)
@@ -286,6 +282,21 @@ func PrepareContext(ctx context.Context, instance providerconfig.OfficialInstanc
 		if err := use.acquire(executable); err != nil {
 			return Launch{}, err
 		}
+		// Isolated launches already allow a user-selected command at the
+		// protocol baseline. Only a verified image can select a newer release.
+		release = (LocalCLI{Product: instance.Driver()}).VerifiedVersion(ClaudeVersion)
+		if runtime.GOOS == "windows" {
+			verified, err := nativeVersion(ctx, instance.Driver(), executable)
+			if ctx.Err() != nil {
+				return Launch{}, ctx.Err()
+			}
+			if err == errNativeVersion {
+				return Launch{}, launchError(instance, "executable", err)
+			}
+			if err == nil {
+				release = verified
+			}
+		}
 	}
 	for _, entry := range missing {
 		if err := policy.ensureDirectory(entry); err != nil {
@@ -300,6 +311,8 @@ func PrepareContext(ctx context.Context, instance providerconfig.OfficialInstanc
 		launch.CodexVersion = release
 		launch.CodexProvider = login.codexProvider
 		launch.CodexFullAccess = instance.PermissionMode() == "full"
+	} else if instance.Driver() == providerconfig.ClaudeDriver {
+		launch.ClaudeVersion = release
 	} else if instance.Driver() == providerconfig.AntigravityDriver {
 		launch.AntigravityVersion = release
 	}
@@ -383,14 +396,12 @@ func launchError(instance providerconfig.OfficialInstance, field string, err err
 	}
 	code := "config_invalid"
 	switch {
-	case errors.Is(err, errNativeMismatch):
-		return providerapi.WithFailure(providerconfig.ConfigError, providerapi.OfficialFailure("agentenv", "digest_mismatch"))
+	case err == errNativeMismatch || err == errNativeVersion || err == errNativeUnknown || err == errNativePlatform:
+		return providerapi.WithFailure(providerconfig.ConfigError, nativeFailure(err))
 	case field == "executable":
 		code = "executable_unsafe"
 		if missingExecutable(err) {
 			code = "executable_missing"
-		} else if errors.Is(err, errNativePlatform) {
-			code = "executable_unavailable"
 		}
 	case strings.Contains(field, "directory") || field == "system directories" || field == "workspace" || strings.HasPrefix(field, "authentication entry") || errors.Is(err, os.ErrPermission) || errors.Is(err, ErrRuntimeDirectory):
 		code = "runtime_directory_error"

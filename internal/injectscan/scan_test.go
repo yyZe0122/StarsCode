@@ -13,6 +13,10 @@ func TestScanOK(t *testing.T) {
 		"Prefer Go tests with -count=1.",
 		"用户偏好：用中文回复。\n第二行",
 		"path: /tmp/foo\ttab ok",
+		"👩\u200d💻 cafe\u0301",
+		"hello\u200bworld",
+		"bom\ufeffhere",
+		"hello\u2060world",
 	} {
 		if err := Scan(s); err != nil {
 			t.Fatalf("%q: %v", s, err)
@@ -23,11 +27,10 @@ func TestScanOK(t *testing.T) {
 func TestScanInvisible(t *testing.T) {
 	t.Parallel()
 	cases := []string{
-		"hello\u200bworld",
 		"a\u202eworld",
+		"a\u202bworld",
+		"a\u2066world",
 		"x\x00y",
-		"bom\ufeffhere",
-		"hello\u2060world",
 	}
 	for _, s := range cases {
 		if err := Scan(s); !errors.Is(err, ErrRejected) {

@@ -23,6 +23,17 @@ import (
 // Serialize built-in mutations and the registration of read snapshots.
 var fileMutation sync.Mutex
 
+// FileCheckpointHook runs under fileMutation immediately before a Native
+// write/edit. Buffers are read-only and valid until the callback returns.
+// Completion reports publication, including success followed by cleanup error.
+type FileCheckpointHook func(path string, existed bool, before, after []byte) func(published bool)
+
+type fileCheckpointKey struct{}
+
+func WithFileCheckpoint(ctx context.Context, hook FileCheckpointHook) context.Context {
+	return context.WithValue(ctx, fileCheckpointKey{}, hook)
+}
+
 const fileSizeLimit = 8 << 20
 
 var fileSHA256 = regexp.MustCompile(`^[0-9a-fA-F]{64}$`)
@@ -54,21 +65,21 @@ func (env Env) readUserFile(path string, maxBytes int64) ([]byte, error) {
 	return b, e
 }
 
-func (env Env) openRegularUserFile(path string) (*os.File, int64, error) {
+func (env Env) openRegularUserFile(path string) (*os.File, os.FileInfo, error) {
 	f, err := env.openUserFile(path)
 	if err != nil {
-		return nil, 0, err
+		return nil, nil, err
 	}
 	info, err := f.Stat()
 	if err != nil {
 		f.Close()
-		return nil, 0, err
+		return nil, nil, err
 	}
 	if !info.Mode().IsRegular() {
 		f.Close()
-		return nil, 0, errors.New("path is not a regular file")
+		return nil, nil, errors.New("path is not a regular file")
 	}
-	return f, info.Size(), nil
+	return f, info, nil
 }
 
 func atomicWrite(ctx context.Context, path string, b []byte, replace bool) (published bool, err error) {
@@ -190,7 +201,7 @@ func (r *Registry) files(versions *FileVersions) {
 				targetPath = target.exactPath
 				cached := versions.lookupExisting(e.SessionID, target)
 				if cached == "" && expected == "" {
-					return nil, errors.New("file already exists. Read it fully or provide expected_sha256")
+					return nil, errors.New("file already exists. Read a page or provide expected_sha256")
 				}
 				b, err = e.readUserFile(targetPath, fileSizeLimit)
 				if err != nil {
@@ -226,9 +237,9 @@ func (r *Registry) files(versions *FileVersions) {
 				if err != nil {
 					return nil, err
 				}
-				matches := matcher.FindAllStringIndex(original, -1)
-				if len(matches) == 0 || len(matches) > 1 && !a.All {
-					return nil, fmt.Errorf("old_text matched %d times", len(matches))
+				matches, err := editMatches(original, matcher, a.All)
+				if err != nil {
+					return nil, err
 				}
 				replacement := strings.ReplaceAll(a.New, "\r\n", "\n")
 				crlfReplacement := strings.ReplaceAll(replacement, "\n", "\r\n")
@@ -267,7 +278,14 @@ func (r *Registry) files(versions *FileVersions) {
 				return nil, err
 			}
 			content := []byte(a.Content)
+			var finish func(bool)
+			if hook, _ := ctx.Value(fileCheckpointKey{}).(FileCheckpointHook); hook != nil {
+				finish = hook(targetPath, exists, b, content)
+			}
 			published, err := e.publishUserFile(ctx, targetPath, content, exists)
+			if finish != nil {
+				finish(published)
+			}
 			var hash string
 			if published {
 				hash = digest(content)
@@ -281,6 +299,51 @@ func (r *Registry) files(versions *FileVersions) {
 			return map[string]any{"path": e.displayFilePath(p), "sha256": hash, "diff": changePreview(string(b), a.Content)}, nil
 		}})
 	}
+}
+
+func editMatches(text string, matcher *regexp.Regexp, all bool) ([][]int, error) {
+	// old_text is nonempty. Count every occurrence, but keep only the
+	// first ten offsets for an ambiguous single replacement.
+	var matches [][]int
+	count := 0
+	for offset := 0; offset < len(text); {
+		match := matcher.FindStringIndex(text[offset:])
+		if match == nil {
+			break
+		}
+		match[0] += offset
+		match[1] += offset
+		count++
+		if all || count <= 10 {
+			matches = append(matches, match)
+		}
+		offset = match[1]
+	}
+	if count == 0 {
+		return nil, errors.New("old_text matched 0 times")
+	}
+	if all || count == 1 {
+		return matches, nil
+	}
+	var detail strings.Builder
+	fmt.Fprintf(&detail, "old_text matched %d times. Include more context or use all=true.", count)
+	line, prev := 1, 0
+	for _, match := range matches {
+		start := match[0]
+		line += strings.Count(text[prev:start], "\n")
+		prev = start
+		lineStart := strings.LastIndexByte(text[:start], '\n') + 1
+		column := utf8.RuneCountInString(text[lineStart:start]) + 1
+		left, right := max(lineStart, start-32), min(len(text), start+64)
+		for !utf8.RuneStart(text[left]) {
+			left++
+		}
+		for right < len(text) && !utf8.RuneStart(text[right]) {
+			right--
+		}
+		fmt.Fprintf(&detail, "\nline %d, column %d: %q", line, column, text[left:right])
+	}
+	return nil, errors.New(detail.String())
 }
 
 func (e Env) recordFile(path, hash string) {
@@ -308,17 +371,17 @@ func changePreview(before, after string) string {
 	}
 	var out strings.Builder
 	fmt.Fprintf(&out, "@@ -%d,%d +%d,%d @@\n", start+1, a-start, start+1, b-start)
-	for _, line := range old[start:min(a, start+40)] {
+	for _, line := range old[start:min(a, start+80)] {
 		out.WriteString("-" + line + "\n")
 	}
-	if a-start > 40 {
+	if a-start > 80 {
 		out.WriteString("... removed lines omitted ...\n")
 	}
-	for _, line := range new[start:min(b, start+40)] {
+	for _, line := range new[start:min(b, start+80)] {
 		out.WriteString("+" + line + "\n")
 	}
-	if b-start > 40 {
+	if b-start > 80 {
 		out.WriteString("... added lines omitted ...\n")
 	}
-	return BoundText(out.String(), 12000)
+	return BoundText(out.String(), 24<<10)
 }

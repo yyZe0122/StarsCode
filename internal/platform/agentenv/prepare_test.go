@@ -17,6 +17,7 @@ import (
 
 	"github.com/yyZe0122/starscode/v2/internal/platform/pathsecurity"
 	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
+	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
 const probeArgument = "--starscode-isolation-probe"
@@ -237,6 +238,10 @@ func checkIsolatedEnvironment(t *testing.T, f fixture) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer plan.Use.Release()
+	if plan.ClaudeVersion != ClaudeVersion {
+		t.Fatalf("unverified isolated command selected %q, want baseline %q", plan.ClaudeVersion, ClaudeVersion)
+	}
 	root := f.auth("claude", "claude-work")
 	writeFixture(t, filepath.Join(root, ".credentials.json"), "marker-claude")
 	expected := append(expectedEnv(t, f.install, root, "CLAUDE_CONFIG_DIR"), "LANG=probe-locale", "LC_ALL=C")
@@ -245,6 +250,20 @@ func checkIsolatedEnvironment(t *testing.T, f fixture) {
 	for _, entry := range probe.Env {
 		if strings.Contains(entry, "ambient-") || strings.Contains(entry, "dotenv-") || strings.Contains(entry, "changed-after-start") {
 			t.Fatal("the offline probe received a foreign marker")
+		}
+	}
+	if runtime.GOOS == "windows" {
+		// The same unsigned image under the same synthetic SystemRoot must
+		// still fail verification before any local login is accessed.
+		t.Setenv("CLAUDE_CONFIG_DIR", filepath.Join(f.base, "local-login"))
+		local, err := providerconfig.OfficialSetupInstance("claude")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = Prepare(local.WithExecutable(plan.Path), f.config, f.workspace, false)
+		if failure := providerapi.FailureOf(err); failure == nil || failure.Source != "agentenv" ||
+			failure.Code != "verification_unknown" && failure.Code != "digest_mismatch" {
+			t.Fatalf("local login did not reject the unverified image: %v", err)
 		}
 	}
 }

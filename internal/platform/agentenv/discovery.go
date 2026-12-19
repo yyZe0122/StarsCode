@@ -11,7 +11,6 @@ import (
 
 	"github.com/yyZe0122/starscode/v2/internal/platform/pathsecurity"
 	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
-	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
 // Windows agy can use the system keychain without loading desktop
@@ -110,7 +109,7 @@ func prepareQuery(ctx context.Context, instance providerconfig.OfficialInstance,
 	if err != nil {
 		return Launch{}, nil, launchError(instance, "executable", err)
 	}
-	// A concurrent update must not replace the image between digest and launch.
+	// A concurrent update must not replace the image between verification and launch.
 	var use InstallationUse
 	if err := use.acquire(program); err != nil {
 		return Launch{}, nil, err
@@ -126,9 +125,6 @@ func prepareQuery(ctx context.Context, instance providerconfig.OfficialInstance,
 	policy, err := currentUserDirectories()
 	if err != nil {
 		return Launch{}, nil, launchError(instance, "directory permissions", err)
-	}
-	if !local && login.product == providerconfig.CodexDriver && release != CodexVersion {
-		return Launch{}, nil, providerapi.WithFailure(providerconfig.ConfigError, providerapi.OfficialFailure("agentenv", "version_mismatch"))
 	}
 	login.discovery = true
 	err = waitCodexPolicy(ctx, func() error {
@@ -229,6 +225,8 @@ func prepareQuery(ctx context.Context, instance providerconfig.OfficialInstance,
 		if !local {
 			launch.ArgsPrefix = append(launch.ArgsPrefix, "-c", `cli_auth_credentials_store="file"`)
 		}
+	} else if login.product == providerconfig.ClaudeDriver {
+		launch.ClaudeVersion = release
 	} else if login.product == providerconfig.AntigravityDriver {
 		launch.AntigravityVersion = release
 		launch.antigravityQueryPath = program

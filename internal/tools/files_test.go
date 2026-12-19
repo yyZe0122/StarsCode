@@ -311,7 +311,7 @@ func TestFileVersionAliases(t *testing.T) {
 	})
 	t.Run("parent link to an external directory", func(t *testing.T) {
 		r := New()
-		env := Env{Workspace: t.TempDir()}
+		env := Env{Workspace: t.TempDir(), PermissionTier: "full"}
 		outside := t.TempDir()
 		makeFileDirectoryAlias(t, outside, filepath.Join(env.Workspace, "alias"))
 		path := filepath.Join(outside, "a.txt")
@@ -618,13 +618,25 @@ func TestIsolatedWorktreeLeafSymlinkUsesItsOwnReadProof(t *testing.T) {
 }
 
 func TestOlderReadCannotReplaceNewFileProof(t *testing.T) {
-	r := New()
+	var versions FileVersions
+	r := NewWithFileVersions(&versions)
 	env := Env{Workspace: t.TempDir(), SessionID: "one"}
 	path := filepath.Join(env.Workspace, "file.txt")
 	writeFileFixture(t, path, "before")
-	readAcrossFileWrite(t, r, env, "file.txt", func() {
-		callFileTool(t, r, env, "write", fileMutationArgs("write", "file.txt", "", "after", fileFixtureHash("before")), "")
-	})
+	// Publish between closing the read handle and recording its proof.
+	ticket, err := beginFileRead(&versions, env.SessionID, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer versions.cancelRead(ticket)
+	page, err := readUserFilePage(t.Context(), env, path, path, readArgs{offset: 1, limit: 1, pageOnly: true}, readPageLimit)
+	if err != nil || page.SHA256 != fileFixtureHash("before") {
+		t.Fatalf("older page: %+v, %v", page, err)
+	}
+	callFileTool(t, r, env, "write", fileMutationArgs("write", "file.txt", "", "after", fileFixtureHash("before")), "")
+	if err := versions.finishRead(t.Context(), ticket, page.SHA256); err != nil {
+		t.Fatal(err)
+	}
 	callFileTool(t, r, env, "edit", fileMutationArgs("edit", "file.txt", "after", "last"), "")
 	checkFileFixture(t, path, "last")
 }
@@ -843,7 +855,7 @@ func TestFileSizeLimits(t *testing.T) {
 	got := callFileTool(t, r, env, "edit", fileMutationArgs("edit", "large.txt", "old\ntext", line+"\nZ"), "")
 	want := "\ufeff" + line + "\r\nZ"
 	checkFileFixture(t, path, want)
-	if got.SHA256 != fileFixtureHash(want) || len(got.Diff) > 12000 {
+	if got.SHA256 != fileFixtureHash(want) || len(got.Diff) > 24<<10 {
 		t.Fatalf("file at the size limit returned hash %q and %d diff bytes", got.SHA256, len(got.Diff))
 	}
 }

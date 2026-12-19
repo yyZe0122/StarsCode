@@ -14,6 +14,8 @@ import (
 	"strings"
 	"testing"
 	"unicode/utf8"
+
+	"github.com/yyZe0122/starscode/v2/internal/driver"
 )
 
 func writeSearchFixture(t *testing.T, root, name, content string) {
@@ -37,7 +39,7 @@ func searchPaths(root string, names ...string) []string {
 
 func executeSearch(t *testing.T, registry *Registry, workspace, tool, args string) (Result, searchReport) {
 	t.Helper()
-	result, err := registry.Execute(context.Background(), Env{Workspace: workspace, ReadOnly: true}, tool, json.RawMessage(args))
+	result, err := registry.Execute(context.Background(), Env{Workspace: workspace}, tool, json.RawMessage(args))
 	if err != nil || result.Failed {
 		t.Fatalf("%s(%s) = %+v, %v", tool, args, result, err)
 	}
@@ -64,8 +66,7 @@ func checkSearchReport(t *testing.T, got, want searchReport) {
 
 func TestSearchFileCountersAndLinePreview(t *testing.T) {
 	workspace := t.TempDir()
-	preview := strings.Repeat("a", 999)
-	exact := preview + "汉" + strings.Repeat("b", searchFileBytes-len(preview)-len("汉needle")) + "needle"
+	exact := strings.Repeat("b", searchFileBytes-len("needle")) + "needle"
 	fixtures := map[string]string{
 		"01-lines.txt":            "no match\r\nneedle first\r\nneedle second\n",
 		"02-exact.txt":            exact,
@@ -98,9 +99,11 @@ func TestSearchFileCountersAndLinePreview(t *testing.T) {
 
 	_, got = executeSearch(t, reg, workspace, "grep", `{"pattern":"needle"}`)
 	want.SkippedOversized = 1
+	want.SizeLimitReached = true
+	want.truncate("file_size_limit")
 	want.SkippedNonText = 2
 	lines, exactPath, after := filepath.Join(workspace, "01-lines.txt"), filepath.Join(workspace, "02-exact.txt"), filepath.Join(workspace, "08-after.txt")
-	want.Matches = []string{lines + ":2:needle first", lines + ":3:needle second", exactPath + ":1:" + preview}
+	want.Matches = []string{lines + ":2:needle first", lines + ":3:needle second", exactPath + ":1:" + exact[len(exact)-searchLineBytes:]}
 	if fileDenied {
 		want.SkippedUnreadable++
 	} else {
@@ -116,12 +119,28 @@ func TestSearchFileCountersAndLinePreview(t *testing.T) {
 	}
 }
 
+func TestGrepCentersUTF8PreviewOnMatch(t *testing.T) {
+	workspace := t.TempDir()
+	line := strings.Repeat("汉", 2000) + "needle" + strings.Repeat("🌟", 2000)
+	writeSearchFixture(t, workspace, "long.txt", line)
+	_, report := executeSearch(t, New(), workspace, "grep", `{"pattern":"n.edle"}`)
+	if len(report.Matches) != 1 {
+		t.Fatalf("matches = %d", len(report.Matches))
+	}
+	window := strings.TrimPrefix(report.Matches[0], filepath.Join(workspace, "long.txt")+":1:")
+	if len(window) > 2048 || len(window) < 2042 || !utf8.ValidString(window) || !strings.Contains(line, window) ||
+		strings.Index(window, "needle") != 1020 {
+		t.Fatalf("invalid UTF-8 match window: length=%d offset=%d", len(window), strings.Index(window, "needle"))
+	}
+}
+
 func TestSearchHardPrune(t *testing.T) {
 	workspace := t.TempDir()
 	writeSearchFixture(t, workspace, ".gitignore", "ignored.txt\n")
 	writeSearchFixture(t, workspace, "found.txt", "needle\n")
 	writeSearchFixture(t, workspace, "ignored.txt", "needle\n")
 	writeSearchFixture(t, workspace, "work/.git", "gitdir: nowhere\n")
+	writeSearchFixture(t, workspace, ".git/objects/secret", "needle\n")
 	hard := []string{".git", ".cache", "node_modules"}
 	for _, dir := range hard {
 		writeSearchFixture(t, workspace, dir+"/hooks/.gitignore", "\x00")
@@ -135,9 +154,10 @@ func TestSearchHardPrune(t *testing.T) {
 			names := []string{".gitignore", "found.txt", "work/.git"}
 			want := completeSearchReport(searchReport{ScannedFiles: 3, SkippedIgnored: 4})
 			if !respect {
-				names = []string{".gitignore", "found.txt", "ignored.txt", "work/.git"}
-				want.ScannedFiles = 4
-				want.SkippedIgnored = 3
+				names = []string{".cache/hooks/.gitignore", ".cache/hooks/inside.txt", ".git/hooks/.gitignore", ".git/hooks/inside.txt",
+					".gitignore", "found.txt", "ignored.txt", "node_modules/hooks/.gitignore", "node_modules/hooks/inside.txt", "work/.git"}
+				want.ScannedFiles = len(names)
+				want.SkippedIgnored = 1
 			}
 			want.Matches = searchPaths(workspace, names...)
 			checkSearchReport(t, got, want)
@@ -147,6 +167,20 @@ func TestSearchHardPrune(t *testing.T) {
 				starts = append(starts, ".GIT", ".GIT/hooks")
 			}
 			for _, path := range starts {
+				args := fmt.Sprintf(`{"pattern":"needle","path":%q,"respect_gitignore":%t}`, path, respect)
+				_, got := executeSearch(t, reg, workspace, "grep", args)
+				dir, _, _ := strings.Cut(path, "/")
+				want := completeSearchReport(searchReport{ScannedFiles: 2, SkippedNonText: 1,
+					Matches: []string{filepath.Join(workspace, strings.ToLower(dir), "hooks", "inside.txt") + ":1:needle"}})
+				if respect {
+					want.IgnoreErrors = 1
+				}
+				if strings.EqualFold(path, ".git") {
+					want.SkippedIgnored = 1
+				}
+				checkSearchReport(t, got, want)
+			}
+			for _, path := range []string{".git/objects", ".git/objects/secret"} {
 				args := fmt.Sprintf(`{"pattern":"needle","path":%q,"respect_gitignore":%t}`, path, respect)
 				_, got := executeSearch(t, reg, workspace, "grep", args)
 				checkSearchReport(t, got, completeSearchReport(searchReport{SkippedIgnored: 1}))
@@ -184,11 +218,11 @@ func TestSearchScanLimit(t *testing.T) {
 	writeSearchFixture(t, workspace, "trailing/node_modules/ignored.txt", "needle\n")
 	reg := New()
 	_, got := executeSearch(t, reg, workspace, "glob", `{"pattern":"no-match"}`)
-	checkSearchReport(t, got, completeSearchReport(searchReport{ScannedFiles: 10000, SkippedIgnored: 1}))
-	writeSearchFixture(t, workspace, "10000.txt", "needle\n")
-	_, got = executeSearch(t, reg, workspace, "glob", `{"pattern":"10000.txt"}`)
+	checkSearchReport(t, got, completeSearchReport(searchReport{ScannedFiles: 50000, ScanLimitReached: true, SkippedIgnored: 1}))
+	writeSearchFixture(t, workspace, "50000.txt", "needle\n")
+	_, got = executeSearch(t, reg, workspace, "glob", `{"pattern":"50000.txt"}`)
 	checkSearchReport(t, got, searchReport{
-		ScannedFiles: 10000, Truncated: true, TruncationReasons: []string{"scan_limit"},
+		ScannedFiles: 50000, ScanLimitReached: true, Truncated: true, TruncationReasons: []string{"scan_limit"},
 	})
 }
 
@@ -239,29 +273,29 @@ func TestSearchOutputLimitAndDigest(t *testing.T) {
 
 func TestSearchDefaultLimitAndOutputBound(t *testing.T) {
 	workspace := t.TempDir()
-	writeSearchFixture(t, workspace, "one.txt", strings.Repeat("needle\n", 101))
+	writeSearchFixture(t, workspace, "one.txt", strings.Repeat("needle\n", 201))
 	reg := New()
 	for _, test := range []struct {
 		limit string
 		hits  int
 	}{
-		{"", 100},
-		{`,"limit":0`, 100},
-		{`,"limit":-2`, 100},
-		{`,"limit":1001`, 100},
-		{`,"limit":900000000000000000000000`, 100},
+		{"", 200},
+		{`,"limit":0`, 200},
+		{`,"limit":-2`, 200},
+		{`,"limit":1001`, 200},
+		{`,"limit":900000000000000000000000`, 200},
 		{`,"limit":1`, 1},
-		{`,"limit":1000`, 101},
+		{`,"limit":1000`, 201},
 	} {
 		_, report := executeSearch(t, reg, workspace, "grep", `{"pattern":"needle"`+test.limit+"}")
-		if len(report.Matches) != test.hits || report.Truncated != (test.hits < 101) {
+		if len(report.Matches) != test.hits || report.Truncated != (test.hits < 201) {
 			t.Fatalf("limit argument %q: got %d matches, reasons %v", test.limit, len(report.Matches), report.TruncationReasons)
 		}
 	}
-	row := strings.Repeat("中文 \"<&>\\\t", 48)
-	writeSearchFixture(t, workspace, "one.txt", strings.Repeat(row+"\n", 101))
+	row := strings.Repeat("中文 \"<&>\\\t", 70)
+	writeSearchFixture(t, workspace, "one.txt", strings.Repeat(row+"\n", 201))
 	result, report := executeSearch(t, reg, workspace, "grep", `{"pattern":"中文"}`)
-	if len(result.Text) > 64000 || len(report.Matches) == 0 || len(report.Matches) >= 100 ||
+	if len(result.Text) > 160<<10 || len(report.Matches) == 0 || len(report.Matches) >= 200 ||
 		!slices.Equal(report.TruncationReasons, []string{"match_limit", "output_limit"}) {
 		t.Fatalf("default output bound: got %d bytes, %d matches, reasons %v", len(result.Text), len(report.Matches), report.TruncationReasons)
 	}
@@ -269,7 +303,7 @@ func TestSearchDefaultLimitAndOutputBound(t *testing.T) {
 
 func assertSearchError(t *testing.T, registry *Registry, workspace, tool, args, message string) {
 	t.Helper()
-	result, err := registry.Execute(context.Background(), Env{Workspace: workspace, ReadOnly: true}, tool, json.RawMessage(args))
+	result, err := registry.Execute(context.Background(), Env{Workspace: workspace}, tool, json.RawMessage(args))
 	if err == nil || !strings.Contains(err.Error(), message) || result != (Result{}) {
 		t.Fatalf("%s(%s) = %+v, %v, want error containing %q", tool, args, result, err, message)
 	}
@@ -324,7 +358,7 @@ func TestSearchArgumentsAndEmptyReport(t *testing.T) {
 	writeSearchFixture(t, workspace, "one.txt", "text")
 	result, got := executeSearch(t, reg, workspace, "glob", `{"pattern":"absent"}`)
 	checkSearchReport(t, got, completeSearchReport(searchReport{ScannedFiles: 1}))
-	const want = `{"matches":null,"truncated":false,"truncation_reasons":[],"scanned_files":1,"skipped_ignored":0,"skipped_non_regular":0,"skipped_unreadable":0,"skipped_oversized":0,"skipped_non_text":0,"ignore_errors":0}`
+	const want = `{"matches":null,"truncated":false,"truncation_reasons":[],"scanned_files":1,"scan_limit_reached":false,"file_size_limit_reached":false,"skipped_ignored":0,"skipped_non_regular":0,"skipped_unreadable":0,"skipped_oversized":0,"skipped_non_text":0,"ignore_errors":0}`
 	if result.Text != want {
 		t.Fatalf("empty report = %s", result.Text)
 	}
@@ -337,7 +371,15 @@ func TestSearchPathRejectionAndCancellation(t *testing.T) {
 	writeSearchFixture(t, workspace, "sub/ok.txt", "needle")
 	writeSearchFixture(t, outside, "outside.txt", "needle")
 	reg := New()
-	for _, path := range []string{filepath.Join(outside, "outside.txt"), "../outside.txt", "sub/../../outside.txt", workspace + "/../escape", ".git/../../escape"} {
+	for _, path := range []string{outside, filepath.Join(outside, "outside.txt")} {
+		args, _ := json.Marshal(map[string]string{"pattern": "needle", "path": path})
+		_, got := executeSearch(t, reg, workspace, "grep", string(args))
+		checkSearchReport(t, got, completeSearchReport(searchReport{ScannedFiles: 1, Matches: []string{filepath.Join(outside, "outside.txt") + ":1:needle"}}))
+		if _, err := reg.Execute(t.Context(), Env{Workspace: workspace, ReadOnly: true}, "grep", args); !errors.Is(err, driver.ApprovalUnavailable) {
+			t.Fatalf("outside plan search %q: %v", path, err)
+		}
+	}
+	for _, path := range []string{"../outside.txt", "sub/../../outside.txt", ".git/../../escape"} {
 		args, err := json.Marshal(map[string]string{"pattern": "**", "path": path})
 		if err != nil {
 			t.Fatal(err)
@@ -349,7 +391,7 @@ func TestSearchPathRejectionAndCancellation(t *testing.T) {
 		if strings.EqualFold(filepath.VolumeName(workspace), otherDrive) {
 			otherDrive = "C:"
 		}
-		for _, path := range []string{otherDrive + "/other.txt", otherDrive + "other.txt", "/sub/ok.txt"} {
+		for _, path := range []string{otherDrive + "other.txt", "/sub/ok.txt"} {
 			args, err := json.Marshal(map[string]string{"pattern": "**", "path": path})
 			if err != nil {
 				t.Fatal(err)
@@ -588,8 +630,10 @@ func TestSearchWorkspaceRootPruneUsesEntryName(t *testing.T) {
 			} else if err != nil {
 				t.Fatal(err)
 			}
-			_, got := executeSearch(t, reg, root, "glob", `{"pattern":"**","path":"."}`)
+			_, got := executeSearch(t, reg, root, "glob", `{"pattern":"**"}`)
 			checkSearchReport(t, got, completeSearchReport(searchReport{SkippedIgnored: 1}))
+			_, got = executeSearch(t, reg, root, "glob", `{"pattern":"**","path":"."}`)
+			checkSearchReport(t, got, completeSearchReport(searchReport{Matches: searchPaths(root, ".gitignore", "found.txt"), ScannedFiles: 2, IgnoreErrors: 1}))
 			assertSearchError(t, reg, root, "glob", `{"pattern":"**","path":"missing.txt"}`, "missing.txt")
 			assertSearchError(t, reg, root, "glob", `{"pattern":"**","path":"found.txt/"}`, "is not a directory")
 		})
@@ -705,8 +749,14 @@ func TestSearchSymlinks(t *testing.T) {
 	_, got = executeSearch(t, reg, workspace, "grep", `{"pattern":"needle","respect_gitignore":false}`)
 	want.IgnoreErrors = 0
 	checkSearchReport(t, got, want)
-	for _, path := range []string{"loop", "loop/found.txt", "loop/../found.txt", "outside.txt", "nested/.gitignore"} {
-		assertSearchError(t, reg, workspace, "glob", fmt.Sprintf(`{"pattern":"**","path":%q}`, path), "contains a link")
+	for _, path := range []string{"loop", "loop/found.txt", "loop/../found.txt"} {
+		_, result := executeSearch(t, reg, workspace, "glob", fmt.Sprintf(`{"pattern":"**/found.txt","path":%q}`, path))
+		if len(result.Matches) != 1 || filepath.Base(result.Matches[0]) != "found.txt" {
+			t.Fatalf("explicit directory link %s: %+v", path, result)
+		}
+	}
+	for _, path := range []string{"outside.txt", "nested/.gitignore"} {
+		assertSearchError(t, reg, workspace, "glob", fmt.Sprintf(`{"pattern":"**","path":%q}`, path), "permission denied")
 	}
 
 	writeSearchFixture(t, workspace, ".gitignore", "/ignored/\n")
@@ -715,8 +765,9 @@ func TestSearchSymlinks(t *testing.T) {
 		if err := os.Symlink(outside, filepath.Join(workspace, dir, "link")); err != nil {
 			t.Fatal(err)
 		}
-		for _, path := range []string{dir + "/link/secret.txt", dir + "/link/../kept.txt"} {
-			assertSearchError(t, reg, workspace, "glob", fmt.Sprintf(`{"pattern":"**","path":%q}`, path), "contains a link")
-		}
+		_, got := executeSearch(t, reg, workspace, "glob", fmt.Sprintf(`{"pattern":"**","path":%q}`, dir+"/link/secret.txt"))
+		checkSearchReport(t, got, completeSearchReport(searchReport{Matches: searchPaths(workspace, dir+"/link/secret.txt"), ScannedFiles: 1}))
+		path := dir + "/link/../kept.txt"
+		assertSearchError(t, reg, workspace, "glob", fmt.Sprintf(`{"pattern":"**","path":%q}`, path), "permission denied")
 	}
 }

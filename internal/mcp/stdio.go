@@ -19,11 +19,12 @@ import (
 
 // ServerConfig launches one MCP server over stdio.
 type ServerConfig struct {
-	Name    string
-	Command string
-	Args    []string
-	Env     map[string]string
-	Dir     string
+	Name                  string
+	Command               string
+	Args                  []string
+	Env                   map[string]string
+	Dir                   string
+	InitializationTimeout time.Duration
 
 	// ObserveReclaim must not block. It runs once when stdio teardown finishes.
 	ObserveReclaim func(scope string, cleanupFailed bool)
@@ -46,6 +47,8 @@ type Client struct {
 
 // Start launches the server and completes initialize + initialized.
 func Start(ctx context.Context, config ServerConfig) (*Client, error) {
+	ctx, cancel := initializationContext(ctx, config.InitializationTimeout)
+	defer cancel()
 	if strings.TrimSpace(config.Command) == "" {
 		return nil, errors.New("mcp command is required")
 	}
@@ -239,33 +242,15 @@ func (c *Client) ListTools(ctx context.Context) ([]ToolDesc, error) {
 
 // CallTool invokes tools/call and returns a JSON-friendly result payload.
 func (c *Client) CallTool(ctx context.Context, name string, arguments json.RawMessage) (json.RawMessage, error) {
-	if len(arguments) == 0 {
-		arguments = json.RawMessage(`{}`)
-	}
-	var args any
-	if err := json.Unmarshal(arguments, &args); err != nil {
-		return nil, fmt.Errorf("invalid tool arguments: %w", err)
-	}
-	var result map[string]any
-	if err := c.call(ctx, "tools/call", map[string]any{
-		"name": name, "arguments": args,
-	}, &result); err != nil {
-		return nil, err
-	}
-	encoded, err := json.Marshal(result)
-	if err != nil {
-		return nil, err
-	}
-	return encoded, nil
+	return callTool(ctx, c.call, name, arguments)
 }
 
 func (c *Client) initialize(ctx context.Context) error {
-	var result map[string]any
 	if err := c.call(ctx, "initialize", map[string]any{
 		"protocolVersion": "2024-11-05",
 		"capabilities":    map[string]any{},
 		"clientInfo":      map[string]any{"name": "starscode", "version": "0"},
-	}, &result); err != nil {
+	}, nil); err != nil {
 		return err
 	}
 	return c.notify(ctx, "notifications/initialized", map[string]any{})
@@ -288,11 +273,7 @@ func (c *Client) call(ctx context.Context, method string, params any, result any
 			if err != nil {
 				return err
 			}
-			rawID, hasID := msg["id"]
-			if !hasID {
-				continue
-			}
-			if !idEqual(rawID, id) {
+			if got, ok := msg.id(); !ok || got != id {
 				continue
 			}
 			return decodeRPCResult(c.name, method, msg, result)
@@ -355,18 +336,15 @@ func withStdioTeardown(err, closeErr error) error {
 }
 
 func (c *Client) writeMessage(msg any) error {
-	body, err := json.Marshal(msg)
+	body, err := marshalRPCMessage(msg)
 	if err != nil {
 		return err
-	}
-	if len(body) > maxRPCMessageBytes {
-		return errors.New("mcp message exceeds 8 MiB")
 	}
 	_, err = c.stdin.Write(append(body, '\n'))
 	return err
 }
 
-func (c *Client) readMessage() (map[string]any, error) {
+func (c *Client) readMessage() (rpcMessage, error) {
 	if !c.stdout.Scan() {
 		if err := c.stdout.Err(); err != nil {
 			return nil, fmt.Errorf("read mcp message (maximum 8 MiB): %w", err)
@@ -377,12 +355,5 @@ func (c *Client) readMessage() (map[string]any, error) {
 	if len(body) > maxRPCMessageBytes {
 		return nil, errors.New("mcp message exceeds 8 MiB")
 	}
-	var msg map[string]any
-	if err := json.Unmarshal(body, &msg); err != nil {
-		return nil, err
-	}
-	if msg == nil {
-		return nil, errors.New("mcp message must be a JSON object")
-	}
-	return msg, nil
+	return decodeRPCMessage(body)
 }

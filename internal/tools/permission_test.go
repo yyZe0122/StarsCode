@@ -20,7 +20,7 @@ func TestRegistryPermissionMasksDefinitionsAndDispatch(t *testing.T) {
 				return "ran", nil
 			}})
 		}
-		env := Env{Permission: &grant}
+		env := Env{Permission: &grant, PermissionTier: driver.TierFull}
 		advertised := make(map[string]bool)
 		for _, def := range r.Definitions(env) {
 			advertised[def.Name] = true

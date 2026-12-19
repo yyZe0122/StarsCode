@@ -288,7 +288,7 @@ func TestShellPipeWaitTimeoutPreservesOutcome(t *testing.T) {
 			start := time.Now()
 			result, body := invokeShell(t, t.Context(), shellHelperCommand("exit-with-child", ready, strconv.Itoa(code)), 8, nil)
 			addr := shellChildAddress(t, ready)
-			want := strings.Repeat("a", 24000) + "\n...[middle output omitted]...\n" + strings.Repeat("z", 24000)
+			want := strings.Repeat("a", 64<<10) + shellOutputMarker + strings.Repeat("z", 64<<10)
 			got, _ := body["output"].(string)
 			if !result.Failed || body["status"] != "pipe_wait_timeout" || body["exit_code"] != code ||
 				body["truncated"] != true || got != want || result.outputDigest != sha256.Sum256([]byte(shellSampleOutput("hidden"))) {
@@ -309,6 +309,48 @@ func TestShellPipeWaitTimeoutPreservesOutcome(t *testing.T) {
 				}
 			default:
 				t.Fatalf("unexpected cleanup scope %v: %v", body["cleanup_scope"], body["cleanup_error"])
+			}
+		})
+	}
+}
+
+func TestShellOverflowFileAndEphemeralOutput(t *testing.T) {
+	for _, ephemeral := range []bool{false, true} {
+		t.Run(fmt.Sprintf("ephemeral=%t", ephemeral), func(t *testing.T) {
+			dir := t.TempDir()
+			for _, key := range []string{"TMP", "TEMP", "TMPDIR"} {
+				t.Setenv(key, dir)
+			}
+			head, tail := strings.Repeat("A", 64<<10), strings.Repeat("Z", 64<<10)
+			full := head + "private middle" + tail
+			out := limitedOutput{digest: sha256.New(), ephemeral: ephemeral}
+			for _, part := range []string{head, "private middle", tail} {
+				if n, err := out.Write([]byte(part)); err != nil || n != len(part) {
+					t.Fatalf("write: %d, %v", n, err)
+				}
+			}
+			result := out.result(map[string]any{}, 0, New().MaxOutput)
+			body := result.Value.(map[string]any)
+			text := body["output"].(string)
+			if body["truncated"] != true || !strings.HasPrefix(text, head) || !strings.HasSuffix(text, tail) || strings.Contains(text, "private middle") || result.outputDigest != sha256.Sum256([]byte(full)) {
+				t.Fatal("overflow lost a boundary or the full digest")
+			}
+			files, err := os.ReadDir(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if ephemeral {
+				if _, exists := body["output_file"]; exists || len(files) != 0 || body["output_file_error"] != nil {
+					t.Fatal("ephemeral shell attempted to write a log")
+				}
+				return
+			}
+			path, ok := body["output_file"].(string)
+			if !ok || len(files) != 1 || filepath.Dir(path) != dir || !strings.Contains(text, path) {
+				t.Fatalf("missing overflow file: %q", path)
+			}
+			if got, err := os.ReadFile(path); err != nil || string(got) != full {
+				t.Fatalf("overflow log differs: %v", err)
 			}
 		})
 	}
@@ -370,7 +412,7 @@ func TestRegistryShellKeepsStatusWithinSmallBudget(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	result, err := registry.Execute(ctx, Env{Workspace: t.TempDir(), Progress: func(string) { cancel(cause) }}, "shell", args)
+	result, err := registry.Execute(ctx, Env{Workspace: t.TempDir(), PermissionTier: "full", Ephemeral: true, Progress: func(string) { cancel(cause) }}, "shell", args)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -426,7 +468,7 @@ func executeRegisteredShell(t *testing.T, ctx context.Context, registry *Registr
 	if err != nil {
 		t.Fatal(err)
 	}
-	result, err := registry.Execute(ctx, Env{Workspace: t.TempDir()}, "shell", args)
+	result, err := registry.Execute(ctx, Env{Workspace: t.TempDir(), PermissionTier: "full", Ephemeral: true}, "shell", args)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -449,7 +491,7 @@ func invokeShell(t *testing.T, ctx context.Context, command string, timeout int,
 	if err != nil {
 		t.Fatal(err)
 	}
-	value, err := runShell(ctx, Env{Workspace: t.TempDir(), Progress: progress}, args, 64000)
+	value, err := runShell(ctx, Env{Workspace: t.TempDir(), Progress: progress, Ephemeral: true}, args, New().MaxOutput)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -472,7 +514,7 @@ func shellHelperCommand(args ...string) string {
 }
 
 func shellSampleOutput(middle string) string {
-	return strings.Repeat("a", 25000) + middle + strings.Repeat("z", 25000)
+	return strings.Repeat("a", 64<<10) + middle + strings.Repeat("z", 64<<10)
 }
 
 func TestShellProcessHelper(t *testing.T) {
@@ -486,7 +528,7 @@ func TestShellProcessHelper(t *testing.T) {
 		fmt.Fprint(os.Stdout, shellSampleOutput(args[1]))
 		os.Exit(0)
 	case "escaped-output":
-		fmt.Fprint(os.Stdout, strings.Repeat("<", 5999)+args[1]+strings.Repeat("<", 6000))
+		fmt.Fprint(os.Stdout, strings.Repeat("<", 14999)+args[1]+strings.Repeat("<", 15000))
 		if args[2] == "exit" {
 			os.Exit(7)
 		}

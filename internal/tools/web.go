@@ -45,7 +45,7 @@ func (r *Registry) Web(config WebConfig) {
 			return nil, err
 		}
 		text := extractReadableText(b, ct)
-		content := truncateRunesHeadTail(text, 24000)
+		content := truncateRunesHeadTail(text, 32000)
 		return map[string]any{"url": a.URL, "content": content, "truncated": errors.Is(err, errResponseTooLarge) || content != text}, nil
 	}})
 }

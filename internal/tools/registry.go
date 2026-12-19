@@ -21,14 +21,20 @@ import (
 )
 
 type Env struct {
-	Workspace  string
-	SessionID  string
-	ReadOnly   bool
-	Child      bool
-	Permission *driver.Permission
-	Worktree   *os.Root
-	Progress   func(string)
-	Evidence   *driver.ToolEvidence // Private to this invocation, populated before output truncation.
+	Workspace       string
+	SessionID       string
+	Ephemeral       bool // Do not persist shell overflow in memory-only sessions.
+	ReadOnly        bool
+	Child           bool
+	Permission      *driver.Permission
+	PermissionTier  driver.PermissionTier
+	PermissionRules *ParsedPermissionRules
+	Approve         func(context.Context, driver.ApprovalRequest) (driver.ApprovalDecision, error)
+	MCPAllowed      func(server, tool string) bool
+	Worktree        *os.Root
+	Progress        func(string)
+	Evidence        *driver.ToolEvidence // Private to this invocation, populated before output truncation.
+	searchAllowed   func(path string, dir bool) bool
 
 	// ObserveReclaim must not block. Only explicit shell teardown reports a result.
 	ObserveReclaim func(scope string, cleanupFailed bool)
@@ -70,6 +76,8 @@ type Registry struct {
 	MaxOutput int
 }
 
+const defaultToolTimeout = 10 * time.Minute
+
 func New() *Registry {
 	return NewWithFileVersions(&FileVersions{})
 }
@@ -81,14 +89,14 @@ func NewWithFileVersions(versions *FileVersions) *Registry {
 
 // NewFor renders tool definitions for one invocation. Only file proofs are shared.
 func NewFor(lang promptlang.Language, versions *FileVersions) *Registry {
-	r := &Registry{tools: map[string]Tool{}, lang: lang, Timeout: 10 * time.Minute, MaxOutput: 64000}
+	r := &Registry{tools: map[string]Tool{}, lang: lang, Timeout: defaultToolTimeout, MaxOutput: 160 << 10}
 	r.registerRead(versions)
 	r.files(versions)
 	r.search()
 	r.Register(Tool{
 		Name:        "shell",
-		Description: lang.Text("在工作区执行 shell 命令，返回标准输出、标准错误和退出码。", "Execute a shell command in the workspace. Includes stdout, stderr and exit code."),
-		Schema:      Schema(`{"command":{"type":"string"},"timeout_seconds":{"type":"integer","minimum":1,"maximum":600}}`, "command"),
+		Description: lang.Text("在工作区执行 shell 命令，返回合并输出和退出码。截断时可用 read 分页读取 output_file。", "Run a shell command in the workspace. Returns combined output and exit code. When truncated, use read on output_file if present."),
+		Schema:      Schema(fmt.Sprintf(`{"command":{"type":"string"},"timeout_seconds":{"type":"integer","minimum":1,"maximum":%d,"default":%d}}`, maxShellTimeoutSeconds, defaultShellTimeoutSeconds), "command"),
 		Effects:     driver.Shell,
 		Handler: func(ctx context.Context, env Env, raw json.RawMessage) (any, error) {
 			return runShell(ctx, env, raw, r.MaxOutput)
@@ -128,7 +136,7 @@ func (t Tool) denied(lang promptlang.Language, env Env) string {
 	if env.Worktree != nil && t.Effects&driver.WorktreeForbiddenEffects != 0 {
 		return lang.Text(" 在独立工作树中不可用", " is unavailable in an isolated worktree")
 	}
-	if env.ReadOnly && !t.ReadOnly {
+	if (env.ReadOnly || env.PermissionTier == driver.TierPlan) && (!t.ReadOnly || t.Effects&driver.MutatingEffects != 0) {
 		return lang.Text(" 在 plan 模式下不可用", " is unavailable in plan mode")
 	}
 	if env.Child && t.RootOnly {
@@ -170,9 +178,21 @@ func (r *Registry) Execute(ctx context.Context, env Env, name string, args json.
 		}
 		return Result{}, err
 	}
-	if name != "ask_user" {
+	if err := ctx.Err(); err != nil {
+		return Result{}, err
+	}
+	if err := t.authorize(ctx, &env, args); err != nil {
+		return Result{}, err
+	}
+	// Shell has its own per-command timer. Preserve caller deadlines and
+	// explicit registry overrides without imposing the shorter default.
+	if name != "ask_user" && (name != "shell" || r.Timeout != defaultToolTimeout) {
+		timeout := r.Timeout
+		if name == "task" && timeout == defaultToolTimeout {
+			timeout = driver.TaskToolTimeout
+		}
 		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, r.Timeout)
+		ctx, cancel = context.WithTimeout(ctx, timeout)
 		defer cancel()
 	}
 	if err := ctx.Err(); err != nil {

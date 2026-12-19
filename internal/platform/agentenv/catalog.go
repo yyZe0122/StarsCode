@@ -1,5 +1,7 @@
 package agentenv
 
+import "github.com/yyZe0122/starscode/v2/pkg/providerapi"
+
 // OfficialProgram describes one local installation. Only a verified CLI can
 // supply an executable for an explicitly saved connection.
 type OfficialProgram struct {
@@ -9,6 +11,8 @@ type OfficialProgram struct {
 	Version    string `json:"version,omitempty"`
 	AppVersion string `json:"app_version,omitempty"`
 	Executable string `json:"executable,omitempty"`
+	// Only the selected program's failure belongs on the discovery report.
+	Failure *providerapi.Failure `json:"-"`
 }
 
 // OfficialModel retains the exact argument accepted by the selected CLI.

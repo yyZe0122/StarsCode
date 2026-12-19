@@ -24,7 +24,6 @@ import (
 	"github.com/yyZe0122/starscode/v2/internal/platform/proctree"
 	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
 	"github.com/yyZe0122/starscode/v2/internal/session"
-	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
 const (
@@ -37,7 +36,7 @@ type acpObject = map[string]any
 
 type productionACP struct {
 	config, work, blocker string
-	log                   *session.TreeLog
+	log                   *session.SQLiteStore
 }
 
 func newProductionACP(t *testing.T, base, program, duration string, approval bool) productionACP {
@@ -53,10 +52,11 @@ func newProductionACP(t *testing.T, base, program, duration string, approval boo
 		}
 	}
 	f.configure(t, program, duration, true, approval)
-	f.log, err = session.OpenTreeLog(f.config)
+	f.log, err = session.OpenSQLite(t.Context(), f.config, false)
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { f.log.Close() })
 	return f
 }
 
@@ -142,9 +142,9 @@ func requestFixtureApproval() acpObject {
 	}}
 }
 
-var acpIPCCaps = []string{"tree", localipc.TurnSelection, localipc.TurnRules, localipc.TurnDeadline, localipc.HumanInteractions}
+var acpIPCCaps = []string{localipc.GroupCore}
 
-func acpPeer(t *testing.T, c *core.Core, minor uint32, caps []string) (*localipc.Client, net.Conn) {
+func acpPeer(t *testing.T, c *core.Core, caps []string) (*localipc.Client, net.Conn) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
 	defer cancel()
@@ -156,7 +156,7 @@ func acpPeer(t *testing.T, c *core.Core, minor uint32, caps []string) (*localipc
 	if err := conn.SetDeadline(time.Now().Add(30 * time.Second)); err != nil {
 		t.Fatal(err)
 	}
-	peer, err := localipc.NewClient(conn, localipc.Hello{Major: localipc.ProtocolMajor, Minor: minor, Capabilities: caps})
+	peer, err := localipc.NewClient(conn, localipc.Hello{Major: localipc.ProtocolMajor, Minor: localipc.ProtocolMinor, Capabilities: caps})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -213,18 +213,35 @@ func acpWait(t *testing.T, what string, ready func() bool) {
 	}
 }
 
-func acpJournal(t *testing.T, log *session.TreeLog, id string) []session.TreeEvent {
+func acpJournal(t *testing.T, log *session.SQLiteStore, id string) []session.TreeEvent {
 	t.Helper()
-	replay, err := log.OpenReplay(t.Context(), id, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer replay.Close()
-	rows, err := replay.Next(t.Context(), 64)
-	if err != nil {
+	var rows []session.TreeEvent
+	if err := log.WalkCommitted(t.Context(), id, 0, func(row session.TreeEvent) error { rows = append(rows, row); return nil }); err != nil {
 		t.Fatal(err)
 	}
 	return rows
+}
+
+func copyACPEvent(t *testing.T, db *session.SQLiteStore, id string, row session.TreeEvent) {
+	t.Helper()
+	d := session.TreeDelta{TreeID: id, ExpectedHead: row.Seq - 1, Type: row.Type, Payload: row.Payload}
+	if row.Type == "run.started" {
+		p := acpRecord[map[string]any](t, row.Payload)
+		if row.Seq == 1 {
+			d.Create = &session.TreeWorkspace{WorkspaceID: p["workspace_id"].(string), Workspace: p["workspace"].(string)}
+		}
+		d.Run = &session.RunDelta{RunID: p["run_id"].(string), InstanceID: p["instance_id"].(string), State: "running", StartSeq: row.Seq, Source: "user"}
+	} else if row.Type == "run.finished" {
+		p := acpRecord[map[string]any](t, row.Payload)
+		run, err := db.GetRun(t.Context(), id, p["run_id"].(string))
+		if err != nil {
+			t.Fatal(err)
+		}
+		d.Run = &session.RunDelta{RunID: run.RunID, StartSeq: run.StartSeq, State: p["state"].(string)}
+	}
+	if _, err := db.Append(t.Context(), d); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func acpRecord[T any](t *testing.T, raw []byte) T {
@@ -348,14 +365,10 @@ func acpPermissionReplies(trace []fixtureTrace) []fixtureMessage {
 	return result
 }
 
-func assertApprovalVersionGate(t *testing.T, c *core.Core, params localipc.InteractionParams, answer localipc.ApprovalParams) {
+func assertApprovalGroupGate(t *testing.T, c *core.Core, params localipc.InteractionParams, answer localipc.ApprovalParams) {
 	t.Helper()
-	for _, minor := range []uint32{3, 4} {
-		var caps []string
-		if minor == 3 {
-			caps = []string{localipc.HumanInteractions}
-		}
-		peer, conn := acpPeer(t, c, minor, caps)
+	for _, caps := range [][]string{nil, {localipc.GroupProfiles}} {
+		peer, conn := acpPeer(t, c, caps)
 		for _, request := range []localipc.Request{
 			{RequestID: "detail", Method: localipc.GetInteraction, Params: params},
 			{RequestID: "answer", Method: "answer_approval", Params: answer},
@@ -388,7 +401,7 @@ func testACPApprovalIPC(t *testing.T, base, program string, timeout bool) {
 	writeACPJSON(t, filepath.Join(f.work, "scenario.json"), scenario)
 	writeACPJSON(t, filepath.Join(f.blocker, "scenario.json"), fixtureScenario("gated", "default"))
 	c := f.start(t)
-	a, _ := acpPeer(t, c, 4, acpIPCCaps)
+	a, _ := acpPeer(t, c, acpIPCCaps)
 	begin := f.params(nil)
 	if timeout {
 		begin.TimeoutMS = new(5000)
@@ -402,7 +415,7 @@ func testACPApprovalIPC(t *testing.T, base, program string, timeout bool) {
 		// Its human wait must pause that budget.
 		time.Sleep(2100 * time.Millisecond)
 	}
-	b, _ := acpPeer(t, c, 4, acpIPCCaps)
+	b, _ := acpPeer(t, c, acpIPCCaps)
 	detail := acpResult[localipc.InteractionResult](t, callACPIPC(t, b, "takeover", localipc.GetInteraction, pending), "takeover").Interaction
 	lineage := []localipc.LineageEntry{{TaskID: run.TreeID, AdmissionSeq: 1}}
 	if detail.RunID != run.RunID || detail.Effects == nil || *detail.Effects != uint8(driver.FileWrite) ||
@@ -414,7 +427,7 @@ func testACPApprovalIPC(t *testing.T, base, program string, timeout bool) {
 	deny := allow
 	deny.Decision = "deny"
 	if !timeout {
-		assertApprovalVersionGate(t, c, pending, deny)
+		assertApprovalGroupGate(t, c, pending, deny)
 	}
 
 	blockerParams := f.params(nil)
@@ -428,7 +441,7 @@ func testACPApprovalIPC(t *testing.T, base, program string, timeout bool) {
 		return slices.ContainsFunc(acpTrace(t, f.work), func(e fixtureTrace) bool { return e.Kind == "tail-written" })
 	})
 
-	a, _ = acpPeer(t, c, 4, acpIPCCaps)
+	a, _ = acpPeer(t, c, acpIPCCaps)
 	if err := a.Send("allow", "answer_approval", allow); err != nil {
 		t.Fatal(err)
 	}
@@ -523,7 +536,11 @@ func requireACPRule(t *testing.T, peer *localipc.Client, run localipc.StartTurnR
 		t.Fatalf("recorded rules = %+v, want %s", rules, state)
 	}
 	got := acpRecord[driver.RuleSummary](t, rules[0].Rules)
-	if got.Delivery != (driver.RuleDelivery{Method: driver.DriverInput, State: state}) || (got.Bytes == 0) != (state == driver.RulesEmpty) {
+	initial := driver.RulesPrepared
+	if state == driver.RulesEmpty {
+		initial = driver.RulesEmpty
+	}
+	if got.Delivery != (driver.RuleDelivery{Method: driver.DriverInput, State: initial}) || (got.Bytes == 0) != (state == driver.RulesEmpty) {
 		t.Fatalf("recorded initial delivery = %+v", got)
 	}
 }
@@ -535,7 +552,7 @@ func testACPRuleOrigins(t *testing.T, base, program string) {
 	scenarioPath := filepath.Join(f.work, "scenario.json")
 	writeACPJSON(t, scenarioPath, scenario)
 	hot := f.start(t)
-	peer, _ := acpPeer(t, hot, 4, acpIPCCaps)
+	peer, _ := acpPeer(t, hot, acpIPCCaps)
 	first := acpResult[localipc.StartTurnResult](t, callACPIPC(t, peer, "initial", "start_turn", f.params(nil)), "initial")
 	f.finish(t, peer, first, "completed")
 	requireACPRule(t, peer, first, driver.RulesEmpty)
@@ -566,7 +583,7 @@ func testACPRuleOrigins(t *testing.T, base, program string) {
 
 	f.configure(t, program, "30s", false, false)
 	limited := f.start(t)
-	peer, _ = acpPeer(t, limited, 4, acpIPCCaps)
+	peer, _ = acpPeer(t, limited, acpIPCCaps)
 	before := acpTrace(t, f.work)
 	acpIPCError(t, callACPIPC(t, peer, "mask", "start_turn", again), "mask", "permission_unsupported")
 	if len(acpTrace(t, f.work)) != len(before) {
@@ -578,7 +595,7 @@ func testACPRuleOrigins(t *testing.T, base, program string) {
 	f.configure(t, program, "30s", true, false)
 
 	cold := f.start(t)
-	peer, _ = acpPeer(t, cold, 4, acpIPCCaps)
+	peer, _ = acpPeer(t, cold, acpIPCCaps)
 	requireACPRule(t, peer, second, driver.RulesEmpty)
 	if len(acpTrace(t, f.work)) != len(before) {
 		t.Fatal("cold rule query launched an Agent")
@@ -641,13 +658,21 @@ func testACPRuleOrigins(t *testing.T, base, program string) {
 	writeACPJSON(t, scenarioPath, scenario)
 	global := filepath.Join(f.config, "AGENTS.md")
 	writeACPFile(t, global, "These global system rules require verified delivery.")
+	for _, tc := range []struct {
+		id     string
+		params localipc.StartTurnParams
+	}{{"nonempty", f.params(nil)}, {"resume-with-rules", again}} {
+		run := acpResult[localipc.StartTurnResult](t, callACPIPC(t, peer, tc.id, "start_turn", tc.params), tc.id)
+		f.finish(t, peer, run, "completed")
+		requireACPRule(t, peer, run, driver.RulesApplied)
+		if (run.TreeID == first.TreeID) != (tc.params.SessionID != nil) {
+			t.Fatalf("unexpected rule delivery tree: %+v", run)
+		}
+	}
 	before = acpTrace(t, f.work)
-	acpIPCError(t, callACPIPC(t, peer, "nonempty", "start_turn", f.params(nil)), "nonempty", "rules_error")
-	acpIPCError(t, callACPIPC(t, peer, "resume-with-rules", "start_turn", again), "resume-with-rules", "rules_error")
 	roots, err := cold.ListRoots(t.Context(), localipc.ListRootsParams{Workspace: f.work})
-	if err != nil || roots.Partial || len(roots.Roots) != 1 || roots.Roots[0].RootID != first.TreeID ||
-		len(acpJournal(t, f.log, first.TreeID)) != len(rows) || len(acpTrace(t, f.work)) != len(before) {
-		t.Fatalf("nonempty rules started an Agent or changed admission history: %+v, %v", roots, err)
+	if err != nil || roots.Partial || len(roots.Roots) != 2 {
+		t.Fatalf("roots with nonempty rules: %+v, %v", roots, err)
 	}
 	if err := cold.Close(); err != nil {
 		t.Fatal(err)
@@ -656,13 +681,13 @@ func testACPRuleOrigins(t *testing.T, base, program string) {
 		t.Fatal(err)
 	}
 	latest := f.start(t)
-	peer, _ = acpPeer(t, latest, 4, acpIPCCaps)
-	next := acpResult[localipc.StartTurnResult](t, callACPIPC(t, peer, "resume-after-rejection", "start_turn", again), "resume-after-rejection")
+	peer, _ = acpPeer(t, latest, acpIPCCaps)
+	next := acpResult[localipc.StartTurnResult](t, callACPIPC(t, peer, "resume-after-rules", "start_turn", again), "resume-after-rules")
 	f.finish(t, peer, next, "completed")
 	requireACPRule(t, peer, next, driver.RulesEmpty)
 	want = append(acpFixtureMethods(before), "initialize", "session/resume", "session/prompt")
 	if got := acpFixtureMethods(acpTrace(t, f.work)); next.TreeID != first.TreeID || !slices.Equal(got, want) {
-		t.Fatalf("empty-rule session did not resume after rejection: %+v, %v", next, got)
+		t.Fatalf("empty-rule session did not resume after inline rules: %+v, %v", next, got)
 	}
 }
 
@@ -703,12 +728,9 @@ oauth_host = "https://auth.kimi.ai"
 	f := local()
 	writeACPJSON(t, filepath.Join(f.work, "scenario.json"), fixtureScenario("script", "yolo"))
 	hot := f.start(t)
-	peer, _ := acpPeer(t, hot, 7, acpIPCCaps)
-	// A marker alone is not evidence of a managed login.
-	acpIPCError(t, callACPIPC(t, peer, "missing", "start_turn", f.params(nil)), "missing", "config_error")
-	if len(acpTrace(t, f.work)) != 0 {
-		t.Fatal("missing managed provider started an Agent")
-	}
+	peer, _ := acpPeer(t, hot, acpIPCCaps)
+	unconfigured := acpResult[localipc.StartTurnResult](t, callACPIPC(t, peer, "missing", "start_turn", f.params(nil)), "missing")
+	f.finish(t, peer, unconfigured, "completed")
 	writeACPFile(t, policy, mainland)
 	first := acpResult[localipc.StartTurnResult](t, callACPIPC(t, peer, "first", "start_turn", f.params(nil)), "first")
 	f.finish(t, peer, first, "completed")
@@ -720,30 +742,37 @@ oauth_host = "https://auth.kimi.ai"
 	}
 	cn := scope(rows)
 	legacy := fmt.Sprintf("%x", sha256.Sum256([]byte(strings.Join([]string{"kimi-code", "2.9.1", "local", home}, "\x00"))))
-	if len(cn) != 64 || cn == legacy {
+	if len(cn) != 64 || cn == legacy || cn == scope(acpJournal(t, f.log, unconfigured.TreeID)) {
 		t.Fatal("mainland login did not bind a new scope")
+	}
+	writeACPFile(t, policy, strings.Replace(mainland, `[providers."managed:kimi-code"]`, `[[providers."managed:kimi-code"]]`, 1))
+	array := acpResult[localipc.StartTurnResult](t, callACPIPC(t, peer, "array", "start_turn", f.params(nil)), "array")
+	f.finish(t, peer, array, "completed")
+	if scope(acpJournal(t, f.log, array.TreeID)) != cn {
+		t.Fatal("equivalent provider changed the region")
 	}
 	again := f.params(&first.TreeID)
 	before := len(acpTrace(t, f.work))
 	writeACPFile(t, policy, global)
 	acpIPCError(t, callACPIPC(t, peer, "cross-region", "start_turn", again), "cross-region", "session_connection_changed")
 	for name, invalid := range map[string]string{
-		"no-provider":  "[providers]\n",
-		"unknown":      strings.Replace(mainland, "api.kimi.com", "example.invalid", 1),
-		"array":        strings.Replace(mainland, `[providers."managed:kimi-code"]`, `[[providers."managed:kimi-code"]]`, 1),
+		"unknown": strings.Replace(mainland, "api.kimi.com", "example.invalid", 1),
+
 		"no-oauth":     strings.Split(mainland, "storage")[0],
 		"mixed-key":    strings.Replace(global, "oauth/kimi-code-env-0e4f99c69cc27850", "oauth/kimi-code", 1),
 		"mixed-host":   mainland + "oauth_host = \"https://auth.kimi.ai\"\n",
-		"empty-host":   mainland + "oauth_host = \"\"\n",
 		"missing-host": strings.Split(global, "oauth_host")[0],
-		"mixed-service": global + `[services.moonshot_fetch]
-base_url = "https://api.kimi.com/coding/v1/fetch"
-[services.moonshot_fetch.oauth]
-storage = "file"
-key = "oauth/kimi-code"`,
 	} {
 		writeACPFile(t, policy, invalid)
 		acpIPCError(t, callACPIPC(t, peer, name, "start_turn", again), name, "config_error")
+	}
+	for name, config := range map[string]string{"no-provider": "[providers]\n", "additional-service": global + `[services.moonshot_fetch]
+base_url = "https://api.kimi.com/coding/v1/fetch"
+[services.moonshot_fetch.oauth]
+storage = "file"
+key = "oauth/kimi-code"`} {
+		writeACPFile(t, policy, config)
+		acpIPCError(t, callACPIPC(t, peer, name, "start_turn", again), name, "session_connection_changed")
 	}
 	if len(acpTrace(t, f.work)) != before || len(acpJournal(t, f.log, first.TreeID)) != len(rows) {
 		t.Fatal("rejected login change started an Agent or committed a new turn")
@@ -761,7 +790,7 @@ key = "oauth/kimi-code"`,
 	before = len(acpTrace(t, f.work))
 	t.Run("drift before launch", func(t *testing.T) {
 		agentenv.SwitchKimiPolicyOnPrepare(t, policy, global)
-		peer, _ := acpPeer(t, f.start(t), 7, acpIPCCaps)
+		peer, _ := acpPeer(t, f.start(t), acpIPCCaps)
 		for id, params := range map[string]localipc.StartTurnParams{"drift-open": f.params(nil), "drift-resume": again} {
 			writeACPFile(t, policy, mainland)
 			acpIPCError(t, callACPIPC(t, peer, id, "start_turn", params), id, "binding_mismatch")
@@ -777,13 +806,11 @@ key = "oauth/kimi-code"`,
 		if row.Type == "run.started" {
 			row.Payload = bytes.Replace(row.Payload, []byte(cn), []byte(legacy), 1)
 		}
-		if _, err := old.log.AppendEvent(t.Context(), first.TreeID, row.Seq-1, row.Type, row.Payload); err != nil {
-			t.Fatal(err)
-		}
+		copyACPEvent(t, old.log, first.TreeID, row)
 	}
 	writeACPFile(t, policy, "")
 	history := old.start(t)
-	peer, _ = acpPeer(t, history, 7, acpIPCCaps)
+	peer, _ = acpPeer(t, history, acpIPCCaps)
 	requireACPRule(t, peer, first, driver.RulesEmpty)
 	writeACPFile(t, policy, mainland)
 	acpIPCError(t, callACPIPC(t, peer, "old", "start_turn", again), "old", "session_connection_changed")
@@ -795,8 +822,8 @@ key = "oauth/kimi-code"`,
 	}
 
 	cold := f.start(t)
-	peer, _ = acpPeer(t, cold, 7, acpIPCCaps)
-	writeACPFile(t, policy, strings.Replace(mainland, "/v1", "/v1/", 1))
+	peer, _ = acpPeer(t, cold, acpIPCCaps)
+	writeACPFile(t, policy, strings.Replace(mainland, "/v1", "/v1/", 1)+"oauth_host = \"\"\n")
 	next := acpResult[localipc.StartTurnResult](t, callACPIPC(t, peer, "same-region", "start_turn", again), "same-region")
 	f.finish(t, peer, next, "completed")
 	if next.TreeID != first.TreeID || !slices.Equal(acpFixtureMethods(acpTrace(t, f.work)[before:]), []string{"initialize", "session/resume", "session/prompt"}) {
@@ -812,7 +839,7 @@ key = "oauth/kimi-code"`,
 	}
 }
 
-func testACPPrepareRefusals(t *testing.T, base, program string) {
+func testACPPrepareWithMCPSettings(t *testing.T, base, program string) {
 	f := newProductionACP(t, base, program, "30s", false)
 	snapshot, err := providerconfig.LoadSnapshot(f.config)
 	if err != nil {
@@ -826,20 +853,20 @@ func testACPPrepareRefusals(t *testing.T, base, program string) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	writeACPJSON(t, filepath.Join(f.work, "scenario.json"), fixtureScenario("script", "yolo"))
 	c := f.start(t)
-	peer, _ := acpPeer(t, c, 4, acpIPCCaps)
-	for _, tc := range []struct{ name, path, code string }{
-		{"instance-mcp", filepath.Join(launch.AuthDir, "mcp.json"), "runtime_directory_error"},
-		{"workspace-mcp", filepath.Join(f.work, ".mcp.json"), "config_invalid"},
+	peer, _ := acpPeer(t, c, acpIPCCaps)
+	for _, tc := range []struct{ name, path string }{
+		{"instance-mcp", filepath.Join(launch.AuthDir, "mcp.json")},
+		{"workspace-mcp", filepath.Join(f.work, ".mcp.json")},
 	} {
 		writeACPFile(t, tc.path, fixtureSecret)
-		frame := callACPIPC(t, peer, tc.name, "start_turn", f.params(nil))
-		acpIPCError(t, frame, tc.name, "config_error")
-		res, err := c.StartTurn(f.params(nil))
-		failure := providerapi.FailureOf(err)
-		if res != (localipc.StartTurnResult{}) || failure == nil || failure.Code != tc.code ||
-			strings.Contains(err.Error(), fixtureSecret) {
-			t.Fatalf("unexpected preflight result: %+v, %v", res, err)
+		run := acpResult[localipc.StartTurnResult](t, callACPIPC(t, peer, tc.name, "start_turn", f.params(nil)), tc.name)
+		f.finish(t, peer, run, "completed")
+		for _, row := range acpJournal(t, f.log, run.TreeID) {
+			if bytes.Contains(row.Payload, []byte(fixtureSecret)) {
+				t.Fatal("MCP settings leaked into the journal")
+			}
 		}
 		if data, err := os.ReadFile(tc.path); err != nil || string(data) != fixtureSecret {
 			t.Fatalf("preflight changed %s: %v", tc.name, err)
@@ -848,8 +875,8 @@ func testACPPrepareRefusals(t *testing.T, base, program string) {
 			t.Fatal(err)
 		}
 	}
-	if _, err := os.Lstat(filepath.Join(f.config, "platform", "v2", "trees")); !errors.Is(err, os.ErrNotExist) || len(acpTrace(t, f.work)) != 0 {
-		t.Fatalf("failing preflight created a tree or started the fixture: %v", err)
+	if len(acpFixtureMethods(acpTrace(t, f.work))) != 6 {
+		t.Fatal("expected two complete ACP sessions")
 	}
 }
 
@@ -859,7 +886,7 @@ func testACPBackendInterruption(t *testing.T, base, program string) {
 	scenario["PermissionSteps"] = []acpObject{requestFixtureApproval(), {"Gate": "interrupt", "Action": "cancelled"}}
 	writeACPJSON(t, filepath.Join(f.work, "scenario.json"), scenario)
 	c := f.start(t)
-	peer, _ := acpPeer(t, c, 4, acpIPCCaps)
+	peer, _ := acpPeer(t, c, acpIPCCaps)
 	run := acpResult[localipc.StartTurnResult](t, callACPIPC(t, peer, "start", "start_turn", f.params(nil)), "start")
 	pending := f.pending(t, run)
 	writeACPFile(t, filepath.Join(f.work, "permission-gate-interrupt"), "independent backend cancellation")
@@ -882,15 +909,13 @@ func testACPOldPending(t *testing.T, base, program string) {
 	scenario["PermissionSteps"] = []acpObject{requestFixtureApproval(), {"Read": 2, "Action": "cancelled"}}
 	writeACPJSON(t, filepath.Join(f.work, "scenario.json"), scenario)
 	hot := f.start(t)
-	peer, _ := acpPeer(t, hot, 4, acpIPCCaps)
+	peer, _ := acpPeer(t, hot, acpIPCCaps)
 	run := acpResult[localipc.StartTurnResult](t, callACPIPC(t, peer, "start", "start_turn", f.params(nil)), "start")
 	pending := f.pending(t, run)
 	rows := acpJournal(t, f.log, run.TreeID)
 	old := newProductionACP(t, base, program, "30s", true)
 	for _, row := range rows {
-		if _, err := old.log.AppendEvent(t.Context(), run.TreeID, row.Seq-1, row.Type, row.Payload); err != nil {
-			t.Fatal(err)
-		}
+		copyACPEvent(t, old.log, run.TreeID, row)
 	}
 	if err := hot.Close(); err != nil {
 		t.Fatal(err)
@@ -898,7 +923,7 @@ func testACPOldPending(t *testing.T, base, program string) {
 
 	before := acpTrace(t, f.work)
 	cold := old.start(t)
-	peer, conn := acpPeer(t, cold, 4, acpIPCCaps)
+	peer, conn := acpPeer(t, cold, acpIPCCaps)
 	requireACPRule(t, peer, run, driver.RulesEmpty)
 	if _, err := peer.Subscribe("old-tree", run.TreeID, 0); err != nil {
 		t.Fatal(err)
@@ -928,7 +953,7 @@ func TestACPCoreProduction(t *testing.T) {
 	t.Run("IPC answered while queued reaches absolute timeout", func(t *testing.T) { testACPApprovalIPC(t, base, program, true) })
 	t.Run("hot and cold rule provenance and opaque reference", func(t *testing.T) { testACPRuleOrigins(t, base, program) })
 	t.Run("Kimi local region binding", func(t *testing.T) { testKimiLocalRegionBinding(t, base, program) })
-	t.Run("agentenv preflight has zero start rows", func(t *testing.T) { testACPPrepareRefusals(t, base, program) })
+	t.Run("agentenv allows MCP settings", func(t *testing.T) { testACPPrepareWithMCPSettings(t, base, program) })
 	t.Run("independent backend interruption", func(t *testing.T) { testACPBackendInterruption(t, base, program) })
 	t.Run("old generation pending item cannot be consumed", func(t *testing.T) { testACPOldPending(t, base, program) })
 }

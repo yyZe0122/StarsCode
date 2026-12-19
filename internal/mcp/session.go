@@ -2,6 +2,7 @@
 package mcp
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -16,6 +17,16 @@ import (
 )
 
 const maxRPCMessageBytes = 8 << 20
+
+// DefaultInitializationTimeout covers startup and the initial MCP handshake.
+const DefaultInitializationTimeout = 30 * time.Second
+
+func initializationContext(ctx context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
+	if timeout <= 0 {
+		timeout = DefaultInitializationTimeout
+	}
+	return context.WithTimeout(ctx, timeout)
+}
 
 // ToolDesc is a tool advertised by tools/list.
 type ToolDesc struct {
@@ -171,23 +182,141 @@ func parseToolList(result struct {
 	return out
 }
 
-func idEqual(raw any, want int64) bool {
-	switch v := raw.(type) {
-	case float64:
-		return v == float64(want)
-	case json.Number:
-		n, err := v.Int64()
-		return err == nil && n == want
-	case int64:
-		return v == want
-	case int:
-		return int64(v) == want
-	case string:
-		n, err := strconv.ParseInt(v, 10, 64)
-		return err == nil && n == want
-	default:
-		return false
+func callTool(ctx context.Context, call func(context.Context, string, any, any) error, name string, arguments json.RawMessage) (json.RawMessage, error) {
+	if len(arguments) == 0 {
+		arguments = json.RawMessage(`{}`)
+	} else if !json.Valid(arguments) {
+		return nil, errors.New("invalid tool arguments")
 	}
+	var result json.RawMessage
+	if err := call(ctx, "tools/call", map[string]any{"name": name, "arguments": arguments}, &result); err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+func marshalRPCMessage(msg any) ([]byte, error) {
+	body, err := json.Marshal(msg)
+	if err != nil {
+		return nil, err
+	}
+	if len(body) > maxRPCMessageBytes {
+		return nil, errors.New("mcp message exceeds 8 MiB")
+	}
+	return body, nil
+}
+
+// Keep the envelope raw until the method's result type is known. In
+// particular, tool arguments, results and schemas can contain arbitrary numbers.
+type rpcMessage map[string]json.RawMessage
+
+func validateNoDuplicateKeys(raw json.RawMessage) error {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	if err := walkNoDuplicateKeys(dec, 0); err != nil {
+		return err
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return errors.New("trailing data in mcp JSON value")
+	}
+	return nil
+}
+
+func walkNoDuplicateKeys(dec *json.Decoder, depth int) error {
+	if depth > 1024 {
+		return errors.New("mcp JSON nesting exceeds limit")
+	}
+	tok, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok {
+		return nil
+	}
+	switch delim {
+	case '{':
+		seen := make(map[string]struct{})
+		for dec.More() {
+			keyTok, err := dec.Token()
+			if err != nil {
+				return err
+			}
+			key, ok := keyTok.(string)
+			if !ok {
+				return errors.New("invalid mcp JSON object key")
+			}
+			if _, exists := seen[key]; exists {
+				return errors.New("duplicate mcp response field")
+			}
+			seen[key] = struct{}{}
+			if err := walkNoDuplicateKeys(dec, depth+1); err != nil {
+				return err
+			}
+		}
+		if _, err := dec.Token(); err != nil {
+			return err
+		}
+	case '[':
+		for dec.More() {
+			if err := walkNoDuplicateKeys(dec, depth+1); err != nil {
+				return err
+			}
+		}
+		if _, err := dec.Token(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func decodeRPCMessage(body []byte) (rpcMessage, error) {
+	// Read only the envelope keys so a second ID or result cannot silently
+	// replace the first. Each value remains a single untouched JSON payload,
+	// while nested objects are checked for duplicate keys without altering numbers.
+	dec := json.NewDecoder(bytes.NewReader(body))
+	dec.UseNumber()
+	if token, err := dec.Token(); err != nil || token != json.Delim('{') {
+		return nil, errors.New("mcp message must be a JSON object")
+	}
+	msg := make(rpcMessage)
+	for dec.More() {
+		key, err := dec.Token()
+		if err != nil {
+			return nil, err
+		}
+		name := key.(string)
+		if _, exists := msg[name]; exists {
+			return nil, errors.New("duplicate mcp response field")
+		}
+		var value json.RawMessage
+		if err := dec.Decode(&value); err != nil {
+			return nil, err
+		}
+		if err := validateNoDuplicateKeys(value); err != nil {
+			return nil, err
+		}
+		msg[name] = value
+	}
+	if _, err := dec.Token(); err != nil {
+		return nil, err
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return nil, errors.New("trailing data after mcp message")
+	}
+	return msg, nil
+}
+
+func (msg rpcMessage) id() (int64, bool) {
+	raw := msg["id"]
+	text := string(raw)
+	if len(raw) > 0 && raw[0] == '"' {
+		if err := json.Unmarshal(raw, &text); err != nil {
+			return 0, false
+		}
+	}
+	id, err := strconv.ParseInt(text, 10, 64)
+	return id, err == nil
 }
 
 func readRPCBody(reader io.Reader) ([]byte, error) {
@@ -201,24 +330,23 @@ func readRPCBody(reader io.Reader) ([]byte, error) {
 	return body, nil
 }
 
-func decodeRPCResult(server, method string, msg map[string]any, result any) error {
+func decodeRPCResult(server, method string, msg rpcMessage, result any) error {
 	value, hasResult := msg["result"]
 	errObj, hasError := msg["error"]
-	if hasResult == hasError || hasError && errObj == nil {
+	if hasResult == hasError || hasError && string(errObj) == "null" {
 		return fmt.Errorf("mcp %s %s: response must contain either result or error", server, method)
 	}
 	if hasError {
-		return fmt.Errorf("mcp %s %s: %v", server, method, errObj)
+		return fmt.Errorf("mcp %s %s: %s", server, method, errObj)
 	}
-	if value == nil {
+	if string(value) == "null" {
 		return fmt.Errorf("mcp %s %s: null result", server, method)
+	}
+	if value[0] != '{' {
+		return fmt.Errorf("mcp %s %s: result must be a JSON object", server, method)
 	}
 	if result == nil {
 		return nil
 	}
-	payload, err := json.Marshal(value)
-	if err != nil {
-		return err
-	}
-	return json.Unmarshal(payload, result)
+	return json.Unmarshal(value, result)
 }

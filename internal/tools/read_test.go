@@ -66,7 +66,7 @@ func TestReadLinePageCompatibility(t *testing.T) {
 	}
 }
 
-func TestReadFastPageStopsAndSeeks(t *testing.T) {
+func TestReadFastPageHashesEntireRawFile(t *testing.T) {
 	raw := strings.Repeat("abc\n", readBufferSize)
 	lineReader := &countedReadSource{Reader: strings.NewReader(raw)}
 	page, err := scanFilePage(t.Context(), lineReader, int64(len(raw)), "text",
@@ -75,7 +75,7 @@ func TestReadFastPageStopsAndSeeks(t *testing.T) {
 		t.Fatal(err)
 	}
 	checkFastReadPage(t, page, "abc\n", 16, false)
-	if lineReader.bytesRead > readBufferSize || lineReader.bytesRead == 0 || len(lineReader.seeks) != 0 {
+	if lineReader.bytesRead != len(raw) || page.SHA256 != fileFixtureHash(raw) || len(lineReader.seeks) != 0 {
 		t.Fatalf("line page read %d of %d bytes, seeks %v", lineReader.bytesRead, len(raw), lineReader.seeks)
 	}
 
@@ -88,8 +88,8 @@ func TestReadFastPageStopsAndSeeks(t *testing.T) {
 		t.Fatal(err)
 	}
 	checkFastReadPage(t, page, "abc\n", cursor+4, false)
-	if byteReader.bytesRead > readBufferSize || byteReader.bytesRead == 0 ||
-		!slices.Equal(byteReader.seeks, []int64{cursor}) || len(byteReader.probes) != 0 {
+	if byteReader.bytesRead != len(raw) || page.SHA256 != fileFixtureHash(raw) ||
+		!slices.Equal(byteReader.seeks, []int64{0}) || len(byteReader.probes) != 0 {
 		t.Fatalf("byte page read %d bytes, seeks %v, ReadAt probes %v", byteReader.bytesRead, byteReader.seeks, byteReader.probes)
 	}
 
@@ -100,15 +100,15 @@ func TestReadFastPageStopsAndSeeks(t *testing.T) {
 		t.Fatal(err)
 	}
 	checkFastReadPage(t, page, "", cursor, true)
-	if byteReader.bytesRead != 0 || !slices.Equal(byteReader.seeks, []int64{cursor}) ||
-		!slices.Equal(byteReader.probes, []int64{cursor - 1}) {
+	if byteReader.bytesRead != len(raw) || page.SHA256 != fileFixtureHash(raw) ||
+		!slices.Equal(byteReader.seeks, []int64{0}) || len(byteReader.probes) != 0 {
 		t.Fatalf("EOF page read %d bytes, seeks %v, ReadAt probes %v", byteReader.bytesRead, byteReader.seeks, byteReader.probes)
 	}
 }
 
 func TestReadByteCursorUsesStreamEnd(t *testing.T) {
 	const raw = "1048576\n"
-	const smallBudget = 81
+	smallBudget := readPageSize(readPage{Path: "/x", Content: "1048", SHA256: fileFixtureHash(raw), PageOnly: true, NextOffsetBytes: new(int64(4)), EOF: new(false)})
 	for _, test := range []struct {
 		name   string
 		reader readSource
@@ -178,14 +178,14 @@ func TestReadByteCursorRescanBoundaries(t *testing.T) {
 	checkFastReadPage(t, page, "\nb", 7, true)
 }
 
-func TestReadByteCursorRescanLimit(t *testing.T) {
+func TestReadByteCursorBeyondLargeStream(t *testing.T) {
 	reader := &countedReadSource{Reader: strings.NewReader(strings.Repeat("x", fileSizeLimit+1))}
 	cursor := int64(math.MaxInt64)
 	args := readArgs{offset: 1, limit: readLineLimit, pageOnly: true, offsetBytes: &cursor}
-	if _, err := scanFilePage(t.Context(), reader, 0, "/x", args, readPageLimit); !errors.Is(err, errReadGrew) {
-		t.Fatalf("read after exceeding the rescan limit = %v, want %v", err, errReadGrew)
+	if _, err := scanFilePage(t.Context(), reader, 0, "/x", args, readPageLimit); !errors.Is(err, errReadOffset) {
+		t.Fatalf("read beyond stream end = %v, want %v", err, errReadOffset)
 	}
-	if reader.bytesRead != fileSizeLimit+1 || !slices.Equal(reader.seeks, []int64{cursor, 0}) {
+	if reader.bytesRead != fileSizeLimit+1 || !slices.Equal(reader.seeks, []int64{0}) {
 		t.Fatalf("rescan read %d bytes, seeks %v", reader.bytesRead, reader.seeks)
 	}
 }
@@ -219,11 +219,18 @@ func TestReadSizeBoundary(t *testing.T) {
 		`{"path":"text","offset":2}`,
 		`{"path":"text","offset":2,"page_only":true}`,
 	} {
-		callFileTool(t, r, env, "read", args, "offset_bytes: 0")
+		page := executeReadPage(t, r, env, args)
+		if !page.PageOnly || len(page.Content) == 0 || page.Content != strings.Repeat("a", len(page.Content)) ||
+			page.NextOffsetBytes == nil || *page.NextOffsetBytes != int64(len(firstLine)+len(page.Content)) || page.SHA256 != fileFixtureHash(exact+"!") {
+			t.Fatal("large-file line offset or version mismatch")
+		}
 	}
 	page = executeReadPage(t, r, env, fmt.Sprintf(`{"path":"text","offset_bytes":%d}`, fileSizeLimit-2))
 	checkFastReadPage(t, page, "aa!", fileSizeLimit+1, true)
-	checkReadProof(t, &versions, env, path, "")
+	checkReadProof(t, &versions, env, path, fileFixtureHash(exact+"!"))
+	writeFileFixture(t, path, exact+"\nlast")
+	page = executeReadPage(t, r, env, `{"path":"text","offset":3}`)
+	checkFastReadPage(t, page, "last", int64(len(exact)+5), true)
 }
 
 func TestReadGrowthDropsFullProof(t *testing.T) {
@@ -235,10 +242,10 @@ func TestReadGrowthDropsFullProof(t *testing.T) {
 	initial := firstLine + strings.Repeat("a", fileSizeLimit-len(firstLine))
 	for _, test := range []struct {
 		name, args string
-		wantErr    error
 	}{
-		{"default offset", `{"path":"text","limit":1}`, nil},
-		{"line offset above one", `{"path":"text","offset":2}`, errReadByBytes},
+		{"default offset", `{"path":"text","limit":1}`},
+		{"line offset above one", `{"path":"text","offset":2}`},
+		{"paged", `{"path":"text","page_only":true,"limit":1}`},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			writeFileFixture(t, path, initial)
@@ -257,14 +264,9 @@ func TestReadGrowthDropsFullProof(t *testing.T) {
 				}
 				grew = true
 			}}
-			value, err := r.tools["read"].Handler(ctx, env, json.RawMessage(test.args))
-			if !grew || !errors.Is(err, test.wantErr) {
-				t.Fatalf("grew = %t, read error = %v, want %v", grew, err, test.wantErr)
-			}
-			if err == nil {
-				checkFastReadPage(t, value.(readPage), "first\n", int64(len(firstLine)), false)
-			} else if !strings.Contains(err.Error(), "offset_bytes: 0") {
-				t.Fatalf("missing byte continuation hint: %v", err)
+			_, err := r.tools["read"].Handler(ctx, env, json.RawMessage(test.args))
+			if !grew || !errors.Is(err, errReadGrew) {
+				t.Fatalf("grew = %t, read error = %v, want %v", grew, err, errReadGrew)
 			}
 			checkReadProof(t, &versions, env, path, "")
 			if len(versions.inFlight) != 0 {
@@ -273,16 +275,13 @@ func TestReadGrowthDropsFullProof(t *testing.T) {
 		})
 	}
 
-	// A rune can straddle the growth boundary. The full scan must switch to
-	// the already collected page without probing any more of the new tail.
+	// Growth must invalidate the proof even when a rune straddles the old end.
 	straddled := initial[:len(initial)-1] + "🙂" + strings.Repeat("b", readBufferSize)
 	reader := &countedReadSource{Reader: strings.NewReader(straddled)}
-	page, err := scanFilePage(t.Context(), reader, fileSizeLimit, path, readArgs{offset: 1, limit: 1}, readPageLimit)
-	if err != nil {
-		t.Fatal(err)
+	if _, err := scanFilePage(t.Context(), reader, fileSizeLimit, path, readArgs{offset: 1, limit: 1}, readPageLimit); !errors.Is(err, errReadGrew) {
+		t.Fatalf("growth during rune: %v", err)
 	}
-	checkFastReadPage(t, page, "first\n", int64(len(firstLine)), false)
-	if reader.bytesRead != fileSizeLimit+1 || len(reader.seeks) != 0 {
+	if reader.bytesRead <= fileSizeLimit || reader.bytesRead > fileSizeLimit+readBufferSize || len(reader.seeks) != 0 {
 		t.Fatalf("growing file read %d bytes, seeks %v", reader.bytesRead, reader.seeks)
 	}
 }
@@ -359,7 +358,7 @@ func TestReadBudgetCannotStall(t *testing.T) {
 	path := filepath.Join(env.Workspace, "text")
 	const args = `{"path":"text","offset_bytes":0}`
 	cursor, eof := int64(0), false
-	empty := readPage{Path: path, PageOnly: true, NextOffsetBytes: &cursor, EOF: &eof}
+	empty := readPage{Path: path, SHA256: fileFixtureHash("a"), PageOnly: true, NextOffsetBytes: &cursor, EOF: &eof}
 	for _, raw := range []string{"🙂tail", "\r\nnext", "\x00tail"} {
 		writeFileFixture(t, path, raw)
 		r.MaxOutput = readPageSize(empty) + 1
@@ -397,7 +396,7 @@ func TestReadBudgetCannotStall(t *testing.T) {
 
 func TestReadBytePageSkipsMalformedRuneOutsideBudget(t *testing.T) {
 	const raw = "A\xf0\x9f\x99\x41"
-	const budget = 79
+	budget := readPageSize(readPage{Path: "/x", Content: "A", SHA256: fileFixtureHash(raw), PageOnly: true, NextOffsetBytes: new(int64(1)), EOF: new(false)}) + 1
 	reader := &countedReadSource{Reader: strings.NewReader(raw)}
 	var cursor int64
 	args := readArgs{offset: 1, limit: readLineLimit, pageOnly: true, offsetBytes: &cursor}
@@ -406,8 +405,8 @@ func TestReadBytePageSkipsMalformedRuneOutsideBudget(t *testing.T) {
 		t.Fatal(err)
 	}
 	checkFastReadPage(t, page, "A", 1, false)
-	if size := readPageSize(page); size != 78 {
-		t.Fatalf("read JSON length = %d, want 78", size)
+	if size := readPageSize(page); size != budget-1 {
+		t.Fatalf("read JSON length = %d, want %d", size, budget-1)
 	}
 
 	cursor = *page.NextOffsetBytes
@@ -546,7 +545,7 @@ func TestReadNormalizesAcrossBufferBoundary(t *testing.T) {
 	}
 }
 
-func TestReadFastAndFailedPagesDoNotPublishProof(t *testing.T) {
+func TestReadOnlySuccessfulPagesPublishProof(t *testing.T) {
 	var versions FileVersions
 	r := NewWithFileVersions(&versions)
 	env := Env{Workspace: t.TempDir(), SessionID: "one"}
@@ -559,6 +558,8 @@ func TestReadFastAndFailedPagesDoNotPublishProof(t *testing.T) {
 	callFileTool(t, r, env, "read", fullArgs, "not UTF-8 text")
 	page := executeReadPage(t, r, env, `{"path":"text","page_only":true,"limit":1}`)
 	checkFastReadPage(t, page, "visible\n", int64(len("visible\r\n")), false)
+	checkReadProof(t, &versions, env, path, fileFixtureHash(invalidTail))
+	env.SessionID = "failed"
 	callFileTool(t, r, env, "read", fmt.Sprintf(`{"path":"text","offset_bytes":%d}`, len(invalidTail)-2), "not UTF-8 text")
 	checkReadProof(t, &versions, env, path, "")
 	callFileTool(t, r, env, "write", writeArgs, "already exists")
@@ -582,6 +583,7 @@ func TestReadFastAndFailedPagesDoNotPublishProof(t *testing.T) {
 		t.Fatal("failed read left a full-read ticket")
 	}
 
+	env.SessionID = "one"
 	writeFileFixture(t, path, "before")
 	page = executeReadPage(t, r, env, fullArgs)
 	checkReadProof(t, &versions, env, path, fileFixtureHash("before"))
@@ -592,14 +594,11 @@ func TestReadFastAndFailedPagesDoNotPublishProof(t *testing.T) {
 		checkFastReadPage(t, page, "after\n", 7, false)
 		page = executeReadPage(t, r, env, `{"path":"text","offset_bytes":7,"limit":1}`)
 		checkFastReadPage(t, page, "last", 11, true)
-		if session == "one" {
-			checkReadProof(t, &versions, env, path, fileFixtureHash("before"))
-			callFileTool(t, r, env, "write", writeArgs, "changed since read")
-		} else {
-			checkReadProof(t, &versions, env, path, "")
-			callFileTool(t, r, env, "write", writeArgs, "already exists")
-		}
+		checkReadProof(t, &versions, env, path, fileFixtureHash("after\r\nlast"))
 	}
+	callFileTool(t, r, env, "write", writeArgs, "")
+	env.SessionID = "one"
+	callFileTool(t, r, env, "write", writeArgs, "changed since read")
 }
 
 type countedReadSource struct {
@@ -658,15 +657,15 @@ func executeReadPage(t *testing.T, r *Registry, env Env, args string) readPage {
 	if err := json.Unmarshal([]byte(result.Text), &page); err != nil || page.Path == "" {
 		t.Fatalf("read response is not a page: %s, %v", result.Text, err)
 	}
-	if page.PageOnly && (strings.Contains(result.Text, `"sha256":`) || strings.Contains(result.Text, `"total_lines":`)) {
-		t.Fatal("fast page serialized full-read metadata")
+	if page.PageOnly && (len(page.SHA256) != 64 || strings.Contains(result.Text, `"total_lines":`)) {
+		t.Fatal("paged read must include the digest and omit total_lines")
 	}
 	return page
 }
 
 func checkFastReadPage(t *testing.T, page readPage, content string, next int64, eof bool) {
 	t.Helper()
-	if !page.PageOnly || page.SHA256 != "" || page.TotalLines != 0 || page.Content != content ||
+	if !page.PageOnly || len(page.SHA256) != 64 || page.TotalLines != 0 || page.Content != content ||
 		page.NextOffsetBytes == nil || *page.NextOffsetBytes != next || page.EOF == nil || *page.EOF != eof {
 		t.Fatalf("fast page = %+v, want %q, next %d, eof %t", page, content, next, eof)
 	}

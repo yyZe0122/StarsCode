@@ -46,7 +46,7 @@ func TestRegistryPromptLanguageTruncation(t *testing.T) {
 		r := NewFor(lang, &FileVersions{})
 		r.MaxOutput = limit
 		for name, value := range map[string]any{"plain": Result{Text: text}, "structured": map[string]string{"text": text}} {
-			r.Register(Tool{Name: name, Schema: Schema(`{}`), Handler: func(context.Context, Env, json.RawMessage) (any, error) { return value, nil }})
+			r.Register(Tool{Name: name, ReadOnly: true, Schema: Schema(`{}`), Handler: func(context.Context, Env, json.RawMessage) (any, error) { return value, nil }})
 			got, err := r.Execute(t.Context(), Env{}, name, json.RawMessage(`{}`))
 			raw := []byte(text)
 			if name == "structured" {

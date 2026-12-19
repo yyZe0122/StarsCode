@@ -6,11 +6,13 @@ import (
 	"encoding/hex"
 	"errors"
 	"io"
-	"os"
 	"runtime"
 	"slices"
+	"strings"
 
+	"github.com/yyZe0122/starscode/v2/internal/agentrelease"
 	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
+	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
 const (
@@ -67,8 +69,62 @@ var nativeSHA256 = map[string]map[string][]string{
 
 var (
 	errNativePlatform = errors.New("no verified official executable for this platform")
-	errNativeMismatch = errors.New("SHA-256 does not match the pinned official executable")
+	errNativeMismatch = errors.New("official executable identity mismatch")
+	errNativeVersion  = errors.New("incompatible official executable version")
+	errNativeUnknown  = errors.New("could not verify the official executable")
 )
+
+func nativeFailure(err error) *providerapi.Failure {
+	switch err {
+	case errNativeMismatch:
+		return providerapi.OfficialFailure("agentenv", "digest_mismatch")
+	case errNativeVersion:
+		return providerapi.OfficialFailure("agentenv", "version_mismatch")
+	case errNativePlatform:
+		return providerapi.NewFailure("executable_unavailable")
+	default:
+		return providerapi.NewFailure("verification_unknown")
+	}
+}
+
+// The inspection wire only accepts three numbers plus build metadata.
+// Keep the original SemVer for IDs, scopes, launch and protocol comparisons.
+func InspectionVersion(version string) string {
+	release, build, built := strings.Cut(version, "+")
+	core, pre, prerelease := strings.Cut(release, "-")
+	if !prerelease {
+		return version
+	}
+	label := core + "+pre." + pre
+	if built {
+		label += ".build." + build
+	}
+	return label
+}
+
+// CompatibleVersion compares with a stable minimum. A prerelease, e.g. a
+// bundled Codex alpha, must have a strictly newer major/minor/patch tuple.
+func CompatibleVersion(product, version string) bool {
+	label := InspectionVersion(version)
+	if len(label) > 64 {
+		return false
+	}
+	minimum := (LocalCLI{Product: product}).VerifiedVersion(ClaudeVersion)
+	release, _, _ := strings.Cut(version, "+")
+	if _, pre, ok := strings.Cut(release, "-"); ok {
+		// The release comparator validates the common identifier alphabet and
+		// nonempty components. Numeric prerelease identifiers also forbid 01.
+		for part := range strings.SplitSeq(pre, ".") {
+			if len(part) > 1 && part[0] == '0' && strings.Trim(part, "0123456789") == "" {
+				return false
+			}
+		}
+		newer := agentrelease.UpdateAvailable(minimum, label)
+		return newer != nil && *newer
+	}
+	older := agentrelease.UpdateAvailable(version, minimum)
+	return older != nil && !*older
+}
 
 func officialProduct(instance providerconfig.OfficialInstance) string {
 	if instance.Driver() == providerconfig.ACPDriver {
@@ -77,7 +133,7 @@ func officialProduct(instance providerconfig.OfficialInstance) string {
 	return instance.Driver()
 }
 
-// Read-only scans take a short shared lock. Launches and installers already
+// Installation scans take a short shared lock. Launches and installers already
 // hold their own lock across verification and subsequent process cleanup.
 func inspectNativeVersion(ctx context.Context, product, path string) (string, error) {
 	var use InstallationUse
@@ -88,8 +144,7 @@ func inspectNativeVersion(ctx context.Context, product, path string) (string, er
 	return nativeVersion(ctx, product, path)
 }
 
-// Only the final native image identifies a local release. The package
-// manifest and the CLI's own version string cannot establish that identity.
+// Identify the final native image before trusting any self-reported version.
 func nativeVersion(ctx context.Context, product, path string) (string, error) {
 	platform := runtime.GOOS + "/" + runtime.GOARCH
 	want := nativeSHA256[product][platform]
@@ -99,14 +154,17 @@ func nativeVersion(ctx context.Context, product, path string) (string, error) {
 	if len(want) == 0 || want[0] == "" {
 		return "", errNativePlatform
 	}
-	file, err := os.Open(path)
+	file, err := openNativeImage(path)
 	if err != nil {
-		return "", err
+		return "", errNativeUnknown
 	}
 	defer file.Close()
 	digest := sha256.New()
 	if _, err := io.Copy(digest, inspectionReader{ctx, file}); err != nil {
-		return "", err
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		return "", errNativeUnknown
 	}
 	sum := hex.EncodeToString(digest.Sum(nil))
 	if product == providerconfig.AntigravityDriver && platform == "windows/amd64" {
@@ -129,8 +187,11 @@ func nativeVersion(ctx context.Context, product, path string) (string, error) {
 			return "", errNativeMismatch
 		}
 	}
-	if !slices.Contains(want, sum) {
+	if slices.Contains(want, sum) {
+		return (LocalCLI{Product: product}).VerifiedVersion(ClaudeVersion), nil
+	}
+	if product == providerconfig.KimiCodeACPProfile {
 		return "", errNativeMismatch
 	}
-	return (LocalCLI{Product: product}).VerifiedVersion(ClaudeVersion), nil
+	return signedNativeVersion(ctx, product, file)
 }

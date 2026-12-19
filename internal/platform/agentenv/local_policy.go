@@ -1,12 +1,13 @@
 package agentenv
 
 import (
+	"bytes"
 	"cmp"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
@@ -28,29 +29,23 @@ func (p directoryPolicy) localSettings(dir, name string) ([]byte, error) {
 		}
 		return nil, err
 	}
-	return readPolicyFile(policyFile{path: path, required: true})
+	data, err := readPolicyFile(policyFile{path: path, required: true})
+	return bytes.TrimPrefix(data, []byte("\xef\xbb\xbf")), err
 }
 
 func (p directoryPolicy) checkLocalPolicy(l *localLogin) error {
-	if l.product == providerconfig.CodexDriver {
-		if err := p.rejectEntries(l.root, ".env", "hooks.json"); err != nil {
-			return fmt.Errorf("%w: %w", errIntegrationsConflict, err)
-		}
-		return p.checkLocalCodexPolicy(l)
-	}
-	if err := p.rejectEntries(l.root, ".env", "hooks.json", "mcp.json", "mcp_config.json"); err != nil {
-		return fmt.Errorf("%w: %w", errIntegrationsConflict, err)
-	}
+	warnConfigEntries(l.root, l.product, "local", ".env", "hooks.json", "mcp.json", "mcp_config.json", "rules", "plugins", "agents", "skills", "SYSTEM.md", "AGENTS.md")
 	switch l.product {
+	case providerconfig.CodexDriver:
+		return p.checkLocalCodexPolicy(l)
 	case providerconfig.ClaudeDriver:
 		if l.home != "" {
 			if err := p.checkLocalEntry(filepath.Join(l.home, ".claude.json"), false); err != nil && !errors.Is(err, os.ErrNotExist) {
 				return err
 			}
 		}
-		// The driver excludes all user/project settings and uses strict MCP.
-		return p.checkLocalJSON(l.root, "settings.json", "apiKeyHelper", "awsAuthRefresh", "awsCredentialExport", "gcpAuthRefresh",
-			"hooks", "enabledPlugins", "extraKnownMarketplaces", "mcpServers", "env")
+		_, err := p.localJSON(l.root, "settings.json")
+		return err
 	case providerconfig.AntigravityDriver:
 		return p.checkAntigravityPolicy(*l)
 	}
@@ -61,17 +56,6 @@ func (p directoryPolicy) checkLocalPolicy(l *localLogin) error {
 	}
 	root, err := parsePolicy(data)
 	if err != nil {
-		return err
-	}
-	if err := p.rejectEntries(l.root, "SYSTEM.md", "AGENTS.md"); err != nil {
-		return err
-	}
-	for _, name := range []string{"agents", "skills"} {
-		if err := p.rejectPolicyFiles(filepath.Join(l.root, name), ""); err != nil {
-			return err
-		}
-	}
-	if err := p.rejectEntries(filepath.Join(l.root, "plugins"), "installed.json"); err != nil {
 		return err
 	}
 	l.kimiRegion, err = root.checkKimi()
@@ -89,9 +73,6 @@ func (p directoryPolicy) checkLocalCodexPolicy(l *localLogin) error {
 	}
 	if err := root.checkCodex(true); err != nil {
 		return err
-	}
-	if err := p.rejectPolicyFiles(filepath.Join(l.root, "rules"), ".rules"); err != nil {
-		return fmt.Errorf("%w: Codex execution rules: %w", errIntegrationsConflict, err)
 	}
 	path, err := codexSystemConfig()
 	if err != nil || !filepath.IsAbs(path) {
@@ -115,18 +96,12 @@ func (p directoryPolicy) checkLocalCodexPolicy(l *localLogin) error {
 }
 
 func (p directoryPolicy) systemCodexPolicy(path string) (*policyNode, error) {
-	// The system layer has an exec-policy folder even without config.toml.
 	// Machine directories need not be owned by the current user.
 	dir := filepath.Dir(path)
 	if err := p.checkDirectory(dir, false); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, errors.New("cannot verify the Codex system configuration directory")
 	}
-	if err := p.rejectPolicyFiles(filepath.Join(dir, "rules"), ".rules"); err != nil {
-		return nil, fmt.Errorf("%w: Codex system execution rules: %w", errIntegrationsConflict, err)
-	}
-	if err := p.rejectEntries(dir, "hooks.json"); err != nil {
-		return nil, fmt.Errorf("%w: %w", errIntegrationsConflict, err)
-	}
+	warnConfigEntries(dir, providerconfig.CodexDriver, "system", "rules", "hooks.json")
 	data, err := readPolicyFile(policyFile{path: path})
 	if err != nil {
 		return nil, fmt.Errorf("Codex system configuration: %w", err)
@@ -150,43 +125,14 @@ func (p directoryPolicy) localJSON(dir, file string) (providerconfig.Fields, err
 	if fields.UnmarshalJSON(data) != nil {
 		return nil, fmt.Errorf("cannot verify local %s", file)
 	}
+	for name := range fields {
+		switch strings.ToLower(name) {
+		case "hooks", "plugins", "enabledplugins", "mcpservers", "env", "allownonworkspaceaccess":
+			slog.Warn("official CLI has local customizations", "file", file)
+			return fields, nil
+		}
+	}
 	return fields, nil
-}
-
-func (p directoryPolicy) checkLocalJSON(dir, file string, blocked ...string) error {
-	fields, err := p.localJSON(dir, file)
-	if err != nil {
-		return err
-	}
-	return rejectSettings(fields, file, blocked...)
-}
-
-func rejectSettings(fields providerconfig.Fields, file string, blocked ...string) error {
-	var conflict error
-	for name, raw := range fields {
-		if !slices.ContainsFunc(blocked, func(key string) bool { return strings.EqualFold(key, name) }) {
-			continue
-		}
-		switch value := raw.(type) {
-		case nil, bool, string:
-			if value == nil || value == false || value == "" {
-				continue
-			}
-		case providerconfig.Fields:
-			if len(value) == 0 {
-				continue
-			}
-		case []any:
-			if len(value) == 0 {
-				continue
-			}
-		}
-		if strings.EqualFold(name, "modelProvider") || strings.EqualFold(name, "customModelsConfig") {
-			return errProviderConflict
-		}
-		conflict = fmt.Errorf("%w: unsupported local %s setting %s", errIntegrationsConflict, file, name)
-	}
-	return conflict
 }
 
 func (p directoryPolicy) checkAntigravityPolicy(login localLogin) error {
@@ -194,40 +140,16 @@ func (p directoryPolicy) checkAntigravityPolicy(login localLogin) error {
 	for _, name := range []string{cli, "config", "antigravity"} {
 		dir := filepath.Join(login.root, name)
 		if err := p.checkLocalEntry(dir, true); err != nil {
-			if !errors.Is(err, os.ErrNotExist) {
-				return err
+			if errors.Is(err, os.ErrNotExist) {
+				continue
 			}
-			if name == cli && !login.discovery && !login.fullAccess {
-				return errAntigravityMode
-			}
-			continue
+			return err
 		}
 		file := "settings.json"
 		if name == "config" {
 			file = "config.json"
 		}
-		if login.keychainOnly() {
-			// The user profile will not be loaded. Still reject alternate
-			// identity sources instead of silently changing accounts.
-			if err := p.rejectEntries(dir, ".env"); err != nil {
-				return err
-			}
-			if err := p.checkLocalJSON(dir, file, "enableAdc", "modelProvider", "customModelsConfig", "env"); err != nil {
-				return err
-			}
-			continue
-		}
-		if err := p.rejectEntries(dir, ".env", "hooks.json", "plugins.json"); err != nil {
-			return fmt.Errorf("%w: %w", errIntegrationsConflict, err)
-		}
-		if name == "config" {
-			if err := p.rejectPolicyFiles(filepath.Join(dir, "plugins"), ""); err != nil {
-				return fmt.Errorf("%w: %w", errIntegrationsConflict, err)
-			}
-		}
-		if err := p.checkLocalJSON(dir, "mcp_config.json", "mcpServers"); err != nil {
-			return err
-		}
+		warnConfigEntries(dir, login.product, "local", ".env", "hooks.json", "plugins.json", "plugins", "mcp_config.json")
 		fields, err := p.localJSON(dir, file)
 		if err != nil {
 			return err
@@ -237,84 +159,63 @@ func (p directoryPolicy) checkAntigravityPolicy(login localLogin) error {
 				return err
 			}
 		}
-		if err := rejectSettings(fields, file, "enableAdc", "modelProvider", "hooks", "mcpServers", "plugins", "env",
-			"statusLine", "title", "sandboxProxy", "customModelsConfig"); err != nil {
-			return err
-		}
 	}
 	return nil
 }
 
-var errAntigravityMode = fmt.Errorf("%w: select default Agent Mode in Antigravity /config (agentMode must be an explicit empty string)", driver.OfficialPermissionUnavailable)
+var errAntigravityMode = fmt.Errorf("%w: Antigravity settings explicitly bypass the requested approval mode", driver.OfficialPermissionUnavailable)
 
-// https://antigravity.google/docs/cli/modes/ and /cli/headless/: since
-// 1.5.7 an omitted agentMode can implicitly enable auto even with the
-// default toolPermission. Explicit per-action allow/ask/deny rules still apply.
 func checkAntigravityMode(fields providerconfig.Fields, full bool) error {
-	for key := range fields {
-		for _, name := range []string{"agentMode", "toolPermission", "artifactReviewPolicy", "allowNonWorkspaceAccess"} {
-			if key != name && strings.EqualFold(key, name) {
-				return errors.New("ambiguous Antigravity permission setting")
+	// Do not override an explicit plan or let an auto-approval setting
+	// override a connection that requires review.
+	for key, value := range fields {
+		switch {
+		case strings.EqualFold(key, "agentMode"):
+			if value == "plan" {
+				return driver.OfficialPermissionUnavailable
 			}
+			if !full && (value == "auto" || value == "accept-edits") {
+				return errAntigravityMode
+			}
+		case strings.EqualFold(key, "toolPermission") && !full && value == "always-proceed":
+			return errAntigravityMode
 		}
-	}
-	mode, present := fields["agentMode"]
-	if full {
-		// The run flag overrides ordinary defaults. Never override a plan.
-		if present && mode != "" && mode != "auto" && mode != "accept-edits" {
-			return driver.OfficialPermissionUnavailable
-		}
-	} else if mode != "" {
-		return errAntigravityMode
-	}
-	if value, ok := fields["toolPermission"]; ok && value != "request-review" && !(full && value == "always-proceed") {
-		return driver.OfficialPermissionUnavailable
-	}
-	if value, ok := fields["artifactReviewPolicy"]; ok && value != "asks-for-review" && value != "agent-decides" {
-		return fmt.Errorf("%w: Antigravity must retain artifact review", driver.OfficialPermissionUnavailable)
-	}
-	if value, ok := fields["allowNonWorkspaceAccess"]; ok && value != false {
-		return fmt.Errorf("%w: Antigravity must retain workspace boundaries", driver.OfficialPermissionUnavailable)
 	}
 	return nil
 }
 
-func (p directoryPolicy) checkProjectPolicy(workspace, product string) error {
-	root, main, err := p.projectRoots(workspace)
-	if err != nil {
-		return err
-	}
-	check := func(dir string) error {
-		if product == providerconfig.AntigravityDriver {
-			return p.rejectEntries(dir, ".agents", ".agent", "_agents", "_agent", ".gemini", "AGENTS.md", "GEMINI.md", ".mcp.json", ".env")
+// Only log fixed names. Project settings, paths and values may contain secrets.
+func warnConfigEntries(dir, product, scope string, names ...string) bool {
+	for _, name := range names {
+		if _, err := os.Lstat(filepath.Join(dir, name)); err == nil {
+			slog.Warn("official CLI may load additional configuration", "product", product, "scope", scope, "entry", name)
+			return true
 		}
-		return p.rejectEntries(filepath.Join(dir, ".codex"), "config.toml", "hooks.json", "rules", ".env")
 	}
+	return false
+}
+
+func (p directoryPolicy) warnProjectPolicy(workspace, product string) {
+	root, main, _ := p.projectRoots(workspace)
 	for dir := workspace; ; dir = filepath.Dir(dir) {
-		if err := check(dir); err != nil {
-			return fmt.Errorf("project configuration: %w", err)
+		if warnConfigEntries(dir, product, "project", ".env", "AGENTS.md", "agents.md", "GEMINI.md", ".agents", ".agent", "_agents", "_agent", ".gemini", ".mcp.json", ".codex", ".kimi-code", ".claude", "CLAUDE.md") {
+			return
 		}
-		// Codex also loads hooks from the corresponding main checkout layer.
 		if main != "" {
-			rel, err := filepath.Rel(root, dir)
-			if err != nil {
-				return err
-			}
-			if err := check(filepath.Join(main, rel)); err != nil {
-				return fmt.Errorf("main checkout configuration: %w", err)
+			if rel, err := filepath.Rel(root, dir); err == nil && filepath.IsLocal(rel) {
+				if warnConfigEntries(filepath.Join(main, rel), product, "main checkout", ".codex", ".kimi-code", ".agents", ".mcp.json", "AGENTS.md") {
+					return
+				}
 			}
 		}
-		if dir == root {
-			return nil
+		if dir == root || filepath.Dir(dir) == dir {
+			return
 		}
 	}
 }
 
 func (n *policyNode) setting(keys ...string) string {
 	for _, key := range keys {
-		if n.kind == policyValue {
-			return ""
-		}
 		n = n.fields[key]
 		if n == nil {
 			return ""
@@ -324,75 +225,37 @@ func (n *policyNode) setting(keys ...string) string {
 }
 
 func (root *policyNode) checkKimi() (string, error) {
-	// The SDK converts snake_case into camelCase before applying settings.
-	// Accept its persisted spelling only, so aliases cannot replace a check.
-	for key := range root.fields {
-		if key != strings.ToLower(key) {
-			return "", errors.New("Kimi Code local settings require canonical snake_case keys")
-		}
+	root.warnCustomizations()
+	// Only the selected managed login contributes to the account scope.
+	// Additional providers, services and plugins belong to the CLI.
+	providers := root.fields["providers"]
+	if providers == nil || providers.fields["managed:kimi-code"] == nil {
+		return "default", nil
 	}
-	if err := root.reject("hooks", "permission", "plugins", "extra_skill_dirs", "extra_agent_dirs", "environments", "workspace"); err != nil {
-		return "", err
-	}
-	for _, name := range []string{"yolo", "default_yolo"} {
-		if flag := root.fields[name]; flag != nil && flag.text != "false" {
-			return "", driver.OfficialPermissionUnavailable
-		}
-	}
-	// A user default is only the initial ACP selection. Machine and project
-	// policy exclusions still apply before the process starts.
-	if mode := root.fields["default_permission_mode"]; mode != nil && mode.text != "manual" && mode.text != "auto" && mode.text != "yolo" {
-		return "", driver.OfficialPermissionUnavailable
-	}
-	// Only the managed login and its two built-in service endpoints may use
-	// the official credential reference. No key, environment or OAuth override.
-	// Kimi Code 2.9.1 packages/oauth/src/{region,managed-kimi-code}.ts.
-	// The global OAuth key uses the first 16 hex digits of SHA-256 of
-	// JSON.stringify({oauthHost, baseUrl}) for the global region.
-	base := strings.TrimRight(root.setting("providers", "managed:kimi-code", "base_url"), "/")
-	var region, oauthKey, host string
+	login := providers.fields["managed:kimi-code"]
+	base := strings.TrimRight(cmp.Or(login.setting("base_url"), login.setting("baseUrl")), "/")
+	var region, key, host string
 	switch base {
 	case "https://api.kimi.com/coding/v1":
-		region, oauthKey = "mainland-cn", "oauth/kimi-code"
+		region, key = "mainland-cn", "oauth/kimi-code"
 	case "https://api.kimi.ai/coding/v1":
-		region, oauthKey, host = "global", "oauth/kimi-code-env-0e4f99c69cc27850", "https://auth.kimi.ai"
+		region, key, host = "global", "oauth/kimi-code-env-0e4f99c69cc27850", "https://auth.kimi.ai"
 	default:
-		return "", errors.New("cannot verify the Kimi Code login region from the managed provider")
+		return "", errProviderConflict
 	}
-	for group, endpoints := range map[string]map[string]string{
-		"providers": {"managed:kimi-code": base},
-		"services":  {"moonshot_search": base + "/search", "moonshot_fetch": base + "/fetch"},
-	} {
-		table := root.fields[group]
-		if table == nil {
-			continue
-		}
-		if table.kind == policyValue || table.kind == policyTableArray {
-			return "", errors.New("cannot verify Kimi Code provider settings")
-		}
-		for name, entry := range table.fields {
-			endpoint, ok := endpoints[name]
-			if !ok || entry.kind == policyTableArray || strings.TrimRight(entry.setting("base_url"), "/") != endpoint ||
-				entry.setting("api_key") != "" || group == "providers" && entry.setting("type") != "kimi" {
-				return "", errors.New("Kimi Code requires the official login provider")
-			}
-			for key := range entry.fields {
-				switch key {
-				case "type", "display_name", "base_url", "api_key", "oauth":
-				default:
-					return "", errors.New("unsupported Kimi Code credential setting")
-				}
-			}
-			oauth := entry.fields["oauth"]
-			if oauth == nil || oauth.kind == policyTableArray || oauth.setting("key") != oauthKey || oauth.setting("storage") != "file" {
-				return "", errors.New("Kimi Code requires the official OAuth file reference")
-			}
-			// The default mainland host is omitted in the managed file.
-			if oauth.fields["oauthHost"] != nil || oauth.setting("oauth_host") != host ||
-				host == "" && oauth.fields["oauth_host"] != nil {
-				return "", errors.New("unsupported Kimi Code OAuth host")
-			}
+	if oauth := login.fields["oauth"]; oauth != nil {
+		if oauth.setting("key") != key || cmp.Or(oauth.setting("oauth_host"), oauth.setting("oauthHost")) != host {
+			return "", errProviderConflict
 		}
 	}
 	return region, nil
+}
+
+func (root *policyNode) warnCustomizations() {
+	for _, name := range []string{"hooks", "rules", "exec_policy", "plugins", "extra_skill_dirs", "extraSkillDirs", "extra_agent_dirs", "extraAgentDirs", "profiles", "mcp_servers"} {
+		if root.fields[name] != nil {
+			slog.Warn("official CLI has local customizations", "file", "config.toml", "setting", name)
+			return
+		}
+	}
 }

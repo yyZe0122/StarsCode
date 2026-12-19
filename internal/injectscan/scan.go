@@ -53,9 +53,6 @@ func scan(text string) (Result, error) {
 	if text == "" {
 		return Clean, nil
 	}
-	if !utf8.ValidString(text) {
-		return TextRejected, fmt.Errorf("%w: invalid utf-8", ErrRejected)
-	}
 	if utf8.RuneCountInString(text) > MaxScanRunes {
 		return TextRejected, fmt.Errorf("%w: exceeds max scan runes", ErrRejected)
 	}
@@ -69,38 +66,31 @@ func scan(text string) (Result, error) {
 }
 
 func scanInvisible(text string) error {
-	for _, r := range text {
-		if r == '\n' || r == '\r' || r == '\t' {
+	line, column := 1, 1
+	for i, r := range text {
+		switch r {
+		case '\r', '\n', '\u2028', '\u2029':
+			if r != '\n' || i == 0 || text[i-1] != '\r' {
+				line++
+			}
+			column = 1
 			continue
+		case '\t':
+		case utf8.RuneError:
+			if _, size := utf8.DecodeRuneInString(text[i:]); size == 1 {
+				return fmt.Errorf("%w: invalid utf-8 byte 0x%02X at line %d, column %d", ErrRejected, text[i], line, column)
+			}
+		default:
+			// Keep joiners, variation selectors and multilingual formatting.
+			// Reject directional embeddings, overrides and isolates explicitly.
+			if r >= 0x202A && r <= 0x202E || r >= 0x2066 && r <= 0x2069 {
+				return fmt.Errorf("%w: bidi control %U at line %d, column %d", ErrRejected, r, line, column)
+			}
+			if unicode.IsControl(r) {
+				return fmt.Errorf("%w: control character %U at line %d, column %d", ErrRejected, r, line, column)
+			}
 		}
-		// C0 controls except common whitespace above.
-		if r < 0x20 || r == 0x7f {
-			return fmt.Errorf("%w: control character U+%04X", ErrRejected, r)
-		}
-		// Zero-width / bidi / tag / soft hyphen / fullwidth-slash camouflage.
-		switch {
-		case r == 0x00AD, // soft hyphen
-			r == 0x034F,              // combining grapheme joiner
-			r == 0x061C,              // arabic letter mark
-			r == 0x115F, r == 0x1160, // hangul fillers
-			r == 0x17B4, r == 0x17B5, // khmer vowel inherent
-			r == 0x180B, r == 0x180C, r == 0x180D, r == 0x180E,
-			r == 0x200B, r == 0x200C, r == 0x200D, r == 0x200E, r == 0x200F, // zw* / lrm / rlm
-			r == 0x202A, r == 0x202B, r == 0x202C, r == 0x202D, r == 0x202E, // bidi embeddings
-			r == 0x2060, r == 0x2061, r == 0x2062, r == 0x2063, r == 0x2064,
-			r == 0x2066, r == 0x2067, r == 0x2068, r == 0x2069, // isolate
-			r == 0x206A, r == 0x206B, r == 0x206C, r == 0x206D, r == 0x206E, r == 0x206F,
-			r == 0x3164,                           // hangul filler
-			r == 0xFEFF,                           // BOM / ZWNBSP
-			r == 0xFFA0,                           // halfwidth hangul filler
-			r == 0xFFF9, r == 0xFFFA, r == 0xFFFB, // interlinear annotation
-			r >= 0xE0001 && r <= 0xE007F: // tags
-			return fmt.Errorf("%w: invisible/bidi character U+%04X", ErrRejected, r)
-		}
-		// Other format chars (Cf) except those already handled — fail closed.
-		if unicode.In(r, unicode.Cf) {
-			return fmt.Errorf("%w: format character U+%04X", ErrRejected, r)
-		}
+		column++
 	}
 	return nil
 }

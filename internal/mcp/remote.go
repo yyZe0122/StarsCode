@@ -9,20 +9,116 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/netip"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"golang.org/x/net/idna"
 )
 
 // RemoteConfig dials one remote MCP server (Streamable HTTP and/or legacy SSE).
 type RemoteConfig struct {
-	Name    string
-	URL     string
-	Headers map[string]string
+	Name                  string
+	URL                   string
+	Headers               map[string]string
+	InitializationTimeout time.Duration
 	// Mode: "http" (streamable only), "sse" (legacy only), "remote"/"" (auto).
 	Mode string
+}
+
+var errStreamableUnsupported = errors.New("streamable unsupported")
+
+// The configured URL alone authorizes the origin. Redirects and SSE events
+// may change the path but cannot add or replace credentials.
+type remoteOrigin struct {
+	scheme, host string
+	port         uint16
+	user         *url.Userinfo
+}
+
+func validQueryEscapes(raw string) bool {
+	isHex := func(b byte) bool {
+		return b >= '0' && b <= '9' || b >= 'a' && b <= 'f' || b >= 'A' && b <= 'F'
+	}
+	for i := 0; i < len(raw); i++ {
+		if raw[i] != '%' {
+			continue
+		}
+		if i+2 >= len(raw) || !isHex(raw[i+1]) || !isHex(raw[i+2]) {
+			return false
+		}
+		i += 2
+	}
+	return true
+}
+
+func originFor(u *url.URL) (remoteOrigin, error) {
+	if !validQueryEscapes(u.RawQuery) {
+		return remoteOrigin{}, errors.New("invalid mcp URL query escape")
+	}
+	o := remoteOrigin{scheme: strings.ToLower(u.Scheme), host: u.Hostname(), user: u.User}
+	switch o.scheme {
+	case "http":
+		o.port = 80
+	case "https":
+		o.port = 443
+	default:
+		return remoteOrigin{}, errors.New("mcp URL must use HTTP or HTTPS")
+	}
+	if o.host == "" || u.Opaque != "" || strings.HasSuffix(u.Host, ":") {
+		return remoteOrigin{}, errors.New("invalid mcp URL authority")
+	}
+	if strings.Contains(o.host, ":") || strings.HasPrefix(u.Host, "[") {
+		addr, err := netip.ParseAddr(o.host)
+		if err != nil || !addr.Is6() || !strings.HasPrefix(u.Host, "[") {
+			return remoteOrigin{}, errors.New("invalid mcp IPv6 address")
+		}
+		o.host = addr.String()
+	} else {
+		// Match net/http's IDNA lookup before folding ASCII case. Unicode
+		// lowercasing alone can equate names that dial different hosts.
+		if strings.ContainsFunc(o.host, func(r rune) bool { return r > 127 }) {
+			host, err := idna.Lookup.ToASCII(o.host)
+			if err != nil || host == "" {
+				return remoteOrigin{}, errors.New("invalid mcp URL hostname")
+			}
+			o.host = host
+		}
+		o.host = strings.ToLower(o.host)
+	}
+	if port := u.Port(); port != "" {
+		n, err := strconv.ParseUint(port, 10, 16)
+		if err != nil || n == 0 {
+			return remoteOrigin{}, errors.New("invalid mcp URL port")
+		}
+		o.port = uint16(n)
+	}
+	return o, nil
+}
+
+func (o remoteOrigin) check(u *url.URL) error {
+	next, err := originFor(u)
+	if err != nil {
+		return err
+	}
+	if next.scheme != o.scheme || next.host != o.host || next.port != o.port {
+		return errors.New("mcp URL outside configured origin")
+	}
+	if next.user != nil && (o.user == nil || *next.user != *o.user) {
+		return errors.New("mcp URL introduces user information")
+	}
+	return nil
+}
+
+func (o remoteOrigin) checkRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) > 10 {
+		return errors.New("too many redirects")
+	}
+	return o.check(req.URL)
 }
 
 // RemoteClient is one connected remote MCP server.
@@ -43,7 +139,7 @@ type RemoteClient struct {
 	sseCancel  context.CancelFunc
 	sseDone    chan struct{}
 	sseErr     error // published before sseDone closes
-	pending    map[int64]chan map[string]any
+	pending    map[int64]chan rpcMessage
 	pendingMu  sync.Mutex
 }
 
@@ -58,8 +154,12 @@ func Dial(ctx context.Context, config RemoteConfig) (*RemoteClient, error) {
 		return nil, errors.New("mcp url is required")
 	}
 	parsed, err := url.Parse(rawURL)
-	if err != nil || parsed.Scheme == "" || parsed.Host == "" {
-		return nil, fmt.Errorf("invalid mcp url")
+	if err != nil {
+		return nil, errors.New("invalid mcp url")
+	}
+	origin, err := originFor(parsed)
+	if err != nil {
+		return nil, err
 	}
 	mode := strings.ToLower(strings.TrimSpace(config.Mode))
 	if mode == "" {
@@ -69,47 +169,21 @@ func Dial(ctx context.Context, config RemoteConfig) (*RemoteClient, error) {
 	for k, v := range config.Headers {
 		headers[k] = v
 	}
-	client := &http.Client{
-		Timeout: 0, // per-request via context
-		// Avoid hanging forever on redirects with body.
-		CheckRedirect: func(_ *http.Request, via []*http.Request) error {
-			if len(via) >= 5 {
-				return errors.New("too many redirects")
-			}
-			return nil
-		},
-	}
+	client := &http.Client{CheckRedirect: origin.checkRedirect}
+	initCtx, cancel := initializationContext(ctx, config.InitializationTimeout)
+	defer cancel()
 
 	switch mode {
-	case "http":
-		return dialStreamable(ctx, name, rawURL, headers, client)
+	case "http", "remote":
+		rc, err := dialStreamable(initCtx, name, rawURL, headers, client)
+		if mode == "http" || !errors.Is(err, errStreamableUnsupported) {
+			return rc, err
+		}
 	case "sse":
-		return dialLegacySSE(ctx, name, rawURL, headers, client)
-	case "remote":
-		rc, err := dialStreamable(ctx, name, rawURL, headers, client)
-		if err == nil {
-			return rc, nil
-		}
-		// Fallback only on clear "not streamable" signals.
-		if !isStreamableUnsupported(err) {
-			return nil, err
-		}
-		return dialLegacySSE(ctx, name, rawURL, headers, client)
 	default:
 		return nil, fmt.Errorf("unsupported remote mode %q", mode)
 	}
-}
-
-func isStreamableUnsupported(err error) bool {
-	if err == nil {
-		return false
-	}
-	msg := err.Error()
-	return strings.Contains(msg, "streamable unsupported") ||
-		strings.Contains(msg, "405") ||
-		strings.Contains(msg, "404") ||
-		strings.Contains(msg, "status 400") ||
-		strings.Contains(msg, "status 415")
+	return dialLegacySSE(ctx, initCtx, name, rawURL, headers, client, origin)
 }
 
 func dialStreamable(ctx context.Context, name, endpoint string, headers map[string]string, httpClient *http.Client) (*RemoteClient, error) {
@@ -123,18 +197,24 @@ func dialStreamable(ctx context.Context, name, endpoint string, headers map[stri
 	return rc, nil
 }
 
-func dialLegacySSE(ctx context.Context, name, sseURL string, headers map[string]string, httpClient *http.Client) (*RemoteClient, error) {
+func dialLegacySSE(ctx, initCtx context.Context, name, sseURL string, headers map[string]string, httpClient *http.Client, origin remoteOrigin) (*RemoteClient, error) {
 	rc := &RemoteClient{
 		name: name, transport: "sse", baseURL: sseURL, headers: headers, http: httpClient,
-		legacy: true, pending: make(map[int64]chan map[string]any),
+		legacy: true, pending: make(map[int64]chan rpcMessage),
 	}
-	if err := rc.startLegacySSE(ctx); err != nil {
-		_ = rc.CloseContext(context.WithoutCancel(ctx))
-		return nil, err
+	// The GET stays open after initialization. Only bind it to the startup
+	// deadline until the endpoint and the handshake are both complete.
+	streamCtx, cancel := context.WithCancel(ctx)
+	rc.sseCancel = cancel
+	stop := context.AfterFunc(initCtx, cancel)
+	err := rc.startLegacySSE(streamCtx, origin)
+	if err == nil {
+		err = rc.initializeLegacy(initCtx)
 	}
-	if err := rc.initializeLegacy(ctx); err != nil {
+	stop()
+	if err != nil || initCtx.Err() != nil {
 		_ = rc.CloseContext(context.WithoutCancel(ctx))
-		return nil, err
+		return nil, errors.Join(initCtx.Err(), err)
 	}
 	return rc, nil
 }
@@ -204,41 +284,26 @@ func (c *RemoteClient) ListTools(ctx context.Context) ([]ToolDesc, error) {
 
 // CallTool invokes tools/call.
 func (c *RemoteClient) CallTool(ctx context.Context, name string, arguments json.RawMessage) (json.RawMessage, error) {
-	if len(arguments) == 0 {
-		arguments = json.RawMessage(`{}`)
-	}
-	var args any
-	if err := json.Unmarshal(arguments, &args); err != nil {
-		return nil, fmt.Errorf("invalid tool arguments: %w", err)
-	}
-	var result map[string]any
-	if err := c.call(ctx, "tools/call", map[string]any{
-		"name": name, "arguments": args,
-	}, &result); err != nil {
-		return nil, err
-	}
-	return json.Marshal(result)
+	return callTool(ctx, c.call, name, arguments)
 }
 
 func (c *RemoteClient) initializeStreamable(ctx context.Context) error {
-	var result map[string]any
 	if err := c.callStreamable(ctx, "initialize", map[string]any{
 		"protocolVersion": "2024-11-05",
 		"capabilities":    map[string]any{},
 		"clientInfo":      map[string]any{"name": "starscode", "version": "0"},
-	}, &result); err != nil {
+	}, nil); err != nil {
 		return err
 	}
 	return c.notifyStreamable(ctx, "notifications/initialized", map[string]any{})
 }
 
 func (c *RemoteClient) initializeLegacy(ctx context.Context) error {
-	var result map[string]any
 	if err := c.callLegacy(ctx, "initialize", map[string]any{
 		"protocolVersion": "2024-11-05",
 		"capabilities":    map[string]any{},
 		"clientInfo":      map[string]any{"name": "starscode", "version": "0"},
-	}, &result); err != nil {
+	}, nil); err != nil {
 		return err
 	}
 	return c.notifyLegacy(ctx, "notifications/initialized", map[string]any{})
@@ -257,6 +322,60 @@ func (c *RemoteClient) applyHeaders(req *http.Request) {
 	}
 }
 
+// An actual JSON-RPC error takes precedence over an HTTP fallback signal.
+func unsupportedInitialize(resp *http.Response, reason string) error {
+	body, err := readRPCBody(resp.Body)
+	if err != nil {
+		return fmt.Errorf("mcp initialize: %s: %w", reason, err)
+	}
+	ct := strings.ToLower(resp.Header.Get("Content-Type"))
+	if strings.Contains(ct, "text/event-stream") {
+		if msg, ok := extractSSEJSONRPCError(body); ok {
+			return fmt.Errorf("mcp initialize: %s: %.512s", reason, msg["error"])
+		}
+	} else if msg, err := decodeRPCMessage(body); err == nil && msg["error"] != nil && (msg["id"] != nil || msg["jsonrpc"] != nil) {
+		return fmt.Errorf("mcp initialize: %s: %.512s", reason, msg["error"])
+	}
+	return fmt.Errorf("%w: %s: %.512s", errStreamableUnsupported, reason, bytes.TrimSpace(body))
+}
+
+func extractSSEJSONRPCError(body []byte) (rpcMessage, bool) {
+	sc := bufio.NewScanner(bytes.NewReader(body))
+	sc.Buffer(make([]byte, 0, 64*1024), maxRPCMessageBytes+1)
+	var dataLines []string
+	flush := func() (rpcMessage, bool) {
+		if len(dataLines) == 0 {
+			return nil, false
+		}
+		data := strings.TrimSpace(strings.Join(dataLines, "\n"))
+		dataLines = nil
+		if data == "" {
+			return nil, false
+		}
+		msg, err := decodeRPCMessage([]byte(data))
+		if err != nil {
+			return nil, false
+		}
+		if msg["error"] != nil && (msg["id"] != nil || msg["jsonrpc"] != nil) {
+			return msg, true
+		}
+		return nil, false
+	}
+	for sc.Scan() {
+		line := sc.Text()
+		if line == "" {
+			if msg, ok := flush(); ok {
+				return msg, true
+			}
+			continue
+		}
+		if strings.HasPrefix(line, "data:") {
+			dataLines = append(dataLines, strings.TrimSpace(strings.TrimPrefix(line, "data:")))
+		}
+	}
+	return flush()
+}
+
 func (c *RemoteClient) callStreamable(ctx context.Context, method string, params any, result any) error {
 	if c.closing.started.Load() {
 		return errors.New("mcp client closed")
@@ -265,7 +384,7 @@ func (c *RemoteClient) callStreamable(ctx context.Context, method string, params
 	reqBody := map[string]any{
 		"jsonrpc": "2.0", "id": id, "method": method, "params": params,
 	}
-	body, err := json.Marshal(reqBody)
+	body, err := marshalRPCMessage(reqBody)
 	if err != nil {
 		return err
 	}
@@ -294,9 +413,15 @@ func (c *RemoteClient) callStreamable(ctx context.Context, method string, params
 	}
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		if method == "initialize" && (resp.StatusCode == 404 || resp.StatusCode == 405 || resp.StatusCode == 400 || resp.StatusCode == 415) {
-			return fmt.Errorf("streamable unsupported: status %d: %s", resp.StatusCode, strings.TrimSpace(string(snippet)))
+		if method == "initialize" {
+			switch resp.StatusCode {
+			case http.StatusBadRequest, http.StatusNotFound, http.StatusMethodNotAllowed, http.StatusUnsupportedMediaType:
+				return unsupportedInitialize(resp, fmt.Sprintf("status %d", resp.StatusCode))
+			}
+		}
+		snippet, err := io.ReadAll(io.LimitReader(resp.Body, 512))
+		if err != nil {
+			return fmt.Errorf("mcp %s %s: status %d: %w", c.name, method, resp.StatusCode, err)
 		}
 		return fmt.Errorf("mcp %s %s: status %d: %s", c.name, method, resp.StatusCode, strings.TrimSpace(string(snippet)))
 	}
@@ -317,18 +442,17 @@ func (c *RemoteClient) callStreamable(ctx context.Context, method string, params
 		if len(bytes.TrimSpace(raw)) == 0 {
 			return fmt.Errorf("mcp %s %s: empty response", c.name, method)
 		}
-		var msg map[string]any
-		if err := json.Unmarshal(raw, &msg); err != nil {
+		msg, err := decodeRPCMessage(raw)
+		if err != nil {
 			return fmt.Errorf("mcp %s %s: decode: %w", c.name, method, err)
 		}
-		if !idEqual(msg["id"], id) {
+		if got, ok := msg.id(); !ok || got != id {
 			return fmt.Errorf("mcp %s %s: response ID does not match request %d", c.name, method, id)
 		}
 		return decodeRPCResult(c.name, method, msg, result)
 	default:
-		snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 256))
 		if method == "initialize" {
-			return fmt.Errorf("streamable unsupported: content-type %q: %s", ct, strings.TrimSpace(string(snippet)))
+			return unsupportedInitialize(resp, fmt.Sprintf("content-type %q", ct))
 		}
 		return fmt.Errorf("mcp %s %s: unexpected content-type %q", c.name, method, ct)
 	}
@@ -341,7 +465,7 @@ func (c *RemoteClient) notifyStreamable(ctx context.Context, method string, para
 	reqBody := map[string]any{
 		"jsonrpc": "2.0", "method": method, "params": params,
 	}
-	body, err := json.Marshal(reqBody)
+	body, err := marshalRPCMessage(reqBody)
 	if err != nil {
 		return err
 	}
@@ -371,14 +495,14 @@ func (c *RemoteClient) notifyStreamable(ctx context.Context, method string, para
 }
 
 // readSSEJSONRPCResponse reads an SSE stream until a JSON-RPC response with matching id.
-func readSSEJSONRPCResponse(r io.Reader, wantID int64) (map[string]any, error) {
+func readSSEJSONRPCResponse(r io.Reader, wantID int64) (rpcMessage, error) {
 	sc := bufio.NewScanner(r)
 	// Allow large tool results.
 	buf := make([]byte, 0, 64*1024)
 	sc.Buffer(buf, 4<<20)
 	var dataLines []string
 	dataBytes := 0
-	flush := func() (map[string]any, bool, error) {
+	flush := func() (rpcMessage, bool, error) {
 		dataBytes = 0
 		if len(dataLines) == 0 {
 			return nil, false, nil
@@ -389,15 +513,11 @@ func readSSEJSONRPCResponse(r io.Reader, wantID int64) (map[string]any, error) {
 		if data == "" {
 			return nil, false, nil
 		}
-		var msg map[string]any
-		if err := json.Unmarshal([]byte(data), &msg); err != nil {
+		msg, err := decodeRPCMessage([]byte(data))
+		if err != nil {
 			return nil, false, nil // ignore non-JSON events
 		}
-		rawID, hasID := msg["id"]
-		if !hasID {
-			return nil, false, nil
-		}
-		if !idEqual(rawID, wantID) {
+		if id, ok := msg.id(); !ok || id != wantID {
 			return nil, false, nil
 		}
 		return msg, true, nil
@@ -438,7 +558,7 @@ func readSSEJSONRPCResponse(r io.Reader, wantID int64) (map[string]any, error) {
 
 // --- legacy HTTP+SSE (2024-11-05) ---
 
-func (c *RemoteClient) startLegacySSE(ctx context.Context) error {
+func (c *RemoteClient) startLegacySSE(ctx context.Context, origin remoteOrigin) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL, nil)
 	if err != nil {
 		return err
@@ -458,50 +578,37 @@ func (c *RemoteClient) startLegacySSE(ctx context.Context) error {
 
 	// Single reader: wait for endpoint, then dispatch JSON-RPC responses.
 	endpointCh := make(chan string, 1)
-	sseCtx, cancel := context.WithCancel(context.Background())
-	c.sseCancel = cancel
 	c.sseDone = make(chan struct{})
-	go c.legacySSELoop(sseCtx, resp.Body, endpointCh)
+	go c.legacySSELoop(ctx, resp, origin, endpointCh)
 
 	select {
 	case <-ctx.Done():
-		cancel()
-		_ = resp.Body.Close()
 		return ctx.Err()
 	case <-c.sseDone:
-		cancel()
 		return fmt.Errorf("mcp %s sse ended: %w", c.name, c.sseErr)
-	case <-time.After(15 * time.Second):
-		cancel()
-		return errors.New("mcp sse: timeout waiting for endpoint event")
-	case ep := <-endpointCh:
-		msgURL, err := resolveMessageURL(c.baseURL, ep)
-		if err != nil {
-			cancel()
-			return err
-		}
-		c.messageURL = msgURL
+	case c.messageURL = <-endpointCh:
 	}
 	return nil
 }
 
-func resolveMessageURL(sseBase, endpoint string) (string, error) {
+func (o remoteOrigin) resolveMessageURL(base *url.URL, endpoint string) (string, error) {
 	endpoint = strings.TrimSpace(endpoint)
-	if endpoint == "" {
-		return "", errors.New("empty endpoint")
-	}
-	base, err := url.Parse(sseBase)
-	if err != nil {
-		return "", err
+	if endpoint == "" || strings.ContainsAny(endpoint, " \t\r\n\\") {
+		return "", errors.New("invalid mcp SSE endpoint")
 	}
 	ref, err := url.Parse(endpoint)
-	if err != nil {
+	if err != nil || strings.HasPrefix(endpoint, "//") && ref.Host == "" {
+		return "", errors.New("invalid mcp SSE endpoint")
+	}
+	target := base.ResolveReference(ref)
+	if err := o.check(target); err != nil {
 		return "", err
 	}
-	return base.ResolveReference(ref).String(), nil
+	return target.String(), nil
 }
 
-func (c *RemoteClient) legacySSELoop(ctx context.Context, body io.ReadCloser, endpointCh chan<- string) {
+func (c *RemoteClient) legacySSELoop(ctx context.Context, resp *http.Response, origin remoteOrigin, endpointCh chan<- string) {
+	body := resp.Body
 	var readErr error = io.EOF
 	defer func() {
 		c.sseErr = readErr
@@ -517,45 +624,45 @@ func (c *RemoteClient) legacySSELoop(ctx context.Context, body io.ReadCloser, en
 	var dataLines []string
 	dataBytes := 0
 	endpointSent := false
-	flush := func() {
+	flush := func() error {
 		data := strings.TrimSpace(strings.Join(dataLines, "\n"))
 		et := eventType
 		eventType = ""
 		dataLines = nil
 		dataBytes = 0
-		if data == "" {
-			return
-		}
-		if !endpointSent && (et == "endpoint" || strings.HasPrefix(data, "/") || strings.HasPrefix(data, "http")) {
-			// Prefer explicit endpoint event; also accept bare path/URL data before any JSON-RPC.
-			if et == "endpoint" || !strings.HasPrefix(data, "{") {
-				endpointSent = true
-				select {
-				case endpointCh <- data:
-				default:
-				}
-				return
+		if et == "endpoint" || !endpointSent && (strings.HasPrefix(data, "/") || strings.HasPrefix(data, "http")) {
+			// Resolve relative paths against the final SSE URL, but always
+			// authorize against the original configuration. Publish only once.
+			target, err := origin.resolveMessageURL(resp.Request.URL, data)
+			if err != nil {
+				return err
 			}
+			if !endpointSent {
+				endpointSent = true
+				endpointCh <- target
+			}
+			return nil
 		}
-		var msg map[string]any
-		if err := json.Unmarshal([]byte(data), &msg); err != nil {
-			return
+		if data == "" {
+			return nil
 		}
-		rawID, hasID := msg["id"]
-		if !hasID {
-			return
+		msg, err := decodeRPCMessage([]byte(data))
+		if err != nil {
+			return nil
+		}
+		id, ok := msg.id()
+		if !ok {
+			return nil
 		}
 		c.pendingMu.Lock()
-		for id, ch := range c.pending {
-			if idEqual(rawID, id) {
-				select {
-				case ch <- msg:
-				default:
-				}
-				break
+		if ch, ok := c.pending[id]; ok {
+			select {
+			case ch <- msg:
+			default:
 			}
 		}
 		c.pendingMu.Unlock()
+		return nil
 	}
 	for {
 		if ctx.Err() != nil {
@@ -570,7 +677,10 @@ func (c *RemoteClient) legacySSELoop(ctx context.Context, body io.ReadCloser, en
 		}
 		line := sc.Text()
 		if line == "" {
-			flush()
+			if err := flush(); err != nil {
+				readErr = err
+				return
+			}
 			continue
 		}
 		if strings.HasPrefix(line, ":") {
@@ -607,12 +717,12 @@ func (c *RemoteClient) callLegacy(ctx context.Context, method string, params any
 	reqBody := map[string]any{
 		"jsonrpc": "2.0", "id": id, "method": method, "params": params,
 	}
-	body, err := json.Marshal(reqBody)
+	body, err := marshalRPCMessage(reqBody)
 	if err != nil {
 		return err
 	}
 
-	respCh := make(chan map[string]any, 1)
+	respCh := make(chan rpcMessage, 1)
 	c.pendingMu.Lock()
 	c.pending[id] = respCh
 	c.pendingMu.Unlock()
@@ -652,19 +762,19 @@ func (c *RemoteClient) callLegacy(ctx context.Context, method string, params any
 	}
 
 	if strings.Contains(ct, "application/json") && len(bytes.TrimSpace(raw)) > 0 {
-		var msg map[string]any
-		if err := json.Unmarshal(raw, &msg); err != nil {
+		msg, err := decodeRPCMessage(raw)
+		if err != nil {
 			return fmt.Errorf("mcp %s %s: decode: %w", c.name, method, err)
 		}
 		if _, hasID := msg["id"]; hasID {
-			if !idEqual(msg["id"], id) {
+			if got, ok := msg.id(); !ok || got != id {
 				return fmt.Errorf("mcp %s %s: response ID does not match request %d", c.name, method, id)
 			}
 			return decodeRPCResult(c.name, method, msg, result)
 		}
 	}
 
-	var msg map[string]any
+	var msg rpcMessage
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
@@ -690,7 +800,7 @@ func (c *RemoteClient) notifyLegacy(ctx context.Context, method string, params a
 	reqBody := map[string]any{
 		"jsonrpc": "2.0", "method": method, "params": params,
 	}
-	body, err := json.Marshal(reqBody)
+	body, err := marshalRPCMessage(reqBody)
 	if err != nil {
 		return err
 	}

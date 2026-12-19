@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -20,8 +21,10 @@ import (
 )
 
 const (
-	shellOutputPart   = 24000
-	shellOutputMarker = "\n...[middle output omitted]...\n"
+	shellOutputPart            = 65536
+	defaultShellTimeoutSeconds = 300
+	maxShellTimeoutSeconds     = 1800
+	shellOutputMarker          = "\n...[middle output omitted]...\n"
 )
 
 var errShellToolTimeout = errors.New("shell tool timeout (timeout_seconds)")
@@ -32,12 +35,45 @@ type limitedOutput struct {
 	head, tail []byte
 	total      int
 	updates    chan struct{}
+	ephemeral  bool
+	overflow   *os.File
+	logErr     error
+	closed     bool
+}
+
+// Start spooling only when a byte would otherwise be lost. Until that point
+// head and tail together contain the entire raw stream in order.
+func (w *limitedOutput) startLog() {
+	if w.ephemeral || w.overflow != nil || w.logErr != nil {
+		return
+	}
+	dir, err := filepath.Abs(os.TempDir())
+	if err != nil {
+		w.logErr = err
+		return
+	}
+	w.overflow, w.logErr = os.CreateTemp(dir, "starscode-shell-*.log")
+	if w.logErr == nil {
+		_, w.logErr = w.overflow.Write(w.head)
+	}
+	if w.logErr == nil {
+		_, w.logErr = w.overflow.Write(w.tail)
+	}
 }
 
 func (w *limitedOutput) Write(p []byte) (int, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	if w.closed {
+		return 0, io.ErrClosedPipe
+	}
 	n := len(p)
+	if w.total+n > 2*shellOutputPart {
+		w.startLog()
+		if w.overflow != nil && w.logErr == nil {
+			_, w.logErr = w.overflow.Write(p)
+		}
+	}
 	w.digest.Write(p)
 	w.total += n
 	if len(w.head) < shellOutputPart {
@@ -95,24 +131,47 @@ func (w *limitedOutput) text() string {
 
 func (w *limitedOutput) result(fields map[string]any, code, maxOutput int) JSONResult {
 	w.mu.Lock()
-	output := w.text()
-	truncated := w.total > 2*shellOutputPart
+	defer w.mu.Unlock()
+	w.closed = true
 	outputDigest := [sha256.Size]byte(w.digest.Sum(nil))
-	head, tail, keep := output, output, len(output)/2
-	if truncated {
-		split := len(strings.ToValidUTF8(string(w.head), "�"))
-		head, tail = output[:split], output[split+len(shellOutputMarker):]
-		keep = max(len(head), len(tail))
-	}
-	w.mu.Unlock()
-
 	fields["exit_code"] = code
 	failed := code != 0 || fields["error"] != nil
+	// The random log path must not change repeat detection.
 	metadata, _ := json.Marshal(fields)
 	digest := sha256.Sum256(append(metadata, outputDigest[:]...))
-	fields["output"] = output
-	fields["truncated"] = truncated
-	fitShellOutput(fields, maxOutput, head, tail, keep)
+
+	output := w.text()
+	truncated := w.total > 2*shellOutputPart
+	fields["output"], fields["truncated"] = output, truncated
+	head, tail, keep := output, output, len(output)/2
+	if truncated {
+		head = strings.ToValidUTF8(string(w.head), "�")
+		tail = strings.ToValidUTF8(string(w.tail), "�")
+		keep = max(len(head), len(tail))
+	} else if maxOutput > 0 && w.total > 0 {
+		// JSON escaping may exhaust the display budget before the byte cap.
+		if encoded, _ := json.Marshal(fields); len(encoded) > maxOutput {
+			w.startLog()
+		}
+	}
+	marker := shellOutputMarker
+	if w.overflow != nil {
+		path := w.overflow.Name()
+		w.logErr = errors.Join(w.logErr, w.overflow.Close())
+		if w.logErr == nil {
+			fields["output_file"] = path
+			marker = "\n...[middle output omitted; full output: " + path + "]...\n"
+			if truncated {
+				fields["output"] = head + marker + tail
+			}
+		} else {
+			_ = os.Remove(path)
+		}
+	}
+	if w.logErr != nil {
+		fields["output_file_error"] = w.logErr.Error()
+	}
+	fitShellOutput(fields, maxOutput, head, tail, keep, marker)
 	return JSONResult{
 		Value:        fields,
 		Failed:       failed,
@@ -121,7 +180,7 @@ func (w *limitedOutput) result(fields map[string]any, code, maxOutput int) JSONR
 	}
 }
 
-func fitShellOutput(fields map[string]any, maxOutput int, head, tail string, keep int) {
+func fitShellOutput(fields map[string]any, maxOutput int, head, tail string, keep int, marker string) {
 	if maxOutput <= 0 {
 		return
 	}
@@ -144,7 +203,7 @@ func fitShellOutput(fields map[string]any, maxOutput int, head, tail string, kee
 		for start < len(tail) && !utf8.RuneStart(tail[start]) {
 			start++
 		}
-		candidate := head[:end] + shellOutputMarker + tail[start:]
+		candidate := head[:end] + marker + tail[start:]
 		fields["output"] = candidate
 		if encoded, _ := json.Marshal(fields); len(encoded) <= maxOutput {
 			best = candidate
@@ -157,7 +216,7 @@ func fitShellOutput(fields map[string]any, maxOutput int, head, tail string, kee
 }
 
 func fitShellDiagnostics(fields map[string]any, maxOutput int) {
-	for _, key := range []string{"cleanup_error", "output_error", "error"} {
+	for _, key := range []string{"output_file_error", "cleanup_error", "output_error", "error"} {
 		message, ok := fields[key].(string)
 		if !ok {
 			continue
@@ -190,6 +249,14 @@ func fitShellDiagnostics(fields map[string]any, maxOutput int) {
 	}
 	// A budget that fits only the status fields can omit the empty output.
 	delete(fields, "output")
+	if path, ok := fields["output_file"].(string); ok {
+		if encoded, _ := json.Marshal(fields); len(encoded) > maxOutput {
+			// A custom budget may be too small even for a path. Do not
+			// strand an undiscoverable log or lose the process status.
+			delete(fields, "output_file")
+			_ = os.Remove(path)
+		}
+	}
 }
 
 func shellToolContext(parent context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
@@ -209,15 +276,13 @@ func runShell(parentCtx context.Context, e Env, raw json.RawMessage, maxOutput i
 	if err := Decode(raw, &a); err != nil {
 		return nil, err
 	}
-	if a.Command == "" {
+	if strings.TrimSpace(a.Command) == "" {
 		return nil, errors.New("command is required")
 	}
 	if a.Timeout <= 0 {
-		a.Timeout = 120
+		a.Timeout = defaultShellTimeoutSeconds
 	}
-	if a.Timeout > 600 {
-		a.Timeout = 600
-	}
+	a.Timeout = min(a.Timeout, maxShellTimeoutSeconds)
 	ctx, cancel := shellToolContext(parentCtx, time.Duration(a.Timeout)*time.Second)
 	defer cancel()
 	var cmd *exec.Cmd
@@ -239,7 +304,7 @@ func runShell(parentCtx context.Context, e Env, raw json.RawMessage, maxOutput i
 }
 
 func executeShell(ctx context.Context, cmd *exec.Cmd, reader io.ReadCloser, writer *os.File, env Env, maxOutput int) (JSONResult, error) {
-	output := limitedOutput{digest: sha256.New()}
+	output := limitedOutput{digest: sha256.New(), ephemeral: env.Ephemeral}
 	result := make(map[string]any)
 	cmd.Stdout, cmd.Stderr = writer, writer
 	var process *proctree.Process

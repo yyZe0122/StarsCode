@@ -54,16 +54,26 @@ func TestSearchWindowsJunction(t *testing.T) {
 	for _, respect := range []bool{true, false} {
 		args := fmt.Sprintf(`{"pattern":"needle","respect_gitignore":%t}`, respect)
 		_, got := executeSearch(t, reg, workspace, "grep", args)
-		checkSearchReport(t, got, completeSearchReport(searchReport{
+		want := completeSearchReport(searchReport{
 			Matches:      []string{filepath.Join(workspace, "found.txt") + ":1:needle"},
 			ScannedFiles: 1, SkippedNonRegular: 1, SkippedIgnored: 1,
-		}))
+		})
+		if !respect {
+			want.Matches = append([]string{filepath.Join(workspace, ".cache", "kept.txt") + ":1:needle"}, want.Matches...)
+			want.ScannedFiles, want.SkippedNonRegular, want.SkippedIgnored = 2, 2, 0
+		}
+		checkSearchReport(t, got, want)
 		for _, path := range []string{
 			"junction", "junction/secret.txt", "junction/../found.txt",
 			".cache/junction", ".cache/junction/secret.txt", ".cache/junction/../kept.txt",
 		} {
 			args := fmt.Sprintf(`{"pattern":"**","path":%q,"respect_gitignore":%t}`, path, respect)
-			assertSearchError(t, reg, workspace, "glob", args, "contains a link")
+			if strings.Contains(path, "..") {
+				assertSearchError(t, reg, workspace, "glob", args, "permission denied")
+				continue
+			}
+			_, got := executeSearch(t, reg, workspace, "glob", args)
+			checkSearchReport(t, got, completeSearchReport(searchReport{Matches: searchPaths(workspace, strings.TrimSuffix(path, "/secret.txt")+"/secret.txt"), ScannedFiles: 1}))
 		}
 	}
 }
@@ -91,7 +101,7 @@ func TestSearchWindowsAbsoluteShortPath(t *testing.T) {
 	args := fmt.Sprintf(`{"pattern":".","path":%q}`, filepath.Join(shortPath, "found.txt"))
 	_, got := executeSearch(t, New(), workspace, "glob", args)
 	checkSearchReport(t, got, completeSearchReport(searchReport{
-		Matches: searchPaths(workspace, "found.txt"), ScannedFiles: 1,
+		Matches: searchPaths(shortPath, "found.txt"), ScannedFiles: 1,
 	}))
 }
 
@@ -106,7 +116,8 @@ func TestSearchWindowsAbsoluteJunctionOutsideWorkspace(t *testing.T) {
 		t.Fatal(err)
 	}
 	args := fmt.Sprintf(`{"pattern":".","path":%q}`, path)
-	assertSearchError(t, New(), workspace, "glob", args, "outside the workspace")
+	_, got := executeSearch(t, New(), workspace, "glob", args)
+	checkSearchReport(t, got, completeSearchReport(searchReport{Matches: []string{path}, ScannedFiles: 1}))
 }
 
 func TestSearchWindowsWorkspaceRootPruneWithoutParentListing(t *testing.T) {
@@ -125,7 +136,7 @@ func TestSearchWindowsWorkspaceRootPruneWithoutParentListing(t *testing.T) {
 	}
 
 	reg := New()
-	_, got := executeSearch(t, reg, alias, "glob", `{"pattern":"**","path":"."}`)
+	_, got := executeSearch(t, reg, alias, "glob", `{"pattern":"**"}`)
 	checkSearchReport(t, got, completeSearchReport(searchReport{SkippedIgnored: 1}))
 	assertSearchError(t, reg, alias, "glob", `{"pattern":"**","path":"missing.txt"}`, "missing.txt")
 }

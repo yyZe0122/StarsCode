@@ -10,7 +10,7 @@ import (
 	"time"
 )
 
-func newWebClient() *http.Client { return &http.Client{Timeout: 30 * time.Second} }
+func newWebClient() *http.Client { return &http.Client{Timeout: 45 * time.Second} }
 
 var errResponseTooLarge = errors.New("HTTP response exceeds size limit")
 

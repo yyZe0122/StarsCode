@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"time"
 
 	"github.com/yyZe0122/starscode/v2/internal/platform/proctree"
 	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
@@ -18,6 +19,9 @@ const CodexVersion = "0.171.0"
 
 // ProbeCodex runs the already validated installation with its prepared environment.
 func ProbeCodex(ctx context.Context, launch Launch) error {
+	if !CompatibleVersion(providerconfig.CodexDriver, launch.CodexVersion) {
+		return providerapi.WithFailure(providerconfig.ConfigError, providerapi.OfficialFailure("agentenv", "version_mismatch"))
+	}
 	cmd := exec.Command(launch.Path, "--version")
 	cmd.Dir, cmd.Env = launch.Dir, launch.Env
 	output, err := runLocalProbe(ctx, cmd, "Codex version probe", 512)
@@ -32,20 +36,29 @@ func ProbeCodex(ctx context.Context, launch Launch) error {
 }
 
 func runLocalProbe(ctx context.Context, cmd *exec.Cmd, name string, limit int64) (output []byte, err error) {
+	return runManagedProbe(ctx, cmd, providerconfig.CodexDriver, name, limit, time.Time{})
+}
+
+func runManagedProbe(ctx context.Context, cmd *exec.Cmd, product, name string, limit int64, cleanupBy time.Time) (output []byte, err error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	p, err := proctree.StartInteractive(cmd)
 	if err != nil {
-		return nil, providerapi.WithFailure(errors.New("unable to start the managed probe"), providerapi.OfficialFailure(providerconfig.CodexDriver, "process_start"))
+		return nil, providerapi.WithFailure(errors.New("unable to start the managed probe"), providerapi.OfficialFailure(product, "process_start"))
 	}
+	_ = p.Stdin.Close()
 	stderr := make(chan error, 1)
 	go func() {
 		_, err := io.Copy(io.Discard, p.Stderr)
 		stderr <- err
 	}()
 	defer func() {
-		cleanup, cancel := proctree.TeardownContext(ctx, proctree.TeardownDeadline(ctx))
+		deadline := proctree.TeardownDeadline(ctx)
+		if !cleanupBy.IsZero() && cleanupBy.Before(deadline) {
+			deadline = cleanupBy
+		}
+		cleanup, cancel := proctree.TeardownContext(ctx, deadline)
 		defer cancel()
 		result := p.ShutdownContext(cleanup)
 		if drainErr := probeDrainError(cleanup, stderr); drainErr != nil {
@@ -72,13 +85,13 @@ func runLocalProbe(ctx context.Context, cmd *exec.Cmd, name string, limit int64)
 		return nil, ctx.Err()
 	case read := <-out:
 		if read.err != nil || int64(len(read.data)) > limit {
-			return nil, providerapi.WithFailure(errors.New("invalid or oversized probe output"), providerapi.OfficialFailure(providerconfig.CodexDriver, "protocol_invalid"))
+			return nil, providerapi.WithFailure(errors.New("invalid or oversized probe output"), providerapi.OfficialFailure(product, "protocol_invalid"))
 		}
 		if state, err := p.WaitContext(ctx); err != nil {
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
-			f := providerapi.OfficialFailure(providerconfig.CodexDriver, "process_exit")
+			f := providerapi.OfficialFailure(product, "process_exit")
 			if state != nil {
 				f.ExitCode = new(int32(state.ExitCode()))
 			}
