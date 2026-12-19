@@ -38,7 +38,7 @@ func writeListRootsRequest(t *testing.T, peer net.Conn, instance, params string)
 }
 
 func TestListRootsRequiresVersionAndBilateralCapability(t *testing.T) {
-	if server, err := NewServer(testInstance, []string{ListRoots}, &rootViewTestHost{}); server != nil || err == nil {
+	if server, err := NewServer(testInstance, ModePersistent, []string{GroupCore}, struct{ Host }{}, ipcTestStore(t)); server != nil || err == nil {
 		t.Fatalf("NewServer without list_roots host = %v, %v", server, err)
 	}
 	for _, tc := range []struct {
@@ -47,17 +47,15 @@ func TestListRootsRequiresVersionAndBilateralCapability(t *testing.T) {
 		server, client []string
 		want           []string
 	}{
-		{"1.6", 6, []string{ListRoots, RootView}, []string{ListRoots, RootView}, nil},
-		{"server offer only", 7, []string{ListRoots}, nil, nil},
-		{"client offer only", 7, nil, []string{ListRoots}, nil},
-		{"root_view only", 7, []string{ListRoots, RootView}, []string{RootView}, []string{RootView}},
+		{"server offer only", ProtocolMinor, []string{GroupCore}, nil, nil},
+		{"client offer only", ProtocolMinor, nil, []string{GroupCore}, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			host := &listRootsTestHost{}
 			s := testServer(t, host, tc.server...)
 			peer, _ := startPeer(t, s, nil)
 			wire := &byteCountingConn{Conn: peer}
-			client, err := NewClient(wire, Hello{Major: 1, Minor: tc.minor, Capabilities: tc.client})
+			client, err := NewClient(wire, Hello{Major: ProtocolMajor, Minor: ProtocolMinor, Capabilities: tc.client})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -77,35 +75,19 @@ func TestListRootsRequiresVersionAndBilateralCapability(t *testing.T) {
 			if host.lists.Load() != 0 || len(s.writes) != 0 {
 				t.Fatal("unsupported query reached the host or registered a write receipt")
 			}
-			if slices.Contains(tc.want, RootView) {
-				sendClient(t, client, "view", RootView, RootViewParams{Workspace: "/work", TreeID: testTree})
-				if got := mustClientRead(t, client); !reflect.DeepEqual(got, Result{RequestID: "view", Value: testRootView()}) {
-					t.Fatalf("root_view without list_roots = %#v", got)
-				}
-			}
 		})
-	}
-	_, client, err := handshakeWithTestPeer(t, Hello{Major: 1, Minor: 7, Capabilities: []string{ListRoots}},
-		mustEncode(t, HelloAck{Major: 1, Minor: 6, InstanceID: testInstance, Capabilities: []string{ListRoots}}))
-	if err != nil {
-		t.Fatal(err)
-	}
-	wire := &byteCountingConn{Conn: client.wire.Conn}
-	client.wire.Conn = wire
-	if err := client.ListRoots("query", ListRootsParams{Workspace: "/work"}); err != (Error{RequestID: "query", Code: "unsupported_command"}) || wire.written != 0 {
-		t.Fatalf("minor 6 acknowledgement allowed list_roots: %v, wrote %d bytes", err, wire.written)
 	}
 }
 
 func TestListRootsStrictRequests(t *testing.T) {
 	host := &listRootsTestHost{}
-	s := testServer(t, host, ListRoots)
+	s := testServer(t, host, GroupCore)
 	for _, raw := range []string{
 		"", `null`, `[]`, `{}`, `{"workspace":null}`, `{"workspace":42}`, `{"workspace":"\ud800"}`,
 		`{"workspace":"/work","workspace":"/other"}`, `{"workspace":"/work","tree_id":"extra"}`,
 	} {
 		peer, _ := startPeer(t, s, nil)
-		if _, err := NewClient(peer, Hello{Major: 1, Minor: 7, Capabilities: []string{ListRoots}}); err != nil {
+		if _, err := NewClient(peer, Hello{Major: ProtocolMajor, Minor: ProtocolMinor, Capabilities: []string{GroupCore}}); err != nil {
 			t.Fatal(err)
 		}
 		writeListRootsRequest(t, peer, otherTree, raw)
@@ -126,8 +108,8 @@ func TestListRootsStrictRequests(t *testing.T) {
 
 func TestListRootsStrictResults(t *testing.T) {
 	const at = "2026-01-01T00:00:00.1Z"
-	first := RootSummary{RootID: testTree, UpdatedAt: at}
-	second := RootSummary{RootID: otherTree, UpdatedAt: "2026-01-01T00:00:00.100Z"}
+	first := RootSummary{TreeKind: TreeKindAgent, RootID: testTree, UpdatedAt: at}
+	second := RootSummary{TreeKind: TreeKindWorkflow, RootID: otherTree, UpdatedAt: "2026-01-01T00:00:00.100Z"}
 	valid := Result{RequestID: "query", Value: ListRootsResult{Roots: []RootSummary{first, second}, Partial: true}}
 	encodedValid := mustEncode(t, valid)
 	if got, err := decodeFrame(encodedValid[frameHeaderSize:]); err != nil || !reflect.DeepEqual(got, valid) {
@@ -174,7 +156,7 @@ func TestListRootsStrictResults(t *testing.T) {
 func maximumListRoots(count int) []RootSummary {
 	roots := make([]RootSummary, count)
 	for i := range roots {
-		roots[i] = RootSummary{RootID: fmt.Sprintf("%032x", i), UpdatedAt: "9999-12-31T23:59:59.999999999Z"}
+		roots[i] = RootSummary{TreeKind: TreeKindAgent, RootID: fmt.Sprintf("%032x", i), UpdatedAt: "9999-12-31T23:59:59.999999999Z"}
 	}
 	return roots
 }
@@ -198,13 +180,13 @@ func TestListRootsFitsFrameAndRequeriesAcrossWriteReceipt(t *testing.T) {
 		}
 		return <-responses
 	}}
-	s := testServer(t, host, ListRoots)
+	s := testServer(t, host, GroupCore)
 	peer, _ := startPeer(t, s, nil)
-	client, err := NewClient(peer, Hello{Major: 1, Minor: 7, Capabilities: []string{ListRoots, RootView}})
+	client, err := NewClient(peer, Hello{Major: ProtocolMajor, Minor: ProtocolMinor, Capabilities: []string{GroupCore}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if ack := client.Negotiated(); !slices.Equal(ack.Capabilities, []string{ListRoots}) {
+	if ack := client.Negotiated(); !slices.Equal(ack.Capabilities, []string{GroupCore}) {
 		t.Fatalf("negotiated %+v, want only list_roots", ack)
 	}
 	sendClient(t, client, id, methodCancelRun, RunParams{TreeID: testTree, RunID: otherTree})
@@ -221,7 +203,7 @@ func TestListRootsFitsFrameAndRequeriesAcrossWriteReceipt(t *testing.T) {
 	}
 	sendClient(t, client, id, ListRoots, params)
 	mustError(t, mustClientRead(t, client), id, "invalid_result")
-	if len(s.writes) != 1 || host.lists.Load() != 3 {
+	if len(s.writes) != 0 || host.lists.Load() != 3 {
 		t.Fatalf("write receipts = %d, list calls = %d", len(s.writes), host.lists.Load())
 	}
 }

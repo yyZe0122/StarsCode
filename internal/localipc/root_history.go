@@ -7,58 +7,12 @@ import (
 	"errors"
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
-	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
 const (
 	RootHistoryPageEvents = 64
 	RootHistoryFrameBytes = MaxPayloadBytes // including the four-byte header
 )
-
-type RootHistoryParams struct {
-	Workspace              string `json:"workspace"`
-	TreeID                 string `json:"tree_id"`
-	HeadSeq                int64  `json:"head_seq,string"`
-	RunID                  string `json:"run_id,omitempty"`
-	BeforeSeq              *int64 `json:"before_seq,string,omitempty"`
-	AfterSeq               *int64 `json:"after_seq,string,omitempty"`
-	IncludeInput           bool   `json:"include_input,omitempty"`
-	IncludeMedia           bool   `json:"include_media,omitempty"`
-	ModelFallbackNotice    bool   `json:"-"` // Set from the connection, never a request option.
-	ProfileModelCandidates bool   `json:"-"`
-	Steering               bool   `json:"-"`
-}
-
-type RootHistoryResult struct {
-	RootHistory RootHistoryPage `json:"root_history"`
-}
-
-type RootHistoryPage struct {
-	TreeID        string              `json:"tree_id"`
-	HeadSeq       int64               `json:"head_seq,string"`
-	RunID         string              `json:"run_id,omitempty"`
-	Records       []RootHistoryRecord `json:"records"`
-	HasMore       bool                `json:"has_more"`
-	NextBeforeSeq int64               `json:"next_before_seq,string,omitempty"`
-	NextAfterSeq  int64               `json:"next_after_seq,string,omitempty"`
-}
-
-type RootHistoryRecord struct {
-	Failure   *providerapi.Failure  `json:"failure,omitempty"`
-	SteerID   string                `json:"steer_id,omitempty"`
-	Steered   bool                  `json:"steered,omitempty"`
-	Seq       int64                 `json:"seq,string"`
-	At        string                `json:"at"`
-	RunID     string                `json:"run_id"`
-	Type      string                `json:"type"`
-	Candidate *CandidateNotice      `json:"candidate,omitempty"`
-	Text      string                `json:"text,omitempty"`
-	Tool      string                `json:"tool,omitempty"`
-	State     string                `json:"state,omitempty"`
-	Reason    string                `json:"reason,omitempty"`
-	Input     *HistoryInput         `json:"input,omitempty"`
-	Media     *providerapi.MediaRef `json:"media,omitempty"`
-}
 
 type rootHistoryHost interface {
 	RootHistory(context.Context, RootHistoryParams) (RootHistoryResult, error)

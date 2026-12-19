@@ -14,13 +14,13 @@ import (
 func openWorkspaceIndexPeer(t *testing.T, ctx context.Context, minor uint32, grant []string, redial coreclient.Redial) (*coreclient.Client, net.Conn) {
 	t.Helper()
 	conn, peer := pipePair(t, ctx)
-	caps := []string{localipc.WorkspaceIndex}
-	h := coreclient.Handshake{MinMinor: 6, MaxMinor: 7, OptionalCapabilities: caps}
+	caps := []string{localipc.GroupCore}
+	h := coreclient.Handshake{OptionalCapabilities: caps}
 	opened := async(func() (*coreclient.Client, error) { return coreclient.Open(ctx, conn, h, redial) })
-	if got := readFrame(t, peer); !reflect.DeepEqual(got, localipc.Hello{Major: 1, Minor: 7, Capabilities: caps}) {
+	if got := readFrame(t, peer); !reflect.DeepEqual(got, localipc.Hello{Major: localipc.ProtocolMajor, Minor: localipc.ProtocolMinor, Capabilities: caps}) {
 		t.Fatalf("unexpected hello: %+v", got)
 	}
-	sendFrame(t, peer, localipc.HelloAck{Major: 1, Minor: minor, Capabilities: grant, InstanceID: instance})
+	sendFrame(t, peer, localipc.HelloAck{Mode: localipc.ModePersistent, Major: localipc.ProtocolMajor, Minor: localipc.ProtocolMinor, Capabilities: grant, InstanceID: instance})
 	ready := wait(t, ctx, opened)
 	if ready.err != nil {
 		t.Fatal(ready.err)
@@ -34,12 +34,11 @@ func TestWorkspaceIndexMissingCapabilityWritesNothing(t *testing.T) {
 		minor uint32
 		grant []string
 	}{
-		{6, []string{localipc.WorkspaceIndex}},
 		{7, nil},
 	} {
 		ctx := testContext(t)
 		client, peer := openWorkspaceIndexPeer(t, ctx, tc.minor, tc.grant, nil)
-		if slices.Contains(client.Negotiated().Capabilities, localipc.WorkspaceIndex) {
+		if slices.Contains(client.Negotiated().Capabilities, localipc.GroupCore) {
 			t.Fatal("accepted workspace_index from a weak peer")
 		}
 		_, err := client.ListWorkspaces(ctx, localipc.ListWorkspacesParams{Limit: -1})
@@ -53,12 +52,14 @@ func TestWorkspaceIndexMissingCapabilityWritesNothing(t *testing.T) {
 
 func TestWorkspaceIndexTypedPagesAndRequestBounds(t *testing.T) {
 	ctx := testContext(t)
-	client, peer := openWorkspaceIndexPeer(t, ctx, 7, []string{localipc.WorkspaceIndex}, nil)
+	client, peer := openWorkspaceIndexPeer(t, ctx, 7, []string{localipc.GroupCore}, nil)
 	const at = "2026-01-01T00:00:00Z"
 	wp := localipc.ListWorkspacesParams{AfterKey: treeA + treeA, Limit: 1}
 	sp := localipc.ListSessionsParams{Workspace: "/项目", AfterID: treeA, Limit: 1}
 	w := localipc.WorkspaceSummary{WorkspaceKey: treeB + treeB, Workspace: sp.Workspace, TreeCount: 52, UpdatedAt: at}
-	s := localipc.SessionSummary{TreeID: treeB, Title: "标题", UpdatedAt: at, HeadSeq: 9007199254740993}
+	s := localipc.SessionSummary{TreeID: treeB, TreeKind: localipc.TreeKindWorkflow, Title: "标题", UpdatedAt: at, HeadSeq: 9007199254740993}
+	w.ProjectID, w.ProjectRoot = w.WorkspaceKey, w.Workspace
+	s.Agent, s.State, s.WorkspaceProject = "native", "completed", w.WorkspaceProject
 	workspaces := localipc.ListWorkspacesResult{Workspaces: []localipc.WorkspaceSummary{w}, Partial: true}
 	sessions := localipc.ListSessionsResult{Sessions: []localipc.SessionSummary{s}, Truncated: true, NextAfterID: treeB}
 	queryWorkspaces := func() (localipc.ListWorkspacesResult, error) { return client.ListWorkspaces(ctx, wp) }
@@ -79,7 +80,7 @@ func TestWorkspaceIndexTypedPagesAndRequestBounds(t *testing.T) {
 		t.Fatalf("ListSessions = %+v", got)
 	}
 
-	w.WorkspaceKey = wp.AfterKey
+	w.WorkspaceKey, w.ProjectID = wp.AfterKey, wp.AfterKey
 	s2 := s
 	s2.TreeID = runID
 	for _, value := range []any{sessions, localipc.ListWorkspacesResult{Workspaces: []localipc.WorkspaceSummary{w}}} {
@@ -101,7 +102,7 @@ func TestWorkspaceIndexTypedPagesAndRequestBounds(t *testing.T) {
 
 func TestWorkspaceIndexPrivateErrorsAndNoRedial(t *testing.T) {
 	ctx := testContext(t)
-	client, peer := openWorkspaceIndexPeer(t, ctx, 7, []string{localipc.WorkspaceIndex}, func(context.Context) (net.Conn, error) {
+	client, peer := openWorkspaceIndexPeer(t, ctx, 7, []string{localipc.GroupCore}, func(context.Context) (net.Conn, error) {
 		t.Error("read-only query attempted recovery")
 		return nil, net.ErrClosed
 	})

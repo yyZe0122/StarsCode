@@ -10,7 +10,6 @@ import (
 )
 
 const (
-	WorkspaceGitSummary  = "workspace_git_summary"
 	MaxGitSubrepos       = 32
 	MaxGitSummaryEntries = 10_000
 	MaxGitLineCount      = 1<<53 - 1 // Exact JSON integers in the desktop client.
@@ -18,35 +17,6 @@ const (
 
 type workspaceGitSummaryHost interface {
 	WorkspaceGitSummary(context.Context, WorkspaceGitSummaryParams) (WorkspaceGitSummaryResult, error)
-}
-
-type WorkspaceGitSummaryParams struct {
-	Workspace string `json:"workspace"`
-}
-
-type WorkspaceGitSummaryResult struct {
-	WorkspaceGitSummary WorkspaceGitSummaryPage `json:"workspace_git_summary"`
-}
-
-type WorkspaceGitSummaryPage struct {
-	GitSummary
-	Subrepos []GitSubrepo `json:"subrepos"`
-}
-
-type GitSubrepo struct {
-	Path string `json:"path"`
-	GitSummary
-}
-
-type GitSummary struct {
-	HeadState         string   `json:"head_state"`
-	Branch            string   `json:"branch,omitempty"`
-	ShortSHA          string   `json:"short_sha,omitempty"`
-	Additions         uint64   `json:"additions"`
-	Deletions         uint64   `json:"deletions"`
-	UntrackedCount    uint32   `json:"untracked_count"`
-	Incomplete        bool     `json:"incomplete"`
-	IncompleteReasons []string `json:"incomplete_reasons"`
 }
 
 var errGitSummary = errors.New("localipc: invalid workspace Git summary")

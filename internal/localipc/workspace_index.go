@@ -13,11 +13,6 @@ import (
 )
 
 const (
-	WorkspaceIndex     = "workspace_index"
-	SessionAgentStatus = "session_agent_status"
-	ListWorkspaces     = "list_workspaces"
-	ListSessions       = "list_sessions"
-
 	WorkspaceIndexLimit = 50
 )
 
@@ -26,54 +21,7 @@ type workspaceIndexHost interface {
 	ListSessions(context.Context, ListSessionsParams) (ListSessionsResult, error)
 }
 
-// Zero-valued optional fields are omitted on send. The host receives the
-// effective limit, including when the caller used the default.
-type ListWorkspacesParams struct {
-	AfterKey string `json:"after_key,omitempty"`
-	Limit    int    `json:"limit,omitempty"`
-}
-
-type ListSessionsParams struct {
-	Workspace string `json:"workspace"`
-	AfterID   string `json:"after_id,omitempty"`
-	Limit     int    `json:"limit,omitempty"`
-	// Granted by the connection, never supplied in query parameters.
-	AgentStatus bool `json:"-"`
-}
-
-type ListWorkspacesResult struct {
-	Workspaces   []WorkspaceSummary `json:"workspaces"`
-	Truncated    bool               `json:"truncated"`
-	Partial      bool               `json:"partial"`
-	NextAfterKey string             `json:"next_after_key,omitempty"`
-}
-
-type WorkspaceSummary struct {
-	WorkspaceKey string `json:"workspace_key"`
-	Workspace    string `json:"workspace"`
-	UpdatedAt    string `json:"updated_at"`
-	TreeCount    int    `json:"tree_count"`
-}
-
-type ListSessionsResult struct {
-	Sessions    []SessionSummary `json:"sessions"`
-	Truncated   bool             `json:"truncated"`
-	Partial     bool             `json:"partial"`
-	NextAfterID string           `json:"next_after_id,omitempty"`
-}
-
-type SessionSummary struct {
-	TreeID    string `json:"tree_id"`
-	Title     string `json:"title"`
-	UpdatedAt string `json:"updated_at"`
-	HeadSeq   int64  `json:"head_seq,string"`
-	Agent     string `json:"agent,omitempty"`
-	State     string `json:"state,omitempty"`
-}
-
-func allowsSessionAgentStatus(caps []string) bool {
-	return slices.Contains(caps, SessionAgentStatus) && slices.Contains(caps, WorkspaceIndex) && slices.Contains(caps, RootView)
-}
+func allowsSessionAgentStatus(caps []string) bool { return slices.Contains(caps, GroupCore) }
 
 var (
 	workspaceKeyPattern = regexp.MustCompile("^[0-9a-f]{64}$")
@@ -97,7 +45,7 @@ func decodeListWorkspacesParams(o object) (ListWorkspacesParams, error) {
 func decodeListSessionsParams(o object) (ListSessionsParams, error) {
 	p := ListSessionsParams{Limit: WorkspaceIndexLimit}
 	if o.decode(map[string]any{"workspace": (*unicodeText)(&p.Workspace)}, map[string]any{
-		"after_id": &p.AfterID, "limit": &p.Limit,
+		"after_id": &p.AfterID, "limit": &p.Limit, "archived": &p.Archived,
 	}) != nil || p.Workspace == "" || p.Limit < 1 || p.Limit > WorkspaceIndexLimit ||
 		o["after_id"] != nil && !hexIDPattern.MatchString(p.AfterID) {
 		return ListSessionsParams{}, errIndexParams
@@ -140,9 +88,41 @@ func decodeWorkspaceIndexResult(o object) (any, error) {
 	return v, v.validate()
 }
 
+func (p *WorkspaceProject) decode(o object) error {
+	for key, dst := range map[string]*string{
+		"project_root": &p.ProjectRoot, "project_id": &p.ProjectID, "branch": &p.Branch,
+		"worktree_id": &p.WorktreeID, "worktree_state": &p.WorktreeState, "base_ref": &p.BaseRef, "base_oid": &p.BaseOID,
+	} {
+		if o[key] != nil && (o.take(key, (*unicodeText)(dst)) != nil || *dst == "") {
+			return errIndexPage
+		}
+	}
+	if !p.valid() {
+		return errIndexPage
+	}
+	return nil
+}
+
+func (p WorkspaceProject) valid() bool {
+	if p.ProjectRoot == "" {
+		return p == (WorkspaceProject{})
+	}
+	if checkFrameStrings(p.ProjectRoot) != nil || strings.ContainsRune(p.ProjectRoot, 0) || !workspaceKeyPattern.MatchString(p.ProjectID) {
+		return false
+	}
+	if p.WorktreeID == "" {
+		return p.WorktreeState == "" && p.BaseRef == "" && p.BaseOID == "" && (p.Branch == "" || ValidGitBranch(p.Branch))
+	}
+	return hexIDPattern.MatchString(p.WorktreeID) && (p.WorktreeState == "active" || p.WorktreeState == "cleaned") &&
+		validRootBranch(p.Branch) && validLocalRef(p.BaseRef) && rootOID.MatchString(p.BaseOID) && ValidGitWorkspace(p.ProjectRoot)
+}
+
 func (w *WorkspaceSummary) UnmarshalJSON(raw []byte) error {
 	o, err := parseObject(raw)
 	if err != nil {
+		return err
+	}
+	if err := w.WorkspaceProject.decode(o); err != nil {
 		return err
 	}
 	return o.decode(map[string]any{
@@ -156,19 +136,36 @@ func (s *SessionSummary) UnmarshalJSON(raw []byte) error {
 	if err != nil {
 		return err
 	}
+	if err := s.WorkspaceProject.decode(o); err != nil {
+		return err
+	}
+	if err := o.takeTreeKind(&s.TreeKind); err != nil {
+		return err
+	}
 	if err := o.decode(map[string]any{
 		"tree_id": &s.TreeID, "title": (*unicodeText)(&s.Title),
 		"updated_at": &s.UpdatedAt, "head_seq": (*wireSequence)(&s.HeadSeq),
-	}, map[string]any{"agent": &s.Agent, "state": &s.State}); err != nil {
+	}, map[string]any{"agent": &s.Agent, "state": &s.State, "archived_at": &s.ArchivedAt, "pinned_at": &s.PinnedAt}); err != nil {
 		return err
 	}
-	if (o["agent"] != nil) != (s.Agent != "") || (o["state"] != nil) != (s.State != "") || !s.validStatus() {
+	if (o["archived_at"] != nil) != (s.ArchivedAt != "") || (o["pinned_at"] != nil) != (s.PinnedAt != "") ||
+		(o["agent"] != nil) != (s.Agent != "") || (o["state"] != nil) != (s.State != "") || !s.validStatus() {
 		return errIndexPage
 	}
 	return nil
 }
 
+func validSessionTimes(archived, pinned string) bool {
+	if archived != "" {
+		return pinned == "" && validTimestamp(archived)
+	}
+	return pinned == "" || validTimestamp(pinned)
+}
+
 func (s SessionSummary) validStatus() bool {
+	if !validSessionTimes(s.ArchivedAt, s.PinnedAt) {
+		return false
+	}
 	switch s.Agent {
 	case "":
 		return s.State == ""
@@ -183,9 +180,27 @@ func (s SessionSummary) validStatus() bool {
 	return false
 }
 
-func (v ListSessionsResult) matchesStatus(granted bool) bool {
+type sessionListReply struct{ archived bool }
+
+func (v ListSessionsResult) matchesStatus(h HelloAck, archived bool) bool {
+	caps := h.Capabilities
+	granted := allowsSessionAgentStatus(caps)
+	pin := slices.Contains(caps, GroupCore)
+	if archived && !slices.Contains(caps, GroupCore) {
+		return false
+	}
 	for _, row := range v.Sessions {
-		if (row.Agent != "") != granted || (row.State != "") != granted {
+		if (row.ProjectID != "") != h.Allows(RootWorktreeBranches) || (row.Agent != "") != granted || (row.State != "") != granted ||
+			(row.ArchivedAt != "") != archived || row.PinnedAt != "" && !pin {
+			return false
+		}
+	}
+	return true
+}
+
+func (v ListWorkspacesResult) matchesProjects(granted bool) bool {
+	for _, w := range v.Workspaces {
+		if (w.ProjectID != "") != granted {
 			return false
 		}
 	}
@@ -199,7 +214,10 @@ func (v ListWorkspacesResult) validate() error {
 			return err
 		}
 		if !workspaceKeyPattern.MatchString(w.WorkspaceKey) || w.WorkspaceKey <= last ||
-			w.Workspace == "" || !validTimestamp(w.UpdatedAt) || w.TreeCount < 1 {
+			w.Workspace == "" || !validTimestamp(w.UpdatedAt) || !w.WorkspaceProject.valid() ||
+			w.WorktreeID != "" && (!validRootPath(w.Workspace, w.WorktreeID) || w.WorkspaceKey == w.ProjectID) ||
+			w.WorktreeID == "" && w.ProjectID != "" && (w.ProjectRoot != w.Workspace || w.ProjectID != w.WorkspaceKey) ||
+			w.TreeCount < 0 || w.TreeCount == 0 && w.WorktreeState != "active" {
 			return errIndexPage
 		}
 		last = w.WorkspaceKey
@@ -213,7 +231,7 @@ func (v ListSessionsResult) validate() error {
 		if err := checkFrameStrings(s.Title); err != nil {
 			return err
 		}
-		if !s.validStatus() || !hexIDPattern.MatchString(s.TreeID) || s.TreeID <= last || !validTimestamp(s.UpdatedAt) || s.HeadSeq < 1 ||
+		if !s.WorkspaceProject.valid() || !s.validStatus() || !hexIDPattern.MatchString(s.TreeID) || s.TreeID <= last || !validTimestamp(s.UpdatedAt) || s.HeadSeq < 1 ||
 			strings.TrimSpace(s.Title) == "" || utf8.RuneCountInString(s.Title) > 64 ||
 			strings.IndexFunc(s.Title, unicode.IsControl) >= 0 || strings.ContainsAny(s.Title, "\u2028\u2029") {
 			return errIndexPage
@@ -250,22 +268,29 @@ func (c *serverConn) dispatchWorkspaceIndex(ctx context.Context, req Request) er
 	if err != nil {
 		return errIndexParams
 	}
+	if req.Method == ListSessions && o["archived"] != nil && !slices.Contains(c.capabilities, GroupCore) {
+		c.reply(errorReply(req.RequestID, "unsupported_command"))
+		return nil
+	}
 	params, err := decodeParams(req.Method, o, nil)
 	if err != nil {
 		return err
 	}
 	c.readCommand(req.RequestID, func() (any, error) {
 		if p, ok := params.(ListWorkspacesParams); ok {
+			p.Worktrees = c.server.mode == ModePersistent
 			result, err := c.server.index.ListWorkspaces(ctx, p)
-			if err == nil && !result.Matches(p) {
+			if err == nil && (!result.Matches(p) || !result.matchesProjects(p.Worktrees)) {
 				return nil, CommandError("invalid_result")
 			}
 			return result, workspaceIndexError(err)
 		}
 		p := params.(ListSessionsParams)
+		p.Worktrees = c.server.mode == ModePersistent
 		p.AgentStatus = allowsSessionAgentStatus(c.capabilities)
+		p.OmitPin = !slices.Contains(c.capabilities, GroupCore)
 		result, err := c.server.index.ListSessions(ctx, p)
-		if err == nil && (!result.Matches(p) || !result.matchesStatus(p.AgentStatus)) {
+		if err == nil && (!result.Matches(p) || !result.matchesStatus(c.ack, p.Archived)) {
 			return nil, CommandError("invalid_result")
 		}
 		return result, workspaceIndexError(err)

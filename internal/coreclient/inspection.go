@@ -8,7 +8,7 @@ import (
 )
 
 // OpenInspection opens a separate connection to the same Core. Offer the
-// inspection methods in Handshake.OptionalCapabilities when opening c. The
+// the inspection group in Handshake.OptionalCapabilities when opening c. The
 // dialer must open a fresh transport without replacing the main connection.
 // As with Reconnect, ctx bounds setup only. Close the returned client when
 // the check finishes or to cancel it without disturbing c's subscriptions.

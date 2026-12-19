@@ -15,74 +15,14 @@ import (
 	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
-const (
-	MediaAttachments = "media_attachments"
-	MediaUpload      = "media_upload"
-	MediaStat        = "media_stat"
-)
-
 type mediaHost interface {
 	MediaUpload(MediaUploadParams) (MediaUploadResult, error)
 	MediaStat(context.Context, MediaStatParams) (MediaStatResult, error)
 }
 
-func mediaCapability(method string) string {
-	switch method {
-	case MediaRead, MediaExport:
-		return method
-	case MediaUpload, MediaStat, MediaUploadBegin, MediaUploadChunk, MediaUploadCommit:
-		return MediaAttachments
-	}
-	return ""
-}
-
-func mediaCapabilityName(name string) bool {
-	return name == MediaAttachments || name == MediaImageChunked || name == MediaVideoInput || name == MediaOutput || name == MediaRead || name == MediaExport
-}
-
+func mediaMethod(method string) bool { return Methods[method].Group == GroupMedia }
 func hasAttachments(fields object) bool {
 	return fields["attachments"] != nil || fields["seed_attachment"] != nil
-}
-
-type MediaAttachment struct {
-	MediaID string `json:"media_id"`
-}
-
-type SeedAttachment struct {
-	PortID  string `json:"port_id"`
-	MediaID string `json:"media_id"`
-}
-
-type MediaUploadParams struct {
-	Workspace string `json:"workspace"`
-	TreeID    string `json:"tree_id,omitempty"`
-	MIME      string `json:"mime"`
-	Data      []byte `json:"data_b64"`
-}
-
-type MediaUploadResult struct {
-	MediaID string `json:"media_id"`
-	MIME    string `json:"mime"`
-	Bytes   int    `json:"bytes"`
-	SHA256  string `json:"sha256"`
-}
-
-type MediaStatParams struct {
-	Workspace  string `json:"workspace"`
-	TreeID     string `json:"tree_id,omitempty"`
-	MediaID    string `json:"media_id"`
-	VideoInput bool   `json:"-"`
-}
-
-type MediaStatResult struct {
-	WorkspaceKey string `json:"workspace_key"`
-	TreeID       string `json:"tree_id,omitempty"`
-	State        string `json:"state"`
-	MediaID      string `json:"media_id"`
-	MIME         string `json:"mime"`
-	Bytes        int    `json:"bytes"`
-	SHA256       string `json:"sha256"`
-	DurationMS   int64  `json:"duration_ms,omitempty"`
 }
 
 var (

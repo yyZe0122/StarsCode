@@ -19,6 +19,7 @@ const (
 )
 
 type protocolHost struct {
+	localipc.CoreHost
 	started atomic.Bool
 	cancels atomic.Int32
 }
@@ -65,14 +66,14 @@ func serveProtocol(t *testing.T, l *pipeListener, ep Endpoint, server *localipc.
 func handshakeProtocol(t *testing.T, raw *pipeConn) *localipc.Client {
 	t.Helper()
 	c, err := localipc.NewClient(raw, localipc.Hello{
-		Major: localipc.ProtocolMajor, Minor: localipc.ProtocolMinor, Capabilities: []string{"tree", "extra"},
+		Major: localipc.ProtocolMajor, Minor: localipc.ProtocolMinor, Capabilities: []string{localipc.GroupCore},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	ack := c.Negotiated()
 	if ack.InstanceID != protocolInstance || ack.Major != localipc.ProtocolMajor || ack.Minor != localipc.ProtocolMinor ||
-		!slices.Equal(ack.Capabilities, []string{"tree"}) {
+		!slices.Equal(ack.Capabilities, []string{localipc.GroupCore}) {
 		t.Fatalf("handshake ACK = %+v", ack)
 	}
 	return c
@@ -118,7 +119,7 @@ func TestWindowsPipeCarriesLocalIPCProtocol(t *testing.T) {
 	ep := mustResolve(t, t.TempDir())
 	l := mustListen(t, ep)
 	host := &protocolHost{}
-	server, err := localipc.NewServer(protocolInstance, []string{"tree"}, host)
+	server, err := localipc.NewServer(protocolInstance, localipc.ModePersistent, []string{localipc.GroupCore}, host, ipcTestStore(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -142,6 +143,11 @@ func TestWindowsPipeCarriesLocalIPCProtocol(t *testing.T) {
 		t.Helper()
 		if err := cursor.Apply(frame, func(localipc.Frame) error { return nil }); err != nil {
 			t.Fatalf("apply subscription frame %+v: %v", frame, err)
+		}
+		if seq := cursor.LastApplied(); seq > 0 {
+			if err := client.SubscribeApplied("sub", seq); err != nil {
+				t.Fatalf("ack subscription seq %d: %v", seq, err)
+			}
 		}
 	}
 	apply(readProtocolFrame(t, client))

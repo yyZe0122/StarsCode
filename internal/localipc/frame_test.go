@@ -26,7 +26,7 @@ var malformedInstanceIDs = map[string]string{
 	"uppercase": strings.ToUpper(testInstance), "non-hex": testInstance[:31] + "g",
 }
 
-func testHello() Hello { return Hello{Major: ProtocolMajor, Capabilities: []string{}} }
+func testHello() Hello { return Hello{Major: ProtocolMajor, Capabilities: []string{GroupCore}} }
 
 func mustEncode(t *testing.T, frame Frame) []byte {
 	t.Helper()
@@ -190,9 +190,9 @@ func TestWriteFrameRejectsInvalidUTF8BeforeWriting(t *testing.T) {
 		return Snapshot{SubscriptionID: "sub", View: view}
 	}
 	for name, frame := range map[string]Frame{
-		"hello capability":      Hello{Major: 1, Capabilities: []string{"known", bad}},
-		"hello_ack capability":  HelloAck{Major: 1, InstanceID: testInstance, Capabilities: []string{"known", bad}},
-		"hello_ack instance_id": HelloAck{Major: 1, InstanceID: bad},
+		"hello capability":      Hello{Major: ProtocolMajor, Capabilities: []string{"known", bad}},
+		"hello_ack capability":  HelloAck{Mode: ModePersistent, Major: ProtocolMajor, InstanceID: testInstance, Capabilities: []string{"known", bad}},
+		"hello_ack instance_id": HelloAck{Mode: ModePersistent, Major: ProtocolMajor, InstanceID: bad},
 		"request instance_id":   Request{InstanceID: bad, RequestID: "req", Method: methodPing, Params: Empty{}},
 		"request request_id":    Request{InstanceID: testInstance, RequestID: bad, Method: methodPing, Params: Empty{}},
 		"request method":        Request{InstanceID: testInstance, RequestID: "req", Method: bad, Params: Empty{}},
@@ -479,7 +479,7 @@ func TestFramesRejectMalformedInstanceIDs(t *testing.T) {
 		"request": func(id string) Frame {
 			return Request{InstanceID: id, RequestID: "req", Method: methodPing, Params: Empty{}}
 		},
-		"hello_ack": func(id string) Frame { return HelloAck{Major: ProtocolMajor, InstanceID: id} },
+		"hello_ack": func(id string) Frame { return HelloAck{Mode: ModePersistent, Major: ProtocolMajor, InstanceID: id} },
 	} {
 		payload := mustEncode(t, makeFrame(testInstance))[frameHeaderSize:]
 		for name, id := range malformedInstanceIDs {
@@ -498,14 +498,14 @@ func TestFramesRejectMalformedInstanceIDs(t *testing.T) {
 }
 
 func TestHandshakeFramesEncodeCanonicalCapabilitySets(t *testing.T) {
-	names := []string{"z", "alpha", "z"}
-	for _, frame := range []Frame{Hello{Major: 1, Capabilities: names},
-		HelloAck{Major: 1, InstanceID: testInstance, Capabilities: names}} {
-		if raw := mustEncode(t, frame); !bytes.Contains(raw[frameHeaderSize:], []byte(`"capabilities":["alpha","z"]`)) {
+	names := []string{"media", "core", "media"}
+	for _, frame := range []Frame{Hello{Major: ProtocolMajor, Capabilities: names},
+		HelloAck{Mode: ModePersistent, Major: ProtocolMajor, InstanceID: testInstance, Capabilities: names}} {
+		if raw := mustEncode(t, frame); !bytes.Contains(raw[frameHeaderSize:], []byte(`"capabilities":["core","media"]`)) {
 			t.Fatalf("capabilities were not canonical on the wire: %s", raw[frameHeaderSize:])
 		}
 	}
-	if strings.Join(names, ",") != "z,alpha,z" {
+	if strings.Join(names, ",") != "media,core,media" {
 		t.Fatalf("encoding changed the offered capabilities: %v", names)
 	}
 }

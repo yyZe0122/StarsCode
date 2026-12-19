@@ -26,7 +26,7 @@ func workflowViewError(err error) error {
 	return localipc.SafeWorkflowViewError(e)
 }
 
-// WorkflowSubscription shares the connection's stream queue and frame budget.
+// WorkflowSubscription has its own frame and byte budget.
 // Its cursor advances between graph commits, which can skip ordinary output.
 type WorkflowSubscription struct {
 	sub    *Subscription
@@ -50,7 +50,7 @@ func (c *Client) WorkflowSubscribe(ctx context.Context, p localipc.WorkflowSubsc
 		return nil, workflowViewError(err)
 	}
 	stream := &WorkflowSubscription{sub: s, treeID: p.TreeID}
-	frame, err := stream.receive(ctx)
+	entry, err := stream.receive(ctx)
 	if err != nil {
 		if s.retire(err) && ctx.Err() != nil {
 			// The request entered the wire. Release a possible concurrent
@@ -59,7 +59,7 @@ func (c *Client) WorkflowSubscribe(ctx context.Context, p localipc.WorkflowSubsc
 		}
 		return nil, err
 	}
-	if e, ok := frame.(localipc.Error); ok {
+	if e, ok := entry.frame.(localipc.Error); ok {
 		s.retire(e)
 		return nil, localipc.SafeWorkflowViewError(e)
 	}
@@ -73,19 +73,19 @@ func (w *WorkflowSubscription) Unsubscribe(ctx context.Context) error {
 	return workflowViewError(w.sub.Unsubscribe(ctx))
 }
 
-func (w *WorkflowSubscription) receive(ctx context.Context) (localipc.Frame, error) {
+func (w *WorkflowSubscription) receive(ctx context.Context) (frameAt, error) {
 	s := w.sub
 	for {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return frameAt{}, err
 		}
 		entry, _, wake, err := s.take(nil)
 		if err != nil || entry.frame != nil {
-			return entry.frame, workflowViewError(err)
+			return entry, workflowViewError(err)
 		}
 		select {
 		case <-ctx.Done():
-			return nil, ctx.Err()
+			return frameAt{}, ctx.Err()
 		case <-s.client.done:
 		case <-wake:
 		}
@@ -104,11 +104,11 @@ func (w *WorkflowSubscription) Next(ctx context.Context, apply func(localipc.Wor
 	case <-s.client.discarded.Done():
 		return workflowViewError(s.client.err)
 	}
-	frame, err := w.receive(ctx)
+	entry, err := w.receive(ctx)
 	if err != nil {
 		return err
 	}
-	switch f := frame.(type) {
+	switch f := entry.frame.(type) {
 	case localipc.Error:
 		err = localipc.SafeWorkflowViewError(f)
 	case localipc.WorkflowDeltaFrame:
@@ -122,10 +122,12 @@ func (w *WorkflowSubscription) Next(ctx context.Context, apply func(localipc.Wor
 	}
 	c := s.client
 	c.mu.Lock()
-	c.buffered--
-	if err != nil && s.err == nil {
-		s.err = err
-		s.discardLocked()
+	if s.err == nil && c.discarded.Err() == nil {
+		if err != nil {
+			s.failLocked(err)
+		} else {
+			s.releaseLocked(entry)
+		}
 	}
 	c.mu.Unlock()
 	return err

@@ -38,8 +38,8 @@ func (h *sharedReceiptHost) SteerTurn(id string, _ localipc.SteerTurnParams) (lo
 	return localipc.SteerTurnResult{SteerID: id, QueuedSeq: 2}, h.execute()
 }
 
-func TestRecallGrantDriftStopsPlainWriteRecovery(t *testing.T) {
-	caps := []string{localipc.TurnSelection, localipc.TurnHandoff, localipc.TaskHistory, localipc.RootHistory, localipc.TurnSteering, localipc.SharedContext}
+func TestProfileGrantDriftStopsPlainWriteRecovery(t *testing.T) {
+	caps := []string{localipc.GroupCore, localipc.GroupProfiles}
 	for _, steer := range []bool{false, true} {
 		for _, allowed := range []bool{false, true} {
 			t.Run(fmt.Sprintf("steer=%t/allowed=%t", steer, allowed), func(t *testing.T) {
@@ -50,13 +50,13 @@ func TestRecallGrantDriftStopsPlainWriteRecovery(t *testing.T) {
 					if !allow {
 						grants = caps[:len(caps)-1]
 					}
-					server, err := localipc.NewServer(instance, grants, host)
+					server, err := localipc.NewServer(instance, localipc.ModePersistent, grants, host, ipcTestStore(t))
 					if err != nil {
 						t.Fatal(err)
 					}
 					return receiptPipe(t, ctx, server, capture, drop)
 				}
-				h := coreclient.Handshake{MinMinor: 7, MaxMinor: 7, OptionalCapabilities: caps}
+				h := coreclient.Handshake{OptionalCapabilities: caps}
 				client, err := coreclient.Open(ctx, connect(allowed, true), h, func(context.Context) (net.Conn, error) { return connect(!allowed, false), nil })
 				if err != nil {
 					t.Fatal(err)
@@ -66,11 +66,11 @@ func TestRecallGrantDriftStopsPlainWriteRecovery(t *testing.T) {
 				if steer {
 					_, next, err = client.SteerTurn(ctx, localipc.SteerTurnParams{Workspace: "work", TreeID: treeA, RunID: runID, StartSeq: 1, BindingSeq: 1, Input: "steer"})
 				} else {
-					_, next, err = client.StartTurn(ctx, localipc.StartTurnParams{Workspace: "work", Input: "start"})
+					_, next, err = client.StartTurn(ctx, localipc.StartTurnParams{Workspace: "work", Input: "start", SessionID: new(treeA)})
 				}
 				checkCode(t, err, "run_unresolved")
 				if next != nil || len(capture.requests) != 1 || host.executions.Load() != 1 {
-					t.Fatal("reissued a write after recall grant drift")
+					t.Fatal("reissued a write after profile grant drift")
 				}
 			})
 		}
@@ -78,30 +78,30 @@ func TestRecallGrantDriftStopsPlainWriteRecovery(t *testing.T) {
 }
 
 func TestSharedWriteRecoveryFreezesSelectionAndGrant(t *testing.T) {
-	caps := []string{localipc.TurnSelection, localipc.TurnHandoff, localipc.TaskHistory, localipc.RootHistory, localipc.SharedContext}
+	caps := []string{localipc.GroupCore}
 	for _, action := range []string{"resume", "replace", "update"} {
 		for _, lost := range []string{"", "capability", "instance"} {
 			t.Run(fmt.Sprintf("%s/lost=%s", action, lost), func(t *testing.T) {
 				ctx := testContext(t)
 				host := &sharedReceiptHost{}
-				server, err := localipc.NewServer(instance, caps, host)
+				server, err := localipc.NewServer(instance, localipc.ModePersistent, caps, host, ipcTestStore(t))
 				if err != nil {
 					t.Fatal(err)
 				}
 				capture := &capturedWrites{}
-				h := coreclient.Handshake{MinMinor: 7, MaxMinor: 7, OptionalCapabilities: caps}
+				h := coreclient.Handshake{OptionalCapabilities: caps}
 				choice := &localipc.HandoffContext{InputBytes: 1, InputSHA256: fmt.Sprintf("%x", sha256.Sum256([]byte("q"))), Include: []string{"1:1:1"}, Exclude: []string{"2:3:1"}}
 				client, err := coreclient.Open(ctx, receiptPipe(t, ctx, server, capture, true), h, func(ctx context.Context) (net.Conn, error) {
 					choice.Include[0], choice.Exclude[0], choice.Fresh = "2:2:1", "3:3:1", true
 					if lost != "" {
 						id, grants := instance, caps
 						if lost == "capability" {
-							grants = caps[:4]
+							grants = nil
 						} else {
 							id = treeA
 						}
 						var err error
-						server, err = localipc.NewServer(id, grants, host)
+						server, err = localipc.NewServer(id, localipc.ModePersistent, grants, host, ipcTestStore(t))
 						if err != nil {
 							return nil, err
 						}
@@ -157,7 +157,7 @@ func TestHandoffCancelledPreviewIgnoresLateResult(t *testing.T) {
 	}
 	for _, reply := range []struct{ id, text string }{{old.RequestID, strings.Repeat("x", 1<<20)}, {current.RequestID, "new"}} {
 		sendFrame(t, peer, localipc.Result{RequestID: reply.id, Value: localipc.PrepareHandoffResult{
-			HandoffMetadata: localipc.HandoffMetadata{Bytes: len(reply.text), SHA256: fmt.Sprintf("%x", sha256.Sum256([]byte(reply.text)))}, Body: reply.text,
+			HandoffMetadata: localipc.HandoffMetadata{Source: localipc.HandoffBinding{Selection: handoffTestSelection()}, Target: handoffTestSelection(), Bytes: len(reply.text), SHA256: fmt.Sprintf("%x", sha256.Sum256([]byte(reply.text)))}, Body: reply.text,
 		}})
 	}
 	if got := wait(t, ctx, second); got.err != nil || got.value.Body != "new" {

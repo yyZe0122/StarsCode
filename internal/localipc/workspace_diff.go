@@ -10,43 +10,13 @@ import (
 )
 
 const (
-	WorkspaceDiff    = "workspace_diff"
-	MaxDiffEntries   = 256
+	MaxDiffEntries   = 512
 	MaxDiffPathBytes = 64 << 10
 	MaxDiffTextBytes = 64 << 10
 )
 
 type workspaceDiffHost interface {
 	WorkspaceDiff(context.Context, WorkspaceDiffParams) (WorkspaceDiffResult, error)
-}
-
-type WorkspaceDiffParams struct {
-	Workspace string `json:"workspace"`
-	EntryID   string `json:"entry_id,omitempty"`
-}
-
-type WorkspaceDiffResult struct {
-	WorkspaceDiff WorkspaceDiffPage `json:"workspace_diff"`
-}
-
-type WorkspaceDiffPage struct {
-	Staged    []DiffEntry  `json:"staged"`
-	Unstaged  []DiffEntry  `json:"unstaged"`
-	Untracked []string     `json:"untracked"`
-	Truncated bool         `json:"truncated"`
-	Preview   *DiffPreview `json:"preview,omitempty"`
-}
-
-type DiffEntry struct {
-	Path    string `json:"path"`
-	Status  string `json:"status"`
-	EntryID string `json:"entry_id,omitempty"`
-}
-
-type DiffPreview struct {
-	EntryID string `json:"entry_id"`
-	Kind    string `json:"kind"`
-	Text    string `json:"text,omitempty"`
 }
 
 var (

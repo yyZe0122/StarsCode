@@ -13,50 +13,8 @@ import (
 	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
-const ModelUsage = "model_usage"
-
 type modelUsageHost interface {
 	ModelUsage(context.Context, ModelUsageParams) (ModelUsagePage, error)
-}
-
-// Dates include both endpoints in UTC. WorkspaceID is the workspace index's
-// opaque workspace_key, never a filesystem path or an OS identity.
-type ModelUsageParams struct {
-	DateFrom    string `json:"date_from,omitempty"`
-	DateTo      string `json:"date_to,omitempty"`
-	WorkspaceID string `json:"workspace_id,omitempty"`
-	ProviderID  string `json:"provider_id,omitempty"`
-	ModelID     string `json:"model_id,omitempty"`
-	Purpose     string `json:"purpose,omitempty"`
-	AfterID     string `json:"after_id,omitempty"`
-	Limit       int    `json:"limit,omitempty"`
-}
-type ModelUsageKey struct {
-	ProviderID string `json:"provider_id"`
-	ModelRef   string `json:"model_ref"`
-	ModelID    string `json:"model_id"`
-	Purpose    string `json:"purpose"`
-}
-type ModelUsageSummary struct {
-	ModelUsageKey
-	Calls                        int64             `json:"calls,string"`
-	UsageReportedCalls           int64             `json:"usage_reported_calls,string"`
-	CacheSampleCalls             int64             `json:"cache_sample_calls,string"`
-	CacheSampleReadTokens        int64             `json:"cache_sample_read_tokens,string"`
-	CacheSampleDenominatorTokens int64             `json:"cache_sample_denominator_tokens,string"`
-	UncachedInputTokens          *int64            `json:"uncached_input_tokens,string"`
-	CacheReadTokens              *int64            `json:"cache_read_tokens,string"`
-	CacheWriteTokens             *int64            `json:"cache_write_tokens,string"`
-	OutputTokens                 *int64            `json:"output_tokens,string"`
-	ReasoningTokens              *int64            `json:"reasoning_tokens,string"`
-	TotalTokens                  *int64            `json:"total_tokens,string"`
-	CostsMicros                  map[string]string `json:"costs_micros"`
-}
-type ModelUsagePage struct {
-	ModelUsage    []ModelUsageSummary `json:"model_usage"`
-	WorkspaceKeys []string            `json:"workspace_keys,omitempty"`
-	Partial       bool                `json:"partial"`
-	NextAfterID   string              `json:"next_after_id,omitempty"`
 }
 
 func modelPurpose(p string) bool {

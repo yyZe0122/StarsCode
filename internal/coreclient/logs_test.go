@@ -19,7 +19,7 @@ func dialLogs(t *testing.T, ctx context.Context, main *coreclient.Client) (net.C
 	done := async(func() (*coreclient.Logs, error) {
 		return main.OpenLogs(ctx, func(context.Context) (net.Conn, error) { return conn, nil })
 	})
-	want := localipc.Hello{Major: 1, Minor: 7, Capabilities: []string{localipc.DiagnosticsLogs}}
+	want := localipc.Hello{Major: localipc.ProtocolMajor, Minor: localipc.ProtocolMinor, Capabilities: []string{localipc.GroupDiagnostics}}
 	if hello := readFrame(t, peer); !reflect.DeepEqual(hello, want) {
 		t.Fatalf("logs hello = %+v", hello)
 	}
@@ -36,7 +36,7 @@ func openLogsPeer(t *testing.T, ctx context.Context, main *coreclient.Client) lo
 	t.Helper()
 	peer, done := dialLogs(t, ctx, main)
 	id := main.Negotiated().InstanceID
-	sendFrame(t, peer, localipc.HelloAck{Major: 1, Minor: 7, Capabilities: []string{localipc.DiagnosticsLogs}, InstanceID: id})
+	sendFrame(t, peer, localipc.HelloAck{Mode: localipc.ModePersistent, Major: localipc.ProtocolMajor, Minor: localipc.ProtocolMinor, Capabilities: []string{localipc.GroupDiagnostics}, InstanceID: id})
 	result := wait(t, ctx, done)
 	if result.err != nil {
 		t.Fatal(result.err)
@@ -99,11 +99,10 @@ func TestOpenLogsRequiresSameCoreAndDedicatedGrant(t *testing.T) {
 		code  string
 	}{
 		{instance, 7, nil, "unsupported_command"},
-		{instance, 6, []string{localipc.DiagnosticsLogs}, "unsupported_command"},
-		{nextInstance, 7, []string{localipc.DiagnosticsLogs}, "instance_changed"},
+		{nextInstance, 7, []string{localipc.GroupDiagnostics}, "instance_changed"},
 	} {
 		peer, done := dialLogs(t, ctx, main)
-		sendFrame(t, peer, localipc.HelloAck{Major: 1, Minor: tc.minor, Capabilities: tc.caps, InstanceID: tc.id})
+		sendFrame(t, peer, localipc.HelloAck{Mode: localipc.ModePersistent, Major: localipc.ProtocolMajor, Minor: localipc.ProtocolMinor, Capabilities: tc.caps, InstanceID: tc.id})
 		got := wait(t, ctx, done)
 		if got.value != nil || got.err != (localipc.Error{Code: tc.code}) {
 			t.Fatalf("unexpected handshake: %+v", got)
@@ -242,7 +241,7 @@ func TestLogsResumeFromAppliedCursorAcrossConnectionsAndGenerations(t *testing.T
 		return main.Reconnect(ctx, func(context.Context) (net.Conn, error) { return conn, nil })
 	})
 	hello := readFrame(t, peer).(localipc.Hello)
-	sendFrame(t, peer, localipc.HelloAck{Major: 1, Minor: hello.Minor, Capabilities: hello.Capabilities, InstanceID: nextInstance})
+	sendFrame(t, peer, localipc.HelloAck{Mode: localipc.ModePersistent, Major: localipc.ProtocolMajor, Minor: hello.Minor, Capabilities: hello.Capabilities, InstanceID: nextInstance})
 	next := wait(t, ctx, done)
 	if next.err != nil {
 		t.Fatal(next.err)

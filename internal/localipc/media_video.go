@@ -7,72 +7,14 @@ import (
 	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
-const (
-	MediaVideoInput   = "media_video_input"
-	MediaImageChunked = "media_image_chunked"
-	MediaUploadBegin  = "media_upload_begin"
-	MediaUploadChunk  = "media_upload_chunk"
-	MediaUploadCommit = "media_upload_commit"
-
-	MaxMediaUploadChunkBytes = 256 << 10
-)
-
 type mediaVideoHost interface {
 	MediaUploadBegin(MediaUploadBeginParams) (MediaUploadBeginResult, error)
 	MediaUploadChunk(MediaUploadChunkParams) (MediaUploadChunkResult, error)
 	MediaUploadCommit(MediaUploadCommitParams) (MediaUploadCommitResult, error)
 }
 
-type MediaUploadBeginParams struct {
-	Workspace string `json:"workspace"`
-	TreeID    string `json:"tree_id,omitempty"`
-	MIME      string `json:"mime"`
-	Bytes     int    `json:"bytes"`
-	SHA256    string `json:"sha256"`
-}
-
-type MediaUploadBeginResult struct {
-	UploadID   string `json:"upload_id"`
-	NextOffset int    `json:"next_offset"`
-}
-
-// Image chunks and commits repeat the exact MIME from begin. Video
-// continuations omit MIME. The store checks it against the reserved slot.
-type MediaUploadChunkParams struct {
-	MIME      string `json:"mime,omitempty"`
-	Workspace string `json:"workspace"`
-	TreeID    string `json:"tree_id,omitempty"`
-	UploadID  string `json:"upload_id"`
-	Offset    int    `json:"offset"`
-	Data      []byte `json:"data_b64"`
-}
-
-type MediaUploadChunkResult struct {
-	NextOffset int `json:"next_offset"`
-}
-
-type MediaUploadCommitParams struct {
-	MIME      string `json:"mime,omitempty"`
-	Workspace string `json:"workspace"`
-	TreeID    string `json:"tree_id,omitempty"`
-	UploadID  string `json:"upload_id"`
-}
-
-type MediaUploadCommitResult struct {
-	UploadID   string `json:"upload_id,omitempty"` // Image only, distinguishes the inline receipt.
-	MediaID    string `json:"media_id"`
-	MIME       string `json:"mime"`
-	Bytes      int    `json:"bytes"`
-	SHA256     string `json:"sha256"`
-	DurationMS int64  `json:"duration_ms,omitempty"`
-}
-
 func chunkedUpload(method string) bool {
 	return method == MediaUploadBegin || method == MediaUploadChunk || method == MediaUploadCommit
-}
-
-func (h HelloAck) SupportsImageChunked() bool {
-	return h.Minor >= 7 && slices.Contains(h.Capabilities, MediaImageChunked) && slices.Contains(h.Capabilities, MediaAttachments)
 }
 
 func (r mediaReply) uploadAllowed(images, videos bool) bool {
@@ -80,11 +22,6 @@ func (r mediaReply) uploadAllowed(images, videos bool) bool {
 		return images
 	}
 	return videos && (r.mime == "" || videoMIME(r.mime))
-}
-
-// SupportsVideoInput requires both media capabilities on the same connection.
-func (h HelloAck) SupportsVideoInput() bool {
-	return h.Minor >= 7 && slices.Contains(h.Capabilities, MediaVideoInput) && slices.Contains(h.Capabilities, MediaAttachments)
 }
 
 // MayUseVideo includes text follow-ups that replay a session's media.

@@ -163,7 +163,7 @@ func (n *WorkflowNode) UnmarshalJSON(raw []byte) error {
 	for _, in := range n.Inputs {
 		if !driver.ValidProfileID(in.NodeID) || in.AttemptNo < 1 || in.AttemptNo > 1024 ||
 			!driver.ValidProfileID(in.OutputPort) || !driver.ValidProfileID(in.InputPort) || !driver.ValidProfileID(in.TypeID) ||
-			!driver.ValidProfileRevision(in.SHA256) || !inputs.Add(in.Modality, in.Bytes) {
+			!driver.ValidProfileRevision(in.SHA256) || !inputs.AddInput(in.Modality, in.Bytes) {
 			return errWorkflowResult
 		}
 	}

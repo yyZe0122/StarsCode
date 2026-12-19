@@ -68,39 +68,33 @@ func testProfile(t *testing.T, scope driver.Scope, state agentprofile.State) Pro
 }
 
 func TestProfilesIndependentGatesBeforeParams(t *testing.T) {
-	both := []string{AgentProfilesRead, AgentProfilesManage}
+	both := []string{GroupProfiles}
 	for _, cap := range both {
-		if _, err := NewServer(testInstance, []string{cap}, &fakeHost{}); err == nil {
+		if _, err := NewServer(testInstance, ModePersistent, []string{cap}, struct{ Host }{}, ipcTestStore(t)); err == nil {
 			t.Fatalf("advertised %s without host", cap)
 		}
 	}
-	cli := []string{"tree", TurnSelection, TurnRules, HumanInteractions, LatestRoot}
-	tui := []string{"tree", RootView, LatestRoot, ListRoots, TurnSelection, HumanInteractions, TurnHandoff, RootHistory}
-	all := slices.Concat(cli, tui, both, []string{DiagnosticsLogs})
+	other := []string{GroupCore}
+	all := []string{GroupCore, GroupProfiles, GroupDiagnostics}
 	for _, tc := range []struct {
 		name                string
-		minor               uint32
 		server, offer, want []string
 	}{
-		{"CLI", 6, all, cli, cli},
-		{"TUI", 7, all, tui, tui},
-		{"old minor", 6, all, both, nil},
-		{"old Core", 7, tui, both, nil},
-		{"read only Core", 7, both[:1], both, both[:1]},
-		{"manage only", 7, all, both[1:], both[1:]},
-		{"logs only", 7, all, []string{DiagnosticsLogs}, []string{DiagnosticsLogs}},
+		{"client lacks group", all, other, other},
+		{"server lacks group", other, all[:2], other},
+		{"diagnostics only", all, []string{GroupDiagnostics}, []string{GroupDiagnostics}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := &profileTestHost{}
 			s := testServer(t, h, tc.server...)
 			peer, _ := startPeer(t, s, nil)
 			wire := &byteCountingConn{Conn: peer}
-			c, err := NewClient(wire, Hello{Major: 1, Minor: tc.minor, Capabilities: tc.offer})
+			c, err := NewClient(wire, Hello{Major: ProtocolMajor, Minor: ProtocolMinor, Capabilities: tc.offer})
 			if err != nil || !slices.Equal(c.Negotiated().Capabilities, sortedCapabilities(tc.want)) {
 				t.Fatalf("negotiation: %v", err)
 			}
 			for _, method := range []string{ProfilesList, ProfileGet, ProfileSave, ProfileArchive, ProfileDelete} {
-				if slices.Contains(tc.want, profileCapability(method)) {
+				if slices.Contains(tc.want, Methods[method].Group) {
 					continue
 				}
 				before := wire.written
@@ -129,7 +123,7 @@ func TestProfilesIndependentGatesBeforeParams(t *testing.T) {
 
 func TestProfilesStrictParams(t *testing.T) {
 	h := &profileTestHost{}
-	s := testServer(t, h, AgentProfilesRead, AgentProfilesManage)
+	s := testServer(t, h, GroupProfiles)
 	for _, req := range []Request{
 		{testInstance, "a", ProfilesList, ProfilesListParams{Workspace: "/w", AfterID: "../id", Limit: ProfilesListLimit}},
 		{testInstance, "a", ProfileGet, ProfileGetParams{Workspace: "/w", ProfileID: "Review"}},
@@ -162,7 +156,7 @@ func TestProfilesStrictParams(t *testing.T) {
 			if _, err := ReadFrame(bytes.NewReader(raw)); err == nil {
 				t.Fatalf("decoded malformed %s", method)
 			}
-			_, peer := inspectionClient(t, s, AgentProfilesRead, AgentProfilesManage)
+			_, peer := inspectionClient(t, s, GroupProfiles)
 			writePeer(t, peer, framedPayload(logsRequestPayload(otherTree, method, params)))
 			mustError(t, readPeer(t, peer), "a", "instance_changed")
 			writePeer(t, peer, raw)
@@ -203,10 +197,10 @@ func TestProfilesReadActiveArchivedAndShadowed(t *testing.T) {
 			return active, nil
 		},
 	}
-	s := testServer(t, h, AgentProfilesRead, DiagnosticsLogs)
-	c, peer := inspectionClient(t, s, AgentProfilesRead, DiagnosticsLogs)
+	s := testServer(t, h, GroupDiagnostics, GroupProfiles)
+	c, peer := inspectionClient(t, s, GroupProfiles)
 	sendConfigRaw(t, peer, testInstance, LogsQuery, "null")
-	mustError(t, readPeer(t, peer), "a", "diagnostics_connection_required")
+	mustError(t, readPeer(t, peer), "a", "unsupported_command")
 	for scope, want := range map[driver.Scope]ProfileSummary{"": visible, driver.WorkspaceScope: inactive, driver.GlobalScope: hidden} {
 		sendClient(t, c, "same", ProfilesList, &ProfilesListParams{Workspace: "/w", Scope: scope})
 		got := mustClientRead(t, c)
@@ -258,8 +252,8 @@ func TestProfilesPageBudgetAndStrictResults(t *testing.T) {
 		}
 		return ProfilesListResult{Profiles: rows[first:]}, nil
 	}}
-	s := testServer(t, h, AgentProfilesRead)
-	c, _ := inspectionClient(t, s, AgentProfilesRead)
+	s := testServer(t, h, GroupProfiles)
+	c, _ := inspectionClient(t, s, GroupProfiles)
 	p := ProfilesListParams{Scope: driver.GlobalScope}
 	sendClient(t, c, id, ProfilesList, p)
 	first := mustClientRead(t, c).(Result).Value.(ProfilesListResult)
@@ -314,8 +308,8 @@ func TestProfilesReadCancellationAndPrivateErrors(t *testing.T) {
 			return ProfileGetResult{}, testRulesDetail{CommandError("storage_error"), "private-marker"}
 		},
 	}
-	s := testServer(t, h, AgentProfilesRead, TurnRules)
-	c, peer := inspectionClient(t, s, AgentProfilesRead, TurnRules)
+	s := testServer(t, h, GroupCore, GroupProfiles)
+	c, peer := inspectionClient(t, s, GroupCore, GroupProfiles)
 	sendClient(t, c, "read", ProfilesList, ProfilesListParams{Workspace: "/w"})
 	awaitValue(t, entered)
 	mustPing(t, c)
@@ -329,7 +323,7 @@ func TestProfilesReadCancellationAndPrivateErrors(t *testing.T) {
 
 func TestProfilesPendingSaveRecoversCanonicalReceipt(t *testing.T) {
 	v := testProfile(t, driver.GlobalScope, agentprofile.Active)
-	p := ProfileSaveParams{Scope: v.Scope, ProfileID: v.Profile.ProfileID, ExpectedRevision: ProfileAbsent, Profile: v.Profile, NoProfileCandidates: true}
+	p := ProfileSaveParams{Scope: v.Scope, ProfileID: v.Profile.ProfileID, ExpectedRevision: ProfileAbsent, Profile: v.Profile}
 	result := ProfileWriteResult{ProfileWrite: ProfileWriteReceipt{Scope: p.Scope, ProfileID: p.ProfileID, Revision: v.Revision, State: v.Profile.State}}
 	entered := make(chan context.Context, 1)
 	release := make(chan struct{})
@@ -343,9 +337,9 @@ func TestProfilesPendingSaveRecoversCanonicalReceipt(t *testing.T) {
 		<-release
 		return result, ctx.Err()
 	}}
-	s := testServer(t, h, AgentProfilesManage)
+	s := testServer(t, h, GroupCore, GroupProfiles)
 	peer, done := startPeer(t, s, nil)
-	first, err := NewClient(peer, Hello{Major: 1, Minor: 7, Capabilities: []string{AgentProfilesManage}})
+	first, err := NewClient(peer, Hello{Major: ProtocolMajor, Minor: ProtocolMinor, Capabilities: []string{GroupProfiles}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -356,10 +350,10 @@ func TestProfilesPendingSaveRecoversCanonicalReceipt(t *testing.T) {
 	if ctx.Err() != nil {
 		t.Fatal("disconnect cancelled the pending write")
 	}
-	retry, _ := inspectionClient(t, s, AgentProfilesManage)
+	retry, _ := inspectionClient(t, s, GroupProfiles)
 	sendClient(t, retry, "a", ProfileSave, &p)
 	mustPing(t, retry)
-	conflict, _ := inspectionClient(t, s, AgentProfilesManage)
+	conflict, _ := inspectionClient(t, s, GroupCore, GroupProfiles)
 	changed := p
 	changed.Profile.InitialPrompt = "changed"
 	for _, other := range []struct {
@@ -379,10 +373,10 @@ func TestProfilesPendingSaveRecoversCanonicalReceipt(t *testing.T) {
 		t.Fatal("lost pending receipt")
 	}
 	sendClient(t, conflict, "a", ProfileSave, p)
-	if got := mustClientRead(t, conflict); got != want || h.calls.Load() != 1 || len(s.writes) != 1 {
+	if got := mustClientRead(t, conflict); got != want || h.calls.Load() != 1 || len(s.writes) != 0 {
 		t.Fatal("changed receipt or repeated write")
 	}
-	r := s.writes["a"]
+	r := storedWrite(t, s, "a")
 	if len(r.bytes) > 1024 || !bytes.Equal(r.bytes, mustEncode(t, want)) || r.detailedBytes != nil || bytes.Contains(r.bytes, []byte("private-marker")) {
 		t.Fatal("unsafe save receipt")
 	}
@@ -403,13 +397,13 @@ func TestProfilesRejectWrongOutcomeAndStripDiagnostics(t *testing.T) {
 		h := &profileTestHost{write: func(context.Context, any) (ProfileWriteResult, error) {
 			return ProfileWriteResult{}, tc.err
 		}}
-		s := testServer(t, h, AgentProfilesManage, TurnRules)
+		s := testServer(t, h, GroupCore, GroupProfiles)
 		for range 2 {
-			c, peer := inspectionClient(t, s, AgentProfilesManage, TurnRules)
+			c, peer := inspectionClient(t, s, GroupCore, GroupProfiles)
 			sendClient(t, c, "a", ProfileSave, p)
 			mustHostError(t, readPeer(t, peer), "a", tc.code)
 		}
-		if h.calls.Load() != 1 || s.writes["a"].detailedBytes != nil {
+		if h.calls.Load() != 1 || storedWrite(t, s, "a").detailedBytes != nil {
 			t.Fatal("retained detail or retried a rejected write")
 		}
 	}
@@ -420,7 +414,7 @@ func TestProfilesRejectWrongOutcomeAndStripDiagnostics(t *testing.T) {
 		}
 		return ProfileWriteResult{ProfileWrite: r}, nil
 	}}
-	c, _ := inspectionClient(t, testServer(t, h, AgentProfilesManage), AgentProfilesManage)
+	c, _ := inspectionClient(t, testServer(t, h, GroupProfiles), GroupProfiles)
 	archive := ProfileArchiveParams{Workspace: p.Workspace, Scope: p.Scope, ProfileID: p.ProfileID, ExpectedRevision: v.Revision}
 	for method, params := range map[string]any{ProfileSave: p, ProfileArchive: archive, ProfileDelete: ProfileDeleteParams(archive)} {
 		sendClient(t, c, method, method, params)

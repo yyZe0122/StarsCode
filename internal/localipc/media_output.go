@@ -11,10 +11,6 @@ import (
 )
 
 const (
-	MediaOutput = "media_output"
-	MediaRead   = "media_read"
-	MediaExport = "media_export"
-
 	MaxMediaReadBytes = 64 << 10
 )
 
@@ -24,39 +20,6 @@ type mediaReadHost interface {
 
 type mediaExportHost interface {
 	MediaExport(MediaExportParams) (MediaExportResult, error)
-}
-
-type MediaReadParams struct {
-	Workspace  string `json:"workspace"`
-	TreeID     string `json:"tree_id"`
-	MediaID    string `json:"media_id"`
-	Offset     int    `json:"offset"`
-	Length     int    `json:"length"`
-	VideoInput bool   `json:"-"`
-}
-
-type MediaReadResult struct {
-	MediaID    string `json:"media_id"`
-	MIME       string `json:"mime"`
-	Bytes      int    `json:"bytes"`
-	SHA256     string `json:"sha256"`
-	Offset     int    `json:"offset"`
-	NextOffset int    `json:"next_offset"`
-	EOF        bool   `json:"eof"`
-	Data       []byte `json:"data_b64"`
-}
-
-type MediaExportParams struct {
-	Workspace    string `json:"workspace"`
-	TreeID       string `json:"tree_id"`
-	MediaID      string `json:"media_id"`
-	RelativePath string `json:"relative_path"`
-}
-
-type MediaExportResult struct {
-	MediaID string `json:"media_id"`
-	Bytes   int    `json:"bytes"`
-	SHA256  string `json:"sha256"`
 }
 
 func decodeBoundMediaParams(method, workspace, treeID string, o object) (any, error) {

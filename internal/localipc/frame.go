@@ -16,7 +16,6 @@ import (
 )
 
 const (
-	MaxPayloadBytes = 1 << 20
 	frameHeaderSize = 4
 	maxRequestID    = 64
 )
@@ -85,6 +84,12 @@ func EncodeFrame(frame Frame) ([]byte, error) {
 func encodeFrame(frame Frame, mode requestParamsMode) ([]byte, error) {
 	limit := MaxPayloadBytes
 	switch m := frame.(type) {
+	case EventsBatch:
+		return encodeEventsBatch(m)
+	case SubscribeApplied:
+		if !validRequestID(m.SubscriptionID) || m.Seq <= 0 {
+			return nil, errors.New("localipc: invalid subscribe_applied")
+		}
 	case Event:
 		if err := checkFrameStrings(m.SubscriptionID, m.Event.TreeID, m.Event.At, m.Event.Type); err != nil {
 			return nil, err
@@ -119,6 +124,9 @@ func encodeFrame(frame Frame, mode requestParamsMode) ([]byte, error) {
 		if err := checkFrameStrings(m.Capabilities...); err != nil {
 			return nil, err
 		}
+		if !validMode(m.Mode) || !validGroups(m.Capabilities) {
+			return nil, errors.New("localipc: invalid mode or group")
+		}
 		if err := checkInstanceID(m.InstanceID); err != nil {
 			return nil, err
 		}
@@ -139,6 +147,8 @@ func encodeFrame(frame Frame, mode requestParamsMode) ([]byte, error) {
 			limit = MaxHandoffPreviewPayloadBytes
 		case methodStartTurn:
 			limit = MaxHandoffStartPayloadBytes
+		case WorkflowStart:
+			limit = MaxTurnPayloadBytes
 		}
 	case Result:
 		if !utf8.ValidString(m.RequestID) {
@@ -219,13 +229,13 @@ func checkSnapshotText(m Snapshot) error {
 
 // Check outbound parameter types before JSON encoding can invoke a marshaler.
 func checkRequestParams(method string, params any) error {
-	if configCapability(method) != "" {
+	if configMethod(method) {
 		return checkConfigParams(method, params)
 	}
-	if profileCapability(method) != "" {
+	if profileMethod(method) {
 		return checkProfileParams(method, params)
 	}
-	if workflowCapability(method) != "" {
+	if workflowMethod(method) {
 		return checkWorkflowParams(method, params)
 	}
 	switch method {
@@ -350,6 +360,8 @@ func checkRequestParams(method string, params any) error {
 		return checkTypedRequestParams(params, func(p OfficialModelsDiscoverParams) error {
 			return checkFrameStrings(p.Product, p.InstallationID, p.ProviderID, p.ExpectedRevision)
 		})
+	case GetCommandReceipt:
+		return checkTypedRequestParams(params, func(p GetCommandReceiptParams) error { return p.validate() })
 	case LatestRoot:
 		return checkTypedRequestParams(params, func(p LatestRootParams) error { return checkFrameStrings(p.Workspace) })
 	case RootView:
@@ -374,6 +386,18 @@ func checkRequestParams(method string, params any) error {
 		return checkTypedRequestParams(params, func(p ListWorkflowRunsParams) error {
 			return checkFrameStrings(p.Workspace, p.AfterID)
 		})
+	case TurnDiff, RewindPreview, RewindApply, WorkflowGatePreview, WorkflowGateAnswer:
+		return checkTypedRequestParams(params, func(p CheckpointParams) error { return checkCheckpointRequest(method, p) })
+	case RootWorktreeBranches:
+		return checkTypedRequestParams(params, func(p RootWorktreeBranchesParams) error { return checkFrameStrings(p.ProjectRoot) })
+	case RootWorktreeCreate:
+		return checkTypedRequestParams(params, func(p RootWorktreeCreateParams) error {
+			return checkFrameStrings(p.ProjectRoot, p.ProjectToken, p.WorktreeID, p.BaseRef, p.BaseOID, p.Name)
+		})
+	case RootWorktreeDiff:
+		return checkTypedRequestParams(params, func(p RootWorktreeDiffParams) error { return checkFrameStrings(p.WorktreeID, p.EntryID) })
+	case RootWorktreeClean:
+		return checkTypedRequestParams(params, func(p RootWorktreeCleanParams) error { return checkFrameStrings(p.WorktreeID) })
 	case WorkspaceDiff:
 		return checkTypedRequestParams(params, func(p WorkspaceDiffParams) error {
 			return checkFrameStrings(p.Workspace, p.EntryID)
@@ -388,12 +412,23 @@ func checkRequestParams(method string, params any) error {
 		return checkTypedRequestParams(params, func(p WithdrawSteerParams) error { return checkFrameStrings(p.Workspace, p.TreeID, p.RunID, p.SteerID) })
 	case GetTurnSteers:
 		return checkTypedRequestParams(params, func(p GetTurnSteersParams) error { return checkFrameStrings(p.Workspace, p.TreeID, p.RunID, p.SteerID) })
+	case RootTurns:
+		return checkTypedRequestParams(params, func(p RootTurnsParams) error {
+			return checkFrameStrings(p.Workspace, p.TreeID, p.RunID)
+		})
+	case RootTurnItems:
+		return checkTypedRequestParams(params, func(p RootTurnItemsParams) error {
+			return checkFrameStrings(p.Workspace, p.TreeID, p.RunID, p.Section)
+		})
 	case RootHistory:
 		return checkTypedRequestParams(params, func(p RootHistoryParams) error {
 			return checkFrameStrings(p.Workspace, p.TreeID, p.RunID)
 		})
 	case ReadSharedContext:
 		return checkTypedRequestParams(params, func(p ReadSharedContextParams) error {
+			if err := checkTurnOverrides(p.SystemPrompt, p.SubagentModel); err != nil {
+				return err
+			}
 			if p.Target != nil {
 				if err := checkFrameStrings(p.Target.Driver, p.Target.Model, p.Target.Action); err != nil {
 					return err
@@ -425,12 +460,27 @@ func checkRequestParams(method string, params any) error {
 		return checkTypedRequestParams(params, func(p RenameRootParams) error {
 			return checkFrameStrings(p.Workspace, p.TreeID, p.Title)
 		})
+	case SetRootArchived:
+		return checkTypedRequestParams(params, func(p SetRootArchivedParams) error {
+			return checkFrameStrings(p.Workspace, p.TreeID)
+		})
+	case SetRootPinned:
+		return checkTypedRequestParams(params, func(p SetRootPinnedParams) error {
+			return checkFrameStrings(p.Workspace, p.TreeID)
+		})
+	case ResolveRootRun:
+		return checkTypedRequestParams(params, func(p ResolveRootRunParams) error {
+			return checkFrameStrings(p.Workspace, p.TreeID, p.State)
+		})
 	case DeleteRoot:
 		return checkTypedRequestParams(params, func(p DeleteRootParams) error {
 			return checkFrameStrings(p.Workspace, p.TreeID)
 		})
 	case PrepareHandoff:
 		return checkTypedRequestParams(params, func(p PrepareHandoffParams) error {
+			if err := checkTurnOverrides(p.SystemPrompt, p.SubagentModel); err != nil {
+				return err
+			}
 			for _, value := range []*string{p.Provider, p.Mode, p.Effort, p.Body} {
 				if value != nil && !utf8.ValidString(*value) {
 					return errFrameUTF8
@@ -454,6 +504,9 @@ func checkRequestParams(method string, params any) error {
 		})
 	case methodStartTurn:
 		return checkTypedRequestParams(params, func(p StartTurnParams) error {
+			if err := checkTurnOverrides(p.SystemPrompt, p.SubagentModel); err != nil {
+				return err
+			}
 			if err := p.ValidateTimeout(); err != nil {
 				return err
 			}
@@ -770,6 +823,12 @@ func checkResultValue(value any) error {
 		if v != nil {
 			return checkResultValue(*v)
 		}
+	case GetCommandReceiptResult:
+		return v.CommandReceipt.validate()
+	case *GetCommandReceiptResult:
+		if v != nil {
+			return checkResultValue(*v)
+		}
 	case LatestRootResult:
 		return checkFrameStrings(v.RootID)
 	case *LatestRootResult:
@@ -814,6 +873,25 @@ func checkResultValue(value any) error {
 		if v != nil {
 			return checkResultValue(*v)
 		}
+	case CheckpointResult:
+		if v.Checkpoint.Text != nil {
+			return checkFrameStrings(*v.Checkpoint.Text)
+		}
+		return nil
+	case RootWorktreeBranchesResult:
+		p := v.Listing
+		for _, b := range p.Branches {
+			if err := checkFrameStrings(b.Ref, b.OID); err != nil {
+				return err
+			}
+		}
+		return checkFrameStrings(p.ProjectRoot, p.ProjectID, p.ProjectToken, p.HeadRef, p.HeadOID, p.DefaultRef)
+	case RootWorktreeCreateResult:
+		return checkFrameStrings(v.Created.WorktreeID, v.Created.Workspace, v.Created.Branch)
+	case RootWorktreeDiffResult:
+		return (WorkspaceDiffPage{Staged: v.Diff.Entries, Unstaged: []DiffEntry{}, Untracked: []string{}, Preview: v.Diff.Preview}).validate()
+	case RootWorktreeCleanResult:
+		return checkFrameStrings(v.Cleaned.WorktreeID, v.Cleaned.WorktreeState)
 	case WorkspaceDiffResult:
 		return v.WorkspaceDiff.validate()
 	case *WorkspaceDiffResult:
@@ -837,6 +915,18 @@ func checkResultValue(value any) error {
 	case *TurnSteersResult:
 		if v != nil {
 			return v.validate()
+		}
+	case RootTurnsResult:
+		return v.RootTurns.validate()
+	case *RootTurnsResult:
+		if v != nil {
+			return checkResultValue(*v)
+		}
+	case RootTurnItemsResult:
+		return v.RootTurnItems.validate()
+	case *RootTurnItemsResult:
+		if v != nil {
+			return checkResultValue(*v)
 		}
 	case RootHistoryResult:
 		return v.RootHistory.validate()
@@ -991,29 +1081,42 @@ func decodeWireFrame(payload []byte, mode requestParamsMode) (Frame, error) {
 	}
 	frameBytes := len(payload) + frameHeaderSize
 	switch kind {
-	case "hello":
+	case FrameHello:
 		return decodeHello(fields)
-	case "hello_ack":
+	case FrameHelloAck:
 		return decodeHelloAck(fields)
-	case "request":
+	case FrameRequest:
 		return decodeRequest(fields, mode, frameBytes)
-	case "result":
+	case FrameResult:
 		return decodeResult(fields, frameBytes)
-	case "error":
+	case FrameError:
 		return decodeError(fields, frameBytes)
 	case "log_entry", "log_gap":
 		if frameBytes > LogsFrameBytes {
 			return nil, ErrFrameSize
 		}
 		return decodeLogFrame(kind, fields)
-	case "snapshot":
+	case FrameSnapshot:
 		return decodeSnapshot(fields)
-	case "workflow_delta":
+	case FrameWorkflowDelta:
 		if frameBytes > MaxPayloadBytes {
 			return nil, ErrFrameSize
 		}
 		return decodeWorkflowDelta(fields)
-	case "event":
+	case FrameEventsBatch:
+		return decodeEventsBatch(fields, frameBytes)
+	case FrameSubscribeApplied:
+		var ack SubscribeApplied
+		err := fields.decode(map[string]any{"subscription_id": &ack.SubscriptionID, "seq": (*wireSequence)(&ack.Seq)}, nil)
+		if err != nil || !validRequestID(ack.SubscriptionID) || ack.Seq <= 0 {
+			// Invalid one-way acknowledgements cannot affect another stream.
+			if mode == deferGatedParams {
+				return SubscribeApplied{}, nil
+			}
+			return nil, errors.New("localipc: invalid subscribe_applied")
+		}
+		return ack, nil
+	case FrameEvent:
 		frame, err := decodeEvent(fields)
 		if event, ok := frame.(Event); ok && event.Event.Candidate != nil && frameBytes+maxRequestID-len(event.SubscriptionID) > MaxPayloadBytes {
 			return nil, ErrFrameSize

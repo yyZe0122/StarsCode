@@ -22,28 +22,28 @@ func (h *workflowControlReceiptHost) WorkflowResolveRun(localipc.WorkflowResolve
 }
 
 func TestWorkflowControlClientRecoversSameGenerationOnly(t *testing.T) {
-	caps := []string{localipc.WorkflowsControl}
+	caps := []string{localipc.GroupWorkflows}
 	for _, tc := range []struct{ method, generation, code string }{
 		{localipc.WorkflowDecide, instance, ""}, {localipc.WorkflowResolveRun, instance, ""},
 		{localipc.WorkflowDecide, nextInstance, "instance_changed"}, {localipc.WorkflowResolveRun, "", "run_unresolved"},
 	} {
 		ctx := testContext(t)
 		host := &workflowControlReceiptHost{}
-		server, err := localipc.NewServer(instance, caps, host)
+		server, err := localipc.NewServer(instance, localipc.ModePersistent, caps, host, ipcTestStore(t))
 		if err != nil {
 			t.Fatal(err)
 		}
 		capture := &capturedWrites{}
 		args := localipc.WorkflowDecisionArgs{MaxTotalAttempts: new(4), MaxRetries: map[string]int{"p": 1},
 			MaxReworks: map[string]int{"e": 1}, NodeID: "star", Model: "provider/model", Input: "private"}
-		h := coreclient.Handshake{MaxMinor: 7, OptionalCapabilities: caps}
+		h := coreclient.Handshake{OptionalCapabilities: caps}
 		c, err := coreclient.Open(ctx, receiptPipe(t, ctx, server, capture, true), h, func(ctx context.Context) (net.Conn, error) {
 			*args.MaxTotalAttempts, args.MaxRetries["p"], args.MaxReworks["e"] = 5, 2, 2
 			if tc.generation == "" {
 				return nil, errors.New("private dial error")
 			}
 			if tc.generation != instance {
-				replacement, err := localipc.NewServer(tc.generation, caps, host)
+				replacement, err := localipc.NewServer(tc.generation, localipc.ModePersistent, caps, host, ipcTestStore(t))
 				if err != nil {
 					return nil, err
 				}

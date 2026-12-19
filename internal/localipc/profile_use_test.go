@@ -37,41 +37,32 @@ func preflightResult() ProfilePreflightResult {
 	return ProfilePreflightResult{
 		Ref: preflightParams().Ref, Basis: "running", State: "allowed", Reason: "supported", PermissionCeiling: driver.Task,
 		Selection: &HandoffSelection{Driver: "native", Provider: "local", Model: "local/vendor/model", Role: "explore",
+			PermissionTier: "plan", PermissionRules: testPermissionRules,
 			RequestedMode: "agent", Mode: "plan", Permission: uint8(driver.Task)},
 	}
 }
 
 func TestProfileUseGatesBeforeParametersAndReceipts(t *testing.T) {
-	if _, err := NewServer(testInstance, []string{AgentProfilesUse}, &profileTestHost{}); err == nil {
+	if _, err := NewServer(testInstance, ModePersistent, []string{GroupProfiles}, struct{ Host }{}, ipcTestStore(t)); err == nil {
 		t.Fatal("advertised use with CRUD only")
 	}
-	cli := []string{"tree", TurnSelection, TurnRules, HumanInteractions, LatestRoot}
-	tui := []string{"tree", RootView, LatestRoot, ListRoots, TurnSelection, HumanInteractions, TurnHandoff, RootHistory}
-	both := []string{TurnSelection, AgentProfilesUse}
-	all := slices.Concat(cli, tui, []string{AgentProfilesUse, AgentProfilesRead, AgentProfilesManage, TurnDeadline, DiagnosticsLogs})
+	other := []string{GroupCore}
+	all := []string{GroupCore, GroupProfiles, GroupDiagnostics}
 	p := preflightParams()
 	for _, tc := range []struct {
 		name                string
-		minor               uint32
 		server, offer, want []string
-		extra               string
 	}{
-		{"CLI", 6, all, cli, cli, ""},
-		{"TUI", 7, all, tui, tui, ""},
-		{"minor", 6, all, both, []string{TurnSelection}, ""},
-		{"old Core", 7, tui, both, []string{TurnSelection}, ""},
-		{"CRUD only", 7, all, []string{AgentProfilesRead, AgentProfilesManage, TurnSelection}, []string{AgentProfilesRead, AgentProfilesManage, TurnSelection}, ""},
-		{"logs only", 7, all, []string{DiagnosticsLogs}, []string{DiagnosticsLogs}, ""},
-		{"no selection", 7, all, []string{AgentProfilesUse}, []string{AgentProfilesUse}, ""},
-		{"no handoff", 7, all, both, both, `,"handoff":null`},
-		{"no deadline", 7, all, both, both, `,"timeout_ms":false`},
+		{"client lacks group", all, other, other},
+		{"server lacks group", other, all[:2], other},
+		{"diagnostics only", all, []string{GroupDiagnostics}, []string{GroupDiagnostics}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := &profileUseTestHost{}
 			s := testServer(t, h, tc.server...)
 			peer, _ := startPeer(t, s, nil)
 			wire := &byteCountingConn{Conn: peer}
-			c, err := NewClient(wire, Hello{Major: 1, Minor: tc.minor, Capabilities: tc.offer})
+			c, err := NewClient(wire, Hello{Major: ProtocolMajor, Minor: ProtocolMinor, Capabilities: tc.offer})
 			if err != nil || !slices.Equal(c.Negotiated().Capabilities, sortedCapabilities(tc.want)) {
 				t.Fatalf("negotiation: %v", err)
 			}
@@ -90,19 +81,13 @@ func TestProfileUseGatesBeforeParametersAndReceipts(t *testing.T) {
 					mustError(t, readPeer(t, peer), "a", "unsupported_command")
 				}
 			}
-			if !slices.Contains(tc.want, AgentProfilesUse) {
+			if !slices.Contains(tc.want, GroupProfiles) {
 				reject(ProfilePreflight, &p, "", "null", "[]", `{"ref":1,"ref":2}`)
 			}
 			turn := StartTurnParams{Workspace: p.Workspace, Input: "task", ProfileRef: &p.Ref}
-			if tc.name == "no deadline" {
-				turn.TimeoutMS = new(1)
-			}
-			if tc.name == "no handoff" {
-				turn.Handoff = &HandoffConfirmation{Confirmed: true, BaseSeq: 1}
-			}
-			reject(methodStartTurn, &turn, `{"profile_ref":null`+tc.extra+`}`,
-				`{"x":1,"x":2,"profile_ref":{},"\u0070rofile_ref":0`+tc.extra+`}`,
-				`{"input":false,"\u0070rofile_ref":{"role":true}`+tc.extra+`}`)
+			reject(methodStartTurn, &turn, `{"profile_ref":null}`,
+				`{"x":1,"x":2,"profile_ref":{},"\u0070rofile_ref":0}`,
+				`{"input":false,"\u0070rofile_ref":{"role":true}}`)
 			mustPing(t, c)
 			if h.calls.Load() != 0 || len(s.writes) != 0 {
 				t.Fatal("rejection reached host or claimed a write ID")
@@ -113,8 +98,8 @@ func TestProfileUseGatesBeforeParametersAndReceipts(t *testing.T) {
 
 func TestProfileStartCannotFallBackToAnOrdinaryTurn(t *testing.T) {
 	h := &fakeHost{}
-	s := testServer(t, h, TurnSelection)
-	c, peer := inspectionClient(t, s, TurnSelection, AgentProfilesUse)
+	s := testServer(t, h, GroupCore)
+	c, peer := inspectionClient(t, s, GroupCore, GroupProfiles)
 	p := StartTurnParams{Workspace: "w", Input: "task", ProfileRef: new(preflightParams().Ref)}
 	writePeer(t, peer, mustEncode(t, Request{testInstance, "same", methodStartTurn, p}))
 	mustError(t, readPeer(t, peer), "same", "unsupported_command")
@@ -181,7 +166,7 @@ func TestProfileUseStrictReferencesAndParentIdentity(t *testing.T) {
 		bad[methodStartTurn] = append(bad[methodStartTurn], `{"workspace":"w","input":"i","profile_ref":`+r+`}`)
 	}
 	h := &profileUseTestHost{}
-	caps := []string{AgentProfilesUse, TurnSelection, TurnDeadline, TurnHandoff}
+	caps := []string{GroupCore, GroupProfiles}
 	s := testServer(t, h, caps...)
 	for method, cases := range bad {
 		for _, raw := range cases {
@@ -214,14 +199,14 @@ func TestProfilePreflightReadOnlyAndBoundToReference(t *testing.T) {
 	h := &profileUseTestHost{}
 	h.preflight = func(_ context.Context, got ProfilePreflightParams) (ProfilePreflightResult, error) {
 		want := p
-		want.NoProfileCandidates, want.NoAntigravity = true, true
+
 		if !reflect.DeepEqual(got, want) {
 			t.Error("preflight changed the parent admission")
 		}
 		return cases[h.calls.Load()-1], nil
 	}
-	s := testServer(t, h, AgentProfilesUse)
-	c, _ := inspectionClient(t, s, AgentProfilesUse)
+	s := testServer(t, h, GroupProfiles)
+	c, _ := inspectionClient(t, s, GroupProfiles)
 	for i, want := range cases {
 		if i == 1 {
 			p.Parent = nil
@@ -253,8 +238,8 @@ func TestProfilePreflightEndsWithItsConnection(t *testing.T) {
 		stopped <- ctx.Err()
 		return ProfilePreflightResult{}, ctx.Err()
 	}}
-	s := testServer(t, h, AgentProfilesUse)
-	c, _ := inspectionClient(t, s, AgentProfilesUse)
+	s := testServer(t, h, GroupProfiles)
+	c, _ := inspectionClient(t, s, GroupProfiles)
 	sendClient(t, c, "query", ProfilePreflight, preflightParams())
 	awaitValue(t, entered)
 	mustPing(t, c)
@@ -298,17 +283,21 @@ func TestProfilePreflightStrictResultsAndFrameBudget(t *testing.T) {
 	for _, frame := range []Frame{Result{id, v}, Request{testInstance, id, ProfilePreflight, preflightParams()},
 		Request{testInstance, id, methodStartTurn, StartTurnParams{Workspace: "w", Input: "i", ProfileRef: &v.Ref}}} {
 		b := mustEncode(t, frame)
-		atLimit := append(b[frameHeaderSize:], bytes.Repeat([]byte(" "), MaxPayloadBytes-len(b))...)
+		limit := MaxPayloadBytes
+		if req, ok := frame.(Request); ok && req.Method == methodStartTurn {
+			limit += frameHeaderSize + len(req.Params.(StartTurnParams).Input)
+		}
+		atLimit := append(b[frameHeaderSize:], bytes.Repeat([]byte(" "), limit-len(b))...)
 		if _, err := decodeFrame(atLimit); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := decodeFrame(append(atLimit, ' ')); !errors.Is(err, ErrFrameSize) {
-			t.Fatalf("accepted frame over limit: %v", err)
+			t.Fatalf("accepted %T frame over limit: %v", frame, err)
 		}
 	}
 	v.Selection.Model = "local/" + strings.Repeat("&", MaxPayloadBytes/6)
 	h := &profileUseTestHost{preflight: func(context.Context, ProfilePreflightParams) (ProfilePreflightResult, error) { return v, nil }}
-	c, _ := inspectionClient(t, testServer(t, h, AgentProfilesUse), AgentProfilesUse)
+	c, _ := inspectionClient(t, testServer(t, h, GroupProfiles), GroupProfiles)
 	sendClient(t, c, id, ProfilePreflight, preflightParams())
 	mustError(t, mustClientRead(t, c), id, "receipt_too_large")
 }
@@ -320,16 +309,19 @@ func TestProfileStartSignsWholeReferenceAndComposesOptions(t *testing.T) {
 		if p.ProfileRef == nil || *p.ProfileRef != ref {
 			t.Error("profile ref omitted or changed")
 		}
-		if p.Input == "combined" && (p.TimeoutMS == nil || *p.TimeoutMS != 42 || p.Handoff == nil || !p.Handoff.Confirmed) {
+		if p.Input == "combined" && (p.TimeoutMS == nil || *p.TimeoutMS != 42 || p.Handoff == nil || !p.Handoff.Confirmed ||
+			p.Model == nil || *p.Model != "test/chat" || p.Effort == nil || *p.Effort != "high" ||
+			p.SystemPrompt == nil || *p.SystemPrompt != "temporary rules" || p.SubagentModel == nil || *p.SubagentModel != "test/child" ||
+			p.SkipHistoryMedia == nil || !*p.SkipHistoryMedia) {
 			t.Error("profile dropped other turn options")
 		}
 		return StartTurnResult{TreeID: testTree, RunID: otherTree}, nil
 	}
-	caps := []string{TurnSelection, AgentProfilesUse, TurnDeadline, TurnHandoff}
+	caps := []string{GroupCore, GroupProfiles}
 	s := testServer(t, h, caps...)
 	p := StartTurnParams{Workspace: "/private", Input: "task", ProfileRef: &ref}
 	for range 2 {
-		c, _ := inspectionClient(t, s, TurnSelection, AgentProfilesUse)
+		c, _ := inspectionClient(t, s, GroupCore, GroupProfiles)
 		sendClient(t, c, "same", methodStartTurn, p)
 		if got := mustClientRead(t, c); got != (Result{"same", StartTurnResult{testTree, otherTree}}) {
 			t.Fatalf("wrong receipt: %v", got)
@@ -347,8 +339,10 @@ func TestProfileStartSignsWholeReferenceAndComposesOptions(t *testing.T) {
 		mustError(t, mustClientRead(t, c), "same", "request_id_conflict")
 	}
 	p.Input, p.TimeoutMS, p.Handoff = "combined", new(42), &HandoffConfirmation{Confirmed: true, BaseSeq: 1, Body: "summary"}
+	p.Model, p.Effort = new("test/chat"), new("high")
+	p.SystemPrompt, p.SubagentModel, p.SkipHistoryMedia = new("temporary rules"), new("test/child"), new(true)
 	sendClient(t, c, "extra", methodStartTurn, &p)
-	if _, ok := mustClientRead(t, c).(Result); !ok || h.calls.Load() != 2 || len(s.writes) != 2 {
+	if _, ok := mustClientRead(t, c).(Result); !ok || h.calls.Load() != 2 || len(s.writes) != 0 {
 		t.Fatal("wrong write count or composed gates")
 	}
 }
@@ -367,7 +361,7 @@ func TestProfileUseStripsHostDiagnosticsBeforeRetention(t *testing.T) {
 			return ProfilePreflightResult{}, tc.err
 		}}
 		h.start = func(StartTurnParams) (StartTurnResult, error) { return StartTurnResult{}, tc.err }
-		caps := []string{TurnSelection, AgentProfilesUse, TurnRules}
+		caps := []string{GroupCore, GroupProfiles}
 		s := testServer(t, h, caps...)
 		p := preflightParams()
 		for _, method := range []string{ProfilePreflight, methodStartTurn, methodStartTurn} {
@@ -379,8 +373,8 @@ func TestProfileUseStripsHostDiagnosticsBeforeRetention(t *testing.T) {
 			sendClient(t, c, "same", method, arg)
 			mustHostError(t, readPeer(t, peer), "same", tc.code)
 		}
-		r := s.writes["same"]
-		if h.calls.Load() != 2 || len(s.writes) != 1 || len(r.bytes) > maxReceiptBytes || r.detailedBytes != nil {
+		r := storedWrite(t, s, "same")
+		if h.calls.Load() != 2 || len(s.writes) != 0 || len(r.bytes) > maxReceiptBytes || r.detailedBytes != nil {
 			t.Fatal("unsafe or repeated write")
 		}
 	}

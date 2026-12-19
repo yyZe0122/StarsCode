@@ -12,14 +12,8 @@ import (
 )
 
 const (
-	ProviderProbe          = "provider_probe"
-	ProviderModelsDiscover = "provider_models_discover"
-	PresetModelsDiscover   = "preset_models_discover"
-	ModelMetadataRefresh   = "model_metadata_refresh"
-	OfficialCLICheck       = "official_cli_check"
-	OfficialSetupCheck     = "official_setup_check"
-	OfficialModelsDiscover = "official_models_discover"
-	ACPInspect             = "acp_inspect"
+	DefaultInspectionTimeoutMS = 10_000
+	MaxInspectionTimeoutMS     = 30_000
 )
 
 type providerProbeHost interface {
@@ -50,45 +44,8 @@ type officialModelsDiscoverHost interface {
 	OfficialModelsDiscover(context.Context, OfficialModelsDiscoverParams) (OfficialModelsDiscoverResult, error)
 }
 
-// Zero-valued optional fields are omitted on send. Decoding supplies the
-// effective scope and timeout before dispatching to the host.
-type ProviderProbeParams struct {
-	ProviderID       string `json:"provider_id"`
-	ExpectedRevision string `json:"expected_revision,omitempty"`
-	Scope            string `json:"scope,omitempty"`
-	TimeoutMS        int    `json:"timeout_ms,omitempty"`
-}
-
-type ProviderModelsDiscoverParams struct {
-	ProviderID       string `json:"provider_id"`
-	ExpectedRevision string `json:"expected_revision,omitempty"`
-	TimeoutMS        int    `json:"timeout_ms,omitempty"`
-}
-
-type PresetModelsDiscoverParams struct {
-	PresetID  string `json:"preset_id"`
-	APIKey    string `json:"api_key"`
-	TimeoutMS int    `json:"timeout_ms,omitempty"`
-}
-
 func (PresetModelsDiscoverParams) String() string     { return "PresetModelsDiscoverParams{redacted}" }
 func (p PresetModelsDiscoverParams) GoString() string { return p.String() }
-
-type ModelMetadataRefreshParams struct {
-	TimeoutMS int `json:"timeout_ms,omitempty"`
-}
-
-type OfficialCLICheckParams struct {
-	ProviderID       string `json:"provider_id"`
-	ExpectedRevision string `json:"expected_revision,omitempty"`
-	CheckUpstream    bool   `json:"check_upstream,omitempty"`
-	TimeoutMS        int    `json:"timeout_ms,omitempty"`
-}
-
-type OfficialSetupCheckParams struct {
-	Product   string `json:"product"`
-	TimeoutMS int    `json:"timeout_ms,omitempty"`
-}
 
 func ValidOfficialSetupProduct(product string) bool {
 	return product == providerconfig.CodexDriver || product == providerconfig.AntigravityDriver
@@ -100,11 +57,7 @@ func inspectionMethod(method string) bool {
 }
 
 func allowsInspection(capabilities []string, method string) bool {
-	if method == ACPInspect {
-		return slices.Contains(capabilities, ACPInspect) && allowsLocalCommand(capabilities)
-	}
-	return slices.Contains(capabilities, method) && (method != OfficialModelsDiscover && !managementInspection(method) ||
-		slices.Contains(capabilities, ConfigManage) && slices.Contains(capabilities, OfficialLocalAuth))
+	return Methods[method].Group == GroupInspection && slices.Contains(capabilities, GroupInspection)
 }
 
 var errInspectionParams = errors.New("localipc: invalid inspection parameters")
@@ -129,7 +82,7 @@ func decodeInspectionParams(method string, raw json.RawMessage) (any, error) {
 	}
 	var id, revision, key string
 	var upstream bool
-	scope, timeout := "local", 5000
+	scope, timeout := "local", DefaultInspectionTimeoutMS
 	optional := map[string]any{"timeout_ms": &timeout}
 	if method == OfficialSetupCheck {
 		if fields.take("product", &id) != nil || !ValidOfficialSetupProduct(id) {
@@ -154,7 +107,7 @@ func decodeInspectionParams(method string, raw json.RawMessage) (any, error) {
 	case OfficialCLICheck:
 		optional["check_upstream"] = &upstream
 	}
-	if fields.decode(nil, optional) != nil || timeout < 1 || timeout > 10000 ||
+	if fields.decode(nil, optional) != nil || timeout < 1 || timeout > MaxInspectionTimeoutMS ||
 		scope != "local" && scope != "remote" || fields["expected_revision"] != nil && strings.TrimSpace(revision) == "" {
 		return nil, errInspectionParams
 	}

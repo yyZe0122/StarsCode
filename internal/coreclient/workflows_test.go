@@ -53,14 +53,14 @@ func TestWorkflowClientRecoversOnlyOriginalWrite(t *testing.T) {
 		host := &workflowReceiptHost{want: localipc.WorkflowWriteResult{WorkflowWrite: localipc.WorkflowWriteReceipt{
 			Scope: ref.Scope, WorkflowID: ref.WorkflowID, Revision: ref.Revision, State: w.State,
 		}}}
-		caps := []string{localipc.WorkflowsManage, localipc.WorkflowsUse}
-		server, err := localipc.NewServer(instance, caps, host)
+		caps := []string{localipc.GroupWorkflows}
+		server, err := localipc.NewServer(instance, localipc.ModePersistent, caps, host, ipcTestStore(t))
 		if err != nil {
 			t.Fatal(err)
 		}
 		capture := &capturedWrites{}
 		open := func(redial coreclient.Redial) *coreclient.Client {
-			c, err := coreclient.Open(ctx, receiptPipe(t, ctx, server, capture, true), coreclient.Handshake{MaxMinor: 7, OptionalCapabilities: caps}, redial)
+			c, err := coreclient.Open(ctx, receiptPipe(t, ctx, server, capture, true), coreclient.Handshake{OptionalCapabilities: caps}, redial)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -74,7 +74,7 @@ func TestWorkflowClientRecoversOnlyOriginalWrite(t *testing.T) {
 			retry := server
 			if generation != instance {
 				var err error
-				retry, err = localipc.NewServer(generation, caps, host)
+				retry, err = localipc.NewServer(generation, localipc.ModePersistent, caps, host, ipcTestStore(t))
 				if err != nil {
 					return nil, err
 				}

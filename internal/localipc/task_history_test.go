@@ -36,27 +36,26 @@ func (h *taskHistoryTestHost) HistoryInputRead(ctx context.Context, p HistoryInp
 }
 
 func TestTaskHistoryNegotiationAndOptionGates(t *testing.T) {
-	if s, err := NewServer(testInstance, []string{TaskHistory}, &rootHistoryTestHost{}); s != nil || err == nil {
+	if s, err := NewServer(testInstance, ModePersistent, []string{GroupCore}, struct{ Host }{}, ipcTestStore(t)); s != nil || err == nil {
 		t.Fatal("advertised task_history without its queries")
 	}
-	all := []string{RootHistory, TaskHistory, DiagnosticsLogs, ModelFallbackNotice}
-	root := []string{RootHistory}
+	all := []string{GroupCore, GroupDiagnostics}
+	other := []string{GroupProfiles}
 	for _, tc := range []struct {
 		name                string
 		minor               uint32
 		server, offer, want []string
 	}{
-		{"low minor", 6, all, all, nil},
-		{"server only", 7, all, root, root},
-		{"client only", 7, root, all, root},
-		{"logs only", 7, all, []string{DiagnosticsLogs}, []string{DiagnosticsLogs}},
+		{"server only", 0, all, other, nil},
+		{"client only", 0, other, []string{GroupCore}, nil},
+		{"logs only", 0, all, []string{GroupDiagnostics}, []string{GroupDiagnostics}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			host := &taskHistoryTestHost{}
 			s := testServer(t, host, tc.server...)
 			peer, _ := startPeer(t, s, nil)
 			wire := &byteCountingConn{Conn: peer}
-			c, err := NewClient(wire, Hello{Major: 1, Minor: tc.minor, Capabilities: tc.offer})
+			c, err := NewClient(wire, Hello{Major: ProtocolMajor, Minor: ProtocolMinor, Capabilities: tc.offer})
 			if err != nil || !slices.Equal(c.Negotiated().Capabilities, tc.want) {
 				t.Fatalf("negotiation failed: %v", err)
 			}
@@ -95,7 +94,7 @@ func TestHistoryStrictWireRequests(t *testing.T) {
 	const task = base + `,"task_id":"` + otherTree + `"`
 	const read = task + `,"run_id":"` + testInstance + `","admission_seq":"2"`
 	host := &taskHistoryTestHost{}
-	s := testServer(t, host, RootHistory, TaskHistory)
+	s := testServer(t, host, GroupCore)
 	for method, requests := range map[string][]string{
 		TaskHistory: {
 			"", "null", "[]", `{` + base + `}`, `{` + task + `,"admission_seq":"0"}`, `{` + task + `,"admission_seq":"02"}`,
@@ -111,7 +110,7 @@ func TestHistoryStrictWireRequests(t *testing.T) {
 			`{` + base + `,"include_input":true,"include_input":false}`},
 	} {
 		for _, raw := range requests {
-			_, peer := inspectionClient(t, s, TaskHistory, RootHistory)
+			_, peer := inspectionClient(t, s, GroupCore)
 			writePeer(t, peer, framedPayload(logsRequestPayload(otherTree, method, raw)))
 			mustError(t, readPeer(t, peer), "a", "instance_changed")
 			data := logsRequestPayload(testInstance, method, raw)
@@ -167,27 +166,32 @@ func TestModelFallbackHistoryWire(t *testing.T) {
 			}
 		}
 	}
-	// Even a misbehaving host cannot send new rows to a client that did
-	// not negotiate the extension. Local struct fields are never wire options.
+	// Local projection flags come from the negotiated group.
 	host := &taskHistoryTestHost{
 		root: func(p RootHistoryParams) (RootHistoryResult, error) {
-			if p.ModelFallbackNotice {
-				t.Error("client set the root history negotiation flag")
+			if !p.ModelFallbackNotice {
+				t.Error("missing root fallback projection")
 			}
 			return root, nil
 		},
 		task: func(_ context.Context, p TaskHistoryParams) (TaskHistoryResult, error) {
-			if p.ModelFallbackNotice {
-				t.Error("client set the task history negotiation flag")
+			if !p.ModelFallbackNotice {
+				t.Error("missing task fallback projection")
 			}
 			return task, nil
 		},
 	}
-	c, _ := inspectionClient(t, testServer(t, host, RootHistory, TaskHistory, ModelFallbackNotice), RootHistory, TaskHistory)
-	sendClient(t, c, "a", RootHistory, RootHistoryParams{Workspace: "/work", TreeID: testTree, HeadSeq: 2, ModelFallbackNotice: true})
-	mustError(t, mustClientRead(t, c), "a", "invalid_result")
-	sendClient(t, c, "b", TaskHistory, TaskHistoryParams{Workspace: "/work", TreeID: testTree, TaskID: otherTree, HeadSeq: 2, ModelFallbackNotice: true})
-	mustError(t, mustClientRead(t, c), "b", "invalid_result")
+	s := testServer(t, host, GroupCore)
+	seedAt(t, s, 2)
+	c, _ := inspectionClient(t, s, GroupCore)
+	sendClient(t, c, "a", RootHistory, RootHistoryParams{Workspace: "/work", TreeID: testTree, HeadSeq: 2})
+	if got := mustClientRead(t, c); !reflect.DeepEqual(got, Result{"a", root}) {
+		t.Fatal(got)
+	}
+	sendClient(t, c, "b", TaskHistory, TaskHistoryParams{Workspace: "/work", TreeID: testTree, TaskID: otherTree, HeadSeq: 2})
+	if got := mustClientRead(t, c); !reflect.DeepEqual(got, Result{"b", task}) {
+		t.Fatal(got)
+	}
 }
 
 func TestRootHistoryInputOnlyOnExplicitOptIn(t *testing.T) {
@@ -208,8 +212,9 @@ func TestRootHistoryInputOnlyOnExplicitOptIn(t *testing.T) {
 		}
 		return historyRootResult(nil), nil
 	}}
-	s := testServer(t, host, RootHistory, TaskHistory)
-	c, _ := inspectionClient(t, s, RootHistory, TaskHistory)
+	s := testServer(t, host, GroupCore)
+	seedAt(t, s, 1)
+	c, _ := inspectionClient(t, s, GroupCore)
 	for _, value := range []*HistoryInput{nil, input, nil} {
 		p.IncludeInput = value != nil
 		if err := c.RootHistory("a", p); err != nil {
@@ -219,7 +224,7 @@ func TestRootHistoryInputOnlyOnExplicitOptIn(t *testing.T) {
 			t.Fatal("input was lost or disclosed to a default request")
 		}
 	}
-	_, peer := inspectionClient(t, s, RootHistory)
+	_, peer := inspectionClient(t, s, GroupCore)
 	writePeer(t, peer, framedPayload(logsRequestPayload(testInstance, RootHistory,
 		`{"include_input":false,"workspace":"/work","tree_id":"`+testTree+`","head_seq":"1"}`)))
 	if !reflect.DeepEqual(readPeer(t, peer), Result{"a", historyRootResult(nil)}) {
@@ -414,8 +419,9 @@ func TestHistoryReadsCheckHostAndDiscardPrivateErrors(t *testing.T) {
 			return historyRootResult(&HistoryInput{Kind: "user", State: "withheld"}), nil
 		},
 	}
-	s := testServer(t, host, TaskHistory, RootHistory, TurnRules)
-	c, peer := inspectionClient(t, s, TaskHistory, RootHistory, TurnRules)
+	s := testServer(t, host, GroupCore)
+	seedAt(t, s, 2)
+	c, peer := inspectionClient(t, s, GroupCore)
 	for i := range 2 {
 		if err := c.TaskHistory("a", tp); err != nil {
 			t.Fatal(err)
@@ -466,8 +472,8 @@ func TestHistoryReadsCancelWithConnection(t *testing.T) {
 			return HistoryInputReadResult{}, block(ctx)
 		},
 	}
-	s := testServer(t, host, TaskHistory)
-	c, _ := inspectionClient(t, s, TaskHistory)
+	s := testServer(t, host, GroupCore)
+	c, _ := inspectionClient(t, s, GroupCore)
 	sendClient(t, c, "task", TaskHistory, TaskHistoryParams{Workspace: "/work", TreeID: testTree, TaskID: otherTree, HeadSeq: 5})
 	sendClient(t, c, "input", HistoryInputRead, HistoryInputReadParams{
 		Workspace: "/work", TreeID: testTree, TaskID: otherTree, RunID: testInstance, AdmissionSeq: 2, HeadSeq: 5})

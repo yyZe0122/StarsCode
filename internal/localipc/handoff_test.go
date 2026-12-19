@@ -12,8 +12,10 @@ type handoffTestHost struct{ fakeHost }
 func (h *handoffTestHost) PrepareHandoff(p PrepareHandoffParams) (PrepareHandoffResult, error) {
 	h.calls.Add(1)
 	return PrepareHandoffResult{
-		HandoffMetadata: HandoffMetadata{BaseSeq: 1, Bytes: len(*p.Body), SHA256: fmt.Sprintf("%x", sha256.Sum256([]byte(*p.Body)))},
-		Body:            *p.Body,
+		HandoffMetadata: HandoffMetadata{BaseSeq: 1, Bytes: len(*p.Body), SHA256: fmt.Sprintf("%x", sha256.Sum256([]byte(*p.Body))),
+			Source: HandoffBinding{Selection: HandoffSelection{RequestedMode: "agent", Mode: "agent", PermissionTier: "work", PermissionRules: testPermissionRules}},
+			Target: HandoffSelection{RequestedMode: "agent", Mode: "agent", PermissionTier: "work", PermissionRules: testPermissionRules}},
+		Body: *p.Body,
 	}, nil
 }
 
@@ -36,10 +38,11 @@ func (h *handoffMediaHost) PrepareHandoff(p PrepareHandoffParams) (PrepareHandof
 
 func TestHandoffPreviewUsesNegotiatedMediaGrants(t *testing.T) {
 	host := &handoffMediaHost{preview: make(chan PrepareHandoffParams, 1)}
-	s := testServer(t, host, TurnSelection, TurnHandoff, MediaAttachments, MediaVideoInput, MediaOutput)
-	for _, grants := range [][]string{nil, {MediaOutput}, {MediaAttachments, MediaVideoInput}, {MediaOutput, MediaAttachments, MediaVideoInput}} {
-		c, _ := inspectionClient(t, s, append([]string{TurnSelection, TurnHandoff}, grants...)...)
-		video, drawing := c.Negotiated().SupportsVideoInput(), c.Negotiated().SupportsMediaOutput()
+	s := testServer(t, host, GroupCore, GroupMedia)
+	seedAt(t, s, 1)
+	for _, grants := range [][]string{nil, {GroupMedia}} {
+		c, _ := inspectionClient(t, s, append([]string{GroupCore}, grants...)...)
+		video, drawing := c.Negotiated().Supports(GroupMedia), c.Negotiated().Supports(GroupMedia)
 		sendClient(t, c, "prepare", PrepareHandoff, PrepareHandoffParams{
 			Workspace: "work", TreeID: testTree, Driver: "codex", Model: "desk/model", Body: new("text"),
 			VideoInput: !video, MediaOutput: !drawing,
@@ -56,26 +59,21 @@ func TestHandoffPreviewUsesNegotiatedMediaGrants(t *testing.T) {
 
 func TestHandoffNegotiationGatesCommandsBeforeFramesAndReceipts(t *testing.T) {
 	host := &handoffTestHost{}
-	s := testServer(t, host, TurnSelection, TurnHandoff)
+	s := testServer(t, host, GroupCore)
+	seedAt(t, s, 1)
 	body := "<>&\x01中文版\u2028"
 	p := StartTurnParams{Workspace: "work", Input: "query", SessionID: new(testTree), Driver: new("codex"), Model: new("work/model"),
 		Handoff: &HandoffConfirmation{Confirmed: true, BaseSeq: 1, Body: body, ConfirmationSHA256: strings.Repeat("b", 64)}}
 	prep := PrepareHandoffParams{Workspace: p.Workspace, TreeID: testTree, Driver: *p.Driver, Model: *p.Model, Body: &body}
 	query := RunParams{TreeID: testTree, RunID: testInstance}
 	for _, tc := range []struct {
-		name  string
-		minor uint32
-		caps  []string
-		get   bool
-	}{
-		{"1.4 offered both", 4, []string{TurnSelection, TurnHandoff}, false},
-		{"1.5 lacking handoff", 5, []string{TurnSelection}, false},
-		{"1.5 lacking selection", 5, []string{TurnHandoff}, true},
-	} {
+		name string
+		caps []string
+	}{{"no core", nil}, {"unrelated", []string{GroupProfiles}}} {
 		t.Run(tc.name, func(t *testing.T) {
 			peer, _ := startPeer(t, s, nil)
 			wire := &byteCountingConn{Conn: peer}
-			client, err := NewClient(wire, Hello{Major: 1, Minor: tc.minor, Capabilities: tc.caps})
+			client, err := NewClient(wire, Hello{Major: ProtocolMajor, Minor: ProtocolMinor, Capabilities: tc.caps})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -84,9 +82,6 @@ func TestHandoffNegotiationGatesCommandsBeforeFramesAndReceipts(t *testing.T) {
 				name string
 				arg  any
 			}{{PrepareHandoff, prep}, {GetTurnHandoff, query}, {methodStartTurn, p}} {
-				if cmd.name == GetTurnHandoff && tc.get {
-					continue
-				}
 				id := "same-" + cmd.name
 				if err := client.Send(id, cmd.name, cmd.arg); err != (Error{RequestID: id, Code: "unsupported_command"}) || wire.written != baseline {
 					t.Fatalf("%s gated after writing %d bytes or gave %v", cmd.name, wire.written-baseline, err)
@@ -94,9 +89,6 @@ func TestHandoffNegotiationGatesCommandsBeforeFramesAndReceipts(t *testing.T) {
 				frame := Request{InstanceID: testInstance, RequestID: id, Method: cmd.name, Params: cmd.arg}
 				writePeer(t, peer, mustEncode(t, frame))
 				mustError(t, readPeer(t, peer), id, "unsupported_command")
-				if tc.get {
-					continue // The useful type check here is the missing selection capability.
-				}
 				rawParams := "{}"
 				if cmd.name == methodStartTurn {
 					rawParams = `{"handoff":null}`
@@ -111,7 +103,7 @@ func TestHandoffNegotiationGatesCommandsBeforeFramesAndReceipts(t *testing.T) {
 		t.Fatal("unsupported commands reached the host or registered receipts")
 	}
 	peer, _ := startPeer(t, s, nil)
-	client, err := NewClient(peer, Hello{Major: 1, Minor: 5, Capabilities: []string{TurnSelection, TurnHandoff}})
+	client, err := NewClient(peer, Hello{Major: ProtocolMajor, Minor: ProtocolMinor, Capabilities: []string{GroupCore}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -124,7 +116,7 @@ func TestHandoffNegotiationGatesCommandsBeforeFramesAndReceipts(t *testing.T) {
 		t.Fatalf("ordinary run = %+v", got)
 	}
 	sendClient(t, client, "same-start_turn", methodStartTurn, p)
-	if _, ok := mustClientRead(t, client).(Result); !ok || host.calls.Load() != 3 || len(s.writes) != 1 {
+	if _, ok := mustClientRead(t, client).(Result); !ok || host.calls.Load() != 3 || len(s.writes) != 0 {
 		t.Fatal("negotiated queries or accepted write reached the wrong host or receipt path")
 	}
 }

@@ -41,29 +41,26 @@ func sendConfigRaw(t *testing.T, peer net.Conn, id, method, raw string) {
 }
 
 func TestConfigCapabilitiesBeforeDecoding(t *testing.T) {
-	both := []string{"tree", ConfigManage, ConfigCatalog}
+	other := []string{GroupCore}
+	all := []string{GroupCore, GroupProfiles, GroupDiagnostics}
 	for _, tc := range []struct {
 		name                string
-		minor               uint32
 		server, offer, want []string
 	}{
-		{"CLI", 6, both, both, []string{"tree"}},
-		{"TUI", 7, both, []string{"tree"}, []string{"tree"}},
-		{"older Core", 7, []string{"tree"}, both, []string{"tree"}},
-		{"catalog only", 7, []string{"tree", ConfigCatalog}, both, []string{ConfigCatalog, "tree"}},
-		{"manage only", 7, both, []string{"tree", ConfigManage}, []string{ConfigManage, "tree"}},
+		{"client lacks group", all, other, other},
+		{"server lacks group", other, all[:2], other},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			host := &configTestHost{}
 			s := testServer(t, host, tc.server...)
 			peer, _ := startPeer(t, s, nil)
 			wire := &byteCountingConn{Conn: peer}
-			client, err := NewClient(wire, Hello{Major: 1, Minor: tc.minor, Capabilities: tc.offer})
+			client, err := NewClient(wire, Hello{Major: ProtocolMajor, Minor: ProtocolMinor, Capabilities: tc.offer})
 			if err != nil || !slices.Equal(client.Negotiated().Capabilities, tc.want) {
 				t.Fatalf("negotiation: %v", err)
 			}
 			for _, method := range []string{ConfigGet, ConfigCatalog, ConfigApply, ConfigInit, CredentialSet, CredentialDelete} {
-				if slices.Contains(tc.want, configCapability(method)) {
+				if slices.Contains(tc.want, Methods[method].Group) {
 					continue
 				}
 				n := wire.written
@@ -95,12 +92,12 @@ func TestTurnEffortCatalogRejectsMalformedChoices(t *testing.T) {
 	}
 }
 
-func TestSupportedEffortsRequireConfigManageAndTurnEffort(t *testing.T) {
+func TestSupportedEffortsRequireProfiles(t *testing.T) {
 	host := &configTestHost{}
-	s := testServer(t, host, ConfigManage, TurnEffort)
-	for _, grant := range []string{ConfigManage, TurnEffort} {
+	s := testServer(t, host, GroupCore, GroupProfiles)
+	for _, grant := range []string{GroupCore} {
 		peer, _ := startPeer(t, s, nil)
-		client, err := NewClient(peer, Hello{Major: 1, Minor: 7, Capabilities: []string{grant}})
+		client, err := NewClient(peer, Hello{Major: ProtocolMajor, Minor: ProtocolMinor, Capabilities: []string{grant}})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -123,10 +120,10 @@ func TestSupportedEffortsRequireConfigManageAndTurnEffort(t *testing.T) {
 
 func TestConfigStrictShapesAndPrivateReceipts(t *testing.T) {
 	h := &configTestHost{}
-	s := testServer(t, h, ConfigCatalog, ConfigManage)
+	s := testServer(t, h, GroupProfiles)
 	open := func() (*Client, net.Conn) {
 		peer, _ := startPeer(t, s, nil)
-		client, err := NewClient(peer, Hello{Major: 1, Minor: 7, Capabilities: []string{ConfigManage, ConfigCatalog}})
+		client, err := NewClient(peer, Hello{Major: ProtocolMajor, Minor: ProtocolMinor, Capabilities: []string{GroupProfiles}})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -136,6 +133,10 @@ func TestConfigStrictShapesAndPrivateReceipts(t *testing.T) {
 		{ConfigGet, `{"model_key":"x"}`}, {ConfigGet, `{"Provider_ID":"x"}`},
 		{ConfigCatalog, `{"view":"full"}`}, {ConfigCatalog, `{"view":"saved","view":"running"}`},
 		{ConfigApply, `{"expected_revision":"r","ops":[{"op":"drop_all"}]}`},
+		{ConfigApply, `{"expected_revision":"r","ops":[{"op":"set_permissions","fields":{"deny":null}}]}`},
+		{ConfigApply, `{"expected_revision":"r","ops":[{"op":"set_permissions","fields":{"ask":[1]}}]}`},
+		{ConfigApply, `{"expected_revision":"r","ops":[{"op":"set_permissions","fields":{"Allow":[]}}]}`},
+		{ConfigApply, `{"expected_revision":"r","ops":[{"op":"set_permissions","fields":{},"role":"general"}]}`},
 		{ConfigApply, `{"expected_revision":"r","ops":[{"op":"put_model","provider_id":"p","model_key":"m","fields":{"id":"x","id":"y"}}]}`},
 		{ConfigInit, `{"expected_revision":"r","provider":{"id":"p","fields":{},"extra":1},"main":"p/m"}`},
 		{CredentialSet, `{"expected_revision":"r","target":{"field":"apiKey","provider_id":"p"},"key":"X","value":"\ud800"}`},
@@ -163,7 +164,7 @@ func TestConfigStrictShapesAndPrivateReceipts(t *testing.T) {
 	p.Value = "other"
 	sendClient(t, client, id, CredentialSet, p)
 	mustError(t, mustClientRead(t, client), id, "request_id_conflict")
-	r := s.writes[id]
+	r := storedWrite(t, s, id)
 	if h.calls.Load() != 1 || len(r.bytes) > 1024 || bytes.Contains(r.bytes, []byte("secret-sentinel")) || r.detailedBytes != nil {
 		t.Fatal("duplicate execution or unsafe receipt")
 	}

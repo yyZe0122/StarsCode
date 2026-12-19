@@ -5,23 +5,8 @@ import (
 	"errors"
 )
 
-const (
-	TaskCancel = "task_cancel"
-	CancelTask = "cancel_task"
-)
-
 type taskCancelHost interface {
 	CancelTask(CancelTaskParams) error
-}
-
-// CancelTaskParams identifies one admission. Only the host can decide whether
-// it belongs to an open, non-root invocation in this workspace.
-type CancelTaskParams struct {
-	Workspace    string `json:"workspace"`
-	TreeID       string `json:"tree_id"`
-	RunID        string `json:"run_id"`
-	TaskID       string `json:"task_id"`
-	AdmissionSeq int64  `json:"admission_seq,string"`
 }
 
 func decodeCancelTaskParams(raw json.RawMessage) (CancelTaskParams, error) {
@@ -48,7 +33,7 @@ func cancelTaskError(err error) error {
 	var code CommandError
 	if errors.As(err, &code) {
 		switch code {
-		case "not_found", errInvalidWorkspace, "core_closing", "storage_error":
+		case "session_archived", "not_found", errInvalidWorkspace, "core_closing", "storage_error":
 			return code
 		}
 	}

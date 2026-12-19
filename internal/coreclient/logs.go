@@ -37,7 +37,7 @@ func (c *Client) OpenLogs(ctx context.Context, dial Redial) (*Logs, error) {
 	transport := &ownedConn{Conn: conn, reader: conn, closeOnce: sync.OnceValue(conn.Close)}
 	stop := context.AfterFunc(ctx, func() { _ = transport.Close() })
 	wire, err := localipc.NewClient(transport, localipc.Hello{
-		Major: localipc.ProtocolMajor, Minor: 7, Capabilities: []string{localipc.DiagnosticsLogs},
+		Major: localipc.ProtocolMajor, Minor: localipc.ProtocolMinor, Capabilities: []string{localipc.GroupDiagnostics},
 	})
 	stop()
 	if ctx.Err() != nil {
@@ -53,7 +53,7 @@ func (c *Client) OpenLogs(ctx context.Context, dial Redial) (*Logs, error) {
 		return nil, localipc.Error{Code: "instance_changed"}
 	}
 	// NewClient has already checked that the grant is a subset of the offer.
-	if ack.Minor != 7 || len(ack.Capabilities) != 1 {
+	if ack.Minor != localipc.ProtocolMinor || len(ack.Capabilities) != 1 {
 		_ = wire.Close()
 		return nil, localipc.Error{Code: "unsupported_command"}
 	}

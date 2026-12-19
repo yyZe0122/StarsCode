@@ -54,7 +54,7 @@ func TestPromptLanguageWire(t *testing.T) {
 	}
 	turn := StartTurnParams{Workspace: "/work", Input: "x"}
 	req := Request{testInstance, "a", methodStartTurn, turn}
-	turn.Input += strings.Repeat("x", MaxPayloadBytes+frameHeaderSize-len(mustEncode(t, req)))
+	turn.Workspace += strings.Repeat("x", MaxPayloadBytes+frameHeaderSize+len(turn.Input)-len(mustEncode(t, req)))
 	req.Params = turn
 	mustEncode(t, req)
 	turn.PromptLanguage = promptlang.ZH
@@ -96,7 +96,7 @@ func (h *promptWriteHost) ModelRuleSave(p ModelRuleSaveParams) (ModelRuleSaveRes
 
 func TestPromptLanguageWriteReceipts(t *testing.T) {
 	host := &promptWriteHost{}
-	caps := []string{WorkflowsRun, WorkflowsControl, ModelRules}
+	caps := []string{GroupCore, GroupProfiles, GroupWorkflows}
 	server := testServer(t, host, caps...)
 	first, _ := inspectionClient(t, server, caps...)
 	next, _ := inspectionClient(t, server, caps...)

@@ -9,21 +9,10 @@ import (
 	"unicode"
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
-	"github.com/yyZe0122/starscode/v2/internal/promptlang"
-	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
-)
-
-const (
-	AgentProfilesUse = "agent_profiles_use"
-	ProfilePreflight = "profile_preflight"
 )
 
 type profileUseHost interface {
 	ProfilePreflight(context.Context, ProfilePreflightParams) (ProfilePreflightResult, error)
-}
-
-func (h HelloAck) supportsProfileUse() bool {
-	return h.Minor >= 7 && slices.Contains(h.Capabilities, AgentProfilesUse)
 }
 
 // A session can carry a frozen profile even when the turn names a driver.
@@ -37,24 +26,6 @@ type gatedTurnFields struct {
 	fields       object
 	err          error
 	payloadBytes int
-}
-
-type ProfilePreflightParams struct {
-	PromptLanguage promptlang.Language     `json:"prompt_language,omitempty"`
-	Workspace      string                  `json:"workspace"`
-	Ref            driver.ProfileRef       `json:"ref"`
-	Parent         *ProfilePreflightParent `json:"parent,omitempty"`
-
-	NoProfileCandidates bool `json:"-"`
-	NoAntigravity       bool `json:"-"`
-}
-
-// Only the host can resolve an admission's selection and permissions.
-type ProfilePreflightParent struct {
-	TreeID       string `json:"tree_id"`
-	RunID        string `json:"run_id"`
-	TaskID       string `json:"task_id"`
-	AdmissionSeq int64  `json:"admission_seq,string"`
 }
 
 func decodeProfilePreflightParams(raw json.RawMessage) (ProfilePreflightParams, error) {
@@ -81,18 +52,6 @@ func decodeProfilePreflightParams(raw json.RawMessage) (ProfilePreflightParams, 
 	return p, nil
 }
 
-// Selection is absent if the binding could not be resolved. The ceiling is
-// the profile's declared mask, including zero, before admission narrows it.
-type ProfilePreflightResult struct {
-	Failure           *providerapi.Failure `json:"failure,omitempty"`
-	Ref               driver.ProfileRef    `json:"ref"`
-	Basis             string               `json:"basis"`
-	State             string               `json:"state"`
-	Reason            string               `json:"reason"`
-	PermissionCeiling driver.Permission    `json:"permission_ceiling"`
-	Selection         *HandoffSelection    `json:"selection,omitempty"`
-}
-
 func decodeProfilePreflightResult(o object, frameBytes int) (ProfilePreflightResult, error) {
 	var v ProfilePreflightResult
 	if frameBytes > MaxPayloadBytes {
@@ -108,10 +67,7 @@ func decodeProfilePreflightResult(o object, frameBytes int) (ProfilePreflightRes
 		// Preflight has no backend session. Reject even an empty backend_ref.
 		var s HandoffSelection
 		fields, err := parseObject(selection)
-		if err != nil || !pairedSurrogates(selection) || fields.decode(map[string]any{
-			"driver": &s.Driver, "provider": &s.Provider, "model": &s.Model, "role": &s.Role,
-			"requested_mode": &s.RequestedMode, "effective_mode": &s.Mode, "effective_permission": &s.Permission,
-		}, nil) != nil {
+		if err != nil || fields["backend_ref"] != nil || s.UnmarshalJSON(selection) != nil {
 			return ProfilePreflightResult{}, errProfileResult
 		}
 		v.Selection = &s
@@ -162,7 +118,7 @@ func profileBlockedReason(reason string) bool {
 	switch driver.SelectionError(reason) {
 	case driver.InvalidSelection, driver.UnknownDriver, driver.UnknownProvider, driver.UnknownModel, driver.UnknownRole,
 		driver.ModelUnavailable, driver.BindingMismatch, driver.PermissionEscalation, driver.StrictPlanUnsupported,
-		driver.PermissionUnsupported, driver.ApprovalUnavailable, driver.ResumeUnsupported, driver.ModalityUnsupported,
+		driver.PermissionUnsupported, driver.OfficialPermissionUnavailable, driver.ApprovalUnavailable, driver.ResumeUnsupported, driver.ModalityUnsupported,
 		driver.TaskParentMismatch, driver.TreeDepthLimit, driver.TreeNodeLimit, driver.TaskBudgetExceeded, driver.RulesError,
 		driver.WorktreeRequiresHost, driver.WorktreeNested, driver.WorktreeBindingMismatch, driver.WorktreeUnresolved,
 		"worktree_invalid_root", "worktree_invalid_repository", "worktree_invalid_base", "worktree_checkout_failed",
@@ -191,28 +147,28 @@ func (want profileUseReply) matches(value any) bool {
 }
 
 func startTurnCode(code string) bool {
-	switch driver.SelectionError(code) {
-	case driver.InvalidHandoff, driver.HandoffUnsupported, driver.HandoffContextOverflow, driver.HandoffUnconfirmed,
-		"handoff_resume_unverified", "context_withdrawn", "invalid_shared_context",
-		"media_not_found", "unsupported_command",
-		"invalid_input", "invalid_timeout", "unsupported_session", "workspace_mismatch", "run_busy", "run_unresolved",
-		"engine_error", "deadline_exceeded", "auth_required", "unknown_session",
-		"session_binding_missing", "session_connection_changed", "runtime_directory_error", "official_permission_unavailable",
-		"model_route_failed":
-		return true
+	return slices.Contains(Methods[methodStartTurn].Errors, code)
+}
+
+// Shared admission helpers also serve other methods. Restrict their sanitized
+// codes to this start method before the server retains a receipt for replay.
+func startReceiptError(method string, err error) error {
+	var code CommandError
+	if errors.As(err, &code) && !slices.Contains(Methods[method].Errors, string(code)) {
+		return scopedError(CodeCommandFailed, err)
 	}
-	return profileBlockedReason(code)
+	return err
 }
 
 // A sanitized error from another method cannot settle a protected start_turn.
-func validStartTurnError(e Error) bool {
-	return e == (Error{Failure: e.Failure, RequestID: e.RequestID, Code: e.Code}) &&
-		(startTurnCode(e.Code) || SafeProfileError(e).Code == e.Code)
+func validStartTurnError(e Error, private bool) bool {
+	return startTurnCode(e.Code) && e.Diagnostic == nil &&
+		(!private || e == (Error{Failure: e.Failure, RequestID: e.RequestID, Code: e.Code}))
 }
 
 func profileUseCode(code string) bool {
 	switch code {
-	case "media_quota_exceeded", "invalid_media", "invalid_offset", "export_conflict", "invalid_path", "permission_denied", "interaction_not_pending":
+	case "media_quota_exceeded", "invalid_offset", "export_conflict", "invalid_path", "permission_denied", "interaction_not_pending":
 		return true
 	}
 	return startTurnCode(code)

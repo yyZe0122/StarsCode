@@ -29,7 +29,7 @@ func TestMediaUploadRecoveryAndStatDisconnect(t *testing.T) {
 	} {
 		ctx := testContext(t)
 		host := &mediaReceiptHost{}
-		h := coreclient.Handshake{MaxMinor: 7, Capabilities: []string{localipc.MediaAttachments}}
+		h := coreclient.Handshake{Capabilities: []string{localipc.GroupMedia}}
 		capture := &capturedWrites{}
 		first := newReceiptServerForMedia(t, instance, h.Capabilities, host)
 		p := localipc.MediaUploadParams{Workspace: "/work", MIME: "image/jpeg", Data: []byte("\xff\xd8\xff")}
@@ -71,7 +71,7 @@ func TestMediaUploadRecoveryAndStatDisconnect(t *testing.T) {
 
 func newReceiptServerForMedia(t *testing.T, id string, caps []string, host *mediaReceiptHost) *localipc.Server {
 	t.Helper()
-	s, err := localipc.NewServer(id, caps, host)
+	s, err := localipc.NewServer(id, localipc.ModePersistent, caps, host, ipcTestStore(t))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -13,35 +13,6 @@ const (
 	maxRootReplyBytes = 8 << 10
 )
 
-type RootViewParams struct {
-	Workspace string `json:"workspace"`
-	TreeID    string `json:"tree_id"`
-}
-
-type RootViewResult struct {
-	RootView RootViewSnapshot `json:"root_view"`
-}
-
-type RootViewSnapshot struct {
-	TreeID       string           `json:"tree_id"`
-	RunID        string           `json:"run_id"`
-	StartSeq     int64            `json:"start_seq,string"`
-	HeadSeq      int64            `json:"head_seq,string"`
-	State        string           `json:"state"`
-	Selection    HandoffSelection `json:"selection"`
-	Effort       string           `json:"effort,omitempty"`
-	EffortLocked *bool            `json:"effort_locked,omitempty"`
-	HandoffState string           `json:"handoff_state,omitempty"`
-	TreeState    []TreeNode       `json:"tree_state"`
-	Pending      []Pending        `json:"pending"`
-	RootReply    RootReply        `json:"root_reply"`
-}
-
-type RootReply struct {
-	Text      string `json:"text"`
-	Truncated bool   `json:"truncated"`
-}
-
 type rootViewHost interface {
 	RootView(RootViewParams) (RootViewResult, error)
 }
@@ -75,14 +46,23 @@ func (v *RootViewSnapshot) UnmarshalJSON(raw []byte) error {
 	if !pairedSurrogates(raw) {
 		return errors.New("localipc: invalid Unicode escape in root view")
 	}
+	if err := o.takeTreeKind(&v.TreeKind); err != nil {
+		return err
+	}
 	_, hasHandoff := o["handoff_state"]
 	if err := o.decode(map[string]any{
 		"tree_id": &v.TreeID, "run_id": &v.RunID,
 		"start_seq": (*wireSequence)(&v.StartSeq), "head_seq": (*wireSequence)(&v.HeadSeq),
 		"state": &v.State, "selection": &v.Selection, "tree_state": &v.TreeState,
 		"pending": &v.Pending, "root_reply": &v.RootReply,
-	}, map[string]any{"handoff_state": &v.HandoffState, "effort": &v.Effort, "effort_locked": &v.EffortLocked}); err != nil {
+	}, map[string]any{
+		"handoff_state": &v.HandoffState, "effort": &v.Effort, "effort_locked": &v.EffortLocked,
+		"archived_at": &v.ArchivedAt, "pinned_at": &v.PinnedAt,
+	}); err != nil {
 		return err
+	}
+	if (o["archived_at"] != nil) != (v.ArchivedAt != "") || (o["pinned_at"] != nil) != (v.PinnedAt != "") {
+		return errors.New("localipc: empty root view timestamp")
 	}
 	if o["effort"] != nil && v.Effort == "" {
 		return errors.New("localipc: empty root view effort")
@@ -105,6 +85,9 @@ func (v RootViewSnapshot) validate() error {
 	if !hexIDPattern.MatchString(v.TreeID) || !hexIDPattern.MatchString(v.RunID) ||
 		v.StartSeq < 1 || v.HeadSeq < v.StartSeq {
 		return errors.New("localipc: invalid root view identity or sequence")
+	}
+	if !validSessionTimes(v.ArchivedAt, v.PinnedAt) || v.ArchivedAt != "" && v.State == "running" {
+		return errors.New("localipc: invalid root view session state")
 	}
 	if v.State != "running" && !driver.TaskTerminal(v.State).Valid() {
 		return errors.New("localipc: invalid root view run state")

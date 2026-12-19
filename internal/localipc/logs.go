@@ -8,37 +8,9 @@ import (
 )
 
 const (
-	DiagnosticsLogs = "diagnostics_logs"
-	LogsQuery       = "logs_query"
-	LogsSubscribe   = "logs_subscribe"
-	LogsUnsubscribe = "logs_unsubscribe"
-
 	LogsDefaultLimit = 64
 	LogsMaxLimit     = 256
-	LogsFrameBytes   = MaxPayloadBytes // complete frame, including the four-byte header
 )
-
-type LogsFilter struct {
-	Level     diagnostics.Level `json:"level,omitempty"`
-	Component string            `json:"component,omitempty"`
-	TreeID    string            `json:"tree_id,omitempty"`
-}
-
-// A nil sequence is absent. Zero is an explicit bound or cursor. Limit zero
-// on send omits the field, and decoding supplies the effective limit.
-type LogsQueryParams struct {
-	LogsFilter
-	HeadSeq   *diagnostics.Sequence `json:"head_seq,omitempty"`
-	AfterSeq  *diagnostics.Sequence `json:"after_seq,omitempty"`
-	BeforeSeq *diagnostics.Sequence `json:"before_seq,omitempty"`
-	Limit     int                   `json:"limit,omitempty"`
-}
-
-type LogsSubscribeParams struct{ LogsFilter }
-
-type LogsUnsubscribeParams struct {
-	SubscriptionID string `json:"subscription_id"`
-}
 
 func logsMethod(method string) bool {
 	return method == LogsQuery || method == LogsSubscribe || method == LogsUnsubscribe
@@ -87,49 +59,6 @@ func decodeLogsParams(method string, raw json.RawMessage) (any, error) {
 	}
 	return p, nil
 }
-
-type LogsQueryResult struct {
-	LogsPage LogsPage `json:"logs_page"`
-}
-
-type LogsPage struct {
-	HeadSeq        diagnostics.Sequence  `json:"head_seq"`
-	FloorSeq       diagnostics.Sequence  `json:"floor_seq"`
-	Entries        []diagnostics.Entry   `json:"entries"`
-	HasMore        bool                  `json:"has_more"`
-	NextAfterSeq   *diagnostics.Sequence `json:"next_after_seq,omitempty"`
-	NextBeforeSeq  *diagnostics.Sequence `json:"next_before_seq,omitempty"`
-	Gap            *LogGapRange          `json:"gap,omitempty"`
-	IngressDropped uint64                `json:"ingress_dropped"`
-}
-
-type LogsSubscribeResult struct {
-	LogsSubscription LogsSubscription `json:"logs_subscription"`
-}
-
-type LogsSubscription struct {
-	SubscriptionID string               `json:"subscription_id"`
-	HeadSeq        diagnostics.Sequence `json:"head_seq"`
-}
-
-type LogGapRange struct {
-	Code    string               `json:"code"`
-	FromSeq diagnostics.Sequence `json:"from_seq"`
-	ToSeq   diagnostics.Sequence `json:"to_seq"`
-}
-
-type LogEntry struct {
-	SubscriptionID string            `json:"subscription_id"`
-	Entry          diagnostics.Entry `json:"entry"`
-}
-
-type LogGap struct {
-	SubscriptionID string `json:"subscription_id"`
-	LogGapRange
-}
-
-func (LogEntry) frameKind() string { return "log_entry" }
-func (LogGap) frameKind() string   { return "log_gap" }
 
 func (p LogsPage) MarshalJSON() ([]byte, error) {
 	if p.Entries == nil {

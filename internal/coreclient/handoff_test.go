@@ -6,20 +6,21 @@ import (
 	"testing"
 
 	"github.com/yyZe0122/starscode/v2/internal/coreclient"
+	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
 )
 
 func TestGetTurnHandoffTypedQuery(t *testing.T) {
 	ctx := testContext(t)
 	conn, peer := pipePair(t, ctx)
-	caps := []string{localipc.TurnHandoff}
+	caps := []string{localipc.GroupCore}
 	opened := async(func() (*coreclient.Client, error) {
-		return coreclient.Open(ctx, conn, coreclient.Handshake{MaxMinor: 5, MinMinor: 5, Capabilities: caps}, nil)
+		return coreclient.Open(ctx, conn, coreclient.Handshake{Capabilities: caps}, nil)
 	})
-	if got := readFrame(t, peer); !reflect.DeepEqual(got, localipc.Hello{Major: 1, Minor: 5, Capabilities: caps}) {
+	if got := readFrame(t, peer); !reflect.DeepEqual(got, localipc.Hello{Major: localipc.ProtocolMajor, Minor: localipc.ProtocolMinor, Capabilities: caps}) {
 		t.Fatalf("hello = %+v", got)
 	}
-	sendFrame(t, peer, localipc.HelloAck{Major: 1, Minor: 5, Capabilities: caps, InstanceID: instance})
+	sendFrame(t, peer, localipc.HelloAck{Mode: localipc.ModePersistent, Major: localipc.ProtocolMajor, Minor: localipc.ProtocolMinor, Capabilities: caps, InstanceID: instance})
 	ready := wait(t, ctx, opened)
 	if ready.err != nil {
 		t.Fatal(ready.err)
@@ -28,11 +29,11 @@ func TestGetTurnHandoffTypedQuery(t *testing.T) {
 
 	source := localipc.HandoffBinding{Seq: 1, Selection: localipc.HandoffSelection{
 		Driver: "native", Provider: "fixture", Model: "fixture/src", Role: "general",
-		RequestedMode: "agent", Mode: "agent", BackendRef: treeA,
+		RequestedMode: "agent", Mode: "agent", PermissionTier: "work", PermissionRules: driver.PermissionRuleSummary{SHA256: strings.Repeat("a", 64)}, BackendRef: treeA,
 	}}
 	selected := localipc.HandoffSelection{
 		Driver: "codex", Provider: "official", Model: "official/model", Role: "general",
-		RequestedMode: "agent", Mode: "agent", BackendRef: "fixture-thread",
+		RequestedMode: "agent", Mode: "agent", PermissionTier: "work", PermissionRules: driver.PermissionRuleSummary{SHA256: strings.Repeat("a", 64)}, BackendRef: "fixture-thread",
 	}
 	record := localipc.TurnHandoffRecord{
 		HandoffMetadata: localipc.HandoffMetadata{
@@ -55,20 +56,16 @@ func TestGetTurnHandoffTypedQuery(t *testing.T) {
 }
 
 func TestGetTurnHandoffRequiresCapabilityBeforeBusinessFrames(t *testing.T) {
-	for _, minor := range []uint32{4, 5} {
+	for _, caps := range [][]string{nil, {localipc.GroupProfiles}} {
 		ctx := testContext(t)
 		conn, peer := pipePair(t, ctx)
 		capture := &capturedWrites{}
-		caps := []string{localipc.TurnSelection}
-		if minor == 4 {
-			caps = append(caps, localipc.TurnHandoff)
-		}
 		opened := async(func() (*coreclient.Client, error) {
 			return coreclient.Open(ctx, recordingConn{Conn: conn, capture: capture},
-				coreclient.Handshake{MaxMinor: minor, Capabilities: caps}, nil)
+				coreclient.Handshake{Capabilities: caps}, nil)
 		})
 		readFrame(t, peer)
-		sendFrame(t, peer, localipc.HelloAck{Major: 1, Minor: minor, Capabilities: caps, InstanceID: instance})
+		sendFrame(t, peer, localipc.HelloAck{Mode: localipc.ModePersistent, Major: localipc.ProtocolMajor, Minor: localipc.ProtocolMinor, Capabilities: caps, InstanceID: instance})
 		ready := wait(t, ctx, opened)
 		if ready.err != nil {
 			t.Fatal(ready.err)
@@ -77,7 +74,11 @@ func TestGetTurnHandoffRequiresCapabilityBeforeBusinessFrames(t *testing.T) {
 		_ = ready.value.Close()
 		checkCode(t, err, "unsupported_command")
 		if len(capture.requests) != 0 {
-			t.Fatalf("minor %d sent %d business frames", minor, len(capture.requests))
+			t.Fatalf("capabilities %v sent %d business frames", caps, len(capture.requests))
 		}
 	}
+}
+
+func handoffTestSelection() localipc.HandoffSelection {
+	return localipc.HandoffSelection{RequestedMode: "agent", Mode: "agent", PermissionTier: driver.TierWork, PermissionRules: driver.PermissionRuleSummary{SHA256: strings.Repeat("a", 64)}}
 }

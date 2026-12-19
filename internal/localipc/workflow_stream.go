@@ -11,7 +11,7 @@ func SafeWorkflowViewError(e Error) Error {
 }
 
 func (c *serverConn) subscribeWorkflow(ctx context.Context, id string, key requestSignature, p WorkflowSubscribeParams) {
-	if len(c.requests) >= maxWriteIDs {
+	if len(c.requests) >= maxConnectionIDs {
 		c.reply(errorReply(id, "idempotency_full"))
 		return
 	}

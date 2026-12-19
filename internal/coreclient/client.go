@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"fmt"
 	"io"
 	"net"
 	"slices"
@@ -14,10 +13,8 @@ import (
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
 )
 
-// Handshake specifies the offered minor, required minimum and capability policy.
+// Handshake lists required and optional IPC groups.
 type Handshake struct {
-	MaxMinor             uint32
-	MinMinor             uint32
 	Capabilities         []string
 	OptionalCapabilities []string
 }
@@ -25,10 +22,10 @@ type Handshake struct {
 // Redial opens an authenticated transport to the existing endpoint without launching Core.
 type Redial func(context.Context) (net.Conn, error)
 
-const maxBufferedFrames = 96
+const maxBufferedFrames = localipc.MaxStreamFrames
 
-// ErrSlowConsumer reports that the connection exceeded its stream frame budget.
-var ErrSlowConsumer = errors.New("coreclient: slow consumer exceeded the 96-frame connection limit")
+// ErrSlowConsumer reports that a single stream exceeded its frame or byte budget.
+var ErrSlowConsumer = errors.New("coreclient: slow_consumer")
 
 // Client owns one physical connection. Commands can be issued concurrently.
 type Client struct {
@@ -44,7 +41,6 @@ type Client struct {
 	mu            sync.Mutex
 	err           error // Set once before done is closed.
 	position      uint64
-	buffered      int
 	waiters       map[string]chan frameAt
 	subscriptions map[string]*Subscription
 }
@@ -56,8 +52,10 @@ type Receipt struct {
 }
 
 type frameAt struct {
-	frame    localipc.Frame
-	position uint64
+	frame         localipc.Frame
+	position      uint64
+	frames, bytes int
+	ack           bool
 }
 
 // Open takes ownership of conn, including when negotiation fails. Cancelling
@@ -98,7 +96,7 @@ func open(ctx, handshakeCtx context.Context, conn net.Conn, handshake Handshake,
 	}
 	stopHandshake := context.AfterFunc(handshakeCtx, func() { _ = transport.Close() })
 	wire, err := localipc.NewClient(transport, localipc.Hello{
-		Major: localipc.ProtocolMajor, Minor: handshake.MaxMinor,
+		Major: localipc.ProtocolMajor, Minor: localipc.ProtocolMinor,
 		// The IPC encoder sorts and deduplicates the offered union.
 		Capabilities: slices.Concat(handshake.Capabilities, handshake.OptionalCapabilities),
 	})
@@ -122,7 +120,7 @@ func open(ctx, handshakeCtx context.Context, conn net.Conn, handshake Handshake,
 		return nil, err
 	}
 	ack := wire.Negotiated()
-	// NewClient has checked the major, the offered maximum and the capability subset.
+	// NewClient has checked the protocol version and the group subset.
 	if err := requireHandshake(ack, handshake); err != nil {
 		_ = wire.Close()
 		return nil, err
@@ -139,10 +137,6 @@ func open(ctx, handshakeCtx context.Context, conn net.Conn, handshake Handshake,
 }
 
 func requireHandshake(ack localipc.HelloAck, handshake Handshake) error {
-	if ack.Minor < handshake.MinMinor {
-		return localipc.Error{Code: "unsupported_command", Detail: fmt.Sprintf("Core IPC %d.%d is required, negotiated %d.%d",
-			localipc.ProtocolMajor, handshake.MinMinor, ack.Major, ack.Minor)}
-	}
 	for _, capability := range handshake.Capabilities {
 		if !slices.Contains(ack.Capabilities, capability) {
 			return localipc.Error{Code: "unsupported_command", Detail: "Core IPC is missing required capability " + capability}
@@ -199,11 +193,15 @@ func (c *Client) route(frame localipc.Frame) error {
 		return c.err
 	}
 	c.position++
-	entry := frameAt{frame: frame, position: c.position}
+	entry := frameAt{frame: frame, position: c.position, frames: 1, bytes: c.wire.FrameBytes()}
 	switch f := frame.(type) {
 	case localipc.Result:
 		c.routeReply(f.RequestID, entry)
 	case localipc.Error:
+		if sub := c.subscriptions[f.RequestID]; sub != nil && f.Code == "slow_consumer" {
+			sub.failLocked(ErrSlowConsumer)
+			return nil
+		}
 		// Graph subscriptions have no physical tree cursor. An error after
 		// their acknowledgement follows every already queued delta.
 		if sub := c.subscriptions[f.RequestID]; sub != nil && sub.cursor == nil && sub.hasBoundary {
@@ -212,9 +210,17 @@ func (c *Client) route(frame localipc.Frame) error {
 		c.routeReply(f.RequestID, entry)
 	case localipc.WorkflowDeltaFrame:
 		return c.routeStream(f.SubscriptionID, entry)
+	case localipc.EventsBatch:
+		entry.ack = true
+		entry.frames = len(f.Events)
+		return c.routeStream(f.SubscriptionID, entry)
 	case localipc.Event:
+		// Only events that cannot fit a one-item batch use the standalone
+		// encoding in the root delivery window.
+		entry.ack = localipc.StandaloneEvent(entry.bytes)
 		return c.routeStream(f.SubscriptionID, entry)
 	case localipc.Snapshot:
+		entry.ack = true
 		return c.routeStream(f.SubscriptionID, entry)
 	}
 	return nil
@@ -239,10 +245,12 @@ func (c *Client) routeStream(id string, entry frameAt) error {
 	if !sub.hasBoundary {
 		return localipc.Error{RequestID: id, Code: "protocol_error", Detail: "stream frame before subscription boundary"}
 	}
-	if c.buffered == maxBufferedFrames {
-		return ErrSlowConsumer
+	if sub.frames+entry.frames > localipc.MaxStreamFrames || sub.bytes+entry.bytes > localipc.MaxStreamBytes {
+		sub.failLocked(ErrSlowConsumer)
+		return nil
 	}
-	c.buffered++
+	sub.frames += entry.frames
+	sub.bytes += entry.bytes
 	sub.queue = append(sub.queue, entry)
 	sub.notifyLocked()
 	return nil
@@ -258,26 +266,36 @@ type commandReply struct {
 // send serializes entry to the wire so callers can cancel while queued.
 // The boolean reports whether the request entered wire.Send.
 func (c *Client) send(ctx context.Context, id, method string, params any) (bool, error) {
+	if err := c.acquireSend(ctx); err != nil {
+		return false, err
+	}
+	defer func() { <-c.sendGate }()
+	return true, c.wire.Send(id, method, params)
+}
+
+func (c *Client) acquireSend(ctx context.Context) error {
 	select {
 	case c.sendGate <- struct{}{}:
 	case <-ctx.Done():
-		return false, ctx.Err()
+		return ctx.Err()
 	case <-c.done:
-		return false, c.err
+		return c.err
 	}
-	defer func() { <-c.sendGate }()
 	if err := ctx.Err(); err != nil {
-		return false, err
+		<-c.sendGate
+		return err
 	}
 	if err := c.ctx.Err(); err != nil {
-		return false, err
+		<-c.sendGate
+		return err
 	}
 	select {
 	case <-c.done:
-		return false, c.err
+		<-c.sendGate
+		return c.err
 	default:
+		return nil
 	}
-	return true, c.wire.Send(id, method, params)
 }
 
 func (c *Client) exchange(ctx context.Context, id, method string, params any) commandReply {

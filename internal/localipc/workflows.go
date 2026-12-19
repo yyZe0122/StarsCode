@@ -8,24 +8,10 @@ import (
 	"strings"
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
-	"github.com/yyZe0122/starscode/v2/internal/promptlang"
 	"github.com/yyZe0122/starscode/v2/internal/workflow"
 )
 
 const (
-	WorkflowsRead   = "workflows_read"
-	WorkflowsManage = "workflows_manage"
-	WorkflowsUse    = "workflows_use"
-
-	WorkflowModelSelection = "workflow_model_selection"
-
-	WorkflowsList     = "workflows_list"
-	WorkflowGet       = "workflow_get"
-	WorkflowSave      = "workflow_save"
-	WorkflowArchive   = "workflow_archive"
-	WorkflowDelete    = "workflow_delete"
-	WorkflowPreflight = "workflow_preflight"
-
 	WorkflowsListLimit = WorkspaceIndexLimit
 	WorkflowAbsent     = workflow.Absent
 )
@@ -43,41 +29,6 @@ type workflowsManageHost interface {
 
 type workflowsUseHost interface {
 	WorkflowPreflight(context.Context, WorkflowPreflightParams) (WorkflowPreflightResult, error)
-}
-
-// Workflows and profiles use the same exclusive ID cursor and scope rules.
-type WorkflowsListParams ProfilesListParams
-
-type WorkflowGetParams struct {
-	Workspace  string       `json:"workspace,omitempty"`
-	Scope      driver.Scope `json:"scope,omitempty"`
-	WorkflowID string       `json:"workflow_id"`
-}
-
-type WorkflowSaveParams struct {
-	Workspace        string              `json:"workspace,omitempty"`
-	Scope            driver.Scope        `json:"scope"`
-	WorkflowID       string              `json:"workflow_id"`
-	ExpectedRevision string              `json:"expected_revision"`
-	Workflow         workflow.WorkflowV1 `json:"workflow"`
-}
-
-type WorkflowArchiveParams struct {
-	Workspace        string       `json:"workspace,omitempty"`
-	Scope            driver.Scope `json:"scope"`
-	WorkflowID       string       `json:"workflow_id"`
-	ExpectedRevision string       `json:"expected_revision"`
-}
-
-type WorkflowDeleteParams WorkflowArchiveParams
-
-type WorkflowPreflightParams struct {
-	PromptLanguage promptlang.Language `json:"prompt_language,omitempty"`
-	Workspace      string              `json:"workspace"`
-	Ref            workflow.Ref        `json:"workflow_ref"`
-	MainModel      string              `json:"main_model,omitempty"`
-
-	NoProfileCandidates bool `json:"-"`
 }
 
 func (p WorkflowPreflightParams) usesWorkflowModel() bool { return p.MainModel != "" }
@@ -104,16 +55,12 @@ func takeWorkflowMainModel(o object, model *string) bool {
 		o.take("main_model", (*unicodeText)(model)) == nil && workflow.ValidModel(*model)
 }
 
-func workflowCapability(method string) string {
+func workflowMethod(method string) bool {
 	switch method {
-	case WorkflowsList, WorkflowGet:
-		return WorkflowsRead
-	case WorkflowSave, WorkflowArchive, WorkflowDelete:
-		return WorkflowsManage
-	case WorkflowPreflight:
-		return WorkflowsUse
+	case WorkflowsList, WorkflowGet, WorkflowPreflight, WorkflowSave, WorkflowArchive, WorkflowDelete:
+		return true
 	}
-	return ""
+	return false
 }
 
 var errWorkflowParams = errors.New("localipc: invalid workflow parameters")

@@ -6,8 +6,6 @@ import (
 	"strconv"
 	"strings"
 	"unicode/utf8"
-
-	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
 type unicodeText string
@@ -55,42 +53,13 @@ func pairedSurrogates(raw []byte) bool {
 }
 
 const (
-	GetInteraction = "get_interaction"
-	ApprovalKind   = "approval"
-	QuestionKind   = "question"
+	ApprovalKind = "approval"
+	QuestionKind = "question"
 )
-
-type InteractionParams struct {
-	TreeID string `json:"tree_id"`
-	TaskID string `json:"task_id"`
-	Kind   string `json:"kind"`
-	ID     string `json:"id"`
-}
-
-type InteractionResult struct {
-	Interaction InteractionDetail `json:"interaction"`
-}
 
 func (p InteractionParams) matches(value any) bool {
 	v, ok := value.(InteractionResult)
 	return ok && v.Interaction.InteractionParams == p
-}
-
-type InteractionDetail struct {
-	InteractionParams
-	RunID    string                 `json:"run_id"`
-	Lineage  []LineageEntry         `json:"lineage"`
-	Effects  *uint8                 `json:"effects,omitempty"`
-	Summary  string                 `json:"summary,omitempty"`
-	Media    []providerapi.MediaRef `json:"media,omitempty"`
-	Question string                 `json:"question,omitempty"`
-	Options  []string               `json:"options,omitempty"`
-	Multiple *bool                  `json:"multiple,omitempty"`
-}
-
-type LineageEntry struct {
-	TaskID       string `json:"task_id"`
-	AdmissionSeq int64  `json:"admission_seq,string"`
 }
 
 type interactionHost interface {

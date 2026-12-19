@@ -11,21 +11,21 @@ import (
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
 )
 
-func openHistoryPeer(t *testing.T, ctx context.Context, minor uint32, granted ...string) (*coreclient.Client, net.Conn) {
+func openHistoryPeer(t *testing.T, ctx context.Context, granted ...string) (*coreclient.Client, net.Conn) {
 	t.Helper()
 	conn, peer := pipePair(t, ctx)
-	caps := []string{localipc.ModelFallbackNotice, localipc.RootHistory, localipc.TaskHistory}
+	caps := []string{localipc.GroupCore}
 	open := async(func() (*coreclient.Client, error) {
-		return coreclient.Open(ctx, conn, coreclient.Handshake{MinMinor: 6, MaxMinor: 7, OptionalCapabilities: caps},
+		return coreclient.Open(ctx, conn, coreclient.Handshake{OptionalCapabilities: caps},
 			func(context.Context) (net.Conn, error) {
 				t.Error("history query attempted recovery")
 				return nil, net.ErrClosed
 			})
 	})
-	if hello := readFrame(t, peer); !reflect.DeepEqual(hello, localipc.Hello{Major: 1, Minor: 7, Capabilities: caps}) {
+	if hello := readFrame(t, peer); !reflect.DeepEqual(hello, localipc.Hello{Major: localipc.ProtocolMajor, Minor: localipc.ProtocolMinor, Capabilities: caps}) {
 		t.Fatalf("unexpected hello: %#v", hello)
 	}
-	sendFrame(t, peer, localipc.HelloAck{Major: 1, Minor: minor, InstanceID: instance, Capabilities: granted})
+	sendFrame(t, peer, localipc.HelloAck{Mode: localipc.ModePersistent, Major: localipc.ProtocolMajor, Minor: localipc.ProtocolMinor, InstanceID: instance, Capabilities: granted})
 	ready := wait(t, ctx, open)
 	if ready.err != nil {
 		t.Fatal(ready.err)
@@ -35,38 +35,24 @@ func openHistoryPeer(t *testing.T, ctx context.Context, minor uint32, granted ..
 }
 
 func TestHistoryClientGatesBeforeWriting(t *testing.T) {
-	for _, tc := range []struct {
-		minor uint32
-		grant []string
-	}{
-		{6, []string{localipc.TaskHistory, localipc.RootHistory, localipc.ModelFallbackNotice}},
-		{7, []string{localipc.RootHistory}},
-		{7, []string{localipc.TaskHistory}},
-	} {
-		ctx := testContext(t)
-		client, peer := openHistoryPeer(t, ctx, tc.minor, tc.grant...)
-		if slices.Contains(client.Negotiated().Capabilities, localipc.ModelFallbackNotice) {
-			t.Fatal("unexpected model_fallback_notice grant")
-		}
-		_, err := client.RootHistory(ctx, localipc.RootHistoryParams{IncludeInput: true, Workspace: "\xff"})
-		checkCode(t, err, "unsupported_command")
-		if tc.minor < 7 || !slices.Contains(tc.grant, localipc.TaskHistory) {
-			if slices.Contains(client.Negotiated().Capabilities, localipc.TaskHistory) {
-				t.Fatal("weak peer granted task_history")
-			}
-			_, err = client.TaskHistory(ctx, localipc.TaskHistoryParams{Workspace: "\xff"})
-			checkCode(t, err, "unsupported_command")
-			_, err = client.HistoryInputRead(ctx, localipc.HistoryInputReadParams{Offset: -1})
-			checkCode(t, err, "unsupported_command")
-		}
-		_ = client.Close()
-		expectPipeClosed(t, peer)
+	ctx := testContext(t)
+	client, peer := openHistoryPeer(t, ctx)
+	if slices.Contains(client.Negotiated().Capabilities, localipc.GroupCore) {
+		t.Fatal("unexpected core grant")
 	}
+	_, err := client.RootHistory(ctx, localipc.RootHistoryParams{IncludeInput: true, Workspace: "\xff"})
+	checkCode(t, err, "unsupported_command")
+	_, err = client.TaskHistory(ctx, localipc.TaskHistoryParams{Workspace: "\xff"})
+	checkCode(t, err, "unsupported_command")
+	_, err = client.HistoryInputRead(ctx, localipc.HistoryInputReadParams{Offset: -1})
+	checkCode(t, err, "unsupported_command")
+	_ = client.Close()
+	expectPipeClosed(t, peer)
 }
 
 func TestHistoryClientConcurrentQueriesAndResponseBinding(t *testing.T) {
 	ctx := testContext(t)
-	client, peer := openHistoryPeer(t, ctx, 7, localipc.TaskHistory, localipc.RootHistory, localipc.ModelFallbackNotice)
+	client, peer := openHistoryPeer(t, ctx, localipc.GroupCore)
 	const at = "2026-01-01T00:00:00Z"
 	tp := localipc.TaskHistoryParams{Workspace: "/work", TreeID: treeA, TaskID: treeB, HeadSeq: 12,
 		AdmissionSeq: new(int64(3)), AfterSeq: new(int64(2))}
@@ -140,7 +126,7 @@ func TestHistoryClientConcurrentQueriesAndResponseBinding(t *testing.T) {
 
 func TestHistoryClientRejectsUnrequestedRootInput(t *testing.T) {
 	ctx := testContext(t)
-	c, peer := openHistoryPeer(t, ctx, 7, localipc.RootHistory, localipc.TaskHistory)
+	c, peer := openHistoryPeer(t, ctx, localipc.GroupCore)
 	done := async(func() (localipc.RootHistoryResult, error) {
 		return c.RootHistory(ctx, localipc.RootHistoryParams{Workspace: "/work", TreeID: treeA, HeadSeq: 1})
 	})
@@ -157,7 +143,7 @@ func TestHistoryClientRejectsUnrequestedRootInput(t *testing.T) {
 
 func TestHistoryClientPrivateErrorsAndNoReplay(t *testing.T) {
 	ctx := testContext(t)
-	c, peer := openHistoryPeer(t, ctx, 7, localipc.TaskHistory, localipc.RootHistory)
+	c, peer := openHistoryPeer(t, ctx, localipc.GroupCore)
 	rp := localipc.RootHistoryParams{Workspace: "/work", TreeID: treeA, HeadSeq: 2}
 	for _, include := range []bool{false, true} {
 		rp.IncludeInput = include
@@ -165,7 +151,7 @@ func TestHistoryClientPrivateErrorsAndNoReplay(t *testing.T) {
 		req := readRequest(t, peer, localipc.RootHistory)
 		sendFrame(t, peer, localipc.Error{RequestID: req.RequestID, Code: "storage_error", Detail: "detail"})
 		got := checkCode(t, wait(t, ctx, done).err, "storage_error")
-		if include && got.Detail != "" || !include && got.Detail != "detail" {
+		if got.Detail != "" {
 			t.Fatal("incorrect root history diagnostic scope")
 		}
 	}

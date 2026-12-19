@@ -27,7 +27,7 @@ func TestWaitWritesAcrossPeerDisconnect(t *testing.T) {
 				<-second
 			}
 			return StartTurnResult{TreeID: testTree, RunID: p.Input}, nil
-		}})
+		}}, GroupCore)
 		peer, serveDone := startPeer(t, server, nil)
 		client := connectClient(t, peer)
 		for _, id := range []string{"first", "second"} {
@@ -72,7 +72,7 @@ func TestConcurrentWriteRetriesShareCanonicalReceipt(t *testing.T) {
 		<-release
 		return StartTurnResult{TreeID: testTree, RunID: "selected-run"}, nil
 	}}
-	server := testServer(t, host)
+	server := testServer(t, host, GroupCore)
 	first, _ := startPeer(t, server, nil)
 	second, _ := startPeer(t, server, nil)
 	handshakePeer(t, first)
@@ -124,7 +124,7 @@ func TestWriteRetryAfterReceiptLoss(t *testing.T) {
 				<-release
 				return StartTurnResult{TreeID: testTree, RunID: "persisted-reply"}, nil
 			}}
-			server := testServer(t, host)
+			server := testServer(t, host, GroupCore)
 			first, firstDone := startPeer(t, server, nil)
 			c := connectClient(t, first)
 			p := StartTurnParams{Workspace: "w", Input: "i"}
@@ -132,10 +132,9 @@ func TestWriteRetryAfterReceiptLoss(t *testing.T) {
 			awaitValue(t, started)
 			if !disconnectPending {
 				releaseOnce()
-				server.writeMu.Lock()
-				r := server.writes["same"]
-				server.writeMu.Unlock()
-				awaitValue(t, r.done)
+				if err := server.WaitWrites(context.Background()); err != nil {
+					t.Fatal(err)
+				}
 			}
 			// The original peer disconnects without reading any receipt.
 			_ = c.Close()
@@ -181,7 +180,7 @@ func TestFailedAndOversizedWriteReceiptsAreRetained(t *testing.T) {
 			return oversized, nil
 		}
 	}}
-	server := testServer(t, host)
+	server := testServer(t, host, GroupCore)
 	want := Result{RequestID: exactID, Value: exact}
 	for step := 0; step < 2; step++ {
 		peer, done := startPeer(t, server, nil)
@@ -203,9 +202,7 @@ func TestFailedAndOversizedWriteReceiptsAreRetained(t *testing.T) {
 	for id, frame := range map[string]Frame{
 		exactID: want, oversizedID: Error{RequestID: oversizedID, Code: "receipt_too_large"},
 	} {
-		server.writeMu.Lock()
-		saved := server.writes[id]
-		server.writeMu.Unlock()
+		saved := storedWrite(t, server, id)
 		if saved == nil {
 			t.Fatalf("no retained receipt for %s", id)
 		}
@@ -216,9 +213,9 @@ func TestFailedAndOversizedWriteReceiptsAreRetained(t *testing.T) {
 	}
 }
 
-func TestWriteCapacityRejectsNewIDsAndRetainsOldIDs(t *testing.T) {
+func TestWriteReceiptsBeyond4096RetainOldIDs(t *testing.T) {
 	host := &fakeHost{}
-	server := testServer(t, host)
+	server := testServer(t, host, GroupCore)
 	peer, _ := startPeer(t, server, nil)
 	handshakePeer(t, peer)
 	p := RunParams{TreeID: testTree, RunID: "run"}
@@ -232,13 +229,15 @@ func TestWriteCapacityRejectsNewIDsAndRetainsOldIDs(t *testing.T) {
 			t.Fatalf("at %d: %#v", i, got)
 		}
 	}
-	mustError(t, exec("write-overflow"), "write-overflow", "idempotency_full")
+	if got := exec("write-overflow"); got != (Result{RequestID: "write-overflow", Value: Empty{}}) {
+		t.Fatal(got)
+	}
 	for _, id := range []string{"write-0", "write-4095"} {
 		if got := exec(id); got != (Result{RequestID: id, Value: Empty{}}) {
 			t.Fatalf("retained ID %s: %#v", id, got)
 		}
 	}
-	if host.calls.Load() != 4096 || host.cancels.Load() != 4096 {
+	if host.calls.Load() != 4097 || host.cancels.Load() != 4097 {
 		t.Fatalf("capacity changed executions, calls = %d, cancels = %d", host.calls.Load(), host.cancels.Load())
 	}
 }
@@ -259,14 +258,18 @@ func TestRequestIdentifiersAndReservedMethods(t *testing.T) {
 		}
 	}
 	host := &fakeHost{}
-	server := testServer(t, host, "spawn_task", HumanInteractions)
+	server := testServer(t, host, GroupCore)
 	peer, _ := startPeer(t, server, nil)
-	client, err := NewClient(peer, Hello{Major: 1, Minor: 4, Capabilities: []string{"spawn_task", HumanInteractions}})
+	client, err := NewClient(peer, testHello())
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, method := range []string{"spawn_task", "future_command"} {
-		sendClient(t, client, method, method, json.RawMessage(`{"new_params":true}`))
+		params := json.RawMessage("{\"new_params\":true}")
+		if err := client.Send(method, method, params); err != (Error{RequestID: method, Code: "unsupported_command"}) {
+			t.Fatal(err)
+		}
+		writePeer(t, peer, mustEncode(t, Request{testInstance, method, method, params}))
 		mustError(t, mustClientRead(t, client), method, "unsupported_command")
 	}
 	if host.calls.Load() != 0 {

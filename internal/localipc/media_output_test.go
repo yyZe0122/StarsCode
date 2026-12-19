@@ -44,13 +44,13 @@ func (h *mediaOutputHost) GetInteraction(p InteractionParams) (InteractionResult
 
 func TestMediaOutputNegotiation(t *testing.T) {
 	h := &mediaOutputHost{}
-	s := testServer(t, h, MediaOutput, MediaRead, MediaExport, RootHistory, WorkflowsRun, DiagnosticsLogs)
+	s := testServer(t, h, GroupCore, GroupDiagnostics, GroupMedia, GroupWorkflows)
 	for _, hello := range []Hello{
-		{1, 6, []string{MediaRead, MediaExport, MediaOutput}}, {1, 7, []string{RootHistory}}, {1, 7, []string{DiagnosticsLogs}},
+		{ProtocolMajor, 0, []string{GroupCore}}, {ProtocolMajor, 0, []string{GroupDiagnostics}},
 	} {
 		peer, _ := startPeer(t, s, nil)
 		c, err := NewClient(peer, hello)
-		if err != nil || hello.Minor == 6 && len(c.Negotiated().Capabilities) != 0 {
+		if err != nil {
 			t.Fatalf("wrong negotiation: %v", err)
 		}
 		for method, raw := range map[string]string{
@@ -69,7 +69,7 @@ func TestMediaOutputNegotiation(t *testing.T) {
 	}
 	p := workflowStartTarget()
 	p.MediaOutput = true
-	c, _ := inspectionClient(t, s, WorkflowsRun)
+	c, _ := inspectionClient(t, s, GroupWorkflows)
 	sendClient(t, c, "text", WorkflowStart, p)
 	if _, ok := mustClientRead(t, c).(Result); !ok {
 		t.Fatal("plain workflow required media_output")
@@ -82,7 +82,7 @@ func TestMediaOutputNegotiation(t *testing.T) {
 		t.Fatal("accepted workflow permission from the wire")
 	}
 	p.MediaOutput = false
-	c, _ = inspectionClient(t, s, WorkflowsRun, MediaOutput)
+	c, _ = inspectionClient(t, s, GroupCore, GroupWorkflows, GroupMedia)
 	sendClient(t, c, "draw", WorkflowStart, p)
 	if _, ok := mustClientRead(t, c).(Result); !ok {
 		t.Fatal("lost workflow permission")
@@ -111,12 +111,12 @@ func TestMediaOutputStartReceipts(t *testing.T) {
 		}
 		return StartTurnResult{}, testRulesDetail{CommandError("rules_error"), "/private/marker"}
 	}
-	caps := []string{TurnSelection, TurnHandoff, TurnRules, AgentProfilesUse, MediaAttachments, MediaOutput}
-	s := testServer(t, h, append(caps, ProfileModelCandidates)...)
-	weak, _ := inspectionClient(t, s, caps[:len(caps)-1]...)
+	caps := []string{GroupCore, GroupMedia, GroupProfiles}
+	s := testServer(t, h, caps...)
+	weak, _ := inspectionClient(t, s, GroupCore, GroupProfiles)
 	first, _ := inspectionClient(t, s, caps...)
 	second, _ := inspectionClient(t, s, caps...)
-	expanded, _ := inspectionClient(t, s, append(caps, ProfileModelCandidates)...)
+	expanded, _ := inspectionClient(t, s, GroupCore, GroupMedia)
 	turn := StartTurnParams{Workspace: "/w", Input: "legacy", MediaOutput: true}
 	raw := mustEncode(t, Request{testInstance, "legacy", methodStartTurn, turn})[frameHeaderSize:]
 	for _, field := range []string{`"output_modality":"image"`, `"media_output":true`, `"media_\u006futput":false`} {
@@ -144,10 +144,15 @@ func TestMediaOutputStartReceipts(t *testing.T) {
 			mustHostError(t, mustClientRead(t, client), id, "rules_error")
 		}
 		for _, other := range []*Client{weak, expanded} {
-			sendClient(t, other, id, methodStartTurn, p)
+			if err := other.Send(id, methodStartTurn, p); err != nil {
+				if err != (Error{RequestID: id, Code: "unsupported_command"}) {
+					t.Fatal(err)
+				}
+				continue
+			}
 			mustError(t, mustClientRead(t, other), id, "unsupported_command")
 		}
-		if s.writes[id].detailedBytes != nil {
+		if storedWrite(t, s, id).detailedBytes != nil {
 			t.Fatal("retained private details", id)
 		}
 	}
@@ -171,14 +176,15 @@ func TestMediaReferencesRequireOptIn(t *testing.T) {
 		v.RootHistory.Records = append(v.RootHistory.Records, last)
 		return v, nil
 	}
-	s := testServer(t, h, RootHistory, TaskHistory, MediaRead, HumanInteractions)
-	_, peer := inspectionClient(t, s, RootHistory, MediaRead)
+	s := testServer(t, h, GroupCore, GroupMedia)
+	seedAt(t, s, 2)
+	_, peer := inspectionClient(t, s, GroupCore, GroupMedia)
 	sendConfigRaw(t, peer, testInstance, RootHistory, `{"workspace":"/w","tree_id":"`+testTree+`","head_seq":"2","include_media":1}`)
 	mustError(t, readPeer(t, peer), "", "protocol_error")
 	for _, granted := range []bool{false, true} {
-		caps := []string{RootHistory, TaskHistory, HumanInteractions}
+		caps := []string{GroupCore}
 		if granted {
-			caps = append(caps, MediaRead)
+			caps = append(caps, GroupMedia)
 		}
 		c, _ := inspectionClient(t, s, caps...)
 		for _, include := range []bool{false, true} {
@@ -213,9 +219,9 @@ func TestMediaReferencesRequireOptIn(t *testing.T) {
 
 func TestMediaReadRangesAndRemoval(t *testing.T) {
 	h := &mediaOutputHost{}
-	s := testServer(t, h, MediaRead)
+	s := testServer(t, h, GroupMedia)
 	seedAt(t, s, 1)
-	c, _ := inspectionClient(t, s, MediaRead)
+	c, _ := inspectionClient(t, s, GroupMedia)
 	const total = MaxMediaReadBytes + 1
 	p := MediaReadParams{Workspace: "/w", TreeID: testTree, MediaID: otherTree, Offset: 0, Length: MaxMediaReadBytes}
 	h.chunk = func(p MediaReadParams) (MediaReadResult, error) {
@@ -268,12 +274,12 @@ func TestMediaReadRangesAndRemoval(t *testing.T) {
 
 func TestMediaExportReceipts(t *testing.T) {
 	h := &mediaOutputHost{}
-	s := testServer(t, h, MediaExport, TurnRules)
-	c, _ := inspectionClient(t, s, MediaExport, TurnRules)
+	s := testServer(t, h, GroupCore, GroupMedia)
+	c, _ := inspectionClient(t, s, GroupCore, GroupMedia)
 	p := MediaExportParams{"/w", testTree, otherTree, "private/art.webp"}
 	sendClient(t, c, "save", MediaExport, p)
 	v := mustClientRead(t, c).(Result).Value.(MediaExportResult)
-	raw := s.writes["save"].bytes
+	raw := storedWrite(t, s, "save").bytes
 	if v.MediaID != otherTree || len(raw) > maxReceiptBytes || bytes.Contains(raw, []byte("private")) {
 		t.Fatal("unsafe export receipt")
 	}
@@ -286,7 +292,7 @@ func TestMediaExportReceipts(t *testing.T) {
 	mustError(t, mustClientRead(t, c), "save", "request_id_conflict")
 	sendClient(t, c, "conflict", MediaExport, p)
 	mustError(t, mustClientRead(t, c), "conflict", "export_conflict")
-	if s.writes["conflict"].detailedBytes != nil || h.calls.Load() != 2 {
+	if storedWrite(t, s, "conflict").detailedBytes != nil || h.calls.Load() != 2 {
 		t.Fatal("retained a path or duplicated an export")
 	}
 }

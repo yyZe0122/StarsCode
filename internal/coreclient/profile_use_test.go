@@ -20,18 +20,18 @@ func useProfileParams() localipc.ProfilePreflightParams {
 	}
 }
 
-func openProfileUsePeer(t *testing.T, ctx context.Context, minor uint32, grant []string) (*coreclient.Client, net.Conn) {
+func openProfileUsePeer(t *testing.T, ctx context.Context, grant []string) (*coreclient.Client, net.Conn) {
 	t.Helper()
 	conn, peer := pipePair(t, ctx)
-	caps := []string{localipc.AgentProfilesUse, localipc.TurnSelection}
+	caps := []string{localipc.GroupCore, localipc.GroupProfiles}
 	opened := async(func() (*coreclient.Client, error) {
-		return coreclient.Open(ctx, conn, coreclient.Handshake{MinMinor: 6, MaxMinor: 7, OptionalCapabilities: caps},
+		return coreclient.Open(ctx, conn, coreclient.Handshake{OptionalCapabilities: caps},
 			func(context.Context) (net.Conn, error) { t.Error("unexpected redial"); return nil, net.ErrClosed })
 	})
-	if hello := readFrame(t, peer).(localipc.Hello); hello.Minor != 7 || !slices.Equal(hello.Capabilities, caps) {
+	if hello := readFrame(t, peer).(localipc.Hello); hello.Minor != localipc.ProtocolMinor || !slices.Equal(hello.Capabilities, caps) {
 		t.Fatal("wrong offer")
 	}
-	sendFrame(t, peer, localipc.HelloAck{Major: 1, Minor: minor, Capabilities: grant, InstanceID: instance})
+	sendFrame(t, peer, localipc.HelloAck{Mode: localipc.ModePersistent, Major: localipc.ProtocolMajor, Minor: localipc.ProtocolMinor, Capabilities: grant, InstanceID: instance})
 	ready := wait(t, ctx, opened)
 	if ready.err != nil {
 		t.Fatal(ready.err)
@@ -45,14 +45,13 @@ func TestProfileUseClientWeakPeerSendsNothing(t *testing.T) {
 		minor uint32
 		caps  []string
 	}{
-		{6, []string{localipc.AgentProfilesUse, localipc.TurnSelection}},
-		{7, []string{localipc.TurnSelection}}, {7, []string{localipc.AgentProfilesUse}},
+		{7, []string{localipc.GroupCore}}, {7, []string{localipc.GroupProfiles}},
 	} {
 		ctx := testContext(t)
-		c, peer := openProfileUsePeer(t, ctx, tc.minor, tc.caps)
+		c, peer := openProfileUsePeer(t, ctx, tc.caps)
 		p := useProfileParams()
-		if tc.minor < 7 || !slices.Contains(tc.caps, localipc.AgentProfilesUse) {
-			if slices.Contains(c.Negotiated().Capabilities, localipc.AgentProfilesUse) {
+		if !slices.Contains(tc.caps, localipc.GroupProfiles) {
+			if slices.Contains(c.Negotiated().Capabilities, localipc.GroupProfiles) {
 				t.Fatal("accepted old peer echo")
 			}
 			_, err := c.ProfilePreflight(ctx, p)
@@ -69,7 +68,7 @@ func TestProfileUseClientWeakPeerSendsNothing(t *testing.T) {
 
 func TestProfilePreflightClientChecksTargetAndNeverRedials(t *testing.T) {
 	ctx := testContext(t)
-	c, peer := openProfileUsePeer(t, ctx, 7, []string{localipc.AgentProfilesUse})
+	c, peer := openProfileUsePeer(t, ctx, []string{localipc.GroupProfiles})
 	p := useProfileParams()
 	call := func() (localipc.ProfilePreflightResult, error) { return c.ProfilePreflight(ctx, p) }
 	value := localipc.ProfilePreflightResult{Ref: p.Ref, Basis: "prospective", State: "conditional", Reason: "parent_required"}
@@ -109,7 +108,7 @@ func TestProfilePreflightClientChecksTargetAndNeverRedials(t *testing.T) {
 
 func TestProfileTurnClientStripsOnlyProfileDiagnostics(t *testing.T) {
 	ctx := testContext(t)
-	c, peer := openProfileUsePeer(t, ctx, 7, []string{localipc.AgentProfilesUse, localipc.TurnSelection})
+	c, peer := openProfileUsePeer(t, ctx, []string{localipc.GroupCore, localipc.GroupProfiles})
 	p := useProfileParams()
 	for _, ref := range []*driver.ProfileRef{&p.Ref, nil} {
 		done := async(func() (*coreclient.Client, error) {
@@ -124,6 +123,17 @@ func TestProfileTurnClientStripsOnlyProfileDiagnostics(t *testing.T) {
 		}
 		if got := wait(t, ctx, done); got.value != nil || got.err != problem {
 			t.Fatalf("wrong diagnostic: %v", got.err)
+		}
+	}
+	for code, want := range map[string]string{"invalid_media": "invalid_media", "export_conflict": "run_unresolved"} {
+		done := async(func() (*coreclient.Client, error) {
+			_, next, err := c.StartTurn(ctx, localipc.StartTurnParams{Workspace: p.Workspace, Input: "task", ProfileRef: &p.Ref})
+			return next, err
+		})
+		req := readRequest(t, peer, "start_turn")
+		sendFrame(t, peer, localipc.Error{RequestID: req.RequestID, Code: code})
+		if got := wait(t, ctx, done); got.value != nil || got.err != (localipc.Error{RequestID: req.RequestID, Code: want}) {
+			t.Fatalf("profile start %s: %v", code, got.err)
 		}
 	}
 }
@@ -143,25 +153,25 @@ func TestProfileStartRecoversFrozenRequestOnlyOnSameCore(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := testContext(t)
-			caps := []string{localipc.AgentProfilesUse, localipc.TurnSelection}
+			caps := []string{localipc.GroupCore, localipc.GroupProfiles}
 			host := &profileUseReceiptHost{}
-			s, err := localipc.NewServer(instance, caps, host)
+			s, err := localipc.NewServer(instance, localipc.ModePersistent, caps, host, ipcTestStore(t))
 			if err != nil {
 				t.Fatal(err)
 			}
 			capture := &capturedWrites{}
 			p := useProfileParams()
 			original := p.Ref
-			c, err := coreclient.Open(ctx, receiptPipe(t, ctx, s, capture, true), coreclient.Handshake{MaxMinor: 7, OptionalCapabilities: caps},
+			c, err := coreclient.Open(ctx, receiptPipe(t, ctx, s, capture, true), coreclient.Handshake{OptionalCapabilities: caps},
 				func(ctx context.Context) (net.Conn, error) {
 					p.Ref.Scope, p.Ref.ProfileID, p.Ref.Revision = driver.GlobalScope, "changed", treeB+treeB
 					retry := s
 					var err error
 					switch tc.name {
 					case "changed generation":
-						retry, err = localipc.NewServer(nextInstance, caps, host)
+						retry, err = localipc.NewServer(nextInstance, localipc.ModePersistent, caps, host, ipcTestStore(t))
 					case "weak retry":
-						retry, err = localipc.NewServer(instance, []string{localipc.TurnSelection}, host)
+						retry, err = localipc.NewServer(instance, localipc.ModePersistent, []string{localipc.GroupCore}, host, ipcTestStore(t))
 					case "missing Core":
 						return nil, errors.New("/private/marker")
 					}

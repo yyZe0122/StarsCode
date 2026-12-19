@@ -16,23 +16,22 @@ var taskTarget = localipc.CancelTaskParams{
 }
 
 func TestCancelTaskNegotiationAndReceipts(t *testing.T) {
-	caps := []string{localipc.TaskCancel}
+	caps := []string{localipc.GroupCore}
 	for _, tc := range []struct {
 		name  string
 		minor uint32
 		grant []string
 	}{
-		{"old peer echoes capability", 6, caps},
 		{"missing capability", 7, nil},
 		{"negotiated", 7, caps},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := testContext(t)
 			conn, peer := pipePair(t, ctx)
-			h := coreclient.Handshake{MinMinor: 6, MaxMinor: 7, OptionalCapabilities: caps}
+			h := coreclient.Handshake{OptionalCapabilities: caps}
 			opened := async(func() (*coreclient.Client, error) { return coreclient.Open(ctx, conn, h, nil) })
 			readFrame(t, peer)
-			sendFrame(t, peer, localipc.HelloAck{Major: 1, Minor: tc.minor, Capabilities: tc.grant, InstanceID: instance})
+			sendFrame(t, peer, localipc.HelloAck{Mode: localipc.ModePersistent, Major: localipc.ProtocolMajor, Minor: localipc.ProtocolMinor, Capabilities: tc.grant, InstanceID: instance})
 			ready := wait(t, ctx, opened)
 			if ready.err != nil {
 				t.Fatal(ready.err)
@@ -40,7 +39,7 @@ func TestCancelTaskNegotiationAndReceipts(t *testing.T) {
 			client := ready.value
 			defer client.Close()
 			cancel := func() (*coreclient.Client, error) { return client.CancelTask(ctx, taskTarget) }
-			if tc.minor < 7 || len(tc.grant) == 0 {
+			if len(tc.grant) == 0 {
 				next, err := cancel()
 				if next != nil || checkCode(t, err, "unsupported_command").Detail != "" {
 					t.Fatal("unexpected client or diagnostic on missing task_cancel")
@@ -89,13 +88,13 @@ func TestCancelTaskRecoversOnlyTheOriginalReceipt(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := testContext(t)
 			host := &taskCancelReceiptHost{}
-			caps := []string{localipc.TaskCancel}
-			server, err := localipc.NewServer(instance, caps, host)
+			caps := []string{localipc.GroupCore}
+			server, err := localipc.NewServer(instance, localipc.ModePersistent, caps, host, ipcTestStore(t))
 			if err != nil {
 				t.Fatal(err)
 			}
 			capture := &capturedWrites{}
-			h := coreclient.Handshake{MaxMinor: 7, OptionalCapabilities: caps}
+			h := coreclient.Handshake{OptionalCapabilities: caps}
 			client, err := coreclient.Open(ctx, receiptPipe(t, ctx, server, capture, true), h, func(ctx context.Context) (net.Conn, error) {
 				if tc.retryID == "" {
 					return nil, errors.New("private dial diagnostic " + taskTarget.Workspace)
@@ -103,7 +102,7 @@ func TestCancelTaskRecoversOnlyTheOriginalReceipt(t *testing.T) {
 				retry := server
 				if tc.retryID != instance {
 					var err error
-					retry, err = localipc.NewServer(tc.retryID, caps, host)
+					retry, err = localipc.NewServer(tc.retryID, localipc.ModePersistent, caps, host, ipcTestStore(t))
 					if err != nil {
 						return nil, err
 					}

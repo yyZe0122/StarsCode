@@ -9,70 +9,18 @@ import (
 	"unicode/utf8"
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
-	"github.com/yyZe0122/starscode/v2/internal/promptlang"
 	"github.com/yyZe0122/starscode/v2/internal/workflow"
 	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
 const (
-	maxWriteIDs       = 4096
-	maxReceiptBytes   = 1 << 10 // complete frame, including the length header
-	methodPing        = "ping"
-	methodStatus      = "status"
-	methodStartTurn   = "start_turn"
-	methodCancelRun   = "cancel_run"
-	methodApproval    = "answer_approval"
-	methodQuestion    = "answer_question"
-	methodSubscribe   = "subscribe"
-	methodUnsubscribe = "unsubscribe"
+	maxConnectionIDs = 4096
 )
 
 const errInvalidWorkspace = CommandError("invalid_workspace")
 
 var tokenPattern = regexp.MustCompile("^[a-z][a-z0-9_.-]*$")
 
-// When encoding a Request, implemented methods require their corresponding
-// parameter struct or a non-nil pointer to it. Reserved and unknown methods
-// require a JSON object as json.RawMessage or a non-nil *json.RawMessage.
-// Decoding returns typed parameters, except for commands validated after
-// capability negotiation and reserved or unknown methods (json.RawMessage).
-type Request struct {
-	InstanceID string `json:"instance_id"`
-	RequestID  string `json:"request_id"`
-	Method     string `json:"method"`
-	Params     any    `json:"params"`
-}
-
-// For encoding, Result.Value accepts Empty, StatusResult, StartTurnResult,
-// SubscribeResult, TurnRulesResult, InteractionResult, PrepareHandoffResult,
-// TurnHandoffResult, SteerTurnResult, TurnSteersResult, LatestRootResult, RootViewResult, ListRootsResult,
-// ListWorkspacesResult, ListSessionsResult, UsagePage, WorkflowRunsPage, WorkspaceDiffResult, WorkspaceGitSummaryResult, RootHistoryResult, TaskHistoryResult, HistoryInputReadResult,
-// ConfigCatalogResult, ConfigGetResult, ConfigWriteResult, ProfilesListResult, ProfileGetResult, ProfileWriteResult,
-// ProfilePreflightResult, WorkflowsListResult, WorkflowGetResult, WorkflowWriteResult, WorkflowPreflightResult,
-// WorkflowViewResult, WorkflowSubscribeResult, MediaUploadResult, MediaUploadBeginResult,
-// MediaUploadChunkResult, MediaUploadCommitResult, MediaStatResult, MediaReadResult, MediaExportResult,
-// ProviderProbeResult, ProviderModelsDiscoverResult, PresetModelsDiscoverResult, ModelMetadataRefreshResult,
-// OfficialCLICheckResult, OfficialSetupCheckResult, OfficialModelsDiscoverResult, ACPInspectResult,
-// OfficialAccountReadResult, OfficialCLIUpdatePreviewResult, OfficialCLIUpdateApplyResult,
-// LogsQueryResult, LogsSubscribeResult or non-nil
-// pointers to these types.
-type Result struct {
-	RequestID string `json:"request_id"`
-	Value     any    `json:"value"`
-}
-
-type Error struct {
-	Failure        *providerapi.Failure      `json:"failure,omitempty"`
-	RequestID      string                    `json:"request_id,omitempty"`
-	Code           string                    `json:"code"`
-	SupportedMajor *uint32                   `json:"supported_major,omitempty"`
-	Detail         string                    `json:"detail,omitempty"`
-	Diagnostic     *workflow.ValidationError `json:"diagnostic,omitempty"`
-}
-
-func (Request) frameKind() string { return "request" }
-func (Result) frameKind() string  { return "result" }
-func (Error) frameKind() string   { return "error" }
 func (e Error) Error() string {
 	if e.Diagnostic != nil && e.Code == "workflow_invalid" && validWorkflowDiagnostic(e.Diagnostic) {
 		return "localipc: " + e.Diagnostic.Error()
@@ -83,58 +31,49 @@ func (e Error) Error() string {
 	return "localipc: " + e.Code
 }
 
-// Empty is the parameter type for ping and the result of commands with no
-// return fields.
-type Empty struct{}
-
-// RunParams identifies a run within its tree.
-type RunParams struct {
-	TreeID string `json:"tree_id"`
-	RunID  string `json:"run_id"`
-}
-
-type LatestRootParams struct {
-	Workspace string `json:"workspace"`
-}
-
-type LatestRootResult struct {
-	RootID  string `json:"root_id"`
-	Partial bool   `json:"partial,omitempty"`
-}
-
-type StartTurnParams struct {
-	PromptLanguage promptlang.Language  `json:"prompt_language,omitempty"`
-	Workspace      string               `json:"workspace"`
-	Input          string               `json:"input"`
-	SessionID      *string              `json:"session_id,omitempty"`
-	Driver         *string              `json:"driver,omitempty"`
-	Provider       *string              `json:"provider,omitempty"`
-	Model          *string              `json:"model,omitempty"`
-	Effort         *string              `json:"effort,omitempty"`
-	Mode           *string              `json:"mode,omitempty"`
-	Role           *string              `json:"role,omitempty"`
-	TimeoutMS      *int                 `json:"timeout_ms,omitempty"`
-	Handoff        *HandoffConfirmation `json:"handoff,omitempty"`
-	ProfileRef     *driver.ProfileRef   `json:"profile_ref,omitempty"`
-	// Use SetAttachments for ordered input. Keep the single-item Go entry
-	// point for clients that freeze it by value on a receipt retry.
-	Attachments *[1]MediaAttachment `json:"-"`
-	attachments *[]MediaAttachment
-
-	VideoInput          bool `json:"-"` // Negotiated by the server.
-	MediaOutput         bool `json:"-"` // Negotiated by the server.
-	AllowRecall         bool `json:"-"` // Negotiated by the server.
-	NoAntigravity       bool `json:"-"` // Covers implicit selections via a profile or session.
-	NoProfileCandidates bool `json:"-"` // Applies to resolved profiles, including delegated tasks.
-}
-
 func (p StartTurnParams) hasSelection() bool {
-	return p.Driver != nil || p.Provider != nil || p.Model != nil || p.Mode != nil || p.Effort != nil || p.Role != nil || p.ProfileRef != nil
+	return p.Driver != nil || p.Provider != nil || p.Model != nil || p.Mode != nil || p.PermissionTier != nil || p.Effort != nil || p.Role != nil || p.ProfileRef != nil ||
+		p.SystemPrompt != nil || p.SubagentModel != nil || p.SkipHistoryMedia != nil
 }
 
 func (turn gatedTurnFields) hasSelection() bool {
 	o := turn.fields
-	return o["driver"] != nil || o["provider"] != nil || o["model"] != nil || o["mode"] != nil || o["effort"] != nil || o["role"] != nil || o["profile_ref"] != nil
+	return o["driver"] != nil || o["provider"] != nil || o["model"] != nil || o["mode"] != nil || o["permission_tier"] != nil || o["effort"] != nil || o["role"] != nil || o["profile_ref"] != nil ||
+		o["system_prompt"] != nil || o["subagent_model"] != nil || o["skip_history_media"] != nil
+}
+
+func checkTurnOverrides(prompt, model *string) error {
+	if prompt != nil && (!utf8.ValidString(*prompt) || len(*prompt) > MaxSystemPromptBytes) {
+		return driver.RulesError
+	}
+	if model != nil && !workflow.ValidModel(*model) {
+		return driver.InvalidSelection
+	}
+	return nil
+}
+
+func (o object) takeTurnOverrides(prompt, model **string, skip **bool) error {
+	for key, dst := range map[string]any{"system_prompt": prompt, "subagent_model": model, "skip_history_media": skip} {
+		if raw := o[key]; raw != nil {
+			if !pairedSurrogates(raw) {
+				return errFrameUTF8
+			}
+			if err := o.take(key, dst); err != nil {
+				return err
+			}
+		}
+	}
+	return checkTurnOverrides(*prompt, *model)
+}
+
+func (p StartTurnParams) ValidatePermissionTier() error {
+	if p.PermissionTier != nil {
+		tier := driver.PermissionTier(*p.PermissionTier)
+		if !tier.Valid() || p.Mode != nil && tier.Mode() != driver.Mode(*p.Mode) {
+			return driver.InvalidSelection
+		}
+	}
+	return nil
 }
 
 func parseTurnFields(raw json.RawMessage) (object, error) {
@@ -152,43 +91,6 @@ func (p StartTurnParams) ValidateTimeout() error {
 		return errors.New("localipc: timeout_ms must be an integer in 1..86400000")
 	}
 	return nil
-}
-
-type ApprovalParams struct {
-	TreeID     string `json:"tree_id"`
-	TaskID     string `json:"task_id"`
-	ApprovalID string `json:"approval_id"`
-	Decision   string `json:"decision"`
-}
-
-type QuestionParams struct {
-	TreeID     string `json:"tree_id"`
-	TaskID     string `json:"task_id"`
-	QuestionID string `json:"question_id"`
-	Answer     string `json:"answer"`
-}
-
-type SubscribeParams struct {
-	TreeID   string `json:"tree_id"`
-	AfterSeq int64  `json:"after_seq,string"`
-}
-
-type UnsubscribeParams struct {
-	SubscriptionID string `json:"subscription_id"`
-}
-
-type StatusResult struct {
-	State string `json:"state"`
-}
-
-type StartTurnResult struct {
-	TreeID string `json:"tree_id"`
-	RunID  string `json:"run_id"`
-}
-
-type SubscribeResult struct {
-	Mode    string `json:"mode"`
-	HeadSeq int64  `json:"head_seq,string"`
 }
 
 // Host executes Core commands. Calls may run concurrently across requests.
@@ -237,6 +139,7 @@ func decodeRequest(o object, mode requestParamsMode, frameBytes int) (Frame, err
 	}
 	payloadBytes := frameBytes - frameHeaderSize
 	if payloadBytes > MaxPayloadBytes && req.Method != methodStartTurn &&
+		(req.Method != WorkflowStart || payloadBytes > MaxTurnPayloadBytes) &&
 		(req.Method != PrepareHandoff || payloadBytes > MaxHandoffPreviewPayloadBytes) {
 		return nil, ErrFrameSize
 	}
@@ -246,11 +149,11 @@ func decodeRequest(o object, mode requestParamsMode, frameBytes int) (Frame, err
 	}
 	envelope := map[string]any{"instance_id": &req.InstanceID, "request_id": &req.RequestID}
 	deferParams := mode == deferAllParams || mode == deferGatedParams &&
-		(sharedContextMethod(req.Method) || steeringMethod(req.Method) || req.Method == RootView || req.Method == ListRoots || req.Method == RootHistory || taskHistoryMethod(req.Method) || req.Method == CancelTask ||
-			sessionManageMethod(req.Method) || workspaceIndexMethod(req.Method) || executionIndexMethod(req.Method) || workspaceGitMethod(req.Method) || configCapability(req.Method) != "" ||
-			profileCapability(req.Method) != "" || req.Method == ProfilePreflight || workflowCapability(req.Method) != "" ||
+		(sharedContextMethod(req.Method) || steeringMethod(req.Method) || req.Method == RootView || req.Method == GetCommandReceipt || req.Method == ListRoots || req.Method == RootHistory || rootTurnsMethod(req.Method) || taskHistoryMethod(req.Method) || req.Method == CancelTask ||
+			sessionManageMethod(req.Method) || checkpointMethod(req.Method) || rootWorktreeMethod(req.Method) || workspaceIndexMethod(req.Method) || executionIndexMethod(req.Method) || workspaceGitMethod(req.Method) || configMethod(req.Method) ||
+			profileMethod(req.Method) || req.Method == ProfilePreflight || workflowMethod(req.Method) ||
 			req.Method == WorkflowStart || workflowViewMethod(req.Method) || workflowControlMethod(req.Method) ||
-			mediaCapability(req.Method) != "" || inspectionMethod(req.Method) || logs)
+			mediaMethod(req.Method) || inspectionMethod(req.Method) || logs)
 	if deferParams {
 		// The server checks the instance and connection gates before the parameters.
 		raw = o["params"]
@@ -267,11 +170,17 @@ func decodeRequest(o object, mode requestParamsMode, frameBytes int) (Frame, err
 	if !validRequestID(req.RequestID) {
 		return nil, errors.New("localipc: invalid request_id")
 	}
+	if req.Method == WorkflowStart && payloadBytes > MaxPayloadBytes {
+		fields, err := parseObject(raw)
+		if err != nil || payloadBytes-encodedTextBytes(fields["input"]) > MaxPayloadBytes {
+			return nil, ErrFrameSize
+		}
+	}
 	if (req.Method == ProfilePreflight || workflowViewMethod(req.Method) || executionIndexMethod(req.Method)) && frameBytes > MaxPayloadBytes {
 		return nil, ErrFrameSize
 	}
 	if chunkedUpload(req.Method) && frameBytes > MaxPayloadBytes ||
-		workspaceGitMethod(req.Method) && frameBytes+maxRequestID-len(req.RequestID) > MaxPayloadBytes {
+		(checkpointMethod(req.Method) || workspaceGitMethod(req.Method) || rootWorktreeMethod(req.Method) || rootTurnsMethod(req.Method)) && frameBytes+maxRequestID-len(req.RequestID) > MaxPayloadBytes {
 		if !deferParams {
 			return nil, ErrFrameSize
 		}
@@ -283,7 +192,7 @@ func decodeRequest(o object, mode requestParamsMode, frameBytes int) (Frame, err
 		req.Params = raw
 		return req, nil
 	}
-	if mediaCapability(req.Method) != "" {
+	if mediaMethod(req.Method) {
 		var err error
 		req.Params, err = decodeMediaParams(req.Method, raw)
 		return req, err
@@ -298,12 +207,12 @@ func decodeRequest(o object, mode requestParamsMode, frameBytes int) (Frame, err
 		req.Params, err = decodeWorkflowControlParams(req.Method, raw)
 		return req, err
 	}
-	if workflowCapability(req.Method) != "" {
+	if workflowMethod(req.Method) {
 		var err error
 		req.Params, err = decodeWorkflowParams(req.Method, raw)
 		return req, err
 	}
-	if profileCapability(req.Method) != "" {
+	if profileMethod(req.Method) {
 		var err error
 		req.Params, err = decodeProfileParams(req.Method, raw)
 		if err != nil {
@@ -351,7 +260,7 @@ func decodeRequest(o object, mode requestParamsMode, frameBytes int) (Frame, err
 		req.Params = params
 		return req, nil
 	}
-	if configCapability(req.Method) != "" {
+	if configMethod(req.Method) {
 		var err error
 		req.Params, err = decodeConfigParams(req.Method, raw)
 		return req, err
@@ -361,13 +270,14 @@ func decodeRequest(o object, mode requestParamsMode, frameBytes int) (Frame, err
 	if req.Method == methodStartTurn {
 		params, err = parseTurnFields(raw)
 		media := hasAttachments(params)
-		if payloadBytes > MaxPayloadBytes && (params["handoff"] == nil || media) {
+		// Only the escaped input (and a confirmed handoff body) gets extra
+		// space. All keys, quotes, attachments and overrides share the envelope.
+		if params["handoff"] == nil && (payloadBytes > MaxTurnPayloadBytes ||
+			payloadBytes-encodedTextBytes(params["input"]) > MaxPayloadBytes) {
 			return nil, ErrFrameSize
 		}
 		if params["profile_ref"] != nil || media || params["effort"] != nil || params["handoff"] != nil {
-			if params["profile_ref"] != nil && frameBytes > MaxPayloadBytes {
-				err = ErrFrameSize
-			} else if media && (err != nil || !pairedSurrogates(raw)) {
+			if media && (err != nil || !pairedSurrogates(raw)) {
 				err = errMediaParams
 			} else if params["profile_ref"] != nil && !pairedSurrogates(raw) {
 				err = errProfileParams
@@ -384,7 +294,7 @@ func decodeRequest(o object, mode requestParamsMode, frameBytes int) (Frame, err
 		if err != nil {
 			return nil, err
 		}
-		if mode == strictParams && payloadBytes > MaxPayloadBytes {
+		if mode == strictParams && turn.Handoff != nil && payloadBytes > MaxPayloadBytes {
 			if code := turn.handoffError(); code != "" {
 				return nil, CommandError(code)
 			}
@@ -419,6 +329,8 @@ func decodeParams(method string, o object, raw json.RawMessage) (any, error) {
 	switch method {
 	case methodPing:
 		return Empty{}, o.decode(nil, nil)
+	case GetCommandReceipt:
+		return decodeReceiptParams(o)
 	case LatestRoot:
 		return decodeLatestRootParams(o)
 	case RootView:
@@ -434,8 +346,14 @@ func decodeParams(method string, o object, raw json.RawMessage) (any, error) {
 	case ProfileUsage:
 		return decodeProfileUsageParams(o)
 	case ListWorkflowRuns:
-		p, err := decodeListSessionsParams(o)
-		return ListWorkflowRunsParams(p), err
+		return decodeListWorkflowRunsParams(o)
+	case TurnDiff, RewindPreview, RewindApply, WorkflowGatePreview, WorkflowGateAnswer:
+		if !pairedSurrogates(raw) {
+			return nil, errCheckpoint
+		}
+		return decodeCheckpointParams(method, o)
+	case RootWorktreeBranches, RootWorktreeCreate, RootWorktreeDiff, RootWorktreeClean:
+		return decodeRootWorktreeParams(method, o)
 	case WorkspaceDiff:
 		return decodeWorkspaceDiffParams(o)
 	case WorkspaceGitSummary:
@@ -444,6 +362,10 @@ func decodeParams(method string, o object, raw json.RawMessage) (any, error) {
 		return decodeSteeringParams(method, o)
 	case RootHistory:
 		return decodeRootHistoryParams(o)
+	case RootTurns:
+		return decodeRootTurnsParams(o)
+	case RootTurnItems:
+		return decodeRootTurnItemsParams(o)
 	case ReadSharedContext:
 		return decodeReadSharedContext(o)
 	case UpdateSharedContext:
@@ -509,6 +431,9 @@ func decodeParams(method string, o object, raw json.RawMessage) (any, error) {
 
 func decodeStartTurn(o object, payloadBytes int) (StartTurnParams, error) {
 	var p StartTurnParams
+	if err := o.takeTurnOverrides(&p.SystemPrompt, &p.SubagentModel, &p.SkipHistoryMedia); err != nil {
+		return p, err
+	}
 	if raw := o["attachments"]; raw != nil {
 		if o["handoff"] != nil {
 			return p, errMediaParams
@@ -519,7 +444,6 @@ func decodeStartTurn(o object, payloadBytes int) (StartTurnParams, error) {
 		}
 		delete(o, "attachments")
 	}
-	var input any = &p.Input
 	if raw := o["handoff"]; raw != nil {
 		if !validHandoffTargetText(o) {
 			return p, errFrameUTF8
@@ -529,19 +453,24 @@ func decodeStartTurn(o object, payloadBytes int) (StartTurnParams, error) {
 			return p, err
 		}
 		delete(o, "handoff")
-		input = (*unicodeText)(&p.Input)
 	}
-	err := o.decode(map[string]any{"workspace": &p.Workspace, "input": input},
+	err := o.decode(map[string]any{"workspace": &p.Workspace, "input": (*unicodeText)(&p.Input)},
 		map[string]any{
 			"session_id": &p.SessionID, "driver": &p.Driver, "provider": &p.Provider,
-			"model": &p.Model, "mode": &p.Mode, "effort": &p.Effort, "role": &p.Role, "timeout_ms": &p.TimeoutMS,
+			"model": &p.Model, "mode": &p.Mode, "permission_tier": &p.PermissionTier, "effort": &p.Effort, "role": &p.Role, "timeout_ms": &p.TimeoutMS,
 			"profile_ref": &p.ProfileRef, "prompt_language": &p.PromptLanguage,
 		})
 	if err != nil {
 		return p, err
 	}
+	if len(p.Input) > MaxInputBytes {
+		return p, CommandError("invalid_input")
+	}
 	if p.Effort != nil && !pairedSurrogates(o["effort"]) || p.Role != nil && !pairedSurrogates(o["role"]) {
 		return p, errFrameUTF8
+	}
+	if err := p.ValidatePermissionTier(); err != nil {
+		return p, err
 	}
 	return p, p.ValidateTimeout()
 }
@@ -620,9 +549,9 @@ func decodeResult(o object, frameBytes int) (Frame, error) {
 	}
 
 	switch {
-	case value[SharedContext] != nil:
+	case value["shared_context"] != nil:
 		var v ReadSharedContextResult
-		err = value.decode(map[string]any{SharedContext: &v.SharedContext}, nil)
+		err = value.decode(map[string]any{"shared_context": &v.SharedContext}, nil)
 		result.Value = v
 	case value["source"] != nil:
 		result.Value, err = decodePreparedHandoff(value)
@@ -694,8 +623,23 @@ func decodeResult(o object, frameBytes int) (Frame, error) {
 		result.Value, err = decodeInspectionResult(value, OfficialModelsDiscover)
 	case value[ACPInspect] != nil:
 		result.Value, err = decodeInspectionResult(value, ACPInspect)
+	case value["command_receipt"] != nil:
+		var v GetCommandReceiptResult
+		if err = value.decode(map[string]any{"command_receipt": &v.CommandReceipt}, nil); err == nil {
+			err = v.CommandReceipt.validate()
+		}
+		result.Value = v
 	case value["roots"] != nil:
 		result.Value, err = decodeListRootsResult(value)
+	case value["checkpoint"] != nil:
+		var v CheckpointResult
+		err = value.decode(map[string]any{"checkpoint": &v.Checkpoint}, nil)
+		if frameBytes > MaxPayloadBytes || (v.Checkpoint.Method == RewindApply || v.Checkpoint.Method == WorkflowGateAnswer) && frameBytes > maxReceiptBytes {
+			return nil, ErrFrameSize
+		}
+		result.Value = v
+	case value[RootWorktreeBranches] != nil || value[RootWorktreeCreate] != nil || value[RootWorktreeDiff] != nil || value[RootWorktreeClean] != nil:
+		result.Value, err = decodeRootWorktreeResult(value, frameBytes+maxRequestID-len(result.RequestID))
 	case value[WorkspaceGitSummary] != nil:
 		if frameBytes+maxRequestID-len(result.RequestID) > MaxPayloadBytes {
 			return nil, ErrFrameSize
@@ -719,6 +663,19 @@ func decodeResult(o object, frameBytes int) (Frame, error) {
 		var root RootViewResult
 		err = value.decode(map[string]any{RootView: &root.RootView}, nil)
 		result.Value = root
+	case value[RootTurns] != nil || value[RootTurnItems] != nil:
+		if frameBytes+maxRequestID-len(result.RequestID) > RootHistoryFrameBytes {
+			return nil, ErrFrameSize
+		}
+		if value[RootTurns] != nil {
+			var root RootTurnsResult
+			err = value.decode(map[string]any{RootTurns: &root.RootTurns}, nil)
+			result.Value = root
+		} else {
+			var root RootTurnItemsResult
+			err = value.decode(map[string]any{RootTurnItems: &root.RootTurnItems}, nil)
+			result.Value = root
+		}
 	case value[RootHistory] != nil:
 		if frameBytes+maxRequestID-len(result.RequestID) > RootHistoryFrameBytes {
 			return nil, ErrFrameSize
@@ -756,7 +713,7 @@ func decodeResult(o object, frameBytes int) (Frame, error) {
 		result.Value = handoff
 	case value["state"] != nil:
 		var status StatusResult
-		err = value.decode(map[string]any{"state": &status.State}, nil)
+		err = value.decode(map[string]any{"state": &status.State}, map[string]any{"head_seq": (*wireSequence)(&status.HeadSeq)})
 		result.Value = status
 	case value["root_id"] != nil:
 		var latest LatestRootResult
@@ -849,20 +806,13 @@ func signature(req Request) requestSignature {
 }
 
 type receipt struct {
-	preview           bool // connection-local prepare_handoff read
-	signature         requestSignature
-	videoInput        bool // Keep the original permission for opaque attachment and session IDs.
-	mediaOutput       bool // Not part of the wire parameters or their signature.
-	allowRecall       bool
-	antigravity       bool
-	profileCandidates bool
-	localCommand      bool
-	officialModels    bool
-	localEfforts      bool
-	done              chan struct{}
-	bytes             []byte // both encodings are immutable once done closes
-	detailedBytes     []byte
-	history           *historyReply // only for a connection-local history read
+	preview       bool // connection-local prepare_handoff read
+	signature     requestSignature
+	grants        int64
+	done          chan struct{}
+	bytes         []byte // both encodings are immutable once done closes
+	detailedBytes []byte
+	history       *historyReply // only for a connection-local history read
 }
 
 // WaitWrites waits for every write registered at the time of the call. A
@@ -891,21 +841,12 @@ func (s *Server) WaitWrites(ctx context.Context) error {
 func (s *Server) registerWrite(req Request) (*receipt, string) {
 	var handoffError string
 	var videoInput, mediaOutput, allowRecall, antigravity, profileCandidates bool
-	var localCommand, officialModels, localEfforts bool
+	var config configGrants
 	switch p := req.Params.(type) {
+	case ConfigInitParams:
+		config = configWriteGrants(p, configGrants{})
 	case ConfigApplyParams:
-		// A sparse edit can depend on the saved declaration. Its receipt
-		// cannot be recovered on a connection missing the original grant.
-		localCommand = !p.NoLocalCommand
-		for _, op := range p.Ops {
-			if _, set := op.Fields["model_efforts"]; !set || localCommandFields(op.Fields) {
-				continue // Explicit local settings are checked before registration.
-			}
-			officialModels = !p.NoOfficialModels
-			if configStringField(op.Fields, "driver") == "" {
-				localEfforts = localCommand && !p.NoTurnEffort
-			}
-		}
+		config = configWriteGrants(p, configGrants{local: !p.NoLocalCommand, official: !p.NoOfficialModels, efforts: !p.NoTurnEffort})
 	case ModelRuleSaveParams:
 		profileCandidates = p.Draft.ProfileRef != nil && !p.Draft.NoProfileCandidates
 		antigravity = p.Draft.ProfileRef != nil && !p.Draft.NoAntigravity
@@ -928,56 +869,23 @@ func (s *Server) registerWrite(req Request) (*receipt, string) {
 	case WorkflowDecideParams:
 		profileCandidates = p.Action != "terminate" && !p.NoProfileCandidates
 	}
-	// Never expand an over-limit input again for the canonical signature.
-	// An invalid handoff cannot be identical to any registered write.
-	var key requestSignature
-	if handoffError == "" {
-		key = signature(req)
-	}
-	s.writeMu.Lock()
-	if existing, ok := s.writes[req.RequestID]; ok {
-		s.writeMu.Unlock()
-		if handoffError != "" || existing.signature != key {
-			return nil, "request_id_conflict"
-		}
-		// Handoffs, drawing-capable starts and steers need identical grants. Other
-		// writes retain the original rule that a retry must not lose access.
-		turn, _ := req.Params.(StartTurnParams)
-		changed := func(before, after bool) bool {
-			return before != after && (turn.Handoff != nil || mediaOutput || before || req.Method == SteerTurn)
-		}
-		if existing.allowRecall != allowRecall || existing.localCommand && !localCommand || existing.officialModels && !officialModels ||
-			existing.localEfforts && !localEfforts ||
-			existing.mediaOutput != mediaOutput || changed(existing.videoInput, videoInput) ||
-			changed(existing.antigravity, antigravity) || changed(existing.profileCandidates, profileCandidates) {
-			return nil, "unsupported_command"
-		}
-		return existing, ""
-	}
-	if handoffError != "" {
-		s.writeMu.Unlock()
-		return nil, handoffError
-	}
-	if len(s.writes) == maxWriteIDs {
-		s.writeMu.Unlock()
-		return nil, "idempotency_full"
-	}
-	r := &receipt{signature: key, videoInput: videoInput, mediaOutput: mediaOutput, allowRecall: allowRecall,
-		localCommand: localCommand, officialModels: officialModels, localEfforts: localEfforts,
-		antigravity: antigravity, profileCandidates: profileCandidates, done: make(chan struct{})}
-	s.writes[req.RequestID] = r
-	s.writeMu.Unlock()
-
-	go func() {
-		value, err := executeWrite(s.host, req)
-		r.bytes, r.detailedBytes = encodeReply(req.RequestID, value, err, maxReceiptBytes)
-		close(r.done)
-	}()
-	return r, ""
+	grants := commandGrants(videoInput, mediaOutput, allowRecall, antigravity, profileCandidates, config)
+	return s.admitWrite(req, grants, handoffError)
 }
 
-func executeWrite(host Host, req Request) (any, error) {
+func executeWrite(ctx context.Context, host Host, req Request) (any, error) {
+	if scoped, ok := host.(interface{ CommandHost(context.Context) Host }); ok {
+		host = scoped.CommandHost(ctx)
+	}
 	switch p := req.Params.(type) {
+	case CheckpointParams:
+		return checkedCheckpoint(host, ctx, req.Method, p)
+	case RootWorktreeCreateParams:
+		v, err := host.(rootWorktreeHost).RootWorktreeCreate(p)
+		return v, rootWorktreeError(err, p.matches(v))
+	case RootWorktreeCleanParams:
+		v, err := host.(rootWorktreeHost).RootWorktreeClean(p)
+		return v, rootWorktreeError(err, p.matches(v))
 	case ModelRuleSaveParams:
 		return host.(modelRulesHost).ModelRuleSave(p)
 	case MediaUploadBeginParams:
@@ -1000,7 +908,7 @@ func executeWrite(host Host, req Request) (any, error) {
 		return host.(configManageHost).CredentialDelete(p)
 	case WorkflowStartParams:
 		result, err := host.(workflowsRunHost).WorkflowStart(p)
-		return result, workflowStartError(err)
+		return result, startReceiptError(WorkflowStart, workflowStartError(err))
 	case WorkflowDecideParams:
 		return Empty{}, workflowControlError(host.(workflowsControlHost).WorkflowDecide(p))
 	case WorkflowResolveRunParams:
@@ -1008,14 +916,14 @@ func executeWrite(host Host, req Request) (any, error) {
 	case StartTurnParams:
 		result, err := host.StartTurn(p)
 		if p.Handoff != nil && p.Handoff.Context != nil {
-			return result, sharedContextError(err)
+			return result, startReceiptError(methodStartTurn, sharedContextError(err))
 		}
 		if p.ProfileRef != nil || p.NeedsMediaPrivacy(p.VideoInput, p.MediaOutput) {
-			return result, profileUseError(err)
+			return result, startReceiptError(methodStartTurn, profileUseError(err))
 		}
 		return result, err
 	case UpdateSharedContextParams:
-		return Empty{}, sharedContextError(host.(sharedContextHost).UpdateSharedContext(context.Background(), p))
+		return Empty{}, sharedContextError(host.(sharedContextHost).UpdateSharedContext(ctx, p))
 	case SteerTurnParams:
 		v, err := host.(steeringHost).SteerTurn(req.RequestID, p)
 		if err == nil && (v.SteerID != req.RequestID || v.QueuedSeq <= max(p.StartSeq, p.BindingSeq)) {
@@ -1030,9 +938,15 @@ func executeWrite(host Host, req Request) (any, error) {
 		return Empty{}, cancelTaskError(host.(taskCancelHost).CancelTask(p))
 	// The host owns accepted writes. Only the receipt waiter belongs to the connection.
 	case RenameRootParams:
-		return Empty{}, sessionManageError(host.(sessionManageHost).RenameRoot(context.Background(), p))
+		return Empty{}, sessionManageError(host.(sessionManageHost).RenameRoot(ctx, p))
+	case SetRootArchivedParams:
+		return Empty{}, sessionManageError(host.(sessionArchiveHost).SetRootArchived(ctx, p))
+	case SetRootPinnedParams:
+		return Empty{}, sessionManageError(host.(sessionPinHost).SetRootPinned(ctx, p))
+	case ResolveRootRunParams:
+		return Empty{}, sessionManageError(host.(sessionResolveHost).ResolveRootRun(ctx, p))
 	case DeleteRootParams:
-		return Empty{}, sessionManageError(host.(sessionManageHost).DeleteRoot(context.Background(), p))
+		return Empty{}, sessionManageError(host.(sessionManageHost).DeleteRoot(ctx, p))
 	case profileParams:
 		return writeProfile(host.(profilesManageHost), p)
 	case workflowParams:

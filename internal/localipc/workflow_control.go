@@ -6,14 +6,7 @@ import (
 	"strings"
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
-	"github.com/yyZe0122/starscode/v2/internal/promptlang"
 	"github.com/yyZe0122/starscode/v2/internal/workflow"
-)
-
-const (
-	WorkflowsControl   = "workflows_control"
-	WorkflowDecide     = "workflow_decide"
-	WorkflowResolveRun = "workflow_resolve_run"
 )
 
 type workflowsControlHost interface {
@@ -23,42 +16,6 @@ type workflowsControlHost interface {
 
 func workflowControlMethod(method string) bool {
 	return method == WorkflowDecide || method == WorkflowResolveRun
-}
-
-type WorkflowDecideParams struct {
-	PromptLanguage   promptlang.Language  `json:"prompt_language,omitempty"`
-	Workspace        string               `json:"workspace"`
-	TreeID           string               `json:"tree_id"`
-	PendingID        string               `json:"pending_id"`
-	ExpectedStateSeq int64                `json:"expected_state_seq,string"`
-	Action           string               `json:"action"`
-	Args             WorkflowDecisionArgs `json:"args"`
-
-	NoProfileCandidates bool `json:"-"` // Only the deciding connection can authorize the next run.
-}
-
-// WorkflowDecisionArgs carries the user's next input. Only the host creates
-// the immutable copy and its digest for the committed control record.
-type WorkflowDecisionArgs struct {
-	NodeID           string         `json:"node_id,omitempty"`
-	EdgeID           string         `json:"edge_id,omitempty"`
-	ReviewSeq        int64          `json:"review_seq,omitempty,string"`
-	MaxTotalAttempts *int           `json:"max_total_attempts,omitempty"`
-	MaxRetries       map[string]int `json:"max_retries,omitzero"`
-	MaxReworks       map[string]int `json:"max_reworks,omitzero"`
-	Model            string         `json:"model,omitempty"`
-	Input            string         `json:"input,omitempty"`
-}
-
-type WorkflowResolveRunParams struct {
-	Workspace        string `json:"workspace"`
-	TreeID           string `json:"tree_id"`
-	RunID            string `json:"run_id"`
-	PendingID        string `json:"pending_id"`
-	ExpectedStateSeq int64  `json:"expected_state_seq,string"`
-	State            string `json:"state"`
-	Confirmed        bool   `json:"confirmed"`
-	Terminate        bool   `json:"terminate,omitempty"`
 }
 
 func decodeWorkflowControlParams(method string, raw json.RawMessage) (any, error) {

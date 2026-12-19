@@ -40,8 +40,8 @@ func TestConfigWritesRecoverOnlyWithinOneGeneration(t *testing.T) {
 			t.Run(method+"/"+id, func(t *testing.T) {
 				ctx := testContext(t)
 				host := &configReceiptHost{}
-				caps := []string{localipc.ConfigManage}
-				server, err := localipc.NewServer(instance, caps, host)
+				caps := []string{localipc.GroupProfiles}
+				server, err := localipc.NewServer(instance, localipc.ModePersistent, caps, host, ipcTestStore(t))
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -51,7 +51,7 @@ func TestConfigWritesRecoverOnlyWithinOneGeneration(t *testing.T) {
 				provider := providerconfig.NewProvider{ID: "http", Fields: providerconfig.Fields{"options": options, "models": models}}
 				apply := localipc.ConfigApplyParams{ExpectedRevision: "r", Ops: []providerconfig.Operation{{Op: "put_provider", ProviderID: "http", Fields: provider.Fields}}}
 				target := providerconfig.CredentialTarget{ProviderID: "http", Field: "apiKey"}
-				client, err := coreclient.Open(ctx, receiptPipe(t, ctx, server, capture, true), coreclient.Handshake{MaxMinor: 7, OptionalCapabilities: caps},
+				client, err := coreclient.Open(ctx, receiptPipe(t, ctx, server, capture, true), coreclient.Handshake{OptionalCapabilities: caps},
 					func(ctx context.Context) (net.Conn, error) {
 						options["apiKey"] = "{env:OTHER}"
 						models["m"]["name"] = "changed"
@@ -59,7 +59,7 @@ func TestConfigWritesRecoverOnlyWithinOneGeneration(t *testing.T) {
 						retry := server
 						if id != instance {
 							var err error
-							retry, err = localipc.NewServer(id, caps, host)
+							retry, err = localipc.NewServer(id, localipc.ModePersistent, caps, host, ipcTestStore(t))
 							if err != nil {
 								return nil, err
 							}

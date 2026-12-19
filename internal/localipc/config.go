@@ -2,6 +2,7 @@ package localipc
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"slices"
@@ -9,18 +10,6 @@ import (
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
-)
-
-const (
-	ConfigCatalog     = "config_catalog"
-	ConfigManage      = "config_manage"
-	OfficialLocalAuth = "official_local_auth"
-	ACPLocalCommand   = "acp_local_command"
-	ConfigGet         = "config_get"
-	ConfigApply       = "config_apply"
-	ConfigInit        = "config_init"
-	CredentialSet     = "credential_set"
-	CredentialDelete  = "credential_delete"
 )
 
 type configCatalogHost interface {
@@ -35,137 +24,65 @@ type configManageHost interface {
 	CredentialDelete(CredentialDeleteParams) (ConfigWriteResult, error)
 }
 
-type ConfigCatalogParams struct {
-	View   string `json:"view"`
-	Cursor string `json:"cursor,omitempty"`
-}
-
-type ConfigGetParams struct {
-	ProviderID string `json:"provider_id,omitempty"`
-	ModelKey   string `json:"model_key,omitempty"`
-	Roles      bool   `json:"roles,omitempty"`
-}
-
 // An editable view from a peer that ignored the request must not look like
 // an empty registry. Ordinary reads must not expose the registry either.
-type configGetReply struct{ roles bool }
+type configGetReply struct{ roles, mcp bool }
 
-func (p ConfigGetParams) configReply() configGetReply { return configGetReply{roles: p.Roles} }
+func (p ConfigGetParams) configReply() configGetReply {
+	return configGetReply{roles: p.Roles, mcp: p.MCP}
+}
 
 func (p configGetReply) matches(value any) bool {
 	r, ok := value.(ConfigGetResult)
-	return ok && (!p.roles || r.Config.Provider == nil && r.Config.Model == nil) &&
+	return ok && r.Config.MCPProbe == nil && (!(p.roles || p.mcp) || r.Config.Provider == nil && r.Config.Model == nil) &&
+		(r.Config.MCP != nil) == (p.mcp && r.Config.State == "editable") &&
 		(r.Config.Roles != nil) == (p.roles && r.Config.State == "editable")
 }
 
-type ConfigApplyParams struct {
-	ExpectedRevision string                     `json:"expected_revision"`
-	Ops              []providerconfig.Operation `json:"ops"`
-	// Sparse edits can inherit the profile. Core checks the saved declaration
-	// under its revision lock using only these connection-derived restrictions.
-	NoLocalCommand   bool `json:"-"`
-	NoOfficialModels bool `json:"-"`
-	NoTurnEffort     bool `json:"-"`
-}
-
-type ConfigInitParams struct {
-	ExpectedRevision string                     `json:"expected_revision"`
-	Provider         providerconfig.NewProvider `json:"provider"`
-	Main             string                     `json:"main"`
-}
-
-type CredentialSetParams struct {
-	ExpectedRevision string                          `json:"expected_revision"`
-	Target           providerconfig.CredentialTarget `json:"target"`
-	Key              string                          `json:"key"`
-	Value            string                          `json:"value"`
-}
-
-type CredentialDeleteParams struct {
-	ExpectedRevision string                          `json:"expected_revision"`
-	Target           providerconfig.CredentialTarget `json:"target"`
-	Key              string                          `json:"key"`
-}
-
-type ConfigCatalogResult struct {
-	Catalog CatalogPage `json:"catalog"`
-}
-
-type CatalogPage struct {
-	View       string            `json:"view"`
-	Basis      string            `json:"basis"`
-	Main       string            `json:"main"`
-	Models     map[string]string `json:"models,omitempty"`
-	Items      []CatalogItem     `json:"items"`
-	NextCursor string            `json:"next_cursor,omitempty"`
-}
-
-type CatalogItem struct {
-	DisplayName  string              `json:"display_name"`
-	Enabled      bool                `json:"enabled"`
-	UsageAccess  bool                `json:"usage_access"`
-	ProviderID   string              `json:"provider_id"`
-	Driver       string              `json:"driver"`
-	Model        string              `json:"model,omitempty"`
-	Name         string              `json:"name,omitempty"`
-	Efforts      []string            `json:"efforts,omitempty"`
-	Manual       bool                `json:"manual"`
-	Capabilities CatalogCapabilities `json:"capabilities"`
-}
-
-type CatalogCapabilities struct {
-	Root      Capability `json:"root"`
-	Plan      Capability `json:"plan"`
-	Explore   Capability `json:"explore"`
-	Child     Capability `json:"child"`
-	HostTasks Capability `json:"host_tasks"`
-	Worktree  Capability `json:"worktree"`
-	Web       Capability `json:"web"`
-	Resume    Capability `json:"resume"`
-	Handoff   Capability `json:"handoff"`
-}
-
-type Capability struct {
-	State      string   `json:"state"`
-	Reason     string   `json:"reason"`
-	Conditions []string `json:"conditions,omitempty"`
-}
-
-type ConfigGetResult struct {
-	Config ConfigView `json:"config"`
-}
-
-type ConfigView struct {
-	providerconfig.Inspection
-	ActiveFile      *string `json:"active_file"`
-	SavedRevision   string  `json:"saved_revision"`
-	RuntimeRevision *string `json:"runtime_revision"`
-	RestartRequired bool    `json:"restart_required"`
-}
-
-type ConfigWriteResult struct {
-	ConfigWrite ConfigWriteReceipt `json:"config_write"`
-}
-
-type ConfigWriteReceipt struct {
-	SavedRevision   string `json:"saved_revision"`
-	RestartRequired bool   `json:"restart_required"`
-}
-
-func configCapability(method string) string {
-	switch method {
-	case ModelRuleGet, ModelRulePreview, ModelRuleSave:
-		return ModelRules
-	case ConfigCatalog:
-		return ConfigCatalog
-	case ConfigGet, ConfigApply, ConfigInit, CredentialSet, CredentialDelete:
-		return ConfigManage
+func (s *PermissionRuleSummary) UnmarshalJSON(raw []byte) error {
+	o, err := parseObject(raw)
+	*s = PermissionRuleSummary{}
+	if err != nil || o.decode(map[string]any{"sha256": &s.SHA256, "restricted": &s.Restricted},
+		map[string]any{"denied_tools": &s.DeniedTools}) != nil ||
+		o["denied_tools"] != nil && s.DeniedTools == "" || !s.Valid() {
+		return driver.InvalidSelection
 	}
-	return ""
+	return nil
 }
 
-func (h HelloAck) supportsConfig(capability string) bool {
-	return h.Minor >= 7 && slices.Contains(h.Capabilities, capability)
+func (s PermissionRuleSummary) Valid() bool {
+	if !driver.ValidProfileRevision(s.SHA256) {
+		return false
+	}
+	if s.DeniedTools == "" {
+		return true
+	}
+	last := ""
+	for name := range strings.SplitSeq(s.DeniedTools, ",") {
+		if !s.Restricted || name <= last {
+			return false
+		}
+		switch name {
+		case "read", "write", "edit", "glob", "grep", "shell", "mcp", "task", "list_models", "ask_user",
+			"skills_list", "skill_view", "web_search", "web_extract", "generate_image", "recall_context":
+			last = name
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func modelRuleMethod(method string) bool {
+	return method == ModelRuleGet || method == ModelRulePreview || method == ModelRuleSave
+}
+
+func configMethod(method string) bool {
+	switch method {
+	case ConfigCatalog, ConfigGet, ConfigApply, ConfigInit, CredentialSet, CredentialDelete, MCPProbe:
+		return true
+	}
+	return modelRuleMethod(method)
 }
 
 var errConfigParams = errors.New("localipc: invalid configuration parameters")
@@ -183,8 +100,7 @@ func configStringField(fields providerconfig.Fields, key string) string {
 }
 
 func allowsLocalCommand(capabilities []string) bool {
-	return slices.Contains(capabilities, ConfigManage) && slices.Contains(capabilities, OfficialLocalAuth) &&
-		slices.Contains(capabilities, ACPLocalCommand)
+	return slices.Contains(capabilities, GroupProfiles)
 }
 
 func localCommandFields(fields providerconfig.Fields) bool {
@@ -199,30 +115,44 @@ func localCommandFields(fields providerconfig.Fields) bool {
 	return (levels || prefs) && configStringField(fields, "driver") == providerconfig.ACPDriver
 }
 
-func lacksProviderAccess(capabilities []string, fields providerconfig.Fields, patch bool) bool {
-	if localCommandFields(fields) {
-		return !allowsLocalCommand(capabilities)
+type configGrants struct{ local, official, efforts bool }
+
+func availableConfigGrants(capabilities []string, method string) configGrants {
+	local := allowsLocalCommand(capabilities)
+	field := "ops.fields.model_efforts"
+	if method == ConfigInit {
+		field = "provider.fields.model_efforts"
 	}
-	id := configStringField(fields, "driver")
-	if _, present := fields["model_efforts"]; present && !allowsInspection(capabilities, OfficialModelsDiscover) {
-		// An omitted profile can still refer to a local command. Resolve
-		// the actual backend before merging each edit, inside Core.
-		return !patch || id != "" || !allowsLocalCommand(capabilities) || !slices.Contains(capabilities, TurnEffort)
-	}
-	_, auth := fields["auth_mode"]
-	_, permission := fields["permission_mode"]
-	_, models := fields["model_ids"]
-	return (auth || permission || models || id == providerconfig.AntigravityDriver) && !slices.Contains(capabilities, OfficialLocalAuth)
+	return configGrants{local: local, official: allowsField(capabilities, method, field), efforts: local}
 }
 
-func (p ConfigInitParams) lacksProviderAccess(capabilities []string) bool {
-	return lacksProviderAccess(capabilities, p.Provider.Fields, false)
-}
-
-func (p ConfigApplyParams) lacksProviderAccess(capabilities []string) bool {
-	return slices.ContainsFunc(p.Ops, func(op providerconfig.Operation) bool {
-		return op.Op == "put_provider" && lacksProviderAccess(capabilities, op.Fields, true)
-	})
+// Both writes already require profiles. An explicit official declaration
+// requires inspection. For sparse edits only Core can resolve the saved
+// provider, so bind the receipt to the grants it was allowed to use.
+func configWriteGrants(params any, available configGrants) (used configGrants) {
+	check := func(fields providerconfig.Fields, patch bool) {
+		if _, present := fields["model_efforts"]; !present || localCommandFields(fields) {
+			return
+		}
+		if patch && configStringField(fields, "driver") == "" {
+			used.official = used.official || available.official
+			used.efforts = available.local && available.efforts
+			return
+		}
+		used.official = true
+	}
+	switch p := params.(type) {
+	case ConfigInitParams:
+		check(p.Provider.Fields, false)
+	case ConfigApplyParams:
+		used.local = available.local
+		for _, op := range p.Ops {
+			if op.Op == "put_provider" {
+				check(op.Fields, true)
+			}
+		}
+	}
+	return used
 }
 
 func (p ProfileSaveParams) usesOfficialAuth() bool {
@@ -243,90 +173,56 @@ func (p StartTurnParams) MayUseAntigravity() bool {
 	return p.usesOfficialAuth() || p.Driver == nil && (p.ProfileRef != nil || p.SessionID != nil && p.Handoff == nil)
 }
 
-func (h HelloAck) SupportsAntigravity() bool {
-	return h.supportsTurnSelection() && h.supportsConfig(OfficialLocalAuth)
-}
+func (h HelloAck) SupportsAntigravity() bool { return h.Mode == ModePersistent }
 
-func (p StartTurnParams) usesTurnEffort() bool      { return p.Effort != nil }
-func (p PrepareHandoffParams) usesTurnEffort() bool { return p.Effort != nil }
-
-func configUsesTurnEffort(fields providerconfig.Fields) bool {
-	_, levels := fields["supported_efforts"]
-	_, prefs := fields["model_efforts"]
-	return levels || prefs && localCommandFields(fields)
-}
-
-func (p ConfigInitParams) usesTurnEffort() bool {
-	return configUsesTurnEffort(p.Provider.Fields)
-}
-
-func (p ConfigApplyParams) usesTurnEffort() bool {
-	return slices.ContainsFunc(p.Ops, func(op providerconfig.Operation) bool {
-		return configUsesTurnEffort(op.Fields)
-	})
-}
-
-// Enforce the extra capability on requests (including frozen retries) and
-// reject unsolicited fields on replies. Base command capabilities still apply.
-func lacksTurnEffort(capabilities []string, params any) bool {
-	if slices.Contains(capabilities, TurnEffort) {
-		return false
-	}
+func lacksOfficialAuth(h HelloAck, params any) bool {
 	switch p := params.(type) {
-	case interface{ usesTurnEffort() bool }:
-		return p.usesTurnEffort()
-	case ConfigCatalogResult:
-		return slices.ContainsFunc(p.Catalog.Items, func(item CatalogItem) bool { return item.Efforts != nil })
+	case *ConfigInitParams:
+		return lacksOfficialAuth(h, *p)
+	case *ConfigApplyParams:
+		return lacksOfficialAuth(h, *p)
+	case ConfigInitParams, ConfigApplyParams:
+		method := ConfigInit
+		if _, patch := p.(ConfigApplyParams); patch {
+			method = ConfigApply
+		}
+		available := availableConfigGrants(h.Capabilities, method)
+		return !available.local || configWriteGrants(p, available).official && !available.official
 	case ConfigGetResult:
 		v := p.Config.Provider
-		return v != nil && (v.SupportedEfforts != nil || v.ACPProfile == providerconfig.LocalCommandACPProfile && v.ModelEfforts != nil)
-	case RootViewResult:
-		return p.RootView.Effort != "" || p.RootView.EffortLocked != nil
+		return v != nil && (v.ACPProfile == providerconfig.LocalCommandACPProfile || v.ACPArgs != nil || v.ACPMode != "") && !allowsLocalCommand(h.Capabilities)
+	case ACPInspectResult:
+		return !h.Supports(GroupInspection)
+	case interface{ usesOfficialAuth() bool }:
+		return !h.SupportsAntigravity() && p.usesOfficialAuth()
 	}
 	return false
 }
 
-func lacksOfficialAuth(capabilities []string, params any) bool {
-	switch p := params.(type) {
-	case interface{ lacksProviderAccess([]string) bool }:
-		return p.lacksProviderAccess(capabilities)
-	case ConfigGetResult:
-		v := p.Config.Provider
-		return v != nil && (v.ACPProfile == providerconfig.LocalCommandACPProfile || v.ACPArgs != nil || v.ACPMode != "") && !allowsLocalCommand(capabilities)
-	case ACPInspectResult:
-		return !allowsInspection(capabilities, ACPInspect)
-	}
-	p, ok := params.(interface{ usesOfficialAuth() bool })
-	return ok && !slices.Contains(capabilities, OfficialLocalAuth) && p.usesOfficialAuth()
-}
-
-func (c *serverConn) dispatchConfig(req Request, capability string) error {
-	if capability == ConfigCatalog && !c.catalog || capability == ConfigManage && !c.manage ||
-		capability == ModelRules && !slices.Contains(c.capabilities, ModelRules) {
-		c.reply(errorReply(req.RequestID, "unsupported_command"))
-		return nil
-	}
+func (c *serverConn) dispatchConfig(ctx context.Context, req Request) error {
 	params, err := decodeConfigParams(req.Method, req.Params.(json.RawMessage))
 	if err != nil {
 		return errConfigParams
 	}
-	if capability == ModelRules {
+	if modelRuleMethod(req.Method) {
 		return c.dispatchModelRule(req, params)
 	}
-	if lacksOfficialAuth(c.capabilities, params) || lacksTurnEffort(c.capabilities, params) {
+	if lacksOfficialAuth(c.ack, params) {
 		c.reply(errorReply(req.RequestID, "unsupported_command"))
 		return nil
 	}
 	switch p := params.(type) {
+	case MCPProbeParams:
+		c.readCommand(req.RequestID, func() (any, error) {
+			r, err := c.server.host.(mcpProbeHost).MCPProbe(ctx, p)
+			if err == nil && !p.matches(r) {
+				return nil, CommandError("invalid_result")
+			}
+			return r, err
+		})
 	case ConfigCatalogParams:
 		c.readCommand(req.RequestID, func() (any, error) {
 			r, err := c.server.catalog.ConfigCatalog(p)
-			if lacksTurnEffort(c.capabilities, r) {
-				r.Catalog.Items = slices.Clone(r.Catalog.Items)
-				for i := range r.Catalog.Items {
-					r.Catalog.Items[i].Efforts = nil
-				}
-			}
 			return r, err
 		})
 	case ConfigGetParams:
@@ -335,33 +231,18 @@ func (c *serverConn) dispatchConfig(req Request, capability string) error {
 			if err == nil && !p.configReply().matches(r) {
 				return nil, CommandError("invalid_result")
 			}
-			if lacksOfficialAuth(c.capabilities, r) {
-				return nil, CommandError("unsupported_command")
-			}
-			if lacksTurnEffort(c.capabilities, r) {
-				provider := *r.Config.Provider
-				provider.SupportedEfforts = nil
-				if provider.ACPProfile == providerconfig.LocalCommandACPProfile {
-					provider.ModelEfforts = nil
-				}
-				r.Config.Provider = &provider
-			}
 			return r, err
 		})
 	default:
 		if edit, ok := params.(ConfigApplyParams); ok {
-			edit.NoLocalCommand = !allowsLocalCommand(c.capabilities)
-			edit.NoOfficialModels = !allowsInspection(c.capabilities, OfficialModelsDiscover)
-			edit.NoTurnEffort = !slices.Contains(c.capabilities, TurnEffort)
+			available := availableConfigGrants(c.capabilities, req.Method)
+			edit.NoLocalCommand = !available.local
+			edit.NoOfficialModels = !available.official
+			edit.NoTurnEffort = !available.efforts
 			params = edit
 		}
 		req.Params = params
-		r, code := c.server.registerWrite(req)
-		if code != "" {
-			c.reply(errorReply(req.RequestID, code))
-		} else {
-			c.waitReply(r)
-		}
+		c.writeCommand(req)
 	}
 	return nil
 }
@@ -372,6 +253,12 @@ func decodeConfigParams(method string, raw json.RawMessage) (any, error) {
 		return nil, errConfigParams
 	}
 	switch method {
+	case MCPProbe:
+		var p MCPProbeParams
+		if fields.decode(map[string]any{"server_id": &p.ServerID, "expected_revision": &p.ExpectedRevision, "workspace": &p.Workspace}, nil) != nil || !p.Valid() {
+			return nil, errConfigParams
+		}
+		return p, nil
 	case ModelRuleGet:
 		return decodeRuleTarget(raw)
 	case ModelRulePreview:
@@ -393,6 +280,12 @@ func decodeConfigParams(method string, raw json.RawMessage) (any, error) {
 		return p, nil
 	case ConfigGet:
 		var p ConfigGetParams
+		if fields["mcp"] != nil {
+			if fields.decode(map[string]any{"mcp": &p.MCP}, nil) != nil || !p.MCP {
+				return nil, errConfigParams
+			}
+			return p, nil
+		}
 		if fields["roles"] != nil {
 			if fields.decode(map[string]any{"roles": &p.Roles}, nil) != nil || !p.Roles {
 				return nil, errConfigParams
@@ -436,6 +329,13 @@ func decodeConfigParams(method string, raw json.RawMessage) (any, error) {
 			}
 			args := map[string]any{}
 			switch op.Op {
+			case "set_mcp", "set_permissions":
+				args["fields"] = &op.Fields
+			case "put_mcp_server", "delete_mcp_server":
+				args["server_id"] = &op.ServerID
+				if op.Op == "put_mcp_server" {
+					args["fields"] = &op.Fields
+				}
 			case "add_role":
 				if len(raw) != 1 {
 					return nil, errConfigParams
@@ -454,7 +354,8 @@ func decodeConfigParams(method string, raw json.RawMessage) (any, error) {
 			default:
 				return nil, errConfigParams
 			}
-			if o.decode(args, nil) != nil || op.Op == "add_role" && !providerconfig.ValidCustomRole(op.Role) {
+			if o.decode(args, nil) != nil || op.Op == "add_role" && !providerconfig.ValidCustomRole(op.Role) ||
+				op.Op == "set_permissions" && !op.ValidPermissionPatch() {
 				return nil, errConfigParams
 			}
 			_, listed := op.Fields["model_ids"]
@@ -492,6 +393,8 @@ func decodeConfigParams(method string, raw json.RawMessage) (any, error) {
 
 func checkConfigParams(method string, params any) error {
 	switch method {
+	case MCPProbe:
+		return checkTypedRequestParams(params, func(p MCPProbeParams) error { return checkFrameStrings(p.ServerID, p.ExpectedRevision, p.Workspace) })
 	case ModelRuleGet:
 		return checkTypedRequestParams(params, checkRuleTarget)
 	case ModelRulePreview:
@@ -512,7 +415,7 @@ func checkConfigParams(method string, params any) error {
 	case ConfigApply:
 		return checkTypedRequestParams(params, func(p ConfigApplyParams) error {
 			for _, op := range p.Ops {
-				if err := checkFrameStrings(op.Op, op.Slot, op.ProviderID, op.ModelKey, op.Role); err != nil {
+				if err := checkFrameStrings(op.Op, op.Slot, op.ProviderID, op.ModelKey, op.Role, op.ServerID); err != nil {
 					return err
 				}
 				if op.Ref != nil && checkFrameStrings(*op.Ref) != nil {
@@ -602,6 +505,9 @@ func decodeConfigResult(o object, frameBytes int) (any, error) {
 	if r.Config.Roles != nil && (r.Config.State != "editable" || r.Config.Provider != nil || r.Config.Model != nil || !slices.IsSorted(r.Config.Roles)) {
 		return nil, errConfigParams
 	}
+	if !r.Config.validMCP() {
+		return nil, errConfigParams
+	}
 	return r, nil
 }
 
@@ -628,6 +534,12 @@ func strictConfigResult(raw []byte, value any) error {
 		}
 	}
 	if _, ok := value.(*ConfigView); ok {
+		if v, present := fields["permission_rules"]; present {
+			encoded, _ := json.Marshal(v)
+			if fields["state"] != "editable" || new(PermissionRuleSummary).UnmarshalJSON(encoded) != nil {
+				return errConfigParams
+			}
+		}
 		if f, present := fields["failure"]; present && f == nil {
 			return errConfigParams
 		}

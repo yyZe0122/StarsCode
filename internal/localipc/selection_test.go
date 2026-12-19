@@ -3,24 +3,28 @@ package localipc
 import (
 	"sync"
 	"testing"
+
+	"github.com/yyZe0122/starscode/v2/internal/driver"
 )
+
+var testPermissionRules = driver.PermissionRuleSummary{SHA256: indexKey}
 
 func TestTurnSelectionNegotiationIsPerConnection(t *testing.T) {
 	host := &fakeHost{}
-	server := testServer(t, host, TurnSelection)
+	server := testServer(t, host, GroupCore)
+	seedAt(t, server, 1)
 	negotiatedPeer, _ := startPeer(t, server, nil)
-	selected, err := NewClient(negotiatedPeer, Hello{Major: 1, Minor: 1, Capabilities: []string{TurnSelection}})
-	if err != nil || !selected.Negotiated().supportsTurnSelection() {
+	selected, err := NewClient(negotiatedPeer, Hello{Major: ProtocolMajor, Minor: ProtocolMinor, Capabilities: []string{GroupCore}})
+	if err != nil || !selected.Negotiated().Supports(GroupCore) {
 		t.Fatalf("selected peer = %v, %v", selected, err)
 	}
 	p := StartTurnParams{Workspace: "w", Input: "i", Driver: new("native")}
 	for _, hello := range []Hello{
-		{Major: 1, Minor: 0, Capabilities: []string{TurnSelection}},
-		{Major: 1, Minor: 1},
+		{Major: ProtocolMajor, Minor: ProtocolMinor},
 	} {
 		peer, _ := startPeer(t, server, nil)
 		client, err := NewClient(peer, hello)
-		if err != nil || client.Negotiated().supportsTurnSelection() {
+		if err != nil || client.Negotiated().Supports(GroupCore) {
 			t.Fatalf("unnegotiated peer = %v, %v", client, err)
 		}
 		want := Error{RequestID: "choice", Code: "unsupported_command"}
@@ -31,8 +35,8 @@ func TestTurnSelectionNegotiationIsPerConnection(t *testing.T) {
 		writePeer(t, peer, mustEncode(t, Request{InstanceID: testInstance, RequestID: "choice", Method: methodStartTurn, Params: p}))
 		mustError(t, readPeer(t, peer), "choice", "unsupported_command")
 	}
-	peer, _ := startPeer(t, testServer(t, host), nil)
-	client, err := NewClient(peer, Hello{Major: 1, Minor: 1, Capabilities: []string{TurnSelection}})
+	peer, _ := startPeer(t, testServer(t, host, GroupProfiles), nil)
+	client, err := NewClient(peer, Hello{Major: ProtocolMajor, Minor: ProtocolMinor, Capabilities: []string{GroupCore}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -52,13 +56,12 @@ func TestTurnSelectionNegotiationIsPerConnection(t *testing.T) {
 
 func TestTurnEffortGatedBeforeWritesAndQueries(t *testing.T) {
 	host := &handoffTestHost{}
-	server := testServer(t, host, TurnEffort, TurnSelection, TurnHandoff)
+	server := testServer(t, host, GroupCore)
+	seedAt(t, server, 1)
 	turn := StartTurnParams{Workspace: "work", Input: "query", Effort: new("high")}
 	preview := PrepareHandoffParams{Workspace: "work", TreeID: testTree, Driver: "native", Model: "a/b", Effort: turn.Effort, Body: new("text")}
 	for _, hello := range []Hello{
-		{Major: 1, Minor: 6, Capabilities: []string{TurnSelection, TurnHandoff, TurnEffort}},
-		{Major: 1, Minor: 7, Capabilities: []string{TurnSelection, TurnHandoff}},
-		{Major: 1, Minor: 7, Capabilities: []string{TurnEffort, TurnHandoff}},
+		{Major: ProtocolMajor, Capabilities: []string{GroupProfiles}}, {Major: ProtocolMajor},
 	} {
 		peer, _ := startPeer(t, server, nil)
 		wire := &byteCountingConn{Conn: peer}
@@ -79,7 +82,7 @@ func TestTurnEffortGatedBeforeWritesAndQueries(t *testing.T) {
 		t.Fatal("unnegotiated effort reached host or receipt registry")
 	}
 	peer, _ := startPeer(t, server, nil)
-	client, err := NewClient(peer, Hello{Major: 1, Minor: 7, Capabilities: []string{TurnSelection, TurnEffort}})
+	client, err := NewClient(peer, Hello{Major: ProtocolMajor, Minor: ProtocolMinor, Capabilities: []string{GroupCore}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -112,7 +115,18 @@ func TestTurnSelectionWireFields(t *testing.T) {
 			}
 		})
 	}
-	for _, illegal := range []string{"ancestor_permission", "effective_permission", "backend_ref", "unknown"} {
+	for _, bad := range []string{`null`, `""`, `"Full"`, `"admin"`, `"work","permission_tier":"full"`, `"full","mode":"plan"`, `"plan","mode":"agent"`} {
+		if _, err := decode(`,"permission_tier":` + bad); err == nil {
+			t.Fatalf("accepted invalid permission tier %s", bad)
+		}
+	}
+	for _, tier := range []string{"plan", "work", "full"} {
+		frame, err := decode(`,"permission_tier":"` + tier + `"`)
+		if err != nil || *frame.(Request).Params.(StartTurnParams).PermissionTier != tier {
+			t.Fatalf("lost tier %s: %#v %v", tier, frame, err)
+		}
+	}
+	for _, illegal := range []string{"ancestor_permission", "effective_permission", "permission_rules", "backend_ref", "unknown"} {
 		if got, err := decode(`,"` + illegal + `":"x"`); err == nil {
 			t.Fatalf("decoded unrecognized field %q as %#v", illegal, got)
 		}
@@ -128,10 +142,11 @@ func TestConcurrentSelectionReceiptIncludesEveryField(t *testing.T) {
 		<-release
 		return StartTurnResult{TreeID: testTree, RunID: "selection-run"}, nil
 	}}
-	s := testServer(t, host, TurnSelection)
+	s := testServer(t, host, GroupCore)
+	seedAt(t, s, 1)
 	connect := func() *Client {
 		peer, _ := startPeer(t, s, nil)
-		client, err := NewClient(peer, Hello{Major: 1, Minor: 1, Capabilities: []string{TurnSelection}})
+		client, err := NewClient(peer, Hello{Major: ProtocolMajor, Minor: ProtocolMinor, Capabilities: []string{GroupCore}})
 		if err != nil {
 			t.Fatal(err)
 		}

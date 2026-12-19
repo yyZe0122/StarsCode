@@ -53,8 +53,8 @@ func TestMediaVideoGatesAndReceipts(t *testing.T) {
 		}
 		return StartTurnResult{testTree, otherTree}, nil
 	}
-	s := testServer(t, h, MediaAttachments, MediaVideoInput)
-	weak, peer := inspectionClient(t, s, MediaAttachments)
+	s := testServer(t, h, GroupCore, GroupMedia)
+	weak, peer := inspectionClient(t, s, GroupCore)
 	for _, method := range []string{MediaUploadBegin, MediaUploadChunk, MediaUploadCommit} {
 		sendConfigRaw(t, peer, otherTree, method, "null")
 		mustError(t, readPeer(t, peer), "a", "instance_changed")
@@ -62,9 +62,12 @@ func TestMediaVideoGatesAndReceipts(t *testing.T) {
 		mustError(t, readPeer(t, peer), "a", "unsupported_command")
 	}
 	turn := StartTurnParams{Workspace: "/w", Attachments: &[1]MediaAttachment{{otherTree}}, VideoInput: true}
-	sendClient(t, weak, "forged", methodStartTurn, turn)
+	if err := weak.Send("forged", methodStartTurn, turn); err != (Error{RequestID: "forged", Code: "unsupported_command"}) {
+		t.Fatal(err)
+	}
+	writePeer(t, peer, mustEncode(t, Request{testInstance, "forged", methodStartTurn, turn}))
 	mustError(t, mustClientRead(t, weak), "forged", "unsupported_command")
-	c, _ := inspectionClient(t, s, MediaAttachments, MediaVideoInput)
+	c, _ := inspectionClient(t, s, GroupCore, GroupMedia)
 	turn.VideoInput = false
 	for id, params := range map[string]StartTurnParams{
 		"start": turn, "follow": {Workspace: "/w", SessionID: new(testTree), Input: "again"},
@@ -73,7 +76,7 @@ func TestMediaVideoGatesAndReceipts(t *testing.T) {
 		if _, ok := mustClientRead(t, c).(Result); !ok {
 			t.Fatal("missing negotiated permission")
 		}
-		sendClient(t, weak, id, methodStartTurn, params)
+		writePeer(t, peer, mustEncode(t, Request{testInstance, id, methodStartTurn, params}))
 		mustError(t, mustClientRead(t, weak), id, "unsupported_command")
 	}
 	p := MediaUploadChunkParams{Workspace: "/w", UploadID: testTree, Data: []byte("private")}
@@ -84,7 +87,7 @@ func TestMediaVideoGatesAndReceipts(t *testing.T) {
 	p.Data[0]++
 	sendClient(t, c, "chunk", MediaUploadChunk, p)
 	mustError(t, mustClientRead(t, c), "chunk", "request_id_conflict")
-	if r := s.writes["chunk"]; h.calls.Load() != 4 || r.detailedBytes != nil || bytes.Contains(r.bytes, []byte("cHJpdmF0ZQ==")) {
+	if r := storedWrite(t, s, "chunk"); h.calls.Load() != 3 || r.detailedBytes != nil || bytes.Contains(r.bytes, []byte("cHJpdmF0ZQ==")) {
 		t.Fatal("unexpected execution or retained data")
 	}
 }

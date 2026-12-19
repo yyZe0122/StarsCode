@@ -22,7 +22,7 @@ func TestInvalidateTreeFollowsMoveAndPreservesWriteReceipts(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			host := &sessionManageTestHost{}
-			s := testServer(t, host, SessionManage)
+			s := testServer(t, host, GroupCore)
 			seedAt(t, s, 7)
 			publishAt(t, s, 8)
 			value, _ := s.trees.Load(testTree)
@@ -38,7 +38,7 @@ func TestInvalidateTreeFollowsMoveAndPreservesWriteReceipts(t *testing.T) {
 			}
 			connect := func() *Client {
 				peer, _ := startPeer(t, s, nil)
-				c, err := NewClient(peer, Hello{Major: 1, Minor: 7, Capabilities: []string{SessionManage}})
+				c, err := NewClient(peer, Hello{Major: ProtocolMajor, Minor: ProtocolMinor, Capabilities: []string{GroupCore}})
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -98,7 +98,7 @@ func TestInvalidateTreeFollowsMoveAndPreservesWriteReceipts(t *testing.T) {
 }
 
 func TestInvalidateTreeColdAndStaleLookups(t *testing.T) {
-	s := testServer(t, &fakeHost{})
+	s := testServer(t, &fakeHost{}, GroupCore)
 	failure := errors.New("after move")
 	if moved, err := s.InvalidateTree(testTree, func() (bool, error) { return true, failure }); !moved || err != failure {
 		t.Fatalf("cold move = %v, %v", moved, err)
@@ -108,7 +108,7 @@ func TestInvalidateTreeColdAndStaleLookups(t *testing.T) {
 	// contenders below reach the mutex before or after the move completes.
 	value, _ := s.trees.Load(testTree)
 	old := value.(*tree)
-	stale := testServer(t, &fakeHost{})
+	stale := testServer(t, &fakeHost{}, GroupCore)
 	stale.trees.Store(testTree, old)
 	peer, _ := startPeer(t, stale, nil)
 	c := connectClient(t, peer)
@@ -181,7 +181,7 @@ func TestInvalidateTreeStopsDequeuedPrefixAndQueuedLive(t *testing.T) {
 				close(entered)
 				<-release
 				return started, nil
-			}})
+			}}, GroupCore)
 			seedAt(t, s, 7)
 			publishAt(t, s, 8)
 			publishAt(t, s, 9)
@@ -201,7 +201,7 @@ func TestInvalidateTreeStopsDequeuedPrefixAndQueuedLive(t *testing.T) {
 			sendClient(t, c, "first", methodSubscribe, SubscribeParams{testTree, tc.after})
 			sibling := subscribeClient(t, c, "sibling", otherTree, 0)
 			// Both IDs receive each event. Fill the entire live budget.
-			for seq := int64(10); seq < 10+maxLiveFrames/2; seq++ {
+			for seq := int64(10); seq < 10+MaxStreamFrames/2; seq++ {
 				publishAt(t, s, seq)
 			}
 			if tc.unsubscribe {
@@ -213,14 +213,14 @@ func TestInvalidateTreeStopsDequeuedPrefixAndQueuedLive(t *testing.T) {
 			sendClient(t, c, "write", methodStartTurn, StartTurnParams{Workspace: ".", Input: "task"})
 			awaitValue(t, entered)
 			moveWhileBlocked(t, s, true)
-			// Fill all 32 slots and exactly 2 MiB, even if only the outbox
+			// Fill all 96 slots and exactly 6 MiB, even if only the outbox
 			// still knew about the removed tree when the move happened.
-			for seq := int64(1); seq <= maxLiveFrames; seq++ {
+			for seq := int64(1); seq <= MaxStreamFrames; seq++ {
 				e, v := eventAt(seq), viewAt(seq)
 				e.TreeID, v.TreeID = otherTree, otherTree
 				e.Payload = []byte(`""`)
-				base := len(mustEncode(t, Event{SubscriptionID: sibling.id, Event: e}))
-				e.Payload = []byte(`"` + strings.Repeat("x", maxLiveBytes/maxLiveFrames-base) + `"`)
+				base := len(mustEncode(t, EventsBatch{SubscriptionID: sibling.id, TreeID: otherTree, Events: []TreeEvent{e}}))
+				e.Payload = []byte(`"` + strings.Repeat("x", MaxStreamBytes/MaxStreamFrames-base) + `"`)
 				if err := s.Publish(otherTree, e, v); err != nil {
 					t.Fatal(err)
 				}
@@ -231,6 +231,7 @@ func TestInvalidateTreeStopsDequeuedPrefixAndQueuedLive(t *testing.T) {
 				mustSubscribeResult(t, c, first, tc.mode, 9)
 			} else {
 				mustEvent(t, c, first, 8)
+				mustEvent(t, c, first, 9) // part of the same physical batch
 			}
 			mustError(t, mustClientRead(t, c), "queued", "tree_not_found")
 			mustError(t, mustClientRead(t, c), "first", "tree_not_found")
@@ -242,7 +243,7 @@ func TestInvalidateTreeStopsDequeuedPrefixAndQueuedLive(t *testing.T) {
 					}
 				}
 			}
-			for seq := int64(1); seq <= maxLiveFrames; seq++ {
+			for seq := int64(1); seq <= MaxStreamFrames; seq++ {
 				mustEvent(t, c, sibling, seq)
 			}
 			finish()
@@ -273,7 +274,7 @@ func (g *treeDeadlineGate) SetWriteDeadline(d time.Time) error {
 
 func TestInvalidateTreeChecksLiveBeforeTransport(t *testing.T) {
 	for _, moved := range []bool{false, true} {
-		s := testServer(t, &fakeHost{})
+		s := testServer(t, &fakeHost{}, GroupCore)
 		seedAt(t, s, 0)
 		gate := &treeDeadlineGate{arm: make(chan struct{}, 1), entered: make(chan struct{}), release: make(chan struct{})}
 		release := sync.OnceFunc(func() { close(gate.release) })

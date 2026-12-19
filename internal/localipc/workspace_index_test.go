@@ -50,23 +50,18 @@ func (*workspaceIndexTestHost) RootHistory(context.Context, RootHistoryParams) (
 }
 
 func TestWorkspaceIndexNegotiationAndGates(t *testing.T) {
-	if s, err := NewServer(testInstance, []string{WorkspaceIndex}, &fakeHost{}); err == nil || s != nil {
+	if s, err := NewServer(testInstance, ModePersistent, []string{GroupCore}, struct{ Host }{}, ipcTestStore(t)); err == nil || s != nil {
 		t.Fatal("workspace_index advertised without its host")
 	}
-	cli := []string{"tree", TurnSelection, TurnRules, HumanInteractions, LatestRoot}
-	tui := []string{"tree", RootView, LatestRoot, ListRoots, TurnSelection, HumanInteractions, TurnHandoff, RootHistory}
-	old := sortedCapabilities(slices.Concat(cli, tui))
-	all := append(slices.Clone(old), WorkspaceIndex, DiagnosticsLogs)
+	other := []string{GroupProfiles}
+	all := []string{GroupProfiles, GroupCore, GroupDiagnostics}
 	for _, tc := range []struct {
 		name                string
-		minor               uint32
 		server, offer, want []string
 	}{
-		{"CLI", 6, all, cli, cli},
-		{"TUI", 7, all, tui, tui},
-		{"minor 6 both", 6, all, all, append(slices.Clone(cli), TurnHandoff)},
-		{"old server", 7, old, all, old},
-		{"logs only", 7, all, []string{DiagnosticsLogs}, []string{DiagnosticsLogs}},
+		{"client lacks group", all, other, other},
+		{"server lacks group", other, all[:2], other},
+		{"diagnostics only", all, []string{GroupDiagnostics}, []string{GroupDiagnostics}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			host := &struct {
@@ -78,11 +73,11 @@ func TestWorkspaceIndexNegotiationAndGates(t *testing.T) {
 			s := testServer(t, host, tc.server...)
 			peer, _ := startPeer(t, s, nil)
 			wire := &byteCountingConn{Conn: peer}
-			c, err := NewClient(wire, Hello{Major: 1, Minor: tc.minor, Capabilities: tc.offer})
+			c, err := NewClient(wire, Hello{Major: ProtocolMajor, Minor: ProtocolMinor, Capabilities: tc.offer})
 			if err != nil {
 				t.Fatal(err)
 			}
-			if ack := c.Negotiated(); ack.Minor != tc.minor || !slices.Equal(ack.Capabilities, sortedCapabilities(tc.want)) {
+			if ack := c.Negotiated(); ack.Minor != ProtocolMinor || !slices.Equal(ack.Capabilities, sortedCapabilities(tc.want)) {
 				t.Fatalf("unexpected handshake: %+v", ack)
 			}
 			for _, method := range []string{ListWorkspaces, ListSessions} {
@@ -100,23 +95,6 @@ func TestWorkspaceIndexNegotiationAndGates(t *testing.T) {
 			mustPing(t, c)
 			if host.calls.Load() != 0 || len(s.writes) != 0 {
 				t.Fatal("rejected request reached host or registered a write")
-			}
-			if tc.name == "TUI" {
-				roots, _ := host.ListRoots(t.Context(), ListRootsParams{})
-				history, _ := host.RootHistory(t.Context(), RootHistoryParams{})
-				for _, q := range []struct {
-					method       string
-					params, want any
-				}{
-					{ListRoots, ListRootsParams{Workspace: "/工作区"}, roots},
-					{RootView, RootViewParams{Workspace: "/工作区", TreeID: testTree}, testRootView()},
-					{RootHistory, RootHistoryParams{Workspace: "/工作区", TreeID: testTree, HeadSeq: 1}, history},
-				} {
-					sendClient(t, c, "old", q.method, q.params)
-					if got := mustClientRead(t, c); !reflect.DeepEqual(got, Result{RequestID: "old", Value: q.want}) {
-						t.Fatalf("%s changed: %#v", q.method, got)
-					}
-				}
 			}
 		})
 	}
@@ -151,7 +129,7 @@ func TestWorkspaceIndexStrictRequests(t *testing.T) {
 		requireRejectedFrame(t, req, func(err error) bool { return err != nil })
 	}
 	h := &workspaceIndexTestHost{}
-	s := testServer(t, h, WorkspaceIndex)
+	s := testServer(t, h, GroupCore)
 	for method, bad := range map[string][]string{
 		ListWorkspaces: {
 			`{"after_key":""}`, `{"after_key":null}`, `{"after_key":"` + testTree + `"}`,
@@ -176,7 +154,7 @@ func TestWorkspaceIndexStrictRequests(t *testing.T) {
 			if _, err := decodeFrame(raw); err == nil {
 				t.Fatalf("decoded %s %s", method, params)
 			}
-			_, peer := inspectionClient(t, s, WorkspaceIndex)
+			_, peer := inspectionClient(t, s, GroupCore)
 			writePeer(t, peer, framedPayload(logsRequestPayload(otherTree, method, params)))
 			mustError(t, readPeer(t, peer), "a", "instance_changed")
 			writePeer(t, peer, framedPayload(raw))
@@ -195,10 +173,10 @@ func TestWorkspaceIndexStrictResults(t *testing.T) {
 			t.Fatalf("wrong empty page: %s", raw[frameHeaderSize:])
 		}
 	}
-	w := WorkspaceSummary{indexKey, "/工作区", testAt, 1}
-	w2 := WorkspaceSummary{indexOther, "/other", testAt, 3}
-	s := SessionSummary{TreeID: testTree, Title: strings.Repeat("😀", 64), UpdatedAt: testAt, HeadSeq: math.MaxInt64}
-	s2 := SessionSummary{TreeID: otherTree, Title: "第二项", UpdatedAt: testAt, HeadSeq: 1}
+	w := WorkspaceSummary{WorkspaceProject{}, indexKey, "/工作区", testAt, 1}
+	w2 := WorkspaceSummary{WorkspaceProject{}, indexOther, "/other", testAt, 3}
+	s := SessionSummary{TreeKind: TreeKindAgent, TreeID: testTree, Title: strings.Repeat("😀", 64), UpdatedAt: testAt, HeadSeq: math.MaxInt64}
+	s2 := SessionSummary{TreeKind: TreeKindWorkflow, TreeID: otherTree, Title: "第二项", UpdatedAt: testAt, HeadSeq: 1}
 	good := Result{"a", ListSessionsResult{Sessions: []SessionSummary{s, s2}, Truncated: true, Partial: true, NextAfterID: otherTree}}
 	raw := mustEncode(t, good)
 	if !bytes.Contains(raw, []byte(`"head_seq":"9223372036854775807"`)) || !reflect.DeepEqual(mustRead(t, bytes.NewReader(raw)), good) {
@@ -207,9 +185,9 @@ func TestWorkspaceIndexStrictResults(t *testing.T) {
 	for _, v := range []any{
 		ListWorkspacesResult{Workspaces: []WorkspaceSummary{w2, w}},
 		ListWorkspacesResult{Workspaces: []WorkspaceSummary{w, w}},
-		ListWorkspacesResult{Workspaces: []WorkspaceSummary{{indexKey, "/w", testAt, 0}}},
-		ListWorkspacesResult{Workspaces: []WorkspaceSummary{{indexKey, "/w", "2026-02-30T00:00:00Z", 1}}},
-		ListWorkspacesResult{Workspaces: []WorkspaceSummary{{testTree, "/w", testAt, 1}}},
+		ListWorkspacesResult{Workspaces: []WorkspaceSummary{{WorkspaceProject{}, indexKey, "/w", testAt, 0}}},
+		ListWorkspacesResult{Workspaces: []WorkspaceSummary{{WorkspaceProject{}, indexKey, "/w", "2026-02-30T00:00:00Z", 1}}},
+		ListWorkspacesResult{Workspaces: []WorkspaceSummary{{WorkspaceProject{}, testTree, "/w", testAt, 1}}},
 		ListWorkspacesResult{Workspaces: []WorkspaceSummary{w}, Truncated: true, NextAfterKey: indexOther},
 		ListWorkspacesResult{Workspaces: []WorkspaceSummary{w}, NextAfterKey: indexKey},
 		ListSessionsResult{Sessions: []SessionSummary{s2, s}},
@@ -232,7 +210,7 @@ func TestWorkspaceIndexStrictResults(t *testing.T) {
 			t.Fatalf("decoded invalid page %s", body)
 		}
 	}
-	requireInvalidFrameUTF8(t, Result{"a", ListWorkspacesResult{Workspaces: []WorkspaceSummary{{indexKey, "\xff", testAt, 1}}}})
+	requireInvalidFrameUTF8(t, Result{"a", ListWorkspacesResult{Workspaces: []WorkspaceSummary{{WorkspaceProject{}, indexKey, "\xff", testAt, 1}}}})
 	requireInvalidFrameUTF8(t, Result{"a", ListSessionsResult{Sessions: []SessionSummary{{TreeID: testTree, Title: "\xff", UpdatedAt: testAt, HeadSeq: 1}}}})
 	bad := []string{
 		`"workspaces":null`, `"workspaces":[null]`, `"sessions":null`, `"sessions":[],"sessions":[]`,
@@ -256,8 +234,12 @@ func TestWorkspaceIndexPagesReuseRequestID(t *testing.T) {
 	var workspaces []WorkspaceSummary
 	var sessions []SessionSummary
 	for i := 1; i <= 51; i++ {
-		workspaces = append(workspaces, WorkspaceSummary{fmt.Sprintf("%064x", i), fmt.Sprintf("/项目/%d", i), testAt, i})
-		sessions = append(sessions, SessionSummary{TreeID: fmt.Sprintf("%032x", i), Title: fmt.Sprintf("会话 %d", i), UpdatedAt: testAt, HeadSeq: int64(i)})
+		workspaces = append(workspaces, WorkspaceSummary{WorkspaceProject{}, fmt.Sprintf("%064x", i), fmt.Sprintf("/项目/%d", i), testAt, i})
+		sessions = append(sessions, SessionSummary{TreeKind: TreeKindAgent, TreeID: fmt.Sprintf("%032x", i), Title: fmt.Sprintf("会话 %d", i), UpdatedAt: testAt, HeadSeq: int64(i)})
+		w := &workspaces[len(workspaces)-1]
+		w.ProjectRoot, w.ProjectID = w.Workspace, w.WorkspaceKey
+		r := &sessions[len(sessions)-1]
+		r.Agent, r.State, r.ProjectID, r.ProjectRoot = "native", "completed", indexKey, "/work"
 	}
 	for _, value := range []any{ListWorkspacesResult{Workspaces: workspaces}, ListSessionsResult{Sessions: sessions}} {
 		requireRejectedFrame(t, Result{"a", value}, func(err error) bool { return err != nil })
@@ -294,8 +276,8 @@ func TestWorkspaceIndexPagesReuseRequestID(t *testing.T) {
 			return lastS, nil
 		},
 	}
-	s := testServer(t, h, WorkspaceIndex)
-	c, _ := inspectionClient(t, s, WorkspaceIndex)
+	s := testServer(t, h, GroupCore)
+	c, _ := inspectionClient(t, s, GroupCore)
 	id := strings.Repeat("q", maxRequestID)
 	for _, q := range []struct {
 		method       string
@@ -319,7 +301,7 @@ func TestWorkspaceIndexPagesReuseRequestID(t *testing.T) {
 }
 
 func TestWorkspaceIndexChecksHostWindowAndStripsErrors(t *testing.T) {
-	w := WorkspaceSummary{indexKey, "/work", testAt, 1}
+	w := WorkspaceSummary{WorkspaceProject{}, indexKey, "/work", testAt, 1}
 	summary := SessionSummary{TreeID: testTree, Title: "标题", UpdatedAt: testAt, HeadSeq: 1}
 	h := &workspaceIndexTestHost{
 		workspaces: func(context.Context, ListWorkspacesParams) (ListWorkspacesResult, error) {
@@ -329,8 +311,8 @@ func TestWorkspaceIndexChecksHostWindowAndStripsErrors(t *testing.T) {
 			return ListSessionsResult{Sessions: []SessionSummary{summary, {TreeID: otherTree, Title: "标题", UpdatedAt: testAt, HeadSeq: 2}}}, nil
 		},
 	}
-	s := testServer(t, h, WorkspaceIndex)
-	c, _ := inspectionClient(t, s, WorkspaceIndex)
+	s := testServer(t, h, GroupCore)
+	c, _ := inspectionClient(t, s, GroupCore)
 	sendClient(t, c, "a", ListWorkspaces, ListWorkspacesParams{AfterKey: indexKey})
 	mustError(t, mustClientRead(t, c), "a", "invalid_result")
 	sendClient(t, c, "b", ListSessions, ListSessionsParams{Workspace: "/work", Limit: 1})
@@ -349,8 +331,8 @@ func TestWorkspaceIndexChecksHostWindowAndStripsErrors(t *testing.T) {
 		host := &workspaceIndexTestHost{sessions: func(context.Context, ListSessionsParams) (ListSessionsResult, error) {
 			return ListSessionsResult{}, tc.err
 		}}
-		server := testServer(t, host, WorkspaceIndex, TurnRules)
-		client, _ := inspectionClient(t, server, WorkspaceIndex, TurnRules)
+		server := testServer(t, host, GroupCore)
+		client, _ := inspectionClient(t, server, GroupCore)
 		if err := client.ListSessions("read", ListSessionsParams{Workspace: "/work"}); err != nil {
 			t.Fatal(err)
 		}
@@ -369,8 +351,8 @@ func TestWorkspaceIndexReadsAreConnectionScoped(t *testing.T) {
 		stopped <- ctx.Err()
 		return ListWorkspacesResult{}, ctx.Err()
 	}}
-	s := testServer(t, host, WorkspaceIndex)
-	c, _ := inspectionClient(t, s, WorkspaceIndex)
+	s := testServer(t, host, GroupCore)
+	c, _ := inspectionClient(t, s, GroupCore)
 	if err := c.ListWorkspaces("read", ListWorkspacesParams{}); err != nil {
 		t.Fatal(err)
 	}
@@ -388,7 +370,7 @@ func TestWorkspaceIndexCompleteFrameLimit(t *testing.T) {
 	for i := 1; i < WorkspaceIndexLimit; i++ {
 		key := fmt.Sprintf("%064x", i)
 		path := fmt.Sprintf("/工作区/%d/", i) + strings.Repeat("&", 3500)
-		page.Workspaces = append(page.Workspaces, WorkspaceSummary{key, path, testAt, 1})
+		page.Workspaces = append(page.Workspaces, WorkspaceSummary{WorkspaceProject{}, key, path, testAt, 1})
 		page.NextAfterKey = key
 	}
 	frame := Result{id, page}

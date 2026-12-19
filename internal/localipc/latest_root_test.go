@@ -27,7 +27,7 @@ func writeLatestRootRequest(t *testing.T, peer net.Conn, instance, params string
 }
 
 func TestLatestRootRequiresVersionAndBilateralCapability(t *testing.T) {
-	if server, err := NewServer(testInstance, []string{LatestRoot}, &fakeHost{}); server != nil || err == nil {
+	if server, err := NewServer(testInstance, ModePersistent, []string{GroupCore}, struct{ Host }{}, ipcTestStore(t)); server != nil || err == nil {
 		t.Fatalf("NewServer without the latest_root host = %v, %v", server, err)
 	}
 	for _, tc := range []struct {
@@ -36,21 +36,21 @@ func TestLatestRootRequiresVersionAndBilateralCapability(t *testing.T) {
 		serverCaps []string
 		clientCaps []string
 	}{
-		{"1.5 with both offers", 5, []string{LatestRoot}, []string{LatestRoot}},
-		{"1.6 with only the server offer", 6, []string{LatestRoot}, nil},
-		{"1.6 with only the client offer", 6, nil, []string{LatestRoot}},
+
+		{"2.0 with only the server offer", ProtocolMinor, []string{GroupCore}, nil},
+		{"2.0 with only the client offer", ProtocolMinor, nil, []string{GroupCore}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			host := &latestRootTestHost{query: func(LatestRootParams) (LatestRootResult, error) { return LatestRootResult{}, nil }}
 			s := testServer(t, host, tc.serverCaps...)
 			peer, _ := startPeer(t, s, nil)
 			wire := &byteCountingConn{Conn: peer}
-			client, err := NewClient(wire, Hello{Major: 1, Minor: tc.minor, Capabilities: tc.clientCaps})
+			client, err := NewClient(wire, Hello{Major: ProtocolMajor, Minor: ProtocolMinor, Capabilities: tc.clientCaps})
 			if err != nil {
 				t.Fatal(err)
 			}
 			ack := client.Negotiated()
-			if ack.Minor != tc.minor || slices.Contains(ack.Capabilities, LatestRoot) {
+			if ack.Minor != tc.minor || slices.Contains(ack.Capabilities, GroupCore) {
 				t.Fatalf("negotiated unoffered capability: %+v", ack)
 			}
 			before := wire.written
@@ -65,16 +65,6 @@ func TestLatestRootRequiresVersionAndBilateralCapability(t *testing.T) {
 				t.Fatal("unsupported query reached the host or registered a write receipt")
 			}
 		})
-	}
-	_, client, err := handshakeWithTestPeer(t, Hello{Major: 1, Minor: 5, Capabilities: []string{LatestRoot}},
-		mustEncode(t, HelloAck{Major: 1, Minor: 5, InstanceID: testInstance, Capabilities: []string{LatestRoot}}))
-	if err != nil {
-		t.Fatal(err)
-	}
-	wire := &byteCountingConn{Conn: client.wire.Conn}
-	client.wire.Conn = wire
-	if err := client.LatestRoot("query", LatestRootParams{Workspace: "/work"}); err != (Error{RequestID: "query", Code: "unsupported_command"}) || wire.written != 0 {
-		t.Fatalf("1.5 peer with the capability wrote %d bytes or returned %v", wire.written, err)
 	}
 }
 
@@ -93,9 +83,9 @@ func TestLatestRootRoundTripDoesNotRegisterWriteReceipts(t *testing.T) {
 		index++
 		return value, nil
 	}}
-	s := testServer(t, host, LatestRoot)
+	s := testServer(t, host, GroupCore)
 	peer, _ := startPeer(t, s, nil)
-	client, err := NewClient(peer, Hello{Major: 1, Minor: 6, Capabilities: []string{LatestRoot}})
+	client, err := NewClient(peer, Hello{Major: ProtocolMajor, Minor: ProtocolMinor, Capabilities: []string{GroupCore}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -125,20 +115,20 @@ func TestLatestRootRoundTripDoesNotRegisterWriteReceipts(t *testing.T) {
 		}
 		mustError(t, mustClientRead(t, client), "query", code)
 	}
-	if host.calls.Load() != 7 || len(s.writes) != 1 {
+	if host.calls.Load() != 7 || len(s.writes) != 0 {
 		t.Fatalf("host calls = %d, write receipts = %d", host.calls.Load(), len(s.writes))
 	}
 }
 
 func TestLatestRootStrictParamsAndResult(t *testing.T) {
 	host := &latestRootTestHost{query: func(LatestRootParams) (LatestRootResult, error) { return LatestRootResult{}, nil }}
-	s := testServer(t, host, LatestRoot)
+	s := testServer(t, host, GroupCore)
 	for _, raw := range []string{
 		`{}`, `{"Workspace":"/work"}`, `{"workspace":null}`, `{"workspace":42}`, `{"workspace":"\ud800"}`,
 		`{"workspace":"/work","workspace":"/again"}`, `{"workspace":"/work","tree_id":"extra"}`,
 	} {
 		peer, _ := startPeer(t, s, nil)
-		if _, err := NewClient(peer, Hello{Major: 1, Minor: 6, Capabilities: []string{LatestRoot}}); err != nil {
+		if _, err := NewClient(peer, Hello{Major: ProtocolMajor, Minor: ProtocolMinor, Capabilities: []string{GroupCore}}); err != nil {
 			t.Fatal(err)
 		}
 		writeLatestRootRequest(t, peer, testInstance, raw)

@@ -15,29 +15,40 @@ type mediaOutputReceiptHost struct{ receiptHost }
 func TestMediaOutputRejectsUnrelatedStartReceipts(t *testing.T) {
 	ctx := testContext(t)
 	conn, peer := pipePair(t, ctx)
-	caps := []string{localipc.MediaOutput}
+	caps := []string{localipc.GroupCore, localipc.GroupMedia}
 	opening := async(func() (*coreclient.Client, error) {
-		return coreclient.Open(ctx, conn, coreclient.Handshake{MaxMinor: 7, Capabilities: caps}, nil)
+		return coreclient.Open(ctx, conn, coreclient.Handshake{Capabilities: caps}, nil)
 	})
 	readFrame(t, peer)
-	sendFrame(t, peer, localipc.HelloAck{Major: 1, Minor: 7, Capabilities: caps, InstanceID: instance})
+	sendFrame(t, peer, localipc.HelloAck{Mode: localipc.ModePersistent, Major: localipc.ProtocolMajor, Minor: localipc.ProtocolMinor, Capabilities: caps, InstanceID: instance})
 	opened := wait(t, ctx, opening)
 	if opened.err != nil {
 		t.Fatal(opened.err)
 	}
 	defer opened.value.Close()
+	start := func() (*coreclient.Client, error) {
+		_, next, err := opened.value.StartTurn(ctx, localipc.StartTurnParams{Workspace: "/w", Input: "hello", SessionID: new(treeA)})
+		return next, err
+	}
+	done := async(start)
+	id := readRequest(t, peer, "start_turn").RequestID
+	rejection := localipc.Error{RequestID: id, Code: localipc.CodeInvalidMedia}
+	sendFrame(t, peer, rejection)
+	if got := wait(t, ctx, done); got.value != nil || got.err != rejection {
+		t.Fatalf("lost start_turn rejection: %v", got.err)
+	}
 	for _, value := range []any{localipc.StartTurnResult{TreeID: treeB, RunID: runID},
 		localipc.StartTurnResult{TreeID: treeA, RunID: "invalid"}, localipc.Empty{},
 		localipc.Error{Code: "rules_error", Detail: "private"},
+		localipc.Error{Code: "invalid_media", Detail: "private"},
+		localipc.Error{Code: "credential_invalid"}, localipc.Error{Code: "steer_full"},
+		localipc.Error{Code: "invalid_path"}, localipc.Error{Code: "permission_denied"},
 		localipc.Error{Code: "export_conflict"}, localipc.Error{Code: "invalid_offset"},
 		localipc.Error{Code: "interaction_not_pending"}, localipc.Error{Code: "media_quota_exceeded"},
 		localipc.ConfigCatalogResult{Catalog: localipc.CatalogPage{View: "saved", Basis: "saved", Main: "work/m",
 			Items: []localipc.CatalogItem{{ProviderID: "work", Driver: "claude", Model: "work/m", Efforts: []string{"high"}}}}},
 	} {
-		done := async(func() (*coreclient.Client, error) {
-			_, next, err := opened.value.StartTurn(ctx, localipc.StartTurnParams{Workspace: "/w", Input: "hello", SessionID: new(treeA)})
-			return next, err
-		})
+		done := async(start)
 		id := readRequest(t, peer, "start_turn").RequestID
 		if rejection, ok := value.(localipc.Error); ok {
 			rejection.RequestID = id
@@ -56,18 +67,18 @@ func TestMediaOutputStartRecovery(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			ctx := testContext(t)
 			host, captured := &receiptHost{}, &capturedWrites{}
-			caps := []string{localipc.MediaOutput}
-			offered := coreclient.Handshake{MaxMinor: 7, OptionalCapabilities: caps}
+			caps := []string{localipc.GroupCore, localipc.GroupMedia}
+			offered := coreclient.Handshake{OptionalCapabilities: caps}
 			firstCaps := caps
 			if name == "gained" {
-				firstCaps = nil
+				firstCaps = caps[:1]
 			}
 			first := newReceiptServer(t, instance, host, firstCaps)
 			c, err := coreclient.Open(ctx, receiptPipe(t, ctx, first, captured, true), offered, func(ctx context.Context) (net.Conn, error) {
 				retry := first
 				switch name {
 				case "lost":
-					retry = newReceiptServer(t, instance, host, nil)
+					retry = newReceiptServer(t, instance, host, caps[:1])
 				case "gained":
 					retry = newReceiptServer(t, instance, host, caps)
 				case "restarted":
@@ -117,9 +128,9 @@ func TestMediaReadDisconnectAndExportRecovery(t *testing.T) {
 	} {
 		ctx := testContext(t)
 		host := &mediaOutputReceiptHost{}
-		caps := []string{tc.method}
+		caps := []string{localipc.GroupMedia}
 		server := func(id string) *localipc.Server {
-			s, err := localipc.NewServer(id, caps, host)
+			s, err := localipc.NewServer(id, localipc.ModePersistent, caps, host, ipcTestStore(t))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -128,7 +139,7 @@ func TestMediaReadDisconnectAndExportRecovery(t *testing.T) {
 		first := server(instance)
 		capture := &capturedWrites{}
 		c, err := coreclient.Open(ctx, receiptPipe(t, ctx, first, capture, true),
-			coreclient.Handshake{MaxMinor: 7, Capabilities: caps}, func(ctx context.Context) (net.Conn, error) {
+			coreclient.Handshake{Capabilities: caps}, func(ctx context.Context) (net.Conn, error) {
 				next := first
 				if tc.generation != instance {
 					next = server(tc.generation)

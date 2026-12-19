@@ -20,14 +20,14 @@ var startWorkflow = localipc.WorkflowStartParams{
 }
 
 func TestWorkflowStartClientGateAndPrivateReply(t *testing.T) {
-	caps := []string{localipc.WorkflowsRun}
-	for _, minor := range []uint32{6, 7} {
+	caps := []string{localipc.GroupWorkflows}
+	for _, grant := range [][]string{nil, caps} {
 		ctx := testContext(t)
 		conn, peer := pipePair(t, ctx)
-		h := coreclient.Handshake{MaxMinor: 7, OptionalCapabilities: caps}
+		h := coreclient.Handshake{OptionalCapabilities: caps}
 		opened := async(func() (*coreclient.Client, error) { return coreclient.Open(ctx, conn, h, nil) })
 		readFrame(t, peer)
-		sendFrame(t, peer, localipc.HelloAck{Major: 1, Minor: minor, Capabilities: caps, InstanceID: instance})
+		sendFrame(t, peer, localipc.HelloAck{Mode: localipc.ModePersistent, Major: localipc.ProtocolMajor, Minor: localipc.ProtocolMinor, Capabilities: grant, InstanceID: instance})
 		ready := wait(t, ctx, opened)
 		if ready.err != nil {
 			t.Fatal(ready.err)
@@ -38,7 +38,7 @@ func TestWorkflowStartClientGateAndPrivateReply(t *testing.T) {
 			_, next, err := c.WorkflowStart(ctx, startWorkflow)
 			return next, err
 		}
-		if minor == 6 {
+		if len(grant) == 0 {
 			if next, err := start(); next != nil || checkCode(t, err, "unsupported_command").Detail != "" || len(c.Negotiated().Capabilities) != 0 {
 				t.Fatal("accepted an old peer echo")
 			}
@@ -51,6 +51,8 @@ func TestWorkflowStartClientGateAndPrivateReply(t *testing.T) {
 			code  string
 		}{
 			{localipc.Error{Code: "workflow_conflict", Detail: "/private"}, "workflow_conflict"},
+			{localipc.Error{Code: "invalid_media"}, "invalid_media"},
+			{localipc.Error{Code: "export_conflict"}, "command_failed"},
 			{localipc.Error{Code: "approval_unavailable", Detail: "/private"}, "approval_unavailable"},
 			{localipc.Error{Code: "private-marker", Detail: "/private"}, "command_failed"},
 			{localipc.Error{Code: "workflow_invalid", Diagnostic: &workflow.ValidationError{Field: "node_id", Reason: "duplicate node"}}, "workflow_invalid"},
@@ -87,13 +89,13 @@ func TestWorkflowStartClientRecoversSameGenerationOnly(t *testing.T) {
 	} {
 		ctx := testContext(t)
 		host := &workflowStartReceiptHost{}
-		caps := []string{localipc.WorkflowsRun}
-		server, err := localipc.NewServer(instance, caps, host)
+		caps := []string{localipc.GroupWorkflows}
+		server, err := localipc.NewServer(instance, localipc.ModePersistent, caps, host, ipcTestStore(t))
 		if err != nil {
 			t.Fatal(err)
 		}
 		capture := &capturedWrites{}
-		h := coreclient.Handshake{MaxMinor: 7, OptionalCapabilities: caps}
+		h := coreclient.Handshake{OptionalCapabilities: caps}
 		c, err := coreclient.Open(ctx, receiptPipe(t, ctx, server, capture, true), h, func(ctx context.Context) (net.Conn, error) {
 			if tc.generation == "" {
 				return nil, errors.New("private dial detail")
@@ -101,7 +103,7 @@ func TestWorkflowStartClientRecoversSameGenerationOnly(t *testing.T) {
 			retry := server
 			if tc.generation != instance {
 				var err error
-				retry, err = localipc.NewServer(tc.generation, caps, host)
+				retry, err = localipc.NewServer(tc.generation, localipc.ModePersistent, caps, host, ipcTestStore(t))
 				if err != nil {
 					return nil, err
 				}

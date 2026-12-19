@@ -41,7 +41,7 @@ func writeHistoryRequest(t *testing.T, peer net.Conn, instance, params string) {
 }
 
 func TestRootHistoryRequiresVersionAndBilateralCapability(t *testing.T) {
-	if server, err := NewServer(testInstance, []string{RootHistory}, &fakeHost{}); server != nil || err == nil {
+	if server, err := NewServer(testInstance, ModePersistent, []string{GroupCore}, struct{ Host }{}, ipcTestStore(t)); server != nil || err == nil {
 		t.Fatalf("advertised root_history with no query host: %v, %v", server, err)
 	}
 	for _, tc := range []struct {
@@ -50,18 +50,16 @@ func TestRootHistoryRequiresVersionAndBilateralCapability(t *testing.T) {
 		offer, request []string
 		want           []string
 	}{
-		{"1.6 both offers", 6, []string{RootHistory}, []string{RootHistory}, nil},
-		{"server only", 7, []string{RootHistory}, nil, nil},
-		{"client only", 7, nil, []string{RootHistory}, nil},
-		{"old 1.7 TUI", 7, []string{RootHistory, RootView}, []string{RootView}, []string{RootView}},
-		{"new TUI against old 1.7 Core", 7, []string{RootView}, []string{RootView, RootHistory}, []string{RootView}},
+
+		{"server only", ProtocolMinor, []string{GroupCore}, nil, nil},
+		{"client only", ProtocolMinor, nil, []string{GroupCore}, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			host := &rootHistoryTestHost{}
 			s := testServer(t, host, tc.offer...)
 			peer, _ := startPeer(t, s, nil)
 			wire := &byteCountingConn{Conn: peer}
-			client, err := NewClient(wire, Hello{Major: 1, Minor: tc.minor, Capabilities: tc.request})
+			client, err := NewClient(wire, Hello{Major: ProtocolMajor, Minor: ProtocolMinor, Capabilities: tc.request})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -81,19 +79,13 @@ func TestRootHistoryRequiresVersionAndBilateralCapability(t *testing.T) {
 			if host.reads.Load() != 0 || len(s.writes) != 0 {
 				t.Fatal("unnegotiated request reached the host or added a write receipt")
 			}
-			if slices.Contains(tc.want, RootView) {
-				sendClient(t, client, "view", RootView, RootViewParams{Workspace: "/work", TreeID: testTree})
-				if got := mustClientRead(t, client); !reflect.DeepEqual(got, Result{RequestID: "view", Value: testRootView()}) {
-					t.Fatalf("1.7 root_view without root_history = %#v", got)
-				}
-			}
 		})
 	}
 }
 
 func TestRootHistoryStrictRequests(t *testing.T) {
 	host := &rootHistoryTestHost{}
-	s := testServer(t, host, RootHistory)
+	s := testServer(t, host, GroupCore)
 	fields := fmt.Sprintf(`"workspace":"/目录","tree_id":%q`, testTree)
 	for _, raw := range []string{
 		"", `null`, `[]`, `{}`, `{` + fields + `}`,
@@ -109,7 +101,7 @@ func TestRootHistoryStrictRequests(t *testing.T) {
 		`{` + fields + `,"head_seq":"1","records":[]}`,
 	} {
 		peer, _ := startPeer(t, s, nil)
-		if _, err := NewClient(peer, Hello{Major: 1, Minor: 7, Capabilities: []string{RootHistory}}); err != nil {
+		if _, err := NewClient(peer, Hello{Major: ProtocolMajor, Minor: ProtocolMinor, Capabilities: []string{GroupCore}}); err != nil {
 			t.Fatal(err)
 		}
 		writeHistoryRequest(t, peer, otherTree, raw)
@@ -181,7 +173,7 @@ func TestRootHistoryWireShapeAndCompleteFrameLimit(t *testing.T) {
 }
 
 func TestRootHistoryReadCommandsLeaveWriteReceiptsAlone(t *testing.T) {
-	p := RootHistoryParams{Workspace: "/work", TreeID: testTree, HeadSeq: 12, RunID: otherTree}
+	p := RootHistoryParams{Workspace: "/work", TreeID: testTree, HeadSeq: 12, RunID: otherTree, Steering: true, ModelFallbackNotice: true}
 	host := &rootHistoryTestHost{}
 	host.query = func(_ context.Context, got RootHistoryParams) (RootHistoryResult, error) {
 		if !reflect.DeepEqual(p, got) {
@@ -192,9 +184,10 @@ func TestRootHistoryReadCommandsLeaveWriteReceiptsAlone(t *testing.T) {
 			TreeID: p.TreeID, HeadSeq: p.HeadSeq, RunID: p.RunID, NextBeforeSeq: seq, NextAfterSeq: seq,
 		}}, nil
 	}
-	s := testServer(t, host, RootHistory)
+	s := testServer(t, host, GroupCore)
+	seedAt(t, s, 12)
 	peer, _ := startPeer(t, s, nil)
-	client, err := NewClient(peer, Hello{Major: 1, Minor: 7, Capabilities: []string{RootHistory}})
+	client, err := NewClient(peer, Hello{Major: ProtocolMajor, Minor: ProtocolMinor, Capabilities: []string{GroupCore}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -214,7 +207,7 @@ func TestRootHistoryReadCommandsLeaveWriteReceiptsAlone(t *testing.T) {
 			t.Fatalf("read with write request ID = %#v", got)
 		}
 	}
-	if len(s.writes) != 1 || host.reads.Load() != 2 {
+	if len(s.writes) != 0 || host.reads.Load() != 2 {
 		t.Fatalf("writes = %d, reads = %d", len(s.writes), host.reads.Load())
 	}
 }
@@ -228,9 +221,9 @@ func TestRootHistoryCancelsHostOnDisconnect(t *testing.T) {
 		dropped <- ctx.Err()
 		return RootHistoryResult{}, ctx.Err()
 	}}
-	s := testServer(t, host, RootHistory)
+	s := testServer(t, host, GroupCore)
 	peer, _ := startPeer(t, s, nil)
-	client, err := NewClient(peer, Hello{Major: 1, Minor: 7, Capabilities: []string{RootHistory}})
+	client, err := NewClient(peer, Hello{Major: ProtocolMajor, Minor: ProtocolMinor, Capabilities: []string{GroupCore}})
 	if err != nil {
 		t.Fatal(err)
 	}

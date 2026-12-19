@@ -13,23 +13,9 @@ import (
 )
 
 const (
-	AgentProfilesRead      = "agent_profiles_read"
-	AgentProfilesManage    = "agent_profiles_manage"
-	ProfileModelCandidates = "profile_model_candidates"
-
-	ProfilesList   = "profiles_list"
-	ProfileGet     = "profile_get"
-	ProfileSave    = "profile_save"
-	ProfileArchive = "profile_archive"
-	ProfileDelete  = "profile_delete"
-
 	ProfilesListLimit = WorkspaceIndexLimit
 	ProfileAbsent     = "absent"
 )
-
-func (h HelloAck) SupportsProfileModelCandidates() bool {
-	return h.Minor >= 7 && slices.Contains(h.Capabilities, ProfileModelCandidates)
-}
 
 // CheckProfileAccess applies the connection's restrictions to the complete
 // declaration before the host chooses a model. Direct host calls have neither
@@ -66,48 +52,12 @@ type profilesManageHost interface {
 	ProfileDelete(context.Context, ProfileDeleteParams) (ProfileWriteResult, error)
 }
 
-// An omitted scope selects the workspace's effective view. Only a physical
-// global target can be addressed without a workspace.
-type ProfilesListParams struct {
-	Workspace string       `json:"workspace,omitempty"`
-	Scope     driver.Scope `json:"scope,omitempty"`
-	AfterID   string       `json:"after_id,omitempty"`
-	Limit     int          `json:"limit,omitempty"`
-}
-
-type ProfileGetParams struct {
-	Workspace string       `json:"workspace,omitempty"`
-	Scope     driver.Scope `json:"scope,omitempty"`
-	ProfileID string       `json:"profile_id"`
-}
-
-type ProfileSaveParams struct {
-	Workspace        string                 `json:"workspace,omitempty"`
-	Scope            driver.Scope           `json:"scope"`
-	ProfileID        string                 `json:"profile_id"`
-	ExpectedRevision string                 `json:"expected_revision"`
-	Profile          agentprofile.ProfileV1 `json:"profile"`
-
-	NoProfileCandidates bool `json:"-"` // Set by the server for the locked revision check.
-}
-
-type ProfileArchiveParams struct {
-	Workspace        string       `json:"workspace,omitempty"`
-	Scope            driver.Scope `json:"scope"`
-	ProfileID        string       `json:"profile_id"`
-	ExpectedRevision string       `json:"expected_revision"`
-}
-
-type ProfileDeleteParams ProfileArchiveParams
-
-func profileCapability(method string) string {
+func profileMethod(method string) bool {
 	switch method {
-	case ProfilesList, ProfileGet:
-		return AgentProfilesRead
-	case ProfileSave, ProfileArchive, ProfileDelete:
-		return AgentProfilesManage
+	case ProfilesList, ProfileGet, ProfileSave, ProfileArchive, ProfileDelete:
+		return true
 	}
-	return ""
+	return false
 }
 
 var errProfileParams = errors.New("localipc: invalid profile parameters")

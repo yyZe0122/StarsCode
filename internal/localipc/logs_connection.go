@@ -24,7 +24,7 @@ const (
 )
 
 func (h HelloAck) logsMode() logsMode {
-	if h.Minor < 7 || !slices.Contains(h.Capabilities, DiagnosticsLogs) {
+	if !slices.Contains(h.Capabilities, GroupDiagnostics) {
 		return logsDisabled
 	}
 	if len(h.Capabilities) != 1 {
@@ -116,7 +116,7 @@ func (c *serverConn) logsControl(req Request) []byte {
 	if c.logStream != nil {
 		return errorReply(id, "request_id_conflict")
 	}
-	if len(c.requests) == maxWriteIDs {
+	if len(c.requests) == maxConnectionIDs {
 		return errorReply(id, "idempotency_full")
 	}
 	view, err := c.server.logs.LogsLive(0)

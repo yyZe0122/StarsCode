@@ -67,7 +67,7 @@ func (h *inspectionTestHost) OfficialCLICheck(ctx context.Context, p OfficialCLI
 func inspectionClient(t *testing.T, s *Server, caps ...string) (*Client, net.Conn) {
 	t.Helper()
 	peer, _ := startPeer(t, s, nil)
-	c, err := NewClient(peer, Hello{Major: 1, Minor: 7, Capabilities: caps})
+	c, err := NewClient(peer, Hello{Major: ProtocolMajor, Minor: ProtocolMinor, Capabilities: caps})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -75,41 +75,35 @@ func inspectionClient(t *testing.T, s *Server, caps ...string) (*Client, net.Con
 }
 
 func TestInspectionNegotiationBeforeParams(t *testing.T) {
-	for _, method := range inspectionCaps {
-		if _, err := NewServer(testInstance, []string{method}, &fakeHost{}); err == nil {
+	for _, method := range []string{GroupInspection} {
+		if _, err := NewServer(testInstance, ModePersistent, []string{method}, struct{ Host }{}, ipcTestStore(t)); err == nil {
 			t.Fatalf("%s advertised without its host", method)
 		}
 	}
-	cli := []string{"tree", TurnSelection, TurnRules, HumanInteractions, LatestRoot}
-	tui := []string{"tree", RootView, LatestRoot, ListRoots, TurnSelection, HumanInteractions, TurnHandoff, RootHistory}
-	old := append(slices.Clone(cli), RootView)
-	all := slices.Concat(old, inspectionCaps)
+	other := []string{GroupCore}
+	all := []string{GroupCore, GroupInspection, GroupDiagnostics}
 	for _, tc := range []struct {
 		name                string
-		minor               uint32
 		server, offer, want []string
 	}{
-		{"CLI", 6, all, cli, cli},
-		{"minor too low", 6, all, all, cli},
-		{"TUI", 7, all, tui, []string{"tree", RootView, LatestRoot, TurnSelection, HumanInteractions}},
-		{"old or ephemeral Core", 7, old, all, old},
-		{"server subset", 7, []string{ProviderProbe, OfficialCLICheck}, inspectionCaps, []string{OfficialCLICheck, ProviderProbe}},
-		{"client subset", 7, all, []string{ProviderModelsDiscover, ModelMetadataRefresh}, []string{ModelMetadataRefresh, ProviderModelsDiscover}},
+		{"client lacks group", all, other, other},
+		{"server lacks group", other, all[:2], other},
+		{"diagnostics only", all, []string{GroupDiagnostics}, []string{GroupDiagnostics}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			host := &inspectionTestHost{}
 			s := testServer(t, host, tc.server...)
 			peer, _ := startPeer(t, s, nil)
 			wire := &byteCountingConn{Conn: peer}
-			c, err := NewClient(wire, Hello{Major: 1, Minor: tc.minor, Capabilities: tc.offer})
+			c, err := NewClient(wire, Hello{Major: ProtocolMajor, Minor: ProtocolMinor, Capabilities: tc.offer})
 			if err != nil {
 				t.Fatal(err)
 			}
-			if ack := c.Negotiated(); ack.Minor != tc.minor || !slices.Equal(ack.Capabilities, sortedCapabilities(tc.want)) {
+			if ack := c.Negotiated(); ack.Minor != ProtocolMinor || !slices.Equal(ack.Capabilities, sortedCapabilities(tc.want)) {
 				t.Fatalf("unexpected negotiation: %+v", ack)
 			}
 			for _, method := range inspectionCaps {
-				if slices.Contains(tc.want, method) {
+				if slices.Contains(tc.want, GroupInspection) {
 					continue
 				}
 				before := wire.written
@@ -133,12 +127,12 @@ func TestInspectionNegotiationBeforeParams(t *testing.T) {
 
 func TestInspectionStrictParams(t *testing.T) {
 	host := &inspectionTestHost{}
-	s := testServer(t, host, inspectionCaps...)
+	s := testServer(t, host, GroupCore, GroupInspection)
 	for _, tc := range []struct{ method, raw string }{
 		{ProviderProbe, `{}`}, {ProviderProbe, `{"provider_id":"p","scope":"other"}`},
 		{ProviderProbe, `{"provider_id":"p","scope":null}`}, {ProviderProbe, `{"provider_id":"p","scope":""}`},
 		{ProviderProbe, `{"provider_id":"p","base_url":"https://example.invalid"}`},
-		{ProviderProbe, `{"provider_id":"p","timeout_ms":10001}`}, {ProviderProbe, `{"provider_id":"p","timeout_ms":0}`},
+		{ProviderProbe, `{"provider_id":"p","timeout_ms":30001}`}, {ProviderProbe, `{"provider_id":"p","timeout_ms":0}`},
 		{ProviderModelsDiscover, `{"provider_id":"p","headers":{"Authorization":"secret"}}`},
 		{ProviderModelsDiscover, `{"provider_id":"p","api_key":"secret"}`}, {ProviderModelsDiscover, `{"provider_id":"p","scope":"remote"}`},
 		{ProviderModelsDiscover, `{"provider_id":"p","expected_revision":null}`}, {ProviderModelsDiscover, `{"provider_id":"p","expected_revision":""}`},
@@ -151,7 +145,7 @@ func TestInspectionStrictParams(t *testing.T) {
 		{OfficialCLICheck, `{"provider_id":"p","executable":"other"}`}, {OfficialCLICheck, `{"provider_id":"p","timeout_ms":-1}`},
 		{OfficialCLICheck, `{"provider_id":""}`}, {OfficialCLICheck, `{"Provider_ID":"p"}`},
 	} {
-		_, peer := inspectionClient(t, s, tc.method)
+		_, peer := inspectionClient(t, s, GroupInspection)
 		sendConfigRaw(t, peer, otherTree, tc.method, tc.raw)
 		mustError(t, readPeer(t, peer), "a", "instance_changed")
 		sendConfigRaw(t, peer, testInstance, tc.method, tc.raw)
@@ -160,7 +154,7 @@ func TestInspectionStrictParams(t *testing.T) {
 	if host.calls.Load() != 0 || len(s.writes) != 0 {
 		t.Fatal("malformed checks reached the host or write receipts")
 	}
-	for _, p := range []any{ProviderProbeParams{ProviderID: "p", Scope: "other"}, &ProviderProbeParams{ProviderID: "p", TimeoutMS: 10001},
+	for _, p := range []any{ProviderProbeParams{ProviderID: "p", Scope: "other"}, &ProviderProbeParams{ProviderID: "p", TimeoutMS: 30001},
 		ProviderModelsDiscoverParams{ProviderID: "p"}, (*ProviderProbeParams)(nil), json.RawMessage(`{"provider_id":"p"}`)} {
 		requireRejectedFrame(t, Request{InstanceID: testInstance, RequestID: "a", Method: ProviderProbe, Params: p}, func(err error) bool { return err != nil })
 	}
@@ -176,17 +170,17 @@ func TestInspectionTypedDispatchAndNoReplay(t *testing.T) {
 		calls <- p
 		return nil
 	}}
-	s := testServer(t, host, inspectionCaps...)
+	s := testServer(t, host, GroupCore, GroupInspection)
 	for _, tc := range []struct {
 		method       string
 		params, want any
 	}{
-		{ProviderProbe, ProviderProbeParams{ProviderID: "p"}, ProviderProbeParams{ProviderID: "p", Scope: "local", TimeoutMS: 5000}},
-		{ProviderModelsDiscover, ProviderModelsDiscoverParams{ProviderID: "p"}, ProviderModelsDiscoverParams{ProviderID: "p", TimeoutMS: 5000}},
-		{ModelMetadataRefresh, ModelMetadataRefreshParams{}, ModelMetadataRefreshParams{TimeoutMS: 5000}},
-		{OfficialCLICheck, OfficialCLICheckParams{ProviderID: "p"}, OfficialCLICheckParams{ProviderID: "p", TimeoutMS: 5000}},
+		{ProviderProbe, ProviderProbeParams{ProviderID: "p"}, ProviderProbeParams{ProviderID: "p", Scope: "local", TimeoutMS: 10000}},
+		{ProviderModelsDiscover, ProviderModelsDiscoverParams{ProviderID: "p"}, ProviderModelsDiscoverParams{ProviderID: "p", TimeoutMS: 10000}},
+		{ModelMetadataRefresh, ModelMetadataRefreshParams{}, ModelMetadataRefreshParams{TimeoutMS: 10000}},
+		{OfficialCLICheck, OfficialCLICheckParams{ProviderID: "p"}, OfficialCLICheckParams{ProviderID: "p", TimeoutMS: 10000}},
 	} {
-		c, _ := inspectionClient(t, s, tc.method)
+		c, _ := inspectionClient(t, s, GroupInspection)
 		for range 2 {
 			sendClient(t, c, "same-id", tc.method, tc.params)
 			got, ok := mustClientRead(t, c).(Result)
@@ -290,16 +284,16 @@ func TestInspectionDisconnectCancelsOnlyItsConnection(t *testing.T) {
 		stopped <- ctx.Err()
 		return ctx.Err()
 	}}
-	s := testServer(t, host, inspectionCaps...)
+	s := testServer(t, host, GroupCore, GroupInspection)
 	seedAt(t, s, 0)
-	main, _ := inspectionClient(t, s, "tree")
+	main, _ := inspectionClient(t, s, GroupCore)
 	sendClient(t, main, "run", methodStartTurn, StartTurnParams{Workspace: ".", Input: "active"})
 	if _, ok := mustClientRead(t, main).(Result); !ok {
 		t.Fatal("start failed")
 	}
 	cursor := subscribeClient(t, main, "sub", testTree, 0)
 	mustSubscribeResult(t, main, cursor, "replay", 0)
-	short, _ := inspectionClient(t, s, inspectionCaps...)
+	short, _ := inspectionClient(t, s, GroupInspection)
 	for method, params := range map[string]any{
 		ProviderProbe:          ProviderProbeParams{ProviderID: "p", Scope: "local", TimeoutMS: 10000},
 		ProviderModelsDiscover: ProviderModelsDiscoverParams{ProviderID: "q", TimeoutMS: 10000},
@@ -322,7 +316,7 @@ func TestInspectionDisconnectCancelsOnlyItsConnection(t *testing.T) {
 	}
 	publishAt(t, s, 2)
 	mustEvent(t, main, cursor, 2)
-	if host.cancels.Load() != 0 || len(s.writes) != 1 {
+	if host.cancels.Load() != 0 || len(s.writes) != 0 {
 		t.Fatal("inspection changed active run or write receipts")
 	}
 }
@@ -346,8 +340,8 @@ func TestInspectionDeadlineAndErrorPrivacy(t *testing.T) {
 			<-ctx.Done()
 			return ctx.Err()
 		}}
-		s := testServer(t, host, TurnRules, ProviderModelsDiscover)
-		c, _ := inspectionClient(t, s, TurnRules, ProviderModelsDiscover)
+		s := testServer(t, host, GroupCore, GroupInspection)
+		c, _ := inspectionClient(t, s, GroupCore, GroupInspection)
 		sendClient(t, c, "a", ProviderModelsDiscover, ProviderModelsDiscoverParams{ProviderID: "p", TimeoutMS: 1})
 		got := mustError(t, mustClientRead(t, c), "a", tc.code)
 		if got.Detail != "" || bytes.Contains(mustEncode(t, got), []byte(secret)) {

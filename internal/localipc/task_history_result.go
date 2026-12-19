@@ -6,43 +6,7 @@ import (
 	"slices"
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
-	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
-
-type TaskHistoryResult struct {
-	TaskHistory TaskHistoryPage `json:"task_history"`
-}
-
-type TaskHistoryPage struct {
-	TreeID        string              `json:"tree_id"`
-	TaskID        string              `json:"task_id"`
-	HeadSeq       int64               `json:"head_seq,string"`
-	AdmissionSeq  *int64              `json:"admission_seq,string,omitempty"`
-	Records       []TaskHistoryRecord `json:"records"`
-	HasMore       bool                `json:"has_more"`
-	NextBeforeSeq int64               `json:"next_before_seq,string,omitempty"`
-	NextAfterSeq  int64               `json:"next_after_seq,string,omitempty"`
-}
-
-// AdmissionSeq always identifies the invocation of the page's task. On
-// child.admitted, Child identifies the direct child in the same RunID.
-type TaskHistoryRecord struct {
-	Failure      *providerapi.Failure `json:"failure,omitempty"`
-	SteerID      string               `json:"steer_id,omitempty"`
-	Steered      bool                 `json:"steered,omitempty"`
-	Seq          int64                `json:"seq,string"`
-	At           string               `json:"at"`
-	RunID        string               `json:"run_id"`
-	AdmissionSeq int64                `json:"admission_seq,string"`
-	Type         string               `json:"type"`
-	Candidate    *CandidateNotice     `json:"candidate,omitempty"`
-	Input        *HistoryInput        `json:"input,omitempty"`
-	Child        *LineageEntry        `json:"child,omitempty"`
-	State        string               `json:"state,omitempty"`
-	Reason       string               `json:"reason,omitempty"`
-	Text         string               `json:"text,omitempty"`
-	Tool         string               `json:"tool,omitempty"`
-}
 
 var errTaskHistoryPage = errors.New("localipc: invalid task history page")
 

@@ -9,13 +9,9 @@ import (
 	"unicode"
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
-	"github.com/yyZe0122/starscode/v2/internal/promptlang"
 )
 
 const (
-	SharedContext        = "shared_context"
-	ReadSharedContext    = "read_shared_context"
-	UpdateSharedContext  = "update_shared_context"
 	MaxSharedContextRefs = 2048
 )
 
@@ -24,98 +20,13 @@ type sharedContextHost interface {
 	UpdateSharedContext(context.Context, UpdateSharedContextParams) error
 }
 
-type SharedContextTarget struct {
-	Driver string `json:"driver"`
-	Model  string `json:"model"`
-	Action string `json:"action"`
-	Mode   string `json:"mode"` // Requested mode resolved by the preview.
-}
-
-type ReadSharedContextParams struct {
-	PromptLanguage promptlang.Language  `json:"prompt_language,omitempty"`
-	Workspace      string               `json:"workspace"`
-	TreeID         string               `json:"tree_id"`
-	HeadSeq        int64                `json:"head_seq,string"`
-	Target         *SharedContextTarget `json:"target,omitempty"`
-	RunID          string               `json:"run_id,omitempty"`
-	Path           string               `json:"path,omitempty"`
-	Keyword        string               `json:"keyword,omitempty"`
-	Cursor         string               `json:"cursor,omitempty"`
-
-	MediaOutput bool `json:"-"` // Negotiated by the server for target admission.
-	AllowRecall bool `json:"-"`
-}
-
-type ReadSharedContextResult struct {
-	SharedContext SharedContextPage `json:"shared_context"`
-}
-
-type SharedContextPage struct {
-	HeadSeq    int64               `json:"head_seq,string"`
-	Items      []SharedContextItem `json:"items"`
-	NextCursor string              `json:"next_cursor,omitempty"`
-}
-
-type SharedContextItem struct {
-	Ref          string `json:"ref"`
-	RunID        string `json:"run_id"`
-	TaskID       string `json:"task_id"`
-	AdmissionSeq int64  `json:"admission_seq,string"`
-	Kind         string `json:"kind"`
-	State        string `json:"state"`
-	Pinned       bool   `json:"pinned"`
-	Confirmed    bool   `json:"confirmed"`
-	Path         string `json:"path,omitempty"`
-	Excerpt      string `json:"excerpt,omitempty"`
-}
-
-type UpdateSharedContextParams struct {
-	Workspace   string `json:"workspace"`
-	TreeID      string `json:"tree_id"`
-	BaseHeadSeq int64  `json:"base_head_seq,string"`
-	Ref         string `json:"ref"`
-	Op          string `json:"op"`
-	Text        string `json:"text,omitempty"`
-}
-
-type HandoffContext struct {
-	InputBytes  int      `json:"input_bytes"`
-	InputSHA256 string   `json:"input_sha256"`
-	Include     []string `json:"include,omitempty"`
-	Exclude     []string `json:"exclude,omitempty"`
-	Fresh       bool     `json:"fresh,omitempty"`
-}
-
-type HandoffPlan struct {
-	Import       *HandoffImportPlan `json:"import,omitempty"`
-	Action       string             `json:"action"`
-	Reason       string             `json:"reason,omitempty"`
-	Sent         []string           `json:"sent"`
-	Skipped      []string           `json:"skipped"`
-	OmittedCount int                `json:"omitted_count"`
-}
-
-type HandoffImportPlan struct {
-	Refs   []string `json:"refs"`
-	Mode   string   `json:"mode"`
-	Model  string   `json:"model,omitempty"`
-	Reason string   `json:"reason,omitempty"`
-}
-
 var errSharedContext = errors.New("localipc: invalid shared context")
 
 func sharedContextMethod(m string) bool {
 	return m == ReadSharedContext || m == UpdateSharedContext
 }
 
-func allowsSharedContext(caps []string) bool {
-	return slices.Contains(caps, SharedContext) && slices.Contains(caps, TurnSelection) &&
-		slices.Contains(caps, TurnHandoff) && slices.Contains(caps, RootHistory) && slices.Contains(caps, TaskHistory)
-}
-
-func (h HelloAck) SupportsSharedContext() bool {
-	return h.Minor >= 7 && allowsSharedContext(h.Capabilities)
-}
+func allowsSharedContext(caps []string) bool { return slices.Contains(caps, GroupCore) }
 
 func validSharedPath(s string) bool {
 	return len(s) <= 1024 && ValidDiffPath(s) && strings.IndexFunc(s, unicode.IsControl) < 0
@@ -217,6 +128,9 @@ func (p ReadSharedContextParams) usesOfficialAuth() bool {
 
 func decodeReadSharedContext(o object) (ReadSharedContextParams, error) {
 	var p ReadSharedContextParams
+	if err := o.takeTurnOverrides(&p.SystemPrompt, &p.SubagentModel, &p.SkipHistoryMedia); err != nil {
+		return p, errSharedContext
+	}
 	if o.decode(map[string]any{"workspace": (*unicodeText)(&p.Workspace), "tree_id": &p.TreeID, "head_seq": (*wireSequence)(&p.HeadSeq)},
 		map[string]any{"target": &p.Target, "run_id": &p.RunID, "path": (*unicodeText)(&p.Path), "keyword": (*unicodeText)(&p.Keyword),
 			"cursor": (*unicodeText)(&p.Cursor), "prompt_language": &p.PromptLanguage}) != nil ||

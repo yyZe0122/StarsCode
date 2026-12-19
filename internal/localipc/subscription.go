@@ -18,65 +18,12 @@ import (
 const (
 	maxHistoryFrames = 64
 	maxHistoryBytes  = 4 << 20
-	maxLiveFrames    = 32
-	maxLiveBytes     = 2 << 20
+	maxLiveFrames    = 32 // independent workflow reader limit
 )
 
 // Trees retain frames before their subscription ID is known. Charge their
 // final size with the longest legal ID so every legal subscriber can use them.
 var largestSubscriptionID = strings.Repeat("a", maxRequestID)
-
-// TreeView is the host's projection after committing Seq to TreeID. The
-// server retains encoded copies of its contents.
-type TreeView struct {
-	TreeID      string
-	Seq         int64
-	TreeState   []TreeNode
-	PartialText []PartialText
-	Pending     []Pending
-}
-
-type TreeNode struct {
-	TaskID       string `json:"task_id"`
-	ParentTaskID string `json:"parent_task_id"`
-	State        string `json:"state"`
-}
-
-type PartialText struct {
-	TaskID    string `json:"task_id"`
-	Text      string `json:"text"`
-	Truncated bool   `json:"truncated"`
-}
-
-type Pending struct {
-	Kind   string `json:"kind"`
-	ID     string `json:"id"`
-	TaskID string `json:"task_id"`
-}
-
-// TreeEvent is a committed event with its originating tree ID. The ID is
-// carried by the outer event object on the wire.
-type TreeEvent struct {
-	TreeID    string
-	Seq       int64
-	At        string
-	Type      string
-	Payload   json.RawMessage
-	Candidate *CandidateNotice
-}
-
-type Event struct {
-	SubscriptionID string
-	Event          TreeEvent
-}
-
-type Snapshot struct {
-	SubscriptionID string
-	View           TreeView
-}
-
-func (Event) frameKind() string    { return "event" }
-func (Snapshot) frameKind() string { return "snapshot" }
 
 func (n *TreeNode) UnmarshalJSON(raw []byte) error {
 	o, err := parseObject(raw)
@@ -163,24 +110,52 @@ func decodeEvent(o object) (Frame, error) {
 	if !validRequestID(e.SubscriptionID) {
 		return nil, errors.New("localipc: invalid subscription_id")
 	}
-	event, err := parseObject(raw)
-	if err != nil {
-		return nil, err
-	}
-	e.Event.Payload = event["payload"] // payload is the only nullable field
-	if e.Event.Payload == nil {
-		return nil, errors.New("localipc: missing field \"payload\"")
-	}
-	delete(event, "payload")
-	if err := event.decode(map[string]any{
-		"seq": (*wireSequence)(&e.Event.Seq), "at": &e.Event.At, "type": &e.Event.Type,
-	}, map[string]any{"candidate": &e.Event.Candidate}); err != nil {
-		return nil, err
-	}
-	if err := validateEvent(e.Event); err != nil {
+	if err := decodeTreeEvent(&e.Event, raw); err != nil {
 		return nil, err
 	}
 	return e, nil
+}
+
+func decodeTreeEvent(e *TreeEvent, raw json.RawMessage) error {
+	event, err := parseObject(raw)
+	if err != nil {
+		return err
+	}
+	e.Payload = event["payload"] // payload is the only nullable field
+	if e.Payload == nil {
+		return errors.New("localipc: missing field \"payload\"")
+	}
+	delete(event, "payload")
+	if err := event.decode(map[string]any{
+		"seq": (*wireSequence)(&e.Seq), "at": &e.At, "type": &e.Type,
+	}, map[string]any{"candidate": &e.Candidate}); err != nil {
+		return err
+	}
+	return validateEvent(*e)
+}
+
+func decodeEventsBatch(o object, frameBytes int) (Frame, error) {
+	var batch EventsBatch
+	var events []json.RawMessage
+	if err := o.decode(map[string]any{
+		"subscription_id": &batch.SubscriptionID, "tree_id": &batch.TreeID, "events": &events,
+	}, nil); err != nil {
+		return nil, err
+	}
+	if !validRequestID(batch.SubscriptionID) || len(events) == 0 || len(events) > MaxBatchFrames || frameBytes > MaxBatchBytes {
+		return nil, errors.New("localipc: invalid events_batch envelope")
+	}
+	for _, raw := range events {
+		e := TreeEvent{TreeID: batch.TreeID}
+		if err := decodeTreeEvent(&e, raw); err != nil {
+			return nil, err
+		}
+		if n := len(batch.Events); n > 0 && batch.Events[n-1].Seq+1 != e.Seq {
+			return nil, errors.New("localipc: non-contiguous events_batch")
+		}
+		batch.Events = append(batch.Events, e)
+	}
+	return batch, nil
 }
 
 // The decoder checks the complete frame. Outbound events check the raw
@@ -193,7 +168,8 @@ func validateEvent(e TreeEvent) error {
 		return errors.New("localipc: invalid event sequence, timestamp or type")
 	}
 	switch e.Type {
-	case "model.called", "model.measured", "backend.progress", "backend.baseline", "context.changed", "context.recall", "context.received", "handoff.compacted":
+	case "root.archived", "root.unarchived", "root.pinned", "root.unpinned",
+		"model.called", "model.measured", "backend.progress", "backend.baseline", "context.changed", "turn.rewound", "context.recall", "context.received", "handoff.compacted":
 		o, err := parseObject(e.Payload)
 		if err != nil || len(o) != 0 || e.Candidate != nil {
 			return errSharedContext
@@ -266,8 +242,88 @@ func (e TreeEvent) takeFailure(payload object) error {
 // A routed frame is immutable. Its subscription ID goes between the prefix
 // and tail, which allows the history and all subscribers to share the tail.
 type routedFrame struct {
-	prefix string
-	tail   []byte
+	prefix     string
+	tail       []byte
+	seq        int64
+	eventStart int // offset of the event JSON in tail, zero for a snapshot
+}
+
+func (f routedFrame) body() []byte { return f.tail[f.eventStart : len(f.tail)-1] }
+
+// StandaloneEvent reports whether even a single-item batch would exceed
+// the wire cap. The events key gains one letter and an array delimiter pair.
+func StandaloneEvent(frameBytes int) bool {
+	return frameBytes+singleBatchOverhead > MaxBatchBytes
+}
+
+const singleBatchOverhead = len(FrameEventsBatch) - len(FrameEvent) + len("s[]")
+
+func batchPrefix(id, treeID string) string {
+	return `{"kind":"` + FrameEventsBatch + `","subscription_id":"` + id + `","tree_id":"` + treeID + `","events":[`
+}
+
+// The header, envelope, separators and closing brackets all count. A legal
+// single event too large for the batch envelope keeps its original encoding.
+func packEvents(id, treeID string, frames []routedFrame) ([]byte, int) {
+	if frames[0].eventStart == 0 {
+		return frames[0].bytes(id), 1
+	}
+	prefix := batchPrefix(id, treeID)
+	size, n := frameHeaderSize+len(prefix)+2, 0
+	for _, f := range frames[:min(len(frames), MaxBatchFrames)] {
+		extra := len(f.body())
+		if n > 0 {
+			extra++
+		}
+		if size+extra > MaxBatchBytes {
+			break
+		}
+		size += extra
+		n++
+	}
+	if n == 0 {
+		return frames[0].bytes(id), 1
+	}
+	raw := make([]byte, frameHeaderSize, size)
+	binary.BigEndian.PutUint32(raw, uint32(size-frameHeaderSize))
+	raw = append(raw, prefix...)
+	for i, f := range frames[:n] {
+		if i > 0 {
+			raw = append(raw, ',')
+		}
+		raw = append(raw, f.body()...)
+	}
+	return append(raw, ']', '}'), n
+}
+
+func encodeEventsBatch(b EventsBatch) ([]byte, error) {
+	if !validRequestID(b.SubscriptionID) || len(b.Events) == 0 || len(b.Events) > MaxBatchFrames {
+		return nil, ErrFrameSize
+	}
+	frames := make([]routedFrame, len(b.Events))
+	for i, e := range b.Events {
+		if e.TreeID != b.TreeID || i > 0 && e.Seq != b.Events[i-1].Seq+1 {
+			return nil, errors.New("localipc: mismatched events_batch")
+		}
+		f, err := prepareEvent(e)
+		if err != nil {
+			return nil, err
+		}
+		frames[i] = f
+	}
+	// A caller explicitly encoding events_batch must never get an event
+	// frame instead, even when only the batch envelope exceeds the cap.
+	if StandaloneEvent(frames[0].size(b.SubscriptionID)) {
+		return nil, ErrFrameSize
+	}
+	raw, n := packEvents(b.SubscriptionID, b.TreeID, frames)
+	if n != len(frames) {
+		return nil, ErrFrameSize
+	}
+	if err := validatePayload(raw[frameHeaderSize:]); err != nil {
+		return nil, err
+	}
+	return raw, nil
 }
 
 func (f routedFrame) size(id string) int {
@@ -317,6 +373,7 @@ func encodeEvent(event TreeEvent) (routedFrame, error) {
 		return routedFrame{}, err
 	}
 	tail := []byte(`","tree_id":"` + event.TreeID + `","event":`)
+	eventStart := len(tail)
 	tail = append(tail, meta[:len(meta)-1]...)
 	tail = append(tail, `,"payload":`...)
 	tail = append(tail, event.Payload...)
@@ -329,7 +386,7 @@ func encodeEvent(event TreeEvent) (routedFrame, error) {
 		tail = append(tail, raw...)
 	}
 	tail = append(tail, '}', '}')
-	frame := routedFrame{prefix: `{"kind":"event","subscription_id":"`, tail: tail}
+	frame := routedFrame{prefix: `{"kind":"event","subscription_id":"`, tail: tail, seq: event.Seq, eventStart: eventStart}
 	if event.Candidate != nil && frame.size(largestSubscriptionID) > MaxPayloadBytes {
 		return routedFrame{}, ErrFrameSize
 	}
@@ -351,7 +408,7 @@ func (f treeFrames) size() int {
 }
 
 func (f treeFrames) forConn(c *serverConn) routedFrame {
-	if f.candidates.tail != nil && c.profileCandidates && slices.Contains(c.capabilities, "tree") {
+	if f.candidates.tail != nil && c.profileCandidates && slices.Contains(c.capabilities, GroupCore) {
 		return f.candidates
 	}
 	return f.base
@@ -381,7 +438,7 @@ func prepareSnapshot(view TreeView) (routedFrame, error) {
 		return routedFrame{}, err
 	}
 	tail := append([]byte{'"', ','}, body[1:]...)
-	return routedFrame{prefix: `{"kind":"snapshot","subscription_id":"`, tail: tail}, nil
+	return routedFrame{prefix: `{"kind":"snapshot","subscription_id":"`, tail: tail, seq: view.Seq}, nil
 }
 
 type tree struct {
@@ -434,7 +491,7 @@ func (s *Server) InvalidateTree(treeID string, move func() (moved bool, err erro
 		t.history, t.historySize = nil, 0
 		for sub := range t.subscribers {
 			sub.conn.mu.Lock()
-			sub.conn.discardRemovedLocked()
+			sub.conn.retireRootLocked(sub.id)
 			sub.conn.mu.Unlock()
 		}
 		t.subscribers = nil
@@ -477,7 +534,13 @@ func (s *Server) Publish(treeID string, event TreeEvent, view TreeView) error {
 	if err != nil {
 		return err
 	}
-	if _, err := frame.checkedBytes(largestSubscriptionID); err != nil {
+	if frame.size(largestSubscriptionID)-frameHeaderSize > MaxPayloadBytes {
+		return ErrFrameSize
+	}
+	// The batch array adds one level of nesting. Use the shortest ID to
+	// validate that envelope whenever any subscriber could receive it.
+	raw, _ := packEvents("a", treeID, []routedFrame{frame})
+	if err := validatePayload(raw[frameHeaderSize:]); err != nil {
 		return err
 	}
 	frames := treeFrames{base: frame}
@@ -518,48 +581,176 @@ func (s *Server) Publish(treeID string, event TreeEvent, view TreeView) error {
 	return nil
 }
 
-func (c *serverConn) subscribe(id string, params SubscribeParams) []byte {
+// All four limits apply to one physical subscription. frames[:sent] are
+// charged until confirmed. inflight records the final sequence of each event batch.
+// The outbox only stores a ready marker, never a copy of an unsent prefix.
+type rootStream struct {
+	tree                         *tree
+	id, treeID                   string
+	applied, delivered, received int64
+	frames                       []routedFrame
+	sent, bytes                  int
+	inflight                     []int64
+	queued                       bool
+}
+
+func (s *rootStream) charge(f routedFrame) int {
+	// Reserve the complete standalone encoding, including a one-item batch
+	// envelope. Combining items can only reduce the wire cost.
+	size := f.size(s.id)
+	if f.eventStart != 0 && !StandaloneEvent(size) {
+		size += singleBatchOverhead
+	}
+	return size
+}
+
+func (s *rootStream) add(f routedFrame) bool {
+	size := s.charge(f)
+	if len(s.frames) >= MaxStreamFrames || s.bytes+size > MaxStreamBytes {
+		return false
+	}
+	s.frames = append(s.frames, f)
+	s.bytes += size
+	s.received = f.seq
+	return true
+}
+
+func (c *serverConn) scheduleRootLocked(s *rootStream) {
+	if !s.queued && s.sent < len(s.frames) && len(s.inflight) < MaxInflightBatches && c.endErr == nil && !c.rejecting {
+		s.queued = true
+		c.pushLocked(outbound{tree: s.tree, id: s.id, stream: s})
+	}
+}
+
+func (c *serverConn) retireRootLocked(id string) {
+	if s := c.subscriptions[id]; s != nil {
+		delete(c.subscriptions, id)
+		s.frames, s.inflight = nil, nil
+		s.bytes, s.sent = 0, 0
+	}
+}
+
+// Called under the tree lock. Only this stream's publication route is lost.
+// One terminal per admitted ID bypasses both the data and RPC windows.
+func (c *serverConn) enqueueLive(t *tree, id string, frame routedFrame) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	s := c.subscriptions[id]
+	if c.endErr != nil || c.rejecting || s == nil || s.tree != t {
+		return false
+	}
+	if !s.add(frame) {
+		c.retireRootLocked(id)
+		c.pushLocked(outbound{streamEnd: true, reply: errorReply(id, "slow_consumer")})
+		return false
+	}
+	c.scheduleRootLocked(s)
+	return true
+}
+
+// Commit delivery only at the final send admission, after deadline setup
+// and rechecking the tree. A concurrent acknowledgement may already have
+// removed part of the preceding batch, but cannot alter this unsent suffix.
+func (c *serverConn) admitBatch(job outbound) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	s := job.stream
+	if c.subscriptions[job.id] != s || c.endErr != nil || c.rejecting {
+		return false
+	}
+	s.queued = false
+	s.sent += job.count
+	s.delivered = s.frames[s.sent-1].seq
+	// Snapshots are charged separately. The consumer may need a status
+	// lookup while applying one, with committed output preceding that reply.
+	if s.frames[s.sent-1].eventStart != 0 {
+		s.inflight = append(s.inflight, s.delivered)
+	}
+	c.scheduleRootLocked(s)
+	return true
+}
+
+func (c *serverConn) applySubscription(a SubscribeApplied) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	s := c.subscriptions[a.SubscriptionID]
+	if s == nil || a.Seq <= s.applied || a.Seq > s.delivered {
+		return
+	}
+	// Even if live batches are already on the wire, a fresh root_view
+	// cannot acknowledge them in place of the initial snapshot.
+	if s.sent > 0 && s.frames[0].eventStart == 0 && a.Seq != s.frames[0].seq {
+		return
+	}
+	n := 0
+	for n < s.sent && s.frames[n].seq <= a.Seq {
+		n++
+	}
+	if n == 0 || s.frames[n-1].seq != a.Seq {
+		return
+	}
+	for _, f := range s.frames[:n] {
+		s.bytes -= s.charge(f)
+	}
+	clear(s.frames[:n])
+	s.frames = s.frames[n:]
+	s.sent -= n
+	s.applied = a.Seq
+	for len(s.inflight) > 0 && s.inflight[0] <= s.applied {
+		s.inflight = s.inflight[1:]
+	}
+	c.scheduleRootLocked(s)
+}
+
+func (c *serverConn) subscribe(id string, params SubscribeParams) ([]byte, *tree) {
 	value, ok := c.server.trees.Load(params.TreeID)
 	if !ok {
-		return c.reply(errorReply(id, "tree_not_found"))
+		return c.reply(errorReply(id, "tree_not_found")), nil
 	}
 	t := value.(*tree)
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.removed.Load() {
-		return c.reply(errorReply(id, "tree_not_found"))
+		return c.reply(errorReply(id, "tree_not_found")), nil
 	}
 	if params.AfterSeq > t.head {
-		return c.reply(errorReply(id, "cursor_ahead"))
+		return c.reply(errorReply(id, "cursor_ahead")), nil
 	}
-
+	s := &rootStream{tree: t, id: id, treeID: params.TreeID, applied: params.AfterSeq, delivered: params.AfterSeq, received: params.AfterSeq}
 	mode := "replay"
-	var prefix []routedFrame
 	if params.AfterSeq < t.floor {
 		mode = "snapshot"
-		prefix = []routedFrame{t.snapshot}
+		s.add(t.snapshot)
 	} else {
-		for _, frames := range t.history[params.AfterSeq-t.floor:] {
-			prefix = append(prefix, frames.forConn(c))
+		// Retained history is itself bounded to 64 frames / 4 MiB.
+		for _, pair := range t.history[params.AfterSeq-t.floor:] {
+			if !s.add(pair.forConn(c)) {
+				return c.reply(errorReply(id, "slow_consumer")), nil
+			}
 		}
 	}
 	result := fixedFrame(Result{RequestID: id, Value: SubscribeResult{Mode: mode, HeadSeq: t.head}})
-	if c.enqueueControl(outbound{reply: result, tree: t, id: id, prefix: prefix}) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.reserveControlLocked(false) {
+		c.pushLocked(outbound{reply: result, tree: t, id: id})
 		t.subscribers[subscription{conn: c, id: id}] = struct{}{}
-		c.subscriptions[id] = t
+		c.subscriptions[id] = s
+		c.scheduleRootLocked(s)
 	}
-	return result
+	return result, t
 }
 
 func (c *serverConn) unsubscribe(id string) {
-	t, ok := c.subscriptions[id]
-	if !ok {
-		return
+	c.mu.Lock()
+	s := c.subscriptions[id]
+	c.retireRootLocked(id)
+	c.mu.Unlock()
+	if s != nil {
+		s.tree.mu.Lock()
+		delete(s.tree.subscribers, subscription{conn: c, id: id})
+		s.tree.mu.Unlock()
 	}
-	t.mu.Lock()
-	delete(t.subscribers, subscription{conn: c, id: id})
-	t.mu.Unlock()
-	delete(c.subscriptions, id)
 }
 
 // Cursor tracks the last sequence the caller successfully applied. Reconnect
@@ -592,6 +783,16 @@ func (c *Cursor) Apply(frame Frame, apply func(Frame) error) error {
 	var task string
 	var chain candidateChain
 	switch f := frame.(type) {
+	case EventsBatch:
+		if f.SubscriptionID != c.id || f.TreeID != c.treeID || len(f.Events) == 0 {
+			return errors.New("localipc: mismatched events_batch")
+		}
+		for _, e := range f.Events {
+			if err := c.Apply(Event{f.SubscriptionID, e}, apply); err != nil {
+				return err
+			}
+		}
+		return nil
 	case Error:
 		if f.RequestID == c.id {
 			return f

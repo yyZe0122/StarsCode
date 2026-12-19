@@ -27,23 +27,18 @@ func (h *taskCancelTestHost) CancelTask(p CancelTaskParams) error {
 }
 
 func TestTaskCancelNegotiationBeforeParams(t *testing.T) {
-	if s, err := NewServer(testInstance, []string{TaskCancel}, &fakeHost{}); err == nil || s != nil {
+	if s, err := NewServer(testInstance, ModePersistent, []string{GroupCore}, struct{ Host }{}, ipcTestStore(t)); err == nil || s != nil {
 		t.Fatal("advertised task_cancel without a host")
 	}
-	cli := []string{"tree", TurnSelection, TurnRules, HumanInteractions, LatestRoot}
-	tui := []string{"tree", RootView, LatestRoot, ListRoots, TurnSelection, HumanInteractions, TurnHandoff, RootHistory}
-	old := sortedCapabilities(slices.Concat(cli, tui))
-	all := append(slices.Clone(old), TaskCancel, DiagnosticsLogs)
+	other := []string{GroupProfiles}
+	all := []string{GroupProfiles, GroupCore, GroupDiagnostics}
 	for _, tc := range []struct {
 		name                string
-		minor               uint32
 		server, offer, want []string
 	}{
-		{"CLI", 6, all, cli, cli},
-		{"old minor", 6, all, all, append(slices.Clone(cli), TurnHandoff)},
-		{"TUI", 7, all, tui, tui},
-		{"old Core", 7, old, all, old},
-		{"logs only", 7, all, []string{DiagnosticsLogs}, []string{DiagnosticsLogs}},
+		{"client lacks group", all, other, other},
+		{"server lacks group", other, all[:2], other},
+		{"diagnostics only", all, []string{GroupDiagnostics}, []string{GroupDiagnostics}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			// The optional query hosts are only needed for the original handshakes.
@@ -58,11 +53,11 @@ func TestTaskCancelNegotiationBeforeParams(t *testing.T) {
 			s := testServer(t, h, tc.server...)
 			peer, _ := startPeer(t, s, nil)
 			wire := &byteCountingConn{Conn: peer}
-			c, err := NewClient(wire, Hello{Major: 1, Minor: tc.minor, Capabilities: tc.offer})
+			c, err := NewClient(wire, Hello{Major: ProtocolMajor, Minor: ProtocolMinor, Capabilities: tc.offer})
 			if err != nil {
 				t.Fatal(err)
 			}
-			if ack := c.Negotiated(); ack.Major != 1 || ack.Minor != tc.minor || ack.InstanceID != testInstance ||
+			if ack := c.Negotiated(); ack.Major != ProtocolMajor || ack.Minor != ProtocolMinor || ack.InstanceID != testInstance ||
 				!slices.Equal(ack.Capabilities, sortedCapabilities(tc.want)) {
 				t.Fatalf("unexpected negotiation: %+v", ack)
 			}
@@ -83,14 +78,6 @@ func TestTaskCancelNegotiationBeforeParams(t *testing.T) {
 		})
 	}
 
-	_, c, err := handshakeWithTestPeer(t, Hello{Major: 1, Minor: 7, Capabilities: []string{TaskCancel}},
-		mustEncode(t, HelloAck{Major: 1, Minor: 6, InstanceID: testInstance, Capabilities: []string{TaskCancel}}))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(c.Negotiated().Capabilities) != 0 || c.Send("a", CancelTask, nil) != (Error{RequestID: "a", Code: "unsupported_command"}) {
-		t.Fatal("an older peer echoed task_cancel")
-	}
 }
 
 func TestCancelTaskStrictWire(t *testing.T) {
@@ -109,7 +96,7 @@ func TestCancelTaskStrictWire(t *testing.T) {
 	}
 
 	h := &taskCancelTestHost{}
-	s := testServer(t, h, TaskCancel)
+	s := testServer(t, h, GroupCore)
 	fields := fmt.Sprintf(`"workspace":"/目录","tree_id":%q,"run_id":%q,"task_id":%q`, testTree, testInstance, otherTree)
 	valid := `{` + fields + `,"admission_seq":"1"}`
 	bad := []string{"", "null", "[]", "{}", `{` + fields + `}`,
@@ -130,7 +117,7 @@ func TestCancelTaskStrictWire(t *testing.T) {
 		if got, err := ReadFrame(bytes.NewReader(raw)); got != nil || err == nil {
 			t.Fatalf("accepted malformed cancel_task: %q", params)
 		}
-		_, peer := inspectionClient(t, s, TaskCancel)
+		_, peer := inspectionClient(t, s, GroupCore)
 		writePeer(t, peer, framedPayload(logsRequestPayload(otherTree, CancelTask, params)))
 		mustError(t, readPeer(t, peer), "a", "instance_changed")
 		writePeer(t, peer, raw)
@@ -155,8 +142,8 @@ func TestCancelTaskSharesPendingAndCompletedWrite(t *testing.T) {
 		<-release
 		return nil
 	}
-	s := testServer(t, h, "task_cancel", DiagnosticsLogs)
-	first, _ := inspectionClient(t, s, TaskCancel)
+	s := testServer(t, h, GroupCore, GroupDiagnostics)
+	first, _ := inspectionClient(t, s, GroupCore)
 	id := strings.Repeat("a", maxRequestID)
 	p := CancelTaskParams{Workspace: "/目录", TreeID: testTree, RunID: testInstance, TaskID: otherTree, AdmissionSeq: 9}
 	sendClient(t, first, id, CancelTask, p)
@@ -164,9 +151,9 @@ func TestCancelTaskSharesPendingAndCompletedWrite(t *testing.T) {
 		t.Fatalf("host received %+v", got)
 	}
 	_ = first.Close()
-	retry, peer := inspectionClient(t, s, TaskCancel, DiagnosticsLogs)
+	retry, peer := inspectionClient(t, s, GroupCore)
 	sendConfigRaw(t, peer, testInstance, LogsQuery, "null")
-	mustError(t, readPeer(t, peer), "a", "diagnostics_connection_required")
+	mustError(t, readPeer(t, peer), "a", "unsupported_command")
 	sendClient(t, retry, id, CancelTask, &p)
 	mustPing(t, retry)
 	for _, changed := range []CancelTaskParams{
@@ -188,12 +175,12 @@ func TestCancelTaskSharesPendingAndCompletedWrite(t *testing.T) {
 	}
 	sendClient(t, retry, "fresh", CancelTask, p)
 	mustError(t, mustClientRead(t, retry), "fresh", "not_found")
-	again, _ := inspectionClient(t, s, TaskCancel)
+	again, _ := inspectionClient(t, s, GroupCore)
 	sendClient(t, again, id, CancelTask, p)
-	if got := mustClientRead(t, again); got != want || h.calls.Load() != 2 || len(s.writes) != 2 {
+	if got := mustClientRead(t, again); got != want || h.calls.Load() != 2 || len(s.writes) != 0 {
 		t.Fatalf("completed retry got %#v, calls = %d", got, h.calls.Load())
 	}
-	r := s.writes[id]
+	r := storedWrite(t, s, id)
 	if len(r.bytes) > 1024 || !bytes.Equal(r.bytes, mustEncode(t, want)) || r.detailedBytes != nil {
 		t.Fatal("invalid retained cancellation receipt")
 	}
@@ -219,15 +206,15 @@ func TestCancelTaskRootAndPrivateFailures(t *testing.T) {
 			}
 			return tc.err
 		}}
-		s := testServer(t, h, TaskCancel, TurnRules)
+		s := testServer(t, h, GroupCore)
 		id := strings.Repeat("r", maxRequestID)
 		want := hostError(id, tc.code)
-		for _, caps := range [][]string{{TaskCancel}, {TaskCancel, TurnRules}} {
+		for _, caps := range [][]string{{GroupCore}, {GroupCore}} {
 			c, _ := inspectionClient(t, s, caps...)
 			sendClient(t, c, id, CancelTask, p)
 			mustHostError(t, mustClientRead(t, c), want.RequestID, want.Code)
 		}
-		r := s.writes[id]
+		r := storedWrite(t, s, id)
 		if h.calls.Load() != 1 || len(r.bytes) > 1024 || !bytes.Equal(r.bytes, mustEncode(t, want)) || r.detailedBytes != nil {
 			t.Fatal("duplicated call or unsafe retained failure")
 		}

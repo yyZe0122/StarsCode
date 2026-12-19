@@ -25,8 +25,15 @@ func (rejectedWrite) Error() string         { return "rejected write" }
 func (rejectedWrite) Unwrap() error         { return localipc.CommandError("command_rejected") }
 func (rejectedWrite) CommandDetail() string { return "fixture rejected the write" }
 
+type receiptGroups interface {
+	localipc.CoreHost
+	localipc.MediaHost
+	localipc.InspectionHost
+	localipc.ProfilesHost
+	localipc.WorkflowsHost
+}
 type receiptHost struct {
-	localipc.Host
+	receiptGroups
 	executions atomic.Int32
 	reject     bool
 }
@@ -54,7 +61,7 @@ func (h *receiptHost) GetInteraction(localipc.InteractionParams) (localipc.Inter
 
 func newReceiptServer(t *testing.T, id string, host *receiptHost, caps []string) *localipc.Server {
 	t.Helper()
-	server, err := localipc.NewServer(id, caps, host)
+	server, err := localipc.NewServer(id, localipc.ModePersistent, caps, host, ipcTestStore(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -119,17 +126,17 @@ func receiptPipe(t *testing.T, ctx context.Context, server *localipc.Server, cap
 func TestTurnEffortRecoveryFreezesChoiceAndGrant(t *testing.T) {
 	for _, loseGrant := range []bool{false, true} {
 		ctx := testContext(t)
-		caps := []string{localipc.TurnSelection, localipc.TurnEffort}
+		caps := []string{localipc.GroupCore}
 		host := &receiptHost{}
 		server := newReceiptServer(t, instance, host, caps)
 		capture := &capturedWrites{}
 		params := localipc.StartTurnParams{Workspace: t.TempDir(), Input: "task", Effort: new("high"), PromptLanguage: "zh"}
-		h := coreclient.Handshake{MaxMinor: 7, MinMinor: 7, Capabilities: caps[:1], OptionalCapabilities: caps[1:]}
+		h := coreclient.Handshake{Capabilities: caps[:1], OptionalCapabilities: caps[1:]}
 		client, err := coreclient.Open(ctx, receiptPipe(t, ctx, server, capture, true), h, func(ctx context.Context) (net.Conn, error) {
 			*params.Effort = "low"
 			params.PromptLanguage = "en"
 			if loseGrant {
-				server = newReceiptServer(t, instance, host, caps[:1])
+				server = newReceiptServer(t, instance, host, nil)
 			}
 			return receiptPipe(t, ctx, server, capture, false), nil
 		})
@@ -175,8 +182,8 @@ func TestWritesRecoverIdenticalReceiptsAtMostOnce(t *testing.T) {
 				start := localipc.StartTurnParams{Workspace: t.TempDir(), Input: "objective", SessionID: new(treeA), Driver: new("native"), Provider: new(""), TimeoutMS: new(1234)}
 				approval := localipc.ApprovalParams{TreeID: treeA, TaskID: treeA, ApprovalID: "a-1", Decision: "approve"}
 				question := localipc.QuestionParams{TreeID: treeA, TaskID: treeA, QuestionID: "q-1", Answer: "选项 A"}
-				capabilities := []string{"tree", localipc.TurnRules, localipc.TurnSelection, localipc.TurnDeadline, localipc.HumanInteractions}
-				h := coreclient.Handshake{MaxMinor: 6, MinMinor: 6, Capabilities: append([]string{}, capabilities...)}
+				capabilities := []string{localipc.GroupCore}
+				h := coreclient.Handshake{Capabilities: append([]string{}, capabilities...)}
 				host := &receiptHost{reject: tc.name == "business rejection"}
 				server := newReceiptServer(t, instance, host, capabilities)
 				capture := &capturedWrites{}
@@ -260,13 +267,13 @@ func TestCancelledWriteDoesNotRedial(t *testing.T) {
 	conn, peer := pipePair(t, ctx)
 	var dials atomic.Int32
 	opening := async(func() (*coreclient.Client, error) {
-		return coreclient.Open(ctx, conn, coreclient.Handshake{MaxMinor: 6, MinMinor: 6}, func(context.Context) (net.Conn, error) {
+		return coreclient.Open(ctx, conn, coreclient.Handshake{Capabilities: []string{localipc.GroupCore}}, func(context.Context) (net.Conn, error) {
 			dials.Add(1)
 			return nil, errors.New("unexpected redial")
 		})
 	})
 	readFrame(t, peer)
-	sendFrame(t, peer, localipc.HelloAck{Major: 1, Minor: 6, InstanceID: instance})
+	sendFrame(t, peer, localipc.HelloAck{Mode: localipc.ModePersistent, Major: localipc.ProtocolMajor, Minor: localipc.ProtocolMinor, InstanceID: instance, Capabilities: []string{localipc.GroupCore}})
 	opened := wait(t, ctx, opening)
 	if opened.err != nil {
 		t.Fatal(opened.err)
@@ -296,9 +303,8 @@ func TestWriteRecoveryKeepsOptionalHandshakePolicy(t *testing.T) {
 	conn, peer := pipePair(t, ctx)
 	retryConn, retryPeer := pipePair(t, ctx)
 	h := coreclient.Handshake{
-		MinMinor: 7, MaxMinor: 7,
-		Capabilities:         []string{localipc.RootView, "tree", "tree"},
-		OptionalCapabilities: []string{localipc.LatestRoot, localipc.ListRoots, localipc.RootView, localipc.LatestRoot},
+		Capabilities:         []string{localipc.GroupCore},
+		OptionalCapabilities: []string{localipc.GroupProfiles},
 	}
 	var dials int
 	opening := async(func() (*coreclient.Client, error) {
@@ -307,11 +313,11 @@ func TestWriteRecoveryKeepsOptionalHandshakePolicy(t *testing.T) {
 			return retryConn, nil
 		})
 	})
-	offer := localipc.Hello{Major: 1, Minor: 7, Capabilities: []string{localipc.LatestRoot, localipc.ListRoots, localipc.RootView, "tree"}}
+	offer := localipc.Hello{Major: localipc.ProtocolMajor, Minor: localipc.ProtocolMinor, Capabilities: []string{localipc.GroupCore, localipc.GroupProfiles}}
 	if got := readFrame(t, peer); !reflect.DeepEqual(got, offer) {
 		t.Fatalf("hello = %+v, want %+v", got, offer)
 	}
-	firstAck := localipc.HelloAck{Major: 1, Minor: 7, InstanceID: instance, Capabilities: []string{localipc.LatestRoot, localipc.RootView, "tree"}}
+	firstAck := localipc.HelloAck{Mode: localipc.ModePersistent, Major: localipc.ProtocolMajor, Minor: localipc.ProtocolMinor, InstanceID: instance, Capabilities: offer.Capabilities}
 	sendFrame(t, peer, firstAck)
 	ready := wait(t, ctx, opening)
 	if ready.err != nil {
@@ -330,7 +336,7 @@ func TestWriteRecoveryKeepsOptionalHandshakePolicy(t *testing.T) {
 	if got := readFrame(t, retryPeer); !reflect.DeepEqual(got, offer) {
 		t.Fatalf("recovery hello = %+v, want %+v", got, offer)
 	}
-	secondAck := localipc.HelloAck{Major: 1, Minor: 7, InstanceID: instance, Capabilities: []string{localipc.ListRoots, localipc.RootView, "tree"}}
+	secondAck := localipc.HelloAck{Mode: localipc.ModePersistent, Major: localipc.ProtocolMajor, Minor: localipc.ProtocolMinor, InstanceID: instance, Capabilities: []string{localipc.GroupCore}}
 	sendFrame(t, retryPeer, secondAck)
 	if retried := readRequest(t, retryPeer, "cancel_run"); !reflect.DeepEqual(retried, original) {
 		t.Fatalf("recovery request = %+v, want %+v", retried, original)
@@ -347,13 +353,8 @@ func TestWriteRecoveryKeepsOptionalHandshakePolicy(t *testing.T) {
 	}
 	workspace := t.TempDir()
 	check := async(func() (localipc.ListRootsResult, error) {
-		if _, err := next.LatestRoot(ctx, localipc.LatestRootParams{Workspace: workspace}); err != nil {
-			var ipcErr localipc.Error
-			if !errors.As(err, &ipcErr) || ipcErr.Code != "unsupported_command" {
-				return localipc.ListRootsResult{}, err
-			}
-		} else {
-			return localipc.ListRootsResult{}, errors.New("latest_root still available after removal")
+		if next.Negotiated().Supports(localipc.GroupProfiles) {
+			return localipc.ListRootsResult{}, errors.New("lost optional group still granted")
 		}
 		return next.ListRoots(ctx, localipc.ListRootsParams{Workspace: workspace})
 	})
@@ -453,7 +454,7 @@ func TestCloseLeavesSentWriteUnresolved(t *testing.T) {
 			dialStarted := make(chan struct{}, 1)
 			var dials atomic.Int32
 			opening := async(func() (*coreclient.Client, error) {
-				return coreclient.Open(ctx, conn, coreclient.Handshake{MaxMinor: 6, MinMinor: 6}, func(dialCtx context.Context) (net.Conn, error) {
+				return coreclient.Open(ctx, conn, coreclient.Handshake{Capabilities: []string{localipc.GroupCore}}, func(dialCtx context.Context) (net.Conn, error) {
 					dials.Add(1)
 					dialStarted <- struct{}{}
 					if stage == "redial" {
@@ -464,7 +465,7 @@ func TestCloseLeavesSentWriteUnresolved(t *testing.T) {
 				})
 			})
 			readFrame(t, peer)
-			sendFrame(t, peer, localipc.HelloAck{Major: 1, Minor: 6, InstanceID: instance})
+			sendFrame(t, peer, localipc.HelloAck{Mode: localipc.ModePersistent, Major: localipc.ProtocolMajor, Minor: localipc.ProtocolMinor, InstanceID: instance, Capabilities: []string{localipc.GroupCore}})
 			opened := wait(t, ctx, opening)
 			if opened.err != nil {
 				t.Fatal(opened.err)
@@ -530,7 +531,7 @@ func TestHandoffAndWritesWhileSubscriptionIsActive(t *testing.T) {
 	sendFrame(t, peer, localipc.Result{RequestID: questionReq.RequestID, Value: localipc.Empty{}})
 	sendFrame(t, peer, localipc.Result{RequestID: approvalReq.RequestID, Value: localipc.Empty{}})
 	sendFrame(t, peer, localipc.Result{RequestID: handoffReq.RequestID, Value: localipc.PrepareHandoffResult{
-		HandoffMetadata: localipc.HandoffMetadata{Bytes: len("draft"), SHA256: fmt.Sprintf("%x", sha256.Sum256([]byte("draft")))}, Body: "draft",
+		HandoffMetadata: localipc.HandoffMetadata{Source: localipc.HandoffBinding{Selection: handoffTestSelection()}, Target: handoffTestSelection(), Bytes: len("draft"), SHA256: fmt.Sprintf("%x", sha256.Sum256([]byte("draft")))}, Body: "draft",
 	}})
 	for _, done := range []<-chan outcome[*coreclient.Client]{approval, question, cancel} {
 		if got := wait(t, ctx, done); got.err != nil || got.value != client {

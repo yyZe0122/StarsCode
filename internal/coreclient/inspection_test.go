@@ -12,13 +12,11 @@ import (
 )
 
 var inspectionHandshake = coreclient.Handshake{
-	MinMinor: 6, MaxMinor: 7, Capabilities: []string{"tree"},
-	OptionalCapabilities: []string{
-		localipc.ModelMetadataRefresh, localipc.OfficialCLICheck, localipc.ProviderModelsDiscover, localipc.ProviderProbe,
-	},
+	Capabilities:         []string{localipc.GroupCore},
+	OptionalCapabilities: []string{localipc.GroupInspection},
 }
 
-func inspectionPeer(t *testing.T, ctx context.Context, minor uint32, caps ...string) (*coreclient.Client, net.Conn) {
+func inspectionPeer(t *testing.T, ctx context.Context, caps ...string) (*coreclient.Client, net.Conn) {
 	t.Helper()
 	conn, peer := pipePair(t, ctx)
 	opened := async(func() (*coreclient.Client, error) {
@@ -27,11 +25,11 @@ func inspectionPeer(t *testing.T, ctx context.Context, minor uint32, caps ...str
 			return nil, errors.New("unexpected redial")
 		})
 	})
-	want := localipc.Hello{Major: 1, Minor: 7, Capabilities: append(inspectionHandshake.OptionalCapabilities, "tree")}
+	want := localipc.Hello{Major: localipc.ProtocolMajor, Minor: localipc.ProtocolMinor, Capabilities: []string{localipc.GroupCore, localipc.GroupInspection}}
 	if got := readFrame(t, peer); !reflect.DeepEqual(got, want) {
 		t.Fatalf("inspection hello = %+v", got)
 	}
-	sendFrame(t, peer, localipc.HelloAck{Major: 1, Minor: minor, Capabilities: append(caps, "tree"), InstanceID: instance})
+	sendFrame(t, peer, localipc.HelloAck{Mode: localipc.ModePersistent, Major: localipc.ProtocolMajor, Minor: localipc.ProtocolMinor, Capabilities: append([]string{localipc.GroupCore}, caps...), InstanceID: instance})
 	ready := wait(t, ctx, opened)
 	if ready.err != nil {
 		t.Fatal(ready.err)
@@ -61,7 +59,7 @@ var storedMetadata = localipc.ModelMetadataRefreshResult{ModelMetadataRefresh: l
 
 func TestInspectionMethodsShareOneConnection(t *testing.T) {
 	ctx := testContext(t)
-	client, peer := inspectionPeer(t, ctx, 7, inspectionHandshake.OptionalCapabilities...)
+	client, peer := inspectionPeer(t, ctx, localipc.GroupInspection)
 	source := localipc.InspectionSource{ProviderID: "p", SavedRevision: "r", CheckedAt: inspectionTime}
 	checkInspection(t, ctx, peer, localipc.ProviderProbe, client.ProviderProbe,
 		localipc.ProviderProbeParams{ProviderID: "p", ExpectedRevision: "r", Scope: "remote", TimeoutMS: 1000},
@@ -90,25 +88,18 @@ func TestInspectionMethodsShareOneConnection(t *testing.T) {
 }
 
 func TestInspectionsAreOptionalAndGatedBeforeSend(t *testing.T) {
-	for _, minor := range []uint32{6, 7} {
-		ctx := testContext(t)
-		var caps []string
-		if minor == 6 {
-			// Even a peer that echoed the names cannot grant them on IPC 1.6.
-			caps = inspectionHandshake.OptionalCapabilities
-		}
-		client, peer := inspectionPeer(t, ctx, minor, caps...)
-		_, err := client.ProviderProbe(ctx, localipc.ProviderProbeParams{ProviderID: "p"})
-		checkCode(t, err, "unsupported_command")
-		_, err = client.ProviderModelsDiscover(ctx, localipc.ProviderModelsDiscoverParams{ProviderID: "p"})
-		checkCode(t, err, "unsupported_command")
-		_, err = client.ModelMetadataRefresh(ctx, localipc.ModelMetadataRefreshParams{})
-		checkCode(t, err, "unsupported_command")
-		_, err = client.OfficialCLICheck(ctx, localipc.OfficialCLICheckParams{ProviderID: "p"})
-		checkCode(t, err, "unsupported_command")
-		// Status must still work and be the first business frame on the pipe.
-		statusReceipt(t, ctx, client, peer)
-	}
+	ctx := testContext(t)
+	client, peer := inspectionPeer(t, ctx)
+	_, err := client.ProviderProbe(ctx, localipc.ProviderProbeParams{ProviderID: "p"})
+	checkCode(t, err, "unsupported_command")
+	_, err = client.ProviderModelsDiscover(ctx, localipc.ProviderModelsDiscoverParams{ProviderID: "p"})
+	checkCode(t, err, "unsupported_command")
+	_, err = client.ModelMetadataRefresh(ctx, localipc.ModelMetadataRefreshParams{})
+	checkCode(t, err, "unsupported_command")
+	_, err = client.OfficialCLICheck(ctx, localipc.OfficialCLICheckParams{ProviderID: "p"})
+	checkCode(t, err, "unsupported_command")
+	// Status must still work and be the first business frame on the pipe.
+	statusReceipt(t, ctx, client, peer)
 }
 
 type refreshHost struct {
@@ -127,7 +118,7 @@ func (h *refreshHost) ModelMetadataRefresh(ctx context.Context, _ localipc.Model
 
 func refreshServer(t *testing.T, host *refreshHost) *localipc.Server {
 	t.Helper()
-	server, err := localipc.NewServer(instance, []string{"tree", localipc.ModelMetadataRefresh}, host)
+	server, err := localipc.NewServer(instance, localipc.ModePersistent, []string{localipc.GroupCore, localipc.GroupInspection}, host, ipcTestStore(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -136,7 +127,7 @@ func refreshServer(t *testing.T, host *refreshHost) *localipc.Server {
 
 func TestClosingInspectionCancelsOnlyItsConnection(t *testing.T) {
 	ctx := testContext(t)
-	main, peer := inspectionPeer(t, ctx, 7, inspectionHandshake.OptionalCapabilities...)
+	main, peer := inspectionPeer(t, ctx, localipc.GroupInspection)
 	sub, id := subscribe(t, ctx, main, peer, treeA)
 	sendFrame(t, peer, boundary(id, "replay", 0))
 	host := &refreshHost{active: make(chan context.Context, 1)}
@@ -149,10 +140,6 @@ func TestClosingInspectionCancelsOnlyItsConnection(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer short.Close()
-	// The short connection negotiated only refresh, even though the main
-	// connection was granted all four methods.
-	_, err = short.ProviderProbe(ctx, localipc.ProviderProbeParams{ProviderID: "p"})
-	checkCode(t, err, "unsupported_command")
 	done := async(func() (localipc.ModelMetadataRefreshResult, error) {
 		return short.ModelMetadataRefresh(ctx, localipc.ModelMetadataRefreshParams{TimeoutMS: 10000})
 	})
@@ -179,13 +166,13 @@ func TestClosingInspectionCancelsOnlyItsConnection(t *testing.T) {
 
 func TestOpenInspectionRejectsReplacementBeforeSending(t *testing.T) {
 	ctx := testContext(t)
-	main, peer := inspectionPeer(t, ctx, 7, localipc.ProviderProbe)
+	main, peer := inspectionPeer(t, ctx, localipc.GroupInspection)
 	conn, second := pipePair(t, ctx)
 	done := async(func() (*coreclient.Client, error) {
 		return main.OpenInspection(ctx, func(context.Context) (net.Conn, error) { return conn, nil })
 	})
 	hello := readFrame(t, second).(localipc.Hello)
-	sendFrame(t, second, localipc.HelloAck{Major: 1, Minor: 7, Capabilities: hello.Capabilities, InstanceID: nextInstance})
+	sendFrame(t, second, localipc.HelloAck{Mode: localipc.ModePersistent, Major: localipc.ProtocolMajor, Minor: localipc.ProtocolMinor, Capabilities: hello.Capabilities, InstanceID: nextInstance})
 	result := wait(t, ctx, done)
 	checkCode(t, result.err, "instance_changed")
 	if result.value != nil {
@@ -223,7 +210,7 @@ func TestMetadataRefreshLostReceiptDoesNotReplay(t *testing.T) {
 
 func TestMetadataRefreshDistinguishesCancellationAndRejection(t *testing.T) {
 	ctx := testContext(t)
-	client, peer := inspectionPeer(t, ctx, 7, localipc.ModelMetadataRefresh)
+	client, peer := inspectionPeer(t, ctx, localipc.GroupInspection)
 	call, cancel := context.WithCancel(ctx)
 	defer cancel()
 	refresh := func() (localipc.ModelMetadataRefreshResult, error) {

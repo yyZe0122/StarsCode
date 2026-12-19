@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"strings"
 	"testing"
 	"time"
 
@@ -142,54 +143,78 @@ func TestBusyConsumerWaitRespectsContextAndIdle(t *testing.T) {
 	}
 }
 
-func TestConnectionFrameBudgetIsSharedAndStopsAt96(t *testing.T) {
+func TestSlowConsumerIsolatedFromSubscriptionAndRPC(t *testing.T) {
+	for _, mode := range []string{"frames", "bytes", "server"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := testContext(t)
+			client, peer := openPeer(t, ctx)
+			a, aID := subscribe(t, ctx, client, peer, treeA)
+			b, bID := subscribe(t, ctx, client, peer, treeB)
+			sendFrame(t, peer, boundary(aID, "replay", 0))
+			sendFrame(t, peer, boundary(bID, "replay", 0))
+			sendFrame(t, peer, event(bID, treeB, 1))
+			done := status(ctx, client)
+			req := readRequest(t, peer, "status")
+			switch mode {
+			case "frames":
+				for seq := int64(1); seq <= 97; seq++ {
+					sendFrame(t, peer, event(aID, treeA, seq))
+				}
+			case "bytes":
+				for seq := int64(1); seq <= 8; seq++ {
+					f := event(aID, treeA, seq)
+					f.Event.Payload = []byte(`"` + strings.Repeat("a", 800<<10) + `"`)
+					sendFrame(t, peer, f)
+				}
+			case "server":
+				sendFrame(t, peer, localipc.Error{RequestID: aID, Code: "slow_consumer"})
+			}
+			sendFrame(t, peer, localipc.Result{RequestID: req.RequestID, Value: localipc.StatusResult{State: "running"}})
+			if result := wait(t, ctx, done); result.err != nil || result.value.State != "running" {
+				t.Fatal(result)
+			}
+			if ok, err := b.Next(ctx, nil, noOp); !ok || err != nil || b.LastApplied() != 1 {
+				t.Fatal("healthy sibling", err)
+			}
+			resumed := async(func() (bool, error) { return a.Next(ctx, nil, noOp) })
+			if old := readRequest(t, peer, "unsubscribe"); old.Params != (localipc.UnsubscribeParams{SubscriptionID: aID}) {
+				t.Fatal(old)
+			}
+			fresh := readRequest(t, peer, "subscribe")
+			if fresh.RequestID == aID || fresh.Params != (localipc.SubscribeParams{TreeID: treeA}) {
+				t.Fatal(fresh)
+			}
+			sendFrame(t, peer, event(aID, treeA, 99))
+			id := fresh.RequestID
+			sendFrame(t, peer, boundary(id, "snapshot", 100))
+			sendFrame(t, peer, localipc.Snapshot{SubscriptionID: id, View: localipc.TreeView{TreeID: treeA, Seq: 100}})
+			if ack := readFrame(t, peer); ack != (localipc.SubscribeApplied{SubscriptionID: id, Seq: 100}) {
+				t.Fatal(ack)
+			}
+			if got := wait(t, ctx, resumed); got.err != nil || !got.value || a.LastApplied() != 100 {
+				t.Fatal(got)
+			}
+			statusReceipt(t, ctx, client, peer)
+		})
+	}
+}
+
+func TestBatchConfirmsOnlyCompleteCallbackPrefix(t *testing.T) {
 	ctx := testContext(t)
 	client, peer := openPeer(t, ctx)
-	a, aID := subscribe(t, ctx, client, peer, treeA)
-	b, bID := subscribe(t, ctx, client, peer, treeB)
-	waiting, waitingID := subscribe(t, ctx, client, peer, treeA)
-	other, otherPeer := openPeer(t, ctx)
-	otherDone := status(ctx, other)
-	otherReq := readRequest(t, otherPeer, "status")
-	sendFrame(t, peer, boundary(aID, "replay", 0))
-	sendFrame(t, peer, boundary(bID, "snapshot", 8))
-	sendFrame(t, peer, event(aID, treeA, 1))
-	if got, err := a.Next(ctx, nil, noOp); !got || err != nil || a.LastApplied() != 1 {
-		t.Fatalf("initial frame = %v, %v at %d", got, err, a.LastApplied())
+	sub, id := subscribe(t, ctx, client, peer, treeA)
+	sendFrame(t, peer, boundary(id, "replay", 0))
+	sendFrame(t, peer, localipc.EventsBatch{SubscriptionID: id, TreeID: treeA, Events: []localipc.TreeEvent{event(id, treeA, 1).Event, event(id, treeA, 2).Event}})
+	if ok, err := sub.Next(ctx, nil, noOp); !ok || err != nil || sub.LastApplied() != 1 {
+		t.Fatal(ok, err)
 	}
-	sendFrame(t, peer, localipc.Snapshot{SubscriptionID: bID, View: localipc.TreeView{TreeID: treeB, Seq: 8}})
-	for i := int64(0); i < 48; i++ {
-		sendFrame(t, peer, event(aID, treeA, 2+i))
-		if i < 47 {
-			sendFrame(t, peer, event(bID, treeB, 9+i))
-		}
+	statusReceipt(t, ctx, client, peer)
+	done := async(func() (bool, error) { return sub.Next(ctx, nil, noOp) })
+	if ack := readFrame(t, peer); ack != (localipc.SubscribeApplied{SubscriptionID: id, Seq: 2}) {
+		t.Fatal(ack)
 	}
-	// There are now 48 frames on each stream. The separate reply slots still fit.
-	sendFrame(t, peer, boundary(waitingID, "replay", 0))
-	full := status(ctx, client)
-	fullReq := readRequest(t, peer, "status")
-	sendFrame(t, peer, localipc.Result{RequestID: fullReq.RequestID, Value: localipc.StatusResult{State: "running"}})
-	if got := wait(t, ctx, full); got.err != nil || got.value.State != "running" {
-		t.Fatalf("status at 96 frames = %+v", got)
-	}
-	queryDone := status(ctx, client)
-	readRequest(t, peer, "status")
-	streamDone := async(func() (bool, error) { return waiting.Next(ctx, nil, noOp) })
-	sendFrame(t, peer, event(aID, treeA, 50))
-	if err := wait(t, ctx, queryDone).err; !errors.Is(err, coreclient.ErrSlowConsumer) {
-		t.Fatalf("pending command at overflow = %v", err)
-	}
-	if err := wait(t, ctx, streamDone).err; !errors.Is(err, coreclient.ErrSlowConsumer) {
-		t.Fatalf("pending subscription at overflow = %v", err)
-	}
-	if applied, err := a.Next(ctx, nil, noOp); applied || !errors.Is(err, coreclient.ErrSlowConsumer) || a.LastApplied() != 1 || b.LastApplied() != 0 {
-		t.Fatalf("stream after overflow = %v, %v, cursors = %d, %d", applied, err, a.LastApplied(), b.LastApplied())
-	}
-	expectPipeClosed(t, peer)
-
-	sendFrame(t, otherPeer, localipc.Result{RequestID: otherReq.RequestID, Value: localipc.StatusResult{State: "running"}})
-	if got := wait(t, ctx, otherDone); got.err != nil || got.value.State != "running" {
-		t.Fatalf("unrelated connection = %+v", got)
+	if got := wait(t, ctx, done); got.err != nil || !got.value || sub.LastApplied() != 2 {
+		t.Fatal(got)
 	}
 }
 

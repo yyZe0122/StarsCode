@@ -2,35 +2,15 @@ package localipc
 
 import (
 	"encoding/json"
+	"slices"
 	"strings"
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
-	"github.com/yyZe0122/starscode/v2/internal/promptlang"
 	"github.com/yyZe0122/starscode/v2/internal/workflow"
-)
-
-const (
-	WorkflowsRun  = "workflows_run"
-	WorkflowStart = "workflow_start"
 )
 
 type workflowsRunHost interface {
 	WorkflowStart(WorkflowStartParams) (StartTurnResult, error)
-}
-
-// WorkflowStartParams selects an exact workflow revision for a new tree.
-type WorkflowStartParams struct {
-	PromptLanguage promptlang.Language `json:"prompt_language,omitempty"`
-	Workspace      string              `json:"workspace"`
-	Ref            workflow.Ref        `json:"workflow_ref"`
-	Input          string              `json:"input"`
-	MainModel      string              `json:"main_model,omitempty"`
-	SeedAttachment *SeedAttachment     `json:"seed_attachment,omitempty"`
-	// The server supplies the negotiated permissions. The host resolves
-	// the seed's modality and the frozen workflow's output ports.
-	MediaOutput         bool `json:"-"`
-	VideoInput          bool `json:"-"`
-	NoProfileCandidates bool `json:"-"`
 }
 
 func decodeWorkflowStartParams(o object) (WorkflowStartParams, error) {
@@ -39,7 +19,7 @@ func decodeWorkflowStartParams(o object) (WorkflowStartParams, error) {
 	if !takeWorkflowMainModel(o, &p.MainModel) || o.decode(map[string]any{
 		"workspace": (*unicodeText)(&p.Workspace), "workflow_ref": &p.Ref, "input": (*unicodeText)(&p.Input),
 	}, map[string]any{"seed_attachment": &seed, "prompt_language": &p.PromptLanguage}) != nil ||
-		strings.TrimSpace(p.Workspace) == "" || strings.ContainsRune(p.Workspace, 0) {
+		strings.TrimSpace(p.Workspace) == "" || strings.ContainsRune(p.Workspace, 0) || len(p.Input) > MaxInputBytes {
 		return WorkflowStartParams{}, errWorkflowParams
 	}
 	if seed != nil {
@@ -72,8 +52,8 @@ func workflowStartError(err error) error {
 
 // SafeWorkflowStartError strips peer diagnostics from workflow and admission errors.
 func SafeWorkflowStartError(e Error) Error {
-	if code := workflowCode(CommandError(e.Code)); code != "command_failed" {
-		return Error{Failure: e.Failure, RequestID: e.RequestID, Code: string(code)}
+	if !slices.Contains(Methods[WorkflowStart].Errors, e.Code) {
+		e.Code = CodeCommandFailed
 	}
-	return SafeProfileUseError(e)
+	return Error{Failure: e.Failure, RequestID: e.RequestID, Code: e.Code}
 }

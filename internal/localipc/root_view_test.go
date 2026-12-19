@@ -38,8 +38,9 @@ func writeRootViewRequest(t *testing.T, peer net.Conn, instance, params string) 
 
 func testRootView() RootViewResult {
 	return RootViewResult{RootView: RootViewSnapshot{
-		TreeID: testTree, RunID: otherTree, StartSeq: 1, HeadSeq: 2, State: "running",
+		TreeID: testTree, TreeKind: TreeKindAgent, RunID: otherTree, StartSeq: 1, HeadSeq: 2, State: "running",
 		Selection: HandoffSelection{
+			PermissionTier: "work", PermissionRules: testPermissionRules,
 			Driver: "acp", Provider: "fixture", Model: "fixture/model", Role: "general",
 			RequestedMode: "agent", Mode: "agent", Permission: 7, BackendRef: " 线程 <>&🙂 ",
 		},
@@ -49,7 +50,7 @@ func testRootView() RootViewResult {
 }
 
 func TestRootViewRequiresVersionAndBilateralCapability(t *testing.T) {
-	if server, err := NewServer(testInstance, []string{RootView}, &fakeHost{}); server != nil || err == nil {
+	if server, err := NewServer(testInstance, ModePersistent, []string{GroupCore}, struct{ Host }{}, ipcTestStore(t)); server != nil || err == nil {
 		t.Fatalf("NewServer without the root_view host = %v, %v", server, err)
 	}
 	for _, tc := range []struct {
@@ -57,20 +58,20 @@ func TestRootViewRequiresVersionAndBilateralCapability(t *testing.T) {
 		minor          uint32
 		server, client []string
 	}{
-		{"1.6 with both offers", 6, []string{RootView}, []string{RootView}},
-		{"1.7 with only the server offer", 7, []string{RootView}, nil},
-		{"1.7 with only the client offer", 7, nil, []string{RootView}},
+
+		{"2.0 with only the server offer", ProtocolMinor, []string{GroupCore}, nil},
+		{"2.0 with only the client offer", ProtocolMinor, nil, []string{GroupCore}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			host := &rootViewTestHost{query: func(RootViewParams) RootViewResult { return testRootView() }}
 			s := testServer(t, host, tc.server...)
 			peer, _ := startPeer(t, s, nil)
 			wire := &byteCountingConn{Conn: peer}
-			client, err := NewClient(wire, Hello{Major: 1, Minor: tc.minor, Capabilities: tc.client})
+			client, err := NewClient(wire, Hello{Major: ProtocolMajor, Minor: ProtocolMinor, Capabilities: tc.client})
 			if err != nil {
 				t.Fatal(err)
 			}
-			if ack := client.Negotiated(); ack.Minor != tc.minor || slices.Contains(ack.Capabilities, RootView) {
+			if ack := client.Negotiated(); ack.Minor != tc.minor || slices.Contains(ack.Capabilities, GroupCore) {
 				t.Fatalf("negotiated unsupported root_view: %+v", ack)
 			}
 			initial := wire.written
@@ -87,29 +88,15 @@ func TestRootViewRequiresVersionAndBilateralCapability(t *testing.T) {
 			if host.calls.Load() != 0 || len(s.writes) != 0 {
 				t.Fatal("unsupported query reached the host or registered a write receipt")
 			}
-			sendClient(t, client, "ping", methodPing, Empty{})
-			if got := mustClientRead(t, client); got != (Result{RequestID: "ping", Value: Empty{}}) {
-				t.Fatalf("ping after root_view gate = %#v", got)
-			}
+
 		})
 	}
-	// An old or faulty peer might advertise the name at the wrong minor.
-	_, client, err := handshakeWithTestPeer(t, Hello{Major: 1, Minor: 7, Capabilities: []string{RootView}},
-		mustEncode(t, HelloAck{Major: 1, Minor: 6, InstanceID: testInstance, Capabilities: []string{RootView}}))
-	if err != nil {
-		t.Fatal(err)
-	}
-	wire := &byteCountingConn{Conn: client.wire.Conn}
-	client.wire.Conn = wire
-	if err := client.RootView("query", RootViewParams{"/work", testTree}); err != (Error{RequestID: "query", Code: "unsupported_command"}) ||
-		wire.written != 0 {
-		t.Fatalf("minor 6 acknowledgement allowed root_view: err=%v, bytes=%d", err, wire.written)
-	}
+
 }
 
 func TestRootViewStrictRequests(t *testing.T) {
 	host := &rootViewTestHost{query: func(RootViewParams) RootViewResult { return testRootView() }}
-	s := testServer(t, host, RootView)
+	s := testServer(t, host, GroupCore)
 	valid := `"workspace":"/work","tree_id":"` + testTree + `"`
 	for _, raw := range []string{
 		"", `null`, `[]`, `{}`, `{"workspace":"/work"}`, `{"tree_id":"` + testTree + `"}`,
@@ -121,7 +108,7 @@ func TestRootViewStrictRequests(t *testing.T) {
 		`{` + valid + `,"run_id":"extra"}`,
 	} {
 		peer, _ := startPeer(t, s, nil)
-		if _, err := NewClient(peer, Hello{Major: 1, Minor: 7, Capabilities: []string{RootView}}); err != nil {
+		if _, err := NewClient(peer, Hello{Major: ProtocolMajor, Minor: ProtocolMinor, Capabilities: []string{GroupCore}}); err != nil {
 			t.Fatal(err)
 		}
 		writeRootViewRequest(t, peer, otherTree, raw)
@@ -168,7 +155,12 @@ func TestRootViewStrictResult(t *testing.T) {
 		{`"state":"running"`, `"state":"running","handoff_state":"broken"`},
 		{`"state":"running"`, `"state":"running","handoff_state":"unconfirmed"`},
 		{`"effective_permission":7`, `"effective_permission":16`},
-		{`"effective_permission":7,"backend_ref":`, `"effective_permission":7,"attempted_ref":`},
+		{`"backend_ref":`, `"attempted_ref":`},
+		{`"permission_tier":"work"`, `"permission_tier":"plan"`},
+		{`"permission_tier":"work",`, ``},
+		{`"permission_rules":`, `"rules":`},
+		{`"restricted":false`, `"restricted":false,"denied_tools":"shell"`},
+		{`"restricted":false`, `"restricted":true,"denied_tools":"read(*.env)"`},
 		{`"driver":"acp"`, `"driver":"acp","driver":"acp"`},
 		{`"parent_task_id":""`, `"parent_task_id":"` + testTree + `"`},
 		{`"kind":"question"`, `"kind":"message"`},
@@ -294,9 +286,9 @@ func TestRootViewBoundedFrameAndRepeatedQueryID(t *testing.T) {
 		}
 		return <-responses
 	}}
-	s := testServer(t, host, RootView)
+	s := testServer(t, host, GroupCore)
 	peer, _ := startPeer(t, s, nil)
-	client, err := NewClient(peer, Hello{Major: 1, Minor: 7, Capabilities: []string{RootView}})
+	client, err := NewClient(peer, Hello{Major: ProtocolMajor, Minor: ProtocolMinor, Capabilities: []string{GroupCore}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -331,7 +323,7 @@ func TestRootViewBoundedFrameAndRepeatedQueryID(t *testing.T) {
 		sendClient(t, client, id, RootView, params)
 		mustError(t, mustClientRead(t, client), id, code)
 	}
-	if len(s.writes) != 1 || host.calls.Load() != 9 {
+	if len(s.writes) != 0 || host.calls.Load() != 9 {
 		t.Fatalf("write receipts = %d, host calls = %d", len(s.writes), host.calls.Load())
 	}
 }

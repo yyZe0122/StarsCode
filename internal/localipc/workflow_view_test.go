@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"strconv"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -35,12 +36,12 @@ func (h *workflowViewTestHost) WorkflowSubscribe(_ context.Context, p WorkflowSu
 func (h *workflowViewTestHost) Next(ctx context.Context) (WorkflowDelta, error) { return h.next(ctx) }
 
 func TestWorkflowViewGatesAndPages(t *testing.T) {
-	if _, err := NewServer(testInstance, []string{WorkflowsView}, &workflowControlTestHost{}); err == nil {
+	if _, err := NewServer(testInstance, ModePersistent, []string{GroupWorkflows}, struct{ Host }{}, ipcTestStore(t)); err == nil {
 		t.Fatal("control host granted graph access")
 	}
 	h := &workflowViewTestHost{}
-	s := testServer(t, h, WorkflowsView, WorkflowsControl, WorkflowsRun, DiagnosticsLogs, TurnRules)
-	for _, hello := range []Hello{{1, 6, []string{WorkflowsView}}, {1, 7, []string{WorkflowsRun, WorkflowsControl}}, {1, 7, []string{DiagnosticsLogs}}} {
+	s := testServer(t, h, GroupCore, GroupDiagnostics, GroupWorkflows)
+	for _, hello := range []Hello{{ProtocolMajor, ProtocolMinor, []string{GroupCore}}, {ProtocolMajor, ProtocolMinor, []string{GroupDiagnostics}}} {
 		peer, _ := startPeer(t, s, nil)
 		c, err := NewClient(peer, hello)
 		if err != nil {
@@ -60,7 +61,7 @@ func TestWorkflowViewGatesAndPages(t *testing.T) {
 			t.Fatal(tail)
 		}
 	}
-	c, _ := inspectionClient(t, s, WorkflowsView, TurnRules)
+	c, _ := inspectionClient(t, s, GroupCore, GroupWorkflows)
 	p := WorkflowViewParams{Workspace: "/w", TreeID: testTree, HeadSeq: 9, AfterKey: "node/n"}
 	sendClient(t, c, "p", WorkflowView, p)
 	if got := mustClientRead(t, c).(Result).Value.(WorkflowViewResult).WorkflowView; got.StateSeq != 4 || got.HeadSeq != 9 {
@@ -99,13 +100,52 @@ func TestWorkflowViewDeltaCodec(t *testing.T) {
 		t.Fatal(err)
 	}
 	h := &workflowViewTestHost{next: func(context.Context) (WorkflowDelta, error) { return d, nil }}
-	c, _ := inspectionClient(t, testServer(t, h, WorkflowsView), WorkflowsView)
+	c, _ := inspectionClient(t, testServer(t, h, GroupWorkflows), GroupWorkflows)
 	sendClient(t, c, "s", WorkflowSubscribe, WorkflowSubscribeParams{"/w", testTree, 4})
 	if _, ok := mustClientRead(t, c).(Result); !ok {
 		t.Fatal("missing acknowledgement")
 	}
 	mustError(t, mustClientRead(t, c), "s", "cursor_expired")
 	mustPing(t, c)
+}
+
+func TestWorkflowOnlyUnsubscribeReleasesReaders(t *testing.T) {
+	started, stopped := make(chan struct{}, 1), make(chan struct{}, 1)
+	h := &workflowViewTestHost{next: func(ctx context.Context) (WorkflowDelta, error) {
+		started <- struct{}{}
+		<-ctx.Done()
+		stopped <- struct{}{}
+		return WorkflowDelta{}, ctx.Err()
+	}}
+	server := testServer(t, h, GroupCore, GroupWorkflows, GroupDiagnostics)
+	c, _ := inspectionClient(t, server, GroupWorkflows)
+	other, _ := inspectionClient(t, server, GroupCore)
+	for i := range maxLiveFrames + 2 {
+		id, off := "s"+strconv.Itoa(i), "u"+strconv.Itoa(i)
+		sendClient(t, c, id, WorkflowSubscribe, WorkflowSubscribeParams{"/w", testTree, 4})
+		if got := mustClientRead(t, c); got != (Result{id, WorkflowSubscribeResult{WorkflowSubscription{id, testTree, 4}}}) {
+			t.Fatal(got)
+		}
+		awaitValue(t, started)
+		if i == 0 {
+			sendClient(t, other, off, methodUnsubscribe, UnsubscribeParams{id})
+			mustError(t, mustClientRead(t, other), off, CodeUnsupportedCommand)
+		}
+		sendClient(t, c, off, methodUnsubscribe, UnsubscribeParams{id})
+		if got := mustClientRead(t, c); got != (Result{off, Empty{}}) {
+			t.Fatal(got)
+		}
+		awaitValue(t, stopped)
+	}
+	mustPing(t, c)
+	for _, caps := range [][]string{nil, {GroupDiagnostics}} {
+		denied, peer := inspectionClient(t, server, caps...)
+		if err := denied.Send("a", methodUnsubscribe, UnsubscribeParams{"s0"}); err != (Error{RequestID: "a", Code: CodeUnsupportedCommand}) {
+			t.Fatalf("allowed unsubscribe with groups %v: %v", caps, err)
+		}
+		sendConfigRaw(t, peer, testInstance, methodUnsubscribe, `{"subscription_id":"s0"}`)
+		mustError(t, readPeer(t, peer), "a", CodeUnsupportedCommand)
+	}
 }
 
 func TestWorkflowStreamAckCancellationAndSlowPeer(t *testing.T) {
@@ -117,8 +157,8 @@ func TestWorkflowStreamAckCancellationAndSlowPeer(t *testing.T) {
 			close(stopped)
 			return WorkflowDelta{}, ctx.Err()
 		}}
-		s := testServer(t, h, WorkflowsView)
-		c, _ := inspectionClient(t, s, WorkflowsView)
+		s := testServer(t, h, GroupCore, GroupWorkflows)
+		c, _ := inspectionClient(t, s, GroupCore, GroupWorkflows)
 		p := WorkflowSubscribeParams{"/w", testTree, 4}
 		sendClient(t, c, "s", WorkflowSubscribe, p)
 		synctest.Wait()
@@ -139,7 +179,7 @@ func TestWorkflowStreamAckCancellationAndSlowPeer(t *testing.T) {
 		mustPing(t, c)
 
 		started, stopped = make(chan struct{}), make(chan struct{})
-		closing, _ := inspectionClient(t, s, WorkflowsView)
+		closing, _ := inspectionClient(t, s, GroupCore, GroupWorkflows)
 		sendClient(t, closing, "s", WorkflowSubscribe, p)
 		mustClientRead(t, closing)
 		awaitValue(t, started)
@@ -148,7 +188,7 @@ func TestWorkflowStreamAckCancellationAndSlowPeer(t *testing.T) {
 
 		h.next = func(context.Context) (WorkflowDelta, error) { return graphTestDelta(), nil }
 		peer, done := startPeer(t, s, nil)
-		slow, err := NewClient(peer, Hello{1, 7, []string{WorkflowsView}})
+		slow, err := NewClient(peer, Hello{ProtocolMajor, ProtocolMinor, []string{GroupWorkflows}})
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -24,21 +24,21 @@ func profileTemplate() agentprofile.ProfileV1 {
 	}
 }
 
-func openProfilePeer(t *testing.T, ctx context.Context, minor uint32, grant []string) (*coreclient.Client, net.Conn) {
+func openProfilePeer(t *testing.T, ctx context.Context, grant []string) (*coreclient.Client, net.Conn) {
 	t.Helper()
 	conn, peer := pipePair(t, ctx)
-	caps := []string{localipc.AgentProfilesManage, localipc.AgentProfilesRead}
-	h := coreclient.Handshake{MinMinor: 6, MaxMinor: 7, OptionalCapabilities: caps}
+	caps := []string{localipc.GroupProfiles}
+	h := coreclient.Handshake{OptionalCapabilities: caps}
 	opened := async(func() (*coreclient.Client, error) {
 		return coreclient.Open(ctx, conn, h, func(context.Context) (net.Conn, error) {
 			t.Error("unexpected redial")
 			return nil, net.ErrClosed
 		})
 	})
-	if hello := readFrame(t, peer).(localipc.Hello); hello.Minor != 7 || !slices.Equal(hello.Capabilities, caps) {
+	if hello := readFrame(t, peer).(localipc.Hello); hello.Minor != localipc.ProtocolMinor || !slices.Equal(hello.Capabilities, caps) {
 		t.Fatal("wrong profile offer")
 	}
-	sendFrame(t, peer, localipc.HelloAck{Major: 1, Minor: minor, Capabilities: grant, InstanceID: instance})
+	sendFrame(t, peer, localipc.HelloAck{Mode: localipc.ModePersistent, Major: localipc.ProtocolMajor, Minor: localipc.ProtocolMinor, Capabilities: grant, InstanceID: instance})
 	ready := wait(t, ctx, opened)
 	if ready.err != nil {
 		t.Fatal(ready.err)
@@ -49,9 +49,9 @@ func openProfilePeer(t *testing.T, ctx context.Context, minor uint32, grant []st
 
 func TestProfileClientWeakPeerSendsNothing(t *testing.T) {
 	ctx := testContext(t)
-	c, peer := openProfilePeer(t, ctx, 6, []string{localipc.AgentProfilesRead, localipc.AgentProfilesManage})
+	c, peer := openProfilePeer(t, ctx, nil)
 	if len(c.Negotiated().Capabilities) != 0 {
-		t.Fatal("accepted echoed profile capabilities on 1.6")
+		t.Fatal("negotiated profiles without a grant")
 	}
 	_, err := c.ProfilesList(ctx, localipc.ProfilesListParams{})
 	checkCode(t, err, "unsupported_command")
@@ -69,9 +69,7 @@ func TestProfileClientWeakPeerSendsNothing(t *testing.T) {
 
 func TestProfileClientReadsAndPrivateReplies(t *testing.T) {
 	ctx := testContext(t)
-	c, peer := openProfilePeer(t, ctx, 7, []string{localipc.AgentProfilesRead})
-	_, _, err := c.ProfileDelete(ctx, localipc.ProfileDeleteParams{})
-	checkCode(t, err, "unsupported_command")
+	c, peer := openProfilePeer(t, ctx, []string{localipc.GroupProfiles})
 	p := profileTemplate()
 	ref, err := p.Ref(driver.GlobalScope)
 	if err != nil {
@@ -133,7 +131,7 @@ func TestProfileClientReadsAndPrivateReplies(t *testing.T) {
 
 func TestProfileClientRejectsWrongWriteTarget(t *testing.T) {
 	ctx := testContext(t)
-	c, peer := openProfilePeer(t, ctx, 7, []string{localipc.AgentProfilesManage})
+	c, peer := openProfilePeer(t, ctx, []string{localipc.GroupProfiles})
 	p := localipc.ProfileDeleteParams{Scope: driver.GlobalScope, ProfileID: "review", ExpectedRevision: treeA + treeA}
 	remove := func() (*coreclient.Client, error) {
 		_, next, err := c.ProfileDelete(ctx, p)
@@ -192,13 +190,13 @@ func TestProfileClientRecoversOriginalWriteOnly(t *testing.T) {
 					r.Revision, r.State = localipc.ProfileAbsent, ""
 				}
 				host := &profileReceiptHost{want: localipc.ProfileWriteResult{ProfileWrite: r}}
-				caps := []string{localipc.AgentProfilesManage}
-				server, err := localipc.NewServer(instance, caps, host)
+				caps := []string{localipc.GroupProfiles}
+				server, err := localipc.NewServer(instance, localipc.ModePersistent, caps, host, ipcTestStore(t))
 				if err != nil {
 					t.Fatal(err)
 				}
 				capture := &capturedWrites{}
-				c, err := coreclient.Open(ctx, receiptPipe(t, ctx, server, capture, true), coreclient.Handshake{MaxMinor: 7, OptionalCapabilities: caps},
+				c, err := coreclient.Open(ctx, receiptPipe(t, ctx, server, capture, true), coreclient.Handshake{OptionalCapabilities: caps},
 					func(ctx context.Context) (net.Conn, error) {
 						template.PermissionCeiling[0], template.InputModalities[0], template.OutputModalities[0] = "shell", "image", "video"
 						if tc.generation == "" {
@@ -207,7 +205,7 @@ func TestProfileClientRecoversOriginalWriteOnly(t *testing.T) {
 						retry := server
 						if tc.generation != instance {
 							var err error
-							retry, err = localipc.NewServer(tc.generation, caps, host)
+							retry, err = localipc.NewServer(tc.generation, localipc.ModePersistent, caps, host, ipcTestStore(t))
 							if err != nil {
 								return nil, err
 							}

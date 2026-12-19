@@ -136,7 +136,7 @@ func (c *serverConn) readHandoffPreview(id string, p PrepareHandoffParams) {
 		if v.BaseSeq < 1 || p.Context == nil && v.Plan != nil || p.Context != nil && !p.previewReply().matches(v) {
 			return nil, CommandError("invalid_result")
 		}
-		if h.tree == nil && slices.Contains(c.server.capabilities, SessionManage) {
+		if h.tree == nil && slices.Contains(c.server.capabilities, GroupCore) {
 			return nil, CommandError("invalid_handoff")
 		}
 		h.head = v.BaseSeq

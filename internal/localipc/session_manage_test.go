@@ -30,25 +30,18 @@ func (h *sessionManageTestHost) DeleteRoot(ctx context.Context, p DeleteRootPara
 }
 
 func TestSessionManageNegotiationBeforeParams(t *testing.T) {
-	if s, err := NewServer(testInstance, []string{SessionManage}, &fakeHost{}); err == nil || s != nil {
+	if s, err := NewServer(testInstance, ModePersistent, []string{GroupCore}, struct{ Host }{}, ipcTestStore(t)); err == nil || s != nil {
 		t.Fatal("session_manage advertised without its host")
 	}
-	cli := []string{"tree", TurnSelection, TurnRules, HumanInteractions, LatestRoot}
-	tui := []string{"tree", RootView, LatestRoot, ListRoots, TurnSelection, HumanInteractions, TurnHandoff, RootHistory}
-	old := sortedCapabilities(slices.Concat(cli, tui))
-	others := []string{TaskHistory, WorkspaceIndex, TaskCancel}
-	all := append(slices.Concat(old, others), SessionManage, DiagnosticsLogs)
+	other := []string{GroupProfiles}
+	all := []string{GroupProfiles, GroupCore, GroupDiagnostics}
 	for _, tc := range []struct {
 		name                string
-		minor               uint32
 		server, offer, want []string
 	}{
-		{"CLI", 6, all, cli, cli},
-		{"TUI", 7, all, tui, tui},
-		{"old minor", 6, all, all, append(slices.Clone(cli), TurnHandoff)},
-		{"old Core", 7, old, all, old},
-		{"other capabilities", 7, all, others, others},
-		{"logs only", 7, all, []string{DiagnosticsLogs}, []string{DiagnosticsLogs}},
+		{"client lacks group", all, other, other},
+		{"server lacks group", other, all[:2], other},
+		{"diagnostics only", all, []string{GroupDiagnostics}, []string{GroupDiagnostics}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := &struct {
@@ -61,11 +54,11 @@ func TestSessionManageNegotiationBeforeParams(t *testing.T) {
 			s := testServer(t, h, tc.server...)
 			peer, _ := startPeer(t, s, nil)
 			wire := &byteCountingConn{Conn: peer}
-			c, err := NewClient(wire, Hello{Major: 1, Minor: tc.minor, Capabilities: tc.offer})
+			c, err := NewClient(wire, Hello{Major: ProtocolMajor, Minor: ProtocolMinor, Capabilities: tc.offer})
 			if err != nil {
 				t.Fatal(err)
 			}
-			if ack := c.Negotiated(); ack.Minor != tc.minor || ack.Major != 1 || ack.InstanceID != testInstance ||
+			if ack := c.Negotiated(); ack.Minor != ProtocolMinor || ack.Major != ProtocolMajor || ack.InstanceID != testInstance ||
 				!slices.Equal(ack.Capabilities, sortedCapabilities(tc.want)) {
 				t.Fatalf("unexpected handshake: %+v", ack)
 			}
@@ -92,12 +85,18 @@ func TestSessionManageNegotiationBeforeParams(t *testing.T) {
 func TestSessionManageStrictWire(t *testing.T) {
 	rename := RenameRootParams{"/目录", testTree, math.MaxInt64, strings.Repeat("🌟", 64)}
 	remove := DeleteRootParams{"/目录", testTree, math.MaxInt64}
+	archive := SetRootArchivedParams{"/目录", testTree, math.MaxInt64, false}
+	pin := SetRootPinnedParams{"/目录", testTree, math.MaxInt64, false}
+	resolve := ResolveRootRunParams{"/目录", testTree, math.MaxInt64, "cancelled", true}
 	for _, tc := range []struct {
 		method                       string
 		params, want, wrong, missing any
 	}{
 		{RenameRoot, &rename, rename, remove, (*RenameRootParams)(nil)},
 		{DeleteRoot, &remove, remove, rename, (*DeleteRootParams)(nil)},
+		{SetRootArchived, &archive, archive, pin, (*SetRootArchivedParams)(nil)},
+		{SetRootPinned, &pin, pin, archive, (*SetRootPinnedParams)(nil)},
+		{ResolveRootRun, &resolve, resolve, remove, (*ResolveRootRunParams)(nil)},
 	} {
 		req := Request{InstanceID: testInstance, RequestID: "a", Method: tc.method, Params: tc.params}
 		raw := mustEncode(t, req)
@@ -118,9 +117,14 @@ func TestSessionManageStrictWire(t *testing.T) {
 	}
 
 	h := &sessionManageTestHost{}
-	s := testServer(t, h, SessionManage)
+	s := testServer(t, h, GroupCore)
 	const target = `"workspace":"/目录","tree_id":"` + testTree + `"`
 	const fields = target + `,"base_head_seq":"1"`
+	for _, extra := range []string{`,"state":"failed","confirmed":false`, `,"state":"completed","confirmed":true`, `,"state":"cancelled"`} {
+		if _, err := decodeSessionManageParams(ResolveRootRun, json.RawMessage(`{`+fields+extra+`}`)); err == nil {
+			t.Fatalf("accepted invalid resolution %s", extra)
+		}
+	}
 	for _, method := range []string{RenameRoot, DeleteRoot} {
 		var suffix string
 		bad := []string{"", "null", "[]", "{}"}
@@ -147,7 +151,7 @@ func TestSessionManageStrictWire(t *testing.T) {
 			if got, err := ReadFrame(bytes.NewReader(raw)); err == nil || got != nil {
 				t.Fatalf("accepted malformed %s: %q", method, params)
 			}
-			_, peer := inspectionClient(t, s, SessionManage)
+			_, peer := inspectionClient(t, s, GroupCore)
 			writePeer(t, peer, framedPayload(logsRequestPayload(otherTree, method, params)))
 			mustError(t, readPeer(t, peer), "a", "instance_changed")
 			writePeer(t, peer, raw)
@@ -189,9 +193,9 @@ func TestSessionManagePendingWriteSurvivesDisconnect(t *testing.T) {
 				<-release
 				return ctx.Err()
 			}
-			s := testServer(t, h, SessionManage, DiagnosticsLogs)
+			s := testServer(t, h, GroupCore, GroupDiagnostics)
 			peer, done := startPeer(t, s, nil)
-			first, err := NewClient(peer, Hello{Major: 1, Minor: 7, Capabilities: []string{"session_manage"}})
+			first, err := NewClient(peer, Hello{Major: ProtocolMajor, Minor: ProtocolMinor, Capabilities: []string{GroupCore}})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -208,9 +212,9 @@ func TestSessionManagePendingWriteSurvivesDisconnect(t *testing.T) {
 				t.Fatal("disconnect cancelled an accepted write")
 			}
 
-			retry, mixed := inspectionClient(t, s, SessionManage, DiagnosticsLogs)
+			retry, mixed := inspectionClient(t, s, GroupCore)
 			sendConfigRaw(t, mixed, testInstance, LogsQuery, "null")
-			mustError(t, readPeer(t, mixed), "a", "diagnostics_connection_required")
+			mustError(t, readPeer(t, mixed), "a", "unsupported_command")
 			sendClient(t, retry, "a", tc.method, tc.params)
 			mustPing(t, retry)
 			for _, changed := range tc.changed {
@@ -230,12 +234,12 @@ func TestSessionManagePendingWriteSurvivesDisconnect(t *testing.T) {
 			if got := mustClientRead(t, retry); got != want {
 				t.Fatalf("pending receipt = %#v", got)
 			}
-			again, _ := inspectionClient(t, s, SessionManage)
+			again, _ := inspectionClient(t, s, GroupCore)
 			sendClient(t, again, "a", tc.method, tc.params)
-			if got := mustClientRead(t, again); got != want || h.calls.Load() != 1 || len(s.writes) != 1 {
+			if got := mustClientRead(t, again); got != want || h.calls.Load() != 1 || len(s.writes) != 0 {
 				t.Fatalf("retained receipt = %#v, calls = %d", got, h.calls.Load())
 			}
-			if r := s.writes["a"]; len(r.bytes) > 1024 || !bytes.Equal(r.bytes, mustEncode(t, want)) || r.detailedBytes != nil {
+			if r := storedWrite(t, s, "a"); len(r.bytes) > 1024 || !bytes.Equal(r.bytes, mustEncode(t, want)) || r.detailedBytes != nil {
 				t.Fatal("invalid retained success")
 			}
 		})
@@ -269,10 +273,10 @@ func TestSessionManagePrivateReceipts(t *testing.T) {
 			}
 			return nil
 		}
-		s := testServer(t, h, SessionManage, TurnRules)
+		s := testServer(t, h, GroupCore)
 		id := strings.Repeat("a", maxRequestID)
 		want := hostError(id, tc.code)
-		for _, caps := range [][]string{{SessionManage}, {SessionManage, TurnRules}} {
+		for _, caps := range [][]string{{GroupCore}, {GroupCore}} {
 			c, peer := inspectionClient(t, s, caps...)
 			if tc.code == "delete_incomplete" {
 				sendClient(t, c, id, DeleteRoot, remove)
@@ -281,12 +285,12 @@ func TestSessionManagePrivateReceipts(t *testing.T) {
 			}
 			mustHostError(t, readPeer(t, peer), want.RequestID, want.Code)
 		}
-		r := s.writes[id]
+		r := storedWrite(t, s, id)
 		if h.calls.Load() != 1 || len(r.bytes) > 1024 || !bytes.Equal(r.bytes, mustEncode(t, want)) || r.detailedBytes != nil {
 			t.Fatal("duplicate execution or unsafe error retention")
 		}
 		if tc.code == "delete_incomplete" {
-			c, _ := inspectionClient(t, s, SessionManage)
+			c, _ := inspectionClient(t, s, GroupCore)
 			sendClient(t, c, "fresh", DeleteRoot, remove)
 			if got := mustClientRead(t, c); got != (Result{"fresh", Empty{}}) || h.calls.Load() != 2 {
 				t.Fatal("a fresh cleanup request did not reach the host")
@@ -296,9 +300,9 @@ func TestSessionManagePrivateReceipts(t *testing.T) {
 }
 
 func TestSessionManageClientFiltersOnlyPrivateReplies(t *testing.T) {
-	caps := []string{SessionManage, TurnRules}
-	peer, c, err := handshakeWithTestPeer(t, Hello{Major: 1, Minor: 7, Capabilities: caps},
-		mustEncode(t, HelloAck{Major: 1, Minor: 7, InstanceID: testInstance, Capabilities: caps}))
+	caps := []string{GroupCore}
+	peer, c, err := handshakeWithTestPeer(t, Hello{Major: ProtocolMajor, Minor: ProtocolMinor, Capabilities: caps},
+		mustEncode(t, HelloAck{Mode: ModePersistent, Major: ProtocolMajor, Minor: ProtocolMinor, InstanceID: testInstance, Capabilities: caps}))
 	if err != nil {
 		t.Fatal(err)
 	}

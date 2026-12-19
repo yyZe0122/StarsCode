@@ -7,44 +7,13 @@ import (
 	"strings"
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
-	"github.com/yyZe0122/starscode/v2/internal/promptlang"
 )
 
 const (
-	TurnHandoff    = "turn_handoff"
-	PrepareHandoff = "prepare_handoff"
-	GetTurnHandoff = "get_turn_handoff"
-
 	HandoffPending     = "pending"
 	HandoffApplied     = "applied"
 	HandoffUnconfirmed = "unconfirmed"
-
-	// JSON payloads, excluding the length header. Only the two user strings
-	// can use the extra space, at up to six encoded bytes per UTF-8 byte.
-	MaxHandoffPreviewPayloadBytes = MaxPayloadBytes + 6*driver.MaxHandoffBytes
-	MaxHandoffStartPayloadBytes   = MaxHandoffPreviewPayloadBytes + 6*driver.MaxHandoffInputBytes
 )
-
-type PrepareHandoffParams struct {
-	PromptLanguage promptlang.Language `json:"prompt_language,omitempty"`
-	Workspace      string              `json:"workspace"`
-	TreeID         string              `json:"tree_id"`
-	Driver         string              `json:"driver"`
-	Model          string              `json:"model"`
-	Provider       *string             `json:"provider,omitempty"`
-	Mode           *string             `json:"mode,omitempty"`
-	Effort         *string             `json:"effort,omitempty"`
-	Body           *string             `json:"body,omitempty"`
-	Context        *HandoffContext     `json:"context,omitempty"`
-
-	NoProfileCandidates bool `json:"-"`
-	NoAntigravity       bool `json:"-"`
-	NoInputHistory      bool `json:"-"`
-	AllowRecall         bool `json:"-"`
-	MediaOutput         bool `json:"-"`
-	VideoInput          bool `json:"-"`
-	history             *historyReply
-}
 
 // BindHandoffTree pins the preview's generation. Core calls it under the
 // tree lock after a possible cold Seed. Direct host calls have no IPC reply.
@@ -60,73 +29,6 @@ func (s *Server) BindHandoffTree(p PrepareHandoffParams) bool {
 		p.history.tree = value.(*tree)
 	}
 	return p.history.tree == value
-}
-
-type HandoffConfirmation struct {
-	Context            *HandoffContext `json:"context,omitempty"`
-	Action             string          `json:"action,omitempty"`
-	ConfirmNew         bool            `json:"confirm_new,omitempty"`
-	Confirmed          bool            `json:"confirmed"`
-	BaseSeq            int64           `json:"base_seq,string"`
-	Body               string          `json:"body"`
-	ConfirmationSHA256 string          `json:"confirmation_sha256"`
-}
-
-type HandoffSelection struct {
-	Driver        string `json:"driver"`
-	Provider      string `json:"provider"`
-	Model         string `json:"model"`
-	Role          string `json:"role"`
-	RequestedMode string `json:"requested_mode"`
-	Mode          string `json:"effective_mode"`
-	Permission    uint8  `json:"effective_permission"`
-	BackendRef    string `json:"backend_ref,omitempty"`
-}
-
-type HandoffBinding struct {
-	Seq       int64            `json:"seq,string"`
-	Selection HandoffSelection `json:"selection"`
-}
-
-type HandoffMetadata struct {
-	Source             HandoffBinding   `json:"source"`
-	Target             HandoffSelection `json:"target"`
-	BaseSeq            int64            `json:"base_seq,string"`
-	Bytes              int              `json:"bytes"`
-	SHA256             string           `json:"sha256"`
-	ConfirmationSHA256 string           `json:"confirmation_sha256"`
-}
-
-type PrepareHandoffResult struct {
-	HandoffMetadata
-	Plan *HandoffPlan `json:"plan,omitempty"`
-	Body string       `json:"body"`
-}
-
-type TurnHandoffRecord struct {
-	HandoffMetadata
-	Import    *HandoffImport `json:"import,omitempty"`
-	Reason    string         `json:"reason,omitempty"`
-	State     string         `json:"state"`
-	Effective HandoffBinding `json:"effective_binding"`
-}
-
-type HandoffImport struct {
-	Mode   string               `json:"mode"`
-	Model  string               `json:"model,omitempty"`
-	Result *HandoffImportResult `json:"result,omitempty"`
-}
-
-type HandoffImportResult struct {
-	Mode      string `json:"mode"`
-	Attempted bool   `json:"attempted"`
-	Reason    string `json:"reason,omitempty"`
-	Bytes     int    `json:"bytes"`
-	SHA256    string `json:"sha256"`
-}
-
-type TurnHandoffResult struct {
-	Handoff *TurnHandoffRecord `json:"handoff"`
 }
 
 type handoffHost interface {
@@ -158,13 +60,19 @@ func (p StartTurnParams) handoffError() string {
 
 func decodePrepareHandoff(o object) (PrepareHandoffParams, error) {
 	var p PrepareHandoffParams
+	if err := o.takeTurnOverrides(&p.SystemPrompt, &p.SubagentModel, &p.SkipHistoryMedia); err != nil {
+		return p, err
+	}
 	var body *unicodeText
 	if !validHandoffTargetText(o) {
 		return p, errFrameUTF8
 	}
 	if err := o.decode(map[string]any{"workspace": &p.Workspace, "tree_id": &p.TreeID, "driver": &p.Driver, "model": &p.Model},
-		map[string]any{"provider": &p.Provider, "mode": &p.Mode, "effort": &p.Effort, "body": &body, "context": &p.Context,
+		map[string]any{"provider": &p.Provider, "mode": &p.Mode, "permission_tier": &p.PermissionTier, "effort": &p.Effort, "body": &body, "context": &p.Context,
 			"prompt_language": &p.PromptLanguage}); err != nil {
+		return p, err
+	}
+	if err := (StartTurnParams{PermissionTier: p.PermissionTier, Mode: p.Mode}).ValidatePermissionTier(); err != nil {
 		return p, err
 	}
 	if p.Effort != nil && !pairedSurrogates(o["effort"]) {
@@ -237,10 +145,14 @@ func (s *HandoffSelection) UnmarshalJSON(raw []byte) error {
 	if !pairedSurrogates(raw) {
 		return errFrameUTF8
 	}
-	return o.decode(map[string]any{
+	if err := o.decode(map[string]any{
 		"driver": &s.Driver, "provider": &s.Provider, "model": &s.Model, "role": (*unicodeText)(&s.Role),
 		"requested_mode": &s.RequestedMode, "effective_mode": &s.Mode, "effective_permission": &s.Permission,
-	}, map[string]any{"backend_ref": &s.BackendRef})
+		"permission_tier": &s.PermissionTier, "permission_rules": (*PermissionRuleSummary)(&s.PermissionRules),
+	}, map[string]any{"backend_ref": &s.BackendRef}); err != nil {
+		return err
+	}
+	return checkHandoffSelection(*s)
 }
 
 func (b *HandoffBinding) UnmarshalJSON(raw []byte) error {
@@ -265,6 +177,9 @@ func decodePreparedHandoff(o object) (PrepareHandoffResult, error) {
 	if err := o.decode(fields, map[string]any{"plan": &p.Plan}); err != nil {
 		return p, err
 	}
+	if err := checkHandoffMetadata(p.HandoffMetadata); err != nil {
+		return p, err
+	}
 	if plan := p.Plan; plan != nil && (p.BaseSeq < 1 || p.Source.Seq < 1 || p.Source.Seq > p.BaseSeq ||
 		!driver.ValidProfileRevision(p.ConfirmationSHA256) || !validSharedRefs(p.BaseSeq, plan.selected(), plan.Skipped)) {
 		return PrepareHandoffResult{}, errSharedContext
@@ -285,6 +200,9 @@ func (r *TurnHandoffRecord) UnmarshalJSON(raw []byte) error {
 	fields["state"], fields["effective_binding"] = &r.State, &r.Effective
 	r.Reason, r.Import = "", nil
 	if err := o.decode(fields, map[string]any{"reason": &r.Reason, "import": &r.Import}); err != nil {
+		return err
+	}
+	if err := checkHandoffMetadata(r.HandoffMetadata); err != nil {
 		return err
 	}
 	if o["reason"] != nil && (r.State != HandoffUnconfirmed || r.Reason != "handoff_resume_unverified" &&
@@ -312,6 +230,13 @@ func (r *TurnHandoffRecord) UnmarshalJSON(raw []byte) error {
 }
 
 func checkHandoffSelection(s HandoffSelection) error {
+	if !driver.Mode(s.RequestedMode).Valid() || !s.PermissionTier.Valid() || s.PermissionTier.Mode() != driver.Mode(s.Mode) ||
+		driver.Permission(s.Permission)&^driver.AllEffects != 0 ||
+		(s.RequestedMode == "plan" || s.Role == driver.RoleExplore) && s.PermissionTier != driver.TierPlan ||
+		s.PermissionTier == driver.TierPlan && driver.Permission(s.Permission)&driver.MutatingEffects != 0 ||
+		!PermissionRuleSummary(s.PermissionRules).Valid() {
+		return driver.InvalidSelection
+	}
 	return checkFrameStrings(s.Driver, s.Provider, s.Model, s.Role, s.RequestedMode, s.Mode, s.BackendRef)
 }
 
@@ -321,6 +246,11 @@ func checkHandoffMetadata(m HandoffMetadata) error {
 	}
 	if err := checkHandoffSelection(m.Target); err != nil {
 		return err
+	}
+	// A manual root handoff can renew authority, but cannot replace the
+	// explicit rule set. Descendants keep their own admission ceilings.
+	if m.Target.PermissionRules != m.Source.Selection.PermissionRules {
+		return driver.PermissionEscalation
 	}
 	return checkFrameStrings(m.SHA256, m.ConfirmationSHA256)
 }

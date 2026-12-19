@@ -8,8 +8,8 @@ import (
 )
 
 func TestHistoryInvalidationMissingBinding(t *testing.T) {
-	s := testServer(t, &sessionManageTestHost{}, SessionManage, RootHistory)
-	reader, peer := inspectionClient(t, s, RootHistory)
+	s := testServer(t, &sessionManageTestHost{}, GroupCore)
+	reader, peer := inspectionClient(t, s, GroupCore)
 	sendClient(t, reader, "plain", RootHistory, RootHistoryParams{Workspace: "/work", TreeID: testTree, HeadSeq: 1})
 	mustHostError(t, readPeer(t, peer), "plain", "not_found")
 	mustPing(t, reader)
@@ -19,7 +19,7 @@ func TestHistoryInvalidationSendBoundary(t *testing.T) {
 	for _, stage := range []string{"host return", "deadline", "write"} {
 		t.Run(stage, func(t *testing.T) {
 			host := &taskHistoryTestHost{}
-			s := testServer(t, host, TaskHistory)
+			s := testServer(t, host, GroupCore)
 			seedAt(t, s, 1)
 			entered, release := make(chan struct{}), make(chan struct{})
 			arm := make(chan struct{}, 1)
@@ -48,7 +48,7 @@ func TestHistoryInvalidationSendBoundary(t *testing.T) {
 				}
 				return chunk, nil
 			}
-			reader, err := NewClient(peer, Hello{Major: 1, Minor: 7, Capabilities: []string{TaskHistory}})
+			reader, err := NewClient(peer, Hello{Major: ProtocolMajor, Minor: ProtocolMinor, Capabilities: []string{GroupCore}})
 			if err != nil {
 				t.Fatal(err)
 			}

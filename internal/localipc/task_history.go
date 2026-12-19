@@ -7,27 +7,9 @@ import (
 	"slices"
 )
 
-const (
-	TaskHistory      = "task_history"
-	HistoryInputRead = "history_input_read"
-)
-
 type taskHistoryHost interface {
 	TaskHistory(context.Context, TaskHistoryParams) (TaskHistoryResult, error)
 	HistoryInputRead(context.Context, HistoryInputReadParams) (HistoryInputReadResult, error)
-}
-
-type TaskHistoryParams struct {
-	Workspace              string `json:"workspace"`
-	TreeID                 string `json:"tree_id"`
-	TaskID                 string `json:"task_id"`
-	HeadSeq                int64  `json:"head_seq,string"`
-	AdmissionSeq           *int64 `json:"admission_seq,string,omitempty"`
-	BeforeSeq              *int64 `json:"before_seq,string,omitempty"`
-	AfterSeq               *int64 `json:"after_seq,string,omitempty"`
-	ModelFallbackNotice    bool   `json:"-"` // Set from the connection, never a request option.
-	ProfileModelCandidates bool   `json:"-"`
-	Steering               bool   `json:"-"`
 }
 
 func taskHistoryMethod(method string) bool {
@@ -61,7 +43,7 @@ func (c *serverConn) dispatchTaskHistory(ctx context.Context, req Request) error
 		return err
 	}
 	if p, ok := params.(TaskHistoryParams); ok {
-		p.ModelFallbackNotice = slices.Contains(c.capabilities, ModelFallbackNotice)
+		p.ModelFallbackNotice = slices.Contains(c.capabilities, GroupCore)
 		p.ProfileModelCandidates = c.profileCandidates
 		p.Steering = allowsSteering(c.capabilities)
 		c.readHistory(ctx, req.RequestID, p.TreeID, func(ctx context.Context) (any, error) {

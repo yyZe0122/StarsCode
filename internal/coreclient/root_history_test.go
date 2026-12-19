@@ -12,17 +12,16 @@ func TestRootHistoryUsesTypedOptionalQuery(t *testing.T) {
 	for _, negotiated := range []bool{true, false} {
 		ctx := testContext(t)
 		conn, peer := pipePair(t, ctx)
-		caps := []string{"tree", localipc.RootHistory}
-		offered := coreclient.Handshake{MinMinor: 7, MaxMinor: 7,
-			Capabilities: []string{"tree"}, OptionalCapabilities: []string{localipc.RootHistory}}
+		caps := []string{localipc.GroupCore}
+		offered := coreclient.Handshake{OptionalCapabilities: caps}
 		opened := async(func() (*coreclient.Client, error) { return coreclient.Open(ctx, conn, offered, nil) })
-		if got := readFrame(t, peer); !reflect.DeepEqual(got, localipc.Hello{Major: 1, Minor: 7, Capabilities: []string{localipc.RootHistory, "tree"}}) {
+		if got := readFrame(t, peer); !reflect.DeepEqual(got, localipc.Hello{Major: localipc.ProtocolMajor, Minor: localipc.ProtocolMinor, Capabilities: []string{localipc.GroupCore}}) {
 			t.Fatalf("hello = %+v", got)
 		}
 		if !negotiated {
-			caps = caps[:1]
+			caps = nil
 		}
-		sendFrame(t, peer, localipc.HelloAck{Major: 1, Minor: 7, Capabilities: caps, InstanceID: instance})
+		sendFrame(t, peer, localipc.HelloAck{Mode: localipc.ModePersistent, Major: localipc.ProtocolMajor, Minor: localipc.ProtocolMinor, Capabilities: caps, InstanceID: instance})
 		ready := wait(t, ctx, opened)
 		if ready.err != nil {
 			t.Fatal(ready.err)

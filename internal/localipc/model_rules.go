@@ -6,83 +6,12 @@ import (
 	"strings"
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
-	"github.com/yyZe0122/starscode/v2/internal/promptlang"
-)
-
-const (
-	ModelRules       = "model_rules"
-	ModelRuleGet     = "model_rule_get"
-	ModelRulePreview = "model_rule_preview"
-	ModelRuleSave    = "model_rule_save"
 )
 
 type modelRulesHost interface {
 	ModelRuleGet(ModelRuleTarget) (ModelRuleGetResult, error)
 	ModelRulePreview(ModelRuleDraft) (ModelRulePreviewResult, error)
 	ModelRuleSave(ModelRuleSaveParams) (ModelRuleSaveResult, error)
-}
-
-type ModelRuleTarget struct {
-	Scope     driver.Scope `json:"scope"`
-	Workspace string       `json:"workspace,omitempty"`
-	Model     string       `json:"model"`
-}
-
-type ModelRuleDraft struct {
-	PromptLanguage      promptlang.Language `json:"prompt_language,omitempty"`
-	Target              ModelRuleTarget     `json:"target"`
-	ExpectedRevision    string              `json:"expected_revision"`
-	Text                string              `json:"text"`
-	ProfileRef          *driver.ProfileRef  `json:"profile_ref,omitempty"`
-	NoProfileCandidates bool                `json:"-"`
-	NoAntigravity       bool                `json:"-"`
-}
-
-type ModelRuleSaveParams struct {
-	Draft           ModelRuleDraft `json:"draft"`
-	PreviewRevision string         `json:"preview_revision"`
-}
-
-type ModelRuleGetResult struct {
-	Rule ModelRuleView `json:"model_rule"`
-}
-
-type ModelRuleView struct {
-	Scope    driver.Scope `json:"scope"`
-	Model    string       `json:"model"`
-	Driver   string       `json:"driver"`
-	Revision string       `json:"revision"`
-	Text     string       `json:"text"`
-	Mapped   bool         `json:"mapped"`
-	Shared   bool         `json:"shared"`
-}
-
-type ModelRulePreviewResult struct {
-	Preview ModelRuleSummary `json:"model_rule_preview"`
-}
-
-// Intentionally excludes the assembled text and any claim of actual delivery.
-type ModelRuleSummary struct {
-	ExpectedRevision   string                `json:"expected_revision"`
-	PreviewRevision    string                `json:"preview_revision"`
-	Role               string                `json:"role"`
-	Sources            []driver.RuleSource   `json:"sources"`
-	Overrides          []driver.RuleOverride `json:"overrides"`
-	Truncated          bool                  `json:"truncated"`
-	Bytes              int                   `json:"bytes"`
-	SHA256             string                `json:"sha256"`
-	Warning            bool                  `json:"warning"`
-	EmptyRulesRequired bool                  `json:"empty_rules_required"`
-	Blocked            bool                  `json:"blocked"`
-}
-
-type ModelRuleSaveResult struct {
-	Receipt ModelRuleReceipt `json:"model_rule_saved"`
-}
-
-type ModelRuleReceipt struct {
-	PreviewRevision string `json:"preview_revision"`
-	Revision        string `json:"revision"`
 }
 
 func decodeRuleTarget(raw json.RawMessage) (ModelRuleTarget, error) {
@@ -131,14 +60,14 @@ func (p ModelRuleDraft) ruleProfile() bool      { return p.ProfileRef != nil }
 func (p ModelRuleSaveParams) ruleProfile() bool { return p.Draft.ruleProfile() }
 
 func allowsRuleProfile(capabilities []string) bool {
-	return slices.Contains(capabilities, AgentProfilesRead) && slices.Contains(capabilities, AgentProfilesUse)
+	return slices.Contains(capabilities, GroupProfiles)
 }
 
 func (c *serverConn) dispatchModelRule(req Request, params any) error {
 	host := c.server.host.(modelRulesHost)
 	authorize := func(p *ModelRuleDraft) bool {
 		p.NoProfileCandidates = !c.profileCandidates
-		p.NoAntigravity = !slices.Contains(c.capabilities, OfficialLocalAuth)
+		p.NoAntigravity = c.server.mode == ModeEphemeral
 		if p.ProfileRef != nil && !allowsRuleProfile(c.capabilities) {
 			c.reply(errorReply(req.RequestID, "unsupported_command"))
 			return false
@@ -155,11 +84,7 @@ func (c *serverConn) dispatchModelRule(req Request, params any) error {
 	case ModelRuleSaveParams:
 		if authorize(&p.Draft) {
 			req.Params = p
-			if r, code := c.server.registerWrite(req); code != "" {
-				c.reply(errorReply(req.RequestID, code))
-			} else {
-				c.waitReply(r)
-			}
+			c.writeCommand(req)
 		}
 	}
 	return nil

@@ -17,6 +17,14 @@ func (c *Client) Status(ctx context.Context, params localipc.RunParams) (localip
 	return query[localipc.StatusResult](ctx, c, "status", params)
 }
 
+func (c *Client) GetCommandReceipt(ctx context.Context, p localipc.GetCommandReceiptParams) (localipc.GetCommandReceiptResult, error) {
+	v, _, err := query[localipc.GetCommandReceiptResult](ctx, c, localipc.GetCommandReceipt, p)
+	if err == nil {
+		err = v.CommandReceipt.ValidateFor(p.RequestID)
+	}
+	return v, err
+}
+
 func (c *Client) LatestRoot(ctx context.Context, params localipc.LatestRootParams) (localipc.LatestRootResult, error) {
 	value, _, err := query[localipc.LatestRootResult](ctx, c, localipc.LatestRoot, params)
 	return value, err
@@ -33,9 +41,9 @@ func (c *Client) ListRoots(ctx context.Context, params localipc.ListRootsParams)
 }
 
 func (c *Client) RootHistory(ctx context.Context, params localipc.RootHistoryParams) (localipc.RootHistoryResult, error) {
-	params.Steering = c.Negotiated().SupportsTurnSteering()
-	params.ModelFallbackNotice = c.Negotiated().SupportsModelFallbackNotice()
-	params.ProfileModelCandidates = c.Negotiated().SupportsProfileModelCandidates()
+	params.Steering = c.Negotiated().Supports(localipc.GroupCore)
+	params.ModelFallbackNotice = c.Negotiated().Supports(localipc.GroupCore)
+	params.ProfileModelCandidates = c.Negotiated().Supports(localipc.GroupProfiles)
 	value, _, err := query[localipc.RootHistoryResult](ctx, c, localipc.RootHistory, params)
 	if err == nil && !value.Matches(params) {
 		return localipc.RootHistoryResult{}, localipc.Error{Code: "protocol_error"}
@@ -53,7 +61,7 @@ func (c *Client) TurnRules(ctx context.Context, params localipc.TurnRulesParams)
 
 func (c *Client) GetInteraction(ctx context.Context, params localipc.InteractionParams) (localipc.InteractionResult, error) {
 	value, _, err := query[localipc.InteractionResult](ctx, c, localipc.GetInteraction, params)
-	if err != nil && slices.Contains(c.Negotiated().Capabilities, localipc.MediaRead) {
+	if err != nil && slices.Contains(c.Negotiated().Capabilities, localipc.GroupMedia) {
 		err = profileUseError(err)
 	}
 	return value, err
@@ -69,7 +77,7 @@ func (c *Client) PrepareHandoff(ctx context.Context, params localipc.PrepareHand
 
 func (c *Client) GetTurnHandoff(ctx context.Context, params localipc.RunParams) (localipc.TurnHandoffResult, error) {
 	value, _, err := query[localipc.TurnHandoffResult](ctx, c, localipc.GetTurnHandoff, params)
-	if c.Negotiated().SupportsSharedContext() {
+	if c.Negotiated().Supports(localipc.GroupCore) {
 		err = sharedContextError(err)
 	}
 	return value, err
@@ -144,7 +152,7 @@ func (c *Client) StartTurn(ctx context.Context, params localipc.StartTurnParams)
 	ack := c.Negotiated()
 	if params.Handoff != nil && params.Handoff.Context != nil {
 		err = sharedContextError(err)
-	} else if params.ProfileRef != nil || params.NeedsMediaPrivacy(ack.SupportsVideoInput(), ack.SupportsMediaOutput()) {
+	} else if params.ProfileRef != nil || params.NeedsMediaPrivacy(ack.Supports(localipc.GroupMedia), ack.Supports(localipc.GroupMedia)) {
 		err = profileUseError(err)
 	}
 	return v, next, err
@@ -168,7 +176,7 @@ func (c *Client) GetTurnSteers(ctx context.Context, p localipc.GetTurnSteersPara
 func steeringError(err error) error {
 	if e, ok := err.(localipc.Error); ok {
 		switch e.Code {
-		case "steer_stale", "steer_full", "steer_not_withdrawable", "invalid_input", "request_id_conflict", "idempotency_full":
+		case "session_archived", "steer_stale", "steer_full", "steer_not_withdrawable", "invalid_input", "request_id_conflict", "idempotency_full":
 			return localipc.Error{RequestID: e.RequestID, Code: e.Code}
 		}
 	}
@@ -193,7 +201,7 @@ func (c *Client) CancelTask(ctx context.Context, params localipc.CancelTaskParam
 	// can include the workspace or other private request data.
 	problem, _ := err.(localipc.Error)
 	switch problem.Code {
-	case "not_found", "invalid_workspace", "core_closing", "storage_error",
+	case "session_archived", "not_found", "invalid_workspace", "core_closing", "storage_error",
 		"protocol_error", "unsupported_command", "instance_changed", "run_unresolved",
 		"request_id_conflict", "idempotency_full", "receipt_too_large", "invalid_result":
 	default:
@@ -236,9 +244,10 @@ func write[T any](ctx context.Context, c *Client, method string, params any) (T,
 	before := c.Negotiated()
 	videoUpload := method == localipc.MediaUploadBegin || method == localipc.MediaUploadChunk || method == localipc.MediaUploadCommit
 	shared := method == localipc.UpdateSharedContext || turn.Handoff != nil && turn.Handoff.Context != nil
-	privateWrite := shared || videoUpload || method == localipc.MediaUpload || method == localipc.MediaExport ||
-		starting && (turn.ProfileRef != nil || turn.NeedsMediaPrivacy(before.SupportsVideoInput(), before.SupportsMediaOutput())) ||
+	privateWrite := method == localipc.RewindApply || method == localipc.WorkflowGateAnswer || shared || videoUpload || method == localipc.MediaUpload || method == localipc.MediaExport ||
+		starting && (turn.ProfileRef != nil || turn.NeedsMediaPrivacy(before.Supports(localipc.GroupMedia), before.Supports(localipc.GroupMedia))) ||
 		method == localipc.SteerTurn || method == localipc.WithdrawSteer || method == localipc.CancelTask || method == localipc.RenameRoot || method == localipc.DeleteRoot ||
+		method == localipc.SetRootArchived || method == localipc.SetRootPinned || method == localipc.ResolveRootRun ||
 		method == localipc.ProfileSave || method == localipc.ProfileArchive || method == localipc.ProfileDelete ||
 		method == localipc.WorkflowSave || method == localipc.WorkflowArchive || method == localipc.WorkflowDelete || method == localipc.WorkflowStart ||
 		method == localipc.WorkflowDecide || method == localipc.WorkflowResolveRun ||
@@ -277,30 +286,28 @@ func write[T any](ctx context.Context, c *Client, method string, params any) (T,
 	}
 	// Even plain text can authorize drawing or replay video. Neither
 	// permission may change while recovering a start receipt.
-	workflow, _ := params.(localipc.WorkflowStartParams)
-	if shared && !after.SupportsSharedContext() || (starting || method == localipc.SteerTurn) && before.SupportsSharedContext() != after.SupportsSharedContext() {
+	if shared && !after.Supports(localipc.GroupCore) || (starting || method == localipc.SteerTurn) && before.Supports(localipc.GroupCore) != after.Supports(localipc.GroupCore) {
 		_ = next.Close()
 		return unresolved("shared context capability changed")
 	}
-	if method == localipc.SteerTurn && (!after.SupportsTurnSteering() || before.SupportsVideoInput() != after.SupportsVideoInput() || before.SupportsMediaOutput() != after.SupportsMediaOutput() ||
-		before.SupportsProfileModelCandidates() != after.SupportsProfileModelCandidates() || before.SupportsAntigravity() != after.SupportsAntigravity()) {
+	if method == localipc.SteerTurn && (before.Supports(localipc.GroupMedia) != after.Supports(localipc.GroupMedia) ||
+		before.Supports(localipc.GroupProfiles) != after.Supports(localipc.GroupProfiles) || before.SupportsAntigravity() != after.SupportsAntigravity()) {
 		_ = next.Close()
 		return unresolved("steering capabilities changed")
 	}
-	if (starting || method == localipc.WorkflowStart) && before.SupportsMediaOutput() != after.SupportsMediaOutput() ||
-		(turn.MayUseVideo() || turn.Handoff != nil || workflow.SeedAttachment != nil) && before.SupportsVideoInput() != after.SupportsVideoInput() {
+	if (starting || method == localipc.WorkflowStart) && before.Supports(localipc.GroupMedia) != after.Supports(localipc.GroupMedia) {
 		_ = next.Close()
 		return unresolved("media capabilities changed")
 	}
-	mayUseCandidates := turn.MayUseProfileCandidates() || starting && before.SupportsMediaOutput()
-	profileCandidates := mayUseCandidates && before.SupportsProfileModelCandidates()
+	mayUseCandidates := turn.MayUseProfileCandidates() || starting && before.Supports(localipc.GroupMedia)
+	profileCandidates := mayUseCandidates && before.Supports(localipc.GroupProfiles)
 	if (turn.MayUseAntigravity() || profileCandidates) && before.SupportsAntigravity() != after.SupportsAntigravity() {
 		_ = next.Close()
 		return unresolved("official login capability changed")
 	}
 	decision, deciding := params.(localipc.WorkflowDecideParams)
 	if (mayUseCandidates || method == localipc.WorkflowStart || deciding && decision.Action != "terminate") &&
-		before.SupportsProfileModelCandidates() != after.SupportsProfileModelCandidates() {
+		before.Supports(localipc.GroupProfiles) != after.Supports(localipc.GroupProfiles) {
 		_ = next.Close()
 		return unresolved("profile model capability changed")
 	}

@@ -7,13 +7,6 @@ import (
 	"strings"
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
-	"github.com/yyZe0122/starscode/v2/internal/workflow"
-)
-
-const (
-	WorkflowsView     = "workflows_view"
-	WorkflowView      = "workflow_view"
-	WorkflowSubscribe = "workflow_subscribe"
 )
 
 type workflowsViewHost interface {
@@ -25,123 +18,6 @@ type workflowsViewHost interface {
 // on cancellation and return cursor_expired if the retained prefix runs out.
 type WorkflowStream interface {
 	Next(context.Context) (WorkflowDelta, error)
-}
-
-type WorkflowViewParams struct {
-	Workspace string `json:"workspace"`
-	TreeID    string `json:"tree_id"`
-	HeadSeq   int64  `json:"head_seq,omitempty,string"`
-	AfterKey  string `json:"after_key,omitempty"`
-}
-
-type WorkflowViewResult struct {
-	WorkflowView WorkflowPage `json:"workflow_view"`
-}
-
-type WorkflowPage struct {
-	TreeID       string         `json:"tree_id"`
-	HeadSeq      int64          `json:"head_seq,string"`
-	StateSeq     int64          `json:"state_seq,string"`
-	Items        []WorkflowItem `json:"items"`
-	NextAfterKey string         `json:"next_after_key,omitempty"`
-}
-
-type WorkflowSubscribeParams struct {
-	Workspace     string `json:"workspace"`
-	TreeID        string `json:"tree_id"`
-	AfterStateSeq int64  `json:"after_state_seq,string"`
-}
-
-type WorkflowSubscribeResult struct {
-	WorkflowSubscription WorkflowSubscription `json:"workflow_subscription"`
-}
-
-type WorkflowSubscription struct {
-	SubscriptionID string `json:"subscription_id"`
-	TreeID         string `json:"tree_id"`
-	AfterStateSeq  int64  `json:"after_state_seq,string"`
-}
-
-// A delta replaces whole items at a single committed boundary. StateSeq can
-// skip physical log entries. Only PrevStateSeq links it to a previous view.
-type WorkflowDelta struct {
-	TreeID       string         `json:"tree_id"`
-	PrevStateSeq int64          `json:"prev_state_seq,string"`
-	StateSeq     int64          `json:"state_seq,string"`
-	Changes      []WorkflowItem `json:"changes"`
-}
-
-type WorkflowDeltaFrame struct {
-	SubscriptionID string `json:"subscription_id"`
-	WorkflowDelta
-}
-
-func (WorkflowDeltaFrame) frameKind() string { return "workflow_delta" }
-
-// Keys are graph, state, node/<id>, edge/<id> and pending. A frozen graph
-// already fits one committed row. Each node carries only artifact references,
-// so replacing it also removes old inputs and outputs in the same update.
-type WorkflowItem struct {
-	Key     string                   `json:"key"`
-	Graph   *workflow.ExecutionGraph `json:"graph,omitempty"`
-	State   *WorkflowState           `json:"state,omitempty"`
-	Node    *WorkflowNode            `json:"node,omitempty"`
-	Edge    *WorkflowEdge            `json:"edge,omitempty"`
-	Pending *WorkflowPending         `json:"pending,omitempty"`
-	Deleted bool                     `json:"deleted,omitempty"`
-}
-
-type WorkflowState struct {
-	RunID             string `json:"run_id,omitempty"`
-	InFlight          string `json:"in_flight,omitempty"`
-	TotalAttempts     int    `json:"total_attempts"`
-	RemainingAttempts int    `json:"remaining_attempts"`
-	CanSeed           bool   `json:"can_seed"`
-	CanComplete       bool   `json:"can_complete"`
-	CompleteRequested bool   `json:"complete_requested"`
-	Completed         bool   `json:"completed"`
-	Terminated        bool   `json:"terminated"`
-}
-
-type WorkflowNode struct {
-	NodeID           string            `json:"node_id"`
-	Status           string            `json:"status"`
-	Valid            bool              `json:"valid"`
-	RunID            string            `json:"run_id,omitempty"`
-	TaskID           string            `json:"task_id,omitempty"`
-	AdmissionSeq     int64             `json:"admission_seq,omitempty,string"`
-	AttemptNo        int               `json:"attempt_no"`
-	Retries          int               `json:"retries"`
-	RemainingRetries int               `json:"remaining_retries"`
-	Ready            bool              `json:"ready"`
-	Unmet            bool              `json:"unmet"`
-	CancelRequested  bool              `json:"cancel_requested"`
-	InteractionID    string            `json:"interaction_id,omitempty"`
-	Review           string            `json:"review,omitempty"`
-	ReviewSeq        int64             `json:"review_seq,omitempty,string"`
-	Inputs           []workflow.Input  `json:"inputs,omitempty"`
-	Outputs          []workflow.Output `json:"outputs,omitempty"`
-	OutputAttemptNo  int               `json:"output_attempt_no,omitempty"`
-}
-
-type WorkflowEdge struct {
-	EdgeID           string `json:"edge_id"`
-	Traversed        bool   `json:"traversed"`
-	Reworks          int    `json:"reworks"`
-	RemainingReworks int    `json:"remaining_reworks"`
-	ReviewSeq        int64  `json:"review_seq,omitempty,string"`
-}
-
-type WorkflowPending struct {
-	Kind      string   `json:"kind"`
-	PendingID string   `json:"pending_id"`
-	RunID     string   `json:"run_id"`
-	Reason    string   `json:"reason,omitempty"`
-	NodeID    string   `json:"node_id,omitempty"`
-	EdgeID    string   `json:"edge_id,omitempty"`
-	AttemptNo int      `json:"attempt_no,omitempty"`
-	ReviewSeq int64    `json:"review_seq,omitempty,string"`
-	Actions   []string `json:"actions"`
 }
 
 func workflowViewMethod(method string) bool {

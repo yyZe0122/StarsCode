@@ -11,7 +11,7 @@ import (
 
 func TestHumanInteractionsNegotiationGatesReadsAndWriteReceipts(t *testing.T) {
 	host := &fakeHost{}
-	server := testServer(t, host, HumanInteractions)
+	server := testServer(t, host, GroupCore)
 	scope := InteractionParams{TreeID: testTree, TaskID: testTree, Kind: QuestionKind, ID: "3"}
 	commands := []struct {
 		name string
@@ -62,26 +62,16 @@ func TestHumanInteractionsNegotiationGatesReadsAndWriteReceipts(t *testing.T) {
 		t.Run(fmt.Sprint(minor), func(caseT *testing.T) {
 			peer, _ := startPeer(t, server, nil)
 			wire := &byteCountingConn{Conn: peer}
-			offer := []string{HumanInteractions}
-			if minor >= 4 {
-				offer = nil
-			}
-			client, err := NewClient(wire, Hello{Major: 1, Minor: minor, Capabilities: offer})
-			if err != nil || client.Negotiated().supportsHumanInteractions() {
+			var offer []string
+			client, err := NewClient(wire, Hello{Major: ProtocolMajor, Minor: ProtocolMinor, Capabilities: offer})
+			if err != nil || client.Negotiated().Supports(GroupCore) {
 				caseT.Fatalf("unnegotiated handshake %v, %v", client, err)
 			}
 			p := peerState{minor, wire, client}
 			peers = append(peers, p)
 			checkUnsupported(caseT, p, "")
-			if _, err := client.Subscribe(snapshotID, testTree, 0); err != nil {
-				caseT.Fatal(err)
-			}
-			if got := mustClientRead(caseT, client).(Result).Value.(SubscribeResult); got.Mode != "snapshot" || got.HeadSeq != 3 {
-				caseT.Fatalf("legacy subscription boundary = %+v", got)
-			}
-			if snapshot := mustClientRead(caseT, client).(Snapshot); snapshot.SubscriptionID != snapshotID ||
-				len(snapshot.View.Pending) != 1 || snapshot.View.Pending[0] != view.Pending[0] {
-				caseT.Fatalf("legacy snapshot = %+v", snapshot)
+			if _, err := client.Subscribe(snapshotID, testTree, 0); err == nil {
+				caseT.Fatal("subscription without core")
 			}
 		})
 	}
@@ -89,9 +79,19 @@ func TestHumanInteractionsNegotiationGatesReadsAndWriteReceipts(t *testing.T) {
 		t.Fatalf("unnegotiated access reached host %d times with %d receipts", calls, writes)
 	}
 	peer, _ := startPeer(t, server, nil)
-	client, err := NewClient(peer, Hello{Major: 1, Minor: 4, Capabilities: []string{HumanInteractions}})
-	if err != nil || !client.Negotiated().supportsHumanInteractions() {
+	client, err := NewClient(peer, Hello{Major: ProtocolMajor, Minor: ProtocolMinor, Capabilities: []string{GroupCore}})
+	if err != nil || !client.Negotiated().Supports(GroupCore) {
 		t.Fatalf("negotiated handshake %v, %v", client, err)
+	}
+	if _, err := client.Subscribe(snapshotID, testTree, 0); err != nil {
+		t.Fatal(err)
+	}
+	if got := mustClientRead(t, client).(Result).Value.(SubscribeResult); got.Mode != "snapshot" || got.HeadSeq != 3 {
+		t.Fatalf("subscription boundary = %+v", got)
+	}
+	if snapshot := mustClientRead(t, client).(Snapshot); snapshot.SubscriptionID != snapshotID ||
+		len(snapshot.View.Pending) != 1 || snapshot.View.Pending[0] != view.Pending[0] {
+		t.Fatalf("snapshot = %+v", snapshot)
 	}
 	for _, cmd := range commands {
 		sendClient(t, client, cmd.name, cmd.name, cmd.args)
@@ -106,7 +106,9 @@ func TestHumanInteractionsNegotiationGatesReadsAndWriteReceipts(t *testing.T) {
 		}
 	}
 	calls, writes := host.calls.Load(), countWrites()
-	if calls != 3 || writes != 2 {
+	storedWrite(t, server, methodApproval)
+	storedWrite(t, server, methodQuestion)
+	if calls != 3 || writes != 0 {
 		t.Fatalf("reads were registered as writes: host calls=%d, receipts=%d", calls, writes)
 	}
 	for _, p := range peers {
@@ -121,7 +123,7 @@ func TestHumanInteractionsNegotiationGatesReadsAndWriteReceipts(t *testing.T) {
 	if err := server.Publish(testTree, event, view); err != nil {
 		t.Fatal(err)
 	}
-	for _, p := range peers {
+	for _, p := range []peerState{{client: client}} {
 		if live := mustClientRead(t, p.client).(Event); live.SubscriptionID != snapshotID || live.Event.Seq != view.Seq {
 			t.Fatalf("minor %d lost its live subscription: %+v", p.minor, live)
 		}

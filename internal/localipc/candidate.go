@@ -17,22 +17,6 @@ import (
 
 const CandidateSwitched = "candidate.switched"
 
-// CandidateNotice is the public prefix as committed at one physical sequence.
-// Neither the full declaration nor the private connection binding is sent.
-type CandidateNotice struct {
-	AdmissionSeq int64           `json:"admission_seq,string"`
-	Source       string          `json:"source"`
-	Steps        []CandidateStep `json:"steps"`
-}
-
-type CandidateStep struct {
-	Driver      string `json:"driver"`
-	Model       string `json:"model"`
-	Effort      string `json:"effort"`
-	Reason      string `json:"reason"`
-	DuplicateOf int    `json:"duplicate_of,omitempty"`
-}
-
 var errCandidate = errors.New("localipc: invalid model candidate notice")
 
 func (n *CandidateNotice) UnmarshalJSON(raw []byte) error {

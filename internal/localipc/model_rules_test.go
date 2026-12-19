@@ -23,8 +23,8 @@ func (h *modelRuleHostFixture) ModelRuleSave(ModelRuleSaveParams) (ModelRuleSave
 
 func TestModelRuleRequiresNegotiationAndTypedTarget(t *testing.T) {
 	host := &modelRuleHostFixture{}
-	s := testServer(t, host, ModelRules)
-	for _, hello := range []Hello{{Major: 1, Minor: 6, Capabilities: []string{ModelRules}}, {Major: 1, Minor: 7, Capabilities: []string{ConfigManage}}} {
+	s := testServer(t, host, GroupProfiles)
+	for _, hello := range []Hello{{Major: ProtocolMajor, Minor: ProtocolMinor, Capabilities: []string{GroupCore}}} {
 		peer, _ := startPeer(t, s, nil)
 		client, err := NewClient(peer, hello)
 		if err != nil {
@@ -49,14 +49,14 @@ func TestModelRuleRequiresNegotiationAndTypedTarget(t *testing.T) {
 		{ModelRuleSave, fmt.Sprintf(`{"draft":{"target":{"scope":"global","model":"router/chat"},"expected_revision":%q,"text":""}}`, version)},
 	} {
 		peer, _ := startPeer(t, s, nil)
-		if _, err := NewClient(peer, Hello{Major: 1, Minor: 7, Capabilities: []string{ModelRules}}); err != nil {
+		if _, err := NewClient(peer, Hello{Major: ProtocolMajor, Minor: ProtocolMinor, Capabilities: []string{GroupProfiles}}); err != nil {
 			t.Fatal(err)
 		}
 		sendConfigRaw(t, peer, testInstance, tc.method, tc.raw)
 		mustError(t, readPeer(t, peer), "", "protocol_error")
 	}
 	peer, _ := startPeer(t, s, nil)
-	client, err := NewClient(peer, Hello{Major: 1, Minor: 7, Capabilities: []string{ModelRules}})
+	client, err := NewClient(peer, Hello{Major: ProtocolMajor, Minor: ProtocolMinor, Capabilities: []string{GroupProfiles}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -64,8 +64,8 @@ func TestModelRuleRequiresNegotiationAndTypedTarget(t *testing.T) {
 		t.Fatal("nil draft sent")
 	}
 	sendConfigRaw(t, peer, testInstance, ModelRulePreview, fmt.Sprintf(`{"target":{"scope":"global","model":"router/chat","workspace":"x"},"expected_revision":%q,"text":"","profile_ref":{"profile_id":"review","scope":"global","revision":%q}}`, version, version))
-	mustError(t, readPeer(t, peer), "a", "unsupported_command")
-	if host.calls.Load() != 0 || len(s.writes) != 0 {
-		t.Fatal("invalid call reached the host")
+	mustError(t, readPeer(t, peer), "a", "rules_error")
+	if host.calls.Load() != 1 || len(s.writes) != 0 {
+		t.Fatal("profile rule did not reach preview exactly once")
 	}
 }

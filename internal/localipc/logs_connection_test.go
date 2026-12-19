@@ -33,7 +33,7 @@ func (h *logsTestHost) LogsLive(seq diagnostics.Sequence) (diagnostics.LiveView,
 }
 
 func logsHello() Hello {
-	return Hello{Major: 1, Minor: 7, Capabilities: []string{DiagnosticsLogs}}
+	return Hello{Major: ProtocolMajor, Minor: ProtocolMinor, Capabilities: []string{GroupDiagnostics}}
 }
 
 func logsClient(t *testing.T, peer net.Conn) *Client {
@@ -61,28 +61,26 @@ func mustLogEntry(t *testing.T, c *Client, id string, seq diagnostics.Sequence) 
 }
 
 func TestLogsConnectionGates(t *testing.T) {
-	if s, err := NewServer(testInstance, []string{DiagnosticsLogs}, &fakeHost{}); err == nil || s != nil {
+	if s, err := NewServer(testInstance, ModePersistent, []string{GroupDiagnostics}, struct{ Host }{}, ipcTestStore(t)); err == nil || s != nil {
 		t.Fatal("advertised logs without a host")
 	}
-	tree := []string{"tree"}
-	all := []string{"tree", DiagnosticsLogs}
+	tree := []string{GroupCore}
+	all := []string{GroupCore, GroupDiagnostics}
 	for _, tc := range []struct {
 		name                string
 		minor               uint32
 		server, offer, want []string
 		code                string
 	}{
-		{"old minor", 6, all, all, tree, "unsupported_command"},
-		{"old client", 7, all, tree, tree, "unsupported_command"},
-		{"old server", 7, tree, all, tree, "unsupported_command"},
-		{"mixed", 7, all, all, all, "diagnostics_connection_required"},
+		{"main", ProtocolMinor, all, tree, tree, "unsupported_command"},
+		{"unavailable", ProtocolMinor, tree, tree, tree, "unsupported_command"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := &logsTestHost{}
 			s := testServer(t, h, tc.server...)
 			peer, _ := startPeer(t, s, nil)
 			wire := &byteCountingConn{Conn: peer}
-			c, err := NewClient(wire, Hello{Major: 1, Minor: tc.minor, Capabilities: tc.offer})
+			c, err := NewClient(wire, Hello{Major: ProtocolMajor, Minor: ProtocolMinor, Capabilities: tc.offer})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -105,7 +103,7 @@ func TestLogsConnectionGates(t *testing.T) {
 				t.Fatal("rejected logs request reached the host or write receipts")
 			}
 			sendClient(t, c, "a", methodStatus, RunParams{testTree, "run"})
-			if got := mustClientRead(t, c); got != (Result{"a", StatusResult{"running"}}) {
+			if got := mustClientRead(t, c); got != (Result{"a", StatusResult{State: "running"}}) {
 				t.Fatalf("ordinary commands lost: %#v", got)
 			}
 		})
@@ -127,7 +125,7 @@ func TestLogsDedicatedGatesBeforeParams(t *testing.T) {
 			l := diagnostics.NewMemoryLog()
 			defer l.Close(t.Context())
 			h := &logsTestHost{live: l.ReadLive}
-			s := testServer(t, h, "tree", DiagnosticsLogs)
+			s := testServer(t, h, GroupCore, GroupDiagnostics)
 			peer, _ := startPeer(t, s, nil)
 			c := logsClient(t, peer)
 			sendClient(t, c, "s", LogsSubscribe, LogsSubscribeParams{})
@@ -150,7 +148,7 @@ func TestLogsDedicatedGatesBeforeParams(t *testing.T) {
 
 func TestLogsDedicatedPingRequiresEmptyObject(t *testing.T) {
 	h := &logsTestHost{}
-	s := testServer(t, h, DiagnosticsLogs)
+	s := testServer(t, h, GroupDiagnostics)
 	for _, raw := range []string{"", "null", `[]`, `{"extra":1}`} {
 		peer, done := startPeer(t, s, nil)
 		c := logsClient(t, peer)
@@ -168,10 +166,10 @@ func TestLogsDedicatedPingRequiresEmptyObject(t *testing.T) {
 
 func TestLogsOnlyDedicatedConnectionsDeferAllParams(t *testing.T) {
 	h := &logsTestHost{}
-	s := testServer(t, h, "tree", DiagnosticsLogs)
-	for _, caps := range [][]string{{"tree"}, {"tree", DiagnosticsLogs}} {
+	s := testServer(t, h, GroupCore, GroupDiagnostics)
+	for _, caps := range [][]string{{GroupCore}, {GroupProfiles}} {
 		peer, done := startPeer(t, s, nil)
-		if _, err := NewClient(peer, Hello{Major: 1, Minor: 7, Capabilities: caps}); err != nil {
+		if _, err := NewClient(peer, Hello{Major: ProtocolMajor, Minor: ProtocolMinor, Capabilities: caps}); err != nil {
 			t.Fatal(err)
 		}
 		writePeer(t, peer, framedPayload(logsRequestPayload(otherTree, methodPing, `{"extra":1}`)))
@@ -184,7 +182,7 @@ func TestLogsOnlyDedicatedConnectionsDeferAllParams(t *testing.T) {
 
 func TestLogsDedicatedCommandsAndStrictParams(t *testing.T) {
 	h := &logsTestHost{}
-	s := testServer(t, h, "tree", DiagnosticsLogs)
+	s := testServer(t, h, GroupCore, GroupDiagnostics)
 	for _, method := range []string{LogsQuery, LogsSubscribe, LogsUnsubscribe} {
 		peer, done := startPeer(t, s, nil)
 		wire := &byteCountingConn{Conn: peer}
@@ -236,7 +234,7 @@ func TestLogsQueryPrivacyAndNoReplay(t *testing.T) {
 			return LogsQueryResult{}, errors.New("SECRET")
 		}
 	}}
-	s := testServer(t, h, DiagnosticsLogs)
+	s := testServer(t, h, GroupDiagnostics)
 	peer, _ := startPeer(t, s, nil)
 	c := logsClient(t, peer)
 	for range 2 {
@@ -283,7 +281,7 @@ func TestLogsAtomicBoundaryFilterAndRetries(t *testing.T) {
 			v, err := l.ReadLive(1)
 			return LogsQueryResult{LogsPage{HeadSeq: 1, Entries: []diagnostics.Entry{v.Entry}}}, err
 		}}
-		s := testServer(t, h, DiagnosticsLogs)
+		s := testServer(t, h, GroupDiagnostics)
 		peer, gate, _ := gatePeer(t, s, 2)
 		c := logsClient(t, peer)
 		sendClient(t, c, "s", LogsSubscribe, p)
@@ -347,7 +345,7 @@ func TestLogsSlowConsumerAndControlPriority(t *testing.T) {
 		h := &logsTestHost{live: l.ReadLive, query: func(context.Context, string, LogsQueryParams) (LogsQueryResult, error) {
 			return LogsQueryResult{LogsPage{HeadSeq: 1064, FloorSeq: 40}}, nil
 		}}
-		s := testServer(t, h, DiagnosticsLogs, "tree")
+		s := testServer(t, h, GroupCore, GroupDiagnostics)
 		seedAt(t, s, 0)
 		mainPeer, _ := startPeer(t, s, nil)
 		main := connectClient(t, mainPeer)
@@ -396,7 +394,7 @@ func TestLogsFailureTerminatesOnlySubscription(t *testing.T) {
 			return diagnostics.LiveView{Head: 9, Changed: changed}, nil
 		}
 	}}
-	s := testServer(t, h, DiagnosticsLogs)
+	s := testServer(t, h, GroupDiagnostics)
 	peer, _ := startPeer(t, s, nil)
 	c := logsClient(t, peer)
 	sendClient(t, c, "s", LogsSubscribe, LogsSubscribeParams{})
@@ -422,7 +420,7 @@ func TestLogsDisconnectCancelsPendingRead(t *testing.T) {
 			return LogsQueryResult{}, ctx.Err()
 		},
 	}
-	s := testServer(t, h, DiagnosticsLogs)
+	s := testServer(t, h, GroupDiagnostics)
 	peer, done := startPeer(t, s, nil)
 	c := logsClient(t, peer)
 	sendClient(t, c, "s", LogsSubscribe, LogsSubscribeParams{})
@@ -443,7 +441,7 @@ func TestLogsWriteTimeoutIsolated(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		l := diagnostics.NewMemoryLog()
 		defer l.Close(t.Context())
-		s := testServer(t, &logsTestHost{live: l.ReadLive}, DiagnosticsLogs)
+		s := testServer(t, &logsTestHost{live: l.ReadLive}, GroupDiagnostics)
 		healthy, _ := startPeer(t, s, nil)
 		main := connectClient(t, healthy)
 		peer, done := startPeer(t, s, nil)
@@ -477,38 +475,25 @@ func readInjectedFrame(t *testing.T, peer net.Conn, client *Client, raw []byte) 
 }
 
 func TestLogsClientRejectsCrossConnectionFrames(t *testing.T) {
-	hello := logsHello()
-	hello.Capabilities = append(hello.Capabilities, "tree")
 	push := []Frame{
 		LogEntry{"s", logsTestEntry(t)}, LogGap{"s", LogGapRange{"slow_consumer", 1, 2}},
 		Result{"s", LogsSubscribeResult{LogsSubscription{"s", 1}}}, Result{"q", LogsQueryResult{}},
 	}
 	for _, tc := range []struct {
-		minor  uint32
 		caps   []string
 		frames []Frame
 	}{
-		{7, []string{"tree"}, push},
-		{7, hello.Capabilities, push},
-		{6, []string{DiagnosticsLogs}, push}, // Faulty reply from a low-minor peer.
-		{7, []string{DiagnosticsLogs}, []Frame{
-			Event{"s", eventAt(1)}, Snapshot{"s", viewAt(1)}, Result{"s", StatusResult{"running"}},
+		{[]string{GroupCore}, push},
+		{[]string{GroupDiagnostics}, []Frame{
+			Event{"s", eventAt(1)}, Snapshot{"s", viewAt(1)}, Result{"s", StatusResult{State: "running"}},
 			Error{RequestID: "s", Code: "cursor_ahead", Detail: "SECRET"},
 		}},
 	} {
 		for _, f := range tc.frames {
-			ack := HelloAck{1, tc.minor, tc.caps, testInstance}
-			peer, c, err := handshakeWithTestPeer(t, hello, mustEncode(t, ack))
+			ack := HelloAck{ProtocolMajor, ProtocolMinor, tc.caps, testInstance, ModePersistent}
+			peer, c, err := handshakeWithTestPeer(t, Hello{ProtocolMajor, ProtocolMinor, tc.caps}, mustEncode(t, ack))
 			if err != nil {
 				t.Fatal(err)
-			}
-			if tc.minor == 6 {
-				if slices.Contains(c.Negotiated().Capabilities, DiagnosticsLogs) {
-					t.Fatal("low minor exposed diagnostics_logs")
-				}
-				if err := c.Send("s", LogsSubscribe, LogsSubscribeParams{}); err != (Error{RequestID: "s", Code: "unsupported_command"}) {
-					t.Fatalf("low minor allowed subscription: %v", err)
-				}
 			}
 			if got, err := readInjectedFrame(t, peer, c, mustEncode(t, f)); got != nil || err != (Error{Code: "protocol_error"}) {
 				t.Fatalf("%+v allowed %T: %#v, %v", ack, f, got, err)
@@ -523,7 +508,7 @@ func TestLogsSharedFrameLimits(t *testing.T) {
 		raw := mustEncode(t, f)
 		return framedPayload(append(raw[frameHeaderSize:], bytes.Repeat([]byte(" "), size-len(raw))...))
 	}
-	s := testServer(t, &logsTestHost{}, DiagnosticsLogs)
+	s := testServer(t, &logsTestHost{}, GroupDiagnostics)
 	ping := Request{testInstance, "p", methodPing, Empty{}}
 	for _, tc := range []struct {
 		hello Hello

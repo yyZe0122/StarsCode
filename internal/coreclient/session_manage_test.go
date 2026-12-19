@@ -21,33 +21,33 @@ var deleteTarget = localipc.DeleteRootParams{
 }
 
 func TestSessionManageClientGatesAndReceipts(t *testing.T) {
-	caps := []string{localipc.SessionManage}
+	caps := []string{localipc.GroupCore}
 	for _, tc := range []struct {
 		name  string
 		minor uint32
 		grant []string
 	}{
-		{"old peer echoes capability", 6, caps},
+
 		{"missing capability", 7, nil},
 		{"negotiated", 7, caps},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := testContext(t)
 			conn, peer := pipePair(t, ctx)
-			h := coreclient.Handshake{MinMinor: 6, MaxMinor: 7, OptionalCapabilities: caps}
+			h := coreclient.Handshake{OptionalCapabilities: caps}
 			opened := async(func() (*coreclient.Client, error) { return coreclient.Open(ctx, conn, h, nil) })
-			if hello := readFrame(t, peer).(localipc.Hello); hello.Minor != 7 || !slices.Equal(hello.Capabilities, caps) {
+			if hello := readFrame(t, peer).(localipc.Hello); hello.Minor != localipc.ProtocolMinor || !slices.Equal(hello.Capabilities, caps) {
 				t.Fatalf("unexpected offer: %+v", hello)
 			}
-			sendFrame(t, peer, localipc.HelloAck{Major: 1, Minor: tc.minor, Capabilities: tc.grant, InstanceID: instance})
+			sendFrame(t, peer, localipc.HelloAck{Mode: localipc.ModePersistent, Major: localipc.ProtocolMajor, Minor: localipc.ProtocolMinor, Capabilities: tc.grant, InstanceID: instance})
 			ready := wait(t, ctx, opened)
 			if ready.err != nil {
 				t.Fatal(ready.err)
 			}
 			c := ready.value
 			defer c.Close()
-			if tc.minor < 7 || len(tc.grant) == 0 {
-				if slices.Contains(c.Negotiated().Capabilities, localipc.SessionManage) {
+			if len(tc.grant) == 0 {
+				if slices.Contains(c.Negotiated().Capabilities, localipc.GroupCore) {
 					t.Fatal("accepted session_manage from a weak peer")
 				}
 				if next, err := c.RenameRoot(ctx, localipc.RenameRootParams{}); next != nil || checkCode(t, err, "unsupported_command").Detail != "" {
@@ -136,13 +136,13 @@ func TestSessionManageRecoversOnlyOriginalReceipt(t *testing.T) {
 			t.Run(method+"/"+tc.name, func(t *testing.T) {
 				ctx := testContext(t)
 				host := &sessionReceiptHost{}
-				caps := []string{localipc.SessionManage}
-				server, err := localipc.NewServer(instance, caps, host)
+				caps := []string{localipc.GroupCore}
+				server, err := localipc.NewServer(instance, localipc.ModePersistent, caps, host, ipcTestStore(t))
 				if err != nil {
 					t.Fatal(err)
 				}
 				capture := &capturedWrites{}
-				handshake := coreclient.Handshake{MaxMinor: 7, OptionalCapabilities: caps}
+				handshake := coreclient.Handshake{OptionalCapabilities: caps}
 				c, err := coreclient.Open(ctx, receiptPipe(t, ctx, server, capture, true), handshake, func(ctx context.Context) (net.Conn, error) {
 					if tc.retryID == "" {
 						return nil, errors.New("dial failure " + renameTarget.Workspace + renameTarget.Title)
@@ -150,7 +150,7 @@ func TestSessionManageRecoversOnlyOriginalReceipt(t *testing.T) {
 					retry := server
 					if tc.retryID != instance {
 						var err error
-						retry, err = localipc.NewServer(tc.retryID, caps, host)
+						retry, err = localipc.NewServer(tc.retryID, localipc.ModePersistent, caps, host, ipcTestStore(t))
 						if err != nil {
 							return nil, err
 						}

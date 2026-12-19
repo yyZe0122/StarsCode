@@ -62,7 +62,7 @@ func logsRequestPayload(instance, method, params string) []byte {
 
 func TestLogsStrictParamsAndDeferredGates(t *testing.T) {
 	host := &fakeHost{}
-	s := testServer(t, host)
+	s := testServer(t, host, GroupCore)
 	peer, _ := startPeer(t, s, nil)
 	handshakePeer(t, peer)
 	for method, invalid := range map[string][]string{

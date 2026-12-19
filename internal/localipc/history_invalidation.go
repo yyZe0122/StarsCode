@@ -47,7 +47,7 @@ func (c *serverConn) readTreeReply(ctx context.Context, id, treeID, removedCode 
 		}
 		// Standalone history hosts may have no trees. A server that can
 		// delete must have a binding even on a read-only connection.
-		if err == nil && h.tree == nil && slices.Contains(c.server.capabilities, SessionManage) {
+		if err == nil && h.tree == nil && slices.Contains(c.server.capabilities, GroupCore) {
 			return nil, CommandError(removedCode)
 		}
 		return value, err

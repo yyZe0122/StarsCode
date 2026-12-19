@@ -11,7 +11,7 @@ import (
 func TestBasicHandoffPreviewWriteBoundary(t *testing.T) {
 	for _, change := range []string{"unchanged", "withdraw", "exclude", "delete"} {
 		t.Run(change, func(t *testing.T) {
-			s := testServer(t, &handoffTestHost{}, TurnSelection, TurnHandoff)
+			s := testServer(t, &handoffTestHost{}, GroupCore)
 			seedAt(t, s, 1)
 			gate := &treeDeadlineGate{arm: make(chan struct{}, 1), entered: make(chan struct{}), release: make(chan struct{})}
 			release := sync.OnceFunc(func() { close(gate.release) })
@@ -20,7 +20,7 @@ func TestBasicHandoffPreviewWriteBoundary(t *testing.T) {
 				gate.Conn = conn
 				return gate
 			})
-			c, err := NewClient(peer, Hello{Major: 1, Minor: 7, Capabilities: []string{TurnSelection, TurnHandoff}})
+			c, err := NewClient(peer, Hello{Major: ProtocolMajor, Minor: ProtocolMinor, Capabilities: []string{GroupCore}})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -88,7 +88,7 @@ func TestHandoffPreviewColdGeneration(t *testing.T) {
 			h := &coldPreviewHost{entered: make(chan PrepareHandoffParams, 1), release: make(chan struct{})}
 			release := sync.OnceFunc(func() { close(h.release) })
 			defer release()
-			s := testServer(t, h, append(sharedTestCaps, SessionManage)...)
+			s := testServer(t, h, append(sharedTestCaps, GroupCore)...)
 			c, _ := inspectionClient(t, s, sharedTestCaps...)
 			p := PrepareHandoffParams{Workspace: "work", TreeID: testTree, Driver: "codex", Model: "desk/model"}
 			if mode == "shared" {

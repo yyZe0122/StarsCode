@@ -11,12 +11,12 @@ import (
 func TestWorkflowStreamAppliesWholeDeltaBeforeAdvancing(t *testing.T) {
 	ctx := testContext(t)
 	conn, peer := pipePair(t, ctx)
-	caps := []string{localipc.WorkflowsView}
+	caps := []string{localipc.GroupWorkflows}
 	open := async(func() (*coreclient.Client, error) {
-		return coreclient.Open(ctx, conn, coreclient.Handshake{MaxMinor: 7, Capabilities: caps}, nil)
+		return coreclient.Open(ctx, conn, coreclient.Handshake{Capabilities: caps}, nil)
 	})
 	readFrame(t, peer)
-	sendFrame(t, peer, localipc.HelloAck{Major: 1, Minor: 7, InstanceID: instance, Capabilities: caps})
+	sendFrame(t, peer, localipc.HelloAck{Mode: localipc.ModePersistent, Major: localipc.ProtocolMajor, Minor: localipc.ProtocolMinor, InstanceID: instance, Capabilities: caps})
 	opened := wait(t, ctx, open)
 	if opened.err != nil {
 		t.Fatal(opened.err)

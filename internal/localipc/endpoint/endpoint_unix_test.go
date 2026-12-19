@@ -1091,7 +1091,7 @@ func TestUnixEndpointProtocol(t *testing.T) {
 	ep := unixTestEndpoint(t)
 	ln := listenUnixTest(t, ep)
 	const instanceID = "0123456789abcdef0123456789abcdef"
-	server, err := localipc.NewServer(instanceID, nil, unixPingHost{})
+	server, err := localipc.NewServer(instanceID, localipc.ModePersistent, nil, unixPingHost{}, ipcTestStore(t))
 	mustUnix(t, err)
 	served := make(chan error, 1)
 	go func() {

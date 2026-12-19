@@ -8,57 +8,7 @@ import (
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/workflow"
-	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
-
-type WorkflowsListResult struct {
-	Workflows   []WorkflowSummary `json:"workflows"`
-	Truncated   bool              `json:"truncated"`
-	NextAfterID string            `json:"next_after_id,omitempty"`
-}
-
-type WorkflowSummary struct {
-	WorkflowID  string                    `json:"workflow_id"`
-	DisplayName string                    `json:"display_name"`
-	Scope       driver.Scope              `json:"scope"`
-	Revision    string                    `json:"revision"`
-	State       workflow.State            `json:"state"`
-	Shadows     []driver.Scope            `json:"shadows,omitempty"`
-	ShadowedBy  driver.Scope              `json:"shadowed_by,omitempty"`
-	Diagnostic  *workflow.ValidationError `json:"diagnostic,omitempty"`
-}
-
-type WorkflowGetResult struct {
-	Scope      driver.Scope              `json:"scope"`
-	Revision   string                    `json:"revision"`
-	Workflow   workflow.WorkflowV1       `json:"workflow"`
-	Diagnostic *workflow.ValidationError `json:"diagnostic,omitempty"`
-}
-
-type WorkflowWriteResult struct {
-	WorkflowWrite WorkflowWriteReceipt `json:"workflow_write"`
-}
-
-type WorkflowWriteReceipt struct {
-	Scope      driver.Scope   `json:"scope"`
-	WorkflowID string         `json:"workflow_id"`
-	Revision   string         `json:"revision"`
-	State      workflow.State `json:"state,omitempty"`
-}
-
-type WorkflowPreflightResult struct {
-	Ref   workflow.Ref            `json:"workflow_ref"`
-	Basis string                  `json:"basis"`
-	Nodes []WorkflowNodePreflight `json:"nodes"`
-}
-
-type WorkflowNodePreflight struct {
-	Failure *providerapi.Failure `json:"failure,omitempty"`
-	NodeID  string               `json:"node_id"`
-	Driver  string               `json:"driver,omitempty"`
-	State   string               `json:"state"`
-	Reason  string               `json:"reason"`
-}
 
 var errWorkflowResult = errors.New("localipc: invalid workflow result")
 
@@ -278,7 +228,7 @@ func (want workflowReply) matches(value any) bool {
 		return want.method == WorkflowPreflight && v.Ref == want.ref
 	case WorkflowWriteResult:
 		r := v.WorkflowWrite
-		return workflowCapability(want.method) == WorkflowsManage && r.Scope == want.ref.Scope && r.WorkflowID == want.ref.WorkflowID &&
+		return workflowMethod(want.method) && Methods[want.method].Access == "write" && r.Scope == want.ref.Scope && r.WorkflowID == want.ref.WorkflowID &&
 			r.State == want.state && (want.method == WorkflowArchive || r.Revision == want.ref.Revision)
 	}
 	return false

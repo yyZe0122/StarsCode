@@ -16,7 +16,7 @@ type sharedTestHost struct {
 	readPage func(ReadSharedContextParams) (ReadSharedContextResult, error)
 }
 
-var sharedTestCaps = []string{TurnSelection, TurnHandoff, RootHistory, TaskHistory, SharedContext}
+var sharedTestCaps = []string{GroupCore}
 
 func (h *sharedTestHost) ReadSharedContext(_ context.Context, p ReadSharedContextParams) (ReadSharedContextResult, error) {
 	h.calls.Add(1)
@@ -31,7 +31,8 @@ func (h *sharedTestHost) UpdateSharedContext(context.Context, UpdateSharedContex
 func sharedTestPreview() PrepareHandoffResult {
 	return PrepareHandoffResult{Body: "abc", HandoffMetadata: HandoffMetadata{
 		SHA256: fmt.Sprintf("%x", sha256.Sum256([]byte("abc"))), ConfirmationSHA256: strings.Repeat("a", 64), Bytes: 3,
-		BaseSeq: 5, Source: HandoffBinding{Seq: 1}, Target: HandoffSelection{Driver: "codex", Model: "desk/model"}},
+		BaseSeq: 5, Source: HandoffBinding{Seq: 1, Selection: HandoffSelection{RequestedMode: "agent", Mode: "agent", PermissionTier: "work", PermissionRules: testPermissionRules}},
+		Target: HandoffSelection{Driver: "codex", Model: "desk/model", RequestedMode: "agent", Mode: "agent", PermissionTier: "work", PermissionRules: testPermissionRules}},
 		Plan: &HandoffPlan{Action: "replace", Reason: "resume_point_missing", Sent: []string{}, Skipped: []string{"3:4:1"},
 			Import: &HandoffImportPlan{Refs: []string{"2:2:1"}, Mode: "model", Model: "desk/compact"}}}
 }
@@ -51,6 +52,7 @@ func (h *sharedTestHost) GetTurnHandoff(RunParams) (TurnHandoffResult, error) {
 func TestSharedContextNegotiationAndReceipt(t *testing.T) {
 	h := &sharedTestHost{}
 	s := testServer(t, h, sharedTestCaps...)
+	seedAt(t, s, 5)
 	ctx := &HandoffContext{InputBytes: 1, InputSHA256: fmt.Sprintf("%x", sha256.Sum256([]byte("q")))}
 	p := PrepareHandoffParams{Workspace: "work", TreeID: testTree, Driver: "codex", Model: "desk/model", Context: ctx}
 	q := ReadSharedContextParams{Workspace: p.Workspace, TreeID: testTree, HeadSeq: 5}
@@ -61,8 +63,8 @@ func TestSharedContextNegotiationAndReceipt(t *testing.T) {
 		caps := slices.DeleteFunc(slices.Clone(sharedTestCaps), func(cap string) bool { return cap == missing })
 		peer, _ := startPeer(t, s, nil)
 		wire := &byteCountingConn{Conn: peer}
-		client, err := NewClient(wire, Hello{Major: 1, Minor: 7, Capabilities: caps})
-		if err != nil || client.Negotiated().SupportsSharedContext() || slices.Contains(client.Negotiated().Capabilities, SharedContext) {
+		client, err := NewClient(wire, Hello{Major: ProtocolMajor, Minor: ProtocolMinor, Capabilities: caps})
+		if err != nil || client.Negotiated().Supports(GroupCore) || slices.Contains(client.Negotiated().Capabilities, GroupCore) {
 			t.Fatal("incomplete grant", missing, err)
 		}
 		baseline := wire.written
@@ -79,7 +81,7 @@ func TestSharedContextNegotiationAndReceipt(t *testing.T) {
 		t.Fatal("unnegotiated request dispatched")
 	}
 	peer, _ := startPeer(t, s, nil)
-	c, err := NewClient(peer, Hello{Major: 1, Minor: 7, Capabilities: sharedTestCaps})
+	c, err := NewClient(peer, Hello{Major: ProtocolMajor, Minor: ProtocolMinor, Capabilities: sharedTestCaps})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -104,13 +106,12 @@ func TestSharedContextNegotiationAndReceipt(t *testing.T) {
 		t.Fatal(got)
 	}
 	peer, _ = startPeer(t, s, nil)
-	c, err = NewClient(peer, Hello{Major: 1, Minor: 7, Capabilities: []string{TurnHandoff}})
+	c, err = NewClient(peer, Hello{Major: ProtocolMajor, Capabilities: []string{GroupProfiles}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	sendClient(t, c, "restricted", GetTurnHandoff, RunParams{TreeID: testTree, RunID: testInstance})
-	if got := mustClientRead(t, c).(Result).Value.(TurnHandoffResult); got.Handoff.Reason != "" || got.Handoff.Import != nil {
-		t.Fatal("private reason or import leaked")
+	if err := c.Send("restricted", GetTurnHandoff, RunParams{TreeID: testTree, RunID: testInstance}); err != (Error{RequestID: "restricted", Code: "unsupported_command"}) {
+		t.Fatal(err)
 	}
 }
 
@@ -242,8 +243,8 @@ func TestSharedContextExclusionsAreOnlyRestoreMarkers(t *testing.T) {
 }
 
 func TestSharedContextMismatchedReplies(t *testing.T) {
-	hello := Hello{Major: 1, Minor: 7, Capabilities: sharedTestCaps}
-	ack := HelloAck{Major: 1, Minor: 7, InstanceID: testInstance, Capabilities: sharedTestCaps}
+	hello := Hello{Major: ProtocolMajor, Minor: ProtocolMinor, Capabilities: sharedTestCaps}
+	ack := HelloAck{Mode: ModePersistent, Major: ProtocolMajor, Minor: ProtocolMinor, InstanceID: testInstance, Capabilities: sharedTestCaps}
 	peer, client, err := handshakeWithTestPeer(t, hello, mustEncode(t, ack))
 	if err != nil {
 		t.Fatal(err)
@@ -313,12 +314,12 @@ func TestSharedContextTargetUsesNegotiatedMediaOutput(t *testing.T) {
 		grants <- p.MediaOutput
 		return ReadSharedContextResult{SharedContextPage{HeadSeq: p.HeadSeq, Items: []SharedContextItem{}}}, nil
 	}}
-	caps := append(slices.Clone(sharedTestCaps), MediaOutput)
+	caps := append(slices.Clone(sharedTestCaps), GroupMedia)
 	s := testServer(t, h, caps...)
 	seedAt(t, s, 3)
 	for _, allowed := range [][]string{sharedTestCaps, caps} {
 		c, _ := inspectionClient(t, s, allowed...)
-		output := c.Negotiated().SupportsMediaOutput()
+		output := c.Negotiated().Supports(GroupMedia)
 		sendClient(t, c, "target", ReadSharedContext, ReadSharedContextParams{
 			Workspace: "work", TreeID: testTree, HeadSeq: 3, MediaOutput: !output,
 			Target: &SharedContextTarget{Driver: "codex", Model: "desk/model", Action: "resume", Mode: "agent"},
@@ -340,7 +341,7 @@ func TestSharedContextReadDoesNotCrossWithdrawal(t *testing.T) {
 	s := testServer(t, h, sharedTestCaps...)
 	seedAt(t, s, 3)
 	peer, _ := startPeer(t, s, nil)
-	c, err := NewClient(peer, Hello{Major: 1, Minor: 7, Capabilities: sharedTestCaps})
+	c, err := NewClient(peer, Hello{Major: ProtocolMajor, Minor: ProtocolMinor, Capabilities: sharedTestCaps})
 	if err != nil {
 		t.Fatal(err)
 	}

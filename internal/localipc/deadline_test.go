@@ -12,17 +12,14 @@ func TestTurnDeadlineNegotiatesPerConnectionAndSignsOriginalValue(t *testing.T) 
 		}
 		return StartTurnResult{TreeID: testTree, RunID: "original"}, nil
 	}}
-	server := testServer(t, host, TurnDeadline)
+	server := testServer(t, host, GroupCore)
 	p := StartTurnParams{Workspace: "w", Input: "i", TimeoutMS: new(1234)}
-	for _, minor := range []uint32{0, 1, 2, 3} {
-		t.Run(fmt.Sprint(minor), func(t *testing.T) {
+	for _, caps := range [][]string{nil, {GroupProfiles}} {
+		t.Run(fmt.Sprint(caps), func(t *testing.T) {
 			peer, _ := startPeer(t, server, nil)
-			hello := Hello{Major: 1, Minor: minor}
-			if minor < 3 {
-				hello.Capabilities = []string{TurnDeadline}
-			}
+			hello := Hello{Major: ProtocolMajor, Capabilities: caps}
 			client, err := NewClient(peer, hello)
-			if err != nil || client.Negotiated().supportsTurnDeadline() {
+			if err != nil || client.Negotiated().Supports(GroupCore) {
 				t.Fatalf("unsupported negotiation = %v, %v", client, err)
 			}
 			want := Error{RequestID: "timeout", Code: "unsupported_command"}
@@ -38,8 +35,8 @@ func TestTurnDeadlineNegotiatesPerConnectionAndSignsOriginalValue(t *testing.T) 
 	}
 	for range 2 {
 		peer, _ := startPeer(t, server, nil)
-		client, err := NewClient(peer, Hello{Major: 1, Minor: 3, Capabilities: []string{TurnDeadline}})
-		if err != nil || !client.Negotiated().supportsTurnDeadline() {
+		client, err := NewClient(peer, Hello{Major: ProtocolMajor, Minor: ProtocolMinor, Capabilities: []string{GroupCore}})
+		if err != nil || !client.Negotiated().Supports(GroupCore) {
 			t.Fatalf("failed deadline negotiation: %v, %v", client, err)
 		}
 		sendClient(t, client, "timeout", methodStartTurn, p)
@@ -49,7 +46,7 @@ func TestTurnDeadlineNegotiatesPerConnectionAndSignsOriginalValue(t *testing.T) 
 	}
 	for _, change := range []*int{new(1235), nil} {
 		peer, _ := startPeer(t, server, nil)
-		client, err := NewClient(peer, Hello{Major: 1, Minor: 3, Capabilities: []string{TurnDeadline}})
+		client, err := NewClient(peer, Hello{Major: ProtocolMajor, Minor: ProtocolMinor, Capabilities: []string{GroupCore}})
 		if err != nil {
 			t.Fatal(err)
 		}

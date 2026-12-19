@@ -113,6 +113,9 @@ func (c *Client) WatchWorkflow(ctx context.Context, workspace, treeID string, ap
 			return ctx.Err()
 		}
 		problem, _ := err.(localipc.Error)
+		if err == ErrSlowConsumer {
+			problem.Code = "cursor_expired"
+		}
 		switch problem.Code {
 		case "cursor_expired":
 			if refreshed {
@@ -134,7 +137,7 @@ func (c *Client) WatchWorkflow(ctx context.Context, workspace, treeID string, ap
 				return err
 			}
 		}
-		if reconnected || c.redial == nil || c.ctx.Err() != nil || active.discarded.Err() != nil && err != ErrSlowConsumer {
+		if reconnected || c.redial == nil || c.ctx.Err() != nil || active.discarded.Err() != nil {
 			return err
 		}
 		next, dialErr := active.Reconnect(ctx, c.redial)
@@ -161,7 +164,7 @@ func (c *Client) workflowDisconnected(err error) bool {
 		default:
 		}
 	}
-	return err == ErrSlowConsumer || transportError(err)
+	return transportError(err)
 }
 
 func (c *Client) followWorkflow(ctx context.Context, p localipc.WorkflowSubscribeParams, apply func(localipc.WorkflowDelta) error) error {

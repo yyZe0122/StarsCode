@@ -7,30 +7,20 @@ import (
 	"unicode/utf8"
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
-	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
 type acpInspectHost interface {
 	ACPInspect(context.Context, ACPInspectParams) (ACPInspectResult, error)
 }
 
-// The caller can only select an existing declaration. No launch override
-// or arbitrary protocol parameters are accepted on the inspection channel.
-type ACPInspectParams struct {
-	ProviderID       string `json:"provider_id"`
-	ExpectedRevision string `json:"expected_revision"`
-	Workspace        string `json:"workspace"`
-	TimeoutMS        int    `json:"timeout_ms,omitempty"`
-}
-
 func (p ACPInspectParams) Valid() bool {
 	return driver.ValidMachineID(p.ProviderID) && officialDigest.MatchString(p.ExpectedRevision) &&
 		filepath.IsAbs(p.Workspace) && utf8.ValidString(p.Workspace) && !strings.ContainsRune(p.Workspace, 0) &&
-		p.TimeoutMS >= 0 && p.TimeoutMS <= 10000
+		p.TimeoutMS >= 0 && p.TimeoutMS <= MaxInspectionTimeoutMS
 }
 
 func decodeACPInspectParams(o object) (any, error) {
-	p := ACPInspectParams{TimeoutMS: 5000}
+	p := ACPInspectParams{TimeoutMS: DefaultInspectionTimeoutMS}
 	if o.decode(map[string]any{
 		"provider_id": &p.ProviderID, "expected_revision": &p.ExpectedRevision, "workspace": &p.Workspace,
 	}, map[string]any{"timeout_ms": &p.TimeoutMS}) != nil || p.TimeoutMS == 0 || !p.Valid() {
@@ -39,66 +29,8 @@ func decodeACPInspectParams(o object) (any, error) {
 	return p, nil
 }
 
-type ACPInspectResult struct {
-	ACPInspect ACPInspectReport `json:"acp_inspect"`
-}
-
-type ACPInspectReport struct {
-	Reason           string               `json:"reason,omitempty"`
-	Capabilities     *ACPCapabilities     `json:"capabilities,omitempty"`
-	AuthMethods      []ACPAuthMethod      `json:"auth_methods,omitempty"`
-	Failure          *providerapi.Failure `json:"failure,omitempty"`
-	ProviderID       string               `json:"provider_id"`
-	ExpectedRevision string               `json:"expected_revision"`
-	State            string               `json:"state"`
-	ProtocolVersion  int                  `json:"protocol_version"`
-	AgentName        string               `json:"agent_name,omitempty"`
-	AgentVersion     string               `json:"agent_version,omitempty"`
-	ResumeMethod     string               `json:"resume_method,omitempty"`
-	Options          []ACPSelectOption    `json:"options"`
-}
-
 func (ACPInspectReport) String() string     { return "ACPInspectReport{redacted}" }
 func (r ACPInspectReport) GoString() string { return r.String() }
-
-type ACPSelectOption struct {
-	Type         string           `json:"type"`
-	ID           string           `json:"id"`
-	Name         string           `json:"name"`
-	Category     string           `json:"category,omitempty"`
-	CurrentValue string           `json:"current_value"`
-	Values       []ACPSelectValue `json:"values"`
-}
-
-type ACPSelectValue struct {
-	Value string `json:"value"`
-	Name  string `json:"name"`
-}
-
-type ACPAuthMethod struct {
-	ID   string `json:"id"`
-	Name string `json:"name"`
-	Type string `json:"type"`
-}
-
-type ACPCapabilities struct {
-	Load                  bool `json:"load"`
-	Resume                bool `json:"resume"`
-	List                  bool `json:"list"`
-	Close                 bool `json:"close"`
-	Delete                bool `json:"delete"`
-	Options               bool `json:"options"`
-	Title                 bool `json:"title"`
-	SystemPrompt          bool `json:"system_prompt"`
-	Override              bool `json:"override"`
-	AdditionalDirectories bool `json:"additional_directories"`
-	Image                 bool `json:"image"`
-	Audio                 bool `json:"audio"`
-	EmbeddedContext       bool `json:"embedded_context"`
-	HTTP                  bool `json:"http"`
-	SSE                   bool `json:"sse"`
-	Logout                bool `json:"logout"`
-}
 
 func (c *ACPCapabilities) UnmarshalJSON(raw []byte) error {
 	o, err := parseObject(raw)

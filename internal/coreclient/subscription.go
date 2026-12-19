@@ -15,15 +15,17 @@ type Subscription struct {
 	client      *Client
 	id          string
 	cursor      *localipc.Cursor
+	treeID      string
 	consumeGate chan struct{}
 	applied     atomic.Int64
 
 	// Protected by client.mu.
-	wake        chan struct{}
-	hasBoundary bool
-	boundary    frameAt
-	queue       []frameAt
-	err         error
+	wake          chan struct{}
+	hasBoundary   bool
+	boundary      frameAt
+	queue         []frameAt
+	frames, bytes int
+	err           error
 }
 
 // Subscribe registers a new stream before sending the request. Next or
@@ -40,7 +42,7 @@ func (c *Client) Subscribe(ctx context.Context, params localipc.SubscribeParams)
 	if err != nil {
 		return nil, err
 	}
-	s := &Subscription{client: c, id: id, cursor: cursor, consumeGate: make(chan struct{}, 1)}
+	s := &Subscription{client: c, id: id, cursor: cursor, treeID: params.TreeID, consumeGate: make(chan struct{}, 1)}
 	s.applied.Store(params.AfterSeq)
 	c.mu.Lock()
 	if c.err != nil {
@@ -68,6 +70,8 @@ func (s *Subscription) Next(ctx context.Context, idle <-chan time.Time, apply fu
 
 // ApplyBefore applies one already queued event or snapshot received before r.
 // It returns false when that prefix is exhausted and never waits for frames.
+// A receipt is not a tree sequence fence. Use Next and LastApplied to drain
+// batches that are still waiting for application confirmations at the peer.
 func (s *Subscription) ApplyBefore(ctx context.Context, r Receipt, apply func(localipc.Frame) error) (bool, error) {
 	if r.client == nil {
 		return false, nil
@@ -124,6 +128,12 @@ func (s *Subscription) applyQueued(ctx context.Context, limit *Receipt, apply fu
 			return false, nil, err
 		}
 		entry, streamFrame, wake, err := s.take(limit)
+		if err == ErrSlowConsumer && limit == nil {
+			if err := s.resume(ctx); err != nil {
+				return false, nil, err
+			}
+			continue
+		}
 		if err != nil || entry.frame == nil {
 			return false, wake, err
 		}
@@ -131,19 +141,68 @@ func (s *Subscription) applyQueued(ctx context.Context, limit *Receipt, apply fu
 		err = s.cursor.Apply(entry.frame, apply)
 		if streamFrame || err != nil {
 			c.mu.Lock()
+			seq := s.cursor.LastApplied()
 			if streamFrame {
-				c.buffered--
-				s.applied.Store(s.cursor.LastApplied())
+				s.applied.Store(seq)
 			}
-			if err != nil && s.err == nil {
-				s.err = err
-				s.discardLocked()
-				s.notifyLocked()
+			if s.err == nil && c.discarded.Err() == nil {
+				if err != nil {
+					s.failLocked(err)
+				} else {
+					s.releaseLocked(entry)
+				}
 			}
+			confirm := entry.ack && s.err == nil && c.err == nil
+			id := s.id
 			c.mu.Unlock()
+			if confirm {
+				// A failed send closes the transport. The read loop preserves
+				// frames already received before that transport failure.
+				_ = c.wire.SubscribeApplied(id, seq)
+			}
 			return err == nil, nil, err
 		}
 	}
+}
+
+// The replay cache is smaller than either stream limit. Request from zero
+// for a snapshot, retaining the successful prefix as the cursor floor.
+// A receipt fence never crosses into another physical subscription.
+func (s *Subscription) resume(ctx context.Context) error {
+	c := s.client
+	id := newID()
+	after := s.LastApplied()
+	cursor, err := localipc.NewCursor(id, s.treeID, after)
+	if err != nil {
+		return err
+	}
+	// A racing Unsubscribe must either prevent this generation or write
+	// its cancellation after the new subscribe request.
+	if err := c.acquireSend(ctx); err != nil {
+		return err
+	}
+	defer func() { <-c.sendGate }()
+	c.mu.Lock()
+	if c.err != nil {
+		c.mu.Unlock()
+		return c.err
+	}
+	old := s.id
+	if c.subscriptions[old] != s {
+		c.mu.Unlock()
+		return s.err
+	}
+	delete(c.subscriptions, old)
+	s.id, s.cursor, s.hasBoundary, s.err = id, cursor, false, nil
+	c.subscriptions[id] = s
+	c.mu.Unlock()
+	if err = c.wire.Send(newID(), "unsubscribe", localipc.UnsubscribeParams{SubscriptionID: old}); err == nil {
+		err = c.wire.Send(id, "subscribe", localipc.SubscribeParams{TreeID: s.treeID})
+	}
+	if err != nil {
+		s.retire(err)
+	}
+	return err
 }
 
 func (s *Subscription) take(limit *Receipt) (frameAt, bool, <-chan struct{}, error) {
@@ -163,6 +222,18 @@ func (s *Subscription) take(limit *Receipt) (frameAt, bool, <-chan struct{}, err
 	}
 	if len(s.queue) != 0 && (limit == nil || s.queue[0].position <= limit.position) {
 		entry := s.queue[0]
+		if batch, ok := entry.frame.(localipc.EventsBatch); ok {
+			entry.frame = localipc.Event{SubscriptionID: batch.SubscriptionID, Event: batch.Events[0]}
+			if len(batch.Events) > 1 {
+				// Keep the whole charge and receipt position until the last
+				// callback. A CLI consumer may stop at a terminal event.
+				batch.Events[0] = localipc.TreeEvent{}
+				batch.Events = batch.Events[1:]
+				s.queue[0].frame = batch
+				entry.ack, entry.frames, entry.bytes = false, 0, 0
+				return entry, true, nil, nil
+			}
+		}
 		s.queue[0] = frameAt{}
 		s.queue = s.queue[1:]
 		if len(s.queue) == 0 {
@@ -204,7 +275,7 @@ func (s *Subscription) retire(err error) bool {
 		return false
 	}
 	delete(c.subscriptions, s.id)
-	if s.err == nil {
+	if s.err == nil || s.err == ErrSlowConsumer {
 		s.err = err
 	}
 	s.discardLocked()
@@ -213,9 +284,23 @@ func (s *Subscription) retire(err error) bool {
 }
 
 func (s *Subscription) discardLocked() {
-	s.client.buffered -= len(s.queue)
+	s.frames, s.bytes = 0, 0
 	s.queue = nil
 	s.boundary = frameAt{}
+}
+
+func (s *Subscription) releaseLocked(entry frameAt) {
+	s.frames -= entry.frames
+	s.bytes -= entry.bytes
+}
+
+func (s *Subscription) failLocked(err error) {
+	if s.err != nil {
+		return
+	}
+	s.err = err
+	s.discardLocked()
+	s.notifyLocked()
 }
 
 func (s *Subscription) notifyLocked() {

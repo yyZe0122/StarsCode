@@ -6,15 +6,11 @@ import (
 	"slices"
 
 	"github.com/yyZe0122/starscode/v2/internal/driver"
-	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
 const (
-	OfficialAccountRead      = "official_account_read"
-	OfficialCLIUpdatePreview = "official_cli_update_preview"
-	OfficialCLIUpdateApply   = "official_cli_update_apply"
-	UpdateTimeoutMS          = 150000
-	MaxUpdateInstances       = 256
+	UpdateTimeoutMS    = 150000
+	MaxUpdateInstances = 256
 )
 
 type officialManagementHost interface {
@@ -27,32 +23,12 @@ func managementInspection(method string) bool {
 	return method == OfficialQuotaRead || method == OfficialAccountRead || method == OfficialCLIUpdatePreview || method == OfficialCLIUpdateApply
 }
 
-type OfficialAccountReadParams struct {
-	ProviderID       string `json:"provider_id"`
-	ExpectedRevision string `json:"expected_revision"`
-	TimeoutMS        int    `json:"timeout_ms,omitempty"`
-}
-
-// An omitted provider selects every enabled official declaration.
-type OfficialCLIUpdatePreviewParams struct {
-	ProviderID       string `json:"provider_id,omitempty"`
-	ExpectedRevision string `json:"expected_revision"`
-	TimeoutMS        int    `json:"timeout_ms,omitempty"`
-}
-
-// Only the Core's one-use plan can select an installation or a target.
-type OfficialCLIUpdateApplyParams struct {
-	PlanID           string `json:"plan_id"`
-	ExpectedRevision string `json:"expected_revision"`
-	TimeoutMS        int    `json:"timeout_ms,omitempty"`
-}
-
 func decodeManagementParams(o object, method string) (any, error) {
 	var id, revision, plan string
 	if o.take("expected_revision", &revision) != nil || !officialDigest.MatchString(revision) {
 		return nil, errInspectionParams
 	}
-	timeout, limit := 10000, 10000
+	timeout, limit := DefaultInspectionTimeoutMS, MaxInspectionTimeoutMS
 	if method == OfficialCLIUpdateApply {
 		if o.take("plan_id", &plan) != nil || !officialDigest.MatchString(plan) {
 			return nil, errInspectionParams
@@ -80,20 +56,6 @@ func decodeManagementParams(o object, method string) (any, error) {
 	default:
 		return OfficialCLIUpdateApplyParams{plan, revision, timeout}, nil
 	}
-}
-
-type OfficialAccountReadResult struct {
-	OfficialAccountRead OfficialAccountReport `json:"official_account_read"`
-}
-
-type OfficialAccountReport struct {
-	InspectionSource
-	Product     string               `json:"product"`
-	State       string               `json:"state"`
-	AuthType    string               `json:"auth_type"`
-	Plan        string               `json:"plan"`
-	MaskedEmail string               `json:"masked_email,omitempty"`
-	Failure     *providerapi.Failure `json:"failure,omitempty"`
 }
 
 func (OfficialAccountReport) String() string     { return "OfficialAccountReport{redacted}" }
@@ -125,37 +87,6 @@ func (r OfficialAccountReport) Valid() bool {
 
 func managementProduct(product string) bool {
 	return slices.Contains([]string{"codex", "claude", "antigravity", "kimi-code", "acp"}, product)
-}
-
-type OfficialCLIUpdatePreviewResult struct {
-	OfficialCLIUpdatePreview OfficialCLIUpdateReport `json:"official_cli_update_preview"`
-}
-type OfficialCLIUpdateApplyResult struct {
-	OfficialCLIUpdateApply OfficialCLIUpdateReport `json:"official_cli_update_apply"`
-}
-
-type OfficialCLIUpdateReport struct {
-	PlanID        string          `json:"plan_id"`
-	ProviderID    string          `json:"provider_id,omitempty"`
-	SavedRevision string          `json:"saved_revision"`
-	Platform      string          `json:"platform"`
-	CheckedAt     string          `json:"checked_at"`
-	Items         []CLIUpdateItem `json:"items"`
-}
-type CLIUpdateItem struct {
-	InstallationKey string               `json:"installation_key"`
-	ProviderIDs     []string             `json:"provider_ids"`
-	Product         string               `json:"product"`
-	Source          string               `json:"source"`
-	Version         string               `json:"version"`
-	SHA256          string               `json:"sha256"`
-	TargetVersion   string               `json:"target_version"`
-	State           string               `json:"state"`
-	Reason          string               `json:"reason"`
-	Guidance        string               `json:"guidance"`
-	AfterVersion    string               `json:"after_version,omitempty"`
-	AfterSHA256     string               `json:"after_sha256,omitempty"`
-	Failure         *providerapi.Failure `json:"failure,omitempty"`
 }
 
 func (p *CLIUpdateItem) UnmarshalJSON(raw []byte) error {

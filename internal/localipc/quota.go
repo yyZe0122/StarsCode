@@ -9,45 +9,14 @@ import (
 	"github.com/yyZe0122/starscode/v2/internal/driver"
 )
 
-const OfficialQuotaRead = "official_quota_read"
-
 type officialQuotaHost interface {
 	OfficialQuotaRead(context.Context, OfficialQuotaReadParams) (OfficialQuotaReadResult, error)
-}
-type OfficialQuotaReadParams struct {
-	ProviderID       string `json:"provider_id"`
-	ExpectedRevision string `json:"expected_revision"`
-	Refresh          bool   `json:"refresh"`
-	TimeoutMS        int    `json:"timeout_ms,omitempty"`
-}
-type OfficialQuotaReadResult struct {
-	OfficialQuotaRead OfficialQuotaReport `json:"official_quota_read"`
 }
 
 func (p OfficialQuotaReadParams) matches(value any) bool {
 	result, ok := value.(OfficialQuotaReadResult)
 	r := result.OfficialQuotaRead
 	return ok && r.ProviderID == p.ProviderID && r.SavedRevision == p.ExpectedRevision && r.Valid()
-}
-
-type OfficialQuotaReport struct {
-	InspectionSource
-	Product string       `json:"product"`
-	State   string       `json:"state"`
-	Groups  []QuotaGroup `json:"groups"`
-}
-type QuotaGroup struct {
-	GroupName string        `json:"group_name"`
-	Buckets   []QuotaBucket `json:"buckets"`
-}
-type QuotaBucket struct {
-	BucketID           string   `json:"bucket_id"`
-	Label              string   `json:"label"`
-	Window             string   `json:"window"`
-	RemainingPercent   *float64 `json:"remaining_percent"`
-	WindowDurationMins int64    `json:"window_duration_mins,omitempty"`
-	ResetTime          *string  `json:"reset_time,omitempty"`
-	ResetsAt           *string  `json:"resets_at,omitempty"`
 }
 
 var quotaKey = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`)

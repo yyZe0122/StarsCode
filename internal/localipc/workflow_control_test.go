@@ -19,13 +19,13 @@ func (h *workflowControlTestHost) WorkflowResolveRun(WorkflowResolveRunParams) e
 }
 
 func TestWorkflowControlGatesAndReceipts(t *testing.T) {
-	if _, err := NewServer(testInstance, []string{WorkflowsControl}, &workflowStartTestHost{}); err == nil {
+	if _, err := NewServer(testInstance, ModePersistent, []string{GroupWorkflows}, struct{ Host }{}, ipcTestStore(t)); err == nil {
 		t.Fatal("accepted a start-only host")
 	}
 	h := &workflowControlTestHost{}
-	s := testServer(t, h, WorkflowsControl, WorkflowsRun, WorkflowsManage, DiagnosticsLogs, TurnRules)
+	s := testServer(t, h, GroupCore, GroupDiagnostics, GroupWorkflows)
 	for _, hello := range []Hello{
-		{1, 6, []string{WorkflowsControl}}, {1, 7, []string{WorkflowsRun, WorkflowsManage}}, {1, 7, []string{DiagnosticsLogs}},
+		{ProtocolMajor, ProtocolMinor, []string{GroupCore}}, {ProtocolMajor, ProtocolMinor, []string{GroupDiagnostics}},
 	} {
 		peer, _ := startPeer(t, s, nil)
 		c, err := NewClient(peer, hello)
@@ -42,7 +42,7 @@ func TestWorkflowControlGatesAndReceipts(t *testing.T) {
 			mustError(t, readPeer(t, peer), "a", "unsupported_command")
 		}
 	}
-	_, peer := inspectionClient(t, s, WorkflowsControl)
+	_, peer := inspectionClient(t, s, GroupWorkflows)
 	sendConfigRaw(t, peer, testInstance, WorkflowDecide, "null")
 	mustError(t, readPeer(t, peer), "", "protocol_error")
 	if len(s.writes) != 0 || h.calls.Load() != 0 {
@@ -52,15 +52,15 @@ func TestWorkflowControlGatesAndReceipts(t *testing.T) {
 		Action: "amend", Args: WorkflowDecisionArgs{NodeID: "star", Input: "private text"}}
 	want := hostError("same", "workflow_decision_conflict")
 	for range 2 {
-		c, peer := inspectionClient(t, s, WorkflowsControl, TurnRules)
+		c, peer := inspectionClient(t, s, GroupCore, GroupWorkflows)
 		sendClient(t, c, "same", WorkflowDecide, p)
 		mustHostError(t, readPeer(t, peer), want.RequestID, want.Code)
 	}
-	c, _ := inspectionClient(t, s, WorkflowsControl)
+	c, _ := inspectionClient(t, s, GroupWorkflows)
 	p.Args.Input += "x"
 	sendClient(t, c, "same", WorkflowDecide, p)
 	mustError(t, mustClientRead(t, c), "same", "request_id_conflict")
-	r := s.writes["same"]
+	r := storedWrite(t, s, "same")
 	if h.calls.Load() != 1 || len(r.bytes) > maxReceiptBytes || !bytes.Equal(r.bytes, mustEncode(t, want)) || r.detailedBytes != nil {
 		t.Fatal("repeated decision or unsafe retained receipt")
 	}

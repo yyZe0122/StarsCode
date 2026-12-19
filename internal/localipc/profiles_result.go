@@ -10,44 +10,6 @@ import (
 	"github.com/yyZe0122/starscode/v2/internal/driver"
 )
 
-type ProfilesListResult struct {
-	Profiles    []ProfileSummary `json:"profiles"`
-	Truncated   bool             `json:"truncated"`
-	NextAfterID string           `json:"next_after_id,omitempty"`
-}
-
-// The effective row lists the active lower scopes it shadows, low to high.
-// A hidden physical row names the winner instead. Archived rows participate
-// in neither relation and are only returned by physical-scope queries.
-type ProfileSummary struct {
-	ProfileID      string             `json:"profile_id"`
-	DisplayName    string             `json:"display_name"`
-	Kind           agentprofile.Kind  `json:"kind,omitempty"`
-	Scope          driver.Scope       `json:"scope"`
-	Revision       string             `json:"revision"`
-	State          agentprofile.State `json:"state"`
-	Shadows        []driver.Scope     `json:"shadows,omitempty"`
-	ShadowedBy     driver.Scope       `json:"shadowed_by,omitempty"`
-	WorkflowPreset string             `json:"workflow_preset,omitempty"`
-}
-
-type ProfileGetResult struct {
-	Scope    driver.Scope           `json:"scope"`
-	Revision string                 `json:"revision"`
-	Profile  agentprofile.ProfileV1 `json:"profile"`
-}
-
-type ProfileWriteResult struct {
-	ProfileWrite ProfileWriteReceipt `json:"profile_write"`
-}
-
-type ProfileWriteReceipt struct {
-	Scope     driver.Scope       `json:"scope"`
-	ProfileID string             `json:"profile_id"`
-	Revision  string             `json:"revision"`
-	State     agentprofile.State `json:"state,omitempty"`
-}
-
 var errProfileResult = errors.New("localipc: invalid profile result")
 
 func (v ProfilesListResult) MarshalJSON() ([]byte, error) {
@@ -236,7 +198,7 @@ func (want profileReply) matches(value any) bool {
 			(want.scope == v.Scope || want.scope == "" && v.Profile.State == agentprofile.Active)
 	case ProfileWriteResult:
 		r := v.ProfileWrite
-		return profileCapability(want.method) == AgentProfilesManage && r.Scope == want.scope && r.ProfileID == want.profileID &&
+		return profileMethod(want.method) && Methods[want.method].Access == "write" && r.Scope == want.scope && r.ProfileID == want.profileID &&
 			r.State == want.state && (want.method == ProfileArchive || r.Revision == want.revision)
 	}
 	return false

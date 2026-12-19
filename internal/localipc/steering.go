@@ -8,62 +8,9 @@ import (
 )
 
 const (
-	TurnSteering  = "turn_steering"
-	SteerTurn     = "steer_turn"
-	WithdrawSteer = "withdraw_steer"
-	GetTurnSteers = "get_turn_steers"
-	SteerApplied  = "steer.applied"
-	MaxSteers     = 16
+	SteerApplied = "steer.applied"
+	MaxSteers    = 16
 )
-
-type SteerTurnParams struct {
-	Workspace  string `json:"workspace"`
-	TreeID     string `json:"tree_id"`
-	RunID      string `json:"run_id"`
-	StartSeq   int64  `json:"start_seq,string"`
-	BindingSeq int64  `json:"binding_seq,string"`
-	Input      string `json:"input"`
-
-	// Granted by this connection for a possible follow-up, never decoded from the request.
-	Grants StartTurnParams `json:"-"`
-}
-
-type SteerTurnResult struct {
-	SteerID   string `json:"steer_id"`
-	QueuedSeq int64  `json:"queued_seq,string"`
-}
-
-type WithdrawSteerParams struct {
-	Workspace string `json:"workspace"`
-	TreeID    string `json:"tree_id"`
-	RunID     string `json:"run_id"`
-	SteerID   string `json:"steer_id"`
-}
-
-type GetTurnSteersParams struct {
-	Workspace string `json:"workspace"`
-	TreeID    string `json:"tree_id"`
-	RunID     string `json:"run_id,omitempty"`
-	SteerID   string `json:"steer_id,omitempty"`
-}
-
-type TurnSteersResult struct {
-	HeadSeq    int64       `json:"head_seq,string"`
-	RunID      string      `json:"run_id"`
-	StartSeq   int64       `json:"start_seq,string"`
-	BindingSeq int64       `json:"binding_seq,string"`
-	Mode       string      `json:"mode"`
-	Items      []SteerItem `json:"items"`
-}
-
-type SteerItem struct {
-	SteerID     string        `json:"steer_id"`
-	QueuedSeq   int64         `json:"queued_seq,string"`
-	UpdatedSeq  int64         `json:"updated_seq,string"`
-	State       string        `json:"state"`
-	TargetRunID string        `json:"target_run_id,omitempty"`
-	Input       *HistoryInput `json:"input,omitempty"`
-}
 
 type steeringHost interface {
 	SteerTurn(string, SteerTurnParams) (SteerTurnResult, error)
@@ -75,11 +22,7 @@ func ValidSteerID(id string) bool { return validRequestID(id) }
 
 func steeringMethod(m string) bool { return m == SteerTurn || m == WithdrawSteer || m == GetTurnSteers }
 
-func allowsSteering(caps []string) bool {
-	return slices.Contains(caps, TurnSteering) && slices.Contains(caps, RootHistory) && slices.Contains(caps, TaskHistory)
-}
-
-func (h HelloAck) SupportsTurnSteering() bool { return h.Minor >= 7 && allowsSteering(h.Capabilities) }
+func allowsSteering(caps []string) bool { return slices.Contains(caps, GroupCore) }
 
 var errSteering = errors.New("localipc: invalid turn steering message")
 
@@ -190,7 +133,7 @@ func steeringError(err error) error {
 	var code CommandError
 	errors.As(err, &code)
 	switch code {
-	case "steer_stale", "steer_full", "steer_not_withdrawable", "request_id_conflict", "invalid_input":
+	case "session_archived", "steer_stale", "steer_full", "steer_not_withdrawable", "request_id_conflict", "invalid_input":
 		return code
 	}
 	return historyCode(code)
@@ -217,15 +160,10 @@ func (c *serverConn) dispatchSteering(ctx context.Context, req Request) error {
 		return nil
 	case SteerTurnParams:
 		p.Grants = StartTurnParams{VideoInput: c.videoInput, MediaOutput: c.mediaOutput, AllowRecall: c.allowRecall, NoProfileCandidates: !c.profileCandidates,
-			NoAntigravity: !c.selection || !slices.Contains(c.capabilities, OfficialLocalAuth)}
+			NoAntigravity: c.server.mode == ModeEphemeral}
 		params = p
 	}
 	req.Params = params
-	r, code := c.server.registerWrite(req)
-	if code != "" {
-		c.reply(errorReply(req.RequestID, code))
-	} else {
-		c.waitReply(r)
-	}
+	c.writeCommand(req)
 	return nil
 }

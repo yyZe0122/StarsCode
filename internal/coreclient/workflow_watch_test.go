@@ -44,14 +44,14 @@ func watchHello(t *testing.T, peer net.Conn, generation string) {
 	if _, ok := readFrame(t, peer).(localipc.Hello); !ok {
 		t.Fatal("missing hello")
 	}
-	sendFrame(t, peer, localipc.HelloAck{Major: 1, Minor: 7, InstanceID: generation, Capabilities: []string{localipc.WorkflowsView}})
+	sendFrame(t, peer, localipc.HelloAck{Mode: localipc.ModePersistent, Major: localipc.ProtocolMajor, Minor: localipc.ProtocolMinor, InstanceID: generation, Capabilities: []string{localipc.GroupCore, localipc.GroupWorkflows}})
 }
 
 func watchClient(t *testing.T, ctx context.Context, redial coreclient.Redial) (*coreclient.Client, net.Conn) {
 	t.Helper()
 	conn, peer := pipePair(t, ctx)
 	open := async(func() (*coreclient.Client, error) {
-		return coreclient.Open(ctx, conn, coreclient.Handshake{MaxMinor: 7, Capabilities: []string{localipc.WorkflowsView}}, redial)
+		return coreclient.Open(ctx, conn, coreclient.Handshake{Capabilities: []string{localipc.GroupCore, localipc.GroupWorkflows}}, redial)
 	})
 	watchHello(t, peer, instance)
 	c := wait(t, ctx, open)

@@ -116,13 +116,13 @@ func checkCode(t *testing.T, err error, code string) localipc.Error {
 func openPeer(t *testing.T, ctx context.Context) (*coreclient.Client, net.Conn) {
 	t.Helper()
 	conn, peer := pipePair(t, ctx)
-	caps := []string{localipc.HumanInteractions, "tree", localipc.TurnHandoff, localipc.TurnRules, localipc.TurnSelection}
-	h := coreclient.Handshake{MaxMinor: 6, MinMinor: 5, Capabilities: caps}
+	caps := []string{localipc.GroupCore}
+	h := coreclient.Handshake{Capabilities: caps}
 	done := async(func() (*coreclient.Client, error) { return coreclient.Open(ctx, conn, h, nil) })
-	if hello := readFrame(t, peer); !reflect.DeepEqual(hello, localipc.Hello{Major: 1, Minor: 6, Capabilities: caps}) {
+	if hello := readFrame(t, peer); !reflect.DeepEqual(hello, localipc.Hello{Major: localipc.ProtocolMajor, Minor: localipc.ProtocolMinor, Capabilities: caps}) {
 		t.Fatalf("hello = %+v", hello)
 	}
-	sendFrame(t, peer, localipc.HelloAck{Major: 1, Minor: 5, Capabilities: caps, InstanceID: instance})
+	sendFrame(t, peer, localipc.HelloAck{Mode: localipc.ModePersistent, Major: localipc.ProtocolMajor, Minor: localipc.ProtocolMinor, Capabilities: caps, InstanceID: instance})
 	result := wait(t, ctx, done)
 	if result.err != nil {
 		t.Fatal(result.err)
@@ -131,34 +131,34 @@ func openPeer(t *testing.T, ctx context.Context) (*coreclient.Client, net.Conn) 
 	return result.value, peer
 }
 
-func TestHandshakeUsesCallerRangeAndPreservesVersionMismatch(t *testing.T) {
+func TestHandshakeUsesIPC20AndPreservesVersionMismatch(t *testing.T) {
 	for _, test := range []struct {
 		name string
 		ack  localipc.Frame
 		code string
 	}{
-		{name: "caller minimum", ack: localipc.HelloAck{Major: 1, Minor: 2, Capabilities: []string{"tree"}, InstanceID: instance}},
-		{name: "incompatible ack", ack: localipc.HelloAck{Major: 2, Minor: 4, Capabilities: []string{"tree"}, InstanceID: instance}, code: "version_mismatch"},
-		{name: "explicit rejection", ack: localipc.Error{Code: "version_mismatch", SupportedMajor: new(uint32(2))}, code: "version_mismatch"},
+		{name: "caller minimum", ack: localipc.HelloAck{Mode: localipc.ModePersistent, Major: localipc.ProtocolMajor, Minor: localipc.ProtocolMinor, Capabilities: []string{localipc.GroupCore}, InstanceID: instance}},
+		{name: "incompatible ack", ack: localipc.HelloAck{Mode: localipc.ModePersistent, Major: 1, Minor: localipc.ProtocolMinor, Capabilities: []string{localipc.GroupCore}, InstanceID: instance}, code: "version_mismatch"},
+		{name: "explicit rejection", ack: localipc.Error{Code: "version_mismatch", SupportedMajor: new(uint32(1))}, code: "version_mismatch"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			ctx := testContext(t)
 			conn, peer := pipePair(t, ctx)
-			h := coreclient.Handshake{MaxMinor: 4, MinMinor: 2, Capabilities: []string{"tree"}}
+			h := coreclient.Handshake{Capabilities: []string{localipc.GroupCore}}
 			done := async(func() (*coreclient.Client, error) { return coreclient.Open(ctx, conn, h, nil) })
-			if got := readFrame(t, peer); !reflect.DeepEqual(got, localipc.Hello{Major: 1, Minor: 4, Capabilities: []string{"tree"}}) {
+			if got := readFrame(t, peer); !reflect.DeepEqual(got, localipc.Hello{Major: localipc.ProtocolMajor, Minor: localipc.ProtocolMinor, Capabilities: []string{localipc.GroupCore}}) {
 				t.Fatalf("hello = %+v", got)
 			}
 			sendFrame(t, peer, test.ack)
 			result := wait(t, ctx, done)
 			if test.code == "" {
-				if result.err != nil || result.value.Negotiated().Minor != 2 {
+				if result.err != nil || result.value.Negotiated().Minor != localipc.ProtocolMinor {
 					t.Fatalf("client = %v, error = %v", result.value, result.err)
 				}
 				_ = result.value.Close()
 			} else {
 				problem := checkCode(t, result.err, test.code)
-				if problem.SupportedMajor == nil || *problem.SupportedMajor != 2 || result.value != nil {
+				if problem.SupportedMajor == nil || *problem.SupportedMajor != 1 || result.value != nil {
 					t.Fatalf("version mismatch = %+v, client = %v", problem, result.value)
 				}
 			}
@@ -245,6 +245,9 @@ func TestConcurrentRepliesAndSubscriptionsPreserveWireOrder(t *testing.T) {
 		InteractionParams: params, RunID: runID, Lineage: []localipc.LineageEntry{{TaskID: treeB, AdmissionSeq: 1}},
 		Effects: new(uint8(1)), Summary: "fixture approval",
 	}}})
+	if ack := readFrame(t, peer); ack != (localipc.SubscribeApplied{SubscriptionID: bID, Seq: 8}) {
+		t.Fatalf("snapshot acknowledgement = %#v", ack)
+	}
 	if got := wait(t, ctx, detailDone); got.err != nil || !got.value || b.LastApplied() != 8 {
 		t.Fatalf("applying snapshot = %+v, cursor = %d", got, b.LastApplied())
 	}

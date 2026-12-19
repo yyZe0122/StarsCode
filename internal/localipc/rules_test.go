@@ -29,10 +29,10 @@ func (h *rulesTestHost) TurnRules(p TurnRulesParams) (TurnRulesResult, error) {
 
 func TestTurnRulesNegotiatesPerConnection(t *testing.T) {
 	host := &rulesTestHost{}
-	server := testServer(t, host, TurnRules, TurnSelection)
+	server := testServer(t, host, GroupCore)
 	negotiatedPeer, _ := startPeer(t, server, nil)
-	negotiated, err := NewClient(negotiatedPeer, Hello{Major: 1, Minor: 2, Capabilities: []string{TurnRules}})
-	if err != nil || !negotiated.Negotiated().supportsTurnRules() {
+	negotiated, err := NewClient(negotiatedPeer, Hello{Major: ProtocolMajor, Minor: ProtocolMinor, Capabilities: []string{GroupCore}})
+	if err != nil || !negotiated.Negotiated().Supports(GroupCore) {
 		t.Fatalf("negotiated client = %v, %v", negotiated, err)
 	}
 	p := TurnRulesParams{TreeID: testTree, RunID: testInstance}
@@ -41,15 +41,13 @@ func TestTurnRulesNegotiatesPerConnection(t *testing.T) {
 		server *Server
 		hello  Hello
 	}{
-		{"1.0", server, Hello{Major: 1, Minor: 0, Capabilities: []string{TurnRules}}},
-		{"1.1", server, Hello{Major: 1, Minor: 1, Capabilities: []string{TurnRules, TurnSelection}}},
-		{"server offer only", server, Hello{Major: 1, Minor: 2}},
-		{"client offer only", testServer(t, host), Hello{Major: 1, Minor: 2, Capabilities: []string{TurnRules}}},
+		{"server offer only", server, Hello{Major: ProtocolMajor, Minor: ProtocolMinor}},
+		{"client offer only", testServer(t, host, GroupProfiles), Hello{Major: ProtocolMajor, Capabilities: []string{GroupCore}}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			peer, _ := startPeer(t, test.server, nil)
 			client, err := NewClient(peer, test.hello)
-			if err != nil || client.Negotiated().supportsTurnRules() {
+			if err != nil || client.Negotiated().Supports(GroupCore) {
 				t.Fatalf("unnegotiated client = %v, %v", client, err)
 			}
 			if err := client.Send("query", TurnRules, p); err != (Error{RequestID: "query", Code: "unsupported_command"}) {
@@ -59,10 +57,7 @@ func TestTurnRulesNegotiatesPerConnection(t *testing.T) {
 			mustError(t, readPeer(t, peer), "query", "unsupported_command")
 			writePeer(t, peer, framedPayload([]byte(emptyRulesRequest)))
 			mustError(t, readPeer(t, peer), "empty-query", "unsupported_command")
-			sendClient(t, client, "status", methodStatus, RunParams{TreeID: p.TreeID, RunID: p.RunID})
-			if got := mustClientRead(t, client); got != (Result{RequestID: "status", Value: StatusResult{State: "running"}}) {
-				t.Fatalf("status = %#v", got)
-			}
+			mustPing(t, client)
 		})
 	}
 	if host.queries.Load() != 0 {
@@ -83,10 +78,10 @@ func TestTurnRulesNegotiatesPerConnection(t *testing.T) {
 
 func TestTurnRulesRejectsMissingParamsAfterNegotiation(t *testing.T) {
 	host := &rulesTestHost{}
-	server := testServer(t, host, TurnRules)
+	server := testServer(t, host, GroupCore)
 	peer, done := startPeer(t, server, nil)
-	client, err := NewClient(peer, Hello{Major: 1, Minor: 2, Capabilities: []string{TurnRules}})
-	if err != nil || !client.Negotiated().supportsTurnRules() {
+	client, err := NewClient(peer, Hello{Major: ProtocolMajor, Minor: ProtocolMinor, Capabilities: []string{GroupCore}})
+	if err != nil || !client.Negotiated().Supports(GroupCore) {
 		t.Fatalf("negotiated client = %v, %v", client, err)
 	}
 	writePeer(t, peer, framedPayload([]byte(emptyRulesRequest)))
@@ -154,28 +149,19 @@ func TestRulesErrorReceiptBoundsAndCapability(t *testing.T) {
 		}
 		return StartTurnResult{}, testRulesDetail{CommandError("rules_error"), detail}
 	}}}
-	server := testServer(t, host, TurnRules)
+	server := testServer(t, host, GroupCore)
 	oldPeer, _ := startPeer(t, server, nil)
-	old, err := NewClient(oldPeer, Hello{Major: 1, Minor: 1, Capabilities: []string{TurnRules}})
+	old, err := NewClient(oldPeer, Hello{Major: ProtocolMajor, Minor: ProtocolMinor, Capabilities: []string{GroupCore}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	params := StartTurnParams{Workspace: "w", Input: "bad"}
 	sendClient(t, old, id, methodStartTurn, params)
-	mustHostError(t, mustClientRead(t, old), id, "rules_error")
-	_ = old.Close()
-
-	peer, _ := startPeer(t, server, nil)
-	client, err := NewClient(peer, Hello{Major: 1, Minor: 2, Capabilities: []string{TurnRules}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	sendClient(t, client, id, methodStartTurn, params)
-	if err := peer.SetReadDeadline(time.Now().Add(testTimeout)); err != nil {
+	if err := oldPeer.SetReadDeadline(time.Now().Add(testTimeout)); err != nil {
 		t.Fatal(err)
 	}
 	var received bytes.Buffer
-	reply := mustError(t, mustRead(t, io.TeeReader(peer, &received)), id, "rules_error")
+	reply := mustError(t, mustRead(t, io.TeeReader(oldPeer, &received)), id, "rules_error")
 	if received.Len() > maxReceiptBytes || host.calls.Load() != 1 || len(reply.Detail) <= len("project AGENTS.md: line 1: ") ||
 		len(reply.Detail) >= len(detail) || !utf8.ValidString(reply.Detail) || !strings.HasPrefix(detail, reply.Detail) {
 		t.Fatalf("detailed receipt = %#v (%d bytes, %d host calls)", reply, received.Len(), host.calls.Load())
@@ -184,6 +170,17 @@ func TestRulesErrorReceiptBoundsAndCapability(t *testing.T) {
 	reply.Detail = detail[:len(reply.Detail)+extra]
 	if len(mustEncode(t, reply)) <= maxReceiptBytes {
 		t.Fatal("the receipt could have kept another code point")
+	}
+	_ = old.Close()
+
+	peer, _ := startPeer(t, server, nil)
+	client, err := NewClient(peer, Hello{Major: ProtocolMajor, Minor: ProtocolMinor, Capabilities: []string{GroupCore}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sendClient(t, client, id, methodStartTurn, params)
+	if retry := mustError(t, mustClientRead(t, client), id, "rules_error"); retry.Detail != "" || host.calls.Load() != 1 {
+		t.Fatal("persisted a private diagnostic or repeated the command")
 	}
 
 	sendClient(t, client, "other", methodStartTurn, StartTurnParams{Input: "other"})

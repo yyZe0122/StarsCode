@@ -19,7 +19,17 @@ import (
 
 const testTimeout = 5 * time.Second
 
+type testGroups interface {
+	CoreHost
+	MediaHost
+	ProfilesHost
+	InspectionHost
+	WorkflowsHost
+	logsHost
+}
+
 type fakeHost struct {
+	testGroups
 	calls   atomic.Int64
 	cancels atomic.Int64
 	start   func(StartTurnParams) (StartTurnResult, error)
@@ -65,7 +75,7 @@ func (h *fakeHost) GetInteraction(p InteractionParams) (InteractionResult, error
 
 func testServer(t *testing.T, host Host, caps ...string) *Server {
 	t.Helper()
-	s, err := NewServer(testInstance, caps, host)
+	s, err := NewServer(testInstance, ModePersistent, caps, host, ipcTestStore(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -145,7 +155,7 @@ func clientRead(t *testing.T, client *Client) (Frame, error) {
 	}
 	done := make(chan response, 1)
 	go func() {
-		frame, err := client.Read()
+		frame, err := client.ReadItem()
 		done <- response{frame, err}
 	}()
 	r := awaitValue(t, done)
@@ -237,14 +247,14 @@ func TestClientNegotiatesUnorderedCapabilityIntersection(t *testing.T) {
 		caps string
 		ok   bool
 	}{
-		{"unordered intersection", `["z","alpha"]`, true},
-		{"duplicate capability", `["z","alpha","z"]`, false},
-		{"invalid capability", `["alpha","bad capability"]`, false},
-		{"unoffered capability", `["alpha","server-only","z"]`, false},
+		{"unordered intersection", `["media","core"]`, true},
+		{"duplicate capability", `["media","core","media"]`, false},
+		{"invalid capability", `["core","bad capability"]`, false},
+		{"unoffered capability", `["core","profiles","media"]`, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			wireAck := `{"kind":"hello_ack","major":1,"minor":0,"instance_id":"` + testInstance + `","capabilities":` + tc.caps + `}`
-			hello := Hello{Major: 1, Capabilities: []string{"z", "client-only", "alpha", "alpha"}}
+			wireAck := `{"kind":"hello_ack","mode":"persistent","major":2,"minor":0,"instance_id":"` + testInstance + `","capabilities":` + tc.caps + `}`
+			hello := Hello{Major: ProtocolMajor, Capabilities: []string{"media", "workflows", "core", "core"}}
 			peer, client, err := handshakeWithTestPeer(t, hello, framedPayload([]byte(wireAck)))
 			if !tc.ok {
 				if err == nil || client != nil {
@@ -256,7 +266,7 @@ func TestClientNegotiatesUnorderedCapabilityIntersection(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if got := client.Negotiated().Capabilities; !slices.Equal(got, []string{"alpha", "z"}) {
+			if got := client.Negotiated().Capabilities; !slices.Equal(got, []string{"core", "media"}) {
 				t.Fatalf("negotiated capabilities = %v", got)
 			}
 		})
@@ -265,7 +275,7 @@ func TestClientNegotiatesUnorderedCapabilityIntersection(t *testing.T) {
 
 func TestClientRejectsMalformedHelloAckInstanceID(t *testing.T) {
 	hello := testHello()
-	ack := mustEncode(t, HelloAck{Major: hello.Major, InstanceID: testInstance})[frameHeaderSize:]
+	ack := mustEncode(t, HelloAck{Mode: ModePersistent, Major: hello.Major, InstanceID: testInstance})[frameHeaderSize:]
 	for name, id := range malformedInstanceIDs {
 		t.Run(name, func(t *testing.T) {
 			raw := framedPayload(bytes.Replace(ack, []byte(testInstance), []byte(id), 1))
@@ -313,14 +323,14 @@ func TestClientValidatesHandshakeError(t *testing.T) {
 }
 
 func TestServerTreatsHelloCapabilitiesAsASet(t *testing.T) {
-	server := testServer(t, &fakeHost{}, "alpha", "server-only", "z")
-	const hello = `{"kind":"hello","major":1,"minor":0,"capabilities":`
+	server := testServer(t, &fakeHost{}, "core", "profiles", "media")
+	const hello = `{"kind":"hello","major":2,"minor":0,"capabilities":`
 	peer, _ := startPeer(t, server, nil)
-	writePeer(t, peer, framedPayload([]byte(hello+`["z","client-only","alpha"]}`)))
-	if ack, ok := readPeer(t, peer).(HelloAck); !ok || !slices.Equal(ack.Capabilities, []string{"alpha", "z"}) {
+	writePeer(t, peer, framedPayload([]byte(hello+`["media","workflows","core"]}`)))
+	if ack, ok := readPeer(t, peer).(HelloAck); !ok || !slices.Equal(ack.Capabilities, []string{"core", "media"}) {
 		t.Fatalf("unexpected reply to unordered capabilities: %#v", ack)
 	}
-	for _, caps := range []string{`["alpha","z","alpha"]`, `["alpha","bad capability"]`} {
+	for _, caps := range []string{`["core","media","core"]`, `["core","bad capability"]`} {
 		peer, done := startPeer(t, server, nil)
 		writePeer(t, peer, framedPayload([]byte(hello+caps+`}`)))
 		if err := awaitValue(t, done); err == nil {
@@ -343,9 +353,9 @@ func (c *byteCountingConn) Write(data []byte) (int, error) {
 
 func TestClientSendRejectsInvalidUTF8WithoutReachingHost(t *testing.T) {
 	host := &fakeHost{}
-	peer, _ := startPeer(t, testServer(t, host, HumanInteractions), nil)
+	peer, _ := startPeer(t, testServer(t, host, GroupCore), nil)
 	wire := &byteCountingConn{Conn: peer}
-	client, err := NewClient(wire, Hello{Major: 1, Minor: 4, Capabilities: []string{HumanInteractions}})
+	client, err := NewClient(wire, Hello{Major: ProtocolMajor, Minor: ProtocolMinor, Capabilities: []string{GroupCore}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -356,7 +366,6 @@ func TestClientSendRejectsInvalidUTF8WithoutReachingHost(t *testing.T) {
 	}{
 		{methodStartTurn, StartTurnParams{Workspace: "w\xff", Input: "input"}},
 		{methodStartTurn, &StartTurnParams{Workspace: "w", Input: "input\xff"}},
-		{"future_method", json.RawMessage("{\"input\":\"input\xff\"}")},
 		{methodQuestion, QuestionParams{TreeID: testTree, TaskID: "task", QuestionID: "q", Answer: "answer\xff"}},
 	} {
 		err := client.Send("invalid-text", tc.method, tc.params)
@@ -372,7 +381,7 @@ func TestClientSendRejectsInvalidUTF8WithoutReachingHost(t *testing.T) {
 
 func TestClientSendRejectsUnlistedParamsWithoutReachingHost(t *testing.T) {
 	host := &fakeHost{}
-	peer, _ := startPeer(t, testServer(t, host), nil)
+	peer, _ := startPeer(t, testServer(t, host, GroupCore), nil)
 	wire := &byteCountingConn{Conn: peer}
 	client := connectClient(t, wire)
 	baseline := wire.written
@@ -404,7 +413,7 @@ func TestClientSendRejectsUnlistedParamsWithoutReachingHost(t *testing.T) {
 
 func TestReadyClientClosesOnHandshakeOrWrongDirectionFrame(t *testing.T) {
 	major := uint32(ProtocolMajor)
-	ack := HelloAck{Major: major, InstanceID: testInstance}
+	ack := HelloAck{Mode: ModePersistent, Major: major, InstanceID: testInstance}
 	for name, frame := range map[string]Frame{
 		"version mismatch": Error{Code: "version_mismatch", SupportedMajor: &major},
 		"unscoped error":   Error{Code: "protocol_error"},
@@ -439,21 +448,21 @@ func TestReadyClientClosesOnHandshakeOrWrongDirectionFrame(t *testing.T) {
 
 func TestHandshakeAndDirectionsIsolateConnections(t *testing.T) {
 	host := &fakeHost{}
-	server := testServer(t, host, "server-only", "z", "alpha", "z")
+	server := testServer(t, host, "profiles", "media", "core", "media")
 	normalPeer, _ := startPeer(t, server, nil)
-	client, err := NewClient(normalPeer, Hello{Major: 1, Minor: 9, Capabilities: []string{"z", "client-only", "alpha", "alpha"}})
+	client, err := NewClient(normalPeer, Hello{Major: ProtocolMajor, Minor: ProtocolMinor, Capabilities: []string{"media", "workflows", "core", "core"}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	ack := client.Negotiated()
-	if ack.Major != 1 || ack.Minor != ProtocolMinor || ack.InstanceID != testInstance ||
-		!slices.Equal(ack.Capabilities, []string{"alpha", "z"}) {
+	if ack.Major != ProtocolMajor || ack.Minor != ProtocolMinor || ack.InstanceID != testInstance ||
+		!slices.Equal(ack.Capabilities, []string{"core", "media"}) {
 		t.Fatalf("bad negotiation: %#v", ack)
 	}
-	if _, err := NewServer("0123456789abcdef0123456789abcdeF", nil, host); err == nil {
+	if _, err := NewServer("0123456789abcdef0123456789abcdeF", ModePersistent, nil, host, ipcTestStore(t)); err == nil {
 		t.Fatal("invalid instance ID accepted")
 	}
-	if _, err := NewServer(testInstance, []string{"bad capability"}, host); err == nil {
+	if _, err := NewServer(testInstance, ModePersistent, []string{"bad capability"}, host, ipcTestStore(t)); err == nil {
 		t.Fatal("invalid configured capability accepted")
 	}
 
@@ -478,19 +487,19 @@ func TestHandshakeAndDirectionsIsolateConnections(t *testing.T) {
 			t.Fatalf("serve error = %v", err)
 		}
 	})
-	t.Run("incompatible major", func(t *testing.T) {
+	t.Run("IPC 1.x", func(t *testing.T) {
 		peer, done := startPeer(t, server, nil)
-		_, err := NewClient(peer, Hello{Major: 42})
+		_, err := NewClient(peer, Hello{Major: 1, Minor: 7, Capabilities: []string{"tree"}})
 		var reply Error
 		if !errors.As(err, &reply) || reply.Code != "version_mismatch" ||
-			reply.RequestID != "" || reply.SupportedMajor == nil || *reply.SupportedMajor != 1 {
+			reply.RequestID != "" || reply.SupportedMajor == nil || *reply.SupportedMajor != ProtocolMajor {
 			t.Fatalf("version error: %#v, %v", reply, err)
 		}
 		_ = awaitValue(t, done)
 	})
 	for _, wrong := range []Frame{
 		testHello(),
-		HelloAck{Major: 1, InstanceID: testInstance, Capabilities: []string{}},
+		HelloAck{Mode: ModePersistent, Major: ProtocolMajor, InstanceID: testInstance, Capabilities: []string{}},
 		Result{RequestID: "start", Value: Empty{}},
 		Snapshot{SubscriptionID: "start", View: viewAt(0)},
 		Event{SubscriptionID: "start", Event: eventAt(1)},
@@ -595,7 +604,7 @@ func (c *timedConn) Close() error {
 
 func TestConnectionReadDeadlinesAreAbsolute(t *testing.T) {
 	host := &fakeHost{}
-	s := testServer(t, host)
+	s := testServer(t, host, GroupCore)
 	hello := mustEncode(t, testHello())
 	cmd := mustEncode(t, Request{InstanceID: testInstance, RequestID: "start",
 		Method: methodStartTurn, Params: StartTurnParams{Workspace: ".", Input: "go"}})
@@ -650,7 +659,7 @@ func (c partialWriteConn) Write(p []byte) (int, error) {
 
 func TestConnectionsCloseOnShortWriteAndPartialRead(t *testing.T) {
 	host := &fakeHost{}
-	server := testServer(t, host)
+	server := testServer(t, host, GroupCore)
 	peer, done := startPeer(t, server, func(c net.Conn) net.Conn {
 		return partialWriteConn{Conn: c, prefix: 7}
 	})
@@ -674,5 +683,78 @@ func TestConnectionsCloseOnShortWriteAndPartialRead(t *testing.T) {
 	}
 	if host.calls.Load() != 0 {
 		t.Fatalf("partial messages invoked the host %d times", host.calls.Load())
+	}
+}
+
+func TestMethodErrorContracts(t *testing.T) {
+	for method, codes := range map[string][]string{
+		methodSubscribe:  {CodeTreeNotFound},
+		CredentialSet:    {CodeCredentialInvalid, CodeCredentialInUse},
+		CredentialDelete: {CodeCredentialInvalid, CodeCredentialInUse},
+		methodStartTurn:  {CodeInvalidMedia},
+		WorkflowStart:    {CodeInvalidMedia},
+	} {
+		for _, code := range codes {
+			if !slices.Contains(Methods[method].Errors, code) {
+				t.Errorf("missing %s error %s", method, code)
+			}
+		}
+	}
+}
+
+func TestIPC20GroupsModeAndAdmission(t *testing.T) {
+	host := &fakeHost{}
+	server, err := NewServer(testInstance, ModeEphemeral, Groups(), host, ipcTestStore(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, caps := range [][]string{{GroupDiagnostics, GroupCore}, {"tree"}, {"mcp_manage"}} {
+		peer, done := startPeer(t, server, nil)
+		writePeer(t, peer, mustEncode(t, Hello{Major: 2, Capabilities: caps}))
+		mustError(t, readPeer(t, peer), "", CodeProtocolError)
+		_ = awaitValue(t, done)
+	}
+	for _, tc := range []struct {
+		groups []string
+		denied []string
+	}{
+		{[]string{GroupCore}, []string{
+			ConfigGet, MediaRead, WorkflowStart, MCPProbe, LogsQuery,
+		}},
+		{[]string{GroupCore, GroupProfiles}, []string{
+			ConfigInit, ConfigApply, RewindApply, RewindPreview, TurnDiff, RootWorktreeCreate,
+		}},
+	} {
+		peer, _ := startPeer(t, server, nil)
+		client, err := NewClient(peer, Hello{Major: ProtocolMajor, Minor: ProtocolMinor, Capabilities: tc.groups})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ack := client.Negotiated(); ack.Mode != ModeEphemeral || !slices.Equal(ack.Capabilities, tc.groups) {
+			t.Fatalf("wrong mode or groups: %+v", ack)
+		}
+		for _, method := range tc.denied {
+			if err := client.Send("a", method, nil); err != (Error{RequestID: "a", Code: CodeUnsupportedCommand}) {
+				t.Fatalf("client %s: %v", method, err)
+			}
+			sendConfigRaw(t, peer, testInstance, method, "null")
+			mustError(t, readPeer(t, peer), "a", CodeUnsupportedCommand)
+		}
+		if len(tc.groups) == 1 {
+			for _, params := range []StartTurnParams{
+				{Workspace: "work", Input: "task", ProfileRef: new(preflightParams().Ref)},
+				{Workspace: "work", Input: "task", Attachments: &[1]MediaAttachment{{otherTree}}},
+			} {
+				if err := client.Send("a", methodStartTurn, params); err != (Error{RequestID: "a", Code: CodeUnsupportedCommand}) {
+					t.Fatal(err)
+				}
+				writePeer(t, peer, mustEncode(t, Request{testInstance, "a", methodStartTurn, params}))
+				mustError(t, readPeer(t, peer), "a", CodeUnsupportedCommand)
+			}
+		}
+		mustPing(t, client)
+	}
+	if len(server.writes) != 0 || host.calls.Load() != 0 {
+		t.Fatal("denied request reached the host or the receipt registry")
 	}
 }

@@ -12,115 +12,11 @@ import (
 	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
 )
 
-// InspectionSource identifies the saved instance used for this observation.
-type InspectionSource struct {
-	ProviderID    string `json:"provider_id"`
-	SavedRevision string `json:"saved_revision"`
-	CheckedAt     string `json:"checked_at"`
-}
-
-type ProviderProbeResult struct {
-	ProviderProbe ProviderProbeReport `json:"provider_probe"`
-}
-
-type ProviderProbeReport struct {
-	InspectionSource
-	Config     ProbeObservation `json:"config"`
-	Executable ProbeObservation `json:"executable"`
-	Network    ProbeObservation `json:"network"`
-	Auth       ProbeObservation `json:"auth"`
-}
-
-type ProbeObservation struct {
-	Failure   *providerapi.Failure `json:"failure,omitempty"`
-	State     string               `json:"state"`
-	Reason    string               `json:"reason,omitempty"`
-	CheckedAt *string              `json:"checked_at"`
-}
-
-type ProviderModelsDiscoverResult struct {
-	ProviderModelsDiscover ProviderModelsDiscoverReport `json:"provider_models_discover"`
-}
-
-type ProviderModelsDiscoverReport struct {
-	Failure *providerapi.Failure `json:"failure,omitempty"`
-	InspectionSource
-	State  string   `json:"state"`
-	IDs    []string `json:"ids"`
-	Reason string   `json:"reason,omitempty"`
-}
-
-type PresetModelsDiscoverResult struct {
-	PresetModelsDiscover PresetModelsDiscoverReport `json:"preset_models_discover"`
-}
-
-type PresetModelsDiscoverReport struct {
-	Failure   *providerapi.Failure `json:"failure,omitempty"`
-	PresetID  string               `json:"preset_id"`
-	CheckedAt string               `json:"checked_at"`
-	State     string               `json:"state"`
-	IDs       []string             `json:"ids"`
-	Reason    string               `json:"reason,omitempty"`
-}
-
 // Matches checks the request-specific constraints that a frame alone cannot establish.
 func (r PresetModelsDiscoverReport) Matches(p PresetModelsDiscoverParams) bool {
 	return r.PresetID == p.PresetID && !slices.ContainsFunc(r.IDs, func(id string) bool {
 		return strings.Contains(id, p.APIKey)
 	})
-}
-
-type ModelMetadataRefreshResult struct {
-	ModelMetadataRefresh ModelMetadataRefreshReport `json:"model_metadata_refresh"`
-}
-
-type ModelMetadataRefreshReport struct {
-	CheckedAt    string `json:"checked_at"`
-	ModelCount   int    `json:"model_count"`
-	Cache        string `json:"cache"`
-	EffectiveFor string `json:"effective_for"`
-	Reason       string `json:"reason,omitempty"`
-}
-
-type OfficialCLICheckResult struct {
-	OfficialCLICheck OfficialCLICheckReport `json:"official_cli_check"`
-}
-
-type OfficialCLICheckReport struct {
-	Failure *providerapi.Failure `json:"failure,omitempty"`
-	InspectionSource
-	Product         string      `json:"product"`
-	Local           LocalCLI    `json:"local"`
-	VerifiedVersion string      `json:"verified_version"`
-	Compatibility   string      `json:"compatibility"`
-	Upstream        UpstreamCLI `json:"upstream"`
-	UpdateAvailable *bool       `json:"update_available"`
-}
-
-type OfficialSetupCheckResult struct {
-	OfficialSetupCheck OfficialSetupCheckReport `json:"official_setup_check"`
-}
-
-type OfficialSetupCheckReport struct {
-	Failure         *providerapi.Failure `json:"failure,omitempty"`
-	Product         string               `json:"product"`
-	CheckedAt       string               `json:"checked_at"`
-	Local           LocalCLI             `json:"local"`
-	VerifiedVersion string               `json:"verified_version"`
-	Policy          string               `json:"policy"`
-}
-
-type LocalCLI struct {
-	State   string `json:"state"`
-	Version string `json:"version,omitempty"`
-	SHA256  string `json:"sha256"`
-}
-
-type UpstreamCLI struct {
-	State     string  `json:"state"`
-	Version   string  `json:"version,omitempty"`
-	CheckedAt *string `json:"checked_at"`
-	Reason    string  `json:"reason,omitempty"`
 }
 
 var errInspectionResult = errors.New("localipc: invalid inspection result")
@@ -265,7 +161,7 @@ func decodeDiscovery(o object, state *string, ids *[]string, reason *string, fai
 }
 
 func validModelIDs(ids []string) bool {
-	if len(ids) > 512 {
+	if len(ids) > 1024 {
 		return false
 	}
 	for i, id := range ids {

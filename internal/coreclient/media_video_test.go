@@ -28,12 +28,12 @@ func TestMediaVideoChunkRecovery(t *testing.T) {
 	for _, id := range []string{instance, nextInstance} {
 		ctx := testContext(t)
 		host := &videoReceiptHost{}
-		caps := []string{localipc.MediaAttachments, localipc.MediaVideoInput}
-		server, err := localipc.NewServer(instance, caps, host)
+		caps := []string{localipc.GroupMedia}
+		server, err := localipc.NewServer(instance, localipc.ModePersistent, caps, host, ipcTestStore(t))
 		if err != nil {
 			t.Fatal(err)
 		}
-		h := coreclient.Handshake{MaxMinor: 7, Capabilities: caps}
+		h := coreclient.Handshake{Capabilities: caps}
 		first, err := coreclient.Open(ctx, receiptPipe(t, ctx, server, &capturedWrites{}, false), h, nil)
 		if err != nil {
 			t.Fatal(err)
@@ -49,7 +49,7 @@ func TestMediaVideoChunkRecovery(t *testing.T) {
 			func(ctx context.Context) (net.Conn, error) {
 				p.Data[0]++
 				if id != instance {
-					server, err = localipc.NewServer(id, caps, host)
+					server, err = localipc.NewServer(id, localipc.ModePersistent, caps, host, ipcTestStore(t))
 					if err != nil {
 						return nil, err
 					}

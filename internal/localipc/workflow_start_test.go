@@ -35,24 +35,22 @@ func (h *workflowStartTestHost) WorkflowStart(p WorkflowStartParams) (StartTurnR
 }
 
 func TestWorkflowStartIndependentGates(t *testing.T) {
-	if _, err := NewServer(testInstance, []string{WorkflowsRun}, &workflowTestHost{}); err == nil {
+	if _, err := NewServer(testInstance, ModePersistent, []string{GroupWorkflows}, struct{ Host }{}, ipcTestStore(t)); err == nil {
 		t.Fatal("advertised workflow start with only a template host")
 	}
-	all := []string{WorkflowsRun, WorkflowsUse, DiagnosticsLogs}
+	all := []string{GroupDiagnostics, GroupWorkflows}
 	for _, tc := range []struct {
 		minor               uint32
 		server, offer, want []string
 	}{
-		{6, all, all, nil},
-		{7, all, []string{WorkflowsUse}, []string{WorkflowsUse}},
-		{7, []string{WorkflowsUse}, all, []string{WorkflowsUse}},
-		{7, all, []string{DiagnosticsLogs}, []string{DiagnosticsLogs}},
+		{0, all, []string{GroupCore}, nil}, {0, []string{GroupCore}, []string{GroupWorkflows}, nil},
+		{0, all, []string{GroupDiagnostics}, []string{GroupDiagnostics}},
 	} {
 		h := &workflowStartTestHost{}
 		s := testServer(t, h, tc.server...)
 		peer, _ := startPeer(t, s, nil)
 		wire := &byteCountingConn{Conn: peer}
-		c, err := NewClient(wire, Hello{Major: 1, Minor: tc.minor, Capabilities: tc.offer})
+		c, err := NewClient(wire, Hello{Major: ProtocolMajor, Minor: ProtocolMinor, Capabilities: tc.offer})
 		if err != nil || !slices.Equal(c.Negotiated().Capabilities, tc.want) {
 			t.Fatalf("unexpected negotiation: %v", err)
 		}
@@ -87,17 +85,21 @@ func TestWorkflowStartStrictParams(t *testing.T) {
 		requireInvalidFrameUTF8(t, req)
 		p = workflowStartTarget()
 	}
-	p.Input += strings.Repeat("x", MaxPayloadBytes+frameHeaderSize-len(raw))
-	if len(mustEncode(t, req)) != MaxPayloadBytes+frameHeaderSize {
-		t.Fatal("incorrect request boundary")
+	p.Input = strings.Repeat("&", MaxInputBytes)
+	if got := mustRead(t, bytes.NewReader(mustEncode(t, req))).(Request); got.Params != p {
+		t.Fatal("escaped workflow input did not round trip")
 	}
 	p.Input += "x"
+	if _, err := EncodeFrame(req); err == nil {
+		t.Fatal("oversized workflow input accepted")
+	}
+	p.Input, p.Workspace = "x", strings.Repeat("w", MaxPayloadBytes)
 	if _, err := EncodeFrame(req); !errors.Is(err, ErrFrameSize) {
-		t.Fatalf("oversized request: %v", err)
+		t.Fatalf("oversized workflow metadata: %v", err)
 	}
 
 	h := &workflowStartTestHost{}
-	s := testServer(t, h, WorkflowsRun)
+	s := testServer(t, h, GroupWorkflows)
 	const prefix = `{"workspace":"/w","workflow_ref":{"scope":"project","workflow_id":"demo","revision":"` + indexKey + `"}`
 	const valid = prefix + `,"input":"task"}`
 	for _, bad := range []string{
@@ -107,7 +109,7 @@ func TestWorkflowStartStrictParams(t *testing.T) {
 		strings.Replace(valid, indexKey, "absent", 1), strings.Replace(valid, "demo", `../demo\u0000`, 1),
 		strings.Replace(valid, "project", "unknown", 1), strings.Replace(valid, `"scope"`, `"scope":"global","scope"`, 1),
 	} {
-		_, peer := inspectionClient(t, s, WorkflowsRun)
+		_, peer := inspectionClient(t, s, GroupWorkflows)
 		sendConfigRaw(t, peer, otherTree, WorkflowStart, bad)
 		mustError(t, readPeer(t, peer), "a", "instance_changed")
 		sendConfigRaw(t, peer, testInstance, WorkflowStart, bad)
@@ -120,10 +122,10 @@ func TestWorkflowStartStrictParams(t *testing.T) {
 
 func TestWorkflowStartSharesWriteReceipts(t *testing.T) {
 	h := &workflowStartTestHost{}
-	s := testServer(t, h, WorkflowsRun, WorkflowsUse)
-	c, _ := inspectionClient(t, s, WorkflowsRun)
-	if c.Send("same", WorkflowPreflight, nil) != (Error{RequestID: "same", Code: "unsupported_command"}) {
-		t.Fatal("workflows_run granted workflows_use")
+	s := testServer(t, h, GroupCore, GroupWorkflows)
+	c, _ := inspectionClient(t, s, GroupCore, GroupWorkflows)
+	if !c.Negotiated().Allows(WorkflowPreflight) {
+		t.Fatal("workflows group must include preflight")
 	}
 	p := workflowStartTarget()
 	sendClient(t, c, "same", WorkflowStart, &p)
@@ -131,7 +133,7 @@ func TestWorkflowStartSharesWriteReceipts(t *testing.T) {
 	if got := mustClientRead(t, c); got != want {
 		t.Fatalf("wrong start result: %#v", got)
 	}
-	c, _ = inspectionClient(t, s, WorkflowsRun)
+	c, _ = inspectionClient(t, s, GroupCore, GroupWorkflows)
 	variants := []WorkflowStartParams{p, p, p, p, p}
 	variants[0].Workspace += "x"
 	variants[1].Input += "x"
@@ -145,8 +147,8 @@ func TestWorkflowStartSharesWriteReceipts(t *testing.T) {
 	sendClient(t, c, "same", methodStartTurn, StartTurnParams{Workspace: p.Workspace, Input: p.Input})
 	mustError(t, mustClientRead(t, c), "same", "request_id_conflict")
 	sendClient(t, c, "same", WorkflowStart, p)
-	if got := mustClientRead(t, c); got != want || h.calls.Load() != 1 || len(s.writes) != 1 ||
-		!bytes.Equal(s.writes["same"].bytes, mustEncode(t, want)) {
+	if got := mustClientRead(t, c); got != want || h.calls.Load() != 1 || len(s.writes) != 0 ||
+		!bytes.Equal(storedWrite(t, s, "same").bytes, mustEncode(t, want)) {
 		t.Fatal("workflow start did not share the retained receipt")
 	}
 }
@@ -161,16 +163,18 @@ func TestWorkflowStartRetainsOnlyCodes(t *testing.T) {
 		{driver.ProfileConflict, "profile_conflict"}, {driver.ApprovalUnavailable, "approval_unavailable"},
 		{driver.ModalityUnsupported, "modality_unsupported"}, {driver.PermissionUnsupported, "permission_unsupported"},
 		{testRulesDetail{CommandError("rules_error"), "/private/marker"}, "rules_error"},
+		{testRulesDetail{CommandError("invalid_media"), "/private/marker"}, "invalid_media"},
+		{CommandError("export_conflict"), "command_failed"},
 		{CommandError("private-marker"), "command_failed"},
 	} {
 		h := &workflowStartTestHost{failure: tc.err}
-		s := testServer(t, h, WorkflowsRun, TurnRules)
+		s := testServer(t, h, GroupCore, GroupWorkflows)
 		for range 2 {
-			c, peer := inspectionClient(t, s, WorkflowsRun, TurnRules)
+			c, peer := inspectionClient(t, s, GroupCore, GroupWorkflows)
 			sendClient(t, c, "same", WorkflowStart, workflowStartTarget())
 			mustHostError(t, readPeer(t, peer), "same", tc.code)
 		}
-		if r := s.writes["same"]; h.calls.Load() != 1 || len(r.bytes) > maxReceiptBytes || r.detailedBytes != nil {
+		if r := storedWrite(t, s, "same"); h.calls.Load() != 1 || len(r.bytes) > maxReceiptBytes || r.detailedBytes != nil {
 			t.Fatal("repeated start or unsafe retained receipt")
 		}
 	}

@@ -6,7 +6,6 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
-	"slices"
 	"testing"
 
 	"github.com/yyZe0122/starscode/v2/pkg/providerapi"
@@ -42,28 +41,28 @@ func (h *mediaTestHost) WorkflowStart(p WorkflowStartParams) (StartTurnResult, e
 }
 
 func TestMediaGatesBeforeParameters(t *testing.T) {
-	if _, err := NewServer(testInstance, []string{MediaAttachments}, &fakeHost{}); err == nil {
+	if _, err := NewServer(testInstance, ModePersistent, []string{GroupMedia}, struct{ Host }{}, ipcTestStore(t)); err == nil {
 		t.Fatal("advertised media without a host")
 	}
 	h := &mediaTestHost{}
-	s := testServer(t, h, MediaAttachments, WorkflowsRun, DiagnosticsLogs, TurnSelection, AgentProfilesUse)
+	s := testServer(t, h, GroupCore, GroupDiagnostics, GroupMedia, GroupProfiles, GroupWorkflows)
 	for _, tc := range []struct {
 		minor          uint32
 		caps           []string
 		method, params string
 	}{
-		{6, []string{MediaAttachments}, MediaUpload, "null"},
-		{7, []string{DiagnosticsLogs}, MediaStat, "[]"},
+		{0, []string{GroupCore}, MediaUpload, "null"},
+		{7, []string{GroupDiagnostics}, MediaStat, "[]"},
 		{7, nil, MediaUpload, `{"data_b64":false,"data_b64":0}`},
-		{7, nil, methodStartTurn, `{"input":1,"input":2,"\u0061ttachments":null}`},
-		{7, []string{MediaAttachments}, methodStartTurn, `{"attachments":0,"profile_ref":null}`},
-		{7, []string{MediaAttachments}, methodStartTurn, `{"attachments":0,"model":null}`},
-		{7, []string{MediaAttachments}, WorkflowStart, `{"seed_attachment":null}`},
-		{7, []string{WorkflowsRun}, WorkflowStart, `{"x":0,"x":1,"seed_attachment":null}`},
+		{0, []string{GroupCore}, methodStartTurn, `{"input":1,"input":2,"\u0061ttachments":null}`},
+		{7, []string{GroupMedia}, methodStartTurn, `{"attachments":0,"profile_ref":null}`},
+		{7, []string{GroupMedia}, methodStartTurn, `{"attachments":0,"model":null}`},
+		{7, []string{GroupMedia}, WorkflowStart, `{"seed_attachment":null}`},
+		{7, []string{GroupWorkflows}, WorkflowStart, `{"x":0,"x":1,"seed_attachment":null}`},
 	} {
 		peer, _ := startPeer(t, s, nil)
-		c, err := NewClient(peer, Hello{Major: 1, Minor: tc.minor, Capabilities: tc.caps})
-		if err != nil || tc.minor == 6 && slices.Contains(c.Negotiated().Capabilities, MediaAttachments) {
+		c, err := NewClient(peer, Hello{Major: ProtocolMajor, Minor: ProtocolMinor, Capabilities: tc.caps})
+		if err != nil || c.Negotiated().Minor != ProtocolMinor {
 			t.Fatalf("media negotiation: %v", err)
 		}
 		sendConfigRaw(t, peer, otherTree, tc.method, tc.params)
@@ -102,7 +101,7 @@ func TestMediaStrictWire(t *testing.T) {
 
 func TestMediaReceiptsAndMetadata(t *testing.T) {
 	h := &mediaTestHost{}
-	caps := []string{MediaAttachments, WorkflowsRun, TurnRules, TurnSelection, AgentProfilesUse}
+	caps := []string{GroupCore, GroupMedia, GroupProfiles, GroupWorkflows}
 	s := testServer(t, h, caps...)
 	p := MediaUploadParams{Workspace: "/work", MIME: "image/png", Data: []byte(mediaPNG)}
 	for range 2 {
@@ -116,7 +115,7 @@ func TestMediaReceiptsAndMetadata(t *testing.T) {
 	p.Data = append(p.Data, 1)
 	sendClient(t, c, "image", MediaUpload, p)
 	mustError(t, mustClientRead(t, c), "image", "request_id_conflict")
-	r := s.writes["image"]
+	r := storedWrite(t, s, "image")
 	if h.calls.Load() != 1 || len(r.bytes) > maxReceiptBytes || r.detailedBytes != nil || bytes.Contains(r.bytes, []byte("iVBORw0K")) {
 		t.Fatal("duplicated upload or leaked payload")
 	}
@@ -128,7 +127,7 @@ func TestMediaReceiptsAndMetadata(t *testing.T) {
 		t.Fatal("accepted an upload receipt over 1 KiB including header")
 	}
 	sendClient(t, c, "stat", MediaStat, MediaStatParams{Workspace: "/work", MediaID: otherTree})
-	if mustClientRead(t, c).(Result).Value.(MediaStatResult).State != "staged" || len(s.writes) != 1 {
+	if mustClientRead(t, c).(Result).Value.(MediaStatResult).State != "staged" || len(s.writes) != 0 {
 		t.Fatal("stat lost metadata or registered a write")
 	}
 	h.start = func(p StartTurnParams) (StartTurnResult, error) {
@@ -149,7 +148,7 @@ func TestMediaReceiptsAndMetadata(t *testing.T) {
 	for method, params := range map[string]any{methodStartTurn: turn, WorkflowStart: seed, MediaUpload: p} {
 		sendClient(t, c, method, method, params)
 		mustError(t, mustClientRead(t, c), method, "media_not_found")
-		if s.writes[method].detailedBytes != nil {
+		if storedWrite(t, s, method).detailedBytes != nil {
 			t.Fatal("private host detail retained")
 		}
 	}

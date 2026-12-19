@@ -72,6 +72,9 @@ func mustEvent(t *testing.T, client *Client, cursor *Cursor, seq int64) {
 		t.Fatalf("expected event %d, got %#v", seq, frame)
 	}
 	applyFrame(t, cursor, frame)
+	if err := client.SubscribeApplied(cursor.id, cursor.LastApplied()); err != nil {
+		t.Fatal(err)
+	}
 	if cursor.LastApplied() != seq {
 		t.Fatalf("applied cursor = %d, want %d", cursor.LastApplied(), seq)
 	}
@@ -139,9 +142,10 @@ func mustHaveLiveQueue(t *testing.T, server *Server, id string, frames, bytes in
 		conn := sub.conn
 		conn.mu.Lock()
 		defer conn.mu.Unlock()
-		if conn.endErr != nil || conn.liveFrames != frames || conn.liveBytes != bytes {
+		stream := conn.subscriptions[id]
+		if conn.endErr != nil || len(stream.frames) != frames || stream.bytes != bytes {
 			t.Fatalf("live queue = %d frames, %d bytes, closing error %v, want %d frames, %d bytes",
-				conn.liveFrames, conn.liveBytes, conn.endErr, frames, bytes)
+				len(stream.frames), stream.bytes, conn.endErr, frames, bytes)
 		}
 		return
 	}
@@ -162,7 +166,7 @@ func TestSubscribeBoundaryIsAtomicWithPublish(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(strconv.FormatInt(tc.after, 10), func(t *testing.T) {
 			host := &fakeHost{}
-			server := testServer(t, host)
+			server := testServer(t, host, GroupCore)
 			seedAt(t, server, 7)
 			for seq := int64(8); seq <= 9; seq++ {
 				publishAt(t, server, seq)
@@ -218,7 +222,7 @@ func TestSubscribeBoundaryIsAtomicWithPublish(t *testing.T) {
 }
 
 func TestPublicationRejectsInvalidViewsWithoutAdvancing(t *testing.T) {
-	server := testServer(t, &fakeHost{})
+	server := testServer(t, &fakeHost{}, GroupCore)
 	tooBig := viewAt(8)
 	tooBig.PartialText[0].Text = strings.Repeat("x", MaxPayloadBytes)
 	wrongTree := viewAt(8)
@@ -308,7 +312,7 @@ func TestPublicationRejectsInvalidViewsWithoutAdvancing(t *testing.T) {
 
 func TestHistoryUsesIndependentFrameAndWireByteLimits(t *testing.T) {
 	t.Run("64-frame prefix", func(t *testing.T) {
-		s := testServer(t, &fakeHost{})
+		s := testServer(t, &fakeHost{}, GroupCore)
 		seedAt(t, s, 0)
 		for seq := int64(1); seq <= 70; seq++ {
 			publishAt(t, s, seq)
@@ -326,7 +330,7 @@ func TestHistoryUsesIndependentFrameAndWireByteLimits(t *testing.T) {
 		mustPing(t, c)
 	})
 	t.Run("4 MiB", func(t *testing.T) {
-		s := testServer(t, &fakeHost{})
+		s := testServer(t, &fakeHost{}, GroupCore)
 		seedAt(t, s, 0)
 		payload := json.RawMessage(strconv.Quote(strings.Repeat("b", 850<<10)))
 		for seq := int64(1); seq <= 5; seq++ {
@@ -350,88 +354,196 @@ func TestHistoryUsesIndependentFrameAndWireByteLimits(t *testing.T) {
 	})
 }
 
-func TestSlowConnectionIsIsolatedAndResumesFromLastApplied(t *testing.T) {
-	host := &fakeHost{}
-	server := testServer(t, host)
+func TestSlowStreamRetiresAndResumesOnSameConnection(t *testing.T) {
+	server := testServer(t, &fakeHost{}, GroupCore)
 	seedAt(t, server, 0)
-	fastPeer, _ := startPeer(t, server, nil)
-	fast := connectClient(t, fastPeer)
-	fastCursor := subscribeClient(t, fast, "fast", testTree, 0)
-	mustSubscribeResult(t, fast, fastCursor, "replay", 0)
-	slowPeer, gate, slowDone := gatePeer(t, server, 4)
-	slow := connectClient(t, slowPeer)
-	slowCursor := subscribeClient(t, slow, "slow", testTree, 0)
-	mustSubscribeResult(t, slow, slowCursor, "replay", 0)
-	publishAt(t, server, 1)
-	mustEvent(t, fast, fastCursor, 1)
-	mustEvent(t, slow, slowCursor, 1)
-	publishAt(t, server, 2)
-	awaitValue(t, gate.entered)
-	mustEvent(t, fast, fastCursor, 2)
-	queuedBytes := 0
-	for seq := int64(3); seq <= 34; seq++ {
-		publishAt(t, server, seq)
-		mustEvent(t, fast, fastCursor, seq)
-		queuedBytes += len(mustEncode(t, Event{SubscriptionID: slowCursor.id, Event: eventAt(seq)}))
+	if err := server.Seed(otherTree, 0, TreeView{TreeID: otherTree}); err != nil {
+		t.Fatal(err)
 	}
-	mustHaveLiveQueue(t, server, slowCursor.id, 32, queuedBytes)
-	publishAt(t, server, 35)
-	mustEvent(t, fast, fastCursor, 35)
-	if err := awaitValue(t, slowDone); !errors.Is(err, errSlowClient) {
-		t.Fatalf("slow connection remained open: %v", err)
-	}
-	if frame, err := clientRead(t, slow); frame != nil || err == nil || slowCursor.LastApplied() != 1 {
-		t.Fatalf("slow cursor advanced through an undelivered frame: %v, %v, seq %d", frame, err, slowCursor.LastApplied())
-	}
-	resumePeer, _ := startPeer(t, server, nil)
-	resume := connectClient(t, resumePeer)
-	resumeCursor := subscribeClient(t, resume, "resumed", testTree, slowCursor.LastApplied())
-	mustSubscribeResult(t, resume, resumeCursor, "replay", 35)
-	for seq := int64(2); seq <= 35; seq++ {
-		mustEvent(t, resume, resumeCursor, seq)
-	}
-	publishAt(t, server, 36)
-	mustEvent(t, fast, fastCursor, 36)
-	mustEvent(t, resume, resumeCursor, 36)
-	if host.calls.Load() != 0 || host.cancels.Load() != 0 {
-		t.Fatal("connection teardown affected host commands")
-	}
-}
-
-func TestLiveQueueAlsoDisconnectsOnWireBytes(t *testing.T) {
-	server := testServer(t, &fakeHost{})
-	seedAt(t, server, 0)
-	peer, gate, done := gatePeer(t, server, 3)
+	peer, _ := startPeer(t, server, nil)
 	c := connectClient(t, peer)
-	cursor := subscribeClient(t, c, "slow", testTree, 0)
-	mustSubscribeResult(t, c, cursor, "replay", 0)
-	publish := func(seq int64, size int) {
-		ev := eventAt(seq)
-		ev.Payload = json.RawMessage(`""`)
-		base := len(mustEncode(t, Event{SubscriptionID: cursor.id, Event: ev}))
-		ev.Payload = json.RawMessage(strconv.Quote(strings.Repeat("b", size-base)))
-		if err := server.Publish(testTree, ev, viewAt(seq)); err != nil {
+	slow := subscribeClient(t, c, "slow", testTree, 0)
+	mustSubscribeResult(t, c, slow, "replay", 0)
+	fast := subscribeClient(t, c, "fast", otherTree, 0)
+	mustSubscribeResult(t, c, fast, "replay", 0)
+	// Two already delivered but unapplied frames must stay charged.
+	for seq := int64(1); seq <= 2; seq++ {
+		publishAt(t, server, seq)
+		if got := mustClientRead(t, c).(Event); got.Event.Seq != seq {
+			t.Fatal(got)
+		}
+	}
+	for seq := int64(3); seq <= MaxStreamFrames; seq++ {
+		publishAt(t, server, seq)
+	}
+	checkSibling := func(seq int64) {
+		e, v := eventAt(seq), viewAt(seq)
+		e.TreeID, v.TreeID = otherTree, otherTree
+		if err := server.Publish(otherTree, e, v); err != nil {
+			t.Fatal(err)
+		}
+		mustEvent(t, c, fast, seq)
+		mustPing(t, c)
+	}
+	checkSibling(1)
+	publishAt(t, server, MaxStreamFrames+1)
+	mustError(t, mustClientRead(t, c), "slow", "slow_consumer")
+	checkSibling(2)
+	fresh := subscribeClient(t, c, "fresh", testTree, slow.LastApplied())
+	mustSubscribeResult(t, c, fresh, "snapshot", 97)
+	applyFrame(t, fresh, mustClientRead(t, c))
+	if fresh.LastApplied() != 97 {
+		t.Fatal(fresh.LastApplied())
+	}
+	// Deliver a newer event before acknowledging the snapshot. A newer
+	// root_view may include this event but cannot confirm it for us.
+	publishAt(t, server, 98)
+	live := mustClientRead(t, c)
+	for _, ack := range []SubscribeApplied{{"slow", 97}, {"fresh", 96}, {"fresh", 98}, {"fresh", 99}} {
+		if err := c.SubscribeApplied(ack.SubscriptionID, ack.Seq); err != nil {
 			t.Fatal(err)
 		}
 	}
-	publishAt(t, server, 1) // in flight
-	awaitValue(t, gate.entered)
-	const chunk = 750 << 10
-	const limit = 2 << 20
-	publish(2, chunk)
-	publish(3, chunk)
-	mustHaveLiveQueue(t, server, cursor.id, 2, 2*chunk)
-	publish(4, limit-2*chunk)
-	mustHaveLiveQueue(t, server, cursor.id, 3, limit)
-	publishAt(t, server, 5)
-	if err := awaitValue(t, done); !errors.Is(err, errSlowClient) {
-		t.Fatalf("queued bytes did not close the slow peer: %v", err)
+	mustPing(t, c)
+	value, _ := server.trees.Load(testTree)
+	tree := value.(*tree)
+	tree.mu.Lock()
+	for sub := range tree.subscribers {
+		sub.conn.mu.Lock()
+		stream := sub.conn.subscriptions["fresh"]
+		if stream.applied != 0 || stream.delivered != 98 || stream.received != 98 || len(stream.frames) != 2 {
+			t.Error("invalid acknowledgement freed the snapshot")
+		}
+		sub.conn.mu.Unlock()
 	}
+	tree.mu.Unlock()
+	if err := c.SubscribeApplied("fresh", 97); err != nil {
+		t.Fatal(err)
+	}
+	applyFrame(t, fresh, live)
+	if err := c.SubscribeApplied("fresh", 98); err != nil {
+		t.Fatal(err)
+	}
+	checkSibling(3)
+}
+
+func TestSubscribeAppliedRejectsInvalidSequence(t *testing.T) {
+	for _, seq := range []string{"0", "1", "null", `"0"`, `"-1"`, `"01"`, `"9223372036854775808"`} {
+		raw := []byte(`{"kind":"subscribe_applied","subscription_id":"sub","seq":` + seq + "}")
+		if _, err := decodeFrame(raw); err == nil {
+			t.Errorf("accepted invalid sequence %s", seq)
+		}
+		if got, err := decodeServerFrame(raw); err != nil || got != (SubscribeApplied{}) {
+			t.Errorf("invalid ack %s affected the connection: %v %v", seq, got, err)
+		}
+	}
+}
+
+func TestStreamByteLimitIncludesInFlight(t *testing.T) {
+	server := testServer(t, &fakeHost{}, GroupCore)
+	seedAt(t, server, 0)
+	peer, _ := startPeer(t, server, nil)
+	c := connectClient(t, peer)
+	cursor := subscribeClient(t, c, "slow", testTree, 0)
+	mustSubscribeResult(t, c, cursor, "replay", 0)
+	const chunk = MaxStreamBytes / 8
+	for seq := int64(1); seq <= 8; seq++ {
+		ev := eventAt(seq)
+		ev.Payload = json.RawMessage(`""`)
+		base := len(mustEncode(t, Event{SubscriptionID: cursor.id, Event: ev}))
+		ev.Payload = json.RawMessage(strconv.Quote(strings.Repeat("b", chunk-base)))
+		if err := server.Publish(testTree, ev, viewAt(seq)); err != nil {
+			t.Fatal(err)
+		}
+		if seq <= 2 {
+			if got := mustClientRead(t, c).(Event); got.Event.Seq != seq {
+				t.Fatal(got.Event.Seq)
+			}
+		}
+	}
+	mustHaveLiveQueue(t, server, cursor.id, 8, MaxStreamBytes)
+	publishAt(t, server, 9)
+	mustError(t, mustClientRead(t, c), cursor.id, "slow_consumer")
+	mustPing(t, c)
+}
+
+func TestEventsBatchExactWireLimit(t *testing.T) {
+	e := eventAt(1)
+	e.Payload = json.RawMessage(`""`)
+	batch := EventsBatch{SubscriptionID: "sub", TreeID: testTree, Events: []TreeEvent{e}}
+	space := MaxBatchBytes - len(mustEncode(t, batch))
+	batch.Events[0].Payload = json.RawMessage(strconv.Quote(strings.Repeat("a", space)))
+	if raw := mustEncode(t, batch); len(raw) != MaxBatchBytes {
+		t.Fatalf("batch size = %d", len(raw))
+	}
+	batch.Events[0].Payload = json.RawMessage(strconv.Quote(strings.Repeat("a", space+1)))
+	if _, err := EncodeFrame(batch); !errors.Is(err, ErrFrameSize) {
+		t.Fatalf("accepted oversized batch: %v", err)
+	}
+	single := mustEncode(t, Event{SubscriptionID: batch.SubscriptionID, Event: batch.Events[0]})
+	if len(single) > MaxBatchBytes || !StandaloneEvent(len(single)) {
+		t.Fatal("event at the envelope boundary must be sent and confirmed alone")
+	}
+}
+
+func TestEventsBatchLimitsAndCumulativeWindow(t *testing.T) {
+	server := testServer(t, &fakeHost{}, GroupCore)
+	seedAt(t, server, 0)
+	for seq := int64(1); seq <= 40; seq++ {
+		e := eventAt(seq)
+		switch seq {
+		case 33, 34:
+			e.Payload = json.RawMessage(strconv.Quote(strings.Repeat("b", 130<<10)))
+		case 35:
+			e.Payload = json.RawMessage(strconv.Quote(strings.Repeat("c", 600<<10)))
+		}
+		if err := server.Publish(testTree, e, viewAt(seq)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	peer, _ := startPeer(t, server, nil)
+	c := connectClient(t, peer)
+	cursor := subscribeClient(t, c, "batch", testTree, 0)
+	mustSubscribeResult(t, c, cursor, "replay", 40)
+	batch := func(first int64, n int) {
+		t.Helper()
+		frame, err := c.Read()
+		got, ok := frame.(EventsBatch)
+		if err != nil || !ok || got.SubscriptionID != cursor.id || got.TreeID != testTree || len(got.Events) != n || got.Events[0].Seq != first || c.FrameBytes() > MaxBatchBytes {
+			t.Fatalf("batch %d: %T %v, len=%d", first, frame, err, len(got.Events))
+		}
+		applyFrame(t, cursor, got)
+	}
+	batch(1, 16)
+	batch(17, 16)
+	ack := func(seq int64) {
+		if err := c.SubscribeApplied(cursor.id, seq); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ack(40) // received but never delivered
+	ack(8)  // partial prefix keeps both batches outstanding
+	mustPing(t, c)
+	ack(32)
+	batch(33, 1)
+	batch(34, 1)
+	ack(32)
+	ack(31)
+	mustPing(t, c)
+	ack(34)
+	single, err := c.Read()
+	if err != nil || single.(Event).Event.Seq != 35 || c.FrameBytes() <= MaxBatchBytes {
+		t.Fatal("lost legal oversized event", err)
+	}
+	applyFrame(t, cursor, single)
+	batch(36, 5)
+	ack(40)
+	mustPing(t, c)
 }
 
 func TestUnsubscribeReceiptEndsTheStream(t *testing.T) {
 	host := &fakeHost{}
-	server := testServer(t, host)
+	server := testServer(t, host, GroupCore)
 	seedAt(t, server, 0)
 	peer, gate, done := gatePeer(t, server, 3)
 	c := connectClient(t, peer)
@@ -448,8 +560,7 @@ func TestUnsubscribeReceiptEndsTheStream(t *testing.T) {
 	sendClient(t, c, "barrier", methodPing, Empty{})
 	publishAt(t, server, 3)
 	close(gate.release)
-	mustEvent(t, c, cursor, 1)
-	mustEvent(t, c, cursor, 2)
+	mustEvent(t, c, cursor, 1) // The unsent second event was retired.
 	if got := mustClientRead(t, c); got != (Result{RequestID: "unsub", Value: Empty{}}) {
 		t.Fatalf("unsubscribe receipt = %#v", got)
 	}
@@ -491,7 +602,7 @@ func (c *cutSnapshotConn) Write(p []byte) (int, error) {
 }
 
 func TestPartialSnapshotNeverAdvancesCursor(t *testing.T) {
-	server := testServer(t, &fakeHost{})
+	server := testServer(t, &fakeHost{}, GroupCore)
 	seedAt(t, server, 10)
 	peer, done := startPeer(t, server, func(conn net.Conn) net.Conn {
 		return &cutSnapshotConn{Conn: conn}

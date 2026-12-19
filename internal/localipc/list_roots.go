@@ -9,21 +9,6 @@ import (
 
 const maxListedRoots = 50
 
-type ListRootsParams struct {
-	Workspace string `json:"workspace"`
-}
-
-type ListRootsResult struct {
-	Roots     []RootSummary `json:"roots"`
-	Truncated bool          `json:"truncated"`
-	Partial   bool          `json:"partial"`
-}
-
-type RootSummary struct {
-	RootID    string `json:"root_id"`
-	UpdatedAt string `json:"updated_at"`
-}
-
 type listRootsHost interface {
 	ListRoots(context.Context, ListRootsParams) (ListRootsResult, error)
 }
@@ -50,9 +35,26 @@ func (v ListRootsResult) MarshalJSON() ([]byte, error) {
 	return json.Marshal(result(v))
 }
 
+func (o object) takeTreeKind(kind *string) error {
+	if o["tree_kind"] == nil {
+		*kind = TreeKindAgent
+		return nil
+	}
+	if err := o.take("tree_kind", kind); err != nil {
+		return err
+	}
+	if *kind != TreeKindAgent && *kind != TreeKindWorkflow {
+		return errors.New("localipc: invalid tree_kind")
+	}
+	return nil
+}
+
 func (r *RootSummary) UnmarshalJSON(raw []byte) error {
 	o, err := parseObject(raw)
 	if err != nil {
+		return err
+	}
+	if err := o.takeTreeKind(&r.TreeKind); err != nil {
 		return err
 	}
 	return o.decode(map[string]any{"root_id": &r.RootID, "updated_at": &r.UpdatedAt}, nil)

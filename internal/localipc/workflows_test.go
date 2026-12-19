@@ -55,29 +55,24 @@ func (h *workflowTestHost) WorkflowDelete(_ context.Context, p WorkflowDeletePar
 }
 
 func TestWorkflowGatesBeforeParams(t *testing.T) {
-	caps := []string{WorkflowsRead, WorkflowsManage, WorkflowsUse}
-	cli := []string{"tree", TurnSelection, TurnRules, HumanInteractions, LatestRoot}
-	tui := []string{"tree", RootView, LatestRoot, ListRoots, TurnSelection, HumanInteractions, TurnHandoff, RootHistory}
-	all := slices.Concat(cli, tui, caps)
-	for _, tc := range []struct {
-		minor               uint32
-		server, offer, want []string
-	}{
-		{6, all, slices.Concat(cli, caps), cli}, {7, all, tui, tui},
-		{7, []string{WorkflowsRead, WorkflowsUse}, caps, []string{WorkflowsRead, WorkflowsUse}},
-		{7, all, caps[1:2], caps[1:2]}, {7, all, caps[2:], caps[2:]},
+	other := []string{GroupCore}
+	all := []string{GroupCore, GroupWorkflows, GroupDiagnostics}
+	for _, tc := range []struct{ server, offer, want []string }{
+		{all, other, other},
+		{other, all[:2], other},
+		{all, []string{GroupDiagnostics}, []string{GroupDiagnostics}},
 	} {
 		h := &workflowTestHost{}
 		s := testServer(t, h, tc.server...)
 		peer, _ := startPeer(t, s, nil)
 		wire := &byteCountingConn{Conn: peer}
-		c, err := NewClient(wire, Hello{Major: 1, Minor: tc.minor, Capabilities: tc.offer})
+		c, err := NewClient(wire, Hello{Major: ProtocolMajor, Minor: ProtocolMinor, Capabilities: tc.offer})
 		if err != nil || !slices.Equal(c.Negotiated().Capabilities, sortedCapabilities(tc.want)) {
 			t.Fatalf("capabilities: %v", err)
 		}
 		before := wire.written
 		for _, method := range []string{WorkflowsList, WorkflowGet, WorkflowSave, WorkflowArchive, WorkflowDelete, WorkflowPreflight} {
-			if slices.Contains(tc.want, workflowCapability(method)) {
+			if slices.Contains(tc.want, Methods[method].Group) {
 				continue
 			}
 			if err := c.Send("a", method, nil); err != (Error{RequestID: "a", Code: "unsupported_command"}) || wire.written != before {
@@ -99,21 +94,21 @@ const brokenWorkflow = `{"schema_version":1,"workflow_id":"demo","display_name":
 func TestWorkflowStrictCodecAndDiagnostics(t *testing.T) {
 	const save = `{"scope":"global","workflow_id":"demo","expected_revision":"absent","workflow":` + brokenWorkflow + `}`
 	h := &workflowTestHost{}
-	s := testServer(t, h, WorkflowsManage, TurnRules)
+	s := testServer(t, h, GroupCore, GroupWorkflows)
 	for _, bad := range []string{
 		strings.Replace(save, `"node_id"`, `"\u006eode_id":"star","node_id"`, 1),
 		strings.Replace(save, `"kind"`, `"env":{},"kind"`, 1),
 		strings.Replace(save, "Demo", strings.Repeat("x", workflow.MaxWorkflowBytes), 1),
 		strings.Replace(save, "demo", "other", 1),
 	} {
-		_, peer := inspectionClient(t, s, WorkflowsManage)
+		_, peer := inspectionClient(t, s, GroupWorkflows)
 		sendConfigRaw(t, peer, testInstance, WorkflowSave, bad)
 		mustError(t, readPeer(t, peer), "", "protocol_error")
 	}
 	if h.calls.Load() != 0 || len(s.writes) != 0 {
 		t.Fatal("malformed declaration reached the host")
 	}
-	for _, caps := range [][]string{{WorkflowsManage}, {WorkflowsManage, TurnRules}} {
+	for _, caps := range [][]string{{GroupWorkflows}, {GroupWorkflows, GroupCore}} {
 		_, peer := inspectionClient(t, s, caps...)
 		sendConfigRaw(t, peer, testInstance, WorkflowSave, save)
 		got := mustError(t, readPeer(t, peer), "a", "workflow_invalid")
@@ -152,8 +147,8 @@ func TestWorkflowReadsAndWithdrawal(t *testing.T) {
 		t.Fatal(err)
 	}
 	h := &workflowTestHost{get: WorkflowGetResult{Scope: ref.Scope, Revision: ref.Revision, Workflow: w, Diagnostic: w.Validate().(*workflow.ValidationError)}}
-	s := testServer(t, h, WorkflowsRead, WorkflowsUse, WorkflowsManage)
-	c, _ := inspectionClient(t, s, WorkflowsRead, WorkflowsUse)
+	s := testServer(t, h, GroupWorkflows)
+	c, _ := inspectionClient(t, s, GroupWorkflows)
 	sendClient(t, c, "a", WorkflowsList, WorkflowsListParams{Scope: ref.Scope})
 	if got := mustClientRead(t, c).(Result).Value.(WorkflowsListResult); got.Workflows[0].Diagnostic.NodeID != "star" {
 		t.Fatal("lost list diagnostic")
@@ -166,7 +161,7 @@ func TestWorkflowReadsAndWithdrawal(t *testing.T) {
 	if got := mustClientRead(t, c).(Result).Value.(WorkflowPreflightResult); len(got.Nodes) != 3 || got.Ref != ref || len(s.writes) != 0 {
 		t.Fatal("wrong preflight or read retained a receipt")
 	}
-	c, _ = inspectionClient(t, s, WorkflowsManage)
+	c, _ = inspectionClient(t, s, GroupWorkflows)
 	target := WorkflowArchiveParams{Scope: ref.Scope, WorkflowID: ref.WorkflowID, ExpectedRevision: ref.Revision}
 	sendClient(t, c, "a", WorkflowArchive, target)
 	r := mustClientRead(t, c).(Result).Value.(WorkflowWriteResult).WorkflowWrite

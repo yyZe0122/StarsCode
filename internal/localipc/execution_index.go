@@ -12,11 +12,6 @@ import (
 	"github.com/yyZe0122/starscode/v2/internal/workflow"
 )
 
-const (
-	ProfileUsage     = "profile_usage"
-	ListWorkflowRuns = "list_workflow_runs"
-)
-
 type profileUsageHost interface {
 	ProfileUsage(context.Context, ProfileUsageParams) (UsagePage, error)
 }
@@ -25,60 +20,15 @@ type workflowRunsHost interface {
 	ListWorkflowRuns(context.Context, ListWorkflowRunsParams) (WorkflowRunsPage, error)
 }
 
-// Both queries page over trees, not the number of aggregates returned.
-type ProfileUsageParams struct {
-	AfterID string `json:"after_id,omitempty"`
-	Limit   int    `json:"limit,omitempty"`
-}
-
-type ListWorkflowRunsParams ListSessionsParams
-
-type ProfileUsageKey struct {
-	Kind         agentprofile.Kind `json:"kind"`
-	Scope        driver.Scope      `json:"scope"`
-	ProfileID    string            `json:"profile_id"`
-	WorkspaceKey string            `json:"workspace_key,omitempty"`
-}
-
-type ProfileUsageSummary struct {
-	ProfileUsageKey
-	Calls         int64 `json:"calls,string"`
-	ReportedCalls int64 `json:"reported_calls,string"`
-	TotalTokens   int64 `json:"total_tokens,omitempty,string"`
-}
-
-type UsagePage struct {
-	Usage       []ProfileUsageSummary `json:"usage"`
-	Partial     bool                  `json:"partial"`
-	NextAfterID string                `json:"next_after_id,omitempty"`
-}
-
-type WorkflowRun struct {
-	TreeID             string           `json:"tree_id"`
-	HeadSeq            int64            `json:"head_seq,string"`
-	StateSeq           int64            `json:"state_seq,string"`
-	UpdatedAt          string           `json:"updated_at"`
-	WorkflowRef        workflow.Ref     `json:"workflow_ref"`
-	LastRunID          string           `json:"last_run_id"`
-	State              WorkflowState    `json:"state"`
-	InteractionPending bool             `json:"interaction_pending"`
-	Pending            *WorkflowPending `json:"pending,omitempty"`
-	Current            *WorkflowCurrent `json:"current,omitempty"`
-}
-
-type WorkflowCurrent struct {
-	NodeID       string `json:"node_id"`
-	Status       string `json:"status"`
-	AttemptNo    int    `json:"attempt_no"`
-	TaskID       string `json:"task_id"`
-	RunID        string `json:"run_id"`
-	AdmissionSeq int64  `json:"admission_seq,string"`
-}
-
-type WorkflowRunsPage struct {
-	Runs        []WorkflowRun `json:"runs"`
-	Partial     bool          `json:"partial"`
-	NextAfterID string        `json:"next_after_id,omitempty"`
+func decodeListWorkflowRunsParams(o object) (ListWorkflowRunsParams, error) {
+	p := ListWorkflowRunsParams{Limit: WorkspaceIndexLimit}
+	if o.decode(map[string]any{"workspace": (*unicodeText)(&p.Workspace)}, map[string]any{
+		"after_id": &p.AfterID, "limit": &p.Limit,
+	}) != nil || p.Workspace == "" || p.Limit < 1 || p.Limit > WorkspaceIndexLimit ||
+		o["after_id"] != nil && !hexIDPattern.MatchString(p.AfterID) {
+		return ListWorkflowRunsParams{}, errIndexParams
+	}
+	return p, nil
 }
 
 func executionIndexMethod(method string) bool {
@@ -94,18 +44,6 @@ func SafeIndexError(problem Error) Error {
 		problem.Code = "command_failed"
 	}
 	return Error{RequestID: problem.RequestID, Code: problem.Code}
-}
-
-func executionIndexAllowed(method string, caps []string) bool {
-	switch method {
-	case ModelUsage:
-		return slices.Contains(caps, ModelUsage)
-	case ProfileUsage:
-		return slices.Contains(caps, ProfileUsage) && slices.Contains(caps, AgentProfilesRead)
-	case ListWorkflowRuns:
-		return slices.Contains(caps, ListWorkflowRuns) && slices.Contains(caps, WorkspaceIndex) && slices.Contains(caps, WorkflowsView)
-	}
-	return true
 }
 
 func decodeProfileUsageParams(o object) (ProfileUsageParams, error) {

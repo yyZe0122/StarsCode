@@ -8,31 +8,6 @@ const (
 	maxHistoryInputBytes    = 1 << 20
 )
 
-// HistoryInput describes the archived text, including only the retained
-// prefix for a truncated delegation. Private storage references stay in Core.
-type HistoryInput struct {
-	Kind  string `json:"kind"`
-	State string `json:"state"`
-	Text  string `json:"text,omitempty"`
-	Bytes int    `json:"bytes,omitempty"`
-}
-
-type HistoryInputReadParams struct {
-	Workspace    string `json:"workspace"`
-	TreeID       string `json:"tree_id"`
-	RunID        string `json:"run_id"`
-	TaskID       string `json:"task_id"`
-	AdmissionSeq int64  `json:"admission_seq,string"`
-	HeadSeq      int64  `json:"head_seq,string"`
-	Offset       int    `json:"offset"`
-}
-
-type HistoryInputReadResult struct {
-	Text       string `json:"text"`
-	NextOffset int    `json:"next_offset"`
-	EOF        bool   `json:"eof"`
-}
-
 func decodeHistoryInputReadParams(o object) (HistoryInputReadParams, error) {
 	var p HistoryInputReadParams
 	if o.decode(map[string]any{

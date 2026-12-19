@@ -123,23 +123,21 @@ func TestHandoffImportManifestAndProbe(t *testing.T) {
 }
 
 func TestHandoffPreviewRejectsWrongReply(t *testing.T) {
-	caps := []string{TurnSelection, TurnHandoff}
-	hello := Hello{Major: 1, Minor: 7, Capabilities: caps}
-	ack := HelloAck{Major: 1, Minor: 7, InstanceID: testInstance, Capabilities: caps}
+	caps := []string{GroupCore}
+	hello := Hello{Major: ProtocolMajor, Minor: ProtocolMinor, Capabilities: caps}
+	ack := HelloAck{Mode: ModePersistent, Major: ProtocolMajor, Minor: ProtocolMinor, InstanceID: testInstance, Capabilities: caps}
 	peer, client, err := handshakeWithTestPeer(t, hello, mustEncode(t, ack))
 	if err != nil {
 		t.Fatal(err)
 	}
 	v := sharedTestPreview()
-	r := TurnHandoffResult{Handoff: &TurnHandoffRecord{HandoffMetadata: v.HandoffMetadata, State: HandoffUnconfirmed, Effective: v.Source,
-		Import: &HandoffImport{Mode: "local"}}}
 	v.Plan = nil
 	v.Body = strings.Repeat("x", MaxPayloadBytes)
 	v.Bytes, v.SHA256 = len(v.Body), fmt.Sprintf("%x", sha256.Sum256([]byte(v.Body)))
 	for _, tc := range []struct {
 		id    string
 		value any
-	}{{"other", v}, {"id", v}, {"id", r}} {
+	}{{"other", v}, {"id", v}, {"id", Empty{}}} {
 		sent := make(chan error, 1)
 		go func() { sent <- client.Send("id", GetTurnHandoff, RunParams{TreeID: testTree, RunID: testInstance}) }()
 		readPeer(t, peer)
@@ -206,6 +204,8 @@ func TestHandoffEscapedPayloadBoundaries(t *testing.T) {
 	p.Workspace, p.Body = "work", &start.Handoff.Body
 	oversized(request(PrepareHandoff, p))
 	start.Handoff, start.Input = nil, input
+	mustEncode(t, request(methodStartTurn, start))
+	start.Input += "x"
 	oversized(request(methodStartTurn, start))
 	oversized(Error{RequestID: "full", Code: "invalid_handoff", Detail: input})
 }
@@ -225,8 +225,9 @@ func (h *waitingPreviewHost) PrepareHandoff(p PrepareHandoffParams) (PrepareHand
 func TestHandoffPreviewSlotsAndSlowWriter(t *testing.T) {
 	h := &waitingPreviewHost{entered: make(chan struct{}, 4), release: make(chan struct{}, 2)}
 	defer close(h.release)
-	s := testServer(t, h, TurnSelection, TurnHandoff)
-	c, peer := inspectionClient(t, s, TurnSelection, TurnHandoff)
+	s := testServer(t, h, GroupCore)
+	seedAt(t, s, 1)
+	c, peer := inspectionClient(t, s, GroupCore)
 	p := PrepareHandoffParams{Workspace: "work", TreeID: testTree, Driver: "native", Model: "desk/model", Body: new("draft")}
 	for _, id := range []string{"first", "second"} {
 		sendClient(t, c, id, PrepareHandoff, p)
@@ -278,9 +279,10 @@ func TestHandoffPreviewSlotsAndSlowWriter(t *testing.T) {
 func TestHandoffDisconnectStopsPreviewWaiters(t *testing.T) {
 	h := &waitingPreviewHost{entered: make(chan struct{}, 2), release: make(chan struct{})}
 	defer close(h.release)
-	s := testServer(t, h, TurnSelection, TurnHandoff)
+	s := testServer(t, h, GroupCore)
+	seedAt(t, s, 1)
 	peer, done := startPeer(t, s, nil)
-	c, err := NewClient(peer, Hello{Major: 1, Minor: 7, Capabilities: []string{TurnSelection, TurnHandoff}})
+	c, err := NewClient(peer, Hello{Major: ProtocolMajor, Minor: ProtocolMinor, Capabilities: []string{GroupCore}})
 	if err != nil {
 		t.Fatal(err)
 	}
