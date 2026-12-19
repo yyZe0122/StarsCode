@@ -1,28 +1,28 @@
 # 安装与启动
 
-[StarsCode v2.2.0 发布页](https://github.com/yyZe0122/StarsCode/releases/tag/v2.2.0) · [双语更新说明](../history/changelog/v2.2.0.md) · [升级前核对](#升级前核对)
+[StarsCode v2.2.1 发布页](https://github.com/yyZe0122/StarsCode/releases/tag/v2.2.1) · [双语更新说明](../history/changelog/v2.2.1.md) · [升级前核对](#升级前核对)
 
-> **首次发送前，请核对[权限与工具规则](configuration.md#权限档位与工具规则)。** v2.2.0 的普通新对话、手动续聊与群星工作流默认使用 Full Access。程序可以当前系统账户直接执行命令、写入工作区外的文件。需要审批时，请先配置 `ask` 或把[官方连接权限](configuration.md#官方连接权限)改为“按需审批”并保存。
+> **首次发送前，请核对[权限与工具规则](configuration.md#权限档位与工具规则)。** v2.2 的普通新对话、手动续聊与群星工作流默认使用 Full Access。程序可以当前系统账户直接执行命令、写入工作区外的文件。需要审批时，请先配置 `ask` 或把[官方连接权限](configuration.md#官方连接权限)改为“按需审批”并保存。
 
-## 下载 v2.2.0
+## 下载 v2.2.1
 
-[Windows x64 桌面安装包（未签名）](https://github.com/yyZe0122/StarsCode/releases/download/v2.2.0/starscode-desktop_2.2.0_windows_amd64_unsigned.exe) · [SHA-256 校验清单](https://github.com/yyZe0122/StarsCode/releases/download/v2.2.0/checksums.txt)
+[Windows x64 桌面安装包（未签名）](https://github.com/yyZe0122/StarsCode/releases/download/v2.2.1/starscode-desktop_2.2.1_windows_amd64_unsigned.exe) · [SHA-256 校验清单](https://github.com/yyZe0122/StarsCode/releases/download/v2.2.1/checksums.txt)
 
 要使用图形界面，请按 [Windows 桌面安装步骤](#windows-桌面安装包)操作。只使用 CLI 和 TUI 时，按操作系统和处理器选择一份终端包。macOS 的 Apple 芯片用 arm64，Intel 芯片用 amd64。
 
 | 终端版 | x64 (amd64) | arm64 |
 | --- | --- | --- |
-| Windows | [ZIP](https://github.com/yyZe0122/StarsCode/releases/download/v2.2.0/starscode_2.2.0_windows_amd64.zip) | [ZIP](https://github.com/yyZe0122/StarsCode/releases/download/v2.2.0/starscode_2.2.0_windows_arm64.zip) |
-| macOS | [tar.gz](https://github.com/yyZe0122/StarsCode/releases/download/v2.2.0/starscode_2.2.0_darwin_amd64.tar.gz) | [tar.gz](https://github.com/yyZe0122/StarsCode/releases/download/v2.2.0/starscode_2.2.0_darwin_arm64.tar.gz) |
-| Linux | [tar.gz](https://github.com/yyZe0122/StarsCode/releases/download/v2.2.0/starscode_2.2.0_linux_amd64.tar.gz) | [tar.gz](https://github.com/yyZe0122/StarsCode/releases/download/v2.2.0/starscode_2.2.0_linux_arm64.tar.gz) |
+| Windows | [ZIP](https://github.com/yyZe0122/StarsCode/releases/download/v2.2.1/starscode_2.2.1_windows_amd64.zip) | [ZIP](https://github.com/yyZe0122/StarsCode/releases/download/v2.2.1/starscode_2.2.1_windows_arm64.zip) |
+| macOS | [tar.gz](https://github.com/yyZe0122/StarsCode/releases/download/v2.2.1/starscode_2.2.1_darwin_amd64.tar.gz) | [tar.gz](https://github.com/yyZe0122/StarsCode/releases/download/v2.2.1/starscode_2.2.1_darwin_arm64.tar.gz) |
+| Linux | [tar.gz](https://github.com/yyZe0122/StarsCode/releases/download/v2.2.1/starscode_2.2.1_linux_amd64.tar.gz) | [tar.gz](https://github.com/yyZe0122/StarsCode/releases/download/v2.2.1/starscode_2.2.1_linux_arm64.tar.gz) |
 
 下载后，在文件所在目录运行对应系统的命令，把示例文件名换成实际包名。将结果与 `checksums.txt` 中同名文件的 SHA-256 比对。若有差异，请停止安装。
 
 | 系统 | 计算 SHA-256 |
 | --- | --- |
-| Windows PowerShell | `Get-FileHash -Algorithm SHA256 -LiteralPath .\starscode_2.2.0_windows_amd64.zip` |
-| macOS | `shasum -a 256 starscode_2.2.0_darwin_arm64.tar.gz` |
-| Linux | `sha256sum starscode_2.2.0_linux_amd64.tar.gz` |
+| Windows PowerShell | `Get-FileHash -Algorithm SHA256 -LiteralPath .\starscode_2.2.1_windows_amd64.zip` |
+| macOS | `shasum -a 256 starscode_2.2.1_darwin_arm64.tar.gz` |
+| Linux | `sha256sum starscode_2.2.1_linux_amd64.tar.gz` |
 
 解压核对过的终端包，将 `starscode`（Windows 为 `starscode.exe`）所在目录加入 `PATH`，或直接用程序路径。包内附双语 README、许可证、配置示例、Schema 和用户安装脚本。首次使用请按[首次启动](#首次启动)设置模型。
 
@@ -651,18 +651,18 @@ Native、Codex、Claude Code、ACP（Kimi Code 或通用程序）和 Antigravity
 
 ## 下载发布包的安装器
 
-下列安装脚本下载并校验终端归档。要固定为 v2.2.0，可在仓库根目录或终端包解压目录执行相应命令。桌面端请使用[完整安装包](#windows-桌面安装包)。
+下列安装脚本下载并校验终端归档。要固定为 v2.2.1，可在仓库根目录或终端包解压目录执行相应命令。桌面端请使用[完整安装包](#windows-桌面安装包)。
 
 Linux / macOS：
 
 ```sh
-STARSCODE_VERSION=v2.2.0 sh packaging/scripts/install-user.sh
+STARSCODE_VERSION=v2.2.1 sh packaging/scripts/install-user.sh
 ```
 
 Windows PowerShell：
 
 ```powershell
-./packaging/scripts/install.ps1 -Version v2.2.0
+./packaging/scripts/install.ps1 -Version v2.2.1
 ```
 
 安装器创建缺失的配置和 `env`，保留已有文件。再次运行会安装当前选定版本，可用于更新。
@@ -676,7 +676,7 @@ Windows PowerShell：
 
 脚本内置的下载目标是 `yyZe0122/StarsCode`。请先确认目标仓库已提供所需版本。版本默认 `latest`，找不到正式版标签时查询发布列表。Unix 安装器更新 shell rc 中的 PATH。Windows 安装器更新用户 PATH，设置 `STARSCODE_NO_PATH_UPDATE=1` 可跳过该步骤。修改后重新打开终端。
 
-如需按脚本的默认规则选择版本，请省略命令中的 `STARSCODE_VERSION=v2.2.0` 或 `-Version v2.2.0`，并确认当前环境没有另设 `STARSCODE_VERSION`。
+如需按脚本的默认规则选择版本，请省略命令中的 `STARSCODE_VERSION=v2.2.1` 或 `-Version v2.2.1`，并确认当前环境没有另设 `STARSCODE_VERSION`。
 
 `STARSCODE_CONFIG_DIR` / `-ConfigDir` 只用于安装器。使用自定义配置目录时，将运行环境的 `STARSCODE_HOME` 也设为同一路径。
 

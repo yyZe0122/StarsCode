@@ -1,12 +1,12 @@
 # StarsCode Wiki
 
-[下载 StarsCode v2.2.0](installation.md#下载-v220) · [发布说明](../history/changelog/v2.2.0.md) · [升级前核对](installation.md#升级前核对)
+[下载 StarsCode v2.2.1](installation.md#下载-v221) · [发布说明](../history/changelog/v2.2.1.md) · [升级前核对](installation.md#升级前核对)
 
 Windows [桌面工作台](installation.md#切换工作台)有两个主面板。**Agent** 用于对话和委派，**群星** 用于运行星链、管理角色和编辑工作流。Windows、macOS 和 Linux 也可使用 [CLI 与 TUI](usage.md)。三端共用按需启动的本机 Core。
 
-> **请同步升级桌面端、终端和 Core。** v2.2.0 的普通新对话、手动续聊与群星工作流默认使用 [Full Access](configuration.md#权限档位与工具规则)，可以直接执行命令和写入工作区外的文件。首次发送前请核对[官方连接权限](configuration.md#官方连接权限)。Codex、Claude Code、Kimi Code 和 Antigravity CLI 默认请求完全授权，包括未填写 `permission_mode` 的已有连接。需要审批时，先改为“按需审批”并确认自动保存成功。[通用 ACP](configuration.md#通用-acp-程序) 由程序管理权限。
+> **请同步升级桌面端、终端和 Core。** v2.2 的普通新对话、手动续聊与群星工作流默认使用 [Full Access](configuration.md#权限档位与工具规则)，可以直接执行命令和写入工作区外的文件。首次发送前请核对[官方连接权限](configuration.md#官方连接权限)。Codex、Claude Code、Kimi Code 和 Antigravity CLI 默认请求完全授权，包括未填写 `permission_mode` 的已有连接。需要审批时，先改为“按需审批”并确认自动保存成功。[通用 ACP](configuration.md#通用-acp-程序) 由程序管理权限。
 
-**v2.2.0** 默认使用曜石黑，提供 [6 套配色与跟随系统](configuration.md#外观与字体)。[全窗口设置](configuration.md#桌面设置)支持串行自动保存。进入智能体提供方页时按需检查版本和账户，结果在内存中缓存 5 分钟。用量访问默认开启，可按实例关闭，配额不在后台轮询。
+**v2.2** 默认使用曜石黑，提供 [6 套配色与跟随系统](configuration.md#外观与字体)。[全窗口设置](configuration.md#桌面设置)支持串行自动保存。进入智能体提供方页时按需检查版本和账户，结果在内存中缓存 5 分钟。用量访问默认开启，可按实例关闭，配额不在后台轮询。
 
 双击 `docs/wiki/index.html` 可离线阅读和搜索。在仓库根目录运行 `start-wiki.cmd` 或 `python scripts/serve_wiki.py` 可本地预览。
 
