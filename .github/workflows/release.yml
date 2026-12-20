@@ -127,7 +127,7 @@ jobs:
 
           ./scripts/package-desktop.ps1 -Tag $env:GITHUB_REF_NAME
           $version = $env:GITHUB_REF_NAME.Substring(1)
-          $name = "starscode-desktop_${version}_windows_amd64_unsigned.exe"
+          $name = "StarsCode-Desktop-${version}-Windows-x64-Setup.exe"
           $path = "desktop/src-tauri/target/installer/$name"
           $file = Get-Item -LiteralPath $path
           if ($file.PSIsContainer -or $file.Name -cne $name -or $file.Length -eq 0) {
@@ -253,7 +253,7 @@ jobs:
         env:
           DESKTOP_SHA256: ${{ needs.desktop.outputs.sha256 }}
         run: |
-          installer="$RUNNER_TEMP/release-desktop/starscode-desktop_${GITHUB_REF_NAME#v}_windows_amd64_unsigned.exe"
+          installer="$RUNNER_TEMP/release-desktop/StarsCode-Desktop-${GITHUB_REF_NAME#v}-Windows-x64-Setup.exe"
           [[ "$(find "$RUNNER_TEMP/release-desktop" -mindepth 1 -print)" == "$installer" ]]
           [[ -f "$installer" && ! -L "$installer" && "$DESKTOP_SHA256" =~ ^[0-9a-f]{64}$ ]]
           printf '%s  %s\n' "$DESKTOP_SHA256" "$installer" | sha256sum --check --strict -

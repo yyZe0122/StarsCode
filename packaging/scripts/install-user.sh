@@ -199,7 +199,20 @@ EOF
 TAG=$(resolve_tag)
 VER_NUM=${TAG#v}
 
-ASSET="starscode_${VER_NUM}_${OS}_${ARCH}.tar.gz"
+case "$TAG" in
+  v2.0.0|v2.1.0|v2.2.1)
+    ASSET="starscode_${VER_NUM}_${OS}_${ARCH}.tar.gz"
+    ;;
+  *)
+    case "$OS/$ARCH" in
+      linux/amd64) TARGET=Linux-x64 ;;
+      linux/arm64) TARGET=Linux-ARM64 ;;
+      darwin/amd64) TARGET=macOS-Intel ;;
+      darwin/arm64) TARGET=macOS-AppleSilicon ;;
+    esac
+    ASSET="StarsCode-CLI-${VER_NUM}-${TARGET}.tar.gz"
+    ;;
+esac
 BASE_URL="https://github.com/${REPOSITORY}/releases/download/${TAG}"
 
 echo "Installing StarsCode ${TAG} (${OS}/${ARCH}) ..."
@@ -214,9 +227,15 @@ trap 'exit 1' HUP INT TERM
 fetch "$BASE_URL/$ASSET" "$TMP_DIR/$ASSET"
 fetch "$BASE_URL/checksums.txt" "$TMP_DIR/checksums.txt"
 
-EXPECTED=$(awk -v file="$ASSET" '$2 == file || $2 == "*" file { print $1; exit }' "$TMP_DIR/checksums.txt")
-if [ -z "$EXPECTED" ]; then
-  echo "No checksum entry found for $ASSET." >&2
+if ! EXPECTED=$(LC_ALL=C awk -v file="$ASSET" '
+    length($1) != 64 || $1 !~ /^[0-9a-f]+$/ || $0 != $1 "  " $2 { exit 1 }
+    tolower($2) == tolower(file) {
+      if ($2 != file || found++) exit 1
+      print $1
+    }
+    END { if (!found) exit 1 }
+  ' "$TMP_DIR/checksums.txt"); then
+  echo "Invalid checksum list or missing entry for $ASSET." >&2
   exit 1
 fi
 

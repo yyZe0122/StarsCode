@@ -10,6 +10,10 @@ fn staged_arguments_are_closed_and_pinned_to_the_stable_pair() {
     let check = |a: &[&str]| staged::arguments(a, "2.10.0", Some(&core));
     let (ticket, setup) = check(&args).unwrap();
     assert_eq!(ticket.token(), token);
+    assert!(ticket.installer().unwrap().ends_with(format!(
+        r"StarsCode-Update-{}\StarsCode-Desktop-2.10.0-Windows-x64-Setup.exe",
+        ticket.nonce
+    )));
     assert_eq!(setup, 56);
     assert!(check(&args[1..]).is_err());
     let mut longer = args.to_vec();

@@ -5,7 +5,7 @@ use super::*;
 use release::{digest, modulus};
 
 const VERSION: &str = "2.10.0";
-const INSTALLER: &str = "starscode-desktop_2.10.0_windows_amd64_unsigned.exe";
+const INSTALLER: &str = "StarsCode-Desktop-2.10.0-Windows-x64-Setup.exe";
 pub(super) const PACKAGE: &[u8] = b"StarsCode desktop test installer\n";
 const NOTES: &str = "# StarsCode v2.10.0\r\n\r\n## Highlights\r\n\r\n- Update Windows\r\n\r\n## 主要变化\r\n\r\n- 桌面更新\r\n\r\n";
 
@@ -34,18 +34,25 @@ fn asset(id: u64, name: &str, data: &[u8]) -> Value {
 
 pub(super) fn metadata() -> (Value, Vec<u8>) {
     let mut assets = vec![asset(10, INSTALLER, PACKAGE)];
-    for os in ["darwin", "linux", "windows"] {
-        for arch in ["amd64", "arm64"] {
-            let ext = if os == "windows" { "zip" } else { "tar.gz" };
-            assets.push(asset(
-                10 + assets.len() as u64,
-                &format!("starscode_{VERSION}_{os}_{arch}.{ext}"),
-                b"archive",
-            ));
-        }
+    for suffix in [
+        "macOS-Intel.tar.gz",
+        "macOS-AppleSilicon.tar.gz",
+        "Linux-x64.tar.gz",
+        "Linux-ARM64.tar.gz",
+        "Windows-x64.zip",
+        "Windows-ARM64.zip",
+    ] {
+        assets.push(asset(
+            10 + assets.len() as u64,
+            &format!("StarsCode-CLI-{VERSION}-{suffix}"),
+            b"archive",
+        ));
     }
+    // Only the manifest is sorted. The REST response has independent asset positions.
+    let mut packages: Vec<_> = assets.iter().collect();
+    packages.sort_unstable_by_key(|item| item["name"].as_str().unwrap());
     let mut manifest = String::new();
-    for item in &assets {
+    for item in packages {
         manifest.push_str(&format!(
             "{}  {}\n",
             &item["digest"].as_str().unwrap()[7..],
@@ -201,6 +208,16 @@ fn strict_tag_and_release_metadata_allow_only_the_complete_published_release() {
         (2, "id", json!(0)),
         (2, "id", json!(20)),
         (3, "name", json!(INSTALLER)),
+        (2, "name", json!("StarsCode-CLI-2.10.0-Windows-arm64.zip")),
+        (3, "name", json!("starscode_2.10.0_windows_amd64.zip")),
+        (1, "name", json!(format!("{INSTALLER}.SIG"))),
+        (8, "name", json!(INSTALLER.replace("x64", "ARM64"))),
+        (8, "name", json!(INSTALLER.replace(VERSION, "2.9.0"))),
+        (
+            8,
+            "name",
+            json!("starscode-desktop_2.10.0_windows_amd64_unsigned.exe"),
+        ),
         (8, "name", json!("other.exe")),
         (8, "size", json!((256 << 20) + 1)),
         (0, "size", json!((16 << 10) + 1)),
@@ -240,14 +257,20 @@ fn recheck_binds_release_and_all_assets_not_received_urls_or_order() {
     let mut changed = manifest.clone();
     changed[0] = if changed[0] == b'0' { b'1' } else { b'0' };
     assert!(release.check_manifest(&changed).is_err());
-    let (mut changed_metadata, _) = metadata();
-    changed_metadata["assets"][0] = asset(21, "checksums.txt", &changed);
-    assert!(
-        parse(&changed_metadata)
-            .unwrap()
-            .check_manifest(&changed)
-            .is_err()
-    );
+    let text = String::from_utf8(manifest).unwrap();
+    let mut lines: Vec<_> = text.split_inclusive('\n').collect();
+    lines.swap(0, 1);
+    let extra = format!("{text}{}  {INSTALLER}.sig\n", digest(&signature()));
+    for invalid in [changed, lines.concat().into_bytes(), extra.into_bytes()] {
+        let (mut changed_metadata, _) = metadata();
+        changed_metadata["assets"][0] = asset(21, "checksums.txt", &invalid);
+        assert!(
+            parse(&changed_metadata)
+                .unwrap()
+                .check_manifest(&invalid)
+                .is_err()
+        );
+    }
     assert!(release.installer().check(PACKAGE));
     assert!(!release.installer().check(b"other"));
 }

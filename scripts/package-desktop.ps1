@@ -75,7 +75,7 @@ if ($updateKey) {
 }
 
 $out = Join-Path $root 'desktop\src-tauri\target\installer'
-$installer = Join-Path $out "starscode-desktop_${version}_windows_amd64_unsigned.exe"
+$installer = Join-Path $out "StarsCode-Desktop-${version}-Windows-x64-Setup.exe"
 $scratch = Join-Path $out ([guid]::NewGuid().ToString('N'))
 $setup = Join-Path $scratch ([IO.Path]::GetFileName($installer))
 $entries = @(

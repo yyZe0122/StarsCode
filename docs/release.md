@@ -8,8 +8,10 @@ The local command validates the committed release, creates an annotated tag if n
 
 Complete these steps **before pushing the first stable tag**. A local preview cannot inspect the repository settings. Prereleases and snapshots need no signing credentials.
 
-1. Give an independent key custodian control of the desktop signing key. Use a dedicated RSA-3072 key with public exponent 65537. Keep the encrypted original and recovery copy in restricted storage outside the checkout, runner caches and release artifacts. Never reuse Git, package, deployment or Authenticode credentials. Limit who can edit Actions variables, workflows, signing tools and environment protections. Require review for changes to `main` and restrict creation, movement and deletion of `v*` tags.
-2. In GitHub **Settings → Environments**, create `desktop-update-signing`. Restrict deployments to selected **tags** matching `v*`. Require independent reviewers, prevent self-review and disable administrator bypass. Give reviewers the tagged commit, workflow changes, installer artifact ID and Windows SHA-256 to check before approval. Decline requests from other workflows or unexpected commits. Keep these protections active before adding the secret.
+1. Use a dedicated RSA-3072 key with public exponent 65537. Keep the encrypted backup in restricted storage outside the checkout, runner caches and release artifacts. Never reuse Git, package, deployment or Authenticode credentials. Limit who can edit Actions variables, workflows, signing tools and environment protections. Review changes to `main` and restrict creation, movement and deletion of `v*` tags.
+2. In GitHub **Settings → Environments**, create `desktop-update-signing`. Restrict deployments to selected **tags** matching `v*`, enable required reviewers and disable administrator bypass before adding the secret. Approval must be manual for each signing job. Verify the Release workflow, tagged commit, workflow changes, installer artifact ID and Windows SHA-256 before approving. Decline requests from other workflows or unexpected commits.
+   - **Multiple maintainers (recommended).** Assign an independent key custodian and reviewer. Enable **Prevent self-review** so the person who triggered the run cannot approve it.
+   - **Single maintainer.** Designate the maintainer as the required reviewer and leave **Prevent self-review** off. The maintainer must inspect and approve that specific build. This retains the manual gate but provides no second-person review.
 3. In **Settings → Secrets and variables → Actions → Variables**, set the repository variable `STARSCODE_UPDATE_PUBLIC_KEY` to the standard Base64 encoding of the **384-byte unsigned big-endian modulus**. Use the padded alphabet with no line breaks. For 384 bytes the result is 512 characters with no trailing `=`. Supply only the modulus. Exclude any ASN.1 sign byte, exponent or PEM envelope. Compare it with the custodian's copy.
 4. In **Settings → Environments → desktop-update-signing → Environment secrets**, add `STARSCODE_UPDATE_PRIVATE_KEY`. Its value is single-line standard Base64 of the matching unencrypted PKCS#8 DER. Transfer it directly from the custodian's controlled tool to the environment secret. Keep it out of repository and organization secrets, command arguments, shell history, working files and logs. Only the signing step needs it. The workflow fails if the pair does not match.
 
@@ -47,7 +49,7 @@ Describe the user-visible changes and any migration requirements.
 
 ## Assets
 
-Six CLI/TUI archives cover Linux, macOS and Windows on amd64 and arm64.
+Choose x64 for Intel or AMD PCs, ARM64 for ARM PCs, and Intel or AppleSilicon for Macs.
 The Windows x64 installer runs for the current user and has no Authenticode signature.
 Stable desktop updates carry a separate .sig file. Use checksums.txt for the seven packages.
 ~~~
@@ -104,7 +106,7 @@ npm --prefix desktop/ui ci
 .\scripts\package-desktop.ps1
 ~~~
 
-[Packaging](../scripts/package-desktop.ps1) calls the [paired build](../scripts/build-desktop.ps1) with the npm and Cargo lockfiles, then inspects the NSIS contents with 7-Zip without running the installer. It writes `desktop/src-tauri/target/installer/starscode-desktop_<Version>_windows_amd64_unsigned.exe` and prints its SHA-256. Without `-Tag`, the version is the desktop Cargo version followed by `-candidate.g` and the first 12 hex digits of the commit. For a tagged build, pass an existing tag pointing at `HEAD`. For example, `-Tag v1.2.3-rc.1` keeps the full `1.2.3-rc.1` version. A local build does not install or publish the app.
+[Packaging](../scripts/package-desktop.ps1) calls the [paired build](../scripts/build-desktop.ps1) with the npm and Cargo lockfiles, then inspects the NSIS contents with 7-Zip without running the installer. It writes `desktop/src-tauri/target/installer/StarsCode-Desktop-<Version>-Windows-x64-Setup.exe` and prints its SHA-256. Without `-Tag`, the version is the desktop Cargo version followed by `-candidate.g` and the first 12 hex digits of the commit. For a tagged build, pass an existing tag pointing at `HEAD`. For example, `-Tag v1.2.3-rc.1` keeps the full `1.2.3-rc.1` version. A local build does not install or publish the app.
 
 ## Release workflow
 
@@ -118,16 +120,16 @@ General [CI](../.github/workflows/ci.yml) runs on branch pushes and pull request
 
 ## Assets and authentication
 
-Every release contains the following eight assets. A stable release also includes a ninth file, `starscode-desktop_VERSION_windows_amd64_unsigned.exe.sig`. `VERSION` omits the leading `v` and retains any prerelease suffix.
+Starting with v2.3.0, every release contains the following eight assets. A stable release also includes a ninth file, `StarsCode-Desktop-VERSION-Windows-x64-Setup.exe.sig`. `VERSION` omits the leading `v` and retains any prerelease suffix. Windows and Linux use `x64` for Intel and AMD 64-bit PCs and `ARM64` for ARM PCs. The Mac archives distinguish Apple silicon from Intel.
 
 ~~~text
-starscode_VERSION_linux_amd64.tar.gz
-starscode_VERSION_linux_arm64.tar.gz
-starscode_VERSION_darwin_amd64.tar.gz
-starscode_VERSION_darwin_arm64.tar.gz
-starscode_VERSION_windows_amd64.zip
-starscode_VERSION_windows_arm64.zip
-starscode-desktop_VERSION_windows_amd64_unsigned.exe
+StarsCode-CLI-VERSION-Linux-ARM64.tar.gz
+StarsCode-CLI-VERSION-Linux-x64.tar.gz
+StarsCode-CLI-VERSION-Windows-ARM64.zip
+StarsCode-CLI-VERSION-Windows-x64.zip
+StarsCode-CLI-VERSION-macOS-AppleSilicon.tar.gz
+StarsCode-CLI-VERSION-macOS-Intel.tar.gz
+StarsCode-Desktop-VERSION-Windows-x64-Setup.exe
 checksums.txt
 ~~~
 
@@ -135,7 +137,9 @@ checksums.txt
 
 For `latest`, the standalone CLI installers use the exact `vX.Y.Z` tag of a published, stable release. Only an explicit version (`-Version` or `STARSCODE_VERSION`) may omit the leading `v` or select a prerelease. The [PowerShell installer](../packaging/scripts/install.ps1) creates missing configuration templates as UTF-8 without a BOM and never imports values from the `env` file into the calling process. The [Unix installer](../packaging/scripts/install-user.sh) uses `0750` only when creating the configuration directory, preserves existing permissions and atomically replaces the executable using a temporary file in the destination directory.
 
-One `checksums.txt` lists exactly seven SHA-256 digests, one for each Go archive and one for the installer. Only `release.extra_files` includes the detached signature. Before creating the release, GoReleaser's header template compares the generated list with the Windows digest and the hashes of all six nonempty archives. It also checks the stable signature file against the verified copy's digest. A mismatch stops publication.
+Use the current installer scripts to download v2.3.0 or later. Older scripts only recognize the previous names. After resolving the tag, both scripts select the previous naming scheme only for `v2.0.0`, `v2.1.0` and `v2.2.1`. They require a single matching checksum entry with the exact filename and stop on failure without trying another name.
+
+One `checksums.txt` lists exactly seven SHA-256 digests in byte order by filename, matching the first seven entries above. Only `release.extra_files` includes the detached signature. Before creating the release, GoReleaser's header template compares the generated list with the hashes of all six nonempty archives followed by the Windows installer digest. It also checks the stable signature file against the verified copy's digest. A mismatch stops publication.
 
 The workflow uses its automatic GITHUB_TOKEN with contents write permission for this repository's Release. Local Git push access is separate; a credential used to push workflow changes must also allow those changes.
 
@@ -154,7 +158,7 @@ Plain `vX.Y.Z` tags publish as stable GitHub releases. Tags with a suffix such a
 
 ## Desktop signature format
 
-`unsigned.exe` describes the absence of a Windows Authenticode signature. Desktop updates use a detached 384-byte binary RSA-PSS signature with SHA-256, MGF1-SHA256, 32 bytes of salt and exponent 65537. Hash the following nine fields as UTF-8 without a BOM, separated by LF with exactly one final LF. Use the full strict stable tag, exact installer basename, decimal byte length and lowercase hex digests. Normalize the **entire** release body by replacing CRLF with LF, then removing trailing LF bytes only. Preserve all spaces and internal blank lines.
+The Windows installer has **no Authenticode signature**. Desktop updates use a detached 384-byte binary RSA-PSS signature with SHA-256, MGF1-SHA256, 32 bytes of salt and exponent 65537. Hash the following nine fields as UTF-8 without a BOM, separated by LF with exactly one final LF. Keep the platform field `windows-amd64` even though the filename uses `Windows-x64`. Use the full strict stable tag, exact installer basename, decimal byte length and lowercase hex digests. Normalize the **entire** release body by replacing CRLF with LF, then removing trailing LF bytes only. Preserve all spaces and internal blank lines.
 
 ~~~text
 StarsCode/desktop-update/v1
@@ -162,13 +166,13 @@ yyZe0122/StarsCode
 stable
 windows-amd64
 vX.Y.Z
-starscode-desktop_X.Y.Z_windows_amd64_unsigned.exe
+StarsCode-Desktop-X.Y.Z-Windows-x64-Setup.exe
 <installer byte length>
 <installer SHA-256>
 <normalized release body SHA-256>
 ~~~
 
-To verify a downloaded package offline, place the binary `.sig` beside its installer, obtain the trusted public value independently and set `STARSCODE_UPDATE_PUBLIC_KEY`. Run `GOPROXY=off go run ./cmd/desktop-sign verify vX.Y.Z /path/to/starscode-desktop_X.Y.Z_windows_amd64_unsigned.exe docs/history/changelog/vX.Y.Z.md` in a trusted checkout. The [public test vector](../cmd/desktop-sign/testdata/desktop-update-v1.json) contains only the Base64 test modulus, literal UTF-8 message and Base64 signature. Decode the two binary fields and hash the message exactly as stored. The fixture is for offline interoperability tests only.
+To verify a downloaded package offline, place the binary `.sig` beside its installer, obtain the trusted public value independently and set `STARSCODE_UPDATE_PUBLIC_KEY`. Run `GOPROXY=off go run ./cmd/desktop-sign verify vX.Y.Z /path/to/StarsCode-Desktop-X.Y.Z-Windows-x64-Setup.exe docs/history/changelog/vX.Y.Z.md` in a trusted checkout. The [public test vector](../cmd/desktop-sign/testdata/desktop-update-v1.json) contains only the Base64 test modulus, literal UTF-8 message and Base64 signature. Decode the two binary fields and hash the message exactly as stored. The fixture is for offline interoperability tests only.
 
 ## Failure and retry
 

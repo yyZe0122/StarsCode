@@ -25,7 +25,7 @@ use windows_sys::Win32::System::Threading::{
 };
 
 use super::install::{local_data, wide};
-use super::release::{valid_digest, version};
+use super::release::{installer_name, valid_digest, version};
 use super::{Context, Event, Failure, Installation, Installer, Language, Offer, Result, Stage};
 
 mod replace;
@@ -185,10 +185,7 @@ impl Ticket {
     fn installer(&self) -> Result<PathBuf> {
         Ok(local_data()?
             .join(format!("StarsCode-Update-{}", self.nonce))
-            .join(format!(
-                "starscode-desktop_{}_windows_amd64_unsigned.exe",
-                self.target
-            )))
+            .join(installer_name(&self.target)))
     }
 }
 

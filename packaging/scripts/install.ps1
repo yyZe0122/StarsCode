@@ -138,7 +138,12 @@ GEMINI_API_KEY=
 $tag = Get-ReleaseTag -Repo $Repository -Requested $Version
 $verNum = $tag.Substring(1)
 
-$asset = "starscode_${verNum}_windows_${arch}.zip"
+if ($tag -cin 'v2.0.0', 'v2.1.0', 'v2.2.1') {
+    $asset = "starscode_${verNum}_windows_${arch}.zip"
+} else {
+    $target = if ($arch -ceq 'arm64') { 'ARM64' } else { 'x64' }
+    $asset = "StarsCode-CLI-${verNum}-Windows-${target}.zip"
+}
 $baseUrl = "https://github.com/$Repository/releases/download/$tag"
 
 Write-Host "Installing StarsCode $tag ($arch) ..."
@@ -155,10 +160,12 @@ try {
 
     $expected = $null
     foreach ($line in Get-Content -LiteralPath $checksumPath) {
-        $parts = $line.Trim() -split '\s+'
-        if ($parts.Count -ge 2 -and $parts[$parts.Count - 1].TrimStart('*') -eq $asset) {
-            $expected = $parts[0].ToLowerInvariant()
-            break
+        if ($line -cnotmatch '^([0-9a-f]{64})  (\S+)\z') {
+            throw 'Invalid checksum list.'
+        }
+        if ($Matches[2] -ieq $asset) {
+            if ($Matches[2] -cne $asset -or $expected) { throw "Invalid checksum entry for $asset." }
+            $expected = $Matches[1]
         }
     }
     if ([string]::IsNullOrWhiteSpace($expected)) {

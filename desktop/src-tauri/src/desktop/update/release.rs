@@ -20,6 +20,10 @@ const SIGNATURE_SIZE: usize = 384;
 pub(super) type Modulus = [u8; SIGNATURE_SIZE];
 pub(super) type Version = [u64; 3];
 
+pub(super) fn installer_name(version: &str) -> String {
+    format!("StarsCode-Desktop-{version}-Windows-x64-Setup.exe")
+}
+
 pub(super) fn version(input: &str) -> Option<Version> {
     let mut parts = input.split('.');
     let mut version = [0; 3];
@@ -123,18 +127,22 @@ impl Release {
             return Err(Failure::Signature);
         }
         let v = release.latest();
-        let installer = format!("starscode-desktop_{v}_windows_amd64_unsigned.exe");
+        let installer = installer_name(v);
         let signature = format!("{installer}.sig");
         let mut names = HashSet::from([
             installer.clone(),
             signature.clone(),
             "checksums.txt".to_owned(),
         ]);
-        for os in ["linux", "darwin", "windows"] {
-            let ext = if os == "windows" { "zip" } else { "tar.gz" };
-            for arch in ["amd64", "arm64"] {
-                names.insert(format!("starscode_{v}_{os}_{arch}.{ext}"));
-            }
+        for suffix in [
+            "Linux-ARM64.tar.gz",
+            "Linux-x64.tar.gz",
+            "Windows-ARM64.zip",
+            "Windows-x64.zip",
+            "macOS-AppleSilicon.tar.gz",
+            "macOS-Intel.tar.gz",
+        ] {
+            names.insert(format!("StarsCode-CLI-{v}-{suffix}"));
         }
         let mut ids = HashSet::new();
         for asset in &release.assets {

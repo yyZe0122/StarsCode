@@ -96,7 +96,7 @@ func message(tag, installer string, body []byte) ([]byte, error) {
 	if !stableTag.MatchString(tag) {
 		return nil, errors.New("expected a stable vX.Y.Z tag")
 	}
-	name := "starscode-desktop_" + tag[1:] + "_windows_amd64_unsigned.exe"
+	name := "StarsCode-Desktop-" + tag[1:] + "-Windows-x64-Setup.exe"
 	if filepath.Base(installer) != name {
 		return nil, fmt.Errorf("expected installer %s", name)
 	}

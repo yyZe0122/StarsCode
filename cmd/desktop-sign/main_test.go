@@ -17,7 +17,7 @@ import (
 
 const (
 	testTag       = "v2.10.0"
-	testInstaller = "starscode-desktop_2.10.0_windows_amd64_unsigned.exe"
+	testInstaller = "StarsCode-Desktop-2.10.0-Windows-x64-Setup.exe"
 	testPackage   = "StarsCode desktop test installer\n"
 	testNotes     = "# StarsCode v2.10.0\r\n\r\n## Highlights\r\n\r\n- Update Windows\r\n\r\n## 主要变化\r\n\r\n- 桌面更新\r\n\r\n"
 )
@@ -172,7 +172,8 @@ func TestSignAndVerify(t *testing.T) {
 			t.Fatalf("accepted tag %q", tag)
 		}
 	}
-	for _, name := range []string{strings.Replace(testInstaller, "amd64", "arm64", 1),
+	for _, name := range []string{strings.Replace(testInstaller, "x64", "ARM64", 1),
+		strings.ToLower(testInstaller), "starscode-desktop_2.10.0_windows_amd64_unsigned.exe",
 		strings.Replace(testInstaller, "2.10.0", "2.9.0", 1), testInstaller + ".bak"} {
 		put(t, name, []byte(testPackage))
 		put(t, name+".sig", sig)

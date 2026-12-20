@@ -32,14 +32,14 @@ func TestReleaseReadback(t *testing.T) {
 					Size: int64(len(data)), Digest: fmt.Sprintf("sha256:%x", sha256.Sum256(data)),
 				})
 			}
-			add(installer, []byte(testPackage))
 			var archives []string
-			for _, suffix := range []string{"darwin_amd64.tar.gz", "darwin_arm64.tar.gz", "linux_amd64.tar.gz",
-				"linux_arm64.tar.gz", "windows_amd64.zip", "windows_arm64.zip"} {
-				name := "starscode_" + tag[1:] + "_" + suffix
+			for _, suffix := range []string{"Linux-ARM64.tar.gz", "Linux-x64.tar.gz", "Windows-ARM64.zip",
+				"Windows-x64.zip", "macOS-AppleSilicon.tar.gz", "macOS-Intel.tar.gz"} {
+				name := "StarsCode-CLI-" + tag[1:] + "-" + suffix
 				archives = append(archives, name)
 				add(filepath.Join("dist", name), []byte(name))
 			}
+			add(installer, []byte(testPackage))
 			var manifest strings.Builder
 			for _, a := range r.Assets {
 				fmt.Fprintf(&manifest, "%s  %s\n", strings.TrimPrefix(a.Digest, "sha256:"), a.Name)
@@ -77,6 +77,7 @@ func TestReleaseReadback(t *testing.T) {
 				"extra asset":    func(b *release) { b.Assets = append(b.Assets, asset{}) },
 				"duplicate ID":   func(b *release) { b.Assets[1].ID = b.Assets[0].ID },
 				"duplicate name": func(b *release) { b.Assets[1].Name = b.Assets[0].Name },
+				"wrong case":     func(b *release) { b.Assets[0].Name = strings.ToLower(b.Assets[0].Name) },
 				"wrong size":     func(b *release) { b.Assets[0].Size++ },
 				"wrong digest":   func(b *release) { b.Assets[len(b.Assets)-1].Digest = "sha256:bad" },
 				"pending":        func(b *release) { b.Assets[0].State = "pending" },

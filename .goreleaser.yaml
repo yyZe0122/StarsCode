@@ -29,9 +29,14 @@ builds:
 archives:
   - ids:
       - starscode
-    # Versioned names (must match packaging/scripts/install-*.{sh,ps1}).
-    # Tag v0.1.0 → .Version is 0.1.0 (no leading v).
-    name_template: "starscode_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    # User-facing platform names must match both CLI installers.
+    name_template: |-
+      StarsCode-CLI-{{ .Version }}-
+      {{- if eq .Os "darwin" -}}
+        macOS-{{ if eq .Arch "arm64" }}AppleSilicon{{ else }}Intel{{ end }}
+      {{- else -}}
+        {{ if eq .Os "windows" }}Windows{{ else }}Linux{{ end }}-{{ if eq .Arch "arm64" }}ARM64{{ else }}x64{{ end }}
+      {{- end }}
     formats:
       - tar.gz
     format_overrides:
@@ -75,13 +80,14 @@ release:
   # v2.18.3 renders this after refreshing checksums and before creating the draft.
   # Emit no text on success. On mismatch, missingkey=error stops publication.
   header: |-
-    {{- $expected := printf "%s  %s\n" .Env.DESKTOP_SHA256 (base .Env.DESKTOP_INSTALLER) -}}
+    {{- $expected := "" -}}
     {{- $emptySHA256 := "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" -}}
     {{- range $name := split .Env.GO_ARCHIVES " " -}}
       {{- $hash := sha256 (join "dist" $name) -}}
       {{- if eq $hash $emptySHA256 }}{{ $.EmptyGoArchive }}{{ end -}}
       {{- $expected = printf "%s%s  %s\n" $expected $hash $name -}}
     {{- end -}}
+    {{- $expected = printf "%s%s  %s\n" $expected .Env.DESKTOP_SHA256 (base .Env.DESKTOP_INSTALLER) -}}
     {{- if ne .Checksums $expected }}{{ .InvalidReleaseChecksums }}{{ end -}}
     {{- if .Env.DESKTOP_SIGNATURE -}}
       {{- if ne (sha256 .Env.DESKTOP_SIGNATURE) .Env.DESKTOP_SIGNATURE_SHA256 }}{{ .InvalidDesktopSignature }}{{ end -}}

@@ -87,11 +87,12 @@ fi
 NOTES="docs/history/changelog/${TAG}.md"
 UNRELEASED="docs/history/changelog/unreleased.md"
 version="${TAG#v}"
-desktop_name="starscode-desktop_${version}_windows_amd64_unsigned.exe"
-# GoReleaser sorts checksums by filename, with starscode-desktop before starscode_.
+desktop_name="StarsCode-Desktop-${version}-Windows-x64-Setup.exe"
+# Byte order in checksums.txt: six CLI archives, then the desktop installer.
 archives=(
-  "starscode_${version}"_{darwin,linux}_{amd64,arm64}.tar.gz
-  "starscode_${version}"_windows_{amd64,arm64}.zip
+  "StarsCode-CLI-${version}-Linux-"{ARM64,x64}.tar.gz
+  "StarsCode-CLI-${version}-Windows-"{ARM64,x64}.zip
+  "StarsCode-CLI-${version}-macOS-"{AppleSilicon,Intel}.tar.gz
 )
 release_assets=("${archives[@]}" "$desktop_name" checksums.txt)
 if [[ "$TAG" != *-* ]]; then
@@ -137,18 +138,21 @@ else
   grep -Fxq "## Highlights" <<< "$notes_text" || block "notes need a '## Highlights' section."
   grep -Fxq "## Assets" <<< "$notes_text" || block "notes need an '## Assets' section."
   git cat-file -e "$HEAD_COMMIT:$NOTES" 2>/dev/null || block "$NOTES must be committed."
-  # Stop at Markdown delimiters and compare the entire filename, including any extra suffix.
-  asset_start='(^|[^[:alnum:]_.-])(starscode(-desktop)?_|checksums\.[[:alnum:]])'
-  download_pattern="(releases/download/|$asset_start)[^][:space:])<>|\"'\`]*"
+  # Detect current and legacy names case-insensitively, then require exact spelling.
+  # Keep the full URL and any extra suffix, stopping at Markdown delimiters.
+  asset_start='(starscode-(cli|desktop)-|starscode(-desktop)?_v?[[:digit:]]|checksums\.[[:alnum:]])'
+  token_char="[^][:space:]()<>|\"'\`]"
+  download_pattern="(^|[^[:alnum:]_.-])($token_char*/)?(releases/download/|$asset_start)$token_char*"
   downloads="$(
-    { grep -Eo "$download_pattern" <<< "$notes_text" || [[ $? == 1 ]]; } |
+    { grep -Eio "$download_pattern" <<< "$notes_text" || [[ $? == 1 ]]; } |
       sed -E 's/^[^[:alnum:]_.-]//; s/[.,:;!?。，、：；！？]+$//' | LC_ALL=C sort -u
   )"
   while IFS= read -r download; do
     [[ -n "$download" ]] || continue
     file="${download##*/}"
     if [[ " ${release_assets[*]} " != *" $file "* ||
-          ( "$download" != "$file" && "$download" != "releases/download/$TAG/$file" ) ]]; then
+          ( "$download" != "$file" && "$download" != "releases/download/$TAG/$file" &&
+            "$download" != "https://github.com/$REPOSITORY/releases/download/$TAG/$file" ) ]]; then
       block "$NOTES contains a download that does not match $TAG: $download"
     fi
   done <<< "$downloads"
