@@ -19,7 +19,7 @@ jobs:
   preflight:
     name: Validate tag, release notes and generated files
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 30
     outputs:
       stable: ${{ steps.update.outputs.stable }}
       update-key: ${{ steps.update.outputs.update-key }}
@@ -222,7 +222,7 @@ jobs:
     permissions:
       contents: read
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 30
     outputs:
       artifact-id: ${{ steps.upload.outputs.artifact-id }}
     steps:

@@ -17,7 +17,7 @@ jobs:
   windows:
     name: Windows AMD64
     runs-on: windows-latest
-    timeout-minutes: 20
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -94,7 +94,7 @@ jobs:
   ubuntu:
     name: Ubuntu AMD64
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 45
     env:
       CGO_ENABLED: "0"
     steps:

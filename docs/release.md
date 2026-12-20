@@ -95,7 +95,7 @@ Use Go 1.26+ and Python for the generated-file checks. `go run ./cmd/ipcgen -che
 
 Install locked frontend dependencies with `npm --prefix desktop/ui ci` before building or testing. The Rust desktop integration suite requires the Windows build tools listed below and Go on `PATH`. Both `test-rust-integration` and `check-all` run `go mod download` before Cargo so the integration tests can build Go binaries from the same module cache with `GOPROXY=off`. The download step needs network access when modules are missing.
 
-For a regular Go run, `test` and `check` allow cached results. PowerShell respects existing Go cache settings unless `-LocalCache` is requested. `make clean` removes `bin/` and `dist/` without clearing the global Go cache.
+The Makefile and `scripts/dev.ps1` give each Go package 30 minutes to run its tests (`-timeout=30m`). `test` and `check` allow cached results. PowerShell respects existing Go cache settings unless `-LocalCache` is requested. `make clean` removes `bin/` and `dist/` without clearing the global Go cache.
 
 Snapshot mode needs Go 1.26+ and GoReleaser v2. It accepts a dirty checkout, does not need versioned notes, and replaces the generated `dist/` directory. Omit the version argument to use the current Git state. `GORELEASER_PARALLELISM` defaults to 1 locally and 2 in CI. Set a positive integer to override it. Snapshot checksums cover only the six Go archives. This mode neither builds nor requires a desktop installer.
 

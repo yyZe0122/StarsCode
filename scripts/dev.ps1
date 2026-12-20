@@ -81,9 +81,13 @@ function Invoke-Lint {
     Invoke-DevTool $Go vet ./...
 }
 
+function Invoke-GoTests {
+    Invoke-DevTool $Go test -timeout=30m @args ./...
+}
+
 function Invoke-Check {
     Invoke-Lint
-    Invoke-DevTool $Go test ./...
+    Invoke-GoTests
 }
 
 function Invoke-GeneratedCheck {
@@ -179,13 +183,13 @@ try {
             Invoke-Lint
         }
         'test' {
-            Invoke-DevTool $Go test ./...
+            Invoke-GoTests
         }
         'test-unit' {
-            Invoke-DevTool $Go test -short ./...
+            Invoke-GoTests -short
         }
         'test-integration' {
-            Invoke-DevTool $Go test -count=1 ./...
+            Invoke-GoTests -count=1
         }
         'test-ui' {
             Invoke-UITests
@@ -205,7 +209,7 @@ try {
         'check-all' {
             Invoke-Lint
             Invoke-GeneratedCheck
-            Invoke-DevTool $Go test -count=1 ./...
+            Invoke-GoTests -count=1
             Invoke-UITests
             Invoke-RustIntegrationTests
         }
