@@ -10,7 +10,7 @@
 
 ![支付项目示例。开发模型先复现问题、做最小修改，另测超时重试。审查模型标出文件、行号和复现步骤，另查重复扣款。](docs/assets/model-prompts.zh.svg)
 
-新开对话、切换模型或分派子任务时，StarsCode 会自动匹配对应指令，省去反复粘贴提示词的步骤。本机预览还能看到每条指令的来源、覆盖关系和截断情况。
+新开对话、切换模型或分派子任务时，StarsCode 会自动匹配对应指令。发送前可在本机预览，事后还能[按轮次查看规则来源](docs/wiki/installation.md#核对本轮模型与规则)，了解哪些内容被覆盖或截断。
 
 ## 原生 Agent 与子代理协作
 
@@ -19,7 +19,7 @@
 - **从截图和录屏定位问题。** 支持视觉输入的模型可以结合[界面截图](docs/wiki/installation.md#发送图片)和项目代码排查问题，Gemini API 还支持分析[短视频](docs/wiki/installation.md#发送短视频与追问)中的操作过程。
 - **多个子代理并行工作。** 在 Agent 模式下，主 Agent 可以同时安排子代理排查前端、后端和测试，再汇总各自的发现。
 - **同一模型，多种角色。** [角色模板](docs/wiki/configuration.md#角色模板)分别保存职责、提示词、模型和工具权限。开发者可以改代码，审查者专注于找问题。
-- **长期偏好与临时分工。** 主任务、子任务和网页检索可以分别绑定模型。Agent 对话还支持[本轮专用的提示词和子任务模型](docs/wiki/installation.md#新建线程与发送下一轮)，原有模板和默认设置保持不变。
+- **复用常用分工。** 主任务、子任务和网页检索可以分别绑定模型。桌面端可将常用的模型和角色[设为项目默认组合](docs/wiki/configuration.md#常用组合)，也能[只调整这一轮](docs/wiki/installation.md#新建线程与发送下一轮)。
 
 ![并行分工示例。前端和后端子代理各自检查上传字段，主 Agent 汇总结果，发现字段名不一致。](docs/assets/agent-delegation.zh.svg)
 
@@ -47,7 +47,9 @@ StarsCode 集成了 [Codex、Claude Code、Kimi Code 和 Antigravity CLI](docs/w
 ## 本地开发，桌面与终端接力
 
 - **并行尝试不同方案。** [独立 Git 工作树](docs/wiki/installation.md#独立工作树)让不同分支上的任务各用一份工作目录，互不覆盖未提交的修改。
-- **改动可查，进度可回退。** [代码差异](docs/wiki/installation.md#查看项目改动)按文件和行号展示。代码和对话支持[分别回退或一起回退](docs/wiki/usage.md#回滚轮次)。
+- **从改动发起讨论。** 在桌面端把 [Git 差异](docs/wiki/installation.md#查看项目改动)中的一行连同文件名和行号引用到草稿。代码和对话可以[分别回退或一起回退](docs/wiki/usage.md#回滚轮次)。
+- **跨项目跟进任务。** 从[待办与失败清单](docs/wiki/installation.md#待办与失败清单)回到已加载会话中的提问、审批和失败任务。
+- **核对每轮用量。** 在桌面端[按轮查看](docs/wiki/installation.md#查看逐轮用量)主任务和子任务所选的模型、已上报的 Token 与缓存命中率。
 - **关窗后任务继续。** 桌面和终端共用本机会话，进行中的任务可以[从终端接手](docs/wiki/usage.md#跨端续聊与接管)。
 - **轻量运行。** 桌面端复用 Windows 的 WebView2，核心按需启动，空闲后自动退出。[查看并行任务内存实测](docs/wiki/faq.md#桌面内存占用)
 

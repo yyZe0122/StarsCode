@@ -10,7 +10,7 @@ Each model keeps its [global prompt](docs/wiki/skills.md#模型提示词) across
 
 ![Payments example. Model A reproduces bugs and makes minimal fixes, with extra tests for timeout retries. Model B cites files, lines and reproduction steps, with an extra check for duplicate charges.](docs/assets/model-prompts.svg)
 
-StarsCode applies the right prompt when a chat starts, a model changes or a subagent takes on a task. A local preview shows the source of each instruction and flags overrides and truncation.
+StarsCode applies the right prompt when a chat starts, a model changes or a subagent takes on a task. Preview instructions locally before sending, then [review their sources by turn](docs/wiki/installation.md#核对本轮模型与规则) to see what was overridden or trimmed.
 
 ## The native agent and its subagents
 
@@ -19,7 +19,7 @@ StarsCode applies the right prompt when a chat starts, a model changes or a suba
 - **Debugging from screenshots and recordings.** Vision models can compare [UI screenshots](docs/wiki/installation.md#发送图片) with the code behind them. The Gemini API also supports [short videos](docs/wiki/installation.md#发送短视频与追问) of the steps that led to a bug.
 - **Parallel subagents.** In Agent mode, the lead agent can send subagents to investigate the frontend, backend and tests in parallel, then bring their findings together.
 - **One model, different roles.** [Role templates](docs/wiki/configuration.md#角色模板) define responsibilities, prompts, model choices and tool permissions. A developer can edit code while a reviewer focuses on spotting problems.
-- **Defaults and one-off choices.** Main tasks, subtasks and web research can use different models. [Turn-specific prompts and subagent model choices](docs/wiki/installation.md#新建线程与发送下一轮) leave shared templates and defaults intact.
+- **Reusable assignments.** Main tasks, subtasks and web research can use different models. On desktop, [save a model and role preset for a project](docs/wiki/configuration.md#常用组合) or [adjust a single turn](docs/wiki/installation.md#新建线程与发送下一轮).
 
 ![Example of parallel investigation. Frontend and backend subagents check an upload request. The lead agent compares their findings and spots a field name mismatch.](docs/assets/agent-delegation.svg)
 
@@ -47,7 +47,9 @@ In this example, a reviewer can send work back for changes. Human approval is op
 ## Local development across desktop and terminal
 
 - **Parallel experiments.** [Git worktrees](docs/wiki/installation.md#独立工作树) give each branch its own directory, keeping uncommitted changes separate.
-- **Review and rewind.** [Diffs](docs/wiki/installation.md#查看项目改动) show changes by file and line. Code and conversation history can [rewind independently or together](docs/wiki/usage.md#回滚轮次).
+- **Discuss a change.** Quote a line from a [Git diff](docs/wiki/installation.md#查看项目改动) in a desktop draft with its file name and line number. You can [rewind code and conversation history independently or together](docs/wiki/usage.md#回滚轮次).
+- **Follow up across projects.** The [review queue](docs/wiki/installation.md#待办与失败清单) takes you back to questions, approval requests and failed tasks in loaded sessions.
+- **Check usage by turn.** [Inspect a turn](docs/wiki/installation.md#查看逐轮用量) on desktop to see model choices, reported token counts and cache hit rates for the main task and its subtasks.
 - **Tasks outlive the window.** The desktop and terminal share local sessions. Work continues when the desktop app closes and can [resume in the terminal](docs/wiki/usage.md#跨端续聊与接管).
 - **Lightweight by design.** The desktop app uses Windows WebView2. The local core starts on demand and exits when idle. [Memory measurements under parallel workloads](docs/wiki/faq.md#桌面内存占用)
 

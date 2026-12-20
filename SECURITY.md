@@ -22,7 +22,9 @@ Rules and skills are instruction text. Injection scanning and linked-file contai
 
 Persistent Core commits task-tree events to the SQLite database at `<config>/platform/v2/core.db` using WAL. Separate private objects remain under `trees/`, including the input archives in `trees/<tree_id>/inputs/`. Native conversation messages and summaries are stored in plaintext under `<config>/platform/v2/native-sessions/`. The desktop can also keep unsent plain-text drafts in WebView storage across restarts in persistent mode. Ephemeral sessions never read or write that draft store. Provider requests include the context assembled by the engine. Persistent TUI diagnostics are appended to `<config>/starscode.log`. Treat the configuration directory and diagnostic output as private, including any historical `<config>/sessions/` or `<config>/core.db` data.
 
-[Model prompts](docs/wiki/skills.md#模型提示词) can be sent to the model when they take effect. Preview is local. Project rules can also be shared through version control. Keep secrets out of prompts and drafts.
+[Model prompts](docs/wiki/skills.md#模型提示词) can be sent to the model when they take effect. Preview is local. [Turn details](docs/wiki/installation.md#核对本轮模型与规则) show rule sources and delivery records. These records cannot establish whether a model followed the instructions. Project rules can also be shared through version control. Keep secrets out of prompts and drafts.
+
+Quoting a Git diff line copies the visible text and its location into a chat draft, which can persist locally. Review it before sending. [Saved presets](docs/wiki/configuration.md#常用组合) can include model and role references, project identifiers and directory paths. Keep secrets out of preset names.
 
 When [drawing](docs/wiki/installation.md#绘图预览与另存) is enabled, the chat model may call a separate service without a per-message switch. The drawing model receives the generated prompt, which can contain details from the conversation, and optionally the current image if selected by the tool. Check the dedicated model and its endpoint before starting a conversation. A drawing request may incur a separate charge.
 
@@ -30,7 +32,11 @@ Keep keys in environment variables, the configuration directory's `env`, or refe
 
 ## Windows desktop updates
 
-An eligible stable installation checks this repository's GitHub Releases on its first persistent connection and hourly afterwards. The updater requests release metadata and the detached signature. It displays release notes as plain text. Only an explicit update action downloads the checksums and installer. Attachment redirects are restricted to GitHub's release asset host.
+[In-app updates](docs/wiki/installation.md#桌面应用内更新) require a stable Windows x64 release with an embedded update key, a verified per-user installation and its paired persistent Core. The app must run without elevation. It checks the configuration directory, WebView2 data directory and working directory so an update can reopen the same environment. A partial or unverifiable override disables updates.
+
+By default, the app checks this repository’s GitHub Releases on the first eligible connection and hourly thereafter. It requests release metadata and the detached signature for a newer version, then downloads the checksums and installer in the background. **Check only** keeps the schedule and leaves downloading to you. **Manual** also disables automatic checks. These requests use no model credentials or conversation data. Attachment redirects are restricted to GitHub’s release asset host. Release notes appear as plain text.
+
+The updater keeps settings and one verified installer per local profile. **Install and restart** requires your explicit confirmation for the verified version. The app checks for unfinished work, revalidates the release online and verifies a fresh copy before starting the installer. It checks again for work and unsaved changes before disconnecting. Only an idle, verified Core losing its last connection can skip the usual 60-second wait. The updater waits up to 90 seconds for Core to exit and never forces it to stop. See [recovery instructions](docs/wiki/faq.md#桌面更新暂停或失败) if replacement or restart fails.
 
 The installed desktop app uses an embedded public key to verify the release version, notes and installer digest. The [independent release signature](docs/release.md#desktop-signing-setup) does not provide Windows Authenticode signing. Obtain the first installation from a trusted source. A compromised signing key or build system can undermine this protection.
 

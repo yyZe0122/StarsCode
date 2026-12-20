@@ -105,7 +105,7 @@ Core 通过 [`driverAdapter` 和 `driverBinding`](../../internal/core/driver_reg
 
 **重新打开。** 超出预算时可以丢弃较早的重连记录或卸下整棵空闲树的内存状态。树 ID、已确认的序号和历史校验信息仍保留。再次读取时从持久记录重建并核对原有历史，历史缺失或不符时返回错误，不会重新执行任务。普通订阅的游标早于保留范围时返回当前快照。工作流增量返回 `cursor_expired` 时须重取全图。[恢复发布边界](../../internal/localipc/tree_cache.go) · [普通订阅](../../internal/localipc/subscription.go) · [工作流进度](../../internal/core/workflow_stream.go)
 
-持久 Core 持续空闲 60 秒后停止接入并撤下监听端点。连接、待处理写请求、最近根与首屏查询、工作区装配和运行中的轮次都算活动。持久 Core 启动时和此后每 6 小时[续清已确认永久删除的树](database.md#会话删除)并按回执策略退休已结算的旧记录，归档会话不按时间删除。清理任务不计为活动，不阻止空闲退出。`--ephemeral` 不启动该任务，运行数据零落盘。关闭桌面窗口或断开持久 TUI、CLI 只释放对应的连接与订阅，不会取消已启动的轮次。空闲退出和宿主调用 `Close` 共用一次关停，从首次触发起给全部 Engine、官方 Driver 受管进程回收、终态补写和传输清理同一个 3 秒截止时间。超时返回可识别的截止错误，正在使用的存储由写者保留。[Core 关停](../../internal/core/core.go) · [轮次收尾](../../internal/core/scheduler_turn.go)
+持久 Core 通常在持续空闲 60 秒后停止接入并撤下监听端点。仅已核验的 [Windows 桌面更新](#windows-桌面桥)可在最后一条连接关闭时请求跳过空闲等待。连接、待处理写请求、最近根与首屏查询、工作区装配和运行中的轮次都算活动。持久 Core 启动时和此后每 6 小时[续清已确认永久删除的树](database.md#会话删除)并按回执策略退休已结算的旧记录，归档会话不按时间删除。清理任务不计为活动，不阻止空闲退出。`--ephemeral` 不启动该任务，运行数据零落盘。关闭桌面窗口或断开持久 TUI、CLI 只释放对应的连接与订阅，不会取消已启动的轮次。空闲退出和宿主调用 `Close` 共用一次关停，从首次触发起给全部 Engine、官方 Driver 受管进程回收、终态补写和传输清理同一个 3 秒截止时间。超时返回可识别的截止错误，正在使用的存储由写者保留。[Core 关停](../../internal/core/core.go) · [轮次收尾](../../internal/core/scheduler_turn.go)
 
 TUI 和 CLI 的 `--ephemeral` 都在客户端进程内通过 `net.Pipe` 连接独立的内存 Core。Core 使用独占的 SQLite `:memory:` 连接和 Native 内存会话，只读加载现有配置。临时 Core 跳过持久端点探测与监听、配置模板、认证目录和运行日志文件。临时 TUI 显式绑定调用级交互回调，为 Native 根轮及子任务启用 `ask_user`。临时 CLI 默认关闭该工具。退出时释放内存状态，无接管提示。官方 Driver 与独立 worktree 要求持久 Core。[临时 Core](../../internal/core/ephemeral.go) · [工作区装配](../../internal/core/workspace.go)
 
@@ -427,6 +427,8 @@ Core 通过 `StartTrackedWithCleanup` 启动全部自有 Git 命令，包括探�
 [单源契约](../../protocol/ipc-contract.json)定义 IPC 2.0 版本、帧种类、能力组、方法、条件字段、临时模式、错误码和大小限制。在仓库根执行 `go generate ./internal/localipc`，由 [ipcgen](../../cmd/ipcgen/main.go) 更新 [Go 协议](../../internal/localipc/ipc_gen.go)、[Rust 绑定](../../desktop/src-tauri/src/wire/generated.rs)和 [TypeScript 类型](../../desktop/ui/src/types.ts)。用 `go run ./cmd/ipcgen -check` 检查生成物是否一致。
 
 首帧 `hello` 提交版本和请求的能力组，`hello_ack` 返回双方交集、运行模式和实例 ID。主次版本必须精确匹配 2.0，Core 对版本不匹配返回 `version_mismatch`。未知组或在诊断连接上混用其他组会导致 `protocol_error`。握手及每次写帧限 5 秒，握手后读帧从首字节开始计时，空闲连接可以继续等待。[连接状态机](../../internal/localipc/protocol.go)
+
+配套 Windows 桌面原生进程在安装交接时可向已协商 `core` 的持久主连接发送末帧 `desktop_update_exit_if_idle`，只带本次握手的 `instance_id`。该帧单向、无回执、无重试，不是供 WebView、CLI 或 TUI 调用的关停方法。诊断专线和临时连接不接受它。[末帧处理](../../internal/localipc/protocol.go) · [原生连接](../../desktop/src-tauri/src/client.rs)
 
 | 能力组 | 方法范围 |
 | --- | --- |
@@ -776,9 +778,11 @@ Go 客户端可用 `Client.WatchWorkflow` 串行接收完整的只读 `WorkflowS
 | 方法与参数 | 列表和每项字段 | 下一页游标 |
 | --- | --- | --- |
 | `list_workspaces(after_key?, limit?)` | `workspaces` 按 `workspace_key` 升序排列，另含 `workspace`、`updated_at`、`tree_count` | `next_after_key` |
-| `list_sessions(workspace, after_id?, limit?, archived?)` | `sessions` 按 `tree_id` 升序排列，另含 `title`、`updated_at`、`head_seq`，可选 `tree_kind`、`archived_at`、`pinned_at`、`agent` 和 `state` | `next_after_id` |
+| `list_sessions(workspace, after_id?, limit?, archived?, include_model?)` | `sessions` 按 `tree_id` 升序排列，另含 `title`、`updated_at`、`head_seq`，可选 `tree_kind`、`archived_at`、`pinned_at`、`agent`、`state` 和 `model_ref` | `next_after_id` |
 
 `list_sessions` 省略 `archived` 时只列未归档树。传 `true` 时只列已归档树，返回 `archived_at`。未归档的置顶项附 `pinned_at`。筛选先于分页，置顶排序由桌面端完成。`list_workspaces` 仍包含只有归档树的项目。
+
+开启[侧栏模型名](configuration.md#工作台偏好)后，`list_sessions` 和 `list_workflow_sessions` 才带 `include_model: true`。Core 按本页各树的 `head_seq` [批量核对根绑定](../../internal/core/session_model.go)，从普通根启动、根候选切换或已签收的交接取得 `model_ref`。并发换头或依据不足时省略该字段。桌面优先使用同一树已同步的更新绑定，无须逐条查询详情。
 
 `list_roots` 的 `RootSummary`、`list_sessions` 的 `SessionSummary` 和 `root_view` 的 `RootViewSnapshot` 共用可选 `tree_kind`。Core 从已有的工作流标记投影 `agent` 或 `workflow`，桌面把缺省值当作 `agent`。`list_sessions` 的每条摘要还返回以下两项。请求参数不变，不增加逐行详情请求或订阅，不返回后端私有绑定。[Go 协议](../../internal/localipc/workspace_index.go) · [Rust 类型](../../desktop/src-tauri/src/wire/types.rs) · [前端校验](../../desktop/ui/src/types.ts)
 
@@ -793,7 +797,7 @@ Go 客户端可用 `Client.WatchWorkflow` 串行接收完整的只读 `WorkflowS
 | --- | --- | --- |
 | `profile_usage(after_id?, limit?)` | `profiles` | 所有已记录项目的 `usage`。按角色类型、作用域和 ID 汇总，工作区和项目层还区分 `workspace_key`。每项含十进制字符串 `calls`、`reported_calls` 和可选的 `total_tokens`。客户端合并所有页后再计算占比。[统计口径](../../internal/core/profile_usage.go) |
 | `list_workflow_runs(workspace, after_id?, limit?)` | `workflows` | 仅返回当前项目未归档的 `runs`，包含工作流引用、树与轮次标识、更新时间、执行状态以及适用的待处理事项和当前节点。`interaction_pending` 标记活动轮是否有待处理的审批或提问，无交互正文。失租和流程决策优先显示，判定与[完整执行图](../../internal/core/workflow_view.go)相同。 |
-| `list_workflow_sessions(view, after_id?, limit?)` | `workflows` 和 `core` | 跨已登记项目读取 `workflow_sessions`。按 `active`、`ended` 或 `archived` 筛选，再按树 ID 分页，每页最多 50 条。含项目、分支、目录、树头、标题、工作流名和状态等摘要。 |
+| `list_workflow_sessions(view, after_id?, limit?, include_model?)` | `workflows` 和 `core` | 跨已登记项目读取 `workflow_sessions`。按 `active`、`ended` 或 `archived` 筛选，再按树 ID 分页，每页最多 50 条。含项目、分支、目录、树头、标题、工作流名和状态等摘要，可选 `model_ref`。 |
 
 [群星会话查询](../../internal/core/workflow_sessions.go)按目录核对索引，批量读取[末轮记录](../../internal/session/sqlite_workflow_sessions.go)，不逐条订阅或重放整棵树。工作流名取启动时冻结的版本。仅已完成和已终止算作结束，轮间等待仍在活动列表中。页面可能返回 `partial` 或 `next_after_id`，不能以缺行推断任务结束或删除。[状态判定](../../internal/core/workflow_session_status.go) · [分页字段](../../internal/localipc/workflow_sessions.go)
 
@@ -812,6 +816,10 @@ Go 客户端可用 `Client.WatchWorkflow` 串行接收完整的只读 `WorkflowS
 标题须为非空白单行文本，限 1–64 个 Unicode 码点、最多 256 个 UTF-8 字节，不含控制符。命中敏感内容时返回 `invalid_title`。删除在清理完成后才返回成功。若返回 `delete_incomplete`，请保留原工作区、树 ID 和基准树头，换用**新请求 ID** 继续清理。[删除范围与恢复](database.md#会话删除) · [Go 会话管理](../../internal/coreclient/session_manage.go)
 
 ### 模型用量查询
+
+逐轮统计复用[历史读取](../../internal/core/root_history.go)的授权与冷装载流程。Core 在树锁内核对可见轮次和起止序号，释放锁后顺序读取该轮事件。尚未装载的树仍需先校验整树。翻页沿用同一个截止序号，查看新进展时重新查询。
+
+主连接的 `turn_usage(workspace, tree_id, run_id, head_seq, offset?)` 属于 `profiles`，还需 `core`。持久和临时模式均可按需查询。[Core](../../internal/core/turn_usage.go) 核对工作区、轮次可见性和树头，读取至指定树头或轮末，以较早者为准。`value.turn_usage` 回显树、轮、树头和偏移，包含根起始序号、状态、生效选择、可选交接状态、整轮汇总和 1–64 行尝试记录。序号和计数用十进制字符串，首个偏移默认为 `"0"`。后续页保持树头不变，沿用返回的 `next_offset`，末页省略。整轮汇总不随翻页累加。[协议校验](../../internal/localipc/turn_usage.go) · [桌面详情](../../desktop/ui/src/turn-usage.ts)
 
 `profiles` 组的 `model_usage` 接受 UTC 日期 `date_from`、`date_to`、64 位十六进制项目键 `workspace_id`、`provider_id`、`model_id`、`purpose`、`after_id` 和 `limit`，均可省略。用途为 `chat`、`role`、`subtask`、`workflow`、`compact`、`handoff`、`drawing`、`routing`。首请求省略游标，后续原样传回 `next_after_id`，直至省略。每页最多检查 50 条独立选模记录或任务树。即使本页为空也可能还有下一页。任一页 `partial=true` 均需提示统计不完整。
 
@@ -1006,19 +1014,23 @@ Windows 首个管道实例决定独占监听权。监听器先创建并登记后
 
 ### Windows 桌面桥
 
-[Windows 桌面端](installation.md#windows-桌面安装包)的 TypeScript [主窗口](../../desktop/ui/src/main.ts)调用 `connection_state`，通过 `connection_changed` 接收状态。Rust 在发送 `hello` 前核对管道所有者、DACL 和服务端进程令牌。身份校验失败时停止连接，不启动新进程。每次连接都按[能力表](#本机-ipc-线协议)协商 IPC 2.0，以本次 `hello_ack` 为准。Rust 负责本机身份与来源、命令白名单、分帧与类型、授权、票据和回执归属、隐私字段、大小及序号边界。Go Core 负责业务校验、模板规范化、修订摘要和持久化。已有 Core 即使由独立 CLI 启动，也只核验本机身份与协议能力，不比对产品版本或可执行文件哈希。[身份核验](../../desktop/src-tauri/src/endpoint/identity.rs) · [握手校验](../../desktop/src-tauri/src/wire.rs)
+[Windows 桌面端](installation.md#windows-桌面安装包)的 TypeScript [主窗口](../../desktop/ui/src/main.ts)调用 `connection_state`，通过 `connection_changed` 接收状态。Rust 在发送 `hello` 前核对管道所有者、DACL 和服务端进程令牌。身份校验失败时停止连接，不启动新进程。每次连接都按[能力表](#本机-ipc-线协议)协商 IPC 2.0，以本次 `hello_ack` 为准。Rust 负责本机身份与来源、命令白名单、分帧与类型、授权、票据和回执归属、隐私字段、大小及序号边界。Go Core 负责业务校验、模板规范化、修订摘要和持久化。普通连接中，已有 Core 即使由独立 CLI 启动，也只核验本机身份与协议能力，不比对产品版本或可执行文件哈希。应用内更新另行核对配套安装。[身份核验](../../desktop/src-tauri/src/endpoint/identity.rs) · [握手校验](../../desktop/src-tauri/src/wire.rs)
 
 [配对构建](../../scripts/build-desktop.ps1)从同一干净提交生成 Windows x64 的两个程序。脚本将版本、提交和提交时间写入 Go 程序，计算最终 `starscode.exe` 的 SHA-256，编译桌面程序时把这个摘要嵌入 Rust。嵌入窗口的前端产物限于 `index.html` 及其引用的本地 JS 和 CSS。[打包脚本](../../scripts/package-desktop.ps1)用 7-Zip 静态解包核对文件清单、程序架构、版本和配对摘要。哈希用于识别混装或文件变化，不能证明发布者身份。[桌面构建说明](installation.md#windows-桌面开发版)
 
-**[桌面应用内更新](installation.md#桌面应用内更新)。** 原生主进程核对当前用户安装登记、固定目录、桌面与 Core 文件摘要及所连接进程。符合条件时从 GitHub Releases 读取最新正式版，核对版本、发布资产和独立签名，按窗口语言提取最多 3 行、共 480 个字符的纯文本摘要。签名绑定标签、安装包名、大小、SHA-256 和规范化后的发布说明摘要。已确认的较高版本或同版本的不同内容会阻止替换。[版本与签名](../../desktop/src-tauri/src/desktop/update/release.rs) · [安装身份](../../desktop/src-tauri/src/desktop/update/install.rs) · [签名工具](../../cmd/desktop-sign/main.go)
+**[桌面应用内更新](installation.md#桌面应用内更新)。** 原生主进程核对正式版、固定安装目录、当前用户安装登记、桌面与 Core 程序及所连进程。默认启动和成对设置配置目录与 WebView2 数据目录的隔离启动都要核对实际目录与工作目录。更新偏好、检查时间和一份已校验的安装包按配置端点与 WebView2 目录分开保存在 `%LOCALAPPDATA%\StarsCode-Updates-<摘要>`。同一安装的版本防回退记录共享。[启动身份](../../desktop/src-tauri/src/desktop/update/identity.rs) · [安装登记](../../desktop/src-tauri/src/desktop/update/install.rs) · [本地缓存](../../desktop/src-tauri/src/desktop/update/store.rs)
 
-用户确认后，主进程复核同一份发布、签名和清单，再下载并核对安装包。窗口在下载前后检查编辑、草稿、在途写入及未核实的回执，确认无变化后暂停写入。安装程序等原配套 Core 正常退出、端点消失且原安装仍匹配，才允许替换并重新打开窗口。[窗口检查](../../desktop/ui/src/desktop-update.ts) · [原生检查与下载](../../desktop/src-tauri/src/desktop/update.rs) · [安装交接](../../desktop/src-tauri/src/desktop/update/handoff.rs) · [重启与恢复](../../desktop/src-tauri/src/desktop/update/handoff/staged.rs)
+按更新方式匿名读取 GitHub 最新正式版。新版须通过发布资产与独立签名校验，签名绑定标签、安装包名、大小、SHA-256 和规范化后的发布说明摘要。窗口按界面语言显示最多 3 行、共 480 个字符的纯文本。下载时核对清单、安装包身份与摘要。已确认的更高版本或同版本不同内容会阻止替换。[签名验证](../../desktop/src-tauri/src/desktop/update/release.rs) · [安装包校验](../../desktop/src-tauri/src/desktop/update/package.rs)
+
+用户点一次“安装并重启”后，窗口先查草稿、任务、在途写入和未知回执。通过后原生端联网复核同一发布、签名和清单，将缓存复制到私有暂存目录重新校验，才启动安装器。缓存本身不直接运行。安装器就绪后，窗口自动复查能否退出，内容变化时停止交接。通过后暂停编辑和写入，释放连接。[窗口检查](../../desktop/ui/src/desktop-update.ts) · [原生更新器](../../desktop/src-tauri/src/desktop/update.rs)
+
+**快速退出仅省去空闲等待。** Core 要求只剩当前连接，没有其他活动、轮次、维护或写入。核验管道对端进程、固定路径、安装登记和文件摘要后，再确认期间没有新活动。条件不符时放弃本次快速退出，仍须连续空闲 60 秒才开始关停。更新器最多等 90 秒，核对原进程正常退出、端点消失、环境与安装仍匹配才交接替换，不强退。替换失败时尝试恢复桌面端、Core、许可证、卸载程序和安装登记。重启新版或完整恢复的旧版时沿用原环境。[空闲检查](../../internal/core/core.go) · [配对检查](../../internal/core/desktop_update_windows.go) · [安装交接](../../desktop/src-tauri/src/desktop/update/handoff.rs) · [恢复文件](../../desktop/src-tauri/src/desktop/update/handoff/replace.rs) · [重启](../../desktop/src-tauri/src/desktop/update/handoff/staged.rs)
 
 桌面端从 `STARSCODE_HOME` 或默认目录解析端点。宿主选定的配置根缺失时，按当前用户 SID 创建私有目录，再规范化路径并核验身份。冷启动前只读检查配置文件，优先打开 `agent.local.json`，仅当它不存在时才尝试 `agent.json`。两者都缺失时允许启动，不生成模板。已有候选须为可读的普通磁盘文件，访问错误、目录和重解析点都会阻止启动。[目录创建与规范化](../../desktop/src-tauri/src/endpoint/directory.rs) · [配置与启动](installation.md#配置与启动)
 
 首次握手成功前，只有打开管道返回 `ERROR_FILE_NOT_FOUND` 才会触发冷启动。同一进程内同一端点共享一次尝试和 10 秒预算。管道忙时限时重拨，拒绝访问或身份不符直接失败。校验前后都重新拨号，其他客户端已启动 Core 时直接连接。[端点与启动](../../desktop/src-tauri/src/endpoint.rs)
 
-原生窗口从自身路径确定同目录的 `starscode.exe`。Rust 要求文件为普通文件且不是重解析点，读取并核对 SHA-256，保持禁止写入和删除共享的文件句柄直到创建进程。文件或内嵌摘要缺失、哈希不符时禁止拉起。没有前端指定路径、`PATH` 搜索、工作区查找或下载回退。校验通过才以独立进程组脱离终端运行 `starscode.exe core serve --config-dir <规范配置目录>`。首次握手成功后，同一页面断线恢复只拨已有端点。[窗口入口](../../desktop/src-tauri/src/desktop.rs) · [连接与恢复](../../desktop/src-tauri/src/bridge.rs)
+原生窗口从自身路径确定同目录的 `starscode.exe`。Rust 要求文件为普通文件且不是重解析点，读取并核对 SHA-256，保持禁止写入和删除共享的文件句柄直到创建进程。文件或内嵌摘要缺失、哈希不符时禁止拉起。没有前端指定路径、`PATH` 搜索、工作区查找或下载回退。校验通过才以独立进程组脱离终端运行 `starscode.exe core serve --config-dir <规范配置目录>`。首次握手成功后，同一页面普通断线恢复只拨已有端点。[窗口入口](../../desktop/src-tauri/src/desktop.rs) · [连接与恢复](../../desktop/src-tauri/src/bridge.rs)
 
 Tauri 2 仅授权 Windows 内置本地页使用下列类型化命令，窗口和 WebView 都须为 `main`。远程页面无授权。桥不开放通用 Shell、文件或环境变量读写、配置原文、管道句柄或任意 IPC 方法转发。轮次执行、审批与存储由 Go Core 负责。[原生窗口与命令注册](../../desktop/src-tauri/src/desktop.rs) · [命令清单](../../desktop/src-tauri/build.rs) · [窗口权限](../../desktop/src-tauri/capabilities/main.json) · [TypeScript 接口](../../desktop/ui/src/bridge.ts)
 
@@ -1028,7 +1040,7 @@ Tauri 2 仅授权 Windows 内置本地页使用下列类型化命令，窗口和
 | 本机路径选择 | `pick_workspace`、`pick_path` | [打开项目](installation.md#查看线程与任务树)选目录，程序、ACP 文件参数和[图片另存](installation.md#绘图预览与另存)各选一个文件 |
 | [群星全局工作目录](installation.md#启动工作流) | `workflow_global_workspace` | 只读预览或在用户明确选择后准备固定目录。不接受前端指定的路径。 |
 | 关于 StarsCode | `open_project_page` | 点击后由系统浏览器打开[公开项目页](https://github.com/yyZe0122/StarsCode)（空参数）或 [Issues](https://github.com/yyZe0122/StarsCode/issues)（`page=issues`）。两个地址固定在桌面程序中，无需连接 Core，不自动收藏、提交反馈或附带诊断信息 |
-| [桌面更新](installation.md#桌面应用内更新) | `desktop_update` | 订阅正式版提示，凭原生端签发的票据准备、提交或取消更新。窗口不能传入下载地址或程序路径 |
+| [桌面更新](installation.md#桌面应用内更新) | `desktop_update` | 读取状态、选择策略、检查和下载，凭原生端签发的票据准备或交接安装，也可在交接前取消。窗口不能传入下载地址或程序路径 |
 | 项目与会话索引 | `list_workspaces`、`list_sessions` | 分页浏览项目，按归档状态分别列出会话标题和置顶或归档时间，可附生效 Agent 和最近轮次状态，搜索已加载项 |
 | [会话管理](#工作区与会话管理) | `rename_root`、`set_root_pinned`、`set_root_archived`、`delete_root`、`resolve_root_run` | [改名、置顶、归档、恢复、永久删除与续清](installation.md#改名与删除会话)，以及[普通会话失租裁决](installation.md#普通会话失租裁决) |
 | 模型目录 | `config_catalog` | [选择下一轮模型](installation.md#选择下一轮模型)读 `running`，[设置目录](configuration.md#桌面设置)读 `saved` |
@@ -1057,6 +1069,8 @@ Tauri 2 仅授权 Windows 内置本地页使用下列类型化命令，窗口和
 | [诊断日志](installation.md#查看诊断日志) | `logs_subscribe`、`logs_query`、`logs_applied`、`logs_unsubscribe` | 通过独立专线订阅、翻页和退订，`logs_applied` 仅向本地桥确认已应用的推送 |
 | 树订阅 | `subscribe_open`、`subscribe_applied`、`unsubscribe` | 跟随轮次、父子任务与人工待项状态，实时显示根回复、思考和工具记录 |
 | 根输出历史 | `root_turns`、`root_turn_items`、`root_history` | [按轮次翻页、展开执行过程和返回当前流](installation.md#阅读根输出与历史)。实时补读使用事件历史，输入和媒体另行授权 |
+| [轮次规则](installation.md#核对本轮模型与规则) | `turn_rules` | 经 `core` 按起始序号读取已提交的来源摘要和应用状态，不返回规则正文 |
+| [逐轮用量](installation.md#查看逐轮用量) | `turn_usage` | 经 `profiles` 和 `core` 按固定树头核对根绑定、各次尝试、调用和计量范围 |
 | [运行中引导](#运行中引导) | `steer_turn`、`withdraw_steer`、`get_turn_steers` | [引导草稿与状态](../../desktop/ui/src/steering.ts)、[消息与历史标记](../../desktop/ui/src/steer-card.ts) |
 | [工作台概览](installation.md#切换工作台) | `profile_usage`、`list_workflow_sessions` | [按树逐页汇总角色调用或跨项目工作流会话](#工作区与会话管理) |
 | [任务历史](#任务历史与取消) | `task_history`、`history_input_read` | 在右栏任务树中[查看历次调用](installation.md#逐级查看任务历史)，按需分片读取用户输入或委派指令 |
@@ -1086,7 +1100,7 @@ Tauri 2 仅授权 Windows 内置本地页使用下列类型化命令，窗口和
 
 Core 通过[首屏查询](#根线程首屏查询)核实工作区归属。在概览中点本轮子任务数打开任务树。输入区的子任务摘要按节点统计本轮总数、活动数和失败数，不计根任务，可定位首个失败节点。窗口按 `task_id` 和 `parent_task_id` 展开父子关系，新轮开始时重置树和待项。切换工作区、树或返回新对话草稿时，窗口忽略旧视图的迟到结果，用 `subscribe_open` 返回的逻辑 ID 退订。[任务与待项状态更新](../../desktop/ui/src/projection.ts) · [任务树展开与状态显示](../../desktop/ui/src/tree.ts)
 
-[右侧状态栏](../../desktop/ui/src/inspector.ts)在已打开项目的对话工作台中默认显示概览。窗口宽度达到 `68rem` 时常驻，更窄时由顶部文字摘要行打开。任务树、历史轮次和项目改动在同一栏切换，点“← 概览”返回。布局变化时[输出区](../../desktop/ui/src/output.ts)保留阅读位置。[只读 Diff](../../desktop/ui/src/workspace-diff.ts)按仓库分别记住文件和阅读位置，重开时重新读取。审批卡片只打开主仓，不解析审批摘要里的路径。切换项目、会话或连接时清空位置，旧请求的迟到结果不会覆盖新视图。
+[右侧状态栏](../../desktop/ui/src/inspector.ts)在已打开项目的对话工作台中默认显示概览。窗口宽度达到 `68rem` 时可[停靠、调宽或收起](../../desktop/ui/src/inspector-dock.ts)，更窄时由顶部摘要行打开浮层。任务树、历史轮次和项目改动在同一栏切换，点“← 概览”返回。布局变化时[输出区](../../desktop/ui/src/output.ts)保留阅读位置。[只读 Diff](../../desktop/ui/src/workspace-diff.ts)按仓库分别记住文件和阅读位置，重开时重新读取。引用可见差异行仅修改普通对话草稿，不写 Git、不提交应答或发送消息。审批卡片只打开主仓，不解析审批摘要里的路径。切换项目、会话或连接时清空位置，旧请求的迟到结果不会覆盖新视图。
 
 [桌面布局](../../desktop/ui/index.html)在输入区直接显示发送状态、引导队列分类和审批、提问数量。回执和引导详情分别展开，待处理表单位于对话输出滚动区外。[顶部动态入口](../../desktop/ui/src/main.ts)随告警、回执与提示更新。[全局样式](../../desktop/ui/src/style.css)统一控件、卡片、浮层和编辑器的圆角，区分主操作、危险确认、危险入口、警示、允许、普通和低强调按钮。
 
@@ -1097,6 +1111,8 @@ Core 通过[首屏查询](#根线程首屏查询)核实工作区归属。在概�
 [命令面板](../../desktop/ui/src/command-palette.ts)由顶栏搜索、`Ctrl+K` 或 `Cmd+K` 唤起。检索已加载项目和会话、工作台、设置与配色，32 位十六进制 ID 可直达树或当前会话的轮次。检索项使用文本节点，键盘焦点限制在面板内，取消时回到原控件。跳转保留设置离页检查。
 
 “跳到下一项待处理”使用当前会话的实时待项以及已加载的普通会话和群星摘要。执行和异步定位时，重新比对工作区、当前会话状态与群星进度。目标已经处理或用户切到别处时，旧命令不再移动焦点。一个请求中的多道题共用一次定位，跳转本身不提交应答，也不额外扫描项目。
+
+[待办与失败清单](../../desktop/ui/src/review-queue.ts)按本窗口已加载的授权项目与会话归组。只有当前已同步的任务树或工作流进度能补充子任务和节点失败详情。跳转时重新核对目标，清单不执行审批、决策或重试。
 
 未提交的[人工门返工意见](../../desktop/ui/src/interactions.ts)和[改参的下次输入](../../desktop/ui/src/workflow-decision.ts)仅在本窗口内存中暂存。恢复前核对当前实例、工作区、会话、轮次、待项和节点。返工意见还需匹配原审批的授权路径与输入版本。有草稿时，只有原意见恢复显示后才能拒绝。已提交的返工意见由 [Core](../../internal/core/workflow_gate_review.go) 单独保存。改参文字按节点区分，须匹配原决策的 `pending_id` 和 `state_seq`。草稿与[操作回执](../../desktop/ui/src/workflow-controls.ts)分开，恢复文字不会触发提交。工作流确认完成或终止后，清除该会话的待项草稿，保留在途和结果未知的回执。列表缺行或单轮结束不会触发清理。
 
@@ -1122,6 +1138,8 @@ Core 通过[首屏查询](#根线程首屏查询)核实工作区归属。在概�
 
 [对话输入区](../../desktop/ui/src/composer.ts)用 `config_catalog(view=running)` 跨页核对主模型对应的实例和后端。[普通首轮](../../desktop/ui/src/turn.ts)带上主模型完整引用、后端和提供方，发送前复核继承或手选的目标。角色首发再次预检，固定角色复核模型、后端与权限，自动分配只复核准入、模式和绑定类型。发送时可随角色引用传入本次模型和[临时选项](../../desktop/ui/src/task-options.ts)。已显示的继承项变化时保留草稿并提示用户。续轮默认沿用根绑定，由 Core 先核对[原连接](database.md#轮次绑定与规则记录)，不使用新会话目录拦截旧引用。[切换模型](../../desktop/ui/src/model-picker.ts)按当前用途显示限制，选择只进入草稿。缺少目录能力或读取失败时仍可手填。原连接失效且保留身份摘要时可换模型接手，未核实投递时禁止改投。
 
+[常用组合](configuration.md#常用组合)是桌面本机偏好。[存储](../../desktop/ui/src/turn-presets.ts)只记录选择引用和项目关联。[套用前](../../desktop/ui/src/turn-preset-check.ts)核对模型目录、强度、恒星来源与版本、权限和当前会话限制，全部通过才一次替换草稿选择。项目默认只预填新的空白对话。
+
 [共用模型目录](../../desktop/ui/src/model-candidates.ts)按原游标读完同一视图，跨页合并实例，按后端与完整引用去重。版本冲突或依据变化时丢弃整批，从首页重读一次。目录中已有键可直接选择，仅 `manual` 实例可补充透传候选。当前对话（含续聊和交接选模）、连接详情及支持发现的选择器按目标调用 `official_models_discover` 或 `provider_models_discover`。核对 `config_get` 的实例、保存版本以及对应目录的运行修订。自动查询 HTTP 还要求匹配[预置地址与协议](../../desktop/ui/src/model-presets.ts)、凭据就绪且没有自定义请求头。候选只供选择，不写入配置。支持[创建并选用](configuration.md#桌面设置)的入口在收到创建回执后重读原视图，核对原字段、完整引用与准入条件后才回填。
 
 [角色目录](../../desktop/ui/src/profiles.ts)按 `scope`、`profile_id` 和 `revision` 比对摘要与详情。预检前重读有效版本，回包须匹配同一引用。[角色编辑](../../desktop/ui/src/profile-editor.ts)可用 `config_catalog(view=saved)` 辅助填写绑定。[管理操作](../../desktop/ui/src/profile-management.ts)锁定原工作区、物理层、ID 和基准版本。Core 规范化角色模板并计算修订摘要。Rust 检查修订格式、引用归属和保存回执状态，按 Core 返回的修订值传递。冲突时保留草稿，结果未知时[核实原回执](configuration.md#核实角色写入结果)，均不按 ID 自动换版。[模板类型与校验](../../desktop/src-tauri/src/wire/types/profiles.rs)
@@ -1140,9 +1158,9 @@ Core 通过[首屏查询](#根线程首屏查询)核实工作区归属。在概�
 
 [工作流写入](../../desktop/ui/src/workflow-management.ts)按原工作区、物理层、ID 和基准版本提交。改稿后旧预检与确认失效。Core 规范化工作流图并计算修订摘要。Rust 只核验修订格式、回执归属和操作对应的状态。窗口仅对当前图定位安全诊断。发生冲突时保留草稿供对照，结果未知时保留请求 ID，先[核实原回执](configuration.md#核实工作流写入结果)。写后重读不会按同 ID 改选下层图。[图类型与校验](../../desktop/src-tauri/src/wire/types/workflows.rs)
 
-[工作台](../../desktop/ui/src/workbench.ts)有 Agent 和群星两个主面板，共用工作区。群星默认汇总已登记项目的[工作流会话](../../desktop/ui/src/workflow-runs.ts)，另有角色和工作流目录。底部公共工具区提供用量与配额、诊断日志和设置。[角色用量](../../desktop/ui/src/profile-usage.ts)也可从角色目录打开。[全窗口设置](../../desktop/ui/src/control-center.ts)用分类导航管理模型、提示词、工具权限、编辑草稿、外观、诊断与关于页。[外观偏好](../../desktop/ui/src/appearance.ts)保存主题、字体、字号与行距。默认使用深色曜石黑（`obsidian`），可从六套深浅配色中选择或跟随系统。[界面语言](../../desktop/ui/src/i18n.ts)单独保存。开窗时优先使用手动选择，其次是 Windows 用户首选界面语言，再回退到 WebView 的第一语言。当前窗口的语言保持不变，切换偏好不会刷新页面或重发请求。
+[工作台](../../desktop/ui/src/workbench.ts)有 Agent 和群星两个主面板，共用工作区。群星默认汇总已登记项目的[工作流会话](../../desktop/ui/src/workflow-runs.ts)，另有角色和工作流目录。底部公共工具区提供用量与配额、诊断日志和设置。[角色用量](../../desktop/ui/src/profile-usage.ts)也可从角色目录打开。[全窗口设置](../../desktop/ui/src/control-center.ts)用分类导航管理模型、提示词、工具权限、编辑草稿、外观、工作台偏好、诊断与关于页。[外观偏好](../../desktop/ui/src/appearance.ts)保存配色、系统深浅偏好、强调色、密度和排版，默认使用石墨紫（`obsidian`）。[工作台偏好](../../desktop/ui/src/workbench-preferences.ts)单独保存布局、快捷键、固定命令、侧栏字段和输入区操作。[界面语言](../../desktop/ui/src/i18n.ts)单独保存。开窗时优先使用手动选择，其次是 Windows 用户首选界面语言，再回退到 WebView 的第一语言。当前窗口的语言保持不变，切换偏好不会刷新页面或重发请求。
 
-[设置面板](../../desktop/ui/src/settings.ts)连接后按 `profiles` 查询 `config_get`，仅 `missing` 提示[首次设置](../../desktop/ui/src/first-setup.ts)。[设置目录](../../desktop/ui/src/settings-directory.ts)无目录权限时可手填实例 ID 或模型引用。每次配置写入都携带所读的保存版本。保存引用后，[凭据表单](../../desktop/ui/src/credential-editor.ts)用回执版本核对实例、字段和键名，再单独提交本地值。配置和凭据分步生效。窗口在保存后刷新新会话模型，即使第二步凭据写入失败也保留第一步结果。
+[设置面板](../../desktop/ui/src/settings.ts)连接后按 `profiles` 查询 `config_get`，仅 `missing` 提示[首次设置](../../desktop/ui/src/first-setup.ts)。首次设置与添加提供方共用可搜索的接入方式列表。浏览列表本身不探测程序或服务。[设置目录](../../desktop/ui/src/settings-directory.ts)无目录权限时可手填实例 ID 或模型引用。每次配置写入都携带所读的保存版本。保存引用后，[凭据表单](../../desktop/ui/src/credential-editor.ts)用回执版本核对实例、字段和键名，再单独提交本地值。配置和凭据分步生效。窗口在保存后刷新新会话模型，即使第二步凭据写入失败也保留第一步结果。
 
 [提供方中心](../../desktop/ui/src/settings-directory.ts)按实例 ID 聚合已保存目录，按保存修订读取本机 ACP 声明区分内置产品和通用程序。Gemini CLI 入口只预填通用 ACP 参数。列表和详情各自滚动，窄窗逐级返回。
 
@@ -1160,7 +1178,7 @@ Core 通过[首屏查询](#根线程首屏查询)核实工作区归属。在概�
 
 [日志视图](../../desktop/ui/src/diagnostics-stream.ts)先订阅，再以返回的 `head_seq` 为上界读取最新页。历史翻页保持筛选和上界不变，不推进实时位置。专线恢复时重新订阅，从最后实际应用的位置向新补读到新上界，再显示其后的推送。换筛选时从最新页重读，关闭视图时释放订阅。[查询与缺口规则](#诊断日志查询与订阅)
 
-窗口按工作区和会话隔离草稿与下一轮选择。持久连接支持[跨重启恢复正文](installation.md#新建线程与发送下一轮)。新建时 `start_turn` 省略 `session_id`，续轮传当前树 ID。未填写的选择字段省略，显式选择要求 `core`。普通对话默认 Full，输入栏用“角色”和“子代理”设置临时覆盖。运行中可保留草稿，也可根据驱动能力[立即引导或排到下一轮](#运行中引导)。[提交按键](../../desktop/ui/src/submit-key.ts)使用 `Enter`，`Shift+Enter` 换行，输入法组字、键码 229 和长按重复事件不提交。启动回执只清除提交后未再编辑的字段，续轮状态由订阅更新。[草稿与发送](../../desktop/ui/src/composer.ts) · [选择与准入](../../desktop/ui/src/turn.ts)
+窗口按工作区和会话隔离草稿与下一轮选择。持久连接支持[跨重启恢复正文](installation.md#新建线程与发送下一轮)。新建时 `start_turn` 省略 `session_id`，续轮传当前树 ID。未填写的选择字段省略，显式选择要求 `core`。普通对话默认 Full，输入栏用“高级任务选项”设置临时覆盖。运行中可保留草稿，也可根据驱动能力[立即引导或排到下一轮](#运行中引导)。[提交按键](../../desktop/ui/src/submit-key.ts)使用 `Enter`，`Shift+Enter` 换行，输入法组字、键码 229 和长按重复事件不提交。启动回执只清除提交后未再编辑的字段，续轮状态由订阅更新。[草稿与发送](../../desktop/ui/src/composer.ts) · [选择与准入](../../desktop/ui/src/turn.ts)
 
 [附件选择器](../../desktop/ui/src/media-input.ts)把文件选择、普通编辑器拖放和正文粘贴汇入同一校验入口。可追加、排序、移除多图。图片须为非空且可解码的 PNG、JPEG 或 WebP，核对类型、文件头和[后端上限](provider-protocols.md#图片与短视频)。过大的单图可在本地压缩，确认后才替换。模型和回放历史的媒体能力由 Core 最终核实。工作流按种子端口校验，保留单件种子、正文必填和原启动锁。
 

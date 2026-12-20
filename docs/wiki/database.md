@@ -10,7 +10,9 @@ v2.2.0 起按实际发起的调用记录用量。树内 `model.called` 以树 ID
 
 自动选模进入新树时（包括选模失败后用首个已通过预检的候选启动），计量随首条 `run.started` 提交，随树删除。已发起但未能提交首条事件的调用（含失败）由 `SaveRoutingUsage` 写入 `events`，以 `routing_call_id` 去重，独立于任何树。记录只含时间、工作区键、模型归属、用途、计量口径、失败标志和上报用量。`ListRoutingUsage` 和 `RoutingUsageRange` 按调用 ID 分页或按时间范围查询，不保存提示词或对话正文。[选模归属](../../internal/core/turn.go) · [独立用量](../../internal/session/sqlite_routing.go)
 
-`--ephemeral` 的任务树、独立选模记录和模型用量汇总均使用内存，运行数据零落盘，退出时释放。临时 Core 提供 `model_usage`，不开放官方配额和 Git 摘要。持久 Core 的官方配额也仅短期保留在内存。[Core 装配](../../internal/core/core.go) · [配额边界](architecture.md#官方配额查询)
+[逐轮用量](installation.md#查看逐轮用量)从已提交的本轮事件读取，不新增计量表。根任务从 `run.started` 开始，子任务用 `task.admitted` 的序号区分每次准入，以 `task_start` 标记启动。`candidate.switched` 沿用准入序号，以切换序号开始另一次尝试。同一尝试按实例、引用、记录的模型 ID 和用途分组。随根启动提交的自动选模单列，树外独立选模不计入。每个 Token 字段单独统计有值的调用数。Codex 只计已记录的增量，Claude Code 只计一次结算。仅上报费用的调用也可计入用量上报数。[归属与汇总](../../internal/core/turn_usage.go)
+
+`--ephemeral` 的任务树、独立选模记录和模型用量汇总均使用内存，运行数据零落盘，退出时释放。临时 Core 提供 `model_usage` 和 `turn_usage`，不开放官方配额和 Git 摘要。持久 Core 的官方配额也仅短期保留在内存。[Core 装配](../../internal/core/core.go) · [配额边界](architecture.md#官方配额查询)
 
 ## Native 会话文件
 
@@ -47,7 +49,9 @@ v2.2.0 起按实际发起的调用记录用量。树内 `model.called` 以树 ID
 
 **提供方与检查结果。** [提供方基本设置](configuration.md#桌面设置)随活动配置文件保存。显示名称不替代实例 ID，停用不删除原绑定、历史、凭据和登录目录。用量授权只记录开关。[账户查询](../../internal/core/inspection_account.go)的脱敏结果只用于当前连接，不写任务树、模型目录、诊断日志或可重取的回执。窗口切换目标时丢弃账户结果。 通用 ACP 检查结果不自动写入配置。桌面按连接、项目、实例和配置修订暂存识图声明，认证失败后保留的握手信息不能证明已登录。
 
-[更新预览](../../internal/core/inspection_cli_update.go)只在本代 Core 内存中保留最近的计划，五分钟后过期。确认时按计划号和配置修订核验，在执行前消费计划。重启、超时或新预览可使旧计划失效。更新操作会改动实际安装，不提供可重放的写回执。断连时先检查本机版本，不能从本地历史推断安装是否成功。
+[官方 CLI 更新预览](../../internal/core/inspection_cli_update.go)只在本代 Core 内存中保留最近的计划，五分钟后过期。确认时按计划号和配置修订核验，在执行前消费计划。重启、超时或新预览可使旧计划失效。更新操作会改动实际安装，不提供可重放的写回执。断连时先检查本机版本，不能从本地历史推断安装是否成功。
+
+[桌面应用内更新](installation.md#桌面应用内更新)由桌面原生进程单独管理。更新方式、上次检查时间和安装包缓存不写入 `core.db`。遇到问题请查[更新状态与恢复步骤](faq.md#桌面更新暂停或失败)，不能只凭 Core 日志判断安装结果。
 
 **以下文件写入与恢复规则仅适用于 Native 私有 Store。** 文件存储和内存存储在写入前校验文本的 UTF-8 以及回放数据的 JSON，文件存储还会校验编码后的事件行。新会话先在临时目录写入并同步日志和锁文件。Linux 和 macOS 准备会话根目录时从内到外同步新建目录和最近已存在的祖先目录，根目录已存在时同步自身和父目录。重命名发布前同步临时会话目录，发布后再次同步会话根目录。Windows 使用带 `MOVEFILE_WRITE_THROUGH` 的 `MoveFileEx` 在会话根目录内重命名发布目录。
 
@@ -285,7 +289,7 @@ Native 的 `delivery.method` 为 `native_system_prompt`，Codex、Claude、ACP �
 
 Kimi Code、通用 ACP 和 Antigravity CLI 支持随输入传递非空规则包。回执对应当次规则摘要，不能用其他轮次的回执代替。[ACP 传递与确认](../../internal/driver/acp/turn.go) · [Antigravity CLI 传递与确认](../../internal/driver/antigravity/driver.go) · [规则就绪校验](../../internal/core/tree_rules.go)
 
-早期的历史起始记录可同时缺少 `selection` 和 `rules`，部分记录带 `selection` 但没有 `rules`。两类记录均可冷重放，`turn_rules` 返回 `unrecorded` 状态。从首个带规则摘要的根轮起，根及其子任务的每条起始记录都须带完整摘要。
+早期的历史起始记录可同时缺少 `selection` 和 `rules`，部分记录带 `selection` 但没有 `rules`。两类记录均可冷重放，`turn_rules` 返回 `unrecorded` 状态。从首个带规则摘要的根轮起，根及其子任务的每条起始记录都须带完整摘要。桌面端可在[轮次详情](installation.md#核对本轮模型与规则)区分未记录、空规则、已准备和已应用。应用记录用于核对当次交付，不能证明模型遵从了规则。
 
 冷重放只读取 SQLite 已提交事件。Core 在提交和重放时共用校验，检查摘要字段、层级与覆盖链、码点预算、截断标记、字节数和哈希格式，并将回执与当次起始事件的运行、节点、序号和哈希核对。摘要残缺、格式回退及错绑或重复回执均返回 `storage_error`。历史校验只使用当时已提交的记录。[树记录重放](../../internal/core/tree.go)
 
