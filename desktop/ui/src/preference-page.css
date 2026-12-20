@@ -1,0 +1,85 @@
+#preferences-page { font-size: var(--text-ui); overflow-wrap: anywhere; }
+#preferences-page section + section {
+  border-top: 1px solid var(--line);
+  margin-top: var(--pad);
+  padding-top: var(--pad);
+}
+#preferences-page h3 { font-size: .9375rem; font-weight: 600; margin-right: auto; }
+#preferences-page p { margin: .375rem 0 .625rem; }
+#preferences-page .preference-status {
+  position: sticky;
+  top: calc(-1 * var(--pad));
+  z-index: 1;
+  padding-block: .375rem;
+  background: var(--surface);
+  color: var(--ok);
+}
+#preferences-page .preference-status.warning { color: var(--warn); }
+#preferences-page :is(.preference-status, .field-error):empty { display: none; }
+#preferences-page .line, .preference-row { flex-wrap: wrap; gap: .375rem .625rem; }
+.preference-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-inline: -.375rem;
+  padding: .375rem;
+  border-radius: var(--radius-control);
+}
+.preference-row:hover { background: color-mix(in srgb, var(--hover) 60%, var(--surface)); }
+.preference-row:focus-within { background: var(--tint); }
+.preference-row > :first-child { min-width: 0; flex: 1 1 12rem; }
+#preferences-page :is(.preference-row, .layout-option) .line { gap: .1875rem; }
+#preferences-page label:not(.preference-row) {
+  display: flex;
+  gap: .5rem;
+  align-items: center;
+  min-height: var(--control-height);
+}
+#preferences-page input { flex: none; accent-color: var(--accent); }
+#preferences-page select { min-width: 10rem; max-width: 100%; }
+#preferences-page .field-error { flex-basis: 100%; font-size: var(--text-meta); }
+#preferences-page .quiet:not(.icon) { padding-inline: .5625rem; }
+
+.layout-options {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: var(--field-gap);
+}
+.layout-option { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; }
+.layout-details { flex-basis: 100%; text-align: center; font-size: var(--text-meta); color: var(--muted); }
+.apply-layout { width: 100%; gap: .875rem; text-align: left; color: var(--accent); }
+.apply-layout strong { display: block; color: var(--ink); }
+.apply-layout:is(:hover, :focus-visible) { --preview-ring: var(--accent); }
+.theme-preview.layout-preview {
+  width: min(58%, 10rem);
+  min-width: 0;
+  height: auto;
+  aspect-ratio: 2;
+  padding: 0;
+  column-gap: 0;
+}
+.layout-preview .preview-nav { grid-column: 1; }
+.layout-preview :is(.preview-reply, .preview-editor) { grid-column: 2; margin-inline: 8%; }
+.preview-dock {
+  grid-column: 3;
+  grid-row: 1 / -1;
+  background: var(--side);
+  border-left: 1px solid var(--edge);
+}
+.preview-dock::before { inset: 12% 32% auto 12%; height: 4%; background: var(--muted); }
+.preview-dock::after { inset: 28% 12% 18%; border-block: .375rem solid var(--selected); }
+@container settings (max-width: 37rem) {
+  .layout-options { grid-template-columns: minmax(0, 1fr); }
+  .layout-option { justify-content: space-between; }
+  .apply-layout { width: auto; flex: 1 1 11rem; justify-content: start; }
+  .theme-preview.layout-preview { width: min(52%, 7rem); }
+  .layout-details { text-align: left; padding-left: .5625rem; }
+}
+
+/* The composer still owns hidden/disabled and the currently staged choices.
+   Styling alone moves inactive shortcuts into the existing action menu. */
+.editor .actions .in-action-menu:not(.info-dot),
+.editor.guiding .actions .composer-more,
+.editor .actions:not(:has(.in-action-menu:not(.info-dot, [hidden]))) .composer-more { display: none; }
+.editor.guiding .actions .steer-toggle.in-action-menu { display: inline-flex; }
+.editor .actions .composer-more { flex: none; }

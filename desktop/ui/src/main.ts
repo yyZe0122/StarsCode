@@ -132,7 +132,9 @@ const workbench = createWorkbench(session, composer.watchProfile, starts, inspec
   if (!agent) composer.leaveView();
   updateLists.render(!element("stars-navigation").hidden);
 }, workspaceStatus.snapshot, agent, updateSessionActions, () => progress.update(), workflowFinished);
-const updateControlCenter = createControlCenter(session, composer, workbench.manageProfiles);
+const updateControlCenter = createControlCenter(session, composer, workbench.manageProfiles, pickWorkspace, {
+  dock: inspector.dock, setDock: inspector.setDock, setNavigation: open => setNavigation(open, false),
+});
 const newThread = element<HTMLButtonElement>("new-thread");
 const retry = element<HTMLButtonElement>("retry");
 const empty = element("empty");
@@ -198,9 +200,13 @@ activityObserver.observe(activityPanel, { subtree: true, childList: true, attrib
 activityObserver.observe(main, { attributeFilter: ["data-panel"] });
 updateActivity();
 
-function setNavigation(open: boolean) {
+function setNavigation(open: boolean, remember = true) {
+  const expand = element("expand");
+  const lost = open ? document.activeElement === expand : navigation.contains(document.activeElement);
   navigation.hidden = !open;
-  element("expand").hidden = open;
+  expand.hidden = open;
+  if (lost) (open ? element("collapse") : expand).focus({ preventScroll: true });
+  if (remember) updateControlCenter.preferences?.navigation(open);
 }
 
 function collapseNavigation() {

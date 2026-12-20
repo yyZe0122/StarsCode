@@ -2,6 +2,8 @@ import { t } from "./i18n";
 import { createDiagnostics } from "./diagnostics";
 import { createModelPrompts } from "./model-prompts";
 import { createAppearance } from "./appearance";
+import { createWorkbenchPreferences } from "./preference-page";
+import type { Panels } from "./workbench-preferences";
 import { permissionNames } from "./profile-presets";
 import { createSettingsSaves } from "./settings-autosave";
 import { editConnection, retainedEdits } from "./edit-queue";
@@ -16,6 +18,7 @@ import { createAbout } from "./about";
 import { createMCPSettings } from "./mcp-settings";
 import { createSessionActions } from "./session-actions";
 import type { createComposer } from "./composer";
+import type { ProviderRepair } from "./model-picker";
 import type { ThreadSession } from "./session";
 import type { ConnectionState } from "./types";
 
@@ -24,7 +27,7 @@ function byId<T extends HTMLElement = HTMLElement>(id: string) {
 }
 
 export function createControlCenter(session: ThreadSession, composer: ReturnType<typeof createComposer>,
-  manageProfiles: () => void) {
+  manageProfiles: () => void, pickWorkspace: (event: Event) => void, panels?: Panels) {
   const panel = byId<HTMLDialogElement>("settings-panel");
   const nav = byId("settings-home");
   const { archived } = createSessionActions(session);
@@ -41,12 +44,15 @@ export function createControlCenter(session: ThreadSession, composer: ReturnType
   const promptButton = byId<HTMLButtonElement>("settings-prompts");
   const promptPage = byId("prompts-page");
   promptPage.append(prompts.element);
+  let temporary = false;
   const appearance = createAppearance(byId("appearance-page"), error => {
     if (panel.open && active?.id === "settings-appearance" && !saves.blocked()) saves.status(error);
-  }, session.notifications?.settings);
+  }, session.notifications?.settings, () => temporary);
+  const preferences = panels && createWorkbenchPreferences(session, panels);
   const links = composer.modelLinks;
   const models = createSettings(links, composer.refreshModels, () => show(manage),
-    (text, assigned) => select(assigned ? bindings : manage, text), () => session.workspace, saves);
+    (text, assigned) => select(assigned ? bindings : manage, text), () => session.workspace, saves,
+    event => close(false, () => pickWorkspace(event)), finishAddition);
   const mcp = createMCPSettings(byId("settings-mcp-root"),
     () => session.connection.status === "connected" ? session.connection.negotiated : undefined,
     () => session.workspace, composer.refreshModels);
@@ -56,6 +62,7 @@ export function createControlCenter(session: ThreadSession, composer: ReturnType
   let returnToSource: ((model?: string) => void) | undefined;
   const isModels = () => active === manage || active === bindings;
   const openAbout = createAbout(byId("about-page"));
+  const draftRows = new Map<string, HTMLElement>();
 
   function select(button: HTMLButtonElement, heading: string) {
     active?.removeAttribute("aria-current");
@@ -67,10 +74,12 @@ export function createControlCenter(session: ThreadSession, composer: ReturnType
   function drafts() {
     const root = byId("settings-drafts-page");
     root.replaceChildren();
+    draftRows.clear();
     const entries = retainedEdits();
     if (!entries.length) root.append(element("p", t("没有未生效的草稿。", "No unapplied drafts.")));
     for (const item of entries) {
       const row = element("section", "", "settings-retained");
+      draftRows.set(item.key, row);
       const owner = session.connection;
       const actions = [copyItem(t("复制保留原因", "Copy reason"), item.reason)];
       if (item.ticket) actions.push(copyItem(t("复制请求编号", "Copy request ID"), item.ticket));
@@ -169,22 +178,28 @@ export function createControlCenter(session: ThreadSession, composer: ReturnType
     if (after) return after();
     if (document.activeElement === document.body) {
       const retry = byId("retry");
-      (retry.hidden ? entry : retry).focus();
+      (retry.hidden ? entry.closest("[hidden]") ? byId("expand") : entry : retry).focus();
     }
   }
 
-  function show(button: HTMLButtonElement, shortcut = false, confirmed = false) {
+  function finishAddition(current: () => boolean) {
+    if (!current() || !isModels() || saves.beforeLeave(() => finishAddition(current))) return;
+    close(false, links.focus);
+  }
+
+  function show(button: HTMLButtonElement, shortcut?: (() => boolean) | ProviderRepair, confirmed = false) {
+    if (shortcut && !(typeof shortcut === "function" ? shortcut() : shortcut.current())) return;
     if (button.disabled || returnToSource || saves.beforeLeave(() => show(button, shortcut, confirmed))) return;
     if (models.writing() || mcp.writing()) return;
     if (!confirmed && isModels() && models.protect(() => show(button, shortcut, true))) return;
-    if (isModels() && (button === manage || button === bindings)) return models.open(shortcut, shortcut, button === bindings);
+    if (isModels() && (button === manage || button === bindings)) return models.open(typeof shortcut === "function", shortcut, button === bindings);
     if (active === button || !leave(true)) return;
     saves.status();
     select(button, button.textContent!.trim());
     if (!panel.open) panel.showModal();
     title.focus();
     if (isModels()) {
-      models.open(shortcut, shortcut, button === bindings);
+      models.open(typeof shortcut === "function", shortcut, button === bindings);
       return;
     }
     const page = byId(button.getAttribute("aria-controls")!);
@@ -192,6 +207,7 @@ export function createControlCenter(session: ThreadSession, composer: ReturnType
     page.scrollTop = 0;
     switch (button.id) {
       case "settings-drafts": drafts(); break;
+      case "settings-workbench": preferences!.show(); break;
       case "settings-diagnostics": diagnostics.open(); break;
       case "settings-prompts": prompts.open(session.connection, session.workspace); break;
       case "settings-permissions": permissions(); mcp.open(); break;
@@ -244,8 +260,11 @@ export function createControlCenter(session: ThreadSession, composer: ReturnType
       return;
     }
     if (panel.open || returnToSource) return;
+    const parent = request.trigger.closest<HTMLElement>(":popover-open");
     fromModelChoice(t("返回模型选择入口", "Back to model selector"), () => {
-      if (current()) request.trigger.focus({ preventScroll: true });
+      if (!current()) return;
+      if (parent?.isConnected && !parent.matches(":popover-open")) parent.showPopover();
+      request.trigger.focus({ preventScroll: true });
     });
     select(promptButton, promptButton.textContent!.trim());
     saves.status();
@@ -286,8 +305,9 @@ export function createControlCenter(session: ThreadSession, composer: ReturnType
     byId("connection").focus();
     show(byId("settings-diagnostics"));
   };
-  links.add.onclick = links.navigate(() => show(manage, true));
+  links.add.onclick = links.navigate(current => show(manage, current));
   links.manage.onclick = links.navigate(() => show(manage));
+  links.locate = target => { if (!panel.open && !saves.blocked()) show(manage, target); };
   nav.querySelectorAll("button").forEach(button => {
     if (!button.title) button.title = button.textContent!.trim();
     button.onclick = event => { if (event.detail <= 1) show(button); };
@@ -334,6 +354,9 @@ export function createControlCenter(session: ThreadSession, composer: ReturnType
     connection = session.connection;
     if (changed || moved || !prompts.currentSource()) returnToSource?.();
     if (changed) {
+      // A disconnect must not make a temporary window start saving preferences.
+      if (connection.status === "connected") temporary = connection.negotiated.mode === "ephemeral";
+      preferences?.sync();
       editConnection(connection.status === "connected" ? connection.negotiated.mode : undefined);
       if (connection.status === "closed" && active?.id === "settings-diagnostics") close();
       diagnostics.connectionChanged(connection);
@@ -348,7 +371,18 @@ export function createControlCenter(session: ThreadSession, composer: ReturnType
     if ((changed || moved) && active?.id === "settings-prompts") prompts.update(connection, workspace);
   }
   return Object.assign(update, {
-    appearance, show,
+    appearance, preferences, show,
+    locateDraft(key?: string) {
+      if (key && !retainedEdits().some(item => item.key === key)) return false;
+      show(byId("settings-drafts"));
+      if (active?.id !== "settings-drafts") return false;
+      if (!key) return true;
+      const row = draftRows.get(key);
+      if (!row) return false;
+      if (row.tabIndex < 0) row.tabIndex = -1;
+      row.focus();
+      return true;
+    },
     canNavigate: () => !returnToSource,
     toWorkbench(run: () => void) {
       if (returnToSource) return;

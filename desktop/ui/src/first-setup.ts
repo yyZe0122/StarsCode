@@ -1,6 +1,7 @@
 import { t, locale } from "./i18n";
 import { draftFields, draftSection } from "./settings-draft";
 import { markModel } from "./agent-mark";
+import { starIcon } from "./star-icons";
 import { commandFields, commandPresets } from "./acp-command";
 import { canConfigureACP, type WriteGuard } from "./bridge";
 import type { CredentialSaved } from "./credential-editor";
@@ -12,6 +13,7 @@ import { filePicker } from "./path-picker";
 import { setupModels, validSecret } from "./setup-models";
 import { instanceChoice, offerOption, type SavedSource } from "./settings-choices";
 import { element } from "./turn";
+import "./setup-directory.css";
 import type {
   ConfigApplyParams, ConfigInitParams, ConfigOperation, ConfigWriteReceipt, Negotiated, OfficialDriver,
   AuthMode, OfficialSetupProduct, OptionsFields, PermissionMode, PresetId, ProviderFields, ProviderLocale, ProviderView,
@@ -350,26 +352,89 @@ export function createFirstSetup(form: HTMLFormElement, connection: () => Negoti
   });
   location.before(live.root);
 
-  const sourcesById = new Map<string, () => void>();
-  function sourceGroup(title: string, hint: string, items: Record<string, string>) {
+  const search = element("input");
+  search.type = "search";
+  search.placeholder = t("搜索全部接入方式，如 Codex、Gemini 或 URL", "Search all connections, e.g. Codex, Gemini or URL");
+  search.setAttribute("aria-label", search.placeholder);
+  const categories = element("div", "", "source-list setup-categories");
+  const back = element("button", t("返回接入方式", "Back to connection methods"), "quiet");
+  back.type = "button";
+  const empty = element("p", t("没有匹配项，请换个关键词。", "No matches. Try another keyword."), "setup-hint");
+  empty.setAttribute("role", "status");
+  sources.append(search, back, categories, empty);
+  const groups = new Map<HTMLButtonElement, HTMLElement>();
+  let category: HTMLButtonElement | undefined;
+
+  function browse(selected?: HTMLButtonElement) {
+    category = selected;
+    const query = search.value.toLowerCase().trim().split(/\s+/);
+    const searching = !!query[0];
+    categories.hidden = searching || !!category;
+    back.hidden = !categories.hidden;
+    let matches = 0;
+    for (const [button, section] of groups) {
+      section.hidden = !searching && category !== button;
+      if (section.hidden) continue;
+      let found = false;
+      for (const item of Array.from(section.querySelectorAll("button"))) {
+        item.hidden = !query.every(word => item.dataset.keywords!.includes(word));
+        if (item.hidden) continue;
+        matches++;
+        found = true;
+      }
+      section.hidden = !found;
+    }
+    empty.hidden = !searching || matches > 0;
+  }
+  function backToMethods() {
+    const focus = category ?? search;
+    search.value = "";
+    browse();
+    focus.focus();
+  }
+  back.onclick = backToMethods;
+  search.oninput = event => {
+    // Filtering is local to the directory, never a settings edit.
+    event.stopPropagation();
+    browse();
+  };
+  search.onkeydown = event => {
+    if (event.isComposing || event.keyCode === 229 || event.repeat) return;
+    if (event.key === "Enter" || event.key === "ArrowDown") {
+      event.preventDefault();
+      sources.querySelector<HTMLButtonElement>(".setup-categories:not([hidden]) button, section:not([hidden]) button:not([hidden])")?.focus();
+    }
+  };
+  function sourceGroup(icon: "terminal" | "key" | "tune", title: string, description: string, hint: string, items: Record<string, string>) {
+    const method = element("button");
+    method.type = "button";
+    const text = element("span", title);
+    text.append(element("small", description));
+    method.append(starIcon(icon), text);
+    categories.append(method);
     const section = element("section");
     const buttons = element("div", "", "source-list");
+    groups.set(method, section);
+    method.onclick = () => {
+      browse(method);
+      buttons.querySelector("button")!.focus();
+    };
     for (const [value, name] of Object.entries(items)) {
       const button = element("button", name);
       markModel(button, Object.hasOwn(officialProducts, value) ? value as keyof typeof officialProducts
         : Object.hasOwn(commandPresets, value) ? "local-command" : "native");
       button.type = "button";
-      sourcesById.set(value, () => {
-        if (!connection() || provider) return;
+      button.dataset.keywords = [value, name, title, Object.hasOwn(commandPresets, value) ? "ACP" : "",
+        value === "local-command" ? commandPresets["local-command"].name : "",
+        Object.hasOwn(presets, value) ? "API" : "", value === "antigravity" ? "agy" : ""].join(" ").toLowerCase();
+      button.onclick = event => {
+        if (!event.isTrusted || event.detail > 1 || !connection() || provider || section.hidden || button.hidden) return;
         provider = value;
         sourceButton = button;
         get("provider-name").textContent = title + " · " + name;
         chooseProvider();
         sources.dispatchEvent(new Event("input", { bubbles: true }));
         (adapter ? command.program : preset ? models.password : provider === "custom" ? protocol : login.mode.disabled ? login.permissions.mode : login.mode).focus();
-      });
-      button.onclick = event => {
-        if (event.isTrusted && event.detail <= 1) sourcesById.get(value)!();
       };
       buttons.append(button);
     }
@@ -377,17 +442,18 @@ export function createFirstSetup(form: HTMLFormElement, connection: () => Negoti
     sources.append(section);
   }
   const { "local-command": other, ...builtins } = officialProducts;
-  sourceGroup(t("官方 Agent", "Official agents"), t("可通过本机程序手动联网查询模型。Gemini CLI 仅预填 ACP 参数，需单独确认信任。",
-    "You can request models online through the local program. Gemini CLI only prefills ACP arguments and requires explicit trust."),
-    { ...builtins, "gemini-cli": "Gemini CLI (ACP)" });
-  sourceGroup(other, t("预设只填入启动参数。请自行安装程序，添加连接后可在「提供方」中检查。",
-    "Presets only fill in arguments. Install the program separately. Once connected, you can check it under Providers."),
-    Object.fromEntries(Object.entries(commandPresets).filter(([id]) => id !== "gemini-cli").map(([id, preset]) => [id, preset.name])));
-  sourceGroup(t("API 直连", "Direct API"), t("使用账号密钥接入服务，也可填写自定义地址。",
-    "Connect with an API key or enter a custom URL."), {
-    ...Object.fromEntries(Object.entries(presets).map(([id, preset]) => [id, preset.name])),
-    custom: t("自定义 URL", "Custom URL"),
-  });
+  sourceGroup("terminal", t("已安装的助手", "Installed assistants"), t("使用本机的 Codex、Claude Code 等程序", "Use a local program such as Codex or Claude Code"),
+    t("这里列出支持的助手，尚未检查安装。ACP 仅预填参数，需核对并信任程序。", "Installation has not been checked. ACP only prefills arguments. Review and trust the program before use."),
+    { ...builtins, ...Object.fromEntries(Object.entries(commandPresets).filter(([id]) => id !== "local-command")
+      .map(([id, preset]) => [id, preset.name + " (ACP)"])) });
+  sourceGroup("key", t("API 直连", "Direct API"), t("使用 OpenAI、Anthropic 等服务的密钥", "Use an API key from OpenAI, Anthropic or another service"),
+    t("核对服务地址后，可用密钥查询账号模型或手填模型名。", "Check the service URL, then fetch account models with your key or enter a model name."),
+    Object.fromEntries(Object.entries(presets).map(([id, preset]) => [id, preset.name])));
+  sourceGroup("tune", t("自定义", "Custom"), t("指定服务地址或 ACP 程序", "Specify a service URL or ACP program"),
+    t("保存后可在「提供方」手动检查连接。", "Check the connection manually under Providers after saving."),
+    { custom: t("自定义 URL", "Custom URL"), "local-command": other });
+  change.textContent = t("返回选择", "Back to choices");
+  selection.prepend(element("legend", t("3 · 选择模型", "3 · Choose a model")));
   change.onclick = event => {
     if (event.detail > 1 || !connection() || !provider) return;
     const reset = () => {
@@ -481,7 +547,7 @@ export function createFirstSetup(form: HTMLFormElement, connection: () => Negoti
     sources.hidden = !!value;
     reusePicker.root.hidden = !!value || initial || !!requested || selecting() || !sourceOf();
     get("chosen").hidden = !value;
-    get("title").textContent = value ? t("模型来源", "Model source") : t("选择接入方式", "Choose a connection method");
+    get("title").textContent = value ? t("2 · 配置连接", "2 · Configure connection") : t("1 · 选择接入方式", "1 · Choose a connection method");
     const product = Object.hasOwn(officialProducts, value) ? value as keyof typeof officialProducts : undefined;
     preset = Object.hasOwn(presets, value) ? value as PresetId : undefined;
     adapter = Object.hasOwn(commandPresets, value);
@@ -645,7 +711,12 @@ export function createFirstSetup(form: HTMLFormElement, connection: () => Negoti
   }
 
   return {
-    read, focus: () => (provider ? change : reusePicker.root.hidden ? sources.querySelector("button")! : reusePicker.trigger).focus(),
+    read, focus: () => (provider ? change : search).focus(),
+    back() {
+      if (!connection() || provider || back.hidden) return false;
+      backToMethods();
+      return true;
+    },
     dirty: () => dirty || !http.hidden && !!models.password.value, update,
     source: () => provider, authorizeCommand: command.authorized,
     generatedKey: () => generatedKey,
@@ -684,6 +755,8 @@ export function createFirstSetup(form: HTMLFormElement, connection: () => Negoti
       requested = requestedId;
       dirty = false;
       provider = "";
+      search.value = "";
+      browse();
       chooseProvider();
     },
     duplicate() {

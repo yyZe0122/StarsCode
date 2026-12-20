@@ -360,7 +360,15 @@ function settingsWindow(state = "editable", storage = new Map(), saved_revision 
     form.dispatchEvent(event);
   }
   get("setup-sources").addEventListener("input", event => input(event.target));
-  const select = name => get("setup-sources").querySelectorAll("button").find(b => b.textContent.includes(name)).click();
+  const select = name => {
+    const directory = get("setup-sources");
+    const search = directory.querySelector("input");
+    search.value = name;
+    search.oninput(new InputEvent("input"));
+    const option = directory.querySelectorAll("button").find(b => b.textContent.includes(name) && !b.closest("[hidden]"));
+    assert.ok(option, "visible setup option " + name);
+    option.click();
+  };
   function left() {
     assert.ok(!panel.querySelector(".provider-draft")?.open);
     assert.equal(get("setup-password").value, "");
@@ -1611,6 +1619,70 @@ async function settings(state, storage, revision) {
   return { ui, ...env, refreshes: () => refreshes };
 }
 
+test("both setup routes offer 7 assistants, 5 APIs and 2 custom connections with local search and Back", async () => {
+  const ids = ["codex", "claude", "antigravity", "kimi-code", "opencode", "github-copilot", "gemini-cli",
+    "openai-responses", "openai-chat", "anthropic", "gemini", "deepseek", "custom", "local-command"];
+  for (const state of ["missing", "editable"]) {
+    const { get, ui, calls } = await settings(state);
+    const directory = get("setup-sources"), filter = directory.querySelector("input");
+    const categories = directory.querySelector(".setup-categories").querySelectorAll("button");
+    const groups = directory.querySelectorAll("section");
+    assert.equal(categories.length, 3);
+    for (const category of categories) assert.equal(category.querySelector("svg").getAttribute("aria-hidden"), "true");
+    assert.equal(groups.length, 3);
+    const visible = () => groups.flatMap(group => group.querySelectorAll("button")).filter(button => !button.closest("[hidden]"));
+    const search = text => { filter.value = text; filter.oninput(new InputEvent("input")); };
+    assert.deepEqual(visible(), []);
+    const entries = [];
+    for (const [i, category] of categories.entries()) {
+      category.click();
+      assert.equal(visible().length, [7, 5, 2][i]);
+      entries.push(...visible());
+      assert.equal(ui.goBack(true), true);
+      assert.equal(document.activeElement, category);
+    }
+    for (const [i, entry] of entries.entries()) {
+      search(entry.textContent.toUpperCase());
+      assert.ok(visible().includes(entry), entry.textContent);
+      entry.click();
+      assert.equal(directory.hidden, true);
+      const base = ids[i] === "custom" ? "http" : ids[i];
+      assert.ok(state === "missing" ? get("setup-id").value === base : get("setup-id").value.startsWith(base + "-"), base);
+      assert.equal(get("setup-main-label").hidden, state === "missing");
+      assert.equal(get("setup-main").checked, false);
+      get("setup-change").click();
+      assert.equal(document.activeElement, entry);
+      assert.ok(visible().includes(entry));
+    }
+    search("Gemini");
+    assert.deepEqual(visible().map(button => button.textContent), ["Antigravity CLI · Gemini", "Gemini CLI (ACP)", "Google Gemini API"]);
+    search("no-such-method");
+    assert.deepEqual(visible(), []);
+    assert.equal(ui.goBack(true), true);
+    assert.equal(document.activeElement, filter);
+    await tick();
+    assert.ok(calls.every(method => ["config_get", "config_catalog"].includes(method)));
+  }
+});
+
+test("ACP presets only prefill arguments and a program without trust cannot submit", async () => {
+  const { get, calls, select } = await settings("missing");
+  select("GitHub Copilot");
+  const command = get("setup-form").querySelector(".acp-command");
+  const program = command.querySelector("input"), trust = command.querySelector(".acp-trust").querySelector("input");
+  const args = command.querySelector(".acp-arguments").querySelectorAll("textarea");
+  assert.deepEqual(args.map(input => input.defaultValue), ["--acp", "--stdio"]);
+  args.forEach(input => { input.value = input.defaultValue; });
+  program.value = "C:\\test\\copilot.exe";
+  program.oninput();
+  let rejected = false;
+  trust.reportValidity = () => { rejected = true; };
+  get("settings-save").click();
+  await tick();
+  assert.ok(rejected && !trust.checked);
+  assert.ok(calls.every(method => ["config_get", "config_catalog"].includes(method)));
+});
+
 test("first setup and add-provider drafts can keep a new baseline without creating or filling omitted credentials", async () => {
   for (const state of ["missing", "editable"]) {
     const original = await settings(state);
@@ -2036,6 +2108,209 @@ test("a late successful configuration receipt never submits the cleared credenti
   assert.equal(refreshes(), 1);
   assert.equal(finished, undefined);
   assert.equal(ui.goBack(), false);
+});
+
+test("initial setup offers an explicit project picker only after a confirmed config_init", async () => {
+  const { get, owner, panel, select } = settingsWindow("missing");
+  const { createSettings, createSettingsSaves } = await settingsSource();
+  let opened = 0, saved;
+  const ui = createSettings({ add: {}, manage: {}, state: {} }, () => {}, () => {}, () => {},
+    () => "", createSettingsSaves(), event => { assert.ok(event.isTrusted); opened++; }, assert.fail);
+  const invoke = window.__TAURI_INTERNALS__.invoke;
+  const writes = [];
+  window.__TAURI_INTERNALS__.invoke = async (method, data) => {
+    if (method === "config_get" && saved) return saved;
+    if (method !== "config_init") return invoke(method, data);
+    const call = data.__TAURI_TO_IPC_KEY__();
+    if (call.prepare) return "c".repeat(32);
+    const params = JSON.parse(call.params);
+    writes.push(method);
+    assert.equal(params.main, "deepseek/vendor/Chat");
+    saved = { state: "editable", saved_revision: "r2", main: params.main, active_file: "agent.json",
+      provider: { id: params.provider.id, enabled: true, options: {} } };
+    return { saved_revision: "r2", restart_required: false };
+  };
+  panel.open = true;
+  ui.update({ status: "connected", negotiated: owner });
+  await tick();
+  ui.open(false);
+  await tick();
+  const open = panel.querySelectorAll("button").find(node => node.textContent === "打开项目");
+  assert.ok(open.hidden);
+  select("DeepSeek");
+  get("setup-key").value = "";
+  get("setup-models").children.at(-1).selected = true;
+  get("setup-model").value = "vendor/Chat";
+  get("settings-save").click();
+  await tick();
+  assert.deepEqual(writes, ["config_init"]);
+  assert.equal(opened, 0);
+  assert.equal(open.hidden, false);
+  open.click();
+  assert.equal(opened, 1);
+});
+
+async function draftWindow() {
+  const env = settingsWindow();
+  const { createComposer, createControlCenter } = await source("control-center", 'export { createComposer } from "./composer";');
+  const selection = { driver: "native", provider: "a", model: item.model, role: "general", requested_mode: "agent",
+    effective_mode: "agent", permission_tier: "full", permission_rules: { sha256: "a".repeat(64), restricted: false },
+    effective_permission: 15, backend_ref: "source" };
+  const root = { tree_id: "1".repeat(32), run_id: "2".repeat(32), head_seq: "9", selection, state: "completed", effort_locked: false };
+  const session = { root, selectedTree: root.tree_id, workspace: "workspace", generation: 1, caughtUp: true, isRemoved: () => false,
+    currentAgent: "native", connection: { status: "connected", negotiated: env.owner } };
+  const composer = createComposer(session, new Element("button"), new Element("button"));
+  const update = createControlCenter(session, composer, assert.fail, assert.fail);
+  composer.update();
+  update();
+  await tick();
+  const stage = env.get("compose-stage"), input = stage.querySelector("#draft");
+  const edit = (field, value) => { field.value = value; field.oninput(); };
+  edit(input, "original text");
+  return { ...env, session, composer, stage, input, edit };
+}
+
+test("quoting a change edits only the current Agent draft and never sends it", async () => {
+  const { composer, session, input, calls } = await draftWindow();
+  // The test EventTarget does not dispatch DOM oninput properties.
+  input.addEventListener("input", input.oninput);
+  const quote = "lib/a.ts +4\n> let x = 1;";
+  assert.equal(composer.insertQuote(quote), "");
+  composer.update();
+  const expected = "original text\n" + quote;
+  assert.equal(input.value, expected);
+  assert.match(composer.insertQuote("x".repeat(1 << 20)), /1 MiB/);
+  input.dispatchEvent(new Event("compositionstart"));
+  assert.ok(composer.insertQuote(quote));
+  input.dispatchEvent(new Event("compositionend"));
+  session.selectedTree = "a".repeat(32);
+  assert.ok(composer.insertQuote(quote));
+  session.selectedTree = session.root.tree_id;
+  session.deleteBlocked = true;
+  assert.ok(composer.insertQuote(quote));
+  assert.equal(input.value, expected);
+  assert.ok(calls.every(method => ["config_get", "config_catalog"].includes(method)));
+});
+
+test("Add model only returns to the initiating draft and never changes its selection or sends", async () => {
+  for (const stale of [false, true]) {
+    const { get, session, composer, stage, input, select, panel, writes, calls } = await draftWindow();
+    const trigger = stage.querySelector(".model-trigger");
+    stage.querySelector(".model-picker").showPopover();
+    await tick();
+    composer.modelLinks.add.click();
+    await tick();
+    select("DeepSeek");
+    get("setup-key").value = "";
+    get("setup-models").children.at(-1).selected = true;
+    get("setup-model").value = "vendor/m";
+    get("settings-save").click();
+    await tick();
+    assert.equal(calls.filter(method => method === "config_apply").length, 2);
+    if (stale) session.generation += 2;
+    writes.resolve({ saved_revision: "next", restart_required: false });
+    await tick();
+    assert.equal(panel.open, stale);
+    if (!stale) assert.equal(document.activeElement, trigger);
+    assert.equal(input.value, "original text");
+    assert.match(trigger.title, /原绑定续聊.*native.*a\/vendor\/m/);
+    assert.ok(!calls.includes("start_turn"));
+  }
+});
+
+test("composer identifies the full recipient and distinguishes Native switches from driver and instance handoffs", async () => {
+  const { stage, composer, session, edit, input, calls } = await draftWindow();
+  const recipient = stage.querySelector(".editor").querySelector(".turn-recipient");
+  const trigger = stage.querySelector(".model-trigger");
+  const fields = stage.querySelector(".manual-binding");
+  const driver = fields.querySelector("select");
+  const model = fields.querySelectorAll("input").find(node => node.placeholder === "provider/model");
+  assert.match(recipient.textContent, /原绑定续聊.*native.*a\/vendor\/m.*继承/);
+  assert.equal(recipient.parentElement, trigger);
+  assert.equal(trigger.title, recipient.textContent);
+  assert.equal(trigger.dataset.visualHint, "");
+  assert.ok(trigger.querySelector(".model-level").hidden && !recipient.hidden);
+  edit(driver, "native");
+  edit(model, "b/vendor/m");
+  await tick();
+  assert.match(recipient.textContent, /当前.*native.*a\/vendor\/m.*\nNative 换模并发送.*native.*b\/vendor\/m/);
+  assert.equal(recipient.parentElement, stage.querySelector(".editor"));
+  assert.ok(!trigger.querySelector(".model-level").hidden && !recipient.hidden);
+  edit(driver, "codex");
+  assert.match(recipient.textContent, /交接文字并发送.*codex.*b\/vendor\/m/);
+  session.root.selection.driver = "codex";
+  composer.update();
+  assert.match(recipient.textContent, /当前.*codex.*a\/vendor\/m.*\n交接文字并发送.*codex.*b\/vendor\/m/);
+  assert.equal(input.value, "original text");
+  assert.ok(!calls.some(method => ["start_turn", "prepare_handoff"].includes(method)));
+});
+
+test("a refusal offers the exact credential target, while unknown delivery freezes selection and never retries", async () => {
+  for (const code of ["credential_unavailable", "handoff_delivery_unconfirmed"]) {
+    const { stage, input, composer, session, edit } = await draftWindow();
+    const invoke = window.__TAURI_INTERNALS__.invoke;
+    let sends = 0, request;
+    composer.modelLinks.locate = target => { request = target; };
+    window.__TAURI_INTERNALS__.invoke = async (method, data) => {
+      if (method !== "start_turn") return invoke(method, data);
+      const call = data.__TAURI_TO_IPC_KEY__();
+      if (call.prepare) return "3".repeat(32);
+      sends++;
+      throw { code, request_id: call.ticket };
+    };
+    const send = stage.querySelector(".send");
+    send.click();
+    await tick();
+    const recovery = stage.querySelector(".turn-recovery");
+    assert.equal(input.value, "original text");
+    if (code === "credential_unavailable") {
+      const locate = recovery.querySelectorAll("button").find(button => button.textContent === "定位凭据 · a");
+      locate.click();
+      assert.ok(request.current() && request.credentials);
+      assert.equal(request.provider_id, "a");
+      assert.equal(request.driver, "native");
+      request = undefined;
+      session.generation += 2;
+      locate.click();
+      assert.equal(request, undefined);
+      edit(input, "new text");
+      assert.equal(recovery.hidden, true);
+    } else {
+      assert.ok(send.disabled && !composer.canChooseModel() && recovery.hidden);
+      assert.match(stage.querySelector(".model-trigger").title, /投递待核实/);
+      send.click();
+    }
+    assert.equal(sends, 1);
+  }
+});
+
+test("credential repair focuses the chosen instance and ignores a changed driver or an expired project", async () => {
+  for (const scenario of ["match", "driver", "project"]) {
+    const { composer, session, get, input, calls } = await draftWindow();
+    const invoke = window.__TAURI_INTERNALS__.invoke;
+    const visits = [];
+    window.__TAURI_INTERNALS__.invoke = async (method, data) => {
+      if (method !== "config_get" || !data.params.provider_id) return invoke(method, data);
+      visits.push(data.params.provider_id);
+      const provider = { id: "a", enabled: true, options: { apiKey: { source: "env", key: "TEST_KEY", local_set: false, process_override: false },
+        baseURL: "https://example.invalid" }, protocol: "openai-chat" };
+      if (scenario === "driver") provider.driver = "codex";
+      return { state: "editable", provider, main: item.model, saved_revision: "rev", active_file: "agent.json" };
+    };
+    composer.modelLinks.locate({ current: () => session.generation === 1, driver: "native", provider_id: "a", credentials: true });
+    if (scenario === "project") session.generation += 2;
+    await tick();
+    assert.deepEqual(visits, ["a"]);
+    if (scenario === "match") {
+      assert.ok(get("settings-editor").contains(document.activeElement), get("settings-status").textContent);
+      assert.equal(document.activeElement.textContent, "管理本地凭据");
+    } else {
+      assert.match(get("settings-status").textContent, /重新核对实例/);
+      assert.equal(get("settings-editor").querySelector(".settings-manage"), undefined);
+    }
+    assert.equal(input.value, "original text");
+    assert.ok(calls.every(method => ["config_get", "config_catalog"].includes(method)));
+  }
 });
 
 test("a live Codex acknowledgement is checked once more at a failed finish without resending", async () => {

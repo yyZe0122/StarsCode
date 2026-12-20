@@ -206,7 +206,7 @@ export function createCredentialEditor(bindings: Binding[], revision: string, se
   };
   controls.disabled = controls.hidden = true;
   return {
-    fields, heading, params: { provider_id }, secondStep, clear, verify, invalidate, write,
+    fields, heading, params: { provider_id }, secondStep, single: bindings.length === 1, clear, verify, invalidate, write,
     suspend: () => deletion.close(),
     binding: () => bindings[selected],
     value: () => password.value,
