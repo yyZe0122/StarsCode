@@ -652,8 +652,7 @@ function initSessionActions(session: ThreadSession, openTree: OpenTree) {
   }
 
   function bindRow(row: HTMLButtonElement, more: HTMLButtonElement, archive: HTMLButtonElement, pin: HTMLButtonElement, workspace: string) {
-    const item = row.parentElement!;
-    bindContextMenu(item, () => actionsFor(row.value, workspace, row), more);
+    bindContextMenu(row.parentElement!, () => ({ ...actionsFor(row.value, workspace, row), titleFrom: row }), more);
     row.onkeydown = event => {
       if (event.key !== "F2" || event.isComposing || event.keyCode === 229 || event.repeat) return;
       event.preventDefault();

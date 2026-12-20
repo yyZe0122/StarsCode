@@ -107,7 +107,11 @@ export function createWorkflowRuns(session: ThreadSession, loaded: () => void,
   function* conversations() {
     const current = readable;
     for (const row of summaries.values()) {
-      if (current(row)) yield { row, current: () => current(row) };
+      // A graph can prove a newer status without changing the list's write precondition.
+      const graph = projections.get(row.tree_id);
+      const statusHead = graph && graph.status === row.status && graph.head > BigInt(row.head_seq)
+        ? String(graph.head) : row.head_seq;
+      if (current(row)) yield { row, statusHead, current: () => current(row) };
     }
   }
 
@@ -133,7 +137,8 @@ export function createWorkflowRuns(session: ThreadSession, loaded: () => void,
       } else {
         const incoming = reading.get("active");
         if (incoming?.has(id)) incoming.set(id, row);
-        if (!prior || prior.head_seq === row.head_seq && prior.status === row.status) continue;
+        if (!prior || prior.head_seq === row.head_seq && prior.status === row.status
+          && (!session.showSessionModels || prior.model_ref === row.model_ref)) continue;
         pages.active.items.set(id, row);
       }
       changed = true;

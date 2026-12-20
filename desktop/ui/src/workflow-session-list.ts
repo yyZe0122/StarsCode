@@ -1,7 +1,7 @@
 import { bindContextMenu, menuButton } from "./context-menu";
 import { moveToTrash } from "./archived-sessions";
 import { locale, t } from "./i18n";
-import { projectName, updated } from "./navigation";
+import { modelCaption, projectName, sessionMenuLabel, updated } from "./navigation";
 import { newestFirst, type ThreadSession } from "./session";
 import type { createSessionActions } from "./session-actions";
 import { iconButton, iconReason, starIcon } from "./star-icons";
@@ -17,7 +17,7 @@ const labels = {
   running: t("执行中", "Running"), between_turns: t("等待下一轮", "Between turns"),
   completed: t("已完成", "Completed"), terminated: t("已终止", "Terminated"),
 };
-const icons = { running: "activity", between_turns: "workflow", waiting: "bell", lost_run: "issues",
+const icons = { running: "activity", between_turns: "workflow", waiting: "bell", lost_run: "clock",
   needs_decision: "issues", unknown: "info", completed: "check", terminated: "close" } as const;
 const project = (row: Row) => row.project_id ?? row.workspace_key;
 const root = (row: Row) => row.project_root || row.workspace;
@@ -35,6 +35,7 @@ export function createWorkflowSessionList(session: ThreadSession,
   const home = byId("tasks-list");
   const search = byId<HTMLInputElement>("runs-search");
   const filter = byId<HTMLButtonElement>("tasks-filter");
+  filter.dataset.visualHint = "";
   const refreshList = iconButton(byId("runs-refresh"), "refresh", t("刷新群星会话", "Refresh Stars conversations"));
   const refreshHome = iconButton(byId("tasks-refresh"), "refresh", t("刷新任务", "Refresh tasks"));
   const badge = byId("workflow-pending");
@@ -67,6 +68,8 @@ export function createWorkflowSessionList(session: ThreadSession,
     : !allowed ? t("需要会话和工作流权限。", "Session and workflow access required.") : "";
 
   function notice(pages: WorkflowPages, allowed: boolean) {
+    // Refresh can begin before a new page is ready to replace the old list.
+    if (pages.active.loading || !allowed) home.querySelector(".overview-empty")?.remove();
     const unavailable = unavailableReason(allowed);
     const text = (views: (keyof WorkflowPages)[]) => {
       const items = views.map(view => pages[view]);
@@ -109,28 +112,34 @@ export function createWorkflowSessionList(session: ThreadSession,
       const { tree_id: id, title, status, workflow_name, workflow_ref: ref, workspace } = row;
       const line = element("li", "", "workflow-session");
       const button = element("button", "", "quiet run-link");
+      button.dataset.visualHint = "";
       const cleaned = row.worktree_state === "cleaned";
       const branch = [row.branch, cleaned && t("已清理 · 只读", "Cleaned · Read-only")].filter(Boolean).join(" · ");
       const state = element("span", "", "session-indicator");
       state.dataset.state = status;
       state.append(starIcon(icons[status]));
-      state.title = labels[status];
+      state.title = (allowed ? "" : t("上次 · ", "Last · ")) + labels[status];
       const time = element("time");
       updated(time, row.archived_at || row.updated_at);
       const selected = session.selectedTree === id && session.workflowTree;
       const previous = seen.get(id);
       const unread = !selected && previous !== undefined && previous < BigInt(row.head_seq);
       const pin = row.pinned_at && t("已置顶", "Pinned");
+      const model = element("span", "", "chat-model");
+      const modelRef = !detailed && session.showSessionModels ? session.sidebarModel(workspace, row) : undefined;
+      const modelTitle = modelCaption(model, modelRef, !allowed);
       button.value = id;
-      button.title = [title, workflow_name, [projectLabel(row), branch].filter(Boolean).join(" · "), labels[status], pin,
-        unread && t("有新动态", "New activity"), time.title].filter(Boolean).join("\n");
+      button.title = [title, workflow_name, [projectLabel(row), branch].filter(Boolean).join(" · "), state.title, pin,
+        modelTitle, unread && t("有新动态", "New activity"), time.title].filter(Boolean).join("\n");
       button.setAttribute("aria-label", button.title);
       button.setAttribute("aria-current", String(selected));
       button.disabled = !allowed;
       button.classList.toggle("unread", unread);
       button.append(state);
       if (pin) button.append(starIcon("pin"));
-      button.append(element("bdi", title));
+      const caption = element("bdi", title);
+      if (!detailed) caption.append(element("span", workflow_name, "chat-workflow"), model);
+      button.append(caption);
       if (detailed) {
         button.append(element("bdi", workflow_name, "flow-name"),
           element("bdi", [projectLabel(row), branch].filter(Boolean).join(" · "), "flow-project"),
@@ -138,7 +147,9 @@ export function createWorkflowSessionList(session: ThreadSession,
       } else if (branch) button.append(element("bdi", branch, "flow-branch"));
       button.append(time);
       line.dataset.group = needsAttention(status) ? "attention" : ended(status) ? "ended" : "running";
-      const more = menuButton(t("会话操作 · ", "Conversation actions · ") + title);
+      const { connection } = session;
+      const offline = connection.status !== "connected";
+      const more = menuButton(sessionMenuLabel(offline) + " · " + title);
       const quick = element("div", "", "run-quick");
       const visible = (writing: boolean) => line.isConnected && !line.closest("[hidden]") && current(row, writing);
       const menu = () => {
@@ -178,11 +189,14 @@ export function createWorkflowSessionList(session: ThreadSession,
         };
         quick.append(archive);
       }
-      more.disabled = !allowed;
+      more.disabled = !allowed && !offline;
       if (!allowed) iconReason(more, unavailableReason(allowed));
       quick.append(more);
       line.append(button, quick);
-      bindContextMenu(line, menu, more);
+      bindContextMenu(line, () => offline ? {
+        titleFrom: button, items: [{ label: t("关闭", "Close"), run() {} }],
+        current: () => session.connection === connection && !session.isRemoved(id),
+      } : { ...menu(), titleFrom: button }, more);
       return line;
     }
 
@@ -195,6 +209,9 @@ export function createWorkflowSessionList(session: ThreadSession,
         : t("只看进入群星时的项目 · ", "Only show the original Agent project · ") + origin;
       filter.setAttribute("aria-label", filter.title);
       const visible = local ? tasks.filter(row => project(row) === key) : tasks;
+      const complete = allowed && pages.active.pages && !pages.active.loading && !pages.active.next
+        && !pages.active.partial && !pages.active.failed;
+      if (!visible.length && complete && home.querySelector(".overview-empty")?.getAttribute("data-project") === String(key)) return;
       home.replaceChildren();
       for (const attention of [true, false]) {
         const group = visible.filter(row => needsAttention(row.status) === attention);
@@ -204,16 +221,21 @@ export function createWorkflowSessionList(session: ThreadSession,
         for (const row of group) list.append(item(row, true));
         home.append(element("h3", label + " · " + count(group.length)), list);
       }
-      if (visible.length || !allowed || !pages.active.pages || pages.active.loading || pages.active.partial || pages.active.failed) return;
+      if (visible.length || !complete) return;
       const empty = element("div", "", "overview-empty");
+      empty.dataset.project = String(key);
       const browse = element("button", t("选择工作流", "Choose a workflow"), "quiet");
       browse.onclick = () => {
         if (byId("navigation").hidden) byId("expand").click();
         if (byId("workflows-directory").hidden) byId("manage-workflows").click();
         byId("workflows-directory").querySelector("input")?.focus();
       };
+      const start = element("button", t("从预设开始", "Start from a preset"), "quiet start-from-preset");
+      start.setAttribute("aria-haspopup", "menu");
+      const actions = element("div", "", "line");
+      actions.append(browse, start);
       empty.append(starIcon("workflow"), element("p", local ? t("当前项目暂无活动任务。", "No active tasks in this project.")
-        : t("暂无待处理或正在执行的任务。", "No tasks need attention or are running.")), browse);
+        : t("暂无待处理或正在执行的任务。", "No tasks need attention or are running.")), actions);
       home.append(empty);
     }
 
@@ -231,6 +253,7 @@ export function createWorkflowSessionList(session: ThreadSession,
       const folded = query ? searchCollapsed : collapsed;
       function section(title: string, rows: Row[], key?: string) {
         const head = element("button", "", "quiet run-group");
+        head.dataset.visualHint = "";
         const open = key ? !folded.has(key) : archived;
         head.setAttribute("aria-expanded", String(open));
         head.title = key ? root(rows[0]) : title;

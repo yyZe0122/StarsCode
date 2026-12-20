@@ -227,6 +227,51 @@ const page = (...sessions) => ({ sessions, truncated: false });
 const findProject = (env, path) => env.get("project-list").querySelectorAll(".project-row").find(button => button.value === path);
 const findChat = (env, id) => env.get("project-list").querySelectorAll(".session-row").find(button => button.value === id);
 
+test("Agent model column is opt-in, refreshes visible rows and ignores retired pages and older bindings", async ctx => {
+  const env = await setup(ctx, ["core"], "en");
+  const { session, handlers, requests } = env;
+  const old = Promise.withResolvers();
+  handlers.list_workspaces = () => index(firstProject);
+  handlers.list_sessions = () => page(row);
+  await session.loadProjects();
+  await session.loadSessions();
+  sidebar(env);
+  const chat = () => findChat(env, tree_id);
+  const model = () => chat().querySelector(".chat-model").textContent;
+  assert.deepEqual(requests("list_sessions"), [{ workspace }]);
+  assert.equal(model(), "");
+  handlers.list_sessions = () => old.promise;
+  session.showSessionModels = true;
+  await settle();
+  assert.deepEqual(requests("list_sessions").at(-1), { workspace, include_model: true });
+  session.showSessionModels = false;
+  await settle();
+  assert.equal(requests("list_sessions").length, 2);
+  handlers.list_sessions = () => page({ ...row, model_ref: "test/vendor/main" });
+  session.showSessionModels = true;
+  await settle();
+  old.resolve(page({ ...row, model_ref: "old/wrong" }));
+  await settle();
+  assert.equal(model(), "vendor/main");
+  assert.match(chat().getAttribute("aria-label"), /test\/vendor\/main/);
+  assert.equal(requests("root_view").length, 0);
+  assert.equal(requests("turn_usage").length, 0);
+  handlers.root_view = () => ({ tree_id, run_id, head_seq: "10", start_seq: "1", state: "completed",
+    selection: { driver: "native", model: "other/live", provider: "other" }, tree_state: [], pending: [] });
+  await session.openTree(tree_id);
+  await settle();
+  assert.equal(model(), "live");
+  assert.equal(session.sidebarModel(otherWorkspace, { ...row, head_seq: "10", model_ref: "test/vendor/main" }), "test/vendor/main");
+  assert.equal(session.sidebarModel(workspace, { ...row, head_seq: "11" }), undefined);
+  assert.equal(session.sidebarModel(workspace, { ...row, head_seq: "11", model_ref: "newer/choice" }), "newer/choice");
+  session.connection = { status: "disconnected", error: null };
+  handlers.render();
+  assert.equal(model(), "Last · live");
+  session.showSessionModels = false;
+  assert.equal(model(), "");
+  assert.doesNotMatch(chat().getAttribute("aria-label"), /other\/live/);
+});
+
 test("independent project expansion, paged worktrees, loaded-only search and direct cross-directory open", async ctx => {
   const env = await setup(ctx);
   const { session, handlers, get, requests } = env;
@@ -2492,6 +2537,101 @@ test("a loaded Stars palette route expires on access loss and a cleaned worktree
   stale.click();
   assert.equal(requests("root_view").length, before);
   assert.deepEqual(commandsFor(env, cleaned.title), []);
+});
+
+test("Stars requests models on its own pages, updates immediately and never adds a column to the home lists", async ctx => {
+  const { get, handlers, requests, session } = await desktop(ctx);
+  const task = starSummary(firstProject, "1", "running");
+  const wait = Promise.withResolvers();
+  handlers.list_workflow_sessions = ({ view }) => view === "active" ? wait.promise : workflowsPage();
+  get("expand").click();
+  get("open-workflows").click();
+  await settle();
+  assert.ok(requests("list_workflow_sessions").every(p => !("include_model" in p)));
+  const before = requests("list_workflow_sessions").length;
+  handlers.list_workflow_sessions = ({ view }) => view === "active"
+    ? workflowsPage({ ...task, model_ref: "test/vendor/main" }) : workflowsPage();
+  session.showSessionModels = true;
+  await settle();
+  wait.resolve(workflowsPage(task));
+  await settle();
+  const queried = requests("list_workflow_sessions").slice(before);
+  assert.deepEqual(queried, [{ view: "active", include_model: true }, { view: "ended", include_model: true }]);
+  const button = () => starRows(get("runs-list"))[0];
+  assert.equal(button().querySelector(".chat-model").textContent, "vendor/main");
+  assert.match(button().getAttribute("aria-label"), /test\/vendor\/main/);
+  assert.equal(starRows(get("tasks-list"))[0].querySelector(".chat-model"), undefined);
+  session.showSessionModels = false;
+  await settle();
+  assert.equal(button().querySelector(".chat-model").textContent, "");
+  assert.doesNotMatch(button().title, /vendor\/main/);
+  assert.equal(requests("list_workflow_sessions").length, before + 2);
+  assert.equal(requests("turn_usage").length, 0);
+});
+
+test("Agent and Stars menus expose the full row on tap, including same-key models and offline snapshots", async ctx => {
+  const env = await desktop(ctx, "en");
+  const { get, handlers, requests, session, body } = env;
+  const title = "<literal> " + "A".repeat(54);
+  const updated_at = "2026-05-01T03:04:37Z";
+  const fullTime = new Intl.DateTimeFormat("en-US", { dateStyle: "short", timeStyle: "medium", hour12: false }).format(new Date(updated_at));
+  const alpha = { title, updated_at, model_ref: "alpha/model" };
+  const beta = { ...alpha, model_ref: "beta/model" };
+  session.showSessionModels = true;
+  handlers.list_workspaces = () => index(firstProject);
+  handlers.list_sessions = () => page({ ...row, ...alpha }, { ...otherRow, ...beta });
+  handlers.list_workflow_sessions = ({ view }) => view === "active"
+    ? workflowsPage(starSummary(firstProject, "5", "needs_decision", alpha), starSummary(firstProject, "6", "running", beta))
+    : workflowsPage();
+  get("project-refresh").click();
+  get("workspace").value = workspace;
+  get("workspace-form").onsubmit({ preventDefault() {} });
+  await settle();
+  get("expand").click();
+  const menu = () => body.querySelector(".context-menu");
+  function inspect(button, ref, state, first, offline = false) {
+    const more = button.closest("li").querySelector(".context-trigger");
+    assert.equal(button.disabled, offline);
+    assert.ok(!more.disabled);
+    assert.equal(button.querySelector(".chat-model").textContent, offline ? "Last · model" : "model");
+    const items = menuItems(more);
+    const note = menu().querySelector(".context-description");
+    assert.equal(note.textContent, button.title);
+    assert.equal(note.childElementCount, 0);
+    for (const text of [title, fullTime, state, ref]) assert.ok(note.textContent.includes(text), text);
+    assert.equal(document.activeElement, items[0]);
+    assert.equal(items[0].textContent, first);
+    if (offline) {
+      assert.equal(items.length, 1);
+      button.click();
+    }
+    menu().onkeydown({ key: first === "Close" ? "Enter" : "Escape", preventDefault() {}, stopPropagation() {} });
+    assert.equal(document.activeElement, more);
+    assert.equal(menu().textContent, "");
+  }
+  inspect(findChat(env, tree_id), alpha.model_ref, "Completed", "RenameF2");
+  inspect(findChat(env, otherTree), beta.model_ref, "Completed", "RenameF2");
+  const stale = menuItems(findChat(env, tree_id).closest("li").querySelector(".context-trigger")).at(-1);
+  get("open-workflows").click();
+  await settle();
+  assert.ok(!menu().open && !menu().textContent);
+  stale.click();
+  const star = id => starRows(get("runs-list")).find(button => button.value === id.repeat(32));
+  inspect(star("5"), alpha.model_ref, "Decision needed", "View messages");
+  inspect(star("6"), beta.model_ref, "Running", "View messages");
+  requests("connection_state")[0].connection_changed.onmessage({ status: "disconnected", error: null });
+  await settle();
+  inspect(star("5"), alpha.model_ref, "Last · Decision needed", "Close", true);
+  get("open-agent").click();
+  await settle();
+  inspect(findChat(env, otherTree), beta.model_ref, "Last · Completed", "Copy tree ID", true);
+  session.showSessionModels = false;
+  const more = findChat(env, otherTree).closest("li").querySelector(".context-trigger");
+  more.click();
+  assert.doesNotMatch(menu().textContent, /beta\/model/);
+  for (const method of ["root_view", "turn_usage", "set_root_pinned", "set_root_archived", "rename_root", "workflow_start"]) {
+    assert.deepEqual(requests(method), [], method);
+  }
 });
 
 test("Stars reads every active page, keeps loaded history separate and filters by the original Agent project including branches", async ctx => {

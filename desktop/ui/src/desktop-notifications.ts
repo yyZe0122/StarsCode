@@ -232,7 +232,8 @@ export function createDesktopNotifications(session: ThreadSession) {
     timer = undefined;
     polling = true;
     const token = epoch;
-    const current = () => token === epoch && session.connection === connection && enabled();
+    const models = session.showSessionModels;
+    const current = () => token === epoch && session.connection === connection && models === session.showSessionModels && enabled();
     const directories = new Map<string, { workspace: string; ids: Set<string> }>();
     const stars = new Set<string>();
     for (const id of active) {
@@ -251,7 +252,8 @@ export function createDesktopNotifications(session: ThreadSession) {
         let after = "";
         try {
           while (current() && [...ids].some(id => id > after && needed(id))) {
-            const page = await list_sessions({ params: after ? { workspace, after_id: after } : { workspace } });
+            const page = await list_sessions({ params: { workspace, ...(after && { after_id: after }),
+              ...(models && { include_model: true }) } });
             if (!current()) return;
             if (session.directoryKey(workspace) !== key) break;
             if (page.truncated && (!page.next_after_id || page.next_after_id <= after

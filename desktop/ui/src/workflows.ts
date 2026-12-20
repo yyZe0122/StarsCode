@@ -1,5 +1,6 @@
 import { validMainConnection } from "./protocol-helpers";
 import { createStarsDirectory, type RowView } from "./stars-directory";
+import { openContextMenu } from "./context-menu";
 import type { createWorkflowRuns } from "./workflow-runs";
 import { workflowPresets, type WorkflowPreset } from "./workflow-presets";
 import { t } from "./i18n";
@@ -106,8 +107,7 @@ export function createWorkflows(session: ThreadSession, extra: WorkflowDetailAct
       return [
         { label: t("空白星链", "Blank chain"), disabled, run: () => create(false) },
         { label: t("基础星链", "Basic chain"), disabled, run: () => create(true) },
-        ...workflowPresets.map((template, i) => ({ label: template.name, separator: i === 0,
-          run: () => switchTo(() => showPreset(template, scope)) })),
+        ...presetItems(scope),
       ];
     },
     open(row, button, view) {
@@ -367,6 +367,22 @@ export function createWorkflows(session: ThreadSession, extra: WorkflowDetailAct
       if (current()) unavailable(error);
     }
   }
+
+  function presetItems(scope: ProfileScope) {
+    return workflowPresets.map((template, i) => ({ label: template.name, separator: i === 0,
+      run: () => switchTo(() => showPreset(template, scope)) }));
+  }
+  byId("tasks-list").addEventListener("click", event => {
+    const trigger = (event.target as Element).closest<HTMLButtonElement>(".start-from-preset");
+    if (!trigger || event.detail > 1) return;
+    const { generation, connection } = session;
+    const scope = directory.scope ?? "global";
+    openContextMenu(trigger, {
+      items: presetItems(scope),
+      current: () => !runs.loading && !directory.busy && supports("workflows") && session.generation === generation
+        && session.connection === connection && (directory.scope ?? "global") === scope,
+    });
+  });
 
   function showPreset(template: WorkflowPreset, scope: ProfileScope) {
     desk?.edit();

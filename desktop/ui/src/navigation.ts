@@ -8,7 +8,7 @@ import { confirmWorktreeCleanup, openWorktreePicker, worktreeLabel } from "./wor
 import "./navigation.css";
 import { iconButton, iconReason, starIcon } from "./star-icons";
 import { element } from "./turn";
-import type { SessionState, WorkspaceProject } from "./types";
+import type { SessionState, SessionSummary, WorkspaceProject } from "./types";
 
 function byId<T extends HTMLElement = HTMLElement>(id: string) {
   return document.getElementById(id) as T;
@@ -33,9 +33,22 @@ export function updated(time: HTMLTimeElement, at: string) {
   time.textContent = (date.toDateString() === new Date().toDateString() ? clock : day).format(date);
 }
 
+export function modelCaption(label: HTMLElement, ref: string | undefined, stale: boolean) {
+  const last = stale ? t("上次 · ", "Last · ") : "";
+  const key = ref ? last + ref.slice(ref.indexOf("/") + 1) : "";
+  if (label.textContent !== key) label.textContent = key;
+  label.title = ref ? last + t("模型 · ", "Model · ") + ref : "";
+  return label.title;
+}
+
+export function sessionMenuLabel(offline: boolean) {
+  return offline ? t("会话详情", "Conversation details") : t("会话操作", "Conversation actions");
+}
+
 function projectRow(create: (path: string) => void) {
   const item = element("li");
   const button = element("button", "", "quiet project-row");
+  button.dataset.visualHint = "";
   const name = element("span", "", "nav-name");
   const count = element("span", "", "tree-count");
   const tools = element("div", "", "project-actions");
@@ -54,14 +67,20 @@ type BindSession = (row: HTMLButtonElement, more: HTMLButtonElement, archive: HT
   pin: HTMLButtonElement, workspace: string) => void;
 
 const statusIcons = {
-  running: "activity", waiting: "bell", unresolved: "issues", failed: "issues",
+  running: "activity", waiting: "bell", unresolved: "clock", failed: "issues",
   unknown: "info", completed: "check", cancelled: "close",
 } as const satisfies Record<SessionState, Parameters<typeof starIcon>[0]>;
 
 function sessionRow(id: string, workspace: string, open: OpenTree, session: ThreadSession, bind: BindSession) {
   const item = element("li");
   const button = element("button", "", "quiet session-row");
+  button.dataset.visualHint = "";
   const name = element("span", "", "nav-name");
+  const caption = element("span", "", "chat-caption");
+  const agent = element("span", "", "chat-agent");
+  const model = element("span", "", "chat-model");
+  let indexed: SessionSummary | undefined;
+  caption.append(name, agent, model);
   const time = element("time");
   button.value = id;
   button.onclick = () => {
@@ -70,13 +89,13 @@ function sessionRow(id: string, workspace: string, open: OpenTree, session: Thre
   const branch = element("span", "", "session-branch nav-name");
   const state = element("span", "", "session-indicator");
   state.setAttribute("aria-hidden", "true");
-  button.append(state, name, branch, time);
+  button.append(state, caption, branch, time);
 
   const mark = element("span", "", "pinned-mark");
   mark.append(starIcon("pin"));
-  name.before(mark);
+  caption.before(mark);
   const tools = element("div", "", "session-quick");
-  const more = menuButton(t("会话操作", "Conversation actions"));
+  const more = menuButton(sessionMenuLabel(false));
   const archive = iconButton(element("button", "", "quiet icon"), "archive", moveToTrash);
   const pin = iconButton(element("button", "", "quiet icon"), "pin", t("置顶", "Pin"));
   tools.append(archive, pin, more);
@@ -84,6 +103,7 @@ function sessionRow(id: string, workspace: string, open: OpenTree, session: Thre
   bind(button, more, archive, pin, workspace);
 
   function update(row: SessionEntry, branchLabel: string, unread: boolean) {
+    indexed = "head_seq" in row ? row : undefined;
     if (time.dateTime !== row.updated_at) updated(time, row.updated_at);
     const text = "title" in row ? row.title : shortId(id);
     if (name.textContent !== text) name.textContent = text;
@@ -102,6 +122,7 @@ function sessionRow(id: string, workspace: string, open: OpenTree, session: Thre
     const pinned = !!session.pinnedAt(id, workspace);
     button.disabled = offline;
     mark.hidden = !pinned;
+    more.title = sessionMenuLabel(offline);
     more.setAttribute("aria-label", more.title + " · " + name.textContent);
     const current = unresolved ? "unresolved" : status?.state;
     const busy = current === "running" || current === "waiting";
@@ -120,6 +141,10 @@ function sessionRow(id: string, workspace: string, open: OpenTree, session: Thre
     if (recent) pin.removeAttribute("aria-pressed");
     else pin.setAttribute("aria-pressed", String(pinned));
     state.hidden = !current;
+    const assistant = status ? agentNames[status.agent] : "";
+    if (agent.textContent !== assistant) agent.textContent = assistant;
+    const ref = session.showSessionModels && indexed ? session.sidebarModel(workspace, indexed) : undefined;
+    const modelTitle = modelCaption(model, ref, !!stale);
     let detail = "";
     if (current) {
       const text = (stale && !unresolved ? t("上次 · ", "Last · ") : "") + statusNames[current];
@@ -127,14 +152,14 @@ function sessionRow(id: string, workspace: string, open: OpenTree, session: Thre
         state.dataset.state = current;
         state.replaceChildren(starIcon(statusIcons[current]));
       }
-      detail = [status && agentNames[status.agent], text].filter(Boolean).join(" · ");
-      state.title = detail;
+      detail = [assistant, text].filter(Boolean).join(" · ");
     }
+    state.title = detail;
     const shortcut = session.canManage(workspace) && !busy && !unresolved ? t("F2 重命名", "F2 Rename") : "";
     if (shortcut) button.setAttribute("aria-keyshortcuts", "F2");
     else button.removeAttribute("aria-keyshortcuts");
     button.title = [name.textContent, button.classList.contains("unread") && t("有新动态", "New activity"),
-      pinned && t("已置顶", "Pinned"), detail, branch.textContent, workspace, time.title, shortcut].filter(Boolean).join(" · ");
+      pinned && t("已置顶", "Pinned"), detail, modelTitle, branch.textContent, workspace, time.title, shortcut].filter(Boolean).join(" · ");
     button.setAttribute("aria-label", button.title + " · " + id);
   }
   return { item, workspace, update, sync };
@@ -333,6 +358,7 @@ export function createNavigation(session: ThreadSession, switchProject: (path: s
   function directoryView(workspace: string) {
     const line = element("div", "", "branch-line");
     const branch = element("button", "", "quiet branch-name");
+    branch.dataset.visualHint = "";
     const name = element("span", "", "nav-name");
     const more = menuButton(branchLabel);
     branch.append(name);
@@ -425,14 +451,15 @@ export function createNavigation(session: ThreadSession, switchProject: (path: s
         matched ||= match;
         const list = session.sessionsFor(workspace);
         if (!list || list.truncated || list.failed || list.partial || list.stale || list.busy) complete = false;
-        if (!folded && !query && !stars && session.hasIndex && workspace !== session.workspace
-          && (!list || list.stale && !list.busy && !list.failed)) {
+        const needsPage = () => session.showSessionModels && list && !list.recent && !list.models
+          || !searchText && workspace !== session.workspace && (!list || list.stale && !list.busy && !list.failed);
+        if (!folded && !stars && session.hasIndex && needsPage()) {
           // Defer until the entire group is mounted. loadDirectory publishes
           // its busy state synchronously and can cause a nested render.
           const connection = session.connection;
           queueMicrotask(() => {
-            if (connection === session.connection && item.isConnected && !children.hidden && !searchText && !stars
-              && session.sessionsFor(workspace) === list && !list?.busy && (!list || list.stale && !list.failed)) {
+            if (connection === session.connection && item.isConnected && !children.hidden && !stars
+              && session.sessionsFor(workspace) === list && needsPage()) {
               void session.loadDirectory(workspace);
             }
           });
@@ -501,7 +528,7 @@ export function createNavigation(session: ThreadSession, switchProject: (path: s
         const dir = session.projectFor(entry.workspace) ?? {};
         const previous = seen.get(tree);
         const unread = tree !== session.selectedTree && previous !== undefined && "head_seq" in entry && BigInt(entry.head_seq) > previous;
-        row.update(entry, multiple ? dir.worktree_state === "cleaned" ? branchName(dir) : dir.branch || branchName(dir) : "", unread);
+        row.update(entry, dir.worktree_state === "cleaned" ? branchName(dir) : dir.branch || (multiple ? branchName(dir) : ""), unread);
         return row.item;
       }));
       return { size: chats.size, complete };

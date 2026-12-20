@@ -14,6 +14,7 @@ export interface MenuItem {
 
 interface ContextMenu {
   items: MenuItem[];
+  titleFrom?: HTMLElement;
   current?(): boolean;
 }
 
@@ -86,12 +87,14 @@ export function closeContextMenu() {
 
 // A menu in Settings must stay inside the modal. A menu in the guidance
 // popover must be its descendant so opening it doesn't dismiss the queue.
-export function openContextMenu(source: Source, { items, current }: ContextMenu, point?: MouseEvent) {
+export function openContextMenu(source: Source, { items, current, titleFrom }: ContextMenu, point?: MouseEvent) {
   closeContextMenu();
   if (!items.length) return;
   const menu = popup();
   const host = source.closest("dialog:modal, :popover-open");
+  const description = titleFrom?.title;
   const valid = () => source.isConnected && !source.closest("[hidden], [inert]")
+    && (!titleFrom || titleFrom.isConnected && titleFrom.title === description)
     && (!host || host.matches("dialog:modal, :popover-open")) && (!current || current());
   if (!valid()) return;
   (host ?? document.body).append(menu);
@@ -127,6 +130,12 @@ export function openContextMenu(source: Source, { items, current }: ContextMenu,
       button.onclick = event => { if (event.detail <= 1) execute(index, event); };
     }
     menu.append(button);
+  }
+  if (description) {
+    const note = element("p", description, "context-description");
+    note.id = "context-description";
+    menu.setAttribute("aria-describedby", note.id);
+    menu.append(note);
   }
   menu.onkeydown = event => {
     const key = event.key;
@@ -164,6 +173,7 @@ export function openContextMenu(source: Source, { items, current }: ContextMenu,
     window.removeEventListener("resize", closeContextMenu);
     if (source.classList.contains("context-trigger")) source.setAttribute("aria-expanded", "false");
     menu.onbeforetoggle = menu.onkeydown = null;
+    if (description) menu.removeAttribute("aria-describedby");
     menu.replaceChildren();
     if (!menu.isConnected) menu.remove();
   };
@@ -182,6 +192,7 @@ export function openContextMenu(source: Source, { items, current }: ContextMenu,
   if (source.classList.contains("context-trigger")) source.setAttribute("aria-expanded", "true");
   (buttons[0] ?? menu).focus({ preventScroll: true });
   observer.observe(document.body, { childList: true, subtree: true, attributeFilter: ["hidden", "inert", "open", "disabled"] });
+  if (titleFrom) observer.observe(titleFrom, { attributeFilter: ["title"] });
   document.addEventListener("scroll", scroll, true);
   host?.addEventListener("beforetoggle", closeContextMenu);
   window.addEventListener("resize", closeContextMenu);

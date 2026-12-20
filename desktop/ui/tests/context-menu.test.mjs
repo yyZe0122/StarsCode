@@ -128,6 +128,69 @@ test("keyboard icon hints stay within the active layer at 800 × 560 and never t
   assert.ok(!hint.isConnected && document.activeElement === close);
 });
 
+test("marked buttons and summaries mirror changing native titles without duplicating a pointer hint or consuming a click", async ctx => {
+  const ui = await setup(ctx);
+  const listeners = {};
+  document.addEventListener = (key, fn) => { listeners[key] = fn; };
+  let changed;
+  const original = globalThis.MutationObserver;
+  globalThis.MutationObserver = class {
+    constructor(callback) { this.callback = callback; }
+    observe(target, options) {
+      assert.ok(options.attributeFilter.includes("title"));
+      changed = this.callback;
+    }
+    disconnect() { changed = undefined; }
+  };
+  ctx.after(() => { globalThis.MutationObserver = original; });
+  ui.installIconHints();
+  const hint = () => document.body.querySelector(".icon-hint");
+  for (const tag of ["button", "summary"]) {
+    const control = new StarsElement(tag);
+    control.matches = key => key === ":focus-visible" || key === "[title]" && !!control.title
+      || StarsElement.prototype.matches.call(control, key);
+    control.title = "Details";
+    document.body.append(control);
+    control.focus();
+    listeners.focusin(event(control));
+    assert.ok(!hint());
+    control.dataset.visualHint = "";
+    control.title = "";
+    control.setAttribute("aria-description", "Exact");
+    listeners.focusin(event(control));
+    assert.ok(!hint());
+    control.title = "Remaining 74%\n<updated>";
+    changed();
+    assert.equal(hint().textContent, control.title);
+    assert.equal(hint().getAttribute("aria-hidden"), "true");
+    assert.ok(!control.hasAttribute("aria-describedby"));
+    assert.equal(control.getAttribute("aria-description"), "Exact");
+    control.title = "";
+    changed();
+    assert.ok(!hint());
+    control.title = "Remaining 0%";
+    changed();
+    assert.equal(hint().textContent, control.title);
+    const move = event(control);
+    listeners.pointermove(move);
+    assert.ok(!hint() && !move.defaultPrevented && !move.stopped);
+    assert.equal(control.title, "Remaining 0%");
+    let clicks = 0;
+    control.onclick = () => ++clicks;
+    listeners.pointerdown(event(control));
+    control.click();
+    assert.equal(clicks, 1);
+    listeners.focusin(event(control));
+    assert.ok(hint());
+    const open = event(control, tag === "summary" ? " " : "Enter");
+    listeners.keydown(open);
+    assert.ok(!hint() && !open.defaultPrevented && !open.stopped);
+    listeners.focusin(event(control));
+    listeners.focusout(event(control));
+    assert.ok(!hint() && !changed);
+  }
+});
+
 test("blank space, editors, selection hits and application shortcuts have distinct routes", async ctx => {
   const ui = await setup(ctx);
   const listeners = {};
@@ -240,6 +303,39 @@ test("a nested menu stays with its owner, clamps, restores focus and rejects sta
   assert.equal(removed.childElementCount, 0);
   old.click();
   assert.equal(calls, 1);
+});
+
+test("a menu description stays outside the action order and retires when only the row title changes", async ctx => {
+  const ui = await setup(ctx);
+  const row = new StarsElement("button"), more = ui.menuButton("More");
+  document.body.append(row, more);
+  row.title = "Review\nalpha/model";
+  let changed;
+  const original = globalThis.MutationObserver;
+  globalThis.MutationObserver = class {
+    constructor(callback) { this.callback = callback; }
+    observe(target, options) {
+      if (target === row && options.attributeFilter.includes("title")) changed = this.callback;
+    }
+    disconnect() {}
+  };
+  ctx.after(() => { globalThis.MutationObserver = original; });
+  const run = ctx.mock.fn();
+  ui.bindContextMenu(row, () => ({ titleFrom: row, items: [{ label: "Open", run }] }), more);
+  more.click();
+  const menu = ui.menu();
+  assert.equal(menu.getAttribute("aria-describedby"), menu.querySelector(".context-description").id);
+  const stale = document.activeElement;
+  row.title = "Review\nbeta/model";
+  changed();
+  assert.ok(!menu.open && !menu.textContent && !menu.hasAttribute("aria-describedby"));
+  stale.click();
+  assert.equal(run.mock.callCount(), 0);
+  more.click();
+  assert.equal(menu.querySelector(".context-description").textContent, row.title);
+  menu.onkeydown(event(document.activeElement, "Enter"));
+  assert.equal(run.mock.callCount(), 1);
+  assert.equal(document.activeElement, more);
 });
 
 test("diff actions stay with the repository, staging group and opaque entry", async ctx => {

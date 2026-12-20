@@ -98,7 +98,12 @@
 .run-quick { display: flex; flex: none; }
 .run-quick .icon, #runs-refresh { height: 1.625rem; width: 1.625rem; min-height: 0; color: var(--muted); }
 @media (hover: hover) and (pointer: fine) {
-  .workflow-session:not(:hover, :focus-within, :has([aria-expanded="true"])) .run-quick { display: none; }
+  /* Offline the main link cannot take focus. Keep More in the tab order. */
+  .workflow-session:not(:hover, :focus-within, :has([aria-expanded="true"])) .run-quick {
+    position: absolute;
+    opacity: 0;
+    pointer-events: none;
+  }
 }
 @media (hover: none), (pointer: coarse) {
   #runs-list .workflow-session :is(time, .flow-branch) { display: none; }

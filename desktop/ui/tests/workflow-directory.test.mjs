@@ -201,6 +201,42 @@ test("Stars opens current tasks with permanent conversation and keyboard-accessi
   assert.ok(!calls.some(call => call.method.endsWith("_save")));
 });
 
+test("only a complete empty active list offers presets, and picking one stops at preview", async () => {
+  const { createWorkbench } = await source("workbench");
+  const { get, host, calls, writes, env } = setup("", ["core", "workflows", "profiles"], createWorkbench);
+  const waiting = Promise.withResolvers();
+  const complete = { workflow_sessions: [], partial: false };
+  env.roles = () => ({ profiles: [], truncated: false });
+  env.runs = ({ view }) => view === "active" ? waiting.promise : complete;
+  get("open-workflows").click();
+  await tick();
+  const list = get("tasks-list");
+  assert.equal(list.querySelector(".overview-empty"), undefined);
+  waiting.reject({ code: "storage_error" });
+  await tick();
+  assert.equal(list.querySelector(".overview-empty"), undefined);
+  env.runs = () => ({ ...complete, partial: true });
+  get("tasks-refresh").click();
+  await tick();
+  assert.equal(list.querySelector(".overview-empty"), undefined);
+  env.runs = () => complete;
+  get("tasks-refresh").click();
+  await tick();
+  assert.ok(button(list, "Choose a workflow"));
+  const trigger = button(list, "Start from a preset");
+  assert.equal(trigger.getAttribute("aria-haspopup"), "menu");
+  const click = new Event("click");
+  Object.defineProperties(click, { target: { value: trigger }, detail: { value: 1 } });
+  list.dispatchEvent(click);
+  const choices = document.body.querySelector(".context-menu").querySelectorAll("button");
+  assert.equal(choices.length, 6);
+  choices[0].click();
+  await tick();
+  assert.ok(!host.hidden && host.querySelector("textarea") && host.querySelector(".preset-close"));
+  assert.deepEqual(writes, []);
+  assert.ok(!calls.some(call => call.method.endsWith("_save") || call.method === "workflow_start"));
+});
+
 const globalRef = { ...ref, scope: "global" };
 const enabled = { ...row, ...globalRef };
 const project = "D:\\Projects\\目录 A";

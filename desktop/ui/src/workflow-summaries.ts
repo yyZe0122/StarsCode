@@ -11,7 +11,7 @@ export function ended(status: Status) {
   return status === "completed" || status === "terminated";
 }
 
-export function needsAttention(status: Status) {
+export function needsAttention(status: Status): status is "waiting" | "needs_decision" | "lost_run" | "unknown" {
   return status === "waiting" || status === "needs_decision" || status === "lost_run" || status === "unknown";
 }
 
@@ -26,7 +26,8 @@ export async function* workflowSessionPages(session: ThreadSession, view: View, 
   const owner = session.connection;
   const live = () => current() && session.connection === owner && permitted(session);
   while (live()) {
-    const page = await list_workflow_sessions({ params: after ? { view, after_id: after } : { view } });
+    const page = await list_workflow_sessions({ params: { view, ...(after && { after_id: after }),
+      ...(session.showSessionModels && { include_model: true }) } });
     if (!live()) return;
     const next = page.next_after_id;
     if (next && (next <= after || next !== page.workflow_sessions.at(-1)?.tree_id)) throw new Error();

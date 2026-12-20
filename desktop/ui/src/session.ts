@@ -7,6 +7,7 @@ import {
 } from "./bridge";
 import { driverAgent, type Agent } from "./agent-mark";
 import { ThreadProjection, type ProjectedRoot } from "./projection";
+import { sessionModel } from "./turn-usage-wire";
 import type { DesktopNotifications } from "./desktop-notifications";
 import { workspaceKey } from "./workspace-key";
 
@@ -35,7 +36,7 @@ function sameHandshake(a: ConnectionState, b: ConnectionState) {
 }
 
 export type SessionEntry = (SessionSummary | RootSummary) & { workspace: string };
-type VerifiedStatus = { head_seq: Sequence; agent: Agent; state: SessionState };
+type VerifiedStatus = { head_seq: Sequence; agent: Agent; state: SessionState; model_ref?: string };
 
 function indexedSession(row: WorkspaceSummary | SessionEntry): row is SessionSummary & { workspace: string } {
   return "tree_id" in row;
@@ -96,6 +97,7 @@ export class NavigationList<T extends { updated_at: string }> {
   busy = false;
   failed: false | "refresh" | "more" = false;
   request = 0;
+  models = false;
   // Rows seen by the pin scan while an ordinary page is in flight.
   pendingPage?: Map<string, T>;
 
@@ -161,6 +163,28 @@ export class ThreadSession {
   }
   sessionsFor(workspace: string) { return this.directories.get(this.directoryKey(workspace)); }
   get loadedSessions() { return this.directories.values(); }
+  private models = false;
+  get showSessionModels() { return this.models; }
+  set showSessionModels(show: boolean) {
+    if (show === this.models) return;
+    this.models = show;
+    for (const list of this.directories.values()) list.models = false;
+    this.onChange();
+  }
+
+  sidebarModel(workspace: string, row: Pick<SessionSummary, "tree_id" | "head_seq" | "model_ref">) {
+    const { tree_id: tree } = row;
+    if (!this.models || this.isRemoved(tree) || this.connection.status === "connected" && !this.hasIndex) return;
+    const saved = this.verified.get(tree);
+    const latest = saved && BigInt(saved.head_seq) > BigInt(row.head_seq) ? saved : row;
+    const root = this.root;
+    const live = root?.tree_id === tree && this.directoryKey(workspace) === this.directoryKey(this.workspace)
+      && (this.caughtUp || this.connection.status !== "connected") && BigInt(root.head_seq) >= BigInt(latest.head_seq);
+    const known = this.metadata.get(tree);
+    if (known && BigInt(known.head_seq) > BigInt(live ? root.head_seq : latest.head_seq)) return;
+    const ref = live ? root.selection.model : latest.model_ref;
+    return sessionModel(ref) ? ref : undefined;
+  }
   generation = 0;
   private message = "";
   private lastRun = "";
@@ -472,7 +496,8 @@ export class ThreadSession {
       const status = this.statusFor(id, workspace);
       if (status && BigInt(status.head_seq) > BigInt(row.head_seq)) continue;
       const displayed = "root_id" in prior ? status : prior;
-      if (displayed?.head_seq === row.head_seq && displayed.state === row.state && displayed.agent === row.agent) continue;
+      if (displayed?.head_seq === row.head_seq && displayed.state === row.state && displayed.agent === row.agent
+        && (!this.models || displayed.model_ref === row.model_ref)) continue;
       items ??= new Map(list.items);
       if ("root_id" in prior) {
         this.verified.set(id, { head_seq: row.head_seq, agent: row.agent!, state: row.state! });
@@ -691,6 +716,7 @@ export class ThreadSession {
     }
     const prior = this.sessionsFor(workspace);
     const list = prior?.recent === recent ? prior : new NavigationList<SessionEntry>(recent);
+    if (!more) list.models = !recent && this.models;
     this.directories.set(this.directoryKey(workspace), list);
     const owner = this.connection;
     const status = this.statusAccess;
@@ -699,7 +725,7 @@ export class ThreadSession {
         const page = await list_roots({ params: { workspace } });
         return { ...page, rows: page.roots.map(row => ({ ...row, workspace })), next: undefined };
       }
-      const params = after ? { workspace, after_id: after } : { workspace };
+      const params = { workspace, ...(after && { after_id: after }), ...(list.models && { include_model: true }) };
       const page = await list_sessions({ params });
       if (!page.sessions.every(row => !row.archived_at && validSessionStatus(row, status))) throw { code: "protocol_error" };
       return { ...page, rows: page.sessions.map(row => ({ ...row, workspace })), next: page.next_after_id };
@@ -1035,7 +1061,9 @@ export class ThreadSession {
 
   private reset(tree = "", recovering = true) {
     if (this.statusAccess && this.root && this.sessions && !this.sessions.recent && !this.isRemoved(this.tree)) {
-      this.verified.set(this.tree, this.statusFor(this.tree)!);
+      const status = this.statusFor(this.tree)!;
+      const ref = this.models && this.caughtUp && status.head_seq === this.root.head_seq && this.root.selection.model;
+      this.verified.set(this.tree, ref ? { ...status, model_ref: ref } : status);
     }
     this.lastRun = tree && recovering ? this.root?.run_id ?? this.lastRun : "";
     this.generation++;

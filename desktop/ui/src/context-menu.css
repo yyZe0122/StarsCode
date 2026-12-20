@@ -49,6 +49,16 @@
 }
 .context-menu kbd { margin-inline-start: auto; color: var(--muted); }
 .context-menu hr { margin: 0.25rem 0.375rem; border: 0; border-top: 1px solid var(--edge); }
+.context-menu .context-description {
+  margin: 0.25rem 0 0;
+  padding: 0.5rem 0.625rem;
+  border-top: 1px solid var(--edge);
+  color: var(--ink-secondary);
+  font-size: var(--text-meta);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  unicode-bidi: plaintext;
+}
 button.icon.context-trigger {
   width: 1.625rem;
   height: 1.625rem;

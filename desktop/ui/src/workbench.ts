@@ -63,6 +63,8 @@ export function createWorkbench(session: ThreadSession, watch: WatchProfile, sta
   let workspace = "";
   let access = false;
   let selected = "";
+  let showModels = false;
+  let liveModel = "";
   let pending = 0;
 
   function layout() {
@@ -215,6 +217,11 @@ export function createWorkbench(session: ThreadSession, watch: WatchProfile, sta
     const allowed = session.connection.status === "connected" && supportsWorkflowSessions(session.connection.negotiated);
     const reconnect = connection !== session.connection || access !== allowed;
     const switched = selected !== session.selectedTree;
+    const modelsChanged = showModels !== session.showSessionModels;
+    showModels = session.showSessionModels;
+    const currentModel = showModels && session.caughtUp ? session.root!.selection.model : "";
+    const bindingChanged = currentModel !== liveModel;
+    liveModel = currentModel;
     const refresh = !switched && (pending !== count || finished || event === "run.started" || event?.startsWith("root."));
     access = allowed;
     selected = session.selectedTree;
@@ -230,9 +237,9 @@ export function createWorkbench(session: ThreadSession, watch: WatchProfile, sta
     layout();
     if (reconnect) runs.reset();
     else if (workflow) {
-      if (switched) runs.render();
+      if (switched || modelsChanged || bindingChanged) runs.render();
       if (count && session.workflowTree) runs.waiting(session.selectedTree, session.root!.head_seq);
-      if (session.workflowTree && refresh) runs.reload();
+      if (session.workflowTree && refresh || modelsChanged && showModels) runs.reload();
       if (!live.hidden && session.caughtUp && document.visibilityState !== "hidden") runs.viewed(session.root!);
     }
   }
