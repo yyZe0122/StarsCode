@@ -47,7 +47,7 @@ func (s *treeState) resumeTarget(target driver.Selection) (rootBinding, driver.R
 	old := rootBinding{Seq: bound.effectiveSeq, Selection: selectionRecord(previous)}
 	valid := publishedV2DriverRules[previous.Driver].validProgress
 	if bound.progressRun != bound.effectiveRun || s.runs[bound.effectiveRun] != completed ||
-		valid == nil || !valid(bound.point) || s.sharedWithdrawn(previous) {
+		valid == nil || !valid(bound.point) || s.reuseBlock(previous) != "" {
 		return old, driver.ResumePoint{}, driver.HandoffResumeUnverified
 	}
 	return old, bound.point, nil

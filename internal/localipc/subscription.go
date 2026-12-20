@@ -1,6 +1,7 @@
 package localipc
 
 import (
+	"context"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -399,6 +400,10 @@ type treeFrames struct {
 	base, candidates routedFrame
 }
 
+func (f treeFrames) capacity() int64 {
+	return int64(cap(f.base.tail)) + int64(cap(f.candidates.tail))
+}
+
 func (f treeFrames) size() int {
 	size := f.base.size(largestSubscriptionID)
 	if f.candidates.tail != nil {
@@ -442,14 +447,15 @@ func prepareSnapshot(view TreeView) (routedFrame, error) {
 }
 
 type tree struct {
-	mu          sync.Mutex
-	removed     atomic.Bool // set under mu, also read when reclaiming outbox space
-	head        int64
-	floor       int64
-	snapshot    routedFrame
-	history     []treeFrames
-	historySize int
-	subscribers map[subscription]struct{}
+	mu              sync.Mutex
+	removed         atomic.Bool // set under mu, also read when reclaiming outbox space
+	head            int64
+	floor           int64
+	snapshot        routedFrame
+	history         []treeFrames
+	historySize     int
+	historyCapacity int64
+	subscribers     map[subscription]struct{}
 }
 
 type subscription struct {
@@ -488,7 +494,7 @@ func (s *Server) InvalidateTree(treeID string, move func() (moved bool, err erro
 		s.trees.CompareAndDelete(treeID, t)
 		t.head, t.floor = 0, 0
 		t.snapshot = routedFrame{}
-		t.history, t.historySize = nil, 0
+		t.history, t.historySize, t.historyCapacity = nil, 0, 0
 		for sub := range t.subscribers {
 			sub.conn.mu.Lock()
 			sub.conn.retireRootLocked(sub.id)
@@ -557,7 +563,7 @@ func (s *Server) Publish(treeID string, event TreeEvent, view TreeView) error {
 	t := value.(*tree)
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if t.removed.Load() {
+	if t.removed.Load() || t.snapshot.tail == nil {
 		return errors.New("localipc: tree not seeded")
 	}
 	if t.head == math.MaxInt64 || event.Seq != t.head+1 {
@@ -567,8 +573,10 @@ func (s *Server) Publish(treeID string, event TreeEvent, view TreeView) error {
 	t.snapshot = snapshot
 	t.history = append(t.history, frames)
 	t.historySize += frames.size()
+	t.historyCapacity += frames.capacity()
 	for len(t.history) > maxHistoryFrames || t.historySize > maxHistoryBytes {
 		t.historySize -= t.history[0].size()
+		t.historyCapacity -= t.history[0].capacity()
 		t.history[0] = treeFrames{}
 		t.history = t.history[1:]
 		t.floor++
@@ -586,6 +594,7 @@ func (s *Server) Publish(treeID string, event TreeEvent, view TreeView) error {
 // The outbox only stores a ready marker, never a copy of an unsent prefix.
 type rootStream struct {
 	tree                         *tree
+	release                      func()
 	id, treeID                   string
 	applied, delivered, received int64
 	frames                       []routedFrame
@@ -627,6 +636,10 @@ func (c *serverConn) retireRootLocked(id string) {
 		delete(c.subscriptions, id)
 		s.frames, s.inflight = nil, nil
 		s.bytes, s.sent = 0, 0
+		if s.release != nil {
+			s.release()
+			s.release = nil
+		}
 	}
 }
 
@@ -702,15 +715,29 @@ func (c *serverConn) applySubscription(a SubscribeApplied) {
 	c.scheduleRootLocked(s)
 }
 
-func (c *serverConn) subscribe(id string, params SubscribeParams) ([]byte, *tree) {
+func (c *serverConn) subscribe(ctx context.Context, id string, params SubscribeParams) ([]byte, *tree) {
 	value, ok := c.server.trees.Load(params.TreeID)
 	if !ok {
 		return c.reply(errorReply(id, "tree_not_found")), nil
 	}
 	t := value.(*tree)
+	// Only a previously published generation can request a reload. Do not
+	// hold a transport or tree lock while waiting for the host.
+	var release func()
+	if pin := c.server.pinTree; pin != nil {
+		release = pin(ctx, params.TreeID, t.removed.Load)
+		if release == nil {
+			return c.reply(errorReply(id, "tree_not_found")), nil
+		}
+		defer func() {
+			if release != nil {
+				release()
+			}
+		}()
+	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if t.removed.Load() {
+	if t.removed.Load() || t.snapshot.tail == nil {
 		return c.reply(errorReply(id, "tree_not_found")), nil
 	}
 	if params.AfterSeq > t.head {
@@ -734,6 +761,7 @@ func (c *serverConn) subscribe(id string, params SubscribeParams) ([]byte, *tree
 	defer c.mu.Unlock()
 	if c.reserveControlLocked(false) {
 		c.pushLocked(outbound{reply: result, tree: t, id: id})
+		s.release, release = release, nil
 		t.subscribers[subscription{conn: c, id: id}] = struct{}{}
 		c.subscriptions[id] = s
 		c.scheduleRootLocked(s)
@@ -744,11 +772,13 @@ func (c *serverConn) subscribe(id string, params SubscribeParams) ([]byte, *tree
 func (c *serverConn) unsubscribe(id string) {
 	c.mu.Lock()
 	s := c.subscriptions[id]
-	c.retireRootLocked(id)
 	c.mu.Unlock()
 	if s != nil {
 		s.tree.mu.Lock()
 		delete(s.tree.subscribers, subscription{conn: c, id: id})
+		c.mu.Lock()
+		c.retireRootLocked(id)
+		c.mu.Unlock()
 		s.tree.mu.Unlock()
 	}
 }

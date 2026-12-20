@@ -386,6 +386,10 @@ func checkRequestParams(method string, params any) error {
 		return checkTypedRequestParams(params, func(p ListWorkflowRunsParams) error {
 			return checkFrameStrings(p.Workspace, p.AfterID)
 		})
+	case ListWorkflowSessions:
+		return checkTypedRequestParams(params, func(p ListWorkflowSessionsParams) error {
+			return checkFrameStrings(p.View, p.AfterID)
+		})
 	case TurnDiff, RewindPreview, RewindApply, WorkflowGatePreview, WorkflowGateAnswer:
 		return checkTypedRequestParams(params, func(p CheckpointParams) error { return checkCheckpointRequest(method, p) })
 	case RootWorktreeBranches:
@@ -536,7 +540,18 @@ func checkRequestParams(method string, params any) error {
 		})
 	case methodQuestion:
 		return checkTypedRequestParams(params, func(p QuestionParams) error {
-			return checkFrameStrings(p.TreeID, p.TaskID, p.QuestionID, p.Answer)
+			if err := checkFrameStrings(p.TreeID, p.TaskID, p.QuestionID, p.Answer); err != nil {
+				return err
+			}
+			for _, a := range p.Answers {
+				if err := checkFrameStrings(a.Key, a.Answer); err != nil {
+					return err
+				}
+			}
+			if !p.valid() {
+				return errQuestion
+			}
+			return nil
 		})
 	case methodSubscribe:
 		return checkTypedRequestParams(params, func(p SubscribeParams) error {
@@ -669,7 +684,7 @@ func checkResultValue(value any) error {
 	case OfficialCLICheckResult:
 		r := v.OfficialCLICheck
 		return checkFrameStrings(r.ProviderID, r.SavedRevision, r.CheckedAt, r.Product, r.VerifiedVersion,
-			r.Compatibility, r.Local.State, r.Local.Version, r.Local.SHA256, r.Upstream.State, r.Upstream.Version, r.Upstream.Reason)
+			r.Compatibility, r.Local.State, r.Local.Version, r.Local.SHA256, r.Local.Verification, r.Upstream.State, r.Upstream.Version, r.Upstream.Reason)
 	case *OfficialCLICheckResult:
 		if v != nil {
 			return checkResultValue(*v)
@@ -712,7 +727,7 @@ func checkResultValue(value any) error {
 		}
 	case OfficialSetupCheckResult:
 		r := v.OfficialSetupCheck
-		return checkFrameStrings(r.Product, r.CheckedAt, r.Local.State, r.Local.Version, r.Local.SHA256, r.VerifiedVersion, r.Policy)
+		return checkFrameStrings(r.Product, r.CheckedAt, r.Local.State, r.Local.Version, r.Local.SHA256, r.Local.Verification, r.VerifiedVersion, r.Policy)
 	case *OfficialSetupCheckResult:
 		if v != nil {
 			return checkResultValue(*v)
@@ -870,6 +885,12 @@ func checkResultValue(value any) error {
 			return checkResultValue(*v)
 		}
 	case *WorkflowRunsPage:
+		if v != nil {
+			return checkResultValue(*v)
+		}
+	case WorkflowSessionsPage:
+		return v.validate()
+	case *WorkflowSessionsPage:
 		if v != nil {
 			return checkResultValue(*v)
 		}

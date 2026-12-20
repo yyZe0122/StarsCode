@@ -42,6 +42,10 @@ func (c *Core) ModelMetadataRefresh(ctx context.Context, p localipc.ModelMetadat
 	return result, nil
 }
 
+func localCLIReport(local agentenv.LocalCLI) localipc.LocalCLI {
+	return localipc.LocalCLI{State: local.State, Version: local.Version, SHA256: local.SHA256, Verification: local.Verification}
+}
+
 func (c *Core) OfficialCLICheck(ctx context.Context, p localipc.OfficialCLICheckParams) (result localipc.OfficialCLICheckResult, err error) {
 	var diag inspectionDiagnostic
 	i, err := c.beginInspection(ctx, p.ProviderID, p.TimeoutMS)
@@ -61,17 +65,16 @@ func (c *Core) OfficialCLICheck(ctx context.Context, p localipc.OfficialCLICheck
 		if err != nil {
 			return result, i.updateFailure(err)
 		}
+		c.configMu.Lock()
+		if saved := c.officialModels[p.ProviderID]; saved != nil && saved.revision == revision &&
+			local.InstallationID != saved.installation {
+			delete(c.officialModels, p.ProviderID)
+		}
+		c.configMu.Unlock()
 	}
 	pin := local.VerifiedVersion(claude.PinnedVersion)
-	var compatibility string
-	switch local.Version {
-	case "":
-		compatibility = "unknown"
-	case pin:
-		compatibility = "verified"
-	default:
-		compatibility = "unverified"
-	}
+	report := localCLIReport(local)
+	compatibility := report.Compatibility(pin)
 	upstream, err := agentrelease.Check(i.ctx, local.Product, p.CheckUpstream, c.anonymousHTTP)
 	if err != nil {
 		return result, i.updateFailure(err)
@@ -103,7 +106,7 @@ func (c *Core) OfficialCLICheck(ctx context.Context, p localipc.OfficialCLICheck
 			CheckedAt:     time.Now().UTC().Format(time.RFC3339Nano),
 		},
 		Product:         local.Product,
-		Local:           localipc.LocalCLI{State: local.State, Version: local.Version, SHA256: local.SHA256},
+		Local:           report,
 		VerifiedVersion: pin,
 		Compatibility:   compatibility,
 		Upstream:        localipc.UpstreamCLI(upstream),
@@ -145,7 +148,7 @@ func (c *Core) OfficialSetupCheck(ctx context.Context, p localipc.OfficialSetupC
 	result.OfficialSetupCheck = localipc.OfficialSetupCheckReport{Failure: diag.failure,
 		Product:         local.Product,
 		CheckedAt:       time.Now().UTC().Format(time.RFC3339Nano),
-		Local:           localipc.LocalCLI{State: local.State, Version: local.Version, SHA256: local.SHA256},
+		Local:           localCLIReport(local),
 		VerifiedVersion: local.VerifiedVersion(claude.PinnedVersion),
 		Policy:          policy,
 	}

@@ -71,7 +71,7 @@ func (c *Core) withWorkflowTree(ctx context.Context, workspace, id string, read 
 	if err != nil {
 		return err
 	}
-	if t.graph == nil {
+	if t.graph == nil || !c.server.BindHistoryTree(ctx, id) {
 		return errNotFound
 	}
 	return read(ctx, t)

@@ -44,23 +44,35 @@ func (c *serverConn) subscribeWorkflow(ctx context.Context, id string, key reque
 // writer has delivered its predecessor. A blocked peer cannot stall a commit,
 // or exhaust the live queue merely by replaying a long retained prefix.
 func (c *serverConn) sendWorkflow(ctx context.Context, id string, p WorkflowSubscribeParams, r *receipt) {
+	h := &historyReply{id: id, removedCode: "not_found"}
+	ctx = context.WithValue(ctx, historyReplyKey{}, h)
+	c.server.BindHistoryTree(ctx, p.TreeID)
 	stream, err := c.server.host.(workflowsViewHost).WorkflowSubscribe(ctx, p)
 	if err == nil && stream == nil {
 		err = CommandError("invalid_result")
 	}
 	ack := WorkflowSubscribeResult{WorkflowSubscription{id, p.TreeID, p.AfterStateSeq}}
+	if err == nil {
+		r.history = h
+	} else {
+		h.tree = nil
+	}
 	r.bytes, _ = encodeReply(id, ack, workflowViewError(err), MaxPayloadBytes)
 	close(r.done)
 	raw := r.bytes
-	sent := make(chan struct{}, 1)
+	sent := make(chan bool, 1)
 	for {
-		if !c.enqueueStream(ctx, outbound{reply: raw, sent: sent}) || err != nil {
+		job := outbound{reply: raw, sent: sent, tree: h.tree, id: id, removedCode: h.removedCode}
+		if !c.enqueueStream(ctx, job) || err != nil {
 			return
 		}
 		select {
 		case <-ctx.Done():
 			return
-		case <-sent:
+		case ok := <-sent:
+			if !ok {
+				return
+			}
 		}
 		if ctx.Err() != nil {
 			return

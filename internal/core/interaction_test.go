@@ -134,6 +134,14 @@ func answerFixture(c *Core, p localipc.InteractionParams, answer string) error {
 	panic("invalid interaction kind")
 }
 
+func groupAnswerParams(p localipc.InteractionParams, values ...string) localipc.QuestionParams {
+	params := localipc.QuestionParams{TreeID: p.TreeID, TaskID: p.TaskID, QuestionID: p.ID}
+	for i, answer := range values {
+		params.Answers = append(params.Answers, localipc.QuestionAnswer{Key: fmt.Sprintf("%s.%d", p.ID, i+1), Answer: answer})
+	}
+	return params
+}
+
 func TestInteractionApprovalUsesCommittedLineageAndPermission(t *testing.T) {
 	config, dir := t.TempDir(), t.TempDir()
 	writeTaskTreeConfig(t, config, "http://127.0.0.1", schedulerChat(2, 3, 16, 32))

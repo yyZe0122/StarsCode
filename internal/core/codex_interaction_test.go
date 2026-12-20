@@ -288,7 +288,6 @@ func TestCodexRejectsInvalidNativeInteractionGroups(t *testing.T) {
 		{"secret-question", `{"code":-32602,"message":"Invalid server request"}`},
 		{"duplicate-question", `{"code":-32602,"message":"Invalid server request"}`},
 		{"oversized-question", `{"code":-32602,"message":"Invalid server request"}`},
-		{"restricted-question", `{"code":-32602,"message":"Invalid server request"}`},
 		{"install-question", `{"code":-32602,"message":"Invalid server request"}`},
 		{"fallback-question", `{"code":-32602,"message":"Invalid server request"}`},
 		{"async-question", ""},
@@ -318,33 +317,103 @@ func TestCodexRejectsInvalidNativeInteractionGroups(t *testing.T) {
 	}
 }
 
+func TestCodexChoiceOnlyQuestionOverIPC(t *testing.T) {
+	f := newCodexInstall(t).scenario(t, "restricted-question", "")
+	c, l := f.core(t, f.log, allowFixturePolicy)
+	peer := versionedPeer(t, l, localipc.GroupCore)
+	run := f.start(t, c, f.params())
+	p := awaitCodexInteraction(t, c, run, localipc.QuestionKind, "")
+	d := resultWire[localipc.InteractionResult](t, callWire(t, peer, "get", localipc.GetInteraction, p), "get").Interaction
+	if !d.ChoiceOnly || d.Multiple == nil || *d.Multiple || d.Question != codexfixture.QuestionSentinel+" first" ||
+		!slices.Equal(d.Descriptions, []string{"Choose this option"}) || !slices.Equal(d.Options, []string{codexfixture.OptionSentinel}) {
+		t.Fatal("missing choice-only single question or descriptions")
+	}
+	method, wrong := answerParams(p, codexfixture.OptionSentinel+" ")
+	handoffWireError(t, callWire(t, peer, "invalid", method, wrong), "invalid", "invalid_answer")
+	if _, err := c.GetInteraction(p); err != nil || len(codexReplies(t, f)) != 0 {
+		t.Fatal("a non-member consumed the single question")
+	}
+	_, exact := answerParams(p, codexfixture.OptionSentinel)
+	resultWire[localipc.Empty](t, callWire(t, peer, "exact", method, exact), "exact")
+	f.finish(t, run, completed)
+	assertCodexLedger(t, f, run, 1, 1, 0)
+	if replies := codexReplies(t, f); len(replies) != 1 || replies[0].Text != `{"answers":{"one":{"answers":["`+codexfixture.OptionSentinel+`"]}}}` {
+		t.Fatal("expected exactly one native label")
+	}
+}
+
 func TestCodexQuestionGroupOverIPC(t *testing.T) {
 	f := newCodexInstall(t).scenario(t, "multi-question", "")
 	c, l := f.core(t, f.log, allowFixturePolicy)
 	peer := versionedPeer(t, l, localipc.GroupCore)
 	run := f.start(t, c, f.params())
-	previous := ""
-	for i, expected := range []string{codexfixture.OptionSentinel, codexfixture.AnswerSentinel} {
-		p := awaitCodexInteraction(t, c, run, localipc.QuestionKind, previous)
-		detail := resultWire[localipc.InteractionResult](t, callWire(t, peer, "get", localipc.GetInteraction, p), "get").Interaction
-		if !strings.Contains(detail.Question, codexfixture.QuestionSentinel) || detail.Multiple == nil || *detail.Multiple ||
-			i == 0 && !slices.Equal(detail.Options, []string{codexfixture.OptionSentinel}) || i == 1 && len(detail.Options) != 0 {
-			t.Fatalf("question %d lost text or option semantics: %+v", i, detail)
-		}
-		if len(codexReplies(t, f)) != 0 {
-			t.Fatal("received a native reply before the whole group was answered")
-		}
-		method, payload := answerParams(p, expected)
-		resultWire[localipc.Empty](t, callWire(t, peer, p.ID, method, payload), p.ID)
-		previous = p.ID
+	p := awaitCodexInteraction(t, c, run, localipc.QuestionKind, "")
+	detail := resultWire[localipc.InteractionResult](t, callWire(t, peer, "get", localipc.GetInteraction, p), "get").Interaction
+	want := []localipc.InteractionQuestion{
+		{Key: p.ID + ".1", Question: codexfixture.QuestionSentinel + " first", Options: []string{codexfixture.OptionSentinel}, Descriptions: []string{"Choose this option"}},
+		{Key: p.ID + ".2", Question: codexfixture.QuestionSentinel + " second"},
+		{Key: p.ID + ".3", Question: codexfixture.QuestionSentinel + " third", Options: []string{codexfixture.OptionSentinel, "  third;\n "}, Descriptions: []string{"", "Third detail"}, ChoiceOnly: true},
 	}
+	if detail.RunID != run.RunID || detail.Question != "" || detail.Multiple != nil || !reflect.DeepEqual(detail.Questions, want) {
+		t.Fatal("one native request must expose just one ordered group with local keys")
+	}
+	copy, err := c.GetInteraction(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	copy.Interaction.Questions[0].Options[0] = "changed"
+	copy.Interaction.Questions[0].Descriptions[0] = "changed"
+	copy.Interaction.Questions[1].Key = "changed"
+	answer := groupAnswerParams(p, codexfixture.OptionSentinel, codexfixture.AnswerSentinel, "  third;\n ")
+	for _, change := range []func(*localipc.QuestionParams){
+		func(v *localipc.QuestionParams) { v.Answers = nil; v.Answer = "single" },
+		func(v *localipc.QuestionParams) { v.Answer = "mixed" },
+		func(v *localipc.QuestionParams) { v.Answers = v.Answers[:2] },
+		func(v *localipc.QuestionParams) { v.Answers[2].Key = v.Answers[1].Key },
+		func(v *localipc.QuestionParams) { v.Answers[2].Key = "999.3" },
+		func(v *localipc.QuestionParams) { slices.Reverse(v.Answers) },
+		func(v *localipc.QuestionParams) { v.Answers[2].Answer = "" },
+		func(v *localipc.QuestionParams) { v.Answers[2].Answer = "third;" },
+		func(v *localipc.QuestionParams) { v.Answers[2].Answer = "\xff" },
+		func(v *localipc.QuestionParams) { v.Answers[2].Answer = strings.Repeat("x", 8193) },
+	} {
+		invalid := answer
+		invalid.Answers = slices.Clone(answer.Answers)
+		change(&invalid)
+		requireCode(t, c.AnswerQuestion(invalid), "invalid_answer")
+	}
+	if after, err := c.GetInteraction(p); err != nil || !reflect.DeepEqual(after.Interaction, detail) || len(codexReplies(t, f)) != 0 {
+		t.Fatal("invalid or partial answers changed the group")
+	}
+	const method = "answer_question"
+	resultWire[localipc.Empty](t, callWire(t, peer, "group", method, answer), "group")
+	other := versionedPeer(t, l, localipc.GroupCore)
+	receipt := localipc.GetCommandReceiptParams{OriginInstance: c.InstanceID(), RequestID: "group", Method: method}
+	got := resultWire[localipc.GetCommandReceiptResult](t, callWire(t, other, "lookup", localipc.GetCommandReceipt, receipt), "lookup").CommandReceipt
+	if got.State != "done" || got.ValidateFor("group") != nil || len(got.Reply)+4 > 1024 || strings.Contains(got.Reply, codexfixture.AnswerSentinel) {
+		t.Fatal("group consumption did not commit a bounded, private receipt")
+	}
+	answer.Answers[2].Answer = "replacement"
+	handoffWireError(t, callWire(t, other, "group", method, answer), "group", "request_id_conflict")
+	handoffWireError(t, callWire(t, other, "second", method, answer), "second", "interaction_not_pending")
 	f.finish(t, run, completed)
 	replies := codexReplies(t, f)
 	if len(replies) != 1 || replies[0].ID != `"qs"` ||
-		replies[0].Text != `{"answers":{"one":{"answers":["`+codexfixture.OptionSentinel+`"]},"two":{"answers":["`+codexfixture.AnswerSentinel+`"]}}}` {
+		replies[0].Text != `{"answers":{"  private-key  ":{"answers":["  third;\n "]},"one":{"answers":["`+codexfixture.OptionSentinel+`"]},"two":{"answers":["`+codexfixture.AnswerSentinel+`"]}}}` {
 		t.Fatalf("wrong native reply for the question group: %+v", replies)
 	}
-	assertCodexLedger(t, f, run, 2, 2, 0)
+	assertCodexLedger(t, f, run, 1, 1, 0)
+	for _, row := range readCodexTree(t, f.log, run.TreeID) {
+		if strings.Contains(string(row.Payload), "private-key") || strings.Contains(string(row.Payload), "Third detail") {
+			t.Fatal("native key or description entered the ledger")
+		}
+		if row.Type == interactionRequested {
+			var request interactionRequestRecord
+			if json.Unmarshal(row.Payload, &request) != nil || request.OptionCount == nil || *request.OptionCount != 0 || request.Multiple == nil || *request.Multiple {
+				t.Fatal("group metadata changed the ledger shape")
+			}
+		}
+	}
 }
 
 func TestCodexIPCReconnectAndCompetingDecisions(t *testing.T) {

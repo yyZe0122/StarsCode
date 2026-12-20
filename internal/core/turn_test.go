@@ -113,7 +113,7 @@ func TestTurnReceiptLeaseCancelAndLateCallbacks(t *testing.T) {
 			params any
 		}{
 			{"answer_approval", localipc.ApprovalParams{TreeID: start.TreeID}},
-			{"answer_question", localipc.QuestionParams{TreeID: start.TreeID}},
+			{"answer_question", localipc.QuestionParams{TreeID: start.TreeID, TaskID: start.TreeID, QuestionID: "1", Answer: "reply"}},
 		} {
 			if got := callWire(t, b, cmd.name, cmd.name, cmd.params); !matchesCommandError(got, cmd.name, string(errInteractionNotPending)) {
 				t.Fatalf("%s = %#v", cmd.name, got)

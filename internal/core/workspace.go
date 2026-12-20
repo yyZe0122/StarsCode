@@ -379,9 +379,10 @@ func (c *Core) acquireSnapshot(check func(*providerconfig.Snapshot) error) (_ *p
 			if err != nil {
 				return nil, publicFailure("config_error", err)
 			}
+			snapshot.SavedRevision = revision
 		}
 	}
-	if slices.ContainsFunc(snapshot.TaskRoles(), c.privateRoleLocked) {
+	if slices.ContainsFunc(snapshot.TaskRoles(), c.privateSelectionLocked) {
 		return nil, localipc.CommandError("config_error")
 	}
 	if snapshot.ModelUnavailable(snapshot.Main) {

@@ -35,8 +35,12 @@ func (c *Core) OfficialAccountRead(ctx context.Context, p localipc.OfficialAccou
 	if instance.ACPProfile() == providerconfig.KimiCodeACPProfile {
 		r.Product = instance.ACPProfile()
 	}
+	var account agentenv.Account
+	var scope string
+	generation := i.generation
 	if r.Product == codex.ID || r.Product == claude.ID {
-		account, probeErr := i.readAccount(instance)
+		var probeErr error
+		account, scope, probeErr = i.readAccount(instance)
 		switch {
 		case probeErr != nil:
 			r.State = "unknown"
@@ -59,17 +63,30 @@ func (c *Core) OfficialAccountRead(ctx context.Context, p localipc.OfficialAccou
 	if !r.Valid() {
 		return result, localipc.CommandError("response_invalid")
 	}
+	if r.Failure != nil && r.Failure.Code == "not_authenticated" {
+		account.State = "signed_out"
+	}
+	if instance.AuthMode() == "local" && (account.State == "ok" || account.State == "signed_out" || account.State == "changed") {
+		c.configMu.Lock()
+		defer c.configMu.Unlock()
+		if generation != c.quotaGeneration {
+			return result, localipc.CommandError("config_conflict")
+		}
+		c.observeModelAccountLocked(r.Product, revision, scope, account)
+	}
 	return localipc.OfficialAccountReadResult{OfficialAccountRead: r}, nil
 }
 
-func (i *inspection) readAccount(instance providerconfig.OfficialInstance) (agentenv.Account, error) {
+func (i *inspection) readAccount(instance providerconfig.OfficialInstance) (agentenv.Account, string, error) {
 	launch, cleanup, err := agentenv.PrepareAccount(i.ctx, instance, i.core.configDir, i.core.inspectionWorkspaces())
 	if err != nil {
-		return agentenv.Account{}, err
+		return agentenv.Account{}, "", err
 	}
 	defer cleanup()
-	if instance.Driver() == codex.ID {
-		return codex.ReadAccount(i.ctx, launch)
+	read := codex.ReadAccount
+	if instance.Driver() == claude.ID {
+		read = claude.ReadAccount
 	}
-	return claude.ReadAccount(i.ctx, launch)
+	account, err := read(i.ctx, launch)
+	return account, launch.OfficialScope, err
 }

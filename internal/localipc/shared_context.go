@@ -95,7 +95,7 @@ func (p *HandoffPlan) UnmarshalJSON(raw []byte) error {
 	}
 	if p.Action == "replace" {
 		switch p.Reason {
-		case "handoff_resume_unverified", "context_withdrawn", "resume_unsupported", "resume_point_missing":
+		case "handoff_resume_unverified", string(driver.HandoffHistoryUnverified), "context_withdrawn", "resume_unsupported", "resume_point_missing":
 		default:
 			return errSharedContext
 		}

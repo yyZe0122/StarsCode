@@ -42,7 +42,7 @@ func TestHistoryInvalidationQueuedReplies(t *testing.T) {
 					storage = interruptedDeleteLog{log, make(chan struct{}), resume}
 				}
 				l := newTestListener()
-				startTestCore(t, config, l, storage, nil)
+				c := startTestCore(t, config, l, storage, nil)
 				manager := versionedPeer(t, l, localipc.GroupCore)
 				server, peer := net.Pipe()
 				l.incoming <- server
@@ -72,6 +72,11 @@ func TestHistoryInvalidationQueuedReplies(t *testing.T) {
 				root.HeadSeq = p.BaseHeadSeq + 1
 				queue("invalid", localipc.RootHistory, root)
 				queue("other", localipc.RootHistory, localipc.RootHistoryParams{Workspace: dir, TreeID: other, HeadSeq: 3})
+				queue("screen", localipc.RootView, localipc.RootViewParams{Workspace: dir, TreeID: id})
+				queue("status", "status", localipc.RunParams{TreeID: id, RunID: run})
+				// The queued replies must outlive eviction, never real deletion.
+				fillIdleCache(t, c, log, dir)
+				requireCold(t, c, id, p.BaseHeadSeq)
 				if tc.code == "delete_incomplete" {
 					queue("sub", "subscribe", localipc.SubscribeParams{TreeID: id, AfterSeq: 2})
 				}
@@ -116,6 +121,16 @@ func TestHistoryInvalidationQueuedReplies(t *testing.T) {
 				}
 				if page := resultWire[localipc.RootHistoryResult](t, read(), "other").RootHistory; page.Records[1].Text != "other reply" {
 					t.Fatal("lost the other tree's history")
+				}
+				if tc.moved {
+					for _, key := range []string{"screen", "status"} {
+						if got := read(); got != (localipc.Error{RequestID: key, Code: "not_found"}) {
+							t.Fatal("sent a deleted generation", got)
+						}
+					}
+				} else if resultWire[localipc.RootViewResult](t, read(), "screen").RootView.HeadSeq != p.BaseHeadSeq ||
+					resultWire[localipc.StatusResult](t, read(), "status").HeadSeq != p.BaseHeadSeq {
+					t.Fatal("failed deletion lost the confirmed head")
 				}
 				if tc.code == "delete_incomplete" {
 					if got := read(); got != (localipc.Error{RequestID: "sub", Code: "tree_not_found"}) {

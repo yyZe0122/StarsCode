@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net"
 	"reflect"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -236,7 +237,7 @@ func TestInspectionExplicitOptions(t *testing.T) {
 func TestInspectionStrictResults(t *testing.T) {
 	cli := OfficialCLICheckReport{
 		InspectionSource: inspected, Product: "kimi-code", VerifiedVersion: "2.9.1", Compatibility: "verified",
-		Local:    LocalCLI{State: "detected", Version: "2.9.1", SHA256: "match"},
+		Local:    LocalCLI{State: "detected", Version: "2.9.1", SHA256: "match", Verification: "known_sha256"},
 		Upstream: UpstreamCLI{State: "available", Version: "2.9.1", CheckedAt: new(testAt)}, UpdateAvailable: new(false),
 	}
 	for _, forms := range [][2]any{
@@ -272,6 +273,50 @@ func TestInspectionStrictResults(t *testing.T) {
 	} {
 		if _, err := decodeFrame([]byte(`{"kind":"result","request_id":"a","value":{` + invalid + `}}`)); err == nil {
 			t.Errorf("accepted %s", invalid)
+		}
+	}
+}
+
+func TestInspectionVerificationBindsSourceToProductAndState(t *testing.T) {
+	for _, tc := range []struct {
+		product, state, digest, verification, compatibility string
+		valid                                               bool
+	}{
+		{"codex", "detected", "match", "known_sha256", "verified", true},
+		{"claude", "detected", "match", "windows_signature", "verified", runtime.GOOS == "windows"},
+		{"antigravity", "detected", "match", "windows_signature", "verified", runtime.GOOS == "windows"},
+		{"kimi-code", "detected", "match", "windows_signature", "verified", false},
+		{"codex", "detected", "match", "", "verified", false},
+		{"codex", "detected", "match", "private-marker", "verified", false},
+		{"codex", "detected", "match", "read_failed", "verified", false},
+		{"codex", "detected", "not_applicable", "", "unknown", true},
+		{"codex", "detected", "not_applicable", "", "verified", false},
+		{"codex", "detected", "not_applicable", "known_sha256", "verified", false},
+		{"codex", "unknown", "unknown", "read_failed", "unknown", true},
+		{"codex", "unknown", "mismatch", "read_failed", "unknown", false},
+		{"codex", "missing", "unknown", "known_sha256", "unknown", false},
+		{"codex", "unsafe", "unknown", "windows_signature", "unknown", false},
+	} {
+		local := LocalCLI{State: tc.state, SHA256: tc.digest, Verification: tc.verification}
+		if local.State == "detected" {
+			local.Version = "2.9.1"
+		}
+		check := OfficialCLICheckReport{InspectionSource: inspected, Product: tc.product, Local: local,
+			VerifiedVersion: "2.9.1", Compatibility: tc.compatibility, Upstream: UpstreamCLI{State: "not_checked"}}
+		_, err := EncodeFrame(Result{RequestID: "a", Value: OfficialCLICheckResult{check}})
+		if (err == nil) != tc.valid {
+			t.Errorf("saved: %+v: %v", tc, err)
+		}
+		if ValidOfficialSetupProduct(tc.product) {
+			setup := OfficialSetupCheckReport{CheckedAt: testAt, Product: tc.product, Local: local,
+				VerifiedVersion: check.VerifiedVersion, Policy: "unchecked"}
+			if tc.state == "detected" {
+				setup.Policy = "compatible"
+			}
+			_, err := EncodeFrame(Result{RequestID: "a", Value: OfficialSetupCheckResult{setup}})
+			if (err == nil) != (tc.valid && tc.digest != "not_applicable") {
+				t.Errorf("setup: %+v: %v", tc, err)
+			}
 		}
 	}
 }

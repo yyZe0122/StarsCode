@@ -264,7 +264,10 @@ func (c *Core) mediaReader(call *scheduledCall, refs ...providerapi.MediaRef) fu
 	t, parent := call.run.tree, call.ref
 	key := workspaceKey(call.run.workspaceID)
 	t.mu.Lock()
-	attempt := len(t.state.calls[parent.TaskID].rejectedTargets)
+	attempt := -1
+	if t.lease.Load() == call.run {
+		attempt = len(t.state.calls[parent.TaskID].rejectedTargets)
+	}
 	t.mu.Unlock()
 	allowed := make(map[providerapi.MediaRef]bool, len(refs))
 	for _, ref := range refs {
@@ -280,8 +283,11 @@ func (c *Core) mediaReader(call *scheduledCall, refs ...providerapi.MediaRef) fu
 			return ctx.Err()
 		}
 		defer t.mu.Unlock()
+		if t.lease.Load() != call.run || t.problem != nil {
+			return context.Canceled
+		}
 		current := t.state.calls[parent.TaskID]
-		if t.lease.Load() != call.run || t.problem != nil || t.state.instance != c.instance || t.state.active != parent.RunID ||
+		if t.state.instance != c.instance || t.state.active != parent.RunID ||
 			current.seq != parent.Seq || current.state != running || len(current.rejectedTargets) != attempt || !c.canExecute(call) {
 			return context.Canceled
 		}

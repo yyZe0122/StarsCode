@@ -216,8 +216,8 @@ func (s *treeState) checkRootSelection(row startRecord, history v2DriverRules) e
 	if row.Handoff != nil {
 		return s.checkHandoffStart(row, next, history)
 	}
-	if previous.Driver != "" && s.sharedWithdrawn(previous) {
-		return errContextWithdrawn
+	if block := s.reuseBlock(previous); previous.Driver != "" && block != "" {
+		return block
 	}
 	model := previous.Model
 	if s.workflow != nil {

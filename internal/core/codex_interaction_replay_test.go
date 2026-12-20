@@ -77,6 +77,35 @@ func TestCodexEarlyRequestWaitsForTurnBinding(t *testing.T) {
 	assertCodexLedger(t, f, run, 1, 1, 0)
 }
 
+func TestCodexQuestionGroupColdReplayKeepsOnlyThePendingIdentity(t *testing.T) {
+	f := newCodexInstall(t).scenario(t, "multi-question", "")
+	hot, _ := f.core(t, f.log, allowFixturePolicy)
+	run := f.start(t, hot, f.params())
+	p := awaitCodexInteraction(t, hot, run, localipc.QuestionKind, "")
+	log := memorySQLite(t)
+	for _, row := range readCodexTree(t, f.log, run.TreeID) {
+		if _, err := appendFixtureEvent(log, t.Context(), run.TreeID, row.Seq-1, row.Type, row.Payload); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cold, listener := f.core(t, log, allowFixturePolicy)
+	if got := taskTreeView(t, cold, run.TreeID).Pending; !slices.Equal(got, []localipc.Pending{{TaskID: p.TaskID, ID: p.ID, Kind: p.Kind}}) {
+		t.Fatalf("cold replay split or dropped the group: %+v", got)
+	}
+	peer := versionedPeer(t, listener, localipc.GroupCore)
+	handoffWireError(t, callWire(t, peer, "get", localipc.GetInteraction, p), "get", "run_unresolved")
+	handoffWireError(t, callWire(t, peer, "answer", "answer_question", groupAnswerParams(p, "one", "two", "  third;\n ")), "answer", "run_unresolved")
+	if len(codexReplies(t, f)) != 0 {
+		t.Fatal("cold request wrote a native answer")
+	}
+	f.host = hot
+	if err := hot.CancelRun(localipc.RunParams(run)); err != nil {
+		t.Fatal(err)
+	}
+	f.finish(t, run, cancelled)
+	assertCodexLedger(t, f, run, 1, 0, 1)
+}
+
 func TestCodexColdInteractionReplayRejectsOldDecisionsAndDamagedLedger(t *testing.T) {
 	f := newCodexInstall(t).codexScenario(t, "approval-hold", "", true)
 	hot, _ := f.core(t, f.log, allowFixturePolicy)

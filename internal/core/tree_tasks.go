@@ -164,7 +164,7 @@ func (s *treeState) checkRootBudget(row startRecord) error {
 // parentPath follows this run's admissions, as opposed to the permanent
 // parent edges alone. A completed or superseded invocation cannot be reused.
 func (s *treeState) parentPath(p ParentRef) ([]string, error) {
-	if p.TreeID != s.view.TreeID || s.active == "" || p.RunID != s.active || p.Seq <= 0 || !s.handoffReady() {
+	if s == nil || p.TreeID != s.view.TreeID || s.active == "" || p.RunID != s.active || p.Seq <= 0 || !s.handoffReady() {
 		return nil, driver.TaskParentMismatch
 	}
 	var path []string

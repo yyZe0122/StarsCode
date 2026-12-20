@@ -1,6 +1,7 @@
 package localipc
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 )
 
@@ -356,6 +358,11 @@ func TestHistoryUsesIndependentFrameAndWireByteLimits(t *testing.T) {
 
 func TestSlowStreamRetiresAndResumesOnSameConnection(t *testing.T) {
 	server := testServer(t, &fakeHost{}, GroupCore)
+	var pins atomic.Int32
+	server.SetTreePin(func(context.Context, string, func() bool) func() {
+		pins.Add(1)
+		return func() { pins.Add(-1) }
+	})
 	seedAt(t, server, 0)
 	if err := server.Seed(otherTree, 0, TreeView{TreeID: otherTree}); err != nil {
 		t.Fatal(err)
@@ -388,6 +395,9 @@ func TestSlowStreamRetiresAndResumesOnSameConnection(t *testing.T) {
 	checkSibling(1)
 	publishAt(t, server, MaxStreamFrames+1)
 	mustError(t, mustClientRead(t, c), "slow", "slow_consumer")
+	if pins.Load() != 1 {
+		t.Fatal("retired stream kept its pin")
+	}
 	checkSibling(2)
 	fresh := subscribeClient(t, c, "fresh", testTree, slow.LastApplied())
 	mustSubscribeResult(t, c, fresh, "snapshot", 97)
@@ -425,6 +435,9 @@ func TestSlowStreamRetiresAndResumesOnSameConnection(t *testing.T) {
 		t.Fatal(err)
 	}
 	checkSibling(3)
+	if pins.Load() != 2 {
+		t.Fatal("late acknowledgements changed active pins")
+	}
 }
 
 func TestSubscribeAppliedRejectsInvalidSequence(t *testing.T) {

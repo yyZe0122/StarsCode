@@ -75,6 +75,7 @@ const (
 	ListRoots                               = "list_roots"
 	ListSessions                            = "list_sessions"
 	ListWorkflowRuns                        = "list_workflow_runs"
+	ListWorkflowSessions                    = "list_workflow_sessions"
 	ListWorkspaces                          = "list_workspaces"
 	LogsQuery                               = "logs_query"
 	LogsSubscribe                           = "logs_subscribe"
@@ -186,6 +187,7 @@ const (
 	CodeGitUnavailable                      = "git_unavailable"
 	CodeHandoffContextOverflow              = "handoff_context_overflow"
 	CodeHandoffDeliveryUnconfirmed          = "handoff_delivery_unconfirmed"
+	CodeHandoffHistoryUnverified            = "handoff_history_unverified"
 	CodeHandoffResumeUnverified             = "handoff_resume_unverified"
 	CodeHandoffUnsupported                  = "handoff_unsupported"
 	CodeHeadConflict                        = "head_conflict"
@@ -544,6 +546,33 @@ type WorkflowRunsPage struct {
 	Runs        []WorkflowRun `json:"runs"`
 	Partial     bool          `json:"partial"`
 	NextAfterID string        `json:"next_after_id,omitempty"`
+}
+
+type ListWorkflowSessionsParams struct {
+	View    string `json:"view"`
+	AfterID string `json:"after_id,omitempty"`
+	Limit   int    `json:"limit,omitempty"`
+}
+
+type WorkflowSessionSummary struct {
+	WorkspaceProject
+	Workspace    string        `json:"workspace"`
+	WorkspaceKey string        `json:"workspace_key"`
+	TreeID       string        `json:"tree_id"`
+	HeadSeq      int64         `json:"head_seq,string"`
+	UpdatedAt    string        `json:"updated_at"`
+	Title        string        `json:"title"`
+	WorkflowName string        `json:"workflow_name"`
+	WorkflowRef  *workflow.Ref `json:"workflow_ref,omitempty"`
+	Status       string        `json:"status"`
+	PinnedAt     string        `json:"pinned_at,omitempty"`
+	ArchivedAt   string        `json:"archived_at,omitempty"`
+}
+
+type WorkflowSessionsPage struct {
+	WorkflowSessions []WorkflowSessionSummary `json:"workflow_sessions"`
+	Partial          bool                     `json:"partial"`
+	NextAfterID      string                   `json:"next_after_id,omitempty"`
 }
 
 type PrepareHandoffParams struct {
@@ -967,9 +996,10 @@ type OfficialSetupCheckReport struct {
 }
 
 type LocalCLI struct {
-	State   string `json:"state"`
-	Version string `json:"version,omitempty"`
-	SHA256  string `json:"sha256"`
+	State        string `json:"state"`
+	Version      string `json:"version,omitempty"`
+	SHA256       string `json:"sha256"`
+	Verification string `json:"verification,omitempty"`
 }
 
 type UpstreamCLI struct {
@@ -992,14 +1022,28 @@ type InteractionResult struct {
 
 type InteractionDetail struct {
 	InteractionParams
-	RunID    string                 `json:"run_id"`
-	Lineage  []LineageEntry         `json:"lineage"`
-	Effects  *uint8                 `json:"effects,omitempty"`
-	Summary  string                 `json:"summary,omitempty"`
-	Media    []providerapi.MediaRef `json:"media,omitempty"`
-	Question string                 `json:"question,omitempty"`
-	Options  []string               `json:"options,omitempty"`
-	Multiple *bool                  `json:"multiple,omitempty"`
+	RunID           string                 `json:"run_id"`
+	Lineage         []LineageEntry         `json:"lineage"`
+	Effects         *uint8                 `json:"effects,omitempty"`
+	Summary         string                 `json:"summary,omitempty"`
+	Media           []providerapi.MediaRef `json:"media,omitempty"`
+	Question        string                 `json:"question,omitempty"`
+	Options         []string               `json:"options,omitempty"`
+	Descriptions    []string               `json:"descriptions,omitempty"`
+	ChoiceOnly      bool                   `json:"choice_only,omitempty"`
+	AnswerSeparator string                 `json:"answer_separator,omitempty"`
+	Multiple        *bool                  `json:"multiple,omitempty"`
+	Questions       []InteractionQuestion  `json:"questions,omitempty"`
+}
+
+type InteractionQuestion struct {
+	Key             string   `json:"key"`
+	Question        string   `json:"question"`
+	Options         []string `json:"options,omitempty"`
+	Descriptions    []string `json:"descriptions,omitempty"`
+	Multiple        bool     `json:"multiple"`
+	ChoiceOnly      bool     `json:"choice_only,omitempty"`
+	AnswerSeparator string   `json:"answer_separator,omitempty"`
 }
 
 type LineageEntry struct {
@@ -1493,7 +1537,7 @@ type Request struct {
 	Params     any    `json:"params"`
 }
 
-// For encoding, Result.Value accepts Empty, StatusResult, StartTurnResult, SubscribeResult, TurnRulesResult, InteractionResult, PrepareHandoffResult, TurnHandoffResult, SteerTurnResult, TurnSteersResult, LatestRootResult, RootViewResult, ListRootsResult, ListWorkspacesResult, ListSessionsResult, UsagePage, WorkflowRunsPage, WorkspaceDiffResult, WorkspaceGitSummaryResult, RootHistoryResult, RootTurnsResult, RootTurnItemsResult, TaskHistoryResult, HistoryInputReadResult, ConfigCatalogResult, ConfigGetResult, ConfigWriteResult, ProfilesListResult, ProfileGetResult, ProfileWriteResult, ProfilePreflightResult, WorkflowsListResult, WorkflowGetResult, WorkflowWriteResult, WorkflowPreflightResult, WorkflowViewResult, WorkflowSubscribeResult, MediaUploadResult, MediaUploadBeginResult, MediaUploadChunkResult, MediaUploadCommitResult, MediaStatResult, MediaReadResult, MediaExportResult, ProviderProbeResult, ProviderModelsDiscoverResult, PresetModelsDiscoverResult, ModelMetadataRefreshResult, OfficialCLICheckResult, OfficialSetupCheckResult, OfficialModelsDiscoverResult, ACPInspectResult, OfficialAccountReadResult, OfficialCLIUpdatePreviewResult, OfficialCLIUpdateApplyResult, LogsQueryResult, LogsSubscribeResult or non-nil pointers to these types.
+// For encoding, Result.Value accepts Empty, StatusResult, StartTurnResult, SubscribeResult, TurnRulesResult, InteractionResult, PrepareHandoffResult, TurnHandoffResult, SteerTurnResult, TurnSteersResult, LatestRootResult, RootViewResult, ListRootsResult, ListWorkspacesResult, ListSessionsResult, UsagePage, WorkflowRunsPage, WorkflowSessionsPage, WorkspaceDiffResult, WorkspaceGitSummaryResult, RootHistoryResult, RootTurnsResult, RootTurnItemsResult, TaskHistoryResult, HistoryInputReadResult, ConfigCatalogResult, ConfigGetResult, ConfigWriteResult, ProfilesListResult, ProfileGetResult, ProfileWriteResult, ProfilePreflightResult, WorkflowsListResult, WorkflowGetResult, WorkflowWriteResult, WorkflowPreflightResult, WorkflowViewResult, WorkflowSubscribeResult, MediaUploadResult, MediaUploadBeginResult, MediaUploadChunkResult, MediaUploadCommitResult, MediaStatResult, MediaReadResult, MediaExportResult, ProviderProbeResult, ProviderModelsDiscoverResult, PresetModelsDiscoverResult, ModelMetadataRefreshResult, OfficialCLICheckResult, OfficialSetupCheckResult, OfficialModelsDiscoverResult, ACPInspectResult, OfficialAccountReadResult, OfficialCLIUpdatePreviewResult, OfficialCLIUpdateApplyResult, LogsQueryResult, LogsSubscribeResult or non-nil pointers to these types.
 type Result struct {
 	RequestID string `json:"request_id"`
 	Value     any    `json:"value"`
@@ -1562,10 +1606,16 @@ type ApprovalParams struct {
 }
 
 type QuestionParams struct {
-	TreeID     string `json:"tree_id"`
-	TaskID     string `json:"task_id"`
-	QuestionID string `json:"question_id"`
-	Answer     string `json:"answer"`
+	TreeID     string           `json:"tree_id"`
+	TaskID     string           `json:"task_id"`
+	QuestionID string           `json:"question_id"`
+	Answer     string           `json:"answer,omitempty"`
+	Answers    []QuestionAnswer `json:"answers,omitempty"`
+}
+
+type QuestionAnswer struct {
+	Key    string `json:"key"`
+	Answer string `json:"answer"`
 }
 
 type SubscribeParams struct {
@@ -2531,7 +2581,7 @@ var Methods = map[string]MethodSpec{
 	CredentialDelete:         {Request: "CredentialDeleteParams", Reply: "ConfigWriteResult", Access: "write", Group: GroupProfiles, Connection: "main", Ephemeral: false, Errors: []string{CodeCancelled, CodeCommandFailed, CodeConfigConflict, CodeConfigError, CodeConfigExists, CodeConfigInUse, CodeConfigInvalid, CodeConfigIoError, CodeConfigUnsafe, CodeCoreClosing, CodeCredentialInUse, CodeCredentialInvalid, CodeCredentialUnavailable, CodeIdempotencyFull, CodeInstanceChanged, CodeInvalidResult, CodeInvalidSelection, CodeInvalidWorkspace, CodeNotFound, CodeProtocolError, CodeReceiptTooLarge, CodeRequestIdConflict, CodeRulesError, CodeRunUnresolved, CodeStorageError, CodeUnknownModel, CodeUnknownProvider, CodeUnsupportedCommand}},
 	CredentialSet:            {Request: "CredentialSetParams", Reply: "ConfigWriteResult", Access: "write", Group: GroupProfiles, Connection: "main", Ephemeral: false, Errors: []string{CodeCancelled, CodeCommandFailed, CodeConfigConflict, CodeConfigError, CodeConfigExists, CodeConfigInUse, CodeConfigInvalid, CodeConfigIoError, CodeConfigUnsafe, CodeCoreClosing, CodeCredentialInUse, CodeCredentialInvalid, CodeCredentialUnavailable, CodeIdempotencyFull, CodeInstanceChanged, CodeInvalidResult, CodeInvalidSelection, CodeInvalidWorkspace, CodeNotFound, CodeProtocolError, CodeReceiptTooLarge, CodeRequestIdConflict, CodeRulesError, CodeRunUnresolved, CodeStorageError, CodeUnknownModel, CodeUnknownProvider, CodeUnsupportedCommand}},
 	DeleteRoot:               {Request: "DeleteRootParams", Reply: "Empty", Access: "write", Group: GroupCore, Connection: "main", Ephemeral: true, Errors: []string{CodeCancelled, CodeCommandFailed, CodeCoreClosing, CodeDeleteIncomplete, CodeHeadConflict, CodeIdempotencyFull, CodeInstanceChanged, CodeInvalidResult, CodeInvalidTitle, CodeInvalidWorkspace, CodeNotArchived, CodeNotFound, CodeProtocolError, CodeReceiptTooLarge, CodeRequestIdConflict, CodeRunBusy, CodeRunUnresolved, CodeSessionArchived, CodeStorageError, CodeUnsupportedCommand}},
-	GetInteraction:           {Request: "InteractionParams", Reply: "InteractionResult", Access: "read", Group: GroupCore, Connection: "main", Ephemeral: true, Errors: []string{CodeCancelled, CodeCommandFailed, CodeCoreClosing, CodeInstanceChanged, CodeInteractionNotPending, CodeInvalidAnswer, CodeInvalidDecision, CodeInvalidResult, CodeInvalidWorkspace, CodeNotFound, CodeProtocolError, CodeReceiptTooLarge, CodeStorageError, CodeUnsupportedCommand}},
+	GetInteraction:           {Request: "InteractionParams", Reply: "InteractionResult", Access: "read", Group: GroupCore, Connection: "main", Ephemeral: true, Errors: []string{CodeCancelled, CodeCommandFailed, CodeCoreClosing, CodeInstanceChanged, CodeInteractionNotPending, CodeInvalidAnswer, CodeInvalidDecision, CodeInvalidResult, CodeInvalidWorkspace, CodeNotFound, CodeProtocolError, CodeReceiptTooLarge, CodeRunUnresolved, CodeStorageError, CodeUnsupportedCommand}},
 	GetTurnHandoff:           {Request: "RunParams", Reply: "TurnHandoffResult", Access: "read", Group: GroupCore, Connection: "main", Ephemeral: true, Errors: []string{CodeApprovalUnavailable, CodeAuthRequired, CodeBindingMismatch, CodeCancelled, CodeCommandFailed, CodeConfigError, CodeConfigInvalid, CodeConfigIoError, CodeConfigUnsafe, CodeContextWithdrawn, CodeCoreClosing, CodeCredentialUnavailable, CodeDeadlineExceeded, CodeEngineError, CodeHandoffContextOverflow, CodeHandoffDeliveryUnconfirmed, CodeHandoffResumeUnverified, CodeHandoffUnsupported, CodeHeadConflict, CodeIdempotencyFull, CodeInstanceChanged, CodeInvalidCursor, CodeInvalidHandoff, CodeInvalidInput, CodeInvalidPath, CodeInvalidResult, CodeInvalidSelection, CodeInvalidSharedContext, CodeInvalidTimeout, CodeInvalidWorkspace, CodeMediaNotFound, CodeModalityUnsupported, CodeModelRouteFailed, CodeModelUnavailable, CodeNotFound, CodeOfficialPermissionUnavailable, CodePermissionDenied, CodePermissionEscalation, CodePermissionUnsupported, CodeProfileCandidatesExhausted, CodeProfileConflict, CodeProfileInvalid, CodeProfileIoError, CodeProfileUnsafe, CodeProtocolError, CodeReceiptTooLarge, CodeRequestIdConflict, CodeResumeUnsupported, CodeRulesError, CodeRunBusy, CodeRunUnresolved, CodeRuntimeDirectoryError, CodeSessionArchived, CodeSessionBindingMissing, CodeSessionConnectionChanged, CodeSteerFull, CodeSteerNotWithdrawable, CodeSteerStale, CodeStepLimitUnsupported, CodeStorageError, CodeStrictPlanUnsupported, CodeTaskBudgetExceeded, CodeTaskParentMismatch, CodeTreeDepthLimit, CodeTreeNodeLimit, CodeUnknownDriver, CodeUnknownModel, CodeUnknownProvider, CodeUnknownRole, CodeUnknownSession, CodeUnsupportedCommand, CodeUnsupportedSession, CodeWorkspaceMismatch, CodeWorktreeBindingMismatch, CodeWorktreeCheckoutFailed, CodeWorktreeCleaned, CodeWorktreeInvalidBase, CodeWorktreeInvalidRepository, CodeWorktreeInvalidRoot, CodeWorktreeNestedForbidden, CodeWorktreeRequiresPersistentHost, CodeWorktreeUnavailable, CodeWorktreeUnresolved}},
 	GetTurnSteers:            {Request: "GetTurnSteersParams", Reply: "TurnSteersResult", Access: "read", Group: GroupCore, Connection: "main", Ephemeral: true, Errors: []string{CodeApprovalUnavailable, CodeAuthRequired, CodeBindingMismatch, CodeCancelled, CodeCommandFailed, CodeConfigError, CodeConfigInvalid, CodeConfigIoError, CodeConfigUnsafe, CodeContextWithdrawn, CodeCoreClosing, CodeCredentialUnavailable, CodeDeadlineExceeded, CodeEngineError, CodeHandoffContextOverflow, CodeHandoffDeliveryUnconfirmed, CodeHandoffResumeUnverified, CodeHandoffUnsupported, CodeHeadConflict, CodeIdempotencyFull, CodeInstanceChanged, CodeInvalidCursor, CodeInvalidHandoff, CodeInvalidInput, CodeInvalidPath, CodeInvalidResult, CodeInvalidSelection, CodeInvalidSharedContext, CodeInvalidTimeout, CodeInvalidWorkspace, CodeMediaNotFound, CodeModalityUnsupported, CodeModelRouteFailed, CodeModelUnavailable, CodeNotFound, CodeOfficialPermissionUnavailable, CodePermissionDenied, CodePermissionEscalation, CodePermissionUnsupported, CodeProfileCandidatesExhausted, CodeProfileConflict, CodeProfileInvalid, CodeProfileIoError, CodeProfileUnsafe, CodeProtocolError, CodeReceiptTooLarge, CodeRequestIdConflict, CodeResumeUnsupported, CodeRulesError, CodeRunBusy, CodeRunUnresolved, CodeRuntimeDirectoryError, CodeSessionArchived, CodeSessionBindingMissing, CodeSessionConnectionChanged, CodeSteerFull, CodeSteerNotWithdrawable, CodeSteerStale, CodeStepLimitUnsupported, CodeStorageError, CodeStrictPlanUnsupported, CodeTaskBudgetExceeded, CodeTaskParentMismatch, CodeTreeDepthLimit, CodeTreeNodeLimit, CodeUnknownDriver, CodeUnknownModel, CodeUnknownProvider, CodeUnknownRole, CodeUnknownSession, CodeUnsupportedCommand, CodeUnsupportedSession, CodeWorkspaceMismatch, CodeWorktreeBindingMismatch, CodeWorktreeCheckoutFailed, CodeWorktreeCleaned, CodeWorktreeInvalidBase, CodeWorktreeInvalidRepository, CodeWorktreeInvalidRoot, CodeWorktreeNestedForbidden, CodeWorktreeRequiresPersistentHost, CodeWorktreeUnavailable, CodeWorktreeUnresolved}},
 	HistoryInputRead:         {Request: "HistoryInputReadParams", Reply: "HistoryInputReadResult", Access: "read", Group: GroupCore, Connection: "main", Ephemeral: true, Errors: []string{CodeCancelled, CodeCommandFailed, CodeCoreClosing, CodeInstanceChanged, CodeInvalidCursor, CodeInvalidResult, CodeInvalidWorkspace, CodeNotFound, CodeProtocolError, CodeReceiptTooLarge, CodeRunUnresolved, CodeStorageError, CodeUnsupportedCommand, CodeUnsupportedSession}},
@@ -2540,6 +2590,7 @@ var Methods = map[string]MethodSpec{
 	ListRoots:                {Request: "ListRootsParams", Reply: "ListRootsResult", Access: "read", Group: GroupCore, Connection: "main", Ephemeral: true, Errors: []string{CodeCancelled, CodeCommandFailed, CodeCoreClosing, CodeInstanceChanged, CodeInvalidCursor, CodeInvalidResult, CodeInvalidWorkspace, CodeNotFound, CodeProtocolError, CodeReceiptTooLarge, CodeRunUnresolved, CodeStorageError, CodeUnsupportedCommand, CodeUnsupportedSession}},
 	ListSessions:             {Request: "ListSessionsParams", Reply: "ListSessionsResult", Access: "read", Group: GroupCore, Connection: "main", Ephemeral: true, Errors: []string{CodeCancelled, CodeCommandFailed, CodeCoreClosing, CodeInstanceChanged, CodeInvalidCursor, CodeInvalidResult, CodeInvalidWorkspace, CodeNotFound, CodeProtocolError, CodeReceiptTooLarge, CodeRunUnresolved, CodeStorageError, CodeUnsupportedCommand, CodeUnsupportedSession}},
 	ListWorkflowRuns:         {Request: "ListWorkflowRunsParams", Reply: "WorkflowRunsPage", Access: "read", Group: GroupWorkflows, Connection: "main", Ephemeral: true, Errors: []string{CodeCancelled, CodeCommandFailed, CodeCoreClosing, CodeIdempotencyFull, CodeInstanceChanged, CodeInvalidResult, CodeInvalidWorkspace, CodeNotFound, CodeProfileConflict, CodeProtocolError, CodeReceiptTooLarge, CodeRequestIdConflict, CodeRunUnresolved, CodeStorageError, CodeUnsupportedCommand, CodeWorkflowConflict, CodeWorkflowDecisionConflict, CodeWorkflowInvalid, CodeWorkflowIoError, CodeWorkflowUnsafe}},
+	ListWorkflowSessions:     {Request: "ListWorkflowSessionsParams", Reply: "WorkflowSessionsPage", Access: "read", Group: GroupWorkflows, Connection: "main", Ephemeral: true, Conditions: map[string]string{"view": GroupCore}, Errors: []string{CodeCancelled, CodeCommandFailed, CodeCoreClosing, CodeInstanceChanged, CodeInvalidResult, CodeProtocolError, CodeReceiptTooLarge, CodeStorageError, CodeUnsupportedCommand}},
 	ListWorkspaces:           {Request: "ListWorkspacesParams", Reply: "ListWorkspacesResult", Access: "read", Group: GroupCore, Connection: "main", Ephemeral: true, Errors: []string{CodeCancelled, CodeCommandFailed, CodeCoreClosing, CodeInstanceChanged, CodeInvalidCursor, CodeInvalidResult, CodeInvalidWorkspace, CodeNotFound, CodeProtocolError, CodeReceiptTooLarge, CodeRunUnresolved, CodeStorageError, CodeUnsupportedCommand, CodeUnsupportedSession}},
 	LogsQuery:                {Request: "LogsQueryParams", Reply: "LogsQueryResult", Access: "read", Group: GroupDiagnostics, Connection: "diagnostics", Ephemeral: true, Errors: []string{CodeCancelled, CodeCommandFailed, CodeCoreClosing, CodeCursorAhead, CodeDiagnosticsConnectionRequired, CodeDiagnosticsUnavailable, CodeIdempotencyFull, CodeInstanceChanged, CodeInvalidResult, CodeProtocolError, CodeReceiptTooLarge, CodeRequestIdConflict, CodeSubscriptionClosed, CodeUnsupportedCommand}},
 	LogsSubscribe:            {Request: "LogsSubscribeParams", Reply: "LogsSubscribeResult", Access: "read", Group: GroupDiagnostics, Connection: "diagnostics", Ephemeral: true, Errors: []string{CodeCancelled, CodeCommandFailed, CodeCoreClosing, CodeCursorAhead, CodeDiagnosticsConnectionRequired, CodeDiagnosticsUnavailable, CodeIdempotencyFull, CodeInstanceChanged, CodeInvalidResult, CodeProtocolError, CodeReceiptTooLarge, CodeRequestIdConflict, CodeSubscriptionClosed, CodeUnsupportedCommand}},
@@ -2591,7 +2642,7 @@ var Methods = map[string]MethodSpec{
 	RootWorktreeDiff:         {Request: "RootWorktreeDiffParams", Reply: "RootWorktreeDiffResult", Access: "read", Group: GroupCore, Connection: "main", Ephemeral: false, Errors: []string{CodeCancelled, CodeCommandFailed, CodeCoreClosing, CodeInstanceChanged, CodeInvalidCursor, CodeInvalidResult, CodeInvalidWorkspace, CodeNotFound, CodeProtocolError, CodeReceiptTooLarge, CodeRunUnresolved, CodeStorageError, CodeUnsupportedCommand, CodeUnsupportedSession, CodeWorktreeBaseChanged, CodeWorktreeBusy, CodeWorktreeChanged, CodeWorktreeCheckoutFailed, CodeWorktreeCleaned, CodeWorktreeDirty, CodeWorktreeInvalidBase, CodeWorktreeInvalidRepository, CodeWorktreeInvalidRoot, CodeWorktreeNoBranches, CodeWorktreeUnavailable}},
 	SetRootArchived:          {Request: "SetRootArchivedParams", Reply: "Empty", Access: "write", Group: GroupCore, Connection: "main", Ephemeral: true, Errors: []string{CodeCancelled, CodeCommandFailed, CodeCoreClosing, CodeDeleteIncomplete, CodeHeadConflict, CodeIdempotencyFull, CodeInstanceChanged, CodeInvalidResult, CodeInvalidTitle, CodeInvalidWorkspace, CodeNotArchived, CodeNotFound, CodeProtocolError, CodeReceiptTooLarge, CodeRequestIdConflict, CodeRunBusy, CodeRunUnresolved, CodeSessionArchived, CodeStorageError, CodeUnsupportedCommand}},
 	SetRootPinned:            {Request: "SetRootPinnedParams", Reply: "Empty", Access: "write", Group: GroupCore, Connection: "main", Ephemeral: true, Errors: []string{CodeCancelled, CodeCommandFailed, CodeCoreClosing, CodeDeleteIncomplete, CodeHeadConflict, CodeIdempotencyFull, CodeInstanceChanged, CodeInvalidResult, CodeInvalidTitle, CodeInvalidWorkspace, CodeNotArchived, CodeNotFound, CodeProtocolError, CodeReceiptTooLarge, CodeRequestIdConflict, CodeRunBusy, CodeRunUnresolved, CodeSessionArchived, CodeStorageError, CodeUnsupportedCommand}},
-	methodStartTurn:          {Request: "StartTurnParams", Reply: "StartTurnResult", Access: "write", Group: GroupCore, Connection: "main", Ephemeral: true, Conditions: map[string]string{"attachments": GroupMedia, "profile_ref": GroupProfiles}, Errors: []string{CodeApprovalUnavailable, CodeAuthRequired, CodeBindingMismatch, CodeCancelled, CodeCommandFailed, CodeConfigError, CodeConfigInvalid, CodeConfigIoError, CodeConfigUnsafe, CodeContextWithdrawn, CodeCoreClosing, CodeCredentialUnavailable, CodeDeadlineExceeded, CodeEngineError, CodeHandoffContextOverflow, CodeHandoffDeliveryUnconfirmed, CodeHandoffResumeUnverified, CodeHandoffUnsupported, CodeHeadConflict, CodeIdempotencyFull, CodeInstanceChanged, CodeInvalidHandoff, CodeInvalidInput, CodeInvalidMedia, CodeInvalidResult, CodeInvalidSelection, CodeInvalidSharedContext, CodeInvalidTimeout, CodeInvalidWorkspace, CodeMediaNotFound, CodeModalityUnsupported, CodeModelRouteFailed, CodeModelUnavailable, CodeNotFound, CodeOfficialPermissionUnavailable, CodePermissionEscalation, CodePermissionUnsupported, CodeProfileCandidatesExhausted, CodeProfileConflict, CodeProfileInvalid, CodeProfileIoError, CodeProfileUnsafe, CodeProtocolError, CodeReceiptTooLarge, CodeRequestIdConflict, CodeResumeUnsupported, CodeRulesError, CodeRunBusy, CodeRunUnresolved, CodeRuntimeDirectoryError, CodeSessionArchived, CodeSessionBindingMissing, CodeSessionConnectionChanged, CodeStepLimitUnsupported, CodeStorageError, CodeStrictPlanUnsupported, CodeTaskBudgetExceeded, CodeTaskParentMismatch, CodeTreeDepthLimit, CodeTreeNodeLimit, CodeUnknownDriver, CodeUnknownModel, CodeUnknownProvider, CodeUnknownRole, CodeUnknownSession, CodeUnsupportedCommand, CodeUnsupportedSession, CodeWorkspaceMismatch, CodeWorktreeBindingMismatch, CodeWorktreeCheckoutFailed, CodeWorktreeCleaned, CodeWorktreeInvalidBase, CodeWorktreeInvalidRepository, CodeWorktreeInvalidRoot, CodeWorktreeNestedForbidden, CodeWorktreeRequiresPersistentHost, CodeWorktreeUnavailable, CodeWorktreeUnresolved}},
+	methodStartTurn:          {Request: "StartTurnParams", Reply: "StartTurnResult", Access: "write", Group: GroupCore, Connection: "main", Ephemeral: true, Conditions: map[string]string{"attachments": GroupMedia, "profile_ref": GroupProfiles}, Errors: []string{CodeApprovalUnavailable, CodeAuthRequired, CodeBindingMismatch, CodeCancelled, CodeCommandFailed, CodeConfigError, CodeConfigInvalid, CodeConfigIoError, CodeConfigUnsafe, CodeContextWithdrawn, CodeCoreClosing, CodeCredentialUnavailable, CodeDeadlineExceeded, CodeEngineError, CodeHandoffContextOverflow, CodeHandoffDeliveryUnconfirmed, CodeHandoffHistoryUnverified, CodeHandoffResumeUnverified, CodeHandoffUnsupported, CodeHeadConflict, CodeIdempotencyFull, CodeInstanceChanged, CodeInvalidHandoff, CodeInvalidInput, CodeInvalidMedia, CodeInvalidResult, CodeInvalidSelection, CodeInvalidSharedContext, CodeInvalidTimeout, CodeInvalidWorkspace, CodeMediaNotFound, CodeModalityUnsupported, CodeModelRouteFailed, CodeModelUnavailable, CodeNotFound, CodeOfficialPermissionUnavailable, CodePermissionEscalation, CodePermissionUnsupported, CodeProfileCandidatesExhausted, CodeProfileConflict, CodeProfileInvalid, CodeProfileIoError, CodeProfileUnsafe, CodeProtocolError, CodeReceiptTooLarge, CodeRequestIdConflict, CodeResumeUnsupported, CodeRulesError, CodeRunBusy, CodeRunUnresolved, CodeRuntimeDirectoryError, CodeSessionArchived, CodeSessionBindingMissing, CodeSessionConnectionChanged, CodeStepLimitUnsupported, CodeStorageError, CodeStrictPlanUnsupported, CodeTaskBudgetExceeded, CodeTaskParentMismatch, CodeTreeDepthLimit, CodeTreeNodeLimit, CodeUnknownDriver, CodeUnknownModel, CodeUnknownProvider, CodeUnknownRole, CodeUnknownSession, CodeUnsupportedCommand, CodeUnsupportedSession, CodeWorkspaceMismatch, CodeWorktreeBindingMismatch, CodeWorktreeCheckoutFailed, CodeWorktreeCleaned, CodeWorktreeInvalidBase, CodeWorktreeInvalidRepository, CodeWorktreeInvalidRoot, CodeWorktreeNestedForbidden, CodeWorktreeRequiresPersistentHost, CodeWorktreeUnavailable, CodeWorktreeUnresolved}},
 	methodStatus:             {Request: "RunParams", Reply: "StatusResult", Access: "read", Group: GroupCore, Connection: "main", Ephemeral: true, Errors: []string{CodeCancelled, CodeCommandFailed, CodeCoreClosing, CodeInstanceChanged, CodeInvalidCursor, CodeInvalidResult, CodeInvalidWorkspace, CodeNotFound, CodeProtocolError, CodeReceiptTooLarge, CodeRunUnresolved, CodeStorageError, CodeUnsupportedCommand, CodeUnsupportedSession}},
 	SteerTurn:                {Request: "SteerTurnParams", Reply: "SteerTurnResult", Access: "write", Group: GroupCore, Connection: "main", Ephemeral: true, Errors: []string{CodeApprovalUnavailable, CodeAuthRequired, CodeBindingMismatch, CodeCancelled, CodeCommandFailed, CodeConfigError, CodeConfigInvalid, CodeConfigIoError, CodeConfigUnsafe, CodeContextWithdrawn, CodeCoreClosing, CodeCredentialUnavailable, CodeDeadlineExceeded, CodeEngineError, CodeHandoffContextOverflow, CodeHandoffDeliveryUnconfirmed, CodeHandoffResumeUnverified, CodeHandoffUnsupported, CodeHeadConflict, CodeIdempotencyFull, CodeInstanceChanged, CodeInvalidCursor, CodeInvalidHandoff, CodeInvalidInput, CodeInvalidPath, CodeInvalidResult, CodeInvalidSelection, CodeInvalidSharedContext, CodeInvalidTimeout, CodeInvalidWorkspace, CodeMediaNotFound, CodeModalityUnsupported, CodeModelRouteFailed, CodeModelUnavailable, CodeNotFound, CodeOfficialPermissionUnavailable, CodePermissionDenied, CodePermissionEscalation, CodePermissionUnsupported, CodeProfileCandidatesExhausted, CodeProfileConflict, CodeProfileInvalid, CodeProfileIoError, CodeProfileUnsafe, CodeProtocolError, CodeReceiptTooLarge, CodeRequestIdConflict, CodeResumeUnsupported, CodeRulesError, CodeRunBusy, CodeRunUnresolved, CodeRuntimeDirectoryError, CodeSessionArchived, CodeSessionBindingMissing, CodeSessionConnectionChanged, CodeSteerFull, CodeSteerNotWithdrawable, CodeSteerStale, CodeStepLimitUnsupported, CodeStorageError, CodeStrictPlanUnsupported, CodeTaskBudgetExceeded, CodeTaskParentMismatch, CodeTreeDepthLimit, CodeTreeNodeLimit, CodeUnknownDriver, CodeUnknownModel, CodeUnknownProvider, CodeUnknownRole, CodeUnknownSession, CodeUnsupportedCommand, CodeUnsupportedSession, CodeWorkspaceMismatch, CodeWorktreeBindingMismatch, CodeWorktreeCheckoutFailed, CodeWorktreeCleaned, CodeWorktreeInvalidBase, CodeWorktreeInvalidRepository, CodeWorktreeInvalidRoot, CodeWorktreeNestedForbidden, CodeWorktreeRequiresPersistentHost, CodeWorktreeUnavailable, CodeWorktreeUnresolved}},
 	methodSubscribe:          {Request: "SubscribeParams", Reply: "SubscribeResult", Access: "read", Group: GroupCore, Connection: "main", Ephemeral: true, Errors: []string{CodeCancelled, CodeCommandFailed, CodeCoreClosing, CodeCursorAhead, CodeCursorExpired, CodeIdempotencyFull, CodeInstanceChanged, CodeInvalidResult, CodeInvalidWorkspace, CodeNotFound, CodeProtocolError, CodeReceiptTooLarge, CodeRequestIdConflict, CodeSlowConsumer, CodeStorageError, CodeTreeNotFound, CodeUnsupportedCommand}},

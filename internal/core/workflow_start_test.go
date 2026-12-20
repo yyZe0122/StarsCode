@@ -30,6 +30,20 @@ type workflowStarEngine struct {
 	calls chan<- workflowStarCall
 }
 
+type workflowSuccessorLog struct {
+	*session.SQLiteStore
+	check chan func()
+}
+
+func (log workflowSuccessorLog) WalkCommitted(ctx context.Context, id string, after int64, visit func(session.TreeEvent) error) error {
+	select {
+	case check := <-log.check:
+		check()
+	default:
+	}
+	return log.SQLiteStore.WalkCommitted(ctx, id, after, visit)
+}
+
 func (e workflowStarEngine) Run(ctx context.Context, _, input string, opts agent.RunOptions) (string, error) {
 	if err := opts.RulesApplied(opts.Rules.SHA256()); err != nil {
 		return "", err
@@ -59,7 +73,8 @@ func TestWorkflowStartFrozenSuccessor(t *testing.T) {
 		EdgeID: "source", Kind: workflow.Artifact, From: "star", To: "planet", OutputPort: "doc", InputPort: "doc",
 	})
 	log, listener, calls := historyDiskLog(t, config), newTestListener(), make(chan workflowStarCall)
-	c := startTestCore(t, config, listener, log, func(_ context.Context, _, path string, _ agent.OpenOptions) (workspaceEngine, error) {
+	probe := workflowSuccessorLog{log, make(chan func(), 1)}
+	c := startTestCore(t, config, listener, probe, func(_ context.Context, _, path string, _ agent.OpenOptions) (workspaceEngine, error) {
 		return workflowStarEngine{&testEngine{dir: path, store: session.NewMemory()}, calls}, nil
 	})
 	got, err := c.WorkflowSave(t.Context(), save)
@@ -102,6 +117,20 @@ func TestWorkflowStartFrozenSuccessor(t *testing.T) {
 		}
 	}
 	sessionWireError(t, peer, "stale-graph", localipc.WorkflowStart, q, "workflow_conflict")
+	index := versionedPeer(t, listener, localipc.GroupCore, localipc.GroupWorkflows)
+	list := func() localipc.WorkflowSessionSummary {
+		t.Helper()
+		p := localipc.ListWorkflowSessionsParams{View: "active"}
+		page := resultWire[localipc.WorkflowSessionsPage](t, callWire(t, index, "index", localipc.ListWorkflowSessions, p), "index")
+		if page.Partial || len(page.WorkflowSessions) != 1 || page.NextAfterID != "" {
+			t.Fatalf("unexpected workflow sessions: %+v", page)
+		}
+		return page.WorkflowSessions[0]
+	}
+	if row := list(); row.Status != running || row.Title != q.Input || row.WorkflowName != save.Workflow.DisplayName ||
+		row.WorkflowRef == nil || *row.WorkflowRef != q.Ref || row.TreeID != first.TreeID || row.ProjectID != row.WorkspaceKey {
+		t.Fatalf("missing original workflow after definition removal: %+v", row)
+	}
 	if replay := start(); replay != first {
 		t.Fatalf("lost receipt created a new instance: %+v", replay)
 	}
@@ -112,8 +141,21 @@ func TestWorkflowStartFrozenSuccessor(t *testing.T) {
 	if err != nil || len(out) != 1 || out[0].Err != nil {
 		t.Fatalf("seed failed: %v, %+v", err, out)
 	}
+	// The successor reads the committed head before acquiring its lease.
+	// In that gap both the previous scheduler and the new claim own a pin.
+	probe.check <- func() {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		tr := c.trees[first.TreeID]
+		if tr.lease.Load() != nil || tr.refs != 2 || tr.idle.entry != nil {
+			t.Error("scheduler dropped the tree during automatic handoff")
+		}
+	}
 	close(one.done)
 	two, page := next()
+	if len(probe.check) != 0 {
+		t.Fatal("successor did not verify its boundary")
+	}
 	if page.Input != "" || !strings.Contains(two.opts.Rules.Text, "second round") ||
 		!slices.Equal(page.Ready, []string{"planet"}) || len(page.Artifacts) != 1 || page.Artifacts[0].AttemptNo != 1 ||
 		two.opts.Tasks.Parent.TreeID != first.TreeID || two.opts.Tasks.Parent.RunID == first.RunID {
@@ -128,6 +170,9 @@ func TestWorkflowStartFrozenSuccessor(t *testing.T) {
 	close(two.done)
 	waitTaskLease(t, c, first)
 	requireStatus(t, c, localipc.RunParams(first), completed)
+	if row := list(); row.Status != "needs_decision" || row.Title != q.Input {
+		t.Fatalf("successful turn mistaken for completed workflow: %+v", row)
+	}
 	if _, err := os.Stat(filepath.Join(config, "platform", "v2", "profile-snapshots")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("unexpected separate profile snapshots: %v", err)
 	}
@@ -164,6 +209,11 @@ func TestWorkflowStartFrozenSuccessor(t *testing.T) {
 		t.Fatal(err)
 	}
 	cold := startTestCore(t, config, newTestListener(), log, noACPBackend(t))
+	sessions, err := cold.ListWorkflowSessions(t.Context(), localipc.ListWorkflowSessionsParams{View: "active"})
+	if err != nil || !sessions.Partial || len(sessions.WorkflowSessions) != 1 || sessions.WorkflowSessions[0].WorkflowName != q.Ref.WorkflowID ||
+		sessions.WorkflowSessions[0].Title != q.Input || len(cold.trees) != 0 {
+		t.Fatalf("lost history without its template snapshot: %+v %v", sessions, err)
+	}
 	requireStatus(t, cold, localipc.RunParams(first), completed)
 	if cold.snapshot != nil || len(cold.workspaces) != 0 {
 		t.Fatal("cold lookup initialized execution")

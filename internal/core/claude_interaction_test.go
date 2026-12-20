@@ -91,7 +91,7 @@ func TestClaudeIPCApprovalYieldsAndResumes(t *testing.T) {
 				"role": "assistant", "content": []claudeFrame{{"type": "text", "text": "buffered Claude output"}},
 			}}}, claudeAction{Signal: "buffer-output-sent"}, claudeAction{Reply: "shell", Effect: "core-approval"})
 			script = append(script, claudeRequest("question", "AskUserQuestion", claudeFrame{"questions": []claudeFrame{{
-				"question": claudeQuestion, "header": "Choice", "multiSelect": false, "options": []claudeFrame{
+				"question": claudeQuestion, "header": "Choice", "multiSelect": true, "options": []claudeFrame{
 					{"label": "Choice; one", "description": "First"}, {"label": "Choice two", "description": "Second"},
 				},
 			}}})...)
@@ -174,7 +174,8 @@ func TestClaudeIPCApprovalYieldsAndResumes(t *testing.T) {
 			}
 			question := awaitTaskInteraction(t, c, run, localipc.QuestionKind)
 			detail = resultWire[localipc.InteractionResult](t, callWire(t, b, "question", localipc.GetInteraction, question), "question").Interaction
-			if !strings.Contains(detail.Question, claudeQuestion) || detail.Multiple == nil || *detail.Multiple ||
+			if detail.Question != "Choice\n"+claudeQuestion || detail.Multiple == nil || !*detail.Multiple || detail.AnswerSeparator != ", " ||
+				!slices.Equal(detail.Descriptions, []string{"First", "Second"}) ||
 				!slices.Equal(detail.Options, []string{"Choice; one", "Choice two"}) {
 				t.Fatalf("wrong question detail: %+v", detail)
 			}
@@ -207,6 +208,80 @@ func TestClaudeIPCApprovalYieldsAndResumes(t *testing.T) {
 				t.Fatalf("buffered output was lost or published out of order: %+v", got)
 			}
 		})
+	}
+}
+
+func TestClaudeQuestionGroupCompetingAnswersOverIPC(t *testing.T) {
+	f := newClaudePolicyCase(t, true, nil)
+	var questions []claudeFrame
+	for i, prompt := range []string{claudeQuestion, " Second? ", "Third?", "Fourth?"} {
+		questions = append(questions, claudeFrame{
+			"question": prompt, "header": "Choice", "multiSelect": i%2 == 0, "options": []claudeFrame{
+				{"label": " A, B ", "description": strings.Repeat("字", 200)}, {"label": "C; D"},
+			},
+		})
+	}
+	script := append([]claudeAction{{Init: "default"}}, claudeRequest("group", "AskUserQuestion", claudeFrame{"questions": questions})...)
+	f.script(t, append(script, claudeAction{Reply: "group"}, claudeResult("completed"))...)
+	c := f.open(t, f.log)
+	a, _ := dialClaudePeer(t, c, localipc.GroupCore)
+	run := handoffStart(t, a, "start", f.params("Claude group", nil))
+	p := awaitTaskInteraction(t, c, run, localipc.QuestionKind)
+	_ = a.Close()
+	a, _ = dialClaudePeer(t, c, localipc.GroupCore)
+	b, _ := dialClaudePeer(t, c, localipc.GroupCore)
+	d := resultWire[localipc.InteractionResult](t, callWire(t, b, "read", localipc.GetInteraction, p), "read").Interaction
+	if d.RunID != run.RunID || d.Multiple != nil || len(d.Questions) != 4 || len(taskTreeView(t, c, run.TreeID).Pending) != 1 {
+		t.Fatal("a native request must expose one pending group")
+	}
+	for i, q := range d.Questions {
+		if q.Multiple != (i%2 == 0) || (q.AnswerSeparator == ", ") != q.Multiple || q.ChoiceOnly ||
+			q.Question != "Choice\n"+questions[i]["question"].(string) || !slices.Equal(q.Descriptions, []string{strings.Repeat("字", 200), ""}) {
+			t.Fatal("mixed group lost question semantics")
+		}
+	}
+	first := groupAnswerParams(p, " A, B , C; D", claudeAnswer, "custom, ; \n", strings.Repeat("\x01", 8192))
+	second := groupAnswerParams(p, "alternative", "answer b", "other", "answer d")
+	const method = "answer_question"
+	assertClaudeUnsupported(t, c, nil, method, first)
+	if err := a.Send("first", method, first); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Send("second", method, second); err != nil {
+		t.Fatal(err)
+	}
+	replyA, replyB := readWire(t, a), readWire(t, b)
+	winner := first
+	if _, ok := replyA.(localipc.Result); ok {
+		resultWire[localipc.Empty](t, replyA, "first")
+		handoffWireError(t, replyB, "second", "interaction_not_pending")
+	} else {
+		winner = second
+		resultWire[localipc.Empty](t, replyB, "second")
+		handoffWireError(t, replyA, "first", "interaction_not_pending")
+	}
+	requireClaudeReclaimed(t, finishClaudeCase(t, c, b, run, completed))
+	replies := f.decisions(t)
+	if len(replies) != 1 || replies[0].ResponseID != "group" {
+		t.Fatal("expected one native group response")
+	}
+	for i, q := range questions {
+		key, _ := json.Marshal(q["question"])
+		value, _ := json.Marshal(winner.Answers[i].Answer)
+		if !strings.Contains(string(replies[0].Reply), string(key)+":"+string(value)) {
+			t.Fatalf("native question %d used a different key or answer", i)
+		}
+	}
+	rows := readTree(t, f.log, run.TreeID)
+	if countMethod(eventKinds(rows), interactionAnswered) != 1 || countMethod(eventKinds(rows), interactionRequested) != 1 {
+		t.Fatal("concurrent answers produced multiple interactions")
+	}
+	for _, row := range rows {
+		for _, private := range []string{claudeQuestion, claudeAnswer, "answer b", " A, B ", "custom, ; "} {
+			if strings.Contains(string(row.Payload), private) {
+				t.Fatalf("private question content in %s", row.Type)
+			}
+		}
 	}
 }
 

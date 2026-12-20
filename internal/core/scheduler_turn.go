@@ -35,6 +35,7 @@ func (c *Core) startScheduled(r *turn, seq int64, at time.Time, budget budgetRec
 func (c *Core) runScheduledRoot(root *scheduledCall, ready <-chan struct{}, handle driver.Handle, input string, handoff *driver.Handoff) {
 	defer c.endActivity()
 	r, t := root.run, root.run.tree
+	defer c.releaseTree(t)
 	var runErr error
 	var invoked bool
 	var exhausted *candidateExhaustion
@@ -192,6 +193,8 @@ const handoffTurnFailed = "handoff_turn_failed"
 
 func handoffFinishError(err error, invoked, applied bool) string {
 	switch {
+	case applied && errors.Is(err, driver.HandoffHistoryUnverified):
+		return string(driver.HandoffHistoryUnverified)
 	case !applied && errors.Is(err, driver.HandoffResumeUnverified) && !errors.Is(err, driver.HandoffUnconfirmed):
 		return string(driver.HandoffResumeUnverified)
 	case !applied && errors.Is(err, driver.HandoffContextOverflow) && !errors.Is(err, driver.HandoffUnconfirmed):
@@ -211,6 +214,8 @@ func validHandoffFinishError(state, detail string, applied bool) bool {
 	switch detail {
 	case "":
 		return true
+	case string(driver.HandoffHistoryUnverified):
+		return state != completed && applied
 	case string(driver.HandoffResumeUnverified), string(driver.HandoffContextOverflow), string(driver.HandoffUnconfirmed):
 		return state != completed && !applied
 	case handoffTurnFailed, string(driver.OfficialPermissionUnavailable):
@@ -241,6 +246,9 @@ func (c *Core) optionsWithDirectory(call *scheduledCall, directory *driver.TaskD
 		TaskStarted: func(summary driver.RuleSummary) (driver.RuleReceipt, error) {
 			t.mu.Lock()
 			defer t.mu.Unlock()
+			if t.lease.Load() != r {
+				return nil, context.Canceled
+			}
 			return c.commitChildStart(call, t.state.calls[ref.TaskID].selection, summary)
 		},
 		Tasks: driver.TaskHooks{
@@ -263,12 +271,12 @@ func (c *Core) optionsWithDirectory(call *scheduledCall, directory *driver.TaskD
 			Lookup: func(taskID string) (driver.Selection, bool) {
 				t.mu.Lock()
 				defer t.mu.Unlock()
-				node := t.state.nodes[taskID]
-				if node.parent != ref.TaskID || t.lease.Load() != r || t.problem != nil || !c.canExecute(call) ||
+				if t.lease.Load() != r || t.problem != nil || !c.canExecute(call) ||
+					t.state.nodes[taskID].parent != ref.TaskID ||
 					t.state.calls[ref.TaskID].selection.Permission&driver.Task == 0 {
 					return driver.Selection{}, false
 				}
-				return node.selection, true
+				return t.state.nodes[taskID].selection, true
 			},
 			Admit: func(ctx context.Context, req driver.NodeSpec) (AdmittedNode, error) {
 				return c.admitChild(ctx, ref, req)
@@ -333,6 +341,9 @@ func (c *Core) optionsWithDirectory(call *scheduledCall, directory *driver.TaskD
 	opts.CommitUsageBaseline = func(backendRef string, total providerapi.Usage) error {
 		t.mu.Lock()
 		defer t.mu.Unlock()
+		if t.lease.Load() != r {
+			return context.Canceled
+		}
 		prior := t.state.backendUsage(ref.TaskID)
 		prior.Reported = 0
 		if prior == total {
@@ -353,8 +364,11 @@ func (c *Core) optionsWithDirectory(call *scheduledCall, directory *driver.TaskD
 		opts.ChildFinal = func(answer string) {
 			t.mu.Lock()
 			defer t.mu.Unlock()
+			if t.lease.Load() != r {
+				return
+			}
 			projected := t.state.calls[ref.TaskID]
-			if t.lease.Load() != r || projected.seq != ref.Seq || projected.state != running ||
+			if projected.seq != ref.Seq || projected.state != running ||
 				len(projected.rejectedTargets) != attempt || !c.canExecute(call) {
 				return
 			}
@@ -430,6 +444,9 @@ func (c *Core) emitAttempt(call *scheduledCall, attempt int, event driver.Event)
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if t.lease.Load() != call.run {
+		return
+	}
 	s := t.state
 	current := s.calls[ref.TaskID]
 	if s.active != ref.RunID || current.seq != ref.Seq || attempt >= 0 && len(current.rejectedTargets) != attempt {
@@ -475,6 +492,9 @@ func (c *Core) ruleReceipt(call *scheduledCall, startSeq int64) driver.RuleRecei
 		t, ref := call.run.tree, call.ref
 		t.mu.Lock()
 		defer t.mu.Unlock()
+		if t.lease.Load() != call.run {
+			return context.Canceled
+		}
 		row := rulesReceiptRecord{RunID: ref.RunID, TaskID: ref.TaskID, StartSeq: startSeq, SHA256: sha256}
 		if err := t.state.checkRulesReceipt(row); err != nil {
 			return commandError(errStorage, err)

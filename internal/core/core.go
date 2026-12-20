@@ -70,6 +70,7 @@ type Core struct {
 	rootAdmissions map[string]int // pending turn admission by root worktree ID, -1 during removal
 	workspaces     []*workspace
 	trees          map[string]*turnTree
+	treeCache      *idleTreeCache
 	workers        sync.WaitGroup
 	done           chan struct{}
 	closeErr       error
@@ -82,15 +83,17 @@ type Core struct {
 	slots          int
 	slotLimit      int
 
-	configMu        sync.Mutex
-	quotaGeneration uint64
-	quotas          map[string]quotaEntry
-	quotaQueries    map[string]context.CancelFunc
-	snapshot        *providerconfig.Snapshot
-	inUse           map[*providerconfig.Snapshot]snapshotUse
-	savedCreds      providerconfig.SavedCredentials
-	configKey       [32]byte
-	runtimeRevision string
+	configMu           sync.Mutex
+	officialModels     map[string]*officialModelReport
+	inspectionRevision string
+	quotaGeneration    uint64
+	quotas             map[string]quotaEntry
+	quotaQueries       map[string]context.CancelFunc
+	snapshot           *providerconfig.Snapshot
+	inUse              map[*providerconfig.Snapshot]snapshotUse
+	savedCreds         providerconfig.SavedCredentials
+	configKey          [32]byte
+	runtimeRevision    string
 
 	worktreeTests worktreeTestHooks
 }
@@ -248,6 +251,10 @@ func assembleCore(ctx context.Context, configDir string, drivers driverRegistry,
 		return nil, err
 	}
 	c.server = server
+	if !ephemeral && c.log.Persistent() && c.log.Database().Persistent() {
+		c.treeCache = &idleTreeCache{}
+		server.SetTreePin(c.pinSubscription)
+	}
 	c.cutoff = &shutdownCutoff{core: c, done: make(chan struct{})}
 	life := proctree.WithTeardownContextSource(context.Background(), func() context.Context { return c.cutoff })
 	c.life, c.cancel = context.WithCancel(life)

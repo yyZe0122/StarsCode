@@ -210,7 +210,7 @@ func (c *Core) planSelectedChild(ctx context.Context, snapshot *providerconfig.S
 	// NodeSpec can name an already selected driver and its backing model.
 	toolModel := requested.Driver == "" && requested.Model != ""
 	if !resume && profile == nil && (toolModel || req.Effort != nil) {
-		if err := checkTaskTarget(snapshot, selected, req.Effort); err != nil {
+		if err := c.checkTaskTarget(snapshot, selected, req.Effort); err != nil {
 			return none, err
 		}
 	}
@@ -284,6 +284,9 @@ func (c *Core) planSelectedChild(ctx context.Context, snapshot *providerconfig.S
 		if !step.safeTaskTarget(snapshot) {
 			return none, driver.InvalidSelection
 		}
+	}
+	if err := c.bindOfficialEffort(snapshot, &binding, evidence.childEffort(), req.Effort != nil); err != nil {
+		return none, err
 	}
 	return childChoice{binding: binding, evidence: evidence, adapter: adapter, mode: plan.mode, candidates: candidates}, nil
 }

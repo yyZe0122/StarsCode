@@ -105,6 +105,10 @@ func TestWorkflowSupervisorGate(t *testing.T) {
 			go func() { done <- dispatch(gate) }()
 			synctest.Wait()
 			p := wantPending(t, c, root.tasks.Parent, localipc.ApprovalKind)
+			if list, err := c.ListWorkflowSessions(t.Context(), localipc.ListWorkflowSessionsParams{View: "active"}); err != nil ||
+				list.Partial || len(list.WorkflowSessions) != 1 || list.WorkflowSessions[0].Status != waiting {
+				t.Fatalf("missing gate wait: %+v %v", list, err)
+			}
 			detail, err := c.GetInteraction(p)
 			if err != nil || *detail.Interaction.Effects != 0 || !strings.Contains(detail.Interaction.Summary, `"planet"."doc"`) ||
 				strings.Contains(detail.Interaction.Summary, "PRIVATE") || len(detail.Interaction.Lineage) != 1 {
@@ -146,6 +150,10 @@ func TestWorkflowSupervisorGate(t *testing.T) {
 		root.finish <- nil
 		synctest.Wait()
 		requireStatus(t, c, localipc.RunParams(run), completed)
+		if list, err := c.ListWorkflowSessions(t.Context(), localipc.ListWorkflowSessionsParams{View: "ended"}); err != nil ||
+			list.Partial || len(list.WorkflowSessions) != 1 || list.WorkflowSessions[0].Status != completed {
+			t.Fatalf("missing workflow completion: %+v %v", list, err)
+		}
 	})
 }
 

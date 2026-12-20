@@ -31,9 +31,14 @@ func codexRootCall(t *testing.T, c *Core, run localipc.StartTurnResult) *schedul
 
 func TestCodexApprovalYieldsAndWaitsForSlotWithClocks(t *testing.T) {
 	install := newCodexInstall(t)
-	for _, mode := range []string{"resume", "deadline", "revoked", "cancel"} {
+	for _, mode := range []string{"resume", "deadline", "revoked", "cancel", "group-deadline", "group-cancel"} {
 		t.Run(mode, func(t *testing.T) {
 			behavior := "approval-hold"
+			kind := localipc.ApprovalKind
+			if strings.HasPrefix(mode, "group-") {
+				behavior, kind = "multi-question", localipc.QuestionKind
+				mode = strings.TrimPrefix(mode, "group-")
+			}
 			if mode == "revoked" {
 				behavior = "approval-revoked"
 			}
@@ -48,7 +53,7 @@ func TestCodexApprovalYieldsAndWaitsForSlotWithClocks(t *testing.T) {
 				params.TimeoutMS = new(1600)
 			}
 			a := f.start(t, c, params)
-			p := awaitCodexInteraction(t, c, a, localipc.ApprovalKind, "")
+			p := awaitCodexInteraction(t, c, a, kind, "")
 			aCall := codexRootCall(t, c, a)
 			c.mu.Lock()
 			frozen, paused := aCall.remainingDuration(time.Now()), aCall.pausedForHuman
@@ -63,6 +68,9 @@ func TestCodexApprovalYieldsAndWaitsForSlotWithClocks(t *testing.T) {
 			bCall := codexRootCall(t, c, b)
 			peer := versionedPeer(t, l, localipc.GroupCore)
 			method, payload := answerParams(p, "allow")
+			if kind == localipc.QuestionKind {
+				payload = groupAnswerParams(p, "one", "two", "  third;\n ")
+			}
 			resultWire[localipc.Empty](t, callWire(t, peer, "release-a", method, payload), "release-a")
 			if view := taskTreeView(t, c, a.TreeID); view.TreeState[0].State != queued || len(view.Pending) != 0 {
 				t.Fatalf("answer did not enter the slot queue: %+v", view)
@@ -266,13 +274,9 @@ func TestCodexCancelsInteractionAppendWhileReading(t *testing.T) {
 func answerCodexLargeQuestion(t *testing.T, c *Core, run localipc.StartTurnResult) {
 	t.Helper()
 	answer := strings.Repeat("\x01", 8<<10)
-	previous := ""
-	for range 3 {
-		p := awaitCodexInteraction(t, c, run, localipc.QuestionKind, previous)
-		if err := answerFixture(c, p, answer); err != nil {
-			t.Fatal(err)
-		}
-		previous = p.ID
+	p := awaitCodexInteraction(t, c, run, localipc.QuestionKind, "")
+	if err := c.AnswerQuestion(groupAnswerParams(p, answer, answer, answer)); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -319,7 +323,7 @@ func TestCodexResponseWriteIsReclaimedWithoutRetry(t *testing.T) {
 				slices.Contains(f.methods(t), "effect") || countMethod(f.methods(t), "turn/interrupt") > 1 {
 				t.Fatalf("unexpected write result: %+v, cause %v, trace %v", finish, cause, f.methods(t))
 			}
-			assertCodexLedger(t, f, run, 3, 3, 1)
+			assertCodexLedger(t, f, run, 1, 1, 1)
 		})
 	}
 }
@@ -366,7 +370,7 @@ func TestCodexFullReplyAfterOverlapPreservesFirstFailure(t *testing.T) {
 					t.Fatalf("first overlap did not set the shared cutoff: %v, cutoff %v, follow-up %v", cause, cutoff, completedAt)
 				}
 			}
-			assertCodexLedger(t, f, run, 3, 3, cancels)
+			assertCodexLedger(t, f, run, 1, 1, cancels)
 		})
 	}
 }
@@ -392,7 +396,7 @@ func TestCodexUnsupportedRequestWaitsForActiveReplyWrite(t *testing.T) {
 		countMethod(f.methods(t), "server-reply-prefix") != 1 {
 		t.Fatalf("fixture did not receive one question reply followed by its correlated RPC error: %v", f.methods(t))
 	}
-	assertCodexLedger(t, f, run, 3, 3, 1)
+	assertCodexLedger(t, f, run, 1, 1, 1)
 	outputs := codexOutputs(t, readCodexTree(t, f.log, run.TreeID))[run.RunID]
 	var sawToolEnd, sawUsage bool
 	for _, out := range outputs {

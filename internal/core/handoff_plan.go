@@ -142,9 +142,10 @@ func (s *treeState) checkHandoffAccess(target driver.Selection, request string) 
 
 func (s *treeState) replacementReason(old rootBinding, point driver.ResumePoint) string {
 	previous := driver.Selection(old.Selection)
+	if reason := s.reuseBlock(previous); reason != "" {
+		return string(reason)
+	}
 	switch {
-	case s.sharedWithdrawn(previous):
-		return string(errContextWithdrawn)
 	case publishedV2DriverRules[previous.Driver].validProgress == nil:
 		return "resume_unsupported"
 	case point == (driver.ResumePoint{}):
@@ -152,6 +153,13 @@ func (s *treeState) replacementReason(old rootBinding, point driver.ResumePoint)
 	default:
 		return ""
 	}
+}
+
+// Resume the destination's private thread under the current root role.
+// Keep the historical selection intact for confirmation and replay.
+func (s *treeState) handoffCandidate(previous driver.Selection, prior sessionBinding) rootCandidate {
+	previous.Role = s.selection.Role
+	return rootCandidate{selection: previous, prior: prior, limit: s.rootPermissionLimit(), limits: s.limits}
 }
 
 func (c *Core) sharedHandoffChoice(t *turnTree, snapshot *providerconfig.Snapshot, params localipc.StartTurnParams, target driver.Selection, request *localipc.HandoffContext, h *handoffRecord) (rootChoice, error) {
@@ -175,9 +183,7 @@ func (c *Core) sharedHandoffChoice(t *turnTree, snapshot *providerconfig.Snapsho
 	}
 	// Always validate the old connection and its effective tool ceiling before
 	// offering a replacement. An unavailable permission cannot authorize Open.
-	choice, err := c.admitRoot(snapshot, params, s.workspace, rootCandidate{
-		selection: previous, prior: bound.binding, limit: s.rootPermissionLimit(), limits: s.limits,
-	}, false)
+	choice, err := c.admitRoot(snapshot, params, s.workspace, s.handoffCandidate(previous, bound.binding), false)
 	if err != nil {
 		return rootChoice{}, err
 	}

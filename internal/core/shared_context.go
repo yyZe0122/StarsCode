@@ -165,7 +165,11 @@ func (s *treeState) sharedState(src sharedSource, part int64, target driver.Sele
 func (c *Core) sharedReadTarget(s *treeState, p localipc.ReadSharedContextParams) (driver.Selection, error) {
 	t := p.Target
 	if t == nil {
-		return driver.Selection{Permission: s.selection.Permission}, nil
+		// Exclusions follow the current model. Only an explicit resume
+		// can use a thread's receipts to mark material as known.
+		target := s.selection
+		target.BackendRef = ""
+		return target, nil
 	}
 	params := localipc.StartTurnParams{Workspace: s.workspace, Driver: &t.Driver, Model: &t.Model, Mode: &t.Mode,
 		SystemPrompt: p.SystemPrompt, SubagentModel: p.SubagentModel, SkipHistoryMedia: p.SkipHistoryMedia,
@@ -190,14 +194,12 @@ func (c *Core) sharedReadTarget(s *treeState, p localipc.ReadSharedContextParams
 		if err := c.verifyConnection(snapshot, prev, bound.binding); err != nil {
 			return driver.Selection{}, err
 		}
-		if t.Action == "resume" && s.sharedWithdrawn(prev) {
+		if t.Action == "resume" && s.reuseBlock(prev) != "" {
 			return driver.Selection{}, errInvalidShared
 		}
 		// As in sharedHandoffChoice, replacing a thread still requires
 		// admission against its original binding and registered tools.
-		choice, err = c.admitRoot(snapshot, params, s.workspace, rootCandidate{
-			selection: prev, prior: bound.binding, limit: s.rootPermissionLimit(), limits: s.limits,
-		}, false)
+		choice, err = c.admitRoot(snapshot, params, s.workspace, s.handoffCandidate(prev, bound.binding), false)
 		if err != nil {
 			return driver.Selection{}, err
 		}

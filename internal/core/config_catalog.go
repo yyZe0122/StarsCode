@@ -81,7 +81,7 @@ func (c *Core) ConfigCatalog(p localipc.ConfigCatalogParams) (result localipc.Co
 				Name: inst.Models[key], Capabilities: c.catalogCapabilities(data, inst, key)}
 			if key != "" {
 				item.Model = inst.ID + "/" + key
-				for _, level := range inst.Efforts[key] {
+				for _, level := range c.declaredEfforts(revision, inst, key) {
 					step := localipc.CandidateStep{Driver: inst.Driver, Model: item.Model, Effort: level}
 					if level != "" && step.ValidTurnTarget() {
 						item.Efforts = append(item.Efforts, level)

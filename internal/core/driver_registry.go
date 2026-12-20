@@ -57,6 +57,7 @@ type driverBinding struct {
 	selection                     driver.Selection
 	modelID                       string
 	effort                        string
+	effortPermit                  *agentenv.EffortPermit
 	permissionMode                string
 	modeDigest                    string
 	ordinaryRootOnly              bool
@@ -70,17 +71,19 @@ type driverBinding struct {
 // The factory consumes only admitted values and already committed evidence.
 // Vendor launch parameters never cross the Driver.Open/Resume interface.
 type driverOpen struct {
-	workspace *workspace
-	spec      driver.TurnSpec
-	evidence  sessionBinding
-	saved     *rootBackend
-	point     *driver.ResumePoint
+	effortPermit *agentenv.EffortPermit
+	workspace    *workspace
+	spec         driver.TurnSpec
+	evidence     sessionBinding
+	saved        *rootBackend
+	point        *driver.ResumePoint
 }
 
 func (a driverAdapter) bind(b driverBinding, in driverOpen) (driver.Driver, error) {
 	if in.point != nil && (in.saved == nil || !a.caps.ProgressProof) {
 		return nil, driver.HandoffResumeUnverified
 	}
+	in.effortPermit = b.effortPermit
 	return b.bind(in)
 }
 
@@ -324,7 +327,7 @@ func prepareCodex(c *Core, snapshot *providerconfig.Snapshot, selected driver.Se
 		return driverBinding{}, err
 	}
 	binding.bind = func(in driverOpen) (driver.Driver, error) {
-		b := codex.Binding{ModelID: binding.modelID}
+		b := codex.Binding{ModelID: binding.modelID, EffortPermit: in.effortPermit}
 		if prior := in.saved; prior != nil {
 			b.PriorUsage = prior.usage
 			b.RegistrationLanguage, b.PriorToolsSHA256 = prior.registrationLanguage, prior.toolsSHA256
@@ -346,7 +349,7 @@ func prepareClaude(c *Core, snapshot *providerconfig.Snapshot, selected driver.S
 		return driverBinding{}, err
 	}
 	binding.bind = func(in driverOpen) (driver.Driver, error) {
-		b := claude.Binding{ModelID: binding.modelID, Scope: string(binding.scope)}
+		b := claude.Binding{ModelID: binding.modelID, Scope: string(binding.scope), EffortPermit: in.effortPermit}
 		if in.saved != nil {
 			b.PriorCost = in.saved.usage.Cost
 		}

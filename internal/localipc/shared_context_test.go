@@ -49,6 +49,31 @@ func (h *sharedTestHost) GetTurnHandoff(RunParams) (TurnHandoffResult, error) {
 		State: HandoffUnconfirmed, Reason: "handoff_context_overflow", Import: &HandoffImport{Mode: "model", Model: v.Plan.Import.Model}}}, nil
 }
 
+func TestSharedContextDeliveredHistoryReason(t *testing.T) {
+	const reason = "handoff_history_unverified"
+	v := sharedTestPreview()
+	v.Plan.Reason = reason
+	v.Source.Selection = v.Target
+	v.Source.Selection.BackendRef = "old"
+	check := func(value any, valid bool) {
+		t.Helper()
+		if _, err := EncodeFrame(Result{RequestID: "check", Value: value}); (err == nil) != valid {
+			t.Fatalf("valid=%t: %v", valid, err)
+		}
+	}
+	check(v, true)
+	v.Target.BackendRef = "old"
+	check(v, false)
+	v.Source.Selection.Driver = "native"
+	r := TurnHandoffRecord{HandoffMetadata: v.HandoffMetadata, State: HandoffApplied,
+		Effective: HandoffBinding{Seq: 7, Selection: v.Target}, Reason: reason}
+	check(TurnHandoffResult{&r}, true)
+	r.Target.Driver, r.Effective.Selection.Driver = "native", "native"
+	check(TurnHandoffResult{&r}, false)
+	r.Target.Driver, r.State, r.Effective = "codex", HandoffUnconfirmed, r.Source
+	check(TurnHandoffResult{&r}, false)
+}
+
 func TestSharedContextNegotiationAndReceipt(t *testing.T) {
 	h := &sharedTestHost{}
 	s := testServer(t, h, sharedTestCaps...)

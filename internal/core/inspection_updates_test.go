@@ -269,8 +269,8 @@ func TestOfficialCLICheckSavedVersions(t *testing.T) {
 		update                       *bool
 		diagnostic                   diagnostics.Result
 	}{
-		{"default", claude.PinnedVersion, "verified", 0, "not_checked", "", nil, diagnostics.OK},
-		{"limited", claude.PinnedVersion, "verified", 429, "unknown", "rate_limited", nil, "rate_limited"},
+		{"default", claude.PinnedVersion, "unknown", 0, "not_checked", "", nil, diagnostics.OK},
+		{"limited", claude.PinnedVersion, "unknown", 429, "unknown", "rate_limited", nil, "rate_limited"},
 		{"older", "1.0.0", "unverified", 200, "available", "", new(true), diagnostics.Failed},
 		{"newer", "99.0.0", "unverified", 200, "available", "", new(false), diagnostics.Failed},
 		{"unknown", "private-marker", "unknown", 200, "available", "", nil, diagnostics.Failed},
@@ -293,7 +293,7 @@ func TestOfficialCLICheckSavedVersions(t *testing.T) {
 			if tc.compatibility == "unverified" && (r.Failure == nil || r.Failure.Code != "version_mismatch" || r.Failure.Source != "agentenv") {
 				t.Fatalf("missing version failure: %+v", r.Failure)
 			}
-			if tc.compatibility == "unknown" {
+			if tc.name == "unknown" {
 				local.State, local.Version = "unknown", ""
 			}
 			if r.ProviderID != "codex" || r.SavedRevision != saved || r.Product != "claude" ||

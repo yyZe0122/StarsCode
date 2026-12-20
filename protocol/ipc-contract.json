@@ -44,7 +44,7 @@
     {"name": "snapshot", "type": "Snapshot"},
     {"name": "workflow_delta", "type": "WorkflowDeltaFrame"}
   ],
-  "errors": ["approval_unavailable", "auth_required", "binding_mismatch", "cancelled", "checkpoint_unavailable", "command_failed", "config_conflict", "config_error", "config_exists", "config_in_use", "config_invalid", "config_io_error", "config_unsafe", "context_withdrawn", "core_closing", "credential_in_use", "credential_invalid", "credential_unavailable", "cursor_ahead", "cursor_expired", "deadline_exceeded", "delete_incomplete", "diagnostics_connection_required", "diagnostics_unavailable", "diff_stale", "engine_error", "executable_missing", "executable_unknown", "executable_unsafe", "export_conflict", "forbidden", "git_failed", "git_unavailable", "handoff_context_overflow", "handoff_delivery_unconfirmed", "handoff_resume_unverified", "handoff_unsupported", "head_conflict", "idempotency_full", "inspection_busy", "instance_changed", "interaction_not_pending", "invalid_answer", "invalid_cursor", "invalid_decision", "invalid_handoff", "invalid_input", "invalid_media", "invalid_offset", "invalid_path", "invalid_result", "invalid_selection", "invalid_shared_context", "invalid_timeout", "invalid_title", "invalid_workspace", "media_not_found", "media_quota_exceeded", "modality_unsupported", "model_route_failed", "model_unavailable", "not_archived", "not_found", "not_git_root", "official_permission_unavailable", "permission_denied", "permission_escalation", "permission_unsupported", "profile_candidates_exhausted", "profile_conflict", "profile_invalid", "profile_io_error", "profile_unsafe", "protocol_error", "rate_limited", "receipt_too_large", "redirect_blocked", "remote_unavailable", "request_id_conflict", "response_invalid", "response_too_large", "resume_unsupported", "rewind_conflict", "rules_error", "run_busy", "run_unresolved", "runtime_directory_error", "session_archived", "session_binding_missing", "session_connection_changed", "slow_consumer", "steer_full", "steer_not_withdrawable", "steer_stale", "step_limit_unsupported", "storage_error", "strict_plan_unsupported", "subscription_closed", "task_budget_exceeded", "task_parent_mismatch", "tree_depth_limit", "tree_node_limit", "tree_not_found", "unknown_driver", "unknown_model", "unknown_provider", "unknown_role", "unknown_session", "unsafe_repository", "unsupported", "unsupported_command", "unsupported_driver", "unsupported_profile", "unsupported_session", "version_mismatch", "workflow_conflict", "workflow_decision_conflict", "workflow_invalid", "workflow_io_error", "workflow_unsafe", "workspace_mismatch", "worktree_base_changed", "worktree_binding_mismatch", "worktree_busy", "worktree_changed", "worktree_checkout_failed", "worktree_cleaned", "worktree_dirty", "worktree_invalid_base", "worktree_invalid_repository", "worktree_invalid_root", "worktree_nested_forbidden", "worktree_no_branches", "worktree_requires_persistent_host", "worktree_unavailable", "worktree_unresolved"],
+  "errors": ["approval_unavailable", "auth_required", "binding_mismatch", "cancelled", "checkpoint_unavailable", "command_failed", "config_conflict", "config_error", "config_exists", "config_in_use", "config_invalid", "config_io_error", "config_unsafe", "context_withdrawn", "core_closing", "credential_in_use", "credential_invalid", "credential_unavailable", "cursor_ahead", "cursor_expired", "deadline_exceeded", "delete_incomplete", "diagnostics_connection_required", "diagnostics_unavailable", "diff_stale", "engine_error", "executable_missing", "executable_unknown", "executable_unsafe", "export_conflict", "forbidden", "git_failed", "git_unavailable", "handoff_context_overflow", "handoff_delivery_unconfirmed", "handoff_history_unverified", "handoff_resume_unverified", "handoff_unsupported", "head_conflict", "idempotency_full", "inspection_busy", "instance_changed", "interaction_not_pending", "invalid_answer", "invalid_cursor", "invalid_decision", "invalid_handoff", "invalid_input", "invalid_media", "invalid_offset", "invalid_path", "invalid_result", "invalid_selection", "invalid_shared_context", "invalid_timeout", "invalid_title", "invalid_workspace", "media_not_found", "media_quota_exceeded", "modality_unsupported", "model_route_failed", "model_unavailable", "not_archived", "not_found", "not_git_root", "official_permission_unavailable", "permission_denied", "permission_escalation", "permission_unsupported", "profile_candidates_exhausted", "profile_conflict", "profile_invalid", "profile_io_error", "profile_unsafe", "protocol_error", "rate_limited", "receipt_too_large", "redirect_blocked", "remote_unavailable", "request_id_conflict", "response_invalid", "response_too_large", "resume_unsupported", "rewind_conflict", "rules_error", "run_busy", "run_unresolved", "runtime_directory_error", "session_archived", "session_binding_missing", "session_connection_changed", "slow_consumer", "steer_full", "steer_not_withdrawable", "steer_stale", "step_limit_unsupported", "storage_error", "strict_plan_unsupported", "subscription_closed", "task_budget_exceeded", "task_parent_mismatch", "tree_depth_limit", "tree_node_limit", "tree_not_found", "unknown_driver", "unknown_model", "unknown_provider", "unknown_role", "unknown_session", "unsafe_repository", "unsupported", "unsupported_command", "unsupported_driver", "unsupported_profile", "unsupported_session", "version_mismatch", "workflow_conflict", "workflow_decision_conflict", "workflow_invalid", "workflow_io_error", "workflow_unsafe", "workspace_mismatch", "worktree_base_changed", "worktree_binding_mismatch", "worktree_busy", "worktree_changed", "worktree_checkout_failed", "worktree_cleaned", "worktree_dirty", "worktree_invalid_base", "worktree_invalid_repository", "worktree_invalid_root", "worktree_nested_forbidden", "worktree_no_branches", "worktree_requires_persistent_host", "worktree_unavailable", "worktree_unresolved"],
   "methods": [
     {
       "name": "acp_inspect",
@@ -232,7 +232,7 @@
       "conditions": {},
       "connection": "main",
       "ephemeral": true,
-      "errors": ["cancelled", "command_failed", "core_closing", "instance_changed", "interaction_not_pending", "invalid_answer", "invalid_decision", "invalid_result", "invalid_workspace", "not_found", "protocol_error", "receipt_too_large", "storage_error", "unsupported_command"],
+      "errors": ["cancelled", "command_failed", "core_closing", "instance_changed", "interaction_not_pending", "invalid_answer", "invalid_decision", "invalid_result", "invalid_workspace", "not_found", "protocol_error", "receipt_too_large", "run_unresolved", "storage_error", "unsupported_command"],
       "rust": "GetInteraction",
       "rustRequest": "InteractionParams",
       "tsReply": "InteractionDetail"
@@ -347,6 +347,20 @@
       "errors": ["cancelled", "command_failed", "core_closing", "idempotency_full", "instance_changed", "invalid_result", "invalid_workspace", "not_found", "profile_conflict", "protocol_error", "receipt_too_large", "request_id_conflict", "run_unresolved", "storage_error", "unsupported_command", "workflow_conflict", "workflow_decision_conflict", "workflow_invalid", "workflow_io_error", "workflow_unsafe"],
       "rust": "ListWorkflowRuns",
       "rustRequest": "ListWorkflowRunsParams"
+    },
+    {
+      "name": "list_workflow_sessions",
+      "go": "ListWorkflowSessions",
+      "request": "ListWorkflowSessionsParams",
+      "reply": "WorkflowSessionsPage",
+      "access": "read",
+      "group": "workflows",
+      "conditions": {"view": "core"},
+      "connection": "main",
+      "ephemeral": true,
+      "errors": ["cancelled", "command_failed", "core_closing", "instance_changed", "invalid_result", "protocol_error", "receipt_too_large", "storage_error", "unsupported_command"],
+      "rust": "ListWorkflowSessions",
+      "rustRequest": "ListWorkflowSessionsParams"
     },
     {
       "name": "list_workspaces",
@@ -1106,7 +1120,7 @@
       },
       "connection": "main",
       "ephemeral": true,
-      "errors": ["approval_unavailable", "auth_required", "binding_mismatch", "cancelled", "command_failed", "config_error", "config_invalid", "config_io_error", "config_unsafe", "context_withdrawn", "core_closing", "credential_unavailable", "deadline_exceeded", "engine_error", "handoff_context_overflow", "handoff_delivery_unconfirmed", "handoff_resume_unverified", "handoff_unsupported", "head_conflict", "idempotency_full", "instance_changed", "invalid_handoff", "invalid_input", "invalid_media", "invalid_result", "invalid_selection", "invalid_shared_context", "invalid_timeout", "invalid_workspace", "media_not_found", "modality_unsupported", "model_route_failed", "model_unavailable", "not_found", "official_permission_unavailable", "permission_escalation", "permission_unsupported", "profile_candidates_exhausted", "profile_conflict", "profile_invalid", "profile_io_error", "profile_unsafe", "protocol_error", "receipt_too_large", "request_id_conflict", "resume_unsupported", "rules_error", "run_busy", "run_unresolved", "runtime_directory_error", "session_archived", "session_binding_missing", "session_connection_changed", "step_limit_unsupported", "storage_error", "strict_plan_unsupported", "task_budget_exceeded", "task_parent_mismatch", "tree_depth_limit", "tree_node_limit", "unknown_driver", "unknown_model", "unknown_provider", "unknown_role", "unknown_session", "unsupported_command", "unsupported_session", "workspace_mismatch", "worktree_binding_mismatch", "worktree_checkout_failed", "worktree_cleaned", "worktree_invalid_base", "worktree_invalid_repository", "worktree_invalid_root", "worktree_nested_forbidden", "worktree_requires_persistent_host", "worktree_unavailable", "worktree_unresolved"],
+      "errors": ["approval_unavailable", "auth_required", "binding_mismatch", "cancelled", "command_failed", "config_error", "config_invalid", "config_io_error", "config_unsafe", "context_withdrawn", "core_closing", "credential_unavailable", "deadline_exceeded", "engine_error", "handoff_context_overflow", "handoff_delivery_unconfirmed", "handoff_history_unverified", "handoff_resume_unverified", "handoff_unsupported", "head_conflict", "idempotency_full", "instance_changed", "invalid_handoff", "invalid_input", "invalid_media", "invalid_result", "invalid_selection", "invalid_shared_context", "invalid_timeout", "invalid_workspace", "media_not_found", "modality_unsupported", "model_route_failed", "model_unavailable", "not_found", "official_permission_unavailable", "permission_escalation", "permission_unsupported", "profile_candidates_exhausted", "profile_conflict", "profile_invalid", "profile_io_error", "profile_unsafe", "protocol_error", "receipt_too_large", "request_id_conflict", "resume_unsupported", "rules_error", "run_busy", "run_unresolved", "runtime_directory_error", "session_archived", "session_binding_missing", "session_connection_changed", "step_limit_unsupported", "storage_error", "strict_plan_unsupported", "task_budget_exceeded", "task_parent_mismatch", "tree_depth_limit", "tree_node_limit", "unknown_driver", "unknown_model", "unknown_provider", "unknown_role", "unknown_session", "unsupported_command", "unsupported_session", "workspace_mismatch", "worktree_binding_mismatch", "worktree_checkout_failed", "worktree_cleaned", "worktree_invalid_base", "worktree_invalid_repository", "worktree_invalid_root", "worktree_nested_forbidden", "worktree_requires_persistent_host", "worktree_unavailable", "worktree_unresolved"],
       "rust": "StartTurn",
       "rustRequest": "StartTurnParams"
     },
@@ -1820,6 +1834,7 @@
       "profile_candidates_exhausted",
       "invalid_shared_context",
       "context_withdrawn",
+      "handoff_history_unverified",
       "handoff_resume_unverified",
       "invalid_handoff",
       "handoff_unsupported",
@@ -2410,6 +2425,42 @@
       "view": {
         "wire": true
       }
+    },
+    {
+      "name": "ListWorkflowSessionsParams",
+      "fields": [
+        {"name": "View", "type": "string", "json": "view", "ts": "\"active\" | \"ended\" | \"archived\""},
+        {"name": "AfterID", "type": "string", "json": "after_id,omitempty", "ts": "CoreId"},
+        {"name": "Limit", "type": "int", "json": "limit,omitempty", "ts": "number"}
+      ],
+      "view": {"wire": true}
+    },
+    {
+      "name": "WorkflowSessionSummary",
+      "fields": [
+        {"type": "WorkspaceProject"},
+        {"name": "Workspace", "type": "string", "json": "workspace", "ts": "string"},
+        {"name": "WorkspaceKey", "type": "string", "json": "workspace_key", "ts": "WorkspaceKey"},
+        {"name": "TreeID", "type": "string", "json": "tree_id", "ts": "CoreId"},
+        {"name": "HeadSeq", "type": "int64", "json": "head_seq,string", "ts": "Sequence"},
+        {"name": "UpdatedAt", "type": "string", "json": "updated_at", "ts": "string"},
+        {"name": "Title", "type": "string", "json": "title", "ts": "string"},
+        {"name": "WorkflowName", "type": "string", "json": "workflow_name", "ts": "string"},
+        {"name": "WorkflowRef", "type": "*workflow.Ref", "json": "workflow_ref,omitempty", "ts": "WorkflowRef"},
+        {"name": "Status", "type": "string", "json": "status", "ts": "\"running\" | \"waiting\" | \"lost_run\" | \"unknown\" | \"needs_decision\" | \"between_turns\" | \"completed\" | \"terminated\""},
+        {"name": "PinnedAt", "type": "string", "json": "pinned_at,omitempty", "ts": "string"},
+        {"name": "ArchivedAt", "type": "string", "json": "archived_at,omitempty", "ts": "string"}
+      ],
+      "view": {"wire": true, "extends": ["WorkspaceProject"]}
+    },
+    {
+      "name": "WorkflowSessionsPage",
+      "fields": [
+        {"name": "WorkflowSessions", "type": "[]WorkflowSessionSummary", "json": "workflow_sessions", "ts": "WorkflowSessionSummary[]"},
+        {"name": "Partial", "type": "bool", "json": "partial", "ts": "boolean"},
+        {"name": "NextAfterID", "type": "string", "json": "next_after_id,omitempty", "ts": "CoreId"}
+      ],
+      "view": {"wire": true}
     },
     {
       "name": "PrepareHandoffParams",
@@ -3147,10 +3198,11 @@
       "fields": [
         {"name": "State", "type": "string", "json": "state"},
         {"name": "Version", "type": "string", "json": "version,omitempty"},
-        {"name": "SHA256", "type": "string", "json": "sha256"}
+        {"name": "SHA256", "type": "string", "json": "sha256"},
+        {"name": "Verification", "type": "string", "json": "verification,omitempty"}
       ],
       "view": {
-        "type": "| { state: \"detected\"; version: string; sha256: \"match\" | \"not_applicable\" }\n  | { state: \"missing\" | \"unsafe\" | \"unknown\" | \"unsupported\"; version?: never;\n      sha256: \"mismatch\" | \"unsupported_platform\" | \"unknown\" | \"not_applicable\" }"
+        "type": "| { state: \"detected\"; version: string; sha256: \"match\"; verification: \"known_sha256\" | \"windows_signature\" }\n  | { state: \"detected\"; version: string; sha256: \"not_applicable\"; verification?: never }\n  | { state: \"unknown\"; version?: never; sha256: \"unknown\"; verification?: \"read_failed\" }\n  | { state: \"unknown\"; version?: never; sha256: \"mismatch\" | \"not_applicable\"; verification?: never }\n  | { state: \"missing\" | \"unsafe\"; version?: never; sha256: \"unknown\" | \"not_applicable\"; verification?: never }\n  | { state: \"unsupported\"; version?: never; sha256: \"unsupported_platform\" | \"not_applicable\"; verification?: never }"
       }
     },
     {
@@ -3196,10 +3248,29 @@
         {"name": "Media", "type": "[]providerapi.MediaRef", "json": "media,omitempty"},
         {"name": "Question", "type": "string", "json": "question,omitempty"},
         {"name": "Options", "type": "[]string", "json": "options,omitempty"},
-        {"name": "Multiple", "type": "*bool", "json": "multiple,omitempty"}
+        {"name": "Descriptions", "type": "[]string", "json": "descriptions,omitempty"},
+        {"name": "ChoiceOnly", "type": "bool", "json": "choice_only,omitempty"},
+        {"name": "AnswerSeparator", "type": "string", "json": "answer_separator,omitempty"},
+        {"name": "Multiple", "type": "*bool", "json": "multiple,omitempty"},
+        {"name": "Questions", "type": "[]InteractionQuestion", "json": "questions,omitempty"}
       ],
       "view": {
-        "type": "RunParams & {\n  task_id: CoreId;\n  id: string;\n  lineage: LineageEntry[];\n} & (\n  | { kind: \"approval\"; effects: number; summary: string; media?: MediaRef[] }\n  | { kind: \"question\"; question: string; options?: string[]; multiple: boolean }\n)"
+        "type": "RunParams & {\n  task_id: CoreId;\n  id: string;\n  lineage: LineageEntry[];\n} & (\n  | { kind: \"approval\"; effects: number; summary: string; media?: MediaRef[] }\n  | { kind: \"question\"; question: string; options?: string[]; descriptions?: string[]; multiple: boolean; choice_only?: true; answer_separator?: \", \" }\n  | { kind: \"question\"; questions: InteractionQuestion[] }\n)"
+      }
+    },
+    {
+      "name": "InteractionQuestion",
+      "fields": [
+        {"name": "Key", "type": "string", "json": "key", "ts": "string"},
+        {"name": "Question", "type": "string", "json": "question", "ts": "string"},
+        {"name": "Options", "type": "[]string", "json": "options,omitempty", "ts": "string[]"},
+        {"name": "Descriptions", "type": "[]string", "json": "descriptions,omitempty", "ts": "string[]"},
+        {"name": "Multiple", "type": "bool", "json": "multiple", "ts": "boolean"},
+        {"name": "ChoiceOnly", "type": "bool", "json": "choice_only,omitempty", "ts": "true"},
+        {"name": "AnswerSeparator", "type": "string", "json": "answer_separator,omitempty", "ts": "\", \""}
+      ],
+      "view": {
+        "wire": true
       }
     },
     {
@@ -4086,7 +4157,7 @@
     },
     {
       "name": "Result",
-      "doc": "For encoding, Result.Value accepts Empty, StatusResult, StartTurnResult, SubscribeResult, TurnRulesResult, InteractionResult, PrepareHandoffResult, TurnHandoffResult, SteerTurnResult, TurnSteersResult, LatestRootResult, RootViewResult, ListRootsResult, ListWorkspacesResult, ListSessionsResult, UsagePage, WorkflowRunsPage, WorkspaceDiffResult, WorkspaceGitSummaryResult, RootHistoryResult, RootTurnsResult, RootTurnItemsResult, TaskHistoryResult, HistoryInputReadResult, ConfigCatalogResult, ConfigGetResult, ConfigWriteResult, ProfilesListResult, ProfileGetResult, ProfileWriteResult, ProfilePreflightResult, WorkflowsListResult, WorkflowGetResult, WorkflowWriteResult, WorkflowPreflightResult, WorkflowViewResult, WorkflowSubscribeResult, MediaUploadResult, MediaUploadBeginResult, MediaUploadChunkResult, MediaUploadCommitResult, MediaStatResult, MediaReadResult, MediaExportResult, ProviderProbeResult, ProviderModelsDiscoverResult, PresetModelsDiscoverResult, ModelMetadataRefreshResult, OfficialCLICheckResult, OfficialSetupCheckResult, OfficialModelsDiscoverResult, ACPInspectResult, OfficialAccountReadResult, OfficialCLIUpdatePreviewResult, OfficialCLIUpdateApplyResult, LogsQueryResult, LogsSubscribeResult or non-nil pointers to these types.",
+      "doc": "For encoding, Result.Value accepts Empty, StatusResult, StartTurnResult, SubscribeResult, TurnRulesResult, InteractionResult, PrepareHandoffResult, TurnHandoffResult, SteerTurnResult, TurnSteersResult, LatestRootResult, RootViewResult, ListRootsResult, ListWorkspacesResult, ListSessionsResult, UsagePage, WorkflowRunsPage, WorkflowSessionsPage, WorkspaceDiffResult, WorkspaceGitSummaryResult, RootHistoryResult, RootTurnsResult, RootTurnItemsResult, TaskHistoryResult, HistoryInputReadResult, ConfigCatalogResult, ConfigGetResult, ConfigWriteResult, ProfilesListResult, ProfileGetResult, ProfileWriteResult, ProfilePreflightResult, WorkflowsListResult, WorkflowGetResult, WorkflowWriteResult, WorkflowPreflightResult, WorkflowViewResult, WorkflowSubscribeResult, MediaUploadResult, MediaUploadBeginResult, MediaUploadChunkResult, MediaUploadCommitResult, MediaStatResult, MediaReadResult, MediaExportResult, ProviderProbeResult, ProviderModelsDiscoverResult, PresetModelsDiscoverResult, ModelMetadataRefreshResult, OfficialCLICheckResult, OfficialSetupCheckResult, OfficialModelsDiscoverResult, ACPInspectResult, OfficialAccountReadResult, OfficialCLIUpdatePreviewResult, OfficialCLIUpdateApplyResult, LogsQueryResult, LogsSubscribeResult or non-nil pointers to these types.",
       "fields": [
         {"name": "RequestID", "type": "string", "json": "request_id"},
         {"name": "Value", "type": "any", "json": "value"}
@@ -4208,9 +4279,20 @@
     {
       "name": "QuestionParams",
       "fields": [
-        {"name": "TreeID", "type": "string", "json": "tree_id", "ts": "CoreId"},
-        {"name": "TaskID", "type": "string", "json": "task_id", "ts": "CoreId"},
-        {"name": "QuestionID", "type": "string", "json": "question_id", "ts": "string"},
+        {"name": "TreeID", "type": "string", "json": "tree_id"},
+        {"name": "TaskID", "type": "string", "json": "task_id"},
+        {"name": "QuestionID", "type": "string", "json": "question_id"},
+        {"name": "Answer", "type": "string", "json": "answer,omitempty"},
+        {"name": "Answers", "type": "[]QuestionAnswer", "json": "answers,omitempty"}
+      ],
+      "view": {
+        "type": "{ tree_id: CoreId; task_id: CoreId; question_id: string } & (\n  | { answer: string; answers?: never }\n  | { answers: QuestionAnswer[]; answer?: never }\n)"
+      }
+    },
+    {
+      "name": "QuestionAnswer",
+      "fields": [
+        {"name": "Key", "type": "string", "json": "key", "ts": "string"},
         {"name": "Answer", "type": "string", "json": "answer", "ts": "string"}
       ],
       "view": {
@@ -6245,13 +6327,13 @@
     {
       "name": "ReplaceReason",
       "view": {
-        "type": "\"context_withdrawn\" | \"resume_unsupported\" | \"resume_point_missing\" | \"handoff_resume_unverified\""
+        "type": "\"context_withdrawn\" | \"resume_unsupported\" | \"resume_point_missing\" | \"handoff_history_unverified\" | \"handoff_resume_unverified\""
       }
     },
     {
       "name": "DeliveryReason",
       "view": {
-        "type": "\"handoff_resume_unverified\" | \"handoff_context_overflow\" | \"handoff_delivery_unconfirmed\""
+        "type": "\"handoff_history_unverified\" | \"handoff_resume_unverified\" | \"handoff_context_overflow\" | \"handoff_delivery_unconfirmed\""
       }
     },
     {

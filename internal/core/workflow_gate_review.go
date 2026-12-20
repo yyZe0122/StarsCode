@@ -205,7 +205,7 @@ func (c *Core) answerWorkflowGate(command context.Context, p WorkflowGateAnswerP
 			}
 			return err
 		}
-		wait.answer, wait.detail = string(p.Decision), localipc.InteractionDetail{}
+		wait.answers, wait.detail = []string{string(p.Decision)}, localipc.InteractionDetail{}
 		c.mu.Lock()
 		defer c.mu.Unlock()
 		if c.interactionAllowedLocked(call, time.Now()) {

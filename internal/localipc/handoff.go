@@ -78,6 +78,9 @@ func decodePrepareHandoff(o object) (PrepareHandoffParams, error) {
 	if p.Effort != nil && !pairedSurrogates(o["effort"]) {
 		return p, errFrameUTF8
 	}
+	if !validTurnEffort(&p.Driver, p.Effort) {
+		return p, CommandError(driver.InvalidSelection)
+	}
 	if body != nil {
 		p.Body = new(string(*body))
 	}
@@ -181,7 +184,8 @@ func decodePreparedHandoff(o object) (PrepareHandoffResult, error) {
 		return p, err
 	}
 	if plan := p.Plan; plan != nil && (p.BaseSeq < 1 || p.Source.Seq < 1 || p.Source.Seq > p.BaseSeq ||
-		!driver.ValidProfileRevision(p.ConfirmationSHA256) || !validSharedRefs(p.BaseSeq, plan.selected(), plan.Skipped)) {
+		!driver.ValidProfileRevision(p.ConfirmationSHA256) || !validSharedRefs(p.BaseSeq, plan.selected(), plan.Skipped) ||
+		plan.Reason == string(driver.HandoffHistoryUnverified) && (p.Target.Driver != "codex" || p.Target.BackendRef != "")) {
 		return PrepareHandoffResult{}, errSharedContext
 	}
 	body, err := driver.NewHandoff(p.Body)
@@ -205,7 +209,12 @@ func (r *TurnHandoffRecord) UnmarshalJSON(raw []byte) error {
 	if err := checkHandoffMetadata(r.HandoffMetadata); err != nil {
 		return err
 	}
-	if o["reason"] != nil && (r.State != HandoffUnconfirmed || r.Reason != "handoff_resume_unverified" &&
+	if r.Reason == string(driver.HandoffHistoryUnverified) {
+		if r.State != HandoffApplied || r.Import != nil || r.Target.Driver != "codex" ||
+			r.Source.Selection.Driver == r.Target.Driver && r.Source.Selection.Model == r.Target.Model {
+			return errSharedContext
+		}
+	} else if o["reason"] != nil && (r.State != HandoffUnconfirmed || r.Reason != "handoff_resume_unverified" &&
 		r.Reason != string(driver.HandoffContextOverflow) && r.Reason != string(driver.HandoffUnconfirmed)) {
 		return errSharedContext
 	}

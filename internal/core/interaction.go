@@ -11,13 +11,14 @@ import (
 
 	"github.com/yyZe0122/starscode/v2/internal/diagnostics"
 	"github.com/yyZe0122/starscode/v2/internal/driver"
+	"github.com/yyZe0122/starscode/v2/internal/driver/claude"
+	"github.com/yyZe0122/starscode/v2/internal/driver/codex"
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
 )
 
 const (
 	interactionTextLimit     = 4 << 10
 	interactionOptionLimit   = 512
-	interactionAnswerLimit   = 8 << 10
 	errInteractionNotPending = localipc.CommandError("interaction_not_pending")
 )
 
@@ -26,7 +27,7 @@ type interactionWait struct {
 	deadline time.Time
 	detail   localipc.InteractionDetail
 	ready    chan struct{}
-	answer   string
+	answers  []string
 }
 
 func privateQuestionEvent(event driver.Event) bool {
@@ -41,6 +42,33 @@ func validInteractionText(text string, limit int) bool {
 	return len(text) <= limit && utf8.ValidString(text)
 }
 
+func validQuestion(id string, q driver.Question) bool {
+	if !validInteractionText(q.Question, interactionTextLimit) || strings.TrimSpace(q.Question) == "" ||
+		len(q.Options) > maxQuestionOptions || q.Descriptions != nil && len(q.Descriptions) != len(q.Options) ||
+		q.ChoiceOnly && (id != codex.ID || len(q.Options) == 0) || id == codex.ID && q.Multiple ||
+		id == claude.ID && (len(q.Options) < 2 || len(q.Options) > 4) {
+		return false
+	}
+	for _, option := range q.Options {
+		if !validInteractionText(option, interactionOptionLimit) || q.ChoiceOnly && strings.TrimSpace(option) == "" {
+			return false
+		}
+	}
+	for _, description := range q.Descriptions {
+		if !validInteractionText(description, interactionTextLimit) || id == codex.ID && len(description) > interactionOptionLimit {
+			return false
+		}
+	}
+	return true
+}
+
+func answerSeparator(id string, question driver.Question) string {
+	if id == claude.ID && question.Multiple {
+		return ", "
+	}
+	return ""
+}
+
 func (c *Core) requireNativeApproval(selected *driver.Selection) error {
 	if selected.EffectiveTier() == driver.TierPlan {
 		return nil
@@ -53,6 +81,7 @@ func (c *Core) requireNativeApproval(selected *driver.Selection) error {
 }
 
 func (c *Core) interactionOptions(call *scheduledCall, opts *driver.TurnOptions) {
+	id := call.adapter.id
 	invalid := func(code localipc.CommandError) error {
 		c.recordInteractionDiagnostic(diagnostics.InteractionRequest, call.ref, diagnostics.Failed)
 		return code
@@ -64,22 +93,49 @@ func (c *Core) interactionOptions(call *scheduledCall, opts *driver.TurnOptions)
 		row := interactionRequestRecord{Effects: &req.Effects}
 		row.Kind = localipc.ApprovalKind
 		detail := localipc.InteractionDetail{Effects: new(uint8(req.Effects)), Summary: req.Summary}
-		decision, err := c.requestDriverInteraction(ctx, call, row, detail)
-		return driver.ApprovalDecision(decision), err
+		answers, err := c.requestDriverInteraction(ctx, call, id, row, detail)
+		if err != nil {
+			return "", err
+		}
+		return driver.ApprovalDecision(answers[0]), nil
 	}
 	opts.Ask = func(ctx context.Context, req driver.Question) (string, error) {
-		if !validInteractionText(req.Question, interactionTextLimit) || strings.TrimSpace(req.Question) == "" || len(req.Options) > maxQuestionOptions {
+		if !validQuestion(id, req) {
 			return "", invalid("invalid_question")
-		}
-		for _, option := range req.Options {
-			if !validInteractionText(option, interactionOptionLimit) {
-				return "", invalid("invalid_question")
-			}
 		}
 		row := interactionRequestRecord{OptionCount: new(len(req.Options)), Multiple: &req.Multiple}
 		row.Kind = localipc.QuestionKind
-		detail := localipc.InteractionDetail{Question: req.Question, Options: slices.Clone(req.Options), Multiple: &req.Multiple}
-		return c.requestDriverInteraction(ctx, call, row, detail)
+		detail := localipc.InteractionDetail{
+			Question: req.Question, Options: slices.Clone(req.Options), Descriptions: slices.Clone(req.Descriptions), Multiple: &req.Multiple,
+			ChoiceOnly: req.ChoiceOnly, AnswerSeparator: answerSeparator(id, req),
+		}
+		answers, err := c.requestDriverInteraction(ctx, call, id, row, detail)
+		if err != nil {
+			return "", err
+		}
+		return answers[0], nil
+	}
+	if call.adapter.kind == officialDriver && (id == codex.ID || id == claude.ID) {
+		opts.AskGroup = func(ctx context.Context, questions []driver.Question) ([]string, error) {
+			if len(questions) < 2 || len(questions) > 4 || id == codex.ID && len(questions) > 3 {
+				return nil, invalid("invalid_question")
+			}
+			group := make([]localipc.InteractionQuestion, len(questions))
+			for i, q := range questions {
+				if !validQuestion(id, q) {
+					return nil, invalid("invalid_question")
+				}
+				group[i] = localipc.InteractionQuestion{
+					Question: q.Question, Options: slices.Clone(q.Options), Descriptions: slices.Clone(q.Descriptions),
+					Multiple: q.Multiple, ChoiceOnly: q.ChoiceOnly, AnswerSeparator: answerSeparator(id, q),
+				}
+			}
+			// Only the pending detail owns the group. The durable request has
+			// no shared options or private per-question metadata.
+			row := interactionRequestRecord{OptionCount: new(0), Multiple: new(false)}
+			row.Kind = localipc.QuestionKind
+			return c.requestDriverInteraction(ctx, call, id, row, localipc.InteractionDetail{Questions: group})
+		}
 	}
 	opts.Tasks.BindInteractionClock = func(clock driver.InteractionClock) {
 		t := call.run.tree
@@ -101,20 +157,23 @@ func (c *Core) interactionOptions(call *scheduledCall, opts *driver.TurnOptions)
 	}
 }
 
-func (c *Core) requestDriverInteraction(ctx context.Context, call *scheduledCall, row interactionRequestRecord, detail localipc.InteractionDetail) (string, error) {
+func (c *Core) requestDriverInteraction(ctx context.Context, call *scheduledCall, driverID string, row interactionRequestRecord, detail localipc.InteractionDetail) ([]string, error) {
 	t := call.run.tree
 	if !t.mu.lockUntil(ctx) {
 		err := context.Cause(ctx)
 		c.recordInteractionDiagnostic(diagnostics.InteractionRequest, call.ref, turnDiagnosticResult(err))
-		return "", err
+		return nil, err
 	}
 	defer t.mu.Unlock()
+	if t.lease.Load() != call.run || t.state.calls[call.ref.TaskID].selection.Driver != driverID {
+		return nil, errInteractionNotPending
+	}
 	return c.requestInteraction(ctx, call, row, detail)
 }
 
 // The caller holds the tree lock, so a gate's version check and request
 // share the same critical section. Release it while waiting for the human.
-func (c *Core) requestInteraction(ctx context.Context, call *scheduledCall, row interactionRequestRecord, detail localipc.InteractionDetail) (_ string, resultErr error) {
+func (c *Core) requestInteraction(ctx context.Context, call *scheduledCall, row interactionRequestRecord, detail localipc.InteractionDetail) (_ []string, resultErr error) {
 	t, ref := call.run.tree, call.ref
 	// Cancellation during the wait cannot undo a confirmed request.
 	requested := false
@@ -124,17 +183,17 @@ func (c *Core) requestInteraction(ctx context.Context, call *scheduledCall, row 
 		}
 	}()
 	if t.problem != nil {
-		return "", t.problem
+		return nil, t.problem
 	}
-	if t.state.calls[ref.TaskID].state != running || call.wait != nil || t.lease.Load() != call.run {
-		return "", errInteractionNotPending
+	if t.lease.Load() != call.run || t.state.calls[ref.TaskID].state != running || call.wait != nil {
+		return nil, errInteractionNotPending
 	}
 	lineage, effects, err := t.state.interactionPath(ref, c.history)
 	if err != nil {
-		return "", selectionFailure(err)
+		return nil, selectionFailure(err)
 	}
 	if row.Effects != nil && *row.Effects&^effects != 0 {
-		return "", selectionFailure(driver.PermissionEscalation)
+		return nil, selectionFailure(driver.PermissionEscalation)
 	}
 	deadline, _ := ctx.Deadline()
 	var preSample driver.BudgetSample
@@ -161,7 +220,7 @@ func (c *Core) requestInteraction(ctx context.Context, call *scheduledCall, row 
 		c.mu.Unlock()
 	}()
 	if !allowed {
-		return "", interactionCancellation(call)
+		return nil, interactionCancellation(call)
 	}
 	stop := context.AfterFunc(ctx, func() {
 		c.mu.Lock()
@@ -174,11 +233,19 @@ func (c *Core) requestInteraction(ctx context.Context, call *scheduledCall, row 
 
 	row.RunID, row.TaskID, row.Lineage = ref.RunID, ref.TaskID, lineage
 	row.ID = strconv.FormatInt(t.state.view.Seq+1, 10)
-	if err := c.commitRunning(call, interactionRequested, row); err != nil {
-		return "", err
-	}
 	detail.InteractionParams = localipc.InteractionParams{TreeID: ref.TreeID, TaskID: ref.TaskID, Kind: row.Kind, ID: row.ID}
 	detail.RunID, detail.Lineage = ref.RunID, lineage
+	if row.Kind == localipc.QuestionKind {
+		for i := range detail.Questions {
+			detail.Questions[i].Key = localipc.QuestionKey(row.ID, i)
+		}
+		if _, err := localipc.EncodeFrame(localipc.Result{RequestID: longestSubscription, Value: localipc.InteractionResult{Interaction: detail}}); err != nil {
+			return nil, localipc.CommandError("invalid_question")
+		}
+	}
+	if err := c.commitRunning(call, interactionRequested, row); err != nil {
+		return nil, err
+	}
 	wait.detail = detail
 
 	at := time.Now()
@@ -222,22 +289,28 @@ func (c *Core) requestInteraction(ctx context.Context, call *scheduledCall, row 
 	granted := c.waitSlot(call, wait.ready)
 	t.mu.Lock()
 	if t.problem != nil {
-		return "", t.problem
+		return nil, t.problem
 	}
 	if !granted {
-		return "", interactionCancellation(call)
+		return nil, interactionCancellation(call)
 	}
 	c.mu.Lock()
 	allowed = c.interactionAllowedLocked(call, time.Now())
 	grantedAt := call.grantedAt
 	c.mu.Unlock()
 	if !allowed {
-		return "", interactionCancellation(call)
+		return nil, interactionCancellation(call)
+	}
+	if t.lease.Load() != call.run {
+		return nil, errInteractionNotPending
+	}
+	if _, err := t.state.checkInteractionRecord(row.interactionRecord, c.history); err != nil {
+		return nil, errInteractionNotPending
 	}
 	if err := c.commitRunning(call, taskState, taskStateRecord{
 		RunID: ref.RunID, TaskID: ref.TaskID, Seq: ref.Seq, State: running,
 	}); err != nil {
-		return "", err
+		return nil, err
 	}
 	var resumeErr error
 	if call.clock != nil {
@@ -249,7 +322,7 @@ func (c *Core) requestInteraction(ctx context.Context, call *scheduledCall, row 
 		c.cancelInteractionLocked(call, resumeErr, time.Now())
 	}
 	if !c.interactionAllowedLocked(call, time.Now()) {
-		return "", interactionCancellation(call)
+		return nil, interactionCancellation(call)
 	}
 	if call.clock != nil {
 		// The driver now owns the same effective deadline again.
@@ -258,7 +331,7 @@ func (c *Core) requestInteraction(ctx context.Context, call *scheduledCall, row 
 	// Choosing the return value while holding the scheduler lock makes
 	// delivery and cancellation of this invocation mutually exclusive.
 	c.clearInteractionLocked(call)
-	return wait.answer, nil
+	return wait.answers, nil
 }
 
 func (c *Core) clearInteractionLocked(call *scheduledCall) {
@@ -304,6 +377,12 @@ func (c *Core) GetInteraction(p localipc.InteractionParams) (localipc.Interactio
 		out.Interaction.Lineage = slices.Clone(wait.detail.Lineage)
 		out.Interaction.Media = slices.Clone(wait.detail.Media)
 		out.Interaction.Options = slices.Clone(wait.detail.Options)
+		out.Interaction.Descriptions = slices.Clone(wait.detail.Descriptions)
+		out.Interaction.Questions = slices.Clone(wait.detail.Questions)
+		for i, q := range out.Interaction.Questions {
+			out.Interaction.Questions[i].Options = slices.Clone(q.Options)
+			out.Interaction.Questions[i].Descriptions = slices.Clone(q.Descriptions)
+		}
 		if wait.detail.Effects != nil {
 			out.Interaction.Effects = new(*wait.detail.Effects)
 		}
@@ -323,7 +402,7 @@ func (h commandHost) AnswerApproval(p localipc.ApprovalParams) error {
 	c := h.Core
 	matching := localipc.InteractionParams{TreeID: p.TreeID, TaskID: p.TaskID, Kind: localipc.ApprovalKind, ID: p.ApprovalID}
 	decision := driver.ApprovalDecision(p.Decision)
-	return c.answerInteraction(h.command, matching, p.Decision, &decision)
+	return c.answerInteraction(h.command, matching, localipc.QuestionParams{}, &decision)
 }
 
 func (c *Core) AnswerQuestion(p localipc.QuestionParams) error {
@@ -333,19 +412,40 @@ func (c *Core) AnswerQuestion(p localipc.QuestionParams) error {
 func (h commandHost) AnswerQuestion(p localipc.QuestionParams) error {
 	c := h.Core
 	matching := localipc.InteractionParams{TreeID: p.TreeID, TaskID: p.TaskID, Kind: localipc.QuestionKind, ID: p.QuestionID}
-	return c.answerInteraction(h.command, matching, p.Answer, nil)
+	return c.answerInteraction(h.command, matching, p, nil)
 }
 
-func (c *Core) answerInteraction(command context.Context, p localipc.InteractionParams, answer string, decision *driver.ApprovalDecision) error {
+func (c *Core) answerInteraction(command context.Context, p localipc.InteractionParams, response localipc.QuestionParams, decision *driver.ApprovalDecision) error {
 	var ref driver.ParentRef
 	recorded := false
 	err := c.withPendingInteraction(p, true, func(call *scheduledCall, wait *interactionWait) error {
 		ref = call.ref
+		var answers []string
 		switch {
-		case decision != nil && !validDecision(*decision):
-			return localipc.CommandError("invalid_decision")
-		case decision == nil && (answer == "" || !validInteractionText(answer, interactionAnswerLimit)):
-			return localipc.CommandError("invalid_answer")
+		case decision != nil:
+			if !validDecision(*decision) {
+				return localipc.CommandError("invalid_decision")
+			}
+			answers = []string{string(*decision)}
+		case wait.detail.Questions == nil:
+			if response.Answers != nil || !driver.ValidQuestionAnswer(response.Answer) ||
+				wait.detail.ChoiceOnly && !slices.Contains(wait.detail.Options, response.Answer) {
+				return localipc.CommandError("invalid_answer")
+			}
+			answers = []string{response.Answer}
+		default:
+			if response.Answer != "" || len(response.Answers) != len(wait.detail.Questions) {
+				return localipc.CommandError("invalid_answer")
+			}
+			answers = make([]string, len(response.Answers))
+			for i, item := range response.Answers {
+				question := wait.detail.Questions[i]
+				if item.Key != question.Key || !driver.ValidQuestionAnswer(item.Answer) ||
+					question.ChoiceOnly && !slices.Contains(question.Options, item.Answer) {
+					return localipc.CommandError("invalid_answer")
+				}
+				answers[i] = item.Answer
+			}
 		}
 		row := interactionAnswerRecord{
 			interactionRecord: interactionRecord{
@@ -363,7 +463,7 @@ func (c *Core) answerInteraction(command context.Context, p localipc.Interaction
 			}
 			return err
 		}
-		wait.answer, wait.detail = answer, localipc.InteractionDetail{}
+		wait.answers, wait.detail = answers, localipc.InteractionDetail{}
 		c.mu.Lock()
 		defer c.mu.Unlock()
 		if c.interactionAllowedLocked(call, time.Now()) {
@@ -395,28 +495,32 @@ func (c *Core) withPendingInteraction(p localipc.InteractionParams, answering bo
 	if t.problem != nil {
 		return t.problem
 	}
-	s, err := c.loadTree(t)
+	// Only a live local waiter can serve an interaction. Check before a cold
+	// read can publish a root, including for workflow gate previews and answers.
+	r := t.lease.Load()
+	s, err := c.loadTreeChecked(t, func(s *treeState) error {
+		if answering && s.archivedAt != "" {
+			return errSessionArchived
+		}
+		invocation := s.calls[p.TaskID]
+		pending := localipc.Pending{Kind: p.Kind, ID: p.ID, TaskID: p.TaskID}
+		if invocation.state != waiting || invocation.interaction != pending || s.cancelledScope(p.TaskID) {
+			return errInteractionNotPending
+		}
+		if r == nil || r.id != s.active || s.instance != c.instance {
+			return errRunUnresolved
+		}
+		return nil
+	})
 	if errors.Is(err, errNotFound) || errors.Is(err, errUnsupportedTree) {
 		return errInteractionNotPending
 	}
 	if err != nil {
 		return err
 	}
-	if answering && s.archivedAt != "" {
-		return errSessionArchived
-	}
-	invocation := s.calls[p.TaskID]
-	pending := localipc.Pending{Kind: p.Kind, ID: p.ID, TaskID: p.TaskID}
-	if invocation.state != waiting || invocation.interaction != pending || s.cancelledScope(p.TaskID) {
-		return errInteractionNotPending
-	}
-	r := t.lease.Load()
-	if r == nil || r.id != s.active || s.instance != c.instance {
-		return errRunUnresolved
-	}
 	c.mu.Lock()
 	call := r.calls[p.TaskID]
-	allowed := call != nil && call.ref.Seq == invocation.seq && call.wait != nil &&
+	allowed := call != nil && call.ref.Seq == s.calls[p.TaskID].seq && call.wait != nil &&
 		c.interactionAllowedLocked(call, time.Now())
 	c.mu.Unlock()
 	if !allowed {

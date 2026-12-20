@@ -18,6 +18,7 @@ type profileUsageHost interface {
 
 type workflowRunsHost interface {
 	ListWorkflowRuns(context.Context, ListWorkflowRunsParams) (WorkflowRunsPage, error)
+	ListWorkflowSessions(context.Context, ListWorkflowSessionsParams) (WorkflowSessionsPage, error)
 }
 
 func decodeListWorkflowRunsParams(o object) (ListWorkflowRunsParams, error) {
@@ -32,7 +33,7 @@ func decodeListWorkflowRunsParams(o object) (ListWorkflowRunsParams, error) {
 }
 
 func executionIndexMethod(method string) bool {
-	return method == ModelUsage || method == ProfileUsage || method == ListWorkflowRuns
+	return method == ModelUsage || method == ProfileUsage || method == ListWorkflowRuns || method == ListWorkflowSessions
 }
 
 // SafeIndexError strips peer diagnostics and unrecognized codes from index replies.
@@ -122,6 +123,13 @@ func decodeExecutionIndexResult(o object) (any, error) {
 	if o["model_usage"] != nil {
 		return decodeModelPage(o, partial, next)
 	}
+	if o["workflow_sessions"] != nil {
+		page := WorkflowSessionsPage{Partial: partial, NextAfterID: next}
+		if o.decode(map[string]any{"workflow_sessions": &page.WorkflowSessions}, nil) != nil {
+			return nil, errIndexPage
+		}
+		return page, page.validate()
+	}
 	if o["usage"] != nil {
 		usage := UsagePage{Partial: partial, NextAfterID: next}
 		if o.decode(map[string]any{"usage": &usage.Usage}, nil) != nil {
@@ -155,9 +163,9 @@ func decodeExecutionIndexResult(o object) (any, error) {
 
 // Keep the requested window for reply matching, never the workspace path.
 type executionIndexReply struct {
-	filter        ModelUsageParams
-	method, after string
-	limit         int
+	filter              ModelUsageParams
+	method, after, view string
+	limit               int
 }
 
 func (p ProfileUsageParams) indexReply() executionIndexReply {
@@ -180,11 +188,18 @@ func (want executionIndexReply) matches(value any) bool {
 	case WorkflowRunsPage:
 		return want.method == ListWorkflowRuns && len(v.Runs) <= want.limit && (len(v.Runs) == 0 || v.Runs[0].TreeID > want.after) &&
 			(v.NextAfterID == "" || v.NextAfterID > want.after)
+	case WorkflowSessionsPage:
+		rows := v.WorkflowSessions
+		return want.method == ListWorkflowSessions && len(rows) <= want.limit &&
+			(len(rows) == 0 || rows[0].TreeID > want.after && rows[0].View() == want.view)
 	}
 	return false
 }
 
 func (c *serverConn) dispatchExecutionIndex(ctx context.Context, req Request) error {
+	if req.Params == ErrFrameSize {
+		return ErrFrameSize
+	}
 	o, err := parseObject(req.Params.(json.RawMessage))
 	if err != nil {
 		return errIndexParams
@@ -203,6 +218,15 @@ func (c *serverConn) dispatchExecutionIndex(ctx context.Context, req Request) er
 			value, err = c.server.host.(profileUsageHost).ProfileUsage(ctx, p)
 		case ListWorkflowRunsParams:
 			value, err = c.server.host.(workflowRunsHost).ListWorkflowRuns(ctx, p)
+		case ListWorkflowSessionsParams:
+			page, e := c.server.host.(workflowRunsHost).ListWorkflowSessions(ctx, p)
+			if e == CommandError(CodeReceiptTooLarge) {
+				return nil, e
+			}
+			if e == nil && !page.matchesConnection(c.ack) {
+				return nil, CommandError("invalid_result")
+			}
+			value, err = page, e
 		}
 		if err == nil && !params.(interface{ indexReply() executionIndexReply }).indexReply().matches(value) {
 			return nil, CommandError("invalid_result")

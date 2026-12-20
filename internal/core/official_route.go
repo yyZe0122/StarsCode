@@ -18,6 +18,9 @@ func (c *Core) routeOfficial(ctx context.Context, adapter driverAdapter, snapsho
 	if err != nil {
 		return "", publicFailure(errStarRoute, err)
 	}
+	if err := c.bindOfficialEffort(snapshot, &binding, nil, false); err != nil {
+		return "", publicFailure(errStarRoute, err)
+	}
 	launch, cleanup, err := agentenv.PrepareRoute(ctx, instance, c.configDir, workspace, c.inspectionWorkspaces())
 	if err != nil {
 		return "", publicFailure(errStarRoute, err)
@@ -26,5 +29,6 @@ func (c *Core) routeOfficial(ctx context.Context, adapter driverAdapter, snapsho
 	if launch.OfficialScope != string(binding.scope) || ctx.Err() != nil {
 		return "", errStarRoute
 	}
+	launch.EffortPermit = binding.effortPermit
 	return adapter.route(ctx, launch, binding.modelID, binding.effort, prompt, lang, meter)
 }

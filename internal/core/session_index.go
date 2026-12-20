@@ -36,6 +36,14 @@ func workspaceKey(id string) string {
 	return fmt.Sprintf("%x", sha256.Sum256([]byte(id)))
 }
 
+func (w historyWorkspace) indexKey() string {
+	// A removed directory's inode can be reused by a future checkout.
+	if w.worktree.Status == session.RootWorktreeCleaned {
+		return workspaceKey("cleaned:" + w.worktree.ID)
+	}
+	return workspaceKey(w.id)
+}
+
 func worktreeProject(m session.RootWorktree) localipc.WorkspaceProject {
 	return localipc.WorkspaceProject{ProjectRoot: m.ProjectRoot, ProjectID: m.ProjectKey, Branch: m.Branch, WorktreeID: m.ID,
 		WorktreeState: m.Status, BaseRef: m.BaseRef, BaseOID: m.BaseOID}
@@ -65,11 +73,7 @@ func (c *Core) indexWorkspaces(ctx context.Context) (map[string]indexedWorkspace
 	groups := make(map[string]indexedWorkspace)
 	partial, err := c.scanIndexedRoots(ctx, func(tree indexedSession) {
 		w := tree.readScope
-		path, key := w.path, workspaceKey(w.id)
-		// A removed directory's inode can be reused by a future checkout.
-		if w.worktree.Status == session.RootWorktreeCleaned {
-			key = workspaceKey("cleaned:" + w.worktree.ID)
-		}
+		path, key := w.path, w.indexKey()
 		group := groups[key]
 		if w.worktree.ID != "" {
 			group.project = worktreeProject(w.worktree)

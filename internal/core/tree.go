@@ -99,8 +99,10 @@ type turnTree struct {
 	problem         error
 	problemRecorded bool
 
-	refs   int  // protected by Core.mu
-	cached bool // protected by Core.mu
+	refs   int       // protected by Core.mu
+	cached bool      // protected by Core.mu
+	idle   idleSlot  // protected by Core.mu
+	cold   *coldTree // written with both mu and Core.mu held
 }
 
 // A cancellation marker can give up waiting for the writer at its cutoff.
@@ -119,6 +121,7 @@ func (m treeLock) lockUntil(ctx context.Context) bool {
 }
 
 type treeState struct {
+	history            treeHistory
 	view               localipc.TreeView
 	workspace          string
 	workspaceID        string
@@ -252,7 +255,7 @@ func (c *Core) tree(id string) *turnTree {
 		t = &turnTree{id: id, mu: make(treeLock, 1)}
 		c.trees[id] = t
 	}
-	t.refs++
+	c.acquireTreeLocked(t)
 	return t
 }
 
@@ -260,8 +263,13 @@ func (c *Core) releaseTree(t *turnTree) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	t.refs--
-	if t.refs == 0 && !t.cached {
+	if t.refs != 0 {
+		return
+	}
+	if !t.cached {
 		delete(c.trees, t.id)
+	} else if c.treeCache != nil && !c.closing && t.cold == nil {
+		c.queueIdleLocked(t)
 	}
 }
 
@@ -280,6 +288,7 @@ func (c *Core) invalidateTree(t *turnTree) {
 	t.state, t.seeded, t.unverified = emptyTree(t.id), false, nil
 	c.mu.Lock()
 	t.cached = false
+	t.cold = nil
 	c.mu.Unlock()
 }
 
@@ -309,7 +318,8 @@ func (c *Core) stopTree(t *turnTree, err error) error {
 
 func emptyTree(id string) *treeState {
 	return &treeState{
-		view: localipc.TreeView{TreeID: id}, runs: make(map[string]string), nodes: make(map[string]taskNode),
+		history: treeHistory{bytes: 8192},
+		view:    localipc.TreeView{TreeID: id}, runs: make(map[string]string), nodes: make(map[string]taskNode),
 		ruleStarts: make(map[string][]turnRuleStart), rootBackends: make(map[backendIdentity]rootBackend),
 		steers: make(map[string]steerEntry), handoffs: make(map[string]handoffAttempt), runEnds: make(map[string]int64),
 		media: make(map[string]providerapi.MediaRef), rootMediaIDs: make(map[string][]string),
@@ -320,10 +330,17 @@ func emptyTree(id string) *treeState {
 // loadTree runs with t.mu held. The local lease owns the in-memory head
 // until it is released. An idle tree can still advance on disk.
 func (c *Core) loadTree(t *turnTree) (*treeState, error) {
-	if t.lease.Load() != nil {
-		return t.state, nil
+	return c.loadTreeChecked(t, nil)
+}
+
+func (c *Core) loadTreeChecked(t *turnTree, check func(*treeState) error) (*treeState, error) {
+	if t.lease.Load() == nil {
+		return c.syncTreeChecked(c.life, t, nil, check)
 	}
-	return c.syncTree(c.life, t, nil)
+	if check != nil {
+		return t.state, check(t.state)
+	}
+	return t.state, nil
 }
 
 // syncTree validates and confirms the whole new boundary before publishing
@@ -337,7 +354,8 @@ func (c *Core) syncTree(ctx context.Context, t *turnTree, matchWorkspace func(pa
 // either a cold seed or any incremental events become visible.
 func (c *Core) syncTreeChecked(ctx context.Context, t *turnTree, matchWorkspace func(path, id string) bool, checkHead func(*treeState) error) (*treeState, error) {
 	state := t.state
-	if !t.seeded {
+	incremental := t.seeded && t.cold == nil
+	if !incremental {
 		state = emptyTree(t.id)
 	}
 	if t.problem != nil {
@@ -345,14 +363,15 @@ func (c *Core) syncTreeChecked(ctx context.Context, t *turnTree, matchWorkspace 
 	}
 
 	type publication struct {
-		row    session.TreeEvent
-		view   treeProjection
-		record any
+		row     session.TreeEvent
+		history treeHistory
+		view    treeProjection
+		record  any
 	}
 	var pending []publication
 	var last session.TreeEvent
 	err := c.log.WalkCommitted(ctx, t.id, state.view.Seq, func(row session.TreeEvent) error {
-		if t.seeded && len(pending) == 0 {
+		if incremental && len(pending) == 0 {
 			draft := *state
 			draft.conversation = state.conversation.clone()
 			draft.shared = state.shared.clone()
@@ -397,15 +416,21 @@ func (c *Core) syncTreeChecked(ctx context.Context, t *turnTree, matchWorkspace 
 				return errNotFound
 			}
 		}
+		if c.treeCache != nil {
+			state.history.add(row)
+			if t.cold != nil && row.Seq == t.cold.head && state.history.proof != t.cold.proof {
+				return session.ErrTreeCorrupt
+			}
+		}
 		public, _, err := checkedTreePayload(view, row.Type, record, row.Payload)
 		if err != nil {
 			return err
 		}
 		state.applyCommitted(view, record, c.history, row.At)
 		last = row
-		if t.seeded {
+		if incremental {
 			row.Payload = public
-			pending = append(pending, publication{row: row, view: view, record: record})
+			pending = append(pending, publication{row: row, view: view, record: record, history: state.history})
 		}
 		return nil
 	})
@@ -417,6 +442,9 @@ func (c *Core) syncTreeChecked(ctx context.Context, t *turnTree, matchWorkspace 
 			return nil, err
 		}
 		return nil, commandError(errStorage, err)
+	}
+	if t.cold != nil && last.Seq < t.cold.head {
+		return nil, commandError(errStorage, session.ErrTreeCorrupt)
 	}
 	if last.Seq != 0 {
 		if _, err := c.confirmTreeEvent(ctx, t, last); err != nil {
@@ -434,12 +462,13 @@ func (c *Core) syncTreeChecked(ctx context.Context, t *turnTree, matchWorkspace 
 	if last.Seq == 0 {
 		return state, nil
 	}
-	if t.seeded {
+	if incremental {
 		for _, event := range pending {
 			if err := c.server.Publish(t.id, ipcEvent(t.id, event.row, event.record), event.view.TreeView); err != nil {
 				return nil, c.stopTree(t, err)
 			}
 			t.state.apply(event.view, event.record, c.history)
+			t.state.history = event.history
 			c.publishWorkflow(t)
 		}
 		// The draft already assembled the entire conversation suffix.
@@ -447,13 +476,20 @@ func (c *Core) syncTreeChecked(ctx context.Context, t *turnTree, matchWorkspace 
 		t.state.index = state.index
 		return t.state, nil
 	}
-	if err := c.server.Seed(t.id, state.view.Seq, state.view); err != nil {
+	if t.cold != nil {
+		err = c.server.RestoreTree(t.id, t.cold.head, state.view)
+	} else {
+		err = c.server.Seed(t.id, state.view.Seq, state.view)
+	}
+	if err != nil {
 		return nil, c.stopTree(t, err)
 	}
 	t.state = state
 	t.seeded = true
 	c.publishWorkflow(t)
-	c.retainTree(t)
+	c.mu.Lock()
+	t.cached, t.cold = true, nil
+	c.mu.Unlock()
 
 	return state, nil
 }
@@ -845,11 +881,19 @@ func (c *Core) confirmStoredEvent(ctx context.Context, treeID string, event sess
 		return session.TreeEvent{}, err
 	}
 	confirmed, err := c.log.ConfirmEvent(ctx, treeID, event)
-	if err == nil && (confirmed.Seq != event.Seq || confirmed.At != event.At || confirmed.Type != event.Type ||
-		!bytes.Equal(confirmed.Payload, event.Payload)) {
+	if err != nil {
+		return session.TreeEvent{}, err
+	}
+	// The cleanup cutoff can tighten while the read is in flight. A store
+	// can still return a matching row before it observes cancellation.
+	if err := ctx.Err(); err != nil {
+		return session.TreeEvent{}, err
+	}
+	if confirmed.Seq != event.Seq || confirmed.At != event.At || confirmed.Type != event.Type ||
+		!bytes.Equal(confirmed.Payload, event.Payload) {
 		return session.TreeEvent{}, session.ErrTreeCommitUnknown
 	}
-	return confirmed, err
+	return confirmed, nil
 }
 
 // preserve is true when the row is committed or its ownership is uncertain.
@@ -959,6 +1003,7 @@ func (c *Core) commitTreeRecord(ctx context.Context, t *turnTree, typ string, re
 		t.seeded = true
 		c.retainTree(t)
 	}
+	raw := event
 	event.Payload = public
 	if r := t.lease.Load(); typ == runFinished && r != nil {
 		// A peer can submit the next turn as soon as it sees this event.
@@ -973,6 +1018,9 @@ func (c *Core) commitTreeRecord(ctx context.Context, t *turnTree, typ string, re
 		record = change
 	}
 	state.applyCommitted(view, record, c.history, event.At)
+	if c.treeCache != nil {
+		state.history.add(raw)
+	}
 	c.publishWorkflow(t)
 	return true, nil
 }
@@ -1365,6 +1413,10 @@ func (s *treeState) checkRunFinishDetails(row finishRecord, history v2DriverRule
 		return errors.New("completed or backend-interrupted handoff run requires a delivery receipt")
 	}
 	attempt, handoff := s.handoffs[row.RunID]
+	if row.Error == string(driver.HandoffHistoryUnverified) && (!handoff || attempt.target.Driver != "codex" ||
+		attempt.record.Action != "resume" || attempt.appliedSeq == 0 || s.rootBackends[identityOf(attempt.target)].progressRun == row.RunID) {
+		return errors.New("unverified history requires a delivered Codex resume without final progress")
+	}
 	if handoff && row.Error == string(driver.HandoffResumeUnverified) && attempt.record.Action != "resume" {
 		return errors.New("unverified resume without a recovery target")
 	}
@@ -1677,13 +1729,7 @@ func (s *treeState) apply(view treeProjection, record any, history v2DriverRules
 		}
 		s.startSharedRun()
 	case finishRecord:
-		if attempt, ok := s.handoffs[row.RunID]; ok && attempt.appliedSeq == 0 {
-			switch row.Error {
-			case string(driver.HandoffResumeUnverified), string(driver.HandoffContextOverflow), string(driver.HandoffUnconfirmed):
-				attempt.reason = row.Error
-			}
-			s.handoffs[row.RunID] = attempt
-		}
+		s.finishHandoff(row)
 		s.finishSteers(view.Seq, row)
 		if s.handoffReady() {
 			s.handoffHistory.finish(s.view, row)

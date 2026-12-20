@@ -115,6 +115,9 @@ func (c *Core) recordModelCall(call *scheduledCall, attempt int) driver.ModelCal
 	return func(model, modelID, purpose string, inclusive bool) error {
 		t.mu.Lock()
 		defer t.mu.Unlock()
+		if t.lease.Load() != call.run {
+			return context.Canceled
+		}
 		s := t.state
 		current := s.calls[ref.TaskID]
 		if current.seq != ref.Seq || len(current.rejectedTargets) != attempt {
@@ -135,5 +138,8 @@ func (c *Core) measureImport(call *scheduledCall, u providerapi.Usage) error {
 	t := call.run.tree
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if t.lease.Load() != call.run {
+		return context.Canceled
+	}
 	return c.commitRunning(call, modelMeasured, modelMeasureRecord{CallSeq: t.state.calls[call.ref.TaskID].handoffCall, Usage: strictUsage(u)})
 }

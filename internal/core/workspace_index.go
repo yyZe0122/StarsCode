@@ -126,18 +126,8 @@ func (c *Core) ListSessions(ctx context.Context, p localipc.ListSessionsParams) 
 			row.ArchivedAt = row.UpdatedAt
 		}
 		// A stopped tree may have an unconfirmed head in SQLite.
-		c.mu.Lock()
-		live := c.trees[tree.TreeID]
-		c.mu.Unlock()
-		if live != nil {
-			if !live.mu.lockUntil(ctx) {
-				return localipc.ListSessionsResult{}, context.Cause(ctx)
-			}
-			problem := live.problem
-			live.mu.Unlock()
-			if problem != nil {
-				return localipc.ListSessionsResult{}, problem
-			}
+		if problem := c.treeProblem(ctx, tree.TreeID); problem != nil {
+			return localipc.ListSessionsResult{}, problem
 		}
 		row.Title, err = c.sessionLabel(ctx, tree, tree.title)
 		if !p.OmitPin {
@@ -200,9 +190,13 @@ func (c *Core) sessionStatus(tree indexedSession, row *localipc.SessionSummary) 
 }
 
 func (c *Core) sessionLabel(ctx context.Context, tree indexedSession, renamed string) (string, error) {
+	return c.sessionLabelWith(ctx, tree, renamed, c.shouldWithholdInput)
+}
+
+func (c *Core) sessionLabelWith(ctx context.Context, tree indexedSession, renamed string, withhold func(string) bool) (string, error) {
 	fallback := "会话 " + tree.TreeID[:8]
 	if renamed != "" {
-		if c.shouldWithholdInput(renamed) {
+		if withhold(renamed) {
 			return fallback, nil
 		}
 		return renamed, nil
@@ -214,9 +208,18 @@ func (c *Core) sessionLabel(ctx context.Context, tree indexedSession, renamed st
 	if err != nil {
 		return "", err
 	}
-	if c.shouldWithholdInput(text) {
+	if withhold(text) {
 		return fallback, nil
 	}
+	// Folding whitespace can itself form a recognizable credential header.
+	name := shortSessionText(text)
+	if name == "" || withhold(name) {
+		return fallback, nil
+	}
+	return name, nil
+}
+
+func shortSessionText(text string) string {
 	title := make([]rune, 0, 64)
 	space := false
 	for _, r := range text {
@@ -236,10 +239,5 @@ func (c *Core) sessionLabel(ctx context.Context, tree indexedSession, renamed st
 			break
 		}
 	}
-	// Folding whitespace can itself form a recognizable credential header.
-	name := string(title)
-	if name == "" || c.shouldWithholdInput(name) {
-		return fallback, nil
-	}
-	return name, nil
+	return string(title)
 }

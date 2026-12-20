@@ -134,12 +134,16 @@ func (c *Core) preflightInputs() (*providerconfig.Snapshot, string, error) {
 	if err != nil {
 		return nil, "prospective", err
 	}
-	if c.runtimeRevision == in.Revision(c.configKey[:]) && in.ReferencesCurrent(c.snapshot) {
+	revision := in.Revision(c.configKey[:])
+	if c.runtimeRevision == revision && in.ReferencesCurrent(c.snapshot) {
 		return c.snapshot, "running", nil
 	}
 	// Terminal workflow decisions verify existing bindings. New profile
 	// admissions independently require the current compact slot.
 	snapshot, err := in.ResumeSnapshot()
+	if err == nil {
+		snapshot.SavedRevision = revision
+	}
 	return snapshot, "prospective", err
 }
 
@@ -252,6 +256,9 @@ func (c *Core) checkUnparentedProfile(ctx context.Context, snapshot *providercon
 			}
 		}
 		binding, err := adapter.prepare(c, snapshot, selected)
+		if err == nil {
+			err = c.bindOfficialEffort(snapshot, &binding, pick.effort(), false)
+		}
 		if err == nil && node != nil {
 			err = c.checkWorkflowMedia(snapshot, binding.selection, &p, *node)
 		}

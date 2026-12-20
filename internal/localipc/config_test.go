@@ -84,10 +84,38 @@ func TestConfigCapabilitiesBeforeDecoding(t *testing.T) {
 }
 
 func TestTurnEffortCatalogRejectsMalformedChoices(t *testing.T) {
-	for _, field := range []string{`"efforts":null`, `"EFFORTS":["low"]`, `"efforts":["low","low"]`, `"efforts":["minimal"]`, `"efforts":[""]`} {
+	for _, field := range []string{`"efforts":null`, `"EFFORTS":["low"]`, `"efforts":["low","low"]`, `"efforts":["-minimal"]`, `"efforts":[""]`} {
 		data := `{"kind":"result","request_id":"catalog","value":{"catalog":{"view":"saved","basis":"saved","main":"work/m","items":[{"provider_id":"work","driver":"claude","model":"work/m",` + field + `}]}}}`
 		if _, err := decodeFrame([]byte(data)); err == nil {
 			t.Fatalf("invalid catalog effort accepted: %s", field)
+		}
+	}
+}
+
+func TestOfficialEffortCatalogAndDiscovery(t *testing.T) {
+	levels := []string{"low", "medium", "high", "xhigh", "max", "ultra", "persistent", "Future-X_1.2", strings.Repeat("A", 64)}
+	for _, product := range []string{"codex", "claude"} {
+		model := OfficialModel{ID: "vendor/m", Efforts: levels, DefaultEffort: "medium"}
+		if !model.valid(product) || model.valid("antigravity") {
+			t.Fatal("wrong discovery driver or level")
+		}
+		catalog := ConfigCatalogResult{Catalog: CatalogPage{View: "saved", Basis: "saved", Items: []CatalogItem{{ProviderID: "work", Model: "work/vendor/m", Driver: product, Efforts: levels}}}}
+		if _, err := EncodeFrame(Result{RequestID: "catalog", Value: catalog}); err != nil {
+			t.Fatal(err)
+		}
+		for _, bad := range []string{"--model", ".bad", "x\n", "medium", strings.Repeat("a", 65)} {
+			model.Efforts = append(levels, bad)
+			if model.valid(product) {
+				t.Fatalf("accepted %q", bad)
+			}
+		}
+		model.Efforts = slices.Clone(levels)
+		for n := len(levels); n < 33; n++ {
+			model.Efforts = append(model.Efforts, fmt.Sprint(n))
+		}
+		catalog.Catalog.Items[0].Efforts = model.Efforts
+		if _, err := EncodeFrame(Result{RequestID: "catalog", Value: catalog}); err == nil || model.valid(product) {
+			t.Fatal("oversized effort list accepted")
 		}
 	}
 }

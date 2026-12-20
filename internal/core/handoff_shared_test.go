@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/yyZe0122/starscode/v2/internal/core/testdata/codexfixture"
 	"github.com/yyZe0122/starscode/v2/internal/driver"
 	"github.com/yyZe0122/starscode/v2/internal/driver/codex"
 	"github.com/yyZe0122/starscode/v2/internal/localipc"
@@ -174,6 +175,89 @@ func TestSharedContextNativePlanAcrossHandoffActions(t *testing.T) {
 	}
 }
 
+func TestSharedContextCurrentTargetExclusions(t *testing.T) {
+	f := newHandoffCase(t, nil)
+	seed, _, calls := startTaskTreeCore(t, f.config, f.log, session.NewMemory())
+	first := sharedTestRun(t, seed, calls, f.work, "", "visible"+strings.Repeat("a", 4096)+"omitted-part", func(call driverCall) {
+		for _, path := range []string{"target/file.go", "global/file.go"} {
+			call.emit(driver.Event{Type: "tool_end", Tool: "write", ToolEvidence: &driver.ToolEvidence{Kind: "write", State: completed, Path: path}})
+		}
+		if err := call.progress(driver.ResumePoint{LastMessageID: 3, NativeSHA256: strings.Repeat("a", 64)}); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if err := seed.Close(); err != nil {
+		t.Fatal(err)
+	}
+	c, l, peer := f.open(t, f.log)
+	read := func(p localipc.ReadSharedContextParams) []localipc.SharedContextItem {
+		t.Helper()
+		return resultWire[localipc.ReadSharedContextResult](t, callWire(t, peer, "read", localipc.ReadSharedContext, p), "read").SharedContext.Items
+	}
+	q := localipc.ReadSharedContextParams{Workspace: f.work, TreeID: first.TreeID, RunID: first.RunID, HeadSeq: taskTreeView(t, c, first.TreeID).Seq}
+	items := read(q)
+	if len(items) != 4 || items[2].Path != "target/file.go" || items[3].Path != "global/file.go" {
+		t.Fatal("missing source fragments")
+	}
+	change := localipc.UpdateSharedContextParams{Workspace: f.work, TreeID: q.TreeID, BaseHeadSeq: q.HeadSeq, Ref: items[3].Ref, Op: "exclude"}
+	resultWire[localipc.Empty](t, callWire(t, peer, "exclude", localipc.UpdateSharedContext, change), "exclude")
+	to := f.switchParams(q.TreeID, driver.NativeID, "test/vendor/new", nil)
+	to.Context = contextQuestion("switch")
+	to.Context.Exclude = []string{items[1].Ref, items[2].Ref}
+	v := sharedPreview(t, peer, to, "open", "")
+	run := handoffStart(t, peer, "switch", sharedConfirmation(to, v, "switch"))
+	handoffFinish(t, c, l, run, completed)
+	q.HeadSeq = taskTreeView(t, c, first.TreeID).Seq
+	for _, phase := range []string{"hot", "cold"} {
+		if phase == "cold" {
+			if err := c.Close(); err != nil {
+				t.Fatal(err)
+			}
+			c, l, peer = f.open(t, f.log)
+		}
+		got := read(q)
+		if len(got) != 4 || got[0].State != "eligible" {
+			t.Fatalf("%s: default read misclassified delivered material", phase)
+		}
+		for _, item := range got[1:] {
+			if item.State != "excluded" || item.Excerpt != "" || item.Path != "" || item.Pinned || item.Confirmed {
+				t.Errorf("%s: default read exposed excluded fragment %s", phase, item.Ref)
+			}
+		}
+		search := q
+		search.Keyword = "omitted-part"
+		if len(read(search)) != 0 {
+			t.Errorf("%s: keyword matched an excluded fragment", phase)
+		}
+		search.Keyword, search.Path = "", items[2].Path
+		if len(read(search)) != 0 {
+			t.Errorf("%s: path matched an excluded fragment", phase)
+		}
+		explicit := q
+		explicit.Target = &localipc.SharedContextTarget{Driver: to.Driver, Model: to.Model, Mode: "agent", Action: "resume"}
+		if page := read(explicit); len(page) != 4 || page[0].State != "known" || page[1].State != "excluded" {
+			t.Fatalf("%s: lost explicit delivery evidence", phase)
+		}
+		explicit.Target.Model = "test/vendor/native"
+		if page := read(explicit); len(page) != 4 || page[1].State != "known" || page[2].Path != items[2].Path || page[3].State != "excluded" {
+			t.Fatalf("%s: target and global exclusions were conflated", phase)
+		}
+	}
+	// The old Native thread could see the write. The current role cannot.
+	explore := f.nativeParams("inspect", &q.TreeID)
+	explore.Role = new(driver.RoleExplore)
+	handoffFinish(t, c, l, handoffStart(t, peer, "explore", explore), completed)
+	back := f.switchParams(q.TreeID, driver.NativeID, "test/vendor/native", nil)
+	back.Context = contextQuestion("return")
+	v = sharedPreview(t, peer, back, "resume", "")
+	q = sharedPreviewQuery(back, v)
+	q.Path = items[2].Path
+	if v.Target.Role != driver.RoleExplore || v.Target.Mode != "plan" || v.Target.Permission&uint8(driver.MutatingEffects) != 0 ||
+		len(read(q)) != 0 || strings.Contains(v.Body, q.Path) {
+		t.Fatal("resume restored write access from the old role")
+	}
+}
+
 func TestSharedHandoffDeltasAcrossRestart(t *testing.T) {
 	f, c, l, peer := newSharedHandoff(t)
 	writeCoreRule(t, f.config, "AGENTS.md", "Use the confirmed scope.")
@@ -308,8 +392,84 @@ func leaveSharedCodex(t *testing.T, f *handoffCase, c *Core, l *testListener, pe
 	return to, sharedPreview(t, peer, to, "resume", "")
 }
 
+func TestSharedHandoffCurrentRoleAcrossRestart(t *testing.T) {
+	f := newHandoffCase(t, nil)
+	f.setup.HostTurns["codex context"] = codexfixture.HostTurn{Tokens: 37}
+	f.configFor(t, f.url, schedulerChat(1, 2, 12, 0), "test/vendor/native", true)
+	c, l, peer := f.open(t, f.log)
+	to, old := leaveSharedCodex(t, f, c, l, peer)
+	tree := c.tree(to.TreeID)
+	defer c.releaseTree(tree)
+	key := backendIdentity{codex.ID, old.Target.Provider, old.Target.BackendRef}
+	bound := tree.state.rootBackends[key]
+	if bound.usage.TotalTokens != 37 || bound.toolsSHA256 == "" || !bound.point.CodexEvidence() {
+		t.Fatal("missing original Codex usage or registration")
+	}
+	change := func(id, role string) {
+		t.Helper()
+		p := f.nativeParams(id, &to.TreeID)
+		p.Role = &role
+		handoffFinish(t, c, l, handoffStart(t, peer, id, p), completed)
+	}
+	change("readonly", driver.RoleExplore)
+	stale := sharedConfirmation(to, old, "return")
+	handoffWireError(t, callWire(t, peer, "stale", "start_turn", stale), "stale", "invalid_handoff")
+	q := sharedPreviewQuery(to, old)
+	q.HeadSeq = taskTreeView(t, c, to.TreeID).Seq
+	t.Run("explore-query", func(t *testing.T) {
+		handoffWireError(t, callWire(t, peer, "readonly-query", localipc.ReadSharedContext, q), "readonly-query", string(driver.StrictPlanUnsupported))
+	})
+	t.Run("explore-preview", func(t *testing.T) {
+		handoffWireError(t, callWire(t, peer, "readonly-preview", localipc.PrepareHandoff, to), "readonly-preview", string(driver.StrictPlanUnsupported))
+	})
+	change("review", "reviewer")
+	v := sharedPreview(t, peer, to, "resume", "")
+	if v.Source.Selection.Role != "reviewer" || v.Target.Role != "reviewer" || v.Target.BackendRef != old.Target.BackendRef {
+		t.Fatalf("resume lost the current role or original reference: %+v", v.Target)
+	}
+	page := resultWire[localipc.ReadSharedContextResult](t, callWire(t, peer, "read", localipc.ReadSharedContext, sharedPreviewQuery(to, v)), "read").SharedContext
+	if len(page.Items) == 0 || page.Items[0].State != "known" {
+		t.Fatal("resume query lost original thread knowledge")
+	}
+	altered := sharedConfirmation(to, v, "return")
+	altered.Role = new(driver.RoleGeneral)
+	handoffWireError(t, callWire(t, peer, "changed-role", "start_turn", altered), "changed-role", "invalid_handoff")
+	run := handoffStart(t, peer, "return", sharedConfirmation(to, v, "return"))
+	handoffFinish(t, c, l, run, completed)
+	rows := readTree(t, f.log, to.TreeID)
+	start := claudeRecord[startRecord](t, rows[v.BaseSeq])
+	if start.Selection.Role != "reviewer" || start.Handoff.Previous.Selection.Role != driver.RoleGeneral ||
+		*start.Handoff.Point != bound.point || !bound.binding.same(start.Binding) || start.OfficialScope != bound.scope {
+		t.Fatal("admission rewrote the old binding or resumed with the wrong role")
+	}
+	if err := c.Close(); err != nil {
+		t.Fatal(err)
+	}
+	c, l, peer = f.open(t, f.log)
+	if receipt := handoffQueryRun(t, peer, run); receipt.State != localipc.HandoffApplied || receipt.Effective.Selection != v.Target {
+		t.Fatalf("cold receipt differs from preview: %+v", receipt)
+	}
+	cold := c.tree(to.TreeID)
+	defer c.releaseTree(cold)
+	if b := cold.state.rootBackends[key]; b.toolsSHA256 != bound.toolsSHA256 || b.usage.TotalTokens != 37 || b.progressRun != run.RunID {
+		t.Fatal("resume lost registration, cumulative usage or progress")
+	}
+	change("general", driver.RoleGeneral)
+	back := f.switchParams(to.TreeID, driver.NativeID, old.Source.Selection.Model, nil)
+	back.Context = contextQuestion("back")
+	reverse := sharedPreview(t, peer, back, "resume", "")
+	if reverse.Target.Role != driver.RoleGeneral || reverse.Target.BackendRef != old.Source.Selection.BackendRef {
+		t.Fatalf("reverse handoff lost the new role or reference: %+v", reverse.Target)
+	}
+	last := handoffStart(t, peer, "back", sharedConfirmation(back, reverse, "back"))
+	handoffFinish(t, c, l, last, completed)
+	if got := handoffQueryRun(t, peer, last); got.Effective.Selection != reverse.Target {
+		t.Fatal("reverse handoff did not apply the reviewed selection")
+	}
+}
+
 func TestSharedHandoffCodexVerification(t *testing.T) {
-	for _, behavior := range []string{"resume-external", "resume-rollback", "resume-wrong-rpc", "resume-started", "resume-queued", "resume-injected", "resume-interleaved", "handoff-lost-ack", "early-turn-id", "hold"} {
+	for _, behavior := range []string{"resume-external", "resume-rollback", "resume-wrong-rpc", "resume-started", "resume-queued", "resume-injected", "resume-interleaved", "resume-tail-request", "handoff-lost-ack", "early-turn-id", "hold"} {
 		t.Run(behavior, func(t *testing.T) {
 			f, c, l, peer := newSharedHandoff(t)
 			to, original := leaveSharedCodex(t, f, c, l, peer)
@@ -352,8 +512,13 @@ func TestSharedHandoffCodexVerification(t *testing.T) {
 				c, l, _ = f.open(t, f.log)
 				peer = sharedHandoffPeer(t, l)
 				receipt := handoffQueryRun(t, peer, run)
-				if behavior == "resume-interleaved" || behavior == "hold" {
-					if receipt.State != localipc.HandoffApplied || receipt.Reason != "" || receipt.Effective.Selection != v.Target {
+				if behavior == "resume-interleaved" || behavior == "resume-tail-request" || behavior == "hold" {
+					reason, nextReason := "", "resume_point_missing"
+					if behavior != "hold" {
+						reason = string(driver.HandoffHistoryUnverified)
+						nextReason = reason
+					}
+					if receipt.State != localipc.HandoffApplied || receipt.Reason != reason || receipt.Effective.Selection != v.Target {
 						t.Fatalf("lost confirmed delivery: %+v", receipt)
 					}
 					f.setBehavior(t, "")
@@ -362,7 +527,7 @@ func TestSharedHandoffCodexVerification(t *testing.T) {
 					p := sharedPreview(t, peer, other, "resume", "")
 					away := handoffStart(t, peer, "leave", sharedConfirmation(other, p, "away again"))
 					handoffFinish(t, c, l, away, completed)
-					sharedPreview(t, peer, to, "replace", "resume_point_missing")
+					sharedPreview(t, peer, to, "replace", nextReason)
 					return
 				}
 				if receipt.State != localipc.HandoffUnconfirmed || receipt.Effective != v.Source {
@@ -406,6 +571,56 @@ func TestSharedHandoffCodexVerification(t *testing.T) {
 				t.Fatalf("wrong replacement %+v", record)
 			}
 		})
+	}
+}
+
+func TestSharedHandoffNativeReplacementAfterSourceChange(t *testing.T) {
+	f := newHandoffCase(t, nil)
+	importConfig(t, f, f.url+"/second", "", "", "", 0, false)
+	// This completed root has no progress proof. A handoff opens a distinct Native session.
+	seed, _, calls := startTaskTreeCore(t, f.config, f.log, session.NewMemory())
+	first := sharedTestRun(t, seed, calls, f.work, "", "original material", nil)
+	if err := seed.Close(); err != nil {
+		t.Fatal(err)
+	}
+	c, l, peer := f.open(t, f.log)
+	to := f.switchParams(first.TreeID, driver.NativeID, "sum/short", nil)
+	to.Context = contextQuestion("switch")
+	v := sharedPreview(t, peer, to, "open", "")
+	switched := handoffStart(t, peer, "switch", sharedConfirmation(to, v, "switch"))
+	handoffFinish(t, c, l, switched, completed)
+	current := handoffQueryRun(t, peer, switched).Effective.Selection
+	if current.BackendRef == first.TreeID {
+		t.Fatal("explicit handoff reused the source Native session")
+	}
+	// Change only the current provider. A direct turn cannot use its connection.
+	importConfig(t, f, f.url+"/changed", "", "", "", 0, false)
+	direct := f.nativeParams("return", &first.TreeID)
+	direct.Model = new("test/vendor/native")
+	handoffWireError(t, callWire(t, peer, "direct", "start_turn", direct), "direct", string(errConnectionChanged))
+	back := f.switchParams(first.TreeID, driver.NativeID, *direct.Model, nil)
+	back.Context = contextQuestion("return")
+	v = sharedPreview(t, peer, back, "replace", "resume_point_missing")
+	if v.Source.Selection != current || !slices.Contains(v.Plan.Import.Refs, "1:1:1") {
+		t.Fatal("replacement lost its source or approved material")
+	}
+	change := localipc.UpdateSharedContextParams{Workspace: f.work, TreeID: first.TreeID, BaseHeadSeq: v.BaseSeq, Ref: "1:1:1", Op: "withdraw"}
+	resultWire[localipc.Empty](t, callWire(t, peer, "withdraw", localipc.UpdateSharedContext, change), "withdraw")
+	v = sharedPreview(t, peer, back, "replace", string(errContextWithdrawn))
+	if slices.Contains(v.Plan.Import.Refs, change.Ref) || strings.Contains(v.Body, "original material") {
+		t.Fatal("replacement included withdrawn material")
+	}
+	changed := sharedConfirmation(back, v, "return")
+	changed.Model = new("sum/other")
+	handoffWireError(t, callWire(t, peer, "changed", "start_turn", changed), "changed", "invalid_handoff")
+	if len(f.requestsSeen()) != 1 || len(f.trace(t)) != 0 {
+		t.Fatal("preview or changed target reached a backend")
+	}
+	run := handoffStart(t, peer, "confirmed", sharedConfirmation(back, v, "return"))
+	handoffFinish(t, c, l, run, completed)
+	got := handoffQueryRun(t, peer, run)
+	if got.State != localipc.HandoffApplied || got.Target.BackendRef == first.TreeID || got.Target.BackendRef == current.BackendRef {
+		t.Fatal("replacement did not establish a fresh Native session")
 	}
 }
 
@@ -686,6 +901,7 @@ func TestSharedHandoffCorruptReplay(t *testing.T) {
 		change func(*startRecord)
 	}{
 		{"old binding", func(r *startRecord) { r.Handoff.Previous.Seq++ }},
+		{"different target role", func(r *startRecord) { r.Selection.Role = "reviewer" }},
 		{"wrong thread", func(r *startRecord) { r.Selection.BackendRef = "bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb" }},
 		{"wrong cursor", func(r *startRecord) { r.Handoff.Point.TurnID = "other" }},
 		{"duplicate source", func(r *startRecord) { d := r.Handoff.Delivery; d.Skipped = append(d.Skipped, d.Sent[0]) }},
@@ -707,6 +923,10 @@ func TestSharedHandoffCorruptReplay(t *testing.T) {
 	reject("explicit language added", start, claudeRow(t, runStarted, changed))
 	reject("premature progress", applied, rows[progress], rows[applied])
 	reject("duplicate progress", progress, rows[progress], rows[progress])
+	end := find(runFinished)
+	settled := claudeRecord[finishRecord](t, rows[end])
+	settled.State, settled.Error = failed, string(driver.HandoffHistoryUnverified)
+	reject("unverified history after verified progress", end, claudeRow(t, runFinished, settled))
 	p := claudeRecord[progressRecord](t, rows[progress])
 	p.Point.TurnID = original.Handoff.Point.TurnID
 	reject("reused progress", progress, claudeRow(t, backendProgress, p))

@@ -56,7 +56,7 @@ func (e steerEntry) pending() bool { return e.state == queued || e.state == stee
 var errInvalidSteer = errors.New("invalid committed turn steering transition")
 
 func (s *treeState) acceptsSteering() bool {
-	if s.active == "" || s.steerMedia || s.workflow != nil || !s.handoffReady() || s.selectionSeq == 0 || s.sharedWithdrawn(s.selection) {
+	if s.active == "" || s.steerMedia || s.workflow != nil || !s.handoffReady() || s.selectionSeq == 0 || s.reuseBlock(s.selection) != "" {
 		return false
 	}
 	for _, id := range s.pendingSteers {

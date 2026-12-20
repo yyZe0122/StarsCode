@@ -465,7 +465,8 @@ func decodeConfigResult(o object, frameBytes int) (any, error) {
 			if item.Efforts == nil {
 				continue
 			}
-			if item.Model == "" || (item.Driver != driver.NativeID && item.Driver != providerconfig.CodexDriver && item.Driver != providerconfig.ClaudeDriver && item.Driver != providerconfig.ACPDriver) {
+			if item.Model == "" || (item.Driver != driver.NativeID && !providerconfig.OfficialEffortDriver(item.Driver) && item.Driver != providerconfig.ACPDriver) ||
+				providerconfig.OfficialEffortDriver(item.Driver) && len(item.Efforts) > providerconfig.MaxOfficialEfforts {
 				return nil, errConfigParams
 			}
 			seen := make(map[string]bool, len(item.Efforts))

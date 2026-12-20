@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"reflect"
 	"strconv"
 	"strings"
 	"testing"
@@ -270,7 +271,7 @@ func requireFrameRoundTrip(t *testing.T, frame, want Frame) {
 	if err := WriteFrame(&output, frame); err != nil {
 		t.Fatal(err)
 	}
-	if got := mustRead(t, &output); got != want {
+	if got := mustRead(t, &output); !reflect.DeepEqual(got, want) {
 		t.Fatalf("round trip = %#v, want %#v", got, want)
 	}
 }

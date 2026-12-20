@@ -76,8 +76,21 @@ func (f *fakeCodexServer) listTurns(msg fakeCodexRPC, thread string) error {
 		if f.listCount == map[string]int{"resume-external": 1, "resume-queued": 2, "resume-injected": 3}[f.setup.Behavior] {
 			turns = append([]storedTurn{other}, turns...)
 		}
-	case "resume-interleaved":
+	case "resume-tail-rpc":
 		if f.listCount == 4 {
+			return f.reject(msg)
+		}
+	case "resume-tail-request":
+		if f.listCount == 4 {
+			return f.output.Encode(map[string]any{"id": "late", "method": "fixture/unexpected", "params": struct{}{}})
+		}
+	case "resume-interleaved", "resume-interleaved-gate":
+		if f.listCount == 4 {
+			if f.setup.Behavior == "resume-interleaved-gate" {
+				if err := fakeCodexAwaitFile(".allow-verification"); err != nil {
+					return err
+				}
+			}
 			turns = append([]storedTurn{turns[0], other}, turns[1:]...)
 		}
 	case "resume-rollback":

@@ -378,6 +378,11 @@ func (c *Core) CancelSubtree(ref driver.ParentRef) error {
 	c.mu.Unlock()
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if t.cold != nil {
+		if _, err := c.syncTree(c.life, t, nil); err != nil {
+			return err
+		}
+	}
 	if s := t.state; s != nil && s.active == "" && s.lastRun == ref.RunID && s.calls[ref.TaskID].seq == ref.Seq {
 		return nil
 	}

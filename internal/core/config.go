@@ -3,6 +3,7 @@ package core
 import (
 	"errors"
 	"slices"
+	"strings"
 
 	"github.com/yyZe0122/starscode/v2/internal/diagnostics"
 	"github.com/yyZe0122/starscode/v2/internal/driver"
@@ -26,7 +27,13 @@ func configFailure(err error) error {
 }
 
 func (c *Core) readConfigInputs() (providerconfig.Inputs, error) {
-	return providerconfig.ReadInputsWithObservers(c.configDir, c.recordCatalogInit, c.recordScan)
+	in, err := providerconfig.ReadInputsWithObservers(c.configDir, c.recordCatalogInit, c.recordScan)
+	// Also withdraw reports after an externally edited configuration is
+	// observed, even if it later returns to the previous bytes.
+	if c.inspectionRevision != "" && (err != nil || in.Revision(c.configKey[:]) != c.inspectionRevision) {
+		c.invalidateQuotasLocked()
+	}
+	return in, err
 }
 
 func (c *Core) configReceipt(in providerconfig.Inputs) localipc.ConfigWriteReceipt {
@@ -36,13 +43,13 @@ func (c *Core) configReceipt(in providerconfig.Inputs) localipc.ConfigWriteRecei
 
 // In addition to the saved file, guard credentials still in use by older
 // turns. The caller already holds configMu, as it does for publication.
-func (c *Core) privateRoleLocked(role string) bool {
-	if sensitiveInputFormat.MatchString(role) || c.savedCreds.ContainsCredential(role) ||
-		c.snapshot != nil && c.snapshot.ContainsCredential(role) {
+func (c *Core) privateSelectionLocked(text string) bool {
+	if sensitiveInputFormat.MatchString(text) || c.savedCreds.ContainsCredential(text) ||
+		c.snapshot != nil && c.snapshot.ContainsCredential(text) {
 		return true
 	}
 	for live := range c.inUse {
-		if live != c.snapshot && live.ContainsCredential(role) {
+		if live != c.snapshot && live.ContainsCredential(text) {
 			return true
 		}
 	}
@@ -97,12 +104,24 @@ func (c *Core) ConfigGet(p localipc.ConfigGetParams) (result localipc.ConfigGetR
 			return result, localipc.CommandError("config_invalid")
 		}
 		view := in.InspectRoles()
-		if slices.ContainsFunc(view.Roles, c.privateRoleLocked) {
+		if slices.ContainsFunc(view.Roles, c.privateSelectionLocked) {
 			return result, localipc.CommandError("config_invalid")
 		}
 		result.Config.Inspection = view
 	} else {
 		result.Config.Inspection = in.Inspect(p.ProviderID, p.ModelKey)
+		if v := result.Config.Provider; v != nil && providerconfig.OfficialEffortDriver(v.Driver) {
+			var levels []string
+			for _, level := range v.ModelEfforts {
+				levels = append(levels, level)
+			}
+			for _, list := range v.SupportedEfforts {
+				levels = append(levels, list...)
+			}
+			if text := strings.Join(levels, "\x00"); text != "" && (c.privateSelectionLocked(text) || sensitiveCredentialLiteral(text) || in.ContainsDeclaredCredential(text)) {
+				return localipc.ConfigGetResult{}, localipc.CommandError("config_invalid")
+			}
+		}
 	}
 	if c.runtimeRevision == receipt.SavedRevision && in.ReferencesCurrent(c.snapshot) {
 		result.Config.RuntimeRevision = new(c.runtimeRevision)
@@ -185,7 +204,7 @@ func authorizeConfigApply(in providerconfig.Inputs, p localipc.ConfigApplyParams
 
 func (c *Core) ConfigApply(p localipc.ConfigApplyParams) (localipc.ConfigWriteResult, error) {
 	result, err := c.saveConfig(p.ExpectedRevision, false, func(in providerconfig.Inputs) (providerconfig.Inputs, error) {
-		if len(p.Ops) == 1 && p.Ops[0].Op == "add_role" && c.privateRoleLocked(p.Ops[0].Role) {
+		if len(p.Ops) == 1 && p.Ops[0].Op == "add_role" && c.privateSelectionLocked(p.Ops[0].Role) {
 			return in, providerconfig.ErrInvalid
 		}
 		if err := authorizeConfigApply(in, p); err != nil {

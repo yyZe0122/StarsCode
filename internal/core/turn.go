@@ -201,8 +201,10 @@ func (c *Core) startTurnWithOverrides(command context.Context, params localipc.S
 				resultErr = errors.Join(resultErr, err)
 			}
 		}
-		if t != nil {
-			if r != nil && !accepted {
+		// On acceptance runScheduledRoot owns the reference through any
+		// implicit successor and its possible rejection.
+		if t != nil && !accepted {
+			if r != nil {
 				t.mu.Lock()
 				if next != nil {
 					t.lease.Store(next.owner)
@@ -332,8 +334,8 @@ func (c *Core) startTurnWithOverrides(command context.Context, params localipc.S
 	if !fresh {
 		state := t.state
 		checkedSeq = state.view.Seq
-		if payload == nil && state.sharedWithdrawn(state.selection) {
-			return noRun, errContextWithdrawn
+		if block := state.reuseBlock(state.selection); payload == nil && block != "" {
+			return noRun, block
 		}
 		if wf != nil && wf.previousRunID != "" {
 			wf.admissionOnly = true
@@ -408,8 +410,8 @@ func (c *Core) startTurnWithOverrides(command context.Context, params localipc.S
 				saved = new(state.rootBackends[identityOf(previous)])
 			}
 		} else {
-			if state.sharedWithdrawn(previous) {
-				return noRun, errContextWithdrawn
+			if block := state.reuseBlock(previous); block != "" {
+				return noRun, block
 			}
 			previousAdapter, known := c.drivers.lookup(previous.Driver)
 			if !known {
@@ -704,22 +706,24 @@ func (c *Core) claimTurn(t *turnTree, fresh bool, path string, info os.FileInfo,
 		return nil, t.problem
 	}
 	if fresh {
-		if t.state != nil {
+		if t.seeded || t.state != nil {
 			return nil, commandError(errStorage, errors.New("new session ID already belongs to a tree"))
 		}
 		t.state = emptyTree(t.id)
 	} else {
-		state, err := c.loadTree(t)
-		if err != nil {
-			return nil, err
-		}
-		if state.workspaceID != id || !workspaceMatches(state.workspace, info, id) {
+		state, err := c.loadTreeChecked(t, func(state *treeState) error {
+			if state.workspaceID == id && workspaceMatches(state.workspace, info, id) {
+				return nil
+			}
 			if c.rootIDForWorkspace(state.workspace) != "" {
 				if m, err := c.RootWorktrees().ByDirectory(state.workspace); err == nil && m.Status == session.RootWorktreeCleaned && m.DirectoryID == state.workspaceID {
-					return nil, rootWorktreeCommandError(ErrRootWorktreeCleaned)
+					return rootWorktreeCommandError(ErrRootWorktreeCleaned)
 				}
 			}
-			return nil, errWorkspaceMismatch
+			return errWorkspaceMismatch
+		})
+		if err != nil {
+			return nil, err
 		}
 		if state.archivedAt != "" {
 			return nil, errSessionArchived
@@ -744,16 +748,20 @@ func (c *Core) claimTurn(t *turnTree, fresh bool, path string, info os.FileInfo,
 }
 
 func (c *Core) Status(params localipc.RunParams) (localipc.StatusResult, error) {
-	state, err := c.lookupRun(params, false)
+	return commandHost{c, c.life}.Status(params)
+}
+
+func (h commandHost) Status(params localipc.RunParams) (localipc.StatusResult, error) {
+	state, err := h.lookupRun(h.command, params, false)
 	return localipc.StatusResult{State: state}, err
 }
 
 func (c *Core) CancelRun(params localipc.RunParams) error {
-	_, err := c.lookupRun(params, true)
+	_, err := c.lookupRun(c.life, params, true)
 	return err
 }
 
-func (c *Core) lookupRun(params localipc.RunParams, cancel bool) (string, error) {
+func (c *Core) lookupRun(ctx context.Context, params localipc.RunParams, cancel bool) (status string, err error) {
 	if !idPattern.MatchString(params.TreeID) || !idPattern.MatchString(params.RunID) {
 		return "", errNotFound
 	}
@@ -768,6 +776,11 @@ func (c *Core) lookupRun(params localipc.RunParams, cancel bool) (string, error)
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	defer func() {
+		if !cancel && err == nil && !c.server.BindHistoryTree(ctx, t.id) {
+			status, err = "", errNotFound
+		}
+	}()
 	if t.problem != nil {
 		if t.state == nil {
 			return "", t.problem

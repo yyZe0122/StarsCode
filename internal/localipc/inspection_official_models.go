@@ -27,6 +27,11 @@ func validDiscoveryTarget(product, id, revision string) bool {
 		(id == "" && revision == "" || driver.ValidMachineID(id) && officialDigest.MatchString(revision))
 }
 
+// The Core checks inherited drivers once it resolves the selected model.
+func validTurnEffort(product, level *string) bool {
+	return level == nil || product == nil || !providerconfig.OfficialEffortDriver(*product) || providerconfig.ValidEffortToken(*level)
+}
+
 func (p OfficialModelsDiscoverParams) Valid() bool {
 	return validDiscoveryTarget(p.Product, p.ProviderID, p.ExpectedRevision) &&
 		(p.InstallationID == "" || p.ProviderID == "" && officialDigest.MatchString(p.InstallationID)) &&
@@ -121,15 +126,11 @@ func (m OfficialModel) valid(product string) bool {
 		m.DefaultEffort != "" && !slices.Contains(m.Efforts, m.DefaultEffort) {
 		return false
 	}
-	var allowed []string
-	switch product {
-	case providerconfig.CodexDriver:
-		allowed = []string{"none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"}
-	case providerconfig.ClaudeDriver:
-		allowed = []string{"low", "medium", "high", "xhigh", "max"}
+	if len(m.Efforts) > providerconfig.MaxOfficialEfforts || len(m.Efforts) != 0 && !providerconfig.OfficialEffortDriver(product) {
+		return false
 	}
 	for n, effort := range m.Efforts {
-		if !slices.Contains(allowed, effort) || slices.Contains(m.Efforts[:n], effort) {
+		if !providerconfig.ValidEffortToken(effort) || slices.Contains(m.Efforts[:n], effort) {
 			return false
 		}
 	}

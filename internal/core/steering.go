@@ -303,7 +303,7 @@ func (c *Core) claimSteer(r *turn) (*driver.Steer, error) {
 	return &driver.Steer{Text: r.steerInputs[id].text, Settle: func(outcome driver.SteerOutcome) error {
 		t.mu.Lock()
 		defer t.mu.Unlock()
-		if t.lease.Load() != r || t.problem != nil || s.steers[id].state != steerSending {
+		if t.lease.Load() != r || t.problem != nil || t.state.steers[id].state != steerSending {
 			return errSteerStale
 		}
 		if _, err := c.commitCleanup(r.root, steerState, steerStateRecord{r.id, id, string(outcome)}); err != nil {

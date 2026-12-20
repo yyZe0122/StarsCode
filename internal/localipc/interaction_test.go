@@ -3,11 +3,135 @@ package localipc
 import (
 	"bytes"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
 	"testing"
 )
+
+func TestQuestionGroupStrictWireAndBudget(t *testing.T) {
+	const row1 = `{"key":"3.1","question":"first","multiple":false,"options":[" A "],"descriptions":["note"],"choice_only":true}`
+	const row2 = `{"key":"3.2","question":"second","multiple":true,"options":["A","B"],"answer_separator":", "}`
+	const a1 = `{"key":"3.1","answer":" A "}`
+	const a2 = `{"key":"3.2","answer":" x,\n;y "}`
+	const rows = `"questions":[` + row1 + "," + row2 + `]`
+	const answers = `"answers":[` + a1 + "," + a2 + `]`
+	request := func(fields string) string {
+		return `{"kind":"request","instance_id":"` + testInstance + `","request_id":"q","method":"answer_question","params":{"tree_id":"` + testTree + `","task_id":"` + testTree + `","question_id":"3",` + fields + `}}`
+	}
+	result := func(fields string) string {
+		return `{"kind":"result","request_id":"q","value":{"interaction":{"kind":"question","tree_id":"` + testTree + `","run_id":"` + testInstance + `","task_id":"` + testTree + `","id":"3","lineage":[{"task_id":"` + testTree + `","admission_seq":"1"}],` + fields + `}}}`
+	}
+	for _, raw := range []string{request(answers), result(rows), result(`"question":"single","multiple":false,"options":["A"],"choice_only":true`), result(`"question":"native","multiple":true,"options":["A","B"]`)} {
+		if _, err := decodeFrame([]byte(raw)); err != nil {
+			t.Fatalf("valid interaction = %v", err)
+		}
+		exact := raw + strings.Repeat(" ", MaxPayloadBytes-len(raw)-(maxRequestID-1))
+		if _, err := decodeFrame([]byte(exact)); err != nil {
+			t.Fatalf("longest request ID budget = %v", err)
+		}
+		if _, err := decodeFrame([]byte(exact + " ")); !errors.Is(err, ErrFrameSize) {
+			t.Fatalf("one byte too large = %v", err)
+		}
+	}
+	reject := func(raw string) {
+		t.Helper()
+		if !json.Valid([]byte(raw)) {
+			t.Fatalf("invalid test input %.160s", raw)
+		}
+		if _, err := decodeFrame([]byte(raw)); err == nil {
+			t.Fatalf("accepted %.500s", raw)
+		}
+	}
+	for _, bad := range []string{
+		rows + `,"multiple":false`, rows + `,"effects":0`, rows + `,"summary":"approval"`, rows + `,"media":[]`, rows + `,"question":"single"`,
+		rows + `,"choice_only":true`, rows + `,"answer_separator":", "`, rows + "," + rows, `"questions":null`, `"questions":[null,` + row2 + `]`, `"questions":[` + row1 + `]`,
+		`"question":"single","multiple":false,"choice_only":true`, `"question":"single","multiple":true,"choice_only":true,"options":["A"]`,
+		`"question":"single","multiple":true,"options":["A","B"],"answer_separator":"; "`,
+	} {
+		reject(result(bad))
+	}
+	for _, change := range [][2]string{
+		{"3.2", "3.1"}, {"3.2", "4.2"}, {`"choice_only":true`, `"choice_only":false`}, {`"choice_only":true`, `"choice_only":null`},
+		{`"note"`, "null"}, {`"note"`, `"more","notes"`}, {`" A "`, "null"}, {`"note"`, `"\ud800"`},
+		{`"question":"first"`, `"question":"first","question":"other"`}, {`"multiple":false`, `"multiple":null`},
+		{`"multiple":false`, `"multiple":true`}, {`"multiple":false`, `"multiple":false,"extra":true`},
+		{`,"answer_separator":", "`, ""}, {`"answer_separator":", "`, `"answer_separator":"; "`}, {`"multiple":true`, `"multiple":false`},
+	} {
+		reject(result(strings.Replace(rows, change[0], change[1], 1)))
+	}
+	for _, bad := range []string{
+		answers + `,"answer":""`, answers + `,"decision":"allow"`, answers + "," + answers, `"answers":null`, `"answers":[]`, `"answers":[null,` + a2 + `]`,
+		`"answers":[` + a1 + `]`, `"answers":[` + a2 + "," + a1 + `]`, `"answer":null`, `"answer":""`, `"answer":"value","answer":"other"`,
+	} {
+		reject(request(bad))
+	}
+	for _, change := range [][2]string{
+		{"3.2", "3.1"}, {"3.2", "4.2"}, {`" A "`, "null"}, {`" A "`, `""`}, {`" A "`, `"\udc00"`},
+		{`" A "`, `" A ","answer":"other"`}, {`" A "`, `" A ","extra":"other"`}, {" A ", strings.Repeat("<", 8193)},
+	} {
+		reject(request(strings.Replace(answers, change[0], change[1], 1)))
+	}
+	p := QuestionParams{TreeID: testTree, TaskID: testTree, QuestionID: "3"}
+	for i := range 4 {
+		p.Answers = append(p.Answers, QuestionAnswer{Key: QuestionKey("3", i), Answer: strings.Repeat("<", 8192)})
+	}
+	frame := mustEncode(t, Request{InstanceID: testInstance, RequestID: strings.Repeat("q", maxRequestID), Method: methodQuestion, Params: p})
+	got, err := ReadFrame(bytes.NewReader(frame))
+	if err != nil || got.(Request).Params.(QuestionParams).Answers[3] != p.Answers[3] || len(frame) > MaxPayloadBytes+frameHeaderSize {
+		t.Fatalf("escaped maximum group = %d bytes, %v", len(frame), err)
+	}
+}
+
+func TestQuestionGroupChecksTypedReceipt(t *testing.T) {
+	const ok = `{"kind":"result","request_id":"q","value":{}}`
+	for _, raw := range []string{`{"kind":"result","request_id":"q","value":{"state":"running"}}`,
+		strings.Replace(ok, `"q"`, `"other"`, 1), `{"kind":"error","request_id":"q","code":"invalid_answer","detail":"private"}`,
+		`{"kind":"error","request_id":"q","code":"not_found"}`, `{"kind":"error","request_id":"q","code":"auth_required"}`} {
+		if err := (CommandReceipt{State: "done", Reply: raw}).QuestionResult("q"); err != (Error{RequestID: "q", Code: "run_unresolved"}) {
+			t.Fatalf("receipt unlocked: %v", err)
+		}
+	}
+	if err := (CommandReceipt{State: "done", Reply: ok}).QuestionResult("q"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+type privateQuestionHost struct{ fakeHost }
+
+func (*privateQuestionHost) GetInteraction(InteractionParams) (InteractionResult, error) {
+	return InteractionResult{}, testRulesDetail{CommandError("interaction_not_pending"), "private prompt"}
+}
+
+func (*privateQuestionHost) AnswerQuestion(p QuestionParams) error {
+	return testRulesDetail{CommandError("invalid_answer"), p.Answers[1].Answer}
+}
+
+func TestQuestionGroupSuppressesPrivateHostDiagnostics(t *testing.T) {
+	s := testServer(t, &privateQuestionHost{}, GroupCore)
+	peer, _ := startPeer(t, s, nil)
+	client, err := NewClient(peer, Hello{Major: ProtocolMajor, Minor: ProtocolMinor, Capabilities: []string{GroupCore}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	sendClient(t, client, "detail", GetInteraction, InteractionParams{TreeID: testTree, TaskID: testTree, Kind: QuestionKind, ID: "3"})
+	if reply := mustError(t, readPeer(t, peer), "detail", "interaction_not_pending"); reply.Detail != "" {
+		t.Fatal("private prompt entered a live error")
+	}
+	sendClient(t, client, "answer", methodQuestion, QuestionParams{TreeID: testTree, TaskID: testTree, QuestionID: "3", Answers: []QuestionAnswer{
+		{Key: "3.1", Answer: "first"}, {Key: "3.2", Answer: "private answer"},
+	}})
+	if reply := mustError(t, readPeer(t, peer), "answer", "invalid_answer"); reply.Detail != "" {
+		t.Fatal("private answer entered a live error")
+	}
+	sendClient(t, client, "read", GetCommandReceipt, GetCommandReceiptParams{OriginInstance: testInstance, RequestID: "answer", Method: methodQuestion})
+	receipt := readPeer(t, peer).(Result).Value.(GetCommandReceiptResult).CommandReceipt
+	if receipt.QuestionResult("answer") != (Error{RequestID: "answer", Code: "invalid_answer"}) || strings.Contains(receipt.Reply, "private") {
+		t.Fatal("private answer entered a stored error")
+	}
+}
 
 func TestHumanInteractionsNegotiationGatesReadsAndWriteReceipts(t *testing.T) {
 	host := &fakeHost{}

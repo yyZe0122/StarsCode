@@ -23,7 +23,8 @@ func schedulerRequest(t *testing.T, r *http.Request) (selectionWireRequest, stri
 	t.Helper()
 	var request selectionWireRequest
 	if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
-		t.Error(err)
+		t.Errorf("mock provider decode (POST=%t, length=%d, cancelled=%t): %v",
+			r.Method == http.MethodPost, r.ContentLength, r.Context().Err() != nil, err)
 		return request, "", providerapi.Message{}
 	}
 	for _, msg := range request.Messages {

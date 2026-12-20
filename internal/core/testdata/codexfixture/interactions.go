@@ -373,6 +373,11 @@ func (f *fakeCodexServer) questions() error {
 	questions := req.params["questions"].([]map[string]any)
 	largeReply := false
 	switch f.setup.Behavior {
+	case "multi-question":
+		req.params["questions"] = append(questions, map[string]any{
+			"id": "  private-key  ", "question": QuestionSentinel + " third", "isOther": false,
+			"options": []map[string]any{{"label": OptionSentinel}, {"label": "  third;\n ", "description": "Third detail"}},
+		})
 	case "secret-question":
 		questions[1]["isSecret"] = true
 	case "duplicate-question":
@@ -381,6 +386,7 @@ func (f *fakeCodexServer) questions() error {
 		questions[1]["question"] = strings.Repeat("中", 1400)
 	case "restricted-question":
 		questions[0]["isOther"] = false
+		req.params["questions"] = questions[:1]
 	case "fallback-question":
 		questions[1]["id"] = "mcp_tool_call_approval_1"
 	case "install-question":

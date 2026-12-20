@@ -36,12 +36,14 @@ func (c *Core) PrepareHandoff(params localipc.PrepareHandoffParams) (localipc.Pr
 	if t.problem != nil {
 		return result, t.problem
 	}
-	state, err := c.loadTree(t)
+	state, err := c.loadTreeChecked(t, func(s *treeState) error {
+		if s.workspaceID != id || !workspaceMatches(s.workspace, info, id) {
+			return errWorkspaceMismatch
+		}
+		return nil
+	})
 	if err != nil {
 		return result, err
-	}
-	if state.workspaceID != id || !workspaceMatches(state.workspace, info, id) {
-		return result, errWorkspaceMismatch
 	}
 	if t.lease.Load() != nil {
 		return result, errRunBusy
@@ -107,7 +109,7 @@ func supportsHandoff(adapter driverAdapter) bool {
 func (s *treeState) handoffSwitch(target driver.Selection) bool {
 	source := s.selection
 	return source.Driver != target.Driver || source.Model != target.Model ||
-		sharedKey(source) == sharedKey(target) && s.sharedWithdrawn(source)
+		sharedKey(source) == sharedKey(target) && s.reuseBlock(source) != ""
 }
 
 // This prefix is part of the confirmed body even when the user replaces

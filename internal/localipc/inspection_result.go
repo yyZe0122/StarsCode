@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"regexp"
+	"runtime"
 	"slices"
 	"strings"
 	"unicode"
@@ -94,7 +95,7 @@ func decodeInspectionResult(value object, method string) (any, error) {
 		if !takeNullable(o, "update_available", &r.UpdateAvailable) || o.decode(map[string]any{
 			"product": &r.Product, "local": &r.Local, "verified_version": &r.VerifiedVersion,
 			"compatibility": &r.Compatibility, "upstream": &r.Upstream,
-		}, map[string]any{"failure": &r.Failure}) != nil || r.Failure != nil && r.Local.State == "detected" && r.Compatibility != "unverified" && r.Upstream.Reason == "" || !slices.Contains([]string{"verified", "unverified", "unknown"}, r.Compatibility) ||
+		}, map[string]any{"failure": &r.Failure}) != nil || r.Failure != nil && r.Local.State == "detected" && r.Compatibility != "unverified" && r.Upstream.Reason == "" ||
 			!validCLIProduct(r) || (r.UpdateAvailable != nil) != (r.Local.Version != "" && r.Upstream.Version != "") {
 			return nil, errInspectionResult
 		}
@@ -186,17 +187,33 @@ func validModelIDs(ids []string) bool {
 
 var cliVersion = regexp.MustCompile(`^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$`)
 
+// A package declaring the protocol baseline cannot verify the native image.
+func (r LocalCLI) Compatibility(reference string) string {
+	switch {
+	case r.State != "detected":
+		return "unknown"
+	case r.Version != reference:
+		return "unverified"
+	case r.SHA256 == "match":
+		return "verified"
+	default:
+		return "unknown"
+	}
+}
+
 func validCLIProduct(r OfficialCLICheckReport) bool {
+	if r.Compatibility != r.Local.Compatibility(r.VerifiedVersion) {
+		return false
+	}
 	switch r.Product {
 	case "codex", "claude":
 		if r.Local.SHA256 == "not_applicable" {
-			return cliVersion.MatchString(r.VerifiedVersion)
+			return r.Local.State != "unsupported" && cliVersion.MatchString(r.VerifiedVersion)
 		}
 		fallthrough
 	case "kimi-code", "antigravity":
 		return r.Local.SHA256 != "not_applicable" && cliVersion.MatchString(r.VerifiedVersion) &&
-			(r.Local.State == "detected") == (r.Local.SHA256 == "match") &&
-			(r.Local.State != "detected" || r.Local.Version == r.VerifiedVersion)
+			(r.Product != "kimi-code" || r.Local.Verification != "windows_signature") && r.Compatibility != "unverified"
 	case "", "acp":
 		// An ACP instance without a named product has no version evidence.
 		return r.Local.State == "unsupported" && r.Local.SHA256 == "not_applicable" && r.VerifiedVersion == "" && r.Upstream.State == "unsupported"
@@ -232,13 +249,28 @@ func (r OfficialSetupCheckReport) valid() bool {
 
 func (r *LocalCLI) UnmarshalJSON(raw []byte) error {
 	o, err := parseObject(raw)
-	if err != nil || o.decode(map[string]any{"state": &r.State, "sha256": &r.SHA256}, map[string]any{"version": &r.Version}) != nil ||
-		!slices.Contains([]string{"detected", "missing", "unsafe", "unknown", "unsupported"}, r.State) ||
-		!slices.Contains([]string{"match", "mismatch", "unsupported_platform", "unknown", "not_applicable"}, r.SHA256) ||
+	*r = LocalCLI{}
+	if err != nil || o.decode(map[string]any{"state": &r.State, "sha256": &r.SHA256},
+		map[string]any{"version": &r.Version, "verification": &r.Verification}) != nil ||
 		(r.State == "detected") != (o["version"] != nil) || o["version"] != nil && !cliVersion.MatchString(r.Version) {
 		return errInspectionResult
 	}
-	return nil
+	switch {
+	case r.State == "detected" && r.SHA256 == "match":
+		if r.Verification == "known_sha256" || r.Verification == "windows_signature" && runtime.GOOS == "windows" {
+			return nil
+		}
+	case o["verification"] != nil:
+		if r.State == "unknown" && r.SHA256 == "unknown" && r.Verification == "read_failed" {
+			return nil
+		}
+	case r.SHA256 == "not_applicable" && slices.Contains([]string{"detected", "missing", "unsafe", "unknown", "unsupported"}, r.State),
+		r.SHA256 == "unknown" && (r.State == "missing" || r.State == "unsafe" || r.State == "unknown"),
+		r.SHA256 == "mismatch" && r.State == "unknown",
+		r.SHA256 == "unsupported_platform" && r.State == "unsupported":
+		return nil
+	}
+	return errInspectionResult
 }
 
 func (r *UpstreamCLI) UnmarshalJSON(raw []byte) error {

@@ -23,10 +23,10 @@ func (s *Server) BindHistoryTree(ctx context.Context, treeID string) bool {
 		return true
 	}
 	value, ok := s.trees.Load(treeID)
-	if ok {
+	if ok && h.tree == nil {
 		h.tree = value.(*tree)
 	}
-	return ok
+	return ok && h.tree == value
 }
 
 func (c *serverConn) readHistory(ctx context.Context, id, treeID string, run func(context.Context) (any, error)) {
@@ -34,12 +34,7 @@ func (c *serverConn) readHistory(ctx context.Context, id, treeID string, run fun
 }
 
 func (c *serverConn) readTreeReply(ctx context.Context, id, treeID, removedCode string, run func(context.Context) (any, error)) {
-	h := &historyReply{id: id, removedCode: removedCode}
-	ctx = context.WithValue(ctx, historyReplyKey{}, h)
-	c.readReply(id, h, false, func() (any, error) {
-		// A host with pre-seeded trees can use the original generation
-		// directly. Never look up a replacement after the host returns.
-		c.server.BindHistoryTree(ctx, treeID)
+	c.readProjection(ctx, id, treeID, removedCode, func(ctx context.Context, h *historyReply) (any, error) {
 		value, err := run(ctx)
 		if page, ok := value.(ReadSharedContextResult); ok {
 			h.head = page.SharedContext.HeadSeq
@@ -51,5 +46,16 @@ func (c *serverConn) readTreeReply(ctx context.Context, id, treeID, removedCode 
 			return nil, CommandError(removedCode)
 		}
 		return value, err
+	})
+}
+
+func (c *serverConn) readProjection(ctx context.Context, id, treeID, removedCode string, run func(context.Context, *historyReply) (any, error)) {
+	h := &historyReply{id: id, removedCode: removedCode}
+	ctx = context.WithValue(ctx, historyReplyKey{}, h)
+	c.readReply(id, h, false, func() (any, error) {
+		// A host with pre-seeded trees can use the original generation
+		// directly. Never look up a replacement after the host returns.
+		c.server.BindHistoryTree(ctx, treeID)
+		return run(ctx, h)
 	})
 }

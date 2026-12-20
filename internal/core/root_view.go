@@ -9,6 +9,11 @@ import (
 
 // RootView returns the current committed root and its subscription boundary.
 func (c *Core) RootView(params localipc.RootViewParams) (localipc.RootViewResult, error) {
+	return commandHost{c, c.life}.RootView(params)
+}
+
+func (h commandHost) RootView(params localipc.RootViewParams) (localipc.RootViewResult, error) {
+	c := h.Core
 	var result localipc.RootViewResult
 	if !c.beginActivity() {
 		return result, errClosing
@@ -103,6 +108,9 @@ func (c *Core) RootView(params localipc.RootViewParams) (localipc.RootViewResult
 			snapshot.RootReply = localipc.RootReply{Text: reply.Text, Truncated: reply.Truncated}
 			break
 		}
+	}
+	if !c.server.BindHistoryTree(h.command, t.id) {
+		return result, errNotFound
 	}
 	return localipc.RootViewResult{RootView: snapshot}, nil
 }

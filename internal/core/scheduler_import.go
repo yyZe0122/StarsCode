@@ -20,6 +20,10 @@ func (c *Core) importResolver(call *scheduledCall, backend string) driver.Resolv
 		}
 		t := call.run.tree
 		t.mu.Lock()
+		if t.lease.Load() != call.run {
+			t.mu.Unlock()
+			return driver.Handoff{}, context.Canceled
+		}
 		a := t.state.handoffs[call.ref.RunID]
 		t.mu.Unlock()
 		row := compactedRecord{RunID: call.ref.RunID, TaskID: call.ref.TaskID, StartSeq: call.ref.Seq, BackendRef: backend, ConfirmationSHA256: a.record.ConfirmationSHA256}

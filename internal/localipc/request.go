@@ -170,6 +170,9 @@ func decodeRequest(o object, mode requestParamsMode, frameBytes int) (Frame, err
 	if !validRequestID(req.RequestID) {
 		return nil, errors.New("localipc: invalid request_id")
 	}
+	if interactionMethod(req.Method) && payloadBytes+maxRequestID-len(req.RequestID) > MaxPayloadBytes {
+		return nil, ErrFrameSize
+	}
 	if req.Method == WorkflowStart && payloadBytes > MaxPayloadBytes {
 		fields, err := parseObject(raw)
 		if err != nil || payloadBytes-encodedTextBytes(fields["input"]) > MaxPayloadBytes {
@@ -180,7 +183,7 @@ func decodeRequest(o object, mode requestParamsMode, frameBytes int) (Frame, err
 		return nil, ErrFrameSize
 	}
 	if chunkedUpload(req.Method) && frameBytes > MaxPayloadBytes ||
-		(checkpointMethod(req.Method) || workspaceGitMethod(req.Method) || rootWorktreeMethod(req.Method) || rootTurnsMethod(req.Method)) && frameBytes+maxRequestID-len(req.RequestID) > MaxPayloadBytes {
+		(req.Method == ListWorkflowSessions || checkpointMethod(req.Method) || workspaceGitMethod(req.Method) || rootWorktreeMethod(req.Method) || rootTurnsMethod(req.Method)) && frameBytes+maxRequestID-len(req.RequestID) > MaxPayloadBytes {
 		if !deferParams {
 			return nil, ErrFrameSize
 		}
@@ -347,6 +350,8 @@ func decodeParams(method string, o object, raw json.RawMessage) (any, error) {
 		return decodeProfileUsageParams(o)
 	case ListWorkflowRuns:
 		return decodeListWorkflowRunsParams(o)
+	case ListWorkflowSessions:
+		return decodeListWorkflowSessionsParams(o)
 	case TurnDiff, RewindPreview, RewindApply, WorkflowGatePreview, WorkflowGateAnswer:
 		if !pairedSurrogates(raw) {
 			return nil, errCheckpoint
@@ -400,14 +405,7 @@ func decodeParams(method string, o object, raw json.RawMessage) (any, error) {
 		}
 		return p, checkTreeID(p.TreeID)
 	case methodQuestion:
-		var p QuestionParams
-		err := o.decode(map[string]any{
-			"tree_id": &p.TreeID, "task_id": &p.TaskID, "question_id": &p.QuestionID, "answer": (*unicodeText)(&p.Answer),
-		}, nil)
-		if err != nil {
-			return nil, err
-		}
-		return p, checkTreeID(p.TreeID)
+		return decodeQuestionParams(o)
 	case methodSubscribe:
 		var p SubscribeParams
 		err := o.decode(map[string]any{"tree_id": &p.TreeID, "after_seq": (*wireSequence)(&p.AfterSeq)}, nil)
@@ -468,6 +466,9 @@ func decodeStartTurn(o object, payloadBytes int) (StartTurnParams, error) {
 	}
 	if p.Effort != nil && !pairedSurrogates(o["effort"]) || p.Role != nil && !pairedSurrogates(o["role"]) {
 		return p, errFrameUTF8
+	}
+	if !validTurnEffort(p.Driver, p.Effort) {
+		return p, CommandError(driver.InvalidSelection)
 	}
 	if err := p.ValidatePermissionTier(); err != nil {
 		return p, err
@@ -570,8 +571,8 @@ func decodeResult(o object, frameBytes int) (Frame, error) {
 		result.Value, err = v, v.validate()
 	case len(value) == 0:
 		result.Value = Empty{}
-	case value["model_usage"] != nil || value["usage"] != nil || value["runs"] != nil:
-		if frameBytes > MaxPayloadBytes {
+	case value["model_usage"] != nil || value["usage"] != nil || value["runs"] != nil || value["workflow_sessions"] != nil:
+		if frameBytes > MaxPayloadBytes || value["workflow_sessions"] != nil && frameBytes+maxRequestID-len(result.RequestID) > MaxPayloadBytes {
 			return nil, ErrFrameSize
 		}
 		result.Value, err = decodeExecutionIndexResult(value)
@@ -696,6 +697,9 @@ func decodeResult(o object, frameBytes int) (Frame, error) {
 		}
 		result.Value, err = decodeHistoryInputReadResult(value)
 	case value["interaction"] != nil:
+		if payloadBytes+maxRequestID-len(result.RequestID) > MaxPayloadBytes {
+			return nil, ErrFrameSize
+		}
 		var detail InteractionResult
 		err = value.decode(map[string]any{"interaction": &detail.Interaction}, nil)
 		if len(detail.Interaction.Media) != 0 && frameBytes > MaxPayloadBytes {
@@ -873,10 +877,15 @@ func (s *Server) registerWrite(req Request) (*receipt, string) {
 	return s.admitWrite(req, grants, handoffError)
 }
 
-func executeWrite(ctx context.Context, host Host, req Request) (any, error) {
+func scopedHost(ctx context.Context, host Host) Host {
 	if scoped, ok := host.(interface{ CommandHost(context.Context) Host }); ok {
-		host = scoped.CommandHost(ctx)
+		return scoped.CommandHost(ctx)
 	}
+	return host
+}
+
+func executeWrite(ctx context.Context, host Host, req Request) (any, error) {
+	host = scopedHost(ctx, host)
 	switch p := req.Params.(type) {
 	case CheckpointParams:
 		return checkedCheckpoint(host, ctx, req.Method, p)
@@ -954,7 +963,11 @@ func executeWrite(ctx context.Context, host Host, req Request) (any, error) {
 	case ApprovalParams:
 		return Empty{}, host.AnswerApproval(p)
 	case QuestionParams:
-		return Empty{}, host.AnswerQuestion(p)
+		err := host.AnswerQuestion(p)
+		if p.Answers != nil {
+			err = questionError(methodQuestion, err)
+		}
+		return Empty{}, err
 	default:
 		panic("localipc: write with unregistered parameter type")
 	}

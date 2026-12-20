@@ -37,6 +37,10 @@ func (h HelloAck) Allows(method string) bool {
 		// The connection owner checks the specific subscription before cancelling.
 		return slices.ContainsFunc(spec.SubscriptionMethods, h.Allows)
 	}
+	// Every cross-project session query includes view, even before decoding.
+	if method == ListWorkflowSessions && !allowsField(h.Capabilities, method, "view") {
+		return false
+	}
 	return slices.Contains(h.Capabilities, spec.Group) || spec.Connection == "either"
 }
 
@@ -149,7 +153,6 @@ type Server struct {
 	interactions interactionHost
 	handoffs     handoffHost
 	latestRoot   latestRootHost
-	rootView     rootViewHost
 	listRoots    listRootsHost
 	rootHistory  rootHistoryHost
 	taskHistory  taskHistoryHost
@@ -171,6 +174,7 @@ type Server struct {
 	writeMu sync.Mutex
 	writes  map[string]*receipt
 	trees   sync.Map // tree ID -> *tree
+	pinTree func(context.Context, string, func() bool) func()
 }
 
 // Each advertised group must have a complete implementation before any
@@ -260,7 +264,7 @@ func NewServer(instanceID string, mode Mode, capabilities []string, host Host, d
 	}
 	return &Server{
 		db: db, mode: mode, instanceID: instanceID, capabilities: capabilities, host: host, rules: core, interactions: core,
-		handoffs: core, latestRoot: core, rootView: core, listRoots: core, rootHistory: core, now: time.Now,
+		handoffs: core, latestRoot: core, listRoots: core, rootHistory: core, now: time.Now,
 		catalog: profiles, manage: profiles, probe: inspection, discover: inspection, preset: inspection, refresh: inspection, checkCLI: inspection,
 		cliManage: inspection, checkSetup: inspection, cliModels: inspection, acpInspector: inspection, logs: logs, index: core, taskHistory: core, writes: make(map[string]*receipt),
 	}, nil
@@ -413,7 +417,7 @@ type outbound struct {
 	stream      *rootStream // at most one ready marker per physical subscription
 	count       int
 	streamEnd   bool
-	sent        chan struct{} // A workflow reader waits for its previous frame.
+	sent        chan bool // False if deletion replaced the workflow frame.
 	removedCode string
 	head        int64
 	terminal    bool
@@ -694,17 +698,14 @@ func (c *serverConn) dispatch(ctx context.Context, req Request) error {
 		c.reply(fixedFrame(Result{RequestID: req.RequestID, Value: Empty{}}))
 	case methodStatus:
 		p := req.Params.(RunParams)
-		c.readCommand(req.RequestID, func() (any, error) {
-			status, err := c.server.host.Status(p)
+		c.readProjection(ctx, req.RequestID, p.TreeID, "not_found", func(ctx context.Context, h *historyReply) (any, error) {
+			status, err := scopedHost(ctx, c.server.host).Status(p)
 			// A terminal status is visible after publication. Capture a finite
 			// stream boundary even when the delivery window is awaiting ACKs.
-			if err == nil && status.State != "running" {
-				if value, ok := c.server.trees.Load(p.TreeID); ok {
-					t := value.(*tree)
-					t.mu.Lock()
-					status.HeadSeq = t.head
-					t.mu.Unlock()
-				}
+			if err == nil && status.State != "running" && h.tree != nil {
+				h.tree.mu.Lock()
+				status.HeadSeq = h.tree.head
+				h.tree.mu.Unlock()
 			}
 			return status, err
 		})
@@ -743,8 +744,8 @@ func (c *serverConn) dispatch(ctx context.Context, req Request) error {
 		if err != nil {
 			return err
 		}
-		c.readCommand(req.RequestID, func() (any, error) {
-			result, err := c.server.rootView.RootView(params)
+		c.readProjection(ctx, req.RequestID, params.TreeID, "not_found", func(ctx context.Context, _ *historyReply) (any, error) {
+			result, err := scopedHost(ctx, c.server.host).(rootViewHost).RootView(params)
 			if err == nil && result.RootView.TreeID != params.TreeID {
 				return nil, CommandError("invalid_result")
 			}
@@ -798,6 +799,12 @@ func (c *serverConn) dispatch(ctx context.Context, req Request) error {
 		}
 		c.readCommand(req.RequestID, func() (any, error) {
 			v, err := c.server.interactions.GetInteraction(params)
+			if params.Kind == QuestionKind {
+				if err == nil && v.Interaction.InteractionParams != params {
+					return nil, CommandError("invalid_result")
+				}
+				return v, questionError(GetInteraction, err)
+			}
 			if !slices.Contains(c.capabilities, GroupMedia) {
 				v.Interaction.Media = nil
 				return v, err
@@ -978,7 +985,7 @@ func (c *serverConn) dispatchSubscription(ctx context.Context, req Request) {
 	}
 	switch params := req.Params.(type) {
 	case SubscribeParams:
-		reply, t = c.subscribe(req.RequestID, params)
+		reply, t = c.subscribe(ctx, req.RequestID, params)
 	case WorkflowSubscribeParams:
 		c.subscribeWorkflow(ctx, req.RequestID, key, params)
 		return
@@ -1191,7 +1198,8 @@ func (c *serverConn) writeLoop() {
 		if !job.terminal && !c.isSending() {
 			continue
 		}
-		if err := c.writeOutbound(job); err != nil {
+		sent, err := c.writeOutbound(job)
+		if err != nil {
 			c.stop(err)
 			return
 		}
@@ -1204,7 +1212,7 @@ func (c *serverConn) writeLoop() {
 			<-c.previewBusy
 		}
 		if job.sent != nil {
-			job.sent <- struct{}{}
+			job.sent <- sent
 		}
 		if job.terminal {
 			c.stop(Error{Code: "protocol_error"})
@@ -1213,20 +1221,20 @@ func (c *serverConn) writeLoop() {
 	}
 }
 
-func (c *serverConn) writeOutbound(job outbound) error {
+func (c *serverConn) writeOutbound(job outbound) (bool, error) {
 	if job.logControl != nil {
 		job.reply = c.logsControl(*job.logControl)
 	}
 	if job.tree == nil {
-		return c.wire.write(job.reply, time.Time{})
+		return true, c.wire.write(job.reply, time.Time{})
 	}
 	if sent, err := c.writeTreeFrame(job); err != nil || sent || job.stream != nil {
-		return err
+		return sent, err
 	}
 	if job.removedCode != "" {
-		return c.wire.write(errorReply(job.id, job.removedCode), time.Time{})
+		return false, c.wire.write(errorReply(job.id, job.removedCode), time.Time{})
 	}
-	return c.wire.write(errorReply(job.id, "tree_not_found"), time.Time{})
+	return false, c.wire.write(errorReply(job.id, "tree_not_found"), time.Time{})
 }
 
 // Check each frame after encoding and deadline setup, including a prefix the
@@ -1403,8 +1411,17 @@ func (c *Client) Send(id, method string, params any) error {
 			return err
 		}
 	}
+	var groupAnswer bool
+	if method == methodQuestion {
+		if err := checkTypedRequestParams(params, func(p QuestionParams) error {
+			groupAnswer = p.Answers != nil
+			return nil
+		}); err != nil {
+			return err
+		}
+	}
 	var interaction InteractionParams
-	if method == GetInteraction && readMedia {
+	if method == GetInteraction {
 		if err := checkTypedRequestParams(params, func(p InteractionParams) error {
 			interaction = p
 			return nil
@@ -1523,7 +1540,9 @@ func (c *Client) Send(id, method string, params any) error {
 		c.privateRequests.Store(id, taskHistory)
 	} else if shared.method != "" {
 		c.privateRequests.Store(id, shared)
-	} else if method == GetInteraction && readMedia {
+	} else if groupAnswer {
+		c.privateRequests.Store(id, methodQuestion)
+	} else if method == GetInteraction && (readMedia || interaction.Kind == QuestionKind) {
 		c.privateRequests.Store(id, interaction)
 	} else if turn != nil {
 		c.privateRequests.Store(id, *turn)
@@ -1543,6 +1562,9 @@ func (c *Client) Send(id, method string, params any) error {
 	if err := c.wire.write(frame, time.Time{}); err != nil {
 		c.privateRequests.Delete(id)
 		_ = c.Close()
+		if groupAnswer {
+			return Error{RequestID: id, Code: CodeRunUnresolved}
+		}
 		return err
 	}
 	return nil
@@ -1590,6 +1612,10 @@ func (c *Client) ProfileUsage(id string, params ProfileUsageParams) error {
 
 func (c *Client) ListWorkflowRuns(id string, params ListWorkflowRunsParams) error {
 	return c.Send(id, ListWorkflowRuns, params)
+}
+
+func (c *Client) ListWorkflowSessions(id string, params ListWorkflowSessionsParams) error {
+	return c.Send(id, ListWorkflowSessions, params)
 }
 
 func (c *Client) WorkspaceDiff(id string, params WorkspaceDiffParams) error {
@@ -1678,6 +1704,12 @@ func (c *Client) Read() (Frame, error) {
 		switch f := frame.(type) {
 		case Result:
 			method, _ := c.privateRequests.LoadAndDelete(f.RequestID)
+			if method == methodQuestion {
+				if _, ok := f.Value.(Empty); !ok || frameBytes > maxReceiptBytes {
+					return Error{RequestID: f.RequestID, Code: CodeRunUnresolved}, nil
+				}
+				return f, nil
+			}
 			if want, ok := method.(turnReply); ok {
 				started, ok := f.Value.(StartTurnResult)
 				if !ok || frameBytes > maxReceiptBytes || started.RunID == "" || want.mediaPrivacy && !hexIDPattern.MatchString(started.RunID) ||
@@ -1707,6 +1739,9 @@ func (c *Client) Read() (Frame, error) {
 				return Error{RequestID: f.RequestID, Code: "protocol_error"}, nil
 			}
 			if page, ok := f.Value.(ListWorkspacesResult); ok && !page.matchesProjects(c.ack.Allows(RootWorktreeBranches)) {
+				return Error{RequestID: f.RequestID, Code: "protocol_error"}, nil
+			}
+			if page, ok := f.Value.(WorkflowSessionsPage); ok && !page.matchesConnection(c.ack) {
 				return Error{RequestID: f.RequestID, Code: "protocol_error"}, nil
 			}
 			sessions, listed := method.(sessionListReply)
@@ -1748,7 +1783,7 @@ func (c *Client) Read() (Frame, error) {
 			switch value := f.Value.(type) {
 			case OfficialQuotaReadResult, ConfigGetResult, ModelRuleGetResult, ModelRulePreviewResult, ModelRuleSaveResult,
 				ProfileGetResult, ProfilePreflightResult, WorkflowsListResult, WorkflowGetResult, WorkflowWriteResult, WorkflowPreflightResult,
-				WorkflowViewResult, WorkflowSubscribeResult, UsagePage, ModelUsagePage, WorkflowRunsPage, MediaUploadResult, MediaUploadBeginResult, MediaUploadChunkResult,
+				WorkflowViewResult, WorkflowSubscribeResult, UsagePage, ModelUsagePage, WorkflowRunsPage, WorkflowSessionsPage, MediaUploadResult, MediaUploadBeginResult, MediaUploadChunkResult,
 				CheckpointResult, RootWorktreeBranchesResult, RootWorktreeCreateResult, RootWorktreeDiffResult, RootWorktreeCleanResult,
 				MediaUploadCommitResult, MediaStatResult, MediaReadResult, MediaExportResult, WorkspaceDiffResult, WorkspaceGitSummaryResult,
 				RootTurnsResult, RootTurnItemsResult, TaskHistoryResult, ReadSharedContextResult, SteerTurnResult, TurnSteersResult:
@@ -1763,7 +1798,7 @@ func (c *Client) Read() (Frame, error) {
 					return f, nil
 				}
 			case InteractionResult:
-				if !dedicated && len(value.Interaction.Media) == 0 {
+				if !dedicated && len(value.Interaction.Media) == 0 && value.Interaction.Kind != QuestionKind {
 					return f, nil
 				}
 			case Empty:
@@ -1799,6 +1834,12 @@ func (c *Client) Read() (Frame, error) {
 			}
 		case Error:
 			method, _ := c.privateRequests.LoadAndDelete(f.RequestID)
+			if method == methodQuestion {
+				if frameBytes > maxReceiptBytes || !slices.Contains(Methods[methodQuestion].Errors, f.Code) {
+					return Error{RequestID: f.RequestID, Code: CodeRunUnresolved}, nil
+				}
+				return Error{RequestID: f.RequestID, Code: f.Code}, nil
+			}
 			if want, ok := method.(sharedContextReply); ok {
 				if want.method == UpdateSharedContext && frameBytes > maxReceiptBytes {
 					return Error{RequestID: f.RequestID, Code: "run_unresolved"}, nil

@@ -171,6 +171,11 @@ func TestWorkflowControlModelAndTerminate(t *testing.T) {
 		t.Fatal(err)
 	}
 	requireCode(t, c.WorkflowDecide(p), errWorkflowDecisionConflict)
+	page, err := c.ListWorkflowSessions(t.Context(), localipc.ListWorkflowSessionsParams{View: "ended"})
+	if err != nil || page.Partial || len(page.WorkflowSessions) != 1 || page.WorkflowSessions[0].Status != "terminated" ||
+		page.WorkflowSessions[0].WorkspaceProject != (localipc.WorkspaceProject{}) || page.WorkflowSessions[0].Title != "start" {
+		t.Fatalf("ephemeral workflow termination: %+v %v", page, err)
+	}
 	if !tree.state.workflow.Terminated || tree.state.workflow.TotalAttempts != 3 || len(calls) != 0 ||
 		!maps.Equal(home, indexFiles(t, config)) || !maps.Equal(work, indexFiles(t, dir)) {
 		t.Fatal("termination ran another turn or ephemeral control wrote files")

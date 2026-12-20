@@ -109,6 +109,9 @@ func (c *Core) switchedTaskStart(call *scheduledCall, start int64) func(driver.R
 	return func(summary driver.RuleSummary) (driver.RuleReceipt, error) {
 		t.mu.Lock()
 		defer t.mu.Unlock()
+		if t.lease.Load() != call.run {
+			return nil, driver.RulesError
+		}
 		starts := t.state.ruleStarts[ref.RunID]
 		i := nextRuleStart(starts, start-1)
 		if started || i == len(starts) || starts[i].seq != start || starts[i].taskID != ref.TaskID || starts[i].ended ||

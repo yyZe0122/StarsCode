@@ -169,8 +169,8 @@ func (s *treeState) checkHandoffPlan(row startRecord, next driver.Selection) err
 		}
 		return nil
 	}
-	if (h.Action == "replace") != (h.Delivery.Import != nil) || !ruleHashPattern.MatchString(h.Delivery.PolicySHA256) ||
-		row.Budget == nil || h.Delivery.BudgetSHA256 != row.Budget.handoffHash() {
+	if next.Role != s.selection.Role || (h.Action == "replace") != (h.Delivery.Import != nil) ||
+		!ruleHashPattern.MatchString(h.Delivery.PolicySHA256) || row.Budget == nil || h.Delivery.BudgetSHA256 != row.Budget.handoffHash() {
 		return driver.InvalidHandoff
 	}
 	if err := s.checkSharedDelivery(next, h.Delivery); err != nil {
@@ -234,6 +234,52 @@ func (s *treeState) checkHandoffPlan(row startRecord, next driver.Selection) err
 func (s *treeState) handoffReady() bool {
 	attempt, ok := s.handoffs[s.active]
 	return !ok || attempt.appliedSeq != 0
+}
+
+func (s *treeState) finishHandoff(row finishRecord) {
+	a, ok := s.handoffs[row.RunID]
+	if !ok {
+		return
+	}
+	switch {
+	case a.appliedSeq != 0:
+		if row.Error == string(driver.HandoffHistoryUnverified) {
+			a.reason = row.Error
+		}
+	case row.RunResolution == manualLostRun:
+		// Manual settlement says nothing about delivery. Official drivers
+		// record a model call before dispatch. Native appends the question
+		// before its first model call, once the root and rules are ready.
+		root := s.calls[s.view.TreeID]
+		possible := root.mainCall != 0
+		if a.record.Action == "replace" {
+			possible = a.product != nil
+		} else if a.target.Driver == driver.NativeID {
+			possible = root.started && s.rulesReady(s.view.TreeID)
+		}
+		if possible {
+			a.reason = string(driver.HandoffUnconfirmed)
+		}
+	default:
+		switch row.Error {
+		case string(driver.HandoffResumeUnverified), string(driver.HandoffContextOverflow), string(driver.HandoffUnconfirmed):
+			a.reason = row.Error
+		}
+	}
+	s.handoffs[row.RunID] = a
+}
+
+// The last effective run belongs to this exact reference, even after
+// switching away. A failed attempt to replace it cannot change its status.
+func (s *treeState) reuseBlock(previous driver.Selection) localipc.CommandError {
+	if s.sharedWithdrawn(previous) {
+		return errContextWithdrawn
+	}
+	bound := s.rootBackends[identityOf(previous)]
+	if s.handoffs[bound.effectiveRun].reason == string(driver.HandoffHistoryUnverified) {
+		return localipc.CommandError(driver.HandoffHistoryUnverified)
+	}
+	return ""
 }
 
 func (s *treeState) backendRefUsed(excludeTask string, selection driver.Selection, scope officialScope) bool {

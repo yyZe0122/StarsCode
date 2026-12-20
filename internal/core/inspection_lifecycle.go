@@ -15,6 +15,7 @@ import (
 
 type inspection struct {
 	core       *Core
+	generation uint64
 	slot       string
 	providerID string
 	ctx        context.Context
@@ -112,11 +113,13 @@ func (i *inspection) readTarget(expectedRevision string,
 	if err := i.interrupted(); err != nil {
 		return providerconfig.InspectionTarget{}, "", err
 	}
-	in, err := providerconfig.ReadInputs(c.configDir)
+	in, err := c.readConfigInputs()
 	if err != nil {
 		return providerconfig.InspectionTarget{}, "", configFailure(err)
 	}
 	revision := in.Revision(c.configKey[:])
+	c.inspectionRevision = revision
+	i.generation = c.quotaGeneration
 	if expectedRevision != "" && expectedRevision != revision {
 		return providerconfig.InspectionTarget{}, "", localipc.CommandError("config_conflict")
 	}

@@ -107,7 +107,7 @@ func (c *serverConn) dispatchWorkflowView(ctx context.Context, req Request) erro
 		return err
 	}
 	if p, ok := params.(WorkflowViewParams); ok {
-		c.readCommand(req.RequestID, func() (any, error) {
+		c.readProjection(ctx, req.RequestID, p.TreeID, "not_found", func(ctx context.Context, _ *historyReply) (any, error) {
 			v, err := c.server.host.(workflowsViewHost).WorkflowView(ctx, p)
 			if err == nil && !p.viewReply().matches(v) {
 				return nil, CommandError("invalid_result")

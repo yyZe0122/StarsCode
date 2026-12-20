@@ -238,7 +238,8 @@ func checkedTreePayload(view treeProjection, typ string, original any, raw json.
 		if row.ReclaimError != "" {
 			encode, row.ReclaimError = true, "reclaim_failed"
 		}
-		if row.Error != "" && !validHandoffFinishError(row.State, row.Error, false) && row.Error != "workflow_turn_failed" && row.Error != "steered_turn_failed" {
+		if row.Error != "" && !validHandoffFinishError(row.State, row.Error, false) &&
+			row.Error != string(driver.HandoffHistoryUnverified) && row.Error != "workflow_turn_failed" && row.Error != "steered_turn_failed" {
 			encode, row.Error = true, "turn_failed"
 		}
 		row.NeedsDecision, row.WorkflowResolution, row.Media = nil, nil, nil

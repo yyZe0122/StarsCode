@@ -49,7 +49,7 @@ func (s candidateStep) safeTaskTarget(snapshot *providerconfig.Snapshot) bool {
 
 // Only explicit entries in this turn's catalog are advertised.
 // Do not resolve credentials, follow wire aliases or inspect the backend.
-func catalogTaskModel(snapshot *providerconfig.Snapshot, inst providerconfig.CatalogInstance, key string) (taskModel, bool) {
+func (c *Core) catalogTaskModel(snapshot *providerconfig.Snapshot, inst providerconfig.CatalogInstance, key string) (taskModel, bool) {
 	ref := inst.ID + "/" + key
 	row := taskModel{Model: ref, Driver: inst.Driver, Efforts: []string{}}
 	_, listed := inst.Models[key]
@@ -59,7 +59,7 @@ func catalogTaskModel(snapshot *providerconfig.Snapshot, inst providerconfig.Cat
 		!step.safe(snapshot) || strings.ContainsAny(ref, "?#") {
 		return row, false
 	}
-	for _, effort := range inst.Efforts[key] {
+	for _, effort := range c.declaredEfforts(snapshot.SavedRevision, inst, key) {
 		step.Effort = effort
 		if step.safeTaskTarget(snapshot) && !strings.ContainsAny(effort, "/?#") {
 			row.Efforts = append(row.Efforts, effort)
@@ -70,7 +70,7 @@ func catalogTaskModel(snapshot *providerconfig.Snapshot, inst providerconfig.Cat
 	return row, len(data) <= taskModelPageBytes
 }
 
-func checkTaskTarget(snapshot *providerconfig.Snapshot, selected driver.Selection, effort *string) error {
+func (c *Core) checkTaskTarget(snapshot *providerconfig.Snapshot, selected driver.Selection, effort *string) error {
 	provider, key, _ := driver.SplitModelRef(selected.Model)
 	for _, inst := range snapshot.Catalog().Instances {
 		if inst.ID != provider || inst.Driver != selected.Driver {
@@ -86,7 +86,7 @@ func checkTaskTarget(snapshot *providerconfig.Snapshot, selected driver.Selectio
 			_, err := snapshot.Resolve(selected.Model)
 			return err
 		}
-		row, ok := catalogTaskModel(snapshot, inst, key)
+		row, ok := c.catalogTaskModel(snapshot, inst, key)
 		if !ok {
 			return driver.UnknownModel
 		}
@@ -108,7 +108,7 @@ func validPlanetModelRef(ref, role string) bool {
 }
 
 func (c *Core) checkPlanetTarget(ctx context.Context, snapshot *providerconfig.Snapshot, workspace string, selected driver.Selection) error {
-	if err := checkTaskTarget(snapshot, selected, nil); err != nil {
+	if err := c.checkTaskTarget(snapshot, selected, nil); err != nil {
 		return err
 	}
 	if !validPlanetModelRef(selected.Model, selected.Role) || c.shouldWithholdInput(selected.Model) {
@@ -168,7 +168,7 @@ func (c *Core) listTaskModels(ctx context.Context, call *scheduledCall, attempt 
 			if ctx.Err() != nil || call.ctx.Err() != nil {
 				return "", context.Canceled
 			}
-			row, ok := catalogTaskModel(r.snapshot, inst, key)
+			row, ok := c.catalogTaskModel(r.snapshot, inst, key)
 			if !ok {
 				continue
 			}

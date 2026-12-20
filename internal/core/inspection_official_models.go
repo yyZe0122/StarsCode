@@ -2,8 +2,10 @@ package core
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
 	"slices"
+	"strings"
 
 	"github.com/yyZe0122/starscode/v2/internal/diagnostics"
 	"github.com/yyZe0122/starscode/v2/internal/driver/antigravity"
@@ -26,6 +28,19 @@ func (c *Core) OfficialModelsDiscover(ctx context.Context, p localipc.OfficialMo
 		return result, err
 	}
 
+	if p.ProviderID != "" {
+		// The inspection slot serializes reports for this instance. A failed
+		// or cancelled refresh must also withdraw the previous report.
+		defer func() {
+			if err != nil {
+				c.configMu.Lock()
+				if old := c.officialModels[p.ProviderID]; old != nil && old.revision == p.ExpectedRevision && old.product == p.Product {
+					delete(c.officialModels, p.ProviderID)
+				}
+				c.configMu.Unlock()
+			}
+		}()
+	}
 	instance, err := i.discoveryInstance(p)
 	diag.provider = i.diagnosticProvider(err)
 	if err != nil {
@@ -36,7 +51,7 @@ func (c *Core) OfficialModelsDiscover(ctx context.Context, p localipc.OfficialMo
 	if err := i.interrupted(); err != nil {
 		return result, err
 	}
-	if len(programs) > localipc.MaxOfficialPrograms {
+	if errors.Is(scanErr, agentenv.ErrInstallationLimit) || len(programs) > localipc.MaxOfficialPrograms {
 		return result, localipc.CommandError("response_too_large")
 	}
 	report := localipc.OfficialModelsDiscoverReport{
@@ -53,8 +68,9 @@ func (c *Core) OfficialModelsDiscover(ctx context.Context, p localipc.OfficialMo
 	if !report.Valid() {
 		return result, localipc.CommandError("response_invalid")
 	}
+	var source officialModelReport
 	if scanErr == nil {
-		i.discoverOfficialModels(instance, workspaces, programs, &report)
+		source = i.discoverOfficialModels(instance, workspaces, programs, &report)
 	} else {
 		report.Failure = knownFailure(scanErr)
 		if report.Failure == nil {
@@ -70,11 +86,8 @@ func (c *Core) OfficialModelsDiscover(ctx context.Context, p localipc.OfficialMo
 	if !report.Valid() {
 		report.State, report.Login, report.Models = "failed", "", []localipc.OfficialModel{}
 	}
-	diag.result = diagnostics.Failed
-	if report.State == "ok" || report.State == "empty" {
-		diag.result, diag.count = diagnostics.OK, new(int64(len(report.Models)))
-	}
-	if diag.result == diagnostics.Failed && report.Failure == nil {
+	success := report.State == "ok" || report.State == "empty"
+	if !success && report.Failure == nil {
 		switch report.State {
 		case "missing":
 			report.Failure = providerapi.NewFailure("executable_missing")
@@ -84,9 +97,65 @@ func (c *Core) OfficialModelsDiscover(ctx context.Context, p localipc.OfficialMo
 			report.Failure = providerapi.OfficialFailure(p.Product, "protocol_invalid")
 		}
 	}
-	diag.failure = report.Failure
-	result.OfficialModelsDiscover = report
-	return result, nil
+	if err := i.finishOfficialModels(p, report, &source); err != nil {
+		return result, err
+	}
+	diag.result, diag.failure = diagnostics.Failed, report.Failure
+	if success {
+		diag.result, diag.count = diagnostics.OK, new(int64(len(report.Models)))
+	}
+	return localipc.OfficialModelsDiscoverResult{OfficialModelsDiscover: report}, nil
+}
+
+func (i *inspection) finishOfficialModels(p localipc.OfficialModelsDiscoverParams, report localipc.OfficialModelsDiscoverReport, source *officialModelReport) error {
+	c := i.core
+	if !report.Matches(p) || !report.Valid() {
+		return localipc.CommandError("response_invalid")
+	}
+	// Check the actual escaped result with the largest request ID before
+	// publishing a report that would be impossible to deliver.
+	_, err := localipc.EncodeFrame(localipc.Result{RequestID: longestHistoryRequestID, Value: localipc.OfficialModelsDiscoverResult{OfficialModelsDiscover: report}})
+	if errors.Is(err, localipc.ErrFrameSize) {
+		return localipc.CommandError("response_too_large")
+	}
+	if err != nil {
+		return localipc.CommandError("response_invalid")
+	}
+	var text strings.Builder
+	add := func(value string) { text.WriteString(value); text.WriteByte(0) }
+	for _, program := range report.Programs {
+		add(program.Executable)
+		add(program.Version)
+		add(program.AppVersion)
+	}
+	for _, model := range report.Models {
+		add(model.ID)
+		add(model.Name)
+		add(model.DefaultEffort)
+		for _, level := range model.Efforts {
+			add(level)
+		}
+	}
+	if sensitiveCredentialLiteral(text.String()) {
+		return localipc.CommandError("response_invalid")
+	}
+	c.configMu.Lock()
+	defer c.configMu.Unlock()
+	in, err := c.readConfigInputs()
+	if err != nil {
+		return configFailure(err)
+	}
+	if p.ProviderID != "" && (i.generation != c.quotaGeneration || in.Revision(c.configKey[:]) != p.ExpectedRevision) {
+		return localipc.CommandError("config_conflict")
+	}
+	if c.privateSelectionLocked(text.String()) || in.ContainsDeclaredCredential(text.String()) {
+		return localipc.CommandError("response_invalid")
+	}
+	if err := i.interrupted(); err != nil {
+		return err
+	}
+	c.publishModelReportLocked(report, source)
+	return nil
 }
 
 func (i *inspection) discoveryInstance(p localipc.OfficialModelsDiscoverParams) (providerconfig.OfficialInstance, error) {
@@ -103,7 +172,7 @@ func (i *inspection) discoveryInstance(p localipc.OfficialModelsDiscoverParams) 
 	return *target.Official, nil
 }
 
-func (i *inspection) discoverOfficialModels(instance providerconfig.OfficialInstance, workspaces []string, programs []agentenv.OfficialProgram, report *localipc.OfficialModelsDiscoverReport) {
+func (i *inspection) discoverOfficialModels(instance providerconfig.OfficialInstance, workspaces []string, programs []agentenv.OfficialProgram, report *localipc.OfficialModelsDiscoverReport) (source officialModelReport) {
 	// Keep the selected installation even when no longer verified or present.
 	n := 0
 	if report.InstallationID != "" {
@@ -156,7 +225,7 @@ func (i *inspection) discoverOfficialModels(instance providerconfig.OfficialInst
 		report.State = "blocked"
 		return
 	}
-	if !launch.LocalAuth || launch.Path != selected.Executable {
+	if !launch.LocalAuth || agentenv.ProgramID(report.Product, launch.Path, selected.Version) != selected.ID {
 		report.State = "blocked"
 		report.Failure = providerapi.NewFailure("installation_changed")
 		return
@@ -168,7 +237,15 @@ func (i *inspection) discoverOfficialModels(instance providerconfig.OfficialInst
 	case providerconfig.AntigravityDriver:
 		discover = antigravity.DiscoverModels
 	}
+	source.scope = launch.OfficialScope
+	launch.DiscoveryAccount = &source.account
 	models, login, err := discover(i.ctx, launch)
+	if errors.Is(err, codex.ErrAccountChanged) {
+		source.account = agentenv.Account{State: "changed"}
+	}
+	if source.account.State == "signed_out" {
+		login = "none"
+	}
 	report.Login = login
 	report.Failure = knownFailure(err)
 	switch {
@@ -185,4 +262,5 @@ func (i *inspection) discoverOfficialModels(instance providerconfig.OfficialInst
 			report.Models[n] = localipc.OfficialModel(model)
 		}
 	}
+	return source
 }

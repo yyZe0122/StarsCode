@@ -209,7 +209,7 @@ func (c *Core) selectSharedDraft(s *treeState, lang promptlang.Language, target 
 	}
 	if action == "resume" {
 		old, ok := s.sharedTarget(target)
-		if !ok || target.BackendRef == "" || old.BackendRef != target.BackendRef || s.sharedWithdrawn(target) {
+		if !ok || target.BackendRef == "" || old.BackendRef != target.BackendRef || s.reuseBlock(target) != "" {
 			return "", empty, nil, selectionFailure(driver.HandoffResumeUnverified)
 		}
 	} else {

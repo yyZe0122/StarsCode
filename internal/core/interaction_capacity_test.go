@@ -22,12 +22,17 @@ func TestInteractionValidatesByteLimitsBeforeYieldAndConsumption(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		c, l, d := startInteractionFixture(t, config, memorySQLite(t))
 		start, root := openInteractionRoot(t, c, d, localipc.StartTurnParams{Workspace: dir})
+		if root.opts.AskGroup != nil {
+			t.Fatal("non-official invocation received the group bridge")
+		}
 		question := strings.Repeat("题<", 1024)
 		option := strings.Repeat("选<", 128)
 		for _, req := range []driver.Question{
 			{Question: question + "x"}, {Question: " \t"}, {Question: "invalid\xff"},
 			{Question: "valid", Options: []string{option + "x"}}, {Question: "valid", Options: make([]string, 13)},
 			{Question: "valid", Options: []string{"\xff"}},
+			{Question: "valid", Options: []string{"label"}, Descriptions: []string{"one", "extra"}},
+			{Question: "valid", Options: []string{"label"}, ChoiceOnly: true},
 		} {
 			_, err := root.opts.Ask(root.ctx, req)
 			requireCode(t, err, "invalid_question")

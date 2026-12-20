@@ -75,6 +75,7 @@ type workflowStream struct {
 	tree    *turnTree
 	history *workflowHistory
 	closed  <-chan struct{}
+	cancel  context.CancelFunc
 	after   int64
 }
 
@@ -84,7 +85,18 @@ func (c *Core) WorkflowSubscribe(ctx context.Context, p localipc.WorkflowSubscri
 		if _, _, err := t.graph.next(p.AfterStateSeq); err != nil {
 			return err
 		}
-		stream = &workflowStream{tree: t, history: t.graph, closed: c.life.Done(), after: p.AfterStateSeq}
+		// The query context ends when withWorkflowTree returns. Pin separately
+		// for the original subscription, including ACK waits and quiet periods.
+		c.mu.Lock()
+		c.acquireTreeLocked(t)
+		c.mu.Unlock()
+		lifetime, cancel := context.WithCancel(ctx)
+		stop := context.AfterFunc(c.life, cancel)
+		context.AfterFunc(lifetime, func() {
+			stop()
+			c.releaseTree(t)
+		})
+		stream = &workflowStream{tree: t, history: t.graph, closed: lifetime.Done(), cancel: cancel, after: p.AfterStateSeq}
 		return nil
 	})
 	return stream, err
@@ -104,6 +116,7 @@ func (s *workflowStream) Next(ctx context.Context) (localipc.WorkflowDelta, erro
 		if t.graph != s.history {
 			err := t.problem
 			t.mu.Unlock()
+			s.cancel()
 			if err != nil {
 				return empty, err
 			}
@@ -113,12 +126,14 @@ func (s *workflowStream) Next(ctx context.Context) (localipc.WorkflowDelta, erro
 		changed := s.history.changed
 		t.mu.Unlock()
 		if err != nil {
+			s.cancel()
 			return empty, err
 		}
 		if next.Runtime != nil {
 			d := localipc.WorkflowDelta{TreeID: t.id, PrevStateSeq: s.after, StateSeq: next.StateSeq,
 				Changes: workflowChanges(before, next)}
 			if _, err := localipc.WorkflowDeltaSize(d); err != nil {
+				s.cancel()
 				return empty, errWorkflowExpired
 			}
 			select {

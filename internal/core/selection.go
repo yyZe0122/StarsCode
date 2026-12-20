@@ -281,7 +281,7 @@ func (c *Core) admitRoot(snapshot *providerconfig.Snapshot, params localipc.Star
 		if base.star != nil {
 			return rootChoice{}, selectionFailure(driver.BindingMismatch)
 		}
-		if !slices.Contains(snapshot.SupportedEfforts(selected.Model), *params.Effort) {
+		if !providerconfig.OfficialEffortDriver(selected.Driver) && !slices.Contains(snapshot.SupportedEfforts(selected.Model), *params.Effort) {
 			return rootChoice{}, selectionFailure(driver.InvalidSelection)
 		}
 	}
@@ -424,6 +424,9 @@ func (c *Core) admitRoot(snapshot *providerconfig.Snapshot, params localipc.Star
 		HostTools:       choice.evidence.registeredTools(selected)}
 	if choice.evidence.ExplicitEffort || choice.binding.freezeEffort && choice.evidence.TurnEffort != "" {
 		choice.spec.Effort = new(choice.evidence.TurnEffort)
+	}
+	if err := c.bindOfficialEffort(snapshot, &choice.binding, choice.spec.Effort, choice.evidence.ExplicitEffort); err != nil {
+		return rootChoice{}, selectionFailure(err)
 	}
 	return choice, nil
 }
