@@ -760,11 +760,22 @@ fn valid_raw_id(id: &str) -> bool {
 }
 
 pub(super) fn valid_levels(driver: &str, levels: &[String]) -> bool {
+    if matches!(driver, "codex" | "claude") {
+        return valid_official_levels(levels);
+    }
     let mut seen = std::collections::HashSet::new();
-    matches!(driver, "native" | "codex" | "claude" | "acp")
+    matches!(driver, "native" | "acp")
         && levels
             .iter()
             .all(|value| seen.insert(value) && super::valid_turn_effort(driver, value))
+}
+
+pub(super) fn valid_official_levels(levels: &[String]) -> bool {
+    let mut seen = std::collections::HashSet::new();
+    levels.len() <= 32
+        && levels
+            .iter()
+            .all(|value| seen.insert(value) && super::candidate::effort_token(value))
 }
 
 fn valid_supported_efforts(
@@ -772,8 +783,19 @@ fn valid_supported_efforts(
     ids: Option<&[String]>,
     levels: Option<&BTreeMap<String, Vec<String>>>,
     patch: bool,
+    official: bool,
 ) -> bool {
     let Some(levels) = levels else { return true };
+    // Sparse edits may omit the saved driver. Local commands have already
+    // been resolved to Acp, while HTTP cannot set official model fields.
+    if official && driver.is_none() {
+        return patch
+            && levels.iter().all(|(id, list)| {
+                valid_raw_id(id)
+                    && ids.is_none_or(|ids| ids.contains(id))
+                    && valid_official_levels(list)
+            });
+    }
     let name = match driver {
         None => "native",
         Some(OfficialDriver::Codex) => "codex",
@@ -825,9 +847,9 @@ fn valid_official_models(
                             map.get(id).is_some_and(|list| list.contains(effort))
                         })
                 }
-                Some(OfficialDriver::Codex) => super::valid_turn_effort("codex", effort),
-                Some(OfficialDriver::Claude) => super::valid_turn_effort("claude", effort),
-                None => patch && super::valid_turn_effort("acp", effort),
+                Some(OfficialDriver::Codex | OfficialDriver::Claude) | None => {
+                    super::candidate::effort_token(effort)
+                }
                 _ => false,
             }
         })
@@ -923,7 +945,13 @@ impl ProviderFields {
             || self.models.is_some();
         !(official && http)
             && (patch || self.permission_mode.is_none() || self.driver.is_some())
-            && valid_supported_efforts(driver, ids, self.supported_efforts.as_ref(), patch)
+            && valid_supported_efforts(
+                driver,
+                ids,
+                self.supported_efforts.as_ref(),
+                patch,
+                official,
+            )
             && valid_official_models(
                 driver,
                 ids,
@@ -1121,6 +1149,7 @@ impl ProviderView {
             self.model_ids.as_deref(),
             self.supported_efforts.as_ref(),
             false,
+            self.driver.is_some(),
         ) {
             return false;
         }

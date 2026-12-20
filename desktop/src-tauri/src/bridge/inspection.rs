@@ -204,7 +204,7 @@ impl Bridge {
             err = inspection.cancelled() => return Err(failure(err)),
             opened = async {
                 let pipe = self.inner.endpoint.dial().await?;
-                inspection.open(Box::new(pipe)).await
+                inspection.open(pipe).await
             } => opened.map_err(failure)?,
         };
 

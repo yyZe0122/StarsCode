@@ -71,6 +71,150 @@ profile_object!(WorkflowRunsPage {
     next_after_id: Option<CoreId>,
 });
 
+wire_enum!(
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+    pub enum WorkflowSessionView {
+        Active => "active",
+        Ended => "ended",
+        Archived => "archived",
+    }
+);
+
+wire_enum!(
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+    pub enum WorkflowSessionStatus {
+        Running => "running",
+        Waiting => "waiting",
+        LostRun => "lost_run",
+        Unknown => "unknown",
+        NeedsDecision => "needs_decision",
+        BetweenTurns => "between_turns",
+        Completed => "completed",
+        Terminated => "terminated",
+    }
+);
+
+profile_object!(ListWorkflowSessionsParams {
+    view: WorkflowSessionView,
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    after_id: Option<CoreId>,
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    limit: Option<usize>,
+});
+
+profile_object!(WorkflowSessionSummary {
+    workspace: String,
+    workspace_key: WorkspaceKey,
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    project_root: Option<String>,
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    project_id: Option<WorkspaceKey>,
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    branch: Option<String>,
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    worktree_id: Option<CoreId>,
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    worktree_state: Option<WorktreeState>,
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    base_ref: Option<String>,
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    base_oid: Option<String>,
+    tree_id: CoreId,
+    head_seq: Sequence,
+    updated_at: String,
+    title: String,
+    workflow_name: String,
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    workflow_ref: Option<WorkflowRef>,
+    status: WorkflowSessionStatus,
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    pinned_at: Option<String>,
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    archived_at: Option<String>,
+});
+
+profile_object!(WorkflowSessionsPage {
+    workflow_sessions: Vec<WorkflowSessionSummary>,
+    partial: bool,
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    next_after_id: Option<CoreId>,
+});
+
+impl WorkflowSessionSummary {
+    fn view(&self) -> WorkflowSessionView {
+        match self.status {
+            WorkflowSessionStatus::Completed | WorkflowSessionStatus::Terminated => {
+                if self.archived_at.is_some() {
+                    WorkflowSessionView::Archived
+                } else {
+                    WorkflowSessionView::Ended
+                }
+            }
+            _ => WorkflowSessionView::Active,
+        }
+    }
+
+    fn valid(&self) -> bool {
+        self.head_seq > Sequence::ZERO
+            && valid_timestamp(&self.updated_at).is_some()
+            && valid_session_timestamps(self.archived_at.as_deref(), self.pinned_at.as_deref())
+            && (self.archived_at.is_none() || self.view() == WorkflowSessionView::Archived)
+            && valid_session_title(&self.title)
+            && valid_session_title(&self.workflow_name)
+            && !self.workspace.is_empty()
+            && !self.workspace.contains('\0')
+            && self.valid_project()
+            && match &self.worktree_id {
+                Some(id) => {
+                    root_worktree::root_path(&self.workspace, id)
+                        && self.project_id.as_ref() != Some(&self.workspace_key)
+                }
+                None => {
+                    self.project_root
+                        .as_ref()
+                        .is_none_or(|root| *root == self.workspace)
+                        && self
+                            .project_id
+                            .as_ref()
+                            .is_none_or(|id| *id == self.workspace_key)
+                }
+            }
+    }
+}
+
+impl WorkflowSessionsPage {
+    pub(crate) fn validate(&self) -> BridgeResult<()> {
+        let rows = &self.workflow_sessions;
+        if self.partial && rows.is_empty() {
+            return Err(BridgeError::protocol("empty partial workflow session page"));
+        }
+        let mut last = "";
+        for row in rows {
+            if row.tree_id.as_str() <= last
+                || !row.valid()
+                || row.view() != rows[0].view()
+                || row.project_id.is_some() != rows[0].project_id.is_some()
+            {
+                return Err(BridgeError::protocol("invalid workflow session summary"));
+            }
+            last = row.tree_id.as_str();
+        }
+        validate_index_page(
+            rows.len(),
+            self.next_after_id.is_some(),
+            last,
+            self.next_after_id.as_ref().map(CoreId::as_str),
+        )
+    }
+
+    pub(crate) fn matches(&self, p: &ListWorkflowSessionsParams) -> bool {
+        self.workflow_sessions.len() <= p.limit.unwrap_or(WORKSPACE_INDEX_LIMIT)
+            && self.workflow_sessions.first().is_none_or(|row| {
+                row.view() == p.view && advances(p.after_id.as_ref(), Some(&row.tree_id))
+            })
+    }
+}
+
 fn advances(after: Option<&CoreId>, next: Option<&CoreId>) -> bool {
     after.zip(next).is_none_or(|(a, b)| a.as_str() < b.as_str())
 }

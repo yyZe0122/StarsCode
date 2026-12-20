@@ -1,9 +1,11 @@
 use std::collections::{HashMap, VecDeque, hash_map::Entry};
+use std::os::windows::io::OwnedHandle;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tokio::sync::{Notify, Semaphore, mpsc, oneshot, watch};
 
+use crate::endpoint::Pipe;
 use crate::wire::types::*;
 use crate::wire::{self, Command, Frame, Reply, Stream};
 
@@ -14,22 +16,26 @@ const MAX_INSPECTION_TICKETS: usize = 32;
 
 pub(crate) struct Client {
     pub(crate) negotiated: Negotiated,
+    pub(crate) server: Arc<OwnedHandle>,
     router: Arc<Router>,
     writes: mpsc::Sender<Packet>,
     previews: Semaphore,
 }
 
 impl Client {
-    pub(crate) async fn open(io: Stream) -> BridgeResult<Arc<Self>> {
+    pub(crate) async fn open(io: Pipe) -> BridgeResult<Arc<Self>> {
         Self::open_with_router(io, Arc::default()).await
     }
 
-    async fn open_with_router(mut io: Stream, router: Arc<Router>) -> BridgeResult<Arc<Self>> {
+    async fn open_with_router(pipe: Pipe, router: Arc<Router>) -> BridgeResult<Arc<Self>> {
+        let server = pipe.server.clone();
+        let mut io: Stream = Box::new(pipe);
         let negotiated = wire::negotiate(&mut io).await?;
         let (writes, input) = mpsc::channel(1);
         tokio::spawn(pump(io, router.clone(), input, negotiated.clone()));
         Ok(Arc::new(Self {
             negotiated,
+            server,
             router,
             writes,
             previews: Semaphore::new(MAX_HANDOFF_PREVIEWS),
@@ -60,6 +66,34 @@ impl Client {
     pub(crate) fn close(&self) {
         self.router
             .stop(BridgeError::local("closed", "Core connection was closed"));
+    }
+
+    pub(crate) fn pause_for_update(&self) -> BridgeResult<()> {
+        // Freeze admission under the same lock that registers new exchanges.
+        // A pending write must still receive its original receipt.
+        let mut routes = self.router.routes.lock().unwrap();
+        if let Some(error) = self.error() {
+            return Err(error);
+        }
+        if routes
+            .replies
+            .values()
+            .any(|r| ipc_method(r.command.method()).is_some_and(|m| m.write))
+            || routes.inspections.iter().any(|t| {
+                t.router.is_some()
+                    && matches!(
+                        t.method,
+                        "model_metadata_refresh" | "official_cli_update_apply"
+                    )
+            })
+        {
+            return Err(BridgeError::local("busy", "pending write"));
+        }
+        self.router.stop_locked(
+            &mut routes,
+            BridgeError::local("not_connected", "desktop update"),
+        );
+        Ok(())
     }
 
     pub(crate) async fn query(&self, command: Command) -> BridgeResult<Reply> {
@@ -393,7 +427,7 @@ impl Inspection<'_> {
         self.router.disconnected().await
     }
 
-    pub(crate) async fn open(&self, io: Stream) -> BridgeResult<Arc<Client>> {
+    pub(crate) async fn open(&self, io: Pipe) -> BridgeResult<Arc<Client>> {
         Client::open_with_router(io, self.router.clone()).await
     }
 }
@@ -602,8 +636,11 @@ impl Position {
 }
 
 impl Router {
-    fn stop(&self, mut reason: BridgeError) {
-        let mut routes = self.routes.lock().unwrap();
+    fn stop(&self, reason: BridgeError) {
+        self.stop_locked(&mut self.routes.lock().unwrap(), reason);
+    }
+
+    fn stop_locked(&self, routes: &mut Routes, mut reason: BridgeError) {
         if self.closed.borrow().is_none() {
             // Shared disconnection state has no request owner. Each exchange
             // restores its own local ID when its reply channel closes.
@@ -758,6 +795,10 @@ impl Router {
             );
             let session = waiter.command.is_session_write();
             let task_cancel = matches!(waiter.command.as_ref(), Command::CancelTask(_));
+            let run_write = matches!(
+                waiter.command.as_ref(),
+                Command::AnswerQuestion(_) | Command::AnswerApproval(_) | Command::CancelRun(_)
+            );
             let profile = matches!(
                 waiter.command.as_ref(),
                 Command::ProfileSave(_) | Command::ProfileArchive(_) | Command::ProfileDelete(_)
@@ -797,6 +838,31 @@ impl Router {
                 {
                     Ok(reply)
                 }
+                // A storage failure can follow consumption. Only a matching,
+                // sanitized refusal can release a confirmed interaction.
+                Err(err)
+                    if run_write
+                        && allowed(&err)
+                        && err.detail.is_none()
+                        && err.supported_major.is_none()
+                        && err.diagnostic.is_none()
+                        && err.failure.is_none()
+                        && !matches!(
+                            err.code.as_str(),
+                            "storage_error"
+                                | "receipt_too_large"
+                                | "invalid_result"
+                                | "protocol_error"
+                                | "request_id_conflict"
+                        ) =>
+                {
+                    Err(err)
+                }
+                _ if run_write => Err(BridgeError::local(
+                    "run_unresolved",
+                    "unconfirmed write receipt",
+                )
+                .with_id(local_id)),
                 Err(err)
                     if private_error.is_some_and(|accepts| accepts(&err.code))
                         && allowed(&err)

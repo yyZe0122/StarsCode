@@ -12,6 +12,70 @@ async fn connected(bridge: &Bridge, server: &mut NamedPipeServer, caps: &[&str])
     assert_eq!(client.unwrap().minor, 0);
 }
 
+#[tokio::test]
+async fn update_pause_pins_the_authenticated_pipe_and_resumes_without_reviving_closed() {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::Threading::GetProcessId;
+
+    let fixture = Fixture::new();
+    let bridge = fixture.bridge();
+    let first = FIRST.parse().unwrap();
+    assert!(bridge.update_endpoint_absent());
+    let mut server = fixture.server(true);
+    assert!(!bridge.update_endpoint_absent());
+    connected(&bridge, &mut server, &[]).await;
+    let peer = bridge.update_peer(&first).unwrap();
+    assert_eq!(
+        unsafe { GetProcessId(peer.as_raw_handle()) },
+        std::process::id()
+    );
+    assert!(bridge.update_peer(&SECOND.parse().unwrap()).is_err());
+    let generation = bridge.connection_state();
+    bridge.pause_for_update(&peer).unwrap();
+    expect_eof(&mut server).await;
+    assert!(!generation.has_changed().unwrap());
+    assert!(bridge.update_peer(&first).is_err());
+    assert!(bridge.list_roots(fixture.list_roots()).await.is_err());
+    assert!(bridge.connect().await.is_err());
+    bridge.resume_after_update();
+    assert!(generation.has_changed().unwrap());
+    assert!(matches!(
+        *generation.borrow(),
+        ConnectionState::Disconnected { .. }
+    ));
+    server.disconnect().unwrap();
+    connected(&bridge, &mut server, &[]).await;
+    // Even another physical connection to this same PID and instance is distinct.
+    assert!(bridge.pause_for_update(&peer).is_err());
+    let current = bridge.update_peer(&first).unwrap();
+    bridge.pause_for_update(&current).unwrap();
+    bridge.close();
+    bridge.resume_after_update();
+    assert!(matches!(*generation.borrow(), ConnectionState::Closed));
+    assert!(bridge.connect().await.is_err());
+    expect_eof(&mut server).await;
+}
+
+#[tokio::test]
+async fn update_pause_refuses_inflight_write_without_losing_its_receipt() {
+    let fixture = Fixture::new();
+    let bridge = fixture.bridge();
+    let first = FIRST.parse().unwrap();
+    let mut server = fixture.server(true);
+    connected(&bridge, &mut server, &[]).await;
+    let peer = bridge.update_peer(&first).unwrap();
+    let ticket = bridge.reserve_session_write("cancel_run", &first).unwrap();
+    let reply = async {
+        let req = read_json(&mut server).await;
+        assert_eq!(bridge.pause_for_update(&peer).unwrap_err().code, "busy");
+        send(&mut server, result(&req["request_id"], json!({}))).await;
+    };
+    let (outcome, ()) = tokio::join!(within(bridge.cancel_run(ticket, target())), reply);
+    outcome.unwrap();
+    bridge.pause_for_update(&peer).unwrap();
+    expect_eof(&mut server).await;
+}
+
 async fn view(bridge: &Bridge, fixture: &Fixture, server: &mut NamedPipeServer, head: u64) {
     let command = bridge.root_view(fixture.root_view());
     let peer = async {
@@ -709,12 +773,21 @@ async fn contracted_write_budget_counts_the_header_and_padding_on_both_reply_kin
             };
             let call = async {
                 if method == "answer_question" {
-                    bridge.answer_question(QuestionParams {
-                        tree_id: TREE.parse().unwrap(),
-                        task_id: TREE.parse().unwrap(),
-                        question_id: "id:core-question".into(),
-                        answer: "ok".into(),
-                    }).await
+                    let ticket = bridge
+                        .reserve_session_write(method, &FIRST.parse().unwrap())
+                        .unwrap();
+                    bridge
+                        .answer_question(
+                            ticket,
+                            QuestionParams {
+                                tree_id: TREE.parse().unwrap(),
+                                task_id: TREE.parse().unwrap(),
+                                question_id: "id:core-question".into(),
+                                answer: Some("ok".into()),
+                                answers: None,
+                            },
+                        )
+                        .await
                 } else {
                     let params = serde_json::from_value(json!({
                         "workspace":fixture.workspace(), "tree_id":TREE, "run_id":RUN,
@@ -943,6 +1016,103 @@ async fn media_output_text_receipt_recovery_freezes_permission_and_request() {
 }
 
 #[tokio::test]
+async fn rename_does_not_replay_after_losing_the_original_receipt() {
+    let fixture = Fixture::new();
+    let bridge = fixture.bridge();
+    let mut first = fixture.server(true);
+    connected(&bridge, &mut first, &[]).await;
+    let ticket = bridge
+        .reserve_session_write("rename_root", &FIRST.parse().unwrap())
+        .unwrap();
+    let params = json!({
+        "workspace":fixture.workspace(),"tree_id":TREE,"base_head_seq":"7","title":"Updated"
+    });
+    let write = || {
+        bridge.rename_root(
+            ticket.clone(),
+            serde_json::from_value(params.clone()).unwrap(),
+        )
+    };
+    let peer = async {
+        let request = read_json(&mut first).await;
+        assert_eq!(request["request_id"], json!(ticket));
+        assert_eq!(request["method"], "rename_root");
+        assert_eq!(request["params"], params);
+        first.disconnect().unwrap();
+    };
+    // Reconnecting here would wait for a handshake on this second pipe.
+    let mut next = fixture.server(false);
+    let (outcome, ()) = tokio::join!(within(write()), peer);
+    let error = outcome.unwrap_err();
+    assert_eq!(error.code, "run_unresolved");
+    assert_eq!(error.request_id.as_ref(), Some(&ticket));
+    assert_eq!(write().await.unwrap_err().code, "write_not_submitted");
+    connected(&bridge, &mut next, &[]).await;
+}
+
+#[tokio::test]
+async fn grouped_answer_consumes_one_ticket_without_transport_replay() {
+    let fixture = Fixture::new();
+    let bridge = fixture.bridge();
+    let mut first = fixture.server(true);
+    connected(&bridge, &mut first, &[]).await;
+    let method = "answer_question";
+    let params = json!({"tree_id":TREE,"task_id":TREE,"question_id":"7","answers":[
+        {"key":"7.1","answer":" a,b; "},{"key":"7.2","answer":"one\nline"}]});
+    for case in ["success", "storage_error", "invalid_answer", "lost"] {
+        let ticket = bridge
+            .reserve_session_write(method, &FIRST.parse().unwrap())
+            .unwrap();
+        let write = || {
+            bridge.answer_question(
+                ticket.clone(),
+                serde_json::from_value(params.clone()).unwrap(),
+            )
+        };
+        let peer = async {
+            let request = read_json(&mut first).await;
+            assert_eq!(request["request_id"], json!(ticket));
+            assert_eq!(request["method"], method);
+            assert_eq!(request["params"], params);
+            match case {
+                "lost" => first.disconnect().unwrap(),
+                "success" => send(&mut first, result(&request["request_id"], json!({}))).await,
+                _ => {
+                    send(
+                        &mut first,
+                        json!({"kind":"error","request_id":ticket,"code":case}),
+                    )
+                    .await
+                }
+            }
+        };
+        // A second pipe is available. A transport retry would hang on its handshake.
+        let mut next = (case == "lost").then(|| fixture.server(false));
+        let (outcome, ()) = tokio::join!(within(write()), peer);
+        if case == "success" {
+            outcome.unwrap();
+        } else {
+            let error = outcome.unwrap_err();
+            assert_eq!(
+                error.code,
+                if case == "invalid_answer" {
+                    case
+                } else {
+                    "run_unresolved"
+                }
+            );
+            assert_eq!(error.request_id.as_ref(), Some(&ticket));
+            assert!(error.detail.is_none());
+        }
+        assert_eq!(write().await.unwrap_err().code, "write_not_submitted");
+        if let Some(server) = next.as_mut() {
+            connected(&bridge, server, &[]).await;
+            view(&bridge, &fixture, server, 1).await;
+        }
+    }
+}
+
+#[tokio::test]
 async fn all_four_writes_recover_once_by_identical_id_and_parameters() {
     let caps = ["profiles"];
     for method in [
@@ -1032,25 +1202,42 @@ async fn all_four_writes_recover_once_by_identical_id_and_parameters() {
                             .await
                             .map(|started| assert_eq!(started.run_id.as_str(), RUN))
                     }
-                    "cancel_run" => bridge.cancel_run(target()).await,
+                    "cancel_run" => {
+                        let ticket = bridge
+                            .reserve_session_write(method, &FIRST.parse().unwrap())
+                            .unwrap();
+                        bridge.cancel_run(ticket, target()).await
+                    }
                     "answer_approval" => {
+                        let ticket = bridge
+                            .reserve_session_write(method, &FIRST.parse().unwrap())
+                            .unwrap();
                         bridge
-                            .answer_approval(ApprovalParams {
-                                tree_id: TREE.parse().unwrap(),
-                                task_id: TREE.parse().unwrap(),
-                                approval_id: "id:core-approval".into(),
-                                decision: ApprovalDecision::Allow,
-                            })
+                            .answer_approval(
+                                ticket,
+                                ApprovalParams {
+                                    tree_id: TREE.parse().unwrap(),
+                                    task_id: TREE.parse().unwrap(),
+                                    approval_id: "id:core-approval".into(),
+                                    decision: ApprovalDecision::Allow,
+                                },
+                            )
                             .await
                     }
                     _ => {
                         bridge
-                            .answer_question(QuestionParams {
-                                tree_id: TREE.parse().unwrap(),
-                                task_id: TREE.parse().unwrap(),
-                                question_id: "id:core-question".into(),
-                                answer: "答复".into(),
-                            })
+                            .answer_question(
+                                bridge
+                                    .reserve_session_write(method, &FIRST.parse().unwrap())
+                                    .unwrap(),
+                                QuestionParams {
+                                    tree_id: TREE.parse().unwrap(),
+                                    task_id: TREE.parse().unwrap(),
+                                    question_id: "id:core-question".into(),
+                                    answer: Some("答复".into()),
+                                    answers: None,
+                                },
+                            )
                             .await
                     }
                 }
@@ -1073,20 +1260,9 @@ async fn all_four_writes_recover_once_by_identical_id_and_parameters() {
                     error.request_id.unwrap().as_str(),
                     body(&capture[0])["request_id"]
                 );
-                let wanted = if case == "business error" && method != "start_turn" {
-                    "command_rejected"
-                } else {
-                    "run_unresolved"
-                };
-                assert_eq!(error.code, wanted, "{method} / {case}");
-                if case == "business error" && method == "start_turn" {
-                    assert!(error.detail.is_none());
-                } else if case == "business error" {
-                    assert_eq!(
-                        error.detail.as_deref(),
-                        Some("fixture retained its business error")
-                    );
-                }
+                // An unregistered code with free text is not a definite refusal.
+                assert_eq!(error.code, "run_unresolved", "{method} / {case}");
+                assert!(error.detail.is_none());
             }
             if matches!(case, "changed" | "lost capability") {
                 // Only the next explicitly issued query is allowed on the new pipe.

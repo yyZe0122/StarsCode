@@ -18,6 +18,7 @@ use windows_sys::Win32::System::Threading::CreateEventW;
 /// Owns an authenticated overlapped handle. A write completes when Windows
 /// reports its transferred bytes, so the frame deadline includes backpressure.
 pub(crate) struct Pipe {
+    pub(crate) server: Arc<OwnedHandle>,
     handle: Arc<Handle>,
     read: Option<Transfer>,
     write: Option<Transfer>,
@@ -32,8 +33,9 @@ struct Handle {
 type Transfer = JoinHandle<io::Result<(Vec<u8>, usize)>>;
 
 impl Pipe {
-    pub(super) fn new(handle: OwnedHandle) -> Self {
+    pub(super) fn new(handle: OwnedHandle, server: OwnedHandle) -> Self {
         Self {
+            server: Arc::new(server),
             handle: Arc::new(Handle {
                 pipe: handle,
                 closed: Mutex::new(false),

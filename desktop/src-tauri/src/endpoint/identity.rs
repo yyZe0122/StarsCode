@@ -14,7 +14,7 @@ use windows_sys::Win32::Security::{
     SE_DACL_PROTECTED, TOKEN_ELEVATION, TOKEN_INFORMATION_CLASS, TOKEN_MANDATORY_LABEL,
     TOKEN_QUERY, TOKEN_USER, TokenElevation, TokenIntegrityLevel, TokenUser,
 };
-use windows_sys::Win32::Storage::FileSystem::FILE_ALL_ACCESS;
+use windows_sys::Win32::Storage::FileSystem::{FILE_ALL_ACCESS, SYNCHRONIZE};
 use windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId;
 use windows_sys::Win32::System::SystemServices::ACCESS_ALLOWED_ACE_TYPE;
 use windows_sys::Win32::System::Threading::{
@@ -86,7 +86,7 @@ impl Identity {
         }
     }
 
-    pub(super) fn verify_pipe(&self, handle: HANDLE) -> io::Result<()> {
+    pub(super) fn verify_pipe(&self, handle: HANDLE) -> io::Result<OwnedHandle> {
         self.verify_pipe_using(handle, |handle, pid| {
             // The server PID comes from the same pipe instance as its descriptor.
             if unsafe { GetNamedPipeServerProcessId(handle, pid) } == 0 {
@@ -100,11 +100,12 @@ impl Identity {
         &self,
         handle: HANDLE,
         server_pid: impl FnOnce(HANDLE, &mut u32) -> io::Result<()>,
-    ) -> io::Result<()> {
+    ) -> io::Result<OwnedHandle> {
         self.verify_security(handle)?;
         let mut pid = 0;
         server_pid(handle, &mut pid)?;
-        let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        let process =
+            unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, 0, pid) };
         if process.is_null() {
             return Err(os_error("open pipe server process"));
         }
@@ -115,7 +116,8 @@ impl Identity {
                 "pipe server user, integrity or elevation differs",
             ));
         }
-        Ok(())
+        // Keep the process object we authenticated, even if its PID is recycled.
+        Ok(process)
     }
 
     fn verify_security(&self, handle: HANDLE) -> io::Result<()> {

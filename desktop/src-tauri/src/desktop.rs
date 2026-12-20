@@ -12,12 +12,15 @@ use tokio::task::JoinHandle;
 use crate::editor;
 
 mod logs;
+mod notification;
 mod picker;
+pub(crate) mod update;
 mod workflow;
 
 struct Desktop {
     executable: PathBuf,
     page: Mutex<Option<Page>>,
+    updates: Arc<update::Updates>,
     picker: Arc<AsyncMutex<()>>,
 }
 
@@ -27,11 +30,13 @@ struct Page {
     dialing: Arc<AsyncMutex<()>>,
     observer: Option<JoinHandle<()>>,
     logs: logs::Opens,
+    notification: notification::Icon,
     workflow: workflow::Opens,
 }
 
 impl Drop for Page {
     fn drop(&mut self) {
+        let _ = self.notification.clear();
         if let Some(observer) = self.observer.take() {
             observer.abort();
         }
@@ -44,6 +49,12 @@ impl Drop for Page {
 }
 
 impl Desktop {
+    fn replace_page(&self, next: Option<Page>) {
+        let mut page = self.page.lock().unwrap();
+        self.updates.revoke();
+        *page = next;
+    }
+
     fn bridge(&self) -> BridgeResult<Arc<Bridge>> {
         self.page
             .lock()
@@ -120,6 +131,29 @@ async fn connection_state(
     // JavaScriptChannelId supports optional arguments. Bind it only to the caller.
     let channel = connection_changed.map(|id| id.channel_on(webview));
     Ok(desktop.connection_state(channel).await)
+}
+
+#[tauri::command]
+fn desktop_notification(
+    desktop: State<'_, Desktop>,
+    window: tauri::Window,
+    request: Request<'_>,
+) -> Result<(), &'static str> {
+    let message = notification::message(request.body())?;
+    let owner = window.hwnd().map_err(|_| "notification_failed")?;
+    let mut page = desktop.page.lock().unwrap();
+    let page = page.as_mut().ok_or("invalid_argument")?;
+    let Some(message) = message else {
+        return page.notification.clear();
+    };
+    let bridge = page.bridge.as_ref().ok_or("not_connected")?;
+    if !matches!(
+        *bridge.connection_state().borrow(),
+        ConnectionState::Connected { .. }
+    ) {
+        return Err("not_connected");
+    }
+    page.notification.show(owner, message)
 }
 
 #[tauri::command]
@@ -438,6 +472,11 @@ bridge_command!(list_sessions, ListSessionsParams, ListSessionsResult);
 bridge_command!(profile_usage, ProfileUsageParams, UsagePage);
 bridge_command!(model_usage, ModelUsageParams, ModelUsagePage);
 bridge_command!(list_workflow_runs, ListWorkflowRunsParams, WorkflowRunsPage);
+bridge_command!(
+    list_workflow_sessions,
+    ListWorkflowSessionsParams,
+    WorkflowSessionsPage
+);
 bridge_command!(root_view, RootViewParams, RootView);
 bridge_command!(task_history, TaskHistoryParams, TaskHistoryPage);
 bridge_command!(
@@ -451,9 +490,6 @@ bridge_command!(profiles_list, ProfilesListParams, ProfilesListResult);
 bridge_command!(profile_get, ProfileGetParams, ProfileGetResult);
 bridge_command!(workflows_list, WorkflowsListParams, WorkflowsListResult);
 bridge_command!(workflow_get, WorkflowGetParams, WorkflowGetResult);
-bridge_command!(cancel_run, RunParams, ());
-bridge_command!(answer_approval, ApprovalParams, ());
-bridge_command!(answer_question, QuestionParams, ());
 #[tauri::command]
 async fn read_shared_context(desktop: State<'_, Desktop>, request: Request<'_>) -> BridgeResult<SharedContextPage> {
     let (instance, params) = private_query(request)?;
@@ -1009,6 +1045,9 @@ write_command!(set_root_archived, SetRootArchivedParams, reserve_session_write, 
 write_command!(set_root_pinned, SetRootPinnedParams, reserve_session_write, ());
 write_command!(resolve_root_run, ResolveRootRunParams, reserve_session_write, ());
 write_command!(cancel_task, CancelTaskParams, reserve_task_cancel, ());
+strict_write_command!(cancel_run, RunParams, reserve_session_write, ());
+strict_write_command!(answer_approval, ApprovalParams, reserve_session_write, ());
+strict_write_command!(answer_question, QuestionParams, reserve_session_write, ());
 strict_write_command!(
     steer_turn,
     SteerTurnParams,
@@ -1244,16 +1283,18 @@ fn main_only(handler: impl Fn(Invoke<Wry>) -> bool) -> impl Fn(Invoke<Wry>) -> b
     }
 }
 
-pub fn run() -> Result<(), Box<dyn std::error::Error>> {
+pub fn run(restart: Option<update::handoff::Restart>) -> Result<(), Box<dyn std::error::Error>> {
     let executable = std::env::current_exe()?.with_file_name("starscode.exe");
+    let updates = Arc::new(update::Updates::default());
     tauri::Builder::default()
         .manage(Desktop {
             executable,
             page: Mutex::new(None),
+            updates: updates.clone(),
             picker: Arc::default(),
         })
-        .setup(|app| {
-            WebviewWindowBuilder::from_config(app, &app.config().app.windows[0])?
+        .setup(move |app| {
+            let window = WebviewWindowBuilder::from_config(app, &app.config().app.windows[0])?
                 .initialization_script(language_script())
                 .on_navigation(bundled_page)
                 .on_new_window(|_, _| NewWindowResponse::Deny)
@@ -1262,20 +1303,29 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .on_page_load(|window, payload| {
                     if payload.event() == PageLoadEvent::Started {
                         let desktop = window.state::<Desktop>();
-                        *desktop.page.lock().unwrap() =
-                            bundled_page(payload.url()).then(Page::default);
+                        desktop.replace_page(bundled_page(payload.url()).then(Page::default));
                     }
                 })
                 .build()?;
+            let app = app.handle().clone();
+            window.with_webview(move |webview| {
+                if let Err(error) = crate::webview_menu::install(webview.controller()) {
+                    eprintln!("WebView2 menu setup failed: {error}");
+                } else if let Some(restart) = restart {
+                    app.manage(restart);
+                }
+            })?;
             Ok(())
         })
         .on_window_event(|window, event| {
             if window.label() == "main" && matches!(event, WindowEvent::Destroyed) {
-                window.state::<Desktop>().page.lock().unwrap().take();
+                window.state::<Desktop>().replace_page(None);
             }
         })
         .invoke_handler(main_only(tauri::generate_handler![
             connection_state,
+            desktop_notification,
+            update::desktop_update,
             pick_workspace,
             workflow_global_workspace,
             pick_path,
@@ -1290,6 +1340,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             profile_usage,
             model_usage,
             list_workflow_runs,
+            list_workflow_sessions,
             root_worktree_branches,
             root_worktree_create,
             root_worktree_diff,
@@ -1380,6 +1431,18 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             prepare_handoff,
             get_turn_handoff,
         ]))
-        .run(tauri::generate_context!())?;
+        .build(tauri::generate_context!())?
+        .run(move |app, event| match event {
+            tauri::RunEvent::Ready => {
+                if let Some(restart) = app.try_state::<update::handoff::Restart>()
+                    && app.get_webview_window("main").is_some()
+                    && restart.window_ready().is_err()
+                {
+                    eprintln!("Could not confirm the desktop restart");
+                }
+            }
+            tauri::RunEvent::Exit => updates.shutdown(),
+            _ => {}
+        });
     Ok(())
 }

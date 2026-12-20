@@ -381,6 +381,7 @@ async fn verify_go_turns(bridge: &Bridge, workspace: &Fixture, view: &RootView, 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires go build integration"]
 async fn real_go_core_cold_election_framing_snapshot_history_and_write_receipts() {
     let build = tempfile::tempdir().unwrap();
     let executable = compile_go(build.path(), "starscode.exe", "./cmd/starscode");
@@ -597,13 +598,18 @@ async fn real_go_core_cold_election_framing_snapshot_history_and_write_receipts(
     assert_eq!(item.question.as_deref(), Some("请确认下一步"));
 
     let (answer, _) = drop_go_receipt(&config.ep, "answer_question", async |bridge| {
+        let ticket = bridge.reserve_session_write("answer_question", &ack.instance_id)?;
         bridge
-            .answer_question(QuestionParams {
-                tree_id: target.tree_id.clone(),
-                task_id,
-                question_id: pending.id.clone(),
-                answer: "确认一次".into(),
-            })
+            .answer_question(
+                ticket,
+                QuestionParams {
+                    tree_id: target.tree_id.clone(),
+                    task_id,
+                    question_id: pending.id.clone(),
+                    answer: Some("确认一次".into()),
+                    answers: None,
+                },
+            )
             .await
     })
     .await;
@@ -622,7 +628,8 @@ async fn real_go_core_cold_election_framing_snapshot_history_and_write_receipts(
     assert_eq!(matching, 1);
 
     let (canceled, _) = drop_go_receipt(&config.ep, "cancel_run", async |bridge| {
-        bridge.cancel_run(target.clone()).await
+        let ticket = bridge.reserve_session_write("cancel_run", &ack.instance_id)?;
+        bridge.cancel_run(ticket, target.clone()).await
     })
     .await;
     canceled.unwrap();
@@ -740,13 +747,17 @@ async fn recover_real_approval(executable: &Path, pair: &FixtureCorePair) {
     let pending = &waiting.pending[0];
     assert_eq!(pending.kind, InteractionKind::Approval);
     let (result, receipt) = drop_go_receipt(&endpoint, "answer_approval", async |proxy| {
+        let ticket = proxy.reserve_session_write("answer_approval", &ack.instance_id)?;
         proxy
-            .answer_approval(ApprovalParams {
-                tree_id: waiting.tree_id.clone(),
-                task_id: pending.task_id.parse().unwrap(),
-                approval_id: pending.id.clone(),
-                decision: ApprovalDecision::Allow,
-            })
+            .answer_approval(
+                ticket,
+                ApprovalParams {
+                    tree_id: waiting.tree_id.clone(),
+                    task_id: pending.task_id.parse().unwrap(),
+                    approval_id: pending.id.clone(),
+                    decision: ApprovalDecision::Allow,
+                },
+            )
             .await
     })
     .await;

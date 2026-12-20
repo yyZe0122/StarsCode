@@ -4,10 +4,17 @@
 mod desktop;
 #[cfg(windows)]
 mod editor;
+#[cfg(windows)]
+mod webview_menu;
 
 #[cfg(windows)]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    desktop::run()
+    use desktop::update::handoff::{Startup, early};
+
+    match early() {
+        Startup::Exit(code) => std::process::exit(code),
+        Startup::Desktop(restart) => desktop::run(restart),
+    }
 }
 
 #[cfg(not(windows))]

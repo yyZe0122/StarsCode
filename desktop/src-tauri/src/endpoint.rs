@@ -29,12 +29,12 @@ use windows_sys::Win32::Storage::FileSystem::{
     GetFileType, OPEN_EXISTING, READ_CONTROL, SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT,
     SYNCHRONIZE,
 };
-use windows_sys::Win32::System::Pipes::PeekNamedPipe;
+use windows_sys::Win32::System::Pipes::{PeekNamedPipe, WaitNamedPipeW};
 use windows_sys::Win32::System::Threading::{CREATE_NEW_PROCESS_GROUP, DETACHED_PROCESS};
 
 use crate::wire::types::{BridgeError, BridgeResult, lower_hex};
 use identity::Identity;
-use pipe::Pipe;
+pub(crate) use pipe::Pipe;
 
 const PIPE_PREFIX: &str = r"\\.\pipe\starscode-core-v1-";
 const DIAL_BUDGET: Duration = Duration::from_secs(5);
@@ -77,6 +77,10 @@ impl Endpoint {
     }
 
     pub(crate) fn from_environment() -> BridgeResult<Self> {
+        Self::environment(true)
+    }
+
+    fn environment(create_home: bool) -> BridgeResult<Self> {
         let home = std::env::var("STARSCODE_HOME").or_else(|err| match err {
             std::env::VarError::NotPresent => Ok(String::new()),
             err => Err(BridgeError::local(
@@ -85,7 +89,7 @@ impl Endpoint {
             )),
         })?;
         if !home.trim().is_empty() {
-            return Self::resolve_directory(home.trim(), true);
+            return Self::resolve_directory(home.trim(), create_home);
         }
         let home = std::env::home_dir()
             .ok_or_else(|| {
@@ -101,7 +105,18 @@ impl Endpoint {
                 "user home directory is not Unicode",
             )
         })?;
-        Self::resolve_directory(home, true)
+        Self::resolve_directory(home, create_home)
+    }
+
+    pub(crate) fn absent(&self) -> bool {
+        // Don't acquire a connection (or extend the idle timer). Busy, denied
+        // or otherwise unobservable endpoints are not evidence of absence.
+        (unsafe { WaitNamedPipeW(self.name.as_ptr(), 1) } == 0)
+            && io::Error::last_os_error().raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32)
+    }
+
+    pub(crate) fn environment_absent() -> bool {
+        Self::environment(false).is_ok_and(|ep| ep.absent())
     }
 
     pub(crate) fn resolve(config_dir: &str) -> BridgeResult<Self> {
@@ -135,10 +150,11 @@ impl Endpoint {
         );
         match handle {
             Ok(handle) => {
-                self.identity
+                let server = self
+                    .identity
                     .verify_pipe(handle.as_raw_handle())
                     .map_err(identity_error)?;
-                Ok(Probe::Connected(Pipe::new(handle)))
+                Ok(Probe::Connected(Pipe::new(handle, server)))
             }
             Err(err) => match err.raw_os_error().map(|code| code as u32) {
                 Some(ERROR_FILE_NOT_FOUND) => Ok(Probe::NotRunning),

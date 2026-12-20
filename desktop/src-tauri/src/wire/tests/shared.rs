@@ -253,6 +253,79 @@ fn strict_plan_probe_and_delivery_reason() {
 }
 
 #[test]
+fn delivered_codex_history_failure_requires_a_new_thread() {
+    let mut v = preview();
+    v["plan"]["reason"] = json!("handoff_history_unverified");
+    v["source"]["selection"] = v["target"].clone();
+    v["source"]["selection"]["backend_ref"] = json!("previous");
+    parse(&result(v.clone())).unwrap();
+    v["target"]["backend_ref"] = json!("previous");
+    assert!(parse(&result(v.clone())).is_err());
+    v["target"].as_object_mut().unwrap().remove("backend_ref");
+    v["target"]["driver"] = json!("native");
+    assert!(parse(&result(v)).is_err());
+
+    let mut r = preview();
+    r.as_object_mut().unwrap().remove("plan");
+    r.as_object_mut().unwrap().remove("body");
+    r["reason"] = json!("handoff_history_unverified");
+    r["state"] = json!("applied");
+    r["target"]["backend_ref"] = json!("previous");
+    r["effective_binding"] = json!({"seq":"12","selection":r["target"]});
+    parse(&result(json!({"handoff":r}))).unwrap();
+    r["state"] = json!("unconfirmed");
+    r["effective_binding"] = r["source"].clone();
+    assert!(parse(&result(json!({"handoff":r}))).is_err());
+}
+
+#[test]
+fn native_replacement_requires_a_matching_target_and_reason() {
+    let mut v = preview();
+    v["target"]["driver"] = json!("native");
+    let mut p: PrepareHandoffParams = serde_json::from_value(json!({
+        "tree_id":TREE,"workspace":"work","driver":"native","model":"test/a/b","context":context("q")
+    }))
+    .unwrap();
+    for reason in [
+        "resume_point_missing",
+        "context_withdrawn",
+        "handoff_resume_unverified",
+    ] {
+        v["plan"]["reason"] = json!(reason);
+        let Frame::Result(_, reply) = parse(&result(v.clone())).unwrap() else {
+            panic!()
+        };
+        let fresh = reason == "handoff_resume_unverified";
+        p.context.as_mut().unwrap().fresh = Some(fresh);
+        assert!(Command::PrepareHandoff(p.clone()).accepts(&reply));
+        let mut other = p.clone();
+        other.model = "test/stale".into();
+        assert!(!Command::PrepareHandoff(other).accepts(&reply));
+        p.context.as_mut().unwrap().fresh = Some(!fresh);
+        assert!(!Command::PrepareHandoff(p.clone()).accepts(&reply));
+    }
+    for reason in ["resume_unsupported", "handoff_history_unverified"] {
+        v["plan"]["reason"] = json!(reason);
+        assert!(parse(&result(v.clone())).is_err());
+    }
+    v["plan"]["reason"] = json!("resume_point_missing");
+    for (key, value) in [
+        ("role", "review"),
+        ("backend_ref", "old"),
+        ("model", "test/m"),
+    ] {
+        let mut bad = v.clone();
+        bad["target"][key] = json!(value);
+        assert!(parse(&result(bad)).is_err());
+    }
+    v["source"]["selection"]
+        .as_object_mut()
+        .unwrap()
+        .remove("backend_ref");
+    assert!(parse(&result(v)).is_err());
+}
+
+#[test]
 fn replacement_manifest_and_confirmation_boundary() {
     let mut v = preview();
     v["plan"].as_object_mut().unwrap().remove("import");

@@ -342,19 +342,26 @@ impl HandoffPlan {
             return self.reason.is_none() && self.import.is_none();
         }
         let source = &v.source.selection;
-        if source.driver == v.target.driver {
-            if source.model == v.target.model && self.reason.as_deref() != Some("context_withdrawn")
-                || source.model != v.target.model && source.driver == "native"
-            {
-                return false;
-            }
+        let reason = self.reason.as_deref();
+        let unverified = reason == Some("handoff_history_unverified");
+        if unverified && v.target.driver != "codex" {
+            return false;
+        }
+        if source.driver == v.target.driver
+            && (source.model == v.target.model
+                && reason != Some("context_withdrawn")
+                && !unverified
+                || source.driver == "native" && reason == Some("resume_unsupported"))
+        {
+            return false;
         }
         self.sent.is_empty()
             && self.import.as_ref().is_some_and(HandoffImportPlan::valid)
             && matches!(
-                self.reason.as_deref(),
+                reason,
                 Some(
                     "handoff_resume_unverified"
+                        | "handoff_history_unverified"
                         | "context_withdrawn"
                         | "resume_unsupported"
                         | "resume_point_missing"
@@ -435,6 +442,13 @@ impl TurnHandoff {
                     && p.valid(self.state == HandoffState::Applied)
             })
             && self.reason.as_deref().is_none_or(|code| {
+                if code == "handoff_history_unverified" {
+                    return self.state == HandoffState::Applied
+                        && self.import.is_none()
+                        && self.target.driver == "codex"
+                        && (self.source.selection.driver != self.target.driver
+                            || self.source.selection.model != self.target.model);
+                }
                 self.state == HandoffState::Unconfirmed
                     && matches!(
                         code,

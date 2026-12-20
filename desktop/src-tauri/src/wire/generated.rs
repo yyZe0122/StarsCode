@@ -146,6 +146,8 @@ pub(crate) enum Command {
     ListSessions(ListSessionsParams),
     #[serde(rename = "list_workflow_runs")]
     ListWorkflowRuns(ListWorkflowRunsParams),
+    #[serde(rename = "list_workflow_sessions")]
+    ListWorkflowSessions(ListWorkflowSessionsParams),
     #[serde(rename = "list_workspaces")]
     ListWorkspaces(ListWorkspacesParams),
     #[serde(rename = "mcp_probe")]
@@ -310,6 +312,7 @@ impl Command {
             Self::ListRoots(_) => "list_roots",
             Self::ListSessions(_) => "list_sessions",
             Self::ListWorkflowRuns(_) => "list_workflow_runs",
+            Self::ListWorkflowSessions(_) => "list_workflow_sessions",
             Self::ListWorkspaces(_) => "list_workspaces",
             Self::McpProbe(_) => "mcp_probe",
             Self::MediaExport(_) => "media_export",
@@ -459,7 +462,7 @@ pub fn ipc_method(name: &str) -> Option<MethodSpec> {
         "get_interaction" => MethodSpec {
             group: Capability::Core, write: false, ephemeral: true, connection: "main",
             conditions: &[], subscription_methods: &[],
-            errors: &["cancelled","command_failed","core_closing","instance_changed","interaction_not_pending","invalid_answer","invalid_decision","invalid_result","invalid_workspace","not_found","protocol_error","receipt_too_large","storage_error","unsupported_command"],
+            errors: &["cancelled","command_failed","core_closing","instance_changed","interaction_not_pending","invalid_answer","invalid_decision","invalid_result","invalid_workspace","not_found","protocol_error","receipt_too_large","run_unresolved","storage_error","unsupported_command"],
         },
         "get_turn_handoff" => MethodSpec {
             group: Capability::Core, write: false, ephemeral: true, connection: "main",
@@ -500,6 +503,11 @@ pub fn ipc_method(name: &str) -> Option<MethodSpec> {
             group: Capability::Workflows, write: false, ephemeral: true, connection: "main",
             conditions: &[], subscription_methods: &[],
             errors: &["cancelled","command_failed","core_closing","idempotency_full","instance_changed","invalid_result","invalid_workspace","not_found","profile_conflict","protocol_error","receipt_too_large","request_id_conflict","run_unresolved","storage_error","unsupported_command","workflow_conflict","workflow_decision_conflict","workflow_invalid","workflow_io_error","workflow_unsafe"],
+        },
+        "list_workflow_sessions" => MethodSpec {
+            group: Capability::Workflows, write: false, ephemeral: true, connection: "main",
+            conditions: &[("view", Capability::Core),], subscription_methods: &[],
+            errors: &["cancelled","command_failed","core_closing","instance_changed","invalid_result","protocol_error","receipt_too_large","storage_error","unsupported_command"],
         },
         "list_workspaces" => MethodSpec {
             group: Capability::Core, write: false, ephemeral: true, connection: "main",
@@ -759,7 +767,7 @@ pub fn ipc_method(name: &str) -> Option<MethodSpec> {
         "start_turn" => MethodSpec {
             group: Capability::Core, write: true, ephemeral: true, connection: "main",
             conditions: &[("attachments", Capability::Media),("profile_ref", Capability::Profiles),], subscription_methods: &[],
-            errors: &["approval_unavailable","auth_required","binding_mismatch","cancelled","command_failed","config_error","config_invalid","config_io_error","config_unsafe","context_withdrawn","core_closing","credential_unavailable","deadline_exceeded","engine_error","handoff_context_overflow","handoff_delivery_unconfirmed","handoff_resume_unverified","handoff_unsupported","head_conflict","idempotency_full","instance_changed","invalid_handoff","invalid_input","invalid_media","invalid_result","invalid_selection","invalid_shared_context","invalid_timeout","invalid_workspace","media_not_found","modality_unsupported","model_route_failed","model_unavailable","not_found","official_permission_unavailable","permission_escalation","permission_unsupported","profile_candidates_exhausted","profile_conflict","profile_invalid","profile_io_error","profile_unsafe","protocol_error","receipt_too_large","request_id_conflict","resume_unsupported","rules_error","run_busy","run_unresolved","runtime_directory_error","session_archived","session_binding_missing","session_connection_changed","step_limit_unsupported","storage_error","strict_plan_unsupported","task_budget_exceeded","task_parent_mismatch","tree_depth_limit","tree_node_limit","unknown_driver","unknown_model","unknown_provider","unknown_role","unknown_session","unsupported_command","unsupported_session","workspace_mismatch","worktree_binding_mismatch","worktree_checkout_failed","worktree_cleaned","worktree_invalid_base","worktree_invalid_repository","worktree_invalid_root","worktree_nested_forbidden","worktree_requires_persistent_host","worktree_unavailable","worktree_unresolved"],
+            errors: &["approval_unavailable","auth_required","binding_mismatch","cancelled","command_failed","config_error","config_invalid","config_io_error","config_unsafe","context_withdrawn","core_closing","credential_unavailable","deadline_exceeded","engine_error","handoff_context_overflow","handoff_delivery_unconfirmed","handoff_history_unverified","handoff_resume_unverified","handoff_unsupported","head_conflict","idempotency_full","instance_changed","invalid_handoff","invalid_input","invalid_media","invalid_result","invalid_selection","invalid_shared_context","invalid_timeout","invalid_workspace","media_not_found","modality_unsupported","model_route_failed","model_unavailable","not_found","official_permission_unavailable","permission_escalation","permission_unsupported","profile_candidates_exhausted","profile_conflict","profile_invalid","profile_io_error","profile_unsafe","protocol_error","receipt_too_large","request_id_conflict","resume_unsupported","rules_error","run_busy","run_unresolved","runtime_directory_error","session_archived","session_binding_missing","session_connection_changed","step_limit_unsupported","storage_error","strict_plan_unsupported","task_budget_exceeded","task_parent_mismatch","tree_depth_limit","tree_node_limit","unknown_driver","unknown_model","unknown_provider","unknown_role","unknown_session","unsupported_command","unsupported_session","workspace_mismatch","worktree_binding_mismatch","worktree_checkout_failed","worktree_cleaned","worktree_invalid_base","worktree_invalid_repository","worktree_invalid_root","worktree_nested_forbidden","worktree_requires_persistent_host","worktree_unavailable","worktree_unresolved"],
         },
         "status" => MethodSpec {
             group: Capability::Core, write: false, ephemeral: true, connection: "main",

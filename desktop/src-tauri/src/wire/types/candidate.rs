@@ -57,19 +57,24 @@ pub(super) fn sensitive(value: &str) -> bool {
     })
 }
 
+pub(super) fn effort_token(value: &str) -> bool {
+    value.len() <= 64
+        && value
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphanumeric)
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+}
+
 pub(in crate::wire) fn turn_effort(driver: &str, value: &str) -> bool {
-    if driver == "acp" {
-        return value.len() <= 64
-            && value.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
-            && value.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b));
+    if matches!(driver, "codex" | "claude" | "acp") {
+        return effort_token(value);
     }
-    let allowed = match driver {
-        "native" => !value.is_empty() && value.trim() == value,
-        "codex" | "claude" => matches!(value, "low" | "medium" | "high" | "xhigh" | "max")
-            || driver == "codex" && matches!(value, "none" | "minimal" | "ultra" | "persistent"),
-        _ => false,
-    };
-    allowed
+    driver == "native"
+        && !value.is_empty()
+        && value.trim() == value
         && !value.contains(['\\', '{', '}'])
         && !value.contains(":/")
         && !value.chars().any(char::is_control)

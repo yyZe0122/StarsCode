@@ -380,9 +380,20 @@ impl ProfileV1 {
     }
 
     fn valid_shape(&self) -> bool {
+        let valid_effort = |b: &ProfileCandidate| {
+            b.effort
+                .as_deref()
+                .is_none_or(|level| match b.driver.as_str() {
+                    "codex" | "claude" => super::valid_turn_effort(&b.driver, level),
+                    "native" => !level.is_empty() && level.trim() == level,
+                    _ => false,
+                })
+        };
         self.schema_version == 1
             && !self.display_name.trim().is_empty()
             && valid_business_id(&self.role)
+            && !matches!(&self.binding, ProfileBinding::Explicit(b) if !valid_effort(b))
+            && self.fallbacks.iter().flatten().all(valid_effort)
     }
 }
 

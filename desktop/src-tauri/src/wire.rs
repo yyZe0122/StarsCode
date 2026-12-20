@@ -46,10 +46,25 @@ impl Frame {
                 && (!pinned || ack.supports(Capability::Core))
         };
         let valid = match reply.as_ref() {
-            Reply::RootWorktreeBranches(_) | Reply::RootWorktreeCreate(_)
-            | Reply::RootWorktreeDiff(_) | Reply::RootWorktreeClean(_) => ack.allows("root_worktree_branches"),
-            Reply::ListWorkspaces(page) => ack.supports(Capability::Core)
-                && page.workspaces.iter().all(|row| row.project_id.is_some() == ack.allows("root_worktree_branches")),
+            Reply::RootWorktreeBranches(_)
+            | Reply::RootWorktreeCreate(_)
+            | Reply::RootWorktreeDiff(_)
+            | Reply::RootWorktreeClean(_) => ack.allows("root_worktree_branches"),
+            Reply::ListWorkspaces(page) => {
+                ack.supports(Capability::Core)
+                    && page
+                        .workspaces
+                        .iter()
+                        .all(|row| row.project_id.is_some() == ack.allows("root_worktree_branches"))
+            }
+            Reply::ListWorkflowSessions(page) => {
+                ack.allows("list_workflow_sessions")
+                    && ack.supports(Capability::Core)
+                    && page
+                        .workflow_sessions
+                        .iter()
+                        .all(|row| row.project_id.is_some() == (ack.mode == Mode::Persistent))
+            }
             Reply::ListSessions(page) => {
                 let granted = ack.supports(Capability::Core);
                 ack.supports(Capability::Core)
@@ -166,6 +181,7 @@ pub(crate) enum Reply {
     ProfileUsage(UsagePage),
     ModelUsage(ModelUsagePage),
     ListWorkflowRuns(WorkflowRunsPage),
+    ListWorkflowSessions(WorkflowSessionsPage),
     RootWorktreeBranches(RootWorktreeListing),
     RootWorktreeCreate(RootWorktreeCreated),
     RootWorktreeDiff(RootWorktreeDiffPage),
@@ -332,6 +348,7 @@ impl Command {
         }
         for &(field, group) in spec.conditions {
             let present = match (self, field) {
+                (Self::ListWorkflowSessions(_), "view") => true,
                 (Self::StartTurn(p), "attachments") => p.attachments.is_some(),
                 (Self::StartTurn(p), "profile_ref") => p.profile_ref.is_some(),
                 (Self::WorkflowStart(p), "seed_attachment") => p.seed_attachment.is_some(),
@@ -373,7 +390,9 @@ impl Command {
                 }
                 Ok(())
             }
+            Self::AnswerQuestion(params) => params.validate(),
             Self::ListWorkspaces(params) => validate_index_limit(params.limit),
+            Self::ListWorkflowSessions(params) => validate_index_limit(params.limit),
             Self::ProfileUsage(params) => validate_index_limit(params.limit),
             Self::ModelUsage(params) => params.validate(),
             Self::RootWorktreeBranches(params) => params.validate(),
@@ -492,6 +511,19 @@ impl Command {
     }
 
     fn check_frame_size(&self, frame_size: usize, id: &RequestId) -> BridgeResult<()> {
+        // Interactions budget the JSON payload, excluding the length prefix.
+        if matches!(
+            self,
+            Self::GetInteraction(_) | Self::AnswerQuestion(_) | Self::AnswerApproval(_)
+        ) && !fits_longest_id(frame_size - 4, id)
+        {
+            return Err(BridgeError::invalid("interaction request exceeds 1 MiB"));
+        }
+        if matches!(self, Self::ListWorkflowSessions(_)) && !fits_longest_id(frame_size, id) {
+            return Err(BridgeError::invalid(
+                "workflow session request exceeds 1 MiB",
+            ));
+        }
         if matches!(self, Self::RootTurns(_) | Self::RootTurnItems(_) | Self::TurnDiff(_) | Self::RewindPreview(_) | Self::RewindApply(_) | Self::WorkflowGatePreview(_) | Self::WorkflowGateAnswer(_))
             && !fits_longest_id(frame_size, id)
         {
@@ -528,14 +560,28 @@ impl Command {
             (command, Reply::Empty) if command.is_session_write() => true,
             (Self::GetCommandReceipt(p), Reply::GetCommandReceipt(page)) => {
                 let receipt = &page.command_receipt;
+                let run_write = matches!(
+                    p.method.as_str(),
+                    "answer_question" | "answer_approval" | "cancel_run"
+                );
                 match (&receipt.state, &receipt.reply) {
                     (CommandReceiptState::Done, Some(raw)) if raw.len() + 4 <= MAX_RECEIPT => {
                         match decode(raw.as_bytes()) {
                             Ok(Frame::Result(id, reply)) => {
                                 id == p.request_id && !matches!(*reply, Reply::GetCommandReceipt(_))
+                                    && (!run_write || matches!(*reply, Reply::Empty))
                             }
                             Ok(Frame::Error(err)) => {
-                                err.request_id.as_ref() == Some(&p.request_id) && err.detail.is_none()
+                                err.request_id.as_ref() == Some(&p.request_id)
+                                    && err.detail.is_none()
+                                    && (!run_write
+                                        || err.diagnostic.is_none()
+                                            && err.supported_major.is_none()
+                                            && err.failure.is_none()
+                                            && ipc_method(&p.method)
+                                                .unwrap()
+                                                .errors
+                                                .contains(&err.code.as_str()))
                             }
                             _ => false,
                         }
@@ -568,6 +614,9 @@ impl Command {
             (Self::ProfileUsage(params), Reply::ProfileUsage(page)) => page.matches(params),
             (Self::ModelUsage(params), Reply::ModelUsage(page)) => page.matches(params),
             (Self::ListWorkflowRuns(params), Reply::ListWorkflowRuns(page)) => page.matches(params),
+            (Self::ListWorkflowSessions(params), Reply::ListWorkflowSessions(page)) => {
+                page.matches(params)
+            }
             (Self::RootWorktreeBranches(p), Reply::RootWorktreeBranches(v)) => p.matches(v),
             (Self::RootWorktreeCreate(p), Reply::RootWorktreeCreate(v)) => p.worktree_id == v.worktree_id,
             (Self::RootWorktreeDiff(p), Reply::RootWorktreeDiff(v)) => p.matches(v),
@@ -1212,6 +1261,7 @@ fn decode_command(
         "profile_usage" => Command::ProfileUsage(decode_json(raw)?),
         "model_usage" => Command::ModelUsage(decode_json(raw)?),
         "list_workflow_runs" => Command::ListWorkflowRuns(decode_json(raw)?),
+        "list_workflow_sessions" => Command::ListWorkflowSessions(decode_json(raw)?),
         "root_worktree_branches" => Command::RootWorktreeBranches(decode_json(raw)?),
         "root_worktree_create" => Command::RootWorktreeCreate(decode_json(raw)?),
         "root_worktree_diff" => Command::RootWorktreeDiff(decode_json(raw)?),
@@ -1694,6 +1744,14 @@ fn decode_reply(raw: &RawValue, frame_size: usize, id: &RequestId) -> BridgeResu
         let page: WorkflowRunsPage = decode_json(raw)?;
         page.validate()?;
         return Ok(Reply::ListWorkflowRuns(page));
+    } else if fields.0.contains_key("workflow_sessions") {
+        if !fits_longest_id(frame_size, id) {
+            return Err(BridgeError::protocol("oversized workflow session result"));
+        }
+        let page: WorkflowSessionsPage = decode_json(raw)
+            .map_err(|_| BridgeError::protocol("invalid workflow session result"))?;
+        page.validate()?;
+        return Ok(Reply::ListWorkflowSessions(page));
     } else if fields.0.contains_key("workspaces") || fields.0.contains_key("sessions") {
         if frame_size > MAX_PAYLOAD {
             return Err(BridgeError::protocol(
@@ -1719,7 +1777,12 @@ fn decode_reply(raw: &RawValue, frame_size: usize, id: &RequestId) -> BridgeResu
         page.validate()?;
         Reply::ConfigCatalog(page)
     } else if fields.0.contains_key("interaction") {
-        let detail: InteractionDetail = fields.take("interaction")?;
+        if fields.0.len() != 1 || !fits_longest_id(frame_size - 4, id) {
+            return Err(BridgeError::protocol("invalid interaction result"));
+        }
+        let detail: InteractionDetail = fields
+            .take("interaction")
+            .map_err(|_| BridgeError::protocol("invalid interaction detail"))?;
         if detail.media.is_some() && frame_size > MAX_PAYLOAD {
             return Err(BridgeError::protocol("oversized media interaction"));
         }

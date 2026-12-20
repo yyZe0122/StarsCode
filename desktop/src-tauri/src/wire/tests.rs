@@ -53,6 +53,156 @@ fn command_receipt_matches_the_original_write() {
 }
 
 #[test]
+fn grouped_questions_are_strict_and_keep_the_original_text_private() {
+    let single = json!({"tree_id":TREE,"task_id":TREE,"id":"7","run_id":INSTANCE,"kind":"question",
+        "lineage":[{"task_id":TREE,"admission_seq":"2"}],"question":"prompt","multiple":true,
+        "options":[" a,b ",";"],"descriptions":["","explanation"],"answer_separator":", "});
+    let frame = |detail: &Value| json!({"kind":"result","request_id":"read","value":{"interaction":detail}});
+    assert!(parse(&frame(&single)).is_ok());
+    let group = json!({"tree_id":TREE,"task_id":TREE,"id":"7","run_id":INSTANCE,"kind":"question",
+        "lineage":[{"task_id":TREE,"admission_seq":"2"}],
+        "questions":[{"key":"7.1","question":"prompt","multiple":false,"choice_only":true,"options":[" a,b ",";"]},
+            {"key":"7.2","question":"private","multiple":true,"options":[" a,b ",";"],
+             "descriptions":["","字".repeat(1000)],"answer_separator":", "}]});
+    let Frame::Result(_, result) = parse(&frame(&group)).unwrap() else {
+        panic!()
+    };
+    let Reply::Interaction(detail) = *result else {
+        panic!()
+    };
+    assert_eq!(json!(detail), group);
+    assert!(!format!("{detail:?}").contains("private"));
+    for patch in [
+        json!({"key":"7.1"}),
+        json!({"key":"8.2"}),
+        json!({"question":" "}),
+        json!({"multiple":false}),
+        json!({"choice_only":true}),
+        json!({"answer_separator":"; "}),
+        json!({"options":[null,"foo"]}),
+        json!({"descriptions":[null,""]}),
+        json!({"descriptions":["only one"]}),
+        json!({"descriptions":["", "x".repeat(4097)]}),
+        json!({"summary":"private"}),
+        json!({"options":["a","z".repeat(513)]}),
+    ] {
+        let mut invalid = group.clone();
+        invalid["questions"][1]
+            .as_object_mut()
+            .unwrap()
+            .extend(patch.as_object().unwrap().clone());
+        assert!(parse(&frame(&invalid)).is_err(), "{patch}");
+    }
+    for patch in [
+        json!({"id":"07"}),
+        json!({"question":"extra"}),
+        json!({"multiple":false}),
+        json!({"summary":"private","effects":1}),
+        json!({"kind":"approval","effects":1,"summary":"private"}),
+        json!({"options":[]}),
+        json!({"descriptions":null}),
+        json!({"choice_only":false}),
+        json!({"questions":[group["questions"][0]]}),
+    ] {
+        let mut invalid = group.clone();
+        invalid
+            .as_object_mut()
+            .unwrap()
+            .extend(patch.as_object().unwrap().clone());
+        assert!(parse(&frame(&invalid)).is_err(), "{patch}");
+    }
+    let raw = frame(&group)
+        .to_string()
+        .replace("\"key\":\"7.1\"", "\"key\":\"7.1\",\"key\":\"7.1\"");
+    assert!(decode(raw.as_bytes()).is_err());
+    let mut missing = group.clone();
+    missing["questions"][1]
+        .as_object_mut()
+        .unwrap()
+        .remove("answer_separator");
+    assert!(parse(&frame(&missing)).is_err());
+    for patch in [
+        json!({"choice_only":false}),
+        json!({"options":[]}),
+        json!({"options":["   "]}),
+    ] {
+        let mut invalid = group.clone();
+        invalid["questions"][0]
+            .as_object_mut()
+            .unwrap()
+            .extend(patch.as_object().unwrap().clone());
+        assert!(parse(&frame(&invalid)).is_err());
+    }
+}
+
+#[test]
+fn question_payload_budget_excludes_prefix_and_reserves_the_longest_id() {
+    let answer = json!({"kind":"request","instance_id":INSTANCE,"request_id":"x","method":"answer_question",
+        "params":{"tree_id":TREE,"task_id":TREE,"question_id":"3","answers":[
+            {"key":"3.1","answer":"x"},{"key":"3.2","answer":"y"}]}});
+    let detail = json!({"kind":"result","request_id":"x","value":{"interaction":{
+        "tree_id":TREE,"run_id":INSTANCE,"task_id":TREE,"kind":"question","id":"3",
+        "lineage":[{"task_id":TREE,"admission_seq":"1"}],"question":"prompt","multiple":false}}});
+    for frame in [answer, detail] {
+        let mut raw = serde_json::to_vec(&frame).unwrap();
+        raw.resize(MAX_PAYLOAD - 63, b' ');
+        assert!(decode(&raw).is_ok());
+        raw.push(b' ');
+        assert!(decode(&raw).is_err());
+    }
+}
+
+#[test]
+fn question_write_has_one_shape_and_ordered_group_keys() {
+    let request = |params: &Value| {
+        json!({"kind":"request","instance_id":INSTANCE,"request_id":"a",
+        "method":"answer_question","params":params})
+    };
+    let id = json!({"tree_id":TREE,"task_id":TREE,"question_id":"8"});
+    let mut single = id.clone();
+    single["answer"] = json!("  ");
+    assert!(parse(&request(&single)).is_ok());
+    let mut group = id.clone();
+    group["answers"] = json!([{"key":"8.1","answer":" a, b; \n "},{"key":"8.2","answer":"字".repeat(2730) + "ab"}]);
+    assert!(parse(&request(&group)).is_ok());
+    let params: QuestionParams = serde_json::from_value(group.clone()).unwrap();
+    assert_eq!(json!(params), group);
+    assert!(!format!("{params:?}").contains("a, b"));
+    let raw = request(&group).to_string();
+    for bad in [
+        raw.replace("8.1", "8.2"),
+        raw.replace("8.2", "9.2"),
+        raw.replace("a, b", "\\ud800"),
+        raw.replace("ab\"", "abc\""),
+        raw.replace("\"answer\":", "\"answer\":\"\",\"answer\":"),
+    ] {
+        assert_ne!(bad, raw);
+        assert!(decode(bad.as_bytes()).is_err());
+    }
+    for patch in [
+        json!({"answer":""}),
+        json!({"answer":null}),
+        json!({"answers":[]}),
+        json!({"answers":null}),
+        json!({"decision":"deny"}),
+        json!({"question_id":"08"}),
+        json!({"answers":[group["answers"][0]]}),
+        json!({"answers":[{"key":"8.1","answer":""}, group["answers"][1]]}),
+        json!({"answers":[group["answers"][1],group["answers"][0]]}),
+    ] {
+        let mut invalid = group.clone();
+        invalid
+            .as_object_mut()
+            .unwrap()
+            .extend(patch.as_object().unwrap().clone());
+        assert!(parse(&request(&invalid)).is_err());
+    }
+    assert!(parse(&request(&id)).is_err());
+    single["answer"] = json!("x".repeat(8193));
+    assert!(parse(&request(&single)).is_err());
+}
+
+#[test]
 fn permission_tiers_and_sparse_rules_are_strict() {
     let mut ack = Negotiated {
         major: MAJOR,
@@ -219,7 +369,13 @@ fn turn_effort_requires_a_grant_and_exact_supported_levels() {
         }]});
         Command::ConfigApply(serde_json::from_str(&data.to_string()).unwrap())
     };
-    let save = patch(json!(["low", "high"]));
+    let save = patch(json!([
+        "low",
+        "high",
+        "minimal",
+        "persistent",
+        "Future.v2-A_b"
+    ]));
     for command in [&start, &save] {
         assert_eq!(command.require_capabilities(&ack).unwrap_err().code, "unsupported_command");
     }
@@ -228,13 +384,30 @@ fn turn_effort_requires_a_grant_and_exact_supported_levels() {
         command.require_capabilities(&ack).unwrap();
         command.validate(Some(&ack)).unwrap();
     }
-    for invalid in [json!(["low","low"]), json!(["minimal"]), json!([""])] {
+    let levels: Vec<_> = (0..33).map(|n| format!("e{n}")).collect();
+    patch(json!(levels[..32])).validate(Some(&ack)).unwrap();
+    for invalid in [
+        json!(["low", "low"]),
+        json!(["--flag"]),
+        json!([""]),
+        json!(levels),
+    ] {
         assert!(patch(invalid).validate(Some(&ack)).is_err());
+    }
+    for list in [json!(["--flag"]), json!(levels)] {
+        let sparse = json!({"expected_revision":"rev","ops":[{
+            "op":"put_provider","provider_id":"work","fields":{
+                "model_ids":["vendor/m"],"supported_efforts":{"vendor/m":list}
+            }
+        }]});
+        let cmd = Command::ConfigApply(serde_json::from_str(&sparse.to_string()).unwrap());
+        assert!(cmd.validate(Some(&ack)).is_err());
     }
     let config = json!({"state":"editable","main":"work/vendor/m","saved_revision":"r",
         "runtime_revision":null,"restart_required":false,"active_file":"agent.json",
         "provider":{"id":"work","driver":"codex","executable":"codex","model_ids":["vendor/m"],
-            "supported_efforts":{"vendor/m":["minimal","high"]}}});
+            "model_efforts":{"vendor/m":"Future.v2-A_b"},
+            "supported_efforts":{"vendor/m":["minimal","high","Future.v2-A_b"]}}});
     let Frame::Result(_, reply) = parse(&json!({"kind":"result","request_id":"get","value":{"config":config}})).unwrap()
     else { panic!("expected config") };
     assert!(reply.contains_turn_effort());
@@ -619,6 +792,96 @@ fn session_list_checks_archive_filter_and_timestamp_grants() {
         page["value"]["sessions"][0]["pinned_at"] = json!(at);
         assert!(parse(&page).is_err());
     }
+}
+
+#[test]
+fn workflow_sessions_require_both_groups_and_match_the_requested_page() {
+    let mut ack = Negotiated {
+        major: MAJOR,
+        minor: MINOR,
+        mode: Mode::Persistent,
+        instance_id: INSTANCE.parse().unwrap(),
+        capabilities: vec![],
+    };
+    let request = |params: Value| {
+        json!({"kind":"request", "method":"list_workflow_sessions",
+        "instance_id":INSTANCE, "request_id":"list", "params":params})
+    };
+    let command =
+        |params: Value| Command::ListWorkflowSessions(serde_json::from_value(params).unwrap());
+    for params in [
+        json!({}),
+        json!({"view":"all"}),
+        json!({"view":"ended","after_id":null}),
+        json!({"view":"active","after_id":"BAD"}),
+        json!({"view":"active","limit":0}),
+        json!({"view":"active","limit":51}),
+        json!({"view":"active","workspace":"private"}),
+    ] {
+        assert!(parse(&request(params)).is_err());
+    }
+    let params = json!({"view":"active","limit":1,"after_id":INSTANCE});
+    assert!(parse(&request(params.clone())).is_ok());
+    let cmd = command(params);
+    let at = "2026-01-02T03:04:05.123456789Z";
+    let dir = if cfg!(windows) { r"C:\work" } else { "/work" };
+    let mut page = json!({"kind":"result","request_id":"list","value":{
+    "partial":true,"next_after_id":TREE,"workflow_sessions":[{
+        "workspace":dir,"workspace_key":"a".repeat(64),"project_root":dir,"project_id":"a".repeat(64),
+        "tree_id":TREE,"title":"Title","workflow_name":"Draft","updated_at":at,
+        "head_seq":"9007199254740993","status":"needs_decision","pinned_at":at
+    }]}});
+    let frame = parse(&page).unwrap();
+    for capability in [Capability::Core, Capability::Workflows] {
+        ack.capabilities = vec![capability];
+        assert_eq!(
+            cmd.require_capabilities(&ack).unwrap_err().code,
+            "unsupported_command"
+        );
+        assert!(frame.check_session_status(&ack).is_err());
+    }
+    ack.capabilities = vec![Capability::Core, Capability::Workflows];
+    cmd.require_capabilities(&ack).unwrap();
+    frame.check_session_status(&ack).unwrap();
+    ack.mode = Mode::Ephemeral;
+    assert!(frame.check_session_status(&ack).is_err());
+    let Frame::Result(_, reply) = frame else {
+        panic!()
+    };
+    assert!(cmd.accepts(&reply));
+    assert!(!command(json!({"view":"ended"})).accepts(&reply));
+    assert!(!command(json!({"view":"active","after_id":TREE})).accepts(&reply));
+    for (key, value) in [
+        ("status", json!("failed")),
+        ("workflow_ref", json!(null)),
+        ("title", json!("界".repeat(65))),
+        ("head_seq", json!("01")),
+        ("archived_at", json!(at)),
+        ("input", json!("private")),
+        ("project_id", json!("b".repeat(64))),
+        ("workflow_name", json!("one\ntwo")),
+    ] {
+        let mut bad = page.clone();
+        bad["value"]["workflow_sessions"][0][key] = value;
+        assert!(parse(&bad).is_err(), "{key}");
+    }
+    let mut row = page["value"]["workflow_sessions"][0].clone();
+    page["value"]["workflow_sessions"]
+        .as_array_mut()
+        .unwrap()
+        .push(row.clone());
+    assert!(parse(&page).is_err());
+    row.as_object_mut().unwrap().remove("pinned_at");
+    row["archived_at"] = json!(at);
+    row["status"] = json!("terminated");
+    page["value"]["workflow_sessions"] = json!([row]);
+    let Frame::Result(_, archived) = parse(&page).unwrap() else {
+        panic!()
+    };
+    assert!(command(json!({"view":"archived"})).accepts(&archived));
+    assert!(!cmd.accepts(&archived));
+    page["value"]["next_after_id"] = json!(INSTANCE);
+    assert!(parse(&page).is_err());
 }
 
 #[test]

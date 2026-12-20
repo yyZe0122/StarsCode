@@ -934,14 +934,48 @@ wire_object!(
         decision: ApprovalDecision,
     }
 );
-wire_object!(
-    pub struct QuestionParams {
+profiles::profile_object!(QuestionAnswer {
+    key: String,
+    answer: String,
+});
+profiles::profile_object!(
+    QuestionParams {
         tree_id: CoreId,
         task_id: CoreId,
         question_id: String,
-        answer: String,
+        #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+        answer: Option<String>,
+        #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+        answers: Option<Vec<QuestionAnswer>>,
     }
 );
+
+fn question_group(id: &str, count: usize) -> bool {
+    (2..=4).contains(&count)
+        && id
+            .parse::<Sequence>()
+            .is_ok_and(|seq| seq != Sequence::ZERO)
+}
+
+impl QuestionParams {
+    pub(super) fn validate(&self) -> BridgeResult<()> {
+        let valid = |answer: &str| !answer.is_empty() && answer.len() <= 8192;
+        let accepted = match (&self.answer, &self.answers) {
+            (Some(text), None) => valid(text),
+            (None, Some(group)) => {
+                question_group(&self.question_id, group.len())
+                    && group.iter().enumerate().all(|(i, item)| {
+                        item.key == format!("{}.{}", self.question_id, i + 1) && valid(&item.answer)
+                    })
+            }
+            _ => false,
+        };
+        if !accepted {
+            return Err(BridgeError::invalid("invalid question answer"));
+        }
+        Ok(())
+    }
+}
 
 profiles::profile_object!(
     PrepareHandoffParams {
@@ -1460,6 +1494,21 @@ profiles::profile_object!(
 );
 
 profiles::profile_object!(
+    InteractionQuestion {
+        key: String,
+        question: String,
+        #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+        options: Option<Vec<String>>,
+        #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+        descriptions: Option<Vec<String>>,
+        multiple: bool,
+        #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+        choice_only: Option<bool>,
+        #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+        answer_separator: Option<String>,
+    }
+);
+profiles::profile_object!(
     InteractionDetail {
         tree_id: CoreId,
         task_id: CoreId,
@@ -1499,6 +1548,14 @@ profiles::profile_object!(
             skip_serializing_if = "Option::is_none"
         )]
         multiple: Option<bool>,
+        #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+        descriptions: Option<Vec<String>>,
+        #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+        choice_only: Option<bool>,
+        #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+        answer_separator: Option<String>,
+        #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+        questions: Option<Vec<InteractionQuestion>>,
     }
 );
 wire_object!(
@@ -1895,21 +1952,72 @@ impl HandoffSelection {
     }
 }
 
+fn valid_question(
+    question: &str,
+    options: Option<&[String]>,
+    descriptions: Option<&[String]>,
+    multiple: bool,
+    choice_only: Option<bool>,
+    separator: Option<&str>,
+) -> bool {
+    let options = options.unwrap_or_default();
+    !question.trim().is_empty()
+        && question.len() <= 4096
+        && options.len() <= 12
+        && options.iter().all(|s| s.len() <= 512)
+        && descriptions
+            .is_none_or(|list| list.len() == options.len() && list.iter().all(|s| s.len() <= 4096))
+        && choice_only.is_none_or(|only| {
+            only && !multiple && !options.is_empty() && options.iter().all(|s| !s.trim().is_empty())
+        })
+        && separator.is_none_or(|s| s == ", " && multiple && (2..=4).contains(&options.len()))
+}
+
 impl InteractionDetail {
     pub(super) fn validate(&self) -> BridgeResult<()> {
-        let fields_valid = match self.kind {
-            InteractionKind::Approval => {
-                self.effects.is_some()
-                    && self.summary.is_some()
-                    && self.question.is_none()
-                    && self.options.is_none()
-                    && self.multiple.is_none()
+        let no_single = self.question.is_none()
+            && self.options.is_none()
+            && self.multiple.is_none()
+            && self.descriptions.is_none()
+            && self.choice_only.is_none()
+            && self.answer_separator.is_none();
+        let no_approval = self.effects.is_none() && self.summary.is_none() && self.media.is_none();
+        let fields_valid = match (self.kind, &self.questions) {
+            (InteractionKind::Approval, None) => {
+                no_single && self.effects.is_some() && self.summary.is_some()
             }
-            InteractionKind::Question => {
-                self.question.is_some()
-                    && self.multiple.is_some()
-                    && self.effects.is_none()
-                    && self.summary.is_none()
+            (InteractionKind::Approval, Some(_)) => false,
+            (InteractionKind::Question, Some(group)) => {
+                no_approval
+                    && no_single
+                    && question_group(&self.id, group.len())
+                    && group.iter().enumerate().all(|(i, q)| {
+                        q.key == format!("{}.{}", self.id, i + 1)
+                            && (!q.multiple || q.answer_separator.is_some())
+                            && valid_question(
+                                &q.question,
+                                q.options.as_deref(),
+                                q.descriptions.as_deref(),
+                                q.multiple,
+                                q.choice_only,
+                                q.answer_separator.as_deref(),
+                            )
+                    })
+            }
+            (InteractionKind::Question, None) => {
+                no_approval
+                    && self.question.as_ref().zip(self.multiple).is_some_and(
+                        |(question, multiple)| {
+                            valid_question(
+                                question,
+                                self.options.as_deref(),
+                                self.descriptions.as_deref(),
+                                multiple,
+                                self.choice_only,
+                                self.answer_separator.as_deref(),
+                            )
+                        },
+                    )
             }
         };
         if !fields_valid

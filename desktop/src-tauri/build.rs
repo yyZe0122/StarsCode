@@ -3,6 +3,8 @@ fn main() {
     {
         let manifest = tauri_build::AppManifest::new().commands(&[
             "connection_state",
+            "desktop_notification",
+            "desktop_update",
             "pick_workspace",
             "workflow_global_workspace",
             "pick_path",
@@ -17,6 +19,7 @@ fn main() {
             "profile_usage",
             "model_usage",
             "list_workflow_runs",
+            "list_workflow_sessions",
             "root_worktree_branches",
             "root_worktree_create",
             "root_worktree_diff",

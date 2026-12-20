@@ -434,6 +434,7 @@ inspection_object!(LocalCli {
     sha256: String,
 } optional {
     version: String,
+    verification: String,
 });
 
 inspection_object!(UpstreamCli {
@@ -468,14 +469,25 @@ fn cli_version(version: &str) -> bool {
 
 impl LocalCli {
     fn valid(&self) -> bool {
-        matches!(
+        if (self.state == "detected") != self.version.is_some()
+            || !self.version.as_deref().is_none_or(cli_version)
+        {
+            return false;
+        }
+        match (
             self.state.as_str(),
-            "detected" | "missing" | "unsafe" | "unknown" | "unsupported"
-        ) && matches!(
             self.sha256.as_str(),
-            "match" | "mismatch" | "unsupported_platform" | "unknown" | "not_applicable"
-        ) && (self.state == "detected") == self.version.is_some()
-            && self.version.as_deref().is_none_or(cli_version)
+            self.verification.as_deref(),
+        ) {
+            ("detected", "match", Some("windows_signature")) => cfg!(windows),
+            ("detected", "match", Some("known_sha256"))
+            | ("detected", "not_applicable", None)
+            | ("unknown", "unknown", Some("read_failed"))
+            | ("unknown", "mismatch", None)
+            | ("missing" | "unsafe" | "unknown", "unknown" | "not_applicable", None)
+            | ("unsupported", "unsupported_platform" | "not_applicable", None) => true,
+            _ => false,
+        }
     }
 }
 
@@ -513,9 +525,9 @@ inspection_object!(OfficialCliCheckReport {
 impl OfficialCliCheckReport {
     pub(crate) fn valid(&self) -> bool {
         let expected = match self.local.version.as_deref() {
-            None => "unknown",
-            Some(version) if version == self.verified_version => "verified",
-            Some(_) => "unverified",
+            Some(version) if version != self.verified_version => "unverified",
+            Some(_) if self.local.sha256 == "match" => "verified",
+            _ => "unknown",
         };
         valid_source(&self.provider_id, &self.saved_revision, &self.checked_at)
             && self.local.valid()
@@ -526,12 +538,13 @@ impl OfficialCliCheckReport {
                 == (self.local.version.is_some() && self.upstream.version.is_some())
             && match self.product.as_str() {
                 "codex" | "claude" if self.local.sha256 == "not_applicable" => {
-                    cli_version(&self.verified_version)
+                    self.local.state != "unsupported" && cli_version(&self.verified_version)
                 }
                 "codex" | "claude" | "kimi-code" | "antigravity" => {
                     self.local.sha256 != "not_applicable"
                         && cli_version(&self.verified_version)
-                        && (self.local.state == "detected") == (self.local.sha256 == "match")
+                        && (self.product != "kimi-code"
+                            || self.local.verification.as_deref() != Some("windows_signature"))
                         && self.compatibility != "unverified"
                 }
                 "" | "acp" => {
@@ -867,21 +880,6 @@ fn official_text(s: &str) -> bool {
 
 impl OfficialModel {
     fn valid(&self, product: OfficialModelsProduct) -> bool {
-        let allowed: &[&str] = match product {
-            OfficialModelsProduct::Codex => &[
-                "none",
-                "minimal",
-                "low",
-                "medium",
-                "high",
-                "xhigh",
-                "max",
-                "ultra",
-                "persistent",
-            ],
-            OfficialModelsProduct::Claude => &["low", "medium", "high", "xhigh", "max"],
-            OfficialModelsProduct::Antigravity => &[],
-        };
         let efforts = self.efforts.as_deref().unwrap_or_default();
         official_text(&self.id)
             && valid_model_id(&self.id)
@@ -890,9 +888,12 @@ impl OfficialModel {
                 .default_effort
                 .as_ref()
                 .is_none_or(|d| efforts.contains(d))
-            && efforts.iter().enumerate().all(|(n, value)| {
-                allowed.contains(&value.as_str()) && !efforts[..n].contains(value)
-            })
+            && match product {
+                OfficialModelsProduct::Codex | OfficialModelsProduct::Claude => {
+                    super::config::valid_official_levels(efforts)
+                }
+                OfficialModelsProduct::Antigravity => efforts.is_empty(),
+            }
     }
 }
 

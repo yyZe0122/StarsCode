@@ -1,5 +1,6 @@
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
+use std::os::windows::io::OwnedHandle;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -124,7 +125,8 @@ impl Bridge {
         }
     }
 
-    /// Native lifecycle entry point. Once connected, later connections are dial-only.
+    /// An ordinary reconnect is dial-only. An aborted update resets the initial
+    /// dial because the paired Core may already have exited normally.
     pub async fn connect(&self) -> BridgeResult<Negotiated> {
         Ok(self.inner.connect(None).await?.negotiated.clone())
     }
@@ -148,6 +150,48 @@ impl Bridge {
     /// Releases IPC and subscriptions. Core owns the lifetime of running turns.
     pub fn close(&self) {
         self.inner.close();
+    }
+
+    /// Retain the exact process object authenticated on this physical main pipe.
+    pub fn update_peer(&self, instance: &CoreId) -> BridgeResult<Arc<OwnedHandle>> {
+        let client = self.inner.current()?;
+        if client.negotiated.mode != Mode::Persistent || &client.negotiated.instance_id != instance
+        {
+            return Err(BridgeError::local("instance_changed", ""));
+        }
+        Ok(client.server.clone())
+    }
+
+    /// The page keeps its logical connection generation while waiting, so
+    /// only its own update ticket can still cancel. No IPC can use this slot.
+    pub fn pause_for_update(&self, server: &Arc<OwnedHandle>) -> BridgeResult<()> {
+        let mut slot = self.inner.slot.lock().unwrap();
+        let client = slot.current()?;
+        if !Arc::ptr_eq(&client.server, server) {
+            return Err(BridgeError::local("instance_changed", ""));
+        }
+        client.pause_for_update()?;
+        slot.paused = true;
+        self.inner.release(&mut slot);
+        Ok(())
+    }
+
+    pub fn resume_after_update(&self) {
+        let mut slot = self.inner.slot.lock().unwrap();
+        if slot.paused && !slot.closed {
+            slot.paused = false;
+            self.inner
+                .state
+                .send_replace(ConnectionState::Disconnected { error: None });
+        }
+    }
+
+    pub fn update_endpoint_absent(&self) -> bool {
+        self.inner.endpoint.absent()
+    }
+
+    pub fn environment_endpoint_absent() -> bool {
+        Endpoint::environment_absent()
     }
 
     pub async fn get_command_receipt(
@@ -223,6 +267,20 @@ impl Bridge {
     ) -> BridgeResult<WorkflowRunsPage> {
         let Reply::ListWorkflowRuns(page) = self
             .query(Command::ListWorkflowRuns(params))
+            .await
+            .map_err(index_error)?
+        else {
+            unreachable!()
+        };
+        Ok(page)
+    }
+
+    pub async fn list_workflow_sessions(
+        &self,
+        params: ListWorkflowSessionsParams,
+    ) -> BridgeResult<WorkflowSessionsPage> {
+        let Reply::ListWorkflowSessions(page) = self
+            .query(Command::ListWorkflowSessions(params))
             .await
             .map_err(index_error)?
         else {
@@ -1405,9 +1463,8 @@ impl Bridge {
         Ok(result)
     }
 
-    pub async fn cancel_run(&self, params: RunParams) -> BridgeResult<()> {
-        self.write(Command::CancelRun(params)).await?;
-        Ok(())
+    pub async fn cancel_run(&self, ticket: RequestId, params: RunParams) -> BridgeResult<()> {
+        self.run_write(ticket, Command::CancelRun(params)).await
     }
 
     pub async fn get_interaction(
@@ -1430,13 +1487,31 @@ impl Bridge {
         Ok(result)
     }
 
-    pub async fn answer_approval(&self, params: ApprovalParams) -> BridgeResult<()> {
-        self.write(Command::AnswerApproval(params)).await?;
-        Ok(())
+    pub async fn answer_approval(
+        &self,
+        ticket: RequestId,
+        params: ApprovalParams,
+    ) -> BridgeResult<()> {
+        self.run_write(ticket, Command::AnswerApproval(params))
+            .await
     }
 
-    pub async fn answer_question(&self, params: QuestionParams) -> BridgeResult<()> {
-        self.write(Command::AnswerQuestion(params)).await?;
+    pub async fn answer_question(
+        &self,
+        ticket: RequestId,
+        params: QuestionParams,
+    ) -> BridgeResult<()> {
+        self.run_write(ticket, Command::AnswerQuestion(params))
+            .await
+    }
+
+    async fn run_write(&self, ticket: RequestId, command: Command) -> BridgeResult<()> {
+        self.submit_write(ticket, command, |mut err| {
+            // A transport diagnostic may include text from the original frame.
+            err.detail = None;
+            err
+        })
+        .await?;
         Ok(())
     }
 
@@ -1569,12 +1644,19 @@ impl Bridge {
                 .with_id(request.id.clone()),
             )
         };
-        // Never replay plaintext, even if another caller reconnected to the same Core.
+        // Edits settle only through the original receipt, even on the same Core.
         if lost.code != "transport_error"
+            || matches!(request.command.as_ref(), Command::AnswerQuestion(p) if p.answers.is_some())
             || matches!(
                 request.command.as_ref(),
-                Command::CredentialSet(_)
+                Command::ConfigInit(_)
+                    | Command::ConfigApply(_)
+                    | Command::CredentialSet(_)
+                    | Command::CredentialDelete(_)
                     | Command::ModelRuleSave(_)
+                    | Command::ProfileSave(_)
+                    | Command::WorkflowSave(_)
+                    | Command::RenameRoot(_)
                     | Command::SteerTurn(_)
                     | Command::WithdrawSteer(_)
             )
@@ -1609,6 +1691,7 @@ struct LinkSlot {
     logs: Option<logs::Route>,
     reconnect_error: Option<BridgeError>,
     closed: bool,
+    paused: bool,
 }
 
 impl LinkSlot {
@@ -1655,11 +1738,15 @@ impl Inner {
             return;
         }
         slot.closed = true;
+        self.release(&mut slot);
+        self.state.send_replace(ConnectionState::Closed);
+    }
+
+    fn release(&self, slot: &mut LinkSlot) {
         slot.logs = None;
         if let Some(client) = slot.client.take() {
             client.close();
         }
-        self.state.send_replace(ConnectionState::Closed);
         self.views.lock().unwrap().clear();
         for (_, sub) in self.subscriptions.lock().unwrap().drain() {
             sub.retire.send_replace(true);
@@ -1684,6 +1771,9 @@ impl Inner {
             let slot = self.slot.lock().unwrap();
             if slot.closed {
                 return Err(closed());
+            }
+            if slot.paused {
+                return Err(BridgeError::local("not_connected", "desktop update"));
             }
             if let Ok(client) = slot.current() {
                 return Ok(client);
@@ -1715,7 +1805,7 @@ impl Inner {
             } else {
                 self.endpoint.dial().await?
             };
-            Client::open(Box::new(pipe)).await
+            Client::open(pipe).await
         }
         .await;
 

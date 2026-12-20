@@ -13,6 +13,139 @@ fn command_failure(failure: &Value) -> BridgeResult<Frame> {
 }
 
 #[test]
+fn cli_verification_is_bound_to_the_native_program_in_both_reports() {
+    let saved = |product: &str, local: &Value, compatibility: &str| {
+        json!({"official_cli_check":{
+            "provider_id":"work","saved_revision":"a".repeat(64),"checked_at":"2026-01-02T03:04:05Z",
+            "product":product,"local":local,"verified_version":"2.9.1","compatibility":compatibility,
+            "upstream":{"state":"not_checked","checked_at":null},"update_available":null
+        }})
+    };
+    let setup = |local: &Value, policy: &str| {
+        json!({"official_setup_check":{
+            "product":"codex","local":local,"verified_version":"2.9.1","policy":policy,
+            "checked_at":"2026-01-02T03:04:05Z"
+        }})
+    };
+    let mut local = json!({"state":"detected","version":"2.9.1","sha256":"match"});
+    assert!(reply(&saved("codex", &local, "verified")).is_err());
+    assert!(reply(&setup(&local, "compatible")).is_err());
+    for (source, valid) in [
+        (json!("known_sha256"), true),
+        (json!("windows_signature"), cfg!(windows)),
+        (json!("read_failed"), false),
+        (json!("untrusted"), false),
+        (Value::Null, false),
+    ] {
+        local["verification"] = source.clone();
+        for product in ["codex", "claude", "antigravity", "kimi-code"] {
+            let expected = valid && (product != "kimi-code" || source == "known_sha256");
+            let value = saved(product, &local, "verified");
+            let result = reply(&value);
+            assert_eq!(result.is_ok(), expected);
+            if let Ok(Reply::OfficialCliCheck(report)) = result {
+                assert_eq!(json!(report), value["official_cli_check"]);
+            }
+        }
+        assert_eq!(reply(&setup(&local, "compatible")).is_ok(), valid);
+    }
+    let mut package = json!({"state":"detected","version":"2.9.1","sha256":"not_applicable"});
+    assert!(reply(&saved("claude", &package, "unknown")).is_ok());
+    assert!(reply(&saved("claude", &package, "verified")).is_err());
+    assert!(reply(&setup(&package, "compatible")).is_err());
+    package["verification"] = json!("known_sha256");
+    assert!(reply(&saved("claude", &package, "unknown")).is_err());
+    let mut failure = json!({"state":"unknown","sha256":"unknown","verification":"read_failed"});
+    assert!(reply(&setup(&failure, "unchecked")).is_ok());
+    assert!(reply(&saved("codex", &failure, "unknown")).is_ok());
+    failure["verification"] = json!("windows_signature");
+    assert!(reply(&setup(&failure, "unchecked")).is_err());
+    assert!(reply(&saved("codex", &failure, "unknown")).is_err());
+}
+
+#[test]
+fn reported_levels_keep_exact_tokens_across_discovery_turn_handoff_and_profile() {
+    let levels = [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+        "ultra",
+        "persistent",
+        "Future.v2-A_b",
+    ];
+    let id = "a".repeat(64);
+    let report = |product: &str, choices: Value, default: &str| {
+        json!({"official_models_discover":{
+            "product":product,"checked_at":"2026-01-02T03:04:05Z","state":"ok","installation_id":id,
+            "programs":[{"id":id,"source":"path","state":"verified","version":"1.2.3",
+                "executable":std::env::temp_dir().join("cli")}],
+            "models":[{"id":"vendor/m","hidden":true,"efforts":choices,"default_effort":default}]
+        }})
+    };
+    for product in ["codex", "claude"] {
+        let value = report(product, json!(levels), "medium");
+        let Reply::OfficialModelsDiscover(found) = reply(&value).unwrap() else {
+            panic!()
+        };
+        assert_eq!(json!(found), value["official_models_discover"]);
+        assert!(reply(&report(product, json!(levels), "Medium")).is_err());
+        assert!(reply(&report(product, json!(["high", "high"]), "high")).is_err());
+        let many: Vec<_> = (0..33).map(|n| format!("e{n}")).collect();
+        assert!(reply(&report(product, json!(many), "e0")).is_err());
+        let check = |level: &str, valid: bool| {
+            let target = json!({"driver":product,"model":"work/vendor/m","effort":level});
+            let mut start = target.clone();
+            start["workspace"] = json!("work");
+            start["input"] = json!("hello");
+            assert_eq!(
+                Command::StartTurn(serde_json::from_value(start).unwrap())
+                    .validate(None)
+                    .is_ok(),
+                valid
+            );
+            let mut prepare = target.clone();
+            prepare["workspace"] = json!("work");
+            prepare["tree_id"] = json!(TREE);
+            assert_eq!(
+                Command::PrepareHandoff(serde_json::from_value(prepare).unwrap())
+                    .validate(None)
+                    .is_ok(),
+                valid
+            );
+            let profile = json!({"scope":"global","revision":"b".repeat(64),"profile":{
+                "schema_version":1,"profile_id":"demo","display_name":"Role","state":"active",
+                "kind":"star","role":"general","initial_prompt":"","binding":target,
+                "mode":"agent","permission_ceiling":[],"worktree":"inherit"
+            }});
+            assert_eq!(reply(&profile).is_ok(), valid);
+            assert_eq!(
+                reply(&report(product, json!([level]), level)).is_ok(),
+                valid
+            );
+        };
+        for level in levels {
+            check(level, true);
+        }
+        check(&"A".repeat(64), true);
+        for level in [
+            "--flag",
+            "_a",
+            ".a",
+            "a b",
+            "a/b",
+            "x\n",
+            "高",
+            &"a".repeat(65),
+        ] {
+            check(level, false);
+        }
+    }
+    assert!(reply(&report("antigravity", json!(levels), "medium")).is_err());
+}
+
+#[test]
 fn template_revisions_are_opaque_but_receipts_are_scoped_and_bounded() {
     let profile = json!({
         "schema_version":1,"profile_id":"demo","display_name":"Role","state":"active",
@@ -115,6 +248,12 @@ fn turn_items_reject_crossed_cursors_and_private_payloads() {
     assert!(frame.check_candidates(&ack).is_err());
     ack.capabilities.push(Capability::Profiles);
     frame.check_candidates(&ack).unwrap();
+    let mut dynamic = page.clone();
+    dynamic["root_turn_items"]["items"][0]["candidate"]["steps"][0] =
+        json!({"driver":"claude","model":"test/m","effort":"Future.v2-A_b","reason":"selected"});
+    assert!(command.accepts(&reply(&dynamic).unwrap()));
+    dynamic["root_turn_items"]["items"][0]["candidate"]["steps"][0]["effort"] = json!("--flag");
+    assert!(reply(&dynamic).is_err());
     let mut other = page.clone();
     other["root_turn_items"]["items"][0]["item_index"] = json!("1");
     assert!(!command.accepts(&reply(&other).unwrap()));

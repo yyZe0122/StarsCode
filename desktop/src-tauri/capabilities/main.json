@@ -1,11 +1,13 @@
 {
   "identifier": "main",
-  "description": "Core IPC, workspace and file selection, opening local workspace folders, approved external editors, and the fixed project link for the bundled StarsCode page in the Windows main window.",
+  "description": "Core IPC, generic task notifications, signed desktop updates, workspace and file selection, opening local workspace folders, approved external editors, and the fixed project link for the bundled StarsCode page in the Windows main window.",
   "platforms": ["windows"],
   "local": true,
   "windows": ["main"],
   "permissions": [
     "allow-connection-state",
+    "allow-desktop-notification",
+    "allow-desktop-update",
     "allow-pick-workspace",
     "allow-workflow-global-workspace",
     "allow-pick-path",
@@ -20,6 +22,7 @@
     "allow-profile-usage",
     "allow-model-usage",
     "allow-list-workflow-runs",
+    "allow-list-workflow-sessions",
     "allow-root-worktree-branches",
     "allow-root-worktree-create",
     "allow-root-worktree-diff",

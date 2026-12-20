@@ -207,7 +207,7 @@ impl RootWorktreeCleaned {
     }
 }
 
-// Both index projections carry one complete group or no project metadata.
+// Each index projection carries one complete group or no project metadata.
 macro_rules! validate_project {
     ($ty:ty) => {
         impl $ty {
@@ -238,6 +238,7 @@ macro_rules! validate_project {
 }
 validate_project!(super::WorkspaceSummary);
 validate_project!(super::SessionSummary);
+validate_project!(super::WorkflowSessionSummary);
 
 pub(crate) fn root_worktree_receipt_error(code: &str) -> bool {
     matches!(
