@@ -119,21 +119,6 @@ func (f *peer) runTurn(ref string) error {
 		}
 	case "callback":
 		return f.callback(prompt.ID)
-	case "callback-terminal":
-		if err := write(object{"method": f.Callback, "id": f.CallbackID, "params": object{}}); err != nil {
-			return err
-		}
-		if err := result(prompt.ID, object{"stopReason": "end_turn"}); err != nil {
-			return err
-		}
-		// The host has to receive the terminal before it can drain this burst.
-		if err := fillStdout(); err != nil {
-			return err
-		}
-		if err := record("terminal-before-rejection", nil); err != nil {
-			return err
-		}
-		return f.collect()
 	case "rpc-error":
 		if err := writeStderr(); err != nil {
 			return err

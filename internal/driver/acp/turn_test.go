@@ -371,25 +371,39 @@ func TestUnsupportedTurnRequestsAreRejectedByOriginalID(t *testing.T) {
 }
 
 func TestClientRejectionSkipsCancelWhenPromptStops(t *testing.T) {
-	s := turnScenario("callback-terminal")
+	s := turnScenario("callback")
 	s.Callback, s.CallbackID = "session/request_permission", json.RawMessage(`"callback-terminal"`)
 	f := newFixture(t, s)
 	h := f.open(t, t.Context())
 	stdin := auditStdin(h)
-	release := make(chan struct{})
-	unblock := sync.OnceFunc(func() { close(release) })
-	defer unblock()
 	h.transport.process.Stdin = interceptedStdin{WriteCloser: stdin, write: func(w io.Writer, data []byte) (int, error) {
 		if bytes.Contains(data, []byte(`"error":`)) {
-			<-release
+			id := h.transport.promptWindow.Load()
+			terminal, ok := decodeMessage(asJSON(wireObject{
+				"jsonrpc": rpcVersion, "id": id, "result": wireObject{"stopReason": "end_turn"},
+			}))
+			if !ok || id == 0 {
+				return 0, errInvalidFrame
+			}
+			// Hand the terminal to the receiver before the rejection can finish writing.
+			terminal.window = id
+			select {
+			case h.transport.incoming <- terminal:
+			case <-h.transport.stopping:
+				return 0, errClosing
+			}
 		}
 		return w.Write(data)
 	}}
 	done := runAsync(h, t.Context(), turnInput, driver.TurnOptions{})
-	f.waitEvent(t, "terminal-before-rejection", "")
-	unblock()
 	result := waitForResult(t, done)
 	assertTurnError(t, result.text, result.err, errClientRequest)
+	if errors.Is(result.err, context.DeadlineExceeded) || errors.Is(result.err, errStdin) {
+		t.Fatalf("client rejection did not finish cleanly: %v", result.err)
+	}
+	if stdin.frames.Load() != 2 {
+		t.Fatalf("wrote %d complete frames, want the prompt and rejection", stdin.frames.Load())
+	}
 	if stdin.cancels.Load() != 0 {
 		t.Fatalf("rejected terminal prompt produced %d cancellation frames", stdin.cancels.Load())
 	}

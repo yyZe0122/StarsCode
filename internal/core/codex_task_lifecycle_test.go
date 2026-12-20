@@ -43,13 +43,13 @@ func TestCodexHostAbortCascadesWithOneCutoff(t *testing.T) {
 			})
 			chat := schedulerChat(1, 2, 8, 0)
 			if trigger == "duration" {
-				chat = strings.Replace(chat, `"2m"`, `"2s"`, 1)
+				chat = strings.Replace(chat, `"2m"`, `"10s"`, 1)
 			}
 			f.configFor(t, provider.URL, chat, "test/vendor/native", true)
 			c, _ := f.open(t, f.log, worktreeTestHooks{})
 			params := localipc.StartTurnParams{Workspace: f.work, Input: "run", Driver: new("codex"), Model: new("work/vendor/model")}
 			if trigger == "timeout" {
-				params.TimeoutMS = new(1700)
+				params.TimeoutMS = new(10000)
 			}
 			run := f.start(t, c, params)
 			p := awaitTaskInteraction(t, c, run, kind)
@@ -71,6 +71,12 @@ func TestCodexHostAbortCascadesWithOneCutoff(t *testing.T) {
 					t.Fatal(err)
 				}
 			case "timeout", "duration":
+				// Wait for the real deadline before starting the fixture's cleanup wait.
+				select {
+				case <-root.ctx.Done():
+				case <-time.After(12 * time.Second):
+					t.Fatalf("root did not reach its %s deadline", trigger)
+				}
 			default:
 				f.awaitMethod(t, "task-trigger-ready")
 				f.write(t, ".allow-task-trigger", "go")
