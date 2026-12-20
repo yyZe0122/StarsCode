@@ -100,7 +100,7 @@ func dialWithIdentity(ctx context.Context, ep Endpoint, readIdentity func(window
 		case nil:
 			err := ep.identity.verifyPipeSecurity(h)
 			if err == nil {
-				err = ep.identity.verifyProcess(h, windows.GetNamedPipeServerProcessId, readIdentity)
+				err = ep.identity.verifyProcess(h, windows.GetNamedPipeServerProcessId, readIdentity, nil)
 			}
 			if err == nil {
 				err = ctx.Err()
@@ -177,7 +177,8 @@ func (l *pipeListener) Accept() (net.Conn, error) {
 			_ = windows.CloseHandle(old)
 			continue
 		}
-		err = l.ep.identity.verifyProcess(old, windows.GetNamedPipeClientProcessId, processIdentity)
+		conn := newPipeConn(old, pipeAddr(l.ep.address))
+		err = l.ep.identity.verifyProcess(old, windows.GetNamedPipeClientProcessId, processIdentity, &conn.client)
 		l.mu.Lock()
 		if l.closed {
 			err = net.ErrClosed
@@ -187,8 +188,30 @@ func (l *pipeListener) Accept() (net.Conn, error) {
 			_ = windows.CloseHandle(old)
 			return nil, err
 		}
-		return newPipeConn(old, pipeAddr(l.ep.address)), nil
+		return conn, nil
 	}
+}
+
+// OpenClientProcess reopens the unprivileged process authenticated at Accept,
+// even after the pipe has closed. The caller owns the returned handle.
+func (ep Endpoint) OpenClientProcess(conn net.Conn) (windows.Handle, bool) {
+	c, ok := conn.(*pipeConn)
+	if !ok || c.client.pid == 0 || ep.identity.elevated != 0 || ep.key == "" {
+		return 0, false
+	}
+	process, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION|windows.SYNCHRONIZE, false, c.client.pid)
+	if err != nil {
+		return 0, false
+	}
+	created, err := processCreation(process)
+	if err == nil && created == c.client.created {
+		peer, err := processIdentity(process)
+		if err == nil && ep.identity.matches(peer) {
+			return process, true
+		}
+	}
+	_ = windows.CloseHandle(process)
+	return 0, false
 }
 
 func (l *pipeListener) connect(h windows.Handle) error {

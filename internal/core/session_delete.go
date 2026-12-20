@@ -178,6 +178,20 @@ func (c *Core) cleanupWarning(id string) {
 }
 
 func (c *Core) cleanExpiredRoots(now time.Time) {
+	c.mu.Lock()
+	if c.closing {
+		c.mu.Unlock()
+		return
+	}
+	c.maintenance++
+	if c.active != 0 {
+		// Invalidate a concurrent pairing check without disturbing the
+		// normal idle timer, which only runs with zero activity.
+		c.idleEpoch++
+	}
+	c.mu.Unlock()
+	defer c.endMaintenance()
+
 	db := c.log.Database()
 	if _, err := db.RetireCommands(c.life, c.instance, now); err != nil {
 		c.cleanupWarning("")

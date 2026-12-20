@@ -424,7 +424,22 @@ func (id endpointIdentity) verifyPipeSecurity(h windows.Handle) error {
 	return nil
 }
 
-func (id endpointIdentity) verifyProcess(h windows.Handle, getPID func(windows.Handle, *uint32) error, readIdentity func(windows.Handle) (endpointIdentity, error)) error {
+type pipeClient struct {
+	pid     uint32
+	created windows.Filetime
+}
+
+func processCreation(process windows.Handle) (windows.Filetime, error) {
+	var created, exit, kernel, user windows.Filetime
+	err := windows.GetProcessTimes(process, &created, &exit, &kernel, &user)
+	return created, err
+}
+
+func (id endpointIdentity) matches(peer endpointIdentity) bool {
+	return id.user.Equals(peer.user) && id.integrity.Equals(peer.integrity) && id.elevated == peer.elevated
+}
+
+func (id endpointIdentity) verifyProcess(h windows.Handle, getPID func(windows.Handle, *uint32) error, readIdentity func(windows.Handle) (endpointIdentity, error), client *pipeClient) error {
 	var pid uint32
 	if err := getPID(h, &pid); err != nil {
 		return fmt.Errorf("%w: query pipe peer process ID: %w", ErrIdentityMismatch, err)
@@ -438,8 +453,15 @@ func (id endpointIdentity) verifyProcess(h windows.Handle, getPID func(windows.H
 	if err != nil {
 		return fmt.Errorf("%w: query pipe peer token: %w", ErrIdentityMismatch, err)
 	}
-	if !id.user.Equals(peer.user) || !id.integrity.Equals(peer.integrity) || id.elevated != peer.elevated {
+	if !id.matches(peer) {
 		return fmt.Errorf("%w: pipe peer user, integrity or elevation", ErrIdentityMismatch)
+	}
+	// Optional evidence for desktop updates. Missing creation time must
+	// never disqualify an otherwise authenticated ordinary connection.
+	if client != nil {
+		if created, err := processCreation(process); err == nil {
+			*client = pipeClient{pid, created}
+		}
 	}
 	return nil
 }

@@ -23,6 +23,10 @@ const (
 
 var errSlowClient = errors.New("localipc: connection send queue is full")
 
+// ErrDesktopUpdateExitIfIdle reports the final frame, never permission to
+// close Core. The host must independently verify the peer and idle state.
+var ErrDesktopUpdateExitIfIdle = errors.New("localipc: desktop update exit if idle")
+
 func (h HelloAck) Supports(group string) bool {
 	return h.Major == ProtocolMajor && h.Minor == ProtocolMinor && slices.Contains(h.Capabilities, group)
 }
@@ -481,6 +485,14 @@ func (c *serverConn) serveReady() error {
 		if ack, ok := frame.(SubscribeApplied); ok && c.ack.Supports(GroupCore) && c.wire.logs != logsDedicated {
 			c.applySubscription(ack)
 			continue
+		}
+		if exit, ok := frame.(DesktopUpdateExitIfIdle); ok {
+			if c.ack.Mode == ModePersistent && c.wire.logs != logsDedicated && c.ack.Supports(GroupCore) && exit.InstanceID == c.ack.InstanceID {
+				c.stop(ErrDesktopUpdateExitIfIdle)
+			} else {
+				c.stop(Error{Code: CodeProtocolError})
+			}
+			break
 		}
 		req, ok := frame.(Request)
 		if !ok {

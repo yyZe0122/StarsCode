@@ -52,6 +52,7 @@ const (
 	FrameEvent                              = "event"
 	FrameEventsBatch                        = "events_batch"
 	FrameSubscribeApplied                   = "subscribe_applied"
+	FrameDesktopUpdateExitIfIdle            = "desktop_update_exit_if_idle"
 	FrameSnapshot                           = "snapshot"
 	FrameWorkflowDelta                      = "workflow_delta"
 	ACPInspect                              = "acp_inspect"
@@ -294,18 +295,19 @@ const (
 func Groups() []string {
 	return []string{GroupCore, GroupMedia, GroupWorkflows, GroupProfiles, GroupInspection, GroupDiagnostics}
 }
-func (LogEntry) frameKind() string           { return FrameLogEntry }
-func (LogGap) frameKind() string             { return FrameLogGap }
-func (Hello) frameKind() string              { return FrameHello }
-func (HelloAck) frameKind() string           { return FrameHelloAck }
-func (Request) frameKind() string            { return FrameRequest }
-func (Result) frameKind() string             { return FrameResult }
-func (Error) frameKind() string              { return FrameError }
-func (Event) frameKind() string              { return FrameEvent }
-func (EventsBatch) frameKind() string        { return FrameEventsBatch }
-func (SubscribeApplied) frameKind() string   { return FrameSubscribeApplied }
-func (Snapshot) frameKind() string           { return FrameSnapshot }
-func (WorkflowDeltaFrame) frameKind() string { return FrameWorkflowDelta }
+func (LogEntry) frameKind() string                { return FrameLogEntry }
+func (LogGap) frameKind() string                  { return FrameLogGap }
+func (Hello) frameKind() string                   { return FrameHello }
+func (HelloAck) frameKind() string                { return FrameHelloAck }
+func (Request) frameKind() string                 { return FrameRequest }
+func (Result) frameKind() string                  { return FrameResult }
+func (Error) frameKind() string                   { return FrameError }
+func (Event) frameKind() string                   { return FrameEvent }
+func (EventsBatch) frameKind() string             { return FrameEventsBatch }
+func (SubscribeApplied) frameKind() string        { return FrameSubscribeApplied }
+func (DesktopUpdateExitIfIdle) frameKind() string { return FrameDesktopUpdateExitIfIdle }
+func (Snapshot) frameKind() string                { return FrameSnapshot }
+func (WorkflowDeltaFrame) frameKind() string      { return FrameWorkflowDelta }
 
 // CandidateNotice is the public prefix as committed at one physical sequence. Neither the full declaration nor the private connection binding is sent.
 type CandidateNotice struct {
@@ -1494,6 +1496,10 @@ type HelloAck struct {
 	Capabilities []string `json:"capabilities"`
 	InstanceID   string   `json:"instance_id"`
 	Mode         Mode     `json:"mode"`
+}
+
+type DesktopUpdateExitIfIdle struct {
+	InstanceID string `json:"instance_id"`
 }
 
 type OfficialQuotaReadParams struct {

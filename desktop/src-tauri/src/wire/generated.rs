@@ -28,6 +28,7 @@ pub(crate) const FRAME_ERROR: &str = "error";
 pub(crate) const FRAME_EVENT: &str = "event";
 pub(crate) const FRAME_EVENTS_BATCH: &str = "events_batch";
 pub(crate) const FRAME_SUBSCRIBE_APPLIED: &str = "subscribe_applied";
+pub(crate) const FRAME_DESKTOP_UPDATE_EXIT_IF_IDLE: &str = "desktop_update_exit_if_idle";
 pub(crate) const FRAME_SNAPSHOT: &str = "snapshot";
 pub(crate) const FRAME_WORKFLOW_DELTA: &str = "workflow_delta";
 

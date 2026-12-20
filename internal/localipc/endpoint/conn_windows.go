@@ -46,6 +46,7 @@ type pipeDirection struct {
 type pipeConn struct {
 	handle   windows.Handle
 	addr     pipeAddr
+	client   pipeClient // captured on accept, independent of the pipe's lifetime
 	complete func(windows.Handle, *windows.Overlapped, *uint32, bool) error
 	cancel   func(windows.Handle, *windows.Overlapped) error
 

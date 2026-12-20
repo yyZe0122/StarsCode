@@ -36,6 +36,7 @@ const errClosing = localipc.CommandError("core_closing")
 type Core struct {
 	endpoint          endpoint.Endpoint
 	listener          net.Listener
+	pairedDesktop     func(net.Conn) bool
 	configDir         string
 	ephemeral         bool
 	memorySessions    *agent.MemorySessions
@@ -64,6 +65,7 @@ type Core struct {
 	closing        bool
 	deadline       time.Time
 	active         int
+	maintenance    int
 	idle           *time.Timer
 	idleEpoch      uint64
 	conns          map[net.Conn]struct{}
@@ -165,6 +167,7 @@ func start(ctx context.Context, configDir string, options startOptions) (*Core, 
 		return nil, err
 	}
 	c.endpoint, c.listener = ep, listener
+	c.pairedDesktop = func(conn net.Conn) bool { return verifyDesktopPeer(ep, conn) }
 	c.workers.Add(1)
 	cleanup := !c.ephemeral && c.log.Persistent()
 	if cleanup {
@@ -318,19 +321,35 @@ func (c *Core) accept() {
 
 func (c *Core) serve(conn net.Conn) {
 	defer c.endActivity()
-	_ = c.server.Serve(conn)
+	reason := c.server.Serve(conn)
 	c.mu.Lock()
+	quick := reason == localipc.ErrDesktopUpdateExitIfIdle && c.updateIdleLocked(conn)
+	if quick {
+		// Retain the connection's activity while checking the process and
+		// files. Even a short-lived admission invalidates this one chance.
+		epoch := c.idleEpoch
+		c.mu.Unlock()
+		paired := c.pairedDesktop(conn)
+		c.mu.Lock()
+		quick = paired && epoch == c.idleEpoch && c.updateIdleLocked(conn)
+	}
 	delete(c.conns, conn)
 	last := len(c.conns) == 0
-	if c.ephemeral {
+	if c.ephemeral || quick {
 		c.closeLocked(nil)
 	}
 	c.mu.Unlock()
-	if last && !c.ephemeral {
+	if last && !c.ephemeral && !quick {
 		// Keep this activity registered across the gap between receipt
 		// registration and the start of the write's host goroutine.
 		_ = c.server.WaitWrites(context.Background())
 	}
+}
+
+func (c *Core) updateIdleLocked(conn net.Conn) bool {
+	_, registered := c.conns[conn]
+	return !c.closing && !c.ephemeral && registered && len(c.conns) == 1 &&
+		c.active == 1 && len(c.turns) == 0 && c.maintenance == 0 && c.server.WritesIdle()
 }
 
 func (c *Core) beginActivity() bool {
@@ -346,6 +365,7 @@ func (c *Core) beginActivity() bool {
 func (c *Core) beginLocked() {
 	c.workers.Add(1)
 	c.active++
+	c.idleEpoch++
 	c.disarmIdleLocked()
 }
 
@@ -353,14 +373,24 @@ func (c *Core) endActivity() {
 	c.mu.Lock()
 	c.active--
 	idle := c.active == 0 && !c.closing && !c.ephemeral
+	if idle {
+		c.maintenance++
+	}
 	c.armIdleLocked()
 	c.mu.Unlock()
 	if idle {
 		if err := c.log.Database().CheckpointTruncate(c.life); err != nil {
 			c.cleanupWarning("")
 		}
+		c.endMaintenance()
 	}
 	c.workers.Done()
+}
+
+func (c *Core) endMaintenance() {
+	c.mu.Lock()
+	c.maintenance--
+	c.mu.Unlock()
 }
 
 func (c *Core) armIdleLocked() {
@@ -380,7 +410,6 @@ func (c *Core) armIdleLocked() {
 
 func (c *Core) disarmIdleLocked() {
 	if c.idle != nil {
-		c.idleEpoch++
 		c.idle.Stop()
 		c.idle = nil
 	}

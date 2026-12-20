@@ -41,6 +41,7 @@
     {"name": "event", "type": "Event"},
     {"name": "events_batch", "type": "EventsBatch"},
     {"name": "subscribe_applied", "type": "SubscribeApplied"},
+    {"name": "desktop_update_exit_if_idle", "type": "DesktopUpdateExitIfIdle"},
     {"name": "snapshot", "type": "Snapshot"},
     {"name": "workflow_delta", "type": "WorkflowDeltaFrame"}
   ],
@@ -4095,6 +4096,12 @@
         {"name": "Capabilities", "type": "[]string", "json": "capabilities"},
         {"name": "InstanceID", "type": "string", "json": "instance_id"},
         {"name": "Mode", "type": "Mode", "json": "mode"}
+      ]
+    },
+    {
+      "name": "DesktopUpdateExitIfIdle",
+      "fields": [
+        {"name": "InstanceID", "type": "string", "json": "instance_id"}
       ]
     },
     {

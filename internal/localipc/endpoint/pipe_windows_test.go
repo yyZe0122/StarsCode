@@ -64,6 +64,41 @@ func connectPair(t *testing.T, l net.Listener, ep Endpoint) (*pipeConn, *pipeCon
 	return client, server.conn.(*pipeConn)
 }
 
+func TestDesktopUpdateExitReopensOnlyTheAuthenticatedClient(t *testing.T) {
+	ep := mustResolve(t, t.TempDir())
+	client, accepted := connectPair(t, mustListen(t, ep), ep)
+	_ = accepted.Close()
+	_ = client.Close()
+	created, err := processCreation(windows.CurrentProcess())
+	if err != nil || accepted.client.pid != uint32(os.Getpid()) || accepted.client.created != created {
+		t.Fatalf("accepted process: %+v, %v", accepted.client, err)
+	}
+	if h, ok := ep.OpenClientProcess(accepted); ok {
+		id, err := windows.GetProcessId(h)
+		_ = windows.CloseHandle(h)
+		if err != nil || id != uint32(os.Getpid()) || ep.identity.elevated != 0 {
+			t.Fatalf("reopened pid %d, elevated %d: %v", id, ep.identity.elevated, err)
+		}
+	} else if ep.identity.elevated == 0 {
+		t.Fatal("authenticated client could not be reopened")
+	}
+	reject := func(ep Endpoint, conn net.Conn) {
+		t.Helper()
+		if h, ok := ep.OpenClientProcess(conn); ok {
+			_ = windows.CloseHandle(h)
+			t.Fatal("opened unverified process")
+		}
+	}
+	reject(ep, client) // Dial does not confer authority to act as an accepted peer.
+	elevated := ep
+	elevated.identity.elevated = 1
+	reject(elevated, accepted)
+	accepted.client.created.LowDateTime ^= 1
+	reject(ep, accepted) // same PID, different creation
+	accepted.client = pipeClient{}
+	reject(ep, accepted)
+}
+
 func TestWindowsHandoffRetainsNameWhenClientLeaves(t *testing.T) {
 	dir := t.TempDir()
 	ep := mustResolve(t, dir)
@@ -192,7 +227,7 @@ func TestWindowsPipeSecurityAndWin32Parameters(t *testing.T) {
 	if err := wrong.verifyPipeSecurity(client); !errors.Is(err, ErrIdentityMismatch) {
 		t.Fatalf("owner check with another expected user = %v", err)
 	}
-	if err := ep.identity.verifyProcess(client, func(windows.Handle, *uint32) error { return windows.ERROR_ACCESS_DENIED }, processIdentity); !errors.Is(err, ErrIdentityMismatch) || !errors.Is(err, windows.ERROR_ACCESS_DENIED) {
+	if err := ep.identity.verifyProcess(client, func(windows.Handle, *uint32) error { return windows.ERROR_ACCESS_DENIED }, processIdentity, nil); !errors.Is(err, ErrIdentityMismatch) || !errors.Is(err, windows.ERROR_ACCESS_DENIED) {
 		t.Fatalf("verify PID query failure = %v", err)
 	}
 }

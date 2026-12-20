@@ -28,8 +28,7 @@ var (
 	timePattern  = regexp.MustCompile(`^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,9})?Z$`)
 )
 
-// Frame is one of Hello, HelloAck, Request, Result, Error, Snapshot, Event,
-// WorkflowDeltaFrame, LogEntry or LogGap.
+// Frame is a wire frame declared in the IPC contract.
 type Frame interface {
 	frameKind() string
 }
@@ -86,6 +85,10 @@ func encodeFrame(frame Frame, mode requestParamsMode) ([]byte, error) {
 	switch m := frame.(type) {
 	case EventsBatch:
 		return encodeEventsBatch(m)
+	case DesktopUpdateExitIfIdle:
+		if err := checkInstanceID(m.InstanceID); err != nil {
+			return nil, err
+		}
 	case SubscribeApplied:
 		if !validRequestID(m.SubscriptionID) || m.Seq <= 0 {
 			return nil, errors.New("localipc: invalid subscribe_applied")
@@ -1126,6 +1129,15 @@ func decodeWireFrame(payload []byte, mode requestParamsMode) (Frame, error) {
 		return decodeWorkflowDelta(fields)
 	case FrameEventsBatch:
 		return decodeEventsBatch(fields, frameBytes)
+	case FrameDesktopUpdateExitIfIdle:
+		var exit DesktopUpdateExitIfIdle
+		if err := fields.decode(map[string]any{"instance_id": &exit.InstanceID}, nil); err != nil {
+			return nil, err
+		}
+		if err := checkInstanceID(exit.InstanceID); err != nil {
+			return nil, err
+		}
+		return exit, nil
 	case FrameSubscribeApplied:
 		var ack SubscribeApplied
 		err := fields.decode(map[string]any{"subscription_id": &ack.SubscriptionID, "seq": (*wireSequence)(&ack.Seq)}, nil)

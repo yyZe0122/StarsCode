@@ -819,6 +819,16 @@ type receipt struct {
 	history       *historyReply // only for a connection-local history read
 }
 
+// WritesIdle is a non-blocking snapshot. Callers must exclude new connections
+// and requests before relying on it. Registration in progress counts as busy.
+func (s *Server) WritesIdle() bool {
+	if !s.writeMu.TryLock() {
+		return false
+	}
+	defer s.writeMu.Unlock()
+	return len(s.writes) == 0
+}
+
 // WaitWrites waits for every write registered at the time of the call. A
 // disconnected peer may have registered a write whose host call has yet to run.
 func (s *Server) WaitWrites(ctx context.Context) error {
