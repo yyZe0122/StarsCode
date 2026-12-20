@@ -3,6 +3,8 @@ import { test } from "node:test";
 import { markup, source, starsDOM } from "./test-bundle.mjs";
 
 const extras = [
+  'export { createAbout } from "./about";',
+  'export { rememberOperation } from "./operation-receipts";',
   'export { isFrozen, openEdit, editConnection } from "./edit-queue";',
   'export { cancel_run, checkpointCall, writesInProgress } from "./bridge";',
   'export { createDraftStore } from "./draft-store";',
@@ -12,17 +14,22 @@ const extras = [
 ].join("\n");
 const current = "2.9.0", latest = "2.10.0";
 const offered = "a".repeat(32), ready = "b".repeat(32), fresh = "c".repeat(32);
+const lease = "e".repeat(32);
+const preferences = { kind: "state", lease, mode: "auto_download", checked_at: null, retry_at: null, unavailable: null };
 const ack = { major: 2, minor: 0, mode: "persistent", instance_id: "1".repeat(32), capabilities: ["core"] };
 const connected = () => ({ status: "connected", negotiated: ack });
 const turn = { params: { tree_id: "2".repeat(32), run_id: "3".repeat(32) }, ack, current: () => true };
 const tick = () => new Promise(resolve => setImmediate(resolve));
 
-async function setup(ctx, language = "en", connection = connected()) {
+async function setup(ctx, language = "en", connection = connected(), initial = preferences) {
   const { get } = starsDOM();
   const dialog = get("desktop-update");
   document.body.append(get("open-settings"), get("open-update"), dialog, get("settings-panel"), get("activity-panel"), get("activity-trigger"));
   get("activity-panel").append(get("update-problem"));
-  dialog.append(...["close-update", "update-status", "install-update", "cancel-update", "update-summary"].map(get));
+  dialog.append(...["close-update", "update-status", "download-update", "install-update", "cancel-update", "update-summary"].map(get));
+  document.body.append(get("update-reminder"));
+  get("update-reminder").hidden = true;
+  get("update-reminder").append(...["update-reminder-text", "review-update", "later-update"].map(get));
   const data = new Map();
   const storage = {
     get length() { return data.size; }, key: i => [...data.keys()][i],
@@ -53,15 +60,24 @@ async function setup(ctx, language = "en", connection = connected()) {
   const session = { connection, connect: ctx.mock.fn(), generation: 1, workspace: "project-one", allows: () => true };
   const local = { generation: 0, blockers: [] };
   const inspect = ctx.mock.fn(() => local);
-  const sync = ui.createDesktopUpdate(session, inspect);
+  const workbench = {
+    idle: ctx.mock.fn(() => true), locate: ctx.mock.fn(() => true),
+    toWorkbench: ctx.mock.fn(run => { get("settings-panel").close(); run(); }),
+  };
+  const syncConnection = ui.createDesktopUpdate(session, inspect, workbench);
   const events = () => commands.findLast(c => c.action === "watch").events.onmessage;
   const emit = event => events()(event);
+  function sync() {
+    const count = commands.length;
+    syncConnection();
+    if (initial && commands.length > count) emit(initial);
+  }
   const offer = (ticket = offered, summary = "") => emit({ kind: "available", ticket, current, latest, summary });
   const install = (detail = 1) => get("install-update").onclick({ detail, isTrusted: true });
   const receipts = () => get("activity-panel").querySelectorAll(".operation-receipt");
   function start() { offer(); get("open-update").click(); install(); }
   sync();
-  return { get, dialog, data, storage, calls, commands, handlers, session, local, inspect, sync, ui, events, emit, offer, install, start, receipts };
+  return { get, dialog, data, storage, calls, commands, handlers, session, local, inspect, sync, ui, events, emit, offer, install, start, receipts, workbench };
 }
 
 test("only persistent handshakes watch, once per connection including reconnects to the same instance", async ctx => {
@@ -118,8 +134,8 @@ test("details are plain text, focus and repeated Enter do not prepare, only a tr
   assert.equal(commands.length, 1);
   install(0);
   install();
-  emit({ kind: "progress", phase: "downloading" });
-  assert.match(get("update-status").textContent, /Downloading/);
+  emit({ kind: "progress", phase: "starting" });
+  assert.match(get("update-status").textContent, /Preparing to install/);
   assert.deepEqual(commands.slice(1), [{ action: "prepare", ticket: offered }]);
   get("cancel-update").click();
   emit({ kind: "ready", ticket: ready });
@@ -203,7 +219,7 @@ test("reusing the prepare ticket can only cancel, and native timeouts release th
   install();
   emit({ kind: "ready", ticket: ready });
   assert.ok(ui.isFrozen());
-  emit({ kind: "failed", code: "timeout" });
+  emit({ kind: "failed", code: "core_timeout" });
   assert.ok(!ui.isFrozen() && !document.body.inert);
   assert.match(get("update-status").textContent, /Timed out.*Close other clients/);
   assert.ok(get("update-details").hidden && get("install-update").hidden);
@@ -252,6 +268,341 @@ test("an in-flight reservation or receipt across projects blocks exit without al
 });
 
 const trusted = button => button.onclick({ isTrusted: true, detail: 1 });
+
+for (const [language, version, expected] of [["en", "2.10.0", /Desktop version 2\.10\.0/], ["zh", null, /未标注/]]) {
+  test("About reads the configured version only when first opened, even offline · " + language, async ctx => {
+    const { get, ui, commands, handlers } = await setup(ctx, language, { status: "disconnected", error: null });
+    const page = get("about-page");
+    page.append(...["about-version", "about-project-url", "about-license", "about-star", "about-issues", "about-notices"].map(get));
+    get("about-notices").append(...["about-apache", "about-runtime", "about-tabler"].map(get));
+    handlers.desktop_update = () => version;
+    const about = ui.createAbout(page);
+    assert.deepEqual(commands, []);
+    about();
+    about();
+    await tick();
+    about();
+    assert.deepEqual(commands, [{ action: "version" }]);
+    assert.match(get("about-version").textContent, expected);
+    assert.equal(document.activeElement, get("about-version"));
+    assert.ok(get("about-update-mode").disabled && get("about-update-check").disabled);
+  });
+}
+
+test("About follows persisted policy, handles unavailability and uses only the current subscription lease", async ctx => {
+  const { get, commands, session, sync, events, emit, inspect } = await setup(ctx, "en", connected(), null);
+  const check = get("about-update-check"), mode = get("about-update-mode");
+  assert.ok(mode.disabled && check.disabled);
+  for (const [unavailable, hint] of [["build", /build/], ["installation", /installation/], ["peer", /Core/],
+    ["environment", /environment/], ["storage", /storage/]]) {
+    emit({ ...preferences, mode: null, lease: null, unavailable });
+    assert.match(get("about-update-status").textContent, hint);
+    assert.equal(mode.value, "");
+    assert.ok(mode.disabled && check.disabled);
+    trusted(check);
+    session.connection = connected();
+    sync();
+  }
+  const old = events();
+  emit(preferences);
+  assert.equal(mode.value, "auto_download");
+  assert.match(get("about-update-checked").textContent, /Never/);
+  mode.value = "check_only";
+  mode.onchange({ isTrusted: true });
+  assert.deepEqual(commands.at(-1), { action: "set_mode", lease, mode: "check_only" });
+  assert.ok(mode.disabled && check.disabled);
+  emit({ ...preferences, mode: "check_only" });
+  assert.equal(mode.disabled, false);
+  session.connection = connected();
+  sync();
+  const newLease = "d".repeat(32);
+  emit({ ...preferences, mode: "manual", lease: newLease, checked_at: "2026-01-12T00:00:00Z" });
+  old({ ...preferences, mode: "auto_download" });
+  assert.equal(mode.value, "manual");
+  assert.match(get("about-update-checked").textContent, /2026/);
+  trusted(check);
+  trusted(check);
+  assert.deepEqual(commands.filter(c => c.action === "check"), [{ action: "check", lease: newLease }]);
+  emit({ kind: "checking", ticket: fresh });
+  emit({ kind: "hidden" });
+  assert.match(get("about-update-status").textContent, /up to date/);
+  assert.equal(inspect.mock.callCount(), 0);
+});
+
+test("the same automatic ticket spans checking, download and cancellation, with downgrade and late frames", async ctx => {
+  const { get, commands, emit, offer, inspect, dialog, workbench } = await setup(ctx);
+  offer();
+  emit({ kind: "checking", ticket: ready });
+  assert.ok(get("open-update").hidden && get("install-update").hidden);
+  assert.equal(get("about-update-cancel").hidden, false);
+  const details = get("about-update-details");
+  const bars = [get("about-update-progress"), get("update-download-progress")];
+  assert.ok(bars.every(bar => bar.hidden));
+  emit({ kind: "downloading", ticket: ready, received: 0, total: 4194304 });
+  assert.equal(get("about-update-progress").value, "0");
+  assert.equal(get("about-update-status").textContent, "Downloading");
+  assert.equal(get("about-update-status").title, details.title);
+  assert.equal(details.dataset.visualHint, "");
+  assert.match(details.title, /Downloading 0%.*0 \/ 4 MiB/);
+  details.focus();
+  assert.equal(details.getAttribute("aria-description"), details.title);
+  assert.ok(!dialog.open);
+  get("settings-panel").showModal();
+  get("about-update-details").click();
+  assert.equal(workbench.toWorkbench.mock.callCount(), 1);
+  assert.ok(dialog.open && !get("settings-panel").open);
+  emit({ kind: "downloading", ticket: ready, received: 1048576, total: 4194304 });
+  assert.match(get("update-status").textContent, /25%.*1 \/ 4 MiB/);
+  assert.equal(get("update-download-progress").max, 4194304);
+  for (const bar of bars) {
+    assert.equal(bar.hidden, false);
+    assert.equal(bar.title, get("update-status").textContent);
+    assert.equal(bar.getAttribute("aria-valuetext"), details.title);
+  }
+  get("close-update").click();
+  assert.equal(commands.length, 1);
+  const mode = get("about-update-mode");
+  mode.value = "manual";
+  mode.onchange({ isTrusted: true });
+  assert.deepEqual(commands.at(-1), { action: "set_mode", lease, mode: "manual" });
+  get("about-update-cancel").click();
+  get("about-update-cancel").click();
+  assert.deepEqual(commands.slice(2), [{ action: "cancel", ticket: ready }]);
+  emit({ kind: "downloading", ticket: ready, received: 4194304, total: 4194304 });
+  assert.match(get("about-update-status").textContent, /Cancelling/);
+  assert.ok(bars.every(bar => bar.hidden && !bar.title && !bar.hasAttribute("aria-valuetext")));
+  assert.ok(!details.title && !details.hasAttribute("aria-description"));
+  emit({ kind: "failed", code: "cancelled" });
+  emit({ ...preferences, mode: "manual" });
+  offer(ready);
+  offer(offered);
+  emit({ kind: "downloading", ticket: ready, received: 1, total: 2 });
+  assert.ok(get("open-update").hidden && get("about-update-progress").hidden);
+  offer(fresh);
+  assert.match(get("about-update-status").textContent, /cancelled/);
+  assert.ok(!get("open-update").hidden && !dialog.open);
+  assert.equal(inspect.mock.callCount(), 0);
+  assert.equal(commands.length, 3);
+});
+
+test("download hints never estimate progress or retain bytes from invalid, superseded or disconnected transfers", async ctx => {
+  const { get, emit, session, events, sync, commands } = await setup(ctx);
+  const details = get("about-update-details");
+  const bar = get("about-update-progress");
+  const frame = (received, total, ticket = offered) => ({ kind: "downloading", ticket, received, total });
+  const cleared = () => {
+    assert.ok(bar.hidden && !bar.title && !bar.hasAttribute("aria-valuetext"));
+    assert.ok(!details.title && !details.hasAttribute("aria-description") && !get("about-update-status").title);
+    assert.doesNotMatch(get("update-status").textContent, /%|MiB|bytes/);
+  };
+  emit({ kind: "checking", ticket: offered });
+  for (const [received, total] of [[0, 0], [-1, 100], [5, 4], [1, NaN], [0.5, 100]]) {
+    emit(frame(1, 3));
+    assert.match(details.title, /33\.33%.*1 \/ 3 bytes/);
+    emit(frame(received, total));
+    assert.match(get("about-update-status").textContent, /Progress unknown/);
+    cleared();
+  }
+  emit(frame(4194303, 4194304));
+  assert.match(details.title, />99\.99%.*4,194,303 \/ 4,194,304 bytes/);
+  emit({ kind: "checking", ticket: ready });
+  emit(frame(4194304, 4194304));
+  cleared();
+  emit(frame(1, 2, ready));
+  assert.match(details.title, /50%/);
+  const old = events();
+  session.connection = { status: "disconnected", error: null };
+  sync();
+  old(frame(2, 2, ready));
+  cleared();
+  assert.equal(commands.length, 1);
+});
+
+for (const mode of ["check_only", "manual"]) test("only Download spends a found ticket, only Install spends the verified ticket · " + mode, async ctx => {
+  const { get, commands, emit, offer, inspect, install, dialog } = await setup(ctx, "zh", connected(), { ...preferences, mode });
+  trusted(get("about-update-check"));
+  emit({ kind: "checking", ticket: "f".repeat(32) });
+  emit({ kind: "found", ticket: offered, current, latest, summary: "第一条\n第二条\n" + "🌟".repeat(512) + "\n第四条" });
+  get("open-update").click();
+  assert.ok(get("install-update").hidden && !get("download-update").hidden);
+  assert.equal([...get("update-summary").textContent].length, 480);
+  assert.doesNotMatch(get("update-summary").textContent, /第四条/);
+  install();
+  get("download-update").click();
+  assert.equal(commands.length, 2);
+  trusted(get("download-update"));
+  trusted(get("download-update"));
+  assert.deepEqual(commands.slice(2), [{ action: "download", ticket: offered }]);
+  assert.ok(get("about-update-progress").hidden && get("update-download-progress").hidden);
+  emit({ kind: "downloading", ticket: offered, received: 0, total: 100 });
+  emit({ kind: "downloading", ticket: offered, received: 100, total: 100 });
+  assert.match(get("update-status").textContent, /正在校验/);
+  assert.match(get("update-status").textContent, /100%.*100 \/ 100 字节.*正在校验安装包/);
+  assert.equal(get("about-update-details").title, get("update-status").textContent);
+  assert.equal(get("about-update-status").textContent, "下载完成，正在校验安装包…");
+  assert.ok(get("install-update").hidden && get("update-reminder").hidden);
+  offer(offered);
+  install();
+  assert.equal(inspect.mock.callCount(), 0);
+  get("close-update").click();
+  offer(fresh, "一\n二\n三\n四");
+  assert.ok(!dialog.open && !get("open-update").hidden);
+  assert.ok(!get("about-update-details").title && get("about-update-progress").hidden);
+  assert.match(get("about-update-status").textContent, /已校验，可安装/);
+  assert.equal(commands.length, 3);
+  get("open-update").click();
+  assert.equal(get("update-summary").textContent, "一\n二\n三");
+  assert.match(get("update-verification").textContent, /SHA-256/);
+  install();
+  emit({ kind: "ready", ticket: ready });
+  assert.equal(inspect.mock.callCount(), 2);
+  assert.deepEqual(commands.slice(3), [{ action: "prepare", ticket: fresh }, { action: "commit", ticket: ready }]);
+});
+
+test("rate limits suppress checks until expiry and timeout messages distinguish all five stages", async ctx => {
+  const { get, emit, commands, offer, handlers } = await setup(ctx);
+  const check = get("about-update-check");
+  emit({ ...preferences, retry_at: new Date(Date.now() + 60000).toISOString() });
+  offer();
+  trusted(check);
+  assert.match(get("about-update-status").textContent, /Retry after/);
+  assert.ok(check.disabled && get("open-update").hidden);
+  assert.equal(commands.length, 1);
+  emit({ ...preferences, retry_at: new Date(Date.now() - 1).toISOString() });
+  assert.ok(!check.disabled);
+  handlers.desktop_update = () => { throw "rate_limited"; };
+  trusted(check);
+  await tick();
+  assert.match(get("about-update-status").textContent, /rate limited/);
+  for (const [code, hint] of [["check_timeout", /checksum/], ["download_timeout", /download/],
+    ["setup_timeout", /startup/], ["ready_timeout", /window/], ["core_timeout", /Core/]]) {
+    emit({ kind: "failed", code });
+    assert.match(get("update-problem").textContent, hint);
+    assert.match(get("about-update-status").textContent, hint);
+    assert.doesNotMatch(get("update-problem").textContent, /_timeout/);
+  }
+});
+
+test("only an idle foreground window gets one non-modal reminder per verified version without a checkpoint or write", async ctx => {
+  const { get, commands, ui, inspect, dialog, workbench, emit, offer, session, sync, storage } = await setup(ctx);
+  const banner = get("update-reminder"), timers = new Set();
+  window.setTimeout = fn => { timers.add(fn); return fn; };
+  window.clearTimeout = fn => { timers.delete(fn); };
+  const runTimer = () => {
+    assert.equal(timers.size, 1);
+    const [fn] = timers;
+    timers.delete(fn);
+    fn();
+  };
+  document.visibilityState = "hidden";
+  document.hasFocus = () => true;
+  ui.editConnection("persistent");
+  const scan = ctx.mock.method(storage, "key");
+  const write = ctx.mock.method(storage, "setItem");
+  const remove = ctx.mock.method(storage, "removeItem");
+  storage.setItem("unrelated", "value");
+  emit({ kind: "found", ticket: offered, current, latest, summary: "" });
+  assert.equal(timers.size, 0);
+  offer(fresh);
+  assert.equal(timers.size, 0);
+  document.visibilityState = "visible";
+  document.dispatchEvent(new Event("visibilitychange"));
+  const input = document.createElement("textarea");
+  input.focus();
+  runTimer();
+  get("open-settings").focus();
+  get("settings-panel").showModal();
+  runTimer();
+  assert.equal(workbench.idle.mock.callCount(), 0);
+  get("settings-panel").close();
+  workbench.idle.mock.mockImplementationOnce(() => false);
+  runTimer();
+  assert.equal(banner.hidden, true);
+  ui.rememberOperation("other", "verify");
+  runTimer();
+  trusted(get("activity-panel").querySelector(".operation-receipt").querySelector("button"));
+  runTimer();
+  assert.ok(!banner.hidden && !dialog.open);
+  assert.equal(document.activeElement, get("open-settings"));
+  assert.match(get("update-reminder-text").textContent, /2\.10\.0/);
+  get("later-update").click();
+  assert.ok(banner.hidden && !get("open-update").hidden);
+  session.connection = connected();
+  sync();
+  offer();
+  assert.equal(timers.size, 0);
+  emit({ kind: "available", ticket: ready, current, latest: "2.11.0", summary: "" });
+  runTimer();
+  assert.match(get("update-reminder-text").textContent, /2\.11\.0/);
+  get("review-update").click();
+  assert.ok(dialog.open && banner.hidden);
+  assert.equal(inspect.mock.callCount(), 0);
+  assert.deepEqual([scan, write, remove].map(fn => fn.mock.callCount()), [0, 1, 0]);
+  assert.deepEqual(commands.map(cmd => cmd.action), ["watch", "watch"]);
+});
+
+test("blocker links use original addresses, never act on a receipt and explain retired targets", async ctx => {
+  const { get, local, workbench, commands, start, ui, dialog, receipts } = await setup(ctx);
+  const target = { kind: "progress", workspace: "C:\\work · other", tree: turn.params.tree_id };
+  local.blockers.push({ location: "Stars · localized title", reason: "open the original task", target });
+  ui.editConnection("persistent");
+  const edit = ui.openEdit({ workspace: "other", kind: "provider", id: "draft", scope: "global",
+    persistent: true, location: "Settings · hidden" }, "base");
+  edit.change({ secret: "hidden contents" }, undefined);
+  ui.rememberOperation("worktree", "verify original", "original-id");
+  const [original] = receipts();
+  start();
+  const links = () => get("update-status").querySelectorAll("button");
+  assert.equal(links().length, 3);
+  assert.doesNotMatch(get("update-status").textContent, /hidden contents/);
+  trusted(links()[0]);
+  assert.ok(!dialog.open);
+  assert.deepEqual(workbench.locate.mock.calls[0].arguments, [target]);
+  get("open-update").click();
+  trusted(links()[1]);
+  const draft = workbench.locate.mock.calls[1].arguments[0];
+  assert.equal(draft.kind, "drafts");
+  assert.match(draft.key, /other/);
+  get("open-update").click();
+  workbench.locate.mock.mockImplementationOnce(() => false);
+  trusted(links()[2]);
+  const receipt = workbench.locate.mock.calls[2].arguments[0];
+  assert.equal(receipt.kind, "receipts");
+  assert.equal(receipt.row(), original);
+  assert.match(get("update-status").textContent, /Location changed.*manually/);
+  assert.deepEqual(receipts(), [original]);
+  assert.ok(edit.read());
+  assert.equal(commands.length, 1);
+});
+
+test("changing conversations during setup cancels with the fresh handoff ticket", async ctx => {
+  const { commands, emit, start, session, ui } = await setup(ctx);
+  start();
+  session.generation++;
+  emit({ kind: "ready", ticket: ready });
+  emit({ kind: "ready", ticket: ready });
+  assert.deepEqual(commands.slice(1), [{ action: "prepare", ticket: offered }, { action: "cancel", ticket: ready }]);
+  assert.equal(ui.isFrozen(), false);
+});
+
+for (const action of ["download", "prepare"]) test("a new native check wins a racing " + action + " click and its late rejection", async ctx => {
+  const { commands, emit, get, handlers } = await setup(ctx);
+  const previous = Promise.withResolvers();
+  handlers.desktop_update = request => request.action === action ? previous.promise : null;
+  emit({ kind: action === "download" ? "found" : "available", ticket: offered, current, latest, summary: "" });
+  get("open-update").click();
+  trusted(get(action === "download" ? "download-update" : "install-update"));
+  assert.deepEqual(commands.at(-1), { action, ticket: offered });
+  emit({ kind: "checking", ticket: fresh });
+  assert.ok(get("update-details").hidden);
+  previous.reject("stale_ticket");
+  await tick();
+  emit({ kind: "downloading", ticket: fresh, received: 1, total: 2 });
+  assert.match(get("update-status").textContent, /^Downloading 50%/);
+  get("cancel-update").click();
+  assert.deepEqual(commands.slice(2), [{ action: "cancel", ticket: fresh }]);
+});
+
 const installation = { installation_key: "1".repeat(64), provider_ids: ["office", "shared"], state: "updatable",
   product: "codex", source: "npm", version: "1.0.0", target_version: "1.2.0", sha256: "match", guidance: "confirm_npm" };
 const plan = { saved_revision: "a".repeat(64), plan_id: "b".repeat(64), platform: "windows/amd64",
@@ -641,7 +992,7 @@ test("late failures cannot undo a newer attempt and terminal close never reconne
   const old = events();
   session.connection = { status: "closed" };
   sync();
-  old({ kind: "failed", code: "timeout" });
+  old({ kind: "failed", code: "core_timeout" });
   await tick();
   assert.equal(session.connect.mock.callCount(), 0);
   assert.ok(!ui.isFrozen() && !document.body.inert && get("open-update").hidden);

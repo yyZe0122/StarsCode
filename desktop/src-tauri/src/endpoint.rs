@@ -80,7 +80,7 @@ impl Endpoint {
         Self::environment(true)
     }
 
-    fn environment(create_home: bool) -> BridgeResult<Self> {
+    pub(crate) fn environment(create_home: bool) -> BridgeResult<Self> {
         let home = std::env::var("STARSCODE_HOME").or_else(|err| match err {
             std::env::VarError::NotPresent => Ok(String::new()),
             err => Err(BridgeError::local(
@@ -115,8 +115,21 @@ impl Endpoint {
             && io::Error::last_os_error().raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32)
     }
 
-    pub(crate) fn environment_absent() -> bool {
-        Self::environment(false).is_ok_and(|ep| ep.absent())
+    pub(crate) fn key(&self) -> &str {
+        &self.key
+    }
+
+    pub(crate) fn user_sid() -> io::Result<String> {
+        Ok(Identity::current()?.user)
+    }
+
+    pub(crate) fn update_directory(path: &Path) -> io::Result<String> {
+        let path = path.to_str().ok_or(io::ErrorKind::InvalidInput)?;
+        let canonical = directory::canonical(path, None)?;
+        if !canonical.starts_with(r"\\?\Volume") {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        Ok(canonical)
     }
 
     pub(crate) fn resolve(config_dir: &str) -> BridgeResult<Self> {

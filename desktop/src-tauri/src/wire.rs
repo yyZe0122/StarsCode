@@ -769,6 +769,18 @@ impl Command {
     }
 }
 
+pub(crate) fn encode_update_exit(instance_id: &CoreId) -> BridgeResult<Vec<u8>> {
+    #[derive(Serialize)]
+    struct ExitIfIdle<'a> {
+        kind: &'static str,
+        instance_id: &'a CoreId,
+    }
+    encode(&ExitIfIdle {
+        kind: generated::FRAME_DESKTOP_UPDATE_EXIT_IF_IDLE,
+        instance_id,
+    })
+}
+
 pub(crate) fn encode_applied(id: &RequestId, seq: Sequence) -> BridgeResult<Vec<u8>> {
     #[derive(Serialize)]
     struct Applied<'a> {
@@ -973,19 +985,23 @@ fn verify_ack(ack: Ack) -> BridgeResult<Negotiated> {
 
 #[cfg(test)]
 pub(crate) async fn read_ready(io: &mut (impl AsyncRead + Unpin)) -> BridgeResult<Frame> {
-    read_ready_sized(io, || false).await.map(|(frame, _)| frame)
+    read_ready_sized(io, &mut false, || false)
+        .await
+        .map(|(frame, _)| frame)
 }
 
 // The router needs the exact size including the header for write errors.
 // Re-encoding a decoded error would lose whitespace, escapes and redacted fields.
 pub(crate) async fn read_ready_sized(
     io: &mut (impl AsyncRead + Unpin),
+    in_frame: &mut bool,
     preview_pending: impl FnOnce() -> bool,
 ) -> BridgeResult<(Frame, usize)> {
     let mut header = [0_u8; 4];
     io.read_exact(&mut header[..1])
         .await
         .map_err(BridgeError::transport)?;
+    *in_frame = true;
     timeout(FRAME_TIMEOUT, async {
         io.read_exact(&mut header[1..])
             .await
@@ -997,6 +1013,7 @@ pub(crate) async fn read_ready_sized(
             MAX_PAYLOAD
         };
         let frame = read_body(io, header, limit).await?;
+        *in_frame = false;
         Ok((frame, size + header.len()))
     })
     .await

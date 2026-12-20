@@ -295,7 +295,18 @@ fn summary_removes_active_content_and_uses_three_localized_plain_lines() {
 fn request_and_response_surfaces_are_closed() {
     let parse = |body| command(&InvokeBody::Json(body));
     assert!(parse(json!({"action":"watch","events":"__CHANNEL__:12","language":"zh"})).is_ok());
+    assert!(parse(json!({"action":"version"})).is_ok());
+    assert!(parse(json!({"action":"check","lease":"a"})).is_ok());
+    for mode in ["auto_download", "check_only", "manual"] {
+        assert!(parse(json!({"action":"set_mode","mode":mode,"lease":"a"})).is_ok());
+    }
     for input in [
+        json!({"action":"version","path":"other"}),
+        json!({"action":"set_mode","lease":"a","mode":"on"}),
+        json!({"action":"set_mode","mode":"manual"}),
+        json!({"action":"check","ticket":"a"}),
+        json!({"action":"check","lease":"a","force":true}),
+        json!({"action":"download","ticket":"a","url":"https://invalid/"}),
         json!({"action":"watch","events":"__CHANNEL__:12","language":"auto"}),
         json!({"action":"watch","events":12,"language":"en"}),
         json!({"action":"watch","events":"__CHANNEL__:12","language":"en","url":"https://invalid/"}),
@@ -312,8 +323,23 @@ fn request_and_response_surfaces_are_closed() {
         command(&InvokeBody::Raw(Vec::new())),
         Err("invalid_argument")
     ));
-    for action in ["prepare", "commit", "cancel"] {
+    for action in ["download", "prepare", "commit", "cancel"] {
         assert!(parse(json!({"action":action,"ticket":"id"})).is_ok());
+    }
+    assert_eq!(
+        serde_json::to_value(Event::unavailable("environment")).unwrap(),
+        json!({"kind":"state","lease":null,"mode":null,"checked_at":null,"retry_at":null,"unavailable":"environment"})
+    );
+    for received in [0, 1, 4096] {
+        assert_eq!(
+            serde_json::to_value(Event::Downloading {
+                ticket: "t".into(),
+                received,
+                total: 4096
+            })
+            .unwrap(),
+            json!({"kind":"downloading","ticket":"t","received":received,"total":4096})
+        );
     }
     let failed = Event::Failed {
         code: Failure::RateLimited(HOUR).code(),
@@ -333,6 +359,94 @@ fn request_and_response_surfaces_are_closed() {
         serde_json::to_value(Event::Hidden).unwrap(),
         json!({"kind":"hidden"})
     );
+}
+
+#[test]
+fn timeouts_identify_the_phase_without_reclassifying_other_failures() {
+    for (phase, code) in [
+        (Failure::CheckTimeout, "check_timeout"),
+        (Failure::DownloadTimeout, "download_timeout"),
+        (Failure::SetupTimeout, "setup_timeout"),
+        (Failure::Timeout, "ready_timeout"),
+        (Failure::CoreTimeout, "core_timeout"),
+    ] {
+        assert_eq!(Failure::Timeout.timeout(phase).code(), code);
+        assert_eq!(Failure::Cancelled.timeout(phase), Failure::Cancelled);
+    }
+}
+
+#[test]
+fn download_and_check_cancellation_are_bound_to_their_own_stage() {
+    let found = random().unwrap();
+    let mut stage = Stage::Found(found.clone());
+    assert_eq!(
+        stage.submit(Command::Prepare {
+            ticket: found.clone()
+        }),
+        Err("stale_ticket")
+    );
+    stage
+        .submit(Command::Download {
+            ticket: found.clone(),
+        })
+        .unwrap();
+    assert_eq!(
+        stage.submit(Command::Download {
+            ticket: found.clone()
+        }),
+        Err("stale_ticket")
+    );
+    assert_eq!(
+        stage.submit(Command::Prepare {
+            ticket: found.clone()
+        }),
+        Err("stale_ticket")
+    );
+    assert!(stage.allowed(UpdateMode::Manual));
+    let check = random().unwrap();
+    for mut stage in [
+        stage,
+        Stage::Checking {
+            ticket: check.clone(),
+            automatic: true,
+        },
+        Stage::Downloading {
+            ticket: check.clone(),
+            automatic: true,
+        },
+    ] {
+        let ticket = if stage.allowed(UpdateMode::Manual) {
+            found.clone()
+        } else {
+            check.clone()
+        };
+        assert_eq!(
+            stage.submit(Command::Cancel {
+                ticket: random().unwrap()
+            }),
+            Err("stale_ticket")
+        );
+        stage.submit(Command::Cancel { ticket }).unwrap();
+        assert_eq!(stage, Stage::Cancelled);
+    }
+    let auto = Stage::Checking {
+        ticket: check.clone(),
+        automatic: true,
+    };
+    assert!(auto.allowed(UpdateMode::CheckOnly));
+    assert!(!auto.allowed(UpdateMode::Manual));
+    let explicit = Stage::Checking {
+        ticket: check.clone(),
+        automatic: false,
+    };
+    assert!(explicit.allowed(UpdateMode::Manual));
+    let downloading = Stage::Downloading {
+        ticket: check,
+        automatic: true,
+    };
+    assert!(downloading.allowed(UpdateMode::AutoDownload));
+    assert!(!downloading.allowed(UpdateMode::CheckOnly));
+    assert!(!downloading.allowed(UpdateMode::Manual));
 }
 
 #[test]
@@ -421,6 +535,127 @@ fn prepare_and_commit_require_different_single_use_tickets() {
 }
 
 #[test]
+fn a_lease_controls_only_its_generation_and_never_overrides_backoff_or_handoff() {
+    use starscode_desktop_bridge::Negotiated;
+    let tmp = tempfile::tempdir().unwrap();
+    let bridge = Arc::new(
+        Bridge::with_config_directory(tmp.path().to_str().unwrap(), tmp.path().join("unused.exe"))
+            .unwrap(),
+    );
+    let connected = ConnectionState::Connected {
+        negotiated: Negotiated {
+            mode: Mode::Persistent,
+            major: 2,
+            minor: 0,
+            instance_id: "1".repeat(32).parse().unwrap(),
+            capabilities: vec![],
+        },
+    };
+    let (tx, connection) = watch::channel(connected.clone());
+    let (send, events) = std::sync::mpsc::channel::<Value>();
+    let page = Arc::new(Subscription {
+        exit: Box::new(|| panic!("unexpected exit")),
+        bridge: bridge.clone(),
+        connection,
+        events: Channel::new(move |message| {
+            send.send(message.deserialize().unwrap()).unwrap();
+            Ok(())
+        }),
+        language: Language::En,
+        current: "2.9.0".into(),
+        key: modulus(&vector().public_key),
+    });
+    let updates = Updates::default();
+    let ctx = Context {
+        updates: &updates,
+        page: &page,
+    };
+    let scope = random().unwrap();
+    let (store, prefs) = Store::open_in(tmp.path(), &scope).unwrap();
+    let lease = random().unwrap();
+    {
+        let mut state = updates.state.lock().unwrap();
+        state.page = Some(page.clone());
+        state.grant = Some(Grant {
+            lease: lease.clone(),
+            store: store.clone(),
+            prefs,
+        });
+    }
+    let set = || {
+        updates.submit(
+            &bridge,
+            Command::SetMode {
+                lease: lease.clone(),
+                mode: UpdateMode::Manual,
+            },
+        )
+    };
+    let check = || {
+        updates.submit(
+            &bridge,
+            Command::Check {
+                lease: lease.clone(),
+            },
+        )
+    };
+    assert_eq!(
+        updates.submit(
+            &bridge,
+            Command::Check {
+                lease: random().unwrap()
+            }
+        ),
+        Err("stale_ticket")
+    );
+    updates.state.lock().unwrap().stage = Stage::Preparing(random().unwrap());
+    assert_eq!(check(), Err("busy"));
+    assert_eq!(set(), Err("busy"));
+    updates.state.lock().unwrap().stage = Stage::Downloading {
+        ticket: random().unwrap(),
+        automatic: true,
+    };
+    set().unwrap();
+    assert_eq!(ctx.current(), Err(Failure::Cancelled));
+    assert_eq!(ctx.downloading(1, 100), Err(Failure::Cancelled));
+    ctx.failed(Failure::Cancelled, true);
+    assert_eq!(
+        events.try_recv().unwrap(),
+        json!({"kind":"failed","code":"cancelled"})
+    );
+    ctx.sync(&store).unwrap();
+    assert_eq!(
+        Store::open_in(tmp.path(), &scope).unwrap().1.mode,
+        UpdateMode::Manual
+    );
+    let state = events.try_recv().unwrap();
+    assert_eq!(
+        state,
+        json!({"kind":"state","lease":lease,"mode":"manual","checked_at":null,"retry_at":null,"unavailable":null})
+    );
+    updates.state.lock().unwrap().stage = Stage::Idle;
+    let now = OffsetDateTime::now_utc();
+    let limited = store
+        .edit(|p| {
+            p.checked_at = Some(now);
+            p.retry_at = Some(now + HOUR)
+        })
+        .unwrap();
+    ctx.set_preferences(limited).unwrap();
+    let state = events.try_recv().unwrap();
+    for key in ["checked_at", "retry_at"] {
+        assert!(state[key].as_str().unwrap().ends_with('Z'));
+    }
+    assert_eq!(check(), Err("rate_limited"));
+    tx.send_replace(connected);
+    assert_eq!(check(), Err("stale_ticket"));
+    assert_eq!(set(), Err("stale_ticket"));
+    assert_eq!(ctx.current(), Err(Failure::Cancelled));
+    ctx.failed(Failure::Busy, true);
+    assert!(events.try_recv().is_err());
+}
+
+#[test]
 fn fake_handoff_requires_live_page_generation_and_commit_before_exit() {
     use starscode_desktop_bridge::Negotiated;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -455,7 +690,7 @@ fn fake_handoff_requires_live_page_generation_and_commit_before_exit() {
             }),
             language: Language::Zh,
             current: "2.9.0".into(),
-            key: modulus(&vector().public_key).unwrap(),
+            key: modulus(&vector().public_key),
         });
         let updates = Updates::default();
         let prepare = random().unwrap();

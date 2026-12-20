@@ -28,6 +28,7 @@ use super::install::{local_data, wide};
 use super::release::{installer_name, valid_digest, version};
 use super::{Context, Event, Failure, Installation, Installer, Language, Offer, Result, Stage};
 
+mod mapping;
 mod replace;
 mod staged;
 #[cfg(test)]
@@ -187,6 +188,20 @@ impl Ticket {
             .join(format!("StarsCode-Update-{}", self.nonce))
             .join(installer_name(&self.target)))
     }
+
+    fn identity_ready(&self, setup: u32, release: &str, identity: &str) -> String {
+        self.name(&format!("Identity-{setup}-{release}-{identity}"))
+    }
+}
+
+fn bound_ready(ready: &str, identity: &str) -> Result<bool> {
+    if !present(ready)? {
+        return Ok(false);
+    }
+    if !present(identity)? {
+        return Err(Failure::Environment);
+    }
+    Ok(true)
 }
 
 fn peer(bridge: &Bridge, install: &Installation) -> Result<Arc<OwnedHandle>> {
@@ -253,6 +268,8 @@ pub(super) struct Ready {
     cancel: OwnedHandle,
     commit: OwnedHandle,
     ready_name: String,
+    identity_name: String,
+    _launch: mapping::Mapping,
     peer: Arc<OwnedHandle>,
     sent: bool,
 }
@@ -300,9 +317,11 @@ pub(super) fn start(ctx: &Context<'_>, installer: &Installer, offer: &Offer) -> 
         target: offer.release.latest().into(),
     };
     let fingerprint = offer.release.fingerprint();
+    let launch_identity = mapping::Mapping::create(&ticket, ctx.identity()?)?;
     let cancel = create_event(&ticket.name("Cancel"), false)?;
     let commit = create_event(&ticket.name(&format!("Commit-{fingerprint}")), false)?;
     ctx.current()?;
+    let deadline = Instant::now() + Duration::from_secs(60);
     let setup = launch(installer, &offer.install.dir, &ticket)?;
     let setup_id = unsafe { GetProcessId(setup.as_raw_handle()) };
     let ready = Ready {
@@ -313,12 +332,15 @@ pub(super) fn start(ctx: &Context<'_>, installer: &Installer, offer: &Offer) -> 
         peer,
         sent: false,
         ready_name: ticket.name(&format!("Ready-{setup_id}-{fingerprint}")),
+        identity_name: ticket.identity_ready(setup_id, &fingerprint, &launch_identity.hash),
+        _launch: launch_identity,
     };
     image(&ready.setup, installer.path())?;
-    wait_until(Duration::from_secs(60), || {
+    wait_until(deadline.saturating_duration_since(Instant::now()), || {
         ctx.current()?;
         ready.live()
-    })?;
+    })
+    .map_err(|e| e.timeout(Failure::SetupTimeout))?;
     Ok(ready)
 }
 
@@ -327,10 +349,10 @@ impl Ready {
         if signaled(&self.setup, 0)? {
             return Err(Failure::Installation);
         }
-        present(&self.ready_name)
+        bound_ready(&self.ready_name, &self.identity_name)
     }
 
-    fn require_ready(&self) -> Result<()> {
+    pub(super) fn require_ready(&self) -> Result<()> {
         if !self.live()? {
             return Err(Failure::Installation);
         }
@@ -385,8 +407,10 @@ impl Ready {
             ctx.current()?;
             self.require_ready()?;
             signaled(self.peer.as_ref(), 0)
-        })?;
+        })
+        .map_err(|e| e.timeout(Failure::CoreTimeout))?;
         exited_cleanly(&self.peer)?;
+        ctx.identity()?;
         if Installation::current(&offer.install.current)? != offer.install {
             return Err(Failure::Changed);
         }

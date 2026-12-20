@@ -2,7 +2,7 @@ use std::collections::HashSet;
 use std::ptr::null_mut;
 
 use base64::prelude::{BASE64_STANDARD, Engine as _};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use windows_sys::Win32::Security::Cryptography::{
@@ -58,7 +58,7 @@ pub(super) fn valid_digest(value: &str) -> bool {
 
 // GitHub includes many other fields (including URLs). None of them can select
 // a download host, a local filename or a key.
-#[derive(Debug, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub(super) struct Asset {
     pub id: u64,
     pub name: String,
@@ -77,7 +77,7 @@ impl Asset {
     }
 }
 
-#[derive(Debug, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub(super) struct Release {
     id: u64,
     tag_name: String,

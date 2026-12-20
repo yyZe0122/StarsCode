@@ -41,22 +41,42 @@ export function desktop_notification(kind: "finished" | "attention" | "clear") {
   return invoke<void>("desktop_notification", { kind, language });
 }
 
+export type UpdateMode = "auto_download" | "check_only" | "manual";
+export type UpdateOffer = { kind: "found" | "available"; ticket: string; current: string; latest: string; summary: string };
 export type UpdateEvent =
+  | { kind: "state"; lease: string; mode: UpdateMode; checked_at: string | null; retry_at: string | null; unavailable: null }
+  | { kind: "state"; lease: null; mode: null; checked_at: null; retry_at: null;
+      unavailable: "build" | "installation" | "environment" | "peer" | "storage" }
+  | { kind: "checking"; ticket: string }
   | { kind: "hidden" }
-  | { kind: "available"; ticket: string; current: string; latest: string; summary: string }
-  | { kind: "progress"; phase: "verifying" | "downloading" | "starting" | "waiting" }
+  | UpdateOffer
+  | { kind: "downloading"; ticket: string; received: number; total: number }
+  | { kind: "progress"; phase: "verifying" | "starting" | "waiting" }
   | { kind: "ready"; ticket: string }
-  | { kind: "failed"; code: "network" | "rate_limited" | "signature" | "package" | "changed" | "installation" | "busy" | "timeout" | "cancelled" };
+  | { kind: "failed"; code: "network" | "rate_limited" | "signature" | "package" | "changed" | "installation" | "busy"
+      | "storage" | "environment" | "check_timeout" | "download_timeout" | "setup_timeout" | "ready_timeout" | "core_timeout" | "cancelled" };
 
-export function desktop_update(command: { action: "watch"; events: Channel<UpdateEvent> }
-  | { action: "prepare" | "commit" | "cancel"; ticket: string }) {
+type UpdateCommand = { action: "watch"; events: Channel<UpdateEvent> }
+  | { action: "set_mode"; lease: string; mode: UpdateMode }
+  | { action: "check"; lease: string }
+  | { action: "download" | "prepare" | "commit" | "cancel"; ticket: string };
+
+export function desktop_update(command: { action: "version" }): Promise<string | null>;
+export function desktop_update(command: UpdateCommand): Promise<void>;
+export function desktop_update(command: UpdateCommand | { action: "version" }) {
   let sent = false;
-  return invoke<void>("desktop_update", {
+  return invoke<void | string | null>("desktop_update", {
     [SERIALIZE_TO_IPC_FN]() {
       if (sent) return {};
       sent = true;
-      return command.action === "watch"
-        ? { action: "watch", events: command.events, language } : { action: command.action, ticket: command.ticket };
+      const { action } = command;
+      switch (action) {
+        case "version": return { action };
+        case "watch": return { action, events: command.events, language };
+        case "set_mode": return { action, lease: command.lease, mode: command.mode };
+        case "check": return { action, lease: command.lease };
+        default: return { action, ticket: command.ticket };
+      }
     },
   });
 }

@@ -10,6 +10,9 @@ use crate::wire::types::*;
 use crate::wire::{self, Command, Frame, Reply, Stream};
 
 use crate::wire::{MAX_STREAM_BYTES, MAX_STREAM_FRAMES};
+#[cfg(test)]
+mod update_tests;
+
 const MAX_HANDOFF_PREVIEWS: usize = 2;
 const MAX_WRITE_RESERVATIONS: usize = 32;
 const MAX_INSPECTION_TICKETS: usize = 32;
@@ -68,7 +71,13 @@ impl Client {
             .stop(BridgeError::local("closed", "Core connection was closed"));
     }
 
-    pub(crate) fn pause_for_update(&self) -> BridgeResult<()> {
+    pub(crate) fn pause_for_update(&self) -> BridgeResult<oneshot::Sender<()>> {
+        if self.router.inspection.is_some()
+            || self.negotiated.mode != Mode::Persistent
+            || !self.negotiated.supports(Capability::Core)
+        {
+            return Err(BridgeError::local("instance_changed", ""));
+        }
         // Freeze admission under the same lock that registers new exchanges.
         // A pending write must still receive its original receipt.
         let mut routes = self.router.routes.lock().unwrap();
@@ -89,11 +98,13 @@ impl Client {
         {
             return Err(BridgeError::local("busy", "pending write"));
         }
+        let (pause, cancelled) = oneshot::channel();
+        routes.update_cancel = Some(cancelled);
         self.router.stop_locked(
             &mut routes,
             BridgeError::local("not_connected", "desktop update"),
         );
-        Ok(())
+        Ok(pause)
     }
 
     pub(crate) async fn query(&self, command: Command) -> BridgeResult<Reply> {
@@ -583,10 +594,17 @@ struct Router {
 
 #[derive(Default)]
 struct Routes {
+    update_cancel: Option<oneshot::Receiver<()>>,
+    packet_write: Option<PacketWrite>,
     replies: HashMap<RequestId, Waiter>,
     streams: HashMap<RequestId, StreamRoute>,
     reservations: VecDeque<(RequestId, &'static str)>,
     inspections: VecDeque<InspectionTicket>,
+}
+
+enum PacketWrite {
+    Pending(RequestId),
+    Replied,
 }
 
 struct Waiter {
@@ -673,13 +691,13 @@ impl Router {
         let mut routes = self.routes.lock().unwrap();
         if let Some(waiter) = routes.replies.get(id) {
             waiter.started.store(true, Ordering::Release);
-            true
         } else if let Some(stream) = routes.streams.get_mut(id) {
             stream.started = true;
-            true
         } else {
-            false
+            return false;
         }
+        routes.packet_write = Some(PacketWrite::Pending(id.clone()));
+        true
     }
 
     fn next_confirmation(&self) -> Option<(RequestId, Sequence)> {
@@ -989,6 +1007,11 @@ impl Router {
                 }
                 other => other,
             };
+            if reply.is_ok()
+                && matches!(&routes.packet_write, Some(PacketWrite::Pending(sent)) if sent == id)
+            {
+                routes.packet_write = Some(PacketWrite::Replied);
+            }
             let _ = waiter.tx.send(reply);
         } else if let Some(stream) = routes.streams.get_mut(id) {
             if !stream.started {
@@ -1146,14 +1169,47 @@ impl Router {
     }
 }
 
+async fn write_next(
+    router: &Router,
+    input: &mut mpsc::Receiver<Packet>,
+    write: &mut tokio::io::WriteHalf<Stream>,
+    writing: &mut bool,
+) -> BridgeResult<()> {
+    tokio::select! {
+        packet = input.recv() => {
+            let Some(packet) = packet else {
+                return Err(BridgeError::local("closed", "Core writer was closed"));
+            };
+            if router.begin_write(&packet.id) {
+                *writing = true;
+                wire::write_ready(write, &packet.bytes).await?;
+                *writing = false;
+                router.routes.lock().unwrap().packet_write = None;
+            }
+        }
+        _ = router.confirm_ready.notified() => {
+            if let Some((id, seq)) = router.next_confirmation() {
+                let raw = wire::encode_applied(&id, seq)?;
+                *writing = true;
+                wire::write_ready(write, &raw).await?;
+                *writing = false;
+                // Notify coalesces wakeups. Recheck the other streams.
+                router.confirm_ready.notify_one();
+            }
+        }
+    }
+    Ok(())
+}
+
 async fn pump(io: Stream, router: Arc<Router>, mut input: mpsc::Receiver<Packet>, ack: Negotiated) {
     let (mut read, mut write) = tokio::io::split(io);
-    let reason = tokio::select! {
-        biased;
-        reason = router.disconnected() => reason,
-        reason = async {
+    let (mut reading, mut writing) = (false, false);
+    let mut update = None;
+    let reason = {
+        let mut disconnected = std::pin::pin!(router.disconnected());
+        let mut reader = std::pin::pin!(async {
             loop {
-                let frame = wire::read_ready_sized(&mut read, || router.preview_pending()).await;
+                let frame = wire::read_ready_sized(&mut read, &mut reading, || router.preview_pending()).await;
                 if let Err(err) = frame.and_then(|(frame, size)| {
                     frame.check_candidates(&ack)?;
                     frame.check_steering(&ack)?;
@@ -1166,30 +1222,50 @@ async fn pump(io: Stream, router: Arc<Router>, mut input: mpsc::Receiver<Packet>
                 // Let writes and shutdown make progress even when multiple frames are ready.
                 tokio::task::consume_budget().await;
             }
-        } => reason,
-        result = async {
-            loop {
-                tokio::select! {
-                    packet = input.recv() => {
-                        let Some(packet) = packet else { break };
-                        if router.begin_write(&packet.id) {
-                            wire::write_ready(&mut write, &packet.bytes).await?;
+        });
+        loop {
+            let mut writer =
+                std::pin::pin!(write_next(&router, &mut input, &mut write, &mut writing));
+            tokio::select! {
+                biased;
+                reason = &mut disconnected => {
+                    let replied = {
+                        let mut routes = router.routes.lock().unwrap();
+                        update = routes.update_cancel.take();
+                        matches!(routes.packet_write, Some(PacketWrite::Replied))
+                    };
+                    // A matching reply can beat Windows' local write completion.
+                    // Finish only that write, retaining its original deadline.
+                    if replied && let Some(cancelled) = &mut update {
+                        tokio::select! {
+                            biased;
+                            _ = cancelled => (),
+                            _ = &mut writer => (),
                         }
                     }
-                    _ = router.confirm_ready.notified() => {
-                        if let Some((id, seq)) = router.next_confirmation() {
-                            let raw = wire::encode_applied(&id, seq)?;
-                            wire::write_ready(&mut write, &raw).await?;
-                            // Notify coalesces wakeups. Recheck the other streams.
-                            router.confirm_ready.notify_one();
-                        }
-                    }
+                    break reason;
+                }
+                reason = &mut reader => break reason,
+                result = &mut writer => if let Err(err) = result {
+                    break err;
                 }
             }
-            Err::<(), _>(BridgeError::local("closed", "Core writer was closed"))
-        } => result.expect_err("write pump ends only on an error"),
+        }
     };
     drop(read);
+    // An interrupted or failed write may still own an overlapped operation.
+    // Only a successful write clears the flag and permits a new frame.
+    if !reading
+        && !writing
+        && let Some(cancelled) = update
+        && let Ok(raw) = wire::encode_update_exit(&ack.instance_id)
+    {
+        tokio::select! {
+            biased;
+            _ = cancelled => (),
+            _ = wire::write_ready(&mut write, &raw) => (),
+        }
+    }
     drop(write);
     router.stop(reason);
 }

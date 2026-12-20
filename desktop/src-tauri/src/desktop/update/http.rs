@@ -245,14 +245,15 @@ fn open_request(connection: &Handle, path: &str) -> Result<Handle> {
 pub(super) fn fetch(
     target: Target<'_>,
     out: &mut dyn Write,
-    current: impl Fn() -> Result<()>,
+    mut current: impl FnMut() -> Result<()>,
+    mut received: impl FnMut(u64) -> Result<()>,
 ) -> Result<()> {
     let start = Instant::now();
     let budget = match target {
         Target::Attachment(a) if a.name.ends_with(".exe") => Duration::from_secs(600),
         _ => Duration::from_secs(30),
     };
-    let check = || {
+    let mut check = || {
         current()?;
         if start.elapsed() >= budget {
             Err(Failure::Timeout)
@@ -277,14 +278,18 @@ pub(super) fn fetch(
         ok(unsafe { WinHttpSendRequest(request.0, accept, u32::MAX, null(), 0, 0, 0) })?;
         check()?;
         ok(unsafe { WinHttpReceiveResponse(request.0, null_mut()) })?;
-        check()?;
         let status = request
             .header(WINHTTP_QUERY_STATUS_CODE, null())?
             .and_then(|s| s.parse().ok())
             .ok_or(Failure::Network)?;
         if matches!(status, 403 | 429) {
-            let retry = request.header(WINHTTP_QUERY_RETRY_AFTER, null())?;
-            let reset = request.header(WINHTTP_QUERY_CUSTOM, w!("X-RateLimit-Reset"))?;
+            // The server's refusal survives cancellation or page replacement.
+            let retry = request
+                .header(WINHTTP_QUERY_RETRY_AFTER, null())
+                .unwrap_or_default();
+            let reset = request
+                .header(WINHTTP_QUERY_CUSTOM, w!("X-RateLimit-Reset"))
+                .unwrap_or_default();
             let now = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
@@ -295,6 +300,7 @@ pub(super) fn fetch(
                 now,
             )));
         }
+        check()?;
         let location = if status == 302 {
             request
                 .header(WINHTTP_QUERY_LOCATION, null())?
@@ -310,6 +316,7 @@ pub(super) fn fetch(
             .header(WINHTTP_QUERY_CONTENT_LENGTH, null())?
             .map(|s| s.parse().map_err(|_| Failure::Package))
             .transpose()?;
+        let mut count = 0;
         return copy_body(
             target,
             declared,
@@ -320,6 +327,10 @@ pub(super) fn fetch(
                     WinHttpReadData(request.0, buf.as_mut_ptr().cast(), buf.len() as u32, &mut n)
                 })?;
                 check()?;
+                count += n as u64;
+                if n > 0 && count <= target.limit() {
+                    received(count)?;
+                }
                 Ok(n as usize)
             },
             out,

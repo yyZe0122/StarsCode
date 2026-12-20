@@ -62,6 +62,14 @@ async fn turn_usage_checks_instance_and_sanitizes_history_errors_on_the_main_pip
     tokio::join!(within(calls), peer);
 }
 
+async fn expect_update_exit(server: &mut NamedPipeServer) {
+    assert_eq!(
+        read_json(server).await,
+        json!({"kind": "desktop_update_exit_if_idle", "instance_id": FIRST})
+    );
+    expect_eof(server).await;
+}
+
 #[tokio::test]
 async fn update_pause_pins_the_authenticated_pipe_and_resumes_without_reviving_closed() {
     use std::os::windows::io::AsRawHandle;
@@ -82,7 +90,8 @@ async fn update_pause_pins_the_authenticated_pipe_and_resumes_without_reviving_c
     assert!(bridge.update_peer(&SECOND.parse().unwrap()).is_err());
     let generation = bridge.connection_state();
     bridge.pause_for_update(&peer).unwrap();
-    expect_eof(&mut server).await;
+    assert!(bridge.pause_for_update(&peer).is_err());
+    expect_update_exit(&mut server).await;
     assert!(!generation.has_changed().unwrap());
     assert!(bridge.update_peer(&first).is_err());
     assert!(bridge.list_roots(fixture.list_roots()).await.is_err());
@@ -123,7 +132,112 @@ async fn update_pause_refuses_inflight_write_without_losing_its_receipt() {
     let (outcome, ()) = tokio::join!(within(bridge.cancel_run(ticket, target())), reply);
     outcome.unwrap();
     bridge.pause_for_update(&peer).unwrap();
+    expect_update_exit(&mut server).await;
+}
+
+#[tokio::test]
+async fn update_pause_cannot_follow_a_disconnect_or_reuse_a_redialed_pipe() {
+    let fixture = Fixture::new();
+    let bridge = fixture.bridge();
+    let first = FIRST.parse().unwrap();
+    let mut server = fixture.server(true);
+    connected(&bridge, &mut server, &[]).await;
+    let peer = bridge.update_peer(&first).unwrap();
+    let mut state = bridge.connection_state();
+    server.disconnect().unwrap();
+    within(state.wait_for(|s| matches!(s, ConnectionState::Disconnected { .. })))
+        .await
+        .unwrap();
+    assert!(bridge.pause_for_update(&peer).is_err());
+    connected(&bridge, &mut server, &[]).await;
+    assert!(bridge.pause_for_update(&peer).is_err());
+    bridge.close();
     expect_eof(&mut server).await;
+}
+
+#[tokio::test]
+async fn update_resume_revokes_unsent_frame_and_ephemeral_link_cannot_pause() {
+    let fixture = Fixture::new();
+    let bridge = fixture.bridge();
+    let first = FIRST.parse().unwrap();
+    let mut server = fixture.server(true);
+    connected(&bridge, &mut server, &[]).await;
+    let peer = bridge.update_peer(&first).unwrap();
+    bridge.pause_for_update(&peer).unwrap();
+    bridge.resume_after_update();
+    expect_eof(&mut server).await;
+    server.disconnect().unwrap();
+    let hello = async {
+        within(server.connect()).await.unwrap();
+        assert_eq!(read_json(&mut server).await["kind"], "hello");
+        send(
+            &mut server,
+            json!({"kind":"hello_ack", "major":2, "minor":0,
+            "mode":"ephemeral", "capabilities":["core"], "instance_id":FIRST}),
+        )
+        .await;
+    };
+    let (ack, ()) = tokio::join!(within(bridge.connect()), hello);
+    assert_eq!(ack.unwrap().mode, crate::Mode::Ephemeral);
+    assert!(bridge.update_peer(&first).is_err());
+    assert!(bridge.pause_for_update(&peer).is_err());
+    bridge.close();
+    expect_eof(&mut server).await;
+}
+
+#[tokio::test]
+async fn update_pause_keeps_both_kinds_of_inspection_write_on_their_own_pipes() {
+    use crate::InspectionMethod::{ModelMetadataRefresh, OfficialCliUpdateApply};
+
+    let fixture = Fixture::new();
+    let bridge = fixture.bridge();
+    let first = FIRST.parse().unwrap();
+    let mut server = fixture.server(true);
+    connected(&bridge, &mut server, &["inspection"]).await;
+    let peer = bridge.update_peer(&first).unwrap();
+    for method in [ModelMetadataRefresh, OfficialCliUpdateApply] {
+        let mut short = fixture.server(false);
+        let ticket = bridge.reserve_inspection(method, &first).unwrap();
+        let request = async {
+            if method == ModelMetadataRefresh {
+                bridge
+                    .model_metadata_refresh(
+                        ticket.clone(),
+                        serde_json::from_value(json!({})).unwrap(),
+                    )
+                    .await
+                    .err()
+                    .unwrap()
+            } else {
+                let params = serde_json::from_value(json!({
+                    "expected_revision":"a".repeat(64), "plan_id":"b".repeat(64)
+                }))
+                .unwrap();
+                bridge
+                    .official_cli_update_apply(ticket.clone(), params)
+                    .await
+                    .err()
+                    .unwrap()
+            }
+        };
+        let reply = async {
+            handshake(&mut short, FIRST, &["inspection"]).await;
+            let req = read_json(&mut short).await;
+            assert_eq!(req["request_id"], json!(ticket));
+            assert_eq!(bridge.pause_for_update(&peer).unwrap_err().code, "busy");
+            send(
+                &mut short,
+                json!({"kind":"error", "request_id":ticket, "code":"cancelled"}),
+            )
+            .await;
+            expect_eof(&mut short).await;
+        };
+        let (err, ()) = tokio::join!(within(request), reply);
+        assert_eq!(err.code, "cancelled");
+        assert_eq!(err.request_id, Some(ticket));
+    }
+    bridge.pause_for_update(&peer).unwrap();
+    expect_update_exit(&mut server).await;
 }
 
 async fn view(bridge: &Bridge, fixture: &Fixture, server: &mut NamedPipeServer, head: u64) {

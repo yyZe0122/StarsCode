@@ -7,8 +7,10 @@ use windows::core::w;
 use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 use windows_sys::Win32::System::Threading::EVENT_MODIFY_STATE;
 
+use super::super::identity::Identity;
 use super::super::install::{Registry, directory, standard_environment};
 use super::super::release::modulus;
+use super::mapping::Mapping;
 use super::replace::{Batch, Outcome, Switch, Values};
 use super::*;
 
@@ -21,7 +23,7 @@ const WINDOW_WAIT: Duration = Duration::from_secs(30);
 
 pub(crate) enum Startup {
     Exit(i32),
-    Desktop(Option<Restart>),
+    Desktop(Option<(Restart, Identity)>),
 }
 
 // This entry point runs before Tauri, WebView and the normal Core bridge. A
@@ -45,9 +47,19 @@ fn startup(staged: bool, args: &[OsString]) -> Startup {
     else {
         return Startup::Exit(2);
     };
-    if !staged && let [CLEANUP, token, setup, target] = args.as_slice() {
-        // An expired cleanup authorization must not prevent normal startup.
-        return Startup::Desktop(cleanup(token, setup, target).ok());
+    if !staged && let [CLEANUP, token, setup, target, hash] = args.as_slice() {
+        return match cleanup(token, setup, target, hash) {
+            Ok(restart) => Startup::Desktop(Some(restart)),
+            Err(_) => Startup::Exit(2),
+        };
+    }
+    if !staged
+        && let [CLEANUP, token, setup, target] = args.as_slice()
+        && let (Ok(ticket), Ok(setup)) = (Ticket::parse(token, target), pid(setup))
+        && matches!(cleanup_gate(&ticket, setup), Err(Failure::Cancelled))
+    {
+        // An expired v2.3.0 cleanup argument is not an authorized restart.
+        return Startup::Desktop(None);
     }
     Startup::Exit(if run(&args).is_ok() { 0 } else { 2 })
 }
@@ -113,6 +125,14 @@ fn run(args: &[&str]) -> Result<()> {
     let cancel = open_event(&ticket.name("Cancel"))?.ok_or(Failure::Cancelled)?;
     let install = Installation::installed()?;
     let window = open_image(ticket.window, &install.dir.join(GUI))?;
+    let mapping = match Mapping::open(&ticket)? {
+        Some(mapping) => mapping,
+        None if install.current == "2.3.0" => {
+            Mapping::create(&ticket, Identity::default_230(&install.dir)?)?
+        }
+        None => return Err(Failure::Environment),
+    };
+    mapping.identity.verify(false)?;
     let registry = Registry::open(true)?;
     let highest = registry.get("UpdateHighest")?;
     let digest = fingerprint(&install.current, &ticket.target, &highest)?;
@@ -130,6 +150,10 @@ fn run(args: &[&str]) -> Result<()> {
         old.verify(&install.dir, &registry, &highest)?;
     }
     let ready = ticket.name(&format!("Ready-{setup_pid}-{digest}"));
+    let _identity_ready = create_event(
+        &ticket.identity_ready(setup_pid, digest, &mapping.hash),
+        true,
+    )?;
     await_commit(
         &ready,
         &window,
@@ -157,9 +181,21 @@ fn run(args: &[&str]) -> Result<()> {
         };
         switch.run(
             &install.dir.join(format!(".update-backup-{}", ticket.nonce)),
-            || matches!(signaled(&setup, 0), Ok(false)) && Bridge::environment_endpoint_absent(),
+            || {
+                matches!(signaled(&setup, 0), Ok(false))
+                    && Bridge::environment_endpoint_absent(&mapping.identity.endpoint)
+            },
             |from, to| fs::rename(from, to),
-            || restart(&install.dir, &ticket, setup_pid),
+            || {
+                mapping.identity.verify(false)?;
+                restart(
+                    &install.dir,
+                    &ticket,
+                    setup_pid,
+                    &mapping,
+                    registry.get("DisplayVersion")? == "2.3.0",
+                )
+            },
         )
     };
     let outcome = update();
@@ -197,15 +233,24 @@ pub(super) fn await_commit(
     })
 }
 
-fn restart(dir: &Path, ticket: &Ticket, setup: u32) -> Result<()> {
+fn restart(
+    dir: &Path,
+    ticket: &Ticket,
+    setup: u32,
+    mapping: &Mapping,
+    restored_230: bool,
+) -> Result<()> {
     // ExecWait still holds the setup image. Give the restarted GUI a one-use
     // opportunity to pin that exact process for cleanup after NSIS exits.
     let gate = create_event(&ticket.name(&format!("Cleanup-{setup}")), false)?;
-    let child = Command::new(dir.join(GUI))
-        .args([CLEANUP, &ticket.token(), &setup.to_string(), &ticket.target])
-        .current_dir(dir)
-        .spawn()
-        .map_err(|_| Failure::Installation)?;
+    let mut command = Command::new(dir.join(GUI));
+    command.args([CLEANUP, &ticket.token(), &setup.to_string(), &ticket.target]);
+    // An intact v2.3.0 rollback understands the original four cleanup arguments.
+    if !restored_230 {
+        command.arg(&mapping.hash);
+    }
+    mapping.identity.launch.apply(&mut command);
+    let child = command.spawn().map_err(|_| Failure::Installation)?;
     await_window(&child, ticket, setup, &gate, WINDOW_WAIT)
 }
 
@@ -247,7 +292,7 @@ impl Restart {
     }
 }
 
-fn cleanup(token: &str, setup: &str, target: &str) -> Result<Restart> {
+fn cleanup(token: &str, setup: &str, target: &str, hash: &str) -> Result<(Restart, Identity)> {
     let ticket = Ticket::parse(token, target)?;
     let setup = pid(setup)?;
     if !standard_environment()
@@ -256,10 +301,15 @@ fn cleanup(token: &str, setup: &str, target: &str) -> Result<Restart> {
         return Err(Failure::Installation);
     }
     let gate = cleanup_gate(&ticket, setup)?;
+    let mapping = Mapping::open(&ticket)?.ok_or(Failure::Environment)?;
+    if hash != mapping.hash {
+        return Err(Failure::Environment);
+    }
+    mapping.identity.verify(true)?;
     let file = ticket.installer()?;
     let process = open_image(setup, &file)?;
     clean_after_setup(process, file)?;
-    Restart::arm(&ticket, setup, &gate)
+    Ok((Restart::arm(&ticket, setup, &gate)?, mapping.identity))
 }
 
 fn cleanup_gate(ticket: &Ticket, setup: u32) -> Result<OwnedHandle> {
@@ -286,12 +336,12 @@ fn report(language: Language, outcome: Result<Outcome>) {
             "Could not verify recovery. Keep the .update-backup-… folder in the installation directory. Do not start the app. Repair it with the full installer.",
         ),
         Ok(Outcome::LaunchFailed) => (
-            "新版已安装并完成核验，但未能确认重启成功。若主窗口未打开，请从开始菜单手动打开 StarsCode Desktop。",
-            "The update installed and was verified, but restart could not be confirmed. If no window opened, start StarsCode Desktop from the Start menu.",
+            "新版已安装并完成核验，但未能确认重启成功。若主窗口未打开，请从原启动入口手动打开 StarsCode Desktop。",
+            "The update installed and was verified, but restart could not be confirmed. If no window opened, use your original launcher.",
         ),
         Ok(Outcome::RestoredLaunchFailed) => (
-            "更新失败，旧版已核验完好，但未能确认重启成功。若主窗口未打开，请从开始菜单手动打开后重试。",
-            "Update failed. The previous version was verified, but restart could not be confirmed. If no window opened, start it from the Start menu and retry.",
+            "更新失败，旧版已核验完好，但未能确认重启成功。若主窗口未打开，请从原启动入口手动打开后重试。",
+            "Update failed. The previous version was verified, but restart could not be confirmed. If no window opened, use your original launcher and retry.",
         ),
         _ => (
             "更新未完成。请先关闭其他客户端，等待 Core 正常退出后重试。如安装文件或注册信息已改变，请使用完整安装包手工修复。",

@@ -107,6 +107,12 @@ test("the update modal bounds long text and keeps the restart and cancel control
   assert.match(rule(".update-details, #update-status"), /overflow:\s*auto/);
   assert.match(rule("#desktop-update footer"), /flex-wrap:\s*wrap/);
   assert.match(rule("#update-summary, #update-status, #update-problem"), /white-space:\s*pre-wrap/);
+  assert.match(rule("#update-reminder"), /width:\s*min\(28rem, 100vw - 1\.5rem\)/);
+  assert.match(rule("#update-reminder"), /flex-wrap:\s*wrap/);
+  assert.match(rule("#about-updates label, #about-updates .line"), /flex-wrap:\s*wrap/);
+  assert.match(rule("#about-updates select"), /max-width:\s*100%/);
+  assert.match(rule("#update-status"), /max-height:\s*32vh/);
+  assert.match(rule(".update-blocker button"), /white-space:\s*normal/);
 });
 
 test("narrow toolbars keep their SVGs and touch session actions do not require a hover", () => {

@@ -2,6 +2,23 @@ use super::super::random;
 use super::*;
 
 #[test]
+fn the_release_signal_alone_never_authorizes_a_bound_handoff() {
+    let ticket = Ticket::parse(&format!("15.{}.zh", random().unwrap()), "2.10.0").unwrap();
+    let ready = ticket.name("Ready-56-release");
+    let identity = ticket.identity_ready(56, "release", "original");
+    let other = create_event(&ticket.identity_ready(56, "release", "other"), true).unwrap();
+    assert_eq!(bound_ready(&ready, &identity), Ok(false));
+    let release = create_event(&ready, true).unwrap();
+    assert_eq!(bound_ready(&ready, &identity), Err(Failure::Environment));
+    let matched = create_event(&identity, true).unwrap();
+    assert_eq!(bound_ready(&ready, &identity), Ok(true));
+    drop(matched);
+    assert_eq!(bound_ready(&ready, &identity), Err(Failure::Environment));
+    drop((other, release));
+    assert_eq!(bound_ready(&ready, &identity), Ok(false));
+}
+
+#[test]
 fn staged_arguments_are_closed_and_pinned_to_the_stable_pair() {
     let token = format!("15.{}.zh", "b".repeat(32));
     let desktop = "a".repeat(64);

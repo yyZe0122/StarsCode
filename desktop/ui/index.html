@@ -291,6 +291,11 @@
       </div>
     </main>
 
+    <section id="update-reminder" aria-labelledby="update-reminder-text" hidden>
+      <p id="update-reminder-text" role="status"></p>
+      <button id="later-update" class="quiet" data-en="Later">稍后</button>
+      <button id="review-update" aria-haspopup="dialog" aria-controls="desktop-update" data-en="View update">查看更新</button>
+    </section>
     <dialog id="desktop-update" aria-labelledby="update-title" aria-describedby="update-restart">
       <header class="line">
         <h2 id="update-title" tabindex="-1" autofocus data-en="Update StarsCode Desktop">更新 StarsCode 桌面版</h2>
@@ -298,17 +303,19 @@
       </header>
       <div class="update-details" id="update-details" tabindex="0">
         <p id="update-versions"></p>
-        <p id="update-restart" data-en="StarsCode will restart automatically after installation.">安装完成后，StarsCode 将自动重启。</p>
+        <p id="update-restart" data-en="StarsCode restarts after installation. A paired, idle Core can exit quickly on its last connection. Otherwise the wait can take up to 90 seconds.">安装后自动重启。仅本窗连接且配对的 Core 空闲时可快速退出，否则可能等待 90 秒。</p>
         <section id="update-highlights">
           <h3 data-en="Highlights">主要变化</h3>
           <p id="update-summary"></p>
         </section>
-        <p class="update-checks" data-en="Release signature verified. The installer will be checked against the signed SHA-256 digest and the release checksums.">发布签名已验证。安装前将用签名中的 SHA-256 摘要和发布校验清单核对安装包。</p>
+        <p class="update-checks" id="update-verification"></p>
       </div>
-      <p id="update-status" tabindex="0" role="status" hidden></p>
+      <progress id="update-download-progress" aria-label="下载进度" data-en-aria-label="Download progress" hidden></progress>
+      <div id="update-status" tabindex="0" role="status" hidden></div>
       <footer class="line">
         <button id="cancel-update" hidden data-en="Cancel update">取消更新</button>
-        <button id="install-update" class="primary" data-en="Update and restart">更新并重启</button>
+        <button id="download-update" class="primary" hidden data-en="Download update">下载更新</button>
+        <button id="install-update" class="primary" hidden data-en="Install and restart">安装并重启</button>
       </footer>
     </dialog>
 
@@ -460,8 +467,29 @@
         <section id="about-page" class="settings-page" aria-labelledby="settings-title" hidden>
           <header>
             <h3>StarsCode</h3>
-            <p data-en="Manage models, conversations and workflows on this device.">在本机管理模型、对话和群星系统。</p>
+            <p id="about-version" tabindex="-1" data-en="Reading desktop version…">正在读取桌面版本…</p>
           </header>
+          <section class="about-row" id="about-updates" aria-labelledby="about-updates-title">
+            <h3 id="about-updates-title" data-en="Desktop updates">桌面更新</h3>
+            <label>
+              <span data-en="Update mode">更新方式</span>
+              <select id="about-update-mode" aria-describedby="about-update-hint" disabled>
+                <option value="" disabled selected>—</option>
+                <option value="auto_download" data-en="Download in background">后台下载</option>
+                <option value="check_only" data-en="Check only">仅检查</option>
+                <option value="manual" data-en="Manual">手动</option>
+              </select>
+            </label>
+            <p id="about-update-hint"></p>
+            <p id="about-update-status" role="status"></p>
+            <progress id="about-update-progress" aria-label="下载进度" data-en-aria-label="Download progress" hidden></progress>
+            <p id="about-update-checked"></p>
+            <div class="line">
+              <button id="about-update-check" data-en="Check now" disabled>立即检查</button>
+              <button id="about-update-cancel" data-en="Cancel" hidden>取消</button>
+              <button id="about-update-details" aria-haspopup="dialog" aria-controls="desktop-update" data-en="View details" hidden>查看详情</button>
+            </div>
+          </section>
           <div class="about-row">
             <div>
               <h3 data-en="GitHub project">GitHub 项目</h3>

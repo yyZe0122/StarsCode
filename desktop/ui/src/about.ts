@@ -2,14 +2,15 @@
 import apache from "../../../LICENSE?raw";
 import runtime from "./runtime-notices.txt?raw";
 import tabler from "./tabler-icons-LICENSE.txt?raw";
-import { open_project_page } from "./bridge";
+import { desktop_update, open_project_page } from "./bridge";
 import { bindContextMenu, copyItem } from "./context-menu";
 import { t } from "./i18n";
 import { starIcon } from "./star-icons";
 import "./about.css";
 
 export function createAbout(page: HTMLElement) {
-  const projectURL = page.querySelector<HTMLElement>("#about-project-url")!;
+  const version = page.querySelector<HTMLElement>("#about-version")!;
+  let versionRequested = false;
   const licenses = page.querySelector<HTMLButtonElement>("#about-license")!;
   const notices = page.querySelector<HTMLElement>("#about-notices")!;
   let visit = 0;
@@ -58,6 +59,14 @@ export function createAbout(page: HTMLElement) {
     page.querySelectorAll<HTMLElement>('[role="alert"]').forEach(error => { error.hidden = true; });
     expand(false);
     notices.querySelectorAll("details").forEach(details => { details.open = false; });
-    projectURL.focus();
+    version.focus({ preventScroll: true });
+    if (versionRequested) return;
+    versionRequested = true;
+    void desktop_update({ action: "version" }).then(value => {
+      version.textContent = value ? t("桌面版本 ", "Desktop version ") + value : t("桌面版本未标注", "Desktop version not specified");
+    }).catch(() => {
+      versionRequested = false;
+      version.textContent = t("无法读取桌面版本。请重新打开关于页。", "Can’t read the desktop version. Reopen About to retry.");
+    });
   };
 }

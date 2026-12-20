@@ -7,11 +7,13 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 
+use serde::Serialize;
 use sha2::{Digest, Sha256};
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::UI::Shell::{FOLDERID_LocalAppData, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
 use windows_sys::Win32::Foundation::{
-    ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, WAIT_ABANDONED, WAIT_OBJECT_0,
+    ERROR_FILE_NOT_FOUND, ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION, ERROR_SUCCESS,
+    WAIT_ABANDONED, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Security::{
     GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
@@ -80,7 +82,7 @@ pub(crate) fn standard_environment() -> bool {
 }
 
 fn standard_build(debug: bool, home: bool, webview: bool, elevated: bool) -> bool {
-    !debug && !home && !webview && !elevated
+    !debug && home == webview && !elevated
 }
 
 pub(crate) struct Registry(HKEY);
@@ -161,6 +163,13 @@ impl Registry {
     }
 }
 
+pub(super) fn file_error(error: std::io::Error, fallback: Failure) -> Failure {
+    match error.raw_os_error().map(|n| n as u32) {
+        Some(ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION) => Failure::Busy,
+        _ => fallback,
+    }
+}
+
 // Open the actual file, refusing reparse points. The returned handle keeps
 // writes and deletes disabled through the caller's final check or launch.
 pub(crate) fn checked_file(path: &Path, expected: &str) -> Result<File> {
@@ -169,7 +178,7 @@ pub(crate) fn checked_file(path: &Path, expected: &str) -> Result<File> {
         .share_mode(FILE_SHARE_READ)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path)
-        .map_err(|_| Failure::Installation)?;
+        .map_err(|e| file_error(e, Failure::Installation))?;
     let meta = file.metadata().map_err(|_| Failure::Installation)?;
     if !meta.is_file()
         || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
@@ -192,7 +201,7 @@ pub(crate) fn checked_file(path: &Path, expected: &str) -> Result<File> {
     Ok(file)
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, Serialize)]
 pub(crate) struct Installation {
     pub(crate) dir: PathBuf,
     pub(crate) current: String,
@@ -258,19 +267,10 @@ impl Installation {
     }
 
     pub(super) fn lock(&self) -> Result<HistoryLock> {
-        let name = wide(format!(
+        HistoryLock::acquire(&format!(
             r"Global\StarsCodeDesktopUpdate-{}",
             digest(self.dir.as_os_str().as_encoded_bytes())
-        ));
-        let handle = unsafe { CreateMutexW(null(), 0, name.as_ptr()) };
-        if handle.is_null() {
-            return Err(Failure::Installation);
-        }
-        let guard = unsafe { OwnedHandle::from_raw_handle(handle) };
-        match unsafe { WaitForSingleObject(guard.as_raw_handle(), 3000) } {
-            WAIT_OBJECT_0 | WAIT_ABANDONED => Ok(HistoryLock(guard)),
-            _ => Err(Failure::Busy),
-        }
+        ))
     }
 
     pub(super) fn highest(&self) -> Result<Option<Version>> {
@@ -299,6 +299,20 @@ impl Installation {
 }
 
 pub(super) struct HistoryLock(OwnedHandle);
+
+impl HistoryLock {
+    pub(super) fn acquire(name: &str) -> Result<Self> {
+        let handle = unsafe { CreateMutexW(null(), 0, wide(name).as_ptr()) };
+        if handle.is_null() {
+            return Err(Failure::Installation);
+        }
+        let guard = unsafe { OwnedHandle::from_raw_handle(handle) };
+        match unsafe { WaitForSingleObject(guard.as_raw_handle(), 3000) } {
+            WAIT_OBJECT_0 | WAIT_ABANDONED => Ok(Self(guard)),
+            _ => Err(Failure::Busy),
+        }
+    }
+}
 
 impl Drop for HistoryLock {
     fn drop(&mut self) {
@@ -359,6 +373,7 @@ mod tests {
     #[test]
     fn only_standard_current_paired_installations_are_eligible() {
         assert!(standard_build(false, false, false, false));
+        assert!(standard_build(false, true, true, false));
         for cause in 0..4 {
             assert!(!standard_build(
                 cause == 0,

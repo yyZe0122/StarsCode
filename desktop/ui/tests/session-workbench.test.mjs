@@ -2246,7 +2246,7 @@ async function desktop(ctx, language = "zh", error, withPending = false) {
   window.inactiveView = function () {
     return Object.assign(() => {}, { update() {}, render() {}, reset() {}, clear() {}, leaveView() {}, select() {}, hide() {},
       canNavigate: () => true, toWorkbench: run => run(), canChooseModel: () => false,
-      updateCheckpoint: () => ({ generation: 0, blockers: [] }), updateBlockers: () => [],
+      updateIdle: () => true, updateCheckpoint: () => ({ generation: 0, blockers: [] }), updateBlockers: () => [],
       open() {}, refresh() {}, onStarted() {}, rememberPosition() {}, workflowTasks() {}, workflowFinished() {},
       direct: { use() {} }, targets: { globalTarget: () => false } });
   };
@@ -2290,7 +2290,7 @@ async function desktop(ctx, language = "zh", error, withPending = false) {
     env.events = {};
     window.addEventListener = (name, listener) => { env.events[name] = listener; };
     Object.assign(env, await source("main", "export { session, interactions, workflowControls, updateControlCenter };", views));
-  } else await source("main", "", stubs);
+  } else Object.assign(env, await source("main", "export { session, composer, progress };", stubs));
   await settle();
   return env;
 }
@@ -2306,6 +2306,48 @@ test("a late handshake echo does not replace the update watch but a physical rec
   }
 });
 
+test("update blockers navigate to the original worktree, new conversation, workflow progress and receipt without submitting", async ctx => {
+  const { get, handlers, requests, composer, progress, session } = await desktop(ctx);
+  const watch = requests("desktop_update")[0];
+  watch.events.onmessage({ kind: "state", lease: primary, mode: "check_only", checked_at: null, retry_at: null, unavailable: null });
+  watch.events.onmessage({ kind: "available", ticket: instance_id, current: "2.3.0", latest: "2.4.0", summary: "" });
+  const read = Promise.withResolvers();
+  handlers.root_view = () => read.promise;
+  const checkout = "D:\\Checkouts\\Topic";
+  const project = { ...branchProject, workspace: checkout };
+  handlers.list_sessions = ({ workspace }) => workspace === checkout ? page(branchRow) : page();
+  const receipt = new Element("div");
+  get("activity-panel").append(receipt);
+  const reveal = progress.reveal = ctx.mock.fn();
+  session.indexWorkspace(project);
+  handlers.list_workspaces = () => index(firstProject, project);
+  await session.loadProjects();
+  await session.loadDirectory(checkout);
+  function locate(target) {
+    composer.updateCheckpoint = () => ({ generation: 1, blockers: [{ target, location: "unrelated · label", reason: "review" }] });
+    get("open-update").click();
+    get("install-update").onclick({ isTrusted: true, detail: 1 });
+    const button = get("update-status").querySelector("button");
+    if (target.kind === "conversation" && target.tree) assert.match(button.getAttribute("aria-label"), /Topic note · 444444…4444/);
+    button.onclick({ isTrusted: true, detail: 1 });
+  }
+  locate({ kind: "conversation", workspace: checkout.toLowerCase(), tree: branchTree });
+  assert.deepEqual(requests("root_view").at(-1), { workspace: checkout, tree_id: branchTree });
+  locate({ kind: "conversation", workspace, tree: "" });
+  assert.equal(session.workspace, workspace);
+  assert.equal(session.selectedTree, "");
+  locate({ kind: "progress", workspace: otherWorkspace, tree: starsTree });
+  assert.deepEqual(requests("root_view").at(-1), { workspace: otherWorkspace, tree_id: starsTree });
+  assert.equal(reveal.mock.callCount(), 1);
+  locate({ kind: "receipts", workspace: checkout, tree: branchTree, row: () => receipt });
+  await settle(); // Let the directory and workflow pages publish before the DOM is released.
+  assert.equal(session.selectedTree, branchTree);
+  assert.ok(get("activity-panel").open);
+  assert.equal(document.activeElement, receipt);
+  assert.equal(requests("desktop_update").length, 1);
+  assert.equal(requests("start_turn").length, 0);
+});
+
 for (const [language, settings, usage, notices] of [
   ["zh", "设置", "用量与配额", "通知与回执"], ["en", "Settings", "Usage & Quotas", "Notifications and receipts"],
 ]) test("toolbar and footer icons preserve localized names, current page and settings badge · " + language, async ctx => {
@@ -2315,6 +2357,7 @@ for (const [language, settings, usage, notices] of [
   assert.equal(watches[0].action, "watch");
   assert.equal(watches[0].language, language);
   assert.equal(get("open-update").hidden, true);
+  watches[0].events.onmessage({ kind: "state", lease: "b".repeat(32), mode: "auto_download", checked_at: null, retry_at: null, unavailable: null });
   watches[0].events.onmessage({ kind: "available", ticket: "a".repeat(32), current: "2.9.0", latest: "2.10.0", summary: "" });
   assert.equal(get("open-update").hidden, false);
   assert.equal(get("open-update").getAttribute("aria-label"), get("open-update").title);

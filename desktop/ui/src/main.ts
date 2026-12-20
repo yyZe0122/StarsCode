@@ -12,6 +12,7 @@ import { MediaViewer } from "./media-view";
 import { ThreadSession, workspacePathKey } from "./session";
 import { createDesktopNotifications } from "./desktop-notifications";
 import { createDesktopUpdate } from "./desktop-update";
+import type { UpdateBlocker, UpdateTarget } from "./update-target";
 import { sharedUpdateBlockers } from "./shared-context";
 import { metadataRefreshReceipts } from "./inspection-updates";
 import { createSessionActions, type OpenTreeOptions } from "./session-actions";
@@ -143,14 +144,87 @@ const emptyAction = element<HTMLButtonElement>("empty-action");
 const narrow = matchMedia("(max-width: 42rem)");
 const progress = createWorkflowProgress(session, workflowControls, interactions, workbench.follow, inspector,
   workbench.reference, starts.direct.use, workbench.summary, view => output.workflowTasks(view));
+function updateBlockers() {
+  const blocks: UpdateBlocker[] = [...starts.updateBlockers(), ...workflowControls.updateBlockers(), ...notifications.updateBlockers(),
+    ...interactions.updateBlockers(), ...updateSessionActions.updateBlockers(), ...updateTaskCancel.updateBlockers(),
+    ...media.updateBlockers(), ...sharedUpdateBlockers()];
+  if (metadataRefreshReceipts.childElementCount) blocks.push({ location: t("设置", "Settings"),
+    target: { kind: "providers", row: () => metadataRefreshReceipts },
+    reason: t("请核实公共模型限额刷新结果。", "Verify the public model limit refresh.") });
+  return blocks;
+}
+
+// Composer keys fold case. Use the same original path for both the
+// conversation title and the eventual navigation request.
+function updateWorkspace(path: string) {
+  const key = workspacePathKey(path);
+  return [session.workspace, ...Array.from(session.projects?.items.values() ?? [], p => p.workspace)]
+    .find(p => workspacePathKey(p) === key) ?? path;
+}
+
+function locateUpdateTarget(target: UpdateTarget) {
+  if (session.connection.status !== "connected") return false;
+  if ("mode" in target && target.mode !== session.connection.negotiated.mode) return false;
+  if (target.kind === "drafts") return updateControlCenter.locateDraft(target.key);
+  const row = "row" in target && target.row?.();
+  if (row && !row.isConnected) return false;
+  let path = "workspace" in target ? target.workspace : undefined;
+  if (path && (target.kind === "conversation" || target.kind === "archive")) path = updateWorkspace(path);
+  if (target.kind === "providers" || target.kind === "archive") {
+    if (target.kind === "providers" && !metadataRefreshReceipts.childElementCount) return false;
+    if (path && path !== session.workspace && !openWorkspace(path, true)) return false;
+    const button = element<HTMLButtonElement>(target.kind === "archive" ? "settings-archived" : "settings-manage");
+    updateControlCenter.show(button);
+    if (!button.hasAttribute("aria-current")) return false;
+  } else {
+    const { tree } = target;
+    if (path) {
+      if (!session.canManage(path)) return false;
+      if (tree) {
+        if (session.isRemoved(tree) || session.isArchived(tree) || session.deletingTree(tree)) return false;
+        if (target.kind === "progress" || session.isWorkflow(tree)) {
+          if (!session.supports("workflows")) return false;
+          inspectRun(tree, path);
+          if (target.kind !== "receipts") progress.reveal();
+        } else {
+          workbench.show("agent", true);
+          if (path !== session.workspace || tree !== session.selectedTree) openTree(tree, { workspace: path });
+          else focusDraft();
+        }
+        if (session.workspace !== path || session.selectedTree !== tree) return false;
+      } else {
+        if (path !== session.workspace && !openWorkspace(path, true)) return false;
+        if (target.kind === "conversation") newConversation(path);
+      }
+    }
+    if (target.kind === "receipts") {
+      if (row && row.hidden) return false;
+      activityPanel.showPopover();
+    }
+  }
+  if (row) {
+    if (row.tabIndex < 0) row.tabIndex = -1;
+    row.focus();
+  }
+  return true;
+}
+
 const syncDesktopUpdate = createDesktopUpdate(session, () => {
   const state = composer.updateCheckpoint();
-  state.blockers.push(...starts.updateBlockers(), ...workflowControls.updateBlockers(), ...notifications.updateBlockers(),
-    ...interactions.updateBlockers(), ...updateSessionActions.updateBlockers(), ...updateTaskCancel.updateBlockers(),
-    ...media.updateBlockers(), ...sharedUpdateBlockers());
-  if (metadataRefreshReceipts.childElementCount) state.blockers.push({ location: t("设置", "Settings"),
-    reason: t("请核实公共模型限额刷新结果。", "Verify the public model limit refresh.") });
+  // Label saved conversations from the loaded list. Navigation still uses
+  // the original workspace and complete tree ID, even for duplicate titles.
+  for (const block of state.blockers) {
+    const { target } = block;
+    if (target?.kind !== "conversation" || target.mode || !target.tree) continue;
+    const row = session.sessionsFor(updateWorkspace(target.workspace))?.items.get(target.tree);
+    if (row && "title" in row && row.title) block.location = [row.workspace, row.title, shortId(target.tree)].join(" · ");
+  }
+  state.blockers.push(...updateBlockers());
   return state;
+}, {
+  idle: () => !session.loading && composer.updateIdle() && !updateBlockers().length,
+  toWorkbench: updateControlCenter.toWorkbench,
+  locate: locateUpdateTarget,
 });
 const draft = element<HTMLTextAreaElement>("draft");
 let connection: ConnectionState | undefined;

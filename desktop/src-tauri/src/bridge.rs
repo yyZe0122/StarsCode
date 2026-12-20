@@ -1,11 +1,13 @@
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
-use std::os::windows::io::OwnedHandle;
+use std::os::windows::io::{AsRawHandle, OwnedHandle};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use serde::Serialize;
-use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc, watch};
+use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc, oneshot, watch};
+use windows_sys::Win32::Foundation::WAIT_TIMEOUT;
+use windows_sys::Win32::System::Threading::WaitForSingleObject;
 
 use crate::client::{
     Client, ExchangeError, Feed, FrameCharge, FrozenRequest, StreamData, StreamFrame,
@@ -167,19 +169,21 @@ impl Bridge {
     pub fn pause_for_update(&self, server: &Arc<OwnedHandle>) -> BridgeResult<()> {
         let mut slot = self.inner.slot.lock().unwrap();
         let client = slot.current()?;
-        if !Arc::ptr_eq(&client.server, server) {
+        if !Arc::ptr_eq(&client.server, server)
+            || !matches!(&*self.inner.state.borrow(), ConnectionState::Connected { negotiated }
+                if negotiated == &client.negotiated)
+            || unsafe { WaitForSingleObject(server.as_raw_handle(), 0) } != WAIT_TIMEOUT
+        {
             return Err(BridgeError::local("instance_changed", ""));
         }
-        client.pause_for_update()?;
-        slot.paused = true;
+        slot.update_pause = Some(client.pause_for_update()?);
         self.inner.release(&mut slot);
         Ok(())
     }
 
     pub fn resume_after_update(&self) {
         let mut slot = self.inner.slot.lock().unwrap();
-        if slot.paused && !slot.closed {
-            slot.paused = false;
+        if !slot.closed && slot.update_pause.take().is_some() {
             self.inner
                 .state
                 .send_replace(ConnectionState::Disconnected { error: None });
@@ -190,8 +194,37 @@ impl Bridge {
         self.inner.endpoint.absent()
     }
 
-    pub fn environment_endpoint_absent() -> bool {
-        Endpoint::environment_absent()
+    pub fn update_endpoint_key(&self) -> &str {
+        self.inner.endpoint.key()
+    }
+
+    pub fn update_user_sid() -> std::io::Result<String> {
+        Endpoint::user_sid()
+    }
+
+    /// Resolve the existing user directory without creating it. Both the staged
+    /// updater and the restarted desktop must see the original endpoint.
+    pub fn update_environment_key() -> BridgeResult<String> {
+        Ok(Endpoint::environment(false)?.key().to_owned())
+    }
+
+    pub fn update_directory(path: &std::path::Path) -> std::io::Result<String> {
+        Endpoint::update_directory(path)
+    }
+
+    pub fn environment_endpoint_absent(expected: &str) -> bool {
+        Endpoint::environment(false).is_ok_and(|ep| ep.key() == expected && ep.absent())
+    }
+
+    pub fn after_update(executable: PathBuf, expected: &str) -> BridgeResult<Self> {
+        let endpoint = Endpoint::environment(false)?;
+        if endpoint.key() != expected {
+            return Err(BridgeError::local(
+                "invalid_config_directory",
+                "update identity changed",
+            ));
+        }
+        Ok(Self::with_endpoint(endpoint, executable))
     }
 
     pub async fn get_command_receipt(
@@ -1731,7 +1764,8 @@ struct LinkSlot {
     logs: Option<logs::Route>,
     reconnect_error: Option<BridgeError>,
     closed: bool,
-    paused: bool,
+    // Dropping the sender revokes a final frame the old pump has not sent.
+    update_pause: Option<oneshot::Sender<()>>,
 }
 
 impl LinkSlot {
@@ -1778,6 +1812,7 @@ impl Inner {
             return;
         }
         slot.closed = true;
+        slot.update_pause = None;
         self.release(&mut slot);
         self.state.send_replace(ConnectionState::Closed);
     }
@@ -1812,7 +1847,7 @@ impl Inner {
             if slot.closed {
                 return Err(closed());
             }
-            if slot.paused {
+            if slot.update_pause.is_some() {
                 return Err(BridgeError::local("not_connected", "desktop update"));
             }
             if let Ok(client) = slot.current() {

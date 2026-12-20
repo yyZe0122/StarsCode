@@ -81,7 +81,15 @@ impl Desktop {
                 return ConnectionState::Closed;
             };
             if page.bridge.is_none() {
-                match Bridge::new(self.executable.clone()) {
+                let bridge = if let Some(expected) = self.updates.restart_endpoint() {
+                    if !self.updates.profile_bound() {
+                        return ConnectionState::Closed;
+                    }
+                    Bridge::after_update(self.executable.clone(), expected)
+                } else {
+                    Bridge::new(self.executable.clone())
+                };
+                match bridge {
                     Ok(bridge) => page.bridge = Some(Arc::new(bridge)),
                     Err(error) => return ConnectionState::Disconnected { error: Some(error) },
                 }
@@ -1301,9 +1309,12 @@ fn main_only(handler: impl Fn(Invoke<Wry>) -> bool) -> impl Fn(Invoke<Wry>) -> b
     }
 }
 
-pub fn run(restart: Option<update::handoff::Restart>) -> Result<(), Box<dyn std::error::Error>> {
+pub fn run(
+    restart: Option<(update::handoff::Restart, update::identity::Identity)>,
+) -> Result<(), Box<dyn std::error::Error>> {
     let executable = std::env::current_exe()?.with_file_name("starscode.exe");
-    let updates = Arc::new(update::Updates::default());
+    let (restart, expected) = restart.unzip();
+    let updates = Arc::new(update::Updates::new(expected));
     tauri::Builder::default()
         .manage(Desktop {
             executable,
@@ -1327,6 +1338,12 @@ pub fn run(restart: Option<update::handoff::Restart>) -> Result<(), Box<dyn std:
                 .build()?;
             let app = app.handle().clone();
             window.with_webview(move |webview| {
+                let updates = &app.state::<Desktop>().updates;
+                let default = app.path().app_local_data_dir().ok();
+                if !updates.bind_profile(&webview, default.as_deref()) && restart.is_some() {
+                    app.exit(2);
+                    return;
+                }
                 if let Err(error) = crate::webview_menu::install(webview.controller()) {
                     eprintln!("WebView2 menu setup failed: {error}");
                 } else if let Some(restart) = restart {
