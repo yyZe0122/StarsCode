@@ -24,17 +24,26 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
+      - name: Use setup-go cache paths in dev.ps1
+        shell: pwsh
+        run: |
+          foreach ($name in 'GOCACHE', 'GOMODCACHE', 'GOPATH') {
+            $path = go env $name
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            "$name=$path" >> $env:GITHUB_ENV
+          }
       - name: Format, vet and tests
         shell: pwsh
         run: |
           ./.github/prepare-windows-check.ps1
-          ./scripts/dev.ps1 -Action check
+          ./scripts/dev.ps1 -Action lint
+          ./scripts/dev.ps1 -Action test-integration
       - name: Validate PowerShell scripts
         shell: pwsh
         run: |
           $tokens = $null
           $errors = $null
-          foreach ($script in Get-ChildItem scripts, packaging/scripts -Filter *.ps1) {
+          foreach ($script in Get-ChildItem scripts, packaging/scripts, packaging/windows -Filter *.ps1) {
             [System.Management.Automation.Language.Parser]::ParseFile(
               $script.FullName, [ref]$tokens, [ref]$errors
             ) | Out-Null
@@ -47,18 +56,59 @@ jobs:
         shell: pwsh
         run: ./scripts/dev.ps1 -Action build
 
+  desktop:
+    name: Windows desktop UI and Rust
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      RUSTUP_TOOLCHAIN: stable-x86_64-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: desktop/ui/package-lock.json
+      - run: npm --prefix desktop/ui ci
+      - run: npm --prefix desktop/ui run build
+      - run: npm --prefix desktop/ui test
+      - name: Set up Rust MSVC
+        run: rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal
+      - name: Cache Cargo dependencies and test builds
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            desktop/src-tauri/target/debug
+          key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('desktop/src-tauri/Cargo.lock', 'desktop/src-tauri/Cargo.toml') }}
+      - name: Test desktop bridge
+        shell: pwsh
+        run: |
+          ./.github/prepare-windows-check.ps1
+          cargo test --locked --manifest-path desktop/src-tauri/Cargo.toml
+
   ubuntu:
     name: Ubuntu AMD64
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    env:
+      CGO_ENABLED: "0"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
           cache: true
+      - name: Check generated bindings and offline Wiki
+        run: |
+          go run ./cmd/ipcgen -check
+          python scripts/build_wiki_offline.py --check
       - name: Format, vet and tests
-        run: make check
+        run: make check GO_TEST_FLAGS=-count=1
       - name: Validate packaging shell scripts
         run: |
           bash -n scripts/publish-release.sh
@@ -71,6 +121,4 @@ jobs:
           go mod verify
           go mod tidy -diff
       - name: CGo-free native build
-        env:
-          CGO_ENABLED: "0"
         run: make build

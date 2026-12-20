@@ -1,53 +1,32 @@
 [CmdletBinding()]
 param(
-    [ValidateSet('format', 'lint', 'check', 'build', 'install', 'uninstall', 'all')]
+    [ValidateSet('format', 'lint', 'test', 'test-unit', 'test-integration', 'test-ui',
+        'test-rust', 'test-rust-integration', 'check-generated', 'check', 'check-all',
+        'build', 'install', 'uninstall', 'all')]
     [string]$Action = 'all',
 
-    [string]$InstallDir = $env:STARSCODE_INSTALL_DIR
+    [string]$InstallDir = $env:STARSCODE_INSTALL_DIR,
+    [switch]$LocalCache
 )
 
 $ErrorActionPreference = 'Stop'
 $Root = Split-Path -Parent $PSScriptRoot
 
-$Go = (Get-Command go -ErrorAction SilentlyContinue).Source
-if (-not $Go) {
-    $CommonPath = 'C:\Program Files\Go\bin\go.exe'
-    if (Test-Path -LiteralPath $CommonPath) {
-        $Go = $CommonPath
+function Get-GoExecutable {
+    $command = Get-Command go -ErrorAction SilentlyContinue
+    if ($command) { return $command.Source }
+    foreach ($path in 'C:\Program Files\Go\bin\go.exe', (Join-Path $Root '.cache/toolchain/go/bin/go.exe')) {
+        if (Test-Path -LiteralPath $path) { return $path }
     }
-}
-if (-not $Go) {
-    $LocalToolchain = Join-Path $Root '.cache/toolchain/go/bin/go.exe'
-    if (Test-Path -LiteralPath $LocalToolchain) { $Go = $LocalToolchain }
-}
-if (-not $Go) {
     throw 'Go was not found in PATH or C:\Program Files\Go\bin\go.exe.'
 }
 
-$GoFmt = Join-Path (Split-Path -Parent $Go) 'gofmt.exe'
-if (-not (Test-Path -LiteralPath $GoFmt)) {
-    $GoFmt = (Get-Command gofmt -ErrorAction SilentlyContinue).Source
-}
-if (-not $GoFmt) {
-    throw 'gofmt was not found next to the selected Go executable or in PATH.'
-}
-
-$CacheRoot = Join-Path $Root '.cache'
-$env:GOCACHE = Join-Path $CacheRoot 'go-build'
-$env:GOMODCACHE = Join-Path $CacheRoot 'gomod'
-$env:GOPATH = Join-Path $CacheRoot 'gopath'
-$env:GOTELEMETRY = 'off'
-$env:CGO_ENABLED = '0'
-New-Item -ItemType Directory -Force -Path $env:GOCACHE, $env:GOMODCACHE, $env:GOPATH | Out-Null
-
 $Commands = @('starscode')
 
-function Invoke-Go {
-    param([Parameter(Mandatory)][string[]]$Arguments)
-
-    & $Go @Arguments
+function Invoke-DevTool([string]$Tool) {
+    & $Tool @args
     if ($LASTEXITCODE -ne 0) {
-        throw "go $($Arguments -join ' ') failed with exit code $LASTEXITCODE"
+        throw "$Tool $($args -join ' ') failed with exit code $LASTEXITCODE"
     }
 }
 
@@ -68,6 +47,13 @@ function Get-GoSourceFiles {
 function Invoke-GoFmt {
     param([Parameter(Mandatory)][bool]$Write)
 
+    $GoFmt = Join-Path (Split-Path -Parent $Go) 'gofmt.exe'
+    if (-not (Test-Path -LiteralPath $GoFmt)) {
+        $GoFmt = (Get-Command gofmt -ErrorAction SilentlyContinue).Source
+    }
+    if (-not $GoFmt) {
+        throw 'gofmt was not found next to the selected Go executable or in PATH.'
+    }
     $files = @(Get-GoSourceFiles)
     $unformatted = @()
     $batchSize = 50
@@ -92,19 +78,38 @@ function Invoke-GoFmt {
 
 function Invoke-Lint {
     Invoke-GoFmt -Write $false
-    Invoke-Go -Arguments @('vet', './...')
+    Invoke-DevTool $Go vet ./...
 }
 
 function Invoke-Check {
     Invoke-Lint
-    Invoke-Go -Arguments @('test', './...', '-count=1')
+    Invoke-DevTool $Go test ./...
+}
+
+function Invoke-GeneratedCheck {
+    Invoke-DevTool $Go run ./cmd/ipcgen -check
+    Invoke-DevTool python scripts/build_wiki_offline.py --check
+}
+
+function Invoke-UITests {
+    Invoke-DevTool npm.cmd --prefix desktop/ui run build
+    Invoke-DevTool npm.cmd --prefix desktop/ui test
+}
+
+function Invoke-RustTests {
+    Invoke-DevTool cargo test --locked --manifest-path desktop/src-tauri/Cargo.toml @args
+}
+
+function Invoke-RustIntegrationTests {
+    Invoke-DevTool $Go mod download
+    Invoke-RustTests '--' --include-ignored
 }
 
 function Invoke-Build {
     $binDirectory = Join-Path $Root 'bin'
     New-Item -ItemType Directory -Force -Path $binDirectory | Out-Null
     foreach ($command in $Commands) {
-        Invoke-Go -Arguments @('build', '-trimpath', '-o', (Join-Path $binDirectory "$command.exe"), "./cmd/$command")
+        Invoke-DevTool $Go build -trimpath -o (Join-Path $binDirectory "$command.exe") "./cmd/$command"
     }
 }
 
@@ -145,8 +150,27 @@ function Invoke-Uninstall {
     Write-Host "Removed from $destination : starscode"
 }
 
+$saved = @{}
 Push-Location $Root
 try {
+    if ($Action -notin 'test-ui', 'test-rust') {
+        $Go = Get-GoExecutable
+        $cacheDirs = @{ GOCACHE = 'go-build'; GOMODCACHE = 'gomod'; GOPATH = 'gopath' }
+        foreach ($name in $cacheDirs.Keys) {
+            $current = [Environment]::GetEnvironmentVariable($name)
+            if ($LocalCache -or [string]::IsNullOrWhiteSpace($current)) {
+                $saved[$name] = $current
+                $path = Join-Path $Root ".cache/$($cacheDirs[$name])"
+                [void][IO.Directory]::CreateDirectory($path)
+                [Environment]::SetEnvironmentVariable($name, $path)
+            }
+        }
+        $saved['GOTELEMETRY'] = $env:GOTELEMETRY
+        $saved['CGO_ENABLED'] = $env:CGO_ENABLED
+        $env:GOTELEMETRY = 'off'
+        $env:CGO_ENABLED = '0'
+    }
+
     switch ($Action) {
         'format' {
             Invoke-GoFmt -Write $true
@@ -154,8 +178,36 @@ try {
         'lint' {
             Invoke-Lint
         }
+        'test' {
+            Invoke-DevTool $Go test ./...
+        }
+        'test-unit' {
+            Invoke-DevTool $Go test -short ./...
+        }
+        'test-integration' {
+            Invoke-DevTool $Go test -count=1 ./...
+        }
+        'test-ui' {
+            Invoke-UITests
+        }
+        'test-rust' {
+            Invoke-RustTests
+        }
+        'test-rust-integration' {
+            Invoke-RustIntegrationTests
+        }
+        'check-generated' {
+            Invoke-GeneratedCheck
+        }
         'check' {
             Invoke-Check
+        }
+        'check-all' {
+            Invoke-Lint
+            Invoke-GeneratedCheck
+            Invoke-DevTool $Go test -count=1 ./...
+            Invoke-UITests
+            Invoke-RustIntegrationTests
         }
         'build' {
             Invoke-Build
@@ -175,5 +227,8 @@ try {
     }
 }
 finally {
+    foreach ($name in $saved.Keys) {
+        [Environment]::SetEnvironmentVariable($name, $saved[$name])
+    }
     Pop-Location
 }

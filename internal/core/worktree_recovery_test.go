@@ -176,6 +176,9 @@ func cancelWorktreeCall(t *testing.T, c *Core, call *scheduledCall) time.Time {
 }
 
 func TestWorktreeTargetedRollbackAfterCheckoutFailureOrCancellation(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test skipped in -short mode")
+	}
 	for _, mode := range []string{"fail", "cancel", "fail with writer"} {
 		t.Run(mode, func(t *testing.T) {
 			config, repo, elsewhere := t.TempDir(), t.TempDir(), t.TempDir()
@@ -297,6 +300,9 @@ func TestWorktreeTargetedRollbackAfterCheckoutFailureOrCancellation(t *testing.T
 }
 
 func TestWorktreeAllocationCommitBoundaryAndUnknownReceipt(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test skipped in -short mode")
+	}
 	for _, mode := range []string{"cancel before append", "cancel before confirmed unknown", "cancel after confirmation", "confirmed while running", "child fails after confirmation", "unresolved at cutoff"} {
 		t.Run(mode, func(t *testing.T) {
 			config, repo := t.TempDir(), t.TempDir()
@@ -445,6 +451,9 @@ func TestWorktreeAllocationCommitBoundaryAndUnknownReceipt(t *testing.T) {
 }
 
 func TestWorktreeConfirmedBeforeNativeSessionCanResume(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test skipped in -short mode")
+	}
 	config, repo := t.TempDir(), t.TempDir()
 	worktreeFixtureRepo(t, repo, map[string]string{"fixture.txt": "base"})
 	var taskID atomic.Value
@@ -545,6 +554,9 @@ func TestWorktreeConfirmedBeforeNativeSessionCanResume(t *testing.T) {
 }
 
 func TestWorktreeRefusesExistingTargetAndExternalCheckoutFilter(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test skipped in -short mode")
+	}
 	for _, mode := range []string{"existing target", "external filter"} {
 		t.Run(mode, func(t *testing.T) {
 			config, repo := t.TempDir(), t.TempDir()

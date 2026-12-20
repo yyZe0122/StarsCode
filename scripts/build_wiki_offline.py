@@ -1,5 +1,6 @@
 """Bundle the Wiki Markdown for opening index.html directly."""
 
+import argparse
 import json
 import posixpath
 import re
@@ -58,7 +59,7 @@ def sidebar_pages(sidebar):
         yield name
 
 
-def build_offline_pages():
+def build_offline_pages(*, check=False):
     sidebar = wiki_file("_sidebar.md").read_bytes().decode("utf-8")
     names = dict.fromkeys(("README.md", "_sidebar.md", "_404.md", *sidebar_pages(sidebar)))
     pages = {"_sidebar.md": sidebar}
@@ -75,6 +76,8 @@ def build_offline_pages():
         "}\n"
     ).encode("utf-8")
     if not output.is_file() or output.read_bytes() != content:
+        if check:
+            raise SystemExit(f"{output} is missing or stale. Run python scripts/build_wiki_offline.py.")
         temporary = NamedTemporaryFile(dir=output.parent, delete=False)
         pending = Path(temporary.name)
         try:
@@ -87,4 +90,8 @@ def build_offline_pages():
 
 
 if __name__ == "__main__":
-    print(f"Bundled {len(build_offline_pages())} Wiki Markdown files.")
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--check", action="store_true", help="Fail on missing or stale output without writing.")
+    args = parser.parse_args()
+    names = build_offline_pages(check=args.check)
+    print(f"{'Checked' if args.check else 'Bundled'} {len(names)} Wiki Markdown files.")

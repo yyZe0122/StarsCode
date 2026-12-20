@@ -30,6 +30,9 @@ import (
 )
 
 func TestCoreServeSubprocess(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test skipped in -short mode")
+	}
 	executable := filepath.Join(t.TempDir(), "starscode")
 	if runtime.GOOS == "windows" {
 		executable += ".exe"

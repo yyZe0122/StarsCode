@@ -12,6 +12,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -56,13 +57,26 @@ func runFixtureTests(m *testing.M) (code int) {
 		return 1
 	}
 	fixtureBinary = filepath.Join(fixtureRoot, executableName("claudefixture"))
-	build := exec.Command("go", "build", "-o", fixtureBinary, "./testdata/claudefixture")
-	build.Env = append(os.Environ(), "GOPROXY=off", "GOSUMDB=off")
-	if output, err := build.CombinedOutput(); err != nil {
-		fmt.Fprintf(os.Stderr, "build claudefixture: %v\n%s", err, output)
-		return 1
-	}
 	return m.Run()
+}
+
+var fixtureBuild struct {
+	sync.Once
+	err error
+}
+
+func requireFixtureBinary(t *testing.T) {
+	t.Helper()
+	fixtureBuild.Do(func() {
+		build := exec.Command("go", "build", "-o", fixtureBinary, "./testdata/claudefixture")
+		build.Env = append(os.Environ(), "GOPROXY=off", "GOSUMDB=off")
+		if output, err := build.CombinedOutput(); err != nil {
+			fixtureBuild.err = fmt.Errorf("build claudefixture: %w\n%s", err, output)
+		}
+	})
+	if fixtureBuild.err != nil {
+		t.Fatal(fixtureBuild.err)
+	}
 }
 
 type fixture struct {
@@ -95,6 +109,7 @@ func newFixture(t *testing.T, mode string) fixture {
 
 func newClaudeFixture(t *testing.T, mode string, approval bool) fixture {
 	t.Helper()
+	requireFixtureBinary(t)
 	root, err := os.MkdirTemp(fixtureRoot, "case-")
 	if err != nil {
 		t.Fatal(err)

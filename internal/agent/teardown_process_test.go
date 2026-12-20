@@ -33,6 +33,9 @@ import (
 )
 
 func TestShellDrainStopsAtTightenedRunDeadline(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test skipped in -short mode")
+	}
 	t.Parallel()
 	ready := filepath.Join(t.TempDir(), "holding-stdout")
 	const helper = "-test.run=^TestAgentTeardownProcessHelper$"
@@ -94,6 +97,9 @@ func TestShellDrainStopsAtTightenedRunDeadline(t *testing.T) {
 }
 
 func TestRunTeardownWithContendedFileIOLock(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test skipped in -short mode")
+	}
 	for _, test := range []struct {
 		name  string
 		limit time.Duration
@@ -202,6 +208,9 @@ func TestRunTeardownWithContendedFileIOLock(t *testing.T) {
 }
 
 func TestConfigureSessionPreservesCauseWhileWaitingForIOLock(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test skipped in -short mode")
+	}
 	t.Parallel()
 	engine, item := newTestEngine(t, testBinding(providerapi.CompletionResponse{}))
 	releaseIO := startAgentIOLockProcess(t, filepath.Join(agentTestSessionDir(engine, item.ID), "io.lock"))
@@ -232,6 +241,9 @@ func TestConfigureSessionPreservesCauseWhileWaitingForIOLock(t *testing.T) {
 }
 
 func TestRunSavesCompletedResponseWithContendedIOLock(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test skipped in -short mode")
+	}
 	for _, cancelOnTerminalFrame := range []bool{false, true} {
 		name := "cancel while append waits"
 		if cancelOnTerminalFrame {
@@ -377,6 +389,9 @@ func TestRunKeepsCommittedTerminalWithoutDispatchAfterDeadline(t *testing.T) {
 }
 
 func TestParallelTaskSavesReadySiblingWithContendedChildIOLock(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test skipped in -short mode")
+	}
 	for fastIndex, name := range []string{"first sibling completes", "second sibling completes"} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -499,6 +514,9 @@ func TestParallelTaskSavesReadySiblingWithContendedChildIOLock(t *testing.T) {
 }
 
 func TestEngineCloseSharesResultAndClosesFourMCPProcessesInParallel(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test skipped in -short mode")
+	}
 	const count = 4
 	runEntered := make(chan struct{}, 2)
 	runDeadlines := make(chan time.Time, 2)
@@ -773,6 +791,9 @@ func TestRemoteMCPDeleteStopsAtTightenedRunDeadline(t *testing.T) {
 }
 
 func TestEngineCloseReapsMCPProcessDuringHandshake(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test skipped in -short mode")
+	}
 	t.Parallel()
 	p := runTestProvider{stream: func(_ context.Context, _ providerapi.CompletionRequest, h providerapi.StreamHandler) error {
 		return respond(h, "", providerapi.ToolCall{ID: "connect", Name: "mcp_test", Arguments: `{}`})
@@ -838,6 +859,9 @@ func (c pausedRemoteMCP) CallTool(ctx context.Context, name string, args json.Ra
 }
 
 func TestTaskResumeReusesMCPProcessAndState(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test skipped in -short mode")
+	}
 	var taskID string
 	var states []teardownMCPState
 	parent := runTestProvider{stream: func(_ context.Context, req providerapi.CompletionRequest, h providerapi.StreamHandler) error {

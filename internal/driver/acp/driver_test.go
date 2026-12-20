@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -91,13 +92,26 @@ func runFixtureTests(m *testing.M) (code int) {
 	if runtime.GOOS == "windows" {
 		fixtureBinary += ".exe"
 	}
-	build := exec.Command("go", "build", "-o", fixtureBinary, "./testdata/acpfixture")
-	build.Env = append(os.Environ(), "GOPROXY=off", "GOSUMDB=off", "GOTOOLCHAIN=local")
-	if output, err := build.CombinedOutput(); err != nil {
-		fmt.Fprintf(os.Stderr, "build acpfixture: %v\n%s", err, output)
-		return 1
-	}
 	return m.Run()
+}
+
+var fixtureBuild struct {
+	sync.Once
+	err error
+}
+
+func requireFixtureBinary(t *testing.T) {
+	t.Helper()
+	fixtureBuild.Do(func() {
+		build := exec.Command("go", "build", "-o", fixtureBinary, "./testdata/acpfixture")
+		build.Env = append(os.Environ(), "GOPROXY=off", "GOSUMDB=off", "GOTOOLCHAIN=local")
+		if output, err := build.CombinedOutput(); err != nil {
+			fixtureBuild.err = fmt.Errorf("build acpfixture: %w\n%s", err, output)
+		}
+	})
+	if fixtureBuild.err != nil {
+		t.Fatal(fixtureBuild.err)
+	}
 }
 
 type fixture struct {
@@ -107,6 +121,7 @@ type fixture struct {
 
 func newFixture(t *testing.T, script scenario) fixture {
 	t.Helper()
+	requireFixtureBinary(t)
 	root, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
 		t.Fatal(err)

@@ -201,6 +201,9 @@ func worktreeRows(t *testing.T, log *session.SQLiteStore, id string) ([]taskAdmi
 }
 
 func TestWorktreeSiblingsUseAdmissionOIDAndPreserveSource(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test skipped in -short mode")
+	}
 	config, repo := t.TempDir(), t.TempDir()
 	base := worktreeFixtureRepo(t, repo, map[string]string{"tracked.txt": "base", "other.txt": "other base"})
 	writeWorktreeFixture(t, filepath.Join(repo, "tracked.txt"), "staged dirty")
@@ -292,6 +295,9 @@ func TestWorktreeSiblingsUseAdmissionOIDAndPreserveSource(t *testing.T) {
 }
 
 func TestWorktreeNestedReposGitEnvironmentAndNativeRules(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test skipped in -short mode")
+	}
 	config, outer := t.TempDir(), t.TempDir()
 	inner := filepath.Join(outer, "public-fixture")
 	files := map[string]string{
@@ -417,6 +423,9 @@ func activeWorktreeCall(t *testing.T, c *Core, run localipc.StartTurnResult, id 
 }
 
 func TestWorktreeSharedDescendantAndForbiddenEffects(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test skipped in -short mode")
+	}
 	config, repo, outside := t.TempDir(), t.TempDir(), t.TempDir()
 	worktreeFixtureRepo(t, repo, map[string]string{"tracked.txt": "user text"})
 	writeWorktreeFixture(t, filepath.Join(outside, "outside.txt"), "private marker")
@@ -560,6 +569,9 @@ func TestWorktreeSharedDescendantAndForbiddenEffects(t *testing.T) {
 }
 
 func TestWorktreeLinkedSourceAndLongManagedAlias(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test skipped in -short mode")
+	}
 	config, repo := t.TempDir(), t.TempDir()
 	base := worktreeFixtureRepo(t, repo, map[string]string{"tracked.txt": "linked parent base"})
 	linked := filepath.Join(t.TempDir(), worktreeKey(session.NewID(), session.NewID()))
@@ -635,6 +647,9 @@ func windowsExtendedWorktreeAlias(path string) string {
 }
 
 func TestWorktreeAdmissionRejectsInvalidSourcesAndRoots(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test skipped in -short mode")
+	}
 	repo, unborn, bare, nonGit := t.TempDir(), t.TempDir(), t.TempDir(), t.TempDir()
 	worktreeFixtureRepo(t, repo, map[string]string{"subdir/fixture.txt": "original"})
 	worktreeFixtureGit(t, unborn, "init", "-q", "--template=")
@@ -740,6 +755,9 @@ func TestWorktreeAdmissionRejectsInvalidSourcesAndRoots(t *testing.T) {
 }
 
 func TestWorktreeEphemeralAndUnhostedNativeRejectAtTheTool(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test skipped in -short mode")
+	}
 	for _, ephemeral := range []bool{true, false} {
 		t.Run(fmt.Sprint(ephemeral), func(t *testing.T) {
 			config, repo := t.TempDir(), t.TempDir()
@@ -805,6 +823,9 @@ func TestWorktreeEphemeralAndUnhostedNativeRejectAtTheTool(t *testing.T) {
 }
 
 func TestWorktreeResumeRetainsResultsAndRejectsRebinding(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test skipped in -short mode")
+	}
 	config, repo, otherRepo := t.TempDir(), t.TempDir(), t.TempDir()
 	base := worktreeFixtureRepo(t, repo, map[string]string{"baseline.txt": "source base"})
 	worktreeFixtureRepo(t, otherRepo, map[string]string{"baseline.txt": "other repo"})
@@ -945,6 +966,9 @@ func TestWorktreeResumeRetainsResultsAndRejectsRebinding(t *testing.T) {
 }
 
 func TestWorktreeReftableAcceptsDetachedAndRejectsAttachedHEAD(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test skipped in -short mode")
+	}
 	help, _ := exec.Command("git", "init", "-h").CombinedOutput()
 	if !bytes.Contains(help, []byte("--ref-format")) {
 		t.Skip("local Git does not support selecting the ref storage format")

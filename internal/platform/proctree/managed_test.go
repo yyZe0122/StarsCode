@@ -25,6 +25,9 @@ import (
 )
 
 func TestManagedRootExitReclaimsGrandchild(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test skipped in -short mode")
+	}
 	siblingListener := managedListener(t)
 	sibling := managedCommand("hold", siblingListener.Addr().String())
 	if err := sibling.Start(); err != nil {
@@ -75,6 +78,9 @@ func TestManagedRootExitReclaimsGrandchild(t *testing.T) {
 }
 
 func TestManagedEOFAndBlockedIO(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test skipped in -short mode")
+	}
 	t.Run("cooperative", func(t *testing.T) {
 		listener := managedListener(t)
 		p := startInteractiveFixture(t, "eof", listener.Addr().String())
@@ -130,6 +136,9 @@ func TestManagedEOFAndBlockedIO(t *testing.T) {
 }
 
 func TestManagedRootExitKeepsGrandchildTailDuringGrace(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test skipped in -short mode")
+	}
 	listener := managedListener(t)
 	p := startInteractiveFixture(t, "grace-root", listener.Addr().String())
 	peer, _ := acceptManagedPeer(t, listener)
@@ -154,6 +163,9 @@ func TestManagedRootExitKeepsGrandchildTailDuringGrace(t *testing.T) {
 }
 
 func TestManagedConcurrentWaitShutdownTerminateAndRelease(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test skipped in -short mode")
+	}
 	baseline := managedResourceCount(t)
 	for i := range 12 {
 		listener := managedListener(t)

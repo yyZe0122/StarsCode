@@ -6,7 +6,8 @@ COMMANDS := starscode
 PREFIX ?= $(HOME)/.local
 BINDIR ?= $(PREFIX)/bin
 
-.PHONY: format format-check vet test lint check all build build-cross build-platforms \
+.PHONY: format format-check vet test test-unit test-integration test-ui test-rust \
+	test-rust-integration check-generated check-all lint check all build build-cross build-platforms \
 	build-windows-amd64 build-linux-amd64 install uninstall clean
 
 format:
@@ -27,11 +28,34 @@ vet:
 	$(GO) vet ./...
 
 test:
-	$(GO) test ./... -count=1
+	$(GO) test $(GO_TEST_FLAGS) ./...
+
+test-unit:
+	$(GO) test -short ./...
+
+test-integration:
+	$(GO) test -count=1 ./...
+
+test-ui:
+	npm --prefix desktop/ui run build
+	npm --prefix desktop/ui test
+
+test-rust:
+	cargo test --locked --manifest-path desktop/src-tauri/Cargo.toml
+
+test-rust-integration:
+	$(GO) mod download
+	cargo test --locked --manifest-path desktop/src-tauri/Cargo.toml -- --include-ignored
+
+check-generated:
+	$(GO) run ./cmd/ipcgen -check
+	python scripts/build_wiki_offline.py --check
 
 lint: format-check vet
 
 check: lint test
+
+check-all: lint check-generated test-integration test-ui test-rust-integration
 
 all: check build
 	./bin/starscode version
@@ -76,4 +100,3 @@ uninstall:
 
 clean:
 	rm -rf bin dist
-	$(GO) clean -cache
