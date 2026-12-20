@@ -1,3 +1,24 @@
+#tasks .task {
+  grid-template-columns: 1.5rem minmax(0, 1fr) auto;
+  border-top: none;
+  padding-block: 0.1875rem;
+}
+#tasks .task > details:first-of-type > summary {
+  display: flex;
+  align-items: center;
+  gap: 0.375rem;
+  white-space: nowrap;
+  color: var(--ink);
+}
+#tasks .task summary:has(.agent-label:not([hidden])) > svg { display: none; }
+#tasks .task summary > svg { flex: none; width: 1rem; height: 1rem; }
+#tasks .task summary .agent-label {
+  overflow: hidden;
+  margin: 0;
+  text-overflow: ellipsis;
+}
+#tasks .task > .state { text-align: end; }
+#tasks .task > details:first-of-type { min-width: 0; }
 #tasks .task-actions {
   grid-column: 2 / -1;
   display: flex;
@@ -85,13 +106,12 @@
 }
 .task-invocation {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-columns: minmax(0, 1fr) auto auto;
   align-items: center;
-  border-bottom: 1px solid var(--line);
+  gap: 0.25rem;
   padding-bottom: 0.375rem;
 }
-.task-invocation :is(code, time, span) { grid-column: 1 / -1; }
-.task-invocation strong { color: var(--accent); }
+.task-invocation summary { color: var(--ink); font-weight: 600; }
 .task-input {
   background: var(--surface);
   padding: 0.5rem 0.625rem;
@@ -99,11 +119,52 @@
 }
 .task-input :is(strong, summary) { font-size: 0.8125rem; color: var(--accent); }
 .task-input p { margin-top: 0.25rem; }
-#task-history .task-child {
-  display: block;
+#output-scroll .task-activity, #task-history .task-records button.task-child, .task-records button.task-child {
+  display: flex;
+  align-items: center;
+  justify-content: start;
+  gap: 0.4375rem;
+  width: 100%;
+  min-height: 1.75rem;
+  padding: 0.125rem;
+  color: var(--ink);
   text-align: left;
-  padding: 0.375rem 0.625rem;
-  border-left: 2px solid var(--accent);
-  border-radius: 0 0.375rem 0.375rem 0;
-  overflow-wrap: anywhere;
+  white-space: nowrap;
+  font-size: 0.875rem;
+  font-weight: 400;
+}
+.task-activity > svg, .task-child > svg { flex: none; }
+.task-activity > strong, .task-child > strong, .task-snippet {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  unicode-bidi: isolate;
+}
+.task-activity > strong, .task-child > strong { max-width: 48%; }
+.task-snippet {
+  flex: 1 1 0;
+  color: var(--muted);
+  font-size: var(--text-ui);
+}
+.task-activity time, .task-child time, .task-activity .state {
+  flex: none;
+  font-size: var(--text-meta);
+  font-variant-numeric: tabular-nums;
+}
+.task-activity time, .task-child time { color: var(--muted); }
+.task-activity .state { display: inline-flex; align-items: center; gap: 0.3125rem; }
+.task-activity .state::before { display: none; }
+.task-activity .state svg { width: 0.9375rem; height: 0.9375rem; stroke-width: 2; }
+.task-activity .state[data-state="completed"] svg { color: var(--ok); }
+.task-child > strong { margin-inline-end: auto; }
+.task-child > svg:last-child { transform: rotate(-90deg); }
+.task-activity:is(:hover, :focus-visible) .task-snippet {
+  color: var(--ink-secondary);
+}
+:root[data-density="compact"] #output-scroll .task-activity { min-height: 1.5rem; }
+@container (width < 23rem) {
+  #output-scroll .task-activity { gap: 0.25rem; font-size: var(--text-ui); }
+}
+@container (width < 18rem) {
+  .task-activity time { display: none; }
 }

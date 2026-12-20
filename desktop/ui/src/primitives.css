@@ -88,6 +88,28 @@ button.capsule {
 }
 button.capsule.attention { color: var(--warn); background: var(--note); border-color: currentColor; }
 button.icon { width: 2rem; height: 2rem; padding: 0; }
+button.icon > svg { pointer-events: none; }
+.icon-hint {
+  position: fixed;
+  z-index: 100;
+  inset: 0 auto auto 0;
+  width: max-content;
+  max-width: min(22rem, 100vw - 16px);
+  max-height: 40vh;
+  overflow: hidden;
+  padding: 0.25rem 0.5rem;
+  border: 1px solid var(--edge);
+  border-radius: var(--radius-control);
+  box-shadow: var(--shadow-card);
+  background: var(--popover);
+  color: var(--ink);
+  font: var(--text-meta)/1.45 var(--ui);
+  white-space: normal;
+  overflow-wrap: anywhere;
+  unicode-bidi: plaintext;
+  pointer-events: none;
+  user-select: none;
+}
 button svg {
   width: 1.0625rem;
   height: 1.0625rem;

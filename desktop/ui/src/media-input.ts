@@ -1,4 +1,6 @@
 import { imageMime, supportsImageChunked, supportsVideoInput, videoMime } from "./protocol-helpers";
+import { iconReason, starIcon } from "./star-icons";
+import { bindContextMenu, controlItem } from "./context-menu";
 import { t, locale } from "./i18n";
 import {
   media_stat, media_upload, media_upload_begin, media_upload_chunk, media_upload_commit, type WriteGuard,
@@ -136,15 +138,23 @@ function mediaCard() {
   const size = element("span");
   const dimensions = element("span");
   const progress = element("span");
-  const remove = element("button", "×", "image-remove");
+  const remove = element("button", "", "icon image-remove");
+  remove.append(starIcon("close"));
   const controls = element("div", "", "image-order");
-  const left = element("button", "←", "quiet");
-  const right = element("button", "→", "quiet");
+  const left = element("button", "", "quiet icon");
+  left.append(starIcon("back"));
+  const right = element("button", "", "quiet icon");
+  right.append(starIcon("forward"));
   const compress = element("button", t("压缩此图", "Compress"), "quiet image-compress");
+  const actions = [
+    [thumb, t("预览图片", "Preview image")], [left, t("左移", "Move left")],
+    [right, t("右移", "Move right")], [compress, t("压缩此图", "Compress image")],
+    [remove, t("移除附件", "Remove attachment")],
+  ] as const;
   controls.append(left, right);
   info.append(name, dimensions, size, progress, compress);
   root.append(thumb, info, remove, controls);
-  return { root, thumb, name, size, dimensions, progress, remove, left, right, controls, compress };
+  return { root, thumb, name, size, dimensions, progress, remove, left, right, controls, compress, actions };
 }
 
 function release(canvas?: HTMLCanvasElement) {
@@ -168,7 +178,10 @@ export function createMediaPicker(
   let opening = 0;
   const cards = new Map<MediaDraft, Card>();
   const pick = element("button", t("添加图片", "Add image"), "quiet image-pick");
-  if (icon) pick.replaceChildren(icon);
+  if (icon) {
+    pick.classList.add("icon");
+    pick.replaceChildren(icon);
+  }
   const row = element("div", "", "media-draft");
   const strip = element("div", "", "image-strip");
   const status = element("div", "", "image-status");
@@ -363,11 +376,16 @@ export function createMediaPicker(
     const replaceVideo = kind === "both" && items.length === 1 && videoMime(items[0].file.type);
     const hint = kind === "video" || replaceVideo ? videoLimit : "PNG / JPEG / WebP · " + limits.hint
       + (kind === "both" ? t(" 或", " Or ") + videoLimit : "");
-    pick.title = enabled ? limits.blocked || hint + t(" 提交时才上传。", " Uploaded only on submission.")
-      : t("本次连接不支持此附件。", "This connection does not support this attachment.");
+    const lockReason = locked ? t("草稿已锁定。", "Draft locked.") : "";
+    pick.title = lockReason || (pending?.compressing ? pending.message
+      : enabled ? limits.blocked || hint + t(" 提交时才上传。", " Uploaded only on submission.")
+      : t("本次连接不支持此附件。", "This connection does not support this attachment."));
     const title = (replaceVideo || items.length && limits === seedLimits ? t("重选", "Replace ") : t("添加", "Add "))
       + labels[replaceVideo ? "video" : kind];
-    if (icon) pick.setAttribute("aria-label", title);
+    if (icon) {
+      pick.setAttribute("aria-label", title);
+      pick.title = title + " · " + pick.title;
+    }
     else if (pick.textContent !== title) pick.textContent = title;
     const changed = shown.length !== items.length || shown.some((item, i) => item !== items[i]);
     shown = items;
@@ -378,7 +396,18 @@ export function createMediaPicker(
         cards.delete(item);
       }
       strip.replaceChildren(...items.map(item => {
-        if (!cards.has(item)) cards.set(item, mediaCard());
+        if (!cards.has(item)) {
+          const card = mediaCard();
+          cards.set(item, card);
+          bindContextMenu(card.root, () => {
+            const owner = begin();
+            const index = shown.indexOf(item);
+            const items = card.actions.filter(([button]) => !button.closest("[hidden]"))
+              .map(([button, label]) => ({ ...controlItem(button, label), danger: button === card.remove }));
+            return { items, current: () => !!owner && owner.current() && owner.unchanged()
+              && index >= 0 && shown[index] === item && cards.get(item) === card };
+          });
+        }
         return cards.get(item)!.root;
       }));
     }
@@ -396,15 +425,10 @@ export function createMediaPicker(
       // only when the user changes the list or its order.
       if (changed) {
         const label = (i + 1) + " · " + file.name;
-        const annotate = (button: HTMLButtonElement, action: string) => {
+        for (const [button, action] of card.actions) {
           button.title = action + " · " + label;
           button.setAttribute("aria-label", button.title);
-        };
-        annotate(thumb, t("预览图片", "Preview image"));
-        annotate(remove, t("移除附件", "Remove attachment"));
-        annotate(left, t("左移", "Move left"));
-        annotate(right, t("右移", "Move right"));
-        annotate(compressButton, t("压缩此图", "Compress image"));
+        }
         card.name.title = card.name.textContent = label;
         card.size.title = file.size.toLocaleString(locale) + t(" 字节", " bytes");
         controls.hidden = items.length < 2;
@@ -433,6 +457,9 @@ export function createMediaPicker(
       remove.disabled = locked;
       left.disabled = locked || i === 0;
       right.disabled = locked || i === items.length - 1;
+      iconReason(remove, lockReason);
+      iconReason(left, lockReason || (i === 0 ? t("已是第一个附件。", "First attachment.") : ""));
+      iconReason(right, lockReason || (i === items.length - 1 ? t("已是最后一个附件。", "Last attachment.") : ""));
       thumb.hidden = video || !!invalid || !enabled;
       thumb.disabled = pick.disabled || !thumb.childElementCount;
       if (card.painting && !card.painting()) delete card.painting;

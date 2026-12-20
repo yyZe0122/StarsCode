@@ -1,10 +1,12 @@
 import { t, locale } from "./i18n";
+import { bindContextMenu, controlItem, copyItem, disclosureItem } from "./context-menu";
 import { candidateNotice } from "./candidate-notice";
 import { failureCapsule } from "./failure";
 import { modelFallbackNotice } from "./history";
 import { readText } from "./history-input";
 import { markGuidance, recordedSteer, steerText } from "./steer-card";
 import { MarkdownReply } from "./markdown";
+import { starIcon } from "./star-icons";
 import { ToolActivity } from "./tool-activity";
 import { showState } from "./tree";
 import { element, modelHint } from "./turn";
@@ -26,6 +28,7 @@ const reasons = {
 function fold(label: string, body: HTMLElement) {
   const details = element("details");
   details.append(element("summary", label), body);
+  bindContextMenu(details, () => ({ items: [disclosureItem(details)] }));
   return details;
 }
 
@@ -132,13 +135,18 @@ export function taskRows(
       const heading = element("div", "", "task-invocation");
       heading.dataset.seq = seq;
       const root = task_id === tree_id;
-      const time = element("time", new Date(row.at).toLocaleString(locale, { hour12: false }));
-      time.dateTime = row.at;
+      const time = taskTime(row.at);
       const only = element("button", root ? t("只看这轮", "This turn only") : t("只看这次", "This call only"), "quiet");
       only.dataset.link = "only-" + admission_seq;
       only.onclick = () => visit({ task_id, run_id, admission_seq }, only);
-      heading.append(element("strong", `${root ? t("轮次", "Turn") : t("调用", "Call")} #${admission_seq}`), only,
-        element("code", run_id), seq === admission_seq ? time : element("span", t("接上页", "Continued")));
+      const identity = element("details");
+      identity.dataset.seq = "call-" + admission_seq;
+      identity.append(element("summary", `${root ? t("轮次", "Turn") : t("调用", "Call")} #${admission_seq}`), element("code", run_id));
+      bindContextMenu(heading, () => ({ current, items: [
+        controlItem(only), disclosureItem(identity), copyItem(t("复制轮次 ID", "Copy turn ID"), run_id),
+        copyItem(t("复制任务 ID", "Copy task ID"), task_id),
+      ] }));
+      heading.append(identity, seq === admission_seq ? time : element("span", t("接上页", "Continued")), only);
       rows.append(heading);
     }
     if (row.type === "tool_start" || row.type === "tool_progress" || row.type === "tool_end") {
@@ -167,11 +175,15 @@ export function taskRows(
     }
     let node: HTMLElement;
     if (row.type === "child.admitted") {
-      const child = element("button", t(`子任务 #${row.child.admission_seq} ›`, `Subtask #${row.child.admission_seq} ›`), "quiet task-child");
+      const child = element("button", "", "quiet task-child");
       child.dataset.link = "child-" + seq;
-      child.append(element("code", row.child.task_id));
+      child.title = t("进入子任务", "Open subtask");
+      child.append(starIcon("agent"), element("strong", t("子任务", "Subtask")), taskTime(row.at), starIcon("chevron"));
       // The outer admission belongs to this page's task, not its child.
       child.onclick = () => visit({ run_id, ...row.child }, child);
+      bindContextMenu(child, () => ({ current, items: [
+        controlItem(child, t("进入子任务", "Open subtask")), copyItem(t("复制任务 ID", "Copy task ID"), row.child.task_id),
+      ] }));
       node = child;
     } else if (row.type === "steer.applied") {
       node = recordedSteer(row.input)
@@ -197,4 +209,13 @@ export function taskRows(
     previous = row;
   }
   return rows;
+}
+
+export function taskTime(at: string) {
+  const date = new Date(at);
+  if (!Number.isFinite(date.getTime())) return "";
+  const time = element("time", date.toLocaleTimeString(locale, { hour: "2-digit", minute: "2-digit", hour12: false }));
+  time.dateTime = at;
+  time.title = date.toLocaleString(locale);
+  return time;
 }

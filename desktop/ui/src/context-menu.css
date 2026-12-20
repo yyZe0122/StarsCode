@@ -1,0 +1,59 @@
+.context-menu {
+  box-sizing: border-box;
+  overscroll-behavior: contain;
+  position: fixed;
+  inset: auto;
+  margin: 0;
+  padding: 0.3125rem;
+  width: max-content;
+  min-width: min(11rem, 100vw - 16px);
+  max-width: min(21rem, 100vw - 16px);
+  max-height: calc(100vh - 16px);
+  overflow: auto;
+  font: var(--text-ui)/1.45 var(--ui);
+  text-align: start;
+  white-space: normal;
+}
+.context-copy-status {
+  position: fixed;
+  inset: auto 0 1rem;
+  width: fit-content;
+  max-width: calc(100vw - 16px);
+  margin: auto;
+  padding: .375rem .75rem;
+  border: 1px solid var(--edge);
+  border-radius: .5rem;
+  color: var(--ink);
+  background: var(--popover);
+  font: var(--text-ui)/1.45 var(--ui);
+  pointer-events: none;
+  z-index: 10;
+}
+.context-menu > button.quiet {
+  width: 100%;
+  min-height: var(--control-height);
+  padding: 0.25rem 0.625rem;
+  justify-content: start;
+  text-align: start;
+  overflow-wrap: anywhere;
+  background: transparent;
+  color: var(--ink);
+}
+.context-menu > button.quiet.danger { color: var(--error); }
+.context-menu > button.quiet:enabled:is(:hover, :focus) {
+  background: var(--tint);
+  outline-offset: -2px;
+}
+.context-menu > button.quiet.danger:enabled:is(:hover, :focus) {
+  background: color-mix(in srgb, var(--error) 12%, var(--popover));
+}
+.context-menu kbd { margin-inline-start: auto; color: var(--muted); }
+.context-menu hr { margin: 0.25rem 0.375rem; border: 0; border-top: 1px solid var(--edge); }
+button.icon.context-trigger {
+  width: 1.625rem;
+  height: 1.625rem;
+  min-height: 1.625rem;
+  color: var(--muted);
+  font: 600 1rem/1 var(--ui);
+}
+button.context-trigger:is([aria-expanded="true"], :hover, :focus-visible) { color: var(--accent); }

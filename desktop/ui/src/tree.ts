@@ -1,8 +1,10 @@
 import { t } from "./i18n";
 import { driverAgent, showAgent, type Agent } from "./agent-mark";
 import { candidateNotice } from "./candidate-notice";
+import { bindContextMenu, type MenuItem } from "./context-menu";
 import { failureCapsule } from "./failure";
 import type { DriverSnapshots, ProjectedRoot } from "./projection";
+import { starIcon } from "./star-icons";
 import { element } from "./turn";
 import type { TreeNode } from "./types";
 
@@ -30,6 +32,20 @@ const taskActive = document.querySelector("#task-active")!;
 const taskFailed = document.getElementById("task-failed")!;
 const taskTotal = document.querySelector("#task-total")!;
 const branches = new Map<string, ReturnType<typeof addTask>>();
+
+export function taskBranch(id: string) {
+  return branches.get(id);
+}
+
+export function revealTask(id: string) {
+  const branch = branches.get(id)!;
+  for (let list = branch.item.closest("ul"); list && list !== tasks; list = list.parentElement!.closest("ul")) {
+    list.hidden = false;
+    list.parentElement!.querySelector(":scope > .task > .branch")!.setAttribute("aria-expanded", "true");
+  }
+  branch.state.focus({ preventScroll: true });
+  branch.row.scrollIntoView({ block: "nearest" });
+}
 
 function renderSnapshots(panel: HTMLDetailsElement, snapshots?: DriverSnapshots) {
   const { context_usage: usage, plan, commands, notification } = snapshots ?? {};
@@ -65,8 +81,7 @@ function addTask(node: TreeNode) {
 
   row.className = "task";
   const name = node.parent_task_id ? t("子任务 ", "Subtask ") + branches.size : t("根任务", "Root task");
-  label.textContent = name;
-  label.prepend(agent);
+  label.append(starIcon("agent"), element("strong", name), agent);
   label.title = t("查看完整任务 ID", "Show full task ID");
   id.textContent = node.task_id;
   id.tabIndex = 0;
@@ -74,7 +89,7 @@ function addTask(node: TreeNode) {
   state.className = "state";
   state.tabIndex = -1;
   toggle.className = "quiet branch";
-  toggle.setAttribute("aria-label", t(`任务 ${node.task_id} 的子任务`, `Subtasks of task ${node.task_id}`));
+  toggle.setAttribute("aria-label", t(`展开或收起${name}的子任务`, `Toggle subtasks of ${name}`));
   toggle.setAttribute("aria-expanded", "true");
   toggle.onclick = () => {
     children.hidden = !children.hidden;
@@ -86,10 +101,36 @@ function addTask(node: TreeNode) {
   history.dataset.taskId = node.task_id;
   history.title = name;
   actions.append(history);
+  bindContextMenu(row, () => {
+    const admission = history.dataset.admission;
+    const cancel = actions.querySelector<HTMLButtonElement>(".task-cancel-open");
+    const disabled = cancel?.disabled;
+    const items: MenuItem[] = [
+      { label: node.parent_task_id ? t("查看调用与历史", "View call and history") : history.textContent!, run: () => history.click(),
+        disabled: tasks.classList.contains("history-enabled") ? "" : t("当前无法读取任务历史。", "Task history is unavailable.") },
+      { label: t("复制任务 ID", "Copy task ID"), run: async () => {
+        try {
+          await navigator.clipboard.writeText(node.task_id);
+        } catch {
+          if (!row.isConnected) return;
+          identity.open = true;
+          id.focus();
+          window.getSelection()?.selectAllChildren(id);
+        }
+      } },
+    ];
+    if (node.parent_task_id && cancel) items.push({
+      label: t("取消当前调用及后代", "Cancel this call and descendants"), separator: true, danger: true,
+      disabled: cancel.disabled ? cancel.title : "", run: () => cancel.click(),
+    });
+    const enabled = tasks.classList.contains("history-enabled");
+    return { items, current: () => history.dataset.admission === admission && tasks.classList.contains("history-enabled") === enabled
+      && actions.querySelector(".task-cancel-open") === cancel && cancel?.disabled === disabled };
+  });
   const snapshots = element("details", "", "driver-snapshots");
   snapshots.hidden = true;
   snapshots.append(element("summary", t("程序动态", "Agent updates")), element("div"));
-  row.append(toggle, state, identity, actions, snapshots);
+  row.append(toggle, identity, state, actions, snapshots);
   item.append(row, children);
   return { item, row, children, state, history, agent, snapshots };
 }
@@ -129,6 +170,7 @@ export function renderTree(root: ProjectedRoot | null, previous: ProjectedRoot |
     const driver = root.taskDrivers?.get(node.task_id);
     showAgent(branch.agent, !child ? currentAgent : driver ? driverAgent(driver) : undefined);
     if (child) {
+      branch.history.dataset.admission = admissions?.get(node.task_id) ?? "";
       if (["admitted", "queued", "running", "waiting"].includes(node.state)) active++;
       if (node.state === "failed") failed++;
       if (early) beforeStart++;

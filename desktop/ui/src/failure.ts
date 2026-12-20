@@ -1,4 +1,6 @@
 import { t } from "./i18n";
+import { iconButton } from "./star-icons";
+import { bindContextMenu, controlItem, disclosureItem } from "./context-menu";
 import { element } from "./turn";
 import type { BridgeError, Failure, FailureCategory } from "./types";
 import "./failure.css";
@@ -31,7 +33,7 @@ const groups: Record<FailureCategory, { label: string; action: Action; messages:
     installation_changed: t("本地安装已变化，请重新检查版本", "Local installation changed. Check versions again"),
     update_unverified: t("无法核实更新后的程序版本", "Could not verify the program version after the update"),
     version_mismatch: t("本地程序版本不兼容", "Incompatible local program version"),
-    digest_mismatch: t("本地程序的校验值不匹配", "Local program checksum mismatch"),
+    digest_mismatch: t("未能核实本地程序来源或 CLI 身份", "Couldn’t verify the local program’s origin or CLI identity"),
   } },
   runtime_directory: { label: local, action: "diagnostics", messages: {
     runtime_directory_error: t("运行目录不可用，请检查目录权限", "Runtime directory unavailable. Check directory permissions"),
@@ -113,6 +115,7 @@ export function failureInfo(f: Failure) {
   const label = failureOrigin(f);
   const unknown429 = f.category === "unclassified" && f.code === "http_unknown" && f.http_status === 429;
   const message = unknown429 ? t("服务未说明拒绝原因", "The service did not specify the cause")
+    : f.source === "agentenv" && f.code === "version_mismatch" ? t("程序版本信息未通过检查", "Program version information failed validation")
     : messages[f.code] ?? t("失败原因未确定", "Cause unknown");
   const wait = f.retry_after_seconds;
   const summary = [f.http_status && `HTTP ${f.http_status}`, message, f.file,
@@ -127,7 +130,7 @@ export function failureInfo(f: Failure) {
 // A single allowlist feeds both the receipt and the clipboard. Never serialize
 // a bridge error, its detail, or the surrounding provider/editor DOM.
 type Receipt = [string, string | number][];
-function receipt(f: Failure): Receipt {
+export function receipt(f: Failure): Receipt {
   const rows: Receipt = [];
   function field(name: string, value?: string | number) {
     if (value !== undefined) rows.push([name, value]);
@@ -208,7 +211,7 @@ export function diagnosticBlock(summary: string, rows: Receipt, target: Destinat
   const main = element("div", "", "sc-diag-main");
   const actions = element("div", "", "sc-diag-actions");
   const copyLabel = t("复制摘要", "Copy summary");
-  const copy = element("button", copyLabel, "quiet sc-diag-copy");
+  const copy = iconButton(element("button", "", "quiet sc-diag-copy"), "copy", copyLabel);
   copy.type = "button";
   copy.setAttribute("aria-live", "polite");
   copy.onclick = async event => {
@@ -216,9 +219,9 @@ export function diagnosticBlock(summary: string, rows: Receipt, target: Destinat
     copy.setAttribute("aria-disabled", "true");
     try {
       await navigator.clipboard.writeText(rows.map(([key, value]) => key + " = " + value).join("\n"));
-      copy.textContent = t("已复制", "Copied");
+      iconButton(copy, "check", t("已复制", "Copied"));
       window.setTimeout(() => {
-        copy.textContent = copyLabel;
+        iconButton(copy, "copy", copyLabel);
         copy.removeAttribute("aria-disabled");
       }, 1400);
     } catch {
@@ -226,7 +229,8 @@ export function diagnosticBlock(summary: string, rows: Receipt, target: Destinat
       copy.removeAttribute("aria-disabled");
     }
   };
-  actions.append(actionButton(target), copy);
+  const repair = actionButton(target);
+  actions.append(repair, copy);
   main.append(element("span", summary, "failure-summary"), actions);
   const details = element("details", "", "sc-diag-receipt");
   const toggle = element("summary", t("诊断回执", "Diagnostic receipt"));
@@ -238,6 +242,11 @@ export function diagnosticBlock(summary: string, rows: Receipt, target: Destinat
     if ((event.repeat || event.isComposing || event.keyCode === 229) && (event.key === "Enter" || event.key === " ")) event.preventDefault();
   };
   block.append(main, details);
+  bindContextMenu(block, () => {
+    const items = [disclosureItem(details), controlItem(copy, copyLabel)];
+    if (repair.getClientRects().length) items.push(controlItem(repair));
+    return { items };
+  });
   return block;
 }
 

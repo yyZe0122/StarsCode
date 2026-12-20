@@ -1,4 +1,6 @@
 import { t } from "./i18n";
+import { iconButton } from "./star-icons";
+import { bindContextMenu, controlItem, copyItem } from "./context-menu";
 import { element } from "./turn";
 import "./choice.css";
 
@@ -38,9 +40,7 @@ export function choiceButton(text: string, className = "quiet") {
 }
 
 export function modelClose(close: () => void) {
-  const button = choiceButton("×", "quiet icon model-close");
-  button.title = t("关闭", "Close");
-  button.setAttribute("aria-label", button.title);
+  const button = iconButton(choiceButton("", "quiet model-close"), "close", t("关闭", "Close"));
   button.onclick = close;
   return button;
 }
@@ -92,6 +92,7 @@ export function choiceMenu(label: string, current: () => boolean,
   };
   // Filter text and keys must not edit the owning form or submit it.
   menu.oninput = menu.onchange = event => event.stopPropagation();
+  for (const type of ["compositionstart", "compositionend"]) menu.addEventListener(type, event => event.stopPropagation());
   menu.onkeydown = event => {
     event.stopPropagation();
     if (event.key === "Escape" && !event.defaultPrevented && menu.classList.contains("model-menu")) {
@@ -161,6 +162,9 @@ export function createChoice<T extends string>(options: ChoiceOptions<T>) {
         button.disabled = !!item.disabled;
         if (item.value === value()) button.setAttribute("aria-current", "true");
         button.onclick = () => pick(item.value);
+        bindContextMenu(button, () => ({ current: live, items: [
+          controlItem(button, t("选择此项", "Select item")), copyItem(t("复制名称", "Copy name"), item.label),
+        ] }));
         list.append(button);
       }
       if (!list.childElementCount) list.append(element("p", t("没有匹配项", "No matches")));

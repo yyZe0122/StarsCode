@@ -1,6 +1,7 @@
 import { t, locale } from "./i18n";
 import { createChoice, type ChoiceItem } from "./choice";
-import { failureFields, failureInfo } from "./failure";
+import { failureFields, failureInfo, receipt } from "./failure";
+import { bindContextMenu, contextMenuInside, copyItem, disclosureItem } from "./context-menu";
 import { DiagnosticsStream, logComponents, logLevels, tailLimit } from "./diagnostics-stream";
 import type { DiagnosticsChange, DiagnosticsRow, DiagnosticsView } from "./diagnostics-stream";
 import type { ThreadSession } from "./session";
@@ -64,8 +65,12 @@ function logRow(row: DiagnosticsRow) {
     element("span", `${row.component}/${row.operation}`), element("span", row.result), element("span", duration));
 
   const fields = element("dl", "", "fields");
+  const values = [["#", row.seq], [t("级别", "Level"), row.level], [t("组件", "Component"), row.component],
+    [t("操作", "Operation"), row.operation], [t("结果", "Result"), row.result]];
   function field(label: string, value?: string | number) {
-    if (value !== undefined) fields.append(element("dt", label), element("dd", String(value)));
+    if (value === undefined) return;
+    values.push([label, String(value)]);
+    fields.append(element("dt", label), element("dd", String(value)));
   }
   field(t("UTC 时间", "Time (UTC)"), row.at);
   field(t("Core 实例", "Core instance"), row.instance_id);
@@ -86,6 +91,10 @@ function logRow(row: DiagnosticsRow) {
     summary.append(cause);
     item.append(failureFields(row.failure));
   }
+  bindContextMenu(item, () => {
+    const summary = [...values, ...(row.failure ? receipt(row.failure) : [])].map(([key, value]) => key + " = " + value).join("\n");
+    return { items: [disclosureItem(item), copyItem(t("复制诊断回执", "Copy diagnostic receipt"), summary)] };
+  });
   return item;
 }
 
@@ -313,7 +322,7 @@ export function createDiagnostics(session: ThreadSession) {
   function render(view: Readonly<DiagnosticsView>, change: DiagnosticsChange) {
     logs = view;
     const focus = document.activeElement;
-    const follow = change === "latest" || (change === "tail" && !view.newer && atBottom());
+    const follow = change === "latest" || (change === "tail" && !view.newer && !contextMenuInside(viewport) && atBottom());
     const shifting = change === "older" || change === "newer"
       || (change === "tail" && !follow && !view.newer && view.truncated);
     const visible = shifting ? visibleRows() : [];

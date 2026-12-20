@@ -1,4 +1,6 @@
 import { supportsVideoInput, videoMime, supportsMethod } from "./protocol-helpers";
+import { iconButton } from "./star-icons";
+import { bindContextMenu, controlItem, type MenuItem } from "./context-menu";
 import { t, locale } from "./i18n";
 import { media_export, media_read, type WriteGuard } from "./bridge";
 import { pathButton } from "./path-picker";
@@ -217,7 +219,7 @@ function openMediaDialog(title: string, valid: () => boolean) {
   const dialog = element("dialog", "", "media-view");
   dialog.setAttribute("aria-label", title);
   const header = element("header", "", "line");
-  const close = element("button", t("关闭", "Close"), "quiet");
+  const close = iconButton(element("button", "", "quiet"), "close", t("关闭", "Close"));
   close.autofocus = true;
   header.append(element("h2", title), close);
   const body = element("section");
@@ -253,6 +255,11 @@ function openMediaDialog(title: string, valid: () => boolean) {
 export class MediaViewer {
   readonly records = element("button", t("另存回执", "Save receipts"), "quiet");
   private readonly exports = new Set<ExportRecord>();
+  updateBlockers() {
+    return [...this.exports].filter(r => r.status === "pending" || r.status === "unknown").map(r => ({
+      location: r.workspace, reason: t("请等待图片另存回执或核实原目标文件。", "Wait for the image save receipt or verify the original target file."),
+    }));
+  }
   private active?: { dialog: HTMLDialogElement; current: () => boolean; close: () => void };
 
   constructor(private readonly session: ThreadSession) {
@@ -320,7 +327,7 @@ export class MediaViewer {
     const video = videoMime(ref.mime);
     const info = label + " · " + ref.mime + " · " + ref.bytes.toLocaleString(locale) + t(" 字节", " bytes")
       + (ref.duration_ms ? " · " + (ref.duration_ms / 1000).toLocaleString(locale) + t(" 秒", " s") : "");
-    const read = element("button", video ? t("预览视频", "Preview video") : t("预览图片", "Preview image"), "quiet");
+    const read = iconButton(element("button", "", "quiet"), "preview", video ? t("预览视频", "Preview video") : t("预览图片", "Preview image"));
     read.setAttribute("aria-haspopup", "dialog");
     row.append(element("span", info), read);
     const valid = () => row.isConnected && !row.closest("[hidden], fieldset:disabled")
@@ -334,18 +341,22 @@ export class MediaViewer {
       body.append(element("p", info), element("code", "SHA-256 " + ref.sha256));
       void preview(body, workspace, ref, { ack, current });
     };
+    const items: MenuItem[] = [controlItem(read)];
     if (generated && ref.mime === "image/webp" && supportsMethod(ack, "media_export")) {
       const save = element("button", t("另存…", "Save as…"), "quiet");
       save.setAttribute("aria-haspopup", "dialog");
       const canExport = () => valid() && supportsMethod(ack, "media_export");
-      save.onclick = event => {
+      const saveAs = (event: MouseEvent | KeyboardEvent) => {
         if (!event.isTrusted || event.detail > 1 || !canExport()) return;
         const { body, current } = this.open(t("另存生成图", "Save generated image"), canExport);
         body.append(element("p", info), element("code", "SHA-256 " + ref.sha256));
         this.destination(body, workspace, ref, { ack, current });
       };
+      save.onclick = saveAs;
+      items.push({ label: save.textContent!, run: saveAs });
       row.append(save);
     }
+    bindContextMenu(row, () => ({ current: valid, items }));
     return row;
   }
 

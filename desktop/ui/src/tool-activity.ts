@@ -1,10 +1,12 @@
 import { t } from "./i18n";
+import { bindContextMenu, controlItem, copyItem, disclosureItem } from "./context-menu";
+import { starIcon } from "./star-icons";
 import { element } from "./turn";
 import type { TurnProcessIssue } from "./types";
 
 const kinds = { tool_start: t("调用", "Call"), tool_progress: t("进度", "Progress"), tool_end: t("结果", "Result") };
 type Issue = TurnProcessIssue["kind"];
-type ToolEvent = { seq: string; run_id: string; admission_seq?: string; type: string; tool?: string; text?: string; issues?: Issue[] };
+type ToolEvent = { seq: string; run_id: string; task_id?: string; admission_seq?: string; type: string; tool?: string; text?: string; issues?: Issue[] };
 
 // BoundTextFor and shell progress retain both ends of long output.
 const truncatedLine = /^\.\.\.(?: output truncated | 输出已截断 |\[middle output omitted\])\.\.\.$/m;
@@ -37,20 +39,22 @@ export const issueLabel = {
   unknown: t("结果未知", "Result unknown"), truncated: t("已截断", "Truncated"),
 };
 
-export function toolBadge(fold: HTMLDetailsElement, locate?: () => boolean) {
+export function toolBadge(fold: HTMLDetailsElement, locate?: () => boolean, extra?: () => HTMLButtonElement[]) {
   const count = element("span", "", "tool-count");
   const failures = element("button", "", "quiet tool-failures");
   failures.type = "button";
   failures.hidden = count.hidden = true;
+  bindContextMenu(fold, () => {
+    const items = [disclosureItem(fold)];
+    if (!failures.hidden) items.push(controlItem(failures, failures.title));
+    for (const button of extra?.() ?? []) items.push(controlItem(button, button.title));
+    return { items };
+  });
   failures.onclick = event => {
     event.preventDefault();
     event.stopPropagation();
-    fold.open = true;
     if (locate?.()) return;
-    const first = fold.querySelector<HTMLElement>(".tool-failed")!;
-    first.closest("details")!.open = true;
-    first.focus({ preventScroll: true });
-    first.scrollIntoView({ block: "nearest" });
+    locateRow(fold, fold.querySelector<HTMLElement>(".tool-failed")!);
   };
   return { count, failures, update(calls: number, results: number, failed: number) {
     // A page or an isolated warning may contain only one side of a call.
@@ -66,37 +70,89 @@ export function toolBadge(fold: HTMLDetailsElement, locate?: () => boolean) {
   } };
 }
 
+function locateRow(fold: HTMLDetailsElement, row: HTMLElement) {
+  fold.open = true;
+  row.focus({ preventScroll: true });
+  row.scrollIntoView({ block: "nearest" });
+}
+
+// Use the public tool name only. In particular, the shell command, search
+// terms and arguments are never needed to describe an action.
+function actionName(tool: string) {
+  switch (tool.toLowerCase().replace(/^mcp__starscode__/, "")) {
+    case "shell": case "execute": case "bash": case "powershell": return t("运行命令", "Run command");
+    case "read": return t("读取文件", "Read file");
+    case "write": return t("写入文件", "Write file");
+    case "edit": case "notebookedit": return t("编辑文件", "Edit file");
+    case "delete": return t("删除", "Delete");
+    case "move": return t("移动", "Move");
+    case "glob": case "grep": case "search": return t("搜索", "Search");
+    case "web": case "web_search": case "websearch": return t("搜索网页", "Search web");
+    case "fetch": case "web_extract": case "webfetch": return t("获取网页", "Fetch page");
+    case "view_image": return t("查看图片", "View image");
+    case "generate_image": return t("生成图片", "Generate image");
+    case "task": return t("委派任务", "Delegate task");
+    case "mcp": return t("调用 MCP", "Call MCP");
+    case "switch_mode": return t("切换模式", "Switch mode");
+    case "think": return t("思考", "Think");
+    case "other": return t("其他工具", "Other tool");
+    case "list_models": return t("查看模型", "List models");
+    case "recall_context": return t("查回资料", "Recall context");
+    case "ask_user": return t("提问", "Question");
+    default: return tool || t("工具", "Tool");
+  }
+}
+
+type Counts = { tool_start: number; tool_progress: number; tool_end: number };
+function actionLabel(name: string, counts: Counts) {
+  const { tool_start: calls, tool_progress: progress, tool_end: results } = counts;
+  const n = Math.max(calls, results);
+  if (!n) return t(`${name}进度 ${progress} 条`, `${name} · ${progress} progress updates`);
+  if (!calls) return t(`${name}结果 ${n} 条`, `${name} · ${n} ${n === 1 ? "result" : "results"}`);
+  return t(`${name} ${n} 次`, `${name} × ${n}`);
+}
+
 // The public projection has no call ID. Group adjacent events, never pair
 // starts with results. A physical gap may hide a pending item or other task.
 export class ToolActivity {
   readonly fold = element("details", "", "output-tools");
   private readonly summary = element("summary");
-  private readonly badge = toolBadge(this.fold);
-  private readonly action = element("bdi");
-  private readonly warning = element("span");
+  private readonly badge = toolBadge(this.fold, undefined, () => this.warning.hidden ? [] : [this.warning]);
+  private readonly icon = element("span", "", "tool-icon");
+  private readonly action = element("bdi", "", "tool-action");
+  private readonly warning = element("button", "", "quiet tool-issue");
+  private readonly outcome = element("span", "", "tool-outcome");
   private readonly rows = element("ol");
-  private readonly tools = new Set<string>();
+  private readonly actions = new Map<string, Counts>();
   private readonly counts = { tool_start: 0, tool_progress: 0, tool_end: 0 };
   private failures = 0;
+  private completed = 0;
   private last?: ToolEvent;
 
   constructor() {
-    this.summary.append(this.badge.count, this.badge.failures, this.warning, this.action);
+    this.warning.type = "button";
+    this.warning.hidden = true;
+    this.summary.append(this.icon, this.action, this.outcome, this.badge.failures, this.warning, starIcon("chevron"));
     this.fold.append(this.summary, this.rows);
   }
 
   append(record: ToolEvent) {
-    const { seq, run_id, admission_seq, tool, type } = record;
+    const { seq, run_id, task_id, admission_seq, tool = "", type } = record;
     // Native starts may contain the unvalidated command and arguments.
     const text = type === "tool_start" || tool === "ask_user" ? "" : record.text ?? "";
-    const issues = record.issues ?? toolIssues(record);
+    const issues = type === "tool_end" && tool !== "ask_user" && !text.trim() ? ["unknown" as const]
+      : record.issues ?? toolIssues(record);
     const alert = issues.filter(issue => issue !== "failed").map(issue => issueLabel[issue]).join(" · ");
     const last = this.last;
-    if (last && (this.isolated || alert || tool === "ask_user" || last.run_id !== run_id || last.admission_seq !== admission_seq
+    if (last && (this.isolated || alert || tool === "ask_user" || last.run_id !== run_id || last.task_id !== task_id || last.admission_seq !== admission_seq
       || BigInt(last.seq) + 1n !== BigInt(seq))) return;
     const name = tool || t("未命名工具", "Unnamed tool");
     const kind = type as keyof typeof kinds;
     this.counts[kind]++;
+    const action = actionName(tool);
+    const counts = this.actions.get(action) ?? { tool_start: 0, tool_progress: 0, tool_end: 0 };
+    counts[kind]++;
+    this.actions.set(action, counts);
     let row: HTMLElement;
     if (type === "tool_progress" && !text && last?.type === "tool_progress" && !last.text && last.tool === tool) {
       row = this.rows.lastElementChild as HTMLElement;
@@ -106,9 +162,11 @@ export class ToolActivity {
     } else {
       row = element("li");
       row.dataset.seq = seq;
+      row.dataset.anchor = seq + "-event";
       if (type !== "tool_progress") row.classList.add(type === "tool_start" ? "tool-call" : "tool-result");
       if (issues.includes("failed")) {
         this.failures++;
+        this.badge.failures.dataset.anchor ??= seq + "-failed";
         row.classList.add("tool-failed");
         row.tabIndex = -1;
       }
@@ -118,24 +176,49 @@ export class ToolActivity {
         content.tabIndex = 0;
         content.dataset.anchor = seq + "-tool";
         row.append(content);
+        if (type === "tool_end") bindContextMenu(row, () => ({
+          items: [copyItem(t("复制可见结果", "Copy visible result"), text), disclosureItem(this.fold)],
+          current: () => this.fold.open && !this.fold.parentElement?.closest("details:not([open])"),
+        }));
       }
       this.rows.append(row);
     }
-    if (this.tools.size < 3) this.tools.add(name.slice(0, 40));
-    const names = Array.from(this.tools).join(t("、", ", "));
+    if (alert) {
+      row.tabIndex = -1;
+      this.warning.hidden = false;
+      this.warning.dataset.anchor = seq + "-issue";
+      this.warning.textContent = alert;
+      this.warning.title = t("定位记录", "Locate record") + " · " + alert;
+      this.warning.onclick = event => {
+        event.preventDefault();
+        event.stopPropagation();
+        locateRow(this.fold, row);
+      };
+    }
+    if (type === "tool_end" && text === "completed" && !issues.length) {
+      this.completed++;
+      row.classList.add("tool-completed");
+      row.firstElementChild!.append(" · " + t("已完成", "Completed"));
+    }
     const { tool_start: calls, tool_progress: progress, tool_end: results } = this.counts;
     const totals = t(`调用 ${calls} · 进度 ${progress} · 结果 ${results}`, `Calls ${calls} · Progress ${progress} · Results ${results}`);
-    this.summary.title = totals + " · " + names;
+    if (!last || this.actions.size > 1 && this.icon.dataset.kind !== "tool") {
+      const icon = this.actions.size > 1 ? "tool" : tool === "ask_user" ? "question"
+        : action === actionName("shell") ? "terminal" : action === actionName("search") || action === actionName("web") ? "search" : "tool";
+      this.icon.dataset.kind = icon;
+      this.icon.replaceChildren(starIcon(icon));
+    }
+    this.action.textContent = Array.from(this.actions, ([name, counts]) => actionLabel(name, counts)).join(t("、", ", "));
+    this.outcome.textContent = this.completed ? t(`已完成 ${this.completed}`, `${this.completed} completed`) : "";
+    this.summary.title = [this.action.textContent, totals, this.outcome.textContent].filter(Boolean).join(" · ");
     this.summary.setAttribute("aria-description", totals);
     this.badge.update(calls, results, this.failures);
-    this.warning.textContent = alert;
-    this.action.textContent = kinds[kind] + " · " + name;
     if (alert || this.failures) this.fold.classList.add("tool-warning");
     this.last = record;
     return row;
   }
 
   get isolated() {
-    return !!this.warning.textContent || this.last?.tool === "ask_user";
+    return !this.warning.hidden || this.last?.tool === "ask_user";
   }
 }

@@ -1,9 +1,22 @@
 import { t } from "./i18n";
+import { bindContextMenu, copyItem } from "./context-menu";
 import { element } from "./turn";
 
 // This renderer never creates links, images or HTML from a message. Even a
 // well-formed Markdown URL is only a piece of selectable, inert text.
 const delimiters = /\\[\\*_~\x60[\]]|!?\[([^\]\n]{1,512})\]\(([^)\n]{1,2048})\)|\x60+|\*\*|__|~~|\*|_/g;
+
+function copyable(node: HTMLElement, label: string, value?: string) {
+  node.tabIndex = 0;
+  bindContextMenu(node, () => {
+    const text = value ?? node.textContent;
+    return { items: text ? [copyItem(label, text)] : [] };
+  });
+  return node;
+}
+
+const copyCode = t("复制代码", "Copy code");
+const copyAddress = t("复制地址", "Copy address");
 
 function inline(host: HTMLElement, text: string, depth = 0) {
   if (depth >= 4) return host.append(text);
@@ -14,8 +27,10 @@ function inline(host: HTMLElement, text: string, depth = 0) {
     if (token.startsWith("\\")) {
       host.append(text.slice(from, hit.index), token.slice(1));
     } else if (address) {
-      host.append(text.slice(from, hit.index), element("bdi", label, "md-reference"));
-      if (/^https?:\/\//i.test(address) && label !== address) host.append(" ", element("bdi", address, "md-address"));
+      const shown = /^https?:\/\//i.test(address) || label === address;
+      host.append(text.slice(from, hit.index), copyable(element("bdi", label, "md-reference"),
+        shown ? copyAddress : t("复制文字", "Copy text"), shown ? address : label));
+      if (shown && label !== address) host.append(" ", copyable(element("bdi", address, "md-address"), copyAddress));
     } else {
       const code = token[0] === "\x60";
       if (!code && (!text[scan.lastIndex]?.trim() || token[0] === "_" && /[a-z0-9]/i.test(text[hit.index - 1] ?? ""))) continue;
@@ -23,7 +38,7 @@ function inline(host: HTMLElement, text: string, depth = 0) {
       if (end <= scan.lastIndex || (!code && !text[end - 1].trim())) continue;
       const content = text.slice(scan.lastIndex, end);
       const node = element(code ? "code" : token === "~~" ? "s" : token.length === 2 ? "strong" : "em");
-      if (code) node.textContent = content;
+      if (code) copyable(node, copyCode).textContent = content;
       else inline(node, content, depth + 1);
       host.append(text.slice(from, hit.index), node);
       scan.lastIndex = end + token.length;
@@ -190,7 +205,7 @@ export class MarkdownReply {
         if (closing && complete) delete this.code;
       } else if (marker && (marker[1][0] !== "\x60" || !marker[2].includes("\x60"))) {
         const pre = element("pre");
-        pre.tabIndex = 0;
+        copyable(pre, copyCode);
         pre.dataset.anchor = seq + "-code-" + this.blocks;
         const language = marker[2].trim().split(/\s/, 1)[0];
         if (/^[\w.+#-]{1,32}$/.test(language)) pre.setAttribute("aria-label", language + t(" 代码", " code"));

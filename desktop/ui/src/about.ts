@@ -3,6 +3,8 @@ import apache from "../../../LICENSE?raw";
 import runtime from "./runtime-notices.txt?raw";
 import tabler from "./tabler-icons-LICENSE.txt?raw";
 import { open_project_page } from "./bridge";
+import { bindContextMenu, copyItem } from "./context-menu";
+import { t } from "./i18n";
 import { starIcon } from "./star-icons";
 import "./about.css";
 
@@ -36,6 +38,7 @@ export function createAbout(page: HTMLElement) {
   link("issues", () => open_project_page("issues"));
   page.querySelectorAll<HTMLElement>("code[tabindex]").forEach(url => {
     url.onfocus = () => window.getSelection()?.selectAllChildren(url);
+    bindContextMenu(url, () => ({ items: [copyItem(t("复制地址", "Copy address"), url.textContent!)] }));
   });
 
   notices.querySelector("#about-apache")!.textContent = apache;

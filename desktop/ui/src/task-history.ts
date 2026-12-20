@@ -1,6 +1,7 @@
 import { t } from "./i18n";
 import { task_history } from "./bridge";
 import { candidateRows, checkCandidatePages } from "./candidate-notice";
+import { bindContextMenu, controlItem, copyItem, disclosureItem } from "./context-menu";
 import type { Direction } from "./history";
 import type { ThreadSession } from "./session";
 import { taskRows, type Invocation } from "./task-history-rows";
@@ -40,6 +41,11 @@ function matches(page: TaskHistoryPage, params: TaskHistoryParams, call?: Invoca
     && page.task_id === params.task_id && page.admission_seq === params.admission_seq
     && (!call || page.records.every(row => row.run_id === call.run_id && row.admission_seq === call.admission_seq));
 }
+
+// The transcript can point to a call from an earlier turn. Use its original
+// admission, never the latest call of the same task in the current tree.
+export const openTaskHistory = new WeakMap<ThreadSession,
+  (trigger: HTMLButtonElement, task: string, call?: Invocation) => void>();
 
 export function createTaskHistory(session: ThreadSession) {
   const card = document.querySelector<HTMLDetailsElement>("#task-card")!;
@@ -93,11 +99,19 @@ export function createTaskHistory(session: ThreadSession) {
       && snapshot.base.workspace === session.workspace && snapshot.base.tree_id === session.selectedTree && available();
   }
 
+  bindContextMenu(scope, () => {
+    const selected = location;
+    const items = [disclosureItem(scope), copyItem(t("复制任务 ID", "Copy task ID"), selected.task_id)];
+    if (selected.call) items.push(copyItem(t("复制轮次 ID", "Copy turn ID"), selected.call.run_id), controlItem(all));
+    if (!parent.hidden) items.push(controlItem(parent));
+    return { items, current: () => current() && location === selected };
+  });
+
   function leave() {
     if (!snapshot) return;
     const { trigger, scrollTop } = snapshot;
     const inside = history.contains(document.activeElement);
-    const restore = trigger.isConnected && snapshot.generation === session.generation;
+    const restore = card.contains(trigger) && snapshot.generation === session.generation;
     snapshot = undefined;
     parents.length = pages.length = 0;
     inputs.clear();
@@ -311,19 +325,24 @@ export function createTaskHistory(session: ThreadSession) {
     }
   }
 
-  tasks.addEventListener("click", event => {
-    const trigger = (event.target as Element).closest<HTMLButtonElement>(".task-history-open");
-    if (!trigger || !card.open || !available()) return;
+  function openHistory(trigger: HTMLButtonElement, task_id: string, call?: Invocation) {
+    if (!trigger.isConnected || !card.open || !available()) return;
     const { connection, generation, workspace, root } = session;
     const { tree_id, head_seq } = root!;
     snapshot = { connection, generation, base: { workspace, tree_id, head_seq }, trigger, scrollTop: inspector.scrollTop };
     inspector.classList.add("reading-history");
     title.textContent = t("任务历史 · 只读", "Task history · Read-only");
     history.hidden = false;
-    const task_id = trigger.dataset.taskId!;
-    const admission_seq = task_id !== tree_id && session.admission.get(task_id);
-    show(admission_seq ? { task_id, call: { run_id: root!.run_id, task_id, admission_seq } } : { task_id });
+    show(call ? { task_id, call } : { task_id });
     history.scrollIntoView({ block: "nearest" });
+  }
+  openTaskHistory.set(session, openHistory);
+  tasks.addEventListener("click", event => {
+    const trigger = (event.target as Element).closest<HTMLButtonElement>(".task-history-open");
+    if (!trigger || !session.root) return;
+    const task_id = trigger.dataset.taskId!;
+    const admission_seq = task_id !== session.root.tree_id && session.admission.get(task_id);
+    openHistory(trigger, task_id, admission_seq ? { run_id: session.root.run_id, task_id, admission_seq } : undefined);
   });
   tree.onclick = leave;
   parent.onclick = () => show(parents.pop()!);
