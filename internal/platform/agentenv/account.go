@@ -5,10 +5,11 @@ import (
 	"strings"
 )
 
-// Account contains only display values. Neither the raw address nor any
-// workspace, user ID or credential is part of a driver result.
+// Account contains only display values and an optional process-local
+// comparison key. Never publish that key or use it as a session binding.
 type Account struct {
 	State, AuthType, Plan, MaskedEmail string
+	Owner                              [32]byte `json:"-"`
 }
 
 func (Account) String() string     { return "Account{redacted}" }

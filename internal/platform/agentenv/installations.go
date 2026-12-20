@@ -16,6 +16,8 @@ import (
 
 const maxInstallations = 32
 
+var ErrInstallationLimit = errors.New("too many official programs")
+
 // An empty state denotes a native candidate still awaiting verification.
 // Keep paths private until that check succeeds.
 type installation struct {
@@ -139,12 +141,12 @@ func catalogPrograms(ctx context.Context, product string, candidates []installat
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		key := filepath.Clean(item.path)
-		if runtime.GOOS == "windows" {
-			key = strings.ToLower(key)
-		}
+		key := installationPath(item.path)
 		if seen[key] {
 			continue
+		}
+		if len(result) == maxInstallations {
+			return nil, ErrInstallationLimit
 		}
 		seen[key] = true
 		p := OfficialProgram{Source: item.source, State: item.state, AppVersion: item.appVersion}
@@ -162,14 +164,24 @@ func catalogPrograms(ctx context.Context, product string, candidates []installat
 			}
 		}
 		// Bind selections to the actual release even for an in-place upgrade.
-		p.ID = fmt.Sprintf("%x", sha256.Sum256([]byte(product+"\x00"+key+"\x00"+p.Version)))
+		p.ID = ProgramID(product, key, p.Version)
 		result = append(result, p)
-		if len(result) == maxInstallations {
-			break
-		}
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	return result, nil
+}
+
+func installationPath(path string) string {
+	path = filepath.Clean(path)
+	if runtime.GOOS == "windows" {
+		path = strings.ToLower(path)
+	}
+	return path
+}
+
+// ProgramID uses the original release, before any display normalization.
+func ProgramID(product, path, version string) string {
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(product+"\x00"+installationPath(path)+"\x00"+version)))
 }

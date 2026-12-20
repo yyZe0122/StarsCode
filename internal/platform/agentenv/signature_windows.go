@@ -214,7 +214,11 @@ func probeSignedVersion(ctx context.Context, product, path string) (string, erro
 		}
 		return "", errNativeUnknown
 	}
-	version := strings.TrimSuffix(strings.TrimSuffix(string(output), "\n"), "\r")
+	return parseSignedVersion(product, string(output))
+}
+
+func parseSignedVersion(product, output string) (string, error) {
+	version := strings.TrimSuffix(strings.TrimSuffix(output, "\n"), "\r")
 	var ok bool
 	switch product {
 	case providerconfig.CodexDriver:

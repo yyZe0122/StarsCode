@@ -7,6 +7,25 @@ import (
 	"golang.org/x/sys/windows"
 )
 
+func TestWindowsSignatureRequiresCompatibleProductVersion(t *testing.T) {
+	for _, tc := range []struct{ product, output, want string }{
+		{"codex", "codex-cli 0.171.0\r\n", "0.171.0"},
+		{"codex", "codex-cli 0.178.0-alpha.5\n", "0.178.0-alpha.5"},
+		{"claude", "2.1.332 (Claude Code)", "2.1.332"},
+		{"antigravity", "Version: 1.5.30", "1.5.30"},
+		{"codex", "codex-cli 0.171.0-alpha.1", ""},
+		{"codex", "0.171.0", ""},
+		{"claude", "2.1.331 (Claude Code)", ""},
+		{"antigravity", "1.5.30\nprivate-marker", ""},
+		{"kimi-code", "2.9.1", ""},
+	} {
+		got, err := parseSignedVersion(tc.product, tc.output)
+		if got != tc.want || tc.want == "" && err != errNativeVersion || tc.want != "" && err != nil {
+			t.Errorf("%s: version %q, error %v, want %q", tc.product, got, err, tc.want)
+		}
+	}
+}
+
 func TestWindowsSignatureRejectsUnsignedNativePrograms(t *testing.T) {
 	dir := t.TempDir()
 	starts := filepath.Join(dir, "unexpected-start")

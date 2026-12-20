@@ -58,13 +58,7 @@ func (b Binding) Valid() bool {
 		// checks the protocol against the selected instance.
 		return driver.SelectionValue(b.Effort)
 	}
-	switch b.Effort {
-	case "low", "medium", "high", "xhigh", "max":
-		return b.Driver == providerconfig.CodexDriver || b.Driver == providerconfig.ClaudeDriver
-	case "none", "minimal", "ultra", "persistent":
-		return b.Driver == providerconfig.CodexDriver
-	}
-	return false
+	return providerconfig.OfficialEffortDriver(b.Driver) && providerconfig.ValidEffortToken(b.Effort)
 }
 
 // Field order is part of the revision. Scope and revision come from the host.

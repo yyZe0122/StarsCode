@@ -34,14 +34,34 @@ func (in Inputs) ProfileCredentialMatcher() (func(string) bool, error) {
 // Roles and profiles share the same privacy boundary. Runtime callers reuse
 // the snapshot's reference cache so validation and execution see one value.
 func (values configValues) profileCredentials(file File) credentialValues {
-	return values.collectCredentials(file, true)
+	return values.collectCredentials(file, true, true)
 }
 
-func (values configValues) collectCredentials(file File, forProfile bool) credentialValues {
+// ContainsDeclaredCredential covers a cold saved inspection. Check inline
+// and environment bindings without opening other providers' secret files.
+func (in Inputs) ContainsDeclaredCredential(text string) bool {
+	if in.Active == "" {
+		return false
+	}
+	file, err := decodeConfig(in.Active, in.config)
+	if err != nil {
+		return true
+	}
+	env, err := parseEnv(bytes.NewReader(in.env), EnvFilename)
+	if err != nil {
+		return true
+	}
+	return (configValues{env: env}).collectCredentials(file, true, false).contains(text)
+}
+
+func (values configValues) collectCredentials(file File, forProfile, readFiles bool) credentialValues {
 	known := make(credentialValues)
 	collect := func(source string, saved bool, add func(string)) {
 		if key, ok := placeholder(strings.TrimSpace(source), "env"); saved && ok {
 			add(strings.TrimSpace(values.env[envKey(key)]))
+		}
+		if _, file := placeholder(strings.TrimSpace(source), "file"); !readFiles && file {
+			return
 		}
 		// A missing credential must not hide other bindings or require a
 		// runnable main model just to edit a template.

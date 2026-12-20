@@ -2,9 +2,42 @@ package providerconfig
 
 import (
 	"errors"
+	"fmt"
 	"slices"
+	"strings"
 	"testing"
 )
+
+func TestOfficialEffortDeclarations(t *testing.T) {
+	for _, product := range []string{CodexDriver, ClaudeDriver} {
+		dir := managedHome(t)
+		managedFile(t, dir, Filename, fmt.Sprintf(`{"model":"work/vendor/m","provider":{"work":{"driver":%q,"executable":%q,
+			"model_ids":["vendor/m"],"model_efforts":{"vendor/m":"Future.v2-A_b"},
+			"supported_efforts":{"vendor/m":["low","medium","high","xhigh","max","ultra","persistent","Future.v2-A_b"]}}}}`, product, product))
+		s, err := LoadSnapshot(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		inst, err := s.OfficialInstance(product, "work")
+		if err != nil || inst.ModelEffort("vendor/m") != "Future.v2-A_b" || len(s.SupportedEfforts(s.Main)) != 8 {
+			t.Fatalf("%s lost preference or declaration: %v", product, err)
+		}
+		levels := []string{}
+		for n := range 33 {
+			levels = append(levels, fmt.Sprintf("e%d", n))
+			fields := Fields{"driver": product, "model_ids": []string{"vendor/m"}, "supported_efforts": map[string][]string{"vendor/m": levels}}
+			if fields.ValidProviderSettings(false) != (n < 32) {
+				t.Fatalf("wrong cap at %d", n+1)
+			}
+		}
+		for _, level := range []string{"", "-x", "_x", ".x", "a/b", "a b", "x\n", "高", strings.Repeat("a", 65)} {
+			fields := Fields{"driver": product, "model_ids": []string{"vendor/m"}, "model_efforts": map[string]string{"vendor/m": level}}
+			if fields.ValidProviderSettings(false) {
+				t.Fatalf("accepted invalid declaration %q", level)
+			}
+		}
+	}
+}
 
 func TestSupportedEffortsMatchOnlyDeclaredInstanceAndKey(t *testing.T) {
 	dir := managedHome(t)
@@ -65,8 +98,8 @@ func TestSupportedEffortsRejectUnlistedAndInvalidLevels(t *testing.T) {
 		native + `"supported_efforts":{"m":null}`,
 		`"protocol":"anthropic-messages","options":{"baseURL":"http://127.0.0.1"},"models":{"m":{}},"supported_efforts":{"m":["low"]}`,
 		`"driver":"codex","executable":"codex","model_ids":["m"],"supported_efforts":{"other":["low"]}`,
-		`"driver":"codex","executable":"codex","model_ids":["m"],"supported_efforts":{"m":["custom"]}`,
-		`"driver":"claude","executable":"claude","model_ids":["m"],"supported_efforts":{"m":["minimal"]}`,
+		`"driver":"codex","executable":"codex","model_ids":["m"],"supported_efforts":{"m":["--custom"]}`,
+		`"driver":"claude","executable":"claude","model_ids":["m"],"supported_efforts":{"m":[" minimal"]}`,
 	} {
 		dir := t.TempDir()
 		writeOfficialConfig(t, dir, `{"model":"work/m","provider":{"work":{`+declaration+`}}}`)

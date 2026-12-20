@@ -16,20 +16,22 @@ import (
 )
 
 type Launch struct {
-	Use            InstallationUse
-	Path           string
-	ArgsPrefix     []string
-	Dir            string
-	Env            []string
-	AuthDir        string
-	LocalAuth      bool
-	OfficialScope  string
-	ClaudeVersion  string
-	CodexVersion   string
-	CodexAuthStore string
-	CodexProvider  CodexProvider
-	CodexDiscovery bool
-	CodexRoute     bool
+	Use              InstallationUse
+	Path             string
+	ArgsPrefix       []string
+	Dir              string
+	Env              []string
+	AuthDir          string
+	LocalAuth        bool
+	OfficialScope    string
+	DiscoveryAccount *Account
+	EffortPermit     *EffortPermit
+	ClaudeVersion    string
+	CodexVersion     string
+	CodexAuthStore   string
+	CodexProvider    CodexProvider
+	CodexDiscovery   bool
+	CodexRoute       bool
 	// A child may narrow this launch without changing the instance.
 	CodexFullAccess bool
 

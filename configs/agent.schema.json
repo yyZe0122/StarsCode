@@ -163,7 +163,7 @@
       "minLength": 1,
       "not": {"pattern": "^\\s|\\s$|[\\u0000-\\u001f\\u007f-\\u009f\\\\{}]|^/|:/|(?:^|/)\\.\\.(?:/|$)"}
     },
-    "acpThoughtLevel": {
+    "effortToken": {
       "type": "string",
       "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$"
     },
@@ -213,7 +213,7 @@
         },
         "supported_efforts": {
           "$ref": "#/$defs/supportedEfforts",
-          "description": "Available levels by exact ID in model_ids. For local-command use only thought_level values the program reports for that model. Omit when unavailable.",
+          "description": "Levels by exact ID in model_ids. Keep up to 32 distinct levels reported for each Codex or Claude Code model. For local-command use only thought_level values reported for that model. A declaration alone cannot authorize a new level.",
           "maxProperties": 128
         },
         "model_efforts": {
@@ -266,22 +266,14 @@
             {"properties": {"supported_efforts": {"maxProperties": 0}}},
             {"required": ["model_ids"], "properties": {"model_ids": {"minItems": 1}}},
             {"required": ["acp_profile"], "properties": {"acp_profile": {"const": "local-command"}, "model_ids": false, "supported_efforts": {"propertyNames": {"const": "@default"}}}}
-          ],
-          "if": {"properties": {"driver": {"const": "claude"}}},
-          "then": {"properties": {"supported_efforts": {"additionalProperties": {"items": {"enum": ["low", "medium", "high", "xhigh", "max"]}}}}}
+          ]
         },
         "model_efforts": {
           "anyOf": [
             {"properties": {"model_efforts": {"maxProperties": 0}}},
             {"required": ["model_ids"], "properties": {"model_ids": {"minItems": 1}}},
             {"required": ["acp_profile"], "properties": {"acp_profile": {"const": "local-command"}, "model_ids": false, "model_efforts": {"propertyNames": {"const": "@default"}}}}
-          ],
-          "if": {"properties": {"driver": {"const": "claude"}}},
-          "then": {
-            "properties": {
-              "model_efforts": {"additionalProperties": {"enum": ["low", "medium", "high", "xhigh", "max"]}}
-            }
-          }
+          ]
         }
       },
       "if": {"required": ["acp_profile"], "properties": {"acp_profile": {"const": "local-command"}}},
@@ -291,8 +283,8 @@
           "auth_mode": {"const": "local"},
           "permission_mode": false,
           "model_ids": {"default": ["@default"]},
-          "supported_efforts": {"additionalProperties": {"items": {"$ref": "#/$defs/acpThoughtLevel"}}},
-          "model_efforts": {"additionalProperties": {"$ref": "#/$defs/acpThoughtLevel"}}
+          "supported_efforts": {"additionalProperties": {"items": {"$ref": "#/$defs/effortToken"}}},
+          "model_efforts": {"additionalProperties": {"$ref": "#/$defs/effortToken"}}
         },
         "if": {"required": ["model_efforts"], "properties": {"model_efforts": {"minProperties": 1}}},
         "then": {"required": ["supported_efforts"], "properties": {"supported_efforts": {"minProperties": 1}}}
@@ -302,8 +294,8 @@
           "permission_mode": {"default": "full"},
           "acp_args": false,
           "acp_mode": false,
-          "supported_efforts": {"additionalProperties": {"items": {"enum": ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"]}}},
-          "model_efforts": {"additionalProperties": {"enum": ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"]}}
+          "supported_efforts": {"additionalProperties": {"maxItems": 32, "items": {"$ref": "#/$defs/effortToken"}}},
+          "model_efforts": {"additionalProperties": {"$ref": "#/$defs/effortToken"}}
         },
         "dependentSchemas": {
           "supported_efforts": {"properties": {"driver": {"enum": ["codex", "claude"]}}},

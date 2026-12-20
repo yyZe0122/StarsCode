@@ -2,18 +2,35 @@ package agentenv
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/yyZe0122/starscode/v2/internal/providerconfig"
 )
+
+func TestOfficialEffortInstallationLimit(t *testing.T) {
+	var candidates []installation
+	for n := range 32 {
+		candidates = append(candidates, installation{path: fmt.Sprintf("program-%d", n), source: "path", state: "unsafe"})
+	}
+	candidates = append(candidates, candidates[0])
+	if items, err := catalogPrograms(t.Context(), "codex", candidates, nil); err != nil || len(items) != 32 {
+		t.Fatal("duplicate consumed an installation slot")
+	}
+	candidates = append(candidates, installation{path: "extra", source: "path", state: "unsafe"})
+	if items, err := catalogPrograms(t.Context(), "codex", candidates, nil); err != ErrInstallationLimit || items != nil {
+		t.Fatal("truncated programs published")
+	}
+}
 
 func TestInstallationCatalogKeepsEachVerificationFailure(t *testing.T) {
 	candidates := []installation{
@@ -187,6 +204,42 @@ func TestInspectionDistinguishesMissingUnsafeAndUnsupported(t *testing.T) {
 		LocalCLI{State: "unsupported", SHA256: "not_applicable", Reason: "unsupported_profile"})
 }
 
+func TestInspectionSetupAndSavedUseSameNativeEvidence(t *testing.T) {
+	f := newFixture(t)
+	useStartupPATH(t, f.install)
+	t.Setenv("CODEX_HOME", filepath.Join(f.base, "missing-login"))
+	program := filepath.Join(f.install, executableName("codex"))
+	starts := filepath.Join(f.base, "unexpected-start")
+	writeFixture(t, program+".decoy", starts)
+	raw, err := os.ReadFile(program)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prior := nativeSHA256["codex"]
+	t.Cleanup(func() { nativeSHA256["codex"] = prior })
+	nativeSHA256["codex"] = map[string][]string{runtime.GOOS + "/" + runtime.GOARCH: {fmt.Sprintf("%x", sha256.Sum256(raw))}}
+	s := f.snapshot(t, fmt.Sprintf(`"alpha":{"driver":"codex","auth_mode":"local","executable":%q}`, program))
+	a := instance(t, s, "codex", "alpha")
+	setup, policy, err := CheckOfficialSetup(t.Context(), "codex", f.config, nil)
+	if err != nil || policy != "profile_missing" || setup.Verification != "known_sha256" ||
+		setup.SHA256 != "match" || setup.Version != CodexVersion || setup.InstallationID != ProgramID("codex", program, CodexVersion) {
+		t.Fatalf("setup: %+v, %s, %v", setup, policy, err)
+	}
+	checkInspection(t, f, a, nil, ExecutableProbe{State: "ok"}, setup)
+	nativeSHA256["codex"] = prior
+	rejected, policy, err := CheckOfficialSetup(t.Context(), "codex", f.config, nil)
+	if err != nil || policy != "unchecked" || rejected.Verification != "" || rejected.SHA256 != "mismatch" ||
+		rejected.Version != "" || rejected.InstallationID != "" {
+		t.Fatalf("unverified setup: %+v, %s, %v", rejected, policy, err)
+	}
+	checkInspection(t, f, a, nil, ExecutableProbe{State: "ok"}, rejected)
+	if check, err := verifyNativeImage(t.Context(), "codex", filepath.Join(f.base, "absent")); err != errNativeUnknown ||
+		check.verification != "read_failed" || check.version != "" {
+		t.Fatalf("unreadable image: %+v, %v", check, err)
+	}
+	requireAbsent(t, starts)
+}
+
 func TestInspectionKimiNativeDigestOnly(t *testing.T) {
 	f, program := newKimiFixture(t)
 	a, _ := kimiInstances(t, f, program)
@@ -211,7 +264,7 @@ func TestInspectionKimiNativeDigestOnly(t *testing.T) {
 		digest func(string, string) string
 		want   LocalCLI
 	}{
-		{fixtureDigest, LocalCLI{Product: "kimi-code", State: "detected", Version: kimiCodeVersion, SHA256: "match"}},
+		{fixtureDigest, LocalCLI{Product: "kimi-code", State: "detected", Version: kimiCodeVersion, SHA256: "match", Verification: "known_sha256"}},
 		{func(_, _ string) string { return strings.Repeat("0", 64) }, LocalCLI{Product: "kimi-code", State: "unknown", SHA256: "mismatch", Reason: "sha256_mismatch"}},
 		{func(_, _ string) string { return "" }, LocalCLI{Product: "kimi-code", State: "unsupported", SHA256: "unsupported_platform", Reason: "unsupported_platform"}},
 	} {

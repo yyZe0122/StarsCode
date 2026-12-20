@@ -98,7 +98,7 @@
         "effort": {
           "type": "string",
           "pattern": "^\\S(?:[\\s\\S]*\\S)?$",
-          "description": "Omit to inherit this model's preference or backend default. Native effort requires an OpenAI-compatible protocol and a service-supported value."
+          "description": "Omit to inherit this model's preference or backend default. Native effort requires an OpenAI-compatible protocol and a service-supported value. New Codex and Claude Code levels require a current report for the exact instance and model at execution."
         }
       },
       "dependentSchemas": {
@@ -106,12 +106,8 @@
           "oneOf": [
             {"properties": {"driver": {"const": "native"}}},
             {"properties": {
-              "driver": {"const": "codex"},
-              "effort": {"enum": ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"]}
-            }},
-            {"properties": {
-              "driver": {"const": "claude"},
-              "effort": {"enum": ["low", "medium", "high", "xhigh", "max"]}
+              "driver": {"enum": ["codex", "claude"]},
+              "effort": {"pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$"}
             }}
           ]
         }

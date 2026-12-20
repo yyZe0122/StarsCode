@@ -22,11 +22,13 @@ type ExecutableProbe struct {
 // LocalCLI contains only public product identifiers, version evidence and
 // fixed codes. SHA256 carries the native verification status on the wire.
 type LocalCLI struct {
-	Product string
-	State   string
-	Version string
-	SHA256  string
-	Reason  string
+	Product        string
+	InstallationID string `json:"-"`
+	State          string
+	Version        string
+	SHA256         string
+	Verification   string
+	Reason         string
 }
 
 // VerifiedVersion reports the verified image or the protocol baseline.
@@ -162,12 +164,16 @@ func CheckLocalCLI(ctx context.Context, instance providerconfig.OfficialInstance
 		return local, nil
 	}
 	if reportDigest || runtime.GOOS == "windows" {
-		version, err := inspectNativeVersion(ctx, local.Product, program)
+		check, err := inspectNativeImage(ctx, local.Product, program)
+		local.Verification = check.verification
 		switch err {
 		case ErrInstallationBusy, ErrRuntimeDirectory:
 			return LocalCLI{}, err
 		case nil:
-			local.State, local.Version, local.SHA256 = "detected", InspectionVersion(version), "match"
+			local.State, local.Version, local.SHA256 = "detected", InspectionVersion(check.version), "match"
+			if instance.AuthMode() == "local" && providerconfig.OfficialEffortDriver(local.Product) {
+				local.InstallationID = ProgramID(local.Product, program, check.version)
+			}
 		case errNativeVersion:
 			return LocalCLI{}, launchError(instance, "executable", err)
 		case errNativeMismatch:

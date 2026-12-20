@@ -133,65 +133,89 @@ func officialProduct(instance providerconfig.OfficialInstance) string {
 	return instance.Driver()
 }
 
+// Keep the diagnostic tied to the exact image check. Equal version strings
+// can come from different release channels.
+type nativeCheck struct {
+	version, verification string
+}
+
+func knownRelease(version string) nativeCheck {
+	return nativeCheck{version, "known_sha256"}
+}
+
+func inspectNativeVersion(ctx context.Context, product, path string) (string, error) {
+	check, err := inspectNativeImage(ctx, product, path)
+	return check.version, err
+}
+
 // Installation scans take a short shared lock. Launches and installers already
 // hold their own lock across verification and subsequent process cleanup.
-func inspectNativeVersion(ctx context.Context, product, path string) (string, error) {
+func inspectNativeImage(ctx context.Context, product, path string) (nativeCheck, error) {
 	var use InstallationUse
 	if err := use.acquire(path); err != nil {
-		return "", err
+		return nativeCheck{}, err
 	}
 	defer use.Release()
-	return nativeVersion(ctx, product, path)
+	return verifyNativeImage(ctx, product, path)
+}
+
+func nativeVersion(ctx context.Context, product, path string) (string, error) {
+	check, err := verifyNativeImage(ctx, product, path)
+	return check.version, err
 }
 
 // Identify the final native image before trusting any self-reported version.
-func nativeVersion(ctx context.Context, product, path string) (string, error) {
+func verifyNativeImage(ctx context.Context, product, path string) (nativeCheck, error) {
 	platform := runtime.GOOS + "/" + runtime.GOARCH
 	want := nativeSHA256[product][platform]
 	if product == providerconfig.KimiCodeACPProfile {
 		want = []string{expectedKimiCodeSHA256(runtime.GOOS, runtime.GOARCH)}
 	}
 	if len(want) == 0 || want[0] == "" {
-		return "", errNativePlatform
+		return nativeCheck{}, errNativePlatform
 	}
 	file, err := openNativeImage(path)
 	if err != nil {
-		return "", errNativeUnknown
+		return nativeCheck{verification: "read_failed"}, errNativeUnknown
 	}
 	defer file.Close()
 	digest := sha256.New()
 	if _, err := io.Copy(digest, inspectionReader{ctx, file}); err != nil {
 		if ctx.Err() != nil {
-			return "", ctx.Err()
+			return nativeCheck{}, ctx.Err()
 		}
-		return "", errNativeUnknown
+		return nativeCheck{verification: "read_failed"}, errNativeUnknown
 	}
 	sum := hex.EncodeToString(digest.Sum(nil))
 	if product == providerconfig.AntigravityDriver && platform == "windows/amd64" {
 		for version, hash := range antigravityWindowsAMD64 {
 			if hash == sum {
-				return version, nil
+				return knownRelease(version), nil
 			}
 		}
 	}
 	if product == providerconfig.CodexDriver && platform == "windows/amd64" {
 		switch sum {
 		case codexWindowsSHA256:
-			return codexWindowsVersion, nil
+			return knownRelease(codexWindowsVersion), nil
 		case codex1771SHA256:
-			return codex1771Version, nil
+			return knownRelease(codex1771Version), nil
 		case codexStoreSHA256:
 			if registeredCodexCLI(path) {
-				return codex1771Version, nil
+				return knownRelease(codex1771Version), nil
 			}
-			return "", errNativeMismatch
+			return nativeCheck{}, errNativeMismatch
 		}
 	}
 	if slices.Contains(want, sum) {
-		return (LocalCLI{Product: product}).VerifiedVersion(ClaudeVersion), nil
+		return knownRelease((LocalCLI{Product: product}).VerifiedVersion(ClaudeVersion)), nil
 	}
 	if product == providerconfig.KimiCodeACPProfile {
-		return "", errNativeMismatch
+		return nativeCheck{}, errNativeMismatch
 	}
-	return signedNativeVersion(ctx, product, file)
+	version, err := signedNativeVersion(ctx, product, file)
+	if err != nil {
+		return nativeCheck{}, err
+	}
+	return nativeCheck{version, "windows_signature"}, nil
 }

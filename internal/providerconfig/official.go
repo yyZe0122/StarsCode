@@ -338,14 +338,22 @@ func validOfficialModelIDs(ids []string) bool {
 	return true
 }
 
-var acpThoughtLevel = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$`)
+const MaxOfficialEfforts = 32
+
+var effortToken = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$`)
+
+func OfficialEffortDriver(id string) bool { return id == CodexDriver || id == ClaudeDriver }
+
+// ValidEffortToken checks syntax only. New official levels require a live
+// report for the exact instance, installation and model at execution.
+func ValidEffortToken(level string) bool { return effortToken.MatchString(level) }
 
 // ValidACPThoughtLevel checks only the public option ID. A command must
 // also offer the selected value for this model at runtime.
-func ValidACPThoughtLevel(level string) bool { return acpThoughtLevel.MatchString(level) }
+func ValidACPThoughtLevel(level string) bool { return ValidEffortToken(level) }
 
 func (p Provider) supportsModelEfforts() bool {
-	return p.Driver == CodexDriver || p.Driver == ClaudeDriver ||
+	return OfficialEffortDriver(p.Driver) ||
 		p.Driver == ACPDriver && p.ACPProfile == LocalCommandACPProfile
 }
 
@@ -359,7 +367,7 @@ func (p Provider) validModelEfforts(patch bool) bool {
 		if !validOfficialModelID(id) || (p.ModelIDs != nil || !patch) && !slices.Contains(p.ModelIDs, id) {
 			return false
 		}
-		if !validOfficialEffort(p.Driver, effort) ||
+		if !ValidEffortToken(effort) ||
 			p.Driver == ACPDriver && (p.SupportedEfforts != nil || !patch) && !slices.Contains(p.SupportedEfforts[id], effort) {
 			return false
 		}
@@ -367,16 +375,14 @@ func (p Provider) validModelEfforts(patch bool) bool {
 	return true
 }
 
-func validOfficialEffort(driverID, effort string) bool {
-	if driverID == ACPDriver || driverID == "" {
-		// An unspecified driver in a sparse preference edit may be ACP.
-		return ValidACPThoughtLevel(effort)
-	}
+// OfflineOfficialEffort preserves the previously supported offline range.
+// Explicit ordinary turns still need a matching per-model declaration.
+func OfflineOfficialEffort(driverID, effort string) bool {
 	switch effort {
 	case "low", "medium", "high", "xhigh", "max":
-		return true
+		return OfficialEffortDriver(driverID)
 	case "none", "minimal", "ultra", "persistent":
-		return driverID != ClaudeDriver
+		return driverID == CodexDriver
 	}
 	return false
 }
@@ -397,7 +403,7 @@ func (p *Provider) setSupportedEfforts(fields Fields, checkKeys bool) bool {
 			return false
 		}
 		items, ok := value.([]any)
-		if !ok {
+		if !ok || OfficialEffortDriver(p.Driver) && len(items) > MaxOfficialEfforts {
 			return false
 		}
 		p.SupportedEfforts[key] = make([]string, 0, len(items))
@@ -405,7 +411,7 @@ func (p *Provider) setSupportedEfforts(fields Fields, checkKeys bool) bool {
 		for _, item := range items {
 			level, _ := item.(string)
 			if !driver.SelectionValue(level) || strings.ContainsAny(level, "\\{}") || strings.Contains(level, ":/") ||
-				strings.ContainsFunc(level, unicode.IsControl) || seen[level] || p.Driver != "" && !validOfficialEffort(p.Driver, level) {
+				strings.ContainsFunc(level, unicode.IsControl) || seen[level] || p.Driver != "" && !ValidEffortToken(level) {
 				return false
 			}
 			seen[level] = true

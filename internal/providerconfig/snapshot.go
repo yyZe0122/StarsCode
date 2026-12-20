@@ -16,6 +16,7 @@ import (
 
 // Snapshot is immutable for the Engine lifetime, including resolved secret values.
 type Snapshot struct {
+	SavedRevision   string `json:"-"`
 	path            string
 	file            File
 	catalog         modelcatalog.Catalog
@@ -105,7 +106,7 @@ func (source Inputs) buildSnapshot(path string, file File, env map[string]string
 		return nil, atField(ErrInvalid, "roles")
 	}
 	// Redaction covers saved bindings even when an instance cannot run.
-	snapshot.credentials = values.collectCredentials(file, false)
+	snapshot.credentials = values.collectCredentials(file, false, true)
 	for name, provider := range file.Provider {
 		if provider.Driver != "" || !provider.IsEnabled() {
 			continue
