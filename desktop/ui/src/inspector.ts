@@ -1,4 +1,5 @@
 import { locale, t } from "./i18n";
+import { createInspectorDock } from "./inspector-dock";
 import { projectName } from "./navigation";
 import { resizeConversation } from "./output";
 import type { ThreadSession } from "./session";
@@ -6,11 +7,13 @@ import { iconButton } from "./star-icons";
 import type { RootHistoryRecord } from "./types";
 import { showState } from "./tree";
 import { element } from "./turn";
+import { liveFacts, pastFacts, ruleReader } from "./turn-review";
+import { usageReader } from "./turn-usage";
 import { createWorkspaceDiff } from "./workspace-diff";
 
 type PendingState = "empty" | "folded" | "open";
 
-export function createInspector(session: ThreadSession, leaveHistory: () => void) {
+export function createInspector(session: ThreadSession, leaveHistory: () => void, insertQuote: (text: string) => string) {
   const drawer = document.getElementById("drawer")!;
   const back = iconButton(document.querySelector("#drawer-back")!, "back", t("返回概览", "Back to overview"));
   const overview = document.getElementById("status-card")!;
@@ -19,7 +22,7 @@ export function createInspector(session: ThreadSession, leaveHistory: () => void
   const dismiss = document.getElementById("close-inspector")!;
   const wide = matchMedia("(min-width: 68rem)");
   const panel = document.getElementById("diff-panel")!;
-  const diff = createWorkspaceDiff(session);
+  const diff = createWorkspaceDiff(session, insertQuote);
   const past = element("section", "", "turn-inspector");
   past.tabIndex = -1;
   past.id = "turn-inspector";
@@ -63,6 +66,30 @@ export function createInspector(session: ThreadSession, leaveHistory: () => void
   let treeTop = 0;
   let sameSession: (() => boolean) | undefined;
   let active: { view: HTMLElement; origin: HTMLElement; release: () => void; generation: number } | undefined;
+  const binding = document.querySelector<HTMLDetailsElement>("#binding")!;
+  const facts = element("div");
+  const rules = element("div");
+  binding.append(facts, rules);
+  let turn = "";
+  function syncTurn() {
+    const root = session.root;
+    const visible = () => active?.view === card && card.open && binding.open
+      && !inspector.classList.contains("reading-history") && session.root?.run_id === root?.run_id;
+    if (!root || !visible()) {
+      turn = "";
+      rules.replaceChildren();
+      facts.replaceChildren();
+      return;
+    }
+    facts.replaceChildren(liveFacts(session));
+    if (turn !== root.run_id) {
+      turn = root.run_id;
+      rules.replaceChildren(usageReader(session, turn, root.start_seq, visible),
+        ruleReader(session, turn, root.start_seq, visible));
+    }
+  }
+  binding.ontoggle = syncTurn;
+  new MutationObserver(syncTurn).observe(inspector, { attributeFilter: ["class"] });
 
   // Task history owns the current title and the tree's return position.
   new MutationObserver(() => {
@@ -81,15 +108,30 @@ export function createInspector(session: ThreadSession, leaveHistory: () => void
 
   const available = () => !!session.workspace && (main.dataset.panel === "agent"
     || main.dataset.panel === "workflow" && main.dataset.view === "console");
+  const wideAgent = () => wide.matches && main.dataset.panel === "agent";
+  const { dock, setDock: applyDock, sync } = createInspectorDock(session, drawer, dismiss, wideAgent, open => {
+    if (!available()) return;
+    if (!open) hide(drawer.contains(document.activeElement), false);
+    else if (drawer.hidden) hide(document.activeElement === summary, true);
+  });
+  function setDock(next: ReturnType<typeof dock>) {
+    if (wide.matches) applyDock(next);
+  }
+  const defaultOpen = () => wideAgent() && dock().open;
   drawer.classList.toggle("docked", wide.matches);
   wide.onchange = () => {
-    const focused = drawer.contains(document.activeElement);
+    const focus = document.activeElement;
+    const focused = drawer.contains(focus);
+    sync();
     changeView(() => {
       drawer.classList.toggle("docked", wide.matches);
-      if (!active) displayOverview(wide.matches);
+      if (!active) displayOverview(defaultOpen());
     });
-    if (focused && drawer.hidden) summary.focus({ preventScroll: true });
-    else if (wide.matches && document.activeElement === dismiss) back.focus({ preventScroll: true });
+    if (pending.hidden && pending.contains(focus)) trigger.focus({ preventScroll: true });
+    else if (focus === trigger) (pending.hidden ? trigger : pending).focus({ preventScroll: true });
+    else if (focused && drawer.hidden) restoreFocus();
+    else if (focused && focus?.closest("[hidden]")) dismiss.focus({ preventScroll: true });
+    else if (wide.matches && !drawer.hidden && focus === summary) (active ? back : overview).focus({ preventScroll: true });
   };
 
   function expanded(view: HTMLElement, open: boolean, origin?: HTMLElement) {
@@ -138,25 +180,33 @@ export function createInspector(session: ThreadSession, leaveHistory: () => void
     if (!drawer.hidden) overview.scrollTop = overviewTop;
   }
 
-  function hide(restore = drawer.contains(document.activeElement), open = wide.matches) {
+  function restoreFocus(origin?: HTMLElement) {
+    const focusOrigin = !wide.matches && !drawer.hidden && !overview.contains(origin ?? null) ? overview : origin;
+    const target = [focusOrigin, overview, returnTo, summary, document.getElementById("retry")!, document.getElementById("connection")!, document.getElementById("open-agent")!]
+      .find(item => item && !item.closest("[hidden]") && item.getClientRects().length && !item.matches(":disabled"));
+    target?.focus({ preventScroll: true });
+  }
+
+  function hide(restore = drawer.contains(document.activeElement), open = defaultOpen()) {
     const origin = active?.origin;
     changeView(() => {
       release();
       displayOverview(open);
     });
-    if (restore) {
-      const focusOrigin = !wide.matches && !drawer.hidden && !overview.contains(origin ?? null) ? overview : origin;
-      const target = [focusOrigin, overview, returnTo, summary, document.getElementById("retry")!, document.getElementById("connection")!, document.getElementById("open-agent")!]
-        .find(item => item && item.getClientRects().length && !item.matches(":disabled"));
-      target?.focus({ preventScroll: true });
-    }
+    if (restore) restoreFocus(origin);
     if (drawer.hidden || wide.matches) returnTo = undefined;
   }
 
   function showOverview() {
     if (!available()) return;
-    hide(false, true);
+    if (wideAgent() && !dock().open) setDock({ ...dock(), open: true });
+    if (overview.hidden) hide(false, true);
     overview.focus({ preventScroll: true });
+  }
+
+  function collapse() {
+    if (wideAgent() && dock().open) setDock({ ...dock(), open: false });
+    else hide(true, false);
   }
 
   function show(view: HTMLElement, origin: HTMLElement, title: string, cleanup: () => void) {
@@ -175,8 +225,8 @@ export function createInspector(session: ThreadSession, leaveHistory: () => void
     });
   }
   back.onclick = () => hide(true, true);
-  summary.onclick = () => !overview.hidden ? hide(true) : showOverview();
-  dismiss.onclick = () => hide(true);
+  summary.onclick = () => !overview.hidden ? collapse() : showOverview();
+  dismiss.onclick = collapse;
   trigger.addEventListener("click", event => {
     if (drawer.hidden || wide.matches) return;
     // The floating drawer only obscures the pending panel. If it was
@@ -197,13 +247,16 @@ export function createInspector(session: ThreadSession, leaveHistory: () => void
       fold.removeAttribute("open");
       fold.querySelector("summary")!.focus({ preventScroll: true });
     } else if (active?.view === card && inspector.classList.contains("reading-history")) leaveHistory();
-    else if (active) hide(true, wide.matches || !pending.contains(active.origin));
-    else if (!wide.matches) hide(true);
+    else if (active) hide(true, wide.matches ? defaultOpen() || overview.contains(active.origin) : !pending.contains(active.origin));
+    else collapse();
   };
 
   function update() {
+    sync();
     const { connection, generation, selectedTree, workspace } = session;
-    if (!sameSession?.()) {
+    const changedSession = !sameSession?.();
+    if (changedSession) {
+      turn = "";
       sameSession = () => connection === session.connection && generation === session.generation
         && selectedTree === session.selectedTree && workspace === session.workspace;
       selected = "";
@@ -224,12 +277,13 @@ export function createInspector(session: ThreadSession, leaveHistory: () => void
       return;
     }
     if (!active) {
-      if (wide.matches && drawer.hidden && main.dataset.panel === "agent") hide(false);
-      if (changedPanel && main.dataset.panel === "workflow" && !drawer.hidden && wide.matches) hide(false, false);
+      if (drawer.hidden && defaultOpen()) hide(false);
+      else if (!drawer.hidden && (changedPanel || changedSession && wide.matches) && !defaultOpen()) hide();
       return;
     }
-    if (active.generation !== session.generation || active.view === panel && !diff.current()
+    if (active.generation !== session.generation || changedSession && active.view === past || active.view === panel && !diff.current()
       || active.view === card && !session.root) hide();
+    else if (active.view === card) syncTurn();
   }
 
   function openChanges(trigger: HTMLElement, repository = session.workspace, baseline = false) {
@@ -255,9 +309,11 @@ export function createInspector(session: ThreadSession, leaveHistory: () => void
   function showTree(origin: HTMLElement) {
     show(card, origin, t("任务树", "Task tree"), () => {
       card.open = false;
+      syncTurn();
       leaveHistory();
     });
     card.open = true;
+    syncTurn();
     const task = selected && Array.from(tree.querySelectorAll<HTMLButtonElement>(".task-history-open"))
       .find(button => button.dataset.taskId === selected)?.closest(".task");
     if (selected && !task) {
@@ -270,13 +326,13 @@ export function createInspector(session: ThreadSession, leaveHistory: () => void
   }
   function showTurn(origin: HTMLElement) {
     showTree(origin);
-    const binding = document.querySelector<HTMLDetailsElement>("#binding")!;
     binding.open = true;
+    syncTurn();
     inspector.scrollTop = 0;
     binding.querySelector("summary")!.focus({ preventScroll: true });
   }
 
-  function showPast(origin: HTMLElement, run: string, rows: RootHistoryRecord[], read?: () => void) {
+  function showPast(origin: HTMLElement, run: string, rows: RootHistoryRecord[], read?: () => void, head?: string) {
     const title = t("历史轮次 · 只读", "Past turn · Read only");
     show(past, origin, title, () => past.replaceChildren());
     const fields = element("dl", "", "fields");
@@ -299,7 +355,11 @@ export function createInspector(session: ThreadSession, leaveHistory: () => void
         entry(t("结果", "Result"), result.textContent!);
       }
     }
-    past.append(fields, element("p", t("仅显示已加载的记录。任务树与操作仍属于当前轮。",
+    const loaded = pastFacts(fields, rows);
+    const start = rows.find(row => row.type === "run.started")?.seq;
+    const visible = () => active?.view === past;
+    past.append(fields, usageReader(session, run, start, visible, { head, loaded }),
+      ruleReader(session, run, start, visible), element("p", t("仅显示已加载的记录。任务树与操作仍属于当前轮。",
       "Only loaded records are shown. Tasks and actions apply to the current turn.")));
     if (read) {
       const action = element("button", t("阅读此轮", "Read this turn"));
@@ -325,5 +385,5 @@ export function createInspector(session: ThreadSession, leaveHistory: () => void
     const target = event.target;
     if (target instanceof HTMLElement && target.matches("code[tabindex]")) window.getSelection()?.selectAllChildren(target);
   });
-  return { update, available, setPending, reviewButton, show, hide, showOverview, openChanges, showTree, showFailure, showTurn, showPast };
+  return { update, available, dock, setDock, setPending, reviewButton, show, hide, showOverview, openChanges, showTree, showFailure, showTurn, showPast };
 }

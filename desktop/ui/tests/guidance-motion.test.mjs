@@ -630,7 +630,8 @@ test("root and task inputs retain one delivery marker and never synthesize inacc
 });
 
 async function rootOutput(env, inspector = {}) {
-  const { RootOutput } = await source("output");
+  const { RootOutput, resizeConversation } = await source("output");
+  env.resizeConversation = resizeConversation;
   return new RootOutput(env.session, { update() {} }, { pinHistory(run) { env.pinned = run; }, canHandoff: () => false }, inspector);
 }
 
@@ -1008,6 +1009,130 @@ test("a question resizes the transcript before paint without losing the live tai
   env.paint();
   env.resizeOutput();
   assert.equal(viewport.scrollTop, 170);
+});
+
+test("width changes keep the first visible Markdown line across window, dock and scroll events", async ctx => {
+  const env = setup(ctx);
+  const { get, session } = env;
+  const viewport = get("output-scroll"), body = get("transcript");
+  const output = await rootOutput(env);
+  const text = Array.from({ length: 90 }, (_, i) => String(i + 1).padStart(3, "0") + "字".repeat(48)).join("\n");
+  Object.assign(session.root, { state: "completed", start_seq: "4" });
+  env.read = params => params.before_start_seq ? turnPage(params, [completeTurn({ run_id: "a".repeat(32), end_seq: "3" })])
+    : turnPage(params, [completeTurn({ start_seq: "4", body_count: 1, reply: [turnItem("delta", text, "5")] })], true);
+  output.render();
+  await settle();
+  const [question, message, end] = body.children;
+  const lines = message.querySelectorAll(".md-line");
+  assert.equal(lines.length, 90);
+  let scroll = 0, reads = 0;
+  Object.defineProperty(viewport, "scrollTop", {
+    get: () => scroll,
+    set: y => { scroll = Math.round(Math.max(0, Math.min(y, viewport.scrollHeight - viewport.clientHeight))); },
+  });
+  function layout(width, step, top = 60, prefix = 79) {
+    viewport.rect = { width, top, bottom: top + viewport.clientHeight };
+    body.rect = { width };
+    viewport.scrollHeight = prefix + step * lines.length + 40;
+    viewport.scrollTop = scroll; // The browser can clamp the old offset before notifying observers.
+    const box = (y, height) => () => {
+      reads++;
+      return { top: top + y - scroll, bottom: top + y - scroll + height, height };
+    };
+    question.getBoundingClientRect = box(0, prefix);
+    message.getBoundingClientRect = box(prefix, step * lines.length);
+    end.getBoundingClientRect = box(prefix + step * lines.length, 40);
+    lines.forEach((line, i) => { line.getBoundingClientRect = box(prefix + step * i, step); });
+  }
+  layout(920, 45);
+  env.resizeOutput();
+  assert.equal(scroll, viewport.scrollHeight - viewport.clientHeight);
+  const focus = message.querySelector("button");
+  focus.focus();
+  const selected = lines[34].firstChild.firstChild;
+  window.getSelection = () => ({ anchorNode: selected, setBaseAndExtent: assert.fail });
+  reads = 0;
+  viewport.scrollTop = 1609;
+  viewport.onscroll();
+  assert.ok(reads < 20, "manual scrolling should not scan the whole message");
+  layout(799, 73, 60, 78);
+  env.resizeOutput();
+  assert.equal(scroll, 1609 + 951);
+  const offset = i => lines[i].getBoundingClientRect().top - viewport.rect.top;
+  assert.equal(offset(34), 0);
+  layout(920, 45);
+  env.resizeOutput();
+  assert.equal(scroll, 1609);
+  // A drag can produce a series of subpixel shifts but integral scroll positions.
+  for (let i = 1; i <= 10; i++) {
+    layout(920 - i, 45 + i / 100);
+    env.resizeOutput();
+    viewport.onscroll();
+    assert.ok(Math.abs(offset(34)) <= 0.5);
+  }
+  // The media query can already have reflowed the page when the drawer reacts.
+  layout(620, 88, 92);
+  env.resizeConversation(() => layout(730, 80, 110));
+  env.resizeOutput();
+  assert.equal(offset(34), 0);
+  viewport.scrollTop = 79 + 60 * 80 + 7;
+  viewport.onscroll();
+  layout(920, 45);
+  viewport.onscroll();
+  env.resizeOutput();
+  assert.equal(offset(60), -7);
+  assert.equal(document.activeElement, focus);
+  assert.ok(body.contains(selected));
+  viewport.scrollTop = 80;
+  viewport.onscroll();
+  env.resizeConversation(() => layout(710, 75, 60, 40));
+  viewport.onscroll();
+  assert.equal(scroll, 41);
+  assert.equal(env.calls.length, 1, "position compensation must not page history");
+  viewport.scrollTop = 0;
+  viewport.onscroll();
+  await settle();
+  assert.equal(env.calls.at(-1).params.before_start_seq, "4");
+  assert.equal(body.querySelectorAll(".output-end").length, 2);
+});
+
+test("manual scroll wins over a pending resize, while return and a fresh tree retire the old line", async ctx => {
+  const { env, output, body, viewport, delta } = await transcript(ctx);
+  delta(10, "Live");
+  env.paint();
+  const line = body.querySelector(".md-line");
+  body.firstElementChild.rect = { top: -400, bottom: -300 };
+  viewport.scrollHeight = 1000;
+  body.rect = { width: 920 };
+  env.resizeOutput();
+  assert.equal(viewport.scrollTop, 1000);
+  body.rect.width = 799;
+  viewport.scrollTop = 240;
+  viewport.onscroll();
+  delta(11, " text");
+  env.paint();
+  env.resizeOutput();
+  assert.equal(viewport.scrollTop, 240);
+  assert.equal(line.textContent, "Live text");
+  body.rect.width = 650;
+  line.rect = { top: 120, bottom: 200 };
+  env.resizeOutput();
+  assert.equal(viewport.scrollTop, 360);
+  env.get("output-latest").click();
+  body.rect.width = 590;
+  viewport.scrollHeight = 1400;
+  env.resizeOutput();
+  assert.equal(viewport.scrollTop, 1400);
+  viewport.scrollTop = 330;
+  line.rect = { top: 0, bottom: 80 };
+  viewport.onscroll();
+  env.session.generation++;
+  env.session.root = null;
+  output.render();
+  line.getBoundingClientRect = assert.fail;
+  body.rect.width = 920;
+  env.resizeOutput();
+  assert.equal(body.textContent, "");
 });
 
 test("live deltas coalesce by paint without entrance animation or replacing earlier text", async ctx => {
@@ -1551,6 +1676,9 @@ test("late process rows interleave with the body and live suffix once at the fix
   await settle();
   const fold = () => body.querySelector(".turn-process");
   assert.equal(fold().open, false);
+  assert.equal(fold().querySelector(".process-title").textContent, "Tools 2");
+  assert.equal(fold().querySelector("summary").title, "Execution · Tools 2\nCalls 2 · Progress 1 · Results 1");
+  assert.equal(fold().querySelector(".activity-breakdown").textContent, "Calls 2 · Progress 1 · Results 1");
   assert.equal(env.calls.length, 1);
   output.render({ type: "driver.event", seq: "9", payload: { run_id, event: { type: "tool_start", tool: "web_search" } } }, true);
   driver("tool_end", { tool: "web_search", text: "completed" });
@@ -1586,6 +1714,51 @@ test("late process rows interleave with the body and live suffix once at the fix
     assert.equal(row.querySelector(".tool-count").textContent, "Tools 2");
     assert.equal(env.calls.length, 3);
   }
+});
+
+test("progress-only history and active subtasks never become calls or estimated progress", async ctx => {
+  const { env, output, session, row, body, label } = await activity(ctx, "zh");
+  session.root.tree_state = ["completed", "waiting"].map((state, i) => ({ task_id: String(i), parent_task_id: tree_id, state }));
+  const turn = wholeTurn();
+  turn.process.item_count = turn.process.tool_progress = 3;
+  env.read = params => turnPage(params, [turn]);
+  output.render();
+  await settle();
+  const fold = body.querySelector(".turn-process");
+  assert.equal(fold.querySelector(".process-title").textContent, "进度 3");
+  assert.equal(fold.querySelector("summary").title, "执行过程 · 进度 3 条\n调用 0 · 进度 3 · 结果 0");
+  assert.equal(row.querySelector(".tool-count").hidden, true);
+  assert.equal(label.textContent, "执行中 · 子任务 · 活动 1/2");
+  assert.equal(label.querySelector("svg").getAttribute("aria-hidden"), "true");
+  assert.match(row.querySelector("summary").title, /子任务 · 活动 1\/2\n调用 0 · 进度 3 · 结果 0/);
+  assert.equal(env.calls.length, 1);
+});
+
+test("the tree shortcut distinguishes totals, active children and failed starts and clears its hint on exit", async ctx => {
+  const { get } = setup(ctx);
+  const { renderTree } = await source("tree");
+  const base = { tree_id, run_id, tree_state: [
+    { task_id: tree_id, state: "running" },
+    { task_id: "a", parent_task_id: tree_id, state: "completed" },
+    { task_id: "b", parent_task_id: tree_id, state: "running" },
+  ] };
+  renderTree(base, null);
+  const summary = get("subtask-summary");
+  assert.equal(summary.title, "Open task tree · 2 subtasks this turn · 1 active");
+  assert.equal(summary.getAttribute("aria-label"), summary.title);
+  const child = get("tasks").querySelectorAll(".task")[1];
+  assert.equal(child.querySelector(".state").querySelector(".visual-label").textContent, "Completed");
+  assert.match(child.querySelector("summary").title, /Completed/);
+  const failure = { ...base, failedBeforeStart: new Set(["a"]), tree_state: base.tree_state.map(task =>
+    task.task_id === "a" ? { ...task, state: "failed" } : task) };
+  renderTree(failure, base);
+  assert.equal(child.querySelector(".state").querySelector(".visual-label"), null);
+  assert.equal(child.querySelector(".state").textContent, "Failed before start");
+  assert.equal(summary.title, "Go to first failed subtask · 2 subtasks this turn · 1 active · 1 failed before start");
+  renderTree(null, failure);
+  assert.equal(summary.hidden, true);
+  assert.equal(summary.title, "");
+  assert.equal(get("task-failed").textContent, "");
 });
 
 test("retired process reads cannot publish into a new visit to the same session", async ctx => {

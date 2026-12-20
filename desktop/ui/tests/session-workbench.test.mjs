@@ -949,6 +949,308 @@ function quotaResponses(handlers) {
   return allowed;
 }
 
+async function overviewFixture(ctx, { saved, temporary = false, broken = false, language = "zh", capabilities = ["core"] } = {}) {
+  const env = await setup(ctx, capabilities, language);
+  const { body, get, session, ui } = env;
+  const media = { matches: true }, style = new Map(), writes = [], reads = [];
+  const drawer = get("drawer"), overview = get("status-card"), summary = get("workspace-status");
+  const close = get("close-inspector"), back = get("drawer-back");
+  const toolbar = new Element("header");
+  toolbar.append(back, get("drawer-title"), close);
+  drawer.append(toolbar, overview, get("diff-panel"), get("task-card"));
+  drawer.hidden = overview.hidden = get("task-card").hidden = get("diff-panel").hidden = true;
+  get("task-card").append(new Element("summary"), get("inspector"));
+  get("inspector").append(new Element("h2"), get("tasks"));
+  get("diff-view").append(new Element("p"));
+  get("diff-panel").append(get("diff-view"));
+  get("turn-tools").append(get("pending"), get("subtask-summary"));
+  get("pending").append(get("inspect-pending"));
+  const width = () => parseInt(style.get("--task-width") ?? "304");
+  drawer.getBoundingClientRect = () => ({ width: width() });
+  body.style = { setProperty: (name, value) => style.set(name, value), removeProperty: name => style.delete(name) };
+  globalThis.matchMedia = () => media;
+  let resize;
+  window.addEventListener = (event, callback) => { if (event === "resize") resize = callback; };
+  globalThis.localStorage = {
+    getItem(key) { reads.push(key); return saved ?? null; },
+    setItem(key, data) {
+      writes.push({ key, data });
+      if (!broken) saved = data;
+    },
+  };
+  ctx.after(() => { delete globalThis.localStorage; });
+  if (temporary) session.connection.negotiated.mode = "ephemeral";
+  const inspector = ui.createInspector(session, () => {});
+  inspector.update();
+  const handle = drawer.querySelector(".drawer-resize");
+  const reset = drawer.querySelector(".drawer-reset");
+  function screen(pixels) {
+    globalThis.innerWidth = pixels;
+    const wide = pixels >= 1088;
+    if (media.matches !== wide) {
+      media.matches = wide;
+      media.onchange();
+    }
+    resize();
+  }
+  return { ...env, inspector, drawer, overview, summary, close, back, handle, reset, screen, width, writes, reads };
+}
+
+test("overview docking keeps explicit collapse across renders, sessions, floating panels and Stars", async ctx => {
+  const { inspector, drawer, overview, summary, back, close, session, get, screen, writes } = await overviewFixture(ctx);
+  assert.deepEqual(inspector.dock(), { open: true, width: null });
+  assert.ok(!drawer.hidden && !overview.hidden);
+  overview.scrollTop = 123;
+  close.focus();
+  close.click();
+  assert.equal(document.activeElement, summary);
+  assert.equal(summary.getAttribute("aria-expanded"), "false");
+  assert.deepEqual(JSON.parse(writes[0].data), { open: false, width: null });
+  inspector.update();
+  await session.openTree(tree_id);
+  inspector.update();
+  assert.ok(drawer.hidden);
+  screen(800);
+  inspector.setPending("open");
+  summary.click();
+  assert.equal(overview.scrollTop, 123);
+  assert.equal(document.activeElement, overview);
+  assert.ok(!drawer.classList.contains("docked") && !drawer.hidden && get("pending-view").hidden);
+  assert.ok(drawer.contains(get("pending")));
+  const tree = new Element("button");
+  overview.append(tree);
+  inspector.showTree(tree);
+  back.click();
+  assert.equal(document.activeElement, tree);
+  close.click();
+  assert.ok(drawer.hidden && !get("pending-view").hidden);
+  assert.ok(get("turn-tools").contains(get("pending")));
+  summary.click();
+  screen(1280);
+  assert.ok(drawer.hidden && drawer.classList.contains("docked"));
+  assert.equal(document.activeElement, summary);
+  assert.equal(writes.length, 1);
+  summary.click();
+  assert.equal(document.activeElement, overview);
+  assert.equal(summary.getAttribute("aria-expanded"), "true");
+  assert.deepEqual(inspector.dock(), { open: true, width: null });
+  const main = document.querySelector("main");
+  main.dataset.panel = "workflow";
+  main.dataset.view = "console";
+  inspector.update();
+  assert.ok(drawer.hidden);
+  inspector.showOverview();
+  close.click();
+  main.dataset.view = "chains";
+  screen(800);
+  screen(1280);
+  inspector.update();
+  assert.ok(drawer.hidden);
+  main.dataset.panel = "agent";
+  inspector.update();
+  assert.ok(!drawer.hidden && !overview.hidden);
+  assert.equal(writes.length, 2);
+});
+
+test("overview resizing previews a drag, commits once, cancels cleanly and retains the preferred width across breakpoints", async ctx => {
+  const { inspector, drawer, handle, reset, screen, width, writes, get } = await overviewFixture(ctx,
+    { saved: '{"open":true,"width":416}', language: "en" });
+  assert.equal(handle.getAttribute("role"), "separator");
+  assert.equal(handle.getAttribute("aria-orientation"), "vertical");
+  assert.equal(handle.getAttribute("aria-controls"), "drawer");
+  assert.match(handle.title, /Left and Right/);
+  assert.equal(width(), 416);
+  handle.setPointerCapture = id => assert.equal(id, 7);
+  const down = () => handle.onpointerdown({ button: 0, isPrimary: true, pointerId: 7, clientX: 864, preventDefault() {} });
+  down();
+  handle.onpointermove({ pointerId: 8, clientX: 777 });
+  assert.equal(width(), 416);
+  handle.onpointermove({ pointerId: 7, clientX: 800 });
+  assert.equal(width(), 480);
+  assert.equal(writes.length, 0);
+  handle.onpointercancel();
+  assert.equal(width(), 416);
+  down();
+  handle.onpointerup({ pointerId: 7, clientX: 800 });
+  assert.equal(writes.length, 1);
+  assert.equal(writes[0].key, "starscode.inspector.dock");
+  assert.deepEqual(JSON.parse(writes[0].data), { open: true, width: 480 });
+  screen(1100);
+  assert.equal(width(), 440);
+  assert.equal(handle.getAttribute("aria-valuenow"), "440");
+  assert.equal(inspector.dock().width, 480);
+  screen(800);
+  inspector.showOverview();
+  assert.ok(handle.hidden && reset.hidden);
+  inspector.setDock({ open: false, width: 300 });
+  screen(1280);
+  assert.equal(width(), 480);
+  assert.ok(!drawer.hidden && !handle.hidden && !reset.hidden);
+  assert.equal(writes.length, 1);
+  const key = (key, more = {}) => handle.onkeydown({ key, preventDefault() {}, ...more });
+  key("ArrowLeft", { isComposing: true });
+  key("ArrowRight", { ctrlKey: true });
+  assert.equal(writes.length, 1);
+  key("ArrowLeft");
+  assert.equal(width(), 496);
+  key("ArrowRight");
+  assert.equal(width(), 480);
+  key("End");
+  assert.equal(width(), 512);
+  key("Home");
+  assert.equal(width(), 288);
+  key("Enter");
+  assert.ok(reset.hidden && inspector.dock().width === null);
+  const draft = get("draft");
+  draft.focus();
+  inspector.setDock({ open: false, width: 520 });
+  assert.ok(drawer.hidden);
+  inspector.setDock({ open: true, width: 520 });
+  assert.equal(document.activeElement, draft);
+  assert.equal(width(), 512);
+  key("ArrowLeft");
+  assert.equal(inspector.dock().width, 520);
+  screen(1600);
+  assert.equal(width(), 520);
+  reset.click();
+  assert.equal(document.activeElement, handle);
+  assert.deepEqual(inspector.dock(), { open: true, width: null });
+});
+
+test("overview temporary sessions use no saved layout even after disconnect", async ctx => {
+  const { inspector, drawer, session, close, reads, writes } = await overviewFixture(ctx,
+    { saved: '{"open":false,"width":350}', temporary: true });
+  assert.ok(!drawer.hidden);
+  inspector.setDock({ open: true, width: 450 });
+  session.connection = { status: "disconnected", error: null };
+  inspector.update();
+  close.click();
+  assert.deepEqual(inspector.dock(), { open: false, width: 450 });
+  assert.equal(reads.length, 0);
+  assert.equal(writes.length, 0);
+});
+
+test("overview rejects damaged preferences, keeps unsaved changes in the window and announces storage errors", async ctx => {
+  const { body, inspector, drawer } = await overviewFixture(ctx, { saved: '{"open":false,"width":-20}', broken: true });
+  assert.deepEqual(inspector.dock(), { open: true, width: null });
+  assert.match(body.querySelector(".dock-notice").textContent, /无法读取/);
+  inspector.setDock({ open: false, width: 422 });
+  inspector.update();
+  assert.deepEqual(inspector.dock(), { open: false, width: 422 });
+  assert.ok(drawer.hidden);
+  assert.match(body.querySelector(".dock-notice").textContent, /未能保存/);
+});
+
+test("overview details preserve task history position and do not reopen a collapsed panel on session change", async ctx => {
+  const { inspector, drawer, get, screen, session, writes } = await overviewFixture(ctx,
+    { saved: '{"open":false,"width":370}' });
+  await session.openTree(tree_id);
+  inspector.update();
+  assert.ok(drawer.hidden);
+  const origin = get("command-trigger");
+  inspector.showTree(origin);
+  get("inspector").scrollTop = 157;
+  inspector.setPending("open");
+  get("pending-view").focus();
+  screen(800);
+  assert.equal(document.activeElement, get("inspect-pending"));
+  screen(1280);
+  assert.equal(document.activeElement, get("pending-view"));
+  assert.ok(!get("task-card").hidden && !drawer.hidden);
+  assert.equal(get("inspector").scrollTop, 157);
+  get("drawer-back").focus();
+  drawer.onkeydown({ key: "Escape", target: get("drawer-back"), preventDefault() {} });
+  assert.ok(drawer.hidden);
+  assert.equal(document.activeElement, origin);
+  inspector.showTree(origin);
+  assert.equal(get("inspector").scrollTop, 157);
+  get("drawer-back").click();
+  assert.ok(!get("status-card").hidden);
+  session.newThread();
+  inspector.update();
+  assert.ok(drawer.hidden);
+  assert.deepEqual(inspector.dock(), { open: false, width: 370 });
+  assert.equal(writes.length, 0);
+});
+
+test("overview moves unavailable information into details and keeps the tree, pending and real failures actionable", async ctx => {
+  const { ui, session, get, body, handlers, requests } = await setup(ctx);
+  globalThis.localStorage = { getItem: () => null };
+  ctx.after(() => { delete globalThis.localStorage; });
+  handlers.list_external_editors = () => [];
+  await session.openTree(tree_id);
+  const visits = [];
+  const status = ui.createWorkspaceStatus(session, { showTree: () => visits.push("tree"), showFailure: () => visits.push("failure") }, () => visits.push("quota"));
+  status.update();
+  await settle();
+  const notes = body.querySelector(".overview-notes");
+  assert.match(notes.textContent, /Git 摘要.*官方配额.*暂无上下文数据/);
+  assert.equal(notes.open, false);
+  assert.equal(get("status-context").hidden, true);
+  assert.equal(get("status-editor").querySelector("input").hidden, true);
+  assert.equal(get("status-editor").querySelector("select").value, "folder");
+  assert.equal(get("status-quota").textContent, "");
+  assert.equal(get("git-summary").textContent, "");
+  assert.equal(requests("official_quota_read").length + requests("workspace_git_summary").length, 0);
+  const tasks = get("status-tasks");
+  assert.equal(tasks.textContent, "任务树 ›");
+  tasks.firstElementChild.click();
+  get("all-quotas").click();
+  const root = session.root;
+  session.projection.view = { ...root, pending: [{ kind: "question" }], tree_state: [
+    { task_id: "1", parent_task_id: tree_id, state: "failed" },
+    { task_id: "2", parent_task_id: tree_id, state: "completed" },
+  ] };
+  status.update();
+  assert.match(tasks.textContent, /子任务 2.*失败 1.*待处理 1/);
+  assert.doesNotMatch(tasks.textContent, /等待 0|运行中 0/);
+  tasks.querySelector(".status-failed").click();
+  tasks.querySelector(".status-pending").click();
+  assert.equal(document.activeElement, get("pending-view"));
+  assert.deepEqual(visits, ["tree", "quota", "failure"]);
+  session.projection.view = { ...root, handoff_state: "unconfirmed" };
+  status.update();
+  assert.match(get("status-quota").textContent, /交接结果待核实/);
+  assert.doesNotMatch(tasks.textContent, /失败|待处理/);
+});
+
+test("overview preserves visible Git failure and retry, clean branches omit zero untracked counts", async ctx => {
+  const { ui, session, get, handlers } = await setup(ctx, quotaAccess, "en");
+  handlers.workspace_git_summary = () => { throw { code: "git_error" }; };
+  const status = ui.createWorkspaceStatus(session, {}, () => {});
+  status.update();
+  await settle();
+  const summary = get("git-summary");
+  assert.match(summary.textContent, /Couldn’t read Git/);
+  assert.ok(summary.classList.contains("status-failed"));
+  handlers.workspace_git_summary = () => ({ head_state: "branch", branch: "main", short_sha: "abc1234", additions: 0, deletions: 0,
+    untracked_count: 0, incomplete: false, incomplete_reasons: [], subrepos: [] });
+  get("git-refresh").click();
+  await settle();
+  assert.ok(!summary.classList.contains("status-failed"));
+  assert.equal(summary.querySelector(".git-row").textContent, "main+0−0");
+});
+
+test("only an entirely completed subtask summary may yield its row to an attachment question", async ctx => {
+  const { get } = environment(ctx, ["core"], "zh");
+  const { renderTree } = await source("tree");
+  const summary = get("subtask-summary");
+  let previous = null;
+  for (const state of ["completed", "waiting", "queued", "running", "failed", "cancelled", "completed"]) {
+    const current = { tree_id, run_id, tree_state: [
+      { task_id: tree_id, parent_task_id: "", state: "running" },
+      { task_id: "1", parent_task_id: tree_id, state: "completed" },
+      { task_id: "2", parent_task_id: tree_id, state },
+    ] };
+    renderTree(current, previous);
+    assert.equal(summary.hidden, false);
+    assert.equal(summary.classList.contains("all-completed"), state === "completed");
+    assert.equal(summary.classList.contains("has-failures"), state === "failed");
+    assert.doesNotMatch(summary.title, /失败 0|活动 0/);
+    previous = current;
+  }
+});
+
 test("docked overview shows current project, tools, tasks, workflow, quota and context, with per-repository diffs", async ctx => {
   const prefs = new Map();
   globalThis.localStorage = { getItem: key => prefs.get(key) ?? null, setItem: (key, value) => prefs.set(key, value),
@@ -1121,6 +1423,179 @@ test("quota refreshes only when due, clears former targets and rechecks saved ac
   assert.deepEqual(reads(), [["alpha", false], ["beta", false], ["alpha", false], ["alpha", true]]);
 });
 
+test("floating overview keeps Escape reachable across quota refresh, access loss and context invalidation", async ctx => {
+  const { ui, session, get, handlers, timers, inspector, drawer, overview, screen, summary } =
+    await overviewFixture(ctx, { capabilities: quotaAccess });
+  const refresh = get("quota-refresh", "button"), all = get("all-quotas", "button");
+  const quota = get("status-quota"), context = get("status-context");
+  overview.append(refresh, quota, all, context);
+  const view = handlers.root_view;
+  handlers.root_view = () => ({ ...view(), selection: { driver: "codex", provider: "alpha" } });
+  handlers.list_external_editors = () => [];
+  quotaResponses(handlers);
+  await session.openTree(tree_id);
+  screen(800);
+  summary.click();
+  const status = ui.createWorkspaceStatus(session, inspector, assert.fail);
+  status.update();
+  await settle();
+  function escape() {
+    const target = document.activeElement;
+    assert.ok(drawer.contains(target) && !target.disabled && !target.closest("[hidden]"));
+    drawer.onkeydown({ key: "Escape", target, preventDefault() {} });
+    assert.ok(drawer.hidden);
+    assert.equal(document.activeElement, summary);
+  }
+  const read = handlers.official_quota_read;
+  const late = Promise.withResolvers();
+  handlers.official_quota_read = () => late.promise;
+  quota.querySelector(".usage-toggle").focus();
+  const now = Date.now();
+  ctx.mock.method(Date, "now", () => now + 300001);
+  for (const tick of [...timers]) tick();
+  assert.equal(document.activeElement, refresh);
+  assert.equal(refresh.ariaDisabled, "true");
+  await settle();
+  escape();
+  late.resolve(read({ provider_id: "alpha" }));
+  await settle();
+  assert.equal(document.activeElement, summary);
+  summary.click();
+  quota.querySelector(".usage-toggle").focus();
+  ui.clearInspections(session.connection.negotiated, "alpha", "quota");
+  assert.equal(document.activeElement, refresh);
+  assert.equal(quota.querySelector(".usage-toggle"), undefined);
+  session.projection.view = { ...session.root, handoff_state: "unconfirmed" };
+  status.update();
+  assert.ok(refresh.disabled && refresh.hidden);
+  assert.equal(document.activeElement, all);
+  escape();
+  summary.click();
+  handlers.official_quota_read = read;
+  const context_usage = { run_id, binding_seq: "1", used_tokens: "10", window_tokens: "100", at };
+  session.projection.view = { ...session.root, handoff_state: undefined, snapshots: new Map([[tree_id, { context_usage }]]) };
+  status.update();
+  await settle();
+  context.querySelector(".usage-toggle").focus();
+  session.projection.view = { ...session.root, snapshots: new Map() };
+  status.update();
+  assert.equal(document.activeElement, all);
+  escape();
+  summary.click();
+  quota.querySelector(".usage-toggle").focus();
+  session.connection = { status: "disconnected", error: null };
+  status.update();
+  assert.equal(document.activeElement, all);
+  escape();
+});
+
+test("overview readings separate zero, unknown and expired windows and retire context hints with the binding", async ctx => {
+  const { ui, session, get, handlers, requests } = await setup(ctx, quotaAccess, "en");
+  const now = Date.now();
+  ctx.mock.method(Date, "now", () => now);
+  const view = handlers.root_view;
+  handlers.root_view = () => ({ ...view(), selection: { driver: "codex", provider: "alpha" } });
+  handlers.list_external_editors = () => [];
+  quotaResponses(handlers);
+  const report = handlers.official_quota_read({ provider_id: "alpha" });
+  const window = report.groups[0].buckets[0];
+  report.groups[0].buckets = [
+    { ...window, remaining_percent: 0, window_duration_mins: 2 },
+    { ...window, bucket_id: "unknown", remaining_percent: null },
+    { ...window, bucket_id: "due", resets_at: at },
+    { ...window, bucket_id: "no-clock", resets_at: undefined, remaining_percent: 0.001 },
+    { ...window, bucket_id: "bad-cycle", resets_at: new Date(now + 120000).toISOString(), window_duration_mins: 1 },
+  ];
+  handlers.official_quota_read = () => report;
+  await session.openTree(tree_id);
+  const status = ui.createWorkspaceStatus(session, {}, () => {});
+  const context = get("status-context");
+  function read(used_tokens, binding_seq = "1") {
+    const context_usage = { run_id, binding_seq, used_tokens, window_tokens: "100000", at };
+    session.projection.view = { ...session.root, snapshots: new Map([[tree_id, { context_usage }]]) };
+    status.update();
+  }
+  read("0");
+  await settle();
+  const [zero, unknown, expired, noClock, badCycle] = get("status-quota").querySelectorAll(".usage-toggle");
+  assert.match(zero.getAttribute("aria-label"), /2 min$/);
+  assert.equal(zero.querySelector(".usage-meter").getAttribute("aria-valuenow"), "0");
+  assert.equal(zero.querySelector("i").style.left, "50%");
+  assert.match(zero.title, /Checked.*\nResets .*\n.*\nMarker.*50%/);
+  assert.match(unknown.title, /Remaining quota unknown/);
+  assert.match(expired.title, /Reset due/);
+  for (const toggle of [unknown, expired]) assert.equal(toggle.querySelector(".usage-meter"), undefined);
+  assert.match(noClock.title, /0\.001% left.*\n.*\nReset time unknown/);
+  assert.equal(noClock.querySelector("i"), undefined);
+  assert.equal(badCycle.querySelector("i"), undefined);
+  assert.doesNotMatch(badCycle.title, /Marker/);
+  assert.equal(get("workspace-status").querySelector(".status-remaining").textContent, "Left 0%");
+  const used = context.querySelector(".usage-toggle");
+  assert.match(used.title, /Context used 0 \/ 100,000 tokens/);
+  for (const toggle of [zero, used]) {
+    assert.equal(toggle.getAttribute("aria-expanded"), "false");
+    toggle.click();
+    assert.equal(toggle.getAttribute("aria-expanded"), "true");
+    assert.equal(toggle.nextElementSibling.textContent, toggle.title);
+  }
+  used.focus();
+  read("12345");
+  assert.equal(context.querySelector(".usage-toggle"), document.activeElement);
+  assert.match(used.title, /12,345 \/ 100,000 tokens/);
+  assert.equal(used.getAttribute("aria-label"), "Context used 12.35%");
+  assert.match(used.textContent, /12.35%/);
+  read("12345", "2");
+  assert.ok(context.hidden);
+  assert.equal(context.querySelector(".usage-toggle"), undefined);
+  assert.equal(document.activeElement, get("all-quotas"));
+  get("status-path").focus();
+  read("0");
+  read("0", "2");
+  assert.equal(document.activeElement, get("status-path"));
+  assert.equal(requests("official_quota_read").length, 1);
+});
+
+test("quota cards return focus only from replaced readings and leave the user's new focus alone", async ctx => {
+  const { ui, session, handlers, get } = await setup(ctx, quotaAccess);
+  const granted = quotaResponses(handlers);
+  const items = ["alpha", "beta"].map(provider_id => ({ provider_id, driver: "codex" }));
+  handlers.config_catalog = () => ({ view: "saved", basis: "saved", main: "alpha/model", items });
+  const list = new Element("div", "quota-list");
+  get("quota-home").append(list);
+  const tab = get("quota-tab", "button");
+  const close = ui.mountQuotas(session, list, () => true, {}, () => {});
+  await settle();
+  const [alpha, beta] = list.children;
+  const first = alpha.querySelector("button"), second = beta.querySelector("button");
+  first.click();
+  second.click();
+  await settle();
+  const late = Promise.withResolvers();
+  const read = handlers.official_quota_read;
+  handlers.official_quota_read = () => late.promise;
+  alpha.querySelector(".usage-toggle").focus();
+  first.click();
+  assert.equal(document.activeElement, first);
+  assert.equal(first.ariaDisabled, "true");
+  await settle();
+  const other = beta.querySelector(".usage-toggle");
+  other.focus();
+  late.resolve(read({ provider_id: "alpha" }));
+  await settle();
+  assert.equal(document.activeElement, other);
+  ui.clearInspections(session.connection.negotiated, "beta", "quota");
+  assert.equal(document.activeElement, second);
+  assert.equal(beta.querySelector(".usage-toggle"), undefined);
+  granted.delete("alpha");
+  alpha.querySelector(".usage-toggle").focus();
+  first.click();
+  await settle();
+  assert.equal(document.activeElement, first);
+  assert.equal(alpha.querySelector(".usage-toggle"), undefined);
+  assert.match(alpha.textContent, /用量访问/);
+  close();
+  assert.equal(document.activeElement, tab);
+});
 
 test("quota page reads only the synced provider, shares its overview request and offers an explicit authorized batch", async ctx => {
   const { ui, session, body, get, handlers, requests, timers } = await setup(ctx, quotaAccess);

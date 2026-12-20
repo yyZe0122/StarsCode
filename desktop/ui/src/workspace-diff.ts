@@ -52,7 +52,9 @@ export function fileMenu(row: HTMLElement, path: string, current: () => boolean,
   });
 }
 
-export function previewContent(preview: DiffPreview, navigation: HTMLElement, path: string, current: () => boolean) {
+type Quote = (location: string, line: string) => void;
+
+export function previewContent(preview: DiffPreview, navigation: HTMLElement, path: string, current: () => boolean, quote?: Quote) {
   if (preview.kind !== "text") {
     const message = element("p", {
       binary: t("二进制或非 UTF-8 内容，无法预览。", "Binary or non-UTF-8 content. Preview unavailable."),
@@ -76,6 +78,8 @@ export function previewContent(preview: DiffPreview, navigation: HTMLElement, pa
   let removed = 0;
   let digits = 1;
   const hunks: HTMLElement[] = [];
+  const buttons: HTMLButtonElement[] = [];
+  let active = 0;
   const body = element("span", "", "diff-lines");
   for (const line of text.replace(/\n$/, "").split("\n")) {
     const range = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(line);
@@ -91,13 +95,47 @@ export function previewContent(preview: DiffPreview, navigation: HTMLElement, pa
     const row = element("span", "", add ? "diff-add" : remove ? "diff-remove" : range ? "diff-hunk" : "");
     if (range) hunks.push(row);
     digits = Math.max(digits, String(oldLine).length, String(newLine).length);
-    const gutter = element("span", "", "diff-gutter");
-    gutter.append(element("span", range ? t("旧", "Old") : context || remove ? String(oldLine++) : ""),
-      element("span", range ? t("新", "New") : context || add ? String(newLine++) : ""));
+    const old = context || remove ? String(oldLine++) : "";
+    const next = context || add ? String(newLine++) : "";
+    let gutter: HTMLElement;
+    if (quote && hunks.length && (old || next)) {
+      const location = [old && t("旧 ", "Old ") + old, next && t("新 ", "New ") + next].filter(Boolean).join(" · ");
+      const button = element("button", "", "quiet diff-gutter");
+      const index = buttons.length;
+      button.type = "button";
+      button.title = t("引用到输入框", "Quote in draft") + " · " + location;
+      button.setAttribute("aria-label", button.title);
+      button.tabIndex = index ? -1 : 0;
+      button.onfocus = () => {
+        buttons[active].tabIndex = -1;
+        active = index;
+        button.tabIndex = 0;
+      };
+      button.onkeydown = event => {
+        const to = event.key === "ArrowUp" ? index - 1 : event.key === "ArrowDown" ? index + 1
+          : event.key === "Home" ? 0 : event.key === "End" ? buttons.length - 1 : undefined;
+        if (to === undefined || event.altKey || event.ctrlKey || event.metaKey) return;
+        event.preventDefault();
+        buttons[to]?.focus();
+      };
+      button.onclick = event => {
+        if (event.detail <= 1 && current() && button.isConnected) quote(location, line);
+      };
+      buttons.push(button);
+      gutter = button;
+    } else gutter = element("span", "", "diff-gutter");
+    gutter.append(element("span", range ? t("旧", "Old") : old), element("span", range ? t("新", "New") : next));
     row.append(gutter, element("bdi", line));
     body.append(row);
   }
   patch.append(body);
+  if (buttons.length) {
+    patch.classList.add("can-quote");
+    const tip = t("点击行号引用到输入框，↑ ↓ 选行，Enter 引用。", "Click a line number to quote in your draft. ↑ ↓ Select line, Enter Quote.");
+    patch.setAttribute("aria-description", tip);
+    navigation.append(element("span", t("点行号引用", "Click line # to quote"), "diff-quote-tip"));
+    navigation.title = tip;
+  }
   patch.style.setProperty("--line-number", Math.max(digits, t("旧", "Old").length) + 1 + "ch");
   const stats = element("span", "", "diff-stats");
   stats.append(element("span", "+" + added, "diff-add"), element("span", "−" + removed, "diff-remove"));
@@ -138,7 +176,7 @@ export function previewContent(preview: DiffPreview, navigation: HTMLElement, pa
   return patch;
 }
 
-export function createWorkspaceDiff(session: ThreadSession) {
+export function createWorkspaceDiff(session: ThreadSession, insertQuote: (text: string) => string) {
   const view = document.getElementById("diff-view")!;
   const refresh = iconButton(document.querySelector("#diff-refresh")!, "refresh", t("刷新项目改动", "Refresh project changes"));
   const status = document.getElementById("diff-status")!;
@@ -305,8 +343,20 @@ export function createWorkspaceDiff(session: ThreadSession) {
     const repo = repository, ticket = request, target = position!;
     const valid = () => current(repo) && request === ticket && position === target;
     fileMenu(choose, target.path, valid);
-    const content = previewContent(file, navigation, target.path, valid);
-    preview.replaceChildren(navigation, content);
+    const feedback = element("div", "", "diff-quote-feedback");
+    feedback.setAttribute("role", "status");
+    const quote: Quote = (location, line) => {
+      const base = session.workspace.replace(/[\\/]+$/, "") + (session.workspace.includes("\\") ? "\\" : "/");
+      const relative = repo === session.workspace ? "." : repo.startsWith(base) ? repo.slice(base.length) : "";
+      if (!relative || /[\\/]/.test(relative) || relative === ".." || target.group === "baseline") return;
+      const group = target.group === "staged" ? t("已暂存", "Staged") : t("未暂存", "Unstaged");
+      const source = ["Git", t("仓库 ", "Repository ") + visible(relative), group, visible(target.path), location];
+      const problem = insertQuote(source.join(" · ") + "\n> " + line);
+      feedback.classList.toggle("diff-error", !!problem);
+      feedback.textContent = problem || t("已引用到普通草稿", "Quoted in message draft") + " · " + location;
+    };
+    const content = previewContent(file, navigation, target.path, valid, baseline ? undefined : quote);
+    preview.replaceChildren(navigation, content, feedback);
     list.hidden = true;
     preview.hidden = false;
     if (position) {

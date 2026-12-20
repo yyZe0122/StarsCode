@@ -114,6 +114,9 @@
   padding: 2rem 0.4375rem 1.25rem;
   outline-offset: -2px;
 }
+@container (min-width: 52rem) {
+  #output-scroll { padding-inline: 0.25rem; }
+}
 #thread:not(:has(#empty:not([hidden]))) #transcript:empty::before {
   content: "暂无回复";
   display: block;
@@ -127,10 +130,10 @@ html:lang(en) #thread:not(:has(#empty:not([hidden]))) #transcript:empty::before 
   width: fit-content;
   max-width: min(88%, 100% - 3.75rem);
   margin: 0;
-  padding: 0.625rem 0.875rem;
-  border-radius: var(--radius-card);
-  background: color-mix(in srgb, var(--tint) 68%, var(--surface));
-  font-size: 0.9375rem;
+  padding: 0.625rem 1rem;
+  border-radius: var(--radius-editor) var(--radius-editor) var(--radius-xs) var(--radius-editor);
+  background: var(--tint);
+  font-size: var(--text-body);
   line-height: var(--leading);
 }
 #transcript > * + .output-message:has(> .output-user) { margin-top: 1.375rem; }
@@ -181,24 +184,39 @@ html:lang(en) #thread:not(:has(#empty:not([hidden]))) #transcript:empty::before 
 .output-body {
   white-space: pre-wrap;
   unicode-bidi: plaintext;
-  font-size: 0.9375rem;
+  font-size: var(--text-body);
   line-height: var(--leading);
 }
-#transcript > .output-message + .output-message:not(:has(.output-user)) { margin-top: 0.25rem; }
+#transcript > .output-message:has(> .output-user) + .assistant-message { margin-top: 1rem; }
+#transcript > .assistant-message + .assistant-message { margin-top: 0.25rem; }
 .output-body pre, .output-tools pre {
   max-width: 100%;
   overflow-x: auto;
   scrollbar-width: thin;
-  margin: 0.625rem 0;
-  padding: 0.6875rem 0.875rem;
-  border: 1px solid var(--line);
+  margin: 0.75rem 0;
+  padding: 0.8125rem 1rem;
   border-radius: var(--radius-card);
-  background: var(--side);
-  font: 0.8125rem/var(--leading) var(--mono);
+  background: var(--code-surface);
+  box-shadow: inset 0 0 0 1px var(--line);
+  font: var(--text-code)/var(--leading) var(--mono);
+  font-variant-ligatures: none;
   tab-size: 4;
   white-space: pre;
   unicode-bidi: plaintext;
 }
+.output-body pre[aria-label]::before {
+  content: attr(aria-label);
+  display: block;
+  width: fit-content;
+  margin-bottom: 0.5rem;
+  font: 500 var(--text-meta)/1.4 var(--ui);
+  color: var(--muted);
+  user-select: none;
+}
+.output-body pre:focus-visible, .output-tools pre:focus-visible { outline-offset: -2px; }
+.diff-preview pre[tabindex] { font-size: var(--text-code); font-variant-ligatures: none; }
+.diff-lines > .diff-add .diff-gutter { box-shadow: inset 2px 0 var(--ok); }
+.diff-lines > .diff-remove .diff-gutter { box-shadow: inset 2px 0 var(--error); }
 #output-scroll .output-note { display: block; color: var(--warn); font-size: 0.8125rem; }
 .model-fallback, .candidate-notice {
   width: fit-content;
@@ -238,12 +256,12 @@ html:lang(en) #thread:not(:has(#empty:not([hidden]))) #transcript:empty::before 
 #transcript summary { width: fit-content; max-width: 100%; }
 #transcript summary::marker { font-size: 0.75em; }
 #transcript details + details:not(.output-user) { margin-top: 0.125rem; }
-#transcript details[open] > summary { color: var(--accent); }
+#transcript details[open] > summary { color: var(--ink-secondary); }
 #output-scroll details.process-thinking .output-body {
   margin-block: 0.375rem 0.625rem;
   padding-left: 0.875rem;
-  border-left: 2px solid var(--line);
-  color: var(--muted);
+  border-left: 2px solid var(--edge);
+  color: var(--ink-secondary);
   font-size: 0.875rem;
 }
 #transcript :is(.turn-process, .workflow-turn, .process-thinking) > summary,
@@ -261,6 +279,14 @@ html:lang(en) #thread:not(:has(#empty:not([hidden]))) #transcript:empty::before 
   border-radius: var(--radius-xs);
 }
 #transcript .turn-process > summary { flex-wrap: wrap; }
+@media (hover: hover) and (pointer: fine) {
+  .turn-process:not([open]) > summary .process-kind { display: none; }
+}
+.turn-process .activity-breakdown {
+  color: var(--muted);
+  font-size: var(--text-meta);
+  font-variant-numeric: tabular-nums;
+}
 #transcript .workflow-turn > summary { flex-wrap: wrap; }
 .workflow-collapsed { display: contents; }
 .workflow-turn[open] .workflow-collapsed { display: none; }
@@ -274,7 +300,7 @@ html:lang(en) #thread:not(:has(#empty:not([hidden]))) #transcript:empty::before 
   height: 1rem;
   stroke-width: 1.7;
 }
-#transcript details > summary > svg:last-child, .output-tools summary > svg:last-child { opacity: 0; }
+#transcript details > summary > svg:last-child, .output-tools summary > svg:last-child { opacity: 0.65; }
 #transcript details:is([open], :hover, :focus-within) > summary > svg:last-child,
 .output-tools:is([open], :hover, :focus-within) summary > svg:last-child { opacity: 1; }
 #transcript details[open] > summary > svg:last-child, .output-tools[open] summary > svg:last-child { transform: rotate(180deg); }
@@ -297,48 +323,50 @@ button.quiet.process-issue, #output-scroll .output-note button {
   background: var(--note);
 }
 
-.output-body .md-line:empty { height: 0.625em; }
+.output-body .md-line:empty { height: 0.7em; }
 .output-body .md-line:empty + .md-line:empty { height: 0; }
 .output-body :is(h1, h2, h3, h4, h5, h6) {
   display: block;
-  margin: 0.65em 0 0.3em;
+  margin: 0.75em 0 0.375em;
   font-size: 1.05em;
   font-weight: 600;
   line-height: 1.45;
-  letter-spacing: -0.015em;
 }
-.output-body h1 { font-size: 1.35em; }
-.output-body h2 { font-size: 1.2em; }
+.output-body :is(h1, h2, h3):lang(en) { letter-spacing: -0.015em; }
+.output-body h1 { font-size: 1.3125em; }
+.output-body h2 { font-size: 1.1875em; }
 .output-body .md-line:first-child > :is(h1, h2, h3, h4, h5, h6) { margin-top: 0; }
+.output-body .md-line:empty + .md-line > :is(h1, h2, h3, h4, h5, h6) { margin-top: 0.25em; }
 .output-body strong { font-weight: 600; }
-.output-body :is(ol, ul) { margin: 0.125rem 0; padding-inline-start: 1.65em; }
+.output-body :is(ol, ul) { margin: 0.1875em 0; padding-inline-start: 1.625em; }
 .output-body ul { list-style: disc; }
-.output-body li { padding-left: 0.15rem; }
-.output-body li::marker { color: var(--muted); }
+.output-body li { padding-inline-start: 0.25em; }
+.output-body li::marker { color: var(--ink-secondary); font-variant-numeric: tabular-nums; }
+.output-body ul li::marker { color: var(--muted); font-size: 0.8125em; }
 .output-body .nested { margin-inline-start: 1.25em; }
 .output-body blockquote {
   padding-inline-start: 0.875rem;
   margin: 0;
-  border-left: 3px solid var(--line);
-  color: var(--muted);
+  border-inline-start: 3px solid var(--edge);
+  color: var(--ink-secondary);
 }
 .output-body hr { border: none; border-top: 1px solid var(--line); margin: 0.875rem 0; }
 .output-body :not(pre) > code {
   padding: 0.125em 0.3125em;
-  font: 0.9em/var(--leading) var(--mono);
-  border-radius: 0.3125rem;
+  font: var(--text-code)/var(--leading) var(--mono);
+  border-radius: var(--radius-xs);
   background: var(--hover);
   white-space: break-spaces;
+  box-decoration-break: clone;
 }
 .output-body pre code { font: inherit; }
 .md-table {
   position: relative;
   max-width: 100%;
-  margin-block: 0.625rem;
+  margin-block: 0.75rem;
   overflow-x: auto;
   scrollbar-width: thin;
-  border: 1px solid var(--line);
-  border-radius: var(--radius-card);
+  border-block: 1px solid var(--edge);
 }
 .md-table > .md-line { position: absolute; top: 0; }
 .md-table table {
@@ -346,19 +374,19 @@ button.quiet.process-issue, #output-scroll .output-note button {
   width: 100%;
   font-size: 0.9375em;
   line-height: var(--leading);
+  font-variant-numeric: tabular-nums;
 }
 .md-table :is(th, td) {
   min-width: 5rem;
   vertical-align: top;
-  padding: 0.4375rem 0.6875rem;
+  padding: 0.5rem 0.75rem;
   white-space: normal;
   overflow-wrap: break-word;
   unicode-bidi: plaintext;
 }
-.md-table th { font-weight: 600; background: var(--side); }
+.md-table th { font-weight: 600; background: var(--code-surface); }
 .md-table td { border-top: 1px solid var(--line); }
-.md-table :is(th, td) + :is(th, td) { border-inline-start: 1px solid var(--line); }
-.md-table tbody tr:hover { background: color-mix(in srgb, var(--tint) 40%, transparent); }
+.md-table tbody tr:hover { background: color-mix(in srgb, var(--hover) 65%, transparent); }
 .output-body .md-table .md-line:empty { height: 0; }
 .output-body .md-table code { white-space: pre; }
 .md-reference { color: var(--accent); }
@@ -369,18 +397,19 @@ button.quiet.process-issue, #output-scroll .output-note button {
 .output-tools .tool-outcome { flex: none; color: var(--muted); font-size: var(--text-meta); }
 .output-tools .tool-outcome:empty { display: none; }
 .output-tools .tool-completed > span { color: var(--ok); }
+.output-tools .tool-failed > span { color: var(--error); font-weight: 600; }
 .output-tools button.tool-issue { color: var(--warn); }
 .output-tools ol {
   margin: 0.3125rem 0 0.625rem 0.3125rem;
   padding: 0 0 0 0.875rem;
-  border-inline-start: 2px solid var(--line);
+  border-inline-start: 1px solid var(--edge);
   list-style: none;
   font-size: 0.8125rem;
 }
 .output-tools li { padding-block: 0.25rem; }
 .output-tools li bdi { overflow-wrap: anywhere; }
 .output-tools li > span { color: var(--muted); margin-right: 0.625rem; }
-.output-tools pre { margin-block: 0.375rem; max-height: 35vh; overflow: auto; }
+.output-tools pre { margin-block: 0.375rem; max-height: 35vh; overflow: auto; padding: 0.5rem 0.75rem; }
 #transcript .tool-warning summary, .task-records .tool-warning summary { color: var(--warn); font-weight: 600; }
 .output-tools li:focus { outline: 2px solid var(--warn); outline-offset: 2px; }
 @container (height < 11rem) {
@@ -396,6 +425,9 @@ button.quiet.process-issue, #output-scroll .output-note button {
 :root[data-density="compact"] #transcript > * + * { margin-top: 0.3125rem; }
 :root[data-density="compact"] #transcript > * + .output-message:has(> .output-user) { margin-top: 0.875rem; }
 :root[data-density="compact"] #output-scroll .output-user { padding-block: 0.4375rem; }
+:root[data-density="compact"] .output-body pre { padding: 0.5rem 0.75rem; margin-block: 0.5rem; }
+:root[data-density="compact"] .md-table :is(th, td) { padding: 0.25rem 0.5rem; }
+:root[data-density="compact"] .output-body :is(ol, ul) { margin-block: 0.0625rem; }
 :root[data-density="compact"] .workflow-reply > * + * { margin-top: 0.3125rem; }
 :root[data-density="compact"] #output-scroll .output-end { margin-top: 0.375rem; }
 :root[data-density="compact"] #output-scroll .reply-activity { padding-top: 0.25rem; }

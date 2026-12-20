@@ -127,6 +127,22 @@ button.diff-file::after {
   user-select: none;
 }
 .diff-gutter span { width: var(--line-number); text-align: right; padding-right: 0.5ch; border-right: 1px solid var(--line); }
+.can-quote .diff-gutter::before { content: ""; width: 1.75em; }
+.can-quote button.diff-gutter {
+  font: inherit;
+  padding: 0;
+  gap: 0;
+  min-height: 0;
+  border: none;
+  border-radius: 0;
+  vertical-align: baseline;
+  outline-offset: -2px;
+}
+.can-quote button.diff-gutter::before { content: "❝"; color: var(--accent); }
+.can-quote button.diff-gutter:is(:hover, :focus-visible) { background: var(--tint); color: var(--accent); }
+.diff-quote-tip { white-space: normal; overflow-wrap: anywhere; }
+.diff-quote-feedback:not(:empty) { padding: 0.375rem; border-top: 1px solid var(--line); }
+.diff-quote-feedback.diff-error { color: var(--error); }
 .diff-add { color: var(--ok); background: color-mix(in srgb, var(--ok) 10%, transparent); }
 .diff-remove { color: var(--error); background: color-mix(in srgb, var(--error) 10%, transparent); }
 .diff-hunk { color: var(--accent); background: var(--tint); }

@@ -13,7 +13,7 @@ import {
 } from "./history";
 import { InputMessages } from "./history-input";
 import { MarkdownReply } from "./markdown";
-import { ReplyActivity } from "./reply-activity";
+import { ReplyActivity, toolTotals } from "./reply-activity";
 import { TaskActivity } from "./task-activity";
 import type { WorkflowSnapshot } from "./workflow-stream";
 import { issueLabel, ToolActivity } from "./tool-activity";
@@ -62,12 +62,26 @@ function atBottom() {
 
 let followBottom = true;
 let observedHeight = viewport.clientHeight;
+let observedWidth = 0;
+let lastScroll = 0;
+let readingLine: { node: Element; offset: number } | undefined;
+
+function canFollow() {
+  return !contextMenuInside(viewport) && !latest.classList.contains("return-live");
+}
+
+function widthChanged() {
+  return transcript.getBoundingClientRect().width !== observedWidth;
+}
 
 function following() {
+  if (!canFollow()) return false;
+  // Widening can clamp the old scroll offset to the new bottom before the
+  // resize notification. Keep the reader's intent until we restore the line.
+  if (!viewport.clientHeight || widthChanged()) return followBottom;
   // A pending question can shrink the viewport before the next paint or
   // ResizeObserver callback. The new gap isn't a scroll away from live output.
-  return !contextMenuInside(viewport) && !latest.classList.contains("return-live")
-    && (viewport.clientHeight ? atBottom() || followBottom && viewport.clientHeight < observedHeight : followBottom);
+  return atBottom() || followBottom && viewport.clientHeight < observedHeight;
 }
 
 // Rebuilds can replace every text node while a reader is selecting a reply.
@@ -114,18 +128,55 @@ function preserveSelection(sources: Map<Sequence, HTMLElement>) {
   };
 }
 
-// Docking the drawer can reflow the entire transcript. Keep the first visible
-// line in place without moving focus or changing the history window.
-export function resizeConversation(change: () => void) {
-  const follow = following();
-  const top = viewport.getBoundingClientRect().top;
-  const anchor = follow ? undefined : Array.from(viewport.querySelectorAll(".md-line, #transcript > :not(.output-message:has(> .output-body))"))
-    .find(node => node.getBoundingClientRect().bottom > top);
-  const before = anchor?.getBoundingClientRect().top;
-  change();
-  if (follow) viewport.scrollTop = viewport.scrollHeight;
-  else if (anchor && before !== undefined) viewport.scrollTop += anchor.getBoundingClientRect().top - before;
+// Both the transcript and Markdown bodies stack their children vertically.
+// Search only the visible message, even when a single reply spans many pages.
+function firstVisible(parent: Element, top: number): Element | undefined {
+  const rows = parent.children;
+  let low = 0, high = rows.length;
+  while (low < high) {
+    const mid = (low + high) >>> 1;
+    if (rows[mid].getBoundingClientRect().bottom > top) high = mid;
+    else low = mid + 1;
+  }
+  const row = rows[low];
+  if (!row) return;
+  if (row.classList.contains("assistant-message")) return firstVisible(row.firstElementChild!, top) ?? row;
+  if (row.matches(".output-body, .workflow-reply") || row instanceof HTMLDetailsElement && row.open
+    && row.matches(".workflow-turn, .process-thinking")) return firstVisible(row, top) ?? row;
+  return row;
+}
+
+// ResizeObserver sees the new layout. Remember a line while scrolling, and
+// share it with drawer changes that may run after a media query has fired.
+function syncPosition(resize = false) {
+  const width = transcript.getBoundingClientRect().width;
+  const reflow = width !== observedWidth;
+  if (readingLine && !transcript.contains(readingLine.node)) readingLine = undefined;
+  if ((resize || reflow) && followBottom && canFollow()) viewport.scrollTop = viewport.scrollHeight;
+  else if (readingLine) {
+    const shift = readingLine.node.getBoundingClientRect().top - viewport.getBoundingClientRect().top - readingLine.offset;
+    // Keep the original offset through consecutive resizes. Rounding each
+    // scrollTop back into the next anchor would accumulate visible drift.
+    if (reflow) viewport.scrollTop += shift;
+    else if (Math.abs(shift) >= 1) readingLine = undefined;
+  }
+  observedWidth = width;
+  lastScroll = viewport.scrollTop;
   followBottom = following();
+  if (followBottom) readingLine = undefined;
+  else if (!readingLine) {
+    const { top, bottom } = viewport.getBoundingClientRect();
+    const node = firstVisible(transcript, top + 1);
+    if (!node) return;
+    const y = node.getBoundingClientRect().top;
+    if (y < bottom) readingLine = { node, offset: y - top };
+  }
+}
+
+export function resizeConversation(change: () => void) {
+  if (viewport.clientHeight && !widthChanged()) syncPosition();
+  change();
+  if (viewport.clientHeight) syncPosition(true);
 }
 
 // LiveTail packs consecutive root text into one bounded chunk, ignoring
@@ -223,6 +274,7 @@ class OutputList {
   }
 
   private clearRows() {
+    readingLine = undefined;
     this.replyActivity.setPrefix();
     transcript.replaceChildren();
     this.sources.clear();
@@ -462,8 +514,16 @@ class OutputList {
     if (turn?.process.item_count) {
       const fold = historyFold = element("details", "", "turn-process");
       const label = element("summary");
-      label.title = processLabel(turn.process);
-      label.append(starIcon("activity"), element("span", label.title, "process-title"));
+      const { thinking_blocks: thinking, tool_calls, tool_progress: progress, tool_results } = turn.process;
+      const tools = Math.max(tool_calls, tool_results);
+      const counts = [thinking && t(`思考 ${thinking}`, `Thinking ${thinking}`),
+        tools ? t(`工具 ${tools}`, `Tools ${tools}`) : progress && t(`进度 ${progress}`, `Progress ${progress}`)];
+      const title = processLabel(turn.process);
+      const totals = tools || progress ? toolTotals(turn.process) : "";
+      label.title = [title, totals].filter(Boolean).join("\n");
+      label.dataset.visualHint = "";
+      label.append(starIcon("activity"), element("span", t("执行过程", "Execution"), "process-kind"),
+        element("span", counts.filter(Boolean).join(" · "), "process-title"));
       label.dataset.turn = run;
       label.dataset.reading = turn.start_seq;
       this.source(turn.start_seq, label);
@@ -473,6 +533,7 @@ class OutputList {
         label: t("定位首条", "Locate first ") + issueLabel[issue.kind], run: () => locate(issue),
       }))] }));
       fold.append(label);
+      if (totals) fold.append(element("div", totals, "activity-breakdown"));
       this.host.append(this.fold(fold, run + "-process", !!turn.processItems));
       const expanded = fold.open;
       const request = () => {
@@ -748,7 +809,6 @@ export class RootOutput {
   private busy = false;
   private filling?: Promise<void>;
   private error = "";
-  private lastScroll = 0;
   private retry?: { direction: Direction; target: HistoryWindow };
   private readonly pin: (run: string) => void;
 
@@ -771,10 +831,16 @@ export class RootOutput {
       if (session.root?.run_id === run) inspector.showTurn(origin);
       else {
         const turn = this.history.turns.find(item => item.run_id === run);
-        const rows = turn ? [turn.start, ...(turn.end ? [turn.end] : [])] : [];
-        if (!this.history.base.run_id) rows.push(...this.live.records.filter((row): row is RunStart | RunFinish =>
-          row.run_id === run && (row.type === "run.started" || row.type === "run.finished")));
-        inspector.showPast(origin, run, rows, this.canReadTurn && turn ? () => this.readTurn(run) : undefined);
+        const rows: RootHistoryRecord[] = turn ? [turn.start] : [];
+        for (const item of turn?.body ?? []) {
+          if (item.type === "candidate" && item.candidate) rows.push({ type: "candidate.switched",
+            run_id: run, seq: item.first_seq, at: item.at, candidate: item.candidate });
+        }
+        if (turn?.end) rows.push(turn.end);
+        if (!this.history.base.run_id) rows.push(...this.live.records.filter(row =>
+          row.run_id === run && (row.type === "run.started" || row.type === "run.finished" || row.type === "candidate.switched")));
+        inspector.showPast(origin, run, rows, this.canReadTurn && turn ? () => this.readTurn(run) : undefined,
+          turn?.end ? this.history.base.head_seq : undefined);
       }
     }, inspector.showTree);
     turns.set(session, live => this.turns(live));
@@ -787,10 +853,14 @@ export class RootOutput {
     // A composer resize should only move readers already following live output.
     viewport.onscroll = () => {
       if (!viewport.clientHeight) return;
-      const up = viewport.scrollTop < this.lastScroll;
-      const down = viewport.scrollTop > this.lastScroll;
+      if (widthChanged() && atBottom()) return this.syncScroll();
+      const up = viewport.scrollTop < lastScroll;
+      const down = viewport.scrollTop > lastScroll;
       if (up) followBottom = false;
-      if (up || down) this.pendingPosition = undefined;
+      if (up || down) {
+        readingLine = undefined;
+        this.pendingPosition = undefined;
+      }
       this.syncScroll();
       if (up && viewport.scrollTop < 72) this.page("older");
       else if (down && atBottom()) this.page("newer");
@@ -804,8 +874,7 @@ export class RootOutput {
     const resize = new ResizeObserver(() => {
       if (!viewport.clientHeight) return;
       observedHeight = viewport.clientHeight;
-      if (followBottom && !contextMenuInside(viewport) && !latest.classList.contains("return-live")) viewport.scrollTop = viewport.scrollHeight;
-      this.syncScroll();
+      this.syncScroll(true);
     });
     resize.observe(viewport);
     resize.observe(transcript);
@@ -880,10 +949,9 @@ export class RootOutput {
     if (this.history?.[direction] && !this.busy && this.retry?.direction !== direction) void this.read(direction);
   }
 
-  private syncScroll() {
+  private syncScroll(resize = false) {
     if (!viewport.clientHeight) return;
-    this.lastScroll = viewport.scrollTop;
-    followBottom = following();
+    syncPosition(resize);
     latest.hidden = !this.history || !latest.classList.contains("return-live")
       && viewport.scrollHeight - viewport.clientHeight - viewport.scrollTop <= 32;
     if (latest.hidden) latest.classList.remove("info-dot");

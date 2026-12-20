@@ -15,8 +15,10 @@
         "create": false,
         "url": "index.html",
         "title": "StarsCode",
-        "width": 800,
-        "height": 560,
+        "width": 1280,
+        "height": 720,
+        "preventOverflow": true,
+        "maximized": true,
         "useHttpsScheme": true,
         "devtools": false,
         "dragDropEnabled": false

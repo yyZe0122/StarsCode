@@ -96,7 +96,7 @@ const media = new MediaViewer(session);
 const starts = createWorkflowStart(session, inspectRun);
 const composer = createComposer(session, starts.records, media.records);
 updateSessionActions.addSharedContext(composer.sharedContext);
-const inspector = createInspector(session, taskHistory.leave);
+const inspector = createInspector(session, taskHistory.leave, composer.insertQuote);
 const output = new RootOutput(session, media, composer, inspector);
 const interactions = createInteractions(session, media, inspector);
 const workflowControls = createWorkflowControls(session);

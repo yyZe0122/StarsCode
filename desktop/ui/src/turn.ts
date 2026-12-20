@@ -106,7 +106,7 @@ export function permissionSummary(rules: PermissionRuleSummary) {
   const summary = rules.denied_tools ? t("禁用工具 ", "Blocked tools ") + rules.denied_tools.split(",").join(", ")
     : rules.restricted ? t("有拒绝或审批规则", "Deny or approval rules apply")
     : rules.sha256 === "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-      ? t("无自定义规则", "No custom rules") : t("仅放行规则", "Allow rules only");
+      ? t("无自定义权限规则", "No custom permission rules") : t("权限规则仅含放行项", "Permission rules only grant access");
   return summary + " · SHA-256 " + rules.sha256.slice(0, 12);
 }
 
