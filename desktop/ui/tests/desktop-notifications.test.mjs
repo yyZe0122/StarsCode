@@ -126,6 +126,7 @@ test("independent local opt-ins default off, fail closed and never write appeara
   assert.match(settings.textContent, /任务结束.*需要处理/);
   notifications.started("agent", workspace, tree);
   assert.ok(notifications.updateBlockers().some(({ location }) => location.includes(workspace) && location.includes(tree)));
+  assert.deepEqual(notifications.updateBlockers()[0].target, { kind: "conversation", workspace, tree });
   assert.equal(timers.size, 0);
   toggle(0, true);
   assert.deepEqual(writes, [[key, { finished: true, attention: false }]]);

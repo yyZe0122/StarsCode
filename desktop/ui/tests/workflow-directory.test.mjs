@@ -1517,6 +1517,7 @@ test("next input follows the verified decision and node across projects, actions
   controls.update(undefined, assert.fail);
   const blockers = controls.updateBlockers();
   assert.equal(blockers.length, 2);
+  assert.deepEqual(blockers.map(b => b.target), [view, other].map(task => ({ kind: "progress", workspace: task.workspace, tree: task.tree_id })));
   assert.ok(blockers.some(b => b.location.includes(view.tree_id) && b.location.includes("planet") && b.location.includes("star")));
   assert.doesNotMatch(JSON.stringify(blockers), /private planet|星|B only/);
   session.workspace = view.workspace;

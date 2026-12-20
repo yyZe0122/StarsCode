@@ -18,6 +18,7 @@ import { createWorkflowModelPicker } from "./workflow-model-picker";
 import type { WorkflowPick } from "./workflow-model-choice";
 import { presetLockKey } from "./workflow-presets";
 import type { PendingWrite } from "./workflow-preset-batch";
+import type { UpdateBlocker } from "./update-target";
 import type { WorkflowSelection } from "./workflows";
 import { createWorkflowWorkspace, sameWorkspace, workspaceKey } from "./workflow-workspace";
 import "./workflow-start.css";
@@ -243,21 +244,23 @@ export function createWorkflowStart(session: ThreadSession, openTree: (id: strin
   let active: { host: HTMLElement; draft: StartDraft; current(): boolean; render(): void; checking(): boolean; discarded(resetModel: boolean): void; dispose(): void } | undefined;
 
   function updateBlockers() {
-    const blockers: { location: string; reason: string }[] = [];
+    const blockers: UpdateBlocker[] = [];
     // entries() intentionally filters the receipt UI by current permissions.
     // An update also has to protect drafts hidden by a connection change.
     for (const draft of drafts.values()) {
       const { workspace, ref } = draft;
       const location = [t("群星", "Stars"), workspace, scopes[ref.scope], ref.workflow_id, ref.revision].join(" · ");
-      if (locked(draft)) blockers.push({ location, reason: t("请等待启动回执，结果未知时在「通知与回执」中核实群星启动。",
+      const target = { kind: "receipts" as const, row: () => records };
+      if (locked(draft)) blockers.push({ location, target, reason: t("请等待启动回执，结果未知时在「通知与回执」中核实群星启动。",
         "Wait for the launch receipt or verify the launch in Notifications and receipts.") });
-      if (draft.attachment || active?.draft === draft && active.checking()) blockers.push({ location,
+      if (draft.attachment || active?.draft === draft && active.checking()) blockers.push({ location, target,
         reason: t("请在准备页处理或移除种子附件。", "Finish handling or remove the seed attachment on the launch form.") });
       if ((draft.input || draft.mainModel)
-          && JSON.stringify(draft.local.read()?.raw) !== JSON.stringify(launchInput(draft))) blockers.push({ location, reason: t("请回到同一版本的准备页处理任务正文和本次选模。",
+          && JSON.stringify(draft.local.read()?.raw) !== JSON.stringify(launchInput(draft))) blockers.push({ location, target, reason: t("请回到同一版本的准备页处理任务正文和本次选模。",
         "Return to this workflow version to review the task and model on the launch form.") });
     }
     for (const { workspace, id, scope } of locks.values()) blockers.push({
+      target: { kind: "drafts" },
       location: [t("群星", "Stars"), workspace, scope, id].filter(Boolean).join(" · "),
       reason: t("请先核实原角色或工作流的写入回执。", "Verify the original role or workflow write receipt first."),
     });

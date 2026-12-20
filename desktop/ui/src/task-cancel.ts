@@ -351,8 +351,9 @@ export function createTaskCancel(session: ThreadSession) {
     });
   }
   function updateBlockers() {
-    return [...requests.values()].filter(r => r.state === "pending" || r.state === "verify" && !r.checked).map(({ params }) => ({
+    return [...requests.values()].filter(r => r.state === "pending" || r.state === "verify" && !r.checked).map(({ params, notice }) => ({
       location: params.workspace + " · " + params.tree_id,
+      target: { kind: "receipts" as const, workspace: params.workspace, tree: params.tree_id, row: () => notice },
       reason: t("请等待取消回执或在原会话的「通知与回执」中核实子任务调用。",
         "Wait for the cancellation receipt or check the subtask in the original conversation’s Notifications and receipts."),
     }));

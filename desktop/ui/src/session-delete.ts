@@ -319,8 +319,9 @@ export function createSessionDelete(session: ThreadSession, notice: (params: Del
     update();
   };
   function updateBlockers() {
-    return [...receipts.values()].filter(r => r.state === "pending" || r.state === "verify").map(({ params }) => ({
+    return [...receipts.values()].filter(r => r.state === "pending" || r.state === "verify").map(({ params, text }) => ({
       location: params.workspace + " · " + params.tree_id,
+      target: { kind: "archive" as const, row: () => text },
       reason: t("请等待删除回执或在设置的归档页核实。", "Wait for the deletion receipt or verify it under Archive in Settings."),
     }));
   }

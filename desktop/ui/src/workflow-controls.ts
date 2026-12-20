@@ -120,12 +120,14 @@ export function createWorkflowControls(session: ThreadSession) {
       && session.directoryKey(draft.workspace) === session.directoryKey(view.workspace)) return draft;
   }
 
-  function pruneDrafts() {
+  function expired(draft: InputDraft) {
     const { connection } = session;
-    for (const draft of drafts) {
-      if (session.isRemoved(draft.tree) || session.isArchived(draft.tree)
-        || connection.status === "connected" && connection.negotiated.instance_id !== draft.instance) drafts.delete(draft);
-    }
+    return session.isRemoved(draft.tree) || session.isArchived(draft.tree)
+      || connection.status === "connected" && connection.negotiated.instance_id !== draft.instance;
+  }
+
+  function pruneDrafts() {
+    for (const draft of drafts) if (expired(draft)) drafts.delete(draft);
   }
 
   function workflowFinished(tree: string) {
@@ -402,13 +404,14 @@ export function createWorkflowControls(session: ThreadSession) {
     status(active);
   }
   function updateBlockers() {
-    pruneDrafts();
     const blockers = [...receipts.values()].filter(r => r.status === "sending" || r.status === "unknown").map(r => ({
       location: r.workspace + " · " + r.tree,
+      target: { kind: "progress" as const, workspace: r.workspace, tree: r.tree },
       reason: t("请等待回执或在群星进度中核实原决策。", "Wait for a receipt or verify the original decision in workflow progress."),
     }));
-    for (const { workspace, tree, inputs } of drafts) blockers.push({
+    for (const { workspace, tree, inputs } of [...drafts].filter(draft => !expired(draft))) blockers.push({
       location: [workspace, tree, ...inputs.keys()].join(" · "),
+      target: { kind: "progress", workspace, tree },
       reason: t("请回到群星进度的“调整参数”，处理或清空这些节点的下次输入。",
         "Open Adjust parameters in Stars progress to review or clear the next input for these nodes."),
     });

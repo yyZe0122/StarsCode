@@ -3,6 +3,7 @@ import { t } from "./i18n";
 import type { ThreadSession } from "./session";
 import { element, uncertainWrites } from "./turn";
 import type { BridgeError, RewindScope } from "./types";
+import type { UpdateBlocker } from "./update-target";
 
 type Target = { method: "root_worktree_create"; worktree_id: string; project_root: string }
   | { method: "root_worktree_clean"; worktree_id: string }
@@ -11,7 +12,7 @@ type Check = { session: ThreadSession; origin_instance: string; target: Target }
 
 // Keep only the original address and the verification hint in this window.
 // Two attempts at the same target must never release each other's lock.
-const pending = new Set<{ location: string; reason: string }>();
+const pending = new Set<UpdateBlocker>();
 let generation = 0;
 
 export function operationCheckpoint() {
@@ -56,10 +57,10 @@ async function readOriginal({ origin_instance, target }: Check, request_id: stri
 
 export function rememberOperation(location: string, reason: string, id?: string, check?: Check) {
   const request = id && /^[A-Za-z0-9_.:-]{1,64}$/.test(id) ? id : "";
-  const item = { location, reason };
+  const row = element("section", "", "operation-receipt");
+  const item: UpdateBlocker = { location, reason, target: { kind: "receipts", row: () => row } };
   pending.add(item);
   const number = ++generation;
-  const row = element("section", "", "operation-receipt");
   const label = element("p", location + " · " + (request || "#" + number) + "\n" + reason);
   label.setAttribute("role", "alert");
   const unlock = element("button", t("已核实原请求，解除锁定", "I verified the original request · Unlock"), "quiet");

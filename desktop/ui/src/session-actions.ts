@@ -879,7 +879,7 @@ function initSessionActions(session: ThreadSession, openTree: OpenTree) {
   }
   function updateBlockers() {
     const blockers = deletion.updateBlockers();
-    for (const tree of changes.keys()) blockers.push({ location: tree,
+    for (const [tree, row] of changes) blockers.push({ location: tree, target: { kind: "archive", row: () => row },
       reason: t("请等待会话操作回执或核实原请求后解锁。", "Wait for the conversation action or verify the original request before unlocking.") });
     return blockers;
   }

@@ -1425,6 +1425,10 @@ test("an unknown receipt stays locked through reconnect until an exact refusal a
   const { session, calls, get } = env;
   assert.doesNotMatch(get("interaction-receipts").textContent, /private draft/);
   assert.match(cards.updateBlockers()[0].reason, /verify unconfirmed responses/);
+  const destination = cards.updateBlockers()[0].target;
+  assert.equal(destination.kind, "receipts");
+  assert.equal(destination.tree, tree_id);
+  assert.ok(get("interaction-receipts").contains(destination.row()));
   const connection = session.connection;
   session.connection = { status: "disconnected" };
   cards.update();

@@ -5,6 +5,7 @@ import { supportsSessionStatus, validSessionStatus } from "./protocol-helpers";
 import type { ThreadSession } from "./session";
 import type { ConnectionState, SessionState, SessionSummary, TreeKind, WorkflowSessionSummary } from "./types";
 import type { WorkflowSnapshot } from "./workflow-stream";
+import type { UpdateBlocker } from "./update-target";
 import { ended, graphStatus, permitted, workflowSessionPages } from "./workflow-summaries";
 
 type Status = SessionState | WorkflowSessionSummary["status"];
@@ -304,11 +305,12 @@ export function createDesktopNotifications(session: ThreadSession) {
   // are disabled. Only a known active task blocks here. Native code still
   // waits for the paired Core process to exit.
   function updateBlockers() {
-    const blockers: { location: string; reason: string }[] = [];
+    const blockers: UpdateBlocker[] = [];
     const root = session.root;
     if (root && (root.state === "running" || root.pending.length)
         && (!active.has(root.tree_id) || known.get(root.tree_id)!.phase === "unknown")) blockers.push({
       location: session.workspace + " · " + root.tree_id,
+      target: { kind: session.workflowTree ? "progress" : "conversation", workspace: session.workspace, tree: root.tree_id },
       reason: t("请处理待项并等待当前轮次结束。", "Resolve pending items and wait for the current turn to finish."),
     });
     for (const id of active) {
@@ -316,6 +318,7 @@ export function createDesktopNotifications(session: ThreadSession) {
       if (task.phase === "unknown" || session.isRemoved(id) || session.isArchived(id)) continue;
       blockers.push({
         location: [task.kind === "workflow" ? t("群星", "Stars") : "Agent", task.workspace, id].join(" · "),
+        target: { kind: task.kind === "workflow" ? "progress" : "conversation", workspace: task.workspace, tree: id },
         reason: task.phase === "attention" ? t("请打开会话处理待项，或刷新列表核实状态。",
           "Open the conversation to handle pending items or refresh the list to check its status.")
           : t("请等待任务结束，再打开会话或刷新列表核实。", "Wait for the task to finish, then open the conversation or refresh the list."),

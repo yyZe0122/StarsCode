@@ -1173,8 +1173,12 @@ export function createInteractions(session: ThreadSession, viewer: MediaViewer, 
   }
   function updateBlockers() {
     const owners = new Map<string, string>();
+    const notes = new Map<string, HTMLElement>();
     const gates = new Map<string, string>();
-    for (const { tree, workspace } of reminders.values()) owners.set(tree, workspace);
+    for (const [note, { tree, workspace }] of reminders) {
+      owners.set(tree, workspace);
+      notes.set(tree, note);
+    }
     for (const state of states.values()) {
       // The reminder protects an unknown response even after retirement,
       // until the user verifies and dismisses it.
@@ -1182,6 +1186,8 @@ export function createInteractions(session: ThreadSession, viewer: MediaViewer, 
       if (state.feedback && !state.write) gates.set(state.tree, state.feedback.gate);
     }
     return [...owners].map(([tree, workspace]) => ({ location: workspace + " · " + tree,
+      target: notes.has(tree) ? { kind: "receipts" as const, workspace, tree, row: () => notes.get(tree) }
+        : { kind: gates.has(tree) ? "progress" as const : "conversation" as const, workspace, tree },
       reason: gates.has(tree) ? t("请回到群星人工门 " + gates.get(tree) + "，核对返工意见并处理审批。",
         "Return to Stars human gate " + gates.get(tree) + " to review the feedback and resolve the approval.")
       : t("请在原会话处理审批或提问，并核实未确认的应答回执。",

@@ -257,6 +257,7 @@ export class MediaViewer {
   private readonly exports = new Set<ExportRecord>();
   updateBlockers() {
     return [...this.exports].filter(r => r.status === "pending" || r.status === "unknown").map(r => ({
+      target: { kind: "receipts" as const, workspace: r.workspace, row: () => this.records },
       location: r.workspace, reason: t("请等待图片另存回执或核实原目标文件。", "Wait for the image save receipt or verify the original target file."),
     }));
   }

@@ -33,7 +33,8 @@ const edits: Record<Op, [string, string]> = {
 const writes = new Map<string, { workspace: string; notice: HTMLElement }>();
 
 export function sharedUpdateBlockers() {
-  return [...writes].map(([tree, { workspace }]) => ({ location: workspace + " · " + tree,
+  return [...writes].map(([tree, { workspace, notice }]) => ({ location: workspace + " · " + tree,
+    target: { kind: "receipts" as const, workspace, tree, row: () => notice },
     reason: t("请等待共享资料回执，结果未知时在原会话的「通知与回执」中核实。",
       "Wait for the shared context receipt or verify it in the original conversation’s Notifications and receipts.") }));
 }
