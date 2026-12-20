@@ -2,6 +2,7 @@ import { choiceButton, choiceMenu, modelActions, modelClose } from "./choice";
 import { t } from "./i18n";
 import { readCatalog, resolveCatalogItem, type ModelItem } from "./model-candidates";
 import { createModelChoice } from "./model-choice";
+import { verifyOfficialEffort } from "./official-effort";
 import { element } from "./turn";
 import type { CatalogView, Negotiated, WorkflowNodeKind } from "./types";
 import { validWorkflowModel } from "./workflow-types";
@@ -51,9 +52,7 @@ export function workflowModelChoice(options: Field) {
   if (ack.capabilities.includes("profiles")) {
     const picker = createModelChoice({
       ack, view, current, label, effortMode: "inherit", manual: valid, canCreate: true,
-      // Only the existing graph and launch entries may discover on an
-      // explicit instance click. A pending decision is a continuation.
-      discover: !amend, continuation: !!amend,
+      continuation: !!amend,
       value: () => options.value() ?? {},
       allowDriver: driver => driver !== "antigravity" && (!amend || kind !== "star" || driver === "native"),
       allow: item => valid(item.model) && !restriction(kind, item, amend),
@@ -102,9 +101,16 @@ export async function verifyWorkflowModels(ack: Negotiated, view: CatalogView, c
   if (!models.length) return true;
   if (!ack.capabilities.includes("profiles")) return models.every(({ pick }) => !pick.driver);
   const page = await readCatalog(view, current).catch(() => undefined);
-  return !!page && current() && models.every(({ kind, pick }) => {
+  if (!page || !current()) return false;
+  for (const { kind, pick } of models) {
     const item = resolveCatalogItem(page, pick.model);
-    return !!item && (!pick.driver || item.driver === pick.driver) && (!pick.configured || item.configured)
-      && !restriction(kind, item, amend);
-  });
+    if (!item || pick.driver && item.driver !== pick.driver || pick.configured && !item.configured
+      || restriction(kind, item, amend)) return false;
+    // Only the selected supervisor is a launch target. Never probe graph
+    // declarations, future children, or amendments of a running snapshot.
+    if (!amend && view === "running" && kind === "star") {
+      if (!await verifyOfficialEffort({ ack, current }, { driver: item.driver, model: item.model, basis: page.basis })) return false;
+    }
+  }
+  return current();
 }

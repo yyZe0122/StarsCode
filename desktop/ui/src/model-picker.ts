@@ -92,6 +92,7 @@ export function createModelPicker(session: ThreadSession, currentDraft: () => Dr
 
   function update() {
     if (active && !active()) menu.hidePopover();
+    else directory?.refreshOptions();
   }
 
   function close() {
@@ -184,7 +185,7 @@ export function createModelPicker(session: ThreadSession, currentDraft: () => Dr
       ack, current: owner, readOnly, continuation: !!selectedTree, view: "running", value,
       manual: validAmendmentModel,
       effortMode: selectedTree && effortLocked !== false ? "inherit" : "turn",
-      discover: !selectedTree, canCreate: true,
+      discover: true, canCreate: true,
       allow: item => admission(item, source, draft, ack, profiled, takeover).state !== "blocked",
       describe(item) {
         const decision = admission(item, source, draft, ack, profiled, takeover);
@@ -197,7 +198,7 @@ export function createModelPicker(session: ThreadSession, currentDraft: () => Dr
         input.focus({ preventScroll: true });
       },
     };
-    directory = modelChoiceDirectory({ ...options, current: valid }, close, provider => {
+    directory = modelChoiceDirectory(options, { trigger, close, current: valid }, provider => {
       if (!valid()) return;
       close();
       requestModelCreation(options, provider, () => trigger.focus({ preventScroll: true }), problem);

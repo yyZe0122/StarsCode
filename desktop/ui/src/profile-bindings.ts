@@ -2,7 +2,8 @@ import { supportsMethod } from "./protocol-helpers";
 import { config_get, type WriteGuard } from "./bridge";
 import { t } from "./i18n";
 import { readCatalog, resolveCatalogItem, type ModelItem } from "./model-candidates";
-import { profileEffortValues } from "./model-choice";
+import { officialEffortDriver, validThoughtLevel } from "./effort";
+import { verifyOfficialEffort, type EffortSource } from "./official-effort";
 import { httpProtocol } from "./model-presets";
 import type { CatalogCapabilities, Negotiated, ProfileCandidate, ProfileV1 } from "./types";
 
@@ -53,13 +54,13 @@ export function candidateProblem({ driver, model, effort }: ProfileCandidate) {
     return t("请选择模型，完整引用须为实例 ID/模型键，两段首尾不能留空白。",
       "Choose a model. Use instance ID/model key without leading or trailing spaces in either part.");
   }
-  if (effort && !(driver === "native" ? validPart(effort) : profileEffortValues(driver).includes(effort))) {
+  if (effort !== undefined && !(driver === "native" ? validPart(effort) : officialEffortDriver(driver) && validThoughtLevel(effort))) {
     return t("请清除不支持的强度或改选有效档位。", "Remove the unsupported effort or select a valid level.");
   }
   return "";
 }
 
-export type ModelEvidence = { configured: boolean; listedEffort: boolean };
+export type ModelEvidence = { configured: boolean; listedEffort: boolean; effortSource?: EffortSource };
 
 // Read one complete saved view for the entire ordered list, including rows
 // retained from disk. A manual reference cannot bypass a closed model table.
@@ -85,7 +86,10 @@ export async function verifyProfile(profile: ProfileV1, { ack, current }: WriteG
     }
     const problem = bindingProblem(profile, ack, driver, item);
     if (problem) return prefix + problem;
-    if (effort && (item?.efforts?.length || evidence[index].listedEffort) && !item?.efforts?.includes(effort)) {
+    const { listedEffort, effortSource } = evidence[index];
+    if (effort && (effortSource
+      ? !await verifyOfficialEffort({ ack, current }, { driver, model, effort, source: effortSource, basis: "saved", profile: true })
+      : (listedEffort || !officialEffortDriver(driver) && item?.efforts?.length) && !item?.efforts?.includes(effort))) {
       return prefix + t("此模型的档位清单已变化，请核对原值并重新选择。", "The effort list changed. Check the original level and choose again.");
     }
     // Catalog capabilities omit the Native protocol and the ACP product.

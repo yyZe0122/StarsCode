@@ -3,6 +3,7 @@ export type { ProfileId, ProfileRevision, ProfileScope, ProfileState, ProfileKin
 export { mediaChunkOrCommitErrorCodes, mediaUploadErrorCodes, mediaExportErrorCodes, profileWriteErrorCodes, profileStartErrorCodes, profileErrorCodes } from "./types";
 
 import { t } from "./i18n";
+import { effortLabel } from "./effort";
 
 export function usesProfileCandidates(profile: ProfileModels) {
   return "fallbacks" in profile || "effort" in profile.binding;
@@ -13,7 +14,7 @@ export function profileUsesAntigravity(profile: ProfileModels) {
 }
 
 export function candidateLabel({ driver, model, effort }: ProfileCandidate, index: number) {
-  return (index ? t("备用 ", "Fallback ") + index : t("首选", "Preferred")) + " · " + driver + " · " + model + t(" · 强度 ", " · Effort ") + (effort || t("继承", "Inherited"));
+  return (index ? t("备用 ", "Fallback ") + index : t("首选", "Preferred")) + " · " + driver + " · " + model + t(" · 强度 ", " · Effort ") + (effort ? effortLabel(driver, effort) : t("继承", "Inherited"));
 }
 
 export function profileModelLabels(profile: ProfileModels, showEffort = false) {

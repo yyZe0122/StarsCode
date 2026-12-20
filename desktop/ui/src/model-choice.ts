@@ -2,6 +2,7 @@ import { supportsMethod } from "./protocol-helpers";
 import { choiceButton, choiceMenu, modelClose } from "./choice";
 import { agentNames, driverAgent, markModel } from "./agent-mark";
 import { t } from "./i18n";
+import { effortLabel } from "./effort";
 import { createModelDirectory, readCatalog, rememberModel, type Candidate, type ModelItem } from "./model-candidates";
 import { element } from "./turn";
 import type { CatalogView, Negotiated } from "./types";
@@ -39,10 +40,23 @@ export interface ModelCreationRequest {
   onCancel(): void;
 }
 
+export interface ModelPromptRequest {
+  ack: Negotiated;
+  selection: ModelSelection;
+  revision: string;
+  trigger: HTMLButtonElement;
+  current(): boolean;
+}
+
 let creator: ((request: ModelCreationRequest) => void) | undefined;
+let promptEditor: ((request: ModelPromptRequest) => void) | undefined;
 
 export function registerModelCreator(open: (request: ModelCreationRequest) => void) {
   creator = open;
+}
+
+export function registerModelPromptEditor(open: (request: ModelPromptRequest) => void) {
+  promptEditor = open;
 }
 
 function canCreate({ ack, canCreate, readOnly }: ModelChoiceOptions) {
@@ -113,28 +127,22 @@ function effortChoices({ ack, effortMode }: ModelChoiceOptions, item: Candidate)
   const preference = effortMode === "preference" && has("profiles") && (item.driver === "native"
     || (item.driver === "codex" || item.driver === "claude") && has("profiles") && has("inspection")
     || item.driver === "acp" && has("core") && has("profiles"));
-  const levels = preference && item.reported ? item.reported : turn || profile || preference ? item.efforts ?? [] : [];
-  const custom = !levels.length && (profile || preference) && (item.driver === "native"
-    ? item.protocol === "openai-chat" || item.protocol === "openai-responses"
-    : profile && (item.driver === "codex" || item.driver === "claude"));
+  const levels = turn || profile || preference ? item.efforts ?? [] : [];
+  const custom = !levels.length && (profile || preference) && item.driver === "native"
+    && (item.protocol === "openai-chat" || item.protocol === "openai-responses");
   return { levels, custom };
 }
 
-// These are the spellings accepted by the profile format. Only the catalog
-// can say which ones are available for a particular model and account.
-const commonEfforts = ["low", "medium", "high", "xhigh", "max"];
-const codexEfforts = ["none", "minimal", ...commonEfforts, "ultra", "persistent"];
-export function profileEffortValues(driver: string): readonly string[] {
-  return driver === "codex" ? codexEfforts : driver === "claude" ? commonEfforts : [];
-}
-
 function validCustom(driver: string, value: string) {
-  if (driver === "native") return !!value && value.trim() === value && !/[\p{Cc}\p{Cs}]/u.test(value);
-  return profileEffortValues(driver).includes(value);
+  return driver === "native" && !!value && value.trim() === value && !/[\p{Cc}\p{Cs}]/u.test(value);
 }
 
-export function modelChoiceDirectory(options: ModelChoiceOptions, close: () => void, create: (provider?: string) => void) {
-  const { ack, view, current, manual, effortMode } = options;
+export function modelChoiceDirectory(options: ModelChoiceOptions,
+  menu: { trigger: HTMLButtonElement; close(): void; current(): boolean }, create: (provider?: string) => void) {
+  const { ack, view, manual, effortMode } = options;
+  const { trigger, close, current } = menu;
+  const instance = ack.instance_id;
+  const edit = promptEditor;
   const value = valueOf(options);
   const selected = (item: ModelItem) => matches(value, item);
   const staged = (item: ModelItem) => selected(item) ? value.effort : undefined;
@@ -149,7 +157,8 @@ export function modelChoiceDirectory(options: ModelChoiceOptions, close: () => v
     options.onPick(selection(item, effort), item);
   }
   return createModelDirectory({
-    ack, view, current, close, continuation: !!options.continuation, readOnly: !!options.readOnly, discover: !!options.discover,
+    ack, view, current, close, continuation: !!options.continuation, readOnly: !!options.readOnly, discover: options.discover ?? true,
+    ...(value.model && { selectedModel: value.model, selected: item => matches(value, item) }),
     ...(options.allowDriver && { allowDriver: options.allowDriver }),
     inspect: effortMode === "profile" || effortMode === "preference",
     allowManual(item) {
@@ -157,6 +166,15 @@ export function modelChoiceDirectory(options: ModelChoiceOptions, close: () => v
       return allowed(options, item) && (!effort || verified(item, effort, item.efforts ?? []));
     },
     ...(canCreate(options) && { create }),
+    ...(edit && { editPrompt(item, revision) {
+      if (!current() || instance !== ack.instance_id || !allowed(options, item)) return;
+      close();
+      // The source outlives its popover. Editing never commits a choice or
+      // changes the recent-model list.
+      edit({ ack, selection: selection(item), revision, trigger,
+        current: () => instance === ack.instance_id && trigger.isConnected && !trigger.matches(":disabled")
+          && !trigger.closest("[hidden], [inert]") && options.current() });
+    } }),
     ...(manual && ack.capabilities.includes("profiles") && { manual: {
       valid: manual,
       select(_model: string, item?: ModelItem) {
@@ -173,12 +191,13 @@ export function modelChoiceDirectory(options: ModelChoiceOptions, close: () => v
       const preference = item.preference;
       const tags = [agentNames[driverAgent(item.driver, item.agent)], item.source, item.name, item.model === main && t("主模型", "Main model"),
         !item.requiresSave && options.describe?.(item), !item.requiresSave && effortMode === "inherit" && inherit,
-        effort && (verified(item, effort, levels) ? effort : effort + " · " + unverified),
-        preference && t("偏好 ", "Preference ") + preference + (item.efforts?.includes(preference) ? "" : " · " + unverified)];
+        effort && (verified(item, effort, levels) ? effortLabel(item.driver, effort) : effort + " · " + unverified),
+        preference && t("偏好 ", "Preference ") + (item.efforts?.includes(preference) ? effortLabel(item.driver, preference) : preference + " · " + unverified)];
       button.append(element("bdi", item.model, "model-ref"), element("span", tags.filter(Boolean).join(" · "), "model-info"));
       // Clicking the row commits a new target with inheritance. Re-selecting
       // the current one never silently drops a stored, unverified override.
       button.onclick = () => {
+        if (!button.isConnected) return;
         if (effort && !verified(item, effort, levels)) {
           button.parentElement?.querySelector<HTMLButtonElement>(".model-more")?.click();
           return;
@@ -198,22 +217,13 @@ export function modelChoiceDirectory(options: ModelChoiceOptions, close: () => v
         panel.append(element("h3", title), element("bdi", item.model));
         if (effort && !verified(item, effort, levels)) panel.append(element("p", effort + " · " + unverified));
         for (const step of ["", ...levels]) {
-          const button = choiceButton(step || inherit);
+          const button = choiceButton(step ? effortLabel(item.driver, step, item.defaultEffort) : inherit);
+          if (step) button.title = step;
           if (step === (effort ?? "") && (!effort || verified(item, effort, levels))) button.setAttribute("aria-current", "true");
-          button.onclick = () => pick(item, step);
+          button.onclick = () => { if (button.isConnected) pick(item, step); };
           panel.append(button);
         }
-        if (custom && item.driver !== "native") {
-          const more = element("details");
-          more.append(element("summary", t("高级 · 指定协议值", "Advanced · Protocol value")),
-            element("p", t("该模型未报告档位。选用前请确认账号支持。", "No reported levels. Check that your account supports this value.")));
-          for (const step of profileEffortValues(item.driver)) {
-            const button = choiceButton(step);
-            button.onclick = () => pick(item, step);
-            more.append(button);
-          }
-          panel.append(more);
-        } else if (custom) {
+        if (custom) {
           const more = element("details");
           const input = element("input");
           input.value = effort ?? "";
@@ -239,6 +249,7 @@ export function modelChoiceDirectory(options: ModelChoiceOptions, close: () => v
 export function createModelChoice(options: ModelChoiceOptions) {
   const title = options.label ?? t("选择模型", "Choose model");
   let generation = 0;
+  let openDirectory: ReturnType<typeof modelChoiceDirectory> | undefined;
   let value = options.value;
   const read = () => typeof value === "function" ? value() : value;
   const status = element("small", "", "choice-receipt");
@@ -260,7 +271,7 @@ export function createModelChoice(options: ModelChoiceOptions) {
         refresh();
       },
     };
-    const directory = modelChoiceDirectory({ ...source, current: () => live() && current() }, field.close, provider => {
+    const directory = modelChoiceDirectory(source, { ...field, current: () => live() && current() }, provider => {
       if (!live() || !current()) return;
       field.close();
       requestModelCreation(source, provider, field.focus, message => { status.textContent = message; });
@@ -268,14 +279,19 @@ export function createModelChoice(options: ModelChoiceOptions) {
     const header = element("div", "", "model-header");
     header.append(element("h3", title), modelClose(field.close));
     menu.append(header, directory.root, directory.actions);
+    openDirectory = directory;
     void directory.load();
-    return directory.close;
+    return () => {
+      openDirectory = undefined;
+      directory.close();
+    };
   });
   field.menu.classList.add("model-picker", "model-menu");
   field.root.append(status);
   function refresh() {
+    openDirectory?.refreshOptions();
     const { driver, model, effort } = read();
-    field.trigger.textContent = model ? [model, effort ?? inherit].join(" · ") : title;
+    field.trigger.textContent = model ? [model, effort ? effortLabel(driver ?? "", effort) : inherit].join(" · ") : title;
     const agent = driver ? driverAgent(driver) : undefined;
     field.trigger.title = [title, agent && agentNames[agent], model, effort].filter(Boolean).join(" · ");
     field.trigger.setAttribute("aria-label", field.trigger.title);

@@ -1,9 +1,14 @@
 import { supportsMethod } from "./protocol-helpers";
+import { iconButton, iconReason } from "./star-icons";
+import { bindContextMenu, controlItem, copyItem, copyModel } from "./context-menu";
 import { t } from "./i18n";
 import { failureCapsule, failureOf } from "./failure";
 import { agentNames, driverAgent, markModel } from "./agent-mark";
 import { config_catalog, config_get } from "./bridge";
-import { canDiscover, discoverSaved, httpCredentialsReady, localProduct } from "./discovery-cache";
+import { cachedOfficial, canDiscover, httpCredentialsReady, localProduct, permittedInspection } from "./discovery-cache";
+import { watchInspection } from "./foreground-inspections";
+import { officialEffortDriver, offlineEffort } from "./effort";
+import type { EffortSource } from "./official-effort";
 import { validBaseURL } from "./first-setup";
 import { httpProtocol, localModels, officialProducts, presetFor, presets, productFor } from "./model-presets";
 import { officialSummary } from "./official-discovery";
@@ -54,7 +59,9 @@ function identity(item: Pick<CatalogItem, "driver" | "model" | "provider_id">) {
   return JSON.stringify([item.driver, item.model ?? item.provider_id + "/"]);
 }
 
-export type ModelItem = CatalogItem & { model: string; configured?: boolean; requiresSave?: true };
+export type ModelItem = CatalogItem & {
+  model: string; configured?: boolean; requiresSave?: true; effortSource?: EffortSource; defaultEffort?: string;
+};
 
 export function resolveCatalogItem(page: CatalogPage, model: string): ModelItem | undefined {
   const slash = model.indexOf("/");
@@ -87,7 +94,7 @@ export function sameModel(a: Pick<TurnModel, "model" | "driver">, b: Pick<TurnMo
   return a.model === b.model && a.driver === b.driver;
 }
 
-export type Candidate = ModelItem & { source: string; configured: boolean; agent?: string; protocol?: string; preference?: string; reported?: string[] };
+export type Candidate = ModelItem & { source: string; configured: boolean; agent?: string; protocol?: string; preference?: string };
 
 function candidates(page: CatalogPage, instance: CatalogItem | undefined, local: readonly string[], remote: string[],
   official: ReadonlyMap<string, OfficialModel>) {
@@ -111,13 +118,13 @@ function candidates(page: CatalogPage, instance: CatalogItem | undefined, local:
           : t("账号发现 · 需添加后选用", "Account model · Add before use") });
     }
     if (!instance.manual) return rows;
-    for (const { id, name, efforts } of official.values()) {
+    for (const { id, name } of official.values()) {
       const model = provider_id + "/" + id;
       const key = identity({ driver, model, provider_id });
       const saved = rows.get(key);
       const source = saved ? t("已配置 · 程序返回", "Configured · Reported by program") : t("程序返回", "Reported by program");
       rows.set(key, { ...(saved ?? { model, provider_id, driver, capabilities, manual: true, configured: false }),
-        name: name ?? saved?.name ?? "", source, ...(efforts && { reported: efforts }) });
+        name: name ?? saved?.name ?? "", source });
     }
     const source = driver === "acp" && local.includes("@default") ? t("程序默认", "Program default") : t("离线建议", "Offline suggestions");
     for (const id of local) {
@@ -130,6 +137,7 @@ function candidates(page: CatalogPage, instance: CatalogItem | undefined, local:
 }
 
 const memory = new Map<string, string[]>();
+const failedPreferences = new Set<string>();
 
 function preference(key: "favorites" | "recent") {
   const storage = "starscode.models." + key;
@@ -147,7 +155,12 @@ function preference(key: "favorites" | "recent") {
     if (!remove) next.unshift(id);
     if (key === "recent") next.length = Math.min(32, next.length);
     memory.set(storage, next);
-    try { localStorage.setItem(storage, JSON.stringify(next)); } catch { /* Keep the window's list. */ }
+    try {
+      const data = JSON.stringify(next);
+      localStorage.setItem(storage, data);
+      if (localStorage.getItem(storage) !== data) throw new Error();
+      failedPreferences.delete(storage);
+    } catch { failedPreferences.add(storage); }
   }
   return { keys, record };
 }
@@ -167,14 +180,17 @@ interface Directory {
   continuation?: boolean;
   manual?: { valid(model: string): boolean; select(model: string, item?: ModelItem): void };
   discover?: boolean;
+  selectedModel?: string;
+  selected?(item: ModelItem): boolean;
   inspect?: boolean;
   details?(item: Candidate): ((custom: (action?: HTMLButtonElement) => void) => HTMLElement) | undefined;
   allowManual?(item: ModelItem): boolean;
   create?(provider?: string): void;
+  editPrompt?(item: Candidate, revision: string): void;
 }
 
 export function createModelDirectory({ ack, view, close: dismiss, current, row, allowDriver, readOnly, continuation, manual,
-  discover = true, inspect, details, create, allowManual }: Directory) {
+  discover = true, selectedModel, selected: matchesSelection, inspect, details, create, allowManual, editPrompt }: Directory) {
   const root = element("section", "", "model-directory");
   const body = element("div", "", "model-browser");
   const sidebar = element("nav", "", "model-sidebar");
@@ -204,14 +220,18 @@ export function createModelDirectory({ ack, view, close: dismiss, current, row, 
   const list = element("ul", "", "model-list");
   const nav = element("div", "", "model-navigation");
   const count = element("span");
-  const refresh = button(t("刷新", "Refresh"));
+  const refresh = iconButton(button(""), "refresh", t("刷新模型目录", "Refresh model catalog"));
   const existing = button(t("添加到已有实例", "Add to instance"));
   const fresh = button(t("新建连接", "New connection"));
   nav.append(count, refresh);
   if (create) nav.append(existing, fresh);
   center.append(entry, context, list);
   body.append(sidebar, center, side);
-  root.append(body, status, nav);
+  const preferenceWarning = element("small", t("收藏或最近选用仅在本窗保留，无法写入本机偏好。",
+    "Favorites or recent choices are kept in this window only. Local storage failed."));
+  preferenceWarning.setAttribute("role", "status");
+  preferenceWarning.hidden = !failedPreferences.size;
+  root.append(body, status, nav, preferenceWarning);
 
   let page: CatalogPage | undefined;
   let revision: string | undefined;
@@ -223,17 +243,23 @@ export function createModelDirectory({ ack, view, close: dismiss, current, row, 
   let official = new Map<string, OfficialModel>();
   let efforts = new Map<string, string>();
   let request = 0;
+  let promptRequest = 0;
   let pending: AbortController | undefined;
+  let inspection: ReturnType<typeof watchInspection> | undefined;
   let loading = false;
   let section: "all" | "favorites" | "recent" = "all";
   let highlighted: HTMLButtonElement | undefined;
+  let manualItem: ModelItem | undefined;
   const live = () => root.isConnected && current();
   const canRead = () => ack.capabilities.includes("profiles");
-  const manage = () => (discover || inspect) && !continuation && !readOnly
+  const manage = () => (discover || inspect) && !readOnly
     && canRead() && supportsMethod(ack, "config_apply");
+  const canEditPrompt = () => !!editPrompt && !readOnly && supportsMethod(ack, "model_rule_save");
 
   function reset() {
     request++;
+    inspection?.dispose();
+    inspection = undefined;
     pending?.abort();
     pending = undefined;
     instance = undefined;
@@ -286,10 +312,50 @@ export function createModelDirectory({ ack, view, close: dismiss, current, row, 
     else dismiss();
   }
 
+  function selection() {
+    if (!page || !selectedModel) return;
+    const item = resolveCatalogItem(page, selectedModel);
+    if (item && (!matchesSelection || matchesSelection(item)) && (!allowDriver || allowDriver(item.driver))) return item;
+  }
+
+  let displayed: ReturnType<typeof cachedOfficial>;
+  function currentReport() {
+    if (document.hidden || !discover || !manage() || !page || !revision) return;
+    const target = instance ?? selection();
+    if (target && officialEffortDriver(target.driver)) return cachedOfficial(ack, target.provider_id, target.driver, revision, page.basis);
+  }
+
+  // A completed foreground refresh can update the open menu without a
+  // catalog reload, a new inspection, or invalidating a draft confirmation.
+  function refreshOptions() {
+    if (!live() || loading || pending || document.hidden) return;
+    const latest = currentReport();
+    if (latest === displayed) return;
+    if (instance) status.textContent = latest ? officialSummary(latest)
+      : t("程序选项待核实，保留本地候选。", "Program options unverified. Local candidates retained.");
+    filter();
+  }
+
   function filter() {
     const text = search.value;
     const needle = text.trim().toLowerCase();
-    const manualItem = page && manual?.valid(text) ? resolveCatalogItem(page, text) : undefined;
+    const report = currentReport();
+    displayed = report;
+    const reported = new Map(report?.models.map(model => [model.id, model]));
+    if (instance?.manual && officialEffortDriver(instance.driver)) official = reported;
+    const basis = page?.basis;
+    function withLevels<T extends ModelItem>(item: T): T {
+      if (!officialEffortDriver(item.driver)) return item;
+      if (!report || !basis || report.provider_id !== item.provider_id || report.product !== item.driver) {
+        return { ...item, efforts: item.efforts?.filter(level => offlineEffort(item.driver, level)) ?? [] };
+      }
+      const model = reported.get(item.model.slice(item.provider_id.length + 1));
+      return { ...item, efforts: model?.efforts ?? [],
+        ...(model?.default_effort && { defaultEffort: model.default_effort }),
+        ...(model && { effortSource: { ack, model: item.model, revision: report.expected_revision!, installation: report.installation_id!, basis } }) };
+    }
+    const manualRow = page && manual?.valid(text) ? resolveCatalogItem(page, text) : undefined;
+    manualItem = manualRow && withLevels(manualRow);
     apply.disabled = loading || !manual?.valid(text) || canRead() && !manualItem
       || !!manualItem && (!!allowDriver && !allowDriver(manualItem.driver) || !!allowManual && !allowManual(manualItem))
       || !!instance && !text.startsWith(instance.provider_id + "/");
@@ -312,7 +378,8 @@ export function createModelDirectory({ ack, view, close: dismiss, current, row, 
       rows.set(identity(manualItem), { ...manualItem, configured: false, source: t("手填 · 透传", "Manual · Pass-through") });
     }
     const main = page.main;
-    const choice = (item: Candidate) => {
+    const choice = (entry: Candidate) => {
+      const item = withLevels(entry);
       if (![item.provider_id, item.display_name, item.model, item.name, item.driver, item.source, item.efforts?.join(" ")]
         .join(" ").toLowerCase().includes(needle)) return;
       if (agent) item.agent = agent;
@@ -328,6 +395,38 @@ export function createModelDirectory({ ack, view, close: dismiss, current, row, 
       if (section !== "all" && pick.disabled) return;
       const pair = element("div", "", "model-row");
       pair.append(pick);
+      if (pick.disabled) pair.tabIndex = 0;
+      const catalog = page, version = request, savedRevision = revision;
+      const currentRow = () => live() && !loading && page === catalog && request === version && list.contains(pick);
+      bindContextMenu(pair, () => {
+        const items = [controlItem(pick, t("选用模型", "Select model"))];
+        const more = pair.querySelector<HTMLButtonElement>(".model-more");
+        const star = pair.querySelector<HTMLButtonElement>(".model-favorite");
+        if (more) items.push(controlItem(more, t("选择推理强度", "Choose reasoning effort")));
+        if (item.configured && !pick.disabled && savedRevision && canEditPrompt()) {
+          items.push(controlItem(pick, t("编辑提示词", "Edit prompt"), async () => {
+            const id = ++promptRequest;
+            const valid = () => id === promptRequest && currentRow() && !pick.disabled && canEditPrompt();
+            // A running catalog, a pass-through key or a matching display name
+            // cannot establish that this exact model is still configured.
+            const saved = await readCatalog("saved", valid, undefined, false).catch(() => undefined);
+            if (!valid()) return;
+            const exact = saved && resolveCatalogItem(saved, item.model);
+            const config = await config_get({ params: {} }).catch(() => undefined);
+            if (!valid()) return;
+            if (!exact?.configured || exact.provider_id !== item.provider_id || exact.driver !== item.driver
+              || config?.state !== "editable" || config.saved_revision !== savedRevision) {
+              status.textContent = t("无法核实已保存的模型，请刷新目录后重选。", "Could not verify the saved model. Refresh the catalog and choose again.");
+              return;
+            }
+            editPrompt!(item, savedRevision);
+          }));
+        }
+        if (star) items.push(controlItem(star, star.getAttribute("aria-pressed") === "true"
+          ? t("取消收藏", "Remove favorite") : t("收藏", "Favorite")));
+        items.push(copyModel(item.model));
+        return { items, current: currentRow };
+      });
       const detail = !pick.disabled && details?.(item);
       const highlight = () => {
         if (highlighted === pick || !live() || !list.contains(pick)) return;
@@ -342,22 +441,20 @@ export function createModelDirectory({ ack, view, close: dismiss, current, row, 
       pair.onpointerenter = event => { if (event.pointerType === "mouse" && !side.contains(document.activeElement)) highlight(); };
       if (!pick.disabled && item.configured) {
         const favorite = favorites.keys.includes(identity(item));
-        const star = button(favorite ? "★" : "☆", "quiet model-favorite");
-        star.title = (favorite ? t("取消收藏", "Remove favorite") : t("收藏", "Favorite")) + " · " + item.model;
-        star.setAttribute("aria-label", star.title);
+        const star = iconButton(button("", "quiet model-favorite"), "star",
+          (favorite ? t("取消收藏", "Remove favorite") : t("收藏", "Favorite")) + " · " + item.model);
         star.setAttribute("aria-pressed", String(favorite));
         star.onclick = () => {
           if (!live() || !list.contains(star)) return;
           favorites.record(item, favorite);
+          preferenceWarning.hidden = !failedPreferences.size;
           filter();
           search.focus();
         };
         pair.append(star);
       }
       if (detail) {
-        const more = button("›", "quiet model-more");
-        more.title = t("选择推理强度", "Choose reasoning effort") + " · " + item.model;
-        more.setAttribute("aria-label", more.title);
+        const more = iconButton(button("", "quiet model-more"), "next", t("选择推理强度", "Choose reasoning effort") + " · " + item.model);
         more.onclick = () => { highlight(); openDetails(); };
         pair.append(more);
       }
@@ -367,12 +464,11 @@ export function createModelDirectory({ ack, view, close: dismiss, current, row, 
     };
     if (instance && official.size) {
       const selected = instance;
-      const models = Array.from(rows.values(), item => {
-        const id = item.model.slice(selected.provider_id.length + 1);
+      const byId = new Map(Array.from(rows.values(), item => [item.model.slice(selected.provider_id.length + 1), item] as const));
+      const models = Array.from(new Set([...official.keys(), ...byId.keys()]), id => {
         const report = official.get(id);
         return { id, ...(report?.name && { name: report.name }), ...(report?.hidden && { hidden: true }) };
       });
-      const byId = new Map(Array.from(rows.values(), item => [item.model.slice(selected.provider_id.length + 1), item] as const));
       officialRows({ driver: instance.driver, models, efforts: new Map(), row: model => choice(byId.get(model.id)!) }).forEach(add);
     } else {
       const visible = section === "all" ? rows.values() : preference(section).keys.map(key => rows.get(key));
@@ -413,12 +509,13 @@ export function createModelDirectory({ ack, view, close: dismiss, current, row, 
     function tab(text: string, active: boolean, select: () => void) {
       const control = button(text);
       if (active) control.setAttribute("aria-current", "true");
-      control.onclick = event => {
+      const use = (event: MouseEvent | KeyboardEvent) => {
         if (!event.isTrusted || event.detail > 1 || !live() || !sidebar.contains(control)) return;
         select();
       };
+      control.onclick = use;
       sidebar.append(control);
-      return control;
+      return { control, use };
     }
     for (const [key, name] of [["all", t("全部", "All")], ["favorites", t("★ 收藏", "★ Favorites")],
       ["recent", t("最近选用", "Recent")]] as const) {
@@ -442,7 +539,12 @@ export function createModelDirectory({ ack, view, close: dismiss, current, row, 
       for (const item of group.values()) {
         const label = item.display_name && item.display_name !== item.provider_id
           ? item.display_name + " · " + item.provider_id : item.provider_id;
-        const control = tab(label, instance === item, () => { if (instance !== item) void enter(item); });
+        const { control, use } = tab(label, instance === item, () => { if (instance !== item) void enter(item); });
+        bindContextMenu(control, () => {
+          const items = [copyItem(t("复制实例 ID", "Copy instance ID"), item.provider_id)];
+          if (instance !== item) items.unshift(controlItem(control, t("查看实例候选", "View instance candidates"), use));
+          return { current: live, items };
+        });
         markModel(control, identity);
         control.title = agentNames[identity] + " · " + label;
         control.setAttribute("aria-label", control.title);
@@ -453,13 +555,26 @@ export function createModelDirectory({ ack, view, close: dismiss, current, row, 
   function showPage() {
     if (!page) return;
     const hint = readOnly ? t("当前目录只读", "Read-only catalog")
-      : continuation ? t("续聊仅显示本地候选，Core 核对原绑定", "Local suggestions only. Core verifies the original binding")
+      : continuation && !discover ? t("续聊仅显示本地候选，Core 核对原绑定", "Local suggestions only. Core verifies the original binding")
       : discover && manage() && (canDiscover(ack) || supportsMethod(ack, "provider_models_discover"))
         ? t("点实例查看候选，支持查询的来源可能联网", "Select an instance for suggestions. Supported sources may go online") : t("点实例查看本地候选", "Select an instance for local suggestions");
-    status.textContent = hint + (page.basis === "prospective" && !continuation ? t("。启动时会重新核对", ". Checked again at launch") : "");
+    const summary = hint + (page.basis === "prospective" && !continuation ? t("。启动时会重新核对", ". Checked again at launch") : "");
+    status.textContent = summary;
     count.textContent = sources[page.basis];
     categories();
     filter();
+    const item = selection();
+    if (!item || !discover || !manage() || !revision || !permittedInspection(ack, "models", item.driver)) return;
+    const token = request;
+    inspection = watchInspection({ ack, id: item.provider_id, driver: item.driver, revision, basis: page.basis, main: page.main,
+      current: () => token === request && live() && !!manage() }, "models", state => {
+      const message = state.status === "pending" ? t("正在获取模型…", "Fetching models…")
+        : state.status === "failed" ? inspectionProblem(state.error)
+        : state.status === "ready" ? "ids" in state.report ? discoverySummary(state.report) : officialSummary(state.report) : "";
+      status.textContent = message ? item.provider_id + " · " + message + " · " + summary : summary;
+      refreshOptions();
+    });
+    void inspection.refresh();
   }
 
   async function enter(item: CatalogItem, force = false) {
@@ -468,8 +583,9 @@ export function createModelDirectory({ ack, view, close: dismiss, current, row, 
     reset();
     const { provider_id, driver } = item;
     const id = request;
-    const valid = () => request === id && live() && !document.hidden && !context.hidden && !!manage();
+    const valid = () => request === id && live() && !context.hidden && !!manage();
     instance = item;
+    retry.textContent = t("重新获取", "Fetch again");
     context.hidden = false;
     categories();
     existing.disabled = !!allowDriver && !allowDriver(driver);
@@ -477,7 +593,7 @@ export function createModelDirectory({ ack, view, close: dismiss, current, row, 
     target.textContent = provider_id + " · " + driver;
     if (!again) search.value = "";
     search.focus();
-    const note = item.manual ? t("支持透传", "Pass-through supported") : t("只可选已配置的键，新增请到设置保存", "Only configured keys can be selected. Save new ones in Settings");
+    const note = item.manual ? t("支持透传", "Pass-through supported") : t("只可选已配置的键，新增请到设置创建", "Only configured keys can be selected. Create new ones in Settings");
     const tell = (message: string, source?: unknown) => {
       status.textContent = note + " · " + message;
       const failure = failureOf(source);
@@ -498,7 +614,8 @@ export function createModelDirectory({ ack, view, close: dismiss, current, row, 
     const controller = new AbortController();
     pending = controller;
     cancel.hidden = false;
-    let canRetry = discover && (driver === "native" ? supportsMethod(ack, "provider_models_discover") : canDiscover(ack));
+    let canRetry = discover && permittedInspection(ack, "models", driver);
+    let automatic = true;
     tell(t("正在核对本机配置…", "Checking local settings…"));
     try {
       const config = await config_get({ params: { provider_id } });
@@ -524,7 +641,7 @@ export function createModelDirectory({ ack, view, close: dismiss, current, row, 
           return;
         }
         const selected = localProduct(provider.driver, provider.auth_mode);
-        if (!discover || !selected || !canDiscover(ack) || !item.manual || allowDriver && !allowDriver(driver)) {
+        if (!discover || !selected || !canDiscover(ack) || allowDriver && !allowDriver(driver)) {
           tell(t("仅显示本地候选，不保证账号权限", "Local candidates only. Account access is unverified"));
           return;
         }
@@ -552,28 +669,51 @@ export function createModelDirectory({ ack, view, close: dismiss, current, row, 
           tell(t("本次连接没有发现权限", "This connection has no discovery permission"));
           return;
         }
-        tell(t("正在获取账号模型列表…", "Fetching account models…"));
+        automatic = !!preset;
+        if (!automatic && !force) {
+          retry.textContent = t("获取账号模型", "Fetch account models");
+          canRetry = true;
+          tell(t("自定义地址或请求头仅按需查询。", "Custom endpoints and headers are checked manually."));
+          return;
+        }
       } else {
         tell(t("仅显示本地候选，不查询账号", "Local candidates only. No account lookup"));
         return;
       }
       canRetry = true;
-      const report = await discoverSaved({ ack, provider, saved_revision: expected_revision, current: valid,
-        signal: controller.signal, ...(view === "running" && { runtime_revision: config.runtime_revision }) }, force);
-      if (!valid()) return;
-      if ("ids" in report) {
-        remote = report.ids;
-        tell(discoverySummary(report), report);
-      } else {
-        official = new Map(report.models.map(model => [model.id, model]));
-        tell(officialSummary(report), report);
-      }
-      filter();
+      pending = undefined;
+      inspection = watchInspection({ ack, id: provider_id, driver, revision: expected_revision, basis: page.basis, main: page.main,
+        current: valid }, "models", state => {
+        const querying = state.status === "pending";
+        cancel.hidden = !querying;
+        retry.hidden = querying;
+        if (!querying && document.activeElement === cancel) search.focus();
+        official.clear();
+        remote = [];
+        if (state.status === "ready") {
+          const { report } = state;
+          if ("ids" in report) {
+            remote = report.ids;
+            tell(discoverySummary(report), report);
+          } else {
+            official = new Map(report.models.map(model => [model.id, model]));
+            tell(officialSummary(report), report);
+          }
+        } else if (state.status === "failed") {
+          tell(inspectionProblem(state.error), state.error);
+        } else tell(querying ? t("正在获取模型…", "Fetching models…")
+          : t("仅显示本地候选", "Local candidates only"));
+        filter();
+      }, automatic);
+      await inspection.refresh(force);
     } catch (error) {
       if (valid() && (error as BridgeError)?.code === "config_conflict") return void load(0, true);
-      if (valid()) tell(inspectionProblem(error), error);
-    } finally {
       if (valid()) {
+        filter();
+        tell(inspectionProblem(error), error);
+      }
+    } finally {
+      if (valid() && pending === controller) {
         pending = undefined;
         if (document.activeElement === cancel) search.focus();
         cancel.hidden = true;
@@ -583,8 +723,10 @@ export function createModelDirectory({ ack, view, close: dismiss, current, row, 
   }
 
   function stop() {
-    if (!pending && !official.size && !remote.length) return;
+    if (!pending && !inspection) return;
     request++;
+    inspection?.dispose();
+    inspection = undefined;
     pending?.abort();
     pending = undefined;
     official.clear();
@@ -603,7 +745,7 @@ export function createModelDirectory({ ack, view, close: dismiss, current, row, 
   search.oninput = event => { event.stopPropagation(); filter(); };
   apply.onclick = () => {
     if (!live() || apply.disabled || !manual?.valid(search.value)) return;
-    const item = page && resolveCatalogItem(page, search.value);
+    const item = manualItem?.model === search.value ? manualItem : undefined;
     if (!canRead() || item && (!allowManual || allowManual(item))) manual.select(search.value, item);
   };
   fresh.onclick = event => { if (event.isTrusted && event.detail <= 1 && live()) create?.(); };
@@ -667,6 +809,7 @@ export function createModelDirectory({ ack, view, close: dismiss, current, row, 
     revision = undefined;
     loading = canRead();
     refresh.disabled = true;
+    iconReason(refresh, t("正在读取模型目录…", "Loading model catalog…"));
     nav.hidden = !loading;
     sidebar.replaceChildren();
     list.replaceChildren();
@@ -679,7 +822,7 @@ export function createModelDirectory({ ack, view, close: dismiss, current, row, 
     try {
       // Pin the saved revision for an explicit instance lookup. The catalog
       // itself returns opaque cursors, never a revision.
-      if (manage()) {
+      if (manage() || canEditPrompt()) {
         revision = await config_get({ params: {} }).then(config => config.saved_revision, () => undefined);
         if (!valid()) return;
       }
@@ -687,7 +830,7 @@ export function createModelDirectory({ ack, view, close: dismiss, current, row, 
         status.textContent = t(`已读取 ${n} 页，目录仍在加载…`, `Read ${n} pages. Still loading the catalog…`);
       }, false);
       if (!valid() || !result) return;
-      if (revision && manage()) {
+      if (revision && (manage() || canEditPrompt())) {
         const saved = await config_get({ params: {} }).catch(() => undefined);
         if (!valid()) return;
         if (!saved) revision = undefined;
@@ -709,15 +852,12 @@ export function createModelDirectory({ ack, view, close: dismiss, current, row, 
       if (failure) status.append(failureCapsule(failure));
     }
     refresh.disabled = false;
+    iconReason(refresh, "");
   }
   refresh.onclick = () => { search.focus(); void load(); };
-  document.addEventListener("visibilitychange", stop);
-  window.addEventListener("pagehide", stop);
   function close() {
     reset();
-    document.removeEventListener("visibilitychange", stop);
-    window.removeEventListener("pagehide", stop);
     root.remove();
   }
-  return { root, search, actions, backOrClose, load, close };
+  return { root, search, actions, backOrClose, load, refreshOptions, close };
 }

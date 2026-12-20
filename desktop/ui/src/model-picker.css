@@ -188,6 +188,7 @@
   font-size: 1rem;
 }
 .model-list .model-row .model-favorite[aria-pressed=true] { color: var(--accent); }
+.model-favorite[aria-pressed=true] svg { fill: currentColor; }
 .model-list .model-row .model-more { font-size: 1.375rem; color: var(--accent); }
 .model-list .model-row .model-more { display: none; }
 .model-ref, .model-info { unicode-bidi: plaintext; white-space: pre-wrap; }

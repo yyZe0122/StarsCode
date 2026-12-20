@@ -1,6 +1,6 @@
 import { t } from "./i18n";
 import { agentMark, driverAgent } from "./agent-mark";
-import { validThoughtLevel } from "./bridge";
+import { validThoughtLevel } from "./effort";
 import { managedByProgram } from "./acp-command";
 import { permissionNames } from "./first-setup";
 import { officialProducts, productFor } from "./model-presets";
@@ -60,7 +60,8 @@ export function agentCapabilities(provider: ProviderView, connection: () => Nego
     const reported = !!current?.capabilities;
     const local = cli?.local;
     const number = reported ? current.agent_version : local ? local.version : installed?.version;
-    const source = reported ? t("程序自报", "Self-reported") : local ? t("本机检查", "Local check") : installed
+    const source = reported ? t("程序自报", "Self-reported") : local?.state === "detected" && local.sha256 === "not_applicable"
+      ? t("包声明版本，未核实", "Package version, unverified") : local ? t("本机检查", "Local check") : installed
       ? ({ path: "PATH", desktop: t("桌面版", "Desktop"), npm: "npm", standalone: t("独立安装", "Standalone"),
           configured: t("已保存路径", "Saved path") })[installed.source] : "";
     const state = number || (probe || cli || discovery ? t("版本未知", "Unknown version") : t("版本未探测", "Version not checked"));
@@ -97,7 +98,8 @@ export function agentCapabilities(provider: ProviderView, connection: () => Nego
     const levels = command && !savedLevels ? current?.state !== "ok" ? unknown : currentLevels(current) ? conditional : unavailable : conditional;
     row(t("推理强度", "Reasoning effort"), (command || managed) && has("core") ? levels : unavailable,
       agy ? t("使用对应档位的完整模型名", "Use the full model name for each variant")
-      : command || managed ? t("仅限对应模型的已保存档位", "Only saved levels for the exact model") : "");
+      : managed ? t("按模型核对程序返回的档位和离线配置", "Checked per model against program reports and offline settings")
+      : command ? t("仅限对应模型的已保存档位", "Only saved levels for the exact model") : "");
     row(t("恢复会话", "Resume"), command ? !reported ? unknown : current.resume_method ? conditional : unavailable : conditional,
       command ? reported ? current.resume_method ?? t("程序未声明", "Not advertised") : t("以会话协商为准", "Negotiated per session")
       : t("原绑定有效且程序接受", "Requires original binding and program acceptance"));

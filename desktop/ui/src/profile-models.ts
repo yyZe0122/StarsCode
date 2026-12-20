@@ -1,7 +1,9 @@
 import type { WriteGuard } from "./bridge";
 import { choiceButton } from "./choice";
 import { t } from "./i18n";
-import { createModelChoice, profileEffortValues } from "./model-choice";
+import { createModelChoice } from "./model-choice";
+import { officialEffortDriver } from "./effort";
+import { stillReported } from "./official-effort";
 import { bindingProblem, candidateProblem, validReference, type ModelEvidence, type ProfileRequirements } from "./profile-bindings";
 import { label, select } from "./provider-editor";
 import { automaticStarHint, element } from "./turn";
@@ -77,13 +79,14 @@ export function profileModels(source: ProfileV1 | undefined, guard: WriteGuard, 
     const inherit = choiceButton(t("改为继承强度", "Use inherited effort"));
     function update() {
       const { driver, model, effort } = entry.value;
-      const unverified = !entry.verified || effort && !entry.listedEffort;
+      const unverified = !entry.verified || effort && (!entry.listedEffort
+        || entry.effortSource && !stillReported(entry.effortSource, driver, model, effort));
       status.textContent = model ? [
         unverified && driver, !catalog && model, unverified && effort, unverified && t("待核实", "Unverified"),
         bindingProblem(requirements(), ack, driver),
       ].filter(Boolean).join(" · ") : "";
       status.hidden = !status.textContent;
-      inherit.hidden = !extended || !effort || entry.listedEffort;
+      inherit.hidden = !extended || !effort || !unverified;
     }
     container.append(heading);
     if (catalog) {
@@ -102,12 +105,15 @@ export function profileModels(source: ProfileV1 | undefined, guard: WriteGuard, 
           entry.verified = true;
           entry.configured = item.configured ?? true;
           entry.listedEffort = !!effort && !!item.efforts?.includes(effort);
+          if (effort && item.effortSource) entry.effortSource = item.effortSource;
+          else delete entry.effortSource;
           change();
         },
       });
       if (!entry.verified) delete picker.trigger.dataset.agent;
       inherit.onclick = () => {
         delete entry.value.effort;
+        delete entry.effortSource;
         change();
         picker.refresh();
         if (!entry.verified) delete picker.trigger.dataset.agent;
@@ -127,21 +133,18 @@ export function profileModels(source: ProfileV1 | undefined, guard: WriteGuard, 
       model.value = entry.value.model;
       const strength = element("label");
       function effortControl() {
-        const values = profileEffortValues(driver.value);
+        const official = officialEffortDriver(driver.value);
         const saved = entry.value.effort ?? "";
-        const field = values.length ? element("select") : element("textarea");
-        if (field instanceof HTMLSelectElement) {
-          field.add(new Option(t("继承默认", "Inherit default"), ""));
-          for (const step of values) field.add(new Option(step, step));
-          if (saved && !values.includes(saved)) field.add(new Option(saved, saved));
-        } else field.rows = 1;
+        const field = element("textarea");
+        field.readOnly = official;
+        field.rows = 1;
         field.value = saved;
         field.oninput = () => {
           if (field.value) entry.value.effort = field.value;
           else delete entry.value.effort;
           update();
         };
-        strength.replaceChildren(values.length
+        strength.replaceChildren(official
           ? t("强度 · 模型支持情况待核实", "Effort · Model support unverified")
           : t("强度 · 留空继承", "Effort · Blank to inherit"), field);
         return field;
@@ -180,8 +183,8 @@ export function profileModels(source: ProfileV1 | undefined, guard: WriteGuard, 
       : !extended ? t("本次连接仅支持一个模型，强度继承默认值。", "This connection supports one model with inherited effort.")
       : t("按当前权限筛选，备用模型可在高级设置中调整。", "Filtered by permissions. Edit fallbacks under Advanced.");
     if (!explicit()) {
-      if (drafts.some(row => row.value.model)) note.textContent += t(" 保存后移除指定模型、备用项和强度。",
-        " Saving removes explicit models, fallbacks and efforts.");
+      if (drafts.some(row => row.value.model)) note.textContent += t(" 生效后移除指定模型、备用项和强度。",
+        " This removes explicit models, fallbacks and efforts when applied.");
       return;
     }
     drafts.forEach((entry, index) => (index ? list : preferred).append(row(entry, index)));
@@ -196,7 +199,7 @@ export function profileModels(source: ProfileV1 | undefined, guard: WriteGuard, 
   };
   render();
 
-  function read(reject: (message: string) => void) {
+  function read(reject: (message: string) => void, locate = true) {
     if (!explicit()) return [];
     const seen = new Set<string>();
     for (const [index, { value }] of drafts.entries()) {
@@ -207,7 +210,7 @@ export function profileModels(source: ProfileV1 | undefined, guard: WriteGuard, 
         reject(problem);
         controls[index].status.textContent = problem;
         controls[index].status.hidden = false;
-        focus(index);
+        if (locate) focus(index);
         return;
       }
       seen.add(key);
@@ -217,7 +220,12 @@ export function profileModels(source: ProfileV1 | undefined, guard: WriteGuard, 
 
   const snapshot = () => JSON.stringify([mode.value, ...drafts.map(entry => entry.value)]);
   const initial = snapshot();
-  return { root, fallbacks, read, close, dirty: () => snapshot() !== initial,
-    evidence: () => drafts.map(({ configured, listedEffort }) => ({ configured, listedEffort })),
+  return { root, fallbacks, read, close,
+    raw: () => explicit() ? drafts.map(({ value: { driver, model, effort } }) =>
+      ({ driver, model, ...(effort !== undefined && { effort }) })) : [],
+    dirty: () => snapshot() !== initial,
+    evidence: () => drafts.map(({ configured, listedEffort, effortSource }) => ({
+      configured, listedEffort, ...(effortSource && { effortSource }),
+    })),
     refresh: render };
 }

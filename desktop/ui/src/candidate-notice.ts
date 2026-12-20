@@ -1,4 +1,5 @@
 import { t } from "./i18n";
+import { effortLabel } from "./effort";
 import { element, modelHint } from "./turn";
 import type { CandidateNotice, CandidateStep, RootHistoryRecord, Sequence, TaskHistoryRecord } from "./types";
 
@@ -71,7 +72,7 @@ export function candidateNotice({ steps }: CandidateNotice) {
       : rejected(step) ? t("被拒", "Rejected") : t("跳过", "Skipped");
     const row = element("div", action + " #" + (i + 1) + " · " + step.driver + " · ");
     row.title = step.reason;
-    row.append(element("bdi", step.model), t(" · 强度 ", " · Effort "), element("bdi", step.effort || t("不传", "Not sent")));
+    row.append(element("bdi", step.model), t(" · 强度 ", " · Effort "), element("bdi", step.effort ? effortLabel(step.driver, step.effort) : t("不传", "Not sent")));
     if (step.reason === "duplicate") row.append(t(` · 与 #${step.duplicate_of} 重复`, ` · Duplicate of #${step.duplicate_of}`));
     else if (step.reason !== "selected") row.append(" · " + reasons[step.reason]);
     box.append(row);
